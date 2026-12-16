@@ -40,6 +40,7 @@ def clamp4(m, ncores):
 S.LN = {
     "default": {},
     "clamp4": {"SPLIT": 16, "split_rows": clamp4},
+    "whole": {"SPLIT": 16},
     "split2": {"SPLIT": 2},
     "split4": {"SPLIT": 4},
     "split8": {"SPLIT": 8},

@@ -87,10 +87,15 @@ OUT_ROWS = 2
 WB = 1
 #: HM bias gather by the writer core's own L1 loads (writer.cpp BG_L1) instead of NOC self-reads plus a read barrier
 BIAS_L1 = False
-#: rows a core's range is cut at under TR and HM (16: whole units). Cores whose range starts or ends inside a unit read
-#: and write only their rows of its half tiles, in 64 B pieces, so 2 is the finest cut. 512 units over 120 cores give
-#: 32 cores 80 rows and 88 cores 64 at 16, 16 x 70 and 104 x 68 at 2.
-SPLIT = 16
+#: rows a core's range is cut at under TR and HM: 16 whole units, 2 the finest (a core whose range starts or ends inside
+#: a unit reads and writes only its rows of the unit's half tiles, in 64 B pieces). 0 picks by `FINE_SPLIT`.
+SPLIT = 0
+#: parts where `unit_split` cuts every 2 rows once whole units leave the busiest core 1.2x the mean or more. Blackhole,
+#: Boltz-2 triatt_ln on 120 cores, ms/call start / end, torch.equal with outputs poisoned first (perf/bzg_pilot_neon_adv,
+#: .33, 1306-1350 MHz): 256 tokens 0.347 / 0.346 -> 0.257 / 0.256 (busiest 32 -> 18 rows), 320 0.362 / 0.361 -> 0.344 /
+#: 0.344 (32 -> 28), 448 0.746 / 0.748 -> 0.641 / 0.647 (64 -> 54), 384 0.481 / 0.481 -> 0.488 / 0.485 (48 -> 40). 512 (80 rows against a 68.3 mean) stays whole:
+#: cut every 2 it reads 0.820 -> 0.884, every 8 0.832, so above that skew the call is bound by its bytes, not its tail.
+FINE_SPLIT = {"wormhole": False, "blackhole": True}
 #: with two column groups (plain read), the two cores of a pair each read and norm every other row and copy the
 #: partner's normed tiles for the rest over the NOC (reader.cpp), so no row is read or normed twice. Same
 #: tiles into the same projection, so bit-identical. Only with bfp8 q|k|v (`_share`), i.e. OpenDDE WH fast today.
@@ -152,9 +157,11 @@ def split_rows(m, ncores):
     return out
 
 
-def unit_split(m, ncores):
-    """`split_rows` for rows that run in 16-row units (TR, HM), cut every SPLIT rows: [(first row, rows)] per core."""
-    return [(SPLIT * a, SPLIT * n) for a, n in split_rows(m // SPLIT, ncores)]
+def unit_split(m, ncores, fine=False):
+    """`split_rows` for m rows that run in 16-row units (TR, HM): [(first row, rows)] per core, cut every SPLIT rows, or
+    with SPLIT 0 every 2 where `fine` and whole units leave the busiest core 1.2x the mean or more, else 16."""
+    cut = SPLIT or (2 if fine and 5 * 16 * -(-m // (16 * ncores)) * ncores >= 6 * m else 16)
+    return [(cut * a, cut * n) for a, n in split_rows(m // cut, ncores)]
 
 
 def out_page(r, h, H, MT):
@@ -257,7 +264,9 @@ def _build(x, w, ln_w, ln_b, outs, grid, ckc, eps, H, MT, tr, g, nw, cols=None, 
     # TR and HM walk rows in 16-row units (2 per row-tile pair (bt, jt)) and split them every SPLIT rows, the rest
     # splits row tiles. Core c is in column group c % g, and every group splits the same rows.
     units = tr or hm
-    split = (unit_split if units else split_rows)(m, gx * gy // g) + [(0, 0)] * (g - 1)   # the idle remainder
+    from .tenstorrent import is_wormhole
+    fine = FINE_SPLIT["wormhole" if is_wormhole() else "blackhole"]
+    split = (unit_split(m, gx * gy // g, fine) if units else split_rows(m, gx * gy // g)) + [(0, 0)] * (g - 1)   # idle
     nq = max(q for _, q, _ in cols) if cols else 0
     lns = _share(g, tr, H, bool(nq))
     phys = lambda c: x.device().worker_core_from_logical_core(ttnn.CoreCoord(c % gx, c // gx))  # noqa: E731
