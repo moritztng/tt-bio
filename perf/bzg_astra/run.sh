@@ -6,16 +6,18 @@ row=bzg-astra-trunk
 root=/home/ttuser/bzg/$row
 d=$HOME/.coworker
 ssh33=$d/scripts/glx33.sh
-mode=${1:?stage, check or time}
+mode=${1:?stage, check, time, warm or fold}
 chip=${2:-}
 rev=$(git rev-parse HEAD)
 tree=$root/$rev
 if [[ $mode == stage ]]; then
-    git archive --format=tar.gz HEAD tt_bio perf/clocksample.py perf/bzg_astra pyproject.toml |
+    git archive --format=tar.gz HEAD tt_bio perf/clocksample.py perf/bzg_astra pyproject.toml \
+        perf/of3_4xpd/xmodel_ab.py perf/other512/fold_ab_multi.py scripts/gpu_vs_tt/tt_baseline.py \
+        perf/size512/fixtures/cfcb_512.{a3m,yaml} |
         "$ssh33" "mkdir -p $tree && tar -xzf - -C $tree"
     exit
 fi
-[[ $mode =~ ^(check|time)$ && $chip =~ ^1[2345]$ ]] || exit 2
+[[ $mode =~ ^(check|time|warm|fold)$ && $chip =~ ^1[2345]$ ]] || exit 2
 if ! grep -Eq "^12-15[[:space:]]+$row([[:space:]]|$)" "$d/state/bzg/HOLDER"; then
     echo "Missing assignment for chips 12-15" >&2
     exit 3
@@ -25,7 +27,7 @@ rc=0
 "$ssh33" "cd $tree && bash perf/bzg_astra/remote.sh $mode $chip" | while IFS= read -r line; do
     echo "$line"
     if [[ $line =~ ^timing-lock\ (taken|released)\ ([0-9:]+) ]]; then
-        printf '| %sZ | %s | placement chip %s | %s |\n' "${BASH_REMATCH[2]}" "$row" "$chip" "${BASH_REMATCH[1]}" >> "$d/state/bzg/TIMING-QUEUE.md"
+        printf '| %sZ | %s | %s chip %s | %s |\n' "${BASH_REMATCH[2]}" "$row" "$mode" "$chip" "${BASH_REMATCH[1]}" >> "$d/state/bzg/TIMING-QUEUE.md"
     fi
 done || rc=$?
 if [[ $rc == 91 ]]; then

@@ -4,10 +4,10 @@ set -euo pipefail
 mode=$1
 chip=$2
 root=/home/ttuser/bzg/bzg-astra-trunk
-[[ $PWD == "$root/"* && $chip =~ ^1[2345]$ && $mode =~ ^(check|time)$ ]] || exit 2
+[[ $PWD == "$root/"* && $chip =~ ^1[2345]$ && $mode =~ ^(check|time|warm|fold)$ ]] || exit 2
 exec 9>"/tmp/bzg-chip-$chip.lock"
 flock -n 9 || exit 4
-if [[ $mode == time ]]; then
+if [[ $mode == time || $mode == fold ]]; then
     exec 8>/tmp/bzg-timing.lock
     flock -n 8 || exit 5
     echo "timing-lock taken $(date -u +%T) $(cat /proc/loadavg)"
@@ -39,8 +39,23 @@ heartbeat=$(cat "/sys/class/tenstorrent/tenstorrent!$node/tt_heartbeat")
 echo "chip=$chip node=$node heartbeat=$heartbeat mode=$mode $(date -u) load=$(cat /proc/loadavg)"
 [[ $heartbeat =~ ^[0-9]+$ && $heartbeat != 4294967295 ]] || exit 8
 if fuser "/dev/tenstorrent/$node" 2>/dev/null; then exit 9; fi
-opts=()
-if [[ $mode == check ]]; then
+driver=perf/bzg_astra/placement.py
+limit=480
+if [[ $mode == warm || $mode == fold ]]; then
+    driver=perf/bzg_astra/fold.py
+    limit=1200
+    export TMPDIR=$root/tmp/$chip
+    mkdir -p "$TMPDIR" "$TT_BIO_CACHE"
+    for file in boltz2_conf.ckpt boltz2_aff.ckpt mols .complete-mols mols.tar; do
+        [[ -e $TT_BIO_CACHE/$file ]] || ln -sT "$root/../cache/$file" "$TT_BIO_CACHE/$file" || [[ -e $TT_BIO_CACHE/$file ]]
+    done
+    repeat=1
+    if [[ $mode == fold ]]; then repeat=6; fi
+    out="$PWD/$mode-$chip-$(date -u +%H%M%S)/result.json"
+    echo "results=$out"
+    opts=(--tree "$PWD" --model boltz2 --target cfcb --size 512 --trace --steps 200 --samples 1 --recycles 3
+          --label "$mode-$chip" --repeat "$repeat" --ab-attr 'tt_bio.trimul_tail:T1_L1_OUTPUT=b/' --out "$out")
+elif [[ $mode == check ]]; then
     opts=(--check-only --arms)
     case $chip in
         12) opts+=(a b);;
@@ -52,7 +67,7 @@ else
     opts=(--arms b fg fg_split fg_split8 fg_b fg_split_b fg_split8_b)
 fi
 guard || exit 91
-setsid timeout -k 15 480 taskset -c "$chip,$((chip+32))" "$py" -u perf/bzg_astra/placement.py "${opts[@]}" &
+setsid timeout -k 15 "$limit" taskset -c "$chip,$((chip+32))" "$py" -u "$driver" "${opts[@]}" &
 job=$!
 stop_job() {
     kill -TERM -- "-$job" 2>/dev/null || true
@@ -60,7 +75,12 @@ stop_job() {
 }
 trap 'stop_job; exit 10' HUP INT TERM
 # Bound foreign-use detection even during JIT. Exit as soon as the child finishes.
+last_check=$SECONDS
 while kill -0 "$job" 2>/dev/null; do
+    if (( SECONDS - last_check >= 540 )); then
+        (set +o pipefail; fuser /dev/tenstorrent/* 2>/dev/null | wc -w; who; tail -3 /mnt/tt-data/pod_lock/claim) || { stop_job; exit 91; }
+        last_check=$SECONDS
+    fi
     if ! guard; then stop_job; exit 91; fi
     sleep 20 &
     timer=$!
