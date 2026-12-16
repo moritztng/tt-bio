@@ -76,6 +76,8 @@ def main() -> int:
     ap.add_argument("--rate", type=int, default=200)
     ap.add_argument("--sync-folds", type=int, default=0,
                     help="folds with every trunk layer synced on both sides: issue CPU per layer, census method")
+    ap.add_argument("--ab-trunk-trace", type=int, default=0,
+                    help="rounds of interleaved folds with the trunk_trace lever off / on (one process)")
     ap.add_argument("--timing-lock", default=None, help="flock taken after the cold fold, held to the end")
     ap.add_argument("--out", type=Path, required=True)
     a = ap.parse_args()
@@ -197,6 +199,27 @@ def main() -> int:
         if raw.exists():
             res["spy"]["summary"] = summarize(raw, res["main_ident"], main_tid)
         flush()
+    if a.ab_trunk_trace:
+        holders = [o for o in [state.model, *vars(state.model).values()]
+                   if isinstance(getattr(o, "_levers", None), frozenset)]
+        base = {id(o): o._levers - {"trunk_trace"} for o in holders}
+
+        def arm(on):
+            for o in holders:
+                o._levers = base[id(o)] | {"trunk_trace"} if on else base[id(o)]
+        res["ab"] = []
+        # The first "on" fold captures (two eager passes, one measured, one replayed); it is tagged so.
+        for i in range(a.ab_trunk_trace + 1):
+            for on in ((True,) if i == 0 else (False, True)):
+                arm(on)
+                f = one(("capture" if i == 0 else "on" if on else "off") + str(i))
+                f["trunk_trace"] = on
+                res["ab"].append(f); flush()
+                print(f"{f['tag']} {f['fold_s']}s main {f['main_cpu_s']} proc {f['proc_cpu_s']} "
+                      f"trunk {f['stages'].get('TrunkModule.forward')} cif {list(f['cif_sha256'].values())} "
+                      f"aiclk {f['aiclk']}", flush=True)
+        arm(False)
+
     if a.sync_folds:
         import ttnn
         dev = T.get_device()
