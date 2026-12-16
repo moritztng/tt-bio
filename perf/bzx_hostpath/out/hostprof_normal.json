@@ -1,0 +1,371 @@
+{
+ "tree": "/home/ttuser/.coworker/wt/bzx-hostpath",
+ "fast": false,
+ "size": 512,
+ "started": "2026-12-16T01:25:47+0000",
+ "cold_s": 11.767,
+ "warm_s": 10.7,
+ "profiled_fold_s": 10.941,
+ "top_self": [
+  {
+   "func": "decorators.py:455:__call__",
+   "calls": 67671,
+   "self_s": 8.6328,
+   "cum_s": 8.7292
+  },
+  {
+   "func": "hostlane.py:41:read",
+   "calls": 3,
+   "self_s": 0.4797,
+   "cum_s": 0.4797
+  },
+  {
+   "func": "~:0:<built-in method torch._C._nn.linear>",
+   "calls": 66,
+   "self_s": 0.1051,
+   "cum_s": 0.1051
+  },
+  {
+   "func": "~:0:<built-in method torch.einsum>",
+   "calls": 1933,
+   "self_s": 0.0611,
+   "cum_s": 0.0611
+  },
+  {
+   "func": "core.py:241:from_torch",
+   "calls": 446,
+   "self_s": 0.059,
+   "cum_s": 0.0624
+  },
+  {
+   "func": "format.py:38:write",
+   "calls": 89128,
+   "self_s": 0.0491,
+   "cum_s": 0.1411
+  },
+  {
+   "func": "featurizer.py:1112:process_atom_features",
+   "calls": 1,
+   "self_s": 0.0479,
+   "cum_s": 0.1283
+  },
+  {
+   "func": "boltz2.py:4650:sample",
+   "calls": 1,
+   "self_s": 0.0449,
+   "cum_s": 3.3975
+  },
+  {
+   "func": "format.py:199:_repr",
+   "calls": 83922,
+   "self_s": 0.0426,
+   "cum_s": 0.0681
+  },
+  {
+   "func": "tenstorrent.py:12149:_multiply",
+   "calls": 560,
+   "self_s": 0.0352,
+   "cum_s": 0.5821
+  },
+  {
+   "func": "boltz2.py:2072:forward",
+   "calls": 1,
+   "self_s": 0.0294,
+   "cum_s": 0.0775
+  },
+  {
+   "func": "~:0:<built-in method builtins.isinstance>",
+   "calls": 387595,
+   "self_s": 0.028,
+   "cum_s": 0.0377
+  },
+  {
+   "func": "core.py:367:to_torch",
+   "calls": 204,
+   "self_s": 0.0265,
+   "cum_s": 2.9783
+  },
+  {
+   "func": "~:0:<method 'sum' of 'torch._C.TensorBase' objects>",
+   "calls": 2439,
+   "self_s": 0.0259,
+   "cum_s": 0.0259
+  },
+  {
+   "func": "mm_generic.py:531:rebind",
+   "calls": 152,
+   "self_s": 0.0232,
+   "cum_s": 0.0243
+  },
+  {
+   "func": "tenstorrent.py:9404:_clear_programs",
+   "calls": 1,
+   "self_s": 0.0229,
+   "cum_s": 0.0229
+  },
+  {
+   "func": "~:0:<method 'get' of 'dict' objects>",
+   "calls": 135992,
+   "self_s": 0.0213,
+   "cum_s": 0.0254
+  },
+  {
+   "func": "boltz2.py:375:quaternion_to_matrix",
+   "calls": 711,
+   "self_s": 0.021,
+   "cum_s": 0.0363
+  },
+  {
+   "func": "format.py:80:write",
+   "calls": 5687,
+   "self_s": 0.0202,
+   "cum_s": 0.1691
+  },
+  {
+   "func": "~:0:<method 'to' of 'torch._C.TensorBase' objects>",
+   "calls": 1526,
+   "self_s": 0.02,
+   "cum_s": 0.02
+  },
+  {
+   "func": "~:0:<built-in method builtins.len>",
+   "calls": 302412,
+   "self_s": 0.0188,
+   "cum_s": 0.0216
+  },
+  {
+   "func": "boltz2.py:460:weighted_rigid_align",
+   "calls": 200,
+   "self_s": 0.0188,
+   "cum_s": 0.1162
+  },
+  {
+   "func": "write.py:133:get_atoms",
+   "calls": 4117,
+   "self_s": 0.0177,
+   "cum_s": 0.0248
+  },
+  {
+   "func": "tenstorrent.py:16603:swiglu_l1",
+   "calls": 3350,
+   "self_s": 0.0165,
+   "cum_s": 2.201
+  },
+  {
+   "func": "boltz2.py:2915:forward",
+   "calls": 1,
+   "self_s": 0.0163,
+   "cum_s": 0.0461
+  },
+  {
+   "func": "trimul_tail.py:1419:fused_tail_ln",
+   "calls": 560,
+   "self_s": 0.0159,
+   "cum_s": 0.1424
+  },
+  {
+   "func": "~:0:<method 'repeat_interleave' of 'torch._C.TensorBase' objects>",
+   "calls": 21,
+   "self_s": 0.0154,
+   "cum_s": 0.0154
+  },
+  {
+   "func": "~:0:<built-in method torch._C._nn.pad>",
+   "calls": 227,
+   "self_s": 0.0152,
+   "cum_s": 0.0152
+  },
+  {
+   "func": "triatt_ln.py:361:_launch",
+   "calls": 560,
+   "self_s": 0.0139,
+   "cum_s": 0.2375
+  },
+  {
+   "func": "triatt_qkv.py:711:gated_out_proj",
+   "calls": 560,
+   "self_s": 0.0139,
+   "cum_s": 0.179
+  },
+  {
+   "func": "~:0:<method 'write' of '_io.StringIO' objects>",
+   "calls": 178392,
+   "self_s": 0.0135,
+   "cum_s": 0.0135
+  },
+  {
+   "func": "sdpa_generic.py:1315:sdpa",
+   "calls": 650,
+   "self_s": 0.0128,
+   "cum_s": 0.1126
+  },
+  {
+   "func": "tenstorrent.py:14061:_attend_pair",
+   "calls": 560,
+   "self_s": 0.012,
+   "cum_s": 1.1219
+  },
+  {
+   "func": "~:0:<method 'startswith' of 'str' objects>",
+   "calls": 136051,
+   "self_s": 0.0114,
+   "cum_s": 0.0114
+  },
+  {
+   "func": "triatt_sdpa.py:669:sdpa",
+   "calls": 560,
+   "self_s": 0.0111,
+   "cum_s": 0.1333
+  },
+  {
+   "func": "boltz2.py:3094:forward",
+   "calls": 1,
+   "self_s": 0.0111,
+   "cum_s": 0.033
+  },
+  {
+   "func": "sdpa_generic.py:96:plan",
+   "calls": 1120,
+   "self_s": 0.0107,
+   "cum_s": 0.0137
+  },
+  {
+   "func": "permute_back_pk.py:56:permute_back_pk",
+   "calls": 560,
+   "self_s": 0.0103,
+   "cum_s": 0.0955
+  },
+  {
+   "func": "~:0:<built-in method torch._C._linalg.linalg_svd>",
+   "calls": 200,
+   "self_s": 0.0103,
+   "cum_s": 0.0103
+  },
+  {
+   "func": "triatt_ln.py:293:ln_qkvgb_heads",
+   "calls": 560,
+   "self_s": 0.0098,
+   "cum_s": 0.2696
+  },
+  {
+   "func": "~:0:<method 'softmax' of 'torch._C.TensorBase' objects>",
+   "calls": 5,
+   "self_s": 0.0095,
+   "cum_s": 0.0095
+  },
+  {
+   "func": "module.py:1777:_call_impl",
+   "calls": 152,
+   "self_s": 0.0091,
+   "cum_s": 10.5134
+  },
+  {
+   "func": "tenstorrent.py:16516:_transition",
+   "calls": 846,
+   "self_s": 0.0087,
+   "cum_s": 3.9307
+  },
+  {
+   "func": "functional.py:225:einsum",
+   "calls": 1933,
+   "self_s": 0.0087,
+   "cum_s": 0.1081
+  },
+  {
+   "func": "~:0:<built-in method torch.randn>",
+   "calls": 1112,
+   "self_s": 0.0086,
+   "cum_s": 0.0086
+  },
+  {
+   "func": "dumper.py:1947:dump_atoms",
+   "calls": 1,
+   "self_s": 0.0086,
+   "cum_s": 0.2107
+  },
+  {
+   "func": "~:0:<built-in method torch.det>",
+   "calls": 200,
+   "self_s": 0.0084,
+   "cum_s": 0.0084
+  },
+  {
+   "func": "~:0:<built-in method torch.bmm>",
+   "calls": 4,
+   "self_s": 0.0084,
+   "cum_s": 0.0084
+  },
+  {
+   "func": "trimul_tail.py:165:eligible",
+   "calls": 560,
+   "self_s": 0.0083,
+   "cum_s": 0.0097
+  },
+  {
+   "func": "tenstorrent.py:21395:forward_traced",
+   "calls": 200,
+   "self_s": 0.0081,
+   "cum_s": 3.1022
+  },
+  {
+   "func": "mm_dualnoc.py:74:in_proj",
+   "calls": 560,
+   "self_s": 0.0081,
+   "cum_s": 0.0775
+  },
+  {
+   "func": "<frozen os>:680:__getitem__",
+   "calls": 11260,
+   "self_s": 0.0074,
+   "cum_s": 0.015
+  },
+  {
+   "func": "boltz2.py:424:center_random_augmentation",
+   "calls": 511,
+   "self_s": 0.0074,
+   "cum_s": 0.0464
+  },
+  {
+   "func": "~:0:<built-in method torch.relu>",
+   "calls": 8,
+   "self_s": 0.0071,
+   "cum_s": 0.0071
+  },
+  {
+   "func": "tenstorrent.py:15989:_transition_linear",
+   "calls": 10050,
+   "self_s": 0.007,
+   "cum_s": 1.3059
+  },
+  {
+   "func": "~:0:<built-in method torch.zeros_like>",
+   "calls": 6932,
+   "self_s": 0.007,
+   "cum_s": 0.007
+  },
+  {
+   "func": "<frozen importlib._bootstrap>:645:parent",
+   "calls": 33094,
+   "self_s": 0.0068,
+   "cum_s": 0.0105
+  },
+  {
+   "func": "~:0:<method 'float' of 'torch._C.TensorBase' objects>",
+   "calls": 862,
+   "self_s": 0.0066,
+   "cum_s": 0.0066
+  },
+  {
+   "func": "boltz2.py:3690:compute_parameters",
+   "calls": 7960,
+   "self_s": 0.0066,
+   "cum_s": 0.0234
+  },
+  {
+   "func": "worker.py:1599:fold_one",
+   "calls": 1,
+   "self_s": 0.0065,
+   "cum_s": 10.9382
+  }
+ ]
+}
