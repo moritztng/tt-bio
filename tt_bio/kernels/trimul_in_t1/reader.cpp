@@ -138,7 +138,12 @@ void kernel_main() {
     const auto oa = TensorAccessor(a_args, get_common_arg_val<uint32_t>(7));
     const auto ob = TensorAccessor(b_args, get_common_arg_val<uint32_t>(8));
     t1_gather::Gather<NB, IL, ABL, T1B8, T1GMASK> gather;
+#if defined(T1_DIRECT_L1_A) && defined(T1_Q_ORDER) && T1_Q_ORDER == 1
+    // Even qi all route to `a` (L1 direct), so reader never uses c_25 staging.
+    gather.init(tt::CBIndex::c_25, tt::CBIndex::c_27, true);
+#else
     gather.init(tt::CBIndex::c_25, tt::CBIndex::c_27);
+#endif
 #endif
 #if T1STATS
 #if T1SPLIT
@@ -194,6 +199,29 @@ void kernel_main() {
             for (uint32_t n = N0; n < N0 + NG; ++n, w += otb) noc_async_read_page(k * NTGT + n, wo, w);
     }
     noc_async_read_barrier();
+#ifdef T1_LN_FUSED
+    {
+        auto bcast_row0 = [](uint32_t base, uint32_t ntiles) {
+            for (uint32_t t = 0; t < ntiles; ++t) {
+                volatile tt_l1_ptr uint32_t* f = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base + t * 2048);
+                for (uint32_t r = 1; r < 16; ++r) {
+                    for (uint32_t k = 0; k < 8; ++k) {
+                        f[r * 8 + k] = f[k];
+                        f[128 + r * 8 + k] = f[128 + k];
+                    }
+                }
+                for (uint32_t r = 0; r < 16; ++r) {
+                    for (uint32_t k = 0; k < 8; ++k) {
+                        f[256 + r * 8 + k] = f[k];
+                        f[384 + r * 8 + k] = f[128 + k];
+                    }
+                }
+            }
+        };
+        bcast_row0(get_write_ptr(gamma_cb), Kt);
+        bcast_row0(get_write_ptr(beta_cb), Kt);
+    }
+#endif
 #if T1MCAST
     }
     if (sender) {

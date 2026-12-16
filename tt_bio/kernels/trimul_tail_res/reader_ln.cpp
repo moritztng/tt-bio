@@ -92,6 +92,29 @@ void kernel_main() {
         w = get_write_ptr(beta_cb);
         for (uint32_t t = 0; t < Kt; ++t, w += tv) noc_async_read_page(t, bt, w);
         noc_async_read_barrier();
+#ifdef T2_LN_FUSED
+        // Broadcast row 0 of each bf16 gamma/beta tile to all 32 rows once, so compute's fused Phase 4
+        // can use binary_dest_reuse (no row-broadcast needed) and eliminate 2 fp32 CB round-trips per block.
+        auto bcast_row0 = [](uint32_t base, uint32_t ntiles) {
+            for (uint32_t t = 0; t < ntiles; ++t) {
+                volatile tt_l1_ptr uint32_t* f = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base + t * 2048);
+                for (uint32_t r = 1; r < 16; ++r) {
+                    for (uint32_t k = 0; k < 8; ++k) {
+                        f[r * 8 + k] = f[k];
+                        f[128 + r * 8 + k] = f[128 + k];
+                    }
+                }
+                for (uint32_t r = 0; r < 16; ++r) {
+                    for (uint32_t k = 0; k < 8; ++k) {
+                        f[256 + r * 8 + k] = f[k];
+                        f[384 + r * 8 + k] = f[128 + k];
+                    }
+                }
+            }
+        };
+        bcast_row0(get_write_ptr(gamma_cb), Kt);
+        bcast_row0(get_write_ptr(beta_cb), Kt);
+#endif
     }
     if constexpr (T2MCAST) {
         if (sender) {

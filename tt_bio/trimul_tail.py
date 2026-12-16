@@ -916,7 +916,8 @@ T2_S1K = True
 T2_PSIG = 0
 T2_PSIG_FIRST = False             # A/B knob: copy g + packer sigmoid before p GEMM so every Mb row overlaps
 T2_LN_BATCH = False               # A/B knob: stage-major batched LayerNorm across Mb rows (4-tile DST acquires)
-T2_PSIG_PIPE = False              # A/B knob: 2-tile nostall packer sigmoid overlapped with batched LN + p GEMM + epi
+T2_LN_FUSED = False               # A/B knob: fuse Phase 4 (rstd * gamma + beta) in 1 DST pass using row0-broadcast weights
+T2_PSIG_PIPE = 0                  # A/B knob: 1=2-tile, 2=4-tile nostall packer sigmoid overlapped across LN + p GEMM + epi
 
 
 def _t2_psig(gate=False, fold=False, res32=False, extra=0):
@@ -1284,13 +1285,17 @@ def _build_t2(x, ln_w, ln_b, wp, g, resid, grid, ckc, block, eps, wg=None, moved
     acc = lambda t: list(ttnn.TensorAccessorArgs(t).get_compile_time_args())
     src = ttnn.KernelDescriptor.SourceType.FILE_PATH
     d = KERNEL_DIR.parent / "trimul_tail_res"
+    ln_batch = bool(T2_LN_BATCH and Mb > 1 and not gate and not fold and moved is None and not EXTRA and stats is None)
+    ln_fused = bool(T2_LN_FUSED and ln_batch)
+    psig_pipe = int(T2_PSIG_PIPE) if (T2_PSIG_PIPE and _t2_psig(gate, fold, res32, EXTRA) and ln_batch and Mb * nt >= 16 and (Mb * nt) % 4 == 0) else 0
     if moved is None:
         reader = ttnn.KernelDescriptor(
             kernel_source=str(d / "reader_ln.cpp"), source_type=src, core_ranges=core_grid,
             compile_time_args=[kt, nt, Mb, scaler, eps_bits, int(gate), T2_ABL] + acc(x) + acc(wp) + acc(g)
             + acc(resid) + acc(ln_w) + acc(ln_b) + acc(wg if gate else wp) + st_scaler,
             runtime_args=rd, common_runtime_args=[0] * (7 + len(mc)),
-            defines=defines + ([("T2MCAST", "1")] if mcast else []), config=ttnn.ReaderConfigDescriptor())
+            defines=defines + ([("T2MCAST", "1")] if mcast else []) + ([("T2_LN_FUSED", "1")] if ln_fused else []),
+            config=ttnn.ReaderConfigDescriptor())
         writer = ttnn.KernelDescriptor(
             kernel_source=str(d / "writer.cpp"), source_type=src, core_ranges=core_grid,
             compile_time_args=[nt, Mb, 1, T2_ABL] + acc(resid) + acc(copy if res32 else resid)
@@ -1318,14 +1323,14 @@ def _build_t2(x, ln_w, ln_b, wp, g, resid, grid, ckc, block, eps, wg=None, moved
     if mmfid is not None:
         defines = defines + [("T2_MM_FID", str(mmfid.value))]
     psig = _t2_psig(gate, fold, res32, EXTRA)
-    ln_batch = bool(T2_LN_BATCH and Mb > 1 and not gate and not fold and moved is None and not EXTRA and stats is None)
-    psig_pipe = bool(T2_PSIG_PIPE and psig and ln_batch and Mb * nt >= 16 and (Mb * nt) % 2 == 0)
     if ln_batch:
         defines = defines + [("T2_LN_BATCH", "1")]
+    if ln_fused:
+        defines = defines + [("T2_LN_FUSED", "1")]
     if psig:
         defines = defines + [("T2_PSIG", "1")] + ([("T2_PSIG_FIRST", "1")] if T2_PSIG_FIRST else [])
     if psig_pipe:
-        defines = defines + [("T2_PSIG_PIPE", "1")]
+        defines = defines + [("T2_PSIG_PIPE", str(psig_pipe))]
     if res32:   # the float32 z straight to DST: through srcA it would lose 13 mantissa bits
         modes = [ttnn.UnpackToDestMode.Default] * 64
         modes[7] = ttnn.UnpackToDestMode.UnpackToDestFp32
@@ -1490,7 +1495,7 @@ def fused_tail_ln(x, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None, mov
     spec = lambda t: (str(t.padded_shape), str(t.dtype), str(t.memory_config()))
     key = ("t2", spec(x), spec(wp), spec(g), str(resid.dtype), spec(ln_w), spec(ln_b), wg is not None, tuple(grid),
            tuple(str(c) for c in ckc), float(eps), _sigpoly(), RNE, RES_RNE, T2_ABL, _t2_psig(), bool(T2_PSIG_FIRST),
-           bool(T2_LN_BATCH), bool(T2_PSIG_PIPE), T2_DMABL, T2_GROW, T2_S1K, T2_SBIG, T2_SSTR, _t2_zw(kt, nt, x), tuple(block),
+           bool(T2_LN_BATCH), bool(T2_LN_FUSED), int(T2_PSIG_PIPE), T2_DMABL, T2_GROW, T2_S1K, T2_SBIG, T2_SSTR, _t2_zw(kt, nt, x), tuple(block),
            None if moved is None else (spec(moved[0]), moved[1], P), fold, copy is not None,
            _t2_mcast(kt, nt, wg is not None, 0, grid, _rows(x)), str(t2_mm_fid(kt, nt, wg is not None)), stats is not None)
     entry = _CACHE.get(key)
@@ -1896,6 +1901,9 @@ T1_RR = False                     # A/B knob: round-robin unit assignment across
 T1_Q_ORDER = 0                    # A/B knob: channel-tile order (0=seq, 1=R:a/W:b, 2=alternating aa/bb)
 T1_DIRECT_L1_A = False            # A/B knob: bypass local gather for L1-resident a
 T1_CPU_GATH = 0                   # A/B knob: 0=NOC loopback, 1=hybrid NOC+CPU, 2=CPU gather
+T1_LN_BATCH = False               # A/B knob: 4-row stage-major batched LayerNorm in T1 (bit-exact)
+T1_LN_FUSED = False               # A/B knob: single-pass Phase 4 LN using row0-broadcast gamma/beta
+T1_G_FIRST = 0                    # A/B knob: 1=burst all g[0..QN-1] then p+gate, 2=burst g then burst p then gate
 T1_B8 = 0                         # bench knob: a and b as bfp8 (lever trimul_t1b8 in a model)
 T1_C256 = 0                       # bench knob: the c_z 256 / 384 plans without their levers
 # Output tiles T1's writer gathers per read barrier (a divisor of 32) by plan key, where L1 holds the staging
@@ -2000,7 +2008,7 @@ def set_t1(on: bool) -> bool:
 
 
 def t1_cb_plan(kt, ct2, ntg, mask, rb=None, nb=None, il=None, w8=False, split=False, b8=False, fg=False, plan=None,
-               ng=None, qn=None, pre=False, stats=False):
+               ng=None, qn=None, pre=False, stats=False, skip_rd_stage=False):
     """T1's circular buffers per core for one launch of the (kt, ct2, ntg) plan,
     ([(index, tiles)], [(index, fp32 tiles)]); tiles are bf16 but in T1_W_CBS under `w8` and T1_B8_CBS under `b8`.
     Independent of N: N only sets how many units each core runs. `split` (T1_SPLIT): c_2's two channel tiles become
@@ -2019,12 +2027,15 @@ def t1_cb_plan(kt, ct2, ntg, mask, rb=None, nb=None, il=None, w8=False, split=Fa
     rb = T1_RB if rb is None else rb
     groups, plan_il = plan or t1_plan((kt, ct2, ntg), w8)
     il = plan_il if il is None else il
-    rb = min(rb, il // 4)           # 8 at 32-row units (as before), 4 at 16, 2 at 8
+    ln_batch = bool(T1_LN_BATCH and not pre and not stats and not (T1_LN1 and groups > 1))
+    rb = 4 if ln_batch else min(rb, il // 4)           # 8 at 32-row units (as before), 4 at 16, 2 at 8
     qn, ng = ct2 // groups if qn is None else qn, -(-ntg // groups) if ng is None else ng
+    g_first = int(T1_G_FIRST) if (T1_G_FIRST and not fg and _t1_psig()) else 0
     bf = [(0, 2 * qn * kt),      # [Wp^T | Wg^T] of the group, resident
           (1, il * kt),          # layer_norm(z) of one unit, slot dt * il + row
           (2, 2 * il),           # a / b tiles to the writer, two channel tiles
-          (4, il), (5, il),      # p and sigmoid(g) of one channel tile
+          (4, qn * il if g_first == 2 else il),
+          (5, qn * il if g_first else il),      # p and sigmoid(g)
           (7, max(2, T1_ZPRE) * rb * kt),   # raw z rows, double buffered (T1_ZPRE: deeper)
           (8, kt), (9, kt),      # gamma, beta
           (10, 1),               # 1/K reduce scaler
@@ -2033,7 +2044,7 @@ def t1_cb_plan(kt, ct2, ntg, mask, rb=None, nb=None, il=None, w8=False, split=Fa
         out_mult = 2 if T1_DBL_OUT else 1
         bf[2] = (2, out_mult * il)
         bf += [(21, out_mult * il),  # the reader's a / b channel tile
-               (25, 2 * nb)]         # the reader's gather staging
+               (25, 1 if skip_rd_stage else 2 * nb)]         # the reader's gather staging
     if fg:
         bf = [(i, T1_FGD * t if i in (2, 21) else t) for i, t in bf if i not in (4, 5)]
     if b8 and il == 8:
@@ -2049,7 +2060,8 @@ def t1_cb_plan(kt, ct2, ntg, mask, rb=None, nb=None, il=None, w8=False, split=Fa
                (15, 4)]          # g * m of one block
     if T1_LN1 and groups > 1 and not pre:
         bf += [(20, 2 * kt)]     # xn of one row tile to the writer (T1_LN1), double buffered
-    f32 = [(11, 1), (12, 1), (13, 1), (14, 1), (16, kt), (17, kt)]   # eps, mean, var, rstd, xc, tmp
+    ln_s = 4 if ln_batch else 1
+    f32 = [(11, 1), (12, ln_s), (13, ln_s), (14, ln_s), (16, ln_s * kt), (17, ln_s * kt)]   # eps, mean, var, rstd, xc, tmp
     if stats:
         assert rb * 256 <= 2048
         f32[1] = (12, max(2, T1_ZPRE) * rb)
@@ -2265,7 +2277,10 @@ def _build_t1(x, ln_w, ln_b, wpT, wgT, wgo, outs, grid, ckc, mask, eps, il, nb, 
     w8 = bool(t1_w8(wpT, wgT, wgo))
     groups = t1_plan((kt, ct2, ntg), w8)[0]
     q0, qn, n0, ng = launch or t1_group(ct2, ntg, groups, group)
-    rb = min(T1_RB, il // 4)
+    ln_batch = bool(T1_LN_BATCH and ln1 == 0 and stats is None)
+    ln_fused = bool(T1_LN_FUSED and ln_batch)
+    g_first = int(T1_G_FIRST) if (T1_G_FIRST and not fg and _t1_psig()) else 0
+    rb = 4 if ln_batch else min(T1_RB, il // 4)
     gx, gy = grid
     core_grid = ttnn.CoreRangeSet(
         [ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(gx - 1, gy - 1))])
@@ -2296,7 +2311,9 @@ def _build_t1(x, ln_w, ln_b, wpT, wgT, wgo, outs, grid, ckc, mask, eps, il, nb, 
     abl = [("ABL", str(T1_ABL))] if T1_ABL else []
     if T1_L1_OUTPUT == "ab":
         abl.append(("T1_DIRECT_L1", "1"))
-    if T1_DIRECT_L1_A and outs[0].memory_config() == ttnn.L1_MEMORY_CONFIG and not b8 and not gm:
+    dl1a = bool(T1_DIRECT_L1_A and outs[0].memory_config() == ttnn.L1_MEMORY_CONFIG and not b8 and not gm)
+    skip_rd_stage = bool(dl1a and split and T1_Q_ORDER == 1)
+    if dl1a:
         abl.append(("T1_DIRECT_L1_A", "1"))
     if T1_CPU_GATH:
         abl.append(("T1_CPU_GATH", str(int(T1_CPU_GATH))))
@@ -2304,6 +2321,12 @@ def _build_t1(x, ln_w, ln_b, wpT, wgT, wgo, outs, grid, ckc, mask, eps, il, nb, 
         abl.append(("T1_USTRIDE", str(ncores)))
     if T1_Q_ORDER:
         abl.append(("T1_Q_ORDER", str(int(T1_Q_ORDER))))
+    if ln_batch:
+        abl.append(("T1_LN_BATCH", "1"))
+    if ln_fused:
+        abl.append(("T1_LN_FUSED", "1"))
+    if g_first:
+        abl.append(("T1_G_FIRST", str(g_first)))
     if T1_WFL:
         abl.append(("T1WFL", "1"))
     if _t1_psig():
@@ -2343,7 +2366,7 @@ def _build_t1(x, ln_w, ln_b, wpT, wgT, wgo, outs, grid, ckc, mask, eps, il, nb, 
             math_fidelity=fid, math_approx_mode=approx, fp32_dest_acc_en=True,
             dst_full_sync_en=full))
     bf, f32 = t1_cb_plan(kt, ct2, ntg, "gather" if gm else mask is not None, nb=nb, il=il, w8=w8, split=split, b8=b8, fg=fg, ng=ng, qn=qn,
-                         pre=ln1 == 2, stats=bool(st))
+                         pre=ln1 == 2, stats=bool(st), skip_rd_stage=skip_rd_stage)
     g8 = outs[2].dtype == ttnn.bfloat8_b
     cbs = ([_cb_fmt(i, core_grid, t, ttnn.bfloat8_b)
             if t1_cb_b8(i, w8, b8) or (g8 and i == 19) or (i == 7 and x.dtype == ttnn.bfloat8_b)
