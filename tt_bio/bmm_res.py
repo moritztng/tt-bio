@@ -191,7 +191,8 @@ STATS = [0, 0]   # calls served, calls declined (None returned)
 
 
 def matmul(a, b, compute_kernel_config=None, transpose_a=False, transpose_b=False, budget=L1_BUDGET, max_cores=0,
-           depth=None, abl=0, split=None, b8=None, rot=False, out_dtype=ttnn.bfloat16):
+           depth=None, abl=0, split=None, b8=None, rot=False, out_dtype=ttnn.bfloat16,
+           out_memory_config=None):
     """``a @ b`` over the channel axis as a new bf16 DRAM tensor, or None if the call is outside what the kernel does.
 
     It sums K in an fp32 dest at the caller's fidelity (HiFi4 without a config); a bf16-dest config declines.
@@ -204,13 +205,13 @@ def matmul(a, b, compute_kernel_config=None, transpose_a=False, transpose_b=Fals
     `out_dtype` bfloat8_b packs the fp32 dest straight to bfp8 (`trimul_x8`, `pair_x8`).
     """
     out = _matmul(a, b, compute_kernel_config, transpose_a, transpose_b, budget, max_cores, depth, abl, split,
-                  BRES_B8 if b8 is None else b8, rot, out_dtype)
+                  BRES_B8 if b8 is None else b8, rot, out_dtype, out_memory_config)
     STATS[out is None] += 1
     return out
 
 
 def _matmul(a, b, compute_kernel_config, transpose_a, transpose_b, budget, max_cores, depth, abl, split, b8, rot,
-            out_dtype=ttnn.bfloat16):
+            out_dtype=ttnn.bfloat16, out_memory_config=None):
     from . import ops
     if ops.declines_under_tape("bmm_res", a, b):
         return None
@@ -248,11 +249,13 @@ def _matmul(a, b, compute_kernel_config, transpose_a, transpose_b, budget, max_c
     dev = a.device()
     am, bn = (-1 if transpose_a else -2), (-2 if transpose_b else -1)
     shape = [int(d) for d in a.shape][:-2] + [int(a.shape[am]), int(b.shape[bn])]
+    out_mc = out_memory_config if out_memory_config is not None else ttnn.DRAM_MEMORY_CONFIG
     out = ttnn.allocate_tensor_on_device(ttnn.Shape(shape),
-                                         out_dtype, ttnn.TILE_LAYOUT, dev, ttnn.DRAM_MEMORY_CONFIG)
+                                         out_dtype, ttnn.TILE_LAYOUT, dev, out_mc)
     rot = bool(rot(out) if callable(rot) else rot)
     key = (dev.id(), tuple(sa), tuple(sb), a.dtype, b.dtype, a.memory_config().buffer_type,
-           b.memory_config().buffer_type, transpose_a, transpose_b, ns, depth, fidelity, max_cores, abl, b8, rot, out_dtype)
+           b.memory_config().buffer_type, out.memory_config().buffer_type,
+           transpose_a, transpose_b, ns, depth, fidelity, max_cores, abl, b8, rot, out_dtype)
     if key not in _CACHE:
         _CACHE[key] = _build(a, b, out, C, mt, kt, nt, transpose_a, transpose_b, ns, depth, fidelity, max_cores, abl, b8,
                              rot)
