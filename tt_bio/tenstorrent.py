@@ -9401,11 +9401,18 @@ class LazyWeights(dict):
         return len(fresh)
 
 
+#: Bumped on every program-cache clear. A trace replays the programs it captured, and a clear frees their
+#: binaries, so a capture taken under one generation must never replay under another (TrunkModule's
+#: trunk_trace hung a Galaxy chip doing exactly that, .33 chip 12, 2026-12-16).
+PROGRAM_CACHE_GEN = [0]
+
+
 def _clear_programs(dev) -> None:
     ttnn.synchronize_device(dev)
     dev.disable_and_clear_program_cache()
     dev.enable_program_cache()
     _PROGRAM_CACHE_SHAPES[0] = None
+    PROGRAM_CACHE_GEN[0] += 1
 
 
 def evict_shape_keyed(dev=None) -> tuple[int, int]:
@@ -23042,8 +23049,23 @@ class TrunkModule(TorchWrapper):
         if self.template_module_torch is not None and not noop:
             return None
         shapes = tuple((k, tuple(st[k].shape), st[k].dtype, st[k].layout) for k in self._trace_inputs(st))
-        return (device_generation(), tuple(s.shape), tuple(z.shape), shapes, st["n_msa_arg"],
-                st["padded_msa"], st["padded_seq"], noop)
+        return (device_generation(), PROGRAM_CACHE_GEN[0], tuple(s.shape), tuple(z.shape), shapes,
+                st["n_msa_arg"], st["padded_msa"], st["padded_seq"], noop)
+
+    def release_trunk_trace(self):
+        """Free the capture, the buffers it reads and writes, and its hole."""
+        tr = self.__dict__.pop("_trunk_trace", None)
+        if tr is not None:
+            try:
+                ttnn.release_trace(self.tt_device, tr["tid"])
+            except Exception:  # noqa: BLE001 -- a closed device has released it already
+                pass
+            for t in (tr["s"], tr["z"], *tr["st"].values(), *tr["out"]):
+                if t.is_allocated():
+                    ttnn.deallocate(t)
+        scratch = self.__dict__.pop("_trunk_scratch", None)
+        if scratch is not None:
+            scratch.release()
 
     def _replayed_iteration(self, s, z, st):
         key = self._trace_key(s, z, st)
@@ -23062,7 +23084,10 @@ class TrunkModule(TorchWrapper):
             # Fresh tensors out: the replay's own outputs are rewritten by the next replay, and the caller
             # frees what this returns (the next pass, or `pop_device_z`'s owner).
             return ttnn.clone(tr["out"][0]), ttnn.clone(tr["out"][1])
-        if tr is not None or key in self.__dict__.setdefault("_trunk_trace_failed", set()):
+        if tr is not None:
+            # Another shape, or the program cache was cleared since the capture: its programs are gone.
+            self.release_trunk_trace()
+        if key in self.__dict__.setdefault("_trunk_trace_failed", set()):
             return self._iteration(s, z, st)
         warm = self.__dict__.setdefault("_trunk_trace_warm", {})
         warm[key] = warm.get(key, 0) + 1
