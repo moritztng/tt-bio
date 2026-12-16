@@ -1,0 +1,1046 @@
+{
+ "tree": "/home/ttuser/bzg/bzg-host-floor/tt-bio",
+ "target": "cfcb",
+ "size": 512,
+ "ttnn": "0.68.0",
+ "card": "12",
+ "omp": "2",
+ "affinity": [
+  12,
+  44
+ ],
+ "recycling_steps": 3,
+ "sampling_steps": 200,
+ "missing_stages": [],
+ "main_tid": 2174112,
+ "main_ident": 128066494773056,
+ "started": "2026-12-16T14:54:33Z",
+ "folds": [
+  {
+   "tag": "warm0",
+   "fold_s": 9.526,
+   "main_cpu_s": 6.009,
+   "proc_cpu_s": 10.911,
+   "threads_top": [
+    [
+     6.0,
+     2174112,
+     "python"
+    ],
+    [
+     3.21,
+     2174444,
+     "python"
+    ],
+    [
+     1.01,
+     2174495,
+     "python"
+    ]
+   ],
+   "n_threads": 71,
+   "plddt": 0.306341,
+   "cif_sha256": {
+    "cfcb_512.cif": "6e6133453b43e719"
+   },
+   "aiclk": {
+    "median": 1337,
+    "min": 1318,
+    "max": 1350,
+    "n": 7
+   },
+   "loadavg": [
+    "2.47",
+    "5.29",
+    "6.37"
+   ],
+   "stages": {
+    "state.prepare": {
+     "cpu": 0.26,
+     "self_cpu": 0.26,
+     "wall": 0.265,
+     "n": 1
+    },
+    "to_batch": {
+     "cpu": 0.0,
+     "self_cpu": 0.0,
+     "wall": 0.0,
+     "n": 1
+    },
+    "InputEmbedder.forward": {
+     "cpu": 0.509,
+     "self_cpu": 0.509,
+     "wall": 0.51,
+     "n": 1
+    },
+    "TrunkModule.forward": {
+     "cpu": 3.962,
+     "self_cpu": 3.962,
+     "wall": 4.627,
+     "n": 1
+    },
+    "DistogramModule.forward": {
+     "cpu": 0.117,
+     "self_cpu": 0.117,
+     "wall": 0.117,
+     "n": 1
+    },
+    "AtomDiffusion.sample": {
+     "cpu": 0.636,
+     "self_cpu": 0.636,
+     "wall": 3.304,
+     "n": 1
+    },
+    "PairformerModule.forward": {
+     "cpu": 0.046,
+     "self_cpu": 0.046,
+     "wall": 0.153,
+     "n": 1
+    },
+    "ConfidenceModule.forward": {
+     "cpu": 0.275,
+     "self_cpu": 0.229,
+     "wall": 0.412,
+     "n": 1
+    },
+    "write_result": {
+     "cpu": 0.146,
+     "self_cpu": 0.146,
+     "wall": 0.155,
+     "n": 1
+    }
+   }
+  },
+  {
+   "tag": "warm1",
+   "fold_s": 9.533,
+   "main_cpu_s": 6.015,
+   "proc_cpu_s": 10.917,
+   "threads_top": [
+    [
+     6.02,
+     2174112,
+     "python"
+    ],
+    [
+     3.19,
+     2174444,
+     "python"
+    ],
+    [
+     0.97,
+     2174495,
+     "python"
+    ]
+   ],
+   "n_threads": 71,
+   "plddt": 0.306341,
+   "cif_sha256": {
+    "cfcb_512.cif": "6e6133453b43e719"
+   },
+   "aiclk": {
+    "median": 1350,
+    "min": 1337,
+    "max": 1350,
+    "n": 6
+   },
+   "loadavg": [
+    "2.40",
+    "5.18",
+    "6.32"
+   ],
+   "stages": {
+    "state.prepare": {
+     "cpu": 0.258,
+     "self_cpu": 0.258,
+     "wall": 0.265,
+     "n": 1
+    },
+    "to_batch": {
+     "cpu": 0.0,
+     "self_cpu": 0.0,
+     "wall": 0.0,
+     "n": 1
+    },
+    "InputEmbedder.forward": {
+     "cpu": 0.512,
+     "self_cpu": 0.512,
+     "wall": 0.512,
+     "n": 1
+    },
+    "TrunkModule.forward": {
+     "cpu": 3.968,
+     "self_cpu": 3.968,
+     "wall": 4.634,
+     "n": 1
+    },
+    "DistogramModule.forward": {
+     "cpu": 0.117,
+     "self_cpu": 0.117,
+     "wall": 0.117,
+     "n": 1
+    },
+    "AtomDiffusion.sample": {
+     "cpu": 0.631,
+     "self_cpu": 0.631,
+     "wall": 3.298,
+     "n": 1
+    },
+    "PairformerModule.forward": {
+     "cpu": 0.046,
+     "self_cpu": 0.046,
+     "wall": 0.154,
+     "n": 1
+    },
+    "ConfidenceModule.forward": {
+     "cpu": 0.278,
+     "self_cpu": 0.232,
+     "wall": 0.413,
+     "n": 1
+    },
+    "write_result": {
+     "cpu": 0.147,
+     "self_cpu": 0.147,
+     "wall": 0.155,
+     "n": 1
+    }
+   }
+  },
+  {
+   "tag": "warm2",
+   "fold_s": 9.639,
+   "main_cpu_s": 5.991,
+   "proc_cpu_s": 10.878,
+   "threads_top": [
+    [
+     5.99,
+     2174112,
+     "python"
+    ],
+    [
+     3.21,
+     2174444,
+     "python"
+    ],
+    [
+     0.98,
+     2174495,
+     "python"
+    ]
+   ],
+   "n_threads": 71,
+   "plddt": 0.306341,
+   "cif_sha256": {
+    "cfcb_512.cif": "6e6133453b43e719"
+   },
+   "aiclk": {
+    "median": 1343,
+    "min": 1325,
+    "max": 1350,
+    "n": 6
+   },
+   "loadavg": [
+    "2.26",
+    "5.06",
+    "6.27"
+   ],
+   "stages": {
+    "state.prepare": {
+     "cpu": 0.255,
+     "self_cpu": 0.255,
+     "wall": 0.262,
+     "n": 1
+    },
+    "to_batch": {
+     "cpu": 0.0,
+     "self_cpu": 0.0,
+     "wall": 0.0,
+     "n": 1
+    },
+    "InputEmbedder.forward": {
+     "cpu": 0.499,
+     "self_cpu": 0.499,
+     "wall": 0.499,
+     "n": 1
+    },
+    "TrunkModule.forward": {
+     "cpu": 3.968,
+     "self_cpu": 3.968,
+     "wall": 4.633,
+     "n": 1
+    },
+    "DistogramModule.forward": {
+     "cpu": 0.118,
+     "self_cpu": 0.118,
+     "wall": 0.118,
+     "n": 1
+    },
+    "AtomDiffusion.sample": {
+     "cpu": 0.617,
+     "self_cpu": 0.617,
+     "wall": 3.285,
+     "n": 1
+    },
+    "PairformerModule.forward": {
+     "cpu": 0.046,
+     "self_cpu": 0.046,
+     "wall": 0.152,
+     "n": 1
+    },
+    "ConfidenceModule.forward": {
+     "cpu": 0.282,
+     "self_cpu": 0.236,
+     "wall": 0.42,
+     "n": 1
+    },
+    "write_result": {
+     "cpu": 0.144,
+     "self_cpu": 0.144,
+     "wall": 0.281,
+     "n": 1
+    }
+   }
+  },
+  {
+   "tag": "warm3",
+   "fold_s": 9.491,
+   "main_cpu_s": 5.972,
+   "proc_cpu_s": 10.841,
+   "threads_top": [
+    [
+     5.98,
+     2174112,
+     "python"
+    ],
+    [
+     3.2,
+     2174444,
+     "python"
+    ],
+    [
+     0.97,
+     2174495,
+     "python"
+    ]
+   ],
+   "n_threads": 71,
+   "plddt": 0.306341,
+   "cif_sha256": {
+    "cfcb_512.cif": "6e6133453b43e719"
+   },
+   "aiclk": {
+    "median": 1350,
+    "min": 1337,
+    "max": 1350,
+    "n": 6
+   },
+   "loadavg": [
+    "2.46",
+    "5.01",
+    "6.24"
+   ],
+   "stages": {
+    "state.prepare": {
+     "cpu": 0.249,
+     "self_cpu": 0.249,
+     "wall": 0.254,
+     "n": 1
+    },
+    "to_batch": {
+     "cpu": 0.0,
+     "self_cpu": 0.0,
+     "wall": 0.0,
+     "n": 1
+    },
+    "InputEmbedder.forward": {
+     "cpu": 0.497,
+     "self_cpu": 0.497,
+     "wall": 0.497,
+     "n": 1
+    },
+    "TrunkModule.forward": {
+     "cpu": 3.965,
+     "self_cpu": 3.965,
+     "wall": 4.628,
+     "n": 1
+    },
+    "DistogramModule.forward": {
+     "cpu": 0.117,
+     "self_cpu": 0.117,
+     "wall": 0.117,
+     "n": 1
+    },
+    "AtomDiffusion.sample": {
+     "cpu": 0.615,
+     "self_cpu": 0.615,
+     "wall": 3.288,
+     "n": 1
+    },
+    "PairformerModule.forward": {
+     "cpu": 0.046,
+     "self_cpu": 0.046,
+     "wall": 0.153,
+     "n": 1
+    },
+    "ConfidenceModule.forward": {
+     "cpu": 0.277,
+     "self_cpu": 0.231,
+     "wall": 0.413,
+     "n": 1
+    },
+    "write_result": {
+     "cpu": 0.145,
+     "self_cpu": 0.145,
+     "wall": 0.153,
+     "n": 1
+    }
+   }
+  }
+ ],
+ "cold": {
+  "tag": "cold",
+  "fold_s": 34.817,
+  "main_cpu_s": 7.629,
+  "proc_cpu_s": 19.165,
+  "threads_top": [
+   [
+    7.63,
+    2174112,
+    "python"
+   ],
+   [
+    3.68,
+    2174444,
+    "python"
+   ],
+   [
+    2.0,
+    2174495,
+    "python"
+   ],
+   [
+    0.38,
+    2174275,
+    "python"
+   ],
+   [
+    0.37,
+    2174278,
+    "python"
+   ],
+   [
+    0.36,
+    2174281,
+    "python"
+   ]
+  ],
+  "n_threads": 71,
+  "plddt": 0.306341,
+  "cif_sha256": {
+   "cfcb_512.cif": "6e6133453b43e719"
+  },
+  "aiclk": {
+   "median": 1350,
+   "min": 1325,
+   "max": 1350,
+   "n": 14
+  },
+  "loadavg": [
+   "7.89",
+   "7.59",
+   "7.17"
+  ],
+  "stages": {
+   "state.prepare": {
+    "cpu": 0.33,
+    "self_cpu": 0.33,
+    "wall": 0.336,
+    "n": 1
+   },
+   "to_batch": {
+    "cpu": 0.0,
+    "self_cpu": 0.0,
+    "wall": 0.0,
+    "n": 1
+   },
+   "InputEmbedder.forward": {
+    "cpu": 0.414,
+    "self_cpu": 0.414,
+    "wall": 0.414,
+    "n": 1
+   },
+   "TrunkModule.forward": {
+    "cpu": 4.833,
+    "self_cpu": 4.833,
+    "wall": 7.103,
+    "n": 1
+   },
+   "DistogramModule.forward": {
+    "cpu": 0.12,
+    "self_cpu": 0.12,
+    "wall": 0.12,
+    "n": 1
+   },
+   "AtomDiffusion.sample": {
+    "cpu": 1.219,
+    "self_cpu": 1.219,
+    "wall": 15.749,
+    "n": 1
+   },
+   "PairformerModule.forward": {
+    "cpu": 0.259,
+    "self_cpu": 0.259,
+    "wall": 10.012,
+    "n": 1
+   },
+   "ConfidenceModule.forward": {
+    "cpu": 0.477,
+    "self_cpu": 0.218,
+    "wall": 10.418,
+    "n": 1
+   },
+   "write_result": {
+    "cpu": 0.142,
+    "self_cpu": 0.142,
+    "wall": 0.246,
+    "n": 1
+   }
+  }
+ },
+ "timing_lock_wait_s": 220.0,
+ "loadavg_at_lock": [
+  "2.55",
+  "5.40",
+  "6.42"
+ ],
+ "spy": {
+  "folds": [
+   {
+    "tag": "spy0",
+    "fold_s": 33.944,
+    "main_cpu_s": 5.238,
+    "proc_cpu_s": 11.503,
+    "threads_top": [
+     [
+      5.24,
+      2174112,
+      "python"
+     ],
+     [
+      2.49,
+      2174495,
+      "python"
+     ],
+     [
+      0.71,
+      2174444,
+      "python"
+     ],
+     [
+      0.07,
+      2174281,
+      "python"
+     ],
+     [
+      0.07,
+      2174275,
+      "python"
+     ],
+     [
+      0.06,
+      2174282,
+      "python"
+     ]
+    ],
+    "n_threads": 71,
+    "plddt": 0.306341,
+    "cif_sha256": {
+     "cfcb_512.cif": "6e6133453b43e719"
+    },
+    "aiclk": {
+     "median": 1350,
+     "min": 1350,
+     "max": 1350,
+     "n": 6
+    },
+    "loadavg": [
+     "2.81",
+     "4.77",
+     "6.11"
+    ],
+    "stages": {
+     "state.prepare": {
+      "cpu": 0.428,
+      "self_cpu": 0.428,
+      "wall": 3.563,
+      "n": 1
+     },
+     "to_batch": {
+      "cpu": 0.0,
+      "self_cpu": 0.0,
+      "wall": 0.0,
+      "n": 1
+     },
+     "InputEmbedder.forward": {
+      "cpu": 0.706,
+      "self_cpu": 0.706,
+      "wall": 3.908,
+      "n": 1
+     },
+     "TrunkModule.forward": {
+      "cpu": 2.155,
+      "self_cpu": 2.155,
+      "wall": 10.928,
+      "n": 1
+     },
+     "DistogramModule.forward": {
+      "cpu": 0.109,
+      "self_cpu": 0.109,
+      "wall": 0.434,
+      "n": 1
+     },
+     "AtomDiffusion.sample": {
+      "cpu": 0.969,
+      "self_cpu": 0.969,
+      "wall": 9.415,
+      "n": 1
+     },
+     "PairformerModule.forward": {
+      "cpu": 0.068,
+      "self_cpu": 0.068,
+      "wall": 0.364,
+      "n": 1
+     },
+     "ConfidenceModule.forward": {
+      "cpu": 0.42,
+      "self_cpu": 0.353,
+      "wall": 2.662,
+      "n": 1
+     },
+     "write_result": {
+      "cpu": 0.247,
+      "self_cpu": 0.247,
+      "wall": 0.757,
+      "n": 1
+     }
+    }
+   },
+   {
+    "tag": "spy1",
+    "fold_s": 20.356,
+    "main_cpu_s": 4.733,
+    "proc_cpu_s": 10.969,
+    "threads_top": [
+     [
+      4.73,
+      2174112,
+      "python"
+     ],
+     [
+      3.22,
+      2174444,
+      "python"
+     ],
+     [
+      1.41,
+      2174495,
+      "python"
+     ]
+    ],
+    "n_threads": 71,
+    "plddt": 0.306341,
+    "cif_sha256": {
+     "cfcb_512.cif": "6e6133453b43e719"
+    },
+    "aiclk": {
+     "median": 1350,
+     "min": 1337,
+     "max": 1350,
+     "n": 6
+    },
+    "loadavg": [
+     "2.89",
+     "4.66",
+     "6.04"
+    ],
+    "stages": {
+     "state.prepare": {
+      "cpu": 0.423,
+      "self_cpu": 0.423,
+      "wall": 3.165,
+      "n": 1
+     },
+     "to_batch": {
+      "cpu": 0.0,
+      "self_cpu": 0.0,
+      "wall": 0.0,
+      "n": 1
+     },
+     "InputEmbedder.forward": {
+      "cpu": 0.587,
+      "self_cpu": 0.587,
+      "wall": 3.676,
+      "n": 1
+     },
+     "TrunkModule.forward": {
+      "cpu": 2.445,
+      "self_cpu": 2.445,
+      "wall": 9.219,
+      "n": 1
+     },
+     "DistogramModule.forward": {
+      "cpu": 0.113,
+      "self_cpu": 0.113,
+      "wall": 0.113,
+      "n": 1
+     },
+     "AtomDiffusion.sample": {
+      "cpu": 0.623,
+      "self_cpu": 0.623,
+      "wall": 3.297,
+      "n": 1
+     },
+     "PairformerModule.forward": {
+      "cpu": 0.046,
+      "self_cpu": 0.046,
+      "wall": 0.152,
+      "n": 1
+     },
+     "ConfidenceModule.forward": {
+      "cpu": 0.278,
+      "self_cpu": 0.232,
+      "wall": 0.411,
+      "n": 1
+     },
+     "write_result": {
+      "cpu": 0.144,
+      "self_cpu": 0.144,
+      "wall": 0.153,
+      "n": 1
+     }
+    }
+   }
+  ],
+  "rc": 0,
+  "stderr": "",
+  "raw": "/home/ttuser/bzg/bzg-host-floor/out/n1_c12.spy.txt",
+  "summary": {
+   "threads": [
+    [
+     "thread (2174112): MainThread",
+     6251
+    ],
+    [
+     "thread (2198544): Thread-6 (sample_aiclk)",
+     3168
+    ],
+    [
+     "thread (2199191): Thread-7 (sample_aiclk)",
+     1599
+    ]
+   ],
+   "main_buckets": [
+    [
+     "torch:host",
+     5084
+    ],
+    [
+     "ttnn:dispatch",
+     1020
+    ],
+    [
+     "wait:finish/read",
+     145
+    ],
+    [
+     "wait:issue-queue-full",
+     2
+    ]
+   ],
+   "main_leaves": [
+    [
+     "at::TensorIteratorBase::for_each;0x7479cc41ca9d;0x7479cc41e02e",
+     305
+    ],
+    [
+     "at::TensorIteratorBase::serial_for_each;at::internal::serial_for_each;c10::function_ref<void",
+     240
+    ],
+    [
+     "GOMP_parallel;0x7479cc41c19a;0x7479cc41de66",
+     228
+    ],
+    [
+     "std::__basic_future<void>::_M_get_result;std::__atomic_futex_unsigned_base::_M_futex_wait_until;syscall",
+     205
+    ],
+    [
+     "mkl_blas_sgemm_omp_driver_v1;0x7479cc41ca9d;0x7479cc41e02e",
+     189
+    ],
+    [
+     "at::internal::invoke_parallel<at::parallel_for<at::TensorIteratorBase::for_each(c10::function_ref<void;at::TensorIteratorBase::serial_for_each;c10::function_ref<void",
+     167
+    ],
+    [
+     "std::condition_variable::wait;pthread_cond_wait;0x7479cdc91007",
+     145
+    ],
+    [
+     "_call_impl;forward;mkl_blas_def_sgemm_kernel_0_zen",
+     123
+    ],
+    [
+     "__call__;from_torch;bfloat16::from_float",
+     85
+    ],
+    [
+     "fused_in_ln;_t1_launches;_build_t1",
+     78
+    ],
+    [
+     "__call__;tf::Notifier::notify;syscall",
+     72
+    ],
+    [
+     "GOMP_parallel;mkl_blas_sgemm_omp_driver_v1._omp_fn.0;mkl_blas_def_sgemm_mscale",
+     67
+    ],
+    [
+     "__call__;ttnn::creation_detail::full_impl<bfloat16>;0x7479cdda6ffa",
+     61
+    ],
+    [
+     "sgemm_;mkl_blas_sgemm;mkl_blas_def_xsgemmger",
+     50
+    ],
+    [
+     "from_torch;convert_layout_row_major_to_tile_nfaces<float>;0x7479cdda707d",
+     47
+    ],
+    [
+     "__call__;from_torch;tt::tt_metal::tensor_impl::encode_tensor_data<float>",
+     43
+    ],
+    [
+     "single_to_keys;einsum;mkl_blas_def_sgemm_kernel_0_zen",
+     41
+    ],
+    [
+     "mkl_blas_def_xsgemm;mkl_blas_def_xsgemm_bdz;mkl_blas_def_sgemm_pst",
+     39
+    ],
+    [
+     "dump_atoms;write;write",
+     39
+    ],
+    [
+     "c10::intrusive_ptr<c10::StorageImpl, c10::detail::intrusive_target_default_null_type<c10::StorageImpl> >::reset_not_null_;free;munmap",
+     35
+    ],
+    [
+     "_inplace_guarded;<lambda>;_multiply",
+     33
+    ],
+    [
+     "read;tt::tt_metal::tensor_impl::allocate_host_buffer;0x7479cdda6ffa",
+     31
+    ],
+    [
+     "write;write;_repr",
+     30
+    ],
+    [
+     "__call__;from_torch;tt::tt_metal::tensor_impl::detail::transform_buffers<float, bfloat16>(tt::tt_metal::TensorSpec const&, tt::tt_metal::DistributedHostBuffer const&)::{lambda(tt::tt_metal::HostBuffer const&)#1}::operator() const",
+     30
+    ],
+    [
+     "at::native::AVX2::reduced_float_copy_kernel;GOMP_parallel;at::internal::invoke_parallel<at::parallel_for<at::native::AVX2::reduced_float_copy_kernel(at::TensorIteratorBase&, bool)::{lambda()#1}::operator()() const::{lambda()#2}::operator()() const::{lambda(long, long)#1}>(long, long, long, at::native::AVX2::reduced_float_copy_kernel(at::TensorIteratorBase&, bool)::{lambda()#1}::operator()() const::{lambda()#2}::operator()() const::{lambda(long, long)#1} const&)::{lambda(long, long)#1}>",
+     25
+    ],
+    [
+     "_call_impl;forward;mkl_blas_def_sgemm_scopy_right4_bdz",
+     25
+    ],
+    [
+     "_t1_in;fused_in_ln;_t1_launches",
+     23
+    ],
+    [
+     "_t1_launches;_build_t1;tsl::detail_robin_hash::robin_hash<std::pair<void*, void*>, tsl::robin_map<void*, void*, nanobind::detail::ptr_hash, std::equal_to<void*>, std::allocator<std::pair<void*, void*> >, false, tsl::rh::power_of_two_growth_policy<(unsigned long)2> >::KeySelect, tsl::robin_map<void*, void*, nanobind::detail::ptr_hash, std::equal_to<void*>, std::allocator<std::pair<void*, void*> >, false, tsl::rh::power_of_two_growth_policy<(unsigned long)2> >::ValueSelect, nanobind::detail::ptr_hash, std::equal_to<void*>, std::allocator<std::pair<void*, void*> >, false, tsl::rh::power_of_two_growth_policy<(unsigned long)2> >::insert_impl<void*, std::piecewise_construct_t const&, std::tuple<void*&&>, std::tuple<nanobind::detail::nb_inst*&> >",
+     22
+    ],
+    [
+     "at::native::nonzero_out_cpu(at::Tensor const&, at::Tensor&)::{lambda()#2}::operator()() const::{lambda()#14}::operator()() const::{lambda(long, long)#1}::operator() const;at::TensorIteratorBase::serial_for_each;c10::function_ref<void",
+     22
+    ],
+    [
+     "at::native::(anonymous namespace)::LayerNormKernelImpl;0x7479cc41ca9d;0x7479cc41e02e",
+     21
+    ],
+    [
+     "to_torch;tt::tt_metal::tensor_impl::decode_tensor_data<bfloat16>;0x7479cdda6ba8",
+     21
+    ],
+    [
+     "at::native::(anonymous namespace)::softmax_lastdim_kernel_impl;GOMP_parallel;at::internal::invoke_parallel<at::parallel_for<at::native::(anonymous namespace)::_vec_softmax_lastdim<float>(float const*, float*, long, long)::{lambda(long, long)#1}>(long, long, long, at::native::(anonymous namespace)::_vec_softmax_lastdim<float>(float const*, float*, long, long)::{lambda(long, long)#1} const&)::{lambda(long, long)#1}>",
+     20
+    ],
+    [
+     "weighted_rigid_align;broadcast_shapes;_broadcast_shapes",
+     19
+    ],
+    [
+     "GOMP_parallel;fbgemm::radix_sort_parallel<long, long>;0x7479cc41e02e",
+     19
+    ],
+    [
+     "_build_t1;0x7ffdcbe7c260;nanobind::detail::nb_type_get_implicit",
+     18
+    ],
+    [
+     "at::TensorIteratorBase::parallel_reduce;0x7479cc41ca9d;0x7479cc41e02e",
+     17
+    ],
+    [
+     "_t1_launches;_build_t1;t1_split",
+     17
+    ],
+    [
+     "process;process_atom_features;<listcomp>",
+     17
+    ],
+    [
+     "at::native::(anonymous namespace)::LayerNormKernelImpl;GOMP_parallel;at::internal::invoke_parallel<at::parallel_for<at::native::(anonymous namespace)::LayerNormKernelImplInternal<float, 0>(at::Tensor const&, at::Tensor const&, at::Tensor const&, long, long, float, at::Tensor*, at::Tensor*, at::Tensor*)::{lambda(long, long)#1}>(long, long, long, at::native::(anonymous namespace)::LayerNormKernelImplInternal<float, 0>(at::Tensor const&, at::Tensor const&, at::Tensor const&, long, long, float, at::Tensor*, at::Tensor*, at::Tensor*)::{lambda(long, long)#1} const&)::{lambda(long, long)#1}>",
+     17
+    ],
+    [
+     "at::TensorIteratorBase::for_each;0x7479cc41ca9d;0x7479cc41e10f",
+     16
+    ]
+   ],
+   "main_py_innermost": [
+    [
+     "__call__",
+     1460
+    ],
+    [
+     "forward",
+     1016
+    ],
+    [
+     "_build_t1",
+     308
+    ],
+    [
+     "einsum",
+     275
+    ],
+    [
+     "from_torch",
+     256
+    ],
+    [
+     "<listcomp>",
+     206
+    ],
+    [
+     "process_atom_features",
+     185
+    ],
+    [
+     "weighted_rigid_align",
+     106
+    ],
+    [
+     "quaternion_to_matrix",
+     104
+    ],
+    [
+     "_t1_launches",
+     67
+    ],
+    [
+     "sample",
+     66
+    ],
+    [
+     "write",
+     58
+    ],
+    [
+     "layer_norm",
+     58
+    ],
+    [
+     "pad",
+     58
+    ],
+    [
+     "index_features",
+     51
+    ],
+    [
+     "center_random_augmentation",
+     51
+    ],
+    [
+     "<genexpr>",
+     50
+    ],
+    [
+     "relu",
+     49
+    ],
+    [
+     "_clear_programs",
+     48
+    ],
+    [
+     "fused_tail_ln",
+     44
+    ],
+    [
+     "_multiply",
+     43
+    ],
+    [
+     "sdpa",
+     43
+    ],
+    [
+     "compute_ptms",
+     42
+    ],
+    [
+     "permute_back_pk",
+     41
+    ],
+    [
+     "<lambda>",
+     40
+    ],
+    [
+     "_repr",
+     36
+    ],
+    [
+     "to_torch",
+     35
+    ],
+    [
+     "random_quaternions",
+     34
+    ],
+    [
+     "get_atoms",
+     32
+    ],
+    [
+     "_to_torch",
+     32
+    ]
+   ]
+  }
+ }
+}
