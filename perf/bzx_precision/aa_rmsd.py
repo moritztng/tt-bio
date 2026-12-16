@@ -3,7 +3,7 @@ fit on that atom set, over the reference-resolved residues of both chains (grade
 inputs without truth). Usage: aa_rmsd.py RUN BASE TEST[,TEST...] [--data ~/spd-data]"""
 import sys, statistics as st
 from pathlib import Path
-sys.path.insert(0, str(Path(__file__).resolve().parent / 'perf' / 'spd'))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'spd'))
 from grade import SET, chains, ref_keys, rmsd  # noqa: E402
 import numpy as np
 data = Path('~/spd-data').expanduser()
