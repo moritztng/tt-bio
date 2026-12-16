@@ -1902,10 +1902,14 @@ T1_SPLIT = {(12, 16, 12): 1, (8, 16, 8): 1}
 # c512 (four channel-group launches): the whole module (T1 + einsum + tail) under OpenDDE's Blackhole
 # normal set, qb2 p300 chip at 1118-1318 MHz in-loop, output torch.equal: 5.44 -> 4.76 ms at 256 tokens,
 # 15.7 -> 15.5 at 512, both orientations (perf/opendde_v2/wcfuse/t1mc.py).
-T1_MCAST = {(12, 16, 12): 1, (10, 20, 10): 1, (14, 28, 14): 1, (8, 16, 8): 2, (16, 32, 16): 1, (12, 24, 12): 1}
+# Boltz-2's c_z 128 (4, 8, 4), the module under boltz2.BH_LEVERS_NORMAL, Galaxy BH chip at 1331-1350 MHz, output
+# torch.equal, two runs (perf/opendde_v2/wcfuse/t1mc.py --model boltz2, 15 and 61 reps): 512 start 3.994 -> 3.973 ms,
+# end 3.953 -> 3.932 (the 15-rep run -0.005 and -0.049). Small and steady; capped at the sizes measured.
+T1_MCAST = {(12, 16, 12): 1, (10, 20, 10): 1, (14, 28, 14): 1, (8, 16, 8): 2, (16, 32, 16): 1, (12, 24, 12): 1,
+            (4, 8, 4): 1}
 # Largest token count a key multicasts at. c512 at 1024 tokens (trimul_t1_3g, one process, interleaved, qb2 c1 at
 # 1093-1150 MHz, output torch.equal): 62.4 -> 63.7 ms and 63.4 -> 64.8 ms with the multicast, so it stops at 512.
-T1_MCAST_SMAX = {(16, 32, 16): 512}
+T1_MCAST_SMAX = {(16, 32, 16): 512, (4, 8, 4): 512}
 
 
 def _t1_knob(knob, key, default):
