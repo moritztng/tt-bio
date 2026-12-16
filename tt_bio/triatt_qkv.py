@@ -529,14 +529,20 @@ def _tail_wmc(o, grid) -> bool:
     return grid[0] * grid[1] > 1 and rows <= TAIL_WMC_MAX_ROWS and lever("triatt_tail_wmc")
 
 
-def _tail_t_pipe(o) -> int:
-    """z^T ring depth for o's tail under triatt_tail_t_pipe (0 = the lever is off)."""
+def _tail_t_pipe(o, w, z, bias) -> int:
+    """z^T ring depth for o's tail into `z` under triatt_tail_t_pipe (0 = the lever is off): 2 up to
+    TAIL_T_PIPE2_MAX_ROWS, and above it wherever depth 2 keeps the unit's b rows. What lost above it at c_z 512 was
+    the narrower block depth 2 forced (R 16 -> 8); Boltz-2's c_z 128 at 512 keeps R 32 and the ending tail drops
+    1.554 -> 1.344 ms a call against depth 1's 1.485 (perf/bzx_roof/r2a_tailt.py, BH p300c, 1350 MHz, torch.equal)."""
     from .tenstorrent import lever
     if TAIL_T_PIPE is not None:
         return TAIL_T_PIPE
     if not lever("triatt_tail_t_pipe"):
         return 0
-    return 2 if int(o.padded_shape[0]) * int(o.padded_shape[2]) <= TAIL_T_PIPE2_MAX_ROWS else 1
+    if int(o.padded_shape[0]) * int(o.padded_shape[2]) <= TAIL_T_PIPE2_MAX_ROWS:
+        return 2
+    r2 = _tail_t_rows(o, w, z, bias, ring=2)
+    return 2 if r2 and r2 == _tail_t_rows(o, w, z, bias, ring=1) else 1
 
 
 # Above this many output rows, triatt_tail_pg's faster compute paces against startzt's 1 MB-stride partial-tile
@@ -571,7 +577,7 @@ TAIL_NBANK = None
 
 def _build_tail(o, g, w, out, ckc, grid, resid, brows=None, trans=0, wmc=False, zt=None, zt_rows=0, pg=False,
                 nbank=False):
-    pipe = _tail_t_pipe(o) if trans else 0
+    pipe = _tail_t_pipe(o, w, out, brows) if trans else 0
     from .trimul_tail import _mcast_args
     B, kt, St = int(o.padded_shape[0]), int(o.padded_shape[1]), int(o.padded_shape[2]) // TILE
     nt = int(w.shape[-1]) // TILE
@@ -646,7 +652,7 @@ def _build_tail(o, g, w, out, ckc, grid, resid, brows=None, trans=0, wmc=False, 
     return {"kernels": [reader, writer, compute], "cbs": cbs, "mc": mc, "sems": sems}
 
 
-def _tail_t_rows(o, w, z, bias) -> int:
+def _tail_t_rows(o, w, z, bias, ring=None) -> int:
     """b rows per unit (32, 16 or 8) when `z` is the transposed pair `[1?, S, B, N]` of o's `[B, H, S, 32]`,
     the widest block that fits in L1; 0 when none does. The stage is R row tiles of Nt, so a wide pair
     takes a narrower block: at 320 channels the 32-row block is 558 tiles (1.14 MB), 16 rows 398. Every R
@@ -662,7 +668,7 @@ def _tail_t_rows(o, w, z, bias) -> int:
     if not (pz[-3:] == [po[2], po[0], nt * TILE] and all(d == 1 for d in pz[:-3]) and po[0] % TILE == 0):
         return 0
     free = _free_l1(o.device()) if lever("triatt_tail_free") else 0.75 * _l1_bank_bytes()
-    ring = max(_tail_t_pipe(o), 1)
+    ring = ring or max(_tail_t_pipe(o, w, z, bias), 1)
     for r in (TAIL_T_R,) if TAIL_T_R else (TILE, 16, 8):
         # c_0 Wo, c_1/c_2/c_4 o, g and o*g, c_16 the stage, c_6 the float32 projection (2 bf16 tiles each),
         # c_3/c_18 z rows and the shuffle (`ring` channel tiles each), c_17 the sums, c_7 the bias rows
@@ -739,7 +745,7 @@ def gated_out_proj(o, g, w, ckc, resid=None, bias=None, resid_t=None, out_t=None
     nbank = bool(trans and (pg if TAIL_NBANK is None else TAIL_NBANK))
     key = (str(o.padded_shape), str(g.padded_shape), str(g.dtype), str(w.padded_shape), str(out.padded_shape), grid,
            G.ckc_args(ckc), resid is not None, bias is not None, TAIL_SIGPOLY, TAIL_RNE, TAIL_KB1,
-           trans, zt_rows, TAIL_ABL, TAIL_PG_SEQ, _tail_t_pipe(o) if trans else 0, pg,
+           trans, zt_rows, TAIL_ABL, TAIL_PG_SEQ, _tail_t_pipe(o, w, resid_t, bias) if trans else 0, pg,
            _tail_wmc(o, grid), nbank)
     entry = _TAIL_CACHE.get(key)
     if entry is None:
