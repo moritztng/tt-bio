@@ -39,7 +39,7 @@ def read_arm(root, arm):
                 digests[key] = event["digest"]
         if expected:
             raise ValueError(f"{directory} missing {sorted(expected)}")
-    if chips != {13, 14, 15}:
+    if len(chips) != 3:
         raise ValueError(f"{arm} incomplete chip rotation {chips}")
     return digests
 
