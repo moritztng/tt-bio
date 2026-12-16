@@ -61,14 +61,18 @@ def main() -> int:
     seq: dict = {m: [] for m in (*MODULES, "other")}
     cur, rep, nprog = "other", 0, {m: 0 for m in per_mod}
     span0 = span1 = None
+    marks = []
     for kind, k, r in region:
         if kind == "mark":
-            if k >= 4 and k % 2 == 0:
-                cur = MODULES[(k - 4) // 2]
-            elif k >= 5:
-                if MODULES[(k - 5) // 2] == "transition_s":
+            marks.append(k)
+            if cur != "other":                       # inside module m: the run opens with its end
+                m = MODULES.index(cur)
+                if MODULES[m] == "transition_s":
                     rep += 1
+                k -= 5 + 2 * m
                 cur = "other"
+            if k >= 4:                               # what is left (or the whole run) starts one
+                cur = MODULES[(k - 4) // 2]
             continue
         d = num(r, "DEVICE KERNEL DURATION [ns]") / 1e3
         per_mod[cur] += d
@@ -79,7 +83,7 @@ def main() -> int:
                              "fid": r.get("MATH FIDELITY", ""),
                              "cbwait_us": round(num(r, "DEVICE COMPUTE CB WAIT FRONT [ns]") / 1e3, 1),
                              "attr": (r.get("ATTRIBUTES") or "")[:160]})
-    out = {"csv": csvs[-1], "reps_seen": rep,
+    out = {"csv": csvs[-1], "reps_seen": rep, "mark_runs": marks[:40],
            "module_device_ms_per_rep": {m: round(v / a.reps / 1e3, 4) for m, v in per_mod.items()},
            "programs_per_rep": {m: v / a.reps for m, v in nprog.items()},
            "total_device_ms_per_rep": round(sum(per_mod.values()) / a.reps / 1e3, 4),

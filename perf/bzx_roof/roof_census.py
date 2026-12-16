@@ -189,6 +189,8 @@ def main() -> int:
         ttnn.synchronize_device(dev)
         return layer(*ar, **kwargs)
 
+    scope = T.lever_scope(holders[0]._levers)   # the model's own set, as under_lever_scope gives a fold
+    scope.__enter__()
     for _ in range(3):
         call()
     ttnn.synchronize_device(dev)
@@ -204,6 +206,7 @@ def main() -> int:
             ttnn.synchronize_device(dev)
             layer_s.append(time.perf_counter() - s)
     fence()
+    scope.__exit__(None, None, None)
     for r in restores:
         r()
     OUT["aiclk"] = {k: v for k, v in (clk.summary().get(0) or {}).items()}

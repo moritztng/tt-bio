@@ -1,0 +1,93 @@
+{
+ "env": {
+  "started": "2026-12-16T02:42:59+0000",
+  "mode": "profile",
+  "card": "0",
+  "reps": 3,
+  "size": 512,
+  "commit": "0b6b70d3d",
+  "ttnn": "/home/ttuser/tt-metal-b2z/ttnn/ttnn/__init__.py",
+  "add_levers": "",
+  "loadavg": [
+   "3.07",
+   "3.23",
+   "2.81"
+  ],
+  "levers": [
+   "adaln_mod",
+   "atom_kvw",
+   "atom_l1",
+   "atomp_dev",
+   "dit_qkvf",
+   "dit_qkvf_h4",
+   "dit_sdpa32",
+   "opm_jd",
+   "pair_x8t",
+   "silu_f32",
+   "transition_ws",
+   "triatt_k1",
+   "triatt_ln",
+   "triatt_tail",
+   "trimul_ibw",
+   "trimul_t2",
+   "trimul_tail",
+   "trimul_x8",
+   "trunk_hifi3",
+   "ws_resid"
+  ]
+ },
+ "precursor_s": 1.576,
+ "arg_shapes": [
+  [
+   1,
+   512,
+   384
+  ],
+  [
+   1,
+   512,
+   512,
+   128
+  ],
+  [
+   1,
+   512,
+   512
+  ],
+  [
+   1,
+   1,
+   1,
+   512
+  ],
+  [
+   1,
+   1,
+   1,
+   512
+  ],
+  "NoneType",
+  "NoneType",
+  "NoneType"
+ ],
+ "kwargs": {},
+ "module_types": {
+  "trimul": "TriangleMultiplication",
+  "triatt": "TriangleAttention",
+  "transition_z": "Transition",
+  "apb": "AttentionPairBias"
+ },
+ "aiclk": {
+  "min": 1337,
+  "max": 1337,
+  "median": 1337,
+  "n": 1
+ },
+ "layer_synced_ms": [
+  23.694,
+  24.039,
+  23.55
+ ],
+ "layer_synced_ms_median": 23.694,
+ "finished": "2026-12-16T02:43:07+0000"
+}

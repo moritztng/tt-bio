@@ -1,5 +1,5 @@
 #!/bin/bash
-# bzx-trunk-roof chain1: per-module device profile + synced walls of one trunk PairformerLayer at 512
+# bzx-trunk-roof chain2: per-module device profile + synced walls of one trunk PairformerLayer at 512
 WT=/home/ttuser/.coworker/wt/bzx-trunk-roof
 cd $WT
 OUTD=$WT/perf/bzx_roof/out; mkdir -p $OUTD
@@ -26,4 +26,4 @@ prof base ""
 prof stack $STACK
 wall base ""
 wall stack $STACK
-echo "chain1 done $(date -u +%FT%TZ)"
+echo "chain2 done $(date -u +%FT%TZ)"

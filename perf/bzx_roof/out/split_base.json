@@ -1,0 +1,1051 @@
+{
+ "csv": "out/prof_base/reports/2026_12_16_02_43_18/ops_perf_results_2026_12_16_02_43_18.csv",
+ "reps_seen": 3,
+ "mark_runs": [
+  4,
+  11,
+  15,
+  19,
+  23,
+  13,
+  14,
+  15,
+  16,
+  17,
+  4,
+  11,
+  15,
+  19,
+  23,
+  13,
+  14,
+  15,
+  16,
+  17,
+  4,
+  11,
+  15,
+  19,
+  23,
+  13,
+  14,
+  15,
+  16,
+  17
+ ],
+ "module_device_ms_per_rep": {
+  "trimul_out": 4.9041,
+  "trimul_in": 5.0297,
+  "triatt_start": 3.0148,
+  "triatt_end": 3.8639,
+  "transition_z": 4.709,
+  "apb": 0.9628,
+  "transition_s": 0.0615,
+  "other": 0.3616
+ },
+ "programs_per_rep": {
+  "trimul_out": 9.0,
+  "trimul_in": 9.0,
+  "triatt_start": 4.0,
+  "triatt_end": 4.0,
+  "transition_z": 68.0,
+  "apb": 16.0,
+  "transition_s": 5.0,
+  "other": 8.0
+ },
+ "total_device_ms_per_rep": 22.9074,
+ "seq_rep1": {
+  "trimul_out": [
+   {
+    "op": "LayerNormDeviceOperation",
+    "us": 495.64,
+    "cores": 110,
+    "fid": "HiFi3",
+    "cbwait_us": 0.0,
+    "attr": "{'compute_kernel_config': 'ComputeKernelConfig(math_fidelity=HiFi3;math_approx_mode=0;fp32_dest_acc_en=1;packer_l1_acc=1;dst_full_sync_en=0;throttle_level=Throt"
+   },
+   {
+    "op": "GenericOpDeviceOperation",
+    "us": 1442.57,
+    "cores": 110,
+    "fid": "HiFi3",
+    "cbwait_us": 0.0,
+    "attr": "{'num_mesh_programs': '1'}"
+   },
+   {
+    "op": "GenericOpDeviceOperation",
+    "us": 582.83,
+    "cores": 110,
+    "fid": "HiFi4",
+    "cbwait_us": 0.0,
+    "attr": "{'num_mesh_programs': '1'}"
+   },
+   {
+    "op": "GenericOpDeviceOperation",
+    "us": 636.67,
+    "cores": 110,
+    "fid": "HiFi4",
+    "cbwait_us": 0.0,
+    "attr": "{'num_mesh_programs': '1'}"
+   },
+   {
+    "op": "CopyDeviceOperation",
+    "us": 2.69,
+    "cores": 110,
+    "fid": "",
+    "cbwait_us": 0.0,
+    "attr": "{'backwards': 'false'; 'output_dtype': 'DataType::BFLOAT16'; 'output_mem_config': 'MemoryConfig(memory_layout=TensorMemoryLayout::INTERLEAVED;buffer_type=Buffer"
+   },
+   {
+    "op": "BinaryNgDeviceOperation",
+    "us": 191.48,
+    "cores": 110,
+    "fid": "HiFi4",
+    "cbwait_us": 0.0,
+    "attr": "{'binary_op_type': 'BinaryOpType::MUL'; 'compute_kernel_config': 'std::nullopt'; 'dtype': 'DataType::BFLOAT16'; 'input_dtype': 'DataType::BFLOAT16'; 'is_quant_o"
+   },
+   {
+    "op": "MatmulDeviceOperation",
+    "us": 714.08,
+    "cores": 64,
+    "fid": "HiFi3",
+    "cbwait_us": 0.0,
+    "attr": "{'bcast_batch': 'false'; 'compute_kernel_config': 'ComputeKernelConfig(math_fidelity=HiFi3;math_approx_mode=0;fp32_dest_acc_en=1;packer_l1_acc=1;dst_full_sync_e"
+   },
+   {
+    "op": "GenericOpDeviceOperation",
+    "us": 185.13,
+    "cores": 110,
+    "fid": "HiFi4",
+    "cbwait_us": 0.0,
+    "attr": "{'num_mesh_programs': '1'}"
+   },
+   {
+    "op": "GenericOpDeviceOperation",
+    "us": 720.36,
+    "cores": 110,
+    "fid": "HiFi3",
+    "cbwait_us": 0.0,
+    "attr": "{'num_mesh_programs': '1'}"
+   }
+  ],
+  "trimul_in": [
+   {
+    "op": "LayerNormDeviceOperation",
+    "us": 520.49,
+    "cores": 110,
+    "fid": "HiFi3",
+    "cbwait_us": 0.0,
+    "attr": "{'compute_kernel_config': 'ComputeKernelConfig(math_fidelity=HiFi3;math_approx_mode=0;fp32_dest_acc_en=1;packer_l1_acc=1;dst_full_sync_en=0;throttle_level=Throt"
+   },
+   {
+    "op": "GenericOpDeviceOperation",
+    "us": 1435.69,
+    "cores": 110,
+    "fid": "HiFi3",
+    "cbwait_us": 0.0,
+    "attr": "{'num_mesh_programs': '1'}"
+   },
+   {
+    "op": "GenericOpDeviceOperation",
+    "us": 582.82,
+    "cores": 110,
+    "fid": "HiFi4",
+    "cbwait_us": 0.0,
+    "attr": "{'num_mesh_programs': '1'}"
+   },
+   {
+    "op": "GenericOpDeviceOperation",
+    "us": 633.53,
+    "cores": 110,
+    "fid": "HiFi4",
+    "cbwait_us": 0.0,
+    "attr": "{'num_mesh_programs': '1'}"
+   },
+   {
+    "op": "CopyDeviceOperation",
+    "us": 2.65,
+    "cores": 110,
+    "fid": "",
+    "cbwait_us": 0.0,
+    "attr": "{'backwards': 'false'; 'output_dtype': 'DataType::BFLOAT16'; 'output_mem_config': 'MemoryConfig(memory_layout=TensorMemoryLayout::INTERLEAVED;buffer_type=Buffer"
+   },
+   {
+    "op": "BinaryNgDeviceOperation",
+    "us": 191.49,
+    "cores": 110,
+    "fid": "HiFi4",
+    "cbwait_us": 0.0,
+    "attr": "{'binary_op_type': 'BinaryOpType::MUL'; 'compute_kernel_config': 'std::nullopt'; 'dtype': 'DataType::BFLOAT16'; 'input_dtype': 'DataType::BFLOAT16'; 'is_quant_o"
+   },
+   {
+    "op": "MatmulDeviceOperation",
+    "us": 724.75,
+    "cores": 64,
+    "fid": "HiFi3",
+    "cbwait_us": 0.0,
+    "attr": "{'bcast_batch': 'false'; 'compute_kernel_config': 'ComputeKernelConfig(math_fidelity=HiFi3;math_approx_mode=0;fp32_dest_acc_en=1;packer_l1_acc=1;dst_full_sync_e"
+   },
+   {
+    "op": "GenericOpDeviceOperation",
+    "us": 189.39,
+    "cores": 110,
+    "fid": "HiFi4",
+    "cbwait_us": 0.0,
+    "attr": "{'num_mesh_programs': '1'}"
+   },
+   {
+    "op": "GenericOpDeviceOperation",
+    "us": 721.2,
+    "cores": 110,
+    "fid": "HiFi3",
+    "cbwait_us": 0.0,
+    "attr": "{'num_mesh_programs': '1'}"
+   }
+  ],
+  "triatt_start": [
+   {
+    "op": "GenericOpDeviceOperation",
+    "us": 1178.54,
+    "cores": 110,
+    "fid": "HiFi3",
+    "cbwait_us": 0.0,
+    "attr": "{'num_mesh_programs': '1'}"
+   },
+   {
+    "op": "BinaryNgDeviceOperation",
+    "us": 16.05,
+    "cores": 110,
+    "fid": "HiFi4",
+    "cbwait_us": 0.0,
+    "attr": "{'binary_op_type': 'BinaryOpType::ADD'; 'compute_kernel_config': 'std::nullopt'; 'dtype': 'DataType::BFLOAT16'; 'input_dtype': 'DataType::BFLOAT16'; 'is_quant_o"
+   },
+   {
+    "op": "GenericOpDeviceOperation",
+    "us": 1096.18,
+    "cores": 110,
+    "fid": "HiFi2",
+    "cbwait_us": 0.0,
+    "attr": "{'num_mesh_programs': '1'}"
+   },
+   {
+    "op": "GenericOpDeviceOperation",
+    "us": 730.78,
+    "cores": 110,
+    "fid": "HiFi3",
+    "cbwait_us": 0.0,
+    "attr": "{'num_mesh_programs': '1'}"
+   }
+  ],
+  "triatt_end": [
+   {
+    "op": "GenericOpDeviceOperation",
+    "us": 1266.9,
+    "cores": 110,
+    "fid": "HiFi3",
+    "cbwait_us": 0.0,
+    "attr": "{'num_mesh_programs': '1'}"
+   },
+   {
+    "op": "BinaryNgDeviceOperation",
+    "us": 15.46,
+    "cores": 110,
+    "fid": "HiFi4",
+    "cbwait_us": 0.0,
+    "attr": "{'binary_op_type': 'BinaryOpType::ADD'; 'compute_kernel_config': 'std::nullopt'; 'dtype': 'DataType::BFLOAT16'; 'input_dtype': 'DataType::BFLOAT16'; 'is_quant_o"
+   },
+   {
+    "op": "GenericOpDeviceOperation",
+    "us": 1095.77,
+    "cores": 110,
+    "fid": "HiFi2",
+    "cbwait_us": 0.0,
+    "attr": "{'num_mesh_programs': '1'}"
+   },
+   {
+    "op": "GenericOpDeviceOperation",
+    "us": 1476.02,
+    "cores": 110,
+    "fid": "HiFi3",
+    "cbwait_us": 0.0,
+    "attr": "{'num_mesh_programs': '1'}"
+   }
+  ],
+  "transition_z": [
+   {
+    "op": "SliceDeviceOperation",
+    "us": 34.16,
+    "cores": 110,
+    "fid": "",
+    "cbwait_us": 0.0,
+    "attr": "{'num_devices': 'std::nullopt'; 'output_mem_config': 'MemoryConfig(memory_layout=TensorMemoryLayout::INTERLEAVED;buffer_type=BufferType::DRAM;shard_spec=std::nu"
+   },
+   {
+    "op": "SliceDeviceOperation",
+    "us": 33.33,
+    "cores": 110,
+    "fid": "",
+    "cbwait_us": 0.0,
+    "attr": "{'num_devices': 'std::nullopt'; 'output_mem_config': 'MemoryConfig(memory_layout=TensorMemoryLayout::INTERLEAVED;buffer_type=BufferType::DRAM;shard_spec=std::nu"
+   },
+   {
+    "op": "SliceDeviceOperation",
+    "us": 33.72,
+    "cores": 110,
+    "fid": "",
+    "cbwait_us": 0.0,
+    "attr": "{'num_devices': 'std::nullopt'; 'output_mem_config': 'MemoryConfig(memory_layout=TensorMemoryLayout::INTERLEAVED;buffer_type=BufferType::DRAM;shard_spec=std::nu"
+   },
+   {
+    "op": "SliceDeviceOperation",
+    "us": 34.5,
+    "cores": 110,
+    "fid": "",
+    "cbwait_us": 0.0,
+    "attr": "{'num_devices': 'std::nullopt'; 'output_mem_config': 'MemoryConfig(memory_layout=TensorMemoryLayout::INTERLEAVED;buffer_type=BufferType::DRAM;shard_spec=std::nu"
+   },
+   {
+    "op": "SliceDeviceOperation",
+    "us": 33.49,
+    "cores": 110,
+    "fid": "",
+    "cbwait_us": 0.0,
+    "attr": "{'num_devices': 'std::nullopt'; 'output_mem_config': 'MemoryConfig(memory_layout=TensorMemoryLayout::INTERLEAVED;buffer_type=BufferType::DRAM;shard_spec=std::nu"
+   },
+   {
+    "op": "SliceDeviceOperation",
+    "us": 34.43,
+    "cores": 110,
+    "fid": "",
+    "cbwait_us": 0.0,
+    "attr": "{'num_devices': 'std::nullopt'; 'output_mem_config': 'MemoryConfig(memory_layout=TensorMemoryLayout::INTERLEAVED;buffer_type=BufferType::DRAM;shard_spec=std::nu"
+   },
+   {
+    "op": "SliceDeviceOperation",
+    "us": 33.36,
+    "cores": 110,
+    "fid": "",
+    "cbwait_us": 0.0,
+    "attr": "{'num_devices': 'std::nullopt'; 'output_mem_config': 'MemoryConfig(memory_layout=TensorMemoryLayout::INTERLEAVED;buffer_type=BufferType::DRAM;shard_spec=std::nu"
+   },
+   {
+    "op": "SliceDeviceOperation",
+    "us": 33.96,
+    "cores": 110,
+    "fid": "",
+    "cbwait_us": 0.0,
+    "attr": "{'num_devices': 'std::nullopt'; 'output_mem_config': 'MemoryConfig(memory_layout=TensorMemoryLayout::INTERLEAVED;buffer_type=BufferType::DRAM;shard_spec=std::nu"
+   },
+   {
+    "op": "SliceDeviceOperation",
+    "us": 34.61,
+    "cores": 110,
+    "fid": "",
+    "cbwait_us": 0.0,
+    "attr": "{'num_devices': 'std::nullopt'; 'output_mem_config': 'MemoryConfig(memory_layout=TensorMemoryLayout::INTERLEAVED;buffer_type=BufferType::DRAM;shard_spec=std::nu"
+   },
+   {
+    "op": "SliceDeviceOperation",
+    "us": 33.42,
+    "cores": 110,
+    "fid": "",
+    "cbwait_us": 0.0,
+    "attr": "{'num_devices': 'std::nullopt'; 'output_mem_config': 'MemoryConfig(memory_layout=TensorMemoryLayout::INTERLEAVED;buffer_type=BufferType::DRAM;shard_spec=std::nu"
+   },
+   {
+    "op": "SliceDeviceOperation",
+    "us": 34.02,
+    "cores": 110,
+    "fid": "",
+    "cbwait_us": 0.0,
+    "attr": "{'num_devices': 'std::nullopt'; 'output_mem_config': 'MemoryConfig(memory_layout=TensorMemoryLayout::INTERLEAVED;buffer_type=BufferType::DRAM;shard_spec=std::nu"
+   },
+   {
+    "op": "LayerNormDeviceOperation",
+    "us": 39.18,
+    "cores": 110,
+    "fid": "HiFi3",
+    "cbwait_us": 0.0,
+    "attr": "{'compute_kernel_config': 'ComputeKernelConfig(math_fidelity=HiFi3;math_approx_mode=0;fp32_dest_acc_en=1;packer_l1_acc=1;dst_full_sync_en=0;throttle_level=Throt"
+   },
+   {
+    "op": "MatmulDeviceOperation",
+    "us": 109.89,
+    "cores": 108,
+    "fid": "HiFi3",
+    "cbwait_us": 0.0,
+    "attr": "{'bcast_batch': 'true'; 'compute_kernel_config': 'ComputeKernelConfig(math_fidelity=HiFi3;math_approx_mode=1;fp32_dest_acc_en=1;packer_l1_acc=1;dst_full_sync_en"
+   },
+   {
+    "op": "MatmulDeviceOperation",
+    "us": 52.09,
+    "cores": 108,
+    "fid": "HiFi3",
+    "cbwait_us": 0.0,
+    "attr": "{'bcast_batch': 'true'; 'compute_kernel_config': 'ComputeKernelConfig(math_fidelity=HiFi3;math_approx_mode=0;fp32_dest_acc_en=1;packer_l1_acc=1;dst_full_sync_en"
+   },
+   {
+    "op": "BinaryNgDeviceOperation",
+    "us": 82.23,
+    "cores": 110,
+    "fid": "HiFi4",
+    "cbwait_us": 0.0,
+    "attr": "{'binary_op_type': 'BinaryOpType::MUL'; 'compute_kernel_config': 'std::nullopt'; 'dtype': 'DataType::BFLOAT16'; 'input_dtype': 'DataType::BFLOAT16'; 'is_quant_o"
+   },
+   {
+    "op": "MatmulDeviceOperation",
+    "us": 65.33,
+    "cores": 108,
+    "fid": "HiFi3",
+    "cbwait_us": 0.0,
+    "attr": "{'bcast_batch': 'true'; 'compute_kernel_config': 'ComputeKernelConfig(math_fidelity=HiFi3;math_approx_mode=0;fp32_dest_acc_en=1;packer_l1_acc=1;dst_full_sync_en"
+   },
+   {
+    "op": "LayerNormDeviceOperation",
+    "us": 39.29,
+    "cores": 110,
+    "fid": "HiFi3",
+    "cbwait_us": 0.0,
+    "attr": "{'compute_kernel_config': 'ComputeKernelConfig(math_fidelity=HiFi3;math_approx_mode=0;fp32_dest_acc_en=1;packer_l1_acc=1;dst_full_sync_en=0;throttle_level=Throt"
+   },
+   {
+    "op": "MatmulDeviceOperation",
+    "us": 109.57,
+    "cores": 108,
+    "fid": "HiFi3",
+    "cbwait_us": 0.0,
+    "attr": "{'bcast_batch': 'true'; 'compute_kernel_config': 'ComputeKernelConfig(math_fidelity=HiFi3;math_approx_mode=1;fp32_dest_acc_en=1;packer_l1_acc=1;dst_full_sync_en"
+   },
+   {
+    "op": "MatmulDeviceOperation",
+    "us": 52.61,
+    "cores": 108,
+    "fid": "HiFi3",
+    "cbwait_us": 0.0,
+    "attr": "{'bcast_batch': 'true'; 'compute_kernel_config': 'ComputeKernelConfig(math_fidelity=HiFi3;math_approx_mode=0;fp32_dest_acc_en=1;packer_l1_acc=1;dst_full_sync_en"
+   },
+   {
+    "op": "BinaryNgDeviceOperation",
+    "us": 82.02,
+    "cores": 110,
+    "fid": "HiFi4",
+    "cbwait_us": 0.0,
+    "attr": "{'binary_op_type': 'BinaryOpType::MUL'; 'compute_kernel_config': 'std::nullopt'; 'dtype': 'DataType::BFLOAT16'; 'input_dtype': 'DataType::BFLOAT16'; 'is_quant_o"
+   },
+   {
+    "op": "MatmulDeviceOperation",
+    "us": 65.58,
+    "cores": 108,
+    "fid": "HiFi3",
+    "cbwait_us": 0.0,
+    "attr": "{'bcast_batch': 'true'; 'compute_kernel_config': 'ComputeKernelConfig(math_fidelity=HiFi3;math_approx_mode=0;fp32_dest_acc_en=1;packer_l1_acc=1;dst_full_sync_en"
+   },
+   {
+    "op": "LayerNormDeviceOperation",
+    "us": 38.86,
+    "cores": 110,
+    "fid": "HiFi3",
+    "cbwait_us": 0.0,
+    "attr": "{'compute_kernel_config': 'ComputeKernelConfig(math_fidelity=HiFi3;math_approx_mode=0;fp32_dest_acc_en=1;packer_l1_acc=1;dst_full_sync_en=0;throttle_level=Throt"
+   },
+   {
+    "op": "MatmulDeviceOperation",
+    "us": 110.06,
+    "cores": 108,
+    "fid": "HiFi3",
+    "cbwait_us": 0.0,
+    "attr": "{'bcast_batch': 'true'; 'compute_kernel_config': 'ComputeKernelConfig(math_fidelity=HiFi3;math_approx_mode=1;fp32_dest_acc_en=1;packer_l1_acc=1;dst_full_sync_en"
+   },
+   {
+    "op": "MatmulDeviceOperation",
+    "us": 53.41,
+    "cores": 108,
+    "fid": "HiFi3",
+    "cbwait_us": 0.0,
+    "attr": "{'bcast_batch': 'true'; 'compute_kernel_config': 'ComputeKernelConfig(math_fidelity=HiFi3;math_approx_mode=0;fp32_dest_acc_en=1;packer_l1_acc=1;dst_full_sync_en"
+   },
+   {
+    "op": "BinaryNgDeviceOperation",
+    "us": 81.81,
+    "cores": 110,
+    "fid": "HiFi4",
+    "cbwait_us": 0.0,
+    "attr": "{'binary_op_type': 'BinaryOpType::MUL'; 'compute_kernel_config': 'std::nullopt'; 'dtype': 'DataType::BFLOAT16'; 'input_dtype': 'DataType::BFLOAT16'; 'is_quant_o"
+   },
+   {
+    "op": "MatmulDeviceOperation",
+    "us": 65.31,
+    "cores": 108,
+    "fid": "HiFi3",
+    "cbwait_us": 0.0,
+    "attr": "{'bcast_batch': 'true'; 'compute_kernel_config': 'ComputeKernelConfig(math_fidelity=HiFi3;math_approx_mode=0;fp32_dest_acc_en=1;packer_l1_acc=1;dst_full_sync_en"
+   },
+   {
+    "op": "LayerNormDeviceOperation",
+    "us": 39.12,
+    "cores": 110,
+    "fid": "HiFi3",
+    "cbwait_us": 0.0,
+    "attr": "{'compute_kernel_config': 'ComputeKernelConfig(math_fidelity=HiFi3;math_approx_mode=0;fp32_dest_acc_en=1;packer_l1_acc=1;dst_full_sync_en=0;throttle_level=Throt"
+   },
+   {
+    "op": "MatmulDeviceOperation",
+    "us": 110.22,
+    "cores": 108,
+    "fid": "HiFi3",
+    "cbwait_us": 0.0,
+    "attr": "{'bcast_batch': 'true'; 'compute_kernel_config': 'ComputeKernelConfig(math_fidelity=HiFi3;math_approx_mode=1;fp32_dest_acc_en=1;packer_l1_acc=1;dst_full_sync_en"
+   },
+   {
+    "op": "MatmulDeviceOperation",
+    "us": 52.33,
+    "cores": 108,
+    "fid": "HiFi3",
+    "cbwait_us": 0.0,
+    "attr": "{'bcast_batch': 'true'; 'compute_kernel_config': 'ComputeKernelConfig(math_fidelity=HiFi3;math_approx_mode=0;fp32_dest_acc_en=1;packer_l1_acc=1;dst_full_sync_en"
+   },
+   {
+    "op": "BinaryNgDeviceOperation",
+    "us": 82.24,
+    "cores": 110,
+    "fid": "HiFi4",
+    "cbwait_us": 0.0,
+    "attr": "{'binary_op_type': 'BinaryOpType::MUL'; 'compute_kernel_config': 'std::nullopt'; 'dtype': 'DataType::BFLOAT16'; 'input_dtype': 'DataType::BFLOAT16'; 'is_quant_o"
+   },
+   {
+    "op": "MatmulDeviceOperation",
+    "us": 63.62,
+    "cores": 108,
+    "fid": "HiFi3",
+    "cbwait_us": 0.0,
+    "attr": "{'bcast_batch': 'true'; 'compute_kernel_config': 'ComputeKernelConfig(math_fidelity=HiFi3;math_approx_mode=0;fp32_dest_acc_en=1;packer_l1_acc=1;dst_full_sync_en"
+   },
+   {
+    "op": "LayerNormDeviceOperation",
+    "us": 38.93,
+    "cores": 110,
+    "fid": "HiFi3",
+    "cbwait_us": 0.0,
+    "attr": "{'compute_kernel_config': 'ComputeKernelConfig(math_fidelity=HiFi3;math_approx_mode=0;fp32_dest_acc_en=1;packer_l1_acc=1;dst_full_sync_en=0;throttle_level=Throt"
+   },
+   {
+    "op": "MatmulDeviceOperation",
+    "us": 110.19,
+    "cores": 108,
+    "fid": "HiFi3",
+    "cbwait_us": 0.0,
+    "attr": "{'bcast_batch': 'true'; 'compute_kernel_config': 'ComputeKernelConfig(math_fidelity=HiFi3;math_approx_mode=1;fp32_dest_acc_en=1;packer_l1_acc=1;dst_full_sync_en"
+   },
+   {
+    "op": "MatmulDeviceOperation",
+    "us": 53.62,
+    "cores": 108,
+    "fid": "HiFi3",
+    "cbwait_us": 0.0,
+    "attr": "{'bcast_batch': 'true'; 'compute_kernel_config': 'ComputeKernelConfig(math_fidelity=HiFi3;math_approx_mode=0;fp32_dest_acc_en=1;packer_l1_acc=1;dst_full_sync_en"
+   },
+   {
+    "op": "BinaryNgDeviceOperation",
+    "us": 82.74,
+    "cores": 110,
+    "fid": "HiFi4",
+    "cbwait_us": 0.0,
+    "attr": "{'binary_op_type': 'BinaryOpType::MUL'; 'compute_kernel_config': 'std::nullopt'; 'dtype': 'DataType::BFLOAT16'; 'input_dtype': 'DataType::BFLOAT16'; 'is_quant_o"
+   },
+   {
+    "op": "MatmulDeviceOperation",
+    "us": 65.59,
+    "cores": 108,
+    "fid": "HiFi3",
+    "cbwait_us": 0.0,
+    "attr": "{'bcast_batch': 'true'; 'compute_kernel_config': 'ComputeKernelConfig(math_fidelity=HiFi3;math_approx_mode=0;fp32_dest_acc_en=1;packer_l1_acc=1;dst_full_sync_en"
+   },
+   {
+    "op": "LayerNormDeviceOperation",
+    "us": 39.13,
+    "cores": 110,
+    "fid": "HiFi3",
+    "cbwait_us": 0.0,
+    "attr": "{'compute_kernel_config': 'ComputeKernelConfig(math_fidelity=HiFi3;math_approx_mode=0;fp32_dest_acc_en=1;packer_l1_acc=1;dst_full_sync_en=0;throttle_level=Throt"
+   },
+   {
+    "op": "MatmulDeviceOperation",
+    "us": 110.24,
+    "cores": 108,
+    "fid": "HiFi3",
+    "cbwait_us": 0.0,
+    "attr": "{'bcast_batch': 'true'; 'compute_kernel_config': 'ComputeKernelConfig(math_fidelity=HiFi3;math_approx_mode=1;fp32_dest_acc_en=1;packer_l1_acc=1;dst_full_sync_en"
+   },
+   {
+    "op": "MatmulDeviceOperation",
+    "us": 51.26,
+    "cores": 108,
+    "fid": "HiFi3",
+    "cbwait_us": 0.0,
+    "attr": "{'bcast_batch': 'true'; 'compute_kernel_config': 'ComputeKernelConfig(math_fidelity=HiFi3;math_approx_mode=0;fp32_dest_acc_en=1;packer_l1_acc=1;dst_full_sync_en"
+   },
+   {
+    "op": "BinaryNgDeviceOperation",
+    "us": 82.08,
+    "cores": 110,
+    "fid": "HiFi4",
+    "cbwait_us": 0.0,
+    "attr": "{'binary_op_type': 'BinaryOpType::MUL'; 'compute_kernel_config': 'std::nullopt'; 'dtype': 'DataType::BFLOAT16'; 'input_dtype': 'DataType::BFLOAT16'; 'is_quant_o"
+   },
+   {
+    "op": "MatmulDeviceOperation",
+    "us": 65.27,
+    "cores": 108,
+    "fid": "HiFi3",
+    "cbwait_us": 0.0,
+    "attr": "{'bcast_batch': 'true'; 'compute_kernel_config': 'ComputeKernelConfig(math_fidelity=HiFi3;math_approx_mode=0;fp32_dest_acc_en=1;packer_l1_acc=1;dst_full_sync_en"
+   },
+   {
+    "op": "LayerNormDeviceOperation",
+    "us": 39.19,
+    "cores": 110,
+    "fid": "HiFi3",
+    "cbwait_us": 0.0,
+    "attr": "{'compute_kernel_config': 'ComputeKernelConfig(math_fidelity=HiFi3;math_approx_mode=0;fp32_dest_acc_en=1;packer_l1_acc=1;dst_full_sync_en=0;throttle_level=Throt"
+   },
+   {
+    "op": "MatmulDeviceOperation",
+    "us": 110.16,
+    "cores": 108,
+    "fid": "HiFi3",
+    "cbwait_us": 0.0,
+    "attr": "{'bcast_batch': 'true'; 'compute_kernel_config': 'ComputeKernelConfig(math_fidelity=HiFi3;math_approx_mode=1;fp32_dest_acc_en=1;packer_l1_acc=1;dst_full_sync_en"
+   },
+   {
+    "op": "MatmulDeviceOperation",
+    "us": 52.09,
+    "cores": 108,
+    "fid": "HiFi3",
+    "cbwait_us": 0.0,
+    "attr": "{'bcast_batch': 'true'; 'compute_kernel_config': 'ComputeKernelConfig(math_fidelity=HiFi3;math_approx_mode=0;fp32_dest_acc_en=1;packer_l1_acc=1;dst_full_sync_en"
+   },
+   {
+    "op": "BinaryNgDeviceOperation",
+    "us": 81.97,
+    "cores": 110,
+    "fid": "HiFi4",
+    "cbwait_us": 0.0,
+    "attr": "{'binary_op_type': 'BinaryOpType::MUL'; 'compute_kernel_config': 'std::nullopt'; 'dtype': 'DataType::BFLOAT16'; 'input_dtype': 'DataType::BFLOAT16'; 'is_quant_o"
+   },
+   {
+    "op": "MatmulDeviceOperation",
+    "us": 65.05,
+    "cores": 108,
+    "fid": "HiFi3",
+    "cbwait_us": 0.0,
+    "attr": "{'bcast_batch': 'true'; 'compute_kernel_config': 'ComputeKernelConfig(math_fidelity=HiFi3;math_approx_mode=0;fp32_dest_acc_en=1;packer_l1_acc=1;dst_full_sync_en"
+   },
+   {
+    "op": "LayerNormDeviceOperation",
+    "us": 39.1,
+    "cores": 110,
+    "fid": "HiFi3",
+    "cbwait_us": 0.0,
+    "attr": "{'compute_kernel_config': 'ComputeKernelConfig(math_fidelity=HiFi3;math_approx_mode=0;fp32_dest_acc_en=1;packer_l1_acc=1;dst_full_sync_en=0;throttle_level=Throt"
+   },
+   {
+    "op": "MatmulDeviceOperation",
+    "us": 110.25,
+    "cores": 108,
+    "fid": "HiFi3",
+    "cbwait_us": 0.0,
+    "attr": "{'bcast_batch': 'true'; 'compute_kernel_config': 'ComputeKernelConfig(math_fidelity=HiFi3;math_approx_mode=1;fp32_dest_acc_en=1;packer_l1_acc=1;dst_full_sync_en"
+   },
+   {
+    "op": "MatmulDeviceOperation",
+    "us": 52.05,
+    "cores": 108,
+    "fid": "HiFi3",
+    "cbwait_us": 0.0,
+    "attr": "{'bcast_batch': 'true'; 'compute_kernel_config': 'ComputeKernelConfig(math_fidelity=HiFi3;math_approx_mode=0;fp32_dest_acc_en=1;packer_l1_acc=1;dst_full_sync_en"
+   },
+   {
+    "op": "BinaryNgDeviceOperation",
+    "us": 82.21,
+    "cores": 110,
+    "fid": "HiFi4",
+    "cbwait_us": 0.0,
+    "attr": "{'binary_op_type': 'BinaryOpType::MUL'; 'compute_kernel_config': 'std::nullopt'; 'dtype': 'DataType::BFLOAT16'; 'input_dtype': 'DataType::BFLOAT16'; 'is_quant_o"
+   },
+   {
+    "op": "MatmulDeviceOperation",
+    "us": 64.94,
+    "cores": 108,
+    "fid": "HiFi3",
+    "cbwait_us": 0.0,
+    "attr": "{'bcast_batch': 'true'; 'compute_kernel_config': 'ComputeKernelConfig(math_fidelity=HiFi3;math_approx_mode=0;fp32_dest_acc_en=1;packer_l1_acc=1;dst_full_sync_en"
+   },
+   {
+    "op": "LayerNormDeviceOperation",
+    "us": 38.96,
+    "cores": 110,
+    "fid": "HiFi3",
+    "cbwait_us": 0.0,
+    "attr": "{'compute_kernel_config': 'ComputeKernelConfig(math_fidelity=HiFi3;math_approx_mode=0;fp32_dest_acc_en=1;packer_l1_acc=1;dst_full_sync_en=0;throttle_level=Throt"
+   },
+   {
+    "op": "MatmulDeviceOperation",
+    "us": 110.34,
+    "cores": 108,
+    "fid": "HiFi3",
+    "cbwait_us": 0.0,
+    "attr": "{'bcast_batch': 'true'; 'compute_kernel_config': 'ComputeKernelConfig(math_fidelity=HiFi3;math_approx_mode=1;fp32_dest_acc_en=1;packer_l1_acc=1;dst_full_sync_en"
+   },
+   {
+    "op": "MatmulDeviceOperation",
+    "us": 53.44,
+    "cores": 108,
+    "fid": "HiFi3",
+    "cbwait_us": 0.0,
+    "attr": "{'bcast_batch': 'true'; 'compute_kernel_config': 'ComputeKernelConfig(math_fidelity=HiFi3;math_approx_mode=0;fp32_dest_acc_en=1;packer_l1_acc=1;dst_full_sync_en"
+   },
+   {
+    "op": "BinaryNgDeviceOperation",
+    "us": 82.41,
+    "cores": 110,
+    "fid": "HiFi4",
+    "cbwait_us": 0.0,
+    "attr": "{'binary_op_type': 'BinaryOpType::MUL'; 'compute_kernel_config': 'std::nullopt'; 'dtype': 'DataType::BFLOAT16'; 'input_dtype': 'DataType::BFLOAT16'; 'is_quant_o"
+   },
+   {
+    "op": "MatmulDeviceOperation",
+    "us": 65.6,
+    "cores": 108,
+    "fid": "HiFi3",
+    "cbwait_us": 0.0,
+    "attr": "{'bcast_batch': 'true'; 'compute_kernel_config': 'ComputeKernelConfig(math_fidelity=HiFi3;math_approx_mode=0;fp32_dest_acc_en=1;packer_l1_acc=1;dst_full_sync_en"
+   },
+   {
+    "op": "LayerNormDeviceOperation",
+    "us": 39.27,
+    "cores": 110,
+    "fid": "HiFi3",
+    "cbwait_us": 0.0,
+    "attr": "{'compute_kernel_config': 'ComputeKernelConfig(math_fidelity=HiFi3;math_approx_mode=0;fp32_dest_acc_en=1;packer_l1_acc=1;dst_full_sync_en=0;throttle_level=Throt"
+   },
+   {
+    "op": "MatmulDeviceOperation",
+    "us": 109.59,
+    "cores": 108,
+    "fid": "HiFi3",
+    "cbwait_us": 0.0,
+    "attr": "{'bcast_batch': 'true'; 'compute_kernel_config': 'ComputeKernelConfig(math_fidelity=HiFi3;math_approx_mode=1;fp32_dest_acc_en=1;packer_l1_acc=1;dst_full_sync_en"
+   },
+   {
+    "op": "MatmulDeviceOperation",
+    "us": 53.26,
+    "cores": 108,
+    "fid": "HiFi3",
+    "cbwait_us": 0.0,
+    "attr": "{'bcast_batch': 'true'; 'compute_kernel_config': 'ComputeKernelConfig(math_fidelity=HiFi3;math_approx_mode=0;fp32_dest_acc_en=1;packer_l1_acc=1;dst_full_sync_en"
+   },
+   {
+    "op": "BinaryNgDeviceOperation",
+    "us": 82.3,
+    "cores": 110,
+    "fid": "HiFi4",
+    "cbwait_us": 0.0,
+    "attr": "{'binary_op_type': 'BinaryOpType::MUL'; 'compute_kernel_config': 'std::nullopt'; 'dtype': 'DataType::BFLOAT16'; 'input_dtype': 'DataType::BFLOAT16'; 'is_quant_o"
+   },
+   {
+    "op": "MatmulDeviceOperation",
+    "us": 64.98,
+    "cores": 108,
+    "fid": "HiFi3",
+    "cbwait_us": 0.0,
+    "attr": "{'bcast_batch': 'true'; 'compute_kernel_config': 'ComputeKernelConfig(math_fidelity=HiFi3;math_approx_mode=0;fp32_dest_acc_en=1;packer_l1_acc=1;dst_full_sync_en"
+   },
+   {
+    "op": "LayerNormDeviceOperation",
+    "us": 40.61,
+    "cores": 110,
+    "fid": "HiFi3",
+    "cbwait_us": 0.0,
+    "attr": "{'compute_kernel_config': 'ComputeKernelConfig(math_fidelity=HiFi3;math_approx_mode=0;fp32_dest_acc_en=1;packer_l1_acc=1;dst_full_sync_en=0;throttle_level=Throt"
+   },
+   {
+    "op": "MatmulDeviceOperation",
+    "us": 110.22,
+    "cores": 96,
+    "fid": "HiFi3",
+    "cbwait_us": 0.0,
+    "attr": "{'bcast_batch': 'true'; 'compute_kernel_config': 'ComputeKernelConfig(math_fidelity=HiFi3;math_approx_mode=1;fp32_dest_acc_en=1;packer_l1_acc=1;dst_full_sync_en"
+   },
+   {
+    "op": "MatmulDeviceOperation",
+    "us": 51.1,
+    "cores": 96,
+    "fid": "HiFi3",
+    "cbwait_us": 0.0,
+    "attr": "{'bcast_batch': 'true'; 'compute_kernel_config': 'ComputeKernelConfig(math_fidelity=HiFi3;math_approx_mode=0;fp32_dest_acc_en=1;packer_l1_acc=1;dst_full_sync_en"
+   },
+   {
+    "op": "BinaryNgDeviceOperation",
+    "us": 64.42,
+    "cores": 110,
+    "fid": "HiFi4",
+    "cbwait_us": 0.0,
+    "attr": "{'binary_op_type': 'BinaryOpType::MUL'; 'compute_kernel_config': 'std::nullopt'; 'dtype': 'DataType::BFLOAT16'; 'input_dtype': 'DataType::BFLOAT16'; 'is_quant_o"
+   },
+   {
+    "op": "MatmulDeviceOperation",
+    "us": 65.89,
+    "cores": 96,
+    "fid": "HiFi3",
+    "cbwait_us": 0.0,
+    "attr": "{'bcast_batch': 'true'; 'compute_kernel_config': 'ComputeKernelConfig(math_fidelity=HiFi3;math_approx_mode=0;fp32_dest_acc_en=1;packer_l1_acc=1;dst_full_sync_en"
+   },
+   {
+    "op": "ConcatDeviceOperation",
+    "us": 164.32,
+    "cores": 110,
+    "fid": "",
+    "cbwait_us": 0.0,
+    "attr": "{'dim': '1'; 'groups': '1'; 'output_mem_config': 'MemoryConfig(memory_layout=TensorMemoryLayout::INTERLEAVED;buffer_type=BufferType::L1;shard_spec=std::nullopt;"
+   },
+   {
+    "op": "GenericOpDeviceOperation",
+    "us": 354.77,
+    "cores": 110,
+    "fid": "HiFi4",
+    "cbwait_us": 0.0,
+    "attr": "{'num_mesh_programs': '1'}"
+   }
+  ],
+  "apb": [
+   {
+    "op": "MatmulDeviceOperation",
+    "us": 15.83,
+    "cores": 80,
+    "fid": "HiFi3",
+    "cbwait_us": 0.0,
+    "attr": "{'bcast_batch': 'true'; 'compute_kernel_config': 'ComputeKernelConfig(math_fidelity=HiFi3;math_approx_mode=0;fp32_dest_acc_en=1;packer_l1_acc=1;dst_full_sync_en"
+   },
+   {
+    "op": "NlpCreateHeadsDeviceOperation",
+    "us": 22.23,
+    "cores": 16,
+    "fid": "",
+    "cbwait_us": 0.0,
+    "attr": "{'head_dim': '32'; 'num_kv_heads': '16'; 'num_q_heads': '16'; 'output_mem_config': 'MemoryConfig(memory_layout=TensorMemoryLayout::INTERLEAVED;buffer_type=Buffe"
+   },
+   {
+    "op": "LayerNormDeviceOperation",
+    "us": 310.92,
+    "cores": 110,
+    "fid": "HiFi3",
+    "cbwait_us": 0.0,
+    "attr": "{'compute_kernel_config': 'ComputeKernelConfig(math_fidelity=HiFi3;math_approx_mode=0;fp32_dest_acc_en=1;packer_l1_acc=1;dst_full_sync_en=0;throttle_level=Throt"
+   },
+   {
+    "op": "MatmulDeviceOperation",
+    "us": 124.91,
+    "cores": 110,
+    "fid": "HiFi3",
+    "cbwait_us": 0.0,
+    "attr": "{'bcast_batch': 'true'; 'compute_kernel_config': 'ComputeKernelConfig(math_fidelity=HiFi3;math_approx_mode=0;fp32_dest_acc_en=1;packer_l1_acc=1;dst_full_sync_en"
+   },
+   {
+    "op": "PermuteDeviceOperation",
+    "us": 135.21,
+    "cores": 110,
+    "fid": "HiFi4",
+    "cbwait_us": 0.0,
+    "attr": "{'dims': '{0; 3; 1; 2}'; 'output_mem_config': 'MemoryConfig(memory_layout=TensorMemoryLayout::INTERLEAVED;buffer_type=BufferType::L1;shard_spec=std::nullopt;nd_"
+   },
+   {
+    "op": "BinaryNgDeviceOperation",
+    "us": 28.03,
+    "cores": 110,
+    "fid": "HiFi4",
+    "cbwait_us": 0.0,
+    "attr": "{'binary_op_type': 'BinaryOpType::ADD'; 'compute_kernel_config': 'std::nullopt'; 'dtype': 'DataType::BFLOAT16'; 'input_dtype': 'DataType::BFLOAT16'; 'is_quant_o"
+   },
+   {
+    "op": "TransposeDeviceOperation",
+    "us": 3.35,
+    "cores": 110,
+    "fid": "HiFi4",
+    "cbwait_us": 0.0,
+    "attr": "{'dim': 'TransposeOpDim::WH'; 'output_mem_config': 'MemoryConfig(memory_layout=TensorMemoryLayout::INTERLEAVED;buffer_type=BufferType::DRAM;shard_spec=std::null"
+   },
+   {
+    "op": "MatmulDeviceOperation",
+    "us": 42.63,
+    "cores": 32,
+    "fid": "HiFi3",
+    "cbwait_us": 0.0,
+    "attr": "{'bcast_batch': 'false'; 'compute_kernel_config': 'ComputeKernelConfig(math_fidelity=HiFi3;math_approx_mode=0;fp32_dest_acc_en=1;packer_l1_acc=1;dst_full_sync_e"
+   },
+   {
+    "op": "BinaryNgDeviceOperation",
+    "us": 43.7,
+    "cores": 110,
+    "fid": "HiFi4",
+    "cbwait_us": 0.0,
+    "attr": "{'binary_op_type': 'BinaryOpType::ADD'; 'compute_kernel_config': 'std::nullopt'; 'dtype': 'DataType::BFLOAT16'; 'input_dtype': 'DataType::BFLOAT16'; 'is_quant_o"
+   },
+   {
+    "op": "BinaryNgDeviceOperation",
+    "us": 48.9,
+    "cores": 110,
+    "fid": "HiFi4",
+    "cbwait_us": 0.0,
+    "attr": "{'binary_op_type': 'BinaryOpType::MUL'; 'compute_kernel_config': 'std::nullopt'; 'dtype': 'DataType::BFLOAT16'; 'input_dtype': 'DataType::BFLOAT16'; 'is_quant_o"
+   },
+   {
+    "op": "SoftmaxDeviceOperation",
+    "us": 116.78,
+    "cores": 110,
+    "fid": "HiFi3",
+    "cbwait_us": 0.0,
+    "attr": "{'compute_kernel_config': 'ComputeKernelConfig(math_fidelity=HiFi3;math_approx_mode=0;fp32_dest_acc_en=1;packer_l1_acc=1;dst_full_sync_en=0;throttle_level=Throt"
+   },
+   {
+    "op": "MatmulDeviceOperation",
+    "us": 35.66,
+    "cores": 32,
+    "fid": "HiFi3",
+    "cbwait_us": 0.0,
+    "attr": "{'bcast_batch': 'false'; 'compute_kernel_config': 'ComputeKernelConfig(math_fidelity=HiFi3;math_approx_mode=0;fp32_dest_acc_en=1;packer_l1_acc=1;dst_full_sync_e"
+   },
+   {
+    "op": "NLPConcatHeadsDeviceOperation",
+    "us": 8.08,
+    "cores": 16,
+    "fid": "",
+    "cbwait_us": 0.0,
+    "attr": "{'output_mem_config': 'MemoryConfig(memory_layout=TensorMemoryLayout::INTERLEAVED;buffer_type=BufferType::DRAM;shard_spec=std::nullopt;nd_shard_spec=std::nullop"
+   },
+   {
+    "op": "MatmulDeviceOperation",
+    "us": 8.39,
+    "cores": 64,
+    "fid": "HiFi3",
+    "cbwait_us": 0.0,
+    "attr": "{'bcast_batch': 'true'; 'compute_kernel_config': 'ComputeKernelConfig(math_fidelity=HiFi3;math_approx_mode=0;fp32_dest_acc_en=1;packer_l1_acc=1;dst_full_sync_en"
+   },
+   {
+    "op": "BinaryNgDeviceOperation",
+    "us": 8.51,
+    "cores": 110,
+    "fid": "HiFi4",
+    "cbwait_us": 0.0,
+    "attr": "{'binary_op_type': 'BinaryOpType::MUL'; 'compute_kernel_config': 'std::nullopt'; 'dtype': 'DataType::BFLOAT16'; 'input_dtype': 'DataType::BFLOAT16'; 'is_quant_o"
+   },
+   {
+    "op": "MatmulDeviceOperation",
+    "us": 9.13,
+    "cores": 48,
+    "fid": "HiFi3",
+    "cbwait_us": 0.0,
+    "attr": "{'bcast_batch': 'true'; 'compute_kernel_config': 'ComputeKernelConfig(math_fidelity=HiFi3;math_approx_mode=0;fp32_dest_acc_en=1;packer_l1_acc=1;dst_full_sync_en"
+   }
+  ],
+  "transition_s": [
+   {
+    "op": "LayerNormDeviceOperation",
+    "us": 11.14,
+    "cores": 16,
+    "fid": "HiFi3",
+    "cbwait_us": 0.0,
+    "attr": "{'compute_kernel_config': 'ComputeKernelConfig(math_fidelity=HiFi3;math_approx_mode=0;fp32_dest_acc_en=1;packer_l1_acc=1;dst_full_sync_en=0;throttle_level=Throt"
+   },
+   {
+    "op": "MatmulDeviceOperation",
+    "us": 16.21,
+    "cores": 80,
+    "fid": "HiFi3",
+    "cbwait_us": 0.0,
+    "attr": "{'bcast_batch': 'true'; 'compute_kernel_config': 'ComputeKernelConfig(math_fidelity=HiFi3;math_approx_mode=1;fp32_dest_acc_en=1;packer_l1_acc=1;dst_full_sync_en"
+   },
+   {
+    "op": "MatmulDeviceOperation",
+    "us": 10.79,
+    "cores": 80,
+    "fid": "HiFi3",
+    "cbwait_us": 0.0,
+    "attr": "{'bcast_batch': 'true'; 'compute_kernel_config': 'ComputeKernelConfig(math_fidelity=HiFi3;math_approx_mode=0;fp32_dest_acc_en=1;packer_l1_acc=1;dst_full_sync_en"
+   },
+   {
+    "op": "BinaryNgDeviceOperation",
+    "us": 6.74,
+    "cores": 110,
+    "fid": "HiFi4",
+    "cbwait_us": 0.0,
+    "attr": "{'binary_op_type': 'BinaryOpType::MUL'; 'compute_kernel_config': 'std::nullopt'; 'dtype': 'DataType::BFLOAT16'; 'input_dtype': 'DataType::BFLOAT16'; 'is_quant_o"
+   },
+   {
+    "op": "MatmulDeviceOperation",
+    "us": 16.68,
+    "cores": 48,
+    "fid": "HiFi3",
+    "cbwait_us": 0.0,
+    "attr": "{'bcast_batch': 'true'; 'compute_kernel_config': 'ComputeKernelConfig(math_fidelity=HiFi3;math_approx_mode=0;fp32_dest_acc_en=1;packer_l1_acc=1;dst_full_sync_en"
+   }
+  ],
+  "other": [
+   {
+    "op": "CloneOperation",
+    "us": 2.61,
+    "cores": 110,
+    "fid": "",
+    "cbwait_us": 0.0,
+    "attr": "{'compute_kernel_config': 'ComputeKernelConfig(math_fidelity=HiFi4;math_approx_mode=1;fp32_dest_acc_en=0;packer_l1_acc=0;dst_full_sync_en=0;throttle_level=Throt"
+   },
+   {
+    "op": "CloneOperation",
+    "us": 332.09,
+    "cores": 110,
+    "fid": "",
+    "cbwait_us": 0.0,
+    "attr": "{'compute_kernel_config': 'ComputeKernelConfig(math_fidelity=HiFi4;math_approx_mode=1;fp32_dest_acc_en=0;packer_l1_acc=0;dst_full_sync_en=0;throttle_level=Throt"
+   },
+   {
+    "op": "CloneOperation",
+    "us": 3.09,
+    "cores": 110,
+    "fid": "",
+    "cbwait_us": 0.0,
+    "attr": "{'compute_kernel_config': 'ComputeKernelConfig(math_fidelity=HiFi4;math_approx_mode=1;fp32_dest_acc_en=0;packer_l1_acc=0;dst_full_sync_en=0;throttle_level=Throt"
+   },
+   {
+    "op": "CloneOperation",
+    "us": 1.48,
+    "cores": 16,
+    "fid": "",
+    "cbwait_us": 0.0,
+    "attr": "{'compute_kernel_config': 'ComputeKernelConfig(math_fidelity=HiFi4;math_approx_mode=1;fp32_dest_acc_en=0;packer_l1_acc=0;dst_full_sync_en=0;throttle_level=Throt"
+   },
+   {
+    "op": "CloneOperation",
+    "us": 1.53,
+    "cores": 16,
+    "fid": "",
+    "cbwait_us": 0.0,
+    "attr": "{'compute_kernel_config': 'ComputeKernelConfig(math_fidelity=HiFi4;math_approx_mode=1;fp32_dest_acc_en=0;packer_l1_acc=0;dst_full_sync_en=0;throttle_level=Throt"
+   },
+   {
+    "op": "LayerNormDeviceOperation",
+    "us": 11.1,
+    "cores": 16,
+    "fid": "HiFi3",
+    "cbwait_us": 0.0,
+    "attr": "{'compute_kernel_config': 'ComputeKernelConfig(math_fidelity=HiFi3;math_approx_mode=0;fp32_dest_acc_en=1;packer_l1_acc=1;dst_full_sync_en=0;throttle_level=Throt"
+   },
+   {
+    "op": "BinaryNgDeviceOperation",
+    "us": 4.62,
+    "cores": 110,
+    "fid": "HiFi4",
+    "cbwait_us": 0.0,
+    "attr": "{'binary_op_type': 'BinaryOpType::ADD'; 'compute_kernel_config': 'std::nullopt'; 'dtype': 'DataType::BFLOAT16'; 'input_dtype': 'DataType::BFLOAT16'; 'is_quant_o"
+   }
+  ]
+ }
+}
