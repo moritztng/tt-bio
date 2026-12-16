@@ -28,23 +28,11 @@ WATCH_S=${WATCH_S:-600}
 export TT_BIO_CACHE=${TT_BIO_CACHE:-/home/ttuser/bzg/cache} BOLTZ_CACHE=${BOLTZ_CACHE:-/home/ttuser/bzg/cache}
 SEED_CACHE=${SEED_CACHE:-/home/ttuser/bzg/census/metal-cache}
 EXTRA=${EXTRA:-}            # extra bench.py flags, e.g. "--samples 1 --recycles 3" for the fair-protocol timing
+LIB=$(cd "$(dirname "$0")" && pwd)/pod_lib.sh     # resolved before the cd, $0 may be relative
 mkdir -p "$RUN"; cd "$TREE" || exit 1
-CLAIM=/mnt/tt-data/pod_lock/claim
+. "$LIB"
 CLAIM_N0=$(wc -l < $CLAIM)
 log() { echo "$(date -u +%FT%TZ) $*"; }
-
-foreign() {  # prints a reason and returns 0 if anyone else is on .33
-  local p who_out new
-  for p in $(fuser /dev/tenstorrent/* 2>/dev/null); do
-    p=${p//[!0-9]/}; [ -n "$p" ] || continue
-    [ "$(stat -c %U /proc/$p 2>/dev/null)" = ttuser ] && tr '\0' ' ' < /proc/$p/cmdline 2>/dev/null | grep -q /home/ttuser/bzg && continue
-    echo "foreign chip holder pid $p: $(tr '\0' ' ' < /proc/$p/cmdline 2>/dev/null | cut -c1-120)"; return 0
-  done
-  who_out=$(who); [ -n "$who_out" ] && { echo "login: $who_out"; return 0; }
-  new=$(tail -n +$((CLAIM_N0 + 1)) $CLAIM | grep -E '\.33\b|host 33\b|galaxy-33|-33\b' | grep -v mthuening)
-  [ -n "$new" ] && { echo "claim: $new"; return 0; }
-  return 1
-}
 
 why=$(foreign) && { log "NOT LAUNCHING: $why"; echo "$why" > $RUN/STOPPED; exit 3; }
 
