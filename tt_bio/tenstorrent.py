@@ -12814,6 +12814,10 @@ class TriangleMultiplication(Module):
                             transpose_a=defer_a, transpose_b=defer_b, split=bres_split,
                             budget=getattr(_bmm_res, "FORCE_BUDGET", 580 * 1024),
                             depth=getattr(_bmm_res, "FORCE_DEPTH", None),
+                            abl=getattr(_bmm_res, "FORCE_ABL", 0),
+                            tail_split=getattr(_bmm_res, "FORCE_TAIL_SPLIT", 1),
+                            a_depth=getattr(_bmm_res, "FORCE_A_DEPTH", _bmm_res.A_DEPTH),
+                            ta_ag=getattr(_bmm_res, "FORCE_TA_AG", 0),
                             out_dtype=ttnn.bfloat8_b if x8(out_mc) else ttnn.bfloat16,
                             out_memory_config=ttnn.L1_MEMORY_CONFIG if "x" in back_l1 else out_mc)
                     elif not back_l1 and _trimul_bres_serves(out_mc, program_config, prod(list(a_chunk.shape)[:-2])):
