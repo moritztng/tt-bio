@@ -237,9 +237,14 @@ BH_LEVERS_FAST = LEVERS_FAST | {"dit_shoist", "ie_dev", "dit_qkvf", "dit_qkvf_h4
 # against a different baseline set and is superseded by this one.
 # triatt_sdpa_tail is NOT in the stack: it fails the same grade on TM (-0.0069 [-0.0141, -0.0007]) in every arm that
 # carries it. dit_cond_steps is not either: on top of the DiT pair it costs 0.028 s and the diffusion trace.
+# triatt_tail_t_pipe (the ending tail's z^T shuffle on the reader RISC, ring depth 2 at c_z 128) changes no arithmetic:
+# torch.equal at the op, byte-identical CIFs. Op at 512: ending tail 1.554 -> 1.344 ms. p300c 512 x 1 normal on
+# +trimul_t1,+ws_l1dest, 9 in-process pairs at AICLK 1331-1350 MHz: -0.036 s median, 8/9 pairs (r2a_pipe9, bzx-trunk-roof,
+# 2026-12-16).
 BH_LEVERS_NORMAL = LEVERS_NORMAL | {"triatt_tail", "adaln_mod", "transition_ws", "ws_resid", "atom_l1", "dit_qkvf",
                                    "dit_qkvf_h4", "trimul_t2", "atom_kvw", "trimul_x8", "pair_x8t", "triatt_k1",
-                                   "triatt_ln", "trimul_t1", "ws_l1dest", "dit_shoist", "adaln_at"}
+                                   "triatt_ln", "trimul_t1", "ws_l1dest", "dit_shoist", "adaln_at",
+                                   "triatt_tail_t_pipe"}
 
 
 def _under_levers(method):
