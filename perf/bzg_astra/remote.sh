@@ -60,12 +60,13 @@ elif [[ $mode == check ]]; then
     opts=(--check-only --arms)
     case $chip in
         12) opts+=(a b);;
-        13) opts+=(b b+x b+y b+xy);;
-        14) opts+=(b x y xy b+x b+y b+xy);;
-        15) opts+=(b+xy fg fg_b+xy fg_split_b+xy fg_split8_b+xy);;
+        13) opts+=(b+xy rows8_b+xy split_b+xy split8_b+xy split8_n8_b+xy split8_n8_mc_b+xy);;
+        14) opts+=(b+xy split8_n8_mc_b+xy split4_n8_mc_b+xy fg_split8_n8_mc_b+xy);;
+        15) opts+=(b+xy split8_n8_mc_b+xy split4_n8_mc_b+xy fg_split8_n8_mc_b+xy);;
     esac
 else
-    opts=(--arms b fg fg_split fg_split8 fg_b fg_split_b fg_split8_b x y xy b+x b+y b+xy fg_b+xy fg_split_b+xy fg_split8_b+xy)
+    opts=(--arms b x y xy b+x b+y b+xy fg_b+xy fg_split_b+xy fg_split8_b+xy
+          rows8_b+xy split_b+xy split8_b+xy split8_n8_b+xy split8_n8_mc_b+xy split4_n8_mc_b+xy fg_split8_n8_mc_b+xy)
 fi
 guard || exit 91
 setsid timeout -k 15 "$limit" taskset -c "$chip,$((chip+32))" "$py" -u "$driver" "${opts[@]}" &

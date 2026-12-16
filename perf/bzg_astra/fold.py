@@ -1,10 +1,35 @@
 """Run the standard paired fold harness with per-fold triangle dispatch checks."""
+import json
 import os
+import statistics
 from pathlib import Path
 import runpy
 import sys
 
 ROOT = Path(__file__).resolve().parents[2]
+
+
+def validate_pairs(folds, arm):
+    """Reject the entire timing leg on a bad pair. Pair zero compiles the new arm."""
+    tags = [f"warm{i}-{side}" for i in range(6)
+            for side in (("off", "on") if i % 2 else ("on", "off"))]
+    if [f["tag"] for f in folds] != tags:
+        raise ValueError("expected six alternating pairs")
+    rows = folds[2:]
+    for row in rows:
+        clk = row["aiclk"]
+        if not (clk["n"] and 1300 <= (clk["min"] or 0) <= clk["max"] < 2000 and 0 <= float(row["loadavg"][0]) < 10):
+            raise ValueError(f"void fold {row['tag']} at {clk} MHz, load {row['loadavg']}")
+    sides = {side: [r for r in rows if r["tag"].endswith(side)] for side in ("on", "off")}
+    for side, records in sides.items():
+        if not records[0]["cif_sha256"] or any(r["cif_sha256"] != records[0]["cif_sha256"] for r in records):
+            raise ValueError(f"missing or inconsistent structures on {side}")
+    if not arm.startswith("fg") and sides["off"][0]["cif_sha256"] != sides["on"][0]["cif_sha256"]:
+        raise ValueError("placement changed the structure file")
+    gains = [off["fold_s"] - on["fold_s"] for on, off in zip(sides["on"], sides["off"])]
+    return dict(arm=arm, median_saved_s=round(statistics.median(gains), 3),
+                saved_s=[round(g, 3) for g in gains], mhz_min=min(r["aiclk"]["min"] for r in rows),
+                mhz_max=max(r["aiclk"]["max"] for r in rows), load_max=max(float(r["loadavg"][0]) for r in rows))
 
 
 def main():
@@ -53,21 +78,20 @@ def main():
         def checked():
             arm_name = placement.ARM
             placement.select(engine, tt, arm_name)
-            a, b = tt.T1_STATS[0], tt.T2_STATS[0]
-            gates, splits = tt.T1_FG_STATS
+            before = placement.counters(tt)
             result = predict()
-            counts = tt.T1_STATS[0] - a, tt.T2_STATS[0] - b
-            fused = tt.T1_FG_STATS[0] - gates, tt.T1_FG_STATS[1] - splits
-            print(f"placement={arm_name} served={counts} fused={fused}", flush=True)
-            expected = (560 if arm_name.startswith("fg") else 0, 560 if "split" in arm_name else 0)
-            if counts != (560, 560) or fused != expected:
-                raise RuntimeError("triangle fusion not served throughout the trunk")
+            counts = placement.verify_dispatch(tt, before, arm_name, 560)
+            print(f"placement={arm_name} served={counts[:2]} fused={counts[2:4]} multicast={counts[4]}", flush=True)
             return result
 
         return checked, meta, state
 
     baseline.build_fold = build
+    output = Path(sys.argv[sys.argv.index("--out") + 1])
+    timing = sys.argv[sys.argv.index("--repeat") + 1] != "1"
     runpy.run_path(str(ROOT / "perf/of3_4xpd/xmodel_ab.py"), run_name="__main__")
+    if timing:
+        print(json.dumps(validate_pairs(json.loads(output.read_text())["folds"], arm)), flush=True)
 
 
 if __name__ == "__main__":

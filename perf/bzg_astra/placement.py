@@ -16,9 +16,25 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT), str(ROOT / "perf")]
 
 N, C = 512, 128
+# Keep placement and K blocking fixed. Vary work per core, the second gather
+# engine, tiles per barrier, then the source of resident weights.
+SCHEDULES = ("rows8", "split", "split8", "split8_n8", "split8_n8_mc", "split4_n8_mc", "fg_split8_n8_mc")
+SCHEDULE_ARMS = tuple(f"{name}_b+xy" for name in SCHEDULES)
 ARMS = ("a", "b", "g", "ab", "dram4", "dram_2x2", "ab_2x2",
         "fg", "fg_split", "fg_split8", "fg_b", "fg_split_b", "fg_split8_b",
-        "x", "y", "xy", "b+x", "b+y", "b+xy", "fg_b+xy", "fg_split_b+xy", "fg_split8_b+xy")
+        "x", "y", "xy", "b+x", "b+y", "b+xy", "fg_b+xy", "fg_split_b+xy", "fg_split8_b+xy", *SCHEDULE_ARMS)
+
+
+def counters(tt):
+    return tt.T1_STATS[0], tt.T2_STATS[0], *tt.T1_FG_STATS, tt.T1_MC_STATS[0]
+
+
+def verify_dispatch(tt, before, arm, calls):
+    actual = tuple(end - start for end, start in zip(counters(tt), before))
+    expected = (calls, calls, calls * arm.startswith("fg"), calls * ("split" in arm), calls * ("_mc" in arm))
+    if actual != expected:
+        raise RuntimeError(f"{arm} input/output/register/split/multicast counts {actual}, expected {expected}")
+    return actual
 
 
 def emit(event, **record):
@@ -97,7 +113,7 @@ def run(args):
                         raise RuntimeError("gate fusion unavailable")
                     if TT.t1_dm((4, 8, 4), False, False)[1] != ("split" in arm):
                         raise RuntimeError("gather split unavailable")
-                t1, t2 = TT.T1_STATS[0], TT.T2_STATS[0]
+                before = counters(TT)
                 x = ttnn.clone(base)
                 try:
                     y = mod(x, m, add_to_input=True)
@@ -107,7 +123,8 @@ def run(args):
                     emit("no_fit", arm=arm, reason=str(exc))
                     ttnn.deallocate(x)
                     continue
-                if y is not x or (TT.T1_STATS[0], TT.T2_STATS[0]) != (t1 + 1, t2 + 1):
+                verify_dispatch(TT, before, arm, 1)
+                if y is not x:
                     raise RuntimeError(f"unserved {arm}: {TT.REJECTS}, {TT.T1_WHY}")
                 raw = ttnn.to_torch(y).reshape(z.shape).contiguous()
                 digest = hashlib.sha256(raw.view(torch.uint8).numpy()).hexdigest()
@@ -134,7 +151,7 @@ def run(args):
                 for arm in (live if rep % 2 == 0 else live[::-1]):
                     select(T, TT, arm)
                     xs = [ttnn.clone(base) for _ in range(args.calls)]
-                    t1, t2 = TT.T1_STATS[0], TT.T2_STATS[0]
+                    before = counters(TT)
                     ttnn.synchronize_device(dev)
                     start = time.perf_counter_ns()
                     for i, x in enumerate(xs):
@@ -145,8 +162,7 @@ def run(args):
                                 raise RuntimeError(f"invalid device clock {clock}")
                     ttnn.synchronize_device(dev)
                     ms = (time.perf_counter_ns() - start) / (1e6 * args.calls)
-                    if (TT.T1_STATS[0] - t1, TT.T2_STATS[0] - t2) != (args.calls, args.calls):
-                        raise RuntimeError("fusion declined inside timed block")
+                    verify_dispatch(TT, before, arm, args.calls)
                     for x in xs:
                         ttnn.deallocate(x)
                     load = os.getloadavg()[0]
@@ -174,8 +190,13 @@ def select(engine, tt, arm):
     tt.T1_FG = placement.startswith("fg")
     tt.T1_PSIG = int(tt.T1_FG)
     tt.T1_SPLIT = int("split" in placement)
+    tt.T1_MCAST = int("_mc" in placement)
+    tt.T1_NB = 8 if "_n8" in placement else 0
+    placement = placement.removesuffix("_mc").removesuffix("_n8")
     tt.T1_L1_OUTPUT = "b" if arm.endswith("_b") else (placement if placement in ("a", "b", "g", "ab") else "")
-    tt.T1_ROWS = {"ab": 4, "dram4": 4, "fg_split8": 8}.get(placement, 0)
+    tt.T1_ROWS = {"ab": 4, "dram4": 4, "split4": 4, "rows8": 8, "split8": 8, "fg_split8": 8}.get(placement, 0)
+    if tt.T1_NB and tt.t1_dm((4, 8, 4), not tt.T1_FG, False)[0] != tt.T1_NB:
+        raise RuntimeError("requested gather width unavailable")
 
 
 if __name__ == "__main__":
