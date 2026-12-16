@@ -30,12 +30,16 @@ def main() -> int:
     ap.add_argument("--recycles", type=int, default=None)
     ap.add_argument("--count-step", type=int, default=2, help="1-based step whose ops are counted")
     ap.add_argument("--out", type=Path, required=True)
+    ap.add_argument("--add-levers", default="", help="comma list folded on top of the Blackhole normal set")
     a = ap.parse_args()
 
     tree = a.tree.resolve()
     sys.path.insert(0, str(tree))
     sys.path.insert(0, str(tree / "scripts" / "gpu_vs_tt"))
 
+    if a.add_levers:
+        from tt_bio.boltz2 import BH_LEVERS_NORMAL
+        os.environ["TT_BIO_LEVERS"] = ",".join(sorted(BH_LEVERS_NORMAL | set(a.add_levers.split(","))))
     import tt_bio.tenstorrent as T
     import tt_baseline as B
     from tt_bio.main import (_resolve_sampling_steps, _resolve_recycling_steps,
@@ -134,7 +138,8 @@ def main() -> int:
            "recycling_steps": meta["recycling_steps"], "count_step": a.count_step,
            "fold_s": round(fold_s, 3), "wall_s": round(time.perf_counter() - t0, 3),
            "card": os.environ.get("TT_VISIBLE_DEVICES"),
-           "programs_in_step": sum(tot.values()),
+           "programs_in_step": sum(tot.values()), "add_levers": a.add_levers,
+           "levers": os.environ.get("TT_BIO_LEVERS", "(model default)"),
            "by_region": tot,
            "by_region_op": {r: dict(c.most_common()) for r, c in counts.items()}}
     a.out.parent.mkdir(parents=True, exist_ok=True)
