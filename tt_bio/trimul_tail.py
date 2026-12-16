@@ -1127,7 +1127,8 @@ def t2_eligible(x, ln_w, ln_b, wp, g, resid, wg=None, copy=None, stream16=False)
                 (t is x or t is resid and stream16) and copy is None and t.dtype == ttnn.bfloat8_b):
             return "dtype"
         if t.memory_config() != ttnn.DRAM_MEMORY_CONFIG and not (
-                (t is x or t is g) and t.memory_config() == ttnn.L1_MEMORY_CONFIG and lever("pair_tail_small")):
+                (t is x or t is g) and t.memory_config() == ttnn.L1_MEMORY_CONFIG
+                and (lever("pair_tail_small") or (t is g and T1_L1_OUTPUT == "g"))):
             return "memcfg"
     return _t2_shape_why([int(d) for d in x.shape], [int(d) for d in x.padded_shape],
                          ln_w, ln_b, wp, g, resid, wg, res32=copy is not None or stream16)
@@ -1473,7 +1474,7 @@ def fused_tail_ln(x, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None, mov
     if fold:
         wp, ln_b = _fold_weights(wp, ln_w, ln_b)
     spec = lambda t: (str(t.padded_shape), str(t.dtype), str(t.memory_config()))
-    key = ("t2", spec(x), spec(wp), str(g.dtype), str(resid.dtype), spec(ln_w), spec(ln_b), wg is not None, tuple(grid),
+    key = ("t2", spec(x), spec(wp), spec(g), str(resid.dtype), spec(ln_w), spec(ln_b), wg is not None, tuple(grid),
            tuple(str(c) for c in ckc), float(eps), _sigpoly(), RNE, RES_RNE, T2_ABL, _t2_psig(), T2_DMABL, T2_GROW, T2_S1K, T2_SBIG, T2_SSTR, _t2_zw(kt, nt, x), tuple(block),
            None if moved is None else (spec(moved[0]), moved[1], P), fold, copy is not None,
            _t2_mcast(kt, nt, wg is not None, 0, grid, _rows(x)), str(t2_mm_fid(kt, nt, wg is not None)), stats is not None)
@@ -1848,6 +1849,8 @@ T1_WIDE_LEVERS = ("trimul_t1_c256", "trimul_t1_c320", "trimul_t1_c384", "trimul_
 T1_RB = 8                         # z row tiles per reader barrier
 T1_SBW = 4                        # DST tiles per matmul block (half-sync fp32 DST holds 4)
 T1_ABL = 0                        # bench-only stage-skip bits (kernels/trimul_in_t1 ABL); 0 = the real T1
+# Bench only, perf/bzg_astra/placement.py. Keep T1 -> matmul -> T2 intact.
+T1_L1_OUTPUT = ""                 # a, b, g, or ab (direct face-row writes)
 T1_NOG = 0                        # bench-only: no launch computes or writes g_out (NG 0), the price of T1 without it
 T1_LN_BLK = 1                     # channel tiles per dest acquire in T1's LayerNorm (ln_prologue.hpp LN_BLK), bit-identical
 T1_PSIG = 0                       # bench knob for lever trimul_t1_psig (kernels/trimul_in_t1 T1_PSIG)
@@ -1998,6 +2001,9 @@ def t1_cb_plan(kt, ct2, ntg, mask, rb=None, nb=None, il=None, w8=False, split=Fa
         bf += [(22, 1)]          # one barrier's stats pages
     if pre:
         bf, f32 = [(i, t) for i, t in bf if i != 7], [(i, t) for i, t in f32 if i not in (16, 17)]
+    if T1_L1_OUTPUT == "ab":
+        # No gather staging. One push at a time for the writer's operand and gate.
+        bf = [(i, il if i == 2 else ng if i == 19 else n) for i, n in bf if i not in (24, 25)]
     return bf, f32
 
 
@@ -2223,6 +2229,8 @@ def _build_t1(x, ln_w, ln_b, wpT, wgT, wgo, outs, grid, ckc, mask, eps, il, nb, 
     cmask = int(mask is not None and not gm)
     gmd = [("T1GMASK", "1")] if gm else []
     abl = [("ABL", str(T1_ABL))] if T1_ABL else []
+    if T1_L1_OUTPUT == "ab":
+        abl.append(("T1_DIRECT_L1", "1"))
     if T1_WFL:
         abl.append(("T1WFL", "1"))
     if _t1_psig():
@@ -2302,17 +2310,31 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
     nb, split = t1_dm(pkey, mask is not None and not fg, w8, b8, sp)
     mc = _t1_knob(T1_MCAST, pkey, 0)
     mcast = bool(mc) and (mc != 2 or split) and grid[0] * grid[1] > 1 and S <= T1_MCAST_SMAX.get(pkey, S)
-    alloc = lambda s, dt=ttnn.bfloat16: ttnn.allocate_tensor_on_device(  # noqa: E731
-        ttnn.Shape(s), dt, ttnn.TILE_LAYOUT, device, ttnn.DRAM_MEMORY_CONFIG)
+
+    def alloc(s, dt=ttnn.bfloat16, role=None):
+        mc = ttnn.L1_MEMORY_CONFIG if role and role in T1_L1_OUTPUT else ttnn.DRAM_MEMORY_CONFIG
+        return ttnn.allocate_tensor_on_device(ttnn.Shape(s), dt, ttnn.TILE_LAYOUT, device, mc)
+
     ab = ttnn.bfloat8_b if b8 else ttnn.bfloat16
     g8 = bool(g8 or T1_G8) and pkey in T1_G8_KEYS
     cg = C // groups if pair else C
-    a_b = lambda: [alloc([B, cg, S, S], ab), alloc([B, cg, S, S], ab)]  # noqa: E731
+    if T1_L1_OUTPUT:
+        from .triatt_qkv import _free_l1
+        if (pkey != (4, 8, 4) or (B, S) != (1, 512) or groups != 1 or pair or stats is not None
+                or b8 or g8 or w8 or fg or T1_ABL or T1_L1_OUTPUT not in ("a", "b", "g", "ab")
+                or (T1_L1_OUTPUT == "ab" and (split or il != 4))):
+            raise ValueError("unsupported T1 placement experiment")
+        cb = t1_cb_bytes(*pkey, mask is not None, nb=nb, split=split, il=il)
+        cores = grid[0] * grid[1]
+        share = -(-(C * S * S // 1024) // cores) * BF16_TILE
+        if cb + share * len(T1_L1_OUTPUT) > _free_l1(device):
+            raise ValueError(f"T1 placement exceeds free L1: {cb=} {share=}")
+    a_b = lambda: [alloc([B, cg, S, S], ab, role) for role in "ab"]  # noqa: E731
     from .size_limits import is_alloc_refusal
     whole, gout = None, None
     try:
         whole = None if pair else a_b()   # the incumbent's allocation order: a, b, then g_out
-        gout = alloc(shp[:-1] + [int(wgo.shape[-1])], ttnn.bfloat8_b if g8 else ttnn.bfloat16)
+        gout = alloc(shp[:-1] + [int(wgo.shape[-1])], ttnn.bfloat8_b if g8 else ttnn.bfloat16, "g")
     except RuntimeError as exc:
         if not is_alloc_refusal(exc):
             raise
@@ -2324,7 +2346,7 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
         return
     yield gout
     outs = (whole or a_b()) + [gout]
-    key = ("t1", str(x.padded_shape), str(x.dtype), str(wpT.padded_shape), str(wgo.padded_shape), tuple(grid),
+    key = ("t1", T1_L1_OUTPUT, str(x.padded_shape), str(x.dtype), str(wpT.padded_shape), str(wgo.padded_shape), tuple(grid),
            tuple(str(c) for c in ckc), mask is not None, float(eps), _sigpoly(), RNE, nb,
            T1_RB, T1_SBW, T1_ABL, _t1_psig(), b8, il, w8, split, mcast, g8, fg, T1_FGD if fg else 0, T1_ZPRE, T1_ZIL,
            T1_LN_BLK, T1_WFL, pair, stats is not None, T1_STATS_RND)
