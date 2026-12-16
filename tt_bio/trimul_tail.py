@@ -1128,7 +1128,8 @@ def t2_eligible(x, ln_w, ln_b, wp, g, resid, wg=None, copy=None, stream16=False)
             return "dtype"
         if t.memory_config() != ttnn.DRAM_MEMORY_CONFIG and not (
                 (t is x or t is g) and t.memory_config() == ttnn.L1_MEMORY_CONFIG
-                and (lever("pair_tail_small") or (t is g and T1_L1_OUTPUT == "g"))):
+                and (lever("pair_tail_small") or (t is g and T1_L1_OUTPUT == "g")
+                     or (t is x and "y" in T1_L1_BACK))):
             return "memcfg"
     return _t2_shape_why([int(d) for d in x.shape], [int(d) for d in x.padded_shape],
                          ln_w, ln_b, wp, g, resid, wg, res32=copy is not None or stream16)
@@ -1851,6 +1852,7 @@ T1_SBW = 4                        # DST tiles per matmul block (half-sync fp32 D
 T1_ABL = 0                        # bench-only stage-skip bits (kernels/trimul_in_t1 ABL); 0 = the real T1
 # Bench only, perf/bzg_astra/placement.py. Keep T1 -> matmul -> T2 intact.
 T1_L1_OUTPUT = ""                 # a, b, g, or ab (direct face-row writes)
+T1_L1_BACK = ""                   # x (contraction), y (moved x), or xy, bfp8 placement probe
 T1_NOG = 0                        # bench-only: no launch computes or writes g_out (NG 0), the price of T1 without it
 T1_LN_BLK = 1                     # channel tiles per dest acquire in T1's LayerNorm (ln_prologue.hpp LN_BLK), bit-identical
 T1_PSIG = 0                       # bench knob for lever trimul_t1_psig (kernels/trimul_in_t1 T1_PSIG)

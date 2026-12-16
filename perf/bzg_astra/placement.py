@@ -17,7 +17,8 @@ sys.path[:0] = [str(ROOT), str(ROOT / "perf")]
 
 N, C = 512, 128
 ARMS = ("a", "b", "g", "ab", "dram4", "dram_2x2", "ab_2x2",
-        "fg", "fg_split", "fg_split8", "fg_b", "fg_split_b", "fg_split8_b")
+        "fg", "fg_split", "fg_split8", "fg_b", "fg_split_b", "fg_split8_b",
+        "x", "y", "xy", "b+x", "b+y", "b+xy", "fg_b+xy", "fg_split_b+xy", "fg_split8_b+xy")
 
 
 def emit(event, **record):
@@ -164,6 +165,10 @@ def run(args):
 def select(engine, tt, arm):
     # The compact plan can lower the contraction K block. Include the same
     # row count in DRAM and a 2x2 output subblock control for each placement.
+    arm, _, back = arm.partition("+")
+    if arm in ("x", "y", "xy"):
+        arm, back = "dram", arm
+    tt.T1_L1_BACK = back
     placement = arm.removesuffix("_2x2").removesuffix("_b")
     engine.set_trimul_subblock((2, 2) if arm.endswith("_2x2") else None)
     tt.T1_FG = placement.startswith("fg")
