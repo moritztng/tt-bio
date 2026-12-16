@@ -31,12 +31,8 @@ void kernel_main() {
         for (uint32_t g = 0; g < 4; ++g) {
             cb_reserve_back(in_cb, 8);
             uint32_t dst = get_write_ptr(in_cb);
-            for (uint32_t c = 0; c < 8; ++c, page += SS, dst += tb) {
+            for (uint32_t c = 0; c < 8; ++c, page += SS, dst += tb)
                 if constexpr (!(ABL & 1)) noc_async_read_page((ABL & 128) ? (page + g * 8 + c) % (32 * SS * CT) : page, x, dst);
-#ifdef PB_R_PACE
-                if (((c + 1) & (PB_R_PACE - 1)) == 0 && c != 7) noc_async_read_barrier();
-#endif
-            }
             noc_async_read_barrier();
             cb_push_back(in_cb, 8);
         }

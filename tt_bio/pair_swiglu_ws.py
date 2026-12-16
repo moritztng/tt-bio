@@ -220,8 +220,7 @@ def _build(x, w12, w3, out, device, mt, kt, nh, ct, fidelity, defines, silu_poly
 
     cbs = [cb(X_CB, 2 * kt, x.dtype), cb(W3_CB, nh * ct, w3.dtype), cb(HID_CB, 2 * nh), cb(OUT_CB, 2 * ct, out.dtype)]
     if bias is None or bw:
-        gate_tiles = max(2 * _SW, nh) if ("WS_FC1_BATCH", "1") in defines else 2 * _SW
-        cbs += [cb(W12_CB, kt * 2 * nh, w12.dtype), cb(GATE_CB, gate_tiles)]
+        cbs += [cb(W12_CB, kt * 2 * nh, w12.dtype), cb(GATE_CB, 2 * _SW)]
     if bw:
         cbs += [cb(B1_CB, nh), cb(DY_CB, 2 * kt)]
         defines = tuple(defines) + (("WS_RELU_BW", "1"),)
@@ -383,7 +382,7 @@ def pair_swiglu(x, w12, w3, fidelity=ttnn.MathFidelity.HiFi4, defines=(), silu_p
     if rows is None and not any(k == "WS_PB_PAIR" for k, _ in defines):
         defines = tuple(defines) + (("WS_STAGGER", "1"),)
     if resid is not None:
-        defines = tuple(defines) + (("WS_MERGE_RD", "1"),)
+        defines = tuple(defines) + (("WS_MERGE_RD", "1"), ("WS_RD_PACE", "2"))
     if WFL:
         defines = tuple(defines) + (("WS_WFL", "1"),)
     if l1acc:

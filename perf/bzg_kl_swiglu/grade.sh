@@ -13,7 +13,7 @@ RUN=${RUN:?RUN=<run dir>}
 DATA=${DATA:-/home/ttuser/bzg/bzg-precision-graded/spd-data}
 PY=/home/ttuser/bzg/env/bin/python
 GUARD=/home/ttuser/bzg/census/guard.sh
-SEED_CACHE=/home/ttuser/bzg/census/metal-cache
+SEED_CACHE=${SEED_CACHE:-/home/ttuser/bzg/bzg-kl-swiglu/mcache_smoke/c15}
 IN=${IN:-9TH6,9W89,9W8A,9TY2,9W3L,9LV4,9LLG,28VJ,9HL2,9DBP,9PCQ,l512}
 WATCH_S=${WATCH_S:-600}
 
