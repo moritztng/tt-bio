@@ -8,7 +8,7 @@ import sys
 from perf.bzg_astra import placement
 
 ROOT = placement.ROOT
-KNOBS = ("T1_ROWS", "T1_SPLIT", "T1_NB", "T1_MCAST", "T1_FG", "T1_FG_HIFI3", "T1_PSIG", "T1_L1_OUTPUT", "T1_L1_BACK")
+KNOBS = ("T1_ROWS", "T1_SPLIT", "T1_NB", "T1_MCAST", "T1_FG", "T1_GMASK", "T1_PSIG", "T1_L1_OUTPUT", "T1_L1_BACK")
 CANDIDATES = ("b+xy", *placement.SCHEDULE_ARMS)
 
 
@@ -29,8 +29,8 @@ def install(engine, tt, arm):
     lever = "astra_" + arm.replace("+", "_")
     engine.LEVERS += (lever,)
     original = engine.TriangleMultiplication.__call__
-    register = arm.startswith("fg")
-    if register:
+    binary = arm.startswith(("fg", "gm_"))
+    if binary:
         tt.T1_FG_KEYS.add((4, 8, 4))
     defaults = {k: getattr(tt, k) for k in KNOBS}
     subblock = engine._TRIMUL_SUBBLOCK
@@ -44,7 +44,7 @@ def install(engine, tt, arm):
             placement.select(engine, tt, arm)
             # Boltz-2 makes the trunk and confidence pair masks as outer
             # products of binary token_pad_mask. These inputs have no templates.
-            if register:
+            if binary:
                 module.mask01 = True
             result = original(module, x, *args, **kwargs)
             placement.verify_dispatch(tt, before, arm, 1)
@@ -56,7 +56,7 @@ def install(engine, tt, arm):
             engine.set_trimul_subblock(subblock)
 
     engine.TriangleMultiplication.__call__ = checked
-    return f"{lever}:L=+{lever}" + ("+trimul_t1_fgmask" if register else "")
+    return f"{lever}:L=+{lever}" + ("+trimul_t1_fgmask" if binary else "")
 
 
 def main():

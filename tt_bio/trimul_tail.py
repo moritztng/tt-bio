@@ -2024,7 +2024,7 @@ T1_G8_KEYS = {(12, 16, 12), (10, 20, 10), (14, 28, 14), (8, 16, 8), (12, 24, 12)
 # mask is 0/1 (`mask01`): compute then runs unmasked and the gathers zero `a` where the mask does (T1GMASK), which is
 # the unmasked result times the mask, value for value. T1_FG forces it on for the benches.
 T1_FG = False
-T1_FG_HIFI3 = 0                  # probe HiFi3 gate product, 1 for p in srcA, 2 for p in srcB
+T1_GMASK = False                 # probe gather masking independently of the gate multiply
 T1_FG_KEYS = {(12, 16, 12)}
 T1_FGD = 2                        # channel tiles in each a / b CB under t1_fgate
 # Bench knobs for T1's reader under T1_SPLIT (kernels/trimul_in_t1/reader.cpp): T1_ZPRE barriers of the next item read
@@ -2195,7 +2195,7 @@ def t1_w8(wpT, wgT, wgo):
 
 
 def _build_t1(x, ln_w, ln_b, wpT, wgT, wgo, outs, grid, ckc, mask, eps, il, nb, b8=False, group=0, ln1=0, xn=None,
-              split=False, mcast=False, fg=False, pair=False, launch=None, stats=None):
+              split=False, mcast=False, fg=False, pair=False, launch=None, stats=None, gm=False):
     """The program of channel group `group` of the T1_PLANS entry for this call, `il` row tiles per item.
     `ln1` (T1_LN1): 1 the launch also writes xn into `xn`, 2 it reads xn as `x` and runs no layer_norm.
     `launch`: this launch's (Q0, QN, N0, NG) from t1_layout, else t1_group's for `group`.
@@ -2230,16 +2230,11 @@ def _build_t1(x, ln_w, ln_b, wpT, wgT, wgo, outs, grid, ckc, mask, eps, il, nb, 
     fid, approx, _, full = ckc
     d = KERNEL_DIR.parent / "trimul_in_t1"
     m = mask if mask is not None else x
-    gm = fg and mask is not None            # the gathers fold the mask, compute and the reader's cuts run unmasked
     cmask = int(mask is not None and not gm)
     gmd = [("T1GMASK", "1")] if gm else []
     abl = [("ABL", str(T1_ABL))] if T1_ABL else []
     if T1_L1_OUTPUT == "ab":
         abl.append(("T1_DIRECT_L1", "1"))
-    if fg and T1_FG_HIFI3:
-        if fid != ttnn.MathFidelity.HiFi3 or T1_FG_HIFI3 not in (1, 2):
-            raise ValueError("register gate product requires HiFi3 and a known operand order")
-        abl.append(("T1FG_HIFI3", str(T1_FG_HIFI3)))
     if T1_WFL:
         abl.append(("T1WFL", "1"))
     if _t1_psig():
@@ -2314,8 +2309,12 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
     il = t1_rows(il, B * (S // TILE) ** 2, grid[0] * grid[1])
     b8 = bool(b8 or T1_B8) and (il == 32 or il == 8 and t1_pair_free(B * (S // TILE) ** 2 * 4, grid[0] * grid[1], b8_near))
     fg = t1_fgate(pkey, mask, fg, mask01) and groups == 1
-    # the fgate plan's mask is one tile a gathering core, not compute's mask CBs
-    nb, split = t1_dm(pkey, mask is not None and not fg, w8, b8, sp)
+    # A binary mask may be folded after the multiply even with separate p and g.
+    # Require explicit caller knowledge and the one-group layout for this probe.
+    if T1_GMASK and (not mask01 or mask is None or groups != 1 or pair or T1_L1_OUTPUT != "b"):
+        raise ValueError("gather mask probe requires binary mask and single-group b placement")
+    gm = mask is not None and (fg or T1_GMASK)
+    nb, split = t1_dm(pkey, mask is not None and not gm, w8, b8, sp)
     mc = _t1_knob(T1_MCAST, pkey, 0)
     mcast = bool(mc) and (mc != 2 or split) and grid[0] * grid[1] > 1 and S <= T1_MCAST_SMAX.get(pkey, S)
 
@@ -2332,7 +2331,7 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
                 or b8 or g8 or w8 or (fg and T1_L1_OUTPUT != "b") or T1_ABL or T1_L1_OUTPUT not in ("a", "b", "g", "ab")
                 or (T1_L1_OUTPUT == "ab" and (split or il != 4))):
             raise ValueError("unsupported T1 placement experiment")
-        cb_mask = "gather" if fg and mask is not None else mask is not None
+        cb_mask = "gather" if gm else mask is not None
         cb = t1_cb_bytes(*pkey, cb_mask, nb=nb, split=split, il=il, fg=fg)
         cores = grid[0] * grid[1]
         share = -(-(C * S * S // 1024) // cores) * BF16_TILE
@@ -2357,7 +2356,7 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
     outs = (whole or a_b()) + [gout]
     key = ("t1", T1_L1_OUTPUT, str(x.padded_shape), str(x.dtype), str(wpT.padded_shape), str(wgo.padded_shape), tuple(grid),
            tuple(str(c) for c in ckc), mask is not None, float(eps), _sigpoly(), RNE, nb,
-           T1_RB, T1_SBW, T1_ABL, _t1_psig(), b8, il, w8, split, mcast, g8, fg, fg and T1_FG_HIFI3, T1_FGD if fg else 0, T1_ZPRE, T1_ZIL,
+           T1_RB, T1_SBW, T1_ABL, _t1_psig(), b8, il, w8, split, mcast, g8, gm, fg, T1_FGD if fg else 0, T1_ZPRE, T1_ZIL,
            T1_LN_BLK, T1_WFL, pair, stats is not None, T1_STATS_RND)
     lay = t1_layout(pkey, w8, not pair and (T1_LNPASS or _lever("trimul_t1_lnpass")), il, mask is not None, nb,
                     None if pair else t1_regroup(pkey, w8, il, mask is not None, nb))
@@ -2391,7 +2390,7 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
         if entry is None:
             entry = _CACHE[launch_key] = _build_t1(
                 x, ln_w, ln_b, wpT, wgT, wgo, outs, grid, ckc, mask, eps, il, nb, b8, g, ln1, xn,
-                split, mcast, fg, pair, lay[g], row_stats)
+                split, mcast, fg, pair, lay[g], row_stats, gm)
         reader, writer, _ = entry["kernels"]
         src = xn if ln1 == 2 else x
         reader.common_runtime_args = [src.buffer_address(), wpT.buffer_address(), wgT.buffer_address(),
@@ -2401,7 +2400,7 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
                                      [outs[0].buffer_address(), outs[1].buffer_address()] if split else []) + (
                                      [stats.buffer_address()] if stats is not None and ln1 != 2 else []) + entry["mc"]
         writer.common_runtime_args = [o.buffer_address() for o in outs] + (
-            [xn.buffer_address()] if ln1 == 1 else [mask.buffer_address()] if fg and mask is not None else [])
+            [xn.buffer_address()] if ln1 == 1 else [mask.buffer_address()] if gm else [])
         pd = ttnn.ProgramDescriptor(kernels=entry["kernels"], semaphores=entry["sems"], cbs=entry["cbs"])
         ttnn.generic_op([src, wpT, wgT, wgo, ln_w, ln_b] + ([mask] if mask is not None else []) + outs
                         + ([xn] if ln1 == 1 else []) + ([stats] if stats is not None and ln1 != 2 else []), pd)
