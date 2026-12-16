@@ -22,6 +22,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--batch", type=int, default=8)
     ap.add_argument("--pairs", type=int, default=4)
+    ap.add_argument("--tokens", type=int, default=0, help="crop cfcb_512's chain to this many residues (0: all 512)")
     ap.add_argument("--set", action="append", required=True, help="module.NAME=int value for arm B (repeatable)")
     ap.add_argument("--quiet-wait", type=int, default=900)
     ap.add_argument("--out", required=True)
@@ -47,7 +48,7 @@ def main() -> int:
         m = importlib.import_module(mod)
         sets.append((m, name, type(getattr(m, name))(int(v)), getattr(m, name)))
     work = Path(tempfile.mkdtemp(prefix="bzg-pipe-ab-"))
-    seq = next(l.split(":", 1)[1].strip() for l in FIXTURE.read_text().splitlines() if l.strip().startswith("sequence:"))
+    seq = next(l.split(":", 1)[1].strip() for l in FIXTURE.read_text().splitlines() if l.strip().startswith("sequence:"))[:a.tokens or None]
     paths = []
     for i in range(a.batch):
         k = (i * 37) % len(seq)
@@ -82,6 +83,7 @@ def main() -> int:
         return [t.float().clone() for p in preds for t in (p["coords"], p["z"])]
 
     out = dict(machine=socket.gethostname(), visible=os.environ.get("TT_VISIBLE_DEVICES"), B=a.batch, sets=a.set,
+               tokens=a.tokens or 512,
                git=subprocess.run(["git", "-C", str(ROOT), "rev-parse", "--short", "HEAD"],
                                   capture_output=True, text=True).stdout.strip(),
                started=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), walls={"A": [], "B": []})
