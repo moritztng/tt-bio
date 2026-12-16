@@ -448,7 +448,9 @@ def test_balance_split(units, ncores, want):
 
 
 @pytest.mark.parametrize("plan_il,units,ncores,want", [
-    (32, 256, 110, 16),   # c_z 128 at 512 tokens on a p150a: halves
+    (32, 256, 110, 16),   # c_z 128 at 512 tokens on a p300c: halves once (8 rows would fill 93 % too)
+    (32, 256, 120, 8),    # a Galaxy BH chip: 85 % at 16 rows -> 95 % at 8, so halves twice
+    (32, 256, 130, 32),   # a p150a: whole units fill 98 %
     (32, 256, 64, 32),
     (16, 256, 110, 16),   # c_z 256 / 384 plans keep their own rows
     (8, 256, 110, 8),
