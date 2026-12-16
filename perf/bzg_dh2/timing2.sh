@@ -51,6 +51,7 @@ leg() {  # leg <name> <levers>
 }
 
 for p in $(seq 1 $PAIRS); do
+  [ -s "$OUT/STOPPED" ] && { log "STOPPED: $(cat $OUT/STOPPED)"; break; }
   (
     exec 8> /tmp/bzg-timing.lock
     flock -w ${LOCK_WAIT_S:-10800} 8 || { log "pair $p: timing lock not granted"; exit 4; }
