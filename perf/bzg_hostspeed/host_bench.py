@@ -6,6 +6,7 @@ Arms are switched inside the process between folds, interleaved round by round:
   free   default affinity (every CPU), torch threads at the process default
   core   every thread of the process pinned to one physical core and its SMT sibling (2 CPUs),
          torch intra-op threads 2: the full-Galaxy share (32 chips on 32 cores)
+  core1  core with torch intra-op threads 1
   ccd    every thread pinned to the chip's CCD (4 cores, 8 CPUs), torch threads 2
   fill   core + a nice-19 spinner on the main thread's CPU. It only runs while the main thread sleeps,
          so the core never drops into a C-state or a lower P-state between device waits. Diagnostic
@@ -157,8 +158,9 @@ def main() -> int:
             pin_all(ccd_cpus(a.core) - siblings(a.core), main_cpu=a.core); torch.set_num_threads(2)
             if arm == "solohog":
                 side.append(spinner(a.core + NCORE, 0))
-        else:                                       # core, fill, hog
-            pin_all(siblings(a.core), main_cpu=a.core if arm == "hog" else None); torch.set_num_threads(2)
+        else:                                       # core, core1, fill, hog
+            pin_all(siblings(a.core), main_cpu=a.core if arm == "hog" else None)
+            torch.set_num_threads(1 if arm == "core1" else 2)
             if arm == "fill":
                 side.append(spinner(a.core, 19))
             elif arm == "hog":
