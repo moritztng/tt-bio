@@ -1102,6 +1102,13 @@ _FAST_MODE = False
 #                   (state/bat-lever.md)
 #   mask_at_mix_z8  with mask_at_mix: a padded call takes the bfloat8_b pair stream too, which `pair_bfp8z` gives
 #                   only an unpadded one. A separate parity decision from the masking, so a separate lever.
+#   recyc_b8        precision graded per recycling pass, not per module: the trunk runs `recycling_steps + 1`
+#                   times and every pass re-refines the same pair tensor from z_init, so a pass that is not the
+#                   last only has to condition the next one, while the last is what the diffusion and confidence
+#                   heads read. With this lever every pass but the last also runs under `RECYC_B8_EXTRA` (the
+#                   trunk's bfp8 operand levers) and the last runs under the served set alone. It schedules the
+#                   resident device trunk (`TrunkModule.forward`), which is the path every TT fold takes; the
+#                   torch fallback loop in boltz2 runs one precision throughout.
 LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffusion_bf16", "dit_bf16", "dit_sdpa", "triatt_bias_b8", "triatt_b8",
           "transition_b8", "opm_b8", "atom_sdpa", "trimul_ibw", "trimul_tail", "trimul_b8in",
           "trimul_gin", "trunk_hifi3", "dit_sdpa32", "silu_f32", "ln_f32", "triatt_tail", "transition_bw",
@@ -1126,7 +1133,7 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
            "triatt_head_groups", "triatt_tail_free", "small_mm",
            "apb_qkvg", "dit_q128", "pz_rows_dev", "trimul_t1_il4", "trimul_t1_il4g", "trimul_t2_wmc", "ws_hsplit_wmc", "ws_hsplit_seed", "ws_hsplit_mmred", "triatt_tail_wmc", "triatt_tail_zt",
            "dit_mmgate", "triatt_tail_t_pipe", "apb_sdpa", "apb_qkvf", "triatt_stream", "triatt_pack_grid", "triatt_tail_pg",
-           "pwa_heads", "pwa_mm_hifi3", "pair_recycle", "triatt_sdpa_tail")
+           "pwa_heads", "pwa_mm_hifi3", "pair_recycle", "triatt_sdpa_tail", "recyc_b8")
 # Named but in no shared mode set until their fold grade puts them in one. ESMFold2's own --fast set
 # (esmfold2_runtime.LEVERS_FAST) names trimul_b8in and the ef2_* switches, graded on ESMFold2's fold. AF2 names
 # triatt_tail_bias and pair_mm in its own set: graded on AF2-IG only, and each would reach any other
@@ -1145,7 +1152,7 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
 # trunk_trace changes no arithmetic -- a replay is the captured program on new input-buffer contents --
 # so it owes a digest comparison rather than a fold grade. It is named here so that it stays out of
 # every shared --fast set until RFD4's own set asks for it.
-UNGRADED_LEVERS = frozenset({"triatt_tail_pg", "trimul_t1b8_near", "pwa_mm_hifi3", "atom_ws", "atom_gres", "trunk_trace", "triatt_tail_zt", "triatt_sdpa_tail", "triatt_head_groups", "triatt_tail_free", "dit_z16", "dit_bf16", "atom_kvcat", "bres_ta_hifi3", "pz_device", "trimul_b8in", "inproj_k6", "inproj_split", "dit_bpad", "atom_mm16", "triatt_tail_bias", "dit_cond_hifi2", "ws_ln", "dit_fuse",
+UNGRADED_LEVERS = frozenset({"recyc_b8", "triatt_tail_pg", "trimul_t1b8_near", "pwa_mm_hifi3", "atom_ws", "atom_gres", "trunk_trace", "triatt_tail_zt", "triatt_sdpa_tail", "triatt_head_groups", "triatt_tail_free", "dit_z16", "dit_bf16", "atom_kvcat", "bres_ta_hifi3", "pz_device", "trimul_b8in", "inproj_k6", "inproj_split", "dit_bpad", "atom_mm16", "triatt_tail_bias", "dit_cond_hifi2", "ws_ln", "dit_fuse",
                              "pair_mm", "ref_memo", "trimul_t2m", "edm_device", "ws_l1acc", "pib_where", "relp_host", "trimul_t2w",
                              "narrow_bw16", "ws_l1dest", "trimul_gin_hifi2", "trimul_gin_b8",
                              "ef2_bit_draw", "ef2_pair_init", "ef2_lm_combine",
@@ -1303,6 +1310,11 @@ _LEVERS = frozenset()
 # Levers a model may also fold under, beyond the active set (a size-keyed set, `levers(names, also=)`). A lever read
 # at build to pick a stored dtype builds for both (`lever_built`), so no fold uploads a weight.
 _ALSO = frozenset()
+# `recyc_b8` (see the catalog): what a recycling pass that is not the last adds to the active set. Every name here
+# narrows a trunk operand to bfloat8_b, so the pass moves fewer DRAM bytes and the pass that the heads read keeps
+# the served precision. A build under recyc_b8 prepares for both (`levers` folds this into `_ALSO`), so switching
+# per pass uploads no weight.
+RECYC_B8_EXTRA = frozenset({"triatt_ln_b8", "triatt_ln_b8g", "transition_b8", "trimul_t1b8", "trimul_t1g8"})
 # silu_f32 is a kernel, so it needs ttnn's headers patched before the first device open (metal_overlay)
 # in any process that may run it. The patch only changes silu under math_approx_mode, and every fused
 # silu in tt-bio takes its math_approx_mode from the lever (`silu_ckc`), so with the lever off the
@@ -1432,9 +1444,12 @@ def parse_levers(spec, own=()) -> frozenset:
 @contextlib.contextmanager
 def levers(names, also=()):
     """Run the block with exactly `names` active, then restore the previous set. `also`: levers the model built
-    in this block may fold under as well (`lever_built`)."""
+    in this block may fold under as well (`lever_built`). A set carrying `recyc_b8` folds under RECYC_B8_EXTRA
+    on every pass but the last, so a build inside it prepares for those too."""
     global _LEVERS, _ALSO
-    prev, _LEVERS, prev_also, _ALSO = _LEVERS, parse_levers(names), _ALSO, frozenset(also)
+    active = parse_levers(names)
+    also = frozenset(also) | (RECYC_B8_EXTRA if "recyc_b8" in active else frozenset())
+    prev, _LEVERS, prev_also, _ALSO = _LEVERS, active, _ALSO, also
     try:
         yield
     finally:
@@ -16374,11 +16389,15 @@ class Transition(Module):
 
     @property
     def _hidden_b8(self) -> bool:
-        return lever("transition_b8") if len(self._fc) > 1 else next(iter(self._fc))
+        # A module built before its model's set was known (the device modules are constructed at
+        # state-dict load) holds one weight set; `lever_built` is what says a second one may be
+        # asked for, and `_fc_weights` uploads it the first time a fold wants it.
+        return (lever("transition_b8") if len(self._fc) > 1 or lever_built("transition_b8")
+                else next(iter(self._fc)))
 
     def _fc_weights(self) -> tuple:
         b8 = self._hidden_b8
-        if self._fc[b8] is None:
+        if self._fc.get(b8) is None:
             self._fc[b8] = tuple(self.torch_to_tt(f"fc{i}.weight", dtype=ttnn.bfloat8_b if b8 else self._fc_dtype)
                                  for i in (1, 2, 3))
         return self._fc[b8]
@@ -23040,10 +23059,18 @@ class TrunkModule(TorchWrapper):
         # fallback loop in Boltz2.forward — the resident loop runs entirely on
         # device, so without this the bar sits at "Trunk 0/N" then jumps to the
         # final iteration when the loop returns.
+        # recyc_b8: every pass but the last also runs under RECYC_B8_EXTRA. A pass that is not the last is
+        # only read by the next one, which re-norms and re-projects what it wrote; the last pass is the one
+        # the diffusion and confidence heads read, so it keeps the served precision.
+        early = (_LEVERS | RECYC_B8_EXTRA) if lever("recyc_b8") else None
         for _cyc in range(recycling_steps + 1):
             if progress_fn:
                 progress_fn("trunk", step=_cyc, total=recycling_steps + 1)
-            s, z = self._iteration(s, z, st)
+            if early is not None and _cyc < recycling_steps:
+                with levers(early):
+                    s, z = self._iteration(s, z, st)
+            else:
+                s, z = self._iteration(s, z, st)
 
         s_out = self._to_torch(s)[:, :seq_len, :]
         z_out = self._to_torch(z)[:, :seq_len, :seq_len, :]
