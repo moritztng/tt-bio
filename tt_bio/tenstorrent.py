@@ -15618,9 +15618,10 @@ class AttentionPairBias(Module):
                 k = ttnn.reshape(k, (B, K * H, S, D_Q))
                 v = ttnn.reshape(v, (B, K * H, S, D_Q))
                 q = q[:, :, :ATOM_WINDOW, :]
-                # [K, ...] is one structure's bias, broadcast over its samples; a cross-fold batch stacks B
-                # structures' on the window axis, [B K, ...], one per batch row.
-                z = ttnn.reshape(z, (int(z.shape[0]) // K, -1, z.shape[2], z.shape[3]))
+                # One structure's bias is broadcast over its samples; a cross-fold batch stacks B structures'
+                # on the window axis, [B K, ...], one per batch row. Any other leading shape (RF3) is one bias.
+                nz = B if B > 1 and int(z.shape[0]) == B * K else 1
+                z = ttnn.reshape(z, (nz, -1, z.shape[2], z.shape[3]))
                 o = self._attention(q, k, v, z)
                 o = ttnn.reshape(o, (B * K, H, W, D_Q))
                 o = ttnn.experimental.nlp_concat_heads(o)
