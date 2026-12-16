@@ -35,6 +35,10 @@ LN = {
     "lnblk2": {"LN_BLK": 2},
     "lnblk4": {"LN_BLK": 4},
     "rb8_lnblk2": {"RB": 8, "LN_BLK": 2},
+    "out3": {"OUT_ROWS": 3},
+    "out4": {"OUT_ROWS": 4},
+    "out6": {"OUT_ROWS": 6},
+    "rb8_out4": {"RB": 8, "OUT_ROWS": 4},
 }
 
 
