@@ -302,6 +302,7 @@ def set_mask_fold(on: bool) -> bool:
 # triatt_tail ships the same polynomial (TT_BIO_TRIATT_TAIL_SIGPOLY).
 SIGPOLY = env_flag("TT_BIO_TRIMUL_SIGPOLY", True)
 SIGPOLY_OV = None                 # optional override (1=poly8, 2=poly6, 3=BH SFPLUTFP32 LUT2)
+SIGLUT2_MODE = 2                  # 0=legacy s=0.5, 1=s=0.615 (bp4=3), 2=s=0.65 (bp4=4)
 
 
 def _sigpoly():
@@ -926,6 +927,9 @@ T2_PSIG_FIRST = False             # A/B knob: copy g + packer sigmoid before p G
 T2_LN_BATCH = False               # A/B knob: stage-major batched LayerNorm across Mb rows (4-tile DST acquires)
 T2_BANK_ROT = False               # A/B knob: per-core DRAM channel rotation on T2 reader/writer (bit-exact)
 T2_RR = False                     # A/B knob: round-robin block assignment across cores (bit-exact)
+T2_XPACE = 0                      # A/B knob: L1 read pacing (tiles/barrier) on T2 x stream (bit-exact)
+T2_GPACE = 0                      # A/B knob: DRAM read pacing (tiles/barrier) on T2 g/z streams (bit-exact)
+T2_WPACE = 0                      # A/B knob: DRAM write pacing (tiles/flush) on T2 output writes (bit-exact)
 
 
 def _t2_psig(gate=False, fold=False, res32=False, extra=0):
@@ -1260,6 +1264,14 @@ def _build_t2(x, ln_w, ln_b, wp, g, resid, grid, ckc, block, eps, wg=None, moved
         defines.append(("T2_BANK_ROT", "1"))
     if rr:
         defines.append(("T2_BSTRIDE", str(ncores)))
+    if T2_XPACE and moved is None:
+        defines.append(("T2_XPACE", str(int(T2_XPACE))))
+    if T2_GPACE and moved is None:
+        defines.append(("T2_GPACE", str(int(T2_GPACE))))
+    if T2_WPACE and moved is None:
+        defines.append(("T2_WPACE", str(int(T2_WPACE))))
+    if _sigpoly() == 3:
+        defines.append(("SIGLUT2_MODE", str(int(SIGLUT2_MODE))))
     if moved is None:
         mt = 1
         for d in [int(d) for d in x.padded_shape][:-1]:
@@ -1503,8 +1515,10 @@ def fused_tail_ln(x, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None, mov
         wp, ln_b = _fold_weights(wp, ln_w, ln_b)
     spec = lambda t: (str(t.padded_shape), str(t.dtype), str(t.memory_config()))
     key = ("t2", spec(x), spec(wp), spec(g), str(resid.dtype), spec(ln_w), spec(ln_b), wg is not None, tuple(grid),
-           tuple(str(c) for c in ckc), float(eps), _sigpoly(), RNE, RES_RNE, T2_ABL, _t2_psig(), bool(T2_PSIG_FIRST),
-           bool(T2_LN_BATCH), bool(T2_BANK_ROT), bool(T2_RR), T2_DMABL, T2_GROW, T2_S1K, T2_SBIG, T2_SSTR, _t2_zw(kt, nt, x), tuple(block),
+           tuple(str(c) for c in ckc), float(eps), _sigpoly(), int(SIGLUT2_MODE) if _sigpoly() == 3 else 0,
+           RNE, RES_RNE, T2_ABL, _t2_psig(), bool(T2_PSIG_FIRST),
+           bool(T2_LN_BATCH), bool(T2_BANK_ROT), bool(T2_RR), int(T2_XPACE), int(T2_GPACE), int(T2_WPACE),
+           T2_DMABL, T2_GROW, T2_S1K, T2_SBIG, T2_SSTR, _t2_zw(kt, nt, x), tuple(block),
            None if moved is None else (spec(moved[0]), moved[1], P), fold, copy is not None,
            _t2_mcast(kt, nt, wg is not None, 0, grid, _rows(x)), str(t2_mm_fid(kt, nt, wg is not None)), stats is not None)
     entry = _CACHE.get(key)
@@ -1911,6 +1925,9 @@ T1_Q_ORDER = 0                    # A/B knob: channel-tile order (0=seq, 1=R:a/W
 T1_DIRECT_L1_A = False            # A/B knob: bypass local gather for L1-resident a
 T1_LN_BATCH = False               # A/B knob: 4-row stage-major batched LayerNorm in T1 (bit-exact)
 T1_PIPE_G = False                 # A/B knob: 1-channel lookahead on g so V=1 packer sigmoid hides behind p[q]+g[q+1]
+T1_ZPACE = 0                      # A/B knob: DRAM read pacing (tiles/barrier) in T1 read_rows (bit-exact)
+T1_APACE = 0                      # A/B knob: L1 write pacing (channels/flush) in T1_DIRECT_L1_A (bit-exact)
+T1_WPACE = 0                      # A/B knob: DRAM write pacing (tiles/flush) in T1 staged gather (bit-exact)
 T1_B8 = 0                         # bench knob: a and b as bfp8 (lever trimul_t1b8 in a model)
 T1_C256 = 0                       # bench knob: the c_z 256 / 384 plans without their levers
 # Output tiles T1's writer gathers per read barrier (a divisor of 32) by plan key, where L1 holds the staging
@@ -2331,6 +2348,14 @@ def _build_t1(x, ln_w, ln_b, wpT, wgT, wgo, outs, grid, ckc, mask, eps, il, nb, 
         abl.append(("T1_PIPE_G", "1"))
     if T1_WFL:
         abl.append(("T1WFL", "1"))
+    if T1_ZPACE:
+        abl.append(("T1_ZPACE", str(int(T1_ZPACE))))
+    if T1_APACE:
+        abl.append(("T1_APACE", str(int(T1_APACE))))
+    if T1_WPACE:
+        abl.append(("T1_WPACE", str(int(T1_WPACE))))
+    if _sigpoly() == 3:
+        abl.append(("SIGLUT2_MODE", str(int(SIGLUT2_MODE))))
     if _t1_psig():
         abl.append(("T1_PSIG", "1"))
         if T1_PSIG_FIRST:
@@ -2475,9 +2500,11 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
     yield gout
     outs = (whole or a_b()) + [gout]
     key = ("t1", l1_out, str(x.padded_shape), str(x.dtype), str(wpT.padded_shape), str(wgo.padded_shape), tuple(grid),
-           tuple(str(c) for c in ckc), mask is not None, float(eps), _sigpoly(), RNE, nb,
+           tuple(str(c) for c in ckc), mask is not None, float(eps), _sigpoly(),
+           int(SIGLUT2_MODE) if _sigpoly() == 3 else 0, RNE, nb,
            T1_RB, T1_SBW, T1_ABL, _t1_psig(), bool(T1_PSIG_FIRST), bool(T1_PSIG_NOSTALL), bool(T1_DBL_OUT),
            bool(T1_RR), int(T1_Q_ORDER), bool(T1_DIRECT_L1_A), bool(T1_LN_BATCH), bool(T1_PIPE_G),
+           int(T1_ZPACE), int(T1_APACE), int(T1_WPACE),
            b8, il, w8, split, mcast, g8, gm, fg, T1_FGD if fg else 0, T1_ZPRE, T1_ZIL,
            T1_LN_BLK, T1_WFL, pair, stats is not None, T1_STATS_RND)
     lay = t1_layout(pkey, w8, not pair and (T1_LNPASS or _lever("trimul_t1_lnpass")), il, mask is not None, nb,

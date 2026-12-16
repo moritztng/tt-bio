@@ -20,9 +20,32 @@ ALWI void _sig_lut2_load_imm32_(uint32_t dest, uint32_t val) {
     TT_SFPLOADI(dest, 8, (val >> 16) & 0xFFFFu);
 }
 
+// SIGLUT2_MODE: 0=s=0.50 legacy, 1=s=0.615 (for bp4=3.0), 2=s=0.650 (for bp4=4.0).
+#ifndef SIGLUT2_MODE
+#define SIGLUT2_MODE 2
+#endif
+
 ALWI void _sig_lut2_init_() {
     sfpi::vConstFloatPrgm0 = 0.5f;   // LREG12
     sfpi::vConstFloatPrgm1 = 1.0f;   // LREG13
+#if SIGLUT2_MODE == 1
+    sfpi::vConstFloatPrgm2 = 0.615f; // LREG14 (bp4=3.0 minimax: max_err=0.00391, rms_N02=0.00212)
+    _sig_lut2_load_imm32_(0, 0x34923640u);  // A0=0.3906 (0x3640), A1=0.2856 (0x3492)
+    _sig_lut2_load_imm32_(4, 0x2AE47C00u);  // B0=0.0    (0x7C00), B1=0.0538 (0x2AE4)
+    _sig_lut2_load_imm32_(1, 0x2D7E3162u);  // A2=0.1682 (0x3162), A3=0.0858 (0x2D7E)
+    _sig_lut2_load_imm32_(5, 0x34B03176u);  // B2=0.1707 (0x3176), B3=0.2930 (0x34B0)
+    _sig_lut2_load_imm32_(2, 0x7C002798u);  // A4=0.0297 (0x2798), A5=0.0    (0x7C00)
+    _sig_lut2_load_imm32_(6, 0x37F13680u);  // B4=0.4062 (0x3680), B5=0.4963 (0x37F1)
+#elif SIGLUT2_MODE == 2
+    sfpi::vConstFloatPrgm2 = 0.65f;  // LREG14 (bp4=4.0 minimax: max_err=0.00704, rms_N01=0.00190, rms_N02=0.00245)
+    _sig_lut2_load_imm32_(0, 0x347A35F0u);  // A0=0.3711 (0x35F0), A1=0.2798 (0x347A)
+    _sig_lut2_load_imm32_(4, 0x2A017C00u);  // B0=0.0    (0x7C00), B1=0.0469 (0x2A01)
+    _sig_lut2_load_imm32_(1, 0x2DF33185u);  // A2=0.1725 (0x3185), A3=0.0929 (0x2DF3)
+    _sig_lut2_load_imm32_(5, 0x345A30ECu);  // B2=0.1538 (0x30EC), B3=0.2720 (0x345A)
+    _sig_lut2_load_imm32_(2, 0x7C002560u);  // A4=0.0210 (0x2560), A5=0.0    (0x7C00)
+    _sig_lut2_load_imm32_(6, 0x37FC36BCu);  // B4=0.4209 (0x36BC), B5=0.4990 (0x37FC)
+#else
+    sfpi::vConstFloatPrgm2 = 0.5f;   // LREG14
     // Minimax fp16 coefficients for h(|u|) = sigmoid(2|u|) - 0.5 on TABLE1 bins [0, 0.5, 1, 1.5, 2, 3, inf].
     // B0 = 0 (0x7C00) for exact continuity at x = 0; A5 = 0 (0x7C00), B5 = 0.49878 (0x37FB) for |x| >= 6.
     _sig_lut2_load_imm32_(0, 0x34CB378Cu);  // A0=0.4717 (0x378C), A1=0.2996 (0x34CB)
@@ -31,20 +54,22 @@ ALWI void _sig_lut2_init_() {
     _sig_lut2_load_imm32_(5, 0x35DB33B6u);  // B2=0.2410 (0x33B6), B3=0.3660 (0x35DB)
     _sig_lut2_load_imm32_(2, 0x7C0023EDu);  // A4=0.0155 (0x23ED), A5=0.0    (0x7C00)
     _sig_lut2_load_imm32_(6, 0x37FB373Fu);  // B4=0.4529 (0x373F), B5=0.4988 (0x37FB)
+#endif
 }
 
 template <int ITERATIONS = 8>
 __attribute__((always_inline)) inline void _sig_lut2_rows_() {
     static_assert(ITERATIONS == 8);
     // Software-pipelined across 8 rows (L3 carries row d+1 while L7 finishes row d) so every RAW has >= 2 cycles.
+    // LREG14 holds the optimal scale s; SFPMUL fills the mandatory SFPMAD->SFPSTORE delay slot at 0 cycle cost.
     TTI_SFPLOAD(p_sfpu::LREG3, 0, ADDR_MOD_7, 0);
-    TTI_SFPMUL(p_sfpu::LREG3, 12, p_sfpu::LCONST_0, p_sfpu::LREG3, 0);
+    TTI_SFPMUL(p_sfpu::LREG3, 14, p_sfpu::LCONST_0, p_sfpu::LREG3, 0);
     TTI_SFPNOP;
     TTI_SFPLUTFP32(p_sfpu::LREG7, 6);
 #define _SIG_LUT2_STEP_(D)                                                          \
     TTI_SFPLOAD(p_sfpu::LREG3, 0, ADDR_MOD_7, 2 * ((D) + 1));                       \
     TTI_SFPMAD(p_sfpu::LREG7, 13, 12, p_sfpu::LREG7, 0);                            \
-    TTI_SFPMUL(p_sfpu::LREG3, 12, p_sfpu::LCONST_0, p_sfpu::LREG3, 0);              \
+    TTI_SFPMUL(p_sfpu::LREG3, 14, p_sfpu::LCONST_0, p_sfpu::LREG3, 0);              \
     TTI_SFPSTORE(p_sfpu::LREG7, 0, ADDR_MOD_7, 2 * (D));                            \
     TTI_SFPLUTFP32(p_sfpu::LREG7, 6)
     _SIG_LUT2_STEP_(0);
