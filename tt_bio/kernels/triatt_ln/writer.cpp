@@ -42,17 +42,38 @@ inline uint32_t row_of(uint32_t r0, uint32_t i) {
 // template `if constexpr` checks its untaken branch, and inside one a body whose accessor offsets do not
 // depend on a template parameter is checked at definition, so write() picks the layout and write_heads
 // takes its first offset CTA as a parameter.
-template <uint32_t NW, uint32_t NWF>
+template <uint32_t MT, uint32_t NW, uint32_t NWF>
 void write_rows(uint32_t r0, uint32_t nrows, uint32_t out_cb, uint32_t tb, uint32_t n0) {
     // apb_ln: row tile r's NW tiles are pages r * NW .. of the row-major [B, S, n] result.
+    // Under HM (head_major, NW == NWF == 1, n <= 32): each transposed bias tile (h rows, j cols)
+    // is gathered across 16 rows of a unit into [1, hm, S, S] in DRAM, eliminating ttnn.permute.
     constexpr auto o_args = TensorAccessorArgs<4>();
     const auto oo = TensorAccessor(o_args, get_common_arg_val<uint32_t>(0));
+    constexpr uint32_t ROW = 32, FACE = 16 * ROW, HALF = 2 * FACE;
+    const uint32_t hm = HM ? get_arg_val<uint32_t>(8) : 0;
+    const uint32_t stage = HM ? get_write_ptr(tt::CBIndex::c_15) : 0;
     for (uint32_t i = 0; i < nrows; ++i) {
         const uint32_t r = row_of(r0, i);
         cb_wait_front(out_cb, NW);
         uint32_t src = get_read_ptr(out_cb);
-        for (uint32_t j = 0; j < NW && n0 + j < NWF; ++j, src += tb) if constexpr (!ABL_W) noc_async_write_page(r * NWF + n0 + j, oo, src);
-        noc_async_writes_flushed();
+        if constexpr (HM) {
+            const uint32_t k = i % 16, st = stage + ((i / 16) & 1) * hm * HALF;
+            for (uint32_t h = 0; h < hm; ++h) {
+                const uint32_t at = src + (h >> 4) * HALF + (h & 15) * ROW;
+                noc_async_read(get_noc_addr(at), st + h * HALF + k * ROW, ROW);
+                noc_async_read(get_noc_addr(at + FACE), st + h * HALF + FACE + k * ROW, ROW);
+            }
+            noc_async_read_barrier();
+            if (i % 16 == 15) {
+                const uint32_t u = r0 + i / 16, bt = (u >> 1) / MT, jt = (u >> 1) % MT;
+                for (uint32_t h = 0; h < hm; ++h)
+                    if constexpr (!ABL_W) noc_async_write(st + h * HALF, oo.get_noc_addr((h * MT + bt) * MT + jt) + (u & 1) * HALF, HALF);
+                noc_async_writes_flushed();
+            }
+        } else {
+            for (uint32_t j = 0; j < NW && n0 + j < NWF; ++j, src += tb) if constexpr (!ABL_W) noc_async_write_page(r * NWF + n0 + j, oo, src);
+            noc_async_writes_flushed();
+        }
         cb_pop_front(out_cb, NW);
     }
 }
@@ -128,7 +149,7 @@ void write_heads(uint32_t r0, uint32_t nrows, uint32_t out_cb, uint32_t tb, uint
 template <uint32_t H, uint32_t MT, uint32_t NW, uint32_t NWF>
 void write(uint32_t r0, uint32_t nrows, uint32_t out_cb, uint32_t tb, uint32_t n0) {
     if constexpr (H == 0) {
-        write_rows<NW, NWF>(r0, nrows, out_cb, tb, n0);
+        write_rows<MT, NW, NWF>(r0, nrows, out_cb, tb, n0);
     } else {
         static_assert(NWF == 4 * H + 1);
         write_heads<H, MT, NW, 4>(r0, nrows, out_cb, tb, n0);

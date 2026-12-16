@@ -304,13 +304,23 @@ def run_apb(dev, torch, ttnn, T, boltz2, args):
 
         with T.lever_scope(set(boltz2.BH_LEVERS_NORMAL) | {"apb_ln"}):
             TLN.LN_BLK = 4
-            y_fus = apb._pair_bias(z)
+            zr = ttnn.reshape(z, (N, N, C))
+            zb_plain = TLN.ln_proj(zr, apb.z_norm_weight, apb.z_norm_bias, apb.z_weight,
+                                   MG.ckc_args(cfg), grid, head_major=False)
+            y_plain = ttnn.permute(ttnn.reshape(zb_plain, (1, N, N, H_APB)), (0, 3, 1, 2))
+            ttnn.deallocate(zb_plain)
+            y_hm = apb._pair_bias(z)
             ttnn.synchronize_device(dev)
-            raw = ttnn.to_torch(y_fus).reshape(1, H_APB, N, N).contiguous()
-            ttnn.deallocate(y_fus)
+            raw_plain = ttnn.to_torch(y_plain).reshape(1, H_APB, N, N).contiguous()
+            raw = ttnn.to_torch(y_hm).reshape(1, H_APB, N, N).contiguous()
+            ttnn.deallocate(y_plain)
+            ttnn.deallocate(y_hm)
             diff = (raw.float() - ctrl.float()).abs()
             rel = float(diff.pow(2).mean().sqrt() / ctrl.float().pow(2).mean().sqrt())
-            emit("apb_check", arm="apb_ln_blk4", sha=sha(raw), identical=bool(torch.equal(raw, ctrl)),
+            emit("apb_check", arm="apb_ln_hm_blk4", sha=sha(raw),
+                 eq_ctrl=bool(torch.equal(raw, ctrl)),
+                 eq_plain_apbln=bool(torch.equal(raw, raw_plain)),
+                 max_vs_plain=float((raw.float() - raw_plain.float()).abs().max()),
                  max_abs=round(float(diff.max()), 6), rel_rms=round(rel, 6))
 
         def run_stage(mode):
@@ -329,12 +339,12 @@ def run_apb(dev, torch, ttnn, T, boltz2, args):
                 zb = T._narrow_proj_linear(zn, apb.z_weight, cfg, zn.dtype, l1_out=in_l1)
                 ttnn.deallocate(zn)
                 ttnn.deallocate(zb)
-            elif mode == "apb_ln_blk1":
+            elif mode == "apb_ln_hm_blk1":
                 TLN.LN_BLK = 1
                 with T.lever_scope(set(boltz2.BH_LEVERS_NORMAL) | {"apb_ln"}):
                     y = apb._pair_bias(z)
                     ttnn.deallocate(y)
-            elif mode == "apb_ln_blk4":
+            elif mode == "apb_ln_hm_blk4":
                 TLN.LN_BLK = 4
                 with T.lever_scope(set(boltz2.BH_LEVERS_NORMAL) | {"apb_ln"}):
                     y = apb._pair_bias(z)
@@ -344,10 +354,10 @@ def run_apb(dev, torch, ttnn, T, boltz2, args):
                 with T.lever_scope(set(boltz2.BH_LEVERS_NORMAL) | {"apb_ln"}):
                     zr = ttnn.reshape(z, (N, N, C))
                     zb = TLN.ln_proj(zr, apb.z_norm_weight, apb.z_norm_bias, apb.z_weight,
-                                     MG.ckc_args(cfg), grid)
+                                     MG.ckc_args(cfg), grid, head_major=False)
                     ttnn.deallocate(zb)
 
-        modes = ["default_total", "stage_l1_ln", "stage_proj", "apb_ln_blk1", "apb_ln_blk4", "apb_ln_only_blk4"]
+        modes = ["default_total", "stage_l1_ln", "stage_proj", "apb_ln_hm_blk1", "apb_ln_hm_blk4", "apb_ln_only_blk4"]
         samples = {m: [] for m in modes}
         for rep in range(args.reps + 1):
             for m in (modes if rep % 2 == 0 else modes[::-1]):

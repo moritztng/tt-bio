@@ -153,7 +153,7 @@ def out_page(r, h, H, MT):
 
 
 def _lnblk():
-    return [("LN_BLK", str(LN_BLK))] if LN_BLK != 1 else []
+    return [("LN_BLK", str(LN_BLK)), ("LN_PACK_BLK", "1")] if LN_BLK != 1 else []
 
 
 def _cb(idx, core_grid, tiles, dtype=ttnn.bfloat16):
@@ -403,11 +403,12 @@ def _launch(x, w, ln_w, ln_b, outs, grid, ckc, eps, H, MT, tag, plan, cols=None,
     return outs[0]
 
 
-def ln_proj(x, ln_w, ln_b, w, ckc, grid, eps=1e-5):
+def ln_proj(x, ln_w, ln_b, w, ckc, grid, eps=1e-5, head_major=False):
     """`layer_norm(x) @ w` in one kernel for a narrow `w` ([K, n], n <= 2 tiles), or None (nothing
     allocated). The pair-bias projections (lever `apb_ln`) read the whole normed pair to write one
-    tile of width; here the normed tile never leaves L1. `x` [B, S, K] bf16 TILE DRAM, out [B, S, n]."""
-    from .tenstorrent import lever
+    tile of width; here the normed tile never leaves L1. `x` [B, S, K] bf16 TILE DRAM, out [B, S, n],
+    or `[1, n, B, S]` when `head_major=True` and `B == S` is a tile multiple with `n <= 32`."""
+    from .tenstorrent import is_wormhole, lever
     if not lever("apb_ln"):
         return None
     why = _check(x, w, ln_w, ln_b, ckc)
@@ -420,6 +421,11 @@ def ln_proj(x, ln_w, ln_b, w, ckc, grid, eps=1e-5):
     plan = _plan(shp[-1] // TILE, int(w.padded_shape[-1]) // TILE, False, x.device(), grid[0] * grid[1])
     if plan is None:
         return _reject("l1", x)
-    out = ttnn.allocate_tensor_on_device(ttnn.Shape([shp[0], shp[1], n]), ttnn.bfloat16, ttnn.TILE_LAYOUT,
+    hm = (n if (head_major and BIAS_HEADS["wormhole" if is_wormhole() else "blackhole"]
+                and plan[0] == 1 and shp[0] == shp[1] and shp[0] % TILE == 0 and n <= TILE
+                and _cb_bytes(shp[-1] // TILE, plan[1], False) + (n + 1) * MG.tile_bytes(ttnn.bfloat16) <= _lcf(x.device()))
+          else 0)
+    oshape = [1, n, shp[0], shp[1]] if hm else [shp[0], shp[1], n]
+    out = ttnn.allocate_tensor_on_device(ttnn.Shape(oshape), ttnn.bfloat16, ttnn.TILE_LAYOUT,
                                          x.device(), ttnn.DRAM_MEMORY_CONFIG)
-    return _launch(x, w, ln_w, ln_b, [out], grid, ckc, eps, 0, int(x.padded_shape[-2]) // TILE, "proj", plan)
+    return _launch(x, w, ln_w, ln_b, [out], grid, ckc, eps, 0, int(x.padded_shape[-2]) // TILE, "proj", plan, hm=hm)
