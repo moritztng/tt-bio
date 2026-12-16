@@ -28,13 +28,14 @@ def install(engine, tt, arm):
     confidence batches can have B > 1 and must keep the original descriptors.
     """
     try:
-        from tt_bio import bmm_res as br, pair_swiglu_ws as pws
+        from tt_bio import bmm_res as br, pair_swiglu_ws as pws, triatt_ln as tln, triatt_sdpa_tail as tst
     except ModuleNotFoundError:
-        br = pws = None
+        br = pws = tln = tst = None
     lever = "astra_" + arm.replace("+", "_")
     engine.LEVERS += (lever,)
     original = engine.TriangleMultiplication.__call__
     orig_ws = getattr(engine, "ws_swiglu", None)
+    orig_ta = getattr(getattr(engine, "TriangleAttention", None), "__call__", None)
     binary = arm.startswith(("fg", "gm_"))
     if binary:
         tt.T1_FG_KEYS.add((4, 8, 4))
@@ -66,14 +67,19 @@ def install(engine, tt, arm):
             engine.WS_PSILU = False
             if pws is not None:
                 pws.WFL = False
+            if tln is not None:
+                tln.L1_OUTS = ""
+            if tst is not None:
+                tst.ALIGN1_PLAIN = False
+                tst.QK_SEED_SRCB = 0
             engine.set_trimul_subblock(subblock)
 
     def checked_ws(*args, **kwargs):
-        if arm in ("gm_bres_a+xy", "bres_a+xy") and engine.lever(lever):
+        if arm in ("gm_bres_a+xy", "bres_a+xy", "bres_ta_a+xy") and engine.lever(lever):
             engine.WS_LN_L1 = True
             engine.WS_PSILU = True
             if pws is not None:
-                pws.WFL = (arm == "bres_a+xy")
+                pws.WFL = (arm in ("bres_a+xy", "bres_ta_a+xy"))
             try:
                 return orig_ws(*args, **kwargs)
             finally:
@@ -83,9 +89,28 @@ def install(engine, tt, arm):
                     pws.WFL = False
         return orig_ws(*args, **kwargs)
 
+    def checked_ta(module, x, *args, **kwargs):
+        if arm == "bres_ta_a+xy" and engine.lever(lever) and tuple(x.shape) == (1, 512, 512, 128):
+            if tln is not None:
+                tln.L1_OUTS = "qgb"
+            if tst is not None:
+                tst.ALIGN1_PLAIN = True
+                tst.QK_SEED_SRCB = 3
+            try:
+                return orig_ta(module, x, *args, **kwargs)
+            finally:
+                if tln is not None:
+                    tln.L1_OUTS = ""
+                if tst is not None:
+                    tst.ALIGN1_PLAIN = False
+                    tst.QK_SEED_SRCB = 0
+        return orig_ta(module, x, *args, **kwargs)
+
     engine.TriangleMultiplication.__call__ = checked
     if orig_ws is not None:
         engine.ws_swiglu = checked_ws
+    if orig_ta is not None:
+        engine.TriangleAttention.__call__ = checked_ta
     return f"{lever}:L=+{lever}" + ("+trimul_t1_fgmask" if binary else "")
 
 

@@ -90,7 +90,7 @@ def main():
             expected = 528 if arm_name.startswith(("gm_", "fg")) else 0
             if (masked, moved) != (528, expected):
                 raise RuntimeError(f"{arm_name} masked={masked} gathered={moved}, expected 528/{expected}")
-            if arm_name in ("gm_bres_a+xy", "bres_a+xy") and bres != 560:
+            if arm_name in ("gm_bres_a+xy", "bres_a+xy", "bres_ta_a+xy") and bres != 560:
                 raise RuntimeError(f"{arm_name} bmm_res served={bres}, expected 560")
             counts = placement.verify_dispatch(tt, before, arm_name, 560)
             print(f"placement={arm_name} served={counts[:2]} fused={counts[2:4]} multicast={counts[4]} gathered={moved}/{masked} bres={bres}", flush=True)
