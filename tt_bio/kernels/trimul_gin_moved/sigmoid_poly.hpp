@@ -250,14 +250,14 @@ ALWI void _silu_lut2_init_() {
     // A2=0.2844 (0x348D), A3=0.1161 (0x2F6F); B2=0.4878 (0x37CE), B3=0.7358 (0x39E3)
     _lut2_load_imm32_(1, 0x2F6F348Du);
     _lut2_load_imm32_(5, 0x39E337CEu);
-    // A4=0.0292 (0x277B), A5=0.0 (0x7C00 in SFPLUTFP32 fp16); B4=0.9111 (0x3B4A), B5=1.0 (0x3C00)
-    _lut2_load_imm32_(2, 0x7C00277Bu);
-    _lut2_load_imm32_(6, 0x3C003B4Au);
+    // A4=0.0143 (0x2353), A5=0.0 (0x7C00 in SFPLUTFP32 fp16); B4=0.9482 (0x3B96), B5=1.0 (0x3C00)
+    _lut2_load_imm32_(2, 0x7C002353u);
+    _lut2_load_imm32_(6, 0x3C003B96u);
 }
 
 template <int ITERATIONS = 8>
 __attribute__((always_inline)) inline void _silu_lut2_rows_() {
-    constexpr int lut_mode = 1;  // SFPLUTFP32_MOD0_FP16_6ENTRY_TABLE1
+    constexpr int lut_mode = 0;  // SFPLUTFP32_MOD0_FP16_6ENTRY_TABLE2 ([0, 0.5, 1, 1.5, 2, 4, inf])
     sfpi::vUInt l0 = sfpi::l_reg[sfpi::LRegs::LReg0];
     sfpi::vUInt l1 = sfpi::l_reg[sfpi::LRegs::LReg1];
     sfpi::vUInt l2 = sfpi::l_reg[sfpi::LRegs::LReg2];
