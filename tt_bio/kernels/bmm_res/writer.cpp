@@ -95,6 +95,26 @@ void kernel_main() {
                     cb_push_back(cb_a, AG);
                 }
             }
+        } else if constexpr (TA && A_DEPTH * AG >= KT) {
+            // Transposed a with full-row capacity in cb_a_raw (e.g. AG=4, A_DEPTH=4 = 16 tiles):
+            // push row r0, then issue all KT tiles of row r+1 before drain_row(r) so compute overlaps
+            // row r's matmul with row r+1's L1 reads and never stalls on cb_a_raw.
+            for (uint32_t k0 = 0; k0 < KT; k0 += AG) {
+                issue_a(c, r0, k0);
+                noc_async_read_barrier();
+                cb_push_back(cb_a, AG);
+            }
+            for (uint32_t r = r0; r < r0 + rc; ++r) {
+                const bool has_next = (r + 1 < r0 + rc);
+                if (has_next) {
+                    for (uint32_t k0 = 0; k0 < KT; k0 += AG) {
+                        issue_a(c, r + 1, k0);
+                        noc_async_read_barrier();
+                        cb_push_back(cb_a, AG);
+                    }
+                }
+                drain_row(row0, n0, rot, r);
+            }
         } else if constexpr (TA && A_DEPTH >= 2) {
             // Transposed a (AG=4, A_DEPTH=2): push all groups of row r0, then overlap group 0 of row r+1 with drain(r).
             for (uint32_t k0 = 0; k0 < KT; k0 += AG) {
