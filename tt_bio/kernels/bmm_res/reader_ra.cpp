@@ -19,8 +19,9 @@ void kernel_main() {
     constexpr uint32_t KT = get_compile_time_arg_val(0);
     constexpr uint32_t NT = get_compile_time_arg_val(1);
     constexpr bool TB = get_compile_time_arg_val(2);
+    constexpr uint32_t B_PACE = get_compile_time_arg_val(3);
     constexpr uint32_t cb_b = 1;
-    constexpr auto b_args = TensorAccessorArgs<3>();
+    constexpr auto b_args = TensorAccessorArgs<4>();
     const auto sb = TensorAccessor(b_args, b_addr);
     const uint32_t tb = get_tile_size(cb_b);
 
@@ -35,12 +36,25 @@ void kernel_main() {
             const uint32_t w0 = get_write_ptr(cb_b);
 #ifndef BRES_NO_B
             const uint32_t rk = base_k_rot + ni < KT ? base_k_rot + ni : (base_k_rot + ni) % KT;
+            uint32_t issued = 0;
             for (uint32_t ki = 0; ki < KT; ++ki) {
                 const uint32_t k = ki + rk < KT ? ki + rk : ki + rk - KT;
                 noc_async_read_page(ch_off + (TB ? n * KT + k : k * NT + n), sb, w0 + k * tb);
+                if constexpr (B_PACE > 0) {
+                    if (++issued == B_PACE) {
+                        noc_async_read_barrier();
+                        issued = 0;
+                    }
+                }
             }
-#endif
+            if constexpr (B_PACE == 0) {
+                noc_async_read_barrier();
+            } else if (issued > 0) {
+                noc_async_read_barrier();
+            }
+#else
             noc_async_read_barrier();
+#endif
             cb_push_back(cb_b, KT);
         }
     };
