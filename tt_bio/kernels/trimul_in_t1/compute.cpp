@@ -222,11 +222,22 @@ void kernel_main() {
         }
 #else
         for (uint32_t q = 0; q < QN; ++q) {
+#if defined(T1_PSIG) && defined(T1_PSIG_FIRST)
+            // Run pass 1 (g + packer sigmoid) before pass 0 (p matmul) so the FPU's p matmul overlaps the packer's
+            // sigmoid even when IL == SBW (e.g. 4-row split). Also hoist the matmul unpacker init across both passes.
+            mm_block_init_short(w_cb, xn_cb, true, SBW, 1, Kt);
+            reconfig_data_format(xn_cb, w_cb);
+            for (uint32_t pi = 0; pi < 2; ++pi) {
+                const uint32_t pass = 1 - pi;
+                const uint32_t pass_cb = pass == 0 ? p_cb : g_cb;
+                pack_reconfig_data_format(pass_cb);
+#else
             for (uint32_t pass = 0; pass < 2; ++pass) {
                 const uint32_t pass_cb = pass == 0 ? p_cb : g_cb;
                 mm_block_init_short(w_cb, xn_cb, true, SBW, 1, Kt);
                 reconfig_data_format(xn_cb, w_cb);
                 pack_reconfig_data_format(pass_cb);
+#endif
                 cb_reserve_back(pass_cb, IL);
                 for (uint32_t il0 = 0; il0 < IL && !(ABL & 4); il0 += SBW) {
                     tile_regs_acquire();

@@ -1,0 +1,119 @@
+{
+ "machine": "DC16-2-BG-0103-u13-33",
+ "visible": "10",
+ "B": 8,
+ "git": "08632afaf",
+ "levers": "+dit_cond_grid",
+ "omp": "2",
+ "bh_levers_normal": [
+  "adaln_at",
+  "adaln_mod",
+  "atom_kvw",
+  "atom_l1",
+  "atom_mod",
+  "atomp_dev",
+  "dit_fc123g",
+  "dit_gres",
+  "dit_qkvf",
+  "dit_qkvf_h4",
+  "dit_sdpa32",
+  "dit_shard",
+  "dit_shoist",
+  "opm_jd",
+  "pair_x8t",
+  "silu_f32",
+  "transition_b8",
+  "transition_ws",
+  "triatt_k1",
+  "triatt_ln",
+  "triatt_ln_b8",
+  "triatt_ln_b8g",
+  "triatt_sdpa_tail",
+  "triatt_tail",
+  "triatt_tail_t_pipe",
+  "trimul_ibw",
+  "trimul_t1",
+  "trimul_t2",
+  "trimul_tail",
+  "trimul_x8",
+  "trunk_hifi3",
+  "ws_l1dest",
+  "ws_resid"
+ ],
+ "tokens": 512,
+ "atoms": 4128,
+ "started": "2026-12-16T19:07:48Z",
+ "cold_s": 64.239,
+ "warm_s": 59.137,
+ "plddt": [
+  0.335312,
+  0.293848,
+  0.334347,
+  0.389621,
+  0.347181,
+  0.318894,
+  0.322825,
+  0.30567
+ ],
+ "plain": {
+  "walls_s": [
+   59.779,
+   59.431
+  ],
+  "s_per_fold": 7.4506,
+  "aiclk": {
+   "0": {
+    "min": 1275,
+    "max": 1350,
+    "median": 1350,
+    "n": 106
+   }
+  },
+  "clock_line": "CLOCK: dev0 min 1275 / median 1350 / max 1350 MHz over 106 samples, polled DURING the work",
+  "loadavg": [
+   32.859375,
+   35.673828125
+  ]
+ },
+ "steps": {
+  "B8": {
+   "wall_s": 58.916,
+   "sample_s": 16.7738,
+   "n_steps": 200,
+   "step_ms_median": 75.345,
+   "step_ms_min": 74.901,
+   "step_ms_sum": 15714.0,
+   "host_between_steps_s": 1.0598,
+   "aiclk": {
+    "0": {
+     "min": 1293,
+     "max": 1350,
+     "median": 1343,
+     "n": 51
+    }
+   },
+   "clock_line": "CLOCK: dev0 min 1293 / median 1343 / max 1350 MHz over 51 samples, polled DURING the work",
+   "loadavg": 25.103515625
+  },
+  "B1": {
+   "wall_s": 8.288,
+   "sample_s": 3.1569,
+   "n_steps": 200,
+   "step_ms_median": 12.437,
+   "step_ms_min": 12.355,
+   "step_ms_sum": 2759.4,
+   "host_between_steps_s": 0.3974,
+   "aiclk": {
+    "0": {
+     "min": 1287,
+     "max": 1350,
+     "median": 1343,
+     "n": 8
+    }
+   },
+   "clock_line": "CLOCK: dev0 min 1287 / median 1343 / max 1350 MHz over 8 samples, polled DURING the work",
+   "loadavg": 22.9638671875
+  }
+ },
+ "finished": "2026-12-16T19:15:06Z"
+}

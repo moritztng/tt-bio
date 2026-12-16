@@ -75,8 +75,10 @@ struct Gather {
 
     // `hold_cb`: IL 8 bfp8 only, HB bytes per output tile of every channel tile this core gathers.
     void init(uint32_t stage_cb, uint32_t hold_cb = 0) {
+#ifndef T1_DIRECT_L1
         cb_reserve_back(stage_cb, 2 * NB);
         stage0 = get_write_ptr(stage_cb);
+#endif
         if constexpr (B8 && IL == 8) {
             cb_reserve_back(hold_cb, 1);
             hold0 = get_write_ptr(hold_cb);
@@ -100,6 +102,25 @@ struct Gather {
         [[maybe_unused]] const uint32_t wlen = IL == 32 ? TB : (IL == 16 ? 2 * FB : IL * RB);
         cb_wait_front(src_cb, IL);
         const uint32_t src = get_read_ptr(src_cb);
+#ifdef T1_DIRECT_L1
+        // Both destinations are interleaved L1. Route each face row directly from
+        // compute's channel-major tile to its final bank. A unit owns disjoint rows
+        // of a page even when another core is writing the rest of that page.
+        static_assert(!B8 && !GM && !SKIP);
+        for (uint32_t c = 0; c < 32; ++c, page += SS) {
+            const uint64_t dst = out.get_noc_addr(page);
+            noc_async_write_one_packet_set_state<false>(dst, RB);
+            for (uint32_t il = 0; il < IL; ++il) {
+                const uint32_t s = face_row(src + il * TB, c);
+                const uint32_t d = face_row(static_cast<uint32_t>(dst), r0 + il);
+                noc_async_write_one_packet_with_state<false>(s, d);
+                noc_async_write_one_packet_with_state<false>(s + FB, d + FB);
+            }
+        }
+        // The program barriers at exit. Only local source reuse needs a flush here.
+        noc_async_writes_flushed();
+        cb_pop_front(src_cb, IL);
+#else
         [[maybe_unused]] const uint32_t page0 = page;
         [[maybe_unused]] const uint32_t hold = hold0 + slot * 32 * HB;
         [[maybe_unused]] const uint32_t hl = (r0 >> 3) & 1u;   // first or second item of the face pair
@@ -216,6 +237,7 @@ struct Gather {
         else noc_async_write_barrier();
         dirty[0] = dirty[1] = false;
         cb_pop_front(src_cb, IL);
+#endif
     }
 };
 

@@ -1125,6 +1125,7 @@ def process_atom_features(
     compute_frames: bool = False,
     override_coords: Optional[Tensor] = None,
     bfactor_md_correction: bool = False,
+    conformer_gen=None,
 ) -> dict[str, Tensor]:
     """Get the atom features.
 
@@ -1471,7 +1472,8 @@ def process_atom_features(
         included = ref_space_uid == i
         if torch.sum(included) > 0 and torch.any(resolved_mask[included]):
             ref_pos[included] = center_random_augmentation(
-                ref_pos[included][None], resolved_mask[included][None], centering=True
+                ref_pos[included][None], resolved_mask[included][None], centering=True,
+                generator=conformer_gen,
             )[0]
 
     # Compute padding and apply
@@ -2171,6 +2173,7 @@ class Boltz2Featurizer:
         compute_frames: bool = False,
         override_coords: Optional[Tensor] = None,
         bfactor_md_correction: bool = False,
+        conformer_gen=None,
         compute_constraint_features: bool = False,
         inference_pocket_constraints: Optional[
             list[tuple[int, list[tuple[int, int]], float]]
@@ -2253,6 +2256,7 @@ class Boltz2Featurizer:
             compute_frames=compute_frames,
             override_coords=override_coords,
             bfactor_md_correction=bfactor_md_correction,
+            conformer_gen=conformer_gen,
         )
 
         # Compute MSA features

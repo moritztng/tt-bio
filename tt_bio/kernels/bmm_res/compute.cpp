@@ -28,14 +28,16 @@ void kernel_main() {
     // ring of A_DEPTH slots stays aligned only if every push and pop is a whole slot. 0 = unsplit (one push per row).
     constexpr uint32_t SLOT = get_compile_time_arg_val(5);
     constexpr uint32_t BG = get_compile_time_arg_val(6);  // B8: b arrives bf16 in c_3, BG tiles at a time
+    constexpr bool SAME_AB = get_compile_time_arg_val(7);
     const uint32_t count = get_arg_val<uint32_t>(1);
+    const uint32_t tail_rc = get_arg_val<uint32_t>(4);
     constexpr uint32_t OG = NT % 4 == 0 ? 4 : (NT % 2 == 0 ? 2 : 1);
     constexpr uint32_t cb_a = 0, cb_b = 1, cb_a_raw = 2, cb_b_raw = 3, cb_out = 16;
-    if (count == 0) {
+    if (count == 0 && tail_rc == 0) {
         return;
     }
     mm_block_init(cb_a, cb_b, cb_out, TB, OG, 1, KT);
-    for (uint32_t ch = 0; ch < count; ++ch) {
+    auto run_unit = [&](uint32_t rc) {
         if constexpr (BG > 0) {
             // B8: repack b[c] into the resident c_1 as bfp8 through dest, in arrival order.
             reconfig_data_format_srca(cb_b, cb_b_raw);
@@ -62,9 +64,11 @@ void kernel_main() {
             PACK((pack_reconfig_data_format(cb_out)));
         }
         cb_wait_front(cb_b, KT * NT);
-        for (uint32_t r = 0; r < MT; ++r) {
+        for (uint32_t r = 0; r < rc; ++r) {
             if constexpr (TA) {
-                reconfig_data_format_srca(cb_b, cb_a_raw);
+                if constexpr (!SAME_AB) {
+                    reconfig_data_format_srca(cb_b, cb_a_raw);
+                }
                 transpose_wh_init_short(cb_a_raw);
                 PACK((pack_reconfig_data_format(cb_a)));
                 for (uint32_t k = 0; k < KT; k += 4) {
@@ -84,7 +88,9 @@ void kernel_main() {
                     tile_regs_release();
                     cb_push_back(cb_a, nb);
                 }
-                reconfig_data_format_srca(cb_a_raw, cb_b);
+                if constexpr (!SAME_AB) {
+                    reconfig_data_format_srca(cb_a_raw, cb_b);
+                }
                 mm_block_init_short(cb_a, cb_b, TB, OG, 1, KT);
                 PACK((pack_reconfig_data_format(cb_out)));
             }
@@ -106,5 +112,11 @@ void kernel_main() {
             cb_pop_front(cb_a, KT);
         }
         cb_pop_front(cb_b, KT * NT);
+    };
+    for (uint32_t ch = 0; ch < count; ++ch) {
+        run_unit(MT);
+    }
+    if (tail_rc > 0) {
+        run_unit(tail_rc);
     }
 }

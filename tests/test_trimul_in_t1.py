@@ -60,8 +60,8 @@ def test_rfd4_splits_the_gather_at_nb_8(mask, monkeypatch):
     assert TTL.t1_cb_bytes(12, 16, 12, mask, w8=True, split=True, b8=True, il=8) < one + 16 * 2048
     assert TTL.t1_dm((12, 16, 12), mask, False)[1] is False          # bf16 weights: no room
     assert TTL.t1_dm((8, 16, 8), mask, True)[1] is True               # ESMFold2's c_z 256 key, in T1_SPLIT
-    for key in [(4, 8, 4), (12, 24, 12)]:
-        assert TTL.t1_dm(key, mask, True)[1] is False
+    assert TTL.t1_dm((4, 8, 4), mask, True)[1] is True                # Boltz-2's c_z 128 key, in T1_SPLIT
+    assert TTL.t1_dm((12, 24, 12), mask, True)[1] is False
 
 
 @pytest.mark.parametrize("mask", [False, True])
@@ -460,6 +460,19 @@ def test_t1_rows(plan_il, units, ncores, want, monkeypatch):
     assert TTL.t1_rows(plan_il, units, ncores) == min(plan_il, 16)
 
 
+@pytest.mark.parametrize("grid,items,want", [
+    ((12, 10), 512, (12, 9)),    # Galaxy BH at 512 tokens: 5 rounds on 108 cores as on 120
+    ((11, 10), 512, (11, 10)),   # p300c: no slack
+    ((13, 10), 256, (13, 10)),   # p150a, whole units: 2 rounds need all 10 rows
+    ((12, 10), 1024, (12, 10)),  # 9 rounds need 114 cores
+    ((8, 8), 16, (8, 2)),        # one round needs two rows of eight
+])
+def test_t1_grid(grid, items, want):
+    assert TTL.t1_grid(grid, items) == want
+    rounds = lambda g: -(-items // (g[0] * g[1]))  # noqa: E731
+    assert rounds(want) == rounds(grid) and (want[1] == 1 or rounds((want[0], want[1] - 1)) > rounds(grid))
+
+
 @pytest.mark.parametrize("plan_il,units,ncores,want", [
     (8, 64, 110, 4),      # OpenDDE v2 c_z 512 at 256 tokens on a p300c: 256 items 78 % -> 512 items 93 %
     (8, 256, 110, 8),     # 512 tokens: 1024 items already 93 %
@@ -537,3 +550,67 @@ def test_t1_pair_rows_put_each_groups_a_and_b_on_the_same_channels():
         for q in range(ct2):
             is_a, ch = _route(q, ct2, 0, ct2, False)
             assert (ch + (0 if is_a else ct2 // 2)) == q
+
+
+def test_t1_reuses_descriptors_and_rebinds_buffers(monkeypatch):
+    from types import SimpleNamespace
+
+    builds, launches = [], []
+
+    def build(*args):
+        builds.append((args[-2] is not None, args[-1]))
+        return dict(kernels=[SimpleNamespace() for _ in range(3)], mc=[], sems=[], cbs=[])
+
+    def launch(tensors, program):
+        reader, writer, _ = program.kernels
+        launches.append((reader.common_runtime_args, writer.common_runtime_args))
+
+    monkeypatch.setattr(T, "_l1_bank_bytes", lambda: L1_ALLOCATOR_BANK)
+    monkeypatch.setattr(TTL, "_CACHE", {})
+    monkeypatch.setattr(TTL, "T1_STATS", [0, 0])
+    monkeypatch.setattr(TTL, "_build_t1", build)
+    monkeypatch.setattr(_Fake, "device", lambda self: None, raising=False)
+    monkeypatch.setattr(_Fake, "buffer_address", lambda self: id(self), raising=False)
+    monkeypatch.setattr(ttnn, "allocate_tensor_on_device", lambda shape, *args: _Fake(shape))
+    monkeypatch.setattr(ttnn, "ProgramDescriptor", SimpleNamespace)
+    monkeypatch.setattr(ttnn, "generic_op", launch)
+    with T.levers("trimul_t1"):
+        for with_stats in (False, False, True, True, False):
+            args = _args()
+            stats = _Fake([1, 512, 16, 64], ttnn.float32, ttnn.ROW_MAJOR_LAYOUT) if with_stats else None
+            outputs = TTL.fused_in_ln(**args, grid=(12, 10), ckc=(ttnn.MathFidelity.HiFi3, False, True, False),
+                                      stats=stats)
+            rd, wr = launches[-1]
+            assert rd[0] == id(args["x"])
+            assert rd[7:] == list(map(id, outputs[:2])) + ([id(stats)] if with_stats else [])
+            assert wr == list(map(id, outputs))
+        mask = _Fake([1, 512, 512])
+        monkeypatch.setattr(TTL, "T1_GMASK", True)
+        monkeypatch.setattr(TTL, "T1_L1_OUTPUT", "b")
+        from tt_bio import triatt_qkv
+        monkeypatch.setattr(triatt_qkv, "_free_l1", lambda dev: L1_ALLOCATOR_BANK)
+        monkeypatch.setattr(TTL, "T1_ROWS", 8)
+        opts = dict(**_args(), grid=(12, 10), ckc=(ttnn.MathFidelity.HiFi3, False, True, False), mask=mask)
+        with pytest.raises(ValueError, match="binary mask"):
+            TTL.fused_in_ln(**opts)
+        monkeypatch.setattr(TTL, "T1_GMASK_STATS", [0])
+        outputs = TTL.fused_in_ln(**dict(opts, mask=None))
+        assert launches[-1][1] == list(map(id, outputs))
+        assert TTL.T1_GMASK_STATS == [0]
+        for gather in (False, True, False, True):
+            monkeypatch.setattr(TTL, "T1_GMASK", gather)
+            outputs = TTL.fused_in_ln(**opts, mask01=True)
+            assert launches[-1][1] == list(map(id, outputs)) + ([id(mask)] if gather else [])
+        assert TTL.T1_GMASK_STATS == [2]
+    assert builds == [(False, False), (True, False), (False, False), (False, False), (False, True)]
+
+
+def test_direct_operands_fit_beside_t1(monkeypatch):
+    monkeypatch.setattr(TTL, "T1_L1_OUTPUT", "ab")
+    bf, _ = TTL.t1_cb_plan(4, 8, 4, True, il=4)
+    assert 24 not in dict(bf) and 25 not in dict(bf)
+    assert dict(bf)[2] == dict(bf)[19] == 4
+    banks = 120
+    operand = -(-(512 * 512 * 128 // 1024) // banks) * 2048
+    room = L1_ALLOCATOR_BANK - 2 * operand
+    assert TTL.t1_cb_bytes(4, 8, 4, True, il=4) <= room < TTL.t1_cb_bytes(4, 8, 4, True, il=8)

@@ -55,7 +55,9 @@ def test_t1_xn_alloc_refusal_falls_back_to_ln1_zero(monkeypatch):
             self.dtype = dtype
             self._buf = 0x1000
         def device(self):
-            return "dev"
+            return SimpleNamespace(id=lambda: 0)
+        def memory_config(self):
+            return ttnn.DRAM_MEMORY_CONFIG
         def buffer_address(self):
             return self._buf
 

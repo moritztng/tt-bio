@@ -887,7 +887,7 @@ def prepare_features(path, ccd, mol_dir, msa_dir, tokenizer, featurizer,
                      use_msa, msa_url, msa_strategy, msa_user, msa_pass, api_key,
                      max_msa, msa_db_path=None, use_envdb=False, method=None,
                      affinity=False, pred_structure=None, progress=None,
-                     single_sequence=False):
+                     single_sequence=False, seed=0):
     """Parse, resolve MSA, tokenize, featurize — all in memory.
 
     MSA files are cached in msa_dir by sequence hash — the same
@@ -895,6 +895,13 @@ def prepare_features(path, ccd, mol_dir, msa_dir, tokenizer, featurizer,
     ``progress`` is an optional ``fn(stage)`` callback used to mark the
     transition from the MSA stage to featurization ("prep").
     Returns (features_dict, input_structure).
+
+    Featurization is a pure function of (input, ``seed``): the reference conformers' random
+    roto-translation draws from a generator seeded here, not from the global torch RNG. Drawing
+    globally made ``ref_pos`` -- and so the whole fold -- depend on everything else the process
+    had drawn. With features built on a prefetch thread beside another fold's diffusion noise
+    (cross-fold batching, ``Boltz2.forward_many``), the first width-8 block of a fresh process
+    came out different on every chip: state/bzg/FIRSTBLOCK.md.
     """
     suffix = path.suffix.lower()
     if suffix in (".fa", ".fas", ".fasta"):
@@ -1004,6 +1011,7 @@ def prepare_features(path, ccd, mol_dir, msa_dir, tokenizer, featurizer,
     # Featurize
     feats = featurizer.process(
         tok, np.random.default_rng(42), mols, False, const.max_msa_seqs,
+        conformer_gen=torch.Generator().manual_seed(int(seed or 0)),
         pad_to_max_seqs=False, single_sequence_prop=0.0, compute_frames=True,
         inference_pocket_constraints=pocket, inference_contact_constraints=contact,
         compute_constraint_features=True, override_method=method, compute_affinity=affinity

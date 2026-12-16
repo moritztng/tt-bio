@@ -1570,6 +1570,7 @@ class _WorkerState:
                 max_msa=cfg["max_msa_seqs"], msa_db_path=cfg.get("msa_db_path"),
                 use_envdb=cfg.get("use_envdb", False),
                 single_sequence=cfg.get("single_sequence", False),
+                seed=int(cfg.get("seed") or 0),
             )
         else:
             self.prepare = None
@@ -1657,11 +1658,15 @@ class _WorkerState:
         # affinity floor catches as a GAP. Seed once here (before the structure
         # forward) and do NOT re-seed before ``predict_affinity`` so the device
         # matches the reference's single-seed structure->affinity RNG stream.
+        feats, input_struct, batch, s_inputs = prepared or self._prefetch_boltz2(path, cfg, embed=False)
+        # Seeded here, after featurization rather than before it: featurization carries its own
+        # generator (prepare_features), so the sampler's noise is a pure function of the seed and
+        # not of how many draws building the features happened to make. Cross-fold batching
+        # featurizes several targets, on a prefetch thread, between two folds; seeding before the
+        # fold is the one rule that holds for both widths.
         if cfg.get("seed") is not None:
             from tt_bio.runtime import seed_everything
             seed_everything(cfg["seed"])
-
-        feats, input_struct, batch, s_inputs = prepared or self._prefetch_boltz2(path, cfg, embed=False)
         with torch.no_grad():
             with self._maybe_ref_bf16():
                 pred = self.model.predict_step(batch, s_inputs=s_inputs)

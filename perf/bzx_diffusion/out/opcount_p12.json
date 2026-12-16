@@ -1,0 +1,80 @@
+{
+ "tree": "/home/ttuser/.coworker/wt/bzx-diffusion-fuse",
+ "size": 512,
+ "target": "cdk2x2",
+ "steps": 4,
+ "recycling_steps": 3,
+ "count_step": 2,
+ "fold_s": 23.078,
+ "wall_s": 23.08,
+ "card": "2",
+ "programs_in_step": 926,
+ "add_levers": "dit_gres,dit_shard,dit_fc123g",
+ "levers": "adaln_at,adaln_mod,atom_kvw,atom_l1,atomp_dev,dit_fc123g,dit_gres,dit_qkvf,dit_qkvf_h4,dit_sdpa32,dit_shard,dit_shoist,opm_jd,pair_x8t,silu_f32,transition_ws,triatt_k1,triatt_ln,triatt_tail,trimul_ibw,trimul_t1,trimul_t2,trimul_tail,trimul_x8,trunk_hifi3,ws_l1dest,ws_resid",
+ "by_region": {
+  "diffusion_step": 23,
+  "atom_dit_layer": 312,
+  "sampler_conditioning": 29,
+  "s_to_a": 2,
+  "dit_cond_block": 8,
+  "token_dit_layer": 552
+ },
+ "by_region_op": {
+  "diffusion_step": {
+   "deallocate": 5,
+   "linear": 4,
+   "reshape": 4,
+   "add": 3,
+   "permute": 3,
+   "matmul": 2,
+   "layer_norm": 2
+  },
+  "atom_dit_layer": {
+   "deallocate": 66,
+   "reshape": 48,
+   "linear": 48,
+   "to_memory_config": 30,
+   "multiply_": 30,
+   "unsqueeze_to_4D": 18,
+   "layer_norm": 12,
+   "add_": 12,
+   "concat": 6,
+   "experimental.nlp_create_qkv_heads": 6,
+   "allocate_tensor_on_device": 6,
+   "generic_op": 6,
+   "experimental.nlp_concat_heads": 6,
+   "multiply": 6,
+   "addcmul": 6,
+   "add": 6
+  },
+  "sampler_conditioning": {
+   "deallocate": 9,
+   "linear": 8,
+   "layer_norm": 3,
+   "add": 3,
+   "unsqueeze": 2,
+   "multiply_": 2,
+   "multiply": 1,
+   "cos": 1
+  },
+  "s_to_a": {
+   "layer_norm": 1,
+   "linear": 1
+  },
+  "dit_cond_block": {
+   "deallocate": 4,
+   "linear": 3,
+   "layer_norm": 1
+  },
+  "token_dit_layer": {
+   "allocate_tensor_on_device": 144,
+   "generic_op": 144,
+   "deallocate": 120,
+   "linear": 48,
+   "unsqueeze": 24,
+   "reshape": 24,
+   "multiply": 24,
+   "cb_descriptor_from_sharded_tensor": 24
+  }
+ }
+}
