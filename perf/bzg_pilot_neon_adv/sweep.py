@@ -3,7 +3,8 @@
 
 perf/bzg_pipe_sdpa/sweep.py with its own LN table: the same captured cfcb_512 calls (start plain, end TR), replayed
 per config, torch.equal against the default. The writer levers it tested at 3d229405fa (WB batched flush,
-BIAS_L1 core-load bias gather) measured null and are gone. `clamp4` cuts whole units and caps every core at 4 (64 rows) and skips the rest: its
+BIAS_L1 core-load bias gather) and at 57a2c7318f (LN_ROWS, M row tiles normed per stage init) measured null
+and are gone. `clamp4` cuts whole units and caps every core at 4 (64 rows) and skips the rest: its
 output is incomplete by design and only its time counts (Proposal 2's premise). ABL configs skip stages (timing only).
 Outputs are poisoned before each compared call (`poisoned_build`), so an unwritten row fails torch.equal.
 
@@ -45,13 +46,10 @@ S.LN = {
     "split2": {"SPLIT": 2},
     "split4": {"SPLIT": 4},
     "split8": {"SPLIT": 8},
-    "lnrows2": {"LN_ROWS": 2},
-    "lnrows4": {"LN_ROWS": 4},
     "abl1": {"ABL": 1},
     "abl2": {"ABL": 2},
     "abl3": {"ABL": 3},
     "abl12": {"ABL": 12},
-    "lnrows4_abl12": {"LN_ROWS": 4, "ABL": 12},
 }
 
 if __name__ == "__main__":
