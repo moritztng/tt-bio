@@ -11,6 +11,9 @@ Same fold as perf/bzg_census_b8 (eight circular shifts of cfcb_512's chain, 512 
           first call of each site records its tensor shapes: one wide matmul over the batch reads M = B x rows.
   ops     untraced at --batch, steps --op-steps only, every ttnn call synced: wall per call keyed by region, tt_bio
           site and op, with DRAM bytes (inputs + outputs whose buffer is DRAM) and matmul/SDPA FLOPs from shapes.
+  ident   placement-lever identity: warm batches with --ident-lever off, on, off again in this process (each batch
+          recaptures the diffusion trace), coords digest per fold, max abs deviation vs the first, and the first
+          batch's coords saved beside --out (.npz) so two processes or two chips can be compared.
 
     TT_VISIBLE_DEVICES=0 python3 perf/bzg_diff_census/diff_census.py --out out/dc_c0.json
 """
@@ -43,6 +46,7 @@ def main() -> int:
     ap.add_argument("--count-step", type=int, default=3)
     ap.add_argument("--op-steps", default="3,4,5,6")
     ap.add_argument("--arms", default="plain,steps,count,ops")
+    ap.add_argument("--ident-lever", default="dit_tl1")
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
     arms = set(a.arms.split(","))
@@ -123,6 +127,33 @@ def main() -> int:
         out["plain"] = dict(walls_s=[round(w, 3) for w in walls], s_per_fold=round(statistics.median(walls) / a.batch, 4),
                             aiclk=clk.summary(), clock_line=clk.line(), loadavg=[la0, os.getloadavg()[0]])
         print("plain", out["plain"]["s_per_fold"], out["plain"]["clock_line"], flush=True)
+        flush()
+
+    if "ident" in arms:
+        import hashlib
+        import numpy as np
+        owners = [m for m in model.modules() if isinstance(getattr(m, "_levers", None), frozenset)] or [model]
+        base = {id(m): m._levers for m in owners}
+
+        def flip(on):
+            for m in owners:
+                m._levers = base[id(m)] | {a.ident_lever} if on else base[id(m)] - {a.ident_lever}
+
+        def coords(ps):
+            return [p["coords"].detach().float().cpu().numpy() for p in ps]
+
+        seq_ = []
+        for on in (False, False, True, True, False):
+            flip(on); seq_.append((on, coords(run())))
+        flip(False)
+        ref = seq_[0][1]
+        out["ident"] = dict(lever=a.ident_lever, owners=len(owners), base_has=[a.ident_lever in base[id(m)] for m in owners],
+                            batches=[dict(on=on, sha=[hashlib.sha1(x.tobytes()).hexdigest()[:12] for x in cs],
+                                          max_abs_A=round(max(float(np.abs(x - r).max()) for x, r in zip(cs, ref)), 5),
+                                          rms_A=round(max(float(np.sqrt(((x - r) ** 2).sum(-1).mean())) for x, r in zip(cs, ref)), 5))
+                                     for on, cs in seq_])
+        np.savez(out_path.with_suffix(".npz"), *ref)
+        print("ident", json.dumps(out["ident"]), flush=True)
         flush()
 
     # ---- steps: the served (traced) rollout, per step
