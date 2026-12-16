@@ -976,7 +976,7 @@ apply their modulation as one multiply-add (`dit_gres`, `dit_shard`, `dit_fc123g
 569 programs from each of the 200 diffusion steps of a 512-token fold. Graded on the normal bar on the 11 complexes x
 4 seeds: TM +0.004 [-0.001, +0.011], DockQ -0.0001 [-0.005, +0.004], CA-lDDT +0.001, ipTM -0.003 with the interval
 touching zero, the same-seed top pose moves 0.67 A against 1.42 A between seeds, docking 24 of 44 both ways. It
-takes 0.14 s off the 512-token fold at 1350 MHz.
+takes 0.11 s off the 512-token fold at 1350 MHz.
 
 **RFD4** runs its trunk's pair transition and triangle-multiplication input projection with block-fp8
 weights and a bf16 matmul kernel, and runs the pair transition (`pair_block`) and the triangle
