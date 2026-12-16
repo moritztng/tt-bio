@@ -6205,24 +6205,24 @@
       }
     },
     "p300c": {
-      "recorded": "2026-12-12",
+      "recorded": "2026-12-16",
       "host": "tt-quietbox2",
-      "commit": "13484a93e",
+      "commit": "2f7a76c61",
       "host_threads": 5,
       "models": {
         "boltz2": {
           "grid": "11x10",
-          "recorded": "2026-12-12",
+          "recorded": "2026-12-16",
           "host": "tt-quietbox2",
-          "commit": "13484a93e",
+          "commit": "2f7a76c61",
           "host_threads": 5,
           "runtime_s": {
-            "256": 4.5,
-            "512": 9.2,
-            "640": 12.0,
-            "768": 16.3,
-            "896": 22.9,
-            "1024": 29.2
+            "256": 3.9,
+            "512": 6.8,
+            "640": 10.2,
+            "768": 13.6,
+            "896": 18.7,
+            "1024": 24.0
           },
           "levers": {
             "256": {
@@ -6520,10 +6520,11 @@
               },
               "TRANSITION_H_CHUNK": {
                 "resolved": "16",
-                "served": 280,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "stats"
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "unreached: transition_ws (Boltz-2's Blackhole normal set since 864081c67) runs every pair transition whose update goes to DRAM as one pair_swiglu_ws program, and ws_l1dest (Blackhole normal since 5303870fa) sends the L1-destination updates below 640 through the same program, so the row-chunked Transition this counts is never called at any rung. Graded as the S1+S4 stack on 44 paired folds: top pose 0.854 A CA vs a 1.479 A seed floor, docking 24 -> 24. Falsifier: calls here mean ws declined a shape"
               },
               "TRIATT_SDPA_HIFI": {
                 "resolved": "none",
@@ -6584,10 +6585,10 @@
                 "how": "stats"
               },
               "TRIMUL_IN_PROJ_DUAL_NOC": {
-                "resolved": "True",
-                "served": 560,
-                "declined": 0,
-                "frac": 1.0,
+                "resolved": "not-imported",
+                "served": null,
+                "declined": null,
+                "frac": null,
                 "how": "stats"
               },
               "ADALN_S_HOIST": {
@@ -6669,17 +6670,19 @@
               },
               "REBLOCK_PERMUTE_GATED": {
                 "resolved": "True",
-                "served": 1120,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "stats"
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "retired by 698266c51/8e3df4023 (WH normal runs trimul_t1/t2, which bypasses the reblock-permute path; 44-fold grade PASS); 0 calls at every size is the intended state [carried from tt-galaxy-wh-l]"
               },
               "TRIMUL_MASK_AFTER_MOVE": {
                 "resolved": "True",
-                "served": 1120,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "stats-shared"
+                "frac": 0.0,
+                "how": "stats-shared",
+                "reason": "retired by 698266c51/8e3df4023 (WH normal runs trimul_t1/t2, which bypasses the mask-after-move path; 44-fold grade PASS); 0 calls at every size is the intended state [carried from tt-galaxy-wh-l]"
               },
               "TRIATT_PERSISTENT_MASK": {
                 "resolved": "True",
@@ -6816,10 +6819,11 @@
               },
               "TRANSITION_H_CHUNK": {
                 "resolved": "16",
-                "served": 280,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "stats"
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "unreached: transition_ws (Boltz-2's Blackhole normal set since 864081c67) runs every pair transition whose update goes to DRAM as one pair_swiglu_ws program, and ws_l1dest (Blackhole normal since 5303870fa) sends the L1-destination updates below 640 through the same program, so the row-chunked Transition this counts is never called at any rung. Graded as the S1+S4 stack on 44 paired folds: top pose 0.854 A CA vs a 1.479 A seed floor, docking 24 -> 24. Falsifier: calls here mean ws declined a shape"
               },
               "TRIATT_SDPA_HIFI": {
                 "resolved": "none",
@@ -6880,10 +6884,10 @@
                 "how": "stats"
               },
               "TRIMUL_IN_PROJ_DUAL_NOC": {
-                "resolved": "True",
-                "served": 560,
-                "declined": 0,
-                "frac": 1.0,
+                "resolved": "not-imported",
+                "served": null,
+                "declined": null,
+                "frac": null,
                 "how": "stats"
               },
               "ADALN_S_HOIST": {
@@ -6965,17 +6969,19 @@
               },
               "REBLOCK_PERMUTE_GATED": {
                 "resolved": "True",
-                "served": 1120,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "stats"
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "retired by 698266c51/8e3df4023 (WH normal runs trimul_t1/t2, which bypasses the reblock-permute path; 44-fold grade PASS); 0 calls at every size is the intended state [carried from tt-galaxy-wh-l]"
               },
               "TRIMUL_MASK_AFTER_MOVE": {
                 "resolved": "True",
-                "served": 1120,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "stats-shared"
+                "frac": 0.0,
+                "how": "stats-shared",
+                "reason": "retired by 698266c51/8e3df4023 (WH normal runs trimul_t1/t2, which bypasses the mask-after-move path; 44-fold grade PASS); 0 calls at every size is the intended state [carried from tt-galaxy-wh-l]"
               },
               "TRIATT_PERSISTENT_MASK": {
                 "resolved": "True",
@@ -7120,7 +7126,7 @@
                 "declined": 0,
                 "frac": 0.0,
                 "how": "stats",
-                "reason": "unreached: transition_ws (Boltz-2's Blackhole normal set since 864081c67) runs every pair transition whose update goes to DRAM as one pair_swiglu_ws program, so the row-chunked Transition this counts is never called. Below 640 the update fits L1 and, without ws_l1dest, ws declines and this serves. 44-fold normal grade on p150a, docking 24 -> 24. Falsifier: calls here mean ws declined a DRAM shape"
+                "reason": "unreached: transition_ws (Boltz-2's Blackhole normal set since 864081c67) runs every pair transition whose update goes to DRAM as one pair_swiglu_ws program, and ws_l1dest (Blackhole normal since 5303870fa) sends the L1-destination updates below 640 through the same program, so the row-chunked Transition this counts is never called at any rung. Graded as the S1+S4 stack on 44 paired folds: top pose 0.854 A CA vs a 1.479 A seed floor, docking 24 -> 24. Falsifier: calls here mean ws declined a shape"
               },
               "TRIATT_SDPA_HIFI": {
                 "resolved": "none",
@@ -7181,10 +7187,10 @@
                 "how": "stats"
               },
               "TRIMUL_IN_PROJ_DUAL_NOC": {
-                "resolved": "True",
-                "served": 560,
-                "declined": 0,
-                "frac": 1.0,
+                "resolved": "not-imported",
+                "served": null,
+                "declined": null,
+                "frac": null,
                 "how": "stats"
               },
               "ADALN_S_HOIST": {
@@ -7266,17 +7272,19 @@
               },
               "REBLOCK_PERMUTE_GATED": {
                 "resolved": "True",
-                "served": 1120,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "stats"
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "retired by 698266c51/8e3df4023 (WH normal runs trimul_t1/t2, which bypasses the reblock-permute path; 44-fold grade PASS); 0 calls at every size is the intended state [carried from tt-galaxy-wh-l]"
               },
               "TRIMUL_MASK_AFTER_MOVE": {
                 "resolved": "True",
-                "served": 1120,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "stats-shared"
+                "frac": 0.0,
+                "how": "stats-shared",
+                "reason": "retired by 698266c51/8e3df4023 (WH normal runs trimul_t1/t2, which bypasses the mask-after-move path; 44-fold grade PASS); 0 calls at every size is the intended state [carried from tt-galaxy-wh-l]"
               },
               "TRIATT_PERSISTENT_MASK": {
                 "resolved": "True",
@@ -7421,7 +7429,7 @@
                 "declined": 0,
                 "frac": 0.0,
                 "how": "stats",
-                "reason": "unreached: transition_ws (Boltz-2's Blackhole normal set since 864081c67) runs every pair transition whose update goes to DRAM as one pair_swiglu_ws program, so the row-chunked Transition this counts is never called. Below 640 the update fits L1 and, without ws_l1dest, ws declines and this serves. 44-fold normal grade on p150a, docking 24 -> 24. Falsifier: calls here mean ws declined a DRAM shape"
+                "reason": "unreached: transition_ws (Boltz-2's Blackhole normal set since 864081c67) runs every pair transition whose update goes to DRAM as one pair_swiglu_ws program, and ws_l1dest (Blackhole normal since 5303870fa) sends the L1-destination updates below 640 through the same program, so the row-chunked Transition this counts is never called at any rung. Graded as the S1+S4 stack on 44 paired folds: top pose 0.854 A CA vs a 1.479 A seed floor, docking 24 -> 24. Falsifier: calls here mean ws declined a shape"
               },
               "TRIATT_SDPA_HIFI": {
                 "resolved": "none",
@@ -7482,10 +7490,10 @@
                 "how": "stats"
               },
               "TRIMUL_IN_PROJ_DUAL_NOC": {
-                "resolved": "True",
-                "served": 560,
-                "declined": 0,
-                "frac": 1.0,
+                "resolved": "not-imported",
+                "served": null,
+                "declined": null,
+                "frac": null,
                 "how": "stats"
               },
               "ADALN_S_HOIST": {
@@ -7567,17 +7575,19 @@
               },
               "REBLOCK_PERMUTE_GATED": {
                 "resolved": "True",
-                "served": 1120,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "stats"
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "retired by 698266c51/8e3df4023 (WH normal runs trimul_t1/t2, which bypasses the reblock-permute path; 44-fold grade PASS); 0 calls at every size is the intended state [carried from tt-galaxy-wh-l]"
               },
               "TRIMUL_MASK_AFTER_MOVE": {
                 "resolved": "True",
-                "served": 1120,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "stats-shared"
+                "frac": 0.0,
+                "how": "stats-shared",
+                "reason": "retired by 698266c51/8e3df4023 (WH normal runs trimul_t1/t2, which bypasses the mask-after-move path; 44-fold grade PASS); 0 calls at every size is the intended state [carried from tt-galaxy-wh-l]"
               },
               "TRIATT_PERSISTENT_MASK": {
                 "resolved": "True",
@@ -7722,7 +7732,7 @@
                 "declined": 0,
                 "frac": 0.0,
                 "how": "stats",
-                "reason": "unreached: transition_ws (Boltz-2's Blackhole normal set since 864081c67) runs every pair transition whose update goes to DRAM as one pair_swiglu_ws program, so the row-chunked Transition this counts is never called. Below 640 the update fits L1 and, without ws_l1dest, ws declines and this serves. 44-fold normal grade on p150a, docking 24 -> 24. Falsifier: calls here mean ws declined a DRAM shape"
+                "reason": "unreached: transition_ws (Boltz-2's Blackhole normal set since 864081c67) runs every pair transition whose update goes to DRAM as one pair_swiglu_ws program, and ws_l1dest (Blackhole normal since 5303870fa) sends the L1-destination updates below 640 through the same program, so the row-chunked Transition this counts is never called at any rung. Graded as the S1+S4 stack on 44 paired folds: top pose 0.854 A CA vs a 1.479 A seed floor, docking 24 -> 24. Falsifier: calls here mean ws declined a shape"
               },
               "TRIATT_SDPA_HIFI": {
                 "resolved": "none",
@@ -7783,10 +7793,10 @@
                 "how": "stats"
               },
               "TRIMUL_IN_PROJ_DUAL_NOC": {
-                "resolved": "True",
-                "served": 560,
-                "declined": 0,
-                "frac": 1.0,
+                "resolved": "not-imported",
+                "served": null,
+                "declined": null,
+                "frac": null,
                 "how": "stats"
               },
               "ADALN_S_HOIST": {
@@ -7868,17 +7878,19 @@
               },
               "REBLOCK_PERMUTE_GATED": {
                 "resolved": "True",
-                "served": 1120,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "stats"
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "retired by 698266c51/8e3df4023 (WH normal runs trimul_t1/t2, which bypasses the reblock-permute path; 44-fold grade PASS); 0 calls at every size is the intended state [carried from tt-galaxy-wh-l]"
               },
               "TRIMUL_MASK_AFTER_MOVE": {
                 "resolved": "True",
-                "served": 1120,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "stats-shared"
+                "frac": 0.0,
+                "how": "stats-shared",
+                "reason": "retired by 698266c51/8e3df4023 (WH normal runs trimul_t1/t2, which bypasses the mask-after-move path; 44-fold grade PASS); 0 calls at every size is the intended state [carried from tt-galaxy-wh-l]"
               },
               "TRIATT_PERSISTENT_MASK": {
                 "resolved": "True",
@@ -8023,7 +8035,7 @@
                 "declined": 0,
                 "frac": 0.0,
                 "how": "stats",
-                "reason": "unreached: transition_ws (Boltz-2's Blackhole normal set since 864081c67) runs every pair transition whose update goes to DRAM as one pair_swiglu_ws program, so the row-chunked Transition this counts is never called. Below 640 the update fits L1 and, without ws_l1dest, ws declines and this serves. 44-fold normal grade on p150a, docking 24 -> 24. Falsifier: calls here mean ws declined a DRAM shape"
+                "reason": "unreached: transition_ws (Boltz-2's Blackhole normal set since 864081c67) runs every pair transition whose update goes to DRAM as one pair_swiglu_ws program, and ws_l1dest (Blackhole normal since 5303870fa) sends the L1-destination updates below 640 through the same program, so the row-chunked Transition this counts is never called at any rung. Graded as the S1+S4 stack on 44 paired folds: top pose 0.854 A CA vs a 1.479 A seed floor, docking 24 -> 24. Falsifier: calls here mean ws declined a shape"
               },
               "TRIATT_SDPA_HIFI": {
                 "resolved": "none",
@@ -8036,139 +8048,139 @@
           },
           "runtime_reps_s": {
             "256": [
-              4.4,
-              4.3,
-              4.5,
-              4.8,
-              4.5
+              3.9,
+              4.0,
+              4.0,
+              3.9,
+              3.9
             ],
             "512": [
-              9.6,
-              9.2,
-              9.6,
-              9.1,
-              8.9
+              6.8,
+              6.8,
+              6.8,
+              6.8,
+              6.8
             ],
             "640": [
-              12.0
+              10.2
             ],
             "768": [
-              16.3
+              13.6
             ],
             "896": [
-              22.9
+              18.7
             ],
             "1024": [
-              29.2
+              24.0
             ]
           },
           "aiclk": {
             "256": {
-              "card": "2",
-              "min": 800,
-              "max": 1350,
-              "rep_median": [
-                800,
-                800,
-                800,
-                800,
-                800
-              ],
-              "n": 19
-            },
-            "512": {
-              "card": "2",
+              "card": "0",
               "min": 800,
               "max": 1350,
               "rep_median": [
                 800,
                 1350,
                 800,
-                800,
-                1325
+                1343,
+                800
               ],
-              "n": 24
+              "n": 15
+            },
+            "512": {
+              "card": "0",
+              "min": 800,
+              "max": 1350,
+              "rep_median": [
+                1331,
+                800,
+                800,
+                800,
+                1331
+              ],
+              "n": 20
             },
             "640": {
-              "card": "2",
+              "card": "0",
               "min": 800,
-              "max": 1318,
+              "max": 1350,
               "rep_median": [
-                800
+                1350
+              ],
+              "n": 4
+            },
+            "768": {
+              "card": "0",
+              "min": 800,
+              "max": 1350,
+              "rep_median": [
+                1343
               ],
               "n": 5
             },
-            "768": {
-              "card": "2",
+            "896": {
+              "card": "0",
               "min": 800,
               "max": 1350,
               "rep_median": [
-                1325
+                1331
               ],
               "n": 6
             },
-            "896": {
-              "card": "2",
+            "1024": {
+              "card": "0",
               "min": 800,
               "max": 1350,
               "rep_median": [
-                1325
+                1331
               ],
               "n": 7
-            },
-            "1024": {
-              "card": "2",
-              "min": 800,
-              "max": 1343,
-              "rep_median": [
-                1306
-              ],
-              "n": 8
             }
           },
           "load": {
             "256": {
-              "max": 0.27,
+              "max": 0.15,
               "rep_median": [
-                0.21,
-                0.23,
-                0.27,
-                0.25,
-                0.23
+                0.15,
+                0.14,
+                0.14,
+                0.14,
+                0.14
               ]
             },
             "512": {
-              "max": 0.37,
+              "max": 0.22,
               "rep_median": [
-                0.26,
-                0.37,
-                0.33,
-                0.31,
-                0.3
+                0.18,
+                0.18,
+                0.19,
+                0.2,
+                0.21
               ]
             },
             "640": {
-              "max": 0.23,
+              "max": 0.19,
               "rep_median": [
-                0.21
+                0.18
               ]
             },
             "768": {
-              "max": 0.16,
+              "max": 0.15,
               "rep_median": [
-                0.15
+                0.14
               ]
             },
             "896": {
-              "max": 0.22,
+              "max": 0.14,
               "rep_median": [
-                0.21
+                0.12
               ]
             },
             "1024": {
-              "max": 0.23,
+              "max": 0.14,
               "rep_median": [
-                0.22
+                0.12
               ]
             }
           },
@@ -8177,123 +8189,122 @@
               "file": "cdk2x2_256.cif",
               "steps": 6,
               "n_ca": 256,
-              "clash_frac": 0.0,
+              "clash_frac": 0.0078,
               "chain_break_frac": 1.0,
-              "ca_ca_median_A": 132.0415,
-              "radius_of_gyration_A": 109.972,
-              "plddt_mean": 0.543057,
+              "ca_ca_median_A": 137.7487,
+              "radius_of_gyration_A": 111.196,
+              "plddt_mean": 0.538512,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 132.041 A outside [3.6, 4.0]",
+                "median CA-CA 137.749 A outside [3.6, 4.0]",
                 "100.0% of consecutive CA pairs exceed 5.0 A",
-                "radius of gyration 110.0 A outside [9.0, 45.2]"
+                "radius of gyration 111.2 A outside [9.0, 45.2]"
               ]
             },
             "512": {
               "file": "cdk2x2_512.cif",
               "steps": 6,
               "n_ca": 512,
-              "clash_frac": 0.0156,
+              "clash_frac": 0.0078,
               "chain_break_frac": 1.0,
-              "ca_ca_median_A": 136.7339,
-              "radius_of_gyration_A": 107.343,
-              "plddt_mean": 0.502468,
+              "ca_ca_median_A": 133.2033,
+              "radius_of_gyration_A": 105.929,
+              "plddt_mean": 0.504347,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 136.734 A outside [3.6, 4.0]",
+                "median CA-CA 133.203 A outside [3.6, 4.0]",
                 "100.0% of consecutive CA pairs exceed 5.0 A",
-                "radius of gyration 107.3 A outside [11.8, 58.9]"
+                "radius of gyration 105.9 A outside [11.8, 58.9]"
               ]
             },
             "640": {
               "file": "cdk2x2_640.cif",
               "steps": 6,
               "n_ca": 640,
-              "clash_frac": 0.0094,
+              "clash_frac": 0.0125,
               "chain_break_frac": 1.0,
-              "ca_ca_median_A": 129.4955,
-              "radius_of_gyration_A": 107.03,
-              "plddt_mean": 0.49649,
+              "ca_ca_median_A": 126.8259,
+              "radius_of_gyration_A": 105.229,
+              "plddt_mean": 0.497386,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 129.495 A outside [3.6, 4.0]",
+                "median CA-CA 126.826 A outside [3.6, 4.0]",
                 "100.0% of consecutive CA pairs exceed 5.0 A",
-                "radius of gyration 107.0 A outside [12.8, 64.1]"
+                "radius of gyration 105.2 A outside [12.8, 64.1]"
               ]
             },
             "768": {
               "file": "cdk2x2_768.cif",
               "steps": 6,
               "n_ca": 768,
-              "clash_frac": 0.0104,
+              "clash_frac": 0.013,
               "chain_break_frac": 1.0,
-              "ca_ca_median_A": 128.6303,
-              "radius_of_gyration_A": 103.38,
-              "plddt_mean": 0.491972,
+              "ca_ca_median_A": 128.6318,
+              "radius_of_gyration_A": 103.292,
+              "plddt_mean": 0.496594,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 128.630 A outside [3.6, 4.0]",
+                "median CA-CA 128.632 A outside [3.6, 4.0]",
                 "100.0% of consecutive CA pairs exceed 5.0 A",
-                "radius of gyration 103.4 A outside [13.7, 68.7]"
+                "radius of gyration 103.3 A outside [13.7, 68.7]"
               ]
             },
             "896": {
               "file": "cdk2x2_896.cif",
               "steps": 6,
               "n_ca": 896,
-              "clash_frac": 0.0201,
+              "clash_frac": 0.0134,
               "chain_break_frac": 1.0,
-              "ca_ca_median_A": 136.441,
-              "radius_of_gyration_A": 107.641,
-              "plddt_mean": 0.502666,
+              "ca_ca_median_A": 134.5823,
+              "radius_of_gyration_A": 106.949,
+              "plddt_mean": 0.498938,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 136.441 A outside [3.6, 4.0]",
+                "median CA-CA 134.582 A outside [3.6, 4.0]",
                 "100.0% of consecutive CA pairs exceed 5.0 A",
-                "2.0% of CA atoms sit under 3.5 A from a non-bonded CA",
-                "radius of gyration 107.6 A outside [14.6, 72.8]"
+                "radius of gyration 106.9 A outside [14.6, 72.8]"
               ]
             },
             "1024": {
               "file": "cdk2x2_1024.cif",
               "steps": 6,
               "n_ca": 1024,
-              "clash_frac": 0.0205,
-              "chain_break_frac": 1.0,
-              "ca_ca_median_A": 133.1378,
-              "radius_of_gyration_A": 105.172,
-              "plddt_mean": 0.498782,
+              "clash_frac": 0.0215,
+              "chain_break_frac": 0.999,
+              "ca_ca_median_A": 132.6971,
+              "radius_of_gyration_A": 104.453,
+              "plddt_mean": 0.501813,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 133.138 A outside [3.6, 4.0]",
-                "100.0% of consecutive CA pairs exceed 5.0 A",
+                "median CA-CA 132.697 A outside [3.6, 4.0]",
+                "99.9% of consecutive CA pairs exceed 5.0 A",
                 "2.1% of CA atoms sit under 3.5 A from a non-bonded CA",
-                "radius of gyration 105.2 A outside [15.3, 76.6]"
+                "radius of gyration 104.5 A outside [15.3, 76.6]"
               ]
             }
           },
           "reps": 1,
-          "sigma_runtime_512": 0.0336,
+          "sigma_runtime_512": 0.0,
           "exponents": {
             "256->512": {
-              "k": 1.032,
+              "k": 0.802,
               "tol": 0.5
             },
             "512->768": {
-              "k": 1.411,
+              "k": 1.71,
               "tol": 0.5
             }
           },
           "sigma_runtime": {
-            "256": 0.0416,
-            "512": 0.0336
+            "256": 0.0139,
+            "512": 0.0
           },
           "exponents_measured": {
-            "256->512": 1.032,
-            "512->640": 1.191,
-            "640->768": 1.68,
-            "768->896": 2.205,
-            "896->1024": 1.82
+            "256->512": 0.802,
+            "512->640": 1.817,
+            "640->768": 1.578,
+            "768->896": 2.066,
+            "896->1024": 1.869
           }
         }
       }

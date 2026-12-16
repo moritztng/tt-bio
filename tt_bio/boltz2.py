@@ -226,9 +226,20 @@ BH_LEVERS_FAST = LEVERS_FAST | {"dit_shoist", "ie_dev", "dit_qkvf", "dit_qkvf_h4
 # triatt_k1 + triatt_ln: clean p150a 512 x 1 normal at AICLK 1350 MHz, ~-0.36..-0.67 s (~-3..-5%). 44-fold BH normal
 # grade (g1bhn2, spd-m-boltz2-7, 2026-12-10, n2 vs n0): PASS, 0 failed, top pose median 0.973 A (floor 1.772 A),
 # DockQ +0.0063 [-0.0004, +0.0135], CA-lDDT -0.0007 [-0.0021, +0.0004], pLDDT -0.0020, ipTM +0.0026, docking 24 -> 24.
+# trimul_t1 + ws_l1dest (the triangle multiplication in-projection as one fused kernel, and transition_ws also
+# serving the pair transitions whose residual update fits L1) and dit_shoist + adaln_at (the token DiT conditioning
+# as three wide linears a step with each block reading its columns in place, and the adaLN modulate reading those
+# windows) go into Blackhole normal as ONE stack (bzx, 2026-12-16). Graded as that stack on the 11-complex set,
+# 44 paired folds on qb2 p300c (AICLK median 1325): PASS, same-seed top pose median 0.854 A CA / 1.037 A all-atom
+# against a 1.479 A A/A seed floor, CA-lDDT +0.0012 [+0.0006, +0.0018], TM +0.0022 [-0.0016, +0.0072], DockQ
+# -0.0007 [-0.017, +0.017], docking 24 -> 24, every fold finite. Each half also passed alone (trimul_t1 + ws_l1dest
+# 0.787 A, dit_shoist + adaln_at 0.567 A). The 2026-11 trimul_t1 normal grade that failed the 0.60 A bar was taken
+# against a different baseline set and is superseded by this one.
+# triatt_sdpa_tail is NOT in the stack: it fails the same grade on TM (-0.0069 [-0.0141, -0.0007]) in every arm that
+# carries it. dit_cond_steps is not either: on top of the DiT pair it costs 0.028 s and the diffusion trace.
 BH_LEVERS_NORMAL = LEVERS_NORMAL | {"triatt_tail", "adaln_mod", "transition_ws", "ws_resid", "atom_l1", "dit_qkvf",
                                    "dit_qkvf_h4", "trimul_t2", "atom_kvw", "trimul_x8", "pair_x8t", "triatt_k1",
-                                   "triatt_ln"}
+                                   "triatt_ln", "trimul_t1", "ws_l1dest", "dit_shoist", "adaln_at"}
 
 
 def _under_levers(method):

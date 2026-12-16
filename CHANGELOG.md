@@ -5,6 +5,16 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
 
 ## [Unreleased]
 
+### Changed
+- **Boltz-2 normal mode is faster on Blackhole.** Four graded kernels are now on by default: the
+  triangle multiplication's input projection as one fused kernel, the pair transitions whose residual
+  update fits L1 served by the fused SwiGLU program, and the diffusion transformer's conditioning as
+  three wide linears a step with each block's adaLN reading its columns in place. A 512-residue fold
+  with 3 recycles and 200 steps takes 8.4 s instead of 10.7 s on one Blackhole p300c chip at 1337 MHz.
+  Structures move inside seed-to-seed variation: on 11 complexes the same-seed top pose moves 0.854 A
+  CA against a 1.479 A spread between two seeds, CA-lDDT +0.0012 and docking success unchanged
+  ([grade](docs/tuning-flags.md#tt_bio_levers)). `TT_BIO_LEVERS` still switches them off by name.
+
 ## [0.58.2] - 2026-12-13
 
 ### Fixed
