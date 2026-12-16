@@ -22,7 +22,12 @@ if ! grep -Eq "^12-15[[:space:]]+$row([[:space:]]|$)" "$d/state/bzg/HOLDER"; the
 fi
 "$ssh33" 'fuser /dev/tenstorrent/* 2>/dev/null | wc -w; who; tail -3 /mnt/tt-data/pod_lock/claim'
 rc=0
-"$ssh33" "cd $tree && bash perf/bzg_astra/remote.sh $mode $chip" || rc=$?
+"$ssh33" "cd $tree && bash perf/bzg_astra/remote.sh $mode $chip" | while IFS= read -r line; do
+    echo "$line"
+    if [[ $line =~ ^timing-lock\ (taken|released)\ ([0-9:]+) ]]; then
+        printf '| %sZ | %s | placement chip %s | %s |\n' "${BASH_REMATCH[2]}" "$row" "$chip" "${BASH_REMATCH[1]}" >> "$d/state/bzg/TIMING-QUEUE.md"
+    fi
+done || rc=$?
 if [[ $rc == 91 ]]; then
     # A single alert for all four independent guards.
     if mkdir "$d/state/bzg/$row-foreign-$rev" 2>/dev/null; then

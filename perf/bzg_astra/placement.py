@@ -16,6 +16,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT), str(ROOT / "perf")]
 
 N, C = 512, 128
+ARMS = ("a", "b", "g", "ab", "dram4", "dram_2x2", "ab_2x2", "fg", "fg_split", "fg_split8")
 
 
 def emit(event, **record):
@@ -69,19 +70,31 @@ def run(args):
         return ttnn.from_torch(t, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16,
                                device=dev, memory_config=ttnn.DRAM_MEMORY_CONFIG)
 
+    # Mixed face rows stress the gather. The unpadded timing cell instead
+    # supplies a dense mask, which still passes through the same kernel.
+    if not args.check_only:
+        mask.fill_(1)
+    emit("mask", zeros=int((mask == 0).sum()))
     base, m = put(z), put(mask)
+    TT.T1_FG_KEYS.add((4, 8, 4))  # experiment confined to this process
     arms = ["dram", *args.arms]
-    with T.lever_scope(boltz2.BH_LEVERS_NORMAL):
+    with T.lever_scope(set(boltz2.BH_LEVERS_NORMAL) | {"trimul_t1_fgmask"}):
         cfg = T.trunk_compute_kernel_config(ttnn.init_device_compute_kernel_config(
             dev.arch(), math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, packer_l1_acc=True))
         mods = [T.TriangleMultiplication(e, weights, cfg) for e in (False, True)]
         emit("config", fidelity=str(cfg.math_fidelity), levers=sorted(T._LEVERS))
         for ending, mod in enumerate(mods):
+            mod.mask01 = True
             ref = reference(torch, weights, z, mask, bool(ending))
             control = None
             live = []
             for arm in arms:
                 select(T, TT, arm)
+                if arm.startswith("fg"):
+                    if not TT.t1_fgate((4, 8, 4), m, mask01=mod.mask01 and T.lever("trimul_t1_fgmask")):
+                        raise RuntimeError("gate fusion unavailable")
+                    if TT.t1_dm((4, 8, 4), False, False)[1] != ("split" in arm):
+                        raise RuntimeError("gather split unavailable")
                 t1, t2 = TT.T1_STATS[0], TT.T2_STATS[0]
                 x = ttnn.clone(base)
                 try:
@@ -104,7 +117,7 @@ def run(args):
                 error = float(diff.norm() / ref.norm())
                 emit("check", arm=arm, ending=ending, sha256=digest, rel_rms=error, max_abs=float(diff.abs().max()),
                      identical=torch.equal(actual, control), rows=TT.t1_rows(32, 256, grid[0] * grid[1]))
-                if not error < 0.03 or (not arm.startswith("ab") and not torch.equal(actual, control)):
+                if not error < 0.03 or (not arm.startswith(("ab", "fg")) and not torch.equal(actual, control)):
                     raise RuntimeError(f"incorrect result in {arm}")
                 live.append(arm)
             del ref, actual, diff, control
@@ -136,7 +149,7 @@ def run(args):
                         samples[arm].append((ms, clock, load))
             for arm, rows in samples.items():
                 mhz = statistics.median(r[1] for r in rows)
-                valid = mhz >= 1300 and max(r[2] for r in rows) < 10
+                valid = all(clk >= 1300 and ld < 10 for _, clk, ld in rows + samples["dram"])
                 emit("summary", arm=arm, ending=ending, mhz=mhz, valid=valid,
                      ms=statistics.median(r[0] for r in rows),
                      delta=statistics.median(r[0] - b[0] for r, b in zip(rows, samples["dram"])))
@@ -148,14 +161,16 @@ def select(engine, tt, arm):
     # row count in DRAM and a 2x2 output subblock control for each placement.
     placement = arm.removesuffix("_2x2")
     engine.set_trimul_subblock((2, 2) if arm.endswith("_2x2") else None)
-    tt.T1_L1_OUTPUT = "" if placement in ("dram", "dram4") else placement
-    tt.T1_ROWS = 4 if placement in ("ab", "dram4") else 0
+    tt.T1_FG = placement.startswith("fg")
+    tt.T1_PSIG = int(tt.T1_FG)
+    tt.T1_SPLIT = int("split" in placement)
+    tt.T1_L1_OUTPUT = placement if placement in ("a", "b", "g", "ab") else ""
+    tt.T1_ROWS = {"ab": 4, "dram4": 4, "fg_split8": 8}.get(placement, 0)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--arms", nargs="+", choices=("a", "b", "g", "ab", "dram4", "dram_2x2", "ab_2x2"),
-                        default=["a", "b", "g", "dram4", "dram_2x2", "ab", "ab_2x2"])
+    parser.add_argument("--arms", nargs="+", choices=ARMS, default=ARMS)
     parser.add_argument("--check-only", action="store_true", help="compile and validate without timing")
     parser.add_argument("--calls", type=int, default=12)
     parser.add_argument("--reps", type=int, default=8)
