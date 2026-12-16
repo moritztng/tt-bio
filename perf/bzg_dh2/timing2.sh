@@ -1,0 +1,80 @@
+#!/bin/bash
+# Decisive B=8 price for ONE lever against the shipped normal set on Galaxy .33 (row bzg-dh2-grade).
+#
+#   CHIP=28 TAG=g1 LEV=+dit_cond_grid PAIRS=4 nohup bash perf/bzg_dh2/timing2.sh > $ROW/timing_g1.log 2>&1 &
+#
+# timing.sh ran one pair of legs per arm and the two legs straddled, so the sign never resolved. This runs
+# PAIRS interleaved ABBA pairs (n0, test, test, n0, ...) inside a single hold of the campaign timing lock and
+# prints the per-pair deltas, so a saving smaller than the leg-to-leg spread is still readable as a sign.
+# AICLK is sampled by batch_bench during the timed rounds; a median under 1300 makes the leg an artifact.
+set -u
+ROW=${ROW:-/home/ttuser/bzg/bzg-dh2-grade}; T=$ROW/tt-bio
+PY=${PY:-/home/ttuser/bzg/env/bin/python}
+CHIP=${CHIP:-28}; REP=${REP:-2}; PAIRS=${PAIRS:-4}
+TAG=${TAG:-g1}; LEV=${LEV:-+dit_cond_grid}
+OUT=${OUT:-$ROW/timing4}; mkdir -p "$OUT"
+cd "$T" || exit 1
+. perf/bzg_precision/pod_lib.sh
+log() { echo "$(date -u +%FT%TZ) $*"; }
+load() { cut -d' ' -f1 /proc/loadavg; }
+
+why=$(foreign) && { log "NOT LAUNCHING: $why"; echo "$why" > "$OUT/STOPPED"; exit 3; }
+exec 9> /tmp/bzg-chip-$CHIP.lock
+flock -w 7200 9 || { log "chip $CHIP busy 2 h, giving up"; exit 4; }
+log "chip $CHIP lock held"
+exec 8> /tmp/bzg-timing.lock
+flock -w ${LOCK_WAIT_S:-10800} 8 || { log "timing lock not granted"; exit 4; }
+log "TIMING LOCK taken, load $(load)"
+
+t0=$(date +%s)
+while awk -v l="$(load)" 'BEGIN{exit !(l>9.99)}'; do
+  [ $(( $(date +%s) - t0 )) -lt ${LOAD_WAIT_S:-3600} ] || { log "load $(load) still loud: leg NOT run"; exit 5; }
+  sleep 60
+done
+
+RUN=$OUT PAT="bzg_batch/batch_bench.py" EVERY=120 setsid nohup bash perf/bzg_precision/pod_watch.sh \
+  >> "$OUT/watch.log" 2>&1 &
+WATCH=$!
+
+leg() {  # leg <name> <levers>
+  local name=$1 lev=$2
+  why=$(foreign) && { log "STOP before $name: $why"; echo "$why" > "$OUT/STOPPED"; kill $WATCH 2>/dev/null; exit 3; }
+  log "leg $name levers='$lev' load $(load)"
+  taskset -c $CHIP,$((CHIP + 32)) env \
+    TT_VISIBLE_DEVICES=$CHIP TT_BIO_LEASE_CARDS=$CHIP TT_BIO_LEASE_HOLDER=worker:bzg-dh2-grade \
+    TT_BIO_LEVERS="$lev" TT_METAL_CACHE=$OUT/mcache/c$CHIP \
+    TT_BIO_CACHE=/home/ttuser/bzg/cache BOLTZ_CACHE=/home/ttuser/bzg/cache \
+    OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 OPENBLAS_NUM_THREADS=2 TORCH_NUM_THREADS=2 \
+    timeout ${TIMEOUT_S:-9000} "$PY" perf/bzg_batch/batch_bench.py --batch 8 --repeat $REP --trace \
+      --out "$OUT/$name.json" >> "$OUT/$name.log" 2>&1
+  log "leg $name rc=$? load $(load)"
+}
+
+for p in $(seq 1 $PAIRS); do
+  if [ $((p % 2)) = 1 ]; then leg n0_$p ""; leg ${TAG}_$p "$LEV"
+  else                        leg ${TAG}_$p "$LEV"; leg n0_$p ""; fi
+done
+
+kill $WATCH 2>/dev/null
+log "legs done, per-pair deltas:"
+$PY - "$OUT" "$TAG" "$PAIRS" <<'PYEOF'
+import json, sys, statistics
+out, tag, pairs = sys.argv[1], sys.argv[2], int(sys.argv[3])
+def sec(p):
+    d = json.load(open(p))
+    for k in ("s_per_fold", "sec_per_fold", "seconds_per_fold"):
+        if k in d: return d[k], d.get("aiclk_median") or d.get("aiclk", {}).get("median")
+    raise KeyError(f"{p}: {list(d)}")
+ds = []
+for p in range(1, pairs + 1):
+    try:
+        a, ca = sec(f"{out}/n0_{p}.json"); b, cb = sec(f"{out}/{tag}_{p}.json")
+    except Exception as e:
+        print(f"pair {p}: MISSING {e}"); continue
+    ds.append(b - a)
+    print(f"pair {p}: n0 {a:.3f} (aiclk {ca}) {tag} {b:.3f} (aiclk {cb}) delta {b-a:+.3f}")
+if ds:
+    print(f"mean delta {statistics.mean(ds):+.4f} s/fold over {len(ds)} pairs; "
+          f"signs {sum(d<0 for d in ds)} faster / {sum(d>0 for d in ds)} slower")
+PYEOF
+log "timing2 done"
