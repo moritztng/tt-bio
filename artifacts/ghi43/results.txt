@@ -1,0 +1,11 @@
+run 1 rc=0 secs=42 clk=1350
+run 2 rc=0 secs=14 clk=1350
+run 3 rc=0 secs=14 clk=1350
+run 4 rc=0 secs=14 clk=1350
+run 5 rc=0 secs=15 clk=1350
+run 6 rc=0 secs=15 clk=1350
+run 7 rc=0 secs=84 clk=1350
+run 8 rc=0 secs=14 clk=1350
+run 9 rc=0 secs=15 clk=1350
+run 10 rc=0 secs=15 clk=1350
+FINISHED
