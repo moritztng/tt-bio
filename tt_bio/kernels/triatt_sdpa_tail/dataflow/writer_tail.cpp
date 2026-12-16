@@ -318,9 +318,15 @@ void kernel_main() {
         if (i > 0) {
             cb_wait_front(cb_z_out, Sq_chunk_t);
 #if ZT_SPLIT
-            // Release NCRISC immediately so it copies+sends [brisc_m_hi, valid_q_tiles) during AG(i).
+            // Release NCRISC immediately so it copies+sends [brisc_m_hi, valid_q_tiles).
             asm volatile("" ::: "memory");
             *zt_go_ptr = i;
+#endif
+#if DEFERRED_GATE
+            // Under DEFERRED_GATE, compute pushes cb_z_out(nb-1) at Stage 1b of row (nb+1), ~0.50 ms
+            // before pushing cb_out(nb) at Stage 4. Drain finish_out(nb-1) right now during Stage 2-4
+            // so cb_z_out is already popped well before row (nb+2)'s Stage 1b Wo(nb) reserves it.
+            drain_zout_body(nb - 1, i - 1);
 #endif
         }
         cb_reserve_back(cb_z_in, Sq_chunk_t);
@@ -485,9 +491,11 @@ void kernel_main() {
 #endif
         cb_push_back(cb_z_in, Sq_chunk_t);
 
+#if !DEFERRED_GATE
         if (i > 0) {
             drain_zout_body(nb - 1, i - 1);
         }
+#endif
     }
 
     cb_wait_front(cb_z_out, Sq_chunk_t);
