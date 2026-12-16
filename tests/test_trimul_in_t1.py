@@ -460,6 +460,19 @@ def test_t1_rows(plan_il, units, ncores, want, monkeypatch):
     assert TTL.t1_rows(plan_il, units, ncores) == min(plan_il, 16)
 
 
+@pytest.mark.parametrize("grid,items,want", [
+    ((12, 10), 512, (12, 9)),    # Galaxy BH at 512 tokens: 5 rounds on 108 cores as on 120
+    ((11, 10), 512, (11, 10)),   # p300c: no slack
+    ((13, 10), 256, (13, 10)),   # p150a, whole units: 2 rounds need all 10 rows
+    ((12, 10), 1024, (12, 10)),  # 9 rounds need 114 cores
+    ((8, 8), 16, (8, 2)),        # one round needs two rows of eight
+])
+def test_t1_grid(grid, items, want):
+    assert TTL.t1_grid(grid, items) == want
+    rounds = lambda g: -(-items // (g[0] * g[1]))  # noqa: E731
+    assert rounds(want) == rounds(grid) and (want[1] == 1 or rounds((want[0], want[1] - 1)) > rounds(grid))
+
+
 @pytest.mark.parametrize("plan_il,units,ncores,want", [
     (8, 64, 110, 4),      # OpenDDE v2 c_z 512 at 256 tokens on a p300c: 256 items 78 % -> 512 items 93 %
     (8, 256, 110, 8),     # 512 tokens: 1024 items already 93 %
