@@ -448,9 +448,7 @@ def test_balance_split(units, ncores, want):
 
 
 @pytest.mark.parametrize("plan_il,units,ncores,want", [
-    (32, 256, 110, 16),   # c_z 128 at 512 tokens on a p300c: halves once (8 rows would fill 93 % too)
-    (32, 256, 120, 8),    # a Galaxy BH chip: 85 % at 16 rows -> 95 % at 8, so halves twice
-    (32, 256, 130, 32),   # a p150a: whole units fill 98 %
+    (32, 256, 110, 16),   # c_z 128 at 512 tokens on a p150a: halves
     (32, 256, 64, 32),
     (16, 256, 110, 16),   # c_z 256 / 384 plans keep their own rows
     (8, 256, 110, 8),
@@ -460,6 +458,19 @@ def test_t1_rows(plan_il, units, ncores, want, monkeypatch):
     assert TTL.t1_rows(plan_il, units, ncores) == want
     monkeypatch.setattr(TTL, "T1_ROWS", 16)
     assert TTL.t1_rows(plan_il, units, ncores) == min(plan_il, 16)
+
+
+@pytest.mark.parametrize("grid,items,want", [
+    ((12, 10), 512, (12, 9)),    # Galaxy BH at 512 tokens: 5 rounds on 108 cores as on 120
+    ((11, 10), 512, (11, 10)),   # p300c: no slack
+    ((13, 10), 256, (13, 10)),   # p150a, whole units: 2 rounds need all 10 rows
+    ((12, 10), 1024, (12, 10)),  # 9 rounds need 114 cores
+    ((8, 8), 16, (8, 1)),
+])
+def test_t1_grid(grid, items, want):
+    assert TTL.t1_grid(grid, items) == want
+    rounds = lambda g: -(-items // (g[0] * g[1]))  # noqa: E731
+    assert rounds(want) == rounds(grid) and (want[1] == 1 or rounds((want[0], want[1] - 1)) > rounds(grid))
 
 
 @pytest.mark.parametrize("plan_il,units,ncores,want", [

@@ -79,6 +79,9 @@ m = (torch.rand(1, n, n, generator=gen) > 0.1).to(torch.bfloat16)
 dz, dm = up(z), up(m)
 
 
+TT.T1_GRID_TRIM = False   # configs name their grid; t1_grid has its own config below
+
+
 def call(grid):
     return TT.fused_in_ln(dz, *W, ckc, grid, mask=dm)
 
