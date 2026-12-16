@@ -18,7 +18,7 @@
 #define ABL_R 0   // bench-only (triatt_ln.ABL bit 8): skip the DRAM reads of x
 #endif
 #ifndef HM
-#define HM 0      // triatt_ln.BIAS_HEADS: plain rows run in TR's 16-row units too (writer.cpp row_of), r0 is a unit
+#define HM 0      // triatt_ln.BIAS_HEADS: plain rows run in TR's 16-row units too (writer.cpp row_of), r0 a row of them
 #endif
 #include "ttnn/kernel/dataflow/generate_reduce_scaler.hpp"
 
@@ -80,17 +80,32 @@ void kernel_main() {
         const uint32_t MT = get_arg_val<uint32_t>(3);        // row tiles per b = column tiles of z
         const uint32_t stage = get_write_ptr(tt::CBIndex::c_3);
         auto row = [](uint32_t r) { return ((r >> 4) * 2) * FACE + (r & 15) * ROW; };
-        for (uint32_t u = r0; u < r0 + nrows; ++u) {
+        // Rows t = r0 .. r0 + nrows - 1 (16 a unit, row k = t % 16 of unit u = t / 16; triatt_ln.SPLIT): a core's
+        // range may start and end inside a unit, in whole 2-row (64 B) pieces, so it reads rows k0 .. k1 - 1 of each
+        // half tile. A segment's rows land at ring offsets past the reservation, wrapped by hand, and go out one row
+        // (Kt pages) a push, so every push lands on or before the ring's end as cb_push_back requires.
+        const uint32_t t_end = r0 + nrows, lim = get_local_cb_interface(x_cb).fifo_limit;
+        const uint32_t ring = get_local_cb_interface(x_cb).fifo_size;
+        for (uint32_t t = r0; t < t_end;) {
+            const uint32_t u = t >> 4, k0 = t & 15, k1 = (t_end - (t - k0) < 16) ? t_end - (t - k0) : 16, nk = k1 - k0;
             const uint32_t half = u & 1, jt = (u >> 1) % MT, bt = (u >> 1) / MT;
-            cb_reserve_back(x_cb, 16 * Kt);
+            cb_reserve_back(x_cb, nk * Kt);
             const uint32_t dst = get_write_ptr(x_cb);
             for (uint32_t n = 0; n < Kt; ++n) {
-                for (uint32_t q = 0; q < 32; ++q)
-                    if constexpr (!ABL_R)
-                        noc_async_read(x.get_noc_addr(((jt * 32 + q) * MT + bt) * Kt + n) + half * HALF, stage + q * HALF, HALF);
+                for (uint32_t q = 0; q < 32; ++q) {
+                    if constexpr (ABL_R) continue;
+                    const uint64_t src = x.get_noc_addr(((jt * 32 + q) * MT + bt) * Kt + n) + half * HALF + k0 * ROW;
+                    if (nk == 16) {
+                        noc_async_read(src, stage + q * HALF, HALF);
+                    } else {
+                        noc_async_read(src, stage + q * HALF + k0 * ROW, nk * ROW);
+                        noc_async_read(src + FACE, stage + q * HALF + FACE + k0 * ROW, nk * ROW);
+                    }
+                }
                 noc_async_read_barrier();
-                for (uint32_t k = 0; k < 16; ++k) {
-                    const uint32_t tile = dst + (k * Kt + n) * tb;
+                for (uint32_t k = k0; k < k1; ++k) {
+                    uint32_t tile = dst + ((k - k0) * Kt + n) * tb;
+                    if (tile >= lim) tile -= ring;
                     for (uint32_t q = 0; q < 32; ++q) {
                         const uint32_t src = stage + q * HALF + k * ROW;
                         noc_async_read(get_noc_addr(src), tile + row(q), ROW);
@@ -99,7 +114,8 @@ void kernel_main() {
                 }
                 noc_async_read_barrier();
             }
-            cb_push_back(x_cb, 16 * Kt);
+            for (uint32_t k = 0; k < nk; ++k) cb_push_back(x_cb, Kt);
+            t += nk;
         }
         return;
     }
@@ -111,8 +127,8 @@ void kernel_main() {
         for (uint32_t k = 0; k < n; ++k) {
             uint32_t ir = i + k * step + s;
             if (ir >= nrows) ir -= nrows;
-            const uint32_t MT = get_arg_val<uint32_t>(3), u = r0 + ir / 16;
-            const uint32_t page = (HM ? ((u >> 1) / MT * 32 + (u & 1) * 16 + ir % 16) * MT + (u >> 1) % MT : r0 + ir) * Kt;
+            const uint32_t MT = get_arg_val<uint32_t>(3), t = r0 + ir, u = t >> 4;
+            const uint32_t page = (HM ? ((u >> 1) / MT * 32 + (u & 1) * 16 + (t & 15)) * MT + (u >> 1) % MT : r0 + ir) * Kt;
             for (uint32_t t = 0; t < Kt; ++t, dst += tb)
                 if constexpr (!ABL_R) noc_async_read_page(page + t, x, dst);
         }

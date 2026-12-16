@@ -87,6 +87,10 @@ OUT_ROWS = 2
 WB = 1
 #: HM bias gather by the writer core's own L1 loads (writer.cpp BG_L1) instead of NOC self-reads plus a read barrier
 BIAS_L1 = False
+#: rows a core's range is cut at under TR and HM (16: whole units). Cores whose range starts or ends inside a unit read
+#: and write only their rows of its half tiles, in 64 B pieces, so 2 is the finest cut. 512 units over 120 cores give
+#: 32 cores 80 rows and 88 cores 64 at 16, 16 x 70 and 104 x 68 at 2.
+SPLIT = 16
 #: with two column groups (plain read), the two cores of a pair each read and norm every other row and copy the
 #: partner's normed tiles for the rest over the NOC (reader.cpp), so no row is read or normed twice. Same
 #: tiles into the same projection, so bit-identical. Only with bfp8 q|k|v (`_share`), i.e. OpenDDE WH fast today.
@@ -146,6 +150,11 @@ def split_rows(m, ncores):
         out.append((r0, n))
         r0 += n
     return out
+
+
+def unit_split(m, ncores):
+    """`split_rows` for rows that run in 16-row units (TR, HM), cut every SPLIT rows: [(first row, rows)] per core."""
+    return [(SPLIT * a, SPLIT * n) for a, n in split_rows(m // SPLIT, ncores)]
 
 
 def out_page(r, h, H, MT):
@@ -245,10 +254,10 @@ def _build(x, w, ln_w, ln_b, outs, grid, ckc, eps, H, MT, tr, g, nw, cols=None, 
     gx, gy = grid
     core_grid = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(gx - 1, gy - 1))])
     rd, wr, cp = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
-    # TR and HM split 16-row units (2 per row-tile pair (bt, jt)), the rest splits row tiles. Core c is in
-    # column group c % g, and every group splits the same rows.
+    # TR and HM walk rows in 16-row units (2 per row-tile pair (bt, jt)) and split them every SPLIT rows, the rest
+    # splits row tiles. Core c is in column group c % g, and every group splits the same rows.
     units = tr or hm
-    split = split_rows(m // 16 if units else m, gx * gy // g) + [(0, 0)] * (g - 1)   # the idle remainder
+    split = (unit_split if units else split_rows)(m, gx * gy // g) + [(0, 0)] * (g - 1)   # the idle remainder
     nq = max(q for _, q, _ in cols) if cols else 0
     lns = _share(g, tr, H, bool(nq))
     phys = lambda c: x.device().worker_core_from_logical_core(ttnn.CoreCoord(c % gx, c // gx))  # noqa: E731
@@ -256,16 +265,15 @@ def _build(x, w, ln_w, ln_b, outs, grid, ckc, eps, H, MT, tr, g, nw, cols=None, 
     for c in range(gx * gy):
         r0, n = split[c // g]
         cx, cy = c % gx, c // gx
-        rows = 16 * n if units else n
         n0, q, end = cols[c % g] if cols else ((c % g) * nw, 0, nwf)
         s = (c // g) % n if STAGGER and not units and n else 0
         bi = 4 * H - n0 if hm and 0 <= 4 * H - n0 < nw else 0xFFFF   # the bias tile's place in this group, if any
         own = 2 + c % g if lns else 0
         part = [phys(c - c % g + j) for j in range(g) if j != c % g] if lns and n else []   # partners, group order
-        rd[cx][cy] = [r0, n if tr else rows, int(bool(tr)), MT, n0, s, own, g] + [v for q_ in part for v in (q_.x, q_.y)] \
-            + [0, 0] * (g - 1 - len(part))   # TR reads units, plain rows
-        wr[cx][cy] = [r0, rows, int(bool(tr)), MT, n0, q, end, s, hm if bi != 0xFFFF else 0]
-        cp[cx][cy] = [rows, q, c % g, bi]
+        rd[cx][cy] = [r0, n, int(bool(tr)), MT, n0, s, own, g] + [v for q_ in part for v in (q_.x, q_.y)] \
+            + [0, 0] * (g - 1 - len(part))
+        wr[cx][cy] = [r0, n, int(bool(tr)), MT, n0, q, end, s, hm if bi != 0xFFFF else 0]
+        cp[cx][cy] = [n, q, c % g, bi]
     inv = struct.unpack("<I", struct.pack("<f", 1.0 / int(x.shape[-1])))[0] >> 16
     eps_bits = struct.unpack("<I", struct.pack("<f", float(eps)))[0]
     acc = lambda t: list(ttnn.TensorAccessorArgs(t).get_compile_time_args())  # noqa: E731
@@ -375,7 +383,7 @@ def _launch(x, w, ln_w, ln_b, outs, grid, ckc, eps, H, MT, tag, plan, cols=None,
     # x's buffer type is in the reader's compile-time args (TensorAccessorArgs): an L1 pair (the ending
     # block's transpose) must not reuse a DRAM pair's program.
     key = (x.device().id(), str(x.memory_config().buffer_type), tuple(int(d) for d in x.padded_shape), tuple(int(d) for d in w.padded_shape), H, tag,
-           tuple(grid), tuple(str(a) for a in ckc), float(eps), plan, ABL, STAGGER, LN_BLK, OUT_ROWS, WB, BIAS_L1, RB, LN_SHARE, tuple(LN_SHARE_WIDE.values()), tuple(cols or ()),
+           tuple(grid), tuple(str(a) for a in ckc), float(eps), plan, ABL, STAGGER, LN_BLK, OUT_ROWS, WB, BIAS_L1, SPLIT, RB, LN_SHARE, tuple(LN_SHARE_WIDE.values()), tuple(cols or ()),
            _hp(outs, H, MT), hm)
     entry = _CACHE.get(key)
     if entry is None:

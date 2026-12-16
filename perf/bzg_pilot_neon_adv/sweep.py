@@ -2,7 +2,7 @@
 """triatt_ln kill-tests and writer levers for the Neon advisory (artifacts/agent-arch/triatt-ln-advice.md).
 
 perf/bzg_pipe_sdpa/sweep.py with its own LN table: the same captured cfcb_512 calls (start plain, end TR), replayed
-per config, torch.equal against the default. `clamp4` caps every core at 4 units (64 rows) and skips the rest: its
+per config, torch.equal against the default. `clamp4` cuts whole units and caps every core at 4 (64 rows) and skips the rest: its
 output is incomplete by design and only its time counts (Proposal 2's premise). ABL configs skip stages (timing only).
 
     TT_VISIBLE_DEVICES=22 python3 perf/bzg_pilot_neon_adv/sweep.py --kernels ln --out out/k_c22.json
@@ -23,12 +23,15 @@ def clamp4(m, ncores):
 
 S.LN = {
     "default": {},
-    "clamp4": {"split_rows": clamp4},
+    "clamp4": {"SPLIT": 16, "split_rows": clamp4},
+    "split2": {"SPLIT": 2},
     "bgl1": {"BIAS_L1": True},
     "wb4": {"OUT_ROWS": 8, "WB": 4},
     "wb4_bgl1": {"OUT_ROWS": 8, "WB": 4, "BIAS_L1": True},
     "wb8_bgl1": {"OUT_ROWS": 16, "WB": 8, "BIAS_L1": True},
-    "wb4_bgl1_clamp4": {"OUT_ROWS": 8, "WB": 4, "BIAS_L1": True, "split_rows": clamp4},
+    "split2_bgl1": {"SPLIT": 2, "BIAS_L1": True},
+    "split2_wb4_bgl1": {"SPLIT": 2, "OUT_ROWS": 8, "WB": 4, "BIAS_L1": True},
+    "wb4_bgl1_clamp4": {"SPLIT": 16, "OUT_ROWS": 8, "WB": 4, "BIAS_L1": True, "split_rows": clamp4},
     "abl3": {"ABL": 3},
     "abl12": {"ABL": 12},
     "wb4_bgl1_abl3": {"OUT_ROWS": 8, "WB": 4, "BIAS_L1": True, "ABL": 3},
