@@ -360,23 +360,25 @@ def run_bmm_l1(dev, torch, ttnn, T, boltz2, args):
                            device=dev, memory_config=ttnn.DRAM_MEMORY_CONFIG)
     m = ttnn.from_torch(mask_t, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16,
                         device=dev, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-    # (name, t1_l1_out, back_l1, bres_split, depth, tail_split, a_depth, ta_ag, budget)
+    # (name, t1_l1_out, back_l1, bres_split, depth, tail_split, a_depth, ta_ag, budget, gmask, t2mc)
     arms = [
-        ("dram", "", "", 0, None, 1, 2, 0, 580 * 1024),
-        ("b_xy_mm", "b", "xy", 0, None, 1, 2, 0, 580 * 1024),
-        ("a_xy_bres2_d1_ts4", "a", "xy", 2, 1, 4, 2, 0, 580 * 1024),
-        ("a_xy_bres2_d1_ts4_ag16", "a", "xy", 2, 1, 4, 1, 16, 580 * 1024),
-        ("a_xy_bres2_d2_ts4_ad1_ag4", "a", "xy", 2, 2, 4, 1, 4, 600 * 1024),
-        ("a_xy_bres2_d2_ts4_ad2_ag4", "a", "xy", 2, 2, 4, 2, 4, 600 * 1024),
-        ("a_xy_bres2_d2_ts4_ad1_ag8", "a", "xy", 2, 2, 4, 1, 8, 600 * 1024),
-        ("a_xy_bres2_d2_ts4_ad1_ag16", "a", "xy", 2, 2, 4, 1, 16, 602000),
-        ("a_xy_bres2_d2_ts1_ad1_ag4", "a", "xy", 2, 2, 1, 1, 4, 600 * 1024),
-        ("a_xy_bres2_d2_ts2_ad1_ag4", "a", "xy", 2, 2, 2, 1, 4, 600 * 1024),
+        ("dram", "", "", 0, None, 1, 2, 0, 580 * 1024, False, False),
+        ("b_xy_mm", "b", "xy", 0, None, 1, 2, 0, 580 * 1024, False, False),
+        ("a_xy_bres2_d1_ts4", "a", "xy", 2, 1, 4, 2, 0, 580 * 1024, False, False),
+        ("a_xy_bres2_d1_ts4_ag16", "a", "xy", 2, 1, 4, 1, 16, 580 * 1024, False, False),
+        ("a_xy_bres2_d2_ts4_ad1_ag4", "a", "xy", 2, 2, 4, 1, 4, 600 * 1024, False, False),
+        ("a_xy_bres2_d2_ts4_ad2_ag4", "a", "xy", 2, 2, 4, 2, 4, 600 * 1024, False, False),
+        ("a_xy_bres2_d2_ts4_ad1_ag16", "a", "xy", 2, 2, 4, 1, 16, 602000, False, False),
+        ("a_xy_bres2_d1_ts4_gm_mc", "a", "xy", 2, 1, 4, 2, 0, 580 * 1024, True, True),
+        ("a_xy_bres2_d2_ts4_ag4_gm_mc", "a", "xy", 2, 2, 4, 2, 4, 600 * 1024, True, True),
+        ("a_xy_bres2_d2_ts4_ag16_gm_mc", "a", "xy", 2, 2, 4, 1, 16, 602000, True, True),
     ]
 
-    def set_arm(l1o, bl1, sp, dep, ts, ad, ag, bud, abl=0):
+    def set_arm(l1o, bl1, sp, dep, ts, ad, ag, bud, gm, t2mc, abl=0):
         if l1o == "":
             PL.select(T, TT, "dram")
+            TT.T1_GMASK = False
+            TT.T2_MCAST = {(8, 12)}
             BR.FORCE_SPLIT = 0
             BR.FORCE_DEPTH = None
             BR.FORCE_TAIL_SPLIT = 1
@@ -388,6 +390,8 @@ def run_bmm_l1(dev, torch, ttnn, T, boltz2, args):
             PL.select(T, TT, "ps_split4_n32_mc_b+xy")
             TT.T1_L1_OUTPUT = l1o
             TT.T1_L1_BACK = bl1
+            TT.T1_GMASK = gm
+            TT.T2_MCAST = {(8, 12), (4, 4)} if t2mc else {(8, 12)}
             BR.FORCE_SPLIT = sp
             BR.FORCE_DEPTH = dep
             BR.FORCE_TAIL_SPLIT = ts
@@ -405,8 +409,8 @@ def run_bmm_l1(dev, torch, ttnn, T, boltz2, args):
             control = None
             live = []
             for spec in arms:
-                name, l1o, bl1, sp, dep, ts, ad, ag, bud = spec
-                set_arm(l1o, bl1, sp, dep, ts, ad, ag, bud)
+                name, l1o, bl1, sp, dep, ts, ad, ag, bud, gm, t2mc = spec
+                set_arm(l1o, bl1, sp, dep, ts, ad, ag, bud, gm, t2mc)
                 br0 = BR.STATS[0]
                 x = ttnn.clone(base)
                 try:
@@ -431,8 +435,8 @@ def run_bmm_l1(dev, torch, ttnn, T, boltz2, args):
                     emit("unserved", ending=ending, arm=name, dbr=dbr)
             samples = {s[0]: [] for s in live}
             for rep in range(args.reps + 1):
-                for name, l1o, bl1, sp, dep, ts, ad, ag, bud in (live if rep % 2 == 0 else live[::-1]):
-                    set_arm(l1o, bl1, sp, dep, ts, ad, ag, bud)
+                for name, l1o, bl1, sp, dep, ts, ad, ag, bud, gm, t2mc in (live if rep % 2 == 0 else live[::-1]):
+                    set_arm(l1o, bl1, sp, dep, ts, ad, ag, bud, gm, t2mc)
                     xs = [ttnn.clone(base) for _ in range(args.calls)]
                     ttnn.synchronize_device(dev)
                     t0 = time.perf_counter_ns()
