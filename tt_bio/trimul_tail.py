@@ -917,6 +917,7 @@ T2_PSIG = 0
 T2_PSIG_FIRST = False             # A/B knob: copy g + packer sigmoid before p GEMM so every Mb row overlaps
 T2_LN_BATCH = False               # A/B knob: stage-major batched LayerNorm across Mb rows (4-tile DST acquires)
 T2_LN_FUSED = False               # A/B knob: fuse Phase 4 (rstd * gamma + beta) in 1 DST pass using row0-broadcast weights
+T2_HOIST_RECFG = False            # A/B knob: hoist redundant bf16 reconfig_data_format out of epilogue t0 loop
 T2_PSIG_PIPE = 0                  # A/B knob: 1=2-tile, 2=4-tile nostall packer sigmoid overlapped across LN + p GEMM + epi
 
 
@@ -1327,6 +1328,8 @@ def _build_t2(x, ln_w, ln_b, wp, g, resid, grid, ckc, block, eps, wg=None, moved
         defines = defines + [("T2_LN_BATCH", "1")]
     if ln_fused:
         defines = defines + [("T2_LN_FUSED", "1")]
+    if T2_HOIST_RECFG and g.dtype == ttnn.bfloat16 and resid.dtype == ttnn.bfloat16:
+        defines = defines + [("T2_HOIST_RECFG", "1")]
     if psig:
         defines = defines + [("T2_PSIG", "1")] + ([("T2_PSIG_FIRST", "1")] if T2_PSIG_FIRST else [])
     if psig_pipe:
@@ -1495,7 +1498,7 @@ def fused_tail_ln(x, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None, mov
     spec = lambda t: (str(t.padded_shape), str(t.dtype), str(t.memory_config()))
     key = ("t2", spec(x), spec(wp), spec(g), str(resid.dtype), spec(ln_w), spec(ln_b), wg is not None, tuple(grid),
            tuple(str(c) for c in ckc), float(eps), _sigpoly(), RNE, RES_RNE, T2_ABL, _t2_psig(), bool(T2_PSIG_FIRST),
-           bool(T2_LN_BATCH), bool(T2_LN_FUSED), int(T2_PSIG_PIPE), T2_DMABL, T2_GROW, T2_S1K, T2_SBIG, T2_SSTR, _t2_zw(kt, nt, x), tuple(block),
+           bool(T2_LN_BATCH), bool(T2_LN_FUSED), bool(T2_HOIST_RECFG), int(T2_PSIG_PIPE), T2_DMABL, T2_GROW, T2_S1K, T2_SBIG, T2_SSTR, _t2_zw(kt, nt, x), tuple(block),
            None if moved is None else (spec(moved[0]), moved[1], P), fold, copy is not None,
            _t2_mcast(kt, nt, wg is not None, 0, grid, _rows(x)), str(t2_mm_fid(kt, nt, wg is not None)), stats is not None)
     entry = _CACHE.get(key)

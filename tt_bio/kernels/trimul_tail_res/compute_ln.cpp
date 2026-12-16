@@ -832,7 +832,11 @@ void kernel_main() {
             for (uint32_t i = 0; i < G; ++i) mul_tiles(cb_p, cb_sg, t0 + i, t0 + i, i);
             reconfig_data_format_srcb(cb_z);
 #else
+#ifdef T2_HOIST_RECFG
+            if (t0 == 0) reconfig_data_format(cb_p, cb_g);
+#else
             reconfig_data_format_srca(cb_g);
+#endif
             copy_tile_to_dst_init_short(cb_g);
             for (uint32_t i = 0; i < G; ++i) copy_tile(cb_g, t0 + i, i);
             if constexpr (!GATE && !(ABL & 16)) {
@@ -841,7 +845,9 @@ void kernel_main() {
                     else sigmoid_bf16_tile(i);
                 }
             }
+#ifndef T2_HOIST_RECFG
             reconfig_data_format(cb_p, cb_p);
+#endif
             binary_dest_reuse_tiles_init<EltwiseBinaryType::ELWMUL, EltwiseBinaryReuseDestType::DEST_TO_SRCB>(
                 cb_p);
             for (uint32_t i = 0; i < G; ++i)
