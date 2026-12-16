@@ -250,7 +250,7 @@ def _build(a, b, out, C, mt, kt, nt, ta, tb, ns, depth, fidelity, max_cores, abl
 
 def _build_res_a(a, b, out, C, mt, kt, nt, ta, tb, fidelity, max_cores, abl=0, rot=False,
                  tail_split=1, tail_n_split=1, l1_rot=True, b_depth=2, out_depth=2,
-                 a_chunk_rows=4, ag_raw=4, a_raw_tiles=4):
+                 a_chunk_rows=4, ag_raw=4, a_raw_tiles=4, a_pace=0, a_kouter=False, row_major=False):
     g = a.device().compute_with_storage_grid_size()
     rh = 4 if mt % 4 == 0 else (2 if mt % 2 == 0 else 1)
     avail = min(max_cores, g.x * g.y) if max_cores else g.x * g.y
@@ -275,22 +275,21 @@ def _build_res_a(a, b, out, C, mt, kt, nt, ta, tb, fidelity, max_cores, abl=0, r
         rem = C % avail
         slice_rows = mt // tm
         slice_cols = nt // tn
-        idx = 0
-        for cx in range(g.x):
-            for cy in range(g.y):
-                first = idx * base
-                if idx < rem * sub_per:
-                    tc = avail * base + (idx // sub_per)
-                    sub = idx % sub_per
-                    sn, sm = sub // tm, sub % tm
-                    tn0 = sn * slice_cols
-                    tnb = slice_cols
-                    tr0 = sm * slice_rows
-                    trc = slice_rows
-                else:
-                    tc = tn0 = tnb = tr0 = trc = 0
-                rd[cx][cy] = cp[cx][cy] = wr[cx][cy] = [first, base, tc, tn0, tnb, tr0, trc, idx]
-                idx += 1
+        coords = ([(cx, cy) for cy in range(g.y) for cx in range(g.x)] if row_major
+                  else [(cx, cy) for cx in range(g.x) for cy in range(g.y)])
+        for idx, (cx, cy) in enumerate(coords):
+            first = idx * base
+            if idx < rem * sub_per:
+                tc = avail * base + (idx // sub_per)
+                sub = idx % sub_per
+                sn, sm = sub // tm, sub % tm
+                tn0 = sn * slice_cols
+                tnb = slice_cols
+                tr0 = sm * slice_rows
+                trc = slice_rows
+            else:
+                tc = tn0 = tnb = tr0 = trc = 0
+            rd[cx][cy] = cp[cx][cy] = wr[cx][cy] = [first, base, tc, tn0, tnb, tr0, trc, idx]
     else:
         first = 0
         idx = 0
@@ -304,13 +303,14 @@ def _build_res_a(a, b, out, C, mt, kt, nt, ta, tb, fidelity, max_cores, abl=0, r
         assert first == C, (first, C)
 
     rct = [kt, nt, int(tb)] + list(ttnn.TensorAccessorArgs(b).get_compile_time_args())
-    wct = ([mt, kt, nt, int(ta), rh, a_chunk_rows, ag_raw]
+    wct = ([mt, kt, nt, int(ta), rh, a_chunk_rows, ag_raw, a_pace]
            + list(ttnn.TensorAccessorArgs(out).get_compile_time_args())
            + list(ttnn.TensorAccessorArgs(a).get_compile_time_args()))
     path = ttnn.KernelDescriptor.SourceType.FILE_PATH
     r_defs = [("BRES_NO_B", "1")] * bool(abl & 8)
     w_defs = ([("BRES_NO_WRITE", "1")] * bool(abl & 2) + [("BRES_NO_A", "1")] * bool(abl & 4)
-              + [("BRES_ROT", "1")] * bool(rot) + [("BRES_L1_ROT", "1")] * bool(l1_rot))
+              + [("BRES_ROT", "1")] * bool(rot) + [("BRES_L1_ROT", "1")] * bool(l1_rot)
+              + [("BRES_A_KOUTER", "1")] * bool(a_kouter))
     reader = ttnn.KernelDescriptor(kernel_source=str(KERNEL_DIR / "reader_ra.cpp"), source_type=path, core_ranges=grid,
                                    compile_time_args=rct, runtime_args=rd, common_runtime_args=[0],
                                    defines=r_defs, config=ttnn.ReaderConfigDescriptor())
@@ -363,7 +363,8 @@ def matmul(a, b, compute_kernel_config=None, transpose_a=False, transpose_b=Fals
            depth=None, abl=0, split=None, b8=None, rot=False, out_dtype=ttnn.bfloat16,
            out_memory_config=None, tail_split=1, a_depth=A_DEPTH, ta_ag=0,
            split_a=False, l1_rot=False, tail_n_split=1, small_w=False,
-           res_a=False, a_chunk_rows=4, out_depth=None, ag_raw=None, a_raw_tiles=None):
+           res_a=False, a_chunk_rows=4, out_depth=None, ag_raw=None, a_raw_tiles=None,
+           a_pace=0, a_kouter=False, row_major=False):
     """``a @ b`` over the channel axis as a new bf16 DRAM tensor, or None if the call is outside what the kernel does.
 
     It sums K in an fp32 dest at the caller's fidelity (HiFi4 without a config); a bf16-dest config declines.
@@ -379,7 +380,7 @@ def matmul(a, b, compute_kernel_config=None, transpose_a=False, transpose_b=Fals
                   BRES_B8 if b8 is None else b8, rot, out_dtype, out_memory_config, tail_split, a_depth, ta_ag,
                   split_a=split_a, l1_rot=l1_rot, tail_n_split=tail_n_split, small_w=small_w,
                   res_a=res_a, a_chunk_rows=a_chunk_rows, out_depth=out_depth, ag_raw=ag_raw,
-                  a_raw_tiles=a_raw_tiles)
+                  a_raw_tiles=a_raw_tiles, a_pace=a_pace, a_kouter=a_kouter, row_major=row_major)
     STATS[out is None] += 1
     return out
 
@@ -387,7 +388,8 @@ def matmul(a, b, compute_kernel_config=None, transpose_a=False, transpose_b=Fals
 def _matmul(a, b, compute_kernel_config, transpose_a, transpose_b, budget, max_cores, depth, abl, split, b8, rot,
             out_dtype=ttnn.bfloat16, out_memory_config=None, tail_split=1, a_depth=A_DEPTH, ta_ag=0,
             split_a=False, l1_rot=False, tail_n_split=1, small_w=False,
-            res_a=False, a_chunk_rows=4, out_depth=None, ag_raw=None, a_raw_tiles=None):
+            res_a=False, a_chunk_rows=4, out_depth=None, ag_raw=None, a_raw_tiles=None,
+            a_pace=0, a_kouter=False, row_major=False):
     from . import ops
     if ops.declines_under_tape("bmm_res", a, b):
         return None
@@ -429,12 +431,13 @@ def _matmul(a, b, compute_kernel_config, transpose_a, transpose_b, budget, max_c
         key = ("res_a", dev.id(), tuple(sa), tuple(sb), a.dtype, b.dtype, a.memory_config().buffer_type,
                b.memory_config().buffer_type, out.memory_config().buffer_type,
                transpose_a, transpose_b, bd, od, a_chunk_rows, ag_r, rt_r, fidelity, max_cores, abl, rot,
-               out_dtype, tail_split, tail_n_split, bool(l1_rot))
+               out_dtype, tail_split, tail_n_split, bool(l1_rot), a_pace, bool(a_kouter), bool(row_major))
         if key not in _CACHE:
             _CACHE[key] = _build_res_a(a, b, out, C, mt, kt, nt, transpose_a, transpose_b, fidelity, max_cores,
                                        abl=abl, rot=rot, tail_split=tail_split, tail_n_split=tail_n_split,
                                        l1_rot=l1_rot, b_depth=bd, out_depth=od, a_chunk_rows=a_chunk_rows,
-                                       ag_raw=ag_r, a_raw_tiles=rt_r)
+                                       ag_raw=ag_r, a_raw_tiles=rt_r, a_pace=a_pace, a_kouter=a_kouter,
+                                       row_major=row_major)
         kernels, cbs = _CACHE[key]
         kernels[0].common_runtime_args = [b.buffer_address()]
         kernels[1].common_runtime_args = [out.buffer_address(), a.buffer_address()]

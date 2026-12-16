@@ -25,8 +25,9 @@ void kernel_main() {
     constexpr uint32_t RH = get_compile_time_arg_val(4);
     constexpr uint32_t A_CHUNK_ROWS = get_compile_time_arg_val(5);
     constexpr uint32_t AG_RAW = get_compile_time_arg_val(6);
+    constexpr uint32_t A_PACE = get_compile_time_arg_val(7);
     constexpr uint32_t cb_a = TA ? 2 : 0, cb_out = 16;
-    constexpr auto o_args = TensorAccessorArgs<7>();
+    constexpr auto o_args = TensorAccessorArgs<8>();
     constexpr auto a_args = TensorAccessorArgs<o_args.next_compile_time_args_offset()>();
     const auto so = TensorAccessor(o_args, out_addr);
     const auto sa = TensorAccessor(a_args, a_addr);
@@ -36,7 +37,7 @@ void kernel_main() {
 
     auto run_unit = [&](uint32_t c, uint32_t n0, uint32_t nb_eff, uint32_t r0, uint32_t rc) {
 #ifdef BRES_L1_ROT
-        const uint32_t r_rot = TA ? ((core_idx & 7) % rc) : 0;
+        const uint32_t r_rot = (core_idx & 7) % rc;
         const uint32_t k_rot = (!TA) ? ((core_idx & 7) % KT) : 0;
 #else
         const uint32_t r_rot = 0, k_rot = 0;
@@ -53,15 +54,44 @@ void kernel_main() {
                 cb_reserve_back(cb_a, cr * KT);
                 const uint32_t w0 = get_write_ptr(cb_a);
 #ifndef BRES_NO_A
+                uint32_t issued = 0;
+#ifdef BRES_A_KOUTER
+                for (uint32_t ki = 0; ki < KT; ++ki) {
+                    const uint32_t k = ki + k_rot < KT ? ki + k_rot : ki + k_rot - KT;
+                    for (uint32_t dr = 0; dr < cr; ++dr) {
+                        const uint32_t r = row_at(ri0 + dr);
+                        noc_async_read_page(a_ch + r * KT + k, sa, w0 + (dr * KT + k) * ta);
+                        if constexpr (A_PACE > 0) {
+                            if (++issued == A_PACE) {
+                                noc_async_read_barrier();
+                                issued = 0;
+                            }
+                        }
+                    }
+                }
+#else
                 for (uint32_t dr = 0; dr < cr; ++dr) {
                     const uint32_t r = row_at(ri0 + dr);
                     for (uint32_t ki = 0; ki < KT; ++ki) {
                         const uint32_t k = ki + k_rot < KT ? ki + k_rot : ki + k_rot - KT;
                         noc_async_read_page(a_ch + r * KT + k, sa, w0 + (dr * KT + k) * ta);
+                        if constexpr (A_PACE > 0) {
+                            if (++issued == A_PACE) {
+                                noc_async_read_barrier();
+                                issued = 0;
+                            }
+                        }
                     }
                 }
 #endif
+                if constexpr (A_PACE == 0) {
+                    noc_async_read_barrier();
+                } else if (issued > 0) {
+                    noc_async_read_barrier();
+                }
+#else
                 noc_async_read_barrier();
+#endif
                 cb_push_back(cb_a, cr * KT);
             }
         } else {
