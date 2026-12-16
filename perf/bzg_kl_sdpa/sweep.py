@@ -84,6 +84,33 @@ CONFIGS = {
     "real_no_rsum_rcp": ({"CORE_ABL": 128}, False),
     "real_no_normgate": ({"CORE_ABL": 256}, False),
     "real_no_wo":       ({"TAIL_ABL": 1}, False),
+
+    # --- Restructured kernel candidates (bit-exact except fpur which logs max_abs) ---
+    "zin_pf":           ({"ZIN_PREFETCH": True}, True),
+    "zt_sp4":           ({"ZT_NCRISC_TILES": 4}, True),
+    "zt_sp4_zin":       ({"ZT_NCRISC_TILES": 4, "ZIN_PREFETCH": True}, True),
+    "zt_sp5_zin":       ({"ZT_NCRISC_TILES": 5, "ZIN_PREFETCH": True}, True),
+    "zt_sp6_zin":       ({"ZT_NCRISC_TILES": 6, "ZIN_PREFETCH": True}, True),
+    "zt_sp8_zin":       ({"ZT_NCRISC_TILES": 8, "ZIN_PREFETCH": True}, True),
+    "st1":              ({"TAIL_STREAMING": 1}, True),
+    "st2":              ({"TAIL_STREAMING": 2}, True),
+    "st2_p4":           ({"TAIL_STREAMING": 2, "TAIL_PIPE4": True}, True),
+    "st2_s4":           ({"TAIL_STREAMING": 2, "QK_SEED_SRCB": 4}, True),
+    "st2_fpur":         ({"TAIL_STREAMING": 2, "TAIL_RSUM_MODE": 1}, True),
+    "st2_zt4":          ({"TAIL_STREAMING": 2, "ZT_NCRISC_TILES": 4, "ZIN_PREFETCH": True}, True),
+    "st2_zt5":          ({"TAIL_STREAMING": 2, "ZT_NCRISC_TILES": 5, "ZIN_PREFETCH": True}, True),
+    "st2_zt6":          ({"TAIL_STREAMING": 2, "ZT_NCRISC_TILES": 6, "ZIN_PREFETCH": True}, True),
+    "st2_zt4_p4":       ({"TAIL_STREAMING": 2, "TAIL_PIPE4": True, "ZT_NCRISC_TILES": 4, "ZIN_PREFETCH": True}, True),
+    "st2_zt4_s4":       ({"TAIL_STREAMING": 2, "QK_SEED_SRCB": 4, "ZT_NCRISC_TILES": 4, "ZIN_PREFETCH": True}, True),
+    "st2_zt4_r8kb1":    ({"TAIL_STREAMING": 2, "ZT_NCRISC_TILES": 4, "ZIN_PREFETCH": True, "ZT_R_OVERRIDE": 8, "K_BUF_OVERRIDE": 1}, True),
+    "st2_zt4_fpur":     ({"TAIL_STREAMING": 2, "TAIL_RSUM_MODE": 1, "ZT_NCRISC_TILES": 4, "ZIN_PREFETCH": True}, True),
+
+    # --- Post-restructure pure-pipe walls ---
+    "st2_cmp_wall":     ({"TAIL_STREAMING": 2, "CORE_ABL": 3, "TAIL_ABL": DF_SKIP}, False),
+    "st2_p4_cmp_wall":  ({"TAIL_STREAMING": 2, "TAIL_PIPE4": True, "CORE_ABL": 3, "TAIL_ABL": DF_SKIP}, False),
+    "zt4_df_wall":      ({"ZT_NCRISC_TILES": 4, "ZIN_PREFETCH": True, "CORE_ABL": 4, "TAIL_ABL": 1}, False),
+    "zt5_df_wall":      ({"ZT_NCRISC_TILES": 5, "ZIN_PREFETCH": True, "CORE_ABL": 4, "TAIL_ABL": 1}, False),
+    "zt6_df_wall":      ({"ZT_NCRISC_TILES": 6, "ZIN_PREFETCH": True, "CORE_ABL": 4, "TAIL_ABL": 1}, False),
 }
 
 
@@ -226,7 +253,9 @@ def main() -> int:
         k: getattr(ST, k)
         for k in ("TAIL_ABL", "CORE_ABL", "ZT_R_OVERRIDE", "K_BUF_OVERRIDE",
                   "Q_CHUNK_OVERRIDE", "GATE_PACK_THREAD_EN", "QK_SEED_SRCB",
-                  "SUBEXP_SPLIT", "QK_TILEWISE_MAX", "ALIGN1_PLAIN")
+                  "SUBEXP_SPLIT", "QK_TILEWISE_MAX", "ALIGN1_PLAIN",
+                  "TAIL_STREAMING", "TAIL_PIPE4", "TAIL_RSUM_MODE",
+                  "ZT_NCRISC_TILES", "ZIN_PREFETCH")
     }
 
     def apply_cfg(ov):

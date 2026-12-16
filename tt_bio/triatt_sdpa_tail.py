@@ -31,6 +31,7 @@ from . import sdpa_generic as SG
 TILE = 32
 _KERNEL_DIR = Path(__file__).resolve().parent / "kernels" / "triatt_sdpa_tail"
 _READER_SRC = str(Path(__file__).resolve().parent / "kernels" / "triatt_sdpa" / "dataflow" / "reader_interleaved.cpp")
+_READER_TAIL_SRC = str(_KERNEL_DIR / "dataflow" / "reader_tail.cpp")
 _WRITER_SRC = str(_KERNEL_DIR / "dataflow" / "writer_tail.cpp")
 _COMPUTE_SRC = str(_KERNEL_DIR / "compute" / "sdpa.cpp")
 
@@ -53,6 +54,14 @@ QK_SEED_SRCB = 3
 SUBEXP_SPLIT = 0
 SUBEXP_XSGATE = True
 QK_TILEWISE_MAX = False
+# Kernel-lead restructuring knobs (swept on BH Galaxy .33):
+# TAIL_STREAMING: 0=sdpa_standard, 1=streaming (pack-thread exp + PV overlap + fused RSUM+RECIP),
+#                 2=streaming + interleaved gate(0..3) / run_wo_resid(nb-1) / gate(4..7) / QK(nb+1)
+TAIL_STREAMING = 0
+TAIL_PIPE4 = False
+TAIL_RSUM_MODE = 0  # 0=bit-exact L1-acc sumpack, 1=FPU RSUM (no L1-acc sumpack)
+ZT_NCRISC_TILES = 0  # number of q-tiles of z^T (out of Sq_chunk_t) offloaded from BRISC/NOC_1 to NCRISC/NOC_0
+ZIN_PREFETCH = False  # issue z_in and g(nb+1) async reads before AG so noc_async_read_barrier overlaps AG
 # Largest S the lever serves. On Blackhole at 1024 the unfused SDPA with `triatt_pack_grid` + `triatt_stream` saves more
 # of the fold than this kernel does (state/opendde-v2/WC/ZPASS.md), so BH stops at 512. On Wormhole at S=768
 # L1 headroom shrinks k_buf/R and regresses +11-15 s/fold (pvd-wh-opendde ab-n768-st3/ab-f768-st3), so WH stops at 512 too.
@@ -205,8 +214,16 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
     num_cores = gx * gy
     core_grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(gx - 1, gy - 1))})
 
+    want_streaming = (
+        TAIL_STREAMING > 0
+        and not is_wormhole()
+        and QK_SEED_SRCB > 0
+        and mask.dtype == q.dtype
+        and not (TAIL_ABL & 4)
+        and (q_chunk // TILE) >= 2
+    )
     p = SG.plan(q, k, v, mask, q, q_chunk, k_chunk, grid, ckc, scale,
-                split=(batch_pf, H, q_pf), kv_buffer_factor=1, rows=rows)
+                split=(batch_pf, H, q_pf), kv_buffer_factor=1, rows=rows, streaming=want_streaming)
     assert p["k_num_chunks"] == 1 and p["DHt"] == 1 and p["vDHt"] == 1
     assert p["bcast_batch"] and not p["bcast_heads"]
 
@@ -216,6 +233,10 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
     Sk_chunk_t = p["Sk_chunk_t"]
     qk_chunk_tiles = Sq_chunk_t * Sk_chunk_t
     g_stride_t = int(g.padded_shape[2]) // TILE
+    use_streaming = want_streaming and (p["qk_sb_h"] == 1) and (Sk_chunk_t % p["qk_sb_w"] == 0)
+    use_zt_split = bool(out_t) and (ZT_NCRISC_TILES > 0) and (not is_wormhole())
+    zt_split_m = max(0, Sq_chunk_t - int(ZT_NCRISC_TILES)) if use_zt_split else Sq_chunk_t
+    unused_cbs = _UNUSED_ONE_K_CBS - ({31} if (use_streaming and TAIL_RSUM_MODE != 0) else set())
 
     # Circular buffers: base SDPA CBs (one_k_trim + unused A/sink CBs omitted, double-buffered cb_out) + sdpa_tail CBs.
     tile_b = SG.tile_bytes(ttnn.bfloat16)
@@ -240,9 +261,10 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
         return [(idx,
                  k_buf * Sk_chunk_t if idx == 1 else
                  v_buf * Sk_chunk_t if idx == 2 else
-                 2 * Sq_chunk_t if idx == 16 else n,
+                 2 * Sq_chunk_t if idx == 16 else
+                 1 if idx == 31 else n,
                  page, df)
-                for idx, n, page, df in spec if idx not in _UNUSED_ONE_K_CBS]
+                for idx, n, page, df in spec if idx not in unused_cbs]
 
     # Pick the largest (k_buf, R) that fits the active board's L1 budget (BH 1,461,760 B; WH 1,395,424 B),
     # capped by live free L1 when any operand is already resident in L1.
@@ -279,6 +301,11 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
         ttnn.SemaphoreDescriptor(id=4, core_ranges=core_grid, initial_value=0),        # tail pair_done_sem
         ttnn.SemaphoreDescriptor(id=5, core_ranges=core_grid, initial_value=0),        # tail ring_done_sem
     ]
+    if use_zt_split:
+        semaphores.extend([
+            ttnn.SemaphoreDescriptor(id=6, core_ranges=core_grid, initial_value=0),    # z^T split go (BRISC->NCRISC)
+            ttnn.SemaphoreDescriptor(id=7, core_ranges=core_grid, initial_value=0),    # z^T split done (NCRISC->BRISC)
+        ])
 
     # Build core assignment map: logical (x, y) -> work tuple.
     b_ranges = _split_mult(B, batch_pf, R if out_t else (1 if ALIGN1_PLAIN else 8))
@@ -315,10 +342,14 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
         0, 1, 2,                             # sender / receiver / valid semaphore ids
         0,                                   # mcast_enabled (KV_CHAIN uses unicast)
     ] + _acc(q) + _acc(k) + _acc(v) + _acc(mask) + SG.NULL_ACCESSOR * 3
+    if use_zt_split:
+        reader_ct += [Bt, R, 6, 7, zt_split_m] + _acc(z_out)
     writer_ct = [
         B, H, St, Bt, Sq_chunk_t, Sk_chunk_t, g_stride_t, 3, 4, 5,
         SG._packed_identity_scalar(), int(out_t), R,
     ] + _acc(wo) + _acc(g) + _acc(z_in) + _acc(z_out)
+    if use_zt_split:
+        writer_ct += [6, 7, zt_split_m]
 
     compute_ct = [
         p["B"], p["NQH"], p["NKH"], p["Skt"], p["DHt"], p["vDHt"], p["Sq_chunk_t"],
@@ -335,7 +366,7 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
         SG._f32_bits(p["scale"]),
         0,                                   # sliding_window_size
         0,                                   # use_attention_sink
-        0,                                   # use_streaming_compute
+        int(use_streaming),                  # use_streaming_compute
         p["valid_Skt"],
         int(all(t.dtype == ttnn.bfloat16 for t in (q, k, v, mask, g, wo, z_in))),
     ]
@@ -361,6 +392,10 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
         reader_defs["KV_CHAIN_EVERY_BATCH"] = "1"
     if CORE_ABL:
         reader_defs["CORE_ABL"] = str(int(CORE_ABL))
+    if use_zt_split:
+        reader_defs["ZT_SPLIT"] = "1"
+        if TAIL_ABL:
+            reader_defs["TAIL_ABL"] = str(TAIL_ABL)
 
     compute_defs = dict(common_defs)
     if not p["fp32_dest_acc"]:
@@ -381,6 +416,11 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
             compute_defs["ABLATE_SUMPACK"] = "1"
     if QK_SEED_SRCB and mask.dtype == q.dtype and not is_wormhole():
         compute_defs["QK_SEED_SRCB"] = str(int(QK_SEED_SRCB))
+    if use_streaming:
+        compute_defs["TRIATT_STREAMING"] = "11" if TAIL_PIPE4 else "12"
+        compute_defs["TAIL_STREAMING"] = str(int(TAIL_STREAMING))
+        compute_defs["TAIL_PIPE4"] = str(int(bool(TAIL_PIPE4)))
+        compute_defs["TAIL_RSUM_MODE"] = str(int(TAIL_RSUM_MODE))
     if SUBEXP_SPLIT:
         compute_defs["SUBEXP_SPLIT"] = str(int(SUBEXP_SPLIT))
         if SUBEXP_XSGATE:
@@ -393,6 +433,10 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
         writer_defs["GEN_ZERO_TILE"] = "1"
     if TAIL_ABL:
         writer_defs["TAIL_ABL"] = str(TAIL_ABL)
+    if use_zt_split:
+        writer_defs["ZT_SPLIT"] = "1"
+    if ZIN_PREFETCH:
+        writer_defs["ZIN_PREFETCH"] = "1"
 
     q_a, k_a, v_a, m_a = q.buffer_address(), k.buffer_address(), v.buffer_address(), mask.buffer_address()
     wo_a, g_a, zin_a, zout_a = wo.buffer_address(), g.buffer_address(), z_in.buffer_address(), z_out.buffer_address()
@@ -403,7 +447,7 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
         core = ttnn.CoreCoord(xy[0], xy[1])
         w = core_work.get(xy)
         if w is None:
-            r_row = [q_a, k_a, v_a, m_a, 0, 0, 0, i, B, B, H, H, 0, 0, 1, 0, 0] + [0] * 14
+            r_row = [q_a, k_a, v_a, m_a, zout_a if use_zt_split else 0, 0, 0, i, B, B, H, H, 0, 0, 1, 0, 0] + [0] * 14
             rr.append((core, r_row))
             w_row = [wo_a, g_a, zin_a, zout_a, B, B, 0, 0, 0, 0, 0, 0, 0, 0, 0]
             wr.append((core, w_row))
@@ -422,7 +466,8 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
         else:
             c_args = [0] * 14
 
-        r_row = [q_a, k_a, v_a, m_a, 0, 0, 0, i, lb, lbe, h, h + 1, q_idx, q_idx + 1, 1, 0, 0] + c_args
+        r_row = [q_a, k_a, v_a, m_a, zout_a if use_zt_split else 0, valid_q if use_zt_split else 0,
+                 0, i, lb, lbe, h, h + 1, q_idx, q_idx + 1, 1, 0, 0] + c_args
         rr.append((core, r_row))
 
         p_coords = group_phys[g_idx]
@@ -438,7 +483,8 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
 
     kernels = [
         ttnn.KernelDescriptor(
-            kernel_source=_READER_SRC, source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+            kernel_source=_READER_TAIL_SRC if use_zt_split else _READER_SRC,
+            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
             core_ranges=core_grid, compile_time_args=reader_ct, defines=sorted(reader_defs.items()),
             runtime_args=rr, config=ttnn.ReaderConfigDescriptor()),
         ttnn.KernelDescriptor(
@@ -455,7 +501,7 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
     pd = ttnn.ProgramDescriptor(kernels=kernels, semaphores=semaphores, cbs=cbs)
     addrs = (q_a, k_a, v_a, m_a, wo_a, g_a, zin_a, zout_a)
     return {"pd": pd, "kernels": kernels, "cbs": cbs, "semaphores": semaphores,
-            "rt": (rr, wr), "addrs": addrs, "plan": p}
+            "rt": (rr, wr), "addrs": addrs, "plan": p, "zt_split": use_zt_split}
 
 
 def sdpa_tail(q, k, v, mask, g, wo, z_in, z_out, scale: float,
@@ -489,7 +535,9 @@ def sdpa_tail(q, k, v, mask, g, wo, z_in, z_out, scale: float,
            int(g.padded_shape[2]), int(mask.padded_shape[2]), int(mask.padded_shape[3]),
            bool(out_t), grid, tuple(str(x) for x in ckc), TAIL_ABL, CORE_ABL, ZT_R_OVERRIDE, K_BUF_OVERRIDE,
            Q_CHUNK_OVERRIDE, bool(GATE_PACK_THREAD_EN), bool(ALIGN1_PLAIN), int(QK_SEED_SRCB),
-           int(SUBEXP_SPLIT), bool(SUBEXP_XSGATE), bool(QK_TILEWISE_MAX), struct.pack("f", float(scale)))
+           int(SUBEXP_SPLIT), bool(SUBEXP_XSGATE), bool(QK_TILEWISE_MAX),
+           int(TAIL_STREAMING), bool(TAIL_PIPE4), int(TAIL_RSUM_MODE),
+           int(ZT_NCRISC_TILES), bool(ZIN_PREFETCH), struct.pack("f", float(scale)))
     if key not in _CACHE:
         _CACHE[key] = _build(q.device(), q, k, v, mask, g, wo, z_in, z_out, scale, rows, out_t, ckc, grid)
     e = _CACHE[key]
@@ -504,8 +552,11 @@ def sdpa_tail(q, k, v, mask, g, wo, z_in, z_out, scale: float,
             MG.remember_bound(e, e["addrs"], e["pd"])
             rr, wr = e["rt"]
             q_a, k_a, v_a, m_a, wo_a, g_a, zin_a, zout_a = addrs
+            zt_split = e.get("zt_split", False)
             for _c, a in rr:
                 a[0], a[1], a[2], a[3] = q_a, k_a, v_a, m_a
+                if zt_split:
+                    a[4] = zout_a
             for _c, a in wr:
                 a[0], a[1], a[2], a[3] = wo_a, g_a, zin_a, zout_a
             e["kernels"][0].runtime_args = rr
