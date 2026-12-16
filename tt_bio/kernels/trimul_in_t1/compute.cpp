@@ -469,7 +469,12 @@ void kernel_main() {
                                  semaphore::t6_sem(semaphore::MATH_PACK), p_stall::STALL_ON_ZERO));
                 PACK(TT_SETC16(DEST_TARGET_REG_CFG_MATH_Offset_ADDR32, ckernel::packer::get_packer_dest_offset()));
                 if constexpr (!(ABL & 512)) {
-                    for (uint32_t i = 0; i < SBW; ++i) sigmoid_poly_tile_pack<SIGPOLY>(i);
+                    if constexpr (SIGPOLY == 3) {
+                        if (first_g && il0 == 0) sigmoid_lut2_init_pack();
+                        sigmoid_lut2_tiles_pack_nostall<SBW>(0);
+                    } else {
+                        for (uint32_t i = 0; i < SBW; ++i) sigmoid_poly_tile_pack<SIGPOLY>(i);
+                    }
                 }
 #endif
                 PACK(TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU));

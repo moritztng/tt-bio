@@ -140,11 +140,6 @@ struct Gather {
                         noc_async_write_one_packet_with_state<false>(s + FB, d + FB);
                     }
                 }
-#if defined(T1_APACE) && T1_APACE > 0
-                if constexpr (!(SKIP & 64)) {
-                    if (((c + 1) % T1_APACE) == 0 && (c + 1) < 32) noc_async_writes_flushed();
-                }
-#endif
             }
             noc_async_writes_flushed();
             cb_pop_front(src_cb, IL);
@@ -257,9 +252,6 @@ struct Gather {
                     noc_async_write(st + off0, dst, wlen);
                     if constexpr (IL < 16) noc_async_write(st + off0 + FB, dst + FB, wlen);
                 }
-#if defined(T1_WPACE) && T1_WPACE > 0
-                if (((j + 1) % T1_WPACE) == 0 && (j + 1) < NB) noc_async_writes_flushed();
-#endif
             }
             dirty[grp] = true;
         }
