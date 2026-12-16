@@ -1,0 +1,10 @@
+{"ev": "start", "arch": "Arch.BLACKHOLE", "n": 512, "cz": 128, "z_mb": 67.108864, "free_l1_before_z": 1461760, "grid": "(x=12,y=10)"}
+{"ev": "l1_after_z", "free_l1": 900608}
+{"ev": "check", "kind": "copy", "l1_equal_dram": true}
+{"ev": "l1_after_z", "free_l1": 900608}
+{"ev": "check", "kind": "ln", "l1_equal_dram": true}
+{"ev": "l1_after_z", "free_l1": 900608}
+{"ev": "check", "kind": "add", "l1_equal_dram": true}
+{"ev": "l1_after_z", "free_l1": 900608}
+{"ev": "refused", "kind": "tail", "place": "l1", "err": "RuntimeError: tail declined: z not a DRAM bf16 tile tensor"}
+{"ev": "timing", "kinds": {"copy": {"dram_ms": 0.3267, "l1_ms": 0.128, "l1_minus_dram_ms": -0.1987, "dram_min": 0.3262, "l1_min": 0.1275}, "ln": {"dram_ms": 0.4955, "l1_ms": 0.265, "l1_minus_dram_ms": -0.2306, "dram_min": 0.4946, "l1_min": 0.2647}, "add": {"dram_ms": 0.4529, "l1_ms": 0.2662, "l1_minus_dram_ms": -0.1867, "dram_min": 0.4525, "l1_min": 0.2168}}, "aiclk": {"0": {"min": 1343, "max": 1350, "median": 1350, "n": 27}}, "aiclk_sync": {"min": 1337, "median": 1350, "max": 1350, "n": 66}, "calls": 64, "reps": 10}

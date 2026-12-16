@@ -1,0 +1,11 @@
+{"ev": "start", "arch": "Arch.BLACKHOLE", "n": 512, "cz": 128, "z_mb": 67.108864, "free_l1_before_z": 1461760, "grid": "(x=12,y=10)"}
+{"ev": "l1_after_z", "free_l1": 900608}
+{"ev": "check", "kind": "copy", "l1_equal_dram": true}
+{"ev": "refused", "kind": "ln", "place": "dram", "err": "RuntimeError: TT_FATAL @ /project/ttnn/cpp/ttnn/operations/normalization/layernorm/device/layernorm_device_operation.cpp:96: (gamma.value().padded_shape()[-1] == tile_width && gamma.value().physical_volume() / tile_width == a.padded_shape()[-1] / tile_width)\ninfo:\nGamma's last padded dim needs to equal tile width and gamma's volume needs to align with last padded dim of input. Error with gamma.value().padded_shape(): Shape([1, 128]), tile_width: 32, gamma.value().physical_volume(): 128, a.padded"}
+{"ev": "l1_after_z", "free_l1": 900608}
+{"ev": "refused", "kind": "ln", "place": "l1", "err": "RuntimeError: TT_FATAL @ /project/ttnn/cpp/ttnn/operations/normalization/layernorm/device/layernorm_device_operation.cpp:96: (gamma.value().padded_shape()[-1] == tile_width && gamma.value().physical_volume() / tile_width == a.padded_shape()[-1] / tile_width)\ninfo:\nGamma's last padded dim needs to equal tile width and gamma's volume needs to align with last padded dim of input. Error with gamma.value().padded_shape(): Shape([1, 128]), tile_width: 32, gamma.value().physical_volume(): 128, a.padded"}
+{"ev": "l1_after_z", "free_l1": 900608}
+{"ev": "check", "kind": "add", "l1_equal_dram": true}
+{"ev": "l1_after_z", "free_l1": 900608}
+{"ev": "check", "kind": "tail", "l1_equal_dram": false}
+{"ev": "timing", "kinds": {"copy": {"dram_ms": 0.3318, "l1_ms": 0.109, "l1_minus_dram_ms": -0.2227, "dram_min": 0.3312, "l1_min": 0.1084}, "add": {"dram_ms": 0.4591, "l1_ms": 0.2236, "l1_minus_dram_ms": -0.2355, "dram_min": 0.4584, "l1_min": 0.2232}, "tail": {"dram_ms": 1.4187, "l1_ms": 0.0281, "l1_minus_dram_ms": -1.3906, "dram_min": 1.416, "l1_min": 0.0272}}, "aiclk": {}, "calls": 16, "reps": 8}
