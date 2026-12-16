@@ -133,16 +133,10 @@ void kernel_main() {
         uint32_t wp = a12;
         for (uint32_t p = 0; p < KT * W12; ++p, wp += t12) {
             noc_async_read_page(p, s12, wp);
-#ifdef WS_W_PACE
-            if (((p + 1) & (WS_W_PACE - 1)) == 0) noc_async_read_barrier();
-#endif
         }
         wp = a3;
         for (uint32_t p = 0; p < NH * CT; ++p, wp += t3) {
             noc_async_read_page(p, s3, wp);
-#ifdef WS_W_PACE
-            if (((p + 1) & (WS_W_PACE - 1)) == 0) noc_async_read_barrier();
-#endif
         }
 #ifdef WS_MCAST
         noc_async_read_barrier();
@@ -232,10 +226,8 @@ void kernel_main() {
         const uint32_t r = rows[i];
 #else
     const uint32_t stagger =
-#ifdef WS_STG_MOD
+#ifdef WS_STAGGER
         (count > 1) ? ((first / count) % count) : 0u;
-#elif defined(WS_STAGGER)
-        (count > 1) ? ((first / count) & 1u) : 0u;
 #else
         0u;
 #endif

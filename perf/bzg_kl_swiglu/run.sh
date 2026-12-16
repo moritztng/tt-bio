@@ -41,9 +41,7 @@ esac
 
 # Campaign foreign-user guard check BEFORE every launch
 g=$("$ssh33" "bash /home/ttuser/bzg/census/guard.sh") || {
-    echo "FOREIGN USER ON .33: $g" >&2
-    bash "$d/tg.sh" send "Foreign user detected on Galaxy .33 by bzg-kl-swiglu: $g. Stopped launch."
-    bash "$d/tg.sh" ask "Foreign user on .33 ($g). Recommend holding idle until clear. Resume when?" --asker "$row"
+    echo "GUARD TRIPPED ON .33: $g" >&2
     exit 91
 }
 
