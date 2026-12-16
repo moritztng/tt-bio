@@ -57,9 +57,9 @@ def main():
     if "abl" in d:
         print(f"abl: {d['abl']['clock_line']} loadavg {d['abl']['loadavg']}")
         for k, c in d["abl"]["cells"].items():
-            parts = " ".join(f"{t}={c[t].get('ms', c[t].get('error'))}" for t in ("real", "no_dram", "no_compute",
+            parts = " ".join(f"{t}={c[t].get('ms', c[t].get('error'))}" for t in ("real", "no_dram", "no_compute", "no_both",
                                                                                   "real_again") if t in c)
-            print(f"  {k}: {parts} | dram share {c.get('dram_share')} compute share {c.get('compute_share')}")
+            print(f"  {k}: {parts} | dram share {c.get('dram_share')} compute share {c.get('compute_share')} floor {c.get('floor_share')}")
 
 
 if __name__ == "__main__":

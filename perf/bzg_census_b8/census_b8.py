@@ -39,7 +39,7 @@ STAGES = [f"{B2}:Boltz2.forward_many", f"{TT}:InputAtomEncoderDevice.__call__", 
 ABL = {
     "T1 in-edge (trimul_in_t1)": ("tt_bio.trimul_tail", ("fused_in_ln", "fused_in_ln_pairs"), "T1_ABL", 16 | 32 | 64,
                                   1 | 2 | 4 | 8, "DRAM: z reads, gather, writes; compute: LN, g_out mm, [a|b] mm, gate"),
-    "TriAtt LN+qkvg (triatt_ln)": ("tt_bio.triatt_ln", ("ln_qkvgb_heads", "ln_proj"), "ABL", 8 | 4, 1 | 2,
+    "TriAtt LN+qkvg (triatt_ln)": ("tt_bio.triatt_ln", ("ln_qkvgb_heads",), "ABL", 8 | 4, 1 | 2,
                                    "DRAM: x reads, writes; compute: layer_norm, projection"),
     "TriAtt SDPA+tail (triatt_sdpa_tail)": ("tt_bio.triatt_sdpa_tail", ("sdpa_tail",), "TAIL_ABL", 4 | 8 | 64, 1 | 32,
                                             "DRAM: g reads, z writes, z^T packets (q/k/v reads have no skip bit); "
@@ -311,7 +311,8 @@ def main() -> int:
                     return fn(*args, **kw)
                 done.add(label)
                 cell = {"entry": f"{modname}.{attr}"}
-                for tag, mask in (("real", 0), ("no_dram", dram), ("no_compute", comp), ("real_again", 0)):
+                for tag, mask in (("real", 0), ("no_dram", dram), ("no_compute", comp), ("no_both", dram | comp),
+                                  ("real_again", 0)):
                     old = getattr(mod, var)
                     setattr(mod, var, mask)
                     try:
@@ -344,8 +345,8 @@ def main() -> int:
         patched = []
         for label, (modname, attrs, var, dram, comp, what) in ABL.items():
             mod = importlib.import_module(modname)
-            cnt = [0]
             for attr in attrs:
+                cnt = [0]                       # per entry: a shared count lands the replay on whichever entry is 3rd
                 if hasattr(mod, attr):
                     fn = getattr(mod, attr)
                     patched.append((mod, attr, fn))
@@ -362,6 +363,9 @@ def main() -> int:
             if r and d and c:
                 cell["dram_share"] = round(1 - d / r, 4)
                 cell["compute_share"] = round(1 - c / r, 4)
+            nb = cell.get("no_both", {}).get("ms")
+            if r and nb:
+                cell["floor_share"] = round(nb / r, 4)   # what is left with both stage sets skipped: handshakes, sync
             cell.update({"what": ABL[label][5]})
         out["abl"] = dict(cells=res, aiclk=clk.summary(), clock_line=clk.line(), loadavg=os.getloadavg()[0])
         flush()
