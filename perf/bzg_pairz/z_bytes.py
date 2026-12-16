@@ -10,6 +10,9 @@ bytes before any fold costs chip hours:
   copy : z -> z' (read + write, the bandwidth bound of the move)
   ln   : LayerNorm(z) -> bf16 DRAM (the read every module's prologue does; the output stays bf16 in both arms)
   add  : z + d -> z' (the residual write, d bf16 in DRAM in both arms)
+  tln  : the starting tri-att block's fused LayerNorm + qkvg projection (triatt_ln.ln_qkvgb_heads), z read once.
+         Its bfp8 arm is also checked against the bf16 kernel run on bfp8 z's own values (dequantised to bf16):
+         the two must agree to fp32-sum order, which separates a wrong bfp8 path from the bfp8 rounding itself.
   start: the shipped starting tri-att tail, gated_out_proj(o, g, w, resid=z), z updated in place
   tail : the shipped ending tri-att tail, gated_out_proj(o, g, w, resid_t=z), the update added into z^T.
          A refusal is a build item, not a failure: it names a kernel that must learn a bfp8 z first.
@@ -41,7 +44,7 @@ from tt_bio.main import ensure_p300_mesh_descriptor
 ensure_p300_mesh_descriptor()
 import torch, ttnn
 import clocksample
-from tt_bio import tenstorrent as T, triatt_qkv as TQ, boltz2
+from tt_bio import tenstorrent as T, triatt_qkv as TQ, triatt_ln as TL, mm_generic as MG, boltz2
 
 
 def emit(rec):
@@ -75,6 +78,9 @@ ckc = T.trunk_compute_kernel_config(ttnn.init_device_compute_kernel_config(
 od, gd, wd, dd = put(o_h), put(g_h), put(w_h), put(d_h)
 lw = put(lw_h.reshape(C // 32, 32), layout=ttnn.ROW_MAJOR_LAYOUT)  # ttnn gamma: [C/32, 32] row-major
 lb = put(lb_h.reshape(C // 32, 32), layout=ttnn.ROW_MAJOR_LAYOUT)
+lwt, lbt = put(lw_h.reshape(1, C)), put(lb_h.reshape(1, C))   # triatt_ln takes [1, K] TILE vectors
+wq_h = (torch.randn(C, 4 * H * 32 + 32) / C ** 0.5).bfloat16()   # [K, 4c + 32] qkvgb, bias channels H
+wq = put(wq_h)
 
 
 def op(kind, z, dt):
@@ -86,6 +92,13 @@ def op(kind, z, dt):
                                compute_kernel_config=ckc)
     if kind == "add":
         return ttnn.add(z, dd, dtype=dt, memory_config=DR)
+    if kind == "tln":
+        r = TL.ln_qkvgb_heads(ttnn.reshape(z, [N, N, C]), lwt, lbt, wq, MG.ckc_args(ckc), H, 32, H,
+                              tuple(T.COMPUTE_GRID_MAIN))
+        if r is None:
+            raise RuntimeError(f"tln declined the {z.dtype} pair: {dict(TL.REJECTS)}")
+        (q, k, v), g, b = r
+        return [q, k, v, g, b]
     if kind in ("start", "tail"):
         kw = {"resid": z} if kind == "start" else {"resid_t": z}
         if TQ.gated_out_proj(od, gd, wd, ckc, **kw) is None:
@@ -96,13 +109,25 @@ def op(kind, z, dt):
 
 def z_bytes(kind, dt):
     """DRAM bytes this touch moves, in units of one z (N*N*C elements), priced at the stored dtype."""
-    reads, writes = {"copy": (1, 1), "ln": (1, 0), "add": (1, 1), "start": (1, 1), "tail": (1, 1)}[kind]
+    reads, writes = {"copy": (1, 1), "ln": (1, 0), "tln": (1, 0), "add": (1, 1), "start": (1, 1), "tail": (1, 1)}[kind]
     e = N * N * C
-    out = e * BYTES[B16] if kind == "ln" else e * BYTES[dt] * writes
+    out = e * BYTES[B16] if kind == "ln" else e * BYTES[dt] * writes   # tln's q/k/v/g/bias are not priced
     return e * BYTES[dt] * reads + out
 
 
-KINDS = ["copy", "ln", "add", "start", "tail"]
+KINDS = ["copy", "ln", "tln", "add", "start", "tail"]
+
+
+def outs(z, r):
+    """The arm's result as one host tensor: z itself when updated in place, else every output flattened."""
+    if r is None:
+        return ttnn.to_torch(z).float()
+    return torch.cat([ttnn.to_torch(t).float().flatten() for t in (r if isinstance(r, list) else [r])])
+
+
+def free(r):
+    for t in (r if isinstance(r, list) else [r]) if r is not None else []:
+        ttnn.deallocate(t)
 
 
 def f64_ref(kind):
@@ -128,10 +153,9 @@ for kind in KINDS:
             z = put(z_h, dt)
             r = op(kind, z, dt)
             ttnn.synchronize_device(dev)
-            got[aname] = ttnn.to_torch(z if r is None else r).float()
-            for t in (z, r):
-                if t is not None:
-                    ttnn.deallocate(t)
+            got[aname] = outs(z, r)
+            free(r)
+            ttnn.deallocate(z)
         except Exception as e:  # noqa: BLE001
             emit({"ev": "refused", "kind": kind, "arm": aname, "err": f"{type(e).__name__}: {e}"[:500]})
     if len(got) == len(ARMS):
@@ -139,6 +163,16 @@ for kind in KINDS:
         ref = got["bf16"]
         rec = {"ev": "check", "kind": kind, "rel_rms": {
             a: round(float((v - ref).pow(2).mean().sqrt() / ref.pow(2).mean().sqrt()), 5) for a, v in got.items()}}
+        if kind == "tln":   # the bf16 kernel on bfp8 z's own values: what the bfp8 arm must reproduce
+            z8 = put(ttnn.to_torch(ttnn.from_torch(z_h, dtype=B8, layout=ttnn.TILE_LAYOUT)).bfloat16())
+            r = op(kind, z8, B16)
+            same = outs(z8, r)
+            free(r)
+            ttnn.deallocate(z8)
+            d = got["bfp8"] - same
+            rec["bfp8_vs_bf16_kernel_on_bfp8_values"] = {
+                "rel_rms": round(float(d.pow(2).mean().sqrt() / same.pow(2).mean().sqrt()), 7),
+                "max_abs": float(d.abs().max()), "equal": bool(torch.equal(got["bfp8"], same))}
         if kind in ("start", "tail"):
             r64 = f64_ref(kind)
             rec["rel_rms_f64"] = {a: rel(v.reshape(r64.shape), r64) for a, v in got.items()}
@@ -160,9 +194,7 @@ with clocksample.during(period=0.1) as cs:
             ttnn.synchronize_device(dev)
             t0 = time.perf_counter()
             for _ in range(A.calls):
-                x = op(kind, z, dt)
-                if x is not None:
-                    ttnn.deallocate(x)
+                free(op(kind, z, dt))
             mid = clocksample._sysfs_reading()  # synchronous sample while the queue still runs: the sampler
             ttnn.synchronize_device(dev)        # thread is GIL-starved on a sub-second loop
             dt_s = time.perf_counter() - t0
