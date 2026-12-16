@@ -1878,6 +1878,7 @@ T1_NOG = 0                        # bench-only: no launch computes or writes g_o
 T1_LN_BLK = 1                     # channel tiles per dest acquire in T1's LayerNorm (ln_prologue.hpp LN_BLK), bit-identical
 T1_PSIG = 0                       # bench knob for lever trimul_t1_psig (kernels/trimul_in_t1 T1_PSIG)
 T1_PSIG_FIRST = False             # A/B knob: run g + packer sigmoid before p matmul so IL == SBW overlaps
+T1_PSIG_NOSTALL = False           # A/B knob: TRISC_PACK sigmoid omits STALLWAIT(STALL_SFPU, MATH) for true FPU/SFPU overlap
 T1_B8 = 0                         # bench knob: a and b as bfp8 (lever trimul_t1b8 in a model)
 T1_C256 = 0                       # bench knob: the c_z 256 / 384 plans without their levers
 # Output tiles T1's writer gathers per read barrier (a divisor of 32) by plan key, where L1 holds the staging
@@ -2276,6 +2277,8 @@ def _build_t1(x, ln_w, ln_b, wpT, wgT, wgo, outs, grid, ckc, mask, eps, il, nb, 
         abl.append(("T1_PSIG", "1"))
         if T1_PSIG_FIRST:
             abl.append(("T1_PSIG_FIRST", "1"))
+        if T1_PSIG_NOSTALL:
+            abl.append(("T1_PSIG_NOSTALL", "1"))
     xout, pre = [("T1XOUT", "1")] if ln1 == 1 else [], [("T1PRE", "1")] if ln1 == 2 else []
     if pair:
         abl.append(("T1PAIR", "1"))
@@ -2395,7 +2398,7 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
     outs = (whole or a_b()) + [gout]
     key = ("t1", T1_L1_OUTPUT, str(x.padded_shape), str(x.dtype), str(wpT.padded_shape), str(wgo.padded_shape), tuple(grid),
            tuple(str(c) for c in ckc), mask is not None, float(eps), _sigpoly(), RNE, nb,
-           T1_RB, T1_SBW, T1_ABL, _t1_psig(), bool(T1_PSIG_FIRST), b8, il, w8, split, mcast, g8, gm, fg, T1_FGD if fg else 0, T1_ZPRE, T1_ZIL,
+           T1_RB, T1_SBW, T1_ABL, _t1_psig(), bool(T1_PSIG_FIRST), bool(T1_PSIG_NOSTALL), b8, il, w8, split, mcast, g8, gm, fg, T1_FGD if fg else 0, T1_ZPRE, T1_ZIL,
            T1_LN_BLK, T1_WFL, pair, stats is not None, T1_STATS_RND)
     lay = t1_layout(pkey, w8, not pair and (T1_LNPASS or _lever("trimul_t1_lnpass")), il, mask is not None, nb,
                     None if pair else t1_regroup(pkey, w8, il, mask is not None, nb))

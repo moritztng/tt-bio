@@ -264,12 +264,21 @@ void kernel_main() {
                         // T1_PSIG: the gate sigmoid runs on the packer thread's SFPU, on the dest half it holds, so
                         // the FPU's next matmul block overlaps it (pair_swiglu_ws's WS_PACK_SILU pattern). The math
                         // thread issues no SFPU work until the gate multiply, whose unpack waits on this CB.
+#ifdef T1_PSIG_NOSTALL
+                        PACK(TTI_SEMWAIT(p_stall::STALL_TDMA | p_stall::STALL_CFG | p_stall::STALL_SFPU,
+                                         semaphore::t6_sem(semaphore::MATH_PACK), p_stall::STALL_ON_ZERO));
+                        PACK(TT_SETC16(DEST_TARGET_REG_CFG_MATH_Offset_ADDR32, ckernel::packer::get_packer_dest_offset()));
+                        if constexpr (!(ABL & 512)) {
+                            for (uint32_t i = 0; i < SBW; ++i) sigmoid_poly_tile_pack_nostall<SIGPOLY>(i);
+                        }
+#else
                         PACK(TTI_SEMWAIT(p_stall::STALL_TDMA | p_stall::STALL_CFG,
                                          semaphore::t6_sem(semaphore::MATH_PACK), p_stall::STALL_ON_ZERO));
                         PACK(TT_SETC16(DEST_TARGET_REG_CFG_MATH_Offset_ADDR32, ckernel::packer::get_packer_dest_offset()));
                         if constexpr (!(ABL & 512)) {
                             for (uint32_t i = 0; i < SBW; ++i) sigmoid_poly_tile_pack<SIGPOLY>(i);
                         }
+#endif
                         PACK(TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU));
                     } else {
                         tile_regs_wait();

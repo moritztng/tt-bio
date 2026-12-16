@@ -818,24 +818,24 @@ def run_t19_t1(dev, torch, ttnn, T, boltz2, args):
         TT.T1_LN_BLK = 1
         TT.T1_FG = False
         TT.T1_GRID_TRIM = True
-        # (name, grid, il, nb, sp, ps, psigf, l1o, gm)
+        # (name, grid, il, nb, sp, ps, psigf, ns, l1o, gm)
         arms = [
-            ("main_12x9_16_sp", (12, 10), 0, 0, 1, 0, False, "", False),
-            ("a_12x10_4_ps", (12, 10), 4, 32, 1, 1, False, "a", False),
-            ("a_12x10_4_ps_gm", (12, 10), 4, 32, 1, 1, False, "a", True),
-            ("a_12x10_4_psigf_gm", (12, 10), 4, 32, 1, 1, True, "a", True),
-            ("a_12x10_4_n16_psigf_gm", (12, 10), 4, 16, 1, 1, True, "a", True),
-            ("a_12x10_8_psigf_gm", (12, 10), 8, 32, 1, 1, True, "a", True),
+            ("main_12x9_16_sp", (12, 10), 0, 0, 1, 0, False, False, "", False),
+            ("a_12x10_4_ps", (12, 10), 4, 32, 1, 1, False, False, "a", False),
+            ("a_12x10_4_psigf", (12, 10), 4, 32, 1, 1, True, False, "a", False),
+            ("a_12x10_4_psigf_ns", (12, 10), 4, 32, 1, 1, True, True, "a", False),
+            ("a_12x10_8_psigf_ns", (12, 10), 8, 32, 1, 1, True, True, "a", False),
         ]
         ctrl = None
         live = []
         for spec in arms:
-            name, gr, il, nb, sp, ps, psigf, l1o, gm = spec
+            name, gr, il, nb, sp, ps, psigf, ns, l1o, gm = spec
             TT.T1_ROWS = il
             TT.T1_NB = nb
             TT.T1_SPLIT = sp
             TT.T1_PSIG = ps
             TT.T1_PSIG_FIRST = psigf
+            TT.T1_PSIG_NOSTALL = ns
             TT.T1_L1_OUTPUT = l1o
             TT.T1_GMASK = gm
             res = TT.fused_in_ln(base, mod.in_norm_weight, mod.in_norm_bias, wpT, wgT, wgo, ckc, gr, mask=m, mask01=True)
@@ -855,12 +855,13 @@ def run_t19_t1(dev, torch, ttnn, T, boltz2, args):
             live.append(spec)
         samples = {s[0]: [] for s in live}
         for rep in range(args.reps + 1):
-            for name, gr, il, nb, sp, ps, psigf, l1o, gm in (live if rep % 2 == 0 else live[::-1]):
+            for name, gr, il, nb, sp, ps, psigf, ns, l1o, gm in (live if rep % 2 == 0 else live[::-1]):
                 TT.T1_ROWS = il
                 TT.T1_NB = nb
                 TT.T1_SPLIT = sp
                 TT.T1_PSIG = ps
                 TT.T1_PSIG_FIRST = psigf
+                TT.T1_PSIG_NOSTALL = ns
                 TT.T1_L1_OUTPUT = l1o
                 TT.T1_GMASK = gm
                 ttnn.synchronize_device(dev)
@@ -1009,14 +1010,13 @@ def run_sdpa_opt(dev, torch, ttnn, T, boltz2, args):
         ("seed1", False, 1, 0, False, "", 0),
         ("seed2", False, 2, 0, False, "", 0),
         ("seed3", False, 3, 0, False, "", 0),
-        ("xs2", False, 0, 2, False, "", 0),
-        ("xs3", False, 0, 3, False, "", 0),
         ("xs4", False, 0, 4, False, "", 0),
         ("twmax", False, 0, 0, True, "", 0),
-        ("a1_s3_xs2", True, 3, 2, False, "", 0),
-        ("a1_s3_xs2_kv", True, 3, 2, False, "kv", 0),
-        ("a1_s3_xs2_kvb", True, 3, 2, False, "kvb", 0),
-        ("a1_s3_xs2_qkvb_kb1", True, 3, 2, False, "qkvb", 1),
+        ("a1_s3", True, 3, 0, False, "", 0),
+        ("a1_s3_xs4", True, 3, 4, False, "", 0),
+        ("a1_s3_xs4_tw", True, 3, 4, True, "", 0),
+        ("a1_s3_xs4_kv", True, 3, 4, False, "kv", 0),
+        ("a1_s3_xs4_kvb", True, 3, 4, False, "kvb", 0),
     ]
 
     def set_arm(align1, seed, xs, twmax, l1, kb):
@@ -1121,19 +1121,21 @@ def run_ws_opt(dev, torch, ttnn, T, boltz2, args):
             dev.arch(), math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, packer_l1_acc=True))
         mod = T.Transition(w, cfg)
 
-        # (name, l1, ps, ln_resid, wfl)
+        # (name, l1, ps, ns, ln_resid, wfl)
         arms = [
-            ("dram", False, False, False, False),
-            ("l1_psilu", True, True, False, True),
-            ("ws_ln_res", False, False, True, True),
-            ("ws_ln_res_ps", False, True, True, True),
+            ("dram", False, False, False, False, False),
+            ("l1_psilu", True, True, False, False, True),
+            ("l1_psilu_ns", True, True, True, False, True),
+            ("dram_psilu_ns", False, True, True, False, True),
+            ("ws_ln_res_ps_ns", False, True, True, True, True),
         ]
         ctrl = None
         live = []
         for spec in arms:
-            name, l1, ps, lnr, wfl = spec
+            name, l1, ps, ns, lnr, wfl = spec
             T.WS_LN_L1 = l1
             T.WS_PSILU = ps
+            pair_swiglu_ws.PSILU_NOSTALL = ns
             pair_swiglu_ws.WFL = wfl
             levs = set(boltz2.BH_LEVERS_NORMAL) | ({"ws_ln_resid"} if lnr else set())
             with T.lever_scope(levs):
@@ -1150,9 +1152,10 @@ def run_ws_opt(dev, torch, ttnn, T, boltz2, args):
                 live.append(spec)
         samples = {s[0]: [] for s in live}
         for rep in range(args.reps + 1):
-            for name, l1, ps, lnr, wfl in (live if rep % 2 == 0 else live[::-1]):
+            for name, l1, ps, ns, lnr, wfl in (live if rep % 2 == 0 else live[::-1]):
                 T.WS_LN_L1 = l1
                 T.WS_PSILU = ps
+                pair_swiglu_ws.PSILU_NOSTALL = ns
                 pair_swiglu_ws.WFL = wfl
                 levs = set(boltz2.BH_LEVERS_NORMAL) | ({"ws_ln_resid"} if lnr else set())
                 with T.lever_scope(levs):
@@ -1178,8 +1181,9 @@ def run_ws_opt(dev, torch, ttnn, T, boltz2, args):
                  proj_s_288=round(d * 288 / 1000, 4), mhz=statistics.median(r[1] for r in rows),
                  max_load=round(max(r[2] for r in rows), 2))
 
-        # Ablate stages of pair_swiglu_ws on L1 x_norm with WS_PACK_SILU + WFL
+        # Ablate stages of pair_swiglu_ws on L1 x_norm with WS_PACK_SILU + NOSTALL + WFL
         pair_swiglu_ws.WFL = True
+        pair_swiglu_ws.PSILU_NOSTALL = True
         xn = ttnn.layer_norm(base, weight=mod.norm_weight, bias=mod.norm_bias, epsilon=1e-5,
                              compute_kernel_config=cfg, memory_config=ttnn.L1_MEMORY_CONFIG)
         for label, defs in (
