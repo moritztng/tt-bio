@@ -1,0 +1,782 @@
+{
+ "fast": true,
+ "trace": null,
+ "card": "0",
+ "recycling_steps": 3,
+ "sampling_steps": 200,
+ "started": "2026-12-16T00:32:35Z",
+ "folds": [
+  {
+   "arm": "cold",
+   "wall_s": 11.048,
+   "fold_s": 11.045,
+   "main_thread_cpu_s": 6.793,
+   "process_cpu_s": 19.204,
+   "plddt": 0.877145,
+   "aiclk": {
+    "median": 1337,
+    "min": 1312,
+    "max": 1350,
+    "n": 17
+   },
+   "loadavg": [
+    "3.85",
+    "4.40",
+    "5.36"
+   ],
+   "cif_sha256": {
+    "cdk2x2_512.cif": "721a28bfdf8954cd"
+   }
+  },
+  {
+   "arm": "plain0",
+   "wall_s": 8.647,
+   "fold_s": 8.647,
+   "main_thread_cpu_s": 5.864,
+   "process_cpu_s": 10.702,
+   "plddt": 0.877145,
+   "aiclk": {
+    "median": 1331,
+    "min": 1306,
+    "max": 1350,
+    "n": 11
+   },
+   "loadavg": [
+    "3.78",
+    "4.37",
+    "5.35"
+   ],
+   "cif_sha256": {
+    "cdk2x2_512.cif": "721a28bfdf8954cd"
+   }
+  },
+  {
+   "arm": "plain1",
+   "wall_s": 8.638,
+   "fold_s": 8.638,
+   "main_thread_cpu_s": 5.846,
+   "process_cpu_s": 10.895,
+   "plddt": 0.877145,
+   "aiclk": {
+    "median": 1337,
+    "min": 1318,
+    "max": 1350,
+    "n": 11
+   },
+   "loadavg": [
+    "3.73",
+    "4.34",
+    "5.33"
+   ],
+   "cif_sha256": {
+    "cdk2x2_512.cif": "721a28bfdf8954cd"
+   }
+  },
+  {
+   "arm": "plain2",
+   "wall_s": 8.498,
+   "fold_s": 8.496,
+   "main_thread_cpu_s": 5.729,
+   "process_cpu_s": 10.508,
+   "plddt": 0.877145,
+   "aiclk": {
+    "median": 1343,
+    "min": 1318,
+    "max": 1350,
+    "n": 11
+   },
+   "loadavg": [
+    "3.69",
+    "4.32",
+    "5.31"
+   ],
+   "cif_sha256": {
+    "cdk2x2_512.cif": "721a28bfdf8954cd"
+   }
+  },
+  {
+   "arm": "phases0",
+   "wall_s": 9.087,
+   "fold_s": 9.087,
+   "main_thread_cpu_s": 2.104,
+   "process_cpu_s": 11.075,
+   "plddt": 0.877145,
+   "aiclk": {
+    "median": 1350,
+    "min": 1331,
+    "max": 1350,
+    "n": 11
+   },
+   "loadavg": [
+    "3.81",
+    "4.32",
+    "5.30"
+   ],
+   "cif_sha256": {
+    "cdk2x2_512.cif": "721a28bfdf8954cd"
+   },
+   "phases": {
+    "state.prepare": {
+     "s": 0.1495,
+     "cpu_s": 0.149,
+     "n": 1,
+     "calls": 0,
+     "top_s": 0.1495
+    },
+    "tt_bio.main:to_batch": {
+     "s": 0.0002,
+     "cpu_s": 0.0002,
+     "n": 1,
+     "calls": 0,
+     "top_s": 0.0002
+    },
+    "tt_bio.tenstorrent:AtomPairDevice.__call__": {
+     "s": 0.0376,
+     "cpu_s": 0.031,
+     "n": 2,
+     "calls": 0,
+     "top_s": 0.0
+    },
+    "tt_bio.tenstorrent:AttentionPairBias.__call__": {
+     "s": 0.2718,
+     "cpu_s": 0.1186,
+     "n": 267,
+     "calls": 0,
+     "top_s": 0.0
+    },
+    "tt_bio.tenstorrent:InputAtomEncoderDevice.__call__": {
+     "s": 0.0553,
+     "cpu_s": 0.0508,
+     "n": 1,
+     "calls": 0,
+     "top_s": 0.0
+    },
+    "tt_bio.boltz2:InputEmbedder.forward": {
+     "s": 0.0561,
+     "cpu_s": 0.0516,
+     "n": 1,
+     "calls": 0,
+     "top_s": 0.0
+    },
+    "tt_bio.tenstorrent:PairAssemblyDevice.__call__": {
+     "s": 0.1014,
+     "cpu_s": 0.0801,
+     "n": 2,
+     "calls": 0,
+     "top_s": 0.0
+    },
+    "tt_bio.tenstorrent:TrunkRecycle.__call__": {
+     "s": 0.0097,
+     "cpu_s": 0.0026,
+     "n": 4,
+     "calls": 0,
+     "top_s": 0.0
+    },
+    "tt_bio.tenstorrent:PairWeightedAveraging.__call__": {
+     "s": 0.0344,
+     "cpu_s": 0.0202,
+     "n": 16,
+     "calls": 0,
+     "top_s": 0.0
+    },
+    "tt_bio.tenstorrent:Transition.__call__": {
+     "s": 2.3632,
+     "cpu_s": 0.5102,
+     "n": 840,
+     "calls": 0,
+     "top_s": 0.0
+    },
+    "tt_bio.tenstorrent:OuterProductMean.__call__": {
+     "s": 0.1364,
+     "cpu_s": 0.0088,
+     "n": 16,
+     "calls": 0,
+     "top_s": 0.0
+    },
+    "tt_bio.tenstorrent:TriangleMultiplication.__call__": {
+     "s": 1.9853,
+     "cpu_s": 0.3888,
+     "n": 560,
+     "calls": 0,
+     "top_s": 0.0
+    },
+    "tt_bio.tenstorrent:TriangleAttention.__call__": {
+     "s": 1.8662,
+     "cpu_s": 0.2262,
+     "n": 560,
+     "calls": 0,
+     "top_s": 0.0
+    },
+    "tt_bio.tenstorrent:PairformerLayer.__call__": {
+     "s": 5.4283,
+     "cpu_s": 1.0624,
+     "n": 280,
+     "calls": 0,
+     "top_s": 0.0
+    },
+    "tt_bio.tenstorrent:MSALayer.__call__": {
+     "s": 0.4827,
+     "cpu_s": 0.1019,
+     "n": 16,
+     "calls": 0,
+     "top_s": 0.0
+    },
+    "tt_bio.tenstorrent:MSA.__call__": {
+     "s": 0.4865,
+     "cpu_s": 0.1046,
+     "n": 4,
+     "calls": 0,
+     "top_s": 0.0
+    },
+    "tt_bio.tenstorrent:Pairformer.__call__": {
+     "s": 5.1343,
+     "cpu_s": 0.9983,
+     "n": 5,
+     "calls": 0,
+     "top_s": 0.0
+    },
+    "tt_bio.tenstorrent:TrunkModule.forward": {
+     "s": 5.6046,
+     "cpu_s": 1.1839,
+     "n": 1,
+     "calls": 0,
+     "top_s": 0.0
+    },
+    "tt_bio.boltz2:DistogramModule.forward": {
+     "s": 0.0389,
+     "cpu_s": 0.0388,
+     "n": 1,
+     "calls": 0,
+     "top_s": 0.0
+    },
+    "tt_bio.tenstorrent:PairConditioningDevice.__call__": {
+     "s": 0.0265,
+     "cpu_s": 0.0076,
+     "n": 1,
+     "calls": 0,
+     "top_s": 0.0
+    },
+    "diff/tt_bio.tenstorrent:AttentionPairBias.__call__": {
+     "s": 0.0344,
+     "cpu_s": 0.0231,
+     "n": 60,
+     "calls": 0,
+     "top_s": 0.0
+    },
+    "diff/tt_bio.tenstorrent:Transition.__call__": {
+     "s": 0.0023,
+     "cpu_s": 0.0021,
+     "n": 4,
+     "calls": 0,
+     "top_s": 0.0
+    },
+    "tt_bio.boltz2:AtomDiffusion.sample": {
+     "s": 2.7808,
+     "cpu_s": 0.4032,
+     "n": 1,
+     "calls": 0,
+     "top_s": 0.0
+    },
+    "tt_bio.tenstorrent:PairformerModule.forward": {
+     "s": 0.1664,
+     "cpu_s": 0.0389,
+     "n": 1,
+     "calls": 0,
+     "top_s": 0.0
+    },
+    "tt_bio.tenstorrent:ConfidenceHeadsDevice.__call__": {
+     "s": 0.0152,
+     "cpu_s": 0.007,
+     "n": 1,
+     "calls": 0,
+     "top_s": 0.0
+    },
+    "tt_bio.boltz2:ConfidenceModule.forward": {
+     "s": 0.2903,
+     "cpu_s": 0.1403,
+     "n": 1,
+     "calls": 0,
+     "top_s": 0.0
+    },
+    "tt_bio.boltz2:Boltz2.predict_step": {
+     "s": 8.8583,
+     "cpu_s": 1.8808,
+     "n": 1,
+     "calls": 0,
+     "top_s": 8.8583
+    },
+    "tt_bio.main:write_result": {
+     "s": 0.0722,
+     "cpu_s": 0.0665,
+     "n": 1,
+     "calls": 0,
+     "top_s": 0.0722
+    }
+   }
+  },
+  {
+   "arm": "phases1",
+   "wall_s": 9.194,
+   "fold_s": 9.193,
+   "main_thread_cpu_s": 2.245,
+   "process_cpu_s": 11.18,
+   "plddt": 0.877145,
+   "aiclk": {
+    "median": 1343,
+    "min": 1325,
+    "max": 1350,
+    "n": 11
+   },
+   "loadavg": [
+    "3.76",
+    "4.29",
+    "5.28"
+   ],
+   "cif_sha256": {
+    "cdk2x2_512.cif": "721a28bfdf8954cd"
+   },
+   "phases": {
+    "state.prepare": {
+     "s": 0.1405,
+     "cpu_s": 0.1401,
+     "n": 1,
+     "calls": 0,
+     "top_s": 0.1405
+    },
+    "tt_bio.main:to_batch": {
+     "s": 0.0002,
+     "cpu_s": 0.0002,
+     "n": 1,
+     "calls": 0,
+     "top_s": 0.0002
+    },
+    "tt_bio.tenstorrent:AtomPairDevice.__call__": {
+     "s": 0.04,
+     "cpu_s": 0.0332,
+     "n": 2,
+     "calls": 0,
+     "top_s": 0.0
+    },
+    "tt_bio.tenstorrent:AttentionPairBias.__call__": {
+     "s": 0.2835,
+     "cpu_s": 0.1384,
+     "n": 267,
+     "calls": 0,
+     "top_s": 0.0
+    },
+    "tt_bio.tenstorrent:InputAtomEncoderDevice.__call__": {
+     "s": 0.0609,
+     "cpu_s": 0.057,
+     "n": 1,
+     "calls": 0,
+     "top_s": 0.0
+    },
+    "tt_bio.boltz2:InputEmbedder.forward": {
+     "s": 0.0617,
+     "cpu_s": 0.0579,
+     "n": 1,
+     "calls": 0,
+     "top_s": 0.0
+    },
+    "tt_bio.tenstorrent:PairAssemblyDevice.__call__": {
+     "s": 0.0872,
+     "cpu_s": 0.0666,
+     "n": 2,
+     "calls": 0,
+     "top_s": 0.0
+    },
+    "tt_bio.tenstorrent:TrunkRecycle.__call__": {
+     "s": 0.0101,
+     "cpu_s": 0.0032,
+     "n": 4,
+     "calls": 0,
+     "top_s": 0.0
+    },
+    "tt_bio.tenstorrent:PairWeightedAveraging.__call__": {
+     "s": 0.0384,
+     "cpu_s": 0.0226,
+     "n": 16,
+     "calls": 0,
+     "top_s": 0.0
+    },
+    "tt_bio.tenstorrent:Transition.__call__": {
+     "s": 2.3853,
+     "cpu_s": 0.5621,
+     "n": 840,
+     "calls": 0,
+     "top_s": 0.0
+    },
+    "tt_bio.tenstorrent:OuterProductMean.__call__": {
+     "s": 0.1369,
+     "cpu_s": 0.0097,
+     "n": 16,
+     "calls": 0,
+     "top_s": 0.0
+    },
+    "tt_bio.tenstorrent:TriangleMultiplication.__call__": {
+     "s": 2.0291,
+     "cpu_s": 0.4474,
+     "n": 560,
+     "calls": 0,
+     "top_s": 0.0
+    },
+    "tt_bio.tenstorrent:TriangleAttention.__call__": {
+     "s": 1.8969,
+     "cpu_s": 0.2574,
+     "n": 560,
+     "calls": 0,
+     "top_s": 0.0
+    },
+    "tt_bio.tenstorrent:PairformerLayer.__call__": {
+     "s": 5.5362,
+     "cpu_s": 1.2081,
+     "n": 280,
+     "calls": 0,
+     "top_s": 0.0
+    },
+    "tt_bio.tenstorrent:MSALayer.__call__": {
+     "s": 0.4957,
+     "cpu_s": 0.1137,
+     "n": 16,
+     "calls": 0,
+     "top_s": 0.0
+    },
+    "tt_bio.tenstorrent:MSA.__call__": {
+     "s": 0.4998,
+     "cpu_s": 0.1165,
+     "n": 4,
+     "calls": 0,
+     "top_s": 0.0
+    },
+    "tt_bio.tenstorrent:Pairformer.__call__": {
+     "s": 5.2355,
+     "cpu_s": 1.1369,
+     "n": 5,
+     "calls": 0,
+     "top_s": 0.0
+    },
+    "tt_bio.tenstorrent:TrunkModule.forward": {
+     "s": 5.7062,
+     "cpu_s": 1.3216,
+     "n": 1,
+     "calls": 0,
+     "top_s": 0.0
+    },
+    "tt_bio.boltz2:DistogramModule.forward": {
+     "s": 0.0369,
+     "cpu_s": 0.0338,
+     "n": 1,
+     "calls": 0,
+     "top_s": 0.0
+    },
+    "tt_bio.tenstorrent:PairConditioningDevice.__call__": {
+     "s": 0.0261,
+     "cpu_s": 0.0075,
+     "n": 1,
+     "calls": 0,
+     "top_s": 0.0
+    },
+    "diff/tt_bio.tenstorrent:AttentionPairBias.__call__": {
+     "s": 0.035,
+     "cpu_s": 0.0241,
+     "n": 60,
+     "calls": 0,
+     "top_s": 0.0
+    },
+    "diff/tt_bio.tenstorrent:Transition.__call__": {
+     "s": 0.0025,
+     "cpu_s": 0.0022,
+     "n": 4,
+     "calls": 0,
+     "top_s": 0.0
+    },
+    "tt_bio.boltz2:AtomDiffusion.sample": {
+     "s": 2.7978,
+     "cpu_s": 0.4185,
+     "n": 1,
+     "calls": 0,
+     "top_s": 0.0
+    },
+    "tt_bio.tenstorrent:PairformerModule.forward": {
+     "s": 0.1673,
+     "cpu_s": 0.0404,
+     "n": 1,
+     "calls": 0,
+     "top_s": 0.0
+    },
+    "tt_bio.tenstorrent:ConfidenceHeadsDevice.__call__": {
+     "s": 0.0146,
+     "cpu_s": 0.0062,
+     "n": 1,
+     "calls": 0,
+     "top_s": 0.0
+    },
+    "tt_bio.boltz2:ConfidenceModule.forward": {
+     "s": 0.286,
+     "cpu_s": 0.1369,
+     "n": 1,
+     "calls": 0,
+     "top_s": 0.0
+    },
+    "tt_bio.boltz2:Boltz2.predict_step": {
+     "s": 8.9735,
+     "cpu_s": 2.0295,
+     "n": 1,
+     "calls": 0,
+     "top_s": 8.9735
+    },
+    "tt_bio.main:write_result": {
+     "s": 0.0727,
+     "cpu_s": 0.0682,
+     "n": 1,
+     "calls": 0,
+     "top_s": 0.0727
+    }
+   }
+  },
+  {
+   "arm": "count",
+   "wall_s": 9.547,
+   "fold_s": 9.547,
+   "main_thread_cpu_s": 2.572,
+   "process_cpu_s": 11.645,
+   "plddt": 0.877145,
+   "aiclk": {
+    "median": 1343,
+    "min": 1325,
+    "max": 1350,
+    "n": 12
+   },
+   "loadavg": [
+    "3.64",
+    "4.25",
+    "5.26"
+   ],
+   "cif_sha256": {
+    "cdk2x2_512.cif": "721a28bfdf8954cd"
+   },
+   "phases": {
+    "state.prepare": {
+     "s": 0.1419,
+     "cpu_s": 0.1415,
+     "n": 1,
+     "calls": 0,
+     "top_s": 0.1419
+    },
+    "tt_bio.main:to_batch": {
+     "s": 0.0002,
+     "cpu_s": 0.0002,
+     "n": 1,
+     "calls": 0,
+     "top_s": 0.0002
+    },
+    "tt_bio.tenstorrent:AtomPairDevice.__call__": {
+     "s": 0.0883,
+     "cpu_s": 0.0601,
+     "n": 2,
+     "calls": 104,
+     "top_s": 0.0
+    },
+    "tt_bio.tenstorrent:AttentionPairBias.__call__": {
+     "s": 0.2766,
+     "cpu_s": 0.1349,
+     "n": 267,
+     "calls": 8025,
+     "top_s": 0.0
+    },
+    "tt_bio.tenstorrent:InputAtomEncoderDevice.__call__": {
+     "s": 0.0573,
+     "cpu_s": 0.0523,
+     "n": 1,
+     "calls": 290,
+     "top_s": 0.0
+    },
+    "tt_bio.boltz2:InputEmbedder.forward": {
+     "s": 0.0589,
+     "cpu_s": 0.0534,
+     "n": 1,
+     "calls": 290,
+     "top_s": 0.0
+    },
+    "tt_bio.tenstorrent:PairAssemblyDevice.__call__": {
+     "s": 0.088,
+     "cpu_s": 0.068,
+     "n": 2,
+     "calls": 133,
+     "top_s": 0.0
+    },
+    "tt_bio.tenstorrent:TrunkRecycle.__call__": {
+     "s": 0.01,
+     "cpu_s": 0.003,
+     "n": 4,
+     "calls": 40,
+     "top_s": 0.0
+    },
+    "tt_bio.tenstorrent:PairWeightedAveraging.__call__": {
+     "s": 0.0354,
+     "cpu_s": 0.0223,
+     "n": 16,
+     "calls": 1088,
+     "top_s": 0.0
+    },
+    "tt_bio.tenstorrent:Transition.__call__": {
+     "s": 2.38,
+     "cpu_s": 0.5655,
+     "n": 840,
+     "calls": 52576,
+     "top_s": 0.0
+    },
+    "tt_bio.tenstorrent:OuterProductMean.__call__": {
+     "s": 0.1364,
+     "cpu_s": 0.0086,
+     "n": 16,
+     "calls": 592,
+     "top_s": 0.0
+    },
+    "tt_bio.tenstorrent:TriangleMultiplication.__call__": {
+     "s": 2.0124,
+     "cpu_s": 0.4175,
+     "n": 560,
+     "calls": 7280,
+     "top_s": 0.0
+    },
+    "tt_bio.tenstorrent:TriangleAttention.__call__": {
+     "s": 1.8848,
+     "cpu_s": 0.2493,
+     "n": 560,
+     "calls": 10608,
+     "top_s": 0.0
+    },
+    "tt_bio.tenstorrent:PairformerLayer.__call__": {
+     "s": 5.5025,
+     "cpu_s": 1.1651,
+     "n": 280,
+     "calls": 54984,
+     "top_s": 0.0
+    },
+    "tt_bio.tenstorrent:MSALayer.__call__": {
+     "s": 0.4847,
+     "cpu_s": 0.1055,
+     "n": 16,
+     "calls": 4240,
+     "top_s": 0.0
+    },
+    "tt_bio.tenstorrent:MSA.__call__": {
+     "s": 0.4883,
+     "cpu_s": 0.108,
+     "n": 4,
+     "calls": 4276,
+     "top_s": 0.0
+    },
+    "tt_bio.tenstorrent:Pairformer.__call__": {
+     "s": 5.208,
+     "cpu_s": 1.0997,
+     "n": 5,
+     "calls": 52536,
+     "top_s": 0.0
+    },
+    "tt_bio.tenstorrent:TrunkModule.forward": {
+     "s": 5.6699,
+     "cpu_s": 1.279,
+     "n": 1,
+     "calls": 55355,
+     "top_s": 0.0
+    },
+    "tt_bio.boltz2:DistogramModule.forward": {
+     "s": 0.0346,
+     "cpu_s": 0.0345,
+     "n": 1,
+     "calls": 0,
+     "top_s": 0.0
+    },
+    "tt_bio.tenstorrent:PairConditioningDevice.__call__": {
+     "s": 0.0261,
+     "cpu_s": 0.0077,
+     "n": 1,
+     "calls": 38,
+     "top_s": 0.0
+    },
+    "diff/tt_bio.tenstorrent:AttentionPairBias.__call__": {
+     "s": 0.0383,
+     "cpu_s": 0.0282,
+     "n": 60,
+     "calls": 900,
+     "top_s": 0.0
+    },
+    "diff/tt_bio.tenstorrent:Transition.__call__": {
+     "s": 0.003,
+     "cpu_s": 0.0027,
+     "n": 4,
+     "calls": 32,
+     "top_s": 0.0
+    },
+    "tt_bio.boltz2:AtomDiffusion.sample": {
+     "s": 3.1468,
+     "cpu_s": 0.7664,
+     "n": 1,
+     "calls": 4150,
+     "top_s": 0.0
+    },
+    "tt_bio.tenstorrent:PairformerModule.forward": {
+     "s": 0.1669,
+     "cpu_s": 0.0399,
+     "n": 1,
+     "calls": 1596,
+     "top_s": 0.0
+    },
+    "tt_bio.tenstorrent:ConfidenceHeadsDevice.__call__": {
+     "s": 0.0152,
+     "cpu_s": 0.0068,
+     "n": 1,
+     "calls": 41,
+     "top_s": 0.0
+    },
+    "tt_bio.boltz2:ConfidenceModule.forward": {
+     "s": 0.2791,
+     "cpu_s": 0.13,
+     "n": 1,
+     "calls": 1713,
+     "top_s": 0.0
+    },
+    "tt_bio.boltz2:Boltz2.predict_step": {
+     "s": 9.33,
+     "cpu_s": 2.3587,
+     "n": 1,
+     "calls": 61689,
+     "top_s": 9.33
+    },
+    "tt_bio.main:write_result": {
+     "s": 0.0695,
+     "cpu_s": 0.0653,
+     "n": 1,
+     "calls": 0,
+     "top_s": 0.0695
+    }
+   },
+   "ttnn_calls": 61689
+  },
+  {
+   "arm": "plain_after",
+   "wall_s": 8.5,
+   "fold_s": 8.5,
+   "main_thread_cpu_s": 5.73,
+   "process_cpu_s": 10.408,
+   "plddt": 0.877145,
+   "aiclk": {
+    "median": 1337,
+    "min": 1312,
+    "max": 1350,
+    "n": 11
+   },
+   "loadavg": [
+    "3.59",
+    "4.23",
+    "5.24"
+   ],
+   "cif_sha256": {
+    "cdk2x2_512.cif": "721a28bfdf8954cd"
+   }
+  }
+ ],
+ "trace_region_bytes": 28311552
+}
