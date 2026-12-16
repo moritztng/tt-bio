@@ -253,11 +253,18 @@ BH_LEVERS_FAST = LEVERS_FAST | {"dit_shoist", "ie_dev", "dit_qkvf", "dit_qkvf_h4
 # +0.0000, same-seed pose 1.034 A against a 1.569 A seed floor, docking 24/44 both arms. p300c 512 x 1 at AICLK 1350:
 # -0.282 s, 15/15 pairs; -0.297 s on a second die (bzg-precision-graded, 2026-12-16). trimul_t1b8/t1g8 stay out:
 # stacked with these they fail ipTM.
+# dit_gres + dit_shard + dit_fc123g + atom_mod (the token DiT's gated residual folded into its out-projection matmul,
+# its transition's hidden products block-sharded in L1 with SiLU-gate-multiply fused into FC1, the atom transformer's
+# adaLN as layer_norm then one addcmul off a per-rollout sigmoid): 180 of 569 device programs a diffusion step at 512
+# tokens. Normal grade as one stack on the 11 complexes x 4 seeds: TM +0.0039 [-0.0007, +0.0105], DockQ -0.0001
+# [-0.0045, +0.0043], CA-lDDT +0.0011, ipTM -0.0032 (interval covers 0), same-seed top pose 0.669 A against a 1.424 A
+# seed floor, docking 24/44 both arms, 0 non-finite, card-independent. Traced cfcb_512 on a Galaxy chip at AICLK
+# 1343-1350: -0.141 s a fold, 4 ABBA pairs (bzg-dit-fuse, 2026-12-16).
 BH_LEVERS_NORMAL = LEVERS_NORMAL | {"triatt_tail", "adaln_mod", "transition_ws", "ws_resid", "atom_l1", "dit_qkvf",
                                    "dit_qkvf_h4", "trimul_t2", "atom_kvw", "trimul_x8", "pair_x8t", "triatt_k1",
                                    "triatt_ln", "trimul_t1", "ws_l1dest", "dit_shoist", "adaln_at",
                                    "triatt_tail_t_pipe", "triatt_ln_b8", "triatt_ln_b8g", "transition_b8",
-                                   "triatt_sdpa_tail"}
+                                   "triatt_sdpa_tail", "dit_gres", "dit_shard", "dit_fc123g", "atom_mod"}
 
 
 def _under_levers(method):
