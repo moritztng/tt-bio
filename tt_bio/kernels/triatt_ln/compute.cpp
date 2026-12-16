@@ -130,7 +130,11 @@ void kernel_main() {
                 cb_wait_front(cb_x, Kt);
                 cb_pop_front(cb_x, Kt);
             } else {
+#ifdef LN_PACK_BLK
+                ln_prologue::layer_norm_row<LnCbs>(xn_cb, [](uint32_t j, uint32_t i) { pack_tile<true>(j, xn_cb, i); });
+#else
                 ln_prologue::layer_norm_row<LnCbs>(xn_cb, [](uint32_t i) { pack_tile<true>(0, xn_cb, i); });
+#endif
             }
             cb_push_back(xn_cb, Kt);
             if constexpr (LNS) {

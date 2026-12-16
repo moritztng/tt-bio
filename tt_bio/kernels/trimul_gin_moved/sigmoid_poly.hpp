@@ -244,20 +244,22 @@ ALWI void _lut2_load_imm32_(uint32_t dest, uint32_t val) {
 
 ALWI void _silu_lut2_init_() {
     sfpi::vConstFloatPrgm0 = 0.5f;
-    // A0=0.9307 (0x3B72), A1=0.5981 (0x38C9); B0=0.007603 (0x1FC9), B1=0.1788 (0x31B9)
-    _lut2_load_imm32_(0, 0x38C93B72u);
-    _lut2_load_imm32_(4, 0x31B91FC9u);
-    // A2=0.2844 (0x348D), A3=0.1161 (0x2F6F); B2=0.4878 (0x37CE), B3=0.7358 (0x39E3)
-    _lut2_load_imm32_(1, 0x2F6F348Du);
-    _lut2_load_imm32_(5, 0x39E337CEu);
-    // A4=0.0143 (0x2353), A5=0.0 (0x7C00 in SFPLUTFP32 fp16); B4=0.9482 (0x3B96), B5=1.0 (0x3C00)
-    _lut2_load_imm32_(2, 0x7C002353u);
-    _lut2_load_imm32_(6, 0x3C003B96u);
+    // TABLE1 breakpoints on |u| = |0.5*x|: [0, 0.5, 1.0, 1.5, 2.0, 3.0, inf] (|x| up to 6.0)
+    // Weighted fit to tanh(|u|) on each interval; exact at x = 0 and |x| >= 6.0 (N(0,2) rel_rms=0.00304, max=0.0148)
+    // A0=0.8989 (0x3B31), A1=0.5820 (0x38A8); B0=0.01831 (0x24B0), B1=0.1915 (0x3221)
+    _lut2_load_imm32_(0, 0x38A83B31u);
+    _lut2_load_imm32_(4, 0x322124B0u);
+    // A2=0.2783 (0x3474), A3=0.1141 (0x2F4E); B2=0.4956 (0x37EE), B3=0.7393 (0x39EA)
+    _lut2_load_imm32_(1, 0x2F4E3474u);
+    _lut2_load_imm32_(5, 0x39EA37EEu);
+    // A4=0.02776 (0x271B), A5=0.0 (0x7C00 in SFPLUTFP32 fp16); B4=0.9150 (0x3B52), B5=1.0 (0x3C00)
+    _lut2_load_imm32_(2, 0x7C00271Bu);
+    _lut2_load_imm32_(6, 0x3C003B52u);
 }
 
 template <int ITERATIONS = 8>
 __attribute__((always_inline)) inline void _silu_lut2_rows_() {
-    constexpr int lut_mode = 0;  // SFPLUTFP32_MOD0_FP16_6ENTRY_TABLE2 ([0, 0.5, 1, 1.5, 2, 4, inf])
+    constexpr int lut_mode = 1;  // SFPLUTFP32_MOD0_FP16_6ENTRY_TABLE1 ([0, 0.5, 1, 1.5, 2, 3, inf])
     sfpi::vUInt l0 = sfpi::l_reg[sfpi::LRegs::LReg0];
     sfpi::vUInt l1 = sfpi::l_reg[sfpi::LRegs::LReg1];
     sfpi::vUInt l2 = sfpi::l_reg[sfpi::LRegs::LReg2];
@@ -267,7 +269,9 @@ __attribute__((always_inline)) inline void _silu_lut2_rows_() {
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
         sfpi::vFloat u = sfpi::dst_reg[0] * sfpi::vConstFloatPrgm0;
-        sfpi::vFloat t = sfpi::lut2(u, l0, l1, l2, l4, l5, l6, lut_mode);
+        // lut2_sign uses SGN_UPDATE (mod0=2, legal on SFPI 7.35.3) -> tanh(|u|) >= 0; setsgn restores sign(u).
+        sfpi::vFloat t = sfpi::lut2_sign(u, l0, l1, l2, l4, l5, l6, lut_mode);
+        t = sfpi::setsgn(t, u);
         sfpi::dst_reg[0] = u * t + u;
         sfpi::dst_reg++;
     }

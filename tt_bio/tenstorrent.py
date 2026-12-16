@@ -15728,8 +15728,10 @@ class AttentionPairBias(Module):
             # the two-call path below writes it to DRAM and reads it back at 80 GB/s.
             zb = (None if len(z.shape) != 4 or z.shape[0] != 1 else _triatt_ln.ln_proj(
                 ttnn.reshape(z, tuple(z.shape)[1:]), self.z_norm_weight, self.z_norm_bias, self.z_weight,
-                _mm_generic.ckc_args(self.compute_kernel_config), tuple(COMPUTE_GRID_MAIN)))
+                _mm_generic.ckc_args(self.compute_kernel_config), tuple(COMPUTE_GRID_MAIN), head_major=True))
             if zb is not None:
+                if len(zb.shape) == 4:
+                    return zb
                 zb = ttnn.reshape(zb, (1,) + tuple(zb.shape))
                 z = ttnn.permute(zb, (0, 3, 1, 2))
                 ttnn.deallocate(zb)
