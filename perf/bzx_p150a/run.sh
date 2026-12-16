@@ -28,7 +28,8 @@ for leg in ${LEGS:-ab record check}; do
   [ $leg = ab ] && continue
   extra=; [ $leg = record ] && extra="--size-ladder-record --size-ladder-fragment"
   echo "$(date -u +%FT%TZ) ladder $leg start"
-  /home/ttuser/.coworker/scripts/benchlock.sh bzx-p150a-cell -- \
+  # Queue behind the release gate card lock too: benchlock alone let a shipflow leg open card 0 mid-record (11:58Z).
+  flock /home/ttuser/spd_qb1_card$CARD.lock /home/ttuser/.coworker/scripts/benchlock.sh bzx-p150a-cell -- \
     timeout 14400 $GATE_PY scripts/release_gate.py --model size-ladder --size-ladder-models boltz2 \
     --host-threads 8 $extra > "$OUT/ladder_$leg.log" 2>&1
   rc=$?; echo "$(date -u +%FT%TZ) ladder $leg rc=$rc"; [ $rc = 0 ] || exit $rc
