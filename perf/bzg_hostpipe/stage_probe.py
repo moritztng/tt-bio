@@ -86,6 +86,8 @@ def main() -> int:
     state = _WorkerState("tenstorrent")
     state.load_model(cfg)
     state.bind_run("bzg-stageprobe", cfg)
+    for d in ["warm"] + [f"f{k}" for k in range(args.folds)]:
+        (work / d).mkdir()
     state.fold_one(path, dict(cfg, struct_dir=str(work / "warm")))()   # compile + warm
 
     for name in ("randn", "rand", "randint", "randperm", "normal", "multinomial", "bernoulli",
