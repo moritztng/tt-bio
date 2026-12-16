@@ -25,3 +25,10 @@ def test_fine_cut_only_on_a_skewed_split(monkeypatch, S, busiest):
     m = S * (S // 32)
     assert max(n for _, n in TL.unit_split(m, 120, fine=True)) == busiest
     assert max(n for _, n in TL.unit_split(m, 120, fine=False)) % 16 == 0
+
+
+@pytest.mark.parametrize("split", [1, 3, 6, 32])
+def test_split_rejects_a_cut_off_the_64_byte_grid(monkeypatch, split):
+    monkeypatch.setattr(TL, "SPLIT", split)
+    with pytest.raises(AssertionError):
+        TL.unit_split(512 * 16, 120)

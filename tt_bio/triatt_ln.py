@@ -155,6 +155,7 @@ def split_rows(m, ncores):
 def unit_split(m, ncores, fine=False):
     """`split_rows` for m rows that run in 16-row units (TR, HM): [(first row, rows)] per core, cut every SPLIT rows, or
     with SPLIT 0 every 2 where `fine` and whole units leave the busiest core 1.2x the mean or more, else 16."""
+    assert SPLIT in (0, 2, 4, 8, 16), f"triatt_ln.SPLIT {SPLIT}: 0 or a 2-row multiple that divides 16 (64 B pieces)"
     cut = SPLIT or (2 if fine and 5 * 16 * -(-m // (16 * ncores)) * ncores >= 6 * m else 16)
     return [(cut * a, cut * n) for a, n in split_rows(m // cut, ncores)]
 
@@ -382,7 +383,7 @@ def _launch(x, w, ln_w, ln_b, outs, grid, ckc, eps, H, MT, tag, plan, cols=None,
     # x's buffer type is in the reader's compile-time args (TensorAccessorArgs): an L1 pair (the ending
     # block's transpose) must not reuse a DRAM pair's program.
     key = (x.device().id(), str(x.memory_config().buffer_type), tuple(int(d) for d in x.padded_shape), tuple(int(d) for d in w.padded_shape), H, tag,
-           tuple(grid), tuple(str(a) for a in ckc), float(eps), plan, ABL, STAGGER, LN_BLK, OUT_ROWS, SPLIT, RB, LN_SHARE, tuple(LN_SHARE_WIDE.values()), tuple(cols or ()),
+           tuple(grid), tuple(str(a) for a in ckc), float(eps), plan, ABL, STAGGER, LN_BLK, OUT_ROWS, SPLIT, tuple(FINE_SPLIT.values()), RB, LN_SHARE, tuple(LN_SHARE_WIDE.values()), tuple(cols or ()),
            _hp(outs, H, MT), hm)
     entry = _CACHE.get(key)
     if entry is None:

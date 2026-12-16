@@ -58,6 +58,9 @@ def main() -> int:
     ap.add_argument("--sdpa", default=",".join(SDPA))
     ap.add_argument("--ln", default=",".join(LN))
     ap.add_argument("--tokens", type=int, default=0, help="crop cfcb_512's chain to this many residues (0: all 512)")
+    ap.add_argument("--save", default="", help="torch.save the default config's ln outputs and captured inputs here")
+    ap.add_argument("--ref", default="", help="compare every ln config to outputs --save wrote (e.g. on the parent commit)")
+    ap.add_argument("--soak", type=int, default=0, help="per ln config and call, this many more rebuilt + compared calls")
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
     out_path = Path(a.out)
@@ -169,6 +172,8 @@ def main() -> int:
         return ttnn.to_torch(ttnn.typecast(t, ttnn.bfloat16) if t.dtype != ttnn.bfloat16 else t)
 
     mods = {"sdpa": (ST, SDPA, a.sdpa), "ln": (TL, LN, a.ln)}
+    saved_io = []
+    ref = torch.load(a.ref) if a.ref else None
     res = out.setdefault("sweep", {})
     for name in ("sdpa", "ln"):
         if name not in kernels:
@@ -188,14 +193,26 @@ def main() -> int:
                 for ci, (ar, kw) in enumerate(caps[name]):
                     o, owned = call(name, ar, kw); sync()          # compile + reference output
                     h = host(o)
+                    same = lambda h, r: (all(torch.equal(x, y) for x, y in zip(h, r)) if isinstance(h, list)  # noqa: E731
+                                         else torch.equal(h, r))
                     if cname == "default" and ci not in base:
                         base[ci] = h
                         row[f"c{ci}_equal"] = True
-                    else:
-                        eq = (all(torch.equal(x, y) for x, y in zip(h, base[ci])) if isinstance(h, list)
-                              else torch.equal(h, base[ci]))
-                        row[f"c{ci}_equal"] = bool(eq)
+                        if name == "ln" and a.save:
+                            saved_io.append({"in": [host(x) for x in ar[0:1]], "out": h})
+                    else:   # every pass must agree, not just the last
+                        row[f"c{ci}_equal"] = row.get(f"c{ci}_equal", True) and bool(same(h, base[ci]))
+                    if name == "ln" and ref is not None:
+                        row[f"c{ci}_input_equal_ref"] = bool(torch.equal(host(ar[0]), ref[ci]["in"][0]))
+                        row[f"c{ci}_equal_ref"] = row.get(f"c{ci}_equal_ref", True) and bool(same(h, ref[ci]["out"]))
                     if owned is not None:
+                        free(owned)
+                    for _ in range(a.soak if name == "ln" else 0):   # rebuilt each time, so each call is poisoned first
+                        mod._CACHE.clear()
+                        o, owned = call(name, ar, kw); sync()
+                        ok = bool(same(host(o), base[ci]))
+                        row[f"c{ci}_soak"] = row.get(f"c{ci}_soak", 0) + 1
+                        row[f"c{ci}_soak_fail"] = row.get(f"c{ci}_soak_fail", 0) + (not ok)
                         free(owned)
                     blocks = []
                     with during(period=0.2) as clk:
@@ -218,6 +235,8 @@ def main() -> int:
                     setattr(mod, k, v)
                 mod._CACHE.clear()
             flush()
+    if a.save:
+        torch.save(saved_io, a.save)
     out["loadavg_end"] = os.getloadavg()[0]
     flush()
     return 0
