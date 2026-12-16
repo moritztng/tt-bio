@@ -104,20 +104,20 @@ def digest(outs):
 
 
 def once(kv, grid, reps):
+    """Per-call ms of `reps` back-to-back calls and one sync: host dispatch overlaps the device, so this reads the
+    device time wherever the device is the slower side (T1 in a fold is), not device + dispatch."""
     with knobs(kv):
         ttnn.synchronize_device(dev)
-        ms = []
+        t0 = time.perf_counter()
         for _ in range(reps):
-            t0 = time.perf_counter()
             free(call(grid))
-            ttnn.synchronize_device(dev)
-            ms.append((time.perf_counter() - t0) * 1e3)
-    return statistics.median(ms)
+        ttnn.synchronize_device(dev)
+    return (time.perf_counter() - t0) * 1e3 / reps
 
 
 info = {"n": n, "grid_main": g0, "grid_full": [full.x, full.y], "t1_plan": TT.t1_plan((4, 8, 4), False),
         "il": TT.t1_rows(TT.t1_plan((4, 8, 4), False)[1], (n // 32) ** 2, g0[0] * g0[1]),
-        "nb_split": TT.t1_dm((4, 8, 4), True, False), "configs": list(CFG)}
+        "nb_split": TT.t1_dm((4, 8, 4), True, False), "timing": "pipelined, one sync per reps", "configs": list(CFG)}
 print(json.dumps(info), flush=True)
 res, alive = {}, []
 for name, (kv, grid) in CFG.items():   # build + bit-equality, warm
