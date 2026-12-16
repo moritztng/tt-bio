@@ -30,29 +30,109 @@ void kernel_main() {
     const auto so = TensorAccessor(o_args, out_addr);
     const uint32_t to = get_tile_size(cb_out);
     constexpr uint32_t CH = MT * NT;
-    auto run_unit = [&](uint32_t u, uint32_t r0, uint32_t rc) {
-        const uint32_t row0 = (u / NS) * MT, j = u % NS, n0 = j * NB + NB > NT ? NT - NB : j * NB;
-#ifdef BRES_ROT
-        const uint32_t rot = (u / NS) % CH;
+#ifdef BRES_SPLIT_A
+    constexpr uint32_t KT = get_compile_time_arg_val(o_args.next_compile_time_args_offset());
+    constexpr bool TA = get_compile_time_arg_val(o_args.next_compile_time_args_offset() + 1);
+    constexpr uint32_t AG = get_compile_time_arg_val(o_args.next_compile_time_args_offset() + 2);
+    constexpr uint32_t A_DEPTH = get_compile_time_arg_val(o_args.next_compile_time_args_offset() + 3);
+    constexpr auto a_args = TensorAccessorArgs<o_args.next_compile_time_args_offset() + 4>();
+    const auto sa = TensorAccessor(a_args, get_common_arg_val<uint32_t>(1));
+    constexpr uint32_t cb_a = TA ? 2 : 0;
+    const uint32_t ta_sz = get_tile_size(cb_a);
+    auto issue_a = [&](uint32_t c, uint32_t r, uint32_t k0) {
+        const uint32_t g = KT - k0 < AG ? KT - k0 : AG;
+        cb_reserve_back(cb_a, AG);
+        uint32_t w = get_write_ptr(cb_a);
+#ifndef BRES_NO_A
+        for (uint32_t k = k0; k < k0 + g; ++k, w += ta_sz) {
+            noc_async_read_page(c * MT * KT + (TA ? k * MT + r : r * KT + k), sa, w);
+        }
 #endif
-        for (uint32_t r = r0; r < r0 + rc; ++r) {
-            for (uint32_t n = 0; n < NB; n += W) {
-                cb_wait_front(cb_out, W);
-                uint32_t rd = get_read_ptr(cb_out);
+    };
+#endif
+    auto drain_row = [&](uint32_t row0, uint32_t n0, [[maybe_unused]] uint32_t rot, uint32_t r) {
+        for (uint32_t n = 0; n < NB; n += W) {
+            cb_wait_front(cb_out, W);
+            uint32_t rd = get_read_ptr(cb_out);
 #ifndef BRES_NO_WRITE  // time attribution only (af2_trimul_bmm_sweep --abl)
-                for (uint32_t i = 0; i < W; ++i, rd += to) {
+            for (uint32_t i = 0; i < W; ++i, rd += to) {
 #ifdef BRES_ROT
-                    const uint32_t q = r * NT + n0 + n + i + rot;
-                    noc_async_write_page(row0 * NT + (q < CH ? q : q - CH), so, rd);
+                const uint32_t q = r * NT + n0 + n + i + rot;
+                noc_async_write_page(row0 * NT + (q < CH ? q : q - CH), so, rd);
 #else
-                    noc_async_write_page((row0 + r) * NT + n0 + n + i, so, rd);
+                noc_async_write_page((row0 + r) * NT + n0 + n + i, so, rd);
 #endif
+            }
+#endif
+            noc_async_writes_flushed();
+            cb_pop_front(cb_out, W);
+        }
+    };
+    auto run_unit = [&](uint32_t u, uint32_t r0, uint32_t rc) {
+        const uint32_t c = u / NS, row0 = c * MT, j = u % NS, n0 = j * NB + NB > NT ? NT - NB : j * NB;
+#ifdef BRES_ROT
+        const uint32_t rot = c % CH;
+#else
+        const uint32_t rot = 0;
+#endif
+#ifdef BRES_SPLIT_A
+        if (rc == 0) {
+            return;
+        }
+        if constexpr (!TA && AG == KT && A_DEPTH >= 2) {
+            // Double-buffered full-row a: overlap L1 read of row r+1 with compute + L1 write of row r.
+            issue_a(c, r0, 0);
+            noc_async_read_barrier();
+            cb_push_back(cb_a, AG);
+            for (uint32_t r = r0; r < r0 + rc; ++r) {
+                const bool has_next = (r + 1 < r0 + rc);
+                if (has_next) {
+                    issue_a(c, r + 1, 0);
                 }
-#endif
-                noc_async_writes_flushed();
-                cb_pop_front(cb_out, W);
+                drain_row(row0, n0, rot, r);
+                if (has_next) {
+                    noc_async_read_barrier();
+                    cb_push_back(cb_a, AG);
+                }
+            }
+        } else if constexpr (TA && A_DEPTH >= 2) {
+            // Transposed a (AG=4, A_DEPTH=2): push all groups of row r0, then overlap group 0 of row r+1 with drain(r).
+            for (uint32_t k0 = 0; k0 < KT; k0 += AG) {
+                issue_a(c, r0, k0);
+                noc_async_read_barrier();
+                cb_push_back(cb_a, AG);
+            }
+            for (uint32_t r = r0; r < r0 + rc; ++r) {
+                const bool has_next = (r + 1 < r0 + rc);
+                if (has_next) {
+                    issue_a(c, r + 1, 0);
+                }
+                drain_row(row0, n0, rot, r);
+                if (has_next) {
+                    noc_async_read_barrier();
+                    cb_push_back(cb_a, AG);
+                    for (uint32_t k0 = AG; k0 < KT; k0 += AG) {
+                        issue_a(c, r + 1, k0);
+                        noc_async_read_barrier();
+                        cb_push_back(cb_a, AG);
+                    }
+                }
+            }
+        } else {
+            for (uint32_t r = r0; r < r0 + rc; ++r) {
+                for (uint32_t k0 = 0; k0 < KT; k0 += AG) {
+                    issue_a(c, r, k0);
+                    noc_async_read_barrier();
+                    cb_push_back(cb_a, AG);
+                }
+                drain_row(row0, n0, rot, r);
             }
         }
+#else
+        for (uint32_t r = r0; r < r0 + rc; ++r) {
+            drain_row(row0, n0, rot, r);
+        }
+#endif
     };
     for (uint32_t u = first; u < first + count; ++u) {
         run_unit(u, 0, MT);

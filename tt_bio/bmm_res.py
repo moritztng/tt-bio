@@ -70,6 +70,8 @@ BRES_B8 = env_flag("TT_BIO_BRES_B8", False)
 ROT = True
 #: A/B switch for reader DRAM bank-conflict avoidance on TB=1 + channel rotation on b reads (bit-exact).
 READ_ROT = True
+#: A/B switch for dual-RISC split: NCRISC writer reads L1 `a` on NOC 1 while BRISC reader reads DRAM `b` on NOC 0 (bit-exact).
+SPLIT_A = True
 #: Default split policy for T1 L1-operand 512-token contractions ("auto_l1" = 120-core bmm_res split=2 + tail_split=4; 0 = off).
 FORCE_SPLIT = "auto_l1"
 #: L1 a core may spend on CBs: b depth * kt * nt + a A_DEPTH * kt (+ kt bf16 staged for transpose_a) + out 2 * nt tiles.
@@ -151,7 +153,7 @@ def rot_pays(device, n) -> bool:
 
 
 def _build(a, b, out, C, mt, kt, nt, ta, tb, ns, depth, fidelity, max_cores, abl=0, b8=False, rot=False,
-           tail_split=1, a_depth=A_DEPTH, ta_ag=0):
+           tail_split=1, a_depth=A_DEPTH, ta_ag=0, split_a=False):
     g = a.device().compute_with_storage_grid_size()
     total_units = C * ns
     nb = _nb(nt, ns)
@@ -201,15 +203,21 @@ def _build(a, b, out, C, mt, kt, nt, ta, tb, ns, depth, fidelity, max_cores, abl
     for t in (a, b):
         rct.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
     wct = [mt, nt, nb, w] + list(ttnn.TensorAccessorArgs(out).get_compile_time_args())
+    if split_a:
+        wct += [kt, int(ta), ag, a_depth] + list(ttnn.TensorAccessorArgs(a).get_compile_time_args())
     path = ttnn.KernelDescriptor.SourceType.FILE_PATH
     reader = ttnn.KernelDescriptor(kernel_source=str(KERNEL_DIR / "reader.cpp"), source_type=path, core_ranges=grid,
                                    compile_time_args=rct, runtime_args=rd, common_runtime_args=[0] * 2,
                                    defines=[("BRES_NO_A", "1")] * bool(abl & 4) + [("BRES_NO_B", "1")] * bool(abl & 8)
-                                   + [("BRES_READ_ROT", "1")] * bool(READ_ROT),
+                                   + [("BRES_READ_ROT", "1")] * bool(READ_ROT)
+                                   + [("BRES_SPLIT_A", "1")] * bool(split_a),
                                    config=ttnn.ReaderConfigDescriptor())
     writer = ttnn.KernelDescriptor(kernel_source=str(KERNEL_DIR / "writer.cpp"), source_type=path, core_ranges=grid,
-                                   compile_time_args=wct, runtime_args=wr, common_runtime_args=[0],
-                                   defines=([("BRES_NO_WRITE", "1")] if abl & 2 else []) + ([("BRES_ROT", "1")] if rot else []),
+                                   compile_time_args=wct, runtime_args=wr, common_runtime_args=[0] * (2 if split_a else 1),
+                                   defines=([("BRES_NO_WRITE", "1")] if abl & 2 else [])
+                                   + ([("BRES_ROT", "1")] if rot else [])
+                                   + ([("BRES_SPLIT_A", "1")] if split_a else [])
+                                   + ([("BRES_NO_A", "1")] if (split_a and (abl & 4)) else []),
                                    config=ttnn.WriterConfigDescriptor())
     slot = ag if (ns > 1 or b8) and ag < kt else 0
     same_ab = int((ttnn.bfloat8_b if b8 else b.dtype) == a.dtype)
@@ -296,14 +304,16 @@ def _matmul(a, b, compute_kernel_config, transpose_a, transpose_b, budget, max_c
     out = ttnn.allocate_tensor_on_device(ttnn.Shape(shape),
                                          out_dtype, ttnn.TILE_LAYOUT, dev, out_mc)
     rot = bool(rot(out) if callable(rot) else rot)
+    split_a = bool(SPLIT_A and a.memory_config().buffer_type == ttnn.BufferType.L1
+                   and b.memory_config().buffer_type == ttnn.BufferType.DRAM)
     key = (dev.id(), tuple(sa), tuple(sb), a.dtype, b.dtype, a.memory_config().buffer_type,
            b.memory_config().buffer_type, out.memory_config().buffer_type,
            transpose_a, transpose_b, ns, depth, fidelity, max_cores, abl, b8, rot, out_dtype,
-           tail_split, a_depth, ta_ag, bool(READ_ROT))
+           tail_split, a_depth, ta_ag, bool(READ_ROT), split_a)
     if key not in _CACHE:
         _CACHE[key] = _build(a, b, out, C, mt, kt, nt, transpose_a, transpose_b, ns, depth, fidelity, max_cores, abl, b8,
-                             rot, tail_split=tail_split, a_depth=a_depth, ta_ag=ta_ag)
+                             rot, tail_split=tail_split, a_depth=a_depth, ta_ag=ta_ag, split_a=split_a)
     kernels, cbs = _CACHE[key]
     kernels[0].common_runtime_args = [a.buffer_address(), b.buffer_address()]
-    kernels[1].common_runtime_args = [out.buffer_address()]
+    kernels[1].common_runtime_args = [out.buffer_address(), a.buffer_address()] if split_a else [out.buffer_address()]
     return ttnn.generic_op([a, b, out], ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs))
