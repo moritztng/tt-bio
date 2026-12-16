@@ -35,7 +35,13 @@
 #ifndef HM
 #define HM 0      // triatt_ln.BIAS_HEADS: plain rows run in TR's 16-row units too (writer.cpp row_of), r0 a row of them
 #endif
+#ifndef W_MCAST
+#define W_MCAST 0 // 1: core (0,0) reads w/gamma/beta from DRAM once and multicasts to grid (g == 1, !lns)
+#endif
 #include "ttnn/kernel/dataflow/generate_reduce_scaler.hpp"
+#if W_MCAST
+#include "../common/weight_mcast.hpp"
+#endif
 
 void kernel_main() {
     constexpr uint32_t Kt = get_compile_time_arg_val(0);
@@ -79,39 +85,51 @@ void kernel_main() {
     const uint32_t nw = (NWF - n0 < NW) ? NWF - n0 : NW;
     const uint32_t rot = (r0 >> 4) + (r0 & 15);
     const uint32_t w_base = get_write_ptr(w_cb);
+    const bool w_sender = !W_MCAST || get_arg_val<uint32_t>(8);
     if constexpr (!ABL_RW) {
-        uint32_t w_inflight = 0;
-        const uint32_t j_off = R_ROT ? (rot % (nw ? nw : 1)) : 0;
-        const uint32_t k_off = R_ROT ? (rot % Kt) : 0;
-        for (uint32_t kk = 0; kk < Kt; ++kk) {
-            const uint32_t k = R_ROT ? ((kk + k_off) >= Kt ? (kk + k_off - Kt) : (kk + k_off)) : kk;
-            for (uint32_t jj = 0; jj < nw; ++jj) {
-                const uint32_t j = R_ROT ? ((jj + j_off) >= nw ? (jj + j_off - nw) : (jj + j_off)) : jj;
-                noc_async_read_page(k * NWF + n0 + j, wt, w_base + (k * NW + j) * wb);
+        if (w_sender) {
+            uint32_t w_inflight = 0;
+            const uint32_t j_off = R_ROT ? (rot % (nw ? nw : 1)) : 0;
+            const uint32_t k_off = R_ROT ? (rot % Kt) : 0;
+            for (uint32_t kk = 0; kk < Kt; ++kk) {
+                const uint32_t k = R_ROT ? ((kk + k_off) >= Kt ? (kk + k_off - Kt) : (kk + k_off)) : kk;
+                for (uint32_t jj = 0; jj < nw; ++jj) {
+                    const uint32_t j = R_ROT ? ((jj + j_off) >= nw ? (jj + j_off - nw) : (jj + j_off)) : jj;
+                    noc_async_read_page(k * NWF + n0 + j, wt, w_base + (k * NW + j) * wb);
+                    if constexpr (W_PACE > 0) {
+                        if (++w_inflight == W_PACE) { noc_async_read_barrier(); w_inflight = 0; }
+                    }
+                }
+            }
+            uint32_t w = get_write_ptr(gamma_cb);
+            for (uint32_t t = 0; t < Kt; ++t, w += wb) {
+                noc_async_read_page(t, gm, w);
                 if constexpr (W_PACE > 0) {
                     if (++w_inflight == W_PACE) { noc_async_read_barrier(); w_inflight = 0; }
                 }
             }
-        }
-        uint32_t w = get_write_ptr(gamma_cb);
-        for (uint32_t t = 0; t < Kt; ++t, w += wb) {
-            noc_async_read_page(t, gm, w);
+            w = get_write_ptr(beta_cb);
+            for (uint32_t t = 0; t < Kt; ++t, w += wb) {
+                noc_async_read_page(t, bt, w);
+                if constexpr (W_PACE > 0) {
+                    if (++w_inflight == W_PACE) { noc_async_read_barrier(); w_inflight = 0; }
+                }
+            }
             if constexpr (W_PACE > 0) {
-                if (++w_inflight == W_PACE) { noc_async_read_barrier(); w_inflight = 0; }
+                if (w_inflight) noc_async_read_barrier();
+            } else {
+                noc_async_read_barrier();
             }
         }
-        w = get_write_ptr(beta_cb);
-        for (uint32_t t = 0; t < Kt; ++t, w += wb) {
-            noc_async_read_page(t, bt, w);
-            if constexpr (W_PACE > 0) {
-                if (++w_inflight == W_PACE) { noc_async_read_barrier(); w_inflight = 0; }
-            }
-        }
-        if constexpr (W_PACE > 0) {
-            if (w_inflight) noc_async_read_barrier();
+#if W_MCAST
+        if (w_sender) {
+            const uint32_t addr[] = {w_base, get_write_ptr(gamma_cb), get_write_ptr(beta_cb)};
+            const uint32_t bytes[] = {Kt * NW * wb, Kt * wb, Kt * wb};
+            weight_mcast::send<4>(addr, bytes, 3);
         } else {
-            noc_async_read_barrier();
+            weight_mcast::receive<4>();
         }
+#endif
     }
     cb_push_back(w_cb, Kt * NW);
     cb_push_back(gamma_cb, Kt);
