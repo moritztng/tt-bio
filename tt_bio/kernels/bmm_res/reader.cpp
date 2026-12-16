@@ -105,7 +105,7 @@ void kernel_main() {
             for (uint32_t k0 = 0; k0 < KT; k0 += AG) {
                 const uint32_t g = KT - k0 < AG ? KT - k0 : AG;
                 cb_reserve_back(cb_a, AG);
-                w = get_write_ptr(cb_a);
+                uint32_t w = get_write_ptr(cb_a);
 #ifndef BRES_NO_A  // time attribution only (af2_trimul_bmm_sweep --abl)
                 for (uint32_t k = k0; k < k0 + g; ++k, w += ta) {
                     noc_async_read_page(c * MT * KT + (TA ? k * MT + r : r * KT + k), sa, w);

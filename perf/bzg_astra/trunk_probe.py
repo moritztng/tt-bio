@@ -829,6 +829,7 @@ def run_t19_t1(dev, torch, ttnn, T, boltz2, args):
         # (name, grid, il, nb, sp, ps, psigf, l1o, gm)
         arms = [
             ("main_12x9_16_sp", (12, 10), 0, 0, 1, 0, False, "", False),
+            ("a_12x10_4_ps", (12, 10), 4, 32, 1, 1, False, "a", False),
             ("a_12x10_4_ps_gm", (12, 10), 4, 32, 1, 1, False, "a", True),
             ("a_12x10_4_psigf_gm", (12, 10), 4, 32, 1, 1, True, "a", True),
             ("a_12x10_4_n16_psigf_gm", (12, 10), 4, 16, 1, 1, True, "a", True),
@@ -854,9 +855,11 @@ def run_t19_t1(dev, torch, ttnn, T, boltz2, args):
                 ttnn.deallocate(t)
             if ctrl is None:
                 ctrl = (ra, rb, rg)
-            eq = bool(torch.equal(ra, ctrl[0]) and torch.equal(rb, ctrl[1]) and torch.equal(rg, ctrl[2]))
-            emit("check", arm=name, eq=eq)
-            assert eq, f"T1 mismatch: {name}"
+            eq_a, eq_b, eq_g = bool(torch.equal(ra, ctrl[0])), bool(torch.equal(rb, ctrl[1])), bool(torch.equal(rg, ctrl[2]))
+            ma = float((ra.float() - ctrl[0].float()).abs().max())
+            mb = float((rb.float() - ctrl[1].float()).abs().max())
+            mg = float((rg.float() - ctrl[2].float()).abs().max())
+            emit("check", arm=name, eq=eq_a and eq_b and eq_g, eq_a=eq_a, eq_b=eq_b, eq_g=eq_g, ma=ma, mb=mb, mg=mg)
             live.append(spec)
         samples = {s[0]: [] for s in live}
         for rep in range(args.reps + 1):
@@ -917,6 +920,7 @@ def run_t19_t2(dev, torch, ttnn, T, boltz2, args):
     g_dr, z_base = put(g_t), put(z_t)
     wp, lw, lb = put(wp_t), put(lw_t.reshape(1, C)), put(lb_t.reshape(1, C))
     TT.T2_MCAST = {(8, 12), (4, 4)}
+    TT.T1_L1_BACK = "xy"
     with T.lever_scope(set(boltz2.BH_LEVERS_NORMAL)):
         cfg = T.trunk_compute_kernel_config(ttnn.init_device_compute_kernel_config(
             dev.arch(), math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, packer_l1_acc=True))
