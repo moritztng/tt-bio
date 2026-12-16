@@ -35,6 +35,7 @@ ap.add_argument("--n", type=int, default=512)
 ap.add_argument("--cz", type=int, default=128)
 ap.add_argument("--reps", type=int, default=10)
 ap.add_argument("--calls", type=int, default=64)
+ap.add_argument("--kinds", default="copy,ln,tln,add,start,tail")
 ap.add_argument("--repo", default=str(Path(__file__).resolve().parents[2]))
 A = ap.parse_args()
 sys.path.insert(0, A.repo)
@@ -92,9 +93,11 @@ def op(kind, z, dt):
                                compute_kernel_config=ckc)
     if kind == "add":
         return ttnn.add(z, dd, dtype=dt, memory_config=DR)
-    if kind == "tln":
-        r = TL.ln_qkvgb_heads(ttnn.reshape(z, [N, N, C]), lwt, lbt, wq, MG.ckc_args(ckc), H, 32, H,
-                              tuple(T.COMPUTE_GRID_MAIN))
+    if kind.startswith("tln"):   # tln: the 4-D pair reshaped; tln3: a native [N, N, C] pair; tln3ns: and no LN_SHARE
+        TL.LN_SHARE = kind != "tln3ns"
+        r = TL.ln_qkvgb_heads(z if kind != "tln" else ttnn.reshape(z, [N, N, C]), lwt, lbt, wq, MG.ckc_args(ckc),
+                              H, 32, H, tuple(T.COMPUTE_GRID_MAIN))
+        TL.LN_SHARE = True
         if r is None:
             raise RuntimeError(f"tln declined the {z.dtype} pair: {dict(TL.REJECTS)}")
         (q, k, v), g, b = r
@@ -109,13 +112,20 @@ def op(kind, z, dt):
 
 def z_bytes(kind, dt):
     """DRAM bytes this touch moves, in units of one z (N*N*C elements), priced at the stored dtype."""
-    reads, writes = {"copy": (1, 1), "ln": (1, 0), "tln": (1, 0), "add": (1, 1), "start": (1, 1), "tail": (1, 1)}[kind]
+    reads, writes = {"copy": (1, 1), "ln": (1, 0), "tln": (1, 0), "tln3": (1, 0), "tln3ns": (1, 0), "add": (1, 1), "start": (1, 1), "tail": (1, 1)}[kind]
     e = N * N * C
     out = e * BYTES[B16] if kind == "ln" else e * BYTES[dt] * writes   # tln's q/k/v/g/bias are not priced
     return e * BYTES[dt] * reads + out
 
 
-KINDS = ["copy", "ln", "tln", "add", "start", "tail"]
+KINDS = A.kinds.split(",")
+TL.X8 = True   # the bench-only bfp8 admission this probe exists to check
+
+
+def zput(kind, dt, src=None):
+    """The pair for one call: [1, N, N, C], or native [N, N, C] for the tln3 kinds."""
+    t = z_h if src is None else src
+    return put(t[0] if kind.startswith("tln3") else t, dt)
 
 
 def outs(z, r):
@@ -150,7 +160,7 @@ for kind in KINDS:
     got = {}
     for aname, dt in ARMS.items():
         try:
-            z = put(z_h, dt)
+            z = zput(kind, dt)
             r = op(kind, z, dt)
             ttnn.synchronize_device(dev)
             got[aname] = outs(z, r)
@@ -163,8 +173,8 @@ for kind in KINDS:
         ref = got["bf16"]
         rec = {"ev": "check", "kind": kind, "rel_rms": {
             a: round(float((v - ref).pow(2).mean().sqrt() / ref.pow(2).mean().sqrt()), 5) for a, v in got.items()}}
-        if kind == "tln":   # the bf16 kernel on bfp8 z's own values: what the bfp8 arm must reproduce
-            z8 = put(ttnn.to_torch(ttnn.from_torch(z_h, dtype=B8, layout=ttnn.TILE_LAYOUT)).bfloat16())
+        if kind.startswith("tln"):   # the bf16 kernel on bfp8 z's own values: what the bfp8 arm must reproduce
+            z8 = zput(kind, B16, ttnn.to_torch(ttnn.from_torch(z_h, dtype=B8, layout=ttnn.TILE_LAYOUT)).bfloat16())
             r = op(kind, z8, B16)
             same = outs(z8, r)
             free(r)
@@ -190,7 +200,7 @@ with clocksample.during(period=0.1) as cs:
     for r in range(A.reps + 1):
         for kind, aname in (arms if r % 2 == 0 else arms[::-1]):
             dt = ARMS[aname]
-            z = put(z_h, dt)
+            z = zput(kind, dt)
             ttnn.synchronize_device(dev)
             t0 = time.perf_counter()
             for _ in range(A.calls):

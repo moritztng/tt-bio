@@ -86,6 +86,9 @@ LN_BLK = 1
 #: OpenDDE WH fast fold, same chip, 2 paired warm, CIFs identical, 1000 MHz (spd-m-opendde lnf): 512 75.40 -> 74.25 s,
 #: 640 117.96 -> 115.72 s, 288 null.
 LN_SHARE = True
+#: bench-only: admit a bfloat8_b pair x (`pair_bfp8z`) in the plain mode. Off until its output matches the bf16 kernel
+#: on the same values (perf/bzg_pairz/z_bytes.py `tln`; the first build did not, state/bzg/PAIRBFP8.md).
+X8 = False
 #: parts where `_plan` may take a column-group count that does not divide the core count, idling the remainder
 #: (at most G - 1 cores). Fewer groups read x fewer times; each output tile is still one core's full-K dot
 #: product, so the values do not change.
@@ -117,7 +120,8 @@ def _check(x, w, ln_w, ln_b, ckc):
     if dest_guard.exposed_args((ckc[0], ckc[1], True, ckc[3]), "tri"):
         return "dest_guard"   # all of K accumulates in fp32 DEST: the Wormhole cancellation fault
     for t in (x, w, ln_w, ln_b):
-        if t.dtype != ttnn.bfloat16 or t.layout != ttnn.TILE_LAYOUT:
+        if t.dtype not in ((ttnn.bfloat16, ttnn.bfloat8_b) if X8 and t is x else (ttnn.bfloat16,)) \
+                or t.layout != ttnn.TILE_LAYOUT:
             return "dtype"
         if t.memory_config().memory_layout != ttnn.TensorMemoryLayout.INTERLEAVED:
             return "memcfg"
@@ -275,7 +279,8 @@ def _build(x, w, ln_w, ln_b, outs, grid, ckc, eps, H, MT, tr, g, nw, cols=None, 
         config=ttnn.ComputeConfigDescriptor(math_fidelity=fid, math_approx_mode=approx,
                                             fp32_dest_acc_en=True, dst_full_sync_en=full))
     cbs = [_cb(0, core_grid, kt * nw), _cb(1, core_grid, 2 * kt), _cb(2, core_grid, c2, outs[0].dtype),
-           _cb(7, core_grid, tr * 16 * kt if tr else 2 * RB * kt), _cb(8, core_grid, kt), _cb(9, core_grid, kt),
+           _cb(7, core_grid, tr * 16 * kt if tr else 2 * RB * kt, ttnn.bfloat16 if tr else x.dtype),
+           _cb(8, core_grid, kt), _cb(9, core_grid, kt),
            _cb(10, core_grid, 1)]
     if tr:
         cbs.append(_cb(3, core_grid, 16))   # the 32 half tiles of one channel tile
@@ -317,6 +322,8 @@ def ln_qkvgb_heads(x, ln_w, ln_b, w, ckc, n_heads, head_dim, bias_channels, grid
     H, MT = c // TILE, pad[-2] // TILE
     if transposed and (not TR or shp[0] != shp[1] or shp[0] % TILE):
         return _reject("tr_shape", x)
+    if transposed and x.dtype != ttnn.bfloat16:   # TR shuffles half-tile rows: bfp8 rows share exponents
+        return _reject("tr_dtype", x)
     plan = _plan(K // TILE, int(w.padded_shape[-1]) // TILE, transposed, x.device(), grid[0] * grid[1])
     if plan is not None and transposed and plan[0] > TR_GROUPS["wormhole" if is_wormhole() else "blackhole"]:
         # Each group would gather x^T in 1 KB pieces on its own: 13.99 ms against 13.62 for transpose,
@@ -362,7 +369,7 @@ def _launch(x, w, ln_w, ln_b, outs, grid, ckc, eps, H, MT, tag, plan, cols=None,
     g, nw, tr = plan
     # x's buffer type is in the reader's compile-time args (TensorAccessorArgs): an L1 pair (the ending
     # block's transpose) must not reuse a DRAM pair's program.
-    key = (x.device().id(), str(x.memory_config().buffer_type), tuple(int(d) for d in x.padded_shape), tuple(int(d) for d in w.padded_shape), H, tag,
+    key = (x.device().id(), str(x.memory_config().buffer_type), str(x.dtype), tuple(int(d) for d in x.padded_shape), tuple(int(d) for d in w.padded_shape), H, tag,
            tuple(grid), tuple(str(a) for a in ckc), float(eps), plan, ABL, STAGGER, LN_BLK, LN_SHARE, tuple(LN_SHARE_WIDE.values()), tuple(cols or ()),
            _hp(outs, H, MT), hm)
     entry = _CACHE.get(key)
