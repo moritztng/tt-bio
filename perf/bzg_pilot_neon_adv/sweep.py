@@ -4,6 +4,7 @@
 perf/bzg_pipe_sdpa/sweep.py with its own LN table: the same captured cfcb_512 calls (start plain, end TR), replayed
 per config, torch.equal against the default. `clamp4` cuts whole units and caps every core at 4 (64 rows) and skips the rest: its
 output is incomplete by design and only its time counts (Proposal 2's premise). ABL configs skip stages (timing only).
+Outputs are poisoned before each compared call (`poisoned_build`), so an unwritten row fails torch.equal.
 
     TT_VISIBLE_DEVICES=22 python3 perf/bzg_pilot_neon_adv/sweep.py --kernels ln --out out/k_c22.json
 """
@@ -15,6 +16,21 @@ import sweep as S  # noqa: E402
 import tt_bio.triatt_ln as TL  # noqa: E402
 
 _split = TL.split_rows
+_build = TL._build
+
+
+def poisoned_build(x, w, ln_w, ln_b, outs, *a, **k):
+    """Fill the outputs with 1e4 before the first (uncached) call of each config, the one the sweep compares: replay
+    outputs reuse the freed buffers of the previous call, so a row the kernel skips would otherwise read as equal."""
+    import ttnn
+    for o in outs:
+        f = ttnn.full(o.shape, 1e4, dtype=o.dtype, layout=ttnn.TILE_LAYOUT, device=o.device(), memory_config=o.memory_config())
+        ttnn.copy(f, o)
+        ttnn.deallocate(f)
+    return _build(x, w, ln_w, ln_b, outs, *a, **k)
+
+
+TL._build = poisoned_build
 
 
 def clamp4(m, ncores):
