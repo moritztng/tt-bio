@@ -284,6 +284,7 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
                  k_buf * Sk_chunk_t if idx == 1 else
                  v_buf * Sk_chunk_t if idx == 2 else
                  (1 if use_v4 else 2) * Sq_chunk_t if idx == 16 else
+                 p["statistics_tiles"] if (idx == 29 and use_v4) else
                  1 if idx == 31 else n,
                  page, df)
                 for idx, n, page, df in spec if idx not in unused_cbs]
