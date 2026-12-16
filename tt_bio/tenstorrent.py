@@ -12207,7 +12207,7 @@ class TriangleMultiplication(Module):
         # and sent every trimul of the process to the host join. Reserve it here, and if it does
         # not fit beside the norm, drop the norm for the row blocks, which do not hold one.
         x_out_pre, keep_chunks = None, False
-        if (large_seq and _TRIMUL_BACK_INTO and not _TRIMUL_RAW_CHANNEL_MOVES
+        if ("y" not in _trimul_tail.T1_L1_BACK and large_seq and _TRIMUL_BACK_INTO and not _TRIMUL_RAW_CHANNEL_MOVES
                 and not _host_concat(x) and Hr == H):
             from tt_bio.size_limits import is_alloc_refusal
             # Reserve it in the dtype the move will write. Under `pair_x8t` that is bfp8, and a bf16 reservation was
@@ -12798,7 +12798,15 @@ class TriangleMultiplication(Module):
                     # taking the deferred transpose as ttnn.matmul would; it declines (None) where b[c]
                     # does not fit or a layout is not its own.
                     x_chunk = None
-                    if _trimul_bres_serves(out_mc, program_config, prod(list(a_chunk.shape)[:-2])):
+                    # The normal 512 probe preserves both bfp8 roundings. x8 checks the
+                    # original DRAM route, then only the storage of those tiles changes.
+                    back_l1 = _trimul_tail.T1_L1_BACK
+                    if back_l1 and (branch != "t1" or back_l1 not in ("x", "y", "xy")
+                                    or tuple(a_chunk.shape) != (1, 128, 512, 512)
+                                    or _trimul_tail.T1_L1_OUTPUT not in ("", "b")
+                                    or not x8(out_mc) or not self._x8t_out()):
+                        raise ValueError("unsupported triangle back placement experiment")
+                    if not back_l1 and _trimul_bres_serves(out_mc, program_config, prod(list(a_chunk.shape)[:-2])):
                         x_chunk = _bmm_res.matmul(
                             a_chunk, b_chunk,
                             compute_kernel_config=_trimul_bres_ckc(self.compute_kernel_config),
@@ -12814,13 +12822,16 @@ class TriangleMultiplication(Module):
                         in_l1 = lambda t: t.memory_config().buffer_type == ttnn.BufferType.L1  # noqa: E731
                         live = sum(_l1_bank_share(t.shape, 4 if t.dtype == ttnn.float32 else 2)
                                    for t in (a_chunk, b_chunk) if in_l1(t))
-                        if out_mc.buffer_type == ttnn.BufferType.L1:
+                        if "x" in back_l1:
+                            # 1024 mantissas and 64 shared exponents per tile.
+                            live += _l1_bank_share(a_chunk.shape, 1) // 1024 * 1088
+                        elif out_mc.buffer_type == ttnn.BufferType.L1:
                             live += _l1_bank_share(a_chunk.shape, 2)
                         x_chunk = ttnn.matmul(
                             a_chunk,
                             b_chunk,
                             compute_kernel_config=_trimul_einsum_ckc(self.compute_kernel_config),
-                            memory_config=out_mc,
+                            memory_config=ttnn.L1_MEMORY_CONFIG if "x" in back_l1 else out_mc,
                             program_config=program_config if not live else
                             _triangle_mul_program_config(seq_len_tiles, _trimul_ibw_full(),
                                                          _trimul_subblock(), not large_seq, live),
@@ -12842,6 +12853,8 @@ class TriangleMultiplication(Module):
                     # see `_TRIMUL_OUT_MOVE_DRAM`, where the same shortcut is a measured loss
                     # for that op's forced 64-byte stores.
                     back_mc, one_pass, into = moves(x_chunk)
+                    if back_l1 and not into:
+                        raise ValueError("placement probe needs the packed move back")
                     if (into and af2 and cm_on and x_cm is None and x_out is not None
                             and c_done + int(x_chunk.shape[1]) == self._hidden
                             and _trimul_tail.t2cm_fit(self.out_p_weight, True, _trimul_tail._extra_bits(cm_ex),
@@ -12876,7 +12889,8 @@ class TriangleMultiplication(Module):
                         if x_out is None:
                             x_out = ttnn.allocate_tensor_on_device(
                                 ttnn.Shape([int(x_chunk.shape[0]), H, H, self._hidden]), out_dt,
-                                ttnn.TILE_LAYOUT, self.device, back_mc)
+                                ttnn.TILE_LAYOUT, self.device,
+                                ttnn.L1_MEMORY_CONFIG if "y" in back_l1 else back_mc)
                         if (c_done + int(x_chunk.shape[1]) == self._hidden and self._t2_serves(
                                 g_out_fused, x_norm_in, H, add_to_input)
                                 and _trimul_tail.t2m_eligible(x_chunk, x_out, c_done) is None):
