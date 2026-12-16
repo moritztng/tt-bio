@@ -18396,9 +18396,11 @@ class AdaLN(Module):
                 return out
         if self.atom_level:
             a = ttnn.to_memory_config(a, memory_config=memory_config)
+        mt = prod(int(d) for d in tuple(a.padded_shape)[:-1]) // 32
         tok_l1 = (not self.atom_level and lever("dit_act_l1") and a.dtype == ttnn.bfloat16
                   and isinstance(s_terms, _SigTerms) and isinstance(s_terms[0], _ColWin)
                   and dtype in (None, ttnn.bfloat16)
+                  and not (lever("dit_shard") and 64 < mt < 128)
                   and _l1_fits(_padded_bytes(a.shape, 2), 6.0, _DIT_L1_RESERVE))
         a = ttnn.layer_norm(
             a, epsilon=1e-5, compute_kernel_config=self.compute_kernel_config,
@@ -18528,7 +18530,7 @@ class ConditionedTransitionBlock(Module):
             mc = _atom_l1(hid_shape, a.dtype) if len(a.shape) == 4 else None
         else:   # dit_tl1: three hidden products live at once
             mc = (ttnn.L1_MEMORY_CONFIG if lever("dit_tl1") and _l1_fits(_padded_bytes(hid_shape, 2), 3.0,
-                                                                         _PAIR_L1_CONSUMER_RESERVE) else None)
+                                                                         _DIT_L1_RESERVE) else None)
         a_swish = ttnn.linear(
             a,
             self.swish_weight,
@@ -18936,7 +18938,7 @@ class DiffusionTransformer(Module):
         mt = prod(int(d) for d in tuple(s.padded_shape)[:-1]) // 32
         kt = int(s.padded_shape[-1]) // 32
         nt = (2 * self.dim) // 32
-        if mt <= 64 or kt % 2 != 0 or (2 * self.dim) % 32 != 0:
+        if mt < 128 or kt % 2 != 0 or (2 * self.dim) % 32 != 0:
             return None
         lay_bytes = _padded_bytes(tuple(s.shape)[:-1] + (2 * self.dim,), 2)
         if not _l1_fits(lay_bytes, 3.5, _DIT_L1_RESERVE):
