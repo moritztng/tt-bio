@@ -156,9 +156,12 @@ def split_rows(m, ncores):
 
 def unit_split(m, ncores, fine=False):
     """`split_rows` for m rows that run in 16-row units (TR, HM): [(first row, rows)] per core, cut every SPLIT rows, or
-    with SPLIT 0 every 2 where `fine` and whole units leave the busiest core 1.2x the mean or more, else 16."""
+    with SPLIT 0 every 2 where `fine`, every core gets a whole unit and whole units leave the busiest core 1.2x the mean
+    or more, else 16. With fewer units than cores each core already holds at most one, and cutting them only adds
+    partial-unit reads: 224 tokens (98 units) read 0.313 ms whole against 0.352 cut on the ending call."""
     assert SPLIT in (0, 2, 4, 8, 16), f"triatt_ln.SPLIT {SPLIT}: 0 or a 2-row multiple that divides 16 (64 B pieces)"
-    cut = SPLIT or (2 if fine and 5 * 16 * -(-m // (16 * ncores)) * ncores >= 6 * m else 16)
+    units = m // 16
+    cut = SPLIT or (2 if fine and units >= ncores and 5 * 16 * -(-units // ncores) * ncores >= 6 * m else 16)
     return [(cut * a, cut * n) for a, n in split_rows(m // cut, ncores)]
 
 

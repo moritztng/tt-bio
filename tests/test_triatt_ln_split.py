@@ -1,5 +1,6 @@
 """`triatt_ln.unit_split`: the TR / HM row split covers every row once in whole pieces of its cut (2 rows = 64 B of a
-half tile at the finest), and the fine cut is taken only where whole units leave the busiest core >= 1.2x the mean."""
+half tile at the finest), and the fine cut is taken only where every core gets a whole unit and whole units leave the
+busiest core >= 1.2x the mean."""
 import pytest
 
 pytest.importorskip("ttnn")
@@ -19,7 +20,8 @@ def test_split_covers_rows_once(monkeypatch, split, S):
         t += n
 
 
-@pytest.mark.parametrize("S,busiest", [(256, 18), (320, 28), (384, 40), (448, 54), (512, 80), (640, 112), (1024, 288)])
+@pytest.mark.parametrize("S,busiest", [(192, 16), (224, 16), (256, 18), (320, 28), (384, 40), (448, 54), (512, 80),
+                                       (640, 112), (1024, 288)])
 def test_fine_cut_only_on_a_skewed_split(monkeypatch, S, busiest):
     monkeypatch.setattr(TL, "SPLIT", 0)
     m = S * (S // 32)
