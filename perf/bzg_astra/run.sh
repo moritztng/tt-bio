@@ -1,0 +1,33 @@
+#!/bin/bash
+# Called from the worktree on pc. Stage the commit first with "run.sh stage".
+# "run.sh check 12" does no timing. Only use "run.sh time 12" in our timing window.
+set -euo pipefail
+row=bzg-astra-trunk
+root=/home/ttuser/bzg/$row
+d=$HOME/.coworker
+ssh33=$d/scripts/glx33.sh
+mode=${1:?stage, check or time}
+chip=${2:-}
+rev=$(git rev-parse HEAD)
+tree=$root/$rev
+if [[ $mode == stage ]]; then
+    git archive --format=tar.gz HEAD tt_bio perf/clocksample.py perf/bzg_astra pyproject.toml |
+        "$ssh33" "mkdir -p $tree && tar -xzf - -C $tree"
+    exit
+fi
+[[ $mode =~ ^(check|time)$ && $chip =~ ^1[2345]$ ]] || exit 2
+if ! grep -Eq "^12-15[[:space:]]+$row([[:space:]]|$)" "$d/state/bzg/HOLDER"; then
+    echo "Missing assignment for chips 12-15" >&2
+    exit 3
+fi
+"$ssh33" 'fuser /dev/tenstorrent/* 2>/dev/null | wc -w; who; tail -3 /mnt/tt-data/pod_lock/claim'
+rc=0
+"$ssh33" "cd $tree && bash perf/bzg_astra/remote.sh $mode $chip" || rc=$?
+if [[ $rc == 91 ]]; then
+    # A single alert for all four independent guards.
+    if mkdir "$d/state/bzg/$row-foreign-$rev" 2>/dev/null; then
+        bash "$d/tg.sh" send "Another user appeared on Galaxy .33. I stopped the Boltz-2 trunk experiment."
+        bash "$d/tg.sh" ask "I recommend leaving Galaxy .33 idle. When may we resume the Boltz-2 trunk tests?" --asker "$row"
+    fi
+fi
+exit "$rc"

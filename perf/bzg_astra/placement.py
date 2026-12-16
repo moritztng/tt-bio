@@ -4,6 +4,7 @@ Run on one reserved Galaxy chip. Each timed call consumes a fresh copy of the
 same input. Copies, host validation and compilation are outside the timer.
 """
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -93,18 +94,22 @@ def run(args):
                     continue
                 if y is not x or (TT.T1_STATS[0], TT.T2_STATS[0]) != (t1 + 1, t2 + 1):
                     raise RuntimeError(f"unserved {arm}: {TT.REJECTS}, {TT.T1_WHY}")
-                actual = ttnn.to_torch(y).reshape(z.shape).double()
+                raw = ttnn.to_torch(y).reshape(z.shape).contiguous()
+                digest = hashlib.sha256(raw.view(torch.uint8).numpy()).hexdigest()
+                actual = raw.double()
                 ttnn.deallocate(y)
                 if arm == "dram":
                     control = actual
                 diff = actual - z - ref
                 error = float(diff.norm() / ref.norm())
-                emit("check", arm=arm, ending=ending, rel_rms=error, max_abs=float(diff.abs().max()),
+                emit("check", arm=arm, ending=ending, sha256=digest, rel_rms=error, max_abs=float(diff.abs().max()),
                      identical=torch.equal(actual, control), rows=TT.t1_rows(32, 256, grid[0] * grid[1]))
                 if not error < 0.03 or (not arm.startswith("ab") and not torch.equal(actual, control)):
                     raise RuntimeError(f"incorrect result in {arm}")
                 live.append(arm)
             del ref, actual, diff, control
+            if args.check_only:
+                continue
             samples = {arm: [] for arm in live}
             for rep in range(args.reps + 1):
                 for arm in (live if rep % 2 == 0 else live[::-1]):
@@ -117,6 +122,8 @@ def run(args):
                         mod(x, m, add_to_input=True)
                         if i == args.calls // 2:
                             clock = clocksample._sysfs_reading()[0][0]
+                            if not 0 < clock < 2000:
+                                raise RuntimeError(f"invalid device clock {clock}")
                     ttnn.synchronize_device(dev)
                     ms = (time.perf_counter_ns() - start) / (1e6 * args.calls)
                     if (TT.T1_STATS[0] - t1, TT.T2_STATS[0] - t2) != (args.calls, args.calls):
@@ -149,6 +156,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--arms", nargs="+", choices=("a", "b", "g", "ab", "dram4", "dram_2x2", "ab_2x2"),
                         default=["a", "b", "g", "dram4", "dram_2x2", "ab", "ab_2x2"])
+    parser.add_argument("--check-only", action="store_true", help="compile and validate without timing")
     parser.add_argument("--calls", type=int, default=12)
     parser.add_argument("--reps", type=int, default=8)
     args = parser.parse_args()
