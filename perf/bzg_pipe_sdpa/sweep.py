@@ -174,6 +174,14 @@ def main() -> int:
     mods = {"sdpa": (ST, SDPA, a.sdpa), "ln": (TL, LN, a.ln)}
     saved_io = []
     ref = torch.load(a.ref) if a.ref else None
+    if ref is not None:   # replay the reference run's own x (the fold upstream may differ), same dtype / layout / memory
+        for ci, (ar, kw) in enumerate(caps["ln"]):
+            x = ar[0]
+            out[f"ln_c{ci}_fold_input_equal_ref"] = bool(torch.equal(host(x), ref[ci]["in"][0]))
+            xr = ttnn.from_torch(ref[ci]["in"][0], dtype=x.dtype, layout=x.layout, device=dev, memory_config=x.memory_config())
+            assert torch.equal(host(xr), ref[ci]["in"][0])
+            caps["ln"][ci] = ((xr,) + tuple(ar[1:]), kw)
+            ttnn.deallocate(x)
     res = out.setdefault("sweep", {})
     for name in ("sdpa", "ln"):
         if name not in kernels:
@@ -203,7 +211,6 @@ def main() -> int:
                     else:   # every pass must agree, not just the last
                         row[f"c{ci}_equal"] = row.get(f"c{ci}_equal", True) and bool(same(h, base[ci]))
                     if name == "ln" and ref is not None:
-                        row[f"c{ci}_input_equal_ref"] = bool(torch.equal(host(ar[0]), ref[ci]["in"][0]))
                         row[f"c{ci}_equal_ref"] = row.get(f"c{ci}_equal_ref", True) and bool(same(h, ref[ci]["out"]))
                     if owned is not None:
                         free(owned)
