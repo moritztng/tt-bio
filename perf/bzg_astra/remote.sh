@@ -65,15 +65,9 @@ elif [[ $mode == warm || $mode == fold ]]; then
     echo "results=$out"
     opts=(--arm "$arm" --tree "$PWD" --model boltz2 --target cfcb --size 512 --trace --steps 200 --samples 1 --recycles 3
           --label "$mode-$chip" --repeat "$repeat" --out "$out")
-elif [[ $mode == check ]]; then
-    opts=(--check-only --arms)
-    case $chip in
-        12) opts+=(a b);;
-        13|14|15) opts+=(split8_n8_mc_b+xy ps_split8_n8_mc_b+xy gm_split8_n8_mc_b+xy);;
-    esac
 else
-    opts=(--arms b+xy mc_b+xy rows8_b+xy split_b+xy split8_b+xy split8_n8_b+xy
-          split8_n8_mc_b+xy split4_n8_mc_b+xy ps_split8_n8_mc_b+xy gm_split8_n8_mc_b+xy)
+    opts=(--arms split4_n8_mc_b+xy ps_split4_{n4,n8,n16,n32,flush,prefetch,ln,pipe,wide}_mc_b+xy)
+    if [[ $mode == check ]]; then opts=(--check-only "${opts[@]}"); fi
 fi
 guard || exit 91
 setsid timeout -k 15 "$limit" taskset -c "$chip,$((chip+32))" "$py" -u "$driver" "${opts[@]}" &

@@ -18,7 +18,20 @@ sys.path[:0] = [str(ROOT), str(ROOT / "perf")]
 N, C = 512, 128
 # Keep placement and K blocking fixed. Vary work per core, the second gather
 # engine, tiles per barrier, then the source of resident weights.
-SCHEDULES = ("rows8", "split", "split8", "split8_n8", "split8_n8_mc", "split4_n8_mc",
+# Four rows is the minimum legal item. Isolate synchronization costs at
+# that size before combining changes. (tiles/barrier, write flush, z prefetch, LN block)
+FOUR_ROW = {
+    "ps_split4_n4_mc": (4, 0, 2, 1),
+    "ps_split4_n8_mc": (8, 0, 2, 1),
+    "ps_split4_n16_mc": (16, 0, 2, 1),
+    "ps_split4_n32_mc": (32, 0, 2, 1),
+    "ps_split4_flush_mc": (8, 1, 2, 1),
+    "ps_split4_prefetch_mc": (8, 0, 4, 1),
+    "ps_split4_ln_mc": (8, 0, 2, 4),
+    "ps_split4_pipe_mc": (8, 1, 4, 4),
+    "ps_split4_wide_mc": (16, 1, 4, 4),
+}
+SCHEDULES = (*FOUR_ROW,"rows8", "split", "split8", "split8_n8", "split8_n8_mc", "split4_n8_mc",
              "fg_split8_n8_mc", "ps_split8_n8_mc", "gm_split8_n8_mc", "mc")
 SCHEDULE_ARMS = tuple(f"{name}_b+xy" for name in SCHEDULES)
 ARMS = ("a", "b", "g", "ab", "dram4", "dram_2x2", "ab_2x2",
@@ -197,9 +210,11 @@ def select(engine, tt, arm):
     tt.T1_GMASK = placement.startswith("gm_")
     tt.T1_FG = placement.startswith("fg")
     tt.T1_PSIG = int(tt.T1_FG or tt.T1_GMASK or placement.startswith("ps_"))
-    placement = placement.removeprefix("gm_").removeprefix("ps_")
+    four = FOUR_ROW.get(placement)
+    nb, tt.T1_WFL, tt.T1_ZPRE, tt.T1_LN_BLK = four or (0, 0, 2, 1)
+    placement = "split4" if four else placement.removeprefix("gm_").removeprefix("ps_")
     tt.T1_SPLIT = int("split" in placement)
-    tt.T1_NB = 8 if "_n8" in placement else 0
+    tt.T1_NB = nb or (8 if "_n8" in placement else 0)
     placement = placement.removesuffix("_mc").removesuffix("_n8")
     tt.T1_L1_OUTPUT = "b" if arm.endswith("_b") else (placement if placement in ("a", "b", "g", "ab") else "")
     tt.T1_ROWS = {"ab": 4, "dram4": 4, "split4": 4, "rows8": 8, "split8": 8, "fg_split8": 8}.get(placement, 0)

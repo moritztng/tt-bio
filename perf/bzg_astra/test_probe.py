@@ -113,3 +113,19 @@ def test_grade_only_records_a_verified_512_dispatch(register):
         module(x, skip=True)
     assert recorded == [(spec.split(":")[0], "served")]
     assert not module.mask01 and not tt.T1_L1_OUTPUT and tt.T1_SPLIT == {(12, 16, 12): 1}
+
+
+@pytest.mark.parametrize("schedule", placement.FOUR_ROW)
+def test_four_row_pipeline_resets_between_arms(schedule):
+    engine = SimpleNamespace(set_trimul_subblock=lambda subblock: None)
+    tt = SimpleNamespace()
+    tt.t1_dm = lambda *args: (tt.T1_NB, True)
+    arm = f"{schedule}_b+xy"
+    assert arm in placement.ARMS
+    placement.select(engine, tt, arm)
+    assert (tt.T1_ROWS, tt.T1_SPLIT, tt.T1_MCAST, tt.T1_PSIG) == (4, 1, 1, 1)
+    assert (tt.T1_NB, tt.T1_WFL, tt.T1_ZPRE, tt.T1_LN_BLK) == placement.FOUR_ROW[schedule]
+    assert (tt.T1_L1_OUTPUT, tt.T1_L1_BACK) == ("b", "xy")
+    placement.select(engine, tt, "dram")
+    assert (tt.T1_NB, tt.T1_WFL, tt.T1_ZPRE, tt.T1_LN_BLK) == (0, 0, 2, 1)
+    assert (tt.T1_ROWS, tt.T1_SPLIT, tt.T1_MCAST, tt.T1_PSIG) == (0, 0, 1, 0)
