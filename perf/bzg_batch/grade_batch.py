@@ -197,7 +197,7 @@ def main() -> int:
                 sdir.mkdir(exist_ok=True)
                 metrics = {}
                 if pred is not None and not pred.get("exception"):
-                    metrics, _best = write_result(pred, batches[i], structs[i], sdir, "cif", False, False, False, 8.0)
+                    metrics = write_result(pred, batches[i], structs[i], sdir, "cif", False, False, False, 8.0)[0] or {}
                 c = pred["coords"].detach().float().cpu() if pred is not None and pred.get("coords") is not None else None
                 finite = bool(c is not None and torch.isfinite(c).all().item())
                 log(ev="rep", input=name, seed=sd, kind="warm", arch=arch, b=width, row=i % max(width, 1),
