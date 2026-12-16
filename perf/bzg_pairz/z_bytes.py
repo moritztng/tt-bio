@@ -147,6 +147,11 @@ def f64_ref(kind):
     return z[0] + (u if kind == "start" else u.transpose(0, 1))
 
 
+def shrink(a, ref):
+    """Signed bias toward zero, mean((a - ref) * sign(ref)) / rms(ref): < 0 means the result shrinks |z| (truncation)."""
+    return round(float(((a.double() - ref) * ref.sign()).mean() / ref.pow(2).mean().sqrt()), 6)
+
+
 def rel(a, ref):
     return round(float((a.double() - ref).pow(2).mean().sqrt() / ref.pow(2).mean().sqrt()), 5)
 ARMS = {"bf16": B16, "bfp8": B8}
@@ -186,6 +191,7 @@ for kind in KINDS:
         if kind in ("start", "tail"):
             r64 = f64_ref(kind)
             rec["rel_rms_f64"] = {a: rel(v.reshape(r64.shape), r64) for a, v in got.items()}
+            rec["shrink_f64"] = {a: shrink(v.reshape(r64.shape), r64) for a, v in got.items()}
             # the grade's emulation (tenstorrent._pz8, lever pair_b8emu) applied to the bf16 tail's result: how close
             # it lands to what the bfp8 tail itself writes is how faithfully the emulated grade stands for the lever
             base = T._LEVERS
@@ -201,7 +207,8 @@ for kind in KINDS:
                 k8 = got["bfp8"].reshape(e.shape)
                 rec[f"emu_{how}"] = {"vs_bfp8_kernel": rel(e, k8.double()), "equal": bool(torch.equal(e, k8)),
                                      "frac_differ": round(float((e != k8).float().mean()), 5),
-                                     "rel_rms_f64": rel(e.reshape(r64.shape), r64)}
+                                     "rel_rms_f64": rel(e.reshape(r64.shape), r64),
+                                     "shrink_f64": shrink(e.reshape(r64.shape), r64)}
             rec["f64_floor"] = {a: rel(ttnn.to_torch(ttnn.from_torch(r64.float()[None], dtype=d,
                                                                       layout=ttnn.TILE_LAYOUT)).reshape(r64.shape), r64)
                                 for a, d in ARMS.items()}
