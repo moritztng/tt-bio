@@ -65,6 +65,9 @@ def main() -> int:
     ap.add_argument("--steps", type=int, default=200)
     ap.add_argument("--fixture", default=str(FIXTURE))
     ap.add_argument("--prep", choices=("once", "per-block"), default="per-block")
+    ap.add_argument("--legacy-rng", action="store_true",
+                    help="control arm: featurise off the global torch RNG, as main does before the "
+                         "seeded-featurisation fix (wk/bzg-b8-firstblock)")
     ap.add_argument("--tag", required=True, help="name of this process, e.g. p1_c16")
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
@@ -87,6 +90,11 @@ def main() -> int:
     patch_boltz2_cfg(diffusion_trace=None)      # shipped default, as the serving loop runs it
     _E.set_progress(lambda *x, **k: None)
     get_device()
+    if a.legacy_rng:
+        from tt_bio.data.featurizer import Boltz2Featurizer
+        _process = Boltz2Featurizer.process
+        Boltz2Featurizer.process = (
+            lambda self, *args, **kw: _process(self, *args, **{**kw, "conformer_gen": None}))
 
     work = Path(tempfile.mkdtemp(prefix="bzg-b8det-"))
     paths = _variants(_sequence(Path(a.fixture)), a.width, work)
@@ -107,7 +115,7 @@ def main() -> int:
     out = {"doc": "bzg-b8-determinism: per-fold digests of every B=8 block in one process",
            "tag": a.tag, "host": socket.gethostname(), "visible": os.environ.get("TT_VISIBLE_DEVICES"),
            "pid": os.getpid(), "width": a.width, "blocks": a.blocks, "seed": a.seed,
-           "recycles": a.recycles, "steps": a.steps, "prep": a.prep, "arch": arch_name(),
+           "recycles": a.recycles, "steps": a.steps, "prep": a.prep, "arch": arch_name(), "legacy_rng": a.legacy_rng,
            "git": subprocess.run(["git", "-C", str(ROOT), "rev-parse", "--short", "HEAD"],
                                  capture_output=True, text=True).stdout.strip(),
            "load_s": round(time.time() - t0, 2),
