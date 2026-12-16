@@ -1,0 +1,4 @@
+s3: n=33 median delta -0.39 s/fold (5 samples), mean -0.46, median speedup 1.017x, AICLK median 1325 (min of medians 1318)
+s13: n=33 median delta -2.46 s/fold (5 samples), mean -2.52, median speedup 1.112x, AICLK median 1318 (min of medians 1312)
+s134: n=33 median delta -3.21 s/fold (5 samples), mean -3.27, median speedup 1.152x, AICLK median 1318 (min of medians 1312)
+base AICLK medians 1312 1325 1331
