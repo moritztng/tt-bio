@@ -17010,6 +17010,27 @@ def _z_residual(z: ttnn.Tensor, zc: ttnn.Tensor, update: ttnn.Tensor, wide: bool
 _LAYER_TAP_CALL = [0]
 
 
+#: Lever `pair_b8emu` (grade only, slower, never in a shipped set): the accuracy of `pair_bfp8z` for a model whose
+#: kernels do not all take a bfloat8_b pair yet. z is rounded through bfloat8_b on entry to every PairformerLayer and
+#: after each of its five updates, written back into z's own bf16 buffer, so every kernel runs as shipped on values a
+#: bfp8 stream would hold. PAIR_B8EMU_OP picks the rounding: "typecast" (ttnn.typecast) or "pack" (an add of zero
+#: packed to bfloat8_b from the fp32 DEST, the pack the bfp8 tri-att tails use; perf/bzg_pairz/z_bytes.py `emu`).
+PAIR_B8EMU_OP = os.environ.get("TT_BIO_PAIR_B8EMU_OP", "pack")
+
+
+def _pz8(z):
+    if ops.taping() or not lever("pair_b8emu") or z.dtype != ttnn.bfloat16:
+        return z
+    mc = z.memory_config()
+    if PAIR_B8EMU_OP == "typecast":
+        q = ttnn.typecast(z, ttnn.bfloat8_b, memory_config=mc)
+    else:
+        q = ttnn.add(z, 0.0, dtype=ttnn.bfloat8_b, memory_config=mc)
+    ttnn.typecast(q, ttnn.bfloat16, memory_config=mc, output_tensor=z)
+    ttnn.deallocate(q)
+    return z
+
+
 def _layer_tap(tag, t):
     """Fingerprint z after each op of the first TT_BIO_LAYER_TAP_CALLS (default 2) PairformerLayer calls.
 
@@ -17218,22 +17239,24 @@ class PairformerLayer(Module):
             # rows of z and z is freed before the upload, so a pair too big to sit beside its update
             # still runs (`_add_input`); everywhere else it is the in-place add this layer always ran.
             _LAYER_TAP_CALL[0] += 1
+            z = _pz8(z)
             _layer_tap("enter", z)
-            z = self.triangle_multiplication_start(z, mask, add_to_input=True)
+            z = _pz8(self.triangle_multiplication_start(z, mask, add_to_input=True))
             _layer_tap("tmul_out", z)
-            z = self.triangle_multiplication_end(z, mask, add_to_input=True)
+            z = _pz8(self.triangle_multiplication_end(z, mask, add_to_input=True))
             _layer_tap("tmul_in", z)
             if self.triangle_attention_start is not None:
                 zt = []   # z^T from the starting tail to the ending block (`triatt_tail_zt`), else unused
-                z = self.triangle_attention_start(z, attn_mask_start, add_to_input=True, zt=zt)
+                z = _pz8(self.triangle_attention_start(z, attn_mask_start, add_to_input=True, zt=zt))
                 _layer_tap("tatt_start", z)
-                z = self.triangle_attention_end(z, attn_mask_end, add_to_input=True, zt=zt)
+                z = _pz8(self.triangle_attention_end(z, attn_mask_end, add_to_input=True, zt=zt))
                 _layer_tap("tatt_end", z)
             # Same lever as the starting triangle attention: the residual reads this update back
             # immediately, so assembling the row blocks into L1 removes the write and the read.
             z = self.transition_z(
                 z, memory_config=_residual_update_memory_config(z.shape, z.dtype)
                 if _RESIDUAL_L1 else None, add_to_input=True)
+            z = _pz8(z)
             _layer_tap("transition", z)
         else:
             zc = _z_compute(z, wide)

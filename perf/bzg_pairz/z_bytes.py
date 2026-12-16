@@ -186,6 +186,22 @@ for kind in KINDS:
         if kind in ("start", "tail"):
             r64 = f64_ref(kind)
             rec["rel_rms_f64"] = {a: rel(v.reshape(r64.shape), r64) for a, v in got.items()}
+            # the grade's emulation (tenstorrent._pz8, lever pair_b8emu) applied to the bf16 tail's result: how close
+            # it lands to what the bfp8 tail itself writes is how faithfully the emulated grade stands for the lever
+            base = T._LEVERS
+            for how in ("pack", "typecast"):
+                T.PAIR_B8EMU_OP = how
+                ze = zput(kind, B16)
+                op(kind, ze, B16)
+                T._LEVERS = base | {"pair_b8emu"}
+                T._pz8(ze)
+                T._LEVERS = base
+                e = ttnn.to_torch(ze).float()
+                ttnn.deallocate(ze)
+                k8 = got["bfp8"].reshape(e.shape)
+                rec[f"emu_{how}"] = {"vs_bfp8_kernel": rel(e, k8.double()), "equal": bool(torch.equal(e, k8)),
+                                     "frac_differ": round(float((e != k8).float().mean()), 5),
+                                     "rel_rms_f64": rel(e.reshape(r64.shape), r64)}
             rec["f64_floor"] = {a: rel(ttnn.to_torch(ttnn.from_torch(r64.float()[None], dtype=d,
                                                                       layout=ttnn.TILE_LAYOUT)).reshape(r64.shape), r64)
                                 for a, d in ARMS.items()}
