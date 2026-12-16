@@ -15,6 +15,8 @@ TAG=${TAG:-g1}; LEV=${LEV:-+dit_cond_grid}
 OUT=${OUT:-$ROW/timing4}; mkdir -p "$OUT"
 cd "$T" || exit 1
 . perf/bzg_precision/pod_lib.sh
+# baseline the claim file, or every historical CLAIM line reads as a live intruder
+CLAIM_N0=$(wc -l < $CLAIM)
 log() { echo "$(date -u +%FT%TZ) $*"; }
 load() { cut -d' ' -f1 /proc/loadavg; }
 
