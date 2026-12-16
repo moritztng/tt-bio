@@ -2757,28 +2757,28 @@
       }
     },
     "p150a": {
-      "recorded": "2026-12-12",
+      "recorded": "2026-12-16",
       "host": "tt-quietbox",
-      "commit": "13484a93e",
+      "commit": "a322a98e0",
       "host_threads": 8,
       "models": {
         "boltz2": {
           "grid": "11x10",
-          "recorded": "2026-12-12",
+          "recorded": "2026-12-16",
           "host": "tt-quietbox",
-          "commit": "13484a93e",
+          "commit": "a322a98e0",
           "host_threads": 8,
           "runtime_s": {
-            "256": 8.1,
-            "512": 13.1,
-            "640": 16.5,
-            "768": 21.0,
-            "896": 27.8,
-            "1024": 34.0,
-            "1152": 51.7,
-            "1280": 61.4,
-            "1408": 83.8,
-            "1536": 97.7
+            "256": 7.6,
+            "512": 10.8,
+            "640": 14.5,
+            "768": 18.3,
+            "896": 23.5,
+            "1024": 29.1,
+            "1152": 37.1,
+            "1280": 43.3,
+            "1408": 62.2,
+            "1536": 62.8
           },
           "levers": {
             "256": {
@@ -3076,10 +3076,11 @@
               },
               "TRANSITION_H_CHUNK": {
                 "resolved": "16",
-                "served": 280,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "stats"
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "unreached: transition_ws (Boltz-2's Blackhole normal set since 864081c67) runs every pair transition whose update goes to DRAM as one pair_swiglu_ws program, and ws_l1dest (Blackhole normal since 5303870fa) sends the L1-destination updates below 640 through the same program, so the row-chunked Transition this counts is never called at any rung. Graded as the S1+S4 stack on 44 paired folds: top pose 0.854 A CA vs a 1.479 A seed floor, docking 24 -> 24. Falsifier: calls here mean ws declined a shape [carried from p300c]"
               },
               "TRIATT_SDPA_HIFI": {
                 "resolved": "none",
@@ -3140,10 +3141,10 @@
                 "how": "stats"
               },
               "TRIMUL_IN_PROJ_DUAL_NOC": {
-                "resolved": "True",
-                "served": 560,
-                "declined": 0,
-                "frac": 1.0,
+                "resolved": "not-imported",
+                "served": null,
+                "declined": null,
+                "frac": null,
                 "how": "stats"
               },
               "ADALN_S_HOIST": {
@@ -3225,17 +3226,19 @@
               },
               "REBLOCK_PERMUTE_GATED": {
                 "resolved": "True",
-                "served": 1120,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "stats"
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "retired by 698266c51/8e3df4023 (WH normal runs trimul_t1/t2, which bypasses the reblock-permute path; 44-fold grade PASS); 0 calls at every size is the intended state [carried from tt-galaxy-wh-l] [carried from p300c]"
               },
               "TRIMUL_MASK_AFTER_MOVE": {
                 "resolved": "True",
-                "served": 1120,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "stats-shared"
+                "frac": 0.0,
+                "how": "stats-shared",
+                "reason": "retired by 698266c51/8e3df4023 (WH normal runs trimul_t1/t2, which bypasses the mask-after-move path; 44-fold grade PASS); 0 calls at every size is the intended state [carried from tt-galaxy-wh-l] [carried from p300c]"
               },
               "TRIATT_PERSISTENT_MASK": {
                 "resolved": "True",
@@ -3372,10 +3375,11 @@
               },
               "TRANSITION_H_CHUNK": {
                 "resolved": "16",
-                "served": 280,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "stats"
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "unreached: transition_ws (Boltz-2's Blackhole normal set since 864081c67) runs every pair transition whose update goes to DRAM as one pair_swiglu_ws program, and ws_l1dest (Blackhole normal since 5303870fa) sends the L1-destination updates below 640 through the same program, so the row-chunked Transition this counts is never called at any rung. Graded as the S1+S4 stack on 44 paired folds: top pose 0.854 A CA vs a 1.479 A seed floor, docking 24 -> 24. Falsifier: calls here mean ws declined a shape [carried from p300c]"
               },
               "TRIATT_SDPA_HIFI": {
                 "resolved": "none",
@@ -3436,10 +3440,10 @@
                 "how": "stats"
               },
               "TRIMUL_IN_PROJ_DUAL_NOC": {
-                "resolved": "True",
-                "served": 560,
-                "declined": 0,
-                "frac": 1.0,
+                "resolved": "not-imported",
+                "served": null,
+                "declined": null,
+                "frac": null,
                 "how": "stats"
               },
               "ADALN_S_HOIST": {
@@ -3521,17 +3525,19 @@
               },
               "REBLOCK_PERMUTE_GATED": {
                 "resolved": "True",
-                "served": 1120,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "stats"
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "retired by 698266c51/8e3df4023 (WH normal runs trimul_t1/t2, which bypasses the reblock-permute path; 44-fold grade PASS); 0 calls at every size is the intended state [carried from tt-galaxy-wh-l] [carried from p300c]"
               },
               "TRIMUL_MASK_AFTER_MOVE": {
                 "resolved": "True",
-                "served": 1120,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "stats-shared"
+                "frac": 0.0,
+                "how": "stats-shared",
+                "reason": "retired by 698266c51/8e3df4023 (WH normal runs trimul_t1/t2, which bypasses the mask-after-move path; 44-fold grade PASS); 0 calls at every size is the intended state [carried from tt-galaxy-wh-l] [carried from p300c]"
               },
               "TRIATT_PERSISTENT_MASK": {
                 "resolved": "True",
@@ -3737,10 +3743,10 @@
                 "how": "stats"
               },
               "TRIMUL_IN_PROJ_DUAL_NOC": {
-                "resolved": "True",
-                "served": 560,
-                "declined": 0,
-                "frac": 1.0,
+                "resolved": "not-imported",
+                "served": null,
+                "declined": null,
+                "frac": null,
                 "how": "stats"
               },
               "ADALN_S_HOIST": {
@@ -3822,17 +3828,19 @@
               },
               "REBLOCK_PERMUTE_GATED": {
                 "resolved": "True",
-                "served": 1120,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "stats"
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "retired by 698266c51/8e3df4023 (WH normal runs trimul_t1/t2, which bypasses the reblock-permute path; 44-fold grade PASS); 0 calls at every size is the intended state [carried from tt-galaxy-wh-l] [carried from p300c]"
               },
               "TRIMUL_MASK_AFTER_MOVE": {
                 "resolved": "True",
-                "served": 1120,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "stats-shared"
+                "frac": 0.0,
+                "how": "stats-shared",
+                "reason": "retired by 698266c51/8e3df4023 (WH normal runs trimul_t1/t2, which bypasses the mask-after-move path; 44-fold grade PASS); 0 calls at every size is the intended state [carried from tt-galaxy-wh-l] [carried from p300c]"
               },
               "TRIATT_PERSISTENT_MASK": {
                 "resolved": "True",
@@ -4038,10 +4046,10 @@
                 "how": "stats"
               },
               "TRIMUL_IN_PROJ_DUAL_NOC": {
-                "resolved": "True",
-                "served": 560,
-                "declined": 0,
-                "frac": 1.0,
+                "resolved": "not-imported",
+                "served": null,
+                "declined": null,
+                "frac": null,
                 "how": "stats"
               },
               "ADALN_S_HOIST": {
@@ -4123,17 +4131,19 @@
               },
               "REBLOCK_PERMUTE_GATED": {
                 "resolved": "True",
-                "served": 1120,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "stats"
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "retired by 698266c51/8e3df4023 (WH normal runs trimul_t1/t2, which bypasses the reblock-permute path; 44-fold grade PASS); 0 calls at every size is the intended state [carried from tt-galaxy-wh-l] [carried from p300c]"
               },
               "TRIMUL_MASK_AFTER_MOVE": {
                 "resolved": "True",
-                "served": 1120,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "stats-shared"
+                "frac": 0.0,
+                "how": "stats-shared",
+                "reason": "retired by 698266c51/8e3df4023 (WH normal runs trimul_t1/t2, which bypasses the mask-after-move path; 44-fold grade PASS); 0 calls at every size is the intended state [carried from tt-galaxy-wh-l] [carried from p300c]"
               },
               "TRIATT_PERSISTENT_MASK": {
                 "resolved": "True",
@@ -4339,10 +4349,10 @@
                 "how": "stats"
               },
               "TRIMUL_IN_PROJ_DUAL_NOC": {
-                "resolved": "True",
-                "served": 560,
-                "declined": 0,
-                "frac": 1.0,
+                "resolved": "not-imported",
+                "served": null,
+                "declined": null,
+                "frac": null,
                 "how": "stats"
               },
               "ADALN_S_HOIST": {
@@ -4424,17 +4434,19 @@
               },
               "REBLOCK_PERMUTE_GATED": {
                 "resolved": "True",
-                "served": 1120,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "stats"
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "retired by 698266c51/8e3df4023 (WH normal runs trimul_t1/t2, which bypasses the reblock-permute path; 44-fold grade PASS); 0 calls at every size is the intended state [carried from tt-galaxy-wh-l] [carried from p300c]"
               },
               "TRIMUL_MASK_AFTER_MOVE": {
                 "resolved": "True",
-                "served": 1120,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "stats-shared"
+                "frac": 0.0,
+                "how": "stats-shared",
+                "reason": "retired by 698266c51/8e3df4023 (WH normal runs trimul_t1/t2, which bypasses the mask-after-move path; 44-fold grade PASS); 0 calls at every size is the intended state [carried from tt-galaxy-wh-l] [carried from p300c]"
               },
               "TRIATT_PERSISTENT_MASK": {
                 "resolved": "True",
@@ -4640,10 +4652,10 @@
                 "how": "stats"
               },
               "TRIMUL_IN_PROJ_DUAL_NOC": {
-                "resolved": "True",
-                "served": 1120,
-                "declined": 0,
-                "frac": 1.0,
+                "resolved": "not-imported",
+                "served": null,
+                "declined": null,
+                "frac": null,
                 "how": "stats"
               },
               "ADALN_S_HOIST": {
@@ -4680,24 +4692,18 @@
               "PAIR_PROJ_MINIMAL_MATMUL": {
                 "resolved": "True",
                 "served": 0,
-                "declined": 1120,
+                "declined": 0,
                 "frac": 0.0,
                 "how": "wrap",
-                "rejects": {
-                  "k_tiles=4:(4,4)": 1120
-                },
-                "reason": "declines all 1120 calls on k_tiles=4:(4,4) x1120: structurally out of scope for this model: the lever needs an 8-tile weight K dim and boltz-2's c_z=128 gives 4, so the key reads k_tiles=4 at every call it does see. Size-independent, so it biases no exponent [carried from p300c] [carried from rung 1024]"
+                "reason": "declines all 0 calls: structurally out of scope for this model: the lever needs an 8-tile weight K dim and boltz-2's c_z=128 gives 4, so the key reads k_tiles=4 at every call it does see. Size-independent, so it biases no exponent [carried from p300c] [carried from rung 1024]"
               },
               "TRIMUL_TAIL_F1": {
                 "resolved": "True",
                 "served": 0,
-                "declined": 560,
+                "declined": 0,
                 "frac": 0.0,
                 "how": "stats",
-                "rejects": {
-                  "k_tiles=4": 560
-                },
-                "reason": "declines all 560 calls on k_tiles=4 x560: declines every call on k_tiles=4: F1_BLOCK_KEYS allow-lists only (8, 8) and boltz-2's trimul tail weight resolves 4 K tiles from c_hidden, not from N, so F1 is inert on this model at every size. It reads 0 declined at 512-1024 on this card only because it is not offered there -- `fused_tail`'s one call site (tenstorrent.py:7048) is guarded by `g_out_fused is None` and the gate rides the in-projection at those rungs. Above 1024 g_out stops being fused, so the same inert lever becomes visible as a decline rather than as a dark cell. Falsifier: widening F1_BLOCK_KEYS to cover (4, *) makes served > 0 here and nowhere below 1152, which is the lever working rather than drift"
+                "reason": "declines all 0 calls: declines every call on k_tiles=4: F1_BLOCK_KEYS allow-lists only (8, 8) and boltz-2's trimul tail weight resolves 4 K tiles from c_hidden, not from N, so F1 is inert on this model at every size. It reads 0 declined at 512-1024 on this card only because it is not offered there -- `fused_tail`'s one call site (tenstorrent.py:7048) is guarded by `g_out_fused is None` and the gate rides the in-projection at those rungs. Above 1024 g_out stops being fused, so the same inert lever becomes visible as a decline rather than as a dark cell. Falsifier: widening F1_BLOCK_KEYS to cover (4, *) makes served > 0 here and nowhere below 1152, which is the lever working rather than drift"
               },
               "QKV_MM_CONFIG": {
                 "resolved": "True",
@@ -4724,24 +4730,26 @@
               },
               "REBLOCK_PERMUTE_BACK": {
                 "resolved": "True",
-                "served": 1120,
+                "served": 560,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
               },
               "REBLOCK_PERMUTE_GATED": {
                 "resolved": "True",
-                "served": 2240,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "stats"
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "retired by 698266c51/8e3df4023 (WH normal runs trimul_t1/t2, which bypasses the reblock-permute path; 44-fold grade PASS); 0 calls at every size is the intended state [carried from tt-galaxy-wh-l] [carried from p300c] [carried from rung 1024]"
               },
               "TRIMUL_MASK_AFTER_MOVE": {
                 "resolved": "True",
-                "served": 2240,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "stats-shared"
+                "frac": 0.0,
+                "how": "stats-shared",
+                "reason": "retired by 698266c51/8e3df4023 (WH normal runs trimul_t1/t2, which bypasses the mask-after-move path; 44-fold grade PASS); 0 calls at every size is the intended state [carried from tt-galaxy-wh-l] [carried from p300c] [carried from rung 1024]"
               },
               "TRIATT_PERSISTENT_MASK": {
                 "resolved": "True",
@@ -4942,10 +4950,10 @@
                 "how": "stats"
               },
               "TRIMUL_IN_PROJ_DUAL_NOC": {
-                "resolved": "True",
-                "served": 1120,
-                "declined": 0,
-                "frac": 1.0,
+                "resolved": "not-imported",
+                "served": null,
+                "declined": null,
+                "frac": null,
                 "how": "stats"
               },
               "ADALN_S_HOIST": {
@@ -4982,24 +4990,18 @@
               "PAIR_PROJ_MINIMAL_MATMUL": {
                 "resolved": "True",
                 "served": 0,
-                "declined": 1120,
+                "declined": 0,
                 "frac": 0.0,
                 "how": "wrap",
-                "rejects": {
-                  "k_tiles=4:(4,4)": 1120
-                },
-                "reason": "declines all 1120 calls on k_tiles=4:(4,4) x1120: structurally out of scope for this model: the lever needs an 8-tile weight K dim and boltz-2's c_z=128 gives 4, so the key reads k_tiles=4 at every call it does see. Size-independent, so it biases no exponent [carried from p300c] [carried from rung 1024]"
+                "reason": "declines all 0 calls: structurally out of scope for this model: the lever needs an 8-tile weight K dim and boltz-2's c_z=128 gives 4, so the key reads k_tiles=4 at every call it does see. Size-independent, so it biases no exponent [carried from p300c] [carried from rung 1024]"
               },
               "TRIMUL_TAIL_F1": {
                 "resolved": "True",
                 "served": 0,
-                "declined": 560,
+                "declined": 0,
                 "frac": 0.0,
                 "how": "stats",
-                "rejects": {
-                  "k_tiles=4": 560
-                },
-                "reason": "declines all 560 calls on k_tiles=4 x560: declines every call on k_tiles=4: F1_BLOCK_KEYS allow-lists only (8, 8) and boltz-2's trimul tail weight resolves 4 K tiles from c_hidden, not from N, so F1 is inert on this model at every size. It reads 0 declined at 512-1024 on this card only because it is not offered there -- `fused_tail`'s one call site (tenstorrent.py:7048) is guarded by `g_out_fused is None` and the gate rides the in-projection at those rungs. Above 1024 g_out stops being fused, so the same inert lever becomes visible as a decline rather than as a dark cell. Falsifier: widening F1_BLOCK_KEYS to cover (4, *) makes served > 0 here and nowhere below 1152, which is the lever working rather than drift"
+                "reason": "declines all 0 calls: declines every call on k_tiles=4: F1_BLOCK_KEYS allow-lists only (8, 8) and boltz-2's trimul tail weight resolves 4 K tiles from c_hidden, not from N, so F1 is inert on this model at every size. It reads 0 declined at 512-1024 on this card only because it is not offered there -- `fused_tail`'s one call site (tenstorrent.py:7048) is guarded by `g_out_fused is None` and the gate rides the in-projection at those rungs. Above 1024 g_out stops being fused, so the same inert lever becomes visible as a decline rather than as a dark cell. Falsifier: widening F1_BLOCK_KEYS to cover (4, *) makes served > 0 here and nowhere below 1152, which is the lever working rather than drift"
               },
               "QKV_MM_CONFIG": {
                 "resolved": "True",
@@ -5026,24 +5028,26 @@
               },
               "REBLOCK_PERMUTE_BACK": {
                 "resolved": "True",
-                "served": 1120,
+                "served": 560,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
               },
               "REBLOCK_PERMUTE_GATED": {
                 "resolved": "True",
-                "served": 2240,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "stats"
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "retired by 698266c51/8e3df4023 (WH normal runs trimul_t1/t2, which bypasses the reblock-permute path; 44-fold grade PASS); 0 calls at every size is the intended state [carried from rung 1024] [carried from tt-galaxy-wh-l]"
               },
               "TRIMUL_MASK_AFTER_MOVE": {
                 "resolved": "True",
-                "served": 2240,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "stats-shared"
+                "frac": 0.0,
+                "how": "stats-shared",
+                "reason": "retired by 698266c51/8e3df4023 (WH normal runs trimul_t1/t2, which bypasses the mask-after-move path; 44-fold grade PASS); 0 calls at every size is the intended state [carried from rung 1024] [carried from tt-galaxy-wh-l]"
               },
               "TRIATT_PERSISTENT_MASK": {
                 "resolved": "True",
@@ -5244,10 +5248,10 @@
                 "how": "stats"
               },
               "TRIMUL_IN_PROJ_DUAL_NOC": {
-                "resolved": "True",
-                "served": 1120,
-                "declined": 0,
-                "frac": 1.0,
+                "resolved": "not-imported",
+                "served": null,
+                "declined": null,
+                "frac": null,
                 "how": "stats"
               },
               "ADALN_S_HOIST": {
@@ -5284,24 +5288,18 @@
               "PAIR_PROJ_MINIMAL_MATMUL": {
                 "resolved": "True",
                 "served": 0,
-                "declined": 1120,
+                "declined": 0,
                 "frac": 0.0,
                 "how": "wrap",
-                "rejects": {
-                  "k_tiles=4:(4,4)": 1120
-                },
-                "reason": "declines all 1120 calls on k_tiles=4:(4,4) x1120: structurally out of scope for this model: the lever needs an 8-tile weight K dim and boltz-2's c_z=128 gives 4, so the key reads k_tiles=4 at every call it does see. Size-independent, so it biases no exponent [carried from p300c] [carried from rung 1024]"
+                "reason": "declines all 0 calls: structurally out of scope for this model: the lever needs an 8-tile weight K dim and boltz-2's c_z=128 gives 4, so the key reads k_tiles=4 at every call it does see. Size-independent, so it biases no exponent [carried from p300c] [carried from rung 1024]"
               },
               "TRIMUL_TAIL_F1": {
                 "resolved": "True",
                 "served": 0,
-                "declined": 560,
+                "declined": 0,
                 "frac": 0.0,
                 "how": "stats",
-                "rejects": {
-                  "k_tiles=4": 560
-                },
-                "reason": "declines all 560 calls on k_tiles=4 x560: declines every call on k_tiles=4: F1_BLOCK_KEYS allow-lists only (8, 8) and boltz-2's trimul tail weight resolves 4 K tiles from c_hidden, not from N, so F1 is inert on this model at every size. It reads 0 declined at 512-1024 on this card only because it is not offered there -- `fused_tail`'s one call site (tenstorrent.py:7048) is guarded by `g_out_fused is None` and the gate rides the in-projection at those rungs. Above 1024 g_out stops being fused, so the same inert lever becomes visible as a decline rather than as a dark cell. Falsifier: widening F1_BLOCK_KEYS to cover (4, *) makes served > 0 here and nowhere below 1152, which is the lever working rather than drift"
+                "reason": "declines all 0 calls: declines every call on k_tiles=4: F1_BLOCK_KEYS allow-lists only (8, 8) and boltz-2's trimul tail weight resolves 4 K tiles from c_hidden, not from N, so F1 is inert on this model at every size. It reads 0 declined at 512-1024 on this card only because it is not offered there -- `fused_tail`'s one call site (tenstorrent.py:7048) is guarded by `g_out_fused is None` and the gate rides the in-projection at those rungs. Above 1024 g_out stops being fused, so the same inert lever becomes visible as a decline rather than as a dark cell. Falsifier: widening F1_BLOCK_KEYS to cover (4, *) makes served > 0 here and nowhere below 1152, which is the lever working rather than drift"
               },
               "QKV_MM_CONFIG": {
                 "resolved": "True",
@@ -5328,24 +5326,26 @@
               },
               "REBLOCK_PERMUTE_BACK": {
                 "resolved": "True",
-                "served": 1120,
+                "served": 560,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
               },
               "REBLOCK_PERMUTE_GATED": {
                 "resolved": "True",
-                "served": 2240,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "stats"
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "retired by 698266c51/8e3df4023 (WH normal runs trimul_t1/t2, which bypasses the reblock-permute path; 44-fold grade PASS); 0 calls at every size is the intended state [carried from tt-galaxy-wh-l] [carried from rung 1024]"
               },
               "TRIMUL_MASK_AFTER_MOVE": {
                 "resolved": "True",
-                "served": 2240,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "stats-shared"
+                "frac": 0.0,
+                "how": "stats-shared",
+                "reason": "retired by 698266c51/8e3df4023 (WH normal runs trimul_t1/t2, which bypasses the mask-after-move path; 44-fold grade PASS); 0 calls at every size is the intended state [carried from tt-galaxy-wh-l] [carried from rung 1024]"
               },
               "TRIATT_PERSISTENT_MASK": {
                 "resolved": "True",
@@ -5546,10 +5546,10 @@
                 "how": "stats"
               },
               "TRIMUL_IN_PROJ_DUAL_NOC": {
-                "resolved": "True",
-                "served": 2240,
-                "declined": 0,
-                "frac": 1.0,
+                "resolved": "not-imported",
+                "served": null,
+                "declined": null,
+                "frac": null,
                 "how": "stats"
               },
               "ADALN_S_HOIST": {
@@ -5586,24 +5586,18 @@
               "PAIR_PROJ_MINIMAL_MATMUL": {
                 "resolved": "True",
                 "served": 0,
-                "declined": 1120,
+                "declined": 0,
                 "frac": 0.0,
                 "how": "wrap",
-                "rejects": {
-                  "k_tiles=4:(4,4)": 1120
-                },
-                "reason": "declines all 1120 calls on k_tiles=4:(4,4) x1120: structurally out of scope for this model: the lever needs an 8-tile weight K dim and boltz-2's c_z=128 gives 4, so the key reads k_tiles=4 at every call it does see. Size-independent, so it biases no exponent [carried from p300c] [carried from rung 1024]"
+                "reason": "declines all 0 calls: structurally out of scope for this model: the lever needs an 8-tile weight K dim and boltz-2's c_z=128 gives 4, so the key reads k_tiles=4 at every call it does see. Size-independent, so it biases no exponent [carried from p300c] [carried from rung 1024]"
               },
               "TRIMUL_TAIL_F1": {
                 "resolved": "True",
                 "served": 0,
-                "declined": 560,
+                "declined": 0,
                 "frac": 0.0,
                 "how": "stats",
-                "rejects": {
-                  "k_tiles=4": 560
-                },
-                "reason": "declines all 560 calls on k_tiles=4 x560: declines every call on k_tiles=4: F1_BLOCK_KEYS allow-lists only (8, 8) and boltz-2's trimul tail weight resolves 4 K tiles from c_hidden, not from N, so F1 is inert on this model at every size. It reads 0 declined at 512-1024 on this card only because it is not offered there -- `fused_tail`'s one call site (tenstorrent.py:7048) is guarded by `g_out_fused is None` and the gate rides the in-projection at those rungs. Above 1024 g_out stops being fused, so the same inert lever becomes visible as a decline rather than as a dark cell. Falsifier: widening F1_BLOCK_KEYS to cover (4, *) makes served > 0 here and nowhere below 1152, which is the lever working rather than drift"
+                "reason": "declines all 0 calls: declines every call on k_tiles=4: F1_BLOCK_KEYS allow-lists only (8, 8) and boltz-2's trimul tail weight resolves 4 K tiles from c_hidden, not from N, so F1 is inert on this model at every size. It reads 0 declined at 512-1024 on this card only because it is not offered there -- `fused_tail`'s one call site (tenstorrent.py:7048) is guarded by `g_out_fused is None` and the gate rides the in-projection at those rungs. Above 1024 g_out stops being fused, so the same inert lever becomes visible as a decline rather than as a dark cell. Falsifier: widening F1_BLOCK_KEYS to cover (4, *) makes served > 0 here and nowhere below 1152, which is the lever working rather than drift"
               },
               "QKV_MM_CONFIG": {
                 "resolved": "True",
@@ -5630,24 +5624,26 @@
               },
               "REBLOCK_PERMUTE_BACK": {
                 "resolved": "True",
-                "served": 2240,
+                "served": 560,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
               },
               "REBLOCK_PERMUTE_GATED": {
                 "resolved": "True",
-                "served": 4480,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "stats"
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "retired by 698266c51/8e3df4023 (WH normal runs trimul_t1/t2, which bypasses the reblock-permute path; 44-fold grade PASS); 0 calls at every size is the intended state [carried from rung 1024] [carried from tt-galaxy-wh-l]"
               },
               "TRIMUL_MASK_AFTER_MOVE": {
                 "resolved": "True",
-                "served": 4480,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "stats-shared"
+                "frac": 0.0,
+                "how": "stats-shared",
+                "reason": "retired by 698266c51/8e3df4023 (WH normal runs trimul_t1/t2, which bypasses the mask-after-move path; 44-fold grade PASS); 0 calls at every size is the intended state [carried from rung 1024] [carried from tt-galaxy-wh-l]"
               },
               "TRIATT_PERSISTENT_MASK": {
                 "resolved": "True",
@@ -5801,41 +5797,41 @@
           "runtime_reps_s": {
             "256": [
               7.6,
-              8.3,
-              8.3,
-              8.1,
-              8.0
+              7.4,
+              7.8,
+              8.2,
+              7.6
             ],
             "512": [
-              13.2,
-              13.4,
-              12.9,
-              13.1,
-              12.9
+              10.7,
+              10.8,
+              10.9,
+              11.1,
+              10.8
             ],
             "640": [
-              16.5
+              14.5
             ],
             "768": [
-              21.0
+              18.3
             ],
             "896": [
-              27.8
+              23.5
             ],
             "1024": [
-              34.0
+              29.1
             ],
             "1152": [
-              51.7
+              37.1
             ],
             "1280": [
-              61.4
+              43.3
             ],
             "1408": [
-              83.8
+              62.2
             ],
             "1536": [
-              97.7
+              62.8
             ]
           },
           "aiclk": {
@@ -5850,7 +5846,7 @@
                 1350,
                 1350
               ],
-              "n": 25
+              "n": 27
             },
             "512": {
               "card": "0",
@@ -5890,7 +5886,7 @@
               "rep_median": [
                 1350
               ],
-              "n": 9
+              "n": 8
             },
             "1024": {
               "card": "0",
@@ -5908,9 +5904,18 @@
               "rep_median": [
                 1350
               ],
-              "n": 14
+              "n": 11
             },
             "1280": {
+              "card": "0",
+              "min": 800,
+              "max": 1350,
+              "rep_median": [
+                1350
+              ],
+              "n": 13
+            },
+            "1408": {
               "card": "0",
               "min": 800,
               "max": 1350,
@@ -5919,15 +5924,6 @@
               ],
               "n": 16
             },
-            "1408": {
-              "card": "0",
-              "min": 800,
-              "max": 1350,
-              "rep_median": [
-                1350
-              ],
-              "n": 20
-            },
             "1536": {
               "card": "0",
               "min": 800,
@@ -5935,70 +5931,70 @@
               "rep_median": [
                 1350
               ],
-              "n": 23
+              "n": 16
             }
           },
           "load": {
             "256": {
-              "max": 0.28,
+              "max": 0.46,
               "rep_median": [
-                0.23,
-                0.25,
-                0.23,
-                0.25,
-                0.24
+                0.45,
+                0.41,
+                0.42,
+                0.4,
+                0.39
               ]
             },
             "512": {
-              "max": 0.28,
+              "max": 0.52,
               "rep_median": [
-                0.26,
-                0.22,
-                0.23,
-                0.27,
-                0.25
+                0.51,
+                0.47,
+                0.49,
+                0.5,
+                0.5
               ]
             },
             "640": {
-              "max": 0.24,
+              "max": 0.56,
               "rep_median": [
-                0.22
+                0.54
               ]
             },
             "768": {
-              "max": 0.27,
+              "max": 0.5,
               "rep_median": [
-                0.25
+                0.44
               ]
             },
             "896": {
-              "max": 0.26,
+              "max": 0.53,
               "rep_median": [
-                0.24
+                0.51
               ]
             },
             "1024": {
-              "max": 0.34,
+              "max": 0.42,
               "rep_median": [
-                0.32
+                0.39
               ]
             },
             "1152": {
-              "max": 0.32,
+              "max": 0.33,
               "rep_median": [
-                0.29
+                0.28
               ]
             },
             "1280": {
-              "max": 0.28,
+              "max": 0.3,
               "rep_median": [
-                0.25
+                0.27
               ]
             },
             "1408": {
-              "max": 0.28,
+              "max": 0.35,
               "rep_median": [
-                0.25
+                0.29
               ]
             },
             "1536": {
@@ -6013,193 +6009,193 @@
               "file": "cdk2x2_256.cif",
               "steps": 6,
               "n_ca": 256,
-              "clash_frac": 0.0,
+              "clash_frac": 0.0078,
               "chain_break_frac": 1.0,
-              "ca_ca_median_A": 132.0415,
-              "radius_of_gyration_A": 109.972,
-              "plddt_mean": 0.543057,
+              "ca_ca_median_A": 137.7487,
+              "radius_of_gyration_A": 111.196,
+              "plddt_mean": 0.538512,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 132.041 A outside [3.6, 4.0]",
+                "median CA-CA 137.749 A outside [3.6, 4.0]",
                 "100.0% of consecutive CA pairs exceed 5.0 A",
-                "radius of gyration 110.0 A outside [9.0, 45.2]"
+                "radius of gyration 111.2 A outside [9.0, 45.2]"
               ]
             },
             "512": {
               "file": "cdk2x2_512.cif",
               "steps": 6,
               "n_ca": 512,
-              "clash_frac": 0.0156,
+              "clash_frac": 0.0078,
               "chain_break_frac": 1.0,
-              "ca_ca_median_A": 136.7339,
-              "radius_of_gyration_A": 107.343,
-              "plddt_mean": 0.502468,
+              "ca_ca_median_A": 133.2033,
+              "radius_of_gyration_A": 105.929,
+              "plddt_mean": 0.504347,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 136.734 A outside [3.6, 4.0]",
+                "median CA-CA 133.203 A outside [3.6, 4.0]",
                 "100.0% of consecutive CA pairs exceed 5.0 A",
-                "radius of gyration 107.3 A outside [11.8, 58.9]"
+                "radius of gyration 105.9 A outside [11.8, 58.9]"
               ]
             },
             "640": {
               "file": "cdk2x2_640.cif",
               "steps": 6,
               "n_ca": 640,
-              "clash_frac": 0.0094,
+              "clash_frac": 0.0125,
               "chain_break_frac": 1.0,
-              "ca_ca_median_A": 129.4955,
-              "radius_of_gyration_A": 107.03,
-              "plddt_mean": 0.49649,
+              "ca_ca_median_A": 126.8259,
+              "radius_of_gyration_A": 105.229,
+              "plddt_mean": 0.497386,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 129.495 A outside [3.6, 4.0]",
+                "median CA-CA 126.826 A outside [3.6, 4.0]",
                 "100.0% of consecutive CA pairs exceed 5.0 A",
-                "radius of gyration 107.0 A outside [12.8, 64.1]"
+                "radius of gyration 105.2 A outside [12.8, 64.1]"
               ]
             },
             "768": {
               "file": "cdk2x2_768.cif",
               "steps": 6,
               "n_ca": 768,
-              "clash_frac": 0.0104,
+              "clash_frac": 0.013,
               "chain_break_frac": 1.0,
-              "ca_ca_median_A": 128.6303,
-              "radius_of_gyration_A": 103.38,
-              "plddt_mean": 0.491901,
+              "ca_ca_median_A": 128.6318,
+              "radius_of_gyration_A": 103.292,
+              "plddt_mean": 0.496564,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 128.630 A outside [3.6, 4.0]",
+                "median CA-CA 128.632 A outside [3.6, 4.0]",
                 "100.0% of consecutive CA pairs exceed 5.0 A",
-                "radius of gyration 103.4 A outside [13.7, 68.7]"
+                "radius of gyration 103.3 A outside [13.7, 68.7]"
               ]
             },
             "896": {
               "file": "cdk2x2_896.cif",
               "steps": 6,
               "n_ca": 896,
-              "clash_frac": 0.0156,
+              "clash_frac": 0.0112,
               "chain_break_frac": 1.0,
-              "ca_ca_median_A": 134.5109,
-              "radius_of_gyration_A": 106.696,
-              "plddt_mean": 0.501477,
+              "ca_ca_median_A": 136.9929,
+              "radius_of_gyration_A": 107.537,
+              "plddt_mean": 0.503663,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 134.511 A outside [3.6, 4.0]",
+                "median CA-CA 136.993 A outside [3.6, 4.0]",
                 "100.0% of consecutive CA pairs exceed 5.0 A",
-                "radius of gyration 106.7 A outside [14.6, 72.8]"
+                "radius of gyration 107.5 A outside [14.6, 72.8]"
               ]
             },
             "1024": {
               "file": "cdk2x2_1024.cif",
               "steps": 6,
               "n_ca": 1024,
-              "clash_frac": 0.0205,
-              "chain_break_frac": 1.0,
-              "ca_ca_median_A": 133.1378,
-              "radius_of_gyration_A": 105.172,
-              "plddt_mean": 0.498782,
+              "clash_frac": 0.0215,
+              "chain_break_frac": 0.999,
+              "ca_ca_median_A": 132.6971,
+              "radius_of_gyration_A": 104.453,
+              "plddt_mean": 0.501813,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 133.138 A outside [3.6, 4.0]",
-                "100.0% of consecutive CA pairs exceed 5.0 A",
+                "median CA-CA 132.697 A outside [3.6, 4.0]",
+                "99.9% of consecutive CA pairs exceed 5.0 A",
                 "2.1% of CA atoms sit under 3.5 A from a non-bonded CA",
-                "radius of gyration 105.2 A outside [15.3, 76.6]"
+                "radius of gyration 104.5 A outside [15.3, 76.6]"
               ]
             },
             "1152": {
               "file": "cdk2x2_1152.cif",
               "steps": 6,
               "n_ca": 1152,
-              "clash_frac": 0.0226,
-              "chain_break_frac": 1.0,
-              "ca_ca_median_A": 134.5067,
-              "radius_of_gyration_A": 109.08,
-              "plddt_mean": 0.49594,
+              "clash_frac": 0.02,
+              "chain_break_frac": 0.9991,
+              "ca_ca_median_A": 131.8732,
+              "radius_of_gyration_A": 107.933,
+              "plddt_mean": 0.495927,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 134.507 A outside [3.6, 4.0]",
-                "100.0% of consecutive CA pairs exceed 5.0 A",
-                "2.3% of CA atoms sit under 3.5 A from a non-bonded CA",
-                "radius of gyration 109.1 A outside [16.0, 80.1]"
+                "median CA-CA 131.873 A outside [3.6, 4.0]",
+                "99.9% of consecutive CA pairs exceed 5.0 A",
+                "radius of gyration 107.9 A outside [16.0, 80.1]"
               ]
             },
             "1280": {
               "file": "cdk2x2_1280.cif",
               "steps": 6,
               "n_ca": 1280,
-              "clash_frac": 0.0187,
+              "clash_frac": 0.0219,
               "chain_break_frac": 1.0,
-              "ca_ca_median_A": 132.7729,
-              "radius_of_gyration_A": 107.374,
-              "plddt_mean": 0.492405,
+              "ca_ca_median_A": 133.508,
+              "radius_of_gyration_A": 106.979,
+              "plddt_mean": 0.491929,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 132.773 A outside [3.6, 4.0]",
+                "median CA-CA 133.508 A outside [3.6, 4.0]",
                 "100.0% of consecutive CA pairs exceed 5.0 A",
-                "radius of gyration 107.4 A outside [16.7, 83.4]"
+                "2.2% of CA atoms sit under 3.5 A from a non-bonded CA",
+                "radius of gyration 107.0 A outside [16.7, 83.4]"
               ]
             },
             "1408": {
               "file": "cdk2x2_1408.cif",
               "steps": 6,
               "n_ca": 1408,
-              "clash_frac": 0.0213,
+              "clash_frac": 0.022,
               "chain_break_frac": 1.0,
-              "ca_ca_median_A": 133.8494,
-              "radius_of_gyration_A": 107.057,
-              "plddt_mean": 0.491608,
+              "ca_ca_median_A": 134.439,
+              "radius_of_gyration_A": 107.276,
+              "plddt_mean": 0.491203,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 133.849 A outside [3.6, 4.0]",
+                "median CA-CA 134.439 A outside [3.6, 4.0]",
                 "100.0% of consecutive CA pairs exceed 5.0 A",
-                "2.1% of CA atoms sit under 3.5 A from a non-bonded CA",
-                "radius of gyration 107.1 A outside [17.3, 86.5]"
+                "2.2% of CA atoms sit under 3.5 A from a non-bonded CA",
+                "radius of gyration 107.3 A outside [17.3, 86.5]"
               ]
             },
             "1536": {
               "file": "cdk2x2_1536.cif",
               "steps": 6,
               "n_ca": 1536,
-              "clash_frac": 0.0365,
+              "clash_frac": 0.0293,
               "chain_break_frac": 1.0,
-              "ca_ca_median_A": 128.5323,
-              "radius_of_gyration_A": 105.165,
-              "plddt_mean": 0.499856,
+              "ca_ca_median_A": 128.2587,
+              "radius_of_gyration_A": 105.249,
+              "plddt_mean": 0.496702,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 128.532 A outside [3.6, 4.0]",
+                "median CA-CA 128.259 A outside [3.6, 4.0]",
                 "100.0% of consecutive CA pairs exceed 5.0 A",
-                "3.6% of CA atoms sit under 3.5 A from a non-bonded CA",
+                "2.9% of CA atoms sit under 3.5 A from a non-bonded CA",
                 "radius of gyration 105.2 A outside [17.9, 89.4]"
               ]
             }
           },
           "reps": 1,
-          "sigma_runtime_512": 0.0162,
+          "sigma_runtime_512": 0.014,
           "exponents": {
             "256->512": {
-              "k": 0.694,
+              "k": 0.507,
               "tol": 0.5
             },
             "512->768": {
-              "k": 1.164,
+              "k": 1.301,
               "tol": 0.5
             }
           },
           "sigma_runtime": {
-            "256": 0.0357,
-            "512": 0.0162
+            "256": 0.0393,
+            "512": 0.014
           },
           "exponents_measured": {
-            "256->512": 0.694,
-            "512->640": 1.034,
-            "640->768": 1.323,
-            "768->896": 1.82,
-            "896->1024": 1.508,
-            "1024->1152": 3.558,
-            "1152->1280": 1.632,
-            "1280->1408": 3.263,
-            "1408->1536": 1.764
+            "256->512": 0.507,
+            "512->640": 1.32,
+            "640->768": 1.277,
+            "768->896": 1.622,
+            "896->1024": 1.601,
+            "1024->1152": 2.062,
+            "1152->1280": 1.467,
+            "1280->1408": 3.8,
+            "1408->1536": 0.11
           }
         }
       }

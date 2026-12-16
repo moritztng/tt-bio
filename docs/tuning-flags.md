@@ -964,6 +964,12 @@ Triangle attention's fused projections write q, k, v and the gate as block-fp8 a
 block-fp8 (`triatt_ln_b8`, `triatt_ln_b8g`, `transition_b8`). Graded on the normal bar on the same 11 complexes x 4
 seeds: CA-lDDT +0.0000, ipTM -0.034 with the interval touching zero, the same-seed top pose moves 1.03 A against
 1.57 A between seeds, docking 24 of 44 both ways. It takes 0.28 s off the 512-residue fold at 1350 MHz.
+Triangle attention also runs its scaled-dot-product attention, gate, output projection and residual add as one
+program for folds of 512 tokens or fewer (`triatt_sdpa_tail`); longer folds take the unfused path. Graded on the
+normal bar on those 11 complexes cropped to 512 tokens, 44 paired folds: TM +0.0003 [-0.0083, +0.0075], DockQ
++0.0068 [+0.0020, +0.0124], CA-lDDT +0.0001, ipTM -0.009 with the interval touching zero, the same-seed top pose
+moves 1.23 A against 1.89 A between seeds, docking 24 of 44 both ways. It takes another 0.28 to 0.31 s off the
+512-token fold at 1350 MHz.
 
 **RFD4** runs its trunk's pair transition and triangle-multiplication input projection with block-fp8
 weights and a bf16 matmul kernel, and runs the pair transition (`pair_block`) and the triangle
