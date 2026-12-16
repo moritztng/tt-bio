@@ -6069,6 +6069,19 @@ class Boltz2(nn.Module):
         # The device modules are built here (TorchWrapper._load_from_state_dict).
         return super().load_state_dict(*a, **kw)
 
+    def program_signature(self, feats, num_sampling_steps=None, diffusion_samples=1,
+                          max_parallel_samples=None, run_confidence_sequentially=False) -> tuple:
+        """What the device programs of one `forward` depend on: equal signatures, equal programs.
+
+        Every feature tensor's shape (tokens, atoms, MSA rows, templates, batch), the arguments
+        that set the sample axis (diffusion samples, their chunking, sequential confidence) and
+        the step count, and the model itself: the structure and affinity models share the
+        device's one program cache but fold under different lever sets and precisions.
+        """
+        return (tenstorrent.input_shapes(feats), self._levers, bool(self.affinity_prediction),
+                num_sampling_steps, int(diffusion_samples), max_parallel_samples,
+                bool(run_confidence_sequentially))
+
     @_under_levers
     def forward(
         self,
@@ -6083,12 +6096,15 @@ class Boltz2(nn.Module):
             try:
                 # 8859d7e1 clears here to avoid stale program-cache state across
                 # variable-shape sweeps (`tenstorrent.program_cache_for`). It clears only when the
-                # input shape signature changes, as Protenix and OpenDDE do: rebuilding every program
-                # for a same-shape fold cost 0.36 s a fold on a .33 Galaxy chip (cfcb_512, AICLK
-                # 1337-1350, byte-identical CIF; state/bzg/HOSTFLOOR.md), and a trunk trace needs its
-                # programs alive. TT_BIO_BOLTZ2_KEEP_PROGRAM_CACHE=1 never clears (screens only).
+                # program signature changes (`program_signature`), as Protenix and OpenDDE do:
+                # rebuilding every program for a same-shape fold cost 0.36 s a fold on a .33 Galaxy
+                # chip (cfcb_512, AICLK 1337-1350, byte-identical CIF; state/bzg/HOSTFLOOR.md), and
+                # a trunk trace needs its programs alive. TT_BIO_BOLTZ2_KEEP_PROGRAM_CACHE=1 never
+                # clears (screens only).
                 if not env_flag("TT_BIO_BOLTZ2_KEEP_PROGRAM_CACHE", False):
-                    tenstorrent.program_cache_for(tenstorrent.input_shapes(feats))
+                    tenstorrent.program_cache_for(self.program_signature(
+                        feats, num_sampling_steps, diffusion_samples, max_parallel_samples,
+                        run_confidence_sequentially))
             except Exception:
                 pass
 
