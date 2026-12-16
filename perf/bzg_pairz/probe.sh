@@ -11,7 +11,7 @@ CHIP=$1; TAG=$2; shift 2
 LOCK=""; [ "${1:-}" = --timing ] && { LOCK="flock -w 10800 /tmp/bzg-timing.lock"; shift; }
 SCRIPT=$1; shift
 CORES=$CHIP,$((CHIP + 32))
-ROW=/home/ttuser/bzg/bzg-pair-bfp8; T=$ROW/tt-bio
+ROW=/home/ttuser/bzg/bzg-pair-bfp8; T=${T:-$ROW/tt-bio}   # T=<tree> probes a second checkout while a grade imports the first
 OUT=$ROW/out/$TAG.jsonl
 ARGS=(); for a in "$@"; do [ "$a" = OUT ] && ARGS+=("$OUT") || ARGS+=("$a"); done
 mkdir -p $ROW/out $ROW/mcache
