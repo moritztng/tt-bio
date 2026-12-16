@@ -30,6 +30,9 @@
 #ifndef TAIL_ABL
 #define TAIL_ABL 0
 #endif
+#ifndef CORE_ABL
+#define CORE_ABL 0
+#endif
 
 void kernel_main() {
     constexpr uint32_t B = get_compile_time_arg_val(0);
@@ -210,6 +213,20 @@ void kernel_main() {
     // 1-row-lagged pipeline: while compute runs sdpa_standard(nb), writer runs the 2-phase ring
     // all-gather of row (nb - 1) into dedicated cb_y_all (c_18) + DRAM I/O, hiding 100% of exchange.
     for (uint32_t nb = local_batch_start; nb < local_batch_end; ++nb) {
+#if (CORE_ABL & 4)
+        cb_wait_front(cb_q_in, q_chunk_tiles);
+        cb_wait_front(cb_k_in, k_chunk_tiles);
+        cb_wait_front(cb_v_in, v_chunk_tiles);
+#ifdef GATE_EPILOGUE
+        cb_wait_front(tt::CBIndex::c_12, Sq_chunk_t);
+        cb_pop_front(tt::CBIndex::c_12, Sq_chunk_t);
+#endif
+        cb_reserve_back(cb_out, out_chunk_tiles);
+        cb_push_back(cb_out, out_chunk_tiles);
+        cb_pop_front(cb_v_in, v_chunk_tiles);
+        cb_pop_front(cb_k_in, k_chunk_tiles);
+        cb_pop_front(cb_q_in, q_chunk_tiles);
+#else
         sdpa_standard<
             cb_qk_im,
             cb_identity_scale_in,
@@ -262,6 +279,7 @@ void kernel_main() {
             cb_sum_B,
             cb_exp_max_diff,
             cb_out);
+#endif
 
         if (nb > local_batch_start) {
             run_wo_resid();

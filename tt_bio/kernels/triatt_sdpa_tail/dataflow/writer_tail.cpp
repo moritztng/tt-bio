@@ -134,6 +134,7 @@ void kernel_main() {
     auto read_g = [&](uint32_t nb) {
 #if !(TAIL_ABL & 4)
         cb_reserve_back(cb_gate_in, Sq_chunk_t);
+#if !(TAIL_ABL & 256)
         uint32_t gp = get_write_ptr(cb_gate_in);
         const uint32_t g_base = (nb * NQH + nq) * g_stride_t + q0;
         for (uint32_t m = 0; m < Sq_chunk_t; ++m, gp += g_tb) {
@@ -141,6 +142,9 @@ void kernel_main() {
             noc_async_read_page(g_base + gm, g_acc, gp);
         }
         noc_async_read_barrier();
+#else
+        (void)nb;
+#endif
         cb_push_back(cb_gate_in, Sq_chunk_t);
 #else
         (void)nb;
@@ -340,12 +344,14 @@ void kernel_main() {
 #if !(TAIL_ABL & 4)
         if (need_g) {
             cb_reserve_back(cb_gate_in, Sq_chunk_t);
+#if !(TAIL_ABL & 256)
             uint32_t gp = get_write_ptr(cb_gate_in);
             const uint32_t g_base = ((nb + 1) * NQH + nq) * g_stride_t + q0;
             for (uint32_t m = 0; m < Sq_chunk_t; ++m, gp += g_tb) {
                 const uint32_t gm = m < valid_q_tiles ? m : 0;
                 noc_async_read_page(g_base + gm, g_acc, gp);
             }
+#endif
         }
 #endif
 #if !(TAIL_ABL & 8)
@@ -356,7 +362,7 @@ void kernel_main() {
             noc_async_read_page(z_row + zm * NQH, zin_acc, zp);
         }
 #endif
-#if !(TAIL_ABL & 4) || !(TAIL_ABL & 8)
+#if (!(TAIL_ABL & 4) && !(TAIL_ABL & 256)) || !(TAIL_ABL & 8)
         noc_async_read_barrier();
 #endif
 #if !(TAIL_ABL & 4)

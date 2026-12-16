@@ -583,6 +583,10 @@ void kernel_main() {
                     // Q read is deferred into the K loop (k_chunk==0) for subblock interleaving.
                     // When use_q_subblock_push is false, Q is read in full before the K loop (original behavior).
                     if constexpr (!use_q_subblock_push) {
+#if defined(CORE_ABL) && (CORE_ABL & 1)
+                        cb_reserve_back(cb_q_in, q_chunk_tiles);
+                        cb_push_back(cb_q_in, q_chunk_tiles);
+#else
                         read_chunk_with_padding<q_tile_bytes>(
                             q_reader,
                             cb_q_in,
@@ -592,6 +596,7 @@ void kernel_main() {
                             Sq_chunk_t,
                             DHt,
                             barrier_threshold);
+#endif
                     }
 
 #ifdef GATE_EPILOGUE
@@ -643,6 +648,10 @@ void kernel_main() {
                         // K: either read locally (injector or not participant) or receive from previous core
                         uint32_t cb_k_start_address = 0;
 
+#if defined(CORE_ABL) && (CORE_ABL & 2)
+                        cb_reserve_back(cb_k_in, k_chunk_tiles);
+                        cb_push_back(cb_k_in, k_chunk_tiles);
+#else
                         if (should_receive) {
                             // Receive forwarded K chunk from previous core
                             cb_reserve_back(cb_k_in, k_chunk_tiles);
@@ -766,6 +775,7 @@ void kernel_main() {
                                 noc_semaphore_set_remote(valid_semaphore_addr, receiver_semaphore_noc_addr);
                             }
                         }
+#endif
 
                         // Q subblock push: K is fully forwarded, now push Q one subblock at
                         // a time. Compute waits for K first (cb_wait_front(cb_k_in, K*N)),
@@ -776,7 +786,10 @@ void kernel_main() {
                         // when NOC writes are in-flight).
                         if constexpr (use_q_subblock_push) {
                             if (k_chunk == 0) {
-#ifdef TRIATT_FAST_READ
+#if defined(CORE_ABL) && (CORE_ABL & 1)
+                                cb_reserve_back(cb_q_in, q_chunk_tiles);
+                                cb_push_back(cb_q_in, q_chunk_tiles);
+#elif defined(TRIATT_FAST_READ)
                                 // Push the first Q subblock so compute starts row 0 immediately, then burst
                                 // the remaining rows in one pipelined read (1 barrier instead of q_num_subblocks-1).
                                 read_q_subblock<q_tile_bytes>(
@@ -821,6 +834,10 @@ void kernel_main() {
                         // V: either read locally (injector or not participant) or receive from previous core
                         uint32_t cb_v_start_address = 0;
 
+#if defined(CORE_ABL) && (CORE_ABL & 2)
+                        cb_reserve_back(cb_v_in, v_chunk_tiles);
+                        cb_push_back(cb_v_in, v_chunk_tiles);
+#else
                         if (should_receive) {
                             // Receive forwarded V chunk from previous core
                             cb_reserve_back(cb_v_in, v_chunk_tiles);
@@ -897,6 +914,7 @@ void kernel_main() {
                                 noc_semaphore_set_remote(valid_semaphore_addr, receiver_semaphore_noc_addr);
                             }
                         }
+#endif
                     }
                 }
             }

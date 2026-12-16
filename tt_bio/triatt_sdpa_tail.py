@@ -37,8 +37,12 @@ _COMPUTE_SRC = str(_KERNEL_DIR / "compute" / "sdpa.cpp")
 _CACHE: dict = {}
 STATS = [0, 0]  # [served, declined]
 
-# Bench-only ablation mask (1: skip Wo+resid compute, 2: skip mcast exchange)
+# Bench-only ablation masks (TAIL_ABL: 1 skip Wo+resid, 2 skip AG, 4 skip g+gate, 8 skip z_in/out, 16 skip AG data,
+# 32 skip resid add, 64 skip z^T pkts, 128 skip z^T L1 copy, 256 skip g read only)
 TAIL_ABL = 0
+# CORE_ABL: 1 skip Q read, 2 skip KV read+chain, 4 skip all SDPA compute, 8 skip QK, 16 skip MAX, 32 skip SUBEXP,
+# 64 skip PV, 128 skip RSUM+RECIP, 256 skip NORM+GATE, 512 skip EXP, 1024 skip SUMPACK, 2048 skip QK mask seed
+CORE_ABL = 0
 # Optional bench overrides (0 = auto: z^T R=16 up to 512 and 8 above; k_buf=2 on plain / <=512, 1 on 1024 z^T)
 ZT_R_OVERRIDE = 0
 K_BUF_OVERRIDE = 0
@@ -355,6 +359,8 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
     chained = q_pf > 1
     if chained:
         reader_defs["KV_CHAIN_EVERY_BATCH"] = "1"
+    if CORE_ABL:
+        reader_defs["CORE_ABL"] = str(int(CORE_ABL))
 
     compute_defs = dict(common_defs)
     if not p["fp32_dest_acc"]:
@@ -367,6 +373,12 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
             compute_defs["GATE_PACK_THREAD"] = "1"
     if TAIL_ABL:
         compute_defs["TAIL_ABL"] = str(TAIL_ABL)
+    if CORE_ABL:
+        compute_defs["CORE_ABL"] = str(int(CORE_ABL))
+        if CORE_ABL & 512:
+            compute_defs["ABLATE_EXP"] = "1"
+        if CORE_ABL & 1024:
+            compute_defs["ABLATE_SUMPACK"] = "1"
     if QK_SEED_SRCB and mask.dtype == q.dtype and not is_wormhole():
         compute_defs["QK_SEED_SRCB"] = str(int(QK_SEED_SRCB))
     if SUBEXP_SPLIT:
@@ -475,7 +487,7 @@ def sdpa_tail(q, k, v, mask, g, wo, z_in, z_out, scale: float,
     buf_key = tuple(t.memory_config().buffer_type for t in (q, k, v, g, mask))
     key = (B, H, S_raw, S, q.dtype, k.dtype, v.dtype, g.dtype, mask.dtype, wo.dtype, buf_key,
            int(g.padded_shape[2]), int(mask.padded_shape[2]), int(mask.padded_shape[3]),
-           bool(out_t), grid, tuple(str(x) for x in ckc), TAIL_ABL, ZT_R_OVERRIDE, K_BUF_OVERRIDE,
+           bool(out_t), grid, tuple(str(x) for x in ckc), TAIL_ABL, CORE_ABL, ZT_R_OVERRIDE, K_BUF_OVERRIDE,
            Q_CHUNK_OVERRIDE, bool(GATE_PACK_THREAD_EN), bool(ALIGN1_PLAIN), int(QK_SEED_SRCB),
            int(SUBEXP_SPLIT), bool(SUBEXP_XSGATE), bool(QK_TILEWISE_MAX), struct.pack("f", float(scale)))
     if key not in _CACHE:
