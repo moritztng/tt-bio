@@ -95,22 +95,46 @@ def host(t):
 
 
 ra, rb = ln(xd, True), ln(xtd, False)
-ln_eq = [bool(torch.equal(host(a), host(b))) for a, b in zip([*ra[0], ra[1], ra[2]], [*rb[0], rb[1], rb[2]])]
+def cut(t):  # drop the head pitch's spare row tile (uninitialised), keep the N real rows
+    h = host(t)
+    return h[..., :N, :] if h.dim() == 4 and h.shape[-2] > N else h
+
+
+ln_eq = [bool(torch.equal(cut(a), cut(b))) for a, b in zip([*ra[0], ra[1], ra[2]], [*rb[0], rb[1], rb[2]])]
 free(ra), free(rb)
 zr, zc = put(z_h.reshape(1, N, N, C)), put(z_h.transpose(0, 1).contiguous().reshape(1, N, N, C))
 assert TQ.gated_out_proj(od, gd, wod, TRUNK_CKC, resid=zr) is not None, "row tail declined"
 assert TQ.gated_out_proj(od, gd, wod, TRUNK_CKC, resid_t=zc) is not None, "column tail declined"
-tail_eq = bool(torch.equal(host(zr).reshape(N, N, C), host(zc).reshape(N, N, C).transpose(0, 1)))
+a_, b_ = host(zr).reshape(N, N, C), host(zc).reshape(N, N, C).transpose(0, 1)
+u_ = a_.double() - z_h.double()
+tail_eq = bool(torch.equal(a_, b_))
 emit({"ev": "check", "ln_col_equals_ln_row_of_xT": ln_eq, "tail_col_equals_row_tail_transposed": tail_eq,
+      "tail_max_abs": float((a_ - b_).abs().max()), "tail_frac_diff": float((a_ != b_).double().mean()),
+      "tail_rel_rms_of_update": float((a_.double() - b_.double()).pow(2).mean().sqrt() / u_.pow(2).mean().sqrt()),
       "gop_stats": list(TQ.GOP_STATS)})
 
 # ---- timing: interleaved, AICLK sampled during and right after every block ----
 zr2, zc2 = put(z_h.reshape(1, N, N, C)), put(z_h.reshape(1, N, N, C))
+def _abl(bits, row=False):
+    TQ.TAIL_ABL = bits
+    try:
+        if row:
+            TQ.gated_out_proj(od, gd, wod, TRUNK_CKC, resid=zr2)
+        else:
+            TQ.gated_out_proj(od, gd, wod, TRUNK_CKC, resid_t=zc2)
+    finally:
+        TQ.TAIL_ABL = 0
+
+
 ARMS = [
     ("ln_row", lambda: free(ln(xd, False))),
     ("ln_col", lambda: free(ln(xd, True))),
     ("tail_row", lambda: TQ.gated_out_proj(od, gd, wod, TRUNK_CKC, resid=zr2)),
     ("tail_col", lambda: TQ.gated_out_proj(od, gd, wod, TRUNK_CKC, resid_t=zc2)),
+    # attribution (output wrong by design): TAIL_ABL 64 skips the z^T shuffle, 128 the z^T adds
+    ("tail_col_abl64", lambda: _abl(64)),
+    ("tail_col_abl192", lambda: _abl(192)),
+    ("tail_row_abl16", lambda: _abl(16, row=True)),
     ("pair_transpose", lambda: ttnn.deallocate(T._pair_transpose(xd, ttnn.DRAM_MEMORY_CONFIG))),
     ("clone", lambda: ttnn.deallocate(ttnn.clone(xd, memory_config=ttnn.DRAM_MEMORY_CONFIG))),
 ]
