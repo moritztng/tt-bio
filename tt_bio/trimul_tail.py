@@ -2024,7 +2024,7 @@ T1_G8_KEYS = {(12, 16, 12), (10, 20, 10), (14, 28, 14), (8, 16, 8), (12, 24, 12)
 # mask is 0/1 (`mask01`): compute then runs unmasked and the gathers zero `a` where the mask does (T1GMASK), which is
 # the unmasked result times the mask, value for value. T1_FG forces it on for the benches.
 T1_FG = False
-T1_FG_TRUNC = False               # emulate bf16 intermediate packs inside the register gate
+T1_FG_HIFI3 = 0                  # probe HiFi3 gate product, 1 for p in srcA, 2 for p in srcB
 T1_FG_KEYS = {(12, 16, 12)}
 T1_FGD = 2                        # channel tiles in each a / b CB under t1_fgate
 # Bench knobs for T1's reader under T1_SPLIT (kernels/trimul_in_t1/reader.cpp): T1_ZPRE barriers of the next item read
@@ -2235,8 +2235,10 @@ def _build_t1(x, ln_w, ln_b, wpT, wgT, wgo, outs, grid, ckc, mask, eps, il, nb, 
     abl = [("ABL", str(T1_ABL))] if T1_ABL else []
     if T1_L1_OUTPUT == "ab":
         abl.append(("T1_DIRECT_L1", "1"))
-    if fg and T1_FG_TRUNC:
-        abl.append(("T1FG_TRUNC", "1"))
+    if fg and T1_FG_HIFI3:
+        if fid != ttnn.MathFidelity.HiFi3 or T1_FG_HIFI3 not in (1, 2):
+            raise ValueError("register gate product requires HiFi3 and a known operand order")
+        abl.append(("T1FG_HIFI3", str(T1_FG_HIFI3)))
     if T1_WFL:
         abl.append(("T1WFL", "1"))
     if _t1_psig():
@@ -2355,7 +2357,7 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
     outs = (whole or a_b()) + [gout]
     key = ("t1", T1_L1_OUTPUT, str(x.padded_shape), str(x.dtype), str(wpT.padded_shape), str(wgo.padded_shape), tuple(grid),
            tuple(str(c) for c in ckc), mask is not None, float(eps), _sigpoly(), RNE, nb,
-           T1_RB, T1_SBW, T1_ABL, _t1_psig(), b8, il, w8, split, mcast, g8, fg, fg and T1_FG_TRUNC, T1_FGD if fg else 0, T1_ZPRE, T1_ZIL,
+           T1_RB, T1_SBW, T1_ABL, _t1_psig(), b8, il, w8, split, mcast, g8, fg, fg and T1_FG_HIFI3, T1_FGD if fg else 0, T1_ZPRE, T1_ZIL,
            T1_LN_BLK, T1_WFL, pair, stats is not None, T1_STATS_RND)
     lay = t1_layout(pkey, w8, not pair and (T1_LNPASS or _lever("trimul_t1_lnpass")), il, mask is not None, nb,
                     None if pair else t1_regroup(pkey, w8, il, mask is not None, nb))

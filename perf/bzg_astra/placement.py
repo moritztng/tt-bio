@@ -19,7 +19,7 @@ N, C = 512, 128
 # Keep placement and K blocking fixed. Vary work per core, the second gather
 # engine, tiles per barrier, then the source of resident weights.
 SCHEDULES = ("rows8", "split", "split8", "split8_n8", "split8_n8_mc", "split4_n8_mc",
-             "fg_split8_n8_mc", "fgq_split8_n8_mc", "ps_split8_n8_mc", "mc")
+             "fg_split8_n8_mc", "fga_split8_n8_mc", "fgb_split8_n8_mc", "ps_split8_n8_mc", "mc")
 SCHEDULE_ARMS = tuple(f"{name}_b+xy" for name in SCHEDULES)
 ARMS = ("a", "b", "g", "ab", "dram4", "dram_2x2", "ab_2x2",
         "fg", "fg_split", "fg_split8", "fg_b", "fg_split_b", "fg_split8_b",
@@ -195,9 +195,9 @@ def select(engine, tt, arm):
     placement = arm.removesuffix("_2x2").removesuffix("_b")
     engine.set_trimul_subblock((2, 2) if arm.endswith("_2x2") else None)
     tt.T1_FG = placement.startswith("fg")
-    tt.T1_FG_TRUNC = placement.startswith("fgq_")
+    tt.T1_FG_HIFI3 = {"fga": 1, "fgb": 2}.get(placement.partition("_")[0], 0)
     tt.T1_PSIG = int(tt.T1_FG or placement.startswith("ps_"))
-    placement = placement.removeprefix("ps_").removeprefix("fgq_")
+    placement = placement.removeprefix("ps_").removeprefix("fga_").removeprefix("fgb_")
     tt.T1_SPLIT = int("split" in placement)
     tt.T1_NB = 8 if "_n8" in placement else 0
     placement = placement.removesuffix("_mc").removesuffix("_n8")
