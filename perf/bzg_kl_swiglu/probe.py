@@ -277,9 +277,9 @@ def run_apb(dev, torch, ttnn, T, boltz2, args):
     gen = torch.Generator().manual_seed(737)
     rand = lambda *s: torch.randn(*s, generator=gen)  # noqa: E731
     w = {
-        "norm_z.weight": (1 + rand(C) / 10).bfloat16().float(),
-        "norm_z.bias": (rand(C) / 10).bfloat16().float(),
-        "proj_z.weight": (rand(H_APB, C) / C**0.5).bfloat16().float(),
+        "proj_z.0.weight": (1 + rand(C) / 10).bfloat16().float(),
+        "proj_z.0.bias": (rand(C) / 10).bfloat16().float(),
+        "proj_z.1.weight": (rand(H_APB, C) / C**0.5).bfloat16().float(),
         "proj_q.weight": (rand(C, C) / C**0.5).bfloat16().float(),
         "proj_k.weight": (rand(C, C) / C**0.5).bfloat16().float(),
         "proj_v.weight": (rand(C, C) / C**0.5).bfloat16().float(),
@@ -445,7 +445,7 @@ def main():
         {"transition": run_transition, "pb": run_pb, "apb": run_apb, "triatt_mask": run_triatt_mask}[args.mode](
             dev, torch, ttnn, T, boltz2, args)
     finally:
-        T.close_device()
+        T.shutdown()
 
 
 if __name__ == "__main__":
