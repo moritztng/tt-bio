@@ -80,9 +80,16 @@ def main():
             arm_name = placement.ARM
             placement.select(engine, tt, arm_name)
             before = placement.counters(tt)
+            masks, gathered = tt.MASK_STATS[0], tt.T1_GMASK_STATS[0]
             result = predict()
+            masked = tt.MASK_STATS[0] - masks
+            moved = tt.T1_GMASK_STATS[0] - gathered
+            # The 32 MSA calls omit the mask. Only trunk and confidence can move it.
+            expected = 528 if arm_name.startswith(("gm_", "fg")) else 0
+            if (masked, moved) != (528, expected):
+                raise RuntimeError(f"{arm_name} masked={masked} gathered={moved}, expected 528/{expected}")
             counts = placement.verify_dispatch(tt, before, arm_name, 560)
-            print(f"placement={arm_name} served={counts[:2]} fused={counts[2:4]} multicast={counts[4]}", flush=True)
+            print(f"placement={arm_name} served={counts[:2]} fused={counts[2:4]} multicast={counts[4]} gathered={moved}/{masked}", flush=True)
             return result
 
         return checked, meta, state

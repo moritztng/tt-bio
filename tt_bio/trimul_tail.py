@@ -2024,6 +2024,7 @@ T1_G8_KEYS = {(12, 16, 12), (10, 20, 10), (14, 28, 14), (8, 16, 8), (12, 24, 12)
 # mask is 0/1 (`mask01`): compute then runs unmasked and the gathers zero `a` where the mask does (T1GMASK), which is
 # the unmasked result times the mask, value for value. T1_FG forces it on for the benches.
 T1_FG = False
+T1_GMASK_STATS = [0]             # calls that actually moved a mask to the gather
 T1_GMASK = False                 # probe gather masking independently of the gate multiply
 T1_FG_KEYS = {(12, 16, 12)}
 T1_FGD = 2                        # channel tiles in each a / b CB under t1_fgate
@@ -2311,7 +2312,7 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
     fg = t1_fgate(pkey, mask, fg, mask01) and groups == 1
     # A binary mask may be folded after the multiply even with separate p and g.
     # Require explicit caller knowledge and the one-group layout for this probe.
-    if T1_GMASK and (not mask01 or mask is None or groups != 1 or pair or T1_L1_OUTPUT != "b"):
+    if T1_GMASK and mask is not None and (not mask01 or groups != 1 or pair or T1_L1_OUTPUT != "b"):
         raise ValueError("gather mask probe requires binary mask and single-group b placement")
     gm = mask is not None and (fg or T1_GMASK)
     nb, split = t1_dm(pkey, mask is not None and not gm, w8, b8, sp)
@@ -2412,6 +2413,7 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
                 T1_FG_STATS[0] += fg
                 T1_FG_STATS[1] += split
                 T1_MC_STATS[0] += mcast
+                T1_GMASK_STATS[0] += gm
                 MASK_STATS[0] += mask is not None
             yield tuple(outs[:2])
 

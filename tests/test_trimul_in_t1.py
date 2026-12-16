@@ -580,11 +580,16 @@ def test_t1_reuses_descriptors_and_rebinds_buffers(monkeypatch):
         opts = dict(**_args(), grid=(12, 10), ckc=(ttnn.MathFidelity.HiFi3, False, True, False), mask=mask)
         with pytest.raises(ValueError, match="binary mask"):
             TTL.fused_in_ln(**opts)
+        monkeypatch.setattr(TTL, "T1_GMASK_STATS", [0])
+        outputs = TTL.fused_in_ln(**dict(opts, mask=None))
+        assert launches[-1][1] == list(map(id, outputs))
+        assert TTL.T1_GMASK_STATS == [0]
         for gather in (False, True, False, True):
             monkeypatch.setattr(TTL, "T1_GMASK", gather)
             outputs = TTL.fused_in_ln(**opts, mask01=True)
             assert launches[-1][1] == list(map(id, outputs)) + ([id(mask)] if gather else [])
-    assert builds == [(False, False), (True, False), (False, False), (False, True)]
+        assert TTL.T1_GMASK_STATS == [2]
+    assert builds == [(False, False), (True, False), (False, False), (False, False), (False, True)]
 
 
 def test_direct_operands_fit_beside_t1(monkeypatch):
