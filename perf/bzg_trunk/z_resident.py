@@ -108,6 +108,7 @@ for kind in KINDS:
         emit({"ev": "check", "kind": kind, "l1_equal_dram": bool(torch.equal(got["l1"], got["dram"]))})
 
 times = {(k, p): [] for k in live for p in PLACES}
+sync_clk = []
 arms = list(times)
 with clocksample.during(period=0.1) as cs:
     for r in range(A.reps + 1):
@@ -120,8 +121,11 @@ with clocksample.during(period=0.1) as cs:
                 x = op(kind, z, mc)
                 if x is not None:
                     ttnn.deallocate(x)
-            ttnn.synchronize_device(dev)
+            mid = clocksample._sysfs_reading()  # synchronous sample while the queue still runs: the sampler
+            ttnn.synchronize_device(dev)        # thread is GIL-starved on a sub-second loop
             dt = time.perf_counter() - t0
+            if mid:
+                sync_clk.append(mid[0][0])
             ttnn.deallocate(z)
             if r:  # rep 0 compiles and warms
                 times[(kind, pname)].append(1e3 * dt / A.calls)
@@ -131,4 +135,6 @@ for kind in live:
     d, l = statistics.median(times[(kind, "dram")]), statistics.median(times[(kind, "l1")])
     res[kind] = {"dram_ms": round(d, 4), "l1_ms": round(l, 4), "l1_minus_dram_ms": round(l - d, 4),
                  "dram_min": round(min(times[(kind, "dram")]), 4), "l1_min": round(min(times[(kind, "l1")]), 4)}
-emit({"ev": "timing", "kinds": res, "aiclk": clk, "calls": A.calls, "reps": A.reps})
+sc = sorted(sync_clk)
+emit({"ev": "timing", "kinds": res, "aiclk": clk, "aiclk_sync": {"min": sc[0], "median": sc[len(sc) // 2], "max": sc[-1],
+                                                                  "n": len(sc)} if sc else None, "calls": A.calls, "reps": A.reps})
