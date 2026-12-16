@@ -924,6 +924,8 @@ T2_S1K = True
 T2_PSIG = 0
 T2_PSIG_FIRST = False             # A/B knob: copy g + packer sigmoid before p GEMM so every Mb row overlaps
 T2_LN_BATCH = False               # A/B knob: stage-major batched LayerNorm across Mb rows (4-tile DST acquires)
+T2_BANK_ROT = False               # A/B knob: per-core DRAM channel rotation on T2 reader/writer (bit-exact)
+T2_RR = False                     # A/B knob: round-robin block assignment across cores (bit-exact)
 
 
 def _t2_psig(gate=False, fold=False, res32=False, extra=0):
@@ -1252,6 +1254,12 @@ def _build_t2(x, ln_w, ln_b, wp, g, resid, grid, ckc, block, eps, wg=None, moved
     core_grid = ttnn.CoreRangeSet(
         [ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(gx - 1, gy - 1))])
     rd, wr, cp = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+    bank_rot = bool(T2_BANK_ROT and moved is None)
+    rr = bool(T2_RR and moved is None)
+    if bank_rot:
+        defines.append(("T2_BANK_ROT", "1"))
+    if rr:
+        defines.append(("T2_BSTRIDE", str(ncores)))
     if moved is None:
         mt = 1
         for d in [int(d) for d in x.padded_shape][:-1]:
@@ -1262,8 +1270,10 @@ def _build_t2(x, ln_w, ln_b, wp, g, resid, grid, ckc, block, eps, wg=None, moved
         for c in range(ncores):
             n = nb // ncores + (c < nb % ncores)
             cx, cy = c % gx, c // gx
-            rd[cx][cy] = [b0 * Mb, n] + me(c)
-            wr[cx][cy] = [b0 * Mb, n]
+            mb0 = c * Mb if rr else b0 * Mb
+            rot_arg = [c] if bank_rot else []
+            rd[cx][cy] = [mb0, n] + me(c) + rot_arg
+            wr[cx][cy] = [mb0, n] + rot_arg
             cp[cx][cy] = [n]
             b0 += n
         assert b0 == nb, (b0, nb)
@@ -1494,7 +1504,7 @@ def fused_tail_ln(x, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None, mov
     spec = lambda t: (str(t.padded_shape), str(t.dtype), str(t.memory_config()))
     key = ("t2", spec(x), spec(wp), spec(g), str(resid.dtype), spec(ln_w), spec(ln_b), wg is not None, tuple(grid),
            tuple(str(c) for c in ckc), float(eps), _sigpoly(), RNE, RES_RNE, T2_ABL, _t2_psig(), bool(T2_PSIG_FIRST),
-           bool(T2_LN_BATCH), T2_DMABL, T2_GROW, T2_S1K, T2_SBIG, T2_SSTR, _t2_zw(kt, nt, x), tuple(block),
+           bool(T2_LN_BATCH), bool(T2_BANK_ROT), bool(T2_RR), T2_DMABL, T2_GROW, T2_S1K, T2_SBIG, T2_SSTR, _t2_zw(kt, nt, x), tuple(block),
            None if moved is None else (spec(moved[0]), moved[1], P), fold, copy is not None,
            _t2_mcast(kt, nt, wg is not None, 0, grid, _rows(x)), str(t2_mm_fid(kt, nt, wg is not None)), stats is not None)
     entry = _CACHE.get(key)

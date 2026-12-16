@@ -47,6 +47,14 @@ void kernel_main() {
     const auto wg = TensorAccessor(wg_args, get_common_arg_val<uint32_t>(6));
     const uint32_t m0 = get_arg_val<uint32_t>(0);
     const uint32_t nblocks = get_arg_val<uint32_t>(1);
+#ifdef T2_BANK_ROT
+    const uint32_t rot = get_arg_val<uint32_t>(T2MCAST ? 3 : 2);
+#endif
+#ifdef T2_BSTRIDE
+    constexpr uint32_t BSTRIDE = T2_BSTRIDE;
+#else
+    constexpr uint32_t BSTRIDE = 1;
+#endif
 
     constexpr uint32_t in0_cb = tt::CBIndex::c_0;
     constexpr uint32_t in1_cb = tt::CBIndex::c_1;
@@ -107,20 +115,48 @@ void kernel_main() {
     cb_push_back(beta_cb, Kt);
 
     for (uint32_t b = 0; b < nblocks; ++b) {
-        const uint32_t m = m0 + b * Mb;
+        const uint32_t m = m0 + b * BSTRIDE * Mb;
         cb_reserve_back(in0_cb, Mb * Kt);
         w = get_write_ptr(in0_cb);
+#ifdef T2_BANK_ROT
+        constexpr uint32_t MK = Mb * Kt;
+        const uint32_t rx = rot % MK;
+        for (uint32_t i = 0; i < (NOREAD ? 0 : MK); ++i) {
+            const uint32_t t = (i + rx) < MK ? (i + rx) : (i + rx - MK);
+            noc_async_read_page(m * Kt + t, x, w + t * tb);
+        }
+#else
         for (uint32_t t = 0; t < (NOREAD ? 0 : Mb * Kt); ++t, w += tb) noc_async_read_page(m * Kt + t, x, w);
+#endif
         noc_async_read_barrier();
         cb_push_back(in0_cb, Mb * Kt);
 
         cb_reserve_back(g_cb, Mb * gt);
         w = get_write_ptr(g_cb);
+#ifdef T2_BANK_ROT
+        constexpr uint32_t MG = Mb * gt;
+        const uint32_t rg = rot % MG;
+        for (uint32_t i = 0; i < (NOREAD ? 0 : MG); ++i) {
+            const uint32_t t = (i + rg) < MG ? (i + rg) : (i + rg - MG);
+            noc_async_read_page(m * gt + t, g, w + t * tg);
+        }
+#ifndef T2_ZW
+        cb_reserve_back(z_cb, Mb * Nt);
+        uint32_t wz = get_write_ptr(z_cb);
+        constexpr uint32_t MN = Mb * Nt;
+        const uint32_t rz = (rot + 4) % MN;
+        for (uint32_t i = 0; i < (NOREAD ? 0 : MN); ++i) {
+            const uint32_t t = (i + rz) < MN ? (i + rz) : (i + rz - MN);
+            noc_async_read_page(m * Nt + t, z, wz + t * tz);
+        }
+#endif
+#else
         for (uint32_t t = 0; t < (NOREAD ? 0 : Mb * gt); ++t, w += tg) noc_async_read_page(m * gt + t, g, w);
 #ifndef T2_ZW
         cb_reserve_back(z_cb, Mb * Nt);
         uint32_t wz = get_write_ptr(z_cb);
         for (uint32_t t = 0; t < (NOREAD ? 0 : Mb * Nt); ++t, wz += tz) noc_async_read_page(m * Nt + t, z, wz);
+#endif
 #endif
         noc_async_read_barrier();
         cb_push_back(g_cb, Mb * gt);
