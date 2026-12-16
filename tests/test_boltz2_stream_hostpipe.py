@@ -21,17 +21,17 @@ def fake_state(log, fail_on=None):
         with lock:
             log.append(e)
 
-    def prepare(path, method=None, progress=None):
-        assert progress is None                     # a prefetch reports no progress for the wrong job
+    def prefetch(path, cfg, embed=True):
+        assert embed                                # the stream embeds ahead; only in-line folds do not
         note("prep>", path.stem)
         if path.stem == fail_on:
             raise ValueError(f"bad input {path.stem}")
         time.sleep(0.01)
         note("prep<", path.stem)
-        return ({"name": path.stem}, f"struct-{path.stem}")
+        return ({"name": path.stem}, f"struct-{path.stem}", "batch", "s_inputs")
 
     def fold(path, cfg, prepared=None):
-        assert prepared == ({"name": path.stem}, f"struct-{path.stem}")
+        assert prepared == ({"name": path.stem}, f"struct-{path.stem}", "batch", "s_inputs")
         note("fold>", path.stem)
         time.sleep(0.06)
         note("fold<", path.stem)
@@ -45,7 +45,7 @@ def fake_state(log, fail_on=None):
         finish.on_host = True
         return finish
 
-    st.prepare, st._fold_boltz2 = prepare, fold
+    st._prefetch_boltz2, st._fold_boltz2 = prefetch, fold
     return st
 
 
@@ -62,7 +62,8 @@ def test_stream_overlaps_write_and_prefetch_with_the_fold():
         assert at[("fold>", f"t{i}")] < at[("write<", f"t{i - 1}")]    # i-1 written under fold i
         assert at[("fold>", f"t{i}")] < at[("prep<", f"t{i + 1}")]     # i+1 featurised under fold i
         assert at[("write<", f"t{i - 1}")] < at[("prep>", f"t{i + 1}")]  # one host thread, write first
-    assert ("fold>", "t1") < ("fold<", "t0") or at[("fold<", "t0")] < at[("fold>", "t1")]  # chip serial
+    for i in range(3):
+        assert at[("fold<", f"t{i}")] < at[("fold>", f"t{i + 1}")]     # the chip folds one at a time
 
 
 def test_a_failing_featurisation_raises():

@@ -6065,6 +6065,7 @@ class Boltz2(nn.Module):
         diffusion_samples: int = 1,
         max_parallel_samples: Optional[int] = None,
         run_confidence_sequentially: bool = False,
+        s_inputs: Optional[Tensor] = None,
     ) -> dict[str, Tensor]:
         if self.use_tenstorrent:
             try:
@@ -6090,9 +6091,10 @@ class Boltz2(nn.Module):
         if self.trace:
             print("[boltz2] forward: input_embedder")
         
-        s_inputs = self.input_embedder(
-            feats, atom_dev=self._tt_input_atom_module()
-            if self.use_tenstorrent and tenstorrent.lever("ie_dev") else None)
+        if s_inputs is None:            # else embed_on_host gave it, ahead of the fold
+            s_inputs = self.input_embedder(
+                feats, atom_dev=self._tt_input_atom_module()
+                if self.use_tenstorrent and tenstorrent.lever("ie_dev") else None)
 
         # Initialize the sequence embeddings
         s_init = self.s_init(s_inputs)
@@ -6552,13 +6554,28 @@ class Boltz2(nn.Module):
         model.load_state_dict(new_state_dict, strict=strict)
         return model
 
-    def predict_step(self, batch: dict[str, Tensor]) -> dict:
+    def embed_on_host(self, feats: dict[str, Tensor]) -> Optional[Tensor]:
+        """The input embedding of ``feats`` when it is host torch only, else None.
+
+        It depends on nothing but the fold's own features, so a caller streaming folds may compute it
+        for the next fold on a host thread while the chip runs this one, and hand it to predict_step.
+        With ``ie_dev`` the atom encoder runs on the chip, and device work must stay on the thread
+        that owns the command queue, so this returns None and the fold embeds in line. The lever is
+        read from the model's own set, not through `lever_scope`: that swaps a module global, and
+        entering it here would race the scope of the fold running on the other thread."""
+        if self.use_tenstorrent and "ie_dev" in tenstorrent.parse_levers(self._levers):
+            return None
+        return self.input_embedder(feats)
+
+    def predict_step(self, batch: dict[str, Tensor], s_inputs: Optional[Tensor] = None) -> dict:
         """Run prediction on a single batch.
         
         Parameters
         ----------
         batch : dict[str, Tensor]
             The input batch.
+        s_inputs : Tensor, optional
+            The batch's input embedding from ``embed_on_host``, computed ahead of the fold.
             
         Returns
         -------
@@ -6573,6 +6590,7 @@ class Boltz2(nn.Module):
                 diffusion_samples=self.predict_args["diffusion_samples"],
                 max_parallel_samples=self.predict_args["max_parallel_samples"],
                 run_confidence_sequentially=True,
+                s_inputs=s_inputs,
             )
             pred_dict = {"exception": False}
             if "keys_dict_batch" in self.predict_args:

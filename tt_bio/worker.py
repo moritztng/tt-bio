@@ -1638,10 +1638,9 @@ class _WorkerState:
         may write job N while the chip folds job N+1, unless the record asks for affinity: that leg runs on
         the chip after the structure (see _execute_job), so it has to settle in line.
 
-        ``prepared`` is this target's (feats, input_struct) when the caller featurised it ahead of time
-        (_stream_boltz2). Featurisation draws from its own fixed-seed generator, never the global RNG, so
-        doing it early, on another thread, leaves the fold's diffusion noise unchanged."""
-        from tt_bio.main import to_batch, write_result
+        ``prepared`` is _prefetch_boltz2's result when the caller featurised the target ahead of time
+        (_stream_boltz2)."""
+        from tt_bio.main import write_result
 
         # The boltz-2 path calls ``predict_step`` directly (unlike the esmfold2 /
         # protenix / opendde paths, which re-seed via ``_seed_context`` inside
@@ -1662,11 +1661,10 @@ class _WorkerState:
             from tt_bio.runtime import seed_everything
             seed_everything(cfg["seed"])
 
-        feats, input_struct = prepared or self.prepare(path, method=cfg.get("method"), progress=self.pfn)
-        batch = to_batch(feats, self.torch_device)
+        feats, input_struct, batch, s_inputs = prepared or self._prefetch_boltz2(path, cfg, embed=False)
         with torch.no_grad():
             with self._maybe_ref_bf16():
-                pred = self.model.predict_step(batch)
+                pred = self.model.predict_step(batch, s_inputs=s_inputs)
 
         def finish():
             metrics, best = write_result(
@@ -2150,14 +2148,33 @@ class _WorkerState:
                 for b, p in enumerate(paths)]
 
 
+    def _prefetch_boltz2(self, path: Path, cfg: dict[str, Any], embed: bool = True):
+        """A target's host inputs: (feats, input_struct, batch, s_inputs). With ``embed`` the input
+        embedding is computed here too when it is host-only work (Boltz2.embed_on_host), else s_inputs is
+        None and the fold embeds in line. None of it draws from the global RNG (featurisation has its own
+        fixed-seed generator, the embedder none), so running it early, on another thread, leaves the
+        fold's diffusion noise unchanged. Only the in-line call reports progress: a prefetch runs under
+        the previous job."""
+        from tt_bio.main import to_batch
+
+        feats, input_struct = self.prepare(path, method=cfg.get("method"),
+                                           progress=None if embed else self.pfn)
+        batch = to_batch(feats, self.torch_device)
+        s_inputs = None
+        if embed:
+            with torch.no_grad(), self._maybe_ref_bf16():
+                s_inputs = self.model.embed_on_host(batch)
+        return feats, input_struct, batch, s_inputs
+
     def _stream_boltz2(self, paths: list, cfg: dict[str, Any]):
         """Fold Boltz-2 targets in order with the host stages off the chip's critical path. While the
-        chip folds target i, one host thread writes target i-1's files and then featurises target i+1,
-        so per target the chip waits only for its own fold. One thread, not two, because ``beside``
-        sets the interpreter-wide switch interval for as long as its job runs. Same folds, same seeds,
-        same files as predict_one in a loop; returns one (metrics, best, feats) per path, in order."""
+        chip folds target i, one host thread writes target i-1's files and then featurises and embeds
+        target i+1 (_prefetch_boltz2), so per target the chip waits only for its own fold.
+        One thread, not two, because ``beside`` sets the interpreter-wide switch interval for as long
+        as its job runs. Same folds, same seeds, same files as predict_one in a loop; returns one
+        (metrics, best, feats) per path, in order."""
         host = ThreadPoolExecutor(1, thread_name_prefix="boltz2-host")
-        prep = hostlane.beside(functools.partial(self.prepare, method=cfg.get("method")))
+        prep = hostlane.beside(functools.partial(self._prefetch_boltz2, cfg=cfg))
         try:
             nxt = host.submit(prep, paths[0])
             written = []

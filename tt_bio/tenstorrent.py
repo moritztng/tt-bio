@@ -21413,7 +21413,9 @@ class DiffusionModule(TorchWrapper):
         ttnn.copy_host_to_device_tensor(self._host_tt(r), tr["in_r"])
         ttnn.copy_host_to_device_tensor(self._host_tt(times), tr["in_times"])
         ttnn.execute_trace(self.tt_device, tr["tid"], cq_id=0, blocking=False)
-        result = torch.Tensor(ttnn.to_torch(tr["out"])).to(torch.float32)
+        # The read waits out the whole step on the chip; through `hostlane.read` it does so without
+        # the GIL, so a thread writing the previous fold or featurising the next one runs meanwhile.
+        result = torch.Tensor(ttnn.to_torch(_hostlane.read(tr["out"]))).to(torch.float32)
         return result[:, :N, :]
 
     def reset_sample_width(self):
