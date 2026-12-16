@@ -89,7 +89,13 @@ LEVERS_NORMAL = frozenset({"trimul_ibw", "trimul_tail", "trunk_hifi3", "dit_sdpa
 # 44 paired, top pose median 1.251 A vs 1.797 A, docking 24/44 both, pLDDT within 0.004 per complex (spd-integrate
 # gb2t). 512 x 1: Wormhole 25.9 -> 24.1 s, p150a 13.58 -> 13.03 s (spd-gap-small). Their normal grade fails the
 # 0.6 A kill bar on both (top pose 0.876 / 0.845 A), so normal keeps the incumbent.
-LEVERS_FAST = frozenset({"acc_off", "diffusion_bf16", "dit_sdpa", "transition_b8", "opm_b8", "atom_sdpa",
+# diffusion_bf16 is NOT in this set: no code on Boltz-2's path reads it. The lever is read by openfold3_fold.py and
+# protenix.py only, Boltz-2 builds its own DiffusionTransformer whose activations are bf16 either way, and
+# capabilities.py offers --diffusion_precision for Protenix and Mol-1 alone. Dropping it folds a byte-identical CIF:
+# page cell 512 x 1 on p300c, one process per arm, fast with and without it (bzx-precision-graded screen2, 2026-12-16).
+# It had sat in the set since the port claiming a precision trade that never happened. The same dead name is still in
+# the BoltzGen copy (boltzgen/model/models/boltz.py).
+LEVERS_FAST = frozenset({"acc_off", "dit_sdpa", "transition_b8", "opm_b8", "atom_sdpa",
                          "trimul_ibw", "trimul_tail", "trimul_gin", "trunk_hifi3", "dit_sdpa32", "silu_f32",
                          "triatt_tail", "adaln_mod", "transition_ws", "trimul_t1", "trimul_t2", "ws_resid",
                          "opm_jd", "atomp_dev"})
