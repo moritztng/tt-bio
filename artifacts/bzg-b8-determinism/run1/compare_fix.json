@@ -1,0 +1,92 @@
+{
+ "runs": [
+  "p1_c16(chip 16, pid 112927)",
+  "p2_c16(chip 16, pid 183817)",
+  "p3_c17(chip 17, pid 112926)",
+  "p4_c18(chip 18, pid 112913)"
+ ],
+ "git": [
+  "af32ea7bc"
+ ],
+ "width": [
+  8
+ ],
+ "blocks_compared": 4,
+ "per_block": [
+  {
+   "block": 0,
+   "feats": "equal",
+   "s": "equal",
+   "z": "equal",
+   "coords": "equal",
+   "cif_md5": "equal",
+   "plddt_spread": [
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0
+   ]
+  },
+  {
+   "block": 1,
+   "feats": "equal",
+   "s": "equal",
+   "z": "equal",
+   "coords": "equal",
+   "cif_md5": "equal",
+   "plddt_spread": [
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0
+   ]
+  },
+  {
+   "block": 2,
+   "feats": "equal",
+   "s": "equal",
+   "z": "equal",
+   "coords": "equal",
+   "cif_md5": "equal",
+   "plddt_spread": [
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0
+   ]
+  },
+  {
+   "block": 3,
+   "feats": "equal",
+   "s": "equal",
+   "z": "equal",
+   "coords": "equal",
+   "cif_md5": "equal",
+   "plddt_spread": [
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0
+   ]
+  }
+ ],
+ "cross_process_identical_from_block": 0,
+ "verdict_equal": true,
+ "first_moving_stage": null
+}
