@@ -1620,16 +1620,31 @@ def balance_split(units, ncores):
     return 2 if eff(2 * units) >= 1.1 * eff(units) else 1
 
 
+T1_GRID_TRIM = True               # A/B knob for t1_grid; True is production
+
+
+def t1_grid(grid, items):
+    """The fewest core rows of `grid` that keep T1's busiest core at the same item count: cores past that only add
+    DRAM and NoC traffic to the same number of rounds. 512 tokens on a Galaxy BH chip (12x10): 512 items run 5 rounds
+    on 120 cores and on 108, and 12x9 measured -0.06 to -0.10 ms a call alone and -0.20 more with the split gather
+    (two chips, 1318-1337 MHz, byte-identical, state/bzg/PIPET1.md). 110- and 130-core grids have no slack at 512."""
+    gx, gy = grid
+    if not T1_GRID_TRIM:
+        return grid
+    rounds = -(-items // (gx * gy))
+    return gx, max(1, -(-items // (rounds * gx)))
+
+
 def t1_rows(plan_il, units, ncores):
-    """Row tiles per T1 work item: the plan's (T1_PLANS), except that whole 32-row units halve, to 16 then 8 rows,
-    while each halving lifts the core-round fill by balance_split's 10 % (`units` of them on `ncores`). Under
-    `trimul_t1_il4` a plan of 16 or 8 rows halves the same way, and every plan goes down to 4 (T1_IL4). T1_ROWS
-    forces it. 512 tokens: 110 cores stop at 16 rows (93 % fill, 8 rows is 93 % too), 120 cores (Galaxy BH)
-    go on to 8 (85 % -> 95 %), 130 cores keep whole units (98 %)."""
+    """Row tiles per T1 work item: the plan's (T1_PLANS), except that whole 32-row units run as two
+    16-row halves where balance_split says so (`units` of them on `ncores`). Under `trimul_t1_il4` a plan of
+    16 or 8 rows halves the same way, down to 4 (T1_IL4). T1_ROWS forces it."""
     if T1_ROWS:
         return min(plan_il, T1_ROWS)
-    il, floor = plan_il, 4 if _lever("trimul_t1_il4") else 8
-    while il > floor and (plan_il == 32 or floor == 4) and balance_split(units * 32 // il, ncores) == 2:
+    if plan_il == 32:
+        return plan_il // balance_split(units, ncores)
+    il = plan_il
+    while il > 4 and _lever("trimul_t1_il4") and balance_split(units * 32 // il, ncores) == 2:
         il //= 2
     return il
 
@@ -1886,8 +1901,9 @@ BF16_TILE, FP32_TILE = 2048, 4096
 # bit-identical. This table turns it on at one-launch keys; trimul_t1split at any key where its staging fits L1 (t1_dm),
 # channel-group plans included (Mol-1's c_z 448, and 320 at 256 tokens with bf16 weights). ESMFold2's c_z 256 key
 # (8, 16, 8) takes both tables: see T1_MCAST. Boltz-2's c_z 128 (4, 8, 4) is writer-bound the same way: skipping T1's
-# writes alone takes 0.31-0.38 of its 1.64-1.71 ms at 512 tokens, and the split gather measured -0.15 / -0.21 ms a call
-# on two Galaxy BH chips at 1318-1337 MHz (12 interleaved rounds, a, b, g_out byte-identical, state/bzg/PIPET1.md).
+# writes alone takes 0.31-0.38 of its 1.64-1.71 ms at 512 tokens. On two Galaxy BH chips at 1318-1337 MHz (interleaved
+# rounds, a, b, g_out byte-identical, state/bzg/PIPET1.md) the split gather measured -0.15 / -0.21 ms a call on the
+# full 12x10 grid and -0.36 / -0.42 together with t1_grid's 12x9; split with 8-row items on 12x10 lost (+0.14 / +0.18).
 T1_SPLIT = {(12, 16, 12): 1, (8, 16, 8): 1, (4, 8, 4): 1}
 # One core reads T1's resident weights and multicasts them to the grid (kernels/trimul_in_t1/reader.cpp T1MCAST)
 # instead of every core pulling the same pages: 575 KB a core, 63 MB a call at RFD4's key. Same bytes in the same
@@ -2308,6 +2324,7 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
     pkey = (int(x.shape[-1]) // TILE, 2 * C // TILE, int(wgo.shape[-1]) // TILE)
     groups, il = t1_plan(pkey, w8)
     il = t1_rows(il, B * (S // TILE) ** 2, grid[0] * grid[1])
+    grid = t1_grid(grid, B * (S // TILE) ** 2 * (32 // il))
     b8 = bool(b8 or T1_B8) and (il == 32 or il == 8 and t1_pair_free(B * (S // TILE) ** 2 * 4, grid[0] * grid[1], b8_near))
     fg = t1_fgate(pkey, mask, fg, mask01) and groups == 1
     # the fgate plan's mask is one tile a gathering core, not compute's mask CBs
