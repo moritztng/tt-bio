@@ -1,0 +1,8 @@
+{"ev": "start", "n": 512, "cz": 128, "hidden": 128, "group": 32, "arms": ["ship", "cg_l1", "cg_dram"], "grid": "(x=12,y=10)", "free_l1": 1461760, "levers": ["adaln_at", "adaln_mod", "atom_kvw", "atom_l1", "atomp_dev", "dit_qkvf", "dit_qkvf_h4", "dit_sdpa32", "dit_shoist", "opm_jd", "pair_x8t", "silu_f32", "transition_ws", "triatt_k1", "triatt_ln", "triatt_tail", "triatt_tail_t_pipe", "trimul_ibw", "trimul_t1", "trimul_t2", "trimul_tail", "trimul_x8", "trunk_hifi3", "ws_l1dest", "ws_resid"]}
+{"ev": "check", "arm": "ship", "ending": false, "rel_rms": 0.01127311509510009, "max_abs": 0.059236257113171376, "finite": true}
+{"ev": "check", "arm": "cg_l1", "ending": false, "rel_rms": 0.006360645873711826, "max_abs": 0.03690103490343999, "finite": true}
+{"ev": "check", "arm": "cg_dram", "ending": false, "rel_rms": 0.0063606775228689915, "max_abs": 0.03690103490343999, "finite": true}
+{"ev": "check", "arm": "ship", "ending": true, "rel_rms": 0.011271181453464868, "max_abs": 0.05539251423565733, "finite": true}
+{"ev": "check", "arm": "cg_l1", "ending": true, "rel_rms": 0.006360965581797565, "max_abs": 0.0406644801759084, "finite": true}
+{"ev": "check", "arm": "cg_dram", "ending": true, "rel_rms": 0.006360724048527772, "max_abs": 0.03857330899632361, "finite": true}
+{"ev": "timing", "ms_per_call": {"ship/start": {"median": 4.2622, "min": 4.2316}, "cg_l1/start": {"median": 39.8615, "min": 39.8143}, "cg_dram/start": {"median": 38.8268, "min": 38.7737}, "ship/end": {"median": 4.2858, "min": 4.2818}, "cg_l1/end": {"median": 40.4951, "min": 40.4168}, "cg_dram/end": {"median": 38.5682, "min": 38.5262}}, "aiclk_sync": {"min": 1325, "median": 1350, "max": 1350, "n": 54}, "calls": 8, "reps": 8}
