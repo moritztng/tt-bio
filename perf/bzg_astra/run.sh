@@ -6,12 +6,12 @@ row=bzg-astra-trunk
 root=/home/ttuser/bzg/$row
 d=$HOME/.coworker
 ssh33=$d/scripts/glx33.sh
-mode=${1:?stage, check, time, warm, fold or grade}
+mode=${1:?stage, check, time, warm, fold, grade or probe}
 chip=${2:-}
 arm=${3:-b+xy}
 shard=${4:-0}
 [[ $shard =~ ^[012]$ ]] || exit 2
-[[ $arm =~ ^(dram|b|xy|b\+x|b\+y|b\+xy|fg(_split8?)?_b(\+xy)?|[a-z0-9_]+_b\+xy)$ ]] || exit 2
+[[ $arm =~ ^(dram|b|xy|b\+x|b\+y|b\+xy|fg(_split8?)?_b(\+xy)?|[a-z0-9_]+_b\+xy|triatt|transition|trimul_split)$ ]] || exit 2
 # A full-box grant temporarily supersedes the individual HOLDER entries.
 bzg=$d/state/bzg
 release=$bzg/note-bzg-orchestrator-to-bzg-astra-trunk-resume.md
@@ -29,7 +29,7 @@ if [[ $mode == stage ]]; then
         "$ssh33" "mkdir -p $tree && tar -xzf - -C $tree"
     exit
 fi
-[[ $mode =~ ^(check|time|warm|fold|grade)$ && $chip =~ ^1[2345]$ ]] || exit 2
+[[ $mode =~ ^(check|time|warm|fold|grade|probe)$ && $chip =~ ^1[2345]$ ]] || exit 2
 if ! awk -v chip="$chip" -v row="$row" '
     $2 == row && $1 ~ /^[0-9]+(-[0-9]+)?$/ {
         n = split($1, bounds, "-")

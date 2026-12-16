@@ -5,7 +5,7 @@ mode=$1
 chip=$2
 arm=$3
 root=/home/ttuser/bzg/bzg-astra-trunk
-[[ $PWD == "$root/"* && $chip =~ ^1[2345]$ && $mode =~ ^(check|time|warm|fold|grade)$ ]] || exit 2
+[[ $PWD == "$root/"* && $chip =~ ^1[2345]$ && $mode =~ ^(check|time|warm|fold|grade|probe)$ ]] || exit 2
 exec 9>"/tmp/bzg-chip-$chip.lock"
 flock -n 9 || exit 4
 if [[ $mode == time || $mode == fold ]]; then
@@ -65,6 +65,10 @@ elif [[ $mode == warm || $mode == fold ]]; then
     echo "results=$out"
     opts=(--arm "$arm" --tree "$PWD" --model boltz2 --target cfcb --size 512 --trace --steps 200 --samples 1 --recycles 3
           --label "$mode-$chip" --repeat "$repeat" --out "$out")
+elif [[ $mode == probe ]]; then
+    [[ $arm =~ ^(triatt|transition|trimul_split)$ ]] || exit 2
+    driver=perf/bzg_astra/trunk_probe.py
+    opts=(--kind "$arm")
 else
     opts=(--arms split4_n8_mc_b+xy ps_split4_{n4,n8,n16,n32,flush,prefetch,ln,pipe,wide}_mc_b+xy)
     if [[ $mode == check ]]; then opts=(--check-only "${opts[@]}"); fi

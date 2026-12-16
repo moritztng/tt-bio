@@ -14190,7 +14190,7 @@ class TriangleAttention(Module):
             if fused is not None and pre_qkv[0].dtype == ttnn.bfloat8_b:
                 # triatt_ln_b8: the fused SDPA serves only uniform operands, and the head-major bias
                 # (H x S x S, 1/16 of the pair at 8 heads) is cheap to narrow after its permute.
-                narrowed = ttnn.typecast(triangle_bias, ttnn.bfloat8_b)
+                narrowed = ttnn.typecast(triangle_bias, ttnn.bfloat8_b, memory_config=triangle_bias.memory_config())
                 ttnn.deallocate(triangle_bias)
                 triangle_bias = narrowed
             dram_peak(f"tri_att({'end' if self.ending else 'start'}) bias built [z={'x'.join(str(d) for d in x.shape)}]")
@@ -16285,6 +16285,7 @@ def _ws_applies(x, ckc) -> bool:
 
 # How many hidden chunks `ws_swiglu` may add into `resid` (see its docstring); a bench knob, never raised in production.
 _WS_RESID_CHUNKS = 1
+WS_LN_L1 = False
 
 
 def ws_swiglu(x, norm_weight, norm_bias, ckc, parts, resid=None):
@@ -16325,8 +16326,11 @@ def ws_swiglu(x, norm_weight, norm_bias, ckc, parts, resid=None):
                                    resid=resid)
         # generic_op hands back a new handle over resid's buffer; the caller owns (and frees) its own
         return out if resid is None else resid
+    ln_mc = ttnn.DRAM_MEMORY_CONFIG
+    if WS_LN_L1 and len(parts) == 1 and int(x.padded_shape[-1]) <= 128 and _l1_bank_share(x.padded_shape, 2) <= 600_000:
+        ln_mc = ttnn.L1_MEMORY_CONFIG
     x_norm = ttnn.layer_norm(x, weight=norm_weight, bias=norm_bias, epsilon=1e-5, compute_kernel_config=ckc,
-                             memory_config=ttnn.DRAM_MEMORY_CONFIG)
+                             memory_config=ln_mc)
     out = None
     if resid2:
         # x_norm stands in for the partial's layout, as under ws_chain below.
