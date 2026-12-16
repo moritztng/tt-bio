@@ -442,14 +442,18 @@ void kernel_main() {
 #endif
 
 #if ZT_SPLIT
-        // Drain NCRISC's half of row (nb - 1)'s z^T after pushing K/Q/V for row nb (zero deadlock).
-        if (i > 0) {
-            drain_zt_half(nb - 1, i - 1);
+        // 2-row lag: q_buf=k_buf=v_buf=2, so Q/K/V(i) are already pushed before draining z^T(i - 2).
+        // NCRISC then copies+sends z^T(i - 2) in parallel with compute's sdpa(i - 1) and BRISC's z^T(i - 2).
+        if (i >= 2) {
+            drain_zt_half(nb - 2, i - 2);
         }
 #endif
     }
 
 #if ZT_SPLIT
+    if (num_rows >= 2) {
+        drain_zt_half(local_batch_end - 2, num_rows - 2);
+    }
     drain_zt_half(local_batch_end - 1, num_rows - 1);
 #if !(TAIL_ABL & 8)
     send_zt(local_batch_end - R, t_base + (((num_rows - 1) / R) & 1) * STAGE, q_base_n, q_base_n + q_cnt_n);

@@ -257,8 +257,9 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
         spec = SG.cb_table(p, q_dtype=q.dtype, k_dtype=k.dtype, v_dtype=v.dtype,
                            mask_dtype=mask.dtype, out_dtype=ttnn.bfloat16,
                            mask_cb_tiles=persistent, extra_cbs=extra_cbs, one_k_trim=True)
-        # Omit unused one-k CBs, apply k_buf / v_buf, and double-buffer cb_out (c_16).
+        # Omit unused one-k CBs, apply k_buf / v_buf (and 2x q_buf when k_buf == 2), and double-buffer cb_out (c_16).
         return [(idx,
+                 k_buf * Sq_chunk_t * p["DHt"] if idx == 0 else
                  k_buf * Sk_chunk_t if idx == 1 else
                  v_buf * Sk_chunk_t if idx == 2 else
                  2 * Sq_chunk_t if idx == 16 else
