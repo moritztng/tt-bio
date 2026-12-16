@@ -116,11 +116,17 @@ static_assert(!GATE && !FOLD && !MOVED && !EXTRA && !T2STATS, "T2_LN_BATCH is th
 constexpr bool LN_BATCH = false;
 #endif
 #ifdef T2_PSIG_PIPE
-constexpr bool PSIG_PIPE = true;
-static_assert(PSIG && LN_BATCH && (Mb * Nt) >= 16 && (Mb * Nt) % 2 == 0,
+constexpr uint32_t PSIG_PIPE = T2_PSIG_PIPE;
+static_assert(PSIG && LN_BATCH && (Mb * Nt) >= 16 && (Mb * Nt) % 4 == 0,
               "T2_PSIG_PIPE requires T2_PSIG and T2_LN_BATCH with blk >= 16");
 #else
-constexpr bool PSIG_PIPE = false;
+constexpr uint32_t PSIG_PIPE = 0;
+#endif
+#ifdef T2_LN_FUSED
+constexpr bool LN_FUSED = true;
+static_assert(LN_BATCH, "T2_LN_FUSED requires T2_LN_BATCH");
+#else
+constexpr bool LN_FUSED = false;
 #endif
 // T2_RES32 (RFD4's float32 pair stream; not with FOLD or EXTRA): z (c_7) is float32, unpacked straight to DST
 // (UnpackToDestFp32, set by the host) beside the update and added by the SFPU, so z + update is one float32
@@ -442,12 +448,48 @@ ALWI void layer_norm_block_batched([[maybe_unused]] uint32_t& g_next) {
     cb_pop_front(cb_var, Mb);
     cb_wait_front(cb_rstd, Mb);
 
-    // Phase 4: tmp = xc * rstd, xc = tmp * gamma, cb_ln = xc + beta (all BLK = 4; zero MATH SFPU from here on).
+    // Phase 4: cb_ln = (xc * rstd) * gamma + beta (all BLK = 4; zero MATH SFPU from here on).
 #ifdef T2_PSIG_PIPE
     cb_wait_front(cb_g, Mb * Nt);
-    psig_pack_block(g_next, 2, true);
-    g_next += 2;
+    if constexpr (PSIG_PIPE == 2) {
+        psig_pack_block(g_next, 4, true);
+        g_next += 4;
+    } else {
+        psig_pack_block(g_next, 2, true);
+        g_next += 2;
+    }
 #endif
+#ifdef T2_LN_FUSED
+    // Single-pass Phase 4 using row0-broadcast gamma/beta and DEST_TO_SRCA reuse: eliminates 2 fp32 CB round-trips.
+    pack_reconfig_data_format(cb_ln);
+    for (uint32_t mi = 0; mi < Mb; ++mi) {
+        for (uint32_t i0 = 0; i0 < Kt; i0 += 4) {
+            const uint32_t n = Kt - i0 < 4 ? Kt - i0 : 4;
+            tile_regs_acquire();
+            reconfig_data_format(cb_xc, cb_rstd);
+            mul_bcast_cols_init_short(cb_xc, cb_rstd);
+            ln_prologue::mul_math_init<BroadcastType::COL, LN_CFID>(cb_xc, cb_rstd);
+            for (uint32_t j = 0; j < n; ++j)
+                ln_prologue::mul<BroadcastType::COL, LN_CFID>(cb_xc, cb_rstd, mi * Kt + i0 + j, mi, j);
+            reconfig_data_format_srcb(cb_gamma);
+            binary_dest_reuse_tiles_init<EltwiseBinaryType::ELWMUL, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_gamma);
+            for (uint32_t j = 0; j < n; ++j)
+                binary_dest_reuse_tiles<EltwiseBinaryType::ELWMUL, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(
+                    cb_gamma, i0 + j, j);
+            binary_dest_reuse_tiles_init<EltwiseBinaryType::ELWADD, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_beta);
+            for (uint32_t j = 0; j < n; ++j)
+                binary_dest_reuse_tiles<EltwiseBinaryType::ELWADD, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(
+                    cb_beta, i0 + j, j);
+            tile_regs_commit();
+            tile_regs_wait();
+            for (uint32_t j = 0; j < n; ++j) pack_tile(j, cb_ln);
+            tile_regs_release();
+        }
+    }
+    cb_push_back(cb_ln, MK);
+    cb_pop_front(cb_xc, MK);
+    cb_pop_front(cb_rstd, Mb);
+#else
     reconfig_data_format(cb_xc, cb_rstd);
     pack_reconfig_data_format(cb_tmp);
     mul_bcast_cols_init_short(cb_xc, cb_rstd);
@@ -471,8 +513,10 @@ ALWI void layer_norm_block_batched([[maybe_unused]] uint32_t& g_next) {
 
     cb_wait_front(cb_tmp, MK);
 #ifdef T2_PSIG_PIPE
-    psig_pack_block(g_next, 2, false);
-    g_next += 2;
+    if constexpr (PSIG_PIPE == 1) {
+        psig_pack_block(g_next, 2, false);
+        g_next += 2;
+    }
 #endif
     reconfig_data_format(cb_tmp, cb_gamma);
     pack_reconfig_data_format(cb_xc);
@@ -496,8 +540,10 @@ ALWI void layer_norm_block_batched([[maybe_unused]] uint32_t& g_next) {
 
     cb_wait_front(cb_xc, MK);
 #ifdef T2_PSIG_PIPE
-    psig_pack_block(g_next, 2, false);
-    g_next += 2;
+    if constexpr (PSIG_PIPE == 1) {
+        psig_pack_block(g_next, 2, false);
+        g_next += 2;
+    }
 #endif
     reconfig_data_format(cb_xc, cb_beta);
     pack_reconfig_data_format(cb_ln);
@@ -515,6 +561,7 @@ ALWI void layer_norm_block_batched([[maybe_unused]] uint32_t& g_next) {
     }
     cb_push_back(cb_ln, MK);
     cb_pop_front(cb_xc, MK);
+#endif
 }
 #endif
 
@@ -556,9 +603,14 @@ void kernel_main() {
 #ifdef T2_PSIG_PIPE
         if constexpr (ABL & 1) {
             cb_wait_front(cb_g, blk);
-            while (g_next < 6) {
-                psig_pack_block(g_next, 2, g_next == 0);
-                g_next += 2;
+            if constexpr (PSIG_PIPE == 2) {
+                psig_pack_block(g_next, 4, g_next == 0);
+                g_next += 4;
+            } else {
+                while (g_next < 6) {
+                    psig_pack_block(g_next, 2, g_next == 0);
+                    g_next += 2;
+                }
             }
         }
 #elif defined(T2_PSIG)
@@ -572,13 +624,24 @@ void kernel_main() {
         for (uint32_t pm = 0, mi = 0; pm < ((ABL & 2) && !PSIG ? 0 : (ABL & 64) ? 2 * Mb : Mb); ++pm, mi = pm % Mb) {
             for (uint32_t n0 = 0; n0 < Nt; n0 += SBW) {
 #ifdef T2_PSIG_PIPE
-                if (g_next + 2 <= blk) {
-                    psig_pack_block(g_next, 2, g_next == 0);
-                    g_next += 2;
+                if constexpr (PSIG_PIPE == 2) {
+                    // 4-tile chunks overlapped with pairs of p GEMM rows (only 2 mm_fid inits per block).
+                    if (pm < Mb && (pm & 1u) == 0 && n0 == 0 && g_next + 4 <= blk) {
+                        psig_pack_block(g_next, 4, g_next == 0);
+                        g_next += 4;
+                        mm_fid::block_init_short<MM_FID>(cb_a, cb_w, SBW, 1, Kt);
+                        reconfig_data_format(cb_w, cb_a);
+                        pack_reconfig_data_format(cb_p);
+                    }
+                } else {
+                    if (pm < Mb && g_next + 2 <= blk) {
+                        psig_pack_block(g_next, 2, g_next == 0);
+                        g_next += 2;
+                    }
+                    mm_fid::block_init_short<MM_FID>(cb_a, cb_w, SBW, 1, Kt);
+                    reconfig_data_format(cb_w, cb_a);
+                    pack_reconfig_data_format(cb_p);
                 }
-                mm_fid::block_init_short<MM_FID>(cb_a, cb_w, SBW, 1, Kt);
-                reconfig_data_format(cb_w, cb_a);
-                pack_reconfig_data_format(cb_p);
                 if constexpr (!(ABL & 2)) {
                     tile_regs_acquire();
                     if constexpr (EXTRA & 1) bias_to_dst(n0, cb_ln);
@@ -710,19 +773,31 @@ void kernel_main() {
         if constexpr (FOLD) cb_wait_front(cb_rstd, Mb);
 #ifdef T2_PSIG_PIPE
         if constexpr (ABL & 8) {
+            const uint32_t step = PSIG_PIPE == 2 ? 4 : 2;
             while (g_next < blk) {
-                psig_pack_block(g_next, 2, g_next == 0);
-                g_next += 2;
+                psig_pack_block(g_next, step, g_next == 0);
+                g_next += step;
             }
             cb_wait_front(cb_sg, blk);
         }
 #endif
+#ifdef T2_PSIG_PIPE
+        if constexpr (PSIG_PIPE == 2 && !(ABL & 8)) {
+            if (g_next + 4 <= blk) {
+                psig_pack_block(g_next, 4, g_next == 0);
+                g_next += 4;
+                pack_reconfig_data_format(cb_out);
+            }
+        }
+#endif
         for (uint32_t t0 = 0; t0 < ((ABL & 8) ? 0 : blk); t0 += G) {
 #ifdef T2_PSIG_PIPE
-            if (g_next + 2 <= blk) {
-                psig_pack_block(g_next, 2, g_next == 0);
-                g_next += 2;
-                pack_reconfig_data_format(cb_out);
+            if constexpr (PSIG_PIPE == 1) {
+                if (g_next + 2 <= blk) {
+                    psig_pack_block(g_next, 2, g_next == 0);
+                    g_next += 2;
+                    pack_reconfig_data_format(cb_out);
+                }
             }
             cb_wait_front(cb_sg, t0 + G);
 #endif

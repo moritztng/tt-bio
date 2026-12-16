@@ -140,6 +140,212 @@ ALWI void layer_norm_row(uint32_t il) {
     }
 }
 
+#ifdef T1_LN_BATCH
+// Batched LayerNorm for 4 rows b0..b0+3 of the unit (4-phase stage-major, 4-tile DST acquires; bit-exact with
+// ln_prologue::layer_norm_row when T1_LN_FUSED is off, single-pass Phase 4 when T1_LN_FUSED is on).
+ALWI void layer_norm_batch_4(uint32_t b0) {
+    constexpr uint32_t Mb = 4;
+    constexpr uint32_t MK = Mb * Kt;
+    if constexpr (ABL & 1) {
+        cb_wait_front(cb_x, MK);
+        cb_pop_front(cb_x, MK);
+        return;
+    }
+    cb_wait_front(cb_x, MK);
+    // Phase 1: row means for all 4 rows in 1 DST acquire.
+    reconfig_data_format(cb_x, cb_scaler);
+    pack_reconfig_data_format(cb_mean);
+    cb_reserve_back(cb_mean, Mb);
+    reduce_init<REDUCE_OP, REDUCE_DIM, true>(cb_x, cb_scaler, cb_mean);
+    MATH((llk_math_reduce_init<REDUCE_OP, REDUCE_DIM, DST_ACCUM_MODE, LN_RFID, true>()));
+    tile_regs_acquire();
+    for (uint32_t j = 0; j < Mb; ++j) {
+        const uint32_t base = j * Kt;
+        for (uint32_t i = 0; i < Kt; ++i) {
+            MATH((llk_math_reduce<REDUCE_OP, REDUCE_DIM, DST_ACCUM_MODE, LN_RFID, false, true>(
+                cb_x, cb_scaler, j)));
+            UNPACK((llk_unpack_AB_reduce<REDUCE_OP, REDUCE_DIM>(cb_x, cb_scaler, base + i, 0)));
+        }
+    }
+    tile_regs_commit();
+    tile_regs_wait();
+    for (uint32_t j = 0; j < Mb; ++j) pack_tile(j, cb_mean);
+    tile_regs_release();
+    reduce_uninit<true>();
+    cb_push_back(cb_mean, Mb);
+
+    // Phase 2: xc = x - mean across all 4 rows.
+    cb_wait_front(cb_mean, Mb);
+    reconfig_data_format(cb_x, cb_mean);
+    pack_reconfig_data_format(cb_xc);
+    sub_bcast_cols_init_short(cb_x, cb_mean);
+    cb_reserve_back(cb_xc, MK);
+    for (uint32_t mi = 0; mi < Mb; ++mi) {
+        for (uint32_t i0 = 0; i0 < Kt; i0 += 4) {
+            const uint32_t n = Kt - i0 < 4 ? Kt - i0 : 4;
+            tile_regs_acquire();
+            for (uint32_t j = 0; j < n; ++j) sub_tiles_bcast_cols(cb_x, cb_mean, mi * Kt + i0 + j, mi, j);
+            tile_regs_commit();
+            tile_regs_wait();
+            for (uint32_t j = 0; j < n; ++j) pack_tile(j, cb_xc);
+            tile_regs_release();
+        }
+    }
+    cb_push_back(cb_xc, MK);
+    cb_pop_front(cb_x, MK);
+    cb_pop_front(cb_mean, Mb);
+
+    // Phase 3: tmp = xc^2, var = row_mean(tmp), rstd = rsqrt(var + eps).
+    cb_wait_front(cb_xc, MK);
+    reconfig_data_format(cb_xc, cb_xc);
+    pack_reconfig_data_format(cb_tmp);
+    mul_tiles_init(cb_xc, cb_xc);
+    ln_prologue::mul_math_init<BroadcastType::NONE, LN_QFID>(cb_xc, cb_xc);
+    cb_reserve_back(cb_tmp, MK);
+    for (uint32_t t0 = 0; t0 < MK; t0 += 4) {
+        const uint32_t n = MK - t0 < 4 ? MK - t0 : 4;
+        tile_regs_acquire();
+        for (uint32_t j = 0; j < n; ++j)
+            ln_prologue::mul<BroadcastType::NONE, LN_QFID>(cb_xc, cb_xc, t0 + j, t0 + j, j);
+        tile_regs_commit();
+        tile_regs_wait();
+        for (uint32_t j = 0; j < n; ++j) pack_tile(j, cb_tmp);
+        tile_regs_release();
+    }
+    cb_push_back(cb_tmp, MK);
+
+    cb_wait_front(cb_tmp, MK);
+    reconfig_data_format(cb_tmp, cb_scaler);
+    pack_reconfig_data_format(cb_var);
+    cb_reserve_back(cb_var, Mb);
+    reduce_init<REDUCE_OP, REDUCE_DIM, true>(cb_tmp, cb_scaler, cb_var);
+    MATH((llk_math_reduce_init<REDUCE_OP, REDUCE_DIM, DST_ACCUM_MODE, LN_RFID, true>()));
+    tile_regs_acquire();
+    for (uint32_t j = 0; j < Mb; ++j) {
+        const uint32_t base = j * Kt;
+        for (uint32_t i = 0; i < Kt; ++i) {
+            MATH((llk_math_reduce<REDUCE_OP, REDUCE_DIM, DST_ACCUM_MODE, LN_RFID, false, true>(
+                cb_tmp, cb_scaler, j)));
+            UNPACK((llk_unpack_AB_reduce<REDUCE_OP, REDUCE_DIM>(cb_tmp, cb_scaler, base + i, 0)));
+        }
+    }
+    tile_regs_commit();
+    tile_regs_wait();
+    for (uint32_t j = 0; j < Mb; ++j) pack_tile(j, cb_var);
+    tile_regs_release();
+    reduce_uninit<true>();
+    cb_push_back(cb_var, Mb);
+    cb_pop_front(cb_tmp, MK);
+
+    cb_wait_front(cb_var, Mb);
+    reconfig_data_format(cb_var, cb_eps);
+    pack_reconfig_data_format(cb_rstd);
+    add_tiles_init(cb_var, cb_eps);
+    cb_reserve_back(cb_rstd, Mb);
+    tile_regs_acquire();
+    for (uint32_t j = 0; j < Mb; ++j) add_tiles(cb_var, cb_eps, j, 0, j);
+    rsqrt_tile_init();
+    for (uint32_t j = 0; j < Mb; ++j) rsqrt_tile(j);
+    tile_regs_commit();
+    tile_regs_wait();
+    for (uint32_t j = 0; j < Mb; ++j) pack_tile(j, cb_rstd);
+    tile_regs_release();
+    cb_push_back(cb_rstd, Mb);
+    cb_pop_front(cb_var, Mb);
+    cb_wait_front(cb_rstd, Mb);
+
+    // Phase 4: xn_cb[dt * IL + b0 + mi] = (xc * rstd) * gamma + beta.
+#ifdef T1_LN_FUSED
+    pack_reconfig_data_format(xn_cb);
+    for (uint32_t mi = 0; mi < Mb; ++mi) {
+        for (uint32_t i0 = 0; i0 < Kt; i0 += 4) {
+            const uint32_t n = Kt - i0 < 4 ? Kt - i0 : 4;
+            tile_regs_acquire();
+            reconfig_data_format(cb_xc, cb_rstd);
+            mul_bcast_cols_init_short(cb_xc, cb_rstd);
+            ln_prologue::mul_math_init<BroadcastType::COL, LN_CFID>(cb_xc, cb_rstd);
+            for (uint32_t j = 0; j < n; ++j)
+                ln_prologue::mul<BroadcastType::COL, LN_CFID>(cb_xc, cb_rstd, mi * Kt + i0 + j, mi, j);
+            reconfig_data_format_srcb(cb_gamma);
+            binary_dest_reuse_tiles_init<EltwiseBinaryType::ELWMUL, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_gamma);
+            for (uint32_t j = 0; j < n; ++j)
+                binary_dest_reuse_tiles<EltwiseBinaryType::ELWMUL, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(
+                    cb_gamma, i0 + j, j);
+            binary_dest_reuse_tiles_init<EltwiseBinaryType::ELWADD, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_beta);
+            for (uint32_t j = 0; j < n; ++j)
+                binary_dest_reuse_tiles<EltwiseBinaryType::ELWADD, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(
+                    cb_beta, i0 + j, j);
+            tile_regs_commit();
+            tile_regs_wait();
+            for (uint32_t j = 0; j < n; ++j) pack_tile<true>(j, xn_cb, (i0 + j) * IL + b0 + mi);
+            tile_regs_release();
+        }
+    }
+    cb_pop_front(cb_xc, MK);
+    cb_pop_front(cb_rstd, Mb);
+#else
+    reconfig_data_format(cb_xc, cb_rstd);
+    pack_reconfig_data_format(cb_tmp);
+    mul_bcast_cols_init_short(cb_xc, cb_rstd);
+    ln_prologue::mul_math_init<BroadcastType::COL, LN_CFID>(cb_xc, cb_rstd);
+    cb_reserve_back(cb_tmp, MK);
+    for (uint32_t mi = 0; mi < Mb; ++mi) {
+        for (uint32_t i0 = 0; i0 < Kt; i0 += 4) {
+            const uint32_t n = Kt - i0 < 4 ? Kt - i0 : 4;
+            tile_regs_acquire();
+            for (uint32_t j = 0; j < n; ++j)
+                ln_prologue::mul<BroadcastType::COL, LN_CFID>(cb_xc, cb_rstd, mi * Kt + i0 + j, mi, j);
+            tile_regs_commit();
+            tile_regs_wait();
+            for (uint32_t j = 0; j < n; ++j) pack_tile(j, cb_tmp);
+            tile_regs_release();
+        }
+    }
+    cb_push_back(cb_tmp, MK);
+    cb_pop_front(cb_xc, MK);
+    cb_pop_front(cb_rstd, Mb);
+
+    cb_wait_front(cb_tmp, MK);
+    reconfig_data_format(cb_tmp, cb_gamma);
+    pack_reconfig_data_format(cb_xc);
+    mul_bcast_rows_init_short(cb_tmp, cb_gamma);
+    ln_prologue::mul_math_init<BroadcastType::ROW, LN_GFID>(cb_tmp, cb_gamma);
+    cb_reserve_back(cb_xc, MK);
+    for (uint32_t mi = 0; mi < Mb; ++mi) {
+        for (uint32_t i0 = 0; i0 < Kt; i0 += 4) {
+            const uint32_t n = Kt - i0 < 4 ? Kt - i0 : 4;
+            tile_regs_acquire();
+            for (uint32_t j = 0; j < n; ++j)
+                ln_prologue::mul<BroadcastType::ROW, LN_GFID>(cb_tmp, cb_gamma, mi * Kt + i0 + j, i0 + j, j);
+            tile_regs_commit();
+            tile_regs_wait();
+            for (uint32_t j = 0; j < n; ++j) pack_tile(j, cb_xc);
+            tile_regs_release();
+        }
+    }
+    cb_push_back(cb_xc, MK);
+    cb_pop_front(cb_tmp, MK);
+
+    cb_wait_front(cb_xc, MK);
+    reconfig_data_format(cb_xc, cb_beta);
+    pack_reconfig_data_format(xn_cb);
+    add_bcast_rows_init_short(cb_xc, cb_beta);
+    for (uint32_t mi = 0; mi < Mb; ++mi) {
+        for (uint32_t i0 = 0; i0 < Kt; i0 += 4) {
+            const uint32_t n = Kt - i0 < 4 ? Kt - i0 : 4;
+            tile_regs_acquire();
+            for (uint32_t j = 0; j < n; ++j) add_tiles_bcast_rows(cb_xc, cb_beta, mi * Kt + i0 + j, i0 + j, j);
+            tile_regs_commit();
+            tile_regs_wait();
+            for (uint32_t j = 0; j < n; ++j) pack_tile<true>(j, xn_cb, (i0 + j) * IL + b0 + mi);
+            tile_regs_release();
+        }
+    }
+    cb_pop_front(cb_xc, MK);
+#endif
+}
+#endif
+
 void kernel_main() {
     const uint32_t nunits = get_arg_val<uint32_t>(0);
 
@@ -158,7 +364,11 @@ void kernel_main() {
         // 1. layer_norm of the unit's IL row tiles (T1PRE: the reader fills xn_cb with them).
         if constexpr (!T1PRE) {
             cb_reserve_back(xn_cb, IL * Kt);
+#ifdef T1_LN_BATCH
+            for (uint32_t b0 = 0; b0 < IL; b0 += 4) layer_norm_batch_4(b0);
+#else
             for (uint32_t il = 0; il < IL; ++il) layer_norm_row(il);
+#endif
             cb_push_back(xn_cb, IL * Kt);
         }
         cb_wait_front(xn_cb, IL * Kt);
@@ -244,6 +454,185 @@ void kernel_main() {
                 return qi;
             }
         };
+#if defined(T1_G_FIRST) && defined(T1_PSIG)
+        // Burst 1: compute ALL g[0..QN-1] back-to-back so PACK runs nostall sigmoid with zero idle,
+        // hiding every g matmul (and p[0] behind g[QN-1]) and calling mm_block_init_short once.
+        mm_block_init_short(w_cb, xn_cb, true, SBW, 1, Kt);
+        reconfig_data_format(xn_cb, w_cb);
+        pack_reconfig_data_format(g_cb);
+        for (uint32_t qi = 0; qi < QN; ++qi) {
+            const uint32_t q = map_q(qi);
+            cb_reserve_back(g_cb, IL);
+            for (uint32_t il0 = 0; il0 < IL && !(ABL & 4); il0 += SBW) {
+                tile_regs_acquire();
+                uint32_t i0 = (QN + q) * Kt;
+                uint32_t i1 = il0;
+                for (uint32_t k = 0; k < Kt; ++k, ++i0, i1 += IL)
+                    matmul_block(w_cb, xn_cb, i0, i1, 0, true, SBW, 1, Kt);
+                if constexpr (RNE & 2) {
+                    for (uint32_t i = 0; i < SBW; ++i) round_bf16_rne_tile(i);
+                }
+                tile_regs_commit();
+#ifdef T1_PSIG_NOSTALL
+                PACK(TTI_SEMWAIT(p_stall::STALL_TDMA | p_stall::STALL_CFG | p_stall::STALL_SFPU,
+                                 semaphore::t6_sem(semaphore::MATH_PACK), p_stall::STALL_ON_ZERO));
+                PACK(TT_SETC16(DEST_TARGET_REG_CFG_MATH_Offset_ADDR32, ckernel::packer::get_packer_dest_offset()));
+                if constexpr (!(ABL & 512)) {
+                    if (qi == 0 && il0 == 0) sigmoid_poly_pack_init<SIGPOLY>();
+                    for (uint32_t i = 0; i < SBW; ++i) sigmoid_poly_tile_pack_nostall<SIGPOLY, false>(i);
+                }
+#else
+                PACK(TTI_SEMWAIT(p_stall::STALL_TDMA | p_stall::STALL_CFG,
+                                 semaphore::t6_sem(semaphore::MATH_PACK), p_stall::STALL_ON_ZERO));
+                PACK(TT_SETC16(DEST_TARGET_REG_CFG_MATH_Offset_ADDR32, ckernel::packer::get_packer_dest_offset()));
+                if constexpr (!(ABL & 512)) {
+                    for (uint32_t i = 0; i < SBW; ++i) sigmoid_poly_tile_pack<SIGPOLY>(i);
+                }
+#endif
+                PACK(TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU));
+                for (uint32_t i = 0; i < SBW; ++i) pack_tile<true>(i, g_cb, il0 + i);
+                tile_regs_release();
+            }
+            cb_push_back(g_cb, IL);
+        }
+#if T1_G_FIRST == 2
+        // Burst 2: compute ALL p[0..QN-1] back-to-back with zero extra mm_block_init_short.
+        pack_reconfig_data_format(p_cb);
+        for (uint32_t qi = 0; qi < QN; ++qi) {
+            const uint32_t q = map_q(qi);
+            cb_reserve_back(p_cb, IL);
+            for (uint32_t il0 = 0; il0 < IL && !(ABL & 4); il0 += SBW) {
+                tile_regs_acquire();
+                uint32_t i0 = q * Kt;
+                uint32_t i1 = il0;
+                for (uint32_t k = 0; k < Kt; ++k, ++i0, i1 += IL)
+                    matmul_block(w_cb, xn_cb, i0, i1, 0, true, SBW, 1, Kt);
+                if constexpr (RNE & 2) {
+                    for (uint32_t i = 0; i < SBW; ++i) round_bf16_rne_tile(i);
+                }
+                tile_regs_commit();
+                tile_regs_wait();
+                for (uint32_t i = 0; i < SBW; ++i) pack_tile<true>(i, p_cb, il0 + i);
+                tile_regs_release();
+            }
+            cb_push_back(p_cb, IL);
+        }
+        // Burst 3: gate multiply for all QN channels.
+        reconfig_data_format(p_cb, g_cb);
+        for (uint32_t qi = 0; qi < QN; ++qi) {
+            const uint32_t q = map_q(qi);
+            const uint32_t ocb = T1SPLIT && !(qi & 1) ? out_rd_cb : out_cb;
+            cb_wait_front(p_cb, IL);
+            cb_wait_front(g_cb, IL);
+            cb_reserve_back(ocb, IL);
+            pack_reconfig_data_format(ocb);
+            for (uint32_t t0 = 0; t0 < IL && !(ABL & 8); t0 += 4) {
+                const bool masked = MASK && t1_q::Route<CT2, Q0, QN>::is_a(Q0 + q);
+                if (masked) {
+                    cb_reserve_back(gm_cb, 4);
+                    tile_regs_acquire();
+                    mul_bcast_rows_init_short(g_cb, m_cb);
+                    for (uint32_t i = 0; i < 4; ++i) mul_tiles_bcast_rows(g_cb, m_cb, t0 + i, t0 + i, i);
+                    tile_regs_commit();
+                    tile_regs_wait();
+                    pack_reconfig_data_format(gm_cb);
+                    for (uint32_t i = 0; i < 4; ++i) pack_tile(i, gm_cb);
+                    tile_regs_release();
+                    cb_push_back(gm_cb, 4);
+                    cb_wait_front(gm_cb, 4);
+                    pack_reconfig_data_format(ocb);
+                }
+                tile_regs_acquire();
+                if (masked) {
+                    mul_tiles_init(p_cb, gm_cb);
+                    for (uint32_t i = 0; i < 4; ++i) mul_tiles(p_cb, gm_cb, t0 + i, i, i);
+                } else {
+                    mul_tiles_init(p_cb, g_cb);
+                    for (uint32_t i = 0; i < 4; ++i) mul_tiles(p_cb, g_cb, t0 + i, t0 + i, i);
+                }
+                if constexpr (RNE & 1) {
+                    for (uint32_t i = 0; i < 4; ++i) round_bf16_rne_tile(i);
+                }
+                tile_regs_commit();
+                tile_regs_wait();
+                for (uint32_t i = 0; i < 4; ++i) pack_tile(i, ocb);
+                tile_regs_release();
+                if (masked) cb_pop_front(gm_cb, 4);
+            }
+            cb_push_back(ocb, IL);
+            cb_pop_front(p_cb, IL);
+            cb_pop_front(g_cb, IL);
+        }
+#else
+        // T1_G_FIRST == 1: per qi compute p[qi] and immediately gate_mul into ocb so reader/writer start early.
+        for (uint32_t qi = 0; qi < QN; ++qi) {
+            const uint32_t q = map_q(qi);
+            if (qi > 0) {
+                mm_block_init_short(w_cb, xn_cb, true, SBW, 1, Kt);
+                reconfig_data_format(xn_cb, w_cb);
+            }
+            pack_reconfig_data_format(p_cb);
+            cb_reserve_back(p_cb, IL);
+            for (uint32_t il0 = 0; il0 < IL && !(ABL & 4); il0 += SBW) {
+                tile_regs_acquire();
+                uint32_t i0 = q * Kt;
+                uint32_t i1 = il0;
+                for (uint32_t k = 0; k < Kt; ++k, ++i0, i1 += IL)
+                    matmul_block(w_cb, xn_cb, i0, i1, 0, true, SBW, 1, Kt);
+                if constexpr (RNE & 2) {
+                    for (uint32_t i = 0; i < SBW; ++i) round_bf16_rne_tile(i);
+                }
+                tile_regs_commit();
+                tile_regs_wait();
+                for (uint32_t i = 0; i < SBW; ++i) pack_tile<true>(i, p_cb, il0 + i);
+                tile_regs_release();
+            }
+            cb_push_back(p_cb, IL);
+            const uint32_t ocb = T1SPLIT && !(qi & 1) ? out_rd_cb : out_cb;
+            cb_wait_front(p_cb, IL);
+            cb_wait_front(g_cb, IL);
+            cb_reserve_back(ocb, IL);
+            reconfig_data_format(p_cb, g_cb);
+            pack_reconfig_data_format(ocb);
+            for (uint32_t t0 = 0; t0 < IL && !(ABL & 8); t0 += 4) {
+                const bool masked = MASK && t1_q::Route<CT2, Q0, QN>::is_a(Q0 + q);
+                if (masked) {
+                    cb_reserve_back(gm_cb, 4);
+                    tile_regs_acquire();
+                    mul_bcast_rows_init_short(g_cb, m_cb);
+                    for (uint32_t i = 0; i < 4; ++i) mul_tiles_bcast_rows(g_cb, m_cb, t0 + i, t0 + i, i);
+                    tile_regs_commit();
+                    tile_regs_wait();
+                    pack_reconfig_data_format(gm_cb);
+                    for (uint32_t i = 0; i < 4; ++i) pack_tile(i, gm_cb);
+                    tile_regs_release();
+                    cb_push_back(gm_cb, 4);
+                    cb_wait_front(gm_cb, 4);
+                    pack_reconfig_data_format(ocb);
+                }
+                tile_regs_acquire();
+                if (masked) {
+                    mul_tiles_init(p_cb, gm_cb);
+                    for (uint32_t i = 0; i < 4; ++i) mul_tiles(p_cb, gm_cb, t0 + i, i, i);
+                } else {
+                    mul_tiles_init(p_cb, g_cb);
+                    for (uint32_t i = 0; i < 4; ++i) mul_tiles(p_cb, g_cb, t0 + i, t0 + i, i);
+                }
+                if constexpr (RNE & 1) {
+                    for (uint32_t i = 0; i < 4; ++i) round_bf16_rne_tile(i);
+                }
+                tile_regs_commit();
+                tile_regs_wait();
+                for (uint32_t i = 0; i < 4; ++i) pack_tile(i, ocb);
+                tile_regs_release();
+                if (masked) cb_pop_front(gm_cb, 4);
+            }
+            cb_push_back(ocb, IL);
+            cb_pop_front(p_cb, IL);
+            cb_pop_front(g_cb, IL);
+        }
+#endif
+#else
         for (uint32_t qi = 0; qi < QN; ++qi) {
             const uint32_t q = map_q(qi);
 #if defined(T1_PSIG) && defined(T1_PSIG_FIRST)
@@ -359,6 +748,7 @@ void kernel_main() {
             cb_pop_front(p_cb, IL);
             cb_pop_front(g_cb, IL);
         }
+#endif
 #endif
         cb_pop_front(xn_cb, IL * Kt);
         if constexpr (MASK) cb_pop_front(m_cb, IL);

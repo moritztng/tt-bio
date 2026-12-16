@@ -74,10 +74,14 @@ struct Gather {
     }
 
     // `hold_cb`: IL 8 bfp8 only, HB bytes per output tile of every channel tile this core gathers.
-    void init(uint32_t stage_cb, uint32_t hold_cb = 0) {
+    void init(uint32_t stage_cb, uint32_t hold_cb = 0, bool skip_stage = false) {
 #ifndef T1_DIRECT_L1
-        cb_reserve_back(stage_cb, 2 * NB);
-        stage0 = get_write_ptr(stage_cb);
+        if (!skip_stage) {
+            cb_reserve_back(stage_cb, 2 * NB);
+            stage0 = get_write_ptr(stage_cb);
+        } else {
+            stage0 = 0;
+        }
 #endif
         if constexpr (B8 && IL == 8) {
             cb_reserve_back(hold_cb, 1);
