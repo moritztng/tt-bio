@@ -1,0 +1,164 @@
+"""bzg-pair-bfp8 step 1: what does a bfloat8_b pair stream buy per z touch on a Galaxy BH chip?
+
+The lever class is the trunk pair tensor z stored bfloat8_b between modules (RFD4's `pair_bfp8z`). z is 67.1 MB
+bf16 at 512 tokens and a pair layer touches it ~16 times (state/bzg/TRUNKBYTES.md), 1.07 GB of the 3.96 GB a layer
+moves. A bfp8 tile is 1088 B against bf16's 2048, so the class can delete at most 46.9 % of those bytes.
+
+This probe prices ONE z touch with z stored bf16 vs bfloat8_b, everything else unchanged, so a null shows up in
+bytes before any fold costs chip hours:
+
+  copy : z -> z' (read + write, the bandwidth bound of the move)
+  ln   : LayerNorm(z) -> bf16 DRAM (the read every module's prologue does; the output stays bf16 in both arms)
+  add  : z + d -> z' (the residual write, d bf16 in DRAM in both arms)
+  tail : the shipped ending tri-att tail, gated_out_proj(o, g, w, resid_t=z). A refusal here is a build item,
+         not a failure: it names a kernel that must learn a bfp8 z before the lever can be served.
+
+Interleaved timing (CALLS synchronized calls per rep, arms alternating), AICLK sampled synchronously inside every
+timed block, and each arm's output compared against the bf16 arm for a relative error, so a wrong arm cannot read
+as a fast one.
+
+usage: TT_VISIBLE_DEVICES=<chip> python perf/bzg_pairz/z_bytes.py OUT.jsonl [--n 512]
+"""
+import argparse, json, statistics, sys, time
+from pathlib import Path
+
+ap = argparse.ArgumentParser()
+ap.add_argument("out")
+ap.add_argument("--n", type=int, default=512)
+ap.add_argument("--cz", type=int, default=128)
+ap.add_argument("--reps", type=int, default=10)
+ap.add_argument("--calls", type=int, default=64)
+ap.add_argument("--repo", default=str(Path(__file__).resolve().parents[2]))
+A = ap.parse_args()
+sys.path.insert(0, A.repo)
+sys.path.insert(0, str(Path(A.repo) / "perf"))
+
+from tt_bio.main import ensure_p300_mesh_descriptor
+ensure_p300_mesh_descriptor()
+import torch, ttnn
+import clocksample
+from tt_bio import tenstorrent as T, triatt_qkv as TQ, boltz2
+
+
+def emit(rec):
+    line = json.dumps(rec, default=str)
+    print(line, flush=True)
+    with open(A.out, "a") as f:
+        f.write(line + "\n")
+
+
+dev = T.get_device()
+T._LEVERS = frozenset(boltz2.BH_LEVERS_NORMAL)
+N, C, H = A.n, A.cz, 4
+DR = ttnn.DRAM_MEMORY_CONFIG
+B16, B8 = ttnn.bfloat16, ttnn.bfloat8_b
+BYTES = {B16: 2048 / 1024, B8: 1088 / 1024}   # bytes per element, tile overhead included
+torch.manual_seed(0)
+z_h = torch.randn(1, N, N, C).bfloat16()
+d_h = torch.randn(1, N, N, C).bfloat16()
+o_h = (torch.randn(N, H, N, 32) * 0.5).bfloat16()
+g_h = torch.randn(N, H, N, 32).bfloat16()
+w_h = (torch.randn(H * 32, C) / (H * 32) ** 0.5).bfloat16()
+lw_h, lb_h = (1 + 0.1 * torch.randn(C)).bfloat16(), (0.1 * torch.randn(C)).bfloat16()
+
+
+def put(t, dtype=B16, layout=ttnn.TILE_LAYOUT):
+    return ttnn.from_torch(t, layout=layout, device=dev, dtype=dtype, memory_config=DR)
+
+
+ckc = T.trunk_compute_kernel_config(ttnn.init_device_compute_kernel_config(
+    dev.arch(), math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, packer_l1_acc=True))
+od, gd, wd, dd = put(o_h), put(g_h), put(w_h), put(d_h)
+lw = put(lw_h.reshape(C // 32, 32), layout=ttnn.ROW_MAJOR_LAYOUT)  # ttnn gamma: [C/32, 32] row-major
+lb = put(lb_h.reshape(C // 32, 32), layout=ttnn.ROW_MAJOR_LAYOUT)
+
+
+def op(kind, z, dt):
+    """One z touch with the stream stored `dt`. Returns the tensor to free (None if z was updated in place)."""
+    if kind == "copy":
+        return ttnn.clone(z, dtype=dt, memory_config=DR)
+    if kind == "ln":   # the output of a prologue norm is a per-module intermediate: bf16 in both arms
+        return ttnn.layer_norm(z, weight=lw, bias=lb, epsilon=1e-5, memory_config=DR,
+                               compute_kernel_config=ckc)
+    if kind == "add":
+        return ttnn.add(z, dd, dtype=dt, memory_config=DR)
+    if kind == "tail":
+        if TQ.gated_out_proj(od, gd, wd, ckc, resid_t=z) is None:
+            raise RuntimeError("tail declined: resid_t is not a DRAM bf16 tile tensor")
+        return None
+    raise ValueError(kind)
+
+
+def z_bytes(kind, dt):
+    """DRAM bytes this touch moves, in units of one z (N*N*C elements), priced at the stored dtype."""
+    reads, writes = {"copy": (1, 1), "ln": (1, 0), "add": (1, 1), "tail": (1, 1)}[kind]
+    e = N * N * C
+    out = e * BYTES[B16] if kind == "ln" else e * BYTES[dt] * writes
+    return e * BYTES[dt] * reads + out
+
+
+KINDS = ["copy", "ln", "add", "tail"]
+ARMS = {"bf16": B16, "bfp8": B8}
+emit({"ev": "start", "arch": str(dev.arch()), "n": N, "cz": C,
+      "z_mb": {k: round(N * N * C * BYTES[d] / 1e6, 1) for k, d in ARMS.items()},
+      "grid": str(dev.compute_with_storage_grid_size()), "levers": "BH_LEVERS_NORMAL"})
+
+# correctness + admission: every kind in every arm, each arm's result read back against the bf16 arm
+live = []
+for kind in KINDS:
+    got = {}
+    for aname, dt in ARMS.items():
+        try:
+            z = put(z_h, dt)
+            r = op(kind, z, dt)
+            ttnn.synchronize_device(dev)
+            got[aname] = ttnn.to_torch(z if r is None else r).float()
+            for t in (z, r):
+                if t is not None:
+                    ttnn.deallocate(t)
+        except Exception as e:  # noqa: BLE001
+            emit({"ev": "refused", "kind": kind, "arm": aname, "err": f"{type(e).__name__}: {e}"[:500]})
+    if len(got) == len(ARMS):
+        live.append(kind)
+        ref = got["bf16"]
+        emit({"ev": "check", "kind": kind, "rel_rms": {
+            a: round(float((v - ref).pow(2).mean().sqrt() / ref.pow(2).mean().sqrt()), 5) for a, v in got.items()}})
+    else:
+        emit({"ev": "build_item", "kind": kind, "why": "an arm refused: this kernel owes a bfp8 z path"})
+
+times = {(k, a): [] for k in live for a in ARMS}
+sync_clk = []
+arms = list(times)
+with clocksample.during(period=0.1) as cs:
+    for r in range(A.reps + 1):
+        for kind, aname in (arms if r % 2 == 0 else arms[::-1]):
+            dt = ARMS[aname]
+            z = put(z_h, dt)
+            ttnn.synchronize_device(dev)
+            t0 = time.perf_counter()
+            for _ in range(A.calls):
+                x = op(kind, z, dt)
+                if x is not None:
+                    ttnn.deallocate(x)
+            mid = clocksample._sysfs_reading()  # synchronous sample while the queue still runs: the sampler
+            ttnn.synchronize_device(dev)        # thread is GIL-starved on a sub-second loop
+            dt_s = time.perf_counter() - t0
+            if mid:
+                sync_clk.append(mid[0][0])
+            ttnn.deallocate(z)
+            if r:  # rep 0 compiles and warms
+                times[(kind, aname)].append(1e3 * dt_s / A.calls)
+    clk = cs.summary()
+res = {}
+for kind in live:
+    row = {}
+    for aname in ARMS:
+        ms = statistics.median(times[(kind, aname)])
+        row[aname] = {"ms": round(ms, 4), "min_ms": round(min(times[(kind, aname)]), 4),
+                      "gb_s": round(z_bytes(kind, ARMS[aname]) / 1e9 / (ms / 1e3), 1)}
+    row["saved_ms"] = round(row["bf16"]["ms"] - row["bfp8"]["ms"], 4)
+    res[kind] = row
+sc = sorted(sync_clk)
+emit({"ev": "timing", "kinds": res, "aiclk": clk, "calls": A.calls, "reps": A.reps,
+      "aiclk_sync": {"min": sc[0], "median": sc[len(sc) // 2], "max": sc[-1], "n": len(sc)} if sc else None,
+      "loadavg": open("/proc/loadavg").read().split()[0]})
