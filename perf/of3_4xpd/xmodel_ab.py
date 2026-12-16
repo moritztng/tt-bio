@@ -393,6 +393,12 @@ def main():
         "SMALL_GRID_SEQ_TILE", "SMALL_GRID_PAIR_TILE_AREA", "SDPA_CHUNK_MAX",
         "PAIRFORMER_PAD_MULTIPLE", "TRIANGLE_MULT_CHUNK_SIZE")}
     res["fp32_softmax_stats"] = dict(T.FP32_SOFTMAX_STATS)
+    # The (q_chunk, k_chunk, route) each SDPA shape actually ran at, and the calls per route. A chunk lever
+    # is only believable if the fold itself says which pair it served: a sweep outside the model's lever
+    # scope reads a different ladder than the fold does.
+    res["sdpa_picks"] = {f"{q}x{k}": v for (q, k), v in getattr(T, "SDPA_CHUNK_PICKS", {}).items()}
+    res["sdpa_routes"] = dict(getattr(T, "SDPA_ROUTE_COUNTS", {}))
+    res["sdpa_k_chunk_stats"] = list(getattr(T, "SDPA_K_CHUNK_STATS", ()))
     from tt_bio import addcmul_at as _aca
     res["addcmul_at_stats"] = list(_aca.STATS)   # (served, declined): dit_shoist windows
     res["atom_l1_stats"] = list(getattr(T, "ATOM_L1_STATS", ()))   # (L1, DRAM): atom transformer intermediates
