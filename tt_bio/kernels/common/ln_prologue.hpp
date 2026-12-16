@@ -267,6 +267,21 @@ ALWI void layer_norm_row(uint32_t out, Pack pack) {
     reconfig_data_format(C::xc, C::beta);                 // + beta, packed by the caller's hook
     pack_reconfig_data_format(out);
     add_bcast_rows_init_short(C::xc, C::beta);
+#ifdef LN_PACK_BLK
+    for (uint32_t i0 = 0; i0 < C::Kt; i0 += LN_BLK) {
+        const uint32_t n = C::Kt - i0 < LN_BLK ? C::Kt - i0 : LN_BLK;
+        tile_regs_acquire();
+        for (uint32_t j = 0; j < n; ++j) {
+            add_tiles_bcast_rows(C::xc, C::beta, i0 + j, i0 + j, j);
+        }
+        tile_regs_commit();
+        tile_regs_wait();
+        for (uint32_t j = 0; j < n; ++j) {
+            pack(j, i0 + j);
+        }
+        tile_regs_release();
+    }
+#else
     for (uint32_t i = 0; i < C::Kt; ++i) {
         tile_regs_acquire();
         add_tiles_bcast_rows(C::xc, C::beta, i, i, 0);
@@ -275,6 +290,7 @@ ALWI void layer_norm_row(uint32_t out, Pack pack) {
         pack(i);
         tile_regs_release();
     }
+#endif
     cb_pop_front(C::xc, C::Kt);
 }
 

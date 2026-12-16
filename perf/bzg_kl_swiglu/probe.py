@@ -430,9 +430,127 @@ def run_triatt_mask(dev, torch, ttnn, T, boltz2, args):
              mhz=statistics.median(r[1] for r in rows))
 
 
+def run_transition_v2(dev, torch, ttnn, T, boltz2, args):
+    from tt_bio import pair_swiglu_ws as PWS, triatt_qkv
+    emit("grid", kind="transition_v2", grid=tuple(T.COMPUTE_GRID_MAIN), free=triatt_qkv._free_l1(dev))
+    gen = torch.Generator().manual_seed(733)
+    rand = lambda *s: torch.randn(*s, generator=gen)  # noqa: E731
+    w = {
+        "norm.weight": (1 + rand(C) / 10).bfloat16().float(),
+        "norm.bias": (rand(C) / 10).bfloat16().float(),
+        "fc1.weight": (rand(H, C) / C**0.5).bfloat16().float(),
+        "fc2.weight": (rand(H, C) / C**0.5).bfloat16().float(),
+        "fc3.weight": (rand(C, H) / H**0.5).bfloat16().float(),
+    }
+    x_t = rand(1, N, N, C).bfloat16().float()
+    # Float64 exact reference for accuracy check
+    x64 = x_t.double()
+    w_ln = w["norm.weight"].double()
+    b_ln = w["norm.bias"].double()
+    mu = x64.mean(-1, keepdim=True)
+    var = ((x64 - mu) ** 2).mean(-1, keepdim=True)
+    xn = (x64 - mu) * torch.rsqrt(var + 1e-5) * w_ln + b_ln
+    a1 = xn @ w["fc1.weight"].double().t()
+    a2 = xn @ w["fc2.weight"].double().t()
+    y_f64 = x64 + (torch.nn.functional.silu(a1) * a2) @ w["fc3.weight"].double().t()
+    y_f64_rms = float(y_f64.pow(2).mean().sqrt())
+    u_f64 = y_f64 - x64
+    u_f64_rms = float(u_f64.pow(2).mean().sqrt())
+
+    base = ttnn.from_torch(x_t, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16,
+                           device=dev, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    with T.lever_scope(set(boltz2.BH_LEVERS_NORMAL)):
+        cfg = T.trunk_compute_kernel_config(ttnn.init_device_compute_kernel_config(
+            dev.arch(), math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, packer_l1_acc=True))
+        mod = T.Transition(w, cfg, dtype=ttnn.bfloat16)
+        mod.enable_bfp8()
+        w12, w3 = mod._ws_w()[0]
+        ln_args = (mod.norm_weight, mod.norm_bias, 1e-5)
+        fid_h2, fid_lo = ttnn.MathFidelity.HiFi2, ttnn.MathFidelity.LoFi
+        ln_fast_defs = (
+            ("LN_BLK", "4"), ("LN_PACK_BLK", "1"),
+            ("LN_FIDELITY", "MathFidelity::HiFi4"), ("LN_RFID", "MathFidelity::HiFi2"),
+        )
+        # (name, use_ln_fused, fid, silu_poly, defs)
+        arms = [
+            ("main_poly6_h2", False, fid_h2, 2, ()),
+            ("poly6_nostall_h2", False, fid_h2, 2, (("WS_PSILU_NOSTALL", "1"),)),
+            ("lut2_stall_h2", False, fid_h2, 3, ()),
+            ("lut2_nostall_h2", False, fid_h2, 3, (("WS_PSILU_NOSTALL", "1"),)),
+            ("lut2_nostall_lofi", False, fid_lo, 3, (("WS_PSILU_NOSTALL", "1"),)),
+            ("ln_blk4_poly6_ns_h2", True, fid_h2, 2, (("WS_PSILU_NOSTALL", "1"),) + ln_fast_defs),
+            ("ln_blk4_lut2_ns_h2", True, fid_h2, 3, (("WS_PSILU_NOSTALL", "1"),) + ln_fast_defs),
+            ("ln_blk4_lut2_ns_lofi", True, fid_lo, 3, (("WS_PSILU_NOSTALL", "1"),) + ln_fast_defs),
+            ("ws_only_lut2_ns_h2", "ws_only", fid_h2, 3, (("WS_PSILU_NOSTALL", "1"),)),
+            ("ws_only_lut2_ns_lofi", "ws_only", fid_lo, 3, (("WS_PSILU_NOSTALL", "1"),)),
+            ("ws_only_poly6_ns_h2", "ws_only", fid_h2, 2, (("WS_PSILU_NOSTALL", "1"),)),
+        ]
+        x_norm_fixed = ttnn.layer_norm(base, weight=mod.norm_weight, bias=mod.norm_bias, epsilon=1e-5,
+                                       compute_kernel_config=cfg, memory_config=ttnn.L1_MEMORY_CONFIG)
+
+        def call_arm(x, use_ln, fid, sp, defs):
+            if use_ln == "ws_only":
+                return PWS.pair_swiglu(x_norm_fixed, w12, w3, fid, defines=defs, silu_poly=sp,
+                                       resid=x, pack_silu=True)
+            if use_ln:
+                return PWS.pair_swiglu(x, w12, w3, fid, defines=defs, silu_poly=sp,
+                                       ln=ln_args, resid=x, pack_silu=True)
+            xn_l1 = ttnn.layer_norm(x, weight=mod.norm_weight, bias=mod.norm_bias, epsilon=1e-5,
+                                    compute_kernel_config=cfg, memory_config=ttnn.L1_MEMORY_CONFIG)
+            y = PWS.pair_swiglu(xn_l1, w12, w3, fid, defines=defs, silu_poly=sp, resid=x, pack_silu=True)
+            ttnn.deallocate(xn_l1)
+            return y
+
+        ctrl = None
+        for name, use_ln, fid, sp, defs in arms:
+            if use_ln == "ws_only":
+                continue
+            x = ttnn.clone(base)
+            y = call_arm(x, use_ln, fid, sp, defs)
+            ttnn.synchronize_device(dev)
+            raw = ttnn.to_torch(y).reshape(1, N, N, C).contiguous()
+            ttnn.deallocate(y)
+            if ctrl is None:
+                ctrl = raw
+            d_ctrl = (raw.double() - ctrl.double()).abs()
+            d_f64 = (raw.double() - y_f64).abs()
+            rel_ctrl = float(d_ctrl.pow(2).mean().sqrt() / ctrl.double().pow(2).mean().sqrt())
+            rel_f64 = float(d_f64.pow(2).mean().sqrt() / y_f64_rms)
+            u_rel_f64 = float(((raw.double() - x64) - u_f64).pow(2).mean().sqrt() / u_f64_rms)
+            emit("v2_check", arm=name, sha=sha(raw), eq_main=bool(torch.equal(raw, ctrl)),
+                 rel_main=round(rel_ctrl, 6), rel_f64=round(rel_f64, 6),
+                 upd_rel_f64=round(u_rel_f64, 6), max_f64=round(float(d_f64.max()), 5))
+
+        samples = {s[0]: [] for s in arms}
+        for rep in range(args.reps + 1):
+            for name, use_ln, fid, sp, defs in (arms if rep % 2 == 0 else arms[::-1]):
+                xs = [ttnn.clone(base) for _ in range(args.calls)]
+                ttnn.synchronize_device(dev)
+                t0 = time.perf_counter_ns()
+                clock = 0
+                for i, x in enumerate(xs):
+                    call_arm(x, use_ln, fid, sp, defs)
+                    if i == args.calls // 2:
+                        clock = clk()
+                ttnn.synchronize_device(dev)
+                ms = (time.perf_counter_ns() - t0) / (1e6 * args.calls)
+                for x in xs:
+                    ttnn.deallocate(x)
+                if rep:
+                    samples[name].append((ms, clock, os.getloadavg()[0]))
+        ttnn.deallocate(x_norm_fixed)
+        b_rows = samples["main_poly6_h2"]
+        for name, rows in samples.items():
+            med = statistics.median(r[0] for r in rows)
+            delta = statistics.median(r[0] - b[0] for r, b in zip(rows, b_rows))
+            emit("v2_summary", arm=name, ms=round(med, 4), delta_ms=round(delta, 4),
+                 proj_s_288=round(delta * 288 / 1000, 4), mhz=statistics.median(r[1] for r in rows),
+                 max_load=round(max(r[2] for r in rows), 2))
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("mode", choices=("transition", "pb", "apb", "triatt_mask"))
+    ap.add_argument("mode", choices=("transition", "transition_v2", "pb", "apb", "triatt_mask"))
     ap.add_argument("--calls", type=int, default=16)
     ap.add_argument("--reps", type=int, default=6)
     args = ap.parse_args()
@@ -442,10 +560,11 @@ def main():
     from tt_bio import boltz2, tenstorrent as T
     dev = T.get_device()
     try:
-        {"transition": run_transition, "pb": run_pb, "apb": run_apb, "triatt_mask": run_triatt_mask}[args.mode](
+        {"transition": run_transition, "transition_v2": run_transition_v2,
+         "pb": run_pb, "apb": run_apb, "triatt_mask": run_triatt_mask}[args.mode](
             dev, torch, ttnn, T, boltz2, args)
     finally:
-        T.shutdown()
+        ttnn.close_device(dev)
 
 
 if __name__ == "__main__":
