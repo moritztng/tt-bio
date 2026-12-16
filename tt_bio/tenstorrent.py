@@ -16181,7 +16181,7 @@ def _dit_fc123g_kb(pm, pn, kt, bw_max, fp32_dest, in0_tb=2048, in1_tb=2048, out_
     return None
 
 
-def _dit_transition_sharded(a, w_sw, w_gt, w_ab, w_ba, ckc, w3=None):
+def _dit_transition_sharded(a, w_sw, w_gt, w_ab, w_ba, ckc, w3=None, out_fn=None):
     """`b_to_a((silu(a w_gt) * (a w_sw)) * (a w_ab))`, the token DiT's conditioned transition (`dit_shard`), with
     the three [N, 2D] hidden products block-sharded in L1, or None where no grid fits. `a` is read from wherever it
     is and the output goes to DRAM. Shipped, each hidden product goes to DRAM and back (ditshard.py: the whole block
@@ -16189,7 +16189,11 @@ def _dit_transition_sharded(a, w_sw, w_gt, w_ab, w_ba, ckc, w3=None):
 
     `w3` (w_gt, w_sw and w_ab interleaved per core column, `_fc12_interleave`) computes the hidden product in one
     fc12g pass (`dit_fc123g`): no hidden tensors and no separate multiplies. A shape fc12g cannot build falls back
-    to the three linears, and only that shape."""
+    to the three linears, and only that shape.
+
+    `out_fn(b)`, when given, computes the output from the hidden product in place of the `w_ba` linear (`dit_gres`:
+    the gated residual in that projection's epilogue) and returns None where it declines; the result is then
+    `(out, True)` if it served, `(out, False)` if the linear did."""
     xs = [int(d) for d in a.padded_shape]
     mt, kt = prod(xs[:-1]) // 32, xs[-1] // 32
     nt, ct = int(w_sw.shape[-1]) // 32, int(w_ba.shape[-1]) // 32
@@ -16231,8 +16235,11 @@ def _dit_transition_sharded(a, w_sw, w_gt, w_ab, w_ba, ckc, w3=None):
                                        memory_config=mc, dtype=a.dtype))
             b = ttnn.multiply_(hid[1], hid[0], input_tensor_a_activations=[ttnn.UnaryOpType.SILU])
             b = ttnn.multiply_(b, hid[2])
-        out = ttnn.linear(b, w_ba, program_config=cfg(pn, ct // gx), compute_kernel_config=ckc, dtype=a.dtype,
-                          memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        out = out_fn(b) if out_fn is not None else None
+        fused = out is not None
+        if out is None:
+            out = ttnn.linear(b, w_ba, program_config=cfg(pn, ct // gx), compute_kernel_config=ckc, dtype=a.dtype,
+                              memory_config=ttnn.DRAM_MEMORY_CONFIG)
     except Exception as e:  # noqa: BLE001  a circular-buffer clash beside live L1: the interleaved path from then on
         for t in hid:
             ttnn.deallocate(t)
@@ -16242,7 +16249,7 @@ def _dit_transition_sharded(a, w_sw, w_gt, w_ab, w_ba, ckc, w3=None):
     for t in hid:
         ttnn.deallocate(t)
     _latch("dit_shard", "served")
-    return out
+    return (out, fused) if out_fn is not None else out
 
 
 def _ws_applies(x, ckc) -> bool:
@@ -18323,9 +18330,15 @@ class ConditionedTransitionBlock(Module):
         given, is added to the gated output here (`residual + s_out * b_a`, one op under dit_shoist)."""
         s_terms, s_out = cond if cond is not None else (None, None)
         a = self.adaln(a, s, large_seq_len=large_seq_len, s_terms=s_terms)
+        gres = self._gres_fn(s_out, residual)
         b_a = (_dit_transition_sharded(a, self.swish_weight, self.gates_weight, self.a_to_b_weight,
-                                       self.b_to_a_weight, self.compute_kernel_config, self._w123())
+                                       self.b_to_a_weight, self.compute_kernel_config, self._w123(), out_fn=gres)
                if lever("dit_shard") and not self.atom_level and self.a_to_b_gate else None)
+        if gres is not None and b_a is not None:
+            b_a, fused = b_a
+            if fused:
+                ttnn.deallocate(a)
+                return b_a
         if b_a is not None:
             ttnn.deallocate(a)
             if s_out is None:
@@ -18363,6 +18376,10 @@ class ConditionedTransitionBlock(Module):
         else:
             ttnn.deallocate(a)
             b = a_swish
+        out = gres(b) if gres is not None else None
+        if out is not None:
+            ttnn.deallocate(b)
+            return out
         if s_out is None:
             s = ttnn.linear(
                 s,
@@ -18380,6 +18397,15 @@ class ConditionedTransitionBlock(Module):
         )
         ttnn.deallocate(b)
         return self._gated_residual(b_a, s, s_out, residual)
+
+    def _gres_fn(self, s_out, residual):
+        """`dit_gres` on the transition: `b -> residual + s_out * (b @ b_to_a)` as one mm_gres program, returning
+        None where it declines; None outright unless the token DiT hands in a windowed gate and the residual."""
+        if residual is None or self.atom_level or not isinstance(s_out, _ColWin) or not lever("dit_gres"):
+            return None
+        ckc = self.compute_kernel_config
+        k1 = bool(getattr(ckc, "fp32_dest_acc_en", False))
+        return lambda b: dit_gres_mm(b, self.b_to_a_weight, s_out, residual, ckc, k1)
 
     @staticmethod
     def _gated_residual(b_a, s, s_out, residual):
