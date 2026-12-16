@@ -540,6 +540,9 @@ void sdpa_tail_fast(
     // ===== Stage 1: QK^T + SrcB mask seed (1 reconfig, 1 init, blocked pack) =====
     cb_reserve_back(cb_qkt_im, Sq_chunk_t * Sk_chunk_t);
     cb_wait_front(cb_kt_in, DHt * Sk_chunk_t);
+#if (CORE_ABL & 8)
+    cb_wait_front(cb_q_in, Sq_chunk_t * DHt);
+#else
     if constexpr (!uniform_dataformat) {
         reconfig_data_format(cb_kt_in, cb_q_in);
     }
@@ -575,6 +578,7 @@ void sdpa_tail_fast(
             tile_regs_release();
         }
     }
+#endif
     cb_push_back(cb_qkt_im, Sq_chunk_t * Sk_chunk_t);
     cb_pop_front(cb_kt_in, DHt * Sk_chunk_t);
     cb_pop_front(cb_q_in, Sq_chunk_t * DHt);
@@ -582,6 +586,7 @@ void sdpa_tail_fast(
     // ===== Stage 2: Row MAX (1 acquire for all Sq_chunk_t <= dst_size rows) =====
     cb_wait_front(cb_qkt_im, Sq_chunk_t * Sk_chunk_t);
     cb_reserve_back(cb_max_B, Sq_chunk_t);
+#if !(CORE_ABL & 16)
     if constexpr (!uniform_dataformat) {
         reconfig_data_format(cb_qkt_im, cb_identity_scale_in);
     }
@@ -601,11 +606,13 @@ void sdpa_tail_fast(
         }
         tile_regs_release();
     }
+#endif
     cb_push_back(cb_max_B, Sq_chunk_t);
 
     // ===== Stage 3: SUBEXP (zero-reconfig tight loop, pack-thread EXP + L1-acc sumpack) =====
     cb_wait_front(cb_max_B, Sq_chunk_t);
     cb_reserve_back(cb_sum_B, Sq_chunk_t);
+#if !(CORE_ABL & 32)
     if constexpr (!uniform_dataformat) {
         reconfig_data_format(cb_qkt_im, cb_max_B);
     }
@@ -651,6 +658,7 @@ void sdpa_tail_fast(
         }
     }
     PACK((llk_pack_relu_config(ReluType::NO_RELU)));
+#endif
     cb_push_back(cb_sum_B, Sq_chunk_t);
     cb_pop_front(cb_max_B, Sq_chunk_t);
 
@@ -658,6 +666,7 @@ void sdpa_tail_fast(
     cb_wait_front(cb_v_in, Sk_chunk_t * vDHt);
     cb_wait_front(cb_sum_B, Sq_chunk_t);  // fences Stage 3's final cb_qkt_im packs in L1
     cb_reserve_back(cb_out_im_B, Sq_chunk_t * vDHt);
+#if !(CORE_ABL & 64)
     if constexpr (!uniform_dataformat) {
         reconfig_data_format(cb_v_in, cb_qkt_im);
     }
@@ -675,12 +684,14 @@ void sdpa_tail_fast(
         }
         tile_regs_release();
     }
+#endif
     cb_push_back(cb_out_im_B, Sq_chunk_t * vDHt);
     cb_pop_front(cb_v_in, Sk_chunk_t * vDHt);
     cb_pop_front(cb_qkt_im, Sq_chunk_t * Sk_chunk_t);
 
     // ===== Stage 5: Fused RSUM + RECIP (1 acquire for all Sq_chunk_t <= dst_size rows) =====
     constexpr uint32_t norm_g = st_valid_granularity(Sq_chunk_t, dst_size);
+#if !(CORE_ABL & 128)
     if constexpr (!uniform_dataformat) {
         reconfig_data_format(cb_col_identity, cb_sum_B);
     }
@@ -702,12 +713,28 @@ void sdpa_tail_fast(
         tile_regs_release();
         cb_push_back(cb_sum_B, norm_g);
     }
+#endif
 
     // ===== Stage 6: Gated NORM interleaved with run_wo_resid(nb - 1) =====
 #ifdef GATE_EPILOGUE
     constexpr uint32_t G = GATE_GRANULARITY;
     static_assert(vDHt == 1, "sdpa_tail_fast requires vDHt == 1");
     static_assert(Sq_chunk_t % G == 0, "GATE_GRANULARITY must divide Sq_chunk_t");
+#if (CORE_ABL & 256)
+    cb_wait_front(cb_out_im_B, Sq_chunk_t);
+    cb_wait_front(cb_sum_B, Sq_chunk_t);
+    cb_wait_front(cb_gate_in, Sq_chunk_t);
+    cb_reserve_back(cb_normalized_out, Sq_chunk_t);
+    if constexpr (Sq_chunk_t > G) {
+        if (run_prev_wo_interleaved) {
+            run_wo_resid();
+        }
+    }
+    cb_pop_front(cb_sum_B, Sq_chunk_t);
+    cb_pop_front(cb_out_im_B, Sq_chunk_t);
+    cb_pop_front(cb_gate_in, Sq_chunk_t);
+    cb_push_back(cb_normalized_out, Sq_chunk_t);
+#else
 #ifdef GATE_PACK_THREAD
     PACK((llk_math_eltwise_unary_sfpu_silu_init<true>()));
 #endif
@@ -767,6 +794,7 @@ void sdpa_tail_fast(
     cb_pop_front(cb_out_im_B, Sq_chunk_t);
     cb_pop_front(cb_gate_in, Sq_chunk_t);
     cb_push_back(cb_normalized_out, Sq_chunk_t);
+#endif
 #endif
 }
 #endif
