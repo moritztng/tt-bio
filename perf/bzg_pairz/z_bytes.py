@@ -10,8 +10,12 @@ bytes before any fold costs chip hours:
   copy : z -> z' (read + write, the bandwidth bound of the move)
   ln   : LayerNorm(z) -> bf16 DRAM (the read every module's prologue does; the output stays bf16 in both arms)
   add  : z + d -> z' (the residual write, d bf16 in DRAM in both arms)
-  tail : the shipped ending tri-att tail, gated_out_proj(o, g, w, resid_t=z). A refusal here is a build item,
-         not a failure: it names a kernel that must learn a bfp8 z before the lever can be served.
+  start: the shipped starting tri-att tail, gated_out_proj(o, g, w, resid=z), z updated in place
+  tail : the shipped ending tri-att tail, gated_out_proj(o, g, w, resid_t=z), the update added into z^T.
+         A refusal is a build item, not a failure: it names a kernel that must learn a bfp8 z first.
+The two tails are also graded against float64 (z + (o * sigmoid(g)) @ w, transposed for `tail`), beside the
+floor a bfp8 store cannot beat (the float64 result itself rounded to bfp8), so a wrong arm cannot pass as an
+imprecise one.
 
 Interleaved timing (CALLS synchronized calls per rep, arms alternating), AICLK sampled synchronously inside every
 timed block, and each arm's output compared against the bf16 arm for a relative error, so a wrong arm cannot read
@@ -82,22 +86,34 @@ def op(kind, z, dt):
                                compute_kernel_config=ckc)
     if kind == "add":
         return ttnn.add(z, dd, dtype=dt, memory_config=DR)
-    if kind == "tail":
-        if TQ.gated_out_proj(od, gd, wd, ckc, resid_t=z) is None:
-            raise RuntimeError("tail declined: resid_t is not a DRAM bf16 tile tensor")
+    if kind in ("start", "tail"):
+        kw = {"resid": z} if kind == "start" else {"resid_t": z}
+        if TQ.gated_out_proj(od, gd, wd, ckc, **kw) is None:
+            raise RuntimeError(f"{kind} declined the {z.dtype} pair")
         return None
     raise ValueError(kind)
 
 
 def z_bytes(kind, dt):
     """DRAM bytes this touch moves, in units of one z (N*N*C elements), priced at the stored dtype."""
-    reads, writes = {"copy": (1, 1), "ln": (1, 0), "add": (1, 1), "tail": (1, 1)}[kind]
+    reads, writes = {"copy": (1, 1), "ln": (1, 0), "add": (1, 1), "start": (1, 1), "tail": (1, 1)}[kind]
     e = N * N * C
     out = e * BYTES[B16] if kind == "ln" else e * BYTES[dt] * writes
     return e * BYTES[dt] * reads + out
 
 
-KINDS = ["copy", "ln", "add", "tail"]
+KINDS = ["copy", "ln", "add", "start", "tail"]
+
+
+def f64_ref(kind):
+    """The tail's exact result from the bf16 inputs: z + u (start) or z + u^T (tail), u = (o * sigmoid(g)) @ w."""
+    o, g, w, z = (t.double() for t in (o_h, g_h, w_h, z_h))
+    u = (o * torch.sigmoid(g)).permute(0, 2, 1, 3).reshape(N, N, H * 32) @ w   # [B, S, C]
+    return z[0] + (u if kind == "start" else u.transpose(0, 1))
+
+
+def rel(a, ref):
+    return round(float((a.double() - ref).pow(2).mean().sqrt() / ref.pow(2).mean().sqrt()), 5)
 ARMS = {"bf16": B16, "bfp8": B8}
 emit({"ev": "start", "arch": str(dev.arch()), "n": N, "cz": C,
       "z_mb": {k: round(N * N * C * BYTES[d] / 1e6, 1) for k, d in ARMS.items()},
@@ -121,8 +137,15 @@ for kind in KINDS:
     if len(got) == len(ARMS):
         live.append(kind)
         ref = got["bf16"]
-        emit({"ev": "check", "kind": kind, "rel_rms": {
-            a: round(float((v - ref).pow(2).mean().sqrt() / ref.pow(2).mean().sqrt()), 5) for a, v in got.items()}})
+        rec = {"ev": "check", "kind": kind, "rel_rms": {
+            a: round(float((v - ref).pow(2).mean().sqrt() / ref.pow(2).mean().sqrt()), 5) for a, v in got.items()}}
+        if kind in ("start", "tail"):
+            r64 = f64_ref(kind)
+            rec["rel_rms_f64"] = {a: rel(v.reshape(r64.shape), r64) for a, v in got.items()}
+            rec["f64_floor"] = {a: rel(ttnn.to_torch(ttnn.from_torch(r64.float()[None], dtype=d,
+                                                                      layout=ttnn.TILE_LAYOUT)).reshape(r64.shape), r64)
+                                for a, d in ARMS.items()}
+        emit(rec)
     else:
         emit({"ev": "build_item", "kind": kind, "why": "an arm refused: this kernel owes a bfp8 z path"})
 

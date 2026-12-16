@@ -11,6 +11,8 @@
 // sums compute returns in c_17 back where they were read. Each z row belongs to one unit, so units that
 // share a tile (R < 32) never write each other's rows; the rows a unit does not own are summed and dropped.
 // R < 32 halves or quarters the stage, which is what lets a wide pair (320, 448 channels) fit in L1.
+// z (c_3) and the sums (c_17) take z's own format: a bfloat8_b z (`pair_bfp8z`) moves as whole 1088-byte tiles, so
+// triatt_qkv._tail_t_rows gives it R = 32 only. The stage and the shuffle (c_16, c_18) stay bf16 either way.
 #include "api/dataflow/dataflow_api.h"
 #ifndef TPIPE
 #define TPIPE 0   // lever triatt_tail_t_pipe, = the c_3 / c_18 ring depth: reader.cpp shuffles the stage into c_18;
@@ -37,13 +39,13 @@ void kernel_main() {
     constexpr uint32_t stage_cb = tt::CBIndex::c_16, z_cb = tt::CBIndex::c_3;
     constexpr uint32_t t_cb = tt::CBIndex::c_18, s_cb = tt::CBIndex::c_17;
     constexpr uint32_t ROW = 16 * 2, FACE = 16 * ROW;
-    const uint32_t tb = get_tile_size(stage_cb);
+    const uint32_t tb = get_tile_size(stage_cb), tz = get_tile_size(z_cb);
     // rows r0 .. r0+R-1 of a tile: the whole tile, else one R-row run in each face of the pair holding r0
     constexpr uint32_t SEG = R == 32 ? 0 : R * ROW;
     auto rows = [&](uint64_t far, uint32_t near, uint32_t off, bool write) {
         if constexpr (SEG == 0) {
-            if (write) noc_async_write(near, far, 4 * FACE);
-            else noc_async_read(far, near, 4 * FACE);
+            if (write) noc_async_write(near, far, tz);
+            else noc_async_read(far, near, tz);
         } else {
             for (uint32_t f = 0; f < 2; ++f) {
                 if (write) noc_async_write(near + off + f * FACE, far + off + f * FACE, SEG);
@@ -56,7 +58,7 @@ void kernel_main() {
         auto zread = [&](uint32_t st, uint32_t bt, uint32_t off, uint32_t n) {
             cb_reserve_back(z_cb, 32);
             uint32_t lz = get_write_ptr(z_cb);
-            for (uint32_t q = 0; q < 32 && !(TAIL_ABL & 32); ++q, lz += tb)
+            for (uint32_t q = 0; q < 32 && !(TAIL_ABL & 32); ++q, lz += tz)
                 rows(z.get_noc_addr(((st * 32 + q) * Bt + bt) * Nt + n), lz, off, false);
             noc_async_read_barrier();
             cb_push_back(z_cb, 32);
@@ -65,7 +67,7 @@ void kernel_main() {
             for (uint32_t q = 0; q < 32; q += GRAN) {
                 cb_wait_front(s_cb, GRAN);
                 uint32_t l1 = get_read_ptr(s_cb);
-                for (uint32_t k = 0; k < GRAN && !(TAIL_ABL & 4); ++k, l1 += tb)
+                for (uint32_t k = 0; k < GRAN && !(TAIL_ABL & 4); ++k, l1 += tz)
                     rows(z.get_noc_addr(((st * 32 + q + k) * Bt + bt) * Nt + n), l1, off, true);
                 noc_async_writes_flushed();
                 cb_pop_front(s_cb, GRAN);
@@ -95,7 +97,7 @@ void kernel_main() {
             const uint32_t n = TAIL_NBANK ? (ni + n0) % Nt : ni;
             cb_reserve_back(z_cb, 32);
             uint32_t lz = get_write_ptr(z_cb);
-            for (uint32_t q = 0; q < 32 && !(TAIL_ABL & 32); ++q, lz += tb) rows(z.get_noc_addr(page(q, n)), lz, off, false);
+            for (uint32_t q = 0; q < 32 && !(TAIL_ABL & 32); ++q, lz += tz) rows(z.get_noc_addr(page(q, n)), lz, off, false);
             cb_reserve_back(t_cb, 32);
             const uint32_t slot = get_write_ptr(t_cb);
             for (uint32_t r = 0; r < R && !(TAIL_ABL & 64); ++r) {
@@ -114,7 +116,7 @@ void kernel_main() {
             for (uint32_t q = 0; q < 32; q += GRAN) {
                 cb_wait_front(s_cb, GRAN);
                 uint32_t l1 = get_read_ptr(s_cb);
-                for (uint32_t k = 0; k < GRAN && !(TAIL_ABL & 4); ++k, l1 += tb) rows(z.get_noc_addr(page(q + k, n)), l1, off, true);
+                for (uint32_t k = 0; k < GRAN && !(TAIL_ABL & 4); ++k, l1 += tz) rows(z.get_noc_addr(page(q + k, n)), l1, off, true);
                 noc_async_writes_flushed();
                 cb_pop_front(s_cb, GRAN);
             }

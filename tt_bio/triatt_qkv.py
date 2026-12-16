@@ -472,7 +472,7 @@ def _tail_ok(o, g, w, resid, bias=None):
         return False
     if resid is not None:
         pz = [int(d) for d in resid.padded_shape]
-        if not (_dram_tile_bf16(resid) and pz[-3:] == [po[0], po[2], int(w.shape[-1])]
+        if not (_dram_tile_bf16(resid, b8=True) and pz[-3:] == [po[0], po[2], int(w.shape[-1])]
                 and all(d == 1 for d in pz[:-3])):
             return False
     kt, nt = po[1], int(w.shape[-1]) // TILE
@@ -634,15 +634,16 @@ def _build_tail(o, g, w, out, ckc, grid, resid, brows=None, trans=0, wmc=False, 
         runtime_args=cp, config=ccfg)
     # under pg x holds the row being projected and the row being gated, and nothing reads c_6 or c_5
     cbs = [_tail_cb(0, core_grid, kt * nt), _tail_cb(1, core_grid, 2 * kt), _tail_cb(2, core_grid, 2 * kt, g.dtype),
-           _tail_cb(4, core_grid, (2 if pg else 1) * kt), _tail_cb(16, core_grid, (trans or zt_rows or 2) * nt)]
+           _tail_cb(4, core_grid, (2 if pg else 1) * kt),
+           _tail_cb(16, core_grid, (trans or zt_rows or 2) * nt, ttnn.bfloat16 if trans else out.dtype)]
     if zt_rows:
         cbs.append(_tail_cb(18, core_grid, TILE))
     if trans:
         ring = max(pipe, 1)
-        cbs += [_tail_cb(3, core_grid, ring * TILE), _tail_cb(18, core_grid, ring * TILE),
-                _tail_cb(17, core_grid, TAIL_T_GRAN)]
+        cbs += [_tail_cb(3, core_grid, ring * TILE, out.dtype), _tail_cb(18, core_grid, ring * TILE),
+                _tail_cb(17, core_grid, TAIL_T_GRAN, out.dtype)]
     if resid:
-        cbs.append(_tail_cb(3, core_grid, 2 * nt))
+        cbs.append(_tail_cb(3, core_grid, 2 * nt, out.dtype))
     if TAIL_KB1 and not pg:
         cbs.append(_tail_cb(6, core_grid, nt, ttnn.float32))
     if brows is not None:
@@ -661,7 +662,8 @@ def _tail_t_rows(o, w, z, bias, ring=None) -> int:
     rule (1.10 MB) refuses 512 channels at 8 rows (564 tiles, 1.16 MB), so the ending tail falls back to a
     second program and a pair_transpose_add (3P)."""
     from .tenstorrent import _l1_bank_bytes, arch_name, lever
-    if not ((int(TAIL_T) if TAIL_T is not None else arch_name() == "blackhole") and TAIL_KB1 and _dram_tile_bf16(z)):
+    if not ((int(TAIL_T) if TAIL_T is not None else arch_name() == "blackhole") and TAIL_KB1
+            and _dram_tile_bf16(z, b8=True)):
         return 0
     po, pz = [int(d) for d in o.padded_shape], [int(d) for d in z.padded_shape]
     nt, kt = int(w.shape[-1]) // TILE, po[1]
@@ -669,7 +671,9 @@ def _tail_t_rows(o, w, z, bias, ring=None) -> int:
         return 0
     free = _free_l1(o.device()) if lever("triatt_tail_free") else 0.75 * _l1_bank_bytes()
     ring = ring or max(_tail_t_pipe(o, w, z, bias), 1)
-    for r in (TAIL_T_R,) if TAIL_T_R else (TILE, 16, 8):
+    # a bfloat8_b z (`pair_bfp8z`) moves whole tiles only: its rows share exponents and are not one byte run
+    rs = (TAIL_T_R,) if TAIL_T_R else (TILE, 16, 8)
+    for r in (TILE,) * (TILE in rs) if z.dtype == ttnn.bfloat8_b else rs:
         # c_0 Wo, c_1/c_2/c_4 o, g and o*g, c_16 the stage, c_6 the float32 projection (2 bf16 tiles each),
         # c_3/c_18 z rows and the shuffle (`ring` channel tiles each), c_17 the sums, c_7 the bias rows
         tiles = kt * nt + 5 * kt + (r + 2) * nt + 2 * ring * TILE + TAIL_T_GRAN + (nt if bias is not None else 0)
@@ -719,7 +723,8 @@ def gated_out_proj(o, g, w, ckc, resid=None, bias=None, resid_t=None, out_t=None
     too or as its projection wrote it (`[.., B, S, H*32]`, a biased block's gate), as `[B, S, N]`;
     with `resid` (the pair `[1?, B, S, N]` the update belongs to) the sum is written into `resid`
     in place and `resid` is returned. With `resid_t` instead (the pair `[1?, S, B, N]` the transposed
-    update belongs to) the update goes into `resid_t` transposed. With `resid`
+    update belongs to) the update goes into `resid_t` transposed. Either pair may be bfloat8_b (`pair_bfp8z`): the
+    sum is formed in the fp32 DEST and packed straight to bfp8, and the ending tail then moves whole tiles. With `resid`
     AND `out_t` (a fresh `[1?, S, B, N]` from `tail_zt_alloc`) the sum also goes into `out_t` transposed, for
     the ending block that follows, and the call declines unless that copy is written. None where it
     declines; the caller then runs the three ops."""
@@ -741,9 +746,10 @@ def gated_out_proj(o, g, w, ckc, resid=None, bias=None, resid_t=None, out_t=None
         out = resid
     grid = tuple(COMPUTE_GRID_MAIN)
     brows = _bias_rows(bias) if bias is not None else None
-    pg = _tail_pg(o, g, w, bias, zt_rows=zt_rows)
+    pg = _tail_pg(o, g, w, bias, zt_rows=zt_rows) and out.dtype == ttnn.bfloat16   # TAIL_PG packs bf16 only
     nbank = bool(trans and (pg if TAIL_NBANK is None else TAIL_NBANK))
-    key = (str(o.padded_shape), str(g.padded_shape), str(g.dtype), str(w.padded_shape), str(out.padded_shape), grid,
+    key = (str(o.padded_shape), str(g.padded_shape), str(g.dtype), str(w.padded_shape), str(out.padded_shape),
+           str(out.dtype), grid,
            G.ckc_args(ckc), resid is not None, bias is not None, TAIL_SIGPOLY, TAIL_RNE, TAIL_KB1,
            trans, zt_rows, TAIL_ABL, TAIL_PG_SEQ, _tail_t_pipe(o, w, resid_t, bias) if trans else 0, pg,
            _tail_wmc(o, grid), nbank)
