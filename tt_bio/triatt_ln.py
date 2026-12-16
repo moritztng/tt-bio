@@ -80,6 +80,9 @@ ABL = 0
 STAGGER = True
 #: channel tiles per dest acquire in the LayerNorm's eltwise stages (kernels/common/ln_prologue.hpp LN_BLK), bit-identical
 LN_BLK = 1
+#: row tiles the LayerNorm norms in one pass (ln_prologue::layer_norm_rows; compute.cpp LN_ROWS), each stage's init and
+#: reconfig once for all of them; same operations on the same tiles, so bit-identical. Not with LN_SHARE.
+LN_ROWS = 1
 #: row tiles of output the compute-to-writer CBs (c_2, c_4) hold; deeper decouples compute from the writer's bursts
 OUT_ROWS = 2
 #: rows a core's range is cut at under TR and HM: 16 whole units, 2 the finest (a core whose range starts or ends inside
@@ -165,7 +168,7 @@ def out_page(r, h, H, MT):
 
 
 def _lnblk():
-    return [("LN_BLK", str(LN_BLK))] if LN_BLK != 1 else []
+    return ([("LN_BLK", str(LN_BLK))] if LN_BLK != 1 else []) + ([("LN_ROWS", str(LN_ROWS))] if LN_ROWS != 1 else [])
 
 
 def _cb(idx, core_grid, tiles, dtype=ttnn.bfloat16):
@@ -176,8 +179,9 @@ def _cb(idx, core_grid, tiles, dtype=ttnn.bfloat16):
 
 def _cb_bytes(kt, nw, tr, share=False):
     """L1 bytes per core of `_build`'s circular buffers."""
-    bf = kt * nw + 2 * kt + OUT_ROWS * nw + (tr * 16 * kt + 16 if tr else 2 * RB * kt) + 2 * kt + 1 + share * (2 * kt + 2)
-    return bf * MG.tile_bytes(ttnn.bfloat16) + (4 + 2 * kt) * MG.tile_bytes(ttnn.float32)
+    bf = kt * nw + 2 * LN_ROWS * kt + OUT_ROWS * nw + (tr * 16 * kt + 16 if tr else 2 * RB * kt) + 2 * kt + 1 \
+        + share * (2 * kt + 2)
+    return bf * MG.tile_bytes(ttnn.bfloat16) + (1 + 3 * LN_ROWS + 2 * LN_ROWS * kt) * MG.tile_bytes(ttnn.float32)
 
 
 def _lcf(dev):
@@ -293,7 +297,7 @@ def _build(x, w, ln_w, ln_b, outs, grid, ckc, eps, H, MT, tr, g, nw, cols=None, 
         compile_time_args=[kt, nw, 0, ABL], runtime_args=cp, defines=_nq(nq) + _lnblk() + [("LNS", str(g))] * lns + [("HM", "1")] * bool(hm),   # RNE off: pack truncates, as T1 ships
         config=ttnn.ComputeConfigDescriptor(math_fidelity=fid, math_approx_mode=approx,
                                             fp32_dest_acc_en=True, dst_full_sync_en=full))
-    cbs = [_cb(0, core_grid, kt * nw), _cb(1, core_grid, 2 * kt), _cb(2, core_grid, c2, outs[0].dtype),
+    cbs = [_cb(0, core_grid, kt * nw), _cb(1, core_grid, 2 * LN_ROWS * kt), _cb(2, core_grid, c2, outs[0].dtype),
            _cb(7, core_grid, tr * 16 * kt if tr else 2 * RB * kt), _cb(8, core_grid, kt), _cb(9, core_grid, kt),
            _cb(10, core_grid, 1)]
     if tr:
@@ -304,7 +308,8 @@ def _build(x, w, ln_w, ln_b, outs, grid, ckc, eps, H, MT, tr, g, nw, cols=None, 
         cbs += [_cb(15, core_grid, hm), _cb(18, core_grid, 1)]   # HM: the writer's stages, compute's bias tile
     if lns:
         cbs += [_cb(5, core_grid, 2 * kt), _cb(6, core_grid, 2)]   # the partner's xn, own-xn tokens
-    cbs += [_cb(i, core_grid, t, ttnn.float32) for i, t in ((11, 1), (12, 1), (13, 1), (14, 1), (16, kt), (17, kt))]
+    lr = LN_ROWS
+    cbs += [_cb(i, core_grid, t, ttnn.float32) for i, t in ((11, 1), (12, lr), (13, lr), (14, lr), (16, lr * kt), (17, lr * kt))]
     sems = [ttnn.SemaphoreDescriptor(id=0, core_ranges=core_grid, initial_value=0)] if lns else []
     return {"kernels": [reader, writer, compute], "cbs": cbs, "sems": sems}
 
@@ -382,7 +387,7 @@ def _launch(x, w, ln_w, ln_b, outs, grid, ckc, eps, H, MT, tag, plan, cols=None,
     # x's buffer type is in the reader's compile-time args (TensorAccessorArgs): an L1 pair (the ending
     # block's transpose) must not reuse a DRAM pair's program.
     key = (x.device().id(), str(x.memory_config().buffer_type), tuple(int(d) for d in x.padded_shape), tuple(int(d) for d in w.padded_shape), H, tag,
-           tuple(grid), tuple(str(a) for a in ckc), float(eps), plan, ABL, STAGGER, LN_BLK, OUT_ROWS, SPLIT, RB, LN_SHARE, tuple(LN_SHARE_WIDE.values()), tuple(cols or ()),
+           tuple(grid), tuple(str(a) for a in ckc), float(eps), plan, ABL, STAGGER, LN_BLK, LN_ROWS, OUT_ROWS, SPLIT, RB, LN_SHARE, tuple(LN_SHARE_WIDE.values()), tuple(cols or ()),
            _hp(outs, H, MT), hm)
     entry = _CACHE.get(key)
     if entry is None:

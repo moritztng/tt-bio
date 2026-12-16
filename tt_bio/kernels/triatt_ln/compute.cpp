@@ -36,6 +36,9 @@ constexpr uint32_t ABL = get_compile_time_arg_val(3);
 #ifndef HM
 #define HM 0   // triatt_ln.BIAS_HEADS: the bias tile (this group's tile runtime arg 3) leaves transposed, h rows x j
 #endif
+#ifndef LN_ROWS
+#define LN_ROWS 1   // triatt_ln.LN_ROWS: row tiles normed in one pass (ln_prologue::layer_norm_rows), then projected one by one
+#endif
 #ifndef LNS
 #define LNS 0  // triatt_ln.LN_SHARE: G; this core norms rows i % G == runtime arg 2 and takes the others' xn in c_5
 #endif
@@ -82,12 +85,12 @@ ALWI void transpose_bias(uint32_t a_cb, uint32_t cb, uint32_t slot) {
 }
 
 template <uint32_t W>
-ALWI void project(uint32_t a_cb, uint32_t n0, uint32_t nq, uint32_t bi) {
+ALWI void project(uint32_t a_cb, uint32_t n0, uint32_t nq, uint32_t bi, uint32_t a0 = 0) {
     const uint32_t b = HM ? bi - n0 : W;   // the bias tile's place in this block, W (or more) if not here
     if (HM && b < W) cb_reserve_back(bias_cb, 1);
     tile_regs_acquire();
     uint32_t i1 = n0;
-    for (uint32_t k = 0; k < Kt; ++k, i1 += NW) matmul_block(a_cb, w_cb, k, i1, 0, false, W, 1, Kt);
+    for (uint32_t k = 0; k < Kt; ++k, i1 += NW) matmul_block(a_cb, w_cb, a0 + k, i1, 0, false, W, 1, Kt);
     if constexpr (RNE) {
         for (uint32_t i = 0; i < W; ++i) round_bf16_rne_tile(i);
     }
@@ -107,6 +110,24 @@ ALWI void project(uint32_t a_cb, uint32_t n0, uint32_t nq, uint32_t bi) {
     }
 }
 
+// One row tile's NW output tiles from the xn row at tile a0 of a_cb, to the writer.
+ALWI void project_row(uint32_t a_cb, uint32_t nq, uint32_t bi, uint32_t a0) {
+    cb_reserve_back(out_cb, NQ ? nq : NW);
+    if constexpr (NQ) cb_reserve_back(tt::CBIndex::c_4, NW - nq);
+    if constexpr (!(ABL & 2)) {
+        mm_block_init_short(a_cb, w_cb, false, SBW, 1, Kt);
+        reconfig_data_format(w_cb, a_cb);
+        pack_reconfig_data_format(out_cb);
+        for (uint32_t n0 = 0; n0 < NFULL; n0 += SBW) project<SBW>(a_cb, n0, nq, bi, a0);
+        if constexpr (NW % SBW) {
+            mm_block_init_short(a_cb, w_cb, false, NW % SBW, 1, Kt);
+            project<NW % SBW>(a_cb, NFULL, nq, bi, a0);
+        }
+    }
+    cb_push_back(out_cb, NQ ? nq : NW);
+    if constexpr (NQ) cb_push_back(tt::CBIndex::c_4, NW - nq);
+}
+
 void kernel_main() {
     const uint32_t nrows = get_arg_val<uint32_t>(0);
     const uint32_t nq = NQ ? get_arg_val<uint32_t>(1) : 0;
@@ -119,6 +140,24 @@ void kernel_main() {
     cb_wait_front(cb_scaler, 1);
     cb_wait_front(cb_eps, 1);
 
+    if constexpr (LN_ROWS > 1 && !LNS && !(ABL & 1)) {
+        // LN_ROWS rows normed in one pass into c_1, then projected one at a time from their slots; the tail one by one
+        for (uint32_t r = 0; r < nrows; r += LN_ROWS) {
+            const uint32_t mb = nrows - r < LN_ROWS ? nrows - r : LN_ROWS;
+            cb_reserve_back(xn_cb, mb * Kt);
+            if (mb == LN_ROWS) {
+                ln_prologue::layer_norm_rows<LnCbs, LN_ROWS>(xn_cb, [](uint32_t i) { pack_tile<true>(0, xn_cb, i); });
+            } else {
+                for (uint32_t m = 0; m < mb; ++m)
+                    ln_prologue::layer_norm_rows<LnCbs, 1>(xn_cb, [m](uint32_t i) { pack_tile<true>(0, xn_cb, m * Kt + i); });
+            }
+            cb_push_back(xn_cb, mb * Kt);
+            cb_wait_front(xn_cb, mb * Kt);
+            for (uint32_t m = 0; m < mb; ++m) project_row(xn_cb, nq, bi, m * Kt);
+            cb_pop_front(xn_cb, mb * Kt);
+        }
+        return;
+    }
     // LNS walks rows in groups of G: norm this core's row of the group first, then project all G, so the G cores
     // norm at the same time instead of each waiting on another's norm between projections.
     const uint32_t own = LNS ? get_arg_val<uint32_t>(2) : 0;
@@ -141,20 +180,7 @@ void kernel_main() {
         const uint32_t a_cb = r == o ? xn_cb : xp_cb;
         cb_wait_front(a_cb, Kt);
 
-        cb_reserve_back(out_cb, NQ ? nq : NW);
-        if constexpr (NQ) cb_reserve_back(tt::CBIndex::c_4, NW - nq);
-        if constexpr (!(ABL & 2)) {
-            mm_block_init_short(a_cb, w_cb, false, SBW, 1, Kt);
-            reconfig_data_format(w_cb, a_cb);
-            pack_reconfig_data_format(out_cb);
-            for (uint32_t n0 = 0; n0 < NFULL; n0 += SBW) project<SBW>(a_cb, n0, nq, bi);
-            if constexpr (NW % SBW) {
-                mm_block_init_short(a_cb, w_cb, false, NW % SBW, 1, Kt);
-                project<NW % SBW>(a_cb, NFULL, nq, bi);
-            }
-        }
-        cb_push_back(out_cb, NQ ? nq : NW);
-        if constexpr (NQ) cb_push_back(tt::CBIndex::c_4, NW - nq);
+        project_row(a_cb, nq, bi, 0);
         cb_pop_front(a_cb, Kt);
     }
 }

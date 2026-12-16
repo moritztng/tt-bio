@@ -45,6 +45,8 @@ S.LN = {
     "split2": {"SPLIT": 2},
     "split4": {"SPLIT": 4},
     "split8": {"SPLIT": 8},
+    "lnrows2": {"LN_ROWS": 2},
+    "lnrows4": {"LN_ROWS": 4},
     "abl1": {"ABL": 1},
     "abl2": {"ABL": 2},
     "abl3": {"ABL": 3},
