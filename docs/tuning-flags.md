@@ -948,6 +948,16 @@ median between two seeds of the reference path, every paired confidence interval
 docking success is 24 of 44 on both. On the 730-token fold at 1000 MHz it takes 158.0 to 147.2 s.
 A lever graded only on Protenix-v2 does not reach Boltz-2.
 
+On Blackhole the normal set also runs the triangle multiplication's input projection as one fused kernel,
+serves the pair transitions whose residual update fits L1 through the fused SwiGLU program, and projects
+the diffusion transformer's conditioning as three wide linears a step that each block's adaLN reads in
+place (`trimul_t1`, `ws_l1dest`, `dit_shoist`, `adaln_at`). Graded as one set on the same 11 complexes,
+44 paired folds: the same-seed top pose moves 0.854 A CA and 1.037 A all-atom against a 1.479 A median
+between two seeds of the set without them, CA-lDDT +0.0012 [+0.0006, +0.0018], TM +0.0022 [-0.0016,
++0.0072], DockQ -0.0007 [-0.017, +0.017], and docking success is 24 of 44 both ways. A 512-residue fold
+(3 recycles, 200 steps, one sample) takes 8.44 s instead of 10.66 s on one p300c chip, four paired warm
+folds under a box lock with the clock at 1337 MHz during the folds.
+
 **RFD4** runs its trunk's pair transition and triangle-multiplication input projection with block-fp8
 weights and a bf16 matmul kernel, and runs the pair transition (`pair_block`) and the triangle
 multiplication's output (`pair_tail`) as one program each with the residual add into the fp32 pair stream,
