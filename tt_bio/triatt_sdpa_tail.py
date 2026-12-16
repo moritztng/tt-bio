@@ -55,6 +55,8 @@ def max_s() -> int:
 # Overlap GATE_EPILOGUE sigmoid*mul on TRISC_PACK with FPU run_wo_resid (enabled automatically under bf16 DST)
 GATE_PACK_THREAD_EN = True
 _UNUSED_ONE_K_CBS = frozenset({4, 25, 27, 29, 31})
+#: H=4 only: also use an odd grid's last column (as 1x4 head groups). Placement only, so values do not change.
+FILL_ODD_COLUMN = False
 
 
 def core_groups(grid: tuple[int, int], H: int = 16) -> list[list[tuple[int, int]]]:
@@ -102,10 +104,16 @@ def core_groups(grid: tuple[int, int], H: int = 16) -> list[list[tuple[int, int]
     if H == 4:
         if gx < 2 or gy < 2:
             return []
-        return [
+        groups = [
             [(2 * g + lane, 2 * ry + r) for r in range(2) for lane in range(2)]
             for ry in range(gy // 2) for g in range(gx // 2)
         ]
+        if FILL_ODD_COLUMN and gx % 2:
+            # An odd grid's last column as 1x4 strips: 13x10 gets 32 groups instead of 30, so 512 rows split
+            # 16 x 32 instead of 2 x 48 + 13 x 32.
+            groups += [[(gx - 1, y0 + 2 * r + lane) for r in range(2) for lane in range(2)]
+                       for y0 in range(0, gy - 3, 4)]
+        return groups
     return []
 
 
@@ -433,7 +441,7 @@ def sdpa_tail(q, k, v, mask, g, wo, z_in, z_out, scale: float,
     key = (B, H, S_raw, S, q.dtype, k.dtype, v.dtype, g.dtype, mask.dtype, wo.dtype,
            int(g.padded_shape[2]), int(mask.padded_shape[2]), int(mask.padded_shape[3]),
            bool(out_t), grid, tuple(str(x) for x in ckc), TAIL_ABL, ZT_R_OVERRIDE, K_BUF_OVERRIDE,
-           bool(GATE_PACK_THREAD_EN), struct.pack("f", float(scale)))
+           bool(GATE_PACK_THREAD_EN), FILL_ODD_COLUMN, struct.pack("f", float(scale)))
     if key not in _CACHE:
         _CACHE[key] = _build(q.device(), q, k, v, mask, g, wo, z_in, z_out, scale, rows, out_t, ckc, grid)
     e = _CACHE[key]
