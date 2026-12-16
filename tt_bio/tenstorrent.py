@@ -1087,6 +1087,10 @@ _FAST_MODE = False
 #                   `atom_frame`): no pad, frame concat, head split, head join or slice per block (state/opendde-v2/WC/ATOMTX.md)
 #   atom_adaln32    with atom_frame on an fp32 atom stack: each atom AdaLN as `fp32_ln.adaln` (one program for layer_norm
 #                   then addcmul; exact fp32 statistics, so not bit-exact: GATED, state/opendde-v2/WC/ATOMTX.md)
+#   atom_mod        a bf16 atom AdaLN (Boltz-2's atom DiT) as two programs, layer_norm then one addcmul against a
+#                   sigmoid(scale) memoised per rollout beside the (scale, shift) memo, where it ran five (copy to L1,
+#                   layer_norm, sigmoid-multiply, add, copy to DRAM). The product is not rounded before the add, so
+#                   not bit-exact: GATED (state/bzx/DIFFUSE.md P3).
 #   atom_ws         the atom transformer's conditioned transition, linear_b(silu(an a1) * (an a2)), as one
 #                   `pair_swiglu_ws` program (weights in L1, the hidden never leaves the core) where a1, a2, the
 #                   multiply and b ran; bf16 out, cast back to the stream: GATED, state/opendde-v2/WC/ATOMTX.md
@@ -1106,7 +1110,7 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
           "transition_b8", "opm_b8", "atom_sdpa", "trimul_ibw", "trimul_tail", "trimul_b8in",
           "trimul_gin", "trunk_hifi3", "dit_sdpa32", "silu_f32", "ln_f32", "triatt_tail", "transition_bw",
           "transition_shard", "dit_mm16", "atom_k1", "dit_b8", "dit_qkv16", "atom_mm16", "adaln_mod", "atom_kvcat", "atom_frame", "atom_adaln32", "atom_ws", "atom_gres",
-          "swiglu_fc12g", "msa_sample", "dit_sdpa_pm", "dit_s16", "dit_chunk", "dit_bpad", "conf_bins", "trimul_t1", "trimul_t2",
+          "atom_mod", "swiglu_fc12g", "msa_sample", "dit_sdpa_pm", "dit_s16", "dit_chunk", "dit_bpad", "conf_bins", "trimul_t1", "trimul_t2",
           "trimul_t2g", "triatt_tail_bias", "dit_cond_hifi2", "transition_ws", "ws_ln", "trimul_t1_dram",
           "trimul_t2m", "trimul_t2cm", "dit_fuse", "pair_mm", "ref_memo", "edm_device", "ws_l1acc", "ws_resid", "pib_where", "relp_host",
           "trimul_t2w", "narrow_bw16", "ws_l1dest", "opm_jd", "trimul_gin_hifi2", "trimul_gin_b8",
@@ -1145,7 +1149,7 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
 # trunk_trace changes no arithmetic -- a replay is the captured program on new input-buffer contents --
 # so it owes a digest comparison rather than a fold grade. It is named here so that it stays out of
 # every shared --fast set until RFD4's own set asks for it.
-UNGRADED_LEVERS = frozenset({"triatt_tail_pg", "trimul_t1b8_near", "pwa_mm_hifi3", "atom_ws", "atom_gres", "trunk_trace", "triatt_tail_zt", "triatt_sdpa_tail", "triatt_head_groups", "triatt_tail_free", "dit_z16", "dit_bf16", "atom_kvcat", "bres_ta_hifi3", "pz_device", "trimul_b8in", "inproj_k6", "inproj_split", "dit_bpad", "atom_mm16", "triatt_tail_bias", "dit_cond_hifi2", "ws_ln", "dit_fuse",
+UNGRADED_LEVERS = frozenset({"atom_mod", "triatt_tail_pg", "trimul_t1b8_near", "pwa_mm_hifi3", "atom_ws", "atom_gres", "trunk_trace", "triatt_tail_zt", "triatt_sdpa_tail", "triatt_head_groups", "triatt_tail_free", "dit_z16", "dit_bf16", "atom_kvcat", "bres_ta_hifi3", "pz_device", "trimul_b8in", "inproj_k6", "inproj_split", "dit_bpad", "atom_mm16", "triatt_tail_bias", "dit_cond_hifi2", "ws_ln", "dit_fuse",
                              "pair_mm", "ref_memo", "trimul_t2m", "edm_device", "ws_l1acc", "pib_where", "relp_host", "trimul_t2w",
                              "narrow_bw16", "ws_l1dest", "trimul_gin_hifi2", "trimul_gin_b8",
                              "ef2_bit_draw", "ef2_pair_init", "ef2_lm_combine",
@@ -18125,6 +18129,7 @@ class AdaLN(Module):
         # Kept apart so a reset can free the pair without touching the caller's `s`.
         self._s_memo = None
         self._s_memo_src = None
+        self._sig_memo = None       # atom_mod: sigmoid of the memo's scale, keyed by the memo pair itself
         account_state.register(self.drop)
         self.s_norm_weight = self.torch_to_tt("s_norm.weight", dtype=dtype)
         self.s_scale_weight = self.torch_to_tt("s_scale.weight", dtype=dtype)
@@ -18133,8 +18138,8 @@ class AdaLN(Module):
 
     def drop(self):
         """Free the memo, a projection of the last input's conditioning (`tt_bio.account_state`)."""
-        account_state.free(*(self._s_memo or ()))
-        self._s_memo = self._s_memo_src = None
+        account_state.free(*(self._s_memo or ()), *(self._sig_memo or ())[:1])
+        self._s_memo = self._s_memo_src = self._sig_memo = None
 
     def _settle_weights(self):
         for name in ("s_norm_weight", "s_scale_weight", "s_scale_bias", "s_bias_weight"):
@@ -18192,6 +18197,22 @@ class AdaLN(Module):
             return self._s_memo
         return s_scale, s_bias
 
+    def _atom_mod(self, a, s, large_seq_len, memory_config):
+        """`atom_mod`: `shift + layer_norm(a) * sigmoid(scale)` as layer_norm then one addcmul, the sigmoid taken
+        once per rollout off the memoised scale; None where the scale is not memoised (a call outside a rollout)."""
+        terms = self.s_terms(s, large_seq_len)
+        if terms is not self._s_memo or tuple(terms[0].shape) != tuple(a.shape):
+            return None
+        if self._sig_memo is None or self._sig_memo[1] is not terms:
+            if self._sig_memo is not None:
+                ttnn.deallocate(self._sig_memo[0])
+            self._sig_memo = (ttnn.sigmoid(terms[0], memory_config=ttnn.DRAM_MEMORY_CONFIG), terms)
+        an = ttnn.layer_norm(a, epsilon=1e-5, compute_kernel_config=self.compute_kernel_config,
+                             memory_config=memory_config)
+        out = ttnn.addcmul(terms[1], an, self._sig_memo[0], value=1.0, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        ttnn.deallocate(an)
+        return out
+
     def folded_weights(self):
         """`(gamma * s_scale_w, s_scale_b, gamma * s_bias_w)` for the concatenated projection.
 
@@ -18227,6 +18248,10 @@ class AdaLN(Module):
             # atom_frame rows are whole tiles, so the token DiT's one-program fp32 AdaLN serves the atoms too.
             w = int(a.shape[-1])
             out = _fp32_ln.adaln(a, _ColWin(s_terms[0], 0, w), _ColWin(s_terms[1], 0, w), 1e-5, dtype or ttnn.float32)
+            if out is not None:
+                return out
+        if self.atom_level and s_terms is None and _B2_ADALN_S_MEMO and lever("atom_mod") and a.dtype == ttnn.bfloat16:
+            out = self._atom_mod(a, s, large_seq_len, memory_config)
             if out is not None:
                 return out
         if self.atom_level:
