@@ -5,6 +5,8 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
 
 ## [Unreleased]
 
+## [0.59.0] - 2026-12-16
+
 ### Changed
 - **Boltz-2 normal mode is faster on Blackhole.** Four graded kernels are now on by default: the
   triangle multiplication's input projection as one fused kernel, the pair transitions whose residual
