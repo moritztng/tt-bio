@@ -1506,7 +1506,7 @@ def fused_tail_ln(x, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None, mov
            gz is not None)
     entry = _CACHE.get(key)
     if entry is None:
-        entry = _CACHE[key] = _build_t2(x, ln_w, ln_b, wp, g, resid, grid, ckc, block, eps, wg,
+        entry = _CACHE[key] = _build_t2(x, ln_w, ln_b, wp, g if gz is None else gz[0], resid, grid, ckc, block, eps, wg,
                                         None if moved is None else (moved[0], moved[1], P), fold=fold, copy=copy,
                                         stats=stats, gz=None if gz is None else gz[1])
     reader, writer, _ = entry["kernels"]
