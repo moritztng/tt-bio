@@ -15544,7 +15544,9 @@ class AttentionPairBias(Module):
                 k = ttnn.reshape(k, (B, K * H, S, D_Q))
                 v = ttnn.reshape(v, (B, K * H, S, D_Q))
                 q = q[:, :, :ATOM_WINDOW, :]
-                z = ttnn.reshape(z, (1, -1, z.shape[2], z.shape[3]))
+                # [K, ...] is one structure's bias, broadcast over its samples; a cross-fold batch stacks B
+                # structures' on the window axis, [B K, ...], one per batch row.
+                z = ttnn.reshape(z, (int(z.shape[0]) // K, -1, z.shape[2], z.shape[3]))
                 o = self._attention(q, k, v, z)
                 o = ttnn.reshape(o, (B * K, H, W, D_Q))
                 o = ttnn.experimental.nlp_concat_heads(o)
@@ -15566,7 +15568,8 @@ class AttentionPairBias(Module):
               and self._lp is None and not (_FP32_SOFTMAX or self.fp32_softmax)
               and self.head_dim % 32 == 0 and int(s.shape[2]) == ATOM_WINDOW
               and len(z.shape) == 4 and int(z.shape[-1]) == ATOM_DIM and int(z.shape[-2]) == ATOM_WINDOW
-              and int(z.shape[0]) * int(z.shape[1]) == int(s.shape[1]) * self.n_heads)
+              and int(z.shape[0]) * int(z.shape[1]) in (int(s.shape[1]) * self.n_heads,
+                                                         int(s.shape[0]) * int(s.shape[1]) * self.n_heads))
         ATOM_KVW_STATS[0 if ok else 1] += 1
         if not ok:
             return None
@@ -15592,14 +15595,28 @@ class AttentionPairBias(Module):
             if hit is not None:
                 ttnn.deallocate(hit[1])
             # [K, H, 32, 128] window-major -> [1, B * H * K, 32, Wk] in the kernel's head order (b H + h) K + i.
-            x = ttnn.to_layout(ttnn.typecast(ttnn.reshape(z, (K, H, W, ATOM_DIM)), ttnn.bfloat16), ttnn.ROW_MAJOR_LAYOUT)
-            x = ttnn.permute(x, (1, 0, 2, 3))
+            # One structure's bias is repeated over its B samples; a cross-fold batch brings B structures'
+            # ([B K, ...]), each built in place.
             fill = ttnn.full((H, K, W, L - ATOM_KEY_SHIFT), -1e9, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT,
                              device=dev)
-            x = ttnn.concat([fill, x, fill], dim=3)
-            x = ttnn.to_layout(ttnn.reshape(x, (1, H * K, W, Wk)), ttnn.TILE_LAYOUT)
-            if B > 1:
-                x = ttnn.repeat(x, (1, B, 1, 1))
+
+            def frame(zb):
+                x = ttnn.to_layout(ttnn.typecast(ttnn.reshape(zb, (K, H, W, ATOM_DIM)), ttnn.bfloat16),
+                                   ttnn.ROW_MAJOR_LAYOUT)
+                x = ttnn.permute(x, (1, 0, 2, 3))
+                x = ttnn.concat([fill, x, fill], dim=3)
+                return ttnn.to_layout(ttnn.reshape(x, (1, H * K, W, Wk)), ttnn.TILE_LAYOUT)
+
+            nz = int(z.shape[0]) // K
+            if nz == 1:
+                x = frame(z)
+                if B > 1:
+                    x = ttnn.repeat(x, (1, B, 1, 1))
+            else:
+                parts = [frame(z[b * K:(b + 1) * K]) for b in range(nz)]
+                x = ttnn.concat(parts, dim=1)
+                for t in parts:
+                    ttnn.deallocate(t)
             self._kvw_bias[B] = hit = (z, x)
         F = 2 * L + K * W                     # L zero rows on both ends: Wk - L - W == L
         zeros = self._kvw_zeros.get((B, D, s.dtype))
@@ -21015,6 +21032,20 @@ class MiniformerModule(TorchWrapper):
         return s_result, z_result
 
 
+def stack_structures(parts: list):
+    """Several structures' tensors as one batch on the leading dim (`Boltz2.forward_many`).
+
+    Host tensors are concatenated; device tensors are concatenated on the card and the per-structure
+    sources freed, since the batch is the only reader left.
+    """
+    if not isinstance(parts[0], ttnn.Tensor):
+        return torch.cat(parts, dim=0)
+    out = ttnn.concat(parts, dim=0)
+    for t in parts:
+        ttnn.deallocate(t)
+    return out
+
+
 def stage_atom_windows(keys_indexing: torch.Tensor, mask: torch.Tensor, atom_pad: int, NW_padded: int,
                        K_padded: int, compute_kernel_config):
     """The windowed atom transformer's key gather and its additive key mask, on the card.
@@ -21034,30 +21065,36 @@ def stage_atom_windows(keys_indexing: torch.Tensor, mask: torch.Tensor, atom_pad
     shift_windows = _atom_gather_shift_windows(keys_indexing)
     gather = _AtomShiftGather(shift_windows) if shift_windows else keys_indexing_tt
     mask = upload(mask, dtype=ttnn.bfloat16, device=device)
-    mask = ttnn.reshape(mask, (2 * K_padded, ATOM_WINDOW // 2, -1))
-    # transpose_a swaps only the last two dims and cannot replace this 3D axis reorder.
-    mask = ttnn.permute(mask, (1, 2, 0))
+    # One contraction per structure against the shared gather: the B structures of a cross-fold batch
+    # (`Boltz2.forward_many`) each own NW_padded windows. A 0/1 mask against a 0/1 one-hot sums exactly in
+    # any order, so B=1 stages the same mask the [16, 1, 2 NW] contraction did.
+    B = mask.shape[0]
+    mask = ttnn.reshape(mask, (B, 2 * NW_padded, ATOM_WINDOW // 2))
+    mask = ttnn.permute(mask, (0, 2, 1))
     mask = ttnn.matmul(mask, keys_indexing_tt, compute_kernel_config=compute_kernel_config,
                        core_grid=CORE_GRID_MAIN)
-    mask = ttnn.permute(mask, (2, 0, 1))
+    mask = ttnn.permute(mask, (0, 2, 1))
     mask = ttnn.reshape(mask, (K_padded, 1, 1, -1))
     # Additive mask: 0 → valid, -1e9 → padded (bfloat16 for -1e9 precision)
     return gather, (-1 * mask + 1) * -1e9
 
 
-def stage_atom_bias(bias, mask: ttnn.Tensor, K_padded: int) -> ttnn.Tensor:
+def stage_atom_bias(bias, mask: ttnn.Tensor, K_padded: int, B: int = 1) -> ttnn.Tensor:
     """An atom transformer's pair bias, masked and pre-scaled by sqrt(window), heads-major on the card.
 
     ``bias`` is either ``[K, heads, W, H]`` already on the card (``AtomPairDevice``, padded here with
     zero windows up to ``K_padded``) or the host's ``[B, K, W, H, heads]`` stack.
     """
     if isinstance(bias, ttnn.Tensor):
-        # The fold's conditioning, so it is padded and masked into a copy.
+        # The fold's conditioning, so it is padded and masked into a copy. `B` structures (a cross-fold
+        # batch stacks theirs on the window axis) are padded one by one, each to its own K_padded // B.
         if bias.shape[0] < K_padded:
             shape = bias.shape
-            zero = ttnn.zeros((K_padded - shape[0], shape[1], shape[2], shape[3]),
+            K = shape[0] // B
+            zero = ttnn.zeros((K_padded // B - K, shape[1], shape[2], shape[3]),
                               dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=get_device())
-            bias = ttnn.concat([bias, zero], dim=0)
+            parts = [bias] if B == 1 else [bias[b * K:(b + 1) * K] for b in range(B)]
+            bias = ttnn.concat([x for p in parts for x in (p, zero)], dim=0)
             ttnn.deallocate(zero)
             bias = ttnn.add_(bias, mask)
         else:
@@ -21177,9 +21214,9 @@ class DiffusionModule(TorchWrapper):
             self._cache_set("keys_indexing", keys_gather)
 
             self._cache_set("bias_encoder", self._hoist_layer_bias(
-                stage_atom_bias(bias_encoder, mask, K_padded), self.module.encoder))
+                stage_atom_bias(bias_encoder, mask, K_padded, B), self.module.encoder))
             self._cache_set("bias_decoder", self._hoist_layer_bias(
-                stage_atom_bias(bias_decoder, mask, K_padded), self.module.decoder))
+                stage_atom_bias(bias_decoder, mask, K_padded, B), self.module.decoder))
 
             if self._cache_get("bias_token") is None:
                 self._cache_set("bias_token", self._stage_token_bias(bias_token, token_pad, seq_len))
