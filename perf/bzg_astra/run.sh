@@ -9,7 +9,14 @@ ssh33=$d/scripts/glx33.sh
 mode=${1:?stage, check, time, warm or fold}
 chip=${2:-}
 arm=${3:-b+xy}
-[[ $arm =~ ^(b|xy|b\+x|b\+y|b\+xy|fg(_split8?)?_b(\+xy)?)$ ]] || exit 2
+[[ $arm =~ ^(b|xy|b\+x|b\+y|b\+xy|fg(_split8?)?_b(\+xy)?|[a-z0-9_]+_b\+xy)$ ]] || exit 2
+# A full-box grant temporarily supersedes the individual HOLDER entries.
+bzg=$d/state/bzg
+if grep -q '^# bzg-scale32-full holds the WHOLE' "$bzg/HOLDER" &&
+   [[ ! $bzg/note-bzg-scale32-full-to-bzg-orchestrator.md -nt $bzg/note-bzg-orchestrator-to-all-bzg-rows.md ]]; then
+    echo "Full-width window still reserved" >&2
+    exit 3
+fi
 rev=$(git rev-parse HEAD)
 tree=$root/$rev
 if [[ $mode == stage ]]; then
