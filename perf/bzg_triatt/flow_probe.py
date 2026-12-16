@@ -89,6 +89,12 @@ with torch.no_grad():
     ref = upd
     del att, o_ref, qf, kf, vf
 ref_rms = ref.pow(2).mean().sqrt()
+with torch.no_grad():   # the same update under the inverse-scale convention (sdpa_tail takes scale**-1)
+    att2 = torch.einsum("bhqd,bhkd->bhqk", q_h.double(), k_h.double()) / SCALE + b_h.double()
+    o2 = torch.einsum("bhqk,bhkd->bhqd", att2.softmax(-1), v_h.double())
+    ref_inv = (o2 * torch.sigmoid(g_h.double())).permute(0, 2, 1, 3).reshape(N, N, H * DH) @ wo_h.double()
+    del att2, o2
+ref_inv_rms = ref_inv.pow(2).mean().sqrt()
 z0_h = torch.zeros_like(z_h)
 
 Q_CHUNK = next((q for q, kc in TS.fused_pairs(N, H, DH, GRID[0] * GRID[1], ttnn.bfloat16) if kc == N), N)
@@ -148,6 +154,7 @@ for name, fn in ARMS:
     emit({"ev": "check", "arm": name,
           "rel_rms_f64": float(d.pow(2).mean().sqrt() / ref_rms),
           "max_abs_f64": float(d.abs().max()),
+          "rel_rms_f64_invscale": float((got.double() - ref_inv).pow(2).mean().sqrt() / ref_inv_rms),
           "equal_base": bool(torch.equal(got, outs["base"])) if "base" in outs else None,
           "rel_rms_vs_base": (float((got.double() - outs["base"].double()).pow(2).mean().sqrt() / ref_rms)
                               if "base" in outs and name != "base" else None)})
@@ -158,6 +165,7 @@ for name, fn in ARMS:
 zs = {name: put(z_h) for name, _ in live + STAGES}
 times = {name: [] for name, _ in live + STAGES}
 order = live + STAGES
+sync_clk = []   # sysfs read right after each timed block, while the chip is still hot
 with clocksample.during(period=0.1) as cs:
     for r in range(A.reps + 1):
         for name, fn in (order if r % 2 == 0 else order[::-1]):
@@ -166,9 +174,16 @@ with clocksample.during(period=0.1) as cs:
             for _ in range(A.calls):
                 fn(zs[name])
             ttnn.synchronize_device(dev)
+            dt = 1e3 * (time.perf_counter() - t0) / A.calls
+            rd = clocksample._sysfs_reading() or []
+            if rd and rd[0][0] is not None:
+                sync_clk.append(int(rd[0][0]))
             if r:  # rep 0 compiles and warms
-                times[name].append(1e3 * (time.perf_counter() - t0) / A.calls)
+                times[name].append(dt)
     clk = cs.summary()
+sync_clk.sort()
+clk_sync = ({"min": sync_clk[0], "max": sync_clk[-1], "median": sync_clk[len(sync_clk) // 2],
+             "n": len(sync_clk)} if sync_clk else {})
 
 base_med = statistics.median(times["base"])
 res = {}
@@ -177,7 +192,7 @@ for name in times:
     res[name] = {"ms_med": round(m, 4), "ms_min": round(min(times[name]), 4),
                  "vs_base_ms": round(m - base_med, 4)}
 ln_med = statistics.median(times["ln_only"]) if times.get("ln_only") else None
-emit({"ev": "timing", "arms": res, "aiclk": clk, "calls": A.calls, "reps": A.reps,
+emit({"ev": "timing", "arms": res, "aiclk": clk, "aiclk_sync": clk_sync, "calls": A.calls, "reps": A.reps,
       "chain_base_ms": round(base_med + (ln_med or 0), 4),
       "save_tail_ms": round(base_med - statistics.median(times["tail"]), 4) if "tail" in times else None,
       "save_tail_hf4_ms": round(base_med - statistics.median(times["tail_hf4"]), 4) if "tail_hf4" in times else None,
