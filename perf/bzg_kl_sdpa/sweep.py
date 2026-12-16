@@ -127,6 +127,17 @@ CONFIGS = {
     "zt6_df_wall":      ({"ZT_NCRISC_TILES": 6, "ZIN_PREFETCH": True, "CORE_ABL": 4, "TAIL_ABL": 1}, False),
     "zt_sp3":           ({"ZT_NCRISC_TILES": 3}, True),
     "zt_sp3_zin":       ({"ZT_NCRISC_TILES": 3, "ZIN_PREFETCH": True}, True),
+    "zt_sp2":           ({"ZT_NCRISC_TILES": 2}, True),
+    "zt_sp1":           ({"ZT_NCRISC_TILES": 1}, True),
+    "zt1_df_wall":      ({"ZT_NCRISC_TILES": 1, "ZIN_PREFETCH": True, "CORE_ABL": 4, "TAIL_ABL": 1}, False),
+    "zt2_df_wall":      ({"ZT_NCRISC_TILES": 2, "ZIN_PREFETCH": True, "CORE_ABL": 4, "TAIL_ABL": 1}, False),
+    "st3_no_qk":        ({"TAIL_STREAMING": 3, "CORE_ABL": 3 | 8, "TAIL_ABL": DF_SKIP}, False),
+    "st3_no_max":       ({"TAIL_STREAMING": 3, "CORE_ABL": 3 | 16, "TAIL_ABL": DF_SKIP}, False),
+    "st3_no_subexp":    ({"TAIL_STREAMING": 3, "CORE_ABL": 3 | 32, "TAIL_ABL": DF_SKIP}, False),
+    "st3_no_pv":        ({"TAIL_STREAMING": 3, "CORE_ABL": 3 | 64, "TAIL_ABL": DF_SKIP}, False),
+    "st3_no_rsum":      ({"TAIL_STREAMING": 3, "CORE_ABL": 3 | 128, "TAIL_ABL": DF_SKIP}, False),
+    "st3_no_gate":      ({"TAIL_STREAMING": 3, "CORE_ABL": 3 | 256, "TAIL_ABL": DF_SKIP}, False),
+    "st3_no_wo":        ({"TAIL_STREAMING": 3, "CORE_ABL": 3, "TAIL_ABL": 1 | DF_SKIP}, False),
 }
 
 
