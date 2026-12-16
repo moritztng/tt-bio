@@ -17,6 +17,7 @@ ap.add_argument("--rounds", type=int, default=8)
 ap.add_argument("--reps", type=int, default=10)
 ap.add_argument("--only", default="")
 ap.add_argument("--no-abl", action="store_true")
+ap.add_argument("--cfg", default="", help="extra configs 'name:K=V+K=V@gx,gy;...' (knobs as in CFG, grid optional)")
 ap.add_argument("--out", default="")
 ap.add_argument("--timing-lock", default="", help="flock this file around the timed rounds only (builds run outside it)")
 A = ap.parse_args()
@@ -53,8 +54,14 @@ for gx in range(2, full.x + 1):
         CFG[f"grid{gx}x{g0[1]}"] = ({}, (gx, g0[1]))
 if (full.x, full.y) != g0:
     CFG[f"grid{full.x}x{full.y}"] = ({}, (full.x, full.y))
+for spec in [v for v in A.cfg.split(";") if v]:
+    nm, rest = spec.split(":")
+    kvs, _, gs = rest.partition("@")
+    CFG[nm] = ({k: int(v) for k, v in (e.split("=") for e in kvs.split("+") if e)},
+               tuple(int(v) for v in gs.split(",")) if gs else g0)
 if A.only:
-    CFG = {k: v for k, v in CFG.items() if k == "base" or k in A.only.split(",")}
+    keep = set(A.only.split(",")) | {"base"} | {v.split(":")[0] for v in A.cfg.split(";") if v}
+    CFG = {k: v for k, v in CFG.items() if k in keep}
 if not A.no_abl:   # 1 LN, 2 g_out mm, 4 [a|b] mm, 8 gate | 16 z reads, 32 gather, 64 writes
     CFG.update({f"abl{m}": ({"T1_ABL": m}, g0) for m in (112, 15, 127, 16, 32, 64, 1, 6)})
 
