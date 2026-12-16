@@ -380,11 +380,169 @@ def probe_bmm_pb_t2(dev, torch, ttnn, T, boltz2, args):
             ttnn.deallocate(t)
 
 
+def probe_isolate_t1(dev, torch, ttnn, T, boltz2, args):
+    """Isolate T1 DM sub-stages (ABL|15) and Compute sub-stages (ABL|112) cleanly."""
+    from tt_bio import trimul_tail as TT
+    from perf.bzg_astra import placement as PL
+    weights, z_t, mask_t = PL.fixture(torch)
+    base = ttnn.from_torch(z_t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev,
+                           memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    m = ttnn.from_torch(mask_t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev,
+                        memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    with T.lever_scope(set(boltz2.BH_LEVERS_NORMAL)):
+        cfg = T.trunk_compute_kernel_config(ttnn.init_device_compute_kernel_config(
+            dev.arch(), math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, packer_l1_acc=True))
+        mod = T.TriangleMultiplication(False, weights, cfg)
+        ckc = T._mm_generic.ckc_args(cfg)
+        wpT_t, wgT_t, _ = TT.t1_host_weights(
+            mod._g_in_t.detach(), mod._p_in_t.detach(), mod.weights["g_out.weight"].detach().t())
+        up = lambda t: ttnn.from_torch(t, layout=ttnn.TILE_LAYOUT, device=dev, dtype=ttnn.bfloat16)
+        wpT, wgT, wgo = up(wpT_t), up(wgT_t), mod.g_out_weight
+        grid = tuple(T.COMPUTE_GRID_MAIN)
+
+        def call_raw(abl, wfl=0, ln_blk=1, zpre=2):
+            TT.T1_ABL, TT.T1_WFL, TT.T1_LN_BLK, TT.T1_ZPRE = abl, wfl, ln_blk, zpre
+            TT.T1_PSIG_FIRST, TT.T1_L1_OUTPUT = True, "a"
+            oa = ttnn.allocate_tensor_on_device(ttnn.Shape([1, C, N, N]), ttnn.bfloat16, ttnn.TILE_LAYOUT, dev, ttnn.L1_MEMORY_CONFIG)
+            ob = ttnn.allocate_tensor_on_device(ttnn.Shape([1, C, N, N]), ttnn.bfloat16, ttnn.TILE_LAYOUT, dev, ttnn.DRAM_MEMORY_CONFIG)
+            og = ttnn.allocate_tensor_on_device(ttnn.Shape([1, N, N, C]), ttnn.bfloat16, ttnn.TILE_LAYOUT, dev, ttnn.DRAM_MEMORY_CONFIG)
+            outs = [oa, ob, og]
+            key = ("iso_t1", abl, wfl, ln_blk, zpre)
+            entry = TT._CACHE.get(key)
+            if entry is None:
+                entry = TT._CACHE[key] = TT._build_t1(
+                    base, mod.in_norm_weight, mod.in_norm_bias, wpT, wgT, wgo, outs, grid, ckc, m, 1e-5,
+                    4, 32, False, 0, 0, None, True, True, False, False, (0, 8, 0, 4), None, False)
+            reader, writer, _ = entry["kernels"]
+            reader.common_runtime_args = [
+                base.buffer_address(), wpT.buffer_address(), wgT.buffer_address(), wgo.buffer_address(),
+                mod.in_norm_weight.buffer_address(), mod.in_norm_bias.buffer_address(), m.buffer_address(),
+                oa.buffer_address(), ob.buffer_address()
+            ] + entry["mc"]
+            writer.common_runtime_args = [o.buffer_address() for o in outs]
+            pd = ttnn.ProgramDescriptor(kernels=entry["kernels"], semaphores=entry["sems"], cbs=entry["cbs"])
+            ttnn.generic_op([base, wpT, wgT, wgo, mod.in_norm_weight, mod.in_norm_bias, m] + outs, pd)
+            return oa, ob, og
+
+        arms = [
+            ("real_0",          0, 0, 1, 2),
+            # DM sub-stages (compute skipped: |15)
+            ("dm_all_15",      15, 0, 1, 2),
+            ("dm_all_wfl1",    15, 1, 1, 2),
+            ("dm_all_wfl_zp4", 15, 1, 1, 4),
+            ("dm_no_zrd_31",   31, 0, 1, 2),
+            ("dm_no_gath_47",  47, 0, 1, 2),
+            ("dm_no_wr_79",    79, 0, 1, 2),
+            ("dm_zrd_only",   111, 0, 1, 2),
+            ("dm_gath_only",   95, 0, 1, 2),
+            ("dm_wr_only",     63, 0, 1, 2),
+            ("dm_wr_wfl1",     63, 1, 1, 2),
+            # Compute sub-stages (DM skipped: |112)
+            ("cp_all_112",    112, 0, 1, 2),
+            ("cp_lnblk4",     112, 0, 4, 2),
+            ("cp_no_ln",      113, 0, 1, 2),
+            ("cp_no_gout",    114, 0, 1, 2),
+            ("cp_no_abmm",    116, 0, 1, 2),
+            ("cp_no_gate",    120, 0, 1, 2),
+            ("cp_no_sig",     624, 0, 1, 2),
+            ("cp_no_lngb",    240, 0, 1, 2),
+            ("cp_no_lnst",   1136, 0, 1, 2),
+            ("floor_127",     127, 0, 1, 2),
+        ]
+
+        def run_one(spec):
+            _, abl, wfl, lb, zp = spec
+            ttnn.synchronize_device(dev)
+            t0 = time.perf_counter_ns()
+            clock = 0
+            for i in range(args.calls):
+                oa, ob, og = call_raw(abl, wfl, lb, zp)
+                if i == args.calls // 2:
+                    clock = clk()
+                for t in (oa, ob, og):
+                    ttnn.deallocate(t)
+            ttnn.synchronize_device(dev)
+            return (time.perf_counter_ns() - t0) / (1e6 * args.calls), clock, os.getloadavg()[0]
+
+        res = run_interleaved(dev, ttnn, arms, run_one, reps=args.reps, calls=args.calls)
+        emit("t1_iso", **res)
+        TT.T1_ABL, TT.T1_WFL, TT.T1_LN_BLK, TT.T1_ZPRE, TT.T1_L1_OUTPUT = 0, 0, 1, 2, "auto"
+        for t in (wpT, wgT):
+            ttnn.deallocate(t)
+    for t in (base, m):
+        ttnn.deallocate(t)
+
+
+def probe_isolate_t2(dev, torch, ttnn, T, boltz2, args):
+    """Isolate T2 compute sub-stages (T2_ABL|96) and print active _t2_block."""
+    from tt_bio import trimul_tail as TT
+    grid = tuple(T.COMPUTE_GRID_MAIN)
+    rng = torch.Generator().manual_seed(43)
+    y_t = (torch.randn((1, N, N, C), generator=rng) * 0.2).bfloat16()
+    g_t = (torch.randn((1, N, N, C), generator=rng) * 0.5).bfloat16()
+    z_t = (torch.randn((1, N, N, C), generator=rng) * 0.2).bfloat16()
+    wp_t = (torch.randn((C, C), generator=rng) * 0.1).bfloat16()
+    lw_t = (torch.ones((1, C)) + 0.1 * torch.randn((1, C), generator=rng)).bfloat16()
+    lb_t = (torch.randn((1, C), generator=rng) * 0.1).bfloat16()
+    put = lambda t, dt=ttnn.bfloat16, mc=ttnn.DRAM_MEMORY_CONFIG: ttnn.from_torch(
+        t, layout=ttnn.TILE_LAYOUT, dtype=dt, device=dev, memory_config=mc)
+    y_l1 = put(y_t, ttnn.bfloat8_b, ttnn.L1_MEMORY_CONFIG)
+    g_dr, z_base, wp, lw, lb = put(g_t), put(z_t), put(wp_t), put(lw_t), put(lb_t)
+    emit("t2_block_cfg", block_4_4=TT._t2_block(4, 4))
+    with T.lever_scope(set(boltz2.BH_LEVERS_NORMAL)):
+        cfg = T.trunk_compute_kernel_config(ttnn.init_device_compute_kernel_config(
+            dev.arch(), math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, packer_l1_acc=True))
+        ckc = T._mm_generic.ckc_args(cfg)
+        arms = [
+            ("real_zw",        0, True,  0),
+            ("real_psig_zw",   0, True,  1),
+            ("dram_only_11",  11, True,  0),
+            ("cp_all_96",     96, False, 0),
+            ("cp_psig_96",    96, False, 1),
+            ("cp_no_ln_97",   97, False, 0),
+            ("cp_no_mm_98",   98, False, 0),
+            ("cp_no_epi_104",104, False, 0),
+            ("cp_no_sig_112",112, False, 0),
+            ("cp_epi_only",   99, False, 0),
+            ("cp_mm_only",   105, False, 0),
+            ("cp_ln_only",   106, False, 0),
+            ("floor_107",    107, False, 0),
+        ]
+
+        def run_one(spec):
+            _, abl, zw, psig = spec
+            TT.T2_ABL = abl
+            TT.T2_ZW = zw
+            TT.T2_ZW_KEYS = {(10, 10), (4, 4)} if zw else {(10, 10)}
+            TT.T2_PSIG = psig
+            TT.T2_PSIG_FIRST = bool(psig)
+            zs = [ttnn.clone(z_base) for _ in range(args.calls)]
+            ttnn.synchronize_device(dev)
+            t0 = time.perf_counter_ns()
+            clock = 0
+            for i, z in enumerate(zs):
+                r = TT.fused_tail_ln(y_l1, lw, lb, wp, g_dr, z, ckc, grid)
+                assert r is not None
+                if i == args.calls // 2:
+                    clock = clk()
+            ttnn.synchronize_device(dev)
+            ms = (time.perf_counter_ns() - t0) / (1e6 * args.calls)
+            for z in zs:
+                ttnn.deallocate(z)
+            return ms, clock, os.getloadavg()[0]
+
+        res = run_interleaved(dev, ttnn, arms, run_one, reps=args.reps, calls=args.calls)
+        emit("t2_iso", **res)
+        TT.T2_ABL, TT.T2_ZW, TT.T2_ZW_KEYS, TT.T2_PSIG, TT.T2_PSIG_FIRST = 0, False, {(10, 10), (4, 4)}, 0, False
+    for t in (y_l1, g_dr, z_base, wp, lw, lb):
+        ttnn.deallocate(t)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--reps", type=int, default=6)
     ap.add_argument("--calls", type=int, default=12)
-    ap.add_argument("--only", default="all", choices=["all", "module", "t1", "rest"])
+    ap.add_argument("--only", default="all", choices=["all", "module", "t1", "rest", "iso_t1", "iso_t2"])
     args = ap.parse_args()
 
     import torch
@@ -399,6 +557,10 @@ def main():
         probe_t1(dev, torch, ttnn, T, boltz2, args)
     if args.only in ("all", "rest"):
         probe_bmm_pb_t2(dev, torch, ttnn, T, boltz2, args)
+    if args.only == "iso_t1":
+        probe_isolate_t1(dev, torch, ttnn, T, boltz2, args)
+    if args.only == "iso_t2":
+        probe_isolate_t2(dev, torch, ttnn, T, boltz2, args)
     emit("done", mhz=clk(), load=round(os.getloadavg()[0], 2))
 
 
