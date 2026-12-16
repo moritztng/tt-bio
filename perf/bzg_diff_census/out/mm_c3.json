@@ -1,0 +1,211 @@
+{
+ "visible": "3",
+ "M": 4096,
+ "grid": [
+  12,
+  10
+ ],
+ "shapes": {
+  "token_qkv": {
+   "K": 768,
+   "N": 3072,
+   "bias": true,
+   "act": null,
+   "gflop": 19.33,
+   "mb_min": 36.2,
+   "served": {
+    "ms": 0.277,
+    "max_abs_vs_served": 0.0
+   },
+   "hifi2": {
+    "ms": 0.2149,
+    "max_abs_vs_served": 0.01562
+   },
+   "lofi": {
+    "ms": 0.1869,
+    "max_abs_vs_served": 0.07812
+   },
+   "w_bfp8": {
+    "ms": 0.2744,
+    "max_abs_vs_served": 0.02344
+   },
+   "in0_l1": {
+    "ms": 0.2715,
+    "max_abs_vs_served": 0.0
+   },
+   "out_l1": {
+    "ms": 0.2137,
+    "max_abs_vs_served": 0.0
+   },
+   "cfg_8x8_bw2": {
+    "error": "RuntimeError: TT_THROW @ /project/tt_metal/impl/program/program.cpp:1052: tt::exception\ninfo:\nStatically allocated circular buffers in program 17 clash with L1 buffers on core range [(x=0,y=0) - (x=7,y=7)]. L1 buffer allocated at 1519616 an"
+   },
+   "cfg_8x8_bw4": {
+    "error": "RuntimeError: TT_THROW @ /project/tt_metal/impl/program/program.cpp:1043: tt::exception\ninfo:\nStatically allocated circular buffers on core range [(x=0,y=0) - (x=7,y=7)] grow to 1774080 B which is beyond max L1 size of 1572864 B\nbacktrace:\n"
+   },
+   "cfg_8x8_bw8": {
+    "error": "RuntimeError: TT_THROW @ /project/tt_metal/impl/program/program.cpp:1043: tt::exception\ninfo:\nStatically allocated circular buffers on core range [(x=0,y=0) - (x=7,y=7)] grow to 2232832 B which is beyond max L1 size of 1572864 B\nbacktrace:\n"
+   },
+   "cfg_11x10_bw2": {
+    "ms": 0.2913,
+    "max_abs_vs_served": 0.00781
+   },
+   "cfg_11x10_bw4": {
+    "ms": 0.2908,
+    "max_abs_vs_served": 0.0
+   },
+   "cfg_11x10_bw8": {
+    "error": "RuntimeError: TT_THROW @ /project/tt_metal/impl/program/program.cpp:1052: tt::exception\ninfo:\nStatically allocated circular buffers in program 27 clash with L1 buffers on core range [(x=0,y=0) - (x=10,y=9)]. L1 buffer allocated at 1519616 a"
+   }
+  },
+  "token_trans": {
+   "K": 768,
+   "N": 1536,
+   "bias": false,
+   "act": null,
+   "gflop": 9.66,
+   "mb_min": 21.2,
+   "served": {
+    "ms": 0.1528,
+    "max_abs_vs_served": 0.0
+   },
+   "hifi2": {
+    "ms": 0.1309,
+    "max_abs_vs_served": 0.01562
+   },
+   "lofi": {
+    "ms": 0.1289,
+    "max_abs_vs_served": 0.07812
+   },
+   "w_bfp8": {
+    "ms": 0.153,
+    "max_abs_vs_served": 0.02344
+   },
+   "in0_l1": {
+    "ms": 0.1494,
+    "max_abs_vs_served": 0.0
+   },
+   "out_l1": {
+    "ms": 0.1179,
+    "max_abs_vs_served": 0.0
+   },
+   "cfg_8x8_bw2": {
+    "ms": 0.2073,
+    "max_abs_vs_served": 0.01562
+   },
+   "cfg_8x8_bw4": {
+    "ms": 0.1965,
+    "max_abs_vs_served": 0.0
+   },
+   "cfg_8x8_bw8": {
+    "ms": 0.1799,
+    "max_abs_vs_served": 0.01562
+   },
+   "cfg_11x10_bw2": {
+    "ms": 0.1755,
+    "max_abs_vs_served": 0.01562
+   },
+   "cfg_11x10_bw4": {
+    "ms": 0.1768,
+    "max_abs_vs_served": 0.0
+   },
+   "cfg_11x10_bw8": {
+    "ms": 0.1544,
+    "max_abs_vs_served": 0.01562
+   }
+  },
+  "cond_sig": {
+   "K": 768,
+   "N": 36864,
+   "bias": true,
+   "act": "sigmoid",
+   "gflop": 231.93,
+   "mb_min": 364.9,
+   "served": {
+    "ms": 4.4791,
+    "max_abs_vs_served": 0.0
+   },
+   "hifi2": {
+    "ms": 3.9824,
+    "max_abs_vs_served": 0.00391
+   },
+   "lofi": {
+    "ms": 3.9796,
+    "max_abs_vs_served": 0.01562
+   },
+   "w_bfp8": {
+    "ms": 4.4333,
+    "max_abs_vs_served": 0.00781
+   },
+   "in0_l1": {
+    "ms": 4.509,
+    "max_abs_vs_served": 0.0
+   },
+   "cfg_8x8_bw2": {
+    "error": "RuntimeError: TT_THROW @ /project/tt_metal/impl/program/program.cpp:1043: tt::exception\ninfo:\nStatically allocated circular buffers on core range [(x=0,y=0) - (x=7,y=7)] grow to 15872512 B which is beyond max L1 size of 1572864 B\nbacktrace:"
+   },
+   "cfg_8x8_bw4": {
+    "error": "RuntimeError: TT_THROW @ /project/tt_metal/impl/program/program.cpp:1043: tt::exception\ninfo:\nStatically allocated circular buffers on core range [(x=0,y=0) - (x=7,y=7)] grow to 17183232 B which is beyond max L1 size of 1572864 B\nbacktrace:"
+   },
+   "cfg_8x8_bw8": {
+    "error": "RuntimeError: TT_THROW @ /project/tt_metal/impl/program/program.cpp:1043: tt::exception\ninfo:\nStatically allocated circular buffers on core range [(x=0,y=0) - (x=7,y=7)] grow to 19804672 B which is beyond max L1 size of 1572864 B\nbacktrace:"
+   },
+   "cfg_11x10_bw2": {
+    "error": "RuntimeError: TT_THROW @ /project/tt_metal/impl/program/program.cpp:1043: tt::exception\ninfo:\nStatically allocated circular buffers on core range [(x=0,y=0) - (x=10,y=9)] grow to 9679360 B which is beyond max L1 size of 1572864 B\nbacktrace:"
+   },
+   "cfg_11x10_bw4": {
+    "error": "RuntimeError: TT_THROW @ /project/tt_metal/impl/program/program.cpp:1043: tt::exception\ninfo:\nStatically allocated circular buffers on core range [(x=0,y=0) - (x=10,y=9)] grow to 10646016 B which is beyond max L1 size of 1572864 B\nbacktrace"
+   },
+   "cfg_11x10_bw8": {
+    "error": "RuntimeError: TT_THROW @ /project/tt_metal/impl/program/program.cpp:1043: tt::exception\ninfo:\nStatically allocated circular buffers on core range [(x=0,y=0) - (x=10,y=9)] grow to 12579328 B which is beyond max L1 size of 1572864 B\nbacktrace"
+   }
+  },
+  "cond_plain": {
+   "K": 768,
+   "N": 36864,
+   "bias": false,
+   "act": null,
+   "gflop": 231.93,
+   "mb_min": 364.9,
+   "served": {
+    "ms": 3.743,
+    "max_abs_vs_served": 0.0
+   },
+   "hifi2": {
+    "ms": 3.1851,
+    "max_abs_vs_served": 0.01562
+   },
+   "lofi": {
+    "ms": 3.1093,
+    "max_abs_vs_served": 0.07812
+   },
+   "w_bfp8": {
+    "ms": 3.6883,
+    "max_abs_vs_served": 0.02344
+   },
+   "in0_l1": {
+    "ms": 3.6953,
+    "max_abs_vs_served": 0.0
+   },
+   "cfg_8x8_bw2": {
+    "error": "RuntimeError: TT_THROW @ /project/tt_metal/impl/program/program.cpp:1043: tt::exception\ninfo:\nStatically allocated circular buffers on core range [(x=0,y=0) - (x=7,y=7)] grow to 15577600 B which is beyond max L1 size of 1572864 B\nbacktrace:"
+   },
+   "cfg_8x8_bw4": {
+    "error": "RuntimeError: TT_THROW @ /project/tt_metal/impl/program/program.cpp:1043: tt::exception\ninfo:\nStatically allocated circular buffers on core range [(x=0,y=0) - (x=7,y=7)] grow to 16888320 B which is beyond max L1 size of 1572864 B\nbacktrace:"
+   },
+   "cfg_8x8_bw8": {
+    "error": "RuntimeError: TT_THROW @ /project/tt_metal/impl/program/program.cpp:1043: tt::exception\ninfo:\nStatically allocated circular buffers on core range [(x=0,y=0) - (x=7,y=7)] grow to 19509760 B which is beyond max L1 size of 1572864 B\nbacktrace:"
+   },
+   "cfg_11x10_bw2": {
+    "error": "RuntimeError: TT_THROW @ /project/tt_metal/impl/program/program.cpp:1043: tt::exception\ninfo:\nStatically allocated circular buffers on core range [(x=0,y=0) - (x=10,y=9)] grow to 9464320 B which is beyond max L1 size of 1572864 B\nbacktrace:"
+   },
+   "cfg_11x10_bw4": {
+    "error": "RuntimeError: TT_THROW @ /project/tt_metal/impl/program/program.cpp:1043: tt::exception\ninfo:\nStatically allocated circular buffers on core range [(x=0,y=0) - (x=10,y=9)] grow to 10430976 B which is beyond max L1 size of 1572864 B\nbacktrace"
+   },
+   "cfg_11x10_bw8": {
+    "error": "RuntimeError: TT_THROW @ /project/tt_metal/impl/program/program.cpp:1043: tt::exception\ninfo:\nStatically allocated circular buffers on core range [(x=0,y=0) - (x=10,y=9)] grow to 12364288 B which is beyond max L1 size of 1572864 B\nbacktrace"
+   }
+  }
+ },
+ "clock_line": "CLOCK: dev0 min 1306 / median 1350 / max 1350 MHz over 40 samples, polled DURING the work"
+}

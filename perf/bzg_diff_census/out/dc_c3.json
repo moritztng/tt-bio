@@ -1,0 +1,4730 @@
+{
+ "machine": "DC16-2-BG-0103-u13-33",
+ "visible": "3",
+ "B": 8,
+ "git": "e06c0dc39",
+ "levers": null,
+ "omp": "2",
+ "bh_levers_normal": [
+  "adaln_at",
+  "adaln_mod",
+  "atom_kvw",
+  "atom_l1",
+  "atom_mod",
+  "atomp_dev",
+  "dit_fc123g",
+  "dit_gres",
+  "dit_qkvf",
+  "dit_qkvf_h4",
+  "dit_sdpa32",
+  "dit_shard",
+  "dit_shoist",
+  "opm_jd",
+  "pair_x8t",
+  "silu_f32",
+  "transition_b8",
+  "transition_ws",
+  "triatt_k1",
+  "triatt_ln",
+  "triatt_ln_b8",
+  "triatt_ln_b8g",
+  "triatt_sdpa_tail",
+  "triatt_tail",
+  "triatt_tail_t_pipe",
+  "trimul_ibw",
+  "trimul_t1",
+  "trimul_t2",
+  "trimul_tail",
+  "trimul_x8",
+  "trunk_hifi3",
+  "ws_l1dest",
+  "ws_resid"
+ ],
+ "tokens": 512,
+ "atoms": 4128,
+ "started": "2026-12-16T18:14:16Z",
+ "cold_s": 106.246,
+ "warm_s": 58.913,
+ "plddt": [
+  0.32716,
+  0.294179,
+  0.340855,
+  0.387977,
+  0.399659,
+  0.325569,
+  0.321239,
+  0.312393
+ ],
+ "plain": {
+  "walls_s": [
+   59.246,
+   59.915
+  ],
+  "s_per_fold": 7.4476,
+  "aiclk": {
+   "0": {
+    "min": 1262,
+    "max": 1350,
+    "median": 1337,
+    "n": 104
+   }
+  },
+  "clock_line": "CLOCK: dev0 min 1262 / median 1337 / max 1350 MHz over 104 samples, polled DURING the work",
+  "loadavg": [
+   21.91357421875,
+   28.92236328125
+  ]
+ },
+ "steps": {
+  "B8": {
+   "wall_s": 59.628,
+   "sample_s": 17.3597,
+   "n_steps": 200,
+   "step_ms_median": 78.178,
+   "step_ms_min": 77.905,
+   "step_ms_sum": 16295.6,
+   "host_between_steps_s": 1.0641,
+   "aiclk": {
+    "0": {
+     "min": 1275,
+     "max": 1350,
+     "median": 1350,
+     "n": 52
+    }
+   },
+   "clock_line": "CLOCK: dev0 min 1275 / median 1350 / max 1350 MHz over 52 samples, polled DURING the work",
+   "loadavg": 27.2255859375
+  },
+  "B1": {
+   "wall_s": 8.454,
+   "sample_s": 3.2369,
+   "n_steps": 200,
+   "step_ms_median": 12.81,
+   "step_ms_min": 12.708,
+   "step_ms_sum": 2834.3,
+   "host_between_steps_s": 0.4026,
+   "aiclk": {
+    "0": {
+     "min": 1318,
+     "max": 1350,
+     "median": 1350,
+     "n": 9
+    }
+   },
+   "clock_line": "CLOCK: dev0 min 1318 / median 1350 / max 1350 MHz over 9 samples, polled DURING the work",
+   "loadavg": 24.42236328125
+  }
+ },
+ "count": {
+  "B8": {
+   "calls_in_step": 782,
+   "by_region": {
+    "step_other": 18,
+    "atom_dit_layer": 210,
+    "sampler_conditioning": 20,
+    "sampler_s_to_a": 2,
+    "dit_cond_block": 4,
+    "token_dit_layer": 528
+   },
+   "by_region_op": {
+    "step_other": {
+     "linear": 4,
+     "reshape": 4,
+     "add": 3,
+     "permute": 3,
+     "matmul": 2,
+     "layer_norm": 2
+    },
+    "atom_dit_layer": {
+     "reshape": 48,
+     "linear": 48,
+     "addcmul": 18,
+     "unsqueeze_to_4D": 18,
+     "multiply_": 18,
+     "layer_norm": 12,
+     "to_memory_config": 6,
+     "concat": 6,
+     "experimental.nlp_create_qkv_heads": 6,
+     "allocate_tensor_on_device": 6,
+     "generic_op": 6,
+     "experimental.nlp_concat_heads": 6,
+     "multiply": 6,
+     "add": 6
+    },
+    "sampler_conditioning": {
+     "linear": 8,
+     "layer_norm": 3,
+     "add": 3,
+     "unsqueeze": 2,
+     "multiply_": 2,
+     "multiply": 1,
+     "cos": 1
+    },
+    "sampler_s_to_a": {
+     "layer_norm": 1,
+     "linear": 1
+    },
+    "dit_cond_block": {
+     "linear": 3,
+     "layer_norm": 1
+    },
+    "token_dit_layer": {
+     "allocate_tensor_on_device": 120,
+     "generic_op": 120,
+     "linear": 120,
+     "layer_norm": 48,
+     "multiply_": 48,
+     "unsqueeze": 24,
+     "reshape": 24,
+     "multiply": 24
+    }
+   },
+   "shapes": {
+    "step_other|tenstorrent.__call__:20519|linear": [
+     [
+      [
+       8,
+       4480,
+       3
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ],
+     [
+      [
+       3,
+       128
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "atom_dit_layer|tenstorrent._atom_kvw:15627|linear": [
+     [
+      [
+       8,
+       4608,
+       128
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ],
+     [
+      [
+       128,
+       384
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ],
+     [
+      [
+       384
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "atom_dit_layer|tenstorrent._gate_proj:15756|linear": [
+     [
+      [
+       8,
+       140,
+       32,
+       128
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ],
+     [
+      [
+       128,
+       128
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "atom_dit_layer|tenstorrent._gate_out:15802|linear": [
+     [
+      [
+       8,
+       140,
+       32,
+       128
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ],
+     [
+      [
+       128,
+       128
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "atom_dit_layer|tenstorrent.__call__:18392|linear": [
+     [
+      [
+       8,
+       140,
+       32,
+       128
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ],
+     [
+      [
+       128,
+       256
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "atom_dit_layer|tenstorrent.__call__:18399|linear": [
+     [
+      [
+       8,
+       140,
+       32,
+       128
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ],
+     [
+      [
+       128,
+       256
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "atom_dit_layer|tenstorrent.__call__:18408|linear": [
+     [
+      [
+       8,
+       140,
+       32,
+       128
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ],
+     [
+      [
+       128,
+       256
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "atom_dit_layer|tenstorrent.__call__:18426|linear": [
+     [
+      [
+       8,
+       140,
+       32,
+       128
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ],
+     [
+      [
+       128,
+       128
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ],
+     [
+      [
+       128
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "atom_dit_layer|tenstorrent.__call__:18433|linear": [
+     [
+      [
+       8,
+       140,
+       32,
+       256
+      ],
+      "BFLOAT16",
+      "L1"
+     ],
+     [
+      [
+       256,
+       128
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "step_other|tenstorrent.__call__:20536|linear": [
+     [
+      [
+       8,
+       4480,
+       128
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ],
+     [
+      [
+       128,
+       768
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "step_other|tenstorrent.__call__:20543|matmul": [
+     [
+      [
+       8,
+       4480,
+       768
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ],
+     [
+      [
+       8,
+       4480,
+       512
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "sampler_conditioning|tenstorrent._conditioning:20417|linear": [
+     [
+      [
+       8,
+       1
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ],
+     [
+      [
+       1,
+       256
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ],
+     [
+      [
+       256
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "sampler_conditioning|tenstorrent._conditioning:20433|linear": [
+     [
+      [
+       8,
+       256
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ],
+     [
+      [
+       256,
+       768
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "sampler_conditioning|tenstorrent._transition_linear:16014|linear": [
+     [
+      [
+       8,
+       512,
+       768
+      ],
+      "BFLOAT16",
+      "L1"
+     ],
+     [
+      [
+       768,
+       1536
+      ],
+      "BFLOAT8_B",
+      "DRAM"
+     ]
+    ],
+    "sampler_s_to_a|tenstorrent._s_to_a:20458|linear": [
+     [
+      [
+       8,
+       512,
+       768
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ],
+     [
+      [
+       768,
+       768
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "dit_cond_block|tenstorrent.__call__:18801|linear": [
+     [
+      [
+       8,
+       512,
+       768
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ],
+     [
+      [
+       768,
+       36864
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ],
+     [
+      [
+       36864
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "dit_cond_block|tenstorrent.__call__:18802|linear": [
+     [
+      [
+       8,
+       512,
+       768
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ],
+     [
+      [
+       768,
+       36864
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "dit_cond_block|tenstorrent.__call__:18809|linear": [
+     [
+      [
+       8,
+       512,
+       768
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ],
+     [
+      [
+       768,
+       36864
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ],
+     [
+      [
+       36864
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "token_dit_layer|tenstorrent.__call__:15343|linear": [
+     [
+      [
+       8,
+       512,
+       768
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ],
+     [
+      [
+       768,
+       3072
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ],
+     [
+      [
+       3072
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "token_dit_layer|tenstorrent._gate_proj:15756|linear": [
+     [
+      [
+       8,
+       512,
+       768
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ],
+     [
+      [
+       768,
+       1024
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "token_dit_layer|tenstorrent.__call__:18392|linear": [
+     [
+      [
+       8,
+       512,
+       768
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ],
+     [
+      [
+       768,
+       1536
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "token_dit_layer|tenstorrent.__call__:18399|linear": [
+     [
+      [
+       8,
+       512,
+       768
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ],
+     [
+      [
+       768,
+       1536
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "token_dit_layer|tenstorrent.__call__:18408|linear": [
+     [
+      [
+       8,
+       512,
+       768
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ],
+     [
+      [
+       768,
+       1536
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "step_other|tenstorrent.__call__:20596|linear": [
+     [
+      [
+       8,
+       512,
+       768
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ],
+     [
+      [
+       768,
+       128
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "step_other|tenstorrent.__call__:20605|matmul": [
+     [
+      [
+       8,
+       128,
+       512
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ],
+     [
+      [
+       8,
+       4480,
+       512
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "step_other|tenstorrent.__call__:20630|linear": [
+     [
+      [
+       8,
+       4480,
+       128
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ],
+     [
+      [
+       128,
+       3
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ]
+   }
+  },
+  "B1": {
+   "calls_in_step": 686,
+   "by_region": {
+    "step_other": 18,
+    "atom_dit_layer": 210,
+    "sampler_conditioning": 20,
+    "sampler_s_to_a": 2,
+    "dit_cond_block": 4,
+    "token_dit_layer": 432
+   },
+   "by_region_op": {
+    "step_other": {
+     "linear": 4,
+     "reshape": 4,
+     "add": 3,
+     "permute": 3,
+     "matmul": 2,
+     "layer_norm": 2
+    },
+    "atom_dit_layer": {
+     "reshape": 48,
+     "linear": 48,
+     "addcmul": 18,
+     "unsqueeze_to_4D": 18,
+     "multiply_": 18,
+     "layer_norm": 12,
+     "to_memory_config": 6,
+     "concat": 6,
+     "experimental.nlp_create_qkv_heads": 6,
+     "allocate_tensor_on_device": 6,
+     "generic_op": 6,
+     "experimental.nlp_concat_heads": 6,
+     "multiply": 6,
+     "add": 6
+    },
+    "sampler_conditioning": {
+     "linear": 8,
+     "layer_norm": 3,
+     "add": 3,
+     "unsqueeze": 2,
+     "multiply_": 2,
+     "multiply": 1,
+     "cos": 1
+    },
+    "sampler_s_to_a": {
+     "layer_norm": 1,
+     "linear": 1
+    },
+    "dit_cond_block": {
+     "linear": 3,
+     "layer_norm": 1
+    },
+    "token_dit_layer": {
+     "allocate_tensor_on_device": 144,
+     "generic_op": 144,
+     "linear": 48,
+     "unsqueeze": 24,
+     "reshape": 24,
+     "multiply": 24,
+     "cb_descriptor_from_sharded_tensor": 24
+    }
+   },
+   "shapes": {
+    "step_other|tenstorrent.__call__:20519|linear": [
+     [
+      [
+       1,
+       4480,
+       3
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ],
+     [
+      [
+       3,
+       128
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "atom_dit_layer|tenstorrent._atom_kvw:15627|linear": [
+     [
+      [
+       1,
+       4608,
+       128
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ],
+     [
+      [
+       128,
+       384
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ],
+     [
+      [
+       384
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "atom_dit_layer|tenstorrent._gate_proj:15756|linear": [
+     [
+      [
+       1,
+       140,
+       32,
+       128
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ],
+     [
+      [
+       128,
+       128
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "atom_dit_layer|tenstorrent._gate_out:15802|linear": [
+     [
+      [
+       1,
+       140,
+       32,
+       128
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ],
+     [
+      [
+       128,
+       128
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "atom_dit_layer|tenstorrent.__call__:18392|linear": [
+     [
+      [
+       1,
+       140,
+       32,
+       128
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ],
+     [
+      [
+       128,
+       256
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "atom_dit_layer|tenstorrent.__call__:18399|linear": [
+     [
+      [
+       1,
+       140,
+       32,
+       128
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ],
+     [
+      [
+       128,
+       256
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "atom_dit_layer|tenstorrent.__call__:18408|linear": [
+     [
+      [
+       1,
+       140,
+       32,
+       128
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ],
+     [
+      [
+       128,
+       256
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "atom_dit_layer|tenstorrent.__call__:18426|linear": [
+     [
+      [
+       1,
+       140,
+       32,
+       128
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ],
+     [
+      [
+       128,
+       128
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ],
+     [
+      [
+       128
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "atom_dit_layer|tenstorrent.__call__:18433|linear": [
+     [
+      [
+       1,
+       140,
+       32,
+       256
+      ],
+      "BFLOAT16",
+      "L1"
+     ],
+     [
+      [
+       256,
+       128
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "step_other|tenstorrent.__call__:20536|linear": [
+     [
+      [
+       1,
+       4480,
+       128
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ],
+     [
+      [
+       128,
+       768
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "step_other|tenstorrent.__call__:20543|matmul": [
+     [
+      [
+       1,
+       4480,
+       768
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ],
+     [
+      [
+       1,
+       4480,
+       512
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "sampler_conditioning|tenstorrent._conditioning:20417|linear": [
+     [
+      [
+       1,
+       1
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ],
+     [
+      [
+       1,
+       256
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ],
+     [
+      [
+       256
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "sampler_conditioning|tenstorrent._conditioning:20433|linear": [
+     [
+      [
+       1,
+       256
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ],
+     [
+      [
+       256,
+       768
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "sampler_conditioning|tenstorrent._transition_linear:16014|linear": [
+     [
+      [
+       1,
+       512,
+       768
+      ],
+      "BFLOAT16",
+      "L1"
+     ],
+     [
+      [
+       768,
+       1536
+      ],
+      "BFLOAT8_B",
+      "DRAM"
+     ]
+    ],
+    "sampler_s_to_a|tenstorrent._s_to_a:20458|linear": [
+     [
+      [
+       1,
+       512,
+       768
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ],
+     [
+      [
+       768,
+       768
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "dit_cond_block|tenstorrent.__call__:18801|linear": [
+     [
+      [
+       1,
+       512,
+       768
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ],
+     [
+      [
+       768,
+       36864
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ],
+     [
+      [
+       36864
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "dit_cond_block|tenstorrent.__call__:18802|linear": [
+     [
+      [
+       1,
+       512,
+       768
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ],
+     [
+      [
+       768,
+       36864
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "dit_cond_block|tenstorrent.__call__:18809|linear": [
+     [
+      [
+       1,
+       512,
+       768
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ],
+     [
+      [
+       768,
+       36864
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ],
+     [
+      [
+       36864
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "token_dit_layer|tenstorrent.__call__:15343|linear": [
+     [
+      [
+       1,
+       512,
+       768
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ],
+     [
+      [
+       768,
+       3072
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ],
+     [
+      [
+       3072
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "token_dit_layer|tenstorrent._gate_proj:15756|linear": [
+     [
+      [
+       1,
+       512,
+       768
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ],
+     [
+      [
+       768,
+       1024
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "step_other|tenstorrent.__call__:20596|linear": [
+     [
+      [
+       1,
+       512,
+       768
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ],
+     [
+      [
+       768,
+       128
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "step_other|tenstorrent.__call__:20605|matmul": [
+     [
+      [
+       1,
+       128,
+       512
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ],
+     [
+      [
+       1,
+       4480,
+       512
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "step_other|tenstorrent.__call__:20630|linear": [
+     [
+      [
+       1,
+       4480,
+       128
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ],
+     [
+      [
+       128,
+       3
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ]
+   }
+  }
+ },
+ "ops": {
+  "op_floor_ms": 0.0361,
+  "steps": [
+   3,
+   4,
+   5,
+   6
+  ],
+  "wall_s": 58.793,
+  "synced_ms_per_step": 104.55,
+  "by_region_ms_per_step": {
+   "atom_dit_layer": 19.969,
+   "dit_cond_block": 15.209,
+   "sampler_conditioning": 1.78,
+   "sampler_s_to_a": 0.244,
+   "step_other": 3.135,
+   "token_dit_layer": 64.216
+  },
+  "aiclk": {
+   "0": {
+    "min": 1275,
+    "max": 1350,
+    "median": 1343,
+    "n": 53
+   }
+  },
+  "clock_line": "CLOCK: dev0 min 1275 / median 1343 / max 1350 MHz over 53 samples, polled DURING the work",
+  "loadavg": 13.31982421875,
+  "rows": [
+   {
+    "region": "token_dit_layer",
+    "site": "sdpa_generic.sdpa:1442",
+    "op": "generic_op",
+    "s": 0.0475,
+    "n": 96,
+    "bytes": 109051904,
+    "flops": 0,
+    "ins": [
+     [
+      [
+       8,
+       1,
+       512,
+       3072
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ],
+     [
+      [
+       8,
+       16,
+       512,
+       512
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ],
+     [
+      [
+       8,
+       1,
+       512,
+       1024
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "outs": [
+     [
+      [
+       8,
+       1,
+       512,
+       1024
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "ms_per_step": 11.8748,
+    "ms_per_call": 0.4948,
+    "calls_per_step": 24.0
+   },
+   {
+    "region": "token_dit_layer",
+    "site": "mm_gres.matmul_gate_add:142",
+    "op": "generic_op",
+    "s": 0.03618,
+    "n": 192,
+    "bytes": 330825728,
+    "flops": 0,
+    "ins": [
+     [
+      [
+       8,
+       512,
+       1024
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ],
+     [
+      [
+       1024,
+       768
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ],
+     [
+      [
+       8,
+       512,
+       768
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ],
+     [
+      [
+       8,
+       512,
+       36864
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ],
+     [
+      [
+       8,
+       512,
+       768
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "outs": [
+     [
+      [
+       8,
+       512,
+       768
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "ms_per_step": 9.044,
+    "ms_per_call": 0.1884,
+    "calls_per_step": 48.0
+   },
+   {
+    "region": "token_dit_layer",
+    "site": "tenstorrent.__call__:15343",
+    "op": "linear",
+    "s": 0.02751,
+    "n": 96,
+    "bytes": 36182016,
+    "flops": 19327352832,
+    "ins": [
+     [
+      [
+       8,
+       512,
+       768
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ],
+     [
+      [
+       768,
+       3072
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ],
+     [
+      [
+       3072
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "outs": [
+     [
+      [
+       8,
+       512,
+       3072
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "ms_per_step": 6.8774,
+    "ms_per_call": 0.2866,
+    "calls_per_step": 24.0
+   },
+   {
+    "region": "dit_cond_block",
+    "site": "tenstorrent.__call__:18809",
+    "op": "linear",
+    "s": 0.02348,
+    "n": 4,
+    "bytes": 364978176,
+    "flops": 231928233984,
+    "ins": [
+     [
+      [
+       8,
+       512,
+       768
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ],
+     [
+      [
+       768,
+       36864
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ],
+     [
+      [
+       36864
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "outs": [
+     [
+      [
+       8,
+       512,
+       36864
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "ms_per_step": 5.8705,
+    "ms_per_call": 5.8705,
+    "calls_per_step": 1.0
+   },
+   {
+    "region": "dit_cond_block",
+    "site": "tenstorrent.__call__:18801",
+    "op": "linear",
+    "s": 0.02335,
+    "n": 4,
+    "bytes": 364978176,
+    "flops": 231928233984,
+    "ins": [
+     [
+      [
+       8,
+       512,
+       768
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ],
+     [
+      [
+       768,
+       36864
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ],
+     [
+      [
+       36864
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "outs": [
+     [
+      [
+       8,
+       512,
+       36864
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "ms_per_step": 5.8364,
+    "ms_per_call": 5.8364,
+    "calls_per_step": 1.0
+   },
+   {
+    "region": "token_dit_layer",
+    "site": "addcmul_at.addcmul_at:178",
+    "op": "generic_op",
+    "s": 0.02112,
+    "n": 192,
+    "bytes": 622854144,
+    "flops": 0,
+    "ins": [
+     [
+      [
+       8,
+       512,
+       36864
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ],
+     [
+      [
+       8,
+       512,
+       768
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ],
+     [
+      [
+       8,
+       512,
+       36864
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ],
+     [
+      [
+       8,
+       512,
+       768
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "outs": [
+     [
+      [
+       8,
+       512,
+       768
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "ms_per_step": 5.2792,
+    "ms_per_call": 0.11,
+    "calls_per_step": 48.0
+   },
+   {
+    "region": "token_dit_layer",
+    "site": "tenstorrent.__call__:18392",
+    "op": "linear",
+    "s": 0.01616,
+    "n": 96,
+    "bytes": 21233664,
+    "flops": 9663676416,
+    "ins": [
+     [
+      [
+       8,
+       512,
+       768
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ],
+     [
+      [
+       768,
+       1536
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "outs": [
+     [
+      [
+       8,
+       512,
+       1536
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "ms_per_step": 4.039,
+    "ms_per_call": 0.1683,
+    "calls_per_step": 24.0
+   },
+   {
+    "region": "token_dit_layer",
+    "site": "tenstorrent.__call__:18276",
+    "op": "layer_norm",
+    "s": 0.01564,
+    "n": 192,
+    "bytes": 12582912,
+    "flops": 0,
+    "ins": [
+     [
+      [
+       8,
+       512,
+       768
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "outs": [
+     [
+      [
+       8,
+       512,
+       768
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "ms_per_step": 3.9108,
+    "ms_per_call": 0.0815,
+    "calls_per_step": 48.0
+   },
+   {
+    "region": "token_dit_layer",
+    "site": "tenstorrent.__call__:18408",
+    "op": "linear",
+    "s": 0.01534,
+    "n": 96,
+    "bytes": 21233664,
+    "flops": 9663676416,
+    "ins": [
+     [
+      [
+       8,
+       512,
+       768
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ],
+     [
+      [
+       768,
+       1536
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "outs": [
+     [
+      [
+       8,
+       512,
+       1536
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "ms_per_step": 3.8357,
+    "ms_per_call": 0.1598,
+    "calls_per_step": 24.0
+   },
+   {
+    "region": "token_dit_layer",
+    "site": "tenstorrent.__call__:18399",
+    "op": "linear",
+    "s": 0.01492,
+    "n": 96,
+    "bytes": 21233664,
+    "flops": 9663676416,
+    "ins": [
+     [
+      [
+       8,
+       512,
+       768
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ],
+     [
+      [
+       768,
+       1536
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "outs": [
+     [
+      [
+       8,
+       512,
+       1536
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "ms_per_step": 3.7302,
+    "ms_per_call": 0.1554,
+    "calls_per_step": 24.0
+   },
+   {
+    "region": "token_dit_layer",
+    "site": "tenstorrent.__call__:18406",
+    "op": "multiply_",
+    "s": 0.01398,
+    "n": 96,
+    "bytes": 37748736,
+    "flops": 0,
+    "ins": [
+     [
+      [
+       8,
+       512,
+       1536
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ],
+     [
+      [
+       8,
+       512,
+       1536
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "outs": [
+     [
+      [
+       8,
+       512,
+       1536
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "ms_per_step": 3.496,
+    "ms_per_call": 0.1457,
+    "calls_per_step": 24.0
+   },
+   {
+    "region": "dit_cond_block",
+    "site": "tenstorrent.__call__:18802",
+    "op": "linear",
+    "s": 0.01366,
+    "n": 4,
+    "bytes": 364904448,
+    "flops": 231928233984,
+    "ins": [
+     [
+      [
+       8,
+       512,
+       768
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ],
+     [
+      [
+       768,
+       36864
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "outs": [
+     [
+      [
+       8,
+       512,
+       36864
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "ms_per_step": 3.4144,
+    "ms_per_call": 3.4144,
+    "calls_per_step": 1.0
+   },
+   {
+    "region": "token_dit_layer",
+    "site": "tenstorrent._gate_proj:15756",
+    "op": "linear",
+    "s": 0.01327,
+    "n": 96,
+    "bytes": 16252928,
+    "flops": 6442450944,
+    "ins": [
+     [
+      [
+       8,
+       512,
+       768
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ],
+     [
+      [
+       768,
+       1024
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "outs": [
+     [
+      [
+       8,
+       512,
+       1024
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "ms_per_step": 3.3184,
+    "ms_per_call": 0.1383,
+    "calls_per_step": 24.0
+   },
+   {
+    "region": "token_dit_layer",
+    "site": "tenstorrent.__call__:18416",
+    "op": "multiply_",
+    "s": 0.01246,
+    "n": 96,
+    "bytes": 37748736,
+    "flops": 0,
+    "ins": [
+     [
+      [
+       8,
+       512,
+       1536
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ],
+     [
+      [
+       8,
+       512,
+       1536
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "outs": [
+     [
+      [
+       8,
+       512,
+       1536
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "ms_per_step": 3.1162,
+    "ms_per_call": 0.1298,
+    "calls_per_step": 24.0
+   },
+   {
+    "region": "atom_dit_layer",
+    "site": "sdpa_generic.sdpa:1442",
+    "op": "generic_op",
+    "s": 0.0113,
+    "n": 24,
+    "bytes": 92536832,
+    "flops": 0,
+    "ins": [
+     [
+      [
+       1,
+       32,
+       4608,
+       32
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ],
+     [
+      [
+       1,
+       32,
+       4608,
+       32
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ],
+     [
+      [
+       1,
+       32,
+       4608,
+       32
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ],
+     [
+      [
+       1,
+       4480,
+       32,
+       160
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ],
+     [
+      [
+       1,
+       4480,
+       32,
+       32
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "outs": [
+     [
+      [
+       1,
+       4480,
+       32,
+       32
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "ms_per_step": 2.8238,
+    "ms_per_call": 0.4706,
+    "calls_per_step": 6.0
+   },
+   {
+    "region": "token_dit_layer",
+    "site": "tenstorrent._gate_out:15796",
+    "op": "multiply",
+    "s": 0.01121,
+    "n": 96,
+    "bytes": 25165824,
+    "flops": 0,
+    "ins": [
+     [
+      [
+       8,
+       512,
+       1024
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ],
+     [
+      [
+       8,
+       512,
+       1024
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "outs": [
+     [
+      [
+       8,
+       512,
+       1024
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "ms_per_step": 2.8029,
+    "ms_per_call": 0.1168,
+    "calls_per_step": 24.0
+   },
+   {
+    "region": "atom_dit_layer",
+    "site": "tenstorrent._atom_kvw:15627",
+    "op": "linear",
+    "s": 0.00709,
+    "n": 24,
+    "bytes": 37847808,
+    "flops": 3623878656,
+    "ins": [
+     [
+      [
+       8,
+       4608,
+       128
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ],
+     [
+      [
+       128,
+       384
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ],
+     [
+      [
+       384
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "outs": [
+     [
+      [
+       8,
+       4608,
+       384
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "ms_per_step": 1.7728,
+    "ms_per_call": 0.2955,
+    "calls_per_step": 6.0
+   },
+   {
+    "region": "atom_dit_layer",
+    "site": "tenstorrent._atom_mod:18229",
+    "op": "addcmul",
+    "s": 0.00575,
+    "n": 48,
+    "bytes": 27525120,
+    "flops": 0,
+    "ins": [
+     [
+      [
+       8,
+       140,
+       32,
+       128
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ],
+     [
+      [
+       8,
+       140,
+       32,
+       128
+      ],
+      "BFLOAT16",
+      "L1"
+     ],
+     [
+      [
+       8,
+       140,
+       32,
+       128
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "outs": [
+     [
+      [
+       8,
+       140,
+       32,
+       128
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "ms_per_step": 1.4365,
+    "ms_per_call": 0.1197,
+    "calls_per_step": 12.0
+   },
+   {
+    "region": "atom_dit_layer",
+    "site": "tenstorrent._atom_kvw:15630",
+    "op": "experimental.nlp_create_qkv_heads",
+    "s": 0.0051,
+    "n": 24,
+    "bytes": 56623104,
+    "flops": 0,
+    "ins": [
+     [
+      [
+       8,
+       1,
+       4608,
+       384
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "outs": [
+     [
+      [
+       8,
+       4,
+       4608,
+       32
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ],
+     [
+      [
+       8,
+       4,
+       4608,
+       32
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ],
+     [
+      [
+       8,
+       4,
+       4608,
+       32
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "ms_per_step": 1.2738,
+    "ms_per_call": 0.2123,
+    "calls_per_step": 6.0
+   },
+   {
+    "region": "atom_dit_layer",
+    "site": "tenstorrent.__call__:18406",
+    "op": "multiply_",
+    "s": 0.00439,
+    "n": 24,
+    "bytes": 0,
+    "flops": 0,
+    "ins": [
+     [
+      [
+       8,
+       140,
+       32,
+       256
+      ],
+      "BFLOAT16",
+      "L1"
+     ],
+     [
+      [
+       8,
+       140,
+       32,
+       256
+      ],
+      "BFLOAT16",
+      "L1"
+     ]
+    ],
+    "outs": [
+     [
+      [
+       8,
+       140,
+       32,
+       256
+      ],
+      "BFLOAT16",
+      "L1"
+     ]
+    ],
+    "ms_per_step": 1.0986,
+    "ms_per_call": 0.1831,
+    "calls_per_step": 6.0
+   },
+   {
+    "region": "step_other",
+    "site": "tenstorrent.__call__:20543",
+    "op": "matmul",
+    "s": 0.00405,
+    "n": 4,
+    "bytes": 98041856,
+    "flops": 28185722880,
+    "ins": [
+     [
+      [
+       8,
+       4480,
+       768
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ],
+     [
+      [
+       8,
+       4480,
+       512
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "outs": [
+     [
+      [
+       8,
+       768,
+       512
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "ms_per_step": 1.0137,
+    "ms_per_call": 1.0137,
+    "calls_per_step": 1.0
+   },
+   {
+    "region": "atom_dit_layer",
+    "site": "tenstorrent._atom_mod:18227",
+    "op": "layer_norm",
+    "s": 0.00388,
+    "n": 48,
+    "bytes": 9175040,
+    "flops": 0,
+    "ins": [
+     [
+      [
+       8,
+       140,
+       32,
+       128
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "outs": [
+     [
+      [
+       8,
+       140,
+       32,
+       128
+      ],
+      "BFLOAT16",
+      "L1"
+     ]
+    ],
+    "ms_per_step": 0.9712,
+    "ms_per_call": 0.0809,
+    "calls_per_step": 12.0
+   },
+   {
+    "region": "token_dit_layer",
+    "site": "mm_gres.matmul_gate_add:96",
+    "op": "allocate_tensor_on_device",
+    "s": 0.00353,
+    "n": 192,
+    "bytes": 6291456,
+    "flops": 0,
+    "ins": [],
+    "outs": [
+     [
+      [
+       8,
+       512,
+       768
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "ms_per_step": 0.8823,
+    "ms_per_call": 0.0184,
+    "calls_per_step": 48.0
+   },
+   {
+    "region": "atom_dit_layer",
+    "site": "tenstorrent.gate:18578",
+    "op": "addcmul",
+    "s": 0.00347,
+    "n": 24,
+    "bytes": 36700160,
+    "flops": 0,
+    "ins": [
+     [
+      [
+       8,
+       140,
+       32,
+       128
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ],
+     [
+      [
+       8,
+       140,
+       32,
+       128
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ],
+     [
+      [
+       8,
+       140,
+       32,
+       128
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "outs": [
+     [
+      [
+       8,
+       140,
+       32,
+       128
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "ms_per_step": 0.8679,
+    "ms_per_call": 0.1446,
+    "calls_per_step": 6.0
+   },
+   {
+    "region": "atom_dit_layer",
+    "site": "tenstorrent.__call__:18426",
+    "op": "linear",
+    "s": 0.00346,
+    "n": 24,
+    "bytes": 18383104,
+    "flops": 1174405120,
+    "ins": [
+     [
+      [
+       8,
+       140,
+       32,
+       128
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ],
+     [
+      [
+       128,
+       128
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ],
+     [
+      [
+       128
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "outs": [
+     [
+      [
+       8,
+       140,
+       32,
+       128
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "ms_per_step": 0.8649,
+    "ms_per_call": 0.1442,
+    "calls_per_step": 6.0
+   },
+   {
+    "region": "atom_dit_layer",
+    "site": "tenstorrent._gate_proj:15756",
+    "op": "linear",
+    "s": 0.00338,
+    "n": 24,
+    "bytes": 18382848,
+    "flops": 1174405120,
+    "ins": [
+     [
+      [
+       8,
+       140,
+       32,
+       128
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ],
+     [
+      [
+       128,
+       128
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "outs": [
+     [
+      [
+       8,
+       140,
+       32,
+       128
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "ms_per_step": 0.8462,
+    "ms_per_call": 0.141,
+    "calls_per_step": 6.0
+   },
+   {
+    "region": "token_dit_layer",
+    "site": "addcmul_at.addcmul_at:156",
+    "op": "allocate_tensor_on_device",
+    "s": 0.00334,
+    "n": 192,
+    "bytes": 6291456,
+    "flops": 0,
+    "ins": [],
+    "outs": [
+     [
+      [
+       8,
+       512,
+       768
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "ms_per_step": 0.8352,
+    "ms_per_call": 0.0174,
+    "calls_per_step": 48.0
+   },
+   {
+    "region": "atom_dit_layer",
+    "site": "tenstorrent._gate_out:15802",
+    "op": "linear",
+    "s": 0.00329,
+    "n": 24,
+    "bytes": 18382848,
+    "flops": 1174405120,
+    "ins": [
+     [
+      [
+       8,
+       140,
+       32,
+       128
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ],
+     [
+      [
+       128,
+       128
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "outs": [
+     [
+      [
+       8,
+       140,
+       32,
+       128
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "ms_per_step": 0.8218,
+    "ms_per_call": 0.137,
+    "calls_per_step": 6.0
+   },
+   {
+    "region": "atom_dit_layer",
+    "site": "tenstorrent._gate_out:15796",
+    "op": "multiply",
+    "s": 0.00319,
+    "n": 24,
+    "bytes": 27525120,
+    "flops": 0,
+    "ins": [
+     [
+      [
+       8,
+       140,
+       32,
+       128
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ],
+     [
+      [
+       8,
+       140,
+       32,
+       128
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "outs": [
+     [
+      [
+       8,
+       140,
+       32,
+       128
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "ms_per_step": 0.7971,
+    "ms_per_call": 0.1328,
+    "calls_per_step": 6.0
+   },
+   {
+    "region": "sampler_conditioning",
+    "site": "tenstorrent._transition_linear:16014",
+    "op": "linear",
+    "s": 0.00308,
+    "n": 24,
+    "bytes": 1253376.0,
+    "flops": 9663676416,
+    "ins": [
+     [
+      [
+       8,
+       512,
+       768
+      ],
+      "BFLOAT16",
+      "L1"
+     ],
+     [
+      [
+       768,
+       1536
+      ],
+      "BFLOAT8_B",
+      "DRAM"
+     ]
+    ],
+    "outs": [
+     [
+      [
+       8,
+       512,
+       1536
+      ],
+      "BFLOAT8_B",
+      "L1"
+     ]
+    ],
+    "ms_per_step": 0.771,
+    "ms_per_call": 0.1285,
+    "calls_per_step": 6.0
+   },
+   {
+    "region": "atom_dit_layer",
+    "site": "tenstorrent.__call__:18392",
+    "op": "linear",
+    "s": 0.00284,
+    "n": 24,
+    "bytes": 9240576,
+    "flops": 2348810240,
+    "ins": [
+     [
+      [
+       8,
+       140,
+       32,
+       128
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ],
+     [
+      [
+       128,
+       256
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "outs": [
+     [
+      [
+       8,
+       140,
+       32,
+       256
+      ],
+      "BFLOAT16",
+      "L1"
+     ]
+    ],
+    "ms_per_step": 0.7099,
+    "ms_per_call": 0.1183,
+    "calls_per_step": 6.0
+   },
+   {
+    "region": "atom_dit_layer",
+    "site": "tenstorrent._gated_residual:18464",
+    "op": "multiply_",
+    "s": 0.00275,
+    "n": 24,
+    "bytes": 18350080,
+    "flops": 0,
+    "ins": [
+     [
+      [
+       8,
+       140,
+       32,
+       128
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ],
+     [
+      [
+       8,
+       140,
+       32,
+       128
+      ],
+      "BFLOAT16",
+      "L1"
+     ]
+    ],
+    "outs": [
+     [
+      [
+       8,
+       140,
+       32,
+       128
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "ms_per_step": 0.6872,
+    "ms_per_call": 0.1145,
+    "calls_per_step": 6.0
+   },
+   {
+    "region": "atom_dit_layer",
+    "site": "tenstorrent.__call__:18408",
+    "op": "linear",
+    "s": 0.0027,
+    "n": 24,
+    "bytes": 9240576,
+    "flops": 2348810240,
+    "ins": [
+     [
+      [
+       8,
+       140,
+       32,
+       128
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ],
+     [
+      [
+       128,
+       256
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "outs": [
+     [
+      [
+       8,
+       140,
+       32,
+       256
+      ],
+      "BFLOAT16",
+      "L1"
+     ]
+    ],
+    "ms_per_step": 0.6757,
+    "ms_per_call": 0.1126,
+    "calls_per_step": 6.0
+   },
+   {
+    "region": "atom_dit_layer",
+    "site": "tenstorrent.__call__:18399",
+    "op": "linear",
+    "s": 0.00267,
+    "n": 24,
+    "bytes": 9240576,
+    "flops": 2348810240,
+    "ins": [
+     [
+      [
+       8,
+       140,
+       32,
+       128
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ],
+     [
+      [
+       128,
+       256
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "outs": [
+     [
+      [
+       8,
+       140,
+       32,
+       256
+      ],
+      "BFLOAT16",
+      "L1"
+     ]
+    ],
+    "ms_per_step": 0.6674,
+    "ms_per_call": 0.1112,
+    "calls_per_step": 6.0
+   },
+   {
+    "region": "atom_dit_layer",
+    "site": "tenstorrent.__call__:18599",
+    "op": "add",
+    "s": 0.00266,
+    "n": 24,
+    "bytes": 27525120,
+    "flops": 0,
+    "ins": [
+     [
+      [
+       8,
+       140,
+       32,
+       128
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ],
+     [
+      [
+       8,
+       140,
+       32,
+       128
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "outs": [
+     [
+      [
+       8,
+       140,
+       32,
+       128
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "ms_per_step": 0.6651,
+    "ms_per_call": 0.1108,
+    "calls_per_step": 6.0
+   },
+   {
+    "region": "atom_dit_layer",
+    "site": "tenstorrent._atom_kvw:15626",
+    "op": "concat",
+    "s": 0.0025,
+    "n": 24,
+    "bytes": 18874368,
+    "flops": 0,
+    "ins": [
+     [
+      [
+       8,
+       64,
+       128
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ],
+     [
+      [
+       8,
+       4480,
+       128
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ],
+     [
+      [
+       8,
+       64,
+       128
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "outs": [
+     [
+      [
+       8,
+       4608,
+       128
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "ms_per_step": 0.6256,
+    "ms_per_call": 0.1043,
+    "calls_per_step": 6.0
+   },
+   {
+    "region": "atom_dit_layer",
+    "site": "tenstorrent.__call__:18416",
+    "op": "multiply_",
+    "s": 0.0023,
+    "n": 24,
+    "bytes": 0,
+    "flops": 0,
+    "ins": [
+     [
+      [
+       8,
+       140,
+       32,
+       256
+      ],
+      "BFLOAT16",
+      "L1"
+     ],
+     [
+      [
+       8,
+       140,
+       32,
+       256
+      ],
+      "BFLOAT16",
+      "L1"
+     ]
+    ],
+    "outs": [
+     [
+      [
+       8,
+       140,
+       32,
+       256
+      ],
+      "BFLOAT16",
+      "L1"
+     ]
+    ],
+    "ms_per_step": 0.5744,
+    "ms_per_call": 0.0957,
+    "calls_per_step": 6.0
+   },
+   {
+    "region": "step_other",
+    "site": "tenstorrent.__call__:20536",
+    "op": "linear",
+    "s": 0.00223,
+    "n": 4,
+    "bytes": 64421888,
+    "flops": 7046430720,
+    "ins": [
+     [
+      [
+       8,
+       4480,
+       128
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ],
+     [
+      [
+       128,
+       768
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "outs": [
+     [
+      [
+       8,
+       4480,
+       768
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "ms_per_step": 0.557,
+    "ms_per_call": 0.557,
+    "calls_per_step": 1.0
+   },
+   {
+    "region": "atom_dit_layer",
+    "site": "tenstorrent._atom_kvw:15643",
+    "op": "experimental.nlp_concat_heads",
+    "s": 0.00205,
+    "n": 24,
+    "bytes": 18350080,
+    "flops": 0,
+    "ins": [
+     [
+      [
+       8,
+       4,
+       4480,
+       32
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "outs": [
+     [
+      [
+       8,
+       1,
+       4480,
+       128
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "ms_per_step": 0.5118,
+    "ms_per_call": 0.0853,
+    "calls_per_step": 6.0
+   },
+   {
+    "region": "atom_dit_layer",
+    "site": "tenstorrent.__call__:18433",
+    "op": "linear",
+    "s": 0.00202,
+    "n": 24,
+    "bytes": 65536,
+    "flops": 2348810240,
+    "ins": [
+     [
+      [
+       8,
+       140,
+       32,
+       256
+      ],
+      "BFLOAT16",
+      "L1"
+     ],
+     [
+      [
+       256,
+       128
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "outs": [
+     [
+      [
+       8,
+       140,
+       32,
+       128
+      ],
+      "BFLOAT16",
+      "L1"
+     ]
+    ],
+    "ms_per_step": 0.5049,
+    "ms_per_call": 0.0841,
+    "calls_per_step": 6.0
+   },
+   {
+    "region": "token_dit_layer",
+    "site": "tenstorrent._sdpa32_fused:3830",
+    "op": "allocate_tensor_on_device",
+    "s": 0.0017,
+    "n": 96,
+    "bytes": 8388608,
+    "flops": 0,
+    "ins": [],
+    "outs": [
+     [
+      [
+       8,
+       1,
+       512,
+       1024
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "ms_per_step": 0.4261,
+    "ms_per_call": 0.0178,
+    "calls_per_step": 24.0
+   },
+   {
+    "region": "token_dit_layer",
+    "site": "tenstorrent._qkvf:15747",
+    "op": "reshape",
+    "s": 0.00152,
+    "n": 96,
+    "bytes": 16777216,
+    "flops": 0,
+    "ins": [
+     [
+      [
+       8,
+       1,
+       512,
+       1024
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "outs": [
+     [
+      [
+       8,
+       512,
+       1024
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "ms_per_step": 0.3797,
+    "ms_per_call": 0.0158,
+    "calls_per_step": 24.0
+   },
+   {
+    "region": "token_dit_layer",
+    "site": "tenstorrent._qkvf:15738",
+    "op": "unsqueeze",
+    "s": 0.00147,
+    "n": 96,
+    "bytes": 50331648,
+    "flops": 0,
+    "ins": [
+     [
+      [
+       8,
+       512,
+       3072
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "outs": [
+     [
+      [
+       8,
+       1,
+       512,
+       3072
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "ms_per_step": 0.3685,
+    "ms_per_call": 0.0154,
+    "calls_per_step": 24.0
+   },
+   {
+    "region": "step_other",
+    "site": "tenstorrent.__call__:20605",
+    "op": "matmul",
+    "s": 0.00097,
+    "n": 4,
+    "bytes": 46923776,
+    "flops": 536870912,
+    "ins": [
+     [
+      [
+       8,
+       128,
+       512
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ],
+     [
+      [
+       8,
+       4480,
+       512
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "outs": [
+     [
+      [
+       8,
+       128,
+       4480
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "ms_per_step": 0.2437,
+    "ms_per_call": 0.2437,
+    "calls_per_step": 1.0
+   },
+   {
+    "region": "atom_dit_layer",
+    "site": "tenstorrent.<genexpr>:15633",
+    "op": "reshape",
+    "s": 0.00094,
+    "n": 72,
+    "bytes": 18874368,
+    "flops": 0,
+    "ins": [
+     [
+      [
+       8,
+       4,
+       4608,
+       32
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "outs": [
+     [
+      [
+       1,
+       32,
+       4608,
+       32
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "ms_per_step": 0.2353,
+    "ms_per_call": 0.0131,
+    "calls_per_step": 18.0
+   },
+   {
+    "region": "sampler_conditioning",
+    "site": "tenstorrent.swiglu_l1:16621",
+    "op": "layer_norm",
+    "s": 0.00089,
+    "n": 8,
+    "bytes": 6294528,
+    "flops": 0,
+    "ins": [
+     [
+      [
+       8,
+       512,
+       768
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ],
+     [
+      [
+       768
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ],
+     [
+      [
+       768
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "outs": [
+     [
+      [
+       8,
+       512,
+       768
+      ],
+      "BFLOAT16",
+      "L1"
+     ]
+    ],
+    "ms_per_step": 0.2221,
+    "ms_per_call": 0.111,
+    "calls_per_step": 2.0
+   },
+   {
+    "region": "step_other",
+    "site": "tenstorrent.__call__:20519",
+    "op": "linear",
+    "s": 0.00066,
+    "n": 4,
+    "bytes": 9390848,
+    "flops": 27525120,
+    "ins": [
+     [
+      [
+       8,
+       4480,
+       3
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ],
+     [
+      [
+       3,
+       128
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "outs": [
+     [
+      [
+       8,
+       4480,
+       128
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "ms_per_step": 0.1638,
+    "ms_per_call": 0.1638,
+    "calls_per_step": 1.0
+   },
+   {
+    "region": "sampler_conditioning",
+    "site": "tenstorrent.swiglu_l1:16644",
+    "op": "multiply_",
+    "s": 0.00059,
+    "n": 8,
+    "bytes": 0,
+    "flops": 0,
+    "ins": [
+     [
+      [
+       8,
+       512,
+       1536
+      ],
+      "BFLOAT8_B",
+      "L1"
+     ],
+     [
+      [
+       8,
+       512,
+       1536
+      ],
+      "BFLOAT8_B",
+      "L1"
+     ]
+    ],
+    "outs": [
+     [
+      [
+       8,
+       512,
+       1536
+      ],
+      "BFLOAT8_B",
+      "L1"
+     ]
+    ],
+    "ms_per_step": 0.1481,
+    "ms_per_call": 0.0741,
+    "calls_per_step": 2.0
+   },
+   {
+    "region": "step_other",
+    "site": "tenstorrent.__call__:20612",
+    "op": "add",
+    "s": 0.00057,
+    "n": 4,
+    "bytes": 27525120,
+    "flops": 0,
+    "ins": [
+     [
+      [
+       8,
+       4480,
+       128
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ],
+     [
+      [
+       8,
+       4480,
+       128
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "outs": [
+     [
+      [
+       8,
+       4480,
+       128
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "ms_per_step": 0.1428,
+    "ms_per_call": 0.1428,
+    "calls_per_step": 1.0
+   },
+   {
+    "region": "step_other",
+    "site": "tenstorrent.__call__:20525",
+    "op": "add",
+    "s": 0.00055,
+    "n": 4,
+    "bytes": 27525120,
+    "flops": 0,
+    "ins": [
+     [
+      [
+       8,
+       4480,
+       128
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ],
+     [
+      [
+       8,
+       4480,
+       128
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "outs": [
+     [
+      [
+       8,
+       4480,
+       128
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "ms_per_step": 0.1382,
+    "ms_per_call": 0.1382,
+    "calls_per_step": 1.0
+   },
+   {
+    "region": "step_other",
+    "site": "tenstorrent.__call__:20589",
+    "op": "layer_norm",
+    "s": 0.00051,
+    "n": 4,
+    "bytes": 12585984,
+    "flops": 0,
+    "ins": [
+     [
+      [
+       8,
+       512,
+       768
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ],
+     [
+      [
+       768
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ],
+     [
+      [
+       768
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "outs": [
+     [
+      [
+       8,
+       512,
+       768
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "ms_per_step": 0.1287,
+    "ms_per_call": 0.1287,
+    "calls_per_step": 1.0
+   },
+   {
+    "region": "sampler_s_to_a",
+    "site": "tenstorrent._s_to_a:20451",
+    "op": "layer_norm",
+    "s": 0.0005,
+    "n": 4,
+    "bytes": 12585984,
+    "flops": 0,
+    "ins": [
+     [
+      [
+       8,
+       512,
+       768
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ],
+     [
+      [
+       768
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ],
+     [
+      [
+       768
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "outs": [
+     [
+      [
+       8,
+       512,
+       768
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "ms_per_step": 0.1242,
+    "ms_per_call": 0.1242,
+    "calls_per_step": 1.0
+   },
+   {
+    "region": "step_other",
+    "site": "tenstorrent.__call__:20623",
+    "op": "layer_norm",
+    "s": 0.00048,
+    "n": 4,
+    "bytes": 18350592,
+    "flops": 0,
+    "ins": [
+     [
+      [
+       8,
+       4480,
+       128
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ],
+     [
+      [
+       128
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ],
+     [
+      [
+       128
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "outs": [
+     [
+      [
+       8,
+       4480,
+       128
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "ms_per_step": 0.1202,
+    "ms_per_call": 0.1202,
+    "calls_per_step": 1.0
+   },
+   {
+    "region": "sampler_s_to_a",
+    "site": "tenstorrent._s_to_a:20458",
+    "op": "linear",
+    "s": 0.00048,
+    "n": 4,
+    "bytes": 13762560,
+    "flops": 4831838208,
+    "ins": [
+     [
+      [
+       8,
+       512,
+       768
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ],
+     [
+      [
+       768,
+       768
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "outs": [
+     [
+      [
+       8,
+       512,
+       768
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "ms_per_step": 0.1195,
+    "ms_per_call": 0.1195,
+    "calls_per_step": 1.0
+   },
+   {
+    "region": "step_other",
+    "site": "tenstorrent.__call__:20596",
+    "op": "linear",
+    "s": 0.00048,
+    "n": 4,
+    "bytes": 7536640,
+    "flops": 805306368,
+    "ins": [
+     [
+      [
+       8,
+       512,
+       768
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ],
+     [
+      [
+       768,
+       128
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "outs": [
+     [
+      [
+       8,
+       512,
+       128
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "ms_per_step": 0.1189,
+    "ms_per_call": 0.1189,
+    "calls_per_step": 1.0
+   },
+   {
+    "region": "sampler_conditioning",
+    "site": "tenstorrent._conditioning:20440",
+    "op": "add",
+    "s": 0.00045,
+    "n": 4,
+    "bytes": 12595200,
+    "flops": 0,
+    "ins": [
+     [
+      [
+       8,
+       512,
+       768
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ],
+     [
+      [
+       8,
+       1,
+       768
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "outs": [
+     [
+      [
+       8,
+       512,
+       768
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "ms_per_step": 0.1127,
+    "ms_per_call": 0.1127,
+    "calls_per_step": 1.0
+   },
+   {
+    "region": "step_other",
+    "site": "tenstorrent.__call__:20630",
+    "op": "linear",
+    "s": 0.00042,
+    "n": 4,
+    "bytes": 9390848,
+    "flops": 27525120,
+    "ins": [
+     [
+      [
+       8,
+       4480,
+       128
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ],
+     [
+      [
+       128,
+       3
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "outs": [
+     [
+      [
+       8,
+       4480,
+       3
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "ms_per_step": 0.1049,
+    "ms_per_call": 0.1049,
+    "calls_per_step": 1.0
+   },
+   {
+    "region": "atom_dit_layer",
+    "site": "tenstorrent._atom_kvw:15626",
+    "op": "reshape",
+    "s": 0.0004,
+    "n": 24,
+    "bytes": 18350080,
+    "flops": 0,
+    "ins": [
+     [
+      [
+       8,
+       140,
+       32,
+       128
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "outs": [
+     [
+      [
+       8,
+       4480,
+       128
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "ms_per_step": 0.0996,
+    "ms_per_call": 0.0166,
+    "calls_per_step": 6.0
+   },
+   {
+    "region": "step_other",
+    "site": "tenstorrent.__call__:20611",
+    "op": "permute",
+    "s": 0.00039,
+    "n": 4,
+    "bytes": 18350080,
+    "flops": 0,
+    "ins": [
+     [
+      [
+       8,
+       128,
+       4480
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "outs": [
+     [
+      [
+       8,
+       4480,
+       128
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "ms_per_step": 0.0974,
+    "ms_per_call": 0.0974,
+    "calls_per_step": 1.0
+   },
+   {
+    "region": "atom_dit_layer",
+    "site": "tenstorrent._atom_kvw:15637",
+    "op": "allocate_tensor_on_device",
+    "s": 0.00038,
+    "n": 24,
+    "bytes": 9175040,
+    "flops": 0,
+    "ins": [],
+    "outs": [
+     [
+      [
+       1,
+       4480,
+       32,
+       32
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "ms_per_step": 0.0954,
+    "ms_per_call": 0.0159,
+    "calls_per_step": 6.0
+   },
+   {
+    "region": "sampler_conditioning",
+    "site": "tenstorrent._conditioning:20443",
+    "op": "add",
+    "s": 0.00036,
+    "n": 4,
+    "bytes": 18874368,
+    "flops": 0,
+    "ins": [
+     [
+      [
+       8,
+       512,
+       768
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ],
+     [
+      [
+       8,
+       512,
+       768
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "outs": [
+     [
+      [
+       8,
+       512,
+       768
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "ms_per_step": 0.0909,
+    "ms_per_call": 0.0909,
+    "calls_per_step": 1.0
+   },
+   {
+    "region": "step_other",
+    "site": "tenstorrent.__call__:20556",
+    "op": "add",
+    "s": 0.00036,
+    "n": 4,
+    "bytes": 18874368,
+    "flops": 0,
+    "ins": [
+     [
+      [
+       8,
+       512,
+       768
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ],
+     [
+      [
+       8,
+       512,
+       768
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "outs": [
+     [
+      [
+       8,
+       512,
+       768
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "ms_per_step": 0.0903,
+    "ms_per_call": 0.0903,
+    "calls_per_step": 1.0
+   },
+   {
+    "region": "atom_dit_layer",
+    "site": "tenstorrent._atom_kvw:15643",
+    "op": "reshape",
+    "s": 0.00036,
+    "n": 24,
+    "bytes": 18350080,
+    "flops": 0,
+    "ins": [
+     [
+      [
+       1,
+       4480,
+       32,
+       32
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "outs": [
+     [
+      [
+       8,
+       4,
+       4480,
+       32
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "ms_per_step": 0.0902,
+    "ms_per_call": 0.015,
+    "calls_per_step": 6.0
+   },
+   {
+    "region": "sampler_conditioning",
+    "site": "tenstorrent._conditioning:20446",
+    "op": "add",
+    "s": 0.00036,
+    "n": 4,
+    "bytes": 18874368,
+    "flops": 0,
+    "ins": [
+     [
+      [
+       8,
+       512,
+       768
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ],
+     [
+      [
+       8,
+       512,
+       768
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "outs": [
+     [
+      [
+       8,
+       512,
+       768
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "ms_per_step": 0.0897,
+    "ms_per_call": 0.0897,
+    "calls_per_step": 1.0
+   },
+   {
+    "region": "atom_dit_layer",
+    "site": "tenstorrent._atom_kvw:15630",
+    "op": "reshape",
+    "s": 0.00035,
+    "n": 24,
+    "bytes": 56623104,
+    "flops": 0,
+    "ins": [
+     [
+      [
+       8,
+       4608,
+       384
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "outs": [
+     [
+      [
+       8,
+       1,
+       4608,
+       384
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "ms_per_step": 0.0882,
+    "ms_per_call": 0.0147,
+    "calls_per_step": 6.0
+   },
+   {
+    "region": "dit_cond_block",
+    "site": "tenstorrent.__call__:18796",
+    "op": "layer_norm",
+    "s": 0.00035,
+    "n": 4,
+    "bytes": 12582912,
+    "flops": 0,
+    "ins": [
+     [
+      [
+       8,
+       512,
+       768
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "outs": [
+     [
+      [
+       8,
+       512,
+       768
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "ms_per_step": 0.088,
+    "ms_per_call": 0.088,
+    "calls_per_step": 1.0
+   },
+   {
+    "region": "atom_dit_layer",
+    "site": "tenstorrent._atom_kvw:15646",
+    "op": "reshape",
+    "s": 0.00034,
+    "n": 24,
+    "bytes": 18350080,
+    "flops": 0,
+    "ins": [
+     [
+      [
+       8,
+       1,
+       4480,
+       128
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "outs": [
+     [
+      [
+       8,
+       140,
+       32,
+       128
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "ms_per_step": 0.0838,
+    "ms_per_call": 0.014,
+    "calls_per_step": 6.0
+   },
+   {
+    "region": "step_other",
+    "site": "tenstorrent.__call__:20549",
+    "op": "permute",
+    "s": 0.00033,
+    "n": 4,
+    "bytes": 12582912,
+    "flops": 0,
+    "ins": [
+     [
+      [
+       8,
+       768,
+       512
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "outs": [
+     [
+      [
+       8,
+       512,
+       768
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "ms_per_step": 0.0827,
+    "ms_per_call": 0.0827,
+    "calls_per_step": 1.0
+   },
+   {
+    "region": "atom_dit_layer",
+    "site": "tenstorrent.__call__:15490",
+    "op": "to_memory_config",
+    "s": 0.00032,
+    "n": 24,
+    "bytes": 18350080,
+    "flops": 0,
+    "ins": [
+     [
+      [
+       8,
+       140,
+       32,
+       128
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "outs": [
+     [
+      [
+       8,
+       140,
+       32,
+       128
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "ms_per_step": 0.0799,
+    "ms_per_call": 0.0133,
+    "calls_per_step": 6.0
+   },
+   {
+    "region": "sampler_conditioning",
+    "site": "tenstorrent._conditioning:20424",
+    "op": "multiply",
+    "s": 0.00028,
+    "n": 4,
+    "bytes": 8192,
+    "flops": 0,
+    "ins": [
+     [
+      [
+       8,
+       256
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "outs": [
+     [
+      [
+       8,
+       256
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "ms_per_step": 0.0696,
+    "ms_per_call": 0.0696,
+    "calls_per_step": 1.0
+   },
+   {
+    "region": "sampler_conditioning",
+    "site": "tenstorrent._conditioning:20425",
+    "op": "cos",
+    "s": 0.00024,
+    "n": 4,
+    "bytes": 8192,
+    "flops": 0,
+    "ins": [
+     [
+      [
+       8,
+       256
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "outs": [
+     [
+      [
+       8,
+       256
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "ms_per_step": 0.0611,
+    "ms_per_call": 0.0611,
+    "calls_per_step": 1.0
+   },
+   {
+    "region": "step_other",
+    "site": "tenstorrent.__call__:20604",
+    "op": "permute",
+    "s": 0.00024,
+    "n": 4,
+    "bytes": 2097152,
+    "flops": 0,
+    "ins": [
+     [
+      [
+       8,
+       512,
+       128
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "outs": [
+     [
+      [
+       8,
+       128,
+       512
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "ms_per_step": 0.0592,
+    "ms_per_call": 0.0592,
+    "calls_per_step": 1.0
+   },
+   {
+    "region": "sampler_conditioning",
+    "site": "tenstorrent._conditioning:20433",
+    "op": "linear",
+    "s": 0.00019,
+    "n": 4,
+    "bytes": 409600,
+    "flops": 3145728,
+    "ins": [
+     [
+      [
+       8,
+       256
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ],
+     [
+      [
+       256,
+       768
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "outs": [
+     [
+      [
+       8,
+       768
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "ms_per_step": 0.0484,
+    "ms_per_call": 0.0484,
+    "calls_per_step": 1.0
+   },
+   {
+    "region": "sampler_conditioning",
+    "site": "tenstorrent._conditioning:20417",
+    "op": "linear",
+    "s": 0.00018,
+    "n": 4,
+    "bytes": 5136,
+    "flops": 4096,
+    "ins": [
+     [
+      [
+       8,
+       1
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ],
+     [
+      [
+       1,
+       256
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ],
+     [
+      [
+       256
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "outs": [
+     [
+      [
+       8,
+       256
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "ms_per_step": 0.044,
+    "ms_per_call": 0.044,
+    "calls_per_step": 1.0
+   },
+   {
+    "region": "sampler_conditioning",
+    "site": "tenstorrent._conditioning:20439",
+    "op": "unsqueeze",
+    "s": 0.00017,
+    "n": 4,
+    "bytes": 24576,
+    "flops": 0,
+    "ins": [
+     [
+      [
+       8,
+       768
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "outs": [
+     [
+      [
+       8,
+       1,
+       768
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "ms_per_step": 0.0428,
+    "ms_per_call": 0.0428,
+    "calls_per_step": 1.0
+   },
+   {
+    "region": "sampler_conditioning",
+    "site": "tenstorrent._conditioning:20426",
+    "op": "layer_norm",
+    "s": 0.00017,
+    "n": 4,
+    "bytes": 9216,
+    "flops": 0,
+    "ins": [
+     [
+      [
+       8,
+       256
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ],
+     [
+      [
+       256
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ],
+     [
+      [
+       256
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "outs": [
+     [
+      [
+       8,
+       256
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "ms_per_step": 0.0413,
+    "ms_per_call": 0.0413,
+    "calls_per_step": 1.0
+   },
+   {
+    "region": "sampler_conditioning",
+    "site": "tenstorrent._conditioning:20416",
+    "op": "unsqueeze",
+    "s": 0.00015,
+    "n": 4,
+    "bytes": 32,
+    "flops": 0,
+    "ins": [
+     [
+      [
+       8
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "outs": [
+     [
+      [
+       8,
+       1
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "ms_per_step": 0.0387,
+    "ms_per_call": 0.0387,
+    "calls_per_step": 1.0
+   },
+   {
+    "region": "step_other",
+    "site": "tenstorrent.__call__:20622",
+    "op": "reshape",
+    "s": 9e-05,
+    "n": 4,
+    "bytes": 18350080,
+    "flops": 0,
+    "ins": [
+     [
+      [
+       8,
+       140,
+       32,
+       128
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "outs": [
+     [
+      [
+       8,
+       4480,
+       128
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "ms_per_step": 0.023,
+    "ms_per_call": 0.023,
+    "calls_per_step": 1.0
+   },
+   {
+    "region": "step_other",
+    "site": "tenstorrent.__call__:20527",
+    "op": "reshape",
+    "s": 8e-05,
+    "n": 4,
+    "bytes": 18350080,
+    "flops": 0,
+    "ins": [
+     [
+      [
+       8,
+       4480,
+       128
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "outs": [
+     [
+      [
+       8,
+       140,
+       32,
+       128
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "ms_per_step": 0.02,
+    "ms_per_call": 0.02,
+    "calls_per_step": 1.0
+   },
+   {
+    "region": "step_other",
+    "site": "tenstorrent.__call__:20535",
+    "op": "reshape",
+    "s": 6e-05,
+    "n": 4,
+    "bytes": 18350080,
+    "flops": 0,
+    "ins": [
+     [
+      [
+       8,
+       140,
+       32,
+       128
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "outs": [
+     [
+      [
+       8,
+       4480,
+       128
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "ms_per_step": 0.0156,
+    "ms_per_call": 0.0156,
+    "calls_per_step": 1.0
+   },
+   {
+    "region": "step_other",
+    "site": "tenstorrent.__call__:20614",
+    "op": "reshape",
+    "s": 6e-05,
+    "n": 4,
+    "bytes": 18350080,
+    "flops": 0,
+    "ins": [
+     [
+      [
+       8,
+       4480,
+       128
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "outs": [
+     [
+      [
+       8,
+       140,
+       32,
+       128
+      ],
+      "BFLOAT16",
+      "DRAM"
+     ]
+    ],
+    "ms_per_step": 0.015,
+    "ms_per_call": 0.015,
+    "calls_per_step": 1.0
+   }
+  ]
+ },
+ "finished": "2026-12-16T18:25:41Z"
+}
