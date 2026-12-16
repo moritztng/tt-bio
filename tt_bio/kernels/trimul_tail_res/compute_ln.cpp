@@ -315,6 +315,42 @@ void kernel_main() {
 #endif
         for (uint32_t pm = 0, mi = 0; pm < ((ABL & 2) && !PSIG ? 0 : (ABL & 64) ? 2 * Mb : Mb); ++pm, mi = pm % Mb) {
             for (uint32_t n0 = 0; n0 < Nt; n0 += SBW) {
+#if defined(T2_PSIG) && defined(T2_PSIG_FIRST)
+                // Copy g to DST first so the packer's sigmoid overlaps this section's p GEMM (100% overlap across Mb).
+                tile_regs_acquire();
+                reconfig_data_format_srca(cb_g);
+                copy_tile_to_dst_init_short(cb_g);
+                for (uint32_t i = 0; i < SBW; ++i) copy_tile(cb_g, mi * Nt + n0 + i, i);
+                tile_regs_commit();
+                PACK(TTI_SEMWAIT(p_stall::STALL_TDMA | p_stall::STALL_CFG,
+                                 semaphore::t6_sem(semaphore::MATH_PACK), p_stall::STALL_ON_ZERO));
+                PACK(TT_SETC16(DEST_TARGET_REG_CFG_MATH_Offset_ADDR32, ckernel::packer::get_packer_dest_offset()));
+                if constexpr (!(ABL & 16)) {
+                    for (uint32_t i = 0; i < SBW; ++i) sigmoid_poly_tile_pack<SIGPOLY>(i);
+                }
+                PACK(TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU));
+                pack_reconfig_data_format(cb_sg);
+                for (uint32_t i = 0; i < SBW; ++i) pack_tile<true>(i, cb_sg, mi * Nt + n0 + i);
+                tile_regs_release();
+                mm_fid::block_init_short<MM_FID>(cb_a, cb_w, SBW, 1, Kt);
+                reconfig_data_format(cb_w, cb_a);
+                pack_reconfig_data_format(cb_p);
+                if constexpr (!(ABL & 2)) {
+                    tile_regs_acquire();
+                    if constexpr (EXTRA & 1) bias_to_dst(n0, cb_ln);
+                    uint32_t i0 = mi * Kt;
+                    uint32_t i1 = n0;
+                    for (uint32_t k = 0; k < Kt; ++k) {
+                        mm_fid::block<MM_FID>(cb_a, cb_w, i0, i1, 0, SBW, 1, Kt);
+                        i0++;
+                        i1 += Nt;
+                    }
+                    tile_regs_commit();
+                    tile_regs_wait();
+                    for (uint32_t i = 0; i < SBW; ++i) pack_tile<true>(i, cb_p, mi * Nt + n0 + i);
+                    tile_regs_release();
+                }
+#else
                 if constexpr (!(ABL & 2)) {
                     tile_regs_acquire();
                     if constexpr (EXTRA & 1) bias_to_dst(n0, cb_ln);
@@ -350,6 +386,7 @@ void kernel_main() {
                 mm_fid::block_init_short<MM_FID>(cb_a, cb_w, SBW, 1, Kt);
                 reconfig_data_format(cb_w, cb_a);
                 pack_reconfig_data_format(cb_p);
+#endif
 #endif
             }
         }
@@ -420,7 +457,7 @@ void kernel_main() {
         for (uint32_t t0 = 0; t0 < ((ABL & 8) ? 0 : blk); t0 += G) {
             tile_regs_acquire();
 #if defined(T2_RES32) || defined(T2_RNE)
-            sigmoid_tile_init();    // the SFPU add below reprograms it
+            if constexpr (!PSIG) sigmoid_tile_init();    // the SFPU add below reprograms it
 #endif
             if constexpr (FOLD) {
                 // DST = p * rstd + bias, then * g below in the same DST (g is already a sigmoid under GATE).
