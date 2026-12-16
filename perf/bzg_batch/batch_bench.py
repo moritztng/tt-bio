@@ -80,6 +80,9 @@ def main() -> int:
     ap.add_argument("--samples-arm", action="store_true",
                     help="also time ONE fold at S = each B diffusion samples (the shipped multiplicity path): the "
                          "ceiling of a batched rollout with one shared conditioning, no new code involved")
+    ap.add_argument("--rowcheck", action="store_true",
+                    help="row content vs row position: each fold as [fk, fk], plus a leak test on row 1 and a "
+                         "3-draw seed floor. Answers whether a batch row > 0 computes the right structure")
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
 
@@ -193,9 +196,36 @@ def main() -> int:
     out["leak_slot0_equal"] = bool(torch.equal(same, other))
     out["leak_slot0_max_abs"] = float((same - other).abs().max())
     out["batch_noise_floor_ca_rmsd"] = _kabsch(_ca(pair[0], batches[0]), _ca(pair[1], batches[0]))
+    out["leak_slot1_equal"] = None
     Path(a.out).write_text(json.dumps(out, indent=2) + "\n")
-    print(json.dumps({k: out[k] for k in ("seed_floor_ca_rmsd", "leak_slot0_equal", "leak_slot0_max_abs")}),
-          flush=True)
+
+    if a.rowcheck:
+        # Does a batch row compute the RIGHT protein, or only row 0? Row content vs row position, separated:
+        # [fk, fk] gives slot 0 the same noise draw a B=1 run of fk makes, so slot-0-vs-B=1 isolates the
+        # batched arithmetic from the noise. slot 1 holds the same protein with the next noise row, which is
+        # exactly how fold k > 0 of a mixed batch differs from its B=1 run.
+        out["rowcheck"] = []
+        for k, b in enumerate(batches[:nmax]):
+            p2 = run([b, b])
+            ca0, ca1, car = _ca(p2[0], b), _ca(p2[1], b), _ca(ref[k], b)
+            out["rowcheck"].append(dict(fold=k, slot0_vs_b1=_kabsch(ca0, car), slot1_vs_b1=_kabsch(ca1, car),
+                                        slot0_vs_slot1=_kabsch(ca0, ca1),
+                                        plddt=[float(p2[0]["complex_plddt"]), float(p2[1]["complex_plddt"])],
+                                        plddt_b1=float(ref[k]["complex_plddt"])))
+            print(json.dumps(out["rowcheck"][-1]), flush=True)
+            Path(a.out).write_text(json.dumps(out, indent=2) + "\n")
+        # Leak test on row 1 (the existing one only proves row 0 ignores its neighbour).
+        s1_same = run([batches[1], batches[1]])[1]["coords"]
+        s1_other = run([batches[0], batches[1]])[1]["coords"]
+        out["leak_slot1_equal"] = bool(torch.equal(s1_same, s1_other))
+        out["leak_slot1_max_abs"] = float((s1_same - s1_other).abs().max())
+        # Seed floor with more than one draw: fold 0 at seeds+1..+3, each against the B=1 reference.
+        out["seed_floor_ca_rmsd_multi"] = [_kabsch(_ca(run([batches[0]], seed=SEED + s)[0], batches[0]),
+                                                   _ca(ref[0], batches[0])) for s in (1, 2, 3)]
+    Path(a.out).write_text(json.dumps(out, indent=2) + "\n")
+    print(json.dumps({k: out[k] for k in ("seed_floor_ca_rmsd", "seed_floor_ca_rmsd_multi", "leak_slot0_equal",
+                                          "leak_slot0_max_abs", "leak_slot1_equal", "batch_noise_floor_ca_rmsd")
+                      if k in out}), flush=True)
     return 0
 
 
