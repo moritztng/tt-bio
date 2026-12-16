@@ -39,14 +39,21 @@ print("grid", GRID, "base", type(base).__name__, "ibw", IBW, "pcM", base.per_cor
       flush=True)
 
 
-def reuse(pcm):
+# argv[2] "k": bf16 only, smaller K blocks so the whole-grid plan fits L1 (K order moves: equal is not expected);
+# "ta": the ending variant's transpose_a instead of transpose_b.
+MODE = sys.argv[2] if len(sys.argv) > 2 else ""
+TA = MODE.endswith("ta")
+
+
+def reuse(pcm, ibw=None):
     return ttnn.MatmulMultiCoreReuseProgramConfig(
-        compute_with_storage_grid_size=GRID, in0_block_w=IBW, out_subblock_h=1, out_subblock_w=4,
+        compute_with_storage_grid_size=GRID, in0_block_w=ibw or IBW, out_subblock_h=1, out_subblock_w=4,
         per_core_M=pcm, per_core_N=SLT)
 
 
 res = {"grid": GRID, "ibw": IBW, "arms": {}}
-for dname, dt in (("bf16", ttnn.bfloat16), ("bfp8", ttnn.bfloat8_b)):
+DTS = (("bf16", ttnn.bfloat16),) if MODE.startswith("k") else (("bf16", ttnn.bfloat16), ("bfp8", ttnn.bfloat8_b))
+for dname, dt in DTS:
     for ckname, fid in (("HiFi2", ttnn.MathFidelity.HiFi2), ("HiFi4", ttnn.MathFidelity.HiFi4)):
         ckc = ttnn.types.BlackholeComputeKernelConfig(math_fidelity=fid, math_approx_mode=False,
                                                       fp32_dest_acc_en=True, packer_l1_acc=True)
@@ -54,13 +61,15 @@ for dname, dt in (("bf16", ttnn.bfloat16), ("bfp8", ttnn.bfloat8_b)):
                             dtype=dt, memory_config=DRAM)
         b = ttnn.from_torch(torch.randn(1, C, S, S).bfloat16(), layout=ttnn.TILE_LAYOUT, device=dev,
                             dtype=dt, memory_config=DRAM)
-        arms = {"base_mcast2d": base, "reuse_m16": reuse(16), "reuse_m8": reuse(8), "reuse_m4": reuse(4),
-                "reuse_m2": reuse(2)}
+        arms = ({"base_mcast2d": base, "reuse_m8_k4": reuse(8, 4), "reuse_m8_k2": reuse(8, 2),
+                 "reuse_m16_k2": reuse(16, 2), "reuse_m16_k1": reuse(16, 1)} if MODE.startswith("k") else
+                {"base_mcast2d": base, "reuse_m16": reuse(16), "reuse_m8": reuse(8), "reuse_m4": reuse(4),
+                 "reuse_m2": reuse(2)})
         ok, ref = {}, None
         for name, pc in arms.items():
             try:
                 o = ttnn.matmul(a, b, compute_kernel_config=ckc, memory_config=DRAM, program_config=pc,
-                                dtype=ttnn.bfloat16, transpose_b=True)
+                                dtype=ttnn.bfloat16, transpose_a=TA, transpose_b=not TA)
                 ttnn.synchronize_device(dev)
             except Exception as e:                                                  # noqa: BLE001
                 print(dname, ckname, name, "REFUSED", str(e)[:160], flush=True)
@@ -78,7 +87,7 @@ for dname, dt in (("bf16", ttnn.bfloat16), ("bfp8", ttnn.bfloat8_b)):
                 ttnn.synchronize_device(dev)
                 t0 = time.perf_counter()
                 o = ttnn.matmul(a, b, compute_kernel_config=ckc, memory_config=DRAM, program_config=pc,
-                                dtype=ttnn.bfloat16, transpose_b=True)
+                                dtype=ttnn.bfloat16, transpose_a=TA, transpose_b=not TA)
                 ttnn.synchronize_device(dev)
                 if rep >= 2:
                     ts[name].append((time.perf_counter() - t0) * 1e3)

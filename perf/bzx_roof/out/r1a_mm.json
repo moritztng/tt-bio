@@ -1,0 +1,349 @@
+{
+ "grid": [
+  11,
+  10
+ ],
+ "ibw": 8,
+ "arms": {
+  "bf16/HiFi2/reuse_m16": {
+   "refused": "TT_THROW @ /project/tt_metal/impl/program/program.cpp:1043: tt::exception\ninfo:\nStatically allocated circular buffers on core range [(x=0,y=0) - (x=10,y=9)] grow to 2732544 B which is beyond max L1 size of 1572864 B\nbacktrace:\n --- /home/ttuser/tt-bio-dev/env/lib/python3.12/site-packages/ttnn/build/"
+  },
+  "bf16/HiFi2/reuse_m8": {
+   "refused": "TT_THROW @ /project/tt_metal/impl/program/program.cpp:1043: tt::exception\ninfo:\nStatically allocated circular buffers on core range [(x=0,y=0) - (x=10,y=9)] grow to 1683968 B which is beyond max L1 size of 1572864 B\nbacktrace:\n --- /home/ttuser/tt-bio-dev/env/lib/python3.12/site-packages/ttnn/build/"
+  },
+  "bf16/HiFi2/base_mcast2d": {
+   "ms": 0.7608700034325011,
+   "samples": [
+    0.7862889906391501,
+    0.768996003898792,
+    0.7343289908021688,
+    0.7446579984389246,
+    0.7878210017224774,
+    0.7627640006830916,
+    0.7589760061819106,
+    0.7928410050226375,
+    0.7400199974654242,
+    0.7320949953282252
+   ],
+   "equal": true,
+   "max_abs": 0.0,
+   "aiclk": {
+    "median": 1350,
+    "min": 1350,
+    "max": 1350,
+    "n": 3
+   }
+  },
+  "bf16/HiFi2/reuse_m4": {
+   "ms": 1.501380502304528,
+   "samples": [
+    1.5046070038806647,
+    1.482895007939078,
+    1.4788269909331575,
+    1.5227310068439692,
+    1.5013899974292144,
+    1.4859509974485263,
+    1.4991759962867945,
+    1.5013710071798414,
+    1.513723997049965,
+    1.5228720003506169
+   ],
+   "equal": true,
+   "max_abs": 0.0,
+   "aiclk": {
+    "median": 1350,
+    "min": 1350,
+    "max": 1350,
+    "n": 3
+   }
+  },
+  "bf16/HiFi2/reuse_m2": {
+   "ms": 2.7513090026332065,
+   "samples": [
+    2.7442050050012767,
+    2.7492650115163997,
+    2.7400069957366213,
+    2.7533529937500134,
+    2.764074000879191,
+    2.7603159978752956,
+    2.7293259918224066,
+    2.722343007917516,
+    2.758482994977385,
+    2.754845001618378
+   ],
+   "equal": true,
+   "max_abs": 0.0,
+   "aiclk": {
+    "median": 1350,
+    "min": 1350,
+    "max": 1350,
+    "n": 3
+   }
+  },
+  "bf16/HiFi4/reuse_m16": {
+   "refused": "TT_THROW @ /project/tt_metal/impl/program/program.cpp:1043: tt::exception\ninfo:\nStatically allocated circular buffers on core range [(x=0,y=0) - (x=10,y=9)] grow to 2732544 B which is beyond max L1 size of 1572864 B\nbacktrace:\n --- /home/ttuser/tt-bio-dev/env/lib/python3.12/site-packages/ttnn/build/"
+  },
+  "bf16/HiFi4/reuse_m8": {
+   "refused": "TT_THROW @ /project/tt_metal/impl/program/program.cpp:1043: tt::exception\ninfo:\nStatically allocated circular buffers on core range [(x=0,y=0) - (x=10,y=9)] grow to 1683968 B which is beyond max L1 size of 1572864 B\nbacktrace:\n --- /home/ttuser/tt-bio-dev/env/lib/python3.12/site-packages/ttnn/build/"
+  },
+  "bf16/HiFi4/base_mcast2d": {
+   "ms": 0.8454164999420755,
+   "samples": [
+    0.8333779987879097,
+    0.8424359984928742,
+    0.829099997645244,
+    0.8316650055348873,
+    0.8782850054558367,
+    0.8741060009924695,
+    0.8965290035121143,
+    0.8483970013912767,
+    0.8320149936480448,
+    0.8539080008631572
+   ],
+   "equal": true,
+   "max_abs": 0.0,
+   "aiclk": {
+    "median": 1350,
+    "min": 1350,
+    "max": 1350,
+    "n": 3
+   }
+  },
+  "bf16/HiFi4/reuse_m4": {
+   "ms": 1.5566504953312688,
+   "samples": [
+    1.5418270049849525,
+    1.5563950000796467,
+    1.5728069993201643,
+    1.5240530046867207,
+    1.5868629998294637,
+    1.5763539995532483,
+    1.5569059905828908,
+    1.5512850077357143,
+    1.5752710023662075,
+    1.5401340060634539
+   ],
+   "equal": true,
+   "max_abs": 0.0,
+   "aiclk": {
+    "median": 1350,
+    "min": 1350,
+    "max": 1350,
+    "n": 3
+   }
+  },
+  "bf16/HiFi4/reuse_m2": {
+   "ms": 2.812549500958994,
+   "samples": [
+    2.8109010017942637,
+    2.779390008072369,
+    2.7911130018765107,
+    2.838052998413332,
+    2.8845220076618716,
+    2.845818002242595,
+    2.82671200693585,
+    2.7949509967584163,
+    2.8141980001237243,
+    2.7836090011987835
+   ],
+   "equal": true,
+   "max_abs": 0.0,
+   "aiclk": {
+    "median": 1350,
+    "min": 1350,
+    "max": 1350,
+    "n": 3
+   }
+  },
+  "bfp8/HiFi2/reuse_m16": {
+   "refused": "TT_THROW @ /project/tt_metal/impl/program/program.cpp:1043: tt::exception\ninfo:\nStatically allocated circular buffers on core range [(x=0,y=0) - (x=10,y=9)] grow to 2241024 B which is beyond max L1 size of 1572864 B\nbacktrace:\n --- /home/ttuser/tt-bio-dev/env/lib/python3.12/site-packages/ttnn/build/"
+  },
+  "bfp8/HiFi2/base_mcast2d": {
+   "ms": 0.7146745047066361,
+   "samples": [
+    0.7303599995793775,
+    0.706694001564756,
+    0.6886000046506524,
+    0.6985190120758489,
+    0.7339080038946122,
+    0.7281260041054338,
+    0.7221340056275949,
+    0.7001519988989457,
+    0.7072150037856773,
+    0.7252909999806434
+   ],
+   "equal": true,
+   "max_abs": 0.0,
+   "aiclk": {
+    "median": 1350,
+    "min": 1331,
+    "max": 1350,
+    "n": 3
+   }
+  },
+  "bfp8/HiFi2/reuse_m8": {
+   "ms": 0.5525740052689798,
+   "samples": [
+    0.5561160069191828,
+    0.5685799987986684,
+    0.5574289971264079,
+    0.5498050013557076,
+    0.5589520005742088,
+    0.552148005226627,
+    0.5502949934452772,
+    0.5517279932973906,
+    0.5511970084626228,
+    0.5530000053113326
+   ],
+   "equal": true,
+   "max_abs": 0.0,
+   "aiclk": {
+    "median": 1350,
+    "min": 1331,
+    "max": 1350,
+    "n": 3
+   }
+  },
+  "bfp8/HiFi2/reuse_m4": {
+   "ms": 0.8718765020603314,
+   "samples": [
+    0.8752869907766581,
+    0.8664409979246557,
+    0.8813400054350495,
+    0.8568930061301216,
+    0.8709999965503812,
+    0.8783029916230589,
+    0.8647170034237206,
+    0.8727530075702816,
+    0.8766009996179491,
+    0.8648879884276539
+   ],
+   "equal": true,
+   "max_abs": 0.0,
+   "aiclk": {
+    "median": 1350,
+    "min": 1331,
+    "max": 1350,
+    "n": 3
+   }
+  },
+  "bfp8/HiFi2/reuse_m2": {
+   "ms": 1.5400625052279793,
+   "samples": [
+    1.545783001347445,
+    1.5444110031239688,
+    1.5357140073319897,
+    1.5559330058749765,
+    1.5322169929277152,
+    1.5534179983660579,
+    1.5305849956348538,
+    1.5195830055745319,
+    1.5258850035024807,
+    1.5836060047149658
+   ],
+   "equal": true,
+   "max_abs": 0.0,
+   "aiclk": {
+    "median": 1350,
+    "min": 1331,
+    "max": 1350,
+    "n": 3
+   }
+  },
+  "bfp8/HiFi4/reuse_m16": {
+   "refused": "TT_THROW @ /project/tt_metal/impl/program/program.cpp:1043: tt::exception\ninfo:\nStatically allocated circular buffers on core range [(x=0,y=0) - (x=10,y=9)] grow to 2241024 B which is beyond max L1 size of 1572864 B\nbacktrace:\n --- /home/ttuser/tt-bio-dev/env/lib/python3.12/site-packages/ttnn/build/"
+  },
+  "bfp8/HiFi4/base_mcast2d": {
+   "ms": 0.8258520028903149,
+   "samples": [
+    0.8636639977339655,
+    0.8334869926329702,
+    0.8261320035671815,
+    0.8233070111600682,
+    0.8391079900320619,
+    0.8206620113924146,
+    0.8233179978560656,
+    0.8255720022134483,
+    0.8249110105680302,
+    0.8300799963762984
+   ],
+   "equal": true,
+   "max_abs": 0.0,
+   "aiclk": {
+    "median": 1350,
+    "min": 1325,
+    "max": 1350,
+    "n": 3
+   }
+  },
+  "bfp8/HiFi4/reuse_m8": {
+   "ms": 0.6070934978197329,
+   "samples": [
+    0.611672003287822,
+    0.6008810014463961,
+    0.589941002544947,
+    0.6309489981504157,
+    0.6093880074331537,
+    0.6129550019977614,
+    0.6031660013832152,
+    0.5970740021439269,
+    0.6047989882063121,
+    0.6522699986817315
+   ],
+   "equal": true,
+   "max_abs": 0.0,
+   "aiclk": {
+    "median": 1350,
+    "min": 1325,
+    "max": 1350,
+    "n": 3
+   }
+  },
+  "bfp8/HiFi4/reuse_m4": {
+   "ms": 0.9363339995616116,
+   "samples": [
+    0.9472149977227673,
+    0.942786005907692,
+    0.9336789953522384,
+    0.9389890037709847,
+    0.9501199965598062,
+    0.9247720008715987,
+    0.918439996894449,
+    0.9287989960284904,
+    0.9296919888583943,
+    0.9390799968969077
+   ],
+   "equal": true,
+   "max_abs": 0.0,
+   "aiclk": {
+    "median": 1350,
+    "min": 1325,
+    "max": 1350,
+    "n": 3
+   }
+  },
+  "bfp8/HiFi4/reuse_m2": {
+   "ms": 1.596178495674394,
+   "samples": [
+    1.5959680022206157,
+    1.5966789942467585,
+    1.5935029950924218,
+    1.5963889891281724,
+    1.5919110010145232,
+    1.5908589994069189,
+    1.6005270008463413,
+    1.6021299961721525,
+    1.6006970108719543,
+    1.5866200119489804
+   ],
+   "equal": true,
+   "max_abs": 0.0,
+   "aiclk": {
+    "median": 1350,
+    "min": 1325,
+    "max": 1350,
+    "n": 3
+   }
+  }
+ }
+}
