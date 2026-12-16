@@ -220,7 +220,7 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
 
     # Pick the largest (k_buf, R) that fits the active board's L1 budget (BH 1,461,760 B; WH 1,395,424 B).
     budget = SG.cb_budget(wormhole=is_wormhole())
-    r_choices = ((ZT_R_OVERRIDE,) if ZT_R_OVERRIDE in (8, 16)
+    r_choices = ((ZT_R_OVERRIDE,) if ZT_R_OVERRIDE in (4, 8, 16)
                  else (16, 8) if out_t and B % 16 == 0 and B >= batch_pf * 16 else (8,))
     kb_choices = ((K_BUF_OVERRIDE,) if K_BUF_OVERRIDE in (1, 2)
                   else (1,) if S > 512 and out_t else (2, 1))

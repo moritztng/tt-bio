@@ -24,9 +24,11 @@ SDPA = {
     "default": {},
     "fill": {"FILL_ODD_COLUMN": True},
     "r8": {"ZT_R_OVERRIDE": 8},
+    "r4": {"ZT_R_OVERRIDE": 4},
+    "r16": {"ZT_R_OVERRIDE": 16},
     "fill_r8": {"FILL_ODD_COLUMN": True, "ZT_R_OVERRIDE": 8},
     "kb1": {"K_BUF_OVERRIDE": 1},
-    "fill_kb1": {"FILL_ODD_COLUMN": True, "K_BUF_OVERRIDE": 1},
+    "r4_kb1": {"ZT_R_OVERRIDE": 4, "K_BUF_OVERRIDE": 1},
 }
 LN = {
     "default": {},
@@ -129,6 +131,7 @@ def main() -> int:
     kernels = set(a.kernels.split(","))
     caps = {"sdpa": [], "ln": []}
     cnt = {"sdpa": 0, "ln": 0}
+    lev = {}
     orig = {"sdpa": ST.sdpa_tail, "ln": TL.ln_qkvgb_heads}
 
     def wrap(name):
@@ -138,6 +141,7 @@ def main() -> int:
             cnt[name] += 1
             if cnt[name] in (3, 4):
                 caps[name].append((clone(args), {k: clone(v) for k, v in kw.items()}))
+                lev[name] = (T._LEVERS, T._ALSO)   # levers are bound only inside the fold; replay under them
             return fn(*args, **kw)
         return w
 
@@ -171,6 +175,8 @@ def main() -> int:
         if name not in kernels:
             continue
         mod, table, sel = mods[name]
+        T._LEVERS, T._ALSO = lev[name]
+        out.setdefault("levers", {})[name] = sorted(T._LEVERS)
         base = {}
         for cname in [c for _ in range(a.passes) for c in sel.split(",")]:
             over = table[cname]
@@ -206,7 +212,7 @@ def main() -> int:
                     row.setdefault(f"c{ci}_clock", []).append(clk.line())
                 print(name, cname, json.dumps({k: v for k, v in row.items() if not k.endswith("_all")}), flush=True)
             except Exception as e:  # a config that cannot build is recorded, not fatal
-                row["error"] = repr(e)[:400]
+                row["error"] = repr(e)[:400] + (f" rejects={dict(list(TL.REJECTS.items())[-3:])}" if name == "ln" else "")
                 print(name, cname, "ERROR", row["error"], flush=True)
             finally:
                 for k, v in saved.items():
