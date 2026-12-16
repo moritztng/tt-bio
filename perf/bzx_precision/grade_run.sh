@@ -7,8 +7,10 @@ set -u
 WT=/home/ttuser/.coworker/wt/bzx-precision-graded
 RUN=${RUN:-$WT/perf/bzx_precision/run1}
 ARMS=${ARMS:-"n0 s1:L=+trimul_t1+ws_l1dest s3:L=+triatt_sdpa_tail s4:L=+dit_shoist+adaln_at"}
-IN=9TH6,9W89,9W8A,9TY2,9W3L,9LV4,9LLG,28VJ,9HL2,9DBP,9PCQ,l512
+IN=${IN:-9TH6,9W89,9W8A,9TY2,9W3L,9LV4,9LLG,28VJ,9HL2,9DBP,9PCQ,l512}
 cd $WT
+WAIT_PID=${WAIT_PID:-}
+[ -n "$WAIT_PID" ] && while kill -0 $WAIT_PID 2>/dev/null; do sleep 60; done
 for arm in $ARMS; do
   name=${arm%%:*}
   [ -s $RUN/$name/c2/done ] && continue
