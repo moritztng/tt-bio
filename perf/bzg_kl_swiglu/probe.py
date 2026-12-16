@@ -483,17 +483,9 @@ def run_transition_v2(dev, torch, ttnn, T, boltz2, args):
             ("ln_blk4_poly6_ns_h2", True, fid_h2, 2, (("WS_PSILU_NOSTALL", "1"),) + ln_fast_defs),
             ("ln_blk4_lut2_ns_h2", True, fid_h2, 3, (("WS_PSILU_NOSTALL", "1"),) + ln_fast_defs),
             ("ln_blk4_lut2_ns_lofi", True, fid_lo, 3, (("WS_PSILU_NOSTALL", "1"),) + ln_fast_defs),
-            ("ws_only_lut2_ns_h2", "ws_only", fid_h2, 3, (("WS_PSILU_NOSTALL", "1"),)),
-            ("ws_only_lut2_ns_lofi", "ws_only", fid_lo, 3, (("WS_PSILU_NOSTALL", "1"),)),
-            ("ws_only_poly6_ns_h2", "ws_only", fid_h2, 2, (("WS_PSILU_NOSTALL", "1"),)),
         ]
-        x_norm_fixed = ttnn.layer_norm(base, weight=mod.norm_weight, bias=mod.norm_bias, epsilon=1e-5,
-                                       compute_kernel_config=cfg, memory_config=ttnn.L1_MEMORY_CONFIG)
 
         def call_arm(x, use_ln, fid, sp, defs):
-            if use_ln == "ws_only":
-                return PWS.pair_swiglu(x_norm_fixed, w12, w3, fid, defines=defs, silu_poly=sp,
-                                       resid=x, pack_silu=True)
             if use_ln:
                 return PWS.pair_swiglu(x, w12, w3, fid, defines=defs, silu_poly=sp,
                                        ln=ln_args, resid=x, pack_silu=True)
@@ -505,8 +497,6 @@ def run_transition_v2(dev, torch, ttnn, T, boltz2, args):
 
         ctrl = None
         for name, use_ln, fid, sp, defs in arms:
-            if use_ln == "ws_only":
-                continue
             x = ttnn.clone(base)
             y = call_arm(x, use_ln, fid, sp, defs)
             ttnn.synchronize_device(dev)
@@ -540,7 +530,6 @@ def run_transition_v2(dev, torch, ttnn, T, boltz2, args):
                     ttnn.deallocate(x)
                 if rep:
                     samples[name].append((ms, clock, os.getloadavg()[0]))
-        ttnn.deallocate(x_norm_fixed)
         b_rows = samples["main_poly6_h2"]
         for name, rows in samples.items():
             med = statistics.median(r[0] for r in rows)
@@ -548,6 +537,44 @@ def run_transition_v2(dev, torch, ttnn, T, boltz2, args):
             emit("v2_summary", arm=name, ms=round(med, 4), delta_ms=round(delta, 4),
                  proj_s_288=round(delta * 288 / 1000, 4), mhz=statistics.median(r[1] for r in rows),
                  max_load=round(max(r[2] for r in rows), 2))
+
+        # Now ws-only breakdown with single L1 x_norm_fixed
+        x_norm_fixed = ttnn.layer_norm(base, weight=mod.norm_weight, bias=mod.norm_bias, epsilon=1e-5,
+                                       compute_kernel_config=cfg, memory_config=ttnn.L1_MEMORY_CONFIG)
+        ws_arms = [
+            ("ws_poly6_stall_h2", fid_h2, 2, ()),
+            ("ws_poly6_ns_h2", fid_h2, 2, (("WS_PSILU_NOSTALL", "1"),)),
+            ("ws_lut2_stall_h2", fid_h2, 3, ()),
+            ("ws_lut2_ns_h2", fid_h2, 3, (("WS_PSILU_NOSTALL", "1"),)),
+            ("ws_lut2_ns_lofi", fid_lo, 3, (("WS_PSILU_NOSTALL", "1"),)),
+            ("ws_nosilu_h2", fid_h2, 2, (("WS_NO_SILU", "1"),)),
+            ("ws_nosilu_lofi", fid_lo, 2, (("WS_NO_SILU", "1"),)),
+        ]
+        ws_samples = {s[0]: [] for s in ws_arms}
+        for rep in range(args.reps + 1):
+            for name, fid, sp, defs in (ws_arms if rep % 2 == 0 else ws_arms[::-1]):
+                xs = [ttnn.clone(base) for _ in range(args.calls)]
+                ttnn.synchronize_device(dev)
+                t0 = time.perf_counter_ns()
+                clock = 0
+                for i, x in enumerate(xs):
+                    PWS.pair_swiglu(x_norm_fixed, w12, w3, fid, defines=defs, silu_poly=sp,
+                                    resid=x, pack_silu=True)
+                    if i == args.calls // 2:
+                        clock = clk()
+                ttnn.synchronize_device(dev)
+                ms = (time.perf_counter_ns() - t0) / (1e6 * args.calls)
+                for x in xs:
+                    ttnn.deallocate(x)
+                if rep:
+                    ws_samples[name].append((ms, clock))
+        ttnn.deallocate(x_norm_fixed)
+        wb = ws_samples["ws_poly6_stall_h2"]
+        for name, rows in ws_samples.items():
+            med = statistics.median(r[0] for r in rows)
+            delta = statistics.median(r[0] - b[0] for r, b in zip(rows, wb))
+            emit("v2_ws", arm=name, ms=round(med, 4), delta_ms=round(delta, 4),
+                 proj_s_288=round(delta * 288 / 1000, 4), mhz=statistics.median(r[1] for r in rows))
 
 
 def main():
