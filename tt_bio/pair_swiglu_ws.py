@@ -220,7 +220,8 @@ def _build(x, w12, w3, out, device, mt, kt, nh, ct, fidelity, defines, silu_poly
 
     cbs = [cb(X_CB, 2 * kt, x.dtype), cb(W3_CB, nh * ct, w3.dtype), cb(HID_CB, 2 * nh), cb(OUT_CB, 2 * ct, out.dtype)]
     if bias is None or bw:
-        cbs += [cb(W12_CB, kt * 2 * nh, w12.dtype), cb(GATE_CB, 2 * _SW)]
+        gate_tiles = max(2 * _SW, nh) if ("WS_FC1_BATCH", "1") in defines else 2 * _SW
+        cbs += [cb(W12_CB, kt * 2 * nh, w12.dtype), cb(GATE_CB, gate_tiles)]
     if bw:
         cbs += [cb(B1_CB, nh), cb(DY_CB, 2 * kt)]
         defines = tuple(defines) + (("WS_RELU_BW", "1"),)
