@@ -257,30 +257,28 @@ ALWI void _silu_lut2_init_() {
     _lut2_load_imm32_(6, 0x3C003B52u);
 }
 
+template <int D>
+ALWI void _silu_lut2_row_() {
+    constexpr uint32_t off = 2 * D;
+    // L3 = u = 0.5 * x; L7 = tanh(u) via SFPLUTFP32 TABLE1 | SGN_RETAIN (mod0=6); L3 = u * L7 + u.
+    TTI_SFPLOAD(p_sfpu::LREG3, 0, ADDR_MOD_7, off);
+    TTI_SFPMUL(p_sfpu::LREG3, 12, p_sfpu::LCONST_0, p_sfpu::LREG3, 0);
+    TTI_SFPLUTFP32(p_sfpu::LREG7, 6);
+    TTI_SFPMAD(p_sfpu::LREG3, p_sfpu::LREG7, p_sfpu::LREG3, p_sfpu::LREG3, 0);
+    TTI_SFPSTORE(p_sfpu::LREG3, 0, ADDR_MOD_7, off);
+}
+
 template <int ITERATIONS = 8>
 __attribute__((always_inline)) inline void _silu_lut2_rows_() {
-    constexpr int lut_mode = 1;  // SFPLUTFP32_MOD0_FP16_6ENTRY_TABLE1 ([0, 0.5, 1, 1.5, 2, 3, inf])
-    sfpi::vUInt l0 = sfpi::l_reg[sfpi::LRegs::LReg0];
-    sfpi::vUInt l1 = sfpi::l_reg[sfpi::LRegs::LReg1];
-    sfpi::vUInt l2 = sfpi::l_reg[sfpi::LRegs::LReg2];
-    sfpi::vUInt l4 = sfpi::l_reg[sfpi::LRegs::LReg4];
-    sfpi::vUInt l5 = sfpi::l_reg[sfpi::LRegs::LReg5];
-    sfpi::vUInt l6 = sfpi::l_reg[sfpi::LRegs::LReg6];
-#pragma GCC unroll 8
-    for (int d = 0; d < ITERATIONS; d++) {
-        sfpi::vFloat u = sfpi::dst_reg[0] * sfpi::vConstFloatPrgm0;
-        // lut2_sign uses SGN_UPDATE (mod0=2, legal on SFPI 7.35.3) -> tanh(|u|) >= 0; setsgn restores sign(u).
-        sfpi::vFloat t = sfpi::lut2_sign(u, l0, l1, l2, l4, l5, l6, lut_mode);
-        t = sfpi::setsgn(t, u);
-        sfpi::dst_reg[0] = u * t + u;
-        sfpi::dst_reg++;
-    }
-    sfpi::l_reg[sfpi::LRegs::LReg0] = l0;
-    sfpi::l_reg[sfpi::LRegs::LReg1] = l1;
-    sfpi::l_reg[sfpi::LRegs::LReg2] = l2;
-    sfpi::l_reg[sfpi::LRegs::LReg4] = l4;
-    sfpi::l_reg[sfpi::LRegs::LReg5] = l5;
-    sfpi::l_reg[sfpi::LRegs::LReg6] = l6;
+    static_assert(ITERATIONS == 8);
+    _silu_lut2_row_<0>();
+    _silu_lut2_row_<1>();
+    _silu_lut2_row_<2>();
+    _silu_lut2_row_<3>();
+    _silu_lut2_row_<4>();
+    _silu_lut2_row_<5>();
+    _silu_lut2_row_<6>();
+    _silu_lut2_row_<7>();
 }
 
 #if defined(TRISC_PACK) && defined(WS_PACK_SILU)

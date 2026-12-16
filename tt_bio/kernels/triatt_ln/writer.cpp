@@ -60,11 +60,18 @@ void write_rows(uint32_t r0, uint32_t nrows, uint32_t out_cb, uint32_t tb, uint3
             const uint32_t k = i % 16, st = stage + ((i / 16) & 1) * hm * HALF;
             for (uint32_t h = 0; h < hm; ++h) {
                 const uint32_t at = src + (h >> 4) * HALF + (h & 15) * ROW;
-                noc_async_read(get_noc_addr(at), st + h * HALF + k * ROW, ROW);
-                noc_async_read(get_noc_addr(at + FACE), st + h * HALF + FACE + k * ROW, ROW);
+                const uint32_t* s0 = reinterpret_cast<const uint32_t*>(at);
+                const uint32_t* s1 = reinterpret_cast<const uint32_t*>(at + FACE);
+                uint32_t* d0 = reinterpret_cast<uint32_t*>(st + h * HALF + k * ROW);
+                uint32_t* d1 = reinterpret_cast<uint32_t*>(st + h * HALF + FACE + k * ROW);
+                #pragma GCC unroll 8
+                for (uint32_t w = 0; w < 8; ++w) {
+                    d0[w] = s0[w];
+                    d1[w] = s1[w];
+                }
             }
-            noc_async_read_barrier();
             if (i % 16 == 15) {
+                asm volatile("" ::: "memory");
                 const uint32_t u = r0 + i / 16, bt = (u >> 1) / MT, jt = (u >> 1) % MT;
                 for (uint32_t h = 0; h < hm; ++h)
                     if constexpr (!ABL_W) noc_async_write(st + h * HALF, oo.get_noc_addr((h * MT + bt) * MT + jt) + (u & 1) * HALF, HALF);
