@@ -17,9 +17,9 @@
 
 // Row tile of the i-th row this core writes. Plain: r0 + i. TR (runtime arg 2, reader.cpp): r0 is the first row
 // of 16-row units, row t is row k = t % 16 of unit u = t / 16 = (bt, jt, half), i.e. row tile
-// (bt * 32 + half * 16 + k) * MT + jt of z^T. A core's rows may start and end inside a unit (triatt_ln.SPLIT).
+// (bt * 32 + half * 16 + k) * MT + jt of z^T. A core's rows may start and end inside a unit (triatt_ln.unit_split).
 // Plain rows rotate by s (runtime arg 7, triatt_ln.STAGGER, 0 under TR): row i is r0 + (i + s) % nrows. HM takes TR's
-// units for plain rows as well (r0 a unit, row k of unit u then a row tile of x itself), s 0.
+// units for plain rows as well (r0 a row of them, row t then a row tile of x itself), s 0.
 inline uint32_t row_of(uint32_t r0, uint32_t i) {
     if (!HM && !get_arg_val<uint32_t>(2)) {
         const uint32_t ir = i + get_arg_val<uint32_t>(7);
@@ -34,12 +34,6 @@ inline uint32_t row_of(uint32_t r0, uint32_t i) {
 #endif
 #ifndef HP
 #define HP 0      // triatt_ln.head_pitch: head-major outputs at a head pitch of MT + 1 row tiles
-#endif
-#ifndef WB
-#define WB 1      // triatt_ln.WB: rows per writer batch (one flush, one pop); divides 16 and OUT_ROWS
-#endif
-#ifndef BG_L1
-#define BG_L1 0   // triatt_ln.BIAS_L1: HM gathers the bias rows with core loads instead of NOC self-reads
 #endif
 #ifndef NQ
 #define NQ 0      // triatt_ln_b8: the first nq tiles (runtime arg 5: q, k, v) come bfp8 from c_2, the rest bf16 from c_4
@@ -86,20 +80,15 @@ void write_heads(uint32_t r0, uint32_t nrows, uint32_t out_cb, uint32_t tb, uint
     constexpr uint32_t ROW = 32, FACE = 16 * ROW, HALF = 2 * FACE;
     const uint32_t hm = HM ? get_arg_val<uint32_t>(8) : 0;
     const uint32_t stage = HM ? get_write_ptr(tt::CBIndex::c_15) : 0;
-    const uint32_t per = NQ ? nq : NW, per_hi = NW - nq;
-    for (uint32_t i0 = 0; i0 < nrows; i0 += WB) {
-        // WB rows a batch (triatt_ln.WB): one flush and one pop per batch, so up to WB rows of writes are in flight.
-        const uint32_t bw = (nrows - i0 < WB) ? nrows - i0 : WB;
-        cb_wait_front(out_cb, bw * per);
-        if constexpr (NQ) cb_wait_front(hi_cb, bw * per_hi);
-        const uint32_t rd = get_read_ptr(out_cb), rd_hi = NQ ? get_read_ptr(hi_cb) : 0;
-        for (uint32_t i = i0; i < i0 + bw; ++i) {
+    for (uint32_t i = 0; i < nrows; ++i) {
         const uint32_t r = row_of(r0, i);
-        uint32_t src = rd + (i - i0) * per * tb;
+        cb_wait_front(out_cb, NQ ? nq : NW);
+        if constexpr (NQ) cb_wait_front(hi_cb, NW - nq);
+        uint32_t src = get_read_ptr(out_cb);
         constexpr uint32_t P = MT + HP;
         const uint32_t base = (r / MT) * H * P + r % MT;
         for (uint32_t j = 0, n = n0; j < NW && n < n_end; ++j, ++n) {
-            if (NQ && j == nq) src = rd_hi + (i - i0) * per_hi * tb_hi;
+            if (NQ && j == nq) src = get_read_ptr(hi_cb);
             const uint32_t page = base + (n % H) * P;
             const uint32_t s = src;
             src += (NQ && j >= nq) ? tb_hi : tb;
@@ -113,19 +102,9 @@ void write_heads(uint32_t r0, uint32_t nrows, uint32_t out_cb, uint32_t tb, uint
                     if constexpr (HM) {
                         const uint32_t k = (r0 + i) & 15, st = stage + (((r0 + i) >> 4) & 1) * hm * HALF;
                         for (uint32_t h = 0; h < hm; ++h) {
-                            const uint32_t at = s + (h >> 4) * HALF + (h & 15) * ROW, to = st + h * HALF + k * ROW;
-                            if constexpr (BG_L1) {
-                                // the 2 x 32 B by core loads: no NOC round trip, no read barrier
-                                volatile tt_l1_ptr uint32_t* a = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(at);
-                                volatile tt_l1_ptr uint32_t* b = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(to);
-                                for (uint32_t w = 0; w < ROW / 4; ++w) {
-                                    b[w] = a[w];
-                                    b[FACE / 4 + w] = a[FACE / 4 + w];
-                                }
-                            } else {
-                                noc_async_read(get_noc_addr(at), to, ROW);
-                                noc_async_read(get_noc_addr(at + FACE), to + FACE, ROW);
-                            }
+                            const uint32_t at = s + (h >> 4) * HALF + (h & 15) * ROW;
+                            noc_async_read(get_noc_addr(at), st + h * HALF + k * ROW, ROW);
+                            noc_async_read(get_noc_addr(at + FACE), st + h * HALF + FACE + k * ROW, ROW);
                         }
                     } else {
                         noc_async_write_page(r, ob, s);
@@ -133,10 +112,10 @@ void write_heads(uint32_t r0, uint32_t nrows, uint32_t out_cb, uint32_t tb, uint
             }
         }
         if (HM && hm) {
-            if constexpr (!BG_L1) noc_async_read_barrier();
+            noc_async_read_barrier();
             const uint32_t t = r0 + i;
             if ((t & 15) == 15 || i + 1 == nrows) {
-                // the unit's rows k0 .. k of this core: the whole half tile, or that run of rows in both its faces
+                // this core's rows k0 .. k of the unit: the whole half tile, or that run of rows in both its faces
                 const uint32_t u = t >> 4, bt = (u >> 1) / MT, jt = (u >> 1) % MT, k = t & 15;
                 const uint32_t k0 = (r0 > (t & ~15u)) ? r0 & 15 : 0, len = (k + 1 - k0) * ROW;
                 const uint32_t st = stage + (u & 1) * hm * HALF + k0 * ROW;
@@ -152,10 +131,9 @@ void write_heads(uint32_t r0, uint32_t nrows, uint32_t out_cb, uint32_t tb, uint
                 }
             }
         }
-        }
         noc_async_writes_flushed();
-        cb_pop_front(out_cb, bw * per);
-        if constexpr (NQ) cb_pop_front(hi_cb, bw * per_hi);
+        cb_pop_front(out_cb, NQ ? nq : NW);
+        if constexpr (NQ) cb_pop_front(hi_cb, NW - nq);
     }
 }
 

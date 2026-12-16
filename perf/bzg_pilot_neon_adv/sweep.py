@@ -2,7 +2,8 @@
 """triatt_ln kill-tests and writer levers for the Neon advisory (artifacts/agent-arch/triatt-ln-advice.md).
 
 perf/bzg_pipe_sdpa/sweep.py with its own LN table: the same captured cfcb_512 calls (start plain, end TR), replayed
-per config, torch.equal against the default. `clamp4` cuts whole units and caps every core at 4 (64 rows) and skips the rest: its
+per config, torch.equal against the default. The writer levers it tested at 3d229405fa (WB batched flush,
+BIAS_L1 core-load bias gather) measured null and are gone. `clamp4` cuts whole units and caps every core at 4 (64 rows) and skips the rest: its
 output is incomplete by design and only its time counts (Proposal 2's premise). ABL configs skip stages (timing only).
 Outputs are poisoned before each compared call (`poisoned_build`), so an unwritten row fails torch.equal.
 
@@ -44,18 +45,10 @@ S.LN = {
     "split2": {"SPLIT": 2},
     "split4": {"SPLIT": 4},
     "split8": {"SPLIT": 8},
-    "bgl1": {"BIAS_L1": True},
-    "wb4": {"OUT_ROWS": 8, "WB": 4},
-    "wb4_bgl1": {"OUT_ROWS": 8, "WB": 4, "BIAS_L1": True},
-    "wb8_bgl1": {"OUT_ROWS": 16, "WB": 8, "BIAS_L1": True},
-    "split2_bgl1": {"SPLIT": 2, "BIAS_L1": True},
-    "split2_wb4_bgl1": {"SPLIT": 2, "OUT_ROWS": 8, "WB": 4, "BIAS_L1": True},
-    "wb4_bgl1_clamp4": {"SPLIT": 16, "OUT_ROWS": 8, "WB": 4, "BIAS_L1": True, "split_rows": clamp4},
     "abl1": {"ABL": 1},
     "abl2": {"ABL": 2},
     "abl3": {"ABL": 3},
     "abl12": {"ABL": 12},
-    "wb4_bgl1_abl3": {"OUT_ROWS": 8, "WB": 4, "BIAS_L1": True, "ABL": 3},
 }
 
 if __name__ == "__main__":
