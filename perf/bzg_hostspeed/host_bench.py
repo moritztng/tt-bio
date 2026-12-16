@@ -3,6 +3,7 @@
 per-process placement gives it back. One chip per process (TT_VISIBLE_DEVICES), model loaded once.
 
 Arms are switched inside the process between folds, interleaved round by round:
+  asis   leave affinity and threads as launched (validates a launch line: taskset + OMP_NUM_THREADS)
   free   default affinity (every CPU), torch threads at the process default
   core   every thread of the process pinned to one physical core and its SMT sibling (2 CPUs),
          torch intra-op threads 2: the full-Galaxy share (32 chips on 32 cores)
@@ -100,6 +101,19 @@ class CpuClock:
                 "n": len(s), "distinct_cpus": len(self.cpus)}
 
 
+def thread_cpu():
+    """CPU seconds per thread name (comm) of this process."""
+    tick, out = os.sysconf("SC_CLK_TCK"), {}
+    for tid in os.listdir("/proc/self/task"):
+        try:
+            st = Path(f"/proc/self/task/{tid}/stat").read_text()
+        except OSError:
+            continue
+        comm, rest = st[st.index("(") + 1:st.rindex(")")], st[st.rindex(")") + 2:].split()
+        out[comm] = out.get(comm, 0.0) + (int(rest[11]) + int(rest[12])) / tick
+    return out
+
+
 def spinner(cpu, nice):
     return subprocess.Popen([sys.executable, "-c",
                              f"import os; os.sched_setaffinity(0, {{{cpu}}}); os.nice({nice})\nwhile True: pass"])
@@ -150,7 +164,9 @@ def main() -> int:
 
     def setup(arm):
         side = []
-        if arm == "free":
+        if arm == "asis":                           # whatever the launch line set (taskset, OMP_NUM_THREADS)
+            pass
+        elif arm == "free":
             pin_all(all_cpus); torch.set_num_threads(t_default)
         elif arm == "ccd":
             pin_all(ccd_cpus(a.core)); torch.set_num_threads(2)
@@ -171,12 +187,14 @@ def main() -> int:
         side = setup(arm)
         try:
             v0, n0, m0 = thread_stat(me)
+            tc0 = thread_cpu()
             with clocksample.during(period=0.5) as clk, CpuClock(me) as cc:
                 t0, c0, p0 = time.perf_counter(), time.thread_time(), time.process_time()
                 _s, m = one_fold()
                 wall = time.perf_counter() - t0
                 cpu, pcpu = time.thread_time() - c0, time.process_time() - p0
             v1, n1, m1 = thread_stat(me)
+            tc1 = thread_cpu()
         finally:
             for p in side:
                 p.kill(); p.wait()
@@ -184,6 +202,9 @@ def main() -> int:
         rec = {"arm": arm, "wall_s": round(wall, 3), "main_cpu_s": round(cpu, 3), "process_cpu_s": round(pcpu, 3),
                "vol_sw": v1 - v0, "invol_sw": n1 - n0, "migrations": (m1 - m0) if m0 is not None else None,
                "torch_threads": torch.get_num_threads(), "host_mhz": cc.summary(),
+               "affinity": len(os.sched_getaffinity(0)),
+               "thread_cpu_s": dict(sorted(((k, round(v - tc0.get(k, 0.0), 2)) for k, v in tc1.items()
+                                            if v - tc0.get(k, 0.0) >= 0.05), key=lambda kv: -kv[1])),
                "aiclk": {k: cs.get(k) for k in ("median", "min", "max", "n")},
                "loadavg": open("/proc/loadavg").read().split()[:3],
                "cif": [hashlib.sha256(p.read_bytes()).hexdigest()[:16] for p in sorted(struct_dir.glob("*.cif"))]}
