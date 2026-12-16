@@ -8,6 +8,8 @@ d=$HOME/.coworker
 ssh33=$d/scripts/glx33.sh
 mode=${1:?stage, check, time, warm or fold}
 chip=${2:-}
+arm=${3:-b+xy}
+[[ $arm =~ ^(b|xy|b\+x|b\+y|b\+xy|fg(_split8?)?_b(\+xy)?)$ ]] || exit 2
 rev=$(git rev-parse HEAD)
 tree=$root/$rev
 if [[ $mode == stage ]]; then
@@ -24,7 +26,7 @@ if ! grep -Eq "^12-15[[:space:]]+$row([[:space:]]|$)" "$d/state/bzg/HOLDER"; the
 fi
 "$ssh33" 'fuser /dev/tenstorrent/* 2>/dev/null | wc -w; who; tail -3 /mnt/tt-data/pod_lock/claim'
 rc=0
-"$ssh33" "cd $tree && bash perf/bzg_astra/remote.sh $mode $chip" | while IFS= read -r line; do
+"$ssh33" "cd $tree && bash perf/bzg_astra/remote.sh $mode $chip $arm" | while IFS= read -r line; do
     echo "$line"
     if [[ $line =~ ^timing-lock\ (taken|released)\ ([0-9:]+) ]]; then
         printf '| %sZ | %s | %s chip %s | %s |\n' "${BASH_REMATCH[2]}" "$row" "$mode" "$chip" "${BASH_REMATCH[1]}" >> "$d/state/bzg/TIMING-QUEUE.md"

@@ -3,6 +3,7 @@
 set -euo pipefail
 mode=$1
 chip=$2
+arm=$3
 root=/home/ttuser/bzg/bzg-astra-trunk
 [[ $PWD == "$root/"* && $chip =~ ^1[2345]$ && $mode =~ ^(check|time|warm|fold)$ ]] || exit 2
 exec 9>"/tmp/bzg-chip-$chip.lock"
@@ -53,8 +54,8 @@ if [[ $mode == warm || $mode == fold ]]; then
     if [[ $mode == fold ]]; then repeat=6; fi
     out="$PWD/$mode-$chip-$(date -u +%H%M%S)/result.json"
     echo "results=$out"
-    opts=(--tree "$PWD" --model boltz2 --target cfcb --size 512 --trace --steps 200 --samples 1 --recycles 3
-          --label "$mode-$chip" --repeat "$repeat" --ab-attr 'tt_bio.trimul_tail:T1_L1_OUTPUT=b/' --out "$out")
+    opts=(--arm "$arm" --tree "$PWD" --model boltz2 --target cfcb --size 512 --trace --steps 200 --samples 1 --recycles 3
+          --label "$mode-$chip" --repeat "$repeat" --out "$out")
 elif [[ $mode == check ]]; then
     opts=(--check-only --arms)
     case $chip in
@@ -82,6 +83,10 @@ while kill -0 "$job" 2>/dev/null; do
         last_check=$SECONDS
     fi
     if ! guard; then stop_job; exit 91; fi
+    if [[ $mode == fold || $mode == time ]]; then
+        echo "timing-load $(date -u +%T) $(cat /proc/loadavg)"
+        if (( $(cut -d. -f1 /proc/loadavg) >= 10 )); then stop_job; exit 6; fi
+    fi
     sleep 20 &
     timer=$!
     rc=0

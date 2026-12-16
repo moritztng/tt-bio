@@ -1724,6 +1724,7 @@ def fused_tail_ln_cm(xcm, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None
 T1 = False
 MIN_N = 160
 T1_STATS = [0, 0]                 # served, declined
+T1_FG_STATS = [0, 0]              # register gate, register gate with split gather
 T1_MC_STATS = [0]                 # served calls that multicast their weights (T1_MCAST)
 T1_REFUSED = set()                # padded x shapes whose outputs DRAM refused (fused_in_ln)
 T1_WHY = {}                       # decline reason -> calls (tenstorrent._t1_in)
@@ -2404,6 +2405,9 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
         if pair or g == groups - 1:
             if g == groups - 1:
                 T1_STATS[0] += 1
+                if fg:
+                    T1_FG_STATS[0] += 1
+                    T1_FG_STATS[1] += split
                 T1_MC_STATS[0] += mcast
                 MASK_STATS[0] += mask is not None
             yield tuple(outs[:2])
