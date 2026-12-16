@@ -1087,10 +1087,11 @@ _FAST_MODE = False
 #                   `atom_frame`): no pad, frame concat, head split, head join or slice per block (state/opendde-v2/WC/ATOMTX.md)
 #   atom_adaln32    with atom_frame on an fp32 atom stack: each atom AdaLN as `fp32_ln.adaln` (one program for layer_norm
 #                   then addcmul; exact fp32 statistics, so not bit-exact: GATED, state/opendde-v2/WC/ATOMTX.md)
-#   atom_mod        a bf16 atom AdaLN (Boltz-2's atom DiT) as two programs, layer_norm then one addcmul against a
-#                   sigmoid(scale) memoised per rollout beside the (scale, shift) memo, where it ran five (copy to L1,
-#                   layer_norm, sigmoid-multiply, add, copy to DRAM). The product is not rounded before the add, so
-#                   not bit-exact: GATED (state/bzx/DIFFUSE.md P3).
+#   atom_mod        bf16 atom DiT epilogue fusion (Boltz-2): (1) each atom AdaLN as two programs, layer_norm then
+#                   one addcmul against a sigmoid(scale) memoised per rollout beside (scale, shift), replacing five
+#                   (L1 copy, layer_norm, sigmoid-multiply, add, DRAM copy); (2) each atom transition output gate
+#                   sigmoid(s @ W + b) memoised per rollout (like attention s_o) with the gated residual fused into one
+#                   addcmul, replacing linear + sigmoid-multiply + add. Not bit-exact: GATED (state/bzx/DIFFUSE.md P3).
 #   atom_ws         the atom transformer's conditioned transition, linear_b(silu(an a1) * (an a2)), as one
 #                   `pair_swiglu_ws` program (weights in L1, the hidden never leaves the core) where a1, a2, the
 #                   multiply and b ran; bf16 out, cast back to the stream: GATED, state/opendde-v2/WC/ATOMTX.md
@@ -15487,7 +15488,8 @@ class AttentionPairBias(Module):
                 o = ttnn.reshape(o, (o.shape[0], -1, o.shape[3]))
                 o = ttnn.permute(o, (0, 2, 1))
         else:
-            s = ttnn.to_memory_config(s, ttnn.DRAM_MEMORY_CONFIG, dtype=_dtype())
+            if s.memory_config() != ttnn.DRAM_MEMORY_CONFIG or s.dtype != _dtype():
+                s = ttnn.to_memory_config(s, ttnn.DRAM_MEMORY_CONFIG, dtype=_dtype())
             B, K, W, D_S = s.shape
             o = self._atom_kvw(s, z, keys_indexing)
             if o is None:
@@ -18138,7 +18140,7 @@ class AdaLN(Module):
 
     def drop(self):
         """Free the memo, a projection of the last input's conditioning (`tt_bio.account_state`)."""
-        account_state.free(*(self._s_memo or ()), *(self._sig_memo or ())[:1])
+        account_state.free(*(getattr(self, "_s_memo", None) or ()), *(getattr(self, "_sig_memo", None) or ())[:1])
         self._s_memo = self._s_memo_src = self._sig_memo = None
 
     def _settle_weights(self):
@@ -18333,6 +18335,14 @@ class ConditionedTransitionBlock(Module):
         self.b_to_a_weight = self.torch_to_tt("b_to_a.weight")
         self.output_projection_weight = self.torch_to_tt("output_projection.0.weight")
         self.output_projection_bias = self.torch_to_tt("output_projection.0.bias")
+        self._s_o = None
+        self._s_o_src = None
+        account_state.register(self.drop)
+
+    def drop(self):
+        """Free the kept atom transition output gate (`tt_bio.account_state`)."""
+        account_state.free(getattr(self, "_s_o", None))
+        self._s_o = self._s_o_src = None
 
     def _w123(self):
         """gates | swish | a_to_b interleaved for the fc12g kernel's three-product pass, built on first use; None
@@ -18406,13 +18416,27 @@ class ConditionedTransitionBlock(Module):
             ttnn.deallocate(b)
             return out
         if s_out is None:
-            s = ttnn.linear(
-                s,
-                self.output_projection_weight,
-                bias=self.output_projection_bias,
-                compute_kernel_config=self.compute_kernel_config,
-                core_grid=CORE_GRID_MAIN,
-            )
+            if self.atom_level and lever("atom_mod"):
+                if self._s_o is None or self._s_o_src is not s:
+                    account_state.free(self._s_o)
+                    self._s_o = ttnn.linear(
+                        s,
+                        self.output_projection_weight,
+                        bias=self.output_projection_bias,
+                        compute_kernel_config=self.compute_kernel_config,
+                        core_grid=CORE_GRID_MAIN,
+                        activation=mm_sigmoid(self.compute_kernel_config),
+                    )
+                    self._s_o_src = s
+                s_out = self._s_o
+            else:
+                s = ttnn.linear(
+                    s,
+                    self.output_projection_weight,
+                    bias=self.output_projection_bias,
+                    compute_kernel_config=self.compute_kernel_config,
+                    core_grid=CORE_GRID_MAIN,
+                )
         b_a = ttnn.linear(
             b,
             self.b_to_a_weight,
@@ -18443,6 +18467,11 @@ class ConditionedTransitionBlock(Module):
                     ttnn.deallocate(b_a)
                     return out
             s_out = cut = s_out.cut()
+        elif (residual is not None and s_out is not None and lever("adaln_mod")
+              and tuple(s_out.shape) == tuple(b_a.shape)):
+            out = ttnn.addcmul(residual, s_out, b_a, value=1.0, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+            ttnn.deallocate(b_a)
+            return out
         a = (ttnn.multiply(s_out, b_a) if s_out is not None else
              ttnn.multiply_(s, b_a, input_tensor_a_activations=[ttnn.UnaryOpType.SIGMOID]))
         ttnn.deallocate(b_a)
@@ -18572,9 +18601,10 @@ class DiffusionTransformerLayer(Module):
             a_t = self.transition(a, s, large_seq_len=large_seq_len,
                                   cond=None if cond is None else (t_trans, s_o2_pre))
             a = ttnn.add(gate(a), a_t)
-        elif isinstance(s_o2_pre, _ColWin):
+        elif isinstance(s_o2_pre, _ColWin) or (self.atom_level and lever("atom_mod")):
             a = gated(a)
-            a = self.transition(a, s, large_seq_len=large_seq_len, cond=(t_trans, s_o2_pre), residual=a)
+            a = self.transition(a, s, large_seq_len=large_seq_len,
+                                cond=None if cond is None else (t_trans, s_o2_pre), residual=a)
         else:
             a = gated(a)
             a_t = self.transition(a, s, large_seq_len=large_seq_len,
@@ -21484,13 +21514,11 @@ class DiffusionModule(TorchWrapper):
             self.module.release_steps()
             self._clear_cached_attrs(self.module, ("_s_conditioned", "_c_reshaped"))
             for layer in self.module.encoder.layers + self.module.decoder.layers:
-                self._clear_cached_attrs(layer, ("s_o",))
-                layer._s_o_src = None
+                layer.drop()
+                layer.transition.drop()
                 for adaln in (layer.adaln, layer.transition.adaln):
-                    # The pair is owned by the memo; `_s_memo_src` is the caller's `s`
-                    # (`_c_reshaped`, freed just above) so it is dropped, never deallocated.
-                    self._clear_cached_attrs(adaln, ("_s_memo",))
-                    adaln._s_memo_src = None
+                    # Drops `_s_memo`, `_sig_memo` and `_s_memo_src` together (`AdaLN.drop`).
+                    adaln.drop()
 
 
 class MSAModule(TorchWrapper):
@@ -22116,7 +22144,10 @@ class InputAtomEncoderDevice:
         n_tokens = feats["atom_to_token"].shape[-1]
         q = self.transformer(q_tt, c_tt, bias, gather, large_seq_len=n_tokens > SEQ_LEN_MORE_CHUNKING)
         for layer in self.transformer.layers:   # each keeps its gate keyed by c_tt: one fold's, freed here
-            layer.s_o = layer._s_o_src = None
+            layer.drop()
+            layer.transition.drop()
+            layer.adaln.drop()
+            layer.transition.adaln.drop()
         ttnn.deallocate(bias)
         ttnn.deallocate(c_tt)
         q = ttnn.reshape(q, (B, N, D))
