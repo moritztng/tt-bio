@@ -30,8 +30,14 @@ if [[ $mode == stage ]]; then
     exit
 fi
 [[ $mode =~ ^(check|time|warm|fold|grade)$ && $chip =~ ^1[2345]$ ]] || exit 2
-if ! grep -Eq "^12-15[[:space:]]+$row([[:space:]]|$)" "$d/state/bzg/HOLDER"; then
-    echo "Missing assignment for chips 12-15" >&2
+if ! awk -v chip="$chip" -v row="$row" '
+    $2 == row && $1 ~ /^[0-9]+(-[0-9]+)?$/ {
+        n = split($1, bounds, "-")
+        if (bounds[1] + 0 <= chip && chip <= bounds[n] + 0) assigned = 1
+    }
+    END {exit !assigned}
+' "$bzg/HOLDER"; then
+    echo "Missing assignment for chip $chip" >&2
     exit 3
 fi
 "$ssh33" 'fuser /dev/tenstorrent/* 2>/dev/null | wc -w; who; tail -3 /mnt/tt-data/pod_lock/claim'
