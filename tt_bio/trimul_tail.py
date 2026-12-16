@@ -2006,7 +2006,9 @@ T1_B8_CBS = (2, 21, 24, 25)       # a / b on their way out and the gather stagin
 # trimul_t1g8: g_out (c_19 and the DRAM tensor) bfp8 at RFD4's key, Mol-1's c_z 320 / 448 keys and Protenix-v2's
 # c_z 256 (whichever model turns the lever on); T1_G8 forces it on for the benches.
 T1_G8 = False
-T1_G8_KEYS = {(12, 16, 12), (10, 20, 10), (14, 28, 14), (8, 16, 8), (12, 24, 12)}
+T1_G8_KEYS = {(12, 16, 12), (10, 20, 10), (14, 28, 14), (8, 16, 8), (12, 24, 12), (4, 8, 4)}
+# (4, 8, 4) is Boltz-2's trunk key (c_z 128, hidden 128, g_out 128), added so the lever can be priced there;
+# like every other key it does nothing until trimul_t1g8 is on, and Boltz-2 ships with it off.
 # trimul_t1_fgate: p and g of a channel tile in one 2 x 2 matmul block and a = p * sigmoid(g) on the packer's SFPU in
 # DST, no p / g round trip through L1 and no FPU gate multiply (kernels/trimul_in_t1 T1FGATE). Packer sigmoid only.
 # The mask multiply has no room in a 4-tile fp32 DST half, so a masked call qualifies only when the caller says its
