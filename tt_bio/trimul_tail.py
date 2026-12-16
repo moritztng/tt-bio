@@ -2227,6 +2227,7 @@ def _build_t1(x, ln_w, ln_b, wpT, wgT, wgo, outs, grid, ckc, mask, eps, il, nb, 
     eps_bits = struct.unpack("<I", struct.pack("<f", float(eps)))[0]
     acc = lambda t: list(ttnn.TensorAccessorArgs(t).get_compile_time_args())  # noqa: E731
     src = ttnn.KernelDescriptor.SourceType.FILE_PATH
+    fid, approx, _, full = ckc
     d = KERNEL_DIR.parent / "trimul_in_t1"
     m = mask if mask is not None else x
     gm = fg and mask is not None            # the gathers fold the mask, compute and the reader's cuts run unmasked
@@ -2263,7 +2264,6 @@ def _build_t1(x, ln_w, ln_b, wpT, wgT, wgo, outs, grid, ckc, mask, eps, il, nb, 
         + ([kt] + acc(xn) if ln1 == 1 else []) + (acc(mask) if gm else []),
         defines=abl + xout + sp + gmd + ([("T1B8", "1")] if b8 else []), runtime_args=wr,
         common_runtime_args=[0] * (4 if ln1 == 1 or gm else 3), config=ttnn.WriterConfigDescriptor())
-    fid, approx, _, full = ckc
     compute = ttnn.KernelDescriptor(
         kernel_source=str(d / "compute.cpp"), source_type=src, core_ranges=core_grid,
         compile_time_args=[kt, qn, T1_SBW, cmask, _sigpoly(), RNE, ng, q0, ct2, il],
