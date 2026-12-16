@@ -2045,8 +2045,8 @@ def t1_cb_b8(i, w8, b8):
 
 
 def t1_cb_bytes(kt, ct2, ntg, mask, rb=None, nb=None, w8=False, split=False, b8=False, il=None, plan=None, ng=None,
-                qn=None, pre=False):
-    bf, f32 = t1_cb_plan(kt, ct2, ntg, mask, rb, nb, il=il, w8=w8, split=split, b8=b8, plan=plan, ng=ng, qn=qn, pre=pre)
+                qn=None, pre=False, fg=False):
+    bf, f32 = t1_cb_plan(kt, ct2, ntg, mask, rb, nb, il=il, w8=w8, split=split, b8=b8, plan=plan, ng=ng, qn=qn, pre=pre, fg=fg)
     return (sum(t * (MG.tile_bytes(ttnn.bfloat8_b) if t1_cb_b8(i, w8, b8) else BF16_TILE) for i, t in bf)
             + sum(t for _, t in f32) * FP32_TILE)
 
@@ -2321,10 +2321,11 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
     if T1_L1_OUTPUT:
         from .triatt_qkv import _free_l1
         if (pkey != (4, 8, 4) or (B, S) != (1, 512) or groups != 1 or pair or stats is not None
-                or b8 or g8 or w8 or fg or T1_ABL or T1_L1_OUTPUT not in ("a", "b", "g", "ab")
+                or b8 or g8 or w8 or (fg and T1_L1_OUTPUT != "b") or T1_ABL or T1_L1_OUTPUT not in ("a", "b", "g", "ab")
                 or (T1_L1_OUTPUT == "ab" and (split or il != 4))):
             raise ValueError("unsupported T1 placement experiment")
-        cb = t1_cb_bytes(*pkey, mask is not None, nb=nb, split=split, il=il)
+        cb_mask = "gather" if fg and mask is not None else mask is not None
+        cb = t1_cb_bytes(*pkey, cb_mask, nb=nb, split=split, il=il, fg=fg)
         cores = grid[0] * grid[1]
         share = -(-(C * S * S // 1024) // cores) * BF16_TILE
         if cb + share * len(T1_L1_OUTPUT) > _free_l1(device):

@@ -16,7 +16,8 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT), str(ROOT / "perf")]
 
 N, C = 512, 128
-ARMS = ("a", "b", "g", "ab", "dram4", "dram_2x2", "ab_2x2", "fg", "fg_split", "fg_split8")
+ARMS = ("a", "b", "g", "ab", "dram4", "dram_2x2", "ab_2x2",
+        "fg", "fg_split", "fg_split8", "fg_b", "fg_split_b", "fg_split8_b")
 
 
 def emit(event, **record):
@@ -86,7 +87,7 @@ def run(args):
         for ending, mod in enumerate(mods):
             mod.mask01 = True
             ref = reference(torch, weights, z, mask, bool(ending))
-            control = None
+            control = fused_digest = None
             live = []
             for arm in arms:
                 select(T, TT, arm)
@@ -113,6 +114,10 @@ def run(args):
                 ttnn.deallocate(y)
                 if arm == "dram":
                     control = actual
+                if arm.startswith("fg"):
+                    if fused_digest is not None and digest != fused_digest:
+                        raise RuntimeError(f"register gate digest changed in {arm}")
+                    fused_digest = digest
                 diff = actual - z - ref
                 error = float(diff.norm() / ref.norm())
                 emit("check", arm=arm, ending=ending, sha256=digest, rel_rms=error, max_abs=float(diff.abs().max()),
@@ -159,12 +164,12 @@ def run(args):
 def select(engine, tt, arm):
     # The compact plan can lower the contraction K block. Include the same
     # row count in DRAM and a 2x2 output subblock control for each placement.
-    placement = arm.removesuffix("_2x2")
+    placement = arm.removesuffix("_2x2").removesuffix("_b")
     engine.set_trimul_subblock((2, 2) if arm.endswith("_2x2") else None)
     tt.T1_FG = placement.startswith("fg")
     tt.T1_PSIG = int(tt.T1_FG)
     tt.T1_SPLIT = int("split" in placement)
-    tt.T1_L1_OUTPUT = placement if placement in ("a", "b", "g", "ab") else ""
+    tt.T1_L1_OUTPUT = "b" if arm.endswith("_b") else (placement if placement in ("a", "b", "g", "ab") else "")
     tt.T1_ROWS = {"ab": 4, "dram4": 4, "fg_split8": 8}.get(placement, 0)
 
 
