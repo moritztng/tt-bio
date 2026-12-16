@@ -10,7 +10,7 @@ export TT_VISIBLE_DEVICES=0 TT_BIO_LEASE_CARDS=0 TT_BIO_LEASE_HOLDER=worker:bzx-
 cd "$WT" || exit 1
 mkdir -p "$OUT/keep"
 
-for lv in triatt_tail_zt ws_psilu ws_hsplit triatt_head_groups apb_qkvg triatt_sdpa_tail ws_chain triatt_pack_grid; do
+for lv in ws_l1dest triatt_tail_zt ws_psilu ws_hsplit ws_chain triatt_head_groups apb_qkvg triatt_sdpa_tail; do
   name="sw_$lv"
   [ -f "$OUT/$name.done" ] && { echo "[chain4] skip $name"; continue; }
   echo "[chain4] $name start $(date -u +%FT%TZ)"
