@@ -54,15 +54,16 @@ def main():
     placement.ARM = "dram"
     if "--target" not in sys.argv or sys.argv[sys.argv.index("--target") + 1] != "cfcb":
         raise ValueError("binary mask assumption is specific to cfcb")
-    if arm.startswith("fg"):
+    if arm.startswith(("fg", "gm_")):
         tt.T1_FG_KEYS.add((4, 8, 4))
-        eligible = tt.t1_fgate
+        original_input = tt.fused_in_ln
 
-        def cfcb_gate(key, mask, fg=False, mask01=False):
-            binary = mask01 or (tt.T1_FG and key == (4, 8, 4))
-            return eligible(key, mask, fg, binary)
+        def cfcb_input(x, *args, **kwargs):
+            if (tt.T1_FG or tt.T1_GMASK) and tuple(x.shape) == (1, 512, 512, 128):
+                kwargs["mask01"] = True
+            return original_input(x, *args, **kwargs)
 
-        tt.t1_fgate = cfcb_gate
+        tt.fused_in_ln = cfcb_input
 
     # No box-wide inventory or fallback scan. xmodel samples this chip during each prediction.
     baseline._card_info = lambda: {"visible_device": chip}

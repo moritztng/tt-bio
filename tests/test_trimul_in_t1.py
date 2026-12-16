@@ -545,7 +545,7 @@ def test_t1_reuses_descriptors_and_rebinds_buffers(monkeypatch):
     builds, launches = [], []
 
     def build(*args):
-        builds.append(args[-1] is not None)
+        builds.append((args[-2] is not None, args[-1]))
         return dict(kernels=[SimpleNamespace() for _ in range(3)], mc=[], sems=[], cbs=[])
 
     def launch(tensors, program):
@@ -571,7 +571,20 @@ def test_t1_reuses_descriptors_and_rebinds_buffers(monkeypatch):
             assert rd[0] == id(args["x"])
             assert rd[7:] == ([id(stats)] if with_stats else [])
             assert wr == list(map(id, outputs))
-    assert builds == [False, True]
+        mask = _Fake([1, 512, 512])
+        monkeypatch.setattr(TTL, "T1_GMASK", True)
+        monkeypatch.setattr(TTL, "T1_L1_OUTPUT", "b")
+        from tt_bio import triatt_qkv
+        monkeypatch.setattr(triatt_qkv, "_free_l1", lambda dev: L1_ALLOCATOR_BANK)
+        monkeypatch.setattr(TTL, "T1_ROWS", 8)
+        opts = dict(**_args(), grid=(12, 10), ckc=(ttnn.MathFidelity.HiFi3, False, True, False), mask=mask)
+        with pytest.raises(ValueError, match="binary mask"):
+            TTL.fused_in_ln(**opts)
+        for gather in (False, True, False, True):
+            monkeypatch.setattr(TTL, "T1_GMASK", gather)
+            outputs = TTL.fused_in_ln(**opts, mask01=True)
+            assert launches[-1][1] == list(map(id, outputs)) + ([id(mask)] if gather else [])
+    assert builds == [(False, False), (True, False), (False, False), (False, True)]
 
 
 def test_direct_operands_fit_beside_t1(monkeypatch):
