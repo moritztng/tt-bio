@@ -378,8 +378,10 @@ void kernel_main() {
             cb_wait_front(cb_gate, SW);
             reconfig_data_format_srca(cb_acc, cb_gate);
 #else
-            mm_block_init_short(cb_x, cb_w12, false, SW, 1, KT);
-            reconfig_data_format(cb_w12, cb_x);
+            if (j + SW >= NH) {
+                mm_block_init_short(cb_x, cb_w12, false, SW, 1, KT);
+                reconfig_data_format(cb_w12, cb_x);
+            }
             tile_regs_acquire();
 #ifndef WS_NO_FC12
             for (uint32_t k = 0; k < KT; ++k) {

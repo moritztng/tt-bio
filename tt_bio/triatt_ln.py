@@ -103,6 +103,10 @@ _CACHE: dict = {}
 #: (served, declined, served with bfp8 q/k/v, served head-pitched, served with a head-major bias)
 STATS = [0, 0, 0, 0, 0]
 REJECTS: dict = {}
+#: bench/placement override: None follows caller `l1_outs`; string forces subset of "qkvgb" in L1 ("" = DRAM)
+L1_OUTS = None
+#: when True and L1_OUTS includes any of q/k/v/g, omit head_pitch (unnecessary in L1, saves 6% tiles)
+L1_NO_HP = True
 
 
 def _reject(why, x):
@@ -293,7 +297,7 @@ def _build(x, w, ln_w, ln_b, outs, grid, ckc, eps, H, MT, tr, g, nw, cols=None, 
 
 
 def ln_qkvgb_heads(x, ln_w, ln_b, w, ckc, n_heads, head_dim, bias_channels, grid, eps=1e-5, transposed=False,
-                   pitch=False, bias_heads=False):
+                   pitch=False, bias_heads=False, l1_outs=""):
     """`((q, k, v), gate, bias)` of `layer_norm(x)` (of `x^T` with `transposed`) in one kernel, or None
     (nothing allocated).
 
@@ -339,11 +343,16 @@ def ln_qkvgb_heads(x, ln_w, ln_b, w, ckc, n_heads, head_dim, bias_channels, grid
             cols = None
     nq = (4 if gate else 3) * H if cols else 0
     STATS[2] += bool(nq)
-    hp = head_pitch(MT) if pitch and shp[1] == MT * TILE else 0
+    eff_l1 = l1_outs if L1_OUTS is None else L1_OUTS
+    l1_set = set(eff_l1) if (eff_l1 and shp[0] <= 512 and shp[1] <= 512 and nq >= 3 * H
+                             and _lcf(dev) >= 1_300_000) else set()
+    hp = 0 if (L1_NO_HP and (l1_set & {"q", "k", "v", "g"})) else (head_pitch(MT) if pitch and shp[1] == MT * TILE else 0)
     STATS[3] += hp
-    hd = lambda dt: ttnn.allocate_tensor_on_device(ttnn.Shape([shp[0], n_heads, shp[1] + TILE * hp, head_dim]), dt,  # noqa: E731
-                                                   ttnn.TILE_LAYOUT, dev, ttnn.DRAM_MEMORY_CONFIG)
-    outs = [hd(ttnn.bfloat8_b if nq > i * H else ttnn.bfloat16) for i in range(4)]   # q, k, v, g
+    names = ("q", "k", "v", "g")
+    hd = lambda dt, nm: ttnn.allocate_tensor_on_device(  # noqa: E731
+        ttnn.Shape([shp[0], n_heads, shp[1] + TILE * hp, head_dim]), dt, ttnn.TILE_LAYOUT, dev,
+        ttnn.L1_MEMORY_CONFIG if nm in l1_set else ttnn.DRAM_MEMORY_CONFIG)
+    outs = [hd(ttnn.bfloat8_b if nq > i * H else ttnn.bfloat16, names[i]) for i in range(4)]   # q, k, v, g
     hm = bias_channels if (bias_heads and BIAS_HEADS["wormhole" if is_wormhole() else "blackhole"]
                            and shp[0] == shp[1] and shp[0] % TILE == 0) else 0
     if hm and _cb_bytes(K // TILE, plan[1], plan[2], _share(plan[0], transposed, H, bool(nq))) \
@@ -351,8 +360,9 @@ def ln_qkvgb_heads(x, ln_w, ln_b, w, ckc, n_heads, head_dim, bias_channels, grid
         hm = 0
     STATS[4] += bool(hm)
     bshape = [1, bias_channels, shp[0], shp[1]] if hm else [shp[0], shp[1], bias_channels]
-    outs.append(ttnn.allocate_tensor_on_device(ttnn.Shape(bshape), ttnn.bfloat16,
-                                               ttnn.TILE_LAYOUT, dev, ttnn.DRAM_MEMORY_CONFIG))
+    outs.append(ttnn.allocate_tensor_on_device(
+        ttnn.Shape(bshape), ttnn.bfloat16, ttnn.TILE_LAYOUT, dev,
+        ttnn.L1_MEMORY_CONFIG if "b" in l1_set else ttnn.DRAM_MEMORY_CONFIG))
     return _launch(x, w, ln_w, ln_b, outs, grid, ckc, eps, H, MT, bias_channels, plan, cols, hm)
 
 
@@ -363,8 +373,10 @@ def _hp(outs, H, MT):
 def _launch(x, w, ln_w, ln_b, outs, grid, ckc, eps, H, MT, tag, plan, cols=None, hm=0):
     g, nw, tr = plan
     # x's buffer type is in the reader's compile-time args (TensorAccessorArgs): an L1 pair (the ending
-    # block's transpose) must not reuse a DRAM pair's program.
-    key = (x.device().id(), str(x.memory_config().buffer_type), tuple(int(d) for d in x.padded_shape), tuple(int(d) for d in w.padded_shape), H, tag,
+    # block's transpose) must not reuse a DRAM pair's program. Same for each output's buffer type.
+    key = (x.device().id(), str(x.memory_config().buffer_type),
+           tuple(str(o.memory_config().buffer_type) for o in outs),
+           tuple(int(d) for d in x.padded_shape), tuple(int(d) for d in w.padded_shape), H, tag,
            tuple(grid), tuple(str(a) for a in ckc), float(eps), plan, ABL, STAGGER, LN_BLK, OUT_ROWS, RB, LN_SHARE, tuple(LN_SHARE_WIDE.values()), tuple(cols or ()),
            _hp(outs, H, MT), hm)
     entry = _CACHE.get(key)

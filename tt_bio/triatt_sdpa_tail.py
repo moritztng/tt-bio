@@ -42,6 +42,13 @@ TAIL_ABL = 0
 # Optional bench overrides (0 = auto: z^T R=16 up to 512 and 8 above; k_buf=2 on plain / <=512, 1 on 1024 z^T)
 ZT_R_OVERRIDE = 0
 K_BUF_OVERRIDE = 0
+Q_CHUNK_OVERRIDE = 0
+# Bit-exact switches for sdpa_tail (verified 44/44 bit-identical on BH)
+ALIGN1_PLAIN = True
+QK_SEED_SRCB = 3
+SUBEXP_SPLIT = 0
+SUBEXP_XSGATE = True
+QK_TILEWISE_MAX = False
 # Largest S the lever serves. On Blackhole at 1024 the unfused SDPA with `triatt_pack_grid` + `triatt_stream` saves more
 # of the fold than this kernel does (state/opendde-v2/WC/ZPASS.md), so BH stops at 512. On Wormhole at S=768
 # L1 headroom shrinks k_buf/R and regresses +11-15 s/fold (pvd-wh-opendde ab-n768-st3/ab-f768-st3), so WH stops at 512 too.
@@ -131,7 +138,7 @@ def plan_chunks(S: int, B: int, n_groups: int = 6) -> tuple[int, int, int, int] 
     if S % (2 * TILE) != 0 or B % TILE != 0 or S > 1024 or S < 64 or B < 64 or n_groups < 1:
         return None
     k_chunk = S
-    q_chunk = 192 if S > 512 else min(256, S)
+    q_chunk = Q_CHUNK_OVERRIDE if Q_CHUNK_OVERRIDE else (192 if S > 512 else min(256, S))
     q_pf = -(-S // q_chunk)
     if q_pf > n_groups:
         return None
@@ -163,11 +170,12 @@ def zt_r_choices(B: int, batch_pf: int, out_t: bool) -> tuple[int, ...]:
     return tuple(best)
 
 
-def _dram_tile(t, dtypes=(ttnn.bfloat16,)) -> bool:
+def _dram_tile(t, dtypes=(ttnn.bfloat16,), allow_l1: bool = False) -> bool:
     if t.dtype not in dtypes or t.layout != ttnn.TILE_LAYOUT:
         return False
     mc = t.memory_config()
-    return (mc.buffer_type == ttnn.BufferType.DRAM
+    bufs = (ttnn.BufferType.DRAM, ttnn.BufferType.L1) if allow_l1 else (ttnn.BufferType.DRAM,)
+    return (mc.buffer_type in bufs
             and mc.memory_layout == ttnn.TensorMemoryLayout.INTERLEAVED)
 
 
@@ -232,9 +240,13 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
                  page, df)
                 for idx, n, page, df in spec if idx not in _UNUSED_ONE_K_CBS]
 
-    # Pick the largest (k_buf, R) that fits the active board's L1 budget (BH 1,461,760 B; WH 1,395,424 B).
+    # Pick the largest (k_buf, R) that fits the active board's L1 budget (BH 1,461,760 B; WH 1,395,424 B),
+    # capped by live free L1 when any operand is already resident in L1.
     budget = SG.cb_budget(wormhole=is_wormhole())
-    r_choices = (ZT_R_OVERRIDE,) if ZT_R_OVERRIDE in (4, 8, 16) else zt_r_choices(B, batch_pf, out_t)
+    if any(t.memory_config().buffer_type == ttnn.BufferType.L1 for t in (q, k, v, g, mask)):
+        lcf = ttnn.get_memory_view(device, ttnn.BufferType.L1).largest_contiguous_bytes_free_per_bank
+        budget = min(budget, min(lcf) if isinstance(lcf, (list, tuple)) else lcf)
+    r_choices = (ZT_R_OVERRIDE,) if ZT_R_OVERRIDE in (2, 4, 8, 16) else zt_r_choices(B, batch_pf, out_t)
     kb_choices = ((K_BUF_OVERRIDE,) if K_BUF_OVERRIDE in (1, 2)
                   else (1,) if S > 512 and out_t else (2, 1))
     cb_spec = None
@@ -265,7 +277,7 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
     ]
 
     # Build core assignment map: logical (x, y) -> work tuple.
-    b_ranges = _split_mult(B, batch_pf, R if out_t else 8)
+    b_ranges = _split_mult(B, batch_pf, R if out_t else (1 if ALIGN1_PLAIN else 8))
     core_work: dict[tuple[int, int], tuple] = {}
     core_of: dict[tuple[int, int, int], tuple[int, int]] = {}
     group_phys: list[list[tuple[int, int]]] = []
@@ -355,6 +367,14 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
             compute_defs["GATE_PACK_THREAD"] = "1"
     if TAIL_ABL:
         compute_defs["TAIL_ABL"] = str(TAIL_ABL)
+    if QK_SEED_SRCB and mask.dtype == q.dtype and not is_wormhole():
+        compute_defs["QK_SEED_SRCB"] = str(int(QK_SEED_SRCB))
+    if SUBEXP_SPLIT:
+        compute_defs["SUBEXP_SPLIT"] = str(int(SUBEXP_SPLIT))
+        if SUBEXP_XSGATE:
+            compute_defs["ABLATE_XSGATE"] = "1"
+    if QK_TILEWISE_MAX:
+        compute_defs["QK_TILEWISE_MAX"] = "1"
 
     writer_defs = {}
     if not p["fp32_dest_acc"]:
@@ -431,7 +451,8 @@ def sdpa_tail(q, k, v, mask, g, wo, z_in, z_out, scale: float,
     """Run fused SDPA + gated out-projection + residual, returning z_out (or None if declined)."""
     from .tenstorrent import COMPUTE_GRID_MAIN
     grid = tuple(COMPUTE_GRID_MAIN)
-    if (any(not _dram_tile(t, (ttnn.bfloat16, ttnn.bfloat8_b)) for t in (q, k, v, g, mask, wo))
+    if (any(not _dram_tile(t, (ttnn.bfloat16, ttnn.bfloat8_b), allow_l1=True) for t in (q, k, v, g, mask))
+            or not _dram_tile(wo, (ttnn.bfloat16, ttnn.bfloat8_b))
             or any(not _dram_tile(t) for t in (z_in, z_out))):
         STATS[1] += 1
         return None
@@ -451,10 +472,12 @@ def sdpa_tail(q, k, v, mask, g, wo, z_in, z_out, scale: float,
     # Default ckc: HiFi2, math_approx=True, fp32_dest_acc=False (ds=8 SDPA + 1-acquire Wo from 0 + add_z_after
     # matches fp32 f64 parity while unlocking pack-thread gate overlap with FPU Wo matmul).
     ckc = ckc or (ttnn.MathFidelity.HiFi2, True, False, False)
-    key = (B, H, S_raw, S, q.dtype, k.dtype, v.dtype, g.dtype, mask.dtype, wo.dtype,
+    buf_key = tuple(t.memory_config().buffer_type for t in (q, k, v, g, mask))
+    key = (B, H, S_raw, S, q.dtype, k.dtype, v.dtype, g.dtype, mask.dtype, wo.dtype, buf_key,
            int(g.padded_shape[2]), int(mask.padded_shape[2]), int(mask.padded_shape[3]),
            bool(out_t), grid, tuple(str(x) for x in ckc), TAIL_ABL, ZT_R_OVERRIDE, K_BUF_OVERRIDE,
-           bool(GATE_PACK_THREAD_EN), struct.pack("f", float(scale)))
+           Q_CHUNK_OVERRIDE, bool(GATE_PACK_THREAD_EN), bool(ALIGN1_PLAIN), int(QK_SEED_SRCB),
+           int(SUBEXP_SPLIT), bool(SUBEXP_XSGATE), bool(QK_TILEWISE_MAX), struct.pack("f", float(scale)))
     if key not in _CACHE:
         _CACHE[key] = _build(q.device(), q, k, v, mask, g, wo, z_in, z_out, scale, rows, out_t, ckc, grid)
     e = _CACHE[key]

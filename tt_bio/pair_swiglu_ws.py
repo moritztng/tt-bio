@@ -70,6 +70,7 @@ def _ln_budget(t1=False) -> int:
 # perf/bc4_swiglu/mcast_ab.py on wk/bc4-bet-swiglu; Wormhole: perf/spd_m_opendde/wmc_ab.py, OpenDDE's c_z 384 transition
 # 20.95 -> 20.05 ms at 640 tokens, 6.18 -> 5.26 ms at 320, 1000 MHz). False forces the per-core read, for A/B.
 WEIGHTS_MCAST = True
+WFL = True  # writer uses noc_async_writes_flushed() per row + one final barrier (bit-exact)
 
 
 SILU_POLY = 2  # ws5 on WH 1000 MHz: c_z 128 fast 5.64 -> 4.77 ms, c_z 256 13.08 -> 11.28, rel_rms to float64 unchanged
@@ -374,6 +375,8 @@ def pair_swiglu(x, w12, w3, fidelity=ttnn.MathFidelity.HiFi4, defines=(), silu_p
     silu_poly = SILU_POLY if silu_poly is None else silu_poly
     if pack_silu and silu_poly in (1, 2):
         defines = tuple(defines) + (("WS_PACK_SILU", "1"),)
+    if WFL:
+        defines = tuple(defines) + (("WS_WFL", "1"),)
     if l1acc:
         defines = tuple(defines) + (("WS_L1ACC", "1"),)
     if ln is not None and ln[1] is None:
