@@ -46,6 +46,21 @@ CONFIGS = {
     "real_no_ag":       ({"TAIL_ABL": 2}, False),
     "real_no_ag_data":  ({"TAIL_ABL": 16}, False),
 
+    # --- Individual dataflow ablations on PURE DATAFLOW (no compute) ---
+    "df_no_kv":         ({"CORE_ABL": 4 | 2, "TAIL_ABL": 1}, False),
+    "df_no_q":          ({"CORE_ABL": 4 | 1, "TAIL_ABL": 1}, False),
+    "df_no_gread":      ({"CORE_ABL": 4, "TAIL_ABL": 1 | 256}, False),
+    "df_no_z":          ({"CORE_ABL": 4, "TAIL_ABL": 1 | 8 | 64}, False),
+    "df_no_zt_pkt":     ({"CORE_ABL": 4, "TAIL_ABL": 1 | 64}, False),
+    "df_no_zt_cpy":     ({"CORE_ABL": 4, "TAIL_ABL": 1 | 128}, False),
+    "df_no_ag":         ({"CORE_ABL": 4, "TAIL_ABL": 1 | 2}, False),
+    "df_no_ag_data":    ({"CORE_ABL": 4, "TAIL_ABL": 1 | 16}, False),
+    "df_r2":            ({"CORE_ABL": 4, "TAIL_ABL": 1, "ZT_R_OVERRIDE": 2}, False),
+    "df_r8_kb1":        ({"CORE_ABL": 4, "TAIL_ABL": 1, "ZT_R_OVERRIDE": 8, "K_BUF_OVERRIDE": 1}, False),
+    "df_dram_in":       ({"_DRAM_IN": True, "CORE_ABL": 4, "TAIL_ABL": 1}, False),
+    "df_only_reader":   ({"CORE_ABL": 4, "TAIL_ABL": 1 | DF_SKIP}, False),
+    "df_only_writer":   ({"CORE_ABL": 4 | 3, "TAIL_ABL": 1}, False),
+
     # --- Individual compute stage ablations on PURE COMPUTE (no dataflow wait) ---
     "cmp_no_qk":        ({"CORE_ABL": 3 | 8, "TAIL_ABL": DF_SKIP}, False),
     "cmp_no_seed":      ({"CORE_ABL": 3 | 2048, "TAIL_ABL": DF_SKIP}, False),
