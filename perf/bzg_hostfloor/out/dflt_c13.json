@@ -1,0 +1,903 @@
+{
+ "tree": "/home/ttuser/bzg/bzg-host-floor/tt-bio",
+ "target": "cfcb",
+ "size": 512,
+ "ttnn": "0.68.0",
+ "card": "13",
+ "omp": "2",
+ "affinity": [
+  13,
+  45
+ ],
+ "recycling_steps": 3,
+ "sampling_steps": 200,
+ "missing_stages": [],
+ "main_tid": 2496984,
+ "main_ident": 131969116907328,
+ "started": "2026-12-16T15:38:10Z",
+ "folds": [
+  {
+   "tag": "warm0",
+   "fold_s": 9.1,
+   "main_cpu_s": 5.868,
+   "proc_cpu_s": 10.099,
+   "threads_top": [
+    [
+     5.88,
+     2496984,
+     "python"
+    ],
+    [
+     3.2,
+     2499110,
+     "python"
+    ],
+    [
+     0.94,
+     2499139,
+     "python"
+    ]
+   ],
+   "n_threads": 71,
+   "plddt": 0.306341,
+   "cif_sha256": {
+    "cfcb_512.cif": "6e6133453b43e719"
+   },
+   "aiclk": {
+    "median": 1350,
+    "min": 1325,
+    "max": 1350,
+    "n": 5
+   },
+   "loadavg": [
+    "4.77",
+    "8.98",
+    "9.13"
+   ],
+   "stages": {
+    "state.prepare": {
+     "cpu": 0.265,
+     "self_cpu": 0.265,
+     "wall": 0.27,
+     "n": 1
+    },
+    "to_batch": {
+     "cpu": 0.0,
+     "self_cpu": 0.0,
+     "wall": 0.0,
+     "n": 1
+    },
+    "InputEmbedder.forward": {
+     "cpu": 0.494,
+     "self_cpu": 0.494,
+     "wall": 0.494,
+     "n": 1
+    },
+    "TrunkModule.forward": {
+     "cpu": 3.955,
+     "self_cpu": 3.955,
+     "wall": 4.51,
+     "n": 1
+    },
+    "DistogramModule.forward": {
+     "cpu": 0.117,
+     "self_cpu": 0.117,
+     "wall": 0.117,
+     "n": 1
+    },
+    "AtomDiffusion.sample": {
+     "cpu": 0.579,
+     "self_cpu": 0.579,
+     "wall": 3.132,
+     "n": 1
+    },
+    "PairformerModule.forward": {
+     "cpu": 0.036,
+     "self_cpu": 0.036,
+     "wall": 0.141,
+     "n": 1
+    },
+    "ConfidenceModule.forward": {
+     "cpu": 0.248,
+     "self_cpu": 0.212,
+     "wall": 0.361,
+     "n": 1
+    },
+    "write_result": {
+     "cpu": 0.144,
+     "self_cpu": 0.144,
+     "wall": 0.152,
+     "n": 1
+    }
+   }
+  },
+  {
+   "tag": "warm1",
+   "fold_s": 9.11,
+   "main_cpu_s": 5.872,
+   "proc_cpu_s": 10.096,
+   "threads_top": [
+    [
+     5.87,
+     2496984,
+     "python"
+    ],
+    [
+     3.19,
+     2499110,
+     "python"
+    ],
+    [
+     0.92,
+     2499139,
+     "python"
+    ]
+   ],
+   "n_threads": 71,
+   "plddt": 0.306341,
+   "cif_sha256": {
+    "cfcb_512.cif": "6e6133453b43e719"
+   },
+   "aiclk": {
+    "median": 1350,
+    "min": 1331,
+    "max": 1350,
+    "n": 5
+   },
+   "loadavg": [
+    "4.57",
+    "8.80",
+    "9.07"
+   ],
+   "stages": {
+    "state.prepare": {
+     "cpu": 0.262,
+     "self_cpu": 0.262,
+     "wall": 0.268,
+     "n": 1
+    },
+    "to_batch": {
+     "cpu": 0.0,
+     "self_cpu": 0.0,
+     "wall": 0.0,
+     "n": 1
+    },
+    "InputEmbedder.forward": {
+     "cpu": 0.492,
+     "self_cpu": 0.492,
+     "wall": 0.492,
+     "n": 1
+    },
+    "TrunkModule.forward": {
+     "cpu": 3.96,
+     "self_cpu": 3.96,
+     "wall": 4.514,
+     "n": 1
+    },
+    "DistogramModule.forward": {
+     "cpu": 0.116,
+     "self_cpu": 0.116,
+     "wall": 0.116,
+     "n": 1
+    },
+    "AtomDiffusion.sample": {
+     "cpu": 0.58,
+     "self_cpu": 0.58,
+     "wall": 3.135,
+     "n": 1
+    },
+    "PairformerModule.forward": {
+     "cpu": 0.036,
+     "self_cpu": 0.036,
+     "wall": 0.141,
+     "n": 1
+    },
+    "ConfidenceModule.forward": {
+     "cpu": 0.247,
+     "self_cpu": 0.211,
+     "wall": 0.36,
+     "n": 1
+    },
+    "write_result": {
+     "cpu": 0.144,
+     "self_cpu": 0.144,
+     "wall": 0.16,
+     "n": 1
+    }
+   }
+  },
+  {
+   "tag": "warm2",
+   "fold_s": 9.099,
+   "main_cpu_s": 5.861,
+   "proc_cpu_s": 10.087,
+   "threads_top": [
+    [
+     5.87,
+     2496984,
+     "python"
+    ],
+    [
+     3.2,
+     2499110,
+     "python"
+    ],
+    [
+     0.92,
+     2499139,
+     "python"
+    ]
+   ],
+   "n_threads": 71,
+   "plddt": 0.306341,
+   "cif_sha256": {
+    "cfcb_512.cif": "6e6133453b43e719"
+   },
+   "aiclk": {
+    "median": 1331,
+    "min": 1331,
+    "max": 1350,
+    "n": 5
+   },
+   "loadavg": [
+    "4.88",
+    "8.72",
+    "9.04"
+   ],
+   "stages": {
+    "state.prepare": {
+     "cpu": 0.268,
+     "self_cpu": 0.268,
+     "wall": 0.274,
+     "n": 1
+    },
+    "to_batch": {
+     "cpu": 0.0,
+     "self_cpu": 0.0,
+     "wall": 0.0,
+     "n": 1
+    },
+    "InputEmbedder.forward": {
+     "cpu": 0.489,
+     "self_cpu": 0.489,
+     "wall": 0.489,
+     "n": 1
+    },
+    "TrunkModule.forward": {
+     "cpu": 3.959,
+     "self_cpu": 3.959,
+     "wall": 4.516,
+     "n": 1
+    },
+    "DistogramModule.forward": {
+     "cpu": 0.115,
+     "self_cpu": 0.115,
+     "wall": 0.115,
+     "n": 1
+    },
+    "AtomDiffusion.sample": {
+     "cpu": 0.568,
+     "self_cpu": 0.568,
+     "wall": 3.123,
+     "n": 1
+    },
+    "PairformerModule.forward": {
+     "cpu": 0.036,
+     "self_cpu": 0.036,
+     "wall": 0.141,
+     "n": 1
+    },
+    "ConfidenceModule.forward": {
+     "cpu": 0.246,
+     "self_cpu": 0.21,
+     "wall": 0.359,
+     "n": 1
+    },
+    "write_result": {
+     "cpu": 0.145,
+     "self_cpu": 0.145,
+     "wall": 0.16,
+     "n": 1
+    }
+   }
+  }
+ ],
+ "cold": {
+  "tag": "cold",
+  "fold_s": 14.365,
+  "main_cpu_s": 7.685,
+  "proc_cpu_s": 18.999,
+  "threads_top": [
+   [
+    7.68,
+    2496984,
+    "python"
+   ],
+   [
+    3.61,
+    2499110,
+    "python"
+   ],
+   [
+    1.99,
+    2499139,
+    "python"
+   ],
+   [
+    0.49,
+    2498843,
+    "python"
+   ],
+   [
+    0.37,
+    2498835,
+    "python"
+   ],
+   [
+    0.36,
+    2498837,
+    "python"
+   ]
+  ],
+  "n_threads": 71,
+  "plddt": 0.306341,
+  "cif_sha256": {
+   "cfcb_512.cif": "6e6133453b43e719"
+  },
+  "aiclk": {
+   "median": 1350,
+   "min": 1312,
+   "max": 1350,
+   "n": 11
+  },
+  "loadavg": [
+   "4.84",
+   "9.13",
+   "9.18"
+  ],
+  "stages": {
+   "state.prepare": {
+    "cpu": 0.331,
+    "self_cpu": 0.331,
+    "wall": 0.336,
+    "n": 1
+   },
+   "to_batch": {
+    "cpu": 0.0,
+    "self_cpu": 0.0,
+    "wall": 0.0,
+    "n": 1
+   },
+   "InputEmbedder.forward": {
+    "cpu": 0.471,
+    "self_cpu": 0.471,
+    "wall": 0.471,
+    "n": 1
+   },
+   "TrunkModule.forward": {
+    "cpu": 4.85,
+    "self_cpu": 4.85,
+    "wall": 7.102,
+    "n": 1
+   },
+   "DistogramModule.forward": {
+    "cpu": 0.117,
+    "self_cpu": 0.117,
+    "wall": 0.117,
+    "n": 1
+   },
+   "AtomDiffusion.sample": {
+    "cpu": 1.199,
+    "self_cpu": 1.199,
+    "wall": 4.844,
+    "n": 1
+   },
+   "PairformerModule.forward": {
+    "cpu": 0.245,
+    "self_cpu": 0.245,
+    "wall": 0.497,
+    "n": 1
+   },
+   "ConfidenceModule.forward": {
+    "cpu": 0.485,
+    "self_cpu": 0.241,
+    "wall": 0.921,
+    "n": 1
+   },
+   "write_result": {
+    "cpu": 0.144,
+    "self_cpu": 0.144,
+    "wall": 0.155,
+    "n": 1
+   }
+  }
+ },
+ "timing_lock_wait_s": 0.0,
+ "loadavg_at_lock": [
+  "4.84",
+  "9.13",
+  "9.18"
+ ],
+ "ab": [
+  {
+   "tag": "capture0",
+   "fold_s": 9.405,
+   "main_cpu_s": 5.092,
+   "proc_cpu_s": 10.431,
+   "threads_top": [
+    [
+     5.09,
+     2496984,
+     "python"
+    ],
+    [
+     4.26,
+     2499110,
+     "python"
+    ],
+    [
+     0.93,
+     2499139,
+     "python"
+    ]
+   ],
+   "n_threads": 71,
+   "plddt": 0.306341,
+   "cif_sha256": {
+    "cfcb_512.cif": "6e6133453b43e719"
+   },
+   "aiclk": {
+    "median": 1350,
+    "min": 1337,
+    "max": 1350,
+    "n": 5
+   },
+   "loadavg": [
+    "5.61",
+    "8.81",
+    "9.07"
+   ],
+   "stages": {
+    "state.prepare": {
+     "cpu": 0.267,
+     "self_cpu": 0.267,
+     "wall": 0.273,
+     "n": 1
+    },
+    "to_batch": {
+     "cpu": 0.0,
+     "self_cpu": 0.0,
+     "wall": 0.0,
+     "n": 1
+    },
+    "InputEmbedder.forward": {
+     "cpu": 0.492,
+     "self_cpu": 0.492,
+     "wall": 0.492,
+     "n": 1
+    },
+    "TrunkModule.forward": {
+     "cpu": 3.182,
+     "self_cpu": 3.182,
+     "wall": 4.82,
+     "n": 1
+    },
+    "DistogramModule.forward": {
+     "cpu": 0.117,
+     "self_cpu": 0.117,
+     "wall": 0.117,
+     "n": 1
+    },
+    "AtomDiffusion.sample": {
+     "cpu": 0.572,
+     "self_cpu": 0.572,
+     "wall": 3.128,
+     "n": 1
+    },
+    "PairformerModule.forward": {
+     "cpu": 0.036,
+     "self_cpu": 0.036,
+     "wall": 0.141,
+     "n": 1
+    },
+    "ConfidenceModule.forward": {
+     "cpu": 0.249,
+     "self_cpu": 0.213,
+     "wall": 0.362,
+     "n": 1
+    },
+    "write_result": {
+     "cpu": 0.145,
+     "self_cpu": 0.145,
+     "wall": 0.152,
+     "n": 1
+    }
+   },
+   "trunk_trace": true
+  },
+  {
+   "tag": "off1",
+   "fold_s": 9.064,
+   "main_cpu_s": 5.842,
+   "proc_cpu_s": 10.07,
+   "threads_top": [
+    [
+     5.84,
+     2496984,
+     "python"
+    ],
+    [
+     3.2,
+     2499110,
+     "python"
+    ],
+    [
+     0.92,
+     2499139,
+     "python"
+    ]
+   ],
+   "n_threads": 71,
+   "plddt": 0.306341,
+   "cif_sha256": {
+    "cfcb_512.cif": "6e6133453b43e719"
+   },
+   "aiclk": {
+    "median": 1343,
+    "min": 1275,
+    "max": 1350,
+    "n": 5
+   },
+   "loadavg": [
+    "7.41",
+    "9.10",
+    "9.16"
+   ],
+   "stages": {
+    "state.prepare": {
+     "cpu": 0.265,
+     "self_cpu": 0.265,
+     "wall": 0.27,
+     "n": 1
+    },
+    "to_batch": {
+     "cpu": 0.0,
+     "self_cpu": 0.0,
+     "wall": 0.0,
+     "n": 1
+    },
+    "InputEmbedder.forward": {
+     "cpu": 0.486,
+     "self_cpu": 0.486,
+     "wall": 0.486,
+     "n": 1
+    },
+    "TrunkModule.forward": {
+     "cpu": 3.946,
+     "self_cpu": 3.946,
+     "wall": 4.498,
+     "n": 1
+    },
+    "DistogramModule.forward": {
+     "cpu": 0.118,
+     "self_cpu": 0.118,
+     "wall": 0.118,
+     "n": 1
+    },
+    "AtomDiffusion.sample": {
+     "cpu": 0.569,
+     "self_cpu": 0.569,
+     "wall": 3.127,
+     "n": 1
+    },
+    "PairformerModule.forward": {
+     "cpu": 0.037,
+     "self_cpu": 0.037,
+     "wall": 0.141,
+     "n": 1
+    },
+    "ConfidenceModule.forward": {
+     "cpu": 0.237,
+     "self_cpu": 0.2,
+     "wall": 0.349,
+     "n": 1
+    },
+    "write_result": {
+     "cpu": 0.145,
+     "self_cpu": 0.145,
+     "wall": 0.149,
+     "n": 1
+    }
+   },
+   "trunk_trace": false
+  },
+  {
+   "tag": "on1",
+   "fold_s": 9.082,
+   "main_cpu_s": 2.105,
+   "proc_cpu_s": 10.078,
+   "threads_top": [
+    [
+     6.96,
+     2499110,
+     "python"
+    ],
+    [
+     2.11,
+     2496984,
+     "python"
+    ],
+    [
+     0.92,
+     2499139,
+     "python"
+    ]
+   ],
+   "n_threads": 71,
+   "plddt": 0.306341,
+   "cif_sha256": {
+    "cfcb_512.cif": "6e6133453b43e719"
+   },
+   "aiclk": {
+    "median": 1350,
+    "min": 1325,
+    "max": 1350,
+    "n": 5
+   },
+   "loadavg": [
+    "9.18",
+    "9.42",
+    "9.26"
+   ],
+   "stages": {
+    "state.prepare": {
+     "cpu": 0.267,
+     "self_cpu": 0.267,
+     "wall": 0.273,
+     "n": 1
+    },
+    "to_batch": {
+     "cpu": 0.0,
+     "self_cpu": 0.0,
+     "wall": 0.0,
+     "n": 1
+    },
+    "InputEmbedder.forward": {
+     "cpu": 0.492,
+     "self_cpu": 0.492,
+     "wall": 0.492,
+     "n": 1
+    },
+    "TrunkModule.forward": {
+     "cpu": 0.203,
+     "self_cpu": 0.203,
+     "wall": 4.508,
+     "n": 1
+    },
+    "DistogramModule.forward": {
+     "cpu": 0.116,
+     "self_cpu": 0.116,
+     "wall": 0.116,
+     "n": 1
+    },
+    "AtomDiffusion.sample": {
+     "cpu": 0.572,
+     "self_cpu": 0.572,
+     "wall": 3.127,
+     "n": 1
+    },
+    "PairformerModule.forward": {
+     "cpu": 0.038,
+     "self_cpu": 0.038,
+     "wall": 0.14,
+     "n": 1
+    },
+    "ConfidenceModule.forward": {
+     "cpu": 0.236,
+     "self_cpu": 0.198,
+     "wall": 0.347,
+     "n": 1
+    },
+    "write_result": {
+     "cpu": 0.146,
+     "self_cpu": 0.146,
+     "wall": 0.154,
+     "n": 1
+    }
+   },
+   "trunk_trace": true
+  },
+  {
+   "tag": "off2",
+   "fold_s": 9.057,
+   "main_cpu_s": 5.833,
+   "proc_cpu_s": 10.056,
+   "threads_top": [
+    [
+     5.83,
+     2496984,
+     "python"
+    ],
+    [
+     3.2,
+     2499110,
+     "python"
+    ],
+    [
+     0.93,
+     2499139,
+     "python"
+    ]
+   ],
+   "n_threads": 71,
+   "plddt": 0.306341,
+   "cif_sha256": {
+    "cfcb_512.cif": "6e6133453b43e719"
+   },
+   "aiclk": {
+    "median": 1337,
+    "min": 1325,
+    "max": 1350,
+    "n": 5
+   },
+   "loadavg": [
+    "10.95",
+    "9.80",
+    "9.39"
+   ],
+   "stages": {
+    "state.prepare": {
+     "cpu": 0.263,
+     "self_cpu": 0.263,
+     "wall": 0.268,
+     "n": 1
+    },
+    "to_batch": {
+     "cpu": 0.0,
+     "self_cpu": 0.0,
+     "wall": 0.0,
+     "n": 1
+    },
+    "InputEmbedder.forward": {
+     "cpu": 0.486,
+     "self_cpu": 0.486,
+     "wall": 0.486,
+     "n": 1
+    },
+    "TrunkModule.forward": {
+     "cpu": 3.943,
+     "self_cpu": 3.943,
+     "wall": 4.498,
+     "n": 1
+    },
+    "DistogramModule.forward": {
+     "cpu": 0.116,
+     "self_cpu": 0.116,
+     "wall": 0.116,
+     "n": 1
+    },
+    "AtomDiffusion.sample": {
+     "cpu": 0.564,
+     "self_cpu": 0.564,
+     "wall": 3.12,
+     "n": 1
+    },
+    "PairformerModule.forward": {
+     "cpu": 0.038,
+     "self_cpu": 0.038,
+     "wall": 0.141,
+     "n": 1
+    },
+    "ConfidenceModule.forward": {
+     "cpu": 0.24,
+     "self_cpu": 0.202,
+     "wall": 0.351,
+     "n": 1
+    },
+    "write_result": {
+     "cpu": 0.146,
+     "self_cpu": 0.146,
+     "wall": 0.152,
+     "n": 1
+    }
+   },
+   "trunk_trace": false
+  },
+  {
+   "tag": "on2",
+   "fold_s": 9.086,
+   "main_cpu_s": 2.112,
+   "proc_cpu_s": 10.083,
+   "threads_top": [
+    [
+     6.95,
+     2499110,
+     "python"
+    ],
+    [
+     2.12,
+     2496984,
+     "python"
+    ],
+    [
+     0.92,
+     2499139,
+     "python"
+    ]
+   ],
+   "n_threads": 71,
+   "plddt": 0.306341,
+   "cif_sha256": {
+    "cfcb_512.cif": "6e6133453b43e719"
+   },
+   "aiclk": {
+    "median": 1343,
+    "min": 1331,
+    "max": 1350,
+    "n": 5
+   },
+   "loadavg": [
+    "12.30",
+    "10.14",
+    "9.50"
+   ],
+   "stages": {
+    "state.prepare": {
+     "cpu": 0.268,
+     "self_cpu": 0.268,
+     "wall": 0.273,
+     "n": 1
+    },
+    "to_batch": {
+     "cpu": 0.0,
+     "self_cpu": 0.0,
+     "wall": 0.0,
+     "n": 1
+    },
+    "InputEmbedder.forward": {
+     "cpu": 0.489,
+     "self_cpu": 0.489,
+     "wall": 0.489,
+     "n": 1
+    },
+    "TrunkModule.forward": {
+     "cpu": 0.215,
+     "self_cpu": 0.215,
+     "wall": 4.519,
+     "n": 1
+    },
+    "DistogramModule.forward": {
+     "cpu": 0.116,
+     "self_cpu": 0.116,
+     "wall": 0.116,
+     "n": 1
+    },
+    "AtomDiffusion.sample": {
+     "cpu": 0.564,
+     "self_cpu": 0.564,
+     "wall": 3.119,
+     "n": 1
+    },
+    "PairformerModule.forward": {
+     "cpu": 0.038,
+     "self_cpu": 0.038,
+     "wall": 0.141,
+     "n": 1
+    },
+    "ConfidenceModule.forward": {
+     "cpu": 0.241,
+     "self_cpu": 0.203,
+     "wall": 0.352,
+     "n": 1
+    },
+    "write_result": {
+     "cpu": 0.146,
+     "self_cpu": 0.146,
+     "wall": 0.151,
+     "n": 1
+    }
+   },
+   "trunk_trace": true
+  }
+ ]
+}
