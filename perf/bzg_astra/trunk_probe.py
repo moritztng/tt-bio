@@ -62,14 +62,11 @@ def run_triatt(dev, torch, ttnn, T, boltz2, args):
     arms = [
         ("dram", "", 0, 0, 0),
         ("dram_r4", "", 4, 0, 0),
-        ("l1_b_r4", "b", 4, 0, 0),
         ("l1_kv_r4", "kv", 4, 0, 0),
         ("l1_kvb_r4", "kvb", 4, 0, 0),
-        ("l1_qg_r4", "qg", 4, 0, 0),
-        ("l1_qgb_r4", "qgb", 4, 0, 0),
-        ("dram_qc128_r4", "", 4, 128, 0),
+        ("l1_kvb_qc128_r4", "kvb", 4, 128, 0),
         ("l1_qkvb_qc128_r4", "qkvb", 4, 128, 0),
-        ("l1_qkvgb_qc128_r4", "qkvgb", 4, 128, 1),
+        ("l1_kvgb_qc128_r4", "kvgb", 4, 128, 0),
     ]
 
     def set_arm(l1, r, qc, kb):
@@ -175,9 +172,10 @@ def run_transition(dev, torch, ttnn, T, boltz2, args):
     base = ttnn.from_torch(z_t, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16,
                            device=dev, memory_config=ttnn.DRAM_MEMORY_CONFIG)
     arms = [
-        ("dram", False, False),
-        ("l1_xnorm", True, False),
-        ("l1_xnorm_psilu", True, True),
+        ("dram", False, False, False),
+        ("l1_xnorm", True, False, False),
+        ("l1_xnorm_psilu", True, True, False),
+        ("l1_xnorm_psilu_bfc1", True, True, True),
     ]
     with T.lever_scope(set(boltz2.BH_LEVERS_NORMAL)):
         cfg = T.trunk_compute_kernel_config(ttnn.init_device_compute_kernel_config(
@@ -186,8 +184,9 @@ def run_transition(dev, torch, ttnn, T, boltz2, args):
         control = None
         live = []
         for spec in arms:
-            name, l1, ps = spec
+            name, l1, ps, bfc1 = spec
             T.WS_LN_L1 = l1
+            pair_swiglu_ws.WS_BATCH_FC1 = bfc1
             levs = set(boltz2.BH_LEVERS_NORMAL) | ({"ws_psilu"} if ps else set())
             with T.lever_scope(levs):
                 x = ttnn.clone(base)
@@ -210,8 +209,9 @@ def run_transition(dev, torch, ttnn, T, boltz2, args):
 
         samples = {s[0]: [] for s in live}
         for rep in range(args.reps + 1):
-            for name, l1, ps in (live if rep % 2 == 0 else live[::-1]):
+            for name, l1, ps, bfc1 in (live if rep % 2 == 0 else live[::-1]):
                 T.WS_LN_L1 = l1
+                pair_swiglu_ws.WS_BATCH_FC1 = bfc1
                 levs = set(boltz2.BH_LEVERS_NORMAL) | ({"ws_psilu"} if ps else set())
                 with T.lever_scope(levs):
                     xs = [ttnn.clone(base) for _ in range(args.calls)]
@@ -350,27 +350,38 @@ def run_bmm_l1(dev, torch, ttnn, T, boltz2, args):
                            device=dev, memory_config=ttnn.DRAM_MEMORY_CONFIG)
     m = ttnn.from_torch(mask_t, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16,
                         device=dev, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-    # (name, t1_l1_out, bres_split, depth)
+    # (name, t1_l1_out, back_l1, bres_split, depth, tail_split, a_depth, ta_ag)
     arms = [
-        ("dram", "", 0, None),
-        ("b_xy_mm", "b", 0, None),
-        ("a_xy_bres2", "a", 2, 1),
-        ("a_xy_bres4_d1", "a", 4, 1),
-        ("a_xy_bres4_d2", "a", 4, 2),
-        ("a_xy_bres8_d2", "a", 8, 2),
-        ("b_xy_bres4_d2", "b", 4, 2),
+        ("dram", "", "", 0, None, 1, 2, 0),
+        ("b_xy_mm", "b", "xy", 0, None, 1, 2, 0),
+        ("a_xy_bres2_ts1", "a", "xy", 2, 1, 1, 2, 0),
+        ("a_xy_bres2_ts2", "a", "xy", 2, 1, 2, 2, 0),
+        ("a_xy_bres2_ts4", "a", "xy", 2, 1, 4, 2, 0),
+        ("a_xy_bres2_ts4_ag16", "a", "xy", 2, 1, 4, 1, 16),
+        ("a_xy_bres3_d2_ts1", "a", "xy", 3, 2, 1, 1, 16),
+        ("a_xy_bres3_d2_ts4", "a", "xy", 3, 2, 4, 1, 16),
+        ("a_y_bres2_d2_ts4", "a", "y", 2, 2, 4, 1, 16),
     ]
 
-    def set_arm(l1o, sp, dep):
+    def set_arm(l1o, bl1, sp, dep, ts, ad, ag, abl=0):
         if l1o == "":
             PL.select(T, TT, "dram")
             BR.FORCE_SPLIT = 0
             BR.FORCE_DEPTH = None
+            BR.FORCE_TAIL_SPLIT = 1
+            BR.FORCE_A_DEPTH = 2
+            BR.FORCE_TA_AG = 0
+            BR.FORCE_ABL = 0
         else:
             PL.select(T, TT, "ps_split4_n32_mc_b+xy")
             TT.T1_L1_OUTPUT = l1o
+            TT.T1_L1_BACK = bl1
             BR.FORCE_SPLIT = sp
             BR.FORCE_DEPTH = dep
+            BR.FORCE_TAIL_SPLIT = ts
+            BR.FORCE_A_DEPTH = ad
+            BR.FORCE_TA_AG = ag
+            BR.FORCE_ABL = abl
 
     with T.lever_scope(set(boltz2.BH_LEVERS_NORMAL)):
         cfg = T.trunk_compute_kernel_config(ttnn.init_device_compute_kernel_config(
@@ -381,8 +392,8 @@ def run_bmm_l1(dev, torch, ttnn, T, boltz2, args):
             control = None
             live = []
             for spec in arms:
-                name, l1o, sp, dep = spec
-                set_arm(l1o, sp, dep)
+                name, l1o, bl1, sp, dep, ts, ad, ag = spec
+                set_arm(l1o, bl1, sp, dep, ts, ad, ag)
                 br0 = BR.STATS[0]
                 x = ttnn.clone(base)
                 try:
@@ -407,8 +418,8 @@ def run_bmm_l1(dev, torch, ttnn, T, boltz2, args):
                     emit("unserved", ending=ending, arm=name, dbr=dbr)
             samples = {s[0]: [] for s in live}
             for rep in range(args.reps + 1):
-                for name, l1o, sp, dep in (live if rep % 2 == 0 else live[::-1]):
-                    set_arm(l1o, sp, dep)
+                for name, l1o, bl1, sp, dep, ts, ad, ag in (live if rep % 2 == 0 else live[::-1]):
+                    set_arm(l1o, bl1, sp, dep, ts, ad, ag)
                     xs = [ttnn.clone(base) for _ in range(args.calls)]
                     ttnn.synchronize_device(dev)
                     t0 = time.perf_counter_ns()
@@ -454,10 +465,13 @@ def run_t2_probe(dev, torch, ttnn, T, boltz2, args):
     z_base = put(z_t)
     wp, lw, lb = put(wp_t), put(lw_t.reshape(1, C)), put(lb_t.reshape(1, C))
     grid = tuple(T.COMPUTE_GRID_MAIN)
+    TT.T1_L1_BACK = "xy"
     with T.lever_scope(set(boltz2.BH_LEVERS_NORMAL)):
         cfg = T.trunk_compute_kernel_config(ttnn.init_device_compute_kernel_config(
             dev.arch(), math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, packer_l1_acc=True))
         ckc = T._mm_generic.ckc_args(cfg)
+        why = TT.t2_eligible(y_l1, lw, lb, wp, g_dr, z_base)
+        emit("t2_elig", why=why)
         # Test T2 knobs: default, T2_MCAST, T2_PSIG, T2_ZW, and stage ablations (T2_ABL)
         configs = [
             ("default", 0, 0, False, 0),
@@ -479,13 +493,15 @@ def run_t2_probe(dev, torch, ttnn, T, boltz2, args):
             TT.T2_ZW = zw
             TT.T2_ABL = abl
             z = ttnn.clone(z_base)
+            s0 = TT.T2_STATS[0]
             try:
-                TT.fused_tail_ln(y_l1, lw, lb, wp, g_dr, z, ckc, grid)
+                res = TT.fused_tail_ln(y_l1, lw, lb, wp, g_dr, z, ckc, grid)
                 ttnn.synchronize_device(dev)
             except RuntimeError as exc:
                 emit("no_fit", arm=name, err=str(exc)[:180])
                 ttnn.deallocate(z)
                 continue
+            served = TT.T2_STATS[0] - s0
             raw = ttnn.to_torch(z).reshape(z_t.shape).contiguous()
             ttnn.deallocate(z)
             if name == "default":
@@ -505,7 +521,8 @@ def run_t2_probe(dev, torch, ttnn, T, boltz2, args):
                 ts.append((time.perf_counter_ns() - t0) / (1e6 * args.calls))
                 for z in zs:
                     ttnn.deallocate(z)
-            emit("t2_arm", arm=name, ms=round(statistics.median(ts), 4), identical=eq,
+            emit("t2_arm", arm=name, served=served, res_ok=res is not None,
+                 ms=round(statistics.median(ts), 4), identical=eq,
                  max_abs=float((raw.float() - control.float()).abs().max()), mhz=clock,
                  load=round(os.getloadavg()[0], 2))
 
