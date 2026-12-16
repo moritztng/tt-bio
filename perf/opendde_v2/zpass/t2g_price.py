@@ -4,7 +4,7 @@ One TriangleMultiplication at c_z 512 called as the pairformer calls it (perf/op
 and weights) under opendde.BH_NORMAL_LEVERS. Arms, all timing-only bench knobs of the shipped kernels:
   base  the module as served
   nog   trimul_tail.T1_NOG = 1: no T1 launch computes, packs or writes g_out (NG 0, same launches; T2 reads stale g)
-  t2x2  trimul_tail.T2_ABL = 64: T2 runs its p GEMM twice, the K x N contraction the gate GEMM would add to it
+  t2x2  trimul_tail.T2_ABL = 128: T2 runs its p GEMM twice, the K x N contraction the gate GEMM would add to it
   both  nog and t2x2 together: the lever's module as far as the shipped kernels can show it
   ln    trimul_tail.T2_ABL = 1: T2 skips its LayerNorm, an upper bound on what T2_FOLD (four of its five passes) frees
   bothln  nog, T2 with two GEMMs and no LayerNorm: the lever with T2_FOLD, at FOLD's best
@@ -45,8 +45,8 @@ sd = {"norm_in.weight": 1 + 0.1 * torch.randn(C, generator=g), "norm_in.bias": 0
       "norm_out.weight": 1 + 0.1 * torch.randn(C, generator=g), "norm_out.bias": 0.1 * torch.randn(C, generator=g),
       "g_in.weight": r(2 * C, C), "p_in.weight": r(2 * C, C), "g_out.weight": r(C, C), "p_out.weight": r(C, C)}
 sd = {k: v.to(torch.bfloat16).float() for k, v in sd.items()}
-ARMS = [("base", 0, 0, 0), ("nog", 0, 0, 1), ("t2x2", 0, 64, 0), ("both", 0, 64, 1), ("ln", 0, 1, 0),
-        ("bothln", 0, 65, 1)]   # name, T1_ABL, T2_ABL, T1_NOG
+ARMS = [("base", 0, 0, 0), ("nog", 0, 0, 1), ("t2x2", 0, 128, 0), ("both", 0, 128, 1), ("ln", 0, 1, 0),
+        ("bothln", 0, 129, 1)]   # name, T1_ABL, T2_ABL, T1_NOG
 
 
 def emit(rec):
