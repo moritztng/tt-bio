@@ -141,13 +141,30 @@ def main():
     phase_s = {}
     if a.phases:
         import ttnn
+        # A device sync inside begin/end_trace_capture is a TT_FATAL, and the diffusion step is captured
+        # once per fold, so a phase wrapper that fires under the capture kills the run. Flag the capture
+        # the way perf/bzx_census/census.py does and skip the sync (and the sample) while it is on.
+        capturing = {"on": False}
+        _cap = getattr(T, "capture_trace", None)
+        if _cap is not None:
+            def _capture_trace(*args, **kw):
+                capturing["on"] = True
+                try:
+                    return _cap(*args, **kw)
+                finally:
+                    capturing["on"] = False
+            T.capture_trace = _capture_trace
 
         def _sync():
+            if capturing["on"]:
+                return
             d = T.get_device()
             ttnn.synchronize_device(d)
 
         def _timed(key, fn):
             def w(*args, **kw):
+                if capturing["on"]:      # unsynced inside a capture: not a wall, so not counted
+                    return fn(*args, **kw)
                 _sync()
                 t0 = time.perf_counter()
                 try:
