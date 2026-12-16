@@ -48,6 +48,8 @@ S.LN = {
     "split2_bgl1": {"SPLIT": 2, "BIAS_L1": True},
     "split2_wb4_bgl1": {"SPLIT": 2, "OUT_ROWS": 8, "WB": 4, "BIAS_L1": True},
     "wb4_bgl1_clamp4": {"SPLIT": 16, "OUT_ROWS": 8, "WB": 4, "BIAS_L1": True, "split_rows": clamp4},
+    "abl1": {"ABL": 1},
+    "abl2": {"ABL": 2},
     "abl3": {"ABL": 3},
     "abl12": {"ABL": 12},
     "wb4_bgl1_abl3": {"OUT_ROWS": 8, "WB": 4, "BIAS_L1": True, "ABL": 3},
