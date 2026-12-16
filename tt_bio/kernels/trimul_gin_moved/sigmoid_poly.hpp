@@ -54,6 +54,16 @@ __attribute__((always_inline)) inline sfpi::vFloat _sig_t_(sfpi::vFloat x, sfpi:
     return t;
 }
 
+#ifdef T1FG_TRUNC
+// Match the two bf16 packs of the separate projection and sigmoid before
+// multiplying. Truncating the gate logits instead would change the sigmoid.
+__attribute__((always_inline)) inline sfpi::vFloat _t1_bf16_(sfpi::vFloat x) {
+    sfpi::vInt bits = sfpi::reinterpret<sfpi::vInt>(x);
+    bits = bits & static_cast<int>(0xFFFF0000);
+    return sfpi::reinterpret<sfpi::vFloat>(bits);
+}
+#endif
+
 // MUL false: row <- sigmoid(row + GOFF). MUL true: row <- row * sigmoid(row + GOFF), i.e. silu at GOFF 0 and the
 // gate multiply otherwise (trimul_gin_moved's FUSE path: neither product is packed and read back). GOFF is a template
 // argument because the JIT's LTO compiles this out of line, where a runtime DST offset turns every load of it into an
@@ -98,8 +108,13 @@ __attribute__((always_inline)) inline void _sig_rows_() {
         h0 = sfpi::setsgn(h0 * t0, sfpi::vFloat(sfpi::dst_reg[GOFF])) + 0.5f;
         h1 = sfpi::setsgn(h1 * t1, sfpi::vFloat(sfpi::dst_reg[GOFF + 1])) + 0.5f;
         if constexpr (MUL) {
+#ifdef T1FG_TRUNC
+            sfpi::dst_reg[0] = _t1_bf16_(sfpi::dst_reg[0]) * _t1_bf16_(h0);
+            sfpi::dst_reg[1] = _t1_bf16_(sfpi::dst_reg[1]) * _t1_bf16_(h1);
+#else
             sfpi::dst_reg[0] = sfpi::dst_reg[0] * h0;
             sfpi::dst_reg[1] = sfpi::dst_reg[1] * h1;
+#endif
         } else {
             sfpi::dst_reg[0] = h0;
             sfpi::dst_reg[1] = h1;

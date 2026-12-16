@@ -18,7 +18,8 @@ sys.path[:0] = [str(ROOT), str(ROOT / "perf")]
 N, C = 512, 128
 # Keep placement and K blocking fixed. Vary work per core, the second gather
 # engine, tiles per barrier, then the source of resident weights.
-SCHEDULES = ("rows8", "split", "split8", "split8_n8", "split8_n8_mc", "split4_n8_mc", "fg_split8_n8_mc")
+SCHEDULES = ("rows8", "split", "split8", "split8_n8", "split8_n8_mc", "split4_n8_mc",
+             "fg_split8_n8_mc", "fgq_split8_n8_mc", "ps_split8_n8_mc", "mc")
 SCHEDULE_ARMS = tuple(f"{name}_b+xy" for name in SCHEDULES)
 ARMS = ("a", "b", "g", "ab", "dram4", "dram_2x2", "ab_2x2",
         "fg", "fg_split", "fg_split8", "fg_b", "fg_split_b", "fg_split8_b",
@@ -29,9 +30,14 @@ def counters(tt):
     return tt.T1_STATS[0], tt.T2_STATS[0], *tt.T1_FG_STATS, tt.T1_MC_STATS[0]
 
 
+def multicast(arm):
+    # Main now multicasts the (4, 8, 4) weights at 512, including the control.
+    return arm == "dram" or arm.startswith("mc_") or "_mc" in arm
+
+
 def verify_dispatch(tt, before, arm, calls):
     actual = tuple(end - start for end, start in zip(counters(tt), before))
-    expected = (calls, calls, calls * arm.startswith("fg"), calls * ("split" in arm), calls * ("_mc" in arm))
+    expected = (calls, calls, calls * arm.startswith("fg"), calls * ("split" in arm), calls * multicast(arm))
     if actual != expected:
         raise RuntimeError(f"{arm} input/output/register/split/multicast counts {actual}, expected {expected}")
     return actual
@@ -132,7 +138,7 @@ def run(args):
                 ttnn.deallocate(y)
                 if arm == "dram":
                     control = actual
-                if arm.startswith("fg"):
+                if arm == "fg" or arm.startswith("fg_"):
                     if fused_digest is not None and digest != fused_digest:
                         raise RuntimeError(f"register gate digest changed in {arm}")
                     fused_digest = digest
@@ -140,7 +146,7 @@ def run(args):
                 error = float(diff.norm() / ref.norm())
                 emit("check", arm=arm, ending=ending, sha256=digest, rel_rms=error, max_abs=float(diff.abs().max()),
                      identical=torch.equal(actual, control), rows=TT.t1_rows(32, 256, grid[0] * grid[1]))
-                if not error < 0.03 or (not arm.startswith(("ab", "fg")) and not torch.equal(actual, control)):
+                if not error < 0.03 or (arm != "fg" and not arm.startswith(("ab", "fg_")) and not torch.equal(actual, control)):
                     raise RuntimeError(f"incorrect result in {arm}")
                 live.append(arm)
             del ref, actual, diff, control
@@ -181,6 +187,7 @@ def run(args):
 def select(engine, tt, arm):
     # The compact plan can lower the contraction K block. Include the same
     # row count in DRAM and a 2x2 output subblock control for each placement.
+    tt.T1_MCAST = int(multicast(arm))
     arm, _, back = arm.partition("+")
     if arm in ("x", "y", "xy"):
         arm, back = "dram", arm
@@ -188,9 +195,10 @@ def select(engine, tt, arm):
     placement = arm.removesuffix("_2x2").removesuffix("_b")
     engine.set_trimul_subblock((2, 2) if arm.endswith("_2x2") else None)
     tt.T1_FG = placement.startswith("fg")
-    tt.T1_PSIG = int(tt.T1_FG)
+    tt.T1_FG_TRUNC = placement.startswith("fgq_")
+    tt.T1_PSIG = int(tt.T1_FG or placement.startswith("ps_"))
+    placement = placement.removeprefix("ps_").removeprefix("fgq_")
     tt.T1_SPLIT = int("split" in placement)
-    tt.T1_MCAST = int("_mc" in placement)
     tt.T1_NB = 8 if "_n8" in placement else 0
     placement = placement.removesuffix("_mc").removesuffix("_n8")
     tt.T1_L1_OUTPUT = "b" if arm.endswith("_b") else (placement if placement in ("a", "b", "g", "ab") else "")
