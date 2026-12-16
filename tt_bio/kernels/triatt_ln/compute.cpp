@@ -39,6 +39,9 @@ constexpr uint32_t ABL = get_compile_time_arg_val(3);
 #ifndef LNS
 #define LNS 0  // triatt_ln.LN_SHARE: G; this core norms rows i % G == runtime arg 2 and takes the others' xn in c_5
 #endif
+#ifndef OPT_CMP
+#define OPT_CMP 0  // 1: skip redundant per-block pack_reconfig and end-of-row transpose_bias mm_init
+#endif
 constexpr uint32_t SBW = 4;                              // fp32 half-sync DST holds 4 tiles
 constexpr uint32_t NFULL = NW / SBW * SBW;
 
@@ -67,7 +70,7 @@ struct LnCbs {
 // HM: the bias tile is packed bf16 to c_18 and comes back through the unpacker's transpose, so it leaves exactly
 // as the permute would have left it. transpose_wh_dest in DST after the matmul moved q, k, v and g as well as the
 // bias (perf/mol1_triattn/bh_diag.py): it stalls on a srcA valid the matmul does not leave and clears the next one.
-ALWI void transpose_bias(uint32_t a_cb, uint32_t cb, uint32_t slot) {
+ALWI void transpose_bias(uint32_t a_cb, uint32_t cb, uint32_t slot, bool reinit_mm) {
     cb_wait_front(bias_cb, 1);
     transpose_wh_init_short(bias_cb);
     tile_regs_acquire();
@@ -77,8 +80,10 @@ ALWI void transpose_bias(uint32_t a_cb, uint32_t cb, uint32_t slot) {
     pack_tile<true>(0, cb, slot);
     tile_regs_release();
     cb_pop_front(bias_cb, 1);
-    mm_block_init_short(a_cb, w_cb, false, SBW, 1, Kt);   // the next full block's; a tail inits its own
-    reconfig_data_format(w_cb, a_cb);
+    if (reinit_mm) {
+        mm_block_init_short(a_cb, w_cb, false, SBW, 1, Kt);   // the next full block's; a tail inits its own
+        reconfig_data_format(w_cb, a_cb);
+    }
 }
 
 template <uint32_t W>
@@ -95,15 +100,30 @@ ALWI void project(uint32_t a_cb, uint32_t n0, uint32_t nq, uint32_t bi) {
     tile_regs_wait();
     // nq is a multiple of SBW, so a block never straddles the two buffers
     const uint32_t cb = NQ && n0 >= nq ? (uint32_t)tt::CBIndex::c_4 : out_cb, at = NQ && n0 >= nq ? n0 - nq : n0;
-    if constexpr (NQ) pack_reconfig_data_format(cb);
+    if constexpr (NQ) {
+        if constexpr (!OPT_CMP) {
+            pack_reconfig_data_format(cb);
+        } else if (n0 == nq) {
+            pack_reconfig_data_format(cb);
+        }
+    }
     for (uint32_t i = 0; i < W; ++i) {
-        if (HM && i == b) pack_tile<true>(i, bias_cb, 0);
-        else pack_tile<true>(i, cb, at + i);
+        if (HM && i == b) {
+            if constexpr (OPT_CMP && NQ) {
+                if (cb == out_cb) pack_reconfig_data_format(bias_cb);
+            }
+            pack_tile<true>(i, bias_cb, 0);
+            if constexpr (OPT_CMP && NQ) {
+                if (cb == out_cb) pack_reconfig_data_format(cb);
+            }
+        } else {
+            pack_tile<true>(i, cb, at + i);
+        }
     }
     tile_regs_release();
     if (HM && b < W) {
         cb_push_back(bias_cb, 1);
-        transpose_bias(a_cb, cb, at + b);
+        transpose_bias(a_cb, cb, at + b, !OPT_CMP || (n0 + W < NW));
     }
 }
 

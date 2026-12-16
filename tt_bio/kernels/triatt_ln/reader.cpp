@@ -17,8 +17,23 @@
 #ifndef ABL_R
 #define ABL_R 0   // bench-only (triatt_ln.ABL bit 8): skip the DRAM reads of x
 #endif
+#ifndef ABL_RW
+#define ABL_RW 0  // bench-only (triatt_ln.ABL bit 16): skip the DRAM reads of w/gamma/beta
+#endif
+#ifndef R_PACE
+#define R_PACE 0  // tiles per noc_async_read_barrier in x reads (0 = whole burst)
+#endif
+#ifndef W_PACE
+#define W_PACE 0  // tiles per noc_async_read_barrier in weight reads (0 = whole burst)
+#endif
+#ifndef TR_SHUF_PACE
+#define TR_SHUF_PACE 0  // local L1 shuffle reads per noc_async_read_barrier in TR mode (0 = whole burst)
+#endif
+#ifndef R_ROT
+#define R_ROT 0   // rotate weight/x channel reads across cores to break DRAM bank lockstep
+#endif
 #ifndef HM
-#define HM 0      // triatt_ln.BIAS_HEADS: plain rows run in TR's 16-row units too (writer.cpp row_of), r0 is a unit
+#define HM 0      // triatt_ln.BIAS_HEADS: plain rows run in TR's 16-row units too (writer.cpp row_of), r0 a row of them
 #endif
 #include "ttnn/kernel/dataflow/generate_reduce_scaler.hpp"
 
@@ -62,15 +77,42 @@ void kernel_main() {
     cb_reserve_back(beta_cb, Kt);
     const uint32_t n0 = get_arg_val<uint32_t>(4);
     const uint32_t nw = (NWF - n0 < NW) ? NWF - n0 : NW;
-    uint32_t w = get_write_ptr(w_cb);
-    for (uint32_t k = 0; k < Kt; ++k)
-        for (uint32_t j = 0; j < NW; ++j, w += wb)
-            if (j < nw) noc_async_read_page(k * NWF + n0 + j, wt, w);
-    w = get_write_ptr(gamma_cb);
-    for (uint32_t t = 0; t < Kt; ++t, w += wb) noc_async_read_page(t, gm, w);
-    w = get_write_ptr(beta_cb);
-    for (uint32_t t = 0; t < Kt; ++t, w += wb) noc_async_read_page(t, bt, w);
-    noc_async_read_barrier();
+    const uint32_t rot = (r0 >> 4) + (r0 & 15);
+    const uint32_t w_base = get_write_ptr(w_cb);
+    if constexpr (!ABL_RW) {
+        uint32_t w_inflight = 0;
+        const uint32_t j_off = R_ROT ? (rot % (nw ? nw : 1)) : 0;
+        const uint32_t k_off = R_ROT ? (rot % Kt) : 0;
+        for (uint32_t kk = 0; kk < Kt; ++kk) {
+            const uint32_t k = R_ROT ? ((kk + k_off) >= Kt ? (kk + k_off - Kt) : (kk + k_off)) : kk;
+            for (uint32_t jj = 0; jj < nw; ++jj) {
+                const uint32_t j = R_ROT ? ((jj + j_off) >= nw ? (jj + j_off - nw) : (jj + j_off)) : jj;
+                noc_async_read_page(k * NWF + n0 + j, wt, w_base + (k * NW + j) * wb);
+                if constexpr (W_PACE > 0) {
+                    if (++w_inflight == W_PACE) { noc_async_read_barrier(); w_inflight = 0; }
+                }
+            }
+        }
+        uint32_t w = get_write_ptr(gamma_cb);
+        for (uint32_t t = 0; t < Kt; ++t, w += wb) {
+            noc_async_read_page(t, gm, w);
+            if constexpr (W_PACE > 0) {
+                if (++w_inflight == W_PACE) { noc_async_read_barrier(); w_inflight = 0; }
+            }
+        }
+        w = get_write_ptr(beta_cb);
+        for (uint32_t t = 0; t < Kt; ++t, w += wb) {
+            noc_async_read_page(t, bt, w);
+            if constexpr (W_PACE > 0) {
+                if (++w_inflight == W_PACE) { noc_async_read_barrier(); w_inflight = 0; }
+            }
+        }
+        if constexpr (W_PACE > 0) {
+            if (w_inflight) noc_async_read_barrier();
+        } else {
+            noc_async_read_barrier();
+        }
+    }
     cb_push_back(w_cb, Kt * NW);
     cb_push_back(gamma_cb, Kt);
     cb_push_back(beta_cb, Kt);
@@ -80,43 +122,91 @@ void kernel_main() {
         const uint32_t MT = get_arg_val<uint32_t>(3);        // row tiles per b = column tiles of z
         const uint32_t stage = get_write_ptr(tt::CBIndex::c_3);
         auto row = [](uint32_t r) { return ((r >> 4) * 2) * FACE + (r & 15) * ROW; };
-        for (uint32_t u = r0; u < r0 + nrows; ++u) {
+        // Rows t = r0 .. r0 + nrows - 1 (16 a unit, row k = t % 16 of unit u = t / 16; triatt_ln.SPLIT): a core's
+        // range may start and end inside a unit, in whole 2-row (64 B) pieces, so it reads rows k0 .. k1 - 1 of each
+        // half tile. A segment's rows land at ring offsets past the reservation, wrapped by hand, and go out one row
+        // (Kt pages) a push, so every push lands on or before the ring's end as cb_push_back requires.
+        const uint32_t t_end = r0 + nrows, lim = get_local_cb_interface(x_cb).fifo_limit;
+        const uint32_t ring = get_local_cb_interface(x_cb).fifo_size;
+        const uint32_t n_off = R_ROT ? (rot % Kt) : 0;
+        for (uint32_t t = r0; t < t_end;) {
+            const uint32_t u = t >> 4, k0 = t & 15, k1 = (t_end - (t - k0) < 16) ? t_end - (t - k0) : 16, nk = k1 - k0;
             const uint32_t half = u & 1, jt = (u >> 1) % MT, bt = (u >> 1) / MT;
-            cb_reserve_back(x_cb, 16 * Kt);
+            cb_reserve_back(x_cb, nk * Kt);
             const uint32_t dst = get_write_ptr(x_cb);
-            for (uint32_t n = 0; n < Kt; ++n) {
-                for (uint32_t q = 0; q < 32; ++q)
-                    if constexpr (!ABL_R)
-                        noc_async_read(x.get_noc_addr(((jt * 32 + q) * MT + bt) * Kt + n) + half * HALF, stage + q * HALF, HALF);
-                noc_async_read_barrier();
-                for (uint32_t k = 0; k < 16; ++k) {
-                    const uint32_t tile = dst + (k * Kt + n) * tb;
+            for (uint32_t nn = 0; nn < Kt; ++nn) {
+                const uint32_t n = R_ROT ? ((nn + n_off) >= Kt ? (nn + n_off - Kt) : (nn + n_off)) : nn;
+                uint32_t r_inflight = 0;
+                for (uint32_t q = 0; q < 32; ++q) {
+                    if constexpr (ABL_R) continue;
+                    const uint64_t src = x.get_noc_addr(((jt * 32 + q) * MT + bt) * Kt + n) + half * HALF + k0 * ROW;
+                    if (nk == 16) {
+                        noc_async_read(src, stage + q * HALF, HALF);
+                    } else {
+                        noc_async_read(src, stage + q * HALF + k0 * ROW, nk * ROW);
+                        noc_async_read(src + FACE, stage + q * HALF + FACE + k0 * ROW, nk * ROW);
+                    }
+                    if constexpr (R_PACE > 0) {
+                        if (++r_inflight == R_PACE) { noc_async_read_barrier(); r_inflight = 0; }
+                    }
+                }
+                if constexpr (R_PACE > 0) {
+                    if (r_inflight) noc_async_read_barrier();
+                } else {
+                    noc_async_read_barrier();
+                }
+                uint32_t s_inflight = 0;
+                for (uint32_t k = k0; k < k1; ++k) {
+                    uint32_t tile = dst + ((k - k0) * Kt + n) * tb;
+                    if (tile >= lim) tile -= ring;
                     for (uint32_t q = 0; q < 32; ++q) {
                         const uint32_t src = stage + q * HALF + k * ROW;
                         noc_async_read(get_noc_addr(src), tile + row(q), ROW);
                         noc_async_read(get_noc_addr(src + FACE), tile + row(q) + FACE, ROW);
+                        if constexpr (TR_SHUF_PACE > 0) {
+                            s_inflight += 2;
+                            if (s_inflight >= TR_SHUF_PACE) { noc_async_read_barrier(); s_inflight = 0; }
+                        }
                     }
                 }
-                noc_async_read_barrier();
+                if constexpr (TR_SHUF_PACE > 0) {
+                    if (s_inflight) noc_async_read_barrier();
+                } else {
+                    noc_async_read_barrier();
+                }
             }
-            cb_push_back(x_cb, 16 * Kt);
+            for (uint32_t k = 0; k < nk; ++k) cb_push_back(x_cb, Kt);
+            t += nk;
         }
         return;
     }
     // Row i is row tile r0 + (i + s) % nrows (runtime arg 5, triatt_ln.STAGGER), as writer.cpp row_of.
     const uint32_t s = get_arg_val<uint32_t>(5);
+    const uint32_t t_off = R_ROT ? (rot % Kt) : 0;
     auto read_rows = [&](uint32_t i, uint32_t n, uint32_t step) {
         cb_reserve_back(x_cb, n * Kt);
-        uint32_t dst = get_write_ptr(x_cb);
-        for (uint32_t k = 0; k < n; ++k) {
+        uint32_t dst_row = get_write_ptr(x_cb);
+        uint32_t r_inflight = 0;
+        for (uint32_t k = 0; k < n; ++k, dst_row += Kt * tb) {
             uint32_t ir = i + k * step + s;
             if (ir >= nrows) ir -= nrows;
-            const uint32_t MT = get_arg_val<uint32_t>(3), u = r0 + ir / 16;
-            const uint32_t page = (HM ? ((u >> 1) / MT * 32 + (u & 1) * 16 + ir % 16) * MT + (u >> 1) % MT : r0 + ir) * Kt;
-            for (uint32_t t = 0; t < Kt; ++t, dst += tb)
-                if constexpr (!ABL_R) noc_async_read_page(page + t, x, dst);
+            const uint32_t MT = get_arg_val<uint32_t>(3), t_idx = r0 + ir, u = t_idx >> 4;
+            const uint32_t page = (HM ? ((u >> 1) / MT * 32 + (u & 1) * 16 + (t_idx & 15)) * MT + (u >> 1) % MT : r0 + ir) * Kt;
+            for (uint32_t tt_i = 0; tt_i < Kt; ++tt_i) {
+                const uint32_t t = R_ROT ? ((tt_i + t_off) >= Kt ? (tt_i + t_off - Kt) : (tt_i + t_off)) : tt_i;
+                if constexpr (!ABL_R) {
+                    noc_async_read_page(page + t, x, dst_row + t * tb);
+                    if constexpr (R_PACE > 0) {
+                        if (++r_inflight == R_PACE) { noc_async_read_barrier(); r_inflight = 0; }
+                    }
+                }
+            }
         }
-        noc_async_read_barrier();
+        if constexpr (R_PACE > 0) {
+            if (r_inflight) noc_async_read_barrier();
+        } else {
+            noc_async_read_barrier();
+        }
         cb_push_back(x_cb, n * Kt);
     };
     const uint32_t lns = get_arg_val<uint32_t>(6);
