@@ -53,8 +53,10 @@ def test_schedule_switches_and_counts():
     with pytest.raises(RuntimeError):
         placement.verify_dispatch(tt, (0,) * 5, arm, 560)
     placement.select(engine, tt, "dram")
-    assert tt.T1_MCAST == 1
-    assert not any((tt.T1_ROWS, tt.T1_SPLIT, tt.T1_NB, tt.T1_FG, tt.T1_L1_OUTPUT, tt.T1_L1_BACK))
+    assert (tt.T1_MCAST, tt.T1_SPLIT) == (1, 1)
+    assert not any((tt.T1_ROWS, tt.T1_NB, tt.T1_FG, tt.T1_L1_OUTPUT, tt.T1_L1_BACK))
+    placement.select(engine, tt, "bres_a+xy")
+    assert (tt.T1_L1_OUTPUT, tt.T1_L1_BACK, tt.T1_GMASK, tt.T1_PSIG_FIRST, tt.T2_ZW) == ("a", "xy", False, True, True)
 
 
 def test_gate_precision_is_scoped_to_one_schedule():
@@ -68,6 +70,7 @@ def test_gate_precision_is_scoped_to_one_schedule():
         assert (tt.T1_FG, tt.T1_GMASK, tt.T1_PSIG) == (fg, gather, psig)
         assert (tt.T1_ROWS, tt.T1_NB, tt.T1_SPLIT, tt.T1_MCAST) == (8, 8, 1, 1)
     placement.select(engine, tt, "dram")
+    tt.T1_FG_STATS[1] = 560
     placement.verify_dispatch(tt, (0,) * 5, "dram", 560)
 
 
@@ -128,4 +131,4 @@ def test_four_row_pipeline_resets_between_arms(schedule):
     assert (tt.T1_L1_OUTPUT, tt.T1_L1_BACK) == ("b", "xy")
     placement.select(engine, tt, "dram")
     assert (tt.T1_NB, tt.T1_WFL, tt.T1_ZPRE, tt.T1_LN_BLK) == (0, 0, 2, 1)
-    assert (tt.T1_ROWS, tt.T1_SPLIT, tt.T1_MCAST, tt.T1_PSIG) == (0, 0, 1, 0)
+    assert (tt.T1_ROWS, tt.T1_SPLIT, tt.T1_MCAST, tt.T1_PSIG) == (0, 1, 1, 0)

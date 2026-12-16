@@ -34,7 +34,7 @@ def validate_pairs(folds, arm):
 
 def main():
     chip = os.environ["TT_VISIBLE_DEVICES"]
-    if chip not in {"12", "13", "14", "15"}:
+    if chip not in {"0", "2", "3", "10", "12", "13", "14", "15"}:
         raise ValueError("one assigned chip required")
     sys.path[:0] = [str(ROOT), str(ROOT / "perf"), str(ROOT / "scripts/gpu_vs_tt")]
     from tt_bio.main import ensure_p300_mesh_descriptor
@@ -90,7 +90,7 @@ def main():
             expected = 528 if arm_name.startswith(("gm_", "fg")) else 0
             if (masked, moved) != (528, expected):
                 raise RuntimeError(f"{arm_name} masked={masked} gathered={moved}, expected 528/{expected}")
-            if arm_name == "gm_bres_a+xy" and bres != 560:
+            if arm_name in ("gm_bres_a+xy", "bres_a+xy") and bres != 560:
                 raise RuntimeError(f"{arm_name} bmm_res served={bres}, expected 560")
             counts = placement.verify_dispatch(tt, before, arm_name, 560)
             print(f"placement={arm_name} served={counts[:2]} fused={counts[2:4]} multicast={counts[4]} gathered={moved}/{masked} bres={bres}", flush=True)

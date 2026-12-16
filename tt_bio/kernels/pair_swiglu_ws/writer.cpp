@@ -66,7 +66,11 @@ void kernel_main() {
             noc_async_write_page(r * CT + c, sb, rb);
         }
 #endif
+#ifdef WS_WFL
         noc_async_writes_flushed();
+#else
+        noc_async_write_barrier();
+#endif
         cb_pop_front(cb_out, CT);
 #if defined(WS_RES32) && !defined(WS_RES_NOCOPY) && !defined(WS_GRES)
         cb_pop_front(cb_outb, CT);
@@ -97,7 +101,11 @@ void kernel_main() {
 #endif
                 }
             }
-            noc_async_writes_flushed();
+    #ifdef WS_WFL
+        noc_async_writes_flushed();
+#else
+        noc_async_write_barrier();
+#endif
             cb_pop_front(cb_pb, 1);
         }
 #endif

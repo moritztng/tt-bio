@@ -8,8 +8,8 @@ import sys
 from perf.bzg_astra import placement
 
 ROOT = placement.ROOT
-KNOBS = ("T1_ROWS", "T1_SPLIT", "T1_NB", "T1_MCAST", "T1_FG", "T1_GMASK", "T1_PSIG",
-         "T1_WFL", "T1_ZPRE", "T1_LN_BLK", "T1_L1_OUTPUT", "T1_L1_BACK", "T2_MCAST")
+KNOBS = ("T1_ROWS", "T1_SPLIT", "T1_NB", "T1_MCAST", "T1_FG", "T1_GMASK", "T1_PSIG", "T1_PSIG_FIRST",
+         "T1_WFL", "T1_ZPRE", "T1_LN_BLK", "T1_L1_OUTPUT", "T1_L1_BACK", "T2_MCAST", "T2_ZW")
 CANDIDATES = ("b+xy", *placement.SCHEDULE_ARMS)
 
 
@@ -27,11 +27,14 @@ def install(engine, tt, arm):
     Only this single-worker process registers the schedule. Multi-sample
     confidence batches can have B > 1 and must keep the original descriptors.
     """
-    from tt_bio import bmm_res as br
+    try:
+        from tt_bio import bmm_res as br, pair_swiglu_ws as pws
+    except ModuleNotFoundError:
+        br = pws = None
     lever = "astra_" + arm.replace("+", "_")
     engine.LEVERS += (lever,)
     original = engine.TriangleMultiplication.__call__
-    orig_ws = engine.ws_swiglu
+    orig_ws = getattr(engine, "ws_swiglu", None)
     binary = arm.startswith(("fg", "gm_"))
     if binary:
         tt.T1_FG_KEYS.add((4, 8, 4))
@@ -56,24 +59,33 @@ def install(engine, tt, arm):
         finally:
             module.mask01 = mask01
             vars(tt).update(defaults)
-            br.FORCE_SPLIT = 0
+            if br is not None:
+                br.FORCE_SPLIT = 0
+                br.READ_ROT = False
             engine.WS_LN_L1 = False
             engine.WS_PSILU = False
+            if pws is not None:
+                pws.WFL = False
             engine.set_trimul_subblock(subblock)
 
     def checked_ws(*args, **kwargs):
-        if arm == "gm_bres_a+xy" and engine.lever(lever):
+        if arm in ("gm_bres_a+xy", "bres_a+xy") and engine.lever(lever):
             engine.WS_LN_L1 = True
             engine.WS_PSILU = True
+            if pws is not None:
+                pws.WFL = (arm == "bres_a+xy")
             try:
                 return orig_ws(*args, **kwargs)
             finally:
                 engine.WS_LN_L1 = False
                 engine.WS_PSILU = False
+                if pws is not None:
+                    pws.WFL = False
         return orig_ws(*args, **kwargs)
 
     engine.TriangleMultiplication.__call__ = checked
-    engine.ws_swiglu = checked_ws
+    if orig_ws is not None:
+        engine.ws_swiglu = checked_ws
     return f"{lever}:L=+{lever}" + ("+trimul_t1_fgmask" if binary else "")
 
 
@@ -85,7 +97,7 @@ def main():
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
     chip = os.environ["TT_VISIBLE_DEVICES"]
-    if chip not in {"13", "14", "15"} or args.out.exists():
+    if chip not in {"0", "2", "3", "10", "13", "14", "15"} or args.out.exists():
         parser.error("need one healthy assigned chip and a fresh output directory")
     from tt_bio.main import ensure_p300_mesh_descriptor
     ensure_p300_mesh_descriptor()
