@@ -438,9 +438,9 @@ def run_transition_v2(dev, torch, ttnn, T, boltz2, args):
     w = {
         "norm.weight": (1 + rand(C) / 10).bfloat16().float(),
         "norm.bias": (rand(C) / 10).bfloat16().float(),
-        "fc1.weight": (rand(H, C) / C**0.5).bfloat16().float(),
-        "fc2.weight": (rand(H, C) / C**0.5).bfloat16().float(),
-        "fc3.weight": (rand(C, H) / H**0.5).bfloat16().float(),
+        "fc1.weight": (rand(H_TR, C) / C**0.5).bfloat16().float(),
+        "fc2.weight": (rand(H_TR, C) / C**0.5).bfloat16().float(),
+        "fc3.weight": (rand(C, H_TR) / H_TR**0.5).bfloat16().float(),
     }
     x_t = rand(1, N, N, C).bfloat16().float()
     # Float64 exact reference for accuracy check
