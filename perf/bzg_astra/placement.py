@@ -33,7 +33,7 @@ FOUR_ROW = {
 }
 SCHEDULES = (*FOUR_ROW,"rows8", "split", "split8", "split8_n8", "split8_n8_mc", "split4_n8_mc",
              "fg_split8_n8_mc", "ps_split8_n8_mc", "gm_split8_n8_mc", "mc")
-SCHEDULE_ARMS = tuple(f"{name}_b+xy" for name in SCHEDULES) + ("gm_bres_a+xy",)
+SCHEDULE_ARMS = tuple(f"{name}_b+xy" for name in SCHEDULES) + ("gm_bres_a+xy", "bres_a+xy")
 ARMS = ("a", "b", "g", "ab", "dram4", "dram_2x2", "ab_2x2",
         "fg", "fg_split", "fg_split8", "fg_b", "fg_split_b", "fg_split8_b",
         "x", "y", "xy", "b+x", "b+y", "b+xy", "fg_b+xy", "fg_split_b+xy", "fg_split8_b+xy", *SCHEDULE_ARMS)
@@ -45,12 +45,13 @@ def counters(tt):
 
 def multicast(arm):
     # Main now multicasts the (4, 8, 4) weights at 512, including the control.
-    return arm == "dram" or arm == "gm_bres_a+xy" or arm.startswith("mc_") or "_mc" in arm
+    return arm in ("dram", "gm_bres_a+xy", "bres_a+xy") or arm.startswith("mc_") or "_mc" in arm
 
 
 def verify_dispatch(tt, before, arm, calls):
     actual = tuple(end - start for end, start in zip(counters(tt), before))
-    split_on = "split" in arm or arm == "gm_bres_a+xy"
+    # Post-PR#50 origin/main enables T1_SPLIT on (4, 8, 4) by default, including dram control.
+    split_on = "split" in arm or arm in ("dram", "gm_bres_a+xy", "bres_a+xy")
     expected = (calls, calls, calls * arm.startswith("fg"), calls * split_on, calls * multicast(arm))
     if actual != expected:
         raise RuntimeError(f"{arm} input/output/register/split/multicast counts {actual}, expected {expected}")
@@ -201,14 +202,18 @@ def run(args):
 def select(engine, tt, arm):
     # The compact plan can lower the contraction K block. Include the same
     # row count in DRAM and a 2x2 output subblock control for each placement.
-    from tt_bio import bmm_res as br
-    if arm == "gm_bres_a+xy":
+    try:
+        from tt_bio import bmm_res as br, pair_swiglu_ws as pws
+    except ModuleNotFoundError:
+        br = pws = None
+    if arm in ("gm_bres_a+xy", "bres_a+xy"):
         tt.T1_MCAST = 1
         tt.T1_L1_OUTPUT = "a"
         tt.T1_L1_BACK = "xy"
-        tt.T1_GMASK = True
+        tt.T1_GMASK = (arm == "gm_bres_a+xy")
         tt.T1_FG = False
         tt.T1_PSIG = 1
+        tt.T1_PSIG_FIRST = (arm == "bres_a+xy")
         tt.T1_ROWS = 4
         tt.T1_SPLIT = 1
         tt.T1_NB = 32
@@ -216,15 +221,42 @@ def select(engine, tt, arm):
         tt.T1_ZPRE = 2
         tt.T1_LN_BLK = 1
         tt.T2_MCAST = {(8, 12), (4, 4)}
-        br.FORCE_SPLIT = "auto_l1"
+        tt.T2_ZW = (arm == "bres_a+xy")
+        if br is not None:
+            br.FORCE_SPLIT = "auto_l1"
+            br.READ_ROT = (arm == "bres_a+xy")
         engine.WS_LN_L1 = True
         engine.WS_PSILU = True
+        if pws is not None:
+            pws.WFL = (arm == "bres_a+xy")
         engine.set_trimul_subblock(None)
         return
-    br.FORCE_SPLIT = 0
+    if br is not None:
+        br.FORCE_SPLIT = 0
+        br.READ_ROT = False
     tt.T2_MCAST = {(8, 12)}
+    tt.T2_ZW = False
+    tt.T1_PSIG_FIRST = False
     engine.WS_LN_L1 = False
     engine.WS_PSILU = False
+    if pws is not None:
+        pws.WFL = False
+    if arm == "dram":
+        # Pure post-PR#50 origin/main baseline (T1_SPLIT={(4,8,4):1}, t1_grid 12x9, DRAM)
+        tt.T1_MCAST = 1
+        tt.T1_L1_OUTPUT = ""
+        tt.T1_L1_BACK = ""
+        tt.T1_GMASK = False
+        tt.T1_FG = False
+        tt.T1_PSIG = 0
+        tt.T1_ROWS = 0
+        tt.T1_SPLIT = 1
+        tt.T1_NB = 0
+        tt.T1_WFL = 0
+        tt.T1_ZPRE = 2
+        tt.T1_LN_BLK = 1
+        engine.set_trimul_subblock(None)
+        return
     tt.T1_MCAST = int(multicast(arm))
     arm, _, back = arm.partition("+")
     if arm in ("x", "y", "xy"):
@@ -256,6 +288,6 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if args.calls < 2 or args.reps < 2 or len(set(args.arms)) != len(args.arms):
         parser.error("use distinct arms and at least two calls and repetitions")
-    if os.environ.get("TT_VISIBLE_DEVICES") not in {"12", "13", "14", "15"}:
+    if os.environ.get("TT_VISIBLE_DEVICES") not in {"0", "2", "3", "10", "12", "13", "14", "15"}:
         parser.error("set TT_VISIBLE_DEVICES to one assigned Galaxy chip")
     run(args)

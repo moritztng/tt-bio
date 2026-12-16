@@ -182,10 +182,10 @@ def run_transition(dev, torch, ttnn, T, boltz2, args):
     base = ttnn.from_torch(z_t, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16,
                            device=dev, memory_config=ttnn.DRAM_MEMORY_CONFIG)
     arms = [
-        ("dram", False, False, False),
-        ("l1_xnorm", True, False, False),
-        ("l1_xnorm_psilu", True, True, False),
-        ("l1_xnorm_psilu_bfc1", True, True, True),
+        ("dram", False, False, False, False),
+        ("dram_wfl", False, False, False, True),
+        ("l1_xnorm_psilu", True, True, False, False),
+        ("l1_xnorm_psilu_wfl", True, True, False, True),
     ]
     with T.lever_scope(set(boltz2.BH_LEVERS_NORMAL)):
         cfg = T.trunk_compute_kernel_config(ttnn.init_device_compute_kernel_config(
@@ -194,9 +194,10 @@ def run_transition(dev, torch, ttnn, T, boltz2, args):
         control = None
         live = []
         for spec in arms:
-            name, l1, ps, bfc1 = spec
+            name, l1, ps, bfc1, wfl = spec
             T.WS_LN_L1 = l1
             pair_swiglu_ws.WS_BATCH_FC1 = bfc1
+            pair_swiglu_ws.WFL = wfl
             levs = set(boltz2.BH_LEVERS_NORMAL) | ({"ws_psilu"} if ps else set())
             with T.lever_scope(levs):
                 x = ttnn.clone(base)
@@ -219,9 +220,10 @@ def run_transition(dev, torch, ttnn, T, boltz2, args):
 
         samples = {s[0]: [] for s in live}
         for rep in range(args.reps + 1):
-            for name, l1, ps, bfc1 in (live if rep % 2 == 0 else live[::-1]):
+            for name, l1, ps, bfc1, wfl in (live if rep % 2 == 0 else live[::-1]):
                 T.WS_LN_L1 = l1
                 pair_swiglu_ws.WS_BATCH_FC1 = bfc1
+                pair_swiglu_ws.WFL = wfl
                 levs = set(boltz2.BH_LEVERS_NORMAL) | ({"ws_psilu"} if ps else set())
                 with T.lever_scope(levs):
                     xs = [ttnn.clone(base) for _ in range(args.calls)]
@@ -732,18 +734,10 @@ def run_t19_bmm(dev, torch, ttnn, T, boltz2, args):
         TT.T1_GRID_TRIM = True
         br.READ_ROT = False
         if name == "main_dram":
-            # Post-PR#50 origin/main baseline: T1_SPLIT={(4,8,4):1}, t1_grid 12x9, 16-row, DRAM
-            TT.T1_MCAST = 1
-            TT.T1_L1_OUTPUT = ""
-            TT.T1_L1_BACK = ""
-            TT.T1_SPLIT = {(12, 16, 12): 1, (8, 16, 8): 1, (4, 8, 4): 1}
-            TT.T1_ROWS = 0
-            TT.T1_NB = 0
-            TT.T1_PSIG = 0
-            TT.T1_GMASK = False
-            TT.T1_FG = False
-            TT.T2_MCAST = {(8, 12)}
-            br.FORCE_SPLIT = 0
+            PL.select(T, TT, "dram")
+            return
+        if name == "bres_a+xy":
+            PL.select(T, TT, "bres_a+xy")
             return
         PL.select(T, TT, "gm_bres_a+xy")
         if "_rot" in name:
@@ -751,7 +745,7 @@ def run_t19_bmm(dev, torch, ttnn, T, boltz2, args):
         if "_psigf" in name:
             TT.T1_PSIG_FIRST = True
 
-    arms = ["main_dram", "gm_bres", "gm_bres_rot", "gm_bres_rot_psigf"]
+    arms = ["main_dram", "bres_a+xy"]
     with T.lever_scope(set(boltz2.BH_LEVERS_NORMAL) | {"trimul_t1_fgmask"}):
         for ending in (0, 1):
             mod = T.TriangleMultiplication(bool(ending), weights, cfg)
