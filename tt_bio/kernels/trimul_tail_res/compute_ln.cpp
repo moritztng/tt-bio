@@ -26,6 +26,7 @@
 #include "api/compute/eltwise_binary_sfpu.h"
 #include "api/compute/transpose_wh.h"
 #include "../trimul_gin_moved/sigmoid_poly.hpp"
+#include "../trimul_gin_moved/sigmoid_lut2.hpp"
 #if defined(T2_PSIG) && defined(TRISC_PACK)
 #include "llk_math_eltwise_unary_sfpu_silu.h"   // the packer-side SFPU init, as trimul_in_t1's T1_PSIG
 #endif
@@ -114,19 +115,6 @@ constexpr bool LN_BATCH = true;
 static_assert(!GATE && !FOLD && !MOVED && !EXTRA && !T2STATS, "T2_LN_BATCH is the plain non-moved form");
 #else
 constexpr bool LN_BATCH = false;
-#endif
-#ifdef T2_PSIG_PIPE
-constexpr uint32_t PSIG_PIPE = T2_PSIG_PIPE;
-static_assert(PSIG && LN_BATCH && (Mb * Nt) >= 16 && (Mb * Nt) % 4 == 0,
-              "T2_PSIG_PIPE requires T2_PSIG and T2_LN_BATCH with blk >= 16");
-#else
-constexpr uint32_t PSIG_PIPE = 0;
-#endif
-#ifdef T2_LN_FUSED
-constexpr bool LN_FUSED = true;
-static_assert(LN_BATCH, "T2_LN_FUSED requires T2_LN_BATCH");
-#else
-constexpr bool LN_FUSED = false;
 #endif
 // T2_RES32 (RFD4's float32 pair stream; not with FOLD or EXTRA): z (c_7) is float32, unpacked straight to DST
 // (UnpackToDestFp32, set by the host) beside the update and added by the SFPU, so z + update is one float32
@@ -302,32 +290,38 @@ ALWI void fold_rstd_row(uint32_t mi) {
 }
 
 #ifdef T2_PSIG
-ALWI void psig_pack_block(uint32_t g0, uint32_t count, bool do_init) {
-    cb_reserve_back(cb_sg, count);
+template <uint32_t CNT = SBW>
+ALWI void psig_pack_block(uint32_t g0, bool do_init) {
+    cb_reserve_back(cb_sg, CNT);
     tile_regs_acquire();
     reconfig_data_format_srca(cb_g);
     copy_tile_to_dst_init_short(cb_g);
-    for (uint32_t i = 0; i < count; ++i) copy_tile(cb_g, g0 + i, i);
+    for (uint32_t i = 0; i < CNT; ++i) copy_tile(cb_g, g0 + i, i);
     tile_regs_commit();
     PACK(TTI_SEMWAIT(p_stall::STALL_TDMA | p_stall::STALL_CFG | p_stall::STALL_SFPU,
                      semaphore::t6_sem(semaphore::MATH_PACK), p_stall::STALL_ON_ZERO));
     PACK(TT_SETC16(DEST_TARGET_REG_CFG_MATH_Offset_ADDR32, ckernel::packer::get_packer_dest_offset()));
     if constexpr (!(ABL & 16)) {
-        if (do_init) sigmoid_poly_pack_init<SIGPOLY>();
-        for (uint32_t i = 0; i < count; ++i) sigmoid_poly_tile_pack_nostall<SIGPOLY, false>(i);
+        if constexpr (SIGPOLY == 3) {
+            if (do_init) sigmoid_lut2_init_pack();
+            sigmoid_lut2_tiles_pack_nostall<CNT>(0);
+        } else {
+            if (do_init) sigmoid_poly_pack_init<SIGPOLY>();
+            sigmoid_poly_tiles_pack_nostall<SIGPOLY, CNT, false>(0);
+        }
     }
     PACK(TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU));
     pack_reconfig_data_format(cb_sg);
-    for (uint32_t i = 0; i < count; ++i) pack_tile(i, cb_sg);
+    for (uint32_t i = 0; i < CNT; ++i) pack_tile(i, cb_sg);
     tile_regs_release();
-    cb_push_back(cb_sg, count);
+    cb_push_back(cb_sg, CNT);
 }
 #endif
 
 #ifdef T2_LN_BATCH
 // Batched LayerNorm across all Mb rows of a block: 4-phase stage-major with 4-tile DST acquires (bit-exact with
-// ln_prologue::layer_norm_row). Under T2_PSIG_PIPE, overlaps the first 3 pairs of g's packer sigmoid with Phase 4.
-ALWI void layer_norm_block_batched([[maybe_unused]] uint32_t& g_next) {
+// ln_prologue::layer_norm_row).
+ALWI void layer_norm_block_batched() {
     constexpr uint32_t MK = Mb * Kt;
     cb_reserve_back(cb_ln, MK);
     if constexpr (ABL & 1) {
@@ -448,48 +442,7 @@ ALWI void layer_norm_block_batched([[maybe_unused]] uint32_t& g_next) {
     cb_pop_front(cb_var, Mb);
     cb_wait_front(cb_rstd, Mb);
 
-    // Phase 4: cb_ln = (xc * rstd) * gamma + beta (all BLK = 4; zero MATH SFPU from here on).
-#ifdef T2_PSIG_PIPE
-    cb_wait_front(cb_g, Mb * Nt);
-    if constexpr (PSIG_PIPE == 2) {
-        psig_pack_block(g_next, 4, true);
-        g_next += 4;
-    } else {
-        psig_pack_block(g_next, 2, true);
-        g_next += 2;
-    }
-#endif
-#ifdef T2_LN_FUSED
-    // Single-pass Phase 4 using row0-broadcast gamma/beta and DEST_TO_SRCA reuse: eliminates 2 fp32 CB round-trips.
-    pack_reconfig_data_format(cb_ln);
-    for (uint32_t mi = 0; mi < Mb; ++mi) {
-        for (uint32_t i0 = 0; i0 < Kt; i0 += 4) {
-            const uint32_t n = Kt - i0 < 4 ? Kt - i0 : 4;
-            tile_regs_acquire();
-            reconfig_data_format(cb_xc, cb_rstd);
-            mul_bcast_cols_init_short(cb_xc, cb_rstd);
-            ln_prologue::mul_math_init<BroadcastType::COL, LN_CFID>(cb_xc, cb_rstd);
-            for (uint32_t j = 0; j < n; ++j)
-                ln_prologue::mul<BroadcastType::COL, LN_CFID>(cb_xc, cb_rstd, mi * Kt + i0 + j, mi, j);
-            reconfig_data_format_srcb(cb_gamma);
-            binary_dest_reuse_tiles_init<EltwiseBinaryType::ELWMUL, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_gamma);
-            for (uint32_t j = 0; j < n; ++j)
-                binary_dest_reuse_tiles<EltwiseBinaryType::ELWMUL, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(
-                    cb_gamma, i0 + j, j);
-            binary_dest_reuse_tiles_init<EltwiseBinaryType::ELWADD, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_beta);
-            for (uint32_t j = 0; j < n; ++j)
-                binary_dest_reuse_tiles<EltwiseBinaryType::ELWADD, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(
-                    cb_beta, i0 + j, j);
-            tile_regs_commit();
-            tile_regs_wait();
-            for (uint32_t j = 0; j < n; ++j) pack_tile(j, cb_ln);
-            tile_regs_release();
-        }
-    }
-    cb_push_back(cb_ln, MK);
-    cb_pop_front(cb_xc, MK);
-    cb_pop_front(cb_rstd, Mb);
-#else
+    // Phase 4: cb_ln = (xc * rstd) * gamma + beta (all BLK = 4).
     reconfig_data_format(cb_xc, cb_rstd);
     pack_reconfig_data_format(cb_tmp);
     mul_bcast_cols_init_short(cb_xc, cb_rstd);
@@ -512,12 +465,6 @@ ALWI void layer_norm_block_batched([[maybe_unused]] uint32_t& g_next) {
     cb_pop_front(cb_rstd, Mb);
 
     cb_wait_front(cb_tmp, MK);
-#ifdef T2_PSIG_PIPE
-    if constexpr (PSIG_PIPE == 1) {
-        psig_pack_block(g_next, 2, false);
-        g_next += 2;
-    }
-#endif
     reconfig_data_format(cb_tmp, cb_gamma);
     pack_reconfig_data_format(cb_xc);
     mul_bcast_rows_init_short(cb_tmp, cb_gamma);
@@ -539,12 +486,6 @@ ALWI void layer_norm_block_batched([[maybe_unused]] uint32_t& g_next) {
     cb_pop_front(cb_tmp, MK);
 
     cb_wait_front(cb_xc, MK);
-#ifdef T2_PSIG_PIPE
-    if constexpr (PSIG_PIPE == 1) {
-        psig_pack_block(g_next, 2, false);
-        g_next += 2;
-    }
-#endif
     reconfig_data_format(cb_xc, cb_beta);
     pack_reconfig_data_format(cb_ln);
     add_bcast_rows_init_short(cb_xc, cb_beta);
@@ -561,7 +502,6 @@ ALWI void layer_norm_block_batched([[maybe_unused]] uint32_t& g_next) {
     }
     cb_push_back(cb_ln, MK);
     cb_pop_front(cb_xc, MK);
-#endif
 }
 #endif
 
@@ -583,13 +523,12 @@ void kernel_main() {
     for (uint32_t b = 0; b < nblocks; ++b) {
         // 1. LayerNorm prologue, row tile by row tile (FOLD: rstd only; T2_LN_BATCH: stage-major over Mb rows).
         constexpr uint32_t cb_a = FOLD ? cb_x : cb_ln;
-        [[maybe_unused]] uint32_t g_next = 0;
         if constexpr (FOLD) {
             cb_wait_front(cb_x, Mb * Kt);
             for (uint32_t mi = 0; mi < Mb; ++mi) fold_rstd_row(mi);
         } else {
 #ifdef T2_LN_BATCH
-            layer_norm_block_batched(g_next);
+            layer_norm_block_batched();
 #else
             for (uint32_t mi = 0; mi < Mb; ++mi) {
                 layer_norm_row();
@@ -600,67 +539,18 @@ void kernel_main() {
         // 2. p = x_norm @ Wp (FOLD: x @ Wc), one K block accumulated in DST in k order, packed to bf16.
         cb_wait_front(cb_a, Mb * Kt);
         cb_reserve_back(cb_p, blk);
-#ifdef T2_PSIG_PIPE
-        if constexpr (ABL & 1) {
-            cb_wait_front(cb_g, blk);
-            if constexpr (PSIG_PIPE == 2) {
-                psig_pack_block(g_next, 4, g_next == 0);
-                g_next += 4;
-            } else {
-                while (g_next < 6) {
-                    psig_pack_block(g_next, 2, g_next == 0);
-                    g_next += 2;
-                }
-            }
-        }
-#elif defined(T2_PSIG)
+#ifdef T2_PSIG
         cb_wait_front(cb_g, blk);
 #endif
-        if constexpr (!PSIG_PIPE) {
-            mm_fid::block_init_short<MM_FID>(cb_a, cb_w, SBW, 1, Kt);
-            reconfig_data_format(cb_w, cb_a);
-            pack_reconfig_data_format(cb_p);
-        }
+        mm_fid::block_init_short<MM_FID>(cb_a, cb_w, SBW, 1, Kt);
+        reconfig_data_format(cb_w, cb_a);
+        pack_reconfig_data_format(cb_p);
         for (uint32_t pm = 0, mi = 0; pm < ((ABL & 2) && !PSIG ? 0 : (ABL & 64) ? 2 * Mb : Mb); ++pm, mi = pm % Mb) {
             for (uint32_t n0 = 0; n0 < Nt; n0 += SBW) {
-#ifdef T2_PSIG_PIPE
-                if constexpr (PSIG_PIPE == 2) {
-                    // 4-tile chunks overlapped with pairs of p GEMM rows (only 2 mm_fid inits per block).
-                    if (pm < Mb && (pm & 1u) == 0 && n0 == 0 && g_next + 4 <= blk) {
-                        psig_pack_block(g_next, 4, g_next == 0);
-                        g_next += 4;
-                        mm_fid::block_init_short<MM_FID>(cb_a, cb_w, SBW, 1, Kt);
-                        reconfig_data_format(cb_w, cb_a);
-                        pack_reconfig_data_format(cb_p);
-                    }
-                } else {
-                    if (pm < Mb && g_next + 2 <= blk) {
-                        psig_pack_block(g_next, 2, g_next == 0);
-                        g_next += 2;
-                    }
-                    mm_fid::block_init_short<MM_FID>(cb_a, cb_w, SBW, 1, Kt);
-                    reconfig_data_format(cb_w, cb_a);
-                    pack_reconfig_data_format(cb_p);
-                }
-                if constexpr (!(ABL & 2)) {
-                    tile_regs_acquire();
-                    if constexpr (EXTRA & 1) bias_to_dst(n0, cb_ln);
-                    uint32_t i0 = mi * Kt;
-                    uint32_t i1 = n0;
-                    for (uint32_t k = 0; k < Kt; ++k) {
-                        mm_fid::block<MM_FID>(cb_a, cb_w, i0, i1, 0, SBW, 1, Kt);
-                        i0++;
-                        i1 += Nt;
-                    }
-                    tile_regs_commit();
-                    tile_regs_wait();
-                    for (uint32_t i = 0; i < SBW; ++i) pack_tile<true>(i, cb_p, mi * Nt + n0 + i);
-                    tile_regs_release();
-                }
-#elif defined(T2_PSIG) && defined(T2_PSIG_FIRST)
+#if defined(T2_PSIG) && defined(T2_PSIG_FIRST)
                 // Copy g to DST first so the packer's nostall sigmoid overlaps this section's p GEMM.
                 // Under ABL & 64 (compute-only bench), pm runs 2*Mb times; only pack cb_sg on the first Mb rows.
-                if (pm < Mb) psig_pack_block(mi * Nt + n0, SBW, pm == 0 && n0 == 0);
+                if (pm < Mb) psig_pack_block<SBW>(mi * Nt + n0, pm == 0 && n0 == 0);
                 mm_fid::block_init_short<MM_FID>(cb_a, cb_w, SBW, 1, Kt);
                 reconfig_data_format(cb_w, cb_a);
                 pack_reconfig_data_format(cb_p);
@@ -697,7 +587,7 @@ void kernel_main() {
                 }
 #ifdef T2_PSIG
                 // g of the same tiles to DST; the packer's nostall SFPU runs beside the next GEMM section.
-                psig_pack_block(mi * Nt + n0, SBW, mi == 0 && n0 == 0);
+                if (pm < Mb) psig_pack_block<SBW>(mi * Nt + n0, pm == 0 && n0 == 0);
                 mm_fid::block_init_short<MM_FID>(cb_a, cb_w, SBW, 1, Kt);
                 reconfig_data_format(cb_w, cb_a);
                 pack_reconfig_data_format(cb_p);
@@ -706,7 +596,7 @@ void kernel_main() {
             }
         }
         cb_push_back(cb_p, blk);
-#if defined(T2_PSIG) && !defined(T2_PSIG_PIPE)
+#ifdef T2_PSIG
         cb_wait_front(cb_sg, blk);
 #endif
         cb_pop_front(cb_a, Mb * Kt);
@@ -735,8 +625,14 @@ void kernel_main() {
                         i1 += Nt;
                     }
                     for (uint32_t i = 0; i < SBW; ++i) {
-                        if constexpr (SIGPOLY) sigmoid_poly_tile<SIGPOLY>(i);
-                        else sigmoid_bf16_tile(i);
+                        if constexpr (SIGPOLY == 3) {
+                            if (i == 0) sigmoid_lut2_init();
+                            sigmoid_lut2_tile_noinit(i);
+                        } else if constexpr (SIGPOLY) {
+                            sigmoid_poly_tile<SIGPOLY>(i);
+                        } else {
+                            sigmoid_bf16_tile(i);
+                        }
                     }
                     if constexpr (RNE & 2) {
                         for (uint32_t i = 0; i < SBW; ++i) round_bf16_rne_tile(i);
@@ -767,45 +663,18 @@ void kernel_main() {
         // Under T2_PSIG the math thread leaves the SFPU alone here: the packer may still be on the block's last sigmoid.
         if constexpr (!PSIG) {
             sigmoid_tile_init();
-            if constexpr (SIGPOLY && !GATE && !(ABL & 16)) sigmoid_poly_init<SIGPOLY>();
+            if constexpr (SIGPOLY == 3 && !GATE && !(ABL & 16)) sigmoid_lut2_init();
+            else if constexpr (SIGPOLY && !GATE && !(ABL & 16)) sigmoid_poly_init<SIGPOLY>();
         }
         pack_reconfig_data_format(cb_out);
         if constexpr (FOLD) cb_wait_front(cb_rstd, Mb);
-#ifdef T2_PSIG_PIPE
-        if constexpr (ABL & 8) {
-            const uint32_t step = PSIG_PIPE == 2 ? 4 : 2;
-            while (g_next < blk) {
-                psig_pack_block(g_next, step, g_next == 0);
-                g_next += step;
-            }
-            cb_wait_front(cb_sg, blk);
-        }
-#endif
-#ifdef T2_PSIG_PIPE
-        if constexpr (PSIG_PIPE == 2 && !(ABL & 8)) {
-            if (g_next + 4 <= blk) {
-                psig_pack_block(g_next, 4, g_next == 0);
-                g_next += 4;
-                pack_reconfig_data_format(cb_out);
-            }
-        }
-#endif
         for (uint32_t t0 = 0; t0 < ((ABL & 8) ? 0 : blk); t0 += G) {
-#ifdef T2_PSIG_PIPE
-            if constexpr (PSIG_PIPE == 1) {
-                if (g_next + 2 <= blk) {
-                    psig_pack_block(g_next, 2, g_next == 0);
-                    g_next += 2;
-                    pack_reconfig_data_format(cb_out);
-                }
-            }
-            cb_wait_front(cb_sg, t0 + G);
-#endif
             tile_regs_acquire();
 #if defined(T2_RES32) || defined(T2_RNE)
             if constexpr (!PSIG) {
                 sigmoid_tile_init();    // the SFPU add below reprograms it
-                if constexpr (SIGPOLY && !GATE && !(ABL & 16)) sigmoid_poly_init<SIGPOLY>();
+                if constexpr (SIGPOLY == 3 && !GATE && !(ABL & 16)) sigmoid_lut2_init();
+                else if constexpr (SIGPOLY && !GATE && !(ABL & 16)) sigmoid_poly_init<SIGPOLY>();
             }
 #endif
             if constexpr (FOLD) {
@@ -832,22 +701,17 @@ void kernel_main() {
             for (uint32_t i = 0; i < G; ++i) mul_tiles(cb_p, cb_sg, t0 + i, t0 + i, i);
             reconfig_data_format_srcb(cb_z);
 #else
-#ifdef T2_HOIST_RECFG
-            if (t0 == 0) reconfig_data_format(cb_p, cb_g);
-#else
             reconfig_data_format_srca(cb_g);
-#endif
             copy_tile_to_dst_init_short(cb_g);
             for (uint32_t i = 0; i < G; ++i) copy_tile(cb_g, t0 + i, i);
             if constexpr (!GATE && !(ABL & 16)) {
                 for (uint32_t i = 0; i < G; ++i) {
-                    if constexpr (SIGPOLY) sigmoid_poly_tile_noinit<SIGPOLY>(i);
+                    if constexpr (SIGPOLY == 3) sigmoid_lut2_tile_noinit(i);
+                    else if constexpr (SIGPOLY) sigmoid_poly_tile_noinit<SIGPOLY>(i);
                     else sigmoid_bf16_tile(i);
                 }
             }
-#ifndef T2_HOIST_RECFG
             reconfig_data_format(cb_p, cb_p);
-#endif
             binary_dest_reuse_tiles_init<EltwiseBinaryType::ELWMUL, EltwiseBinaryReuseDestType::DEST_TO_SRCB>(
                 cb_p);
             for (uint32_t i = 0; i < G; ++i)
