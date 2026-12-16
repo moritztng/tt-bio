@@ -913,8 +913,9 @@ def _conf_list(conf):
 
 def _finishes_on_host(cfg: dict[str, Any]) -> bool:
     """Whether ``fold_one``'s ``finish`` for this run is host work only (OpenDDE, OpenDDE v2, Protenix), so the
-    worker loop may write job N's outputs on its finisher thread while the chip folds job N+1. Boltz-2's
-    affinity leg runs on the chip after the structure, so it and every other model finish in line."""
+    worker loop may write job N's outputs on its finisher thread while the chip folds job N+1. Boltz-2 decides
+    per job instead (``finish.on_host``, False when its affinity leg follows on the chip); every other model
+    finishes in line."""
     return cfg.get("model") in ("opendde", "opendde-abag", "opendde-v2", *_protenix_family())
 
 
@@ -1601,11 +1602,15 @@ class _WorkerState:
         (metrics, best, feats). For OpenDDE, OpenDDE v2 and Protenix the fold ends with the
         coordinates on the host and ``finish`` (rank, structure files, confidence write-out)
         touches no device, so a caller may run it on another thread while the next fold starts.
-        Every other model folds and finishes here, and its ``finish`` only returns the result."""
+        Boltz-2's ``finish`` writes the structure and says whether it is host-only in ``finish.on_host``
+        (see _fold_boltz2). Every other model folds and finishes here, and its ``finish`` only returns
+        the result."""
         if cfg.get("model") in ("opendde", "opendde-abag", "opendde-v2"):
             return self._fold_opendde(path, cfg)
         if cfg.get("model") in _protenix_family():
             return self._fold_protenix(path, cfg)
+        if self.model_id == "boltz2":
+            return self._fold_boltz2(path, cfg)
         result = self._predict_other_one(path, cfg)
         return lambda: result
 
@@ -1625,7 +1630,17 @@ class _WorkerState:
         if _is_perturb_model(cfg.get("model", "boltz2")):
             return self._predict_perturb_one(path, cfg)
 
-        from tt_bio.main import to_batch, write_result
+        return self._fold_boltz2(path, cfg)()
+
+    def _fold_boltz2(self, path: Path, cfg: dict[str, Any], prepared=None):
+        """Fold one Boltz-2 target and return ``finish`` (see fold_one), which writes the structure and
+        confidence files. Nothing in ``finish`` touches the chip, so ``finish.on_host`` is True and a caller
+        may write job N while the chip folds job N+1, unless the record asks for affinity: that leg runs on
+        the chip after the structure (see _execute_job), so it has to settle in line.
+
+        ``prepared`` is _prefetch_boltz2's result when the caller featurised the target ahead of time
+        (_stream_boltz2)."""
+        from tt_bio.main import write_result
 
         # The boltz-2 path calls ``predict_step`` directly (unlike the esmfold2 /
         # protenix / opendde paths, which re-seed via ``_seed_context`` inside
@@ -1646,28 +1661,32 @@ class _WorkerState:
             from tt_bio.runtime import seed_everything
             seed_everything(cfg["seed"])
 
-        feats, input_struct = self.prepare(path, method=cfg.get("method"), progress=self.pfn)
-        batch = to_batch(feats, self.torch_device)
+        feats, input_struct, batch, s_inputs = prepared or self._prefetch_boltz2(path, cfg, embed=False)
         with torch.no_grad():
             with self._maybe_ref_bf16():
-                pred = self.model.predict_step(batch)
-        metrics, best = write_result(
-            pred,
-            batch,
-            input_struct,
-            Path(cfg["struct_dir"]),
-            cfg["output_format"],
-            cfg["write_pae"],
-            cfg["write_pde"],
-            cfg["write_embeddings"],
-            cfg.get("contact_cutoff", 8.0),
-        )
-        if cfg.get("heads") and not pred.get("exception"):
-            from tt_bio import heads
+                pred = self.model.predict_step(batch, s_inputs=s_inputs)
 
-            heads.run(self._load_heads(cfg), heads.fold_view(pred, batch),
-                      Path(cfg["struct_dir"]), batch["record"][0].id)
-        return metrics, best, feats
+        def finish():
+            metrics, best = write_result(
+                pred,
+                batch,
+                input_struct,
+                Path(cfg["struct_dir"]),
+                cfg["output_format"],
+                cfg["write_pae"],
+                cfg["write_pde"],
+                cfg["write_embeddings"],
+                cfg.get("contact_cutoff", 8.0),
+            )
+            if cfg.get("heads") and not pred.get("exception"):
+                from tt_bio import heads
+
+                heads.run(self._load_heads(cfg), heads.fold_view(pred, batch),
+                          Path(cfg["struct_dir"]), batch["record"][0].id)
+            return metrics, best, feats
+
+        finish.on_host = not feats["record"].affinity
+        return finish
 
     def _load_heads(self, cfg: dict[str, Any]) -> dict:
         """The --head callables, loaded once per worker and again only if the specs change."""
@@ -2104,10 +2123,13 @@ class _WorkerState:
         """Fold several targets in one batched diffusion trajectory. Returns one
         (metrics, best, feats) tuple per input path, in input order.
 
-        Only Protenix has a batched path today; anything else folds serially through
-        predict_one, so callers can always use this entry point. Targets must share their
-        atom and token counts (bucket first) -- a mismatch raises.
+        Only Protenix has a batched path today. Boltz-2 streams the targets through the chip one
+        at a time with its host stages beside the fold (_stream_boltz2); anything else folds
+        serially through predict_one, so callers can always use this entry point. Protenix
+        targets must share their atom and token counts (bucket first) -- a mismatch raises.
         """
+        if self.model_id == "boltz2" and len(paths) > 1:
+            return self._stream_boltz2(paths, cfg)
         if (cfg.get("model") not in _protenix_family() or len(paths) == 1
                 or int(cfg["diffusion_samples"]) != 1
                 or any(_target_seed(p, cfg) != (cfg.get("seed") or 0) for p in paths)):
@@ -2125,6 +2147,45 @@ class _WorkerState:
                                     coords[b], [confs[b]])
                 for b, p in enumerate(paths)]
 
+
+    def _prefetch_boltz2(self, path: Path, cfg: dict[str, Any], embed: bool = True):
+        """A target's host inputs: (feats, input_struct, batch, s_inputs). With ``embed`` the input
+        embedding is computed here too when it is host-only work (Boltz2.embed_on_host), else s_inputs is
+        None and the fold embeds in line. None of it draws from the global RNG (featurisation has its own
+        fixed-seed generator, the embedder none), so running it early, on another thread, leaves the
+        fold's diffusion noise unchanged. Only the in-line call reports progress: a prefetch runs under
+        the previous job."""
+        from tt_bio.main import to_batch
+
+        feats, input_struct = self.prepare(path, method=cfg.get("method"),
+                                           progress=None if embed else self.pfn)
+        batch = to_batch(feats, self.torch_device)
+        s_inputs = None
+        if embed:
+            with torch.no_grad(), self._maybe_ref_bf16():
+                s_inputs = self.model.embed_on_host(batch)
+        return feats, input_struct, batch, s_inputs
+
+    def _stream_boltz2(self, paths: list, cfg: dict[str, Any]):
+        """Fold Boltz-2 targets in order with the host stages off the chip's critical path. While the
+        chip folds target i, one host thread writes target i-1's files and then featurises and embeds
+        target i+1 (_prefetch_boltz2), so per target the chip waits only for its own fold.
+        One thread, not two, because ``beside`` sets the interpreter-wide switch interval for as long
+        as its job runs. Same folds, same seeds, same files as predict_one in a loop; returns one
+        (metrics, best, feats) per path, in order."""
+        host = ThreadPoolExecutor(1, thread_name_prefix="boltz2-host")
+        prep = hostlane.beside(functools.partial(self._prefetch_boltz2, cfg=cfg))
+        try:
+            nxt = host.submit(prep, paths[0])
+            written = []
+            for i, path in enumerate(paths):
+                prepared = nxt.result()
+                if i + 1 < len(paths):
+                    nxt = host.submit(prep, paths[i + 1])
+                written.append(host.submit(hostlane.beside(self._fold_boltz2(path, cfg, prepared))))
+            return [w.result() for w in written]
+        finally:
+            host.shutdown(wait=True)
 
     def _predict_rf3_one(self, path: Path, cfg: dict[str, Any]):
         """RF3 fold: chains -> RF3 input spec -> vendored featurizer -> on-device trunk,
@@ -2936,7 +2997,7 @@ def run_worker_loop(
                 inflight = job
                 settle = _execute_job(state, job, cfg, run_id, client, worker_id, meta, leased_at)
                 drain()                        # at most one finish in flight
-                if host_finish:
+                if host_finish or settle.on_host:
                     pending = (job["id"], finisher.submit(hostlane.beside(settle)))
                 else:
                     settle()
@@ -2994,8 +3055,9 @@ def _execute_job(
     leased_at: float | None = None,
 ):
     """Fold one leased job and return ``settle``, which writes its outputs and sends its result. When
-    the model finishes on the host (_finishes_on_host) the loop runs settle on its finisher thread
-    while the chip folds the next job; otherwise it settles in line."""
+    the model finishes on the host (_finishes_on_host, or ``settle.on_host`` for a Boltz-2 job without
+    affinity) the loop runs settle on its finisher thread while the chip folds the next job; otherwise
+    it settles in line."""
     job_id = job["id"]
     filename = job.get("name") or f"{job_id}.yaml"
     t0 = time.time()
@@ -3085,6 +3147,7 @@ def _execute_job(
         except Exception:
             traceback.print_exc()
 
+    settle.on_host = getattr(finish, "on_host", False)
     return settle
 
 

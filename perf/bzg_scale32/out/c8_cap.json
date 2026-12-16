@@ -1,0 +1,1776 @@
+{
+ "doc": "N-chip Boltz-2 server on one Galaxy host: one resident process per chip, one shared work queue.",
+ "chips": [
+  "0",
+  "1",
+  "2",
+  "3",
+  "28",
+  "29",
+  "30",
+  "31"
+ ],
+ "mode": "capped",
+ "threads": 2,
+ "target": "cfcb",
+ "folds_per_chip": 12,
+ "block": 4,
+ "commit": "bc388f8f986a1cbfdae6781f753dd8104e44cc2f",
+ "host": "DC16-2-BG-0103-u13-33",
+ "started_utc": "2026-12-16T12:43:27Z",
+ "run_dir": "/home/ttuser/bzg/bzg-scale32/runs/c8_cap",
+ "t_go": 1797425052.1323287,
+ "loadavg_go": [
+  66.544921875,
+  75.53662109375,
+  49.947265625
+ ],
+ "t_end": 1797425179.5135164,
+ "rcs": {
+  "0": 0,
+  "1": 0,
+  "2": 0,
+  "3": 0,
+  "28": 0,
+  "29": 0,
+  "30": 0,
+  "31": 0
+ },
+ "workers": {
+  "0": {
+   "chip": "0",
+   "pid": 1613424,
+   "omp": "2",
+   "affinity": [
+    0,
+    32
+   ],
+   "blocks": [
+    {
+     "folds": 4,
+     "t0": 1797425052.2221825,
+     "t1": 1797425092.8024786,
+     "wall_s": 40.58,
+     "s_per_fold": 10.1451,
+     "main_cpu_s": 18.718,
+     "proc_cpu_s": 39.113,
+     "aiclk": {
+      "0": {
+       "min": 1312,
+       "max": 1350,
+       "median": 1343,
+       "n": 37
+      }
+     },
+     "aiclk_median": 1343,
+     "clock_artifact": false,
+     "loadavg": [
+      88.53759765625,
+      79.86669921875,
+      52.4736328125
+     ],
+     "digests": [
+      "8b0279922aae0604",
+      "99546168dec7e66c",
+      "f718cb002920dae4",
+      "f718cb002920dae4"
+     ],
+     "plddt": [
+      0.325673,
+      0.320283,
+      0.320283,
+      0.328827
+     ],
+     "targets": [
+      "fold_0024.yaml",
+      "fold_0025.yaml",
+      "fold_0026.yaml",
+      "fold_0027.yaml"
+     ]
+    },
+    {
+     "folds": 4,
+     "t0": 1797425093.6876495,
+     "t1": 1797425134.298735,
+     "wall_s": 40.611,
+     "s_per_fold": 10.1528,
+     "main_cpu_s": 19.121,
+     "proc_cpu_s": 40.805,
+     "aiclk": {
+      "0": {
+       "min": 1318,
+       "max": 1350,
+       "median": 1343,
+       "n": 37
+      }
+     },
+     "aiclk_median": 1343,
+     "clock_artifact": false,
+     "loadavg": [
+      90.79638671875,
+      81.42236328125,
+      54.14794921875
+     ],
+     "digests": [
+      "2e255613364576e8",
+      "8b0279922aae0604",
+      "f718cb002920dae4",
+      "f718cb002920dae4"
+     ],
+     "plddt": [
+      0.336216,
+      0.320283,
+      0.320283,
+      0.328827
+     ],
+     "targets": [
+      "fold_0056.yaml",
+      "fold_0057.yaml",
+      "fold_0058.yaml",
+      "fold_0059.yaml"
+     ]
+    },
+    {
+     "folds": 4,
+     "t0": 1797425134.4199412,
+     "t1": 1797425174.210686,
+     "wall_s": 39.791,
+     "s_per_fold": 9.9477,
+     "main_cpu_s": 20.069,
+     "proc_cpu_s": 42.013,
+     "aiclk": {
+      "0": {
+       "min": 1312,
+       "max": 1350,
+       "median": 1350,
+       "n": 35
+      }
+     },
+     "aiclk_median": 1350,
+     "clock_artifact": false,
+     "loadavg": [
+      87.38818359375,
+      81.58740234375,
+      55.34814453125
+     ],
+     "digests": [
+      "2e255613364576e8",
+      "8b0279922aae0604",
+      "f718cb002920dae4",
+      "f718cb002920dae4"
+     ],
+     "plddt": [
+      0.336216,
+      0.320283,
+      0.320283,
+      0.328827
+     ],
+     "targets": [
+      "fold_0068.yaml",
+      "fold_0069.yaml",
+      "fold_0070.yaml",
+      "fold_0071.yaml"
+     ]
+    }
+   ],
+   "warmup": [
+    {
+     "folds": 1,
+     "t0": 1797425023.683817,
+     "t1": 1797425037.547599,
+     "wall_s": 13.864,
+     "s_per_fold": 13.8638,
+     "main_cpu_s": 6.841,
+     "proc_cpu_s": 18.471,
+     "aiclk": {
+      "0": {
+       "min": 1331,
+       "max": 1350,
+       "median": 1350,
+       "n": 10
+      }
+     },
+     "aiclk_median": 1350,
+     "clock_artifact": false,
+     "loadavg": [
+      80.49365234375,
+      78.51953125,
+      50.47412109375
+     ],
+     "digests": [
+      "f718cb002920dae4"
+     ],
+     "plddt": [
+      0.320283
+     ]
+    },
+    {
+     "folds": 1,
+     "t0": 1797425037.6708252,
+     "t1": 1797425047.6082246,
+     "wall_s": 9.937,
+     "s_per_fold": 9.9374,
+     "main_cpu_s": 6.311,
+     "proc_cpu_s": 11.326,
+     "aiclk": {
+      "0": {
+       "min": 1306,
+       "max": 1350,
+       "median": 1350,
+       "n": 8
+      }
+     },
+     "aiclk_median": 1350,
+     "clock_artifact": false,
+     "loadavg": [
+      71.119140625,
+      76.57568359375,
+      50.1416015625
+     ],
+     "digests": [
+      "f718cb002920dae4"
+     ],
+     "plddt": [
+      0.320283
+     ]
+    }
+   ],
+   "torch_threads": 2,
+   "load_s": 13.99,
+   "recycling_steps": 3,
+   "sampling_steps": 200,
+   "samples": 1,
+   "arch": "blackhole",
+   "done": 1797425174.930999
+  },
+  "1": {
+   "chip": "1",
+   "pid": 1613425,
+   "omp": "2",
+   "affinity": [
+    4,
+    36
+   ],
+   "blocks": [
+    {
+     "folds": 4,
+     "t0": 1797425052.2122014,
+     "t1": 1797425092.8454692,
+     "wall_s": 40.633,
+     "s_per_fold": 10.1583,
+     "main_cpu_s": 17.727,
+     "proc_cpu_s": 38.49,
+     "aiclk": {
+      "0": {
+       "min": 1262,
+       "max": 1350,
+       "median": 1343,
+       "n": 36
+      }
+     },
+     "aiclk_median": 1343,
+     "clock_artifact": false,
+     "loadavg": [
+      88.53759765625,
+      79.86669921875,
+      52.4736328125
+     ],
+     "digests": [
+      "8b0279922aae0604",
+      "99546168dec7e66c",
+      "f718cb002920dae4",
+      "f718cb002920dae4"
+     ],
+     "plddt": [
+      0.325673,
+      0.320283,
+      0.320283,
+      0.328827
+     ],
+     "targets": [
+      "fold_0020.yaml",
+      "fold_0021.yaml",
+      "fold_0022.yaml",
+      "fold_0023.yaml"
+     ]
+    },
+    {
+     "folds": 4,
+     "t0": 1797425092.9922025,
+     "t1": 1797425134.2438514,
+     "wall_s": 41.252,
+     "s_per_fold": 10.3129,
+     "main_cpu_s": 18.836,
+     "proc_cpu_s": 40.313,
+     "aiclk": {
+      "0": {
+       "min": 1312,
+       "max": 1350,
+       "median": 1343,
+       "n": 38
+      }
+     },
+     "aiclk_median": 1343,
+     "clock_artifact": false,
+     "loadavg": [
+      90.79638671875,
+      81.42236328125,
+      54.14794921875
+     ],
+     "digests": [
+      "2e255613364576e8",
+      "8b0279922aae0604",
+      "f718cb002920dae4",
+      "f718cb002920dae4"
+     ],
+     "plddt": [
+      0.336216,
+      0.320283,
+      0.320283,
+      0.328827
+     ],
+     "targets": [
+      "fold_0036.yaml",
+      "fold_0037.yaml",
+      "fold_0038.yaml",
+      "fold_0039.yaml"
+     ]
+    },
+    {
+     "folds": 4,
+     "t0": 1797425134.3201063,
+     "t1": 1797425175.2006094,
+     "wall_s": 40.881,
+     "s_per_fold": 10.2201,
+     "main_cpu_s": 20.644,
+     "proc_cpu_s": 42.084,
+     "aiclk": {
+      "0": {
+       "min": 1312,
+       "max": 1350,
+       "median": 1337,
+       "n": 36
+      }
+     },
+     "aiclk_median": 1337,
+     "clock_artifact": false,
+     "loadavg": [
+      87.38818359375,
+      81.58740234375,
+      55.34814453125
+     ],
+     "digests": [
+      "2e255613364576e8",
+      "8b0279922aae0604",
+      "f718cb002920dae4",
+      "f718cb002920dae4"
+     ],
+     "plddt": [
+      0.336216,
+      0.320283,
+      0.320283,
+      0.328827
+     ],
+     "targets": [
+      "fold_0064.yaml",
+      "fold_0065.yaml",
+      "fold_0066.yaml",
+      "fold_0067.yaml"
+     ]
+    }
+   ],
+   "warmup": [
+    {
+     "folds": 1,
+     "t0": 1797425023.035875,
+     "t1": 1797425036.942474,
+     "wall_s": 13.907,
+     "s_per_fold": 13.9066,
+     "main_cpu_s": 6.899,
+     "proc_cpu_s": 18.549,
+     "aiclk": {
+      "0": {
+       "min": 1306,
+       "max": 1350,
+       "median": 1343,
+       "n": 11
+      }
+     },
+     "aiclk_median": 1343,
+     "clock_artifact": false,
+     "loadavg": [
+      80.49365234375,
+      78.51953125,
+      50.47412109375
+     ],
+     "digests": [
+      "f718cb002920dae4"
+     ],
+     "plddt": [
+      0.320283
+     ]
+    },
+    {
+     "folds": 1,
+     "t0": 1797425036.9444366,
+     "t1": 1797425046.9050307,
+     "wall_s": 9.961,
+     "s_per_fold": 9.9606,
+     "main_cpu_s": 6.324,
+     "proc_cpu_s": 11.305,
+     "aiclk": {
+      "0": {
+       "min": 1318,
+       "max": 1350,
+       "median": 1343,
+       "n": 9
+      }
+     },
+     "aiclk_median": 1343,
+     "clock_artifact": false,
+     "loadavg": [
+      71.119140625,
+      76.57568359375,
+      50.1416015625
+     ],
+     "digests": [
+      "f718cb002920dae4"
+     ],
+     "plddt": [
+      0.320283
+     ]
+    }
+   ],
+   "torch_threads": 2,
+   "load_s": 13.32,
+   "recycling_steps": 3,
+   "sampling_steps": 200,
+   "samples": 1,
+   "arch": "blackhole",
+   "done": 1797425175.5894861
+  },
+  "2": {
+   "chip": "2",
+   "pid": 1613426,
+   "omp": "2",
+   "affinity": [
+    8,
+    40
+   ],
+   "blocks": [
+    {
+     "folds": 4,
+     "t0": 1797425052.1614833,
+     "t1": 1797425092.776654,
+     "wall_s": 40.615,
+     "s_per_fold": 10.1538,
+     "main_cpu_s": 18.613,
+     "proc_cpu_s": 39.616,
+     "aiclk": {
+      "0": {
+       "min": 1312,
+       "max": 1350,
+       "median": 1350,
+       "n": 37
+      }
+     },
+     "aiclk_median": 1350,
+     "clock_artifact": false,
+     "loadavg": [
+      88.53759765625,
+      79.86669921875,
+      52.4736328125
+     ],
+     "digests": [
+      "8b0279922aae0604",
+      "99546168dec7e66c",
+      "f718cb002920dae4",
+      "f718cb002920dae4"
+     ],
+     "plddt": [
+      0.325673,
+      0.320283,
+      0.320283,
+      0.328827
+     ],
+     "targets": [
+      "fold_0004.yaml",
+      "fold_0005.yaml",
+      "fold_0006.yaml",
+      "fold_0007.yaml"
+     ]
+    },
+    {
+     "folds": 4,
+     "t0": 1797425093.0712104,
+     "t1": 1797425134.2656343,
+     "wall_s": 41.194,
+     "s_per_fold": 10.2986,
+     "main_cpu_s": 19.128,
+     "proc_cpu_s": 40.794,
+     "aiclk": {
+      "0": {
+       "min": 1312,
+       "max": 1350,
+       "median": 1350,
+       "n": 38
+      }
+     },
+     "aiclk_median": 1350,
+     "clock_artifact": false,
+     "loadavg": [
+      90.79638671875,
+      81.42236328125,
+      54.14794921875
+     ],
+     "digests": [
+      "2e255613364576e8",
+      "8b0279922aae0604",
+      "f718cb002920dae4",
+      "f718cb002920dae4"
+     ],
+     "plddt": [
+      0.336216,
+      0.320283,
+      0.320283,
+      0.328827
+     ],
+     "targets": [
+      "fold_0040.yaml",
+      "fold_0041.yaml",
+      "fold_0042.yaml",
+      "fold_0043.yaml"
+     ]
+    },
+    {
+     "folds": 4,
+     "t0": 1797425135.1931837,
+     "t1": 1797425175.396825,
+     "wall_s": 40.204,
+     "s_per_fold": 10.0509,
+     "main_cpu_s": 20.236,
+     "proc_cpu_s": 42.678,
+     "aiclk": {
+      "0": {
+       "min": 1318,
+       "max": 1350,
+       "median": 1350,
+       "n": 36
+      }
+     },
+     "aiclk_median": 1350,
+     "clock_artifact": false,
+     "loadavg": [
+      81.99169921875,
+      80.56494140625,
+      55.158203125
+     ],
+     "digests": [
+      "2e255613364576e8",
+      "8b0279922aae0604",
+      "f718cb002920dae4",
+      "f718cb002920dae4"
+     ],
+     "plddt": [
+      0.336216,
+      0.320283,
+      0.320283,
+      0.328827
+     ],
+     "targets": [
+      "fold_0084.yaml",
+      "fold_0085.yaml",
+      "fold_0086.yaml",
+      "fold_0087.yaml"
+     ]
+    }
+   ],
+   "warmup": [
+    {
+     "folds": 1,
+     "t0": 1797425026.2774835,
+     "t1": 1797425040.1324239,
+     "wall_s": 13.855,
+     "s_per_fold": 13.8549,
+     "main_cpu_s": 6.821,
+     "proc_cpu_s": 18.515,
+     "aiclk": {
+      "0": {
+       "min": 1312,
+       "max": 1350,
+       "median": 1350,
+       "n": 11
+      }
+     },
+     "aiclk_median": 1350,
+     "clock_artifact": false,
+     "loadavg": [
+      80.49365234375,
+      78.51953125,
+      50.47412109375
+     ],
+     "digests": [
+      "f718cb002920dae4"
+     ],
+     "plddt": [
+      0.320283
+     ]
+    },
+    {
+     "folds": 1,
+     "t0": 1797425040.2810657,
+     "t1": 1797425050.2143478,
+     "wall_s": 9.933,
+     "s_per_fold": 9.9333,
+     "main_cpu_s": 6.308,
+     "proc_cpu_s": 11.309,
+     "aiclk": {
+      "0": {
+       "min": 1306,
+       "max": 1350,
+       "median": 1350,
+       "n": 7
+      }
+     },
+     "aiclk_median": 1350,
+     "clock_artifact": false,
+     "loadavg": [
+      71.119140625,
+      76.57568359375,
+      50.1416015625
+     ],
+     "digests": [
+      "f718cb002920dae4"
+     ],
+     "plddt": [
+      0.320283
+     ]
+    }
+   ],
+   "torch_threads": 2,
+   "load_s": 16.43,
+   "recycling_steps": 3,
+   "sampling_steps": 200,
+   "samples": 1,
+   "arch": "blackhole",
+   "done": 1797425176.016101
+  },
+  "3": {
+   "chip": "3",
+   "pid": 1613427,
+   "omp": "2",
+   "affinity": [
+    12,
+    44
+   ],
+   "blocks": [
+    {
+     "folds": 4,
+     "t0": 1797425052.185749,
+     "t1": 1797425093.4753275,
+     "wall_s": 41.29,
+     "s_per_fold": 10.3224,
+     "main_cpu_s": 17.019,
+     "proc_cpu_s": 37.824,
+     "aiclk": {
+      "0": {
+       "min": 1281,
+       "max": 1350,
+       "median": 1343,
+       "n": 38
+      }
+     },
+     "aiclk_median": 1343,
+     "clock_artifact": false,
+     "loadavg": [
+      88.53759765625,
+      79.86669921875,
+      52.4736328125
+     ],
+     "digests": [
+      "8b0279922aae0604",
+      "99546168dec7e66c",
+      "f718cb002920dae4",
+      "f718cb002920dae4"
+     ],
+     "plddt": [
+      0.325673,
+      0.320283,
+      0.320283,
+      0.328827
+     ],
+     "targets": [
+      "fold_0012.yaml",
+      "fold_0013.yaml",
+      "fold_0014.yaml",
+      "fold_0015.yaml"
+     ]
+    },
+    {
+     "folds": 4,
+     "t0": 1797425094.340189,
+     "t1": 1797425135.4635134,
+     "wall_s": 41.123,
+     "s_per_fold": 10.2808,
+     "main_cpu_s": 18.236,
+     "proc_cpu_s": 39.222,
+     "aiclk": {
+      "0": {
+       "min": 1275,
+       "max": 1350,
+       "median": 1337,
+       "n": 38
+      }
+     },
+     "aiclk_median": 1337,
+     "clock_artifact": false,
+     "loadavg": [
+      90.79638671875,
+      81.42236328125,
+      54.14794921875
+     ],
+     "digests": [
+      "2e255613364576e8",
+      "8b0279922aae0604",
+      "f718cb002920dae4",
+      "f718cb002920dae4"
+     ],
+     "plddt": [
+      0.336216,
+      0.320283,
+      0.320283,
+      0.328827
+     ],
+     "targets": [
+      "fold_0060.yaml",
+      "fold_0061.yaml",
+      "fold_0062.yaml",
+      "fold_0063.yaml"
+     ]
+    },
+    {
+     "folds": 4,
+     "t0": 1797425135.5301793,
+     "t1": 1797425175.207598,
+     "wall_s": 39.677,
+     "s_per_fold": 9.9194,
+     "main_cpu_s": 19.91,
+     "proc_cpu_s": 41.063,
+     "aiclk": {
+      "0": {
+       "min": 1268,
+       "max": 1350,
+       "median": 1343,
+       "n": 36
+      }
+     },
+     "aiclk_median": 1343,
+     "clock_artifact": false,
+     "loadavg": [
+      81.99169921875,
+      80.56494140625,
+      55.158203125
+     ],
+     "digests": [
+      "2e255613364576e8",
+      "8b0279922aae0604",
+      "f718cb002920dae4",
+      "f718cb002920dae4"
+     ],
+     "plddt": [
+      0.336216,
+      0.320283,
+      0.320283,
+      0.328827
+     ],
+     "targets": [
+      "fold_0088.yaml",
+      "fold_0089.yaml",
+      "fold_0090.yaml",
+      "fold_0091.yaml"
+     ]
+    }
+   ],
+   "warmup": [
+    {
+     "folds": 1,
+     "t0": 1797425022.1291776,
+     "t1": 1797425036.0063183,
+     "wall_s": 13.877,
+     "s_per_fold": 13.8771,
+     "main_cpu_s": 6.873,
+     "proc_cpu_s": 18.539,
+     "aiclk": {
+      "0": {
+       "min": 1312,
+       "max": 1350,
+       "median": 1350,
+       "n": 11
+      }
+     },
+     "aiclk_median": 1350,
+     "clock_artifact": false,
+     "loadavg": [
+      80.49365234375,
+      78.51953125,
+      50.47412109375
+     ],
+     "digests": [
+      "f718cb002920dae4"
+     ],
+     "plddt": [
+      0.320283
+     ]
+    },
+    {
+     "folds": 1,
+     "t0": 1797425036.012398,
+     "t1": 1797425045.8710163,
+     "wall_s": 9.859,
+     "s_per_fold": 9.8586,
+     "main_cpu_s": 6.253,
+     "proc_cpu_s": 11.262,
+     "aiclk": {
+      "0": {
+       "min": 1312,
+       "max": 1350,
+       "median": 1350,
+       "n": 8
+      }
+     },
+     "aiclk_median": 1350,
+     "clock_artifact": false,
+     "loadavg": [
+      71.119140625,
+      76.57568359375,
+      50.1416015625
+     ],
+     "digests": [
+      "f718cb002920dae4"
+     ],
+     "plddt": [
+      0.320283
+     ]
+    }
+   ],
+   "torch_threads": 2,
+   "load_s": 12.43,
+   "recycling_steps": 3,
+   "sampling_steps": 200,
+   "samples": 1,
+   "arch": "blackhole",
+   "done": 1797425175.9728825
+  },
+  "28": {
+   "chip": "28",
+   "pid": 1613428,
+   "omp": "2",
+   "affinity": [
+    16,
+    48
+   ],
+   "blocks": [
+    {
+     "folds": 4,
+     "t0": 1797425052.2012966,
+     "t1": 1797425093.5113292,
+     "wall_s": 41.31,
+     "s_per_fold": 10.3275,
+     "main_cpu_s": 17.739,
+     "proc_cpu_s": 38.207,
+     "aiclk": {
+      "0": {
+       "min": 1306,
+       "max": 1350,
+       "median": 1343,
+       "n": 38
+      }
+     },
+     "aiclk_median": 1343,
+     "clock_artifact": false,
+     "loadavg": [
+      88.53759765625,
+      79.86669921875,
+      52.4736328125
+     ],
+     "digests": [
+      "8b0279922aae0604",
+      "99546168dec7e66c",
+      "f718cb002920dae4",
+      "f718cb002920dae4"
+     ],
+     "plddt": [
+      0.325673,
+      0.320283,
+      0.320283,
+      0.328827
+     ],
+     "targets": [
+      "fold_0016.yaml",
+      "fold_0017.yaml",
+      "fold_0018.yaml",
+      "fold_0019.yaml"
+     ]
+    },
+    {
+     "folds": 4,
+     "t0": 1797425093.6361794,
+     "t1": 1797425134.5537941,
+     "wall_s": 40.918,
+     "s_per_fold": 10.2294,
+     "main_cpu_s": 18.942,
+     "proc_cpu_s": 40.747,
+     "aiclk": {
+      "0": {
+       "min": 1306,
+       "max": 1350,
+       "median": 1343,
+       "n": 37
+      }
+     },
+     "aiclk_median": 1343,
+     "clock_artifact": false,
+     "loadavg": [
+      90.79638671875,
+      81.42236328125,
+      54.14794921875
+     ],
+     "digests": [
+      "2e255613364576e8",
+      "8b0279922aae0604",
+      "f718cb002920dae4",
+      "f718cb002920dae4"
+     ],
+     "plddt": [
+      0.336216,
+      0.320283,
+      0.320283,
+      0.328827
+     ],
+     "targets": [
+      "fold_0052.yaml",
+      "fold_0053.yaml",
+      "fold_0054.yaml",
+      "fold_0055.yaml"
+     ]
+    },
+    {
+     "folds": 4,
+     "t0": 1797425134.7742312,
+     "t1": 1797425174.8916776,
+     "wall_s": 40.117,
+     "s_per_fold": 10.0294,
+     "main_cpu_s": 19.989,
+     "proc_cpu_s": 41.522,
+     "aiclk": {
+      "0": {
+       "min": 1318,
+       "max": 1350,
+       "median": 1337,
+       "n": 37
+      }
+     },
+     "aiclk_median": 1337,
+     "clock_artifact": false,
+     "loadavg": [
+      87.38818359375,
+      81.58740234375,
+      55.34814453125
+     ],
+     "digests": [
+      "2e255613364576e8",
+      "8b0279922aae0604",
+      "f718cb002920dae4",
+      "f718cb002920dae4"
+     ],
+     "plddt": [
+      0.336216,
+      0.320283,
+      0.320283,
+      0.328827
+     ],
+     "targets": [
+      "fold_0076.yaml",
+      "fold_0077.yaml",
+      "fold_0078.yaml",
+      "fold_0079.yaml"
+     ]
+    }
+   ],
+   "warmup": [
+    {
+     "folds": 1,
+     "t0": 1797425026.8252494,
+     "t1": 1797425040.6699731,
+     "wall_s": 13.845,
+     "s_per_fold": 13.8447,
+     "main_cpu_s": 6.721,
+     "proc_cpu_s": 18.374,
+     "aiclk": {
+      "0": {
+       "min": 1325,
+       "max": 1350,
+       "median": 1350,
+       "n": 11
+      }
+     },
+     "aiclk_median": 1350,
+     "clock_artifact": false,
+     "loadavg": [
+      80.49365234375,
+      78.51953125,
+      50.47412109375
+     ],
+     "digests": [
+      "f718cb002920dae4"
+     ],
+     "plddt": [
+      0.320283
+     ]
+    },
+    {
+     "folds": 1,
+     "t0": 1797425040.827557,
+     "t1": 1797425050.801412,
+     "wall_s": 9.974,
+     "s_per_fold": 9.9739,
+     "main_cpu_s": 6.301,
+     "proc_cpu_s": 11.284,
+     "aiclk": {
+      "0": {
+       "min": 1318,
+       "max": 1350,
+       "median": 1350,
+       "n": 8
+      }
+     },
+     "aiclk_median": 1350,
+     "clock_artifact": false,
+     "loadavg": [
+      66.544921875,
+      75.53662109375,
+      49.947265625
+     ],
+     "digests": [
+      "f718cb002920dae4"
+     ],
+     "plddt": [
+      0.320283
+     ]
+    }
+   ],
+   "torch_threads": 2,
+   "load_s": 16.97,
+   "recycling_steps": 3,
+   "sampling_steps": 200,
+   "samples": 1,
+   "arch": "blackhole",
+   "done": 1797425175.5888066
+  },
+  "29": {
+   "chip": "29",
+   "pid": 1613429,
+   "omp": "2",
+   "affinity": [
+    20,
+    52
+   ],
+   "blocks": [
+    {
+     "folds": 4,
+     "t0": 1797425052.1811817,
+     "t1": 1797425093.3163667,
+     "wall_s": 41.135,
+     "s_per_fold": 10.2838,
+     "main_cpu_s": 17.71,
+     "proc_cpu_s": 39.128,
+     "aiclk": {
+      "0": {
+       "min": 1325,
+       "max": 1350,
+       "median": 1350,
+       "n": 37
+      }
+     },
+     "aiclk_median": 1350,
+     "clock_artifact": false,
+     "loadavg": [
+      88.53759765625,
+      79.86669921875,
+      52.4736328125
+     ],
+     "digests": [
+      "8b0279922aae0604",
+      "99546168dec7e66c",
+      "f718cb002920dae4",
+      "f718cb002920dae4"
+     ],
+     "plddt": [
+      0.325673,
+      0.320283,
+      0.320283,
+      0.328827
+     ],
+     "targets": [
+      "fold_0008.yaml",
+      "fold_0009.yaml",
+      "fold_0010.yaml",
+      "fold_0011.yaml"
+     ]
+    },
+    {
+     "folds": 4,
+     "t0": 1797425093.4203923,
+     "t1": 1797425134.8217428,
+     "wall_s": 41.401,
+     "s_per_fold": 10.3503,
+     "main_cpu_s": 19.238,
+     "proc_cpu_s": 40.426,
+     "aiclk": {
+      "0": {
+       "min": 1287,
+       "max": 1350,
+       "median": 1343,
+       "n": 38
+      }
+     },
+     "aiclk_median": 1343,
+     "clock_artifact": false,
+     "loadavg": [
+      90.79638671875,
+      81.42236328125,
+      54.14794921875
+     ],
+     "digests": [
+      "2e255613364576e8",
+      "8b0279922aae0604",
+      "f718cb002920dae4",
+      "f718cb002920dae4"
+     ],
+     "plddt": [
+      0.336216,
+      0.320283,
+      0.320283,
+      0.328827
+     ],
+     "targets": [
+      "fold_0048.yaml",
+      "fold_0049.yaml",
+      "fold_0050.yaml",
+      "fold_0051.yaml"
+     ]
+    },
+    {
+     "folds": 4,
+     "t0": 1797425135.8471878,
+     "t1": 1797425176.4799232,
+     "wall_s": 40.633,
+     "s_per_fold": 10.1582,
+     "main_cpu_s": 19.747,
+     "proc_cpu_s": 41.122,
+     "aiclk": {
+      "0": {
+       "min": 1312,
+       "max": 1350,
+       "median": 1343,
+       "n": 37
+      }
+     },
+     "aiclk_median": 1343,
+     "clock_artifact": false,
+     "loadavg": [
+      81.99169921875,
+      80.56494140625,
+      55.158203125
+     ],
+     "digests": [
+      "2e255613364576e8",
+      "8b0279922aae0604",
+      "f718cb002920dae4",
+      "f718cb002920dae4"
+     ],
+     "plddt": [
+      0.336216,
+      0.320283,
+      0.320283,
+      0.328827
+     ],
+     "targets": [
+      "fold_0092.yaml",
+      "fold_0093.yaml",
+      "fold_0094.yaml",
+      "fold_0095.yaml"
+     ]
+    }
+   ],
+   "warmup": [
+    {
+     "folds": 1,
+     "t0": 1797425025.7059455,
+     "t1": 1797425039.8572948,
+     "wall_s": 14.151,
+     "s_per_fold": 14.1513,
+     "main_cpu_s": 6.858,
+     "proc_cpu_s": 18.706,
+     "aiclk": {
+      "0": {
+       "min": 1337,
+       "max": 1350,
+       "median": 1350,
+       "n": 11
+      }
+     },
+     "aiclk_median": 1350,
+     "clock_artifact": false,
+     "loadavg": [
+      80.49365234375,
+      78.51953125,
+      50.47412109375
+     ],
+     "digests": [
+      "f718cb002920dae4"
+     ],
+     "plddt": [
+      0.320283
+     ]
+    },
+    {
+     "folds": 1,
+     "t0": 1797425040.8541837,
+     "t1": 1797425050.8721578,
+     "wall_s": 10.018,
+     "s_per_fold": 10.018,
+     "main_cpu_s": 6.32,
+     "proc_cpu_s": 11.379,
+     "aiclk": {
+      "0": {
+       "min": 1331,
+       "max": 1350,
+       "median": 1350,
+       "n": 8
+      }
+     },
+     "aiclk_median": 1350,
+     "clock_artifact": false,
+     "loadavg": [
+      66.544921875,
+      75.53662109375,
+      49.947265625
+     ],
+     "digests": [
+      "f718cb002920dae4"
+     ],
+     "plddt": [
+      0.320283
+     ]
+    }
+   ],
+   "torch_threads": 2,
+   "load_s": 15.91,
+   "recycling_steps": 3,
+   "sampling_steps": 200,
+   "samples": 1,
+   "arch": "blackhole",
+   "done": 1797425177.4740338
+  },
+  "30": {
+   "chip": "30",
+   "pid": 1613430,
+   "omp": "2",
+   "affinity": [
+    24,
+    56
+   ],
+   "blocks": [
+    {
+     "folds": 4,
+     "t0": 1797425052.1621974,
+     "t1": 1797425092.2187986,
+     "wall_s": 40.057,
+     "s_per_fold": 10.0142,
+     "main_cpu_s": 18.114,
+     "proc_cpu_s": 38.38,
+     "aiclk": {
+      "0": {
+       "min": 1268,
+       "max": 1350,
+       "median": 1350,
+       "n": 36
+      }
+     },
+     "aiclk_median": 1350,
+     "clock_artifact": false,
+     "loadavg": [
+      88.53759765625,
+      79.86669921875,
+      52.4736328125
+     ],
+     "digests": [
+      "8b0279922aae0604",
+      "99546168dec7e66c",
+      "f718cb002920dae4",
+      "f718cb002920dae4"
+     ],
+     "plddt": [
+      0.325673,
+      0.320283,
+      0.320283,
+      0.328827
+     ],
+     "targets": [
+      "fold_0000.yaml",
+      "fold_0001.yaml",
+      "fold_0002.yaml",
+      "fold_0003.yaml"
+     ]
+    },
+    {
+     "folds": 4,
+     "t0": 1797425092.2572134,
+     "t1": 1797425134.1194394,
+     "wall_s": 41.862,
+     "s_per_fold": 10.4656,
+     "main_cpu_s": 19.239,
+     "proc_cpu_s": 40.575,
+     "aiclk": {
+      "0": {
+       "min": 1318,
+       "max": 1350,
+       "median": 1343,
+       "n": 39
+      }
+     },
+     "aiclk_median": 1343,
+     "clock_artifact": false,
+     "loadavg": [
+      90.79638671875,
+      81.42236328125,
+      54.14794921875
+     ],
+     "digests": [
+      "2e255613364576e8",
+      "8b0279922aae0604",
+      "f718cb002920dae4",
+      "f718cb002920dae4"
+     ],
+     "plddt": [
+      0.336216,
+      0.320283,
+      0.320283,
+      0.328827
+     ],
+     "targets": [
+      "fold_0032.yaml",
+      "fold_0033.yaml",
+      "fold_0034.yaml",
+      "fold_0035.yaml"
+     ]
+    },
+    {
+     "folds": 4,
+     "t0": 1797425134.474185,
+     "t1": 1797425175.017845,
+     "wall_s": 40.544,
+     "s_per_fold": 10.1359,
+     "main_cpu_s": 20.451,
+     "proc_cpu_s": 41.681,
+     "aiclk": {
+      "0": {
+       "min": 1306,
+       "max": 1350,
+       "median": 1337,
+       "n": 38
+      }
+     },
+     "aiclk_median": 1337,
+     "clock_artifact": false,
+     "loadavg": [
+      87.38818359375,
+      81.58740234375,
+      55.34814453125
+     ],
+     "digests": [
+      "2e255613364576e8",
+      "8b0279922aae0604",
+      "f718cb002920dae4",
+      "f718cb002920dae4"
+     ],
+     "plddt": [
+      0.336216,
+      0.320283,
+      0.320283,
+      0.328827
+     ],
+     "targets": [
+      "fold_0072.yaml",
+      "fold_0073.yaml",
+      "fold_0074.yaml",
+      "fold_0075.yaml"
+     ]
+    }
+   ],
+   "warmup": [
+    {
+     "folds": 1,
+     "t0": 1797425024.8132885,
+     "t1": 1797425038.696441,
+     "wall_s": 13.883,
+     "s_per_fold": 13.8832,
+     "main_cpu_s": 6.831,
+     "proc_cpu_s": 18.509,
+     "aiclk": {
+      "0": {
+       "min": 1325,
+       "max": 1350,
+       "median": 1350,
+       "n": 11
+      }
+     },
+     "aiclk_median": 1350,
+     "clock_artifact": false,
+     "loadavg": [
+      80.49365234375,
+      78.51953125,
+      50.47412109375
+     ],
+     "digests": [
+      "f718cb002920dae4"
+     ],
+     "plddt": [
+      0.320283
+     ]
+    },
+    {
+     "folds": 1,
+     "t0": 1797425039.363962,
+     "t1": 1797425049.3460631,
+     "wall_s": 9.982,
+     "s_per_fold": 9.9821,
+     "main_cpu_s": 6.329,
+     "proc_cpu_s": 11.265,
+     "aiclk": {
+      "0": {
+       "min": 1325,
+       "max": 1350,
+       "median": 1337,
+       "n": 8
+      }
+     },
+     "aiclk_median": 1337,
+     "clock_artifact": false,
+     "loadavg": [
+      71.119140625,
+      76.57568359375,
+      50.1416015625
+     ],
+     "digests": [
+      "f718cb002920dae4"
+     ],
+     "plddt": [
+      0.320283
+     ]
+    }
+   ],
+   "torch_threads": 2,
+   "load_s": 15.03,
+   "recycling_steps": 3,
+   "sampling_steps": 200,
+   "samples": 1,
+   "arch": "blackhole",
+   "done": 1797425175.7803597
+  },
+  "31": {
+   "chip": "31",
+   "pid": 1613431,
+   "omp": "2",
+   "affinity": [
+    28,
+    60
+   ],
+   "blocks": [
+    {
+     "folds": 4,
+     "t0": 1797425052.2305064,
+     "t1": 1797425093.083367,
+     "wall_s": 40.853,
+     "s_per_fold": 10.2132,
+     "main_cpu_s": 17.395,
+     "proc_cpu_s": 37.908,
+     "aiclk": {
+      "0": {
+       "min": 1318,
+       "max": 1350,
+       "median": 1343,
+       "n": 37
+      }
+     },
+     "aiclk_median": 1343,
+     "clock_artifact": false,
+     "loadavg": [
+      88.53759765625,
+      79.86669921875,
+      52.4736328125
+     ],
+     "digests": [
+      "8b0279922aae0604",
+      "99546168dec7e66c",
+      "f718cb002920dae4",
+      "f718cb002920dae4"
+     ],
+     "plddt": [
+      0.325673,
+      0.320283,
+      0.320283,
+      0.328827
+     ],
+     "targets": [
+      "fold_0028.yaml",
+      "fold_0029.yaml",
+      "fold_0030.yaml",
+      "fold_0031.yaml"
+     ]
+    },
+    {
+     "folds": 4,
+     "t0": 1797425093.0951984,
+     "t1": 1797425134.7547588,
+     "wall_s": 41.66,
+     "s_per_fold": 10.4149,
+     "main_cpu_s": 18.666,
+     "proc_cpu_s": 40.182,
+     "aiclk": {
+      "0": {
+       "min": 1312,
+       "max": 1350,
+       "median": 1343,
+       "n": 39
+      }
+     },
+     "aiclk_median": 1343,
+     "clock_artifact": false,
+     "loadavg": [
+      90.79638671875,
+      81.42236328125,
+      54.14794921875
+     ],
+     "digests": [
+      "2e255613364576e8",
+      "8b0279922aae0604",
+      "f718cb002920dae4",
+      "f718cb002920dae4"
+     ],
+     "plddt": [
+      0.336216,
+      0.320283,
+      0.320283,
+      0.328827
+     ],
+     "targets": [
+      "fold_0044.yaml",
+      "fold_0045.yaml",
+      "fold_0046.yaml",
+      "fold_0047.yaml"
+     ]
+    },
+    {
+     "folds": 4,
+     "t0": 1797425134.8541973,
+     "t1": 1797425174.7343657,
+     "wall_s": 39.88,
+     "s_per_fold": 9.97,
+     "main_cpu_s": 20.254,
+     "proc_cpu_s": 41.638,
+     "aiclk": {
+      "0": {
+       "min": 1306,
+       "max": 1350,
+       "median": 1350,
+       "n": 35
+      }
+     },
+     "aiclk_median": 1350,
+     "clock_artifact": false,
+     "loadavg": [
+      87.38818359375,
+      81.58740234375,
+      55.34814453125
+     ],
+     "digests": [
+      "2e255613364576e8",
+      "8b0279922aae0604",
+      "f718cb002920dae4",
+      "f718cb002920dae4"
+     ],
+     "plddt": [
+      0.336216,
+      0.320283,
+      0.320283,
+      0.328827
+     ],
+     "targets": [
+      "fold_0080.yaml",
+      "fold_0081.yaml",
+      "fold_0082.yaml",
+      "fold_0083.yaml"
+     ]
+    }
+   ],
+   "warmup": [
+    {
+     "folds": 1,
+     "t0": 1797425024.1764884,
+     "t1": 1797425038.2738678,
+     "wall_s": 14.097,
+     "s_per_fold": 14.0974,
+     "main_cpu_s": 6.99,
+     "proc_cpu_s": 18.764,
+     "aiclk": {
+      "0": {
+       "min": 1325,
+       "max": 1350,
+       "median": 1350,
+       "n": 10
+      }
+     },
+     "aiclk_median": 1350,
+     "clock_artifact": false,
+     "loadavg": [
+      80.49365234375,
+      78.51953125,
+      50.47412109375
+     ],
+     "digests": [
+      "f718cb002920dae4"
+     ],
+     "plddt": [
+      0.320283
+     ]
+    },
+    {
+     "folds": 1,
+     "t0": 1797425039.0080867,
+     "t1": 1797425049.032785,
+     "wall_s": 10.025,
+     "s_per_fold": 10.0247,
+     "main_cpu_s": 6.399,
+     "proc_cpu_s": 11.385,
+     "aiclk": {
+      "0": {
+       "min": 1312,
+       "max": 1350,
+       "median": 1343,
+       "n": 8
+      }
+     },
+     "aiclk_median": 1343,
+     "clock_artifact": false,
+     "loadavg": [
+      71.119140625,
+      76.57568359375,
+      50.1416015625
+     ],
+     "digests": [
+      "f718cb002920dae4"
+     ],
+     "plddt": [
+      0.320283
+     ]
+    }
+   ],
+   "torch_threads": 2,
+   "load_s": 14.46,
+   "recycling_steps": 3,
+   "sampling_steps": 200,
+   "samples": 1,
+   "arch": "blackhole",
+   "done": 1797425175.535998
+  }
+ },
+ "summary": {
+  "n_chips": 8,
+  "mode": "capped",
+  "folds": 96,
+  "per_chip": {
+   "0": {
+    "folds": 12,
+    "s_per_fold": 10.082,
+    "main_cpu_per_fold": 4.826,
+    "proc_cpu_per_fold": 10.161,
+    "aiclk_median_min": 1343,
+    "warm1_s": 9.937
+   },
+   "1": {
+    "folds": 12,
+    "s_per_fold": 10.231,
+    "main_cpu_per_fold": 4.767,
+    "proc_cpu_per_fold": 10.074,
+    "aiclk_median_min": 1337,
+    "warm1_s": 9.961
+   },
+   "2": {
+    "folds": 12,
+    "s_per_fold": 10.168,
+    "main_cpu_per_fold": 4.831,
+    "proc_cpu_per_fold": 10.257,
+    "aiclk_median_min": 1350,
+    "warm1_s": 9.933
+   },
+   "3": {
+    "folds": 12,
+    "s_per_fold": 10.174,
+    "main_cpu_per_fold": 4.597,
+    "proc_cpu_per_fold": 9.842,
+    "aiclk_median_min": 1337,
+    "warm1_s": 9.859
+   },
+   "28": {
+    "folds": 12,
+    "s_per_fold": 10.195,
+    "main_cpu_per_fold": 4.723,
+    "proc_cpu_per_fold": 10.04,
+    "aiclk_median_min": 1337,
+    "warm1_s": 9.974
+   },
+   "29": {
+    "folds": 12,
+    "s_per_fold": 10.264,
+    "main_cpu_per_fold": 4.725,
+    "proc_cpu_per_fold": 10.056,
+    "aiclk_median_min": 1343,
+    "warm1_s": 10.018
+   },
+   "30": {
+    "folds": 12,
+    "s_per_fold": 10.205,
+    "main_cpu_per_fold": 4.817,
+    "proc_cpu_per_fold": 10.053,
+    "aiclk_median_min": 1337,
+    "warm1_s": 9.982
+   },
+   "31": {
+    "folds": 12,
+    "s_per_fold": 10.199,
+    "main_cpu_per_fold": 4.693,
+    "proc_cpu_per_fold": 9.977,
+    "aiclk_median_min": 1343,
+    "warm1_s": 10.025
+   }
+  },
+  "s_per_fold_chip_mean": 10.19,
+  "s_per_fold_chip_max": 10.264,
+  "folds_per_hour_all_chips_steady": 2005.3,
+  "folds_per_hour_incl_tail": 2713.1,
+  "main_cpu_per_fold": 4.747,
+  "proc_cpu_per_fold": 10.058,
+  "loadavg_max": 90.79638671875,
+  "clock_artifact_blocks": 0,
+  "digests": [
+   "2e255613364576e8",
+   "8b0279922aae0604",
+   "99546168dec7e66c",
+   "f718cb002920dae4"
+  ],
+  "digest_unique": false,
+  "rcs_ok": true
+ }
+}
