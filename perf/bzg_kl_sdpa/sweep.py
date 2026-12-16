@@ -108,9 +108,25 @@ CONFIGS = {
     # --- Post-restructure pure-pipe walls ---
     "st2_cmp_wall":     ({"TAIL_STREAMING": 2, "CORE_ABL": 3, "TAIL_ABL": DF_SKIP}, False),
     "st2_p4_cmp_wall":  ({"TAIL_STREAMING": 2, "TAIL_PIPE4": True, "CORE_ABL": 3, "TAIL_ABL": DF_SKIP}, False),
+    "st3":              ({"TAIL_STREAMING": 3}, True),
+    "st3_p4":           ({"TAIL_STREAMING": 3, "TAIL_PIPE4": True}, True),
+    "st3_s4":           ({"TAIL_STREAMING": 3, "QK_SEED_SRCB": 4}, True),
+    "st3_p4_s4":        ({"TAIL_STREAMING": 3, "TAIL_PIPE4": True, "QK_SEED_SRCB": 4}, True),
+    "st3_zt4":          ({"TAIL_STREAMING": 3, "ZT_NCRISC_TILES": 4}, True),
+    "st3_zt4_zin":      ({"TAIL_STREAMING": 3, "ZT_NCRISC_TILES": 4, "ZIN_PREFETCH": True}, True),
+    "st3_p4_zt4":       ({"TAIL_STREAMING": 3, "TAIL_PIPE4": True, "ZT_NCRISC_TILES": 4}, True),
+    "st3_p4_s4_zt4":    ({"TAIL_STREAMING": 3, "TAIL_PIPE4": True, "QK_SEED_SRCB": 4, "ZT_NCRISC_TILES": 4, "ZIN_PREFETCH": True}, True),
+    "st3_p4_s4_zt3":    ({"TAIL_STREAMING": 3, "TAIL_PIPE4": True, "QK_SEED_SRCB": 4, "ZT_NCRISC_TILES": 3, "ZIN_PREFETCH": True}, True),
+    "st3_p4_s4_zt5":    ({"TAIL_STREAMING": 3, "TAIL_PIPE4": True, "QK_SEED_SRCB": 4, "ZT_NCRISC_TILES": 5, "ZIN_PREFETCH": True}, True),
+    "st3_cmp_wall":     ({"TAIL_STREAMING": 3, "CORE_ABL": 3, "TAIL_ABL": DF_SKIP}, False),
+    "st3_p4_cmp_wall":  ({"TAIL_STREAMING": 3, "TAIL_PIPE4": True, "CORE_ABL": 3, "TAIL_ABL": DF_SKIP}, False),
+    "st3_p4_s4_cmp_wall": ({"TAIL_STREAMING": 3, "TAIL_PIPE4": True, "QK_SEED_SRCB": 4, "CORE_ABL": 3, "TAIL_ABL": DF_SKIP}, False),
+    "zt3_df_wall":      ({"ZT_NCRISC_TILES": 3, "ZIN_PREFETCH": True, "CORE_ABL": 4, "TAIL_ABL": 1}, False),
     "zt4_df_wall":      ({"ZT_NCRISC_TILES": 4, "ZIN_PREFETCH": True, "CORE_ABL": 4, "TAIL_ABL": 1}, False),
     "zt5_df_wall":      ({"ZT_NCRISC_TILES": 5, "ZIN_PREFETCH": True, "CORE_ABL": 4, "TAIL_ABL": 1}, False),
     "zt6_df_wall":      ({"ZT_NCRISC_TILES": 6, "ZIN_PREFETCH": True, "CORE_ABL": 4, "TAIL_ABL": 1}, False),
+    "zt_sp3":           ({"ZT_NCRISC_TILES": 3}, True),
+    "zt_sp3_zin":       ({"ZT_NCRISC_TILES": 3, "ZIN_PREFETCH": True}, True),
 }
 
 
