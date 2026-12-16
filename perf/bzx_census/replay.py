@@ -124,6 +124,45 @@ def main() -> int:
             u["replay_error"] = repr(e)[:400]
         flush()
         print(name, u, flush=True)
+    # Diffusion: per step, the device replay alone (execute_trace bracketed by syncs) against the whole traced
+    # step (input copies + replay + blocking readback) and the sampler's host work between steps.
+    d = out["diffusion"] = {"exec_s": 0.0, "step_s": 0.0, "n_exec": 0, "n_step": 0, "capture_s": 0.0}
+    _ex, _ft, _cap, _smp = ttnn.execute_trace, T.DiffusionModule.forward_traced, T.DiffusionModule._capture_diff_trace, None
+    import tt_bio.boltz2 as BZ
+    _smp = BZ.AtomDiffusion.sample
+
+    def ex(*args, **kw):
+        ttnn.synchronize_device(dev); t0 = time.perf_counter()
+        r = _ex(*args, **kw); ttnn.synchronize_device(dev)
+        d["exec_s"] += time.perf_counter() - t0; d["n_exec"] += 1
+        return r
+
+    def ft(self, *args, **kw):
+        t0 = time.perf_counter(); r = _ft(self, *args, **kw)
+        d["step_s"] += time.perf_counter() - t0; d["n_step"] += 1
+        return r
+
+    def cp(self, *args, **kw):
+        t0 = time.perf_counter(); r = _cap(self, *args, **kw); ttnn.synchronize_device(dev)
+        d["capture_s"] += time.perf_counter() - t0
+        return r
+
+    def smp(self, *args, **kw):
+        ttnn.synchronize_device(dev); t0 = time.perf_counter()
+        r = _smp(self, *args, **kw); ttnn.synchronize_device(dev)
+        d["sample_s"] = time.perf_counter() - t0
+        return r
+    ttnn.execute_trace, T.DiffusionModule.forward_traced = ex, ft
+    T.DiffusionModule._capture_diff_trace, BZ.AtomDiffusion.sample = cp, smp
+    fold_s, _ = one_fold()
+    ttnn.execute_trace, T.DiffusionModule.forward_traced = _ex, _ft
+    T.DiffusionModule._capture_diff_trace, BZ.AtomDiffusion.sample = _cap, _smp
+    d["fold_s"] = round(fold_s, 3)
+    for k in list(d):
+        if isinstance(d[k], float):
+            d[k] = round(d[k], 4)
+    flush()
+    print("diffusion", d, flush=True)
     print("DONE", a.out, flush=True)
     return 0
 

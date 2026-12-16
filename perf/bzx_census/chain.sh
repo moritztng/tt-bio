@@ -24,6 +24,8 @@ step census2_normal 3600 $PY perf/bzx_census/census.py --reps 3 --phase-reps 2 -
 step census2_fast 3600 $PY perf/bzx_census/census.py --fast --reps 3 --phase-reps 2 --out $O/census2_fast.json
 step replay_normal 3600 $PY perf/bzx_census/replay.py --out $O/replay_normal.json
 step replay_fast 3600 $PY perf/bzx_census/replay.py --fast --out $O/replay_fast.json
+step replay2_normal 3600 $PY perf/bzx_census/replay.py --pf-call 150 --out $O/replay2_normal.json
+step replay2_fast 3600 $PY perf/bzx_census/replay.py --fast --out $O/replay2_fast.json
 locked timed_normal 3600 $X --repeat 4 --label normal --out $O/timed_normal.json
 locked timed_fast 3600 $X --repeat 4 --label fast --fast --out $O/timed_fast.json
 locked abl_rec0 3600 $X --repeat 3 --recycles 0 --label rec0 --out $O/abl_rec0.json
