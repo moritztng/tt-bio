@@ -14,6 +14,15 @@ rev=$(git rev-parse HEAD)
 tree=$root/$rev
 
 if [[ $mode == stage ]]; then
+    prev=${1:-}
+    if [[ -n $prev ]]; then
+        mapfile -t chg < <(git diff --name-only "$prev" HEAD -- tt_bio perf scripts)
+        if [[ ${#chg[@]} -gt 0 ]]; then
+            git archive --format=tar.gz HEAD "${chg[@]}" |
+                "$ssh33" "rm -rf $tree && cp -a $root/$prev $tree && tar -xzf - -C $tree"
+            exit 0
+        fi
+    fi
     git archive --format=tar.gz HEAD tt_bio perf/clocksample.py perf/bzg_kl_swiglu perf/bzg_astra \
         perf/bzg_precision perf/bzg_batch perf/spd \
         pyproject.toml perf/pfm_accuracy/set512.tsv perf/of3_4xpd/xmodel_ab.py \

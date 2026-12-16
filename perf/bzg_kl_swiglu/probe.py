@@ -618,21 +618,15 @@ def run_pace_ws(dev, torch, ttnn, T, boltz2, args):
         fid_h2, fid_lo = ttnn.MathFidelity.HiFi2, ttnn.MathFidelity.LoFi
         arms = [
             ("h2_base", fid_h2, ()),
-            ("h2_wp4", fid_h2, (("WS_W_PACE", "4"),)),
-            ("h2_wp8", fid_h2, (("WS_W_PACE", "8"),)),
             ("h2_rp2", fid_h2, (("WS_RD_PACE", "2"),)),
-            ("h2_rp4", fid_h2, (("WS_RD_PACE", "4"),)),
-            ("h2_stgmod", fid_h2, (("WS_STG_MOD", "1"),)),
+            ("h2_stgmod_rp2", fid_h2, (("WS_STG_MOD", "1"), ("WS_RD_PACE", "2"))),
+            ("h2_fc1b", fid_h2, (("WS_FC1_BATCH", "1"),)),
+            ("h2_fc1b_rp2_stg", fid_h2, (("WS_FC1_BATCH", "1"), ("WS_STG_MOD", "1"), ("WS_RD_PACE", "2"))),
             ("lo_base", fid_lo, ()),
-            ("lo_wp4", fid_lo, (("WS_W_PACE", "4"),)),
-            ("lo_wp8", fid_lo, (("WS_W_PACE", "8"),)),
             ("lo_rp2", fid_lo, (("WS_RD_PACE", "2"),)),
-            ("lo_rp4", fid_lo, (("WS_RD_PACE", "4"),)),
-            ("lo_stgmod", fid_lo, (("WS_STG_MOD", "1"),)),
-            ("lo_no_xread", fid_lo, (("WS_NO_XREAD", "1"),)),
-            ("lo_no_res", fid_lo, (("WS_NO_RES", "1"),)),
-            ("lo_no_write", fid_lo, (("WS_NO_WRITE", "1"),)),
-            ("lo_no_compute", fid_lo, (("WS_NO_FC12", "1"), ("WS_NO_SILU", "1"), ("WS_NO_GATE", "1"), ("WS_NO_FC3", "1"))),
+            ("lo_stgmod_rp2", fid_lo, (("WS_STG_MOD", "1"), ("WS_RD_PACE", "2"))),
+            ("lo_fc1b", fid_lo, (("WS_FC1_BATCH", "1"),)),
+            ("lo_fc1b_rp2_stg", fid_lo, (("WS_FC1_BATCH", "1"), ("WS_STG_MOD", "1"), ("WS_RD_PACE", "2"))),
         ]
         ref = {}
         for name, fid, defs in arms:
