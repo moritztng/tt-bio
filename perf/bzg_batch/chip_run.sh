@@ -37,4 +37,6 @@ for i in 1 2 3 4; do
   echo "$(date -u +%FT%TZ) chip $CHIP: reset attempt $i did not clear the board" | tee -a "$ROW/reset_c$CHIP.log"
   sleep $((15 * i))
 done
-exec "$PY" "$@"
+# Two cores per chip process (the campaign's launch recipe): uncapped host threads read 16.3-16.9 s against
+# 9.73 s quiet and took loadavg to 140 (bzg-orchestrator 2026-12-16).
+exec taskset -c "$CHIP,$((CHIP + 32))" env OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 OPENBLAS_NUM_THREADS=2 "$PY" "$@"
