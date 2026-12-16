@@ -6524,7 +6524,7 @@
                 "declined": 0,
                 "frac": 0.0,
                 "how": "stats",
-                "reason": "TODO: say why this is legitimate at this size"
+                "reason": "unreached: transition_ws (Boltz-2's Blackhole normal set since 864081c67) runs every pair transition whose update goes to DRAM as one pair_swiglu_ws program, and ws_l1dest (Blackhole normal since 5303870fa) sends the L1-destination updates below 640 through the same program, so the row-chunked Transition this counts is never called at any rung. Graded as the S1+S4 stack on 44 paired folds: top pose 0.854 A CA vs a 1.479 A seed floor, docking 24 -> 24. Falsifier: calls here mean ws declined a shape"
               },
               "TRIATT_SDPA_HIFI": {
                 "resolved": "none",
@@ -6823,7 +6823,7 @@
                 "declined": 0,
                 "frac": 0.0,
                 "how": "stats",
-                "reason": "unreached: transition_ws (Boltz-2's Wormhole normal set since 6042c51ee) runs every pair transition whose update goes to DRAM as one pair_swiglu_ws program, so the row-chunked Transition this counts is never called. At 256 the update fits L1 and, without ws_l1dest, ws declines and this declines on base-unraised as before. Graded as a stack vs TT_BIO_LEVERS=none on 44 paired folds: top pose median 1.145 A (floor 2.386 A), docking 24 -> 24. Falsifier: calls here mean ws declined a DRAM shape [carried from tt-galaxy-wh-l]"
+                "reason": "unreached: transition_ws (Boltz-2's Blackhole normal set since 864081c67) runs every pair transition whose update goes to DRAM as one pair_swiglu_ws program, and ws_l1dest (Blackhole normal since 5303870fa) sends the L1-destination updates below 640 through the same program, so the row-chunked Transition this counts is never called at any rung. Graded as the S1+S4 stack on 44 paired folds: top pose 0.854 A CA vs a 1.479 A seed floor, docking 24 -> 24. Falsifier: calls here mean ws declined a shape"
               },
               "TRIATT_SDPA_HIFI": {
                 "resolved": "none",
@@ -7126,7 +7126,7 @@
                 "declined": 0,
                 "frac": 0.0,
                 "how": "stats",
-                "reason": "unreached: transition_ws (Boltz-2's Blackhole normal set since 864081c67) runs every pair transition whose update goes to DRAM as one pair_swiglu_ws program, so the row-chunked Transition this counts is never called. Below 640 the update fits L1 and, without ws_l1dest, ws declines and this serves. 44-fold normal grade on p150a, docking 24 -> 24. Falsifier: calls here mean ws declined a DRAM shape"
+                "reason": "unreached: transition_ws (Boltz-2's Blackhole normal set since 864081c67) runs every pair transition whose update goes to DRAM as one pair_swiglu_ws program, and ws_l1dest (Blackhole normal since 5303870fa) sends the L1-destination updates below 640 through the same program, so the row-chunked Transition this counts is never called at any rung. Graded as the S1+S4 stack on 44 paired folds: top pose 0.854 A CA vs a 1.479 A seed floor, docking 24 -> 24. Falsifier: calls here mean ws declined a shape"
               },
               "TRIATT_SDPA_HIFI": {
                 "resolved": "none",
@@ -7429,7 +7429,7 @@
                 "declined": 0,
                 "frac": 0.0,
                 "how": "stats",
-                "reason": "unreached: transition_ws (Boltz-2's Blackhole normal set since 864081c67) runs every pair transition whose update goes to DRAM as one pair_swiglu_ws program, so the row-chunked Transition this counts is never called. Below 640 the update fits L1 and, without ws_l1dest, ws declines and this serves. 44-fold normal grade on p150a, docking 24 -> 24. Falsifier: calls here mean ws declined a DRAM shape"
+                "reason": "unreached: transition_ws (Boltz-2's Blackhole normal set since 864081c67) runs every pair transition whose update goes to DRAM as one pair_swiglu_ws program, and ws_l1dest (Blackhole normal since 5303870fa) sends the L1-destination updates below 640 through the same program, so the row-chunked Transition this counts is never called at any rung. Graded as the S1+S4 stack on 44 paired folds: top pose 0.854 A CA vs a 1.479 A seed floor, docking 24 -> 24. Falsifier: calls here mean ws declined a shape"
               },
               "TRIATT_SDPA_HIFI": {
                 "resolved": "none",
@@ -7732,7 +7732,7 @@
                 "declined": 0,
                 "frac": 0.0,
                 "how": "stats",
-                "reason": "unreached: transition_ws (Boltz-2's Blackhole normal set since 864081c67) runs every pair transition whose update goes to DRAM as one pair_swiglu_ws program, so the row-chunked Transition this counts is never called. Below 640 the update fits L1 and, without ws_l1dest, ws declines and this serves. 44-fold normal grade on p150a, docking 24 -> 24. Falsifier: calls here mean ws declined a DRAM shape"
+                "reason": "unreached: transition_ws (Boltz-2's Blackhole normal set since 864081c67) runs every pair transition whose update goes to DRAM as one pair_swiglu_ws program, and ws_l1dest (Blackhole normal since 5303870fa) sends the L1-destination updates below 640 through the same program, so the row-chunked Transition this counts is never called at any rung. Graded as the S1+S4 stack on 44 paired folds: top pose 0.854 A CA vs a 1.479 A seed floor, docking 24 -> 24. Falsifier: calls here mean ws declined a shape"
               },
               "TRIATT_SDPA_HIFI": {
                 "resolved": "none",
@@ -8035,7 +8035,7 @@
                 "declined": 0,
                 "frac": 0.0,
                 "how": "stats",
-                "reason": "unreached: transition_ws (Boltz-2's Blackhole normal set since 864081c67) runs every pair transition whose update goes to DRAM as one pair_swiglu_ws program, so the row-chunked Transition this counts is never called. Below 640 the update fits L1 and, without ws_l1dest, ws declines and this serves. 44-fold normal grade on p150a, docking 24 -> 24. Falsifier: calls here mean ws declined a DRAM shape"
+                "reason": "unreached: transition_ws (Boltz-2's Blackhole normal set since 864081c67) runs every pair transition whose update goes to DRAM as one pair_swiglu_ws program, and ws_l1dest (Blackhole normal since 5303870fa) sends the L1-destination updates below 640 through the same program, so the row-chunked Transition this counts is never called at any rung. Graded as the S1+S4 stack on 44 paired folds: top pose 0.854 A CA vs a 1.479 A seed floor, docking 24 -> 24. Falsifier: calls here mean ws declined a shape"
               },
               "TRIATT_SDPA_HIFI": {
                 "resolved": "none",
