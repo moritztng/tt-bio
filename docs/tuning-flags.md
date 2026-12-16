@@ -441,8 +441,9 @@ each fold. `TT_BIO_BOLTZ2_KEEP_PROGRAM_CACHE=1` never clears the cache at all; i
 each folded twice in one process, wrote the same structures and confidences byte for byte as each
 complex folded in a fresh process, and did not run out of memory.
 
-**Speed: 0.36 s a fold** at 512 residues on one Blackhole Galaxy chip at 1337-1350 MHz (9.43 to 9.10 s,
-same chip, arms interleaved), whenever the previous fold had the same shapes.
+**Speed: 0.12 s a fold** at 512 residues on one Blackhole Galaxy chip at 1337-1350 MHz (9.11 to 8.99 s
+median over five interleaved pairs on the same chip, faster in four), whenever the previous fold had the same
+shapes.
 
 ## `TT_BIO_DEVICE_CONDITIONING`
 
