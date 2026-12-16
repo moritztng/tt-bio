@@ -37,6 +37,7 @@ move against the accuracy bar and the seed-to-seed spread.
 | [`TT_BIO_BC2_IPA_EINSUM`](#tt_bio_bc2_ipa_einsum-tt_bio_bc2_ipa_dist_remat) | on | BindCraft 2 | gradients move, designs graded |
 | [`TT_BIO_BH_DRAM_READ_SPLIT`](#tt_bio_bh_dram_read_split) | on | Blackhole | identical |
 | [`TT_BIO_BH_ETH_DISPATCH`](#tt_bio_bh_eth_dispatch) | on for p150a where the installed ttnn supports it | Blackhole | unchanged on p150a (graded) |
+| [`TT_BIO_BOLTZ2_KEEP_PROGRAM_CACHE`](#tt_bio_boltz2_keep_program_cache) | off | Boltz-2 | identical |
 | [`TT_BIO_DEVICE_CONDITIONING`](#tt_bio_device_conditioning) | on | Boltz-2, BoltzGen | moves, closer to the experimental structure |
 | [`TT_BIO_DEVICE_CONFIDENCE`, `TT_BIO_DEVICE_CONF_HEADS`](#tt_bio_device_confidence-tt_bio_device_conf_heads) | on | Boltz-2 | coordinates identical, confidence scores move |
 | [`TT_BIO_DEVICE_TILIZE`](#tt_bio_device_tilize) | on | Protenix-v2, OpenDDE, PXDesign | identical |
@@ -427,6 +428,22 @@ chip, forced on: 1.030x normal, 1.057x fast. Wormhole is unaffected: a single Wo
 dispatches on Ethernet.
 
 `TT_BIO_BH_ETH_DISPATCH=0` keeps Tensix dispatch.
+
+## `TT_BIO_BOLTZ2_KEEP_PROGRAM_CACHE`
+
+Default: off. Boltz-2 keeps its compiled device programs from one fold to the next and clears them only
+when the next fold needs different ones: a different shape for any input feature (tokens, atoms, MSA
+rows, templates, batch), a different number of samples or sampling steps, or the affinity model instead
+of the structure model. A server folding many inputs of the same size skips rebuilding every program on
+each fold. `TT_BIO_BOLTZ2_KEEP_PROGRAM_CACHE=1` never clears the cache at all; it exists for profiling.
+
+**Accuracy: identical.** A stream of 22 folds over 11 complexes of 515 to 791 tokens, sizes alternating,
+each folded twice in one process, wrote the same structures and confidences byte for byte as each
+complex folded in a fresh process, and did not run out of memory.
+
+**Speed: 0.12 s a fold** at 512 residues on one Blackhole Galaxy chip at 1337-1350 MHz (9.11 to 8.99 s
+median over five interleaved pairs on the same chip, faster in four), whenever the previous fold had the same
+shapes.
 
 ## `TT_BIO_DEVICE_CONDITIONING`
 
@@ -970,6 +987,13 @@ normal bar on those 11 complexes cropped to 512 tokens, 44 paired folds: TM +0.0
 +0.0068 [+0.0020, +0.0124], CA-lDDT +0.0001, ipTM -0.009 with the interval touching zero, the same-seed top pose
 moves 1.23 A against 1.89 A between seeds, docking 24 of 44 both ways. It takes another 0.28 to 0.31 s off the
 512-token fold at 1350 MHz.
+The diffusion transformer runs with fewer programs a step: the token blocks fold their gated residual into the
+output projection and run the transition's three hidden products as one L1-sharded program, and the atom blocks
+apply their modulation as one multiply-add (`dit_gres`, `dit_shard`, `dit_fc123g`, `atom_mod`). That removes 180 of
+569 programs from each of the 200 diffusion steps of a 512-token fold. Graded on the normal bar on the 11 complexes x
+4 seeds: TM +0.004 [-0.001, +0.011], DockQ -0.0001 [-0.005, +0.004], CA-lDDT +0.001, ipTM -0.003 with the interval
+touching zero, the same-seed top pose moves 0.67 A against 1.42 A between seeds, docking 24 of 44 both ways. It
+takes 0.11 s off the 512-token fold at 1350 MHz.
 
 **RFD4** runs its trunk's pair transition and triangle-multiplication input projection with block-fp8
 weights and a bf16 matmul kernel, and runs the pair transition (`pair_block`) and the triangle
