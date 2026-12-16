@@ -101,6 +101,7 @@ void kernel_main() {
                 }
             }
         }
+#ifndef BRES_SPLIT_A
         for (uint32_t r = r0; r < r0 + rc; ++r) {
             for (uint32_t k0 = 0; k0 < KT; k0 += AG) {
                 const uint32_t g = KT - k0 < AG ? KT - k0 : AG;
@@ -115,6 +116,7 @@ void kernel_main() {
                 cb_push_back(cb_a, AG);  // a whole slot even when g < AG (compute's SLOT)
             }
         }
+#endif
     };
 
     for (uint32_t u = first; u < first + count; ++u) {
