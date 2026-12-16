@@ -30,22 +30,21 @@ void kernel_main() {
     constexpr uint32_t BG = get_compile_time_arg_val(6);  // B8: b arrives bf16 in c_3, BG tiles at a time
     constexpr bool SAME_AB = get_compile_time_arg_val(7);
     const uint32_t count = get_arg_val<uint32_t>(1);
-    const uint32_t tail_nb = get_arg_val<uint32_t>(4);
-    const uint32_t tail_rc = get_arg_val<uint32_t>(6);
+    const uint32_t tail_rc = get_arg_val<uint32_t>(4);
     constexpr uint32_t OG = NT % 4 == 0 ? 4 : (NT % 2 == 0 ? 2 : 1);
     constexpr uint32_t cb_a = 0, cb_b = 1, cb_a_raw = 2, cb_b_raw = 3, cb_out = 16;
     if (count == 0 && tail_rc == 0) {
         return;
     }
     mm_block_init(cb_a, cb_b, cb_out, TB, OG, 1, KT);
-    auto run_unit = [&](uint32_t rc, uint32_t nb_eff) {
+    auto run_unit = [&](uint32_t rc) {
         if constexpr (BG > 0) {
             // B8: repack b[c] into the resident c_1 as bfp8 through dest, in arrival order.
             reconfig_data_format_srca(cb_b, cb_b_raw);
             copy_tile_to_dst_init_short(cb_b_raw);
             PACK((pack_reconfig_data_format(cb_b)));
-            cb_reserve_back(cb_b, KT * nb_eff);
-            for (uint32_t i = 0; i < KT * nb_eff; i += BG) {
+            cb_reserve_back(cb_b, KT * NT);
+            for (uint32_t i = 0; i < KT * NT; i += BG) {
                 cb_wait_front(cb_b_raw, BG);
                 tile_regs_acquire();
                 for (uint32_t j = 0; j < BG; ++j) {
@@ -59,12 +58,12 @@ void kernel_main() {
                 }
                 tile_regs_release();
             }
-            cb_push_back(cb_b, KT * nb_eff);
+            cb_push_back(cb_b, KT * NT);
             reconfig_data_format_srca(cb_b_raw, cb_b);
             mm_block_init_short(cb_a, cb_b, TB, OG, 1, KT);
             PACK((pack_reconfig_data_format(cb_out)));
         }
-        cb_wait_front(cb_b, KT * nb_eff);
+        cb_wait_front(cb_b, KT * NT);
         for (uint32_t r = 0; r < rc; ++r) {
             if constexpr (TA) {
                 if constexpr (!SAME_AB) {
@@ -96,11 +95,11 @@ void kernel_main() {
                 PACK((pack_reconfig_data_format(cb_out)));
             }
             cb_wait_front(cb_a, KT);
-            for (uint32_t n = 0; n < nb_eff; n += OG) {
+            for (uint32_t n = 0; n < NT; n += OG) {
                 tile_regs_acquire();
 #ifndef BRES_NO_MM  // time attribution only (af2_trimul_bmm_sweep --abl)
                 for (uint32_t k = 0; k < KT; ++k) {
-                    matmul_block(cb_a, cb_b, k, k * nb_eff + n, 0, TB, OG, 1, KT);
+                    matmul_block(cb_a, cb_b, k, k * NT + n, 0, TB, OG, 1, KT);
                 }
 #endif
                 tile_regs_commit();
@@ -112,12 +111,12 @@ void kernel_main() {
             }
             cb_pop_front(cb_a, KT);
         }
-        cb_pop_front(cb_b, KT * nb_eff);
+        cb_pop_front(cb_b, KT * NT);
     };
     for (uint32_t ch = 0; ch < count; ++ch) {
-        run_unit(MT, NT);
+        run_unit(MT);
     }
     if (tail_rc > 0) {
-        run_unit(tail_rc, tail_nb);
+        run_unit(tail_rc);
     }
 }

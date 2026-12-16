@@ -55,21 +55,6 @@ void kernel_main() {
                 const uint32_t w0 = get_write_ptr(cb_a);
 #ifndef BRES_NO_A
                 uint32_t issued = 0;
-#ifdef BRES_A_KOUTER
-                for (uint32_t ki = 0; ki < KT; ++ki) {
-                    const uint32_t k = ki + k_rot < KT ? ki + k_rot : ki + k_rot - KT;
-                    for (uint32_t dr = 0; dr < cr; ++dr) {
-                        const uint32_t r = row_at(ri0 + dr);
-                        noc_async_read_page(a_ch + r * KT + k, sa, w0 + (dr * KT + k) * ta);
-                        if constexpr (A_PACE > 0) {
-                            if (++issued == A_PACE) {
-                                noc_async_read_barrier();
-                                issued = 0;
-                            }
-                        }
-                    }
-                }
-#else
                 for (uint32_t dr = 0; dr < cr; ++dr) {
                     const uint32_t r = row_at(ri0 + dr);
                     for (uint32_t ki = 0; ki < KT; ++ki) {
@@ -83,7 +68,6 @@ void kernel_main() {
                         }
                     }
                 }
-#endif
                 if constexpr (A_PACE == 0) {
                     noc_async_read_barrier();
                 } else if (issued > 0) {

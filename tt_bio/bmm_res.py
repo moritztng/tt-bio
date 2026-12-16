@@ -70,17 +70,19 @@ BRES_B8 = env_flag("TT_BIO_BRES_B8", False)
 ROT = True
 #: A/B switch for reader DRAM bank-conflict avoidance on TB=1 + channel rotation on b reads (bit-exact).
 READ_ROT = True
-#: Default split policy for T1 L1-operand 512-token contractions ("auto_l1" = 120-core bmm_res split=2 + tail_split=4; 0 = off).
+#: Default split policy for T1 L1-operand 512-token contractions ("auto_l1" = 120-core bmm_res; 0 = off).
 FORCE_SPLIT = "auto_l1"
+#: A/B switch for the a-resident, b-column-streamed kernel under `auto_l1` (bit-exact, overlaps b DRAM with FPU).
+RES_A = True
 #: L1 a core may spend on CBs: b depth * kt * nt + a A_DEPTH * kt (+ kt bf16 staged for transpose_a) + out 2 * nt tiles.
 L1_BUDGET = 1200 * 1024
 _CACHE: dict = {}
 
 
-def _groups(kt, nb, ns, transpose_a, small=False, ta_ag=0, small_w=False):
+def _groups(kt, nb, ns, transpose_a, small=False, ta_ag=0):
     """(a read group, output drain) in tiles: whole rows unsplit; split (or `small`, B8's tight L1), the transpose
     group and compute's OG."""
-    if ns == 1 and not small and not small_w:
+    if ns == 1 and not small:
         return kt, nb
     # compute.cpp transposes 4 tiles per iteration and pops SLOT when AG < KT, so AG must be SPLIT_GROUP (4) or KT.
     if transpose_a and ta_ag not in (0, SPLIT_GROUP, kt):
@@ -89,11 +91,11 @@ def _groups(kt, nb, ns, transpose_a, small=False, ta_ag=0, small_w=False):
     return ag, (4 if nb % 4 == 0 else 2 if nb % 2 == 0 else 1)
 
 
-def _rest_bytes(kt, nb, ns, a_bytes, transpose_a, b8=False, out_bytes=None, a_depth=A_DEPTH, ta_ag=0, small_w=False):
+def _rest_bytes(kt, nb, ns, a_bytes, transpose_a, b8=False, out_bytes=None, a_depth=A_DEPTH, ta_ag=0):
     """Every CB but b's: a's row tiles (the raw transposed groups + the bf16 stage), the output and B8's b stage."""
     bf16 = MG.tile_bytes(ttnn.bfloat16)
     ob = bf16 if out_bytes is None else out_bytes
-    ag, w = _groups(kt, nb, ns, transpose_a, b8, ta_ag, small_w=small_w)
+    ag, w = _groups(kt, nb, ns, transpose_a, b8, ta_ag)
     return a_depth * ag * a_bytes + transpose_a * kt * bf16 + 2 * w * ob + b8 * 2 * _bg(kt, nb) * bf16
 
 
@@ -108,7 +110,7 @@ def _nb(nt, ns):
 
 
 def _plan(kt, nt, a_bytes, b_bytes, budget=L1_BUDGET, transpose_a=False, split=None, b8=False,
-          out_bytes=None, a_depth=A_DEPTH, ta_ag=0, small_w=False):
+          out_bytes=None, a_depth=A_DEPTH, ta_ag=0):
     """(column blocks ns, b units in flight 2 or 1) for the fewest blocks that fit, or (0, 0). `split` None takes
     BRES_SPLIT; False allows only ns = 1, an int asks for that many (fewer where the same width covers NT in fewer)."""
     if split is None:
@@ -123,8 +125,7 @@ def _plan(kt, nt, a_bytes, b_bytes, budget=L1_BUDGET, transpose_a=False, split=N
     for ns in cands:
         nb = _nb(nt, ns)
         ns = _nb(nt, nb)
-        rest = _rest_bytes(kt, nb, ns, a_bytes, transpose_a, b8, out_bytes=out_bytes, a_depth=a_depth,
-                           ta_ag=ta_ag, small_w=small_w)
+        rest = _rest_bytes(kt, nb, ns, a_bytes, transpose_a, b8, out_bytes=out_bytes, a_depth=a_depth, ta_ag=ta_ag)
         for depth in (2, 1):
             if depth * kt * nb * b_bytes + rest <= budget:
                 return ns, depth
@@ -152,18 +153,15 @@ def rot_pays(device, n) -> bool:
 
 
 def _build(a, b, out, C, mt, kt, nt, ta, tb, ns, depth, fidelity, max_cores, abl=0, b8=False, rot=False,
-           tail_split=1, a_depth=A_DEPTH, ta_ag=0, split_a=False, l1_rot=False, tail_n_split=1, small_w=False):
+           tail_split=1, a_depth=A_DEPTH, ta_ag=0):
     g = a.device().compute_with_storage_grid_size()
     total_units = C * ns
     nb = _nb(nt, ns)
-    ag, w = _groups(kt, nb, ns, ta, b8, ta_ag, small_w=small_w)
-    og = 4 if nb % 4 == 0 else (2 if nb % 2 == 0 else 1)
+    ag, w = _groups(kt, nb, ns, ta, b8, ta_ag)
     avail = min(max_cores, g.x * g.y) if max_cores else g.x * g.y
-    tn = tail_n_split if (tail_n_split > 1 and not b8 and nb % tail_n_split == 0 and (nb // tail_n_split) % og == 0) else 1
-    tm = tail_split if (tail_split > 1 and mt % tail_split == 0) else 1
-    sub_per = tn * tm
-    use_ts = (sub_per > 1 and avail == g.x * g.y and total_units >= avail
-              and (total_units % avail) > 0 and (total_units % avail) * sub_per <= avail)
+    use_ts = (tail_split > 1 and avail == g.x * g.y and total_units >= avail
+              and (total_units % avail) > 0 and mt % tail_split == 0
+              and (total_units % avail) * tail_split <= avail)
     if use_ts:
         grid = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(g.x - 1, g.y - 1))])
     else:
@@ -178,61 +176,44 @@ def _build(a, b, out, C, mt, kt, nt, ta, tb, ns, depth, fidelity, max_cores, abl
     if use_ts:
         base = total_units // avail
         rem = total_units % avail
-        slice_rows = mt // tm
-        slice_cols = nb // tn
+        slice_rows = mt // tail_split
         idx = 0
         for cx in range(g.x):
             for cy in range(g.y):
                 first = idx * base
-                if idx < rem * sub_per:
-                    tu = avail * base + (idx // sub_per)
-                    sub = idx % sub_per
-                    sn, sm = sub // tm, sub % tm
-                    tc, tj = tu // ns, tu % ns
-                    base_n0 = nt - nb if tj * nb + nb > nt else tj * nb
-                    tn0 = base_n0 + sn * slice_cols
-                    tnb = slice_cols
-                    tr0 = sm * slice_rows
+                if idx < rem * tail_split:
+                    tu = avail * base + (idx // tail_split)
+                    tr0 = (idx % tail_split) * slice_rows
                     trc = slice_rows
                 else:
-                    tc = tn0 = tnb = tr0 = trc = 0
-                rd[cx][cy] = cp[cx][cy] = wr[cx][cy] = [first, base, tc, tn0, tnb, tr0, trc, idx]
+                    tu = tr0 = trc = 0
+                rd[cx][cy] = cp[cx][cy] = wr[cx][cy] = [first, base, tu, tr0, trc]
                 idx += 1
     else:
         first = 0
-        idx = 0
         for group, per in ((cg1, work1), (cg2, work2)):
             for cr in group.ranges():
                 for cx in range(cr.start.x, cr.end.x + 1):
                     for cy in range(cr.start.y, cr.end.y + 1):
-                        rd[cx][cy] = cp[cx][cy] = wr[cx][cy] = [first, per, 0, 0, 0, 0, 0, idx]
+                        rd[cx][cy] = cp[cx][cy] = wr[cx][cy] = [first, per, 0, 0, 0]
                         first += per
-                        idx += 1
         assert first == total_units, (first, C, ns)
     bg = _bg(kt, nb) if b8 else 0
     rct = [mt, kt, nt, int(ta), int(tb), nb, ag, bg]
     for t in (a, b):
         rct.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
-    wct = [mt, nt, nb, w, kt, int(ta)] + list(ttnn.TensorAccessorArgs(out).get_compile_time_args())
-    if split_a:
-        wct.extend(ttnn.TensorAccessorArgs(a).get_compile_time_args())
+    wct = [mt, nt, nb, w] + list(ttnn.TensorAccessorArgs(out).get_compile_time_args())
     path = ttnn.KernelDescriptor.SourceType.FILE_PATH
-    r_defs = ([("BRES_NO_A", "1")] * bool(abl & 4) + [("BRES_NO_B", "1")] * bool(abl & 8)
-              + [("BRES_READ_ROT", "1")] * bool(READ_ROT)
-              + [("BRES_SPLIT_A", "1")] * bool(split_a)
-              + [("BRES_L1_ROT", "1")] * bool(l1_rot))
-    w_defs = ([("BRES_NO_WRITE", "1")] * bool(abl & 2) + [("BRES_ROT", "1")] * bool(rot)
-              + [("BRES_SPLIT_A", "1")] * bool(split_a)
-              + [("BRES_NO_A", "1")] * bool(split_a and (abl & 4))
-              + [("BRES_L1_ROT", "1")] * bool(l1_rot))
     reader = ttnn.KernelDescriptor(kernel_source=str(KERNEL_DIR / "reader.cpp"), source_type=path, core_ranges=grid,
                                    compile_time_args=rct, runtime_args=rd, common_runtime_args=[0] * 2,
-                                   defines=r_defs, config=ttnn.ReaderConfigDescriptor())
+                                   defines=[("BRES_NO_A", "1")] * bool(abl & 4) + [("BRES_NO_B", "1")] * bool(abl & 8)
+                                   + [("BRES_READ_ROT", "1")] * bool(READ_ROT),
+                                   config=ttnn.ReaderConfigDescriptor())
     writer = ttnn.KernelDescriptor(kernel_source=str(KERNEL_DIR / "writer.cpp"), source_type=path, core_ranges=grid,
-                                   compile_time_args=wct, runtime_args=wr,
-                                   common_runtime_args=[0] * (2 if split_a else 1),
-                                   defines=w_defs, config=ttnn.WriterConfigDescriptor())
-    slot = ag if (ns > 1 or b8 or small_w) and ag < kt else 0
+                                   compile_time_args=wct, runtime_args=wr, common_runtime_args=[0],
+                                   defines=([("BRES_NO_WRITE", "1")] if abl & 2 else []) + ([("BRES_ROT", "1")] if rot else []),
+                                   config=ttnn.WriterConfigDescriptor())
+    slot = ag if (ns > 1 or b8) and ag < kt else 0
     same_ab = int((ttnn.bfloat8_b if b8 else b.dtype) == a.dtype)
     compute = ttnn.KernelDescriptor(
         kernel_source=str(KERNEL_DIR / "compute.cpp"), source_type=path, core_ranges=grid,
@@ -248,17 +229,64 @@ def _build(a, b, out, C, mt, kt, nt, ta, tb, ns, depth, fidelity, max_cores, abl
     return [reader, writer, compute], cbs
 
 
+def _tail_split_res_a(C, avail, mt, nt, rh, tail_split, tail_n_split):
+    """Return (tm, tn) for tail-wave splitting of ``C % avail`` channels, stepping down if needed to fit ``avail``."""
+    rem = C % avail if (avail and C >= avail) else 0
+    if rem == 0:
+        return 1, 1
+    tm_ok = lambda m: m >= 1 and mt % m == 0 and (mt // m) % rh == 0  # noqa: E731
+    tn_ok = lambda n: n >= 1 and nt % n == 0  # noqa: E731
+    cands = [(tail_split, tail_n_split)]
+    if tail_split * tail_n_split > 1:
+        for m in (tail_split, 2, 1):
+            for n in (tail_n_split, 4, 2, 1):
+                if (m, n) not in cands:
+                    cands.append((m, n))
+    best = (1, 1)
+    for m, n in cands:
+        if m * n > best[0] * best[1] and tm_ok(m) and tn_ok(n) and rem * m * n <= avail:
+            best = (m, n)
+            if (m, n) == (tail_split, tail_n_split):
+                return best
+    return best
+
+
+def _plan_res_a(mt, kt, a_bytes, b_bytes, out_bytes, transpose_a, budget, b_depth=2, out_depth=None,
+                ag_raw=None, a_raw_tiles=None):
+    """Return (out_depth, ag_raw, a_raw_tiles, cb_bytes) if the a-resident kernel fits ``budget``, else None."""
+    rh = 4 if mt % 4 == 0 else (2 if mt % 2 == 0 else 1)
+    bf16 = MG.tile_bytes(ttnn.bfloat16)
+    a_cb_bytes = mt * kt * (bf16 if transpose_a else a_bytes)
+    b_cb_bytes = b_depth * kt * b_bytes
+    od_cands = (out_depth,) if out_depth is not None else (2, 1)
+    if not transpose_a:
+        for od in od_cands:
+            tot = a_cb_bytes + b_cb_bytes + od * rh * out_bytes
+            if tot <= budget:
+                return od, 1, 0, tot
+        return None
+    raw_cands = ((a_raw_tiles, ag_raw or a_raw_tiles),) if a_raw_tiles is not None else (
+        (4, ag_raw or 2), (2, ag_raw or 2), (1, 1))
+    for rt, ag in raw_cands:
+        if kt % ag != 0 or ag > rt or ag > 4:
+            continue
+        for od in od_cands:
+            tot = a_cb_bytes + b_cb_bytes + od * rh * out_bytes + rt * a_bytes
+            if tot <= budget:
+                return od, ag, rt, tot
+    return None
+
+
 def _build_res_a(a, b, out, C, mt, kt, nt, ta, tb, fidelity, max_cores, abl=0, rot=False,
                  tail_split=1, tail_n_split=1, l1_rot=True, b_depth=2, out_depth=2,
-                 a_chunk_rows=4, ag_raw=4, a_raw_tiles=4, a_pace=0, a_kouter=False, row_major=False, b_pace=0):
+                 a_chunk_rows=4, ag_raw=2, a_raw_tiles=4, a_pace=4, b_pace=0):
     g = a.device().compute_with_storage_grid_size()
     rh = 4 if mt % 4 == 0 else (2 if mt % 2 == 0 else 1)
     avail = min(max_cores, g.x * g.y) if max_cores else g.x * g.y
-    tn = tail_n_split if (tail_n_split > 1 and nt % tail_n_split == 0) else 1
-    tm = tail_split if (tail_split > 1 and mt % tail_split == 0 and (mt // tail_split) % rh == 0) else 1
+    tm, tn = (_tail_split_res_a(C, avail, mt, nt, rh, tail_split, tail_n_split)
+              if avail == g.x * g.y else (1, 1))
     sub_per = tn * tm
-    use_ts = (sub_per > 1 and avail == g.x * g.y and C >= avail
-              and (C % avail) > 0 and (C % avail) * sub_per <= avail)
+    use_ts = sub_per > 1 and avail == g.x * g.y and C >= avail and (C % avail) > 0
     if use_ts:
         grid = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(g.x - 1, g.y - 1))])
     else:
@@ -275,21 +303,22 @@ def _build_res_a(a, b, out, C, mt, kt, nt, ta, tb, fidelity, max_cores, abl=0, r
         rem = C % avail
         slice_rows = mt // tm
         slice_cols = nt // tn
-        coords = ([(cx, cy) for cy in range(g.y) for cx in range(g.x)] if row_major
-                  else [(cx, cy) for cx in range(g.x) for cy in range(g.y)])
-        for idx, (cx, cy) in enumerate(coords):
-            first = idx * base
-            if idx < rem * sub_per:
-                tc = avail * base + (idx // sub_per)
-                sub = idx % sub_per
-                sn, sm = sub // tm, sub % tm
-                tn0 = sn * slice_cols
-                tnb = slice_cols
-                tr0 = sm * slice_rows
-                trc = slice_rows
-            else:
-                tc = tn0 = tnb = tr0 = trc = 0
-            rd[cx][cy] = cp[cx][cy] = wr[cx][cy] = [first, base, tc, tn0, tnb, tr0, trc, idx]
+        idx = 0
+        for cx in range(g.x):
+            for cy in range(g.y):
+                first = idx * base
+                if idx < rem * sub_per:
+                    tc = avail * base + (idx // sub_per)
+                    sub = idx % sub_per
+                    sn, sm = sub // tm, sub % tm
+                    tn0 = sn * slice_cols
+                    tnb = slice_cols
+                    tr0 = sm * slice_rows
+                    trc = slice_rows
+                else:
+                    tc = tn0 = tnb = tr0 = trc = 0
+                rd[cx][cy] = cp[cx][cy] = wr[cx][cy] = [first, base, tc, tn0, tnb, tr0, trc, idx]
+                idx += 1
     else:
         first = 0
         idx = 0
@@ -309,8 +338,7 @@ def _build_res_a(a, b, out, C, mt, kt, nt, ta, tb, fidelity, max_cores, abl=0, r
     path = ttnn.KernelDescriptor.SourceType.FILE_PATH
     r_defs = [("BRES_NO_B", "1")] * bool(abl & 8)
     w_defs = ([("BRES_NO_WRITE", "1")] * bool(abl & 2) + [("BRES_NO_A", "1")] * bool(abl & 4)
-              + [("BRES_ROT", "1")] * bool(rot) + [("BRES_L1_ROT", "1")] * bool(l1_rot)
-              + [("BRES_A_KOUTER", "1")] * bool(a_kouter))
+              + [("BRES_ROT", "1")] * bool(rot) + [("BRES_L1_ROT", "1")] * bool(l1_rot))
     reader = ttnn.KernelDescriptor(kernel_source=str(KERNEL_DIR / "reader_ra.cpp"), source_type=path, core_ranges=grid,
                                    compile_time_args=rct, runtime_args=rd, common_runtime_args=[0],
                                    defines=r_defs, config=ttnn.ReaderConfigDescriptor())
@@ -330,41 +358,15 @@ def _build_res_a(a, b, out, C, mt, kt, nt, ta, tb, fidelity, max_cores, abl=0, r
     return [reader, writer, compute], cbs
 
 
-def _plan_res_a(mt, kt, a_bytes, b_bytes, out_bytes, transpose_a, budget, b_depth=2, out_depth=None,
-                ag_raw=None, a_raw_tiles=None):
-    """Return (out_depth, ag_raw, a_raw_tiles, cb_bytes) if a-resident kernel fits budget, else None."""
-    rh = 4 if mt % 4 == 0 else (2 if mt % 2 == 0 else 1)
-    bf16 = MG.tile_bytes(ttnn.bfloat16)
-    a_cb_bytes = mt * kt * (bf16 if transpose_a else a_bytes)
-    b_cb_bytes = b_depth * kt * b_bytes
-    od_cands = (out_depth,) if out_depth is not None else ((2, 1) if not transpose_a else (2, 1))
-    if not transpose_a:
-        for od in od_cands:
-            tot = a_cb_bytes + b_cb_bytes + od * rh * out_bytes
-            if tot <= budget:
-                return od, 1, 0, tot
-        return None
-    raw_cands = ((a_raw_tiles, ag_raw or a_raw_tiles),) if a_raw_tiles is not None else (
-        (4, ag_raw or 4), (2, ag_raw or 2), (1, 1))
-    for od in od_cands:
-        for rt, ag in raw_cands:
-            if kt % ag != 0 or ag > rt or ag > 4:
-                continue
-            tot = a_cb_bytes + b_cb_bytes + od * rh * out_bytes + rt * a_bytes
-            if tot <= budget:
-                return od, ag, rt, tot
-    return None
-
-
 STATS = [0, 0]   # calls served, calls declined (None returned)
+RES_A_STATS = [0, 0]   # res_a calls served, declined
 
 
 def matmul(a, b, compute_kernel_config=None, transpose_a=False, transpose_b=False, budget=L1_BUDGET, max_cores=0,
            depth=None, abl=0, split=None, b8=None, rot=False, out_dtype=ttnn.bfloat16,
            out_memory_config=None, tail_split=1, a_depth=A_DEPTH, ta_ag=0,
-           split_a=False, l1_rot=False, tail_n_split=1, small_w=False,
-           res_a=False, a_chunk_rows=4, out_depth=None, ag_raw=None, a_raw_tiles=None,
-           a_pace=0, a_kouter=False, row_major=False, b_pace=0):
+           res_a=False, tail_n_split=1, l1_rot=True, a_chunk_rows=4, out_depth=None,
+           ag_raw=None, a_raw_tiles=None, a_pace=4, b_pace=0):
     """``a @ b`` over the channel axis as a new bf16 DRAM tensor, or None if the call is outside what the kernel does.
 
     It sums K in an fp32 dest at the caller's fidelity (HiFi4 without a config); a bf16-dest config declines.
@@ -375,21 +377,23 @@ def matmul(a, b, compute_kernel_config=None, transpose_a=False, transpose_b=Fals
     perf/rfd4/whbytes/bres_stage.py).
     `rot` (bool, or a callable asked with the allocated output) writes the output page-rotated (module doc).
     `out_dtype` bfloat8_b packs the fp32 dest straight to bfp8 (`trimul_x8`, `pair_x8`).
+    `res_a` holds ``a[c]`` resident in L1 and streams ``b[c]`` one column at a time from DRAM into a double-buffered
+    CB, overlapping DRAM reads with FPU work (exact same ``k = 0..KT-1`` fp32 sum, bit-identical).
     """
     out = _matmul(a, b, compute_kernel_config, transpose_a, transpose_b, budget, max_cores, depth, abl, split,
                   BRES_B8 if b8 is None else b8, rot, out_dtype, out_memory_config, tail_split, a_depth, ta_ag,
-                  split_a=split_a, l1_rot=l1_rot, tail_n_split=tail_n_split, small_w=small_w,
-                  res_a=res_a, a_chunk_rows=a_chunk_rows, out_depth=out_depth, ag_raw=ag_raw,
-                  a_raw_tiles=a_raw_tiles, a_pace=a_pace, a_kouter=a_kouter, row_major=row_major, b_pace=b_pace)
+                  res_a=res_a, tail_n_split=tail_n_split, l1_rot=l1_rot, a_chunk_rows=a_chunk_rows,
+                  out_depth=out_depth, ag_raw=ag_raw, a_raw_tiles=a_raw_tiles, a_pace=a_pace, b_pace=b_pace)
     STATS[out is None] += 1
+    if res_a:
+        RES_A_STATS[out is None] += 1
     return out
 
 
 def _matmul(a, b, compute_kernel_config, transpose_a, transpose_b, budget, max_cores, depth, abl, split, b8, rot,
             out_dtype=ttnn.bfloat16, out_memory_config=None, tail_split=1, a_depth=A_DEPTH, ta_ag=0,
-            split_a=False, l1_rot=False, tail_n_split=1, small_w=False,
-            res_a=False, a_chunk_rows=4, out_depth=None, ag_raw=None, a_raw_tiles=None,
-            a_pace=0, a_kouter=False, row_major=False, b_pace=0):
+            res_a=False, tail_n_split=1, l1_rot=True, a_chunk_rows=4, out_depth=None,
+            ag_raw=None, a_raw_tiles=None, a_pace=4, b_pace=0):
     from . import ops
     if ops.declines_under_tape("bmm_res", a, b):
         return None
@@ -431,30 +435,22 @@ def _matmul(a, b, compute_kernel_config, transpose_a, transpose_b, budget, max_c
         key = ("res_a", dev.id(), tuple(sa), tuple(sb), a.dtype, b.dtype, a.memory_config().buffer_type,
                b.memory_config().buffer_type, out.memory_config().buffer_type,
                transpose_a, transpose_b, bd, od, a_chunk_rows, ag_r, rt_r, fidelity, max_cores, abl, rot,
-               out_dtype, tail_split, tail_n_split, bool(l1_rot), a_pace, bool(a_kouter), bool(row_major), b_pace)
+               out_dtype, tail_split, tail_n_split, bool(l1_rot), a_pace, b_pace)
         if key not in _CACHE:
             _CACHE[key] = _build_res_a(a, b, out, C, mt, kt, nt, transpose_a, transpose_b, fidelity, max_cores,
                                        abl=abl, rot=rot, tail_split=tail_split, tail_n_split=tail_n_split,
                                        l1_rot=l1_rot, b_depth=bd, out_depth=od, a_chunk_rows=a_chunk_rows,
-                                       ag_raw=ag_r, a_raw_tiles=rt_r, a_pace=a_pace, a_kouter=a_kouter,
-                                       row_major=row_major, b_pace=b_pace)
+                                       ag_raw=ag_r, a_raw_tiles=rt_r, a_pace=a_pace, b_pace=b_pace)
         kernels, cbs = _CACHE[key]
         kernels[0].common_runtime_args = [b.buffer_address()]
         kernels[1].common_runtime_args = [out.buffer_address(), a.buffer_address()]
         return ttnn.generic_op([a, b, out], ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs))
-    if split_a:
-        small_w = True
-        if transpose_a:
-            ta_ag = kt
-            a_depth = max(1, a_depth)
-        else:
-            a_depth = max(2, a_depth)
     ns, fit = _plan(kt, nt, MG.tile_bytes(a.dtype), MG.tile_bytes(b.dtype), budget, transpose_a, split,
-                    out_bytes=ob, a_depth=a_depth, ta_ag=ta_ag, small_w=small_w)
+                    out_bytes=ob, a_depth=a_depth, ta_ag=ta_ag)
     b8 = bool(b8) and b.dtype == ttnn.bfloat16 and ns != 1
     if b8:
         ns8, fit8 = _plan(kt, nt, MG.tile_bytes(a.dtype), MG.tile_bytes(ttnn.bfloat8_b), budget, transpose_a, split, True,
-                          out_bytes=ob, a_depth=a_depth, ta_ag=ta_ag, small_w=small_w)
+                          out_bytes=ob, a_depth=a_depth, ta_ag=ta_ag)
         b8 = bool(fit8) and (not fit or ns8 < ns)
         if b8:
             ns, fit = ns8, fit8
@@ -471,12 +467,11 @@ def _matmul(a, b, compute_kernel_config, transpose_a, transpose_b, budget, max_c
     key = (dev.id(), tuple(sa), tuple(sb), a.dtype, b.dtype, a.memory_config().buffer_type,
            b.memory_config().buffer_type, out.memory_config().buffer_type,
            transpose_a, transpose_b, ns, depth, fidelity, max_cores, abl, b8, rot, out_dtype,
-           tail_split, a_depth, ta_ag, bool(READ_ROT), bool(split_a), bool(l1_rot), tail_n_split, bool(small_w))
+           tail_split, a_depth, ta_ag, bool(READ_ROT))
     if key not in _CACHE:
         _CACHE[key] = _build(a, b, out, C, mt, kt, nt, transpose_a, transpose_b, ns, depth, fidelity, max_cores, abl, b8,
-                             rot, tail_split=tail_split, a_depth=a_depth, ta_ag=ta_ag,
-                             split_a=split_a, l1_rot=l1_rot, tail_n_split=tail_n_split, small_w=small_w)
+                             rot, tail_split=tail_split, a_depth=a_depth, ta_ag=ta_ag)
     kernels, cbs = _CACHE[key]
     kernels[0].common_runtime_args = [a.buffer_address(), b.buffer_address()]
-    kernels[1].common_runtime_args = [out.buffer_address(), a.buffer_address()] if split_a else [out.buffer_address()]
+    kernels[1].common_runtime_args = [out.buffer_address()]
     return ttnn.generic_op([a, b, out], ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs))
