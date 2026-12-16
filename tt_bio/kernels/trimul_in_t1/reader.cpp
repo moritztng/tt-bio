@@ -229,15 +229,8 @@ void kernel_main() {
             cb_reserve_back(x_cb, RB * Kt);
             uint32_t dst = get_write_ptr(x_cb);
             for (uint32_t r = 0; r < RB; ++r, page += St * Kt)
-                for (uint32_t dt = 0; dt < Kt; ++dt, dst += tb) {
-                    if constexpr (!(ABL & 16)) {
-                        noc_async_read_page(page + dt, x, dst);
-#if defined(T1_ZPACE) && T1_ZPACE > 0
-                        const uint32_t n = r * Kt + dt + 1;
-                        if ((n % T1_ZPACE) == 0 && n < RB * Kt) noc_async_read_barrier();
-#endif
-                    }
-                }
+                for (uint32_t dt = 0; dt < Kt; ++dt, dst += tb)
+                    if constexpr (!(ABL & 16)) noc_async_read_page(page + dt, x, dst);
 #if T1STATS
             const uint32_t sc = get_write_ptr(st_cb);
             for (uint32_t r = 0; r < RB; ++r)

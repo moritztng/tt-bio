@@ -34,24 +34,6 @@ void kernel_main() {
 #endif
     const uint32_t m0 = get_arg_val<uint32_t>(0);
     const uint32_t nblocks = get_arg_val<uint32_t>(1);
-#ifdef T2_BANK_ROT
-    const uint32_t rot = get_arg_val<uint32_t>(2);
-#endif
-#ifdef T2_BSTRIDE
-    constexpr uint32_t BSTRIDE = T2_BSTRIDE;
-#else
-    constexpr uint32_t BSTRIDE = 1;
-#endif
-#ifdef T2_GPACE
-    constexpr uint32_t GPACE = T2_GPACE;
-#else
-    constexpr uint32_t GPACE = 0;
-#endif
-#ifdef T2_WPACE
-    constexpr uint32_t WPACE = T2_WPACE;
-#else
-    constexpr uint32_t WPACE = 0;
-#endif
 
     constexpr uint32_t out_cb = tt::CBIndex::c_2;
     const uint32_t tb = get_tile_size(out_cb);
@@ -65,19 +47,12 @@ void kernel_main() {
         cb_reserve_back(z_cb, Mb * Nt);
         uint32_t w = get_write_ptr(z_cb);
         constexpr uint32_t MN = Mb * Nt;
-#ifdef T2_BANK_ROT
-        const uint32_t rz = rot % MN;
-        for (uint32_t i = 0; i < MN; ++i) {
-            const uint32_t t = (i + rz) < MN ? (i + rz) : (i + rz - MN);
-            noc_async_read_page(m * Nt + t, o0, w + t * tz);
-            if constexpr (GPACE) if (((i + 1) % GPACE) == 0 && (i + 1) < MN) noc_async_read_barrier();
-        }
-#else
         for (uint32_t t = 0; t < MN; ++t, w += tz) {
             noc_async_read_page(m * Nt + t, o0, w);
-            if constexpr (GPACE) if (((t + 1) % GPACE) == 0 && (t + 1) < MN) noc_async_read_barrier();
-        }
+#if defined(T2_GPACE) && T2_GPACE > 0
+            if (((t + 1) % T2_GPACE) == 0 && (t + 1) < MN) noc_async_read_barrier();
 #endif
+        }
     };
     if (nblocks) {
         read_z(m0);
@@ -86,33 +61,24 @@ void kernel_main() {
     }
 #endif
     for (uint32_t b = 0; b < nblocks; ++b) {
-        const uint32_t m = m0 + b * BSTRIDE * Mb;
+        const uint32_t m = m0 + b * Mb;
 #ifdef T2_ZW
         const bool more = b + 1 < nblocks;
-        if (more) read_z(m + BSTRIDE * Mb);
+        if (more) read_z(m + Mb);
 #endif
         cb_wait_front(out_cb, Mb * Nt);
         uint32_t r = get_read_ptr(out_cb);
-#if defined(T2_BANK_ROT)
-        if constexpr (SPLIT == 1 && !NOWRITE) {
-            constexpr uint32_t MN = Mb * Nt;
-            const uint32_t rw = (rot + 4) % MN;
-            for (uint32_t k = 0; k < MN; ++k) {
-                const uint32_t t = (k + rw) < MN ? (k + rw) : (k + rw - MN);
-                noc_async_write_page(m * Nt + t, o0, r + t * tb);
-                if constexpr (WPACE) if (((k + 1) % WPACE) == 0 && (k + 1) < MN) noc_async_writes_flushed();
-            }
-        } else
-#endif
         for (uint32_t i = 0; i < Mb; ++i) {
             const uint32_t row = (m + i) * Ns;
             if constexpr (NOWRITE) continue;
             for (uint32_t c = 0; c < Ns; ++c, r += tb) {
                 noc_async_write_page(row + c, o0, r);
-                if constexpr (WPACE && SPLIT == 1) {
+#if defined(T2_WPACE) && T2_WPACE > 0
+                if constexpr (SPLIT == 1) {
                     const uint32_t n = i * Ns + c + 1;
-                    if ((n % WPACE) == 0 && n < Mb * Ns) noc_async_writes_flushed();
+                    if ((n % T2_WPACE) == 0 && n < Mb * Ns) noc_async_writes_flushed();
                 }
+#endif
             }
             if constexpr (SPLIT == 2) {
                 for (uint32_t c = 0; c < Ns; ++c, r += tb) noc_async_write_page(row + c, o1, r);
