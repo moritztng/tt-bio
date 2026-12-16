@@ -57,6 +57,7 @@ def main() -> int:
     ap.add_argument("--kernels", default="sdpa,ln")
     ap.add_argument("--sdpa", default=",".join(SDPA))
     ap.add_argument("--ln", default=",".join(LN))
+    ap.add_argument("--tokens", type=int, default=0, help="crop cfcb_512's chain to this many residues (0: all 512)")
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
     out_path = Path(a.out)
@@ -81,7 +82,7 @@ def main() -> int:
     work = Path(tempfile.mkdtemp(prefix="bzg-pipe-sdpa-"))
     p = work / "v0.yaml"
     p.write_text("version: 1\nsequences:\n  - protein:\n      id: A\n"
-                 f"      sequence: {_sequence(FIXTURE)}\n      msa: empty\n")
+                 f"      sequence: {_sequence(FIXTURE)[:a.tokens or None]}\n      msa: empty\n")
     cfg = dict(model="boltz2", fast=False, output_format="cif", recycling_steps=3, sampling_steps=200,
                diffusion_samples=1, seed=0, trace=True, msa_dir=str(work / "msa"), struct_dir=str(work / "out"),
                use_msa_server=False, msa_db_path=None, use_envdb=False, msa_endpoint=None, single_sequence=True,
@@ -106,7 +107,7 @@ def main() -> int:
     out = dict(machine=socket.gethostname(), visible=os.environ.get("TT_VISIBLE_DEVICES"),
                git=subprocess.run(["git", "-C", str(ROOT), "rev-parse", "--short", "HEAD"],
                                   capture_output=True, text=True).stdout.strip(),
-               grid=list(T.COMPUTE_GRID_MAIN), started=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
+               grid=list(T.COMPUTE_GRID_MAIN), tokens=a.tokens or 512, started=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
     flush = lambda: out_path.write_text(json.dumps(out, indent=1) + "\n")  # noqa: E731
     t0 = time.perf_counter(); run(); out["cold_s"] = round(time.perf_counter() - t0, 3)
     t0 = time.perf_counter(); run(); out["warm_s"] = round(time.perf_counter() - t0, 3)
