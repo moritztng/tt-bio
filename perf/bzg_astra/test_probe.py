@@ -61,11 +61,11 @@ def test_gate_precision_is_scoped_to_one_schedule():
     engine = SimpleNamespace(set_trimul_subblock=lambda subblock: None)
     tt = SimpleNamespace(t1_dm=lambda *args: (8, True), T1_STATS=[560], T2_STATS=[560],
                          T1_FG_STATS=[0, 0], T1_MC_STATS=[560])
-    for prefix, fg, trunc, psig in [("fgq_", True, True, 1), ("fg_", True, False, 1),
+    for prefix, fg, product, psig in [("fga_", True, 1, 1), ("fgb_", True, 2, 1), ("fg_", True, 0, 1),
                                      ("ps_", False, False, 1), ("", False, False, 0)]:
         arm = prefix + "split8_n8_mc_b+xy"
         placement.select(engine, tt, arm)
-        assert (tt.T1_FG, tt.T1_FG_TRUNC, tt.T1_PSIG) == (fg, trunc, psig)
+        assert (tt.T1_FG, tt.T1_FG_HIFI3, tt.T1_PSIG) == (fg, product, psig)
         assert (tt.T1_ROWS, tt.T1_NB, tt.T1_SPLIT, tt.T1_MCAST) == (8, 8, 1, 1)
     placement.select(engine, tt, "dram")
     placement.verify_dispatch(tt, (0,) * 5, "dram", 560)

@@ -54,13 +54,23 @@ __attribute__((always_inline)) inline sfpi::vFloat _sig_t_(sfpi::vFloat x, sfpi:
     return t;
 }
 
-#ifdef T1FG_TRUNC
-// Match the two bf16 packs of the separate projection and sigmoid before
-// multiplying. Truncating the gate logits instead would change the sigmoid.
-__attribute__((always_inline)) inline sfpi::vFloat _t1_bf16_(sfpi::vFloat x) {
+#ifdef T1FG_HIFI3
+// The separate gate packs both inputs to bf16 and uses a three-phase FPU
+// multiply. SFPU has a full product, so subtract the missing low x low term.
+// Probe both operand assignments against the unchanged path on mixed masks.
+template <unsigned int KEEP>
+__attribute__((always_inline)) inline sfpi::vFloat _t1_chop_(sfpi::vFloat x) {
     sfpi::vInt bits = sfpi::reinterpret<sfpi::vInt>(x);
-    bits = bits & static_cast<int>(0xFFFF0000);
+    bits = bits & static_cast<int>(0xffffffffu << (24 - KEEP));
     return sfpi::reinterpret<sfpi::vFloat>(bits);
+}
+
+__attribute__((always_inline)) inline sfpi::vFloat _t1_mul3_(sfpi::vFloat p, sfpi::vFloat g) {
+    p = _t1_chop_<8>(p);
+    g = _t1_chop_<8>(g);
+    sfpi::vFloat pl = p - _t1_chop_<T1FG_HIFI3 == 1 ? 5 : 7>(p);
+    sfpi::vFloat gl = g - _t1_chop_<T1FG_HIFI3 == 1 ? 7 : 5>(g);
+    return p * g - pl * gl;
 }
 #endif
 
@@ -108,9 +118,9 @@ __attribute__((always_inline)) inline void _sig_rows_() {
         h0 = sfpi::setsgn(h0 * t0, sfpi::vFloat(sfpi::dst_reg[GOFF])) + 0.5f;
         h1 = sfpi::setsgn(h1 * t1, sfpi::vFloat(sfpi::dst_reg[GOFF + 1])) + 0.5f;
         if constexpr (MUL) {
-#ifdef T1FG_TRUNC
-            sfpi::dst_reg[0] = _t1_bf16_(sfpi::dst_reg[0]) * _t1_bf16_(h0);
-            sfpi::dst_reg[1] = _t1_bf16_(sfpi::dst_reg[1]) * _t1_bf16_(h1);
+#ifdef T1FG_HIFI3
+            sfpi::dst_reg[0] = _t1_mul3_(sfpi::dst_reg[0], h0);
+            sfpi::dst_reg[1] = _t1_mul3_(sfpi::dst_reg[1], h1);
 #else
             sfpi::dst_reg[0] = sfpi::dst_reg[0] * h0;
             sfpi::dst_reg[1] = sfpi::dst_reg[1] * h1;

@@ -70,11 +70,12 @@ elif [[ $mode == check ]]; then
     case $chip in
         12) opts+=(a b);;
         13) opts+=(mc_b+xy split8_n8_mc_b+xy ps_split8_n8_mc_b+xy);;
-        14|15) opts+=(split8_n8_mc_b+xy ps_split8_n8_mc_b+xy fgq_split8_n8_mc_b+xy);;
+        14) opts+=(ps_split8_n8_mc_b+xy fga_split8_n8_mc_b+xy);;
+        15) opts+=(ps_split8_n8_mc_b+xy fgb_split8_n8_mc_b+xy);;
     esac
 else
     opts=(--arms b+xy mc_b+xy rows8_b+xy split_b+xy split8_b+xy split8_n8_b+xy
-          split8_n8_mc_b+xy split4_n8_mc_b+xy ps_split8_n8_mc_b+xy fgq_split8_n8_mc_b+xy)
+          split8_n8_mc_b+xy split4_n8_mc_b+xy ps_split8_n8_mc_b+xy)
 fi
 guard || exit 91
 setsid timeout -k 15 "$limit" taskset -c "$chip,$((chip+32))" "$py" -u "$driver" "${opts[@]}" &
