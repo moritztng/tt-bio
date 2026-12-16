@@ -78,6 +78,7 @@ def main() -> int:
                     help="folds with every trunk layer synced on both sides: issue CPU per layer, census method")
     ap.add_argument("--ab-trunk-trace", type=int, default=0,
                     help="rounds of interleaved folds with the trunk_trace lever off / on (one process)")
+    ap.add_argument("--ab-on-only", action="store_true", help="every A/B round on (no eager trunk between replays)")
     ap.add_argument("--timing-lock", default=None, help="flock taken after the cold fold, held to the end")
     ap.add_argument("--out", type=Path, required=True)
     a = ap.parse_args()
@@ -210,7 +211,7 @@ def main() -> int:
         res["ab"] = []
         # The first "on" fold captures (two eager passes, one measured, one replayed); it is tagged so.
         for i in range(a.ab_trunk_trace + 1):
-            for on in ((True,) if i == 0 else (False, True)):
+            for on in ((True,) if i == 0 or a.ab_on_only else (False, True)):
                 arm(on)
                 f = one(("capture" if i == 0 else "on" if on else "off") + str(i))
                 f["trunk_trace"] = on
