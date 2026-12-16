@@ -6093,7 +6093,7 @@ class Boltz2(nn.Module):
         s_inputs: Optional[Tensor] = None,
     ) -> dict[str, Tensor]:
         steps = self._fold_steps(feats, recycling_steps, num_sampling_steps, diffusion_samples,
-                                 max_parallel_samples, run_confidence_sequentially)
+                                 max_parallel_samples, run_confidence_sequentially, s_inputs)
         try:
             sample_kwargs = next(steps)
             while True:
@@ -6174,6 +6174,7 @@ class Boltz2(nn.Module):
         diffusion_samples: int,
         max_parallel_samples: Optional[int],
         run_confidence_sequentially: bool,
+        s_inputs: Optional[Tensor] = None,
     ):
         """One fold as a generator: it yields the sampler's arguments and resumes with its output, so
         `forward` runs the sampler at once and `forward_many` can run several folds' in one rollout."""
