@@ -1001,6 +1001,9 @@ _FAST_MODE = False
 #                   block-sharded in L1 (`_dit_transition_sharded`); the adaLN before it and the gate after it as before.
 #   dit_fc123g      under dit_shard, the three hidden products and both multiplies as one fc12g pass over the
 #                   interleaved [gates | swish | a_to_b] weight, the multiplies in fp32 on the SFPU (kernels/fc12g).
+#   dit_tl1         Boltz-2's token DiT transition, where it runs as three linears (dit_shard declined, as at a
+#                   cross-fold batch's M = 4096), writes its three hidden products to L1 when they fit. Same
+#                   arithmetic; at M = 4096 a 768->1536 linear reads 0.153 ms with a DRAM output, 0.118 ms with L1.
 #   dit_l1          under dit_fuse, OpenFold3's token DiT keeps the stream, the conditioning and every tensor a block
 #                   makes in L1 (interleaved) for the stack call; weights and the cached pair-bias masks stay in DRAM.
 #                   Placement only: the same programs on the same operands, so the same bits. Only where 12
@@ -1120,7 +1123,7 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
           "dit_cond_jit", "relp_gather", "apb_cat", "dit_qkvf", "trimul_bres", "atomp_dev", "ie_dev", "lm_qk_chain",
           "lm_gate_ng", "lm_sdpa_stock", "lm_ln_stock", "lm_k64", "lm_linear", "triatt_hifi2", "dit_cond_jcat", "triatt_lofi", "triatt_k1", "ef2_atom_rope", "trunk_hifi2", "dit_sigf32",
           "triatt_ln_b8", "triatt_ln_b8g", "trimul_t1w8", "atom_l1", "trimul_gin_w8", "dit_l1", "opm_b8cfg", "trimul_bres_bh", "ws_psilu",
-            "trimul_t2fold", "dit_mask8", "trimul_bres_b8", "ws_b8_plain", "dit_shard", "dit_shoist_mm", "dit_step_mm", "dit_fc123g", "trimul_t1_psig", "trimul_t2_psig", "pz_device", "dit_mod16", "pair_mm_tr", "triatt_q10", "bres_ta_hifi3", "pair_block", "pair_tail",
+            "trimul_t2fold", "dit_mask8", "trimul_bres_b8", "ws_b8_plain", "dit_shard", "dit_shoist_mm", "dit_step_mm", "dit_fc123g", "dit_tl1", "trimul_t1_psig", "trimul_t2_psig", "pz_device", "dit_mod16", "pair_mm_tr", "triatt_q10", "bres_ta_hifi3", "pair_block", "pair_tail",
            "pair_bias_rms", "pair_write_res", "dit_cond_steps", "trimul_bres_hifi2", "pair_tail_small", "pair_bf16z",
            "pair_tail_cm", "pair_batch", "pair_block_hifi2", "trimul_t1g8", "trimul_tail_hifi2", "pair_bfp8z",
            "trimul_t1_fgate", "trimul_t1_fgmask", "trimul_t1b8_near", "pair_x8", "pair_x8t", "tok_recycle_mm", "tok_w8", "trimul_x8", "ws_ln_resid", "dit_pad_short", "bg_featproc", "ef2_msa_ffn", "ef2_opm_proj",
@@ -18387,8 +18390,12 @@ class ConditionedTransitionBlock(Module):
                 s = ttnn.linear(s, self.output_projection_weight, bias=self.output_projection_bias,
                                 compute_kernel_config=self.compute_kernel_config, core_grid=CORE_GRID_MAIN)
             return self._gated_residual(b_a, s, s_out, residual)
-        mc = (_atom_l1(tuple(a.shape)[:-1] + (2 * int(a.shape[-1]),), a.dtype)
-              if self.atom_level and len(a.shape) == 4 else None)
+        hid_shape = tuple(a.shape)[:-1] + (2 * int(a.shape[-1]),)
+        if self.atom_level:
+            mc = _atom_l1(hid_shape, a.dtype) if len(a.shape) == 4 else None
+        else:   # dit_tl1: three hidden products live at once
+            mc = (ttnn.L1_MEMORY_CONFIG if lever("dit_tl1") and _l1_fits(_padded_bytes(hid_shape, 2), 3.0,
+                                                                         _PAIR_L1_CONSUMER_RESERVE) else None)
         a_swish = ttnn.linear(
             a,
             self.swish_weight,
@@ -18435,7 +18442,7 @@ class ConditionedTransitionBlock(Module):
             self.b_to_a_weight,
             compute_kernel_config=self.compute_kernel_config,
             core_grid=CORE_GRID_MAIN,
-            memory_config=mc,
+            memory_config=mc if self.atom_level else None,   # the token stream stays in DRAM
         )
         ttnn.deallocate(b)
         return self._gated_residual(b_a, s, s_out, residual)
