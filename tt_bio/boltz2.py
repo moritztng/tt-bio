@@ -259,7 +259,7 @@ BH_LEVERS_FAST = LEVERS_FAST | {"dit_shoist", "ie_dev", "dit_qkvf", "dit_qkvf_h4
 # tokens. Normal grade as one stack on the 11 complexes x 4 seeds: TM +0.0039 [-0.0007, +0.0105], DockQ -0.0001
 # [-0.0045, +0.0043], CA-lDDT +0.0011, ipTM -0.0032 (interval covers 0), same-seed top pose 0.669 A against a 1.424 A
 # seed floor, docking 24/44 both arms, 0 non-finite, card-independent. Traced cfcb_512 on a Galaxy chip at AICLK
-# 1343-1350: -0.141 s a fold, 4 ABBA pairs (bzg-dit-fuse, 2026-12-16).
+# 1337-1350: -0.113 s a fold, 19 ABBA pairs over three legs, 95 % CI [-0.180, -0.080] (bzg-dit-fuse, 2026-12-16).
 BH_LEVERS_NORMAL = LEVERS_NORMAL | {"triatt_tail", "adaln_mod", "transition_ws", "ws_resid", "atom_l1", "dit_qkvf",
                                    "dit_qkvf_h4", "trimul_t2", "atom_kvw", "trimul_x8", "pair_x8t", "triatt_k1",
                                    "triatt_ln", "trimul_t1", "ws_l1dest", "dit_shoist", "adaln_at",
