@@ -9,6 +9,8 @@
 # and width 8 and the B=8 pose deviation measures the batch, not a re-seed of rows 1-7:
 #   4. fixb1r, the fix serial, four shards;  5. fixb8r, the fix at width 8;
 #   6. repro8, width 8 again with every complex on a different chip than in phase 5 (the first-block defect).
+# Phase 7 repeats that cross-chip width-8 check on the production path (no --row-draws), so the
+# reproducibility claim covers what actually serves, not just the grading hook.
 # PHASES="4 5 6" runs only those (default "1 2 3").
 #
 #   ROW=/home/ttuser/bzg/bzg-firstblock-grade RUN=$ROW/run1 nohup setsid bash perf/bzg_firstblock/grade_run.sh \
@@ -94,4 +96,10 @@ leg fixb8r 25 9DBP,28VJ,9TY2 8 post "$F" "$SEEDS" repro8 --row-draws &
 leg fixb8r 26 9W8A,9HL2      8 post "$F" "$SEEDS" repro8 --row-draws &
 leg fixb8r 27 9W89,9LV4,9W3L 8 post "$F" "$SEEDS" repro8 --row-draws &
 wait; log "phase 6 done"; }
+on 7 && { log "phase 7: width-8 reproducibility on the PRODUCTION path (no --row-draws), chips swapped vs phase 2"
+leg fixb8 24 9TH6,9PCQ,9LLG 8 post "$F" "$SEEDS" repro8p &
+leg fixb8 25 9DBP,28VJ,9TY2 8 post "$F" "$SEEDS" repro8p &
+leg fixb8 26 9W8A,9HL2      8 post "$F" "$SEEDS" repro8p &
+leg fixb8 27 9W89,9LV4,9W3L 8 post "$F" "$SEEDS" repro8p &
+wait; log "phase 7 done"; }
 log "phases $PHASES finished"
