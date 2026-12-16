@@ -162,17 +162,17 @@ ALWI void gate_poly_tile_pack(uint32_t ip) {
 // Same as gate_poly_tile_pack without _llk_math_eltwise_unary_sfpu_start_'s STALLWAIT(STALL_SFPU, MATH),
 // which serializes TRISC_PACK SFPU behind TRISC_MATH FPU on the opposite DST half. Caller must have already
 // waited on MATH_PACK with STALL_SFPU | STALL_CFG before invoking.
-#if defined(TRISC_PACK) && (defined(GATE_PACK_THREAD) || defined(WS_PSILU_NOSTALL) || defined(T1_PSIG_NOSTALL) || defined(T2_PSIG_NOSTALL))
+#if defined(TRISC_PACK) && defined(GATE_PACK_THREAD)
 namespace ckernel {
 namespace sfpu {
-template <uint32_t V, bool MUL, uint32_t GAP = 0>
-ALWI void _sig_poly_pack_nostall_(uint32_t ip) {
+template <uint32_t V, uint32_t GAP>
+ALWI void _gate_poly_pack_nostall_(uint32_t ip) {
     _sig_init_<V>();
     math::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(ip);
     TTI_STALLWAIT(p_stall::STALL_SFPU, p_stall::CFGEXU);
 #pragma GCC unroll 0
     for (int face = 0; face < 4; face++) {
-        _sig_rows_<V, MUL, GAP * 32>();
+        _sig_rows_<V, true, GAP * 32>();
         math::inc_dst_addr<8>();
         math::inc_dst_addr<8>();
     }
@@ -186,49 +186,7 @@ ALWI void _sig_poly_pack_nostall_(uint32_t ip) {
 #ifdef GATE_PACK_THREAD
 template <uint32_t V, uint32_t GAP>
 ALWI void gate_poly_tile_pack_nostall(uint32_t ip) {
-    PACK((ckernel::sfpu::_sig_poly_pack_nostall_<V, true, GAP>(ip)));
-}
-#endif
-
-#if defined(T1_PSIG_NOSTALL) || defined(T2_PSIG_NOSTALL)
-template <uint32_t V = 1>
-ALWI void sigmoid_poly_tile_pack_nostall(uint32_t idst) {
-    PACK((ckernel::sfpu::_sig_poly_pack_nostall_<V, false, 0>(idst)));
-}
-#endif
-
-#ifdef WS_PSILU_NOSTALL
-template <uint32_t V = 2>
-ALWI void silu_poly_v_tile_pack_nostall(uint32_t idst) {
-    PACK((ckernel::sfpu::_sig_poly_pack_nostall_<V, true, 0>(idst)));
-}
-
-// Block version: _sig_init_<V>() once + single WAIT_SFPU / clear_dst_reg_addr across all SW tiles.
-#ifdef TRISC_PACK
-namespace ckernel {
-namespace sfpu {
-template <uint32_t V, uint32_t SW>
-ALWI void _silu_poly_block_pack_nostall_() {
-    _sig_init_<V>();
-    for (uint32_t ip = 0; ip < SW; ++ip) {
-        math::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(ip);
-        TTI_STALLWAIT(p_stall::STALL_SFPU, p_stall::CFGEXU);
-        for (int face = 0; face < 4; face++) {
-            _sig_rows_<V, true, 0>();
-            math::inc_dst_addr<8>();
-            math::inc_dst_addr<8>();
-        }
-    }
-    TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::WAIT_SFPU);
-    math::clear_dst_reg_addr();
-}
-}  // namespace sfpu
-}  // namespace ckernel
-#endif
-
-template <uint32_t V, uint32_t SW>
-ALWI void silu_poly_v_block_pack_nostall() {
-    PACK((ckernel::sfpu::_silu_poly_block_pack_nostall_<V, SW>()));
+    PACK((ckernel::sfpu::_gate_poly_pack_nostall_<V, GAP>(ip)));
 }
 #endif
 

@@ -33,7 +33,7 @@ FOUR_ROW = {
 }
 SCHEDULES = (*FOUR_ROW,"rows8", "split", "split8", "split8_n8", "split8_n8_mc", "split4_n8_mc",
              "fg_split8_n8_mc", "ps_split8_n8_mc", "gm_split8_n8_mc", "mc")
-SCHEDULE_ARMS = tuple(f"{name}_b+xy" for name in SCHEDULES) + ("gm_bres_a+xy", "bres_a+xy")
+SCHEDULE_ARMS = tuple(f"{name}_b+xy" for name in SCHEDULES) + ("gm_bres_a+xy", "bres_a+xy", "bres_ta_a+xy")
 ARMS = ("a", "b", "g", "ab", "dram4", "dram_2x2", "ab_2x2",
         "fg", "fg_split", "fg_split8", "fg_b", "fg_split_b", "fg_split8_b",
         "x", "y", "xy", "b+x", "b+y", "b+xy", "fg_b+xy", "fg_split_b+xy", "fg_split8_b+xy", *SCHEDULE_ARMS)
@@ -45,13 +45,13 @@ def counters(tt):
 
 def multicast(arm):
     # Main now multicasts the (4, 8, 4) weights at 512, including the control.
-    return arm in ("dram", "gm_bres_a+xy", "bres_a+xy") or arm.startswith("mc_") or "_mc" in arm
+    return arm in ("dram", "gm_bres_a+xy", "bres_a+xy", "bres_ta_a+xy") or arm.startswith("mc_") or "_mc" in arm
 
 
 def verify_dispatch(tt, before, arm, calls):
     actual = tuple(end - start for end, start in zip(counters(tt), before))
     # Post-PR#50 origin/main enables T1_SPLIT on (4, 8, 4) by default, including dram control.
-    split_on = "split" in arm or arm in ("dram", "gm_bres_a+xy", "bres_a+xy")
+    split_on = "split" in arm or arm in ("dram", "gm_bres_a+xy", "bres_a+xy", "bres_ta_a+xy")
     expected = (calls, calls, calls * arm.startswith("fg"), calls * split_on, calls * multicast(arm))
     if actual != expected:
         raise RuntimeError(f"{arm} input/output/register/split/multicast counts {actual}, expected {expected}")
@@ -203,17 +203,18 @@ def select(engine, tt, arm):
     # The compact plan can lower the contraction K block. Include the same
     # row count in DRAM and a 2x2 output subblock control for each placement.
     try:
-        from tt_bio import bmm_res as br, pair_swiglu_ws as pws
+        from tt_bio import bmm_res as br, pair_swiglu_ws as pws, triatt_ln as tln, triatt_sdpa_tail as tst
     except ModuleNotFoundError:
-        br = pws = None
-    if arm in ("gm_bres_a+xy", "bres_a+xy"):
+        br = pws = tln = tst = None
+    if arm in ("gm_bres_a+xy", "bres_a+xy", "bres_ta_a+xy"):
+        is_v2 = arm in ("bres_a+xy", "bres_ta_a+xy")
         tt.T1_MCAST = 1
         tt.T1_L1_OUTPUT = "a"
         tt.T1_L1_BACK = "xy"
         tt.T1_GMASK = (arm == "gm_bres_a+xy")
         tt.T1_FG = False
         tt.T1_PSIG = 1
-        tt.T1_PSIG_FIRST = (arm == "bres_a+xy")
+        tt.T1_PSIG_FIRST = is_v2
         tt.T1_ROWS = 4
         tt.T1_SPLIT = 1
         tt.T1_NB = 32
@@ -221,19 +222,29 @@ def select(engine, tt, arm):
         tt.T1_ZPRE = 2
         tt.T1_LN_BLK = 1
         tt.T2_MCAST = {(8, 12), (4, 4)}
-        tt.T2_ZW = (arm == "bres_a+xy")
+        tt.T2_ZW = is_v2
         if br is not None:
             br.FORCE_SPLIT = "auto_l1"
-            br.READ_ROT = (arm == "bres_a+xy")
+            br.READ_ROT = is_v2
         engine.WS_LN_L1 = True
         engine.WS_PSILU = True
         if pws is not None:
-            pws.WFL = (arm == "bres_a+xy")
+            pws.WFL = is_v2
+        if tln is not None:
+            tln.L1_OUTS = "qgb" if arm == "bres_ta_a+xy" else ""
+        if tst is not None:
+            tst.ALIGN1_PLAIN = (arm == "bres_ta_a+xy")
+            tst.QK_SEED_SRCB = 3 if arm == "bres_ta_a+xy" else 0
         engine.set_trimul_subblock(None)
         return
     if br is not None:
         br.FORCE_SPLIT = 0
         br.READ_ROT = False
+    if tln is not None:
+        tln.L1_OUTS = ""
+    if tst is not None:
+        tst.ALIGN1_PLAIN = False
+        tst.QK_SEED_SRCB = 0
     tt.T2_MCAST = {(8, 12)}
     tt.T2_ZW = False
     tt.T1_PSIG_FIRST = False
