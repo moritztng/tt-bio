@@ -1621,15 +1621,15 @@ def balance_split(units, ncores):
 
 
 def t1_rows(plan_il, units, ncores):
-    """Row tiles per T1 work item: the plan's (T1_PLANS), except that whole 32-row units run as two
-    16-row halves where balance_split says so (`units` of them on `ncores`). Under `trimul_t1_il4` a plan of
-    16 or 8 rows halves the same way, down to 4 (T1_IL4). T1_ROWS forces it."""
+    """Row tiles per T1 work item: the plan's (T1_PLANS), except that whole 32-row units halve, to 16 then 8 rows,
+    while each halving lifts the core-round fill by balance_split's 10 % (`units` of them on `ncores`). Under
+    `trimul_t1_il4` a plan of 16 or 8 rows halves the same way, and every plan goes down to 4 (T1_IL4). T1_ROWS
+    forces it. 512 tokens: 110 cores stop at 16 rows (93 % fill, 8 rows is 93 % too), 120 cores (Galaxy BH)
+    go on to 8 (85 % -> 95 %), 130 cores keep whole units (98 %)."""
     if T1_ROWS:
         return min(plan_il, T1_ROWS)
-    if plan_il == 32:
-        return plan_il // balance_split(units, ncores)
-    il = plan_il
-    while il > 4 and _lever("trimul_t1_il4") and balance_split(units * 32 // il, ncores) == 2:
+    il, floor = plan_il, 4 if _lever("trimul_t1_il4") else 8
+    while il > floor and (plan_il == 32 or floor == 4) and balance_split(units * 32 // il, ncores) == 2:
         il //= 2
     return il
 
