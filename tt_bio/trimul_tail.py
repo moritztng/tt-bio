@@ -1885,8 +1885,10 @@ BF16_TILE, FP32_TILE = 2048, 4096
 # gathers them, and the odd ones to the writer, beside g_out. The bytes land where the writer alone put them:
 # bit-identical. This table turns it on at one-launch keys; trimul_t1split at any key where its staging fits L1 (t1_dm),
 # channel-group plans included (Mol-1's c_z 448, and 320 at 256 tokens with bf16 weights). ESMFold2's c_z 256 key
-# (8, 16, 8) takes both tables: see T1_MCAST.
-T1_SPLIT = {(12, 16, 12): 1, (8, 16, 8): 1}
+# (8, 16, 8) takes both tables: see T1_MCAST. Boltz-2's c_z 128 (4, 8, 4) is writer-bound the same way: skipping T1's
+# writes alone takes 0.31-0.38 of its 1.64-1.71 ms at 512 tokens, and the split gather measured -0.15 / -0.21 ms a call
+# on two Galaxy BH chips at 1318-1337 MHz (12 interleaved rounds, a, b, g_out byte-identical, state/bzg/PIPET1.md).
+T1_SPLIT = {(12, 16, 12): 1, (8, 16, 8): 1, (4, 8, 4): 1}
 # One core reads T1's resident weights and multicasts them to the grid (kernels/trimul_in_t1/reader.cpp T1MCAST)
 # instead of every core pulling the same pages: 575 KB a core, 63 MB a call at RFD4's key. Same bytes in the same
 # CBs, so a, b and g_out are bit-identical. An int (bench knob) applies to every key. The channel-group plans load
