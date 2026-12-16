@@ -12808,16 +12808,24 @@ class TriangleMultiplication(Module):
                         raise ValueError("unsupported triangle back placement experiment")
                     bres_split = getattr(_bmm_res, "FORCE_SPLIT", 0)
                     if bres_split and branch == "t1":
+                        if bres_split == "auto_l1":
+                            # Outgoing (TA=0): depth=2, a_depth=1 fits 565 KB <= 602 KB.
+                            # Incoming (TA=1): depth=1, a_depth=2, ag=4 pipelines reader + transpose_wh.
+                            sp, dep, ad, ag, bud = (2, 1, 2, 4, 580 * 1024) if defer_a else (2, 2, 1, 0, 602000)
+                        else:
+                            sp = bres_split
+                            dep = getattr(_bmm_res, "FORCE_DEPTH", None)
+                            ad = getattr(_bmm_res, "FORCE_A_DEPTH", _bmm_res.A_DEPTH)
+                            ag = getattr(_bmm_res, "FORCE_TA_AG", 0)
+                            bud = getattr(_bmm_res, "FORCE_BUDGET", 580 * 1024)
                         x_chunk = _bmm_res.matmul(
                             a_chunk, b_chunk,
                             compute_kernel_config=_trimul_einsum_ckc(self.compute_kernel_config),
-                            transpose_a=defer_a, transpose_b=defer_b, split=bres_split,
-                            budget=getattr(_bmm_res, "FORCE_BUDGET", 580 * 1024),
-                            depth=getattr(_bmm_res, "FORCE_DEPTH", None),
+                            transpose_a=defer_a, transpose_b=defer_b, split=sp,
+                            budget=bud, depth=dep,
                             abl=getattr(_bmm_res, "FORCE_ABL", 0),
-                            tail_split=getattr(_bmm_res, "FORCE_TAIL_SPLIT", 1),
-                            a_depth=getattr(_bmm_res, "FORCE_A_DEPTH", _bmm_res.A_DEPTH),
-                            ta_ag=getattr(_bmm_res, "FORCE_TA_AG", 0),
+                            tail_split=getattr(_bmm_res, "FORCE_TAIL_SPLIT", 4 if bres_split == "auto_l1" else 1),
+                            a_depth=ad, ta_ag=ag,
                             out_dtype=ttnn.bfloat8_b if x8(out_mc) else ttnn.bfloat16,
                             out_memory_config=ttnn.L1_MEMORY_CONFIG if "x" in back_l1 else out_mc)
                     elif not back_l1 and _trimul_bres_serves(out_mc, program_config, prod(list(a_chunk.shape)[:-2])):
@@ -16300,6 +16308,7 @@ def _ws_applies(x, ckc) -> bool:
 # How many hidden chunks `ws_swiglu` may add into `resid` (see its docstring); a bench knob, never raised in production.
 _WS_RESID_CHUNKS = 1
 WS_LN_L1 = False
+WS_PSILU = False
 
 
 def ws_swiglu(x, norm_weight, norm_bias, ckc, parts, resid=None):
@@ -16322,7 +16331,7 @@ def ws_swiglu(x, norm_weight, norm_bias, ckc, parts, resid=None):
     fid = ttnn.MathFidelity.HiFi2 if parts[0][0].dtype == ttnn.bfloat8_b else ckc.math_fidelity
     if lever("ws_lofi") and lofi_allowed():   # LoFi drops the low bits of every operand
         fid = ttnn.MathFidelity.LoFi
-    ps = lever("ws_psilu")   # silu on the packer, overlapping the matmuls; bit-identical
+    ps = lever("ws_psilu") or WS_PSILU   # silu on the packer, overlapping the matmuls; bit-identical
     if (resid is x and len(parts) > 1 and not acc and lever("ws_hsplit")
             and _pair_ws.hsplit_eligible(x, parts, (norm_weight, norm_bias, 1e-5))):
         return _pair_ws.pair_swiglu_hsplit(x, parts, (norm_weight, norm_bias, 1e-5), fid, pack_silu=ps)

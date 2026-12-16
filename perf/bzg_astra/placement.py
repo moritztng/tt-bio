@@ -33,7 +33,7 @@ FOUR_ROW = {
 }
 SCHEDULES = (*FOUR_ROW,"rows8", "split", "split8", "split8_n8", "split8_n8_mc", "split4_n8_mc",
              "fg_split8_n8_mc", "ps_split8_n8_mc", "gm_split8_n8_mc", "mc")
-SCHEDULE_ARMS = tuple(f"{name}_b+xy" for name in SCHEDULES)
+SCHEDULE_ARMS = tuple(f"{name}_b+xy" for name in SCHEDULES) + ("gm_bres_a+xy",)
 ARMS = ("a", "b", "g", "ab", "dram4", "dram_2x2", "ab_2x2",
         "fg", "fg_split", "fg_split8", "fg_b", "fg_split_b", "fg_split8_b",
         "x", "y", "xy", "b+x", "b+y", "b+xy", "fg_b+xy", "fg_split_b+xy", "fg_split8_b+xy", *SCHEDULE_ARMS)
@@ -45,12 +45,13 @@ def counters(tt):
 
 def multicast(arm):
     # Main now multicasts the (4, 8, 4) weights at 512, including the control.
-    return arm == "dram" or arm.startswith("mc_") or "_mc" in arm
+    return arm == "dram" or arm == "gm_bres_a+xy" or arm.startswith("mc_") or "_mc" in arm
 
 
 def verify_dispatch(tt, before, arm, calls):
     actual = tuple(end - start for end, start in zip(counters(tt), before))
-    expected = (calls, calls, calls * arm.startswith("fg"), calls * ("split" in arm), calls * multicast(arm))
+    split_on = "split" in arm or arm == "gm_bres_a+xy"
+    expected = (calls, calls, calls * arm.startswith("fg"), calls * split_on, calls * multicast(arm))
     if actual != expected:
         raise RuntimeError(f"{arm} input/output/register/split/multicast counts {actual}, expected {expected}")
     return actual
@@ -200,6 +201,30 @@ def run(args):
 def select(engine, tt, arm):
     # The compact plan can lower the contraction K block. Include the same
     # row count in DRAM and a 2x2 output subblock control for each placement.
+    from tt_bio import bmm_res as br
+    if arm == "gm_bres_a+xy":
+        tt.T1_MCAST = 1
+        tt.T1_L1_OUTPUT = "a"
+        tt.T1_L1_BACK = "xy"
+        tt.T1_GMASK = True
+        tt.T1_FG = False
+        tt.T1_PSIG = 1
+        tt.T1_ROWS = 4
+        tt.T1_SPLIT = 1
+        tt.T1_NB = 32
+        tt.T1_WFL = 0
+        tt.T1_ZPRE = 2
+        tt.T1_LN_BLK = 1
+        tt.T2_MCAST = {(8, 12), (4, 4)}
+        br.FORCE_SPLIT = "auto_l1"
+        engine.WS_LN_L1 = True
+        engine.WS_PSILU = True
+        engine.set_trimul_subblock(None)
+        return
+    br.FORCE_SPLIT = 0
+    tt.T2_MCAST = {(8, 12)}
+    engine.WS_LN_L1 = False
+    engine.WS_PSILU = False
     tt.T1_MCAST = int(multicast(arm))
     arm, _, back = arm.partition("+")
     if arm in ("x", "y", "xy"):
