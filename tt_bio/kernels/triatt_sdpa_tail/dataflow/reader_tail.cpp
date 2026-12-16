@@ -25,6 +25,9 @@
 #ifndef ZT_SPLIT
 #define ZT_SPLIT 0
 #endif
+#ifndef READ_PACE
+#define READ_PACE 0
+#endif
 
 template <uint32_t tile_bytes, bool transpose, typename ReaderType>
 FORCE_INLINE uint32_t read_chunk_for_forwarding(
@@ -42,11 +45,18 @@ FORCE_INLINE uint32_t read_chunk_for_forwarding(
     const uint32_t inner_ptr_stride = transpose ? tile_bytes * dst_rows : tile_bytes;
 
     uint32_t tile_id = start_tile_id;
+    uint32_t pace_cnt = 0;
     for (uint32_t row = 0; row < src_rows; ++row) {
         uint32_t write_ptr = base_write_ptr + row * outer_ptr_stride;
         for (uint32_t col = 0; col < src_cols; ++col) {
             noc_async_read_tile(tile_id++, reader, write_ptr);
             write_ptr += inner_ptr_stride;
+            if constexpr (READ_PACE > 0) {
+                if (++pace_cnt == READ_PACE) {
+                    noc_async_read_barrier();
+                    pace_cnt = 0;
+                }
+            }
         }
     }
     for (uint32_t row = 0; row < dst_rows; ++row) {
@@ -154,7 +164,7 @@ void kernel_main() {
     constexpr uint32_t q_heads_per_v = NQH / NVH;
     constexpr uint32_t q_num_subblocks = Sq_chunk_t / qk_subblock_h;
     constexpr bool use_q_subblock_push = (q_num_subblocks > 1);
-    constexpr uint32_t barrier_threshold = 64;
+    constexpr uint32_t barrier_threshold = (READ_PACE > 0) ? READ_PACE : 64;
 
     const auto q_reader = TensorAccessor(q_args, q_addr, q_tile_bytes);
     const auto k_reader = TensorAccessor(k_args, k_addr, k_tile_bytes);
