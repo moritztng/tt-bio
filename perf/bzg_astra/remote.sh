@@ -10,6 +10,8 @@ flock -n 9 || exit 4
 if [[ $mode == time ]]; then
     exec 8>/tmp/bzg-timing.lock
     flock -n 8 || exit 5
+    echo "timing-lock taken $(date -u +%T) $(cat /proc/loadavg)"
+    trap 'echo "timing-lock released $(date -u +%T) $(cat /proc/loadavg)"' EXIT
     (( $(cut -d. -f1 /proc/loadavg) < 10 )) || exit 6
 fi
 guard() {
@@ -42,9 +44,9 @@ if [[ $mode == check ]]; then
     opts=(--check-only --arms)
     case $chip in
         12) opts+=(a b);;
-        13) opts+=(g dram4);;
-        14) opts+=(ab ab_2x2);;
-        15) opts+=(dram_2x2 ab);;
+        13) opts+=(a fg fg_split);;
+        14) opts+=(b fg_split fg_split8);;
+        15) opts+=(a b fg fg_split8);;
     esac
 fi
 guard || exit 91
