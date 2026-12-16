@@ -43,6 +43,11 @@ def main() -> int:
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--feats-only", action="store_true",
                     help="featurise the copies twice and report per-key digests; no fold")
+    ap.add_argument("--prep", choices=("once", "per-block"), default="per-block",
+                    help="per-block featurises every block's inputs fresh, on a prefetch thread "
+                         "beside the previous block's fold, the way the serving loop does")
+    ap.add_argument("--legacy-rng", action="store_true",
+                    help="A/B control: featurise off the global RNG, as before the fix")
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
     out_path = Path(a.out)
@@ -70,6 +75,14 @@ def main() -> int:
     t0 = time.time()
     _one, meta, state = B.build_fold("boltz2", work / "msa", tgt, a3m)[:3]
     cfg = dict(meta["job_cfg"], struct_dir=str(work / "out"), seed=a.seed)
+    if a.legacy_rng:
+        # The control arm: drop the seeded generator so the reference conformers draw off the
+        # global RNG again, with everything else in this process identical.
+        from tt_bio.data.featurizer import Boltz2Featurizer
+        _process = Boltz2Featurizer.process
+        Boltz2Featurizer.process = (
+            lambda self, *args, **kw: _process(self, *args, **{**kw, "conformer_gen": None}))
+
     out = {"doc": "bzg-b8-firstblock stage digests per block",
            "host": socket.gethostname(), "visible": os.environ.get("TT_VISIBLE_DEVICES"),
            "pid": os.getpid(), "width": a.width, "blocks": a.blocks, "seed": a.seed,
@@ -77,6 +90,7 @@ def main() -> int:
            "sampling_steps": B.SAMPLING_STEPS, "samples": meta["diffusion_samples"],
            "git": subprocess.run(["git", "-C", str(ROOT), "rev-parse", "--short", "HEAD"],
                                  capture_output=True, text=True).stdout.strip(),
+           "prep": a.prep, "legacy_rng": a.legacy_rng,
            "load_s": round(time.time() - t0, 2), "started_utc": time.strftime("%FT%TZ", time.gmtime()),
            "blocks_out": []}
 
@@ -86,10 +100,12 @@ def main() -> int:
         tmp.replace(out_path)
 
     dump()
-    # Featurise once; every block folds the same tensors, so a block-to-block difference cannot
-    # come from the host prep.
-    prepared = [state.prepare(p, method=None, progress=state.pfn)[0] for p in paths]
-    batches = [to_batch(f, state.torch_device) for f in prepared]
+
+    def featurise():
+        return [to_batch(state.prepare(p, method=None, progress=state.pfn)[0], state.torch_device)
+                for p in paths]
+
+    batches = featurise()
     def _feat_dig(b) -> str:
         h = hashlib.sha256()
         for k in sorted(b):
@@ -126,13 +142,23 @@ def main() -> int:
                                               "feats_keys_differing_on_refeaturise")}))
         return 0
 
+    from concurrent.futures import ThreadPoolExecutor
+    host = ThreadPoolExecutor(1, thread_name_prefix="bzg-prep")
+    nxt = None
     for i in range(a.blocks):
+        if nxt is not None:
+            batches = nxt.result()
+        # The next block's features are built beside this block's fold, as the serving loop
+        # builds them: that thread and the sampler share the process, so anything either draws
+        # from the global RNG lands in the other's result.
+        nxt = host.submit(featurise) if a.prep == "per-block" and i + 1 < a.blocks else None
         seed_everything(a.seed)
         t = time.time()
         with torch.no_grad(), state._maybe_ref_bf16():
             preds = (state.model.predict_many(batches) if a.width > 1
                      else [state.model.predict_step(batches[0])])
         rec = {"block": i, "wall_s": round(time.time() - t, 3),
+               "feats": _feat_dig(batches[0]),
                "s": [_dig(p["s"]) for p in preds],
                "z": [_dig(p["z"]) for p in preds],
                "coords": [_dig(p["coords"]) for p in preds],
@@ -143,13 +169,15 @@ def main() -> int:
         dump()
 
     b = out["blocks_out"]
+    out["feats_stable_across_blocks"] = len({x["feats"] for x in b}) == 1
     out["trunk_stable_from_block"] = next(
         (k for k in range(len(b)) if all(x["s"] == b[-1]["s"] and x["z"] == b[-1]["z"] for x in b[k:])), None)
     out["coords_stable_from_block"] = next(
         (k for k in range(len(b)) if all(x["coords"] == b[-1]["coords"] for x in b[k:])), None)
     out["done"] = True
     dump()
-    print(json.dumps({k: out[k] for k in ("trunk_stable_from_block", "coords_stable_from_block")}))
+    print(json.dumps({k: out[k] for k in ("feats_stable_across_blocks",
+                                          "trunk_stable_from_block", "coords_stable_from_block")}))
     return 0
 
 
