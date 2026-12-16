@@ -31,6 +31,8 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "perf"))
+sys.path.insert(0, str(ROOT / "perf" / "other512"))
+sys.path.insert(0, str(ROOT / "scripts" / "gpu_vs_tt"))
 
 FIXTURE = ROOT / "perf" / "roof_msa_ladder" / "cdk2x2_512_d300.yaml"
 SEED = 0
@@ -88,6 +90,12 @@ def main() -> int:
     from tt_bio.main import to_batch
     from tt_bio.tenstorrent import arch_name, get_device
     from tt_bio.worker import _WorkerState, _ensure_local_artifacts
+
+    # The Boltz-2 hyperparameters exactly as tt_bio.main builds them (the injector every 512 harness shares).
+    import tt_baseline
+    from fold_ab_multi import patch_boltz2_cfg
+    tt_baseline.RECYCLING_STEPS, tt_baseline.SAMPLING_STEPS, tt_baseline.DIFFUSION_SAMPLES = a.recycles, a.steps, 1
+    patch_boltz2_cfg(diffusion_trace=True if a.trace else None)
 
     Bs = sorted({int(x) for x in a.batch.split(",")} | {1})
     nmax = max(Bs)

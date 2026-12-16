@@ -6115,7 +6115,16 @@ class Boltz2(nn.Module):
         keys = conds[0]["to_keys"]
         assert all(c["to_keys"].keywords["indexing_matrix"].shape == keys.keywords["indexing_matrix"].shape
                    for c in conds), "forward_many: the folds' atom counts differ"
-        batch = dict(k0)
+        # The served sampler keeps contact guidance on, and its two potentials read one fold's feats. With no
+        # contact pair and no forced template they return zeros_like(coords) before anything else
+        # (`compute_gradient`), so for such folds turning it off changes no bit; any other batch is refused.
+        steer = dict(k0["steering_args"])
+        if steer["contact_guidance_update"]:
+            free = all(k["feats"]["contact_pair_index"].shape[-1] == 0
+                       and not bool(k["feats"].get("template_force", torch.zeros(1)).any()) for k in kws)
+            assert free, "forward_many: contact or template constraints need per-fold guidance"
+            steer["contact_guidance_update"] = False
+        batch = dict(k0, steering_args=steer)
         batch.update(
             s_trunk=stack([k["s_trunk"] for k in kws]),
             s_inputs=stack([k["s_inputs"] for k in kws]),
