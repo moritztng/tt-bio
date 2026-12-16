@@ -60,21 +60,23 @@ log "legs done, per-pair deltas:"
 $PY - "$OUT" "$TAG" "$PAIRS" <<'PYEOF'
 import json, sys, statistics
 out, tag, pairs = sys.argv[1], sys.argv[2], int(sys.argv[3])
-def sec(p):
-    d = json.load(open(p))
-    for k in ("s_per_fold", "sec_per_fold", "seconds_per_fold"):
-        if k in d: return d[k], d.get("aiclk_median") or d.get("aiclk", {}).get("median")
-    raise KeyError(f"{p}: {list(d)}")
-ds = []
-for p in range(1, pairs + 1):
-    try:
-        a, ca = sec(f"{out}/n0_{p}.json"); b, cb = sec(f"{out}/{tag}_{p}.json")
-    except Exception as e:
-        print(f"pair {p}: MISSING {e}"); continue
-    ds.append(b - a)
-    print(f"pair {p}: n0 {a:.3f} (aiclk {ca}) {tag} {b:.3f} (aiclk {cb}) delta {b-a:+.3f}")
-if ds:
-    print(f"mean delta {statistics.mean(ds):+.4f} s/fold over {len(ds)} pairs; "
-          f"signs {sum(d<0 for d in ds)} faster / {sum(d>0 for d in ds)} slower")
+def cell(path, B):
+    d = json.load(open(path))
+    for c in d["cells"]:
+        if c["B"] == B:
+            return c["s_per_fold"], c["aiclk"]["median"]
+    raise KeyError(f"{path}: no B={B}")
+for B in (8, 1):
+    ds = []
+    for p in range(1, pairs + 1):
+        try:
+            a, ca = cell(f"{out}/n0_{p}.json", B); b, cb = cell(f"{out}/{tag}_{p}.json", B)
+        except Exception as e:
+            print(f"B={B} pair {p}: MISSING {e}"); continue
+        ds.append(b - a)
+        print(f"B={B} pair {p}: n0 {a:.3f} (aiclk {ca}) {tag} {b:.3f} (aiclk {cb}) delta {b-a:+.3f}")
+    if ds:
+        print(f"B={B} mean delta {statistics.mean(ds):+.4f} s/fold over {len(ds)} pairs; "
+              f"{sum(d<0 for d in ds)} pairs faster / {sum(d>0 for d in ds)} slower")
 PYEOF
 log "timing2 done"
