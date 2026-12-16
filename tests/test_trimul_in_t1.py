@@ -572,3 +572,14 @@ def test_t1_reuses_descriptors_and_rebinds_buffers(monkeypatch):
             assert rd[7:] == ([id(stats)] if with_stats else [])
             assert wr == list(map(id, outputs))
     assert builds == [False, True]
+
+
+def test_direct_operands_fit_beside_t1(monkeypatch):
+    monkeypatch.setattr(TTL, "T1_L1_OUTPUT", "ab")
+    bf, _ = TTL.t1_cb_plan(4, 8, 4, True, il=4)
+    assert 24 not in dict(bf) and 25 not in dict(bf)
+    assert dict(bf)[2] == dict(bf)[19] == 4
+    banks = 120
+    operand = -(-(512 * 512 * 128 // 1024) // banks) * 2048
+    room = L1_ALLOCATOR_BANK - 2 * operand
+    assert TTL.t1_cb_bytes(4, 8, 4, True, il=4) <= room < TTL.t1_cb_bytes(4, 8, 4, True, il=8)

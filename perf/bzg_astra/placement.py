@@ -1,0 +1,159 @@
+"""Measure L1 placement with the normal, residual-writing triangle multiplication path.
+
+Run on one reserved Galaxy chip. Each timed call consumes a fresh copy of the
+same input. Copies, host validation and compilation are outside the timer.
+"""
+import argparse
+import json
+import os
+from pathlib import Path
+import statistics
+import sys
+import time
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path[:0] = [str(ROOT), str(ROOT / "perf")]
+
+N, C = 512, 128
+
+
+def emit(event, **record):
+    print(json.dumps(dict(event=event, **record)), flush=True)
+
+
+def fixture(torch):
+    gen = torch.Generator().manual_seed(727)
+
+    def rand(*shape):
+        return torch.randn(*shape, generator=gen)
+
+    weights = {}
+    for name in ("norm_in", "norm_out"):
+        weights[name + ".weight"] = 1 + rand(C) / 10
+        weights[name + ".bias"] = rand(C) / 10
+    for name in ("p_in", "g_in", "p_out", "g_out"):
+        weights[name + ".weight"] = rand(2 * C if name.endswith("_in") else C, C) / C**0.5
+    weights = {k: v.bfloat16().float() for k, v in weights.items()}
+    z = rand(1, N, N, C).bfloat16().float()
+    mask = (rand(1, N, N) > -1.5).float()
+    return weights, z, mask
+
+
+def reference(torch, weights, z, mask, ending):
+    w = {k: v.double() for k, v in weights.items()}
+
+    def norm(x, name):
+        return torch.nn.functional.layer_norm(x, (C,), w[name + ".weight"], w[name + ".bias"], 1e-5)
+
+    x = norm(z.double(), "norm_in")
+    a, b = ((x @ w["p_in.weight"].T) * torch.sigmoid(x @ w["g_in.weight"].T)).chunk(2, dim=-1)
+    product = torch.einsum("bkic,bkjc->bijc" if ending else "bikc,bjkc->bijc", a * mask[..., None], b)
+    return (norm(product, "norm_out") @ w["p_out.weight"].T) * torch.sigmoid(x @ w["g_out.weight"].T)
+
+
+def run(args):
+    from tt_bio.main import ensure_p300_mesh_descriptor
+    ensure_p300_mesh_descriptor()
+    import torch
+    import ttnn
+    import clocksample
+    from tt_bio import boltz2, tenstorrent as T, trimul_tail as TT, triatt_qkv
+
+    dev = T.get_device()
+    grid = tuple(T.COMPUTE_GRID_MAIN)
+    emit("grid", grid=grid, free=triatt_qkv._free_l1(dev))
+    weights, z, mask = fixture(torch)
+
+    def put(t):
+        return ttnn.from_torch(t, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16,
+                               device=dev, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+
+    base, m = put(z), put(mask)
+    arms = ["dram", *args.arms]
+    with T.lever_scope(boltz2.BH_LEVERS_NORMAL):
+        cfg = T.trunk_compute_kernel_config(ttnn.init_device_compute_kernel_config(
+            dev.arch(), math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, packer_l1_acc=True))
+        mods = [T.TriangleMultiplication(e, weights, cfg) for e in (False, True)]
+        emit("config", fidelity=str(cfg.math_fidelity), levers=sorted(T._LEVERS))
+        for ending, mod in enumerate(mods):
+            ref = reference(torch, weights, z, mask, bool(ending))
+            control = None
+            live = []
+            for arm in arms:
+                select(T, TT, arm)
+                t1, t2 = TT.T1_STATS[0], TT.T2_STATS[0]
+                x = ttnn.clone(base)
+                try:
+                    y = mod(x, m, add_to_input=True)
+                except ValueError as exc:
+                    if "placement exceeds" not in str(exc):
+                        raise
+                    emit("no_fit", arm=arm, reason=str(exc))
+                    ttnn.deallocate(x)
+                    continue
+                if y is not x or (TT.T1_STATS[0], TT.T2_STATS[0]) != (t1 + 1, t2 + 1):
+                    raise RuntimeError(f"unserved {arm}: {TT.REJECTS}, {TT.T1_WHY}")
+                actual = ttnn.to_torch(y).reshape(z.shape).double()
+                ttnn.deallocate(y)
+                if arm == "dram":
+                    control = actual
+                diff = actual - z - ref
+                error = float(diff.norm() / ref.norm())
+                emit("check", arm=arm, ending=ending, rel_rms=error, max_abs=float(diff.abs().max()),
+                     identical=torch.equal(actual, control), rows=TT.t1_rows(32, 256, grid[0] * grid[1]))
+                if not error < 0.03 or (not arm.startswith("ab") and not torch.equal(actual, control)):
+                    raise RuntimeError(f"incorrect result in {arm}")
+                live.append(arm)
+            del ref, actual, diff, control
+            samples = {arm: [] for arm in live}
+            for rep in range(args.reps + 1):
+                for arm in (live if rep % 2 == 0 else live[::-1]):
+                    select(T, TT, arm)
+                    xs = [ttnn.clone(base) for _ in range(args.calls)]
+                    t1, t2 = TT.T1_STATS[0], TT.T2_STATS[0]
+                    ttnn.synchronize_device(dev)
+                    start = time.perf_counter_ns()
+                    for i, x in enumerate(xs):
+                        mod(x, m, add_to_input=True)
+                        if i == args.calls // 2:
+                            clock = clocksample._sysfs_reading()[0][0]
+                    ttnn.synchronize_device(dev)
+                    ms = (time.perf_counter_ns() - start) / (1e6 * args.calls)
+                    if (TT.T1_STATS[0] - t1, TT.T2_STATS[0] - t2) != (args.calls, args.calls):
+                        raise RuntimeError("fusion declined inside timed block")
+                    for x in xs:
+                        ttnn.deallocate(x)
+                    load = os.getloadavg()[0]
+                    emit("sample", arm=arm, ending=ending, rep=rep, ms=ms, mhz=clock, load=load)
+                    if rep:
+                        samples[arm].append((ms, clock, load))
+            for arm, rows in samples.items():
+                mhz = statistics.median(r[1] for r in rows)
+                valid = mhz >= 1300 and max(r[2] for r in rows) < 10
+                emit("summary", arm=arm, ending=ending, mhz=mhz, valid=valid,
+                     ms=statistics.median(r[0] for r in rows),
+                     delta=statistics.median(r[0] - b[0] for r, b in zip(rows, samples["dram"])))
+    ttnn.close_device(dev)
+
+
+def select(engine, tt, arm):
+    # The compact plan can lower the contraction K block. Include the same
+    # row count in DRAM and a 2x2 output subblock control for each placement.
+    placement = arm.removesuffix("_2x2")
+    engine.set_trimul_subblock((2, 2) if arm.endswith("_2x2") else None)
+    tt.T1_L1_OUTPUT = "" if placement in ("dram", "dram4") else placement
+    tt.T1_ROWS = 4 if placement in ("ab", "dram4") else 0
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--arms", nargs="+", choices=("a", "b", "g", "ab", "dram4", "dram_2x2", "ab_2x2"),
+                        default=["a", "b", "g", "dram4", "dram_2x2", "ab", "ab_2x2"])
+    parser.add_argument("--calls", type=int, default=12)
+    parser.add_argument("--reps", type=int, default=8)
+    args = parser.parse_args()
+    if args.calls < 2 or args.reps < 2 or len(set(args.arms)) != len(args.arms):
+        parser.error("use distinct arms and at least two calls and repetitions")
+    if os.environ.get("TT_VISIBLE_DEVICES") not in {"12", "13", "14", "15"}:
+        parser.error("set TT_VISIBLE_DEVICES to one assigned Galaxy chip")
+    run(args)
