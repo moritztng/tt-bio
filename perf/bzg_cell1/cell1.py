@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Single-chip Boltz-2 B=8 headline cell (BZG): 2 warm blocks then >= 600 s steady.
+"""Single-chip Boltz-2 B=8 headline cell (BZG): 2 warm blocks then >= 300 s steady.
 
 Matches perf/bzg_scale32/server.py --width 8 on the FAIR ColabFold-CUDA protocol
 (cfcb_512 single sequence, 3 recycles, 200 steps, 1 sample, shipped BH defaults,
 diffusion trace on, overlapped host featurisation and CIF write on one thread).
 
     TT_VISIBLE_DEVICES=30 python perf/bzg_cell1/cell1.py \
-        --width 8 --warmup 2 --duration-s 600 --threads 2 \
+        --width 8 --warmup 2 --duration-s 300 --threads 2 \
         --timing-lock /tmp/bzg-timing.lock --work-dir /tmp/cell1_c30 --out out/c30.json
 """
 from __future__ import annotations
@@ -33,10 +33,11 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--width", type=int, default=8)
     ap.add_argument("--warmup", type=int, default=2)
-    ap.add_argument("--duration-s", type=float, default=600.0)
+    ap.add_argument("--duration-s", type=float, default=300.0)
     ap.add_argument("--threads", type=int, default=2)
     ap.add_argument("--target", default="cfcb")
     ap.add_argument("--timing-lock", default="")
+    ap.add_argument("--timing-lock-mode", choices=("ex", "sh"), default="ex")
     ap.add_argument("--work-dir", required=True)
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
@@ -213,11 +214,13 @@ def main() -> int:
     lock_fh = None
     if a.timing_lock:
         t_lk = time.perf_counter()
-        lock_fh = open(a.timing_lock, "w")
-        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+        lock_fh = open(a.timing_lock, "a+")
+        lock_op = fcntl.LOCK_SH if a.timing_lock_mode == "sh" else fcntl.LOCK_EX
+        fcntl.flock(lock_fh.fileno(), lock_op)
         wait_s = round(time.perf_counter() - t_lk, 2)
         rec["timing_lock_wait_s"] = wait_s
-        print(f"[lock] acquired {a.timing_lock} after {wait_s:.2f}s", flush=True)
+        rec["timing_lock_mode"] = a.timing_lock_mode
+        print(f"[lock] acquired {a.timing_lock} ({a.timing_lock_mode}) after {wait_s:.2f}s", flush=True)
         if wait_s > 5.0:
             ps = stage_paths("warm_postlock")
             r, wf = fold_wide(host.submit(prep, ps), work / "out_warm_postlock", lambda: None)

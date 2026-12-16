@@ -27,8 +27,8 @@ echo "start $(date -u +%FT%TZ) chip=$CHIP args=$*" >> "$S"
 setsid flock -w 600 "/tmp/bzg-chip-$CHIP.lock" \
   taskset -c "$CHIP,$((CHIP + 32))" \
   timeout 2400 python perf/bzg_cell1/cell1.py \
-    --width 8 --warmup 2 --duration-s 600 --threads 2 \
-    --timing-lock /tmp/bzg-timing.lock \
+    --width 8 --warmup 2 --duration-s "${DURATION_S:-300}" --threads 2 \
+    --timing-lock /tmp/bzg-timing.lock --timing-lock-mode "${TIMING_LOCK_MODE:-sh}" \
     --work-dir "$R/work/$NAME" --out "$JOUT" "$@" >> "$L" 2>&1 < /dev/null &
 J=$!
 echo "pid $J" >> "$S"
