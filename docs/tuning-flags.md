@@ -960,6 +960,10 @@ folds under a box lock with the clock at 1337 MHz during the folds.
 It also moves the ending triangle attention's transposed tail onto the reader core
 (`triatt_tail_t_pipe`), which changes no arithmetic and saves 0.036 s median on that fold (9 paired folds,
 clock 1331 to 1350 MHz).
+Triangle attention's fused projections write q, k, v and the gate as block-fp8 and the pair transitions run
+block-fp8 (`triatt_ln_b8`, `triatt_ln_b8g`, `transition_b8`). Graded on the normal bar on the same 11 complexes x 4
+seeds: CA-lDDT +0.0000, ipTM -0.034 with the interval touching zero, the same-seed top pose moves 1.03 A against
+1.57 A between seeds, docking 24 of 44 both ways. It takes 0.28 s off the 512-residue fold at 1350 MHz.
 
 **RFD4** runs its trunk's pair transition and triangle-multiplication input projection with block-fp8
 weights and a bf16 matmul kernel, and runs the pair transition (`pair_block`) and the triangle
