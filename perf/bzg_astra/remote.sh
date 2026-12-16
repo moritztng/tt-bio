@@ -5,7 +5,7 @@ mode=$1
 chip=$2
 arm=$3
 root=/home/ttuser/bzg/bzg-astra-trunk
-[[ $PWD == "$root/"* && $chip =~ ^1[2345]$ && $mode =~ ^(check|time|warm|fold)$ ]] || exit 2
+[[ $PWD == "$root/"* && $chip =~ ^1[2345]$ && $mode =~ ^(check|time|warm|fold|grade)$ ]] || exit 2
 exec 9>"/tmp/bzg-chip-$chip.lock"
 flock -n 9 || exit 4
 if [[ $mode == time || $mode == fold ]]; then
@@ -42,14 +42,23 @@ echo "chip=$chip node=$node heartbeat=$heartbeat mode=$mode $(date -u) load=$(ca
 if fuser "/dev/tenstorrent/$node" 2>/dev/null; then exit 9; fi
 driver=perf/bzg_astra/placement.py
 limit=480
-if [[ $mode == warm || $mode == fold ]]; then
-    driver=perf/bzg_astra/fold.py
+if [[ $mode == warm || $mode == fold || $mode == grade ]]; then
     limit=1200
     export TMPDIR=$root/tmp/$chip
     mkdir -p "$TMPDIR" "$TT_BIO_CACHE"
     for file in boltz2_conf.ckpt boltz2_aff.ckpt mols .complete-mols mols.tar; do
         [[ -e $TT_BIO_CACHE/$file ]] || ln -sT "$root/../cache/$file" "$TT_BIO_CACHE/$file" || [[ -e $TT_BIO_CACHE/$file ]]
     done
+fi
+if [[ $mode == grade ]]; then
+    shard=$4
+    [[ $shard =~ ^[012]$ && $arm =~ ^[a-z0-9_+]+$ && $chip != 12 ]] || exit 2
+    driver=perf/bzg_astra/grade_run.py
+    out="$PWD/grade/$arm/shard-$shard-c$chip"
+    echo "results=$out"
+    opts=(--arm "$arm" --data "$root/spd-data" --out "$out" --shard "$shard")
+elif [[ $mode == warm || $mode == fold ]]; then
+    driver=perf/bzg_astra/fold.py
     repeat=1
     if [[ $mode == fold ]]; then repeat=6; fi
     out="$PWD/$mode-$chip-$(date -u +%H%M%S)/result.json"
