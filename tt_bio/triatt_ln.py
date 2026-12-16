@@ -88,8 +88,10 @@ SPLIT = 0
 #: parts where `unit_split` cuts every 2 rows once whole units leave the busiest core 1.2x the mean or more. Blackhole,
 #: Boltz-2 triatt_ln on 120 cores, ms/call start / end, torch.equal with outputs poisoned first (perf/bzg_pilot_neon_adv,
 #: .33, 1306-1350 MHz): 256 tokens 0.347 / 0.346 -> 0.257 / 0.256 (busiest 32 -> 18 rows), 320 0.362 / 0.361 -> 0.344 /
-#: 0.344 (32 -> 28), 448 0.746 / 0.748 -> 0.641 / 0.647 (64 -> 54), 384 0.481 / 0.481 -> 0.488 / 0.485 (48 -> 40). 512 (80 rows against a 68.3 mean) stays whole:
-#: cut every 2 it reads 0.820 -> 0.884, every 8 0.832, so above that skew the call is bound by its bytes, not its tail.
+#: 0.344 (32 -> 28), 448 0.746 / 0.748 -> 0.641 / 0.647 (64 -> 54). 384 (48 -> 40) is the one size it costs: 0.479 /
+#: 0.481 -> 0.487 / 0.485 over 10 interleaved passes, ~3 ms a fold; skew alone does not separate it from 320 and 448.
+#: 512 (80 rows against a 68.3 mean) stays whole: cut every 2 it reads 0.820 -> 0.884, every 8 0.832, so the call is
+#: bound by its bytes there, not its tail.
 FINE_SPLIT = {"wormhole": False, "blackhole": True}
 #: with two column groups (plain read), the two cores of a pair each read and norm every other row and copy the
 #: partner's normed tiles for the rest over the NOC (reader.cpp), so no row is read or normed twice. Same
