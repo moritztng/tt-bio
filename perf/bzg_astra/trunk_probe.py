@@ -710,13 +710,287 @@ def run_t1_grid(dev, torch, ttnn, T, boltz2, args):
                  mhz=statistics.median(r[1] for r in rows), max_load=round(max(r[2] for r in rows), 2))
 
 
+def run_t19_bmm(dev, torch, ttnn, T, boltz2, args):
+    """A/B bmm_res.READ_ROT (TB=1 8x DRAM bank conflict fix) + T1_PSIG_FIRST + full TriMul vs post-PR#50 main."""
+    from tt_bio import bmm_res as br, trimul_tail as TT
+    from perf.bzg_astra import placement as PL
+    weights, z_t, mask_t = PL.fixture(torch)
+    base = ttnn.from_torch(z_t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev,
+                           memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    m = ttnn.from_torch(mask_t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev,
+                        memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    cfg = T.trunk_compute_kernel_config(ttnn.init_device_compute_kernel_config(
+        dev.arch(), math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, packer_l1_acc=True))
+
+    def configure(name):
+        T.set_trimul_subblock(None)
+        TT.T2_PSIG = 0
+        TT.T2_PSIG_FIRST = False
+        TT.T2_ZW = False
+        TT.T2_HIFI2 = False
+        TT.T1_PSIG_FIRST = False
+        TT.T1_GRID_TRIM = True
+        br.READ_ROT = False
+        if name == "main_dram":
+            # Post-PR#50 origin/main baseline: T1_SPLIT={(4,8,4):1}, t1_grid 12x9, 16-row, DRAM
+            TT.T1_MCAST = 1
+            TT.T1_L1_OUTPUT = ""
+            TT.T1_L1_BACK = ""
+            TT.T1_SPLIT = {(12, 16, 12): 1, (8, 16, 8): 1, (4, 8, 4): 1}
+            TT.T1_ROWS = 0
+            TT.T1_NB = 0
+            TT.T1_PSIG = 0
+            TT.T1_GMASK = False
+            TT.T1_FG = False
+            TT.T2_MCAST = {(8, 12)}
+            br.FORCE_SPLIT = 0
+            return
+        PL.select(T, TT, "gm_bres_a+xy")
+        if "_rot" in name:
+            br.READ_ROT = True
+        if "_psigf" in name:
+            TT.T1_PSIG_FIRST = True
+
+    arms = ["main_dram", "gm_bres", "gm_bres_rot", "gm_bres_rot_psigf"]
+    with T.lever_scope(set(boltz2.BH_LEVERS_NORMAL) | {"trimul_t1_fgmask"}):
+        for ending in (0, 1):
+            mod = T.TriangleMultiplication(bool(ending), weights, cfg)
+            mod.mask01 = True
+            ctrl = None
+            live = []
+            for name in arms:
+                configure(name)
+                x = ttnn.clone(base)
+                y = mod(x, m, add_to_input=True)
+                ttnn.synchronize_device(dev)
+                raw = ttnn.to_torch(y).reshape(z_t.shape).contiguous()
+                ttnn.deallocate(y)
+                if name == "main_dram":
+                    ctrl = raw
+                eq = bool(torch.equal(raw, ctrl))
+                max_abs = float((raw.float() - ctrl.float()).abs().max())
+                emit("check", ending=ending, arm=name, identical=eq, max_abs=max_abs)
+                assert eq, f"not bit-exact: {name} ending={ending} max_abs={max_abs}"
+                live.append(name)
+            samples = {n: [] for n in live}
+            for rep in range(args.reps + 1):
+                for name in (live if rep % 2 == 0 else live[::-1]):
+                    configure(name)
+                    xs = [ttnn.clone(base) for _ in range(args.calls)]
+                    ttnn.synchronize_device(dev)
+                    t0 = time.perf_counter_ns()
+                    clock = 0
+                    for i, x in enumerate(xs):
+                        mod(x, m, add_to_input=True)
+                        if i == args.calls // 2:
+                            clock = clk()
+                    ttnn.synchronize_device(dev)
+                    ms = (time.perf_counter_ns() - t0) / (1e6 * args.calls)
+                    for x in xs:
+                        ttnn.deallocate(x)
+                    if rep:
+                        samples[name].append((ms, clock, os.getloadavg()[0]))
+            main_rows = samples["main_dram"]
+            base_rows = samples["gm_bres"]
+            for name, rows in samples.items():
+                med = statistics.median(r[0] for r in rows)
+                dm = statistics.median(r[0] - b[0] for r, b in zip(rows, main_rows))
+                db = statistics.median(r[0] - b[0] for r, b in zip(rows, base_rows))
+                emit("summary", ending=ending, arm=name, ms=round(med, 4),
+                     d_main=round(dm, 4), d_gm=round(db, 4), proj_s_main=round(dm * 560 / 1000, 4),
+                     mhz=statistics.median(r[1] for r in rows), max_load=round(max(r[2] for r in rows), 2))
+
+
+def run_t19_t1(dev, torch, ttnn, T, boltz2, args):
+    """Standalone T1 A/B: post-PR#50 main_12x9_16 vs T1_PSIG_FIRST and 4/8-row schedules."""
+    from tt_bio import trimul_tail as TT
+    from perf.bzg_astra import placement as PL
+    weights, z_t, mask_t = PL.fixture(torch)
+    base = ttnn.from_torch(z_t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev,
+                           memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    m = ttnn.from_torch(mask_t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev,
+                        memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    with T.lever_scope(set(boltz2.BH_LEVERS_NORMAL) | {"trimul_t1_fgmask"}):
+        cfg = T.trunk_compute_kernel_config(ttnn.init_device_compute_kernel_config(
+            dev.arch(), math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, packer_l1_acc=True))
+        mod = T.TriangleMultiplication(False, weights, cfg)
+        mod.mask01 = True
+        ckc = T._mm_generic.ckc_args(cfg)
+        wpT_t, wgT_t, _ = TT.t1_host_weights(
+            mod._g_in_t.detach(), mod._p_in_t.detach(), mod.weights["g_out.weight"].detach().t())
+        up = lambda t: ttnn.from_torch(t, layout=ttnn.TILE_LAYOUT, device=dev, dtype=ttnn.bfloat16)  # noqa: E731
+        wpT, wgT, wgo = up(wpT_t), up(wgT_t), mod.g_out_weight
+        TT.T1_MCAST = 1
+        TT.T1_ZPRE = 2
+        TT.T1_WFL = 0
+        TT.T1_LN_BLK = 1
+        TT.T1_FG = False
+        TT.T1_GRID_TRIM = True
+        # (name, grid, il, nb, sp, ps, psigf, l1o, gm)
+        arms = [
+            ("main_12x9_16_sp", (12, 10), 0, 0, 1, 0, False, "", False),
+            ("a_12x10_4_ps_gm", (12, 10), 4, 32, 1, 1, False, "a", True),
+            ("a_12x10_4_psigf_gm", (12, 10), 4, 32, 1, 1, True, "a", True),
+            ("a_12x10_4_n16_psigf_gm", (12, 10), 4, 16, 1, 1, True, "a", True),
+            ("a_12x10_8_psigf_gm", (12, 10), 8, 32, 1, 1, True, "a", True),
+        ]
+        ctrl = None
+        live = []
+        for spec in arms:
+            name, gr, il, nb, sp, ps, psigf, l1o, gm = spec
+            TT.T1_ROWS = il
+            TT.T1_NB = nb
+            TT.T1_SPLIT = sp
+            TT.T1_PSIG = ps
+            TT.T1_PSIG_FIRST = psigf
+            TT.T1_L1_OUTPUT = l1o
+            TT.T1_GMASK = gm
+            res = TT.fused_in_ln(base, mod.in_norm_weight, mod.in_norm_bias, wpT, wgT, wgo, ckc, gr, mask=m, mask01=True)
+            assert res is not None, f"T1 declined {name}"
+            a, b, gout = res
+            ttnn.synchronize_device(dev)
+            ra, rb, rg = ttnn.to_torch(a).contiguous(), ttnn.to_torch(b).contiguous(), ttnn.to_torch(gout).contiguous()
+            for t in (a, b, gout):
+                ttnn.deallocate(t)
+            if ctrl is None:
+                ctrl = (ra, rb, rg)
+            eq = bool(torch.equal(ra, ctrl[0]) and torch.equal(rb, ctrl[1]) and torch.equal(rg, ctrl[2]))
+            emit("check", arm=name, eq=eq)
+            assert eq, f"T1 mismatch: {name}"
+            live.append(spec)
+        samples = {s[0]: [] for s in live}
+        for rep in range(args.reps + 1):
+            for name, gr, il, nb, sp, ps, psigf, l1o, gm in (live if rep % 2 == 0 else live[::-1]):
+                TT.T1_ROWS = il
+                TT.T1_NB = nb
+                TT.T1_SPLIT = sp
+                TT.T1_PSIG = ps
+                TT.T1_PSIG_FIRST = psigf
+                TT.T1_L1_OUTPUT = l1o
+                TT.T1_GMASK = gm
+                ttnn.synchronize_device(dev)
+                t0 = time.perf_counter_ns()
+                clock = 0
+                for i in range(args.calls):
+                    a, b, gout = TT.fused_in_ln(base, mod.in_norm_weight, mod.in_norm_bias, wpT, wgT, wgo, ckc, gr, mask=m, mask01=True)
+                    if i == args.calls // 2:
+                        clock = clk()
+                    for t in (a, b, gout):
+                        ttnn.deallocate(t)
+                ttnn.synchronize_device(dev)
+                ms = (time.perf_counter_ns() - t0) / (1e6 * args.calls)
+                if rep:
+                    samples[name].append((ms, clock, os.getloadavg()[0]))
+        main_rows = samples["main_12x9_16_sp"]
+        cur_rows = samples["a_12x10_4_ps_gm"]
+        for name, rows in samples.items():
+            med = statistics.median(r[0] for r in rows)
+            dm = statistics.median(r[0] - b[0] for r, b in zip(rows, main_rows))
+            dc = statistics.median(r[0] - b[0] for r, b in zip(rows, cur_rows))
+            emit("summary", arm=name, ms=round(med, 4), d_main=round(dm, 4), d_cur=round(dc, 4),
+                 proj_s_main=round(dm * 560 / 1000, 4), mhz=statistics.median(r[1] for r in rows),
+                 max_load=round(max(r[2] for r in rows), 2))
+
+
+def run_t19_t2(dev, torch, ttnn, T, boltz2, args):
+    """Standalone T2 A/B on L1 bfp8 y: T2_PSIG=1/2, T2_PSIG_FIRST, T2_ZW, T2_HIFI2 + float64 parity."""
+    from tt_bio import trimul_tail as TT
+    grid = tuple(T.COMPUTE_GRID_MAIN)
+    rng = torch.Generator().manual_seed(19)
+    C = 128
+    y_t = torch.randn((512, 512, C), generator=rng, dtype=torch.bfloat16) * 0.2
+    g_t = torch.randn((512, 512, C), generator=rng, dtype=torch.bfloat16) * 0.5
+    z_t = torch.randn((512, 512, C), generator=rng, dtype=torch.bfloat16) * 0.2
+    wp_t = torch.randn((C, C), generator=rng, dtype=torch.bfloat16) * 0.1
+    lw_t = torch.ones((C,), dtype=torch.bfloat16) + 0.1 * torch.randn((C,), generator=rng, dtype=torch.bfloat16)
+    lb_t = torch.randn((C,), generator=rng, dtype=torch.bfloat16) * 0.1
+    put = lambda t, dt=ttnn.bfloat16, mc=ttnn.DRAM_MEMORY_CONFIG: ttnn.from_torch(
+        t, layout=ttnn.TILE_LAYOUT, dtype=dt, device=dev, memory_config=mc)
+    y_l1 = put(y_t, ttnn.bfloat8_b, ttnn.L1_MEMORY_CONFIG)
+    y_q = ttnn.to_torch(y_l1).double()  # exact quantized bfp8 input so ref isolates T2 math
+    with torch.no_grad():
+        ym = y_q.mean(-1, keepdim=True)
+        yv = ((y_q - ym) ** 2).mean(-1, keepdim=True)
+        yn = (y_q - ym) / torch.sqrt(yv + 1e-5) * lw_t.double() + lb_t.double()
+        upd_ref = (yn @ wp_t.double()) * torch.sigmoid(g_t.double())
+        z_ref = z_t.double() + upd_ref
+    g_dr, z_base = put(g_t), put(z_t)
+    wp, lw, lb = put(wp_t), put(lw_t.reshape(1, C)), put(lb_t.reshape(1, C))
+    TT.T2_MCAST = {(8, 12), (4, 4)}
+    with T.lever_scope(set(boltz2.BH_LEVERS_NORMAL)):
+        cfg = T.trunk_compute_kernel_config(ttnn.init_device_compute_kernel_config(
+            dev.arch(), math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, packer_l1_acc=True))
+        ckc = T._mm_generic.ckc_args(cfg)
+        # (name, psig, psig_first, zw, hifi2)
+        arms = [
+            ("t2_plain_mc", 0, False, False, False),
+            ("t2_zw", 0, False, True, False),
+            ("t2_hifi2", 0, False, False, True),
+            ("t2_psig1", 1, False, False, False),
+            ("t2_psig1_first", 1, True, False, False),
+            ("t2_psig2_first", 2, True, False, False),
+            ("t2_psig1_first_zw", 1, True, True, False),
+            ("t2_psig1_first_h2", 1, True, False, True),
+        ]
+        ctrl = None
+        live = []
+        for spec in arms:
+            name, psig, pf, zw, h2 = spec
+            TT.T2_PSIG = psig
+            TT.T2_PSIG_FIRST = pf
+            TT.T2_ZW = zw
+            TT.T2_HIFI2 = h2
+            z_in = ttnn.clone(z_base)
+            out = TT.fused_tail_ln(y_l1, lw, lb, wp, g_dr, z_in, ckc, grid)
+            assert out is not None, f"T2 declined {name}"
+            ttnn.synchronize_device(dev)
+            raw = ttnn.to_torch(out).reshape(z_t.shape).contiguous()
+            ttnn.deallocate(out)
+            if ctrl is None:
+                ctrl = raw
+            eq = bool(torch.equal(raw, ctrl))
+            rel_f64 = float((raw.double() - z_ref).norm() / upd_ref.norm())
+            max_ctrl = float((raw.float() - ctrl.float()).abs().max())
+            emit("check", arm=name, eq=eq, max_ctrl=round(max_ctrl, 6), rel_f64=round(rel_f64, 6))
+            live.append(spec)
+        samples = {s[0]: [] for s in live}
+        for rep in range(args.reps + 1):
+            for name, psig, pf, zw, h2 in (live if rep % 2 == 0 else live[::-1]):
+                TT.T2_PSIG = psig
+                TT.T2_PSIG_FIRST = pf
+                TT.T2_ZW = zw
+                TT.T2_HIFI2 = h2
+                zs = [ttnn.clone(z_base) for _ in range(args.calls)]
+                ttnn.synchronize_device(dev)
+                t0 = time.perf_counter_ns()
+                clock = 0
+                for i, zi in enumerate(zs):
+                    TT.fused_tail_ln(y_l1, lw, lb, wp, g_dr, zi, ckc, grid)
+                    if i == args.calls // 2:
+                        clock = clk()
+                ttnn.synchronize_device(dev)
+                ms = (time.perf_counter_ns() - t0) / (1e6 * args.calls)
+                for zi in zs:
+                    ttnn.deallocate(zi)
+                if rep:
+                    samples[name].append((ms, clock, os.getloadavg()[0]))
+        base_rows = samples["t2_plain_mc"]
+        for name, rows in samples.items():
+            med = statistics.median(r[0] for r in rows)
+            d = statistics.median(r[0] - b[0] for r, b in zip(rows, base_rows))
+            emit("summary", arm=name, ms=round(med, 4), d_plain=round(d, 4),
+                 proj_s_560=round(d * 560 / 1000, 4), mhz=statistics.median(r[1] for r in rows),
+                 max_load=round(max(r[2] for r in rows), 2))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--kind", choices=("triatt", "transition", "trimul_split", "bmm_l1", "t2_probe", "t1_grid"), required=True)
+    parser.add_argument("--kind", choices=("triatt", "transition", "trimul_split", "bmm_l1", "t2_probe", "t1_grid",
+                                           "t19_bmm", "t19_t1", "t19_t2"), required=True)
     parser.add_argument("--calls", type=int, default=6)
     parser.add_argument("--reps", type=int, default=6)
     args = parser.parse_args()
-    if os.environ.get("TT_VISIBLE_DEVICES") not in {"12", "13", "14", "15"}:
+    if os.environ.get("TT_VISIBLE_DEVICES") not in {"0", "2", "3", "10", "12", "13", "14", "15"}:
         parser.error("set TT_VISIBLE_DEVICES to one assigned Galaxy chip")
     from tt_bio.main import ensure_p300_mesh_descriptor
     ensure_p300_mesh_descriptor()
@@ -726,7 +1000,8 @@ def main():
     dev = T.get_device()
     try:
         {"triatt": run_triatt, "transition": run_transition, "trimul_split": run_trimul_split,
-         "bmm_l1": run_bmm_l1, "t2_probe": run_t2_probe, "t1_grid": run_t1_grid}[args.kind](
+         "bmm_l1": run_bmm_l1, "t2_probe": run_t2_probe, "t1_grid": run_t1_grid,
+         "t19_bmm": run_t19_bmm, "t19_t1": run_t19_t1, "t19_t2": run_t19_t2}[args.kind](
             dev, torch, ttnn, T, boltz2, args)
     finally:
         ttnn.close_device(dev)

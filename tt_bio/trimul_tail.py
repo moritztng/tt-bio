@@ -914,6 +914,7 @@ T2_S1K = True
 # float32, 0.00703 bf16; T2 7.32 -> 6.26 ms a call at batch 4 (bf16), 2.05 -> 1.78 at batch 1. T2_PSIG forces a form on
 # for the benches.
 T2_PSIG = 0
+T2_PSIG_FIRST = False             # A/B knob: copy g + packer sigmoid before p GEMM so every Mb row overlaps
 
 
 def _t2_psig(gate=False, fold=False, res32=False, extra=0):
@@ -1035,7 +1036,9 @@ T2_HIFI2_KEYS = {(8, 12), (16, 16)}
 def t2_mm_fid(kt, nt, gate):
     """The p GEMM's own fidelity when it is not the caller's, else None."""
     from .tenstorrent import hifi2_allowed
-    on = T2_HIFI2 or (_lever("trimul_tail_hifi2") and hifi2_allowed())  # HiFi2 here hangs Wormhole chips
+    if T2_HIFI2 and not gate:
+        return ttnn.MathFidelity.HiFi2
+    on = _lever("trimul_tail_hifi2") and hifi2_allowed()  # HiFi2 here hangs Wormhole chips
     return ttnn.MathFidelity.HiFi2 if on and not gate and (kt, nt) in T2_HIFI2_KEYS else None
 
 
@@ -1314,7 +1317,7 @@ def _build_t2(x, ln_w, ln_b, wp, g, resid, grid, ckc, block, eps, wg=None, moved
         defines = defines + [("T2_MM_FID", str(mmfid.value))]
     psig = _t2_psig(gate, fold, res32, EXTRA)
     if psig:
-        defines = defines + [("T2_PSIG", "1")]
+        defines = defines + [("T2_PSIG", "1")] + ([("T2_PSIG_FIRST", "1")] if T2_PSIG_FIRST else [])
     if res32:   # the float32 z straight to DST: through srcA it would lose 13 mantissa bits
         modes = [ttnn.UnpackToDestMode.Default] * 64
         modes[7] = ttnn.UnpackToDestMode.UnpackToDestFp32
@@ -1476,7 +1479,7 @@ def fused_tail_ln(x, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None, mov
         wp, ln_b = _fold_weights(wp, ln_w, ln_b)
     spec = lambda t: (str(t.padded_shape), str(t.dtype), str(t.memory_config()))
     key = ("t2", spec(x), spec(wp), spec(g), str(resid.dtype), spec(ln_w), spec(ln_b), wg is not None, tuple(grid),
-           tuple(str(c) for c in ckc), float(eps), _sigpoly(), RNE, RES_RNE, T2_ABL, _t2_psig(), T2_DMABL, T2_GROW, T2_S1K, T2_SBIG, T2_SSTR, _t2_zw(kt, nt, x), tuple(block),
+           tuple(str(c) for c in ckc), float(eps), _sigpoly(), RNE, RES_RNE, T2_ABL, _t2_psig(), bool(T2_PSIG_FIRST), T2_DMABL, T2_GROW, T2_S1K, T2_SBIG, T2_SSTR, _t2_zw(kt, nt, x), tuple(block),
            None if moved is None else (spec(moved[0]), moved[1], P), fold, copy is not None,
            _t2_mcast(kt, nt, wg is not None, 0, grid, _rows(x)), str(t2_mm_fid(kt, nt, wg is not None)), stats is not None)
     entry = _CACHE.get(key)
@@ -1874,6 +1877,7 @@ T1_L1_BACK = ""                   # x (contraction), y (moved x), or xy, bfp8 pl
 T1_NOG = 0                        # bench-only: no launch computes or writes g_out (NG 0), the price of T1 without it
 T1_LN_BLK = 1                     # channel tiles per dest acquire in T1's LayerNorm (ln_prologue.hpp LN_BLK), bit-identical
 T1_PSIG = 0                       # bench knob for lever trimul_t1_psig (kernels/trimul_in_t1 T1_PSIG)
+T1_PSIG_FIRST = False             # A/B knob: run g + packer sigmoid before p matmul so IL == SBW overlaps
 T1_B8 = 0                         # bench knob: a and b as bfp8 (lever trimul_t1b8 in a model)
 T1_C256 = 0                       # bench knob: the c_z 256 / 384 plans without their levers
 # Output tiles T1's writer gathers per read barrier (a divisor of 32) by plan key, where L1 holds the staging
@@ -2270,6 +2274,8 @@ def _build_t1(x, ln_w, ln_b, wpT, wgT, wgo, outs, grid, ckc, mask, eps, il, nb, 
         abl.append(("T1WFL", "1"))
     if _t1_psig():
         abl.append(("T1_PSIG", "1"))
+        if T1_PSIG_FIRST:
+            abl.append(("T1_PSIG_FIRST", "1"))
     xout, pre = [("T1XOUT", "1")] if ln1 == 1 else [], [("T1PRE", "1")] if ln1 == 2 else []
     if pair:
         abl.append(("T1PAIR", "1"))
@@ -2389,7 +2395,7 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
     outs = (whole or a_b()) + [gout]
     key = ("t1", T1_L1_OUTPUT, str(x.padded_shape), str(x.dtype), str(wpT.padded_shape), str(wgo.padded_shape), tuple(grid),
            tuple(str(c) for c in ckc), mask is not None, float(eps), _sigpoly(), RNE, nb,
-           T1_RB, T1_SBW, T1_ABL, _t1_psig(), b8, il, w8, split, mcast, g8, gm, fg, T1_FGD if fg else 0, T1_ZPRE, T1_ZIL,
+           T1_RB, T1_SBW, T1_ABL, _t1_psig(), bool(T1_PSIG_FIRST), b8, il, w8, split, mcast, g8, gm, fg, T1_FGD if fg else 0, T1_ZPRE, T1_ZIL,
            T1_LN_BLK, T1_WFL, pair, stats is not None, T1_STATS_RND)
     lay = t1_layout(pkey, w8, not pair and (T1_LNPASS or _lever("trimul_t1_lnpass")), il, mask is not None, nb,
                     None if pair else t1_regroup(pkey, w8, il, mask is not None, nb))
