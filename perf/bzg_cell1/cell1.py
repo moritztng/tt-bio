@@ -99,6 +99,7 @@ def main() -> int:
         _find_ttnn_mesh_graph_descriptor,
         _resolve_recycling_steps,
         _resolve_sampling_steps,
+        to_batch,
         write_result,
     )
     from tt_bio.runtime import seed_everything
@@ -130,7 +131,12 @@ def main() -> int:
     dump()
 
     host = ThreadPoolExecutor(1, thread_name_prefix="bzg-host")
-    prep = hostlane.beside(lambda paths: [state._prefetch_boltz2(p, cfg, embed=False) for p in paths])
+
+    def _prep_one(p: Path):
+        feats, st = state.prepare(p, method=cfg.get("method"), progress=state.pfn)
+        return feats, st, to_batch(feats, state.torch_device), None
+
+    prep = hostlane.beside(lambda paths: [_prep_one(p) for p in paths])
 
     def write(prepared, preds, sdir: Path):
         sdir.mkdir(parents=True, exist_ok=True)
