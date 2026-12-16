@@ -970,6 +970,13 @@ normal bar on those 11 complexes cropped to 512 tokens, 44 paired folds: TM +0.0
 +0.0068 [+0.0020, +0.0124], CA-lDDT +0.0001, ipTM -0.009 with the interval touching zero, the same-seed top pose
 moves 1.23 A against 1.89 A between seeds, docking 24 of 44 both ways. It takes another 0.28 to 0.31 s off the
 512-token fold at 1350 MHz.
+The diffusion transformer runs with fewer programs a step: the token blocks fold their gated residual into the
+output projection and run the transition's three hidden products as one L1-sharded program, and the atom blocks
+apply their modulation as one multiply-add (`dit_gres`, `dit_shard`, `dit_fc123g`, `atom_mod`). That removes 180 of
+569 programs from each of the 200 diffusion steps of a 512-token fold. Graded on the normal bar on the 11 complexes x
+4 seeds: TM +0.004 [-0.001, +0.011], DockQ -0.0001 [-0.005, +0.004], CA-lDDT +0.001, ipTM -0.003 with the interval
+touching zero, the same-seed top pose moves 0.67 A against 1.42 A between seeds, docking 24 of 44 both ways. It
+takes 0.11 s off the 512-token fold at 1350 MHz.
 
 **RFD4** runs its trunk's pair transition and triangle-multiplication input projection with block-fp8
 weights and a bf16 matmul kernel, and runs the pair transition (`pair_block`) and the triangle
