@@ -20,8 +20,8 @@ ap = argparse.ArgumentParser()
 ap.add_argument("out")
 ap.add_argument("--n", type=int, default=512)
 ap.add_argument("--cz", type=int, default=128)
-ap.add_argument("--reps", type=int, default=8)
-ap.add_argument("--calls", type=int, default=16)
+ap.add_argument("--reps", type=int, default=10)
+ap.add_argument("--calls", type=int, default=64)
 ap.add_argument("--repo", default=str(Path(__file__).resolve().parents[2]))
 A = ap.parse_args()
 sys.path.insert(0, A.repo)
@@ -61,8 +61,8 @@ def put(t, mc=DR, layout=ttnn.TILE_LAYOUT):
 ckc = T.trunk_compute_kernel_config(ttnn.init_device_compute_kernel_config(
     dev.arch(), math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, packer_l1_acc=True))
 od, gd, wd, dd = put(o_h), put(g_h), put(w_h), put(d_h)
-lw = put(lw_h.reshape(1, C), layout=ttnn.ROW_MAJOR_LAYOUT)
-lb = put(lb_h.reshape(1, C), layout=ttnn.ROW_MAJOR_LAYOUT)
+lw = put(lw_h.reshape(C // 32, 32), layout=ttnn.ROW_MAJOR_LAYOUT)  # ttnn gamma: [C/32, 32] row-major
+lb = put(lb_h.reshape(C // 32, 32), layout=ttnn.ROW_MAJOR_LAYOUT)
 free0 = TQ._free_l1(dev)
 
 
@@ -74,8 +74,9 @@ def op(kind, z, mc):
         return ttnn.layer_norm(z, weight=lw, bias=lb, epsilon=1e-5, memory_config=DR, compute_kernel_config=ckc)
     if kind == "add":
         return ttnn.add(z, dd, memory_config=mc)
-    if kind == "tail":
-        TQ.gated_out_proj(od, gd, wd, ckc, resid_t=z)
+    if kind == "tail":  # the shipped kernel takes a DRAM z only (`_dram_tile_bf16`); an L1 z declines (GOP_STATS)
+        if TQ.gated_out_proj(od, gd, wd, ckc, resid_t=z) is None:
+            raise RuntimeError("tail declined: z not a DRAM bf16 tile tensor")
         return None
     raise ValueError(kind)
 
