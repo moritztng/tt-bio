@@ -235,8 +235,15 @@ BH_LEVERS_FAST = LEVERS_FAST | {"dit_shoist", "ie_dev", "dit_qkvf", "dit_qkvf_h4
 # -0.0007 [-0.017, +0.017], docking 24 -> 24, every fold finite. Each half also passed alone (trimul_t1 + ws_l1dest
 # 0.787 A, dit_shoist + adaln_at 0.567 A). The 2026-11 trimul_t1 normal grade that failed the 0.60 A bar was taken
 # against a different baseline set and is superseded by this one.
-# triatt_sdpa_tail is NOT in the stack: it fails the same grade on TM (-0.0069 [-0.0141, -0.0007]) in every arm that
-# carries it. dit_cond_steps is not either: on top of the DiT pair it costs 0.028 s and the diffusion trace.
+# triatt_sdpa_tail (triangle attention's SDPA, gate, out-projection and residual in one program, so o never lands in
+# DRAM; it acts at <= 512 tokens and is a no-op above that) is IN since 2026-12-16. Its old TM failure (-0.0069
+# [-0.0141, -0.0007]) was taken before trimul_t1, ws_l1dest, dit_shoist, adaln_at, triatt_tail_t_pipe and the bfp8
+# trio below were default, and it does not reproduce on that stack: 44 paired folds on the 11 complexes cropped to
+# 512 tokens (the only size the lever acts on), TM +0.0003 [-0.0083, +0.0075], DockQ +0.0068 [+0.0020, +0.0124],
+# CA-lDDT +0.0001, pLDDT +0.0007, ipTM -0.0090 (interval touches 0), same-seed top pose 1.228 A against a 1.889 A
+# seed floor, docking 24/44 both arms, 0 non-finite, AICLK median 1325-1350 on every fold (bzg-sdpa-tail-grade,
+# Galaxy chips 16-23). It takes 0.28-0.31 s off the 512-token fold, three timing legs agreeing.
+# dit_cond_steps is not in the stack: on top of the DiT pair it costs 0.028 s and the diffusion trace.
 # triatt_tail_t_pipe (the ending tail's z^T shuffle on the reader RISC, ring depth 2 at c_z 128) changes no arithmetic:
 # torch.equal at the op, byte-identical CIFs. Op at 512: ending tail 1.554 -> 1.344 ms. p300c 512 x 1 normal on
 # +trimul_t1,+ws_l1dest, 9 in-process pairs at AICLK 1331-1350 MHz: -0.036 s median, 8/9 pairs (r2a_pipe9, bzx-trunk-roof,
@@ -249,7 +256,8 @@ BH_LEVERS_FAST = LEVERS_FAST | {"dit_shoist", "ie_dev", "dit_qkvf", "dit_qkvf_h4
 BH_LEVERS_NORMAL = LEVERS_NORMAL | {"triatt_tail", "adaln_mod", "transition_ws", "ws_resid", "atom_l1", "dit_qkvf",
                                    "dit_qkvf_h4", "trimul_t2", "atom_kvw", "trimul_x8", "pair_x8t", "triatt_k1",
                                    "triatt_ln", "trimul_t1", "ws_l1dest", "dit_shoist", "adaln_at",
-                                   "triatt_tail_t_pipe", "triatt_ln_b8", "triatt_ln_b8g", "transition_b8"}
+                                   "triatt_tail_t_pipe", "triatt_ln_b8", "triatt_ln_b8g", "transition_b8",
+                                   "triatt_sdpa_tail"}
 
 
 def _under_levers(method):
