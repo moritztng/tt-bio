@@ -54,3 +54,47 @@ def test_schedule_switches_and_counts():
         placement.verify_dispatch(tt, (0,) * 5, arm, 560)
     placement.select(engine, tt, "dram")
     assert not any((tt.T1_ROWS, tt.T1_SPLIT, tt.T1_NB, tt.T1_MCAST, tt.T1_FG, tt.T1_L1_OUTPUT, tt.T1_L1_BACK))
+
+
+def test_grade_partitions_cover_the_512_set():
+    from perf.bzg_astra.grade_run import shard_inputs
+    names = [name for i in range(3) for name in shard_inputs(i)]
+    assert len(names) == len(set(names)) == 11
+
+
+@pytest.mark.parametrize("register", [False, True])
+def test_grade_only_records_a_verified_512_dispatch(register):
+    from perf.bzg_astra import grade_run
+    tt = SimpleNamespace(**dict.fromkeys(grade_run.KNOBS, 0), T1_FG_KEYS=set(), T1_STATS=[0], T2_STATS=[0],
+                         T1_MC_STATS=[0], T1_FG_STATS=[0, 0], t1_dm=lambda *args: (8, True))
+    tt.T1_SPLIT = {(12, 16, 12): 1}
+    recorded = []
+
+    class Triangle:
+        mask01 = False
+
+        def __call__(self, x, skip=False):
+            if tt.T1_L1_OUTPUT != "b":
+                return "stock"
+            assert self.mask01 == register
+            if not skip:
+                tt.T1_STATS[0] += 1
+                tt.T2_STATS[0] += 1
+                tt.T1_MC_STATS[0] += 1
+                tt.T1_FG_STATS[0] += register
+                tt.T1_FG_STATS[1] += 1
+            return "checked"
+
+    engine = SimpleNamespace(TriangleMultiplication=Triangle, LEVERS=(), _TRIMUL_SUBBLOCK=None,
+                             set_trimul_subblock=lambda sub: None, lever=lambda k: k in engine.LEVERS,
+                             _latch=lambda *event: recorded.append(event))
+    arm = ("fg_" if register else "") + "split8_n8_mc_b+xy"
+    spec = grade_run.install(engine, tt, arm)
+    module = Triangle()
+    assert module(SimpleNamespace(shape=(5, 512, 512, 128))) == "stock"
+    x = SimpleNamespace(shape=(1, 512, 512, 128))
+    assert module(x) == "checked"
+    with pytest.raises(RuntimeError):
+        module(x, skip=True)
+    assert recorded == [(spec.split(":")[0], "served")]
+    assert not module.mask01 and not tt.T1_L1_OUTPUT and tt.T1_SPLIT == {(12, 16, 12): 1}

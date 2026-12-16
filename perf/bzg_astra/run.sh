@@ -6,10 +6,12 @@ row=bzg-astra-trunk
 root=/home/ttuser/bzg/$row
 d=$HOME/.coworker
 ssh33=$d/scripts/glx33.sh
-mode=${1:?stage, check, time, warm or fold}
+mode=${1:?stage, check, time, warm, fold or grade}
 chip=${2:-}
 arm=${3:-b+xy}
-[[ $arm =~ ^(b|xy|b\+x|b\+y|b\+xy|fg(_split8?)?_b(\+xy)?|[a-z0-9_]+_b\+xy)$ ]] || exit 2
+shard=${4:-0}
+[[ $shard =~ ^[012]$ ]] || exit 2
+[[ $arm =~ ^(dram|b|xy|b\+x|b\+y|b\+xy|fg(_split8?)?_b(\+xy)?|[a-z0-9_]+_b\+xy)$ ]] || exit 2
 # A full-box grant temporarily supersedes the individual HOLDER entries.
 bzg=$d/state/bzg
 release=$bzg/note-bzg-orchestrator-to-bzg-astra-trunk-resume.md
@@ -21,20 +23,20 @@ fi
 rev=$(git rev-parse HEAD)
 tree=$root/$rev
 if [[ $mode == stage ]]; then
-    git archive --format=tar.gz HEAD tt_bio perf/clocksample.py perf/bzg_astra pyproject.toml \
+    git archive --format=tar.gz HEAD tt_bio perf/clocksample.py perf/bzg_astra pyproject.toml perf/spd/bench.py perf/pfm_accuracy/set512.tsv \
         perf/of3_4xpd/xmodel_ab.py perf/other512/fold_ab_multi.py scripts/gpu_vs_tt/tt_baseline.py \
         perf/size512/fixtures/cfcb_512.{a3m,yaml} |
         "$ssh33" "mkdir -p $tree && tar -xzf - -C $tree"
     exit
 fi
-[[ $mode =~ ^(check|time|warm|fold)$ && $chip =~ ^1[2345]$ ]] || exit 2
+[[ $mode =~ ^(check|time|warm|fold|grade)$ && $chip =~ ^1[2345]$ ]] || exit 2
 if ! grep -Eq "^12-15[[:space:]]+$row([[:space:]]|$)" "$d/state/bzg/HOLDER"; then
     echo "Missing assignment for chips 12-15" >&2
     exit 3
 fi
 "$ssh33" 'fuser /dev/tenstorrent/* 2>/dev/null | wc -w; who; tail -3 /mnt/tt-data/pod_lock/claim'
 rc=0
-"$ssh33" "cd $tree && bash perf/bzg_astra/remote.sh $mode $chip $arm" | while IFS= read -r line; do
+"$ssh33" "cd $tree && bash perf/bzg_astra/remote.sh $mode $chip $arm $shard" | while IFS= read -r line; do
     echo "$line"
     if [[ $line =~ ^timing-lock\ (taken|released)\ ([0-9:]+) ]]; then
         printf '| %sZ | %s | %s chip %s | %s |\n' "${BASH_REMATCH[2]}" "$row" "$mode" "$chip" "${BASH_REMATCH[1]}" >> "$d/state/bzg/TIMING-QUEUE.md"
