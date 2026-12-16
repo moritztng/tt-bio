@@ -101,11 +101,24 @@ void kernel_main() {
                     cb_reserve_back(cb_a, AG_RAW);
                     const uint32_t w0 = get_write_ptr(cb_a);
 #ifndef BRES_NO_A
+                    uint32_t issued = 0;
                     for (uint32_t dk = 0; dk < AG_RAW; ++dk) {
                         noc_async_read_page(a_ch + (k0 + dk) * MT + r, sa, w0 + dk * ta);
+                        if constexpr (A_PACE > 0 && A_PACE < AG_RAW) {
+                            if (++issued == A_PACE) {
+                                noc_async_read_barrier();
+                                issued = 0;
+                            }
+                        }
                     }
-#endif
+                    if constexpr (A_PACE == 0 || A_PACE >= AG_RAW) {
+                        noc_async_read_barrier();
+                    } else if (issued > 0) {
+                        noc_async_read_barrier();
+                    }
+#else
                     noc_async_read_barrier();
+#endif
                     cb_push_back(cb_a, AG_RAW);
                 }
             }
