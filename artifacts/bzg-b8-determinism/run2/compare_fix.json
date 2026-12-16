@@ -1,0 +1,181 @@
+{
+ "runs": [
+  "q1_c16(chip 16, pid 256590)",
+  "q2_c17(chip 17, pid 256592)",
+  "q3_c18(chip 18, pid 256588)"
+ ],
+ "git": [
+  "2477fc4c7"
+ ],
+ "width": [
+  8
+ ],
+ "blocks_compared": 9,
+ "per_block": [
+  {
+   "block": 0,
+   "feats": "equal",
+   "s": "equal",
+   "z": "equal",
+   "coords": "equal",
+   "cif_md5": "equal",
+   "plddt_spread": [
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0
+   ]
+  },
+  {
+   "block": 1,
+   "feats": "equal",
+   "s": "equal",
+   "z": "equal",
+   "coords": "equal",
+   "cif_md5": "equal",
+   "plddt_spread": [
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0
+   ]
+  },
+  {
+   "block": 2,
+   "feats": "equal",
+   "s": "equal",
+   "z": "equal",
+   "coords": "equal",
+   "cif_md5": "equal",
+   "plddt_spread": [
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0
+   ]
+  },
+  {
+   "block": 3,
+   "feats": "equal",
+   "s": "equal",
+   "z": "equal",
+   "coords": "equal",
+   "cif_md5": "equal",
+   "plddt_spread": [
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0
+   ]
+  },
+  {
+   "block": 4,
+   "feats": "equal",
+   "s": "equal",
+   "z": "equal",
+   "coords": "equal",
+   "cif_md5": "equal",
+   "plddt_spread": [
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0
+   ]
+  },
+  {
+   "block": 5,
+   "feats": "equal",
+   "s": "equal",
+   "z": "equal",
+   "coords": "equal",
+   "cif_md5": "equal",
+   "plddt_spread": [
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0
+   ]
+  },
+  {
+   "block": 6,
+   "feats": "equal",
+   "s": "equal",
+   "z": "equal",
+   "coords": "equal",
+   "cif_md5": "equal",
+   "plddt_spread": [
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0
+   ]
+  },
+  {
+   "block": 7,
+   "feats": "equal",
+   "s": "equal",
+   "z": "equal",
+   "coords": "equal",
+   "cif_md5": "equal",
+   "plddt_spread": [
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0
+   ]
+  },
+  {
+   "block": 8,
+   "feats": "equal",
+   "s": "equal",
+   "z": "equal",
+   "coords": "equal",
+   "cif_md5": "equal",
+   "plddt_spread": [
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0
+   ]
+  }
+ ],
+ "cross_process_identical_from_block": 0,
+ "verdict_equal": true,
+ "first_moving_stage": null
+}
