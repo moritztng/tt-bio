@@ -79,6 +79,8 @@ def main() -> int:
     ap.add_argument("--ab-trunk-trace", type=int, default=0,
                     help="rounds of interleaved folds with the trunk_trace lever off / on (one process)")
     ap.add_argument("--ab-on-only", action="store_true", help="every A/B round on (no eager trunk between replays)")
+    ap.add_argument("--ab-keep-cache", type=int, default=0,
+                    help="rounds of interleaved folds with Boltz-2's per-fold program-cache clear on / off")
     ap.add_argument("--timing-lock", default=None, help="flock taken after the cold fold, held to the end")
     ap.add_argument("--out", type=Path, required=True)
     a = ap.parse_args()
@@ -220,6 +222,17 @@ def main() -> int:
                       f"trunk {f['stages'].get('TrunkModule.forward')} cif {list(f['cif_sha256'].values())} "
                       f"aiclk {f['aiclk']}", flush=True)
         arm(False)
+
+    if a.ab_keep_cache:
+        res["keep"] = []
+        for i in range(a.ab_keep_cache):
+            for keep in (False, True):
+                os.environ["TT_BIO_BOLTZ2_KEEP_PROGRAM_CACHE"] = "1" if keep else "0"
+                f = one(("keep" if keep else "clear") + str(i))
+                f["keep_cache"] = keep
+                res["keep"].append(f); flush()
+                print(f"{f['tag']} {f['fold_s']}s main {f['main_cpu_s']} cif {list(f['cif_sha256'].values())} "
+                      f"aiclk {f['aiclk']}", flush=True)
 
     if a.sync_folds:
         import ttnn
