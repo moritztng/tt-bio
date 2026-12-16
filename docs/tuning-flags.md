@@ -957,6 +957,9 @@ between two seeds of the set without them, CA-lDDT +0.0012 [+0.0006, +0.0018], T
 +0.0072], DockQ -0.0007 [-0.017, +0.017], and docking success is 24 of 44 both ways. A 512-residue fold
 (3 recycles, 200 steps, one sample) takes 8.44 s instead of 10.66 s on one p300c chip, four paired warm
 folds under a box lock with the clock at 1337 MHz during the folds.
+It also moves the ending triangle attention's transposed tail onto the reader core
+(`triatt_tail_t_pipe`), which changes no arithmetic and saves 0.036 s median on that fold (9 paired folds,
+clock 1331 to 1350 MHz).
 
 **RFD4** runs its trunk's pair transition and triangle-multiplication input projection with block-fp8
 weights and a bf16 matmul kernel, and runs the pair transition (`pair_block`) and the triangle
