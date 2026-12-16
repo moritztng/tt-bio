@@ -33,7 +33,7 @@ FOUR_ROW = {
 }
 SCHEDULES = (*FOUR_ROW,"rows8", "split", "split8", "split8_n8", "split8_n8_mc", "split4_n8_mc",
              "fg_split8_n8_mc", "ps_split8_n8_mc", "gm_split8_n8_mc", "mc")
-SCHEDULE_ARMS = tuple(f"{name}_b+xy" for name in SCHEDULES) + ("gm_bres_a+xy", "bres_a+xy", "bres_ta_a+xy")
+SCHEDULE_ARMS = tuple(f"{name}_b+xy" for name in SCHEDULES) + ("gm_bres_a+xy", "bres_a+xy", "bres_ta_a+xy", "default")
 ARMS = ("a", "b", "g", "ab", "dram4", "dram_2x2", "ab_2x2",
         "fg", "fg_split", "fg_split8", "fg_b", "fg_split_b", "fg_split8_b",
         "x", "y", "xy", "b+x", "b+y", "b+xy", "fg_b+xy", "fg_split_b+xy", "fg_split8_b+xy", *SCHEDULE_ARMS)
@@ -45,13 +45,13 @@ def counters(tt):
 
 def multicast(arm):
     # Main now multicasts the (4, 8, 4) weights at 512, including the control.
-    return arm in ("dram", "gm_bres_a+xy", "bres_a+xy", "bres_ta_a+xy") or arm.startswith("mc_") or "_mc" in arm
+    return arm in ("dram", "gm_bres_a+xy", "bres_a+xy", "bres_ta_a+xy", "default") or arm.startswith("mc_") or "_mc" in arm
 
 
 def verify_dispatch(tt, before, arm, calls):
     actual = tuple(end - start for end, start in zip(counters(tt), before))
     # Post-PR#50 origin/main enables T1_SPLIT on (4, 8, 4) by default, including dram control.
-    split_on = "split" in arm or arm in ("dram", "gm_bres_a+xy", "bres_a+xy", "bres_ta_a+xy")
+    split_on = "split" in arm or arm in ("dram", "gm_bres_a+xy", "bres_a+xy", "bres_ta_a+xy", "default")
     expected = (calls, calls, calls * arm.startswith("fg"), calls * split_on, calls * multicast(arm))
     if actual != expected:
         raise RuntimeError(f"{arm} input/output/register/split/multicast counts {actual}, expected {expected}")
@@ -206,6 +206,39 @@ def select(engine, tt, arm):
         from tt_bio import bmm_res as br, pair_swiglu_ws as pws, triatt_ln as tln, triatt_sdpa_tail as tst
     except ModuleNotFoundError:
         br = pws = tln = tst = None
+    if arm == "default":
+        # Shipped defaults (no overrides beyond module defaults).
+        tt.T1_MCAST = {(12, 16, 12): 1, (10, 20, 10): 1, (14, 28, 14): 1, (8, 16, 8): 2,
+                       (16, 32, 16): 1, (12, 24, 12): 1, (4, 8, 4): 1}
+        tt.T1_L1_OUTPUT = "auto"
+        tt.T1_L1_BACK = "auto"
+        tt.T1_GMASK = False
+        tt.T1_FG = False
+        tt.T1_PSIG = None
+        tt.T1_PSIG_FIRST = True
+        tt.T1_ROWS = 0
+        tt.T1_SPLIT = {(12, 16, 12): 1, (8, 16, 8): 1, (4, 8, 4): 1}
+        tt.T1_NB = 0
+        tt.T1_WFL = 0
+        tt.T1_ZPRE = 2
+        tt.T1_LN_BLK = 1
+        tt.T2_MCAST = {(8, 12), (4, 4)}
+        tt.T2_ZW = False
+        tt.T2_ZW_KEYS = {(10, 10), (4, 4)}
+        if br is not None:
+            br.FORCE_SPLIT = "auto_l1"
+            br.READ_ROT = True
+        engine.WS_LN_L1 = True
+        engine.WS_PSILU = None
+        if pws is not None:
+            pws.WFL = True
+        if tln is not None:
+            tln.L1_OUTS = None
+        if tst is not None:
+            tst.ALIGN1_PLAIN = True
+            tst.QK_SEED_SRCB = 3
+        engine.set_trimul_subblock(None)
+        return
     if arm in ("gm_bres_a+xy", "bres_a+xy", "bres_ta_a+xy"):
         is_v2 = arm in ("bres_a+xy", "bres_ta_a+xy")
         tt.T1_MCAST = 1
@@ -223,6 +256,7 @@ def select(engine, tt, arm):
         tt.T1_LN_BLK = 1
         tt.T2_MCAST = {(8, 12), (4, 4)}
         tt.T2_ZW = is_v2
+        tt.T2_ZW_KEYS = {(10, 10), (4, 4)} if is_v2 else {(10, 10)}
         if br is not None:
             br.FORCE_SPLIT = "auto_l1"
             br.READ_ROT = is_v2
@@ -247,13 +281,14 @@ def select(engine, tt, arm):
         tst.QK_SEED_SRCB = 0
     tt.T2_MCAST = {(8, 12)}
     tt.T2_ZW = False
+    tt.T2_ZW_KEYS = {(10, 10)}
     tt.T1_PSIG_FIRST = False
     engine.WS_LN_L1 = False
     engine.WS_PSILU = False
     if pws is not None:
         pws.WFL = False
     if arm == "dram":
-        # Pure post-PR#50 origin/main baseline (T1_SPLIT={(4,8,4):1}, t1_grid 12x9, DRAM)
+        # Pure post-PR#51 origin/main baseline (T1_SPLIT={(4,8,4):1}, t1_grid 12x9, DRAM)
         tt.T1_MCAST = 1
         tt.T1_L1_OUTPUT = ""
         tt.T1_L1_BACK = ""

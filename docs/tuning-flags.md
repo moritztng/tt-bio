@@ -997,6 +997,11 @@ takes 0.11 s off the 512-token fold at 1350 MHz.
 When several folds share one diffusion batch, the transition's L1-sharded program does not fit and it runs as three
 linears; their hidden products then stay in L1 (`dit_tl1`). Same bits, 3.5 ms off each diffusion step of an
 8-fold batch of 512-token folds (0.09 s a fold at 1350 MHz).
+On Blackhole at 512 tokens, the pair trunk keeps triangle-multiplication operand `a` and its bfp8 contraction and
+permuted outputs in L1 with 120-core `bmm_res` tail balancing, 4-row split T1 (`trimul_t1_psig`), writer-pipelined
+pair SwiGLU (`ws_psilu`, L1 `x_norm`), and L1 `q`/`g`/`b` into `triatt_sdpa_tail` (`QK_SEED_SRCB=3`, `ALIGN1_PLAIN`).
+All 44 normal-gate folds are bit-identical (0.000 A median/max pose deviation), taking 0.51 s off a 512-token fold
+at 1318-1350 MHz.
 
 **RFD4** runs its trunk's pair transition and triangle-multiplication input projection with block-fp8
 weights and a bf16 matmul kernel, and runs the pair transition (`pair_block`) and the triangle
