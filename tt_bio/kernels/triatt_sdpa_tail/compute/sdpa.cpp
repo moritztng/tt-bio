@@ -24,6 +24,7 @@
 #include "../../trimul_gin_moved/sigmoid_poly.hpp"
 #if defined(GATE_PACK_THREAD) && defined(TRISC_PACK)
 #include "llk_math_eltwise_unary_sfpu_silu.h"
+#include "sfpu/ckernel_sfpu_rsqrt_compat.h"
 #endif
 #include "../../triatt_sdpa/compute/compute_common.hpp"
 #if defined(TAIL_STREAMING) && (TAIL_STREAMING > 0)
@@ -508,6 +509,35 @@ inline void st_pack_exp_one_tile(uint32_t j) {
     TTI_SFPNOP;
     TTI_SFPNOP;
     TTI_SETRWC(p_setrwc::CLR_NONE, 0, 0, 0, 0, p_setrwc::SET_D);
+}
+
+template <uint32_t Sq_chunk_t>
+inline void st_v4_pack_recip_block() {
+    using namespace ckernel;
+    const uint32_t base = get_dest_buffer_base();
+    for (uint32_t j = 0; j < Sq_chunk_t; ++j) {
+        TT_SETC16(DEST_TARGET_REG_CFG_MATH_Offset_ADDR32, (j << 6) + base);
+        TTI_STALLWAIT(p_stall::STALL_SFPU, p_stall::CFGEXU);
+#pragma GCC unroll 0
+        for (int face = 0; face < 2; ++face) {
+            for (int d = 0; d < 4; ++d) {
+                sfpi::vFloat in = sfpi::dst_reg[0];
+                sfpi::vFloat out = ckernel::sfpu::_reciprocal_compat_<APPROX ? 2 : 3>(in);
+                if constexpr (DST_ACCUM_MODE || APPROX) {
+                    sfpi::dst_reg[0] = out;
+                } else {
+                    sfpi::dst_reg[0] = sfpi::reinterpret<sfpi::vFloat>(sfpi::float_to_fp16b(out, 0));
+                }
+                sfpi::dst_reg += 2;
+            }
+            math::inc_dst_addr<8>();
+            math::inc_dst_addr<8>();
+            math::inc_dst_addr<8>();
+            math::inc_dst_addr<8>();
+        }
+        TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::WAIT_SFPU);
+        math::clear_dst_reg_addr();
+    }
 }
 #endif
 #ifdef TRISC_MATH
@@ -1210,7 +1240,7 @@ void sdpa_tail_v4_step(
     cb_pop_front(cb_v_in, Sk_chunk_t * vDHt);
     cb_pop_front(cb_qkt_im, Sq_chunk_t * Sk_chunk_t);
 
-    // ===== Stage 5: Fused single-acquire RSUM + RECIP =====
+    // ===== Stage 5: Fused single-acquire RSUM (MATH) + RECIP (PACK, overlapped with QK(nb+1)) =====
 #if !(CORE_ABL & 128)
     if constexpr (!uniform_dataformat) {
         reconfig_data_format(cb_col_identity, cb_sum_cur);
@@ -1218,14 +1248,15 @@ void sdpa_tail_v4_step(
     mm_no_mop_init_short(cb_sum_cur, cb_col_identity, false, 1, Sq_chunk_t, 1);
     tile_regs_acquire();
     matmul_block_no_mop(cb_sum_cur, cb_col_identity, 0, 0, 0, false, 1, Sq_chunk_t, 1);
-    recip_tile_init();
-    for (uint32_t j = 0; j < Sq_chunk_t; ++j) {
-        MATH((recip_tile_first_column(j)));
-    }
     tile_regs_commit();
     cb_pop_front(cb_sum_cur, Sq_chunk_t);
     cb_reserve_back(cb_sum_cur, Sq_chunk_t);
-    tile_regs_wait();
+    PACK(TTI_SEMWAIT(
+        p_stall::STALL_TDMA | p_stall::STALL_CFG | p_stall::STALL_SFPU,
+        semaphore::t6_sem(semaphore::MATH_PACK),
+        p_stall::STALL_ON_ZERO));
+    PACK((st_v4_pack_recip_block<Sq_chunk_t>()));
+    PACK(TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU));
     for (uint32_t j = 0; j < Sq_chunk_t; ++j) {
         pack_tile<true>(j, cb_sum_cur, j);
     }
