@@ -6082,11 +6082,13 @@ class Boltz2(nn.Module):
         if self.use_tenstorrent:
             try:
                 # 8859d7e1 clears here to avoid stale program-cache state across
-                # variable-shape sweeps (`tenstorrent.program_cache_for`).
-                # TT_BIO_BOLTZ2_KEEP_PROGRAM_CACHE=1 suppresses the clear so the screen in
-                # perf/boltz2-affinity-fixedcost can price what it costs; unset in production.
+                # variable-shape sweeps (`tenstorrent.program_cache_for`). It clears only when the
+                # input shape signature changes, as Protenix and OpenDDE do: rebuilding every program
+                # for a same-shape fold cost 0.36 s a fold on a .33 Galaxy chip (cfcb_512, AICLK
+                # 1337-1350, byte-identical CIF; state/bzg/HOSTFLOOR.md), and a trunk trace needs its
+                # programs alive. TT_BIO_BOLTZ2_KEEP_PROGRAM_CACHE=1 never clears (screens only).
                 if not env_flag("TT_BIO_BOLTZ2_KEEP_PROGRAM_CACHE", False):
-                    tenstorrent.program_cache_for(None)
+                    tenstorrent.program_cache_for(tenstorrent.input_shapes(feats))
             except Exception:
                 pass
 
