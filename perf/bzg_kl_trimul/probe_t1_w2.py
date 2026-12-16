@@ -43,7 +43,7 @@ def main():
         z64 = z_t.double()
         mean = z64.mean(-1, keepdim=True)
         var = ((z64 - mean) ** 2).mean(-1, keepdim=True)
-        xn64 = (z64 - mean) * torch.rsqrt(var + 1e-5) * weights["in_norm.weight"].double() + weights["in_norm.bias"].double()
+        xn64 = (z64 - mean) * torch.rsqrt(var + 1e-5) * weights["norm_in.weight"].double() + weights["norm_in.bias"].double()
         p64 = xn64 @ mod._p_in_t.detach().double().t()
         g64 = torch.sigmoid(xn64 @ mod._g_in_t.detach().double().t())
         a64 = (p64[..., :C] * g64[..., :C] * mask_t.double().unsqueeze(-1)).permute(0, 3, 1, 2)
