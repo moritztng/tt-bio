@@ -878,7 +878,7 @@ def run_t19_t1(dev, torch, ttnn, T, boltz2, args):
                 if rep:
                     samples[name].append((ms, clock, os.getloadavg()[0]))
         main_rows = samples["main_12x9_16_sp"]
-        cur_rows = samples["a_12x10_4_ps_gm"]
+        cur_rows = samples["a_12x10_4_ps"]
         for name, rows in samples.items():
             med = statistics.median(r[0] for r in rows)
             dm = statistics.median(r[0] - b[0] for r, b in zip(rows, main_rows))
@@ -1006,17 +1006,11 @@ def run_sdpa_opt(dev, torch, ttnn, T, boltz2, args):
     # (name, align1, seed, xs, twmax, l1, kb)
     arms = [
         ("base", False, 0, 0, False, "", 0),
-        ("align1", True, 0, 0, False, "", 0),
-        ("seed1", False, 1, 0, False, "", 0),
-        ("seed2", False, 2, 0, False, "", 0),
-        ("seed3", False, 3, 0, False, "", 0),
-        ("xs4", False, 0, 4, False, "", 0),
-        ("twmax", False, 0, 0, True, "", 0),
         ("a1_s3", True, 3, 0, False, "", 0),
-        ("a1_s3_xs4", True, 3, 4, False, "", 0),
-        ("a1_s3_xs4_tw", True, 3, 4, True, "", 0),
-        ("a1_s3_xs4_kv", True, 3, 4, False, "kv", 0),
-        ("a1_s3_xs4_kvb", True, 3, 4, False, "kvb", 0),
+        ("a1_s3_kv", True, 3, 0, False, "kv", 0),
+        ("a1_s3_kvb", True, 3, 0, False, "kvb", 0),
+        ("a1_s3_kgb", True, 3, 0, False, "kgb", 0),
+        ("a1_s3_qgb", True, 3, 0, False, "qgb", 0),
     ]
 
     def set_arm(align1, seed, xs, twmax, l1, kb):
@@ -1097,6 +1091,23 @@ def run_sdpa_opt(dev, torch, ttnn, T, boltz2, args):
             emit("summary", arm=name, ms_pair=round(med, 4), d_pair=round(dp, 4),
                  proj_s_272=round(dp * 272 / 1000, 4), mhz=statistics.median(r[1] for r in rows),
                  max_load=round(max(r[2] for r in rows), 2))
+
+        # Quick TAIL_ABL stage breakdown on a1_s3_kvb
+        set_arm(True, 3, 0, False, "kvb", 0)
+        for label, abl in (("full", 0), ("no_wo", 1), ("no_ag", 2), ("no_gate", 4),
+                           ("no_zio", 8), ("no_zt_dram", 64), ("no_l1_tr", 128)):
+            triatt_sdpa_tail.TAIL_ABL = abl
+            ts = []
+            for rep in range(4):
+                x = ttnn.clone(base)
+                ttnn.synchronize_device(dev)
+                t0 = time.perf_counter_ns()
+                call_pair(x)
+                ttnn.synchronize_device(dev)
+                ts.append((time.perf_counter_ns() - t0) / 1e6)
+                ttnn.deallocate(x)
+            emit("tail_abl", arm=label, ms_pair=round(statistics.median(ts[1:]), 4), mhz=clk())
+        triatt_sdpa_tail.TAIL_ABL = 0
 
 
 def run_ws_opt(dev, torch, ttnn, T, boltz2, args):

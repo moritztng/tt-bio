@@ -343,7 +343,8 @@ def ln_qkvgb_heads(x, ln_w, ln_b, w, ckc, n_heads, head_dim, bias_channels, grid
             cols = None
     nq = (4 if gate else 3) * H if cols else 0
     STATS[2] += bool(nq)
-    l1_set = set(L1_OUTS)
+    l1_set = set(L1_OUTS) if (L1_OUTS and shp[0] <= 512 and shp[1] <= 512 and nq >= 3 * H
+                              and _lcf(dev) >= 1_300_000) else set()
     hp = 0 if (L1_NO_HP and (l1_set & {"q", "k", "v", "g"})) else (head_pitch(MT) if pitch and shp[1] == MT * TILE else 0)
     STATS[3] += hp
     names = ("q", "k", "v", "g")

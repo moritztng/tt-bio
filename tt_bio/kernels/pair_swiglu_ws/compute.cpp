@@ -193,9 +193,7 @@ void fc1_gate(uint32_t j) {
         semaphore::t6_sem(semaphore::MATH_PACK), p_stall::STALL_ON_ZERO));
     PACK(TT_SETC16(DEST_TARGET_REG_CFG_MATH_Offset_ADDR32, ckernel::packer::get_packer_dest_offset()));
 #ifndef WS_NO_SILU
-    for (uint32_t i = 0; i < SW; ++i) {
-        silu_poly_v_tile_pack_nostall<V>(i);
-    }
+    silu_poly_v_block_pack_nostall<V, SW>();
 #endif
 #else
     PACK(TTI_SEMWAIT(
