@@ -22,11 +22,9 @@ FIXTURE = ROOT / "perf" / "size512" / "fixtures" / "cfcb_512.yaml"
 # config name -> {module: {global: value}}; the first is the default the rest are compared to
 SDPA = {
     "default": {},
-    "fill": {"FILL_ODD_COLUMN": True},
     "r8": {"ZT_R_OVERRIDE": 8},
     "r4": {"ZT_R_OVERRIDE": 4},
     "r16": {"ZT_R_OVERRIDE": 16},
-    "fill_r8": {"FILL_ODD_COLUMN": True, "ZT_R_OVERRIDE": 8},
     "kb1": {"K_BUF_OVERRIDE": 1},
     "r4_kb1": {"ZT_R_OVERRIDE": 4, "K_BUF_OVERRIDE": 1},
 }
