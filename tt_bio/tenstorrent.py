@@ -725,6 +725,10 @@ _FAST_MODE = False
 #   trimul_t2g      the same kernel where no fused g_out exists (trimul_gin, Wormhole ESMFold2): it computes
 #                   sigmoid(layer_norm_in(z) @ Wg_out) itself, so g_out is never written to DRAM. It takes only
 #                   the calls the F1 tail would serve with the residual folded in, and there it is bit-exact
+#   trimul_t2gz     with trimul_t1 and T2: T1 writes no g_out and T2 computes sigmoid(layer_norm_in(z) @ Wg_out) from
+#                   the z rows it reads for the residual (trimul_tail.fused_tail_ln `gz`), so g_out never touches
+#                   DRAM (-67 MB written and read a call at 512 aa, c_z 128). Not bit-exact: the input norm is
+#                   computed a second time, in the tail
 #   trimul_t2w      with trimul_t2, T2 also takes c_z = hidden above 256: OpenDDE's 384 at its own (2, 12, 1, 2, 1) block
 #                   (trimul_tail.T2_BLOCK), 320, 448 and 512 at the block trimul_tail.t2_fit_block finds
 #   narrow_bw16     the narrow-output pair projections (`_narrow_proj_linear`) at in0_block_w 16, not `_NARROW_PROJ_BW`
@@ -1107,7 +1111,7 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
           "trimul_gin", "trunk_hifi3", "dit_sdpa32", "silu_f32", "ln_f32", "triatt_tail", "transition_bw",
           "transition_shard", "dit_mm16", "atom_k1", "dit_b8", "dit_qkv16", "atom_mm16", "adaln_mod", "atom_kvcat", "atom_frame", "atom_adaln32", "atom_ws", "atom_gres",
           "swiglu_fc12g", "msa_sample", "dit_sdpa_pm", "dit_s16", "dit_chunk", "dit_bpad", "conf_bins", "trimul_t1", "trimul_t2",
-          "trimul_t2g", "triatt_tail_bias", "dit_cond_hifi2", "transition_ws", "ws_ln", "trimul_t1_dram",
+          "trimul_t2g", "trimul_t2gz", "triatt_tail_bias", "dit_cond_hifi2", "transition_ws", "ws_ln", "trimul_t1_dram",
           "trimul_t2m", "trimul_t2cm", "dit_fuse", "pair_mm", "ref_memo", "edm_device", "ws_l1acc", "ws_resid", "pib_where", "relp_host",
           "trimul_t2w", "narrow_bw16", "ws_l1dest", "opm_jd", "trimul_gin_hifi2", "trimul_gin_b8",
           "ef2_bit_draw", "ef2_pair_init", "ef2_lm_combine", "ef2_relpos_lookup",
@@ -1207,7 +1211,8 @@ UNGRADED_LEVERS = frozenset({"triatt_tail_pg", "trimul_t1b8_near", "pwa_mm_hifi3
 # It stays out of the shared set until the other models have their own grade and top-rung leg.
 # trimul_t1_fgmask and trimul_t2_psig are graded for RFD4 on Wormhole only (rfd4.trunk.WH_NORMAL_LEVERS names them).
 # trimul_t2_psig moves the tail output, so both stay out of the shared set on the same rule.
-FAST_LEVERS = (frozenset(LEVERS) - {"lofi", "triatt_b8", "triatt_bias_b8", "trimul_t1_dram", "trimul_t2g", "pwa_heads",
+FAST_LEVERS = (frozenset(LEVERS) - {"lofi", "triatt_b8", "triatt_bias_b8", "trimul_t1_dram", "trimul_t2g", "trimul_t2gz",
+                                     "pwa_heads",
                                     "trimul_t1_fgmask", "trimul_t2_psig"}
                - UNGRADED_LEVERS)
 # trimul_ibw + trimul_tail: Wormhole 11-set grade PASS, 44 paired folds, same-seed top pose median
@@ -11201,6 +11206,7 @@ _TRIMUL_FUSED_GOUT = os.environ.get(
 
 # (fused gates served, calls that left the tail's own `g_out` projection alone)
 TRIMUL_GOUT_STATS = [0, 0]
+TRIMUL_GZ_STATS = [0, 0]   # trimul_t2gz tails: T2 computed the gate from z, declined (gate recomputed unfused)
 TRIMUL_GOUT_REJECTS: dict = {}
 
 
@@ -11696,12 +11702,17 @@ class TriangleMultiplication(Module):
         if lever("trimul_gin_hifi2"):
             ckc = (ttnn.MathFidelity.HiFi2,) + ckc[1:]
         run = TT1.fused_in_ln_pairs if gx else TT1.fused_in_ln
+        # trimul_t2gz: the tail computes the gate from z itself, so T1 skips g_out. A T2 decline at run time
+        # recomputes it unfused (`_tail`), so this only has to be right about where T2 usually serves.
+        nog = (not gx and not big and lever("trimul_t2gz") and self.g_out_bias is None and self.p_out_bias is None
+               and not ops.taping() and int(self.g_out_weight.shape[-1]) == shp[-1] == self._hidden)
         outs = run(
             x, self.in_norm_weight, self.in_norm_bias, *wts[:2], wts[2] or self.g_out_weight,
             ckc, tuple(COMPUTE_GRID_MAIN),
             mask=mask if fold else None, b8=lever("trimul_t1b8") and (mask is None or fold), g8=lever("trimul_t1g8"),
             fg=lever("trimul_t1_fgate"), sp=lever("trimul_t1split"), stats=stats,
-            mask01=self.mask01 and lever("trimul_t1_fgmask"), b8_near=lever("trimul_t1b8_near"))
+            mask01=self.mask01 and lever("trimul_t1_fgmask"), b8_near=lever("trimul_t1b8_near"),
+            **({"nog": True} if nog else {}))
         if outs is None:
             return None
         if gx:   # (None, None, g_out, fold, groups, the generator yielding each group's (a, b))
@@ -13241,6 +13252,26 @@ class TriangleMultiplication(Module):
                 ttnn.deallocate(g_out_fused)
                 self.took_residual = True
                 return fused
+        if t1 is not None and g_out_fused is None and x_norm_in is None and not t1_big:
+            # trimul_t2gz: T1 wrote no g_out. T2 computes the gate from the z rows it reads for the residual.
+            t2m_flush()
+            fused = None
+            if add_to_input and not x_normed and not ops.taping():
+                fused = _trimul_tail.fused_tail_ln(
+                    x, self.out_norm_weight, self.out_norm_bias, self.out_p_weight, None, x_in,
+                    _mm_generic.ckc_args(self.compute_kernel_config), tuple(COMPUTE_GRID_MAIN),
+                    wg=self.g_out_weight, gz=(self.in_norm_weight, self.in_norm_bias))
+            if fused is not None:
+                ttnn.deallocate(x)
+                TRIMUL_GZ_STATS[0] += 1
+                return fused
+            # declined: the gate the unfused tail below multiplies by, from the input norm T1 kept in L1
+            TRIMUL_GZ_STATS[1] += 1
+            x_norm_in = ttnn.layer_norm(x_in, weight=self.in_norm_weight, bias=self.in_norm_bias, epsilon=1e-5,
+                                        compute_kernel_config=ln_compute_kernel_config(self.compute_kernel_config))
+            g_out_fused = _trimul_out_proj(x_norm_in, self.g_out_weight, self.compute_kernel_config, None)
+            ttnn.deallocate(x_norm_in)
+            x_norm_in = None
         t2_gate = (g_out_fused is None and x_norm_in is not None and self.g_out_bias is None
                    and (_trimul_tail.T2 or lever("trimul_t2g")))
         if (self._t2_serves(g_out_fused, x_norm_in, H, add_to_input) and not x_normed

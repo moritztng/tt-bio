@@ -43,6 +43,9 @@ constexpr uint32_t RNE = get_compile_time_arg_val(5);
 // GATE 1: g is not read but computed here, sigmoid(xb @ Wg) with xb the trimul's input norm (c_6) and Wg
 // resident in c_1 after Wp, as trimul_tail_res's pass 1. The callers whose in-projection does not
 // leave a g_out (gin_moved, c_z 256) take this form.
+// GATE 2 (trimul_tail GATEZ, lever trimul_t2gz): xb is not read either. It is layer_norm_in(z) of the z rows the
+// reader already brings for the residual (c_7): each row tile is copied to c_27 and normed with the input norm's
+// gamma / beta (c_28 / c_29, resident) into c_6. T1 then writes no g_out (NG 0), so g_out never touches DRAM.
 constexpr uint32_t GATE = get_compile_time_arg_val(6);
 // MOVED 1 (T2m, reader_moved.cpp): x arrives per row as CP tiles already in the output layout (c_18)
 // and Kt - CP gathered tiles M = x^T (c_15); this kernel assembles the row in cb_x, transposing M.
@@ -96,6 +99,11 @@ constexpr uint32_t cb_prev = tt::CBIndex::c_18;  // MOVED: the CP earlier channe
 constexpr uint32_t cb_bias = tt::CBIndex::c_19;  // EXTRA 1 / 2: row-replicated bias tiles, resident
 constexpr uint32_t cb_mask = tt::CBIndex::c_20;  // EXTRA 4: the block's Nt mask tiles
 constexpr uint32_t NBIAS = (EXTRA & 1) + ((EXTRA >> 1) & 1);
+constexpr uint32_t NW = 1 + (GATE != 0);         // resident weights in c_1: Wp, then Wg
+constexpr uint32_t cb_zc = tt::CBIndex::c_27;    // GATE 2: one z row tile, Kt tiles
+constexpr uint32_t cb_gin = tt::CBIndex::c_28;   // GATE 2: the input norm's gamma, Kt tiles, resident
+constexpr uint32_t cb_bin = tt::CBIndex::c_29;   // GATE 2: its beta
+static_assert(GATE != 2 || (Kt == Nt && !MOVED && !FOLD && !EXTRA), "GATE 2 norms z's rows: c_z = hidden, plain layout");
 // T2_PSIG (trimul_tail.T2_PSIG, the plain form): the gate sigmoid leaves the math thread. After each GEMM section the
 // same g tiles are copied to DST and the packer thread runs the polynomial on the dest half it holds and packs the
 // result float32 to c_26, while the FPU computes the next GEMM section (trimul_in_t1's T1_PSIG pattern). The epilogue
@@ -184,6 +192,33 @@ struct LnCbs {
     static constexpr uint32_t Kt = ::Kt, x = cb_x, gamma = cb_gamma, beta = cb_beta, scaler = cb_scaler,
         eps = cb_eps, mean = cb_mean, var = cb_var, rstd = cb_rstd, xc = cb_xc, tmp = cb_tmp;
 };
+struct LnZCbs {   // GATE 2: the trimul's input norm of a z row tile, the same statistics CBs as LnCbs
+    static constexpr uint32_t Kt = ::Kt, x = cb_zc, gamma = cb_gin, beta = cb_bin, scaler = cb_scaler,
+        eps = cb_eps, mean = cb_mean, var = cb_var, rstd = cb_rstd, xc = cb_xc, tmp = cb_tmp;
+};
+
+// GATE 2: xb = layer_norm_in(z) for the block's Mb row tiles of z (front of c_7, not popped: the epilogue adds them).
+ALWI void gate_z_rows() {
+    cb_wait_front(cb_z, Mb * Kt);
+    for (uint32_t mi = 0; mi < Mb; ++mi) {
+        reconfig_data_format_srca(cb_z);
+        pack_reconfig_data_format(cb_zc);
+        copy_tile_to_dst_init_short(cb_z);
+        cb_reserve_back(cb_zc, Kt);
+        for (uint32_t t = 0; t < Kt; ++t) {
+            tile_regs_acquire();
+            copy_tile(cb_z, mi * Kt + t, 0);
+            tile_regs_commit();
+            tile_regs_wait();
+            pack_tile(0, cb_zc);
+            tile_regs_release();
+        }
+        cb_push_back(cb_zc, Kt);
+        cb_reserve_back(cb_xb, Kt);
+        ln_prologue::layer_norm_row<LnZCbs>(cb_xb, [](uint32_t) { pack_tile(0, cb_xb); });
+        cb_push_back(cb_xb, Kt);
+    }
+}
 
 // One 32-row tile of x (Kt tiles at the front of cb_x, popped) -> Kt bf16 tiles appended to cb_ln.
 ALWI void layer_norm_row() {
@@ -285,7 +320,11 @@ void kernel_main() {
     constexpr uint32_t blk = Mb * Nt;
 
     mm_init(cb_ln, cb_w, cb_p);
-    cb_wait_front(cb_w, (1 + GATE) * Kt * Nt);
+    cb_wait_front(cb_w, NW * Kt * Nt);
+    if constexpr (GATE == 2) {
+        cb_wait_front(cb_gin, Kt);
+        cb_wait_front(cb_bin, Kt);
+    }
     cb_wait_front(cb_gamma, Kt);
     cb_wait_front(cb_beta, Kt);
     cb_wait_front(cb_scaler, 1);
@@ -364,6 +403,7 @@ void kernel_main() {
         // 2b (GATE). g = sigmoid(xb @ Wg), the sigmoid in DST before the pack. Its init follows the
         // GEMM init: the prologue's rsqrt init reprograms the SFPU every block.
         if constexpr (GATE) {
+            if constexpr (GATE == 2) gate_z_rows();
             mm_block_init_short(cb_xb, cb_w, false, SBW, 1, Kt);
             reconfig_data_format(cb_w, cb_xb);
             pack_reconfig_data_format(cb_g);
