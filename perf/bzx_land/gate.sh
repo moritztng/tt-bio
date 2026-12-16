@@ -7,7 +7,7 @@ export BENCHLOCK_WAIT_S=${BENCHLOCK_WAIT_S:-21600}
 WT=/home/ttuser/.coworker/wt/bzx-land-s14
 OUT=$WT/perf/bzx_land/out
 CARD=${CARD:-0}
-PY=/home/ttuser/tt-bio-dev/env/bin/python
+PY=${PY:-/home/ttuser/scratch/shipflow/venv-0999dae7193c/bin/python}   # the gate refuses tt-bio-dev/env: no assertpy, pyarrow/rdkit outside the declared pins
 mkdir -p "$OUT"
 cd "$WT" || exit 1
 if [ -n "${WAIT_PID:-}" ]; then
