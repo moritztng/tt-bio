@@ -259,7 +259,7 @@ BH_LEVERS_FAST = LEVERS_FAST | {"dit_shoist", "ie_dev", "dit_qkvf", "dit_qkvf_h4
 # tokens. Normal grade as one stack on the 11 complexes x 4 seeds: TM +0.0039 [-0.0007, +0.0105], DockQ -0.0001
 # [-0.0045, +0.0043], CA-lDDT +0.0011, ipTM -0.0032 (interval covers 0), same-seed top pose 0.669 A against a 1.424 A
 # seed floor, docking 24/44 both arms, 0 non-finite, card-independent. Traced cfcb_512 on a Galaxy chip at AICLK
-# 1343-1350: -0.141 s a fold, 4 ABBA pairs (bzg-dit-fuse, 2026-12-16).
+# 1337-1350: -0.113 s a fold, 19 ABBA pairs over three legs, 95 % CI [-0.180, -0.080] (bzg-dit-fuse, 2026-12-16).
 BH_LEVERS_NORMAL = LEVERS_NORMAL | {"triatt_tail", "adaln_mod", "transition_ws", "ws_resid", "atom_l1", "dit_qkvf",
                                    "dit_qkvf_h4", "trimul_t2", "atom_kvw", "trimul_x8", "pair_x8t", "triatt_k1",
                                    "triatt_ln", "trimul_t1", "ws_l1dest", "dit_shoist", "adaln_at",
@@ -6088,6 +6088,19 @@ class Boltz2(nn.Module):
         # The device modules are built here (TorchWrapper._load_from_state_dict).
         return super().load_state_dict(*a, **kw)
 
+    def program_signature(self, feats, num_sampling_steps=None, diffusion_samples=1,
+                          max_parallel_samples=None, run_confidence_sequentially=False) -> tuple:
+        """What the device programs of one `forward` depend on: equal signatures, equal programs.
+
+        Every feature tensor's shape (tokens, atoms, MSA rows, templates, batch), the arguments
+        that set the sample axis (diffusion samples, their chunking, sequential confidence) and
+        the step count, and the model itself: the structure and affinity models share the
+        device's one program cache but fold under different lever sets and precisions.
+        """
+        return (tenstorrent.input_shapes(feats), self._levers, bool(self.affinity_prediction),
+                num_sampling_steps, int(diffusion_samples), max_parallel_samples,
+                bool(run_confidence_sequentially))
+
     @_under_levers
     def forward(
         self,
@@ -6186,11 +6199,16 @@ class Boltz2(nn.Module):
         if self.use_tenstorrent:
             try:
                 # 8859d7e1 clears here to avoid stale program-cache state across
-                # variable-shape sweeps (`tenstorrent.program_cache_for`).
-                # TT_BIO_BOLTZ2_KEEP_PROGRAM_CACHE=1 suppresses the clear so the screen in
-                # perf/boltz2-affinity-fixedcost can price what it costs; unset in production.
+                # variable-shape sweeps (`tenstorrent.program_cache_for`). It clears only when the
+                # program signature changes (`program_signature`), as Protenix and OpenDDE do:
+                # rebuilding every program for a same-shape fold cost 0.36 s a fold on a .33 Galaxy
+                # chip (cfcb_512, AICLK 1337-1350, byte-identical CIF; state/bzg/HOSTFLOOR.md), and
+                # a trunk trace needs its programs alive. TT_BIO_BOLTZ2_KEEP_PROGRAM_CACHE=1 never
+                # clears (screens only).
                 if not env_flag("TT_BIO_BOLTZ2_KEEP_PROGRAM_CACHE", False):
-                    tenstorrent.program_cache_for(None)
+                    tenstorrent.program_cache_for(self.program_signature(
+                        feats, num_sampling_steps, diffusion_samples, max_parallel_samples,
+                        run_confidence_sequentially))
             except Exception:
                 pass
 
