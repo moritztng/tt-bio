@@ -187,12 +187,28 @@ void fc1_gate(uint32_t j) {
     tile_regs_commit();
     cb_reserve_back(cb_gate, SW);
     // tile_regs_wait() that also points the SFPU at the packer's dest half, then the silu before the pack
+#ifdef WS_PSILU_NOSTALL
+    PACK(TTI_SEMWAIT(
+        p_stall::STALL_TDMA | p_stall::STALL_CFG | p_stall::STALL_SFPU,
+        semaphore::t6_sem(semaphore::MATH_PACK), p_stall::STALL_ON_ZERO));
+#else
     PACK(TTI_SEMWAIT(
         p_stall::STALL_TDMA | p_stall::STALL_CFG, semaphore::t6_sem(semaphore::MATH_PACK), p_stall::STALL_ON_ZERO));
+#endif
     PACK(TT_SETC16(DEST_TARGET_REG_CFG_MATH_Offset_ADDR32, ckernel::packer::get_packer_dest_offset()));
 #ifndef WS_NO_SILU
     for (uint32_t i = 0; i < SW; ++i) {
+#ifdef WS_SILU_LUT2
+#ifdef WS_PSILU_NOSTALL
+        silu_lut2_tile_pack_nostall(i);
+#else
+        silu_lut2_tile_pack(i);
+#endif
+#elif defined(WS_PSILU_NOSTALL)
+        silu_poly_v_tile_pack_nostall<V>(i);
+#else
         silu_poly_v_tile_pack<V>(i);
+#endif
     }
 #endif
     PACK(TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU));
@@ -319,6 +335,13 @@ void kernel_main() {
 #endif
 #ifdef WS_PACK_SILU
     PACK((llk_math_eltwise_unary_sfpu_silu_init<true>()));   // the packer thread's SFPU address modes, as fc12g
+#if defined(WS_PSILU_NOSTALL) && !defined(WS_LN)
+#ifdef WS_SILU_LUT2
+    silu_lut2_init_pack();
+#else
+    silu_poly_v_init_pack<SILU_POLY>();
+#endif
+#endif
 #endif
     cb_wait_front(cb_w12, KT * W12);
     cb_wait_front(cb_w3, NH * CT);
@@ -344,7 +367,11 @@ void kernel_main() {
 #else
         constexpr bool keep_x = false;
 #endif
+#ifdef LN_PACK_BLK
+        auto pack_x = [](uint32_t j, uint32_t i) { pack_tile<true>(j, cb_x, i); };
+#else
         auto pack_x = [](uint32_t i) { pack_tile<true>(0, cb_x, i); };
+#endif
 #if defined(WS_NO_LN)   // attribution only: the raw row is consumed, c_0 is pushed unwritten
         cb_wait_front(LnCbs::x, LnCbs::Kt);
         if constexpr (!keep_x) cb_pop_front(LnCbs::x, LnCbs::Kt);
@@ -355,6 +382,14 @@ void kernel_main() {
         ln_prologue::layer_norm_row<LnCbs, decltype(pack_x), keep_x>(cb_x, pack_x);
 #endif
         cb_push_back(cb_x, KT);
+#if defined(WS_PACK_SILU) && defined(WS_PSILU_NOSTALL)
+        // WS_LN's rsqrt_tile_init on MATH shares the SFPU constant/LReg file; reload once per row after LN packs cb_x.
+#ifdef WS_SILU_LUT2
+        silu_lut2_init_pack();
+#else
+        silu_poly_v_init_pack<SILU_POLY>();
+#endif
+#endif
 #endif
         cb_wait_front(cb_x, KT);
 #ifdef WS_RELU_BW
@@ -364,7 +399,7 @@ void kernel_main() {
 #ifdef WS_RNE
 #error "WS_RNE runs on the math thread's SFPU, which the packer-thread silu holds"
 #endif
-        static_assert(SILU_POLY == 1 || SILU_POLY == 2);
+        static_assert(SILU_POLY == 1 || SILU_POLY == 2 || SILU_POLY == 3);
         fc1_gate<KT, NH, SW, SILU_POLY>(0);
         for (uint32_t j = 0; j < NH; j += SW) {
             if (j + SW < NH) {
@@ -471,6 +506,9 @@ void kernel_main() {
 #elif !defined(WS_NO_SILU)
             silu_tile_init();  // the dest-reuse multiply's init does not keep the SFPU's
             for (uint32_t i = 0; i < SW; ++i) {
+#ifdef WS_SILU_LUT2
+                silu_lut2_tile(i);
+#else
                 if constexpr (SILU_POLY == 2) {
                     silu_poly6_tile(i);
                 } else if constexpr (SILU_POLY == 1) {
@@ -478,6 +516,7 @@ void kernel_main() {
                 } else {
                     silu_tile(i);
                 }
+#endif
             }
 #endif
             tile_regs_commit();

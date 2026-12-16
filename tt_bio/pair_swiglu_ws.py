@@ -373,7 +373,11 @@ def pair_swiglu(x, w12, w3, fidelity=ttnn.MathFidelity.HiFi4, defines=(), silu_p
         assert resid is not None
         defines = tuple(defines) + (("WS_RESID2", "1"),)
     silu_poly = SILU_POLY if silu_poly is None else silu_poly
-    if pack_silu and silu_poly in (1, 2):
+    if silu_poly == 3:
+        from .tenstorrent import is_wormhole
+        assert not is_wormhole(), "silu_poly=3 (SFPLUTFP32) is Blackhole-only"
+        defines = tuple(defines) + (("WS_SILU_LUT2", "1"),)
+    if pack_silu and silu_poly in (1, 2, 3):
         defines = tuple(defines) + (("WS_PACK_SILU", "1"),)
     if WFL:
         defines = tuple(defines) + (("WS_WFL", "1"),)
