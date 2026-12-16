@@ -11,7 +11,7 @@ chip=${2:-}
 arm=${3:-b+xy}
 shard=${4:-0}
 [[ $shard =~ ^[012]$ ]] || exit 2
-[[ $arm =~ ^(dram|b|xy|b\+x|b\+y|b\+xy|fg(_split8?)?_b(\+xy)?|[a-z0-9_]+_[ab]\+xy|triatt|transition|trimul_split|bmm_l1|t2_probe|t1_grid|t19_bmm|t19_t1|t19_t2)$ ]] || exit 2
+[[ $arm =~ ^(dram|b|xy|b\+x|b\+y|b\+xy|fg(_split8?)?_b(\+xy)?|[a-z0-9_]+_[ab]\+xy|triatt|transition|trimul_split|bmm_l1|t2_probe|t1_grid|t19_bmm|t19_t1|t19_t2|sdpa_opt|ws_opt)$ ]] || exit 2
 # A full-box grant temporarily supersedes the individual HOLDER entries.
 bzg=$d/state/bzg
 release=$bzg/note-bzg-orchestrator-to-bzg-astra-trunk-resume.md

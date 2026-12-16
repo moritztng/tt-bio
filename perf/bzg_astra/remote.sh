@@ -66,7 +66,7 @@ elif [[ $mode == warm || $mode == fold ]]; then
     opts=(--arm "$arm" --tree "$PWD" --model boltz2 --target cfcb --size 512 --trace --steps 200 --samples 1 --recycles 3
           --label "$mode-$chip" --repeat "$repeat" --out "$out")
 elif [[ $mode == probe ]]; then
-    [[ $arm =~ ^(triatt|transition|trimul_split|bmm_l1|t2_probe|t1_grid|t19_bmm|t19_t1|t19_t2)$ ]] || exit 2
+    [[ $arm =~ ^(triatt|transition|trimul_split|bmm_l1|t2_probe|t1_grid|t19_bmm|t19_t1|t19_t2|sdpa_opt|ws_opt)$ ]] || exit 2
     driver=perf/bzg_astra/trunk_probe.py
     opts=(--kind "$arm")
 else
