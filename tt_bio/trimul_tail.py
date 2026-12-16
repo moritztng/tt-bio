@@ -2348,13 +2348,19 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
             groups = len(lay)
     for g in range(groups):
         ln1 = 0 if xn is None else 1 if g == 0 else 2
-        entry = _CACHE.get(key + (g, ln1, lay[g]))
+        # Accessor locations are compile-time, buffer addresses are refreshed below.
+        # Never retain a live statistics tensor in the descriptor cache.
+        row_stats = stats if ln1 != 2 else None
+        launch_key = key + (g, ln1, lay[g], ln_w.memory_config().buffer_type, ln_b.memory_config().buffer_type,
+                            str(row_stats.memory_config()) if row_stats is not None else None,
+                            device.id() if mcast else None)
+        entry = _CACHE.get(launch_key)
         if pair and g:
             outs[:2] = a_b()
         if entry is None:
-            entry = _CACHE[key + (g, ln1, lay[g], stats if ln1 != 2 else None)] = _build_t1(x, ln_w, ln_b, wpT, wgT, wgo, outs, grid, ckc, mask,
-                                                               eps, il, nb, b8, g, ln1, xn, split, mcast, fg, pair,
-                                                               lay[g], stats if ln1 != 2 else None)
+            entry = _CACHE[launch_key] = _build_t1(
+                x, ln_w, ln_b, wpT, wgT, wgo, outs, grid, ckc, mask, eps, il, nb, b8, g, ln1, xn,
+                split, mcast, fg, pair, lay[g], row_stats)
         reader, writer, _ = entry["kernels"]
         src = xn if ln1 == 2 else x
         reader.common_runtime_args = [src.buffer_address(), wpT.buffer_address(), wgT.buffer_address(),
