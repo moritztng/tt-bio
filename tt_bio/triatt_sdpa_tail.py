@@ -341,7 +341,7 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
         p["qk_sb_h"],
         0, 1, 2,                             # sender / receiver / valid semaphore ids
         0,                                   # mcast_enabled (KV_CHAIN uses unicast)
-    ] + _acc(q) + _acc(k) + _acc(v) + _acc(mask) + SG.NULL_ACCESSOR * 3
+    ] + _acc(q) + _acc(k) + _acc(v) + _acc(mask) + ([] if use_zt_split else SG.NULL_ACCESSOR * 3)
     if use_zt_split:
         reader_ct += [Bt, R, 6, 7, zt_split_m] + _acc(z_out)
     writer_ct = [

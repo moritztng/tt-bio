@@ -344,7 +344,7 @@ void kernel_main() {
     const uint32_t num_rows = local_batch_end - local_batch_start;
     for (uint32_t i = 0; i < num_rows; ++i) {
         const uint32_t nb = local_batch_start + i;
-        const uint32_t q_read_tile_id = q_tile_shape.id_of(nb, nq, q_row_start_tile, 0);
+        uint32_t q_read_tile_id = q_tile_shape.id_of(nb, nq, q_row_start_tile, 0);
         const uint32_t k_start_tile_id = k_tile_shape.id_of(nb, k_head, 0, 0);
         const uint32_t v_start_tile_id = v_tile_shape.id_of(nb, v_head, 0, 0);
 
