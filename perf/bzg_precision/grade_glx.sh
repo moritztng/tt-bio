@@ -74,7 +74,7 @@ for i in "${!ARMS[@]}"; do
         log "retry $name c$chip after attempt $try"
         [ -s $out/bench.jsonl ] && mv $out/bench.jsonl $out/bench.jsonl.try$try
         grep -q "active ethernet core" $out/bench.log.$try 2>/dev/null &&
-          flock /tmp/bzg-precision-graded-reset.lock \
+          flock /tmp/bzg-reset.lock \
             env PATH=/home/ttuser/bzg/env/bin:$PATH timeout 300 tt-smi -r $chip >> $out/reset.log 2>&1
         sleep $((60 * try))
       done; log "end $name c$chip done=$([ -s $out/done ] && echo 1 || echo 0)" ) &
