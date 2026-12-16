@@ -23,6 +23,7 @@ def main() -> int:
     ap.add_argument("--batch", type=int, default=8)
     ap.add_argument("--pairs", type=int, default=4)
     ap.add_argument("--set", action="append", required=True, help="module.NAME=int value for arm B (repeatable)")
+    ap.add_argument("--quiet-wait", type=int, default=900)
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
     import torch
@@ -91,6 +92,10 @@ def main() -> int:
     out["coords_equal"] = all(torch.equal(x, y) for x, y in zip(ref[0], ref[1]))
     out["coords_maxdiff"] = max(float((x - y).abs().max()) for x, y in zip(ref[0], ref[1]))
     flush()
+    t_wait = time.time()                  # timing wants a quiet host: wait up to --quiet-wait s for loadavg < 10
+    while os.getloadavg()[0] >= 10 and time.time() - t_wait < a.quiet_wait:
+        time.sleep(15)
+    out["quiet_wait_s"], out["loadavg_start"] = round(time.time() - t_wait), os.getloadavg()[0]
     order = [b for _ in range(a.pairs) for b in ((0, 1) if _ % 2 == 0 else (1, 0))]
     la = [os.getloadavg()[0]]
     with during(period=0.5) as clk:
