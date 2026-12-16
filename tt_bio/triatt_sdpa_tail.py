@@ -43,6 +43,12 @@ TAIL_ABL = 0
 ZT_R_OVERRIDE = 0
 K_BUF_OVERRIDE = 0
 Q_CHUNK_OVERRIDE = 0
+# Bit-exact A/B switches for sdpa_tail (all off by default; verified before enabling)
+ALIGN1_PLAIN = False
+QK_SEED_SRCB = 0
+SUBEXP_SPLIT = 0
+SUBEXP_XSGATE = True
+QK_TILEWISE_MAX = False
 # Largest S the lever serves. On Blackhole at 1024 the unfused SDPA with `triatt_pack_grid` + `triatt_stream` saves more
 # of the fold than this kernel does (state/opendde-v2/WC/ZPASS.md), so BH stops at 512. On Wormhole at S=768
 # L1 headroom shrinks k_buf/R and regresses +11-15 s/fold (pvd-wh-opendde ab-n768-st3/ab-f768-st3), so WH stops at 512 too.
@@ -271,7 +277,7 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
     ]
 
     # Build core assignment map: logical (x, y) -> work tuple.
-    b_ranges = _split_mult(B, batch_pf, R if out_t else 8)
+    b_ranges = _split_mult(B, batch_pf, R if out_t else (1 if ALIGN1_PLAIN else 8))
     core_work: dict[tuple[int, int], tuple] = {}
     core_of: dict[tuple[int, int, int], tuple[int, int]] = {}
     group_phys: list[list[tuple[int, int]]] = []
@@ -361,6 +367,14 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
             compute_defs["GATE_PACK_THREAD"] = "1"
     if TAIL_ABL:
         compute_defs["TAIL_ABL"] = str(TAIL_ABL)
+    if QK_SEED_SRCB:
+        compute_defs["QK_SEED_SRCB"] = str(int(QK_SEED_SRCB))
+    if SUBEXP_SPLIT:
+        compute_defs["SUBEXP_SPLIT"] = str(int(SUBEXP_SPLIT))
+        if SUBEXP_XSGATE:
+            compute_defs["ABLATE_XSGATE"] = "1"
+    if QK_TILEWISE_MAX:
+        compute_defs["QK_TILEWISE_MAX"] = "1"
 
     writer_defs = {}
     if not p["fp32_dest_acc"]:
@@ -462,7 +476,8 @@ def sdpa_tail(q, k, v, mask, g, wo, z_in, z_out, scale: float,
     key = (B, H, S_raw, S, q.dtype, k.dtype, v.dtype, g.dtype, mask.dtype, wo.dtype, buf_key,
            int(g.padded_shape[2]), int(mask.padded_shape[2]), int(mask.padded_shape[3]),
            bool(out_t), grid, tuple(str(x) for x in ckc), TAIL_ABL, ZT_R_OVERRIDE, K_BUF_OVERRIDE,
-           Q_CHUNK_OVERRIDE, bool(GATE_PACK_THREAD_EN), struct.pack("f", float(scale)))
+           Q_CHUNK_OVERRIDE, bool(GATE_PACK_THREAD_EN), bool(ALIGN1_PLAIN), int(QK_SEED_SRCB),
+           int(SUBEXP_SPLIT), bool(SUBEXP_XSGATE), bool(QK_TILEWISE_MAX), struct.pack("f", float(scale)))
     if key not in _CACHE:
         _CACHE[key] = _build(q.device(), q, k, v, mask, g, wo, z_in, z_out, scale, rows, out_t, ckc, grid)
     e = _CACHE[key]

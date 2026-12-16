@@ -785,13 +785,11 @@ def run_t19_bmm(dev, torch, ttnn, T, boltz2, args):
                     if rep:
                         samples[name].append((ms, clock, os.getloadavg()[0]))
             main_rows = samples["main_dram"]
-            base_rows = samples["gm_bres"]
             for name, rows in samples.items():
                 med = statistics.median(r[0] for r in rows)
                 dm = statistics.median(r[0] - b[0] for r, b in zip(rows, main_rows))
-                db = statistics.median(r[0] - b[0] for r, b in zip(rows, base_rows))
                 emit("summary", ending=ending, arm=name, ms=round(med, 4),
-                     d_main=round(dm, 4), d_gm=round(db, 4), proj_s_main=round(dm * 560 / 1000, 4),
+                     d_main=round(dm, 4), proj_s_main=round(dm * 560 / 1000, 4),
                      mhz=statistics.median(r[1] for r in rows), max_load=round(max(r[2] for r in rows), 2))
 
 
@@ -981,10 +979,235 @@ def run_t19_t2(dev, torch, ttnn, T, boltz2, args):
                  max_load=round(max(r[2] for r in rows), 2))
 
 
+def run_sdpa_opt(dev, torch, ttnn, T, boltz2, args):
+    """A/B bit-exact triatt_sdpa_tail optimizations (ALIGN1_PLAIN, QK_SEED_SRCB, SUBEXP_SPLIT, QK_TILEWISE_MAX, L1)."""
+    from tt_bio import triatt_ln, triatt_sdpa_tail, triatt_qkv
+    emit("grid", kind="sdpa_opt", grid=tuple(T.COMPUTE_GRID_MAIN), free=triatt_qkv._free_l1(dev))
+    gen = torch.Generator().manual_seed(731)
+    rand = lambda *s: torch.randn(*s, generator=gen)  # noqa: E731
+    N, C, H, DH = 512, 128, 4, 32
+
+    def mk_w():
+        w = {
+            "layer_norm.weight": (1 + rand(C) / 10).bfloat16().float(),
+            "layer_norm.bias": (rand(C) / 10).bfloat16().float(),
+            "linear.weight": (rand(H, C) / C**0.5).bfloat16().float(),
+            "linear_o.weight": (rand(C, C) / C**0.5).bfloat16().float(),
+            "linear_g.weight": (rand(C, C) / C**0.5).bfloat16().float(),
+        }
+        for k in ("linear_q.weight", "linear_k.weight", "linear_v.weight"):
+            w[k] = (rand(C, C) / C**0.5).bfloat16().float()
+        return w
+
+    z_t = rand(1, N, N, C).bfloat16().float()
+    base = ttnn.from_torch(z_t, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16,
+                           device=dev, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    # (name, align1, seed, xs, twmax, l1, kb)
+    arms = [
+        ("base", False, 0, 0, False, "", 0),
+        ("align1", True, 0, 0, False, "", 0),
+        ("seed1", False, 1, 0, False, "", 0),
+        ("seed2", False, 2, 0, False, "", 0),
+        ("seed3", False, 3, 0, False, "", 0),
+        ("xs2", False, 0, 2, False, "", 0),
+        ("xs3", False, 0, 3, False, "", 0),
+        ("xs4", False, 0, 4, False, "", 0),
+        ("twmax", False, 0, 0, True, "", 0),
+        ("a1_s3_xs2", True, 3, 2, False, "", 0),
+        ("a1_s3_xs2_kv", True, 3, 2, False, "kv", 0),
+        ("a1_s3_xs2_kvb", True, 3, 2, False, "kvb", 0),
+        ("a1_s3_xs2_qkvb_kb1", True, 3, 2, False, "qkvb", 1),
+    ]
+
+    def set_arm(align1, seed, xs, twmax, l1, kb):
+        triatt_ln.L1_OUTS = l1
+        triatt_sdpa_tail.ZT_R_OVERRIDE = 0
+        triatt_sdpa_tail.Q_CHUNK_OVERRIDE = 0
+        triatt_sdpa_tail.K_BUF_OVERRIDE = kb
+        triatt_sdpa_tail.ALIGN1_PLAIN = align1
+        triatt_sdpa_tail.QK_SEED_SRCB = seed
+        triatt_sdpa_tail.SUBEXP_SPLIT = xs
+        triatt_sdpa_tail.SUBEXP_XSGATE = True
+        triatt_sdpa_tail.QK_TILEWISE_MAX = twmax
+
+    with T.lever_scope(set(boltz2.BH_LEVERS_NORMAL)):
+        cfg = T.trunk_compute_kernel_config(ttnn.init_device_compute_kernel_config(
+            dev.arch(), math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, packer_l1_acc=True))
+        m_start = T.TriangleAttention(DH, H, False, mk_w(), cfg)
+        m_end = T.TriangleAttention(DH, H, True, mk_w(), cfg)
+
+        def call_pair(x):
+            zt = []
+            try:
+                x = m_start(x, None, add_to_input=True, zt=zt)
+                x = m_end(x, None, add_to_input=True, zt=zt)
+            finally:
+                for t in zt:
+                    if isinstance(t, ttnn.Tensor) and t.is_allocated():
+                        ttnn.deallocate(t)
+            return x
+
+        ctrl = None
+        live = []
+        for spec in arms:
+            name, align1, seed, xs, twmax, l1, kb = spec
+            set_arm(align1, seed, xs, twmax, l1, kb)
+            ln0, st0 = triatt_ln.STATS[0], triatt_sdpa_tail.STATS[0]
+            x = ttnn.clone(base)
+            try:
+                y = call_pair(x)
+                ttnn.synchronize_device(dev)
+            except RuntimeError as exc:
+                emit("no_fit", arm=name, err=str(exc)[:180])
+                if x.is_allocated():
+                    ttnn.deallocate(x)
+                continue
+            dln, dst = triatt_ln.STATS[0] - ln0, triatt_sdpa_tail.STATS[0] - st0
+            raw = ttnn.to_torch(y).reshape(z_t.shape).contiguous()
+            ttnn.deallocate(y)
+            if name == "base":
+                ctrl = raw
+            eq = bool(torch.equal(raw, ctrl))
+            max_abs = float((raw.float() - ctrl.float()).abs().max())
+            emit("check", arm=name, identical=eq, max_abs=round(max_abs, 6), dln=dln, dst=dst)
+            if dln == 2 and dst == 2:
+                live.append(spec)
+        samples = {s[0]: [] for s in live}
+        for rep in range(args.reps + 1):
+            for name, align1, seed, xs, twmax, l1, kb in (live if rep % 2 == 0 else live[::-1]):
+                set_arm(align1, seed, xs, twmax, l1, kb)
+                xs_in = [ttnn.clone(base) for _ in range(args.calls)]
+                ttnn.synchronize_device(dev)
+                t0 = time.perf_counter_ns()
+                clock = 0
+                for i, x in enumerate(xs_in):
+                    call_pair(x)
+                    if i == args.calls // 2:
+                        clock = clk()
+                ttnn.synchronize_device(dev)
+                ms = (time.perf_counter_ns() - t0) / (1e6 * args.calls)
+                for x in xs_in:
+                    ttnn.deallocate(x)
+                if rep:
+                    samples[name].append((ms, clock, os.getloadavg()[0]))
+        base_rows = samples["base"]
+        for name, rows in samples.items():
+            med = statistics.median(r[0] for r in rows)
+            dp = statistics.median(r[0] - b[0] for r, b in zip(rows, base_rows))
+            emit("summary", arm=name, ms_pair=round(med, 4), d_pair=round(dp, 4),
+                 proj_s_272=round(dp * 272 / 1000, 4), mhz=statistics.median(r[1] for r in rows),
+                 max_load=round(max(r[2] for r in rows), 2))
+
+
+def run_ws_opt(dev, torch, ttnn, T, boltz2, args):
+    """Profile Transition ws_ln_resid + pair_swiglu_ws stage ablations on Blackhole."""
+    from tt_bio import pair_swiglu_ws, triatt_qkv
+    emit("grid", kind="ws_opt", grid=tuple(T.COMPUTE_GRID_MAIN), free=triatt_qkv._free_l1(dev))
+    gen = torch.Generator().manual_seed(733)
+    rand = lambda *s: torch.randn(*s, generator=gen)  # noqa: E731
+    N, C, H = 512, 128, 512
+    w = {
+        "norm.weight": (1 + rand(C) / 10).bfloat16().float(),
+        "norm.bias": (rand(C) / 10).bfloat16().float(),
+        "fc1.weight": (rand(H, C) / C**0.5).bfloat16().float(),
+        "fc2.weight": (rand(H, C) / C**0.5).bfloat16().float(),
+        "fc3.weight": (rand(C, H) / H**0.5).bfloat16().float(),
+    }
+    z_t = rand(1, N, N, C).bfloat16().float()
+    base = ttnn.from_torch(z_t, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16,
+                           device=dev, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    with T.lever_scope(set(boltz2.BH_LEVERS_NORMAL)):
+        cfg = T.trunk_compute_kernel_config(ttnn.init_device_compute_kernel_config(
+            dev.arch(), math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, packer_l1_acc=True))
+        mod = T.Transition(w, cfg)
+
+        # (name, l1, ps, ln_resid, wfl)
+        arms = [
+            ("dram", False, False, False, False),
+            ("l1_psilu", True, True, False, True),
+            ("ws_ln_res", False, False, True, True),
+            ("ws_ln_res_ps", False, True, True, True),
+        ]
+        ctrl = None
+        live = []
+        for spec in arms:
+            name, l1, ps, lnr, wfl = spec
+            T.WS_LN_L1 = l1
+            T.WS_PSILU = ps
+            pair_swiglu_ws.WFL = wfl
+            levs = set(boltz2.BH_LEVERS_NORMAL) | ({"ws_ln_resid"} if lnr else set())
+            with T.lever_scope(levs):
+                x = ttnn.clone(base)
+                y = mod(x, add_to_input=True)
+                ttnn.synchronize_device(dev)
+                raw = ttnn.to_torch(y).reshape(z_t.shape).contiguous()
+                ttnn.deallocate(y)
+                if ctrl is None:
+                    ctrl = raw
+                eq = bool(torch.equal(raw, ctrl))
+                max_abs = float((raw.float() - ctrl.float()).abs().max())
+                emit("check", arm=name, eq=eq, max_abs=round(max_abs, 6))
+                live.append(spec)
+        samples = {s[0]: [] for s in live}
+        for rep in range(args.reps + 1):
+            for name, l1, ps, lnr, wfl in (live if rep % 2 == 0 else live[::-1]):
+                T.WS_LN_L1 = l1
+                T.WS_PSILU = ps
+                pair_swiglu_ws.WFL = wfl
+                levs = set(boltz2.BH_LEVERS_NORMAL) | ({"ws_ln_resid"} if lnr else set())
+                with T.lever_scope(levs):
+                    xs = [ttnn.clone(base) for _ in range(args.calls)]
+                    ttnn.synchronize_device(dev)
+                    t0 = time.perf_counter_ns()
+                    clock = 0
+                    for i, x in enumerate(xs):
+                        mod(x, add_to_input=True)
+                        if i == args.calls // 2:
+                            clock = clk()
+                    ttnn.synchronize_device(dev)
+                    ms = (time.perf_counter_ns() - t0) / (1e6 * args.calls)
+                    for x in xs:
+                        ttnn.deallocate(x)
+                    if rep:
+                        samples[name].append((ms, clock, os.getloadavg()[0]))
+        base_rows = samples["dram"]
+        for name, rows in samples.items():
+            med = statistics.median(r[0] for r in rows)
+            d = statistics.median(r[0] - b[0] for r, b in zip(rows, base_rows))
+            emit("summary", arm=name, ms=round(med, 4), delta=round(d, 4),
+                 proj_s_288=round(d * 288 / 1000, 4), mhz=statistics.median(r[1] for r in rows),
+                 max_load=round(max(r[2] for r in rows), 2))
+
+        # Ablate stages of pair_swiglu_ws on L1 x_norm with WS_PACK_SILU + WFL
+        pair_swiglu_ws.WFL = True
+        xn = ttnn.layer_norm(base, weight=mod.norm_weight, bias=mod.norm_bias, epsilon=1e-5,
+                             compute_kernel_config=cfg, memory_config=ttnn.L1_MEMORY_CONFIG)
+        for label, defs in (
+            ("ws_full", ()),
+            ("no_fc12", (("WS_NO_FC12", "1"),)),
+            ("no_gate", (("WS_NO_GATE", "1"),)),
+            ("no_fc3", (("WS_NO_FC3", "1"),)),
+            ("no_silu", (("WS_NO_SILU", "1"),)),
+            ("no_compute", (("WS_NO_FC12", "1"), ("WS_NO_GATE", "1"), ("WS_NO_FC3", "1"), ("WS_NO_SILU", "1"))),
+        ):
+            ts = []
+            for rep in range(5):
+                x = ttnn.clone(base)
+                ttnn.synchronize_device(dev)
+                t0 = time.perf_counter_ns()
+                pair_swiglu_ws.pair_swiglu(xn, *mod._ws[0], ttnn.MathFidelity.HiFi2,
+                                           defines=defs, resid=x, pack_silu=True)
+                ttnn.synchronize_device(dev)
+                ts.append((time.perf_counter_ns() - t0) / 1e6)
+                ttnn.deallocate(x)
+            emit("ws_abl", arm=label, ms=round(statistics.median(ts[1:]), 4), mhz=clk())
+        ttnn.deallocate(xn)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--kind", choices=("triatt", "transition", "trimul_split", "bmm_l1", "t2_probe", "t1_grid",
-                                           "t19_bmm", "t19_t1", "t19_t2"), required=True)
+                                           "t19_bmm", "t19_t1", "t19_t2", "sdpa_opt", "ws_opt"), required=True)
     parser.add_argument("--calls", type=int, default=6)
     parser.add_argument("--reps", type=int, default=6)
     args = parser.parse_args()
@@ -999,7 +1222,8 @@ def main():
     try:
         {"triatt": run_triatt, "transition": run_transition, "trimul_split": run_trimul_split,
          "bmm_l1": run_bmm_l1, "t2_probe": run_t2_probe, "t1_grid": run_t1_grid,
-         "t19_bmm": run_t19_bmm, "t19_t1": run_t19_t1, "t19_t2": run_t19_t2}[args.kind](
+         "t19_bmm": run_t19_bmm, "t19_t1": run_t19_t1, "t19_t2": run_t19_t2,
+         "sdpa_opt": run_sdpa_opt, "ws_opt": run_ws_opt}[args.kind](
             dev, torch, ttnn, T, boltz2, args)
     finally:
         ttnn.close_device(dev)
