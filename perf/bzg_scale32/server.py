@@ -216,7 +216,9 @@ def parent(a) -> int:
                        "aiclk_median_min": min((b["aiclk_median"] for b in bs if b["aiclk_median"]),
                                                default=None),
                        "warm1_s": w["warmup"][-1]["wall_s"] if w["warmup"] else None}
-    in_window = sum(b["folds"] for b in blocks if b["t1"] <= t_steady_end)
+    # folds inside [t_go, t_steady_end], a block still running at the end counted pro rata
+    in_window = sum(b["folds"] * max(0.0, min(b["t1"], t_steady_end) - max(b["t0"], out["t_go"]))
+                    / (b["t1"] - b["t0"]) for b in blocks)
     tot = sum(b["folds"] for b in blocks)
     vals = [v["s_per_fold"] for v in per_chip.values()]
     out["summary"] = {
