@@ -255,7 +255,11 @@ ALWI void layer_norm_row(uint32_t out, Pack pack) {
             copy_tile(C::tmp, i, 0);
             tile_regs_commit();
             tile_regs_wait();
+#ifdef LN_PACK_BLK
+            pack(0, i);
+#else
             pack(i);
+#endif
             tile_regs_release();
         }
         cb_pop_front(C::tmp, C::Kt);

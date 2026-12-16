@@ -46,7 +46,9 @@ void kernel_main() {
         const uint32_t r = rows[i];
 #else
     const uint32_t stagger =
-#ifdef WS_STAGGER
+#ifdef WS_STG_MOD
+        (count > 1) ? ((first / count) % count) : 0u;
+#elif defined(WS_STAGGER)
         (count > 1) ? ((first / count) & 1u) : 0u;
 #else
         0u;
