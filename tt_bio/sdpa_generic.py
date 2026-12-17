@@ -536,9 +536,8 @@ def qkv_fused_kernel_dir(frame=False) -> Path:
     and virtual head `n = h * AF_NB + i` is column tile `h * DHt`, rows starting at frame tile row `i`
     (k, v: a `W`-row window) or `AF_LEAD_T + i` (q and the output: one tile row). That is
     `kv_window`'s sliding windows read in place, with the head split and join of `qkv_fused`.
-    K and V rows are `AF_KV_W` tiles wide, K starts at column tile `AF_K_OFF_T` and V at `AF_V_OFF_T`, so they
-    may be one `[K | V]` projection (`atom_kvcat`) or, with q, one `[Q | K | V]` projection (Boltz-2's `atom_kvw`).
-    The output is `AF_OUT_ROWS_T` tile rows a batch from `AF_OUT_LEAD_T`: the frame's, or just the query rows."""
+    K and V rows are `AF_KV_W` tiles wide and V starts at column tile `AF_V_OFF_T`, so they may be
+    one `[K | V]` projection (`atom_kvcat`)."""
     common = (_kdir() / "dataflow/dataflow_common.hpp").read_text()
     for orig, alt in _QKV_ROW_SKIPS:
         assert common.count(orig) == 1, ("qkv_fused: the wheel's dataflow_common changed", orig)
@@ -554,9 +553,9 @@ def qkv_fused_kernel_dir(frame=False) -> Path:
         reader = reader.replace(orig, alt, 1)
     if frame:
         q_id = rows.format(r="AF_LEAD_T + nq % AF_NB + read_offset + q_row_start_tile") + " + (nq / AF_NB) * DHt;"
-        k_id = kv_rows.format(r="k_head % AF_NB + kv_row_start_tile") + " + AF_K_OFF_T + (k_head / AF_NB) * DHt;"
+        k_id = kv_rows.format(r="k_head % AF_NB + kv_row_start_tile") + " + (k_head / AF_NB) * DHt;"
         v_id = kv_rows.format(r="v_head % AF_NB + kv_row_start_tile") + " + AF_V_OFF_T + (v_head / AF_NB) * DHt;"
-        o_id = ("(nb * AF_OUT_ROWS_T + AF_OUT_LEAD_T + nq % AF_NB + write_offset + out_row_start_tile) * OUT_FUSED_W"
+        o_id = ("(nb * QKV_ROWS_T + AF_LEAD_T + nq % AF_NB + write_offset + out_row_start_tile) * OUT_FUSED_W"
                 " + (nq / AF_NB) * vDHt;")
     else:
         q_id = rows.format(r="read_offset + q_row_start_tile") + " + nq * DHt;"
@@ -890,21 +889,13 @@ def build(device, q, k, v, mask, out, q_chunk_size, k_chunk_size, grid, ckc, sca
         assert not (kv_window or qkv_fused or fuse_qkv or gate or merged_out or css or keypad or rows)
         nbw, W, lead, NH = atom_frame
         B_, one, F_, C_ = (int(d) for d in q.padded_shape)
-        # q, k and v are three frames, k and v the same [K | V] frame twice (`atom_kvcat`), or all three the same
-        # [Q | K | V] frame (`qkv3`).
-        qkv3 = q is k and k is v
-        C_ = C_ // 3 if qkv3 else C_
         DH_ = C_ // NH
         assert one == 1 and C_ == NH * DH_ and DH_ % TILE == 0 and F_ % TILE == 0 and W % TILE == 0, (q.shape, atom_frame)
-        kvcat = not qkv3 and k is v and int(k.padded_shape[-1]) == 2 * C_
-        kv_shape = [B_, 1, F_, (3 if qkv3 else 2 if kvcat else 1) * C_]
-        assert [int(d) for d in q.padded_shape] == [B_, 1, F_, (3 if qkv3 else 1) * C_], (q.shape, atom_frame)
+        # k and v are two frames, or the same [K | V] frame twice (`atom_kvcat`).
+        kvcat = k is v and int(k.padded_shape[-1]) == 2 * C_
+        kv_shape = [B_, 1, F_, 2 * C_ if kvcat else C_]
+        assert all([int(d) for d in t.padded_shape] == [B_, 1, F_, C_] for t in (q, out)), (q.shape, out.shape)
         assert all([int(d) for d in t.padded_shape] == kv_shape for t in (k, v)), (k.shape, v.shape)
-        # The output is a frame like q's, or only the query rows (`[B, 1, 32 * nb, C]`, no lead).
-        out_rows = int(out.padded_shape[2])
-        assert [int(d) for d in out.padded_shape] == [B_, 1, out_rows, C_] and out_rows in (F_, nbw * TILE), (
-            out.shape, q.shape)
-        af_out = (out_rows // TILE, lead // TILE if out_rows == F_ else 0)
         assert lead % TILE == 0 and lead + nbw * TILE <= F_ and (nbw - 1) * TILE + W <= F_, (q.shape, atom_frame)
         af_real = (q, k, v, out)
         q, out = _ShapeOnly([B_, NH * nbw, TILE, DH_], q.dtype), _ShapeOnly([B_, NH * nbw, TILE, DH_], out.dtype)
@@ -1129,9 +1120,7 @@ def build(device, q, k, v, mask, out, q_chunk_size, k_chunk_size, grid, ckc, sca
                        QKV_ROWS_T=str(int(q.padded_shape[2]) // TILE),
                        AF_NB=str(atom_frame[0]), AF_LEAD_T=str(atom_frame[2] // TILE),
                        AF_KV_W=str(int(kp.padded_shape[-1]) // TILE),
-                       AF_K_OFF_T=str(C_ // TILE if qkv3 else 0),
-                       AF_V_OFF_T=str((2 if qkv3 else 1 if kvcat else 0) * C_ // TILE),
-                       AF_OUT_ROWS_T=str(af_out[0]), AF_OUT_LEAD_T=str(af_out[1]))
+                       AF_V_OFF_T=str(C_ // TILE if kvcat else 0))
     w_extra = {}
     if out_merged is not None:
         # Only the writer takes the fused-width layout; keeping QKV_FUSED_W off the reader lets
