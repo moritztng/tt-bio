@@ -292,10 +292,21 @@ BH_LEVERS_NORMAL = LEVERS_NORMAL | {"triatt_tail", "adaln_mod", "transition_ws",
                                    "trimul_x8", "pair_x8t", "triatt_k1", "triatt_ln", "trimul_t1", "trimul_t1_psig",
                                    "trimul_t1_hrr",
                                    "ws_l1dest", "ws_psilu", "ws_lut2", "dit_shoist", "adaln_at", "triatt_tail_t_pipe",
-                                   "triatt_ln_b8", "triatt_ln_b8g", "transition_b8", "triatt_sdpa_tail", "triatt_lofi", "dit_gres",
+                                   "triatt_ln_b8", "triatt_ln_b8g", "transition_b8", "triatt_sdpa_tail", "dit_gres",
                                    "dit_gres_n3", "dit_qbox", "dit_shard", "dit_fc123g", "atom_mod", "dit_tl1",
                                    "dit_cond_l1", "dit_act_l1", "pair_ln", "pair_ln_hm", "apb_qkvf_bf16", "ie_dev",
-                                   "dit_ew_f32", "dit_cond_sh8", "atom_trans_gres", "dit_bias8", "pair_trans_pb"}
+                                   "dit_ew_f32", "dit_cond_sh8", "atom_trans_gres", "dit_bias8", "pair_trans_pb",
+                                   "diff_lanes"}
+# triatt_lofi is fast-only (2026-12-17): it is the whole of the drift that the 88-fold cropped-512 normal grade saw
+# between PR #53 and PR #74. Bisected by PR on 88 paired folds per arm (state/bzg/MAINGRADE.md): #65 TM -0.0032
+# [-0.0080, +0.0015] passes, #70 (the PR that put triatt_lofi in Blackhole normal) TM -0.0076 [-0.0148, -0.0013]
+# excludes 0 and #71-#74 are bit-identical to #70; re-folding #74 with the lever off returns TM to -0.0032
+# [-0.0080, +0.0015] and the set PASSes (grade_512set_nolofi_m74.md). Its own 44-fold grade passed, so the earlier
+# PASS was a sample-size artifact. It stays in --fast, where the 44-fold fast grade passed it on its own merit.
+# diff_lanes (bit-exact, 2026-12-17): >= 16 folds in one predict_many call roll out as two lockstep half-batch
+# diffusion lanes, so one lane's 200 host samplers run while the other lane replays. 18/18 ABBA pairs on Galaxy
+# chips 0, 2, 27 at AICLK median 1256-1287 MHz: -0.064 s/fold, every one of the 16 per-sample digests equal to the
+# same folds run as one batch (state/bzg/DIFFPIPE.md). Below 16 folds it does not engage, see forward_many.
 # dit_bias8 (the token DiT bias in bfp8, staged only at 16-aligned lengths) in Blackhole normal: 44-fold full-size normal
 # grade PASS, DockQ -0.0022 [-0.0066, 0], same-seed pose median 0.000 A vs 1.686 A floor; 512-crop grade PASS, DockQ
 # -0.0038 [-0.0128, +0.0041], pose 2.437 A vs 7.297 A floor. B=8 cfcb_512 Galaxy chips 6, 7, 16 ABBA pairs at AICLK
@@ -333,13 +344,14 @@ BH_LEVERS_NORMAL = LEVERS_NORMAL | {"triatt_tail", "adaln_mod", "transition_ws",
 # current normal set they do not. Two 44-fold BH normal grades on qb2 p300c (11 complexes x seeds 101-104, 5 samples,
 # base = this set without them): stacked on top of the full set, TM -0.0033 [-0.0063, -0.0001] excludes 0
 # (grade_union.md); with triatt_lofi swapped out for them, same-seed pose median 1.698 A against a 1.543 A A/A seed
-# floor (grade_bisect.md). Both FAIL, so normal keeps triatt_lofi and the token-DiT three live in --fast.
+# floor (grade_bisect.md). Both FAIL, so the token-DiT three live in --fast; triatt_lofi later left normal too,
+# on the 88-fold bisect above.
 # dit_qkvf_h2 (fast-only): overrides dit_qkvf_h4 so the 4,800 token-DiT _sdpa32_fused calls run at HiFi2 instead of
 # HiFi4. 44-fold BH fast grade with dit_w8 and triatt_lofi against 659e18c1f normal (run7/f_prec): PASS, 0
 # failed/non-finite, CA-lDDT -0.0053 [-0.0107, +0.0015] against the 0.03 bar, pLDDT -0.0024 (worst complex -0.009 vs
 # the 0.05 bar), docking 24/44 both arms, same-seed pose 1.632 A against a 1.564 A floor. Benchlocked 6-pair
 # interleaved ABBA on cdk2x2_512 at AICLK min median 1312-1325 MHz: -0.443 s/fold on top of the rest of fast.
-BH_LEVERS_FAST = BH_LEVERS_NORMAL | {"acc_off", "trimul_bres_bh", "opm_b8", "trimul_gin",
+BH_LEVERS_FAST = BH_LEVERS_NORMAL | {"acc_off", "trimul_bres_bh", "opm_b8", "trimul_gin", "triatt_lofi",
                                      "dit_chunk", "dit_hifi2", "dit_mask8", "dit_w8", "small_mm", "dit_qkvf_h2"}
 
 
@@ -6519,12 +6531,14 @@ class Boltz2(nn.Module):
                        for n in ("q", "c", "atom_enc_bias", "atom_dec_bias", "token_trans_bias")}),
             )
 
-        # diff_lanes: an even batch of >= 4 folds rolls out as two half-batches in lockstep, one replaying on the
+        # diff_lanes: an even batch of >= 16 folds rolls out as two half-batches in lockstep, one replaying on the
         # device while the other's sampler runs on the host (`sample_lanes`); per half the same work and draws as
-        # that half alone.
+        # that half alone. Each lane must be a full-width batch: the DiT step is per-program bound below 8 folds
+        # (a width-4 step replays in 31.9 ms against 46.5 ms at width 8, so two narrow lanes cost +15 ms/step
+        # against a 3.4 ms host bubble, state/bzg/DIFFPIPE.md), so splitting anything narrower loses time.
         half = len(kws) // 2
         with torch.autocast("cuda", enabled=False):
-            if tenstorrent.lever("diff_lanes") and len(kws) % 2 == 0 and half >= 2 and self.structure_module._diffusion_trace:
+            if tenstorrent.lever("diff_lanes") and len(kws) % 2 == 0 and half >= 8 and self.structure_module._diffusion_trace:
                 lanes = self.structure_module.sample_lanes(
                     [stacked(kws[:half]), stacked(kws[half:])], num_sampling_steps=k0.get("num_sampling_steps"),
                     progress_fn=k0.get("progress_fn"))
