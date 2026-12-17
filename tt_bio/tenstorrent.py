@@ -12863,7 +12863,7 @@ class TriangleMultiplication(Module):
                             if getattr(_bmm_res, "RES_A", False):
                                 x_chunk = _bmm_res.matmul(
                                     a_chunk, b_chunk,
-                                    compute_kernel_config=_trimul_einsum_ckc(self.compute_kernel_config),
+                                    compute_kernel_config=_trimul_bres_ckc(self.compute_kernel_config),
                                     transpose_a=defer_a, transpose_b=defer_b,
                                     budget=live_free, depth=2,
                                     abl=getattr(_bmm_res, "FORCE_ABL", 0),
@@ -12887,7 +12887,7 @@ class TriangleMultiplication(Module):
                         if x_chunk is None:
                             x_chunk = _bmm_res.matmul(
                                 a_chunk, b_chunk,
-                                compute_kernel_config=_trimul_einsum_ckc(self.compute_kernel_config),
+                                compute_kernel_config=_trimul_bres_ckc(self.compute_kernel_config),
                                 transpose_a=defer_a, transpose_b=defer_b, split=sp,
                                 budget=bud, depth=dep,
                                 abl=getattr(_bmm_res, "FORCE_ABL", 0),
