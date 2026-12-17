@@ -28,6 +28,8 @@ the standing rule; adding a model to any CLI ``--model`` choice without adding i
 ``tests/test_token_axis_bucketing.py``.
 """
 
+from tt_bio import esmfold2_ids
+
 TILE = 32
 
 # THE fleet bucket. One number, because the constraint it answers is a property of the hardware
@@ -354,6 +356,11 @@ TOKEN_AXIS = {
     ),
     "saprot-1.3b": (BUCKETED, TOKEN_BUCKET, "saprot.py, sharing esmc.BUCKET", "same path as saprot-35m"),
 }
+
+# The 2.1 checkpoints load into the same tt_bio/esmfold2.py trunk at the same PAD_MULTIPLE, on
+# weights that are byte-identical outside the confidence head, so the census above is their census
+# too. Derived, not copied, so a future divergence shows up as a missing row rather than a stale one.
+TOKEN_AXIS = esmfold2_ids.with_variants(TOKEN_AXIS)
 
 # The modules that re-export the fleet bucket under their own historical name. DERIVED from
 # bucket_multiple() now rather than restated, so this maps the constant to the model whose value it

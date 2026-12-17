@@ -12,6 +12,8 @@ import time
 from dataclasses import dataclass, field
 from queue import Empty
 
+from tt_bio import esmfold2_ids
+
 # Live display refresh rate (Hz). Override with TT_BIO_REFRESH_HZ; higher makes
 # fast stages (e.g. short diffusion) animate more smoothly at a small CPU cost.
 REFRESH_HZ = max(1.0, float(os.environ.get("TT_BIO_REFRESH_HZ", "10")))
@@ -336,8 +338,8 @@ class ProgressDisplay:
         hdr.append("tt-bio", style="bold cyan")
         if self.model:
             color = {"boltz2": "bold green",
-                     "esmfold2": "bold magenta",
-                     "esmfold2-fast": "bold magenta"}.get(self.model, "bold yellow")
+                     **{m: "bold magenta" for m in esmfold2_ids.FAMILY}}.get(
+                         self.model, "bold yellow")
             hdr.append(f"  {self.model}", style=color)
         visible_workers = self.n_workers or len(self.devices)
         hdr.append(f"  {visible_workers} worker{'s' if visible_workers != 1 else ''}", style="dim")

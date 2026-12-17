@@ -12,6 +12,13 @@
 
 namespace ckernel {
 namespace sfpu {
+// The packer thread's nostall SFPU passes wait only for their own dest-address write. Blackhole has a stall condition
+// for that (CFGEXU); Wormhole does not, so there they wait on MATH, as the LLK's own SFPU start does.
+#ifdef ARCH_BLACKHOLE
+constexpr uint32_t SIG_PACK_STALL = p_stall::CFGEXU;
+#else
+constexpr uint32_t SIG_PACK_STALL = p_stall::MATH;
+#endif
 // Two polynomial sigmoids, sigmoid(x) = 0.5 + sign(x) * h, h(0) = 0, output inside (0, 1):
 // V 1: h a degree-8 polynomial in t = min(|x| / 9, 1), fitted (weighted minimax) to sigmoid(9 t) - 0.5 on [0, 1].
 //      Max |error| 3.0e-4 over all x in float32 (bf16's half-ULP is 1-2e-3 above 0.25).
@@ -180,7 +187,7 @@ template <uint32_t V, uint32_t GAP, uint32_t NTILES = 1, bool DO_INIT = true>
 ALWI void _gate_poly_tiles_pack_nostall_(uint32_t ip0) {
     if constexpr (DO_INIT) _sig_init_<V>();
     math::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(ip0);
-    TTI_STALLWAIT(p_stall::STALL_SFPU, p_stall::CFGEXU);
+    TTI_STALLWAIT(p_stall::STALL_SFPU, SIG_PACK_STALL);
 #pragma GCC unroll 0
     for (uint32_t face = 0; face < 4 * NTILES; face++) {
         _sig_rows_<V, true, GAP * 32>();
@@ -200,7 +207,7 @@ template <uint32_t V, uint32_t NTILES = 1, bool DO_INIT = true>
 ALWI void _sigmoid_poly_tiles_pack_nostall_(uint32_t idst0) {
     if constexpr (DO_INIT) _sig_init_<V>();
     math::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(idst0);
-    TTI_STALLWAIT(p_stall::STALL_SFPU, p_stall::CFGEXU);
+    TTI_STALLWAIT(p_stall::STALL_SFPU, SIG_PACK_STALL);
 #pragma GCC unroll 0
     for (uint32_t face = 0; face < 4 * NTILES; face++) {
         _sig_rows_<V, false, 0>();
@@ -257,7 +264,7 @@ namespace sfpu {
 template <uint32_t V>
 ALWI void _silu_poly_pack_nostall_(uint32_t idst) {
     math::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(idst);
-    TTI_STALLWAIT(p_stall::STALL_SFPU, p_stall::CFGEXU);
+    TTI_STALLWAIT(p_stall::STALL_SFPU, SIG_PACK_STALL);
 #pragma GCC unroll 0
     for (int face = 0; face < 4; face++) {
         _sig_rows_<V, true>();
@@ -337,7 +344,7 @@ __attribute__((always_inline)) inline void _silu_lut2_rows_() {
 #if defined(TRISC_PACK) && defined(WS_PACK_SILU)
 ALWI void _silu_lut2_pack_nostall_(uint32_t idst) {
     math::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(idst);
-    TTI_STALLWAIT(p_stall::STALL_SFPU, p_stall::CFGEXU);
+    TTI_STALLWAIT(p_stall::STALL_SFPU, SIG_PACK_STALL);
 #pragma GCC unroll 0
     for (int face = 0; face < 4; face++) {
         _silu_lut2_rows_<8>();
