@@ -32,12 +32,24 @@ def module(dev, C, seed=17):
     return TT.TriangleMultiplication(False, w, ckc, gated_move=True)
 
 
-def run(mod, dev, z_t, m_d, levers):
+def counters():
+    return (list(T.T1_STATS), list(T.T2_STATS), dict(T.T1_WHY), {k: v for k, v in T.REJECTS.items()},
+            list(TT.TRIMUL_GOUT_STATS))
+
+
+def run(mod, dev, z_t, m_d, levers, verbose=False):
+    c0 = counters()
     with TT.lever_scope(levers):
         z = ttnn.from_torch(z_t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev)
         out = mod(z, m_d, add_to_input=True)
         h = ttnn.to_torch(out)
         ttnn.deallocate(out)
+    if verbose:
+        c1 = counters()
+        print("   T1", [b - a for a, b in zip(c0[0], c1[0])], "T2", [b - a for a, b in zip(c0[1], c1[1])],
+              "gout", [b - a for a, b in zip(c0[4], c1[4])],
+              "why", {k: v - c0[2].get(k, 0) for k, v in c1[2].items() if v != c0[2].get(k, 0)},
+              "rej", {k: v - c0[3].get(k, 0) for k, v in c1[3].items() if v != c0[3].get(k, 0)}, flush=True)
     return h
 
 
@@ -48,6 +60,7 @@ def main():
     ap.add_argument("--time", action="store_true")
     ap.add_argument("--reps", type=int, default=50)
     ap.add_argument("--form", type=int, default=1)
+    ap.add_argument("--verbose", action="store_true")
     a = ap.parse_args()
     T.T2_GIN_FORM = a.form
     dev = TT.get_device()
@@ -62,9 +75,9 @@ def main():
             z_t = (torch.randn(B, S, S, C) * 1.5 - 0.3).to(torch.bfloat16)
             m_t = (torch.rand(B, S, S) > 0.05).to(torch.bfloat16)
             m_d = ttnn.from_torch(m_t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev)
-            h0 = run(mod, dev, z_t, m_d, base)
+            h0 = run(mod, dev, z_t, m_d, base, a.verbose)
             s0 = T.T2_GIN_STATS[0]
-            h1 = run(mod, dev, z_t, m_d, gin)
+            h1 = run(mod, dev, z_t, m_d, gin, a.verbose)
             served = T.T2_GIN_STATS[0] - s0
             eq = torch.equal(h0, h1)
             d = (h0.double() - h1.double()).abs()
