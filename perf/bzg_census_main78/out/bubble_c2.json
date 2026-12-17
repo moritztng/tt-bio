@@ -1,0 +1,30 @@
+{
+ "chip": 2,
+ "B": 8,
+ "levers": "+pair_trans_pb_lofi",
+ "started": "2026-12-17T17:18:34Z",
+ "cold_s": 32.95,
+ "warm_s": 27.42,
+ "fold": {
+  "wall_s": 27.505,
+  "s_per_fold": 3.4381,
+  "steps": 200,
+  "in_call_ms_med": 48.746,
+  "between_ms_med": 2.194,
+  "step_ms_med": 50.947,
+  "diffusion_s": 10.559,
+  "clk_n": 209,
+  "clk_W_mean": 128.6,
+  "clk_W_p90": 193.0,
+  "clk_W_max": 210.0,
+  "clk_frac_above_pmax": 0.526,
+  "clk_aiclk_med": 1300,
+  "clk_aiclk_mean": 1297.3,
+  "clk_aiclk_min": 1243,
+  "clk_I_mean": 165.4,
+  "clk_T_max": 60.2,
+  "clk_V_mean": 782.8
+ },
+ "replay_error": "TypeError: 'NoneType' object is not subscriptable",
+ "finished": "2026-12-17T17:20:03Z"
+}

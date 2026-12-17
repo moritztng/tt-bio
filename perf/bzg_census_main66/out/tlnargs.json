@@ -1,0 +1,84 @@
+{
+ "chip": "3",
+ "B": 1,
+ "distinct": 2,
+ "total_calls_per_fold": 560.0,
+ "rows": [
+  {
+   "calls_per_fold": 544.0,
+   "x": "[512, 512, 128] BFLOAT16 TILE BufferType.DRAM",
+   "w": "[128, 544] BFLOAT16 TILE BufferType.DRAM",
+   "outs": [
+    "[512, 4, 512, 32] BFLOAT8_B TILE BufferType.L1",
+    "[512, 4, 512, 32] BFLOAT8_B TILE BufferType.DRAM",
+    "[512, 4, 512, 32] BFLOAT8_B TILE BufferType.DRAM",
+    "[512, 4, 512, 32] BFLOAT8_B TILE BufferType.L1",
+    "[1, 4, 512, 512] BFLOAT16 TILE BufferType.L1"
+   ],
+   "grid": [
+    12,
+    10
+   ],
+   "H": 4,
+   "MT": 16,
+   "tag": 4,
+   "plan": [
+    1,
+    17,
+    0
+   ],
+   "cols": [
+    [
+     0,
+     16,
+     17
+    ]
+   ],
+   "hm": 4,
+   "ckc": [
+    "MathFidelity.HiFi3",
+    "False",
+    "True",
+    "False"
+   ]
+  },
+  {
+   "calls_per_fold": 16.0,
+   "x": "[512, 512, 128] BFLOAT16 TILE BufferType.DRAM",
+   "w": "[128, 544] BFLOAT16 TILE BufferType.DRAM",
+   "outs": [
+    "[512, 4, 512, 32] BFLOAT8_B TILE BufferType.L1",
+    "[512, 4, 512, 32] BFLOAT8_B TILE BufferType.DRAM",
+    "[512, 4, 512, 32] BFLOAT8_B TILE BufferType.DRAM",
+    "[512, 4, 512, 32] BFLOAT8_B TILE BufferType.L1",
+    "[1, 4, 512, 512] BFLOAT16 TILE BufferType.L1"
+   ],
+   "grid": [
+    12,
+    10
+   ],
+   "H": 4,
+   "MT": 16,
+   "tag": 4,
+   "plan": [
+    1,
+    17,
+    0
+   ],
+   "cols": [
+    [
+     0,
+     16,
+     17
+    ]
+   ],
+   "hm": 4,
+   "ckc": [
+    "MathFidelity.HiFi4",
+    "False",
+    "True",
+    "False"
+   ]
+  }
+ ]
+}
