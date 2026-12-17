@@ -997,6 +997,13 @@ takes 0.11 s off the 512-token fold at 1350 MHz.
 When several folds share one diffusion batch, the transition's L1-sharded program does not fit and it runs as three
 linears; their hidden products then stay in L1 (`dit_tl1`). Same bits, 3.5 ms off each diffusion step of an
 8-fold batch of 512-token folds (0.09 s a fold at 1350 MHz).
+The remaining wide-batch diffusion levers project each token layer's AdaLN scale and lazy output gates straight into L1
+(`dit_cond_l1`, matching the wide conditioning linears' K-block and exact sigmoid while keeping shift in DRAM), keep
+short-lived token and atom DiT activations in L1 (`dit_act_l1`, skipping the guaranteed-refusal sharded transition at
+`M >= 128` tiles), balance token SDPA work boxes across the 12x10 grid (`dit_qbox`), and widen `mm_gres` to N-block 3
+(`dit_gres_n3`). Same bits (`max_abs` 0.0 A across all 8 folds, chips, and 10 sizes from 256 to 1024 tokens): 17.4 ms
+off each B=8 diffusion step and 0.45 s off an 8-fold batch of 512-token folds (6.308 to 5.841 s a fold across 4
+interleaved ABBA pairs at 1318-1343 MHz median; 0.34 s off a single B=1 512-token fold at 1337-1350 MHz).
 On Blackhole at 512 tokens, the pair trunk keeps triangle-multiplication operand `a` and its bfp8 contraction and
 permuted outputs in L1 with 120-core `bmm_res` tail balancing, 4-row split T1 (`trimul_t1_psig`), writer-pipelined
 pair SwiGLU (`ws_psilu`, L1 `x_norm`), and L1 `q`/`g`/`b` into `triatt_sdpa_tail` (`QK_SEED_SRCB=3`, `ALIGN1_PLAIN`).
