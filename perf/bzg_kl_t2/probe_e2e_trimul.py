@@ -59,6 +59,9 @@ def main():
     ckc = (ttnn.MathFidelity.HiFi3, False, True, False)
 
     with TT.lever_scope(set(boltz2.BH_LEVERS_NORMAL) | {"trimul_t2_zgate"}):
+        if "--only-mod" in os.sys.argv:
+            _run_mod(dev, C)
+            return
         # 1. Verify T1(rstd_out=1/2) bit-exactness on a,b and stats accuracy across S=256..1024
         print("=== 1. T1 rstd_out verification across S=256..1024 ===", flush=True)
         torch.manual_seed(17)
@@ -182,64 +185,77 @@ def main():
             ttnn.deallocate(st2)
             ttnn.deallocate(x_d)
 
-        # 3. Full TriangleMultiplication module A/B across S=256..1024
-        print("\n=== 3. Full TriangleMultiplication module A/B ===", flush=True)
-        weights = {
-            "norm_in.weight": in_g, "norm_in.bias": in_b,
-            "p_in.weight": p_in.t().contiguous(), "g_in.weight": g_in.t().contiguous(),
-            "norm_out.weight": out_g, "norm_out.bias": out_b,
-            "p_out.weight": wp_t.t().contiguous(), "g_out.weight": g_out_w.t().contiguous(),
-        }
-        ckc_dev = ttnn.init_device_compute_kernel_config(
-            dev.arch(), math_fidelity=ttnn.MathFidelity.HiFi3, math_approx_mode=False,
-            fp32_dest_acc_en=True, packer_l1_acc=False)
-        mod = TT.TriangleMultiplication(False, weights, ckc_dev, gated_move=True)
-        T.T2_ZGATE_EXT = 2
-        T.T2_ZGATE_FOLD = 1
-        T.T2_ZGATE_FID = 3
-        T.T2_ZGATE_ROW_WRITE = 0
-        for S in (256, 384, 512, 768, 1024):
-            z_t = (torch.randn(1, S, S, C) * 1.5 - 0.3).to(torch.bfloat16)
-            m_t = torch.ones(1, S, S, dtype=torch.bfloat16)
-            m_d = ttnn.from_torch(m_t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev)
-            with TT.lever_scope(set(boltz2.BH_LEVERS_NORMAL)):
-                z0 = ttnn.from_torch(z_t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev)
-                out0 = mod(z0, m_d, add_to_input=True)
-                h0 = ttnn.to_torch(out0)
-                ttnn.deallocate(out0)
-            with TT.lever_scope(set(boltz2.BH_LEVERS_NORMAL) | {"trimul_t2_zgate"}):
-                s0 = T.T2_ZGATE_STATS[0]
-                z1 = ttnn.from_torch(z_t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev)
-                out1 = mod(z1, m_d, add_to_input=True)
-                h1 = ttnn.to_torch(out1)
-                served = T.T2_ZGATE_STATS[0] - s0
-                ttnn.deallocate(out1)
-            r_vs_ship, m_vs_ship = _rel64(h1, h0.double())
-            finite = bool(torch.isfinite(h1).all())
-            print(f"  TriMul S={S:4d}: served={served} finite={finite} rel_vs_ship={r_vs_ship:.6f} max_vs_ship={m_vs_ship:.5f}", flush=True)
-            assert served == 1 and finite
-            if S == 512:
-                z_b = ttnn.from_torch(z_t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev)
-                def _run_ship():
-                    with TT.lever_scope(set(boltz2.BH_LEVERS_NORMAL)):
-                        return _time_fn(dev, lambda: (mod(z_b, m_d, add_to_input=True), None)[1], warm=5, reps=50)
-                dt0, c0, c1 = _run_ship()
-                print(f"  TriMul S=512 ship0     : dt={dt0:.4f} ms  clk={c0}->{c1}", flush=True)
-                for name, ext, fold_x, fid in (
-                    ("ext1_f1_h3", 1, 1, 3),
-                    ("ext1_f1_h2", 1, 1, 2),
-                    ("ext2_f1_h3", 2, 1, 3),
-                    ("ext2_f0_h3", 2, 0, 3),
-                    ("ext2_f0_h2", 2, 0, 2),
-                ):
-                    T.T2_ZGATE_EXT, T.T2_ZGATE_FOLD, T.T2_ZGATE_FID = ext, fold_x, fid
-                    with TT.lever_scope(set(boltz2.BH_LEVERS_NORMAL) | {"trimul_t2_zgate"}):
-                        dt1, d0, d1 = _time_fn(dev, lambda: (mod(z_b, m_d, add_to_input=True), None)[1], warm=5, reps=50)
-                    print(f"  TriMul S=512 {name:10s}: dt={dt1:.4f} ms  d={dt1-dt0:+.4f} ms  clk={d0}->{d1}", flush=True)
-                dt0b, c0b, c1b = _run_ship()
-                print(f"  TriMul S=512 ship1     : dt={dt0b:.4f} ms  clk={c0b}->{c1b}", flush=True)
-                ttnn.deallocate(z_b)
-            ttnn.deallocate(m_d)
+        _run_mod(dev, C)
+
+
+def _run_mod(dev, C):
+    # 3. Full TriangleMultiplication module A/B across S=256..1024
+    print("\n=== 3. Full TriangleMultiplication module A/B ===", flush=True)
+    torch.manual_seed(17)
+    in_g = (torch.ones(C) + 0.2 * torch.randn(C)).to(torch.bfloat16)
+    in_b = (0.15 * torch.randn(C)).to(torch.bfloat16)
+    p_in = (torch.randn(C, 2 * C) * 0.08).to(torch.bfloat16)
+    g_in = (torch.randn(C, 2 * C) * 0.08).to(torch.bfloat16)
+    g_out_w = (torch.randn(C, C) * 0.08).to(torch.bfloat16)
+    out_g = (torch.ones(C) + 0.2 * torch.randn(C)).to(torch.bfloat16)
+    out_b = (0.15 * torch.randn(C)).to(torch.bfloat16)
+    wp_t = (torch.randn(C, C) * 0.08).to(torch.bfloat16)
+    weights = {
+        "norm_in.weight": in_g, "norm_in.bias": in_b,
+        "p_in.weight": p_in.t().contiguous(), "g_in.weight": g_in.t().contiguous(),
+        "norm_out.weight": out_g, "norm_out.bias": out_b,
+        "p_out.weight": wp_t.t().contiguous(), "g_out.weight": g_out_w.t().contiguous(),
+    }
+    ckc_dev = ttnn.init_device_compute_kernel_config(
+        dev.arch(), math_fidelity=ttnn.MathFidelity.HiFi3, math_approx_mode=False,
+        fp32_dest_acc_en=True, packer_l1_acc=False)
+    mod = TT.TriangleMultiplication(False, weights, ckc_dev, gated_move=True)
+    T.T2_ZGATE_EXT = 2
+    T.T2_ZGATE_FOLD = 1
+    T.T2_ZGATE_FID = 3
+    T.T2_ZGATE_ROW_WRITE = 0
+    for S in (256, 384, 512, 768, 1024):
+        z_t = (torch.randn(1, S, S, C) * 1.5 - 0.3).to(torch.bfloat16)
+        m_t = torch.ones(1, S, S, dtype=torch.bfloat16)
+        m_d = ttnn.from_torch(m_t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev)
+        with TT.lever_scope(set(boltz2.BH_LEVERS_NORMAL)):
+            z0 = ttnn.from_torch(z_t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev)
+            out0 = mod(z0, m_d, add_to_input=True)
+            h0 = ttnn.to_torch(out0)
+            ttnn.deallocate(out0)
+        with TT.lever_scope(set(boltz2.BH_LEVERS_NORMAL) | {"trimul_t2_zgate"}):
+            s0 = T.T2_ZGATE_STATS[0]
+            z1 = ttnn.from_torch(z_t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev)
+            out1 = mod(z1, m_d, add_to_input=True)
+            h1 = ttnn.to_torch(out1)
+            served = T.T2_ZGATE_STATS[0] - s0
+            ttnn.deallocate(out1)
+        r_vs_ship, m_vs_ship = _rel64(h1, h0.double())
+        finite = bool(torch.isfinite(h1).all())
+        print(f"  TriMul S={S:4d}: served={served} finite={finite} rel_vs_ship={r_vs_ship:.6f} max_vs_ship={m_vs_ship:.5f}", flush=True)
+        assert finite and (served == 1 if S >= 384 else r_vs_ship == 0.0)
+        if S == 512:
+            z_b = ttnn.from_torch(z_t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev)
+            def _run_ship():
+                with TT.lever_scope(set(boltz2.BH_LEVERS_NORMAL)):
+                    return _time_fn(dev, lambda: (mod(z_b, m_d, add_to_input=True), None)[1], warm=5, reps=50)
+            dt0, c0, c1 = _run_ship()
+            print(f"  TriMul S=512 ship0     : dt={dt0:.4f} ms  clk={c0}->{c1}", flush=True)
+            for name, ext, fold_x, fid in (
+                ("ext1_f1_h3", 1, 1, 3),
+                ("ext1_f1_h2", 1, 1, 2),
+                ("ext2_f1_h3", 2, 1, 3),
+                ("ext2_f0_h3", 2, 0, 3),
+                ("ext2_f0_h2", 2, 0, 2),
+            ):
+                T.T2_ZGATE_EXT, T.T2_ZGATE_FOLD, T.T2_ZGATE_FID = ext, fold_x, fid
+                with TT.lever_scope(set(boltz2.BH_LEVERS_NORMAL) | {"trimul_t2_zgate"}):
+                    dt1, d0, d1 = _time_fn(dev, lambda: (mod(z_b, m_d, add_to_input=True), None)[1], warm=5, reps=50)
+                print(f"  TriMul S=512 {name:10s}: dt={dt1:.4f} ms  d={dt1-dt0:+.4f} ms  clk={d0}->{d1}", flush=True)
+            dt0b, c0b, c1b = _run_ship()
+            print(f"  TriMul S=512 ship1     : dt={dt0b:.4f} ms  clk={c0b}->{c1b}", flush=True)
+            ttnn.deallocate(z_b)
+        ttnn.deallocate(m_d)
 
 
 if __name__ == "__main__":
