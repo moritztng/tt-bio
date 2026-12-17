@@ -1,5 +1,7 @@
 # grade: s5 vs m0, normal mode
 
+> Note (2026-12-17): this grade compares tree arms (`s5` vs `m0` = `origin/main`), so the 0.583 A deviation stands. The S5 timing A/Bs (-0.131 s, -0.084 s, 42 programs/step) toggled `atom_mod`, which `BH_LEVERS_NORMAL` already enables, so they priced v1+v2 against no `atom_mod` at all, not S5's marginal. S5's perf change was not merged: PR #65 shipped the same transformation as `atom_trans_gres`.
+
 Records: 96 reps from 1 run dirs; failed/non-finite folds: 0
 
 ## blackhole
