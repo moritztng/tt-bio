@@ -9441,18 +9441,11 @@ class LazyWeights(dict):
         return len(fresh)
 
 
-#: Bumped on every program-cache clear. A trace replays the programs it captured, and a clear frees their
-#: binaries, so a capture taken under one generation must never replay under another (TrunkModule's
-#: trunk_trace hung a Galaxy chip doing exactly that, .33 chip 12, 2026-12-16).
-PROGRAM_CACHE_GEN = [0]
-
-
 def _clear_programs(dev) -> None:
     ttnn.synchronize_device(dev)
     dev.disable_and_clear_program_cache()
     dev.enable_program_cache()
     _PROGRAM_CACHE_SHAPES[0] = None
-    PROGRAM_CACHE_GEN[0] += 1
 
 
 def evict_shape_keyed(dev=None) -> tuple[int, int]:
@@ -9813,11 +9806,6 @@ def _assert_local_dispatch(dev, timeout_s=None):
 #: chip's first dispatch never completes. So a caller names its capture and never passes bytes.
 TRACE_REGIONS = {
     "diffusion": {"wormhole_b0": 16 << 20, "blackhole": 27 << 20},    # boltz2 / boltzgen DiT step
-    # Boltz-2 with trunk_trace: the DiT step plus one trunk recycle live together. Measured on Blackhole at
-    # cfcb_512 B=8 (.33 chip 15, 2026-12-17): the pair asked for 31,154,176 B and the 27 MiB diffusion region
-    # refused it, so the DiT re-capture died. 48 MiB keeps ~50 % over that. Wormhole is unmeasured (the lever
-    # is in no Wormhole set); a region too small refuses the trunk capture up front (`_trace_key`).
-    "boltz2": {"wormhole_b0": 48 << 20, "blackhole": 48 << 20},
     "protenix": {"wormhole_b0": 20 << 20, "blackhole": 36 << 20},     # protenix-v1/v2, opendde step
     "openfold3": {"wormhole_b0": 48 << 20, "blackhole": 64 << 20},    # openfold3 / openbind step
     "rf3": {"wormhole_b0": 48 << 20, "blackhole": 64 << 20},          # rf3 denoiser step, ~1,600 ops like of3's
@@ -23804,14 +23792,13 @@ class TrunkModule(TorchWrapper):
         ttnn.deallocate(z_rec)
         return z_out
 
-    def _iteration(self, s, z, st, free_inputs=True):
+    def _iteration(self, s, z, st):
         """Run one recycling iteration fully on device; returns (s, z)."""
         # s = s_init + s_recycle(s_norm(s)); z = z_init + z_recycle(z_norm(z))
         s_rec, z_rec = self.recycle(s, z, st["s_init_tt"], st["z_init_tt"])
-        if free_inputs:
-            ttnn.deallocate(s)
-            if z is not None:
-                ttnn.deallocate(z)
+        ttnn.deallocate(s)
+        if z is not None:
+            ttnn.deallocate(z)
 
         # token distances (BoltzGen only, before templates, mirrors host):
         # z_rec = z_rec + token_distance_module(z_rec)
@@ -23847,117 +23834,6 @@ class TrunkModule(TorchWrapper):
         s, z = self.pairformer(s_rec, z, st["pf_mask_tt"], st["pf_attn_tt"], st["pf_attn_tt"])
         return s, z
 
-    # ------------------------------------------------------------------
-    # trunk_trace: one recycling iteration replayed from a capture.
-    # Every pass of every fold at one shape runs the same device program, so it is captured once and
-    # replayed: the per-fold inputs (s, z and the device tensors of `_build_static`) are copied into the
-    # capture's own input buffers, and `execute_trace` runs the ~2,000 recorded ops without issuing them
-    # again. No arithmetic changes (the replay is the captured program on new buffer contents), so the
-    # gate is a byte-identical CIF. The capture runs inside a `TraceScratch` hole: its intermediates keep
-    # their capture-time addresses for every later replay, and nothing eager may be allocated there.
-    # Measured on .33 (state/bzg/HOSTFLOOR.md): issuing the trunk costs 1.41 s of main-thread CPU a fold.
-    # Only the device-resident path traces: host templates (a host round trip per pass), device templates
-    # and token distances (nested statics) stay eager.
-    # ------------------------------------------------------------------
-    def _trace_inputs(self, st):
-        return sorted(k for k, v in st.items() if isinstance(v, ttnn.Tensor) and k.endswith("_tt")
-                      or k in ("msa_scalars_rm", "tmpl_keep_mask") and isinstance(v, ttnn.Tensor))
-
-    def _trace_key(self, s, z, st):
-        # The DiT step's trace shares the region and captures after the trunk: a region sized for the DiT
-        # alone would let this capture take the room the DiT re-capture needs (a TT_FATAL, not a refusal).
-        if not lever("trunk_trace") or trace_region_size() < trace_region_bytes("boltz2") or CAPTURING[0]:
-            return None
-        if z is None or st["has_templates"] or st["has_token_distance"]:
-            return None             # cycle 0 (z=None) is its own program and runs once a fold: eager
-        noop = st["tmpl_noop"] and _TEMPLATE_NOOP_GATE
-        if self.template_module_torch is not None and not noop:
-            return None
-        shapes = tuple((k, tuple(st[k].shape), st[k].dtype, st[k].layout) for k in self._trace_inputs(st))
-        return (device_generation(), PROGRAM_CACHE_GEN[0], tuple(s.shape), tuple(z.shape), shapes,
-                st["n_msa_arg"], st["padded_msa"], st["padded_seq"], noop)
-
-    def release_trunk_trace(self):
-        """Free the capture, the buffers it reads and writes, and its hole."""
-        tr = self.__dict__.pop("_trunk_trace", None)
-        if tr is not None:
-            try:
-                ttnn.release_trace(self.tt_device, tr["tid"])
-            except Exception:  # noqa: BLE001 -- a closed device has released it already
-                pass
-            for t in (tr["s"], tr["z"], *tr["st"].values(), *tr["out"]):
-                if t.is_allocated():
-                    ttnn.deallocate(t)
-        scratch = self.__dict__.pop("_trunk_scratch", None)
-        if scratch is not None:
-            scratch.release()
-
-    def _replayed_iteration(self, s, z, st):
-        key = self._trace_key(s, z, st)
-        if key is None:
-            return self._iteration(s, z, st)
-        tr = self.__dict__.get("_trunk_trace")
-        if tr is not None and tr["key"] == key:
-            ttnn.copy(s, tr["s"])
-            ttnn.copy(z, tr["z"])
-            ttnn.deallocate(s)
-            ttnn.deallocate(z)
-            for k in tr["names"]:
-                if st[k] is not tr["st"][k]:
-                    ttnn.copy(st[k], tr["st"][k])
-            ttnn.execute_trace(self.tt_device, tr["tid"], cq_id=0, blocking=False)
-            # Fresh tensors out: the replay's own outputs are rewritten by the next replay, and the caller
-            # frees what this returns (the next pass, or `pop_device_z`'s owner).
-            return ttnn.clone(tr["out"][0]), ttnn.clone(tr["out"][1])
-        if tr is not None:
-            # Another shape, or the program cache was cleared since the capture: its programs are gone.
-            self.release_trunk_trace()
-        if key in self.__dict__.setdefault("_trunk_trace_failed", set()):
-            return self._iteration(s, z, st)
-        warm = self.__dict__.setdefault("_trunk_trace_warm", {})
-        warm[key] = warm.get(key, 0) + 1
-        if warm[key] < 3:                     # two eager passes settle every lazy cache first
-            return self._iteration(s, z, st)
-        names = self._trace_inputs(st)
-        bufs = {"s": ttnn.clone(s), "z": ttnn.clone(z), "st": dict(st)}
-        for k in names:
-            bufs["st"][k] = ttnn.clone(st[k])
-        ttnn.deallocate(s)
-        ttnn.deallocate(z)
-        ttnn.synchronize_device(self.tt_device)
-        # This pass's result comes from an eager run on the capture's buffers, which also measures the
-        # DRAM the capture needs inside its hole.
-        out, rise = dram_rise(self.tt_device,
-                              lambda: self._iteration(bufs["s"], bufs["z"], bufs["st"], free_inputs=False))
-        res = (ttnn.clone(out[0]), ttnn.clone(out[1]))
-        for t in out:
-            if t.is_allocated():
-                ttnn.deallocate(t)
-        scratch = self.__dict__.get("_trunk_scratch")
-        if scratch is None or scratch.dev is not self.tt_device:
-            scratch = self._trunk_scratch = TraceScratch(self.tt_device)
-        need = rise + rise // 4 + scratch.CHUNK
-        held = {}
-        try:
-            def run():
-                held["out"] = self._iteration(bufs["s"], bufs["z"], bufs["st"], free_inputs=False)
-            tids = scratch.capture(need, max(need, 6 * need // 4), [run])
-            if tids is None:
-                raise RuntimeError(f"no DRAM hole of {need >> 20} MiB for the capture")
-        except Exception as exc:  # noqa: BLE001 -- a region too small or a refused program: stay eager
-            print(f"[trace] boltz2 trunk: capture refused, staying eager: {str(exc).splitlines()[0][:200]}",
-                  flush=True)
-            self._trunk_trace_failed.add(key)
-            for t in (bufs["s"], bufs["z"], *(bufs["st"][k] for k in names)):
-                if t.is_allocated():
-                    ttnn.deallocate(t)
-            return res
-        self._trunk_trace = {"key": key, "tid": tids[0], "s": bufs["s"], "z": bufs["z"], "names": names,
-                             "st": {k: bufs["st"][k] for k in names}, "out": held["out"]}
-        print(f"[trace] boltz2 trunk: captured one recycle at {tuple(bufs['z'].shape)}, "
-              f"hole {need >> 20} MiB/bank", flush=True)
-        return res
-
     def forward(self, s_inputs, s_init, z_init, feats, recycling_steps,
                 relative_position_encoding=None, progress_fn=None, keep_device_z=False,
                 z_init_build=None, download_z=True):
@@ -23989,7 +23865,7 @@ class TrunkModule(TorchWrapper):
         for _cyc in range(recycling_steps + 1):
             if progress_fn:
                 progress_fn("trunk", step=_cyc, total=recycling_steps + 1)
-            s, z = self._replayed_iteration(s, z, st)
+            s, z = self._iteration(s, z, st)
 
         s_out = self._to_torch(s)[:, :seq_len, :]
         z_out = self._to_torch(z)[:, :seq_len, :seq_len, :] if download_z else None

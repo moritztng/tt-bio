@@ -5868,7 +5868,7 @@ class Boltz2(nn.Module):
         # get_device() opens, so this must precede module construction.
         if diffusion_trace:
             from tt_bio.tenstorrent import get_device
-            get_device(trace="boltz2" if "trunk_trace" in self._levers else "diffusion")
+            get_device(trace="diffusion")
         
         # Store all hyperparameters for checkpoint loading
         self.hparams = {
