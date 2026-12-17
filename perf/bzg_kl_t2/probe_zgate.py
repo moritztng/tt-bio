@@ -38,7 +38,7 @@ def _fold_w(w_t, g_t, b_t, center: bool):
 def _build_zgate(x, z, wp, wg, bp, bg, grid, eps, mb, sigpoly, fold, abl, defines):
     kt, nt = int(wp.shape[-2]) // TILE, int(wp.shape[-1]) // TILE
     rows = 1
-    for d in x.padded_shape[:-1]:
+    for d in list(x.padded_shape)[:-1]:
         rows *= int(d)
     rows //= TILE
     nblocks = rows // mb
@@ -174,9 +174,9 @@ def _run(dev, grid, S, C, eps):
 
     g_dev = ttnn.from_torch(ref_g.to(torch.bfloat16), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev)
     wp_dev = ttnn.from_torch(wp_t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev)
-    og_dev = ttnn.from_torch(og_t.reshape(1, 1, 1, C).expand(1, 1, TILE, C).contiguous(),
+    og_dev = ttnn.from_torch(og_t.reshape(1, C).contiguous(),
                              dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev)
-    ob_dev = ttnn.from_torch(ob_t.reshape(1, 1, 1, C).expand(1, 1, TILE, C).contiguous(),
+    ob_dev = ttnn.from_torch(ob_t.reshape(1, C).contiguous(),
                              dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev)
 
     # Folded weights: center=False (FOLD=0) and center=True (FOLD=1)
@@ -192,7 +192,7 @@ def _run(dev, grid, S, C, eps):
 
     # 1. Baseline shipping T2
     z_ship = ttnn.from_torch(z_t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev)
-    T.fused_tail_ln(x_dev, og_dev, ob_dev, wp_dev, g_dev, z_ship, ckc, grid, eps=eps)
+    assert T.fused_tail_ln(x_dev, og_dev, ob_dev, wp_dev, g_dev, z_ship, ckc, grid, eps=eps) is not None
     r64, m64 = _rel64(ttnn.to_torch(z_ship), ref_out_q)
     dt_ship, c0, c1 = _time_fn(dev, lambda: T.fused_tail_ln(x_dev, og_dev, ob_dev, wp_dev, g_dev, z_ship, ckc, grid, eps=eps))
     print(f"t2_ship             dt={dt_ship:.4f} ms  rel64={r64:.6f}  max={m64:.5f}  clk={c0}->{c1}", flush=True)
