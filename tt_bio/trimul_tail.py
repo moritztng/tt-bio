@@ -1332,9 +1332,10 @@ def _build_t2(x, ln_w, ln_b, wp, g, resid, grid, ckc, block, eps, wg=None, moved
         for c in range(ncores):
             n = units // ncores + (c < units % ncores)
             cx, cy = c % gx, c // gx
-            rd[cx][cy] = [u0, n] + me(c)
-            wr[cx][cy] = [u0, n]
-            cp[cx][cy] = [n * TILE // Mb]
+            nb = n * TILE // Mb   # arg 1 of all three kernels counts blocks, arg 0 is the first unit
+            rd[cx][cy] = [u0, nb] + me(c)
+            wr[cx][cy] = [u0, nb]
+            cp[cx][cy] = [nb]
             u0 += n
         assert u0 == units, (u0, units)
     elif moved is None:
