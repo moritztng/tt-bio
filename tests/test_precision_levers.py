@@ -221,17 +221,19 @@ def test_boltz2_mode_sets_name_only_known_levers():
     assert B.BH_LEVERS_NORMAL - B.LEVERS_NORMAL == {"triatt_tail", "adaln_mod", "transition_ws", "ws_resid", "atom_l1",
                                                     "dit_qkvf", "dit_qkvf_h4", "trimul_t2", "trimul_t2_psig",
                                                     "trimul_sig6", "atom_kvw", "trimul_x8", "pair_x8t", "triatt_k1",
-                                                    "triatt_ln", "trimul_t1", "trimul_t1_psig", "ws_l1dest", "ws_psilu",
+                                                    "triatt_ln", "trimul_t1", "trimul_t1_psig", "trimul_t1_hrr",
+                                                    "ws_l1dest", "ws_psilu",
                                                     "ws_lut2", "dit_shoist", "adaln_at", "triatt_tail_t_pipe",
                                                     "triatt_ln_b8", "triatt_ln_b8g", "transition_b8",
-                                                    "triatt_sdpa_tail", "dit_gres", "dit_gres_n3", "dit_qbox",
+                                                    "triatt_sdpa_tail", "triatt_lofi", "dit_gres", "dit_gres_n3", "dit_qbox",
                                                     "dit_shard", "dit_fc123g", "atom_mod", "dit_tl1", "dit_cond_l1",
-                                                    "dit_act_l1", "pair_ln", "pair_ln_hm", "apb_qkvf_bf16",
+                                                    "dit_act_l1", "pair_ln", "pair_ln_hm", "apb_qkvf_bf16", "ie_dev",
+                                                    "dit_ew_f32", "dit_cond_sh8", "atom_trans_gres",
                                                     "dit_hifi2", "dit_mask8", "dit_w8"}
     assert B.WH_LEVERS_NORMAL <= B.WH_LEVERS_FAST
     assert B.BH_LEVERS_NORMAL <= B.BH_LEVERS_FAST
-    assert B.BH_LEVERS_FAST - B.BH_LEVERS_NORMAL == {"acc_off", "trimul_bres_bh", "opm_b8", "trimul_gin", "ie_dev",
-                                                     "dit_chunk", "small_mm", "triatt_lofi", "dit_qkvf_h2"}
+    assert B.BH_LEVERS_FAST - B.BH_LEVERS_NORMAL == {"acc_off", "trimul_bres_bh", "opm_b8", "trimul_gin",
+                                                     "dit_chunk", "small_mm", "dit_qkvf_h2"}
     assert not ({"diffusion_bf16", "dit_sdpa", "atom_sdpa"} & (B.LEVERS_FAST | B.WH_LEVERS_FAST | B.BH_LEVERS_FAST))
 
 
@@ -508,7 +510,7 @@ def test_dit_w8_and_dit_qkvf_h2_fast_only_and_triatt_lofi_tail(monkeypatch):
     assert not ({"dit_w8", "dit_qkvf_h2"} & (T.FAST_LEVERS | T.NORMAL_LEVERS))
     assert {"dit_w8", "dit_qkvf_h2", "triatt_lofi"} <= B2.BH_LEVERS_FAST
     assert {"dit_w8", "dit_hifi2", "dit_mask8"} <= B2.BH_LEVERS_NORMAL
-    assert not ({"dit_qkvf_h2", "triatt_lofi"} & B2.BH_LEVERS_NORMAL)
+    assert "dit_qkvf_h2" not in B2.BH_LEVERS_NORMAL
     assert not ({"dit_w8", "dit_qkvf_h2", "triatt_lofi"} & B2.WH_LEVERS_FAST)
     # Verify triatt_sdpa_tail selects LoFi only when triatt_lofi + lofi_allowed()
     import tt_bio.triatt_sdpa_tail as TST
@@ -533,3 +535,67 @@ def test_dit_w8_and_dit_qkvf_h2_fast_only_and_triatt_lofi_tail(monkeypatch):
     TST._CACHE.clear()
     assert seen[0][0] == T.ttnn.MathFidelity.HiFi2
     assert seen[1][0] == T.ttnn.MathFidelity.LoFi
+
+def test_dit_gres_mm_120core_transpose_selection(monkeypatch):
+    """On BH 12x10 for mt in [100, 130] and (kt, nt) in ((32, 24), (48, 24)), `dit_gres_mm` uses
+    120-core `(13, 4, 2, 1, 2)` with `transpose=False`; Wormhole, B=1, and oversized shapes keep `transpose=True`."""
+    import types
+    from tt_bio import mm_gres
+
+    calls = []
+    monkeypatch.setattr(mm_gres, "matmul_gate_add",
+                        lambda x, w, b, g, r, blk, grid, ckc, **kw: calls.append((blk, kw.get("transpose", True))) or object())
+    monkeypatch.setattr(T, "COMPUTE_GRID_MAIN", (12, 10))
+    mk = lambda shp: types.SimpleNamespace(padded_shape=shp)
+
+    monkeypatch.setattr(T, "is_wormhole", lambda: False)
+    with T.levers("dit_gres,dit_gres_n3"):
+        T.dit_gres_mm(mk((8, 512, 1024)), mk((1024, 768)), object(), object(), None, True)
+        T.dit_gres_mm(mk((8, 512, 1536)), mk((1536, 768)), object(), object(), None, True)
+        T.dit_gres_mm(mk((1, 512, 1024)), mk((1024, 768)), object(), object(), None, True)
+        T.dit_gres_mm(mk((8, 768, 1024)), mk((1024, 768)), object(), object(), None, True)
+    assert calls == [
+        ((13, 4, 2, 1, 2), False),
+        ((13, 4, 2, 1, 2), False),
+        ((4, 4, 3, 1, 3), True),
+        ((4, 4, 3, 1, 3), True),
+    ]
+    calls.clear()
+    monkeypatch.setattr(T, "is_wormhole", lambda: True)
+    with T.levers("dit_gres,dit_gres_n3"):
+        T.dit_gres_mm(mk((8, 512, 1024)), mk((1024, 768)), object(), object(), None, True)
+    assert calls == [((2, 1, 4, 1, 4), True)]
+
+
+def test_weighted_rigid_align_3d_bmm_matches_einsum():
+    """Fast 3D `torch.bmm` path in `weighted_rigid_align` matches the general `einsum` path bit-for-bit."""
+    import torch
+    from tt_bio.boltz2 import weighted_rigid_align
+
+    g = torch.Generator().manual_seed(42)
+    true_c = torch.randn(8, 256, 3, generator=g)
+    pred_c = torch.randn(8, 256, 3, generator=g)
+    mask = (torch.rand(8, 256, generator=g) > 0.1).float()
+    w = torch.rand(8, 256, generator=g) + 0.1
+    # 4D forces the general einsum path; 3D exercises the bmm fast path (with and without precomputed_w)
+    ref = weighted_rigid_align(true_c.unsqueeze(0), pred_c.unsqueeze(0), w.unsqueeze(0), mask.unsqueeze(0)).squeeze(0)
+    fast = weighted_rigid_align(true_c, pred_c, w, mask)
+    wm = (mask * w).unsqueeze(-1)
+    fast_pre = weighted_rigid_align(true_c, pred_c, w, mask, precomputed_w=(wm, wm.sum(dim=-2, keepdim=True)))
+    assert torch.allclose(fast, ref, atol=1e-6, rtol=1e-6)
+    assert torch.equal(fast, fast_pre)
+
+
+
+def test_diff3_levers_are_named_boltz2_only_and_blackhole_only():
+    """The four B=8 diffusion levers (kl-diff3) are graded on Boltz-2's Blackhole fold, so they are named
+    in Boltz-2's own Blackhole sets and kept out of every shared set."""
+    from tt_bio import boltz2
+
+    diff3 = {"dit_ew_f32", "dit_sparse_a2t", "dit_cond_sh8", "atom_trans_gres"}
+    assert diff3 <= frozenset(T.LEVERS)
+    assert diff3 <= T.UNGRADED_LEVERS and not diff3 & (T.NORMAL_LEVERS | T.FAST_LEVERS)
+    assert diff3 - {"dit_sparse_a2t"} <= boltz2.BH_LEVERS_NORMAL <= boltz2.BH_LEVERS_FAST
+    assert not diff3 & (boltz2.WH_LEVERS_NORMAL | boltz2.WH_LEVERS_FAST)
+    # Ungated until fixed: it collapses some cropped 512-token inputs (state/bzg/MAINGRADE.md).
+    assert "dit_sparse_a2t" not in boltz2.BH_LEVERS_FAST

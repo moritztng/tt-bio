@@ -88,6 +88,10 @@ void kernel_main() {
             const uint32_t blk = qi >> 2;
             const uint32_t rem = qi & 3u;
             return (rem < 2 ? 0 : QN / 2) + blk * 2 + (rem & 1u);
+        } else if constexpr (QORD == 4 && QN % 4 == 0) {
+            const uint32_t blk = qi >> 2;
+            const uint32_t rem = qi & 3u;
+            return (rem < 2 ? QN / 2 : 0) + blk * 2 + (rem & 1u);
         } else {
             return qi;
         }
@@ -99,8 +103,10 @@ void kernel_main() {
     constexpr uint32_t SS = St * St;
     constexpr uint32_t S = St * 32;
     constexpr uint32_t TB = t1_gather::TB;
-    t1_gather::Gather<NB, IL, ABL, T1B8, T1GMASK> gather;
+    constexpr bool WR_GM = T1GMASK && !(T1SPLIT && QORD == 1);
+    t1_gather::Gather<NB, IL, ABL, T1B8, WR_GM> gather;
     gather.init(stage_cb, tt::CBIndex::c_26);
+    [[maybe_unused]] uint32_t last_mk_page = ~0u;
 
     for (uint32_t ui = 0; ui < nunits; ++ui) {
         const uint32_t u = u0 + ui * USTRIDE;
@@ -126,15 +132,23 @@ void kernel_main() {
                 cb_wait_front(go_cb, NG);
                 uint32_t r = get_read_ptr(go_cb);
                 for (uint32_t n = 0; n < NG; ++n, r += tg)
-                    if constexpr (!(ABL & 64)) noc_async_write_page(page + n, og, r);
+                    if constexpr (!(ABL & 64) && !(ABL & 8192)) noc_async_write_page(page + n, og, r);
                 noc_async_writes_flushed();
                 cb_pop_front(go_cb, NG);
             }
         }
 #if T1GMASK
-        noc_async_read_page((b * St + xt) * St + yt, mk, mscratch);
-        noc_async_read_barrier();
-        gather.mask(mscratch, h * IL);
+#if !(T1SPLIT && defined(T1_Q_ORDER) && T1_Q_ORDER == 1)
+        {
+            const uint32_t mk_pg = (b * St + xt) * St + yt;
+            if (mk_pg != last_mk_page) {
+                noc_async_read_page(mk_pg, mk, mscratch);
+                noc_async_read_barrier();
+                last_mk_page = mk_pg;
+            }
+            gather.mask(mscratch, h * IL);
+        }
+#endif
 #endif
         for (uint32_t qi = T1SPLIT; qi < QN; qi += 1 + T1SPLIT) {
             const uint32_t q = Q0 + map_q(qi);
@@ -145,5 +159,6 @@ void kernel_main() {
             else gather.tile(out_cb, ob, page, h * IL, SS, slot);
         }
     }
+    gather.fini();
     noc_async_write_barrier();
 }
