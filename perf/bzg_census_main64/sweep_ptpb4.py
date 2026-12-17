@@ -160,14 +160,18 @@ def main():
         PTPB.MM2X2_FC3 = 0
         for k, v in kw.items():
             setattr(PTPB, k, v)
-        PTPB._clear_caches()
+        PTPB._CACHE.clear()
         is_to = name.endswith("trans_only")
         pbf = kw["PB_FOLD"]
-        pb_arg = None if is_to else ((wpb_c, gpb, bpb_f) if pbf else (wpb, gpb, bpb))
+        pb_arg = None if is_to else ((wpb_c, bpb_f) if pbf else (wpb, gpb, bpb))
 
         z_chk = up(z_pt)
-        z_o, pb_o = PTPB.pair_trans_pb(z_chk, w12_, w3_, gz, bz, grid, pb=pb_arg, fidelity=fid, hm=(not is_to), resid=True,
-                                       pb_memory_config=ttnn.L1_MEMORY_CONFIG)
+        ret = PTPB.pair_trans_pb(z_chk, w12_, w3_, gz, bz, grid, fidelity=fid, resid=True, pb=pb_arg, pb_l1=True)
+        if ret is None:
+            print(f"{name:34s} DECLINED", flush=True)
+            ttnn.deallocate(z_chk)
+            continue
+        z_o, pb_o = (ret, None) if is_to else ret
         zt = ttnn.to_torch(z_o)
         acc = {"z_rel64": round(rel(zt, z_ref), 6), "finite": bool(torch.isfinite(zt).all())}
         if pb_o is not None:
@@ -179,10 +183,9 @@ def main():
 
         z_run = up(z_pt)
         def _run_pt(w12_=w12_, w3_=w3_, fid=fid, pb_arg=pb_arg, is_to=is_to, z_run=z_run):
-            _, p_ = PTPB.pair_trans_pb(z_run, w12_, w3_, gz, bz, grid, pb=pb_arg, fidelity=fid, hm=(not is_to), resid=True,
-                                       pb_memory_config=ttnn.L1_MEMORY_CONFIG)
-            if p_ is not None:
-                ttnn.deallocate(p_)
+            r_ = PTPB.pair_trans_pb(z_run, w12_, w3_, gz, bz, grid, fidelity=fid, resid=True, pb=pb_arg, pb_l1=True)
+            if not is_to:
+                ttnn.deallocate(r_[1])
         b = bench(name, _run_pt)
         b.update(acc)
         print(f"  acc {name}: {acc}", flush=True)
@@ -211,11 +214,10 @@ def main():
         ("lofi_comp_all", 63),
     ]:
         PTPB.STAGE_MASK = smask
-        PTPB._clear_caches()
+        PTPB._CACHE.clear()
         def _run_s(z_run=z_run):
-            _, p_ = PTPB.pair_trans_pb(z_run, w12_16, w3_16, gz, bz, grid, pb=(wpb_c, gpb, bpb_f),
-                                       fidelity=ttnn.MathFidelity.LoFi, hm=True, resid=True,
-                                       pb_memory_config=ttnn.L1_MEMORY_CONFIG)
+            _, p_ = PTPB.pair_trans_pb(z_run, w12_16, w3_16, gz, bz, grid, fidelity=ttnn.MathFidelity.LoFi,
+                                       resid=True, pb=(wpb_c, bpb_f), pb_l1=True)
             ttnn.deallocate(p_)
         res[sname] = bench(sname, _run_s)
     ttnn.deallocate(z_run)
