@@ -42,6 +42,7 @@ def main() -> int:
 
     import torch
     torch.set_grad_enabled(False)
+    import ttnn
     from clocksample import during
     from tt_bio import boltz2, esmfold2 as _E, pair_swiglu_ws as PWS, permute_back_pk as PB, triatt_ln as TLN
     import tt_bio.tenstorrent as T
@@ -53,7 +54,7 @@ def main() -> int:
     tt_baseline.RECYCLING_STEPS, tt_baseline.SAMPLING_STEPS, tt_baseline.DIFFUSION_SAMPLES = 3, 200, 1
     patch_boltz2_cfg(diffusion_trace=True)
     _E.set_progress(lambda *x, **k: None)
-    T.get_device(trace="diffusion")
+    dev = T.get_device(trace="diffusion")
 
     work = Path(tempfile.mkdtemp(prefix="bzg-kl-swiglu-ab-"))
     seq = next(l.split(":", 1)[1].strip() for l in FIXTURE.read_text().splitlines() if l.strip().startswith("sequence:"))
@@ -89,16 +90,12 @@ def main() -> int:
         PWS.WS_OPT = bool(b)
         PB.WG = None if b else 4
         T.SKIP_ZERO_ATTN_MASK = bool(b)
-        PWS._CACHE.clear()
-        PB._CACHE.clear()
-        TLN._CACHE.clear()
-        # Clear cached attn_mask tensors on trunk modules so SKIP_ZERO_ATTN_MASK takes effect
-        for m in (getattr(model, "trunk", None),):
-            if m is not None and hasattr(m, "_static_cache"):
-                m._static_cache.clear()
+        # Clear cached static tensors (attn_mask) on trunk modules so SKIP_ZERO_ATTN_MASK takes effect
+        for m in model.modules():
+            if hasattr(m, "reset_static_cache"):
+                m.reset_static_cache()
 
     def run(b: int):
-        apply_arm(b)
         torch.manual_seed(0)
         with T.lever_scope(levs_b if b else levs_a), state._maybe_ref_bf16():
             preds = model.predict_many(batches)
@@ -120,6 +117,7 @@ def main() -> int:
     # Warmup outside timing lock: 1 cold + 1 warm per arm
     ref = {}
     for b in (0, 1):
+        apply_arm(b)
         run(b)
         ref[b] = run(b)
     out["coords_equal"] = all(torch.equal(x, y) for x, y in zip(ref[0], ref[1]))
@@ -142,8 +140,11 @@ def main() -> int:
         la = [round(os.getloadavg()[0], 2)]
         with during(period=0.5) as clk:
             for b in order:
+                apply_arm(b)
+                ttnn.synchronize_device(dev)
                 t0 = time.perf_counter()
                 run(b)
+                ttnn.synchronize_device(dev)
                 w = time.perf_counter() - t0
                 out["walls"]["AB"[b]].append(round(w / a.batch, 4))
                 la.append(round(os.getloadavg()[0], 2))

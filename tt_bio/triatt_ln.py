@@ -152,8 +152,8 @@ def out_page(r, h, H, MT):
     return ((r // MT) * H + h) * MT + r % MT
 
 
-def _lnblk(hm=0):
-    blk = 4 if (LN_BLK == 1 and hm > 0) else LN_BLK
+def _lnblk(H=0, hm=0):
+    blk = 4 if (LN_BLK == 1 and H == 0 and hm > 0) else LN_BLK
     return [("LN_BLK", str(blk)), ("LN_PACK_BLK", "1")] if blk != 1 else []
 
 
@@ -253,7 +253,7 @@ def _build(x, w, ln_w, ln_b, outs, grid, ckc, eps, H, MT, tr, g, nw, cols=None, 
         cx, cy = c % gx, c // gx
         rows = 16 * n if units else n
         n0, q, end = cols[c % g] if cols else ((c % g) * nw, 0, nwf)
-        s = ((16 if hm else 1) * ((c // g) % n)) if STAGGER and not tr and n else 0
+        s = ((16 if hm else 1) * ((c // g) % n)) if STAGGER and not tr and (not hm or H == 0) and n else 0
         bi = 4 * H - n0 if hm and 0 <= 4 * H - n0 < nw else 0xFFFF   # the bias tile's place in this group, if any
         own = 2 + c % g if lns else 0
         part = [phys(c - c % g + j) for j in range(g) if j != c % g] if lns and n else []   # partners, group order
@@ -279,7 +279,7 @@ def _build(x, w, ln_w, ln_b, outs, grid, ckc, eps, H, MT, tr, g, nw, cols=None, 
     fid, approx, _, full = ckc
     compute = ttnn.KernelDescriptor(
         kernel_source=str(KERNEL_DIR / "compute.cpp"), source_type=src, core_ranges=core_grid,
-        compile_time_args=[kt, nw, 0, ABL], runtime_args=cp, defines=_nq(nq) + _lnblk(hm) + [("LNS", str(g))] * lns + [("HM", "1")] * bool(hm),   # RNE off: pack truncates, as T1 ships
+        compile_time_args=[kt, nw, 0, ABL], runtime_args=cp, defines=_nq(nq) + _lnblk(H, hm) + [("LNS", str(g))] * lns + [("HM", "1")] * bool(hm),   # RNE off: pack truncates, as T1 ships
         config=ttnn.ComputeConfigDescriptor(math_fidelity=fid, math_approx_mode=approx,
                                             fp32_dest_acc_en=True, dst_full_sync_en=full))
     cbs = [_cb(0, core_grid, kt * nw), _cb(1, core_grid, 2 * kt), _cb(2, core_grid, c2, outs[0].dtype),

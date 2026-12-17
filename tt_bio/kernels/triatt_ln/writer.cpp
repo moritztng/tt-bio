@@ -146,9 +146,7 @@ void write_heads(uint32_t r0, uint32_t nrows, uint32_t out_cb, uint32_t tb, uint
         if (HM && hm) {
             noc_async_read_barrier();
             if (i % 16 == 15) {
-                uint32_t ir = i + (get_arg_val<uint32_t>(2) ? 0u : get_arg_val<uint32_t>(7));
-                if (ir >= nrows) ir -= nrows;
-                const uint32_t u = r0 + ir / 16, bt = (u >> 1) / MT, jt = (u >> 1) % MT;
+                const uint32_t u = r0 + i / 16, bt = (u >> 1) / MT, jt = (u >> 1) % MT;
                 const uint32_t st = stage + ((i / 16) & 1) * hm * HALF;
                 for (uint32_t h = 0; h < hm; ++h)
                     if constexpr (!ABL_W) noc_async_write(st + h * HALF, ob.get_noc_addr((h * MT + bt) * MT + jt) + (u & 1) * HALF, HALF);
