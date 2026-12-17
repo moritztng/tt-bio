@@ -2,22 +2,17 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// trimul tail T2 z-gate (Blackhole, v3): z += (LN_out(x) @ Wp) * sigmoid(LN_in(z) @ Wg)
-// Eliminates the 67 MB g_out DRAM tensor completely (T1 skips g_out, T2 reads z once and computes
-// both LN_in(z)->g and LN_out(x)->p in one kernel).
+// trimul tail T2 z-gate (Blackhole, v4): z += (LN_out(x) @ Wp) * sigmoid(LN_in(z) @ Wg)
+// Eliminates the 67 MB g_out DRAM tensor completely (T1 skips g_out and optionally writes 1-2 MB
+// ROW_MAJOR fp32 z row-stats; T2 reads z once and computes g and p in one kernel).
 //
-// v3 pipeline:
-//   1. Fast LN: row means via matmul_block(u, cb_scaler[1/K]) (replicated across all 32 cols),
-//      sum_k u_k^2 accumulated directly in fp32 DST via ELWMUL -> Mb tiles -> 1-step matmul E[u^2],
-//      plain BroadcastType::NONE centering/scaling.
-//   2. Full packer-sigmoid overlap across ALL Mb rows:
-//      - g row 0 launches packer sigmoid -> overlapped 100% with LN_out(x) FPU phases.
-//      - For mi = 0..Mb-2: g row (mi+1) launches packer sigmoid -> overlapped with fused-in-DST p row mi!
-//      - Final p row (Mb-1) runs once g row (Mb-1) finishes.
-//   3. All GEMM/epilogue operands (cb_bias, cb_ln_z, cb_ln_x, cb_w, cb_sg, cb_z) are bf16 -> zero
-//      reconfig_data_format calls inside the interleaved g/p row loop!
+// T2Z_EXT_RSTD:
+//   0: self-contained (T2 computes LN_in(z) itself)
+//   1: T1 provides rstd_z in c_18 (col 0, fp32) -> skips LN_in(z) completely, uses FOLD=1 centered Wg
+//   2: T1 provides mean_z (c_20) and rstd_z (c_18) -> skips LN_in(z) stats, exact FOLD=0 centered z
 #include <cstdint>
 #include "api/compute/compute_kernel_api.h"
+#include "api/compute/bcast.h"
 #include "api/compute/matmul.h"
 #include "api/compute/eltwise_binary.h"
 #include "api/compute/tile_move_copy.h"
@@ -36,12 +31,15 @@ constexpr uint32_t Kt = get_compile_time_arg_val(0);
 constexpr uint32_t Nt = get_compile_time_arg_val(1);
 constexpr uint32_t Mb = get_compile_time_arg_val(2);
 constexpr uint32_t SIGPOLY = get_compile_time_arg_val(3);  // 1: deg-8, 2: deg-6, 3: lut2
-constexpr uint32_t FOLD = get_compile_time_arg_val(4);     // 0: two-pass centered xc, 1: one-pass E[u^2]-mean^2
+constexpr uint32_t FOLD = get_compile_time_arg_val(4);     // 0: centered xc, 1: centered W (no sub mean)
 constexpr uint32_t ABL = get_compile_time_arg_val(5);      // bench only: 1=no LNz, 2=no gMM, 4=no LNx, 8=no pMM, 16=no sig
 
 static_assert(Kt == 4 && Nt == 4, "trimul_t2_zgate is specialized for Kt == Nt == 4 (c_z = 128)");
 static_assert(Mb == 2 || Mb == 4, "trimul_t2_zgate supports Mb in {2, 4}");
 
+#ifndef T2Z_EXT_RSTD
+#define T2Z_EXT_RSTD 0
+#endif
 #ifdef T2Z_LN_RFID
 constexpr auto LN_RFID = static_cast<MathFidelity>(T2Z_LN_RFID);
 #else
@@ -65,12 +63,12 @@ constexpr auto LN_CFID = MathFidelity::HiFi3;  // exact for fp32 rstd * bf16/bfp
 #ifdef T2Z_G_MM_FID
 constexpr auto G_MM_FID = static_cast<MathFidelity>(T2Z_G_MM_FID);
 #else
-constexpr auto G_MM_FID = MathFidelity::HiFi4;
+constexpr auto G_MM_FID = MathFidelity::HiFi3;  // exact for bf16 * bf16 (rel64 diff 0.000009 vs HiFi4)
 #endif
 #ifdef T2Z_P_MM_FID
 constexpr auto P_MM_FID = static_cast<MathFidelity>(T2Z_P_MM_FID);
 #else
-constexpr auto P_MM_FID = MathFidelity::HiFi4;
+constexpr auto P_MM_FID = MathFidelity::HiFi3;
 #endif
 #ifdef T2Z_EPI_FID
 constexpr auto EPI_FID = static_cast<MathFidelity>(T2Z_EPI_FID);
@@ -88,11 +86,13 @@ constexpr uint32_t cb_lnx = tt::CBIndex::c_6;     // scaled x for p GEMM, bf16, 
 constexpr uint32_t cb_z = tt::CBIndex::c_7;       // z rows from DRAM, bf16, 2 * Mb * Nt
 constexpr uint32_t cb_scaler = tt::CBIndex::c_10; // all-1/K tile, bf16, 1 tile
 constexpr uint32_t cb_eps = tt::CBIndex::c_11;    // eps, fp32, 1 tile
-constexpr uint32_t cb_mean = tt::CBIndex::c_12;   // fp32, Mb tiles (replicated across all 32 cols)
-constexpr uint32_t cb_var = tt::CBIndex::c_13;    // fp32, Mb tiles (replicated across all 32 cols)
-constexpr uint32_t cb_rstd = tt::CBIndex::c_14;   // fp32/bf16, Mb tiles (replicated across all 32 cols)
-constexpr uint32_t cb_xc = tt::CBIndex::c_16;     // bf16, Mb * Kt tiles (FOLD == 0 scratch for u - mean)
+constexpr uint32_t cb_mean = tt::CBIndex::c_12;   // fp32, Mb tiles
+constexpr uint32_t cb_var = tt::CBIndex::c_13;    // fp32, Mb tiles
+constexpr uint32_t cb_rstd = tt::CBIndex::c_14;   // fp32, Mb tiles
+constexpr uint32_t cb_xc = tt::CBIndex::c_16;     // bf16, Mb * Kt tiles (FOLD == 0 scratch)
 constexpr uint32_t cb_tmp = tt::CBIndex::c_17;    // fp32, Mb tiles (sum_k u_k^2)
+constexpr uint32_t cb_rz = tt::CBIndex::c_18;     // external rstd_z from T1, fp32, 2 * Mb tiles (col 0)
+constexpr uint32_t cb_mz = tt::CBIndex::c_20;     // external mean_z from T1, fp32, 2 * Mb tiles (col 0)
 
 template <MathFidelity FID>
 ALWI void mul_math_init_none(uint32_t a, uint32_t b) {
@@ -104,6 +104,18 @@ ALWI void mul_none(uint32_t a, uint32_t b, uint32_t ia, uint32_t ib, uint32_t d)
     MATH((llk_math_eltwise_binary<ELWMUL, BroadcastType::NONE, DST_ACCUM_MODE, FID, EltwiseBinaryReuseDestType::NONE>(
         a, b, d, false)));
     UNPACK((llk_unpack_AB<BroadcastType::NONE>(a, b, ia, ib)));
+}
+
+template <MathFidelity FID>
+ALWI void mul_bcast_col_math_init(uint32_t a, uint32_t b) {
+    MATH((llk_math_eltwise_binary_init_with_operands<ELWMUL, BroadcastType::COL, FID>(a, b)));
+}
+
+template <MathFidelity FID>
+ALWI void mul_bcast_col(uint32_t a, uint32_t b, uint32_t ia, uint32_t ib, uint32_t d) {
+    MATH((llk_math_eltwise_binary<ELWMUL, BroadcastType::COL, DST_ACCUM_MODE, FID, EltwiseBinaryReuseDestType::NONE>(
+        a, b, d, false)));
+    UNPACK((llk_unpack_AB<BroadcastType::COL>(a, b, ia, ib)));
 }
 
 template <MathFidelity FID>
@@ -225,7 +237,6 @@ ALWI void ln_finish_and_scale(uint32_t cb_in, uint32_t cb_dst) {
     cb_push_back(cb_rstd, Mb);
     cb_pop_front(cb_var, Mb);
 
-    // Put cb_rstd (fp32) on SrcA so it keeps full mantissa even at HiFi2/HiFi3.
     const uint32_t cb_src = FOLD ? cb_in : cb_xc;
     cb_wait_front(cb_rstd, Mb);
     reconfig_data_format(cb_rstd, cb_src);
@@ -247,8 +258,6 @@ ALWI void ln_finish_and_scale(uint32_t cb_in, uint32_t cb_dst) {
     if constexpr (!FOLD) cb_pop_front(cb_xc, MK);
 }
 
-// Launch one row of g = sigmoid(bg + cb_lnz[mi] @ Wg) -> Nt tiles pushed to cb_sg.
-// Caller must already have all-bf16 data formats configured (cb_w, cb_lnz, cb_bias, cb_sg).
 ALWI void launch_g_row(uint32_t mi, bool do_sig_init) {
     cb_reserve_back(cb_sg, Nt);
     if constexpr (!(ABL & 2)) {
@@ -284,8 +293,6 @@ ALWI void launch_g_row(uint32_t mi, bool do_sig_init) {
     cb_push_back(cb_sg, Nt);
 }
 
-// Run one row of out[mi] = z[mi] + (bp + cb_lnx[mi] @ Wp) * cb_sg[front 0..Nt-1] -> Nt tiles pushed to cb_out.
-// Consumes Nt tiles from front of cb_sg. All operands are bf16 -> zero reconfig_data_format!
 ALWI void run_p_row(uint32_t mi) {
     cb_wait_front(cb_sg, Nt);
     cb_reserve_back(cb_out, Nt);
@@ -330,8 +337,73 @@ void kernel_main() {
     cb_wait_front(cb_eps, 1);
 
     for (uint32_t b = 0; b < nblocks; ++b) {
-        // 1. LN_in(z) -> cb_lnz (bf16, Mb * Kt).
+        // 1. Scale (and optionally center) z -> cb_lnz (bf16, Mb * Kt).
         cb_wait_front(cb_z, MN);
+#if T2Z_EXT_RSTD == 1
+        cb_wait_front(cb_rz, Mb);
+        if constexpr (!(ABL & 1)) {
+            reconfig_data_format(cb_z, cb_rz);
+            pack_reconfig_data_format(cb_lnz);
+            mul_bcast_cols_init_short(cb_z, cb_rz);
+            mul_bcast_col_math_init<LN_CFID>(cb_z, cb_rz);
+            cb_reserve_back(cb_lnz, MK);
+            for (uint32_t mi = 0; mi < Mb; ++mi) {
+                const uint32_t base = mi * Kt;
+                tile_regs_acquire();
+                for (uint32_t j = 0; j < Kt; ++j) mul_bcast_col<LN_CFID>(cb_z, cb_rz, base + j, mi, j);
+                tile_regs_commit();
+                tile_regs_wait();
+                for (uint32_t j = 0; j < Kt; ++j) pack_tile(j, cb_lnz);
+                tile_regs_release();
+            }
+            cb_push_back(cb_lnz, MK);
+        } else {
+            cb_reserve_back(cb_lnz, MK);
+            cb_push_back(cb_lnz, MK);
+        }
+        cb_pop_front(cb_rz, Mb);
+#elif T2Z_EXT_RSTD == 2
+        cb_wait_front(cb_mz, Mb);
+        cb_wait_front(cb_rz, Mb);
+        if constexpr (!(ABL & 1)) {
+            reconfig_data_format(cb_z, cb_mz);
+            pack_reconfig_data_format(cb_xc);
+            sub_bcast_cols_init_short(cb_z, cb_mz);
+            cb_reserve_back(cb_xc, MK);
+            for (uint32_t mi = 0; mi < Mb; ++mi) {
+                const uint32_t base = mi * Kt;
+                tile_regs_acquire();
+                for (uint32_t j = 0; j < Kt; ++j) sub_tiles_bcast_cols(cb_z, cb_mz, base + j, mi, j);
+                tile_regs_commit();
+                tile_regs_wait();
+                for (uint32_t j = 0; j < Kt; ++j) pack_tile(j, cb_xc);
+                tile_regs_release();
+            }
+            cb_push_back(cb_xc, MK);
+            cb_wait_front(cb_xc, MK);
+            reconfig_data_format(cb_xc, cb_rz);
+            pack_reconfig_data_format(cb_lnz);
+            mul_bcast_cols_init_short(cb_xc, cb_rz);
+            mul_bcast_col_math_init<LN_CFID>(cb_xc, cb_rz);
+            cb_reserve_back(cb_lnz, MK);
+            for (uint32_t mi = 0; mi < Mb; ++mi) {
+                const uint32_t base = mi * Kt;
+                tile_regs_acquire();
+                for (uint32_t j = 0; j < Kt; ++j) mul_bcast_col<LN_CFID>(cb_xc, cb_rz, base + j, mi, j);
+                tile_regs_commit();
+                tile_regs_wait();
+                for (uint32_t j = 0; j < Kt; ++j) pack_tile(j, cb_lnz);
+                tile_regs_release();
+            }
+            cb_push_back(cb_lnz, MK);
+            cb_pop_front(cb_xc, MK);
+        } else {
+            cb_reserve_back(cb_lnz, MK);
+            cb_push_back(cb_lnz, MK);
+        }
+        cb_pop_front(cb_mz, Mb);
+        cb_pop_front(cb_rz, Mb);
+#else
         if constexpr (!(ABL & 1)) {
             ln_fpu_phases(cb_z);
             ln_finish_and_scale(cb_z, cb_lnz);
@@ -339,6 +411,7 @@ void kernel_main() {
             cb_reserve_back(cb_lnz, MK);
             cb_push_back(cb_lnz, MK);
         }
+#endif
         cb_wait_front(cb_lnz, MK);
 
         // 2. Launch g row 0 -> packer sigmoid overlaps 100% with LN_out(x) FPU phases!
@@ -357,12 +430,11 @@ void kernel_main() {
         }
         cb_wait_front(cb_lnx, MK);
 
-        // 4. Interleaved g(mi+1) + p(mi): packer sigmoid on g(mi+1) overlaps with Math's fused p(mi)!
-        // Every operand here is bf16 -> single reconfig before the loop!
+        // 4. Interleaved g(mi+1) + p(mi): all operands bf16 -> single reconfig before loop!
         reconfig_data_format(cb_w, cb_lnz);
-        pack_reconfig_data_format(cb_out);  // cb_sg and cb_out are both bf16!
+        pack_reconfig_data_format(cb_out);
         for (uint32_t mi = 0; mi < Mb - 1; ++mi) {
-            launch_g_row(mi + 1, mi == 0);  // re-init SFPU constants once after LN_out(x)'s rsqrt
+            launch_g_row(mi + 1, mi == 0);
             run_p_row(mi);
         }
         run_p_row(Mb - 1);
