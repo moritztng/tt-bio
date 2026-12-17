@@ -116,8 +116,11 @@ MSA_DEPENDENT = set(tt_bio_main.MSA_DEFAULT_MODELS) & set(FOLD_MODELS)
 ABAG_DATA = REPO_ROOT / "examples" / "1ahw_abag.yaml"
 # af2ig scores a designed complex (a structure plus the binder's sequence) and refuses a
 # bare chain list, so it folds the fixture its perf leg and tests/test_af2ig_input.py use.
+# opendde-v2 folds the shape its users fail at on Wormhole: 768 tokens of protein + dsDNA ran
+# out of device DRAM in production while trpcage passed every release.
 FOLD_DATA = {"opendde-abag": ABAG_DATA,
-             "af2ig": REPO_ROOT / "examples" / "af2_designed_complex.yaml"}
+             "af2ig": REPO_ROOT / "examples" / "af2_designed_complex.yaml",
+             "opendde-v2": REPO_ROOT / "tests" / "fixtures" / "opendde_v2" / "dsdna768.yaml"}
 # AF2-IG samples nothing (tt_bio/main.py: "no diffusion, no seed"): its live view runs
 # prep -> trunk -> saving, so a missing diffusion stage is its correct stream.
 NO_DIFFUSION = {"af2ig"}
@@ -704,7 +707,7 @@ def run_fold(model: str, base: Path) -> dict:
     # uses trpcage. The CLI path is identical, only --model and the input file differ.
     data = FOLD_DATA.get(model, DATA)
     name = data.stem
-    timeout = ABAG_MODEL_TIMEOUT_S if model == "opendde-abag" else PER_MODEL_TIMEOUT_S
+    timeout = ABAG_MODEL_TIMEOUT_S if model in ("opendde-abag", "opendde-v2") else PER_MODEL_TIMEOUT_S
     from tt_bio.main import predict_results_dir_name
     out_dir = base / f"out_{model}"
     out_dir.mkdir(parents=True, exist_ok=True)
