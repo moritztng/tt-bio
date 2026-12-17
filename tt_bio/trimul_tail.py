@@ -923,17 +923,26 @@ T2_S1K = True
 # float32, 0.00703 bf16; T2 7.32 -> 6.26 ms a call at batch 4 (bf16), 2.05 -> 1.78 at batch 1. T2_PSIG forces a form on
 # for the benches.
 T2_PSIG = 0
-T2_PSIG_FIRST = False             # A/B knob: copy g + packer sigmoid before p GEMM so every Mb row overlaps
+T2_PSIG_FIRST = None              # tri-state: None = auto on BH when T2_PSIG is on, True/False = force
 T2_LN_BATCH = None                # tri-state: None = auto on BH (kt <= 4, fits L1), True/False = force
 T2_XPACE = None                   # tri-state: None = auto on BH (4 for L1 x), int = force (0 = off)
-T2_GPACE = None                   # tri-state: None = auto on BH under LUT2 (1 bf16 / 2 bfp8 g), int = force
+T2_GPACE = None                   # tri-state: None = auto on BH (1 plain / 2 psig or bfp8 g), int = force
 T2_WPACE = None                   # tri-state: None = auto on BH under LUT2 bfp8 g (4), int = force
 
 
 def _t2_psig(gate=False, fold=False, res32=False, extra=0):
     """0, or the hand-off form (1 float32, 2 bf16) the call's program takes."""
     mode = T2_PSIG or (2 if _lever("trimul_t2_psig") else 0)
-    return mode if not (gate or fold or res32 or extra or RNE) and _sigpoly() else 0
+    return mode if not (gate or fold or res32 or extra or RNE) and _sigpoly(True) else 0
+
+
+def _t2_psig_first(psig):
+    if not psig:
+        return False
+    if T2_PSIG_FIRST is not None:
+        return bool(T2_PSIG_FIRST)
+    from .tenstorrent import is_wormhole
+    return not is_wormhole()
 
 
 T2_KEYS = {(4, 4), (8, 8)}   # (kt, nt): c_z 128 and 256 (ESMFold2)
@@ -1027,26 +1036,27 @@ def _rows(x):
 def _t2_zw(kt, nt, x):
     if T2_ZW:
         return True
-    if _sigpoly(True) == 3:
-        # Under BH LUT2 compute drops below DRAM time, so moving z read to the writer causes write/read
-        # bank collisions (+0.17 ms/call at c_z 128); reader-side z + NOC credit pacing wins decisively.
+    from .tenstorrent import is_wormhole
+    if not is_wormhole() and (kt, nt) == (4, 4):
+        # On 120-core BH c_z 128 with batched LN and NOC credit pacing, reader-side z avoids writer
+        # read/write bank collisions and beats T2_ZW across poly8, poly6+psig, and LUT2.
         return False
     return (kt, nt) in T2_ZW_KEYS and _rows(x) <= T2_ZW_MAX_ROWS
 
 
-def _t2_pace(kt, nt, x, g, moved):
+def _t2_pace(kt, nt, x, g, moved, psig=0):
     """Per-stream NOC credit pacing (xpace, gpace, wpace) for plain T2 on Blackhole. Bit-identical."""
     if moved is not None:
         return (0, 0, 0)
     from .tenstorrent import is_wormhole
     if is_wormhole():
         ax = ag = aw = 0
-    elif _sigpoly(True) == 3 and (kt, nt) == (4, 4):
+    elif (kt, nt) == (4, 4):
         ax = 4 if x.memory_config() == ttnn.L1_MEMORY_CONFIG else 0
         if g.dtype == ttnn.bfloat8_b:
-            ag, aw = 2, 4
+            ag, aw = 2, 4 if _sigpoly(True) == 3 else 0
         else:
-            ag, aw = 1, 0
+            ag, aw = (2 if psig else 1), 0
     elif x.memory_config() == ttnn.L1_MEMORY_CONFIG:
         ax, ag, aw = 4, 0, 0
     else:
@@ -1056,7 +1066,7 @@ def _t2_pace(kt, nt, x, g, moved):
             aw if T2_WPACE is None else int(T2_WPACE))
 
 
-def _t2_ln_batch_on(kt, nt, Mb, gate, fold, moved, extra, stats, room):
+def _t2_ln_batch_on(kt, nt, Mb, gate, fold, moved, extra, stats, room, psig=0):
     """Whether plain T2 uses stage-major batched LayerNorm across Mb rows (4-tile DST acquires, bit-exact)."""
     if Mb <= 1 or gate or fold or moved is not None or extra or stats is not None:
         return False
@@ -1065,7 +1075,7 @@ def _t2_ln_batch_on(kt, nt, Mb, gate, fold, moved, extra, stats, room):
     from .tenstorrent import is_wormhole
     if is_wormhole() or kt > 4:
         return False
-    extra_tiles = (6 + 4 * kt) * (Mb - 1)
+    extra_tiles = (6 + 4 * kt) * (Mb - 1) + ((2 if psig == 1 else 1) * Mb * nt if psig else 0)
     return (_t2_tiles(kt, nt, Mb, gate, None, extra) + extra_tiles) * MG.tile_bytes(ttnn.bfloat16) <= room
 
 
@@ -1381,7 +1391,7 @@ def _build_t2(x, ln_w, ln_b, wp, g, resid, grid, ckc, block, eps, wg=None, moved
     if ln_batch:
         defines = defines + [("T2_LN_BATCH", "1")]
     if psig:
-        defines = defines + [("T2_PSIG", "1")] + ([("T2_PSIG_FIRST", "1")] if T2_PSIG_FIRST else [])
+        defines = defines + [("T2_PSIG", "1")] + ([("T2_PSIG_FIRST", "1")] if _t2_psig_first(psig) else [])
     if res32:   # the float32 z straight to DST: through srcA it would lose 13 mantissa bits
         modes = [ttnn.UnpackToDestMode.Default] * 64
         modes[7] = ttnn.UnpackToDestMode.UnpackToDestFp32
@@ -1544,12 +1554,13 @@ def fused_tail_ln(x, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None, mov
         return None
     if fold:
         wp, ln_b = _fold_weights(wp, ln_w, ln_b)
-    ln_batch = _t2_ln_batch_on(kt, nt, block[0], wg is not None, fold, moved, 0, stats, room)
-    pace = _t2_pace(kt, nt, x, g, moved)
+    psig = _t2_psig(wg is not None, fold, copy is not None, 0)
+    ln_batch = _t2_ln_batch_on(kt, nt, block[0], wg is not None, fold, moved, 0, stats, room, psig=psig)
+    pace = _t2_pace(kt, nt, x, g, moved, psig=psig)
     spec = lambda t: (str(t.padded_shape), str(t.dtype), str(t.memory_config()))
     key = ("t2", spec(x), spec(wp), spec(g), str(resid.dtype), spec(ln_w), spec(ln_b), wg is not None, tuple(grid),
            tuple(str(c) for c in ckc), float(eps), _sigpoly(True),
-           RNE, RES_RNE, T2_ABL, _t2_psig(), bool(T2_PSIG_FIRST), ln_batch, pace,
+           RNE, RES_RNE, T2_ABL, psig, _t2_psig_first(psig), ln_batch, pace,
            T2_DMABL, T2_GROW, T2_S1K, T2_SBIG, T2_SSTR, _t2_zw(kt, nt, x), tuple(block),
            None if moved is None else (spec(moved[0]), moved[1], P), fold, copy is not None,
            _t2_mcast(kt, nt, wg is not None, 0, grid, _rows(x)), str(t2_mm_fid(kt, nt, wg is not None)), stats is not None)
@@ -2466,17 +2477,19 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
         cand_sp = bool(sp or _t1_knob(T1_SPLIT, pkey, 0))
         sp_sig = _sigpoly(True)
         if T1_ROWS:
-            cands = [(min(il, T1_ROWS), _t1_nb_pref(pkey) if T1_NB else 32, int(T1_ZIL), False)]
+            cands = [(min(il, T1_ROWS), _t1_nb_pref(pkey) if T1_NB else 32, bool(T1_RR), int(T1_ZIL), False)]
         elif sp_sig == 3 and g8:
-            cands = [(8, 16, 1, True), (4, 32, 0, False)]
+            cands = [(8, 16, True, 1, True), (4, 32, False, 0, False)]
         elif sp_sig == 3:
-            cands = [(16, 8, 1, True), (8, 16, 1, True), (4, 32, 0, False)]
+            cands = [(16, 8, True, 1, True), (8, 16, True, 1, True), (4, 32, False, 0, False)]
+        elif sp_sig == 2:
+            cands = [(4, 8, False, 1, True), (4, 16, False, 0, True), (4, 32, False, 0, False)]
         else:
-            cands = [(8, 16, 0, True), (4, 32, 0, False)]
+            cands = [(4, 8, False, 0, True), (4, 16, False, 0, True), (4, 32, False, 0, False)]
         free = _free_l1(device)
-        for cand_il, cand_nb, cand_zil, use_fast in cands:
+        for cand_il, cand_nb, cand_rr, cand_zil, use_fast in cands:
             cand_grid = t1_grid(base_grid, B * (S // TILE) ** 2 * (32 // cand_il))
-            cand_opts = (True, True, True, 1, True, 1, True, cand_zil) if use_fast else t1_opts
+            cand_opts = (True, cand_rr, True, 1, True, 1, True, cand_zil) if use_fast else t1_opts
             skip_rd = bool(cand_opts[2] and cand_sp and cand_opts[3] == 1)
             cb = t1_cb_bytes(*pkey, mask is not None, nb=cand_nb, split=cand_sp, il=cand_il, fg=False,
                              skip_rd_stage=skip_rd, dbl_out=cand_opts[4], ln_batch=cand_opts[0])
