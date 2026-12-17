@@ -226,18 +226,20 @@ def main() -> int:
                        "timeout_knob": os.environ.get("TT_METAL_OPERATION_TIMEOUT_SECONDS"),
                        "sleep_ns": a.sleep_ns, "hybrid_ns": a.hybrid_ns}
 
+    for m in {m for arm in a.arms.split(",") for m in arm.split("+")[1:]}:
+        k = m.rstrip("0123456789")  # "sleep<us>" / "hybrid<us>": that nap, or that PAUSE phase, in microseconds
+        if m != k and k in ("sleep", "hybrid"):
+            us = int(m[len(k):]) * 1000
+            policies[m] = (3, us, 0) if k == "sleep" else (4, a.sleep_ns, us)
+    for arm in a.arms.split(","):   # fail before the first fold, not after the model load
+        if set(arm.split("+")[1:]) - {"tt", "oldaug", *policies}:
+            raise SystemExit(f"unknown modifier in {arm!r}")
+
     def run_arm(arm, rnd, nblocks):
         # "<arm>+tt": the same arm with the Boltz-2 trunk replayed from a capture (lever trunk_trace);
         # "<arm>+oldaug": featurisation with the per-uid conformer augmentation loop;
         # "<arm>+<policy>": the device-wait policy above
         tag, (arm, *mods) = arm, arm.split("+")
-        if set(mods) - {"tt", "oldaug", *policies}:
-            raise SystemExit(f"unknown modifier in {tag!r}")
-        for m in mods:      # "sleep<us>" / "hybrid<us>": that nap, or that PAUSE phase, in microseconds
-            k = m.rstrip("0123456789")
-            if m not in policies and k in ("sleep", "hybrid") and m != k:
-                us = int(m[len(k):]) * 1000
-                policies[m] = (3, us, 0) if k == "sleep" else (4, a.sleep_ns, us)
         pol = [m for m in mods if m in policies]
         if pol and (sw_set is None or not float(os.environ.get("TT_METAL_OPERATION_TIMEOUT_SECONDS") or 0)):
             raise SystemExit(f"{tag!r} needs LD_PRELOAD=spinwait.so and TT_METAL_OPERATION_TIMEOUT_SECONDS > 0")
