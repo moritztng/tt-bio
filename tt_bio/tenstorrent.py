@@ -1165,7 +1165,7 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
            "apb_qkvg", "dit_q128", "pz_rows_dev", "trimul_t1_il4", "trimul_t1_il4g", "trimul_t2_wmc", "ws_hsplit_wmc", "ws_hsplit_seed", "ws_hsplit_mmred", "triatt_tail_wmc", "triatt_tail_zt",
            "dit_mmgate", "triatt_tail_t_pipe", "apb_sdpa", "apb_qkvf", "triatt_stream", "triatt_pack_grid", "triatt_tail_pg",
            "pwa_heads", "pwa_mm_hifi3", "pair_recycle", "triatt_sdpa_tail",
-           "pair_ln", "pair_ln_hm", "apb_qkvf_bf16", "dit_ew_f32", "dit_sparse_a2t", "dit_cond_sh8", "atom_trans_gres", "pair_trans_pb", "pair_trans_pb_lofi")
+           "pair_ln", "pair_ln_hm", "apb_qkvf_bf16", "dit_ew_f32", "dit_sparse_a2t", "dit_cond_sh8", "atom_trans_gres", "pair_trans_pb", "pair_trans_pb_lofi", "diff_lanes")
 # Named but in no shared mode set until their fold grade puts them in one. ESMFold2's own --fast set
 # (esmfold2_runtime.LEVERS_FAST) names trimul_b8in and the ef2_* switches, graded on ESMFold2's fold. AF2 names
 # triatt_tail_bias and pair_mm in its own set: graded on AF2-IG only, and each would reach any other
@@ -1205,7 +1205,8 @@ UNGRADED_LEVERS = frozenset({"atom_mod", "triatt_tail_pg", "trimul_t1b8_near", "
                              "pz_rows_dev", "trimul_t1_il4", "trimul_t1_il4g", "trimul_t2_wmc", "ws_hsplit_wmc", "ws_hsplit_seed", "ws_hsplit_mmred", "triatt_tail_wmc",
                              "dit_mmgate", "triatt_tail_t_pipe", "apb_sdpa", "apb_qkvf", "triatt_stream", "triatt_pack_grid", "pair_recycle",
                              "dit_cond_l1", "dit_act_l1", "pair_ln", "pair_ln_hm", "apb_qkvf_bf16",
-                             "dit_ew_f32", "dit_sparse_a2t", "dit_cond_sh8", "atom_trans_gres", "pair_trans_pb", "pair_trans_pb_lofi"})
+                             "dit_ew_f32", "dit_sparse_a2t", "dit_cond_sh8", "atom_trans_gres", "pair_trans_pb", "pair_trans_pb_lofi",
+                             "diff_lanes"})
 # trimul_gin is fast-only. Fast grade (fast vs fast+trimul_gin, Wormhole, 9DBP/9W89/9W8A, 21 paired folds)
 # PASS: docking 5/21 -> 9/21, every CI covers 0 or sits on the better side. Normal grade against stack6
 # (23 paired folds) FAIL on dockq, lddt_ca and irmsd. The loss is two 9W8A cold folds, where stack6 lands
@@ -21749,6 +21750,30 @@ def stage_atom_bias(bias, mask: ttnn.Tensor, K_padded: int, B: int = 1) -> ttnn.
     return ttnn.multiply_(bias, ATOM_WINDOW ** 0.5)
 
 
+def _share_leaves(obj, memo):
+    """Clone the Python structure of a tt_bio module tree (instances, lists, dicts, tuples) and share every
+    leaf: device tensors, kernel configs, torch tensors. Attribute writes on the clone (per-batch memos) then
+    land on the clone only."""
+    k = id(obj)
+    if k in memo:
+        return memo[k]
+    if isinstance(obj, list):
+        memo[k] = out = []
+        out.extend(_share_leaves(x, memo) for x in obj)
+    elif isinstance(obj, dict):
+        memo[k] = out = {}
+        out.update((n, _share_leaves(v, memo)) for n, v in obj.items())
+    elif isinstance(obj, tuple):
+        out = memo[k] = tuple(_share_leaves(x, memo) for x in obj)
+    elif (type(obj).__module__ or "").startswith("tt_bio") and hasattr(obj, "__dict__") \
+            and not isinstance(obj, (type, nn.Module)):
+        memo[k] = out = object.__new__(type(obj))
+        out.__dict__.update((n, _share_leaves(v, memo)) for n, v in vars(obj).items())
+    else:
+        return obj
+    return out
+
+
 class DiffusionModule(TorchWrapper):
     def __init__(self):
         super().__init__()
@@ -22116,17 +22141,26 @@ class DiffusionModule(TorchWrapper):
 
     def _capture_diff_trace(
         self, r_padded: torch.Tensor, times: torch.Tensor,
-        large_seq_len: bool, B: int, N_padded: int,
+        large_seq_len: bool, B: int, N_padded: int, capture: bool = True,
     ) -> dict:
-        # Coords are [B, N, 3]: host-tilizing pads width 3 -> 32 (10.7x blowup) on CPU every step.
-        # Stage as ROW_MAJOR bfloat16 and tilize on-device inside the captured trace (bit-exact).
-        rm_in = r_padded.ndim == 3 and int(r_padded.shape[-1]) == 3 and int(r_padded.shape[-2]) % 32 == 0
-        if rm_in:
-            in_r = ttnn.from_torch(r_padded.float().to(torch.bfloat16).contiguous(), layout=ttnn.ROW_MAJOR_LAYOUT,
-                                   dtype=ttnn.bfloat16, device=self.tt_device)
+        """Stage the persistent input buffers, run the step twice (compile, then the lazy per-batch caches), and
+        capture it. ``capture=False`` stops after the warm steps (`prime_traced`): a lane primed that way owns every
+        persistent buffer it will ever need before any other lane's capture borrows free DRAM as trace scratch."""
+        primed = getattr(self, "_diff_trace", None)
+        if primed is not None and primed.get("tid") is None and (primed["B"], primed["N_padded"]) == (B, N_padded):
+            tr = primed
         else:
-            in_r = self._from_torch(r_padded)        # persistent input buffer
-        in_times = self._from_torch(times)
+            # Coords are [B, N, 3]: host-tilizing pads width 3 -> 32 (10.7x blowup) on CPU every step.
+            # Stage as ROW_MAJOR bfloat16 and tilize on-device inside the captured trace (bit-exact).
+            rm_in = r_padded.ndim == 3 and int(r_padded.shape[-1]) == 3 and int(r_padded.shape[-2]) % 32 == 0
+            if rm_in:
+                in_r = ttnn.from_torch(r_padded.float().to(torch.bfloat16).contiguous(), layout=ttnn.ROW_MAJOR_LAYOUT,
+                                       dtype=ttnn.bfloat16, device=self.tt_device)
+            else:
+                in_r = self._from_torch(r_padded)        # persistent input buffer
+            tr = {"tid": None, "in_r": in_r, "in_times": self._from_torch(times), "rm_in": rm_in,
+                  "out": None, "B": B, "N_padded": N_padded, "large": large_seq_len}
+        in_r, in_times, rm_in = tr["in_r"], tr["in_times"], tr["rm_in"]
 
         def _step():
             if rm_in:
@@ -22136,34 +22170,19 @@ class DiffusionModule(TorchWrapper):
                 return out_t
             return self._run_diffusion_device(in_r, in_times, large_seq_len)
 
-        _ = _step()   # warmup / compile
-        _ = _step()   # 2nd warmup: populate lazy _s_conditioned/_c_reshaped + per-layer s_o
-        ttnn.synchronize_device(self.tt_device)
-        tid, out = capture_trace(self.tt_device, _step)
-        self._diff_trace = {"tid": tid, "in_r": in_r, "in_times": in_times, "rm_in": rm_in,
-                            "out": out, "B": B, "N_padded": N_padded}
-        return self._diff_trace
+        if tr is not primed:
+            _ = _step()   # warmup / compile
+            _ = _step()   # 2nd warmup: populate lazy _s_conditioned/_c_reshaped + per-layer s_o
+        self._diff_trace = tr
+        if capture:
+            ttnn.synchronize_device(self.tt_device)
+            tr["tid"], tr["out"] = capture_trace(self.tt_device, _step)
+        return tr
 
-    def forward_traced(
-        self,
-        r: torch.Tensor,
-        times: torch.Tensor,
-        s_inputs: torch.Tensor,
-        s_trunk: torch.Tensor,
-        q: torch.Tensor,
-        c: torch.Tensor,
-        bias_encoder: torch.Tensor,
-        bias_token: torch.Tensor,
-        bias_decoder: torch.Tensor,
-        keys_indexing: torch.Tensor,
-        mask: torch.Tensor,
-        atom_to_token: torch.Tensor,
-        during_device=None,
-    ) -> torch.Tensor:
-        """Traced equivalent of ``forward``. Captures the per-step DiT device
-        graph once per (B, N_padded) and replays it each step with the new
-        ``r`` / ``times`` staged into the captured input buffers. Requires a
-        device opened with get_device(trace="diffusion")."""
+    def _execute_traced(self, r, times, s_inputs, s_trunk, q, c, bias_encoder, bias_token, bias_decoder,
+                        keys_indexing, mask, atom_to_token, capture=True):
+        """Stage ``r`` / ``times`` into the captured input buffers and queue the replay (non-blocking); capture
+        first if this (B, N_padded) has no trace. Returns ``(trace, N)``."""
         require_trace_region("the diffusion trace")
         seq_len, N, N_padded = self._populate_diffusion_cache(
             r.shape[0], s_inputs, s_trunk, q, c,
@@ -22175,17 +22194,58 @@ class DiffusionModule(TorchWrapper):
         large = seq_len > SEQ_LEN_MORE_CHUNKING
         B = r.shape[0]
         tr = getattr(self, "_diff_trace", None)
-        if tr is None or tr["B"] != B or tr["N_padded"] != N_padded:
-            if tr is not None:
+        if tr is None or tr["tid"] is None or tr["B"] != B or tr["N_padded"] != N_padded:
+            if tr is not None and (tr["B"], tr["N_padded"]) != (B, N_padded):
                 self._release_trace()
-            tr = self._capture_diff_trace(r, times, large, B, N_padded)
+            tr = self._capture_diff_trace(r, times, large, B, N_padded, capture=capture)
+            if not capture:
+                return tr, N
         ttnn.copy_host_to_device_tensor(self._host_tt_rm(r) if tr["rm_in"] else self._host_tt(r), tr["in_r"])
         ttnn.copy_host_to_device_tensor(self._host_tt(times), tr["in_times"])
         ttnn.execute_trace(self.tt_device, tr["tid"], cq_id=0, blocking=False)
+        return tr, N
+
+    def forward_traced(self, r: torch.Tensor, times: torch.Tensor, *cond, during_device=None, **kw) -> torch.Tensor:
+        """Traced equivalent of ``forward`` (same conditioning arguments). Captures the per-step DiT device
+        graph once per (B, N_padded) and replays it each step with the new ``r`` / ``times`` staged into the
+        captured input buffers. Requires a device opened with get_device(trace="diffusion")."""
+        tr, N = self._execute_traced(r, times, *cond, **kw)
         if during_device is not None:
             during_device()
         result = torch.Tensor(ttnn.to_torch(tr["out"])).to(torch.float32)
         return result[:, :N, :]
+
+    # Diffusion LANES: several cross-fold batches, each on its own DiT state (`lane`), denoised in lockstep so
+    # the device replays one lane's step while the host runs another lane's sampler (Boltz2 `sample_lanes`).
+    def prime_traced(self, r: torch.Tensor, times: torch.Tensor, *cond, **kw):
+        """Everything `forward_traced` allocates for a persistent lifetime (conditioning, lazy caches, input
+        buffers), without the capture. A trace replays over the DRAM that was free when it was captured, so a
+        second lane's persistent state allocated after the first lane's capture could sit in that scratch and
+        be overwritten by every replay; priming every lane before any capture rules that out."""
+        self._execute_traced(r, times, *cond, capture=False, **kw)
+
+    def launch_traced(self, r: torch.Tensor, times: torch.Tensor, *cond, **kw):
+        """Queue this step's replay and a non-blocking read of its output behind it; `collect_traced` waits.
+        The read is queued before any other lane's replay, so it never waits on that lane."""
+        tr, N = self._execute_traced(r, times, *cond, **kw)
+        host = ttnn.from_device(tr["out"], blocking=False)
+        return host, ttnn.record_event(self.tt_device), N
+
+    @staticmethod
+    def collect_traced(handle) -> torch.Tensor:
+        host, event, N = handle
+        ttnn.event_synchronize(event)
+        return torch.Tensor(ttnn.to_torch(host)).to(torch.float32)[:, :N, :]
+
+    def lane(self) -> "DiffusionModule":
+        """A second adapter over the SAME device weights with its own per-batch state and trace. The module
+        tree is cloned as Python objects with every leaf (device weight, config) shared, so the clone costs
+        no weight bytes; it is taken from a reset module, so no per-batch tensor is shared either."""
+        self.reset_static_cache()
+        other = type(self)()
+        other.compute_kernel_config = self.compute_kernel_config
+        other.module = _share_leaves(self.module, {})
+        return other
 
     def reset_sample_width(self):
         """Drop what is staged per sample batch so a narrower chunk re-stages it, but keep the
