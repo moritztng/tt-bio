@@ -43,6 +43,9 @@ def main() -> int:
     ap.add_argument("--max-calls", type=int, default=400)
     args = ap.parse_args()
 
+    rows_path = Path(args.out).with_suffix(".rows.jsonl")
+    rows_path.write_text("")
+
     repo = Path(args.repo).resolve()
     sys.path.insert(0, str(repo / "perf" / "bzg_census_main64"))
     import diag_nomsa
@@ -82,7 +85,10 @@ def main() -> int:
             so = _stats(ttnn.to_torch(o).float())
             row.update(out_nonfinite=so["nonfinite"], out_absmax=so["absmax"], out_absmean=so["absmean"])
         calls.append(row)
-        print(json.dumps(row), flush=True)
+        # tt-metal's own progress writer shares this stdout without O_APPEND and clobbered the first
+        # 40 rows of the first run from offset 0. Rows go to their own file.
+        with open(rows_path, "a") as fh:
+            fh.write(json.dumps(row) + "\n")
 
         if out is not None and mod is not None:
             blew_up = row["out_nonfinite"] or (
@@ -91,10 +97,12 @@ def main() -> int:
             if blew_up and not row["in_nonfinite"] and "x" not in grab:
                 _keep(grab, mod, x_t, add_to_input, idx)
                 raise _Stop
-            am = row.get("out_absmax", float("nan"))
-            if am == am and am > worst.get("absmax", -1.0):
+            if row["in_nonfinite"] and "x" not in grab and "x" in worst:
+                # The blow-up already happened upstream of this call: replay the last clean input.
+                grab.update(worst)
+                raise _Stop
+            if not row["in_nonfinite"] and row["in_absmax"] == row["in_absmax"]:
                 _keep(worst, mod, x_t, add_to_input, idx)
-                worst["absmax"] = am
         if idx + 1 >= args.max_calls:
             raise _Stop
 
@@ -141,7 +149,7 @@ def main() -> int:
     cap = grab if "x" in grab else worst
     if "x" in cap:
         res["captured"] = dict(idx=cap["idx"], resid=cap["resid"],
-                               reason="first non-finite output" if "x" in grab else "largest |out|")
+                               reason="the call that blew up, or the last clean input before one")
         z = cap["x"].float()
         z64 = z.double()
         mu, sd = z64.mean(-1), z64.std(-1, unbiased=False)
