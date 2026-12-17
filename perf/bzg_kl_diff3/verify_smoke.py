@@ -94,7 +94,7 @@ def run_fold(batch: int) -> int:
         with state._maybe_ref_bf16():
             preds = model.predict_many(batches)
         ttnn.synchronize_device(T.get_device())
-        return [t.detach().cpu().float().clone() for p in preds for t in (p["coords"], p["z"])]
+        return [t.detach().cpu().float().clone() for p in preds for t in (p.get("coords"), p.get("z")) if t is not None]
 
     # Cold + warm
     run_once()
