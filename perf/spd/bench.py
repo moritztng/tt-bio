@@ -156,7 +156,11 @@ def parse_arm(spec):
         elif p in ("trace", "notrace"):
             trace = p == "trace"
         elif p.startswith("L="):
-            lv = p[2:]
+            # `L=` with nothing after it means "the shipped default set, override nothing".
+            # Passing "" through would export TT_BIO_LEVERS="" and fold with NO levers at all,
+            # i.e. silently grade a different model than the arm name claims (and before this,
+            # lever_set("") raised IndexError and killed the arm).
+            lv = p[2:] or None
         elif p:
             # A comma starts a new pair only before NAME=, so a value can list several sites.
             env.update(kv.split("=", 1) for kv in re.split(r",(?=[A-Za-z_][A-Za-z0-9_]*=)", p))
