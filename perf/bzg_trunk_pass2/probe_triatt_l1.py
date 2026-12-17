@@ -57,34 +57,30 @@ def main() -> int:
     model._levers = set(boltz2.BH_LEVERS_NORMAL)
     batch = to_batch(state.prepare(FIXTURE, method=None, progress=state.pfn)[0], state.torch_device)
 
-    # Capture live (z, mask_start, mask_end) entering pairformer block 0
+    # Capture live (z, mask_start, mask_end) entering pairformer block 0 (hook class __call__)
     pf = model.model.pairformer_module if hasattr(model, "model") else model.pairformer_module
     pf = getattr(pf, "_orig_mod", pf)
     pf = getattr(pf, "module", pf)
     blk0 = pf.blocks[0]
     cap = {}
-    orig_start = blk0.triangle_attention_start.__call__
-    orig_end = blk0.triangle_attention_end.__call__
+    orig_ta_call = T.TriangleAttention.__call__
 
-    def cap_s(x, mask=None, **kw):
-        if "s_x" not in cap:
+    def cap_ta(self, x, mask=None, *args, **kw):
+        if self is blk0.triangle_attention_start and "s_x" not in cap:
             cap["s_x"] = ttnn.clone(x)
             cap["s_m"] = ttnn.clone(mask) if mask is not None else None
-        return orig_start(x, mask, **kw)
-
-    def cap_e(x, mask=None, **kw):
-        if "e_x" not in cap:
+        elif self is blk0.triangle_attention_end and "e_x" not in cap:
             cap["e_x"] = ttnn.clone(x)
             cap["e_m"] = ttnn.clone(mask) if mask is not None else None
-        return orig_end(x, mask, **kw)
+        return orig_ta_call(self, x, mask, *args, **kw)
 
-    blk0.triangle_attention_start.__call__ = cap_s
-    blk0.triangle_attention_end.__call__ = cap_e
-    torch.manual_seed(0)
-    with state._maybe_ref_bf16():
-        model.predict_many([batch])
-    blk0.triangle_attention_start.__call__ = orig_start
-    blk0.triangle_attention_end.__call__ = orig_end
+    T.TriangleAttention.__call__ = cap_ta
+    try:
+        torch.manual_seed(0)
+        with state._maybe_ref_bf16():
+            model.predict_many([batch])
+    finally:
+        T.TriangleAttention.__call__ = orig_ta_call
 
     subsets = ["", "b", "qb", "gb", "kb", "vb", "qgb", "kvb", "kgb", "vgb", "qkb", "qvb"]
     results = {}

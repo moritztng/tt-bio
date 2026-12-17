@@ -143,31 +143,31 @@ def main() -> int:
             setattr(ttnn, nm, make_wrap(nm, orig_ops[nm]))
     ttnn.get_memory_view = wrapped_gmv
 
-    # Hook layer 0 of pairformer_module on its 1st call in this fold
+    # Hook PairformerLayer.__call__ on the class (Python invokes type(obj).__call__, not instance.__call__)
     pf = model.model.pairformer_module if hasattr(model, "model") else model.pairformer_module
     pf = getattr(pf, "_orig_mod", pf)
     pf = getattr(pf, "module", pf)
     blk0 = pf.blocks[0]
-    orig_call = blk0.__call__
+    orig_cls_call = T.PairformerLayer.__call__
     done_layer = [False]
 
-    def hook_blk0(*args, **kw):
-        if not done_layer[0]:
+    def hook_blk0(self, *args, **kw):
+        if self is blk0 and not done_layer[0]:
             done_layer[0] = True
             recording[0] = True
             try:
-                return orig_call(*args, **kw)
+                return orig_cls_call(self, *args, **kw)
             finally:
                 recording[0] = False
-        return orig_call(*args, **kw)
+        return orig_cls_call(self, *args, **kw)
 
-    blk0.__call__ = hook_blk0
+    T.PairformerLayer.__call__ = hook_blk0
     try:
         torch.manual_seed(0)
         with state._maybe_ref_bf16():
             model.predict_many([batch])
     finally:
-        blk0.__call__ = orig_call
+        T.PairformerLayer.__call__ = orig_cls_call
         ttnn.get_memory_view = orig_gmv
         for nm, fn in orig_ops.items():
             setattr(ttnn, nm, fn)
