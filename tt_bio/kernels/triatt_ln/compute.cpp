@@ -39,20 +39,11 @@ constexpr uint32_t ABL = get_compile_time_arg_val(3);
 #ifndef LNS
 #define LNS 0  // triatt_ln.LN_SHARE: G; this core norms rows i % G == runtime arg 2 and takes the others' xn in c_5
 #endif
-#ifndef OPT_CMP
-#define OPT_CMP 0  // 1: skip redundant per-block pack_reconfig and end-of-row transpose_bias mm_init
-#endif
 #ifndef CMP_BATCH
 #define CMP_BATCH 0  // >1: process up to CMP_BATCH rows stage-major in LN + bias-first batched projection
 #endif
 #ifndef BBLK
-#define BBLK 4       // tiles per DST acquire inside CMP_BATCH LN eltwise stages (1..4)
-#endif
-#ifndef MM2X2
-#define MM2X2 0      // 1: 2x2 subblock matmul in CMP_BATCH projection (reuses both xn and w)
-#endif
-#ifndef LN_FUSE
-#define LN_FUSE 0    // 1: fuse var+rstd and (xc*rstd)*gamma+beta in DEST via binary_dest_reuse_tiles
+#define BBLK 2       // tiles per DST acquire inside CMP_BATCH LN eltwise stages (1..4)
 #endif
 constexpr uint32_t SBW = 4;                              // fp32 half-sync DST holds 4 tiles
 constexpr uint32_t NFULL = NW / SBW * SBW;
@@ -82,7 +73,7 @@ struct LnCbs {
 // HM: the bias tile is packed bf16 to c_18 and comes back through the unpacker's transpose, so it leaves exactly
 // as the permute would have left it. transpose_wh_dest in DST after the matmul moved q, k, v and g as well as the
 // bias (perf/mol1_triattn/bh_diag.py): it stalls on a srcA valid the matmul does not leave and clears the next one.
-ALWI void transpose_bias(uint32_t a_cb, uint32_t cb, uint32_t slot, bool reinit_mm) {
+ALWI void transpose_bias(uint32_t a_cb, uint32_t cb, uint32_t slot) {
     cb_wait_front(bias_cb, 1);
     transpose_wh_init_short(bias_cb);
     tile_regs_acquire();
@@ -92,10 +83,8 @@ ALWI void transpose_bias(uint32_t a_cb, uint32_t cb, uint32_t slot, bool reinit_
     pack_tile<true>(0, cb, slot);
     tile_regs_release();
     cb_pop_front(bias_cb, 1);
-    if (reinit_mm) {
-        mm_block_init_short(a_cb, w_cb, false, SBW, 1, Kt);   // the next full block's; a tail inits its own
-        reconfig_data_format(w_cb, a_cb);
-    }
+    mm_block_init_short(a_cb, w_cb, false, SBW, 1, Kt);   // the next full block's; a tail inits its own
+    reconfig_data_format(w_cb, a_cb);
 }
 
 template <uint32_t W>
@@ -112,22 +101,10 @@ ALWI void project(uint32_t a_cb, uint32_t n0, uint32_t nq, uint32_t bi, uint32_t
     tile_regs_wait();
     // nq is a multiple of SBW, so a block never straddles the two buffers
     const uint32_t cb = NQ && n0 >= nq ? (uint32_t)tt::CBIndex::c_4 : out_cb, at = NQ && n0 >= nq ? n0 - nq : n0;
-    if constexpr (NQ) {
-        if constexpr (!OPT_CMP) {
-            pack_reconfig_data_format(cb);
-        } else if (n0 == nq) {
-            pack_reconfig_data_format(cb);
-        }
-    }
+    if constexpr (NQ) pack_reconfig_data_format(cb);
     for (uint32_t i = 0; i < W; ++i) {
         if (HM && i == b) {
-            if constexpr (OPT_CMP && NQ) {
-                if (cb == out_cb) pack_reconfig_data_format(bias_cb);
-            }
             pack_tile<true>(i, bias_cb, 0);
-            if constexpr (OPT_CMP && NQ) {
-                if (cb == out_cb) pack_reconfig_data_format(cb);
-            }
         } else {
             pack_tile<true>(i, cb, at + i);
         }
@@ -135,7 +112,7 @@ ALWI void project(uint32_t a_cb, uint32_t n0, uint32_t nq, uint32_t bi, uint32_t
     tile_regs_release();
     if (HM && b < W) {
         cb_push_back(bias_cb, 1);
-        transpose_bias(a_cb, cb, at + b, !OPT_CMP || (n0 + W < NW));
+        transpose_bias(a_cb, cb, at + b);
     }
 }
 
@@ -207,70 +184,6 @@ ALWI void layer_norm_batch(uint32_t B) {
     cb_pop_front(cb_mean, B);
     cb_wait_front(cb_xc, B * Kt);
     stage_batch<B_MUL>(cb_xc, cb_xc, cb_tmp, B);
-#if LN_FUSE
-    reconfig_data_format(cb_tmp, cb_scaler);
-    pack_reconfig_data_format(cb_rstd);
-    cb_wait_front(cb_tmp, B * Kt);
-    cb_reserve_back(cb_rstd, B);
-    tile_regs_acquire();
-    reduce_init<REDUCE_OP, REDUCE_DIM, true>(cb_tmp, cb_scaler, cb_rstd);
-    MATH((llk_math_reduce_init<REDUCE_OP, REDUCE_DIM, DST_ACCUM_MODE, LN_RFID, true>()));
-    for (uint32_t b = 0; b < B; ++b) {
-        for (uint32_t i = 0; i < Kt; ++i) {
-            MATH((llk_math_reduce<REDUCE_OP, REDUCE_DIM, DST_ACCUM_MODE, LN_RFID, false, true>(cb_tmp, cb_scaler, b)));
-            UNPACK((llk_unpack_AB_reduce<REDUCE_OP, REDUCE_DIM>(cb_tmp, cb_scaler, b * Kt + i, 0)));
-        }
-    }
-    reduce_uninit<true>();
-    reconfig_data_format(cb_tmp, cb_eps);
-    binary_dest_reuse_tiles_init<EltwiseBinaryType::ELWADD, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_eps);
-    for (uint32_t b = 0; b < B; ++b) {
-        binary_dest_reuse_tiles<EltwiseBinaryType::ELWADD, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_eps, 0, b);
-    }
-    rsqrt_tile_init();
-    for (uint32_t b = 0; b < B; ++b) rsqrt_tile(b);
-    tile_regs_commit();
-    tile_regs_wait();
-    for (uint32_t b = 0; b < B; ++b) pack_tile(b, cb_rstd);
-    tile_regs_release();
-    cb_push_back(cb_rstd, B);
-    cb_pop_front(cb_tmp, B * Kt);
-
-    cb_wait_front(cb_rstd, B);
-    pack_reconfig_data_format(xn_cb);
-    cb_reserve_back(xn_cb, B * Kt);
-    for (uint32_t row = 0; row < B; ++row) {
-        const uint32_t base = row * Kt;
-        for (uint32_t i0 = 0; i0 < Kt; i0 += BBLK) {
-            const uint32_t n = (Kt - i0 < BBLK) ? (Kt - i0) : BBLK;
-            tile_regs_acquire();
-            reconfig_data_format(cb_xc, cb_rstd);
-            mul_bcast_cols_init_short(cb_xc, cb_rstd);
-            ln_prologue::mul_math_init<BroadcastType::COL, LN_CFID>(cb_xc, cb_rstd);
-            for (uint32_t j = 0; j < n; ++j) {
-                ln_prologue::mul<BroadcastType::COL, LN_CFID>(cb_xc, cb_rstd, base + i0 + j, row, j);
-            }
-            reconfig_data_format(cb_xc, cb_gamma);
-            binary_dest_reuse_tiles_init<EltwiseBinaryType::ELWMUL, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_gamma);
-            for (uint32_t j = 0; j < n; ++j) {
-                binary_dest_reuse_tiles<EltwiseBinaryType::ELWMUL, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(
-                    cb_gamma, i0 + j, j);
-            }
-            binary_dest_reuse_tiles_init<EltwiseBinaryType::ELWADD, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_beta);
-            for (uint32_t j = 0; j < n; ++j) {
-                binary_dest_reuse_tiles<EltwiseBinaryType::ELWADD, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(
-                    cb_beta, i0 + j, j);
-            }
-            tile_regs_commit();
-            tile_regs_wait();
-            for (uint32_t j = 0; j < n; ++j) pack_tile(j, xn_cb);
-            tile_regs_release();
-        }
-    }
-    cb_push_back(xn_cb, B * Kt);
-    cb_pop_front(cb_xc, B * Kt);
-    cb_pop_front(cb_rstd, B);
-#else
     row_mean_batch(cb_tmp, cb_var, B, true);
     cb_wait_front(cb_var, B);
     reconfig_data_format(cb_var, cb_eps);
@@ -297,12 +210,11 @@ ALWI void layer_norm_batch(uint32_t B) {
     cb_wait_front(cb_xc, B * Kt);
     stage_batch<B_ADD_ROW>(cb_xc, cb_beta, xn_cb, B);
     cb_pop_front(cb_xc, B * Kt);
-#endif
 }
 
 ALWI void project_batch(uint32_t B, uint32_t nq, uint32_t bi) {
     if (NQ && HM && bi == NFULL && NW == NFULL + 1 && nq == NFULL) {
-        // Step 1: B x 1 batched bias matmul + B-tile transpose_wh -> c_4 (so writer can stream immediately in Step 2)
+        // Step 1: B x 1 batched bias matmul + B-tile transpose_wh -> c_4 (so writer streams immediately in Step 2)
         cb_reserve_back(bias_cb, B);
         mm_block_init_short(xn_cb, w_cb, false, 1, B, Kt);
         reconfig_data_format(w_cb, xn_cb);
@@ -334,55 +246,25 @@ ALWI void project_batch(uint32_t B, uint32_t nq, uint32_t bi) {
         cb_push_back(tt::CBIndex::c_4, B);
 
         // Step 2: q, k, v, g projection streamed to out_cb with zero reconfigs
-        uint32_t b = 0;
-#if MM2X2
-        if (B >= 2) {
-            mm_block_init_short(xn_cb, w_cb, false, 2, 2, Kt);
-            reconfig_data_format(w_cb, xn_cb);
-            pack_reconfig_data_format(out_cb);
-            for (; b + 2 <= B; b += 2) {
-                cb_reserve_back(out_cb, 2 * nq);
-                for (uint32_t n0 = 0; n0 < NFULL; n0 += 2) {
-                    tile_regs_acquire();
-                    for (uint32_t k = 0, i1 = n0; k < Kt; ++k, i1 += NW) {
-                        matmul_block(xn_cb, w_cb, b * Kt + k, i1, 0, false, 2, 2, Kt);
-                    }
-                    if constexpr (RNE) {
-                        for (uint32_t i = 0; i < 4; ++i) round_bf16_rne_tile(i);
-                    }
-                    tile_regs_commit();
-                    tile_regs_wait();
-                    pack_tile<true>(0, out_cb, n0);
-                    pack_tile<true>(1, out_cb, n0 + 1);
-                    pack_tile<true>(2, out_cb, nq + n0);
-                    pack_tile<true>(3, out_cb, nq + n0 + 1);
-                    tile_regs_release();
+        mm_block_init_short(xn_cb, w_cb, false, SBW, 1, Kt);
+        reconfig_data_format(w_cb, xn_cb);
+        pack_reconfig_data_format(out_cb);
+        for (uint32_t b = 0; b < B; ++b) {
+            cb_reserve_back(out_cb, nq);
+            for (uint32_t n0 = 0; n0 < NFULL; n0 += SBW) {
+                tile_regs_acquire();
+                for (uint32_t k = 0, i1 = n0; k < Kt; ++k, i1 += NW) {
+                    matmul_block(xn_cb, w_cb, b * Kt + k, i1, 0, false, SBW, 1, Kt);
                 }
-                cb_push_back(out_cb, 2 * nq);
-            }
-        }
-#endif
-        if (b < B) {
-            mm_block_init_short(xn_cb, w_cb, false, SBW, 1, Kt);
-            reconfig_data_format(w_cb, xn_cb);
-            pack_reconfig_data_format(out_cb);
-            for (; b < B; ++b) {
-                cb_reserve_back(out_cb, nq);
-                for (uint32_t n0 = 0; n0 < NFULL; n0 += SBW) {
-                    tile_regs_acquire();
-                    for (uint32_t k = 0, i1 = n0; k < Kt; ++k, i1 += NW) {
-                        matmul_block(xn_cb, w_cb, b * Kt + k, i1, 0, false, SBW, 1, Kt);
-                    }
-                    if constexpr (RNE) {
-                        for (uint32_t i = 0; i < SBW; ++i) round_bf16_rne_tile(i);
-                    }
-                    tile_regs_commit();
-                    tile_regs_wait();
-                    for (uint32_t i = 0; i < SBW; ++i) pack_tile<true>(i, out_cb, n0 + i);
-                    tile_regs_release();
+                if constexpr (RNE) {
+                    for (uint32_t i = 0; i < SBW; ++i) round_bf16_rne_tile(i);
                 }
-                cb_push_back(out_cb, nq);
+                tile_regs_commit();
+                tile_regs_wait();
+                for (uint32_t i = 0; i < SBW; ++i) pack_tile<true>(i, out_cb, n0 + i);
+                tile_regs_release();
             }
+            cb_push_back(out_cb, nq);
         }
         return;
     }
