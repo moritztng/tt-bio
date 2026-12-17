@@ -320,6 +320,46 @@ LEGS = [
         max_plddt_delta_fast=0.03,
         device_args=("--proteins", "cdk2x2_512", "--loops", "10", "--steps", "100"),
         note="CDK2 tandem at 512 aa, the perf page's fixture; grades the mean-plDDT gap"),
+    # --- ESMFold2.1 (2026-11-30): the same trunk, a retrained confidence head ---
+    # These are their own legs and not a wider --checkpoint list on the two above, because the
+    # gate's unit is the leg: a 2.1 regression has to be able to go red while 2.0 stays green,
+    # and the verdict has to name which checkpoint moved. The structure legs mirror the 2.0 ones
+    # target for target and seed for seed, so the two records are directly comparable.
+    Leg("esmfold2.1-trpcage", "esmfold2.1", "esmfold2", "examples/trpcage.yaml",
+        committed_json="", seeds=(0, 1, 2, 3, 4),
+        note="48-block trunk on the 2026-11-30 checkpoint; the same four targets as the "
+             "esmfold2 leg. No committed record yet: a drift check needs a record of THIS "
+             "checkpoint, which the first full gate run mints"),
+    Leg("esmfold2.1-fast-trpcage", "esmfold2.1-fast", "esmfold2", "examples/trpcage.yaml",
+        committed_json="", seeds=(0, 1, 2, 3, 4),
+        note="24-block trunk on the 2026-11-30 checkpoint; same targets as the esmfold2-fast "
+             "leg, same reason for an empty committed record"),
+    # THE POINT OF 2.1, and the one thing the structure legs above cannot see. Biohub retrained
+    # the confidence head to stop ESMFold2 reading confident on disordered regions, so the leg
+    # that grades the fix folds a protein that is disordered end to end: human alpha-synuclein
+    # (UniProt P37840, 140 aa), the same target scripts/esmfold2_e2e_parity.py carries.
+    #
+    # Measured here 2026-12-17 on qb1 card 2 (Blackhole p150a, 3 seeds, 20 steps, 3 loops):
+    # the 2.0 reference reads mean plDDT 0.787-0.794 on this target and the 2.1 reference reads
+    # 0.426-0.439 on the same seeds through the same harness. That gap IS the retrain, and it is
+    # why a 2.1 checkpoint silently loading 2.0 confidence weights would be caught here.
+    #
+    # The bar is LOOSE on purpose and is not the 0.005 the 512 aa leg uses. A flat confidence
+    # landscape has nothing for the device's bf16 trunk to agree with: the same-seed device-vs-
+    # reference gap measured 0.055 / 0.003 / 0.011 over three seeds against a 0.013 reference
+    # seed spread, where the ordered targets sit at 0.0004-0.005. 0.08 catches the failure this
+    # leg exists for (the head not being the 2.1 head, a 0.36 move) and does not fire on the
+    # noise that target geometry guarantees.
+    Leg("esmfold2.1-disordered", "esmfold2.1", "esmfold2", "",
+        committed_json="", seeds=(0, 1, 2), max_plddt_delta=0.08, max_plddt_delta_fast=0.08,
+        device_args=("--proteins", "synuclein", "--steps", "20", "--loops", "3"),
+        note="alpha-synuclein at 140 aa, disordered end to end; grades the mean-plDDT gap, "
+             "which is the only metric here that can see the 2.1 confidence head at all"),
+    Leg("esmfold2.1-fast-disordered", "esmfold2.1-fast", "esmfold2", "",
+        committed_json="", seeds=(0, 1, 2), max_plddt_delta=0.08, max_plddt_delta_fast=0.08,
+        device_args=("--proteins", "synuclein", "--steps", "20", "--loops", "3"),
+        note="the same disordered target on the 24-block 2.1 checkpoint"),
+
     # A capability with no gate leg regresses quietly, and this one regresses in the worst
     # way available: the ligand is dropped and the fold still succeeds. So the leg exists,
     # and _esmfold2_verdict refuses to call a record with an empty ligand block a PASS.
