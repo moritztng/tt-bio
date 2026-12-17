@@ -59,6 +59,7 @@ READ_PACE = 8  # NOC read pacing (tiles per noc_async_read_barrier; 0 = legacy 6
 ZT_VAR_BLK = 0  # 0=legacy 2-buf aligned, 1=1-buf R<=16 align=1, 2=2-buf R=4 align=1 paced 1/R per row
 ZIN_EARLY = False  # issue z_in(nb) DRAM reads right after cb_z_out(nb-1) arrives, overlapping stage_zt_row
 KV_TRID = False  # forward K/V over KV-chain with TRID_KV=1 so noc_async_writes_flushed never waits on TRID_ZOUT
+KV_CHAIN_EN = True  # forward K/V from q_idx=0 to q_idx=1; False lets both q-chunks read K/V directly from DRAM
 EXP_CONT = False  # continuous multi-tile SFPLOADMACRO EXP without inter-tile CFG/drain stalls
 FAST_RECIP = 0  # 0=stock 2-NR compat, 1=BH SFPARECIP+1-NR 2-row continuous, 2=BH SFPARECIP+2-NR
 GATE_POLY_MODE = 2  # 2=poly6, 3=zero-leak SFPLUTFP32 TABLE1 (gate_lut2)
@@ -423,7 +424,7 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
     reader_defs["TRIATT_FAST_READ"] = "1"
     if rows is not None:
         reader_defs["QKV_PITCH_T"] = "1"
-    chained = q_pf > 1
+    chained = (q_pf > 1) and (is_wormhole() or bool(KV_CHAIN_EN))
     if chained:
         reader_defs["KV_CHAIN_EVERY_BATCH"] = "1"
     if use_zt_split:
@@ -590,7 +591,7 @@ def sdpa_tail(q, k, v, mask, g, wo, z_in, z_out, scale: float,
            int(SUBEXP_SPLIT), bool(SUBEXP_XSGATE), bool(QK_TILEWISE_MAX),
            int(TAIL_STREAMING), int(SUBEXP_MATH_TILES),
            int(ZT_NCRISC_TILES), bool(ZIN_PREFETCH), int(READ_PACE),
-           int(ZT_VAR_BLK), bool(ZIN_EARLY), bool(KV_TRID),
+           int(ZT_VAR_BLK), bool(ZIN_EARLY), bool(KV_TRID), bool(KV_CHAIN_EN),
            bool(EXP_CONT), int(FAST_RECIP), int(GATE_POLY_MODE),
            int(COMP_ABL), int(CORE_ABL), bool(IM_BFP8), struct.pack("f", float(scale)))
     if key not in _CACHE:
