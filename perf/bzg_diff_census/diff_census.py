@@ -14,6 +14,10 @@ Same fold as perf/bzg_census_b8 (eight circular shifts of cfcb_512's chain, 512 
   ident   placement-lever identity: warm batches with --ident-lever off, on, off again in this process (each batch
           recaptures the diffusion trace), coords digest per fold, max abs deviation vs the first, and the first
           batch's coords saved beside --out (.npz) so two processes or two chips can be compared.
+  burn    after ops: the --top sites by synced ms/step, each re-run back to back on its live args at its first
+          call in step --burn-step for --burn-s seconds with a 20 Hz board sampler (perf/bzg_power/opburn.py):
+          steady W, AICLK, ms/call, mJ/call and the throttle tax ms/step * (1 - AICLK/1350). The rollout that
+          hosts the burns is discarded (in-place ops drift their own values).
 
     TT_VISIBLE_DEVICES=0 python3 perf/bzg_diff_census/diff_census.py --out out/dc_c0.json
 """
@@ -47,6 +51,9 @@ def main() -> int:
     ap.add_argument("--op-steps", default="3,4,5,6")
     ap.add_argument("--arms", default="plain,steps,count,ops")
     ap.add_argument("--ident-lever", default="dit_tl1")
+    ap.add_argument("--top", type=int, default=20)
+    ap.add_argument("--burn-step", type=int, default=4)
+    ap.add_argument("--burn-s", type=float, default=3.0)
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
     arms = set(a.arms.split(","))
@@ -336,6 +343,111 @@ def main() -> int:
                 reg["on"] = False
         return g
 
+    def burn_arm(rank, burn_step, burn_s):
+        from bzg_power.opburn import Sampler, summ
+        from tt_bio.runtime import umd_index_to_dev_node
+        S = Sampler(umd_index_to_dev_node()[int(os.environ["TT_VISIBLE_DEVICES"])]).start()
+        want = {f"{r['region']}|{r['site']}|{r['op']}": r for r in rank}
+        done, burns = set(), []
+
+        def addrs(v, acc):
+            if isinstance(v, ttnn.Tensor):
+                try:
+                    acc.add(v.buffer_address())
+                except Exception:
+                    pass
+            elif isinstance(v, (list, tuple)):
+                for x in v:
+                    addrs(x, acc)
+            elif isinstance(v, dict):
+                for x in v.values():
+                    addrs(x, acc)
+            return acc
+
+        def free_new(r, keep):
+            if isinstance(r, ttnn.Tensor):
+                try:
+                    if r.is_allocated() and r.buffer_address() not in keep:
+                        ttnn.deallocate(r)
+                except Exception:
+                    pass
+            elif isinstance(r, (list, tuple)):
+                for x in r:
+                    free_new(x, keep)
+
+        def burn(key, fn, args, kw):
+            r0 = want[key]
+            keep = addrs(list(args), set()) | addrs(kw, set())
+            try:
+                sync(); time.sleep(1.0)
+                n, t0 = 0, time.perf_counter()
+                while time.perf_counter() - t0 < burn_s:
+                    for _ in range(16):
+                        free_new(fn(*args, **kw), keep)
+                    n += 16
+                    sync()
+                t1 = time.perf_counter()
+                ms = 1e3 * (t1 - t0) / n
+                sm = summ(S.window(t0 + 0.5, t1), S.pmax)
+                cell = dict(key=key, calls=n, ms_per_call=round(ms, 4), ms_per_call_synced=r0["ms_per_call"],
+                            ms_per_step_synced=r0["ms_per_step"], calls_per_step=r0["calls_per_step"], **sm)
+                if sm.get("n"):
+                    cell["mJ_per_call"] = round(sm["W_mean"] * ms, 2)
+                    cell["throttle_ms_per_step"] = round(r0["ms_per_step"] * (1 - sm["aiclk_med"] / 1350), 3)
+                print("burn", json.dumps(cell), flush=True)
+            except Exception as e:
+                cell = dict(key=key, error=f"{type(e).__name__}: {e}"[:300])
+                print("burn-error", key, e, flush=True)
+            burns.append(cell)
+            out["burn"] = burns
+            flush()
+
+        reg.update(step=0, mode="burn")
+
+        def bwrap(name, fn):
+
+            def w(*args, **kw):
+                if not reg["on"] or reg.get("inner"):
+                    return fn(*args, **kw)
+                rg = regstack[-1] if regstack else "other"
+                f = inspect.currentframe().f_back
+                while f is not None and "/tt_bio/" not in f.f_code.co_filename:
+                    f = f.f_back
+                site = f"{Path(f.f_code.co_filename).stem}.{f.f_code.co_name}:{f.f_lineno}" if f else "?"
+                key = f"{rg}|{site}|{name}"
+                if key in want and key not in done:
+                    done.add(key)
+                    reg["inner"] = True
+                    try:
+                        burn(key, fn, args, kw)
+                    finally:
+                        reg["inner"] = False
+                return fn(*args, **kw)
+            return w
+
+        unwrap_all()
+        for mod, pre in ((ttnn, ""), (ttnn.experimental, "experimental."), (ttnn.transformer, "transformer.")):
+            for name in dir(mod):
+                fn = getattr(mod, name, None)
+                if name.startswith("_") or not callable(fn) or isinstance(fn, type) or name in SKIP:
+                    continue
+                if not (type(fn).__name__ in ("FastOperation", "Operation") or
+                        str(getattr(fn, "__module__", "")).startswith("ttnn")):
+                    continue
+                try:
+                    setattr(mod, name, bwrap(pre + name, fn))
+                    saved.append((mod, name, fn))
+                except Exception:
+                    pass
+        T.Diffusion.__call__ = gated({burn_step})
+        try:
+            run()
+        except Exception as e:
+            out["burn_fold_error"] = f"{type(e).__name__}: {e}"[:300]
+        S.stop()
+        out["burn_missed"] = [k for k in want if k not in done]
+        flush()
+
     if "count" in arms or "ops" in arms:
         ad._diffusion_trace = False
         run()                                   # untraced warm at the serving width
@@ -383,6 +495,8 @@ def main() -> int:
                                   aiclk=clk.summary(), clock_line=clk.line(), loadavg=os.getloadavg()[0], rows=rows[:300])
                 print("ops", out["ops"]["synced_ms_per_step"], json.dumps(out["ops"]["by_region_ms_per_step"]), flush=True)
                 flush()
+            if "burn" in arms and "ops" in arms:
+                burn_arm(rows[: a.top], a.burn_step, a.burn_s)
         finally:
             unwrap_all()
             T.Diffusion.__call__ = _step
