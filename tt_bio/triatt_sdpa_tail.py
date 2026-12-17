@@ -538,9 +538,12 @@ def sdpa_tail(q, k, v, mask, g, wo, z_in, z_out, scale: float,
         STATS[1] += 1
         return None
 
-    # Default ckc: HiFi2, math_approx=True, fp32_dest_acc=False (ds=8 SDPA + 1-acquire Wo from 0 + add_z_after
-    # matches fp32 f64 parity while unlocking pack-thread gate overlap with FPU Wo matmul).
-    ckc = ckc or (ttnn.MathFidelity.HiFi2, True, False, False)
+    # Default ckc: HiFi2 (or LoFi under triatt_lofi on Blackhole), math_approx=True, fp32_dest_acc=False
+    # (ds=8 SDPA + 1-acquire Wo from 0 + add_z_after matches fp32 f64 parity while unlocking pack-thread gate overlap).
+    if ckc is None:
+        from .tenstorrent import lever, lofi_allowed
+        fid = ttnn.MathFidelity.LoFi if lever("triatt_lofi") and lofi_allowed() else ttnn.MathFidelity.HiFi2
+        ckc = (fid, True, False, False)
     buf_key = tuple(t.memory_config().buffer_type for t in (q, k, v, g, mask))
     key = (B, H, S_raw, S, q.dtype, k.dtype, v.dtype, g.dtype, mask.dtype, wo.dtype, buf_key,
            int(g.padded_shape[2]), int(mask.padded_shape[2]), int(mask.padded_shape[3]),
