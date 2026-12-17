@@ -27,7 +27,7 @@ sys() { echo "/sys/class/tenstorrent/tenstorrent!${NODES[$1]}"; }   # by index i
 st() { echo "$(date -u +%FT%TZ) [$TAG] $*" >> $S; }
 hb() { cat "$(sys $1)/tt_heartbeat"; }
 reset() {  # reset PHASE: every chip of this run, heartbeat must climb on each
-  local i a b ok
+  local i a b ok k
   for i in "${!CHIPS[@]}"; do
     st "reset $1 chip ${CHIPS[$i]}"
     env PATH=/home/ttuser/bzg/env/bin:$PATH flock -w 600 /tmp/bzg-reset.lock timeout 300 tt-smi -r ${CHIPS[$i]} >> $RUN/reset.log 2>&1
