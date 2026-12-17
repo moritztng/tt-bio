@@ -73,7 +73,7 @@ wait_benchlock() {
   while [ -s "$f" ]; do
     pid=$(sed -n "s/.*pid=\\([0-9]*\\).*/\\1/p" "$f" | head -1)
     [ -n "$pid" ] && [ -d "/proc/$pid" ] || return 0
-    n=$((n+1)); [ $n -gt 60 ] && { echo "$(date -u +%FT%TZ) benchlock still held by pid $pid after 30m, folding anyway"; return 0; }
+    n=$((n+1)); [ $n -gt 50 ] && { echo "$(date -u +%FT%TZ) benchlock still held by pid $pid after 25m, folding anyway"; return 0; }
     [ $((n%10)) -eq 1 ] && echo "$(date -u +%FT%TZ) benchlock held by pid $pid, waiting"
     sleep 30
   done
@@ -82,18 +82,18 @@ wait_benchlock() {
 
 wait_benchlock
 
-# k2 (9W3L,9LV4) is the chunk that hit the L1 circular-buffer clash twice on card 2 in run17 and folded clean
-# on card 0, so it does not go back on card 2.
-lane 1 2 0 & A=$!
-lane 3 3 1 & B=$!
-lane 2 5 4 & C=$!
-wait $A $B $C
+# Two lanes only. Card 0 is reserved by another run and card 2 is bzx-recensus chain chip (board 13:58Z,
+# pid 168873), so this run never touches either. k2 (9W3L,9LV4) would also have been kept off card 2 anyway:
+# it hit an L1 circular-buffer clash there twice in run17 and folded clean on card 0.
+lane 1 2 0 4 & A=$!
+lane 3 3 1 5 & B=$!
+wait $A $B
 echo "$(date -u +%FT%TZ) phase1 done"
 
 # phase 2: anything still missing gets a serial retry on the first free card.
 for k in 0 1 2 3 4 5; do
   [ -s "$RUN/u_b/k$k/done" ] && continue
-  for card in 1 3 2 0; do
+  for card in 1 3; do
     card_free "$card" || continue
     fold_arm "$k" "$card" "${CHUNKS[$k]}" && break
   done
