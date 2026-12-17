@@ -26,7 +26,7 @@ def _digest(t) -> str:
     return hashlib.sha256(t.detach().cpu().float().contiguous().numpy().tobytes()).hexdigest()[:16]
 
 
-def _setup(repo: Path, batch_n: int, arm: str, overrides: dict | None = None):
+def _setup(repo: Path, batch_n: int, arm: str, overrides: dict | None = None, sites: str = "all"):
     for p in (repo, repo / "perf", repo / "perf" / "other512", repo / "scripts" / "gpu_vs_tt"):
         sys.path.insert(0, str(p))
 
@@ -36,6 +36,21 @@ def _setup(repo: Path, batch_n: int, arm: str, overrides: dict | None = None):
             if not hasattr(_ptpb, k):
                 raise SystemExit(f"pair_trans_pb has no knob {k}")
             setattr(_ptpb, k, v)
+
+    if sites != "all":
+        # Which call site does the fused kernel break on? `Transition.pair_trans_pb` returning None is
+        # exactly how the op declines, so the stock path runs for the sites this arm switches off:
+        # pb is not None only in PairformerLayer (Transition(z) fused with APB._pair_bias); every
+        # trans-only site (MSA, Confidence, PairConditioning) passes pb=None.
+        import tt_bio.tenstorrent as _T
+        _orig = _T.Transition.pair_trans_pb
+
+        def _gated(self, x, pb=None, **kw):
+            if (pb is None) != (sites == "trans"):
+                return None
+            return _orig(self, x, pb=pb, **kw)
+
+        _T.Transition.pair_trans_pb = _gated
 
     from tt_bio.main import ensure_p300_mesh_descriptor
     ensure_p300_mesh_descriptor()
@@ -112,6 +127,8 @@ def main() -> int:
     ap.add_argument("--arm", required=True, help="label only; the caller sets TT_BIO_LEVERS")
     ap.add_argument("--batch", type=int, default=8)
     ap.add_argument("--out", required=True)
+    ap.add_argument("--sites", default="all", choices=("all", "pairformer", "trans"),
+                    help="which pair_trans_pb call sites stay fused; the rest take the stock path")
     ap.add_argument("--set", dest="knobs", default="",
                     help="comma-separated tt_bio.pair_trans_pb knob overrides, e.g. LN1P=0,FAST_RSQRT=0")
     args = ap.parse_args()
@@ -122,7 +139,7 @@ def main() -> int:
         overrides[k.strip()] = int(v) if v.strip().lstrip("-").isdigit() else v.strip()
 
     repo = Path(args.repo).resolve()
-    run = _setup(repo, args.batch, args.arm, overrides)
+    run = _setup(repo, args.batch, args.arm, overrides, args.sites)
     big = list(range(args.batch))
     _ = run(big)                      # cold
     warm = _rows(run(big), big)       # warm B=N
@@ -138,6 +155,7 @@ def main() -> int:
         arm=args.arm,
         levers=os.environ.get("TT_BIO_LEVERS"),
         knob_overrides=overrides,
+        sites=args.sites,
         levers_set="TT_BIO_LEVERS" in os.environ,
         repo=str(repo),
         git=subprocess.run(["git", "-C", str(repo), "rev-parse", "--short", "HEAD"],
