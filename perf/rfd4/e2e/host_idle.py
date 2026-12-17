@@ -163,9 +163,9 @@ def main():
     E._CardTrunk.launch = stamped_launch
     collect = engine.trunk.collect
 
-    def trunk_collect(pending):
+    def trunk_collect(pending, *x, **k):   # main's collect also takes the step's readout plan
         t = now()
-        r = collect(pending)
+        r = collect(pending, *x, **k)
         mark["collect"] = now()
         acc["collect_wait_s"] += mark["collect"] - t
         return r
