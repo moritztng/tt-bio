@@ -33,7 +33,7 @@ leg() {  # name chip tree levers
 }
 watch_pod() {
   while [ ! -e $O/ALLDONE ]; do
-    if f=$(foreign); then log "FOREIGN: $f -- stopping"; touch $R/STOPPED
+    if f=$(foreign); then log "FOREIGN: $f -- stopping"; touch $R/STOPPED-bisect1024
       pkill -INT -f "bench.py --model boltz2 --data $DATA --out $O" || true; sleep 20
       pkill -9 -f "bench.py --model boltz2 --data $DATA --out $O" || true; return; fi
     sleep 60

@@ -47,7 +47,7 @@ for f in $Q/taken/g*; do
 done
 
 free() { flock -n "$LEASE$1.json" true 2>/dev/null || [ ! -e "$LEASE$1.json" ]; }
-stopped() { [ -e $R/STOPPED ] && echo yes; }
+stopped() { [ -e $R/STOPPED-grade_sweep ] && echo yes; }
 bench() {   # bench <chip> <seed> <inputs> <outdir> <arm> <levers|NONE>
   local c=$1 out=$4 lv=; mkdir -p $out; [ "$6" = NONE ] || lv="TT_BIO_LEVERS=$6"
   [ -d $R/mcache/c$c ] || { mkdir -p $R/mcache; cp -a $SEED_CACHE $R/mcache/c$c 2>/dev/null || mkdir -p $R/mcache/c$c; }
@@ -76,10 +76,17 @@ worker() {  # worker <chip> [gate file]: pull grade jobs until the queue is empt
     bench $c $2 $3 $R/$1/$4/$id-c$c $4 $5; log "c$c $id rc=$? $*"
   done
 }
-guard() { while sleep 60; do why=$(foreign) && { log "STOP: $why"; echo "$why" > $R/STOPPED
+guard() { while sleep 60; do why=$(foreign) && { log "STOP: $why"; echo "$why" > $R/STOPPED-grade_sweep
   pkill -INT -f "perf/spd/bench.py.*--out $R/run"; sleep 30; pkill -KILL -f "perf/spd/bench.py.*--out $R/run"; return; }
   [ -e $R/gq/ALLDONE ] && return; done; }
 
+# The stop sentinel is named after THIS script, and cleared here. It used to be one `$R/STOPPED` shared by every
+# script in this row's remote dir: at 21:23Z `fixtest2.sh`, running alongside, saw a transient pod login, touched
+# it on its way out and never retracted it, and this sweep read a sibling's finished stop as its own - 15 of 60
+# jobs done, 45 dropped, no grade. Every script here polls `foreign` itself every 60 s, so a real intruder still
+# stops this run within a minute; nothing is lost by not sharing the file. A stale sentinel must never outlive the
+# run that wrote it, hence the `rm -f` (and `$Q/ALLDONE`, which otherwise retires the guard at once on a resume).
+rm -f $R/STOPPED-grade_sweep $Q/ALLDONE
 why=$(foreign) && { log "NOT LAUNCHING: $why"; exit 3; }
 log "sweep start tree=$(md5sum $R/$T/tt_bio/tenstorrent.py | cut -c1-8) jobs=$(ls $Q/todo | wc -l)"
 guard & G=$!

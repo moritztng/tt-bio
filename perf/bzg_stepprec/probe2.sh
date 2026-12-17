@@ -13,7 +13,7 @@ leg() { local name=$1 c=$2 inp=$3 smp=$4 out=$O/$1; mkdir -p $out
      timeout 2400 $PY perf/spd/bench.py --model boltz2 --data $DATA --out $out --chip $c --arm $name \
      --inputs $inp --warm 0 --seed 101 --samples $smp > $out/bench.log 2>&1 )
   echo "rc=$? $(date -u +%FT%TZ)" > $out/status; }
-watch_pod() { while [ ! -e $O/ALLDONE ]; do if f=$(foreign); then echo "FOREIGN $f"; touch $R/STOPPED
+watch_pod() { while [ ! -e $O/ALLDONE ]; do if f=$(foreign); then echo "FOREIGN $f"; touch $R/STOPPED-probe2
   pkill -INT -f "out $O" ; sleep 20; pkill -9 -f "out $O"; return; fi; sleep 60; done; }
 watch_pod & WP=$!
 leg l1024b5 0 l1024 5 & leg l1024b2 1 l1024 2 & leg s512b8 2 9TH6_512 8 & leg l1536b2 15 l1536 2 &
