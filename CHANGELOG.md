@@ -6,14 +6,14 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
 ## [Unreleased]
 
 ### Changed
-- **Boltz-2 is faster on Blackhole in both modes.** The diffusion transformer now carries its token-block
-  weights in block-fp8 and runs its linears and attention mask at lower precision by default, which is about
-  40 GB less weight traffic over the 200 diffusion steps of a 512-residue fold. `--fast` adds lower-precision
-  triangle attention and diffusion attention on top, and now saves 0.70 s a fold against normal mode instead of
-  0.46 s. Structures move well inside seed-to-seed variation: on 11 complexes the same-seed top pose moves
-  1.28 A in normal mode and 1.63 A with `--fast` against a 1.56 A spread between two seeds, CA-lDDT is -0.0023
-  and -0.0053, and docking success is unchanged in both
-  ([grade](docs/tuning-flags.md#tt_bio_levers)). `TT_BIO_LEVERS` still switches them off by name.
+- **Boltz-2 `--fast` is faster on Blackhole.** `--fast` now carries the diffusion transformer's token-block
+  weights in block-fp8 and runs its linears, attention mask and fused qkv attention at lower precision, which is
+  about 40 GB less weight traffic over the 200 diffusion steps of a 512-residue fold. Structures move well inside
+  seed-to-seed variation: on 11 complexes the same-seed top pose moves 1.63 A against a 1.56 A spread between two
+  seeds, CA-lDDT is -0.0053 against a 0.03 bar, and docking success is unchanged
+  ([grade](docs/tuning-flags.md#tt_bio_levers)). Normal mode is unchanged: the same block-fp8 set was measured on
+  the stricter normal bar on 44 paired folds and costs more there than the bar allows. `TT_BIO_LEVERS` still
+  switches the levers off by name.
 
 
 ## [0.59.0] - 2026-12-16

@@ -9,7 +9,7 @@ WT=/home/ttuser/.coworker/wt/bzx-precision-graded
 P=$WT/perf/bzx_precision
 SRC=/home/ttuser/tt-bio-dev/env
 GENV=/home/ttuser/bzx-gate/env
-CARD=3
+CARD=${CARD:-3}
 cd "$WT"
 log(){ echo "$(date -u +%FT%TZ) $*"; }
 
