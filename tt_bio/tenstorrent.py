@@ -1001,6 +1001,12 @@ _FAST_MODE = False
 #                   block-sharded in L1 (`_dit_transition_sharded`); the adaLN before it and the gate after it as before.
 #   dit_fc123g      under dit_shard, the three hidden products and both multiplies as one fc12g pass over the
 #                   interleaved [gates | swish | a_to_b] weight, the multiplies in fp32 on the SFPU (kernels/fc12g).
+#   dit_cond_grid   the token DiT conditioning block's two sigmoid linears (768 -> 24 x 1536, bias + fused sigmoid)
+#                   on CORE_GRID_MAIN instead of ttnn's own pick: at a cross-fold batch's M = 4096 the pick runs them
+#                   in 5.85 ms, the main grid in 4.48 ms. The plain shift linear keeps the pick (3.51 against 3.68).
+#   dit_tl1         Boltz-2's token DiT transition, where it runs as three linears (dit_shard declined, as at a
+#                   cross-fold batch's M = 4096), writes its three hidden products to L1 when they fit. Same
+#                   arithmetic; at M = 4096 a 768->1536 linear reads 0.153 ms with a DRAM output, 0.118 ms with L1.
 #   dit_l1          under dit_fuse, OpenFold3's token DiT keeps the stream, the conditioning and every tensor a block
 #                   makes in L1 (interleaved) for the stack call; weights and the cached pair-bias masks stay in DRAM.
 #                   Placement only: the same programs on the same operands, so the same bits. Only where 12
@@ -1087,6 +1093,10 @@ _FAST_MODE = False
 #                   `atom_frame`): no pad, frame concat, head split, head join or slice per block (state/opendde-v2/WC/ATOMTX.md)
 #   atom_adaln32    with atom_frame on an fp32 atom stack: each atom AdaLN as `fp32_ln.adaln` (one program for layer_norm
 #                   then addcmul; exact fp32 statistics, so not bit-exact: GATED, state/opendde-v2/WC/ATOMTX.md)
+#   atom_mod        a bf16 atom AdaLN (Boltz-2's atom DiT) as two programs, layer_norm then one addcmul against a
+#                   sigmoid(scale) memoised per rollout beside the (scale, shift) memo, where it ran five (copy to L1,
+#                   layer_norm, sigmoid-multiply, add, copy to DRAM). The product is not rounded before the add, so
+#                   not bit-exact: GATED (state/bzx/DIFFUSE.md P3).
 #   atom_ws         the atom transformer's conditioned transition, linear_b(silu(an a1) * (an a2)), as one
 #                   `pair_swiglu_ws` program (weights in L1, the hidden never leaves the core) where a1, a2, the
 #                   multiply and b ran; bf16 out, cast back to the stream: GATED, state/opendde-v2/WC/ATOMTX.md
@@ -1106,7 +1116,7 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
           "transition_b8", "opm_b8", "atom_sdpa", "trimul_ibw", "trimul_tail", "trimul_b8in",
           "trimul_gin", "trunk_hifi3", "dit_sdpa32", "silu_f32", "ln_f32", "triatt_tail", "transition_bw",
           "transition_shard", "dit_mm16", "atom_k1", "dit_b8", "dit_qkv16", "atom_mm16", "adaln_mod", "atom_kvcat", "atom_frame", "atom_adaln32", "atom_ws", "atom_gres",
-          "swiglu_fc12g", "msa_sample", "dit_sdpa_pm", "dit_s16", "dit_chunk", "dit_bpad", "conf_bins", "trimul_t1", "trimul_t2",
+          "atom_mod", "swiglu_fc12g", "msa_sample", "dit_sdpa_pm", "dit_s16", "dit_chunk", "dit_bpad", "conf_bins", "trimul_t1", "trimul_t2",
           "trimul_t2g", "triatt_tail_bias", "dit_cond_hifi2", "transition_ws", "ws_ln", "trimul_t1_dram",
           "trimul_t2m", "trimul_t2cm", "dit_fuse", "pair_mm", "ref_memo", "edm_device", "ws_l1acc", "ws_resid", "pib_where", "relp_host",
           "trimul_t2w", "narrow_bw16", "ws_l1dest", "opm_jd", "trimul_gin_hifi2", "trimul_gin_b8",
@@ -1116,7 +1126,7 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
           "dit_cond_jit", "relp_gather", "apb_cat", "dit_qkvf", "trimul_bres", "atomp_dev", "ie_dev", "lm_qk_chain",
           "lm_gate_ng", "lm_sdpa_stock", "lm_ln_stock", "lm_k64", "lm_linear", "triatt_hifi2", "dit_cond_jcat", "triatt_lofi", "triatt_k1", "ef2_atom_rope", "trunk_hifi2", "dit_sigf32",
           "triatt_ln_b8", "triatt_ln_b8g", "trimul_t1w8", "atom_l1", "trimul_gin_w8", "dit_l1", "opm_b8cfg", "trimul_bres_bh", "ws_psilu",
-            "trimul_t2fold", "dit_mask8", "trimul_bres_b8", "ws_b8_plain", "dit_shard", "dit_shoist_mm", "dit_step_mm", "dit_fc123g", "trimul_t1_psig", "trimul_t2_psig", "pz_device", "dit_mod16", "pair_mm_tr", "triatt_q10", "bres_ta_hifi3", "pair_block", "pair_tail",
+            "trimul_t2fold", "dit_mask8", "trimul_bres_b8", "ws_b8_plain", "dit_shard", "dit_shoist_mm", "dit_step_mm", "dit_fc123g", "dit_tl1", "dit_cond_grid", "trimul_t1_psig", "trimul_t2_psig", "pz_device", "dit_mod16", "pair_mm_tr", "triatt_q10", "bres_ta_hifi3", "pair_block", "pair_tail",
            "pair_bias_rms", "pair_write_res", "dit_cond_steps", "trimul_bres_hifi2", "pair_tail_small", "pair_bf16z",
            "pair_tail_cm", "pair_batch", "pair_block_hifi2", "trimul_t1g8", "trimul_tail_hifi2", "pair_bfp8z",
            "trimul_t1_fgate", "trimul_t1_fgmask", "trimul_t1b8_near", "pair_x8", "pair_x8t", "tok_recycle_mm", "tok_w8", "trimul_x8", "ws_ln_resid", "dit_pad_short", "bg_featproc", "ef2_msa_ffn", "ef2_opm_proj",
@@ -1145,7 +1155,7 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
 # trunk_trace changes no arithmetic -- a replay is the captured program on new input-buffer contents --
 # so it owes a digest comparison rather than a fold grade. It is named here so that it stays out of
 # every shared --fast set until RFD4's own set asks for it.
-UNGRADED_LEVERS = frozenset({"triatt_tail_pg", "trimul_t1b8_near", "pwa_mm_hifi3", "atom_ws", "atom_gres", "trunk_trace", "triatt_tail_zt", "triatt_sdpa_tail", "triatt_head_groups", "triatt_tail_free", "dit_z16", "dit_bf16", "atom_kvcat", "bres_ta_hifi3", "pz_device", "trimul_b8in", "inproj_k6", "inproj_split", "dit_bpad", "atom_mm16", "triatt_tail_bias", "dit_cond_hifi2", "ws_ln", "dit_fuse",
+UNGRADED_LEVERS = frozenset({"atom_mod", "triatt_tail_pg", "trimul_t1b8_near", "pwa_mm_hifi3", "atom_ws", "atom_gres", "trunk_trace", "triatt_tail_zt", "triatt_sdpa_tail", "triatt_head_groups", "triatt_tail_free", "dit_z16", "dit_bf16", "atom_kvcat", "bres_ta_hifi3", "pz_device", "trimul_b8in", "inproj_k6", "inproj_split", "dit_bpad", "atom_mm16", "triatt_tail_bias", "dit_cond_hifi2", "ws_ln", "dit_fuse",
                              "pair_mm", "ref_memo", "trimul_t2m", "edm_device", "ws_l1acc", "pib_where", "relp_host", "trimul_t2w",
                              "narrow_bw16", "ws_l1dest", "trimul_gin_hifi2", "trimul_gin_b8",
                              "ef2_bit_draw", "ef2_pair_init", "ef2_lm_combine",
@@ -12207,7 +12217,9 @@ class TriangleMultiplication(Module):
         # and sent every trimul of the process to the host join. Reserve it here, and if it does
         # not fit beside the norm, drop the norm for the row blocks, which do not hold one.
         x_out_pre, keep_chunks = None, False
-        if (large_seq and _TRIMUL_BACK_INTO and not _TRIMUL_RAW_CHANNEL_MOVES
+        if ("y" not in _trimul_tail.T1_L1_BACK
+                and not (_trimul_tail.T1_L1_BACK == "auto" and H == 512 and not is_wormhole())
+                and large_seq and _TRIMUL_BACK_INTO and not _TRIMUL_RAW_CHANNEL_MOVES
                 and not _host_concat(x) and Hr == H):
             from tt_bio.size_limits import is_alloc_refusal
             # Reserve it in the dtype the move will write. Under `pair_x8t` that is bfp8, and a bf16 reservation was
@@ -12798,7 +12810,68 @@ class TriangleMultiplication(Module):
                     # taking the deferred transpose as ttnn.matmul would; it declines (None) where b[c]
                     # does not fit or a layout is not its own.
                     x_chunk = None
-                    if _trimul_bres_serves(out_mc, program_config, prod(list(a_chunk.shape)[:-2])):
+                    # The normal 512 L1 path preserves both bfp8 roundings. x8 checks the
+                    # original DRAM route, then only the storage of those tiles changes.
+                    raw_back = _trimul_tail.T1_L1_BACK
+                    auto_back = raw_back == "auto"
+                    a_in_l1 = a_chunk.memory_config().buffer_type == ttnn.BufferType.L1
+                    if auto_back:
+                        back_l1 = ("xy" if (not is_wormhole() and branch == "t1"
+                                            and tuple(a_chunk.shape) == (1, 128, 512, 512)
+                                            and a_in_l1 and x8(out_mc) and self._x8t_out())
+                                   else "")
+                    else:
+                        back_l1 = raw_back
+                        if back_l1 and (branch != "t1" or back_l1 not in ("x", "y", "xy")
+                                        or tuple(a_chunk.shape) != (1, 128, 512, 512)
+                                        or _trimul_tail.T1_L1_OUTPUT not in ("", "a", "b")
+                                        or not x8(out_mc) or not self._x8t_out()):
+                            raise ValueError("unsupported triangle back placement experiment")
+                    bres_split = getattr(_bmm_res, "FORCE_SPLIT", 0)
+                    use_bres = bool(bres_split and branch == "t1" and (
+                        bres_split != "auto_l1"
+                        or (not is_wormhole() and tuple(a_chunk.shape) == (1, 128, 512, 512) and a_in_l1)))
+                    if use_bres:
+                        out_dt = ttnn.bfloat8_b if x8(out_mc) else ttnn.bfloat16
+                        bres_out_mc = ttnn.L1_MEMORY_CONFIG if "x" in back_l1 else out_mc
+                        if bres_split == "auto_l1":
+                            out_l1_share = _l1_bank_share(a_chunk.shape, 1) // 1024 * 1088 if "x" in back_l1 else 0
+                            live_free = _triatt_qkv._free_l1(self.device) - out_l1_share
+                            if getattr(_bmm_res, "RES_A", False):
+                                x_chunk = _bmm_res.matmul(
+                                    a_chunk, b_chunk,
+                                    compute_kernel_config=_trimul_einsum_ckc(self.compute_kernel_config),
+                                    transpose_a=defer_a, transpose_b=defer_b,
+                                    budget=live_free, depth=2,
+                                    abl=getattr(_bmm_res, "FORCE_ABL", 0),
+                                    tail_split=2, tail_n_split=4, l1_rot=True,
+                                    res_a=True, a_chunk_rows=4,
+                                    a_pace=0 if defer_a else 4,
+                                    ag_raw=2 if defer_a else None,
+                                    b_pace=8 if defer_a else 0,
+                                    out_dtype=out_dt, out_memory_config=bres_out_mc)
+                            # Fallback when res_a declines or is disabled:
+                            # Outgoing (TA=0): depth=2, a_depth=1 fits 565 KB <= 602 KB.
+                            # Incoming (TA=1): depth=1, a_depth=2, ag=4 pipelines reader + transpose_wh.
+                            sp, dep, ad, ag, bud = ((2, 1, 2, 4, min(580 * 1024, live_free)) if defer_a
+                                                    else (2, 2, 1, 0, min(602000, live_free)))
+                        else:
+                            sp = bres_split
+                            dep = getattr(_bmm_res, "FORCE_DEPTH", None)
+                            ad = getattr(_bmm_res, "FORCE_A_DEPTH", _bmm_res.A_DEPTH)
+                            ag = getattr(_bmm_res, "FORCE_TA_AG", 0)
+                            bud = getattr(_bmm_res, "FORCE_BUDGET", 580 * 1024)
+                        if x_chunk is None:
+                            x_chunk = _bmm_res.matmul(
+                                a_chunk, b_chunk,
+                                compute_kernel_config=_trimul_einsum_ckc(self.compute_kernel_config),
+                                transpose_a=defer_a, transpose_b=defer_b, split=sp,
+                                budget=bud, depth=dep,
+                                abl=getattr(_bmm_res, "FORCE_ABL", 0),
+                                tail_split=getattr(_bmm_res, "FORCE_TAIL_SPLIT", 4 if bres_split == "auto_l1" else 1),
+                                a_depth=ad, ta_ag=ag,
+                                out_dtype=out_dt, out_memory_config=bres_out_mc)
+                    elif not back_l1 and _trimul_bres_serves(out_mc, program_config, prod(list(a_chunk.shape)[:-2])):
                         x_chunk = _bmm_res.matmul(
                             a_chunk, b_chunk,
                             compute_kernel_config=_trimul_bres_ckc(self.compute_kernel_config),
@@ -12814,13 +12887,16 @@ class TriangleMultiplication(Module):
                         in_l1 = lambda t: t.memory_config().buffer_type == ttnn.BufferType.L1  # noqa: E731
                         live = sum(_l1_bank_share(t.shape, 4 if t.dtype == ttnn.float32 else 2)
                                    for t in (a_chunk, b_chunk) if in_l1(t))
-                        if out_mc.buffer_type == ttnn.BufferType.L1:
+                        if "x" in back_l1:
+                            # 1024 mantissas and 64 shared exponents per tile.
+                            live += _l1_bank_share(a_chunk.shape, 1) // 1024 * 1088
+                        elif out_mc.buffer_type == ttnn.BufferType.L1:
                             live += _l1_bank_share(a_chunk.shape, 2)
                         x_chunk = ttnn.matmul(
                             a_chunk,
                             b_chunk,
                             compute_kernel_config=_trimul_einsum_ckc(self.compute_kernel_config),
-                            memory_config=out_mc,
+                            memory_config=ttnn.L1_MEMORY_CONFIG if "x" in back_l1 else out_mc,
                             program_config=program_config if not live else
                             _triangle_mul_program_config(seq_len_tiles, _trimul_ibw_full(),
                                                          _trimul_subblock(), not large_seq, live),
@@ -12842,6 +12918,11 @@ class TriangleMultiplication(Module):
                     # see `_TRIMUL_OUT_MOVE_DRAM`, where the same shortcut is a measured loss
                     # for that op's forced 64-byte stores.
                     back_mc, one_pass, into = moves(x_chunk)
+                    if back_l1 and not into:
+                        if auto_back:
+                            back_l1 = ""
+                        else:
+                            raise ValueError("placement probe needs the packed move back")
                     if (into and af2 and cm_on and x_cm is None and x_out is not None
                             and c_done + int(x_chunk.shape[1]) == self._hidden
                             and _trimul_tail.t2cm_fit(self.out_p_weight, True, _trimul_tail._extra_bits(cm_ex),
@@ -12876,7 +12957,8 @@ class TriangleMultiplication(Module):
                         if x_out is None:
                             x_out = ttnn.allocate_tensor_on_device(
                                 ttnn.Shape([int(x_chunk.shape[0]), H, H, self._hidden]), out_dt,
-                                ttnn.TILE_LAYOUT, self.device, back_mc)
+                                ttnn.TILE_LAYOUT, self.device,
+                                ttnn.L1_MEMORY_CONFIG if "y" in back_l1 else back_mc)
                         if (c_done + int(x_chunk.shape[1]) == self._hidden and self._t2_serves(
                                 g_out_fused, x_norm_in, H, add_to_input)
                                 and _trimul_tail.t2m_eligible(x_chunk, x_out, c_done) is None):
@@ -14143,11 +14225,21 @@ class TriangleAttention(Module):
             # leaves L1. x stays the raw (or transposed) pair then, owned only when transposed here.
             transposed = self.ending and fused is None
             if fused is None and fusable:
+                sdpa_l1 = (
+                    "qgb"
+                    if (not is_wormhole() and lever("triatt_sdpa_tail") and add_to_input and not ops.taping()
+                        and not (_FP32_SOFTMAX or self.fp32_softmax or _TRIATT_DUALPROBE
+                                 or self.subtile or self.o_bias is not None)
+                        and int(x.shape[1]) <= _triatt_sdpa_tail.max_s()
+                        and int(x.shape[2]) <= _triatt_sdpa_tail.max_s()
+                        and int(x.shape[1]) >= 64 and int(x.shape[1]) % 64 == 0 and int(x.shape[2]) % 32 == 0)
+                    else ""
+                )
                 fused = _triatt_ln.ln_qkvgb_heads(
                     x, self.layer_norm_weight, self.layer_norm_bias, self.qkvgb_weight,
                     _mm_generic.ckc_args(self.compute_kernel_config), self.n_heads,
                     self.head_dim, int(self.bias_weight.shape[-1]), tuple(COMPUTE_GRID_MAIN), pitch=pitch_ok,
-                    bias_heads=bias_heads)
+                    bias_heads=bias_heads, l1_outs=sdpa_l1)
             x_owned = fused is None or transposed
             if fused is not None:
                 pre_qkv, pre_g, triangle_bias = fused
@@ -14176,7 +14268,7 @@ class TriangleAttention(Module):
             if fused is not None and pre_qkv[0].dtype == ttnn.bfloat8_b:
                 # triatt_ln_b8: the fused SDPA serves only uniform operands, and the head-major bias
                 # (H x S x S, 1/16 of the pair at 8 heads) is cheap to narrow after its permute.
-                narrowed = ttnn.typecast(triangle_bias, ttnn.bfloat8_b)
+                narrowed = ttnn.typecast(triangle_bias, ttnn.bfloat8_b, memory_config=triangle_bias.memory_config())
                 ttnn.deallocate(triangle_bias)
                 triangle_bias = narrowed
             dram_peak(f"tri_att({'end' if self.ending else 'start'}) bias built [z={'x'.join(str(d) for d in x.shape)}]")
@@ -14567,7 +14659,9 @@ class TriangleAttention(Module):
             # The mask add is hoisted above the projection so the fold below sees the bias the
             # attention actually uses; without the fold this is the same tensor, one line earlier.
             if attn_mask is not None:
-                triangle_bias = ttnn.add(triangle_bias, attn_mask)
+                tb_masked = ttnn.add(triangle_bias, attn_mask)
+                ttnn.deallocate(triangle_bias)
+                triangle_bias = tb_masked
             # ROOF Phase A: the qkv projection folded into the SDPA. When it takes the call the
             # projection program does not run at all. The gate still needs its own pass over x.
             if qkv is not None:
@@ -15540,7 +15634,10 @@ class AttentionPairBias(Module):
                 k = ttnn.reshape(k, (B, K * H, S, D_Q))
                 v = ttnn.reshape(v, (B, K * H, S, D_Q))
                 q = q[:, :, :ATOM_WINDOW, :]
-                z = ttnn.reshape(z, (1, -1, z.shape[2], z.shape[3]))
+                # One structure's bias is broadcast over its samples; a cross-fold batch stacks B structures'
+                # on the window axis, [B K, ...], one per batch row. Any other leading shape (RF3) is one bias.
+                nz = B if B > 1 and int(z.shape[0]) == B * K else 1
+                z = ttnn.reshape(z, (nz, -1, z.shape[2], z.shape[3]))
                 o = self._attention(q, k, v, z)
                 o = ttnn.reshape(o, (B * K, H, W, D_Q))
                 o = ttnn.experimental.nlp_concat_heads(o)
@@ -15562,7 +15659,8 @@ class AttentionPairBias(Module):
               and self._lp is None and not (_FP32_SOFTMAX or self.fp32_softmax)
               and self.head_dim % 32 == 0 and int(s.shape[2]) == ATOM_WINDOW
               and len(z.shape) == 4 and int(z.shape[-1]) == ATOM_DIM and int(z.shape[-2]) == ATOM_WINDOW
-              and int(z.shape[0]) * int(z.shape[1]) == int(s.shape[1]) * self.n_heads)
+              and int(z.shape[0]) * int(z.shape[1]) in (int(s.shape[1]) * self.n_heads,
+                                                         int(s.shape[0]) * int(s.shape[1]) * self.n_heads))
         ATOM_KVW_STATS[0 if ok else 1] += 1
         if not ok:
             return None
@@ -15588,14 +15686,28 @@ class AttentionPairBias(Module):
             if hit is not None:
                 ttnn.deallocate(hit[1])
             # [K, H, 32, 128] window-major -> [1, B * H * K, 32, Wk] in the kernel's head order (b H + h) K + i.
-            x = ttnn.to_layout(ttnn.typecast(ttnn.reshape(z, (K, H, W, ATOM_DIM)), ttnn.bfloat16), ttnn.ROW_MAJOR_LAYOUT)
-            x = ttnn.permute(x, (1, 0, 2, 3))
+            # One structure's bias is repeated over its B samples; a cross-fold batch brings B structures'
+            # ([B K, ...]), each built in place.
             fill = ttnn.full((H, K, W, L - ATOM_KEY_SHIFT), -1e9, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT,
                              device=dev)
-            x = ttnn.concat([fill, x, fill], dim=3)
-            x = ttnn.to_layout(ttnn.reshape(x, (1, H * K, W, Wk)), ttnn.TILE_LAYOUT)
-            if B > 1:
-                x = ttnn.repeat(x, (1, B, 1, 1))
+
+            def frame(zb):
+                x = ttnn.to_layout(ttnn.typecast(ttnn.reshape(zb, (K, H, W, ATOM_DIM)), ttnn.bfloat16),
+                                   ttnn.ROW_MAJOR_LAYOUT)
+                x = ttnn.permute(x, (1, 0, 2, 3))
+                x = ttnn.concat([fill, x, fill], dim=3)
+                return ttnn.to_layout(ttnn.reshape(x, (1, H * K, W, Wk)), ttnn.TILE_LAYOUT)
+
+            nz = int(z.shape[0]) // K
+            if nz == 1:
+                x = frame(z)
+                if B > 1:
+                    x = ttnn.repeat(x, (1, B, 1, 1))
+            else:
+                parts = [frame(z[b * K:(b + 1) * K]) for b in range(nz)]
+                x = ttnn.concat(parts, dim=1)
+                for t in parts:
+                    ttnn.deallocate(t)
             self._kvw_bias[B] = hit = (z, x)
         F = 2 * L + K * W                     # L zero rows on both ends: Wk - L - W == L
         zeros = self._kvw_zeros.get((B, D, s.dtype))
@@ -16181,7 +16293,7 @@ def _dit_fc123g_kb(pm, pn, kt, bw_max, fp32_dest, in0_tb=2048, in1_tb=2048, out_
     return None
 
 
-def _dit_transition_sharded(a, w_sw, w_gt, w_ab, w_ba, ckc, w3=None):
+def _dit_transition_sharded(a, w_sw, w_gt, w_ab, w_ba, ckc, w3=None, out_fn=None):
     """`b_to_a((silu(a w_gt) * (a w_sw)) * (a w_ab))`, the token DiT's conditioned transition (`dit_shard`), with
     the three [N, 2D] hidden products block-sharded in L1, or None where no grid fits. `a` is read from wherever it
     is and the output goes to DRAM. Shipped, each hidden product goes to DRAM and back (ditshard.py: the whole block
@@ -16189,7 +16301,11 @@ def _dit_transition_sharded(a, w_sw, w_gt, w_ab, w_ba, ckc, w3=None):
 
     `w3` (w_gt, w_sw and w_ab interleaved per core column, `_fc12_interleave`) computes the hidden product in one
     fc12g pass (`dit_fc123g`): no hidden tensors and no separate multiplies. A shape fc12g cannot build falls back
-    to the three linears, and only that shape."""
+    to the three linears, and only that shape.
+
+    `out_fn(b)`, when given, computes the output from the hidden product in place of the `w_ba` linear (`dit_gres`:
+    the gated residual in that projection's epilogue) and returns None where it declines; the result is then
+    `(out, True)` if it served, `(out, False)` if the linear did."""
     xs = [int(d) for d in a.padded_shape]
     mt, kt = prod(xs[:-1]) // 32, xs[-1] // 32
     nt, ct = int(w_sw.shape[-1]) // 32, int(w_ba.shape[-1]) // 32
@@ -16231,8 +16347,11 @@ def _dit_transition_sharded(a, w_sw, w_gt, w_ab, w_ba, ckc, w3=None):
                                        memory_config=mc, dtype=a.dtype))
             b = ttnn.multiply_(hid[1], hid[0], input_tensor_a_activations=[ttnn.UnaryOpType.SILU])
             b = ttnn.multiply_(b, hid[2])
-        out = ttnn.linear(b, w_ba, program_config=cfg(pn, ct // gx), compute_kernel_config=ckc, dtype=a.dtype,
-                          memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        out = out_fn(b) if out_fn is not None else None
+        fused = out is not None
+        if out is None:
+            out = ttnn.linear(b, w_ba, program_config=cfg(pn, ct // gx), compute_kernel_config=ckc, dtype=a.dtype,
+                              memory_config=ttnn.DRAM_MEMORY_CONFIG)
     except Exception as e:  # noqa: BLE001  a circular-buffer clash beside live L1: the interleaved path from then on
         for t in hid:
             ttnn.deallocate(t)
@@ -16242,7 +16361,7 @@ def _dit_transition_sharded(a, w_sw, w_gt, w_ab, w_ba, ckc, w3=None):
     for t in hid:
         ttnn.deallocate(t)
     _latch("dit_shard", "served")
-    return out
+    return (out, fused) if out_fn is not None else out
 
 
 def _ws_applies(x, ckc) -> bool:
@@ -16254,6 +16373,8 @@ def _ws_applies(x, ckc) -> bool:
 
 # How many hidden chunks `ws_swiglu` may add into `resid` (see its docstring); a bench knob, never raised in production.
 _WS_RESID_CHUNKS = 1
+WS_LN_L1 = True
+WS_PSILU = None  # tri-state override for lever ws_psilu (None = follow lever, True/False = force)
 
 
 def ws_swiglu(x, norm_weight, norm_bias, ckc, parts, resid=None):
@@ -16276,7 +16397,7 @@ def ws_swiglu(x, norm_weight, norm_bias, ckc, parts, resid=None):
     fid = ttnn.MathFidelity.HiFi2 if parts[0][0].dtype == ttnn.bfloat8_b else ckc.math_fidelity
     if lever("ws_lofi") and lofi_allowed():   # LoFi drops the low bits of every operand
         fid = ttnn.MathFidelity.LoFi
-    ps = lever("ws_psilu")   # silu on the packer, overlapping the matmuls; bit-identical
+    ps = lever("ws_psilu") if WS_PSILU is None else bool(WS_PSILU)   # silu on the packer, overlapping the matmuls; bit-identical
     if (resid is x and len(parts) > 1 and not acc and lever("ws_hsplit")
             and _pair_ws.hsplit_eligible(x, parts, (norm_weight, norm_bias, 1e-5))):
         return _pair_ws.pair_swiglu_hsplit(x, parts, (norm_weight, norm_bias, 1e-5), fid, pack_silu=ps)
@@ -16294,8 +16415,13 @@ def ws_swiglu(x, norm_weight, norm_bias, ckc, parts, resid=None):
                                    resid=resid)
         # generic_op hands back a new handle over resid's buffer; the caller owns (and frees) its own
         return out if resid is None else resid
+    ln_mc = ttnn.DRAM_MEMORY_CONFIG
+    if WS_LN_L1 and not is_wormhole() and len(parts) == 1 and int(x.padded_shape[-1]) <= 128:
+        share = _l1_bank_share(x.padded_shape, 2)
+        if share <= 600_000 and _triatt_qkv._free_l1(x.device()) >= share + 600_000:
+            ln_mc = ttnn.L1_MEMORY_CONFIG
     x_norm = ttnn.layer_norm(x, weight=norm_weight, bias=norm_bias, epsilon=1e-5, compute_kernel_config=ckc,
-                             memory_config=ttnn.DRAM_MEMORY_CONFIG)
+                             memory_config=ln_mc)
     out = None
     if resid2:
         # x_norm stands in for the partial's layout, as under ws_chain below.
@@ -18118,6 +18244,7 @@ class AdaLN(Module):
         # Kept apart so a reset can free the pair without touching the caller's `s`.
         self._s_memo = None
         self._s_memo_src = None
+        self._sig_memo = None       # atom_mod: sigmoid of the memo's scale, keyed by the memo pair itself
         account_state.register(self.drop)
         self.s_norm_weight = self.torch_to_tt("s_norm.weight", dtype=dtype)
         self.s_scale_weight = self.torch_to_tt("s_scale.weight", dtype=dtype)
@@ -18126,8 +18253,8 @@ class AdaLN(Module):
 
     def drop(self):
         """Free the memo, a projection of the last input's conditioning (`tt_bio.account_state`)."""
-        account_state.free(*(self._s_memo or ()))
-        self._s_memo = self._s_memo_src = None
+        account_state.free(*(self._s_memo or ()), *(self._sig_memo or ())[:1])
+        self._s_memo = self._s_memo_src = self._sig_memo = None
 
     def _settle_weights(self):
         for name in ("s_norm_weight", "s_scale_weight", "s_scale_bias", "s_bias_weight"):
@@ -18185,6 +18312,22 @@ class AdaLN(Module):
             return self._s_memo
         return s_scale, s_bias
 
+    def _atom_mod(self, a, s, large_seq_len, memory_config):
+        """`atom_mod`: `shift + layer_norm(a) * sigmoid(scale)` as layer_norm then one addcmul, the sigmoid taken
+        once per rollout off the memoised scale; None where the scale is not memoised (a call outside a rollout)."""
+        terms = self.s_terms(s, large_seq_len)
+        if terms is not self._s_memo or tuple(terms[0].shape) != tuple(a.shape):
+            return None
+        if self._sig_memo is None or self._sig_memo[1] is not terms:
+            if self._sig_memo is not None:
+                ttnn.deallocate(self._sig_memo[0])
+            self._sig_memo = (ttnn.sigmoid(terms[0], memory_config=ttnn.DRAM_MEMORY_CONFIG), terms)
+        an = ttnn.layer_norm(a, epsilon=1e-5, compute_kernel_config=self.compute_kernel_config,
+                             memory_config=memory_config)
+        out = ttnn.addcmul(terms[1], an, self._sig_memo[0], value=1.0, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        ttnn.deallocate(an)
+        return out
+
     def folded_weights(self):
         """`(gamma * s_scale_w, s_scale_b, gamma * s_bias_w)` for the concatenated projection.
 
@@ -18220,6 +18363,10 @@ class AdaLN(Module):
             # atom_frame rows are whole tiles, so the token DiT's one-program fp32 AdaLN serves the atoms too.
             w = int(a.shape[-1])
             out = _fp32_ln.adaln(a, _ColWin(s_terms[0], 0, w), _ColWin(s_terms[1], 0, w), 1e-5, dtype or ttnn.float32)
+            if out is not None:
+                return out
+        if self.atom_level and s_terms is None and _B2_ADALN_S_MEMO and lever("atom_mod") and a.dtype == ttnn.bfloat16:
+            out = self._atom_mod(a, s, large_seq_len, memory_config)
             if out is not None:
                 return out
         if self.atom_level:
@@ -18323,17 +18470,27 @@ class ConditionedTransitionBlock(Module):
         given, is added to the gated output here (`residual + s_out * b_a`, one op under dit_shoist)."""
         s_terms, s_out = cond if cond is not None else (None, None)
         a = self.adaln(a, s, large_seq_len=large_seq_len, s_terms=s_terms)
+        gres = self._gres_fn(s_out, residual)
         b_a = (_dit_transition_sharded(a, self.swish_weight, self.gates_weight, self.a_to_b_weight,
-                                       self.b_to_a_weight, self.compute_kernel_config, self._w123())
+                                       self.b_to_a_weight, self.compute_kernel_config, self._w123(), out_fn=gres)
                if lever("dit_shard") and not self.atom_level and self.a_to_b_gate else None)
+        if gres is not None and b_a is not None:
+            b_a, fused = b_a
+            if fused:
+                ttnn.deallocate(a)
+                return b_a
         if b_a is not None:
             ttnn.deallocate(a)
             if s_out is None:
                 s = ttnn.linear(s, self.output_projection_weight, bias=self.output_projection_bias,
                                 compute_kernel_config=self.compute_kernel_config, core_grid=CORE_GRID_MAIN)
             return self._gated_residual(b_a, s, s_out, residual)
-        mc = (_atom_l1(tuple(a.shape)[:-1] + (2 * int(a.shape[-1]),), a.dtype)
-              if self.atom_level and len(a.shape) == 4 else None)
+        hid_shape = tuple(a.shape)[:-1] + (2 * int(a.shape[-1]),)
+        if self.atom_level:
+            mc = _atom_l1(hid_shape, a.dtype) if len(a.shape) == 4 else None
+        else:   # dit_tl1: three hidden products live at once
+            mc = (ttnn.L1_MEMORY_CONFIG if lever("dit_tl1") and _l1_fits(_padded_bytes(hid_shape, 2), 3.0,
+                                                                         _PAIR_L1_CONSUMER_RESERVE) else None)
         a_swish = ttnn.linear(
             a,
             self.swish_weight,
@@ -18363,6 +18520,10 @@ class ConditionedTransitionBlock(Module):
         else:
             ttnn.deallocate(a)
             b = a_swish
+        out = gres(b) if gres is not None else None
+        if out is not None:
+            ttnn.deallocate(b)
+            return out
         if s_out is None:
             s = ttnn.linear(
                 s,
@@ -18376,10 +18537,19 @@ class ConditionedTransitionBlock(Module):
             self.b_to_a_weight,
             compute_kernel_config=self.compute_kernel_config,
             core_grid=CORE_GRID_MAIN,
-            memory_config=mc,
+            memory_config=mc if self.atom_level else None,   # the token stream stays in DRAM
         )
         ttnn.deallocate(b)
         return self._gated_residual(b_a, s, s_out, residual)
+
+    def _gres_fn(self, s_out, residual):
+        """`dit_gres` on the transition: `b -> residual + s_out * (b @ b_to_a)` as one mm_gres program, returning
+        None where it declines; None outright unless the token DiT hands in a windowed gate and the residual."""
+        if residual is None or self.atom_level or not isinstance(s_out, _ColWin) or not lever("dit_gres"):
+            return None
+        ckc = self.compute_kernel_config
+        k1 = bool(getattr(ckc, "fp32_dest_acc_en", False))
+        return lambda b: dit_gres_mm(b, self.b_to_a_weight, s_out, residual, ckc, k1)
 
     @staticmethod
     def _gated_residual(b_a, s, s_out, residual):
@@ -18587,6 +18757,10 @@ class DiffusionTransformer(Module):
                     if isinstance(x, Module):
                         todo.append(x)
 
+    def _cond_grid(self):
+        """`dit_cond_grid`: the sigmoid conditioning linears' core grid (none: ttnn's own pick)."""
+        return dict(core_grid=CORE_GRID_MAIN) if lever("dit_cond_grid") else {}
+
     def _cond_ckc(self):
         """The conditioning projections' kernel config: HiFi2 under `dit_cond_hifi2`, in the hoisted block and in
         `cond_steps` alike, else the module's own."""
@@ -18685,9 +18859,9 @@ class DiffusionTransformer(Module):
         """`dit_cond_jcat`'s three [768, 1536] projections a layer on `s` stacked over steps: `(sigmoid scales,
         shifts, sigmoid gates)` a layer, each [G, n, 1536] with the attention half first."""
         s_hat = ttnn.layer_norm(s, epsilon=1e-5, compute_kernel_config=self.compute_kernel_config)
-        ckc = self._cond_ckc()
+        ckc, grid = self._cond_ckc(), self._cond_grid()
         lin = lambda x, w, b=None, act=None: ttnn.linear(  # noqa: E731
-            x, w, bias=b, compute_kernel_config=ckc, activation=mm_sigmoid(ckc) if act else None)
+            x, w, bias=b, compute_kernel_config=ckc, activation=mm_sigmoid(ckc) if act else None, **(grid if act else {}))
         out = [(lin(s_hat, sw, sb, True), lin(s_hat, bw), lin(s, ow, ob, True))
                for sw, sb, bw, ow, ob in self._cond_weights_cat()]
         ttnn.deallocate(s_hat)
@@ -18728,9 +18902,10 @@ class DiffusionTransformer(Module):
             s_hat = ttnn.layer_norm(s, epsilon=1e-5,
                                     compute_kernel_config=self.compute_kernel_config)
             ckc = self._cond_ckc()
+            grid = self._cond_grid()
             if _B2_ADALN_ADDCMUL or lever("adaln_mod"):
                 sw, sb, bw = self._cond_weights_split()
-                o_ad = (ttnn.linear(s_hat, sw, bias=sb, compute_kernel_config=ckc, activation=mm_sigmoid(ckc)),
+                o_ad = (ttnn.linear(s_hat, sw, bias=sb, compute_kernel_config=ckc, activation=mm_sigmoid(ckc), **grid),
                         ttnn.linear(s_hat, bw, compute_kernel_config=ckc))
             else:
                 o_ad = ttnn.linear(s_hat, adw, bias=adb, compute_kernel_config=ckc)
@@ -18738,7 +18913,7 @@ class DiffusionTransformer(Module):
             # `activation="sigmoid"` here is where both output projections' sigmoids go: the
             # attention one already carried it in its own linear, and the transition one moves
             # off its multiply, which is told not to re-apply it.
-            o_op = ttnn.linear(s, opw, bias=opb, compute_kernel_config=ckc, activation=mm_sigmoid(ckc))
+            o_op = ttnn.linear(s, opw, bias=opb, compute_kernel_config=ckc, activation=mm_sigmoid(ckc), **grid)
             cond_all = (o_ad, o_op)
 
         d = self.dim
@@ -20964,6 +21139,20 @@ class MiniformerModule(TorchWrapper):
         return s_result, z_result
 
 
+def stack_structures(parts: list):
+    """Several structures' tensors as one batch on the leading dim (`Boltz2.forward_many`).
+
+    Host tensors are concatenated; device tensors are concatenated on the card and the per-structure
+    sources freed, since the batch is the only reader left.
+    """
+    if not isinstance(parts[0], ttnn.Tensor):
+        return torch.cat(parts, dim=0)
+    out = ttnn.concat(parts, dim=0)
+    for t in parts:
+        ttnn.deallocate(t)
+    return out
+
+
 def stage_atom_windows(keys_indexing: torch.Tensor, mask: torch.Tensor, atom_pad: int, NW_padded: int,
                        K_padded: int, compute_kernel_config):
     """The windowed atom transformer's key gather and its additive key mask, on the card.
@@ -20983,30 +21172,36 @@ def stage_atom_windows(keys_indexing: torch.Tensor, mask: torch.Tensor, atom_pad
     shift_windows = _atom_gather_shift_windows(keys_indexing)
     gather = _AtomShiftGather(shift_windows) if shift_windows else keys_indexing_tt
     mask = upload(mask, dtype=ttnn.bfloat16, device=device)
-    mask = ttnn.reshape(mask, (2 * K_padded, ATOM_WINDOW // 2, -1))
-    # transpose_a swaps only the last two dims and cannot replace this 3D axis reorder.
-    mask = ttnn.permute(mask, (1, 2, 0))
+    # One contraction per structure against the shared gather: the B structures of a cross-fold batch
+    # (`Boltz2.forward_many`) each own NW_padded windows. A 0/1 mask against a 0/1 one-hot sums exactly in
+    # any order, so B=1 stages the same mask the [16, 1, 2 NW] contraction did.
+    B = mask.shape[0]
+    mask = ttnn.reshape(mask, (B, 2 * NW_padded, ATOM_WINDOW // 2))
+    mask = ttnn.permute(mask, (0, 2, 1))
     mask = ttnn.matmul(mask, keys_indexing_tt, compute_kernel_config=compute_kernel_config,
                        core_grid=CORE_GRID_MAIN)
-    mask = ttnn.permute(mask, (2, 0, 1))
+    mask = ttnn.permute(mask, (0, 2, 1))
     mask = ttnn.reshape(mask, (K_padded, 1, 1, -1))
     # Additive mask: 0 → valid, -1e9 → padded (bfloat16 for -1e9 precision)
     return gather, (-1 * mask + 1) * -1e9
 
 
-def stage_atom_bias(bias, mask: ttnn.Tensor, K_padded: int) -> ttnn.Tensor:
+def stage_atom_bias(bias, mask: ttnn.Tensor, K_padded: int, B: int = 1) -> ttnn.Tensor:
     """An atom transformer's pair bias, masked and pre-scaled by sqrt(window), heads-major on the card.
 
     ``bias`` is either ``[K, heads, W, H]`` already on the card (``AtomPairDevice``, padded here with
     zero windows up to ``K_padded``) or the host's ``[B, K, W, H, heads]`` stack.
     """
     if isinstance(bias, ttnn.Tensor):
-        # The fold's conditioning, so it is padded and masked into a copy.
+        # The fold's conditioning, so it is padded and masked into a copy. `B` structures (a cross-fold
+        # batch stacks theirs on the window axis) are padded one by one, each to its own K_padded // B.
         if bias.shape[0] < K_padded:
             shape = bias.shape
-            zero = ttnn.zeros((K_padded - shape[0], shape[1], shape[2], shape[3]),
+            K = shape[0] // B
+            zero = ttnn.zeros((K_padded // B - K, shape[1], shape[2], shape[3]),
                               dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=get_device())
-            bias = ttnn.concat([bias, zero], dim=0)
+            parts = [bias] if B == 1 else [bias[b * K:(b + 1) * K] for b in range(B)]
+            bias = ttnn.concat([x for p in parts for x in (p, zero)], dim=0)
             ttnn.deallocate(zero)
             bias = ttnn.add_(bias, mask)
         else:
@@ -21126,9 +21321,9 @@ class DiffusionModule(TorchWrapper):
             self._cache_set("keys_indexing", keys_gather)
 
             self._cache_set("bias_encoder", self._hoist_layer_bias(
-                stage_atom_bias(bias_encoder, mask, K_padded), self.module.encoder))
+                stage_atom_bias(bias_encoder, mask, K_padded, B), self.module.encoder))
             self._cache_set("bias_decoder", self._hoist_layer_bias(
-                stage_atom_bias(bias_decoder, mask, K_padded), self.module.decoder))
+                stage_atom_bias(bias_decoder, mask, K_padded, B), self.module.decoder))
 
             if self._cache_get("bias_token") is None:
                 self._cache_set("bias_token", self._stage_token_bias(bias_token, token_pad, seq_len))

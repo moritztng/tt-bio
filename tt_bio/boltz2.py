@@ -232,9 +232,45 @@ BH_LEVERS_FAST = LEVERS_FAST | {"dit_shoist", "ie_dev", "dit_qkvf", "dit_qkvf_h4
 # triatt_k1 + triatt_ln: clean p150a 512 x 1 normal at AICLK 1350 MHz, ~-0.36..-0.67 s (~-3..-5%). 44-fold BH normal
 # grade (g1bhn2, spd-m-boltz2-7, 2026-12-10, n2 vs n0): PASS, 0 failed, top pose median 0.973 A (floor 1.772 A),
 # DockQ +0.0063 [-0.0004, +0.0135], CA-lDDT -0.0007 [-0.0021, +0.0004], pLDDT -0.0020, ipTM +0.0026, docking 24 -> 24.
+# trimul_t1 + ws_l1dest (the triangle multiplication in-projection as one fused kernel, and transition_ws also
+# serving the pair transitions whose residual update fits L1) and dit_shoist + adaln_at (the token DiT conditioning
+# as three wide linears a step with each block reading its columns in place, and the adaLN modulate reading those
+# windows) go into Blackhole normal as ONE stack (bzx, 2026-12-16). Graded as that stack on the 11-complex set,
+# 44 paired folds on qb2 p300c (AICLK median 1325): PASS, same-seed top pose median 0.854 A CA / 1.037 A all-atom
+# against a 1.479 A A/A seed floor, CA-lDDT +0.0012 [+0.0006, +0.0018], TM +0.0022 [-0.0016, +0.0072], DockQ
+# -0.0007 [-0.017, +0.017], docking 24 -> 24, every fold finite. Each half also passed alone (trimul_t1 + ws_l1dest
+# 0.787 A, dit_shoist + adaln_at 0.567 A). The 2026-11 trimul_t1 normal grade that failed the 0.60 A bar was taken
+# against a different baseline set and is superseded by this one.
+# triatt_sdpa_tail (triangle attention's SDPA, gate, out-projection and residual in one program, so o never lands in
+# DRAM; it acts at <= 512 tokens and is a no-op above that) is IN since 2026-12-16. Its old TM failure (-0.0069
+# [-0.0141, -0.0007]) was taken before trimul_t1, ws_l1dest, dit_shoist, adaln_at, triatt_tail_t_pipe and the bfp8
+# trio below were default, and it does not reproduce on that stack: 44 paired folds on the 11 complexes cropped to
+# 512 tokens (the only size the lever acts on), TM +0.0003 [-0.0083, +0.0075], DockQ +0.0068 [+0.0020, +0.0124],
+# CA-lDDT +0.0001, pLDDT +0.0007, ipTM -0.0090 (interval touches 0), same-seed top pose 1.228 A against a 1.889 A
+# seed floor, docking 24/44 both arms, 0 non-finite, AICLK median 1325-1350 on every fold (bzg-sdpa-tail-grade,
+# Galaxy chips 16-23). It takes 0.28-0.31 s off the 512-token fold, three timing legs agreeing.
+# dit_cond_steps is not in the stack: on top of the DiT pair it costs 0.028 s and the diffusion trace.
+# triatt_tail_t_pipe (the ending tail's z^T shuffle on the reader RISC, ring depth 2 at c_z 128) changes no arithmetic:
+# torch.equal at the op, byte-identical CIFs. Op at 512: ending tail 1.554 -> 1.344 ms. p300c 512 x 1 normal on
+# +trimul_t1,+ws_l1dest, 9 in-process pairs at AICLK 1331-1350 MHz: -0.036 s median, 8/9 pairs (r2a_pipe9, bzx-trunk-roof,
+# 2026-12-16).
+# triatt_ln_b8 + triatt_ln_b8g + transition_b8 (triangle attention's fused LN projections write q/k/v and the gate
+# bfp8, the pair transitions run bfp8): normal grade, 11 complexes x 4 seeds, ipTM -0.0341 (CI touches 0), CA-lDDT
+# +0.0000, same-seed pose 1.034 A against a 1.569 A seed floor, docking 24/44 both arms. p300c 512 x 1 at AICLK 1350:
+# -0.282 s, 15/15 pairs; -0.297 s on a second die (bzg-precision-graded, 2026-12-16). trimul_t1b8/t1g8 stay out:
+# stacked with these they fail ipTM.
+# dit_gres + dit_shard + dit_fc123g + atom_mod (the token DiT's gated residual folded into its out-projection matmul,
+# its transition's hidden products block-sharded in L1 with SiLU-gate-multiply fused into FC1, the atom transformer's
+# adaLN as layer_norm then one addcmul off a per-rollout sigmoid): 180 of 569 device programs a diffusion step at 512
+# tokens. Normal grade as one stack on the 11 complexes x 4 seeds: TM +0.0039 [-0.0007, +0.0105], DockQ -0.0001
+# [-0.0045, +0.0043], CA-lDDT +0.0011, ipTM -0.0032 (interval covers 0), same-seed top pose 0.669 A against a 1.424 A
+# seed floor, docking 24/44 both arms, 0 non-finite, card-independent. Traced cfcb_512 on a Galaxy chip at AICLK
+# 1337-1350: -0.113 s a fold, 19 ABBA pairs over three legs, 95 % CI [-0.180, -0.080] (bzg-dit-fuse, 2026-12-16).
 BH_LEVERS_NORMAL = LEVERS_NORMAL | {"triatt_tail", "adaln_mod", "transition_ws", "ws_resid", "atom_l1", "dit_qkvf",
                                    "dit_qkvf_h4", "trimul_t2", "atom_kvw", "trimul_x8", "pair_x8t", "triatt_k1",
-                                   "triatt_ln"}
+                                   "triatt_ln", "trimul_t1", "trimul_t1_psig", "ws_l1dest", "ws_psilu", "dit_shoist",
+                                   "adaln_at", "triatt_tail_t_pipe", "triatt_ln_b8", "triatt_ln_b8g", "transition_b8",
+                                   "triatt_sdpa_tail", "dit_gres", "dit_shard", "dit_fc123g", "atom_mod", "dit_tl1"}
 
 
 def _under_levers(method):
@@ -398,17 +434,17 @@ def quaternion_to_matrix(quaternions: torch.Tensor) -> torch.Tensor:
     return o.reshape(quaternions.shape[:-1] + (3, 3))
 
 
-def random_quaternions(n: int, dtype=None, device=None) -> torch.Tensor:
+def random_quaternions(n: int, dtype=None, device=None, generator=None) -> torch.Tensor:
     if isinstance(device, str):
         device = torch.device(device)
-    o = torch.randn((n, 4), dtype=dtype, device=device)
+    o = torch.randn((n, 4), dtype=dtype, device=device, generator=generator)
     s = (o * o).sum(1)
     o = o / _copysign(torch.sqrt(s), o[:, 0])[:, None]
     return o
 
 
-def random_rotations(n: int, dtype=None, device=None) -> torch.Tensor:
-    quaternions = random_quaternions(n, dtype=dtype, device=device)
+def random_rotations(n: int, dtype=None, device=None, generator=None) -> torch.Tensor:
+    quaternions = random_quaternions(n, dtype=dtype, device=device, generator=generator)
     return quaternion_to_matrix(quaternions)
 
 
@@ -418,8 +454,8 @@ def compute_random_augmentation(multiplicity, s_trans=1.0, device=None, dtype=to
     return R, random_trans
 
 
-def randomly_rotate(coords, return_second_coords=False, second_coords=None):
-    R = random_rotations(len(coords), coords.dtype, coords.device)
+def randomly_rotate(coords, return_second_coords=False, second_coords=None, generator=None):
+    R = random_rotations(len(coords), coords.dtype, coords.device, generator=generator)
     if return_second_coords:
         return torch.einsum("bmd,bds->bms", coords, R), torch.einsum(
             "bmd,bds->bms", second_coords, R
@@ -435,8 +471,14 @@ def center_random_augmentation(
     centering=True,
     return_second_coords=False,
     second_coords=None,
+    generator=None,
 ):
-    """Algorithm 19"""
+    """Algorithm 19.
+
+    ``generator`` draws the rotation and the translation from an explicit RNG instead of the
+    global one, so a caller that runs beside other work (featurisation on a prefetch thread
+    while a fold draws its diffusion noise) is reproducible from its own seed alone.
+    """
     if centering:
         atom_mean = torch.sum(
             atom_coords * atom_mask[:, :, None], dim=1, keepdim=True
@@ -447,9 +489,11 @@ def center_random_augmentation(
 
     if augmentation:
         atom_coords, second_coords = randomly_rotate(
-            atom_coords, return_second_coords=True, second_coords=second_coords
+            atom_coords, return_second_coords=True, second_coords=second_coords,
+            generator=generator,
         )
-        random_trans = torch.randn_like(atom_coords[:, 0:1, :]) * s_trans
+        random_trans = torch.randn(atom_coords[:, 0:1, :].shape, dtype=atom_coords.dtype,
+                                   device=atom_coords.device, generator=generator) * s_trans
         atom_coords = atom_coords + random_trans
         if second_coords is not None:
             second_coords = second_coords + random_trans
@@ -4686,10 +4730,22 @@ class AtomDiffusion(Module):
                 dtype=torch.float32,
                 device=self.device,
             )
-        chunk_width = resolve_sample_chunk_width(multiplicity, max_parallel_samples)
+        # `structures` > 1 is a cross-fold batch (`Boltz2.forward_many`): one sample of each of several
+        # structures, their conditioning stacked on the batch axis. Each row's conditioning is its own, so the
+        # batch is one chunk that cannot be split.
+        structures = int(atom_mask.shape[0])
+        if structures > 1:
+            assert multiplicity == 1 and not any(steering_args[k] for k in (
+                "fk_steering", "physical_guidance_update", "contact_guidance_update")), (
+                "a cross-fold batch runs one unsteered sample per structure")
+            chunk_width = narrowest = structures
+        else:
+            chunk_width = resolve_sample_chunk_width(multiplicity, max_parallel_samples)
+            narrowest = 1
 
         num_sampling_steps = default(num_sampling_steps, self.num_sampling_steps)
         atom_mask = atom_mask.repeat_interleave(multiplicity, 0)
+        rows = int(atom_mask.shape[0])
 
         shape = (*atom_mask.shape, 3)
 
@@ -4748,7 +4804,7 @@ class AtomDiffusion(Module):
             # Atom-sized host math, cheaper on one thread than fanned out (runtime.serial_host).
             with serial_host():
                 random_R, random_tr = compute_random_augmentation(
-                    multiplicity, device=atom_coords.device, dtype=atom_coords.dtype
+                    rows, device=atom_coords.device, dtype=atom_coords.dtype
                 )
                 atom_coords = atom_coords - atom_coords.mean(dim=-2, keepdims=True)
                 atom_coords = (
@@ -4805,7 +4861,7 @@ class AtomDiffusion(Module):
                 atom_coords_denoised, chunk_width = denoise_in_chunks(
                     atom_coords_noisy, chunk_width, _denoise_chunk,
                     reset=self.score_model.reset_sample_width if self.use_tenstorrent else None,
-                    tag="boltz2 diffusion")
+                    narrowest=narrowest, tag="boltz2 diffusion")
 
                 if steering_args["fk_steering"] and (
                     (
@@ -6046,6 +6102,19 @@ class Boltz2(nn.Module):
         # The device modules are built here (TorchWrapper._load_from_state_dict).
         return super().load_state_dict(*a, **kw)
 
+    def program_signature(self, feats, num_sampling_steps=None, diffusion_samples=1,
+                          max_parallel_samples=None, run_confidence_sequentially=False) -> tuple:
+        """What the device programs of one `forward` depend on: equal signatures, equal programs.
+
+        Every feature tensor's shape (tokens, atoms, MSA rows, templates, batch), the arguments
+        that set the sample axis (diffusion samples, their chunking, sequential confidence) and
+        the step count, and the model itself: the structure and affinity models share the
+        device's one program cache but fold under different lever sets and precisions.
+        """
+        return (tenstorrent.input_shapes(feats), self._levers, bool(self.affinity_prediction),
+                num_sampling_steps, int(diffusion_samples), max_parallel_samples,
+                bool(run_confidence_sequentially))
+
     @_under_levers
     def forward(
         self,
@@ -6056,14 +6125,104 @@ class Boltz2(nn.Module):
         max_parallel_samples: Optional[int] = None,
         run_confidence_sequentially: bool = False,
     ) -> dict[str, Tensor]:
+        steps = self._fold_steps(feats, recycling_steps, num_sampling_steps, diffusion_samples,
+                                 max_parallel_samples, run_confidence_sequentially)
+        try:
+            sample_kwargs = next(steps)
+            while True:
+                with torch.autocast("cuda", enabled=False):
+                    struct_out = self.structure_module.sample(**sample_kwargs)
+                sample_kwargs = steps.send(struct_out)
+        except StopIteration as done:
+            return done.value
+
+    @_under_levers
+    def forward_many(
+        self,
+        feats_list: list,
+        recycling_steps: int = 0,
+        num_sampling_steps: Optional[int] = None,
+    ) -> list:
+        """Several folds, one sample each, with ONE diffusion rollout for all of them.
+
+        Each fold runs its own trunk and conditioning, exactly as `forward` does; the sampler then
+        denoises every fold's structure in the same device calls, its conditioning stacked on the batch
+        axis (a diffusion step at one sample leaves most of the chip idle), and each fold finishes with
+        its own confidence head. The folds must share token and atom counts. Returns one `forward`
+        output per fold, in order.
+        """
+        if len(feats_list) == 1:
+            return [self.forward(feats_list[0], recycling_steps, num_sampling_steps)]
+        assert self.use_tenstorrent and self.run_trunk_and_structure and not self.skip_run_structure \
+            and not self.affinity_prediction, "forward_many: the device structure path, no affinity"
+        runs = [self._fold_steps(f, recycling_steps, num_sampling_steps, 1, None, False) for f in feats_list]
+        kws = [next(r) for r in runs]
+        stack = tenstorrent.stack_structures
+        k0 = kws[0]
+        conds = [k["diffusion_conditioning"] for k in kws]
+        keys = conds[0]["to_keys"]
+        assert all(c["to_keys"].keywords["indexing_matrix"].shape == keys.keywords["indexing_matrix"].shape
+                   for c in conds), "forward_many: the folds' atom counts differ"
+        # The served sampler keeps contact guidance on, and its two potentials read one fold's feats. With no
+        # contact pair and no forced template they return zeros_like(coords) before anything else
+        # (`compute_gradient`), so for such folds turning it off changes no bit; any other batch is refused.
+        steer = dict(k0["steering_args"])
+        if steer["contact_guidance_update"]:
+            free = all(k["feats"]["contact_pair_index"].shape[-1] == 0
+                       and not bool(k["feats"].get("template_force", torch.zeros(1)).any()) for k in kws)
+            assert free, "forward_many: contact or template constraints need per-fold guidance"
+            steer["contact_guidance_update"] = False
+        batch = dict(k0, steering_args=steer)
+        batch.update(
+            s_trunk=stack([k["s_trunk"] for k in kws]),
+            s_inputs=stack([k["s_inputs"] for k in kws]),
+            atom_mask=stack([k["atom_mask"] for k in kws]),
+            feats={n: stack([k["feats"][n] for k in kws]) for n in ("atom_pad_mask", "atom_to_token")},
+            diffusion_conditioning=dict(
+                to_keys=keys,
+                **{n: stack([c[n] for c in conds])
+                   for n in ("q", "c", "atom_enc_bias", "atom_dec_bias", "token_trans_bias")}),
+        )
+        with torch.autocast("cuda", enabled=False):
+            out = self.structure_module.sample(**batch)
+        results = []
+        for b, run in enumerate(runs):
+            # Each fold's confidence head starts from a clean cache, as it does after `forward`'s reset.
+            for m in self.confidence_module.modules():
+                if hasattr(m, "reset_static_cache"):
+                    m.reset_static_cache()
+            mine = {n: (v[b:b + 1] if v is not None else None) for n, v in out.items()}
+            try:
+                run.send(mine)
+                raise AssertionError("forward_many: a fold asked for a second rollout")
+            except StopIteration as done:
+                results.append(done.value)
+        return results
+
+    def _fold_steps(
+        self,
+        feats: dict[str, Tensor],
+        recycling_steps: int,
+        num_sampling_steps: Optional[int],
+        diffusion_samples: int,
+        max_parallel_samples: Optional[int],
+        run_confidence_sequentially: bool,
+    ):
+        """One fold as a generator: it yields the sampler's arguments and resumes with its output, so
+        `forward` runs the sampler at once and `forward_many` can run several folds' in one rollout."""
         if self.use_tenstorrent:
             try:
                 # 8859d7e1 clears here to avoid stale program-cache state across
-                # variable-shape sweeps (`tenstorrent.program_cache_for`).
-                # TT_BIO_BOLTZ2_KEEP_PROGRAM_CACHE=1 suppresses the clear so the screen in
-                # perf/boltz2-affinity-fixedcost can price what it costs; unset in production.
+                # variable-shape sweeps (`tenstorrent.program_cache_for`). It clears only when the
+                # program signature changes (`program_signature`), as Protenix and OpenDDE do:
+                # rebuilding every program for a same-shape fold cost 0.36 s a fold on a .33 Galaxy
+                # chip (cfcb_512, AICLK 1337-1350, byte-identical CIF; state/bzg/HOSTFLOOR.md), and
+                # a trunk trace needs its programs alive. TT_BIO_BOLTZ2_KEEP_PROGRAM_CACHE=1 never
+                # clears (screens only).
                 if not env_flag("TT_BIO_BOLTZ2_KEEP_PROGRAM_CACHE", False):
-                    tenstorrent.program_cache_for(None)
+                    tenstorrent.program_cache_for(self.program_signature(
+                        feats, num_sampling_steps, diffusion_samples, max_parallel_samples,
+                        run_confidence_sequentially))
             except Exception:
                 pass
 
@@ -6281,21 +6440,20 @@ class Boltz2(nn.Module):
 
             if self.trace:
                 print("[boltz2] structure_module.sample")
-            with torch.autocast("cuda", enabled=False):
-                struct_out = self.structure_module.sample(
-                    s_trunk=s.float(),
-                    s_inputs=s_inputs.float(),
-                    feats=feats,
-                    num_sampling_steps=num_sampling_steps,
-                    atom_mask=feats["atom_pad_mask"].float(),
-                    multiplicity=diffusion_samples,
-                    max_parallel_samples=max_parallel_samples,
-                    steering_args=self.steering_args,
-                    diffusion_conditioning=diffusion_conditioning,
-                    progress_fn=_pfn,
-                    dump_fn=self.dump_fn,
-                )
-                dict_out.update(struct_out)
+            struct_out = yield dict(  # the driver runs the sampler: `forward`, `forward_many`
+                s_trunk=s.float(),
+                s_inputs=s_inputs.float(),
+                feats=feats,
+                num_sampling_steps=num_sampling_steps,
+                atom_mask=feats["atom_pad_mask"].float(),
+                multiplicity=diffusion_samples,
+                max_parallel_samples=max_parallel_samples,
+                steering_args=self.steering_args,
+                diffusion_conditioning=diffusion_conditioning,
+                progress_fn=_pfn,
+                dump_fn=self.dump_fn,
+            )
+            dict_out.update(struct_out)
             # Same for the sampler's staged conditioning (the per-layer token bias alone is
             # [n, n, heads * layers]): release it before the confidence head allocates.
             for m in self.structure_module.modules():
@@ -6564,61 +6722,7 @@ class Boltz2(nn.Module):
                 max_parallel_samples=self.predict_args["max_parallel_samples"],
                 run_confidence_sequentially=True,
             )
-            pred_dict = {"exception": False}
-            if "keys_dict_batch" in self.predict_args:
-                for key in self.predict_args["keys_dict_batch"]:
-                    pred_dict[key] = batch[key]
-
-            pred_dict["masks"] = batch["atom_pad_mask"]
-            pred_dict["token_masks"] = batch["token_pad_mask"]
-            pred_dict["s"] = out["s"]
-            pred_dict["z"] = out["z"]
-
-            if "keys_dict_out" in self.predict_args:
-                for key in self.predict_args["keys_dict_out"]:
-                    pred_dict[key] = out[key]
-            pred_dict["coords"] = out["sample_atom_coords"]
-            if self.confidence_prediction:
-                pred_dict["pde"] = out["pde"]
-                pred_dict["plddt"] = out["plddt"]
-                pred_dict["confidence_score"] = (
-                    4 * out["complex_plddt"]
-                    + (
-                        out["iptm"]
-                        if not torch.allclose(
-                            out["iptm"], torch.zeros_like(out["iptm"])
-                        )
-                        else out["ptm"]
-                    )
-                ) / 5
-
-                pred_dict["complex_plddt"] = out["complex_plddt"]
-                pred_dict["complex_iplddt"] = out["complex_iplddt"]
-                pred_dict["complex_pde"] = out["complex_pde"]
-                pred_dict["complex_ipde"] = out["complex_ipde"]
-                if self.alpha_pae > 0:
-                    pred_dict["pae"] = out["pae"]
-                    pred_dict["ptm"] = out["ptm"]
-                    pred_dict["iptm"] = out["iptm"]
-                    pred_dict["ligand_iptm"] = out["ligand_iptm"]
-                    pred_dict["protein_iptm"] = out["protein_iptm"]
-                    pred_dict["pair_chains_iptm"] = out["pair_chains_iptm"]
-            if self.affinity_prediction:
-                pred_dict["affinity_pred_value"] = out["affinity_pred_value"]
-                pred_dict["affinity_probability_binary"] = out[
-                    "affinity_probability_binary"
-                ]
-                if self.affinity_ensemble:
-                    pred_dict["affinity_pred_value1"] = out["affinity_pred_value1"]
-                    pred_dict["affinity_probability_binary1"] = out[
-                        "affinity_probability_binary1"
-                    ]
-                    pred_dict["affinity_pred_value2"] = out["affinity_pred_value2"]
-                    pred_dict["affinity_probability_binary2"] = out[
-                        "affinity_probability_binary2"
-                    ]
-            return pred_dict
-
+            return self._pred_dict(batch, out)
         except RuntimeError as e:  # catch out of memory exceptions
             if "out of memory" in str(e):
                 print("| WARNING: ran out of memory, skipping batch")
@@ -6627,4 +6731,68 @@ class Boltz2(nn.Module):
                 return {"exception": True}
             else:
                 raise e
+
+    def predict_many(self, batches: list) -> list:
+        """`predict_step` for several one-sample folds whose diffusion runs as one batch (`forward_many`)."""
+        assert self.predict_args["diffusion_samples"] == 1, "predict_many folds one sample per input"
+        outs = self.forward_many(batches, recycling_steps=self.predict_args["recycling_steps"],
+                                 num_sampling_steps=self.predict_args["sampling_steps"])
+        return [self._pred_dict(b, o) for b, o in zip(batches, outs)]
+
+    def _pred_dict(self, batch: dict[str, Tensor], out: dict) -> dict:
+        """The prediction dict `predict_step` returns, from a forward output."""
+        pred_dict = {"exception": False}
+        if "keys_dict_batch" in self.predict_args:
+            for key in self.predict_args["keys_dict_batch"]:
+                pred_dict[key] = batch[key]
+
+        pred_dict["masks"] = batch["atom_pad_mask"]
+        pred_dict["token_masks"] = batch["token_pad_mask"]
+        pred_dict["s"] = out["s"]
+        pred_dict["z"] = out["z"]
+
+        if "keys_dict_out" in self.predict_args:
+            for key in self.predict_args["keys_dict_out"]:
+                pred_dict[key] = out[key]
+        pred_dict["coords"] = out["sample_atom_coords"]
+        if self.confidence_prediction:
+            pred_dict["pde"] = out["pde"]
+            pred_dict["plddt"] = out["plddt"]
+            pred_dict["confidence_score"] = (
+                4 * out["complex_plddt"]
+                + (
+                    out["iptm"]
+                    if not torch.allclose(
+                        out["iptm"], torch.zeros_like(out["iptm"])
+                    )
+                    else out["ptm"]
+                )
+            ) / 5
+
+            pred_dict["complex_plddt"] = out["complex_plddt"]
+            pred_dict["complex_iplddt"] = out["complex_iplddt"]
+            pred_dict["complex_pde"] = out["complex_pde"]
+            pred_dict["complex_ipde"] = out["complex_ipde"]
+            if self.alpha_pae > 0:
+                pred_dict["pae"] = out["pae"]
+                pred_dict["ptm"] = out["ptm"]
+                pred_dict["iptm"] = out["iptm"]
+                pred_dict["ligand_iptm"] = out["ligand_iptm"]
+                pred_dict["protein_iptm"] = out["protein_iptm"]
+                pred_dict["pair_chains_iptm"] = out["pair_chains_iptm"]
+        if self.affinity_prediction:
+            pred_dict["affinity_pred_value"] = out["affinity_pred_value"]
+            pred_dict["affinity_probability_binary"] = out[
+                "affinity_probability_binary"
+            ]
+            if self.affinity_ensemble:
+                pred_dict["affinity_pred_value1"] = out["affinity_pred_value1"]
+                pred_dict["affinity_probability_binary1"] = out[
+                    "affinity_probability_binary1"
+                ]
+                pred_dict["affinity_pred_value2"] = out["affinity_pred_value2"]
+                pred_dict["affinity_probability_binary2"] = out[
+                    "affinity_probability_binary2"
+                ]
+        return pred_dict
 

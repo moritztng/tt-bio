@@ -37,6 +37,7 @@ move against the accuracy bar and the seed-to-seed spread.
 | [`TT_BIO_BC2_IPA_EINSUM`](#tt_bio_bc2_ipa_einsum-tt_bio_bc2_ipa_dist_remat) | on | BindCraft 2 | gradients move, designs graded |
 | [`TT_BIO_BH_DRAM_READ_SPLIT`](#tt_bio_bh_dram_read_split) | on | Blackhole | identical |
 | [`TT_BIO_BH_ETH_DISPATCH`](#tt_bio_bh_eth_dispatch) | on for p150a where the installed ttnn supports it | Blackhole | unchanged on p150a (graded) |
+| [`TT_BIO_BOLTZ2_KEEP_PROGRAM_CACHE`](#tt_bio_boltz2_keep_program_cache) | off | Boltz-2 | identical |
 | [`TT_BIO_DEVICE_CONDITIONING`](#tt_bio_device_conditioning) | on | Boltz-2, BoltzGen | moves, closer to the experimental structure |
 | [`TT_BIO_DEVICE_CONFIDENCE`, `TT_BIO_DEVICE_CONF_HEADS`](#tt_bio_device_confidence-tt_bio_device_conf_heads) | on | Boltz-2 | coordinates identical, confidence scores move |
 | [`TT_BIO_DEVICE_TILIZE`](#tt_bio_device_tilize) | on | Protenix-v2, OpenDDE, PXDesign | identical |
@@ -427,6 +428,22 @@ chip, forced on: 1.030x normal, 1.057x fast. Wormhole is unaffected: a single Wo
 dispatches on Ethernet.
 
 `TT_BIO_BH_ETH_DISPATCH=0` keeps Tensix dispatch.
+
+## `TT_BIO_BOLTZ2_KEEP_PROGRAM_CACHE`
+
+Default: off. Boltz-2 keeps its compiled device programs from one fold to the next and clears them only
+when the next fold needs different ones: a different shape for any input feature (tokens, atoms, MSA
+rows, templates, batch), a different number of samples or sampling steps, or the affinity model instead
+of the structure model. A server folding many inputs of the same size skips rebuilding every program on
+each fold. `TT_BIO_BOLTZ2_KEEP_PROGRAM_CACHE=1` never clears the cache at all; it exists for profiling.
+
+**Accuracy: identical.** A stream of 22 folds over 11 complexes of 515 to 791 tokens, sizes alternating,
+each folded twice in one process, wrote the same structures and confidences byte for byte as each
+complex folded in a fresh process, and did not run out of memory.
+
+**Speed: 0.12 s a fold** at 512 residues on one Blackhole Galaxy chip at 1337-1350 MHz (9.11 to 8.99 s
+median over five interleaved pairs on the same chip, faster in four), whenever the previous fold had the same
+shapes.
 
 ## `TT_BIO_DEVICE_CONDITIONING`
 
@@ -947,6 +964,47 @@ epilogue, HiFi3 trunk matmuls, fused fp32 diffusion attention, the fp32 SiLU ker
 median between two seeds of the reference path, every paired confidence interval reaches zero and
 docking success is 24 of 44 on both. On the 730-token fold at 1000 MHz it takes 158.0 to 147.2 s.
 A lever graded only on Protenix-v2 does not reach Boltz-2.
+
+On Blackhole the normal set also runs the triangle multiplication's input projection as one fused kernel,
+serves the pair transitions whose residual update fits L1 through the fused SwiGLU program, and projects
+the diffusion transformer's conditioning as three wide linears a step that each block's adaLN reads in
+place (`trimul_t1`, `ws_l1dest`, `dit_shoist`, `adaln_at`). Graded as one set on the same 11 complexes,
+44 paired folds: the same-seed top pose moves 0.854 A CA and 1.037 A all-atom against a 1.479 A median
+between two seeds of the set without them, CA-lDDT +0.0012 [+0.0006, +0.0018], TM +0.0022 [-0.0016,
++0.0072], DockQ -0.0007 [-0.017, +0.017], and docking success is 24 of 44 both ways. A 512-residue fold
+(3 recycles, 200 steps, one sample) takes 8.44 s instead of 10.66 s on one p300c chip, four paired warm
+folds under a box lock with the clock at 1337 MHz during the folds.
+It also moves the ending triangle attention's transposed tail onto the reader core
+(`triatt_tail_t_pipe`), which changes no arithmetic and saves 0.036 s median on that fold (9 paired folds,
+clock 1331 to 1350 MHz).
+Triangle attention's fused projections write q, k, v and the gate as block-fp8 and the pair transitions run
+block-fp8 (`triatt_ln_b8`, `triatt_ln_b8g`, `transition_b8`). Graded on the normal bar on the same 11 complexes x 4
+seeds: CA-lDDT +0.0000, ipTM -0.034 with the interval touching zero, the same-seed top pose moves 1.03 A against
+1.57 A between seeds, docking 24 of 44 both ways. It takes 0.28 s off the 512-residue fold at 1350 MHz.
+Triangle attention also runs its scaled-dot-product attention, gate, output projection and residual add as one
+program for folds of 512 tokens or fewer (`triatt_sdpa_tail`); longer folds take the unfused path. Graded on the
+normal bar on those 11 complexes cropped to 512 tokens, 44 paired folds: TM +0.0003 [-0.0083, +0.0075], DockQ
++0.0068 [+0.0020, +0.0124], CA-lDDT +0.0001, ipTM -0.009 with the interval touching zero, the same-seed top pose
+moves 1.23 A against 1.89 A between seeds, docking 24 of 44 both ways. It takes another 0.28 to 0.31 s off the
+512-token fold at 1350 MHz.
+The diffusion transformer runs with fewer programs a step: the token blocks fold their gated residual into the
+output projection and run the transition's three hidden products as one L1-sharded program, and the atom blocks
+apply their modulation as one multiply-add (`dit_gres`, `dit_shard`, `dit_fc123g`, `atom_mod`). That removes 180 of
+569 programs from each of the 200 diffusion steps of a 512-token fold. Graded on the normal bar on the 11 complexes x
+4 seeds: TM +0.004 [-0.001, +0.011], DockQ -0.0001 [-0.005, +0.004], CA-lDDT +0.001, ipTM -0.003 with the interval
+touching zero, the same-seed top pose moves 0.67 A against 1.42 A between seeds, docking 24 of 44 both ways. It
+takes 0.11 s off the 512-token fold at 1350 MHz.
+When several folds share one diffusion batch, the transition's L1-sharded program does not fit and it runs as three
+linears; their hidden products then stay in L1 (`dit_tl1`). Same bits, 3.5 ms off each diffusion step of an
+8-fold batch of 512-token folds (0.09 s a fold at 1350 MHz).
+On Blackhole at 512 tokens, the pair trunk keeps triangle-multiplication operand `a` and its bfp8 contraction and
+permuted outputs in L1 with 120-core `bmm_res` tail balancing, 4-row split T1 (`trimul_t1_psig`), writer-pipelined
+pair SwiGLU (`ws_psilu`, L1 `x_norm`), and L1 `q`/`g`/`b` into `triatt_sdpa_tail` (`QK_SEED_SRCB=3`, `ALIGN1_PLAIN`).
+All 44 normal-gate folds are bit-identical (0.000 A median/max pose deviation), taking 0.51 s off a 512-token fold
+at 1318-1350 MHz. The 512-token L1 contraction itself runs the `a`-resident, `b`-column-streamed `bmm_res` kernel
+(`RES_A`, NOC-paced L1 `a` reads on NCRISC overlapped with rotated DRAM `b` columns on BRISC, automatic fallback to
+`ns=2` when L1 is tighter). Same bits (`coords` and `z` equal, max diff 0.0), taking a further 0.094 s off an 8-fold
+batch of 512-token folds (6.335 to 6.242 s a fold at 1343 MHz median).
 
 **RFD4** runs its trunk's pair transition and triangle-multiplication input projection with block-fp8
 weights and a bf16 matmul kernel, and runs the pair transition (`pair_block`) and the triangle

@@ -16,6 +16,7 @@ Usage:
 """
 import argparse
 import hashlib
+import importlib.metadata
 import json
 import os
 import shutil
@@ -240,7 +241,13 @@ def main() -> int:
             savez_overhead_share=round(1 - t_ser / med(ser_times), 4),
         )
     d, s, p_ = med(dev_times), med(ser_times), med(par_times)
+    # The benchmark board reads the runtime version from each run's result.json.
+    try:
+        ttnn_version = importlib.metadata.version("ttnn")
+    except importlib.metadata.PackageNotFoundError:
+        ttnn_version = getattr(sys.modules.get("ttnn"), "__version__", None) or "unknown"
     res = dict(
+        ttnn=ttnn_version,
         model=args.model, n_seqs=args.n_seqs, residues=args.residues,
         batch_size=args.batch_size, fast=args.fast,
         # `batch_size` is what was REQUESTED. The shipped batcher caps a batch at
