@@ -23,6 +23,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--batch", type=int, default=8)
     ap.add_argument("--replays", type=int, default=200)
+    ap.add_argument("--replay-at", type=int, default=100, help="step at which the in-context replay runs")
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
     import torch
@@ -85,7 +86,13 @@ def main() -> int:
         t_in = time.perf_counter()
         r = orig(self, *args, **kw)
         stamps.append((t_in, time.perf_counter()))
-        if not mods:
+        # The trace is released when the batch ends, so the pure-device replay has to happen while it
+        # is alive: at step `--replay-at`, in context, on the buffers the fold itself just used.
+        if len(stamps) == a.replay_at and "replay" not in out:
+            try:
+                _replay(out, self._diff_trace, dev=dev, ttnn=ttnn, S=S, O=O, a=a, n_steps=0)
+            except Exception as e:
+                out["replay_error"] = f"{type(e).__name__}: {e}"[:300]
             mods.append(self)
         return r
 
@@ -103,14 +110,10 @@ def main() -> int:
                        step_ms_med=round(statistics.median(step), 3), diffusion_s=round(stamps[-1][1] - stamps[0][0], 3),
                        **{f"clk_{k}": v for k, v in fold_clk.items()})
 
-    def replay(out, tr):
-        _replay(out, tr, dev=dev, ttnn=ttnn, S=S, O=O, a=a, n_steps=len(stamps))
-
-    Path(a.out).write_text(json.dumps(out, indent=1))
-    try:
-        replay(out, mods[0]._diff_trace)
-    except Exception as e:
-        out["replay_error"] = f"{type(e).__name__}: {e}"[:300]
+    if "replay" in out:
+        st, rp = out["fold"]["step_ms_med"], out["replay"]["ms_per_step"]
+        out["bubble_ms_per_step"] = round(st - rp, 3)
+        out["bubble_s_per_fold"] = round((st - rp) * len(stamps) / a.batch / 1e3, 4)
     S.stop()
     out["finished"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     Path(a.out).write_text(json.dumps(out, indent=1))
@@ -139,9 +142,6 @@ def _replay(out, tr, *, dev, ttnn, S, O, a, n_steps):
 
     out["d2h_ms"] = timeit(lambda: ttnn.to_torch(tr["out"]))
     out["shapes"] = dict(out=list(tr["out"].shape), in_r=list(tr["in_r"].shape), rm_in=bool(tr.get("rm_in")))
-    st = out["fold"]["step_ms_med"]; rp = out["replay"]["ms_per_step"]
-    out["bubble_ms_per_step"] = round(st - rp, 3)
-    out["bubble_s_per_fold"] = round((st - rp) * n_steps / a.batch / 1e3, 4)
 
 
 if __name__ == "__main__":
