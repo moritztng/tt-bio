@@ -39,14 +39,26 @@ def main() -> int:
     base = frozenset(model._levers)
     assert LEVER not in base, "main's served set already carries the lever"
     fid = fidelity_counter()
+    # T1 takes its compute config as a plain tuple (`_mm_generic.ckc_args`), not a ComputeKernelConfig, so
+    # `fidelity_counter` cannot see it: with the lever on it still reads HiFi3 4352 / HiFi4 128 on both arms
+    # while the fold's digest moves. Count T1's own calls by the fidelity they were launched with.
+    t1fid: dict = {}
+    _t1 = _tt._t1_launches
+
+    def t1_counted(*args, **kw):
+        t1fid[str(args[6][0]).split(".")[-1]] = t1fid.get(str(args[6][0]).split(".")[-1], 0) + 1
+        yield from _t1(*args, **kw)
+
+    _tt._t1_launches = t1_counted
     S = Sampler(node_of(chip)).start()
 
     def run():
         torch.manual_seed(0)
-        f0, b0 = dict(fid), list(_tt.T1_STATS)
+        f0, b0, t0f = dict(fid), list(_tt.T1_STATS), dict(t1fid)
         with state._maybe_ref_bf16():
             preds = model.predict_many(batches)
         served = {k: fid.get(k, 0) - f0.get(k, 0) for k in fid}
+        served["t1"] = {k: t1fid.get(k, 0) - t0f.get(k, 0) for k in t1fid}
         return [t.float().clone() for p in preds for t in (p["coords"], p["plddt"], p.get("z")) if t is not None], \
             served, \
             [_tt.T1_STATS[i] - b0[i] for i in range(2)]
@@ -68,10 +80,8 @@ def main() -> int:
                                   t1_served_declined=bres_w)
         print(json.dumps(dict(event="warm", arm=key, **out[f"warm_{key}"])), flush=True)
         flush()
-    # Boltz-2's BH normal set may run other HiFi2 kernels, so the gate is that the lever ADDS HiFi2 calls,
-    # not that the off arm has none.
-    assert (out["warm_on"]["fidelity"].get("HiFi2", 0)
-            > out["warm_off"]["fidelity"].get("HiFi2", 0)), (out["warm_on"], out["warm_off"])
+    assert out["warm_on"]["fidelity"]["t1"].get("HiFi2", 0) > 0, out["warm_on"]
+    assert out["warm_off"]["fidelity"]["t1"].get("HiFi2", 0) == 0, out["warm_off"]
     assert out["warm_on"]["t1_served_declined"][0] > 0, out["warm_on"]
     out["outputs_equal"] = all(torch.equal(x, y) for x, y in zip(ref["off"], ref["on"]))
     stride = len(ref["off"]) // a.batch
