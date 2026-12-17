@@ -70,11 +70,12 @@ def main() -> int:
             resid=bool(add_to_input),
         )
 
-    def _record(mod, x, out, pb, add_to_input):
+    def _record(mod, x_t, out, pb, add_to_input, shape):
+        # `x_t` is read BEFORE the call: the kernel writes the residual back into `z` in place, so
+        # reading `x` afterwards returns the output and every call would report in == out.
         idx = len(calls)
-        x_t = ttnn.to_torch(x).float()
         si = _stats(x_t)
-        row = dict(idx=idx, pb=pb is not None, shape=list(x.shape),
+        row = dict(idx=idx, pb=pb is not None, shape=list(shape),
                    in_nonfinite=si["nonfinite"], in_absmax=si["absmax"], in_absmean=si["absmean"])
         if out is not None:
             o = out[0] if isinstance(out, tuple) else out
@@ -84,7 +85,10 @@ def main() -> int:
         print(json.dumps(row), flush=True)
 
         if out is not None and mod is not None:
-            if row["out_nonfinite"] and not row["in_nonfinite"] and "x" not in grab:
+            blew_up = row["out_nonfinite"] or (
+                row["out_absmax"] == row["out_absmax"]
+                and row["out_absmax"] > 1e3 * max(row["in_absmax"], 1.0))
+            if blew_up and not row["in_nonfinite"] and "x" not in grab:
                 _keep(grab, mod, x_t, add_to_input, idx)
                 raise _Stop
             am = row.get("out_absmax", float("nan"))
@@ -98,10 +102,11 @@ def main() -> int:
         orig = T.Transition.pair_trans_pb
 
         def tap(self, x, pb=None, add_to_input=True, pb_l1=True):
-            x_in = x
+            shape = list(x.shape)
+            x_t = ttnn.to_torch(x).float()
             out = orig(self, x, pb=pb, add_to_input=add_to_input, pb_l1=pb_l1)
             if out is not None:
-                _record(self, x_in, out, pb, add_to_input)
+                _record(self, x_t, out, pb, add_to_input, shape)
             return out
 
         T.Transition.pair_trans_pb = tap
@@ -109,9 +114,13 @@ def main() -> int:
         orig_call = T.Transition.__call__
 
         def tap_call(self, x, memory_config=None, add_to_input=False, mask=None):
+            pair = (len(x.shape) == 4 and int(x.shape[-1]) == 128
+                    and int(x.shape[1]) == int(x.shape[2]))
+            shape = list(x.shape)
+            x_t = ttnn.to_torch(x).float() if pair else None
             out = orig_call(self, x, memory_config=memory_config, add_to_input=add_to_input, mask=mask)
-            if len(x.shape) == 4 and int(x.shape[-1]) == 128 and int(x.shape[1]) == int(x.shape[2]):
-                _record(None, x, out, None, add_to_input)
+            if pair:
+                _record(None, x_t, out, None, add_to_input, shape)
             return out
 
         T.Transition.__call__ = tap_call
