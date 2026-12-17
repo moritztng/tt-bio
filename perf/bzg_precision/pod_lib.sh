@@ -4,11 +4,17 @@
 # or a sibling's reset reads as an intruder and kills our arms (it did at 12:19:56Z).
 CLAIM=${CLAIM:-/mnt/tt-data/pod_lock/claim}
 
-bzg_proc() {   # 0 if pid $1 belongs to the BZG campaign (any row)
-  local p=$1
+bzg_proc() {   # 0 if pid $1 belongs to the BZG campaign (any row), or is already gone
+  local p=$1 cmd
+  [ -d /proc/$p ] || return 0                     # exited between fuser and here, not an intruder
   [ "$(stat -c %U /proc/$p 2>/dev/null)" = ttuser ] || return 1
-  tr '\0' ' ' < /proc/$p/cmdline 2>/dev/null | grep -q /home/ttuser/bzg && return 0
+  cmd=$(tr '\0' ' ' < /proc/$p/cmdline 2>/dev/null)
+  echo "$cmd" | grep -q /home/ttuser/bzg && return 0
   case "$(readlink /proc/$p/cwd 2>/dev/null)" in /home/ttuser/bzg*) return 0 ;; esac
+  # A sibling row's reset over ssh has cwd=/home/ttuser, so cwd misses it (it did at 23:58:44Z). The shared
+  # tt-smi venv run by ttuser on .33 is campaign tooling by construction: nobody outside the campaign has a
+  # ttuser shell here (the other pod tenant works in containers on other hosts and shows up as a CLAIM line).
+  echo "$cmd" | grep -q '/opt/tenstorrent/tt-tools/tt-smi/' && return 0
   return 1
 }
 
