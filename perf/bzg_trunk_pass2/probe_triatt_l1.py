@@ -59,6 +59,8 @@ def main() -> int:
 
     # Capture live (z, mask_start, mask_end) entering pairformer block 0
     pf = model.model.pairformer_module if hasattr(model, "model") else model.pairformer_module
+    pf = getattr(pf, "_orig_mod", pf)
+    pf = getattr(pf, "module", pf)
     blk0 = pf.blocks[0]
     cap = {}
     orig_start = blk0.triangle_attention_start.__call__

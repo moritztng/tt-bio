@@ -145,6 +145,8 @@ def main() -> int:
 
     # Hook layer 0 of pairformer_module on its 1st call in this fold
     pf = model.model.pairformer_module if hasattr(model, "model") else model.pairformer_module
+    pf = getattr(pf, "_orig_mod", pf)
+    pf = getattr(pf, "module", pf)
     blk0 = pf.blocks[0]
     orig_call = blk0.__call__
     done_layer = [False]
