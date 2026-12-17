@@ -364,6 +364,21 @@ ALWI void gin_stage(uint32_t a, uint32_t a0, uint32_t b, uint32_t b0, uint32_t o
     cb_push_back(out, Kt);
 }
 
+// The chained form (T2_GIN 2): the four stages on one row tile's Kt tiles in one dest acquire, each later stage
+// taking the running value from DST into srcA (DEST_TO_SRCA) instead of through a packed fp32 tile, the second
+// operand unpacked into srcB with the stage's broadcast as before.
+template <EltwiseBinaryType OP, BroadcastType B, MathFidelity F>
+ALWI void gin_dest_init(uint32_t icb) {
+    UNPACK((llk_unpack_A_init<B, true, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(false, false, icb)));
+    MATH((llk_math_eltwise_binary_init<OP, B, F, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(false)));
+}
+
+template <EltwiseBinaryType OP, BroadcastType B, MathFidelity F>
+ALWI void gin_dest(uint32_t icb, uint32_t itile, uint32_t idst) {
+    UNPACK((llk_unpack_A<B, true, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(icb, itile)));
+    MATH((llk_math_eltwise_binary<OP, B, DST_ACCUM_MODE, F, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(idst, true)));
+}
+
 // The block's g (Mb * Nt bf16 tiles) into cb_g from the Mb row tiles of z at the front of cb_z (not popped).
 ALWI void gin_block() {
     constexpr uint32_t blk = Mb * Nt;
@@ -371,6 +386,28 @@ ALWI void gin_block() {
     cb_wait_front(cb_mz, Mb);
     cb_wait_front(cb_rz, Mb);
     cb_reserve_back(cb_xb, Mb * Kt);
+#if T2_GIN == 2
+    static_assert(Kt <= 4, "one row tile in a half-sync fp32 dest");
+    pack_reconfig_data_format(cb_xb);
+    for (uint32_t mi = 0; mi < Mb; ++mi) {
+        tile_regs_acquire();
+        reconfig_data_format(cb_z, cb_mz);
+        sub_bcast_cols_init_short(cb_z, cb_mz);
+        for (uint32_t i = 0; i < Kt; ++i) sub_tiles_bcast_cols(cb_z, cb_mz, mi * Kt + i, mi, i);     // z - mean
+        reconfig_data_format_srcb(cb_rz);
+        gin_dest_init<ELWMUL, BroadcastType::COL, LN_CFID>(cb_rz);
+        for (uint32_t i = 0; i < Kt; ++i) gin_dest<ELWMUL, BroadcastType::COL, LN_CFID>(cb_rz, mi, i);  // * rstd
+        reconfig_data_format_srcb(cb_gin_w);
+        gin_dest_init<ELWMUL, BroadcastType::ROW, LN_GFID>(cb_gin_w);
+        for (uint32_t i = 0; i < Kt; ++i) gin_dest<ELWMUL, BroadcastType::ROW, LN_GFID>(cb_gin_w, i, i); // * gamma
+        gin_dest_init<ELWADD, BroadcastType::ROW, LN_GFID>(cb_gin_b);
+        for (uint32_t i = 0; i < Kt; ++i) gin_dest<ELWADD, BroadcastType::ROW, LN_GFID>(cb_gin_b, i, i); // + beta
+        tile_regs_commit();
+        tile_regs_wait();
+        for (uint32_t i = 0; i < Kt; ++i) pack_tile(i, cb_xb);
+        tile_regs_release();
+    }
+#else
     for (uint32_t mi = 0; mi < Mb; ++mi) {
         gin_stage<ln_prologue::SUB_COL>(cb_z, mi * Kt, cb_mz, mi, cb_xc);      // xc = z - mean
         cb_wait_front(cb_xc, Kt);
@@ -393,6 +430,7 @@ ALWI void gin_block() {
         }
         cb_pop_front(cb_xc, Kt);
     }
+#endif
     cb_push_back(cb_xb, Mb * Kt);
     cb_pop_front(cb_mz, Mb);
     cb_pop_front(cb_rz, Mb);

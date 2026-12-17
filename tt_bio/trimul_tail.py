@@ -1334,7 +1334,7 @@ def _build_t2(x, ln_w, ln_b, wp, g, resid, grid, ckc, block, eps, wg=None, moved
     if z8:
         defines.append(("T2_Z8", "1"))
     if gin is not None:
-        defines.append(("T2_GIN", "1"))
+        defines.append(("T2_GIN", str(T2_GIN_FORM)))
     gx, gy = grid
     ncores = gx * gy
     mcast = _t2_mcast(kt, nt, gate or gin is not None, EXTRA, grid,
@@ -1623,7 +1623,7 @@ def fused_tail_ln(x, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None, mov
            T2_DMABL, T2_GROW, T2_S1K, T2_SBIG, T2_SSTR, _t2_zw(kt, nt, x), tuple(block),
            None if moved is None else (spec(moved[0]), moved[1], P), fold, copy is not None,
            _t2_mcast(kt, nt, wg is not None or gin is not None, 0, grid, _rows(x)), str(t2_mm_fid(kt, nt, wg is not None)),
-           stats is not None, None if gin is None else tuple(spec(t) for t in gin))
+           stats is not None, None if gin is None else (tuple(spec(t) for t in gin), T2_GIN_FORM))
     entry = _CACHE.get(key)
     if entry is None:
         entry = _CACHE[key] = _build_t2(x, ln_w, ln_b, wp, g, resid, grid, ckc, block, eps, wg,
@@ -1673,6 +1673,7 @@ def fused_tail_ln(x, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None, mov
 # residual, by T1's own stage chain and GEMM, so its output is byte for byte the incumbent pair's (`fused_tail_ln` gin).
 T2_GIN = env_flag("TT_BIO_T2_GIN", False)
 T2_GIN_STATS = [0]          # served calls that formed g in T2
+T2_GIN_FORM = int(os.environ.get("TT_BIO_T2_GIN_FORM", "1"))   # 1 T1's staged LN, 2 the stages chained in DST
 
 
 def t2_gin_on() -> bool:

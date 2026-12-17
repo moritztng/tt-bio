@@ -47,7 +47,9 @@ def main():
     ap.add_argument("--batch", default="1,2")
     ap.add_argument("--time", action="store_true")
     ap.add_argument("--reps", type=int, default=50)
+    ap.add_argument("--form", type=int, default=1)
     a = ap.parse_args()
+    T.T2_GIN_FORM = a.form
     dev = TT.get_device()
     C = 128
     base = set(boltz2.BH_LEVERS_NORMAL)
