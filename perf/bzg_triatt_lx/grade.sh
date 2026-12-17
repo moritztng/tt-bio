@@ -1,5 +1,5 @@
 #!/bin/bash
-# bzg-triatt-lx: 88-fold cropped-512 normal grade of the scoped LoFi arm, on chips 28, 29, 30.
+# bzg-triatt-lx: 88-fold cropped-512 normal grade of the scoped LoFi arm, on the row's booked chips.
 #
 # Three arms, ONE tree (so nothing but the lever differs between them):
 #   lofi  main as shipped (triatt_lofi in BH_LEVERS_NORMAL) -- the arm the main74 bisect rejected on TM
@@ -19,19 +19,24 @@ Q=$R/gq
 LEASE=/tmp/tt-bio-device-leases/$(hostname)-card
 export TT_BIO_CACHE=/home/ttuser/bzg/cache BOLTZ_CACHE=/home/ttuser/bzg/cache
 export OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 OPENBLAS_NUM_THREADS=2
-CHIPS="28 29 30"
-A=9TH6_512,9W8A_512,9W3L_512,9LLG_512,9HL2_512,9PCQ_512
-B=9W89_512,9TY2_512,9LV4_512,28VJ_512,9DBP_512
+CHIPS=${CHIPS:-"28 29 30 14 16 17"}
+# Four input shards so 16 jobs spread evenly over six chips.
+SHARDS="9TH6_512,9W8A_512,9W3L_512 9LLG_512,9HL2_512,9PCQ_512 9W89_512,9TY2_512,9LV4_512 28VJ_512,9DBP_512"
 . $T/perf/bzg_precision/pod_lib.sh
+# foreign() only reads CLAIM lines past CLAIM_N0; unset, it rereads the whole history and every long-released
+# claim refuses the run (it did at 19:04Z, leaving the chips idle).
+CLAIM_N0=$(wc -l < $CLAIM)
 log() { echo "$(date -u +%FT%TZ) $*"; }
 
 mkdir -p $Q/todo $Q/taken $R/grade
 n=0
 for arm in lofi lx; do
-  for j in "runA 101 $A" "runA 101 $B" "runB 105 $A" "runB 105 $B"; do
-    set -- $j
-    n=$((n + 1)); id=g$(printf %02d $n)
-    [ -e $Q/taken/$id ] || echo "$1 $arm $2 $3" > $Q/todo/$id
+  for j in "runA 101" "runB 105"; do
+    for sh in $SHARDS; do
+      set -- $j
+      n=$((n + 1)); id=g$(printf %02d $n)
+      [ -e $Q/taken/$id ] || echo "$1 $arm $2 $sh" > $Q/todo/$id
+    done
   done
 done
 
