@@ -56,9 +56,11 @@ worker() {  # worker <chip>: pull grade jobs until the queue is empty
 # Timing: one chip ABBA's the ship stack at its own best width (16 folds = two diffusion lanes) against the
 # concurrent main77 base at B=8; the other ABBA's the ship stack at B=8, which prices the stack without lanes.
 # Both arms reset their chip, hold the shared timing lock and sample AICLK during the timed window.
-cell() {   # cell <chip> <name> <tree-run.sh> <extra args...>
-  local c=$1 name=$2 sh=$3; shift 3
-  BZG_DIR=$R/cell DURATION_S=${DUR:-180} TIMING_LOCK_MODE=sh timeout 2700 bash "$sh" "$name" "$c" "$@" \
+cell() {   # cell <chip> <arm> <name> <tree-run.sh> <extra args...>
+  local c=$1 arm=$2 name=$3 sh=$4 d; shift 4
+  d=$R/cell/c$c-$arm; mkdir -p $d
+  [ -d $d/metal-cache ] || cp -a $SEED_CACHE $d/metal-cache 2>/dev/null || mkdir -p $d/metal-cache
+  BZG_DIR=$d DURATION_S=${DUR:-180} TIMING_LOCK_MODE=sh timeout 2700 bash "$sh" "$name" "$c" "$@" \
     >> $R/out/cell.log 2>&1; log "cell $name c$c rc=$?"
 }
 timer() {  # timer <chip> <ship-width>
@@ -67,11 +69,11 @@ timer() {  # timer <chip> <ship-width>
   for p in 1 2 3; do
     [ -n "$(stopped)" ] && return 3
     if [ $((p % 2)) = 1 ]; then
-      cell $c base_w8_c${c}_p$p "$BASE" --width 8
-      cell $c ship_w${w}_c${c}_p$p "$SHIP" --width $w
+      cell $c base base_w8_c${c}_p$p "$BASE" --width 8
+      cell $c ship ship_w${w}_c${c}_p$p "$SHIP" --width $w
     else
-      cell $c ship_w${w}_c${c}_p$p "$SHIP" --width $w
-      cell $c base_w8_c${c}_p$p "$BASE" --width 8
+      cell $c ship ship_w${w}_c${c}_p$p "$SHIP" --width $w
+      cell $c base base_w8_c${c}_p$p "$BASE" --width 8
     fi
   done
 }
