@@ -192,7 +192,7 @@ def run_stats(out_path: Path):
     model = state.model
 
     # 1. Weight dynamic range across Pairformer layers
-    pf = model.pairformer_module.tt_module
+    pf = model.pairformer_module.module
     tz_stats = []
     pb_stats = []
     for li, layer in enumerate(pf.layers):
