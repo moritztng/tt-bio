@@ -521,6 +521,9 @@ void kernel_main() {
                 const uint32_t blk = qi >> 2;
                 const uint32_t rem = qi & 3u;
                 return (rem < 2 ? 0 : QN / 2) + blk * 2 + (rem & 1u);
+            } else if constexpr (QORD == 3 && QN % 2 == 0) {
+                // Even qi -> b (reader), odd qi -> a (writer): splits b DRAM writes (NOC 0) from g_out DRAM writes (NOC 1).
+                return (qi >> 1) + (1u - (qi & 1u)) * (QN / 2);
             } else {
                 return qi;
             }
@@ -548,8 +551,13 @@ void kernel_main() {
                                  semaphore::t6_sem(semaphore::MATH_PACK), p_stall::STALL_ON_ZERO));
                 PACK(TT_SETC16(DEST_TARGET_REG_CFG_MATH_Offset_ADDR32, ckernel::packer::get_packer_dest_offset()));
                 if constexpr (!(ABL & 512)) {
-                    if (qi == 0 && il0 == 0) sigmoid_poly_pack_init<SIGPOLY>();
-                    gate_poly_tiles_pack_nostall<SIGPOLY, 2, 2, false>(0);
+                    if constexpr (SIGPOLY == 4) {
+                        if (qi == 0 && il0 == 0) gate_lut2z_init_pack();
+                        gate_lut2z_tiles_pack_nostall<2, 2>(0);
+                    } else {
+                        if (qi == 0 && il0 == 0) sigmoid_poly_pack_init<SIGPOLY>();
+                        gate_poly_tiles_pack_nostall<SIGPOLY, 2, 2, false>(0);
+                    }
                 }
                 PACK(TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU));
 #else

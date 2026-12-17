@@ -126,6 +126,8 @@ void kernel_main() {
             const uint32_t blk = qi >> 2;
             const uint32_t rem = qi & 3u;
             return (rem < 2 ? 0 : QN / 2) + blk * 2 + (rem & 1u);
+        } else if constexpr (QORD == 3 && QN % 2 == 0) {
+            return (qi >> 1) + (1u - (qi & 1u)) * (QN / 2);
         } else {
             return qi;
         }
@@ -141,7 +143,8 @@ void kernel_main() {
     constexpr auto g_args = TensorAccessorArgs<b_args.next_compile_time_args_offset()>();
     const auto og = TensorAccessor(g_args, get_common_arg_val<uint32_t>(9));
 #endif
-    t1_gather::Gather<NB, IL, ABL, T1B8, T1GMASK> gather;
+    constexpr bool RD_GM = T1GMASK && !(QORD == 3);
+    t1_gather::Gather<NB, IL, ABL, T1B8, RD_GM> gather;
 #if defined(T1_DIRECT_L1_A) && defined(T1_Q_ORDER) && T1_Q_ORDER == 1
     // Even qi all route to `a` (L1 direct), so reader never uses c_25 staging.
     gather.init(tt::CBIndex::c_25, tt::CBIndex::c_27, true);
@@ -354,7 +357,7 @@ void kernel_main() {
             }
         }
 #endif
-        if constexpr (T1GMASK) {
+        if constexpr (RD_GM) {
             const uint32_t scratch = get_write_ptr(mscratch_cb);
             const uint32_t mk_pg = (b * St + xt) * St + yt;
             if (mk_pg != last_mk_page) {

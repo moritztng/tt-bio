@@ -77,7 +77,8 @@ struct Gather {
     void init(uint32_t stage_cb, uint32_t hold_cb = 0, bool skip_stage = false) {
 #ifndef T1_DIRECT_L1
         if (!skip_stage) {
-            cb_reserve_back(stage_cb, 2 * NB);
+            constexpr uint32_t SN = NB == 32 ? 32 : 2 * NB;
+            cb_reserve_back(stage_cb, SN);
             stage0 = get_write_ptr(stage_cb);
         } else {
             stage0 = 0;
@@ -156,24 +157,29 @@ struct Gather {
                 asm volatile("" ::: "memory");
             }
             const uint32_t d_off0 = (r0 >> 4) * 2 * FB + (r0 & 15) * RB;
+            const bool has_z = GM && ((zl | zr) != 0);
             for (uint32_t c = 0; c < 32; ++c, page += SS) {
                 const uint64_t dst = out.get_noc_addr(page);
                 noc_async_write_one_packet_set_state<false>(dst, RB);
                 uint32_t s = src + (c >> 4) * 2 * FB + (c & 15) * RB;
                 uint32_t d = static_cast<uint32_t>(dst) + d_off0;
-                for (uint32_t il = 0; il < IL; ++il, s += TB) {
-                    if constexpr (IL == 32) d = face_row(static_cast<uint32_t>(dst), r0 + il);
-                    if constexpr (!(SKIP & 64) && !(SKIP & 2048)) {
-                        if constexpr (GM) {
+                if constexpr (!(SKIP & 64) && !(SKIP & 2048)) {
+                    if (has_z) {
+                        for (uint32_t il = 0; il < IL; ++il, s += TB) {
+                            if constexpr (IL == 32) d = face_row(static_cast<uint32_t>(dst), r0 + il);
                             const uint32_t mr = face_row(mk0, r0 + il);
                             noc_async_write_one_packet_with_state<false>(zl >> il & 1u ? mr : s, d);
                             noc_async_write_one_packet_with_state<false>(zr >> il & 1u ? mr + FB : s + FB, d + FB);
-                        } else {
+                            if constexpr (IL < 32) d += RB;
+                        }
+                    } else {
+                        for (uint32_t il = 0; il < IL; ++il, s += TB) {
+                            if constexpr (IL == 32) d = face_row(static_cast<uint32_t>(dst), r0 + il);
                             noc_async_write_one_packet_with_state<false>(s, d);
                             noc_async_write_one_packet_with_state<false>(s + FB, d + FB);
+                            if constexpr (IL < 32) d += RB;
                         }
                     }
-                    if constexpr (IL < 32) d += RB;
                 }
             }
             noc_async_writes_flushed();
@@ -300,11 +306,15 @@ struct Gather {
 #else
         noc_async_read_one_packet_set_state(get_noc_addr(stage0), B8 ? RB8 : RB);
 #endif
+        const bool has_z_gath = GM && masked && ((zl | zr) != 0);
         for (uint32_t c0 = 0; c0 < 32; c0 += NB) {
             const uint32_t grp = (c0 / NB) & 1u;
             const uint32_t gbase = stage0 + grp * NB * SB;
             if (dirty[grp]) noc_async_writes_flushed();
 #ifdef T1_GATH_WR
+#if T1_GATH_WR == 2
+            noc_async_write_set_trid(1);
+#endif
             noc_async_write_one_packet_set_state<false>(local_stage, B8 ? RB8 : RB);
 #endif
             for (uint32_t j = 0; j < NB && !(SKIP & 32); ++j) {
@@ -338,25 +348,48 @@ struct Gather {
                     // destination row r0 + il, the same face arithmetic
                     uint32_t s0 = src + (c >> 4) * 2 * FB + (c & 15) * RB;
                     uint32_t d0 = st + off0;
-                    for (uint32_t il = 0; il < IL; ++il, s0 += TB) {
-                        if constexpr (IL == 32) d0 = face_row(st, r0 + il);
-                        const uint32_t sl = GM ? (zl >> il & 1u ? face_row(mk0, r0 + il) : s0) : s0;
-                        const uint32_t sr = GM ? (zr >> il & 1u ? face_row(mk0, r0 + il) + FB : s0 + FB) : s0 + FB;
+                    if (has_z_gath) {
+                        for (uint32_t il = 0; il < IL; ++il, s0 += TB) {
+                            if constexpr (IL == 32) d0 = face_row(st, r0 + il);
+                            const uint32_t mr = face_row(mk0, r0 + il);
+                            const uint32_t sl = (zl >> il & 1u) ? mr : s0;
+                            const uint32_t sr = (zr >> il & 1u) ? mr + FB : s0 + FB;
 #ifdef T1_GATH_WR
-                        noc_async_write_one_packet_with_state<false>(sl, d0);
-                        noc_async_write_one_packet_with_state<false>(sr, d0 + FB);
+                            noc_async_write_one_packet_with_state<false>(sl, d0);
+                            noc_async_write_one_packet_with_state<false>(sr, d0 + FB);
 #else
-                        noc_async_read_one_packet_with_state(sl, d0);
-                        noc_async_read_one_packet_with_state(sr, d0 + FB);
+                            noc_async_read_one_packet_with_state(sl, d0);
+                            noc_async_read_one_packet_with_state(sr, d0 + FB);
 #endif
-                        if constexpr (IL < 32) d0 += RB;
+                            if constexpr (IL < 32) d0 += RB;
+                        }
+                    } else {
+                        for (uint32_t il = 0; il < IL; ++il, s0 += TB) {
+                            if constexpr (IL == 32) d0 = face_row(st, r0 + il);
+#ifdef T1_GATH_WR
+                            noc_async_write_one_packet_with_state<false>(s0, d0);
+                            noc_async_write_one_packet_with_state<false>(s0 + FB, d0 + FB);
+#else
+                            noc_async_read_one_packet_with_state(s0, d0);
+                            noc_async_read_one_packet_with_state(s0 + FB, d0 + FB);
+#endif
+                            if constexpr (IL < 32) d0 += RB;
+                        }
                     }
                 }
             }
 #ifdef T1_GATH_WR
+#if T1_GATH_WR == 2
+            noc_async_write_barrier_with_trid(1);
+            noc_async_write_set_trid(0);
+#else
             noc_async_write_barrier();
+#endif
 #else
             noc_async_read_barrier();
+#ifdef T1_WR_PACE
+            if (c0 > 0) noc_async_write_barrier();
+#endif
 #endif
             if constexpr (GM && !(SKIP & 32)) {
                 auto m32 = [](uint32_t mw) -> uint32_t {
