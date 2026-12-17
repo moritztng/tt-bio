@@ -158,8 +158,8 @@ def load(tag: str, seqs: list[str]):
     return state, state.model, batches
 
 
-def set_arm(model, on: bool, base: frozenset):
-    """The served set (model._levers, frozen at build) with or without the lever. trimul_gin_hifi2 is read per
-    T1 call (`tenstorrent.py:11746`, where the trunk's ckc is rewritten to HiFi2), never at build, so swapping
-    the set is the whole switch."""
-    model._levers = frozenset(base | {LEVER}) if on else frozenset(base - {LEVER})
+def set_arm(model, on: bool, base: frozenset, lever: str = LEVER):
+    """The served set (model._levers, frozen at build) with or without the lever. trimul_gin_hifi2 and its
+    scoped form trimul_gin_hifi2_lx are read per T1 call (`tenstorrent._gin_hifi2`, where the trunk's ckc is
+    rewritten to HiFi2), never at build, so swapping the set is the whole switch."""
+    model._levers = frozenset(base | {lever}) if on else frozenset(base - {lever})

@@ -29,6 +29,7 @@ def main() -> int:
     ap.add_argument("--pairs", type=int, default=4)
     ap.add_argument("--quiet-wait", type=int, default=1200)
     ap.add_argument("--max-load", type=float, default=10.0)
+    ap.add_argument("--lever", default=LEVER, help="the lever the `on` arm adds to main's served set")
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
 
@@ -37,7 +38,7 @@ def main() -> int:
     import torch
     from tt_bio import trimul_tail as _tt
     base = frozenset(model._levers)
-    assert LEVER not in base, "main's served set already carries the lever"
+    assert a.lever not in base, "main's served set already carries the lever"
     fid = fidelity_counter()
     # T1 takes its compute config as a plain tuple (`_mm_generic.ckc_args`), not a ComputeKernelConfig, so
     # `fidelity_counter` cannot see it: with the lever on it still reads HiFi3 4352 / HiFi4 128 on both arms
@@ -63,7 +64,7 @@ def main() -> int:
             served, \
             [_tt.T1_STATS[i] - b0[i] for i in range(2)]
 
-    out = dict(machine=socket.gethostname(), chip=chip, node=node_of(chip), B=a.batch, lever=LEVER,
+    out = dict(machine=socket.gethostname(), chip=chip, node=node_of(chip), B=a.batch, lever=a.lever,
                git=subprocess.run(["git", "-C", str(ROOT), "rev-parse", "--short", "HEAD"],
                                   capture_output=True, text=True).stdout.strip(),
                started=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -73,7 +74,7 @@ def main() -> int:
     ref = {}
     for on in (False, True):
         key = "on" if on else "off"
-        set_arm(model, on, base)
+        set_arm(model, on, base, a.lever)
         _, served_c, _ = run()
         ref[key], served_w, bres_w = run()
         out[f"warm_{key}"] = dict(digest=digest(ref[key]), fidelity=served_w, cold_fidelity=served_c,
@@ -103,7 +104,7 @@ def main() -> int:
         order = [on for p in range(a.pairs) for on in ((False, True) if p % 2 == 0 else (True, False))]
         for on in order:
             key = "on" if on else "off"
-            set_arm(model, on, base)
+            set_arm(model, on, base, a.lever)
             la0 = os.getloadavg()[0]
             t0 = time.perf_counter()
             ts, served, bres = run()

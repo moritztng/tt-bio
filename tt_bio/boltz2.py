@@ -6581,6 +6581,8 @@ class Boltz2(nn.Module):
             for i in range(recycling_steps + 1):
                 if _pfn:
                     _pfn("trunk", step=i, total=recycling_steps + 1)
+                # Mirrors TrunkModule.forward: trimul_gin_hifi2_lx keeps the final cycle exact.
+                tenstorrent.TRUNK_FINAL_CYCLE = i == recycling_steps
                 # Apply recycling
                 s = s_init + self.s_recycle(self.s_norm(s))
                 z = z_init + self.z_recycle(self.z_norm(z))
@@ -6624,6 +6626,7 @@ class Boltz2(nn.Module):
                     pair_mask=pair_mask,
                     use_kernels=self.use_kernels,
                 )
+            tenstorrent.TRUNK_FINAL_CYCLE = False
 
         pdistogram = (
             None
