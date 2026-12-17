@@ -20,11 +20,14 @@ mkdir -p "$RUN/mcache"
 log() { echo "$(date -u +%FT%TZ) $*"; }
 bash "$GUARD" || { log "NOT LAUNCHING: guard failed"; echo "guard failed" > "$RUN/STOPPED"; exit 3; }
 
+# Chip assignment is swappable: the control run (SWAP=1) puts each tree on the other arm's chips,
+# so a per-chip host effect separates from a real code effect.
+A1=${A1:-26}; A2=${A2:-1}; B1=${B1:-27}; B2=${B2:-30}
 # name chip tree inputs seed-cache
-JOBS=("main 26 $TREE_A $H1 $ROOT/out/metal-cache-ab-a-c26"
-      "main 1 $TREE_A $H2 $ROOT/out/metal-cache-ab-a-c26"
-      "tail 27 $TREE_B $H1 $ROOT/out/metal-cache-ab-b-c26"
-      "tail 30 $TREE_B $H2 $ROOT/out/metal-cache-ab-b-c26")
+JOBS=("main $A1 $TREE_A $H1 $ROOT/out/metal-cache-ab-a-c26"
+      "main $A2 $TREE_A $H2 $ROOT/out/metal-cache-ab-a-c26"
+      "tail $B1 $TREE_B $H1 $ROOT/out/metal-cache-ab-b-c26"
+      "tail $B2 $TREE_B $H2 $ROOT/out/metal-cache-ab-b-c26")
 PIDS=()
 for j in "${JOBS[@]}"; do
     read -r name chip tree inputs seed <<< "$j"
@@ -66,7 +69,9 @@ while :; do
     log "watch ok"
 done
 
-cd "$TREE_B" && "$PY" perf/spd/grade.py "$RUN/main" "$RUN/tail" --base main --test tail --mode normal \
+# The bzg env has no DockQ; the scorer imports it from the shared uv archive (DockQ 2.1.3 + parallelbar).
+U=/home/ttuser/bzg/uvcache/archive-v0
+cd "$TREE_B" && PYTHONPATH="$U/SuquCusBnwcYtY-6V_7b0:$U/FTQ3A76U6HeeNjWNX2fsy" "$PY" perf/spd/grade.py "$RUN/main" "$RUN/tail" --base main --test tail --mode normal \
     --data "$DATA" --out "$RUN/grade_tail_normal.md" > "$RUN/grade.log" 2>&1
 log "grade rc=$?"
 date -u +%FT%TZ > "$RUN/ALL_DONE"
