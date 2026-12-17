@@ -34,7 +34,7 @@ SITES = {
     "qkv": (768, 3072, True, 24, "grid_l1"),       # token qkv `__call__:15497`
     "trans": (768, 1536, False, 72, "grid_l1"),    # transition 18657/18664/18675 (dit_tl1)
     "cond": (768, 1536, True, 48, "cfg_l1"),       # bundle:19231 sc + get_so:19244 (dit_cond_l1, bw=2)
-    "cond_sh": (768, 1536, False, 24, "cfg_dram"),  # bundle:19238 sh
+    "cond_sh": (768, 1536, False, 24, "cfg_dram"),  # bundle:19238 sh; base is kb=2, served is kb=8 (dit_cond_sh8 = arm cfg12x10_bw8)
     "gate": (768, 1024, False, 24, "grid"),        # _gate_proj:15952
 }
 STEPS, FOLDS = 200, 8
