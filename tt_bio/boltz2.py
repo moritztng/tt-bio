@@ -300,6 +300,13 @@ BH_LEVERS_NORMAL = LEVERS_NORMAL | {"triatt_tail", "adaln_mod", "transition_ws",
 # grade PASS, DockQ -0.0022 [-0.0066, 0], same-seed pose median 0.000 A vs 1.686 A floor; 512-crop grade PASS, DockQ
 # -0.0038 [-0.0128, +0.0041], pose 2.437 A vs 7.297 A floor. B=8 cfcb_512 Galaxy chips 6, 7, 16 ABBA pairs at AICLK
 # 1206-1237 MHz: diffusion stage -0.024 s/fold, 13/16 pairs faster, one digest per arm on both chips (state/bzg/KLSDPADIFF.md).
+# pair_trans_pb_lofi (the three transition matmuls of the fused pair Transition at LoFi) stays OFF everywhere.
+# It is the only arm of 21 schedule knobs, 10 fidelity arms and 3 ablations that moves the op: -0.193 ms/call
+# (0.600 vs 0.793), 77.6 vs 113.9 mJ/call, and it holds 1175 MHz where the default sags to 1065. 18 locked B=8
+# cfcb_512 ABBA pairs on chips 4, 10, 11 give -0.0355 s/fold median (16/18 faster, CI of the mean
+# [-0.0484, -0.0045]). The 88-fold normal grade on the fixed kernel then FAILs: ipTM -0.0181 [-0.0390, -0.0038],
+# while DockQ +0.0073, TM +0.0032, pLDDT +0.0023 and docking 48/88 in both arms. Trunk ipTM is what rejects this
+# lever class -- kl-joules, kl-bres and KLT2 died on the same metric (state/bzg/CENSUSMAIN77.md).
 # dit_sparse_a2t is out of the Blackhole normal set: it collapses 3 of 11 cropped 512-token inputs (9LV4_512,
 # 9TY2_512, 9W3L_512 pLDDT 0.90 -> 0.41 on every seed and chip, state/bzg/MAINGRADE.md) and is a wrong transform.
 # atom_l1 + dit_chunk + dit_fc123g + dit_hifi2 + dit_mask8 + dit_shard + small_mm (f_h2 stack, with _dit_fc123g_kb
