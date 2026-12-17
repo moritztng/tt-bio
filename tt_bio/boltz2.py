@@ -271,7 +271,7 @@ BH_LEVERS_NORMAL = LEVERS_NORMAL | {"triatt_tail", "adaln_mod", "transition_ws",
 # dit_tl1, triatt_k1, triatt_sdpa_tail, triatt_tail_t_pipe, trimul_t1_psig, ws_l1dest, ws_psilu). acc_off stays in
 # fast: on the 44-fold BH fast grade (run4, 5 samples) dropping it passed accuracy (CA-lDDT +0.0016, pose 1.200 A vs
 # 1.854 A floor) but cost +0.84 s/fold median (0.970x).
-BH_LEVERS_FAST = BH_LEVERS_NORMAL | {"acc_off", "opm_b8", "trimul_gin", "ie_dev",
+BH_LEVERS_FAST = BH_LEVERS_NORMAL | {"acc_off", "trimul_bres_bh", "opm_b8", "trimul_gin", "ie_dev",
                                      "dit_chunk", "dit_hifi2", "dit_mask8", "small_mm"}
 
 
