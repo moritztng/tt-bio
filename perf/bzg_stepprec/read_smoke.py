@@ -19,6 +19,10 @@ def recs(d: Path):
         for line in f.read_text().splitlines():
             if line.strip():
                 r = json.loads(line)
+                # bench.py writes one record per rep plus harness lines (open, load, teardown) that
+                # carry no fold: a row without a digest is not a fold and has nothing to compare.
+                if r.get("digest") is None:
+                    continue
                 r["_arm"] = arm
                 yield r
 
@@ -35,7 +39,7 @@ def main(d="smoke"):
         clk = r.get("aiclk") or {}
         c = next(iter(clk.values()), {}) if isinstance(clk, dict) else {}
         med, mn = c.get("median"), c.get("min")
-        print(f"{r['_arm']:>6} {str(r.get('input')):>12} {str(r.get('kind')):>5} {str(r.get('chip')):>4} "
+        print(f"{r['_arm']:>6} {str(r.get('input')):>12} {str(r.get('kind')):>5} {str(r.get('chip', '-')):>4} "
               f"{r.get('fold_s', float('nan')):>8.3f} {str(med)+'/'+str(mn):>14} "
               f"{str(r.get('plddt'))[:7]:>7} {str(r.get('iptm'))[:7]:>7} {str(r.get('digest'))[:18]:>18} "
               f"{r.get('finite')}")
