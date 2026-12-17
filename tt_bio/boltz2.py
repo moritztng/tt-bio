@@ -487,6 +487,18 @@ def random_rotations(n: int, dtype=None, device=None, generator=None) -> torch.T
     return quaternion_to_matrix(quaternions)
 
 
+def rotate_points(x, R):
+    """`torch.bmm(x, R)` for [B, N, 3] points and [B, 3, 3] rotations, as `bmm(R^T, x^T)^T`: the same products summed
+    in the same order (bit-identical), but the [B, N, 3] form sends MKL a 3-wide output it handles ~3x slower.
+    Measured on .33 at B=8, N=4128, loadavg 33: 0.354 -> 0.167 ms on one thread, 0.180 -> 0.095 ms on two,
+    `.contiguous()` included so every later reduction sees the layout it always saw. Two of these run on the
+    critical path of every diffusion step; served B=8 cfcb_512, 4 in-process ABBA pairs a chip, AICLK median
+    1225-1243 MHz: -0.022 / -0.004 s a fold (chips 6 / 7), digest unchanged (bzg-kl-diff4, 2026-12-17)."""
+    if x.ndim != 3 or R.ndim != 3 or x.shape[-1] != 3 or x.is_cuda:
+        return torch.bmm(x, R)
+    return torch.bmm(R.transpose(1, 2), x.transpose(1, 2)).transpose(1, 2).contiguous()
+
+
 def compute_random_augmentation(multiplicity, s_trans=1.0, device=None, dtype=torch.float32):
     R = random_rotations(multiplicity, dtype=dtype, device=device)
     random_trans = torch.randn((multiplicity, 1, 3), dtype=dtype, device=device) * s_trans
@@ -578,7 +590,7 @@ def weighted_rigid_align(true_coords, pred_coords, weights, mask, precomputed_w=
         U_scaled = U.clone()
         U_scaled[:, :, -1] *= det.unsqueeze(-1)
         rot_matrix = torch.bmm(U_scaled, Vt).to(dtype=original_dtype)
-        return torch.bmm(true_coords_centered, rot_matrix.transpose(1, 2)) + pred_centroid
+        return rotate_points(true_coords_centered, rot_matrix.transpose(1, 2)) + pred_centroid
 
     cov_matrix = torch.einsum(
         "... n i, ... n j -> ... i j", weights * pred_coords_centered, true_coords_centered
@@ -4961,7 +4973,7 @@ class AtomDiffusion(Module):
                     )
                     eps = None
                 atom_coords = atom_coords - atom_coords.mean(dim=-2, keepdims=True)
-                atom_coords = torch.bmm(atom_coords, random_R) + random_tr
+                atom_coords = rotate_points(atom_coords, random_R) + random_tr
                 if (
                     steering_args["physical_guidance_update"]
                     or steering_args["contact_guidance_update"]
