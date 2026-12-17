@@ -21,6 +21,7 @@ from . import reblock_permute as _reblock
 from . import trimul_fused as _trimul_fused
 from . import triatt_qkv as _triatt_qkv
 from . import triatt_ln as _triatt_ln
+from . import pair_ln as _pair_ln
 from . import pwa_heads as _pwa_heads
 from . import pair_transpose as _pair_tr
 from . import triatt_sdpa as _triatt_sdpa
@@ -1146,7 +1147,8 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
            "triatt_head_groups", "triatt_tail_free", "small_mm",
            "apb_qkvg", "dit_q128", "pz_rows_dev", "trimul_t1_il4", "trimul_t1_il4g", "trimul_t2_wmc", "ws_hsplit_wmc", "ws_hsplit_seed", "ws_hsplit_mmred", "triatt_tail_wmc", "triatt_tail_zt",
            "dit_mmgate", "triatt_tail_t_pipe", "apb_sdpa", "apb_qkvf", "triatt_stream", "triatt_pack_grid", "triatt_tail_pg",
-           "pwa_heads", "pwa_mm_hifi3", "pair_recycle", "triatt_sdpa_tail")
+           "pwa_heads", "pwa_mm_hifi3", "pair_recycle", "triatt_sdpa_tail",
+           "pair_ln", "pair_ln_hm", "apb_qkvf_bf16")
 # Named but in no shared mode set until their fold grade puts them in one. ESMFold2's own --fast set
 # (esmfold2_runtime.LEVERS_FAST) names trimul_b8in and the ef2_* switches, graded on ESMFold2's fold. AF2 names
 # triatt_tail_bias and pair_mm in its own set: graded on AF2-IG only, and each would reach any other
@@ -1185,7 +1187,7 @@ UNGRADED_LEVERS = frozenset({"atom_mod", "triatt_tail_pg", "trimul_t1b8_near", "
                              "trimul_t1_stats", "trimul_t1_stats2", "pair_bias_fuse", "small_mm",
                              "pz_rows_dev", "trimul_t1_il4", "trimul_t1_il4g", "trimul_t2_wmc", "ws_hsplit_wmc", "ws_hsplit_seed", "ws_hsplit_mmred", "triatt_tail_wmc",
                              "dit_mmgate", "triatt_tail_t_pipe", "apb_sdpa", "apb_qkvf", "triatt_stream", "triatt_pack_grid", "pair_recycle",
-                             "dit_cond_l1", "dit_act_l1"})
+                             "dit_cond_l1", "dit_act_l1", "pair_ln", "pair_ln_hm", "apb_qkvf_bf16"})
 # trimul_gin is fast-only. Fast grade (fast vs fast+trimul_gin, Wormhole, 9DBP/9W89/9W8A, 21 paired folds)
 # PASS: docking 5/21 -> 9/21, every CI covers 0 or sits on the better side. Normal grade against stack6
 # (23 paired folds) FAIL on dockq, lddt_ca and irmsd. The loss is two 9W8A cold folds, where stack6 lands
@@ -15018,7 +15020,8 @@ class AttentionPairBias(Module):
         (it would upload)."""
         if "w" not in self._cat_w:
             g_w, o_w = (self._lp[1]["g_weight"], self._lp[1]["o_weight"]) if self._lp else (self.g_weight, self.o_weight)
-            if (self.atom_level or self._concat_heads or not (lever("apb_cat") or lever("dit_qkvf") or lever("apb_qkvf"))
+            if (self.atom_level or self._concat_heads
+                    or not (lever("apb_cat") or lever("dit_qkvf") or lever("apb_qkvf") or lever("apb_qkvf_bf16"))
                     or getattr(self, "padded_head_dim", self.head_dim) == self.head_dim
                     or {g_w.dtype, o_w.dtype} not in ({ttnn.bfloat16}, {ttnn.float32}) or CAPTURING[0]):
                 return None
@@ -15026,7 +15029,8 @@ class AttentionPairBias(Module):
                 _pad_head_lanes(ttnn.to_torch(w), self.n_heads, self.head_dim, self.padded_head_dim, ax),
                 dtype=w.dtype, layout=ttnn.TILE_LAYOUT, device=self.device)
             self._cat_w["w"] = (wide(g_w, -1), wide(o_w, 0))
-        return self._cat_w["w"] if lever("apb_cat") or lever("dit_qkvf") or lever("apb_qkvf") else None
+        return (self._cat_w["w"] if (lever("apb_cat") or lever("dit_qkvf") or lever("apb_qkvf")
+                                     or lever("apb_qkvf_bf16")) else None)
 
     def _qkvg_weights(self):
         """apb_qkvg's `(weight [K, 4 H P], bias [4 H P])` under `enable_lowp`, None where it does not apply: the fused
@@ -15450,10 +15454,17 @@ class AttentionPairBias(Module):
                 return self._gate_out(s, o[0], cat_w, gres, gated=o[1])
             raise AssertionError("apb_qkvg: _qkvf declined a call _qkvg_weights accepted")
         if not self.atom_level:
-            tok_qkv_l1 = (lp is None and lever("dit_act_l1") and not self.kq_norm and self.token_dit
-                          and _B2_TOKEN_DIT_SDPA and bias_precomputed and z is not None and seq_mask is None
-                          and not self._raw_fp32() and not self.recentre and cat_w is not None
-                          and lever("dit_qkvf") and int(z.shape[-1]) == int(s.shape[-2])
+            apb_bf16 = (lever("apb_qkvf_bf16") and not is_wormhole() and lp is None
+                        and not self.token_dit and not self.sdpa32 and not self._raw_fp32()
+                        and not self.kq_norm and not self.recentre and cat_w is not None
+                        and z is not None and not ops.taping() and s.dtype == ttnn.bfloat16
+                        and len(s.shape) == 3 and sdpa32_chunk(int(s.shape[-2])) is not None)
+            tok_qkv_l1 = (lp is None and not self.kq_norm and not self._raw_fp32() and not self.recentre
+                          and cat_w is not None and z is not None
+                          and ((lever("dit_act_l1") and self.token_dit and _B2_TOKEN_DIT_SDPA
+                                and bias_precomputed and seq_mask is None and lever("dit_qkvf")
+                                and int(z.shape[-1]) == int(s.shape[-2]))
+                               or apb_bf16)
                           and _l1_fits(_padded_bytes(tuple(s.shape)[:-1] + (int(self.qkv_weight.shape[-1]),), 2),
                                        1.5, _DIT_L1_RESERVE))
             qkv = (lp.linear(s, lw["qkv_weight"], lw["qkv_bias"],
@@ -15480,15 +15491,29 @@ class AttentionPairBias(Module):
                 ttnn.deallocate(qkv)
                 qkv = padded
             apb_qkvf = self.accurate_softmax and lever("apb_qkvf") and not self._raw_fp32()
-            if cat_w is not None and (apb_qkvf or lever("dit_qkvf") and (self.token_dit or self.sdpa32)):
-                if apb_qkvf and self.compute_pair_bias and not bias_precomputed and z is not None:
+            owned_z = False
+            if cat_w is not None and (apb_qkvf or apb_bf16 or lever("dit_qkvf") and (self.token_dit or self.sdpa32)):
+                if (apb_qkvf or apb_bf16) and self.compute_pair_bias and not bias_precomputed and z is not None:
                     # the bias reads only z, so building it before the heads changes no arithmetic
-                    z, bias_precomputed = self._pair_bias(z), True
+                    z, bias_precomputed, owned_z = self._pair_bias(z, l1_out=apb_bf16), True, True
+                z_in, owned_zm, sm_in = z, False, seq_mask
+                if apb_bf16 and seq_mask is not None and bias_precomputed and z_in is not None:
+                    if owned_z:
+                        z = z_in = ttnn.add_(z_in, seq_mask)
+                        seq_mask = None
+                    else:
+                        z_in = ttnn.add(z_in, seq_mask, memory_config=z_in.memory_config())
+                        owned_zm = True
+                    sm_in = None
                 # dit_rec_g: the gate projection first, so the recentre program applies sigmoid(g) in its last pass.
                 g = (self._gate_proj(s, cat_w[0]) if lever("dit_rec_g") and lever("dit_rec_k") and self.recentre
                      and lp is None and not _FAST_MODE and self.dtype == ttnn.float32 else None)
-                o = self._qkvf(qkv, z, seq, bias_precomputed, seq_mask, gate=g)
+                o = self._qkvf(qkv, z_in, seq, bias_precomputed, sm_in, gate=g, apb_bf16=apb_bf16)
+                if owned_zm:
+                    ttnn.deallocate(z_in)
                 if o is not None:
+                    if owned_z:
+                        ttnn.deallocate(z)
                     o, gated = o
                     return self._gate_out(s, o, cat_w, gres, g=g, gated=gated)
                 if g is not None:
@@ -15503,7 +15528,7 @@ class AttentionPairBias(Module):
             ttnn.deallocate(qkv)
             # bias_precomputed: z is ALREADY finish_bias(compute_bias(z)), (1,n_heads,S,S) -> skip recompute
             if self.compute_pair_bias and not bias_precomputed:
-                z = self._pair_bias(z)
+                z, owned_z = self._pair_bias(z, l1_out=lever("pair_ln_hm") and not is_wormhole()), True
             # Named once so the census counter below cannot drift from the branch it counts.
             token_dit_sdpa = (self.token_dit and _B2_TOKEN_DIT_SDPA and z is not None
                               and seq_mask is None
@@ -15595,6 +15620,8 @@ class AttentionPairBias(Module):
             ttnn.deallocate(q)
             ttnn.deallocate(k)
             ttnn.deallocate(v)
+            if owned_z:
+                ttnn.deallocate(z)
             if self._concat_heads or cat_w is not None:
                 APB_CONCAT_HEADS_STATS[0] += 1
                 b, seq = o.shape[0], o.shape[2]
@@ -15775,10 +15802,19 @@ class AttentionPairBias(Module):
             o = ttnn.typecast(o, s.dtype)
         return ttnn.reshape(o, (B, K, W, H * dh))
 
-    def _pair_bias(self, z):
+    def _pair_bias(self, z, l1_out: bool = False):
         """The per-head attention bias `[B, n_heads, S, S]` from the pair z: LayerNorm, projection to the heads,
         permute (whole, or by row blocks where the whole pair refuses)."""
         def whole(z=z):
+            if lever("pair_ln_hm") and not is_wormhole() and len(z.shape) == 4 and z.shape[0] == 1:
+                hm = _pair_ln.pair_ln_proj_hm(
+                    z, self.z_norm_weight, self.z_norm_bias, self.z_weight,
+                    _mm_generic.ckc_args(self.compute_kernel_config), tuple(COMPUTE_GRID_MAIN),
+                    memory_config=ttnn.L1_MEMORY_CONFIG if l1_out else ttnn.DRAM_MEMORY_CONFIG,
+                    rank4=True,
+                )
+                if hm is not None:
+                    return hm
             # apb_ln: norm and projection as one kernel (triatt_ln.ln_proj), the normed pair
             # never written anywhere. On a Wormhole chip it does not fit L1 at 512 tokens, so
             # the two-call path below writes it to DRAM and reads it back at 80 GB/s.
@@ -15836,7 +15872,7 @@ class AttentionPairBias(Module):
             _APB_BIAS_REFUSED, (tuple(z.padded_shape), str(z.dtype)), whole, rows,
             rows=PAIR_ROW_BLOCK, tag="pair bias"))
 
-    def _qkvf(self, qkv, z, seq, bias_precomputed, seq_mask, gate=None, qkvg=False):
+    def _qkvf(self, qkv, z, seq, bias_precomputed, seq_mask, gate=None, qkvg=False, apb_bf16=False):
         """dit_qkvf's attention, `([B, seq, n_heads * padded_head_dim], gated)` (bf16, fp32 under `_sdpa32`), or None
         where it does not apply. `gated`: the recentre program applied `* sigmoid(gate)` (dit_rec_g), or under `qkvg`
         (apb_qkvg) the gate columns of qkv, written lp.mid."""
@@ -15848,12 +15884,12 @@ class AttentionPairBias(Module):
         # with the head split and re-assembly folded in: operands upcast to fp32, the output in qkv's dtype.
         apb = self.accurate_softmax and lever("apb_qkvf") and not self._raw_fp32() and not self.token_dit
         ok = (bias_precomputed and z is not None and seq_mask is None
-              and (fp32 or apb or (self.token_dit and _B2_TOKEN_DIT_SDPA and not self._raw_fp32()))
+              and (fp32 or apb or apb_bf16 or (self.token_dit and _B2_TOKEN_DIT_SDPA and not self._raw_fp32()))
               and not self.kq_norm and len(qkv.shape) == 3 and sdpa32_chunk(n)
               and int(qkv.shape[-1]) == (4 if qkvg else 3) * hp and (not qkvg or (fp32 and self.recentre))
               and len(z.shape) == 4 and int(z.shape[-1]) == n and int(z.shape[1]) == self.n_heads
               and (fp32 or not self.recentre) and int(z.padded_shape[-1]) == n)
-        (APB_SDPA_STATS if apb else DIT_QKVF_STATS)[0 if ok else 1] += 1
+        (APB_SDPA_STATS if (apb or apb_bf16) else DIT_QKVF_STATS)[0 if ok else 1] += 1
         if not ok:
             return None
         if apb:
@@ -15864,11 +15900,12 @@ class AttentionPairBias(Module):
                     ttnn.deallocate(u)
         else:
             # The fp32 program stays at HiFi4 even recentred: HiFi2 here tilts the BH bond error radial again (diffcost.md s8).
-            o_mc = (ttnn.L1_MEMORY_CONFIG if not fp32 and lever("dit_act_l1") and not self.recentre
+            o_mc = (ttnn.L1_MEMORY_CONFIG if not fp32 and (lever("dit_act_l1") or apb_bf16) and not self.recentre
                     and n == seq and qkv.memory_config() == ttnn.L1_MEMORY_CONFIG else None)
             o = (_sdpa32_fused(ttnn.unsqueeze(qkv, 1), z, self.head_dim ** -0.5, self.n_heads, out_w=hp) if fp32 else
                  _sdpa32_fused(ttnn.unsqueeze(qkv, 1), z, self.head_dim ** -0.5, self.n_heads,
-                               out_dtype=ttnn.bfloat16, ckc=_SDPA32_CKC if lever("dit_qkvf_h4") else _DIT_QKVF_CKC,
+                               out_dtype=ttnn.bfloat16,
+                               ckc=_SDPA32_CKC if (apb_bf16 or lever("dit_qkvf_h4")) else _DIT_QKVF_CKC,
                                memory_config=o_mc))
         if self.recentre:
             # The output is the padded head lanes, so the ones lane `enable_recentre` put in V is there.
@@ -15923,7 +15960,7 @@ class AttentionPairBias(Module):
             ttnn.deallocate(o)
             return x
         g_weight, o_weight = cat_w or (self.g_weight, self.o_weight)
-        l1_o = (lever("dit_act_l1") and o.memory_config() == ttnn.L1_MEMORY_CONFIG
+        l1_o = ((lever("dit_act_l1") or lever("apb_qkvf_bf16")) and o.memory_config() == ttnn.L1_MEMORY_CONFIG
                 and not _FAST_MODE and o.dtype == self.dtype)
         if not gated:
             if g is None:
@@ -16474,8 +16511,11 @@ def ws_swiglu(x, norm_weight, norm_bias, ckc, parts, resid=None):
         share = _l1_bank_share(x.padded_shape, 2)
         if share <= 600_000 and _triatt_qkv._free_l1(x.device()) >= share + 600_000:
             ln_mc = ttnn.L1_MEMORY_CONFIG
-    x_norm = ttnn.layer_norm(x, weight=norm_weight, bias=norm_bias, epsilon=1e-5, compute_kernel_config=ckc,
-                             memory_config=ln_mc)
+    x_norm = (_pair_ln.pair_ln(x, norm_weight, norm_bias, tuple(COMPUTE_GRID_MAIN), memory_config=ln_mc)
+              if lever("pair_ln") and not is_wormhole() else None)
+    if x_norm is None:
+        x_norm = ttnn.layer_norm(x, weight=norm_weight, bias=norm_bias, epsilon=1e-5, compute_kernel_config=ckc,
+                                 memory_config=ln_mc)
     out = None
     if resid2:
         # x_norm stands in for the partial's layout, as under ws_chain below.
@@ -17453,14 +17493,23 @@ class PairformerLayer(Module):
         if self.transform_s:
             # An fp32 single track keeps its per-token part only through an fp32 norm: `ttnn.layer_norm` on
             # the bf16 copy loses it the same way the Transition's norm did (`fp32_layer_norm`).
-            s_norm = (fp32_layer_norm(s, self.pre_norm_s_weight, self.pre_norm_s_bias, 1e-5, ttnn.bfloat16)
-                      if self.s_fp32 and not ops.taping() else ttnn.layer_norm(
-                self._s_compute(s),
-                weight=self.pre_norm_s_weight,
-                bias=self.pre_norm_s_bias,
-                epsilon=1e-5,
-                compute_kernel_config=self.compute_kernel_config,
-            ))
+            if self.s_fp32 and not ops.taping():
+                s_norm = fp32_layer_norm(s, self.pre_norm_s_weight, self.pre_norm_s_bias, 1e-5, ttnn.bfloat16)
+            else:
+                s_in = self._s_compute(s)
+                s_norm_mc = (ttnn.L1_MEMORY_CONFIG
+                             if lever("apb_qkvf_bf16") and not is_wormhole() and not ops.taping()
+                             and s_in.dtype == ttnn.bfloat16
+                             and _l1_fits(_padded_bytes(s_in.shape, 2), 2.0, _PAIR_L1_CONSUMER_RESERVE)
+                             else ttnn.DRAM_MEMORY_CONFIG)
+                s_norm = ttnn.layer_norm(
+                    s_in,
+                    weight=self.pre_norm_s_weight,
+                    bias=self.pre_norm_s_bias,
+                    epsilon=1e-5,
+                    compute_kernel_config=self.compute_kernel_config,
+                    memory_config=s_norm_mc,
+                )
             s_update = self.attention_pair_bias(
                 s_norm,
                 _z_compute(z, wide),
@@ -19290,7 +19339,23 @@ class PairWeightedAveraging(Module):
             the identical per-column dot product. Permute and softmax are per row over the token
             axis and do not mix heads.
             """
-            b = _softmax_over_tokens(_proj_z(self.z_weight))
+            b = None
+            if lever("pair_ln_hm") and not is_wormhole() and len(z.shape) == 4 and z.shape[0] == 1:
+                b = _pair_ln.pair_ln_proj_hm(
+                    zr, self.z_norm_weight, self.z_norm_bias, self.z_weight,
+                    _mm_generic.ckc_args(self.compute_kernel_config), tuple(COMPUTE_GRID_MAIN),
+                    memory_config=ttnn.L1_MEMORY_CONFIG, rank4=False,
+                )
+            if b is not None:
+                if attn_mask is not None:
+                    b = ttnn.add_(b, ttnn.reshape(attn_mask, (1, 1, attn_mask.shape[-1])))
+                sm = ttnn.softmax(
+                    b, dim=-1, compute_kernel_config=self.compute_kernel_config, numeric_stable=True,
+                )
+                ttnn.deallocate(b)
+                b = sm
+            else:
+                b = _softmax_over_tokens(_proj_z(self.z_weight))
             out = [b[i:i + 1] for i in range(self.n_heads)]
             ttnn.deallocate(b)
             return out
