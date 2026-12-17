@@ -10,6 +10,8 @@
 // SFPMUL fills the mandatory SFPMAD->SFPSTORE delay slot at 0 extra cycle cost.
 #pragma once
 
+#include "sigmoid_poly.hpp"
+
 #if defined(TRISC_MATH) || (defined(TRISC_PACK) && (defined(T1_PSIG) || defined(T2_PSIG)))
 #include "llk_math_eltwise_unary_sfpu_params.h"
 #include "sfpi.h"
@@ -117,7 +119,7 @@ __attribute__((always_inline)) inline void _gate_lut2z_rows_() {
 template <uint32_t NTILES = 1>
 ALWI void _sig_lut2_tiles_pack_nostall_(uint32_t idst0) {
     math::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(idst0);
-    TTI_STALLWAIT(p_stall::STALL_SFPU, p_stall::CFGEXU);
+    TTI_STALLWAIT(p_stall::STALL_SFPU, SIG_PACK_STALL);
 #pragma GCC unroll 0
     for (uint32_t f = 0; f < 4 * NTILES; ++f) {
         _sig_lut2_rows_<8>();
@@ -131,7 +133,7 @@ ALWI void _sig_lut2_tiles_pack_nostall_(uint32_t idst0) {
 template <uint32_t GAP, uint32_t NTILES = 2>
 ALWI void _gate_lut2z_tiles_pack_nostall_(uint32_t ip0) {
     math::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(ip0);
-    TTI_STALLWAIT(p_stall::STALL_SFPU, p_stall::CFGEXU);
+    TTI_STALLWAIT(p_stall::STALL_SFPU, SIG_PACK_STALL);
 #pragma GCC unroll 0
     for (uint32_t f = 0; f < 4 * NTILES; ++f) {
         _gate_lut2z_rows_<GAP, 8>();
