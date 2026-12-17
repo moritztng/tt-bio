@@ -186,7 +186,7 @@ def run_driver(main_root: Path, branch_root: Path, pairs: int, batch: int, quiet
             "--max-load", str(max_load), "--out", str(leg_json),
         ]
         if arm == "on" and levers_on is not None:
-            cmd += ["--levers-on", levers_on]
+            cmd.append(f"--levers-on={levers_on}")  # "=" form: a value like "-atom_msilu" is not a flag
         env = dict(os.environ)
         env["PYTHONPATH"] = str(tree)
         r = subprocess.run(cmd, env=env, check=True)
