@@ -8,7 +8,7 @@ from __future__ import annotations
 import json, sys
 from pathlib import Path
 
-ARMS = ("n0", "sphi", "lo", "splo", "sizes", "sp750")
+ARMS = ("n0", "sphi", "lo", "splo", "sizesA", "sizesB", "sp")
 
 
 def recs(d: Path):
@@ -62,8 +62,8 @@ def main(d="smoke"):
         print(f"\nforced-lo vs the plain low-fidelity set (same chip 7): "
               f"{'identical' if lo == splo else 'differ, as expected: the arms share full-fidelity conditioning'}")
 
-    sizes = sorted({(r.get("input"), r.get("finite")) for r in rs if r["_arm"] == "sizes"})
-    print(f"\nmulti-size smoke under dit_sp750: {sizes or 'none finished'}")
+    sizes = sorted({(r.get("input"), r.get("finite")) for r in rs if r["_arm"].startswith("sizes")})
+    print(f"\nmulti-size smoke under the lever: {sizes or 'none finished'}")
     bad = [r for r in rs if r.get("finite") is False]
     print(f"non-finite folds: {len(bad)}")
     for arm in ARMS:
