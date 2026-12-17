@@ -116,6 +116,9 @@ def main() -> int:
         out["lock_released"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
     wa, wb = out["walls"]["a"], out["walls"]["b"]
+    if not wa or not wb:   # --pairs 0: a verify-only run, where the warm digests are the whole result
+        print(json.dumps(dict(event="done", pairs=0, warm_a=out["warm_a"], warm_b=out["warm_b"])), flush=True)
+        return 0
     ja = [l["J_fold"] for l in out["legs"] if l["arm"] == "a"]
     jb = [l["J_fold"] for l in out["legs"] if l["arm"] == "b"]
     out["delta_s_per_fold"] = [round(y - x, 4) for x, y in zip(wa, wb)]
