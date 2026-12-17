@@ -94,11 +94,13 @@ def _build_zgate(x, z, wp, wg, bp, bg, grid, eps, mb, sigpoly, fold, abl, define
     def cb(i, n, dt=bf16):
         return T._cb_fmt(i, core_grid, n, dt)
 
-    xc_bf16 = any(k == "T2Z_XC_BF16" and v == "1" for k, v in defines)
+    sep_p = not any(k == "T2Z_SEP_P" and v == "0" for k, v in defines)
+    rstd_bf16 = any(k == "T2Z_RSTD_BF16" and v == "1" for k, v in defines)
     cbs = [
         cb(0, 2 * mk, x.dtype),
         cb(1, 2 * kt * nt, bf16),
         cb(2, 2 * blk, bf16),
+        cb(3, mk, bf16),
         cb(4, 2 * nt, bf16),
         cb(5, blk, bf16),
         cb(7, 2 * blk, bf16),
@@ -106,13 +108,13 @@ def _build_zgate(x, z, wp, wg, bp, bg, grid, eps, mb, sigpoly, fold, abl, define
         cb(11, 1, f32),
         cb(12, mb, f32),
         cb(13, mb, f32),
-        cb(14, mb, f32),
-        cb(17, mk, f32),
+        cb(14, mb, bf16 if rstd_bf16 else f32),
+        cb(17, mb, f32),
     ]
+    if sep_p:
+        cbs.append(cb(6, blk, bf16))
     if not fold:
-        cbs.append(cb(3, mk, bf16))
-        if not xc_bf16:
-            cbs.append(cb(16, mk, f32))
+        cbs.append(cb(16, mk, bf16))
     return ttnn.ProgramDescriptor(kernels=[reader, writer, compute], cbs=cbs)
 
 
@@ -138,14 +140,11 @@ def main():
     S, C = 512, 128
     eps = 1e-5
     torch.manual_seed(42)
-
     with TT.lever_scope(set(boltz2.BH_LEVERS_NORMAL)):
         _run(dev, grid, S, C, eps)
 
 
 def _run(dev, grid, S, C, eps):
-
-    # Test with realistic non-zero mean + variance (Boltz-2 pair rep has mean ~0.3-1.5, std ~1-3)
     x_t = (torch.randn(1, S, S, C) * 1.4 + 0.5).to(torch.bfloat16)
     z_t = (torch.randn(1, S, S, C) * 1.8 - 0.7).to(torch.bfloat16)
     wp_t = (torch.randn(C, C) * 0.08).to(torch.bfloat16)
@@ -162,10 +161,6 @@ def _run(dev, grid, S, C, eps):
         return (u64 - m) * torch.rsqrt(v + eps) * g.double() + b.double()
 
     ref_g = ln64(z_t, ig_t, ib_t) @ wg_t.double()
-    ref_p = ln64(x_t, og_t, ob_t) @ wp_t.double()
-    ref_out = z_t.double() + ref_p * torch.sigmoid(ref_g)
-
-    # Put x in L1 bfp8 (exact Boltz-2 y_l1 layout)
     x_dev = ttnn.from_torch(x_t, dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, device=dev,
                             memory_config=ttnn.L1_MEMORY_CONFIG)
     x_q = ttnn.to_torch(x_dev)
@@ -179,9 +174,7 @@ def _run(dev, grid, S, C, eps):
     ob_dev = ttnn.from_torch(ob_t.reshape(1, C).contiguous(),
                              dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev)
 
-    # Folded weights: center=False (FOLD=0) and center=True (FOLD=1)
-    w_f0 = []
-    w_f1 = []
+    w_f0, w_f1 = [], []
     for center, dst in ((False, w_f0), (True, w_f1)):
         wp_f, bp_f = _fold_w(wp_t, og_t, ob_t, center)
         wg_f, bg_f = _fold_w(wg_t, ig_t, ib_t, center)
@@ -190,7 +183,6 @@ def _run(dev, grid, S, C, eps):
 
     ckc = (ttnn.MathFidelity.HiFi4, False, True, False)
 
-    # 1. Baseline shipping T2
     z_ship = ttnn.from_torch(z_t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev)
     assert T.fused_tail_ln(x_dev, og_dev, ob_dev, wp_dev, g_dev, z_ship, ckc, grid, eps=eps) is not None
     r64, m64 = _rel64(ttnn.to_torch(z_ship), ref_out_q)
@@ -198,22 +190,27 @@ def _run(dev, grid, S, C, eps):
     print(f"t2_ship             dt={dt_ship:.4f} ms  rel64={r64:.6f}  max={m64:.5f}  clk={c0}->{c1}", flush=True)
     ttnn.deallocate(z_ship)
 
+    h2 = [("T2Z_G_MM_FID", "2"), ("T2Z_P_MM_FID", "2")]
+    h2_all = h2 + [("T2Z_LN_QFID", "2"), ("T2Z_LN_VFID", "2")]
     configs = [
-        ("zgate_dram_only",    4, 2, True,  31, [("T2Z_ZPACE", "2"), ("T2Z_XPACE", "4")]),
-        ("zgate_f0_h4_mb4",    4, 2, False,  0, [("T2Z_ZPACE", "2"), ("T2Z_XPACE", "4")]),
-        ("zgate_f0_xc16_h4",   4, 2, False,  0, [("T2Z_ZPACE", "2"), ("T2Z_XPACE", "4"), ("T2Z_XC_BF16", "1")]),
-        ("zgate_f0_xc16_h2",   4, 2, False,  0, [("T2Z_ZPACE", "2"), ("T2Z_XPACE", "4"), ("T2Z_XC_BF16", "1"),
-                                                 ("T2Z_G_MM_FID", "2"), ("T2Z_P_MM_FID", "2"), ("T2Z_LN_QFID", "2"), ("T2Z_LN_CFID", "2")]),
-        ("zgate_f0_xc16_mb2",  2, 2, False,  0, [("T2Z_ZPACE", "2"), ("T2Z_XPACE", "4"), ("T2Z_XC_BF16", "1")]),
-        ("zgate_f1_h4_mb4",    4, 2, True,   0, [("T2Z_ZPACE", "2"), ("T2Z_XPACE", "4")]),
-        ("zgate_f1_h2_mb4",    4, 2, True,   0, [("T2Z_ZPACE", "2"), ("T2Z_XPACE", "4"),
-                                                 ("T2Z_G_MM_FID", "2"), ("T2Z_P_MM_FID", "2"), ("T2Z_LN_QFID", "2"), ("T2Z_LN_CFID", "2")]),
-        ("zgate_f1_mb2_h4",    2, 2, True,   0, [("T2Z_ZPACE", "2"), ("T2Z_XPACE", "4")]),
-        ("zgate_f1_mb2_h2",    2, 2, True,   0, [("T2Z_ZPACE", "2"), ("T2Z_XPACE", "4"),
-                                                 ("T2Z_G_MM_FID", "2"), ("T2Z_P_MM_FID", "2"), ("T2Z_LN_QFID", "2"), ("T2Z_LN_CFID", "2")]),
-        ("zgate_f0_xc16_comp", 4, 2, False, 96, [("T2Z_XC_BF16", "1")]),
-        ("zgate_f1_h4_comp",   4, 2, True,  96, []),
-        ("zgate_f1_h2_comp",   4, 2, True,  96, [("T2Z_G_MM_FID", "2"), ("T2Z_P_MM_FID", "2"), ("T2Z_LN_QFID", "2"), ("T2Z_LN_CFID", "2")]),
+        ("dram_nopace",        4, 2, True,  31, []),
+        ("f1_h4_sep_nopace",   4, 2, True,   0, []),
+        ("f1_h4_sep_z4x4",     4, 2, True,   0, [("T2Z_ZPACE", "4"), ("T2Z_XPACE", "4")]),
+        ("f1_h4_fus_nopace",   4, 2, True,   0, [("T2Z_SEP_P", "0")]),
+        ("f1_h2_sep_nopace",   4, 2, True,   0, h2),
+        ("f1_h2_fus_nopace",   4, 2, True,   0, h2 + [("T2Z_SEP_P", "0")]),
+        ("f1_h2all_fus",       4, 2, True,   0, h2_all + [("T2Z_SEP_P", "0")]),
+        ("f0_h4_sep_nopace",   4, 2, False,  0, []),
+        ("f0_h4_fus_nopace",   4, 2, False,  0, [("T2Z_SEP_P", "0")]),
+        ("f0_h2_fus_nopace",   4, 2, False,  0, h2 + [("T2Z_SEP_P", "0")]),
+        ("f1_h4_sep_comp",     4, 2, True,  96, []),
+        ("f1_h4_fus_comp",     4, 2, True,  96, [("T2Z_SEP_P", "0")]),
+        ("f1_h2_fus_comp",     4, 2, True,  96, h2 + [("T2Z_SEP_P", "0")]),
+        ("f0_h4_fus_comp",     4, 2, False, 96, [("T2Z_SEP_P", "0")]),
+        ("f1_only_LNz",        4, 2, True,  96|2|4|8|16, []),
+        ("f1_only_gMM_sig",    4, 2, True,  96|1|4|8, []),
+        ("f1_only_pMM_sep",    4, 2, True,  96|1|2|4|16, []),
+        ("f1_only_pMM_fus",    4, 2, True,  96|1|2|4|16, [("T2Z_SEP_P", "0")]),
     ]
 
     for name, mb, sig, fold, abl, defs in configs:
