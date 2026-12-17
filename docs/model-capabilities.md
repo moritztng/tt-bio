@@ -9,11 +9,14 @@ The one exception is `properties: affinity`, which only omits an extra output ra
 changing the structure. That prints a warning and the fold runs.
 
 <!-- BEGIN CAPABILITY TABLE (generated: python3 -m tt_bio.capabilities) -->
+
 | model | ligand | ligand file | RNA | DNA | no protein chain | cyclic | modifications | template npz | template cif | bond constraint | residue-residue bond | pocket/contact | affinity | guided constraint | site/contact/exclusion |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
 | `boltz2` | yes | refused | yes | yes | yes | yes | yes | refused | yes | yes | yes | yes | yes | refused | refused |
 | `esmfold2` | yes | refused | yes | yes | refused | yes | yes | refused | refused | yes | yes | refused | ignored, warns | refused | refused |
 | `esmfold2-fast` | yes | refused | yes | yes | refused | yes | yes | refused | refused | yes | yes | refused | ignored, warns | refused | refused |
+| `esmfold2.1` | yes | refused | yes | yes | refused | yes | yes | refused | refused | yes | yes | refused | ignored, warns | refused | refused |
+| `esmfold2.1-fast` | yes | refused | yes | yes | refused | yes | yes | refused | refused | yes | yes | refused | ignored, warns | refused | refused |
 | `protenix-v1` | yes | yes | yes | yes | yes | refused | yes | refused | refused | yes | yes | refused | ignored, warns | refused | refused |
 | `protenix-v2` | yes | yes | yes | yes | yes | yes | yes | yes | yes | yes | yes | refused | ignored, warns | refused | refused |
 | `mol1` | yes | yes | yes | yes | yes | yes | yes | yes | yes | yes | yes | refused | ignored, warns | refused | yes |
@@ -25,6 +28,7 @@ changing the structure. That prints a warning and the fold runs.
 | `rf3` | yes | refused | yes | yes | yes | refused | yes | yes | yes | yes | refused | refused | ignored, warns | refused | refused |
 | `af2ig` | refused | refused | refused | refused | refused | refused | refused | refused | refused | refused | refused | refused | ignored, warns | refused | refused |
 | `bioemu2` | yes | refused | yes | yes | yes | refused | refused | refused | refused | refused | refused | refused | ignored, warns | refused | refused |
+
 <!-- END CAPABILITY TABLE -->
 
 `boltz2` is the fallback for anything the others refuse: it takes the whole input language,
