@@ -6,6 +6,13 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
 ## [Unreleased]
 
 ### Changed
+- **Boltz-2 folds 16 or more structures at a time faster on Blackhole.** A batch of 16 or more now runs its
+  diffusion as two half-batches in lockstep, so one half computes on the chip while the other half's sampler
+  runs on the host: 0.064 s a fold, with bit-identical structures. Smaller batches are unchanged.
+- **Boltz-2 normal mode no longer runs triangle attention at LoFi on Blackhole.** An 88-fold grade of the
+  512-token set traced a TM drift of -0.0076 to that one lever; without it the set passes. `--fast` keeps it,
+  where it passed its own grade. Normal-mode folds of 512-token inputs are about 0.04 s a fold slower and
+  measurably closer to the reference.
 - **Blackhole chips clock-gate idle Tensix units** (`TT_BIO_BH_CLOCK_GATING`, on). An idle open p300c
   chip draws about 40 W instead of 58 W, and a power-limited fold turns the saving into clock:
   batched 512-token Boltz-2 on p300c is 2.4 % faster (3.70 s against 3.79 s per fold).

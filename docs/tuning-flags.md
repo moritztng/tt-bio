@@ -1071,11 +1071,12 @@ A second pass on the same program stages the transposed `z^T` in two paced buffe
 V on their own transaction id so a flush never waits on the output write (`KV_TRID`), and runs the multi-tile `sub_exp`
 as one continuous DST sequence without inter-tile reconfiguration (`EXP_CONT`), all Blackhole-only. Same bits
 (`torch.equal` on 12 op shapes from 256 to 1024 tokens, and identical structures on all 44 folds of the 512-token
-ground-truth grade, 0.000 A pose deviation). Triangle attention's SDPA also runs at `LoFi` fidelity on Blackhole
-(`triatt_lofi`), which does move bits: graded on the normal bar on the 11 complexes cropped to 512 tokens, 44 paired
-folds, DockQ -0.0024 [-0.0135, +0.0081], TM -0.0043, the same-seed top pose moves 1.83 A against 2.18 A between seeds,
-docking 24 of 44 both ways. Together they take 0.119 s off an 8-fold batch of 512-token folds (3.980 to 3.865 s a fold
-across 4 interleaved ABBA pairs, AICLK median 1262-1293 MHz sampled during the folds).
+ground-truth grade, 0.000 A pose deviation). They take 0.119 s off an 8-fold batch of 512-token folds together with `triatt_lofi`, triangle attention's
+SDPA at `LoFi` fidelity, which is a `--fast` lever (3.980 to 3.865 s a fold across 4 interleaved ABBA pairs, AICLK
+median 1262-1293 MHz sampled during the folds). `triatt_lofi` was in normal mode until a 88-fold grade of the
+512-token set found that it is the whole of a TM drift of -0.0076 [-0.0148, -0.0013] there; without it the same
+stack scores -0.0032 [-0.0080, +0.0015] and passes. Its earlier 44-fold normal grade (DockQ -0.0024
+[-0.0135, +0.0081], top pose 1.83 A against 2.18 A between seeds) was too small to see it.
 On Blackhole, pair transitions (`pair_swiglu_ws`) also replace the 19-op degree-6 polynomial SiLU with a 5-op
 `SFPLUTFP32` TABLE1 LUT2 approximation (`ws_lut2`, Blackhole-only), paired with bit-exact Blackhole I/O and scheduling
 defaults (`WS_OPT`: no extra packer stall, full core row stagger, merged 2-tile NOC-paced residual reads, skipping
@@ -1160,8 +1161,13 @@ The block-fp8 diffusion set was also measured on the stricter normal bar and lef
 passed (DockQ -0.0039 [-0.0150, +0.0044], top pose 1.276 A against a 1.564 A floor) and it is worth 0.246 s of the
 200-step diffusion replay, but on the current normal set it fails, both stacked on it (TM -0.0033, 95 % CI upper
 -0.0001) and swapped in for `triatt_lofi` (same-seed top pose 1.698 A against a 1.543 A seed floor), on 44 paired
-folds each. `triatt_lofi` is in normal mode on its own merit (DockQ -0.0024 [-0.0135, +0.0081], top pose 1.83 A
-against 2.18 A between seeds).
+folds each.
+
+On Blackhole, a Boltz-2 batch of 16 or more folds rolls its diffusion out as two half-batches in lockstep
+(`diff_lanes`, on by default): one half replays on the chip while the other half's sampler runs on the host, so
+each hides the other's host time. It is worth 0.064 s a fold on a 16-fold batch (18 ABBA pairs on three Galaxy
+chips, AICLK median 1256-1287 MHz), and every structure is bit-identical to the same folds run as one batch.
+Smaller batches are untouched: a half-batch below 8 folds replays too slowly for the trade to pay.
 
 **RFD4** runs its trunk's pair transition and triangle-multiplication input projection with block-fp8
 weights and a bf16 matmul kernel, and runs the pair transition (`pair_block`) and the triangle
