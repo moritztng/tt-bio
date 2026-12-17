@@ -5,8 +5,17 @@
 // trimul tail T2 z-gate reader (Blackhole, weights resident):
 // Fills c_10 (all 1024 bf16 entries = 1/K for matmul row-mean) and c_11 (eps), reads resident
 // Wp + Wg into c_1 and folded biases bp + bg into c_4, then per block of Mb row tiles reads
-// z (c_7, DRAM) first so compute starts LN_in(z) immediately, then x (c_0, L1/DRAM).
+// z (c_7, DRAM) first (plus optional T1 row-stats c_14/c_12 when T2Z_EXT_RSTD > 0), then x (c_0, L1/DRAM).
+//
+// T2Z_EXT_RSTD:
+//   0: self-contained (compute runs LN_in(z) itself)
+//   1: read ROW_MAJOR fp32 rstd_z (128 B / row-tile = 32 floats) -> column 0 of c_14 (Mb fp32 tiles)
+//   2: read ROW_MAJOR fp32 [mean_z | rstd_z] (256 B / row-tile = 64 floats) -> col 0 of c_12 and c_14
 #include "api/dataflow/dataflow_api.h"
+
+#ifndef T2Z_EXT_RSTD
+#define T2Z_EXT_RSTD 0
+#endif
 
 void kernel_main() {
     constexpr uint32_t Kt = get_compile_time_arg_val(0);
@@ -21,6 +30,10 @@ void kernel_main() {
     constexpr auto wg_args = TensorAccessorArgs<wp_args.next_compile_time_args_offset()>();
     constexpr auto bp_args = TensorAccessorArgs<wg_args.next_compile_time_args_offset()>();
     constexpr auto bg_args = TensorAccessorArgs<bp_args.next_compile_time_args_offset()>();
+#if T2Z_EXT_RSTD > 0
+    constexpr auto st_args = TensorAccessorArgs<bg_args.next_compile_time_args_offset()>();
+    const auto st = TensorAccessor(st_args, get_common_arg_val<uint32_t>(6));
+#endif
 
     const auto x = TensorAccessor(x_args, get_common_arg_val<uint32_t>(0));
     const auto z = TensorAccessor(z_args, get_common_arg_val<uint32_t>(1));
@@ -38,6 +51,13 @@ void kernel_main() {
     constexpr uint32_t cb_z = tt::CBIndex::c_7;
     constexpr uint32_t cb_scaler = tt::CBIndex::c_10;
     constexpr uint32_t cb_eps = tt::CBIndex::c_11;
+#if T2Z_EXT_RSTD > 0
+    constexpr uint32_t cb_rz = tt::CBIndex::c_18;
+    constexpr uint32_t cb_st_stg = tt::CBIndex::c_19;
+#endif
+#if T2Z_EXT_RSTD == 2
+    constexpr uint32_t cb_mz = tt::CBIndex::c_20;
+#endif
 
     const uint32_t tx = get_tile_size(cb_x);
     const uint32_t tz = get_tile_size(cb_z);
@@ -71,6 +91,10 @@ void kernel_main() {
 
     constexpr uint32_t MN = Mb * Nt;
     constexpr uint32_t MK = Mb * Kt;
+#if T2Z_EXT_RSTD > 0
+    constexpr uint32_t ST_PAGE = (T2Z_EXT_RSTD == 2) ? 256 : 128;
+    const uint32_t stg_base = get_write_ptr(cb_st_stg);
+#endif
     for (uint32_t b = 0; b < nblocks; ++b) {
         const uint32_t m = m0 + b * Mb;
 
@@ -82,8 +106,38 @@ void kernel_main() {
             if (((t + 1) % T2Z_ZPACE) == 0 && (t + 1) < MN) noc_async_read_barrier();
 #endif
         }
+#if T2Z_EXT_RSTD > 0
+        if constexpr (!NOREAD) {
+            for (uint32_t r = 0; r < Mb; ++r) noc_async_read_page(m + r, st, stg_base + r * ST_PAGE);
+        }
+#endif
         noc_async_read_barrier();
         cb_push_back(cb_z, MN);
+#if T2Z_EXT_RSTD > 0
+        cb_reserve_back(cb_rz, Mb);
+        volatile tt_l1_ptr uint32_t* src = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(stg_base);
+        volatile tt_l1_ptr uint32_t* rt = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_rz));
+#if T2Z_EXT_RSTD == 2
+        cb_reserve_back(cb_mz, Mb);
+        volatile tt_l1_ptr uint32_t* mt = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_mz));
+        for (uint32_t r = 0; r < Mb; ++r, src += 64, mt += 1024, rt += 1024) {
+            for (uint32_t i = 0; i < 32; ++i) {
+                const uint32_t o = i < 16 ? i * 16 : 512 + (i - 16) * 16;
+                mt[o] = src[i];
+                rt[o] = src[32 + i];
+            }
+        }
+        cb_push_back(cb_mz, Mb);
+#else
+        for (uint32_t r = 0; r < Mb; ++r, src += 32, rt += 1024) {
+            for (uint32_t i = 0; i < 32; ++i) {
+                const uint32_t o = i < 16 ? i * 16 : 512 + (i - 16) * 16;
+                rt[o] = src[i];
+            }
+        }
+#endif
+        cb_push_back(cb_rz, Mb);
+#endif
 
         cb_reserve_back(cb_x, MK);
         uint32_t wx = get_write_ptr(cb_x);

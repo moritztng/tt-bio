@@ -1,4 +1,4 @@
-"""Prototype correctness + roofline + ablation benchmark for trimul_t2_zgate v3 on Blackhole."""
+"""Prototype correctness + roofline + ablation benchmark for trimul_t2_zgate v4 (with T1 rstd_z) on Blackhole."""
 import os
 import struct
 import time
@@ -35,7 +35,7 @@ def _fold_w(w_t, g_t, b_t, center: bool):
     return wg.to(torch.bfloat16).contiguous(), bias
 
 
-def _build_zgate(x, z, wp, wg, bp, bg, grid, eps, mb, sigpoly, fold, abl, defines):
+def _build_zgate(x, z, wp, wg, bp, bg, grid, eps, mb, sigpoly, fold, abl, defines, stats=None):
     kt, nt = int(wp.shape[-2]) // TILE, int(wp.shape[-1]) // TILE
     rows = 1
     for d in list(x.padded_shape)[:-1]:
@@ -60,6 +60,11 @@ def _build_zgate(x, z, wp, wg, bp, bg, grid, eps, mb, sigpoly, fold, abl, define
     scaler = (scaler << 16) | scaler
     eps_bits = struct.unpack("<I", struct.pack("<f", float(eps)))[0]
 
+    ext = 0
+    for k, v in defines:
+        if k == "T2Z_EXT_RSTD":
+            ext = int(v)
+
     src = ttnn.KernelDescriptor.SourceType.FILE_PATH
     rd_cta = ([kt, nt, mb, scaler, eps_bits, abl]
               + list(ttnn.TensorAccessorArgs(x).get_compile_time_args())
@@ -67,12 +72,14 @@ def _build_zgate(x, z, wp, wg, bp, bg, grid, eps, mb, sigpoly, fold, abl, define
               + list(ttnn.TensorAccessorArgs(wp).get_compile_time_args())
               + list(ttnn.TensorAccessorArgs(wg).get_compile_time_args())
               + list(ttnn.TensorAccessorArgs(bp).get_compile_time_args())
-              + list(ttnn.TensorAccessorArgs(bg).get_compile_time_args()))
+              + list(ttnn.TensorAccessorArgs(bg).get_compile_time_args())
+              + (list(ttnn.TensorAccessorArgs(stats).get_compile_time_args()) if ext > 0 else []))
+    rd_common = ([x.buffer_address(), z.buffer_address(), wp.buffer_address(),
+                  wg.buffer_address(), bp.buffer_address(), bg.buffer_address()]
+                 + ([stats.buffer_address()] if ext > 0 else []))
     reader = ttnn.KernelDescriptor(
         kernel_source=str(KDIR / "reader.cpp"), source_type=src, core_ranges=core_grid,
-        compile_time_args=rd_cta,
-        common_runtime_args=[x.buffer_address(), z.buffer_address(), wp.buffer_address(),
-                             wg.buffer_address(), bp.buffer_address(), bg.buffer_address()],
+        compile_time_args=rd_cta, common_runtime_args=rd_common,
         runtime_args=rd_rt, defines=defines, config=ttnn.ReaderConfigDescriptor())
     wr_cta = [nt, mb, abl] + list(ttnn.TensorAccessorArgs(z).get_compile_time_args())
     writer = ttnn.KernelDescriptor(
@@ -94,7 +101,6 @@ def _build_zgate(x, z, wp, wg, bp, bg, grid, eps, mb, sigpoly, fold, abl, define
     def cb(i, n, dt=bf16):
         return T._cb_fmt(i, core_grid, n, dt)
 
-    rstd_bf16 = any(k == "T2Z_RSTD_BF16" and v == "1" for k, v in defines)
     cbs = [
         cb(0, 2 * mk, x.dtype),
         cb(1, 2 * kt * nt, bf16),
@@ -108,11 +114,18 @@ def _build_zgate(x, z, wp, wg, bp, bg, grid, eps, mb, sigpoly, fold, abl, define
         cb(11, 1, f32),
         cb(12, mb, f32),
         cb(13, mb, f32),
-        cb(14, mb, bf16 if rstd_bf16 else f32),
+        cb(14, mb, f32),
         cb(17, mb, f32),
     ]
-    if not fold:
+    if not fold or ext == 2:
         cbs.append(cb(16, mk, bf16))
+    if ext > 0:
+        cbs.append(cb(18, 2 * mb, f32))
+        st_page = 256 if ext == 2 else 128
+        fmt = ttnn.CBFormatDescriptor(buffer_index=19, data_format=f32, page_size=st_page)
+        cbs.append(ttnn.CBDescriptor(total_size=mb * st_page, core_ranges=core_grid, format_descriptors=[fmt]))
+    if ext == 2:
+        cbs.append(cb(20, 2 * mb, f32))
     return ttnn.ProgramDescriptor(kernels=[reader, writer, compute], cbs=cbs)
 
 
@@ -158,6 +171,15 @@ def _run(dev, grid, S, C, eps):
         v = (u64 - m).pow(2).mean(-1, keepdim=True)
         return (u64 - m) * torch.rsqrt(v + eps) * g.double() + b.double()
 
+    z64 = z_t.double()
+    mz64 = z64.mean(-1, keepdim=False)                           # [1, S, S]
+    rz64 = torch.rsqrt((z64 - mz64[..., None]).pow(2).mean(-1) + eps)
+    # ROW_MAJOR fp32 [1, S, S//32, 32] and [1, S, S//32, 64]
+    rz_rm = rz64.float().reshape(1, S, S // TILE, TILE).contiguous()
+    mzrz_rm = torch.cat([mz64.float().reshape(1, S, S // TILE, TILE), rz_rm], dim=-1).contiguous()
+    st1_dev = ttnn.from_torch(rz_rm, dtype=ttnn.float32, layout=ttnn.ROW_MAJOR_LAYOUT, device=dev)
+    st2_dev = ttnn.from_torch(mzrz_rm, dtype=ttnn.float32, layout=ttnn.ROW_MAJOR_LAYOUT, device=dev)
+
     ref_g = ln64(z_t, ig_t, ib_t) @ wg_t.double()
     x_dev = ttnn.from_torch(x_t, dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, device=dev,
                             memory_config=ttnn.L1_MEMORY_CONFIG)
@@ -188,40 +210,37 @@ def _run(dev, grid, S, C, eps):
     print(f"t2_ship             dt={dt_ship:.4f} ms  rel64={r64:.6f}  max={m64:.5f}  clk={c0}->{c1}", flush=True)
     ttnn.deallocate(z_ship)
 
+    h4 = [("T2Z_G_MM_FID", "4"), ("T2Z_P_MM_FID", "4")]
     h2 = [("T2Z_G_MM_FID", "2"), ("T2Z_P_MM_FID", "2")]
-    h3 = [("T2Z_G_MM_FID", "3"), ("T2Z_P_MM_FID", "3")]
-    h2_epi = h2 + [("T2Z_EPI_FID", "2"), ("T2Z_LN_CFID", "2")]
+    e2 = [("T2Z_EPI_FID", "2"), ("T2Z_LN_CFID", "2")]
     configs = [
-        ("dram_nopace",        4, 2, True,  31, []),
-        ("f1_h4_nopace",       4, 2, True,   0, []),
-        ("f1_h4_z4x4",         4, 2, True,   0, [("T2Z_ZPACE", "4"), ("T2Z_XPACE", "4")]),
-        ("f1_h3_nopace",       4, 2, True,   0, h3),
-        ("f1_h2_nopace",       4, 2, True,   0, h2),
-        ("f1_h2_epi2",         4, 2, True,   0, h2_epi),
-        ("f1_h4_rstd16",       4, 2, True,   0, [("T2Z_RSTD_BF16", "1")]),
-        ("f0_h4_nopace",       4, 2, False,  0, []),
-        ("f0_h3_nopace",       4, 2, False,  0, h3),
-        ("f0_h2_nopace",       4, 2, False,  0, h2),
-        ("f1_h4_comp",         4, 2, True,  96, []),
-        ("f1_h2_comp",         4, 2, True,  96, h2),
-        ("f1_h2_epi2_comp",    4, 2, True,  96, h2_epi),
-        ("f1_no_LNz_comp",     4, 2, True,  96|1, []),
-        ("f1_no_LNz_h2_comp",  4, 2, True,  96|1, h2_epi),
-        ("f1_no_sig_comp",     4, 2, True,  96|16, []),
+        ("ext1_dram_only",     4, 2, True,  31, [("T2Z_EXT_RSTD", "1")], st1_dev),
+        ("ext1_f1_h3",         4, 2, True,   0, [("T2Z_EXT_RSTD", "1")], st1_dev),
+        ("ext1_f1_h4",         4, 2, True,   0, [("T2Z_EXT_RSTD", "1")] + h4, st1_dev),
+        ("ext1_f1_h2",         4, 2, True,   0, [("T2Z_EXT_RSTD", "1")] + h2, st1_dev),
+        ("ext1_f1_h2_e2",      4, 2, True,   0, [("T2Z_EXT_RSTD", "1")] + h2 + e2, st1_dev),
+        ("ext1_f1_h3_z4x4",    4, 2, True,   0, [("T2Z_EXT_RSTD", "1"), ("T2Z_ZPACE", "4"), ("T2Z_XPACE", "4")], st1_dev),
+        ("ext2_f0_h3",         4, 2, False,  0, [("T2Z_EXT_RSTD", "2")], st2_dev),
+        ("ext2_f0_h4",         4, 2, False,  0, [("T2Z_EXT_RSTD", "2")] + h4, st2_dev),
+        ("ext2_f0_h2",         4, 2, False,  0, [("T2Z_EXT_RSTD", "2")] + h2, st2_dev),
+        ("ext1_f1_h3_comp",    4, 2, True,  96, [("T2Z_EXT_RSTD", "1")], st1_dev),
+        ("ext1_f1_h2_comp",    4, 2, True,  96, [("T2Z_EXT_RSTD", "1")] + h2, st1_dev),
+        ("ext2_f0_h3_comp",    4, 2, False, 96, [("T2Z_EXT_RSTD", "2")], st2_dev),
     ]
 
-    for name, mb, sig, fold, abl, defs in configs:
+    for name, mb, sig, fold, abl, defs, st in configs:
         wp_f, wg_f, bp_f, bg_f = w_f1 if fold else w_f0
         z_dev = ttnn.from_torch(z_t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev)
-        pd = _build_zgate(x_dev, z_dev, wp_f, wg_f, bp_f, bg_f, grid, eps, mb, sig, fold, abl, defs)
-        ttnn.generic_op([x_dev, z_dev, wp_f, wg_f, bp_f, bg_f], pd)
+        pd = _build_zgate(x_dev, z_dev, wp_f, wg_f, bp_f, bg_f, grid, eps, mb, sig, fold, abl, defs, stats=st)
+        tensors = [x_dev, z_dev, wp_f, wg_f, bp_f, bg_f] + ([st] if st is not None else [])
+        ttnn.generic_op(tensors, pd)
         if abl == 0:
             got = ttnn.to_torch(z_dev)
             r64, m64 = _rel64(got, ref_out_q)
             r_str = f"rel64={r64:.6f}  max={m64:.5f}"
         else:
             r_str = "rel64=---       max=---    "
-        dt, c0, c1 = _time_fn(dev, lambda: ttnn.generic_op([x_dev, z_dev, wp_f, wg_f, bp_f, bg_f], pd))
+        dt, c0, c1 = _time_fn(dev, lambda: ttnn.generic_op(tensors, pd))
         print(f"{name:19s} dt={dt:.4f} ms  d={dt - dt_ship:+.4f} ms  {r_str}  clk={c0}->{c1}", flush=True)
         ttnn.deallocate(z_dev)
 
