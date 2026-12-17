@@ -36,6 +36,9 @@
 #ifndef T1GMASK
 #define T1GMASK 0
 #endif
+#ifndef T1_RSTD_OUT
+#define T1_RSTD_OUT 0
+#endif
 #include "api/dataflow/dataflow_api.h"
 #include "gather.hpp"
 #include "unit.hpp"
@@ -101,6 +104,13 @@ void kernel_main() {
     constexpr uint32_t TB = t1_gather::TB;
     t1_gather::Gather<NB, IL, ABL, T1B8, T1GMASK> gather;
     gather.init(stage_cb, tt::CBIndex::c_26);
+#if T1_RSTD_OUT > 0
+    static_assert(NG == 0, "T1_RSTD_OUT skips g_out (NG must be 0)");
+    constexpr uint32_t stg_cb = tt::CBIndex::c_18;
+    cb_reserve_back(stg_cb, 1);  // writer's private staging page (<= 1024 B): never pushed
+    const uint32_t stg_addr = get_write_ptr(stg_cb);
+    volatile tt_l1_ptr uint32_t* stg = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(stg_addr);
+#endif
 
     for (uint32_t ui = 0; ui < nunits; ++ui) {
         const uint32_t u = u0 + ui * USTRIDE;
@@ -116,6 +126,71 @@ void kernel_main() {
                 noc_async_writes_flushed();
                 cb_pop_front(xo_cb, Kt);
             }
+        }
+#endif
+#if T1_RSTD_OUT > 0
+        {
+            uint32_t m_base = (b * S + xt * 32 + h * IL) * St + yt;
+#ifdef T1_LN_BATCH
+            for (uint32_t b0 = 0; b0 < IL; b0 += 4) {
+#if T1_RSTD_OUT == 2
+                cb_wait_front(go_cb, 4);
+                volatile tt_l1_ptr uint32_t* mn = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(go_cb));
+                for (uint32_t r = 0; r < 4; ++r, mn += 1024) {
+                    volatile tt_l1_ptr uint32_t* dst = stg + r * 64;
+                    for (uint32_t row = 0; row < 32; ++row) {
+                        dst[row] = mn[(row >> 4) * 512 + (row & 15) * 16];
+                    }
+                }
+                cb_pop_front(go_cb, 4);
+                cb_wait_front(go_cb, 4);
+                volatile tt_l1_ptr uint32_t* rs = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(go_cb));
+                for (uint32_t r = 0; r < 4; ++r, rs += 1024) {
+                    volatile tt_l1_ptr uint32_t* dst = stg + r * 64 + 32;
+                    for (uint32_t row = 0; row < 32; ++row) {
+                        dst[row] = rs[(row >> 4) * 512 + (row & 15) * 16];
+                    }
+                    if constexpr (!(ABL & 64))
+                        noc_async_write_page(m_base + (b0 + r) * St, og, stg_addr + r * 256);
+                }
+                cb_pop_front(go_cb, 4);
+                noc_async_writes_flushed();
+#else
+                cb_wait_front(go_cb, 4);
+                volatile tt_l1_ptr uint32_t* rs = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(go_cb));
+                for (uint32_t r = 0; r < 4; ++r, rs += 1024) {
+                    volatile tt_l1_ptr uint32_t* dst = stg + r * 32;
+                    for (uint32_t row = 0; row < 32; ++row) {
+                        dst[row] = rs[(row >> 4) * 512 + (row & 15) * 16];
+                    }
+                    if constexpr (!(ABL & 64))
+                        noc_async_write_page(m_base + (b0 + r) * St, og, stg_addr + r * 128);
+                }
+                cb_pop_front(go_cb, 4);
+                noc_async_writes_flushed();
+#endif
+            }
+#else
+            for (uint32_t il = 0; il < IL; ++il) {
+                cb_wait_front(go_cb, T1_RSTD_OUT);
+                volatile tt_l1_ptr uint32_t* t0 = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(go_cb));
+#if T1_RSTD_OUT == 2
+                volatile tt_l1_ptr uint32_t* t1 = t0 + 1024;
+                for (uint32_t row = 0; row < 32; ++row) {
+                    const uint32_t at = (row >> 4) * 512 + (row & 15) * 16;
+                    stg[row] = t0[at];
+                    stg[32 + row] = t1[at];
+                }
+#else
+                for (uint32_t row = 0; row < 32; ++row) {
+                    stg[row] = t0[(row >> 4) * 512 + (row & 15) * 16];
+                }
+#endif
+                cb_pop_front(go_cb, T1_RSTD_OUT);
+                if constexpr (!(ABL & 64)) noc_async_write_page(m_base + il * St, og, stg_addr);
+                noc_async_writes_flushed();
+            }
+#endif
         }
 #endif
         if constexpr (NG) {

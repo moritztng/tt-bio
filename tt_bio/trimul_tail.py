@@ -1590,6 +1590,233 @@ def fused_tail_ln(x, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None, mov
     return resid
 
 
+# T2 z-gate (Blackhole, lever `trimul_t2_zgate`): eliminates the 67 MB g_out DRAM tensor between T1 and T2.
+# T1 skips g_out (NG = 0) and writes 1-2 MB ROW_MAJOR fp32 row-stats of z (`rstd_out` = 1 for rstd only, 2 for
+# mean + rstd). T2 reads z once, computes g = LN_in(z) @ Wg and p = LN_out(x) @ Wp with folded gamma/beta,
+# overlaps packer-thread sigmoid(g) with LN_out(x) and p rows, and writes z += p * sigmoid(g) in place.
+T2_ZGATE = env_flag("TT_BIO_T2_ZGATE", False)
+T2_ZGATE_EXT = int(os.environ.get("TT_BIO_T2_ZGATE_EXT", "2"))        # 1: rstd (FOLD_Z=1), 2: mean+rstd (exact DST FOLD_Z=0)
+T2_ZGATE_FOLD = int(os.environ.get("TT_BIO_T2_ZGATE_FOLD", "1"))      # 1: 1-pass LN_out(x) centered Wp, 0: 2-pass LN_out(x)
+T2_ZGATE_FID = int(os.environ.get("TT_BIO_T2_ZGATE_FID", "3"))        # 2/3/4: HiFi2/HiFi3/HiFi4 for g and p GEMMs
+T2_ZGATE_ZPACE = int(os.environ.get("TT_BIO_T2_ZGATE_ZPACE", "4"))
+T2_ZGATE_XPACE = int(os.environ.get("TT_BIO_T2_ZGATE_XPACE", "4"))
+T2_ZGATE_ROW_WRITE = int(os.environ.get("TT_BIO_T2_ZGATE_ROW_WRITE", "0"))
+T2_ZGATE_STATS = [0, 0]     # served, declined
+_FOLD_ZGATE_W: dict = {}
+
+
+def set_t2_zgate(on: bool) -> bool:
+    """A/B switch for the paired harness. Returns the previous state."""
+    global T2_ZGATE
+    prev, T2_ZGATE = T2_ZGATE, bool(on)
+    return prev
+
+
+def t2_zgate_ext() -> int:
+    """Row-stats width T1 should emit for trimul_t2_zgate: 1 (rstd, 128 B) or 2 (mean+rstd, 256 B)."""
+    return 2 if int(T2_ZGATE_EXT) == 2 else 1
+
+
+def _fold_weights_zgate(w, ln_w, ln_b, center: bool):
+    """(W_folded, bias tiles) for `w`, `ln_w`, `ln_b`, derived once per weight set and centering flag."""
+    key = (id(w), id(ln_w), id(ln_b), bool(center))
+    hit = _FOLD_ZGATE_W.get(key)
+    if hit is None:
+        import torch
+        K, N = int(w.shape[-2]), int(w.shape[-1])
+        wt = ttnn.to_torch(w).double().reshape(K, N)
+        g = ttnn.to_torch(ln_w).double().reshape(-1)[:K]
+        b = ttnn.to_torch(ln_b).double().reshape(-1)[:K]
+        wf = wt * g[:, None]
+        if center:
+            wf = wf - wf.sum(0, keepdim=True) / K
+        wf = wf.to(torch.bfloat16).reshape(tuple(w.shape)).contiguous()
+        bias = (b @ wt).to(torch.bfloat16).reshape(1, 1, 1, N).expand(1, 1, TILE, N).contiguous()
+        dev = w.device()
+        hit = _FOLD_ZGATE_W[key] = (
+            w, ln_w, ln_b,
+            ttnn.from_torch(wf, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev,
+                            memory_config=w.memory_config()),
+            ttnn.from_torch(bias, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev,
+                            memory_config=ln_b.memory_config()),
+        )
+    return hit[3], hit[4]
+
+
+def t2_zgate_eligible(x, out_w, out_b, wp, in_w, in_b, wg, resid, stats, ext_rstd):
+    """None when trimul_t2_zgate serves the call, else the reason it does not."""
+    from . import tenstorrent as TT
+    if TT.is_wormhole():
+        return "wormhole"
+    if not (T2_ZGATE or TT.lever("trimul_t2_zgate")):
+        return "off"
+    if ext_rstd not in (1, 2):
+        return "ext_rstd"
+    if (x.dtype not in (ttnn.bfloat16, ttnn.bfloat8_b) or x.layout != ttnn.TILE_LAYOUT
+            or resid.dtype != ttnn.bfloat16 or resid.layout != ttnn.TILE_LAYOUT
+            or resid.memory_config() != ttnn.DRAM_MEMORY_CONFIG):
+        return "tensor_fmt"
+    if (wp.dtype != ttnn.bfloat16 or wp.layout != ttnn.TILE_LAYOUT
+            or wg.dtype != ttnn.bfloat16 or wg.layout != ttnn.TILE_LAYOUT):
+        return "w_fmt"
+    xs = [int(d) for d in x.shape]
+    xps = [int(d) for d in x.padded_shape]
+    if xs != xps or [int(d) for d in resid.shape] != xs or [int(d) for d in resid.padded_shape] != xs:
+        return "shape"
+    if len(xs) not in (3, 4) or xs[-1] != 128 or xs[-2] < MIN_N or xs[-2] % TILE != 0:
+        return "size"
+    if (int(wp.shape[-2]), int(wp.shape[-1])) != (128, 128) or (int(wg.shape[-2]), int(wg.shape[-1])) != (128, 128):
+        return "w_shape"
+    if not (_vec_ok(out_w, 128) and _vec_ok(out_b, 128) and _vec_ok(in_w, 128) and _vec_ok(in_b, 128)):
+        return "ln_vec"
+    rows = _rows(x)
+    if rows % 4 != 0:
+        return "rows"
+    B = xs[0] if len(xs) == 4 else 1
+    st_cols = 64 if ext_rstd == 2 else 32
+    if (stats is None or stats.dtype != ttnn.float32 or stats.layout != ttnn.ROW_MAJOR_LAYOUT
+            or stats.memory_config() != ttnn.DRAM_MEMORY_CONFIG
+            or [int(d) for d in stats.shape] != [B, xs[-2], xs[-2] // TILE, st_cols]):
+        return "stats"
+    return None
+
+
+def _t2_zgate_cb_bytes(x_dt, fold_x: bool, ext_rstd: int, mb: int = 4, kt: int = 4, nt: int = 4) -> int:
+    mk, mn = mb * kt, mb * nt
+    bf_tiles = 2 * kt * nt + 2 * mn + mk + 2 * nt + 2 * nt + mk + 2 * mn + 1 + (mk if not fold_x else 0)
+    f32_tiles = 1 + 4 * mb + 2 * mb + (2 * mb if ext_rstd == 2 else 0)
+    st_bytes = mb * (256 if ext_rstd == 2 else 128)
+    return 2 * mk * MG.tile_bytes(x_dt) + bf_tiles * BF16_TILE + f32_tiles * FP32_TILE + st_bytes
+
+
+def _build_t2_zgate(x, resid, wp_f, wg_f, bp_f, bg_f, stats, grid, eps, ext_rstd, fold_x, fid, zpace, xpace,
+                    row_write):
+    import struct
+    kt, nt, mb = 4, 4, 4
+    nblocks = _rows(x) // mb
+    gx, gy = grid
+    ncores = gx * gy
+    core_grid = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(gx - 1, gy - 1))])
+    rd, wr, cp = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+    base = 0
+    for idx in range(ncores):
+        cx, cy = idx % gx, idx // gx
+        nb = nblocks // ncores + (1 if idx < nblocks % ncores else 0)
+        m0 = base * mb
+        base += nb
+        rd[cx][cy] = [m0, nb]
+        wr[cx][cy] = [m0, nb]
+        cp[cx][cy] = [nb]
+
+    scaler = struct.unpack("<I", struct.pack("<f", 1.0 / (kt * TILE)))[0] >> 16
+    scaler = (scaler << 16) | scaler
+    eps_bits = struct.unpack("<I", struct.pack("<f", float(eps)))[0]
+    acc = lambda t: list(ttnn.TensorAccessorArgs(t).get_compile_time_args())  # noqa: E731
+    src = ttnn.KernelDescriptor.SourceType.FILE_PATH
+    kdir = KERNEL_DIR.parent / "trimul_t2_zgate"
+    sigpoly = _sigpoly(True) or 1
+
+    defs = [("T2Z_EXT_RSTD", str(ext_rstd)), ("T2Z_G_MM_FID", str(fid)), ("T2Z_P_MM_FID", str(fid))]
+    if zpace > 0:
+        defs.append(("T2Z_ZPACE", str(zpace)))
+    if xpace > 0:
+        defs.append(("T2Z_XPACE", str(xpace)))
+    if row_write:
+        defs.append(("T2Z_ROW_WRITE", "1"))
+
+    reader = ttnn.KernelDescriptor(
+        kernel_source=str(kdir / "reader.cpp"), source_type=src, core_ranges=core_grid,
+        compile_time_args=[kt, nt, mb, scaler, eps_bits, 0]
+        + acc(x) + acc(resid) + acc(wp_f) + acc(wg_f) + acc(bp_f) + acc(bg_f) + acc(stats),
+        common_runtime_args=[0] * 7, runtime_args=rd, defines=defs,
+        config=ttnn.ReaderConfigDescriptor())
+    writer = ttnn.KernelDescriptor(
+        kernel_source=str(kdir / "writer.cpp"), source_type=src, core_ranges=core_grid,
+        compile_time_args=[nt, mb, 0] + acc(resid),
+        common_runtime_args=[0], runtime_args=wr, defines=defs,
+        config=ttnn.WriterConfigDescriptor())
+    compute = ttnn.KernelDescriptor(
+        kernel_source=str(kdir / "compute.cpp"), source_type=src, core_ranges=core_grid,
+        compile_time_args=[kt, nt, mb, sigpoly, int(fold_x), 0],
+        runtime_args=cp, defines=defs,
+        config=ttnn.ComputeConfigDescriptor(
+            math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True,
+            math_approx_mode=False, dst_full_sync_en=False))
+
+    f32, bf16 = ttnn.float32, ttnn.bfloat16
+    mk, mn = mb * kt, mb * nt
+    st_page = 256 if ext_rstd == 2 else 128
+    cbs = [
+        _cb_fmt(0, core_grid, 2 * mk, x.dtype),
+        _cb_fmt(1, core_grid, 2 * kt * nt, bf16),
+        _cb_fmt(2, core_grid, 2 * mn, bf16),
+        _cb_fmt(3, core_grid, mk, bf16),
+        _cb_fmt(4, core_grid, 2 * nt, bf16),
+        _cb_fmt(5, core_grid, 2 * nt, bf16),
+        _cb_fmt(6, core_grid, mk, bf16),
+        _cb_fmt(7, core_grid, 2 * mn, bf16),
+        _cb_fmt(10, core_grid, 1, bf16),
+        _cb_fmt(11, core_grid, 1, f32),
+        _cb_fmt(12, core_grid, mb, f32),
+        _cb_fmt(13, core_grid, mb, f32),
+        _cb_fmt(14, core_grid, mb, f32),
+        _cb_fmt(17, core_grid, mb, f32),
+        _cb_fmt(18, core_grid, 2 * mb, f32),
+        ttnn.CBDescriptor(
+            total_size=mb * st_page, core_ranges=core_grid,
+            format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=19, data_format=f32, page_size=st_page)]),
+    ]
+    if not fold_x:
+        cbs.append(_cb_fmt(16, core_grid, mk, bf16))
+    if ext_rstd == 2:
+        cbs.append(_cb_fmt(20, core_grid, 2 * mb, f32))
+    return {"kernels": [reader, writer, compute], "cbs": cbs}
+
+
+def fused_tail_zgate(x, out_w, out_b, wp, in_w, in_b, wg, resid, ckc, grid, stats, ext_rstd=2, eps=1e-5):
+    """`resid += (LN_out(x) @ wp) * sigmoid(LN_in(resid) @ wg)` in one Blackhole kernel using T1's
+    forwarded fp32 `z` row-stats (`ext_rstd` = 1: rstd, 2: mean+rstd). Writes `resid` in place and returns it,
+    or None when declined (nothing touched)."""
+    from . import ops, tenstorrent as TT
+    if ops.taping() or dest_guard.exposed_args(ckc):
+        T2_ZGATE_STATS[1] += 1
+        return None
+    why = t2_zgate_eligible(x, out_w, out_b, wp, in_w, in_b, wg, resid, stats, ext_rstd)
+    if why is not None:
+        T2_ZGATE_STATS[1] += 1
+        if why != "off":
+            REJECTS[("t2z:" + why, "x".join(str(int(d)) for d in x.padded_shape))] = \
+                REJECTS.get(("t2z:" + why, "x".join(str(int(d)) for d in x.padded_shape)), 0) + 1
+        return None
+    fold_x = bool(T2_ZGATE_FOLD)
+    if _t2_zgate_cb_bytes(x.dtype, fold_x, ext_rstd) > _cb_room(TT):
+        T2_ZGATE_STATS[1] += 1
+        REJECTS[("t2z:l1", "x".join(str(int(d)) for d in x.padded_shape))] = \
+            REJECTS.get(("t2z:l1", "x".join(str(int(d)) for d in x.padded_shape)), 0) + 1
+        return None
+    wp_f, bp_f = _fold_weights_zgate(wp, out_w, out_b, center=fold_x)
+    wg_f, bg_f = _fold_weights_zgate(wg, in_w, in_b, center=(ext_rstd == 1))
+    fid = int(T2_ZGATE_FID)
+    zpace, xpace, row_write = int(T2_ZGATE_ZPACE), int(T2_ZGATE_XPACE), int(T2_ZGATE_ROW_WRITE)
+    spec = lambda t: (str(t.padded_shape), str(t.dtype), str(t.memory_config()))
+    key = ("t2z", spec(x), spec(resid), spec(wp_f), spec(wg_f), spec(bp_f), spec(bg_f), spec(stats),
+           tuple(grid), float(eps), _sigpoly(True) or 1, int(ext_rstd), fold_x, fid, zpace, xpace, row_write)
+    entry = _CACHE.get(key)
+    if entry is None:
+        entry = _CACHE[key] = _build_t2_zgate(
+            x, resid, wp_f, wg_f, bp_f, bg_f, stats, grid, eps, ext_rstd, fold_x, fid, zpace, xpace, row_write)
+    reader, writer, _ = entry["kernels"]
+    reader.common_runtime_args = [
+        x.buffer_address(), resid.buffer_address(), wp_f.buffer_address(), wg_f.buffer_address(),
+        bp_f.buffer_address(), bg_f.buffer_address(), stats.buffer_address(),
+    ]
+    writer.common_runtime_args = [resid.buffer_address()]
+    pd = ttnn.ProgramDescriptor(kernels=entry["kernels"], cbs=entry["cbs"])
+    ttnn.generic_op([x, resid, wp_f, wg_f, bp_f, bg_f, stats], pd)
+    T2_ZGATE_STATS[0] += 1
+    return resid
+
+
 # T2CM (the `trimul_t2cm` lever): T2 reading the einsum's channel-major output [1, K, S, S] directly, so
 # the trimul's `reblock_permute_back` into [1, S, S, K] (0.58 ms a call on Blackhole p150a at 512, 384
 # calls a fold) never runs. It is T2m with the whole hidden in the one chunk (c_off 0): reader_moved.cpp
@@ -2071,7 +2298,8 @@ def set_t1(on: bool) -> bool:
 
 
 def t1_cb_plan(kt, ct2, ntg, mask, rb=None, nb=None, il=None, w8=False, split=False, b8=False, fg=False, plan=None,
-               ng=None, qn=None, pre=False, stats=False, skip_rd_stage=False, dbl_out=None, ln_batch=None):
+               ng=None, qn=None, pre=False, stats=False, skip_rd_stage=False, dbl_out=None, ln_batch=None,
+               rstd_out=0):
     """T1's circular buffers per core for one launch of the (kt, ct2, ntg) plan,
     ([(index, tiles)], [(index, fp32 tiles)]); tiles are bf16 but in T1_W_CBS under `w8` and T1_B8_CBS under `b8`.
     Independent of N: N only sets how many units each core runs. `split` (T1_SPLIT): c_2's two channel tiles become
@@ -2116,6 +2344,8 @@ def t1_cb_plan(kt, ct2, ntg, mask, rb=None, nb=None, il=None, w8=False, split=Fa
     if ng:
         bf += [(18, kt * ng),    # Wg_out [K, N] of the group, resident
                (19, 2 * ng)]     # g_out of one row tile, double buffered
+    elif rstd_out:
+        bf += [(18, 1)]          # writer's staging page (<= 1024 B) for ROW_MAJOR z row-stats
     if mask == "gather":         # t1_fgate with a mask: the mask tile of each gathering core, nothing in compute
         bf += [(28, 1)] + ([(3, 1)] if split else [])
     elif mask:
@@ -2125,6 +2355,8 @@ def t1_cb_plan(kt, ct2, ntg, mask, rb=None, nb=None, il=None, w8=False, split=Fa
         bf += [(20, 2 * kt)]     # xn of one row tile to the writer (T1_LN1), double buffered
     ln_s = 4 if ln_batch else 1
     f32 = [(11, 1), (12, ln_s), (13, ln_s), (14, ln_s), (16, ln_s * kt), (17, ln_s * kt)]   # eps, mean, var, rstd, xc, tmp
+    if rstd_out and not ng:
+        f32 += [(19, 8 if ln_batch else 4)]  # fp32 mean/rstd tiles forwarded to writer (T1_RSTD_OUT)
     if stats:
         assert rb * 256 <= 2048
         f32[1] = (12, max(2, T1_ZPRE) * rb)
@@ -2182,10 +2414,10 @@ def t1_cb_b8(i, w8, b8):
 
 
 def t1_cb_bytes(kt, ct2, ntg, mask, rb=None, nb=None, w8=False, split=False, b8=False, il=None, plan=None, ng=None,
-                qn=None, pre=False, fg=False, skip_rd_stage=False, dbl_out=None, ln_batch=None):
+                qn=None, pre=False, fg=False, skip_rd_stage=False, dbl_out=None, ln_batch=None, rstd_out=0):
     bf, f32 = t1_cb_plan(kt, ct2, ntg, mask, rb, nb, il=il, w8=w8, split=split, b8=b8, plan=plan, ng=ng, qn=qn, pre=pre, fg=fg,
-                         skip_rd_stage=skip_rd_stage, dbl_out=dbl_out, ln_batch=ln_batch)
-    return (sum(t * (MG.tile_bytes(ttnn.bfloat8_b) if t1_cb_b8(i, w8, b8) else BF16_TILE) for i, t in bf)
+                         skip_rd_stage=skip_rd_stage, dbl_out=dbl_out, ln_batch=ln_batch, rstd_out=rstd_out)
+    return (sum(t * (MG.tile_bytes(ttnn.bfloat8_b) if (t1_cb_b8(i, w8, b8) and not (rstd_out and i == 18)) else BF16_TILE) for i, t in bf)
             + sum(t for _, t in f32) * FP32_TILE)
 
 
@@ -2329,7 +2561,8 @@ def t1_w8(wpT, wgT, wgo):
 
 
 def _build_t1(x, ln_w, ln_b, wpT, wgT, wgo, outs, grid, ckc, mask, eps, il, nb, b8=False, group=0, ln1=0, xn=None,
-              split=False, mcast=False, fg=False, pair=False, launch=None, stats=None, gm=False, opts=None):
+              split=False, mcast=False, fg=False, pair=False, launch=None, stats=None, gm=False, opts=None,
+              rstd_out=0):
     """The program of channel group `group` of the T1_PLANS entry for this call, `il` row tiles per item.
     `ln1` (T1_LN1): 1 the launch also writes xn into `xn`, 2 it reads xn as `x` and runs no layer_norm.
     `launch`: this launch's (Q0, QN, N0, NG) from t1_layout, else t1_group's for `group`.
@@ -2404,6 +2637,7 @@ def _build_t1(x, ln_w, ln_b, wpT, wgT, wgo, outs, grid, ckc, mask, eps, il, nb, 
         abl.append(("T1PAIR", "1"))
     sp = [("T1SPLIT", "1"), ("T1ZPRE", str(T1_ZPRE)), ("T1ZIL", str(opt_zil))] if split else []
     st = [("T1STATS", "1"), ("T1STATS_RND", str(T1_STATS_RND))] if stats is not None else []
+    ro = [("T1_RSTD_OUT", str(int(rstd_out)))] if rstd_out else []
     reader = ttnn.KernelDescriptor(
         kernel_source=str(d / "reader.cpp"), source_type=src, core_ranges=core_grid,
         compile_time_args=[kt, qn, St, cmask, ng, rb, (inv << 16) | inv,
@@ -2417,12 +2651,12 @@ def _build_t1(x, ln_w, ln_b, wpT, wgT, wgo, outs, grid, ckc, mask, eps, il, nb, 
         kernel_source=str(d / "writer.cpp"), source_type=src, core_ranges=core_grid,
         compile_time_args=[ct2, St, nb, ng, q0, qn, n0, ntg, il] + acc(outs[0]) + acc(outs[1]) + acc(outs[2])
         + ([kt] + acc(xn) if ln1 == 1 else []) + (acc(mask) if gm else []),
-        defines=abl + xout + sp + gmd + ([("T1B8", "1")] if b8 else []), runtime_args=wr,
+        defines=abl + xout + sp + ro + gmd + ([("T1B8", "1")] if b8 else []), runtime_args=wr,
         common_runtime_args=[0] * (4 if ln1 == 1 or gm else 3), config=ttnn.WriterConfigDescriptor())
     compute = ttnn.KernelDescriptor(
         kernel_source=str(d / "compute.cpp"), source_type=src, core_ranges=core_grid,
         compile_time_args=[kt, qn, T1_SBW, cmask, _sigpoly(True), RNE, ng, q0, ct2, il],
-        defines=abl + xout + pre + sp + st + ([("T1FGATE", "1")] if fg else [])
+        defines=abl + xout + pre + sp + st + ro + ([("T1FGATE", "1")] if fg else [])
         + ([("LN_BLK", str(T1_LN_BLK))] if T1_LN_BLK != 1 else []), runtime_args=cp,
         # fp32 DEST always, as T2: the LayerNorm statistics live in fp32 CBs. The fidelity stays
         # the caller's, so the projections run as the incumbent in-projection runs them.
@@ -2430,17 +2664,18 @@ def _build_t1(x, ln_w, ln_b, wpT, wgT, wgo, outs, grid, ckc, mask, eps, il, nb, 
             math_fidelity=fid, math_approx_mode=approx, fp32_dest_acc_en=True,
             dst_full_sync_en=full))
     bf, f32 = t1_cb_plan(kt, ct2, ntg, "gather" if gm else mask is not None, nb=nb, il=il, w8=w8, split=split, b8=b8, fg=fg, ng=ng, qn=qn,
-                         pre=ln1 == 2, stats=bool(st), skip_rd_stage=skip_rd_stage, dbl_out=opt_dbl, ln_batch=ln_batch)
+                         pre=ln1 == 2, stats=bool(st), skip_rd_stage=skip_rd_stage, dbl_out=opt_dbl, ln_batch=ln_batch,
+                         rstd_out=rstd_out)
     g8 = outs[2].dtype == ttnn.bfloat8_b
     cbs = ([_cb_fmt(i, core_grid, t, ttnn.bfloat8_b)
-            if t1_cb_b8(i, w8, b8) or (g8 and i == 19) or (i == 7 and x.dtype == ttnn.bfloat8_b)
+            if (t1_cb_b8(i, w8, b8) and not (rstd_out and i == 18)) or (g8 and i == 19) or (i == 7 and x.dtype == ttnn.bfloat8_b)
             else _cb(i, core_grid, t) for i, t in bf]
            + [_cb_fmt(i, core_grid, t, ttnn.float32) for i, t in f32])
     return {"kernels": [reader, writer, compute], "cbs": cbs, "mc": mc, "sems": sems}
 
 
 def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg, sp, pair, stats=None, mask01=False,
-                 b8_near=False):
+                 b8_near=False, rstd_out=0):
     """fused_in_ln's launches as a generator: yields nothing and returns when T1 does not take the call; else
     yields `g_out` first (allocated, filled as the groups run), then after each channel-group launch that
     launch's (a, b): the whole hidden's two tensors once, after the last group, or with `pair` (T1PAIR) the
@@ -2496,7 +2731,8 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
             cand_opts = (True, cand_rr, True, 1, True, 1, True, cand_zil) if use_fast else t1_opts
             skip_rd = bool(cand_opts[2] and cand_sp and cand_opts[3] == 1)
             cb = t1_cb_bytes(*pkey, mask is not None, nb=cand_nb, split=cand_sp, il=cand_il, fg=False,
-                             skip_rd_stage=skip_rd, dbl_out=cand_opts[4], ln_batch=cand_opts[0])
+                             skip_rd_stage=skip_rd, dbl_out=cand_opts[4], ln_batch=cand_opts[0],
+                             ng=0 if rstd_out else None, rstd_out=rstd_out)
             share = -(-(C * S * S // 1024) // (cand_grid[0] * cand_grid[1])) * BF16_TILE
             if cand_sp and cb + share <= free:
                 l1_out, il, grid, nb, split = "a", cand_il, cand_grid, cand_nb, True
@@ -2545,7 +2781,13 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
     whole, gout = None, None
     try:
         whole = None if pair else a_b()   # the incumbent's allocation order: a, b, then g_out
-        gout = alloc(shp[:-1] + [int(wgo.shape[-1])], ttnn.bfloat8_b if g8 else ttnn.bfloat16, "g")
+        if rstd_out:
+            st_cols = 64 if rstd_out == 2 else 32
+            gout = ttnn.allocate_tensor_on_device(
+                ttnn.Shape([B, S, S // TILE, st_cols]), ttnn.float32, ttnn.ROW_MAJOR_LAYOUT,
+                device, ttnn.DRAM_MEMORY_CONFIG)
+        else:
+            gout = alloc(shp[:-1] + [int(wgo.shape[-1])], ttnn.bfloat8_b if g8 else ttnn.bfloat16, "g")
     except RuntimeError as exc:
         if not is_alloc_refusal(exc):
             raise
@@ -2561,10 +2803,10 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
            tuple(str(c) for c in ckc), mask is not None, float(eps), _sigpoly(True), RNE, nb,
            T1_RB, T1_SBW, T1_ABL, _t1_psig(), bool(T1_PSIG_FIRST), t1_opts,
            b8, il, w8, split, mcast, g8, gm, fg, T1_FGD if fg else 0, T1_ZPRE,
-           T1_LN_BLK, pair, stats is not None, T1_STATS_RND)
+           T1_LN_BLK, pair, stats is not None, T1_STATS_RND, int(rstd_out))
     lay = t1_layout(pkey, w8, not pair and (T1_LNPASS or _lever("trimul_t1_lnpass")), il, mask is not None, nb,
                     None if pair else t1_regroup(pkey, w8, il, mask is not None, nb))
-    if T1_NOG:
+    if T1_NOG or rstd_out:
         lay = [tuple(l[:3]) + (0,) for l in lay]
     groups = len(lay)
     xn = None
@@ -2577,7 +2819,7 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
             # DRAM fragmented: fall back to recomputing layer_norm per group (ln1=0) without lnpass widening.
             lay = t1_layout(pkey, w8, False, il, mask is not None, nb,
                             None if pair else t1_regroup(pkey, w8, il, mask is not None, nb))
-            if T1_NOG:
+            if T1_NOG or rstd_out:
                 lay = [tuple(l[:3]) + (0,) for l in lay]
             groups = len(lay)
     for g in range(groups):
@@ -2594,7 +2836,8 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
         if entry is None:
             entry = _CACHE[launch_key] = _build_t1(
                 x, ln_w, ln_b, wpT, wgT, wgo, outs, grid, ckc, mask, eps, il, nb, b8, g, ln1, xn,
-                split, mcast, fg, pair, lay[g], row_stats, gm, opts=t1_opts)
+                split, mcast, fg, pair, lay[g], row_stats, gm, opts=t1_opts,
+                rstd_out=rstd_out if g == 0 else 0)
         reader, writer, _ = entry["kernels"]
         src = xn if ln1 == 2 else x
         reader.common_runtime_args = [src.buffer_address(), wpT.buffer_address(), wgT.buffer_address(),
@@ -2622,11 +2865,12 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
 
 
 def fused_in_ln(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask=None, eps=1e-5, b8=False, g8=False, fg=False,
-                sp=False, stats=None, mask01=False, b8_near=False):
+                sp=False, stats=None, mask01=False, b8_near=False, rstd_out=0):
     """`[a, b, g_out]` of the trimul input side from the raw pair `x`, one kernel:
     xn = layer_norm(x; ln_w, ln_b, eps), [a | b] = (xn @ wpT^T) * sigmoid(xn @ wgT^T), `a` times
     the pair mask when `mask` is given, both [B, C, S, S] (gin_moved's layout), and
-    g_out = xn @ wgo as [*x.shape[:-1], N]. None when T1 is off or does not cover the call;
+    g_out = xn @ wgo as [*x.shape[:-1], N] (or with `rstd_out` in {1, 2}, ROW_MAJOR float32 z row-stats
+    [B, S, S/32, 32|64] for `fused_tail_zgate`, skipping g_out). None when T1 is off or does not cover the call;
     nothing is allocated then. `x` is not touched. `b8` (or T1_B8) writes a and b as bfp8 (8-row items only where
     `t1_pair_free` says so, `b8_near` its wider form), `g8` (or T1_G8) g_out
     at the T1_G8_KEYS (whole tiles: compute packs c_19 as bfp8, the writer moves 1088-byte pages), `fg` (or T1_FG)
@@ -2635,7 +2879,8 @@ def fused_in_ln(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask=None, eps=1e-5, b8
     `stats`: x's row statistics from the kernel that wrote it, ROW_MAJOR float32 [B, S, S/32, 64] (per 32-row tile of
     x the 32 row means, then the 32 rsqrt(var + eps), biased variance at this `eps`); the layer_norm then only centres
     and scales."""
-    run = _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg, sp, False, stats, mask01, b8_near)
+    run = _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg, sp, False, stats, mask01,
+                       b8_near, rstd_out=rstd_out)
     gout = next(run, None)
     if gout is None:
         return None

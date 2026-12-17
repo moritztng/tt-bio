@@ -69,6 +69,12 @@
 #ifndef T1FGATE
 #define T1FGATE 0
 #endif
+// T1_RSTD_OUT (trimul_tail.fused_in_ln `rstd_out`, paired with trimul_t2_zgate): skip g_out (NG == 0) and
+// pack each row tile's exact fp32 LayerNorm statistics into go_cb (c_19, fp32) for the writer:
+//   1: rstd only (128 B/row-tile);  2: mean then rstd (256 B/row-tile).
+#ifndef T1_RSTD_OUT
+#define T1_RSTD_OUT 0
+#endif
 
 constexpr uint32_t Kt = get_compile_time_arg_val(0);
 constexpr uint32_t QN = get_compile_time_arg_val(1);        // [a | b] channel tiles of this launch
@@ -123,12 +129,59 @@ ALWI void layer_norm_row(uint32_t il) {
     if constexpr (ABL & 1) {
         cb_wait_front(cb_x, Kt);
         cb_pop_front(cb_x, Kt);
+#if T1_RSTD_OUT > 0
+        cb_reserve_back(go_cb, T1_RSTD_OUT);
+        cb_push_back(go_cb, T1_RSTD_OUT);
+#endif
         if constexpr (T1XOUT) {
             cb_reserve_back(xo_cb, Kt);
             cb_push_back(xo_cb, Kt);
         }
         return;
     }
+#if T1_RSTD_OUT > 0
+    ln_prologue::row_stats<LnCbs, false>();
+    reconfig_data_format_srca(cb_rstd);
+    pack_reconfig_data_format(go_cb);
+    copy_tile_to_dst_init_short(cb_rstd);
+    cb_reserve_back(go_cb, T1_RSTD_OUT);
+    tile_regs_acquire();
+#if T1_RSTD_OUT == 2
+    copy_tile(cb_mean, 0, 0);
+    copy_tile(cb_rstd, 0, 1);
+#else
+    copy_tile(cb_rstd, 0, 0);
+#endif
+    tile_regs_commit();
+    tile_regs_wait();
+    for (uint32_t j = 0; j < T1_RSTD_OUT; ++j) pack_tile<true>(j, go_cb, j);
+    tile_regs_release();
+    cb_push_back(go_cb, T1_RSTD_OUT);
+    cb_pop_front(cb_x, Kt);
+    cb_pop_front(cb_mean, 1);
+    ln_prologue::stage<LnCbs, ln_prologue::MUL_COL, LN_BLK>(cb_xc, cb_rstd, cb_tmp);
+    cb_pop_front(cb_xc, Kt);
+    cb_pop_front(cb_rstd, 1);
+    cb_wait_front(cb_tmp, Kt);
+    ln_prologue::stage<LnCbs, ln_prologue::MUL_ROW, LN_BLK>(cb_tmp, cb_gamma, cb_xc);
+    cb_pop_front(cb_tmp, Kt);
+    cb_wait_front(cb_xc, Kt);
+    reconfig_data_format(cb_xc, cb_beta);
+    pack_reconfig_data_format(xn_cb);
+    add_bcast_rows_init_short(cb_xc, cb_beta);
+    if constexpr (T1XOUT) cb_reserve_back(xo_cb, Kt);
+    for (uint32_t i = 0; i < Kt; ++i) {
+        tile_regs_acquire();
+        add_tiles_bcast_rows(cb_xc, cb_beta, i, i, 0);
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_tile<true>(0, xn_cb, i * IL + il);
+        if constexpr (T1XOUT) pack_tile<true>(0, xo_cb, i);
+        tile_regs_release();
+    }
+    if constexpr (T1XOUT) cb_push_back(xo_cb, Kt);
+    cb_pop_front(cb_xc, Kt);
+#else
     if constexpr (T1XOUT) {
         cb_reserve_back(xo_cb, Kt);
         ln_prologue::layer_norm_row<LnCbs>(xn_cb, [il](uint32_t i) {
@@ -139,6 +192,7 @@ ALWI void layer_norm_row(uint32_t il) {
     } else {
         ln_prologue::layer_norm_row<LnCbs>(xn_cb, [il](uint32_t i) { pack_tile<true>(0, xn_cb, i * IL + il); });
     }
+#endif
 }
 
 #ifdef T1_LN_BATCH
@@ -150,12 +204,23 @@ ALWI void layer_norm_batch_4(uint32_t b0) {
     if constexpr (ABL & 1) {
         cb_wait_front(cb_x, MK);
         cb_pop_front(cb_x, MK);
+#if T1_RSTD_OUT == 2
+        cb_reserve_back(go_cb, Mb);
+        cb_push_back(go_cb, Mb);
+#endif
+#if T1_RSTD_OUT > 0
+        cb_reserve_back(go_cb, Mb);
+        cb_push_back(go_cb, Mb);
+#endif
         return;
     }
     cb_wait_front(cb_x, MK);
     // Phase 1: row means for all 4 rows in 1 DST acquire.
     reconfig_data_format(cb_x, cb_scaler);
     pack_reconfig_data_format(cb_mean);
+#if T1_RSTD_OUT == 2
+    cb_reserve_back(go_cb, Mb);
+#endif
     cb_reserve_back(cb_mean, Mb);
     reduce_init<REDUCE_OP, REDUCE_DIM, true>(cb_x, cb_scaler, cb_mean);
     MATH((llk_math_reduce_init<REDUCE_OP, REDUCE_DIM, DST_ACCUM_MODE, LN_RFID, true>()));
@@ -170,10 +235,18 @@ ALWI void layer_norm_batch_4(uint32_t b0) {
     }
     tile_regs_commit();
     tile_regs_wait();
-    for (uint32_t j = 0; j < Mb; ++j) pack_tile(j, cb_mean);
+    for (uint32_t j = 0; j < Mb; ++j) {
+        pack_tile<true>(j, cb_mean, j);
+#if T1_RSTD_OUT == 2
+        pack_tile<true>(j, go_cb, j);
+#endif
+    }
     tile_regs_release();
     reduce_uninit<true>();
     cb_push_back(cb_mean, Mb);
+#if T1_RSTD_OUT == 2
+    cb_push_back(go_cb, Mb);
+#endif
 
     // Phase 2: xc = x - mean across all 4 rows.
     cb_wait_front(cb_mean, Mb);
@@ -242,6 +315,9 @@ ALWI void layer_norm_batch_4(uint32_t b0) {
     reconfig_data_format(cb_var, cb_eps);
     pack_reconfig_data_format(cb_rstd);
     add_tiles_init(cb_var, cb_eps);
+#if T1_RSTD_OUT > 0
+    cb_reserve_back(go_cb, Mb);
+#endif
     cb_reserve_back(cb_rstd, Mb);
     tile_regs_acquire();
     for (uint32_t j = 0; j < Mb; ++j) add_tiles(cb_var, cb_eps, j, 0, j);
@@ -249,9 +325,17 @@ ALWI void layer_norm_batch_4(uint32_t b0) {
     for (uint32_t j = 0; j < Mb; ++j) rsqrt_tile(j);
     tile_regs_commit();
     tile_regs_wait();
-    for (uint32_t j = 0; j < Mb; ++j) pack_tile(j, cb_rstd);
+    for (uint32_t j = 0; j < Mb; ++j) {
+        pack_tile<true>(j, cb_rstd, j);
+#if T1_RSTD_OUT > 0
+        pack_tile<true>(j, go_cb, j);
+#endif
+    }
     tile_regs_release();
     cb_push_back(cb_rstd, Mb);
+#if T1_RSTD_OUT > 0
+    cb_push_back(go_cb, Mb);
+#endif
     cb_pop_front(cb_var, Mb);
     cb_wait_front(cb_rstd, Mb);
 
