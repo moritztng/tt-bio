@@ -28,7 +28,8 @@ HM_U_STRIDE = 17
 B_MODE = 0          # 0=interleaved 1x4, 1=in-DST gate (no cb_fc2), 2=interleaved 2x2
 FC3_SEP = 1         # 0=seed_res in DST (no cb_fc3), 1=batched fc3 + add_tiles
 MM2X2_FC3 = 0
-LN1P = 2            # 0=2-pass LN, 1=1-pass + in-DST affine, 2=1-pass + batched affine
+LN1P = 2            # 0=2-pass LN, 1=1-pass + in-DST affine, 2=1-pass + batched affine,
+                    # 3=2 with the variance taken from the centered values (no E[z^2]-E[z]^2)
 SQ_BF16 = 1         # 0=fp32 cb_tmp, 1=bf16 cb_tmp
 ALL_BF16 = 1        # 1=all intermediate CBs bf16 (zero reconfig_data_format when w12/w3 are bf16)
 W1_HALF = 1         # 1=w1 pre-scaled by 0.5 (4-instr/row pipelined SFPLUTFP32 SiLU)
