@@ -105,7 +105,7 @@ def _run_single(args) -> int:
 
     # Wait for quiet loadavg WITHOUT holding the lock, then acquire /tmp/bzg-timing.lock for 1 timed B=8 batch
     t_wait = time.time()
-    lock_fd = open(LOCK_PATH, "w")
+    lock_fd = open(LOCK_PATH, "a+")
     try:
         while True:
             if os.getloadavg()[0] < args.max_load:

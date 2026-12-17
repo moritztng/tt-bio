@@ -98,3 +98,15 @@ def test_atom_window_tokens_cached_matches_uncached():
     assert torch.equal(q0, q1) and torch.equal(k0, k1) and torch.equal(keep0, keep1)
     assert torch.equal(q0, q2) and torch.equal(k0, k2) and torch.equal(keep0, keep2)
     assert "atom_to_token_idx" in cache
+
+
+def test_confidence_heads_device_keeps_logits_and_probs_in_dram():
+    import inspect
+    from tt_bio import tenstorrent as T
+
+    for fn in (T.ConfidenceHeadsDevice._reduce, T.ConfidenceHeadsDevice.contact_from_z):
+        src = inspect.getsource(fn)
+        assert "L1_MEMORY_CONFIG" not in src, (
+            f"{fn.__qualname__} must keep [1,P,P,64] logits/probs in DRAM: stock ttnn.linear "
+            "allocates ~1.44 MB/core of static CBs at P=544..704 and clashes with L1 buffers"
+        )

@@ -22879,13 +22879,11 @@ class ConfidenceHeadsDevice:
 
     def _reduce(self, z, weight, contract):
         """``softmax(z @ weight) @ contract``: one head's bins, already contracted."""
-        padded = int(z.shape[1])
-        n_bins = int(weight.shape[-1])
-        mc = (ttnn.L1_MEMORY_CONFIG if _l1_fits(2 * padded * padded * n_bins, 2.5)
-              else ttnn.DRAM_MEMORY_CONFIG)
-        logits = ops.linear(z, weight, compute_kernel_config=self.compute_kernel_config,
-                            core_grid=CORE_GRID_MAIN, memory_config=mc)
-        probs = ttnn.softmax(logits, dim=-1, memory_config=mc)
+        # Keep logits and probs in DRAM: weight is [128, 64] (outside pair_mm._BLOCK), so
+        # ops.linear falls through to stock ttnn.linear whose static CBs reach ~1.44 MB/core at
+        # P=544..704 and clash with an L1 output buffer.
+        logits = self._linear(z, weight)
+        probs = ttnn.softmax(logits, dim=-1)
         ttnn.deallocate(logits)
         out = self._linear(probs, contract)
         ttnn.deallocate(probs)
@@ -22916,16 +22914,13 @@ class ConfidenceHeadsDevice:
             self._dist_cache = (cache_key, w, b, c_tt)
         _, w, b, c_tt = self._dist_cache
 
-        padded = int(z_tt.shape[1])
-        mc = (ttnn.L1_MEMORY_CONFIG if _l1_fits(2 * padded * padded * n_bins, 2.5)
-              else ttnn.DRAM_MEMORY_CONFIG)
         zt = ttnn.permute(z_tt, (0, 2, 1, 3))
         zsym = ttnn.add(z_tt, zt)
         ttnn.deallocate(zt)
         logits = ops.linear(zsym, w, bias=b, compute_kernel_config=self.compute_kernel_config,
-                            core_grid=CORE_GRID_MAIN, memory_config=mc)
+                            core_grid=CORE_GRID_MAIN)
         ttnn.deallocate(zsym)
-        probs = ttnn.softmax(logits, dim=-1, memory_config=mc)
+        probs = ttnn.softmax(logits, dim=-1)
         ttnn.deallocate(logits)
         out = self._linear(probs, c_tt)
         ttnn.deallocate(probs)
