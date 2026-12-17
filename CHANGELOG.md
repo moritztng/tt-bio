@@ -6,6 +6,10 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
 ## [Unreleased]
 
 ### Changed
+- **Blackhole chips clock-gate idle Tensix units** (`TT_BIO_BH_CLOCK_GATING`, on). An idle open p300c
+  chip draws about 40 W instead of 58 W, and a power-limited fold turns the saving into clock:
+  batched 512-token Boltz-2 on p300c is 2.4 % faster (3.70 s against 3.79 s per fold).
+  Results are bit-identical.
 - **Boltz-2 `--fast` is faster on Blackhole.** `--fast` now carries the diffusion transformer's token-block
   weights in block-fp8 and runs its linears, attention mask and fused qkv attention at lower precision, which is
   about 40 GB less weight traffic over the 200 diffusion steps of a 512-residue fold. Structures move well inside
@@ -14,7 +18,6 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
   ([grade](docs/tuning-flags.md#tt_bio_levers)). Normal mode is unchanged: the same block-fp8 set was measured on
   the stricter normal bar on 44 paired folds and costs more there than the bar allows. `TT_BIO_LEVERS` still
   switches the levers off by name.
-
 
 ## [0.59.0] - 2026-12-16
 

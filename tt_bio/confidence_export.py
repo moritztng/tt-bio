@@ -24,6 +24,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+from tt_bio import esmfold2_ids
+
 import numpy as np
 
 CONTACT_CUTOFF_A = 8.0
@@ -44,7 +46,8 @@ DISTOGRAM_GRID = {
 # opendde-v2 keeps OpenDDE's grid: its model_base.py confidence.distogram is the same 2.25/25.75/96.
 DISTOGRAM_GRID.update(openbind=DISTOGRAM_GRID["openfold3"],
                       **{m: DISTOGRAM_GRID["opendde"] for m in ("opendde-abag", "opendde-v2")},
-                      **{"esmfold2-fast": DISTOGRAM_GRID["esmfold2"]})
+                      **{m: DISTOGRAM_GRID["esmfold2"]
+                         for m in esmfold2_ids.FAMILY if m != "esmfold2"})
 
 UNITS = {"pae": "angstrom", "pde": "angstrom", "contact_probs": "probability",
          "contact_cutoff_A": "angstrom"}

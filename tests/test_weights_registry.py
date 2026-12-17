@@ -321,14 +321,20 @@ def test_no_row_names_a_bucket_we_no_longer_publish_to():
 
 def test_every_row_is_fetchable_by_the_one_path_that_exists():
     """One transport list per row, so `fetch` needs no per-row special case: a `file`
-    row has at least one source, and the other two kinds are the hub and by hand."""
+    row has at least one source, and the other three kinds are the hub, a tensor subset of a
+    hub repo, and by hand."""
     for art in weights._ROWS:
-        assert art.source in ("file", "hf-repo", "manual"), art.key
+        assert art.source in ("file", "hf-repo", "hf-tensors", "manual"), art.key
         if art.source == "file":
             assert art.sources, art.key
             assert all(weights.source_host(s) for s in art.sources), art.key
         else:
             assert not art.sources, art.key
+        if art.source == "hf-tensors":
+            # It is fetched by range request against one pinned shard, so it needs a repo, a
+            # pin and something to select; an unpinned one could read a shard that has moved.
+            assert art.repo and art.revision and art.tensors, art.key
+            assert art.filename, art.key
 
 
 def test_a_built_derived_output_is_not_re_downloaded(tmp_path, monkeypatch):
@@ -376,7 +382,7 @@ def _write_outputs(out: Path) -> None:
 
 def _stub_produce(monkeypatch, fn):
     monkeypatch.setattr(weights, "_produce",
-                        lambda producer, archive, staging, quiet=False: fn(staging))
+                        lambda producer, archive, staging, quiet=False, spec=None, root=None: fn(staging))
 
 
 def test_partial_extraction_is_rebuilt_not_adopted(tmp_path, monkeypatch):
