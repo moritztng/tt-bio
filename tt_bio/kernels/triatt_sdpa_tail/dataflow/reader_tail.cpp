@@ -25,6 +25,9 @@
 #ifndef ZT_SPLIT
 #define ZT_SPLIT 0
 #endif
+#ifndef ZT_PACK_DIRECT
+#define ZT_PACK_DIRECT 0
+#endif
 #ifndef READ_PACE
 #define READ_PACE 0
 #endif
@@ -269,6 +272,29 @@ void kernel_main() {
     };
 
     auto drain_zt_half = [&](uint32_t nb_out, uint32_t out_idx) {
+#if ZT_PACK_DIRECT
+        const uint32_t blk = out_idx / R;
+        if (blk == 0) {
+            return;
+        }
+        const uint32_t r = out_idx & (R - 1);
+        noc_semaphore_wait_min(zt_go_ptr, out_idx + 1);
+#if !(TAIL_ABL & 8)
+        send_zt(nb_out - r - R, t_base + ((blk - 1) & 1) * STAGE, q_base_n + r * per_row_n,
+                q_base_n + (r + 1) * per_row_n);
+        if (r == R - 1) {
+#ifdef ARCH_BLACKHOLE
+            noc_async_write_flushed_with_trid(TRID_ZOUT);
+#else
+            noc_async_writes_flushed();
+#endif
+        }
+#else
+        (void)nb_out;
+#endif
+        asm volatile("" ::: "memory");
+        *zt_done_ptr = out_idx + 1;
+#else
         noc_semaphore_wait_min(zt_go_ptr, out_idx + 1);
 #if !(TAIL_ABL & 8)
         const uint32_t r = out_idx & (R - 1);
@@ -311,6 +337,7 @@ void kernel_main() {
 #else
         (void)nb_out;
         *zt_done_ptr = out_idx + 1;
+#endif
 #endif
     };
 #else
@@ -465,6 +492,8 @@ void kernel_main() {
         drain_zt_half(local_batch_end - 2, num_rows - 2);
     }
     drain_zt_half(local_batch_end - 1, num_rows - 1);
+#if ZT_PACK_DIRECT
+    noc_semaphore_wait_min(zt_go_ptr, num_rows + 1);
 #if !(TAIL_ABL & 8)
     send_zt(local_batch_end - R, t_base + (((num_rows - 1) / R) & 1) * STAGE, q_base_n, q_base_n + q_cnt_n);
 #ifdef ARCH_BLACKHOLE
@@ -472,6 +501,18 @@ void kernel_main() {
     noc_async_write_set_trid(0);
 #endif
     noc_async_write_barrier();
+#endif
+    asm volatile("" ::: "memory");
+    *zt_done_ptr = num_rows + 1;
+#else
+#if !(TAIL_ABL & 8)
+    send_zt(local_batch_end - R, t_base + (((num_rows - 1) / R) & 1) * STAGE, q_base_n, q_base_n + q_cnt_n);
+#ifdef ARCH_BLACKHOLE
+    noc_async_write_barrier_with_trid(TRID_ZOUT);
+    noc_async_write_set_trid(0);
+#endif
+    noc_async_write_barrier();
+#endif
 #endif
 #endif
 }
