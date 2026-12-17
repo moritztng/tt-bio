@@ -59,10 +59,12 @@ def permute_back_pk(x, out, grid, c_off=0):
     assert ok(x, out, c_off)
     B, C, N, H = int(x.shape[0]), int(x.shape[1]), int(x.shape[2]), int(out.shape[3])
     St, CT, Ht = N // TILE, C // TILE, H // TILE
-    wg = WG if WG is not None else (1 if is_wormhole() else 4)
+    l1_out = out.memory_config().buffer_type == ttnn.BufferType.L1
+    wg = WG if WG is not None else (1 if is_wormhole() or l1_out else 4)
+    rr = 1 if (not RR and WG is None and not is_wormhole() and l1_out) else RR
     # The accessor args differ by buffer type (DRAM / L1) and bank layout, so the memory configs are part of the key.
     key = (B, C, N, H, c_off, tuple(grid), str(x.dtype), str(out.dtype), str(x.memory_config()), str(out.memory_config()), ABL, OUT_TILES,
-           WB, ORD, RR, wg)
+           WB, ORD, rr, wg)
     entry = _CACHE.get(key)
     if entry is None:
         gx, gy = grid
@@ -73,7 +75,7 @@ def permute_back_pk(x, out, grid, c_off=0):
         u0 = 0
         for c in range(ncores):
             n = nu // ncores + (c < nu % ncores)
-            rd[c % gx][c // gx] = wr[c % gx][c // gx] = [c, n, ncores] if RR else [u0, n, 1]
+            rd[c % gx][c // gx] = wr[c % gx][c // gx] = [c, n, ncores] if rr else [u0, n, 1]
             cp[c % gx][c // gx] = [n]
             u0 += n
         acc = lambda t: list(ttnn.TensorAccessorArgs(t).get_compile_time_args())
