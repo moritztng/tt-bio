@@ -15,7 +15,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
-for p in (ROOT, ROOT / "perf", ROOT / "scripts" / "gpu_vs_tt"):
+for p in (ROOT, ROOT / "perf", ROOT / "perf" / "other512", ROOT / "scripts" / "gpu_vs_tt"):
     sys.path.insert(0, str(p))
 
 
@@ -57,7 +57,6 @@ def run_abl(out_path: Path, S: int = 512, C: int = 128, H: int = 512, heads: int
     wpb = up(wpb_pt)
     w12_b8, w3_b8 = PWS.weights(w1_pt.float(), w2_pt.float(), w3_pt.float(), dev, dtype=ttnn.bfloat8_b)[0]
     w12_16, w3_16 = PWS.weights(w1_pt.float(), w2_pt.float(), w3_pt.float(), dev, dtype=ttnn.bfloat16)[0]
-    x_l1 = PLN.pair_ln(z, g, b, grid, memory_config=ttnn.L1_MEMORY_CONFIG)
     ckc_args = T._mm_generic.ckc_args(ckc_h3)
 
     def bench(name, fn):
@@ -108,6 +107,8 @@ def run_abl(out_path: Path, S: int = 512, C: int = 128, H: int = 512, heads: int
     PLN.ABL = 0
 
     # 4. pair_swiglu_ws ablations
+    x_l1 = PLN.pair_ln(z, g, b, grid, memory_config=ttnn.L1_MEMORY_CONFIG)
+    assert x_l1 is not None, "pair_ln declined for x_l1"
     def _ws_defs(extra=(), ln=None, x_in=x_l1, w12=w12_b8, w3=w3_b8, fid=ttnn.MathFidelity.HiFi2):
         defs = [("WS_PACK_SILU", "1"), ("WS_RESID", "1"), ("WS_SILU_LUT2", "1"),
                 ("WS_PSILU_NOSTALL", "1"), ("WS_STAGGER", "1"), ("WS_MERGE_RD", "1"), ("WS_RD_PACE", "2")]
