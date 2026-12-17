@@ -25,6 +25,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from tt_bio.esmfold2_ids import FAMILY as ESMFOLD2_FAMILY
+
 HONOURED = "honoured"
 REFUSED = "refused"
 NOTED = "noted"
@@ -97,10 +99,8 @@ CAPABILITY: dict[str, dict[str, str]] = {
     # through token_bonds; `cyclic: true` is the head-to-tail amide on the same route, as on
     # Protenix. It has no template, pocket or affinity path, and its trunk is conditioned on
     # the protein language model, so a complex needs at least one protein.
-    "esmfold2": _row(protein_free=REFUSED, templates=REFUSED, template_structure=REFUSED,
-                     pocket=REFUSED, affinity=NOTED),
-    "esmfold2-fast": _row(protein_free=REFUSED, templates=REFUSED, template_structure=REFUSED,
-                          pocket=REFUSED, affinity=NOTED),
+    **{m: _row(protein_free=REFUSED, templates=REFUSED, template_structure=REFUSED,
+               pocket=REFUSED, affinity=NOTED) for m in ESMFOLD2_FAMILY},
     # Protenix honours covalent bonds (token_bonds is the only constraint signal its trunk
     # reads); pocket/contact need a constraint embedder no Protenix checkpoint ships.
     # `cyclic: true` reaches it as the head-to-tail amide bond (main._read_bio_bonds), the
@@ -245,9 +245,9 @@ WHY: dict[tuple[str, str], str] = {
        "ignores a template too; protenix-v2 is the same model with one"
        for m in ("protenix-v1",) for f in ("templates", "template_structure")},
     **{(m, f): "ESMFold2 has no template input"
-       for m in ("esmfold2", "esmfold2-fast") for f in ("templates", "template_structure")},
+       for m in ESMFOLD2_FAMILY for f in ("templates", "template_structure")},
     **{(m, "protein_free"): "its trunk is conditioned on the ESM protein language model, so a "
-       "complex needs at least one protein chain" for m in ("esmfold2", "esmfold2-fast")},
+       "complex needs at least one protein chain" for m in ESMFOLD2_FAMILY},
 }
 
 #: A route the model offers outside the YAML front door, appended to its refusals.
@@ -279,20 +279,20 @@ FLAG_READERS: dict[str, tuple[str, ...]] = {
     # One npz for all of them (tt_bio.confidence_export): PAE everywhere, PDE and contact
     # probabilities where the model has the head.
     "--write_pae": ("boltz2", "protenix-v1", "protenix-v2", "mol1", "opendde", "opendde-abag", "opendde-v2",
-                    "esmfold2", "esmfold2-fast", "openfold3", "openbind", "rf3", "af2ig"),
+                    *ESMFOLD2_FAMILY, "openfold3", "openbind", "rf3", "af2ig"),
     # Contact probabilities are read from a distogram head; these are the models that run one.
-    "--contact_cutoff": ("boltz2", "opendde", "opendde-abag", "opendde-v2", "esmfold2", "esmfold2-fast",
+    "--contact_cutoff": ("boltz2", "opendde", "opendde-abag", "opendde-v2", *ESMFOLD2_FAMILY,
                          "openfold3", "openbind", "rf3", "af2ig"),
     "--write_pde": ("boltz2",),
     "--write_embeddings": ("boltz2",),
     # tt_bio.heads: a user's Python on the trunk outputs. main.predict refuses it elsewhere.
-    "--head": ("boltz2", "esmfold2", "esmfold2-fast"),
+    "--head": ("boltz2", *ESMFOLD2_FAMILY),
     # Everything that folds from an alignment. Left at its default the flag does nothing to
     # protenix/opendde/rf3/openfold3/openbind: they fold the resolved alignment whole, and
     # taking boltz2's 8192 default to them would change every fold they already produced. Set
     # explicitly, it caps them -- the a3m at `main.cap_a3m_text` for protenix/opendde/rf3,
     # `make_openfold3_msa_features(max_sequences=)` for the OF3 family.
-    "--max_msa_seqs": ("boltz2", "esmfold2", "esmfold2-fast", "openfold3", "openbind",
+    "--max_msa_seqs": ("boltz2", *ESMFOLD2_FAMILY, "openfold3", "openbind",
                        "protenix-v1", "protenix-v2", "mol1", "opendde", "opendde-abag", "opendde-v2", "rf3",
                        "bioemu2"),
     "--diffusion_precision": ("protenix-v1", "protenix-v2", "mol1"),
@@ -307,8 +307,8 @@ FLAG_WHY: dict[tuple[str, str], str] = {
                                 "_pae.npz has PAE and PDE but no contact_probs"
        for m in ("protenix-v1", "protenix-v2", "mol1")},
     **{("--write_pde", m): "--write_pae already writes PDE into the same npz as the PAE"
-       for m in ("protenix-v1", "protenix-v2", "mol1", "opendde", "opendde-abag", "opendde-v2", "esmfold2",
-                 "esmfold2-fast", "openfold3", "openbind", "rf3")},
+       for m in ("protenix-v1", "protenix-v2", "mol1", "opendde", "opendde-abag", "opendde-v2",
+                 *ESMFOLD2_FAMILY, "openfold3", "openbind", "rf3")},
     ("--write_pde", "af2ig"): "AF2 has no PDE head",
     ("--max_msa_seqs", "nesso1"): "it conditions on ESM-2 embeddings, not on an alignment, so "
                                   "there is no depth to cap",

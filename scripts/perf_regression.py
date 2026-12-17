@@ -196,6 +196,7 @@ import time
 from datetime import date
 from pathlib import Path
 
+from tt_bio import esmfold2_ids
 from tt_bio.runtime import P150_SUBSYSTEMS, P300_SUBSYSTEMS, WH_GALAXY_SUBSYSTEMS
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -430,6 +431,12 @@ DEFAULT_MODELS = list(SPECS)
 # Remove an entry the moment its baseline is seeded. See
 # _assert_full_model_coverage, which enforces that nothing falls through this
 # dict AND the SPECS dict silently.
+# The ESMFold2.1 checkpoints are MEASURED here like every other id rather than exempted: the
+# light protocol is one fold, and the opendde-abag incident is exactly what an exemption on a
+# shared class costs. What they do NOT get is a second hand-recorded baseline -- see
+# _with_derived_variants below for why the 2.0 reading is the right number to grade them against.
+SPECS = esmfold2_ids.with_variants(SPECS)
+
 SPECS_EXEMPT: dict[str, str] = {
     "saprot-35m": "not yet seeded -- TODO: measure and add a SPECS entry (own "
                   "checkpoint, embed shape identical to saprot-650m)",
@@ -530,10 +537,40 @@ DESIGN_TIMEOUT_S = int(os.environ.get("PERF_DESIGN_TIMEOUT", "1800"))       # tt
 
 # ── baseline file ──────────────────────────────────────────────────────────
 
+def _with_derived_variants(models: dict) -> dict:
+    """``models`` plus a baseline for each ESMFold2 variant, derived from the id it was built on.
+
+    ESMFold2.1 ships the same trunk and language-model weights as ESMFold2 -- byte-identical at
+    the pinned revisions outside ``confidence_head.*``, 29.7 MB of a 1.35 GB checkpoint, and the
+    confidence head runs once at the end rather than inside the timed trunk loop. So the recorded
+    2.0 throughput IS this id's expected throughput, and grading the 2.1 leg against it catches a
+    real regression on the first release that has one.
+
+    This is NOT the opendde-abag reasoning. That skipped the MEASUREMENT on a shared class; this
+    keeps the measurement and only reuses the number to compare it against. A cell recorded for a
+    variant by ``--record`` wins, so the first real 2.1 reading replaces the derived one.
+    """
+    derived = {}
+    for variant, base in esmfold2_ids.VARIANT_BASE.items():
+        if variant in models or base not in models:
+            continue
+        cell = dict(models[base])
+        cell["note"] = (f"derived from the {base} baseline: same trunk and LM weights, "
+                        f"byte-identical outside confidence_head.*, so {base}'s recorded "
+                        f"throughput is this id's baseline until one is recorded for it"
+                        + (f" [{cell['note']}]" if cell.get("note") else ""))
+        derived[variant] = cell
+    return {**models, **derived}
+
+
 def load_baselines() -> dict:
     if not BASELINE_FILE.exists():
         return {"cards": {}}
-    return json.loads(BASELINE_FILE.read_text())
+    data = json.loads(BASELINE_FILE.read_text())
+    for card in (data.get("cards") or {}).values():
+        if isinstance(card, dict) and isinstance(card.get("models"), dict):
+            card["models"] = _with_derived_variants(card["models"])
+    return data
 
 
 def save_baselines(data: dict) -> None:
