@@ -1,6 +1,16 @@
 run1/
 run2/
 run3/
+run4/
+run4.aborted/
+run5/
+s5_tree/
 screen/
-*.log
 screen2/
+screen4/
+screen5/
+screen_main/
+screen_clean/
+smoke_main_fast/
+grade2.done
+*.log
