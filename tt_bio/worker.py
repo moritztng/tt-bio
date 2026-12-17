@@ -235,7 +235,7 @@ def _ensure_local_artifacts(cfg: dict[str, Any]) -> None:
         return
     # ESMFold2 loads its weights from HF on the first fold and needs no Boltz-2
     # checkpoints / molecule library — only a writable MSA dir.
-    if cfg.get("model", "boltz2") in ("esmfold2", "esmfold2-fast"):
+    if cfg.get("model", "boltz2") in ESMFOLD2_MODELS:
         cfg["msa_dir"] = _resolve_msa_dir(cfg, cache)
         return
     # Embedding models (ESMC, SaProt): weights come straight from the HF cache,
@@ -430,6 +430,10 @@ def _err_text(exc: BaseException, limit: int = 2000) -> str:
 #: Exit code of a worker whose chip stopped answering. Any non-zero exit tells a supervisor the chip was not left
 #: clean (JapanFold's agent marks it dirty and resets it before it serves again); this one says why.
 HUNG_CHIP_EXIT_CODE = 76
+
+#: Every ESMFold2 model id. 2.1 is the same architecture with a retrained confidence head, so
+#: it belongs in every rule 2.0 is in; one tuple, rather than a 2.1 arm bolted onto each test.
+ESMFOLD2_MODELS = ("esmfold2", "esmfold2-fast", "esmfold2.1", "esmfold2.1-fast")
 
 
 def _chip_hung(exc: BaseException | None = None) -> bool:
@@ -739,7 +743,7 @@ def _msa_source(cfg) -> bool:
 
 
 #: Models that read no alignment at all, so there is nothing to search ahead of the lease.
-_NO_MSA = ("esmfold2-fast", "af2ig")
+_NO_MSA = ("esmfold2-fast", "esmfold2.1-fast", "af2ig")
 #: Models whose upstream pairs a heteromer's MSA (see _paired_msa).
 _PAIRS = ("esmfold2", "opendde", "opendde-abag", "opendde-v2", "openbind")
 
@@ -1387,11 +1391,16 @@ class _WorkerState:
                 f"{self.accelerator}. Start the worker with --accelerator tenstorrent; "
                 f"boltz2 is the one model a CPU/GPU worker can serve."
             )
-        if model_id in ("esmfold2", "esmfold2-fast"):
+        if model_id in ESMFOLD2_MODELS:
             from tt_bio.esmfold2_runtime import load_ttnn_esmfold2
+            from tt_bio.weights import checkpoint_source
 
-            repo = "biohub/ESMFold2-Fast" if model_id == "esmfold2-fast" else "biohub/ESMFold2"
-            self.model = load_ttnn_esmfold2(esmfold2_repo=repo, fast=cfg.get("fast", False))
+            # Where the checkpoint comes from is the registry's business: a hub repo for the
+            # released pair, a locally built directory for the 2.1 pair, whose published
+            # packaging is 26 GB of which 29.7 MB is new. Repo ids used to be written out here
+            # as well as in the registry, which is one place too many for them to agree.
+            self.model = load_ttnn_esmfold2(esmfold2_repo=checkpoint_source(model_id),
+                                            fast=cfg.get("fast", False))
             self.model._esmc.preload()
         elif model_id in _protenix_family():
             from tt_bio.protenix import Protenix
@@ -1628,7 +1637,7 @@ class _WorkerState:
             return self._predict_bioemu2_one(path, cfg)
         if cfg.get("model") == "af2ig":
             return self._predict_af2ig_one(path, cfg)
-        if cfg.get("model", "boltz2") in ("esmfold2", "esmfold2-fast"):
+        if cfg.get("model", "boltz2") in ESMFOLD2_MODELS:
             return self._predict_esmfold2_one(path, cfg)
         if _is_embed_model(cfg.get("model", "boltz2")):
             return self._predict_embed_one(path, cfg)
