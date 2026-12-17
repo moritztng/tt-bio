@@ -161,7 +161,7 @@ def main() -> int:
 
     import hashlib
     _sample, _ft, _rot, _lever = B2.AtomDiffusion.sample, T.DiffusionModule.forward_traced, B2.rotate_points, T.lever
-    rec = {"sample": [], "step": []}
+    rec = {"sample": [], "step": [], "outrm": [], "rot": []}
 
     def sample_w(self, *args, **kw):
         sync(); t0 = time.perf_counter()
@@ -171,17 +171,24 @@ def main() -> int:
             sync(); rec["sample"].append(time.perf_counter() - t0)
 
     def ft_w(self, *args, **kw):
+        rec["outrm"].append(T.lever("dit_out_rm"))   # _LEVERS is the model's set only inside the fold
         t0 = time.perf_counter()
         try:
             return _ft(self, *args, **kw)
         finally:
             rec["step"].append(time.perf_counter() - t0)
 
-    bmm = lambda x, R: torch.bmm(x, R)
+    def bmm(x, R):
+        rec["rot"].append("bmm")
+        return torch.bmm(x, R)
+
+    def rot(x, R):
+        rec["rot"].append("rotate_points")
+        return _rot(x, R)
+
     no_outrm = lambda n: False if n == "dit_out_rm" else _lever(n)
-    on_rot = _rot if a.lever in ("both", "rotate_points") else bmm
+    on_rot = rot if a.lever in ("both", "rotate_points") else bmm
     on_lever = _lever if a.lever in ("both", "dit_out_rm") else no_outrm
-    assert _lever("dit_out_rm"), "dit_out_rm is not on by default here, the arms would not differ"
 
     def set_arm(arm):
         B2.rotate_points, T.lever = (bmm, no_outrm) if arm == "off" else (on_rot, on_lever)
@@ -194,7 +201,8 @@ def main() -> int:
         order = [arm for p in range(a.pairs) for arm in (("off", "on") if p % 2 == 0 else ("on", "off"))]
         for arm in order:
             set_arm(arm)
-            rec["sample"].clear(); rec["step"].clear()
+            for v in rec.values():
+                v.clear()
             la0 = os.getloadavg()[0]
             with during(period=0.5) as clk:
                 t0 = time.perf_counter(); preds = run(); wall = time.perf_counter() - t0
@@ -209,7 +217,12 @@ def main() -> int:
                        steady_diff_s_fold=round((sum(st) + hb) / a.batch, 4),
                        host_between_ms_step=round(1e3 * hb / len(rec["step"]), 3),
                        step_ms_median=round(1e3 * statistics.median(st), 3), digest=h.hexdigest()[:16],
+                       outrm_steps=sum(rec["outrm"]), rotations=dict(collections.Counter(rec["rot"])),
                        loadavg=[round(la0, 1), round(os.getloadavg()[0], 1)], clock_line=clk.line())
+            want_rm = arm == "on" and a.lever in ("both", "dit_out_rm")
+            want_rot = arm == "on" and a.lever in ("both", "rotate_points")
+            assert (leg["outrm_steps"] > 0) == want_rm and ("rotate_points" in leg["rotations"]) == want_rot \
+                and leg["rotations"].get("bmm" if want_rot else "rotate_points", 0) == 0, f"arm did not take: {leg}"
             legs.append(leg)
             print("LEG", json.dumps(leg), flush=True)
             out["legs"] = legs
