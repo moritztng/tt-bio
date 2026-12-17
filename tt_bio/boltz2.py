@@ -51,6 +51,17 @@ class _LazyTenstorrent:
 tenstorrent = _LazyTenstorrent()
 
 
+def _set_trunk_final_cycle(flag: bool) -> None:
+    """Tell `tt_bio.tenstorrent` whether the trunk is in its final recycling cycle (`triatt_lofi_lx` reads it).
+
+    The module is looked up in `sys.modules` so the CPU/GPU path never imports ttnn, and the flag is set on the
+    module itself: `_LazyTenstorrent` only forwards reads, so `tenstorrent.X = v` would write to the proxy and
+    the module would never see it."""
+    mod = sys.modules.get("tt_bio.tenstorrent")
+    if mod is not None:
+        mod.TRUNK_FINAL_CYCLE = flag
+
+
 # Boltz-2's precision levers (tenstorrent.LEVERS) per mode: the shared kernels' switches, graded on
 # this model's own accuracy set before a name goes in, so a lever graded only on another model never
 # reaches it. A harness grades a candidate through the serving path with TT_BIO_LEVERS.
@@ -6732,6 +6743,8 @@ class Boltz2(nn.Module):
             for i in range(recycling_steps + 1):
                 if _pfn:
                     _pfn("trunk", step=i, total=recycling_steps + 1)
+                # Mirrors TrunkModule.forward: triatt_lofi_lx keeps the final cycle at HiFi2.
+                _set_trunk_final_cycle(i == recycling_steps)
                 # Apply recycling
                 s = s_init + self.s_recycle(self.s_norm(s))
                 z = z_init + self.z_recycle(self.z_norm(z))
@@ -6775,6 +6788,7 @@ class Boltz2(nn.Module):
                     pair_mask=pair_mask,
                     use_kernels=self.use_kernels,
                 )
+            _set_trunk_final_cycle(False)
 
         pdistogram = (
             None
