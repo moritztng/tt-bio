@@ -80,6 +80,18 @@ guard() {
 }
 
 log "grade start, arms lofi + lx, chips $CHIPS"
+# The three timing ABBAs own these chips first. Their legs run behind /tmp/bzg-timing.lock and a grade fold
+# does not take that lock, so wait for all three drivers to finish (status file ends with an rc= line) before
+# putting any fold on a chip. 90 min cap, after which the ABBAs are stuck and the grade should not wait on them.
+t0=$(date +%s)
+while :; do
+  left=0
+  for f in price recov lxvslofi; do grep -q "^rc=" $R/out/$f.status 2>/dev/null || left=$((left + 1)); done
+  [ $left = 0 ] && break
+  [ $(( $(date +%s) - t0 )) -gt 5400 ] && { log "ABBA still running after 90 min, starting anyway"; break; }
+  sleep 60
+done
+log "ABBAs done, waited $(( $(date +%s) - t0 ))s"
 why=$(foreign) && { log "refused: $why"; exit 3; }
 guard & G=$!
 for c in $CHIPS; do worker $c > $R/out/gw_c$c.log 2>&1 & done
