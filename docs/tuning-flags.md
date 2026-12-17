@@ -1059,6 +1059,16 @@ cross-chip CIF SHA-256 matches (chips 20 vs 21). Each sub-group (`pair_ln` + `pa
 passed the same normal grade alone. Together they take 0.154 s off an 8-fold batch of 512-token folds (5.159 to 4.999 s
 a fold paired median -0.1537 s across 4 interleaved ABBA pairs on chip 21 at 1318 MHz median, min 1168 / max 1350 MHz,
 loadavg 5.18 to 9.42, 0 declines).
+In the traced Boltz-2 diffusion loop, coordinates stage to device as `ROW_MAJOR` bfloat16 and tilize on-device inside
+the captured trace (avoiding host 3-to-32 width padding every step), `weighted_rigid_align` uses a 3D `torch.bmm` fast
+path with hoisted mask weights, next-step CPU augmentation and Gaussian noise draws overlap with non-blocking device
+trace execution (preserving RNG draw order), atom-level `ConditionedTransitionBlock` memoizes its step-invariant
+`output_projection(s)` across steps, and on Blackhole 12x10 `dit_gres_mm` uses `transpose=False` `(13, 4, 2, 1, 2)` at
+`100 <= M <= 130` tiles so all 120 cores stay active with identical K-reduction order. Same bits (`coords` and `z`
+identical across all 8 folds, cross-chip chips 0 and 3, and 10 multi-size checks from 256 to 1024 tokens): 0.222 s off
+the synced diffusion stage (1.796 to 1.576 s a fold paired median across 4 interleaved ABBA pairs on chip 0 at
+1275-1337 MHz median, total fold 5.259 to 4.926 s / -0.371 s paired median; corroborated at -0.190 s diffusion /
+-0.248 s total in reverse-load same-chip A/B).
 
 **RFD4** runs its trunk's pair transition and triangle-multiplication input projection with block-fp8
 weights and a bf16 matmul kernel, and runs the pair transition (`pair_block`) and the triangle
