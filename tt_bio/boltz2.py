@@ -268,12 +268,18 @@ BH_LEVERS_FAST = LEVERS_FAST | {"dit_shoist", "ie_dev", "dit_qkvf", "dit_qkvf_h4
 # (chips 13 vs 14). B=8 cfcb_512 ABBA on Galaxy .33 chip 10 at AICLK median 1343 MHz (min 1250): -0.1679 s/fold
 # (6.2356 -> 6.0677 s/fold, 4/4 pairs, combined with bit-exact WS_OPT, permute_back_pk L1 WG=1/RR=1, SKIP_ZERO_ATTN_MASK).
 # apb_ln and ws_lofi both FAIL the same normal grade (lrmsd/irmsd and ipTM) and stay off.
+# ie_dev (Boltz-2 input-embedder atom encoder on device) in Blackhole normal: 44-fold BH normal grade on Galaxy .33
+# (chips 5-7, 11 complexes x 4 seeds + l512, grade_iedev.md, 2026-12-17): PASS, 0 failed/non-finite, DockQ +0.0013
+# [-0.0051, +0.0071], CA-lDDT +0.0003 [-0.0006, +0.0015], pLDDT -0.0010, ipTM -0.0130 (interval covers 0),
+# same-seed top pose 0.988 A against 1.639 A seed floor, docking 24/44 both arms, l512 CA-lDDT 0.854 vs A/A 0.757.
+# Cuts input_embedder from 479.4 -> 49.8 ms/fold (-430 ms/fold at B=8 cfcb_512).
 BH_LEVERS_NORMAL = LEVERS_NORMAL | {"triatt_tail", "adaln_mod", "transition_ws", "ws_resid", "atom_l1", "dit_qkvf",
                                    "dit_qkvf_h4", "trimul_t2", "atom_kvw", "trimul_x8", "pair_x8t", "triatt_k1",
                                    "triatt_ln", "trimul_t1", "trimul_t1_psig", "ws_l1dest", "ws_psilu", "ws_lut2",
                                    "dit_shoist", "adaln_at", "triatt_tail_t_pipe", "triatt_ln_b8", "triatt_ln_b8g",
                                    "transition_b8", "triatt_sdpa_tail", "dit_gres", "dit_gres_n3", "dit_qbox",
-                                   "dit_shard", "dit_fc123g", "atom_mod", "dit_tl1", "dit_cond_l1", "dit_act_l1"}
+                                   "dit_shard", "dit_fc123g", "atom_mod", "dit_tl1", "dit_cond_l1", "dit_act_l1",
+                                   "ie_dev"}
 
 
 def _under_levers(method):
@@ -1675,18 +1681,31 @@ class RelativePositionEncoder(Module):
         return (w[:, 0:n_pos].t(), w[:, o_tok:o_ent].t(), entity,
                 w[:, o_chain:o_chain + n_chain].t())
 
-    def joint_table(self, feats):
-        """``forward(feats)`` as ``(index [b, n, n] int32, table [U + 1, token_z])``.
+    def joint_index(self, feats):
+        """``(index [b, n, n] int32, uniq [U] int64)`` for ``joint_table``.
 
-        Each pair's encoding depends only on its four indices, and a fold has a few hundred
-        distinct tuples of them, so the table holds each distinct sum once, added in the order
-        ``forward`` adds it, and ``table[index]`` equals ``forward(feats)`` bit for bit. Row 0 is
-        zero and no pair reads it, so a zero-padded index reads the zero pad.
+        Uses a flat integer LUT when the key space fits (52,272 entries at Boltz-2's defaults),
+        avoiding ``torch.unique``'s full sort over ``n*n`` int64s while producing identical
+        sorted unique keys and 1-based indices.
         """
         d_residue, d_token, d_chain, same_entity = self.index_features(feats)
         n_pos, n_chain = 2 * self.r_max + 2, 2 * self.s_max + 2
         ids = ((d_residue * n_pos + d_token) * 2 + same_entity.long()) * n_chain + d_chain
+        max_id = n_pos * n_pos * 2 * n_chain
+        if max_id <= 200_000 and not ids.is_cuda:
+            flat = ids.reshape(-1)
+            present = torch.zeros(max_id, dtype=torch.bool)
+            present.index_fill_(0, flat, True)
+            uniq = torch.nonzero(present, as_tuple=False).squeeze(1)
+            lut = torch.empty(max_id, dtype=torch.int32)
+            lut[uniq] = torch.arange(1, uniq.numel() + 1, dtype=torch.int32)
+            return lut[flat].reshape(ids.shape), uniq
         uniq, index = torch.unique(ids, return_inverse=True)
+        return (index + 1).to(torch.int32), uniq
+
+    def joint_table_from_index(self, uniq):
+        """Build the ``[U + 1, token_z]`` fp32 sum table for ``uniq`` from ``joint_index``."""
+        n_pos, n_chain = 2 * self.r_max + 2, 2 * self.s_max + 2
         t_res, t_tok, t_ent, t_chain = self.tables()
         rest, d_chain = uniq.div(n_chain, rounding_mode="floor"), uniq % n_chain
         rest, same_entity = rest.div(2, rounding_mode="floor"), rest % 2
@@ -1695,7 +1714,24 @@ class RelativePositionEncoder(Module):
         rows = rows + t_tok[d_token]
         rows = rows + same_entity.unsqueeze(-1).float() * t_ent[1]
         rows = rows + t_chain[d_chain]
-        return (index + 1).to(torch.int32), torch.cat([rows.new_zeros(1, rows.shape[-1]), rows])
+        return torch.cat([rows.new_zeros(1, rows.shape[-1]), rows])
+
+    def joint_table(self, feats, cache=None):
+        """``forward(feats)`` as ``(index [b, n, n] int32, table [U + 1, token_z])``.
+
+        Each pair's encoding depends only on its four indices, and a fold has a few hundred
+        distinct tuples of them, so the table holds each distinct sum once, added in the order
+        ``forward`` adds it, and ``table[index]`` equals ``forward(feats)`` bit for bit. Row 0 is
+        zero and no pair reads it, so a zero-padded index reads the zero pad.
+        """
+        key = ("rel_pos_joint_idx", self.r_max, self.s_max, self.fix_sym_check, self.cyclic_pos_enc)
+        if cache is not None and key in cache:
+            index, uniq = cache[key]
+        else:
+            index, uniq = self.joint_index(feats)
+            if cache is not None:
+                cache[key] = (index, uniq)
+        return index, self.joint_table_from_index(uniq)
 
     def forward(self, feats):
         d_residue, d_token, d_chain, b_same_entity = self.index_features(feats)
@@ -1945,12 +1981,36 @@ def single_to_keys(single, indexing_matrix, W, H):
     )  # j = 2K, i = W//2, k = h * K
 
 
-def atom_window_tokens(atom_to_token, to_keys, K, W, H):
+def _one_hot_index(one_hot_mat, cache=None, cache_key=None):
+    """``(idx [B, M] long, has [B, M] bool)`` for a 0/1 one-hot (or zero-padded) matrix."""
+    if cache is not None and cache_key is not None and cache_key in cache:
+        return cache[cache_key]
+    idx = one_hot_mat.argmax(dim=-1)
+    has = one_hot_mat.any(dim=-1)
+    if cache is not None and cache_key is not None:
+        cache[cache_key] = (idx, has)
+    return idx, has
+
+
+def _one_hot_gather(one_hot_mat, values, cache=None, cache_key=None):
+    """Bit-exact replacement for ``torch.bmm(one_hot_mat.float(), values)`` on 0/1 one-hot maps."""
+    idx, has = _one_hot_index(one_hot_mat, cache=cache, cache_key=cache_key)
+    if idx.shape[0] != values.shape[0]:
+        mult = values.shape[0] // idx.shape[0]
+        idx = idx.repeat_interleave(mult, 0)
+        has = has.repeat_interleave(mult, 0)
+    out = torch.gather(values, 1, idx.unsqueeze(-1).expand(-1, -1, values.shape[-1]))
+    return out * has.unsqueeze(-1)
+
+
+def atom_window_tokens(atom_to_token, to_keys, K, W, H, cache=None):
     """``(tok_q [B, K, W], tok_k [B, K, H], keep [B, K, W, H])``: each window's query and key token
     index, and 1 where both atoms are real (0 for padding or a key slot past the sequence)."""
     B = atom_to_token.shape[0]
-    valid = atom_to_token.amax(-1)                          # 1 for a real atom, 0 for padding
-    tok = atom_to_token.argmax(-1).to(atom_to_token.dtype)  # token index, exact in fp32
+    idx, has = _one_hot_index(atom_to_token, cache=cache, cache_key="atom_to_token_idx")
+    dtype = atom_to_token.dtype if atom_to_token.is_floating_point() else torch.float32
+    valid = has.to(dtype)                                   # 1 for a real atom, 0 for padding
+    tok = idx.to(dtype)                                     # token index, exact in fp32
     tok_q = tok.view(B, K, W).long()
     tok_k = to_keys(tok.unsqueeze(-1)).view(B, K, H).long()
     keep = valid.view(B, K, W, 1) * to_keys(valid.unsqueeze(-1)).view(B, K, 1, H)
@@ -2032,13 +2092,16 @@ class AtomEncoder(Module):
         )
         init.final_init_(self.p_mlp[5].weight)
 
-    def windows(self, feats):
+    def windows(self, feats, cache=None):
         """``(to_keys, K, W, H, d, d_norm, v)``: the atom-pair window geometry ``forward`` embeds.
 
         ``d`` is the key-minus-query reference offset, ``d_norm`` AF3's ``1 / (1 + |d|^2)`` and ``v``
         the 0/1 same-conformer mask, all ``[B, K, W, H, *]``. They depend on the input alone.
         """
         W, H = self.atoms_per_window_queries, self.atoms_per_window_keys
+        cache_key = ("atom_windows", W, H)
+        if cache is not None and cache_key in cache:
+            return cache[cache_key]
         atom_mask = feats["atom_pad_mask"].bool()  # Bool['b m'],
         atom_ref_pos = feats["ref_pos"]  # Float['b m 3'],
         atom_uid = feats["ref_space_uid"]  # Long['b m'],
@@ -2075,9 +2138,12 @@ class AtomEncoder(Module):
             .float()
             .unsqueeze(-1)
         )  # Bool['b k w h 1']
-        return to_keys, K, W, H, d, d_norm, v
+        res = (to_keys, K, W, H, d, d_norm, v)
+        if cache is not None:
+            cache[cache_key] = res
+        return res
 
-    def single(self, feats, s_trunk=None):
+    def single(self, feats, s_trunk=None, cache=None):
         """``(q, c)``: the atom single features, ``c`` conditioned on the trunk in the structure model."""
         with torch.autocast("cuda", enabled=False):
             B, N, _ = feats["ref_pos"].shape
@@ -2106,8 +2172,9 @@ class AtomEncoder(Module):
                     ],
                     dim=-1,
                 )
-                atom_to_token = feats["atom_to_token"].float()
-                atom_res_feats = torch.bmm(atom_to_token, res_feats)
+                atom_res_feats = _one_hot_gather(
+                    feats["atom_to_token"], res_feats, cache=cache, cache_key="atom_to_token_idx"
+                )
                 atom_feats.append(atom_res_feats)
 
             atom_feats = torch.cat(atom_feats, dim=-1)
@@ -2116,9 +2183,10 @@ class AtomEncoder(Module):
             q = c
             if self.structure_prediction:
                 # run only in structure model not in initial encoding
-                atom_to_token = feats["atom_to_token"].float()  # Long['b m n'],
                 s_to_c = self.s_to_c_trans(s_trunk.float())
-                s_to_c = torch.bmm(atom_to_token, s_to_c)
+                s_to_c = _one_hot_gather(
+                    feats["atom_to_token"], s_to_c, cache=cache, cache_key="atom_to_token_idx"
+                )
                 c = c + s_to_c.to(c)
         return q, c
 
@@ -2705,7 +2773,7 @@ class InputEmbedder(nn.Module):
             )
             self.mol_type_conditioning_init.weight.data.fill_(0)
 
-    def forward(self, feats: dict[str, Tensor], affinity: bool = False, atom_dev=None) -> Tensor:
+    def forward(self, feats: dict[str, Tensor], affinity: bool = False, atom_dev=None, fold_cache=None) -> Tensor:
         """Perform the forward pass.
 
         Parameters
@@ -2733,7 +2801,7 @@ class InputEmbedder(nn.Module):
 
         # Compute input embedding
         if atom_dev is not None:
-            a = atom_dev(feats)
+            a = atom_dev(feats, fold_cache=fold_cache)
         else:
             q, c, p, to_keys = self.atom_encoder(feats)
             atom_enc_bias = self.atom_enc_proj_z(p)
@@ -3081,7 +3149,7 @@ class DiffusionConditioning(Module):
 
         return q, c, to_keys, atom_enc_bias, atom_dec_bias, token_trans_bias
 
-    def forward_atoms(self, s_trunk, z_to_p, feats, pair_dev=None):
+    def forward_atoms(self, s_trunk, z_to_p, feats, pair_dev=None, fold_cache=None):
         """The atom track of ``forward``, with the pair track already done on the device.
 
         ``tenstorrent.PairConditioningDevice`` produces ``z_to_p`` and the token bias; this is
@@ -3090,8 +3158,8 @@ class DiffusionConditioning(Module):
         card and the atom-pair tensor and both bias stacks are built there too.
         """
         if pair_dev is not None:
-            q, c = self.atom_encoder.single(feats, s_trunk)
-            enc, dec, to_keys = pair_dev(self.atom_encoder, feats, c, z_to_p)
+            q, c = self.atom_encoder.single(feats, s_trunk, cache=fold_cache)
+            enc, dec, to_keys = pair_dev(self.atom_encoder, feats, c, z_to_p, fold_cache=fold_cache)
             return q, c, to_keys, enc, dec
         q, c, p, to_keys = self.atom_encoder(
             feats=feats, s_trunk=s_trunk, z_to_p=z_to_p,
@@ -3154,6 +3222,7 @@ class ConfidenceHeads(nn.Module):
         pred_distogram_logits,
         multiplicity=1,
         pair_dev=None,
+        fold_cache=None,
     ):
         # `pair_dev` is {"pae", "pde", "tm"} already reduced over the bins by
         # `tenstorrent.ConfidenceHeadsDevice`, which ran the four projections where the
@@ -3278,14 +3347,17 @@ class ConfidenceHeads(nn.Module):
                 dim=-1
             )
             token_type = feats["mol_type"].float()
-            atom_to_token = feats["atom_to_token"].float()
             chain_id_token = feats["asym_id"].float()
-            atom_type = torch.bmm(atom_to_token, token_type.unsqueeze(-1)).squeeze(-1)
+            atom_type = _one_hot_gather(
+                feats["atom_to_token"], token_type.unsqueeze(-1),
+                cache=fold_cache, cache_key="atom_to_token_idx",
+            ).squeeze(-1)
             is_ligand_atom = (atom_type == const.chain_type_ids["NONPOLYMER"]).float()
             d_atom = torch.cdist(x_pred, x_pred)
             is_contact = (d_atom < 8).float()
-            chain_id_atom = torch.bmm(
-                atom_to_token, chain_id_token.unsqueeze(-1)
+            chain_id_atom = _one_hot_gather(
+                feats["atom_to_token"], chain_id_token.unsqueeze(-1),
+                cache=fold_cache, cache_key="atom_to_token_idx",
             ).squeeze(-1)
             is_different_chain = (
                 chain_id_atom.unsqueeze(-1) != chain_id_atom.unsqueeze(-2)
@@ -5311,6 +5383,7 @@ class ConfidenceModule(nn.Module):
         z_device=None,
         distogram_module=None,
         contact_tt=None,
+        fold_cache=None,
     ):
         if run_sequentially and multiplicity > 1:
             assert s.shape[0] == 1, "Not supported with batch size > 1"
@@ -5337,6 +5410,7 @@ class ConfidenceModule(nn.Module):
                             z_device=z_device,
                             distogram_module=distogram_module if contact_tt is None else None,
                             contact_tt=contact_tt,
+                            fold_cache=fold_cache,
                         )
                     )
             finally:
@@ -5371,13 +5445,14 @@ class ConfidenceModule(nn.Module):
         # confidence heads read it) and the distogram bucket index it produces, and on the
         # device path the index is what goes up instead of the embedding it selects.
         token_to_rep_atom = feats["token_to_rep_atom"]
-        token_to_rep_atom = token_to_rep_atom.repeat_interleave(multiplicity, 0)
         if len(x_pred.shape) == 4:
             B, mult, N, _ = x_pred.shape
             x_pred = x_pred.reshape(B * mult, N, -1)
         else:
             BM, N, _ = x_pred.shape
-        x_pred_repr = torch.bmm(token_to_rep_atom.float(), x_pred)
+        x_pred_repr = _one_hot_gather(
+            token_to_rep_atom, x_pred, cache=fold_cache, cache_key="token_to_rep_atom_idx"
+        )
         d = torch.cdist(x_pred_repr, x_pred_repr)
         dist_index = (d.unsqueeze(-1) > self.boundaries).sum(dim=-1).long()
 
@@ -5392,7 +5467,7 @@ class ConfidenceModule(nn.Module):
         keep_z = heads_device is not None
         if pair_device is not None:
             z_tt = pair_device(s_inputs, feats, seq_len, z_device[1],
-                               z_tt=z_device[0], dist_index=dist_index)
+                               z_tt=z_device[0], dist_index=dist_index, fold_cache=fold_cache)
             s_t, z_t = self.pairformer_stack(
                 s, None, mask=mask, pair_mask=pair_mask, use_kernels=use_kernels,
                 z_device=z_tt, seq_len=seq_len, keep_z_device=keep_z,
@@ -5464,6 +5539,7 @@ class ConfidenceModule(nn.Module):
                 multiplicity=multiplicity,
                 pred_distogram_logits=pred_distogram_logits,
                 pair_dev=pair_dev,
+                fold_cache=fold_cache,
             )
         )
         return out_dict
@@ -6277,12 +6353,14 @@ class Boltz2(nn.Module):
         if _pfn:
             _pfn("trunk", step=0, total=recycling_steps + 1)
 
+        fold_cache = {}
         if self.trace:
             print("[boltz2] forward: input_embedder")
         
         s_inputs = self.input_embedder(
             feats, atom_dev=self._tt_input_atom_module()
-            if self.use_tenstorrent and tenstorrent.lever("ie_dev") else None)
+            if self.use_tenstorrent and tenstorrent.lever("ie_dev") else None,
+            fold_cache=fold_cache)
 
         # Initialize the sequence embeddings
         s_init = self.s_init(s_inputs)
@@ -6312,7 +6390,7 @@ class Boltz2(nn.Module):
                   flush=True)
         z_init = relative_position_encoding = z_init_build = None
         if device_zinit:
-            z_init_build = self._tt_zinit_module()
+            z_init_build = partial(self._tt_zinit_module(), fold_cache=fold_cache)
         else:
             z_init = (
                 self.z_init_1(s_inputs)[:, :, None]
@@ -6477,10 +6555,12 @@ class Boltz2(nn.Module):
                     device_z[0], relative_position_encoding
                     if relative_position_encoding is not None else (self.rel_pos, feats),
                     s.shape[1], device_z[1], keep_z_to_p=pair_dev is not None,
+                    fold_cache=fold_cache,
                 )
                 q, c, to_keys, atom_enc_bias, atom_dec_bias = (
                     self.diffusion_conditioning.forward_atoms(
                         s_trunk=s, z_to_p=z_to_p, feats=feats, pair_dev=pair_dev,
+                        fold_cache=fold_cache,
                     )
                 )
             else:
@@ -6503,6 +6583,11 @@ class Boltz2(nn.Module):
                 "atom_dec_bias": atom_dec_bias,
                 "token_trans_bias": token_trans_bias,
             }
+
+            # Drop large atom-window host intermediates before yielding to B-way diffusion;
+            # keep only compact index maps needed by confidence_module after the sampler.
+            for _k in [k for k in fold_cache if k == "atom_feat_p" or k == "atom_key_map" or (isinstance(k, tuple) and k[0] == "atom_windows")]:
+                fold_cache.pop(_k, None)
 
             if self.trace:
                 print("[boltz2] structure_module.sample")
@@ -6558,6 +6643,7 @@ class Boltz2(nn.Module):
                     use_kernels=self.use_kernels,
                     z_device=device_z if device_confidence else None,
                     distogram_module=self.distogram_module if device_distogram else None,
+                    fold_cache=fold_cache,
                 )
             )
             _dram_peak(f"confidence done [samples={diffusion_samples}]")
