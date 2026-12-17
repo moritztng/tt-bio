@@ -116,6 +116,8 @@ def main() -> int:
     ap.add_argument("--ln1p", action="store_true",
                     help="lever B (bzg-kl-tln2): base vs one-pass LN statistics (TL.LN1P) on the live call, ABAB, with "
                          "every arm's outputs graded against a float64 reference of the same call")
+    ap.add_argument("--quick", action="store_true",
+                    help="base and base_again only: time the call the fold built (A/B a lever set via TT_BIO_LEVERS)")
     ap.add_argument("--gate-mem", default="L1", choices=("L1", "DRAM"), help="where the bf16 gate goes (--gate16)")
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
@@ -152,6 +154,8 @@ def main() -> int:
     seen = {"n": 0, "done": False}
     if a.gate16:
         settings = [(n, {}) for n in ("base", "gate16", "base_again", "gate16_again")]
+    elif a.quick:
+        settings = [("base", {}), ("base_again", {})]
     elif a.ln1p:
         settings = [("base", {}), ("ln1p", {"LN1P": True}), ("base_again", {}), ("ln1p_again", {"LN1P": True})]
     else:
@@ -322,6 +326,8 @@ def main() -> int:
         state.model.predict_many(batches)
     TL._launch = _launch
     S.stop()
+    out["levers_env"] = os.environ.get("TT_BIO_LEVERS", "")
+    out["stats_served_declined_b8_hp_hm"] = list(TL.STATS)
     out["finished"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     flush()
 
