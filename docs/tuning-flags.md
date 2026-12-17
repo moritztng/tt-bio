@@ -35,6 +35,7 @@ move against the accuracy bar and the seed-to-seed spread.
 | [`TT_BIO_ATOM_TILE_HEADS`](#tt_bio_atom_tile_heads-tt_bio_atom_kv_window) | on | Protenix-v2, OpenDDE, PXDesign | identical |
 | [`TT_BIO_BC2_IPA_DIST_REMAT`](#tt_bio_bc2_ipa_einsum-tt_bio_bc2_ipa_dist_remat) | on | BindCraft 2 | identical |
 | [`TT_BIO_BC2_IPA_EINSUM`](#tt_bio_bc2_ipa_einsum-tt_bio_bc2_ipa_dist_remat) | on | BindCraft 2 | gradients move, designs graded |
+| [`TT_BIO_BH_CLOCK_GATING`](#tt_bio_bh_clock_gating) | on | Blackhole | identical |
 | [`TT_BIO_BH_DRAM_READ_SPLIT`](#tt_bio_bh_dram_read_split) | on | Blackhole | identical |
 | [`TT_BIO_BH_ETH_DISPATCH`](#tt_bio_bh_eth_dispatch) | on for p150a where the installed ttnn supports it | Blackhole | unchanged on p150a (graded) |
 | [`TT_BIO_BOLTZ2_KEEP_PROGRAM_CACHE`](#tt_bio_boltz2_keep_program_cache) | off | Boltz-2 | identical |
@@ -384,6 +385,28 @@ On a Wormhole Galaxy chip at 1000 MHz the grading pool read a 7.28 s/iter median
 summation order, so gradients move by 2e-7 to 1.5e-6 rel L2 and designs are graded, not compared:
 over three 30-trajectory batches of PD-L1 binder-80 campaigns the stack accepted 30/80 trajectories
 against 22/90 for the default, with last-trajectory i_pTM 0.574 against 0.518.
+
+## `TT_BIO_BH_CLOCK_GATING`
+
+Default: on, Blackhole only.
+
+Each Tensix core clocks its math units, register blocks and NoC interface only while it uses them.
+tt-metal's Blackhole firmware already contains the routine that turns this on but does not call it;
+tt-bio builds the firmware from a private copy of ttnn's sources with the call in place, the same way
+as `TT_BIO_BH_DRAM_READ_SPLIT`.
+
+A chip under load runs at whatever clock its power limit allows. Without gating, an open p300c chip
+draws about 58 W doing nothing; with it, about 40 W. During a fold the same saving shows up as a
+higher clock: a batch of eight 512-token Boltz-2 folds ran 2.4 % faster on a p300c, 3.70 s against
+3.79 s per fold (clock 1293 against 1256 MHz, four interleaved pairs, every pair faster).
+
+**Accuracy: identical.** Gating changes when a unit is clocked, not what it computes; the coordinates
+are bit-identical.
+
+The firmware is compiled at device open instead of loaded prebuilt, which adds about 4 s to an open
+with a cold cache. The setting stays on the chip after the process exits, until the chip is reset.
+`TT_BIO_BH_CLOCK_GATING=0` keeps the prebuilt firmware (on a chip that ran gated, reset it to measure
+the difference).
 
 ## `TT_BIO_BH_DRAM_READ_SPLIT`
 

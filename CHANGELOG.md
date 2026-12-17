@@ -5,6 +5,12 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
 
 ## [Unreleased]
 
+### Changed
+- **Blackhole chips clock-gate idle Tensix units** (`TT_BIO_BH_CLOCK_GATING`, on). An idle open p300c
+  chip draws about 40 W instead of 58 W, and a power-limited fold turns the saving into clock:
+  batched 512-token Boltz-2 on p300c is 2.4 % faster (3.70 s against 3.79 s per fold).
+  Results are bit-identical.
+
 ## [0.59.0] - 2026-12-16
 
 ### Changed

@@ -996,6 +996,7 @@ moves a structure, next to the seed-to-seed spread.
 | `OF3_DIFFUSION_TRACE` | on | OpenFold3 and OpenBind-0 replay each diffusion step from a device trace instead of dispatching it op by op. Identical output; if the trace cannot be captured the fold takes the step-by-step path. |
 | `TT_BIO_ATOM_AXIS_BUCKET` | on | Sizes the atom axis on the real atom count instead of assuming every token is a tryptophan. Byte-identical at 298 residues; at 512 it reassociates one matmul's contraction. |
 | `TT_BIO_ATOM_SHIFT_GATHER` | on | Builds each atom's attention key window by slicing instead of a matrix multiply. Bit for bit. |
+| `TT_BIO_BH_CLOCK_GATING` | on, Blackhole only | Clock-gates idle Tensix units so a power-limited chip runs at a higher clock (2.4 % faster Boltz-2 batches on p300c). Same results. |
 | `TT_BIO_BH_DRAM_READ_SPLIT` | on, Blackhole only | Splits a kernel's DRAM reads larger than 2 KiB, the tt-metal#59622 workaround for a Blackhole NoC hang. Same bytes. |
 | `TT_BIO_BH_ETH_DISPATCH` | on for p150a when the installed ttnn supports it | Runs the command queue on Ethernet cores so tt-bio computes on all 120 Tensix cores of a Blackhole chip. Stock ttnn does not support it. Graded unchanged on p150a; off on p300c, where it is not run-to-run deterministic. |
 | `TT_BIO_DEVICE_CONDITIONING` | on | Boltz-2 only: runs the diffusion conditioning's pair track on the card. Not bit-exact (device bf16 where the host path was fp32); scored against 1HCL it is flat to slightly closer. |
