@@ -275,13 +275,21 @@ BH_LEVERS_FAST = LEVERS_FAST | {"dit_shoist", "ie_dev", "dit_qkvf", "dit_qkvf_h4
 # 1.023 A median against 1.639 A A/A seed floor, docking 24/44 both arms, 2/2 cross-chip card-independent (chips 22 vs 23).
 # B=8 cfcb_512 ABBA on Galaxy .33 chip 23 at AICLK median 1300 MHz (min 1212): -0.1126 s/fold paired median
 # (5.6864 -> 5.5596 s/fold, 4/4 pairs, combined with bit-exact Blackhole T1/T2 schedules; bzg-kl-trimul, 2026-12-17).
+# pair_ln + pair_ln_hm + apb_qkvf_bf16 (Blackhole-only fast pair LayerNorm for pair transitions, fused LayerNorm +
+# head-major narrow projection directly to L1/DRAM for AttentionPairBias and PairWeightedAveraging, and bf16
+# Pairformer AttentionPairBias fused _sdpa32 with L1 qkv/o/g/bias/s_norm): 44-fold normal grade on 11 complexes x
+# 4 seeds (Galaxy .33 chips 20-25, grade1, 2026-12-17), PASS: DockQ +0.0018 [-0.0051, +0.0092], CA-lDDT +0.0004
+# [-0.0011, +0.0027], TM -0.0000 [-0.0054, +0.0047], LRMSD +0.0764 [-0.9750, +1.1071], iRMSD +0.2341 [-0.4269, +0.9818],
+# pLDDT -0.0010 [-0.0024, +0.0004], ipTM +0.0109 [-0.0170, +0.0395] (every 95 % CI covers 0), same-seed top pose
+# median 1.114 A against a 1.703 A A/A seed floor, docking 24/44 both arms, 0 non-finite, 20/20 cross-chip CIF SHA-256
+# match (chips 20 vs 21). Each sub-group (pair_ln+pair_ln_hm and apb_qkvf_bf16) also PASSed the same normal grade alone.
 BH_LEVERS_NORMAL = LEVERS_NORMAL | {"triatt_tail", "adaln_mod", "transition_ws", "ws_resid", "atom_l1", "dit_qkvf",
                                    "dit_qkvf_h4", "trimul_t2", "trimul_t2_psig", "trimul_sig6", "atom_kvw",
                                    "trimul_x8", "pair_x8t", "triatt_k1", "triatt_ln", "trimul_t1", "trimul_t1_psig",
                                    "ws_l1dest", "ws_psilu", "ws_lut2", "dit_shoist", "adaln_at", "triatt_tail_t_pipe",
                                    "triatt_ln_b8", "triatt_ln_b8g", "transition_b8", "triatt_sdpa_tail", "dit_gres",
                                    "dit_gres_n3", "dit_qbox", "dit_shard", "dit_fc123g", "atom_mod", "dit_tl1",
-                                   "dit_cond_l1", "dit_act_l1"}
+                                   "dit_cond_l1", "dit_act_l1", "pair_ln", "pair_ln_hm", "apb_qkvf_bf16"}
 
 
 def _under_levers(method):
