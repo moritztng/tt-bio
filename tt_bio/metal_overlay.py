@@ -13,6 +13,12 @@ same way (tenstorrent/tt-metal#59622, issue #52270) and the ttnn wheels tt-bio r
 Every Protenix-v2 hang diagnosed on p150a/p300c had its signature. Same bytes, so bit-identical.
 ``TT_BIO_BH_DRAM_READ_SPLIT=0`` turns it off; a ``TT_METAL_RUNTIME_ROOT`` the user set is respected.
 
+``fw_clock_gating`` (Blackhole hosts, on at ``import tt_bio``, ``TT_BIO_BH_CLOCK_GATING=0`` turns it off): BRISC
+firmware calls its own ``enable_power_management()``, so a Tensix clocks its FPU, SFPU, register blocks and NoC only
+while it uses them. An open idle p300c chip drops from ~58 W to ~40 W and a power-capped fold gets that budget back
+as clock. Clock gates change when a unit is clocked, not what it computes. The registers survive a device close and
+clear on a chip reset. The firmware is then JIT-built from the overlay instead of loaded precompiled.
+
 ``silu_f32`` (Protenix's ``silu_f32`` lever, see tenstorrent.silu_ckc): ``calculate_silu`` drops the
 caller's ``APPROXIMATION_MODE`` (every sibling activation honours it) and on an fp32 dest runs the
 accurate exp and a two-step reciprocal, 92 SFPU instructions a row on Wormhole. The patch threads the
@@ -460,15 +466,18 @@ def blackhole_host() -> bool:
     return False
 
 
-def ensure_bh_dram_read_split() -> Path | None:
-    """``bh_dram_read_split`` on a Blackhole host. Returns the overlay, or None when not applied."""
-    if not env_flag("TT_BIO_BH_DRAM_READ_SPLIT", True):
+def ensure_bh_overlay() -> Path | None:
+    """The Blackhole overlay (``bh_dram_read_split``, ``fw_clock_gating``) on a Blackhole host. Returns the overlay,
+    or None when not applied."""
+    want = tuple(name for name, flag in (("bh_dram_read_split", "TT_BIO_BH_DRAM_READ_SPLIT"),
+                                         ("fw_clock_gating", "TT_BIO_BH_CLOCK_GATING")) if env_flag(flag, True))
+    if not want:
         return None
     if "TT_METAL_RUNTIME_ROOT" in os.environ and "TT_BIO_METAL_OVERLAY" not in os.environ:
         return None
     if not blackhole_host():
         return None
     try:
-        return enable(("bh_dram_read_split",))
+        return enable(want)
     except (OSError, RuntimeError):
         return None
