@@ -11,6 +11,9 @@ DATA=$MG/spd-data; Q=$R/q1; LEASE=/tmp/tt-bio-device-leases/$(hostname)-card
 SEED_CACHE=/home/ttuser/bzg/census/metal-cache
 export TT_BIO_CACHE=/home/ttuser/bzg/cache BOLTZ_CACHE=/home/ttuser/bzg/cache
 . $R/ship/perf/bzg_precision/pod_lib.sh
+# The baseline the pod watch counts new claim lines from. Without it `foreign()` reads the whole claim history as
+# new and stops the run on months-old lines (it did at 18:42:41Z, 5 min into launch 1).
+CLAIM_N0=$(wc -l < $CLAIM)
 A=9TH6_512,9W8A_512,9W3L_512,9LLG_512,9HL2_512,9PCQ_512; B=9W89_512,9TY2_512,9LV4_512,28VJ_512,9DBP_512
 S1=9TH6,9W89,9W8A; S2=9TY2,9W3L,9LV4; S3=9LLG,28VJ,9HL2; S4=9DBP,9PCQ
 log() { echo "$(date -u +%FT%TZ) $*"; }
@@ -22,6 +25,14 @@ for j in "runA 101 $S1" "runA 101 $S2" "runA 101 $S3" "runA 101 $S4" \
          "runC512 101 $A" "runC512 101 $B" "runD512 105 $A" "runD512 105 $B"; do
   set -- $j; n=$((n+1)); id=b$(printf %02d $n)
   [ -e $Q/taken/$id ] || echo "$1 ship $2 $3 NONE" > $Q/todo/$id
+done
+
+# Resume: a job that was taken but never wrote `done` was killed mid-fold, so its output is partial. Drop the
+# partial output and put the job back in the queue.
+for f in $Q/taken/b*; do
+  [ -e "$f" ] || continue; id=$(basename $f)
+  ls $R/run*/*/$id-c*/done >/dev/null 2>&1 && continue
+  rm -rf $R/run*/*/$id-c*; mv $f $Q/todo/$id
 done
 
 free() { flock -n "$LEASE$1.json" true 2>/dev/null || [ ! -e "$LEASE$1.json" ]; }
