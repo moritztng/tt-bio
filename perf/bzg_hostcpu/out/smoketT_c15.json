@@ -176,6 +176,62 @@
     "c69e57fa4faf55d9",
     "d472d5e294783c03"
    ]
+  },
+  {
+   "arm": "cell",
+   "round": 1,
+   "t0": 1797495016.5937395,
+   "t1": 1797495049.0598738,
+   "wall_s": 32.466,
+   "s_per_fold": 4.0583,
+   "main_cpu_s": 16.432,
+   "proc_cpu_s": 38.392,
+   "threads_per_fold": {
+    "MAIN": 2.055,
+    "native:python": 1.844,
+    "bzg-host": 0.746
+   },
+   "aiclk": 1231,
+   "clock_artifact": false,
+   "loadavg": 10.99,
+   "digests": [
+    "1b8328e2cd3b29f0",
+    "3c52bacce6f0d237",
+    "6fcc8106ef2ad809",
+    "70aeb796e8d5342e",
+    "7940d8d7884c74fd",
+    "860aa7009de73624",
+    "c69e57fa4faf55d9",
+    "d472d5e294783c03"
+   ]
+  },
+  {
+   "arm": "cell",
+   "round": 1,
+   "t0": 1797495049.073338,
+   "t1": 1797495081.5512934,
+   "wall_s": 32.478,
+   "s_per_fold": 4.0597,
+   "main_cpu_s": 15.863,
+   "proc_cpu_s": 37.966,
+   "threads_per_fold": {
+    "MAIN": 1.984,
+    "native:python": 1.754,
+    "bzg-host": 0.867
+   },
+   "aiclk": 1237,
+   "clock_artifact": false,
+   "loadavg": 11.4,
+   "digests": [
+    "1b8328e2cd3b29f0",
+    "3c52bacce6f0d237",
+    "6fcc8106ef2ad809",
+    "70aeb796e8d5342e",
+    "7940d8d7884c74fd",
+    "860aa7009de73624",
+    "c69e57fa4faf55d9",
+    "d472d5e294783c03"
+   ]
   }
  ],
  "recycling_steps": 3,
@@ -259,6 +315,45 @@
    "round": 1,
    "eff_s_per_fold": 4.097,
    "block_mean": 4.0961
+  },
+  {
+   "arm": "cell",
+   "round": 1,
+   "eff_s_per_fold": 4.0598,
+   "block_mean": 4.059
   }
- ]
+ ],
+ "summary": {
+  "cell": {
+   "n": 4,
+   "eff_median_s_per_fold": 4.0617,
+   "median_s_per_fold": 4.059,
+   "mean_s_per_fold": 4.0609,
+   "main_cpu_per_fold": 2.019,
+   "proc_cpu_per_fold": 4.776,
+   "threads_per_fold": {
+    "MAIN": 2.02,
+    "native:python": 1.794,
+    "bzg-host": 0.813
+   },
+   "aiclk_median": 1237.0,
+   "digest_sets": 1
+  },
+  "cell+tt": {
+   "n": 4,
+   "eff_median_s_per_fold": 4.1281,
+   "median_s_per_fold": 4.1548,
+   "mean_s_per_fold": 4.1273,
+   "main_cpu_per_fold": 0.795,
+   "proc_cpu_per_fold": 4.805,
+   "threads_per_fold": {
+    "native:python": 3.155,
+    "MAIN": 0.795,
+    "bzg-host": 0.705
+   },
+   "aiclk_median": 1278.0,
+   "digest_sets": 1
+  }
+ },
+ "finished": "2026-12-17T08:11:23Z"
 }
