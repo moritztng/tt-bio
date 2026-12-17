@@ -196,6 +196,126 @@ ALWI void silu_poly_v_tile_pack(uint32_t idst) {
     PACK((_llk_math_eltwise_unary_sfpu_params_<false>(
         []() __attribute__((always_inline)) { ckernel::sfpu::_sig_rows_<V, true>(); }, idst, (int)VectorMode::RC)));
 }
+
+// Same as silu_poly_v_tile_pack without _llk_math_eltwise_unary_sfpu_start_'s STALLWAIT(STALL_SFPU, MATH),
+// so TRISC_PACK SFPU overlaps TRISC_MATH FPU on the opposite DST half, and with _sig_init_<V> hoisted by the caller.
+// Caller must wait on MATH_PACK with STALL_SFPU | STALL_CFG before invoking. Bit-identical to silu_poly_v_tile_pack.
+#if defined(TRISC_PACK) && defined(WS_PACK_SILU)
+namespace ckernel {
+namespace sfpu {
+template <uint32_t V>
+ALWI void _silu_poly_pack_nostall_(uint32_t idst) {
+    math::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(idst);
+    TTI_STALLWAIT(p_stall::STALL_SFPU, p_stall::CFGEXU);
+#pragma GCC unroll 0
+    for (int face = 0; face < 4; face++) {
+        _sig_rows_<V, true>();
+        math::inc_dst_addr<8>();
+        math::inc_dst_addr<8>();
+    }
+    TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::WAIT_SFPU);
+    math::clear_dst_reg_addr();
+}
+}  // namespace sfpu
+}  // namespace ckernel
+#endif
+
+#ifdef WS_PACK_SILU
+template <uint32_t V = 2>
+ALWI void silu_poly_v_init_pack() {
+    PACK((ckernel::sfpu::_sig_init_<V>()));
+}
+
+template <uint32_t V = 2>
+ALWI void silu_poly_v_tile_pack_nostall(uint32_t idst) {
+    PACK((ckernel::sfpu::_silu_poly_pack_nostall_<V>(idst)));
+}
+#endif
+
+#ifdef WS_SILU_LUT2
+// Blackhole SFPLUTFP32 6-entry TABLE1 piecewise-linear tanh(u) for silu(x) = u * tanh(u) + u, u = 0.5 * x.
+// TABLE1 breakpoints on |u| are [0, 0.5, 1.0, 1.5, 2.0, 3.0, inf] (|x| up to 6.0, saturated exact >= 6.0).
+// 5 SFPU instructions/row (vs ~19 for silu_poly6): N(0,2) rel_rms = 0.00309, max_abs = 0.0154, exact at x = 0.
+#if defined(TRISC_MATH) || (defined(TRISC_PACK) && defined(WS_PACK_SILU))
+namespace ckernel {
+namespace sfpu {
+ALWI void _lut2_load_imm32_(uint32_t dest, uint32_t val) {
+    TT_SFPLOADI(dest, 10, val & 0xFFFFu);
+    TT_SFPLOADI(dest, 8, (val >> 16) & 0xFFFFu);
+}
+
+ALWI void _silu_lut2_init_() {
+    sfpi::vConstFloatPrgm0 = 0.5f;
+    // TABLE1 breakpoints on |u| = |0.5*x|: [0, 0.5, 1.0, 1.5, 2.0, 3.0, inf] (|x| up to 6.0)
+    // Weighted fit to tanh(|u|) on each interval; exact at x = 0 and |x| >= 6.0 (N(0,2) rel_rms=0.00304, max=0.0148)
+    // A0=0.8989 (0x3B31), A1=0.5820 (0x38A8); B0=0.01831 (0x24B0), B1=0.1915 (0x3221)
+    _lut2_load_imm32_(0, 0x38A83B31u);
+    _lut2_load_imm32_(4, 0x322124B0u);
+    // A2=0.2783 (0x3474), A3=0.1141 (0x2F4E); B2=0.4956 (0x37EE), B3=0.7393 (0x39EA)
+    _lut2_load_imm32_(1, 0x2F4E3474u);
+    _lut2_load_imm32_(5, 0x39EA37EEu);
+    // A4=0.02776 (0x271B), A5=0.0 (0x7C00 in SFPLUTFP32 fp16); B4=0.9150 (0x3B52), B5=1.0 (0x3C00)
+    _lut2_load_imm32_(2, 0x7C00271Bu);
+    _lut2_load_imm32_(6, 0x3C003B52u);
+}
+
+template <int D>
+ALWI void _silu_lut2_row_() {
+    constexpr uint32_t off = 2 * D;
+    // L3 = u = 0.5 * x; L7 = tanh(u) via SFPLUTFP32 TABLE1 | SGN_RETAIN (mod0=6); L3 = u * L7 + u.
+    TTI_SFPLOAD(p_sfpu::LREG3, 0, ADDR_MOD_7, off);
+    TTI_SFPMUL(p_sfpu::LREG3, 12, p_sfpu::LCONST_0, p_sfpu::LREG3, 0);
+    TTI_SFPLUTFP32(p_sfpu::LREG7, 6);
+    TTI_SFPMAD(p_sfpu::LREG3, p_sfpu::LREG7, p_sfpu::LREG3, p_sfpu::LREG3, 0);
+    TTI_SFPSTORE(p_sfpu::LREG3, 0, ADDR_MOD_7, off);
+}
+
+template <int ITERATIONS = 8>
+__attribute__((always_inline)) inline void _silu_lut2_rows_() {
+    static_assert(ITERATIONS == 8);
+    _silu_lut2_row_<0>();
+    _silu_lut2_row_<1>();
+    _silu_lut2_row_<2>();
+    _silu_lut2_row_<3>();
+    _silu_lut2_row_<4>();
+    _silu_lut2_row_<5>();
+    _silu_lut2_row_<6>();
+    _silu_lut2_row_<7>();
+}
+
+#if defined(TRISC_PACK) && defined(WS_PACK_SILU)
+ALWI void _silu_lut2_pack_nostall_(uint32_t idst) {
+    math::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(idst);
+    TTI_STALLWAIT(p_stall::STALL_SFPU, p_stall::CFGEXU);
+#pragma GCC unroll 0
+    for (int face = 0; face < 4; face++) {
+        _silu_lut2_rows_<8>();
+        math::inc_dst_addr<8>();
+        math::inc_dst_addr<8>();
+    }
+    TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::WAIT_SFPU);
+    math::clear_dst_reg_addr();
+}
+#endif
+}  // namespace sfpu
+}  // namespace ckernel
+#endif
+
+#ifdef WS_PACK_SILU
+ALWI void silu_lut2_init_pack() { PACK((ckernel::sfpu::_silu_lut2_init_())); }
+ALWI void silu_lut2_tile_pack_nostall(uint32_t idst) { PACK((ckernel::sfpu::_silu_lut2_pack_nostall_(idst))); }
+ALWI void silu_lut2_tile_pack(uint32_t idst) {
+    PACK((ckernel::sfpu::_silu_lut2_init_()));
+    PACK((_llk_math_eltwise_unary_sfpu_params_<false>(
+        []() __attribute__((always_inline)) { ckernel::sfpu::_silu_lut2_rows_<8>(); }, idst, (int)VectorMode::RC)));
+}
+#endif
+ALWI void silu_lut2_tile(uint32_t idst) {
+    MATH((ckernel::sfpu::_silu_lut2_init_()));
+    MATH((_llk_math_eltwise_unary_sfpu_params_<false>(
+        []() __attribute__((always_inline)) { ckernel::sfpu::_silu_lut2_rows_<8>(); }, idst, (int)VectorMode::RC)));
+}
+#endif
 #endif
 #ifdef TAIL_PG
 // round_bf16_rne_tile issued by the packer thread on the dest half it holds (triatt_tail's TAIL_PG).

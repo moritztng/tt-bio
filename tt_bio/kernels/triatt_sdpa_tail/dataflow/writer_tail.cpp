@@ -16,6 +16,18 @@
 #ifndef TAIL_ABL
 #define TAIL_ABL 0
 #endif
+#ifndef ZT_SPLIT
+#define ZT_SPLIT 0
+#endif
+#ifndef ZIN_PREFETCH
+#define ZIN_PREFETCH 0
+#endif
+#ifndef DEFERRED_GATE
+#define DEFERRED_GATE 0
+#endif
+#ifndef READ_PACE
+#define READ_PACE 0
+#endif
 
 void kernel_main() {
     constexpr uint32_t B = get_compile_time_arg_val(0);
@@ -36,6 +48,12 @@ void kernel_main() {
     constexpr auto g_args = TensorAccessorArgs<wo_args.next_compile_time_args_offset()>();
     constexpr auto zin_args = TensorAccessorArgs<g_args.next_compile_time_args_offset()>();
     constexpr auto zout_args = TensorAccessorArgs<zin_args.next_compile_time_args_offset()>();
+#if ZT_SPLIT
+    constexpr uint32_t zt_ct_off = zout_args.next_compile_time_args_offset();
+    constexpr uint32_t ZT_GO_SEM_ID = get_compile_time_arg_val(zt_ct_off + 0);
+    constexpr uint32_t ZT_DONE_SEM_ID = get_compile_time_arg_val(zt_ct_off + 1);
+    constexpr uint32_t ZT_SPLIT_M = get_compile_time_arg_val(zt_ct_off + 2);
+#endif
 
     uint32_t aidx = 0;
     const uint32_t wo_addr = get_arg_val<uint32_t>(aidx++);
@@ -134,25 +152,47 @@ void kernel_main() {
     auto read_g = [&](uint32_t nb) {
 #if !(TAIL_ABL & 4)
         cb_reserve_back(cb_gate_in, Sq_chunk_t);
+#if !(TAIL_ABL & 256)
         uint32_t gp = get_write_ptr(cb_gate_in);
         const uint32_t g_base = (nb * NQH + nq) * g_stride_t + q0;
+        uint32_t pace_cnt = 0;
         for (uint32_t m = 0; m < Sq_chunk_t; ++m, gp += g_tb) {
             const uint32_t gm = m < valid_q_tiles ? m : 0;
             noc_async_read_page(g_base + gm, g_acc, gp);
+            if constexpr (READ_PACE > 0) {
+                if (++pace_cnt == READ_PACE) {
+                    noc_async_read_barrier();
+                    pace_cnt = 0;
+                }
+            }
         }
         noc_async_read_barrier();
+#else
+        (void)nb;
+#endif
         cb_push_back(cb_gate_in, Sq_chunk_t);
 #else
         (void)nb;
 #endif
     };
 
+#if ZT_SPLIT
+    volatile tt_l1_ptr uint32_t* zt_go_ptr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(ZT_GO_SEM_ID));
+    volatile tt_l1_ptr uint32_t* zt_done_ptr =
+        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(ZT_DONE_SEM_ID));
+    const uint32_t brisc_m_hi = (ZT_SPLIT_M < valid_q_tiles) ? ZT_SPLIT_M : valid_q_tiles;
+#else
+    const uint32_t brisc_m_hi = valid_q_tiles;
+#endif
 #ifdef ARCH_BLACKHOLE
     constexpr uint32_t TRID_AG = 1;
     constexpr uint32_t TRID_ZOUT = 2;
 #endif
     // Rows [b0, b0 + R) of z^T for q in [q_lo, q_hi), from the staging buffer at `stage`.
     auto send_zt = [&](uint32_t b0, uint32_t stage, uint32_t q_lo, uint32_t q_hi) {
+        if (q_lo >= q_hi) {
+            return;
+        }
         const uint32_t bt = b0 / 32;
         const uint32_t r0 = b0 % 32;
         const uint32_t off = ((r0 >> 4) * 2) * FACE + (r0 & 15) * ROW;
@@ -216,60 +256,128 @@ void kernel_main() {
             const uint32_t r = out_idx & (R - 1);
             const uint32_t blk = out_idx / R;
 #if !(TAIL_ABL & 8)
-#ifdef ARCH_BLACKHOLE
-            if (r == 0 && blk > 0) {
+            if (r == 0 && blk > 0 && brisc_m_hi > 0) {
                 // The buffer about to be refilled was last read by the packets of block blk - 1.
+#ifdef ARCH_BLACKHOLE
                 noc_async_write_flushed_with_trid(TRID_ZOUT);
-            }
 #else
-            if (r == 0 && blk > 0) {
                 noc_async_writes_flushed();
-            }
 #endif
+            }
             const uint32_t row_base = get_read_ptr(cb_z_out);
             const uint32_t stage = t_base + (blk & 1) * STAGE;
             // TAIL_ABL 128: skip the L1 transpose copy (bench only).
-            for (uint32_t m = 0; m < ((TAIL_ABL & 128) ? 0 : valid_q_tiles); ++m) {
+            for (uint32_t m = 0; m < ((TAIL_ABL & 128) ? 0 : brisc_m_hi); ++m) {
                 const uint32_t src_tile = row_base + m * tb;
-                const uint32_t dst_m = stage + m * (32 * 2 * SEG) + r * ROW;
-                for (uint32_t q = 0; q < 32; ++q) {
-                    const uint32_t s_addr = src_tile + ((q >> 4) * 2) * FACE + (q & 15) * ROW;
-                    const uint32_t d_addr = dst_m + q * (2 * SEG);
-                    const uint32_t* s0 = reinterpret_cast<const uint32_t*>(s_addr);
-                    const uint32_t* s1 = reinterpret_cast<const uint32_t*>(s_addr + FACE);
-                    uint32_t* d0 = reinterpret_cast<uint32_t*>(d_addr);
-                    uint32_t* d1 = reinterpret_cast<uint32_t*>(d_addr + SEG);
-                    uint32_t a0 = s0[0], a1 = s0[1], a2 = s0[2], a3 = s0[3];
-                    d0[0] = a0; d0[1] = a1; d0[2] = a2; d0[3] = a3;
-                    uint32_t a4 = s0[4], a5 = s0[5], a6 = s0[6], a7 = s0[7];
-                    d0[4] = a4; d0[5] = a5; d0[6] = a6; d0[7] = a7;
-                    uint32_t b0 = s1[0], b1 = s1[1], b2 = s1[2], b3 = s1[3];
-                    d1[0] = b0; d1[1] = b1; d1[2] = b2; d1[3] = b3;
-                    uint32_t b4 = s1[4], b5 = s1[5], b6 = s1[6], b7 = s1[7];
-                    d1[4] = b4; d1[5] = b5; d1[6] = b6; d1[7] = b7;
+                uint32_t d_addr = stage + m * (32 * 2 * SEG) + r * ROW;
+                for (uint32_t fh = 0; fh < 2; ++fh) {
+                    uint32_t s_addr = src_tile + fh * (2 * FACE);
+                    for (uint32_t q = 0; q < 16; ++q, s_addr += ROW, d_addr += 2 * SEG) {
+                        const uint32_t* s0 = reinterpret_cast<const uint32_t*>(s_addr);
+                        const uint32_t* s1 = reinterpret_cast<const uint32_t*>(s_addr + FACE);
+                        uint32_t* d0 = reinterpret_cast<uint32_t*>(d_addr);
+                        uint32_t* d1 = reinterpret_cast<uint32_t*>(d_addr + SEG);
+                        uint32_t a0 = s0[0], a1 = s0[1], a2 = s0[2], a3 = s0[3];
+                        d0[0] = a0; d0[1] = a1; d0[2] = a2; d0[3] = a3;
+                        uint32_t a4 = s0[4], a5 = s0[5], a6 = s0[6], a7 = s0[7];
+                        d0[4] = a4; d0[5] = a5; d0[6] = a6; d0[7] = a7;
+                        uint32_t b0 = s1[0], b1 = s1[1], b2 = s1[2], b3 = s1[3];
+                        d1[0] = b0; d1[1] = b1; d1[2] = b2; d1[3] = b3;
+                        uint32_t b4 = s1[4], b5 = s1[5], b6 = s1[6], b7 = s1[7];
+                        d1[4] = b4; d1[5] = b5; d1[6] = b6; d1[7] = b7;
+                    }
                 }
             }
             asm volatile("" ::: "memory");
-            if (blk > 0) {
-                const uint32_t per_row = valid_q_tiles * 32 / R;
+#endif
+#if ZT_SPLIT
+            noc_semaphore_wait_min(zt_done_ptr, out_idx + 1);
+#endif
+            // Pop cb_z_out BEFORE send_zt so compute's next run_wo_resid is never blocked on DRAM packets.
+            cb_pop_front(cb_z_out, Sq_chunk_t);
+#if !(TAIL_ABL & 8)
+            if (blk > 0 && brisc_m_hi > 0) {
+                const uint32_t per_row = brisc_m_hi * 32 / R;
                 send_zt(nb_out - r - R, t_base + ((blk - 1) & 1) * STAGE, r * per_row, (r + 1) * per_row);
             }
 #endif
-            cb_pop_front(cb_z_out, Sq_chunk_t);
         }
     };
 
-    // Startup prefetch: g(0) fills single-buffered cb_gate_in.
+    // Startup prefetch: g(0) (and g(1) under DEFERRED_GATE) fills cb_gate_in.
     read_g(local_batch_start);
+#if DEFERRED_GATE
+    if (local_batch_start + 1 < local_batch_end) {
+        read_g(local_batch_start + 1);
+    }
+#endif
 
     const uint32_t num_rows = local_batch_end - local_batch_start;
     for (uint32_t i = 0; i < num_rows; ++i) {
         const uint32_t nb = local_batch_start + i;
         if (i > 0) {
             cb_wait_front(cb_z_out, Sq_chunk_t);
+#if ZT_SPLIT
+            // Release NCRISC immediately so it copies+sends [brisc_m_hi, valid_q_tiles).
+            asm volatile("" ::: "memory");
+            *zt_go_ptr = i;
+#endif
+#if DEFERRED_GATE
+            // Under DEFERRED_GATE, compute pushes cb_z_out(nb-1) at Stage 1b of row (nb+1), ~0.50 ms
+            // before pushing cb_out(nb) at Stage 4. Drain finish_out(nb-1) right now during Stage 2-4
+            // so cb_z_out is already popped well before row (nb+2)'s Stage 1b Wo(nb) reserves it.
+            drain_zout_body(nb - 1, i - 1);
+#endif
         }
         cb_reserve_back(cb_z_in, Sq_chunk_t);
+#if ZIN_PREFETCH
+        // Issue z_in(nb) DRAM read early (overlaps with cb_out wait + AG on separate NOC_1 read channel).
+#if !(TAIL_ABL & 8)
+        {
+            uint32_t zp = get_write_ptr(cb_z_in);
+            const uint32_t z_row = (nb * St + q0) * NQH + nq;
+            uint32_t pace_cnt = 0;
+            for (uint32_t m = 0; m < Sq_chunk_t; ++m, zp += tb) {
+                const uint32_t zm = m < valid_q_tiles ? m : 0;
+                noc_async_read_page(z_row + zm * NQH, zin_acc, zp);
+                if constexpr (READ_PACE > 0) {
+                    if (++pace_cnt == READ_PACE && m + 1 < Sq_chunk_t) {
+                        noc_async_read_barrier();
+                        pace_cnt = 0;
+                    }
+                }
+            }
+        }
+#endif
+#endif
         cb_wait_front(cb_out, Sq_chunk_t);
+#if DEFERRED_GATE
+        const uint32_t next_g_nb = nb + 2;
+#else
+        const uint32_t next_g_nb = nb + 1;
+#endif
+        const bool need_g = (next_g_nb < local_batch_end);
+#if ZIN_PREFETCH && !(TAIL_ABL & 4)
+        // Compute already popped cb_gate_in(nb) before pushing cb_out(nb): prefetch g(next_g_nb) during AG(nb).
+        if (need_g) {
+            cb_reserve_back(cb_gate_in, Sq_chunk_t);
+#if !(TAIL_ABL & 256)
+            uint32_t gp = get_write_ptr(cb_gate_in);
+            const uint32_t g_base = (next_g_nb * NQH + nq) * g_stride_t + q0;
+            uint32_t pace_cnt = 0;
+            for (uint32_t m = 0; m < Sq_chunk_t; ++m, gp += g_tb) {
+                const uint32_t gm = m < valid_q_tiles ? m : 0;
+                noc_async_read_page(g_base + gm, g_acc, gp);
+                if constexpr (READ_PACE > 0) {
+                    if (++pace_cnt == READ_PACE && m + 1 < Sq_chunk_t) {
+                        noc_async_read_barrier();
+                        pace_cnt = 0;
+                    }
+                }
+            }
+#endif
+        }
+#endif
 
 #if !(TAIL_ABL & 2)
         const uint32_t src = get_read_ptr(cb_out);
@@ -335,28 +443,45 @@ void kernel_main() {
         noc_async_write_barrier();
 #endif
 
-        // Single-barrier read of g(nb + 1) and z_in(nb) into already-reserved cb_z_in.
-        const bool need_g = (nb + 1 < local_batch_end);
+        // Single-barrier read of g(next_g_nb) and z_in(nb) into already-reserved cb_z_in (when not prefetched).
+#if !ZIN_PREFETCH
 #if !(TAIL_ABL & 4)
         if (need_g) {
             cb_reserve_back(cb_gate_in, Sq_chunk_t);
+#if !(TAIL_ABL & 256)
             uint32_t gp = get_write_ptr(cb_gate_in);
-            const uint32_t g_base = ((nb + 1) * NQH + nq) * g_stride_t + q0;
+            const uint32_t g_base = (next_g_nb * NQH + nq) * g_stride_t + q0;
+            uint32_t pace_cnt = 0;
             for (uint32_t m = 0; m < Sq_chunk_t; ++m, gp += g_tb) {
                 const uint32_t gm = m < valid_q_tiles ? m : 0;
                 noc_async_read_page(g_base + gm, g_acc, gp);
+                if constexpr (READ_PACE > 0) {
+                    if (++pace_cnt == READ_PACE) {
+                        noc_async_read_barrier();
+                        pace_cnt = 0;
+                    }
+                }
             }
+#endif
         }
 #endif
 #if !(TAIL_ABL & 8)
         uint32_t zp = get_write_ptr(cb_z_in);
         const uint32_t z_row = (nb * St + q0) * NQH + nq;
+        uint32_t z_pace_cnt = 0;
         for (uint32_t m = 0; m < Sq_chunk_t; ++m, zp += tb) {
             const uint32_t zm = m < valid_q_tiles ? m : 0;
             noc_async_read_page(z_row + zm * NQH, zin_acc, zp);
+            if constexpr (READ_PACE > 0) {
+                if (++z_pace_cnt == READ_PACE) {
+                    noc_async_read_barrier();
+                    z_pace_cnt = 0;
+                }
+            }
         }
 #endif
-#if !(TAIL_ABL & 4) || !(TAIL_ABL & 8)
+#endif
+#if (!(TAIL_ABL & 4) && !(TAIL_ABL & 256)) || !(TAIL_ABL & 8)
         noc_async_read_barrier();
 #endif
 #if !(TAIL_ABL & 4)
@@ -366,15 +491,23 @@ void kernel_main() {
 #endif
         cb_push_back(cb_z_in, Sq_chunk_t);
 
+#if !DEFERRED_GATE
         if (i > 0) {
             drain_zout_body(nb - 1, i - 1);
         }
+#endif
     }
 
     cb_wait_front(cb_z_out, Sq_chunk_t);
+#if ZT_SPLIT
+    asm volatile("" ::: "memory");
+    *zt_go_ptr = num_rows;
+#endif
     drain_zout_body(local_batch_end - 1, num_rows - 1);
     if constexpr (ZT_OUT != 0) {
-        send_zt(local_batch_end - R, t_base + (((num_rows - 1) / R) & 1) * STAGE, 0, valid_q_tiles * 32);
+        if (brisc_m_hi > 0) {
+            send_zt(local_batch_end - R, t_base + (((num_rows - 1) / R) & 1) * STAGE, 0, brisc_m_hi * 32);
+        }
     }
 #ifdef ARCH_BLACKHOLE
     noc_async_write_barrier_with_trid(TRID_ZOUT);

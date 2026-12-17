@@ -95,6 +95,9 @@ _TRIATT_WHOLE_REFUSED: dict = {}
 # The same for the always-blocked path (above SEQ_LEN_MORE_CHUNKING): shapes whose 512-row block
 # DRAM refused, and the block they settled at.
 _TRIATT_BLOCK_REFUSED: dict = {}
+# Skip constructing and adding an all-zero additive attn_mask when mask_1d is all-ones (bit-exact);
+# False restores the old zero-add path for A/B.
+SKIP_ZERO_ATTN_MASK = True
 # Cap on OPM's per-I-block matmul result, which is (rows*c_a, c_b*tokens) in bf16 and therefore
 # grows with the SQUARE of the token count at fixed `rows`. At OPM_CHUNK_SIZE=256 and 992 padded
 # tokens that single tensor is 520093696 B -- which is exactly, to the byte, the allocation 9i3p
@@ -1127,7 +1130,7 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
           "trimul_t2w", "narrow_bw16", "ws_l1dest", "opm_jd", "trimul_gin_hifi2", "trimul_gin_b8",
           "ef2_bit_draw", "ef2_pair_init", "ef2_lm_combine", "ef2_relpos_lookup",
           "ef2_atom_ffn_split", "dit_hifi2", "dit_qsplit", "dit_qbox", "dit_mask_bf16", "dit_mask_chain", "dit_mask_mcast", "dit_kv_res", "dit_mask_dest", "dit_adaln_m5", "trimul_t1b8", "trimul_t1_c256", "trimul_t1_c384", "trimul_t1_c320", "trimul_t1_c448", "trimul_t1_c512",
-          "dit_shoist", "triatt_ln", "apb_ln", "ws_lofi", "ws_chain", "ws_resid2", "ws_hsplit", "dit_kc", "dit_mask16", "trimul_sig6", "trimul_gin_fuse",
+          "dit_shoist", "triatt_ln", "apb_ln", "ws_lofi", "ws_lut2", "ws_chain", "ws_resid2", "ws_hsplit", "dit_kc", "dit_mask16", "trimul_sig6", "trimul_gin_fuse",
           "dit_cond_jit", "relp_gather", "apb_cat", "dit_qkvf", "trimul_bres", "atomp_dev", "ie_dev", "lm_qk_chain",
           "lm_gate_ng", "lm_sdpa_stock", "lm_ln_stock", "lm_k64", "lm_linear", "triatt_hifi2", "dit_cond_jcat", "triatt_lofi", "triatt_k1", "ef2_atom_rope", "trunk_hifi2", "dit_sigf32",
           "triatt_ln_b8", "triatt_ln_b8g", "trimul_t1w8", "atom_l1", "trimul_gin_w8", "dit_l1", "opm_b8cfg", "trimul_bres_bh", "ws_psilu",
@@ -1166,7 +1169,7 @@ UNGRADED_LEVERS = frozenset({"atom_mod", "triatt_tail_pg", "trimul_t1b8_near", "
                              "ef2_bit_draw", "ef2_pair_init", "ef2_lm_combine",
                              "ef2_relpos_lookup", "ef2_atom_ffn_split", "dit_hifi2", "dit_qsplit", "dit_qbox", "dit_mask_bf16", "dit_mask_chain", "dit_mask_mcast", "dit_mask_dest", "dit_adaln_m5",
                              "trimul_t1b8", "trimul_t1_c256", "trimul_t1_c384", "trimul_t1_c320", "trimul_t1_c448", "trimul_t1_c512",
-                             "dit_shoist", "triatt_ln", "apb_ln", "ws_lofi", "ws_chain", "ws_resid2", "ws_hsplit", "dit_kc", "dit_mask16", "trimul_sig6", "trimul_gin_fuse",
+                             "dit_shoist", "triatt_ln", "apb_ln", "ws_lofi", "ws_lut2", "ws_chain", "ws_resid2", "ws_hsplit", "dit_kc", "dit_mask16", "trimul_sig6", "trimul_gin_fuse",
                              "dit_cond_jit", "relp_gather", "apb_cat", "dit_qkvf", "triatt_hifi2", "dit_cond_jcat",
                              "triatt_lofi", "triatt_k1", "ef2_atom_rope", "trunk_hifi2", "dit_sigf32", "triatt_ln_b8",
                              "triatt_ln_b8g", "trimul_t1w8", "trimul_gin_w8", "opm_b8cfg", "trimul_bres_bh", "ws_psilu",
@@ -14669,7 +14672,7 @@ class TriangleAttention(Module):
             # The mask add is hoisted above the projection so the fold below sees the bias the
             # attention actually uses; without the fold this is the same tensor, one line earlier.
             if attn_mask is not None:
-                tb_masked = ttnn.add(triangle_bias, attn_mask)
+                tb_masked = ttnn.add(triangle_bias, attn_mask, memory_config=triangle_bias.memory_config())
                 ttnn.deallocate(triangle_bias)
                 triangle_bias = tb_masked
             # ROOF Phase A: the qkv projection folded into the SDPA. When it takes the call the
@@ -16438,6 +16441,7 @@ def ws_swiglu(x, norm_weight, norm_bias, ckc, parts, resid=None):
     if lever("ws_lofi") and lofi_allowed():   # LoFi drops the low bits of every operand
         fid = ttnn.MathFidelity.LoFi
     ps = lever("ws_psilu") if WS_PSILU is None else bool(WS_PSILU)   # silu on the packer, overlapping the matmuls; bit-identical
+    sp = 3 if (lever("ws_lut2") and not is_wormhole()) else None     # Blackhole SFPLUTFP32 LUT2 silu (silu_poly=3)
     if (resid is x and len(parts) > 1 and not acc and lever("ws_hsplit")
             and _pair_ws.hsplit_eligible(x, parts, (norm_weight, norm_bias, 1e-5))):
         return _pair_ws.pair_swiglu_hsplit(x, parts, (norm_weight, norm_bias, 1e-5), fid, pack_silu=ps)
@@ -16451,7 +16455,7 @@ def ws_swiglu(x, norm_weight, norm_bias, ckc, parts, resid=None):
         return None
     if (((resid is None and lever("ws_ln")) or (resid is x and lever("ws_ln_resid"))) and len(parts) == 1
             and _pair_ws.eligible(x, *parts[0], ln=(norm_weight, norm_bias), l1acc=acc, resid=resid)):
-        out = _pair_ws.pair_swiglu(x, *parts[0], fid, ln=(norm_weight, norm_bias, 1e-5), l1acc=acc, pack_silu=ps,
+        out = _pair_ws.pair_swiglu(x, *parts[0], fid, silu_poly=sp, ln=(norm_weight, norm_bias, 1e-5), l1acc=acc, pack_silu=ps,
                                    resid=resid)
         # generic_op hands back a new handle over resid's buffer; the caller owns (and frees) its own
         return out if resid is None else resid
@@ -16465,28 +16469,28 @@ def ws_swiglu(x, norm_weight, norm_bias, ckc, parts, resid=None):
     out = None
     if resid2:
         # x_norm stands in for the partial's layout, as under ws_chain below.
-        out = _pair_ws.pair_swiglu(x_norm, *parts[0], fid, l1acc=acc, pack_silu=ps)
+        out = _pair_ws.pair_swiglu(x_norm, *parts[0], fid, silu_poly=sp, l1acc=acc, pack_silu=ps)
         for w12, w3 in parts[1:-1]:
-            _pair_ws.pair_swiglu(x_norm, w12, w3, fid, l1acc=acc, pack_silu=ps, resid=out)
-        _pair_ws.pair_swiglu(x_norm, *parts[-1], fid, l1acc=acc, pack_silu=ps, resid=resid, resid2=out)
+            _pair_ws.pair_swiglu(x_norm, w12, w3, fid, silu_poly=sp, l1acc=acc, pack_silu=ps, resid=out)
+        _pair_ws.pair_swiglu(x_norm, *parts[-1], fid, silu_poly=sp, l1acc=acc, pack_silu=ps, resid=resid, resid2=out)
         ttnn.deallocate(out)
         ttnn.deallocate(x_norm)
         return resid
     if resid is not None:
         for w12, w3 in parts:
-            _pair_ws.pair_swiglu(x_norm, w12, w3, fid, l1acc=acc, pack_silu=ps, resid=resid)
+            _pair_ws.pair_swiglu(x_norm, w12, w3, fid, silu_poly=sp, l1acc=acc, pack_silu=ps, resid=resid)
         ttnn.deallocate(x_norm)
         return resid
     if (len(parts) > 1 and lever("ws_chain")
             and all(_pair_ws.eligible(x_norm, w12, w3, l1acc=acc, resid=x_norm) for w12, w3 in parts[1:])):
         # x_norm stands in for t's layout: same padded shape (the transition is c -> c), bf16, TILE, DRAM.
-        out = _pair_ws.pair_swiglu(x_norm, *parts[0], fid, l1acc=acc, pack_silu=ps)
+        out = _pair_ws.pair_swiglu(x_norm, *parts[0], fid, silu_poly=sp, l1acc=acc, pack_silu=ps)
         for w12, w3 in parts[1:]:
-            _pair_ws.pair_swiglu(x_norm, w12, w3, fid, l1acc=acc, pack_silu=ps, resid=out)
+            _pair_ws.pair_swiglu(x_norm, w12, w3, fid, silu_poly=sp, l1acc=acc, pack_silu=ps, resid=out)
         ttnn.deallocate(x_norm)
         return out
     for w12, w3 in parts:
-        o = _pair_ws.pair_swiglu(x_norm, w12, w3, fid, l1acc=acc, pack_silu=ps)
+        o = _pair_ws.pair_swiglu(x_norm, w12, w3, fid, silu_poly=sp, l1acc=acc, pack_silu=ps)
         if out is None:
             out = o
         else:
@@ -21071,7 +21075,9 @@ class PairformerModule(TorchWrapper):
                 if pair_mask is None:
                     pair_mask = mask_1d[:, :, None] * mask_1d[:, None, :]
                 self._cache_set("mask_tt", self._from_torch(pair_mask))
-                attn_mask = self._from_torch((1 - mask_1d).unsqueeze(1).unsqueeze(1) * -1e9)
+                attn_mask = None if (SKIP_ZERO_ATTN_MASK and bool((mask_1d == 1).all().item())) else self._from_torch(
+                    (1 - mask_1d).unsqueeze(1).unsqueeze(1) * -1e9
+                )
                 self._cache_set("attn_mask_start_tt", attn_mask)
                 self._cache_set("attn_mask_end_tt", attn_mask)
             else:
@@ -21265,7 +21271,9 @@ class MiniformerModule(TorchWrapper):
             )
             self._cache_set(
                 "seq_mask_tt",
-                self._from_torch((1 - mask_1d).unsqueeze(1).unsqueeze(1) * -1e9),
+                None if (SKIP_ZERO_ATTN_MASK and bool((mask_1d == 1).all().item())) else self._from_torch(
+                    (1 - mask_1d).unsqueeze(1).unsqueeze(1) * -1e9
+                ),
             )
             self._first_forward_pass = False
 
@@ -23166,7 +23174,9 @@ class TrunkModule(TorchWrapper):
             mask_1d_pf = pad(mask_1d_pf, (0, seq_pad))
             pair_mask = pad(pair_mask, (0, seq_pad, 0, seq_pad))
         pf_mask_tt = self._from_torch(pair_mask)
-        pf_attn_tt = self._from_torch((1 - mask_1d_pf).unsqueeze(1).unsqueeze(1) * -1e9)
+        pf_attn_tt = None if (SKIP_ZERO_ATTN_MASK and bool((mask_1d_pf == 1).all().item())) else self._from_torch(
+            (1 - mask_1d_pf).unsqueeze(1).unsqueeze(1) * -1e9
+        )
 
         # ---- MSA masks (mirror MSAModule.forward: derived from padding only) ----
         if seq_pad:
