@@ -11,6 +11,8 @@ zone removed (CB traffic kept, so the program still runs to completion; its OUTP
   nomax   the row max (the max CB is pushed unwritten)
   noexp   the exp inside sub_exp (subtract, pack and partial sum kept)
   nosoft  all three: what the two matmuls and the plumbing cost alone
+  nomm    both matmuls (QK and PV)
+  bare    nosoft + nomm: the readers' K/V/bias stream, the writer and the CB plumbing alone
 
 Arms are captured as one trace each and replayed interleaved, AICLK sampled DURING.
 """
@@ -36,6 +38,8 @@ for p in (ROOT, ROOT / "perf", ROOT / "perf" / "other512", ROOT / "scripts" / "g
 MASK_ADD = "add_block_inplace(cb_qk_im, cb_mask_in, qk_chunk_tiles);"
 MAX_CALL = "alias_cur_max, alias_prev_max, processed_k_chunks > 0);"
 EXP_CALL = "iterations>(j, vector_mode_exp);"
+MM_SIG = "ALWI void matmul_blocks("
+MM_RESERVE = "cb_reserve_back(out_cb, output_num_tiles);"
 
 
 def patched_tree(stock: Path, zones: set[str]) -> Path:
@@ -55,6 +59,12 @@ def patched_tree(stock: Path, zones: set[str]) -> Path:
         i = src.index(EXP_CALL)
         j = src.rindex("exp_tile<", 0, i)
         src = src[:j] + "(void)vector_mode_exp;" + src[i + len(EXP_CALL):]
+    if "nomm" in zones:
+        # Both matmuls: consume the inputs, push the output CB unwritten, pop in1 as the real body does.
+        i = src.index(MM_SIG)
+        j = src.index(MM_RESERVE, i) + len(MM_RESERVE)
+        src = src[:j] + ("\n    cb_wait_front(in0_cb, M * K); cb_push_back(out_cb, output_num_tiles);"
+                         " cb_pop_front(in1_cb, K * N); return;") + src[j:]
     tag = hashlib.sha1(src.encode()).hexdigest()[:12]
     d = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "tt_bio" / "sdpa_zones" / tag
     if not (d / "compute/compute_common.hpp").exists():
@@ -73,7 +83,7 @@ def main() -> int:
     ap.add_argument("--head-dim", type=int, default=64)
     ap.add_argument("--reps", type=int, default=128, help="calls captured in one trace")
     ap.add_argument("--rounds", type=int, default=24)
-    ap.add_argument("--arms", default="base,nomask,nomax,noexp,nosoft")
+    ap.add_argument("--arms", default="base,nomask,nomax,noexp,nosoft,nomm,bare")
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
 
@@ -82,7 +92,8 @@ def main() -> int:
     import torch
     torch.set_grad_enabled(False)
     import ttnn
-    from clocksample import during
+    sys.path.insert(0, str(ROOT / "perf" / "bzg_census_ship"))
+    from lanes_bubble import SubprocessSampler
     import tt_bio.tenstorrent as T
     import tt_bio.sdpa_generic as SG
     from tt_bio import boltz2 as B2
@@ -113,7 +124,8 @@ def main() -> int:
     orig_kdir, caches = SG._kdir, []
     names, traces, kept, errors = [], {}, {}, {}
     for name in a.arms.split(","):
-        zones = set() if name == "base" else ({"nomask", "nomax", "noexp"} if name == "nosoft" else {name})
+        groups = {"nosoft": {"nomask", "nomax", "noexp"}, "bare": {"nomask", "nomax", "noexp", "nomm"}}
+        zones = set() if name == "base" else groups.get(name, {name})
         tree = stock if name == "base" else patched_tree(stock, zones)
         SG._kdir = lambda _t=tree: _t
         caches.append(SG._CACHE)
@@ -141,7 +153,11 @@ def main() -> int:
     flush()
 
     legs = []
-    with during(period=0.25) as clk:
+    from tt_bio.runtime import umd_index_to_dev_node
+    chip = int(os.environ.get("TT_VISIBLE_DEVICES", "0").split(",")[0])
+    clk = SubprocessSampler(umd_index_to_dev_node()[chip], hz=20.0)
+    clk.start()
+    try:
         for r in range(a.rounds):
             for name in (names if r % 2 == 0 else names[::-1]):
                 ttnn.synchronize_device(dev)
@@ -149,9 +165,13 @@ def main() -> int:
                 ttnn.execute_trace(dev, traces[name], cq_id=0, blocking=False)
                 ttnn.synchronize_device(dev)
                 legs.append((name, 1e3 * (time.perf_counter() - t0) / a.reps))
+    finally:
+        clk.stop()
     for tid in traces.values():
         ttnn.release_trace(dev, tid)
-    out["clock_line"] = clk.line()
+    mhz = sorted(r[1] for r in clk.rows)
+    out["clock"] = (dict(n=len(mhz), aiclk_med=mhz[len(mhz) // 2], aiclk_min=mhz[0], aiclk_max=mhz[-1],
+                         W_mean=round(statistics.mean(r[2] for r in clk.rows), 1)) if mhz else "NOT SAMPLED")
     out["legs"] = [[n, round(ms, 4)] for n, ms in legs]
     med = {n: statistics.median(ms for nm, ms in legs if nm == n) for n in names}
     out["ms_per_call"] = {n: round(v, 4) for n, v in med.items()}
@@ -161,7 +181,7 @@ def main() -> int:
     out["finished"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     flush()
     print("TIMING", json.dumps({k: out[k] for k in ("ms_per_call", "zone_ms_per_call", "zone_s_per_fold",
-                                                    "clock_line")}), flush=True)
+                                                    "clock")}), flush=True)
     return 0
 
 
