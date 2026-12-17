@@ -18603,6 +18603,10 @@ class ConditionedTransitionBlock(Module):
         self.output_projection_weight = self.torch_to_tt("output_projection.0.weight")
         self.output_projection_bias = self.torch_to_tt("output_projection.0.bias")
         self._w8 = LazyWeights()
+        self._s_o = None
+        self._s_o_src = None
+        self._s_o_sig = False
+        account_state.register(self.drop)
 
     def _dit_w8_on(self):
         return (not self.atom_level and self.b_to_a_weight.dtype == ttnn.bfloat16
@@ -18616,10 +18620,6 @@ class ConditionedTransitionBlock(Module):
                 self._w8[name] = ttnn.typecast(tensor, ttnn.bfloat8_b)
             return self._w8[name]
         return tensor
-        self._s_o = None
-        self._s_o_src = None
-        self._s_o_sig = False
-        account_state.register(self.drop)
 
     def drop(self):
         """Free the kept atom transition output gate (`tt_bio.account_state`)."""
