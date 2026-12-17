@@ -227,7 +227,7 @@ def test_boltz2_mode_sets_name_only_known_levers():
                                                     "dit_shard", "dit_fc123g", "atom_mod", "dit_tl1"}
     assert B.WH_LEVERS_NORMAL <= B.WH_LEVERS_FAST
     assert B.BH_LEVERS_NORMAL <= B.BH_LEVERS_FAST
-    assert B.BH_LEVERS_FAST - B.BH_LEVERS_NORMAL == {"acc_off", "opm_b8", "trimul_gin", "ie_dev",
+    assert B.BH_LEVERS_FAST - B.BH_LEVERS_NORMAL == {"acc_off", "trimul_bres_bh", "opm_b8", "trimul_gin", "ie_dev",
                                                      "dit_chunk", "dit_hifi2", "dit_mask8", "small_mm"}
     assert not ({"diffusion_bf16", "dit_sdpa", "atom_sdpa"} & (B.LEVERS_FAST | B.WH_LEVERS_FAST | B.BH_LEVERS_FAST))
 
