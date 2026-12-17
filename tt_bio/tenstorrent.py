@@ -19113,6 +19113,12 @@ class DiffusionTransformer(Module):
         """`dit_cond_grid`: the sigmoid conditioning linears' core grid (none: ttnn's own pick)."""
         return dict(core_grid=CORE_GRID_MAIN) if lever("dit_cond_grid") else {}
 
+    @staticmethod
+    def _cond_sig(ckc, grid):
+        """The conditioning linears' sigmoid: `mm_sigmoid`'s fp32 one only on an explicit `grid`. On ttnn's own pick
+        the activation is not fused, and `_SIGMOID_F32` run as a separate pass is wrong (0.76 max error, D3b')."""
+        return mm_sigmoid(ckc) if grid else "sigmoid"
+
     def _cond_ckc(self):
         """The conditioning projections' kernel config: HiFi2 under `dit_cond_hifi2`, in the hoisted block and in
         `cond_steps` alike, else the module's own."""
@@ -19212,8 +19218,9 @@ class DiffusionTransformer(Module):
         shifts, sigmoid gates)` a layer, each [G, n, 1536] with the attention half first."""
         s_hat = ttnn.layer_norm(s, epsilon=1e-5, compute_kernel_config=self.compute_kernel_config)
         ckc, grid = self._cond_ckc(), self._cond_grid()
+        sig = self._cond_sig(ckc, grid)
         lin = lambda x, w, b=None, act=None: ttnn.linear(  # noqa: E731
-            x, w, bias=b, compute_kernel_config=ckc, activation=mm_sigmoid(ckc) if act else None, **(grid if act else {}))
+            x, w, bias=b, compute_kernel_config=ckc, activation=sig if act else None, **(grid if act else {}))
         out = [(lin(s_hat, sw, sb, True), lin(s_hat, bw), lin(s, ow, ob, True))
                for sw, sb, bw, ow, ob in self._cond_weights_cat()]
         ttnn.deallocate(s_hat)
@@ -19298,9 +19305,10 @@ class DiffusionTransformer(Module):
                                     compute_kernel_config=self.compute_kernel_config)
             ckc = self._cond_ckc()
             grid = self._cond_grid()
+            sig = self._cond_sig(ckc, grid)
             if _B2_ADALN_ADDCMUL or lever("adaln_mod"):
                 sw, sb, bw = self._cond_weights_split()
-                o_ad = (ttnn.linear(s_hat, sw, bias=sb, compute_kernel_config=ckc, activation=mm_sigmoid(ckc), **grid),
+                o_ad = (ttnn.linear(s_hat, sw, bias=sb, compute_kernel_config=ckc, activation=sig, **grid),
                         ttnn.linear(s_hat, bw, compute_kernel_config=ckc))
             else:
                 o_ad = ttnn.linear(s_hat, adw, bias=adb, compute_kernel_config=ckc)
@@ -19308,7 +19316,7 @@ class DiffusionTransformer(Module):
             # `activation="sigmoid"` here is where both output projections' sigmoids go: the
             # attention one already carried it in its own linear, and the transition one moves
             # off its multiply, which is told not to re-apply it.
-            o_op = ttnn.linear(s, opw, bias=opb, compute_kernel_config=ckc, activation=mm_sigmoid(ckc), **grid)
+            o_op = ttnn.linear(s, opw, bias=opb, compute_kernel_config=ckc, activation=sig, **grid)
             cond_all = (o_ad, o_op)
 
         d = self.dim
@@ -19371,9 +19379,11 @@ class DiffusionTransformer(Module):
                         _SigTerms((w(sc, 1), w(sh, 1))), lambda: w(get_so(), 1), free_ad), live
             if jit is not None:
                 s_hat, wp = jit
-                ckc = self.compute_kernel_config
+                ckc, grid = self.compute_kernel_config, self._cond_grid()
+                sig = self._cond_sig(ckc, grid)
                 lin = lambda x, w, b=None, act=None: ttnn.linear(  # noqa: E731
-                    x, w, bias=b, compute_kernel_config=ckc, activation=mm_sigmoid(ckc) if act == "sigmoid" else act)
+                    x, w, bias=b, compute_kernel_config=ckc,
+                    **(dict(activation=sig, **grid) if act == "sigmoid" else dict(activation=act)))
                 if jcat:
                     sw, sb, bw, ow, ob = wp[i]
                     sc, sh, so = lin(s_hat, sw, sb, "sigmoid"), lin(s_hat, bw), lin(s, ow, ob, "sigmoid")
