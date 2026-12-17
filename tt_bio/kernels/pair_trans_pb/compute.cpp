@@ -13,6 +13,7 @@
 //     - rstd_1p_fast: eliminates cb_m1sq via ELWSUB(DEST_TO_SRCB), fuses clamp+eps+rsqrt
 //       into one VectorMode::C SFPU pass (faces 0 & 2 only).
 //     - LN1P: 0=2-pass LN, 1=1-pass + fused in-DST affine (COL+DEST_TO_SRCA for rstd),
+//             4=reduce-mean + centered variance + batched affine (one DRAM pass, exact E[z]),
 //             3=like 2 but rsqrt(mean(xc^2)) instead of rsqrt(E[z^2]-E[z]^2) (no cancellation),
 //             2=1-pass + batched affine (pack_tile_block, COL for rstd).
 //     - B_MODE: 0=interleaved 1x4, 1=in-DST gate (ws-style, no cb_fc2), 2=interleaved 2x2.
@@ -427,7 +428,7 @@ ALWI void rstd_1p_fast(uint32_t src_cb, uint32_t B, bool pop_src, bool pop_mean)
     if (pop_mean) cb_pop_front(cb_mean, B);
 }
 
-#if (LN1P == 0) || (HM && !PB_FOLD)
+#if (LN1P == 0) || (LN1P == 4) || (HM && !PB_FOLD)
 ALWI void row_mean_batch(uint32_t in, uint32_t out, uint32_t B, bool pop) {
     RECFG(in, cb_scaler);
     PRECFG(out);
@@ -589,8 +590,8 @@ ALWI void layer_norm_1p_indst(uint32_t src_cb, uint32_t g_cb, uint32_t b_cb, uin
 }
 #endif
 
-#if (LN1P == 2) || (LN1P == 3)
-#if LN1P == 3
+#if (LN1P == 2) || (LN1P == 3) || (LN1P == 4)
+#if (LN1P == 3) || (LN1P == 4)
 // rstd from the CENTERED values: rsqrt(mean(xc^2) + eps), where xc = z - mean(z) is already in L1.
 // rstd_1p_fast's E[z^2] - E[z]^2 subtracts two numbers whose ratio is 1 + (mu/std)^2, so it loses
 // log2(1 + (mu/std)^2) bits of the variance before the rsqrt ever runs. On real-MSA z that ratio is at most
@@ -618,8 +619,20 @@ ALWI void rstd_from_centered(uint32_t xc_cb, uint32_t B) {
     cb_push_back(cb_tmp, B * Kt);
     ones_mean_batch(cb_tmp, cb_var, B, /*pop_in=*/true);
 
-    // rstd = rsqrt(m2 + eps), same VectorMode::C layout rstd_1p_fast leaves behind
+    // rstd = rsqrt(m2 + eps), same VectorMode::C layout rstd_1p_fast leaves behind.
+    // FAST_RSQRT=2 swaps the hand-written SFPU rstd for the stock cb_eps add + rsqrt_tile the 2-pass path
+    // uses, so the custom rsqrt can be ruled in or out without changing anything else.
     cb_wait_front(cb_var, B);
+#if FAST_RSQRT == 2
+    RECFG(cb_var, cb_eps);
+    PRECFG(cb_rstd);
+    add_tiles_init(cb_var, cb_eps);
+    cb_reserve_back(cb_rstd, B);
+    tile_regs_acquire();
+    for (uint32_t b = 0; b < B; ++b) add_tiles(cb_var, cb_eps, b, 0, b);
+    rsqrt_tile_init();
+    for (uint32_t b = 0; b < B; ++b) rsqrt_tile(b);
+#else
     RECFG(cb_var, cb_var);
     PRECFG(cb_rstd);
     cb_reserve_back(cb_rstd, B);
@@ -628,6 +641,7 @@ ALWI void rstd_from_centered(uint32_t xc_cb, uint32_t B) {
     for (uint32_t b = 0; b < B; ++b) copy_tile(cb_var, b, b);
     rstd_1p_sfpu_init<EPS_BITS, (FAST_RSQRT != 0)>();
     for (uint32_t b = 0; b < B; ++b) rstd_1p_sfpu_vec_c<EPS_BITS, (FAST_RSQRT != 0)>(b);
+#endif
     tile_regs_commit();
     tile_regs_wait();
     pack_tile_block(0, cb_rstd, B);
@@ -642,9 +656,21 @@ ALWI void layer_norm_1p_batched(uint32_t src_cb, uint32_t g_cb, uint32_t b_cb, u
 #if LN1P == 2
     rstd_1p_fast(src_cb, B, /*pop_src=*/false, /*pop_mean=*/false);
     cb_wait_front(cb_rstd, B);
+#elif LN1P == 4
+    // E[z] by reduce, NOT by the ones-matmul: a matmul accumulates all Kt*32 channels across tiles inside
+    // DST and truncates the running sum, so E[z] carries a same-sign error ~2^-13 * |mu|. That is invisible
+    // while std ~ |mu| and fatal once std << |mu| (an empty-MSA fold). Everything else stays one-pass.
+    row_mean_batch(src_cb, cb_mean, B, /*pop=*/false);
+    cb_wait_front(cb_mean, B);
 #else
     ones_mean_batch(src_cb, cb_mean, B, /*pop_in=*/false);
 #endif
+#if LN1P == 4
+    // reduce leaves E[z] in column 0 only -> subtract it with the COL broadcast
+    stage_batch<B_SUB_COL>(src_cb, cb_mean, cb_xc, B);
+    cb_pop_front(cb_mean, B);
+    if (pop_src) cb_pop_front(src_cb, B * Kt);
+#else
     // Stage 1: sub(z, m1) -> cb_xc
     RECFG(src_cb, cb_mean);
     PRECFG(cb_xc);
@@ -662,7 +688,8 @@ ALWI void layer_norm_1p_batched(uint32_t src_cb, uint32_t g_cb, uint32_t b_cb, u
     cb_push_back(cb_xc, B * Kt);
     cb_pop_front(cb_mean, B);
     if (pop_src) cb_pop_front(src_cb, B * Kt);
-#if LN1P == 3
+#endif
+#if (LN1P == 3) || (LN1P == 4)
     cb_wait_front(cb_xc, B * Kt);
     rstd_from_centered(cb_xc, B);
     cb_wait_front(cb_rstd, B);
@@ -794,7 +821,7 @@ void kernel_main() {
         if constexpr (STAGE_MASK & 1) {
 #if LN1P == 1
             layer_norm_1p_indst(cb_xraw, cb_gamma, cb_beta, cb_x, B, /*pop_src=*/!(DO_RESID));
-#elif (LN1P == 2) || (LN1P == 3)
+#elif (LN1P == 2) || (LN1P == 3) || (LN1P == 4)
             layer_norm_1p_batched(cb_xraw, cb_gamma, cb_beta, cb_x, B, /*pop_src=*/!(DO_RESID));
 #else
             layer_norm_2p_batch(cb_xraw, cb_gamma, cb_beta, cb_x, B, /*pop_src=*/!(DO_RESID));
