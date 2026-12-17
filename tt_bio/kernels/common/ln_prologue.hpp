@@ -38,6 +38,13 @@
 #ifndef LN_STATS
 #define LN_STATS 0
 #endif
+// LN_GFOLD (trimul_in_t1 under lever trimul_t1_gfold): gamma is folded into every weight that reads the normalised row
+// (W' = diag(gamma) W, host side), and C::beta holds beta / gamma, so layer_norm_row skips the * gamma stage and adds
+// C::beta to the normalised tile: (x_hat + beta / gamma) @ W' == (x_hat * gamma + beta) @ W. One of the four Kt-tile
+// apply stages fewer. The rounding stays relative to the value packed, as it is today.
+#ifndef LN_GFOLD
+#define LN_GFOLD 0
+#endif
 // LN_BLK: channel tiles per dest acquire in layer_norm_row's eltwise stages (1 or 4, a half-sync fp32 dest holds 4).
 // Same ops on the same values in other dest slots, so bit-identical; a kernel opts in with the define.
 #ifndef LN_BLK
@@ -261,21 +268,26 @@ ALWI void layer_norm_row(uint32_t out, Pack pack) {
         cb_pop_front(C::tmp, C::Kt);
         return;
     }
+#if LN_GFOLD
+    constexpr uint32_t nrm = C::tmp;                      // gamma lives in the weights: + beta / gamma straight on x_hat
+#else
+    constexpr uint32_t nrm = C::xc;
     stage<C, MUL_ROW, LN_BLK>(C::tmp, C::gamma, C::xc);           // * gamma
     cb_pop_front(C::tmp, C::Kt);
     cb_wait_front(C::xc, C::Kt);
-    reconfig_data_format(C::xc, C::beta);                 // + beta, packed by the caller's hook
+#endif
+    reconfig_data_format(nrm, C::beta);                   // + beta, packed by the caller's hook
     pack_reconfig_data_format(out);
-    add_bcast_rows_init_short(C::xc, C::beta);
+    add_bcast_rows_init_short(nrm, C::beta);
     for (uint32_t i = 0; i < C::Kt; ++i) {
         tile_regs_acquire();
-        add_tiles_bcast_rows(C::xc, C::beta, i, i, 0);
+        add_tiles_bcast_rows(nrm, C::beta, i, i, 0);
         tile_regs_commit();
         tile_regs_wait();
         pack(i);
         tile_regs_release();
     }
-    cb_pop_front(C::xc, C::Kt);
+    cb_pop_front(nrm, C::Kt);
 }
 
 // RMSNorm, as ttnn.rms_norm: x * rsqrt(mean(x^2) + eps) * gamma, no centring and no beta. Same CBs

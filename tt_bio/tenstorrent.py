@@ -1095,6 +1095,9 @@ _FAST_MODE = False
 #                   assignment is collision free, channel-tile order 4, and the dual-cmd-buf non-posted TRID=1
 #                   write gather. Bit-identical to the IL=4 plan it replaces, 0.7730 ms a call against 0.8487
 #                   (probe_wave9.py at 1284 MHz). No gate fusion and no gather masking ride in it.
+#   trimul_t1_gfold T1's input LayerNorm gamma folded into Wp, Wg and Wg_out on the host and beta / gamma added in place
+#                   of beta, so the kernel runs three of its four apply stages. Exact in real arithmetic; the weights
+#                   take one more bf16 rounding, so it moves the digest and is grade-gated (state/bzg/ENERGYFOLD.md).
 #   trimul_t1_lut2z Blackhole-only T1 zero-leakage LUT2 sigmoid (s=0.60, exact zero for |x| >= 5.0) paired with fused
 #                   DST gate (trimul_t1_fgate), dual-cmd-buf non-posted TRID=1 write gather, and IL=16 on 12x9.
 #   trimul_tail_hifi2 the trimul tail's p GEMM at HiFi2; its LayerNorm and epilogue multiplies keep the trunk's
@@ -1166,7 +1169,8 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
            "dit_mmgate", "triatt_tail_t_pipe", "apb_sdpa", "apb_qkvf", "triatt_stream", "triatt_pack_grid", "triatt_tail_pg",
            "pwa_heads", "pwa_mm_hifi3", "pair_recycle", "triatt_sdpa_tail",
            "pair_ln", "pair_ln_hm", "apb_qkvf_bf16", "dit_w8", "dit_qkvf_h2",
-           "dit_ew_f32", "dit_sparse_a2t", "dit_cond_sh8", "atom_trans_gres", "pair_trans_pb", "pair_trans_pb_lofi", "diff_lanes")
+           "dit_ew_f32", "dit_sparse_a2t", "dit_cond_sh8", "atom_trans_gres", "pair_trans_pb", "pair_trans_pb_lofi", "diff_lanes",
+          "trimul_t1_gfold")
 # Named but in no shared mode set until their fold grade puts them in one. ESMFold2's own --fast set
 # (esmfold2_runtime.LEVERS_FAST) names trimul_b8in and the ef2_* switches, graded on ESMFold2's fold. AF2 names
 # triatt_tail_bias and pair_mm in its own set: graded on AF2-IG only, and each would reach any other
@@ -11548,7 +11552,8 @@ class TriangleMultiplication(Module):
         self._gp_gout_cache: dict[tuple[int, int], ttnn.Tensor] = {}
         self._gp_gated_cache: dict = {}
         self.mask01 = False   # the owner's word that every mask it passes holds only 0 and 1 (trimul_tail.t1_fgate)
-        self._t1_w = {}       # (trimul_t1w8, trimul_t1_gx groups or 0) -> T1's (wpT, wgT, bfp8 g_out or None), built on first use
+        self._t1_w = {}       # (trimul_t1w8, trimul_t1_gx groups or 0, trimul_t1_gfold) -> T1's (wpT, wgT, g_out or None,
+        #                       beta / gamma or None), built on first use
         self._settled: set = set()   # (cache, key) of the copies `settle_width_variants` has moved
         _TRIMULS.add(self)
         # The in-projection as device leaves, set only by `train_in_proj`. Inference never
@@ -11740,16 +11745,23 @@ class TriangleMultiplication(Module):
             TT1.T1_STATS[1] += 1
             TT1.T1_WHY["route"] = TT1.T1_WHY.get("route", 0) + 1
             return None
-        if (w8, gx) not in self._t1_w:
+        # trimul_t1_gfold: gamma rides in the three weights and beta / gamma replaces beta, so T1's layer_norm drops
+        # its * gamma stage (TT1.t1_gfold_weights), on both of T1's LayerNorm forms.
+        gf = lever("trimul_t1_gfold")
+        if (w8, gx, gf) not in self._t1_w:
             wpT, wgT, wgo = TT1.t1_host_weights(self._g_in_t.detach(), self._p_in_t.detach(),
                                                 self.weights["g_out.weight"].detach().t())
+            folded = gf and TT1.t1_gfold_weights(wpT, wgT, wgo, self.weights["norm_in.weight"].detach(),
+                                                 self.weights["norm_in.bias"].detach())
+            if folded:
+                wpT, wgT, wgo, bprime = folded
             if gx:
                 wpT, wgT = TT1.t1_pair_rows(wpT, gx), TT1.t1_pair_rows(wgT, gx)
-            up = lambda t: ttnn.from_torch(  # noqa: E731
-                t, layout=ttnn.TILE_LAYOUT, device=self.device,
-                dtype=ttnn.bfloat8_b if w8 else ttnn.bfloat16)
-            self._t1_w[(w8, gx)] = (up(wpT), up(wgT), up(wgo) if w8 else None)
-        wts = self._t1_w[(w8, gx)]
+            up = lambda t, dt=ttnn.bfloat8_b if w8 else ttnn.bfloat16: ttnn.from_torch(  # noqa: E731
+                t, layout=ttnn.TILE_LAYOUT, device=self.device, dtype=dt)
+            self._t1_w[(w8, gx, gf)] = (up(wpT), up(wgT), up(wgo) if (w8 or folded) else None,
+                                        up(bprime, ttnn.bfloat16) if folded else None)
+        wts = self._t1_w[(w8, gx, gf)]
         fold = mask is not None and TT1.t1_mask_ok(mask, x)
         if T1_MASK01_AUDIT and fold and self.mask01:
             TT1.t1_mask01_audit(mask)
@@ -11758,11 +11770,12 @@ class TriangleMultiplication(Module):
             ckc = (ttnn.MathFidelity.HiFi2,) + ckc[1:]
         run = TT1.fused_in_ln_pairs if gx else TT1.fused_in_ln
         outs = run(
-            x, self.in_norm_weight, self.in_norm_bias, *wts[:2], wts[2] or self.g_out_weight,
+            x, self.in_norm_weight, wts[3] or self.in_norm_bias, *wts[:2], wts[2] or self.g_out_weight,
             ckc, tuple(COMPUTE_GRID_MAIN),
             mask=mask if fold else None, b8=lever("trimul_t1b8") and (mask is None or fold), g8=lever("trimul_t1g8"),
             fg=lever("trimul_t1_fgate"), sp=lever("trimul_t1split"), stats=stats,
-            mask01=self.mask01 and lever("trimul_t1_fgmask"), b8_near=lever("trimul_t1b8_near"))
+            mask01=self.mask01 and lever("trimul_t1_fgmask"), b8_near=lever("trimul_t1b8_near"),
+            gfold=wts[3] is not None)
         if outs is None:
             return None
         if gx:   # (None, None, g_out, fold, groups, the generator yielding each group's (a, b))

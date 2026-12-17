@@ -277,6 +277,10 @@ ALWI void layer_norm_batch_4(uint32_t b0) {
     cb_pop_front(cb_xc, MK);
     cb_pop_front(cb_rstd, Mb);
 
+#if LN_GFOLD
+    constexpr uint32_t nrm = cb_tmp;   // gamma is in the weights (ln_prologue.hpp LN_GFOLD): + beta / gamma on x_hat
+#else
+    constexpr uint32_t nrm = cb_xc;
     cb_wait_front(cb_tmp, MK);
     reconfig_data_format(cb_tmp, cb_gamma);
     pack_reconfig_data_format(cb_xc);
@@ -297,23 +301,24 @@ ALWI void layer_norm_batch_4(uint32_t b0) {
     }
     cb_push_back(cb_xc, MK);
     cb_pop_front(cb_tmp, MK);
+#endif
 
-    cb_wait_front(cb_xc, MK);
-    reconfig_data_format(cb_xc, cb_beta);
+    cb_wait_front(nrm, MK);
+    reconfig_data_format(nrm, cb_beta);
     pack_reconfig_data_format(xn_cb);
-    add_bcast_rows_init_short(cb_xc, cb_beta);
+    add_bcast_rows_init_short(nrm, cb_beta);
     for (uint32_t mi = 0; mi < Mb; ++mi) {
         for (uint32_t i0 = 0; i0 < Kt; i0 += 4) {
             const uint32_t n = Kt - i0 < 4 ? Kt - i0 : 4;
             tile_regs_acquire();
-            for (uint32_t j = 0; j < n; ++j) add_tiles_bcast_rows(cb_xc, cb_beta, mi * Kt + i0 + j, i0 + j, j);
+            for (uint32_t j = 0; j < n; ++j) add_tiles_bcast_rows(nrm, cb_beta, mi * Kt + i0 + j, i0 + j, j);
             tile_regs_commit();
             tile_regs_wait();
             for (uint32_t j = 0; j < n; ++j) pack_tile<true>(j, xn_cb, (i0 + j) * IL + b0 + mi);
             tile_regs_release();
         }
     }
-    cb_pop_front(cb_xc, MK);
+    cb_pop_front(nrm, MK);
 }
 #endif
 
