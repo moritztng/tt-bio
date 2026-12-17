@@ -34,6 +34,8 @@ def main() -> int:
     ap.add_argument("--pairs", type=int, default=4)
     ap.add_argument("--off-knobs", required=True, help="K=V[,K=V]: triatt_sdpa_tail attributes for `off` arm")
     ap.add_argument("--timing-lock", default="/tmp/bzg-timing.lock")
+    ap.add_argument("--max-load", type=float, default=10.0)
+    ap.add_argument("--quiet-wait", type=float, default=1200.0)
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
     out_path = Path(a.out)
@@ -99,7 +101,7 @@ def main() -> int:
         return h.hexdigest()[:16]
 
     def coords_cat(preds):
-        return torch.cat([p["sample_atom_coords"].detach().float().cpu().reshape(-1) for p in preds])
+        return torch.cat([t.detach().float().cpu().reshape(-1) for p in preds for t in (p["coords"], p["z"])])
 
     off = {}
     for kv in a.off_knobs.split(","):
@@ -142,16 +144,31 @@ def main() -> int:
         out.setdefault("warm", []).append([name, w, d, list(stats)])
         print("warm", name, w, d, stats, flush=True)
     out["plddt"] = [round(float(p["complex_plddt"]), 6) for p in preds]
+    out["cache_cbs"] = {
+        str(k[-8:-1]): (sum(c.total_size for c in e["cbs"]) if e is not None else None)
+        for k, e in ST._CACHE.items()
+    }
     flush()
 
     lk = None
     if a.timing_lock:
         lk = open(a.timing_lock, "a")
         tw = time.time()
-        fcntl.flock(lk, fcntl.LOCK_EX)
+        while True:
+            if os.getloadavg()[0] < a.max_load:
+                fcntl.flock(lk, fcntl.LOCK_EX)
+                if os.getloadavg()[0] < a.max_load or time.time() - tw >= a.quiet_wait:
+                    break
+                fcntl.flock(lk, fcntl.LOCK_UN)
+            if time.time() - tw >= a.quiet_wait:
+                fcntl.flock(lk, fcntl.LOCK_EX)
+                break
+            time.sleep(10)
         out["lock_wait_s"] = round(time.time() - tw, 1)
-        arm("on"); run()
-        arm("off"); run()
+        out["lock_taken"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        out["loadavg_at_take"] = round(os.getloadavg()[0], 2)
+        print("lock_taken", out["lock_taken"], f"wait={out['lock_wait_s']}s", f"load={out['loadavg_at_take']}", flush=True)
+        flush()
     try:
         for i in range(a.pairs):
             for name in (("off", "on") if i % 2 == 0 else ("on", "off")):
@@ -177,6 +194,7 @@ def main() -> int:
         if lk is not None:
             fcntl.flock(lk, fcntl.LOCK_UN)
             lk.close()
+            out["lock_released"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
     deltas = []
     for i in range(a.pairs):
