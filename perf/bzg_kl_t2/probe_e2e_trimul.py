@@ -190,7 +190,10 @@ def main():
             "norm_out.weight": out_g, "norm_out.bias": out_b,
             "p_out.weight": wp_t.t().contiguous(), "g_out.weight": g_out_w.t().contiguous(),
         }
-        mod = TT.TriangleMultiplication(weights, ending=False, device=dev)
+        ckc_dev = ttnn.init_device_compute_kernel_config(
+            dev.arch(), math_fidelity=ttnn.MathFidelity.HiFi3, math_approx_mode=False,
+            fp32_dest_acc_en=True, packer_l1_acc=False)
+        mod = TT.TriangleMultiplication(False, TT.Weights(weights), ckc_dev, gated_move=True)
         T.T2_ZGATE_EXT = 2
         T.T2_ZGATE_FOLD = 1
         T.T2_ZGATE_FID = 3

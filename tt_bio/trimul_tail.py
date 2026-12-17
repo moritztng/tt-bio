@@ -1669,8 +1669,8 @@ def t2_zgate_eligible(x, out_w, out_b, wp, in_w, in_b, wg, resid, stats, ext_rst
         return "w_shape"
     if not (_vec_ok(out_w, 128) and _vec_ok(out_b, 128) and _vec_ok(in_w, 128) and _vec_ok(in_b, 128)):
         return "ln_vec"
-    rows = _rows(x)
-    if rows % 4 != 0:
+    row_tiles = _rows(x) // TILE
+    if row_tiles % 4 != 0:
         return "rows"
     B = xs[0] if len(xs) == 4 else 1
     st_cols = 64 if ext_rstd == 2 else 32
@@ -1693,7 +1693,7 @@ def _build_t2_zgate(x, resid, wp_f, wg_f, bp_f, bg_f, stats, grid, eps, ext_rstd
                     row_write):
     import struct
     kt, nt, mb = 4, 4, 4
-    nblocks = _rows(x) // mb
+    nblocks = (_rows(x) // TILE) // mb
     gx, gy = grid
     ncores = gx * gy
     core_grid = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(gx - 1, gy - 1))])
