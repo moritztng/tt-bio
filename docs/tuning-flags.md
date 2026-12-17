@@ -1111,6 +1111,16 @@ cross-chip CIF SHA-256 matches (chips 20 vs 21). Each sub-group (`pair_ln` + `pa
 passed the same normal grade alone. Together they take 0.154 s off an 8-fold batch of 512-token folds (5.159 to 4.999 s
 a fold paired median -0.1537 s across 4 interleaved ABBA pairs on chip 21 at 1318 MHz median, min 1168 / max 1350 MHz,
 loadavg 5.18 to 9.42, 0 declines).
+On Blackhole, every Boltz-2 pair transition with 128 channels and a 512-wide hidden layer also runs as one fused
+kernel (`pair_trans_pb`): LayerNorm, SwiGLU and the residual add in a single pass over `z`, and in the Pairformer
+the next `AttentionPairBias` LayerNorm and bias projection ride the same pass, so `z` is read once instead of three
+times. Graded on the normal bar across 11 complexes x 8 seeds (88 paired folds): DockQ -0.0045 [-0.0124, +0.0017],
+CA-lDDT -0.0005 [-0.0018, +0.0004], TM -0.0005 [-0.0034, +0.0023], pLDDT -0.0001 [-0.0009, +0.0008], ipTM +0.0060
+[-0.0029, +0.0183], same-seed top pose median 0.911 A against a 1.412 A seed floor, docking 48 of 88 both ways,
+0 non-finite. It takes about 0.03 s off an 8-fold batch of 512-token folds (paired mean -0.0292 s, 95 % bootstrap
+CI [-0.0538, -0.0060], 8 of 12 pairs negative, across 12 interleaved ABBA pairs on chip 16 at 1237-1256 MHz median
+AICLK, min 1143 MHz; 4.0362 to 3.9788 s a fold paired median in the 8-pair run). `pair_trans_pb_lofi` passed the
+same grade at LoFi but is not timed and stays off.
 In the traced Boltz-2 diffusion loop, coordinates stage to device as `ROW_MAJOR` bfloat16 and tilize on-device inside
 the captured trace (avoiding host 3-to-32 width padding every step), `weighted_rigid_align` uses a 3D `torch.bmm` fast
 path with hoisted mask weights, next-step CPU augmentation and Gaussian noise draws overlap with non-blocking device

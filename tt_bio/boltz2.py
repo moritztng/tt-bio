@@ -295,7 +295,7 @@ BH_LEVERS_NORMAL = LEVERS_NORMAL | {"triatt_tail", "adaln_mod", "transition_ws",
                                    "triatt_ln_b8", "triatt_ln_b8g", "transition_b8", "triatt_sdpa_tail", "triatt_lofi", "dit_gres",
                                    "dit_gres_n3", "dit_qbox", "dit_shard", "dit_fc123g", "atom_mod", "dit_tl1",
                                    "dit_cond_l1", "dit_act_l1", "pair_ln", "pair_ln_hm", "apb_qkvf_bf16", "ie_dev",
-                                   "dit_ew_f32", "dit_cond_sh8", "atom_trans_gres", "dit_bias8"}
+                                   "dit_ew_f32", "dit_cond_sh8", "atom_trans_gres", "dit_bias8", "pair_trans_pb"}
 # dit_bias8 (the token DiT bias in bfp8, staged only at 16-aligned lengths) in Blackhole normal: 44-fold full-size normal
 # grade PASS, DockQ -0.0022 [-0.0066, 0], same-seed pose median 0.000 A vs 1.686 A floor; 512-crop grade PASS, DockQ
 # -0.0038 [-0.0128, +0.0041], pose 2.437 A vs 7.297 A floor. B=8 cfcb_512 Galaxy chips 6, 7, 16 ABBA pairs at AICLK
