@@ -13,10 +13,11 @@ void kernel_main() {
     constexpr uint32_t KT = get_compile_time_arg_val(1);
     constexpr uint32_t NT = get_compile_time_arg_val(2);
     constexpr uint32_t NB = get_compile_time_arg_val(3);
+    constexpr uint32_t W_B = get_compile_time_arg_val(4);
     constexpr uint32_t NB_COUNT = NT / NB;
     constexpr uint32_t K_CHUNK = 2;
 
-    constexpr auto w_args = TensorAccessorArgs<4>();
+    constexpr auto w_args = TensorAccessorArgs<5>();
     constexpr auto x_args = TensorAccessorArgs<w_args.next_compile_time_args_offset()>();
     constexpr auto st_args = TensorAccessorArgs<x_args.next_compile_time_args_offset()>();
     constexpr uint32_t G = st_args.next_compile_time_args_offset();
@@ -50,8 +51,9 @@ void kernel_main() {
     uint32_t m = bm - b * MT;
 
     for (uint32_t u = 0; u < slice.num; ++u) {
-        const uint32_t k0 = starts[bm];
-        const uint32_t w_base = bm * KT + k0;
+        const uint32_t bm_w = (W_B == 1) ? m : bm;
+        const uint32_t k0 = starts[bm_w];
+        const uint32_t w_base = bm_w * KT + k0;
         const uint32_t x_base = (b * KT + k0) * NT + n_blk * NB;
 
         for (uint32_t k = 0; k < k_span; k += K_CHUNK) {

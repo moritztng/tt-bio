@@ -20,7 +20,7 @@ from .rne_add import _split_plan, _tile_count
 
 KERNEL_DIR = Path(__file__).resolve().parent / "kernels" / "dit_ew_f32"
 TILE = 32
-DEFAULT_GRAN = 8
+DEFAULT_GRAN = 1
 DEFAULT_NEWTON = 2
 TILE_BYTES = TILE * TILE * 2
 
@@ -42,8 +42,9 @@ def _dev_key(dev):
 
 
 def _cb(idx: int, core_grid, gran: int):
+    depth = max(4, 2 * gran)
     fmt = ttnn.CBFormatDescriptor(buffer_index=idx, data_format=ttnn.bfloat16, page_size=TILE_BYTES)
-    return ttnn.CBDescriptor(total_size=2 * gran * TILE_BYTES, core_ranges=core_grid, format_descriptors=[fmt])
+    return ttnn.CBDescriptor(total_size=depth * TILE_BYTES, core_ranges=core_grid, format_descriptors=[fmt])
 
 
 def _assign_tiles(device, num_tiles: int):
