@@ -76,7 +76,8 @@ def main() -> int:
             return out
         o = out[0] if isinstance(out, tuple) else out
         row = dict(idx=len(res["calls"]), pb=pb is not None, resid=bool(add_to_input),
-                   meta=m, site=site, inp=stats(x_t), out=stats(ttnn.to_torch(o).float()))
+                   meta=m, gz_meta=meta(self.norm_weight), bz_meta=meta(self.norm_bias),
+                   site=site, inp=stats(x_t), out=stats(ttnn.to_torch(o).float()))
         res["calls"].append(row)
         emit(row)
 
@@ -115,9 +116,11 @@ def main() -> int:
             s["rel64"] = float(d.pow(2).mean().sqrt() / ref.pow(2).mean().sqrt().clamp_min(1e-12))
             return s
 
-        def attempt(w12, w3d, label):
+        def attempt(w12, w3d, label, gzd=None, bzd=None):
             z2 = up(x_t)
-            o2 = PTPB.pair_trans_pb(z2, w12, w3d, self.norm_weight, self.norm_bias, grid,
+            o2 = PTPB.pair_trans_pb(z2, w12, w3d,
+                                    self.norm_weight if gzd is None else gzd,
+                                    self.norm_bias if bzd is None else bzd, grid,
                                     fidelity=ttnn.MathFidelity.HiFi2, resid=bool(add_to_input), pb=None)
             got = ttnn.to_torch(o2[0] if isinstance(o2, tuple) else o2).float()
             r = dict(arm=label, **score(got))
@@ -134,6 +137,14 @@ def main() -> int:
         tries.append(attempt(fresh[0], fresh[1], "B fresh weights, fresh z"))
         if cached is not None:
             tries.append(attempt(cached[0], cached[1], "C cached weights, fresh z, second run"))
+        # D: the one thing ztap2's correct replay did differently - gz/bz re-uploaded from host
+        # instead of the module's own device tensors.
+        C = int(x_t.shape[-1])
+        gz_d = up(ttnn.to_torch(self.norm_weight).reshape(1, 1, 1, C))
+        bz_d = up(ttnn.to_torch(self.norm_bias).reshape(1, 1, 1, C))
+        tries.append(attempt(fresh[0], fresh[1], "D fresh weights, fresh z, fresh gz/bz", gz_d, bz_d))
+        if cached is not None:
+            tries.append(attempt(cached[0], cached[1], "E cached weights, fresh z, fresh gz/bz", gz_d, bz_d))
 
         wcmp = {}
         if cached is not None:
