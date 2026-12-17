@@ -847,10 +847,6 @@ _FAST_MODE = False
 #                   (`sdpa_generic.box_split`) when that puts fewer rows on the busiest core than the factored split:
 #                   5 samples x 16 heads fill 80 of Blackhole's 110 cores, the boxes all of them. Each row keeps its
 #                   q chunk's keys in the same order, so expected bit-exact.
-#   dit_qmix        dit_qbox's box search also tries `sdpa_generic.box_split_mixed` (whole heads plus one-q-chunk head
-#                   strips in the same sample) and the 128-row q chunk when either puts fewer rows on the busiest core.
-#                   Boltz-2 at 8 samples x 16 heads x 512 tokens on 120 cores: 640 rows on 120 cores where dit_qbox
-#                   leaves 768 on 96. Placement only, expected bit-exact.
 #   dit_kc          `_sdpa32` / `_sdpa32_fused` on Wormhole take the full k chunk (256 at 512 tokens) instead of one
 #                   key tile. The PV product then accumulates k_chunk / 32 tiles in the fp32 dest, which is the
 #                   erratum dest_guard.py describes (rare -2/-4/-8 pixels); the rest of the fold runs unguarded
@@ -1165,7 +1161,7 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
            "dit_qkvf_h4", "dit_rec_at", "dit_rec_k", "dit_rec_g",
            "ws_ln_t1l1", "dit_gres", "dit_lean", "dit_gres_n3", "atom_kvw", "trimul_t1_stats", "trimul_t1_stats2", "pair_bias_fuse",
            "triatt_head_groups", "triatt_tail_free", "small_mm",
-           "apb_qkvg", "dit_q128", "dit_qmix", "pz_rows_dev", "trimul_t1_il4", "trimul_t1_il4g", "trimul_t2_wmc", "ws_hsplit_wmc", "ws_hsplit_seed", "ws_hsplit_mmred", "triatt_tail_wmc", "triatt_tail_zt",
+           "apb_qkvg", "dit_q128", "pz_rows_dev", "trimul_t1_il4", "trimul_t1_il4g", "trimul_t2_wmc", "ws_hsplit_wmc", "ws_hsplit_seed", "ws_hsplit_mmred", "triatt_tail_wmc", "triatt_tail_zt",
            "dit_mmgate", "triatt_tail_t_pipe", "apb_sdpa", "apb_qkvf", "triatt_stream", "triatt_pack_grid", "triatt_tail_pg",
            "pwa_heads", "pwa_mm_hifi3", "pair_recycle", "triatt_sdpa_tail",
            "pair_ln", "pair_ln_hm", "apb_qkvf_bf16",
@@ -3801,16 +3797,13 @@ def _sdpa32_chunks(dev, B: int, heads: int, n: int):
     q_chunk = 128 if big == 256 and lever("dit_qsplit") and rows(128) < rows(256) else big
     boxes = None
     if lever("dit_qbox"):
-        from .sdpa_generic import box_split, box_split_mixed
+        from .sdpa_generic import box_split
 
         def boxed(chunk):
-            cands = [box_split(B, heads, n // chunk, cores)]
-            if lever("dit_qmix"):
-                cands.append(box_split_mixed(B, heads, n // chunk, cores))
-            bs = min((c for c in cands if c), key=lambda c: c[0], default=None)
+            bs = box_split(B, heads, n // chunk, cores)
             return (bs[0] * chunk, bs[1]) if bs and bs[0] * chunk < rows(chunk) else (rows(chunk), None)
         best, boxes = boxed(q_chunk)
-        if big == 256 and q_chunk == 256 and (lever("dit_q128") or lever("dit_qmix")):
+        if big == 256 and q_chunk == 256 and lever("dit_q128"):
             r128, b128 = boxed(128)
             if r128 < best:
                 q_chunk, boxes = 128, b128

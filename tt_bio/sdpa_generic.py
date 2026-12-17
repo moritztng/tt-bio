@@ -614,38 +614,6 @@ def box_split(B: int, H: int, Q: int, cores: int):
     return best
 
 
-def box_split_mixed(B: int, H: int, Q: int, cores: int):
-    """(q chunks on the busiest core, per-core boxes) like `box_split`, mixing two box shapes inside each sample.
-
-    `box_split` gives every core of a sample the same shape, so at 8 samples x 16 heads x 4 q chunks on 120 cores its
-    best is 6 units a core on 96 cores. Here each sample keeps some heads whole (`g` heads x all Q chunks a box) and
-    cuts the rest into one-q-chunk strips of up to `m` heads, for the smallest busiest-core count `m` whose boxes fit
-    the grid: the same 8 x 16 x 4 takes 11 whole heads and four 5-head strips a sample, 120 boxes of at most 5 units.
-    Boxes are the kernels' own `(b, b_end, h, h_end, q, q_end)` ranges and every row keeps its q chunk's keys in the
-    same order, so only placement changes. A budget `m` below Q is skipped (a whole head would not fit it)."""
-    for m in range(max(1, -(-B * H * Q // cores)), H * Q + 1):
-        if Q > m:
-            continue
-        g = m // Q
-        best = None
-        for k in range(H + 1):
-            rest = H - k
-            s = -(-rest // m) if rest else 0
-            n = -(-k // g) + Q * s
-            if best is None or n < best[0]:
-                best = (n, k, s)
-        n, k, s = best
-        if B * n > cores:
-            continue
-        boxes = []
-        for b in range(B):
-            boxes += [(b, b + 1, h, min(h + g, k), 0, Q) for h in range(0, k, g)]
-            cuts = [k + (H - k) * i // s for i in range(s + 1)] if s else []
-            boxes += [(b, b + 1, h0, h1, q, q + 1) for q in range(Q) for h0, h1 in zip(cuts, cuts[1:])]
-        return max((b1 - b0) * (h1 - h0) * (q1 - q0) for b0, b1, h0, h1, q0, q1 in boxes), tuple(boxes)
-    return None
-
-
 def _mcast_pack(boxes, gx: int, gy: int, device):
     """Pack every multi-sample span sharing (b_cnt, h, h_end, q, q_end) into a disjoint 1D strip on the
     (gx, gy) grid, verifying physical bounding-box exclusivity on `device`. Returns (placed_boxes, mcast_info)

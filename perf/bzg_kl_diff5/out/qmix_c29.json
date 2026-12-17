@@ -1,0 +1,134 @@
+{
+ "machine": "DC16-2-BG-0103-u13-33",
+ "visible": "29",
+ "git": "",
+ "shape": {
+  "B": 8,
+  "N": 512,
+  "H": 16,
+  "DH": 64
+ },
+ "arms": {
+  "base": [],
+  "dit_qmix": [
+   "dit_qmix"
+  ],
+  "dit_q128": [
+   "dit_q128"
+  ]
+ },
+ "started": "2026-12-17T16:45:40Z",
+ "plans": {
+  "base": {
+   "q_chunk": 256,
+   "k_chunk": 256,
+   "grid": [
+    12,
+    10
+   ],
+   "cores": 120,
+   "boxes": 96,
+   "busiest_rows": 768
+  },
+  "dit_qmix": {
+   "q_chunk": 128,
+   "k_chunk": 256,
+   "grid": [
+    12,
+    10
+   ],
+   "cores": 120,
+   "boxes": 104,
+   "busiest_rows": 640
+  },
+  "dit_q128": {
+   "q_chunk": 256,
+   "k_chunk": 256,
+   "grid": [
+    12,
+    10
+   ],
+   "cores": 120,
+   "boxes": 96,
+   "busiest_rows": 768
+  }
+ },
+ "bit_identical_to_base": {
+  "base": true,
+  "dit_qmix": true,
+  "dit_q128": true
+ },
+ "max_abs_vs_base": {
+  "base": 0.0,
+  "dit_qmix": 0.0,
+  "dit_q128": 0.0
+ },
+ "clock_line": "CLOCK: NOT SAMPLED -- treat every timing here as unclocked",
+ "legs": [
+  [
+   "base",
+   0.1988
+  ],
+  [
+   "dit_qmix",
+   0.2002
+  ],
+  [
+   "dit_q128",
+   0.198
+  ],
+  [
+   "dit_q128",
+   0.199
+  ],
+  [
+   "dit_qmix",
+   0.1981
+  ],
+  [
+   "base",
+   0.1998
+  ],
+  [
+   "base",
+   0.199
+  ],
+  [
+   "dit_qmix",
+   0.1998
+  ],
+  [
+   "dit_q128",
+   0.1991
+  ],
+  [
+   "dit_q128",
+   0.2001
+  ],
+  [
+   "dit_qmix",
+   0.1986
+  ],
+  [
+   "base",
+   0.1999
+  ]
+ ],
+ "ms_per_call": {
+  "base": 0.1994,
+  "dit_qmix": 0.1992,
+  "dit_q128": 0.199
+ },
+ "delta_ms_per_call_vs_base": {
+  "base": 0.0,
+  "dit_qmix": -0.0002,
+  "dit_q128": -0.0004
+ },
+ "delta_s_per_fold_vs_base": {
+  "base": 0.0,
+  "dit_qmix": -0.0001,
+  "dit_q128": -0.0002
+ },
+ "loadavg": 1.34,
+ "finished": "2026-12-17T16:45:44Z"
+}
