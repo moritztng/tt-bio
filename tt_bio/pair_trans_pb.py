@@ -57,15 +57,24 @@ TRACE_CFG = 0         # 1 -> record every launch's derived configuration in LAST
 LAST: dict = {}
 
 
-def weights(w1: torch.Tensor, w2: torch.Tensor, w3: torch.Tensor, device, dtype=ttnn.bfloat16, half_w1: bool = True):
-    """Pack (w1, w2, w3) into resident DRAM TILE tensors (w12, w3), optionally pre-scaling w1 by 0.5."""
-    w1_s = (w1.float() * 0.5) if half_w1 else w1.float()
-    w12_pt = torch.cat([w1_s, w2.float()], dim=-1).contiguous()
+def weights(w1: torch.Tensor, w2: torch.Tensor, w3: torch.Tensor, device, dtype=ttnn.bfloat16, half_w1: bool = True,
+            gamma: torch.Tensor | None = None):
+    """Pack (w1, w2, w3) into resident DRAM TILE tensors (w12, w3), optionally pre-scaling w1 by 0.5. `gamma`
+    (lever pair_trans_pb_gfold): the LayerNorm's gamma folded into w1 and w2's input rows, float64 then one rounding,
+    so the kernel (PT_GFOLD) skips its * gamma stage and reads beta / gamma (gfold_bias) as beta."""
+    g = gamma.double().reshape(-1, 1) if gamma is not None else 1.0
+    w1_s = (w1.double() * g * (0.5 if half_w1 else 1.0)).float()
+    w12_pt = torch.cat([w1_s, (w2.double() * g).float()], dim=-1).contiguous()
     w3_pt = w3.float().contiguous()
     up = lambda t: ttnn.from_torch(
         t, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG,
     )
     return up(w12_pt), up(w3_pt)
+
+
+def gfold_ok(gamma: torch.Tensor) -> bool:
+    """Whether beta / gamma stays a bounded per-channel shift (Boltz-2's transition_z gamma: min 0.092)."""
+    return float(gamma.abs().min()) >= 1e-2
 
 
 def fold_pb_weights(gamma_pb: torch.Tensor, beta_pb: torch.Tensor, w_pb: torch.Tensor, device):
@@ -193,7 +202,7 @@ def _hm_step(pb_out, hm: int, m: int) -> int:
 def _build(z, w12, w3, gz, bz, z_out, pb_args, grid, fidelity, eps, kt, nh, ct, mt, hm,
            mb, j_chunk, rb, wb, r_pace, mcast, u_stride, b_mode, fc3_sep, mm2x2_fc3,
            ln1p, sq_bf16, all_bf16, w1_half, fast_rsqrt, gate_fid, fc1_fid, fc2_fid, fc3_fid,
-           pb_fid, mean_fid, pb_fold, do_resid):
+           pb_fid, mean_fid, pb_fold, do_resid, gfold=False):
     m = 1
     for d in list(z.padded_shape)[:-1]:
         m *= int(d)
@@ -293,6 +302,9 @@ def _build(z, w12, w3, gz, bz, z_out, pb_args, grid, fidelity, eps, kt, nh, ct, 
     ]
     if ABL:
         cdefs += [("ABL", str(ABL))]
+    if gfold:
+        assert ln1p in (2, 3, 4), "PT_GFOLD rides the batched affine"
+        cdefs += [("PT_GFOLD", "1")]
     compute = ttnn.KernelDescriptor(
         kernel_source=str(KERNEL_DIR / "compute.cpp"),
         source_type=src,
@@ -362,8 +374,10 @@ def pair_trans_pb(
     pb=None,
     pb_l1: bool = True,
     lofi: bool = False,
+    gfold: bool = False,
 ):
-    """Fused Transition(z) (+ optional APB._pair_bias)."""
+    """Fused Transition(z) (+ optional APB._pair_bias). `gfold`: w12 came from weights(gamma=) and `bz` is beta / gamma,
+    so the LayerNorm skips its * gamma stage."""
     from .tenstorrent import _PAIR_L1_CONSUMER_RESERVE, _l1_bank_share, is_wormhole
     if is_wormhole() or ops.taping():
         STATS[2] += 1
@@ -465,7 +479,7 @@ def pair_trans_pb(
         mb, j_chunk, rb, wb, r_pace, mcast, STAGGER, HM_SPLIT, u_stride,
         b_mode, fc3_sep, mm2x2_fc3, ln1p, sq_bf16, all_bf16, w1_half, fast_rsqrt,
         gate_fid, fc1_fid, fc2_fid, fc3_fid, pb_fid, mean_fid, pb_fold, resid,
-        LN_FIDELITY, LN_RFID, LN_QFID, LN_CFID, LN_GFID, ABL, STAGE_MASK,
+        LN_FIDELITY, LN_RFID, LN_QFID, LN_CFID, LN_GFID, ABL, STAGE_MASK, gfold,
     )
     entry = _CACHE.get(key)
     entry_was_built = entry is None
@@ -474,7 +488,7 @@ def pair_trans_pb(
             z, w12, w3, gz, bz, z_out, pb_args, grid, fidelity, eps,
             kt, nh, ct, mt, hm, mb, j_chunk, rb, wb, r_pace, mcast, u_stride,
             b_mode, fc3_sep, mm2x2_fc3, ln1p, sq_bf16, all_bf16, w1_half, fast_rsqrt,
-            gate_fid, fc1_fid, fc2_fid, fc3_fid, pb_fid, mean_fid, pb_fold, resid,
+            gate_fid, fc1_fid, fc2_fid, fc3_fid, pb_fid, mean_fid, pb_fold, resid, gfold,
         )
     addrs = (
         z.buffer_address(), w12.buffer_address(), w3.buffer_address(),

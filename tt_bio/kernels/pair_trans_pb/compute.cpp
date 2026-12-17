@@ -50,6 +50,11 @@
 #ifndef LN1P
 #define LN1P 1
 #endif
+// PT_GFOLD (lever pair_trans_pb_gfold, LN1P 2/3/4): gamma is folded into w12 on the host and cb_beta holds beta / gamma,
+// so the batched affine skips its * gamma stage (ln_prologue.hpp LN_GFOLD, same algebra).
+#ifndef PT_GFOLD
+#define PT_GFOLD 0
+#endif
 #ifndef SQ_BF16
 #define SQ_BF16 1
 #endif
@@ -723,6 +728,10 @@ ALWI void layer_norm_1p_batched(uint32_t src_cb, uint32_t g_cb, uint32_t b_cb, u
     cb_pop_front(cb_xc, B * Kt);
     cb_pop_front(cb_rstd, B);
 
+#if PT_GFOLD
+    const uint32_t nrm = cb_tmp;   // gamma is in w12: + beta / gamma straight on x_hat
+#else
+    const uint32_t nrm = cb_xc;
     // Stage 3: mul(cb_tmp, g_cb) -> cb_xc
     cb_wait_front(cb_tmp, B * Kt);
     RECFG(cb_tmp, g_cb);
@@ -743,24 +752,25 @@ ALWI void layer_norm_1p_batched(uint32_t src_cb, uint32_t g_cb, uint32_t b_cb, u
     }
     cb_push_back(cb_xc, B * Kt);
     cb_pop_front(cb_tmp, B * Kt);
+#endif
 
-    // Stage 4: add(cb_xc, b_cb) -> dst_cb
-    cb_wait_front(cb_xc, B * Kt);
-    RECFG(cb_xc, b_cb);
+    // Stage 4: add(nrm, b_cb) -> dst_cb
+    cb_wait_front(nrm, B * Kt);
+    RECFG(nrm, b_cb);
     PRECFG(dst_cb);
-    add_tiles_init(cb_xc, b_cb);
+    add_tiles_init(nrm, b_cb);
     cb_reserve_back(dst_cb, B * Kt);
     for (uint32_t b = 0; b < B; ++b) {
         const uint32_t base = b * Kt;
         tile_regs_acquire();
-        for (uint32_t i = 0; i < Kt; ++i) add_tiles(cb_xc, b_cb, base + i, i, i);
+        for (uint32_t i = 0; i < Kt; ++i) add_tiles(nrm, b_cb, base + i, i, i);
         tile_regs_commit();
         tile_regs_wait();
         pack_tile_block(0, dst_cb, Kt);
         tile_regs_release();
     }
     cb_push_back(dst_cb, B * Kt);
-    cb_pop_front(cb_xc, B * Kt);
+    cb_pop_front(nrm, B * Kt);
 }
 #endif
 

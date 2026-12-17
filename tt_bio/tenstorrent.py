@@ -1098,6 +1098,8 @@ _FAST_MODE = False
 #   trimul_t1_gfold T1's input LayerNorm gamma folded into Wp, Wg and Wg_out on the host and beta / gamma added in place
 #                   of beta, so the kernel runs three of its four apply stages. Exact in real arithmetic; the weights
 #                   take one more bf16 rounding, so it moves the digest and is grade-gated (state/bzg/ENERGYFOLD.md).
+#   pair_trans_pb_gfold the same fold for pair_trans_pb's LayerNorm: gamma into fc1 / fc2, beta / gamma as beta, one
+#                   apply stage fewer in the batched affine. Grade-gated, like trimul_t1_gfold.
 #   trimul_t1_lut2z Blackhole-only T1 zero-leakage LUT2 sigmoid (s=0.60, exact zero for |x| >= 5.0) paired with fused
 #                   DST gate (trimul_t1_fgate), dual-cmd-buf non-posted TRID=1 write gather, and IL=16 on 12x9.
 #   trimul_tail_hifi2 the trimul tail's p GEMM at HiFi2; its LayerNorm and epilogue multiplies keep the trunk's
@@ -1170,7 +1172,7 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
            "pwa_heads", "pwa_mm_hifi3", "pair_recycle", "triatt_sdpa_tail",
            "pair_ln", "pair_ln_hm", "apb_qkvf_bf16", "dit_w8", "dit_qkvf_h2",
            "dit_ew_f32", "dit_sparse_a2t", "dit_cond_sh8", "atom_trans_gres", "pair_trans_pb", "pair_trans_pb_lofi", "diff_lanes",
-          "trimul_t1_gfold")
+          "trimul_t1_gfold", "pair_trans_pb_gfold")
 # Named but in no shared mode set until their fold grade puts them in one. ESMFold2's own --fast set
 # (esmfold2_runtime.LEVERS_FAST) names trimul_b8in and the ef2_* switches, graded on ESMFold2's fold. AF2 names
 # triatt_tail_bias and pair_mm in its own set: graded on AF2-IG only, and each would reach any other
@@ -11770,7 +11772,7 @@ class TriangleMultiplication(Module):
             ckc = (ttnn.MathFidelity.HiFi2,) + ckc[1:]
         run = TT1.fused_in_ln_pairs if gx else TT1.fused_in_ln
         outs = run(
-            x, self.in_norm_weight, wts[3] or self.in_norm_bias, *wts[:2], wts[2] or self.g_out_weight,
+            x, self.in_norm_weight, self.in_norm_bias if wts[3] is None else wts[3], *wts[:2], wts[2] or self.g_out_weight,
             ckc, tuple(COMPUTE_GRID_MAIN),
             mask=mask if fold else None, b8=lever("trimul_t1b8") and (mask is None or fold), g8=lever("trimul_t1g8"),
             fg=lever("trimul_t1_fgate"), sp=lever("trimul_t1split"), stats=stats,
@@ -16747,17 +16749,23 @@ class Transition(Module):
                 or int(self.weights["fc1.weight"].shape[0]) != 512
                 or int(self.weights["fc1.weight"].shape[1]) != 128):
             return None
-        if "ptpb" not in self._ws_cache:
-            self._ws_cache["ptpb"] = _pair_trans_pb.weights(
+        # pair_trans_pb_gfold: the LayerNorm's gamma rides in w1 / w2 and beta / gamma replaces beta (PT_GFOLD)
+        g = self.weights["norm.weight"].detach()
+        gf = (lever("pair_trans_pb_gfold") and _pair_trans_pb.LN1P in (2, 3, 4) and _pair_trans_pb.gfold_ok(g))
+        if ("ptpb", gf) not in self._ws_cache:
+            w12, w3 = _pair_trans_pb.weights(
                 self.weights["fc1.weight"].t(), self.weights["fc2.weight"].t(),
                 self.weights["fc3.weight"].t(), self.device,
-                dtype=ttnn.bfloat16, half_w1=bool(_pair_trans_pb.W1_HALF),
+                dtype=ttnn.bfloat16, half_w1=bool(_pair_trans_pb.W1_HALF), gamma=g if gf else None,
             )
-        w12, w3 = self._ws_cache["ptpb"]
+            bz = ttnn.from_torch((self.weights["norm.bias"].detach().double() / g.double()).float(),
+                                 layout=ttnn.TILE_LAYOUT, device=self.device, dtype=ttnn.bfloat16) if gf else None
+            self._ws_cache[("ptpb", gf)] = (w12, w3, bz)
+        w12, w3, bz = self._ws_cache[("ptpb", gf)]
         return _pair_trans_pb.pair_trans_pb(
-            x, w12, w3, self.norm_weight, self.norm_bias, tuple(COMPUTE_GRID_MAIN),
+            x, w12, w3, self.norm_weight, self.norm_bias if bz is None else bz, tuple(COMPUTE_GRID_MAIN),
             fidelity=ttnn.MathFidelity.HiFi2, resid=add_to_input, pb=pb, pb_l1=pb_l1,
-            lofi=lever("pair_trans_pb_lofi"),
+            lofi=lever("pair_trans_pb_lofi"), gfold=gf,
         )
 
     def _weight_stationary(self, x, memory_config, add_to_input=False):
