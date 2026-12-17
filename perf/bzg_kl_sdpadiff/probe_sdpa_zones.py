@@ -56,6 +56,10 @@ ARMS = {
     "rot_bar4": ("HiFi4", False, False, None, None, True, {"MASK_ROT": "1", "READER_BARRIER_T": "4"}),
     "rot_bar8": ("HiFi4", False, False, None, None, True, {"MASK_ROT": "1", "READER_BARRIER_T": "8"}),
     "rot_lofi": ("LoFi", False, False, None, None, True, {"MASK_ROT": "1"}),
+    # the bias stored bfp8 (half the bytes); "_mask" is consumed here, not passed as a define
+    "b8": ("HiFi4", False, False, None, None, True, {"_mask": "bfp8"}),
+    "b8_nomask": ("HiFi4", False, False, None, None, True, {"_mask": "bfp8", "ABLATE_MASK_READ": "1"}),
+    "b8_lofi": ("LoFi", False, False, None, None, True, {"_mask": "bfp8"}),
 }
 
 
@@ -91,6 +95,8 @@ def main() -> int:
                           memory_config=ttnn.L1_MEMORY_CONFIG)
     mask = ttnn.from_torch(bias_t, layout=ttnn.TILE_LAYOUT, device=dev, dtype=ttnn.bfloat16,
                            memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    masks = {"bf16": mask, "bfp8": ttnn.from_torch(bias_t, layout=ttnn.TILE_LAYOUT, device=dev, dtype=ttnn.bfloat8_b,
+                                                   memory_config=ttnn.DRAM_MEMORY_CONFIG)}
 
     # float64 reference: softmax((q k^T + bias) * scale) v, the kernel's order (mask before the scale).
     x = qkv_t.double().reshape(B, N, 3, H, DH)
@@ -112,6 +118,8 @@ def main() -> int:
 
     def call(name):
         fid, approx, expa, qc, kc, f32d, extra = ARMS[name]
+        extra = dict(extra)
+        m = masks[extra.pop("_mask", "bf16")]
         chunk, k_chunk, grid, boxes = T._sdpa32_chunks(dev, B, H, N)
         if qc or kc:
             chunk, k_chunk = qc or chunk, kc or k_chunk
@@ -122,7 +130,7 @@ def main() -> int:
         o = ttnn.allocate_tensor_on_device(ttnn.Shape([B, 1, N, H * DH]), ttnn.bfloat16, ttnn.TILE_LAYOUT, dev,
                                            ttnn.L1_MEMORY_CONFIG)
         ckc = (getattr(ttnn.MathFidelity, fid), approx, f32d, False)
-        SG.sdpa(dev, qkv, qkv, qkv, mask, o, chunk, k_chunk, grid, ckc, scale, qkv_fused=H, boxes=boxes,
+        SG.sdpa(dev, qkv, qkv, qkv, m, o, chunk, k_chunk, grid, ckc, scale, qkv_fused=H, boxes=boxes,
                 exp_approx_mode=expa, defines_extra=extra or None)
         return o
 
