@@ -36,6 +36,9 @@ if [[ $TIMING == 1 ]]; then
   flock 8
   echo "timing-lock taken $(date -u +%FT%TZ) load=$(cat /proc/loadavg)" >> "$S"
 fi
+# The watcher must NOT inherit the chip (9) or timing (8) lock fds. It outlives nothing, but its own
+# `sleep` child does: a killed watcher leaves an orphaned `sleep` holding the flock, and the chip then
+# reads busy for up to 5 min while nothing runs on it, which is the trap CHARTER.md names.
 ( while sleep 300; do
     if ! g=$(bash "$G"); then
       echo "$g" > "$R/ALERT"
@@ -43,12 +46,13 @@ fi
       pkill -P $$ -f "$SCRIPT" || true
       exit 0
     fi
-  done ) &
+  done ) 9>&- 8>&- &
 WATCH=$!
 set +e
 python3 "$SCRIPT" "$@" >> "$L" 2>&1
 rc=$?
 set -e
-kill $WATCH 2>/dev/null || true
+kill -- -$WATCH 2>/dev/null || kill $WATCH 2>/dev/null || true
+pkill -P $WATCH 2>/dev/null || true
 echo "end $(date -u +%FT%TZ) rc=$rc" >> "$S"
 exit $rc
