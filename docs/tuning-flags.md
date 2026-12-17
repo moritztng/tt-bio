@@ -1046,6 +1046,19 @@ DockQ -0.0055 [-0.0141, +0.0024], TM -0.0034 [-0.0096, +0.0004], ipTM -0.0024 [-
 folds (5.686 to 5.560 s a fold across 4 interleaved ABBA pairs at 1300 MHz median, min 1212 MHz; T1 1.061 to 0.873 ms
 and T2 0.640 to 0.527 ms per call at 512 tokens, with T2 float64 relative error reduced 25%). `trimul_sig_lut2` failed
 the normal bar and stays off by default.
+On Blackhole, Boltz-2 trunk pair transitions and pair-bias / MSA projections also enable `pair_ln` (2D-multicast,
+bank-staggered DRAM-to-L1 pair LayerNorm with HiFi4 reduction and HiFi2 reciprocal-sqrt), `pair_ln_hm` (fused
+LayerNorm plus head-major narrow projection directly to L1 or DRAM for `AttentionPairBias` and `PairWeightedAveraging`,
+with 2-row L1 splitting and bit-exact parity across 256 to 1024 tokens), and `apb_qkvf_bf16` (Pairformer
+`AttentionPairBias` using fused `_sdpa32` with L1 `s_norm`/`qkv`/`o`/`g`/`bias` and exact fp32 softmax). Graded as
+one stack on the normal bar across 11 complexes x 4 seeds (44 paired folds): DockQ +0.0018 [-0.0051, +0.0092],
+CA-lDDT +0.0004 [-0.0011, +0.0027], TM -0.0000 [-0.0054, +0.0047], LRMSD +0.0764 [-0.9750, +1.1071], iRMSD +0.2341
+[-0.4269, +0.9818], pLDDT -0.0010 [-0.0024, +0.0004], ipTM +0.0109 [-0.0170, +0.0395] (every 95 % CI covers 0),
+same-seed top pose median 1.114 A against a 1.703 A seed floor, docking 24 of 44 both ways, 0 non-finite, and 20/20
+cross-chip CIF SHA-256 matches (chips 20 vs 21). Each sub-group (`pair_ln` + `pair_ln_hm`, and `apb_qkvf_bf16`) also
+passed the same normal grade alone. Together they take 0.154 s off an 8-fold batch of 512-token folds (5.159 to 4.999 s
+a fold paired median -0.1537 s across 4 interleaved ABBA pairs on chip 21 at 1318 MHz median, min 1168 / max 1350 MHz,
+loadavg 5.18 to 9.42, 0 declines).
 
 **RFD4** runs its trunk's pair transition and triangle-multiplication input projection with block-fp8
 weights and a bf16 matmul kernel, and runs the pair transition (`pair_block`) and the triangle
