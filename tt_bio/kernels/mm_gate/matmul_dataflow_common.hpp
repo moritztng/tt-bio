@@ -280,57 +280,65 @@ void read_ternary_blocks_sync(
 
 #ifdef MM_RESID
 /**
- * tt-bio mm_resid: issue async reads for the residual's entire [M, N] output block into c_5 without
- * per-row barriers; caller issues one noc_async_read_barrier() + cb_push_back(c_5, M_block * N_block)
- * after any companion gate reads, overlapping DRAM latency across all tiles and behind K-block compute.
+ * tt-bio mm_resid: the residual's [M, N] output block into c_5, row by row, as read_ternary_blocks_sync reads
+ * ternary_a (rows past the tensor are pushed unread).
  */
 template <uint32_t M_block_tiles, uint32_t N_block_tiles, typename TensorAccessorType>
-void issue_resid_block_async(
+void read_resid_block(
     const TensorAccessorType& resid, const TensorShape2D& shape, uint32_t tile_size, uint32_t d0_start,
     uint32_t d0_end, uint32_t d1_start, uint32_t d1_end) {
     constexpr uint32_t cb = tt::CBIndex::c_5;
-    cb_reserve_back(cb, M_block_tiles * N_block_tiles);
-    uint32_t row_ptr = get_write_ptr(cb);
-    const uint32_t row_bytes = N_block_tiles * tile_size;
-    for (uint32_t i = d0_start; i < d0_end; i++, row_ptr += row_bytes) {
-        if (i >= shape.logical_d0) {
-            break;
-        }
-        uint32_t ptr = row_ptr;
+    uint32_t m_id = 0;
+    for (uint32_t i = d0_start; i < d0_end; i++, m_id++) {
+        cb_reserve_back(cb, N_block_tiles);
+        uint32_t ptr = get_write_ptr(cb);
         for (uint32_t j = d1_start; j < d1_end && j < shape.logical_d1; j++, ptr += tile_size) {
-            noc_async_read_tile(i * shape.logical_d1 + j, resid, ptr);
+            if (i < shape.logical_d0) {
+                noc_async_read_tile(i * shape.logical_d1 + j, resid, ptr);
+            }
         }
+        noc_async_read_barrier();
+        cb_push_back(cb, N_block_tiles);
+    }
+    for (; m_id < M_block_tiles; m_id++) {
+        cb_reserve_back(cb, N_block_tiles);
+        cb_push_back(cb, N_block_tiles);
     }
 }
 #endif
 
 #ifdef MM_GRES
 /**
- * tt-bio mm_gres: issue async reads for the gate's entire [M, N] output block into c_6 in one pipelined
- * burst. The gate is a column window of a tensor GATE_WT tiles wide whose output-tile (i, j) is page
- * page0 + i * GATE_WT + j (or page0 + (i % MM_GRES_GATE_MT) * GATE_WT + j when shared across samples).
+ * tt-bio mm_gres: the gate's [M, N] output block into c_6, as read_resid_block reads the residual. The gate is a column
+ * window of a tensor GATE_WT tiles wide whose output-tile (i, j) is page page0 + i * GATE_WT + j, so a conditioning
+ * tensor that stacks several diffusion steps' gates side by side (and down its rows) is read in place, never cut.
+ * MM_GRES_GATE_MT > 0: the gate holds MM_GRES_GATE_MT tile rows shared by every sample of a sample-batched output, so
+ * output row i reads gate row i % MM_GRES_GATE_MT (the DiT's conditioning is one row per step, the stream M samples).
  */
 template <uint32_t M_block_tiles, uint32_t N_block_tiles, uint32_t GATE_WT, typename TensorAccessorType>
-void issue_gate_block_async(
+void read_gate_block(
     const TensorAccessorType& gate, const TensorShape2D& shape, uint32_t tile_size, uint32_t page0, uint32_t d0_start,
     uint32_t d0_end, uint32_t d1_start, uint32_t d1_end) {
     constexpr uint32_t cb = tt::CBIndex::c_6;
-    cb_reserve_back(cb, M_block_tiles * N_block_tiles);
-    uint32_t row_ptr = get_write_ptr(cb);
-    const uint32_t row_bytes = N_block_tiles * tile_size;
-    for (uint32_t i = d0_start; i < d0_end; i++, row_ptr += row_bytes) {
-        if (i >= shape.logical_d0) {
-            break;
-        }
-        uint32_t ptr = row_ptr;
-#if MM_GRES_GATE_MT > 0
-        const uint32_t g_row = page0 + (i % MM_GRES_GATE_MT) * GATE_WT;
-#else
-        const uint32_t g_row = page0 + i * GATE_WT;
-#endif
+    uint32_t m_id = 0;
+    for (uint32_t i = d0_start; i < d0_end; i++, m_id++) {
+        cb_reserve_back(cb, N_block_tiles);
+        uint32_t ptr = get_write_ptr(cb);
         for (uint32_t j = d1_start; j < d1_end && j < shape.logical_d1; j++, ptr += tile_size) {
-            noc_async_read_tile(g_row + j, gate, ptr);
+            if (i < shape.logical_d0) {
+#if MM_GRES_GATE_MT > 0
+                noc_async_read_tile(page0 + (i % MM_GRES_GATE_MT) * GATE_WT + j, gate, ptr);
+#else
+                noc_async_read_tile(page0 + i * GATE_WT + j, gate, ptr);
+#endif
+            }
         }
+        noc_async_read_barrier();
+        cb_push_back(cb, N_block_tiles);
+    }
+    for (; m_id < M_block_tiles; m_id++) {
+        cb_reserve_back(cb, N_block_tiles);
+        cb_push_back(cb, N_block_tiles);
     }
 }
 #endif
