@@ -9813,6 +9813,11 @@ def _assert_local_dispatch(dev, timeout_s=None):
 #: chip's first dispatch never completes. So a caller names its capture and never passes bytes.
 TRACE_REGIONS = {
     "diffusion": {"wormhole_b0": 16 << 20, "blackhole": 27 << 20},    # boltz2 / boltzgen DiT step
+    # Boltz-2 with trunk_trace: the DiT step plus one trunk recycle live together. Measured on Blackhole at
+    # cfcb_512 B=8 (.33 chip 15, 2026-12-17): the pair asked for 31,154,176 B and the 27 MiB diffusion region
+    # refused it, so the DiT re-capture died. 48 MiB keeps ~50 % over that. Wormhole is unmeasured (the lever
+    # is in no Wormhole set); a region too small refuses the trunk capture up front (`_trace_key`).
+    "boltz2": {"wormhole_b0": 48 << 20, "blackhole": 48 << 20},
     "protenix": {"wormhole_b0": 20 << 20, "blackhole": 36 << 20},     # protenix-v1/v2, opendde step
     "openfold3": {"wormhole_b0": 48 << 20, "blackhole": 64 << 20},    # openfold3 / openbind step
     "rf3": {"wormhole_b0": 48 << 20, "blackhole": 64 << 20},          # rf3 denoiser step, ~1,600 ops like of3's
@@ -23858,7 +23863,9 @@ class TrunkModule(TorchWrapper):
                       or k in ("msa_scalars_rm", "tmpl_keep_mask") and isinstance(v, ttnn.Tensor))
 
     def _trace_key(self, s, z, st):
-        if not lever("trunk_trace") or trace_region_size() <= 0 or CAPTURING[0]:
+        # The DiT step's trace shares the region and captures after the trunk: a region sized for the DiT
+        # alone would let this capture take the room the DiT re-capture needs (a TT_FATAL, not a refusal).
+        if not lever("trunk_trace") or trace_region_size() < trace_region_bytes("boltz2") or CAPTURING[0]:
             return None
         if z is None or st["has_templates"] or st["has_token_distance"]:
             return None             # cycle 0 (z=None) is its own program and runs once a fold: eager
