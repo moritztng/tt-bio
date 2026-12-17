@@ -1136,6 +1136,14 @@ RF3_1024AA_XTAL_MEASURED = 1.9687
 # on an uncontended host, so a release host should see ~4 min. Same 1800 s bound the fold
 # legs carry, env-tunable for the same reason.
 RF3_1024AA_TIMEOUT_S = int(os.environ.get("RELEASE_GATE_RF3_1024AA_TIMEOUT", "1800"))
+# The chip is opened the way a warm serving worker leaves it, not fresh. A JapanFold worker opens
+# its chip once, for whichever model it served first, and rf3 then folds inside that open
+# (tt_bio/worker.py reopens only a chip with no trace region at all). The largest region a served
+# model reserves is AF2-IG's "af2" capture, 240 MiB on both archs, so that is the least DRAM a user's
+# rf3 fold can be left with. The leg used to open with no region, more DRAM than any serving chip
+# has, and passed 0.54-0.56 while users at 769-1582 tokens ran out of device memory
+# (state/gate-adequacy fieldfail-rf3).
+RF3_1024AA_SERVING_CAPTURE = "af2"
 
 DEFAULT_ARMS = ("boltzgen", "rfd3", "opendde-abag", "capacity",
                 "l1-budget", "batch-position", "nesso1", "pxdesign",
@@ -2564,8 +2572,13 @@ def run_rf3_1024aa(keep: bool) -> dict:
           f"{_sampling_steps('rf3')} steps, floor <={RF3_1024AA_MAX_XTAL_A} A)"
           f"\n{'='*70}", flush=True)
 
+    from tt_bio.tenstorrent import TRACE_REGIONS
+    region_mb = max(TRACE_REGIONS[RF3_1024AA_SERVING_CAPTURE].values()) >> 20
+    print(f"[rf3-1024aa] chip opened with a {region_mb} MiB trace region, the warmest serving state",
+          flush=True)
     t0 = time.monotonic()
-    rc, timed_out = _run_fold(cmd, RF3_1024AA_TIMEOUT_S, cwd=REPO_ROOT)
+    rc, timed_out = _run_fold(cmd, RF3_1024AA_TIMEOUT_S, cwd=REPO_ROOT,
+                              env={**os.environ, "TT_BIO_TRACE_REGION_MB": str(region_mb)})
     row["seconds"] = time.monotonic() - t0
     if timed_out:
         row["error"] = f"accuracy_cell timed out after {RF3_1024AA_TIMEOUT_S}s"
