@@ -34,7 +34,6 @@ from tt_bio import (
     triatt_sdpa_tail,
     trimul_tail,
 )
-from tt_bio.weights import Weights
 
 
 class AiclkSampler:
@@ -551,7 +550,7 @@ def probe_single_track(device, chip_id, ckc, ckc_args, grid):
         "proj_z.0.bias": torch.zeros(CZ, dtype=torch.bfloat16),
         "proj_z.1.weight": rw(H, CZ),
     }
-    apb = tt.AttentionPairBias(D, H, True, False, Weights(apb_sd), ckc,
+    apb = tt.AttentionPairBias(D, H, True, False, apb_sd, ckc,
                                scale_pair_bias=True, fp32_softmax=False,
                                accurate_softmax=False, softmax_site="pairformer")
     ts_sd = {
@@ -561,7 +560,7 @@ def probe_single_track(device, chip_id, ckc, ckc_args, grid):
         "fc2.weight": rw(4 * CS, CS),
         "fc3.weight": rw(CS, 4 * CS),
     }
-    ts = tt.Transition(Weights(ts_sd), ckc)
+    ts = tt.Transition(ts_sd, ckc)
     pre_w, pre_b = mk_vec(CS, device, 1.0), mk_vec(CS, device, 0.0)
 
     ss = {b: mk_tt((b, S, CS), device, seed=100 + b) for b in (1, 2, 4, 8)}
