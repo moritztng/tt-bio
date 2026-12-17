@@ -13,7 +13,7 @@ import ttnn
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from tt_bio import opm_small
 from tt_bio import tenstorrent as T
-from tt_bio.perf_harness import clocksample
+from perf import clocksample
 
 
 def _ref_opm(sd, m_live, scale_bias: bool, z0=None):
