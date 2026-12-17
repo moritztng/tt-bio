@@ -522,8 +522,8 @@ inline void st_v4_pack_recip_block() {
         for (int face = 0; face < 2; ++face) {
             for (int d = 0; d < 4; ++d) {
                 sfpi::vFloat in = sfpi::dst_reg[0];
-                sfpi::vFloat out = ckernel::sfpu::_reciprocal_compat_<APPROX ? 2 : 3>(in);
-                if constexpr (DST_ACCUM_MODE || APPROX) {
+                sfpi::vFloat out = ckernel::sfpu::_reciprocal_compat_<APPROXIMATE ? 2 : 3>(in);
+                if constexpr (DST_ACCUM_MODE || APPROXIMATE) {
                     sfpi::dst_reg[0] = out;
                 } else {
                     sfpi::dst_reg[0] = sfpi::reinterpret<sfpi::vFloat>(sfpi::float_to_fp16b(out, 0));
