@@ -17,9 +17,9 @@ def coords(cif, keys):
 run, base, tests = Path(sys.argv[1]), sys.argv[2], sys.argv[3].split(',')
 for t in tests:
     rows = []
-    for sd in sorted((run / base / 'c2').glob('struct_*')):
+    for sd in sorted(next((run / base).glob('c*')).glob('struct_*')):
         inp, seed = sd.name[len('struct_'):].rsplit('_s', 1)
-        bt = next(sd.rglob(f'{inp}.cif'), None); tt = next((run / t / 'c2' / sd.name).rglob(f'{inp}.cif'), None)
+        bt = next(sd.rglob(f'{inp}.cif'), None); tt = next((next((run / t).glob('c*')) / sd.name).rglob(f'{inp}.cif'), None)
         if not bt or not tt: continue
         keys = ref_keys(data / 'ref' / f'{inp}.cif', inp) if inp in SET else None
         (ca1, a1), (ca2, a2) = coords(tt, keys), coords(bt, keys)
