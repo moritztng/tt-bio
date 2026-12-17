@@ -2554,6 +2554,7 @@ def run_rf3_1024aa(keep: bool) -> dict:
 
     from tt_bio.tenstorrent import TRACE_REGIONS
     region_mb = max(TRACE_REGIONS[RF3_1024AA_SERVING_CAPTURE].values()) >> 20
+    region_mb = 9216  # CANFAIL tree: squeeze DRAM so the fold must run out of device memory
     print(f"[rf3-1024aa] chip opened with a {region_mb} MiB trace region, the warmest serving state",
           flush=True)
     t0 = time.monotonic()
