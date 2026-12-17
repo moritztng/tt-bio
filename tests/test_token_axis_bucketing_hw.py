@@ -73,6 +73,10 @@ JOBS = {
     # takes the same shared 98-aa ragged input through its own CLI verb.
     "boltz2": _PREDICT + ["boltz2"],
     "esmfold2-fast": _PREDICT + ["esmfold2-fast"],
+    # The 2.1 checkpoints share every bucketed tensor with 2.0 (tt_bio/esmfold2_ids.py) but load
+    # their own weights, so each still folds the shared input under its own id.
+    "esmfold2.1": _PREDICT + ["esmfold2.1"],
+    "esmfold2.1-fast": _PREDICT + ["esmfold2.1-fast"],
     # opendde-abag runs the SAME OpenDDE class on a different checkpoint, and assuming that made it
     # redundant is exactly what let a 60x diffusion-precision regression ship undetected
     # (tt-bio-shared-diffusion-global-env-default-regression). It gets its own row.
