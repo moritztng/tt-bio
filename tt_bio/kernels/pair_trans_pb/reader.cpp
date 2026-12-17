@@ -3,9 +3,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // pair_trans_pb reader (tt_bio/pair_trans_pb.py):
-//   Supports bf16 or bfp8 w12/w3, and PB_FOLD=0 (wpb, gpb, bpb) or PB_FOLD=1 (wpb_c [Kt], bpb_folded [1]).
+//   Supports bf16 or bfp8 w12/w3, fills cb_scaler (10) as full 32x32 1/C tile (works for both
+//   row_mean reduce and matmul_block ones-reduction), and supports PB_FOLD=0 or PB_FOLD=1.
 #include "api/dataflow/dataflow_api.h"
-#include "ttnn/kernel/dataflow/generate_reduce_scaler.hpp"
 #ifndef R_PACE
 #define R_PACE 1
 #endif
@@ -14,6 +14,9 @@
 #endif
 #ifndef PB_FOLD
 #define PB_FOLD 0
+#endif
+#ifndef LN1P
+#define LN1P 0
 #endif
 #ifndef W_MCAST
 #define W_MCAST 1
@@ -89,13 +92,21 @@ void kernel_main() {
     const uint32_t t3 = get_tile_size(cb_w3);
     const uint32_t tg = get_tile_size(cb_gamma);
 
-    generate_reduce_scaler(cb_scaler, SCALER);
+    // Full 32x32 tile of bf16(1/C): works for BOTH reduce_row AND matmul_block ones-reduction.
+    {
+        cb_reserve_back(cb_scaler, 1);
+        auto* p = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_scaler));
+        for (uint32_t i = 0; i < 512; ++i) p[i] = SCALER;
+        cb_push_back(cb_scaler, 1);
+    }
+#if (LN1P == 0) || (HM && !PB_FOLD)
     {
         cb_reserve_back(cb_eps, 1);
         auto* p = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_eps));
         for (uint32_t i = 0; i < 1024; ++i) p[i] = EPS;
         cb_push_back(cb_eps, 1);
     }
+#endif
 
     cb_reserve_back(cb_w12, Kt * 2 * NH);
     cb_reserve_back(cb_w3, NH * CT);
