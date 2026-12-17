@@ -447,7 +447,11 @@ def _launch(x, w, ln_w, ln_b, outs, grid, ckc, eps, H, MT, tag, plan, cols=None,
     mb = req_mb if (req_mb > 1 and not lns and tr != 1) else 1
     if mb > 1:
         extra_hm = (hm + mb) * MG.tile_bytes(ttnn.bfloat16) if hm else 0
-        if _cb_bytes(kt, nw, tr, lns, mb) + extra_hm > _lcf(x.device()):
+        try:
+            lcf = _lcf(x.device())
+        except TypeError:
+            lcf = None
+        if lcf is not None and _cb_bytes(kt, nw, tr, lns, mb) + extra_hm > lcf:
             mb = 1
     req_mcast = AUTO_W_MCAST[arch] if W_MCAST is None else bool(W_MCAST)
     mcast = req_mcast and g == 1 and not lns and grid[0] * grid[1] > 1
@@ -467,7 +471,7 @@ def _launch(x, w, ln_w, ln_b, outs, grid, ckc, eps, H, MT, tag, plan, cols=None,
                                      cols, hm, mb, mcast, r_pace, bg_cpu)
     reader, writer, _ = entry["kernels"]
     reader.common_runtime_args = [x.buffer_address(), w.buffer_address(), ln_w.buffer_address(),
-                                  ln_b.buffer_address()] + entry["mc"]
+                                  ln_b.buffer_address()] + entry.get("mc", [])
     writer.common_runtime_args = [o.buffer_address() for o in outs]
     pd = ttnn.ProgramDescriptor(kernels=entry["kernels"], semaphores=entry["sems"], cbs=entry["cbs"])
     try:
