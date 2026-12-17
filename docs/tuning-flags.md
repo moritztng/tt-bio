@@ -1004,6 +1004,18 @@ short-lived token and atom DiT activations in L1 (`dit_act_l1`, skipping the gua
 (`dit_gres_n3`). Same bits (`max_abs` 0.0 A across all 8 folds, chips, and 10 sizes from 256 to 1024 tokens): 17.4 ms
 off each B=8 diffusion step and 0.45 s off an 8-fold batch of 512-token folds (6.308 to 5.841 s a fold across 4
 interleaved ABBA pairs at 1318-1343 MHz median; 0.34 s off a single B=1 512-token fold at 1337-1350 MHz).
+Four more wide-batch diffusion levers run the transformer's sigmoid and gated-SwiGLU elementwise work as one fp32
+kernel instead of several stock ops (`dit_ew_f32`, which is also closer to the reference: 99.96 to 99.98 % of values
+exact against an fp64 reference where the stock ops manage 63 to 88 %), contract the atom-to-token and
+token-to-atom projections only over the atoms each token actually owns (`dit_sparse_a2t`), fold the atom
+transition's output gate into one multiply-add (`atom_trans_gres`), and widen the conditioning shift linear's
+K-block (`dit_cond_sh8`). Graded as one set on the normal bar on the same 11 complexes x 4 seeds, 44 paired folds:
+DockQ +0.007 [-0.016, +0.042], CA-lDDT -0.060 [-0.180, +0.001], TM -0.053 [-0.157, +0.000], ipTM -0.022 [-0.069,
++0.006], every interval reaching zero, the same-seed top pose moves 0.84 A against 1.48 A between seeds, docking 24
+of 44 both ways. The CA-lDDT and TM means come from one complex whose three seeds land in a different basin and
+whose DockQ improves by 0.17; the other ten move by at most 0.002 pLDDT. It takes 0.15 s off an 8-fold batch of
+512-token folds, 0.151 s of it inside the diffusion stage (3.997 to 3.851 s a fold across 4 interleaved ABBA pairs,
+AICLK median 1262-1293 MHz sampled during the folds).
 On Blackhole at 512 tokens, the pair trunk keeps triangle-multiplication operand `a` and its bfp8 contraction and
 permuted outputs in L1 with 120-core `bmm_res` tail balancing, 4-row split T1 (`trimul_t1_psig`), writer-pipelined
 pair SwiGLU (`ws_psilu`, L1 `x_norm`), and L1 `q`/`g`/`b` into `triatt_sdpa_tail` (`QK_SEED_SRCB=3`, `ALIGN1_PLAIN`).
