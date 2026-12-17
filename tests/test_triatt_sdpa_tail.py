@@ -79,10 +79,19 @@ def test_zt_r_choices_cut_the_largest_row_range():
 
 
 def test_v4_and_dataflow_defaults():
+    from tt_bio import boltz2
+
     assert ST.TAIL_STREAMING == 4
     assert ST.SUBEXP_MATH_TILES == 6
     assert ST.QK_SEED_SRCB == 4
     assert ST.ZT_NCRISC_TILES == 3
     assert ST.ZIN_PREFETCH is True
     assert ST.READ_PACE == 8
+    assert ST.ZT_VAR_BLK is True
+    assert ST.ZIN_EARLY is True
+    assert ST.KV_TRID is True
+    assert ST.EXP_CONT is True
+    assert ST.FAST_RECIP == 1
+    assert "triatt_lofi" in boltz2.BH_LEVERS_NORMAL
+    assert "triatt_lofi" not in boltz2.WH_LEVERS_NORMAL
 

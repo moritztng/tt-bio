@@ -13,9 +13,6 @@
 #include "api/dataflow/dataflow_api.h"
 #include "../../triatt_sdpa/dataflow/dataflow_common.hpp"
 
-#ifndef CORE_ABL
-#define CORE_ABL 0
-#endif
 #ifndef TAIL_ABL
 #define TAIL_ABL 0
 #endif
@@ -300,11 +297,7 @@ void kernel_main() {
     auto send_zt = [&](uint32_t b0, uint32_t stage, uint32_t q_lo, uint32_t q_hi) {
         send_zt_len(b0, R, stage, q_lo, q_hi);
     };
-#if ZT_VAR_BLK == 1
-    uint32_t blk_b0 = local_batch_start;
-    uint32_t blk_len = 0;
-    bool need_flush_wait = false;
-#elif ZT_VAR_BLK == 2
+#if ZT_VAR_BLK
     const uint32_t per_row_n_v2 = q_cnt_n / R;
     uint32_t cur_buf = 0;
     uint32_t cur_b0 = local_batch_start;
@@ -320,18 +313,7 @@ void kernel_main() {
     auto drain_zt_half = [&](uint32_t nb_out, uint32_t out_idx) {
         noc_semaphore_wait_min(zt_go_ptr, out_idx + 1);
 #if !(TAIL_ABL & 8)
-#if ZT_VAR_BLK == 1
-        if (need_flush_wait && q_cnt_n > 0) {
-#ifdef ARCH_BLACKHOLE
-            noc_async_write_flushed_with_trid(TRID_ZOUT);
-#else
-            noc_async_writes_flushed();
-#endif
-            need_flush_wait = false;
-        }
-        const uint32_t r = blk_len;
-        const uint32_t stage = t_base;
-#elif ZT_VAR_BLK == 2
+#if ZT_VAR_BLK
         if (cur_len == 0 && need_flush_buf[cur_buf] && q_cnt_n > 0) {
 #ifdef ARCH_BLACKHOLE
             noc_async_write_flushed_with_trid(TRID_ZOUT);
@@ -378,19 +360,7 @@ void kernel_main() {
         }
         asm volatile("" ::: "memory");
         *zt_done_ptr = out_idx + 1;
-#if ZT_VAR_BLK == 1
-        const uint32_t new_len = blk_len + 1;
-        if ((((nb_out + 1) & (R - 1)) == 0) || (nb_out + 1 == local_batch_end)) {
-            if (q_cnt_n > 0) {
-                send_zt_len(blk_b0, new_len, t_base, q_base_n, q_base_n + q_cnt_n);
-                need_flush_wait = true;
-            }
-            blk_b0 = nb_out + 1;
-            blk_len = 0;
-        } else {
-            blk_len = new_len;
-        }
-#elif ZT_VAR_BLK == 2
+#if ZT_VAR_BLK
         const uint32_t new_len = cur_len + 1;
         const bool close_blk = (((nb_out + 1) & (R - 1)) == 0) || (nb_out + 1 == local_batch_end);
         if (close_blk) {
@@ -478,21 +448,12 @@ void kernel_main() {
         const uint32_t v_start_tile_id = v_tile_shape.id_of(nb, v_head, 0, 0);
 
         if constexpr (!use_q_subblock_push) {
-#if (CORE_ABL & 1)
-            cb_reserve_back(cb_q_in, q_chunk_tiles);
-            cb_push_back(cb_q_in, q_chunk_tiles);
-#else
             read_chunk_with_padding<q_tile_bytes>(
                 q_reader, cb_q_in, q_read_tile_id, q_row_tile_count, DHt, Sq_chunk_t, DHt, barrier_threshold);
-#endif
         }
 
         // K
         uint32_t cb_k_start_address = 0;
-#if (CORE_ABL & 2)
-        cb_reserve_back(cb_k_in, k_chunk_tiles);
-        cb_push_back(cb_k_in, k_chunk_tiles);
-#else
         if (should_receive) {
             cb_reserve_back(cb_k_in, k_chunk_tiles);
             cb_k_start_address = get_write_ptr(cb_k_in);
@@ -529,14 +490,9 @@ void kernel_main() {
 #endif
             noc_semaphore_set_remote(valid_semaphore_addr, receiver_semaphore_noc_addr);
         }
-#endif
 
         // Q subblock push (1st subblock early, rest in one burst).
         if constexpr (use_q_subblock_push) {
-#if (CORE_ABL & 1)
-            cb_reserve_back(cb_q_in, q_chunk_tiles);
-            cb_push_back(cb_q_in, q_chunk_tiles);
-#else
             read_q_subblock<q_tile_bytes>(
                 q_reader, cb_q_in, q_read_tile_id, 0, qk_subblock_h, q_row_tile_count, DHt, DHt, barrier_threshold);
             if constexpr (Sq_chunk_t > qk_subblock_h) {
@@ -551,15 +507,10 @@ void kernel_main() {
                     DHt,
                     barrier_threshold);
             }
-#endif
         }
 
         // V
         uint32_t cb_v_start_address = 0;
-#if (CORE_ABL & 2)
-        cb_reserve_back(cb_v_in, v_chunk_tiles);
-        cb_push_back(cb_v_in, v_chunk_tiles);
-#else
         if (should_receive) {
             cb_reserve_back(cb_v_in, v_chunk_tiles);
             cb_v_start_address = get_write_ptr(cb_v_in);
@@ -596,7 +547,6 @@ void kernel_main() {
 #endif
             noc_semaphore_set_remote(valid_semaphore_addr, receiver_semaphore_noc_addr);
         }
-#endif
 
 #if ZT_SPLIT
         // 2-row lag: q_buf=k_buf=v_buf=2, so Q/K/V(i) are already pushed before draining z^T(i - 2).
@@ -613,11 +563,11 @@ void kernel_main() {
     }
     drain_zt_half(local_batch_end - 1, num_rows - 1);
 #if !(TAIL_ABL & 8)
-#if ZT_VAR_BLK == 2
+#if ZT_VAR_BLK
     if (has_prev && prev_sent < q_cnt_n && q_cnt_n > 0) {
         send_zt_len(prev_b0, prev_len, t_base + prev_buf * STAGE, q_base_n + prev_sent, q_base_n + q_cnt_n);
     }
-#elif !ZT_VAR_BLK
+#else
     send_zt(local_batch_end - R, t_base + (((num_rows - 1) / R) & 1) * STAGE, q_base_n, q_base_n + q_cnt_n);
 #endif
 #ifdef ARCH_BLACKHOLE
