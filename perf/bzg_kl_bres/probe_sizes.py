@@ -29,7 +29,7 @@ def main() -> int:
     base = frozenset(model._levers)
     fid = fidelity_counter()
     orig = bmm_res.matmul
-    cap = dict(left=0, rows=[])
+    cap = dict(left=0, rows=[], cfg=None)
 
     def with_fid(cfg, name):
         c = type(cfg)(math_fidelity=getattr(ttnn.MathFidelity, name), math_approx_mode=cfg.math_approx_mode,
@@ -42,26 +42,36 @@ def main() -> int:
         out = orig(a_, b_, compute_kernel_config=compute_kernel_config, transpose_a=transpose_a,
                    transpose_b=transpose_b, **kw)
         if cap["left"] > 0 and out is not None and compute_kernel_config is not None:
-            cap["left"] -= 1
-            A = ttnn.to_torch(a_).double()
-            B = ttnn.to_torch(b_).double()
-            A = A.transpose(-1, -2) if transpose_a else A
-            B = B.transpose(-1, -2) if transpose_b else B
-            ref = A @ B
-            row = dict(shape_a=list(a_.shape), dtype_a=str(a_.dtype).split(".")[-1],
-                       dtype_b=str(b_.dtype).split(".")[-1], ta=bool(transpose_a), tb=bool(transpose_b),
-                       served=str(compute_kernel_config.math_fidelity).split(".")[-1])
-            for name in ("HiFi3", "HiFi2"):
-                y = orig(a_, b_, compute_kernel_config=with_fid(compute_kernel_config, name),
-                         transpose_a=transpose_a, transpose_b=transpose_b, b8=kw.get("b8"))
-                if y is None:
-                    row[name] = None
-                    continue
-                yt = ttnn.to_torch(y).double().reshape(ref.shape)
-                ttnn.deallocate(y)
-                row[name] = round(float((yt - ref).pow(2).mean().sqrt() / ref.pow(2).mean().sqrt()), 6)
-            cap["rows"].append(row)
+            cap["left"] -= 1  # inputs to host now; the re-runs wait until the fold has freed L1
+            cap["cfg"] = compute_kernel_config
+            cap["rows"].append(dict(a=ttnn.to_torch(a_), b=ttnn.to_torch(b_), da=a_.dtype, db=b_.dtype,
+                                    ta=bool(transpose_a), tb=bool(transpose_b), b8=kw.get("b8"),
+                                    cfg=compute_kernel_config))
         return out
+
+    def op_error(c):
+        dev = T.get_device()
+        put = lambda t, dt: ttnn.from_torch(t, dtype=dt, layout=ttnn.TILE_LAYOUT, device=dev,  # noqa: E731
+                                            memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        a_, b_ = put(c["a"], c["da"]), put(c["b"], c["db"])
+        A = ttnn.to_torch(a_).double()  # what the kernel reads (bfp8 re-rounds exactly to itself)
+        B = ttnn.to_torch(b_).double()
+        ref = (A.transpose(-1, -2) if c["ta"] else A) @ (B.transpose(-1, -2) if c["tb"] else B)
+        row = dict(shape_a=list(c["a"].shape), dtype_a=str(c["da"]).split(".")[-1],
+                   dtype_b=str(c["db"]).split(".")[-1], ta=c["ta"], tb=c["tb"],
+                   served=str(c["cfg"].math_fidelity).split(".")[-1])
+        for name in ("HiFi4", "HiFi3", "HiFi2"):
+            y = orig(a_, b_, compute_kernel_config=with_fid(c["cfg"], name), transpose_a=c["ta"],
+                     transpose_b=c["tb"], b8=c["b8"])
+            if y is None:
+                row[name] = None
+                continue
+            yt = ttnn.to_torch(y).double().reshape(ref.shape)
+            ttnn.deallocate(y)
+            row[name] = round(float((yt - ref).pow(2).mean().sqrt() / ref.pow(2).mean().sqrt()), 6)
+        ttnn.deallocate(a_)
+        ttnn.deallocate(b_)
+        return row
 
     def fold(i):
         torch.manual_seed(0)
@@ -95,13 +105,30 @@ def main() -> int:
             finally:
                 bmm_res.matmul = orig
                 cap["left"] = 0
-            row["op_error"] = list(cap["rows"])
-            row["ok"] = row["off_finite"] and row["on_finite"] and row["on_fidelity"].get("HiFi2", 0) > 0
+            row["op_error"] = [op_error(c) for c in cap["rows"]]
+            cap["rows"] = []
+            # bmm_res serves Boltz-2 normal only on the auto_l1 T1 path (a [1, 128, 512, 512] L1 operand), so the
+            # lever is inert at other sizes: there the two arms must agree bit for bit
+            row["lever_served"] = row["on_fidelity"].get("HiFi2", 0)
+            row["ok"] = (row["off_finite"] and row["on_finite"]
+                         and (row["lever_served"] > 0 or row["off_digest"] == row["on_digest"]))
         except Exception as e:  # noqa: BLE001 - a size that throws is a recorded FAIL, not a crashed probe
             row["ok"], row["error"] = False, f"{type(e).__name__}: {e}"[:400]
         res["sizes"][S] = row
         print(json.dumps(row), flush=True)
         Path(a.out).write_text(json.dumps(res, indent=1) + "\n")
+    # The same fp64 comparison on synthetic N(0,1) bf16 operands at the Boltz-2 einsum shape [1, 128, S, S], for the
+    # sizes where the fold never reaches bmm_res (the lever is inert there; this is what it would cost if it were not)
+    res["synthetic"] = {}
+    gen = torch.Generator().manual_seed(7)
+    for S in (512, 768, 1024) if cap["cfg"] is not None else ():
+        try:
+            c = dict(a=torch.randn(1, 128, S, S, generator=gen).bfloat16(), b=torch.randn(1, 128, S, S, generator=gen).bfloat16(),
+                     da=ttnn.bfloat16, db=ttnn.bfloat16, ta=False, tb=False, b8=False, cfg=cap["cfg"])
+            res["synthetic"][S] = op_error(c)
+        except Exception as e:  # noqa: BLE001
+            res["synthetic"][S] = dict(error=f"{type(e).__name__}: {e}"[:300])
+        print(json.dumps(dict(synthetic=S, **res["synthetic"][S])), flush=True)
     res["ALL_PASS"] = all(r["ok"] for r in res["sizes"].values())
     Path(a.out).write_text(json.dumps(res, indent=1) + "\n")
     print(json.dumps(dict(ALL_PASS=res["ALL_PASS"])), flush=True)
