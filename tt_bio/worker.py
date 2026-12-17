@@ -1559,6 +1559,15 @@ class _WorkerState:
         if self.model_id == "boltz2":
             from tt_bio.main import prepare_features
 
+            if getattr(self, "model", None) is not None and hasattr(self.model, "predict_args"):
+                self.model.predict_args["need_z"] = bool(
+                    cfg.get("write_embeddings") or cfg.get("heads")
+                )
+                if cfg.get("write_pae"):
+                    self.model.predict_args["keys_dict_out"] = ["pdistogram"]
+                else:
+                    self.model.predict_args.pop("keys_dict_out", None)
+
             self.prepare = partial(
                 prepare_features,
                 ccd=self._ccd, mol_dir=self._mol_dir, msa_dir=Path(cfg["msa_dir"]),
