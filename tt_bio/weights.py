@@ -1658,6 +1658,25 @@ def _fetch_locked(art, *, root, force: bool, quiet: bool) -> Path:
     return path
 
 
+def checkpoint_source(model: str, root: str | Path | None = None,
+                      quiet: bool = False) -> str:
+    """What to hand a `from_pretrained` for ``model``: a hub repo id, or a local directory.
+
+    A released checkpoint is loaded straight from its pinned hub repo. A derived one
+    (`esmfold2.1`, whose published packaging is 26 GB of which 29.7 MB is new) is built from
+    the rows it sits on and loaded from the cache. Callers should not care which, and this is
+    the one place that knows: a second copy of that rule is a second place for a model id and
+    a checkpoint to drift apart, which is the bug `checkpoint_repo` in the parity harness was
+    already written to avoid.
+    """
+    art = ARTIFACTS[model]
+    if art.derived:
+        return str(fetch(art.key, root=root, quiet=quiet))
+    if art.source == "hf-repo" and art.repo:
+        return art.repo
+    raise ValueError(f"{model!r} is not a model whose checkpoint is loaded by name")
+
+
 def fetch_models(*models: str, root: str | Path | None = None,
                  quiet: bool = False) -> dict[str, Path]:
     """Prefetch every artifact the named models need (all models when none named).

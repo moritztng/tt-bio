@@ -166,15 +166,16 @@ def rel_l2(a, b) -> float:
 DISTOGRAM_REL_L2_MAX = 0.25
 
 
-# tt-bio model id -> released checkpoint. The HF repo is read from the weights registry
-# rather than written out again here, so `--checkpoint esmfold2-fast` and
-# `tt-bio predict --model esmfold2-fast` cannot drift apart.
-CHECKPOINTS = ("esmfold2", "esmfold2-fast")
+# tt-bio model id -> released checkpoint. Where to load it from is read from the weights
+# registry rather than written out again here, so `--checkpoint esmfold2-fast` and
+# `tt-bio predict --model esmfold2-fast` cannot drift apart. The 2.1 ids resolve to a locally
+# built directory rather than a hub repo, which is the registry's business, not this file's.
+CHECKPOINTS = ("esmfold2", "esmfold2-fast", "esmfold2.1", "esmfold2.1-fast")
 
 
 def checkpoint_repo(checkpoint: str) -> str:
-    from tt_bio.weights import ARTIFACTS
-    return ARTIFACTS[checkpoint].repo
+    from tt_bio.weights import checkpoint_source
+    return checkpoint_source(checkpoint)
 
 
 def checkpoint_identity(repo: str, config, revision: str | None = None) -> dict:
@@ -956,10 +957,11 @@ def main():
     ap.add_argument("--seeds", default="0,1,2", help="comma-separated sampler seeds, run on both backends")
     ap.add_argument("--feature_seed", type=int, default=7, help="seed for featurization (not the sampler)")
     ap.add_argument("--checkpoint", default="esmfold2", choices=CHECKPOINTS,
-                    help="which released checkpoint to fold: esmfold2 (48-block trunk) or "
-                         "esmfold2-fast (24-block, no MSA encoder). Resolved to an HF repo "
-                         "through tt_bio.weights. Not to be confused with --fast, which is "
-                         "device precision and leaves the checkpoint alone.")
+                    help="which released checkpoint to fold: esmfold2 (48-block trunk), "
+                         "esmfold2-fast (24-block, no MSA encoder), or their esmfold2.1 "
+                         "counterparts (same architecture, retrained confidence head). "
+                         "Resolved through tt_bio.weights. Not to be confused with --fast, "
+                         "which is device precision and leaves the checkpoint alone.")
     ap.add_argument("--esmfold2_repo", default=None,
                     help="fold this HF repo instead of the one --checkpoint resolves to "
                          "(unreleased weights); provenance in the output still records it")
