@@ -3770,6 +3770,7 @@ def _sdpa32_chunks(dev, B: int, heads: int, n: int, apb_bf16: bool = False):
     # Blackhole pairformer APB (B=1, H=16, n<=768): q_chunk=64 fills 64-96 cores unboxed with the
     # same k_chunk (bit-exact) and avoids box-split's extra dispatch/synchronization overhead.
     if apb_bf16 and lever("apb_q64") and dev.arch() != ttnn.Arch.WORMHOLE_B0 and big == 256 and n <= 768:
+        _latch("apb_q64", "served")
         return 64, k_chunk, (g.x, g.y), None
     cores = g.x * g.y
 
@@ -5383,7 +5384,9 @@ _BMM_CFG_REFUSED: set = set()
 LATCH_STATS: dict = {n: {"served": 0, "refused": 0, "blocked": 0, "declined": 0, "why": []}
                      for n in ("l1_out", "narrow_l1_out", "transpose_l1", "transpose_stage",
                                "pair_bias_ln_l1", "bmm_cfg", "sdpa_q_chunk", "transition_bw",
-                               "transition_shard", "swiglu_fc12g", "dit_shard", "dit_fc123g", "dit_cond_steps", "dit_l1")}
+                               "transition_shard", "swiglu_fc12g", "dit_shard", "dit_fc123g", "dit_cond_steps", "dit_l1",
+                               # bzg-kl-tail levers: "served" proves the site ran when its fold is bit-exact.
+                               "apb_q64", "msa_slice", "s_l1", "mg_bind")}
 
 
 def _latch(name: str, field: str, why: object = None) -> None:
@@ -15987,6 +15990,8 @@ class AttentionPairBias(Module):
         if x is None:
             l1_s_out = (lever("s_l1") and not is_wormhole() and len(s.shape) == 3 and not self.token_dit
                         and int(o.shape[0]) * int(o.shape[1]) <= 1024)
+            if l1_s_out and l1_o and not self.atom_level:
+                _latch("s_l1", "served")
             out_mc = ttnn.L1_MEMORY_CONFIG if (l1_o and (self.atom_level or l1_s_out)) else None
             x = ttnn.linear(
                 o, o_weight, compute_kernel_config=self.compute_kernel_config,
@@ -16852,6 +16857,8 @@ class Transition(Module):
                           and _tape_mc == ttnn.L1_MEMORY_CONFIG
                           and int(x.shape[0]) * int(x.shape[1]) <= 1024)
                       else ttnn.DRAM_MEMORY_CONFIG)
+            if fc3_mc == ttnn.L1_MEMORY_CONFIG:
+                _latch("s_l1", "served")
             x_dram = _transition_linear(
                 "fc3", x, self.fc3_weight,
                 compute_kernel_config=ckc if is_wormhole() else bfp8_fidelity(ckc, x, self.fc3_weight),
@@ -20749,6 +20756,7 @@ class MSA(Module):
             m = m[:, :n_msa]
             ttnn.deallocate(m_full)
             msa_mask = None
+            _latch("msa_slice", "served")
         m = ttnn.add_(
             m,
             ttnn.linear(

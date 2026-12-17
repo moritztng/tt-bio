@@ -471,9 +471,11 @@ def _launch(x, w, ln_w, ln_b, outs, grid, ckc, eps, H, MT, tag, plan, cols=None,
                                      cols, hm, mb, mcast, r_pace, bg_cpu)
     addrs = (x.buffer_address(), w.buffer_address(), ln_w.buffer_address(), ln_b.buffer_address(),
              *(o.buffer_address() for o in outs))
-    from .tenstorrent import lever as _lever
+    from .tenstorrent import _latch, lever as _lever
     pd = MG.bound_descriptor(entry, addrs) if _lever("mg_bind") else None
     fresh = pd is None
+    if not fresh:
+        _latch("mg_bind", "served")
     if fresh:
         reader, writer, _ = entry["kernels"]
         reader.common_runtime_args = list(addrs[:4]) + entry.get("mc", [])

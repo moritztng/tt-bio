@@ -16,7 +16,7 @@ from pathlib import Path
 import ttnn
 
 from . import mm_generic as MG
-from .tenstorrent import is_wormhole, lever
+from .tenstorrent import _latch, is_wormhole, lever
 
 KERNEL_DIR = Path(__file__).resolve().parent / "kernels" / "permute_back_pk"
 ABL = 0            # stage ablation bits (see each .cpp). Diagnostic only.
@@ -97,6 +97,8 @@ def permute_back_pk(x, out, grid, c_off=0):
         entry = _CACHE[key] = {"kernels": [reader, writer, compute], "cbs": cbs}
     addrs = (x.buffer_address(), out.buffer_address())
     pd = MG.bound_descriptor(entry, addrs) if lever("mg_bind") else None
+    if pd is not None:
+        _latch("mg_bind", "served")
     if pd is None:
         kernels = entry["kernels"]
         kernels[0].common_runtime_args = [addrs[0]]
@@ -153,6 +155,8 @@ def tile_rows(x, out, grid):
         entry = _CACHE[key] = {"kernels": [reader, writer, compute], "cbs": cbs}
     addrs = (x.buffer_address(), out.buffer_address())
     pd = MG.bound_descriptor(entry, addrs) if lever("mg_bind") else None
+    if pd is not None:
+        _latch("mg_bind", "served")
     if pd is None:
         kernels = entry["kernels"]
         kernels[0].common_runtime_args = [addrs[0]]
