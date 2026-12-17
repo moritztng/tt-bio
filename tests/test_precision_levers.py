@@ -221,7 +221,7 @@ def test_boltz2_mode_sets_name_only_known_levers():
     assert B.BH_LEVERS_NORMAL - B.LEVERS_NORMAL == {"triatt_tail", "adaln_mod", "transition_ws", "ws_resid", "atom_l1",
                                                     "dit_qkvf", "dit_qkvf_h4", "trimul_t2", "atom_kvw", "trimul_x8",
                                                     "pair_x8t", "triatt_k1", "triatt_ln", "trimul_t1", "trimul_t1_psig",
-                                                    "ws_l1dest", "ws_psilu", "dit_shoist",
+                                                    "ws_l1dest", "ws_psilu", "ws_lut2", "dit_shoist",
                                                     "adaln_at", "triatt_tail_t_pipe", "triatt_ln_b8",
                                                     "triatt_ln_b8g", "transition_b8", "triatt_sdpa_tail", "dit_gres",
                                                     "dit_shard", "dit_fc123g", "atom_mod", "dit_tl1"}
@@ -439,3 +439,16 @@ def test_signed_spec_edits_the_models_own_set(monkeypatch):
     monkeypatch.delenv("TT_BIO_LEVERS")
     assert T.model_levers(normal=own) == own
     assert T.parse_levers("+opm_b8") == {"opm_b8"}
+
+
+def test_ws_lut2_and_ws_opt_are_blackhole_only(monkeypatch):
+    """`ws_lut2` (SFPLUTFP32) and `WS_OPT` stay off on Wormhole so WH kernels are untouched."""
+    from tt_bio import pair_swiglu_ws as PWS
+    monkeypatch.setattr(T, "is_wormhole", lambda: True)
+    with pytest.raises(AssertionError, match="Blackhole-only"):
+        PWS.pair_swiglu(None, None, None, silu_poly=3)
+    seen = {}
+    monkeypatch.setattr(PWS, "_run", lambda *a, **kw: seen.update(defines=a[4]))
+    PWS.pair_swiglu(None, None, None, pack_silu=True, resid=object())
+    keys = {k for k, _ in seen["defines"]}
+    assert not (keys & {"WS_PSILU_NOSTALL", "WS_STAGGER", "WS_MERGE_RD", "WS_RD_PACE", "WS_SILU_LUT2"})

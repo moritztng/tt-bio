@@ -35,6 +35,8 @@ def main() -> int:
     ap.add_argument("--add-levers", default="", help="comma-separated levers to force ON in arm B (e.g. ws_lut2,apb_ln)")
     ap.add_argument("--drop-levers-a", default="ws_lut2,apb_ln,ws_lofi",
                     help="comma-separated levers to force OFF in arm A (origin/main baseline)")
+    ap.add_argument("--drop-levers-b", default="",
+                    help="comma-separated levers to force OFF in arm B (for bit-exact-only A/B)")
     ap.add_argument("--quiet-wait", type=int, default=900)
     ap.add_argument("--lock", default="/tmp/bzg-timing.lock")
     ap.add_argument("--out", required=True)
@@ -81,12 +83,14 @@ def main() -> int:
 
     base_levs = set(boltz2.BH_LEVERS_NORMAL)
     drop_a = {s.strip() for s in a.drop_levers_a.split(",") if s.strip()}
+    drop_b = {s.strip() for s in a.drop_levers_b.split(",") if s.strip()}
     add_b = {s.strip() for s in a.add_levers.split(",") if s.strip()}
     levs_a = base_levs - drop_a
-    levs_b = base_levs | add_b
+    levs_b = (base_levs - drop_b) | add_b
 
     def apply_arm(b: int):
-        # Toggle non-lever defaults between origin/main (b=0) and wk/bzg-kl-swiglu (b=1)
+        # Toggle both lever set (forward_many uses @_under_levers -> model._levers) and non-lever defaults
+        model._levers = levs_b if b else levs_a
         PWS.WS_OPT = bool(b)
         PB.WG = None if b else 4
         T.SKIP_ZERO_ATTN_MASK = bool(b)
@@ -97,7 +101,7 @@ def main() -> int:
 
     def run(b: int):
         torch.manual_seed(0)
-        with T.lever_scope(levs_b if b else levs_a), state._maybe_ref_bf16():
+        with state._maybe_ref_bf16():
             preds = model.predict_many(batches)
         return [t.float().clone() for p in preds for t in (p["coords"], p["z"])]
 
@@ -116,25 +120,38 @@ def main() -> int:
 
     # Warmup outside timing lock: 1 cold + 1 warm per arm
     ref = {}
+    PWS._CACHE.clear()
     for b in (0, 1):
         apply_arm(b)
         run(b)
         ref[b] = run(b)
+        out[f"lut2_compiled_{'AB'[b]}"] = any("WS_SILU_LUT2" in str(k) for k in PWS._CACHE)
     out["coords_equal"] = all(torch.equal(x, y) for x, y in zip(ref[0], ref[1]))
     out["coords_maxdiff"] = round(max(float((x - y).abs().max()) for x, y in zip(ref[0], ref[1])), 6)
     flush()
+    if a.pairs == 0:
+        print(json.dumps({k: out[k] for k in ("coords_equal", "coords_maxdiff", "lut2_compiled_A", "lut2_compiled_B")}), flush=True)
+        return 0
 
-    # Acquire timing lock only for the quiet ABBA pairs
+    # Acquire timing lock only once host is quiet (loadavg < 10) so we never hold the lock idle
     lock_fd = open(a.lock, "w")
+    t_lock0 = time.time()
+    t_wait = time.time()
+    acquired = False
     try:
-        t_lock0 = time.time()
-        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        while True:
+            while os.getloadavg()[0] >= 10 and time.time() - t_wait < a.quiet_wait:
+                time.sleep(10)
+            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+            acquired = True
+            if os.getloadavg()[0] < 10 or time.time() - t_wait >= a.quiet_wait:
+                break
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            acquired = False
+            time.sleep(10)
         out["lock_wait_s"] = round(time.time() - t_lock0, 1)
-        out["lock_taken_utc"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-        t_wait = time.time()
-        while os.getloadavg()[0] >= 10 and time.time() - t_wait < a.quiet_wait:
-            time.sleep(15)
         out["quiet_wait_s"] = round(time.time() - t_wait, 1)
+        out["lock_taken_utc"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         out["loadavg_start"] = round(os.getloadavg()[0], 2)
         order = [b for i in range(a.pairs) for b in ((0, 1) if i % 2 == 0 else (1, 0))]
         la = [round(os.getloadavg()[0], 2)]
@@ -151,7 +168,8 @@ def main() -> int:
                 flush()
         out["lock_released_utc"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     finally:
-        fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        if acquired:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
         lock_fd.close()
 
     apply_arm(1)

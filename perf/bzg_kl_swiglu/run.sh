@@ -23,7 +23,7 @@ if [[ $mode == stage ]]; then
             exit 0
         fi
     fi
-    git archive --format=tar.gz HEAD tt_bio perf/clocksample.py perf/bzg_kl_swiglu perf/bzg_astra \
+    git archive --format=tar.gz HEAD tt_bio tests/test_precision_levers.py perf/clocksample.py perf/bzg_kl_swiglu perf/bzg_astra \
         perf/bzg_precision perf/bzg_batch perf/spd \
         pyproject.toml perf/pfm_accuracy/set512.tsv perf/of3_4xpd/xmodel_ab.py \
         perf/other512/fold_ab_multi.py scripts/gpu_vs_tt/tt_baseline.py \
