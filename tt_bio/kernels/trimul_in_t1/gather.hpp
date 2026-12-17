@@ -128,17 +128,40 @@ struct Gather {
 #ifdef T1_DIRECT_L1_A
         if (masked) {
             // `a` is in interleaved L1: bypass local gather staging and send face rows directly to target L1 bank.
-            static_assert(!B8 && !GM);
+            static_assert(!B8);
+            if constexpr (GM && !(SKIP & 32)) {
+                for (uint32_t side = 0; side < 2 && (xl | xr); ++side)
+                    for (uint32_t il = 0; il < IL; ++il) {
+                        if (!((side ? xr : xl) >> il & 1u)) continue;
+                        volatile tt_l1_ptr uint16_t* m =
+                            reinterpret_cast<volatile tt_l1_ptr uint16_t*>(face_row(mk0, r0 + il) + side * FB);
+                        for (uint32_t c = 0; c < 32; ++c) {
+                            volatile tt_l1_ptr uint16_t* s =
+                                reinterpret_cast<volatile tt_l1_ptr uint16_t*>(face_row(src + il * TB, c) + side * FB);
+                            for (uint32_t k = 0; k < 16; ++k)
+                                if (!m[k]) s[k] = 0;
+                        }
+                    }
+            }
+            const uint32_t d_off0 = (r0 >> 4) * 2 * FB + (r0 & 15) * RB;
             for (uint32_t c = 0; c < 32; ++c, page += SS) {
                 const uint64_t dst = out.get_noc_addr(page);
                 noc_async_write_one_packet_set_state<false>(dst, RB);
-                for (uint32_t il = 0; il < IL; ++il) {
-                    const uint32_t s = face_row(src + il * TB, c);
-                    const uint32_t d = face_row(static_cast<uint32_t>(dst), r0 + il);
-                    if constexpr (!(SKIP & 64)) {
-                        noc_async_write_one_packet_with_state<false>(s, d);
-                        noc_async_write_one_packet_with_state<false>(s + FB, d + FB);
+                uint32_t s = src + (c >> 4) * 2 * FB + (c & 15) * RB;
+                uint32_t d = static_cast<uint32_t>(dst) + d_off0;
+                for (uint32_t il = 0; il < IL; ++il, s += TB) {
+                    if constexpr (IL == 32) d = face_row(static_cast<uint32_t>(dst), r0 + il);
+                    if constexpr (!(SKIP & 64) && !(SKIP & 2048)) {
+                        if constexpr (GM) {
+                            const uint32_t mr = face_row(mk0, r0 + il);
+                            noc_async_write_one_packet_with_state<false>(zl >> il & 1u ? mr : s, d);
+                            noc_async_write_one_packet_with_state<false>(zr >> il & 1u ? mr + FB : s + FB, d + FB);
+                        } else {
+                            noc_async_write_one_packet_with_state<false>(s, d);
+                            noc_async_write_one_packet_with_state<false>(s + FB, d + FB);
+                        }
                     }
+                    if constexpr (IL < 32) d += RB;
                 }
             }
             noc_async_writes_flushed();
@@ -167,11 +190,18 @@ struct Gather {
                 }
         }
         // Per tile: any other read on this core's NOC (reader.cpp's z pages) reprograms the read command buffer.
+#ifdef T1_GATH_WR
+        const uint64_t local_stage = get_noc_addr(stage0);
+#else
         noc_async_read_one_packet_set_state(get_noc_addr(stage0), B8 ? RB8 : RB);
+#endif
         for (uint32_t c0 = 0; c0 < 32; c0 += NB) {
             const uint32_t grp = (c0 / NB) & 1u;
             const uint32_t gbase = stage0 + grp * NB * SB;
             if (dirty[grp]) noc_async_writes_flushed();
+#ifdef T1_GATH_WR
+            noc_async_write_one_packet_set_state<false>(local_stage, B8 ? RB8 : RB);
+#endif
             for (uint32_t j = 0; j < NB && !(SKIP & 32); ++j) {
                 const uint32_t c = c0 + j;
                 const uint32_t st = gbase + j * SB;
@@ -202,18 +232,27 @@ struct Gather {
                 } else {
                     // destination row r0 + il, the same face arithmetic
                     uint32_t s0 = src + (c >> 4) * 2 * FB + (c & 15) * RB;
+                    uint32_t d0 = st + off0;
                     for (uint32_t il = 0; il < IL; ++il, s0 += TB) {
-                        const uint32_t r = r0 + il;
-                        const uint32_t d0 = st + (r >> 4) * 2 * FB + (r & 15) * RB;
-                        const uint32_t mr = face_row(mk0, r);
-                        const uint32_t sl = zl >> il & 1u ? mr : s0;
-                        const uint32_t sr = zr >> il & 1u ? mr + FB : s0 + FB;
+                        if constexpr (IL == 32) d0 = face_row(st, r0 + il);
+                        const uint32_t sl = GM ? (zl >> il & 1u ? face_row(mk0, r0 + il) : s0) : s0;
+                        const uint32_t sr = GM ? (zr >> il & 1u ? face_row(mk0, r0 + il) + FB : s0 + FB) : s0 + FB;
+#ifdef T1_GATH_WR
+                        noc_async_write_one_packet_with_state<false>(sl, d0);
+                        noc_async_write_one_packet_with_state<false>(sr, d0 + FB);
+#else
                         noc_async_read_one_packet_with_state(sl, d0);
                         noc_async_read_one_packet_with_state(sr, d0 + FB);
+#endif
+                        if constexpr (IL < 32) d0 += RB;
                     }
                 }
             }
+#ifdef T1_GATH_WR
+            noc_async_write_barrier();
+#else
             noc_async_read_barrier();
+#endif
             if constexpr (GM && !(SKIP & 32)) {
                 for (uint32_t side = 0; side < 2 && (xl | xr); ++side)
                     for (uint32_t il = 0; il < IL; ++il) {
@@ -238,7 +277,7 @@ struct Gather {
                     }
             }
             for (uint32_t j = 0; j < NB; ++j, page += SS) {
-                if constexpr (SKIP & 64) continue;
+                if constexpr ((SKIP & 64) || (SKIP & 4096)) continue;
                 const uint32_t st = gbase + j * SB;
                 if constexpr (B8 && IL == 8) {
                     const uint32_t off = EB + (r0 >> 4) * 2 * FB8 + (r0 & 15) * RB8;

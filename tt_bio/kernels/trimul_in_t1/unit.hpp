@@ -17,9 +17,20 @@ struct Unit {
 
 template <uint32_t St, uint32_t H, bool PAIR>
 inline Unit decode(uint32_t u) {
-    const uint32_t b = u / (St * St * H), xt = (u / (St * H)) % St;
-    if constexpr (PAIR) return {b, xt, 2 * ((u / (2 * St)) % (H / 2)) + (u & 1u), (u / 2) % St};
+    const uint32_t b = u / (St * St * H);
+    if constexpr (PAIR) {
+        const uint32_t xt = (u / (St * H)) % St;
+        return {b, xt, 2 * ((u / (2 * St)) % (H / 2)) + (u & 1u), (u / 2) % St};
+    }
+#ifdef T1_H_OUTER
+    const uint32_t rem = u % (St * St * H);
+    const uint32_t h = rem / (St * St);
+    const uint32_t cube = rem % (St * St);
+    return {b, cube / St, h, cube % St};
+#else
+    const uint32_t xt = (u / (St * H)) % St;
     return {b, xt, (u / St) % H, u % St};
+#endif
 }
 
 }  // namespace t1_unit
