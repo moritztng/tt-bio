@@ -39,11 +39,18 @@ KERNELS = {
         ("compute_only", {"TAIL_ABL": SDPA_DF}),
         ("compute_only_noexp", {"TAIL_ABL": SDPA_DF | 512}),
         ("dm_only", {"TAIL_ABL": 1 | 4 | 32 | 512 | 1024 | 2048}),
+        ("no_max", {"TAIL_ABL": 4096}), ("no_sub", {"TAIL_ABL": 8192}), ("no_sumpack", {"TAIL_ABL": 16384}),
+        ("no_qkt_pack", {"TAIL_ABL": 32768}),
+        ("floor_no_max", {"TAIL_ABL": 512 | 1024 | 2048 | 4096}),
+        ("floor_no_sub", {"TAIL_ABL": 512 | 1024 | 2048 | 8192}),
+        ("floor_no_sumpack", {"TAIL_ABL": 512 | 1024 | 2048 | 16384}),
+        ("floor_no_qkt_pack", {"TAIL_ABL": 512 | 1024 | 2048 | 32768}),
+        ("floor_no_softmax_moves", {"TAIL_ABL": 512 | 1024 | 2048 | 4096 | 8192 | 16384 | 32768}),
+        ("floor_compute_only", {"TAIL_ABL": 512 | 1024 | 2048 | 4096 | 8192 | 16384 | 32768 | SDPA_DF}),
         ("base_again", {}),
     ]),
     "t1": ("tt_bio.trimul_tail", ("fused_in_ln", "fused_in_ln_pairs"), 560, [
         ("base", {}),
-        # ABL forces outputs to DRAM (auto_l1 needs T1_ABL == 0), so base_dram is the ablations' own base.
         ("base_dram", {"T1_L1_OUTPUT": ""}),
         ("no_ln", {"T1_ABL": 1}), ("no_gout", {"T1_ABL": 2}), ("no_ab_mm", {"T1_ABL": 4}),
         ("no_gate_mul", {"T1_ABL": 8}), ("no_sigmoid", {"T1_ABL": 512}), ("no_ln_stats", {"T1_ABL": 1024}),
@@ -139,6 +146,9 @@ def main() -> int:
                 if r is None:
                     row["declined"] = True
                 else:
+                    # Drop the warm call's outputs first: a live L1 output (T1's auto route) would make the next
+                    # call's L1 allocation refuse and time the refusal path instead of the kernel.
+                    r = None
                     time.sleep(0.5)
                     n, t0 = 0, time.perf_counter()
                     while time.perf_counter() - t0 < a.burn_s:

@@ -329,7 +329,9 @@ void sdpa_tail_v4_step(
 #endif
             tile_regs_commit();
             tile_regs_wait();
+#if !(TAIL_ABL & 32768)
             pack_tile<true>(0, cb_qkt_im, mask_off);
+#endif
             tile_regs_release();
         }
     }
@@ -389,9 +391,11 @@ void sdpa_tail_v4_step(
     }
     tile_regs_acquire();
     reduce_block_max_row_init<Sk_chunk_t>();
+#if !(TAIL_ABL & 4096)
     for (uint32_t r = 0; r < Sq_chunk_t; ++r) {
         reduce_block_max_row<Sk_chunk_t>(cb_qkt_im, cb_identity_scale_in, r * Sk_chunk_t, r);
     }
+#endif
     reduce_block_max_row_uninit(cb_qkt_im);
     // Reset SFPU handoff semaphore BEFORE MAX commits so PACK's post below is strictly after SEMINIT.
     MATH(TTI_SEMINIT(1, 0, semaphore::t6_sem(semaphore::UNPACK_OPERAND_SYNC)));
@@ -430,7 +434,9 @@ void sdpa_tail_v4_step(
             for (uint32_t kt = 0; kt < kt_blocks; ++kt) {
                 const uint32_t out_base = q * Sk_chunk_t + kt * sbw;
                 tile_regs_acquire();
+#if !(TAIL_ABL & 8192)
                 sub_tiles_bcast_cols_custom(cb_qkt_im, cb_max_B, out_base, q, 0, sbw);
+#endif
 #if !(TAIL_ABL & 512)
                 MATH((st_v4_math_exp_run_range(0, sbw)));
 #endif
@@ -438,9 +444,12 @@ void sdpa_tail_v4_step(
 
                 tile_regs_wait();
                 PACK((llk_pack_mop_config<false, false, false>(cb_qkt_im, sbw)));
+#if !(TAIL_ABL & 32768)
                 pack_tile<true>(0, cb_qkt_im, out_base);
+#endif
                 PACK((llk_pack_mop_config<false, false, false>(cb_sum_cur, 1)));
                 PACK((llk_pack_reconfig_l1_acc(kt > 0 ? 1 : 0)));
+#if !(TAIL_ABL & 16384)
 #pragma GCC unroll 1
                 for (uint32_t j = 0; j < sbw; ++j) {
                     pack_tile<true>(j, cb_sum_cur, q);
@@ -448,6 +457,7 @@ void sdpa_tail_v4_step(
                         PACK((llk_pack_reconfig_l1_acc(1)));
                     }
                 }
+#endif
                 PACK((llk_pack_reconfig_l1_acc(0)));
                 tile_regs_release();
             }
@@ -458,7 +468,9 @@ void sdpa_tail_v4_step(
                 const uint32_t out_base = q * Sk_chunk_t + kt * sbw;
                 tile_regs_acquire();
                 // FPU SUB(0..sbw-1) overlaps with PACK's EXP_{prev}(M..sbw-1).
+#if !(TAIL_ABL & 8192)
                 sub_tiles_bcast_cols_custom(cb_qkt_im, cb_max_B, out_base, q, 0, sbw);
+#endif
                 // Take SFPU from PACK and run EXP(0..M-1) while PACK drains blocked QKT + SUMPACK.
                 MATH(TTI_SEMWAIT(
                     p_stall::STALL_SFPU | p_stall::STALL_SYNC,
@@ -479,9 +491,12 @@ void sdpa_tail_v4_step(
                 PACK(TTI_STALLWAIT(p_stall::STALL_PACK | p_stall::STALL_SYNC, p_stall::WAIT_SFPU));
                 PACK((t6_semaphore_post<p_stall::NONE>(semaphore::UNPACK_OPERAND_SYNC)));
                 PACK((llk_pack_mop_config<false, false, false>(cb_qkt_im, sbw)));
+#if !(TAIL_ABL & 32768)
                 pack_tile<true>(0, cb_qkt_im, out_base);
+#endif
                 PACK((llk_pack_mop_config<false, false, false>(cb_sum_cur, 1)));
                 PACK((llk_pack_reconfig_l1_acc(kt > 0 ? 1 : 0)));
+#if !(TAIL_ABL & 16384)
 #pragma GCC unroll 1
                 for (uint32_t j = 0; j < sbw; ++j) {
                     pack_tile<true>(j, cb_sum_cur, q);
@@ -489,6 +504,7 @@ void sdpa_tail_v4_step(
                         PACK((llk_pack_reconfig_l1_acc(1)));
                     }
                 }
+#endif
                 PACK((llk_pack_reconfig_l1_acc(0)));
                 tile_regs_release();
             }

@@ -2526,7 +2526,7 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
     auto_l1 = (T1_L1_OUTPUT == "auto" and device is not None and not is_wormhole()
                and pkey == (4, 8, 4) and (B, S) == (1, 512) and groups == 1 and not pair
                and stats is None and not (b8 or T1_B8) and not w8
-               and not T1_ABL and not T1_GMASK and not bh_fg and not t1_fgate(pkey, mask, fg, mask01))
+               and not T1_GMASK and not bh_fg and not t1_fgate(pkey, mask, fg, mask01))
     l1_out = ""
     t1_opts = (bool(T1_LN_BATCH), bool(T1_RR), bool(T1_DIRECT_L1_A), int(T1_Q_ORDER),
                bool(T1_DBL_OUT), int(T1_WFL), bool(T1_PSIG_NOSTALL), int(T1_ZIL),
@@ -2618,7 +2618,7 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
         if l1_out:
             from .triatt_qkv import _free_l1
             if (pkey != (4, 8, 4) or (B, S) != (1, 512) or groups != 1 or pair or stats is not None
-                    or b8 or w8 or (fg and l1_out not in ("a", "b")) or T1_ABL or l1_out not in ("a", "b", "g", "ab")
+                    or b8 or w8 or (fg and l1_out not in ("a", "b")) or l1_out not in ("a", "b", "g", "ab")
                     or (l1_out == "ab" and (split or il != 4))):
                 raise ValueError("unsupported T1 placement experiment")
             cb_mask = "gather" if gm else mask is not None
