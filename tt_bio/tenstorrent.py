@@ -1164,7 +1164,7 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
            "apb_qkvg", "dit_q128", "pz_rows_dev", "trimul_t1_il4", "trimul_t1_il4g", "trimul_t2_wmc", "ws_hsplit_wmc", "ws_hsplit_seed", "ws_hsplit_mmred", "triatt_tail_wmc", "triatt_tail_zt",
            "dit_mmgate", "triatt_tail_t_pipe", "apb_sdpa", "apb_qkvf", "triatt_stream", "triatt_pack_grid", "triatt_tail_pg",
            "pwa_heads", "pwa_mm_hifi3", "pair_recycle", "triatt_sdpa_tail",
-           "pair_ln", "pair_ln_hm", "apb_qkvf_bf16",
+           "pair_ln", "pair_ln_hm", "apb_qkvf_bf16", "dit_w8", "dit_qkvf_h2",
            "dit_ew_f32", "dit_sparse_a2t", "dit_cond_sh8", "atom_trans_gres")
 # Named but in no shared mode set until their fold grade puts them in one. ESMFold2's own --fast set
 # (esmfold2_runtime.LEVERS_FAST) names trimul_b8in and the ef2_* switches, graded on ESMFold2's fold. AF2 names
@@ -1204,7 +1204,7 @@ UNGRADED_LEVERS = frozenset({"atom_mod", "triatt_tail_pg", "trimul_t1b8_near", "
                              "trimul_t1_stats", "trimul_t1_stats2", "pair_bias_fuse", "small_mm",
                              "pz_rows_dev", "trimul_t1_il4", "trimul_t1_il4g", "trimul_t2_wmc", "ws_hsplit_wmc", "ws_hsplit_seed", "ws_hsplit_mmred", "triatt_tail_wmc",
                              "dit_mmgate", "triatt_tail_t_pipe", "apb_sdpa", "apb_qkvf", "triatt_stream", "triatt_pack_grid", "pair_recycle",
-                             "dit_cond_l1", "dit_act_l1", "pair_ln", "pair_ln_hm", "apb_qkvf_bf16",
+                             "dit_cond_l1", "dit_act_l1", "pair_ln", "pair_ln_hm", "apb_qkvf_bf16", "dit_w8", "dit_qkvf_h2",
                              "dit_ew_f32", "dit_sparse_a2t", "dit_cond_sh8", "atom_trans_gres"})
 # trimul_gin is fast-only. Fast grade (fast vs fast+trimul_gin, Wormhole, 9DBP/9W89/9W8A, 21 paired folds)
 # PASS: docking 5/21 -> 9/21, every CI covers 0 or sits on the better side. Normal grade against stack6
@@ -15037,24 +15037,41 @@ class AttentionPairBias(Module):
                                           dtype=self.dtype)
         self._cat_w = LazyWeights()
 
+    def _dit_w8_on(self):
+        return (self.token_dit and not self.atom_level and self._lp is None
+                and self.dtype == ttnn.bfloat16 and lever("dit_w8"))
+
+    def _qkv_w(self):
+        if self._dit_w8_on():
+            if "qkv_b8" not in self._cat_w:
+                if CAPTURING[0]:
+                    return self.qkv_weight
+                self._cat_w["qkv_b8"] = ttnn.typecast(self.qkv_weight, ttnn.bfloat8_b)
+            return self._cat_w["qkv_b8"]
+        return self.qkv_weight
+
     def _cat_weights(self):
         """`(g_weight, o_weight)` on the padded head lanes for the `apb_cat` lever, None when it does not
         apply. Re-laned once from the device copies the gate and output projection read (`enable_lowp`'s when
         set): exact for bf16 and fp32, so a bfp8 copy declines, as does a first call inside a trace capture
-        (it would upload)."""
-        if "w" not in self._cat_w:
+        (it would upload). Under `dit_w8` on a bf16 token DiT, builds and caches bfloat8_b wide copies so
+        `dit_qkvf`, `dit_gres` and `dit_act_l1` stay served with half the DRAM weight traffic."""
+        w8 = self._dit_w8_on()
+        ck = "w_b8" if w8 else "w"
+        if ck not in self._cat_w:
             g_w, o_w = (self._lp[1]["g_weight"], self._lp[1]["o_weight"]) if self._lp else (self.g_weight, self.o_weight)
             if (self.atom_level or self._concat_heads
                     or not (lever("apb_cat") or lever("dit_qkvf") or lever("apb_qkvf") or lever("apb_qkvf_bf16"))
                     or getattr(self, "padded_head_dim", self.head_dim) == self.head_dim
                     or {g_w.dtype, o_w.dtype} not in ({ttnn.bfloat16}, {ttnn.float32}) or CAPTURING[0]):
                 return None
+            out_dt = ttnn.bfloat8_b if w8 else g_w.dtype
             wide = lambda w, ax: ttnn.from_torch(  # noqa: E731
                 _pad_head_lanes(ttnn.to_torch(w), self.n_heads, self.head_dim, self.padded_head_dim, ax),
-                dtype=w.dtype, layout=ttnn.TILE_LAYOUT, device=self.device)
-            self._cat_w["w"] = (wide(g_w, -1), wide(o_w, 0))
-        return (self._cat_w["w"] if (lever("apb_cat") or lever("dit_qkvf") or lever("apb_qkvf")
-                                     or lever("apb_qkvf_bf16")) else None)
+                dtype=out_dt, layout=ttnn.TILE_LAYOUT, device=self.device)
+            self._cat_w[ck] = (wide(g_w, -1), wide(o_w, 0))
+        return (self._cat_w[ck] if (lever("apb_cat") or lever("dit_qkvf") or lever("apb_qkvf")
+                                    or lever("apb_qkvf_bf16")) else None)
 
     def _qkvg_weights(self):
         """apb_qkvg's `(weight [K, 4 H P], bias [4 H P])` under `enable_lowp`, None where it does not apply: the fused
@@ -15496,7 +15513,7 @@ class AttentionPairBias(Module):
                    if lp is not None else
                    ttnn.linear(
                 s,
-                self.qkv_weight,
+                self._qkv_w(),
                 bias=self.qkv_bias,
                 compute_kernel_config=self.compute_kernel_config,
                 core_grid=CORE_GRID_MAIN,
@@ -15931,7 +15948,7 @@ class AttentionPairBias(Module):
             o = (_sdpa32_fused(ttnn.unsqueeze(qkv, 1), z, self.head_dim ** -0.5, self.n_heads, out_w=hp) if fp32 else
                  _sdpa32_fused(ttnn.unsqueeze(qkv, 1), z, self.head_dim ** -0.5, self.n_heads,
                                out_dtype=ttnn.bfloat16,
-                               ckc=_SDPA32_CKC if (apb_bf16 or lever("dit_qkvf_h4")) else _DIT_QKVF_CKC,
+                               ckc=_SDPA32_CKC if (apb_bf16 or (lever("dit_qkvf_h4") and not lever("dit_qkvf_h2"))) else _DIT_QKVF_CKC,
                                memory_config=o_mc))
         if self.recentre:
             # The output is the padded head lanes, so the ones lane `enable_recentre` put in V is there.
@@ -18594,10 +18611,24 @@ class ConditionedTransitionBlock(Module):
         self.b_to_a_weight = self.torch_to_tt("b_to_a.weight")
         self.output_projection_weight = self.torch_to_tt("output_projection.0.weight")
         self.output_projection_bias = self.torch_to_tt("output_projection.0.bias")
+        self._w8 = LazyWeights()
         self._s_o = None
         self._s_o_src = None
         self._s_o_sig = False
         account_state.register(self.drop)
+
+    def _dit_w8_on(self):
+        return (not self.atom_level and self.b_to_a_weight.dtype == ttnn.bfloat16
+                and lever("dit_w8"))
+
+    def _w_b8(self, name: str, tensor: ttnn.Tensor) -> ttnn.Tensor:
+        if self._dit_w8_on():
+            if name not in self._w8:
+                if CAPTURING[0]:
+                    return tensor
+                self._w8[name] = ttnn.typecast(tensor, ttnn.bfloat8_b)
+            return self._w8[name]
+        return tensor
 
     def drop(self):
         """Free the kept atom transition output gate (`tt_bio.account_state`)."""
@@ -18610,6 +18641,15 @@ class ConditionedTransitionBlock(Module):
         unless `dit_fc123g` is on (and silu_f32, whose PACK-thread silu the kernel runs)."""
         if not (lever("dit_fc123g") and lever("silu_f32")):
             return None
+        if self._dit_w8_on():
+            if "w3" not in self._w8:
+                if CAPTURING[0]:
+                    return getattr(self, "_w3", None)
+                swish, gates = torch.chunk(self.weights["swish_gate.0.weight"], chunks=2, dim=0)
+                self._w8["w3"] = ttnn.from_torch(
+                    _fc12_interleave(gates.t(), swish.t(), self.weights["a_to_b.weight"].t(), gx=8),
+                    layout=ttnn.TILE_LAYOUT, device=self.device, dtype=ttnn.bfloat8_b)
+            return self._w8["w3"]
         if getattr(self, "_w3", None) is None:
             swish, gates = torch.chunk(self.weights["swish_gate.0.weight"], chunks=2, dim=0)
             self._w3 = ttnn.from_torch(
@@ -18631,9 +18671,10 @@ class ConditionedTransitionBlock(Module):
             free_after_adaln()
         if callable(s_out):
             s_out = s_out()
-        gres = self._gres_fn(s_out, residual)
+        b_to_a_w = self._w_b8("b2a", self.b_to_a_weight)
+        gres = self._gres_fn(s_out, residual, b_to_a_w)
         b_a = (_dit_transition_sharded(a, self.swish_weight, self.gates_weight, self.a_to_b_weight,
-                                       self.b_to_a_weight, self.compute_kernel_config, self._w123(), out_fn=gres)
+                                       b_to_a_w, self.compute_kernel_config, self._w123(), out_fn=gres)
                if lever("dit_shard") and not self.atom_level and self.a_to_b_gate
                and not (lever("dit_act_l1") and lever("dit_tl1")
                         and prod(int(d) for d in tuple(a.padded_shape)[:-1]) // 32 >= 128) else None)
@@ -18656,14 +18697,14 @@ class ConditionedTransitionBlock(Module):
                                                                          _DIT_L1_RESERVE) else None)
         a_swish = ttnn.linear(
             a,
-            self.swish_weight,
+            self._w_b8("sw", self.swish_weight),
             compute_kernel_config=self.compute_kernel_config,
             core_grid=CORE_GRID_MAIN,
             memory_config=mc,
         )
         gates = ttnn.linear(
             a,
-            self.gates_weight,
+            self._w_b8("gt", self.gates_weight),
             compute_kernel_config=self.compute_kernel_config,
             core_grid=CORE_GRID_MAIN,
             memory_config=mc,
@@ -18674,7 +18715,7 @@ class ConditionedTransitionBlock(Module):
             if ew3_ok:
                 a_b = ttnn.linear(
                     a,
-                    self.a_to_b_weight,
+                    self._w_b8("a2b", self.a_to_b_weight),
                     compute_kernel_config=self.compute_kernel_config,
                     core_grid=CORE_GRID_MAIN,
                     memory_config=mc,
@@ -18692,7 +18733,7 @@ class ConditionedTransitionBlock(Module):
                 a_swish = ttnn.multiply_(gates, a_swish, input_tensor_a_activations=[ttnn.UnaryOpType.SILU])
                 a_b = ttnn.linear(
                     a,
-                    self.a_to_b_weight,
+                    self._w_b8("a2b", self.a_to_b_weight),
                     compute_kernel_config=self.compute_kernel_config,
                     core_grid=CORE_GRID_MAIN,
                     memory_config=mc,
@@ -18747,7 +18788,7 @@ class ConditionedTransitionBlock(Module):
                 )
         b_a = ttnn.linear(
             b,
-            self.b_to_a_weight,
+            b_to_a_w,
             compute_kernel_config=self.compute_kernel_config,
             core_grid=CORE_GRID_MAIN,
             memory_config=mc if self.atom_level else None,   # the token stream stays in DRAM
@@ -18755,14 +18796,15 @@ class ConditionedTransitionBlock(Module):
         ttnn.deallocate(b)
         return self._gated_residual(b_a, s, s_out, residual, s_keep=s_memo)
 
-    def _gres_fn(self, s_out, residual):
+    def _gres_fn(self, s_out, residual, b_to_a_w=None):
         """`dit_gres` on the transition: `b -> residual + s_out * (b @ b_to_a)` as one mm_gres program, returning
         None where it declines; None outright unless the token DiT hands in a windowed gate and the residual."""
         if residual is None or self.atom_level or not isinstance(s_out, _ColWin) or not lever("dit_gres"):
             return None
         ckc = self.compute_kernel_config
         k1 = bool(getattr(ckc, "fp32_dest_acc_en", False))
-        return lambda b: dit_gres_mm(b, self.b_to_a_weight, s_out, residual, ckc, k1)
+        w = self.b_to_a_weight if b_to_a_w is None else b_to_a_w
+        return lambda b: dit_gres_mm(b, w, s_out, residual, ckc, k1)
 
     @staticmethod
     def _gated_residual(b_a, s, s_out, residual, s_keep: bool = False):

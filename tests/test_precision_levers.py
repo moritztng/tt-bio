@@ -232,7 +232,8 @@ def test_boltz2_mode_sets_name_only_known_levers():
     assert B.WH_LEVERS_NORMAL <= B.WH_LEVERS_FAST
     assert B.BH_LEVERS_NORMAL <= B.BH_LEVERS_FAST
     assert B.BH_LEVERS_FAST - B.BH_LEVERS_NORMAL == {"acc_off", "trimul_bres_bh", "opm_b8", "trimul_gin",
-                                                     "dit_chunk", "dit_hifi2", "dit_mask8", "small_mm"}
+                                                     "dit_chunk", "dit_hifi2", "dit_mask8", "dit_w8", "small_mm",
+                                                     "dit_qkvf_h2"}
     assert not ({"diffusion_bf16", "dit_sdpa", "atom_sdpa"} & (B.LEVERS_FAST | B.WH_LEVERS_FAST | B.BH_LEVERS_FAST))
 
 
@@ -497,6 +498,44 @@ def test_dit_cond_l1_cfg_grids_and_guards(monkeypatch):
     with T.levers("dit_cond_l1,dit_cond_grid,adaln_mod"):
         assert make_dt(12, 10)._cond_l1_cfg(fake_s(8, 512)) is None
 
+
+def test_dit_w8_and_dit_qkvf_h2_fast_only_and_triatt_lofi_tail(monkeypatch):
+    import tt_bio.boltz2 as B2
+    assert {"dit_w8", "dit_qkvf_h2"} <= frozenset(T.LEVERS)
+    # Graded on Boltz-2 only, so both stay out of every shared cross-model set. The token-DiT three
+    # (dit_w8 + dit_hifi2 + dit_mask8) are fast-only: they passed the normal bar on the older 659e18c1f base
+    # (run9/n_w8, pose 1.276 A vs a 1.564 A floor) but FAIL it on the current normal set both ways, stacked on
+    # top of it (grade_union.md, TM CI [-0.0063, -0.0001]) and swapped in for triatt_lofi (grade_bisect.md,
+    # pose 1.698 A vs a 1.543 A floor). triatt_lofi is in BH normal; dit_qkvf_h2 has only ever been fast.
+    assert {"dit_w8", "dit_qkvf_h2"} <= T.UNGRADED_LEVERS
+    assert not ({"dit_w8", "dit_qkvf_h2"} & (T.FAST_LEVERS | T.NORMAL_LEVERS))
+    assert {"dit_w8", "dit_qkvf_h2", "triatt_lofi"} <= B2.BH_LEVERS_FAST
+    assert not ({"dit_w8", "dit_hifi2", "dit_mask8", "dit_qkvf_h2"} & B2.BH_LEVERS_NORMAL)
+    assert "triatt_lofi" in B2.BH_LEVERS_NORMAL
+    assert not ({"dit_w8", "dit_qkvf_h2", "triatt_lofi"} & B2.WH_LEVERS_FAST)
+    # Verify triatt_sdpa_tail selects LoFi only when triatt_lofi + lofi_allowed()
+    import tt_bio.triatt_sdpa_tail as TST
+    monkeypatch.setattr(T, "is_wormhole", lambda: False)
+    seen = []
+    monkeypatch.setattr(TST, "_dram_tile", lambda *a, **kw: True)
+    monkeypatch.setattr(TST, "core_groups", lambda g, h: [(0, 0)])
+    monkeypatch.setattr(TST, "plan_chunks", lambda s, b, n: [(0, s)])
+    monkeypatch.setattr(TST, "_build", lambda *a, **kw: seen.append(a[12]) or None)
+    import types
+    t = types.SimpleNamespace(shape=(1, 4, 32, 32), padded_shape=(1, 4, 32, 32), dtype=T.ttnn.bfloat16,
+                              memory_config=lambda: types.SimpleNamespace(buffer_type=T.ttnn.BufferType.DRAM),
+                              buffer_address=lambda: 1, device=lambda: None)
+    wo = types.SimpleNamespace(shape=(128, 128), padded_shape=(128, 128), dtype=T.ttnn.bfloat16,
+                               memory_config=lambda: types.SimpleNamespace(buffer_type=T.ttnn.BufferType.DRAM),
+                               buffer_address=lambda: 2, device=lambda: None)
+    TST._CACHE.clear()
+    with T.levers(()):
+        TST.sdpa_tail(t, t, t, t, t, wo, t, t, 1.0)
+    with T.levers("triatt_lofi"):
+        TST.sdpa_tail(t, t, t, t, t, wo, t, t, 1.0)
+    TST._CACHE.clear()
+    assert seen[0][0] == T.ttnn.MathFidelity.HiFi2
+    assert seen[1][0] == T.ttnn.MathFidelity.LoFi
 
 def test_dit_gres_mm_120core_transpose_selection(monkeypatch):
     """On BH 12x10 for mt in [100, 130] and (kt, nt) in ((32, 24), (48, 24)), `dit_gres_mm` uses

@@ -1139,6 +1139,20 @@ Together they cut the non-trunk, non-diffusion stages from 1,200.9 to 296.3 ms a
 chip 4 at 1287-1306 MHz median, min 1200 / max 1350 MHz over 309 samples, loadavg 3.87 to 9.51, coords and pLDDT
 digests identical across chips 4 and 5).
 
+On Blackhole, `--fast` keeps the diffusion transformer's token-block weights as block-fp8, runs the bf16 diffusion
+linears at HiFi2, reads the attention mask in the low-precision format (`dit_w8`, `dit_hifi2`, `dit_mask8`), and runs
+triangle attention's fused attention at LoFi and the token blocks' fused qkv attention at HiFi2 instead of HiFi4
+(`triatt_lofi`, `dit_qkvf_h2`). The block-fp8 weights alone are about 40 GB less weight traffic over the 200 diffusion
+steps of a 512-token fold. Graded on the fast bar across 11 complexes x 4 seeds (44 paired folds): CA-lDDT -0.0053
+[-0.0107, +0.0015] against the 0.03 bar, pLDDT -0.0024 (worst complex -0.009 against 0.05), DockQ -0.0121, ipTM
++0.0495 [+0.0230, +0.0877], docking 24 of 44 both ways, same-seed top pose 1.632 A against a 1.564 A seed floor.
+The block-fp8 diffusion set was also measured on the stricter normal bar and left out of normal mode: on its own it
+passed (DockQ -0.0039 [-0.0150, +0.0044], top pose 1.276 A against a 1.564 A floor) and it is worth 0.246 s of the
+200-step diffusion replay, but on the current normal set it fails, both stacked on it (TM -0.0033, 95 % CI upper
+-0.0001) and swapped in for `triatt_lofi` (same-seed top pose 1.698 A against a 1.543 A seed floor), on 44 paired
+folds each. `triatt_lofi` is in normal mode on its own merit (DockQ -0.0024 [-0.0135, +0.0081], top pose 1.83 A
+against 2.18 A between seeds).
+
 **RFD4** runs its trunk's pair transition and triangle-multiplication input projection with block-fp8
 weights and a bf16 matmul kernel, and runs the pair transition (`pair_block`) and the triangle
 multiplication's output (`pair_tail`) as one program each with the residual add into the fp32 pair stream,
