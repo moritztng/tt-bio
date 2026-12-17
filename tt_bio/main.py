@@ -2667,7 +2667,7 @@ def _source_col(art) -> str:
     "files.ipd.uw.edu" is the answer to the question a reader actually has."""
     if art.source == "manual":
         return "manual"
-    if art.source == "hf-repo":
+    if art.source in ("hf-repo", "hf-tensors"):
         return "huggingface.co"
     hosts = dict.fromkeys(weights.source_host(s) for s in art.sources)
     return ",".join(hosts) if len(hosts) == 1 else f"{next(iter(hosts))}+{len(hosts) - 1}"
