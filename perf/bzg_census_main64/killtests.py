@@ -211,6 +211,8 @@ def run_stats(out_path: Path):
     call_idx = [0]
 
     def spy(self, s, z, *args, **kw):
+        if not self.transform_s:
+            return orig_call(self, s, z, *args, **kw)
         idx = call_idx[0]
         call_idx[0] += 1
         # only trunk 64 layers * 4 passes = 256
