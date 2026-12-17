@@ -563,7 +563,7 @@ def test_dit_gres_mm_120core_transpose_selection(monkeypatch):
     monkeypatch.setattr(T, "is_wormhole", lambda: True)
     with T.levers("dit_gres,dit_gres_n3"):
         T.dit_gres_mm(mk((8, 512, 1024)), mk((1024, 768)), object(), object(), None, True)
-    assert calls == [((4, 4, 3, 1, 3), True)]
+    assert calls == [((2, 1, 4, 1, 4), True)]
 
 
 def test_weighted_rigid_align_3d_bmm_matches_einsum():
