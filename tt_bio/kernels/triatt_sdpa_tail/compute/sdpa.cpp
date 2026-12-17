@@ -47,12 +47,6 @@
 #ifndef TAIL_MATH_APPROX
 #define TAIL_MATH_APPROX 1
 #endif
-#ifndef COMP_ABL
-#define COMP_ABL 0
-#endif
-#ifndef IM_BFP8
-#define IM_BFP8 0
-#endif
 #ifndef EXP_CONT
 #define EXP_CONT 0
 #endif
@@ -304,9 +298,6 @@ void sdpa_tail_v4_step(
     cb_wait_front(cb_kt_in, DHt * Sk_chunk_t);
     if constexpr (!uniform_dataformat) {
         reconfig_data_format(cb_kt_in, cb_q_in);
-#if IM_BFP8
-        pack_reconfig_data_format(cb_qkt_im);
-#endif
     }
     mm_no_mop_init_short(cb_q_in, cb_kt_in, true, sbw, 1, DHt);
     MATH((seed_addrmod_init()));
@@ -319,7 +310,6 @@ void sdpa_tail_v4_step(
         for (uint32_t kt = 0; kt < kt_blocks; ++kt) {
             const uint32_t mask_off = q * Sk_chunk_t + kt * sbw;
             tile_regs_acquire();
-#if !(COMP_ABL & 1)
 #if SEED_STEP_TILES
             UNPACK((seed_unpack_srcb_row(cb_mask_in, mask_off, sbw)));
             for (uint32_t c = 0; c < sbw; ++c) {
@@ -331,13 +321,10 @@ void sdpa_tail_v4_step(
                 MATH((seed_srcb_to_dst(c)));
             }
 #endif
-#endif
-#if !(COMP_ABL & 2)
             for (uint32_t inner = 0; inner < DHt; ++inner) {
                 matmul_block_no_mop(
                     cb_q_in, cb_kt_in, q * DHt + inner, kt * sbw + inner * Sk_chunk_t, 0, true, sbw, 1, DHt);
             }
-#endif
             tile_regs_commit();
             tile_regs_wait();
             pack_tile<true>(0, cb_qkt_im, mask_off);
@@ -362,9 +349,6 @@ void sdpa_tail_v4_step(
         cb_reserve_back(cb_normalized_out, Sq_chunk_t);
         if constexpr (!uniform_dataformat) {
             reconfig_data_format(cb_out_im_B, cb_sum_prev);
-#if IM_BFP8
-            pack_reconfig_data_format(cb_normalized_out);
-#endif
         }
         tile_regs_acquire();
         mul_bcast_cols_init_short(cb_out_im_B, cb_sum_prev);
@@ -384,9 +368,8 @@ void sdpa_tail_v4_step(
             semaphore::t6_sem(semaphore::MATH_PACK),
             p_stall::STALL_ON_ZERO));
         PACK(TT_SETC16(DEST_TARGET_REG_CFG_MATH_Offset_ADDR32, ckernel::packer::get_packer_dest_offset()));
-        gate_poly_tile_pack_nostall<GATE_POLY, G, true>(0);
-        for (uint32_t j = 1; j < G; ++j) {
-            gate_poly_tile_pack_nostall<GATE_POLY, G, false>(j);
+        for (uint32_t j = 0; j < G; ++j) {
+            gate_poly_tile_pack_nostall<GATE_POLY, G>(j);
         }
         PACK(TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU));
         for (uint32_t j = 0; j < G; ++j) {
@@ -398,23 +381,16 @@ void sdpa_tail_v4_step(
     cb_wait_front(cb_qkt_im, Sq_chunk_t * Sk_chunk_t);
     cb_reserve_back(cb_max_B, Sq_chunk_t);
     if constexpr (!uniform_dataformat) {
-#if IM_BFP8
-        reconfig_data_format(cb_qkt_im, cb_identity_scale_in);
-        pack_reconfig_data_format(cb_max_B);
-#else
         if (!has_prev_gate) {
             reconfig_data_format(cb_qkt_im, cb_identity_scale_in);
         }
-#endif
     }
     tile_regs_acquire();
-#if !(COMP_ABL & 4)
     reduce_block_max_row_init<Sk_chunk_t>();
     for (uint32_t r = 0; r < Sq_chunk_t; ++r) {
         reduce_block_max_row<Sk_chunk_t>(cb_qkt_im, cb_identity_scale_in, r * Sk_chunk_t, r);
     }
     reduce_block_max_row_uninit(cb_qkt_im);
-#endif
     // Reset SFPU handoff semaphore BEFORE MAX commits so PACK's post below is strictly after SEMINIT.
     MATH(TTI_SEMINIT(1, 0, semaphore::t6_sem(semaphore::UNPACK_OPERAND_SYNC)));
     tile_regs_commit();
@@ -478,37 +454,24 @@ void sdpa_tail_v4_step(
                 const uint32_t out_base = q * Sk_chunk_t + kt * sbw;
                 tile_regs_acquire();
                 // FPU SUB(0..sbw-1) overlaps with PACK's EXP_{prev}(M..sbw-1).
-#if !(COMP_ABL & 128)
                 sub_tiles_bcast_cols_custom(cb_qkt_im, cb_max_B, out_base, q, 0, sbw);
-#endif
                 // Take SFPU from PACK and run EXP(0..M-1) while PACK drains blocked QKT + SUMPACK.
                 MATH(TTI_SEMWAIT(
                     p_stall::STALL_SFPU | p_stall::STALL_SYNC,
                     semaphore::t6_sem(semaphore::UNPACK_OPERAND_SYNC),
                     p_stall::STALL_ON_ZERO));
                 MATH(TTI_SEMGET(semaphore::t6_sem(semaphore::UNPACK_OPERAND_SYNC)));
-#if !(COMP_ABL & 8)
                 MATH((st_v4_math_exp_run_range(0, M)));
-#endif
                 tile_regs_commit();
 
                 // PACK: wait for MATH SUB+EXP(0..M-1), run EXP(M..sbw-1) (overlapped with MATH's next SUB),
                 // release SFPU immediately back to MATH, then 1x blocked QKT pack + sbw sumpacks.
                 PACK((st_pack_wait_for_math_sfpu()));
-#if !(COMP_ABL & 8)
                 PACK((st_v4_pack_exp_run_range(M, sbw)));
                 PACK(TTI_STALLWAIT(p_stall::STALL_PACK | p_stall::STALL_SYNC, p_stall::WAIT_SFPU));
-#endif
                 PACK((t6_semaphore_post<p_stall::NONE>(semaphore::UNPACK_OPERAND_SYNC)));
-#if IM_BFP8
-                pack_reconfig_data_format(cb_qkt_im);
-#endif
                 PACK((llk_pack_mop_config<false, false, false>(cb_qkt_im, sbw)));
                 pack_tile<true>(0, cb_qkt_im, out_base);
-#if !(COMP_ABL & 16)
-#if IM_BFP8
-                pack_reconfig_data_format(cb_sum_cur);
-#endif
                 PACK((llk_pack_mop_config<false, false, false>(cb_sum_cur, 1)));
                 PACK((llk_pack_reconfig_l1_acc(kt > 0 ? 1 : 0)));
 #pragma GCC unroll 1
@@ -519,7 +482,6 @@ void sdpa_tail_v4_step(
                     }
                 }
                 PACK((llk_pack_reconfig_l1_acc(0)));
-#endif
                 tile_regs_release();
             }
         }
@@ -562,9 +524,8 @@ void sdpa_tail_v4_step(
             semaphore::t6_sem(semaphore::MATH_PACK),
             p_stall::STALL_ON_ZERO));
         PACK(TT_SETC16(DEST_TARGET_REG_CFG_MATH_Offset_ADDR32, ckernel::packer::get_packer_dest_offset()));
-        gate_poly_tile_pack_nostall<GATE_POLY, G, true>(0);
-        for (uint32_t j = 1; j < G; ++j) {
-            gate_poly_tile_pack_nostall<GATE_POLY, G, false>(j);
+        for (uint32_t j = 0; j < G; ++j) {
+            gate_poly_tile_pack_nostall<GATE_POLY, G>(j);
         }
         PACK(TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU));
         for (uint32_t j = 0; j < G; ++j) {
@@ -581,11 +542,9 @@ void sdpa_tail_v4_step(
     }
     mm_no_mop_init_short(cb_qkt_im, cb_v_in, false, vDHt, Sq_chunk_t, Sk_chunk_t);
     tile_regs_acquire();
-#if !(COMP_ABL & 32)
     for (uint32_t k = 0; k < Sk_chunk_t; ++k) {
         matmul_block_no_mop(cb_qkt_im, cb_v_in, k, k * vDHt, 0, false, vDHt, Sq_chunk_t, Sk_chunk_t);
     }
-#endif
     tile_regs_commit();
     // Reserve cb_out_im_B on PACK strictly AFTER GATE(4..7) finished and UNPACK popped cb_out_im_B(nb - 1).
     cb_reserve_back(cb_out_im_B, Sq_chunk_t * vDHt);
@@ -604,9 +563,7 @@ void sdpa_tail_v4_step(
     }
     mm_no_mop_init_short(cb_sum_cur, cb_col_identity, false, 1, Sq_chunk_t, 1);
     tile_regs_acquire();
-#if !(COMP_ABL & 64)
     matmul_block_no_mop(cb_sum_cur, cb_col_identity, 0, 0, 0, false, 1, Sq_chunk_t, 1);
-#endif
     tile_regs_commit();
     cb_pop_front(cb_sum_cur, Sq_chunk_t);
     cb_reserve_back(cb_sum_cur, Sq_chunk_t);
@@ -614,10 +571,8 @@ void sdpa_tail_v4_step(
         p_stall::STALL_TDMA | p_stall::STALL_CFG | p_stall::STALL_SFPU,
         semaphore::t6_sem(semaphore::MATH_PACK),
         p_stall::STALL_ON_ZERO));
-#if !(COMP_ABL & 64)
     PACK((st_v4_pack_recip_block<Sq_chunk_t>()));
     PACK(TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU));
-#endif
     for (uint32_t j = 0; j < Sq_chunk_t; ++j) {
         pack_tile<true>(j, cb_sum_cur, j);
     }
@@ -657,9 +612,8 @@ void sdpa_tail_v4_gate_epilogue(const uint32_t cb_out_im_B, const uint32_t cb_su
             semaphore::t6_sem(semaphore::MATH_PACK),
             p_stall::STALL_ON_ZERO));
         PACK(TT_SETC16(DEST_TARGET_REG_CFG_MATH_Offset_ADDR32, ckernel::packer::get_packer_dest_offset()));
-        gate_poly_tile_pack_nostall<GATE_POLY, G, true>(0);
-        for (uint32_t j = 1; j < G; ++j) {
-            gate_poly_tile_pack_nostall<GATE_POLY, G, false>(j);
+        for (uint32_t j = 0; j < G; ++j) {
+            gate_poly_tile_pack_nostall<GATE_POLY, G>(j);
         }
         PACK(TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU));
         for (uint32_t j = 0; j < G; ++j) {
