@@ -271,18 +271,28 @@ WH_LEVERS_FAST = LEVERS_FAST | {"triatt_ln", "apb_ln", "dit_cond_jit", "trimul_s
 # 1.023 A median against 1.639 A A/A seed floor, docking 24/44 both arms, 2/2 cross-chip card-independent (chips 22 vs 23).
 # B=8 cfcb_512 ABBA on Galaxy .33 chip 23 at AICLK median 1300 MHz (min 1212): -0.1126 s/fold paired median
 # (5.6864 -> 5.5596 s/fold, 4/4 pairs, combined with bit-exact Blackhole T1/T2 schedules; bzg-kl-trimul, 2026-12-17).
+# pair_ln + pair_ln_hm + apb_qkvf_bf16 (Blackhole-only fast pair LayerNorm for pair transitions, fused LayerNorm +
+# head-major narrow projection directly to L1/DRAM for AttentionPairBias and PairWeightedAveraging, and bf16
+# Pairformer AttentionPairBias fused _sdpa32 with L1 qkv/o/g/bias/s_norm): 44-fold normal grade on 11 complexes x
+# 4 seeds (Galaxy .33 chips 20-25, grade1, 2026-12-17), PASS: DockQ +0.0018 [-0.0051, +0.0092], CA-lDDT +0.0004
+# [-0.0011, +0.0027], TM -0.0000 [-0.0054, +0.0047], LRMSD +0.0764 [-0.9750, +1.1071], iRMSD +0.2341 [-0.4269, +0.9818],
+# pLDDT -0.0010 [-0.0024, +0.0004], ipTM +0.0109 [-0.0170, +0.0395] (every 95 % CI covers 0), same-seed top pose
+# median 1.114 A against a 1.703 A A/A seed floor, docking 24/44 both arms, 0 non-finite, 20/20 cross-chip CIF SHA-256
+# match (chips 20 vs 21). Each sub-group (pair_ln+pair_ln_hm and apb_qkvf_bf16) also PASSed the same normal grade alone.
+# B=8 cfcb_512 ABBA on Galaxy .33 chip 21 at AICLK median 1318 MHz (min 1168, max 1350, 353 samples, loadavg 5.18-9.42):
+# -0.1537 s/fold paired median (5.1591 -> 4.9989 s/fold, 4/4 pairs negative, 0 declines; bzg-kl-lnfuse, 2026-12-17).
 # ie_dev (Boltz-2 input-embedder atom encoder on device) in Blackhole normal: 44-fold BH normal grade on Galaxy .33
-# (chips 5-7, 11 complexes x 4 seeds + l512, grade_iedev.md, 2026-12-17): PASS, 0 failed/non-finite, DockQ +0.0013
-# [-0.0051, +0.0071], CA-lDDT +0.0003 [-0.0006, +0.0015], pLDDT -0.0010, ipTM -0.0130 (interval covers 0),
-# same-seed top pose 0.988 A against 1.639 A seed floor, docking 24/44 both arms, l512 CA-lDDT 0.854 vs A/A 0.757.
-# Cuts input_embedder from 479.4 -> 49.8 ms/fold (-430 ms/fold at B=8 cfcb_512).
+# (chips 5-7, 11 complexes x 4 seeds + l512, grade_stack2.md, 2026-12-17): PASS, 0 failed/non-finite, DockQ -0.0022
+# [-0.0143, +0.0077], CA-lDDT +0.0004 [-0.0002, +0.0011], TM -0.0017 [-0.0065, +0.0015], pLDDT -0.0006 [-0.0018, +0.0007],
+# ipTM -0.0005 [-0.0429, +0.0373] (every 95 % CI covers 0), same-seed top pose median 1.011 A against 1.639 A seed floor,
+# docking 24/44 both arms, l512 CA-lDDT 0.781 vs A/A 0.757, 20/20 cross-chip CIF SHA-256 match (chips 20-21 vs 5,7).
 BH_LEVERS_NORMAL = LEVERS_NORMAL | {"triatt_tail", "adaln_mod", "transition_ws", "ws_resid", "atom_l1", "dit_qkvf",
                                    "dit_qkvf_h4", "trimul_t2", "trimul_t2_psig", "trimul_sig6", "atom_kvw",
                                    "trimul_x8", "pair_x8t", "triatt_k1", "triatt_ln", "trimul_t1", "trimul_t1_psig",
                                    "ws_l1dest", "ws_psilu", "ws_lut2", "dit_shoist", "adaln_at", "triatt_tail_t_pipe",
                                    "triatt_ln_b8", "triatt_ln_b8g", "transition_b8", "triatt_sdpa_tail", "dit_gres",
                                    "dit_gres_n3", "dit_qbox", "dit_shard", "dit_fc123g", "atom_mod", "dit_tl1",
-                                   "dit_cond_l1", "dit_act_l1", "ie_dev"}
+                                   "dit_cond_l1", "dit_act_l1", "pair_ln", "pair_ln_hm", "apb_qkvf_bf16", "ie_dev"}
 # atom_l1 + dit_chunk + dit_fc123g + dit_hifi2 + dit_mask8 + dit_shard + small_mm (f_h2 stack, with _dit_fc123g_kb
 # L1-budget K-block sizing so 5-sample BH diffusion fits at bw=2 <= 900 KB): clean p150a 512 x 1 fast, 4 in-process
 # pairs at AICLK 1350 MHz, -0.716 s (-6.9%) median (bh_p150a_ab/f_h2, spd-m-boltz2-7, 2026-12-09). 43/44-fold fast
