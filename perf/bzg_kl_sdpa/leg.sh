@@ -13,7 +13,7 @@ export TT_METAL_CACHE="$R/metal-cache-c$CHIP" PATH="/home/ttuser/bzg/env/bin:$PA
 cd "$R/tt-bio"
 echo "start $(date -u +%FT%TZ) chip=$CHIP cores=$CORES script=$SCRIPT args=$* git=$(git rev-parse --short HEAD)" > "$S"
 [ -n "${TLOCK:-}" ] && PRE="flock /tmp/bzg-timing.lock" || PRE=""
-setsid flock "/tmp/bzg-chip-$CHIP.lock" $PRE taskset -c "$CORES" timeout 3000 python3 "$SCRIPT" "$@" > "$L" 2>&1 < /dev/null &
+setsid flock "/tmp/bzg-chip-$CHIP.lock" $PRE taskset -c "$CORES" timeout 3600 python3 "$SCRIPT" "$@" > "$L" 2>&1 < /dev/null &
 J=$!
 echo "pid $J" >> "$S"
 while kill -0 "$J" 2>/dev/null; do
