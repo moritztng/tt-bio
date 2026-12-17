@@ -36,12 +36,23 @@ run1() {
   [ -e $R/STOPPED ] && { log "$name: STOPPED"; return 3; }
   mkdir -p $out
   [ -d $R/mcache/c$c ] || { mkdir -p $R/mcache; cp -a $SEED_CACHE $R/mcache/c$c 2>/dev/null || mkdir -p $R/mcache/c$c; }
-  ( cd $R/tt-bio && env TT_BIO_LEVERS="$lv" "$@" PYTHONPATH=$R/tt-bio TT_METAL_CACHE=$R/mcache/c$c \
-      TT_VISIBLE_DEVICES=$c TT_BIO_LEASE_CARDS=$c TT_BIO_LEASE_HOLDER=worker:bzg-dit-stepprec \
-      OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 OPENBLAS_NUM_THREADS=2 \
-      timeout 5400 $PY perf/spd/bench.py --model boltz2 --data $DATA --out $out --chip $c \
-      --arm "$name" --inputs "$inputs" --warm 1 --seed $SEED > $out/bench.log 2>&1 )
-  local rc=$?
+  local rc=1 try
+  for try in 1 2 3; do
+    ( cd $R/tt-bio && env TT_BIO_LEVERS="$lv" "$@" PYTHONPATH=$R/tt-bio TT_METAL_CACHE=$R/mcache/c$c \
+        TT_VISIBLE_DEVICES=$c TT_BIO_LEASE_CARDS=$c TT_BIO_LEASE_HOLDER=worker:bzg-dit-stepprec \
+        OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 OPENBLAS_NUM_THREADS=2 \
+        timeout 5400 $PY perf/spd/bench.py --model boltz2 --data $DATA --out $out --chip $c \
+        --arm "$name" --inputs "$inputs" --warm 1 --seed $SEED > $out/bench.log.$try 2>&1 )
+    rc=$?
+    [ $rc -eq 0 ] && { cp $out/bench.log.$try $out/bench.log; break; }
+    # The chip's ethernet cores sometimes do not come back on open ("active ethernet core"); the board
+    # needs a reset, not a different lever set. Same retry the ship-cell chain runs.
+    [ -s $out/bench.jsonl ] && mv $out/bench.jsonl $out/bench.jsonl.try$try
+    grep -q "active ethernet core" $out/bench.log.$try && flock /tmp/bzg-reset.lock \
+      env PATH=/home/ttuser/bzg/env/bin:$PATH timeout 300 tt-smi -r $c >> $out/reset.log 2>&1
+    cp $out/bench.log.$try $out/bench.log
+    log "$name chip $c try $try rc=$rc, retrying"
+  done
   echo "rc=$rc $(date -u +%FT%TZ)" > $out/status
   log "$name chip $c rc=$rc"
   return $rc
