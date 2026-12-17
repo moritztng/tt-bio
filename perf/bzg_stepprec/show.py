@@ -21,8 +21,8 @@ def rows(d: Path):
         if not r:
             continue
         yield dict(chip=int(chip[1:]), leg=int(leg[1:]), arm=arm,
-                   ms=r["ms_per_step"], clk=r.get("clk_med") or r.get("clk_median"),
-                   fold=fo.get("s_per_fold"), fclk=fo.get("clk_med"),
+                   ms=r["ms_per_step"], clk=fo.get("clk_aiclk_med"),
+                   fold=round(j["warm_s"] / j["B"], 4), fclk=fo.get("clk_aiclk_min"),
                    step_ms=fo.get("step_ms_med"), bub=j.get("bubble_s_per_fold"))
 
 
@@ -31,8 +31,8 @@ def main(d="out"):
     if not rs:
         print("no finished readings yet")
         return 1
-    print(f"{'chip':>4} {'leg':>3} {'arm':>3} {'replay ms/step':>14} {'clk':>6} "
-          f"{'s/fold(replay)':>14} {'warm s/fold':>12} {'fold clk':>8} {'bubble s/f':>10}")
+    print(f"{'chip':>4} {'leg':>3} {'arm':>3} {'replay ms/step':>14} {'fold clk':>8} "
+          f"{'s/fold(replay)':>14} {'warm s/fold':>12} {'clk min':>8} {'bubble s/f':>10}")
     for r in rs:
         print(f"{r['chip']:>4} {r['leg']:>3} {r['arm']:>3} {r['ms']:>14.3f} {str(r['clk']):>6} "
               f"{r['ms'] * 200 / 8 / 1e3:>14.4f} {str(r['fold']):>12} {str(r['fclk']):>8} {str(r['bub']):>10}")
