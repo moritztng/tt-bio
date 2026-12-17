@@ -152,7 +152,7 @@ def main() -> int:
 
     T.DiffusionTransformer.__call__ = _tapped_dt_call
 
-    def one_step_out(B: int):
+    def one_step_out(B: int, trace: bool = True, tap: bool = False):
         sub_kws = kws[:B]
         conds = [k["diffusion_conditioning"] for k in sub_kws]
         dc = dict(
@@ -166,8 +166,11 @@ def main() -> int:
         for m in model.modules():
             if hasattr(m, "reset_static_cache"):
                 m.reset_static_cache()
-        stage_taps[B] = {}
-        stage_taps["_active"] = B
+        orig_dt = model.structure_module._diffusion_trace
+        model.structure_module._diffusion_trace = trace
+        if tap:
+            stage_taps[B] = {}
+            stage_taps["_active"] = B
         try:
             with state._maybe_ref_bf16():
                 out = model.structure_module.preconditioned_network_forward(
@@ -183,6 +186,7 @@ def main() -> int:
                 )
         finally:
             stage_taps["_active"] = None
+            model.structure_module._diffusion_trace = orig_dt
         ttnn.synchronize_device(dev)
         res = out.detach().float().cpu()
         for m in model.modules():
@@ -198,9 +202,19 @@ def main() -> int:
 
     try:
         with T.levers(model._levers):
-            out8 = one_step_out(8)
-            out12 = one_step_out(12)
-            out16 = one_step_out(16)
+            out8 = one_step_out(8, trace=True, tap=False)
+            out12 = one_step_out(12, trace=True, tap=False)
+            out16 = one_step_out(16, trace=True, tap=False)
+            if not torch.equal(out16[:8], out8):
+                out8_e = one_step_out(8, trace=False, tap=True)
+                out12_e = one_step_out(12, trace=False, tap=True)
+                out16_e = one_step_out(16, trace=False, tap=True)
+                rec["step0_diag"]["eager_vs_traced"] = {
+                    "B8_equal": bool(torch.equal(out8_e, out8)),
+                    "B12_equal": bool(torch.equal(out12_e, out12)),
+                    "B16_equal": bool(torch.equal(out16_e, out16)),
+                }
+                print(f"  [eager_vs_traced] {rec['step0_diag']['eager_vs_traced']}", flush=True)
     finally:
         T.DiffusionTransformer.__call__ = orig_dt_call
 
