@@ -494,3 +494,32 @@ def test_dit_cond_l1_cfg_grids_and_guards(monkeypatch):
     monkeypatch.setattr(T, "is_wormhole", lambda: False)
     with T.levers("dit_cond_l1,dit_cond_grid,adaln_mod"):
         assert make_dt(12, 10)._cond_l1_cfg(fake_s(8, 512)) is None
+
+
+def test_dit_w8_and_dit_qkvf_h2_registered_ungraded_and_triatt_lofi_tail(monkeypatch):
+    assert {"dit_w8", "dit_qkvf_h2"} <= frozenset(T.LEVERS)
+    assert {"dit_w8", "dit_qkvf_h2"} <= T.UNGRADED_LEVERS
+    assert not ({"dit_w8", "dit_qkvf_h2"} & (T.FAST_LEVERS | T.NORMAL_LEVERS))
+    # Verify triatt_sdpa_tail selects LoFi only when triatt_lofi + lofi_allowed()
+    import tt_bio.triatt_sdpa_tail as TST
+    monkeypatch.setattr(T, "is_wormhole", lambda: False)
+    seen = []
+    monkeypatch.setattr(TST, "_dram_tile", lambda *a, **kw: True)
+    monkeypatch.setattr(TST, "core_groups", lambda g, h: [(0, 0)])
+    monkeypatch.setattr(TST, "plan_chunks", lambda s, b, n: [(0, s)])
+    monkeypatch.setattr(TST, "_build", lambda *a, **kw: seen.append(a[12]) or None)
+    import types
+    t = types.SimpleNamespace(shape=(1, 4, 32, 32), padded_shape=(1, 4, 32, 32), dtype=T.ttnn.bfloat16,
+                              memory_config=lambda: types.SimpleNamespace(buffer_type=T.ttnn.BufferType.DRAM),
+                              buffer_address=lambda: 1, device=lambda: None)
+    wo = types.SimpleNamespace(shape=(128, 128), padded_shape=(128, 128), dtype=T.ttnn.bfloat16,
+                               memory_config=lambda: types.SimpleNamespace(buffer_type=T.ttnn.BufferType.DRAM),
+                               buffer_address=lambda: 2, device=lambda: None)
+    TST._CACHE.clear()
+    with T.levers(()):
+        TST.sdpa_tail(t, t, t, t, t, wo, t, t, 1.0)
+    with T.levers("triatt_lofi"):
+        TST.sdpa_tail(t, t, t, t, t, wo, t, t, 1.0)
+    TST._CACHE.clear()
+    assert seen[0][0] == T.ttnn.MathFidelity.HiFi2
+    assert seen[1][0] == T.ttnn.MathFidelity.LoFi
