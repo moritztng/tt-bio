@@ -79,7 +79,20 @@ ABL_SETTINGS: list[tuple[str, dict]] = [
 #: of the live call, so an arm here is one argument swap, no lever and no rebuild of the model: it
 #: prices the projection's fidelity exactly where the fold runs it. These change values by design,
 #: so each reports its relative RMS against the base arm's outputs instead of bit-exactness.
-FID_ARMS = ["base", "HiFi2", "LoFi", "HiFi4"]
+#: name -> how to build the arm's ckc from the live one `(fidelity, approx, fp32_dest_acc, full_sync)`.
+#: `tt` is the ttnn module, passed in because this file imports ttnn only after the device env is set.
+FID_ARMS = {
+    "base": lambda c, tt: c,
+    "HiFi2": lambda c, tt: (tt.MathFidelity.HiFi2,) + tuple(c[1:]),
+    "LoFi": lambda c, tt: (tt.MathFidelity.LoFi,) + tuple(c[1:]),
+    "HiFi4": lambda c, tt: (tt.MathFidelity.HiFi4,) + tuple(c[1:]),
+    "no_fp32_acc": lambda c, tt: (c[0], c[1], False, c[3]),
+    "approx": lambda c, tt: (c[0], True, c[2], c[3]),
+    "no_fp32_acc_approx": lambda c, tt: (c[0], True, False, c[3]),
+    "hifi2_no_fp32_acc": lambda c, tt: (tt.MathFidelity.HiFi2, c[1], False, c[3]),
+    "full_sync": lambda c, tt: (c[0], c[1], c[2], True),
+    "base_again": lambda c, tt: c,
+}
 
 
 def _sequence(path: Path) -> str:
@@ -131,7 +144,7 @@ def main() -> int:
 
     _launch = TL._launch
     seen = {"n": 0, "done": False}
-    settings = [(n, {}) for n in FID_ARMS] if a.fid else (ABL_SETTINGS if a.abl else SETTINGS)
+    settings = [(n, {}) for n in FID_ARMS] if a.fid else (ABL_SETTINGS if a.abl else SETTINGS)  # noqa: E501
     KNOBS = sorted({k for _, d in settings for k in d})
 
     def host_of(outs):
@@ -159,7 +172,7 @@ def main() -> int:
             args = list(args)
             if a.fid:
                 # args[6] is the live `ckc` tuple (fidelity, approx, fp32_acc, full_sync).
-                args[6] = base_ckc if name == "base" else (getattr(ttnn.MathFidelity, name),) + tuple(base_ckc[1:])
+                args[6] = tuple(FID_ARMS[name](base_ckc, ttnn))
                 row["ckc"] = [str(v) for v in args[6]]
             try:
                 r = _launch(*args, **kw)
