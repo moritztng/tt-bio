@@ -17,6 +17,9 @@ void kernel_main() {
     const uint32_t out_addr = get_common_arg_val<uint32_t>(0);
     const uint32_t first = get_arg_val<uint32_t>(0);
     const uint32_t count = get_arg_val<uint32_t>(1);
+    const uint32_t tail_u = get_arg_val<uint32_t>(2);
+    const uint32_t tail_r0 = get_arg_val<uint32_t>(3);
+    const uint32_t tail_rc = get_arg_val<uint32_t>(4);
     constexpr uint32_t MT = get_compile_time_arg_val(0);
     constexpr uint32_t NT = get_compile_time_arg_val(1);
     constexpr uint32_t NB = get_compile_time_arg_val(2);
@@ -27,12 +30,12 @@ void kernel_main() {
     const auto so = TensorAccessor(o_args, out_addr);
     const uint32_t to = get_tile_size(cb_out);
     constexpr uint32_t CH = MT * NT;
-    for (uint32_t u = first; u < first + count; ++u) {
+    auto run_unit = [&](uint32_t u, uint32_t r0, uint32_t rc) {
         const uint32_t row0 = (u / NS) * MT, j = u % NS, n0 = j * NB + NB > NT ? NT - NB : j * NB;
 #ifdef BRES_ROT
         const uint32_t rot = (u / NS) % CH;
 #endif
-        for (uint32_t r = 0; r < MT; ++r) {
+        for (uint32_t r = r0; r < r0 + rc; ++r) {
             for (uint32_t n = 0; n < NB; n += W) {
                 cb_wait_front(cb_out, W);
                 uint32_t rd = get_read_ptr(cb_out);
@@ -46,9 +49,16 @@ void kernel_main() {
 #endif
                 }
 #endif
-                noc_async_write_barrier();
+                noc_async_writes_flushed();
                 cb_pop_front(cb_out, W);
             }
         }
+    };
+    for (uint32_t u = first; u < first + count; ++u) {
+        run_unit(u, 0, MT);
     }
+    if (tail_rc > 0) {
+        run_unit(tail_u, tail_r0, tail_rc);
+    }
+    noc_async_write_barrier();
 }

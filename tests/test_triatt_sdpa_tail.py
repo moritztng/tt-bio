@@ -53,10 +53,26 @@ def test_plan_chunks_and_batch_split():
 
 
 def test_lever_registered_and_on_only_in_bh_s16():
+    from tt_bio import boltz2
+
     assert "triatt_sdpa_tail" in TT.LEVERS
+    # Boltz-2 Blackhole normal carries it since the 2026-12-16 re-grade (TM +0.0003 [-0.0083, +0.0075] on the
+    # 512-token crops of the 11-complex set, the only size at which it acts).
+    assert "triatt_sdpa_tail" in boltz2.BH_LEVERS_NORMAL
+    assert "triatt_sdpa_tail" not in boltz2.WH_LEVERS_NORMAL
     assert "triatt_sdpa_tail" in TT.UNGRADED_LEVERS
     assert "triatt_sdpa_tail" not in TT.NORMAL_LEVERS
     assert "triatt_sdpa_tail" not in TT.FAST_LEVERS
     assert "triatt_sdpa_tail" in opendde.BH_S16 <= opendde.BH_NORMAL_LEVERS
     assert "triatt_sdpa_tail" in opendde.WH_PVD_N <= opendde.NORMAL_LEVERS
     assert "triatt_sdpa_tail" in opendde.WH_PVD_F <= opendde.WH_FAST_LEVERS
+
+
+def test_zt_r_choices_cut_the_largest_row_range():
+    """Boltz-2 at 512 on a 12x10 Galaxy chip: 15 row ranges, 4-row z^T blocks bring the largest range from 48 rows to
+    36 (bit-exact, -0.36 ms a call); OpenDDE's 3 ranges gain < 1/16 from it and keep 16-row blocks."""
+    from tt_bio.triatt_sdpa_tail import zt_r_choices
+    assert zt_r_choices(512, 15, True) == (4, 8, 16)
+    assert zt_r_choices(512, 3, True)[0] == 16
+    assert zt_r_choices(512, 16, True)[0] == 16
+    assert zt_r_choices(512, 15, False) == (8,)

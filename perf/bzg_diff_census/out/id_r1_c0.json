@@ -1,0 +1,143 @@
+{
+ "machine": "DC16-2-BG-0103-u13-33",
+ "visible": "0",
+ "B": 8,
+ "git": "e9f504f8e",
+ "levers": null,
+ "omp": "2",
+ "bh_levers_normal": [
+  "adaln_at",
+  "adaln_mod",
+  "atom_kvw",
+  "atom_l1",
+  "atom_mod",
+  "atomp_dev",
+  "dit_fc123g",
+  "dit_gres",
+  "dit_qkvf",
+  "dit_qkvf_h4",
+  "dit_sdpa32",
+  "dit_shard",
+  "dit_shoist",
+  "opm_jd",
+  "pair_x8t",
+  "silu_f32",
+  "transition_b8",
+  "transition_ws",
+  "triatt_k1",
+  "triatt_ln",
+  "triatt_ln_b8",
+  "triatt_ln_b8g",
+  "triatt_sdpa_tail",
+  "triatt_tail",
+  "triatt_tail_t_pipe",
+  "trimul_ibw",
+  "trimul_t1",
+  "trimul_t2",
+  "trimul_tail",
+  "trimul_x8",
+  "trunk_hifi3",
+  "ws_l1dest",
+  "ws_resid"
+ ],
+ "tokens": 512,
+ "atoms": 4128,
+ "started": "2026-12-16T19:03:10Z",
+ "cold_s": 65.512,
+ "warm_s": 59.679,
+ "plddt": [
+  0.335604,
+  0.29528,
+  0.336656,
+  0.394201,
+  0.3397,
+  0.342907,
+  0.325593,
+  0.299978
+ ],
+ "ident": {
+  "lever": "dit_tl1",
+  "owners": 1,
+  "base_has": [
+   false
+  ],
+  "batches": [
+   {
+    "on": false,
+    "sha": [
+     "9338190e2a1b",
+     "caa394021845",
+     "d25a6e2bb571",
+     "e466e07b27bd",
+     "707794e9e19a",
+     "065b6eddaaf0",
+     "991e41f4c376",
+     "7fda04a29f3a"
+    ],
+    "max_abs_A": 0.0,
+    "rms_A": 0.0
+   },
+   {
+    "on": false,
+    "sha": [
+     "9338190e2a1b",
+     "caa394021845",
+     "d25a6e2bb571",
+     "e466e07b27bd",
+     "707794e9e19a",
+     "065b6eddaaf0",
+     "991e41f4c376",
+     "7fda04a29f3a"
+    ],
+    "max_abs_A": 0.0,
+    "rms_A": 0.0
+   },
+   {
+    "on": true,
+    "sha": [
+     "9338190e2a1b",
+     "caa394021845",
+     "d25a6e2bb571",
+     "e466e07b27bd",
+     "707794e9e19a",
+     "065b6eddaaf0",
+     "991e41f4c376",
+     "7fda04a29f3a"
+    ],
+    "max_abs_A": 0.0,
+    "rms_A": 0.0
+   },
+   {
+    "on": true,
+    "sha": [
+     "9338190e2a1b",
+     "caa394021845",
+     "d25a6e2bb571",
+     "e466e07b27bd",
+     "707794e9e19a",
+     "065b6eddaaf0",
+     "991e41f4c376",
+     "7fda04a29f3a"
+    ],
+    "max_abs_A": 0.0,
+    "rms_A": 0.0
+   },
+   {
+    "on": false,
+    "sha": [
+     "9338190e2a1b",
+     "caa394021845",
+     "d25a6e2bb571",
+     "e466e07b27bd",
+     "707794e9e19a",
+     "065b6eddaaf0",
+     "991e41f4c376",
+     "7fda04a29f3a"
+    ],
+    "max_abs_A": 0.0,
+    "rms_A": 0.0
+   }
+  ]
+ },
+ "finished": "2026-12-16T19:10:10Z"
+}

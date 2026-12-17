@@ -27,6 +27,9 @@ void kernel_main() {
     const uint32_t b_addr = get_common_arg_val<uint32_t>(1);
     const uint32_t first = get_arg_val<uint32_t>(0);
     const uint32_t count = get_arg_val<uint32_t>(1);
+    const uint32_t tail_u = get_arg_val<uint32_t>(2);
+    const uint32_t tail_r0 = get_arg_val<uint32_t>(3);
+    const uint32_t tail_rc = get_arg_val<uint32_t>(4);
     constexpr uint32_t MT = get_compile_time_arg_val(0);
     constexpr uint32_t KT = get_compile_time_arg_val(1);
     constexpr uint32_t NT = get_compile_time_arg_val(2);
@@ -43,31 +46,66 @@ void kernel_main() {
     const auto sb = TensorAccessor(b_args, b_addr);
     const uint32_t ta = get_tile_size(cb_a), tb = get_tile_size(cb_b);
 
-    for (uint32_t u = first; u < first + count; ++u) {
+    auto run_unit = [&](uint32_t u, uint32_t r0, uint32_t rc) {
         const uint32_t c = u / NS, j = u % NS, n0 = j * NB + NB > NT ? NT - NB : j * NB;
         constexpr uint32_t G = BG ? BG : KT * NB;
-        uint32_t w = 0, i = 0;
-        for (uint32_t k = 0; k < KT; ++k) {
-            for (uint32_t n = n0; n < n0 + NB; ++n, w += tb) {
-                if (i == 0) {
-                    cb_reserve_back(cb_b, G);
-                    w = get_write_ptr(cb_b);
-                }
-#ifndef BRES_NO_B  // time attribution only, as BRES_NO_A
-                noc_async_read_page(c * KT * NT + (TB ? n * KT + k : k * NT + n), sb, w);
+#ifdef BRES_READ_ROT
+        if constexpr (BG == 0) {
+            cb_reserve_back(cb_b, G);
+            const uint32_t w0 = get_write_ptr(cb_b);
+            const uint32_t rot = (c + j * 4) & 7;
+            if constexpr (TB) {
+                // TB: pages are c*KT*NT + n*KT + k; looping n outer, k inner reads KT contiguous DRAM banks
+                // instead of striding by KT (which hits one DRAM bank for all NB columns when KT is a multiple of 8).
+                const uint32_t rn = rot % NB;
+                for (uint32_t ni = 0; ni < NB; ++ni) {
+                    const uint32_t lo = ni + rn < NB ? ni + rn : ni + rn - NB;
+                    const uint32_t n = n0 + lo;
+                    for (uint32_t k = 0; k < KT; ++k) {
+#ifndef BRES_NO_B
+                        noc_async_read_page(c * KT * NT + n * KT + k, sb, w0 + (k * NB + lo) * tb);
 #endif
-                if (++i == G) {
-                    noc_async_read_barrier();
-                    cb_push_back(cb_b, G);
-                    i = 0;
+                    }
+                }
+            } else {
+                const uint32_t rk = rot % KT;
+                for (uint32_t ki = 0; ki < KT; ++ki) {
+                    const uint32_t k = ki + rk < KT ? ki + rk : ki + rk - KT;
+                    for (uint32_t n = n0; n < n0 + NB; ++n) {
+#ifndef BRES_NO_B
+                        noc_async_read_page(c * KT * NT + k * NT + n, sb, w0 + (k * NB + (n - n0)) * tb);
+#endif
+                    }
+                }
+            }
+            noc_async_read_barrier();
+            cb_push_back(cb_b, G);
+        } else
+#endif
+        {
+            uint32_t w = 0, i = 0;
+            for (uint32_t k = 0; k < KT; ++k) {
+                for (uint32_t n = n0; n < n0 + NB; ++n, w += tb) {
+                    if (i == 0) {
+                        cb_reserve_back(cb_b, G);
+                        w = get_write_ptr(cb_b);
+                    }
+#ifndef BRES_NO_B  // time attribution only, as BRES_NO_A
+                    noc_async_read_page(c * KT * NT + (TB ? n * KT + k : k * NT + n), sb, w);
+#endif
+                    if (++i == G) {
+                        noc_async_read_barrier();
+                        cb_push_back(cb_b, G);
+                        i = 0;
+                    }
                 }
             }
         }
-        for (uint32_t r = 0; r < MT; ++r) {
+        for (uint32_t r = r0; r < r0 + rc; ++r) {
             for (uint32_t k0 = 0; k0 < KT; k0 += AG) {
                 const uint32_t g = KT - k0 < AG ? KT - k0 : AG;
                 cb_reserve_back(cb_a, AG);
-                w = get_write_ptr(cb_a);
+                uint32_t w = get_write_ptr(cb_a);
 #ifndef BRES_NO_A  // time attribution only (af2_trimul_bmm_sweep --abl)
                 for (uint32_t k = k0; k < k0 + g; ++k, w += ta) {
                     noc_async_read_page(c * MT * KT + (TA ? k * MT + r : r * KT + k), sa, w);
@@ -77,5 +115,12 @@ void kernel_main() {
                 cb_push_back(cb_a, AG);  // a whole slot even when g < AG (compute's SLOT)
             }
         }
+    };
+
+    for (uint32_t u = first; u < first + count; ++u) {
+        run_unit(u, 0, MT);
+    }
+    if (tail_rc > 0) {
+        run_unit(tail_u, tail_r0, tail_rc);
     }
 }
