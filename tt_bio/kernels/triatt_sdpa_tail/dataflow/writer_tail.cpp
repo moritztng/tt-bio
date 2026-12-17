@@ -19,6 +19,12 @@
 #ifndef ZT_SPLIT
 #define ZT_SPLIT 0
 #endif
+#ifndef ZT_VAR_BLK
+#define ZT_VAR_BLK 0
+#endif
+#ifndef ZIN_EARLY
+#define ZIN_EARLY 0
+#endif
 #ifndef ZIN_PREFETCH
 #define ZIN_PREFETCH 0
 #endif
@@ -188,9 +194,9 @@ void kernel_main() {
     constexpr uint32_t TRID_AG = 1;
     constexpr uint32_t TRID_ZOUT = 2;
 #endif
-    // Rows [b0, b0 + R) of z^T for q in [q_lo, q_hi), from the staging buffer at `stage`.
-    auto send_zt = [&](uint32_t b0, uint32_t stage, uint32_t q_lo, uint32_t q_hi) {
-        if (q_lo >= q_hi) {
+    // Rows [b0, b0 + len) of z^T (within one 16-row tile face) for q in [q_lo, q_hi), from `stage`.
+    auto send_zt_len = [&](uint32_t b0, uint32_t len, uint32_t stage, uint32_t q_lo, uint32_t q_hi) {
+        if (q_lo >= q_hi || len == 0) {
             return;
         }
         const uint32_t bt = b0 / 32;
@@ -200,33 +206,156 @@ void kernel_main() {
         const uint32_t q_page_stride = Bt * NQH;
         const uint64_t far0 = zout_acc.get_noc_addr(base_page);
         const uint64_t far1 = zout_acc.get_noc_addr(base_page + q_page_stride);
-        const bool const_bank = ((far0 >> 32) == (far1 >> 32)) && (far1 > far0);
+        const uint64_t far_last = zout_acc.get_noc_addr(base_page + (q_hi - 1) * q_page_stride);
         const uint64_t far_stride = far1 - far0;
+        const bool const_bank = (far1 > far0) && (far_last == far0 + (q_hi - 1) * far_stride) &&
+                                ((far0 >> 32) == ((far_last + off + FACE) >> 32));
         uint64_t far = far0 + q_lo * far_stride;
         uint32_t page = base_page + q_lo * q_page_stride;
         uint32_t sq = stage + q_lo * 2 * SEG;
-        // TAIL_ABL 64: skip the z^T DRAM packets (bench only).
-        for (uint32_t qi = q_lo; qi < ((TAIL_ABL & 64) ? q_lo : q_hi); ++qi, sq += 2 * SEG) {
+        const uint32_t pkt_len = (len == 16) ? (2 * FACE) : (len * ROW);
+        const uint32_t q_end = (TAIL_ABL & 64) ? q_lo : q_hi;
+#ifdef ARCH_BLACKHOLE
+        if (const_bank && q_lo < q_end) {
+            noc_async_write_one_packet_set_state(far, pkt_len);
+            noc_async_write_set_trid(TRID_ZOUT);
+            uint32_t dst_lo = static_cast<uint32_t>(far) + off;
+            const uint32_t stride_lo = static_cast<uint32_t>(far_stride);
+            if (len == 16) {
+                for (uint32_t qi = q_lo; qi < q_end; ++qi, sq += 2 * SEG, dst_lo += stride_lo) {
+                    noc_async_write_one_packet_with_state(sq, dst_lo);
+                }
+            } else {
+                for (uint32_t qi = q_lo; qi < q_end; ++qi, sq += 2 * SEG, dst_lo += stride_lo) {
+                    noc_async_write_one_packet_with_state(sq, dst_lo);
+                    noc_async_write_one_packet_with_state(sq + SEG, dst_lo + FACE);
+                }
+            }
+            noc_async_write_set_trid(0);
+            return;
+        }
+#endif
+        for (uint32_t qi = q_lo; qi < q_end; ++qi, sq += 2 * SEG) {
             const uint64_t dst = (const_bank ? far : zout_acc.get_noc_addr(page)) + off;
 #ifdef ARCH_BLACKHOLE
-            if constexpr (R == 16) {
-                noc_async_write_one_packet_with_trid(sq, dst, 2 * SEG, TRID_ZOUT);
+            if (len == 16) {
+                noc_async_write_one_packet_with_trid(sq, dst, pkt_len, TRID_ZOUT);
             } else {
-                noc_async_write_one_packet_with_trid(sq, dst, SEG, TRID_ZOUT);
-                noc_async_write_one_packet_with_trid(sq + SEG, dst + FACE, SEG, TRID_ZOUT);
+                noc_async_write_one_packet_with_trid(sq, dst, pkt_len, TRID_ZOUT);
+                noc_async_write_one_packet_with_trid(sq + SEG, dst + FACE, pkt_len, TRID_ZOUT);
             }
 #else
-            if constexpr (R == 16) {
-                noc_async_write(sq, dst, 2 * SEG);
+            if (len == 16) {
+                noc_async_write(sq, dst, pkt_len);
             } else {
-                noc_async_write(sq, dst, SEG);
-                noc_async_write(sq + SEG, dst + FACE, SEG);
+                noc_async_write(sq, dst, pkt_len);
+                noc_async_write(sq + SEG, dst + FACE, pkt_len);
             }
 #endif
             far += far_stride;
             page += q_page_stride;
         }
+#ifdef ARCH_BLACKHOLE
+        noc_async_write_set_trid(0);
+#endif
     };
+    auto send_zt = [&](uint32_t b0, uint32_t stage, uint32_t q_lo, uint32_t q_hi) {
+        send_zt_len(b0, R, stage, q_lo, q_hi);
+    };
+    auto copy_row_to_stage = [&](uint32_t stage, uint32_t r) {
+        const uint32_t row_base = get_read_ptr(cb_z_out);
+        for (uint32_t m = 0; m < ((TAIL_ABL & 128) ? 0 : brisc_m_hi); ++m) {
+            const uint32_t src_tile = row_base + m * tb;
+            uint32_t d_addr = stage + m * (32 * 2 * SEG) + r * ROW;
+            for (uint32_t fh = 0; fh < 2; ++fh) {
+                uint32_t s_addr = src_tile + fh * (2 * FACE);
+                for (uint32_t q = 0; q < 16; ++q, s_addr += ROW, d_addr += 2 * SEG) {
+                    const uint32_t* s0 = reinterpret_cast<const uint32_t*>(s_addr);
+                    const uint32_t* s1 = reinterpret_cast<const uint32_t*>(s_addr + FACE);
+                    uint32_t* d0 = reinterpret_cast<uint32_t*>(d_addr);
+                    uint32_t* d1 = reinterpret_cast<uint32_t*>(d_addr + SEG);
+                    uint32_t a0 = s0[0], a1 = s0[1], a2 = s0[2], a3 = s0[3];
+                    uint32_t a4 = s0[4], a5 = s0[5], a6 = s0[6], a7 = s0[7];
+                    d0[0] = a0; d0[1] = a1; d0[2] = a2; d0[3] = a3;
+                    d0[4] = a4; d0[5] = a5; d0[6] = a6; d0[7] = a7;
+                    uint32_t b0 = s1[0], b1 = s1[1], b2 = s1[2], b3 = s1[3];
+                    uint32_t b4 = s1[4], b5 = s1[5], b6 = s1[6], b7 = s1[7];
+                    d1[0] = b0; d1[1] = b1; d1[2] = b2; d1[3] = b3;
+                    d1[4] = b4; d1[5] = b5; d1[6] = b6; d1[7] = b7;
+                }
+            }
+        }
+        asm volatile("" ::: "memory");
+    };
+#if ZT_VAR_BLK
+    const uint32_t q_total_b = brisc_m_hi * 32;
+    const uint32_t per_row_b = q_total_b / R;
+    uint32_t cur_buf = 0;
+    uint32_t cur_b0 = local_batch_start;
+    uint32_t cur_len = 0;
+    bool has_prev = false;
+    uint32_t prev_buf = 0;
+    uint32_t prev_b0 = 0;
+    uint32_t prev_len = 0;
+    uint32_t prev_sent = 0;
+    bool need_flush_buf[2] = {false, false};
+    auto stage_zt_row_v2 = [&](uint32_t out_idx) {
+#if !(TAIL_ABL & 8)
+        if (cur_len == 0 && need_flush_buf[cur_buf] && brisc_m_hi > 0) {
+#ifdef ARCH_BLACKHOLE
+            noc_async_write_flushed_with_trid(TRID_ZOUT);
+#else
+            noc_async_writes_flushed();
+#endif
+            need_flush_buf[0] = false;
+            need_flush_buf[1] = false;
+        }
+        copy_row_to_stage(t_base + cur_buf * STAGE, cur_len);
+#endif
+#if ZT_SPLIT
+        noc_semaphore_wait_min(zt_done_ptr, out_idx + 1);
+#else
+        (void)out_idx;
+#endif
+        cb_pop_front(cb_z_out, Sq_chunk_t);
+    };
+    auto advance_zt_v2 = [&](uint32_t nb_out) {
+        const uint32_t new_len = cur_len + 1;
+        const bool close_blk = (((nb_out + 1) & (R - 1)) == 0) || (nb_out + 1 == local_batch_end);
+        if (close_blk) {
+#if !(TAIL_ABL & 8)
+            if (has_prev && prev_sent < q_total_b && brisc_m_hi > 0) {
+                send_zt_len(prev_b0, prev_len, t_base + prev_buf * STAGE, prev_sent, q_total_b);
+                need_flush_buf[prev_buf] = true;
+            }
+#endif
+            prev_buf = cur_buf;
+            prev_b0 = cur_b0;
+            prev_len = new_len;
+            prev_sent = 0;
+            has_prev = true;
+            cur_buf ^= 1;
+            cur_b0 = nb_out + 1;
+            cur_len = 0;
+        } else {
+            cur_len = new_len;
+#if !(TAIL_ABL & 8)
+            if (has_prev && prev_sent < q_total_b && brisc_m_hi > 0) {
+                uint32_t end_q = prev_sent + per_row_b;
+                if (end_q > q_total_b) {
+                    end_q = q_total_b;
+                }
+                send_zt_len(prev_b0, prev_len, t_base + prev_buf * STAGE, prev_sent, end_q);
+                prev_sent = end_q;
+                if (prev_sent >= q_total_b) {
+                    has_prev = false;
+                    need_flush_buf[prev_buf] = true;
+                }
+            }
+#endif
+        }
+    };
+#endif
     auto drain_zout_body = [&](uint32_t nb_out, uint32_t out_idx) {
         if constexpr (ZT_OUT == 0) {
 #if !(TAIL_ABL & 8)
@@ -264,31 +393,8 @@ void kernel_main() {
                 noc_async_writes_flushed();
 #endif
             }
-            const uint32_t row_base = get_read_ptr(cb_z_out);
             const uint32_t stage = t_base + (blk & 1) * STAGE;
-            // TAIL_ABL 128: skip the L1 transpose copy (bench only).
-            for (uint32_t m = 0; m < ((TAIL_ABL & 128) ? 0 : brisc_m_hi); ++m) {
-                const uint32_t src_tile = row_base + m * tb;
-                uint32_t d_addr = stage + m * (32 * 2 * SEG) + r * ROW;
-                for (uint32_t fh = 0; fh < 2; ++fh) {
-                    uint32_t s_addr = src_tile + fh * (2 * FACE);
-                    for (uint32_t q = 0; q < 16; ++q, s_addr += ROW, d_addr += 2 * SEG) {
-                        const uint32_t* s0 = reinterpret_cast<const uint32_t*>(s_addr);
-                        const uint32_t* s1 = reinterpret_cast<const uint32_t*>(s_addr + FACE);
-                        uint32_t* d0 = reinterpret_cast<uint32_t*>(d_addr);
-                        uint32_t* d1 = reinterpret_cast<uint32_t*>(d_addr + SEG);
-                        uint32_t a0 = s0[0], a1 = s0[1], a2 = s0[2], a3 = s0[3];
-                        d0[0] = a0; d0[1] = a1; d0[2] = a2; d0[3] = a3;
-                        uint32_t a4 = s0[4], a5 = s0[5], a6 = s0[6], a7 = s0[7];
-                        d0[4] = a4; d0[5] = a5; d0[6] = a6; d0[7] = a7;
-                        uint32_t b0 = s1[0], b1 = s1[1], b2 = s1[2], b3 = s1[3];
-                        d1[0] = b0; d1[1] = b1; d1[2] = b2; d1[3] = b3;
-                        uint32_t b4 = s1[4], b5 = s1[5], b6 = s1[6], b7 = s1[7];
-                        d1[4] = b4; d1[5] = b5; d1[6] = b6; d1[7] = b7;
-                    }
-                }
-            }
-            asm volatile("" ::: "memory");
+            copy_row_to_stage(stage, r);
 #endif
 #if ZT_SPLIT
             noc_semaphore_wait_min(zt_done_ptr, out_idx + 1);
@@ -312,26 +418,9 @@ void kernel_main() {
     }
 #endif
 
-    const uint32_t num_rows = local_batch_end - local_batch_start;
-    for (uint32_t i = 0; i < num_rows; ++i) {
-        const uint32_t nb = local_batch_start + i;
-        if (i > 0) {
-            cb_wait_front(cb_z_out, Sq_chunk_t);
-#if ZT_SPLIT
-            // Release NCRISC immediately so it copies+sends [brisc_m_hi, valid_q_tiles).
-            asm volatile("" ::: "memory");
-            *zt_go_ptr = i;
-#endif
-#if DEFERRED_GATE
-            // Under DEFERRED_GATE, compute pushes cb_z_out(nb-1) at Stage 1b of row (nb+1), ~0.50 ms
-            // before pushing cb_out(nb) at Stage 4. Drain finish_out(nb-1) right now during Stage 2-4
-            // so cb_z_out is already popped well before row (nb+2)'s Stage 1b Wo(nb) reserves it.
-            drain_zout_body(nb - 1, i - 1);
-#endif
-        }
+    auto issue_zin_reads = [&](uint32_t nb) {
         cb_reserve_back(cb_z_in, Sq_chunk_t);
 #if ZIN_PREFETCH
-        // Issue z_in(nb) DRAM read early (overlaps with cb_out wait + AG on separate NOC_1 read channel).
 #if !(TAIL_ABL & 8)
         {
             uint32_t zp = get_write_ptr(cb_z_in);
@@ -349,6 +438,46 @@ void kernel_main() {
             }
         }
 #endif
+#else
+        (void)nb;
+#endif
+    };
+
+    const uint32_t num_rows = local_batch_end - local_batch_start;
+    for (uint32_t i = 0; i < num_rows; ++i) {
+        const uint32_t nb = local_batch_start + i;
+        if (i > 0) {
+            cb_wait_front(cb_z_out, Sq_chunk_t);
+#if ZT_SPLIT
+            // Release NCRISC immediately so it copies+sends [brisc_m_hi, valid_q_tiles).
+            asm volatile("" ::: "memory");
+            *zt_go_ptr = i;
+#endif
+#if ZIN_EARLY && ZIN_PREFETCH
+            // Compute popped cb_z_in(nb - 1) before pushing cb_z_out(nb - 1), so cb_z_in is free now.
+            issue_zin_reads(nb);
+#endif
+#if DEFERRED_GATE
+#if ZT_VAR_BLK
+            if constexpr (ZT_OUT != 0) {
+                stage_zt_row_v2(i - 1);
+            } else {
+                drain_zout_body(nb - 1, i - 1);
+            }
+#else
+            // Under DEFERRED_GATE, compute pushes cb_z_out(nb-1) at Stage 1b of row (nb+1), ~0.50 ms
+            // before pushing cb_out(nb) at Stage 4. Drain finish_out(nb-1) right now during Stage 2-4
+            // so cb_z_out is already popped well before row (nb+2)'s Stage 1b Wo(nb) reserves it.
+            drain_zout_body(nb - 1, i - 1);
+#endif
+#endif
+        }
+#if ZIN_EARLY && ZIN_PREFETCH
+        if (i == 0) {
+            issue_zin_reads(nb);
+        }
+#else
+        issue_zin_reads(nb);
 #endif
         cb_wait_front(cb_out, Sq_chunk_t);
 #if DEFERRED_GATE
@@ -491,9 +620,24 @@ void kernel_main() {
 #endif
         cb_push_back(cb_z_in, Sq_chunk_t);
 
-#if !DEFERRED_GATE
+#if ZT_VAR_BLK && DEFERRED_GATE
         if (i > 0) {
+            if constexpr (ZT_OUT != 0) {
+                advance_zt_v2(nb - 1);
+            }
+        }
+#elif !DEFERRED_GATE
+        if (i > 0) {
+#if ZT_VAR_BLK
+            if constexpr (ZT_OUT != 0) {
+                stage_zt_row_v2(i - 1);
+                advance_zt_v2(nb - 1);
+            } else {
+                drain_zout_body(nb - 1, i - 1);
+            }
+#else
             drain_zout_body(nb - 1, i - 1);
+#endif
         }
 #endif
     }
@@ -503,12 +647,26 @@ void kernel_main() {
     asm volatile("" ::: "memory");
     *zt_go_ptr = num_rows;
 #endif
+#if ZT_VAR_BLK
+    if constexpr (ZT_OUT != 0) {
+        stage_zt_row_v2(num_rows - 1);
+        advance_zt_v2(local_batch_end - 1);
+#if !(TAIL_ABL & 8)
+        if (has_prev && prev_sent < q_total_b && brisc_m_hi > 0) {
+            send_zt_len(prev_b0, prev_len, t_base + prev_buf * STAGE, prev_sent, q_total_b);
+        }
+#endif
+    } else {
+        drain_zout_body(local_batch_end - 1, num_rows - 1);
+    }
+#else
     drain_zout_body(local_batch_end - 1, num_rows - 1);
     if constexpr (ZT_OUT != 0) {
         if (brisc_m_hi > 0) {
             send_zt(local_batch_end - R, t_base + (((num_rows - 1) / R) & 1) * STAGE, 0, brisc_m_hi * 32);
         }
     }
+#endif
 #ifdef ARCH_BLACKHOLE
     noc_async_write_barrier_with_trid(TRID_ZOUT);
     noc_async_write_set_trid(0);
