@@ -26,7 +26,8 @@ inline Unit decode(uint32_t u) {
     const uint32_t rem = u % (St * St * H);
     const uint32_t h = rem / (St * St);
     const uint32_t cube = rem % (St * St);
-    return {b, cube / St, h, cube % St};
+    // Bijective yt rotation per h spreads ragged boundary tiles (yt == St - 1) across distinct cores under RR stride.
+    return {b, cube / St, h, (cube + h * 5u) % St};
 #else
     const uint32_t xt = (u / (St * H)) % St;
     return {b, xt, (u / St) % H, u % St};
