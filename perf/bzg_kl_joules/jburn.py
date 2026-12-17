@@ -108,6 +108,10 @@ def main() -> int:
     ap.add_argument("--batch", type=int, default=1)
     ap.add_argument("--burn-s", type=float, default=3.0)
     ap.add_argument("--call", type=int, default=3, help="which call of the op to sweep on")
+    ap.add_argument("--interleave", action="store_true",
+                    help="run base between every pair of arms (the chip heats through a sweep: on the "
+                         "same bit-exact config the last base read 8-11 %% more power than the first)")
+    ap.add_argument("--only", default="", help="comma-separated arm names to keep (base is always kept)")
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
 
@@ -134,6 +138,17 @@ def main() -> int:
         if a.arms == "abl":
             raise SystemExit("T1 ABL arms leave the production plan; not offered")
         settings = T1_KNOBS
+    if a.only:
+        want = set(a.only.split(","))
+        settings = [s_ for s_ in settings if s_[0] in want or s_[0].startswith("base")]
+    if a.interleave:
+        base = settings[0]
+        inter = []
+        for i, s_ in enumerate(settings):
+            if s_[0].startswith("base"):
+                continue
+            inter += [(f"base#{i}", base[1]), s_]
+        settings = inter + [(f"base#{len(settings)}", base[1])]
     KNOBS = sorted({k for _, d in settings for k in d})
 
     chip = int(os.environ["TT_VISIBLE_DEVICES"])
@@ -202,6 +217,7 @@ def main() -> int:
         out["inplace"] = bool(inplace)
         FID = fid_arms(ttnn)
         for name, knobs in settings:
+            arm = name.split("#")[0]
             for k in KNOBS:
                 setattr(MOD, k, saved[k])
             for k, v in knobs.items():
@@ -209,7 +225,7 @@ def main() -> int:
             row = dict(setting=name, knobs={k: str(v) for k, v in knobs.items()})
             cargs, ckw = list(args), dict(kw)
             if a.arms == "fid":
-                ckc = tuple(FID[name](base_ckc))
+                ckc = tuple(FID[arm](base_ckc))
                 # sdpa_tail takes ckc as a keyword (its callers never pass it); T1 takes it positionally.
                 if ckc_pos is None:
                     ckw["ckc"] = ckc
