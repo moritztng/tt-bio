@@ -340,14 +340,23 @@ LEGS = [
     # (UniProt P37840, 140 aa), the target scripts/esmfold2_e2e_parity.py carries for this.
     #
     # Measured 2026-12-17 on qb1 card 2 (Blackhole, 3 seeds, 20 steps, 3 loops), reference side,
-    # the same seeds through the same harness:
-    #     esmfold2      0.787-0.794     esmfold2.1      0.752-0.755    (-0.036)
-    #     esmfold2-fast 0.409-0.426     esmfold2.1-fast 0.426-0.439    (+0.018)
-    # The retrain lowers the 48-block model's confidence on a disordered target, which is the
-    # effect the model card describes. It does NOT lower the 24-block model's: that checkpoint
-    # reads 0.42 here already and had no overconfidence to remove, and its 2.1 head moves the
-    # other way. The two 2.1 heads share 1 of their 97 tensors, so they are separate retrains
-    # and there is no reason for one number to predict the other.
+    # the same seeds through the same harness. Mean pLDDT on the disordered target AND on the
+    # three ordered ones the legs above grade, because the disordered number alone misreads it:
+    #                       trpcage  gb1      ubiquitin | synuclein
+    #     esmfold2          0.8197   0.8477   0.8028    | 0.7897
+    #     esmfold2.1        0.8875   0.9254   0.9057    | 0.7535
+    #       change          +0.068   +0.078   +0.103    | -0.036
+    #     esmfold2-fast     0.7912   0.8387   0.8212    | 0.4165
+    #     esmfold2.1-fast   0.8995   0.9342   0.8974    | 0.4341
+    #       change          +0.108   +0.096   +0.076    | +0.018
+    # Both retrains RAISE ordered-target confidence, by 0.083 and 0.093 on average. So the
+    # recalibration is a separation, not a shift down: 2.0's 48-block head put ubiquitin (0.803)
+    # and a chain with no structure at all (0.790) 0.013 apart, and 2.1's puts them 0.152 apart.
+    # The 24-block pair separates too, 0.405 to 0.463, from a starting point that was never
+    # overconfident here, which is why its disordered number moves up rather than down. The two
+    # 2.1 heads share 1 of their 97 tensors, so they are separate retrains and there is no reason
+    # for one number to predict the other; 4 targets x 3 seeds is enough for a direction, not for
+    # a magnitude.
     #
     # WHAT THE BAR DOES AND DOES NOT DO. 0.08 is a gross-failure bar on the device-vs-reference
     # same-seed gap, not a discriminator between checkpoints, and it is deliberately not the
