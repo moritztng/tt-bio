@@ -11,6 +11,9 @@ interleaved in ABBA rounds so clock and loadavg drift land on every arm alike:
   idlehost  the cell loop with featurisation done before the block and the write after it, so the
             host thread is idle during the fold (cell minus contention).
 
+Modifiers: "<arm>+tt" replays the trunk from a capture; "<arm>+oldaug" featurises with the per-uid
+conformer augmentation loop instead of the batched augment_conformers.
+
 Every block records wall, the gap to the previous block, main-thread and process CPU, CPU per
 thread name, AICLK sampled during it and loadavg. A final optional block runs the cell arm under
 py-spy (--nonblocking, so the process is not paused) for what each thread is doing.
@@ -190,12 +193,25 @@ def main() -> int:
     base_levers = {id(o): o._levers - {"trunk_trace"} for o in holders}
     rec["base_has_trunk_trace"] = any("trunk_trace" in o._levers for o in holders)
 
+    import tt_bio.data.featurizer as F
+    batched_aug = F.augment_conformers
+
+    def loop_aug(ref_pos, resolved_mask, ref_space_uid, generator=None):
+        """The per-uid conformer augmentation that augment_conformers replaced (the "+oldaug" arms)."""
+        for i in range(torch.max(ref_space_uid)):
+            included = ref_space_uid == i
+            if torch.sum(included) > 0 and torch.any(resolved_mask[included]):
+                ref_pos[included] = F.center_random_augmentation(
+                    ref_pos[included][None], resolved_mask[included][None], centering=True,
+                    generator=generator)[0]
+
     def run_arm(arm, rnd, nblocks):
-        # "<arm>+tt": the same arm with the Boltz-2 trunk replayed from a capture (lever trunk_trace)
-        arm, tt = arm.split("+")[0], arm.endswith("+tt")
+        # "<arm>+tt": the same arm with the Boltz-2 trunk replayed from a capture (lever trunk_trace);
+        # "<arm>+oldaug": featurisation with the per-uid conformer augmentation loop
+        tag, (arm, *mods) = arm, arm.split("+")
         for o in holders:
-            o._levers = base_levers[id(o)] | ({"trunk_trace"} if tt else set())
-        tag = arm + ("+tt" if tt else "")
+            o._levers = base_levers[id(o)] | ({"trunk_trace"} if "tt" in mods else set())
+        F.augment_conformers = loop_aug if "oldaug" in mods else batched_aug
         blocks = run_arm_(arm, rnd, nblocks)
         for b in blocks:
             b["arm"] = tag
