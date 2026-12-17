@@ -1,0 +1,272 @@
+{
+  "finished": "2026-12-17T17:25:44Z",
+  "chip": 10,
+  "B": 8,
+  "pairs": 2,
+  "levers": "+pair_trans_pb_lofi",
+  "git_a": "",
+  "git_b": "",
+  "off_median_s_per_fold": 3.5004,
+  "on_median_s_per_fold": 3.4634,
+  "paired_delta_median_s_per_fold": -0.037,
+  "paired_deltas": [
+    -0.0563,
+    -0.0178
+  ],
+  "linear_32x_folds_per_hour": 33262.6,
+  "a_coords_digests": [
+    "2f771d898435b4f2"
+  ],
+  "b_coords_digests": [
+    "8f64e232321f526f"
+  ],
+  "b_plddt_digests": [
+    "0e714bb4841586c4"
+  ],
+  "pair_rows": [
+    {
+      "pair": 0,
+      "off_s_per_fold": 3.4974,
+      "on_s_per_fold": 3.4411,
+      "delta_s_per_fold": -0.0563,
+      "off_aiclk_med": 1268,
+      "on_aiclk_med": 1275,
+      "off_load": [
+        25.95,
+        24.02
+      ],
+      "on_load": [
+        2.07,
+        3.2
+      ],
+      "on_ptpb_delta": [
+        128,
+        2112,
+        0
+      ]
+    },
+    {
+      "pair": 1,
+      "off_s_per_fold": 3.5034,
+      "on_s_per_fold": 3.4856,
+      "delta_s_per_fold": -0.0178,
+      "off_aiclk_med": 1262,
+      "on_aiclk_med": 1262,
+      "off_load": [
+        5.34,
+        4.34
+      ],
+      "on_load": [
+        4.34,
+        4.45
+      ],
+      "on_ptpb_delta": [
+        128,
+        2112,
+        0
+      ]
+    }
+  ],
+  "legs": [
+    {
+      "arm": "A",
+      "levers": null,
+      "repo": "/home/ttuser/bzg/bzg-census-main77/tt-bio",
+      "git": "",
+      "machine": "DC16-2-BG-0103-u13-33",
+      "visible": "10",
+      "B": 8,
+      "wall_s": 27.9791,
+      "s_per_fold": 3.4974,
+      "aiclk": {
+        "min": 1212,
+        "max": 1350,
+        "median": 1268,
+        "n": 48
+      },
+      "load_start": 25.95,
+      "load_end": 24.02,
+      "quiet_wait_s": 69.3,
+      "lock_taken": "2026-12-17T17:02:19Z",
+      "lock_released": "2026-12-17T17:02:47Z",
+      "warm_digest": "2f771d898435b4f2",
+      "coords_digest": "2f771d898435b4f2",
+      "plddt_digest": "5fdd10275907e95e",
+      "ptpb_delta": [
+        128,
+        2112,
+        0
+      ],
+      "plddt_mean": [
+        0.30334,
+        0.291281,
+        0.320162,
+        0.393615,
+        0.383275,
+        0.307207,
+        0.324767,
+        0.303006
+      ],
+      "ptm": [
+        0.17499,
+        0.159812,
+        0.218151,
+        0.290874,
+        0.266288,
+        0.178684,
+        0.193851,
+        0.188543
+      ]
+    },
+    {
+      "arm": "B",
+      "levers": "+pair_trans_pb_lofi",
+      "repo": "/home/ttuser/bzg/bzg-census-main77/tt-bio",
+      "git": "",
+      "machine": "DC16-2-BG-0103-u13-33",
+      "visible": "10",
+      "B": 8,
+      "wall_s": 27.5289,
+      "s_per_fold": 3.4411,
+      "aiclk": {
+        "min": 1218,
+        "max": 1350,
+        "median": 1275,
+        "n": 48
+      },
+      "load_start": 2.07,
+      "load_end": 3.2,
+      "quiet_wait_s": 687.4,
+      "lock_taken": "2026-12-17T17:21:48Z",
+      "lock_released": "2026-12-17T17:22:15Z",
+      "warm_digest": "8f64e232321f526f",
+      "coords_digest": "8f64e232321f526f",
+      "plddt_digest": "0e714bb4841586c4",
+      "ptpb_delta": [
+        128,
+        2112,
+        0
+      ],
+      "plddt_mean": [
+        0.304126,
+        0.293687,
+        0.307071,
+        0.390112,
+        0.353354,
+        0.32602,
+        0.304392,
+        0.308039
+      ],
+      "ptm": [
+        0.185768,
+        0.166749,
+        0.214806,
+        0.289035,
+        0.221736,
+        0.188034,
+        0.17665,
+        0.189622
+      ]
+    },
+    {
+      "arm": "B",
+      "levers": "+pair_trans_pb_lofi",
+      "repo": "/home/ttuser/bzg/bzg-census-main77/tt-bio",
+      "git": "",
+      "machine": "DC16-2-BG-0103-u13-33",
+      "visible": "10",
+      "B": 8,
+      "wall_s": 27.8845,
+      "s_per_fold": 3.4856,
+      "aiclk": {
+        "min": 1206,
+        "max": 1350,
+        "median": 1262,
+        "n": 48
+      },
+      "load_start": 4.34,
+      "load_end": 4.45,
+      "quiet_wait_s": 31.5,
+      "lock_taken": "2026-12-17T17:23:31Z",
+      "lock_released": "2026-12-17T17:23:59Z",
+      "warm_digest": "8f64e232321f526f",
+      "coords_digest": "8f64e232321f526f",
+      "plddt_digest": "0e714bb4841586c4",
+      "ptpb_delta": [
+        128,
+        2112,
+        0
+      ],
+      "plddt_mean": [
+        0.304126,
+        0.293687,
+        0.307071,
+        0.390112,
+        0.353354,
+        0.32602,
+        0.304392,
+        0.308039
+      ],
+      "ptm": [
+        0.185768,
+        0.166749,
+        0.214806,
+        0.289035,
+        0.221736,
+        0.188034,
+        0.17665,
+        0.189622
+      ]
+    },
+    {
+      "arm": "A",
+      "levers": null,
+      "repo": "/home/ttuser/bzg/bzg-census-main77/tt-bio",
+      "git": "",
+      "machine": "DC16-2-BG-0103-u13-33",
+      "visible": "10",
+      "B": 8,
+      "wall_s": 28.0274,
+      "s_per_fold": 3.5034,
+      "aiclk": {
+        "min": 1187,
+        "max": 1350,
+        "median": 1262,
+        "n": 48
+      },
+      "load_start": 5.34,
+      "load_end": 4.34,
+      "quiet_wait_s": 30.9,
+      "lock_taken": "2026-12-17T17:25:15Z",
+      "lock_released": "2026-12-17T17:25:43Z",
+      "warm_digest": "2f771d898435b4f2",
+      "coords_digest": "2f771d898435b4f2",
+      "plddt_digest": "5fdd10275907e95e",
+      "ptpb_delta": [
+        128,
+        2112,
+        0
+      ],
+      "plddt_mean": [
+        0.30334,
+        0.291281,
+        0.320162,
+        0.393615,
+        0.383275,
+        0.307207,
+        0.324767,
+        0.303006
+      ],
+      "ptm": [
+        0.17499,
+        0.159812,
+        0.218151,
+        0.290874,
+        0.266288,
+        0.178684,
+        0.193851,
+        0.188543
+      ]
+    }
+  ]
+}

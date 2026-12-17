@@ -22,7 +22,12 @@ log() { echo "$(date -u +%FT%TZ) $*"; }
 stop() { log "STOP: $1"; echo "$1" > "$RUN/STOPPED"
          pkill -INT -f "perf/spd/bench.py.*--out $RUN/" || true; sleep 30
          pkill -KILL -f "perf/spd/bench.py.*--out $RUN/" || true; exit 3; }
-bash "$GUARD" >/dev/null 2>&1 || stop "guard failed before launch"
+# A fleet tt-smi -r on an unbooked chip (12, 31) trips the guard for a few seconds; a real foreign user persists.
+# So the watch stops only on two trips 30 s apart, and logs what tripped it.
+guard_ok() { local g; g=$(bash "$GUARD" 2>&1) && return 0; log "guard trip 1: ${g:0:300}"; sleep 30
+             g=$(bash "$GUARD" 2>&1) && { log "guard clean on recheck, transient"; return 0; }
+             log "guard trip 2: ${g:0:300}"; return 1; }
+guard_ok || stop "guard failed before launch"
 
 fold() {  # name chip seed armspec
     local name=$1 chip=$2 seed=$3 arm=$4 out=$RUN/$1/c$2
@@ -46,8 +51,9 @@ fold b77_b   16 105 "b77"                        & PIDS+=($!)
 fold lofi_a  17 101 "lofi77:L=+pair_trans_pb_lofi" & PIDS+=($!)
 fold lofi_b   3 105 "lofi77:L=+pair_trans_pb_lofi" & PIDS+=($!)
 
-# 6 extra ABBA pairs in the same window (2 per chip), same protocol as the first 12.
+# 6 extra ABBA pairs in the same window (2 per chip), same protocol as the first 12. Skipped once they landed.
 for c in 4 10 11; do
+  [ -s "$D/out/abba_lofi2_c$c.json" ] && continue
   "$PY" perf/bzg_census_main64/abba_b8.py --mode abba --repo-a "$TREE" --repo-b "$TREE" \
     --chip $c --cores $c,$((c+32)) --batch 8 --pairs 2 --max-load 48 --quiet-wait 600 \
     --guard "$GUARD" --levers "+pair_trans_pb_lofi" \
@@ -58,7 +64,7 @@ while :; do
     alive=0; for p in "${PIDS[@]}"; do kill -0 "$p" 2>/dev/null && alive=1; done
     [ "$alive" = 1 ] || break
     sleep 300 & wait $!
-    bash "$GUARD" >/dev/null 2>&1 || stop "guard tripped during folds"
+    guard_ok || stop "guard tripped during folds"
     log "watch ok load=$(cut -d' ' -f1-2 /proc/loadavg) free=$(df -h / | awk 'NR==2{print $4}')"
 done
 log "folds finished"
