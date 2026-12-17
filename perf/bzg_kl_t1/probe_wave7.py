@@ -1,239 +1,217 @@
+#!/usr/bin/env python3
 """Wave 7 probe: dual-cmd-buf gather (gwr=3 posted, gwr=4 non-posted TRID=1), QORD=4, IL=16 fgd=2, s=0.60 lut2z."""
-
 from __future__ import annotations
 
 import json
+import os
 import sys
 import time
+from pathlib import Path
 
-import torch
-import ttnn
+ROOT = Path(__file__).resolve().parents[2]
+sys.path[:0] = [str(ROOT), str(ROOT / "perf")]
+from perf.bzg_kl_trimul.roofline_probe import clk, run_interleaved
 
-from tt_bio import trimul_tail
-from tt_bio.main import ensure_p300_mesh_descriptor
-from tt_bio.ops import _from_torch, _to_torch, _to_torch_fp32
-from tt_bio.tenstorrent import _trimul_in_t1_weights, _trimul_pack_weights
-
-
-def _read_aiclk() -> int:
-    try:
-        from tt_bio.perf_telemetry import read_aiclk_mhz
-        return int(read_aiclk_mhz() or 0)
-    except Exception:
-        return 0
+N, C, N_REAL = 512, 128, 491
 
 
-def _ref_fp64(z_f, g_f, b_f, w_ap, w_ag, w_bp, w_bg, w_g, m_f):
-    z = z_f.double()
+def fp64_ref(z_t, lw_t, lb_t, wpT_t, wgT_t, wgo_t, mask_t):
+    import torch
+    z = z_t.double()
     mean = z.mean(dim=-1, keepdim=True)
     var = ((z - mean) ** 2).mean(dim=-1, keepdim=True)
-    xn = (z - mean) / torch.sqrt(var + 1e-5) * g_f.double() + b_f.double()
-    ap = xn @ w_ap.double().T
-    ag = xn @ w_ag.double().T
-    bp = xn @ w_bp.double().T
-    bg = xn @ w_bg.double().T
-    a = ap * torch.sigmoid(ag)
-    if m_f is not None:
-        a = a * m_f.double().unsqueeze(-1)
-    b = bp * torch.sigmoid(bg)
-    go = xn @ w_g.double().T
-    return a.permute(0, 3, 1, 2).contiguous(), b.permute(0, 3, 1, 2).contiguous(), go
+    xn = (z - mean) * torch.rsqrt(var + 1e-5) * lw_t.double() + lb_t.double()
+    g_out = xn @ wgo_t.double()
+    p = xn @ wpT_t.double().t()
+    g = torch.sigmoid(xn @ wgT_t.double().t())
+    ab = p * g
+    a = ab[..., :C] * mask_t.double().unsqueeze(-1)
+    b = ab[..., C:]
+    return a.permute(0, 3, 1, 2).contiguous(), b.permute(0, 3, 1, 2).contiguous(), g_out
 
 
-def _rel_rms(got: torch.Tensor, ref: torch.Tensor) -> float:
-    diff = got.double() - ref.double()
-    return float(torch.linalg.norm(diff) / (torch.linalg.norm(ref.double()) + 1e-12))
+def rel_rms(x, ref):
+    import torch
+    d = x.double() - ref
+    return float(torch.sqrt((d * d).mean()) / torch.sqrt((ref * ref).mean()))
 
 
-def main() -> None:
+def main():
     part = sys.argv[1] if len(sys.argv) > 1 else "a"
-    ensure_p300_mesh_descriptor()
-    dev = ttnn.open_device(device_id=0)
-    try:
-        S, C = 512, 128
-        torch.manual_seed(42)
-        z_t = torch.randn(1, S, S, C, dtype=torch.bfloat16)
-        g_t = torch.ones(C, dtype=torch.bfloat16) + 0.1 * torch.randn(C, dtype=torch.bfloat16)
-        b_t = 0.05 * torch.randn(C, dtype=torch.bfloat16)
-        w_ap = (torch.randn(C, C, dtype=torch.bfloat16) * (C ** -0.5))
-        w_ag = (torch.randn(C, C, dtype=torch.bfloat16) * (C ** -0.5))
-        w_bp = (torch.randn(C, C, dtype=torch.bfloat16) * (C ** -0.5))
-        w_bg = (torch.randn(C, C, dtype=torch.bfloat16) * (C ** -0.5))
-        w_g = (torch.randn(C, C, dtype=torch.bfloat16) * (C ** -0.5))
+    import torch
+    torch.set_grad_enabled(False)
+    import ttnn
+    from tt_bio import boltz2, tenstorrent as T, trimul_tail as TT
 
-        m512 = torch.ones(1, S, S, dtype=torch.bfloat16)
-        m491 = torch.zeros(1, S, S, dtype=torch.bfloat16)
-        m491[:, :491, :491] = 1.0
+    dev = T.get_device()
+    rng = torch.Generator().manual_seed(42)
+    z_t = (torch.randn((1, N, N, C), generator=rng) * 0.2).bfloat16()
+    lw_t = (torch.ones((1, C)) + 0.1 * torch.randn((1, C), generator=rng)).bfloat16()
+    lb_t = (torch.randn((1, C), generator=rng) * 0.1).bfloat16()
+    wpT_t = (torch.randn((2 * C, C), generator=rng) * 0.1).bfloat16()
+    wgT_t = (torch.randn((2 * C, C), generator=rng) * 0.1).bfloat16()
+    wgo_t = (torch.randn((C, C), generator=rng) * 0.1).bfloat16()
+    mask491_t = torch.zeros((1, N, N), dtype=torch.bfloat16)
+    mask491_t[:, :N_REAL, :N_REAL] = 1.0
+    mask512_t = torch.ones((1, N, N), dtype=torch.bfloat16)
 
-        ref512 = _ref_fp64(z_t, g_t, b_t, w_ap, w_ag, w_bp, w_bg, w_g, m512)
-        ref491 = _ref_fp64(z_t, g_t, b_t, w_ap, w_ag, w_bp, w_bg, w_g, m491)
+    ref491 = fp64_ref(z_t, lw_t, lb_t, wpT_t, wgT_t, wgo_t, mask491_t)
+    ref512 = fp64_ref(z_t, lw_t, lb_t, wpT_t, wgT_t, wgo_t, mask512_t)
 
-        z_d = _from_torch(z_t, dev, dtype=ttnn.bfloat16)
-        m512_d = _from_torch(m512, dev, dtype=ttnn.bfloat16)
-        m491_d = _from_torch(m491, dev, dtype=ttnn.bfloat16)
+    put = lambda t: ttnn.from_torch(
+        t, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16, device=dev, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    z, lw, lb = put(z_t), put(lw_t), put(lb_t)
+    wpT, wgT, wgo = put(wpT_t), put(wgT_t), put(wgo_t)
+    masks = {"491": put(mask491_t), "512": put(mask512_t)}
 
-        tw = _trimul_pack_weights(
-            {
-                "norm_in.weight": g_t,
-                "norm_in.bias": b_t,
-                "p_in.weight": torch.cat([w_ap, w_bp], dim=0),
-                "g_in.weight": torch.cat([w_ag, w_bg], dim=0),
-                "g_out.weight": w_g,
-                "norm_out.weight": torch.ones(C, dtype=torch.bfloat16),
-                "norm_out.bias": torch.zeros(C, dtype=torch.bfloat16),
-                "p_out.weight": torch.eye(C, dtype=torch.bfloat16),
-            },
-            dev,
-        )
-        t1w = _trimul_in_t1_weights(tw, dev, "in", C, C)
+    with T.lever_scope(set(boltz2.BH_LEVERS_NORMAL)):
+        cfg = T.trunk_compute_kernel_config(ttnn.init_device_compute_kernel_config(
+            dev.arch(), math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, packer_l1_acc=True))
+        ckc = T._mm_generic.ckc_args(cfg)
+        base_grid = tuple(T.COMPUTE_GRID_MAIN)
 
-        base_fg = dict(
-            T1_IL=8, T1_SPLIT=True, T1_PSIG=True, T1_PSIG_NOSTALL=True, T1_NB=8,
-            T1_LN_BATCH=True, T1_LN_FUSED=True, T1_LN_FID="hifi2", T1_H_OUTER=True,
-            T1_RR=True, T1_WFL=True, T1_DIRECT_L1_A=False, T1_Q_ORDER=2,
-            T1_GATH_WR=4, T1_WR_PACE=False, T1_ABL=0, SIGPOLY_OV=4, T1_FGD=4,
-            T1_ZPRE=2, T1_ZIL=False, T1_GRID=None, T1_GO_DEPTH=4,
-        )
+        def call_t1(cfg_d):
+            il = cfg_d.get("il", 8)
+            nb = cfg_d.get("nb", 8)
+            rr = cfg_d.get("rr", True)
+            dl1a = cfg_d.get("dl1a", False)
+            qord = cfg_d.get("qord", 2)
+            dbl = cfg_d.get("dbl", True)
+            wfl = cfg_d.get("wfl", 1)
+            zil = cfg_d.get("zil", 0)
+            zpre = cfg_d.get("zpre", 2)
+            abl = cfg_d.get("abl", 0)
+            fg = cfg_d.get("fg", True)
+            gm = cfg_d.get("gm", True)
+            ho = cfg_d.get("ho", True)
+            gwr = cfg_d.get("gwr", 4)
+            godep = cfg_d.get("godep", 2)
+            fgd = cfg_d.get("fgd", 4)
+            sigp = cfg_d.get("sigp", 5)
+            mk_key = cfg_d.get("mk", "512")
+            grid = cfg_d.get("grid", base_grid)
+            m = masks[mk_key]
 
+            TT.SIGPOLY_OV = sigp
+            TT.T1_ABL = abl
+            TT.T1_L1_OUTPUT = "auto"
+            TT.T1_H_OUTER = ho
+            TT.T1_G_READER = False
+            TT.T1_GATH_WR = gwr
+            TT.T1_WR_PACE = False
+            TT.T1_GO_DEPTH = godep
+            TT.T1_GATH_CPU = False
+            TT.T1_LN_FAST = False
+            TT.T1_FGD = fgd
+            TT.T1_ZPRE = zpre
+            opts = (True, rr, dl1a, qord, dbl, wfl, True, zil)
+
+            oa = ttnn.allocate_tensor_on_device(ttnn.Shape([1, C, N, N]), ttnn.bfloat16, ttnn.TILE_LAYOUT, dev,
+                                                ttnn.L1_MEMORY_CONFIG)
+            ob = ttnn.allocate_tensor_on_device(ttnn.Shape([1, C, N, N]), ttnn.bfloat16, ttnn.TILE_LAYOUT, dev,
+                                                ttnn.DRAM_MEMORY_CONFIG)
+            og = ttnn.allocate_tensor_on_device(ttnn.Shape([1, N, N, C]), ttnn.bfloat16, ttnn.TILE_LAYOUT, dev,
+                                                ttnn.DRAM_MEMORY_CONFIG)
+            outs = [oa, ob, og]
+            key = ("probe_w7", part, tuple(sorted(cfg_d.items())))
+            entry = TT._CACHE.get(key)
+            if entry is None:
+                entry = TT._CACHE[key] = TT._build_t1(
+                    z, lw, lb, wpT, wgT, wgo, outs, grid, ckc, m, 1e-5,
+                    il, nb, False, 0, 0, None, True, True, fg, False, (0, 8, 0, 4), None, gm, opts=opts)
+            reader, writer, _ = entry["kernels"]
+            reader.common_runtime_args = [
+                z.buffer_address(), wpT.buffer_address(), wgT.buffer_address(), wgo.buffer_address(),
+                lw.buffer_address(), lb.buffer_address(), m.buffer_address(),
+                oa.buffer_address(), ob.buffer_address(),
+            ] + entry["mc"]
+            writer.common_runtime_args = [o.buffer_address() for o in outs] + ([m.buffer_address()] if gm else [])
+            pd = ttnn.ProgramDescriptor(kernels=entry["kernels"], semaphores=entry["sems"], cbs=entry["cbs"])
+            ttnn.generic_op([z, wpT, wgT, wgo, lw, lb, m] + outs, pd)
+            return oa, ob, og
+
+        ship = ("ship_il4_m512", dict(il=4, nb=8, rr=False, ho=False, fg=False, gm=False, qord=1, dl1a=True, gwr=0, sigp=2, mk="512"))
         if part == "a":
             arms = [
-                ("ship_il4_m512", "m512", False, dict(
-                    T1_IL=4, T1_SPLIT=True, T1_PSIG=True, T1_PSIG_NOSTALL=False, T1_NB=8,
-                    T1_LN_BATCH=False, T1_LN_FUSED=False, T1_LN_FID="hifi4", T1_H_OUTER=False,
-                    T1_RR=False, T1_WFL=True, T1_DIRECT_L1_A=False, T1_Q_ORDER=0,
-                    T1_GATH_WR=0, T1_WR_PACE=False, T1_ABL=0, SIGPOLY_OV=None, T1_FGD=4,
-                    T1_ZPRE=2, T1_ZIL=False, T1_GRID=None, T1_GO_DEPTH=4,
-                )),
-                ("il8_q2_gwr1_l2z", "m512", True, {**base_fg, "T1_GATH_WR": 1}),
-                ("il8_q2_gwr4_l2z", "m512", True, {**base_fg, "T1_GATH_WR": 4}),
-                ("il8_q2_gwr3_l2z", "m512", True, {**base_fg, "T1_GATH_WR": 3}),
-                ("il8_q2_gwr4_nb4", "m512", True, {**base_fg, "T1_GATH_WR": 4, "T1_NB": 4}),
-                ("il8_q2_gwr4_nb16", "m512", True, {**base_fg, "T1_GATH_WR": 4, "T1_NB": 16}),
-                ("il8_q2_gwr4_zpre1", "m512", True, {**base_fg, "T1_GATH_WR": 4, "T1_ZPRE": 1, "T1_ZIL": True}),
-                ("il8_q2_gwr4_wfl0", "m512", True, {**base_fg, "T1_GATH_WR": 4, "T1_WFL": False}),
-                ("il8_q2_gwr4_p6", "m512", True, {**base_fg, "T1_GATH_WR": 4, "SIGPOLY_OV": 2}),
-                ("il8_q1_gwr4_l2z", "m512", True, {**base_fg, "T1_GATH_WR": 4, "T1_Q_ORDER": 1, "T1_DIRECT_L1_A": True}),
-                ("il8_q4_gwr4_l2z", "m512", True, {**base_fg, "T1_GATH_WR": 4, "T1_Q_ORDER": 4}),
-                ("il8_q2_gwr4_m491", "m491", True, {**base_fg, "T1_GATH_WR": 4}),
-                ("il8_q2_gwr3_m491", "m491", True, {**base_fg, "T1_GATH_WR": 3}),
-                ("dm_q2_gwr1", "m512", True, {**base_fg, "T1_GATH_WR": 1, "T1_ABL": 15 | 512}),
-                ("dm_q2_gwr4", "m512", True, {**base_fg, "T1_GATH_WR": 4, "T1_ABL": 15 | 512}),
-                ("dm_q2_gwr3", "m512", True, {**base_fg, "T1_GATH_WR": 3, "T1_ABL": 15 | 512}),
+                ship,
+                ("il8_q2_gwr1_l2z55",      dict(qord=2, dl1a=False, gwr=1, sigp=4)),
+                ("il8_q2_gwr4_l2z55",      dict(qord=2, dl1a=False, gwr=4, sigp=4)),
+                ("il8_q2_gwr3_l2z55",      dict(qord=2, dl1a=False, gwr=3, sigp=4)),
+                ("il8_q2_gwr4_nb4",        dict(qord=2, dl1a=False, gwr=4, nb=4,  sigp=5)),
+                ("il8_q2_gwr4_nb8",        dict(qord=2, dl1a=False, gwr=4, nb=8,  sigp=5)),
+                ("il8_q2_gwr4_nb16",       dict(qord=2, dl1a=False, gwr=4, nb=16, sigp=5)),
+                ("il8_q2_gwr4_zpre1_zil1", dict(qord=2, dl1a=False, gwr=4, zpre=1, zil=1, sigp=5)),
+                ("il8_q2_gwr4_wfl0",       dict(qord=2, dl1a=False, gwr=4, wfl=0, sigp=5)),
+                ("il8_q2_gwr4_p6",         dict(qord=2, dl1a=False, gwr=4, sigp=2)),
+                ("il8_q1_gwr4_l2z60",      dict(qord=1, dl1a=True,  gwr=4, sigp=5)),
+                ("il8_q4_gwr4_l2z60",      dict(qord=4, dl1a=False, gwr=4, sigp=5)),
+                ("il8_q2_gwr4_m491",       dict(qord=2, dl1a=False, gwr=4, sigp=5, mk="491")),
+                ("il8_q2_gwr3_m491",       dict(qord=2, dl1a=False, gwr=3, sigp=5, mk="491")),
+                ("dm_q2_gwr1",             dict(abl=15 | 512, qord=2, dl1a=False, gwr=1, sigp=5)),
+                ("dm_q2_gwr4",             dict(abl=15 | 512, qord=2, dl1a=False, gwr=4, sigp=5)),
+                ("dm_q2_gwr3",             dict(abl=15 | 512, qord=2, dl1a=False, gwr=3, sigp=5)),
             ]
         else:
             arms = [
-                ("ship_il4_m512", "m512", False, dict(
-                    T1_IL=4, T1_SPLIT=True, T1_PSIG=True, T1_PSIG_NOSTALL=False, T1_NB=8,
-                    T1_LN_BATCH=False, T1_LN_FUSED=False, T1_LN_FID="hifi4", T1_H_OUTER=False,
-                    T1_RR=False, T1_WFL=True, T1_DIRECT_L1_A=False, T1_Q_ORDER=0,
-                    T1_GATH_WR=0, T1_WR_PACE=False, T1_ABL=0, SIGPOLY_OV=None, T1_FGD=4,
-                    T1_ZPRE=2, T1_ZIL=False, T1_GRID=None, T1_GO_DEPTH=4,
-                )),
-                ("il8_q2_gwr4_l2z55", "m512", True, {**base_fg, "T1_GATH_WR": 4, "SIGPOLY_OV": 4}),
-                ("il8_q2_gwr4_l2z60", "m512", True, {**base_fg, "T1_GATH_WR": 4, "SIGPOLY_OV": 5}),
-                ("il8_q2_gwr3_l2z60", "m512", True, {**base_fg, "T1_GATH_WR": 3, "SIGPOLY_OV": 5}),
-                ("il8_q2_gwr4_l2z60_m491", "m491", True, {**base_fg, "T1_GATH_WR": 4, "SIGPOLY_OV": 5}),
-                ("il8_q2_gwr4_nosig", "m512", True, {**base_fg, "T1_GATH_WR": 4, "T1_ABL": 512}),
-                ("il8_q2_gwr3_nosig", "m512", True, {**base_fg, "T1_GATH_WR": 3, "T1_ABL": 512}),
-                ("cp_il8_l2z60", "m512", True, {**base_fg, "T1_GATH_WR": 4, "SIGPOLY_OV": 5, "T1_ABL": 16 | 32 | 64}),
-                ("il16_q2_gwr4_fgd2", "m512", True, {**base_fg, "T1_IL": 16, "T1_FGD": 2, "T1_GATH_WR": 4, "SIGPOLY_OV": 5}),
-                ("il16_q2_gwr3_fgd2", "m512", True, {**base_fg, "T1_IL": 16, "T1_FGD": 2, "T1_GATH_WR": 3, "SIGPOLY_OV": 5}),
-                ("il16_q2_gwr4_12x9", "m512", True, {**base_fg, "T1_IL": 16, "T1_FGD": 2, "T1_GATH_WR": 4, "SIGPOLY_OV": 5, "T1_GRID": (12, 9)}),
-                ("il16_q1_gwr4_fgd2", "m512", True, {**base_fg, "T1_IL": 16, "T1_FGD": 2, "T1_GATH_WR": 4, "SIGPOLY_OV": 5, "T1_Q_ORDER": 1, "T1_DIRECT_L1_A": True}),
+                ship,
+                ("il8_q2_gwr4_l2z60",      dict(qord=2, dl1a=False, gwr=4, sigp=5)),
+                ("il8_q2_gwr3_l2z60",      dict(qord=2, dl1a=False, gwr=3, sigp=5)),
+                ("il8_q2_gwr4_nosig",      dict(qord=2, dl1a=False, gwr=4, sigp=5, abl=512)),
+                ("il8_q2_gwr3_nosig",      dict(qord=2, dl1a=False, gwr=3, sigp=5, abl=512)),
+                ("cp_il8_l2z60",           dict(abl=112, qord=2, dl1a=False, gwr=4, sigp=5)),
+                ("il16_q2_gwr4_fgd2",      dict(il=16, fgd=2, qord=2, dl1a=False, gwr=4, sigp=5)),
+                ("il16_q2_gwr3_fgd2",      dict(il=16, fgd=2, qord=2, dl1a=False, gwr=3, sigp=5)),
+                ("il16_q2_gwr4_12x9",      dict(il=16, fgd=2, qord=2, dl1a=False, gwr=4, sigp=5, grid=(12, 9))),
+                ("il16_q1_gwr4_fgd2",      dict(il=16, fgd=2, qord=1, dl1a=True,  gwr=4, sigp=5)),
+                ("il16_q4_gwr4_fgd2",      dict(il=16, fgd=2, qord=4, dl1a=False, gwr=4, sigp=5)),
             ]
 
-        orig = {k: getattr(trimul_tail, k) for k in base_fg}
+        out = {}
+        ok_arms = []
+        for name, cfg_d in arms:
+            try:
+                oa, ob, og = call_t1(cfg_d)
+                ttnn.synchronize_device(dev)
+                info = {}
+                if cfg_d.get("abl", 0) == 0:
+                    a_t, b_t, g_t = ttnn.to_torch(oa), ttnn.to_torch(ob), ttnn.to_torch(og)
+                    ref_a, ref_b, ref_g = ref491 if cfg_d.get("mk") == "491" else ref512
+                    info["rel64"] = [round(rel_rms(a_t, ref_a), 6), round(rel_rms(b_t, ref_b), 6), round(rel_rms(g_t, ref_g), 6)]
+                    if cfg_d.get("mk") == "491":
+                        info["m0"] = float(a_t[:, :, N_REAL:, :].abs().max()) + float(a_t[:, :, :, N_REAL:].abs().max())
+                for t in (oa, ob, og):
+                    ttnn.deallocate(t)
+                out[name] = info
+                ok_arms.append((name, cfg_d))
+                print(f"[check] {name:30s} {info}", flush=True)
+            except Exception as e:
+                print(f"[ERR] {name:30s} {e}", flush=True)
+                out[name] = {"err": str(e)}
 
-        def apply(cfg):
-            for k, v in cfg.items():
-                setattr(trimul_tail, k, v)
-
-        def call_arm(mkey, fgate):
-            md = m512_d if mkey == "m512" else m491_d
-            return trimul_tail.trimul_in_t1(
-                z_d, t1w, S, mask=md, a_l1=True, mask01=fgate, fgate=fgate,
-            )
-
-        def run_one(name, mkey, fgate, cfg, n_reps=40):
-            apply(cfg)
-            for _ in range(3):
-                out = call_arm(mkey, fgate)
-                for t in out:
-                    t.deallocate(True)
+        calls = 12
+        def run_one(spec):
+            _, cfg_d = spec
             ttnn.synchronize_device(dev)
-            clk0 = _read_aiclk()
-            t0 = time.perf_counter()
-            outs = []
-            for _ in range(n_reps):
-                out = call_arm(mkey, fgate)
-                outs.append(out)
-                if len(outs) > 1:
-                    for t in outs.pop(0):
-                        t.deallocate(True)
+            t0 = time.perf_counter_ns()
+            clock = 0
+            for i in range(calls):
+                outs = call_t1(cfg_d)
+                if i == calls // 2:
+                    clock = clk()
+                for t in outs:
+                    ttnn.deallocate(t)
             ttnn.synchronize_device(dev)
-            dt = (time.perf_counter() - t0) * 1000.0 / n_reps
-            clk1 = _read_aiclk()
-            for o in outs:
-                for t in o:
-                    t.deallocate(True)
-            return dt, min(c for c in (clk0, clk1) if c > 0) if (clk0 or clk1) else 0
+            return (time.perf_counter_ns() - t0) / (1e6 * calls), clock, os.getloadavg()[0]
 
-        checks = {}
-        for name, mkey, fgate, cfg in arms:
-            apply(cfg)
-            out = call_arm(mkey, fgate)
-            ttnn.synchronize_device(dev)
-            info = {}
-            if cfg.get("T1_ABL", 0) == 0:
-                ref = ref512 if mkey == "m512" else ref491
-                a_h = _to_torch(out[0], (1, C, S, S))
-                b_h = _to_torch(out[1], (1, C, S, S))
-                g_h = _to_torch(out[2], (1, S, S, C))
-                info["rel64"] = [
-                    round(_rel_rms(a_h, ref[0]), 6),
-                    round(_rel_rms(b_h, ref[1]), 6),
-                    round(_rel_rms(g_h, ref[2]), 6),
-                ]
-                if mkey == "m491":
-                    info["m0"] = float(a_h[:, :, 491:, :].abs().max().item())
-            for t in out:
-                t.deallocate(True)
-            checks[name] = info
-            print(f"[check] {name:30s} {info}", flush=True)
-
-        base_arm = arms[0]
-        results = {}
-        for name, mkey, fgate, cfg in arms:
-            if name == base_arm[0]:
-                t_a1, c1 = run_one(*base_arm)
-                t_a2, c2 = run_one(*base_arm)
-                results[name] = dict(ms=round((t_a1 + t_a2) / 2, 4), delta=0.0, mhz=c2, min_mhz=min(c1, c2), **checks[name])
-                continue
-            t_a1, c1 = run_one(*base_arm)
-            t_b1, c2 = run_one(name, mkey, fgate, cfg)
-            t_b2, c3 = run_one(name, mkey, fgate, cfg)
-            t_a2, c4 = run_one(*base_arm)
-            a_ms = (t_a1 + t_a2) / 2
-            b_ms = (t_b1 + t_b2) / 2
-            results[name] = dict(
-                ms=round(b_ms, 4), delta=round(b_ms - a_ms, 4),
-                mhz=int(round((c2 + c3) / 2)), min_mhz=min(c1, c2, c3, c4),
-                **checks[name],
-            )
-
+        stats = run_interleaved(dev, ttnn, ok_arms, run_one, reps=6, calls=calls)
         print(f"\n=== WAVE 7{part.upper()} SUMMARY ===", flush=True)
-        for name, r in results.items():
-            print(
-                f"{name:30s}  ms={r['ms']:7.4f}  d={r['delta']:+7.4f}  "
-                f"mhz={r['mhz']:4d} (min {r['min_mhz']:4d})  "
-                f"rel64={r.get('rel64')}  m0={r.get('m0')}",
-                flush=True,
-            )
-        with open(f"/tmp/bzg_kl_t1_wave7{part}.json", "w") as f:
-            json.dump(results, f, indent=2)
-        apply(orig)
-    finally:
-        ttnn.close_device(dev)
+        for n, _ in ok_arms:
+            st = stats[n]
+            out[n].update(st)
+            print(f"{n:30s}  ms={st['ms']:7.4f}  d={st['delta']:+7.4f}  mhz={st['mhz']:4.0f} (min {st['min_mhz']})  "
+                  f"rel64={out[n].get('rel64')}  m0={out[n].get('m0')}", flush=True)
+
+        Path(f"/tmp/bzg_kl_t1_wave7{part}.json").write_text(json.dumps(out, indent=2))
 
 
 if __name__ == "__main__":
