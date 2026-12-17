@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import fcntl
 import hashlib
 import json
 import os
@@ -68,6 +69,9 @@ def main() -> int:
     ap.add_argument("--arms", default="plain,cell,nobeside,idlehost")
     ap.add_argument("--threads", type=int, default=2)
     ap.add_argument("--target", default="cfcb")
+    ap.add_argument("--timing-lock", default="", help="flock held (exclusive) around each timed leg")
+    ap.add_argument("--max-load", type=float, default=10.0)
+    ap.add_argument("--quiet-wait", type=float, default=900.0)
     ap.add_argument("--spy", default="", help="py-spy binary; omit to skip the spy block")
     ap.add_argument("--spy-blocks", type=int, default=2)
     ap.add_argument("--work-dir", required=True)
@@ -236,9 +240,30 @@ def main() -> int:
     for arm in dict.fromkeys(x.replace("plain", "cell").replace("nobeside", "cell").replace("idlehost", "cell")
                              for x in arms):
         rec.setdefault("warm", []).extend(run_arm(arm, -1, 1))
+    def locked(fn):
+        """Run ``fn`` holding the timing lock (exclusive), taken once loadavg < --max-load or after --quiet-wait s."""
+        if not a.timing_lock:
+            return fn(), {}
+        t_w = time.time()
+        while os.getloadavg()[0] >= a.max_load and time.time() - t_w < a.quiet_wait:
+            time.sleep(5)
+        with open(a.timing_lock, "a+") as fh:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            info = {"lock_wait_s": round(time.time() - t_w, 1), "load_at_lock": round(os.getloadavg()[0], 2)}
+            try:
+                return fn(), info
+            finally:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+    rec["legs"] = []
     for rnd in range(a.rounds):
         for arm in (arms if rnd % 2 == 0 else arms[::-1]):
-            for b in run_arm(arm, rnd, a.blocks):
+            bs, info = locked(lambda: run_arm(arm, rnd, a.blocks))
+            # effective s/fold over the leg, gaps between its blocks included (the cell's headline metric)
+            rec["legs"].append({"arm": bs[0]["arm"], "round": rnd, **info,
+                                "eff_s_per_fold": round((bs[-1]["t1"] - bs[0]["t0"]) / (a.width * len(bs)), 4),
+                                "block_mean": round(statistics.mean(b["s_per_fold"] for b in bs), 4)})
+            for b in bs:
                 rec["blocks"].append(b)
                 print(f"[{arm} r{rnd}] {b['s_per_fold']:.4f} s/fold main {b['main_cpu_s']} proc {b['proc_cpu_s']} "
                       f"aiclk {b['aiclk']} load {b['loadavg']} thr {b['threads_per_fold']}", flush=True)
@@ -268,7 +293,9 @@ def main() -> int:
         thr = Counter()
         for b in bs:
             thr.update(b["threads_per_fold"])
-        summ[arm] = {"n": len(bs), "median_s_per_fold": round(statistics.median(b["s_per_fold"] for b in bs), 4),
+        legs = [g for g in rec["legs"] if g["arm"] == arm]
+        summ[arm] = {"n": len(bs), "eff_median_s_per_fold": round(statistics.median(g["eff_s_per_fold"] for g in legs), 4),
+                     "median_s_per_fold": round(statistics.median(b["s_per_fold"] for b in bs), 4),
                      "mean_s_per_fold": round(statistics.mean(b["s_per_fold"] for b in bs), 4),
                      "main_cpu_per_fold": round(statistics.mean(b["main_cpu_s"] for b in bs) / a.width, 3),
                      "proc_cpu_per_fold": round(statistics.mean(b["proc_cpu_s"] for b in bs) / a.width, 3),
