@@ -1,0 +1,146 @@
+{
+ "chip": 3,
+ "B": 1,
+ "burn_s": 4.0,
+ "limits": {
+  "power1_max_W": 130.0
+ },
+ "started": "2026-12-17T10:28:04Z",
+ "rows": [
+  {
+   "setting": "base",
+   "knobs": {},
+   "bit_exact_vs_base": true,
+   "calls": 7936,
+   "ms_per_call": 0.5048,
+   "n": 67,
+   "W_mean": 136.6,
+   "W_p90": 145.0,
+   "W_max": 157.0,
+   "frac_above_pmax": 0.791,
+   "aiclk_med": 1175,
+   "aiclk_mean": 1175.8,
+   "aiclk_min": 1156,
+   "I_mean": 188.1,
+   "T_max": 53.8,
+   "V_mean": 729.2,
+   "mJ_per_call": 68.96,
+   "s_per_fold_at_560": 0.2827
+  },
+  {
+   "setting": "gate16",
+   "knobs": {},
+   "cols": "[(0, 12, 17)]",
+   "gate_mem": "DRAM",
+   "bit_exact_per_out": [
+    true,
+    true,
+    true,
+    false,
+    true
+   ],
+   "bit_exact_vs_base": false,
+   "rel_rms_vs_base": [
+    0.0,
+    0.0,
+    0.0,
+    0.007247,
+    0.0
+   ],
+   "calls": 4672,
+   "ms_per_call": 0.8581,
+   "n": 62,
+   "W_mean": 121.2,
+   "W_p90": 149.0,
+   "W_max": 151.0,
+   "frac_above_pmax": 0.484,
+   "aiclk_med": 1325.0,
+   "aiclk_mean": 1329.6,
+   "aiclk_min": 1312,
+   "I_mean": 154.0,
+   "T_max": 53.9,
+   "V_mean": 791.7,
+   "mJ_per_call": 104.01,
+   "s_per_fold_at_560": 0.4806
+  },
+  {
+   "setting": "base_again",
+   "knobs": {},
+   "bit_exact_per_out": [
+    true,
+    true,
+    true,
+    true,
+    true
+   ],
+   "bit_exact_vs_base": true,
+   "rel_rms_vs_base": [
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0
+   ],
+   "calls": 7936,
+   "ms_per_call": 0.5043,
+   "n": 66,
+   "W_mean": 128.3,
+   "W_p90": 151.0,
+   "W_max": 156.0,
+   "frac_above_pmax": 0.682,
+   "aiclk_med": 1175.0,
+   "aiclk_mean": 1178.1,
+   "aiclk_min": 1156,
+   "I_mean": 177.8,
+   "T_max": 57.1,
+   "V_mean": 729.6,
+   "mJ_per_call": 64.7,
+   "s_per_fold_at_560": 0.2824
+  },
+  {
+   "setting": "gate16_again",
+   "knobs": {},
+   "cols": "[(0, 12, 17)]",
+   "gate_mem": "DRAM",
+   "bit_exact_per_out": [
+    true,
+    true,
+    true,
+    false,
+    true
+   ],
+   "bit_exact_vs_base": false,
+   "rel_rms_vs_base": [
+    0.0,
+    0.0,
+    0.0,
+    0.007247,
+    0.0
+   ],
+   "calls": 4672,
+   "ms_per_call": 0.8587,
+   "n": 67,
+   "W_mean": 125.8,
+   "W_p90": 152.0,
+   "W_max": 155.0,
+   "frac_above_pmax": 0.522,
+   "aiclk_med": 1325,
+   "aiclk_mean": 1327.1,
+   "aiclk_min": 1312,
+   "I_mean": 159.5,
+   "T_max": 56.5,
+   "V_mean": 792.2,
+   "mJ_per_call": 108.02,
+   "s_per_fold_at_560": 0.4809
+  }
+ ],
+ "levers_env": "",
+ "stats_served_declined_b8_hp_hm": [
+  25780,
+  0,
+  560,
+  0,
+  560
+ ],
+ "finished": "2026-12-17T10:28:50Z"
+}

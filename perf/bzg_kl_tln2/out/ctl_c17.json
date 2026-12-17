@@ -1,0 +1,60 @@
+{
+ "chip": 17,
+ "B": 1,
+ "burn_s": 6.0,
+ "limits": {
+  "power1_max_W": 130.0
+ },
+ "started": "2026-12-17T10:25:32Z",
+ "rows": [
+  {
+   "setting": "base",
+   "knobs": {},
+   "bit_exact_vs_base": true,
+   "calls": 11824,
+   "ms_per_call": 0.5075,
+   "n": 103,
+   "W_mean": 132.7,
+   "W_p90": 149.0,
+   "W_max": 152.0,
+   "frac_above_pmax": 0.728,
+   "aiclk_med": 1168,
+   "aiclk_mean": 1170.2,
+   "aiclk_min": 1137,
+   "I_mean": 178.8,
+   "T_max": 60.9,
+   "V_mean": 745.0,
+   "mJ_per_call": 67.35,
+   "s_per_fold_at_560": 0.2842
+  },
+  {
+   "setting": "base_again",
+   "knobs": {},
+   "bit_exact_vs_base": true,
+   "calls": 11664,
+   "ms_per_call": 0.5144,
+   "n": 93,
+   "W_mean": 124.2,
+   "W_p90": 145.0,
+   "W_max": 150.0,
+   "frac_above_pmax": 0.505,
+   "aiclk_med": 1150,
+   "aiclk_mean": 1152.1,
+   "aiclk_min": 1131,
+   "I_mean": 169.8,
+   "T_max": 62.5,
+   "V_mean": 740.9,
+   "mJ_per_call": 63.89,
+   "s_per_fold_at_560": 0.2881
+  }
+ ],
+ "levers_env": "",
+ "stats_served_declined_b8_hp_hm": [
+  24050,
+  0,
+  560,
+  0,
+  560
+ ],
+ "finished": "2026-12-17T10:27:07Z"
+}

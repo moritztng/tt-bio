@@ -1,0 +1,50 @@
+{
+ "chip": 3,
+ "B": 1,
+ "burn_s": 4.0,
+ "limits": {
+  "power1_max_W": 130.0
+ },
+ "started": "2026-12-17T10:20:22Z",
+ "rows": [
+  {
+   "setting": "base",
+   "knobs": {},
+   "bit_exact_vs_base": true,
+   "calls": 7888,
+   "ms_per_call": 0.5075,
+   "n": 61,
+   "W_mean": 128.3,
+   "W_p90": 147.0,
+   "W_max": 148.0,
+   "frac_above_pmax": 0.623,
+   "aiclk_med": 1168,
+   "aiclk_mean": 1170.7,
+   "aiclk_min": 1143,
+   "I_mean": 176.9,
+   "T_max": 60.1,
+   "V_mean": 725.3,
+   "mJ_per_call": 65.11,
+   "s_per_fold_at_560": 0.2842
+  },
+  {
+   "setting": "gate16",
+   "knobs": {},
+   "cols": "[(0, 12, 17)]",
+   "gate_mem": "L1",
+   "declined": true
+  },
+  {
+   "setting": "base_again",
+   "knobs": {},
+   "error": "RuntimeError: TT_FATAL @ /project/ttnn/cpp/ttnn-nanobind/pytensor.cpp:1312: self.is_allocated()\ninfo:\nTensor is not allocated.\nbacktrace:\n --- /home/ttuser/bzg/env/lib/python3.10/site-packages/ttnn/_ttnn.cpython-310-x86_64-linux-gnu.so(+0x2f27d8) [0x7a1dc56f27d8]\n --- /home/ttuser/bzg/env/lib/python"
+  },
+  {
+   "setting": "gate16_again",
+   "knobs": {},
+   "cols": "[(0, 12, 17)]",
+   "gate_mem": "L1",
+   "error": "RuntimeError: TT_THROW @ /project/ttnn/core/tensor/storage.cpp:60: tt::exception\ninfo:\nBuffer is not allocated\nbacktrace:\n --- /home/ttuser/bzg/env/lib/python3.10/site-packages/ttnn/build/lib/_ttnncpp.so(+0x55d668) [0x7a1dc415d668]\n --- /home/ttuser/bzg/env/lib/python3.10/site-packages/ttnn/build/li"
+  }
+ ]
+}

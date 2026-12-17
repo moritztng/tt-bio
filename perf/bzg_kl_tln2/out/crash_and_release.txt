@@ -1,0 +1,11 @@
+rc=1 end 2026-12-17T10:25:44Z
+rc=0 end 2026-12-17T10:27:15Z
+rc=1 end 2026-12-17T10:23:39Z
+rc=0 end 2026-12-17T10:28:58Z
+rc=0 end 2026-12-17T10:27:15Z
+2026-12-17 10:25:37.887 | critical |          Always | TT_FATAL: When mask is provided to SDPA, it must be in DRAM (assert.hpp:104)
+RuntimeError: TT_FATAL @ /project/ttnn/cpp/ttnn/operations/transformer/sdpa/device/sdpa_device_operation.cpp:80: mask.buffer()->buffer_type() == tt::tt_metal::BufferType::DRAM
+2026-12-17 10:23:34.553 | critical |          Always | TT_THROW: Statically allocated circular buffers in program 251 clash with L1 buffers on core range [(x=0,y=0) - (x=11,y=9)]. L1 buffer allocated 
+fuser_rc=1
+1895503
+CLEAN
