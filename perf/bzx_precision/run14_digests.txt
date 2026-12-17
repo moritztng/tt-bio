@@ -1,0 +1,11 @@
+n_w8 102 860a278845ae0fd4
+n_w8 103 6aad5d2682933b14
+n_w8 104 a409cd6b137878fa
+nnew 102 860a278845ae0fd4
+nnew 103 6aad5d2682933b14
+nnew 104 a409cd6b137878fa
+nw8fp 102 860a278845ae0fd4
+nw8fp 103 6aad5d2682933b14
+nw8fp 104 a409cd6b137878fa
+MATCH nnew vs nw8fp (3 seeds)
+MATCH nnew vs n_w8 (3 seeds)

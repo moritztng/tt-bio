@@ -1,0 +1,68 @@
+[
+  {
+    "name": "NORMAL_PRE_vs_NORMAL_LANDED",
+    "pairs": 6,
+    "A_med": 9.384,
+    "B_med": 8.983,
+    "delta_med": -1.104,
+    "deltas": [
+      -4.665,
+      23.344,
+      -26.345,
+      -0.334,
+      0.511,
+      -1.873
+    ],
+    "rep_A_med": 2.301,
+    "rep_B_med": 2.058,
+    "rep_delta_med": -0.243,
+    "ca": 0.4934,
+    "aa": 0.5996,
+    "half1": 0.2275,
+    "aiclk_min_med": 1331
+  },
+  {
+    "name": "FAST_PRE_vs_FAST_LANDED",
+    "pairs": 6,
+    "A_med": 7.429,
+    "B_med": 14.396,
+    "delta_med": 5.626,
+    "deltas": [
+      12.494,
+      7.607,
+      4.523,
+      1.781,
+      -0.147,
+      6.729
+    ],
+    "rep_A_med": 2.259,
+    "rep_B_med": 2.015,
+    "rep_delta_med": -0.244,
+    "ca": 0.2885,
+    "aa": 0.3459,
+    "half1": 0.2024,
+    "aiclk_min_med": 1331
+  },
+  {
+    "name": "NORMAL_LANDED_vs_FAST_LANDED",
+    "pairs": 6,
+    "A_med": 6.291,
+    "B_med": 5.956,
+    "delta_med": -0.309,
+    "deltas": [
+      -0.337,
+      -0.313,
+      -0.241,
+      -0.361,
+      -0.306,
+      -0.289
+    ],
+    "rep_A_med": 2.058,
+    "rep_B_med": 2.015,
+    "rep_delta_med": -0.043,
+    "ca": 0.4279,
+    "aa": 0.5082,
+    "half1": 0.1107,
+    "aiclk_min_med": 1325
+  }
+]
