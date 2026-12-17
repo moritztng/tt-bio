@@ -13,8 +13,10 @@ kc=1, mt=10 g=12 kc=2, mt=15 g=8 kc=3, mt=20 g=6 kc=4, mt=30 g=4 kc=6, mt=40 g=3
 every core always holds exactly one box, so the time is (launch + 2 sync rounds) + kc * per-tile. Fit that line,
 then predict the mt=128 g=8 program as L + ceil(128 / (120 // 8)) boxes of kc=3 and compare with the pair.
 
-Each arm is also checked against a float64 reference, and the arms are interleaved ABBA so a clock or load drift
-hits both.
+Each arm is also checked against a float64 reference. `.33` is a shared pod whose load swings, and an untraced
+loop there times host dispatch rather than the program (a first run at loadavg 44 read the shipped pair at 0.134
+ms where `probe_ln_waves` had measured 0.021 ms for its `layer_norm` at the same mt), so every arm is captured as
+one trace of `reps` calls and the replay is timed, with the arms interleaved so drift hits all of them.
 """
 from __future__ import annotations
 
@@ -40,7 +42,7 @@ LADDER = [(5, 24), (10, 12), (15, 8), (20, 6), (30, 4), (40, 3), (60, 2)]
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--dim", type=int, default=768)
-    ap.add_argument("--reps", type=int, default=30)
+    ap.add_argument("--reps", type=int, default=16)
     ap.add_argument("--rounds", type=int, default=3)
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
@@ -105,7 +107,9 @@ def main() -> int:
             var = ((xf - mu) ** 2).mean(-1, keepdim=True)
             ref = (xf - mu) / torch.sqrt(var + 1e-5) * sc_t.to(torch.float64) + sh_t.to(torch.float64)
 
-            res, err, declined = {}, {}, []
+            # Device time, not wall time: .33 is a shared pod and an untraced loop there reads host dispatch, not
+            # the program. Each arm is captured as `reps` calls in one trace and the replay is timed.
+            res, err, declined, traces = {}, {}, [], {}
             for nm, fn in arms.items():
                 o = fn()
                 if o is None:
@@ -114,17 +118,27 @@ def main() -> int:
                 got = ttnn.to_torch(o).to(torch.float64)
                 err[nm] = round(float((got - ref).pow(2).sum().sqrt() / ref.pow(2).sum().sqrt()), 6)
                 ttnn.deallocate(o)
+                ttnn.deallocate(fn())
                 ttnn.synchronize_device(dev)
-                legs = []
-                for rnd in range(2 * a.rounds):
+                tid = ttnn.begin_trace_capture(dev, cq_id=0)
+                keep = [fn() for _ in range(a.reps)]
+                ttnn.end_trace_capture(dev, tid, cq_id=0)
+                ttnn.synchronize_device(dev)
+                traces[nm] = (tid, keep)
+            for rnd in range(2 * a.rounds):
+                for nm in list(traces) if rnd % 2 == 0 else list(traces)[::-1]:
+                    tid, _ = traces[nm]
+                    ttnn.execute_trace(dev, tid, cq_id=0, blocking=False)
                     ttnn.synchronize_device(dev)
                     t0 = time.perf_counter()
-                    for _ in range(a.reps):
-                        r = fn()
-                        ttnn.deallocate(r)
+                    ttnn.execute_trace(dev, tid, cq_id=0, blocking=False)
                     ttnn.synchronize_device(dev)
-                    legs.append(1e3 * (time.perf_counter() - t0) / a.reps)
-                res[nm] = round(statistics.median(legs), 5)
+                    res.setdefault(nm, []).append(1e3 * (time.perf_counter() - t0) / a.reps)
+            for nm, (tid, keep) in traces.items():
+                ttnn.release_trace(dev, tid)
+                for t in keep:
+                    ttnn.deallocate(t)
+            res = {nm: round(statistics.median(v), 5) for nm, v in res.items()}
             row = dict(mt=mt, M=M, g=g, kc=(D // 32) // g, cores=mt * g, declined=declined, ms=res, rel_l2=err,
                        dram_roof_ms=round(4 * M * D * 2 / 435.2e9 * 1e3, 5), loadavg=round(os.getloadavg()[0], 2))
             out["rows"].append(row)
