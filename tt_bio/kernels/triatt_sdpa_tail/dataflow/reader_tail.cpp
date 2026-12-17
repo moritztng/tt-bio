@@ -28,6 +28,9 @@
 #ifndef ZT_VAR_BLK
 #define ZT_VAR_BLK 0
 #endif
+#ifndef KV_TRID
+#define KV_TRID 0
+#endif
 #ifndef READ_PACE
 #define READ_PACE 0
 #endif
@@ -297,16 +300,27 @@ void kernel_main() {
     auto send_zt = [&](uint32_t b0, uint32_t stage, uint32_t q_lo, uint32_t q_hi) {
         send_zt_len(b0, R, stage, q_lo, q_hi);
     };
-#if ZT_VAR_BLK
+#if ZT_VAR_BLK == 1
     uint32_t blk_b0 = local_batch_start;
     uint32_t blk_len = 0;
     bool need_flush_wait = false;
+#elif ZT_VAR_BLK == 2
+    const uint32_t per_row_n_v2 = q_cnt_n / R;
+    uint32_t cur_buf = 0;
+    uint32_t cur_b0 = local_batch_start;
+    uint32_t cur_len = 0;
+    bool has_prev = false;
+    uint32_t prev_buf = 0;
+    uint32_t prev_b0 = 0;
+    uint32_t prev_len = 0;
+    uint32_t prev_sent = 0;
+    bool need_flush_buf[2] = {false, false};
 #endif
 
     auto drain_zt_half = [&](uint32_t nb_out, uint32_t out_idx) {
         noc_semaphore_wait_min(zt_go_ptr, out_idx + 1);
 #if !(TAIL_ABL & 8)
-#if ZT_VAR_BLK
+#if ZT_VAR_BLK == 1
         if (need_flush_wait && q_cnt_n > 0) {
 #ifdef ARCH_BLACKHOLE
             noc_async_write_flushed_with_trid(TRID_ZOUT);
@@ -317,6 +331,18 @@ void kernel_main() {
         }
         const uint32_t r = blk_len;
         const uint32_t stage = t_base;
+#elif ZT_VAR_BLK == 2
+        if (cur_len == 0 && need_flush_buf[cur_buf] && q_cnt_n > 0) {
+#ifdef ARCH_BLACKHOLE
+            noc_async_write_flushed_with_trid(TRID_ZOUT);
+#else
+            noc_async_writes_flushed();
+#endif
+            need_flush_buf[0] = false;
+            need_flush_buf[1] = false;
+        }
+        const uint32_t r = cur_len;
+        const uint32_t stage = t_base + cur_buf * STAGE;
 #else
         const uint32_t r = out_idx & (R - 1);
         const uint32_t blk = out_idx / R;
@@ -340,19 +366,19 @@ void kernel_main() {
                     uint32_t* d0 = reinterpret_cast<uint32_t*>(d_addr);
                     uint32_t* d1 = reinterpret_cast<uint32_t*>(d_addr + SEG);
                     uint32_t a0 = s0[0], a1 = s0[1], a2 = s0[2], a3 = s0[3];
-                    d0[0] = a0; d0[1] = a1; d0[2] = a2; d0[3] = a3;
                     uint32_t a4 = s0[4], a5 = s0[5], a6 = s0[6], a7 = s0[7];
+                    d0[0] = a0; d0[1] = a1; d0[2] = a2; d0[3] = a3;
                     d0[4] = a4; d0[5] = a5; d0[6] = a6; d0[7] = a7;
                     uint32_t b0 = s1[0], b1 = s1[1], b2 = s1[2], b3 = s1[3];
-                    d1[0] = b0; d1[1] = b1; d1[2] = b2; d1[3] = b3;
                     uint32_t b4 = s1[4], b5 = s1[5], b6 = s1[6], b7 = s1[7];
+                    d1[0] = b0; d1[1] = b1; d1[2] = b2; d1[3] = b3;
                     d1[4] = b4; d1[5] = b5; d1[6] = b6; d1[7] = b7;
                 }
             }
         }
         asm volatile("" ::: "memory");
         *zt_done_ptr = out_idx + 1;
-#if ZT_VAR_BLK
+#if ZT_VAR_BLK == 1
         const uint32_t new_len = blk_len + 1;
         if ((((nb_out + 1) & (R - 1)) == 0) || (nb_out + 1 == local_batch_end)) {
             if (q_cnt_n > 0) {
@@ -363,6 +389,37 @@ void kernel_main() {
             blk_len = 0;
         } else {
             blk_len = new_len;
+        }
+#elif ZT_VAR_BLK == 2
+        const uint32_t new_len = cur_len + 1;
+        const bool close_blk = (((nb_out + 1) & (R - 1)) == 0) || (nb_out + 1 == local_batch_end);
+        if (close_blk) {
+            if (has_prev && prev_sent < q_cnt_n && q_cnt_n > 0) {
+                send_zt_len(prev_b0, prev_len, t_base + prev_buf * STAGE, q_base_n + prev_sent, q_base_n + q_cnt_n);
+                need_flush_buf[prev_buf] = true;
+            }
+            prev_buf = cur_buf;
+            prev_b0 = cur_b0;
+            prev_len = new_len;
+            prev_sent = 0;
+            has_prev = true;
+            cur_buf ^= 1;
+            cur_b0 = nb_out + 1;
+            cur_len = 0;
+        } else {
+            cur_len = new_len;
+            if (has_prev && prev_sent < q_cnt_n && q_cnt_n > 0) {
+                uint32_t end_q = prev_sent + per_row_n_v2;
+                if (end_q > q_cnt_n) {
+                    end_q = q_cnt_n;
+                }
+                send_zt_len(prev_b0, prev_len, t_base + prev_buf * STAGE, q_base_n + prev_sent, q_base_n + end_q);
+                prev_sent = end_q;
+                if (prev_sent >= q_cnt_n) {
+                    has_prev = false;
+                    need_flush_buf[prev_buf] = true;
+                }
+            }
         }
 #else
         if (blk > 0) {
@@ -454,8 +511,22 @@ void kernel_main() {
             noc_semaphore_wait(sender_semaphore_addr_ptr, 1);
             noc_semaphore_set(sender_semaphore_addr_ptr, 0);
             uint64_t k_unicast_data_addr = get_noc_addr(next_physical_x, next_physical_y, cb_k_start_address);
+#if KV_TRID && defined(ARCH_BLACKHOLE)
+            constexpr uint32_t TRID_KV = 1;
+            constexpr uint32_t k_total_bytes = k_chunk_tiles * k_tile_bytes;
+            for (uint32_t off = 0; off < k_total_bytes; off += NOC_MAX_BURST_SIZE) {
+                uint32_t chunk = k_total_bytes - off;
+                if (chunk > NOC_MAX_BURST_SIZE) {
+                    chunk = NOC_MAX_BURST_SIZE;
+                }
+                noc_async_write_one_packet_with_trid(cb_k_start_address + off, k_unicast_data_addr + off, chunk, TRID_KV);
+            }
+            noc_async_write_set_trid(0);
+            noc_async_write_flushed_with_trid(TRID_KV);
+#else
             noc_async_write(cb_k_start_address, k_unicast_data_addr, k_chunk_tiles * k_tile_bytes);
             noc_async_writes_flushed();
+#endif
             noc_semaphore_set_remote(valid_semaphore_addr, receiver_semaphore_noc_addr);
         }
 #endif
@@ -507,8 +578,22 @@ void kernel_main() {
             noc_semaphore_wait(sender_semaphore_addr_ptr, 1);
             noc_semaphore_set(sender_semaphore_addr_ptr, 0);
             uint64_t v_unicast_data_addr = get_noc_addr(next_physical_x, next_physical_y, cb_v_start_address);
+#if KV_TRID && defined(ARCH_BLACKHOLE)
+            constexpr uint32_t TRID_KV = 1;
+            constexpr uint32_t v_total_bytes = v_chunk_tiles * v_tile_bytes;
+            for (uint32_t off = 0; off < v_total_bytes; off += NOC_MAX_BURST_SIZE) {
+                uint32_t chunk = v_total_bytes - off;
+                if (chunk > NOC_MAX_BURST_SIZE) {
+                    chunk = NOC_MAX_BURST_SIZE;
+                }
+                noc_async_write_one_packet_with_trid(cb_v_start_address + off, v_unicast_data_addr + off, chunk, TRID_KV);
+            }
+            noc_async_write_set_trid(0);
+            noc_async_write_flushed_with_trid(TRID_KV);
+#else
             noc_async_write(cb_v_start_address, v_unicast_data_addr, v_chunk_tiles * v_tile_bytes);
             noc_async_writes_flushed();
+#endif
             noc_semaphore_set_remote(valid_semaphore_addr, receiver_semaphore_noc_addr);
         }
 #endif
@@ -528,13 +613,21 @@ void kernel_main() {
     }
     drain_zt_half(local_batch_end - 1, num_rows - 1);
 #if !(TAIL_ABL & 8)
-#if !ZT_VAR_BLK
+#if ZT_VAR_BLK == 2
+    if (has_prev && prev_sent < q_cnt_n && q_cnt_n > 0) {
+        send_zt_len(prev_b0, prev_len, t_base + prev_buf * STAGE, q_base_n + prev_sent, q_base_n + q_cnt_n);
+    }
+#elif !ZT_VAR_BLK
     send_zt(local_batch_end - R, t_base + (((num_rows - 1) / R) & 1) * STAGE, q_base_n, q_base_n + q_cnt_n);
 #endif
 #ifdef ARCH_BLACKHOLE
     noc_async_write_barrier_with_trid(TRID_ZOUT);
     noc_async_write_set_trid(0);
 #endif
+    noc_async_write_barrier();
+#endif
+#else
+#if KV_TRID && defined(ARCH_BLACKHOLE)
     noc_async_write_barrier();
 #endif
 #endif
