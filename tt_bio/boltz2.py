@@ -286,13 +286,27 @@ WH_LEVERS_FAST = LEVERS_FAST | {"triatt_ln", "apb_ln", "dit_cond_jit", "trimul_s
 # [-0.0143, +0.0077], CA-lDDT +0.0004 [-0.0002, +0.0011], TM -0.0017 [-0.0065, +0.0015], pLDDT -0.0006 [-0.0018, +0.0007],
 # ipTM -0.0005 [-0.0429, +0.0373] (every 95 % CI covers 0), same-seed top pose median 1.011 A against 1.639 A seed floor,
 # docking 24/44 both arms, l512 CA-lDDT 0.781 vs A/A 0.757, 20/20 cross-chip CIF SHA-256 match (chips 20-21 vs 5,7).
+# msa_slice (slice the MSA tensor to its live rows before the MSA blocks, drop msa_mask): fires only on a
+# shallow alignment padded up to a bucket (n_msa <= 8 or a multiple of 32, below the padded depth), so a deep-MSA
+# fold is untouched and a single-sequence fold skips 32x of PairWeightedAveraging and the MSA transition. It also
+# moves OuterProductMean onto the fused opm_small kernel, which needs depth <= OPM_SMALL_DEPTH_MAX, so the coords
+# digest changes even though both paths divide by n_msa and the padded rows are masked to zero in project_ab: the
+# arithmetic is the same, the kernel and the accumulation order are not. 44-fold normal grade on 11 complexes x 4
+# seeds refolded single-sequence (Galaxy .33 chips 27, 1, 30, out/grade3, 2026-12-17), PASS: DockQ -0.0063
+# [-0.0202, +0.0027], CA-lDDT -0.0008 [-0.0020, +0.0004], TM -0.0082 [-0.0190, +0.0003], pLDDT -0.0006
+# [-0.0021, +0.0008], ipTM -0.0042 [-0.0253, +0.0173] (every 95 % CI covers 0), same-seed top pose median 0.928 A
+# against an 11.911 A A/A seed floor (an empty-MSA fold is that loosely determined), docking 16/44 -> 14/44 with
+# -0.070 of the DockQ move on 9W3L alone, 0 non-finite, 2400 served latches, 20/20 cross-chip CIF SHA-256 match
+# (chips 1 vs 30), all 8 smoke sizes 256-1024 finite. B=8 cfcb_512 ABBA on Galaxy .33 chip 26 at AICLK median
+# 1250-1268 MHz: -0.0406 s/fold paired median (4.0336 -> 3.9865, 5 of 6 pairs negative; bzg-kl-tail, 2026-12-17).
 BH_LEVERS_NORMAL = LEVERS_NORMAL | {"triatt_tail", "adaln_mod", "transition_ws", "ws_resid", "atom_l1", "dit_qkvf",
                                    "dit_qkvf_h4", "trimul_t2", "trimul_t2_psig", "trimul_sig6", "atom_kvw",
                                    "trimul_x8", "pair_x8t", "triatt_k1", "triatt_ln", "trimul_t1", "trimul_t1_psig",
                                    "ws_l1dest", "ws_psilu", "ws_lut2", "dit_shoist", "adaln_at", "triatt_tail_t_pipe",
                                    "triatt_ln_b8", "triatt_ln_b8g", "transition_b8", "triatt_sdpa_tail", "dit_gres",
                                    "dit_gres_n3", "dit_qbox", "dit_shard", "dit_fc123g", "atom_mod", "dit_tl1",
-                                   "dit_cond_l1", "dit_act_l1", "pair_ln", "pair_ln_hm", "apb_qkvf_bf16", "ie_dev"}
+                                   "dit_cond_l1", "dit_act_l1", "pair_ln", "pair_ln_hm", "apb_qkvf_bf16", "ie_dev",
+                                   "msa_slice"}
 # atom_l1 + dit_chunk + dit_fc123g + dit_hifi2 + dit_mask8 + dit_shard + small_mm (f_h2 stack, with _dit_fc123g_kb
 # L1-budget K-block sizing so 5-sample BH diffusion fits at bw=2 <= 900 KB): clean p150a 512 x 1 fast, 4 in-process
 # pairs at AICLK 1350 MHz, -0.716 s (-6.9%) median (bh_p150a_ab/f_h2, spd-m-boltz2-7, 2026-12-09). 43/44-fold fast
