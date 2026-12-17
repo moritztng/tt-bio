@@ -16,8 +16,8 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT))
-sys.path.insert(0, str(ROOT / "scripts" / "gpu_vs_tt"))
+for p in (ROOT, ROOT / "perf", ROOT / "scripts" / "gpu_vs_tt"):
+    sys.path.insert(0, str(p))
 
 import torch
 import ttnn
