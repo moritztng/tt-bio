@@ -1,0 +1,7 @@
+[cold] wall 8.039 fold 8.035 cpu 6.691 aiclk 1331 plddt 0.858843 ['ecb3642331b093cc']
+[plain0] wall 5.892 fold 5.892 cpu 5.219 aiclk 1325 plddt 0.858843 ['ecb3642331b093cc']
+[phases0] wall 7.016 fold 7.016 cpu 3.807 aiclk 1337 plddt 0.858843 ['ecb3642331b093cc']
+[phases1] wall 7.105 fold 7.105 cpu 3.894 aiclk 1325 plddt 0.858843 ['ecb3642331b093cc']
+[count] wall 7.009 fold 7.009 cpu 3.785 aiclk 1325 plddt 0.858843 ['ecb3642331b093cc']
+[plain_after] wall 5.685 fold 5.685 cpu 5.127 aiclk 1300 plddt 0.858843 ['ecb3642331b093cc']
+DONE /home/ttuser/.coworker/wt/bzx-recensus/perf/bzx_recensus/out/notrace_normal.json

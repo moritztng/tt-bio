@@ -1,0 +1,26 @@
+2026-12-17T11:07:17Z chain start pid 2544432 main 314e0ad7d
+2026-12-17T11:07:17Z start timed_normal: /home/ttuser/.coworker/scripts/benchlock.sh bzx-recensus -- /home/ttuser/tt-bio-dev/env/bin/python perf/of3_4xpd/xmodel_ab.py --model boltz2 --tree /home/ttuser/.coworker/wt/bzx-recensus --size 512 --repeat 4 --label normal --out /home/ttuser/.coworker/wt/bzx-recensus/perf/bzx_recensus/out/timed_normal.json
+2026-12-17T11:49:55Z chain killed (card 2 lease gone), relaunch on card 0
+2026-12-17T11:49:55Z chain start pid 2968715 main 6c1e5eeff
+2026-12-17T11:49:55Z start timed_normal: /home/ttuser/.coworker/scripts/benchlock.sh bzx-recensus -- /home/ttuser/tt-bio-dev/env/bin/python perf/of3_4xpd/xmodel_ab.py --model boltz2 --tree /home/ttuser/.coworker/wt/bzx-recensus --size 512 --repeat 4 --label normal --out /home/ttuser/.coworker/wt/bzx-recensus/perf/bzx_recensus/out/timed_normal.json
+2026-12-17T13:53:23Z chain killed (card 0 lease now flx3-perf-motorbike-tput), relaunch on card 2
+2026-12-17T13:53:23Z chain start pid 151932 main 0e3d6f954
+2026-12-17T13:53:23Z start timed_normal: /home/ttuser/.coworker/scripts/benchlock.sh bzx-recensus -- /home/ttuser/tt-bio-dev/env/bin/python perf/of3_4xpd/xmodel_ab.py --model boltz2 --tree /home/ttuser/.coworker/wt/bzx-recensus --size 512 --repeat 4 --label normal --out /home/ttuser/.coworker/wt/bzx-recensus/perf/bzx_recensus/out/timed_normal.json
+2026-12-17T13:54:44Z relaunch: whole chain under one benchlock hold
+2026-12-17T13:54:44Z chain waiting for benchlock (try 1)
+2026-12-17T14:55:36Z chain start pid 787681 main dcb85a026
+2026-12-17T14:55:36Z start timed_normal: /home/ttuser/tt-bio-dev/env/bin/python perf/of3_4xpd/xmodel_ab.py --model boltz2 --tree /home/ttuser/.coworker/wt/bzx-recensus --size 512 --repeat 4 --label normal --out /home/ttuser/.coworker/wt/bzx-recensus/perf/bzx_recensus/out/timed_normal.json
+2026-12-17T14:56:29Z end timed_normal rc=0
+2026-12-17T14:56:29Z start timed_fast: /home/ttuser/tt-bio-dev/env/bin/python perf/of3_4xpd/xmodel_ab.py --model boltz2 --tree /home/ttuser/.coworker/wt/bzx-recensus --size 512 --repeat 4 --label fast --fast --out /home/ttuser/.coworker/wt/bzx-recensus/perf/bzx_recensus/out/timed_fast.json
+2026-12-17T14:57:09Z end timed_fast rc=0
+2026-12-17T14:57:09Z start census_normal: /home/ttuser/tt-bio-dev/env/bin/python perf/bzx_recensus/census.py --reps 2 --phase-reps 2 --out /home/ttuser/.coworker/wt/bzx-recensus/perf/bzx_recensus/out/census_normal.json
+2026-12-17T14:57:58Z end census_normal rc=0
+2026-12-17T14:57:58Z start census_fast: /home/ttuser/tt-bio-dev/env/bin/python perf/bzx_recensus/census.py --fast --reps 2 --phase-reps 2 --out /home/ttuser/.coworker/wt/bzx-recensus/perf/bzx_recensus/out/census_fast.json
+2026-12-17T14:59:03Z end census_fast rc=0
+2026-12-17T14:59:03Z start notrace_normal: /home/ttuser/tt-bio-dev/env/bin/python perf/bzx_recensus/census.py --no-trace --reps 1 --phase-reps 2 --out /home/ttuser/.coworker/wt/bzx-recensus/perf/bzx_recensus/out/notrace_normal.json
+2026-12-17T14:59:51Z end notrace_normal rc=0
+2026-12-17T14:59:51Z start abl_rec0: /home/ttuser/tt-bio-dev/env/bin/python perf/of3_4xpd/xmodel_ab.py --model boltz2 --tree /home/ttuser/.coworker/wt/bzx-recensus --size 512 --repeat 3 --recycles 0 --label rec0 --out /home/ttuser/.coworker/wt/bzx-recensus/perf/bzx_recensus/out/abl_rec0.json
+2026-12-17T15:00:15Z end abl_rec0 rc=0
+2026-12-17T15:00:15Z start abl_steps100: /home/ttuser/tt-bio-dev/env/bin/python perf/of3_4xpd/xmodel_ab.py --model boltz2 --tree /home/ttuser/.coworker/wt/bzx-recensus --size 512 --repeat 3 --steps 100 --label steps100 --out /home/ttuser/.coworker/wt/bzx-recensus/perf/bzx_recensus/out/abl_steps100.json
+2026-12-17T15:00:42Z end abl_steps100 rc=0
+2026-12-17T15:00:42Z chain done

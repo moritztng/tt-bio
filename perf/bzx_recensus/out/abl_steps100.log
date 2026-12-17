@@ -1,0 +1,12 @@
+2026-12-17 15:00:15.787 | DEBUG    | ttnn:<module>:77 - Initial ttnn.CONFIG:
+Config{cache_path=/home/ttuser/.cache/ttnn,model_cache_path=/home/ttuser/.cache/ttnn/models,tmp_dir=/tmp/ttnn,enable_model_cache=false,enable_fast_runtime_mode=true,throw_exception_on_fallback=false,enable_logging=false,enable_graph_report=false,enable_detailed_buffer_report=false,enable_detailed_tensor_report=false,enable_comparison_mode=false,comparison_mode_should_raise_exception=false,comparison_mode_pcc=0.9999,root_report_path=generated/ttnn/reports,report_name=std::nullopt,std::nullopt}
+[steps100] cold 6.533s plddt=0.878392 cif=['c68de71b83415109']
+[steps100] warm 0 4.234s plddt=0.878392 cif=['c68de71b83415109']
+[steps100] warm 1 4.219s plddt=0.878392 cif=['c68de71b83415109']
+[steps100] warm 2 4.195s plddt=0.878392 cif=['c68de71b83415109']
+[steps100] median 4.219s spread 0.039s aiclk median 1318 min 1193 MHz
+[steps100] reach {'adaln_calls': 0, 'adaln_with_s_terms': 0, 'adaln_s_terms_calls': 0}
+[steps100] latches {'dit_shard': {'served': 288, 'refused': 0, 'blocked': 0, 'declined': 0, 'why': []}, 'dit_fc123g': {'served': 288, 'refused': 0, 'blocked': 0, 'declined': 0, 'why': []}}
+[steps100] FP32_SOFTMAX_STATS {'calls': 0, 'blocked': 0, 'blocks': 0, 'fused': 0, 'unfused': 0, 'l1': 0, 'l1_blocks': 0, 'l1_refused': 0, 'l1_cores': 0, 'l1_free_retired': 0, 'l1_free_walked': 0, 'l1_padded_diverged': 0, 'dram_narrowed': 0}
+[steps100] TRIMUL_ROUTES {'t1|defer': 2240} {'GIN_MOVE_STATS': [0, 0], 'RES_STATS': [0, 0], 'T1_STATS': [2240, 0], 'T2_STATS': [2240, 0], 'T2CM_STATS': [0, 0], 'MASK_STATS': [2112]} BMM_RES served/declined [2240, 2240]
+wrote /home/ttuser/.coworker/wt/bzx-recensus/perf/bzx_recensus/out/abl_steps100.json

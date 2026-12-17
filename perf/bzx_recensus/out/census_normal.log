@@ -1,0 +1,8 @@
+[cold] wall 7.797 fold 7.794 cpu 4.193 aiclk 1325 plddt 0.858843 ['ecb3642331b093cc']
+[plain0] wall 5.425 fold 5.424 cpu 2.632 aiclk 1306 plddt 0.858843 ['ecb3642331b093cc']
+[plain1] wall 5.436 fold 5.435 cpu 2.627 aiclk 1312 plddt 0.858843 ['ecb3642331b093cc']
+[phases0] wall 5.686 fold 5.686 cpu 1.016 aiclk 1318 plddt 0.858843 ['ecb3642331b093cc']
+[phases1] wall 5.712 fold 5.712 cpu 1.046 aiclk 1318 plddt 0.858843 ['ecb3642331b093cc']
+[count] wall 5.705 fold 5.705 cpu 1.052 aiclk 1325 plddt 0.858843 ['ecb3642331b093cc']
+[plain_after] wall 5.425 fold 5.425 cpu 2.631 aiclk 1306 plddt 0.858843 ['ecb3642331b093cc']
+DONE /home/ttuser/.coworker/wt/bzx-recensus/perf/bzx_recensus/out/census_normal.json
