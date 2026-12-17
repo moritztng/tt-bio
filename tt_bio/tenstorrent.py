@@ -1078,9 +1078,10 @@ _FAST_MODE = False
 #                   product on the packer's SFPU, p and g never rounded to bf16. Unmasked calls at RFD4's c_z 384 key
 #                   (state/rfd4/bets/t1c.md)
 #   trimul_t1_fgmask a masked call keeps trimul_t1_fgate where the module's owner says its masks are 0/1 (`mask01`,
-#                   RFD4): compute runs unmasked and T1's gathers zero `a` where the mask does. A padded call then
-#                   computes what the unpadded one does, so a padded design's digest moves to that recipe. RFD4's
-#                   Wormhole normal set (rfd4.trunk.WH_NORMAL_LEVERS).
+#                   RFD4 / Boltz-2): compute runs unmasked and T1's gathers zero `a` where the mask does. A padded call
+#                   then computes what the unpadded one does, so a padded design's digest moves to that recipe.
+#   trimul_t1_lut2z Blackhole-only T1 zero-leakage LUT2 sigmoid (s=0.60, exact zero for |x| >= 5.0) paired with fused
+#                   DST gate (trimul_t1_fgate), dual-cmd-buf non-posted TRID=1 write gather, and IL=16 on 12x9.
 #   trimul_tail_hifi2 the trimul tail's p GEMM at HiFi2; its LayerNorm and epilogue multiplies keep the trunk's
 #                   fidelity, so the one bit dropped is layer_norm(x)'s last, in srcB (Wp, bf16, sits in srcA)
 #   pair_block_hifi2 pair_block's two matmuls at HiFi2 instead of the trunk's fidelity. The bfp8 weights sit in srcA and
@@ -1134,7 +1135,7 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
           "trimul_t2w", "narrow_bw16", "ws_l1dest", "opm_jd", "trimul_gin_hifi2", "trimul_gin_b8",
           "ef2_bit_draw", "ef2_pair_init", "ef2_lm_combine", "ef2_relpos_lookup",
           "ef2_atom_ffn_split", "dit_hifi2", "dit_qsplit", "dit_qbox", "dit_mask_bf16", "dit_mask_chain", "dit_mask_mcast", "dit_kv_res", "dit_mask_dest", "dit_adaln_m5", "trimul_t1b8", "trimul_t1_c256", "trimul_t1_c384", "trimul_t1_c320", "trimul_t1_c448", "trimul_t1_c512",
-          "dit_shoist", "triatt_ln", "apb_ln", "ws_lofi", "ws_lut2", "ws_chain", "ws_resid2", "ws_hsplit", "dit_kc", "dit_mask16", "trimul_sig6", "trimul_sig_lut2", "trimul_gin_fuse",
+          "dit_shoist", "triatt_ln", "apb_ln", "ws_lofi", "ws_lut2", "ws_chain", "ws_resid2", "ws_hsplit", "dit_kc", "dit_mask16", "trimul_sig6", "trimul_sig_lut2", "trimul_t1_lut2z", "trimul_gin_fuse",
           "dit_cond_jit", "relp_gather", "apb_cat", "dit_qkvf", "trimul_bres", "atomp_dev", "ie_dev", "lm_qk_chain",
           "lm_gate_ng", "lm_sdpa_stock", "lm_ln_stock", "lm_k64", "lm_linear", "triatt_hifi2", "dit_cond_jcat", "triatt_lofi", "triatt_k1", "ef2_atom_rope", "trunk_hifi2", "dit_sigf32",
           "triatt_ln_b8", "triatt_ln_b8g", "trimul_t1w8", "atom_l1", "trimul_gin_w8", "dit_l1", "opm_b8cfg", "trimul_bres_bh", "ws_psilu",
@@ -1174,7 +1175,7 @@ UNGRADED_LEVERS = frozenset({"atom_mod", "triatt_tail_pg", "trimul_t1b8_near", "
                              "ef2_bit_draw", "ef2_pair_init", "ef2_lm_combine",
                              "ef2_relpos_lookup", "ef2_atom_ffn_split", "dit_hifi2", "dit_qsplit", "dit_qbox", "dit_mask_bf16", "dit_mask_chain", "dit_mask_mcast", "dit_mask_dest", "dit_adaln_m5",
                              "trimul_t1b8", "trimul_t1_c256", "trimul_t1_c384", "trimul_t1_c320", "trimul_t1_c448", "trimul_t1_c512",
-                             "dit_shoist", "triatt_ln", "apb_ln", "ws_lofi", "ws_lut2", "ws_chain", "ws_resid2", "ws_hsplit", "dit_kc", "dit_mask16", "trimul_sig6", "trimul_sig_lut2", "trimul_gin_fuse",
+                             "dit_shoist", "triatt_ln", "apb_ln", "ws_lofi", "ws_lut2", "ws_chain", "ws_resid2", "ws_hsplit", "dit_kc", "dit_mask16", "trimul_sig6", "trimul_sig_lut2", "trimul_t1_lut2z", "trimul_gin_fuse",
                              "dit_cond_jit", "relp_gather", "apb_cat", "dit_qkvf", "triatt_hifi2", "dit_cond_jcat",
                              "triatt_lofi", "triatt_k1", "ef2_atom_rope", "trunk_hifi2", "dit_sigf32", "triatt_ln_b8",
                              "triatt_ln_b8g", "trimul_t1w8", "trimul_gin_w8", "opm_b8cfg", "trimul_bres_bh", "ws_psilu",
@@ -17270,6 +17271,7 @@ class PairformerLayer(Module):
         s_fp32_residual: bool = False,
         z_fp32_residual: bool = False,
         s_fp32: bool = False,
+        mask01: bool = False,
     ):
         super().__init__(state_dict, compute_kernel_config)
         self.transform_s = transform_s
@@ -17320,6 +17322,8 @@ class PairformerLayer(Module):
         self.triangle_multiplication_end = TriangleMultiplication(
             True, self.scope("tri_mul_in"), compute_kernel_config, gated_move=gated_move
         )
+        if mask01:
+            self.triangle_multiplication_start.mask01 = self.triangle_multiplication_end.mask01 = True
         # A block without triangle attention is a PairMixer block (Mol-1's first 8 trunk blocks):
         # the rest of the Pairformer block, same weights and same order, minus both tri-att ops.
         self.triangle_attention_start = self.triangle_attention_end = None
@@ -17572,6 +17576,7 @@ class Pairformer(Module):
         s_fp32_residual: bool = False,
         z_fp32_residual: bool = False,
         s_fp32: bool = False,
+        mask01: bool = False,
     ):
         super().__init__(state_dict, compute_kernel_config)
         # One head count for the stack, or one per block where widths differ (0 = no triangle
@@ -17606,6 +17611,7 @@ class Pairformer(Module):
                 s_fp32_residual=s_fp32_residual,
                 z_fp32_residual=z_fp32_residual,
                 s_fp32=s_fp32,
+                mask01=mask01,
             )
             for i in range(n_blocks)
         ]
@@ -20522,6 +20528,7 @@ class MSALayer(Module):
         tri_att_n_heads: int,
         state_dict: Weights,
         compute_kernel_config: ttnn.DeviceComputeKernelConfig,
+        mask01: bool = False,
     ):
         super().__init__(state_dict, compute_kernel_config)
         self.msa_transition = Transition(
@@ -20545,6 +20552,7 @@ class MSALayer(Module):
             False,
             self.scope("pairformer_layer"),
             compute_kernel_config,
+            mask01=mask01,
         )
 
     def __call__(
@@ -20631,6 +20639,7 @@ class MSA(Module):
         tri_att_n_heads: int,
         state_dict: Weights,
         compute_kernel_config: ttnn.DeviceComputeKernelConfig,
+        mask01: bool = False,
     ):
         super().__init__(state_dict, compute_kernel_config)
         self.s_weight = self.torch_to_tt("s_proj.weight")
@@ -20660,6 +20669,7 @@ class MSA(Module):
                 tri_att_n_heads,
                 self.scope(f"layers.{i}"),
                 compute_kernel_config,
+                mask01=mask01,
             )
             for i in range(n_blocks)
         ]
@@ -21158,6 +21168,7 @@ class PairformerModule(TorchWrapper):
         transform_s: bool,
         affinity: bool = False,
         tri_att_sdpa_hifi: bool = False,
+        mask01: bool = False,
     ):
         super().__init__()
         self.n_blocks = n_blocks
@@ -21168,6 +21179,7 @@ class PairformerModule(TorchWrapper):
         self.transform_s = transform_s
         self.affinity = affinity
         self.tri_att_sdpa_hifi = tri_att_sdpa_hifi
+        self.mask01 = mask01
 
     def _create_module(self, weights: WeightScope):
         return Pairformer(
@@ -21181,6 +21193,7 @@ class PairformerModule(TorchWrapper):
             self.compute_kernel_config,
             affinity=self.affinity,
             tri_att_sdpa_hifi=self.tri_att_sdpa_hifi,
+            mask01=self.mask01,
         )
 
     def forward(
@@ -21996,6 +22009,7 @@ class MSAModule(TorchWrapper):
         avg_n_heads: int,
         tri_att_head_dim: int,
         tri_att_n_heads: int,
+        mask01: bool = False,
     ):
         super().__init__()
         self.n_blocks = n_blocks
@@ -22003,6 +22017,7 @@ class MSAModule(TorchWrapper):
         self.avg_n_heads = avg_n_heads
         self.tri_att_head_dim = tri_att_head_dim
         self.tri_att_n_heads = tri_att_n_heads
+        self.mask01 = mask01
 
     def _create_module(self, weights: WeightScope):
         return MSA(
@@ -22013,6 +22028,7 @@ class MSAModule(TorchWrapper):
             self.tri_att_n_heads,
             weights,
             self.compute_kernel_config,
+            mask01=self.mask01,
         )
 
     def forward(

@@ -315,134 +315,6 @@ ALWI void layer_norm_batch_4(uint32_t b0) {
     }
     cb_pop_front(cb_xc, MK);
 }
-#ifdef T1_LN_FAST
-// Faster 4-row-tile batch layer norm:
-// 1. mean via matmul_tiles against full 1/K scaler tile -> replicated in all 32 cols (eliminates col-bcast on sub).
-// 2. sum_k xc^2 accumulated in-DST -> 4 tiles instead of 16 in cb_tmp.
-// 3. var via matmul_tiles against full 1/K scaler tile -> replicated in all 32 cols (eliminates col-bcast on mul).
-// 4. (xc * rstd) * gamma + beta fused in-DST via binary_dest_reuse_tiles against row-replicated gamma/beta
-//    (eliminates 32 fp32 L1 tile round-trips through cb_tmp and cb_xc).
-static inline void layer_norm_batch_4_fast(uint32_t b0) {
-    constexpr uint32_t Mb = 4;
-    constexpr uint32_t MK = Mb * Kt;
-    if constexpr (ABL & 1) {
-        cb_wait_front(cb_x, MK);
-        cb_pop_front(cb_x, MK);
-        return;
-    }
-
-    // Phase 1: mean[mi] = sum_k x[mi, k] @ (1/K) (replicated across all 32 cols).
-    // 1/128 = 2^-7 is exact in LoFi srcA (5-bit mantissa) and srcB keeps all 7 bf16 mantissa bits.
-    cb_wait_front(cb_x, MK);
-    reconfig_data_format(cb_scaler, cb_x);
-    pack_reconfig_data_format(cb_mean);
-    cb_reserve_back(cb_mean, Mb);
-    tile_regs_acquire();
-    UNPACK((llk_unpack_AB_matmul_init(cb_x, cb_scaler, 0)));
-    MATH((llk_math_matmul_init<MathFidelity::LoFi, MM_THROTTLE>(cb_x, cb_scaler, 0)));
-    for (uint32_t j = 0; j < Mb; ++j)
-        for (uint32_t i = 0; i < Kt; ++i) {
-            UNPACK((llk_unpack_AB_matmul(cb_x, cb_scaler, j * Kt + i, 0)));
-            MATH((llk_math_matmul<MathFidelity::LoFi, MM_THROTTLE>(j)));
-        }
-    tile_regs_commit();
-    tile_regs_wait();
-    for (uint32_t j = 0; j < Mb; ++j) pack_tile(j, cb_mean);
-    tile_regs_release();
-    cb_push_back(cb_mean, Mb);
-
-    // Phase 2: xc = x - mean (non-broadcast, full-tile).
-    cb_wait_front(cb_mean, Mb);
-    reconfig_data_format(cb_x, cb_mean);
-    pack_reconfig_data_format(cb_xc);
-    sub_tiles_init(cb_x, cb_mean);
-    cb_reserve_back(cb_xc, MK);
-    for (uint32_t mi = 0; mi < Mb; ++mi) {
-        for (uint32_t i0 = 0; i0 < Kt; i0 += 4) {
-            const uint32_t n = Kt - i0 < 4 ? Kt - i0 : 4;
-            tile_regs_acquire();
-            for (uint32_t j = 0; j < n; ++j) sub_tiles(cb_x, cb_mean, mi * Kt + i0 + j, mi, j);
-            tile_regs_commit();
-            tile_regs_wait();
-            for (uint32_t j = 0; j < n; ++j) pack_tile(j, cb_xc);
-            tile_regs_release();
-        }
-    }
-    cb_push_back(cb_xc, MK);
-    cb_pop_front(cb_x, MK);
-    cb_pop_front(cb_mean, Mb);
-
-    // Phase 3: tmp[mi] = sum_k xc[mi, k]^2 accumulated in-DST (4 tiles instead of 16), then var = tmp @ (1/K) + eps -> rstd.
-    cb_wait_front(cb_xc, MK);
-    reconfig_data_format(cb_xc, cb_xc);
-    pack_reconfig_data_format(cb_tmp);
-    mul_tiles_init(cb_xc, cb_xc);
-    ln_prologue::mul_math_init<BroadcastType::NONE, LN_QFID>(cb_xc, cb_xc);
-    cb_reserve_back(cb_tmp, Mb);
-    tile_regs_acquire();
-    for (uint32_t mi = 0; mi < Mb; ++mi)
-        for (uint32_t k = 0; k < Kt; ++k)
-            ln_prologue::mul<BroadcastType::NONE, LN_QFID>(cb_xc, cb_xc, mi * Kt + k, mi * Kt + k, mi);
-    tile_regs_commit();
-    tile_regs_wait();
-    for (uint32_t mi = 0; mi < Mb; ++mi) pack_tile(mi, cb_tmp);
-    tile_regs_release();
-    cb_push_back(cb_tmp, Mb);
-
-    // Fuse var = tmp @ (1/K), + eps, and rsqrt(var + eps) into ONE DST acquire (eliminates cb_var round-trip!).
-    cb_wait_front(cb_tmp, Mb);
-    reconfig_data_format(cb_scaler, cb_tmp);
-    pack_reconfig_data_format(cb_rstd);
-    cb_reserve_back(cb_rstd, Mb);
-    tile_regs_acquire();
-    UNPACK((llk_unpack_AB_matmul_init(cb_tmp, cb_scaler, 0)));
-    MATH((llk_math_matmul_init<MathFidelity::HiFi2, MM_THROTTLE>(cb_tmp, cb_scaler, 0)));
-    for (uint32_t j = 0; j < Mb; ++j) {
-        UNPACK((llk_unpack_AB_matmul(cb_tmp, cb_scaler, j, 0)));
-        MATH((llk_math_matmul<MathFidelity::HiFi2, MM_THROTTLE>(j)));
-    }
-    reconfig_data_format(cb_eps, cb_eps);
-    binary_dest_reuse_tiles_init<EltwiseBinaryType::ELWADD, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_eps);
-    for (uint32_t j = 0; j < Mb; ++j)
-        binary_dest_reuse_tiles<EltwiseBinaryType::ELWADD, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_eps, 0, j);
-    rsqrt_tile_init();
-    for (uint32_t j = 0; j < Mb; ++j) rsqrt_tile(j);
-    tile_regs_commit();
-    tile_regs_wait();
-    for (uint32_t j = 0; j < Mb; ++j) pack_tile(j, cb_rstd);
-    tile_regs_release();
-    cb_push_back(cb_rstd, Mb);
-    cb_pop_front(cb_tmp, Mb);
-    cb_wait_front(cb_rstd, Mb);
-
-    // Phase 4: xn_cb = (xc * rstd) * gamma + beta fused in-DST (zero intermediate L1 round-trips).
-    pack_reconfig_data_format(xn_cb);
-    for (uint32_t mi = 0; mi < Mb; ++mi) {
-        for (uint32_t i0 = 0; i0 < Kt; i0 += 4) {
-            const uint32_t n = Kt - i0 < 4 ? Kt - i0 : 4;
-            tile_regs_acquire();
-            reconfig_data_format(cb_xc, cb_rstd);
-            mul_tiles_init(cb_xc, cb_rstd);
-            for (uint32_t j = 0; j < n; ++j) mul_tiles(cb_xc, cb_rstd, mi * Kt + i0 + j, mi, j);
-            reconfig_data_format_srcb(cb_gamma);
-            binary_dest_reuse_tiles_init<EltwiseBinaryType::ELWMUL, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_gamma);
-            for (uint32_t j = 0; j < n; ++j)
-                binary_dest_reuse_tiles<EltwiseBinaryType::ELWMUL, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(
-                    cb_gamma, i0 + j, j);
-            binary_dest_reuse_tiles_init<EltwiseBinaryType::ELWADD, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_beta);
-            for (uint32_t j = 0; j < n; ++j)
-                binary_dest_reuse_tiles<EltwiseBinaryType::ELWADD, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(
-                    cb_beta, i0 + j, j);
-            tile_regs_commit();
-            tile_regs_wait();
-            for (uint32_t j = 0; j < n; ++j) pack_tile<true>(j, xn_cb, (i0 + j) * IL + b0 + mi);
-            tile_regs_release();
-        }
-    }
-    cb_pop_front(cb_xc, MK);
-    cb_pop_front(cb_rstd, Mb);
-}
-#endif
 #endif
 
 void kernel_main() {
@@ -464,11 +336,7 @@ void kernel_main() {
         if constexpr (!T1PRE) {
             cb_reserve_back(xn_cb, IL * Kt);
 #ifdef T1_LN_BATCH
-#ifdef T1_LN_FAST
-            for (uint32_t b0 = 0; b0 < IL; b0 += 4) layer_norm_batch_4_fast(b0);
-#else
             for (uint32_t b0 = 0; b0 < IL; b0 += 4) layer_norm_batch_4(b0);
-#endif
 #else
             for (uint32_t il = 0; il < IL; ++il) layer_norm_row(il);
 #endif
@@ -521,9 +389,6 @@ void kernel_main() {
                 const uint32_t blk = qi >> 2;
                 const uint32_t rem = qi & 3u;
                 return (rem < 2 ? 0 : QN / 2) + blk * 2 + (rem & 1u);
-            } else if constexpr (QORD == 3 && QN % 2 == 0) {
-                // Even qi -> b (reader), odd qi -> a (writer): splits b DRAM writes (NOC 0) from g_out DRAM writes (NOC 1).
-                return (qi >> 1) + (1u - (qi & 1u)) * (QN / 2);
             } else if constexpr (QORD == 4 && QN % 4 == 0) {
                 // Alternating pairs, b first: (b0, b1, a0, a1, b2, b3, a2, a3) so the final tiles are fast L1 `a` writes.
                 const uint32_t blk = qi >> 2;
@@ -557,9 +422,6 @@ void kernel_main() {
                 PACK(TT_SETC16(DEST_TARGET_REG_CFG_MATH_Offset_ADDR32, ckernel::packer::get_packer_dest_offset()));
                 if constexpr (!(ABL & 512)) {
                     if constexpr (SIGPOLY == 4) {
-                        if (qi == 0 && il0 == 0) gate_lut2z_init_pack();
-                        gate_lut2z_tiles_pack_nostall<2, 2>(0);
-                    } else if constexpr (SIGPOLY == 5) {
                         if (qi == 0 && il0 == 0) gate_lut2z60_init_pack();
                         gate_lut2z_tiles_pack_nostall<2, 2>(0);
                     } else {

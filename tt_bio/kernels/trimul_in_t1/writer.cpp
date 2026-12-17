@@ -88,8 +88,6 @@ void kernel_main() {
             const uint32_t blk = qi >> 2;
             const uint32_t rem = qi & 3u;
             return (rem < 2 ? 0 : QN / 2) + blk * 2 + (rem & 1u);
-        } else if constexpr (QORD == 3 && QN % 2 == 0) {
-            return (qi >> 1) + (1u - (qi & 1u)) * (QN / 2);
         } else if constexpr (QORD == 4 && QN % 4 == 0) {
             const uint32_t blk = qi >> 2;
             const uint32_t rem = qi & 3u;
@@ -107,12 +105,7 @@ void kernel_main() {
     constexpr uint32_t TB = t1_gather::TB;
     constexpr bool WR_GM = T1GMASK && !(T1SPLIT && QORD == 1);
     t1_gather::Gather<NB, IL, ABL, T1B8, WR_GM> gather;
-#if defined(T1_DIRECT_L1_A) && T1SPLIT && defined(T1_Q_ORDER) && T1_Q_ORDER == 3
-    // Odd qi all route to `a` (L1 direct), so writer never uses c_24 staging.
-    gather.init(stage_cb, tt::CBIndex::c_26, true);
-#else
     gather.init(stage_cb, tt::CBIndex::c_26);
-#endif
     [[maybe_unused]] uint32_t last_mk_page = ~0u;
 
     for (uint32_t ui = 0; ui < nunits; ++ui) {
@@ -131,7 +124,6 @@ void kernel_main() {
             }
         }
 #endif
-#ifndef T1_G_READER
         if constexpr (NG) {
             // trimul_tail.t1_g_page: row tile (b, xt*32 + il, yt), channel tile n.
             uint32_t page = ((b * S + xt * 32 + h * IL) * St + yt) * NTGT + N0;
@@ -145,7 +137,6 @@ void kernel_main() {
                 cb_pop_front(go_cb, NG);
             }
         }
-#endif
 #if T1GMASK
 #if !(T1SPLIT && defined(T1_Q_ORDER) && T1_Q_ORDER == 1)
         {
