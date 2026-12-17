@@ -25,6 +25,10 @@
 #include "api/compute/eltwise_unary/rsqrt.h"
 #include "api/compute/eltwise_binary_sfpu.h"
 #include "api/compute/transpose_wh.h"
+#ifdef T2_RETILE
+#include "api/compute/pack_untilize.h"
+#include "api/compute/tilize.h"
+#endif
 #include "../trimul_gin_moved/sigmoid_poly.hpp"
 #include "../trimul_gin_moved/sigmoid_lut2.hpp"
 #if defined(T2_PSIG) && defined(TRISC_PACK)
@@ -193,6 +197,75 @@ struct LnCbs {
     static constexpr uint32_t Kt = ::Kt, x = cb_x, gamma = cb_gamma, beta = cb_beta, scaler = cb_scaler,
         eps = cb_eps, mean = cb_mean, var = cb_var, rstd = cb_rstd, xc = cb_xc, tmp = cb_tmp;
 };
+
+#ifdef T2_RETILE
+// T2_RETILE (trimul_tail.fused_tail_ln_pk, lever `trimul_t2pk`): x arrives channel-major, a unit (b, it, jt) at a
+// time: Kt blocks of 32 channel tiles x[b, c, it, jt] ([i x j] each) in c_15, channel block ct by ct. Per block, the
+// re-tiling permute_back_pk does: the 32 tiles packed untilized as one row (c_28), so page i is pair row i's [c x j]
+// block; each page tilized (c_29); each tile transposed in the unpacker to [j x c] and packed at row i's slot ct of
+// cb_x. After the Kt blocks cb_x holds the unit's 32 row tiles in the order the plain form reads them, packed in cb_x's
+// format (bfp8 at a batch, as `pair_x8t` packs the moved x), so everything after is the plain form on the same bits.
+// The NOC gather of T2CM / T2m and their one-tile-a-round transposes are what lost to the move (state/rfn/WH-FUSE.md).
+constexpr uint32_t cb_rm = tt::CBIndex::c_28;    // RETILE: 32 row-major pages, bf16
+constexpr uint32_t cb_tz = tt::CBIndex::c_29;    // RETILE: the 32 tilized [c x j] tiles, bf16
+#ifdef T2_RES32
+static_assert(false, "T2_RETILE is the stream16 form");
+#endif
+static_assert(!MOVED && !FOLD && !GATE && !EXTRA, "T2_RETILE is the plain form");
+static_assert(32 % Mb == 0, "a unit is 32 row tiles, whole blocks");
+
+ALWI void retile_unit() {
+    cb_reserve_back(cb_x, 32 * Kt);
+    for (uint32_t ct = 0; ct < Kt; ++ct) {
+        reconfig_data_format_srca(cb_in);
+        copy_tile_to_dst_init_short(cb_in);
+        pack_reconfig_data_format(cb_rm);
+        pack_untilize_dest_init<8, 32>(cb_rm);
+        cb_reserve_back(cb_rm, 32);
+        for (uint32_t g = 0; g < 4; ++g) {
+            cb_wait_front(cb_in, 8);
+            tile_regs_acquire();
+            for (uint32_t k = 0; k < 8; ++k) copy_tile(cb_in, k, k);
+            tile_regs_commit();
+            tile_regs_wait();
+            pack_untilize_dest<8, 32>(cb_rm, 1, g);
+            tile_regs_release();
+            cb_pop_front(cb_in, 8);
+        }
+        pack_untilize_uninit(cb_rm);
+        cb_push_back(cb_rm, 32);
+
+        reconfig_data_format_srca(cb_rm);
+        tilize_init(cb_rm, 1, cb_tz);
+        for (uint32_t i = 0; i < 32; ++i) {
+            cb_wait_front(cb_rm, 1);
+            cb_reserve_back(cb_tz, 1);
+            tilize_block(cb_rm, 1, cb_tz);
+            cb_push_back(cb_tz, 1);
+            cb_pop_front(cb_rm, 1);
+        }
+        tilize_uninit(cb_rm, cb_tz);
+
+        reconfig_data_format_srca(cb_tz);
+        pack_reconfig_data_format(cb_x);
+        transpose_wh_init_short(cb_tz);
+        for (uint32_t i0 = 0; i0 < 32; i0 += 8) {
+            cb_wait_front(cb_tz, 8);
+            tile_regs_acquire();
+            for (uint32_t k = 0; k < 8; ++k) transpose_wh_tile(cb_tz, k, k);
+            tile_regs_commit();
+            tile_regs_wait();
+            for (uint32_t k = 0; k < 8; ++k) pack_tile<true>(k, cb_x, (i0 + k) * Kt + ct);
+            tile_regs_release();
+            cb_pop_front(cb_tz, 8);
+        }
+    }
+    cb_push_back(cb_x, 32 * Kt);
+#ifdef T2_PSIG
+    PACK((llk_math_eltwise_unary_sfpu_silu_init<true>()));   // the untilize / tilize inits above reprogram the packer
+#endif
+}
+#endif
 
 // One 32-row tile of x (Kt tiles at the front of cb_x, popped) -> Kt bf16 tiles appended to cb_ln.
 ALWI void layer_norm_row() {
@@ -521,6 +594,9 @@ void kernel_main() {
     if constexpr (NBIAS > 0) cb_wait_front(cb_bias, NBIAS * Nt);
 
     for (uint32_t b = 0; b < nblocks; ++b) {
+#ifdef T2_RETILE
+        if (b % (32 / Mb) == 0) retile_unit();
+#endif
         // 1. LayerNorm prologue, row tile by row tile (FOLD: rstd only; T2_LN_BATCH: stage-major over Mb rows).
         constexpr uint32_t cb_a = FOLD ? cb_x : cb_ln;
         if constexpr (FOLD) {

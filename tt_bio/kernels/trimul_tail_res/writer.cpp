@@ -37,6 +37,18 @@ void kernel_main() {
 
     constexpr uint32_t out_cb = tt::CBIndex::c_2;
     const uint32_t tb = get_tile_size(out_cb);
+    // Block b's first row tile and the step between its Mb rows. T2_RETILE (= St, compute_ln.cpp): arg 0 is the
+    // first unit (b, it, jt) and a unit is 32 / Mb blocks of the pair rows it * 32 + i of column tile jt, St apart.
+#ifdef T2_RETILE
+    constexpr uint32_t St = T2_RETILE, RS = St, BPU = 32 / Mb;
+    auto first_row = [&](uint32_t b) {
+        const uint32_t u = m0 + b / BPU;
+        return ((u / St) * 32 + (b % BPU) * Mb) * St + u % St;   // u / St = bb * St + it
+    };
+#else
+    constexpr uint32_t RS = 1;
+    auto first_row = [&](uint32_t b) { return m0 + b * Mb; };
+#endif
 #ifdef T2_ZW
     // T2's z read moved off the reader (reader_ln.cpp T2_ZW): z of block b + 1 is read into c_7 (two blocks deep)
     // while compute works on block b, from o0, the tensor this writer then writes in place. Block b + 1's rows are
@@ -48,28 +60,28 @@ void kernel_main() {
         uint32_t w = get_write_ptr(z_cb);
         constexpr uint32_t MN = Mb * Nt;
         for (uint32_t t = 0; t < MN; ++t, w += tz) {
-            noc_async_read_page(m * Nt + t, o0, w);
+            noc_async_read_page((m + t / Nt * RS) * Nt + t % Nt, o0, w);
 #if defined(T2_GPACE) && T2_GPACE > 0
             if (((t + 1) % T2_GPACE) == 0 && (t + 1) < MN) noc_async_read_barrier();
 #endif
         }
     };
     if (nblocks) {
-        read_z(m0);
+        read_z(first_row(0));
         noc_async_read_barrier();
         cb_push_back(z_cb, Mb * Nt);
     }
 #endif
     for (uint32_t b = 0; b < nblocks; ++b) {
-        const uint32_t m = m0 + b * Mb;
+        const uint32_t m = first_row(b);
 #ifdef T2_ZW
         const bool more = b + 1 < nblocks;
-        if (more) read_z(m + Mb);
+        if (more) read_z(first_row(b + 1));
 #endif
         cb_wait_front(out_cb, Mb * Nt);
         uint32_t r = get_read_ptr(out_cb);
         for (uint32_t i = 0; i < Mb; ++i) {
-            const uint32_t row = (m + i) * Ns;
+            const uint32_t row = (m + i * RS) * Ns;
             if constexpr (NOWRITE) continue;
             for (uint32_t c = 0; c < Ns; ++c, r += tb) {
                 noc_async_write_page(row + c, o0, r);
@@ -89,7 +101,7 @@ void kernel_main() {
         const uint32_t tc = get_tile_size(copy_cb);
         cb_wait_front(copy_cb, Mb * Nt);
         uint32_t rc = get_read_ptr(copy_cb);
-        for (uint32_t t = 0; t < (NOWRITE ? 0 : Mb * Nt); ++t, rc += tc) noc_async_write_page(m * Nt + t, o1, rc);
+        for (uint32_t t = 0; t < (NOWRITE ? 0 : Mb * Nt); ++t, rc += tc) noc_async_write_page((m + t / Nt * RS) * Nt + t % Nt, o1, rc);
 #endif
 #ifdef T2_ZW
         if (more) {
@@ -111,7 +123,7 @@ void kernel_main() {
                 page[32 + row] = rs[at];
             }
             if constexpr (!NOWRITE) {
-                noc_async_write_page(m + i, st, reinterpret_cast<uint32_t>(page));
+                noc_async_write_page(m + i * RS, st, reinterpret_cast<uint32_t>(page));
                 noc_async_write_barrier();
             }
             cb_pop_front(cb_st, 2);
