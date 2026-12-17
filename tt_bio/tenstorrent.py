@@ -20758,9 +20758,11 @@ class MSA(Module):
             msa_mask = None
             _latch("msa_slice", "served")
         elif lever("msa_slice") and not ops.taping():
-            _latch("msa_slice", "declined",
-                   f"n_msa={n_msa!r} depth={int(m.shape[1])} "
+            why = (f"n_msa={n_msa!r} depth={int(m.shape[1])} "
                    f"mask={None if msa_mask is None else tuple(msa_mask.shape)}")
+            if LATCH_STATS["msa_slice"]["declined"] < 3:
+                print(f"[msa_slice] declined: {why}", flush=True)
+            _latch("msa_slice", "declined", why)
         m = ttnn.add_(
             m,
             ttnn.linear(
