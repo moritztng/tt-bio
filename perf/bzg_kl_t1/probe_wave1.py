@@ -145,12 +145,16 @@ def main():
             ("dm_il16_ho_gwr",              dict(abl=15, il=16, nb=8, qord=1, rr=False, ho=True, gwr=True)),
             ("dm_il16_ho_gr_gwr",           dict(abl=15, il=16, nb=8, qord=1, rr=False, ho=True, gr=True, gwr=True)),
             ("dm_il16_ho_gr_nb16",          dict(abl=15, il=16, nb=16, qord=1, rr=False, ho=True, gr=True)),
-            ("dm_il16_ho_gr_q0",            dict(abl=15, il=16, nb=8, qord=0, rr=False, ho=True, gr=True)),
+            ("dm_il16_ho_gr_q0_nb4",        dict(abl=15, il=16, nb=4,  qord=0, rr=False, ho=True, gr=True)),
+            ("dm_il16_ho_q0_nb4",           dict(abl=15, il=16, nb=4,  qord=0, rr=False, ho=True, gr=False)),
+            ("dm_il16_ho_q2_nb4",           dict(abl=15, il=16, nb=4,  qord=2, rr=False, ho=True, gr=False)),
             ("dm_il32_ho_gr",               dict(abl=15, il=32, nb=8, qord=1, rr=False, ho=True, gr=True, fg=True, gm=True, fgd=1)),
+            ("dm_il32_ho_q0_nb4",           dict(abl=15, il=32, nb=4, qord=0, rr=False, ho=True, gr=False, fg=True, gm=True, fgd=1)),
             # --- 3. Compute optimizations (ABL=112) ---
             ("cp_fg_nostall_il16",          dict(abl=112, il=16, nb=8, qord=1, ho=True, fg=True, gm=True)),
             ("cp_lnfast_il16",              dict(abl=112, il=16, nb=8, qord=1, ho=True, lnf=True)),
             ("cp_fg_nostall_lnfast_il16",   dict(abl=112, il=16, nb=8, qord=1, ho=True, fg=True, gm=True, lnf=True)),
+            ("cp_fg_nostall_lnfast_il32",   dict(abl=112, il=32, nb=8, qord=1, ho=True, fg=True, gm=True, lnf=True, fgd=1)),
             # --- 4. Full E2E Wave 1 candidates (ABL=0, partial-padded mask, verified vs fp64!) ---
             ("e2e_fg_gm_il4",               dict(il=4,  nb=8, qord=1, fg=True, gm=True)),
             ("e2e_fg_gm_il8_ho_gr_lnf",     dict(il=8,  nb=8, qord=1, ho=True, gr=True, fg=True, gm=True, lnf=True)),
@@ -158,9 +162,13 @@ def main():
             ("e2e_fg_gm_il16_ho_gr",        dict(il=16, nb=8, qord=1, ho=True, gr=True, fg=True, gm=True)),
             ("e2e_fg_gm_il16_ho_lnf",       dict(il=16, nb=8, qord=1, ho=True, fg=True, gm=True, lnf=True)),
             ("e2e_fg_gm_il16_ho_gr_lnf",    dict(il=16, nb=8, qord=1, ho=True, gr=True, fg=True, gm=True, lnf=True)),
+            ("e2e_fg_gm_il16_ho_q0_nb4_lnf",dict(il=16, nb=4, qord=0, ho=True, gr=False, fg=True, gm=True, lnf=True)),
+            ("e2e_fg_gm_il16_ho_gr_q0_nb4", dict(il=16, nb=4, qord=0, ho=True, gr=True, fg=True, gm=True, lnf=True)),
+            ("e2e_fg_gm_il16_ho_q2_nb4_lnf",dict(il=16, nb=4, qord=2, ho=True, gr=False, fg=True, gm=True, lnf=True)),
             ("e2e_fg_gm_il16_ho_rr_gr_lnf", dict(il=16, nb=8, qord=1, ho=True, rr=True, gr=True, fg=True, gm=True, lnf=True)),
             ("e2e_fg_gm_il16_ho_gr_gwr_lnf",dict(il=16, nb=8, qord=1, ho=True, gr=True, gwr=True, fg=True, gm=True, lnf=True)),
             ("e2e_fg_gm_il32_ho_gr_lnf",    dict(il=32, nb=8, qord=1, ho=True, gr=True, fg=True, gm=True, lnf=True, fgd=1)),
+            ("e2e_fg_gm_il32_ho_q0_nb4_lnf",dict(il=32, nb=4, qord=0, ho=True, gr=False, fg=True, gm=True, lnf=True, fgd=1)),
         ]
 
         out = {}
@@ -187,20 +195,27 @@ def main():
 
         ok_arms = [(n, c) for n, c in arms if "err" not in out[n]]
 
-        def make_fn(c):
-            def fn():
-                outs = call_t1(c)
+        calls = 12
+        def run_one(spec):
+            _, cfg_d = spec
+            ttnn.synchronize_device(dev)
+            t0 = time.perf_counter_ns()
+            clock = 0
+            for i in range(calls):
+                outs = call_t1(cfg_d)
+                if i == calls // 2:
+                    clock = clk()
                 for t in outs:
                     ttnn.deallocate(t)
-            return fn
+            ttnn.synchronize_device(dev)
+            return (time.perf_counter_ns() - t0) / (1e6 * calls), clock, os.getloadavg()[0]
 
-        fns = {n: make_fn(c) for n, c in ok_arms}
-        stats = run_interleaved(dev, fns, rounds=10, inner=12, warmup=3)
-        print("\n=== WAVE 1 SUMMARY (sorted by median ms) ===", flush=True)
+        stats = run_interleaved(dev, ttnn, ok_arms, run_one, reps=6, calls=calls)
+        print("\n=== WAVE 1 SUMMARY ===", flush=True)
         for n, _ in ok_arms:
             st = stats[n]
             out[n].update(st)
-            print(f"{n:30s}  med={st['med_ms']:.4f} ms  iqr={st['iqr_ms']:.4f}  aiclk={st['aiclk_min']}-{st['aiclk_max']}  "
+            print(f"{n:32s}  ms={st['ms']:7.4f}  d={st['delta']:+7.4f}  mhz={st['mhz']:4.0f} (min {st['min_mhz']})  "
                   f"rel64={out[n].get('rel64')}  m0={out[n].get('mask0_max')}", flush=True)
 
         p = Path("/tmp/bzg_kl_t1_wave1.json")
