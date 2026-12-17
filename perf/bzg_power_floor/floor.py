@@ -232,6 +232,11 @@ def run_single(a) -> int:
     run_once = _setup_model(a.batch, f"leg{'B' if a.fw else 'A'}")
     _ = run_once()
     warm = run_once()
+    # warm idle power records the leg's gating state: the clock-gating registers outlive a device close, so an
+    # A leg that inherits them from a B leg reads ~40 W here instead of ~58 W (cg1 jitfw1, 2026-12-17)
+    time.sleep(3)
+    with Sampler(node) as si:
+        time.sleep(10)
     t_wait = time.time()
     with open(LOCK_PATH, "a+") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)  # one timed region on the box at a time (bzg rows share it)
@@ -247,7 +252,7 @@ def run_single(a) -> int:
         arm="B" if a.fw else "A", node=node, B=a.batch,
         git=_rev(),
         wall_s=round(dt, 4), s_per_fold=round(dt / a.batch, 4),
-        tele=s.summary(t0, t1), J_per_fold=None,
+        tele=s.summary(t0, t1), idle_W=si.summary()["W_mean"], J_per_fold=None,
         lock_wait_s=round(taken - t_wait, 1), load=[round(load0, 1), round(load1, 1)],
         warm_digest=_digest([p["coords"] for p in warm]),
         coords_digest=_digest([p["coords"] for p in preds]),
@@ -274,6 +279,14 @@ def run_abba(a) -> int:
         if g.returncode != 0:
             print(f"GUARD FAILED before leg {i}: {g.stdout} {g.stderr}", file=sys.stderr, flush=True)
             return 4
+        # reset before every leg, both arms: the gating registers survive a close, so without it every A leg after
+        # the first B leg runs gated too
+        rr = subprocess.run(["flock", "-w", "300", "/tmp/bzg-reset.lock", "tt-smi", "-r", str(a.chip)],
+                            env={k: v for k, v in os.environ.items() if k != "TT_VISIBLE_DEVICES"},
+                            capture_output=True, text=True)
+        if rr.returncode != 0:
+            print(f"RESET FAILED before leg {i}: {rr.stdout[-500:]} {rr.stderr[-500:]}", file=sys.stderr, flush=True)
+            return 5
         cache = out.parent / f"metal-cache-{arm}-c{a.chip}"
         cache.mkdir(parents=True, exist_ok=True)
         env = dict(os.environ, TT_VISIBLE_DEVICES=str(a.chip), TT_BIO_LEASE_CARDS=str(a.chip),
@@ -297,11 +310,13 @@ def run_abba(a) -> int:
         rows.append(dict(pair=p, A=la["s_per_fold"], B=lb["s_per_fold"], d=round(lb["s_per_fold"] - la["s_per_fold"], 4),
                          A_clk=la["tele"].get("aiclk_med"), B_clk=lb["tele"].get("aiclk_med"),
                          A_W=la["tele"].get("W_mean"), B_W=lb["tele"].get("W_mean"),
+                         A_idle_W=la.get("idle_W"), B_idle_W=lb.get("idle_W"),
                          A_J=la["J_per_fold"], B_J=lb["J_per_fold"]))
     med = lambda k: round(statistics.median(r[k] for r in rows), 4)  # noqa: E731
     summ = dict(finished=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), chip=a.chip, B=a.batch, B_patch="fw_clock_gating",
                 A_med=med("A"), B_med=med("B"), d_med=med("d"), deltas=[r["d"] for r in rows],
                 A_clk_med=med("A_clk"), B_clk_med=med("B_clk"), A_W_med=med("A_W"), B_W_med=med("B_W"),
+                A_idle_W_med=med("A_idle_W"), B_idle_W_med=med("B_idle_W"),
                 A_digests=sorted({l["coords_digest"] for l in legs if l["arm"] == "A"}),
                 B_digests=sorted({l["coords_digest"] for l in legs if l["arm"] == "B"}),
                 pairs=rows, legs=legs)
