@@ -56,7 +56,9 @@ SUBEXP_MATH_TILES = 6  # tiles of SUBEXP run on TRISC_MATH in v4 (remainder on T
 ZT_NCRISC_TILES = 3  # q-tiles of z^T (capped at Sq_chunk_t // 2) offloaded from BRISC/NOC_1 to NCRISC/NOC_0
 ZIN_PREFETCH = True  # issue z_in and next g async reads before AG so noc_async_read_barrier overlaps AG
 READ_PACE = 8  # NOC read pacing (tiles per noc_async_read_barrier; 0 = legacy 64 / unpaced)
-ZT_VAR_BLK = False  # variable face-aligned z^T blocks (align=1, 1-buf R<=16, deferred stateful send_zt)
+ZT_VAR_BLK = 0  # 0=legacy 2-buf aligned, 1=1-buf R<=16 align=1, 2=2-buf R=4 align=1 paced 1/R per row
+ZIN_EARLY = False  # issue z_in(nb) DRAM reads right after cb_z_out(nb-1) arrives, overlapping stage_zt_row
+KV_TRID = False  # forward K/V over KV-chain with TRID_KV=1 so noc_async_writes_flushed never waits on TRID_ZOUT
 EXP_CONT = False  # continuous multi-tile SFPLOADMACRO EXP without inter-tile CFG/drain stalls
 FAST_RECIP = 0  # 0=stock 2-NR compat, 1=BH SFPARECIP+1-NR 2-row continuous, 2=BH SFPARECIP+2-NR
 GATE_POLY_MODE = 2  # 2=poly6, 3=zero-leak SFPLUTFP32 TABLE1 (gate_lut2)
@@ -249,10 +251,12 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
     )
     use_streaming = use_v4
     use_zt_split = bool(out_t) and (ZT_NCRISC_TILES > 0) and (not is_wormhole())
-    use_zt_var = bool(out_t) and bool(ZT_VAR_BLK) and (not is_wormhole())
+    zt_var_mode = int(ZT_VAR_BLK) if (bool(out_t) and (not is_wormhole())) else 0
+    zin_early = bool(ZIN_EARLY) and (not is_wormhole())
+    kv_trid = bool(KV_TRID) and (not is_wormhole())
     read_pace = 0 if is_wormhole() else int(READ_PACE)
     zin_prefetch = bool(ZIN_PREFETCH) and (not is_wormhole())
-    use_reader_tail = use_zt_split or (read_pace > 0)
+    use_reader_tail = use_zt_split or (read_pace > 0) or kv_trid
     zt_split_m = Sq_chunk_t - min(int(ZT_NCRISC_TILES), Sq_chunk_t // 2) if use_zt_split else Sq_chunk_t
     keep_cbs = {29} if use_v4 else set()  # cb_sum_A for ping-pong deferred GATE(nb-1)
     unused_cbs = _UNUSED_ONE_K_CBS - keep_cbs
@@ -270,7 +274,7 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
             (18, H * Sq_chunk_t, tile_b, ttnn.bfloat16),                       # cb_y_all (dedicated, enables overlap)
         ]
         if out_t:
-            zt_bufs = 1 if use_zt_var else 2
+            zt_bufs = 1 if zt_var_mode == 1 else 2
             extra_cbs.append((19, zt_bufs * R * Sq_chunk_t, tile_b, ttnn.bfloat16))  # cb_t_scratch
         if not p["fp32_dest_acc"]:
             extra_cbs.append((20, 1, tile_b, ttnn.bfloat16))                   # cb_zero (for add_tiles acc_to_dest z_in)
@@ -298,8 +302,10 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
         budget = min(budget, min(lcf) if isinstance(lcf, (list, tuple)) else lcf)
     if ZT_R_OVERRIDE in (2, 4, 8, 16):
         r_choices = (ZT_R_OVERRIDE,)
-    elif use_zt_var:
+    elif zt_var_mode == 1:
         r_choices = (16, 8, 4)
+    elif zt_var_mode == 2:
+        r_choices = (8, 4)
     else:
         r_choices = zt_r_choices(B, batch_pf, out_t)
     kb_choices = ((K_BUF_OVERRIDE,) if K_BUF_OVERRIDE in (1, 2)
@@ -337,7 +343,7 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
         ])
 
     # Build core assignment map: logical (x, y) -> work tuple.
-    b_align = 1 if (use_zt_var or (not out_t and ALIGN1_PLAIN)) else (R if out_t else 8)
+    b_align = 1 if (zt_var_mode > 0 or (not out_t and ALIGN1_PLAIN)) else (R if out_t else 8)
     b_ranges = _split_mult(B, batch_pf, b_align)
     core_work: dict[tuple[int, int], tuple] = {}
     core_of: dict[tuple[int, int, int], tuple[int, int]] = {}
@@ -422,10 +428,12 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
         reader_defs["KV_CHAIN_EVERY_BATCH"] = "1"
     if use_zt_split:
         reader_defs["ZT_SPLIT"] = "1"
-        if use_zt_var:
-            reader_defs["ZT_VAR_BLK"] = "1"
+        if zt_var_mode > 0:
+            reader_defs["ZT_VAR_BLK"] = str(zt_var_mode)
         if TAIL_ABL:
             reader_defs["TAIL_ABL"] = str(TAIL_ABL)
+    if kv_trid:
+        reader_defs["KV_TRID"] = "1"
     if read_pace > 0:
         reader_defs["READ_PACE"] = str(read_pace)
     if CORE_ABL:
@@ -471,8 +479,10 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
         writer_defs["TAIL_ABL"] = str(TAIL_ABL)
     if use_zt_split:
         writer_defs["ZT_SPLIT"] = "1"
-    if use_zt_var:
-        writer_defs["ZT_VAR_BLK"] = "1"
+    if zt_var_mode > 0:
+        writer_defs["ZT_VAR_BLK"] = str(zt_var_mode)
+    if zin_early:
+        writer_defs["ZIN_EARLY"] = "1"
     if zin_prefetch:
         writer_defs["ZIN_PREFETCH"] = "1"
     if use_v4:
@@ -580,7 +590,8 @@ def sdpa_tail(q, k, v, mask, g, wo, z_in, z_out, scale: float,
            int(SUBEXP_SPLIT), bool(SUBEXP_XSGATE), bool(QK_TILEWISE_MAX),
            int(TAIL_STREAMING), int(SUBEXP_MATH_TILES),
            int(ZT_NCRISC_TILES), bool(ZIN_PREFETCH), int(READ_PACE),
-           bool(ZT_VAR_BLK), bool(EXP_CONT), int(FAST_RECIP), int(GATE_POLY_MODE),
+           int(ZT_VAR_BLK), bool(ZIN_EARLY), bool(KV_TRID),
+           bool(EXP_CONT), int(FAST_RECIP), int(GATE_POLY_MODE),
            int(COMP_ABL), int(CORE_ABL), bool(IM_BFP8), struct.pack("f", float(scale)))
     if key not in _CACHE:
         _CACHE[key] = _build(q.device(), q, k, v, mask, g, wo, z_in, z_out, scale, rows, out_t, ckc, grid)
