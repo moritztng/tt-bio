@@ -42,6 +42,9 @@ constexpr uint32_t ABL = get_compile_time_arg_val(3);
 #ifndef CMP_BATCH
 #define CMP_BATCH 0  // >1: process up to CMP_BATCH rows stage-major in LN + bias-first batched projection
 #endif
+#ifndef LN1P
+#define LN1P 0       // triatt_ln.LN1P (CMP_BATCH > 1 only): one-pass LayerNorm statistics, see layer_norm_batch
+#endif
 #ifndef BBLK
 #define BBLK 2       // tiles per DST acquire inside CMP_BATCH LN eltwise stages (1..4)
 #endif
@@ -177,6 +180,45 @@ ALWI void stage_batch(uint32_t a, uint32_t b_cb, uint32_t out, uint32_t B) {
 }
 
 ALWI void layer_norm_batch(uint32_t B) {
+#if LN1P
+    // One pass over x: E[x] and E[x^2] (fp32 CBs), var = E[x^2] - E[x]^2 + eps and its rsqrt on the SFPU in fp32 DST,
+    // then x - mean. Same stage count as two passes; the square no longer waits on the centring.
+    row_mean_batch(cb_x, cb_mean, B, false);
+    stage_batch<B_MUL>(cb_x, cb_x, cb_tmp, B);
+    row_mean_batch(cb_tmp, cb_var, B, true);
+    cb_wait_front(cb_mean, B);
+    cb_wait_front(cb_var, B);
+    cb_reserve_back(cb_rstd, B);
+    reconfig_data_format_srca(cb_mean);
+    pack_reconfig_data_format(cb_rstd);
+    for (uint32_t b = 0; b < B; ++b) {
+        tile_regs_acquire();
+        copy_tile_to_dst_init_short(cb_mean);
+        copy_tile(cb_mean, b, 0);
+        copy_tile_to_dst_init_short(cb_var);
+        copy_tile(cb_var, b, 1);
+        copy_tile_to_dst_init_short(cb_eps);
+        copy_tile(cb_eps, 0, 2);
+        mul_binary_tile_init();
+        mul_binary_tile(0, 0, 0);   // E[x]^2
+        sub_binary_tile_init();
+        sub_binary_tile(1, 0, 1);   // E[x^2] - E[x]^2
+        add_binary_tile_init();
+        add_binary_tile(1, 2, 1);   // + eps
+        rsqrt_tile_init();
+        rsqrt_tile(1);
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_tile(1, cb_rstd);
+        tile_regs_release();
+    }
+    cb_push_back(cb_rstd, B);
+    cb_pop_front(cb_var, B);
+    stage_batch<B_SUB_COL>(cb_x, cb_mean, cb_xc, B);
+    cb_pop_front(cb_x, B * Kt);
+    cb_pop_front(cb_mean, B);
+    cb_wait_front(cb_xc, B * Kt);
+#else
     row_mean_batch(cb_x, cb_mean, B, false);
     cb_wait_front(cb_mean, B);
     stage_batch<B_SUB_COL>(cb_x, cb_mean, cb_xc, B);
@@ -200,6 +242,7 @@ ALWI void layer_norm_batch(uint32_t B) {
     tile_regs_release();
     cb_push_back(cb_rstd, B);
     cb_pop_front(cb_var, B);
+#endif
     cb_wait_front(cb_rstd, B);
     stage_batch<B_MUL_COL>(cb_xc, cb_rstd, cb_tmp, B);
     cb_pop_front(cb_xc, B * Kt);

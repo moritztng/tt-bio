@@ -125,6 +125,9 @@ IDLE_CORES = {"wormhole": False, "blackhole": True}
 #: sha256 equal.
 LN_SHARE_WIDE = {"wormhole": True, "blackhole": True}
 _CACHE: dict = {}
+#: One-pass LayerNorm statistics in the batched (CMP_BATCH > 1) compute path: E[x] and E[x^2] from one read of x,
+#: var = E[x^2] - E[x]^2 in fp32 on the SFPU. Off: two passes (mean, then the variance of x - mean). bzg-kl-tln2.
+LN1P = False
 #: (served, declined, served with bfp8 q/k/v, served head-pitched, served with a head-major bias)
 STATS = [0, 0, 0, 0, 0]
 REJECTS: dict = {}
@@ -343,7 +346,8 @@ def _build(x, w, ln_w, ln_b, outs, grid, ckc, eps, H, MT, tr, g, nw, cols=None, 
         kernel_source=str(KERNEL_DIR / "compute.cpp"), source_type=src, core_ranges=core_grid,
         compile_time_args=[kt, nw, 0, ABL & 3], runtime_args=cp,
         defines=_nq(nq) + _lnblk() + [("LNS", str(g))] * lns + [("HM", "1")] * bool(hm)
-        + ([("CMP_BATCH", str(mb)), ("BBLK", str(BBLK))] if mb > 1 else []),   # RNE off: pack truncates, as T1 ships
+        + ([("CMP_BATCH", str(mb)), ("BBLK", str(BBLK))] if mb > 1 else [])
+        + [("LN1P", "1")] * bool(LN1P and mb > 1),   # RNE off: pack truncates, as T1 ships
         config=ttnn.ComputeConfigDescriptor(math_fidelity=fid, math_approx_mode=approx,
                                             fp32_dest_acc_en=True, dst_full_sync_en=full))
     cbs = [_cb(0, core_grid, kt * nw), _cb(1, core_grid, max(2, mb) * kt), _cb(2, core_grid, c2, outs[0].dtype),
@@ -464,7 +468,7 @@ def _launch(x, w, ln_w, ln_b, outs, grid, ckc, eps, H, MT, tag, plan, cols=None,
            tuple(int(d) for d in x.padded_shape), tuple(int(d) for d in w.padded_shape), H, tag,
            tuple(grid), tuple(str(a) for a in ckc), float(eps), plan, ABL, STAGGER, LN_BLK, OUT_ROWS, SPLIT,
            tuple(FINE_SPLIT.values()), RB, LN_SHARE, tuple(LN_SHARE_WIDE.values()), tuple(cols or ()),
-           _hp(outs, H, MT), hm, r_pace, bg_cpu, mb, BBLK if mb > 1 else 0, mcast)
+           _hp(outs, H, MT), hm, r_pace, bg_cpu, mb, BBLK if mb > 1 else 0, mcast, bool(LN1P))
     entry = _CACHE.get(key)
     if entry is None:
         entry = _CACHE[key] = _build(x, w, ln_w, ln_b, outs, grid, ckc, eps, H, MT, tr, g, nw,
