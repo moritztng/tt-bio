@@ -1,0 +1,94 @@
+// SPDX-FileCopyrightText: (c) 2026 Tenstorrent USA, Inc.
+//
+// SPDX-License-Identifier: Apache-2.0
+
+// trimul tail T2 z-gate reader (Blackhole, weights resident):
+// Reads resident Wp + Wg into c_1 and folded biases bp + bg into c_4, then per block of Mb row
+// tiles reads z (c_7, DRAM) first so compute starts LN_in(z) immediately, then x (c_0, L1/DRAM).
+#include "api/dataflow/dataflow_api.h"
+#include "ttnn/kernel/dataflow/generate_reduce_scaler.hpp"
+
+void kernel_main() {
+    constexpr uint32_t Kt = get_compile_time_arg_val(0);
+    constexpr uint32_t Nt = get_compile_time_arg_val(1);
+    constexpr uint32_t Mb = get_compile_time_arg_val(2);
+    constexpr uint32_t SCALER = get_compile_time_arg_val(3);
+    constexpr uint32_t EPS = get_compile_time_arg_val(4);
+    constexpr bool NOREAD = (get_compile_time_arg_val(5) & 64) != 0;
+    constexpr auto x_args = TensorAccessorArgs<6>();
+    constexpr auto z_args = TensorAccessorArgs<x_args.next_compile_time_args_offset()>();
+    constexpr auto wp_args = TensorAccessorArgs<z_args.next_compile_time_args_offset()>();
+    constexpr auto wg_args = TensorAccessorArgs<wp_args.next_compile_time_args_offset()>();
+    constexpr auto bp_args = TensorAccessorArgs<wg_args.next_compile_time_args_offset()>();
+    constexpr auto bg_args = TensorAccessorArgs<bp_args.next_compile_time_args_offset()>();
+
+    const auto x = TensorAccessor(x_args, get_common_arg_val<uint32_t>(0));
+    const auto z = TensorAccessor(z_args, get_common_arg_val<uint32_t>(1));
+    const auto wp = TensorAccessor(wp_args, get_common_arg_val<uint32_t>(2));
+    const auto wg = TensorAccessor(wg_args, get_common_arg_val<uint32_t>(3));
+    const auto bp = TensorAccessor(bp_args, get_common_arg_val<uint32_t>(4));
+    const auto bg = TensorAccessor(bg_args, get_common_arg_val<uint32_t>(5));
+
+    const uint32_t m0 = get_arg_val<uint32_t>(0);
+    const uint32_t nblocks = get_arg_val<uint32_t>(1);
+
+    constexpr uint32_t cb_x = tt::CBIndex::c_0;
+    constexpr uint32_t cb_w = tt::CBIndex::c_1;
+    constexpr uint32_t cb_bias = tt::CBIndex::c_4;
+    constexpr uint32_t cb_z = tt::CBIndex::c_7;
+    constexpr uint32_t cb_scaler = tt::CBIndex::c_10;
+    constexpr uint32_t cb_eps = tt::CBIndex::c_11;
+
+    const uint32_t tx = get_tile_size(cb_x);
+    const uint32_t tz = get_tile_size(cb_z);
+    const uint32_t tw = get_tile_size(cb_w);
+    const uint32_t tb = get_tile_size(cb_bias);
+
+    generate_reduce_scaler(cb_scaler, SCALER);
+    {
+        cb_reserve_back(cb_eps, 1);
+        volatile tt_l1_ptr uint32_t* p = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_eps));
+        for (uint32_t i = 0; i < 1024; ++i) p[i] = EPS;
+        cb_push_back(cb_eps, 1);
+    }
+
+    cb_reserve_back(cb_w, 2 * Kt * Nt);
+    cb_reserve_back(cb_bias, 2 * Nt);
+    uint32_t ww = get_write_ptr(cb_w);
+    for (uint32_t t = 0; t < Kt * Nt; ++t, ww += tw) noc_async_read_page(t, wp, ww);
+    for (uint32_t t = 0; t < Kt * Nt; ++t, ww += tw) noc_async_read_page(t, wg, ww);
+    uint32_t wb = get_write_ptr(cb_bias);
+    for (uint32_t t = 0; t < Nt; ++t, wb += tb) noc_async_read_page(t, bp, wb);
+    for (uint32_t t = 0; t < Nt; ++t, wb += tb) noc_async_read_page(t, bg, wb);
+    noc_async_read_barrier();
+    cb_push_back(cb_w, 2 * Kt * Nt);
+    cb_push_back(cb_bias, 2 * Nt);
+
+    constexpr uint32_t MN = Mb * Nt;
+    constexpr uint32_t MK = Mb * Kt;
+    for (uint32_t b = 0; b < nblocks; ++b) {
+        const uint32_t m = m0 + b * Mb;
+
+        cb_reserve_back(cb_z, MN);
+        uint32_t wz = get_write_ptr(cb_z);
+        for (uint32_t t = 0; t < (NOREAD ? 0 : MN); ++t, wz += tz) {
+            noc_async_read_page(m * Nt + t, z, wz);
+#if defined(T2Z_ZPACE) && T2Z_ZPACE > 0
+            if (((t + 1) % T2Z_ZPACE) == 0 && (t + 1) < MN) noc_async_read_barrier();
+#endif
+        }
+        noc_async_read_barrier();
+        cb_push_back(cb_z, MN);
+
+        cb_reserve_back(cb_x, MK);
+        uint32_t wx = get_write_ptr(cb_x);
+        for (uint32_t t = 0; t < (NOREAD ? 0 : MK); ++t, wx += tx) {
+            noc_async_read_page(m * Kt + t, x, wx);
+#if defined(T2Z_XPACE) && T2Z_XPACE > 0
+            if (((t + 1) % T2Z_XPACE) == 0 && (t + 1) < MK) noc_async_read_barrier();
+#endif
+        }
+        noc_async_read_barrier();
+        cb_push_back(cb_x, MK);
+    }
+}
