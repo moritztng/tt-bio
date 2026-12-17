@@ -32,7 +32,7 @@ run() {  # run <name> <levers> <cmd...>
 
 log "R: clean-process replay of call 0 (LN1P=2 first launch)"
 run replay +pair_trans_pb "$TREE/perf/bzg_census_main64/ztap8.py" --repo "$TREE" --mode replay \
-    --save "$ROOT/out/ztap8/call0.pt" --out "$OUT/replay.json"
+    --pt "$ROOT/out/ztap8/call0.pt" --out "$OUT/replay.json"
 log "R rows:"; grep -E '"arm"|rel64|absmax' "$OUT/replay.json" 2>/dev/null | head -40
 
 log "F: empty-MSA cfcb_512 fixture, +pair_trans_pb"
