@@ -68,29 +68,27 @@ def _sequence(path: Path) -> str:
     raise ValueError(f"no sequence in {path}")
 
 
-def _f64_ref(q_t, k_t, v_t, m_t, g_t, wo_t, zin_t, scale: float, rows: int | None, out_t: bool):
+def _f64_ref(q_t, k_t, v_t, m_t, g_t, wo_t, zin_t, scale: float, rows: int | None, out_t: bool, step: int = 16):
     import torch
     S = int(rows) if rows is not None else int(q_t.shape[2])
-    q = q_t[:, :, :S, :].double()
-    k = k_t[:, :, :S, :].double()
-    v = v_t[:, :, :S, :].double()
+    B_full = int(q_t.shape[0])
+    idx = slice(0, B_full, step)
+    q = q_t[idx, :, :S, :].double()
+    k = k_t[idx, :, :S, :].double()
+    v = v_t[idx, :, :S, :].double()
     m = m_t[:, :, :S, :S].double()
-    g = g_t[:, :, :S, :].double()
-    wo = wo_t.double()
-    if wo.ndim > 2:
-        wo = wo.reshape(wo.shape[-2], wo.shape[-1])
-    zin = zin_t.double()
-    # Note: kernel applies scale inside exp: exp((q@k^T + m - max) * scale)
+    g = g_t[idx, :, :S, :].double()
+    wo = wo_t.double().reshape(wo_t.shape[-2], wo_t.shape[-1])
+    zin = zin_t.reshape(B_full, S, -1)[idx].double()
     logits = (torch.matmul(q, k.transpose(-2, -1)) + m) * float(scale)
     p = torch.softmax(logits, dim=-1)
     o = torch.matmul(p, v) * torch.sigmoid(g)
-    # o: [B, H, S, DH] -> [B, S, H*DH]
     B, H, _, DH = o.shape
     y = o.permute(0, 2, 1, 3).reshape(B, S, H * DH)
     z = zin + torch.matmul(y, wo)
     if out_t:
         z = z.transpose(0, 1).contiguous()
-    return z
+    return z, idx
 
 
 def main() -> int:
@@ -283,8 +281,10 @@ def main() -> int:
                         got = ttnn.to_torch(r0)
                         rec["equal"] = bool(torch.equal(got, ref_torch[cname]))
                         rec["max_abs"] = round(float((got.float() - ref_torch[cname].float()).abs().max()), 6)
-                        f64 = ref_f64[cname]
-                        rec["rel_f64"] = round(float((got.double() - f64).norm() / f64.norm()), 6)
+                        f64, b_idx = ref_f64[cname]
+                        g3 = got.reshape(got.shape[-3], got.shape[-2], got.shape[-1])
+                        g_sl = (g3[:, b_idx, :] if c["out_t"] else g3[b_idx, :, :]).double()
+                        rec["rel_f64"] = round(float((g_sl - f64).norm() / f64.norm()), 6)
                     ms_blocks = []
                     with during(period=0.05) as clk:
                         for _ in range(a.reps):

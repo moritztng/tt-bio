@@ -19,6 +19,9 @@
 #ifndef ZT_SPLIT
 #define ZT_SPLIT 0
 #endif
+#ifndef ZT_PACK_DIRECT
+#define ZT_PACK_DIRECT 0
+#endif
 #ifndef ZIN_PREFETCH
 #define ZIN_PREFETCH 0
 #endif
@@ -250,6 +253,42 @@ void kernel_main() {
 #endif
             cb_pop_front(cb_z_out, Sq_chunk_t);
         } else {
+#if ZT_PACK_DIRECT
+            // TRISC_PACK packed DST directly into cb_t_scratch (1 stage = R * Sq_chunk_t tiles).
+            // Drain block (blk - 1) across rows r = 0..R-1 of block blk, flush, and pop stage on r == R - 1.
+            const uint32_t r = out_idx & (R - 1);
+            const uint32_t blk = out_idx / R;
+            if (blk > 0) {
+                if (r == 0) {
+                    cb_wait_front(cb_t_scratch, R * Sq_chunk_t);
+                }
+#if ZT_SPLIT
+                asm volatile("" ::: "memory");
+                *zt_go_ptr = out_idx + 1;
+#endif
+#if !(TAIL_ABL & 8)
+                if (brisc_m_hi > 0) {
+                    const uint32_t per_row = brisc_m_hi * 32 / R;
+                    send_zt(nb_out - r - R, t_base + ((blk - 1) & 1) * STAGE, r * per_row, (r + 1) * per_row);
+                }
+#endif
+                if (r == R - 1) {
+#if ZT_SPLIT
+                    noc_semaphore_wait_min(zt_done_ptr, out_idx + 1);
+#endif
+#if !(TAIL_ABL & 8)
+                    if (brisc_m_hi > 0) {
+#ifdef ARCH_BLACKHOLE
+                        noc_async_write_flushed_with_trid(TRID_ZOUT);
+#else
+                        noc_async_writes_flushed();
+#endif
+                    }
+#endif
+                    cb_pop_front(cb_t_scratch, R * Sq_chunk_t);
+                }
+            }
+#else
             // z^T rows are staged transposed in L1, R rows per block, in two alternating buffers.
             // Block b's packets leave total_q / R per row while block b + 1 fills the other buffer.
             // One burst per block would queue this core's all-gather behind 192 KB on the NOC_1 NIU.
@@ -301,6 +340,7 @@ void kernel_main() {
                 send_zt(nb_out - r - R, t_base + ((blk - 1) & 1) * STAGE, r * per_row, (r + 1) * per_row);
             }
 #endif
+#endif
         }
     };
 
@@ -316,6 +356,9 @@ void kernel_main() {
     for (uint32_t i = 0; i < num_rows; ++i) {
         const uint32_t nb = local_batch_start + i;
         if (i > 0) {
+#if ZT_PACK_DIRECT
+            drain_zout_body(nb - 1, i - 1);
+#else
             cb_wait_front(cb_z_out, Sq_chunk_t);
 #if ZT_SPLIT
             // Release NCRISC immediately so it copies+sends [brisc_m_hi, valid_q_tiles).
@@ -327,6 +370,7 @@ void kernel_main() {
             // before pushing cb_out(nb) at Stage 4. Drain finish_out(nb-1) right now during Stage 2-4
             // so cb_z_out is already popped well before row (nb+2)'s Stage 1b Wo(nb) reserves it.
             drain_zout_body(nb - 1, i - 1);
+#endif
 #endif
         }
         cb_reserve_back(cb_z_in, Sq_chunk_t);
@@ -498,6 +542,28 @@ void kernel_main() {
 #endif
     }
 
+#if ZT_PACK_DIRECT
+    drain_zout_body(local_batch_end - 1, num_rows - 1);
+    cb_wait_front(cb_t_scratch, R * Sq_chunk_t);
+#if ZT_SPLIT
+    asm volatile("" ::: "memory");
+    *zt_go_ptr = num_rows + 1;
+#endif
+#if !(TAIL_ABL & 8)
+    if (brisc_m_hi > 0) {
+        send_zt(local_batch_end - R, t_base + (((num_rows - 1) / R) & 1) * STAGE, 0, brisc_m_hi * 32);
+    }
+#endif
+#if ZT_SPLIT
+    noc_semaphore_wait_min(zt_done_ptr, num_rows + 1);
+#endif
+#ifdef ARCH_BLACKHOLE
+    noc_async_write_barrier_with_trid(TRID_ZOUT);
+    noc_async_write_set_trid(0);
+#endif
+    noc_async_write_barrier();
+    cb_pop_front(cb_t_scratch, R * Sq_chunk_t);
+#else
     cb_wait_front(cb_z_out, Sq_chunk_t);
 #if ZT_SPLIT
     asm volatile("" ::: "memory");
@@ -514,4 +580,5 @@ void kernel_main() {
     noc_async_write_set_trid(0);
 #endif
     noc_async_write_barrier();
+#endif
 }

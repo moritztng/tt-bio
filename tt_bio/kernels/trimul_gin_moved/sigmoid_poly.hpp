@@ -176,14 +176,66 @@ ALWI void gate_poly_tile_pack(uint32_t ip) {
 #if defined(TRISC_PACK) && (defined(GATE_PACK_THREAD) || defined(T1_PSIG) || defined(T2_PSIG) || defined(WS_PACK_SILU) || defined(TAIL_PG))
 namespace ckernel {
 namespace sfpu {
-template <uint32_t V, uint32_t GAP>
+ALWI void _gate_lut2_load_imm32_(uint32_t dest, uint32_t val) {
+    TT_SFPLOADI(dest, 10, val & 0xFFFFu);
+    TT_SFPLOADI(dest, 8, (val >> 16) & 0xFFFFu);
+}
+
+// Zero-leak Blackhole SFPLUTFP32 TABLE1 piecewise-linear tanh(u) for sigmoid(g) = 0.5 * tanh(0.5 * g) + 0.5.
+// Exact B5 = 1.0 (0x3C00) and A5 = 0.0 (0x7C00): for g <= -6, tanh(0.5*g) = -1.0 -> sigmoid(g) = exact 0.0.
+ALWI void _gate_lut2_init_() {
+    sfpi::vConstFloatPrgm0 = 0.5f;
+    _gate_lut2_load_imm32_(0, 0x38A83B31u);
+    _gate_lut2_load_imm32_(4, 0x322124B0u);
+    _gate_lut2_load_imm32_(1, 0x2F4E3474u);
+    _gate_lut2_load_imm32_(5, 0x39EA37EEu);
+    _gate_lut2_load_imm32_(2, 0x7C00271Bu);
+    _gate_lut2_load_imm32_(6, 0x3C003B52u);
+}
+
+template <uint32_t GAP, int D>
+ALWI void _gate_lut2_row_() {
+    constexpr uint32_t off = 2 * D;
+    constexpr uint32_t goff = 2 * (GAP * 32 + D);
+    TTI_SFPLOAD(p_sfpu::LREG3, 0, ADDR_MOD_7, goff);
+    TTI_SFPMUL(p_sfpu::LREG3, 12, p_sfpu::LCONST_0, p_sfpu::LREG3, 0);
+    TTI_SFPLUTFP32(p_sfpu::LREG7, 6);
+    TTI_SFPMAD(p_sfpu::LREG7, 12, 12, p_sfpu::LREG7, 0);
+    TTI_SFPLOAD(p_sfpu::LREG3, 0, ADDR_MOD_7, off);
+    TTI_SFPMUL(p_sfpu::LREG3, p_sfpu::LREG7, p_sfpu::LCONST_0, p_sfpu::LREG3, 0);
+    TTI_SFPSTORE(p_sfpu::LREG3, 0, ADDR_MOD_7, off);
+}
+
+template <uint32_t GAP>
+__attribute__((always_inline)) inline void _gate_lut2_rows_() {
+    _gate_lut2_row_<GAP, 0>();
+    _gate_lut2_row_<GAP, 1>();
+    _gate_lut2_row_<GAP, 2>();
+    _gate_lut2_row_<GAP, 3>();
+    _gate_lut2_row_<GAP, 4>();
+    _gate_lut2_row_<GAP, 5>();
+    _gate_lut2_row_<GAP, 6>();
+    _gate_lut2_row_<GAP, 7>();
+}
+
+template <uint32_t V, uint32_t GAP, bool DO_INIT = true>
 ALWI void _gate_poly_pack_nostall_(uint32_t ip) {
-    _sig_init_<V>();
+    if constexpr (DO_INIT) {
+        if constexpr (V == 3) {
+            _gate_lut2_init_();
+        } else {
+            _sig_init_<V>();
+        }
+    }
     math::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(ip);
     TTI_STALLWAIT(p_stall::STALL_SFPU, p_stall::CFGEXU);
 #pragma GCC unroll 0
     for (int face = 0; face < 4; face++) {
-        _sig_rows_<V, true, GAP * 32>();
+        if constexpr (V == 3) {
+            _gate_lut2_rows_<GAP>();
+        } else {
+            _sig_rows_<V, true, GAP * 32>();
+        }
         math::inc_dst_addr<8>();
         math::inc_dst_addr<8>();
     }
@@ -225,9 +277,9 @@ ALWI void sigmoid_poly_tiles_pack_nostall(uint32_t idst0) {
 }
 
 #ifdef GATE_PACK_THREAD
-template <uint32_t V, uint32_t GAP>
+template <uint32_t V, uint32_t GAP, bool DO_INIT = true>
 ALWI void gate_poly_tile_pack_nostall(uint32_t ip) {
-    PACK((ckernel::sfpu::_gate_poly_pack_nostall_<V, GAP>(ip)));
+    PACK((ckernel::sfpu::_gate_poly_pack_nostall_<V, GAP, DO_INIT>(ip)));
 }
 #endif
 
