@@ -18574,10 +18574,9 @@ class ConditionedTransitionBlock(Module):
         account_state.register(self.drop)
 
     def drop(self):
-        if self._s_o is not None:
-            ttnn.deallocate(self._s_o)
-            self._s_o = None
-        self._s_o_src = None
+        """Free the kept atom transition output gate (`tt_bio.account_state`)."""
+        account_state.free(self._s_o)
+        self._s_o = self._s_o_src = None
         self._s_o_sig = False
 
     def _w123(self):
@@ -22094,14 +22093,11 @@ class DiffusionModule(TorchWrapper):
             self.module.release_steps()
             self._clear_cached_attrs(self.module, ("_s_conditioned", "_c_reshaped"))
             for layer in self.module.encoder.layers + self.module.decoder.layers:
-                self._clear_cached_attrs(layer, ("s_o",))
-                layer._s_o_src = None
+                layer.drop()
                 layer.transition.drop()
                 for adaln in (layer.adaln, layer.transition.adaln):
-                    # The pair is owned by the memo; `_s_memo_src` is the caller's `s`
-                    # (`_c_reshaped`, freed just above) so it is dropped, never deallocated.
-                    self._clear_cached_attrs(adaln, ("_s_memo",))
-                    adaln._s_memo_src = None
+                    # Drops `_s_memo`, `_sig_memo` and `_s_memo_src` together (`AdaLN.drop`).
+                    adaln.drop()
 
 
 class MSAModule(TorchWrapper):
@@ -22787,7 +22783,10 @@ class InputAtomEncoderDevice:
         n_tokens = feats["atom_to_token"].shape[-1]
         q = self.transformer(q_tt, c_tt, bias, gather, large_seq_len=n_tokens > SEQ_LEN_MORE_CHUNKING)
         for layer in self.transformer.layers:   # each keeps its gate keyed by c_tt: one fold's, freed here
-            layer.s_o = layer._s_o_src = None
+            layer.drop()
+            layer.transition.drop()
+            layer.adaln.drop()
+            layer.transition.adaln.drop()
         ttnn.deallocate(bias)
         ttnn.deallocate(c_tt)
         q = ttnn.reshape(q, (B, N, D))
