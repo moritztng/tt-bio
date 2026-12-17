@@ -87,7 +87,6 @@ def main() -> int:
         TL.STATS[:] = [0] * len(TL.STATS)
         TL.REJECTS.clear()
         TST.STATS[:] = [0] * len(TST.STATS)
-        TST.REJECTS.clear()
         try:
             # warmup 1 fold
             torch.manual_seed(0)
@@ -106,13 +105,15 @@ def main() -> int:
                 ttnn.synchronize_device(dev)
                 dt = time.perf_counter() - t0
             r0 = res[0]
-            coords = r0.get("sample_atom_coords") if isinstance(r0, dict) else getattr(r0, "sample_atom_coords", None)
+            coords = r0.get("coords") if isinstance(r0, dict) else getattr(r0, "coords", None)
+            if coords is None:
+                coords = r0.get("sample_atom_coords") if isinstance(r0, dict) else getattr(r0, "sample_atom_coords", None)
             if hasattr(coords, "cpu"):
                 coords = coords.float().cpu().numpy()
             return dict(
                 name=name, overrides=overrides, b=a.b, total_s=round(dt, 4), s_per_fold=round(dt / a.b, 4),
                 clock=clk.line(), tl_stats=list(TL.STATS), tl_rejects=dict(TL.REJECTS),
-                tst_stats=list(TST.STATS), tst_rejects=dict(TST.REJECTS),
+                tst_stats=list(TST.STATS),
                 coords_sha=_digest(coords) if coords is not None else None,
             )
         finally:
@@ -125,7 +126,9 @@ def main() -> int:
     out = {
         "base": run_arm("base", {}),
         "l1_hp_only": run_arm("l1_hp_only", {"L1_NO_HP": False}),
-        "cand": run_arm("cand", cand_over),
+        "cand_hp": run_arm("cand_hp", cand_over),
+        "cand_sp2_nohp": run_arm("cand_sp2_nohp", {**cand_over, "L1_NO_HP": True, "SPLIT": 2}),
+        "cand_sp2_hp": run_arm("cand_sp2_hp", {**cand_over, "L1_NO_HP": False, "SPLIT": 2}),
     }
     Path(a.out).parent.mkdir(parents=True, exist_ok=True)
     Path(a.out).write_text(json.dumps(out, indent=1, default=str) + "\n")
