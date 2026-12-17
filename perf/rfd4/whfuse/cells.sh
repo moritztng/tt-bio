@@ -18,7 +18,7 @@ export TT_VISIBLE_DEVICES=\$CHIP
 R=\$HOME/rfn/rfn-wh-fuse; T=\$R/trees/t$SHA; P=\$HOME/spd/bat-lever; o=\$R/out/$1
 [ -f \$o/ok ] && exit 0
 mkdir -p \$o
-grep '"batch": 4' \$R/out/t2pk352b/t2pk.jsonl 2>/dev/null | grep -q '"bit_equal": true' || { touch \$o/gated; exit 0; }
+grep '"batch": 4' \$R/out/t2pk352c/t2pk.jsonl 2>/dev/null | grep -q '"bit_equal": true' || { touch \$o/gated; exit 0; }
 [ -e \$o/runs.jsonl ] && mv \$o \$o.partial-\$(date +%s) && mkdir -p \$o
 TREE=\$T bash \$R/run_cell.sh \$CHIP \$o/cell 880 -- bash -c "cd \$o && TT_BIO_LEVERS='$2' TT_BIO_CACHE=\$P/cache BOLTZ_CACHE=\$P/cache HF_HOME=\$P/cache/huggingface PYTHONPATH=\$T:\$T/perf python \$T/perf/rfd4/fair/run.py --spec $S336 --weights nvidia/RFD4-Proteina --out \$o --part wh --shared-box --batch 4 --batches 2 --seed 1010"
 r=\$?; [ \$r = 0 ] && touch \$o/ok; exit \$r
