@@ -25,6 +25,7 @@ from . import pwa_heads as _pwa_heads
 from . import pair_transpose as _pair_tr
 from . import triatt_sdpa as _triatt_sdpa
 from . import triatt_sdpa_tail as _triatt_sdpa_tail
+from . import opm_small as _opm_small
 from . import dest_guard as _dest_guard
 from . import trimul_tail as _trimul_tail
 from . import mm_generic as _mm_generic
@@ -19736,6 +19737,55 @@ class OuterProductMean(Module):
         self.o_weight = self.torch_to_tt("proj_o.weight")
         self.o_bias = self.torch_to_tt("proj_o.bias")
         self._o_folded: dict[tuple[int, int], ttnn.Tensor] = LazyWeights()
+        self._o_bias_rep: ttnn.Tensor | None = None
+
+    def _bias_rep(self, c_z: int) -> ttnn.Tensor:
+        """`proj_o.bias` replicated across 32 tile rows (`[32, c_z]` TILE_LAYOUT) for `opm_small`."""
+        b = self._o_bias_rep
+        if b is None:
+            rm = ttnn.to_layout(ttnn.reshape(self.o_bias, (1, c_z)), ttnn.ROW_MAJOR_LAYOUT)
+            rep = ttnn.repeat(rm, (32, 1))
+            ttnn.deallocate(rm)
+            b = ttnn.to_layout(rep, ttnn.TILE_LAYOUT)
+            ttnn.deallocate(rep)
+            self._o_bias_rep = b
+        return b
+
+    def _small_depth_kernel(self, a: ttnn.Tensor, b: ttnn.Tensor, n_msa: int | None,
+                            residual: ttnn.Tensor | None = None,
+                            residual_inplace: bool = False) -> ttnn.Tensor | None:
+        """Fused Blackhole `opm_small` contraction + bias (+ optional residual), or None to fall back."""
+        if a.device() is None or self.o_bias is None or ops.taping():
+            return None
+        S, I, C = a.shape
+        _, J, D = b.shape
+        if D != 32 or not (1 <= S <= OPM_SMALL_DEPTH_MAX):
+            return None
+        w = self._proj_o_folded(C, D)
+        c_z = w.shape[1] // D
+        if _opm_small.eligible(b, None, self.o_bias, residual, S, I, J, c_z) is not None:
+            return None
+        scale = 1.0 / (n_msa if n_msa is not None else S)
+        br = self._bias_rep(c_z)
+        bias_t = ttnn.multiply(br, scale) if self.scale_bias else br
+        a2 = ttnn.multiply(ttnn.reshape(a, (S * I, C)), scale)
+        A = ttnn.matmul(a2, w, compute_kernel_config=self.compute_kernel_config, core_grid=CORE_GRID_MAIN)
+        ttnn.deallocate(a2)
+        A = ttnn.to_layout(A, ttnn.ROW_MAJOR_LAYOUT)
+        A = ttnn.reshape(A, (S, I, D, c_z))
+        A = ttnn.to_layout(A, ttnn.TILE_LAYOUT)
+        z_out = _opm_small.run(
+            b, A, bias_t, residual, S, I, J, c_z,
+            compute_kernel_config=self.compute_kernel_config,
+            in_place=residual_inplace,
+        )
+        ttnn.deallocate(A)
+        if self.scale_bias:
+            ttnn.deallocate(bias_t)
+        if z_out is not None:
+            ttnn.deallocate(a)
+            ttnn.deallocate(b)
+        return z_out
 
     def _proj_o_folded(self, C: int, D: int) -> ttnn.Tensor:
         """`proj_o` as [C, D * c_z]. Its row index is `c * D + d`, so this is a plain
@@ -19830,7 +19880,8 @@ class OuterProductMean(Module):
         return ttnn.reshape(out, (1, *out.shape))
 
     def __call__(self, x: ttnn.Tensor, msa_mask: ttnn.Tensor | None = None,
-                 n_msa: float | None = None, residual: ttnn.Tensor | None = None) -> ttnn.Tensor:
+                 n_msa: float | None = None, residual: ttnn.Tensor | None = None,
+                 residual_inplace: bool = False) -> ttnn.Tensor:
         """The outer product mean of `x`, or `residual + it` when a residual [1, I, J, c_z] is given.
 
         With a residual each output row block is added to its own rows and a blocked join frees
@@ -19843,8 +19894,18 @@ class OuterProductMean(Module):
         # path consumes the chunks directly, and since only the c=32 projections are concatenated
         # the join costs 1/4 of what joining the c_m tensor would.
         x_chunks = x if isinstance(x, list) else None
+        x_sliced = None
         if x_chunks is None:
             x = ttnn.reshape(x, tuple(x.shape)[1:])
+            # A bucket-padded shallow alignment (e.g. single-sequence padded to MSA_PAD_LADDER=32
+            # with msa_rows_mask(n_msa, padded) of shape (padded, 1, 1)) has only n_msa live rows;
+            # the tail rows are zeroed by msa_mask inside project_ab. Slicing to [:n_msa] routes
+            # directly into `_small_depth` instead of materializing [I, J, C*D] over dead zero rows.
+            if (_OPM_SMALL_DEPTH and isinstance(n_msa, int)
+                    and 0 < n_msa <= OPM_SMALL_DEPTH_MAX and msa_mask is not None
+                    and tuple(msa_mask.shape) == (x.shape[0], 1, 1) and x.shape[0] > n_msa):
+                x_sliced = x = x[:n_msa]
+                msa_mask = None
 
         def project_ab(xc, maskc):
             """layer_norm + the two c=32 projections. Every op here is per MSA row (norm over
@@ -20059,16 +20120,24 @@ class OuterProductMean(Module):
                 OPM_ROW_STATS["join_split"] += 1
                 depth_parts, S, I, C, D, J = project_depth_parts(depth_slices())
                 a = b = None
+        if x_sliced is not None:
+            ttnn.deallocate(x_sliced)
         if depth_parts is None and dims is None:
             OPM_SMALL_DEPTH_STATS[0] += 1
+            z = self._small_depth_kernel(a, b, n_msa, residual=residual,
+                                         residual_inplace=residual_inplace)
+            if z is not None:
+                return z
             z = self._small_depth(a, b, n_msa)
             if residual is None:
                 return z
-            # In-place into the freshly allocated `z` (never mutating `residual`): avoids holding
-            # residual + z + (residual + z) = 3 full pair tensors at once (3 x 1.69 GiB at 1536
-            # tokens c_z=384, where OpenDDE single-sequence hit DRAM fragmentation at trunk 1/10).
-            # Bit-exact (floating-point addition is commutative) and safe under taping.
+            # In-place into the freshly allocated `z` (never mutating `residual`, unless caller
+            # explicitly opted into `residual_inplace`): avoids holding residual + z + (residual + z).
             if residual.dtype == z.dtype and tuple(residual.shape) == tuple(z.shape):
+                if residual_inplace:
+                    ttnn.add_(residual, z)
+                    ttnn.deallocate(z)
+                    return residual
                 return ttnn.add_(z, residual)
             return ttnn.add(residual, z)
         if depth_parts is None:
@@ -20244,6 +20313,10 @@ class OuterProductMean(Module):
                 out = ttnn.reshape(out, (rows, J, out.shape[-1]))
             if residual is not None:
                 r = ttnn.reshape(residual, tuple(residual.shape)[1:])
+                if residual_inplace and rows == I:
+                    out_r = ttnn.add_(r, out)
+                    ttnn.deallocate(out)
+                    return out_r
                 out_r = ttnn.add(r if rows == I else r[i0:i1], out)
                 ttnn.deallocate(out)
                 out = out_r
@@ -20428,14 +20501,14 @@ class MSALayer(Module):
                     ttnn.deallocate(p)
             m = ttnn.reallocate(m)
             dram_peak("msalayer chunked: rows joined")
-            z = ttnn.add_(z, self.outer_product_mean(m, msa_mask, n_msa))
+            z = self.outer_product_mean(m, msa_mask, n_msa, residual=z, residual_inplace=True)
             dram_peak("msalayer chunked: opm")
         else:
             m = ttnn.add_(m, self.pair_weighted_averaging(m, z, attn_mask))
             dram_peak("msalayer whole: pwa")
             m = ttnn.add_(m, self.msa_transition(m))
             dram_peak("msalayer whole: transition")
-            z = ttnn.add_(z, self.outer_product_mean(m, msa_mask, n_msa))
+            z = self.outer_product_mean(m, msa_mask, n_msa, residual=z, residual_inplace=True)
             dram_peak("msalayer whole: opm")
 
         z = self.pairformer_layer(
@@ -21934,6 +22007,7 @@ class TrunkRecycle:
         self.z_norm_weight = w(z_norm.weight)
         self.z_norm_bias = w(z_norm.bias)
         self.z_recycle_weight = w(z_recycle.weight, transpose=True)
+        self._z_zero_delta_tt = None
 
     def _branch(self, x, norm_weight, norm_bias, recycle_weight, init):
         x_norm = ttnn.layer_norm(
@@ -21957,9 +22031,35 @@ class TrunkRecycle:
     def z_branch(self, z, z_init):
         return self._branch(z, self.z_norm_weight, self.z_norm_bias, self.z_recycle_weight, z_init)
 
+    def z_branch_from_zeros(self, z_init):
+        """`z_init + z_recycle(z_norm(0))` via a cached `[1, 1, 1, c_z]` constant (bit-exact)."""
+        delta = self._z_zero_delta_tt
+        if delta is None:
+            c_z = int(self.z_norm_bias.shape[-1])
+            z0 = ttnn.zeros([1, 1, 1, c_z], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT,
+                            device=self.z_norm_bias.device())
+            zn = ttnn.layer_norm(
+                z0,
+                weight=self.z_norm_weight,
+                bias=self.z_norm_bias,
+                epsilon=1e-5,
+                compute_kernel_config=self.compute_kernel_config,
+            )
+            ttnn.deallocate(z0)
+            delta = ttnn.linear(
+                zn,
+                self.z_recycle_weight,
+                compute_kernel_config=self.compute_kernel_config,
+                core_grid=CORE_GRID_MAIN,
+            )
+            ttnn.deallocate(zn)
+            self._z_zero_delta_tt = delta
+        return ttnn.add(z_init, delta)
+
     def __call__(self, s, z, s_init, z_init):
         s_out = self._branch(s, self.s_norm_weight, self.s_norm_bias, self.s_recycle_weight, s_init)
-        return s_out, self.z_branch(z, z_init)
+        z_out = self.z_branch_from_zeros(z_init) if z is None else self.z_branch(z, z_init)
+        return s_out, z_out
 
 
 def free(*tensors):
@@ -23329,7 +23429,8 @@ class TrunkModule(TorchWrapper):
         # s = s_init + s_recycle(s_norm(s)); z = z_init + z_recycle(z_norm(z))
         s_rec, z_rec = self.recycle(s, z, st["s_init_tt"], st["z_init_tt"])
         ttnn.deallocate(s)
-        ttnn.deallocate(z)
+        if z is not None:
+            ttnn.deallocate(z)
 
         # token distances (BoltzGen only, before templates, mirrors host):
         # z_rec = z_rec + token_distance_module(z_rec)
@@ -23382,9 +23483,12 @@ class TrunkModule(TorchWrapper):
                                 z_init_build)
         seq_len = st["seq_len"]
 
-        # Filled on the card: the pair's zeros built and tilized on the host cost 0.2 s a fold at 512 aa.
-        s, z = (ttnn.zeros(list(st[k].shape), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT,
-                           device=self.tt_device) for k in ("s_init_tt", "z_init_tt"))
+        # Cycle 0 starts from zero s and z. Passing z=None lets TrunkRecycle add its cached 1D
+        # z_recycle(z_norm(0)) constant instead of filling and scanning a full [1,S,S,c_z] zero
+        # pair tensor (bit-exact, ~43 ms/fold at 512 aa). `s` stays materialized (~384 KB).
+        s = ttnn.zeros(list(st["s_init_tt"].shape), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT,
+                       device=self.tt_device)
+        z = None
         # Tick the live view once per recycling iteration, mirroring the host
         # fallback loop in Boltz2.forward — the resident loop runs entirely on
         # device, so without this the bar sits at "Trunk 0/N" then jumps to the
