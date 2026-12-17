@@ -3747,7 +3747,7 @@ def sdpa32_chunk(n: int) -> int | None:
     return next((c for c in (256, 128, 192) if n % c == 0), None)
 
 
-def _sdpa32_chunks(dev, B: int, heads: int, n: int):
+def _sdpa32_chunks(dev, B: int, heads: int, n: int, apb_bf16: bool = False):
     """(q chunk, k chunk, grid) for `_sdpa32` / `_sdpa32_fused`: the `sdpa32_chunk` of the token axis.
 
     On Wormhole the PV product accumulates k_chunk / 32 tiles in the fp32 dest, which writes an
@@ -3765,6 +3765,10 @@ def _sdpa32_chunks(dev, B: int, heads: int, n: int):
     g = dev.compute_with_storage_grid_size()
     big = sdpa32_chunk(n)
     k_chunk = 32 if dev.arch() == ttnn.Arch.WORMHOLE_B0 and not (lever("dit_kc") or lever("dit_kl1")) else big
+    # Blackhole pairformer APB (B=1, H=16, n<=768): q_chunk=64 fills 64-96 cores unboxed with the
+    # same k_chunk (bit-exact) and avoids box-split's extra dispatch/synchronization overhead.
+    if apb_bf16 and dev.arch() != ttnn.Arch.WORMHOLE_B0 and big == 256 and n <= 768:
+        return 64, k_chunk, (g.x, g.y), None
     cores = g.x * g.y
 
     def rows(chunk):
@@ -3847,7 +3851,7 @@ _RECENTRE_E: dict = {}
 
 
 def _sdpa32_fused(qkv, mask, scale: float, heads: int, out_dtype=ttnn.float32, ckc=None,
-                  memory_config=None, out_w=None) -> ttnn.Tensor:
+                  memory_config=None, out_w=None, apb_bf16: bool = False) -> ttnn.Tensor:
     """`_sdpa32` read straight out of a fused `[S, 1, N, 3 * heads * DH]` qkv projection, written
     `[S, 1, N, heads * DH]`: what nlp_create_qkv_heads, `_sdpa32` and nlp_concat_heads give, as one
     program and the same arithmetic (`sdpa_generic.qkv_fused_kernel_dir`). `memory_config` places the
@@ -3856,7 +3860,7 @@ def _sdpa32_fused(qkv, mask, scale: float, heads: int, out_dtype=ttnn.float32, c
     S, _, n, w = (int(d) for d in qkv.shape)
     assert sdpa32_chunk(n) and int(mask.shape[-1]) == n, ("_sdpa32 wants the token axis padded by sdpa32_rows", qkv.shape, mask.shape)
     dev = qkv.device()
-    chunk, k_chunk, grid, boxes = _sdpa32_chunks(dev, S, heads, n)
+    chunk, k_chunk, grid, boxes = _sdpa32_chunks(dev, S, heads, n, apb_bf16=apb_bf16)
     # `out_dtype` bf16 (dit_fuse): the packer writes the result bf16, no typecast program after it.
     # `out_w`: heads * DH when the row carries more than q, k, v (apb_qkvg's gate columns after them).
     out = ttnn.allocate_tensor_on_device(ttnn.Shape([S, 1, n, out_w or w // 3]), out_dtype,
@@ -15907,7 +15911,7 @@ class AttentionPairBias(Module):
                  _sdpa32_fused(ttnn.unsqueeze(qkv, 1), z, self.head_dim ** -0.5, self.n_heads,
                                out_dtype=ttnn.bfloat16,
                                ckc=_SDPA32_CKC if (apb_bf16 or lever("dit_qkvf_h4")) else _DIT_QKVF_CKC,
-                               memory_config=o_mc))
+                               memory_config=o_mc, apb_bf16=apb_bf16))
         if self.recentre:
             # The output is the padded head lanes, so the ones lane `enable_recentre` put in V is there.
             o = self._recentre(o, qkv=ttnn.unsqueeze(qkv, 1), v_off=2 * hp, gate=gate,
@@ -15979,7 +15983,9 @@ class AttentionPairBias(Module):
         x = self._gres(o, o_weight, gres, self.compute_kernel_config,
                        bool(getattr(self.compute_kernel_config, "fp32_dest_acc_en", False)))
         if x is None:
-            out_mc = ttnn.L1_MEMORY_CONFIG if (l1_o and self.atom_level) else None
+            l1_s_out = (not is_wormhole() and len(s.shape) == 3 and not self.token_dit
+                        and int(o.shape[0]) * int(o.shape[1]) <= 1024)
+            out_mc = ttnn.L1_MEMORY_CONFIG if (l1_o and (self.atom_level or l1_s_out)) else None
             x = ttnn.linear(
                 o, o_weight, compute_kernel_config=self.compute_kernel_config,
                 core_grid=CORE_GRID_MAIN,
@@ -16839,11 +16845,16 @@ class Transition(Module):
             # Not on Wormhole: there this fc3 accumulates K blocks of 8 in an fp32 dest, and HiFi2 moves one
             # element of 1.9M by 9.5e-7 (pair 736, b8fid_check --repeat 3, deterministic either way).
             ckc = self.compute_kernel_config
+            fc3_mc = (ttnn.L1_MEMORY_CONFIG
+                      if (not is_wormhole() and not ops.taping() and len(x.shape) == 3
+                          and _tape_mc == ttnn.L1_MEMORY_CONFIG
+                          and int(x.shape[0]) * int(x.shape[1]) <= 1024)
+                      else ttnn.DRAM_MEMORY_CONFIG)
             x_dram = _transition_linear(
                 "fc3", x, self.fc3_weight,
                 compute_kernel_config=ckc if is_wormhole() else bfp8_fidelity(ckc, x, self.fc3_weight),
                 dtype=dtype,
-                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                memory_config=fc3_mc,
             )
             ttnn.deallocate(x)
             return x_dram
@@ -19331,7 +19342,7 @@ class PairWeightedAveraging(Module):
             not depend on the MSA depth and a chunked path computes it once for every block."""
             return _softmax_over_tokens(_proj_z(self.z_weight[:, i : i + 1]))
 
-        def token_weights():
+        def token_weights(as_tensor: bool = False):
             """Every head's token softmax, from ONE projection of the pair tensor.
 
             Bit-exact against the per-head loop, not approximately: `proj_z` is [c_z, n_heads]
@@ -19357,6 +19368,8 @@ class PairWeightedAveraging(Module):
                 b = sm
             else:
                 b = _softmax_over_tokens(_proj_z(self.z_weight))
+            if as_tensor:
+                return b
             out = [b[i:i + 1] for i in range(self.n_heads)]
             ttnn.deallocate(b)
             return out
@@ -19407,6 +19420,17 @@ class PairWeightedAveraging(Module):
         cache[_device_generation] = packed
         return packed
 
+    def _fused_weights_t(self, packed):
+        """Cached `[1, out, in]` transposes of `_fused_weights()` for `_heads_cmajor`."""
+        cache = self.__dict__.setdefault("_fused_wt", LazyWeights())
+        cached = cache.get(_device_generation)
+        if cached is not None:
+            return cached
+        wt = tuple(ttnn.unsqueeze(ttnn.transpose(w, -2, -1), 0) for w in packed)
+        cache.clear()
+        cache[_device_generation] = wt
+        return wt
+
     def _heads_fused(self, mc, ws, packed):
         """Every head of `mc` [rows, tokens, c_m] against the token weights `ws`, summed into
         [rows, tokens, c_m]: the per-head loop's algebra with the heads batched (see
@@ -19433,12 +19457,13 @@ class PairWeightedAveraging(Module):
         if (_PWA_CMAJOR and self.head_dim == S
                 and 3 * blk * H * S * int(mc.shape[-1]) * 2 <= PWA_DEPTH_BUDGET_BYTES):
             w_cat = ws if isinstance(ws, ttnn.Tensor) else ttnn.concat(list(ws), dim=0)
-            reps = [ttnn.repeat(ttnn.unsqueeze(ttnn.transpose(w, -2, -1), 0), (blk, 1, 1))
-                    for w in packed]
-            parts = [self._heads_cmajor(mc[r:min(r + blk, rows)], w_cat, reps, lin)
+            wt = self._fused_weights_t(packed)
+            reps = wt if blk == 1 else [ttnn.repeat(w, (blk, 1, 1)) for w in wt]
+            parts = [self._heads_cmajor(mc if rows <= blk else mc[r:min(r + blk, rows)], w_cat, reps, lin)
                      for r in range(0, rows, blk)]
-            for w in reps:
-                ttnn.deallocate(w)
+            if reps is not wt:
+                for w in reps:
+                    ttnn.deallocate(w)
             if w_cat is not ws:
                 ttnn.deallocate(w_cat)
         elif rows > blk:
@@ -19690,13 +19715,16 @@ class PairWeightedAveraging(Module):
                 PWA_FUSED_STATS[0] += 1
                 if ws:
                     return self._heads_fused(mc, ws, packed)
-                own = (token_weights() if self._batch_head_weights()
+                own = (token_weights(as_tensor=True) if self._batch_head_weights()
                        else [token_weight(i) for i in range(self.n_heads)])
                 try:
                     return self._heads_fused(mc, own, packed)
                 finally:
-                    for w in own:
-                        ttnn.deallocate(w)
+                    if isinstance(own, ttnn.Tensor):
+                        ttnn.deallocate(own)
+                    else:
+                        for w in own:
+                            ttnn.deallocate(w)
             PWA_FUSED_STATS[1] += 1
             acc = None
             own = token_weights() if (not ws and self._batch_head_weights()) else None
@@ -20704,6 +20732,19 @@ class MSA(Module):
                 compute_kernel_config=self.compute_kernel_config,
                 core_grid=CORE_GRID_MAIN,
             )
+        # A bucket-padded shallow alignment (e.g. single-sequence padded to MSA_PAD_LADDER=32 with
+        # msa_rows_mask(n_msa, padded) of shape (padded, 1, 1)) has only n_msa live rows; every op
+        # in PairWeightedAveraging and msa_transition is per-row along dim 1, and OuterProductMean
+        # zeroes/drops tail rows. Slicing before the MSA blocks avoids 32x wasted PWA + transition
+        # work when n_msa is small (or tile-aligned, leaving OPM's contraction axis unpadded).
+        if (not ops.taping() and isinstance(n_msa, int)
+                and 0 < n_msa < int(m.shape[1])
+                and (n_msa <= OPM_SMALL_DEPTH_MAX or n_msa % 32 == 0)
+                and msa_mask is not None and tuple(msa_mask.shape) == (int(m.shape[1]), 1, 1)):
+            m_full = m
+            m = m[:, :n_msa]
+            ttnn.deallocate(m_full)
+            msa_mask = None
         m = ttnn.add_(
             m,
             ttnn.linear(
@@ -20717,6 +20758,7 @@ class MSA(Module):
         for i, block in enumerate(self.blocks):
             z, m = block(z, m, mask, attn_mask, msa_mask, n_msa)
             dram_peak(f"msa block {i} done")
+        ttnn.deallocate(m)
         return z
 
 

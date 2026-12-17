@@ -63,8 +63,8 @@ def permute_back_pk(x, out, grid, c_off=0):
     wg = WG if WG is not None else (1 if is_wormhole() or l1_out else 4)
     rr = 1 if (not RR and WG is None and not is_wormhole() and l1_out) else RR
     # The accessor args differ by buffer type (DRAM / L1) and bank layout, so the memory configs are part of the key.
-    key = (B, C, N, H, c_off, tuple(grid), str(x.dtype), str(out.dtype), str(x.memory_config()), str(out.memory_config()), ABL, OUT_TILES,
-           WB, ORD, rr, wg)
+    key = (x.device().id(), B, C, N, H, c_off, tuple(grid), str(x.dtype), str(out.dtype),
+           str(x.memory_config()), str(out.memory_config()), ABL, OUT_TILES, WB, ORD, rr, wg)
     entry = _CACHE.get(key)
     if entry is None:
         gx, gy = grid
@@ -94,11 +94,16 @@ def permute_back_pk(x, out, grid, c_off=0):
             config=ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=False))
         cbs = [_cb(0, core_grid, 16, x.dtype), _cb(1, core_grid, 32), _cb(2, core_grid, 32),
                _cb(16, core_grid, OUT_TILES if wg == 1 else 2 * 32 * wg, out.dtype)]
-        entry = _CACHE[key] = ([reader, writer, compute], cbs)
-    kernels, cbs = entry
-    kernels[0].common_runtime_args = [x.buffer_address()]
-    kernels[1].common_runtime_args = [out.buffer_address()]
-    ttnn.generic_op([x, out], ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs))
+        entry = _CACHE[key] = {"kernels": [reader, writer, compute], "cbs": cbs}
+    addrs = (x.buffer_address(), out.buffer_address())
+    pd = MG.bound_descriptor(entry, addrs)
+    if pd is None:
+        kernels = entry["kernels"]
+        kernels[0].common_runtime_args = [addrs[0]]
+        kernels[1].common_runtime_args = [addrs[1]]
+        pd = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=entry["cbs"])
+        MG.remember_bound(entry, addrs, pd)
+    ttnn.generic_op([x, out], pd)
     return out
 
 
@@ -115,7 +120,7 @@ def tile_rows(x, out, grid):
     """out[0, i, j, p*32 + q] = x[0, i*32 + p, j*32 + q]: every 32x32 tile of x becomes one row of 1024."""
     assert tile_rows_ok(x, out)
     R, L = int(out.shape[1]), int(out.shape[2])
-    key = ("rows", R, L, tuple(grid), str(x.memory_config()), str(out.memory_config()), OUT_TILES, WB)
+    key = ("rows", x.device().id(), R, L, tuple(grid), str(x.memory_config()), str(out.memory_config()), OUT_TILES, WB)
     entry = _CACHE.get(key)
     if entry is None:
         gx, gy = grid
@@ -144,9 +149,14 @@ def tile_rows(x, out, grid):
             compile_time_args=[0, 0, 0, 0], runtime_args=cp,
             config=ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=False))
         cbs = [_cb(0, core_grid, 16), _cb(1, core_grid, 32), _cb(16, core_grid, OUT_TILES)]
-        entry = _CACHE[key] = ([reader, writer, compute], cbs)
-    kernels, cbs = entry
-    kernels[0].common_runtime_args = [x.buffer_address()]
-    kernels[1].common_runtime_args = [out.buffer_address()]
-    ttnn.generic_op([x, out], ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs))
+        entry = _CACHE[key] = {"kernels": [reader, writer, compute], "cbs": cbs}
+    addrs = (x.buffer_address(), out.buffer_address())
+    pd = MG.bound_descriptor(entry, addrs)
+    if pd is None:
+        kernels = entry["kernels"]
+        kernels[0].common_runtime_args = [addrs[0]]
+        kernels[1].common_runtime_args = [addrs[1]]
+        pd = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=entry["cbs"])
+        MG.remember_bound(entry, addrs, pd)
+    ttnn.generic_op([x, out], pd)
     return out

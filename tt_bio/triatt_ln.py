@@ -469,11 +469,15 @@ def _launch(x, w, ln_w, ln_b, outs, grid, ckc, eps, H, MT, tag, plan, cols=None,
     if entry is None:
         entry = _CACHE[key] = _build(x, w, ln_w, ln_b, outs, grid, ckc, eps, H, MT, tr, g, nw,
                                      cols, hm, mb, mcast, r_pace, bg_cpu)
-    reader, writer, _ = entry["kernels"]
-    reader.common_runtime_args = [x.buffer_address(), w.buffer_address(), ln_w.buffer_address(),
-                                  ln_b.buffer_address()] + entry.get("mc", [])
-    writer.common_runtime_args = [o.buffer_address() for o in outs]
-    pd = ttnn.ProgramDescriptor(kernels=entry["kernels"], semaphores=entry["sems"], cbs=entry["cbs"])
+    addrs = (x.buffer_address(), w.buffer_address(), ln_w.buffer_address(), ln_b.buffer_address(),
+             *(o.buffer_address() for o in outs))
+    pd = MG.bound_descriptor(entry, addrs)
+    fresh = pd is None
+    if fresh:
+        reader, writer, _ = entry["kernels"]
+        reader.common_runtime_args = list(addrs[:4]) + entry.get("mc", [])
+        writer.common_runtime_args = list(addrs[4:])
+        pd = ttnn.ProgramDescriptor(kernels=entry["kernels"], semaphores=entry["sems"], cbs=entry["cbs"])
     try:
         ttnn.generic_op([x, w, ln_w, ln_b] + outs, pd)
     except RuntimeError as exc:
@@ -484,6 +488,8 @@ def _launch(x, w, ln_w, ln_b, outs, grid, ckc, eps, H, MT, tag, plan, cols=None,
         for o in outs:
             ttnn.deallocate(o)
         return _reject("cb_clash", x)
+    if fresh:
+        MG.remember_bound(entry, addrs, pd)
     STATS[0] += 1
     if H:
         return tuple(outs[:3]), outs[3], outs[4]

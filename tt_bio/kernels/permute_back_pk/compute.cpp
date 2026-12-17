@@ -66,13 +66,13 @@ void kernel_main() {
         constexpr bool tr = TR && !(ABL & 8);
         constexpr uint32_t tz_cb = tr ? t_cb : out_cb;
         if constexpr (X8) reconfig_data_format_srca(rm_cb);
-        tilize_init(rm_cb, 1, tz_cb);
-        for (uint32_t i = 0; i < 32; ++i) {
-            cb_wait_front(rm_cb, 1);
-            cb_reserve_back(tz_cb, 1);
-            tilize_block(rm_cb, 1, tz_cb);
-            cb_push_back(tz_cb, 1);
-            cb_pop_front(rm_cb, 1);
+        tilize_init(rm_cb, 8, tz_cb);
+        for (uint32_t i = 0; i < 32; i += 8) {
+            cb_wait_front(rm_cb, 8);
+            cb_reserve_back(tz_cb, 8);
+            tilize_block(rm_cb, 8, tz_cb);
+            cb_push_back(tz_cb, 8);
+            cb_pop_front(rm_cb, 8);
         }
         tilize_uninit(rm_cb, tz_cb);
         if constexpr (!tr) continue;
