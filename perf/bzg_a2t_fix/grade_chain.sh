@@ -45,6 +45,6 @@ for c in 0 2; do worker $c > $R/wg_c$c.log 2>&1 & done
 wait $(jobs -p | grep -v "^$GP$"); kill $GP 2>/dev/null
 [ -e $R/STOPPED ] && { log "STOPPED, no grade"; exit 3; }
 cd $G/n0 || exit 1
-$GPY perf/spd/grade.py $R/runC $R/runD --base n0 --test fix --mode normal --data $DATA --out $R/grade_512set_fix.md > $R/grade_512set_fix.log 2>&1
+$GPY perf/spd/grade.py $R/runC/fix $R/runD/fix $G/runC/n0 $G/runD/n0 --base n0 --test fix --mode normal --data $DATA --out $R/grade_512set_fix.md > $R/grade_512set_fix.log 2>&1
 log "grade rc=$?"
 log "GRADE CHAIN DONE"
