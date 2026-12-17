@@ -19,6 +19,10 @@ export OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 OPENBLAS_NUM_THREADS=2
 V=$R/out/sn_verify.json
 log() { echo "$(date -u +%FT%TZ) $*"; }
 
+# leg.sh is a python-script launcher, so this chain runs on its own: check the campaign foreign-use guard
+# here, and grade.sh's own guard covers the long part (every 10 min, stops within 60 s).
+g=$(bash /home/ttuser/bzg/census/guard.sh) || { log "refused: $g"; exit 3; }
+
 log "verify start on chip 28"
 ( cd $T/perf/bzg_triatt_lx && env TT_VISIBLE_DEVICES=28 TT_BIO_LEASE_CARDS=28 \
   TT_BIO_LEASE_HOLDER=worker:bzg-triatt-lx TT_METAL_CACHE=$R/mcache/c28 PYTHONPATH=$T \
