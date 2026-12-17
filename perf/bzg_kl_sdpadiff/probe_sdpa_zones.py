@@ -34,14 +34,20 @@ for p in (ROOT, ROOT / "perf", ROOT / "perf" / "other512", ROOT / "scripts" / "g
     sys.path.insert(0, str(p))
 
 ARMS = {
-    # name: (fidelity, math_approx, exp_approx, q_chunk or None (served), k_chunk or None (served))
-    "base": ("HiFi4", False, False, None, None),
-    "hifi2": ("HiFi2", False, False, None, None),
-    "lofi": ("LoFi", False, False, None, None),
-    "expa": ("HiFi4", False, True, None, None),
-    "approx": ("HiFi4", True, False, None, None),
-    "k512": ("HiFi4", False, False, None, 512),
-    "q128k512": ("HiFi4", False, False, 128, 512),
+    # name: (fidelity, math_approx, exp_approx, q_chunk or None (served), k_chunk or None (served),
+    #        fp32 dest, extra defines)
+    "base": ("HiFi4", False, False, None, None, True, {}),
+    "hifi2": ("HiFi2", False, False, None, None, True, {}),
+    "lofi": ("LoFi", False, False, None, None, True, {}),
+    "expa": ("HiFi4", False, True, None, None, True, {}),
+    "approx": ("HiFi4", True, False, None, None, True, {}),
+    "k512": ("HiFi4", False, False, None, 512, True, {}),
+    "q128k512": ("HiFi4", False, False, 128, 512, True, {}),
+    "q128": ("HiFi4", False, False, 128, None, True, {}),
+    # the bias never leaves DRAM: the reader pushes cb_mask_in without filling it (timing only, output is wrong)
+    "nomask": ("HiFi4", False, False, None, None, True, {"ABLATE_MASK_READ": "1"}),
+    "nomask_lofi": ("LoFi", False, False, None, None, True, {"ABLATE_MASK_READ": "1"}),
+    "dst16": ("HiFi4", False, False, None, None, False, {}),
 }
 
 
@@ -53,7 +59,7 @@ def main() -> int:
     ap.add_argument("--head-dim", type=int, default=64)
     ap.add_argument("--reps", type=int, default=24, help="calls captured in one trace")
     ap.add_argument("--rounds", type=int, default=6)
-    ap.add_argument("--arms", default=",".join(ARMS))
+    ap.add_argument("--arms", default="base,lofi,nomask,nomask_lofi,dst16,q128")
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
 
@@ -97,7 +103,7 @@ def main() -> int:
     flush = lambda: out_path.write_text(json.dumps(out, indent=1) + "\n")  # noqa: E731
 
     def call(name):
-        fid, approx, expa, qc, kc = ARMS[name]
+        fid, approx, expa, qc, kc, f32d, extra = ARMS[name]
         chunk, k_chunk, grid, boxes = T._sdpa32_chunks(dev, B, H, N)
         if qc or kc:
             chunk, k_chunk = qc or chunk, kc or k_chunk
@@ -107,9 +113,9 @@ def main() -> int:
                 boxes = bs[1] if bs else None
         o = ttnn.allocate_tensor_on_device(ttnn.Shape([B, 1, N, H * DH]), ttnn.bfloat16, ttnn.TILE_LAYOUT, dev,
                                            ttnn.L1_MEMORY_CONFIG)
-        ckc = (getattr(ttnn.MathFidelity, fid), approx, True, False)
+        ckc = (getattr(ttnn.MathFidelity, fid), approx, f32d, False)
         SG.sdpa(dev, qkv, qkv, qkv, mask, o, chunk, k_chunk, grid, ckc, scale, qkv_fused=H, boxes=boxes,
-                exp_approx_mode=expa)
+                exp_approx_mode=expa, defines_extra=extra or None)
         return o
 
     kept, traces, info, failed = {}, {}, {}, {}
