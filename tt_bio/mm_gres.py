@@ -91,14 +91,12 @@ def matmul_gate_add(x, w, b, gate, resid, cfg, grid, ckc, memory_config=ttnn.DRA
     # fp32 accumulation into an fp32 stream with no bias: the epilogue runs on the SFPU at fp32 (compute.cpp,
     # MM_GRES_FP32); the FPU path would round the residual to tf32
     fp32 = bool(ck[2]) and resid.dtype == ttnn.float32 and b is None
-    if b is None:
-        b = _zero_row(dev, n)
     shape = [int(d) for d in x.shape][:-1] + [int(w.shape[-1])]
     out = ttnn.allocate_tensor_on_device(ttnn.Shape(shape), out_dtype or resid.dtype, ttnn.TILE_LAYOUT, dev,
                                          memory_config)
     spec = lambda t: (tuple(t.padded_shape), t.dtype, t.memory_config().buffer_type, t.memory_config().memory_layout)
-    key = (spec(x), spec(w), spec(b), spec(resid), spec(g), wt, spec(out), tuple(cfg), tuple(grid),
-           tuple(str(c) for c in ck), fp32, gmt, bool(transpose))
+    key = (spec(x), spec(w), None if b is None else spec(b), spec(resid), spec(g), wt, spec(out), tuple(cfg),
+           tuple(grid), tuple(str(c) for c in ck), fp32, gmt, bool(transpose))
     entry = _CACHE.get(key)
     defs = {"MM_RESID": 1, "MM_GRES": 1, "MM_GRES_GATE_WT": wt, "MM_GRES_GATE_MT": gmt}
     if entry is None:
@@ -109,7 +107,9 @@ def matmul_gate_add(x, w, b, gate, resid, cfg, grid, ckc, memory_config=ttnn.DRA
         entry["cbs"].append(MG._cb(6, core_grid, MG.tile_bytes(g.dtype), cfg[0] * cfg[2], g.dtype))
         compute = entry["kernels"][4]
         compute.kernel_source = str(KERNEL_DIR / "compute.cpp")
-        compute.defines = [("FUSE_BIAS", "1"), ("MM_RESID", "1"), ("MM_GRES", "1")] + ([("MM_GRES_FP32", "1")] if fp32 else [])
+        compute.defines = (([("FUSE_BIAS", "1")] if b is not None else [])
+                           + [("MM_RESID", "1"), ("MM_GRES", "1")]
+                           + ([("MM_GRES_FP32", "1")] if fp32 else []))
         if fp32:
             cfg_c = ttnn.ComputeConfigDescriptor(math_fidelity=ck[0], math_approx_mode=ck[1], fp32_dest_acc_en=True,
                                                  dst_full_sync_en=ck[3])
@@ -128,7 +128,8 @@ def matmul_gate_add(x, w, b, gate, resid, cfg, grid, ckc, memory_config=ttnn.DRA
         entry["pd"] = ttnn.ProgramDescriptor(kernels=entry["kernels"], semaphores=entry["semaphores"], cbs=entry["cbs"])
         entry["extra"] = (resid.buffer_address(), g.buffer_address(), page0)
         _CACHE[key] = entry
-    addrs = (x.buffer_address(), w.buffer_address(), (out.buffer_address(),), b.buffer_address())
+    addrs = (x.buffer_address(), w.buffer_address(), (out.buffer_address(),)) + (
+        (b.buffer_address(),) if b is not None else ())
     extra = (resid.buffer_address(), g.buffer_address(), page0)
     if addrs != entry["addrs"] or extra != entry["extra"]:
         full = (addrs, extra)
