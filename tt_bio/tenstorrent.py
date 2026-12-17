@@ -875,6 +875,11 @@ _FAST_MODE = False
 #   dit_mask_dest   `_sdpa32_fused` copies each k chunk's pair bias into the dest its QK matmul accumulates onto
 #                   (`sdpa_generic` mask_preload), so the mask-add pass over the packed scores does not run and the
 #                   scores round to the score CB once. Not bit-identical (GATED). Off where dit_kl1 swaps the kernel.
+#   dit_bias8       the Boltz-2 token DiT's attention bias staged in bfp8 instead of bf16 (`_finish_bias`). The bias
+#                   is a rollout invariant read whole on every call (67.1 MB at B=8, 512 tokens), and that stream
+#                   is what the call is bound by on Blackhole: halving it is -0.054 ms a call of 0.252. The cast is
+#                   declined for a bias whose first padded-key column is not a multiple of 16, since bfp8 shares an
+#                   exponent per 16 columns and the -1e9 there would flush its block's real biases to zero.
 #   dit_lean        on Blackhole, the token DiT's DRAM-bound projections on blocks that re-read less: dit_gres's two on
 #                   one that reads W once per 8 row tiles at a core's own 3-tile output width, apb_qkvg's at N block 8
 #                   from 1024 rows up (`_DIT_LEAN_BH`), and the Protenix family's hoisted gates written bf16 (the shared
@@ -1144,7 +1149,7 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
           "trimul_t2m", "trimul_t2cm", "dit_fuse", "pair_mm", "ref_memo", "edm_device", "ws_l1acc", "ws_resid", "pib_where", "relp_host",
           "trimul_t2w", "narrow_bw16", "ws_l1dest", "opm_jd", "trimul_gin_hifi2", "trimul_gin_b8",
           "ef2_bit_draw", "ef2_pair_init", "ef2_lm_combine", "ef2_relpos_lookup",
-          "ef2_atom_ffn_split", "dit_hifi2", "dit_qsplit", "dit_qbox", "dit_mask_bf16", "dit_mask_chain", "dit_mask_mcast", "dit_kv_res", "dit_mask_dest", "dit_adaln_m5", "trimul_t1b8", "trimul_t1_c256", "trimul_t1_c384", "trimul_t1_c320", "trimul_t1_c448", "trimul_t1_c512",
+          "ef2_atom_ffn_split", "dit_hifi2", "dit_qsplit", "dit_qbox", "dit_mask_bf16", "dit_mask_chain", "dit_mask_mcast", "dit_kv_res", "dit_mask_dest", "dit_bias8", "dit_adaln_m5", "trimul_t1b8", "trimul_t1_c256", "trimul_t1_c384", "trimul_t1_c320", "trimul_t1_c448", "trimul_t1_c512",
           "dit_shoist", "triatt_ln", "apb_ln", "ws_lofi", "ws_lut2", "ws_chain", "ws_resid2", "ws_hsplit", "dit_kc", "dit_mask16", "trimul_sig6", "trimul_sig_lut2", "trimul_t1_lut2z", "trimul_gin_fuse",
           "dit_cond_jit", "relp_gather", "apb_cat", "dit_qkvf", "trimul_bres", "atomp_dev", "ie_dev", "lm_qk_chain",
           "lm_gate_ng", "lm_sdpa_stock", "lm_ln_stock", "lm_k64", "lm_linear", "triatt_hifi2", "dit_cond_jcat", "triatt_lofi", "triatt_k1", "ef2_atom_rope", "trunk_hifi2", "dit_sigf32",
@@ -1183,7 +1188,7 @@ UNGRADED_LEVERS = frozenset({"atom_mod", "triatt_tail_pg", "trimul_t1b8_near", "
                              "pair_mm", "ref_memo", "trimul_t2m", "edm_device", "ws_l1acc", "pib_where", "relp_host", "trimul_t2w",
                              "narrow_bw16", "ws_l1dest", "trimul_gin_hifi2", "trimul_gin_b8",
                              "ef2_bit_draw", "ef2_pair_init", "ef2_lm_combine",
-                             "ef2_relpos_lookup", "ef2_atom_ffn_split", "dit_hifi2", "dit_qsplit", "dit_qbox", "dit_mask_bf16", "dit_mask_chain", "dit_mask_mcast", "dit_mask_dest", "dit_adaln_m5",
+                             "ef2_relpos_lookup", "ef2_atom_ffn_split", "dit_hifi2", "dit_qsplit", "dit_qbox", "dit_mask_bf16", "dit_mask_chain", "dit_mask_mcast", "dit_mask_dest", "dit_bias8", "dit_adaln_m5",
                              "trimul_t1b8", "trimul_t1_c256", "trimul_t1_c384", "trimul_t1_c320", "trimul_t1_c448", "trimul_t1_c512",
                              "dit_shoist", "triatt_ln", "apb_ln", "ws_lofi", "ws_lut2", "ws_chain", "ws_resid2", "ws_hsplit", "dit_kc", "dit_mask16", "trimul_sig6", "trimul_sig_lut2", "trimul_t1_lut2z", "trimul_gin_fuse",
                              "dit_cond_jit", "relp_gather", "apb_cat", "dit_qkvf", "triatt_hifi2", "dit_cond_jcat",
@@ -3737,6 +3742,10 @@ def sdpa32_mask(b: ttnn.Tensor) -> ttnn.Tensor:
     if r.buffer_address() not in (b.buffer_address(), m.buffer_address()):
         ttnn.deallocate(r)
     return ttnn.clone(m) if m.buffer_address() == b.buffer_address() else m
+
+
+#: dit_bias8 on the Boltz-2 token bias: [staged bfp8, kept bf16 because a masked key shares a 16-column block].
+DIT_BIAS8_STATS = [0, 0]
 
 
 def sdpa32_mask_lowp(m: ttnn.Tensor) -> ttnn.Tensor:
@@ -21945,6 +21954,18 @@ class DiffusionModule(TorchWrapper):
                 nb = len(b.shape)
                 b = ttnn.pad(b, [(0, 0)] * (nb - 2) + [(0, to - padded_seq), (0, 0)], value=0.0)
                 parts[i] = ttnn.pad(b, [(0, 0)] * (nb - 1) + [(0, to - padded_seq)], value=_SDPA_PAD_MASK)
+        masked_from = seq_len if token_pad else (padded_seq if to else None)
+        if (lever("dit_bias8") and isinstance(parts, list) and _B2_TOKEN_DIT_SDPA and not lever("dit_sdpa_pm")
+                and (masked_from is None or masked_from % 16 == 0)):
+            # dit_bias8: the bias in bfp8, half the bytes of the stream the token SDPA is bound by. bfp8 shares one
+            # exponent per 16 columns, so it is only taken when no masked key shares a block with a real one: a -1e9
+            # there would flush the real biases of that block to zero. Other lengths keep bf16.
+            DIT_BIAS8_STATS[0] += 1
+            for i, b in enumerate(parts):
+                parts[i] = ttnn.typecast(b, ttnn.bfloat8_b)
+                ttnn.deallocate(b)
+        elif lever("dit_bias8"):
+            DIT_BIAS8_STATS[1] += 1
         return parts
 
     def _hoist_layer_bias(self, bias: ttnn.Tensor, transformer):

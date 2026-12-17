@@ -41,7 +41,7 @@ if "ttnn" not in sys.modules:
         _stub.L1_MEMORY_CONFIG = "l1"
         _mo = types.ModuleType("tt_bio.metal_overlay")
         _mo.enable = lambda *a, **kw: None
-        _mo.ensure_bh_dram_read_split = lambda *a, **kw: None
+        _mo.ensure_bh_overlay = lambda *a, **kw: None
         sys.modules["tt_bio.metal_overlay"] = _mo
         _stub.BufferType = types.SimpleNamespace(DRAM="dram", L1="l1")
         _stub.UnaryOpType = types.SimpleNamespace(RELU="relu", SIGMOID="sigmoid", SILU="silu", GELU="gelu")
