@@ -1152,7 +1152,7 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
            "dit_mmgate", "triatt_tail_t_pipe", "apb_sdpa", "apb_qkvf", "triatt_stream", "triatt_pack_grid", "triatt_tail_pg",
            "pwa_heads", "pwa_mm_hifi3", "pair_recycle", "triatt_sdpa_tail",
            "pair_ln", "pair_ln_hm", "apb_qkvf_bf16",
-           "dit_ew_f32", "dit_sparse_a2t", "dit_cond_sh8", "atom_trans_gres")
+           "dit_ew_f32", "dit_sparse_a2t", "dit_cond_sh8", "atom_trans_gres", "atom_msilu", "atom_kvw3")
 # Named but in no shared mode set until their fold grade puts them in one. ESMFold2's own --fast set
 # (esmfold2_runtime.LEVERS_FAST) names trimul_b8in and the ef2_* switches, graded on ESMFold2's fold. AF2 names
 # triatt_tail_bias and pair_mm in its own set: graded on AF2-IG only, and each would reach any other
@@ -1192,7 +1192,8 @@ UNGRADED_LEVERS = frozenset({"atom_mod", "triatt_tail_pg", "trimul_t1b8_near", "
                              "pz_rows_dev", "trimul_t1_il4", "trimul_t1_il4g", "trimul_t2_wmc", "ws_hsplit_wmc", "ws_hsplit_seed", "ws_hsplit_mmred", "triatt_tail_wmc",
                              "dit_mmgate", "triatt_tail_t_pipe", "apb_sdpa", "apb_qkvf", "triatt_stream", "triatt_pack_grid", "pair_recycle",
                              "dit_cond_l1", "dit_act_l1", "pair_ln", "pair_ln_hm", "apb_qkvf_bf16",
-                             "dit_ew_f32", "dit_sparse_a2t", "dit_cond_sh8", "atom_trans_gres"})
+                             "dit_ew_f32", "dit_sparse_a2t", "dit_cond_sh8", "atom_trans_gres", "atom_msilu",
+                             "atom_kvw3"})
 # trimul_gin is fast-only. Fast grade (fast vs fast+trimul_gin, Wormhole, 9DBP/9W89/9W8A, 21 paired folds)
 # PASS: docking 5/21 -> 9/21, every CI covers 0 or sits on the better side. Normal grade against stack6
 # (23 paired folds) FAIL on dockq, lddt_ca and irmsd. The loss is two 9W8A cold folds, where stack6 lands
@@ -15788,6 +15789,19 @@ class AttentionPairBias(Module):
         qkv = ttnn.linear(xs, kvw_w, bias=kvw_b, compute_kernel_config=self.compute_kernel_config,
                           core_grid=CORE_GRID_MAIN, dtype=_dtype(), memory_config=kvw_mc)
         ttnn.deallocate(xs)
+        g = dev.compute_with_storage_grid_size()
+        if lever("atom_kvw3") and qkv.dtype == ttnn.bfloat16:
+            # The SDPA reads q, k and v straight out of the fused projection's rows and writes the heads merged
+            # (`atom_frame` on one [Q | K | V] frame): no head split, no head join. Addresses only, bit-identical.
+            o = ttnn.allocate_tensor_on_device(ttnn.Shape([B, 1, K * W, H * dh]), ttnn.bfloat16, ttnn.TILE_LAYOUT,
+                                               dev, kvw_mc)
+            f = ttnn.reshape(qkv, (B, 1, F, 3 * H * dh))
+            SG.sdpa(dev, f, f, f, ttnn.reshape(hit[1], (B, H * K, W, Wk)), o, W, Wk, (g.x, g.y), _ATOM_KVW_CKC,
+                    dh ** -0.5, atom_frame=(K, Wk, L, H))
+            ttnn.deallocate(qkv)
+            if o.dtype != s.dtype:
+                o = ttnn.typecast(o, s.dtype)
+            return ttnn.reshape(o, (B, K, W, H * dh))
         q, k, v = ttnn.experimental.nlp_create_qkv_heads(ttnn.reshape(qkv, (B, 1, F, 3 * H * dh)), num_heads=H,
                                                           num_kv_heads=H, transpose_k_heads=False,
                                                           memory_config=kvw_mc)
@@ -15798,7 +15812,6 @@ class AttentionPairBias(Module):
             q, k, v = (ttnn.typecast(t, ttnn.bfloat16) for t in (q, k, v))
         o = ttnn.allocate_tensor_on_device(ttnn.Shape([1, B * H * K, W, dh]), ttnn.bfloat16, ttnn.TILE_LAYOUT, dev,
                                            kvw_mc)
-        g = dev.compute_with_storage_grid_size()
         SG.sdpa(dev, q, k, v, hit[1], o, W, Wk, (g.x, g.y), _ATOM_KVW_CKC, dh ** -0.5, kv_window=(K, Wk, L, W))
         for t in (q, k, v):
             ttnn.deallocate(t)
@@ -18664,7 +18677,14 @@ class ConditionedTransitionBlock(Module):
                     b = ttnn.multiply_(a_swish, a_b)
                     ttnn.deallocate(a_b)
             else:
-                a_swish = ttnn.multiply_(gates, a_swish, input_tensor_a_activations=[ttnn.UnaryOpType.SILU])
+                # The atom transition lands here at B=8 (three hidden products do not fit L1 beside `a`): the
+                # SiLU product alone still takes the fp32-DEST kernel, 0.138 -> 0.077 ms a call at [8, 140, 32, 256].
+                sw = _dit_ew_f32.mul_silu_inplace(a_swish, gates) if ew_ok and lever("atom_msilu") else None
+                if sw is not None:
+                    ttnn.deallocate(gates)
+                    a_swish = sw
+                else:
+                    a_swish = ttnn.multiply_(gates, a_swish, input_tensor_a_activations=[ttnn.UnaryOpType.SILU])
                 a_b = ttnn.linear(
                     a,
                     self.a_to_b_weight,
