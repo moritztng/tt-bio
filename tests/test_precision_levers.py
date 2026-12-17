@@ -559,5 +559,7 @@ def test_diff3_levers_are_named_boltz2_only_and_blackhole_only():
     assert diff3 <= T.UNGRADED_LEVERS and not diff3 & (T.NORMAL_LEVERS | T.FAST_LEVERS)
     assert diff3 - {"dit_sparse_a2t"} <= boltz2.BH_LEVERS_NORMAL <= boltz2.BH_LEVERS_FAST
     assert not diff3 & (boltz2.WH_LEVERS_NORMAL | boltz2.WH_LEVERS_FAST)
+    # dit_bias8 (kl-sdpadiff) is graded on the same fold and named the same way.
+    assert "dit_bias8" in T.UNGRADED_LEVERS & boltz2.BH_LEVERS_NORMAL and "dit_bias8" not in boltz2.WH_LEVERS_NORMAL
     # Ungated until fixed: it collapses some cropped 512-token inputs (state/bzg/MAINGRADE.md).
     assert "dit_sparse_a2t" not in boltz2.BH_LEVERS_FAST
