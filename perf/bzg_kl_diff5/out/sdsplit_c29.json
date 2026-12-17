@@ -1,0 +1,129 @@
+{
+ "machine": "DC16-2-BG-0103-u13-33",
+ "visible": "29",
+ "git": "a274a225f6",
+ "shape": {
+  "B": 8,
+  "N": 512,
+  "H": 16,
+  "DH": 64
+ },
+ "reps": 8,
+ "rounds": 4,
+ "roof": {
+  "bias_stream_ms": 0.0819,
+  "matmul_gflop": 8.59
+ },
+ "started": "2026-12-17T16:36:39Z",
+ "ms_per_call": {
+  "fused": 0.1981,
+  "qk": 0.5252,
+  "qk_bias": 0.9061,
+  "softmax": 0.3556,
+  "pv": 1.0819,
+  "stock": 0.9257
+ },
+ "declined": [],
+ "legs": [
+  [
+   "fused",
+   0.197
+  ],
+  [
+   "qk",
+   0.5242
+  ],
+  [
+   "qk_bias",
+   0.9579
+  ],
+  [
+   "softmax",
+   0.3569
+  ],
+  [
+   "pv",
+   1.0848
+  ],
+  [
+   "stock",
+   0.9271
+  ],
+  [
+   "stock",
+   0.9243
+  ],
+  [
+   "pv",
+   1.0832
+  ],
+  [
+   "softmax",
+   0.356
+  ],
+  [
+   "qk_bias",
+   0.9019
+  ],
+  [
+   "qk",
+   0.5261
+  ],
+  [
+   "fused",
+   0.1986
+  ],
+  [
+   "fused",
+   0.1976
+  ],
+  [
+   "qk",
+   0.5303
+  ],
+  [
+   "qk_bias",
+   0.9025
+  ],
+  [
+   "softmax",
+   0.3552
+  ],
+  [
+   "pv",
+   1.0802
+  ],
+  [
+   "stock",
+   0.9279
+  ],
+  [
+   "stock",
+   0.924
+  ],
+  [
+   "pv",
+   1.0807
+  ],
+  [
+   "softmax",
+   0.3543
+  ],
+  [
+   "qk_bias",
+   0.9097
+  ],
+  [
+   "qk",
+   0.5238
+  ],
+  [
+   "fused",
+   0.1992
+  ]
+ ],
+ "clock_line": "CLOCK: NOT SAMPLED -- treat every timing here as unclocked",
+ "aiclk": {},
+ "loadavg": 4.89,
+ "finished": "2026-12-17T16:36:54Z"
+}
