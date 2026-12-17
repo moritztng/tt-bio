@@ -773,7 +773,9 @@ ALWI void pack_silu_block4(uint32_t dst_cb, bool do_init) {
         silu_lut2_init_pack();
     }
     PACK(TT_SETC16(DEST_TARGET_REG_CFG_MATH_Offset_ADDR32, ckernel::packer::get_packer_dest_offset()));
+#if !(ABL & 8)  // bench-only: 8 skips the SiLU SFPU pass (timing only, output wrong by design)
     PACK((_silu_lut2_4tiles_pack_nostall_<(W1_HALF != 0)>()));
+#endif
     PACK(TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU));
     pack_tile_block(0, dst_cb, 4);
     tile_regs_release();

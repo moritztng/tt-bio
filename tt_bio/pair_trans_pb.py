@@ -48,7 +48,7 @@ LN_RFID = "HiFi2"
 LN_QFID = None
 LN_CFID = None
 LN_GFID = None
-ABL = 0
+ABL = 0  # bench-only skip bits: 1 compute, 2 DRAM reads, 4 DRAM writes, 8 the SiLU SFPU pass (timing only)
 STAGE_MASK = 63
 
 _CACHE: dict = {}

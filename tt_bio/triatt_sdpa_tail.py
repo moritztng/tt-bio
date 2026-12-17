@@ -39,7 +39,8 @@ _CACHE: dict = {}
 STATS = [0, 0]  # [served, declined]
 
 # Bench-only ablation masks (TAIL_ABL: 1 skip Wo+resid, 2 skip AG, 4 skip g+gate, 8 skip z_in/out, 16 skip AG data,
-# 32 skip resid add, 64 skip z^T pkts, 128 skip z^T L1 copy, 256 skip g read only)
+# 32 skip resid add, 64 skip z^T pkts, 128 skip z^T L1 copy, 256 skip g read only,
+# v4 compute: 512 skip EXP, 1024 skip QK matmul, 2048 skip PV matmul)
 TAIL_ABL = 0
 # Optional bench overrides (0 = auto: z^T R=16 up to 512 and 8 above; k_buf=2 on plain / <=512, 1 on 1024 z^T)
 ZT_R_OVERRIDE = 0

@@ -321,10 +321,12 @@ void sdpa_tail_v4_step(
                 MATH((seed_srcb_to_dst(c)));
             }
 #endif
+#if !(TAIL_ABL & 1024)
             for (uint32_t inner = 0; inner < DHt; ++inner) {
                 matmul_block_no_mop(
                     cb_q_in, cb_kt_in, q * DHt + inner, kt * sbw + inner * Sk_chunk_t, 0, true, sbw, 1, DHt);
             }
+#endif
             tile_regs_commit();
             tile_regs_wait();
             pack_tile<true>(0, cb_qkt_im, mask_off);
@@ -429,7 +431,9 @@ void sdpa_tail_v4_step(
                 const uint32_t out_base = q * Sk_chunk_t + kt * sbw;
                 tile_regs_acquire();
                 sub_tiles_bcast_cols_custom(cb_qkt_im, cb_max_B, out_base, q, 0, sbw);
+#if !(TAIL_ABL & 512)
                 MATH((st_v4_math_exp_run_range(0, sbw)));
+#endif
                 tile_regs_commit();
 
                 tile_regs_wait();
@@ -461,13 +465,17 @@ void sdpa_tail_v4_step(
                     semaphore::t6_sem(semaphore::UNPACK_OPERAND_SYNC),
                     p_stall::STALL_ON_ZERO));
                 MATH(TTI_SEMGET(semaphore::t6_sem(semaphore::UNPACK_OPERAND_SYNC)));
+#if !(TAIL_ABL & 512)
                 MATH((st_v4_math_exp_run_range(0, M)));
+#endif
                 tile_regs_commit();
 
                 // PACK: wait for MATH SUB+EXP(0..M-1), run EXP(M..sbw-1) (overlapped with MATH's next SUB),
                 // release SFPU immediately back to MATH, then 1x blocked QKT pack + sbw sumpacks.
                 PACK((st_pack_wait_for_math_sfpu()));
+#if !(TAIL_ABL & 512)
                 PACK((st_v4_pack_exp_run_range(M, sbw)));
+#endif
                 PACK(TTI_STALLWAIT(p_stall::STALL_PACK | p_stall::STALL_SYNC, p_stall::WAIT_SFPU));
                 PACK((t6_semaphore_post<p_stall::NONE>(semaphore::UNPACK_OPERAND_SYNC)));
                 PACK((llk_pack_mop_config<false, false, false>(cb_qkt_im, sbw)));
@@ -542,9 +550,11 @@ void sdpa_tail_v4_step(
     }
     mm_no_mop_init_short(cb_qkt_im, cb_v_in, false, vDHt, Sq_chunk_t, Sk_chunk_t);
     tile_regs_acquire();
+#if !(TAIL_ABL & 2048)
     for (uint32_t k = 0; k < Sk_chunk_t; ++k) {
         matmul_block_no_mop(cb_qkt_im, cb_v_in, k, k * vDHt, 0, false, vDHt, Sq_chunk_t, Sk_chunk_t);
     }
+#endif
     tile_regs_commit();
     // Reserve cb_out_im_B on PACK strictly AFTER GATE(4..7) finished and UNPACK popped cb_out_im_B(nb - 1).
     cb_reserve_back(cb_out_im_B, Sq_chunk_t * vDHt);
