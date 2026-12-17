@@ -22,7 +22,7 @@ run() {  # run <chip> <mode> <inputs>
 guard() { while sleep 600; do why=$(foreign) && { log "STOP: $why"; echo "$why" > $OUT/STOPPED
   pkill -INT -f "bzg_a2t_fix/probe.py"; sleep 30; pkill -KILL -f "bzg_a2t_fix/probe.py"; return; }; done; }
 log "chain start"; guard & GP=$!
-( run 0 fixcheck 9LV4_512,9TY2_512,9W3L_512,9HL2_512 ) > $R/w_c0.log 2>&1 &
-( sleep 1 ) > $R/w_c2.log 2>&1 &
+( run 0 check 28VJ_512,9DBP_512,9HL2_512,9LLG_512,9LV4_512,9PCQ_512 ) > $R/w_c0.log 2>&1 &
+( run 2 check 9TH6_512,9TY2_512,9W3L_512,9W89_512,9W8A_512 ) > $R/w_c2.log 2>&1 &
 wait $(jobs -p | grep -v "^$GP$"); kill $GP 2>/dev/null
 log "CHAIN DONE"

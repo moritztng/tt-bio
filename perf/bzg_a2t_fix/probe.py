@@ -33,7 +33,7 @@ def sparse_bmm(w, x, starts, k_span, ckc=None, memory_config=ttnn.DRAM_MEMORY_CO
     if MODE == "nosparse":
         return None
     out = _sparse(w, x, starts, k_span, ckc, memory_config)
-    if MODE.startswith("check") and out is not None and not T.CAPTURING[0] and len(LOG) < 40:
+    if MODE.startswith("check") and out is not None and not T.CAPTURING[0] and len(LOG) < 400:
         W = ttnn.to_torch(w).double(); X = ttnn.to_torch(x).double(); O = ttnn.to_torch(out).double()
         ref = torch.matmul(W, X)
         st = ttnn.to_torch(starts).to(torch.int64).flatten()
@@ -79,7 +79,7 @@ def linear(x, w, *a, **kw):
         kw.pop("program_config")
         return _linear(x, w, *a, activation="relu", core_grid=T.CORE_GRID_MAIN, **kw)
     out = _linear(x, w, *a, **kw)
-    if MODE.startswith("check") and not T.CAPTURING[0] and len(LOG) < 40:
+    if MODE.startswith("check") and not T.CAPTURING[0] and len(LOG) < 400:
         pc = kw["program_config"]
         X = ttnn.to_torch(x).double(); Wt = ttnn.to_torch(w).double(); O = ttnn.to_torch(out).double()
         ref = torch.relu(torch.matmul(X, Wt))
