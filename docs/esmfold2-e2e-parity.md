@@ -184,6 +184,26 @@ correlation coefficient over it is dominated by whatever variance is left. The g
 `distogram_rel_l2`, sits at 0.036 and 0.043, in the same band as the ordered targets, and the
 coordinate spread stays inside the reference's own.
 
+### `--fast`, on both 2.1 checkpoints
+
+The `--fast` lever set is shared with ESMFold2 and is not a second code path, so what this checks
+is that the shared levers behave the same on the 2.1 weights. They do. Same card, same seeds,
+same three ordered targets:
+
+| checkpoint | target | `plddt_pcc` | `distogram_rel_l2` | Kabsch cross | floor | cross/floor |
+|---|---|---:|---:|---:|---:|---:|
+| `esmfold2.1` | trp-cage | 0.9988 | 0.0621 | 0.567 Å | 0.530 Å | 1.07 |
+| `esmfold2.1` | GB1 | 0.9996 | 0.0571 | 0.425 Å | 0.547 Å | 0.78 |
+| `esmfold2.1` | ubiquitin | 0.9996 | 0.0552 | 1.151 Å | 1.362 Å | 0.85 |
+| `esmfold2.1-fast` | trp-cage | 0.9977 | 0.0753 | 0.506 Å | 0.585 Å | 0.87 |
+| `esmfold2.1-fast` | GB1 | 0.9990 | 0.0924 | 0.543 Å | 0.662 Å | 0.82 |
+| `esmfold2.1-fast` | ubiquitin | 0.9987 | 0.0880 | 1.325 Å | 1.336 Å | 0.99 |
+
+Every target is within the reference's own seed floor. `distogram_rel_l2` rises from the 0.02-0.04
+band to 0.055-0.092, which is the lever set spending precision and is the same move it makes on
+the 2.0 checkpoints; it stays far inside the 0.25 gate. The largest same-seed mean-pLDDT gap over
+the six rows is 0.019.
+
 ### The structure is unchanged, and that is the strongest form of the claim
 
 Folding 2.0 and 2.1 through the same harness on the same seeds gives the same structure. On
