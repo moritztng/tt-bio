@@ -95,6 +95,8 @@ CMP_BATCH = 0
 BBLK = 4
 #: 2x2 subblock matmul in CMP_BATCH projection (0 = 1x4, 1 = 2x2)
 MM2X2 = 0
+#: fuse var+rstd and (xc*rstd)*gamma+beta in DEST inside CMP_BATCH (0 = off, 1 = on)
+LN_FUSE = 0
 #: rotate each core's plain-read rows by its row-split index, so the cores of a group do not all start on the same
 #: row residue and hit the same few DRAM banks in lockstep (head-major pages of one row tile are MT apart). Order
 #: only: every row is read, computed and written exactly as before. OpenDDE WH normal fold, same chip, CIFs identical,
@@ -210,7 +212,7 @@ def _cb_bytes(kt, nw, tr, share=False, mb=1):
     """L1 bytes per core of `_build`'s circular buffers."""
     mb = max(1, int(mb))
     bf = (kt * nw + max(2, mb) * kt + OUT_ROWS * nw
-          + (tr * 16 * kt + 16 if tr else max(2 * RB, mb) * kt)
+          + (tr * 16 * kt + 16 if tr else max(2 * RB, mb + RB) * kt)
           + 2 * kt + 1 + share * (2 * kt + 2))
     fp = (1 + 3 * mb + 2 * mb * kt) * MG.tile_bytes(ttnn.float32)
     return bf * MG.tile_bytes(ttnn.bfloat16) + fp
@@ -304,8 +306,9 @@ def _build(x, w, ln_w, ln_b, outs, grid, ckc, eps, H, MT, tr, g, nw, cols=None, 
     split = (unit_split(m, gx * gy // g, fine) if units else split_rows(m, gx * gy // g)) + [(0, 0)] * (g - 1)   # idle
     nq = max(q for _, q, _ in cols) if cols else 0
     lns = _share(g, tr, H, bool(nq))
-    mb = int(mb) if (mb > 1 and not lns) else 1
+    mb = int(mb) if (mb > 1 and not lns and tr != 1) else 1
     mcast = bool(mcast) and g == 1 and not lns and gx * gy > 1
+    ln_fuse = bool(LN_FUSE) and mb > 1
     mc, mc_sems = _mcast_args(x.device(), gx, gy) if mcast else ([], [])
     phys = lambda c: x.device().worker_core_from_logical_core(ttnn.CoreCoord(c % gx, c // gx))  # noqa: E731
     c2, c4 = _cb_tiles(cols, nw) if cols else (OUT_ROWS * nw, 0)
@@ -337,6 +340,7 @@ def _build(x, w, ln_w, ln_b, outs, grid, ckc, eps, H, MT, tr, g, nw, cols=None, 
         + ([("TR_SHUF_PACE", str(TR_SHUF_PACE))] if TR_SHUF_PACE else [])
         + ([("R_ROT", str(R_ROT))] if R_ROT else [])
         + ([("W_MCAST", "1")] if mcast else [])
+        + ([("LN_FUSE", "1")] if ln_fuse else [])
         + [("HM", "1")] * bool(hm),
         runtime_args=rd, common_runtime_args=[0] * (4 + len(mc)), config=ttnn.ReaderConfigDescriptor())
     writer = ttnn.KernelDescriptor(
@@ -354,11 +358,12 @@ def _build(x, w, ln_w, ln_b, outs, grid, ckc, eps, H, MT, tr, g, nw, cols=None, 
         defines=_nq(nq) + _lnblk() + [("LNS", str(g))] * lns + [("HM", "1")] * bool(hm)
         + ([("OPT_CMP", str(OPT_CMP))] if OPT_CMP else [])
         + ([("CMP_BATCH", str(mb)), ("BBLK", str(BBLK))] if mb > 1 else [])
-        + ([("MM2X2", "1")] if mb > 1 and MM2X2 else []),   # RNE off: pack truncates, as T1 ships
+        + ([("MM2X2", "1")] if mb > 1 and MM2X2 else [])
+        + ([("LN_FUSE", "1")] if ln_fuse else []),   # RNE off: pack truncates, as T1 ships
         config=ttnn.ComputeConfigDescriptor(math_fidelity=fid, math_approx_mode=approx,
                                             fp32_dest_acc_en=True, dst_full_sync_en=full))
     cbs = [_cb(0, core_grid, kt * nw), _cb(1, core_grid, max(2, mb) * kt), _cb(2, core_grid, c2, outs[0].dtype),
-           _cb(7, core_grid, tr * 16 * kt if tr else max(2 * RB, mb) * kt), _cb(8, core_grid, kt), _cb(9, core_grid, kt),
+           _cb(7, core_grid, tr * 16 * kt if tr else max(2 * RB, mb + RB) * kt), _cb(8, core_grid, kt), _cb(9, core_grid, kt),
            _cb(10, core_grid, 1)]
     if tr:
         cbs.append(_cb(3, core_grid, 16))   # the 32 half tiles of one channel tile
@@ -452,12 +457,13 @@ def _launch(x, w, ln_w, ln_b, outs, grid, ckc, eps, H, MT, tag, plan, cols=None,
     g, nw, tr = plan
     lns = _share(g, tr, H, bool(cols))
     kt = int(x.shape[-1]) // TILE
-    mb = CMP_BATCH if (CMP_BATCH > 1 and not lns) else 1
+    mb = CMP_BATCH if (CMP_BATCH > 1 and not lns and tr != 1) else 1
     if mb > 1:
         extra_hm = (hm + mb) * MG.tile_bytes(ttnn.bfloat16) if hm else 0
         if _cb_bytes(kt, nw, tr, lns, mb) + extra_hm > _lcf(x.device()):
             mb = 1
     mcast = bool(W_MCAST) and g == 1 and not lns and grid[0] * grid[1] > 1
+    ln_fuse = bool(LN_FUSE) and mb > 1
     # x's buffer type is in the reader's compile-time args (TensorAccessorArgs): an L1 pair (the ending
     # block's transpose) must not reuse a DRAM pair's program. Same for each output's buffer type.
     key = (x.device().id(), str(x.memory_config().buffer_type),
@@ -465,7 +471,7 @@ def _launch(x, w, ln_w, ln_b, outs, grid, ckc, eps, H, MT, tag, plan, cols=None,
            tuple(int(d) for d in x.padded_shape), tuple(int(d) for d in w.padded_shape), H, tag,
            tuple(grid), tuple(str(a) for a in ckc), float(eps), plan, ABL, STAGGER, LN_BLK, OUT_ROWS, SPLIT, tuple(FINE_SPLIT.values()), RB, LN_SHARE, tuple(LN_SHARE_WIDE.values()), tuple(cols or ()),
            _hp(outs, H, MT), hm, R_PACE, W_PACE, TR_SHUF_PACE, R_ROT, WR_PACE, BG_CPU, OPT_CMP,
-           mb, BBLK if mb > 1 else 0, MM2X2 if mb > 1 else 0, mcast)
+           mb, BBLK if mb > 1 else 0, MM2X2 if mb > 1 else 0, mcast, ln_fuse)
     entry = _CACHE.get(key)
     if entry is None:
         entry = _CACHE[key] = _build(x, w, ln_w, ln_b, outs, grid, ckc, eps, H, MT, tr, g, nw, cols, hm, mb, mcast)
