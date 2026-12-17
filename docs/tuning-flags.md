@@ -1016,6 +1016,11 @@ of 44 both ways. The CA-lDDT and TM means come from one complex whose three seed
 whose DockQ improves by 0.17; the other ten move by at most 0.002 pLDDT. It takes 0.15 s off an 8-fold batch of
 512-token folds, 0.151 s of it inside the diffusion stage (3.997 to 3.851 s a fold across 4 interleaved ABBA pairs,
 AICLK median 1262-1293 MHz sampled during the folds).
+Between two traced diffusion steps the device waits on the sampler's host math, about 4 ms a step at B=8. The
+sampler rotates its points as `bmm(R^T, x^T)^T` (`boltz2.rotate_points`): the same products in the same order as
+`bmm(x, R)`, which the host's BLAS handles 2-3x faster than a 3-wide output. The fold is bit-identical and an 8-fold
+batch of 512-token folds loses 0.004-0.022 s a fold of diffusion time. Untilizing the step's output inside the
+trace instead was tried and left out: the device-side untilize costs what the host one did.
 On Blackhole at 512 tokens, the pair trunk keeps triangle-multiplication operand `a` and its bfp8 contraction and
 permuted outputs in L1 with 120-core `bmm_res` tail balancing, 4-row split T1 (`trimul_t1_psig`), writer-pipelined
 pair SwiGLU (`ws_psilu`, L1 `x_norm`), and L1 `q`/`g`/`b` into `triatt_sdpa_tail` (`QK_SEED_SRCB=3`, `ALIGN1_PLAIN`).
