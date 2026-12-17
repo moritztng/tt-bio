@@ -40,13 +40,26 @@ def main():
     ap.add_argument("--arms", default="base", help="comma list; each arm is + joined levers added to BH normal")
     a = ap.parse_args()
     base = frozenset(boltz2.BH_LEVERS_NORMAL)
-    arms = {name: base | frozenset(x for x in name.split("+") if x and x != "base") for name in a.arms.split(",")}
+    arms = {name: base | frozenset(x for x in name.split("+") if x and x != "base" and not x.startswith("qc"))
+            for name in a.arms.split(",")}
+    # "qcN" in an arm: force a q chunk of N rows (k chunk and grid as served), a probe of the core split only.
+    orig = T._sdpa32_chunks
+
+    def forced(dev, B, heads, n):
+        qc = getattr(forced, "qc", None)
+        out = orig(dev, B, heads, n)
+        return (qc, out[1], out[2], None) if qc else out
+    T._sdpa32_chunks = forced
+
+    def use(name):
+        T._LEVERS = arms[name]
+        forced.qc = next((int(x[2:]) for x in name.split("+") if x.startswith("qc")), None)
     dev = ttnn.open_device(device_id=0, **({"trace_region_size": 64 << 20} if a.trace else {}))
     res = {"arms": {}, "trace": a.trace}
     try:
         tq, tz = inputs(dev)
         for name, lv in arms.items():
-            T._LEVERS = lv
+            use(name)
             o = call(tq, tz)
             chunks = T._sdpa32_chunks(dev, 1, 16, 512)
             res["arms"][name] = {"digest": hashlib.sha256(ttnn.to_torch(o).view(torch.int16).numpy().tobytes()).hexdigest()[:16],
@@ -58,7 +71,7 @@ def main():
         tids = {}
         if a.trace:
             for name, lv in arms.items():
-                T._LEVERS = lv
+                use(name)
                 ttnn.synchronize_device(dev)
                 tid = ttnn.begin_trace_capture(dev, cq_id=0)
                 outs = [call(tq, tz) for _ in range(a.k)]
@@ -76,7 +89,7 @@ def main():
                         res["arms"][name]["t"].append((time.perf_counter() - t0) / a.k)
                     continue
                 for name, lv in arms.items():
-                    T._LEVERS = lv
+                    use(name)
                     ttnn.synchronize_device(dev)
                     t0 = time.perf_counter()
                     outs = [call(tq, tz) for _ in range(a.k)]
