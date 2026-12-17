@@ -299,6 +299,18 @@ def _subprocess_env(extra: dict | None = None) -> dict:
     return env
 
 
+def _failed_job_error(results_path: Path) -> str:
+    """First failed job's error from results.json, or "" when there is none to read."""
+    try:
+        rows = json.loads(results_path.read_text())
+    except (OSError, ValueError):
+        return ""
+    for r in rows if isinstance(rows, list) else []:
+        if isinstance(r, dict) and r.get("status") == "failed" and r.get("error"):
+            return str(r["error"]).splitlines()[0][:300]
+    return ""
+
+
 def _run(cmd: list[str], *, env: dict | None = None, timeout: int | None = PER_MODEL_TIMEOUT_S,
          cwd: Path = REPO_ROOT) -> subprocess.CompletedProcess:
     """Run a command, capturing stdout+stderr. Raises TimeoutExpired on timeout.
@@ -720,8 +732,10 @@ def run_fold(model: str, base: Path) -> dict:
         # nanobind prints its leak report after the real error, so skip it for the reason.
         tail = [l for l in (proc.stderr or proc.stdout or "").strip().splitlines()
                 if not _NANOBIND_EXIT_NOISE.search(l)]
-        row["error"] = (f"predict exited {proc.returncode}: "
-                        f"{tail[-1] if tail else ''}")
+        # The job's own recorded error beats the last stderr line: device teardown
+        # chatter ("close took the device bring-up lock ...") prints after the failure.
+        why = _failed_job_error(results_path) or (tail[-1] if tail else "")
+        row["error"] = f"predict exited {proc.returncode}: {why}"
         return row
 
     # Leg 1: live progress view
