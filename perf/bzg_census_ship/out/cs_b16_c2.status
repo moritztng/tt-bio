@@ -1,0 +1,4 @@
+reset chip=2 2026-12-17T19:01:11Z
+start 2026-12-17T19:03:25Z chip=2 args=--batch 16 --reps 2 --top 40 --burn-s 3 --scope all
+pid 2252676
+rc=134 end 2026-12-17T19:16:31Z

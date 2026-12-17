@@ -1,0 +1,4 @@
+reset chip=27 2026-12-17T19:01:11Z
+start 2026-12-17T19:02:43Z chip=27 args=--width 16
+pid 2238069
+rc=0 end 2026-12-17T19:16:34Z

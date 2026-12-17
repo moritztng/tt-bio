@@ -45,6 +45,7 @@ STAGES = [
     f"{B2}:DistogramModule.forward",
     f"{B2}:DiffusionConditioning.forward",
     f"{B2}:AtomDiffusion.sample",
+    f"{B2}:AtomDiffusion.sample_lanes",   # diff_lanes path (>= 16 folds per call)
     f"{B2}:ConfidenceModule.forward",
 ]
 
