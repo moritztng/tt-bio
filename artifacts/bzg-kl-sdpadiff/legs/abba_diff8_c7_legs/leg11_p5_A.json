@@ -1,0 +1,58 @@
+{
+  "arm": "A",
+  "repo": "/home/ttuser/bzg/bzg-kl-sdpadiff/tt-bio",
+  "git": "08fdd7a22",
+  "machine": "DC16-2-BG-0103-u13-33",
+  "visible": "7",
+  "B": 8,
+  "wall_s": 29.908,
+  "diff_wall_s": 11.4907,
+  "diff_s_per_fold": 1.4363,
+  "s_per_fold": 3.7385,
+  "aiclk": {
+    "min": 1162,
+    "max": 1350,
+    "median": 1212,
+    "n": 54
+  },
+  "levers": null,
+  "watts_mean": 122.76,
+  "watts_n": 54,
+  "j_per_fold": 458.9,
+  "bias8_delta": [
+    0,
+    0
+  ],
+  "load_start": 9.85,
+  "load_end": 9.36,
+  "quiet_wait_s": 30.6,
+  "lock_taken": "2026-12-17T13:10:51Z",
+  "lock_released": "2026-12-17T13:11:21Z",
+  "warm_digest": "855ea39525128bdb",
+  "coords_digest": "855ea39525128bdb",
+  "plddt_digest": "c268b5ebc625025f",
+  "sdpa_tail_delta": [
+    4480,
+    0
+  ],
+  "plddt_mean": [
+    0.328294,
+    0.299082,
+    0.30959,
+    0.389236,
+    0.38995,
+    0.319847,
+    0.320518,
+    0.308372
+  ],
+  "ptm": [
+    0.194847,
+    0.168893,
+    0.215727,
+    0.296967,
+    0.264753,
+    0.212435,
+    0.187237,
+    0.199518
+  ]
+}
