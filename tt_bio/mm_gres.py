@@ -69,7 +69,8 @@ def gate_window(gate, m_tiles: int):
     return t, r0 * wt + off // 32, wt, 0 if per == m_tiles else per
 
 
-def matmul_gate_add(x, w, b, gate, resid, cfg, grid, ckc, memory_config=ttnn.DRAM_MEMORY_CONFIG, out_dtype=None):
+def matmul_gate_add(x, w, b, gate, resid, cfg, grid, ckc, memory_config=ttnn.DRAM_MEMORY_CONFIG, out_dtype=None,
+                    transpose=True):
     """resid + gate * (x @ w + b), [.., N] at `out_dtype` (default the residual's), for block config `cfg` (M, K, N, subblock_h, subblock_w) on `grid`, or
     None where the residual's tile grid is not the output's or the gate's rows neither match nor divide it (the
     caller keeps the projection and the addcmul). `b` may be None; `gate` a tensor or a `(t, off, width, row)` window
@@ -97,12 +98,12 @@ def matmul_gate_add(x, w, b, gate, resid, cfg, grid, ckc, memory_config=ttnn.DRA
                                          memory_config)
     spec = lambda t: (tuple(t.padded_shape), t.dtype, t.memory_config().buffer_type, t.memory_config().memory_layout)
     key = (spec(x), spec(w), spec(b), spec(resid), spec(g), wt, spec(out), tuple(cfg), tuple(grid),
-           tuple(str(c) for c in ck), fp32, gmt)
+           tuple(str(c) for c in ck), fp32, gmt, bool(transpose))
     entry = _CACHE.get(key)
     defs = {"MM_RESID": 1, "MM_GRES": 1, "MM_GRES_GATE_WT": wt, "MM_GRES_GATE_MT": gmt}
     if entry is None:
         entry = MG.build(dev, x, w, [out], (tuple(cfg), tuple(grid)), ck, defines=defs, kernel_dir=KERNEL_DIR,
-                         bias=b, extra=(resid, g))
+                         bias=b, extra=(resid, g), transpose=bool(transpose))
         core_grid = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid[0] - 1, grid[1] - 1))])
         entry["cbs"].append(MG._cb(5, core_grid, MG.tile_bytes(resid.dtype), cfg[0] * cfg[2], resid.dtype))
         entry["cbs"].append(MG._cb(6, core_grid, MG.tile_bytes(g.dtype), cfg[0] * cfg[2], g.dtype))

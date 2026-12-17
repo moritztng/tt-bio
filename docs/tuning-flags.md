@@ -1004,6 +1004,25 @@ short-lived token and atom DiT activations in L1 (`dit_act_l1`, skipping the gua
 (`dit_gres_n3`). Same bits (`max_abs` 0.0 A across all 8 folds, chips, and 10 sizes from 256 to 1024 tokens): 17.4 ms
 off each B=8 diffusion step and 0.45 s off an 8-fold batch of 512-token folds (6.308 to 5.841 s a fold across 4
 interleaved ABBA pairs at 1318-1343 MHz median; 0.34 s off a single B=1 512-token fold at 1337-1350 MHz).
+Four more wide-batch diffusion levers run the transformer's sigmoid and gated-SwiGLU elementwise work as one fp32
+kernel instead of several stock ops (`dit_ew_f32`, which is also closer to the reference: 99.96 to 99.98 % of values
+exact against an fp64 reference where the stock ops manage 63 to 88 %), contract the atom-to-token and
+token-to-atom projections only over the atoms each token actually owns (`dit_sparse_a2t`), fold the atom
+transition's output gate into one multiply-add (`atom_trans_gres`), and widen the conditioning shift linear's
+K-block (`dit_cond_sh8`). Graded as one set on the normal bar on the same 11 complexes x 4 seeds, 44 paired folds:
+DockQ +0.007 [-0.016, +0.042], CA-lDDT -0.060 [-0.180, +0.001], TM -0.053 [-0.157, +0.000], ipTM -0.022 [-0.069,
++0.006], every interval reaching zero, the same-seed top pose moves 0.84 A against 1.48 A between seeds, docking 24
+of 44 both ways. The CA-lDDT and TM means come from one complex whose three seeds land in a different basin and
+whose DockQ improves by 0.17; the other ten move by at most 0.002 pLDDT. It takes 0.15 s off an 8-fold batch of
+512-token folds, 0.151 s of it inside the diffusion stage (3.997 to 3.851 s a fold across 4 interleaved ABBA pairs,
+AICLK median 1262-1293 MHz sampled during the folds).
+`dit_sparse_a2t` is no longer on by default: on some cropped 512-token inputs it collapses the fold (pLDDT 0.90 to
+0.41), so Blackhole runs the dense atom-to-token projections until it is fixed. It stays available by name.
+Between two traced diffusion steps the device waits on the sampler's host math, about 4 ms a step at B=8. The
+sampler rotates its points as `bmm(R^T, x^T)^T` (`boltz2.rotate_points`): the same products in the same order as
+`bmm(x, R)`, which the host's BLAS handles 2-3x faster than a 3-wide output. The fold is bit-identical and an 8-fold
+batch of 512-token folds loses 0.004-0.022 s a fold of diffusion time. Untilizing the step's output inside the
+trace instead was tried and left out: the device-side untilize costs what the host one did.
 On Blackhole at 512 tokens, the pair trunk keeps triangle-multiplication operand `a` and its bfp8 contraction and
 permuted outputs in L1 with 120-core `bmm_res` tail balancing, 4-row split T1 (`trimul_t1_psig`), writer-pipelined
 pair SwiGLU (`ws_psilu`, L1 `x_norm`), and L1 `q`/`g`/`b` into `triatt_sdpa_tail` (`QK_SEED_SRCB=3`, `ALIGN1_PLAIN`).
@@ -1024,6 +1043,16 @@ across `NOC_1` and `NOC_0` (`ZT_NCRISC_TILES=3`), prefetches `z_in` and the next
 (`ZIN_PREFETCH`), and paces DRAM reads (`READ_PACE=8`). Same bits (`coords` and `z` equal, max diff 0.0 across all 8
 folds and 14 multi-size checks from 128 to 1024 tokens), taking another 0.167 s off an 8-fold batch of 512-token folds
 (6.113 to 5.949 s a fold across 4 interleaved ABBA pairs at 1325-1350 MHz median).
+A second pass on the same program stages the transposed `z^T` in two paced buffers with stateful packet writes
+(`ZT_VAR_BLK`), starts a block's `z_in` read as soon as the previous block's output lands (`ZIN_EARLY`), forwards K and
+V on their own transaction id so a flush never waits on the output write (`KV_TRID`), and runs the multi-tile `sub_exp`
+as one continuous DST sequence without inter-tile reconfiguration (`EXP_CONT`), all Blackhole-only. Same bits
+(`torch.equal` on 12 op shapes from 256 to 1024 tokens, and identical structures on all 44 folds of the 512-token
+ground-truth grade, 0.000 A pose deviation). Triangle attention's SDPA also runs at `LoFi` fidelity on Blackhole
+(`triatt_lofi`), which does move bits: graded on the normal bar on the 11 complexes cropped to 512 tokens, 44 paired
+folds, DockQ -0.0024 [-0.0135, +0.0081], TM -0.0043, the same-seed top pose moves 1.83 A against 2.18 A between seeds,
+docking 24 of 44 both ways. Together they take 0.119 s off an 8-fold batch of 512-token folds (3.980 to 3.865 s a fold
+across 4 interleaved ABBA pairs, AICLK median 1262-1293 MHz sampled during the folds).
 On Blackhole, pair transitions (`pair_swiglu_ws`) also replace the 19-op degree-6 polynomial SiLU with a 5-op
 `SFPLUTFP32` TABLE1 LUT2 approximation (`ws_lut2`, Blackhole-only), paired with bit-exact Blackhole I/O and scheduling
 defaults (`WS_OPT`: no extra packer stall, full core row stagger, merged 2-tile NOC-paced residual reads, skipping
@@ -1059,6 +1088,33 @@ cross-chip CIF SHA-256 matches (chips 20 vs 21). Each sub-group (`pair_ln` + `pa
 passed the same normal grade alone. Together they take 0.154 s off an 8-fold batch of 512-token folds (5.159 to 4.999 s
 a fold paired median -0.1537 s across 4 interleaved ABBA pairs on chip 21 at 1318 MHz median, min 1168 / max 1350 MHz,
 loadavg 5.18 to 9.42, 0 declines).
+In the traced Boltz-2 diffusion loop, coordinates stage to device as `ROW_MAJOR` bfloat16 and tilize on-device inside
+the captured trace (avoiding host 3-to-32 width padding every step), `weighted_rigid_align` uses a 3D `torch.bmm` fast
+path with hoisted mask weights, next-step CPU augmentation and Gaussian noise draws overlap with non-blocking device
+trace execution (preserving RNG draw order), atom-level `ConditionedTransitionBlock` memoizes its step-invariant
+`output_projection(s)` across steps, and on Blackhole 12x10 `dit_gres_mm` uses `transpose=False` `(13, 4, 2, 1, 2)` at
+`100 <= M <= 130` tiles so all 120 cores stay active with identical K-reduction order. Same bits (`coords` and `z`
+identical across all 8 folds, cross-chip chips 0 and 3, and 10 multi-size checks from 256 to 1024 tokens): 0.222 s off
+the synced diffusion stage (1.796 to 1.576 s a fold paired median across 4 interleaved ABBA pairs on chip 0 at
+1275-1337 MHz median, total fold 5.259 to 4.926 s / -0.371 s paired median; corroborated at -0.190 s diffusion /
+-0.248 s total in reverse-load same-chip A/B).
+On Blackhole, Boltz-2's non-trunk, non-diffusion stages also enable the device input embedder (`ie_dev` in
+`BH_LEVERS_NORMAL`, inherited by `BH_LEVERS_FAST`), compute distogram contact probabilities directly on device
+(`ConfidenceHeadsDevice.contact_from_z`, keeping `[1, P, P, 64]` logits/probs in DRAM to avoid L1 CB clashes at
+544-704 tokens) so the trunk skips the host `z` readback whenever callers do not request `z` or `pdistogram`,
+tilize `PairAssemblyDevice` uploads on device with 1-gather `joint_table` relative positions and exact
+zero-restraint/zero-bond fast paths, run `PairConditioningDevice` transitions via `ws_swiglu` with cached
+`joint_table` relative positions, reuse per-fold host index/window tables via `fold_cache`, and skip redundant
+single-chain uploads and bin rebuilds in `InputAtomEncoderDevice` and `ConfidenceHeadsDevice`. Graded as one stack on
+the normal bar across 11 complexes x 4 seeds (44 paired folds): DockQ -0.0022 [-0.0143, +0.0077], CA-lDDT +0.0004
+[-0.0002, +0.0011], TM -0.0017 [-0.0065, +0.0015], LRMSD +1.0941 [-0.2346, +2.7405], iRMSD +0.1864 [-0.3752, +0.8949],
+pLDDT -0.0006 [-0.0018, +0.0007], ipTM -0.0005 [-0.0429, +0.0373] (every 95 % CI covers 0), same-seed top pose median
+1.011 A against a 1.639 A seed floor, docking 24 of 44 both ways, 0 non-finite, 20/20 cross-chip CIF SHA-256 matches
+(chips 20/21 vs 5/7), and 9/9 bit-exact multi-size/ragged/multi-chain parity checks from 256 to 1024 tokens with 0 OOM.
+Together they cut the non-trunk, non-diffusion stages from 1,200.9 to 296.3 ms a fold synced and take 0.743 s off an
+8-fold batch of 512-token folds (5.139 to 4.396 s a fold paired median -0.7434 s across 4 interleaved ABBA pairs on
+chip 4 at 1287-1306 MHz median, min 1200 / max 1350 MHz over 309 samples, loadavg 3.87 to 9.51, coords and pLDDT
+digests identical across chips 4 and 5).
 
 On Blackhole, Boltz-2's diffusion transformer also keeps the token blocks' weights as block-fp8, runs the bf16
 diffusion linears at HiFi2 and reads the attention mask in the low-precision format (`dit_w8`, `dit_hifi2`,
@@ -1406,6 +1462,26 @@ Set `TT_BIO_OPM_SMALL_DEPTH=0` to get the original form.
 `TT_BIO_OPM_SMALL_DEPTH_BMM` (default on) spreads the per-row contraction of this form over the
 whole core grid. The output is identical. On AF2-IG it saves 0.12 s per complex on Wormhole (4.15
 to 4.04 s at 1000 MHz) and 0.04 s on a p150a (2.63 to 2.59 s at 1350 MHz).
+
+Bucket-padded shallow alignments (`0 < n_msa <= TT_BIO_OPM_SMALL_DEPTH_MAX`, such as single-sequence
+folds padded to 32 rows with a `(padded, 1, 1)` prefix mask) slice `[:n_msa]` before projecting so
+they stay on this path instead of materializing `[I, J, C*D]` over zero rows. On Blackhole,
+`tt_bio/opm_small.py` fuses the contraction, bias, and optional in-place residual (`MSALayer` passes
+`residual=z, residual_inplace=True`; Wormhole keeps the existing path) into one 120-core program
+with 2D multicast of `b` and `bias`, bank-staggered unit order, `r_pace=4`, and fp32 accumulation.
+At 512 tokens depth 1 it cuts `OuterProductMean` plus residual add from 8.515 to 0.511 ms per call
+(16.7x) with lower float64 relative error than stock `_small_depth` across 10/10 verified shapes
+(256 to 1024 tokens, depth 1 to 8). Together with `TrunkRecycle.z_branch_from_zeros` (replacing the
+cycle-0 zero pair tensor with a cached 1D `z_recycle(z_norm(0))` constant, bit-exact, 40.8 to
+0.7 ms/fold), this saves 0.1803 s/fold on B=8 512-token single-sequence folds (5.0844 to 4.9345 s
+across 4 locked ABBA pairs on chip 16 at 1281 to 1306 MHz median, min 1168 / max 1350 MHz, loadavg
+1.50 to 9.56). On the 48-fold deep-MSA normal grade (`n_msa > 8`) all 240/240 CIFs are byte-identical
+to PR #61 (20/20 cross-chip SHA-256 matches, plus B=8 chip 11 vs 16 exact match). On the 52-fold
+single-sequence normal grade (11 complexes x 4 seeds plus `l512` and `cfcb_512`, `opm_small` served
+on 52/52 folds, 0 failed/non-finite) it passes: DockQ +0.0095 [-0.0012, +0.0238], CA-lDDT -0.0012
+[-0.0049, +0.0016], TM +0.0041 [-0.0062, +0.0174], pLDDT -0.0002 [-0.0029, +0.0024], ipTM -0.0163
+[-0.0474, +0.0111], same-seed top-pose median 6.826 A against a 14.805 A A/A seed floor, docking
+15/44 vs 14/44.
 
 ## `TT_BIO_OPM_LEGACY_LAYOUT`
 
