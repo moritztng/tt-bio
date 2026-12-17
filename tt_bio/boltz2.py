@@ -536,7 +536,8 @@ def weighted_rigid_align(true_coords, pred_coords, weights, mask, precomputed_w=
         print("Warning: The size of one of the point clouds is <= dim+1.")
 
     # Fast 3D bmm path for the common [B, N, D] case (bit-exact with einsum, ~2.4x faster on CPU).
-    if len(batch_size) == 1 and true_coords_centered.ndim == 3 and pred_coords_centered.ndim == 3:
+    if (len(batch_size) == 1 and true_coords_centered.ndim == 3 and pred_coords_centered.ndim == 3
+            and true_coords_centered.shape[0] == pred_coords_centered.shape[0] == weights.shape[0]):
         cov_matrix = torch.bmm((weights * pred_coords_centered).transpose(1, 2), true_coords_centered)
         original_dtype = cov_matrix.dtype
         cov_matrix_32 = cov_matrix.to(dtype=torch.float32)
