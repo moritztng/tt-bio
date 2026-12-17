@@ -229,6 +229,12 @@ __attribute__((always_inline)) inline void rstd_rows() {
 
 template <uint32_t EPS_U32, bool FAST>
 ALWI void rstd_1p_sfpu_init() {
+    // The SFPU config register, the addrmod programming and the MATH counters are per-core state, not
+    // per-program: a kernel that uses the SFPU has to program them itself. Running only
+    // `init_rstd` (which sets the three programmable constants) inherited whatever the last SFPU op on
+    // that core had left, so on an input whose fold reaches this kernel before any stock LayerNorm has
+    // run - a single-sequence, empty-MSA fold - `rstd` came out garbage and |z| left call 0 at 7.6e6.
+    rsqrt_tile_init();
     MATH((ptpb_sfpu::init_rstd<EPS_U32, FAST>()));
 }
 
@@ -787,7 +793,9 @@ void kernel_main() {
     cb_wait_front(cb_gamma, Kt);
     cb_wait_front(cb_beta, Kt);
     cb_wait_front(cb_scaler, 1);
-#if (LN1P == 0) || (HM && !PB_FOLD)
+#if (LN1P == 0) || (FAST_RSQRT == 2) || (HM && !PB_FOLD)
+    // Matches the reader's fill condition: FAST_RSQRT=2 adds cb_eps before the stock rsqrt, and
+    // waiting only on the first two conditions let it read the tile before the reader wrote it.
     cb_wait_front(cb_eps, 1);
 #endif
 #if HM
