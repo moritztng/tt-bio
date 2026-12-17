@@ -7313,6 +7313,24 @@ def atom_l1_linears():
         _LIN_L1[0] = prev
 
 
+def _linear_l1out(x, w, **kw):
+    """`ttnn.linear` whose L1 output exists before the op plans its circular buffers.
+
+    ttnn sizes an auto-configured matmul's static circular buffers to the free L1 below the lowest live
+    buffer (`get_max_l1_space`) and only THEN allocates its own output, so an interleaved L1 output lands
+    on the buffers it just planned. Boltz-2 at 1024 tokens and 5 samples died that way at every L1-output
+    linear in turn: the atom KV/W (CB region to 1118720 B, output at 1112064), then the token qkv. Handed
+    in, the output is part of what the config sees. Placement and the K blocking are unchanged.
+    """
+    mc = kw.get("memory_config")
+    if (mc is not None and mc.buffer_type == ttnn.BufferType.L1 and not mc.is_sharded()
+            and "program_config" not in kw and kw.get("optional_output_tensor") is None):
+        n = int(w.shape[-2] if kw.get("transpose_b") else w.shape[-1])
+        kw["optional_output_tensor"] = ttnn.allocate_tensor_on_device(
+            ttnn.Shape(list(x.shape)[:-1] + [n]), kw.get("dtype") or x.dtype, ttnn.TILE_LAYOUT, x.device(), mc)
+    return ttnn.linear(x, w, **kw)
+
+
 def _l1_fits(nbytes: int, headroom: float, reserve_per_core: int = 0) -> bool:
     """`headroom` copies of `nbytes` fit across the grid's banks with `reserve_per_core` spare.
 
@@ -15536,7 +15554,7 @@ class AttentionPairBias(Module):
             qkv = (lp.linear(s, lw["qkv_weight"], lw["qkv_bias"],
                              dtype=lp.qkv if self.sdpa32 and not self.kq_norm else lp.out)
                    if lp is not None else
-                   ttnn.linear(
+                   _linear_l1out(
                 s,
                 self._qkv_w(),
                 bias=self.qkv_bias,
@@ -15727,7 +15745,7 @@ class AttentionPairBias(Module):
                     s_kv = ttnn.permute(s_kv, (0, 3, 1, 2))
                     s_kv = ttnn.reshape(s_kv, (B, K, -1, D_S))
 
-                q = ttnn.linear(
+                q = _linear_l1out(
                     s,
                     self.q_weight,
                     bias=self.q_bias,
@@ -15736,7 +15754,7 @@ class AttentionPairBias(Module):
                     dtype=_dtype(),
                     memory_config=mc,
                 )
-                kv = ttnn.linear(
+                kv = _linear_l1out(
                     s_kv,
                     self.kv_weight,
                     compute_kernel_config=self.compute_kernel_config,
@@ -15848,15 +15866,8 @@ class AttentionPairBias(Module):
                   and _l1_fits(_padded_bytes((B, F, 3 * H * dh), 2), 2.5, _PAIR_L1_CONSUMER_RESERVE)
                   else ttnn.DRAM_MEMORY_CONFIG)
         xs = ttnn.concat([zeros, ttnn.reshape(s, (B, K * W, D)), zeros], dim=1, memory_config=kvw_mc)
-        # The output exists BEFORE the linear runs. ttnn sizes an auto-configured matmul's circular buffers
-        # to the free L1 below the lowest live buffer, and only then allocates its own output; an L1 output
-        # therefore lands on top of the buffers just planned. 1024 tokens at 5 samples died that way
-        # ("static circular buffer region ends at 1118720", output at 1112064). Handed in, the output is
-        # part of what the config sees.
-        qkv = ttnn.linear(xs, kvw_w, bias=kvw_b, compute_kernel_config=self.compute_kernel_config,
-                          core_grid=CORE_GRID_MAIN, dtype=_dtype(), memory_config=kvw_mc,
-                          optional_output_tensor=ttnn.allocate_tensor_on_device(
-                              ttnn.Shape([B, F, 3 * H * dh]), _dtype(), ttnn.TILE_LAYOUT, dev, kvw_mc))
+        qkv = _linear_l1out(xs, kvw_w, bias=kvw_b, compute_kernel_config=self.compute_kernel_config,
+                      core_grid=CORE_GRID_MAIN, dtype=_dtype(), memory_config=kvw_mc)
         ttnn.deallocate(xs)
         q, k, v = ttnn.experimental.nlp_create_qkv_heads(ttnn.reshape(qkv, (B, 1, F, 3 * H * dh)), num_heads=H,
                                                           num_kv_heads=H, transpose_k_heads=False,
@@ -15998,7 +16009,7 @@ class AttentionPairBias(Module):
 
     def _gate_proj(self, s, g_weight, memory_config=None):
         """The pre-sigmoid output gate s W_g, the full-precision path's op."""
-        return ttnn.linear(s, g_weight, compute_kernel_config=self.compute_kernel_config, core_grid=CORE_GRID_MAIN,
+        return _linear_l1out(s, g_weight, compute_kernel_config=self.compute_kernel_config, core_grid=CORE_GRID_MAIN,
                            **({"memory_config": memory_config} if memory_config is not None else {}))
 
     def _gres(self, o, o_weight, gres, ckc, k1):
@@ -16056,7 +16067,7 @@ class AttentionPairBias(Module):
                        bool(getattr(self.compute_kernel_config, "fp32_dest_acc_en", False)))
         if x is None:
             out_mc = ttnn.L1_MEMORY_CONFIG if (l1_o and self.atom_level) else None
-            x = ttnn.linear(
+            x = _linear_l1out(
                 o, o_weight, compute_kernel_config=self.compute_kernel_config,
                 core_grid=CORE_GRID_MAIN,
                 **({"memory_config": out_mc} if out_mc is not None else {}),
@@ -16193,8 +16204,8 @@ def _centred_linear(dc, w, ckc, dtype, memory_config, inner):
     result at `dtype`, the intermediates at `inner` (in L1 the main-grid matmul reads them there)."""
     d, cb = dc
     grid = {"core_grid": CORE_GRID_MAIN} if inner.buffer_type == ttnn.BufferType.L1 else {}
-    y = ttnn.linear(d, w, compute_kernel_config=ckc, dtype=ttnn.float32, memory_config=inner, **grid)
-    yc = ttnn.linear(cb, w, compute_kernel_config=ckc, dtype=ttnn.float32, memory_config=inner)
+    y = _linear_l1out(d, w, compute_kernel_config=ckc, dtype=ttnn.float32, memory_config=inner, **grid)
+    yc = _linear_l1out(cb, w, compute_kernel_config=ckc, dtype=ttnn.float32, memory_config=inner)
     out = ttnn.add(y, yc, dtype=dtype, memory_config=memory_config)
     ttnn.deallocate(y)
     ttnn.deallocate(yc)
@@ -18512,7 +18523,7 @@ class AdaLN(Module):
             epsilon=1e-5,
             compute_kernel_config=self.compute_kernel_config,
         )
-        s_scale = ttnn.linear(
+        s_scale = _linear_l1out(
             s,
             self.s_scale_weight,
             bias=self.s_scale_bias,
@@ -18520,7 +18531,7 @@ class AdaLN(Module):
             memory_config=memory_config,
             #core_grid=ttnn.CoreGrid(y=10, x=11), CAUSES ACCURACY ISSUE
         )
-        s_bias = ttnn.linear(
+        s_bias = _linear_l1out(
             s,
             self.s_bias_weight,
             compute_kernel_config=self.compute_kernel_config,
@@ -18770,14 +18781,14 @@ class ConditionedTransitionBlock(Module):
         else:   # dit_tl1: three hidden products live at once
             mc = (ttnn.L1_MEMORY_CONFIG if lever("dit_tl1") and _l1_fits(_padded_bytes(hid_shape, 2), 3.0,
                                                                          _DIT_L1_RESERVE) else None)
-        a_swish = ttnn.linear(
+        a_swish = _linear_l1out(
             a,
             self._w_b8("sw", self.swish_weight),
             compute_kernel_config=self.compute_kernel_config,
             core_grid=CORE_GRID_MAIN,
             memory_config=mc,
         )
-        gates = ttnn.linear(
+        gates = _linear_l1out(
             a,
             self._w_b8("gt", self.gates_weight),
             compute_kernel_config=self.compute_kernel_config,
@@ -18788,7 +18799,7 @@ class ConditionedTransitionBlock(Module):
         if self.a_to_b_gate:
             ew3_ok = ew_ok and (mc is None or _l1_fits(_padded_bytes(hid_shape, 2), 3.5, _DIT_L1_RESERVE))
             if ew3_ok:
-                a_b = ttnn.linear(
+                a_b = _linear_l1out(
                     a,
                     self._w_b8("a2b", self.a_to_b_weight),
                     compute_kernel_config=self.compute_kernel_config,
@@ -18806,7 +18817,7 @@ class ConditionedTransitionBlock(Module):
                     ttnn.deallocate(a_b)
             else:
                 a_swish = ttnn.multiply_(gates, a_swish, input_tensor_a_activations=[ttnn.UnaryOpType.SILU])
-                a_b = ttnn.linear(
+                a_b = _linear_l1out(
                     a,
                     self._w_b8("a2b", self.a_to_b_weight),
                     compute_kernel_config=self.compute_kernel_config,
@@ -18861,7 +18872,7 @@ class ConditionedTransitionBlock(Module):
                     compute_kernel_config=self.compute_kernel_config,
                     core_grid=CORE_GRID_MAIN,
                 )
-        b_a = ttnn.linear(
+        b_a = _linear_l1out(
             b,
             b_to_a_w,
             compute_kernel_config=self.compute_kernel_config,
