@@ -283,6 +283,8 @@ BH_LEVERS_FAST = LEVERS_FAST | {"dit_shoist", "ie_dev", "dit_qkvf", "dit_qkvf_h4
 # pLDDT -0.0010 [-0.0024, +0.0004], ipTM +0.0109 [-0.0170, +0.0395] (every 95 % CI covers 0), same-seed top pose
 # median 1.114 A against a 1.703 A A/A seed floor, docking 24/44 both arms, 0 non-finite, 20/20 cross-chip CIF SHA-256
 # match (chips 20 vs 21). Each sub-group (pair_ln+pair_ln_hm and apb_qkvf_bf16) also PASSed the same normal grade alone.
+# B=8 cfcb_512 ABBA on Galaxy .33 chip 21 at AICLK median 1318 MHz (min 1168, max 1350, 353 samples, loadavg 5.18-9.42):
+# -0.1537 s/fold paired median (5.1591 -> 4.9989 s/fold, 4/4 pairs negative, 0 declines; bzg-kl-lnfuse, 2026-12-17).
 BH_LEVERS_NORMAL = LEVERS_NORMAL | {"triatt_tail", "adaln_mod", "transition_ws", "ws_resid", "atom_l1", "dit_qkvf",
                                    "dit_qkvf_h4", "trimul_t2", "trimul_t2_psig", "trimul_sig6", "atom_kvw",
                                    "trimul_x8", "pair_x8t", "triatt_k1", "triatt_ln", "trimul_t1", "trimul_t1_psig",
