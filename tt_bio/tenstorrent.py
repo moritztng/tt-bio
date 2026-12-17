@@ -13018,7 +13018,9 @@ class TriangleMultiplication(Module):
                             c_done += int(x_chunk.shape[1])
                             continue
                         if (c_done == 0 and int(x_chunk.shape[1]) == self._hidden and lever("trimul_t2pk")
-                                and x_chunk.dtype == x_out.dtype):
+                                and x_chunk.dtype == x_out.dtype
+                                and g_out_fused is not None   # T2PK is the plain form, not GATE
+                                and self._t2_serves(g_out_fused, x_norm_in, H, add_to_input)):
                             # T2PK re-tiles the whole hidden where it lies; the move happens only if T2 declines.
                             t2m_pending = (x_chunk, c_done, back_mc, "pk")
                             c_done += int(x_chunk.shape[1])
