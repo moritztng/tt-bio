@@ -7,7 +7,7 @@ Arms, one process, after 1 cold + 1 warm B=8 batch:
           AICLK, share of samples above power1_max.
   ops     1 B=8 batch with every ttnn op outside trace capture synced (census_main61 protocol):
           per op site ms/fold, used to rank sites.
-  burn    the top --top Pairformer sites by synced ms/fold, each
+  burn    the top --top sites by synced ms/fold (Pairformer only, or all with --scope all), each
           re-run back to back on its live args at its 3rd Pairformer call for --burn-s seconds
           (sync every 16 calls) with the sampler on: steady W, AICLK, ms/call, mJ/call. An in-place
           op drifts its own values, so this fold's output is discarded; power is what is read.
@@ -134,6 +134,8 @@ def main() -> int:
     ap.add_argument("--arms", default="fold,ops,burn")
     ap.add_argument("--top", type=int, default=14)
     ap.add_argument("--burn-s", type=float, default=4.0)
+    ap.add_argument("--scope", choices=["pf", "all"], default="pf",
+                    help="burn Pairformer sites only (pf) or every untraced site with >= 3 calls (all)")
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
     arms = set(a.arms.split(","))
@@ -368,7 +370,7 @@ def main() -> int:
                       key=lambda r: -r["ms_per_fold"])
         out["ops"] = dict(wall_s=round(wall, 3), total_ms_per_fold=round(sum(r["ms_per_fold"] for r in rows), 1),
                           rows=rows[:200])
-        rank = [r for r in rows if r["pf_calls"] > 4][: a.top]
+        rank = [r for r in rows if (r["pf_calls"] > 4 if a.scope == "pf" else r["n_per_fold"] * a.batch >= 3)][: a.top]
         print("ops", out["ops"]["total_ms_per_fold"], "ms/fold synced", flush=True)
         flush()
 
@@ -424,6 +426,10 @@ def main() -> int:
                 if s.get("n"):
                     cell["mJ_per_call"] = round(s["W_mean"] * ms, 2)
                     cell["throttle_ms_per_fold"] = round(r0["ms_per_fold"] * (1 - s["aiclk_med"] / 1350), 2)
+                    # Device truth: burned ms/call x calls/fold (the synced column is part host dispatch).
+                    cell["n_per_fold"] = r0["n_per_fold"]
+                    cell["ms_per_fold_burn"] = round(ms * r0["n_per_fold"], 2)
+                    cell["throttle_ms_per_fold_burn"] = round(ms * r0["n_per_fold"] * (1 - s["aiclk_med"] / 1350), 2)
                 print("burn", json.dumps(cell), flush=True)
             except Exception as e:
                 cell = dict(op=key, error=f"{type(e).__name__}: {e}"[:300])
@@ -434,7 +440,7 @@ def main() -> int:
 
         def bwrap(name, fn):
             def w(*args, **kw):
-                if capturing["on"] or opstack or not in_pairformer():
+                if capturing["on"] or opstack or (a.scope == "pf" and not in_pairformer()):
                     return fn(*args, **kw)
                 key = f"{site_of()} {name}"
                 if key in want:
