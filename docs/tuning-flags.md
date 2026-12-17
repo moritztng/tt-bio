@@ -1416,6 +1416,26 @@ Set `TT_BIO_OPM_SMALL_DEPTH=0` to get the original form.
 whole core grid. The output is identical. On AF2-IG it saves 0.12 s per complex on Wormhole (4.15
 to 4.04 s at 1000 MHz) and 0.04 s on a p150a (2.63 to 2.59 s at 1350 MHz).
 
+Bucket-padded shallow alignments (`0 < n_msa <= TT_BIO_OPM_SMALL_DEPTH_MAX`, such as single-sequence
+folds padded to 32 rows with a `(padded, 1, 1)` prefix mask) slice `[:n_msa]` before projecting so
+they stay on this path instead of materializing `[I, J, C*D]` over zero rows. On Blackhole,
+`tt_bio/opm_small.py` fuses the contraction, bias, and optional in-place residual (`MSALayer` passes
+`residual=z, residual_inplace=True`; Wormhole keeps the existing path) into one 120-core program
+with 2D multicast of `b` and `bias`, bank-staggered unit order, `r_pace=4`, and fp32 accumulation.
+At 512 tokens depth 1 it cuts `OuterProductMean` plus residual add from 8.515 to 0.511 ms per call
+(16.7x) with lower float64 relative error than stock `_small_depth` across 10/10 verified shapes
+(256 to 1024 tokens, depth 1 to 8). Together with `TrunkRecycle.z_branch_from_zeros` (replacing the
+cycle-0 zero pair tensor with a cached 1D `z_recycle(z_norm(0))` constant, bit-exact, 40.8 to
+0.7 ms/fold), this saves 0.1803 s/fold on B=8 512-token single-sequence folds (5.0844 to 4.9345 s
+across 4 locked ABBA pairs on chip 16 at 1281 to 1306 MHz median, min 1168 / max 1350 MHz, loadavg
+1.50 to 9.56). On the 48-fold deep-MSA normal grade (`n_msa > 8`) all 240/240 CIFs are byte-identical
+to PR #61 (20/20 cross-chip SHA-256 matches, plus B=8 chip 11 vs 16 exact match). On the 52-fold
+single-sequence normal grade (11 complexes x 4 seeds plus `l512` and `cfcb_512`, `opm_small` served
+on 52/52 folds, 0 failed/non-finite) it passes: DockQ +0.0095 [-0.0012, +0.0238], CA-lDDT -0.0012
+[-0.0049, +0.0016], TM +0.0041 [-0.0062, +0.0174], pLDDT -0.0002 [-0.0029, +0.0024], ipTM -0.0163
+[-0.0474, +0.0111], same-seed top-pose median 6.826 A against a 14.805 A A/A seed floor, docking
+15/44 vs 14/44.
+
 ## `TT_BIO_OPM_LEGACY_LAYOUT`
 
 Default: off.
