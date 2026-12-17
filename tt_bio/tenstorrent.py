@@ -20757,6 +20757,10 @@ class MSA(Module):
             ttnn.deallocate(m_full)
             msa_mask = None
             _latch("msa_slice", "served")
+        elif lever("msa_slice") and not ops.taping():
+            _latch("msa_slice", "declined",
+                   f"n_msa={n_msa!r} depth={int(m.shape[1])} "
+                   f"mask={None if msa_mask is None else tuple(msa_mask.shape)}")
         m = ttnn.add_(
             m,
             ttnn.linear(
