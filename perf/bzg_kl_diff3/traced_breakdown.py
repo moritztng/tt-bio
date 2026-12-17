@@ -16,8 +16,6 @@ from tt_bio.tenstorrent import (
     get_device,
     capture_trace,
     CORE_GRID_MAIN,
-    set_levers,
-    _B2_BH_LEVERS_NORMAL,
 )
 
 def aiclk(chip=14):
@@ -105,10 +103,10 @@ def main():
         print(f"  {label:38s}: med={med:6.3f} ms/step  x200={med*0.2:6.3f} s  (/8={med*0.025:6.4f} s/fold)", flush=True)
         return med
 
-    bench_cpu("aug_bmm + center (serial_host)", lambda: (
-        serial_host().__enter__(),
-        (coords - coords.mean(dim=-2, keepdims=True)).bmm(torch.eye(3).expand(B, 3, 3))
-    ))
+    with serial_host():
+        bench_cpu("aug_bmm + center (serial_host)", lambda: (
+            (coords - coords.mean(dim=-2, keepdims=True)).bmm(torch.eye(3).expand(B, 3, 3))
+        ))
     with serial_host():
         bench_cpu("weighted_rigid_align (serial_host)", lambda: weighted_rigid_align(coords, denoised, mask, mask, precomputed_w=precomputed_w))
     bench_cpu("weighted_rigid_align (default thr)", lambda: weighted_rigid_align(coords, denoised, mask, mask, precomputed_w=precomputed_w))
