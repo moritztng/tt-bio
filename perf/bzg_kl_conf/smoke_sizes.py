@@ -37,7 +37,11 @@ def main() -> int:
     from tt_bio.main import to_batch
     from tt_bio.worker import _WorkerState, _ensure_local_artifacts
     from tt_bio.runtime import seed_everything
+    import tt_baseline
+    from fold_ab_multi import patch_boltz2_cfg
 
+    tt_baseline.RECYCLING_STEPS, tt_baseline.SAMPLING_STEPS, tt_baseline.DIFFUSION_SAMPLES = 0, 5, 1
+    patch_boltz2_cfg(diffusion_trace=False)
     _E.set_progress(lambda *x, **k: None)
     T.get_device(trace="diffusion")
 
@@ -70,6 +74,8 @@ def main() -> int:
         ("s300_ragged", [seq1024[:300]], 1),
         ("s384", [seq1024[:384]], 1),
         ("s512", [seq1024[:512]], 1),
+        ("s552_ragged", [seq1024[:552]], 1),
+        ("s678_ragged", [seq1024[:678]], 1),
         ("s768", [seq1024[:768]], 1),
         ("s1024", [seq1024[:1024]], 1),
         ("mc_96x2_samp2", [seq1024[:96], seq1024[96:192]], 2),
