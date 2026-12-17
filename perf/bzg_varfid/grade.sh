@@ -1,13 +1,18 @@
 #!/bin/bash
-# bzg-variant-fidelity: 88-fold cropped-512 normal grade of the scoped LoFi arm, on the row's booked chips.
+# bzg-variant-fidelity: 88-fold cropped-512 normal grade of the variant-scoped arms, on the row's booked chips.
 #
-# Three arms, ONE tree (so nothing but the lever differs between them):
-#   lofi  main as shipped (triatt_lofi in BH_LEVERS_NORMAL) -- the arm the main74 bisect rejected on TM
-#   lx    -triatt_lofi+triatt_lofi_lx (LoFi in every recycling cycle but the last)
-# Both are folded on the same 11 cropped-512 complexes x seeds 101-108 = 88 folds each, and graded
-#   lx   vs n0  (the pre-registered gate, n0 folds reused from bzg-main-grade runC/runD)
-#   lofi vs n0  (same tree as lx, so the two verdicts are comparable)
-#   lx   vs lofi (KLJOULES.md rule: grade a fidelity arm against the arm it is meant to rescue)
+# Arms, ONE tree (so nothing but the lever set differs between them). ARMS picks which are folded:
+#   base   main as shipped (0779f25e2a), no new lever -- this tree's own position against the reference
+#   gh2sn  +trimul_gin_hifi2_sn   (TriMul in-projection HiFi2 on the starting-node variant only)
+#   gh2    +trimul_gin_hifi2      (the unscoped arm KLJOULES.md rejected, for the arm-vs-arm grade)
+#   tlsn   +triatt_lofi_sn        (already graded by bzg-triatt-lx on its own tree)
+#   stack  +trimul_gin_hifi2_sn+triatt_lofi_sn   (perturbations are sub-additive: approve as a stack or not)
+# Each arm folds the same 11 cropped-512 complexes x seeds 101-108 = 88 folds, and is graded
+#   <arm> vs n0    the pre-registered gate; n0 is the campaign reference (PR #53), folds reused from
+#                  bzg-main-grade run{C,D}/n0, which is what every other BZG row grades against
+#   <arm> vs base  the lever's own effect on THIS tree, paired on the same complexes and seeds, so the
+#                  five merges between #53 and #79 cannot be read as the lever's doing
+#   stack vs gh2   KLJOULES.md rule: grade a fidelity arm against the arm it is meant to rescue
 set -u
 R=/home/ttuser/bzg/bzg-variant-fidelity
 T=$R/tt-bio
@@ -21,7 +26,9 @@ export TT_BIO_CACHE=/home/ttuser/bzg/cache BOLTZ_CACHE=/home/ttuser/bzg/cache
 export OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 OPENBLAS_NUM_THREADS=2
 CHIPS=${CHIPS:-"14 16 17 28 30"}
 # Arms to fold this run. Each is a lever spec in levers_of; n0 always comes from bzg-main-grade.
-ARMS=${ARMS:-"lofi lx"}
+ARMS=${ARMS:-"base stack"}
+# Within-tree gradings to run after the folds, as base:test pairs.
+PAIRS=${PAIRS:-"base:stack"}
 # Four input shards so 16 jobs spread evenly over six chips.
 SHARDS="9TH6_512,9W8A_512,9W3L_512 9LLG_512,9HL2_512,9PCQ_512 9W89_512,9TY2_512,9LV4_512 28VJ_512,9DBP_512"
 . $T/perf/bzg_precision/pod_lib.sh
@@ -44,9 +51,11 @@ done
 
 levers_of() {
   case $1 in
-    lx) echo "-triatt_lofi+triatt_lofi_lx" ;;   # LoFi in every recycling cycle but the last
-    sn) echo "-triatt_lofi+triatt_lofi_sn" ;;   # LoFi on the starting-node triangle attention only
-    *)  echo NONE ;;                            # lofi: main as shipped
+    gh2sn) echo "+trimul_gin_hifi2_sn" ;;
+    gh2)   echo "+trimul_gin_hifi2" ;;
+    tlsn)  echo "+triatt_lofi_sn" ;;
+    stack) echo "+trimul_gin_hifi2_sn+triatt_lofi_sn" ;;
+    *)     echo NONE ;;                          # base: main as shipped
   esac
 }
 free() { flock -n "$LEASE$1.json" true 2>/dev/null || [ ! -e "$LEASE$1.json" ]; }
@@ -92,19 +101,19 @@ guard() {
   done
 }
 
-log "grade start, arms lofi + lx, chips $CHIPS"
+log "grade start, arms $ARMS, chips $CHIPS"
 # The three timing ABBAs own these chips first. Their legs run behind /tmp/bzg-timing.lock and a grade fold
 # does not take that lock, so wait for all three drivers to finish (status file ends with an rc= line) before
 # putting any fold on a chip. 90 min cap, after which the ABBAs are stuck and the grade should not wait on them.
 t0=$(date +%s)
 while :; do
   left=0
-  for f in price recov lxvslofi; do grep -q "^rc=" $R/out/$f.status 2>/dev/null || left=$((left + 1)); done
+  for f in gh2sn tlsn gh2sn_vs_gh2; do [ -e $R/out/$f.status ] && { grep -q "^rc=" $R/out/$f.status || left=$((left + 1)); }; done
   [ $left = 0 ] && break
   [ $(( $(date +%s) - t0 )) -gt 5400 ] && { log "ABBA still running after 90 min, starting anyway"; break; }
   sleep 60
 done
-log "ABBAs done, waited $(( $(date +%s) - t0 ))s"
+log "ceiling ABBAs done, waited $(( $(date +%s) - t0 ))s"
 why=$(foreign) && { log "refused: $why"; exit 3; }
 guard & G=$!
 for c in $CHIPS; do worker $c > $R/out/gw_c$c.log 2>&1 & done
@@ -120,7 +129,12 @@ for arm in $ARMS; do
     > $R/grade/grade_512_${arm}_vs_n0.log 2>&1
   log "grade_512_${arm}_vs_n0 rc=$?"
 done
-$GPY perf/spd/grade.py $R/grade/runA $R/grade/runB --base lofi --test lx --mode normal --data $DATA \
-  --out $R/grade/grade_512_lx_vs_lofi.md > $R/grade/grade_512_lx_vs_lofi.log 2>&1
-log "grade_512_lx_vs_lofi rc=$?"
+# Within-tree pairings: every arm against `base`, and the stack against the rejected unscoped arm.
+for pair in $PAIRS; do
+  b=${pair%%:*}; t=${pair##*:}
+  [ -d $R/grade/runA/$b ] && [ -d $R/grade/runA/$t ] || { log "skip $t vs $b (not folded)"; continue; }
+  $GPY perf/spd/grade.py $R/grade/runA $R/grade/runB --base $b --test $t --mode normal --data $DATA \
+    --out $R/grade/grade_512_${t}_vs_${b}.md > $R/grade/grade_512_${t}_vs_${b}.log 2>&1
+  log "grade_512_${t}_vs_${b} rc=$?"
+done
 log "GRADE DONE"
