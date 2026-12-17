@@ -295,8 +295,7 @@ BH_LEVERS_NORMAL = LEVERS_NORMAL | {"triatt_tail", "adaln_mod", "transition_ws",
                                    "triatt_ln_b8", "triatt_ln_b8g", "transition_b8", "triatt_sdpa_tail", "triatt_lofi", "dit_gres",
                                    "dit_gres_n3", "dit_qbox", "dit_shard", "dit_fc123g", "atom_mod", "dit_tl1",
                                    "dit_cond_l1", "dit_act_l1", "pair_ln", "pair_ln_hm", "apb_qkvf_bf16", "ie_dev",
-                                   "dit_ew_f32", "dit_cond_sh8", "atom_trans_gres",
-                                   "dit_hifi2", "dit_mask8", "dit_w8"}
+                                   "dit_ew_f32", "dit_cond_sh8", "atom_trans_gres"}
 # dit_sparse_a2t is out of the Blackhole normal set: it collapses 3 of 11 cropped 512-token inputs (9LV4_512,
 # 9TY2_512, 9W3L_512 pLDDT 0.90 -> 0.41 on every seed and chip, state/bzg/MAINGRADE.md) and is a wrong transform.
 # atom_l1 + dit_chunk + dit_fc123g + dit_hifi2 + dit_mask8 + dit_shard + small_mm (f_h2 stack, with _dit_fc123g_kb
@@ -323,16 +322,21 @@ BH_LEVERS_NORMAL = LEVERS_NORMAL | {"triatt_tail", "adaln_mod", "transition_ws",
 # 0.375 A CA. The same three FAILED the stricter normal bar as one block (run7/n_prec: DockQ -0.0077
 # [-0.0176, -0.0001] excludes 0, pose median 1.587 A vs a 1.564 A floor), so the split grade (run9) priced the two
 # halves separately against the same base and only the token-DiT half entered normal; see the normal grade below.
-# dit_hifi2 + dit_mask8 + dit_w8 in BH_LEVERS_NORMAL (n_w8, 2026-12-17): token-DiT weights cached as bfloat8_b with
-# its matmuls and mask at HiFi2/bfp8. 44-fold BH normal grade against 659e18c1f normal (11 complexes x seeds
-# 101-104, 5 samples, qb2 p300c, run9/n_w8 vs run6/m62): PASS, 0 failed/non-finite, DockQ -0.0039
-# [-0.0150, +0.0044], CA-lDDT -0.0023 [-0.0061, +0.0027], pLDDT -0.0018 (worst complex -0.006), ipTM +0.0462,
-# docking 24/44 both arms, same-seed pose median 1.276 A against a 1.564 A A/A seed floor. Worth -0.246 s of
-# 200-step diffusion replay (2.299 -> 2.062 s, probe_v4_all on cdk2x2_512 at AICLK 1331-1350 MHz). triatt_lofi
-# stays fast-only: stacked on top of this set it is what pushed the normal grade off the bar (DockQ -0.0039 ->
-# -0.0077, pose 1.276 -> 1.587 A), so normal takes the token-DiT half and not the pair-stream one.
+# dit_hifi2 + dit_mask8 + dit_w8 are fast-only (graded on this base, 2026-12-17): the token DiT caches its matmul
+# weights as bfloat8_b and runs its matmuls and mask at HiFi2/bfp8, worth -0.246 s of 200-step diffusion replay
+# (2.299 -> 2.062 s, probe_v4_all on cdk2x2_512 at AICLK 1331-1350 MHz). They passed the normal bar alone against the
+# older 659e18c1f base (run9/n_w8: DockQ -0.0039 [-0.0150, +0.0044], pose 1.276 A vs a 1.564 A floor), but on the
+# current normal set they do not. Two 44-fold BH normal grades on qb2 p300c (11 complexes x seeds 101-104, 5 samples,
+# base = this set without them): stacked on top of the full set, TM -0.0033 [-0.0063, -0.0001] excludes 0
+# (grade_union.md); with triatt_lofi swapped out for them, same-seed pose median 1.698 A against a 1.543 A A/A seed
+# floor (grade_bisect.md). Both FAIL, so normal keeps triatt_lofi and the token-DiT three live in --fast.
+# dit_qkvf_h2 (fast-only): overrides dit_qkvf_h4 so the 4,800 token-DiT _sdpa32_fused calls run at HiFi2 instead of
+# HiFi4. 44-fold BH fast grade with dit_w8 and triatt_lofi against 659e18c1f normal (run7/f_prec): PASS, 0
+# failed/non-finite, CA-lDDT -0.0053 [-0.0107, +0.0015] against the 0.03 bar, pLDDT -0.0024 (worst complex -0.009 vs
+# the 0.05 bar), docking 24/44 both arms, same-seed pose 1.632 A against a 1.564 A floor. Benchlocked 6-pair
+# interleaved ABBA on cdk2x2_512 at AICLK min median 1312-1325 MHz: -0.443 s/fold on top of the rest of fast.
 BH_LEVERS_FAST = BH_LEVERS_NORMAL | {"acc_off", "trimul_bres_bh", "opm_b8", "trimul_gin",
-                                     "dit_chunk", "small_mm", "dit_qkvf_h2"}
+                                     "dit_chunk", "dit_hifi2", "dit_mask8", "dit_w8", "small_mm", "dit_qkvf_h2"}
 
 
 def _under_levers(method):
