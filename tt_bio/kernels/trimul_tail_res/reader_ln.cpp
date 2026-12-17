@@ -110,17 +110,38 @@ void kernel_main() {
         const uint32_t m = m0 + b * Mb;
         cb_reserve_back(in0_cb, Mb * Kt);
         w = get_write_ptr(in0_cb);
-        for (uint32_t t = 0; t < (NOREAD ? 0 : Mb * Kt); ++t, w += tb) noc_async_read_page(m * Kt + t, x, w);
+        constexpr uint32_t MK = Mb * Kt;
+        for (uint32_t t = 0; t < (NOREAD ? 0 : MK); ++t, w += tb) {
+            noc_async_read_page(m * Kt + t, x, w);
+#if defined(T2_XPACE) && T2_XPACE > 0
+            if (((t + 1) % T2_XPACE) == 0 && (t + 1) < MK) noc_async_read_barrier();
+#endif
+        }
         noc_async_read_barrier();
         cb_push_back(in0_cb, Mb * Kt);
 
         cb_reserve_back(g_cb, Mb * gt);
         w = get_write_ptr(g_cb);
-        for (uint32_t t = 0; t < (NOREAD ? 0 : Mb * gt); ++t, w += tg) noc_async_read_page(m * gt + t, g, w);
+        constexpr uint32_t MG = Mb * gt;
+        for (uint32_t t = 0; t < (NOREAD ? 0 : MG); ++t, w += tg) {
+            noc_async_read_page(m * gt + t, g, w);
+#if defined(T2_GPACE) && T2_GPACE > 0
+            if (((t + 1) % T2_GPACE) == 0 && (t + 1) < MG) noc_async_read_barrier();
+#endif
+        }
 #ifndef T2_ZW
+#if defined(T2_GPACE) && T2_GPACE > 0
+        if constexpr (!NOREAD) noc_async_read_barrier();
+#endif
         cb_reserve_back(z_cb, Mb * Nt);
         uint32_t wz = get_write_ptr(z_cb);
-        for (uint32_t t = 0; t < (NOREAD ? 0 : Mb * Nt); ++t, wz += tz) noc_async_read_page(m * Nt + t, z, wz);
+        constexpr uint32_t MN = Mb * Nt;
+        for (uint32_t t = 0; t < (NOREAD ? 0 : MN); ++t, wz += tz) {
+            noc_async_read_page(m * Nt + t, z, wz);
+#if defined(T2_GPACE) && T2_GPACE > 0
+            if (((t + 1) % T2_GPACE) == 0 && (t + 1) < MN) noc_async_read_barrier();
+#endif
+        }
 #endif
         noc_async_read_barrier();
         cb_push_back(g_cb, Mb * gt);
