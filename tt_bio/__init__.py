@@ -37,10 +37,11 @@ from tt_bio.runtime import keep_mpi_local as _keep_mpi_local  # noqa: E402
 _keep_mpi_local()
 
 # Blackhole only: JIT-build every kernel with the 2 KiB DRAM-read split of tt-metal#59622 (a NoC stall that hangs
-# the chip). It redirects the runtime root, so it has to run before anything imports ttnn. See tt_bio.metal_overlay.
-from tt_bio.metal_overlay import ensure_bh_dram_read_split as _ensure_bh_dram_read_split  # noqa: E402
+# the chip) and the firmware with Tensix clock gating. It redirects the runtime root, so it has to run before
+# anything imports ttnn. See tt_bio.metal_overlay.
+from tt_bio.metal_overlay import ensure_bh_overlay as _ensure_bh_overlay  # noqa: E402
 
-_ensure_bh_dram_read_split()
+_ensure_bh_overlay()
 
 # A chip that stops answering must end as an error, not as a spin. tt-metal bounds its two device waits (the
 # completion queue and fetch-queue space) only when this is set, and reads it once, before the first device opens;

@@ -13,6 +13,12 @@ same way (tenstorrent/tt-metal#59622, issue #52270) and the ttnn wheels tt-bio r
 Every Protenix-v2 hang diagnosed on p150a/p300c had its signature. Same bytes, so bit-identical.
 ``TT_BIO_BH_DRAM_READ_SPLIT=0`` turns it off; a ``TT_METAL_RUNTIME_ROOT`` the user set is respected.
 
+``fw_clock_gating`` (Blackhole hosts, on at ``import tt_bio``, ``TT_BIO_BH_CLOCK_GATING=0`` turns it off): BRISC
+firmware calls its own ``enable_power_management()``, so a Tensix clocks its FPU, SFPU, register blocks and NoC only
+while it uses them. An open idle p300c chip drops from ~58 W to ~40 W and a power-capped fold gets that budget back
+as clock. Clock gates change when a unit is clocked, not what it computes. The registers survive a device close and
+clear on a chip reset. The firmware is then JIT-built from the overlay instead of loaded precompiled.
+
 ``silu_f32`` (Protenix's ``silu_f32`` lever, see tenstorrent.silu_ckc): ``calculate_silu`` drops the
 caller's ``APPROXIMATION_MODE`` (every sibling activation honours it) and on an fp32 dest runs the
 accurate exp and a two-step reciprocal, 92 SFPU instructions a row on Wormhole. The patch threads the
@@ -253,6 +259,23 @@ def _patch_dram_read_split(src: str) -> str:
     return src.replace(_READ_ANCHOR, _READ_SPLIT + _READ_ANCHOR)
 
 
+# Tensix clock gating (Blackhole). BRISC firmware ships enable_power_management(): clock gates on the FPU, SFPU,
+# register blocks and NoC with a 32-cycle hysteresis. device_setup() leaves the call commented out, so every Tensix
+# clocks its compute units whether a kernel uses them or not. On a p300c an open idle chip draws ~58 W against
+# ~16 W closed (core rail, AICLK 1350), and the dispatch kernels and firmware spin loops explain under 1 W of it.
+# Clock gates change when a unit is clocked, not what it computes. DEST gating stays off as the firmware sets it.
+# Firmware is otherwise loaded precompiled, so an overlay that patches it also sets TT_METAL_DISABLE_PRECOMPILED_FW
+# (see enable()).
+FW_SRC = "tt_metal/hw/firmware/src/tt-1xx"
+_CG_OFF = "    // FIXME MT: enable later\n    // enable_power_management();\n"
+
+
+def _patch_fw_clock_gating(src: str) -> str:
+    if src.count(_CG_OFF) != 1:
+        raise RuntimeError("fw_clock_gating: brisc.cc device_setup() anchor moved or already patched")
+    return src.replace(_CG_OFF, "#if defined(ARCH_BLACKHOLE)\n    enable_power_management();\n#endif\n")
+
+
 PATCHES = {
     "bh_dram_read_split": {DATAFLOW_API: _patch_dram_read_split},
     "silu_f32": {
@@ -271,6 +294,7 @@ PATCHES = {
         for arch in ARCHES
         for name, fn in (("ckernel_sfpu_gelu.h", _patch_gelu_f32), ("ckernel_sfpu_gelu_f32.h", _add_gelu_f32))
     },
+    "fw_clock_gating": {f"{FW_SRC}/brisc.cc": _patch_fw_clock_gating},
 }
 
 
@@ -409,6 +433,8 @@ def enable(names) -> Path:
     base = os.environ["TT_BIO_METAL_OVERLAY_CACHE"]
     os.environ["TT_METAL_CACHE"] = str(Path(base) / out.name if base else out / "jit")
     os.environ["TT_BIO_METAL_OVERLAY"] = ",".join(want)
+    if any(rel.startswith(FW_SRC) for name in want for rel in PATCHES[name]):
+        os.environ["TT_METAL_DISABLE_PRECOMPILED_FW"] = "1"  # else the wheel's prebuilt firmware ignores the patch
     return out
 
 
@@ -440,15 +466,18 @@ def blackhole_host() -> bool:
     return False
 
 
-def ensure_bh_dram_read_split() -> Path | None:
-    """``bh_dram_read_split`` on a Blackhole host. Returns the overlay, or None when not applied."""
-    if not env_flag("TT_BIO_BH_DRAM_READ_SPLIT", True):
+def ensure_bh_overlay() -> Path | None:
+    """The Blackhole overlay (``bh_dram_read_split``, ``fw_clock_gating``) on a Blackhole host. Returns the overlay,
+    or None when not applied."""
+    want = tuple(name for name, flag in (("bh_dram_read_split", "TT_BIO_BH_DRAM_READ_SPLIT"),
+                                         ("fw_clock_gating", "TT_BIO_BH_CLOCK_GATING")) if env_flag(flag, True))
+    if not want:
         return None
     if "TT_METAL_RUNTIME_ROOT" in os.environ and "TT_BIO_METAL_OVERLAY" not in os.environ:
         return None
     if not blackhole_host():
         return None
     try:
-        return enable(("bh_dram_read_split",))
+        return enable(want)
     except (OSError, RuntimeError):
         return None

@@ -110,6 +110,9 @@ def _dataflow_root(tmp_path):
     hdr.parent.mkdir(parents=True)
     hdr.write_text("// head\n" + MO._READ_ANCHOR + "\n    }\n")
     (hdr.parent / "sibling.h").write_text("sibling")
+    fw = root / MO.FW_SRC / "brisc.cc"
+    fw.parent.mkdir(parents=True)
+    fw.write_text("void device_setup() {\n" + MO._CG_OFF + "}\n")
     (root / "tt_metal" / "other").mkdir()
     (root / "runtime").mkdir()
     return root
@@ -138,6 +141,7 @@ def _clean_env(monkeypatch, tmp_path, stock):
     monkeypatch.setattr(MO, "runtime_root", lambda: stock)
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg"))
     for v in ("TT_METAL_RUNTIME_ROOT", "TT_METAL_HOME", "TT_METAL_CACHE", "TT_BIO_BH_DRAM_READ_SPLIT",
+              "TT_BIO_BH_CLOCK_GATING", "TT_METAL_DISABLE_PRECOMPILED_FW",
               "TT_BIO_METAL_OVERLAY", "TT_BIO_METAL_OVERLAY_STOCK", "TT_BIO_METAL_OVERLAY_CACHE"):
         # setenv first so monkeypatch records the variable: enable() writes os.environ directly, and a
         # variable monkeypatch never touched would leak the fake overlay root into every later test.
@@ -146,25 +150,39 @@ def _clean_env(monkeypatch, tmp_path, stock):
 
 
 @pytest.mark.parametrize("bh,off,user_root", [(False, False, False), (True, True, False), (True, False, True)])
-def test_dram_read_split_left_alone(monkeypatch, tmp_path, bh, off, user_root):
+def test_bh_overlay_left_alone(monkeypatch, tmp_path, bh, off, user_root):
     _clean_env(monkeypatch, tmp_path, _dataflow_root(tmp_path))
     monkeypatch.setattr(MO, "blackhole_host", lambda: bh)
     if off:
         monkeypatch.setenv("TT_BIO_BH_DRAM_READ_SPLIT", "0")
+        monkeypatch.setenv("TT_BIO_BH_CLOCK_GATING", "0")
     if user_root:
         monkeypatch.setenv("TT_METAL_RUNTIME_ROOT", "/mine")
-    assert MO.ensure_bh_dram_read_split() is None
+    assert MO.ensure_bh_overlay() is None
     assert os.environ.get("TT_METAL_RUNTIME_ROOT") == ("/mine" if user_root else None)
 
 
-def test_dram_read_split_on_blackhole_with_its_own_jit_cache(monkeypatch, tmp_path):
+def test_bh_overlay_on_blackhole_with_its_own_jit_cache(monkeypatch, tmp_path):
     _clean_env(monkeypatch, tmp_path, _dataflow_root(tmp_path))
     monkeypatch.setattr(MO, "blackhole_host", lambda: True)
     monkeypatch.setenv("TT_METAL_CACHE", str(tmp_path / "jc"))
-    out = MO.ensure_bh_dram_read_split()
+    out = MO.ensure_bh_overlay()
     assert os.environ["TT_METAL_RUNTIME_ROOT"] == str(out) and "TT_METAL_HOME" not in os.environ
     assert os.environ["TT_METAL_CACHE"] == str(tmp_path / "jc" / out.name)
-    assert MO.ensure_bh_dram_read_split() == out  # a child process inherits it, does not stack it
+    assert os.environ["TT_BIO_METAL_OVERLAY"] == "bh_dram_read_split,fw_clock_gating"
+    assert os.environ["TT_METAL_DISABLE_PRECOMPILED_FW"] == "1"  # the prebuilt firmware would ignore the patch
+    fw = (out / MO.FW_SRC / "brisc.cc").read_text()
+    assert "    enable_power_management();" in fw and "// enable_power_management" not in fw
+    assert MO.ensure_bh_overlay() == out  # a child process inherits it, does not stack it
+
+
+def test_clock_gating_off_keeps_precompiled_firmware(monkeypatch, tmp_path):
+    _clean_env(monkeypatch, tmp_path, _dataflow_root(tmp_path))
+    monkeypatch.setattr(MO, "blackhole_host", lambda: True)
+    monkeypatch.setenv("TT_BIO_BH_CLOCK_GATING", "0")
+    MO.ensure_bh_overlay()
+    assert os.environ["TT_BIO_METAL_OVERLAY"] == "bh_dram_read_split"
+    assert "TT_METAL_DISABLE_PRECOMPILED_FW" not in os.environ
 
 
 def test_a_second_enable_adds_to_the_overlay(monkeypatch, tmp_path):
