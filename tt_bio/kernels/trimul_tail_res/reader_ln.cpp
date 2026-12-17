@@ -10,6 +10,9 @@
 // T2_ZW (trimul_tail.T2_ZW): the writer reads z instead (writer.cpp), so x / g and z stream on two RISCs.
 // GATE 1: the g accessor is xb (the trimul's input norm, Kt tiles per row tile) and goes to c_6; Wg
 // follows Wp in c_1 (compute_ln.cpp computes g itself).
+// T2_GIN (compute_ln.cpp): the g accessor is T1's ROW_MAJOR fp32 z row statistics [.., 64] (32 means, 32 rstd per row
+// tile, one 256 B page), staged in c_31 and spread into column 0 of the mean (c_29) and rstd (c_30) tiles; the wg
+// accessor is Wg_out, read after Wp into c_1, and two more accessors carry layer_norm_in's gamma / beta (c_27 / c_28).
 #include "api/dataflow/dataflow_api.h"
 #include "ttnn/kernel/dataflow/generate_reduce_scaler.hpp"
 #include "../common/weight_mcast.hpp"
@@ -18,6 +21,11 @@
 #endif
 #ifndef T2STATS
 #define T2STATS 0
+#endif
+#ifdef T2_GIN
+constexpr bool GIN = true;
+#else
+constexpr bool GIN = false;
 #endif
 
 void kernel_main() {
@@ -45,13 +53,25 @@ void kernel_main() {
     const auto gm = TensorAccessor(gm_args, get_common_arg_val<uint32_t>(4));
     const auto bt = TensorAccessor(bt_args, get_common_arg_val<uint32_t>(5));
     const auto wg = TensorAccessor(wg_args, get_common_arg_val<uint32_t>(6));
+#ifdef T2_GIN
+    static_assert(!T2MCAST && !T2STATS, "T2_GIN reads its weights per core");
+    constexpr auto giw_args = TensorAccessorArgs<wg_args.next_compile_time_args_offset()>();
+    constexpr auto gib_args = TensorAccessorArgs<giw_args.next_compile_time_args_offset()>();
+    const auto giw = TensorAccessor(giw_args, get_common_arg_val<uint32_t>(7));
+    const auto gib = TensorAccessor(gib_args, get_common_arg_val<uint32_t>(8));
+    constexpr uint32_t giw_cb = tt::CBIndex::c_27;
+    constexpr uint32_t gib_cb = tt::CBIndex::c_28;
+    constexpr uint32_t mz_cb = tt::CBIndex::c_29;
+    constexpr uint32_t rz_cb = tt::CBIndex::c_30;
+    constexpr uint32_t stg_cb = tt::CBIndex::c_31;
+#endif
     const uint32_t m0 = get_arg_val<uint32_t>(0);
     const uint32_t nblocks = get_arg_val<uint32_t>(1);
 
     constexpr uint32_t in0_cb = tt::CBIndex::c_0;
     constexpr uint32_t in1_cb = tt::CBIndex::c_1;
     constexpr uint32_t g_cb = GATE ? tt::CBIndex::c_6 : tt::CBIndex::c_5;
-    constexpr uint32_t gt = GATE ? Kt : Nt;                     // g / xb tiles per row tile
+    constexpr uint32_t gt = GATE ? Kt : Nt;                     // g / xb tiles per row tile (T2_GIN: no tiles)
     constexpr uint32_t z_cb = tt::CBIndex::c_7;
     constexpr uint32_t gamma_cb = tt::CBIndex::c_8;
     constexpr uint32_t beta_cb = tt::CBIndex::c_9;
@@ -61,6 +81,7 @@ void kernel_main() {
     const uint32_t tw = get_tile_size(in1_cb);                  // the weights' own pages, whatever x is
     const uint32_t tv = get_tile_size(gamma_cb);
     const uint32_t tg = get_tile_size(g_cb);                    // bf16, or bfp8 g_out (trimul_b8in)
+    (void)tg;
     const uint32_t tz = get_tile_size(z_cb);                    // bf16 z, or float32 under T2_RES32
 
     generate_reduce_scaler(scaler_cb, SCALER);
@@ -74,7 +95,7 @@ void kernel_main() {
         for (uint32_t i = 0; i < 1024; ++i) p[i] = EPS;
         cb_push_back(eps_cb, 1);
     }
-    cb_reserve_back(in1_cb, (1 + GATE) * Kt * Nt);
+    cb_reserve_back(in1_cb, (1 + (GATE || GIN)) * Kt * Nt);
     cb_reserve_back(gamma_cb, Kt);
     cb_reserve_back(beta_cb, Kt);
     // T2MCAST (trimul_tail.T2_MCAST, not GATE): core 0 reads Wp, gamma, beta and multicasts them
@@ -84,7 +105,7 @@ void kernel_main() {
     uint32_t w = get_write_ptr(in1_cb);
     if (sender) {
         for (uint32_t t = 0; t < Kt * Nt; ++t, w += tw) noc_async_read_page(t, wp, w);
-        if constexpr (GATE) {
+        if constexpr (GATE || GIN) {
             for (uint32_t t = 0; t < Kt * Nt; ++t, w += tw) noc_async_read_page(t, wg, w);
         }
         w = get_write_ptr(gamma_cb);
@@ -102,9 +123,24 @@ void kernel_main() {
             weight_mcast::receive<7>();
         }
     }
-    cb_push_back(in1_cb, (1 + GATE) * Kt * Nt);
+    cb_push_back(in1_cb, (1 + (GATE || GIN)) * Kt * Nt);
     cb_push_back(gamma_cb, Kt);
     cb_push_back(beta_cb, Kt);
+#ifdef T2_GIN
+    {
+        const uint32_t tgi = get_tile_size(giw_cb);
+        cb_reserve_back(giw_cb, Kt);
+        cb_reserve_back(gib_cb, Kt);
+        w = get_write_ptr(giw_cb);
+        for (uint32_t t = 0; t < Kt; ++t, w += tgi) noc_async_read_page(t, giw, w);
+        w = get_write_ptr(gib_cb);
+        for (uint32_t t = 0; t < Kt; ++t, w += tgi) noc_async_read_page(t, gib, w);
+        noc_async_read_barrier();
+        cb_push_back(giw_cb, Kt);
+        cb_push_back(gib_cb, Kt);
+    }
+    const uint32_t stg = get_write_ptr(stg_cb);
+#endif
 
     for (uint32_t b = 0; b < nblocks; ++b) {
         const uint32_t m = m0 + b * Mb;
@@ -120,9 +156,14 @@ void kernel_main() {
         noc_async_read_barrier();
         cb_push_back(in0_cb, Mb * Kt);
 
+#ifdef T2_GIN
+        for (uint32_t r = 0; r < (NOREAD ? 0 : Mb); ++r) noc_async_read_page(m + r, g, stg + r * 256);
+        constexpr uint32_t MG = 0;
+#else
         cb_reserve_back(g_cb, Mb * gt);
         w = get_write_ptr(g_cb);
         constexpr uint32_t MG = Mb * gt;
+#endif
         for (uint32_t t = 0; t < (NOREAD ? 0 : MG); ++t, w += tg) {
             noc_async_read_page(m * gt + t, g, w);
 #if defined(T2_GPACE) && T2_GPACE > 0
@@ -144,7 +185,26 @@ void kernel_main() {
         }
 #endif
         noc_async_read_barrier();
+#ifdef T2_GIN
+        cb_reserve_back(mz_cb, Mb);
+        cb_reserve_back(rz_cb, Mb);
+        {
+            volatile tt_l1_ptr uint32_t* src = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(stg);
+            volatile tt_l1_ptr uint32_t* mt = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(mz_cb));
+            volatile tt_l1_ptr uint32_t* rt = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(rz_cb));
+            for (uint32_t r = 0; r < Mb; ++r, src += 64, mt += 1024, rt += 1024) {
+                for (uint32_t i = 0; i < 32; ++i) {      // row i of the tile, column 0: face 0 rows 0-15, face 2 16-31
+                    const uint32_t o = i < 16 ? i * 16 : 512 + (i - 16) * 16;
+                    mt[o] = src[i];
+                    rt[o] = src[32 + i];
+                }
+            }
+        }
+        cb_push_back(mz_cb, Mb);
+        cb_push_back(rz_cb, Mb);
+#else
         cb_push_back(g_cb, Mb * gt);
+#endif
 #ifndef T2_ZW
         cb_push_back(z_cb, Mb * Nt);
 #endif

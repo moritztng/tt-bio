@@ -107,6 +107,22 @@ static_assert(!GATE && !FOLD && !EXTRA && !RNE && SIGPOLY, "T2_PSIG is the plain
 #else
 constexpr bool PSIG = false;
 #endif
+// T2_GIN (trimul_tail.fused_tail_ln `gin`, lever trimul_t2_gin; the plain non-moved form): g is not read from DRAM but
+// formed here byte for byte as trimul_in_t1 forms the g_out it no longer writes. layer_norm_in(z) from T1's own row
+// statistics (c_29 mean, c_30 rstd, column 0, forwarded under T1_RSTD_OUT 2) by T1's stage chain: x - mean and * rstd
+// and * gamma each packed float32, + beta packed bf16 into c_6; then xn @ Wg_out (resident after Wp in c_1) as one
+// K block in k order through matmul_block at the kernel's fidelity, packed bf16 into c_5. z (c_7) is the tensor T1
+// normalised; the epilogue pops it as before, so everything after c_5 is the plain form unchanged.
+#ifdef T2_GIN
+constexpr bool GIN = true;
+static_assert(!GATE && !FOLD && !MOVED && !EXTRA && Kt == Nt, "T2_GIN is the plain non-moved form, K == N");
+constexpr uint32_t cb_gin_w = tt::CBIndex::c_27;   // layer_norm_in gamma, Kt tiles, resident
+constexpr uint32_t cb_gin_b = tt::CBIndex::c_28;   // layer_norm_in beta, Kt tiles, resident
+constexpr uint32_t cb_mz = tt::CBIndex::c_29;      // z row means, fp32, Mb tiles a block (column 0)
+constexpr uint32_t cb_rz = tt::CBIndex::c_30;      // z rsqrt(var + eps), fp32, Mb tiles a block (column 0)
+#else
+constexpr bool GIN = false;
+#endif
 #ifndef T2STATS
 #define T2STATS 0
 #endif
@@ -318,6 +334,89 @@ ALWI void psig_pack_block(uint32_t g0, bool do_init) {
 }
 #endif
 
+#ifdef T2_GIN
+// One row tile's `x op b` over Kt tiles, as ln_prologue::stage issues it, with the a / b tiles at offsets: a tile
+// a0 + i, b tile b0 (COL) or i (ROW), packed in i order to `out`.
+template <ln_prologue::Op OP>
+ALWI void gin_stage(uint32_t a, uint32_t a0, uint32_t b, uint32_t b0, uint32_t out) {
+    reconfig_data_format(a, b);
+    pack_reconfig_data_format(out);
+    if constexpr (OP == ln_prologue::SUB_COL) sub_bcast_cols_init_short(a, b);
+    if constexpr (OP == ln_prologue::MUL_COL) {
+        mul_bcast_cols_init_short(a, b);
+        ln_prologue::mul_math_init<BroadcastType::COL, LN_CFID>(a, b);
+    }
+    if constexpr (OP == ln_prologue::MUL_ROW) {
+        mul_bcast_rows_init_short(a, b);
+        ln_prologue::mul_math_init<BroadcastType::ROW, LN_GFID>(a, b);
+    }
+    cb_reserve_back(out, Kt);
+    for (uint32_t i = 0; i < Kt; ++i) {
+        tile_regs_acquire();
+        if constexpr (OP == ln_prologue::SUB_COL) sub_tiles_bcast_cols(a, b, a0 + i, b0, 0);
+        if constexpr (OP == ln_prologue::MUL_COL) ln_prologue::mul<BroadcastType::COL, LN_CFID>(a, b, a0 + i, b0, 0);
+        if constexpr (OP == ln_prologue::MUL_ROW) ln_prologue::mul<BroadcastType::ROW, LN_GFID>(a, b, a0 + i, i, 0);
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_tile(0, out);
+        tile_regs_release();
+    }
+    cb_push_back(out, Kt);
+}
+
+// The block's g (Mb * Nt bf16 tiles) into cb_g from the Mb row tiles of z at the front of cb_z (not popped).
+ALWI void gin_block() {
+    constexpr uint32_t blk = Mb * Nt;
+    cb_wait_front(cb_z, blk);
+    cb_wait_front(cb_mz, Mb);
+    cb_wait_front(cb_rz, Mb);
+    cb_reserve_back(cb_xb, Mb * Kt);
+    for (uint32_t mi = 0; mi < Mb; ++mi) {
+        gin_stage<ln_prologue::SUB_COL>(cb_z, mi * Kt, cb_mz, mi, cb_xc);      // xc = z - mean
+        cb_wait_front(cb_xc, Kt);
+        gin_stage<ln_prologue::MUL_COL>(cb_xc, 0, cb_rz, mi, cb_tmp);         // * rstd
+        cb_pop_front(cb_xc, Kt);
+        cb_wait_front(cb_tmp, Kt);
+        gin_stage<ln_prologue::MUL_ROW>(cb_tmp, 0, cb_gin_w, 0, cb_xc);       // * gamma
+        cb_pop_front(cb_tmp, Kt);
+        cb_wait_front(cb_xc, Kt);
+        reconfig_data_format(cb_xc, cb_gin_b);                                 // + beta, bf16
+        pack_reconfig_data_format(cb_xb);
+        add_bcast_rows_init_short(cb_xc, cb_gin_b);
+        for (uint32_t i = 0; i < Kt; ++i) {
+            tile_regs_acquire();
+            add_tiles_bcast_rows(cb_xc, cb_gin_b, i, i, 0);
+            tile_regs_commit();
+            tile_regs_wait();
+            pack_tile(0, cb_xb);
+            tile_regs_release();
+        }
+        cb_pop_front(cb_xc, Kt);
+    }
+    cb_push_back(cb_xb, Mb * Kt);
+    cb_pop_front(cb_mz, Mb);
+    cb_pop_front(cb_rz, Mb);
+
+    cb_wait_front(cb_xb, Mb * Kt);                                             // g = xn @ Wg_out
+    mm_block_init_short(cb_xb, cb_w, false, Nt, 1, Kt);
+    reconfig_data_format(cb_w, cb_xb);
+    pack_reconfig_data_format(cb_g);
+    cb_reserve_back(cb_g, blk);
+    for (uint32_t mi = 0; mi < Mb; ++mi) {
+        tile_regs_acquire();
+        uint32_t i0 = mi * Kt;
+        uint32_t i1 = Kt * Nt;
+        for (uint32_t k = 0; k < Kt; ++k, ++i0, i1 += Nt) matmul_block(cb_xb, cb_w, i0, i1, 0, false, Nt, 1, Kt);
+        tile_regs_commit();
+        tile_regs_wait();
+        for (uint32_t i = 0; i < Nt; ++i) pack_tile(i, cb_g);
+        tile_regs_release();
+    }
+    cb_push_back(cb_g, blk);
+    cb_pop_front(cb_xb, Mb * Kt);
+}
+#endif
+
 #ifdef T2_LN_BATCH
 // Batched LayerNorm across all Mb rows of a block: 4-phase stage-major with 4-tile DST acquires (bit-exact with
 // ln_prologue::layer_norm_row).
@@ -513,9 +612,13 @@ void kernel_main() {
 #ifdef T2_PSIG
     PACK((llk_math_eltwise_unary_sfpu_silu_init<true>()));   // the packer thread's SFPU address modes
 #endif
-    cb_wait_front(cb_w, (1 + GATE) * Kt * Nt);
+    cb_wait_front(cb_w, (1 + (GATE || GIN)) * Kt * Nt);
     cb_wait_front(cb_gamma, Kt);
     cb_wait_front(cb_beta, Kt);
+#ifdef T2_GIN
+    cb_wait_front(cb_gin_w, Kt);
+    cb_wait_front(cb_gin_b, Kt);
+#endif
     cb_wait_front(cb_scaler, 1);
     cb_wait_front(cb_eps, 1);
     if constexpr (NBIAS > 0) cb_wait_front(cb_bias, NBIAS * Nt);
@@ -535,6 +638,9 @@ void kernel_main() {
             }
 #endif
         }
+#ifdef T2_GIN
+        gin_block();
+#endif
 
         // 2. p = x_norm @ Wp (FOLD: x @ Wc), one K block accumulated in DST in k order, packed to bf16.
         cb_wait_front(cb_a, Mb * Kt);

@@ -1149,7 +1149,7 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
            "apb_qkvg", "dit_q128", "pz_rows_dev", "trimul_t1_il4", "trimul_t1_il4g", "trimul_t2_wmc", "ws_hsplit_wmc", "ws_hsplit_seed", "ws_hsplit_mmred", "triatt_tail_wmc", "triatt_tail_zt",
            "dit_mmgate", "triatt_tail_t_pipe", "apb_sdpa", "apb_qkvf", "triatt_stream", "triatt_pack_grid", "triatt_tail_pg",
            "pwa_heads", "pwa_mm_hifi3", "pair_recycle", "triatt_sdpa_tail",
-           "pair_ln", "pair_ln_hm", "apb_qkvf_bf16", "trimul_t2_zgate")
+           "pair_ln", "pair_ln_hm", "apb_qkvf_bf16", "trimul_t2_zgate", "trimul_t2_gin")
 # Named but in no shared mode set until their fold grade puts them in one. ESMFold2's own --fast set
 # (esmfold2_runtime.LEVERS_FAST) names trimul_b8in and the ef2_* switches, graded on ESMFold2's fold. AF2 names
 # triatt_tail_bias and pair_mm in its own set: graded on AF2-IG only, and each would reach any other
@@ -1189,7 +1189,7 @@ UNGRADED_LEVERS = frozenset({"atom_mod", "triatt_tail_pg", "trimul_t1b8_near", "
                              "pz_rows_dev", "trimul_t1_il4", "trimul_t1_il4g", "trimul_t2_wmc", "ws_hsplit_wmc", "ws_hsplit_seed", "ws_hsplit_mmred", "triatt_tail_wmc",
                              "dit_mmgate", "triatt_tail_t_pipe", "apb_sdpa", "apb_qkvf", "triatt_stream", "triatt_pack_grid", "pair_recycle",
                              "dit_cond_l1", "dit_act_l1", "pair_ln", "pair_ln_hm", "apb_qkvf_bf16",
-                             "trimul_t2_zgate"})
+                             "trimul_t2_zgate", "trimul_t2_gin"})
 # trimul_t2_zgate is graded and FAILED, not merely ungraded: the 11-complex 44-fold normal grade rejects all
 # three precision shapes on CA-lDDT (CI excludes 0) despite -0.107 s per B=8 fold. Keep it out of every mode
 # set; the measurement and the two follow-ups live in trimul_tail.py's lever comment and state/bzg/KLT2.md.
@@ -11669,7 +11669,8 @@ class TriangleMultiplication(Module):
     def _t2_zgate_want(self, x, H, shp, add_to_input, fused_residual, stream32, stats, row_norm) -> int:
         """Row-stats width (1 or 2) T1 should emit for `trimul_t2_zgate`, or 0 when inactive/ineligible."""
         TT1 = _trimul_tail
-        if is_wormhole() or not (TT1.T2_ZGATE or lever("trimul_t2_zgate")):
+        gin = TT1.t2_gin_on()
+        if is_wormhole() or not (gin or TT1.T2_ZGATE or lever("trimul_t2_zgate")):
             return 0
         if (not add_to_input or fused_residual is not None or stream32 is not None
                 or stats is not None or row_norm or ops.taping() or _FAST_MODE
@@ -11685,7 +11686,7 @@ class TriangleMultiplication(Module):
         if (x.dtype != ttnn.bfloat16 or x.layout != ttnn.TILE_LAYOUT
                 or x.memory_config() != ttnn.DRAM_MEMORY_CONFIG):
             return 0
-        return TT1.t2_zgate_ext()
+        return 2 if gin else TT1.t2_zgate_ext()
 
     def _t1_in(self, x, mask, H, shp, stats=None, big=False, rstd_out=0):
         """T1's `(a, b, g_out, a_masked, groups, pairs, rstd_out)` for this call, or None, in which case nothing ran.
@@ -13389,11 +13390,17 @@ class TriangleMultiplication(Module):
                 return fused
         if t1_rstd_out > 0 and g_out_fused is not None and not x_normed and add_to_input and not ops.taping():
             t2m_flush()
-            fused = _trimul_tail.fused_tail_zgate(
-                x, self.out_norm_weight, self.out_norm_bias, self.out_p_weight,
-                self.in_norm_weight, self.in_norm_bias, self.g_out_weight, x_in,
-                _mm_generic.ckc_args(self.compute_kernel_config), tuple(COMPUTE_GRID_MAIN),
-                stats=g_out_fused, ext_rstd=t1_rstd_out)
+            if _trimul_tail.t2_gin_on():
+                fused = _trimul_tail.fused_tail_ln(
+                    x, self.out_norm_weight, self.out_norm_bias, self.out_p_weight, None, x_in,
+                    _mm_generic.ckc_args(self.compute_kernel_config), tuple(COMPUTE_GRID_MAIN),
+                    gin=(self.in_norm_weight, self.in_norm_bias, self.g_out_weight, g_out_fused))
+            else:
+                fused = _trimul_tail.fused_tail_zgate(
+                    x, self.out_norm_weight, self.out_norm_bias, self.out_p_weight,
+                    self.in_norm_weight, self.in_norm_bias, self.g_out_weight, x_in,
+                    _mm_generic.ckc_args(self.compute_kernel_config), tuple(COMPUTE_GRID_MAIN),
+                    stats=g_out_fused, ext_rstd=t1_rstd_out)
             if fused is not None:
                 ttnn.deallocate(x)
                 if x_norm_in is not None:

@@ -1066,7 +1066,7 @@ def _t2_pace(kt, nt, x, g, moved, psig=0):
             aw if T2_WPACE is None else int(T2_WPACE))
 
 
-def _t2_ln_batch_on(kt, nt, Mb, gate, fold, moved, extra, stats, room, psig=0):
+def _t2_ln_batch_on(kt, nt, Mb, gate, fold, moved, extra, stats, room, psig=0, gin=False):
     """Whether plain T2 uses stage-major batched LayerNorm across Mb rows (4-tile DST acquires, bit-exact)."""
     if Mb <= 1 or gate or fold or moved is not None or extra or stats is not None:
         return False
@@ -1076,7 +1076,7 @@ def _t2_ln_batch_on(kt, nt, Mb, gate, fold, moved, extra, stats, room, psig=0):
     if is_wormhole() or kt > 4:
         return False
     extra_tiles = (6 + 4 * kt) * (Mb - 1) + ((2 if psig == 1 else 1) * Mb * nt if psig else 0)
-    return (_t2_tiles(kt, nt, Mb, gate, None, extra) + extra_tiles) * MG.tile_bytes(ttnn.bfloat16) <= room
+    return (_t2_tiles(kt, nt, Mb, gate, None, extra, gin=gin) + extra_tiles) * MG.tile_bytes(ttnn.bfloat16) <= room
 
 
 # trimul_t2_wmc: the plain-form T2 also multicasts at these keys, up to the given row count. OpenDDE v2's c_z 512 (16, 16)
@@ -1209,6 +1209,38 @@ def t2_key(kt, nt, res32=False):
             or ((kt, nt) in T2_RES32_KEYS and res32))
 
 
+def t2_gin_why(x, wp, resid, gin, wg, copy, stream16, moved, stats):
+    """None when the plain form can form g from `gin` = (in_w, in_b, wg_out, z_stats) itself, else the reason."""
+    from .tenstorrent import is_wormhole
+    in_w, in_b, wgo, st = gin
+    K, N = (int(d) for d in wp.shape[-2:])
+    xs = [int(d) for d in x.shape]
+    if (is_wormhole() or wg is not None or copy is not None or stream16 or moved is not None or stats is not None
+            or K != N):
+        return "gin_form"
+    if not (_vec_ok(in_w, K) and _vec_ok(in_b, K)) or [int(d) for d in wgo.shape] != [K, N] \
+            or wgo.dtype != ttnn.bfloat16 or wgo.layout != ttnn.TILE_LAYOUT:
+        return "gin_params"
+    if resid is None or [int(d) for d in resid.shape] != xs or resid.dtype != ttnn.bfloat16 or len(xs) not in (3, 4):
+        return "gin_resid"
+    S = xs[-2]
+    if (st is None or st.dtype != ttnn.float32 or st.layout != ttnn.ROW_MAJOR_LAYOUT
+            or st.memory_config() != ttnn.DRAM_MEMORY_CONFIG
+            or [int(d) for d in st.shape] != [xs[0] if len(xs) == 4 else 1, xs[-3], S // TILE, 64]):
+        return "gin_stats"
+    return None
+
+
+class _GinG:
+    """What the plain form's checks, keys and buffers read of the g_out T2_GIN forms itself: bf16 in DRAM."""
+    def __init__(self, shape):
+        self.shape = self.padded_shape = shape
+        self.dtype, self.layout = ttnn.bfloat16, ttnn.TILE_LAYOUT
+
+    def memory_config(self):
+        return ttnn.DRAM_MEMORY_CONFIG
+
+
 def _t2_shape_why(xs, xps, ln_w, ln_b, wp, g, resid, wg=None, res32=False):
     """T2's checks on everything but x's own dtype / memory: `xs` / `xps` are x's logical and padded
     shape in the [.., S, S, K] layout T2 reads (T2CM passes its channel-major x's shape permuted)."""
@@ -1244,7 +1276,7 @@ def _t2_shape_why(xs, xps, ln_w, ln_b, wp, g, resid, wg=None, res32=False):
     return None
 
 
-def _t2_tiles(kt, nt, Mb, gate=False, moved=None, extra=0, res32=False, grow=False):
+def _t2_tiles(kt, nt, Mb, gate=False, moved=None, extra=0, res32=False, grow=False, gin=False):
     """bf16-tile equivalents of T2's circular buffers per core (an fp32 tile counts 2). The GATE
     form adds Wg and the double-buffered xb rows, and computes g single-buffered. `moved` = (Cp, P):
     T2m assembles one x row at a time (Kt tiles instead of 2 Mb Kt), plus the gather's two-tile
@@ -1261,6 +1293,9 @@ def _t2_tiles(kt, nt, Mb, gate=False, moved=None, extra=0, res32=False, grow=Fal
     if res32:   # c_2 and c_7 float32, plus c_21 the bf16 copy
         bf16 += 6 * blk
     fp32 = 1 + 3 + 2 * kt
+    if gin:     # Wg_out, xn_in rows, its gamma / beta; mean and rstd double buffered; the stats' 256 B pages
+        bf16 += kt * nt + Mb * kt + 2 * kt + -(-Mb * 256 // 2048)
+        fp32 += 4 * Mb
     return bf16 + 2 * fp32
 
 
@@ -1276,7 +1311,7 @@ def _t2_stats_tiles(kt, nt, Mb):
 
 
 def _build_t2(x, ln_w, ln_b, wp, g, resid, grid, ckc, block, eps, wg=None, moved=None, ex=None, fold=False, rot=False,
-              copy=None, stats=None, ln_batch=False, pace=(0, 0, 0)):
+              copy=None, stats=None, ln_batch=False, pace=(0, 0, 0), gin=None):
     """T2's program. `wg`: the GATE form. `moved` (T2m, and T2CM with c_off 0): see `fused_tail_ln`.
     `ex` (moved only) = (bp, bg, mask, out), see `fused_tail_ln_cm`. `fold`: T2_FOLD, `wp` and `ln_b`
     already Wc and the bias tiles."""
@@ -1298,9 +1333,12 @@ def _build_t2(x, ln_w, ln_b, wp, g, resid, grid, ckc, block, eps, wg=None, moved
     z8 = resid.dtype == ttnn.bfloat8_b      # pair_bfp8z: z in c_7 and the sum out of c_2 are bfp8
     if z8:
         defines.append(("T2_Z8", "1"))
+    if gin is not None:
+        defines.append(("T2_GIN", "1"))
     gx, gy = grid
     ncores = gx * gy
-    mcast = _t2_mcast(kt, nt, gate, EXTRA, grid, _rows(x) if moved is None else int(x.padded_shape[-1]) ** 2)
+    mcast = _t2_mcast(kt, nt, gate or gin is not None, EXTRA, grid,
+                      _rows(x) if moved is None else int(x.padded_shape[-1]) ** 2)
     mc, sems = _mcast_args(x.device(), gx, gy) if mcast else ([], [])
     me = lambda c: [int(c == 0)] if mcast else []  # noqa: E731
     grow = moved is not None and T2_GROW and _t2_grow_fits(kt, nt, Mb, gate, moved[1] // TILE, moved[2], EXTRA)
@@ -1357,9 +1395,11 @@ def _build_t2(x, ln_w, ln_b, wp, g, resid, grid, ckc, block, eps, wg=None, moved
     if moved is None:
         reader = ttnn.KernelDescriptor(
             kernel_source=str(d / "reader_ln.cpp"), source_type=src, core_ranges=core_grid,
-            compile_time_args=[kt, nt, Mb, scaler, eps_bits, int(gate), T2_ABL] + acc(x) + acc(wp) + acc(g)
-            + acc(resid) + acc(ln_w) + acc(ln_b) + acc(wg if gate else wp) + st_scaler,
-            runtime_args=rd, common_runtime_args=[0] * (7 + len(mc)),
+            compile_time_args=[kt, nt, Mb, scaler, eps_bits, int(gate), T2_ABL] + acc(x) + acc(wp)
+            + acc(g if gin is None else gin[3]) + acc(resid) + acc(ln_w) + acc(ln_b)
+            + acc(wg if gate else (wp if gin is None else gin[2])) + st_scaler
+            + ([] if gin is None else acc(gin[0]) + acc(gin[1])),
+            runtime_args=rd, common_runtime_args=[0] * (7 + len(mc) + (2 if gin is not None else 0)),
             defines=defines + ([("T2MCAST", "1")] if mcast else []), config=ttnn.ReaderConfigDescriptor())
         writer = ttnn.KernelDescriptor(
             kernel_source=str(d / "writer.cpp"), source_type=src, core_ranges=core_grid,
@@ -1410,7 +1450,7 @@ def _build_t2(x, ln_w, ln_b, wp, g, resid, grid, ckc, block, eps, wg=None, moved
     ln_s = Mb if ln_batch else 1
     ln_k = Mb * kt if ln_batch else (max(kt, nt) if stats is not None else kt)
     cbs = [_cb_fmt(0, core_grid, kt if moved is not None else 2 * Mb * kt, ttnn.bfloat16 if moved is not None else x.dtype),
-           _cb(1, core_grid, (1 + gate) * kt * nt),
+           _cb(1, core_grid, (1 + (gate or gin is not None)) * kt * nt),
            _cb_fmt(2, core_grid, 2 * blk, f32 if res32 else resid.dtype), _cb(3, core_grid, Mb * kt),
            _cb(4, core_grid, blk),
            _cb_fmt(5, core_grid, (2 - gate) * blk, ttnn.bfloat16 if gate and moved is not None else g.dtype),
@@ -1428,6 +1468,12 @@ def _build_t2(x, ln_w, ln_b, wp, g, resid, grid, ckc, block, eps, wg=None, moved
         cbs.append(ttnn.CBDescriptor(total_size=256, core_ranges=core_grid, format_descriptors=[fmt]))
     if gate:
         cbs.append(_cb(6, core_grid, 2 * Mb * kt))
+    if gin is not None:
+        stage = ttnn.CBFormatDescriptor(buffer_index=31, data_format=f32, page_size=256)
+        cbs += [_cb(6, core_grid, Mb * kt), _cb_fmt(27, core_grid, kt, gin[0].dtype),
+                _cb_fmt(28, core_grid, kt, gin[1].dtype), _cb_fmt(29, core_grid, 2 * Mb, f32),
+                _cb_fmt(30, core_grid, 2 * Mb, f32),
+                ttnn.CBDescriptor(total_size=Mb * 256, core_ranges=core_grid, format_descriptors=[stage])]
     if res32:
         cbs.append(_cb(21, core_grid, 2 * blk))
     if moved is not None:
@@ -1498,7 +1544,7 @@ def _cb_room(TT):
 
 
 def fused_tail_ln(x, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None, moved=None, copy=None,
-                  stream16=False, stats=None):
+                  stream16=False, stats=None, gin=None):
     """`resid += (layer_norm(x; ln_w, ln_b, eps) @ wp) * sigmoid(g)` in one kernel (with `wg`:
     `* sigmoid(g @ wg)`, g the trimul's input norm), `resid`
     written in place and returned (the caller's `_add_input` then sees `u is x`). None when T2 is
@@ -1511,11 +1557,23 @@ def fused_tail_ln(x, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None, mov
     `stats` (stream16 only): a ROW_MAJOR float32 [B, S, S/32, 64] tensor the program also fills with the LayerNorm row
     statistics of the written `resid` at `eps` (per 32-row tile 32 means, then 32 rsqrt(var + eps)), which the next
     trimul's T1 reads in place of computing them (`fused_in_ln(stats=)`). Where this form cannot write them (`fold`),
-    the call returns None and nothing is touched."""
+    the call returns None and nothing is touched.
+    `gin` = (in_w, in_b, wg_out, z_stats) (T2_GIN, lever trimul_t2_gin; plain form, `g` None): g is formed in the
+    kernel from `resid` = z, the trimul's input norm's gamma / beta, Wg_out and T1's forwarded z row statistics
+    (`fused_in_ln(rstd_out=2)`, ROW_MAJOR float32 [B, S, S/32, 64]), byte for byte the g_out T1 would have written,
+    so the 67 MB g_out is neither written nor read. `ckc` must be the one T1 ran at."""
     from . import ops
     if ops.taping() or dest_guard.exposed_args(ckc):
         T2_STATS[1] += 1
         return None
+    if gin is not None:
+        why = t2_gin_why(x, wp, resid, gin, wg, copy, stream16, moved, stats)
+        if why is not None:
+            T2_STATS[1] += 1
+            k = ("t2:" + why, "x".join(str(int(d)) for d in x.padded_shape))
+            REJECTS[k] = REJECTS.get(k, 0) + 1
+            return None
+        g = _GinG(tuple(int(d) for d in x.shape[:-1]) + (int(wp.shape[-1]),))
     why = t2_eligible(x, ln_w, ln_b, wp, g, resid, wg, copy, stream16 and copy is None) or (
         "res32_moved" if copy is not None and moved is not None else None)
     if why is not None:
@@ -1539,7 +1597,7 @@ def fused_tail_ln(x, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None, mov
             T2_STATS[1] += 1
             return None
     tiles = (_t2_tiles(kt, nt, block[0], wg is not None, (moved[1] // TILE, P)) if moved is not None
-             else _t2_tiles(kt, nt, block[0], wg is not None, res32=copy is not None))
+             else _t2_tiles(kt, nt, block[0], wg is not None, res32=copy is not None, gin=gin is not None))
     room = _cb_room(TT)
     if tiles * MG.tile_bytes(ttnn.bfloat16) > room:
         T2_STATS[1] += 1
@@ -1555,7 +1613,8 @@ def fused_tail_ln(x, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None, mov
     if fold:
         wp, ln_b = _fold_weights(wp, ln_w, ln_b)
     psig = _t2_psig(wg is not None, fold, copy is not None, 0)
-    ln_batch = _t2_ln_batch_on(kt, nt, block[0], wg is not None, fold, moved, 0, stats, room, psig=psig)
+    ln_batch = _t2_ln_batch_on(kt, nt, block[0], wg is not None, fold, moved, 0, stats, room, psig=psig,
+                               gin=gin is not None)
     pace = _t2_pace(kt, nt, x, g, moved, psig=psig)
     spec = lambda t: (str(t.padded_shape), str(t.dtype), str(t.memory_config()))
     key = ("t2", spec(x), spec(wp), spec(g), str(resid.dtype), spec(ln_w), spec(ln_b), wg is not None, tuple(grid),
@@ -1563,15 +1622,21 @@ def fused_tail_ln(x, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None, mov
            RNE, RES_RNE, T2_ABL, psig, _t2_psig_first(psig), ln_batch, pace,
            T2_DMABL, T2_GROW, T2_S1K, T2_SBIG, T2_SSTR, _t2_zw(kt, nt, x), tuple(block),
            None if moved is None else (spec(moved[0]), moved[1], P), fold, copy is not None,
-           _t2_mcast(kt, nt, wg is not None, 0, grid, _rows(x)), str(t2_mm_fid(kt, nt, wg is not None)), stats is not None)
+           _t2_mcast(kt, nt, wg is not None or gin is not None, 0, grid, _rows(x)), str(t2_mm_fid(kt, nt, wg is not None)),
+           stats is not None, None if gin is None else tuple(spec(t) for t in gin))
     entry = _CACHE.get(key)
     if entry is None:
         entry = _CACHE[key] = _build_t2(x, ln_w, ln_b, wp, g, resid, grid, ckc, block, eps, wg,
                                         None if moved is None else (moved[0], moved[1], P), fold=fold, copy=copy,
-                                        stats=stats, ln_batch=ln_batch, pace=pace)
+                                        stats=stats, ln_batch=ln_batch, pace=pace, gin=gin)
     reader, writer, _ = entry["kernels"]
-    wg_ = wg if wg is not None else wp
-    if moved is None:
+    wg_ = wg if wg is not None else (gin[2] if gin is not None else wp)
+    if gin is not None:
+        reader.common_runtime_args = [x.buffer_address(), wp.buffer_address(), gin[3].buffer_address(),
+                                      resid.buffer_address(), ln_w.buffer_address(), ln_b.buffer_address(),
+                                      wg_.buffer_address(), gin[0].buffer_address(), gin[1].buffer_address()]
+        writer.common_runtime_args = [resid.buffer_address(), resid.buffer_address(), 0]
+    elif moved is None:
         reader.common_runtime_args = [x.buffer_address(), wp.buffer_address(), g.buffer_address(),
                                       resid.buffer_address(), ln_w.buffer_address(),
                                       ln_b.buffer_address(), wg_.buffer_address()] + entry["mc"]
@@ -1582,9 +1647,12 @@ def fused_tail_ln(x, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None, mov
                                       wg_.buffer_address(), ln_w.buffer_address(), ln_b.buffer_address()] + entry["mc"]
         writer.common_runtime_args = [g.buffer_address(), resid.buffer_address()]
     pd = ttnn.ProgramDescriptor(kernels=entry["kernels"], semaphores=entry["sems"], cbs=entry["cbs"])
-    ttnn.generic_op([x, wp, g, ln_w, ln_b] + ([] if copy is None else [copy]) + [resid] + ([wg] if wg is not None else [])
+    ttnn.generic_op([x, wp] + (list(gin) if gin is not None else [g]) + [ln_w, ln_b]
+                    + ([] if copy is None else [copy]) + [resid] + ([wg] if wg is not None else [])
                     + ([moved[0]] if moved is not None else []) + ([stats] if stats is not None else []), pd)
     T2_STATS[0] += 1
+    if gin is not None:
+        T2_GIN_STATS[0] += 1
     if moved is not None:
         T2M_STATS[0] += 1
     return resid
@@ -1600,6 +1668,22 @@ def fused_tail_ln(x, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None, mov
 # with the 95 % CI excluding 0, against an A/A seed floor of 0.0020, and the same-seed top-pose median is
 # 0.79-1.02 A against the 0.60 A bar. Recomputing g in T2 is not bit-exact to T1's own g GEMM, and the gate
 # multiplies the whole tail output, so the difference does not average out (state/bzg/KLT2.md).
+# T2_GIN (lever trimul_t2_gin, Blackhole): T1 forwards z's LayerNorm row statistics (`fused_in_ln(rstd_out=2)`, 1 MB at
+# 512) instead of writing g_out (67 MB), and the plain-form T2 forms g itself from z, which it reads anyway for the
+# residual, by T1's own stage chain and GEMM, so its output is byte for byte the incumbent pair's (`fused_tail_ln` gin).
+T2_GIN = env_flag("TT_BIO_T2_GIN", False)
+T2_GIN_STATS = [0]          # served calls that formed g in T2
+
+
+def t2_gin_on() -> bool:
+    return T2_GIN or _lever("trimul_t2_gin")
+
+
+def set_t2_gin(on: bool) -> bool:
+    """A/B switch for the paired harness. Returns the previous state."""
+    global T2_GIN
+    prev, T2_GIN = T2_GIN, bool(on)
+    return prev
 T2_ZGATE = env_flag("TT_BIO_T2_ZGATE", False)
 T2_ZGATE_EXT = int(os.environ.get("TT_BIO_T2_ZGATE_EXT", "2"))        # 1: rstd (FOLD_Z=1), 2: mean+rstd (exact DST FOLD_Z=0)
 T2_ZGATE_FOLD = int(os.environ.get("TT_BIO_T2_ZGATE_FOLD", "1"))      # 1: 1-pass LN_out(x) centered Wp, 0: 2-pass LN_out(x)
