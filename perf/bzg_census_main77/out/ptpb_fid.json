@@ -1,0 +1,285 @@
+{
+ "chip": 17,
+ "burn_s": 3.0,
+ "arms": "fid",
+ "calls_per_fold": 280,
+ "limits": {
+  "power1_max_W": 130.0
+ },
+ "started": "2026-12-17T16:09:08Z",
+ "rows": [
+  {
+   "setting": "base",
+   "knobs": {},
+   "bit_exact_vs_base": true,
+   "calls": 3792,
+   "ms_per_call": 0.7928,
+   "n": 10,
+   "W_mean": 143.6,
+   "W_p90": 149.0,
+   "W_max": 150.0,
+   "frac_above_pmax": 0.9,
+   "aiclk_med": 1065.0,
+   "aiclk_mean": 1064.1,
+   "aiclk_min": 1050,
+   "I_mean": 185.9,
+   "T_max": 50.9,
+   "V_mean": 724.6,
+   "mJ_per_call": 113.85,
+   "s_per_fold_at_280": 0.222
+  },
+  {
+   "setting": "gate_lofi",
+   "knobs": {
+    "GATE_FID": "LoFi"
+   },
+   "bit_exact_vs_base": false,
+   "rel_rms_vs_base": [
+    3918.626179
+   ],
+   "calls": 3824,
+   "ms_per_call": 0.7857,
+   "n": 10,
+   "W_mean": 130.6,
+   "W_p90": 145.0,
+   "W_max": 151.0,
+   "frac_above_pmax": 0.8,
+   "aiclk_med": 1062.0,
+   "aiclk_mean": 1067.1,
+   "aiclk_min": 1056,
+   "I_mean": 189.1,
+   "T_max": 52.5,
+   "V_mean": 724.9,
+   "mJ_per_call": 102.62,
+   "s_per_fold_at_280": 0.22
+  },
+  {
+   "setting": "gate_hifi3",
+   "knobs": {
+    "GATE_FID": "HiFi3"
+   },
+   "bit_exact_vs_base": false,
+   "rel_rms_vs_base": [
+    3922.306034
+   ],
+   "calls": 3728,
+   "ms_per_call": 0.8073,
+   "n": 10,
+   "W_mean": 139.3,
+   "W_p90": 148.0,
+   "W_max": 148.0,
+   "frac_above_pmax": 0.9,
+   "aiclk_med": 1068.0,
+   "aiclk_mean": 1078.3,
+   "aiclk_min": 1062,
+   "I_mean": 199.9,
+   "T_max": 53.4,
+   "V_mean": 727.4,
+   "mJ_per_call": 112.45,
+   "s_per_fold_at_280": 0.226
+  },
+  {
+   "setting": "fc1_hifi2",
+   "knobs": {
+    "FC1_FID": "HiFi2"
+   },
+   "bit_exact_vs_base": false,
+   "rel_rms_vs_base": [
+    3923.642652
+   ],
+   "calls": 3792,
+   "ms_per_call": 0.7932,
+   "n": 12,
+   "W_mean": 133.3,
+   "W_p90": 150.0,
+   "W_max": 151.0,
+   "frac_above_pmax": 0.667,
+   "aiclk_med": 1059.0,
+   "aiclk_mean": 1061.7,
+   "aiclk_min": 1050,
+   "I_mean": 186.6,
+   "T_max": 54.6,
+   "V_mean": 723.1,
+   "mJ_per_call": 105.73,
+   "s_per_fold_at_280": 0.2221
+  },
+  {
+   "setting": "fc2_hifi2",
+   "knobs": {
+    "FC2_FID": "HiFi2"
+   },
+   "bit_exact_vs_base": false,
+   "rel_rms_vs_base": [
+    3923.674049
+   ],
+   "calls": 3792,
+   "ms_per_call": 0.7939,
+   "n": 9,
+   "W_mean": 121.9,
+   "W_p90": 149.0,
+   "W_max": 150.0,
+   "frac_above_pmax": 0.667,
+   "aiclk_med": 1056,
+   "aiclk_mean": 1061.3,
+   "aiclk_min": 1043,
+   "I_mean": 181.4,
+   "T_max": 55.1,
+   "V_mean": 724.3,
+   "mJ_per_call": 96.78,
+   "s_per_fold_at_280": 0.2223
+  },
+  {
+   "setting": "fc3_hifi2",
+   "knobs": {
+    "FC3_FID": "HiFi2"
+   },
+   "bit_exact_vs_base": false,
+   "rel_rms_vs_base": [
+    3923.674049
+   ],
+   "calls": 3744,
+   "ms_per_call": 0.8039,
+   "n": 46,
+   "W_mean": 119.9,
+   "W_p90": 148.0,
+   "W_max": 153.0,
+   "frac_above_pmax": 0.543,
+   "aiclk_med": 1062.0,
+   "aiclk_mean": 1070.6,
+   "aiclk_min": 1043,
+   "I_mean": 166.3,
+   "T_max": 55.8,
+   "V_mean": 724.3,
+   "mJ_per_call": 96.39,
+   "s_per_fold_at_280": 0.2251
+  },
+  {
+   "setting": "fc123_lofi",
+   "knobs": {
+    "FC1_FID": "LoFi",
+    "FC2_FID": "LoFi",
+    "FC3_FID": "LoFi"
+   },
+   "bit_exact_vs_base": false,
+   "rel_rms_vs_base": [
+    3923.674059
+   ],
+   "calls": 5008,
+   "ms_per_call": 0.6003,
+   "n": 41,
+   "W_mean": 129.2,
+   "W_p90": 157.0,
+   "W_max": 163.0,
+   "frac_above_pmax": 0.683,
+   "aiclk_med": 1175,
+   "aiclk_mean": 1182.0,
+   "aiclk_min": 1162,
+   "I_mean": 172.2,
+   "T_max": 56.3,
+   "V_mean": 751.1,
+   "mJ_per_call": 77.56,
+   "s_per_fold_at_280": 0.1681
+  },
+  {
+   "setting": "pb_hifi2",
+   "knobs": {
+    "PB_FID": "HiFi2"
+   },
+   "bit_exact_vs_base": false,
+   "rel_rms_vs_base": [
+    3923.675358
+   ],
+   "calls": 3776,
+   "ms_per_call": 0.7959,
+   "n": 11,
+   "W_mean": 123.1,
+   "W_p90": 146.0,
+   "W_max": 151.0,
+   "frac_above_pmax": 0.727,
+   "aiclk_med": 1056,
+   "aiclk_mean": 1058.2,
+   "aiclk_min": 1037,
+   "I_mean": 170.5,
+   "T_max": 56.8,
+   "V_mean": 721.9,
+   "mJ_per_call": 97.98,
+   "s_per_fold_at_280": 0.2229
+  },
+  {
+   "setting": "mean_lofi",
+   "knobs": {
+    "MEAN_FID": "LoFi"
+   },
+   "bit_exact_vs_base": false,
+   "rel_rms_vs_base": [
+    3923.711385
+   ],
+   "calls": 3808,
+   "ms_per_call": 0.7885,
+   "n": 11,
+   "W_mean": 130.7,
+   "W_p90": 149.0,
+   "W_max": 150.0,
+   "frac_above_pmax": 0.818,
+   "aiclk_med": 1050,
+   "aiclk_mean": 1052.5,
+   "aiclk_min": 1043,
+   "I_mean": 181.4,
+   "T_max": 57.5,
+   "V_mean": 721.8,
+   "mJ_per_call": 103.06,
+   "s_per_fold_at_280": 0.2208
+  },
+  {
+   "setting": "ln_lofi",
+   "knobs": {
+    "LN_FIDELITY": "LoFi",
+    "LN_RFID": "LoFi"
+   },
+   "bit_exact_vs_base": false,
+   "rel_rms_vs_base": [
+    3923.716358
+   ],
+   "calls": 3808,
+   "ms_per_call": 0.7903,
+   "n": 11,
+   "W_mean": 131.6,
+   "W_p90": 151.0,
+   "W_max": 152.0,
+   "frac_above_pmax": 0.727,
+   "aiclk_med": 1056,
+   "aiclk_mean": 1066.2,
+   "aiclk_min": 1050,
+   "I_mean": 193.2,
+   "T_max": 58.1,
+   "V_mean": 722.9,
+   "mJ_per_call": 104.0,
+   "s_per_fold_at_280": 0.2213
+  },
+  {
+   "setting": "base_again",
+   "knobs": {},
+   "bit_exact_vs_base": false,
+   "rel_rms_vs_base": [
+    3923.778839
+   ],
+   "calls": 3728,
+   "ms_per_call": 0.805,
+   "n": 13,
+   "W_mean": 113.8,
+   "W_p90": 145.0,
+   "W_max": 148.0,
+   "frac_above_pmax": 0.538,
+   "aiclk_med": 1043,
+   "aiclk_mean": 1049.5,
+   "aiclk_min": 1037,
+   "I_mean": 165.2,
+   "T_max": 58.4,
+   "V_mean": 721.7,
+   "mJ_per_call": 91.61,
+   "s_per_fold_at_280": 0.2254
+  }
+ ],
+ "finished": "2026-12-17T16:11:21Z",
+ "swept": true
+}
