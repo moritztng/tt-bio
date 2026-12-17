@@ -1,0 +1,1634 @@
+{
+ "machine": "DC16-2-BG-0103-u13-33",
+ "chip": 3,
+ "node": 3,
+ "B": 8,
+ "git": "2a9132a0b3",
+ "limits": {
+  "power1_max_W": 130.0,
+  "curr1_max_A": 500.0,
+  "temp1_max_C": 90.0
+ },
+ "omp": "2",
+ "started": "2026-12-17T08:22:41Z",
+ "idle": {
+  "n": 40,
+  "W_mean": 59.7,
+  "W_p90": 60.0,
+  "W_max": 60.0,
+  "frac_above_pmax": 0.0,
+  "aiclk_med": 1350.0,
+  "aiclk_mean": 1350.0,
+  "aiclk_min": 1350,
+  "I_mean": 73.7,
+  "T_max": 43.9,
+  "V_mean": 814.5
+ },
+ "cold_s": 36.395,
+ "warm_s": 30.884,
+ "fold": {
+  "s_per_fold": 3.8771,
+  "all": {
+   "n": 749,
+   "W_mean": 127.4,
+   "W_p90": 180.0,
+   "W_max": 251.0,
+   "frac_above_pmax": 0.47,
+   "aiclk_med": 1225,
+   "aiclk_mean": 1235.8,
+   "aiclk_min": 1162,
+   "I_mean": 169.3,
+   "T_max": 60.3,
+   "V_mean": 760.6,
+   "J": 493.94
+  },
+  "stages": {
+   "AtomDiffusion.sample": {
+    "s_per_fold": 1.4042,
+    "n": 446,
+    "W_mean": 129.8,
+    "W_p90": 187.0,
+    "W_max": 216.0,
+    "frac_above_pmax": 0.451,
+    "aiclk_med": 1231.0,
+    "aiclk_mean": 1234.7,
+    "aiclk_min": 1181,
+    "I_mean": 171.1,
+    "T_max": 59.8,
+    "V_mean": 761.0,
+    "J": 182.26
+   },
+   "ConfidenceModule.forward": {
+    "s_per_fold": 0.1644,
+    "n": 49,
+    "W_mean": 118.7,
+    "W_p90": 164.0,
+    "W_max": 251.0,
+    "frac_above_pmax": 0.469,
+    "aiclk_med": 1312,
+    "aiclk_mean": 1300.4,
+    "aiclk_min": 1231,
+    "I_mean": 153.1,
+    "T_max": 59.6,
+    "V_mean": 784.9,
+    "J": 19.51
+   },
+   "InputEmbedder.forward": {
+    "s_per_fold": 0.0453,
+    "n": 16,
+    "W_mean": 98.3,
+    "W_p90": 152.0,
+    "W_max": 165.0,
+    "frac_above_pmax": 0.25,
+    "aiclk_med": 1331.0,
+    "aiclk_mean": 1289.4,
+    "aiclk_min": 1200,
+    "I_mean": 127.0,
+    "T_max": 59.4,
+    "V_mean": 786.1,
+    "J": 4.45
+   },
+   "host/other": {
+    "n": 238,
+    "W_mean": 126.7,
+    "W_p90": 157.0,
+    "W_max": 235.0,
+    "frac_above_pmax": 0.521,
+    "aiclk_med": 1212.0,
+    "aiclk_mean": 1220.8,
+    "aiclk_min": 1162,
+    "I_mean": 172.2,
+    "T_max": 60.3,
+    "V_mean": 753.2
+   }
+  }
+ },
+ "ops": {
+  "wall_s": 42.869,
+  "total_ms_per_fold": 2794.1,
+  "rows": [
+   {
+    "op": "triatt_sdpa_tail.sdpa_tail:582 generic_op",
+    "ms_per_fold": 584.8,
+    "n_per_fold": 560.0,
+    "ms_per_call": 1.0443,
+    "pf_calls": 128
+   },
+   {
+    "op": "trimul_tail._t1_launches:2609 generic_op",
+    "ms_per_fold": 486.0,
+    "n_per_fold": 560.0,
+    "ms_per_call": 0.8679,
+    "pf_calls": 128
+   },
+   {
+    "op": "trimul_tail.fused_tail_ln:1585 generic_op",
+    "ms_per_fold": 330.97,
+    "n_per_fold": 560.0,
+    "ms_per_call": 0.591,
+    "pf_calls": 128
+   },
+   {
+    "op": "triatt_ln._launch:478 generic_op",
+    "ms_per_fold": 277.69,
+    "n_per_fold": 560.0,
+    "ms_per_call": 0.4959,
+    "pf_calls": 128
+   },
+   {
+    "op": "bmm_res._matmul:447 generic_op",
+    "ms_per_fold": 192.16,
+    "n_per_fold": 560.0,
+    "ms_per_call": 0.3431,
+    "pf_calls": 128
+   },
+   {
+    "op": "pair_swiglu_ws._run:591 generic_op",
+    "ms_per_fold": 178.72,
+    "n_per_fold": 298.0,
+    "ms_per_call": 0.5997,
+    "pf_calls": 64
+   },
+   {
+    "op": "pair_ln._launch:273 generic_op",
+    "ms_per_fold": 169.0,
+    "n_per_fold": 578.0,
+    "ms_per_call": 0.2924,
+    "pf_calls": 128
+   },
+   {
+    "op": "permute_back_pk.permute_back_pk:101 generic_op",
+    "ms_per_fold": 61.5,
+    "n_per_fold": 560.0,
+    "ms_per_call": 0.1098,
+    "pf_calls": 128
+   },
+   {
+    "op": "tenstorrent._transition_linear:16202 linear",
+    "ms_per_fold": 45.23,
+    "n_per_fold": 793.5,
+    "ms_per_call": 0.057,
+    "pf_calls": 192
+   },
+   {
+    "op": "sdpa_generic.sdpa:1442 generic_op",
+    "ms_per_fold": 38.87,
+    "n_per_fold": 274.5,
+    "ms_per_call": 0.1416,
+    "pf_calls": 64
+   },
+   {
+    "op": "tenstorrent.forward_traced:22072 copy_host_to_device_tensor",
+    "ms_per_fold": 35.59,
+    "n_per_fold": 25.0,
+    "ms_per_call": 1.4234,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent._s_residual:17547 add_",
+    "ms_per_fold": 27.01,
+    "n_per_fold": 528.0,
+    "ms_per_call": 0.0511,
+    "pf_calls": 128
+   },
+   {
+    "op": "tenstorrent._attend_pair:14301 typecast",
+    "ms_per_fold": 26.72,
+    "n_per_fold": 560.0,
+    "ms_per_call": 0.0477,
+    "pf_calls": 128
+   },
+   {
+    "op": "tenstorrent.__call__:15478 linear",
+    "ms_per_fold": 22.35,
+    "n_per_fold": 270.0,
+    "ms_per_call": 0.0828,
+    "pf_calls": 64
+   },
+   {
+    "op": "tenstorrent.forward_traced:22077 from_device",
+    "ms_per_fold": 21.31,
+    "n_per_fold": 25.0,
+    "ms_per_call": 0.8523,
+    "pf_calls": 0
+   },
+   {
+    "op": "dit_ew_f32._run:144 generic_op",
+    "ms_per_fold": 18.64,
+    "n_per_fold": 295.5,
+    "ms_per_call": 0.0631,
+    "pf_calls": 64
+   },
+   {
+    "op": "tenstorrent._gate_out:15989 linear",
+    "ms_per_fold": 16.42,
+    "n_per_fold": 268.5,
+    "ms_per_call": 0.0612,
+    "pf_calls": 64
+   },
+   {
+    "op": "tenstorrent._gate_proj:15931 linear",
+    "ms_per_fold": 15.07,
+    "n_per_fold": 274.5,
+    "ms_per_call": 0.0549,
+    "pf_calls": 64
+   },
+   {
+    "op": "tenstorrent.__call__:17512 layer_norm",
+    "ms_per_fold": 14.07,
+    "n_per_fold": 264.0,
+    "ms_per_call": 0.0533,
+    "pf_calls": 64
+   },
+   {
+    "op": "tenstorrent.swiglu_l1:16843 multiply_",
+    "ms_per_fold": 13.73,
+    "n_per_fold": 264.5,
+    "ms_per_call": 0.0519,
+    "pf_calls": 64
+   },
+   {
+    "op": "pair_mm.or_linear:238 linear",
+    "ms_per_fold": 13.71,
+    "n_per_fold": 26.0,
+    "ms_per_call": 0.5275,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent.swiglu_l1:16820 layer_norm",
+    "ms_per_fold": 12.03,
+    "n_per_fold": 264.5,
+    "ms_per_call": 0.0455,
+    "pf_calls": 64
+   },
+   {
+    "op": "tenstorrent.pair_gather:22357 embedding",
+    "ms_per_fold": 11.83,
+    "n_per_fold": 4.0,
+    "ms_per_call": 2.9579,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent._attend_pair:14165 reshape",
+    "ms_per_fold": 10.82,
+    "n_per_fold": 560.0,
+    "ms_per_call": 0.0193,
+    "pf_calls": 128
+   },
+   {
+    "op": "tenstorrent.frame:15764 concat",
+    "ms_per_fold": 6.89,
+    "n_per_fold": 9.0,
+    "ms_per_call": 0.7656,
+    "pf_calls": 0
+   },
+   {
+    "op": "opm_small.run:169 generic_op",
+    "ms_per_fold": 6.12,
+    "n_per_fold": 16.0,
+    "ms_per_call": 0.3825,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent._gather:22644 embedding",
+    "ms_per_fold": 6.02,
+    "n_per_fold": 5.0,
+    "ms_per_call": 1.2048,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent.__call__:23337 from_device",
+    "ms_per_fold": 5.83,
+    "n_per_fold": 1.0,
+    "ms_per_call": 5.8303,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent._stage_token_bias:21826 permute",
+    "ms_per_fold": 5.52,
+    "n_per_fold": 1.5,
+    "ms_per_call": 3.6811,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent._head_contract:19633 matmul",
+    "ms_per_fold": 5.06,
+    "n_per_fold": 16.0,
+    "ms_per_call": 0.3162,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent.<listcomp>:19425 slice",
+    "ms_per_fold": 5.0,
+    "n_per_fold": 128.0,
+    "ms_per_call": 0.039,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent._qkvf:15911 unsqueeze",
+    "ms_per_fold": 4.83,
+    "n_per_fold": 270.0,
+    "ms_per_call": 0.0179,
+    "pf_calls": 64
+   },
+   {
+    "op": "tenstorrent._acc:23029 add",
+    "ms_per_fold": 4.81,
+    "n_per_fold": 8.0,
+    "ms_per_call": 0.6009,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent._qkvf:15922 reshape",
+    "ms_per_fold": 4.67,
+    "n_per_fold": 270.0,
+    "ms_per_call": 0.0173,
+    "pf_calls": 64
+   },
+   {
+    "op": "tenstorrent.<listcomp>:19501 repeat",
+    "ms_per_fold": 4.62,
+    "n_per_fold": 48.0,
+    "ms_per_call": 0.0962,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent._branch:22262 linear",
+    "ms_per_fold": 3.22,
+    "n_per_fold": 7.0,
+    "ms_per_call": 0.4603,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent._heads_cmajor:19603 multiply_",
+    "ms_per_fold": 2.95,
+    "n_per_fold": 16.0,
+    "ms_per_call": 0.1842,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent._atom_kvw:15757 full",
+    "ms_per_fold": 2.62,
+    "n_per_fold": 3.75,
+    "ms_per_call": 0.6989,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent._stage_token_bias:21825 slice",
+    "ms_per_fold": 2.24,
+    "n_per_fold": 1.5,
+    "ms_per_call": 1.4913,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent.token_weights:19418 softmax",
+    "ms_per_fold": 2.21,
+    "n_per_fold": 16.0,
+    "ms_per_call": 0.1379,
+    "pf_calls": 0
+   },
+   {
+    "op": "mm_gres.matmul_gate_add:143 generic_op",
+    "ms_per_fold": 2.13,
+    "n_per_fold": 12.0,
+    "ms_per_call": 0.1773,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent._iteration:23828 add",
+    "ms_per_fold": 2.09,
+    "n_per_fold": 4.0,
+    "ms_per_call": 0.5232,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent._heads_cmajor:19594 matmul",
+    "ms_per_fold": 2.06,
+    "n_per_fold": 16.0,
+    "ms_per_call": 0.1285,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent._heads_cmajor:19595 permute",
+    "ms_per_fold": 2.01,
+    "n_per_fold": 16.0,
+    "ms_per_call": 0.1255,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent._heads_cmajor:19598 permute",
+    "ms_per_fold": 2.01,
+    "n_per_fold": 16.0,
+    "ms_per_call": 0.1254,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent._heads_cmajor:19601 matmul",
+    "ms_per_fold": 1.94,
+    "n_per_fold": 16.0,
+    "ms_per_call": 0.121,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent.contact_from_z:23259 permute",
+    "ms_per_fold": 1.94,
+    "n_per_fold": 1.0,
+    "ms_per_call": 1.9411,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent._heads_cmajor:19605 matmul",
+    "ms_per_fold": 1.93,
+    "n_per_fold": 16.0,
+    "ms_per_call": 0.1205,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent._branch:22255 layer_norm",
+    "ms_per_fold": 1.92,
+    "n_per_fold": 7.0,
+    "ms_per_call": 0.2737,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent.__call__:23283 permute",
+    "ms_per_fold": 1.9,
+    "n_per_fold": 1.0,
+    "ms_per_call": 1.8985,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent.<listcomp>:19501 transpose",
+    "ms_per_fold": 1.88,
+    "n_per_fold": 48.0,
+    "ms_per_call": 0.0391,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent.__call__:22674 permute",
+    "ms_per_fold": 1.87,
+    "n_per_fold": 2.0,
+    "ms_per_call": 0.9347,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent._small_depth_kernel:19941 to_layout",
+    "ms_per_fold": 1.84,
+    "n_per_fold": 16.0,
+    "ms_per_call": 0.1149,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent.__call__:20750 embedding",
+    "ms_per_fold": 1.76,
+    "n_per_fold": 4.0,
+    "ms_per_call": 0.4396,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent._branch:22269 add",
+    "ms_per_fold": 1.72,
+    "n_per_fold": 7.0,
+    "ms_per_call": 0.2464,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent.m_norm:19693 layer_norm",
+    "ms_per_fold": 1.52,
+    "n_per_fold": 16.0,
+    "ms_per_call": 0.0953,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent.<listcomp>:19425 is_tensor_storage_on_device",
+    "ms_per_fold": 1.5,
+    "n_per_fold": 128.0,
+    "ms_per_call": 0.0117,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent._heads_fused:19500 concat",
+    "ms_per_fold": 1.42,
+    "n_per_fold": 16.0,
+    "ms_per_call": 0.0889,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent.__call__:20676 add_",
+    "ms_per_fold": 1.34,
+    "n_per_fold": 16.0,
+    "ms_per_call": 0.0837,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent.__call__:20674 add_",
+    "ms_per_fold": 1.29,
+    "n_per_fold": 16.0,
+    "ms_per_call": 0.0806,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent.__call__:22690 pad",
+    "ms_per_fold": 1.26,
+    "n_per_fold": 1.0,
+    "ms_per_call": 1.255,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent._small_depth_kernel:19943 to_layout",
+    "ms_per_fold": 1.25,
+    "n_per_fold": 16.0,
+    "ms_per_call": 0.0779,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent._small_depth_kernel:19942 reshape",
+    "ms_per_fold": 1.23,
+    "n_per_fold": 16.0,
+    "ms_per_call": 0.0768,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent._small_depth_kernel:19939 matmul",
+    "ms_per_fold": 1.17,
+    "n_per_fold": 16.0,
+    "ms_per_call": 0.0731,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent.forward_traced:22077 is_tensor_storage_on_device",
+    "ms_per_fold": 1.16,
+    "n_per_fold": 25.0,
+    "ms_per_call": 0.0465,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent.stack_structures:21581 concat",
+    "ms_per_fold": 1.14,
+    "n_per_fold": 0.375,
+    "ms_per_call": 3.0462,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent.__call__:22720 add_",
+    "ms_per_fold": 1.13,
+    "n_per_fold": 4.0,
+    "ms_per_call": 0.2821,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent.__call__:18632 linear",
+    "ms_per_fold": 1.12,
+    "n_per_fold": 10.5,
+    "ms_per_call": 0.1062,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent._gather:22647 slice",
+    "ms_per_fold": 1.11,
+    "n_per_fold": 5.0,
+    "ms_per_call": 0.2228,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent.<listcomp>:21834 slice",
+    "ms_per_fold": 1.11,
+    "n_per_fold": 3.0,
+    "ms_per_call": 0.3685,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent._stage_token_bias:21802 multiply_",
+    "ms_per_fold": 1.06,
+    "n_per_fold": 0.125,
+    "ms_per_call": 8.4703,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent._heads_cmajor:19610 transpose",
+    "ms_per_fold": 1.05,
+    "n_per_fold": 16.0,
+    "ms_per_call": 0.0654,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent._acc:23032 add_",
+    "ms_per_fold": 1.03,
+    "n_per_fold": 2.0,
+    "ms_per_call": 0.5144,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent.__call__:22737 permute",
+    "ms_per_fold": 1.01,
+    "n_per_fold": 2.0,
+    "ms_per_call": 0.5073,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent._heads_cmajor:19593 transpose",
+    "ms_per_fold": 1.01,
+    "n_per_fold": 16.0,
+    "ms_per_call": 0.0629,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent.__call__:18639 linear",
+    "ms_per_fold": 0.98,
+    "n_per_fold": 10.5,
+    "ms_per_call": 0.0929,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent.__call__:18492 layer_norm",
+    "ms_per_fold": 0.98,
+    "n_per_fold": 12.0,
+    "ms_per_call": 0.0815,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent.__call__:22695 concat",
+    "ms_per_fold": 0.97,
+    "n_per_fold": 1.0,
+    "ms_per_call": 0.9657,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent._small_depth_kernel:19938 multiply",
+    "ms_per_fold": 0.96,
+    "n_per_fold": 16.0,
+    "ms_per_call": 0.0601,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent.bundle:19213 linear",
+    "ms_per_fold": 0.96,
+    "n_per_fold": 6.0,
+    "ms_per_call": 0.1605,
+    "pf_calls": 0
+   },
+   {
+    "op": "addcmul_at.addcmul_at:181 generic_op",
+    "ms_per_fold": 0.94,
+    "n_per_fold": 12.0,
+    "ms_per_call": 0.0786,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent.bundle:19206 linear",
+    "ms_per_fold": 0.89,
+    "n_per_fold": 6.0,
+    "ms_per_call": 0.1482,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent.frame:15763 permute",
+    "ms_per_fold": 0.88,
+    "n_per_fold": 9.0,
+    "ms_per_call": 0.0974,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent.get_so:19219 linear",
+    "ms_per_fold": 0.86,
+    "n_per_fold": 6.0,
+    "ms_per_call": 0.1428,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent.__call__:18650 linear",
+    "ms_per_fold": 0.85,
+    "n_per_fold": 9.0,
+    "ms_per_call": 0.0941,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent.__call__:22521 layer_norm",
+    "ms_per_fold": 0.85,
+    "n_per_fold": 1.0,
+    "ms_per_call": 0.8546,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent.s_terms:18397 linear",
+    "ms_per_fold": 0.82,
+    "n_per_fold": 7.5,
+    "ms_per_call": 0.1099,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent._atom_mod:18439 addcmul",
+    "ms_per_fold": 0.77,
+    "n_per_fold": 9.0,
+    "ms_per_call": 0.0858,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent.frame:15765 to_layout",
+    "ms_per_fold": 0.77,
+    "n_per_fold": 9.0,
+    "ms_per_call": 0.0859,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent.__call__:22519 concat",
+    "ms_per_fold": 0.74,
+    "n_per_fold": 1.0,
+    "ms_per_call": 0.739,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent.__call__:22731 layer_norm",
+    "ms_per_fold": 0.7,
+    "n_per_fold": 2.0,
+    "ms_per_call": 0.352,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent.project_ab:20081 layer_norm",
+    "ms_per_fold": 0.7,
+    "n_per_fold": 16.0,
+    "ms_per_call": 0.0437,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent.project_ab:20088 linear",
+    "ms_per_fold": 0.69,
+    "n_per_fold": 16.0,
+    "ms_per_call": 0.043,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent.__call__:22688 to_layout",
+    "ms_per_fold": 0.69,
+    "n_per_fold": 1.0,
+    "ms_per_call": 0.6874,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent.__call__:23051 layer_norm",
+    "ms_per_fold": 0.69,
+    "n_per_fold": 1.0,
+    "ms_per_call": 0.694,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent.s_terms:18405 linear",
+    "ms_per_fold": 0.66,
+    "n_per_fold": 7.5,
+    "ms_per_call": 0.0881,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent.z_branch_from_zeros:22299 add",
+    "ms_per_fold": 0.66,
+    "n_per_fold": 1.0,
+    "ms_per_call": 0.6618,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent.<listcomp>:19501 unsqueeze",
+    "ms_per_fold": 0.66,
+    "n_per_fold": 48.0,
+    "ms_per_call": 0.0138,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent.__call__:20074 slice",
+    "ms_per_fold": 0.64,
+    "n_per_fold": 16.0,
+    "ms_per_call": 0.0397,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent.frame:15761 to_layout",
+    "ms_per_fold": 0.6,
+    "n_per_fold": 9.0,
+    "ms_per_call": 0.0669,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent.forward_traced:22073 copy_host_to_device_tensor",
+    "ms_per_fold": 0.58,
+    "n_per_fold": 25.0,
+    "ms_per_call": 0.0233,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent.__call__:22576 layer_norm",
+    "ms_per_fold": 0.57,
+    "n_per_fold": 1.0,
+    "ms_per_call": 0.5702,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent._reduce:23228 softmax",
+    "ms_per_fold": 0.57,
+    "n_per_fold": 2.0,
+    "ms_per_call": 0.2826,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent.__call__:22728 add_",
+    "ms_per_fold": 0.55,
+    "n_per_fold": 2.0,
+    "ms_per_call": 0.2729,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent.frame:15761 typecast",
+    "ms_per_fold": 0.55,
+    "n_per_fold": 9.0,
+    "ms_per_call": 0.0611,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent._atom_mod:18435 layer_norm",
+    "ms_per_fold": 0.54,
+    "n_per_fold": 9.0,
+    "ms_per_call": 0.0602,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent.project_ab:20095 linear",
+    "ms_per_fold": 0.53,
+    "n_per_fold": 16.0,
+    "ms_per_call": 0.0333,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent.__call__:23119 multiply",
+    "ms_per_fold": 0.53,
+    "n_per_fold": 1.0,
+    "ms_per_call": 0.5292,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent.contact_from_z:23260 add",
+    "ms_per_fold": 0.51,
+    "n_per_fold": 1.0,
+    "ms_per_call": 0.5104,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent.__call__:23284 add",
+    "ms_per_fold": 0.51,
+    "n_per_fold": 1.0,
+    "ms_per_call": 0.5054,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent.upload:9907 to_layout",
+    "ms_per_fold": 0.5,
+    "n_per_fold": 3.375,
+    "ms_per_call": 0.1489,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent.__call__:20754 to_layout",
+    "ms_per_fold": 0.49,
+    "n_per_fold": 4.0,
+    "ms_per_call": 0.1213,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent.__call__:22561 layer_norm",
+    "ms_per_fold": 0.49,
+    "n_per_fold": 1.0,
+    "ms_per_call": 0.4948,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent.__call__:23123 add_",
+    "ms_per_fold": 0.49,
+    "n_per_fold": 1.0,
+    "ms_per_call": 0.4946,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent.__call__:22723 relu",
+    "ms_per_fold": 0.46,
+    "n_per_fold": 2.0,
+    "ms_per_call": 0.2307,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent._atom_mod:18434 sigmoid",
+    "ms_per_fold": 0.45,
+    "n_per_fold": 7.5,
+    "ms_per_call": 0.0596,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent.gate:18882 addcmul",
+    "ms_per_fold": 0.45,
+    "n_per_fold": 4.5,
+    "ms_per_call": 0.1002,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent.s_terms:18391 layer_norm",
+    "ms_per_fold": 0.44,
+    "n_per_fold": 7.5,
+    "ms_per_call": 0.0583,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent.__call__:20755 linear",
+    "ms_per_fold": 0.43,
+    "n_per_fold": 4.0,
+    "ms_per_call": 0.1079,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent._gated_residual:18755 addcmul",
+    "ms_per_fold": 0.42,
+    "n_per_fold": 4.5,
+    "ms_per_call": 0.0928,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent.<listcomp>:15773 slice",
+    "ms_per_fold": 0.39,
+    "n_per_fold": 6.0,
+    "ms_per_call": 0.0654,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent._atom_kvw:15788 linear",
+    "ms_per_fold": 0.38,
+    "n_per_fold": 4.5,
+    "ms_per_call": 0.0855,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent.__call__:18849 linear",
+    "ms_per_fold": 0.36,
+    "n_per_fold": 3.75,
+    "ms_per_call": 0.0971,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent.s_terms:18390 to_memory_config",
+    "ms_per_fold": 0.34,
+    "n_per_fold": 7.5,
+    "ms_per_call": 0.0453,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent.s_terms:18416 to_memory_config",
+    "ms_per_fold": 0.34,
+    "n_per_fold": 7.5,
+    "ms_per_call": 0.0455,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent.s_terms:18417 to_memory_config",
+    "ms_per_fold": 0.31,
+    "n_per_fold": 7.5,
+    "ms_per_call": 0.0412,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent._atom_kvw:15787 concat",
+    "ms_per_fold": 0.31,
+    "n_per_fold": 4.5,
+    "ms_per_call": 0.0681,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent._atom_kvw:15791 nlp_create_qkv_heads",
+    "ms_per_fold": 0.31,
+    "n_per_fold": 4.5,
+    "ms_per_call": 0.0687,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent.__call__:19688 reshape",
+    "ms_per_fold": 0.31,
+    "n_per_fold": 16.0,
+    "ms_per_call": 0.0191,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent.contact_from_z:23265 softmax",
+    "ms_per_fold": 0.3,
+    "n_per_fold": 1.0,
+    "ms_per_call": 0.2973,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent.__call__:18696 linear",
+    "ms_per_fold": 0.29,
+    "n_per_fold": 3.75,
+    "ms_per_call": 0.0773,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent.__call__:18723 linear",
+    "ms_per_fold": 0.29,
+    "n_per_fold": 4.5,
+    "ms_per_call": 0.0651,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent.__call__:20762 add_",
+    "ms_per_fold": 0.29,
+    "n_per_fold": 4.0,
+    "ms_per_call": 0.0733,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent.__call__:22699 add_",
+    "ms_per_fold": 0.29,
+    "n_per_fold": 1.0,
+    "ms_per_call": 0.2943,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent.__call__:18667 multiply_",
+    "ms_per_fold": 0.29,
+    "n_per_fold": 1.5,
+    "ms_per_call": 0.1922,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent.__call__:20772 add_",
+    "ms_per_fold": 0.28,
+    "n_per_fold": 4.0,
+    "ms_per_call": 0.07,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent.__call__:20066 reshape",
+    "ms_per_fold": 0.28,
+    "n_per_fold": 16.0,
+    "ms_per_call": 0.0173,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent.stage_atom_bias:21640 multiply_",
+    "ms_per_fold": 0.27,
+    "n_per_fold": 1.25,
+    "ms_per_call": 0.22,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent._small_depth_kernel:19938 reshape",
+    "ms_per_fold": 0.26,
+    "n_per_fold": 16.0,
+    "ms_per_call": 0.0163,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent._heads_cmajor:19595 reshape",
+    "ms_per_fold": 0.25,
+    "n_per_fold": 16.0,
+    "ms_per_call": 0.0154,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent.__call__:19832 reshape",
+    "ms_per_fold": 0.25,
+    "n_per_fold": 16.0,
+    "ms_per_call": 0.0154,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent._z_heads:19339 reshape",
+    "ms_per_fold": 0.24,
+    "n_per_fold": 16.0,
+    "ms_per_call": 0.0151,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent._heads_cmajor:19598 reshape",
+    "ms_per_fold": 0.24,
+    "n_per_fold": 16.0,
+    "ms_per_call": 0.0152,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent.<listcomp>:19503 slice",
+    "ms_per_fold": 0.23,
+    "n_per_fold": 16.0,
+    "ms_per_call": 0.0145,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent._heads_cmajor:19597 reshape",
+    "ms_per_fold": 0.23,
+    "n_per_fold": 16.0,
+    "ms_per_call": 0.0144,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent._heads_cmajor:19600 reshape",
+    "ms_per_fold": 0.23,
+    "n_per_fold": 16.0,
+    "ms_per_call": 0.0145,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent.__call__:19283 slice",
+    "ms_per_fold": 0.22,
+    "n_per_fold": 3.0,
+    "ms_per_call": 0.0724,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent._atom_kvw:15805 nlp_concat_heads",
+    "ms_per_fold": 0.22,
+    "n_per_fold": 4.5,
+    "ms_per_call": 0.048,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent.__call__:18704 sigmoid",
+    "ms_per_fold": 0.21,
+    "n_per_fold": 3.75,
+    "ms_per_call": 0.055,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent.<listcomp>:21634 slice",
+    "ms_per_fold": 0.21,
+    "n_per_fold": 2.0,
+    "ms_per_call": 0.1071,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent.__call__:20774 linear",
+    "ms_per_fold": 0.2,
+    "n_per_fold": 4.0,
+    "ms_per_call": 0.0505,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent.__call__:20074 is_tensor_storage_on_device",
+    "ms_per_fold": 0.2,
+    "n_per_fold": 16.0,
+    "ms_per_call": 0.0124,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent.stage_atom_bias:21637 add_",
+    "ms_per_fold": 0.2,
+    "n_per_fold": 0.25,
+    "ms_per_call": 0.7977,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent._atom_kvw:15774 concat",
+    "ms_per_fold": 0.2,
+    "n_per_fold": 0.75,
+    "ms_per_call": 0.2715,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent.<listcomp>:19503 is_tensor_storage_on_device",
+    "ms_per_fold": 0.19,
+    "n_per_fold": 16.0,
+    "ms_per_call": 0.0122,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent.<genexpr>:15795 reshape",
+    "ms_per_fold": 0.17,
+    "n_per_fold": 13.5,
+    "ms_per_call": 0.0129,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent.__call__:22800 matmul",
+    "ms_per_fold": 0.17,
+    "n_per_fold": 1.0,
+    "ms_per_call": 0.1733,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent.forward:23857 zeros",
+    "ms_per_fold": 0.17,
+    "n_per_fold": 1.0,
+    "ms_per_call": 0.1702,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent.<listcomp>:21877 slice",
+    "ms_per_fold": 0.17,
+    "n_per_fold": 0.75,
+    "ms_per_call": 0.2243,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent.stage_atom_windows:21617 multiply",
+    "ms_per_fold": 0.16,
+    "n_per_fold": 2.25,
+    "ms_per_call": 0.0728,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent.__call__:23111 unsqueeze",
+    "ms_per_fold": 0.16,
+    "n_per_fold": 2.0,
+    "ms_per_call": 0.082,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent.__call__:18676 multiply_",
+    "ms_per_fold": 0.16,
+    "n_per_fold": 1.5,
+    "ms_per_call": 0.1036,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent.__call__:23313 add_",
+    "ms_per_fold": 0.16,
+    "n_per_fold": 1.0,
+    "ms_per_call": 0.1646,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent.__call__:23329 add_",
+    "ms_per_fold": 0.16,
+    "n_per_fold": 1.0,
+    "ms_per_call": 0.16,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent.stage_atom_bias:21639 add",
+    "ms_per_fold": 0.15,
+    "n_per_fold": 1.0,
+    "ms_per_call": 0.1521,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent.frame:15765 reshape",
+    "ms_per_fold": 0.15,
+    "n_per_fold": 9.0,
+    "ms_per_call": 0.0164,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent.stage_atom_bias:21635 concat",
+    "ms_per_fold": 0.15,
+    "n_per_fold": 0.25,
+    "ms_per_call": 0.6169,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent.frame:15761 reshape",
+    "ms_per_fold": 0.13,
+    "n_per_fold": 9.0,
+    "ms_per_call": 0.0144,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent.__call__:18668 linear",
+    "ms_per_fold": 0.13,
+    "n_per_fold": 1.5,
+    "ms_per_call": 0.0897,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent.__call__:22740 slice",
+    "ms_per_fold": 0.11,
+    "n_per_fold": 1.0,
+    "ms_per_call": 0.1115,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent.__call__:22741 slice",
+    "ms_per_fold": 0.11,
+    "n_per_fold": 1.0,
+    "ms_per_call": 0.1059,
+    "pf_calls": 0
+   },
+   {
+    "op": "sparse_bmm.sparse_bmm:206 generic_op",
+    "ms_per_fold": 0.11,
+    "n_per_fold": 0.5,
+    "ms_per_call": 0.2208,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent.stage_atom_bias:21632 zeros",
+    "ms_per_fold": 0.1,
+    "n_per_fold": 0.25,
+    "ms_per_call": 0.3947,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent._gather:22646 reshape",
+    "ms_per_fold": 0.09,
+    "n_per_fold": 5.0,
+    "ms_per_call": 0.019,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent.stage_atom_windows:21617 add",
+    "ms_per_fold": 0.09,
+    "n_per_fold": 1.125,
+    "ms_per_call": 0.0756,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent.pair_gather:22359 reshape",
+    "ms_per_fold": 0.09,
+    "n_per_fold": 4.0,
+    "ms_per_call": 0.0235,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent.__call__:21050 linear",
+    "ms_per_fold": 0.09,
+    "n_per_fold": 0.25,
+    "ms_per_call": 0.3448,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent.__call__:22794 linear",
+    "ms_per_fold": 0.08,
+    "n_per_fold": 1.0,
+    "ms_per_call": 0.0754,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent.__call__:23119 unsqueeze",
+    "ms_per_fold": 0.08,
+    "n_per_fold": 2.0,
+    "ms_per_call": 0.0402,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent.stage_atom_windows:21610 reshape",
+    "ms_per_fold": 0.07,
+    "n_per_fold": 1.125,
+    "ms_per_call": 0.0652,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent.stage_atom_windows:21612 matmul",
+    "ms_per_fold": 0.07,
+    "n_per_fold": 1.125,
+    "ms_per_call": 0.0647,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent._atom_kvw:15787 reshape",
+    "ms_per_fold": 0.07,
+    "n_per_fold": 4.5,
+    "ms_per_call": 0.0162,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent._atom_kvw:15791 reshape",
+    "ms_per_fold": 0.07,
+    "n_per_fold": 4.5,
+    "ms_per_call": 0.015,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent._atom_kvw:15805 reshape",
+    "ms_per_fold": 0.07,
+    "n_per_fold": 4.5,
+    "ms_per_call": 0.0162,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent._atom_kvw:15808 reshape",
+    "ms_per_fold": 0.07,
+    "n_per_fold": 4.5,
+    "ms_per_call": 0.0146,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent.__call__:20753 reshape",
+    "ms_per_fold": 0.07,
+    "n_per_fold": 4.0,
+    "ms_per_call": 0.0182,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent.<listcomp>:15773 is_tensor_storage_on_device",
+    "ms_per_fold": 0.07,
+    "n_per_fold": 6.0,
+    "ms_per_call": 0.0125,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent.stage_atom_windows:21611 permute",
+    "ms_per_fold": 0.06,
+    "n_per_fold": 1.125,
+    "ms_per_call": 0.054,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent.stage_atom_windows:21615 reshape",
+    "ms_per_fold": 0.06,
+    "n_per_fold": 1.125,
+    "ms_per_call": 0.0555,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent.stage_atom_windows:21614 permute",
+    "ms_per_fold": 0.05,
+    "n_per_fold": 1.125,
+    "ms_per_call": 0.0463,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent.__call__:19283 is_tensor_storage_on_device",
+    "ms_per_fold": 0.05,
+    "n_per_fold": 3.0,
+    "ms_per_call": 0.0156,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent.download:9918 is_tensor_storage_on_device",
+    "ms_per_fold": 0.05,
+    "n_per_fold": 3.0,
+    "ms_per_call": 0.016,
+    "pf_calls": 8
+   },
+   {
+    "op": "tenstorrent.__call__:22737 reshape",
+    "ms_per_fold": 0.04,
+    "n_per_fold": 2.0,
+    "ms_per_call": 0.0216,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent.__call__:23112 unsqueeze",
+    "ms_per_fold": 0.04,
+    "n_per_fold": 2.0,
+    "ms_per_call": 0.0195,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent.<listcomp>:21834 is_tensor_storage_on_device",
+    "ms_per_fold": 0.04,
+    "n_per_fold": 3.0,
+    "ms_per_call": 0.0134,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent._populate_diffusion_cache:21766 multiply",
+    "ms_per_fold": 0.04,
+    "n_per_fold": 0.125,
+    "ms_per_call": 0.3176,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent._populate_diffusion_cache:21777 permute",
+    "ms_per_fold": 0.04,
+    "n_per_fold": 0.125,
+    "ms_per_call": 0.2951,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent.__call__:21016 linear",
+    "ms_per_fold": 0.04,
+    "n_per_fold": 0.25,
+    "ms_per_call": 0.1416,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent.__call__:22692 reshape",
+    "ms_per_fold": 0.03,
+    "n_per_fold": 1.0,
+    "ms_per_call": 0.0254,
+    "pf_calls": 0
+   },
+   {
+    "op": "tenstorrent.<listcomp>:21634 is_tensor_storage_on_device",
+    "ms_per_fold": 0.03,
+    "n_per_fold": 2.0,
+    "ms_per_call": 0.0129,
+    "pf_calls": 0
+   }
+  ]
+ },
+ "burn": [
+  {
+   "op": "tenstorrent._transition_linear:16202 linear",
+   "calls": 247776,
+   "ms_per_call": 0.0161,
+   "ms_per_call_synced": 0.057,
+   "ms_per_fold_synced": 45.23,
+   "n": 26,
+   "W_mean": 99.0,
+   "W_p90": 105.0,
+   "W_max": 105.0,
+   "frac_above_pmax": 0.0,
+   "aiclk_med": 1350.0,
+   "aiclk_mean": 1348.7,
+   "aiclk_min": 1343,
+   "I_mean": 123.0,
+   "T_max": 56.4,
+   "V_mean": 804.4,
+   "mJ_per_call": 1.6,
+   "throttle_ms_per_fold": 0.0
+  },
+  {
+   "op": "trimul_tail._t1_launches:2609 generic_op",
+   "calls": 4016,
+   "ms_per_call": 0.999,
+   "ms_per_call_synced": 0.8679,
+   "ms_per_fold_synced": 486.0,
+   "n": 27,
+   "W_mean": 132.4,
+   "W_p90": 139.0,
+   "W_max": 140.0,
+   "frac_above_pmax": 0.778,
+   "aiclk_med": 1143,
+   "aiclk_mean": 1146.8,
+   "aiclk_min": 1137,
+   "I_mean": 184.7,
+   "T_max": 59.1,
+   "V_mean": 722.0,
+   "mJ_per_call": 132.27,
+   "throttle_ms_per_fold": 74.52
+  },
+  {
+   "op": "bmm_res._matmul:447 generic_op",
+   "calls": 9984,
+   "ms_per_call": 0.4007,
+   "ms_per_call_synced": 0.3431,
+   "ms_per_fold_synced": 192.16,
+   "n": 24,
+   "W_mean": 131.5,
+   "W_p90": 156.0,
+   "W_max": 161.0,
+   "frac_above_pmax": 0.625,
+   "aiclk_med": 987.0,
+   "aiclk_mean": 989.5,
+   "aiclk_min": 975,
+   "I_mean": 197.7,
+   "T_max": 59.4,
+   "V_mean": 692.2,
+   "mJ_per_call": 52.69,
+   "throttle_ms_per_fold": 51.67
+  },
+  {
+   "op": "permute_back_pk.permute_back_pk:101 generic_op",
+   "calls": 63504,
+   "ms_per_call": 0.063,
+   "ms_per_call_synced": 0.1098,
+   "ms_per_fold_synced": 61.5,
+   "n": 39,
+   "W_mean": 122.3,
+   "W_p90": 127.0,
+   "W_max": 127.0,
+   "frac_above_pmax": 0.0,
+   "aiclk_med": 1343,
+   "aiclk_mean": 1345.6,
+   "aiclk_min": 1337,
+   "I_mean": 153.5,
+   "T_max": 57.5,
+   "V_mean": 797.5,
+   "mJ_per_call": 7.7,
+   "throttle_ms_per_fold": 0.32
+  },
+  {
+   "op": "trimul_tail.fused_tail_ln:1585 generic_op",
+   "calls": 7120,
+   "ms_per_call": 0.5628,
+   "ms_per_call_synced": 0.591,
+   "ms_per_fold_synced": 330.97,
+   "n": 19,
+   "W_mean": 124.4,
+   "W_p90": 131.0,
+   "W_max": 133.0,
+   "frac_above_pmax": 0.474,
+   "aiclk_med": 1337,
+   "aiclk_mean": 1339.1,
+   "aiclk_min": 1331,
+   "I_mean": 157.3,
+   "T_max": 57.9,
+   "V_mean": 795.1,
+   "mJ_per_call": 70.02,
+   "throttle_ms_per_fold": 3.19
+  },
+  {
+   "op": "triatt_ln._launch:478 generic_op",
+   "calls": 6544,
+   "ms_per_call": 0.6117,
+   "ms_per_call_synced": 0.4959,
+   "ms_per_fold_synced": 277.69,
+   "n": 26,
+   "W_mean": 134.7,
+   "W_p90": 142.0,
+   "W_max": 142.0,
+   "frac_above_pmax": 0.808,
+   "aiclk_med": 1131.0,
+   "aiclk_mean": 1134.1,
+   "aiclk_min": 1125,
+   "I_mean": 184.3,
+   "T_max": 58.9,
+   "V_mean": 717.5,
+   "mJ_per_call": 82.4,
+   "throttle_ms_per_fold": 45.05
+  }
+ ]
+}

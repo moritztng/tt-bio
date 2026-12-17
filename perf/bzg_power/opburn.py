@@ -40,8 +40,8 @@ B2, TT = "tt_bio.boltz2", "tt_bio.tenstorrent"
 STAGES = [
     f"{TT}:InputAtomEncoderDevice.__call__",
     f"{B2}:InputEmbedder.forward",
-    f"{TT}:MSAModule.forward",
-    f"{TT}:PairformerModule.forward",
+    f"{TT}:MSA.__call__",
+    f"{TT}:Pairformer.__call__",
     f"{B2}:DistogramModule.forward",
     f"{B2}:DiffusionConditioning.forward",
     f"{B2}:AtomDiffusion.sample",
@@ -307,9 +307,9 @@ def main() -> int:
         return f"{Path(f.f_code.co_filename).stem}.{f.f_code.co_name}:{f.f_lineno}" if f else "?"
 
     def in_pairformer():
-        return "PairformerModule.forward" in stack
+        return "Pairformer.__call__" in stack
 
-    pf_wrap = [(o, at, fn, k) for o, at, fn, k in sites if k in ("PairformerModule.forward",)]
+    pf_wrap = [(o, at, fn, k) for o, at, fn, k in sites if k == "Pairformer.__call__"]
 
     def mark(key, fn):
         def w(*args, **kw):
