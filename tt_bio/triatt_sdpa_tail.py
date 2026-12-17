@@ -56,7 +56,7 @@ SUBEXP_MATH_TILES = 6  # tiles of SUBEXP run on TRISC_MATH in v4 (remainder on T
 ZT_NCRISC_TILES = 3  # q-tiles of z^T (capped at Sq_chunk_t // 2) offloaded from BRISC/NOC_1 to NCRISC/NOC_0
 ZIN_PREFETCH = True  # issue z_in and next g async reads before AG so noc_async_read_barrier overlaps AG
 READ_PACE = 8  # NOC read pacing (tiles per noc_async_read_barrier; 0 = legacy 64 / unpaced)
-ZT_PACK_DIRECT = False  # Blackhole: pack DST directly into cb_t_scratch via strided PACR (eliminates RISC-V L1 copy)
+V5_NO_L1ACC_SUM = 0  # 0=L1-acc sumpack (bit-exact), 1=FPU P@col_id RSUM, 2=elwadd tree + 1-tile col_id RSUM
 GATE_POLY_MODE = 2  # 2=degree-6 poly (default), 3=zero-leak Blackhole SFPLUTFP32 LUT2
 # Largest S the lever serves. On Blackhole at 1024 the unfused SDPA with `triatt_pack_grid` + `triatt_stream` saves more
 # of the fold than this kernel does (state/opendde-v2/WC/ZPASS.md), so BH stops at 512. On Wormhole at S=768
@@ -325,15 +325,6 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
 
     # Build core assignment map: logical (x, y) -> work tuple.
     b_ranges = _split_mult(B, batch_pf, R if out_t else (1 if ALIGN1_PLAIN else 8))
-    use_zt_pack_direct = (
-        bool(ZT_PACK_DIRECT)
-        and bool(out_t)
-        and use_v4
-        and not p["fp32_dest_acc"]
-        and not is_wormhole()
-        and z_out.dtype == ttnn.bfloat16
-        and all((lbe - lb) >= R and (lbe - lb) % R == 0 for lb, lbe in b_ranges if lbe > lb)
-    )
     core_work: dict[tuple[int, int], tuple] = {}
     core_of: dict[tuple[int, int, int], tuple[int, int]] = {}
     group_phys: list[list[tuple[int, int]]] = []
@@ -417,8 +408,6 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
         reader_defs["KV_CHAIN_EVERY_BATCH"] = "1"
     if use_zt_split:
         reader_defs["ZT_SPLIT"] = "1"
-        if use_zt_pack_direct:
-            reader_defs["ZT_PACK_DIRECT"] = "1"
         if TAIL_ABL:
             reader_defs["TAIL_ABL"] = str(TAIL_ABL)
     if read_pace > 0:
@@ -442,9 +431,8 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
         compute_defs["TAIL_STREAMING"] = "5" if use_v5 else "4"
         compute_defs["SUBEXP_MATH_TILES"] = str(int(SUBEXP_MATH_TILES))
         compute_defs["TAIL_MATH_APPROX"] = "1" if p["math_approx"] else "0"
-    if use_zt_pack_direct:
-        compute_defs["ZT_PACK_DIRECT"] = "1"
-        compute_defs["ZT_R"] = str(int(R))
+        if V5_NO_L1ACC_SUM in (1, 2):
+            compute_defs["V5_NO_L1ACC_SUM"] = str(int(V5_NO_L1ACC_SUM))
     if SUBEXP_SPLIT:
         compute_defs["SUBEXP_SPLIT"] = str(int(SUBEXP_SPLIT))
         if SUBEXP_XSGATE:
@@ -459,8 +447,6 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
         writer_defs["TAIL_ABL"] = str(TAIL_ABL)
     if use_zt_split:
         writer_defs["ZT_SPLIT"] = "1"
-    if use_zt_pack_direct:
-        writer_defs["ZT_PACK_DIRECT"] = "1"
     if zin_prefetch:
         writer_defs["ZIN_PREFETCH"] = "1"
     if use_v4:
@@ -568,7 +554,7 @@ def sdpa_tail(q, k, v, mask, g, wo, z_in, z_out, scale: float,
            int(SUBEXP_SPLIT), bool(SUBEXP_XSGATE), bool(QK_TILEWISE_MAX),
            int(TAIL_STREAMING), int(SUBEXP_MATH_TILES),
            int(ZT_NCRISC_TILES), bool(ZIN_PREFETCH), int(READ_PACE),
-           bool(ZT_PACK_DIRECT), int(GATE_POLY_MODE), struct.pack("f", float(scale)))
+           int(V5_NO_L1ACC_SUM), int(GATE_POLY_MODE), struct.pack("f", float(scale)))
     if key not in _CACHE:
         _CACHE[key] = _build(q.device(), q, k, v, mask, g, wo, z_in, z_out, scale, rows, out_t, ckc, grid)
     e = _CACHE[key]

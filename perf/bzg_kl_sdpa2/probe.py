@@ -35,29 +35,31 @@ def _configs():
         "lofi_no_zt_cpy":   ({"_CKC": CKC_LOFI, "TAIL_ABL": 128}, False),
         "lofi_no_z":        ({"_CKC": CKC_LOFI, "TAIL_ABL": 8 | 64}, False),
 
-        # Hardware packer z^T staging (ZT_PACK_DIRECT) & v5 compute pipeline
-        "pack_zt":          ({"ZT_PACK_DIRECT": True}, True),
-        "pack_zt_sp4":      ({"ZT_PACK_DIRECT": True, "ZT_NCRISC_TILES": 4}, True),
-        "pack_zt_sp3":      ({"ZT_PACK_DIRECT": True, "ZT_NCRISC_TILES": 3}, True),
-        "pack_zt_sp2":      ({"ZT_PACK_DIRECT": True, "ZT_NCRISC_TILES": 2}, True),
-        "pack_zt_sp0":      ({"ZT_PACK_DIRECT": True, "ZT_NCRISC_TILES": 0}, True),
-        "pack_zt_lofi":     ({"ZT_PACK_DIRECT": True, "_CKC": CKC_LOFI}, True),
-        "pack_zt_sp4_lofi": ({"ZT_PACK_DIRECT": True, "ZT_NCRISC_TILES": 4, "_CKC": CKC_LOFI}, True),
+        # Dataflow & v4/v5 RSUM sweeps
+        "v4_sp4":           ({"ZT_NCRISC_TILES": 4}, True),
+        "v4_rp4":           ({"READ_PACE": 4}, True),
+        "v4_rp16":          ({"READ_PACE": 16}, True),
+        "v4_rp0":           ({"READ_PACE": 0}, True),
+        "v4_ns1_m4":        ({"V5_NO_L1ACC_SUM": 1, "SUBEXP_MATH_TILES": 4}, True),
+        "v4_ns2_m4":        ({"V5_NO_L1ACC_SUM": 2, "SUBEXP_MATH_TILES": 4}, True),
+        "v4_ns2_m5":        ({"V5_NO_L1ACC_SUM": 2, "SUBEXP_MATH_TILES": 5}, True),
+        "v4_ns2_m4_lofi":   ({"V5_NO_L1ACC_SUM": 2, "SUBEXP_MATH_TILES": 4, "_CKC": CKC_LOFI}, True),
+        "v4_ns2_m4_sp4_lofi": ({"V5_NO_L1ACC_SUM": 2, "SUBEXP_MATH_TILES": 4, "ZT_NCRISC_TILES": 4, "_CKC": CKC_LOFI}, True),
+        "v4_ns2_m4_no_df":  ({"V5_NO_L1ACC_SUM": 2, "SUBEXP_MATH_TILES": 4, "TAIL_ABL": DF_SKIP}, False),
+        "v4_ns2_m4_lofi_no_df": ({"V5_NO_L1ACC_SUM": 2, "SUBEXP_MATH_TILES": 4, "_CKC": CKC_LOFI, "TAIL_ABL": DF_SKIP}, False),
         "gate_lut2":        ({"GATE_POLY_MODE": 3}, True),
         "gate_lut2_lofi":   ({"GATE_POLY_MODE": 3, "_CKC": CKC_LOFI}, True),
         "v5":               ({"TAIL_STREAMING": 5}, True),
-        "v5_m0":            ({"TAIL_STREAMING": 5, "SUBEXP_MATH_TILES": 0}, True),
-        "v5_m1":            ({"TAIL_STREAMING": 5, "SUBEXP_MATH_TILES": 1}, True),
-        "v5_m2":            ({"TAIL_STREAMING": 5, "SUBEXP_MATH_TILES": 2}, True),
-        "v5_m3":            ({"TAIL_STREAMING": 5, "SUBEXP_MATH_TILES": 3}, True),
+        "v5_ns1":           ({"TAIL_STREAMING": 5, "V5_NO_L1ACC_SUM": 1}, True),
+        "v5_ns2":           ({"TAIL_STREAMING": 5, "V5_NO_L1ACC_SUM": 2}, True),
         "v5_lofi":          ({"TAIL_STREAMING": 5, "_CKC": CKC_LOFI}, True),
-        "v5_m1_lofi":       ({"TAIL_STREAMING": 5, "SUBEXP_MATH_TILES": 1, "_CKC": CKC_LOFI}, True),
-        "v5_m2_lofi":       ({"TAIL_STREAMING": 5, "SUBEXP_MATH_TILES": 2, "_CKC": CKC_LOFI}, True),
-        "v5_m3_lofi":       ({"TAIL_STREAMING": 5, "SUBEXP_MATH_TILES": 3, "_CKC": CKC_LOFI}, True),
-        "v5_all":           ({"TAIL_STREAMING": 5, "ZT_PACK_DIRECT": True, "ZT_NCRISC_TILES": 4}, True),
-        "v5_all_lofi":      ({"TAIL_STREAMING": 5, "ZT_PACK_DIRECT": True, "ZT_NCRISC_TILES": 4, "GATE_POLY_MODE": 3, "_CKC": CKC_LOFI}, True),
+        "v5_ns1_lofi":      ({"TAIL_STREAMING": 5, "V5_NO_L1ACC_SUM": 1, "_CKC": CKC_LOFI}, True),
+        "v5_ns2_lofi":      ({"TAIL_STREAMING": 5, "V5_NO_L1ACC_SUM": 2, "_CKC": CKC_LOFI}, True),
+        "v5_ns2_sp4":       ({"TAIL_STREAMING": 5, "V5_NO_L1ACC_SUM": 2, "ZT_NCRISC_TILES": 4}, True),
+        "v5_ns2_sp4_lofi":  ({"TAIL_STREAMING": 5, "V5_NO_L1ACC_SUM": 2, "ZT_NCRISC_TILES": 4, "_CKC": CKC_LOFI}, True),
         "v5_no_df":         ({"TAIL_STREAMING": 5, "TAIL_ABL": DF_SKIP}, False),
-        "v5_lofi_no_df":    ({"TAIL_STREAMING": 5, "GATE_POLY_MODE": 3, "_CKC": CKC_LOFI, "TAIL_ABL": DF_SKIP}, False),
+        "v5_ns2_no_df":     ({"TAIL_STREAMING": 5, "V5_NO_L1ACC_SUM": 2, "TAIL_ABL": DF_SKIP}, False),
+        "v5_ns2_lofi_no_df":({"TAIL_STREAMING": 5, "V5_NO_L1ACC_SUM": 2, "_CKC": CKC_LOFI, "TAIL_ABL": DF_SKIP}, False),
     }
 
 
@@ -209,7 +211,7 @@ def main() -> int:
         "GATE_PACK_THREAD_EN", "QK_SEED_SRCB", "SUBEXP_SPLIT", "QK_TILEWISE_MAX",
         "ALIGN1_PLAIN", "TAIL_STREAMING", "SUBEXP_MATH_TILES",
         "ZT_NCRISC_TILES", "ZIN_PREFETCH", "READ_PACE",
-        "ZT_PACK_DIRECT", "GATE_POLY_MODE", "LOFI_DEFAULT",
+        "V5_NO_L1ACC_SUM", "GATE_POLY_MODE", "LOFI_DEFAULT",
     ]
     saved_defaults = {k: getattr(ST, k) for k in knob_names if hasattr(ST, k)}
 
