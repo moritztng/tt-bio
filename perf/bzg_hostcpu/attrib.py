@@ -177,7 +177,23 @@ def main() -> int:
         r.update(extra or {})
         return r
 
+    holders = [o for o in [state.model, *vars(state.model).values()]
+               if isinstance(getattr(o, "_levers", None), frozenset)]
+    base_levers = {id(o): o._levers - {"trunk_trace"} for o in holders}
+    rec["base_has_trunk_trace"] = any("trunk_trace" in o._levers for o in holders)
+
     def run_arm(arm, rnd, nblocks):
+        # "<arm>+tt": the same arm with the Boltz-2 trunk replayed from a capture (lever trunk_trace)
+        arm, tt = arm.split("+")[0], arm.endswith("+tt")
+        for o in holders:
+            o._levers = base_levers[id(o)] | ({"trunk_trace"} if tt else set())
+        tag = arm + ("+tt" if tt else "")
+        blocks = run_arm_(arm, rnd, nblocks)
+        for b in blocks:
+            b["arm"] = tag
+        return blocks
+
+    def run_arm_(arm, rnd, nblocks):
         blocks = []
         if arm == "plain":
             for _ in range(nblocks):
@@ -214,10 +230,12 @@ def main() -> int:
         nxt.result()
         return blocks
 
-    # warm: one block of each kind of path, untimed
-    run_arm("plain", -1, 1)
-    run_arm("cell", -1, 1)
+    # warm: one block of each kind of path, untimed (a "+tt" arm captures its trunk here)
     arms = a.arms.split(",")
+    run_arm("plain", -1, 1)
+    for arm in dict.fromkeys(x.replace("plain", "cell").replace("nobeside", "cell").replace("idlehost", "cell")
+                             for x in arms):
+        rec.setdefault("warm", []).extend(run_arm(arm, -1, 1))
     for rnd in range(a.rounds):
         for arm in (arms if rnd % 2 == 0 else arms[::-1]):
             for b in run_arm(arm, rnd, a.blocks):
