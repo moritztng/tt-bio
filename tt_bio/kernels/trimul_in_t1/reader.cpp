@@ -126,8 +126,6 @@ void kernel_main() {
             const uint32_t blk = qi >> 2;
             const uint32_t rem = qi & 3u;
             return (rem < 2 ? 0 : QN / 2) + blk * 2 + (rem & 1u);
-        } else if constexpr (QORD == 3 && QN % 2 == 0) {
-            return (qi >> 1) + (1u - (qi & 1u)) * (QN / 2);
         } else if constexpr (QORD == 4 && QN % 4 == 0) {
             const uint32_t blk = qi >> 2;
             const uint32_t rem = qi & 3u;
@@ -143,20 +141,11 @@ void kernel_main() {
     constexpr auto b_args = TensorAccessorArgs<a_args.next_compile_time_args_offset()>();
     const auto oa = TensorAccessor(a_args, get_common_arg_val<uint32_t>(7));
     const auto ob = TensorAccessor(b_args, get_common_arg_val<uint32_t>(8));
-#ifdef T1_G_READER
-    constexpr auto g_args = TensorAccessorArgs<b_args.next_compile_time_args_offset()>();
-    const auto og = TensorAccessor(g_args, get_common_arg_val<uint32_t>(9));
-#endif
-    constexpr bool RD_GM = T1GMASK && !(QORD == 3);
-    t1_gather::Gather<NB, IL, ABL, T1B8, RD_GM> gather;
+    t1_gather::Gather<NB, IL, ABL, T1B8, T1GMASK> gather;
 #endif
 #if T1STATS
 #if T1SPLIT
-#ifdef T1_G_READER
-    constexpr auto st_args = TensorAccessorArgs<g_args.next_compile_time_args_offset()>();
-#else
     constexpr auto st_args = TensorAccessorArgs<b_args.next_compile_time_args_offset()>();
-#endif
 #else
     constexpr auto st_args = TensorAccessorArgs<m_args.next_compile_time_args_offset()>();
 #endif
@@ -179,17 +168,7 @@ void kernel_main() {
     const uint32_t wtb = get_tile_size(w_cb);    // bfp8 under trimul_t1w8, else tb
     const uint32_t otb = get_tile_size(wo_cb);
 
-#ifdef T1_LN_FAST
-    {
-        // Full 32x32 tile of 1/K (bf16) so matmul_tiles replicates row mean across all 32 columns.
-        cb_reserve_back(scaler_cb, 1);
-        volatile tt_l1_ptr uint32_t* p = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(scaler_cb));
-        for (uint32_t i = 0; i < 512; ++i) p[i] = SCALER;
-        cb_push_back(scaler_cb, 1);
-    }
-#else
     generate_reduce_scaler(scaler_cb, SCALER);
-#endif
     {
         cb_reserve_back(eps_cb, 1);
         volatile tt_l1_ptr uint32_t* p = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(eps_cb));
@@ -201,11 +180,7 @@ void kernel_main() {
     cb_reserve_back(beta_cb, Kt);
     if constexpr (NG) cb_reserve_back(wo_cb, Kt * NG);
 #if T1MCAST
-#ifdef T1_G_READER
-    constexpr uint32_t MC = (T1SPLIT ? 10 : 7) + T1STATS;
-#else
     constexpr uint32_t MC = (T1SPLIT ? 9 : 7) + T1STATS;   // weight_mcast.hpp's common args
-#endif
     const bool sender = get_arg_val<uint32_t>(2);
     if (sender) {
 #endif
@@ -232,24 +207,6 @@ void kernel_main() {
     } else {
         weight_mcast::receive<MC>();
     }
-#endif
-#ifdef T1_LN_FAST
-    // Replicate row 0 of each gamma and beta tile across all 32 rows for non-bcast binary_dest_reuse_tiles.
-    auto rep_row0 = [&](uint32_t cb_addr) {
-        for (uint32_t t = 0; t < Kt; ++t) {
-            volatile tt_l1_ptr uint32_t* base = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cb_addr + t * gtb);
-            for (uint32_t side = 0; side < 2; ++side) {
-                volatile tt_l1_ptr uint32_t* f0 = base + side * 128;
-                volatile tt_l1_ptr uint32_t* f2 = base + (2 + side) * 128;
-                for (uint32_t r = 1; r < 16; ++r)
-                    for (uint32_t k = 0; k < 8; ++k) f0[r * 8 + k] = f0[k];
-                for (uint32_t r = 0; r < 16; ++r)
-                    for (uint32_t k = 0; k < 8; ++k) f2[r * 8 + k] = f0[k];
-            }
-        }
-    };
-    rep_row0(get_write_ptr(gamma_cb));
-    rep_row0(get_write_ptr(beta_cb));
 #endif
     cb_push_back(w_cb, 2 * QN * Kt);
     cb_push_back(gamma_cb, Kt);
@@ -349,22 +306,7 @@ void kernel_main() {
             cb_push_back(m_cb, IL);
         }
 #if T1SPLIT
-#ifdef T1_G_READER
-        if constexpr (NG) {
-            constexpr uint32_t go_cb = tt::CBIndex::c_19;
-            uint32_t gpage = ((b * S + xt * 32 + h * IL) * St + yt) * NTGT + N0;
-            const uint32_t tg = get_tile_size(go_cb);
-            for (uint32_t il = 0; il < IL; ++il, gpage += St * NTGT) {
-                cb_wait_front(go_cb, NG);
-                uint32_t r = get_read_ptr(go_cb);
-                for (uint32_t n = 0; n < NG; ++n, r += tg)
-                    if constexpr (!(ABL & 64) && !(ABL & 8192)) noc_async_write_page(gpage + n, og, r);
-                noc_async_writes_flushed();
-                cb_pop_front(go_cb, NG);
-            }
-        }
-#endif
-        if constexpr (RD_GM) {
+        if constexpr (T1GMASK) {
             const uint32_t scratch = get_write_ptr(mscratch_cb);
             const uint32_t mk_pg = (b * St + xt) * St + yt;
             if (mk_pg != last_mk_page) {
