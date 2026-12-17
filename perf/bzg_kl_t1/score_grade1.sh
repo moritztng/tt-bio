@@ -7,7 +7,7 @@ ROOT=/home/ttuser/bzg/bzg-kl-t1
 TREE=${TREE:-$ROOT/tt-bio}
 RUN=${RUN:-$ROOT/out/grade1}
 DATA=${DATA:-/home/ttuser/bzg/bzg-precision-graded/spd-data}
-PY=/home/ttuser/bzg/env/bin/python
+PY=${PY:-/home/ttuser/bzg/bzg-precision-graded/gradeenv/bin/python}
 
 export SPD_GRADE_JOBS=${SPD_GRADE_JOBS:-6}
 cd "$TREE" || exit 1
