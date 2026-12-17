@@ -226,11 +226,12 @@ def test_boltz2_mode_sets_name_only_known_levers():
                                                     "triatt_ln_b8", "triatt_ln_b8g", "transition_b8",
                                                     "triatt_sdpa_tail", "dit_gres", "dit_gres_n3", "dit_qbox",
                                                     "dit_shard", "dit_fc123g", "atom_mod", "dit_tl1", "dit_cond_l1",
-                                                    "dit_act_l1"}
-    assert B.BH_LEVERS_FAST - B.LEVERS_FAST == {"dit_shoist", "ie_dev", "dit_qkvf", "dit_qkvf_h4", "triatt_ln", "triatt_ln_b8",
-                                                "triatt_ln_b8g", "atom_kvw", "trimul_x8", "pair_x8t", "adaln_at",
-                                                "atom_l1", "dit_chunk", "dit_fc123g", "dit_hifi2", "dit_mask8", "dit_shard",
-                                                "small_mm"}
+                                                    "dit_act_l1", "pair_ln", "pair_ln_hm", "apb_qkvf_bf16"}
+    assert B.WH_LEVERS_NORMAL <= B.WH_LEVERS_FAST
+    assert B.BH_LEVERS_NORMAL <= B.BH_LEVERS_FAST
+    assert B.BH_LEVERS_FAST - B.BH_LEVERS_NORMAL == {"acc_off", "trimul_bres_bh", "opm_b8", "trimul_gin", "ie_dev",
+                                                     "dit_chunk", "dit_hifi2", "dit_mask8", "small_mm"}
+    assert not ({"diffusion_bf16", "dit_sdpa", "atom_sdpa"} & (B.LEVERS_FAST | B.WH_LEVERS_FAST | B.BH_LEVERS_FAST))
 
 
 def test_pxdesign_wormhole_set_names_only_known_levers():
