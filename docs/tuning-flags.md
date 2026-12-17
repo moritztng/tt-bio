@@ -1036,6 +1036,16 @@ across `NOC_1` and `NOC_0` (`ZT_NCRISC_TILES=3`), prefetches `z_in` and the next
 (`ZIN_PREFETCH`), and paces DRAM reads (`READ_PACE=8`). Same bits (`coords` and `z` equal, max diff 0.0 across all 8
 folds and 14 multi-size checks from 128 to 1024 tokens), taking another 0.167 s off an 8-fold batch of 512-token folds
 (6.113 to 5.949 s a fold across 4 interleaved ABBA pairs at 1325-1350 MHz median).
+A second pass on the same program stages the transposed `z^T` in two paced buffers with stateful packet writes
+(`ZT_VAR_BLK`), starts a block's `z_in` read as soon as the previous block's output lands (`ZIN_EARLY`), forwards K and
+V on their own transaction id so a flush never waits on the output write (`KV_TRID`), and runs the multi-tile `sub_exp`
+as one continuous DST sequence without inter-tile reconfiguration (`EXP_CONT`), all Blackhole-only. Same bits
+(`torch.equal` on 12 op shapes from 256 to 1024 tokens, and identical structures on all 44 folds of the 512-token
+ground-truth grade, 0.000 A pose deviation). Triangle attention's SDPA also runs at `LoFi` fidelity on Blackhole
+(`triatt_lofi`), which does move bits: graded on the normal bar on the 11 complexes cropped to 512 tokens, 44 paired
+folds, DockQ -0.0024 [-0.0135, +0.0081], TM -0.0043, the same-seed top pose moves 1.83 A against 2.18 A between seeds,
+docking 24 of 44 both ways. Together they take 0.119 s off an 8-fold batch of 512-token folds (3.980 to 3.865 s a fold
+across 4 interleaved ABBA pairs, AICLK median 1262-1293 MHz sampled during the folds).
 On Blackhole, pair transitions (`pair_swiglu_ws`) also replace the 19-op degree-6 polynomial SiLU with a 5-op
 `SFPLUTFP32` TABLE1 LUT2 approximation (`ws_lut2`, Blackhole-only), paired with bit-exact Blackhole I/O and scheduling
 defaults (`WS_OPT`: no extra packer stall, full core row stagger, merged 2-tile NOC-paced residual reads, skipping
