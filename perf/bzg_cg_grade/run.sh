@@ -9,6 +9,8 @@
 # Gating registers survive device close, so every leg starts from `tt-smi -r`.
 #   CHIPS=24 bash run.sh                    one chip, grade then soak
 #   CHIPS="0 2" PHASES=soak bash run.sh     soak only, on two chips at once
+#   CHIPS=24 PHASES=det DET="n0 cg n0 cg" DIN=9TH6 bash run.sh
+#                                           determinism legs (reset before each): does a digest follow the arm?
 # A sampler logs power / AICLK / heartbeat / thermal-trip count per chip every 15 s (telemetry_c<chips>.tsv).
 # grade_glx.sh does the pod watch (foreign holder, login, claim -> stop). Only `tt-smi -r CHIP` is ever used.
 set -u
@@ -73,6 +75,13 @@ sampler & SP=$!; trap "kill $SP 2>/dev/null" EXIT
 case " $PHASES " in *" grade "*)
   reset pre-n0 && arm n0 101 7 TT_BIO_BH_CLOCK_GATING=0 || exit 1
   reset pre-cg && arm cg 101 7 || exit 1 ;;
+esac
+case " $PHASES " in *" det "*)  # legs det<k>_<arm>, seeds 101-102 of DIN, every leg from a fresh reset
+  IN=${DIN:-9TH6} k=0
+  for a in ${DET:-n0 cg n0 cg}; do
+    k=$((k + 1)); g=; [ $a = n0 ] && g=TT_BIO_BH_CLOCK_GATING=0
+    reset pre-det$k && arm det${k}_$a 101 1 $g || exit 1
+  done ;;
 esac
 case " $PHASES " in *" soak "*)
   case " $PHASES " in *" grade "*) ;; *) reset pre-soak || exit 1 ;; esac
