@@ -645,6 +645,13 @@ _FAST_MODE = False
 #                   of 3.82 ms; ESMFold2's c_z 256 call does not reach T1). ESMFold2's call at 512 on p150a
 #                   (1350 MHz): normal set 9.37 -> 8.71 ms, rel_rms vs float64 0.0088 -> 0.0106; fast set 8.62 -> 8.33
 #                   ms, 0.0088 -> 0.0107 (HiFi3 in the normal set: 9.02 ms at the same error as HiFi4)
+#   trimul_gin_hifi2_sn  trimul_gin_hifi2 scoped to the STARTING-node triangle multiplication (`tri_mul_out`,
+#                   `TriangleMultiplication.ending is False`): HiFi2 there, the trunk's HiFi3 for the
+#                   ending-node one, in every recycling cycle. Half the in-projection launches. The unscoped
+#                   lever FAILs Boltz-2's 88-fold cropped-512 grade on ipTM (-0.0251 [-0.0577, -0.0002],
+#                   state/bzg/KLJOULES.md) and the cycle-scoped `_lx` form recovered 11 % of that for a 76 %
+#                   cut in HiFi2 launches, so the variant axis is the one left to try (it is the axis that
+#                   worked for `triatt_lofi_sn`). A caller that does not know its variant keeps HiFi3.
 #   trunk_trace     RFD4's trunk replays each call from a capture instead of dispatching its 2,301 ops again,
 #                   one capture per recycle depth. Changes no arithmetic: a replay is the captured program on new
 #                   input-buffer contents. It is a lever because it needs a trace region reserved at device open
@@ -893,6 +900,14 @@ _FAST_MODE = False
 #                   scales with their sigmoid, the two shifts, the two gates), whose halves the layer reads in place
 #                   (`addcmul_at`); same K, so each term's arithmetic is unchanged.
 #   triatt_lofi     triangle attention's fused SDPA (QK^T and PV) at LoFi instead of HiFi2; the softmax is unchanged.
+#   triatt_lofi_lx  triatt_lofi scoped to the trunk's earlier recycling cycles: LoFi everywhere except the
+#                   final cycle, whose triangle attention keeps HiFi2. The pair representation the structure
+#                   module and the confidence head read is the last cycle's, and the whole-trunk form fails
+#                   the 88-fold cropped-512 grade on TM alone (-0.0076 [-0.0148, -0.0013], state/bzg/MAINGRADE.md).
+#                   Outside a Boltz-2 trunk cycle it is plain LoFi, so it is a Boltz-2 lever only.
+#   triatt_lofi_sn  triatt_lofi scoped to the STARTING-node triangle attention: LoFi there, HiFi2 for the
+#                   ending-node one, in every cycle. Half the calls, the other half of the lx split. The
+#                   fused tail is the only path that knows its variant, so the unfused fallback stays HiFi2.
 #   triatt_tail_free  the tri-att tail into z^T prices its stage against the L1 free now, not 0.75 of a bank, so
 #                   512 channels take the 8-row block (one program, no pair_transpose_add). Same sums a row; moves
 #                   which program writes the ending update, so not torch.equal at the block.
@@ -1147,12 +1162,12 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
           "atom_mod", "swiglu_fc12g", "msa_sample", "dit_sdpa_pm", "dit_s16", "dit_chunk", "dit_bpad", "conf_bins", "trimul_t1", "trimul_t2",
           "trimul_t2g", "triatt_tail_bias", "dit_cond_hifi2", "transition_ws", "ws_ln", "trimul_t1_dram",
           "trimul_t2m", "trimul_t2cm", "dit_fuse", "pair_mm", "ref_memo", "edm_device", "ws_l1acc", "ws_resid", "pib_where", "relp_host",
-          "trimul_t2w", "narrow_bw16", "ws_l1dest", "opm_jd", "trimul_gin_hifi2", "trimul_gin_b8",
+          "trimul_t2w", "narrow_bw16", "ws_l1dest", "opm_jd", "trimul_gin_hifi2", "trimul_gin_hifi2_sn", "trimul_gin_b8",
           "ef2_bit_draw", "ef2_pair_init", "ef2_lm_combine", "ef2_relpos_lookup",
           "ef2_atom_ffn_split", "dit_hifi2", "dit_qsplit", "dit_qbox", "dit_mask_bf16", "dit_mask_chain", "dit_mask_mcast", "dit_kv_res", "dit_mask_dest", "dit_bias8", "dit_adaln_m5", "trimul_t1b8", "trimul_t1_c256", "trimul_t1_c384", "trimul_t1_c320", "trimul_t1_c448", "trimul_t1_c512",
           "dit_shoist", "triatt_ln", "apb_ln", "ws_lofi", "ws_lut2", "ws_chain", "ws_resid2", "ws_hsplit", "dit_kc", "dit_mask16", "trimul_sig6", "trimul_sig_lut2", "trimul_t1_lut2z", "trimul_gin_fuse",
           "dit_cond_jit", "relp_gather", "apb_cat", "dit_qkvf", "trimul_bres", "atomp_dev", "ie_dev", "lm_qk_chain",
-          "lm_gate_ng", "lm_sdpa_stock", "lm_ln_stock", "lm_k64", "lm_linear", "triatt_hifi2", "dit_cond_jcat", "triatt_lofi", "triatt_k1", "ef2_atom_rope", "trunk_hifi2", "dit_sigf32",
+          "lm_gate_ng", "lm_sdpa_stock", "lm_ln_stock", "lm_k64", "lm_linear", "triatt_hifi2", "dit_cond_jcat", "triatt_lofi", "triatt_lofi_lx", "triatt_lofi_sn", "triatt_k1", "ef2_atom_rope", "trunk_hifi2", "dit_sigf32",
           "triatt_ln_b8", "triatt_ln_b8g", "trimul_t1w8", "atom_l1", "trimul_gin_w8", "dit_l1", "opm_b8cfg", "trimul_bres_bh", "ws_psilu",
             "trimul_t2fold", "dit_mask8", "trimul_bres_b8", "ws_b8_plain", "dit_shard", "dit_shoist_mm", "dit_step_mm", "dit_fc123g", "dit_tl1", "dit_cond_grid", "dit_cond_l1", "dit_act_l1", "trimul_t1_psig", "trimul_t2_psig", "pz_device", "dit_mod16", "pair_mm_tr", "triatt_q10", "bres_ta_hifi3", "pair_block", "pair_tail",
            "pair_bias_rms", "pair_write_res", "dit_cond_steps", "trimul_bres_hifi2", "pair_tail_small", "pair_bf16z",
@@ -1187,13 +1202,13 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
 # every shared --fast set until RFD4's own set asks for it.
 UNGRADED_LEVERS = frozenset({"atom_mod", "triatt_tail_pg", "trimul_t1b8_near", "pwa_mm_hifi3", "atom_ws", "atom_gres", "trunk_trace", "triatt_tail_zt", "triatt_sdpa_tail", "triatt_head_groups", "triatt_tail_free", "dit_z16", "dit_bf16", "atom_kvcat", "bres_ta_hifi3", "pz_device", "trimul_b8in", "inproj_k6", "inproj_split", "dit_bpad", "atom_mm16", "triatt_tail_bias", "dit_cond_hifi2", "ws_ln", "dit_fuse",
                              "pair_mm", "ref_memo", "trimul_t2m", "edm_device", "ws_l1acc", "pib_where", "relp_host", "trimul_t2w",
-                             "narrow_bw16", "ws_l1dest", "trimul_gin_hifi2", "trimul_gin_b8",
+                             "narrow_bw16", "ws_l1dest", "trimul_gin_hifi2", "trimul_gin_hifi2_sn", "trimul_gin_b8",
                              "ef2_bit_draw", "ef2_pair_init", "ef2_lm_combine",
                              "ef2_relpos_lookup", "ef2_atom_ffn_split", "dit_hifi2", "dit_qsplit", "dit_qbox", "dit_mask_bf16", "dit_mask_chain", "dit_mask_mcast", "dit_mask_dest", "dit_bias8", "dit_adaln_m5",
                              "trimul_t1b8", "trimul_t1_c256", "trimul_t1_c384", "trimul_t1_c320", "trimul_t1_c448", "trimul_t1_c512",
                              "dit_shoist", "triatt_ln", "apb_ln", "ws_lofi", "ws_lut2", "ws_chain", "ws_resid2", "ws_hsplit", "dit_kc", "dit_mask16", "trimul_sig6", "trimul_sig_lut2", "trimul_t1_lut2z", "trimul_gin_fuse",
                              "dit_cond_jit", "relp_gather", "apb_cat", "dit_qkvf", "triatt_hifi2", "dit_cond_jcat",
-                             "triatt_lofi", "triatt_k1", "ef2_atom_rope", "trunk_hifi2", "dit_sigf32", "triatt_ln_b8",
+                             "triatt_lofi", "triatt_lofi_lx", "triatt_lofi_sn", "triatt_k1", "ef2_atom_rope", "trunk_hifi2", "dit_sigf32", "triatt_ln_b8",
                              "triatt_ln_b8g", "trimul_t1w8", "trimul_gin_w8", "opm_b8cfg", "trimul_bres_bh", "ws_psilu",
                              "trimul_t2fold", "dit_mask8", "trimul_bres_b8", "ws_b8_plain", "dit_shoist_mm", "dit_step_mm", "dit_fc123g",
                              "trimul_t1_psig", "dit_mod16", "pair_mm_tr", "triatt_q10", "pair_block", "pair_tail",
@@ -1366,6 +1381,33 @@ def lever(name: str) -> bool:
 def lever_built(name: str) -> bool:
     """Whether a build must prepare for `name`: active, or in a set the model may fold under (`_ALSO`)."""
     return name in _LEVERS or name in _ALSO
+
+
+#: True while a Boltz-2 trunk runs its FINAL recycling cycle, set by both trunk loops (the resident
+#: `TrunkModule.forward` and `Boltz2.forward`'s host fallback). Only `triatt_lofi_lx` reads it.
+TRUNK_FINAL_CYCLE = False
+
+
+def triatt_lofi_on(ending: bool | None = None) -> bool:
+    """Whether this triangle-attention SDPA call runs at LoFi instead of HiFi2.
+
+    `ending` is the call's own variant: False for the starting-node triangle attention, True for the
+    ending-node one, None for a caller that does not know (the unfused fallback). `triatt_lofi_sn`
+    reads it and is the only lever that needs it; a None caller never gets LoFi from it.
+    """
+    return lofi_allowed() and (lever("triatt_lofi")
+                               or (lever("triatt_lofi_lx") and not TRUNK_FINAL_CYCLE)
+                               or (lever("triatt_lofi_sn") and ending is False))
+
+
+def trimul_gin_hifi2_on(ending: bool | None = None) -> bool:
+    """Whether this triangle-multiplication in-projection runs at HiFi2 instead of the trunk's fidelity.
+
+    `ending` is the call's own variant: False for the starting-node multiplication (`tri_mul_out`), True for
+    the ending-node one (`tri_mul_in`), None for a caller that does not know. `trimul_gin_hifi2_sn` reads it
+    and is the only lever that needs it; a None caller never gets HiFi2 from it.
+    """
+    return lever("trimul_gin_hifi2") or (lever("trimul_gin_hifi2_sn") and ending is False)
 
 
 _SILU_CKCS = {}
@@ -11754,7 +11796,7 @@ class TriangleMultiplication(Module):
         if T1_MASK01_AUDIT and fold and self.mask01:
             TT1.t1_mask01_audit(mask)
         ckc = _mm_generic.ckc_args(self.compute_kernel_config)
-        if lever("trimul_gin_hifi2"):
+        if trimul_gin_hifi2_on(self.ending):
             ckc = (ttnn.MathFidelity.HiFi2,) + ckc[1:]
         run = TT1.fused_in_ln_pairs if gx else TT1.fused_in_ln
         outs = run(
@@ -12588,7 +12630,7 @@ class TriangleMultiplication(Module):
                         # two tensors. Only the plain channel moves are left.
                         wa, wb = self._gp_in_gated(chunk_size, group)[i]
                         ckc = _mm_generic.ckc_args(self.compute_kernel_config)
-                        if lever("trimul_gin_hifi2"):
+                        if trimul_gin_hifi2_on(self.ending):
                             ckc = (ttnn.MathFidelity.HiFi2,) + ckc[1:]
                         if _trimul_tail.GIN_MOVE and defer:
                             # The channel moves fused in as well (both chunks leave as (0,3,1,2)
@@ -14793,7 +14835,7 @@ class TriangleAttention(Module):
                     if t_zt is not None:
                         fused_z = _triatt_sdpa_tail.sdpa_tail(
                             q_t, k_t, v_t, b_t, g, self.o_weight, x_in, t_zt,
-                            self.scale ** -1, rows=pitch_rows, out_t=True)
+                            self.scale ** -1, rows=pitch_rows, out_t=True, ending=False)
                         if fused_z is not None:
                             zt.append(t_zt)
                             zt.append("zt_only")
@@ -14802,11 +14844,11 @@ class TriangleAttention(Module):
                     if fused_z is None:
                         fused_z = _triatt_sdpa_tail.sdpa_tail(
                             q_t, k_t, v_t, b_t, g, self.o_weight, x_in, x_in,
-                            self.scale ** -1, rows=pitch_rows, out_t=False)
+                            self.scale ** -1, rows=pitch_rows, out_t=False, ending=False)
                 else:
                     fused_z = _triatt_sdpa_tail.sdpa_tail(
                         q_t, k_t, v_t, b_t, g, self.o_weight, x, x_in,
-                        self.scale ** -1, rows=pitch_rows, out_t=True)
+                        self.scale ** -1, rows=pitch_rows, out_t=True, ending=True)
                 if b_t is not triangle_bias:
                     ttnn.deallocate(b_t)
                 if fused_z is not None:
@@ -24087,10 +24129,15 @@ class TrunkModule(TorchWrapper):
         # fallback loop in Boltz2.forward — the resident loop runs entirely on
         # device, so without this the bar sits at "Trunk 0/N" then jumps to the
         # final iteration when the loop returns.
+        global TRUNK_FINAL_CYCLE
         for _cyc in range(recycling_steps + 1):
             if progress_fn:
                 progress_fn("trunk", step=_cyc, total=recycling_steps + 1)
-            s, z = self._iteration(s, z, st)
+            TRUNK_FINAL_CYCLE = _cyc == recycling_steps
+            try:
+                s, z = self._iteration(s, z, st)
+            finally:
+                TRUNK_FINAL_CYCLE = False
 
         s_out = self._to_torch(s)[:, :seq_len, :]
         z_out = self._to_torch(z)[:, :seq_len, :seq_len, :] if download_z else None
