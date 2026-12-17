@@ -109,6 +109,27 @@ void kernel_main() {
     const auto mk = TensorAccessor(m_args, get_common_arg_val<uint32_t>(6));
     const uint32_t u0 = get_arg_val<uint32_t>(0);
     const uint32_t nunits = get_arg_val<uint32_t>(1);
+#ifdef T1_USTRIDE
+    constexpr uint32_t USTRIDE = T1_USTRIDE;
+#else
+    constexpr uint32_t USTRIDE = 1;
+#endif
+#ifdef T1_Q_ORDER
+    constexpr uint32_t QORD = T1_Q_ORDER;
+#else
+    constexpr uint32_t QORD = 0;
+#endif
+    auto map_q = [](uint32_t qi) -> uint32_t {
+        if constexpr (QORD == 1 && QN % 2 == 0) {
+            return (qi >> 1) + (qi & 1u) * (QN / 2);
+        } else if constexpr (QORD == 2 && QN % 4 == 0) {
+            const uint32_t blk = qi >> 2;
+            const uint32_t rem = qi & 3u;
+            return (rem < 2 ? 0 : QN / 2) + blk * 2 + (rem & 1u);
+        } else {
+            return qi;
+        }
+    };
 #if T1SPLIT
     constexpr uint32_t CT = get_compile_time_arg_val(m_args.next_compile_time_args_offset()) / 2;
     constexpr uint32_t NB = get_compile_time_arg_val(m_args.next_compile_time_args_offset() + 1);
@@ -117,7 +138,12 @@ void kernel_main() {
     const auto oa = TensorAccessor(a_args, get_common_arg_val<uint32_t>(7));
     const auto ob = TensorAccessor(b_args, get_common_arg_val<uint32_t>(8));
     t1_gather::Gather<NB, IL, ABL, T1B8, T1GMASK> gather;
+#if defined(T1_DIRECT_L1_A) && defined(T1_Q_ORDER) && T1_Q_ORDER == 1
+    // Even qi all route to `a` (L1 direct), so reader never uses c_25 staging.
+    gather.init(tt::CBIndex::c_25, tt::CBIndex::c_27, true);
+#else
     gather.init(tt::CBIndex::c_25, tt::CBIndex::c_27);
+#endif
 #endif
 #if T1STATS
 #if T1SPLIT
@@ -238,7 +264,8 @@ void kernel_main() {
     constexpr uint32_t PRE = T1SPLIT && !T1PRE ? (NBAR < T1ZPRE ? NBAR : T1ZPRE) : 0;
     uint32_t pre = 0;   // barriers of unit u already read
 
-    for (uint32_t u = u0; u < u0 + nunits; ++u) {
+    for (uint32_t ui = 0; ui < nunits; ++ui) {
+        const uint32_t u = u0 + ui * USTRIDE;
         [[maybe_unused]] const auto [b, xt, h, yt] = t1_unit::decode<St, H, PAIR>(u);   // the mask's and the gather's
         uint32_t page = z_page(u);
         if constexpr (T1PRE) {
@@ -277,18 +304,20 @@ void kernel_main() {
             noc_async_read_barrier();
             gather.mask(scratch, h * IL);
         }
-        const bool next = u + 1 < u0 + nunits;
+        const bool next = ui + 1 < nunits;
+        const uint32_t u_next = u + USTRIDE;
         pre = next ? PRE : 0;
-        if (next) read_rows(z_page(u + 1), 0, PRE * RB);
+        if (next) read_rows(z_page(u_next), 0, PRE * RB);
         const uint32_t cube = xt * St + yt;
-        for (uint32_t q = Q0; q < Q0 + QN; q += 2) {
+        for (uint32_t qi = 0; qi < QN; qi += 2) {
+            const uint32_t q = Q0 + map_q(qi);
             using R = t1_q::Route<2 * CT, Q0, QN>;
             const uint32_t pg = (b * R::CT + R::ch(q)) * 32 * St * St + cube;
-            if (R::is_a(q)) gather.tile(tt::CBIndex::c_21, oa, pg, h * IL, St * St, (q - Q0) / 2, true);
-            else gather.tile(tt::CBIndex::c_21, ob, pg, h * IL, St * St, (q - Q0) / 2);
+            if (R::is_a(q)) gather.tile(tt::CBIndex::c_21, oa, pg, h * IL, St * St, qi / 2, true);
+            else gather.tile(tt::CBIndex::c_21, ob, pg, h * IL, St * St, qi / 2);
             if constexpr (T1ZIL && !T1PRE) {
                 if (next && pre < NBAR && cb_pages_reservable_at_back(x_cb, RB * Kt)) {
-                    read_rows(z_page(u + 1), pre * RB, pre * RB + RB);
+                    read_rows(z_page(u_next), pre * RB, pre * RB + RB);
                     ++pre;
                 }
             }

@@ -1017,7 +1017,35 @@ non-skewed DRAM bias), 2D weight multicast (`AUTO_W_MCAST`), 4-row stage-major b
 projection (`AUTO_CMP_BATCH=4`, `BBLK=2`), NOC-paced plain reads (`AUTO_R_PACE=1`), and local L1 CPU bias gather
 (`AUTO_BG_CPU`). Same bits (`coords` equal, max diff 0.0 across sizes 224 to 512 including ragged 300 and 333), taking
 a further 0.164 s off an 8-fold batch of 512-token folds (6.356 to 6.201 s a fold at 1343 MHz median; 0.812 to 0.475 ms
-per call at 512 tokens).
+per call at 512 tokens). `triatt_sdpa_tail` runs a staged zero-reconfig Blackhole pipeline (`TAIL_STREAMING=4`,
+`SUBEXP_MATH_TILES=6`, `QK_SEED_SRCB=4`) that splits `sub_exp` across `TRISC_MATH` and `TRISC_PACK`, overlaps deferred
+gate and reciprocal SFPU work on `TRISC_PACK` with `MAX`/`PV`/`QK` on `TRISC_MATH`, splits transposed `z^T` writes
+across `NOC_1` and `NOC_0` (`ZT_NCRISC_TILES=3`), prefetches `z_in` and the next gate ahead of the head all-gather
+(`ZIN_PREFETCH`), and paces DRAM reads (`READ_PACE=8`). Same bits (`coords` and `z` equal, max diff 0.0 across all 8
+folds and 14 multi-size checks from 128 to 1024 tokens), taking another 0.167 s off an 8-fold batch of 512-token folds
+(6.113 to 5.949 s a fold across 4 interleaved ABBA pairs at 1325-1350 MHz median).
+On Blackhole, pair transitions (`pair_swiglu_ws`) also replace the 19-op degree-6 polynomial SiLU with a 5-op
+`SFPLUTFP32` TABLE1 LUT2 approximation (`ws_lut2`, Blackhole-only), paired with bit-exact Blackhole I/O and scheduling
+defaults (`WS_OPT`: no extra packer stall, full core row stagger, merged 2-tile NOC-paced residual reads, skipping
+redundant `fc3` matmul re-init), L1 `permute_back_pk` defaults (`WG=1, RR=1`), and skipping all-zero additive
+attention masks (`SKIP_ZERO_ATTN_MASK`) while keeping padded bias adds in L1. Graded on the normal bar across 11
+complexes x 4 seeds (44 paired folds): DockQ -0.0017 [-0.0082, +0.0039], CA-lDDT -0.0000 [-0.0014, +0.0010], TM -0.0007
+[-0.0028, +0.0014], pLDDT +0.0002 [-0.0010, +0.0013], ipTM -0.0020 [-0.0289, +0.0249], same-seed top pose median
+1.226 A against a 1.639 A seed floor, docking 24 of 44 both ways, 0 non-finite, and 20/20 cross-chip CIF SHA-256
+matches. The non-`ws_lut2` optimizations are bit-exact at fold level (`coords` equal, max diff 0.0). Together they take
+0.168 s off an 8-fold batch of 512-token folds (6.236 to 6.068 s a fold across 4 interleaved ABBA pairs at 1343 MHz
+median).
+On Blackhole, the triangle-multiplication input and output kernels (`trimul_in_t1`, `trimul_tail_res`) also default
+to NOC-paced 8-tile gather (`nb=8`), batched LayerNorm, double-buffered L1 `a` writes, and packer-overlapped gate
+sigmoid without extra packer stalls (bit-exact layer, verified `torch.equal` across 256 to 1024 tokens), paired with
+the degree-6 gate sigmoid polynomial (`trimul_sig6`) and T2 packer-thread sigmoid overlap (`trimul_t2_psig`). Graded
+as one stack on the normal bar across 11 complexes x 4 seeds (44 paired folds): CA-lDDT +0.0004 [-0.0002, +0.0010],
+DockQ -0.0055 [-0.0141, +0.0024], TM -0.0034 [-0.0096, +0.0004], ipTM -0.0024 [-0.0310, +0.0237], pLDDT -0.0007
+[-0.0022, +0.0005], same-seed top pose median 1.023 A against a 1.639 A seed floor, docking 24 of 44 both ways,
+0 non-finite, and byte-identical across chips 22 and 23. Together they take 0.113 s off an 8-fold batch of 512-token
+folds (5.686 to 5.560 s a fold across 4 interleaved ABBA pairs at 1300 MHz median, min 1212 MHz; T1 1.061 to 0.873 ms
+and T2 0.640 to 0.527 ms per call at 512 tokens, with T2 float64 relative error reduced 25%). `trimul_sig_lut2` failed
+the normal bar and stays off by default.
 
 **RFD4** runs its trunk's pair transition and triangle-multiplication input projection with block-fp8
 weights and a bf16 matmul kernel, and runs the pair transition (`pair_block`) and the triangle

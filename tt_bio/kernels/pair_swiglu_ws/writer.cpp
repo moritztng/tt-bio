@@ -45,7 +45,15 @@ void kernel_main() {
     for (uint32_t i = 0; i < nrows; ++i) {
         const uint32_t r = rows[i];
 #else
-    for (uint32_t q = first; q < first + count; ++q) {
+    const uint32_t stagger =
+#ifdef WS_STAGGER
+        (count > 1) ? ((first / count) % count) : 0u;
+#else
+        0u;
+#endif
+    for (uint32_t qi = 0; qi < count; ++qi) {
+        const uint32_t qj = qi + stagger;
+        const uint32_t q = first + (qj >= count ? qj - count : qj);
 #ifdef WS_PB_PAIR
         const uint32_t r = (((q >> 1) / PB_NT) * 2 + (q & 1)) * PB_NT + (q >> 1) % PB_NT;
 #else
