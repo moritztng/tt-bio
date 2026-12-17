@@ -93,7 +93,7 @@ def main() -> int:
         torch.manual_seed(0)
         with state._maybe_ref_bf16():
             preds = model.predict_many(batches)
-        return [t.float().clone() for p in preds for t in (p["coords"], p["z"])]
+        return [t.float().clone() for p in preds for t in (p["coords"], p["plddt"])]
 
     out = dict(
         machine=socket.gethostname(),
