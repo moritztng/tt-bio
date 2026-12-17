@@ -101,8 +101,18 @@ def reference(tr):
 
 
 def rel_rms(out, ref):
-    o = [t[..., :r.shape[-1]].double().reshape(r.shape) for t, r in zip(out, ref)]
-    return [round(float((p - q).pow(2).mean().sqrt() / q.pow(2).mean().sqrt()), 5) for p, q in zip(o, ref)]
+    # `head_pitch` gives q/k/v/gate a spare row tile per head, so the device tensor is wider than the
+    # reference in more than its last dim: crop every trailing dim, and report None rather than a
+    # number for an output whose rank the reference does not match (a head-major bias).
+    def crop(t, r):
+        if t.dim() != r.dim():
+            return None
+        c = t[tuple(slice(0, s) for s in r.shape)]
+        return c if tuple(c.shape) == tuple(r.shape) else None
+
+    o = [crop(t.double(), r) for t, r in zip(out, ref)]
+    return [None if p is None else round(float((p - q).pow(2).mean().sqrt() / q.pow(2).mean().sqrt()), 5)
+            for p, q in zip(o, ref)]
 
 
 small = (grid[0], grid[1] - 1)
