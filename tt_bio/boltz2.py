@@ -260,12 +260,18 @@ BH_LEVERS_FAST = LEVERS_FAST | {"dit_shoist", "ie_dev", "dit_qkvf", "dit_qkvf_h4
 # [-0.0045, +0.0043], CA-lDDT +0.0011, ipTM -0.0032 (interval covers 0), same-seed top pose 0.669 A against a 1.424 A
 # seed floor, docking 24/44 both arms, 0 non-finite, card-independent. Traced cfcb_512 on a Galaxy chip at AICLK
 # 1337-1350: -0.113 s a fold, 19 ABBA pairs over three legs, 95 % CI [-0.180, -0.080] (bzg-dit-fuse, 2026-12-16).
+# trimul_sig6 + trimul_t2_psig (degree-6 gate sigmoid polynomial in T1/T2 plus T2 packer-thread sigmoid overlap):
+# normal grade as one stack on the 11 complexes x 4 seeds (Blackhole .33 chips 22-23, 0 failed folds):
+# CA-lDDT +0.0004 [-0.0002, +0.0010], DockQ -0.0055 [-0.0141, +0.0024], TM -0.0034 [-0.0096, +0.0004],
+# ipTM -0.0024 [-0.0310, +0.0237], pLDDT -0.0007 [-0.0022, +0.0005] (every 95 % CI covers 0), same-seed top pose
+# 1.023 A median against 1.639 A A/A seed floor, docking 24/44 both arms (bzg-kl-trimul, 2026-12-17).
 BH_LEVERS_NORMAL = LEVERS_NORMAL | {"triatt_tail", "adaln_mod", "transition_ws", "ws_resid", "atom_l1", "dit_qkvf",
-                                   "dit_qkvf_h4", "trimul_t2", "atom_kvw", "trimul_x8", "pair_x8t", "triatt_k1",
-                                   "triatt_ln", "trimul_t1", "trimul_t1_psig", "ws_l1dest", "ws_psilu", "dit_shoist",
-                                   "adaln_at", "triatt_tail_t_pipe", "triatt_ln_b8", "triatt_ln_b8g", "transition_b8",
-                                   "triatt_sdpa_tail", "dit_gres", "dit_gres_n3", "dit_qbox", "dit_shard", "dit_fc123g",
-                                   "atom_mod", "dit_tl1", "dit_cond_l1", "dit_act_l1"}
+                                   "dit_qkvf_h4", "trimul_t2", "trimul_t2_psig", "trimul_sig6", "atom_kvw",
+                                   "trimul_x8", "pair_x8t", "triatt_k1", "triatt_ln", "trimul_t1", "trimul_t1_psig",
+                                   "ws_l1dest", "ws_psilu", "dit_shoist", "adaln_at", "triatt_tail_t_pipe",
+                                   "triatt_ln_b8", "triatt_ln_b8g", "transition_b8", "triatt_sdpa_tail", "dit_gres",
+                                   "dit_gres_n3", "dit_qbox", "dit_shard", "dit_fc123g", "atom_mod", "dit_tl1",
+                                   "dit_cond_l1", "dit_act_l1"}
 
 
 def _under_levers(method):
