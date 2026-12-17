@@ -32,10 +32,14 @@ JOBS=("main $A1 $TREE_A $H1 $ROOT/out/metal-cache-ab-a-c26"
       "tail $B1 $TREE_B $H1 $ROOT/out/metal-cache-ab-b-c26"
       "tail $B2 $TREE_B $H2 $ROOT/out/metal-cache-ab-b-c26")
 PIDS=()
+half=0
 for j in "${JOBS[@]}"; do
     read -r name chip tree inputs seed <<< "$j"
     levers=""; [ "$name" = tail ] && levers=$TAIL_LEVERS
-    out=$RUN/$name/c$chip
+    # Key the output on the half, not just the chip: with fewer than four free chips an arm runs both
+    # halves on one chip (the per-chip flock serialises them) and two jobs must not share a directory.
+    half=$((half + 1))
+    out=$RUN/$name/c$chip-h$half
     [ -s "$out/done" ] && { log "skip $name c$chip: done"; continue; }
     mkdir -p "$out"
     [ -d "$RUN/mcache/c$chip" ] || cp -a "$seed" "$RUN/mcache/c$chip" 2>/dev/null || mkdir -p "$RUN/mcache/c$chip"
@@ -50,14 +54,14 @@ for j in "${JOBS[@]}"; do
                     --chip "$chip" --arm "$name" --inputs "$inputs" --seed 101 --warm 3 \
                     > "$out/bench.log.$try" 2>&1 \
                 && { date -u +%FT%TZ > "$out/done"; break; }
-            log "retry $name c$chip after attempt $try"
+            log "retry $name c$chip-h$half after attempt $try"
             [ -s "$out/bench.jsonl" ] && mv "$out/bench.jsonl" "$out/bench.jsonl.try$try"
             sleep 60
         done
-        log "end $name c$chip done=$([ -s "$out/done" ] && echo 1 || echo 0)"
+        log "end $name c$chip-h$half done=$([ -s "$out/done" ] && echo 1 || echo 0)"
     ) &
     PIDS+=($!)
-    log "start $name c$chip pid=$! tree=$tree inputs=$inputs"
+    log "start $name c$chip-h$half pid=$! tree=$tree inputs=$inputs"
 done
 
 while :; do
