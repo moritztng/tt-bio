@@ -15,11 +15,12 @@ stop() { log "STOP: $1"; echo "$1" > "$RUN/STOPPED"
          pkill -INT -f "perf/spd/bench.py.*--out $RUN/" || true; sleep 20
          pkill -KILL -f "perf/spd/bench.py.*--out $RUN/" || true; exit 3; }
 
-deadline=$(( $(date +%s) + 9000 ))
+deadline=$(( $(date +%s) + 18000 ))
 while :; do
     running=$(pgrep -fc "bench.py.*--out $RUN/|abba_b8.py.*abba_lofi2" || true)
     [ "${running:-0}" = 0 ] && { log "all jobs finished"; break; }
-    [ "$(date +%s)" -gt "$deadline" ] && stop "deadline passed with $running jobs alive"
+    # The deadline never kills a fold: it only ends the watch, so a relaunch can score what finished.
+    [ "$(date +%s)" -gt "$deadline" ] && { log "deadline passed with $running jobs alive, leaving them running"; exit 4; }
     sleep 300 & wait $!
     bash "$GUARD" >/dev/null 2>&1 || stop "guard tripped during folds"
     log "watch ok running=$running load=$(cut -d' ' -f1-2 /proc/loadavg) free=$(df -h / | awk 'NR==2{print $4}')"
