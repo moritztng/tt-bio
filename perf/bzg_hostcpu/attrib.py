@@ -11,8 +11,9 @@ interleaved in ABBA rounds so clock and loadavg drift land on every arm alike:
   idlehost  the cell loop with featurisation done before the block and the write after it, so the
             host thread is idle during the fold (cell minus contention).
 
-Modifiers: "<arm>+tt" replays the trunk from a capture; "<arm>+oldaug" featurises with the per-uid
-conformer augmentation loop instead of the batched augment_conformers.
+Modifier: "<arm>+oldaug" featurises with the per-uid conformer augmentation loop instead of the
+batched augment_conformers. (The "+tt" trunk-replay arms of HOSTCPU.md ran on f15199e1fd/c5b594733f;
+trunk replay was rejected and is not on main.)
 
 Every block records wall, the gap to the previous block, main-thread and process CPU, CPU per
 thread name, AICLK sampled during it and loadavg. A final optional block runs the cell arm under
@@ -188,11 +189,6 @@ def main() -> int:
         r.update(extra or {})
         return r
 
-    holders = [o for o in [state.model, *vars(state.model).values()]
-               if isinstance(getattr(o, "_levers", None), frozenset)]
-    base_levers = {id(o): o._levers - {"trunk_trace"} for o in holders}
-    rec["base_has_trunk_trace"] = any("trunk_trace" in o._levers for o in holders)
-
     import tt_bio.data.featurizer as F
     batched_aug = F.augment_conformers
 
@@ -206,11 +202,10 @@ def main() -> int:
                     generator=generator)[0]
 
     def run_arm(arm, rnd, nblocks):
-        # "<arm>+tt": the same arm with the Boltz-2 trunk replayed from a capture (lever trunk_trace);
         # "<arm>+oldaug": featurisation with the per-uid conformer augmentation loop
         tag, (arm, *mods) = arm, arm.split("+")
-        for o in holders:
-            o._levers = base_levers[id(o)] | ({"trunk_trace"} if "tt" in mods else set())
+        if set(mods) - {"oldaug"}:
+            raise SystemExit(f"unknown modifier in {tag!r}")
         F.augment_conformers = loop_aug if "oldaug" in mods else batched_aug
         blocks = run_arm_(arm, rnd, nblocks)
         for b in blocks:
@@ -254,7 +249,7 @@ def main() -> int:
         nxt.result()
         return blocks
 
-    # warm: one block of each kind of path, untimed (a "+tt" arm captures its trunk here)
+    # warm: one block of each kind of path, untimed
     arms = a.arms.split(",")
     run_arm("plain", -1, 1)
     for arm in dict.fromkeys(x.replace("plain", "cell").replace("nobeside", "cell").replace("idlehost", "cell")
