@@ -4,7 +4,7 @@
 set -u
 R=/home/ttuser/bzg/bzg-stack-grade; RUN=$R/run2
 GPY=/home/ttuser/bzg/bzg-precision-graded/gradeenv/bin/python
-mkdir -p $RUN; ln -sfn $R/run1/n0 $RUN/n0
+mkdir -p $RUN; [ -e $RUN/n0 ] || cp -al $R/run1/n0 $RUN/n0    # hardlinks: grade.py rglob skips symlinks
 export ROW=$R DATA=$R/spd-data RUN XCHECK=0
 TREE=$R/st CHIPS=27 ARMS=st bash $R/base/perf/bzg_precision/grade_glx.sh > $RUN/st.log 2>&1
 echo "$(date -u +%FT%TZ) st gate rc=$?"
