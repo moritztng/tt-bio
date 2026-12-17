@@ -2143,9 +2143,13 @@ T1_B8_CBS = (2, 21, 24, 25)       # a / b on their way out and the gather stagin
 # trimul_t1g8: g_out (c_19 and the DRAM tensor) bfp8 at RFD4's key, Mol-1's c_z 320 / 448 keys and Protenix-v2's
 # c_z 256 (whichever model turns the lever on); T1_G8 forces it on for the benches.
 T1_G8 = False
-T1_G8_KEYS = {(12, 16, 12), (10, 20, 10), (14, 28, 14), (8, 16, 8), (12, 24, 12), (4, 8, 4)}
-# (4, 8, 4) is Boltz-2's trunk key (c_z 128, hidden 128, g_out 128), added so the lever can be priced there;
-# like every other key it does nothing until trimul_t1g8 is on, and Boltz-2 ships with it off.
+T1_G8_KEYS = {(12, 16, 12), (10, 20, 10), (14, 28, 14), (8, 16, 8), (12, 24, 12)}
+# Boltz-2's trunk key (4, 8, 4) (c_z 128, hidden 128, g_out 128) is deliberately NOT here. Priced on the S1 + S4
+# normal stack at 512 tokens on a p300c chip, 11 x 10 grid, AICLK 1331-1343: 8.650 s a warm fold with the lever on
+# and 8.542 s with trimul_t1b8 beside it, against 8.467 s with the gate bf16, so it COSTS 0.08-0.18 s, and it moves
+# the top pose 0.434 A on the stable half of the page cell. Boltz-2's gate is 4 tiles wide, a quarter of RFD4's, so
+# the DRAM-bound tail reads too few gate bytes for bfp8 to pay for its pack (state/bzx/PRECISION.md, screen5). It also
+# disables auto_l1 at (1, 512) and fails ipTM when stacked with the bfp8 trio.
 # trimul_t1_fgate: p and g of a channel tile in one 2 x 2 matmul block and a = p * sigmoid(g) on the packer's SFPU in
 # DST, no p / g round trip through L1 and no FPU gate multiply (kernels/trimul_in_t1 T1FGATE). Packer sigmoid only.
 # The mask multiply has no room in a 4-tile fp32 DST half, so a masked call qualifies only when the caller says its
@@ -2502,6 +2506,10 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
         grid = base_grid
         il = t1_rows(il, B * (S // TILE) ** 2, grid[0] * grid[1])
         grid = t1_grid(grid, B * (S // TILE) ** 2 * (32 // il))
+        # `il` is t1_rows' number, not the plan's: a (1, 32) plan whose units balance_split halves runs 16-row items, a
+        # width the bfp8 a / b path has no form for, so b8 goes quietly off and nothing counts the decline. Boltz-2 at
+        # 512 tokens on a 110-core p300c is exactly that case (256 units at 78 % balance, 512 halves at 93 %, il 32 ->
+        # 16) and trimul_t1b8 folds a byte-identical CIF there; it does engage at 256 and 640 tokens, split 1.
         b8 = bool(b8 or T1_B8) and (il == 32 or il == 8 and t1_pair_free(B * (S // TILE) ** 2 * 4, grid[0] * grid[1], b8_near))
         fg = t1_fgate(pkey, mask, fg, mask01) and groups == 1
         l1_out = "" if T1_L1_OUTPUT == "auto" else T1_L1_OUTPUT
