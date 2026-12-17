@@ -62,25 +62,36 @@ def is_clock_artifact(mhz, arch=None):
     return mhz is not None and mhz < clock_floor_mhz(arch)
 
 
-def _sysfs_reading():
+def _sysfs_paths():
+    """(tt_aiclk path, power1_input paths) per visible chip. Resolving them walks every device node's
+    PCI path (realpath + glob): on a 32-chip Galaxy that was the sampler thread's whole cost, paid on
+    every sample and taken from the fold it was timing (py-spy, .33 chip 14, 2026-12-17)."""
+    nodes = umd_index_to_dev_node()
+    vis = os.environ.get("TT_VISIBLE_DEVICES", "")
+    out = []
+    for k in visible_device_indices(vis) if vis.strip() else sorted(nodes):
+        d = f"/sys/class/tenstorrent/tenstorrent!{nodes.get(k)}"
+        out.append((f"{d}/tt_aiclk", glob.glob(f"{d}/device/hwmon/hwmon*/power1_input")))
+    return out
+
+
+def _sysfs_reading(paths=None):
     """(AICLK MHz, board watts) per visible chip from the driver's sysfs telemetry, or None.
 
     `tt-smi -s` scans every chip on the box. On a 32-chip Wormhole Galaxy with its other chips
     serving it took over 40 s, past the 25 s timeout, so from 2026-11-01 05:14Z every MOL1 gate
     round on .111 came back unclocked. The same eight clocks read from sysfs in 11 ms.
+    ``paths`` from `_sysfs_paths`, resolved once per sampler; resolved here when omitted.
     """
-    nodes = umd_index_to_dev_node()
-    vis = os.environ.get("TT_VISIBLE_DEVICES", "")
     rows = []
-    for k in visible_device_indices(vis) if vis.strip() else sorted(nodes):
-        d = f"/sys/class/tenstorrent/tenstorrent!{nodes.get(k)}"
+    for clk_path, hws in _sysfs_paths() if paths is None else paths:
         try:
-            with open(f"{d}/tt_aiclk") as f:
+            with open(clk_path) as f:
                 clk = int(f.read())
         except (OSError, ValueError):
             return None
         w = None
-        for hw in glob.glob(f"{d}/device/hwmon/hwmon*/power1_input"):
+        for hw in hws:
             with open(hw) as f:
                 w = int(f.read()) / 1e6  # microwatts
         rows.append((clk, w))
@@ -110,12 +121,16 @@ def sample_aiclk(stop, out, *, period=2.0, load=None, power=None, stamps=None):
 
     ``stamps``, if given, collects the wall time of each AICLK sample beside it, per device index.
     """
+    try:
+        paths = _sysfs_paths()
+    except Exception:
+        paths = None
     while not stop.is_set():
         if load is not None:
             load.append(os.getloadavg()[0] / (os.cpu_count() or 1))
         try:
             now = time.time()
-            for i, (clk, w) in enumerate(_sysfs_reading() or _tt_smi_reading()):
+            for i, (clk, w) in enumerate((paths and _sysfs_reading(paths)) or _tt_smi_reading()):
                 clk = None if clk is None else aiclk_reading(int(clk))
                 if clk is not None:
                     out.setdefault(i, []).append(clk)
