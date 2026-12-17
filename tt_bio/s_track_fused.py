@@ -3,10 +3,10 @@
 Replaces 12 sequential ops in each PairformerLayer `s`-track (3,072 dispatches/fold at 64 blocks x 4 passes)
 with 2 single-program kernels (`kernels/s_track/`):
   - `s_ln_qkvg`: fused `LN(s) -> (qkv [1, S, 3*HP] L1, g [1, S, HP] L1)` reading existing `qkv_weight`,
-    `qkv_bias`, `g_weight` directly with zero weight repack and 1.0x DRAM weight reads via 1D col mcast.
+    `qkv_bias`, `g_weight` directly with zero weight repack, full-grid split-column DRAM reads, and B=2 batching.
   - `s_gate_o_swiglu_resid`: fused `s_mid = s + (o * sigmoid(g)) @ W_o` + `s = s_mid + SwiGLU(LN(s_mid))`
-    in-place into `s` using 1-hop row all-gather (`s_mid`) and 1-hop fp32 reduce-scatter (`fc3` partials)
-    across the 12 core columns (`CT == 12`, `HC = HT // 12 <= 4`).
+    in-place into `s` using 1-hop batched row all-gather (`s_mid`), 1-hop batched fp32 reduce-scatter (`fc3`
+    partials), full-grid split-column staged DRAM reads overlapped with Stage 1/2/3 compute, and B=2 batching.
 
 Blackhole-only; Wormhole is untouched by construction.
 """
@@ -23,6 +23,7 @@ from . import ops
 
 KERNEL_DIR = Path(__file__).resolve().parent / "kernels" / "s_track"
 TILE = 32
+B_MAX = 2
 _NUM_CBS = 64
 
 _CACHE: dict = {}
@@ -43,7 +44,7 @@ def _gy_use(mt: int, gy: int) -> int:
         return 8
     if gy >= 6 and mt % 6 == 0 and mt <= 12:
         return 6
-    return min(gy, mt)
+    return min(gy, mt, 8)
 
 
 def _split_even(n: int, k: int) -> list[tuple[int, int]]:
@@ -58,6 +59,21 @@ def _split_even(n: int, k: int) -> list[tuple[int, int]]:
 
 def _phys(dev, cx: int, cy: int):
     return dev.worker_core_from_logical_core(ttnn.CoreCoord(cx, cy))
+
+
+def _col_split_args(dev, cx: int, cy: int, gy_u: int) -> list[int]:
+    """Runtime args for `s_track::ColSplit` (10 + gy_u ints)."""
+    peers = [_phys(dev, cx, p) for p in range(gy_u)]
+    peer_xys = [(p.x << 16) | p.y for p in peers]
+    if cy > 0:
+        up = [peers[0].x, peers[0].y, peers[cy - 1].x, peers[cy - 1].y, cy]
+    else:
+        up = [0, 0, 0, 0, 0]
+    if cy + 1 < gy_u:
+        dn = [peers[cy + 1].x, peers[cy + 1].y, peers[gy_u - 1].x, peers[gy_u - 1].y, gy_u - 1 - cy]
+    else:
+        dn = [0, 0, 0, 0, 0]
+    return up + dn + peer_xys
 
 
 def _qkvg_ok(s, gamma, beta, w_qkv, b_qkv, w_g, grid) -> bool:
@@ -103,7 +119,7 @@ def s_ln_qkvg(s, gamma, beta, w_qkv, b_qkv, w_g, grid, eps: float = 1e-5,
         ttnn.Shape([1, seq, hp]), ttnn.bfloat16, ttnn.TILE_LAYOUT, dev, memory_config,
     )
 
-    key = ("qkvg", id(dev), mt, kt, hpt, gx, gy_u,
+    key = ("qkvg_v2", id(dev), mt, kt, hpt, gx, gy_u,
            str(s.memory_config()), str(qkv_out.memory_config()), str(g_out.memory_config()),
            str(w_qkv.memory_config()), str(b_qkv.memory_config()), str(w_g.memory_config()), float(eps))
     entry = _CACHE.get(key)
@@ -117,9 +133,6 @@ def s_ln_qkvg(s, gamma, beta, w_qkv, b_qkv, w_g, grid, eps: float = 1e-5,
         col_info = [(0, n0, nc) for (n0, nc) in qkv_cols] + [(1, n0, nc) for (n0, nc) in g_cols]
         max_nc = max(nc for _, _, nc in col_info)
 
-        lo2, hi2 = _phys(dev, 0, 0), _phys(dev, gx - 1, gy_u - 1)
-        mc2d = [lo2.x, lo2.y, hi2.x, hi2.y, gx * gy_u, (lo2.x << 16) | lo2.y]
-
         rd, wr, cp = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
         for cy in range(gy_u):
             r0, nr = row_splits[cy]
@@ -129,15 +142,6 @@ def s_ln_qkvg(s, gamma, beta, w_qkv, b_qkv, w_g, grid, eps: float = 1e-5,
             for cx in range(gx):
                 is_g, n0, nc = col_info[cx]
                 has_bias = int(is_g == 0 and n0 < hpt)
-                is_origin = int(cx == 0 and cy == 0)
-                if gy_u == 1:
-                    col_role, col_args = 0, [0, 0, 0, 0, 0]
-                elif cy == 0:
-                    pc1, pcn = _phys(dev, cx, 1), _phys(dev, cx, gy_u - 1)
-                    col_role, col_args = 1, [pc1.x, pc1.y, pcn.x, pcn.y, gy_u - 1]
-                else:
-                    pc0 = _phys(dev, cx, 0)
-                    col_role, col_args = 2, [(pc0.x << 16) | pc0.y, 0, 0, 0, 0]
                 if gx == 1:
                     row_role, row_args = 0, [0, 0, 0, 0, 0]
                 elif cx == 0:
@@ -145,7 +149,8 @@ def s_ln_qkvg(s, gamma, beta, w_qkv, b_qkv, w_g, grid, eps: float = 1e-5,
                 else:
                     row_role, row_args = 2, [(p_r0.x << 16) | p_r0.y, 0, 0, 0, 0]
 
-                rd[cx][cy] = [r0, nr, is_g, n0, nc, has_bias, is_origin, col_role, *col_args, row_role, *row_args]
+                cs_args = _col_split_args(dev, cx, cy, gy_u)
+                rd[cx][cy] = [r0, nr, is_g, n0, nc, has_bias, cy, row_role, *row_args, *cs_args]
                 wr[cx][cy] = [r0, nr, is_g, n0, nc]
                 cp[cx][cy] = [nr, nc, has_bias]
 
@@ -158,17 +163,17 @@ def s_ln_qkvg(s, gamma, beta, w_qkv, b_qkv, w_g, grid, eps: float = 1e-5,
             kernel_source=str(KERNEL_DIR / "qkvg_reader.cpp"),
             source_type=src,
             core_ranges=core_grid,
-            compile_time_args=[kt, hpt, (inv << 16) | inv, eps_bits, gx, gy_u]
+            compile_time_args=[kt, hpt, (inv << 16) | inv, eps_bits, gy_u, B_MAX]
             + acc(s) + acc(gamma) + acc(beta) + acc(w_qkv) + acc(b_qkv) + acc(w_g),
             runtime_args=rd,
-            common_runtime_args=[0] * 6 + mc2d,
+            common_runtime_args=[0] * 6,
             config=ttnn.ReaderConfigDescriptor(),
         )
         writer = ttnn.KernelDescriptor(
             kernel_source=str(KERNEL_DIR / "qkvg_writer.cpp"),
             source_type=src,
             core_ranges=core_grid,
-            compile_time_args=[hpt, max_nc] + acc(qkv_out) + acc(g_out),
+            compile_time_args=[hpt, max_nc, B_MAX] + acc(qkv_out) + acc(g_out),
             runtime_args=wr,
             common_runtime_args=[0, 0],
             config=ttnn.WriterConfigDescriptor(),
@@ -177,7 +182,7 @@ def s_ln_qkvg(s, gamma, beta, w_qkv, b_qkv, w_g, grid, eps: float = 1e-5,
             kernel_source=str(KERNEL_DIR / "qkvg_compute.cpp"),
             source_type=src,
             core_ranges=core_grid,
-            compile_time_args=[kt, max_nc],
+            compile_time_args=[kt, max_nc, B_MAX],
             defines=[("LN_FIDELITY", "MathFidelity::HiFi4"), ("LN_RFID", "MathFidelity::HiFi2")],
             runtime_args=cp,
             config=ttnn.ComputeConfigDescriptor(
@@ -189,23 +194,23 @@ def s_ln_qkvg(s, gamma, beta, w_qkv, b_qkv, w_g, grid, eps: float = 1e-5,
         )
         cbs = [
             _cb(0, core_grid, kt * max_nc, ttnn.bfloat16),
-            _cb(1, core_grid, kt, ttnn.bfloat16),
-            _cb(2, core_grid, 2 * max_nc, ttnn.bfloat16),
+            _cb(1, core_grid, B_MAX * kt, ttnn.bfloat16),
+            _cb(2, core_grid, B_MAX * max_nc, ttnn.bfloat16),
             _cb(3, core_grid, max_nc, ttnn.bfloat16),
-            _cb(4, core_grid, 4, ttnn.float32),
-            _cb(7, core_grid, 2 * kt, ttnn.bfloat16),
+            _cb(4, core_grid, B_MAX * max_nc, ttnn.float32),
+            _cb(7, core_grid, B_MAX * kt, ttnn.bfloat16),
             _cb(8, core_grid, kt, ttnn.bfloat16),
             _cb(9, core_grid, kt, ttnn.bfloat16),
             _cb(10, core_grid, 1, ttnn.bfloat16),
             _cb(11, core_grid, 1, ttnn.float32),
-            _cb(12, core_grid, 1, ttnn.float32),
-            _cb(13, core_grid, 1, ttnn.float32),
-            _cb(14, core_grid, 1, ttnn.float32),
-            _cb(16, core_grid, kt, ttnn.float32),
-            _cb(17, core_grid, kt, ttnn.float32),
+            _cb(12, core_grid, B_MAX, ttnn.float32),
+            _cb(13, core_grid, B_MAX, ttnn.float32),
+            _cb(14, core_grid, B_MAX, ttnn.float32),
+            _cb(16, core_grid, B_MAX * kt, ttnn.float32),
+            _cb(17, core_grid, B_MAX * kt, ttnn.float32),
         ]
-        sems = [ttnn.SemaphoreDescriptor(id=i, core_ranges=core_grid, initial_value=0) for i in range(6)]
-        entry = _CACHE[key] = {"kernels": [reader, writer, compute], "cbs": cbs, "sems": sems, "mc2d": mc2d}
+        sems = [ttnn.SemaphoreDescriptor(id=i, core_ranges=core_grid, initial_value=0) for i in range(3)]
+        entry = _CACHE[key] = {"kernels": [reader, writer, compute], "cbs": cbs, "sems": sems}
 
     addrs = (
         s.buffer_address(), gamma.buffer_address(), beta.buffer_address(),
@@ -215,7 +220,7 @@ def s_ln_qkvg(s, gamma, beta, w_qkv, b_qkv, w_g, grid, eps: float = 1e-5,
     pd = MG.bound_descriptor(entry, addrs)
     if pd is None:
         reader, writer, _ = entry["kernels"]
-        reader.common_runtime_args = list(addrs[:6]) + entry["mc2d"]
+        reader.common_runtime_args = list(addrs[:6])
         writer.common_runtime_args = list(addrs[6:])
         pd = ttnn.ProgramDescriptor(kernels=entry["kernels"], semaphores=entry["sems"], cbs=entry["cbs"])
         MG.remember_bound(entry, addrs, pd)
@@ -251,7 +256,8 @@ def _gosw_ok(s, o, g, w_o, gamma, beta, w1, w2, w3, grid) -> bool:
         return False
     ct, ht = c // TILE, h // TILE
     gx, gy = grid
-    if ct != gx or ct % 4 != 0 or ht % ct != 0 or (ht // ct) > 4 or gy < 1:
+    hc = ht // ct if ct else 0
+    if ct != gx or ct % 4 != 0 or ht % ct != 0 or hc not in (2, 4) or gy < 1:
         return False
     return True
 
@@ -270,7 +276,7 @@ def s_gate_o_swiglu_resid(s, o, g, w_o, gamma, beta, w1, w2, w3, grid, eps: floa
     gx, gy = grid
     gy_u = _gy_use(mt, gy)
 
-    key = ("gosw", id(dev), mt, ct, hpt, hc, gy_u,
+    key = ("gosw_v2", id(dev), mt, ct, hpt, hc, gy_u,
            str(s.memory_config()), str(o.memory_config()), str(g.memory_config()),
            str(w_o.memory_config()), str(w1.dtype), str(w2.dtype), str(w3.dtype), float(eps))
     entry = _CACHE.get(key)
@@ -284,19 +290,12 @@ def s_gate_o_swiglu_resid(s, o, g, w_o, gamma, beta, w1, w2, w3, grid, eps: floa
             peers = [_phys(dev, p, cy) for p in range(ct)]
             peer_xys = [(p.x << 16) | p.y for p in peers]
             for cx in range(ct):
-                if gy_u == 1:
-                    col_role, col_args = 0, [0, 0, 0, 0, 0]
-                elif cy == 0:
-                    pc1, pcn = _phys(dev, cx, 1), _phys(dev, cx, gy_u - 1)
-                    col_role, col_args = 1, [pc1.x, pc1.y, pcn.x, pcn.y, gy_u - 1]
-                else:
-                    pc0 = _phys(dev, cx, 0)
-                    col_role, col_args = 2, [(pc0.x << 16) | pc0.y, 0, 0, 0, 0]
                 if cx == 0:
                     row_role, row_args = 1, [peers[1].x, peers[1].y, peers[ct - 1].x, peers[ct - 1].y, ct - 1]
                 else:
                     row_role, row_args = 2, [peer_xys[0], 0, 0, 0, 0]
-                rd[cx][cy] = [r0, nr, cx, col_role, *col_args, row_role, *row_args]
+                cs_args = _col_split_args(dev, cx, cy, gy_u)
+                rd[cx][cy] = [r0, nr, cx, cy, row_role, *row_args, *cs_args]
                 wr[cx][cy] = [r0, nr, cx, *peer_xys]
                 cp[cx][cy] = [nr]
 
@@ -309,7 +308,7 @@ def s_gate_o_swiglu_resid(s, o, g, w_o, gamma, beta, w1, w2, w3, grid, eps: floa
             kernel_source=str(KERNEL_DIR / "gosw_reader.cpp"),
             source_type=src,
             core_ranges=core_grid,
-            compile_time_args=[ct, hpt, hc, (inv << 16) | inv, eps_bits]
+            compile_time_args=[ct, hpt, hc, (inv << 16) | inv, eps_bits, gy_u, B_MAX]
             + acc(s) + acc(o) + acc(g) + acc(w_o) + acc(gamma) + acc(beta) + acc(w1) + acc(w2) + acc(w3),
             runtime_args=rd,
             common_runtime_args=[0] * 9,
@@ -319,7 +318,7 @@ def s_gate_o_swiglu_resid(s, o, g, w_o, gamma, beta, w1, w2, w3, grid, eps: floa
             kernel_source=str(KERNEL_DIR / "gosw_writer.cpp"),
             source_type=src,
             core_ranges=core_grid,
-            compile_time_args=[ct] + acc(s),
+            compile_time_args=[ct, B_MAX] + acc(s),
             runtime_args=wr,
             common_runtime_args=[0],
             config=ttnn.WriterConfigDescriptor(),
@@ -337,7 +336,7 @@ def s_gate_o_swiglu_resid(s, o, g, w_o, gamma, beta, w1, w2, w3, grid, eps: floa
             kernel_source=str(KERNEL_DIR / "gosw_compute.cpp"),
             source_type=src,
             core_ranges=core_grid,
-            compile_time_args=[ct, hpt, hc],
+            compile_time_args=[ct, hpt, hc, B_MAX],
             defines=[("LN_FIDELITY", "MathFidelity::HiFi4"), ("LN_RFID", "MathFidelity::HiFi2")],
             runtime_args=cp,
             config=ccfg,
@@ -347,30 +346,30 @@ def s_gate_o_swiglu_resid(s, o, g, w_o, gamma, beta, w1, w2, w3, grid, eps: floa
             _cb(1, core_grid, ct * hc, w1.dtype),
             _cb(2, core_grid, ct * hc, w2.dtype),
             _cb(3, core_grid, hc * ct, w3.dtype),
-            _cb(4, core_grid, 2 * hpt, ttnn.bfloat16),
-            _cb(5, core_grid, 2 * hpt, ttnn.bfloat16),
-            _cb(6, core_grid, 2, ttnn.bfloat16),
-            _cb(7, core_grid, ct, ttnn.bfloat16),
+            _cb(4, core_grid, B_MAX * hpt, ttnn.bfloat16),
+            _cb(5, core_grid, B_MAX * hpt, ttnn.bfloat16),
+            _cb(6, core_grid, B_MAX, ttnn.bfloat16),
+            _cb(7, core_grid, B_MAX * ct, ttnn.bfloat16),
             _cb(8, core_grid, ct, ttnn.bfloat16),
             _cb(9, core_grid, ct, ttnn.bfloat16),
             _cb(10, core_grid, 1, ttnn.bfloat16),
             _cb(11, core_grid, 1, ttnn.float32),
-            _cb(12, core_grid, 1, ttnn.float32),
-            _cb(13, core_grid, 1, ttnn.float32),
-            _cb(14, core_grid, 1, ttnn.float32),
-            _cb(15, core_grid, hpt, ttnn.bfloat16),
-            _cb(16, core_grid, ct, ttnn.float32),
-            _cb(17, core_grid, ct, ttnn.float32),
-            _cb(18, core_grid, ct, ttnn.bfloat16),
-            _cb(19, core_grid, hc, ttnn.bfloat16),
-            _cb(20, core_grid, ct, ttnn.float32),
-            _cb(21, core_grid, hc, ttnn.bfloat16),
-            _cb(22, core_grid, ct, ttnn.float32),
-            _cb(23, core_grid, 1, ttnn.bfloat16),
-            _cb(24, core_grid, 1, ttnn.bfloat16),
-            _cb(25, core_grid, 1, ttnn.bfloat16),
+            _cb(12, core_grid, B_MAX, ttnn.float32),
+            _cb(13, core_grid, B_MAX, ttnn.float32),
+            _cb(14, core_grid, B_MAX, ttnn.float32),
+            _cb(15, core_grid, B_MAX * hpt, ttnn.bfloat16),
+            _cb(16, core_grid, B_MAX * ct, ttnn.float32),
+            _cb(17, core_grid, B_MAX * ct, ttnn.float32),
+            _cb(18, core_grid, B_MAX * ct, ttnn.bfloat16),
+            _cb(19, core_grid, B_MAX * hc, ttnn.bfloat16),
+            _cb(20, core_grid, B_MAX * ct, ttnn.float32),
+            _cb(21, core_grid, B_MAX * hc, ttnn.bfloat16),
+            _cb(22, core_grid, B_MAX * ct, ttnn.float32),
+            _cb(23, core_grid, B_MAX, ttnn.bfloat16),
+            _cb(24, core_grid, B_MAX, ttnn.bfloat16),
+            _cb(25, core_grid, B_MAX, ttnn.bfloat16),
         ]
-        sems = [ttnn.SemaphoreDescriptor(id=i, core_ranges=core_grid, initial_value=0) for i in range(8)]
+        sems = [ttnn.SemaphoreDescriptor(id=i, core_ranges=core_grid, initial_value=0) for i in range(7)]
         entry = _CACHE[key] = {"kernels": [reader, writer, compute], "cbs": cbs, "sems": sems}
 
     addrs = (

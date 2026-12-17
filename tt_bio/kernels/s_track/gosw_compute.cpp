@@ -3,17 +3,15 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // s_gate_o_swiglu_resid compute (tt_bio/s_track_fused.py):
-//   Per row tile on core (cx, cy) (CT=12 cores per row, HC=4 hidden tiles per core):
-//     1. og[0..HPT-1] = o * sigmoid_poly<1>(g)
-//     2. s_mid[cx] = s_in + og @ W_o[:, cx] -> packed to cb_smid_own (for all-gather) & cb_smid_save (for residual)
-//     3. Wait on all-gathered cb_smid_row[0..CT-1], compute xn = LN(s_mid) via ln_prologue (LN_BLK=4), pop cb_smid_row
-//     4. h1 = silu_poly<1>(xn @ w1_cx), h = h1 * (xn @ w2_cx), partial[0..CT-1] = h @ w3_cx (fp32 -> cb_part)
-//     5. Wait on reduce-scattered cb_peer_part[0..CT-1] (fp32, UnpackToDestFp32), sum with cb_smid_save in fp32 DST,
-//        pack final s_out[cx] (bf16 -> cb_out).
+//   Batched across B <= B_MAX (=2) row tiles per pass (1x L1 weight reads, batched LN, single peer barriers):
+//     1. og[0..B*HPT-1] = o * sigmoid_poly<1>(g) (starts immediately while weights load)
+//     2. s_mid[0..B-1, cx] = s_in + og @ W_o[:, cx] (1 DST acquire for B rows)
+//     3. layer_norm_batch(B, cb_xn) on all-gathered cb_smid_row[B, CT]
+//     4. SwiGLU chunk (M=B, N=sw matmul_blocks): fc1+silu, fc2*gate, fc3 fp32 -> cb_part[CT, B]
+//     5. Exact fp32 peer reduce + s_mid residual in 1 DST acquire -> cb_out[B]
 #include <cstdint>
 #define REDUCE_OP PoolType::SUM
 #define REDUCE_DIM ReduceDim::REDUCE_ROW
-#define LN_BLK 4
 #include "api/compute/compute_kernel_api.h"
 #include "api/compute/bcast.h"
 #include "api/compute/matmul.h"
@@ -24,11 +22,12 @@
 #include "api/compute/reconfig_data_format.h"
 #include "api/compute/eltwise_unary/rsqrt.h"
 #include "../trimul_gin_moved/sigmoid_poly.hpp"
-#include "../common/ln_prologue.hpp"
+#include "ln_batch.hpp"
 
 constexpr uint32_t CT = get_compile_time_arg_val(0);
 constexpr uint32_t HPT = get_compile_time_arg_val(1);
 constexpr uint32_t HC = get_compile_time_arg_val(2);
+constexpr uint32_t B_MAX = get_compile_time_arg_val(3);
 
 constexpr uint32_t cb_wo = tt::CBIndex::c_0;
 constexpr uint32_t cb_w1 = tt::CBIndex::c_1;
@@ -68,28 +67,24 @@ void kernel_main() {
     compute_kernel_hw_startup(cb_o, cb_out);
     cb_wait_front(cb_scaler, 1);
     cb_wait_front(cb_eps, 1);
-    cb_wait_front(cb_wo, HPT);
-    cb_wait_front(cb_gamma, CT);
-    cb_wait_front(cb_beta, CT);
-    cb_wait_front(cb_w1, CT * HC);
-    cb_wait_front(cb_w2, CT * HC);
-    cb_wait_front(cb_w3, HC * CT);
 
-    for (uint32_t r = 0; r < nr; ++r) {
-        // --- Stage 1: og[0..HPT-1] = o * sigmoid(g) ---
-        cb_wait_front(cb_o, HPT);
-        cb_wait_front(cb_g, HPT);
-        cb_reserve_back(cb_og, HPT);
+    for (uint32_t r = 0; r < nr; r += B_MAX) {
+        const uint32_t B = (nr - r < B_MAX) ? (nr - r) : B_MAX;
+        const uint32_t n_og = B * HPT;
+
+        // --- Stage 1: og[0..B*HPT-1] = o * sigmoid(g) (both bf16, no format reconfig inside loop) ---
+        cb_wait_front(cb_o, n_og);
+        cb_wait_front(cb_g, n_og);
+        cb_reserve_back(cb_og, n_og);
+        reconfig_data_format_srca(cb_g);
         pack_reconfig_data_format(cb_og);
-        for (uint32_t k0 = 0; k0 < HPT; k0 += 4) {
-            const uint32_t n = (HPT - k0 < 4) ? (HPT - k0) : 4;
-            reconfig_data_format_srca(cb_g);
+        for (uint32_t k0 = 0; k0 < n_og; k0 += 4) {
+            const uint32_t n = (n_og - k0 < 4) ? (n_og - k0) : 4;
             copy_tile_to_dst_init_short(cb_g);
             tile_regs_acquire();
             for (uint32_t j = 0; j < n; ++j) copy_tile(cb_g, k0 + j, j);
             sigmoid_poly_init<1>();
             for (uint32_t j = 0; j < n; ++j) sigmoid_poly_tile_noinit<1>(j);
-            reconfig_data_format_srca(cb_o);
             UNPACK((llk_unpack_A_init<BroadcastType::NONE, true, EltwiseBinaryReuseDestType::DEST_TO_SRCB>(
                 false, false, cb_o)));
             MATH((llk_math_eltwise_binary_init<ELWMUL, NONE, MathFidelity::HiFi4, EltwiseBinaryReuseDestType::DEST_TO_SRCB>(
@@ -104,120 +99,148 @@ void kernel_main() {
             for (uint32_t j = 0; j < n; ++j) pack_tile<true>(j, cb_og, k0 + j);
             tile_regs_release();
         }
-        cb_push_back(cb_og, HPT);
-        cb_pop_front(cb_o, HPT);
-        cb_pop_front(cb_g, HPT);
+        cb_push_back(cb_og, n_og);
+        cb_pop_front(cb_o, n_og);
+        cb_pop_front(cb_g, n_og);
 
-        // --- Stage 2: s_mid[cx] = s_in + og @ W_o[:, cx] ---
-        cb_wait_front(cb_s_in, 1);
-        cb_wait_front(cb_og, HPT);
-        cb_reserve_back(cb_smid_own, 1);
-        cb_reserve_back(cb_smid_save, 1);
+        // --- Stage 2: s_mid[0..B-1, cx] = s_in[0..B-1] + og[B, HPT] @ W_o[HPT, 1] ---
+        if (r == 0) cb_wait_front(cb_wo, HPT);
+        cb_wait_front(cb_s_in, B);
+        cb_wait_front(cb_og, n_og);
+        cb_reserve_back(cb_smid_own, B);
+        cb_reserve_back(cb_smid_save, B);
         tile_regs_acquire();
         reconfig_data_format_srca(cb_s_in);
         copy_tile_to_dst_init_short(cb_s_in);
-        copy_tile(cb_s_in, 0, 0);
-        mm_block_init_short(cb_og, cb_wo, false, 1, 1, HPT);
+        for (uint32_t b = 0; b < B; ++b) copy_tile(cb_s_in, b, b);
+        mm_block_init_short(cb_og, cb_wo, false, 1, B, HPT);
         reconfig_data_format(cb_wo, cb_og);
-        for (uint32_t k = 0; k < HPT; ++k) matmul_block(cb_og, cb_wo, k, k, 0, false, 1, 1, HPT);
+        for (uint32_t k = 0; k < HPT; ++k) matmul_block(cb_og, cb_wo, k, k, 0, false, 1, B, HPT);
         tile_regs_commit();
         pack_reconfig_data_format(cb_smid_own);
         tile_regs_wait();
-        pack_tile(0, cb_smid_own);
-        pack_tile(0, cb_smid_save);
-        tile_regs_release();
-        cb_push_back(cb_smid_own, 1);
-        cb_push_back(cb_smid_save, 1);
-        cb_pop_front(cb_s_in, 1);
-        cb_pop_front(cb_og, HPT);
-
-        // --- Stage 3: LN(s_mid[0..CT-1]) -> cb_xn ---
-        cb_reserve_back(cb_xn, CT);
-        ln_prologue::layer_norm_row<LnCbs>(cb_xn, [](uint32_t i) { pack_tile<true>(0, cb_xn, i); });
-        cb_push_back(cb_xn, CT);
-
-        // --- Stage 4: SwiGLU chunk [HC hidden tiles] -> partial[0..CT-1] fp32 ---
-        cb_wait_front(cb_xn, CT);
-        // 4a. fc1 + silu -> cb_gate (HC <= 4 tiles)
-        static_assert(HC <= 4, "HC must fit in one fp32 half-sync DST");
-        mm_block_init_short(cb_xn, cb_w1, false, HC, 1, CT);
-        reconfig_data_format(cb_w1, cb_xn);
-        tile_regs_acquire();
-        for (uint32_t k = 0; k < CT; ++k) matmul_block(cb_xn, cb_w1, k, k * HC, 0, false, HC, 1, CT);
-        sigmoid_poly_init<1>();
-        for (uint32_t j = 0; j < HC; ++j) silu_poly_tile(j);
-        tile_regs_commit();
-        cb_reserve_back(cb_gate, HC);
-        pack_reconfig_data_format(cb_gate);
-        tile_regs_wait();
-        for (uint32_t j = 0; j < HC; ++j) pack_tile(j, cb_gate);
-        tile_regs_release();
-        cb_push_back(cb_gate, HC);
-
-        // 4b. fc2 * cb_gate -> cb_hid (HC tiles)
-        mm_block_init_short(cb_xn, cb_w2, false, HC, 1, CT);
-        reconfig_data_format(cb_w2, cb_xn);
-        tile_regs_acquire();
-        for (uint32_t k = 0; k < CT; ++k) matmul_block(cb_xn, cb_w2, k, k * HC, 0, false, HC, 1, CT);
-        cb_wait_front(cb_gate, HC);
-        reconfig_data_format_srca(cb_w2, cb_gate);
-        UNPACK((llk_unpack_A_init<BroadcastType::NONE, true, EltwiseBinaryReuseDestType::DEST_TO_SRCB>(
-            false, false, cb_gate)));
-        MATH((llk_math_eltwise_binary_init<ELWMUL, NONE, MathFidelity::HiFi4, EltwiseBinaryReuseDestType::DEST_TO_SRCB>(
-            false)));
-        for (uint32_t j = 0; j < HC; ++j) {
-            UNPACK((llk_unpack_A<BroadcastType::NONE, true, EltwiseBinaryReuseDestType::DEST_TO_SRCB>(cb_gate, j)));
-            MATH((llk_math_eltwise_binary<ELWMUL, NONE, DST_ACCUM_MODE, MathFidelity::HiFi4,
-                                          EltwiseBinaryReuseDestType::DEST_TO_SRCB>(cb_gate, cb_gate, j, true)));
+        for (uint32_t b = 0; b < B; ++b) {
+            pack_tile<true>(b, cb_smid_own, b);
+            pack_tile<true>(b, cb_smid_save, b);
         }
-        cb_pop_front(cb_gate, HC);
-        tile_regs_commit();
-        cb_reserve_back(cb_hid, HC);
-        pack_reconfig_data_format(cb_hid);
-        tile_regs_wait();
-        for (uint32_t j = 0; j < HC; ++j) pack_tile(j, cb_hid);
         tile_regs_release();
-        cb_push_back(cb_hid, HC);
-        cb_pop_front(cb_xn, CT);
+        cb_push_back(cb_smid_own, B);
+        cb_push_back(cb_smid_save, B);
+        cb_pop_front(cb_s_in, B);
+        cb_pop_front(cb_og, n_og);
 
-        // 4c. fc3: cb_hid [1, HC] @ cb_w3 [HC, CT] -> cb_part (CT fp32 tiles, 4 at a time)
-        cb_wait_front(cb_hid, HC);
-        cb_reserve_back(cb_part, CT);
-        mm_block_init_short(cb_hid, cb_w3, false, 4, 1, HC);
-        reconfig_data_format(cb_w3, cb_hid);
-        pack_reconfig_data_format(cb_part);
-        for (uint32_t c0 = 0; c0 < CT; c0 += 4) {
+        // --- Stage 3: batched LN(s_mid[B, CT]) -> cb_xn[B, CT] ---
+        if (r == 0) {
+            cb_wait_front(cb_gamma, CT);
+            cb_wait_front(cb_beta, CT);
+        }
+        s_track::layer_norm_batch<LnCbs>(B, cb_xn);
+
+        // --- Stage 4: SwiGLU chunk [B, HC] -> cb_part[CT, B] fp32 ---
+        static_assert(HC <= 4 && HC % 2 == 0, "HC must be 2 or 4");
+        const uint32_t sw12 = (B == 1) ? HC : 2;
+        cb_wait_front(cb_xn, B * CT);
+
+        // 4a. fc1 + silu -> cb_gate[B, HC]
+        if (r == 0) cb_wait_front(cb_w1, CT * HC);
+        cb_reserve_back(cb_gate, B * HC);
+        mm_block_init_short(cb_xn, cb_w1, false, sw12, B, CT);
+        reconfig_data_format(cb_w1, cb_xn);
+        pack_reconfig_data_format(cb_gate);
+        for (uint32_t j0 = 0; j0 < HC; j0 += sw12) {
+            if (j0 > 0) mm_block_init_short(cb_xn, cb_w1, false, sw12, B, CT);
             tile_regs_acquire();
-            for (uint32_t k = 0; k < HC; ++k) matmul_block(cb_hid, cb_w3, k, k * CT + c0, 0, false, 4, 1, HC);
+            for (uint32_t k = 0; k < CT; ++k) matmul_block(cb_xn, cb_w1, k, k * HC + j0, 0, false, sw12, B, CT);
+            sigmoid_poly_init<1>();
+            for (uint32_t d = 0; d < B * sw12; ++d) silu_poly_tile(d);
             tile_regs_commit();
             tile_regs_wait();
-            for (uint32_t j = 0; j < 4; ++j) pack_tile<true>(j, cb_part, c0 + j);
+            for (uint32_t b = 0; b < B; ++b) {
+                for (uint32_t j = 0; j < sw12; ++j) pack_tile<true>(b * sw12 + j, cb_gate, b * HC + j0 + j);
+            }
             tile_regs_release();
         }
-        cb_push_back(cb_part, CT);
-        cb_pop_front(cb_hid, HC);
+        cb_push_back(cb_gate, B * HC);
 
-        // --- Stage 5: exact fp32 peer reduce + s_mid residual -> cb_out (1 bf16 tile) ---
-        cb_wait_front(cb_smid_save, 1);
-        cb_wait_front(cb_peer_part, CT);
-        cb_reserve_back(cb_out, 1);
+        // 4b. fc2 * cb_gate -> cb_hid[B, HC]
+        if (r == 0) cb_wait_front(cb_w2, CT * HC);
+        cb_wait_front(cb_gate, B * HC);
+        cb_reserve_back(cb_hid, B * HC);
+        pack_reconfig_data_format(cb_hid);
+        for (uint32_t j0 = 0; j0 < HC; j0 += sw12) {
+            mm_block_init_short(cb_xn, cb_w2, false, sw12, B, CT);
+            reconfig_data_format(cb_w2, cb_xn);
+            tile_regs_acquire();
+            for (uint32_t k = 0; k < CT; ++k) matmul_block(cb_xn, cb_w2, k, k * HC + j0, 0, false, sw12, B, CT);
+            reconfig_data_format_srca(cb_w2, cb_gate);
+            UNPACK((llk_unpack_A_init<BroadcastType::NONE, true, EltwiseBinaryReuseDestType::DEST_TO_SRCB>(
+                false, false, cb_gate)));
+            MATH((llk_math_eltwise_binary_init<ELWMUL, NONE, MathFidelity::HiFi4, EltwiseBinaryReuseDestType::DEST_TO_SRCB>(
+                false)));
+            for (uint32_t b = 0; b < B; ++b) {
+                for (uint32_t j = 0; j < sw12; ++j) {
+                    UNPACK((llk_unpack_A<BroadcastType::NONE, true, EltwiseBinaryReuseDestType::DEST_TO_SRCB>(
+                        cb_gate, b * HC + j0 + j)));
+                    MATH((llk_math_eltwise_binary<ELWMUL, NONE, DST_ACCUM_MODE, MathFidelity::HiFi4,
+                                                  EltwiseBinaryReuseDestType::DEST_TO_SRCB>(
+                        cb_gate, cb_gate, b * sw12 + j, true)));
+                }
+            }
+            tile_regs_commit();
+            tile_regs_wait();
+            for (uint32_t b = 0; b < B; ++b) {
+                for (uint32_t j = 0; j < sw12; ++j) pack_tile<true>(b * sw12 + j, cb_hid, b * HC + j0 + j);
+            }
+            tile_regs_release();
+        }
+        cb_push_back(cb_hid, B * HC);
+        cb_pop_front(cb_gate, B * HC);
+        cb_pop_front(cb_xn, B * CT);
+
+        // 4c. fc3: cb_hid[B, HC] @ cb_w3[HC, CT] -> cb_part[CT, B] fp32 (peer-major so each peer's B tiles are contiguous!)
+        if (r == 0) cb_wait_front(cb_w3, HC * CT);
+        cb_wait_front(cb_hid, B * HC);
+        cb_reserve_back(cb_part, B * CT);
+        const uint32_t sw3 = (B == 1) ? 4 : 2;
+        mm_block_init_short(cb_hid, cb_w3, false, sw3, B, HC);
+        reconfig_data_format(cb_w3, cb_hid);
+        pack_reconfig_data_format(cb_part);
+        for (uint32_t c0 = 0; c0 < CT; c0 += sw3) {
+            tile_regs_acquire();
+            for (uint32_t k = 0; k < HC; ++k) matmul_block(cb_hid, cb_w3, k, k * CT + c0, 0, false, sw3, B, HC);
+            tile_regs_commit();
+            tile_regs_wait();
+            for (uint32_t b = 0; b < B; ++b) {
+                for (uint32_t j = 0; j < sw3; ++j) pack_tile<true>(b * sw3 + j, cb_part, (c0 + j) * B + b);
+            }
+            tile_regs_release();
+        }
+        cb_push_back(cb_part, B * CT);
+        cb_pop_front(cb_hid, B * HC);
+
+        // --- Stage 5: exact fp32 peer reduce + s_mid residual -> cb_out[B] (1 DST acquire for B <= 2 rows) ---
+        cb_wait_front(cb_smid_save, B);
+        cb_wait_front(cb_peer_part, B * CT);
+        cb_reserve_back(cb_out, B);
         tile_regs_acquire();
         reconfig_data_format_srca(cb_smid_save);
         copy_tile_to_dst_init_short(cb_smid_save);
-        copy_tile(cb_smid_save, 0, 0);
+        for (uint32_t b = 0; b < B; ++b) copy_tile(cb_smid_save, b, b);
         copy_tile_to_dst_init_short_with_dt(cb_smid_save, cb_peer_part);
         add_binary_tile_init();
         for (uint32_t p = 0; p < CT; ++p) {
-            copy_tile(cb_peer_part, p, 1);
-            add_binary_tile(0, 1, 0);
+            for (uint32_t b = 0; b < B; ++b) {
+                copy_tile(cb_peer_part, p * B + b, B);
+                add_binary_tile(b, B, b);
+            }
         }
         tile_regs_commit();
         pack_reconfig_data_format(cb_out);
         tile_regs_wait();
-        pack_tile(0, cb_out);
+        for (uint32_t b = 0; b < B; ++b) pack_tile<true>(b, cb_out, b);
         tile_regs_release();
-        cb_push_back(cb_out, 1);
-        cb_pop_front(cb_smid_save, 1);
-        cb_pop_front(cb_peer_part, CT);
+        cb_push_back(cb_out, B);
+        cb_pop_front(cb_smid_save, B);
+        cb_pop_front(cb_peer_part, B * CT);
     }
 }

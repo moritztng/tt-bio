@@ -3,29 +3,31 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // s_ln_qkvg compute (tt_bio/s_track_fused.py):
-//   Per row tile: two-pass fp32 LayerNorm via ln_prologue.hpp (LN_BLK=4, LN_FIDELITY=HiFi4, LN_RFID=HiFi2)
-//   into cb_xn (bf16), then xn @ W_slice [KT, nc] (+ optional row-broadcast qkv_bias in fp32) into cb_out (bf16).
+//   Batched across B <= B_MAX (=2) row tiles per pass:
+//     1. layer_norm_batch(B, cb_xn) (starts immediately while weights load)
+//     2. xn[B, Kt] @ w[Kt, nc] (+ optional row-broadcast qkv_bias in fp32 via full-batch cb_mm, zero wrap)
 #include <cstdint>
 #define REDUCE_OP PoolType::SUM
 #define REDUCE_DIM ReduceDim::REDUCE_ROW
-#define LN_BLK 4
 #include "api/compute/compute_kernel_api.h"
 #include "api/compute/bcast.h"
 #include "api/compute/matmul.h"
 #include "api/compute/eltwise_binary.h"
 #include "api/compute/reduce.h"
 #include "api/compute/tile_move_copy.h"
+#include "api/compute/reconfig_data_format.h"
 #include "api/compute/eltwise_unary/rsqrt.h"
-#include "../common/ln_prologue.hpp"
+#include "ln_batch.hpp"
 
 constexpr uint32_t Kt = get_compile_time_arg_val(0);
 constexpr uint32_t MAX_NC = get_compile_time_arg_val(1);
+constexpr uint32_t B_MAX = get_compile_time_arg_val(2);
 
 constexpr uint32_t cb_w = tt::CBIndex::c_0;
 constexpr uint32_t cb_xn = tt::CBIndex::c_1;
 constexpr uint32_t cb_out = tt::CBIndex::c_2;
 constexpr uint32_t cb_b = tt::CBIndex::c_3;
-constexpr uint32_t cb_mm = tt::CBIndex::c_4;       // fp32 intermediate when adding bias (4 tiles)
+constexpr uint32_t cb_mm = tt::CBIndex::c_4;       // fp32 intermediate [B_MAX, MAX_NC]
 constexpr uint32_t cb_x = tt::CBIndex::c_7;
 constexpr uint32_t cb_gamma = tt::CBIndex::c_8;
 constexpr uint32_t cb_beta = tt::CBIndex::c_9;
@@ -52,53 +54,63 @@ void kernel_main() {
     cb_wait_front(cb_eps, 1);
     cb_wait_front(cb_gamma, Kt);
     cb_wait_front(cb_beta, Kt);
-    cb_wait_front(cb_w, Kt * nc);
-    if (has_bias) cb_wait_front(cb_b, nc);
 
-    for (uint32_t r = 0; r < nr; ++r) {
-        cb_reserve_back(cb_xn, Kt);
-        ln_prologue::layer_norm_row<LnCbs>(cb_xn, [](uint32_t i) { pack_tile<true>(0, cb_xn, i); });
-        cb_push_back(cb_xn, Kt);
+    for (uint32_t r = 0; r < nr; r += B_MAX) {
+        const uint32_t B = (nr - r < B_MAX) ? (nr - r) : B_MAX;
+        s_track::layer_norm_batch<LnCbs>(B, cb_xn);
 
-        cb_wait_front(cb_xn, Kt);
-        cb_reserve_back(cb_out, MAX_NC);
-        for (uint32_t j0 = 0; j0 < nc; j0 += 4) {
-            const uint32_t w = (nc - j0 < 4) ? (nc - j0) : 4;
-            mm_block_init_short(cb_xn, cb_w, false, w, 1, Kt);
-            reconfig_data_format(cb_w, cb_xn);
+        if (r == 0) {
+            cb_wait_front(cb_w, Kt * nc);
+            if (has_bias) cb_wait_front(cb_b, nc);
+        }
+        cb_wait_front(cb_xn, B * Kt);
+        const uint32_t mm_dst = has_bias ? cb_mm : cb_out;
+        cb_reserve_back(mm_dst, B * MAX_NC);
+        reconfig_data_format(cb_w, cb_xn);
+        pack_reconfig_data_format(mm_dst);
+        const uint32_t sw_max = (B == 1) ? 4 : 2;
+        uint32_t last_w = 0;
+        for (uint32_t j0 = 0; j0 < nc; j0 += sw_max) {
+            const uint32_t w = (nc - j0 < sw_max) ? (nc - j0) : sw_max;
+            if (w != last_w) {
+                mm_block_init_short(cb_xn, cb_w, false, w, B, Kt);
+                last_w = w;
+            }
             tile_regs_acquire();
             uint32_t widx = j0;
             for (uint32_t k = 0; k < Kt; ++k, widx += nc) {
-                matmul_block(cb_xn, cb_w, k, widx, 0, false, w, 1, Kt);
+                matmul_block(cb_xn, cb_w, k, widx, 0, false, w, B, Kt);
             }
             tile_regs_commit();
-            if (has_bias) {
-                cb_reserve_back(cb_mm, w);
-                pack_reconfig_data_format(cb_mm);
-                tile_regs_wait();
-                for (uint32_t j = 0; j < w; ++j) pack_tile(j, cb_mm);
-                tile_regs_release();
-                cb_push_back(cb_mm, w);
-
-                cb_wait_front(cb_mm, w);
-                reconfig_data_format(cb_mm, cb_b);
-                pack_reconfig_data_format(cb_out);
-                add_bcast_rows_init_short(cb_mm, cb_b);
-                tile_regs_acquire();
-                for (uint32_t j = 0; j < w; ++j) add_tiles_bcast_rows(cb_mm, cb_b, j, j0 + j, j);
-                tile_regs_commit();
-                tile_regs_wait();
-                for (uint32_t j = 0; j < w; ++j) pack_tile<true>(j, cb_out, j0 + j);
-                tile_regs_release();
-                cb_pop_front(cb_mm, w);
-            } else {
-                pack_reconfig_data_format(cb_out);
-                tile_regs_wait();
-                for (uint32_t j = 0; j < w; ++j) pack_tile<true>(j, cb_out, j0 + j);
-                tile_regs_release();
+            tile_regs_wait();
+            for (uint32_t b = 0; b < B; ++b) {
+                for (uint32_t j = 0; j < w; ++j) pack_tile<true>(b * w + j, mm_dst, b * MAX_NC + j0 + j);
             }
+            tile_regs_release();
         }
-        cb_push_back(cb_out, MAX_NC);
-        cb_pop_front(cb_xn, Kt);
+        cb_push_back(mm_dst, B * MAX_NC);
+        cb_pop_front(cb_xn, B * Kt);
+
+        if (has_bias) {
+            cb_wait_front(cb_mm, B * MAX_NC);
+            cb_reserve_back(cb_out, B * MAX_NC);
+            reconfig_data_format(cb_mm, cb_b);
+            pack_reconfig_data_format(cb_out);
+            add_bcast_rows_init_short(cb_mm, cb_b);
+            for (uint32_t b = 0; b < B; ++b) {
+                const uint32_t rbase = b * MAX_NC;
+                for (uint32_t j0 = 0; j0 < nc; j0 += 4) {
+                    const uint32_t w = (nc - j0 < 4) ? (nc - j0) : 4;
+                    tile_regs_acquire();
+                    for (uint32_t j = 0; j < w; ++j) add_tiles_bcast_rows(cb_mm, cb_b, rbase + j0 + j, j0 + j, j);
+                    tile_regs_commit();
+                    tile_regs_wait();
+                    for (uint32_t j = 0; j < w; ++j) pack_tile<true>(j, cb_out, rbase + j0 + j);
+                    tile_regs_release();
+                }
+            }
+            cb_push_back(cb_out, B * MAX_NC);
+            cb_pop_front(cb_mm, B * MAX_NC);
+        }
     }
 }
