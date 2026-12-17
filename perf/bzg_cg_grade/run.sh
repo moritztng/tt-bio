@@ -79,7 +79,8 @@ esac
 case " $PHASES " in *" det "*)  # legs det<k>_<arm>, seeds 101-102 of DIN, every leg from a fresh reset
   IN=${DIN:-9TH6} k=0
   for a in ${DET:-n0 cg n0 cg}; do
-    k=$((k + 1)); g=; [ $a = n0 ] && g=TT_BIO_BH_CLOCK_GATING=0
+    k=$((k + 1)); g=  # jit: ungated but JIT-built firmware like cg, separates the gating from the firmware build
+    case $a in n0) g=TT_BIO_BH_CLOCK_GATING=0 ;; jit) g="TT_BIO_BH_CLOCK_GATING=0 TT_METAL_DISABLE_PRECOMPILED_FW=1" ;; esac
     reset pre-det$k && arm det${k}_$a 101 1 $g || exit 1
   done ;;
 esac
