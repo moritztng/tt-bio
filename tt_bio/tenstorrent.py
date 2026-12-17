@@ -15639,8 +15639,10 @@ class AttentionPairBias(Module):
                 o = ttnn.reshape(o, (o.shape[0], -1, o.shape[3]))
                 o = ttnn.permute(o, (0, 2, 1))
         else:
-            if not (lever("dit_act_l1") and lever("atom_kvw")
-                    and s.memory_config() == ttnn.L1_MEMORY_CONFIG and s.dtype == _dtype()):
+            if not ((s.memory_config() == ttnn.DRAM_MEMORY_CONFIG
+                     or (lever("dit_act_l1") and lever("atom_kvw")
+                         and s.memory_config() == ttnn.L1_MEMORY_CONFIG))
+                    and s.dtype == _dtype()):
                 s = ttnn.to_memory_config(s, ttnn.DRAM_MEMORY_CONFIG, dtype=_dtype())
             B, K, W, D_S = s.shape
             o = self._atom_kvw(s, z, keys_indexing)
