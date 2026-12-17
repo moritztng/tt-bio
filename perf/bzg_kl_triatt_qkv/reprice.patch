@@ -1,0 +1,60 @@
+diff --git a/perf/bzg_kl_sdpa2/probe.py b/perf/bzg_kl_sdpa2/probe.py
+index a2ec2f47d..cd35bd50c 100755
+--- a/perf/bzg_kl_sdpa2/probe.py
++++ b/perf/bzg_kl_sdpa2/probe.py
+@@ -21,6 +21,12 @@ def _configs():
+     return {
+         # Baseline & precision screens
+         "default":          ({}, True),
++        # bzg-kl-triatt-qkv R4a re-price: the shipped tail with its Q/K/V reads or all dataflow skipped
++        "ship_no_kv":       ({"CORE_ABL": 2}, False),
++        "ship_no_qkv":      ({"CORE_ABL": 3}, False),
++        "ship_nodf":        ({"TAIL_ABL": DF_SKIP, "CORE_ABL": 3}, False),
++        "h2_no_kv":         ({"_CKC": CKC_HIFI2, "CORE_ABL": 2}, False),
++        "h2_nodf":          ({"_CKC": CKC_HIFI2, "TAIL_ABL": DF_SKIP, "CORE_ABL": 3}, False),
+         "lofi":             ({"_CKC": CKC_LOFI}, True),
+         "hifi2_ref":        ({"_CKC": CKC_HIFI2}, True),
+ 
+diff --git a/perf/bzg_kl_triattln/sweep.py b/perf/bzg_kl_triattln/sweep.py
+index 5db772b54..310270659 100644
+--- a/perf/bzg_kl_triattln/sweep.py
++++ b/perf/bzg_kl_triattln/sweep.py
+@@ -173,6 +173,8 @@ SUITES = {
+         "dram_main": {"L1_OUTS": "", "SPLIT": 16, "W_MCAST": False, "CMP_BATCH": 1, "R_PACE": 0, "BG_CPU": False},
+         "dram_default": {"L1_OUTS": ""},
+         "abl28_default": {"ABL": 28},
++        "abl4_default": {"ABL": 4},
++        "abl8_default": {"ABL": 8},
+         "abl3_default": {"ABL": 3},
+     },
+ }
+diff --git a/tt_bio/triatt_sdpa_tail.py b/tt_bio/triatt_sdpa_tail.py
+index bbf2da755..74c08f95f 100644
+--- a/tt_bio/triatt_sdpa_tail.py
++++ b/tt_bio/triatt_sdpa_tail.py
+@@ -41,6 +41,7 @@ STATS = [0, 0]  # [served, declined]
+ # Bench-only ablation masks (TAIL_ABL: 1 skip Wo+resid, 2 skip AG, 4 skip g+gate, 8 skip z_in/out, 16 skip AG data,
+ # 32 skip resid add, 64 skip z^T pkts, 128 skip z^T L1 copy, 256 skip g read only)
+ TAIL_ABL = 0
++CORE_ABL = 0  # bench-only reader Q/K/V read skip (1 q, 2 k+v)
+ # Optional bench overrides (0 = auto: z^T R=16 up to 512 and 8 above; k_buf=2 on plain / <=512, 1 on 1024 z^T)
+ ZT_R_OVERRIDE = 0
+ K_BUF_OVERRIDE = 0
+@@ -423,6 +424,8 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
+             reader_defs["ZT_VAR_BLK"] = "1"
+         if TAIL_ABL:
+             reader_defs["TAIL_ABL"] = str(TAIL_ABL)
++        if CORE_ABL:
++            reader_defs["CORE_ABL"] = str(int(CORE_ABL))
+     if kv_trid:
+         reader_defs["KV_TRID"] = "1"
+     if read_pace > 0:
+@@ -578,7 +581,7 @@ def sdpa_tail(q, k, v, mask, g, wo, z_in, z_out, scale: float,
+            int(TAIL_STREAMING), int(SUBEXP_MATH_TILES),
+            int(ZT_NCRISC_TILES), bool(ZIN_PREFETCH), int(READ_PACE),
+            bool(ZT_VAR_BLK), bool(ZIN_EARLY), bool(KV_TRID),
+-           bool(EXP_CONT), int(FAST_RECIP), struct.pack("f", float(scale)))
++           bool(EXP_CONT), int(FAST_RECIP), int(CORE_ABL), struct.pack("f", float(scale)))
+     if key not in _CACHE:
+         _CACHE[key] = _build(q.device(), q, k, v, mask, g, wo, z_in, z_out, scale, rows, out_t, ckc, grid)
+     e = _CACHE[key]
