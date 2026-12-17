@@ -14,7 +14,7 @@ import torch
 import ttnn
 from tt_bio import sparse_bmm as SB, tenstorrent as T
 
-MODE = os.environ.get("A2T_PROBE", "check")
+MODE = os.environ.get("A2T_PROBE", "check")  # base: lever as shipped, no checks
 LOG = []
 
 
