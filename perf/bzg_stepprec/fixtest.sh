@@ -17,7 +17,7 @@ leg() { local name=$1 c=$2 tree=$3 inp=$4 smp=$5 out=$O/$1; mkdir -p $out
   rm -f $out/bench.jsonl; flock /tmp/bzg-reset.lock env PATH=$B/env/bin:$PATH timeout 300 tt-smi -r $c >> $out/reset.log 2>&1
   done
   echo "rc=$rc $(date -u +%FT%TZ)" > $out/status; }
-watch_pod() { while [ ! -e $O/ALLDONE ]; do if f=$(foreign); then echo "FOREIGN $f"; touch $R/STOPPED
+watch_pod() { while [ ! -e $O/ALLDONE ]; do if f=$(foreign); then echo "FOREIGN $f"; touch $R/STOPPED-fixtest
   pkill -INT -f "out $O" ; sleep 20; pkill -9 -f "out $O"; return; fi; sleep 60; done; }
 watch_pod & WP=$!
 ( leg ship_512b8 18 $SHIP 9TH6_512 8; leg fix_512b8 18 $FIX 9TH6_512 8 ) &

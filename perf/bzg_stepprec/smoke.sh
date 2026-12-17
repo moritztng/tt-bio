@@ -33,7 +33,7 @@ log() { echo "$(date -u +%FT%TZ) $*"; }
 run1() {
   local name=$1 c=$2 inputs=$3 lv=$4; shift 4
   local out=$R/smoke/$name
-  [ -e $R/STOPPED ] && { log "$name: STOPPED"; return 3; }
+  [ -e $R/STOPPED-smoke ] && { log "$name: STOPPED"; return 3; }
   mkdir -p $out
   [ -d $R/mcache/c$c ] || { mkdir -p $R/mcache; cp -a $SEED_CACHE $R/mcache/c$c 2>/dev/null || mkdir -p $R/mcache/c$c; }
   local rc=1 try
@@ -61,7 +61,7 @@ run1() {
 watch_pod() {   # stop everything within 60 s if anyone outside the campaign appears
   while [ ! -e $R/smoke/ALLDONE ]; do
     if f=$(foreign); then
-      log "FOREIGN: $f -- stopping"; touch $R/STOPPED
+      log "FOREIGN: $f -- stopping"; touch $R/STOPPED-smoke
       pkill -INT -f "bench.py --model boltz2 --data $DATA --out $R/smoke" || true
       sleep 20
       pkill -9 -f "bench.py --model boltz2 --data $DATA --out $R/smoke" || true
