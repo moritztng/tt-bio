@@ -448,6 +448,7 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
         compute_defs["TAIL_RSUM_MODE"] = str(int(TAIL_RSUM_MODE))
         if use_v4:
             compute_defs["SUBEXP_MATH_TILES"] = str(int(SUBEXP_MATH_TILES))
+            compute_defs["TAIL_MATH_APPROX"] = "1" if p["math_approx"] else "0"
     if SUBEXP_SPLIT:
         compute_defs["SUBEXP_SPLIT"] = str(int(SUBEXP_SPLIT))
         if SUBEXP_XSGATE:

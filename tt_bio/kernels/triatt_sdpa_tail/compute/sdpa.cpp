@@ -520,10 +520,11 @@ inline void st_v4_pack_recip_block() {
         TTI_STALLWAIT(p_stall::STALL_SFPU, p_stall::CFGEXU);
 #pragma GCC unroll 0
         for (int face = 0; face < 2; ++face) {
+            constexpr bool recip_approx = (TAIL_MATH_APPROX != 0);
             for (int d = 0; d < 4; ++d) {
                 sfpi::vFloat in = sfpi::dst_reg[0];
-                sfpi::vFloat out = ckernel::sfpu::_reciprocal_compat_<APPROXIMATE ? 2 : 3>(in);
-                if constexpr (DST_ACCUM_MODE || APPROXIMATE) {
+                sfpi::vFloat out = ckernel::sfpu::_reciprocal_compat_<recip_approx ? 2 : 3>(in);
+                if constexpr (DST_ACCUM_MODE || recip_approx) {
                     sfpi::dst_reg[0] = out;
                 } else {
                     sfpi::dst_reg[0] = sfpi::reinterpret<sfpi::vFloat>(sfpi::float_to_fp16b(out, 0));
