@@ -121,46 +121,88 @@ def main() -> int:
             kws.append(next(gen))
             gen.close()
 
-    stack = T.stack_structures
+    def _stack_keep(parts):
+        if not isinstance(parts[0], ttnn.Tensor):
+            return torch.cat(parts, dim=0)
+        return ttnn.concat(parts, dim=0)
+
     keys = kws[0]["diffusion_conditioning"]["to_keys"]
     n_atoms = int(kws[0]["atom_mask"].shape[1])
     g_cpu = torch.Generator(device="cpu").manual_seed(1234)
     r_full = torch.randn((16, n_atoms, 3), generator=g_cpu, dtype=torch.float32) * 10.0
     t_hat = 120.0
 
+    # Capture sub-module outputs on the single step to pinpoint any B=16 divergence
+    stage_taps: dict = {}
+    dm = model.structure_module.score_model.module
+    tap_ids = {
+        id(dm.encoder): "encoder",
+        id(dm.token_transformer): "token_transformer",
+        id(dm.decoder): "decoder",
+    }
+    orig_dt_call = T.DiffusionTransformer.__call__
+
+    def _tapped_dt_call(self, *args, **kwargs):
+        out = orig_dt_call(self, *args, **kwargs)
+        active = stage_taps.get("_active")
+        sname = tap_ids.get(id(self))
+        if active is not None and sname is not None:
+            stage_taps[active][sname] = ttnn.to_torch(out).detach().float().cpu()
+        return out
+
+    T.DiffusionTransformer.__call__ = _tapped_dt_call
+
     def one_step_out(B: int):
         sub_kws = kws[:B]
         conds = [k["diffusion_conditioning"] for k in sub_kws]
         dc = dict(
             to_keys=keys,
-            **{n: stack([c[n] for c in conds])
+            **{n: _stack_keep([c[n] for c in conds])
                for n in ("q", "c", "atom_enc_bias", "atom_dec_bias", "token_trans_bias")},
         )
-        feats_b = {n: stack([k["feats"][n] for k in sub_kws]) for n in ("atom_pad_mask", "atom_to_token")}
-        s_trunk = stack([k["s_trunk"] for k in sub_kws])
-        s_inputs = stack([k["s_inputs"] for k in sub_kws])
+        feats_b = {n: _stack_keep([k["feats"][n] for k in sub_kws]) for n in ("atom_pad_mask", "atom_to_token")}
+        s_trunk = _stack_keep([k["s_trunk"] for k in sub_kws])
+        s_inputs = _stack_keep([k["s_inputs"] for k in sub_kws])
         for m in model.modules():
             if hasattr(m, "reset_static_cache"):
                 m.reset_static_cache()
-        with state._maybe_ref_bf16():
-            out = model.structure_module.preconditioned_network_forward(
-                r_full[:B].clone(),
-                t_hat,
-                network_condition_kwargs=dict(
-                    multiplicity=B,
-                    s_trunk=s_trunk,
-                    s_inputs=s_inputs,
-                    feats=feats_b,
-                    diffusion_conditioning=dc,
-                ),
-            )
+        stage_taps[B] = {}
+        stage_taps["_active"] = B
+        try:
+            with state._maybe_ref_bf16():
+                out = model.structure_module.preconditioned_network_forward(
+                    r_full[:B].clone(),
+                    t_hat,
+                    network_condition_kwargs=dict(
+                        multiplicity=B,
+                        s_trunk=s_trunk,
+                        s_inputs=s_inputs,
+                        feats=feats_b,
+                        diffusion_conditioning=dc,
+                    ),
+                )
+        finally:
+            stage_taps["_active"] = None
         ttnn.synchronize_device(dev)
-        return out.detach().float().cpu()
+        res = out.detach().float().cpu()
+        for m in model.modules():
+            if hasattr(m, "reset_static_cache"):
+                m.reset_static_cache()
+        for t in (*dc.values(), *feats_b.values(), s_trunk, s_inputs):
+            if isinstance(t, ttnn.Tensor):
+                try:
+                    ttnn.deallocate(t)
+                except Exception:
+                    pass
+        return res
 
-    with T.levers(model._levers):
-        out8 = one_step_out(8)
-        out12 = one_step_out(12)
-        out16 = one_step_out(16)
+    try:
+        with T.levers(model._levers):
+            out8 = one_step_out(8)
+            out12 = one_step_out(12)
+            out16 = one_step_out(16)
+    finally:
+        T.DiffusionTransformer.__call__ = orig_dt_call
 
     for name, o in (("B12_vs_B8", out12[:8]), ("B16_vs_B8", out16[:8])):
         diff = (o - out8).abs()
@@ -180,6 +222,29 @@ def main() -> int:
             "per_row_rms": per_row_rms,
         }
         print(f"  [{name}] {rec['step0_diag'][name]}", flush=True)
+    # Stage-by-stage comparison on rows 0..7
+    rec["step0_diag"]["stages"] = {}
+    for sname in ("encoder", "token_transformer", "decoder"):
+        if sname in stage_taps.get(8, {}) and sname in stage_taps.get(16, {}):
+            t8 = stage_taps[8][sname]
+            srec = {}
+            for B_other in (12, 16):
+                if sname not in stage_taps.get(B_other, {}):
+                    continue
+                to = stage_taps[B_other][sname]
+                # encoder/decoder may be [B*NW, W, D] or [B, N, D]; compare first len(t8) along dim 0
+                n0 = t8.shape[0]
+                d = (to[:n0] - t8).abs()
+                srec[f"B{B_other}_vs_B8"] = {
+                    "shape8": list(t8.shape),
+                    "shape_other": list(to.shape),
+                    "equal": bool(torch.equal(to[:n0], t8)),
+                    "max_abs": round(float(d.max().item()), 6),
+                    "mean_abs": round(float(d.mean().item()), 6),
+                    "frac_nonzero": round(int((d > 0).sum().item()) / int(d.numel()), 6),
+                }
+            rec["step0_diag"]["stages"][sname] = srec
+            print(f"  [stage {sname}] {srec}", flush=True)
     # Also check B=16 vs B=12 on rows 0..11!
     diff16_12 = (out16[:12] - out12).abs()
     rec["step0_diag"]["B16_vs_B12"] = {
@@ -192,6 +257,21 @@ def main() -> int:
     dump()
 
     # Free trunk kws before ceiling sweep
+    for k in kws:
+        for v in k.values():
+            if isinstance(v, ttnn.Tensor):
+                try:
+                    ttnn.deallocate(v)
+                except Exception:
+                    pass
+            elif isinstance(v, dict):
+                for vv in v.values():
+                    if isinstance(vv, ttnn.Tensor):
+                        try:
+                            ttnn.deallocate(vv)
+                        except Exception:
+                            pass
+    stage_taps.clear()
     del kws, out8, out12, out16
     gc.collect()
 
