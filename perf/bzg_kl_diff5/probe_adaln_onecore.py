@@ -93,7 +93,11 @@ def main() -> int:
     res, err, declined, traces = {}, {}, [], {}
     with T.lever_scope(B2.BH_LEVERS_NORMAL), during(period=0.25) as clk:
         for nm, fn in arms.items():
-            o = fn()
+            try:
+                o = fn()
+            except Exception as e:                      # an arm that cannot run is a result, not a crash
+                declined.append(f"{nm}: {type(e).__name__}: {e}"[:200])
+                continue
             if o is None:
                 declined.append(nm)
                 continue
@@ -101,11 +105,17 @@ def main() -> int:
             err[nm] = round(float((got - ref).pow(2).sum().sqrt() / ref.pow(2).sum().sqrt()), 6)
             ttnn.deallocate(o)
             ttnn.synchronize_device(dev)
+            # Each output is 6.3 MB at mt=128: holding `reps` of them alive inside the capture clashes with the
+            # next program's static CBs, so every call is freed as it is captured (the trace replays the same
+            # allocate/free, which is what the fold does too).
             tid = ttnn.begin_trace_capture(dev, cq_id=0)
-            keep = [fn() for _ in range(a.reps)]
-            ttnn.end_trace_capture(dev, tid, cq_id=0)
+            try:
+                for _ in range(a.reps):
+                    ttnn.deallocate(fn())
+            finally:
+                ttnn.end_trace_capture(dev, tid, cq_id=0)
             ttnn.synchronize_device(dev)
-            traces[nm] = (tid, keep)
+            traces[nm] = (tid, [])
         for rnd in range(2 * a.rounds):
             for nm in (list(traces) if rnd % 2 == 0 else list(traces)[::-1]):
                 tid, _ = traces[nm]
