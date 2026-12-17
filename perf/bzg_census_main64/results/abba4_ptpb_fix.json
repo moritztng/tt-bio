@@ -1,0 +1,516 @@
+{
+  "finished": "2026-12-17T14:18:02Z",
+  "chip": 16,
+  "B": 8,
+  "pairs": 4,
+  "levers": "+pair_trans_pb",
+  "git_a": "0de51bf36",
+  "git_b": "0de51bf36",
+  "off_median_s_per_fold": 4.0122,
+  "on_median_s_per_fold": 4.0197,
+  "paired_delta_median_s_per_fold": 0.001,
+  "paired_deltas": [
+    0.0118,
+    -0.0209,
+    -0.0097,
+    0.0149
+  ],
+  "linear_32x_folds_per_hour": 28658.9,
+  "a_coords_digests": [
+    "14db63451b5f46d0"
+  ],
+  "b_coords_digests": [
+    "88e1469e98abb9bd"
+  ],
+  "b_plddt_digests": [
+    "b18334bfeb77609f"
+  ],
+  "pair_rows": [
+    {
+      "pair": 0,
+      "off_s_per_fold": 4.0063,
+      "on_s_per_fold": 4.0181,
+      "delta_s_per_fold": 0.0118,
+      "off_aiclk_med": 1243,
+      "on_aiclk_med": 1250,
+      "off_load": [
+        6.01,
+        4.03
+      ],
+      "on_load": [
+        3.04,
+        2.45
+      ],
+      "on_ptpb_delta": [
+        128,
+        2112,
+        0
+      ]
+    },
+    {
+      "pair": 1,
+      "off_s_per_fold": 4.0453,
+      "on_s_per_fold": 4.0244,
+      "delta_s_per_fold": -0.0209,
+      "off_aiclk_med": 1250,
+      "on_aiclk_med": 1237,
+      "off_load": [
+        1.66,
+        1.35
+      ],
+      "on_load": [
+        1.55,
+        1.61
+      ],
+      "on_ptpb_delta": [
+        128,
+        2112,
+        0
+      ]
+    },
+    {
+      "pair": 2,
+      "off_s_per_fold": 4.0179,
+      "on_s_per_fold": 4.0082,
+      "delta_s_per_fold": -0.0097,
+      "off_aiclk_med": 1256,
+      "on_aiclk_med": 1250,
+      "off_load": [
+        1.65,
+        1.53
+      ],
+      "on_load": [
+        1.27,
+        1.46
+      ],
+      "on_ptpb_delta": [
+        128,
+        2112,
+        0
+      ]
+    },
+    {
+      "pair": 3,
+      "off_s_per_fold": 4.0064,
+      "on_s_per_fold": 4.0213,
+      "delta_s_per_fold": 0.0149,
+      "off_aiclk_med": 1243,
+      "on_aiclk_med": 1237,
+      "off_load": [
+        1.29,
+        1.35
+      ],
+      "on_load": [
+        1.41,
+        1.25
+      ],
+      "on_ptpb_delta": [
+        128,
+        2112,
+        0
+      ]
+    }
+  ],
+  "legs": [
+    {
+      "arm": "A",
+      "levers": null,
+      "repo": "/home/ttuser/bzg/bzg-census-main64/tt-bio",
+      "git": "0de51bf36",
+      "machine": "DC16-2-BG-0103-u13-33",
+      "visible": "16",
+      "B": 8,
+      "wall_s": 32.05,
+      "s_per_fold": 4.0063,
+      "aiclk": {
+        "min": 1200,
+        "max": 1293,
+        "median": 1243,
+        "n": 33
+      },
+      "load_start": 6.01,
+      "load_end": 4.03,
+      "quiet_wait_s": 32.1,
+      "lock_taken": "2026-12-17T13:57:11Z",
+      "lock_released": "2026-12-17T13:57:43Z",
+      "warm_digest": "14db63451b5f46d0",
+      "coords_digest": "14db63451b5f46d0",
+      "plddt_digest": "e1271c2bed26425b",
+      "ptpb_delta": [
+        0,
+        0,
+        0
+      ],
+      "plddt_mean": [
+        0.324618,
+        0.295223,
+        0.332411,
+        0.411814,
+        0.389602,
+        0.32837,
+        0.317405,
+        0.309211
+      ],
+      "ptm": [
+        0.206663,
+        0.175005,
+        0.266467,
+        0.330598,
+        0.280291,
+        0.19464,
+        0.193686,
+        0.189453
+      ]
+    },
+    {
+      "arm": "B",
+      "levers": "+pair_trans_pb",
+      "repo": "/home/ttuser/bzg/bzg-census-main64/tt-bio",
+      "git": "0de51bf36",
+      "machine": "DC16-2-BG-0103-u13-33",
+      "visible": "16",
+      "B": 8,
+      "wall_s": 32.1446,
+      "s_per_fold": 4.0181,
+      "aiclk": {
+        "min": 1162,
+        "max": 1350,
+        "median": 1250,
+        "n": 34
+      },
+      "load_start": 3.04,
+      "load_end": 2.45,
+      "quiet_wait_s": 32.1,
+      "lock_taken": "2026-12-17T14:06:10Z",
+      "lock_released": "2026-12-17T14:06:42Z",
+      "warm_digest": "88e1469e98abb9bd",
+      "coords_digest": "88e1469e98abb9bd",
+      "plddt_digest": "b18334bfeb77609f",
+      "ptpb_delta": [
+        128,
+        2112,
+        0
+      ],
+      "plddt_mean": [
+        0.332207,
+        0.288854,
+        0.331798,
+        0.395368,
+        0.358123,
+        0.307382,
+        0.323615,
+        0.303352
+      ],
+      "ptm": [
+        0.192166,
+        0.169053,
+        0.249634,
+        0.302536,
+        0.216677,
+        0.186922,
+        0.199894,
+        0.194853
+      ]
+    },
+    {
+      "arm": "B",
+      "levers": "+pair_trans_pb",
+      "repo": "/home/ttuser/bzg/bzg-census-main64/tt-bio",
+      "git": "0de51bf36",
+      "machine": "DC16-2-BG-0103-u13-33",
+      "visible": "16",
+      "B": 8,
+      "wall_s": 32.1956,
+      "s_per_fold": 4.0244,
+      "aiclk": {
+        "min": 1162,
+        "max": 1350,
+        "median": 1237,
+        "n": 34
+      },
+      "load_start": 1.55,
+      "load_end": 1.61,
+      "quiet_wait_s": 32.2,
+      "lock_taken": "2026-12-17T14:08:03Z",
+      "lock_released": "2026-12-17T14:08:35Z",
+      "warm_digest": "88e1469e98abb9bd",
+      "coords_digest": "88e1469e98abb9bd",
+      "plddt_digest": "b18334bfeb77609f",
+      "ptpb_delta": [
+        128,
+        2112,
+        0
+      ],
+      "plddt_mean": [
+        0.332207,
+        0.288854,
+        0.331798,
+        0.395368,
+        0.358123,
+        0.307382,
+        0.323615,
+        0.303352
+      ],
+      "ptm": [
+        0.192166,
+        0.169053,
+        0.249634,
+        0.302536,
+        0.216677,
+        0.186922,
+        0.199894,
+        0.194853
+      ]
+    },
+    {
+      "arm": "A",
+      "levers": null,
+      "repo": "/home/ttuser/bzg/bzg-census-main64/tt-bio",
+      "git": "0de51bf36",
+      "machine": "DC16-2-BG-0103-u13-33",
+      "visible": "16",
+      "B": 8,
+      "wall_s": 32.3627,
+      "s_per_fold": 4.0453,
+      "aiclk": {
+        "min": 1193,
+        "max": 1300,
+        "median": 1250,
+        "n": 34
+      },
+      "load_start": 1.66,
+      "load_end": 1.35,
+      "quiet_wait_s": 32.4,
+      "lock_taken": "2026-12-17T14:09:56Z",
+      "lock_released": "2026-12-17T14:10:29Z",
+      "warm_digest": "14db63451b5f46d0",
+      "coords_digest": "14db63451b5f46d0",
+      "plddt_digest": "e1271c2bed26425b",
+      "ptpb_delta": [
+        0,
+        0,
+        0
+      ],
+      "plddt_mean": [
+        0.324618,
+        0.295223,
+        0.332411,
+        0.411814,
+        0.389602,
+        0.32837,
+        0.317405,
+        0.309211
+      ],
+      "ptm": [
+        0.206663,
+        0.175005,
+        0.266467,
+        0.330598,
+        0.280291,
+        0.19464,
+        0.193686,
+        0.189453
+      ]
+    },
+    {
+      "arm": "A",
+      "levers": null,
+      "repo": "/home/ttuser/bzg/bzg-census-main64/tt-bio",
+      "git": "0de51bf36",
+      "machine": "DC16-2-BG-0103-u13-33",
+      "visible": "16",
+      "B": 8,
+      "wall_s": 32.1431,
+      "s_per_fold": 4.0179,
+      "aiclk": {
+        "min": 1187,
+        "max": 1350,
+        "median": 1256,
+        "n": 33
+      },
+      "load_start": 1.65,
+      "load_end": 1.53,
+      "quiet_wait_s": 32.1,
+      "lock_taken": "2026-12-17T14:11:50Z",
+      "lock_released": "2026-12-17T14:12:22Z",
+      "warm_digest": "14db63451b5f46d0",
+      "coords_digest": "14db63451b5f46d0",
+      "plddt_digest": "e1271c2bed26425b",
+      "ptpb_delta": [
+        0,
+        0,
+        0
+      ],
+      "plddt_mean": [
+        0.324618,
+        0.295223,
+        0.332411,
+        0.411814,
+        0.389602,
+        0.32837,
+        0.317405,
+        0.309211
+      ],
+      "ptm": [
+        0.206663,
+        0.175005,
+        0.266467,
+        0.330598,
+        0.280291,
+        0.19464,
+        0.193686,
+        0.189453
+      ]
+    },
+    {
+      "arm": "B",
+      "levers": "+pair_trans_pb",
+      "repo": "/home/ttuser/bzg/bzg-census-main64/tt-bio",
+      "git": "0de51bf36",
+      "machine": "DC16-2-BG-0103-u13-33",
+      "visible": "16",
+      "B": 8,
+      "wall_s": 32.0652,
+      "s_per_fold": 4.0082,
+      "aiclk": {
+        "min": 1162,
+        "max": 1350,
+        "median": 1250,
+        "n": 34
+      },
+      "load_start": 1.27,
+      "load_end": 1.46,
+      "quiet_wait_s": 32.1,
+      "lock_taken": "2026-12-17T14:13:43Z",
+      "lock_released": "2026-12-17T14:14:15Z",
+      "warm_digest": "88e1469e98abb9bd",
+      "coords_digest": "88e1469e98abb9bd",
+      "plddt_digest": "b18334bfeb77609f",
+      "ptpb_delta": [
+        128,
+        2112,
+        0
+      ],
+      "plddt_mean": [
+        0.332207,
+        0.288854,
+        0.331798,
+        0.395368,
+        0.358123,
+        0.307382,
+        0.323615,
+        0.303352
+      ],
+      "ptm": [
+        0.192166,
+        0.169053,
+        0.249634,
+        0.302536,
+        0.216677,
+        0.186922,
+        0.199894,
+        0.194853
+      ]
+    },
+    {
+      "arm": "B",
+      "levers": "+pair_trans_pb",
+      "repo": "/home/ttuser/bzg/bzg-census-main64/tt-bio",
+      "git": "0de51bf36",
+      "machine": "DC16-2-BG-0103-u13-33",
+      "visible": "16",
+      "B": 8,
+      "wall_s": 32.1707,
+      "s_per_fold": 4.0213,
+      "aiclk": {
+        "min": 1150,
+        "max": 1350,
+        "median": 1237,
+        "n": 34
+      },
+      "load_start": 1.41,
+      "load_end": 1.25,
+      "quiet_wait_s": 32.2,
+      "lock_taken": "2026-12-17T14:15:36Z",
+      "lock_released": "2026-12-17T14:16:08Z",
+      "warm_digest": "88e1469e98abb9bd",
+      "coords_digest": "88e1469e98abb9bd",
+      "plddt_digest": "b18334bfeb77609f",
+      "ptpb_delta": [
+        128,
+        2112,
+        0
+      ],
+      "plddt_mean": [
+        0.332207,
+        0.288854,
+        0.331798,
+        0.395368,
+        0.358123,
+        0.307382,
+        0.323615,
+        0.303352
+      ],
+      "ptm": [
+        0.192166,
+        0.169053,
+        0.249634,
+        0.302536,
+        0.216677,
+        0.186922,
+        0.199894,
+        0.194853
+      ]
+    },
+    {
+      "arm": "A",
+      "levers": null,
+      "repo": "/home/ttuser/bzg/bzg-census-main64/tt-bio",
+      "git": "0de51bf36",
+      "machine": "DC16-2-BG-0103-u13-33",
+      "visible": "16",
+      "B": 8,
+      "wall_s": 32.0509,
+      "s_per_fold": 4.0064,
+      "aiclk": {
+        "min": 1200,
+        "max": 1350,
+        "median": 1243,
+        "n": 33
+      },
+      "load_start": 1.29,
+      "load_end": 1.35,
+      "quiet_wait_s": 32.1,
+      "lock_taken": "2026-12-17T14:17:29Z",
+      "lock_released": "2026-12-17T14:18:01Z",
+      "warm_digest": "14db63451b5f46d0",
+      "coords_digest": "14db63451b5f46d0",
+      "plddt_digest": "e1271c2bed26425b",
+      "ptpb_delta": [
+        0,
+        0,
+        0
+      ],
+      "plddt_mean": [
+        0.324618,
+        0.295223,
+        0.332411,
+        0.411814,
+        0.389602,
+        0.32837,
+        0.317405,
+        0.309211
+      ],
+      "ptm": [
+        0.206663,
+        0.175005,
+        0.266467,
+        0.330598,
+        0.280291,
+        0.19464,
+        0.193686,
+        0.189453
+      ]
+    }
+  ]
+}
