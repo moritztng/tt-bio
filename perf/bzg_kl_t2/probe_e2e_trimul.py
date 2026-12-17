@@ -193,7 +193,7 @@ def main():
         ckc_dev = ttnn.init_device_compute_kernel_config(
             dev.arch(), math_fidelity=ttnn.MathFidelity.HiFi3, math_approx_mode=False,
             fp32_dest_acc_en=True, packer_l1_acc=False)
-        mod = TT.TriangleMultiplication(False, TT.Weights(weights), ckc_dev, gated_move=True)
+        mod = TT.TriangleMultiplication(False, weights, ckc_dev, gated_move=True)
         T.T2_ZGATE_EXT = 2
         T.T2_ZGATE_FOLD = 1
         T.T2_ZGATE_FID = 3
@@ -220,11 +220,24 @@ def main():
             assert served == 1 and finite
             if S == 512:
                 z_b = ttnn.from_torch(z_t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev)
-                with TT.lever_scope(set(boltz2.BH_LEVERS_NORMAL)):
-                    dt0, c0, c1 = _time_fn(dev, lambda: (mod(z_b, m_d, add_to_input=True), None)[1], warm=5, reps=40)
-                with TT.lever_scope(set(boltz2.BH_LEVERS_NORMAL) | {"trimul_t2_zgate"}):
-                    dt1, d0, d1 = _time_fn(dev, lambda: (mod(z_b, m_d, add_to_input=True), None)[1], warm=5, reps=40)
-                print(f"  TriMul S=512 module: ship={dt0:.4f} ms ({c0}->{c1})  zgate={dt1:.4f} ms ({d0}->{d1})  delta={dt1-dt0:+.4f} ms", flush=True)
+                def _run_ship():
+                    with TT.lever_scope(set(boltz2.BH_LEVERS_NORMAL)):
+                        return _time_fn(dev, lambda: (mod(z_b, m_d, add_to_input=True), None)[1], warm=5, reps=50)
+                dt0, c0, c1 = _run_ship()
+                print(f"  TriMul S=512 ship0     : dt={dt0:.4f} ms  clk={c0}->{c1}", flush=True)
+                for name, ext, fold_x, fid in (
+                    ("ext1_f1_h3", 1, 1, 3),
+                    ("ext1_f1_h2", 1, 1, 2),
+                    ("ext2_f1_h3", 2, 1, 3),
+                    ("ext2_f0_h3", 2, 0, 3),
+                    ("ext2_f0_h2", 2, 0, 2),
+                ):
+                    T.T2_ZGATE_EXT, T.T2_ZGATE_FOLD, T.T2_ZGATE_FID = ext, fold_x, fid
+                    with TT.lever_scope(set(boltz2.BH_LEVERS_NORMAL) | {"trimul_t2_zgate"}):
+                        dt1, d0, d1 = _time_fn(dev, lambda: (mod(z_b, m_d, add_to_input=True), None)[1], warm=5, reps=50)
+                    print(f"  TriMul S=512 {name:10s}: dt={dt1:.4f} ms  d={dt1-dt0:+.4f} ms  clk={d0}->{d1}", flush=True)
+                dt0b, c0b, c1b = _run_ship()
+                print(f"  TriMul S=512 ship1     : dt={dt0b:.4f} ms  clk={c0b}->{c1b}", flush=True)
                 ttnn.deallocate(z_b)
             ttnn.deallocate(m_d)
 
