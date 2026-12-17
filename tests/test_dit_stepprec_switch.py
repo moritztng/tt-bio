@@ -30,7 +30,7 @@ def test_named_levers_are_declared():
     src = SRC.read_text()
     levers = src.split("UNGRADED_LEVERS")[0]
     ungraded = src.split("UNGRADED_LEVERS", 1)[1].split("\n# ", 1)[0]
-    for n in ("dit_sp500", "dit_sp750", "dit_sp875"):
+    for n in ("dit_sp500", "dit_sp750", "dit_sp875", "dit_sp1000"):
         assert f'"{n}"' in levers, f"{n} missing from LEVERS"
         assert f'"{n}"' in ungraded, f"{n} missing from UNGRADED_LEVERS"
 
@@ -42,7 +42,7 @@ def test_permille_reads_only_its_own_levers():
 
 
 @pytest.mark.parametrize("pm,n,want", [(500, 200, 100), (750, 200, 150), (875, 200, 175),
-                                       (750, 20, 15), (750, 7, 5), (1000, 200, 200), (0, 200, 0)])
+                                       (750, 20, 15), (750, 7, 5), (1000, 200, 200), (1000, 7, 7), (0, 200, 0)])
 def test_switch_point_is_a_fraction_of_the_step_count(pm, n, want):
     """`dit_sp<permille>` is a fraction, not a step index, so a rollout at other than 200 steps
     switches at the same point in the schedule. A count the fraction does not divide rounds toward

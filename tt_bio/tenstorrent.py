@@ -1176,7 +1176,7 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
            "pwa_heads", "pwa_mm_hifi3", "pair_recycle", "triatt_sdpa_tail",
            "pair_ln", "pair_ln_hm", "apb_qkvf_bf16", "dit_w8", "dit_qkvf_h2",
            "dit_ew_f32", "dit_sparse_a2t", "dit_cond_sh8", "atom_trans_gres", "pair_trans_pb", "pair_trans_pb_lofi", "diff_lanes",
-           "dit_sp500", "dit_sp750", "dit_sp875")
+           "dit_sp500", "dit_sp750", "dit_sp875", "dit_sp1000")
 # Named but in no shared mode set until their fold grade puts them in one. ESMFold2's own --fast set
 # (esmfold2_runtime.LEVERS_FAST) names trimul_b8in and the ef2_* switches, graded on ESMFold2's fold. AF2 names
 # triatt_tail_bias and pair_mm in its own set: graded on AF2-IG only, and each would reach any other
@@ -1217,7 +1217,7 @@ UNGRADED_LEVERS = frozenset({"atom_mod", "triatt_tail_pg", "trimul_t1b8_near", "
                              "dit_mmgate", "triatt_tail_t_pipe", "apb_sdpa", "apb_qkvf", "triatt_stream", "triatt_pack_grid", "pair_recycle",
                              "dit_cond_l1", "dit_act_l1", "pair_ln", "pair_ln_hm", "apb_qkvf_bf16", "dit_w8", "dit_qkvf_h2",
                              "dit_ew_f32", "dit_sparse_a2t", "dit_cond_sh8", "atom_trans_gres", "pair_trans_pb", "pair_trans_pb_lofi",
-                             "diff_lanes", "dit_sp500", "dit_sp750", "dit_sp875"})
+                             "diff_lanes", "dit_sp500", "dit_sp750", "dit_sp875", "dit_sp1000"})
 # trimul_gin is fast-only. Fast grade (fast vs fast+trimul_gin, Wormhole, 9DBP/9W89/9W8A, 21 paired folds)
 # PASS: docking 5/21 -> 9/21, every CI covers 0 or sits on the better side. Normal grade against stack6
 # (23 paired folds) FAIL on dockq, lddt_ca and irmsd. The loss is two 9W8A cold folds, where stack6 lands
@@ -1487,6 +1487,12 @@ def parse_levers(spec, own=()) -> frozenset:
 #: outside both captures, so one bfp8 mask would be read by the full-fidelity arm too and the switch would be a
 #: lie. Everything here is per-step work or a lever-keyed weight cache (`_cat_weights`' `w_b8`, `_qkv_w`'s
 #: `qkv_b8`, `TransitionModule._w8`), so the two precisions coexist with no shared tensor.
+#:
+#: The two arms share the step-invariant conditioning (`_s_conditioned`, `_c_reshaped`, the layers' `s_o`): it is
+#: populated by the warmups that run FIRST, under the active set, and the low arm's warmups find it already there.
+#: So the cheap steps read full-fidelity conditioning, which is the safe direction and costs nothing -- it is
+#: computed once per fold, outside the per-step replay this lever shortens. `TT_BIO_DIT_STEPPREC_ARM=hi` checks
+#: the other direction, that nothing of the low arm reached the full-fidelity one.
 DIT_STEPPREC_LO = ("dit_hifi2", "dit_w8", "dit_qkvf_h2")
 _DIT_SP_RE = re.compile(r"dit_sp(\d+)")
 
@@ -22230,6 +22236,12 @@ class DiffusionModule(TorchWrapper):
         steps keeps it stateless, so two `diff_lanes` lanes sharing nothing but the device each get their own
         right answer. No schedule, or a `times` that is not in it, falls back to full fidelity.
         """
+        # Verification hook, unset in production: force every step onto one arm. `hi` is how the no-contamination
+        # property is checked -- a forced-hi fold must be bit-exact with the same fold without the lever, which is
+        # the only direct evidence that the low arm's warmups and capture left the full-fidelity arm alone.
+        forced = os.environ.get("TT_BIO_DIT_STEPPREC_ARM")
+        if forced:
+            return forced == "lo"
         sched = getattr(self, "_time_schedule", None)
         if not sched:
             _latch("dit_stepprec", "declined", "no schedule")
