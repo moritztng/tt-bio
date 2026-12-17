@@ -1152,7 +1152,7 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
            "dit_mmgate", "triatt_tail_t_pipe", "apb_sdpa", "apb_qkvf", "triatt_stream", "triatt_pack_grid", "triatt_tail_pg",
            "pwa_heads", "pwa_mm_hifi3", "pair_recycle", "triatt_sdpa_tail",
            "pair_ln", "pair_ln_hm", "apb_qkvf_bf16",
-           "dit_ew_f32", "dit_sparse_a2t", "dit_cond_sh8", "atom_trans_gres", "dit_out_rm")
+           "dit_ew_f32", "dit_sparse_a2t", "dit_cond_sh8", "atom_trans_gres")
 # Named but in no shared mode set until their fold grade puts them in one. ESMFold2's own --fast set
 # (esmfold2_runtime.LEVERS_FAST) names trimul_b8in and the ef2_* switches, graded on ESMFold2's fold. AF2 names
 # triatt_tail_bias and pair_mm in its own set: graded on AF2-IG only, and each would reach any other
@@ -1192,7 +1192,7 @@ UNGRADED_LEVERS = frozenset({"atom_mod", "triatt_tail_pg", "trimul_t1b8_near", "
                              "pz_rows_dev", "trimul_t1_il4", "trimul_t1_il4g", "trimul_t2_wmc", "ws_hsplit_wmc", "ws_hsplit_seed", "ws_hsplit_mmred", "triatt_tail_wmc",
                              "dit_mmgate", "triatt_tail_t_pipe", "apb_sdpa", "apb_qkvf", "triatt_stream", "triatt_pack_grid", "pair_recycle",
                              "dit_cond_l1", "dit_act_l1", "pair_ln", "pair_ln_hm", "apb_qkvf_bf16",
-                             "dit_ew_f32", "dit_sparse_a2t", "dit_cond_sh8", "atom_trans_gres", "dit_out_rm"})
+                             "dit_ew_f32", "dit_sparse_a2t", "dit_cond_sh8", "atom_trans_gres"})
 # trimul_gin is fast-only. Fast grade (fast vs fast+trimul_gin, Wormhole, 9DBP/9W89/9W8A, 21 paired folds)
 # PASS: docking 5/21 -> 9/21, every CI covers 0 or sits on the better side. Normal grade against stack6
 # (23 paired folds) FAIL on dockq, lddt_ca and irmsd. The loss is two 9W8A cold folds, where stack6 lands
@@ -22018,26 +22018,13 @@ class DiffusionModule(TorchWrapper):
             in_r = self._from_torch(r_padded)        # persistent input buffer
         in_times = self._from_torch(times)
 
-        # The output is the same [B, N, 3] coordinates in TILE layout, so reading it back moves the 32-wide
-        # padded tiles over PCIe and untilizes them on the host, every step, while the device waits on the
-        # sampler (dit_out_rm). Untilizing and unpadding inside the trace returns the same values, row-major.
-        out_rm = lever("dit_out_rm")
-
-        def _rows(out_t):
-            if not (out_rm and out_t.layout == ttnn.TILE_LAYOUT and len(out_t.shape) == 3
-                    and int(out_t.shape[-1]) < 32):
-                return out_t
-            o = ttnn.untilize_with_unpadding(out_t, output_tensor_end=[int(d) - 1 for d in out_t.shape])
-            ttnn.deallocate(out_t)
-            return o
-
         def _step():
             if rm_in:
                 r_tile = ttnn.tilize_with_zero_padding(in_r)
                 out_t = self._run_diffusion_device(r_tile, in_times, large_seq_len)
                 ttnn.deallocate(r_tile)
-                return _rows(out_t)
-            return _rows(self._run_diffusion_device(in_r, in_times, large_seq_len))
+                return out_t
+            return self._run_diffusion_device(in_r, in_times, large_seq_len)
 
         _ = _step()   # warmup / compile
         _ = _step()   # 2nd warmup: populate lazy _s_conditioned/_c_reshaped + per-layer s_o
