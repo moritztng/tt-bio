@@ -137,7 +137,8 @@ def main() -> int:
 
     # ---- Arm 1: traced rollout steps at B=8
     _sample, _ft = B2.AtomDiffusion.sample, T.DiffusionModule.forward_traced
-    rec = {"sample": [], "step": []}
+    _pop = T.DiffusionModule._populate_diffusion_cache
+    rec = {"sample": [], "step": [], "pop": []}
 
     def sample_w(self, *args, **kw):
         sync(); t0 = time.perf_counter()
@@ -153,7 +154,16 @@ def main() -> int:
         finally:
             rec["step"].append(time.perf_counter() - t0)
 
-    B2.AtomDiffusion.sample, T.DiffusionModule.forward_traced = sample_w, ft_w
+    def pop_w(self, *args, **kw):
+        t0 = time.perf_counter()
+        try:
+            return _pop(self, *args, **kw)
+        finally:
+            rec["pop"].append(time.perf_counter() - t0)
+
+    B2.AtomDiffusion.sample = sample_w
+    T.DiffusionModule.forward_traced = ft_w
+    T.DiffusionModule._populate_diffusion_cache = pop_w
     try:
         with during(period=0.5) as clk:
             t0 = time.perf_counter(); run(); wall = time.perf_counter() - t0
@@ -164,6 +174,9 @@ def main() -> int:
             sample_s=round(sum(rec["sample"]), 4),
             diff_s_per_fold=round(sum(rec["sample"]) / a.batch, 4),
             n_steps=len(rec["step"]),
+            step0_ms=round(1e3 * rec["step"][0], 3),
+            pop_step0_ms=round(1e3 * rec["pop"][0], 3) if rec["pop"] else None,
+            pop_rest_ms_sum=round(1e3 * sum(rec["pop"][1:]), 3) if len(rec["pop"]) > 1 else 0.0,
             step_ms_median=round(1e3 * statistics.median(st), 3),
             step_ms_min=round(1e3 * min(st), 3),
             step_ms_sum=round(1e3 * sum(rec["step"]), 1),
@@ -175,7 +188,9 @@ def main() -> int:
         print("TRACED_B8", json.dumps(out["traced_B8"]), flush=True)
         flush()
     finally:
-        B2.AtomDiffusion.sample, T.DiffusionModule.forward_traced = _sample, _ft
+        B2.AtomDiffusion.sample = _sample
+        T.DiffusionModule.forward_traced = _ft
+        T.DiffusionModule._populate_diffusion_cache = _pop
 
     # ---- Arm 2: untraced per-op synced census at B=8
     reg = {"step": 0, "on": False, "inner": False, "atom_phase": "enc"}
@@ -195,7 +210,7 @@ def main() -> int:
         return owner, meth, orig
 
     # Distinguish encoder vs decoder DiffusionTransformer instances on the Diffusion module
-    diff_mod = model.structure_module.score_model.diffusion_module.module
+    diff_mod = next(m for m in model.modules() if isinstance(m, T.DiffusionModule)).module
     enc_tf = diff_mod.encoder
     dec_tf = diff_mod.decoder
 
