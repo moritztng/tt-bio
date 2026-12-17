@@ -214,22 +214,41 @@ retrained confidence head on an otherwise identical checkpoint has to look like.
 
 ### What the retrained head actually changed
 
-Reference side, so this is the checkpoint's behaviour and not the port's. Mean pLDDT over three
-seeds on α-synuclein, disordered end to end:
+Reference side, so this is the checkpoint's behaviour and not the port's. Mean pLDDT over the
+same three seeds, same harness, qb1 card 2, 2026-12-17, on three ordered targets and on
+α-synuclein, which is disordered end to end. The disordered target alone misreads what happened,
+so all four are here:
 
-| checkpoint | mean pLDDT per seed | change |
-|---|---|---:|
-| `esmfold2` | 0.7936, 0.7888, 0.7868 | |
-| `esmfold2.1` | 0.7545, 0.7539, 0.7522 | **−0.036** |
-| `esmfold2-fast` | 0.4255, 0.4093, 0.4146 | |
-| `esmfold2.1-fast` | 0.4387, 0.4378, 0.4259 | **+0.018** |
+| target | L | ordered | `esmfold2` | `esmfold2.1` | change |
+|---|---:|---|---:|---:|---:|
+| trpcage | 20 | yes | 0.8197 | 0.8875 | **+0.068** |
+| gb1 | 56 | yes | 0.8477 | 0.9254 | **+0.078** |
+| ubiquitin | 76 | yes | 0.8028 | 0.9057 | **+0.103** |
+| α-synuclein | 140 | no | 0.7897 | 0.7535 | **−0.036** |
 
-The 48-block model does what the card describes: it stops reading 0.79 confident on a protein
-that has no structure to be confident about. The 24-block model does not, because it was never
-overconfident here to begin with — it already read 0.42 — and its own retrain moves it slightly
-the other way. The two heads are independent retrains, so there is no reason one number should
-have predicted the other, and a release note that generalises the 48-block result to both
-checkpoints would be wrong.
+| target | L | ordered | `esmfold2-fast` | `esmfold2.1-fast` | change |
+|---|---:|---|---:|---:|---:|
+| trpcage | 20 | yes | 0.7912 | 0.8995 | **+0.108** |
+| gb1 | 56 | yes | 0.8387 | 0.9342 | **+0.096** |
+| ubiquitin | 76 | yes | 0.8212 | 0.8974 | **+0.076** |
+| α-synuclein | 140 | no | 0.4165 | 0.4341 | **+0.018** |
+
+Both retrained heads raise ordered-target confidence, by 0.083 and 0.093 on average. The 2.1
+recalibration is therefore a **separation**, not a shift downwards. Under 2.0 the 48-block model
+scored ubiquitin, a well packed 76 aa fold, at 0.803 and a chain with no structure at all at
+0.790: 0.013 apart, which is no signal. Under 2.1 the same two targets sit 0.152 apart. That is
+the overconfidence the model card and Biohub/esm issue #434 describe, and it is the ordered half
+of the comparison that makes it visible, not the disordered number by itself.
+
+The 24-block pair separates as well, 0.405 to 0.463, but it had nothing to climb down from here:
+it already read 0.42 on α-synuclein under 2.0, so its disordered number moves slightly up while
+its ordered ones move up far more. A release note that reports the 48-block model's −0.036 as
+"2.1 lowers confidence" would be wrong about both checkpoints. The two heads share 1 of their 97
+tensors, so they are independent retrains and neither number predicts the other.
+
+Four targets and three seeds are enough to establish the direction and not the magnitude. The
+pLDDT values are reference-side and unaffected by the port; the device reproduces them to within
+the same-seed gaps recorded in the parity tables above.
 
 The device-vs-reference same-seed pLDDT gap on this target runs to 0.055 across the four
 checkpoints, against reference seed spreads of 0.002 to 0.016, where the ordered targets sit at
