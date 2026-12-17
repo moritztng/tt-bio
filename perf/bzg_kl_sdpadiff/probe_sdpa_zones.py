@@ -51,11 +51,6 @@ ARMS = {
     # the reader's DRAM/NoC read barrier cadence: the wheel's get_barrier_read_threshold gives 2 tiles at ~110+ cores
     **{f"bar{t}": ("HiFi4", False, False, None, None, True, {"READER_BARRIER_T": str(t)}) for t in (4, 8, 16, 32, 64)},
     "bar16_lofi": ("LoFi", False, False, None, None, True, {"READER_BARRIER_T": "16"}),
-    # mask key tiles read in a per-core rotated column order (sdpa_generic MASK_ROT), same CB slots
-    "rot": ("HiFi4", False, False, None, None, True, {"MASK_ROT": "1"}),
-    "rot_bar4": ("HiFi4", False, False, None, None, True, {"MASK_ROT": "1", "READER_BARRIER_T": "4"}),
-    "rot_bar8": ("HiFi4", False, False, None, None, True, {"MASK_ROT": "1", "READER_BARRIER_T": "8"}),
-    "rot_lofi": ("LoFi", False, False, None, None, True, {"MASK_ROT": "1"}),
     # the bias stored bfp8 (half the bytes); "_mask" is consumed here, not passed as a define
     "b8": ("HiFi4", False, False, None, None, True, {"_mask": "bfp8"}),
     "b8_nomask": ("HiFi4", False, False, None, None, True, {"_mask": "bfp8", "ABLATE_MASK_READ": "1"}),
