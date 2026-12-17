@@ -510,6 +510,30 @@ _MASK_PUSH_CHAIN = ("                            noc_async_read_barrier();\n#if 
                     "                            cb_push_back(cb_mask_in, mask_chunk_tiles);")
 
 
+# MASK_ROT: each core walks a mask row's key tiles starting at a different column. A mask chunk row is Sk_chunk_t
+# tiles of an interleaved tensor whose rows start at a multiple of the bank count, so with the stock order every core
+# reads bank 0, then bank 1, ... in lockstep. Only the read ORDER changes: each tile lands in the same CB slot.
+_MASK_COL_ORIG = ("                                for (uint32_t col = 0; col < Sk_chunk_t; ++col) {\n"
+                  "                                    const uint32_t global_k_tile = k_chunk * Sk_chunk_t + col;")
+_MASK_COL_ROT = ("#ifdef MASK_ROT\n"
+                 "                                const uint32_t mask_row_ptr = mask_write_ptr;\n"
+                 "                                const uint32_t mask_rot = my_x[0] * 5u + my_y[0] * 3u + row;\n"
+                 "                                for (uint32_t cr = 0; cr < Sk_chunk_t; ++cr) {\n"
+                 "                                    const uint32_t col = (cr + mask_rot) % Sk_chunk_t;\n"
+                 "                                    mask_write_ptr = mask_row_ptr + col * mask_tile_bytes;\n"
+                 "                                    tile_idx = row * Sk_chunk_t + col;\n"
+                 "#else\n"
+                 "                                for (uint32_t col = 0; col < Sk_chunk_t; ++col) {\n"
+                 "#endif\n"
+                 "                                    const uint32_t global_k_tile = k_chunk * Sk_chunk_t + col;")
+_MASK_ROW_END_ORIG = ("                                if (q_valid) {\n"
+                      "                                    mask_row_start += valid_Skt;")
+_MASK_ROW_END_ROT = ("#ifdef MASK_ROT\n"
+                     "                                mask_write_ptr = mask_row_ptr + Sk_chunk_t * mask_tile_bytes;\n"
+                     "                                tile_idx = (row + 1) * Sk_chunk_t;\n"
+                     "#endif\n" + _MASK_ROW_END_ORIG)
+
+
 # KV_RESIDENT (`build(kv_resident=True)`): cb_k_in and cb_v_in hold a head's whole K and V (`k_num_chunks` chunks, so
 # the ring brings chunk c back to the address it was first written at) and the reader fetches them from DRAM on a
 # core's first q chunk of that head only. Every later q chunk pushes the pages the CB already holds; the compute
@@ -548,6 +572,7 @@ def qkv_fused_kernel_dir(frame=False) -> Path:
     kv_rows = "(nb * QKV_ROWS_T + {r}) * AF_KV_W"
     reader = (_kdir() / "dataflow/reader_interleaved.cpp").read_text()
     for orig, alt in ((_BARRIER_ORIG, _BARRIER_ALT), (_MASK_READ_ORIG, _MASK_READ_CHAIN), (_MASK_PUSH_ORIG, _MASK_PUSH_CHAIN),
+                      (_MASK_COL_ORIG, _MASK_COL_ROT), (_MASK_ROW_END_ORIG, _MASK_ROW_END_ROT),
                       *zip(_KV_READ_ORIG, _KV_READ_RESIDENT)):
         assert reader.count(orig) == 1, ("mask_chain / kv_resident: the wheel's reader changed", orig)
         reader = reader.replace(orig, alt, 1)
