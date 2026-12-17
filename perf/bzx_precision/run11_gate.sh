@@ -15,6 +15,7 @@ for arm in fast normal; do
     TT_BIO_LEASE_HOLDER=worker:bzx-precision-graded \
     timeout 7200 "$PY" scripts/release_gate.py --model boltz2 $extra --load-ceiling 40 \
     > "$P/gate_$arm.log" 2>&1
-  echo "$(date -u +%FT%TZ) gate $arm rc=$?"
+  rc=$?   # on its own line: in `echo "$(date) rc=$?"` bash runs the substitution first, so $? is date's status
+  echo "$(date -u +%FT%TZ) gate $arm rc=$rc"
 done
 date -u +%FT%TZ > "$P/run11.done"
