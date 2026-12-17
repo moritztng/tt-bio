@@ -108,46 +108,53 @@ def main() -> int:
         taps[b][name] = ttnn.to_torch(t).detach().float().cpu()[:8].clone()
 
     orig_tt_call = T.DiffusionTransformer.__call__
-    orig_l0_call = l0.__call__
-    orig_adaln = l0.adaln.__call__
-    orig_apb = l0.attn_pair_bias.__call__
+    orig_l0_call = T.DiffusionTransformerLayer.__call__
+    orig_adaln = T.AdaLN.__call__
+    orig_apb = T.AttentionPairBias.__call__
     orig_qkvf = l0.attn_pair_bias._qkvf
     orig_gate_out = l0.attn_pair_bias._gate_out
-    orig_trans = l0.transition.__call__
+    orig_trans = T.ConditionedTransitionBlock.__call__
 
     def w_tt_call(self, a, s, z, *args, **kwargs):
         if self is tt:
             grab("tt_in_a", a)
             grab("tt_in_s", s)
-            grab("tt_in_z", z)
+            z0 = z[0] if isinstance(z, (list, tuple)) else z
+            if isinstance(z0, ttnn.Tensor):
+                grab("tt_in_z0", z0)
         out = orig_tt_call(self, a, s, z, *args, **kwargs)
         if self is tt:
             grab("tt_out", out)
         return out
 
-    def w_l0_call(a, s, z, keys_indexing=None, large_seq_len=False, cond=None):
-        grab("l0_in_a", a)
-        if cond is not None:
-            t_attn = cond[0]
-            if t_attn is not None and isinstance(t_attn[0], T._ColWin):
-                sc_t = t_attn[0].cut()
-                sh_t = t_attn[1].cut()
-                grab("l0_cond_sc", sc_t)
-                grab("l0_cond_sh", sh_t)
-                ttnn.deallocate(sc_t)
-                ttnn.deallocate(sh_t)
-            s_o_pre = cond[1]
-            if isinstance(s_o_pre, T._ColWin):
-                so_t = s_o_pre.cut()
-                grab("l0_cond_so", so_t)
-                ttnn.deallocate(so_t)
-        out = orig_l0_call(a, s, z, keys_indexing=keys_indexing, large_seq_len=large_seq_len, cond=cond)
-        grab("l0_out", out)
+    def w_l0_call(self, a, s, z, keys_indexing=None, large_seq_len=False, cond=None):
+        if self is l0:
+            grab("l0_in_a", a)
+            if cond is not None:
+                t_attn = cond[0]
+                if t_attn is not None and isinstance(t_attn[0], T._ColWin):
+                    sc_t = t_attn[0].cut()
+                    sh_t = t_attn[1].cut()
+                    grab("l0_cond_sc", sc_t)
+                    grab("l0_cond_sh", sh_t)
+                    ttnn.deallocate(sc_t)
+                    ttnn.deallocate(sh_t)
+                s_o_pre = cond[1]
+                if isinstance(s_o_pre, T._ColWin):
+                    so_t = s_o_pre.cut()
+                    grab("l0_cond_so", so_t)
+                    ttnn.deallocate(so_t)
+        out = orig_l0_call(self, a, s, z, keys_indexing=keys_indexing, large_seq_len=large_seq_len, cond=cond)
+        if self is l0:
+            grab("l0_out", out)
         return out
 
-    def w_adaln(a, s, large_seq_len=False, s_terms=None, dtype=None):
-        out = orig_adaln(a, s, large_seq_len=large_seq_len, s_terms=s_terms, dtype=dtype)
-        grab("l0_adaln_out", out)
+    def w_adaln(self, a, s, large_seq_len=False, s_terms=None, dtype=None):
+        out = orig_adaln(self, a, s, large_seq_len=large_seq_len, s_terms=s_terms, dtype=dtype)
+        if self is l0.adaln:
+            grab("l0_adaln_out", out)
+        elif self is l0.transition.adaln:
+            grab("l0_trans_adaln_out", out)
         return out
 
     def w_qkvf(qkv, z, seq, bias_precomputed, seq_mask, gate=None, qkvg=False):
@@ -162,23 +169,25 @@ def main() -> int:
         grab("l0_gate_out", out)
         return out
 
-    def w_apb(*args, **kwargs):
-        out = orig_apb(*args, **kwargs)
-        grab("l0_apb_out", out)
+    def w_apb(self, *args, **kwargs):
+        out = orig_apb(self, *args, **kwargs)
+        if self is l0.attn_pair_bias:
+            grab("l0_apb_out", out)
         return out
 
-    def w_trans(*args, **kwargs):
-        out = orig_trans(*args, **kwargs)
-        grab("l0_trans_out", out)
+    def w_trans(self, *args, **kwargs):
+        out = orig_trans(self, *args, **kwargs)
+        if self is l0.transition:
+            grab("l0_trans_out", out)
         return out
 
     T.DiffusionTransformer.__call__ = w_tt_call
-    l0.__call__ = w_l0_call
-    l0.adaln.__call__ = w_adaln
+    T.DiffusionTransformerLayer.__call__ = w_l0_call
+    T.AdaLN.__call__ = w_adaln
     l0.attn_pair_bias._qkvf = w_qkvf
     l0.attn_pair_bias._gate_out = w_gate_out
-    l0.attn_pair_bias.__call__ = w_apb
-    l0.transition.__call__ = w_trans
+    T.AttentionPairBias.__call__ = w_apb
+    T.ConditionedTransitionBlock.__call__ = w_trans
 
     try:
         with T.levers(model._levers), state._maybe_ref_bf16():
@@ -222,6 +231,10 @@ def main() -> int:
                             pass
     finally:
         T.DiffusionTransformer.__call__ = orig_tt_call
+        T.DiffusionTransformerLayer.__call__ = orig_l0_call
+        T.AdaLN.__call__ = orig_adaln
+        T.AttentionPairBias.__call__ = orig_apb
+        T.ConditionedTransitionBlock.__call__ = orig_trans
 
     report = {"ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "ops": {}}
     for name in list(taps[8].keys()):
