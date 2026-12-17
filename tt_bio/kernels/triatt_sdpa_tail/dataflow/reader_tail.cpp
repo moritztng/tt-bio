@@ -13,9 +13,6 @@
 #include "api/dataflow/dataflow_api.h"
 #include "../../triatt_sdpa/dataflow/dataflow_common.hpp"
 
-#ifndef CORE_ABL
-#define CORE_ABL 0
-#endif
 #ifndef TAIL_ABL
 #define TAIL_ABL 0
 #endif
@@ -24,6 +21,12 @@
 #endif
 #ifndef ZT_SPLIT
 #define ZT_SPLIT 0
+#endif
+#ifndef ZT_VAR_BLK
+#define ZT_VAR_BLK 0
+#endif
+#ifndef KV_TRID
+#define KV_TRID 0
 #endif
 #ifndef READ_PACE
 #define READ_PACE 0
@@ -227,8 +230,8 @@ void kernel_main() {
 #ifdef ARCH_BLACKHOLE
     constexpr uint32_t TRID_ZOUT = 2;
 #endif
-    auto send_zt = [&](uint32_t b0, uint32_t stage, uint32_t q_lo, uint32_t q_hi) {
-        if (q_lo >= q_hi) {
+    auto send_zt_len = [&](uint32_t b0, uint32_t len, uint32_t stage, uint32_t q_lo, uint32_t q_hi) {
+        if (q_lo >= q_hi || len == 0) {
             return;
         }
         const uint32_t bt = b0 / 32;
@@ -238,26 +241,50 @@ void kernel_main() {
         const uint32_t q_page_stride = Bt * NQH;
         const uint64_t far0 = zout_acc.get_noc_addr(base_page);
         const uint64_t far1 = zout_acc.get_noc_addr(base_page + q_page_stride);
-        const bool const_bank = ((far0 >> 32) == (far1 >> 32)) && (far1 > far0);
+        const uint64_t far_last = zout_acc.get_noc_addr(base_page + (q_hi - 1) * q_page_stride);
         const uint64_t far_stride = far1 - far0;
+        const bool const_bank = (far1 > far0) && (far_last == far0 + (q_hi - 1) * far_stride) &&
+                                ((far0 >> 32) == ((far_last + off + FACE) >> 32));
         uint64_t far = far0 + q_lo * far_stride;
         uint32_t page = base_page + q_lo * q_page_stride;
         uint32_t sq = stage + q_lo * 2 * SEG;
-        for (uint32_t qi = q_lo; qi < ((TAIL_ABL & 64) ? q_lo : q_hi); ++qi, sq += 2 * SEG) {
+        const uint32_t pkt_len = (len == 16) ? (2 * FACE) : (len * ROW);
+        const uint32_t q_end = (TAIL_ABL & 64) ? q_lo : q_hi;
+#ifdef ARCH_BLACKHOLE
+        if (const_bank && q_lo < q_end) {
+            noc_async_write_one_packet_set_state(far, pkt_len);
+            noc_async_write_set_trid(TRID_ZOUT);
+            uint32_t dst_lo = static_cast<uint32_t>(far) + off;
+            const uint32_t stride_lo = static_cast<uint32_t>(far_stride);
+            if (len == 16) {
+                for (uint32_t qi = q_lo; qi < q_end; ++qi, sq += 2 * SEG, dst_lo += stride_lo) {
+                    noc_async_write_one_packet_with_state(sq, dst_lo);
+                }
+            } else {
+                for (uint32_t qi = q_lo; qi < q_end; ++qi, sq += 2 * SEG, dst_lo += stride_lo) {
+                    noc_async_write_one_packet_with_state(sq, dst_lo);
+                    noc_async_write_one_packet_with_state(sq + SEG, dst_lo + FACE);
+                }
+            }
+            noc_async_write_set_trid(0);
+            return;
+        }
+#endif
+        for (uint32_t qi = q_lo; qi < q_end; ++qi, sq += 2 * SEG) {
             const uint64_t dst = (const_bank ? far : zout_acc.get_noc_addr(page)) + off;
 #ifdef ARCH_BLACKHOLE
-            if constexpr (R == 16) {
-                noc_async_write_one_packet_with_trid(sq, dst, 2 * SEG, TRID_ZOUT);
+            if (len == 16) {
+                noc_async_write_one_packet_with_trid(sq, dst, pkt_len, TRID_ZOUT);
             } else {
-                noc_async_write_one_packet_with_trid(sq, dst, SEG, TRID_ZOUT);
-                noc_async_write_one_packet_with_trid(sq + SEG, dst + FACE, SEG, TRID_ZOUT);
+                noc_async_write_one_packet_with_trid(sq, dst, pkt_len, TRID_ZOUT);
+                noc_async_write_one_packet_with_trid(sq + SEG, dst + FACE, pkt_len, TRID_ZOUT);
             }
 #else
-            if constexpr (R == 16) {
-                noc_async_write(sq, dst, 2 * SEG);
+            if (len == 16) {
+                noc_async_write(sq, dst, pkt_len);
             } else {
-                noc_async_write(sq, dst, SEG);
-                noc_async_write(sq + SEG, dst + FACE, SEG);
+                noc_async_write(sq, dst, pkt_len);
+                noc_async_write(sq + SEG, dst + FACE, pkt_len);
             }
 #endif
             far += far_stride;
@@ -267,10 +294,38 @@ void kernel_main() {
         noc_async_write_set_trid(0);
 #endif
     };
+    auto send_zt = [&](uint32_t b0, uint32_t stage, uint32_t q_lo, uint32_t q_hi) {
+        send_zt_len(b0, R, stage, q_lo, q_hi);
+    };
+#if ZT_VAR_BLK
+    const uint32_t per_row_n_v2 = q_cnt_n / R;
+    uint32_t cur_buf = 0;
+    uint32_t cur_b0 = local_batch_start;
+    uint32_t cur_len = 0;
+    bool has_prev = false;
+    uint32_t prev_buf = 0;
+    uint32_t prev_b0 = 0;
+    uint32_t prev_len = 0;
+    uint32_t prev_sent = 0;
+    bool need_flush_buf[2] = {false, false};
+#endif
 
     auto drain_zt_half = [&](uint32_t nb_out, uint32_t out_idx) {
         noc_semaphore_wait_min(zt_go_ptr, out_idx + 1);
 #if !(TAIL_ABL & 8)
+#if ZT_VAR_BLK
+        if (cur_len == 0 && need_flush_buf[cur_buf] && q_cnt_n > 0) {
+#ifdef ARCH_BLACKHOLE
+            noc_async_write_flushed_with_trid(TRID_ZOUT);
+#else
+            noc_async_writes_flushed();
+#endif
+            need_flush_buf[0] = false;
+            need_flush_buf[1] = false;
+        }
+        const uint32_t r = cur_len;
+        const uint32_t stage = t_base + cur_buf * STAGE;
+#else
         const uint32_t r = out_idx & (R - 1);
         const uint32_t blk = out_idx / R;
         if (r == 0 && blk > 0) {
@@ -281,6 +336,7 @@ void kernel_main() {
 #endif
         }
         const uint32_t stage = t_base + (blk & 1) * STAGE;
+#endif
         for (uint32_t m = m_lo; m < ((TAIL_ABL & 128) ? m_lo : m_hi); ++m) {
             const uint32_t src_tile = z_row_base + m * z_tb;
             uint32_t d_addr = stage + m * (32 * 2 * SEG) + r * ROW;
@@ -292,22 +348,55 @@ void kernel_main() {
                     uint32_t* d0 = reinterpret_cast<uint32_t*>(d_addr);
                     uint32_t* d1 = reinterpret_cast<uint32_t*>(d_addr + SEG);
                     uint32_t a0 = s0[0], a1 = s0[1], a2 = s0[2], a3 = s0[3];
-                    d0[0] = a0; d0[1] = a1; d0[2] = a2; d0[3] = a3;
                     uint32_t a4 = s0[4], a5 = s0[5], a6 = s0[6], a7 = s0[7];
+                    d0[0] = a0; d0[1] = a1; d0[2] = a2; d0[3] = a3;
                     d0[4] = a4; d0[5] = a5; d0[6] = a6; d0[7] = a7;
                     uint32_t b0 = s1[0], b1 = s1[1], b2 = s1[2], b3 = s1[3];
-                    d1[0] = b0; d1[1] = b1; d1[2] = b2; d1[3] = b3;
                     uint32_t b4 = s1[4], b5 = s1[5], b6 = s1[6], b7 = s1[7];
+                    d1[0] = b0; d1[1] = b1; d1[2] = b2; d1[3] = b3;
                     d1[4] = b4; d1[5] = b5; d1[6] = b6; d1[7] = b7;
                 }
             }
         }
         asm volatile("" ::: "memory");
         *zt_done_ptr = out_idx + 1;
+#if ZT_VAR_BLK
+        const uint32_t new_len = cur_len + 1;
+        const bool close_blk = (((nb_out + 1) & (R - 1)) == 0) || (nb_out + 1 == local_batch_end);
+        if (close_blk) {
+            if (has_prev && prev_sent < q_cnt_n && q_cnt_n > 0) {
+                send_zt_len(prev_b0, prev_len, t_base + prev_buf * STAGE, q_base_n + prev_sent, q_base_n + q_cnt_n);
+                need_flush_buf[prev_buf] = true;
+            }
+            prev_buf = cur_buf;
+            prev_b0 = cur_b0;
+            prev_len = new_len;
+            prev_sent = 0;
+            has_prev = true;
+            cur_buf ^= 1;
+            cur_b0 = nb_out + 1;
+            cur_len = 0;
+        } else {
+            cur_len = new_len;
+            if (has_prev && prev_sent < q_cnt_n && q_cnt_n > 0) {
+                uint32_t end_q = prev_sent + per_row_n_v2;
+                if (end_q > q_cnt_n) {
+                    end_q = q_cnt_n;
+                }
+                send_zt_len(prev_b0, prev_len, t_base + prev_buf * STAGE, q_base_n + prev_sent, q_base_n + end_q);
+                prev_sent = end_q;
+                if (prev_sent >= q_cnt_n) {
+                    has_prev = false;
+                    need_flush_buf[prev_buf] = true;
+                }
+            }
+        }
+#else
         if (blk > 0) {
             send_zt(nb_out - r - R, t_base + ((blk - 1) & 1) * STAGE, q_base_n + r * per_row_n,
                     q_base_n + (r + 1) * per_row_n);
         }
+#endif
 #else
         (void)nb_out;
         *zt_done_ptr = out_idx + 1;
@@ -359,21 +448,12 @@ void kernel_main() {
         const uint32_t v_start_tile_id = v_tile_shape.id_of(nb, v_head, 0, 0);
 
         if constexpr (!use_q_subblock_push) {
-#if (CORE_ABL & 1)
-            cb_reserve_back(cb_q_in, q_chunk_tiles);
-            cb_push_back(cb_q_in, q_chunk_tiles);
-#else
             read_chunk_with_padding<q_tile_bytes>(
                 q_reader, cb_q_in, q_read_tile_id, q_row_tile_count, DHt, Sq_chunk_t, DHt, barrier_threshold);
-#endif
         }
 
         // K
         uint32_t cb_k_start_address = 0;
-#if (CORE_ABL & 2)
-        cb_reserve_back(cb_k_in, k_chunk_tiles);
-        cb_push_back(cb_k_in, k_chunk_tiles);
-#else
         if (should_receive) {
             cb_reserve_back(cb_k_in, k_chunk_tiles);
             cb_k_start_address = get_write_ptr(cb_k_in);
@@ -392,18 +472,27 @@ void kernel_main() {
             noc_semaphore_wait(sender_semaphore_addr_ptr, 1);
             noc_semaphore_set(sender_semaphore_addr_ptr, 0);
             uint64_t k_unicast_data_addr = get_noc_addr(next_physical_x, next_physical_y, cb_k_start_address);
+#if KV_TRID && defined(ARCH_BLACKHOLE)
+            constexpr uint32_t TRID_KV = 1;
+            constexpr uint32_t k_total_bytes = k_chunk_tiles * k_tile_bytes;
+            for (uint32_t off = 0; off < k_total_bytes; off += NOC_MAX_BURST_SIZE) {
+                uint32_t chunk = k_total_bytes - off;
+                if (chunk > NOC_MAX_BURST_SIZE) {
+                    chunk = NOC_MAX_BURST_SIZE;
+                }
+                noc_async_write_one_packet_with_trid(cb_k_start_address + off, k_unicast_data_addr + off, chunk, TRID_KV);
+            }
+            noc_async_write_set_trid(0);
+            noc_async_write_flushed_with_trid(TRID_KV);
+#else
             noc_async_write(cb_k_start_address, k_unicast_data_addr, k_chunk_tiles * k_tile_bytes);
             noc_async_writes_flushed();
+#endif
             noc_semaphore_set_remote(valid_semaphore_addr, receiver_semaphore_noc_addr);
         }
-#endif
 
         // Q subblock push (1st subblock early, rest in one burst).
         if constexpr (use_q_subblock_push) {
-#if (CORE_ABL & 1)
-            cb_reserve_back(cb_q_in, q_chunk_tiles);
-            cb_push_back(cb_q_in, q_chunk_tiles);
-#else
             read_q_subblock<q_tile_bytes>(
                 q_reader, cb_q_in, q_read_tile_id, 0, qk_subblock_h, q_row_tile_count, DHt, DHt, barrier_threshold);
             if constexpr (Sq_chunk_t > qk_subblock_h) {
@@ -418,15 +507,10 @@ void kernel_main() {
                     DHt,
                     barrier_threshold);
             }
-#endif
         }
 
         // V
         uint32_t cb_v_start_address = 0;
-#if (CORE_ABL & 2)
-        cb_reserve_back(cb_v_in, v_chunk_tiles);
-        cb_push_back(cb_v_in, v_chunk_tiles);
-#else
         if (should_receive) {
             cb_reserve_back(cb_v_in, v_chunk_tiles);
             cb_v_start_address = get_write_ptr(cb_v_in);
@@ -445,11 +529,24 @@ void kernel_main() {
             noc_semaphore_wait(sender_semaphore_addr_ptr, 1);
             noc_semaphore_set(sender_semaphore_addr_ptr, 0);
             uint64_t v_unicast_data_addr = get_noc_addr(next_physical_x, next_physical_y, cb_v_start_address);
+#if KV_TRID && defined(ARCH_BLACKHOLE)
+            constexpr uint32_t TRID_KV = 1;
+            constexpr uint32_t v_total_bytes = v_chunk_tiles * v_tile_bytes;
+            for (uint32_t off = 0; off < v_total_bytes; off += NOC_MAX_BURST_SIZE) {
+                uint32_t chunk = v_total_bytes - off;
+                if (chunk > NOC_MAX_BURST_SIZE) {
+                    chunk = NOC_MAX_BURST_SIZE;
+                }
+                noc_async_write_one_packet_with_trid(cb_v_start_address + off, v_unicast_data_addr + off, chunk, TRID_KV);
+            }
+            noc_async_write_set_trid(0);
+            noc_async_write_flushed_with_trid(TRID_KV);
+#else
             noc_async_write(cb_v_start_address, v_unicast_data_addr, v_chunk_tiles * v_tile_bytes);
             noc_async_writes_flushed();
+#endif
             noc_semaphore_set_remote(valid_semaphore_addr, receiver_semaphore_noc_addr);
         }
-#endif
 
 #if ZT_SPLIT
         // 2-row lag: q_buf=k_buf=v_buf=2, so Q/K/V(i) are already pushed before draining z^T(i - 2).
@@ -466,11 +563,21 @@ void kernel_main() {
     }
     drain_zt_half(local_batch_end - 1, num_rows - 1);
 #if !(TAIL_ABL & 8)
+#if ZT_VAR_BLK
+    if (has_prev && prev_sent < q_cnt_n && q_cnt_n > 0) {
+        send_zt_len(prev_b0, prev_len, t_base + prev_buf * STAGE, q_base_n + prev_sent, q_base_n + q_cnt_n);
+    }
+#else
     send_zt(local_batch_end - R, t_base + (((num_rows - 1) / R) & 1) * STAGE, q_base_n, q_base_n + q_cnt_n);
+#endif
 #ifdef ARCH_BLACKHOLE
     noc_async_write_barrier_with_trid(TRID_ZOUT);
     noc_async_write_set_trid(0);
 #endif
+    noc_async_write_barrier();
+#endif
+#else
+#if KV_TRID && defined(ARCH_BLACKHOLE)
     noc_async_write_barrier();
 #endif
 #endif

@@ -635,3 +635,15 @@ def test_bh_t1_fast_schedule_and_t2_pacing_leave_wormhole_untouched(monkeypatch)
     assert TTL._t2_ln_batch_on(4, 4, 4, False, False, None, 0, None, L1_ALLOCATOR_BANK, psig=2) is False
     with T.levers("trimul_sig_lut2"):
         assert TTL._sigpoly(True) == 1
+    with T.levers("trimul_t1_lut2z"):
+        assert TTL._sigpoly(True, allow_lut2z=True) == 1
+    monkeypatch.setattr(T, "is_wormhole", lambda: False)
+    with T.levers("trimul_t1_lut2z"):
+        assert TTL._sigpoly(True) == 1                      # T2 never sees SIGPOLY=4
+        assert TTL._sigpoly(True, allow_lut2z=True) == 4    # T1 sees SIGPOLY=4 on Blackhole
+    # BH T1 fused-gate + gather-mask CB plans fit alongside L1 operand a on 12x9 (IL=16) and 12x10 (IL=8).
+    l1_a_108 = -(-(128 * 512 * 512 // 1024) // 108) * 2048
+    cb16 = TTL.t1_cb_bytes(4, 8, 4, "gather", nb=4, split=True, il=16, fg=True, ln_batch=True, fgd=2, zpre=1)
+    assert cb16 + l1_a_108 <= L1_ALLOCATOR_BANK
+    cb8 = TTL.t1_cb_bytes(4, 8, 4, "gather", nb=4, split=True, il=8, fg=True, ln_batch=True, fgd=4, zpre=2)
+    assert cb8 + l1_a <= L1_ALLOCATOR_BANK

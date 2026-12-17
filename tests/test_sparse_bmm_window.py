@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import torch
 
-from tt_bio.sparse_bmm import TILE, window_starts
+from tt_bio.sparse_bmm import K_CHUNK, TILE, window_starts
 
 
 def _atom_to_token(B: int, M: int, K: int, per_token: int, seed: int = 0) -> torch.Tensor:
@@ -98,3 +98,17 @@ def test_starts_buffer_is_padded_to_the_readers_eight_word_alignment():
     starts, _ = window_starts(w)
     assert starts.shape[0] == 1 and starts.shape[1] % 8 == 0 and starts.shape[1] >= 5
     assert starts.dtype == torch.int32
+
+
+def test_the_window_is_a_whole_number_of_reader_chunks():
+    """The reader pushes K_CHUNK tiles at a time into CBs that never wrap mid-push, so an odd span corrupts the
+    next row (9LV4_512: 4032 atoms, a2t span 9, inf on every row). The span rounds up and stays in range."""
+    w = torch.zeros(1, 64, 1024)
+    w[0, :32, :32] = 1.0                      # first row tile: one K tile
+    w[0, 40, 160:448] = 1.0                   # second row tile: K tiles 5..13, span 9
+    starts, k_span = window_starts(w)
+    assert starts is not None and k_span % K_CHUNK == 0 and k_span == 10
+    nz = _tile_support(w)
+    for row, s in enumerate(starts[0, :nz.shape[0]].tolist()):
+        assert 0 <= s <= nz.shape[1] - k_span
+        assert not nz[row, :s].any() and not nz[row, s + k_span:].any()

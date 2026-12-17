@@ -20,6 +20,10 @@ KERNEL_DIR = Path(__file__).resolve().parent / "kernels" / "sparse_bmm"
 TILE = 32
 TILE_BYTES = TILE * TILE * 2
 K_DEPTH = 4
+# The reader pushes K in chunks of K_CHUNK tiles into K_DEPTH-tile CBs. A push never wraps the CB, so every push
+# must be K_CHUNK wide: an odd span left a 1-tile push, the next 2-tile reserve straddled the CB end, and compute
+# read a stale tile (inf on every a2t row of 9LV4_512, whose span is 9). Spans are rounded up to a multiple.
+K_CHUNK = 2
 
 _CACHE: dict = {}
 ADDR_WRITE_MODE: str | None = None
@@ -43,7 +47,8 @@ def window_starts(w_pt: torch.Tensor):
     `starts_buf` is a `[1, L]` int32 torch tensor (`L >= B * Mt`, padded to 8-word alignment) holding
     `k_start[b * Mt + m]`, the first K-tile each row window reads. Returns `(None, 0)` when the shape is not
     tile-aligned or the window is not narrower than K (nothing to save). Every non-zero tile of row
-    `b * Mt + m` lies inside `[k_start, k_start + k_span)`, so the windowed sum is exact.
+    `b * Mt + m` lies inside `[k_start, k_start + k_span)`, so the windowed sum is exact. `k_span` is a multiple of
+    `K_CHUNK`; the extra tiles a rounded window reads are zeros of `W`.
     """
     if w_pt.ndim != 3:
         return None, 0
@@ -60,8 +65,7 @@ def window_starts(w_pt: torch.Tensor):
     k_hi = torch.where(nz_flat, k_idx + 1, torch.zeros_like(k_idx)).max(dim=1).values
     spans = torch.where(has_nz, k_hi - k_lo, torch.zeros_like(k_lo))
     k_span = int(spans.max().item()) if spans.numel() else 0
-    if k_span <= 0:
-        k_span = 1
+    k_span = max(K_CHUNK, -(-k_span // K_CHUNK) * K_CHUNK)
     if k_span >= Kt:
         return None, 0
     k_start = torch.where(has_nz, torch.clamp(k_lo, max=Kt - k_span), torch.zeros_like(k_lo))
@@ -175,7 +179,7 @@ def sparse_bmm(w: ttnn.Tensor, x: ttnn.Tensor, starts: ttnn.Tensor, k_span: int,
         return None
     W_B, M, K = (int(d) for d in w.shape)
     B, _, N = (int(d) for d in x.shape)
-    if M % TILE or K % TILE or N % TILE or k_span <= 0 or k_span > K // TILE:
+    if M % TILE or K % TILE or N % TILE or k_span <= 0 or k_span % K_CHUNK or k_span > K // TILE:
         STATS[1] += 1
         return None
     Mt, Kt, Nt = M // TILE, K // TILE, N // TILE

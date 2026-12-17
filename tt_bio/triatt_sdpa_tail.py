@@ -56,6 +56,16 @@ SUBEXP_MATH_TILES = 6  # tiles of SUBEXP run on TRISC_MATH in v4 (remainder on T
 ZT_NCRISC_TILES = 3  # q-tiles of z^T (capped at Sq_chunk_t // 2) offloaded from BRISC/NOC_1 to NCRISC/NOC_0
 ZIN_PREFETCH = True  # issue z_in and next g async reads before AG so noc_async_read_barrier overlaps AG
 READ_PACE = 8  # NOC read pacing (tiles per noc_async_read_barrier; 0 = legacy 64 / unpaced)
+ZT_VAR_BLK = True  # paced 2-buf R<=8 z^T staging with b_align=1 and stateful NOC_0/NOC_1 packet writes (BH only)
+ZIN_EARLY = True  # issue z_in(nb) DRAM reads right after cb_z_out(nb-1) arrives, overlapping stage_zt_row (BH only)
+KV_TRID = True  # forward K/V over KV-chain with TRID_KV=1 so flush never waits on TRID_ZOUT (BH only)
+EXP_CONT = True  # continuous multi-tile SFPLOADMACRO EXP without inter-tile CFG/drain stalls (BH only)
+FAST_RECIP = 0  # 0=stock 2-NR compat, 1=BH SFPARECIP+1-NR 2-row continuous, 2=SFPARECIP+2-NR
+# 1 is off by default although its float64 relative error on the op is strictly lower than the stock reciprocal
+# on all 12 smoke shapes: on the 512-token ground-truth grade (44 paired folds, state/bzg/KLSDPA2.md) it costs
+# DockQ -0.0062 CI [-0.0139, -0.0007] and TM -0.0069 CI [-0.0148, -0.0006], both excluding zero. A lower
+# isolated-op error does not imply an equal or better fold. The rest of the schedule is bit-exact and the
+# `triatt_lofi` fidelity lever passes the same grade on its own, so FAST_RECIP is the one thing held back.
 # Largest S the lever serves. On Blackhole at 1024 the unfused SDPA with `triatt_pack_grid` + `triatt_stream` saves more
 # of the fold than this kernel does (state/opendde-v2/WC/ZPASS.md), so BH stops at 512. On Wormhole at S=768
 # L1 headroom shrinks k_buf/R and regresses +11-15 s/fold (pvd-wh-opendde ab-n768-st3/ab-f768-st3), so WH stops at 512 too.
@@ -242,9 +252,12 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
     )
     use_streaming = use_v4
     use_zt_split = bool(out_t) and (ZT_NCRISC_TILES > 0) and (not is_wormhole())
+    zt_var_blk = bool(ZT_VAR_BLK) and bool(out_t) and (not is_wormhole())
+    zin_early = bool(ZIN_EARLY) and (not is_wormhole())
+    kv_trid = bool(KV_TRID) and (not is_wormhole())
     read_pace = 0 if is_wormhole() else int(READ_PACE)
     zin_prefetch = bool(ZIN_PREFETCH) and (not is_wormhole())
-    use_reader_tail = use_zt_split or (read_pace > 0)
+    use_reader_tail = use_zt_split or (read_pace > 0) or kv_trid
     zt_split_m = Sq_chunk_t - min(int(ZT_NCRISC_TILES), Sq_chunk_t // 2) if use_zt_split else Sq_chunk_t
     keep_cbs = {29} if use_v4 else set()  # cb_sum_A for ping-pong deferred GATE(nb-1)
     unused_cbs = _UNUSED_ONE_K_CBS - keep_cbs
@@ -285,7 +298,12 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
     if any(t.memory_config().buffer_type == ttnn.BufferType.L1 for t in (q, k, v, g, mask)):
         lcf = ttnn.get_memory_view(device, ttnn.BufferType.L1).largest_contiguous_bytes_free_per_bank
         budget = min(budget, min(lcf) if isinstance(lcf, (list, tuple)) else lcf)
-    r_choices = (ZT_R_OVERRIDE,) if ZT_R_OVERRIDE in (2, 4, 8, 16) else zt_r_choices(B, batch_pf, out_t)
+    if ZT_R_OVERRIDE in (2, 4, 8, 16):
+        r_choices = (ZT_R_OVERRIDE,)
+    elif zt_var_blk:
+        r_choices = (8, 4, 2)
+    else:
+        r_choices = zt_r_choices(B, batch_pf, out_t)
     kb_choices = ((K_BUF_OVERRIDE,) if K_BUF_OVERRIDE in (1, 2)
                   else (1,) if S > 512 and out_t else (2, 1))
     cb_spec = None
@@ -321,7 +339,8 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
         ])
 
     # Build core assignment map: logical (x, y) -> work tuple.
-    b_ranges = _split_mult(B, batch_pf, R if out_t else (1 if ALIGN1_PLAIN else 8))
+    b_align = 1 if (zt_var_blk or (not out_t and ALIGN1_PLAIN)) else (R if out_t else 8)
+    b_ranges = _split_mult(B, batch_pf, b_align)
     core_work: dict[tuple[int, int], tuple] = {}
     core_of: dict[tuple[int, int, int], tuple[int, int]] = {}
     group_phys: list[list[tuple[int, int]]] = []
@@ -405,8 +424,12 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
         reader_defs["KV_CHAIN_EVERY_BATCH"] = "1"
     if use_zt_split:
         reader_defs["ZT_SPLIT"] = "1"
+        if zt_var_blk:
+            reader_defs["ZT_VAR_BLK"] = "1"
         if TAIL_ABL:
             reader_defs["TAIL_ABL"] = str(TAIL_ABL)
+    if kv_trid:
+        reader_defs["KV_TRID"] = "1"
     if read_pace > 0:
         reader_defs["READ_PACE"] = str(read_pace)
 
@@ -428,6 +451,10 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
         compute_defs["TAIL_STREAMING"] = "4"
         compute_defs["SUBEXP_MATH_TILES"] = str(int(SUBEXP_MATH_TILES))
         compute_defs["TAIL_MATH_APPROX"] = "1" if p["math_approx"] else "0"
+        if EXP_CONT:
+            compute_defs["EXP_CONT"] = "1"
+        if FAST_RECIP:
+            compute_defs["FAST_RECIP"] = str(int(FAST_RECIP))
     if SUBEXP_SPLIT:
         compute_defs["SUBEXP_SPLIT"] = str(int(SUBEXP_SPLIT))
         if SUBEXP_XSGATE:
@@ -442,6 +469,10 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
         writer_defs["TAIL_ABL"] = str(TAIL_ABL)
     if use_zt_split:
         writer_defs["ZT_SPLIT"] = "1"
+    if zt_var_blk:
+        writer_defs["ZT_VAR_BLK"] = "1"
+    if zin_early:
+        writer_defs["ZIN_EARLY"] = "1"
     if zin_prefetch:
         writer_defs["ZIN_PREFETCH"] = "1"
     if use_v4:
@@ -518,7 +549,7 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
 def sdpa_tail(q, k, v, mask, g, wo, z_in, z_out, scale: float,
               rows: int | None = None, out_t: bool = False, ckc: tuple | None = None):
     """Run fused SDPA + gated out-projection + residual, returning z_out (or None if declined)."""
-    from .tenstorrent import COMPUTE_GRID_MAIN
+    from .tenstorrent import COMPUTE_GRID_MAIN, lever, lofi_allowed
     grid = tuple(COMPUTE_GRID_MAIN)
     if (any(not _dram_tile(t, (ttnn.bfloat16, ttnn.bfloat8_b), allow_l1=True) for t in (q, k, v, g, mask))
             or not _dram_tile(wo, (ttnn.bfloat16, ttnn.bfloat8_b))
@@ -538,9 +569,11 @@ def sdpa_tail(q, k, v, mask, g, wo, z_in, z_out, scale: float,
         STATS[1] += 1
         return None
 
-    # Default ckc: HiFi2, math_approx=True, fp32_dest_acc=False (ds=8 SDPA + 1-acquire Wo from 0 + add_z_after
-    # matches fp32 f64 parity while unlocking pack-thread gate overlap with FPU Wo matmul).
-    ckc = ckc or (ttnn.MathFidelity.HiFi2, True, False, False)
+    # Default ckc: HiFi2 (or LoFi when `triatt_lofi` is active on Blackhole), math_approx=True, fp32_dest_acc=False.
+    if ckc is None:
+        fidelity = (ttnn.MathFidelity.LoFi if (lever("triatt_lofi") and lofi_allowed())
+                    else ttnn.MathFidelity.HiFi2)
+        ckc = (fidelity, True, False, False)
     buf_key = tuple(t.memory_config().buffer_type for t in (q, k, v, g, mask))
     key = (B, H, S_raw, S, q.dtype, k.dtype, v.dtype, g.dtype, mask.dtype, wo.dtype, buf_key,
            int(g.padded_shape[2]), int(mask.padded_shape[2]), int(mask.padded_shape[3]),
@@ -548,7 +581,9 @@ def sdpa_tail(q, k, v, mask, g, wo, z_in, z_out, scale: float,
            Q_CHUNK_OVERRIDE, bool(GATE_PACK_THREAD_EN), bool(ALIGN1_PLAIN), int(QK_SEED_SRCB),
            int(SUBEXP_SPLIT), bool(SUBEXP_XSGATE), bool(QK_TILEWISE_MAX),
            int(TAIL_STREAMING), int(SUBEXP_MATH_TILES),
-           int(ZT_NCRISC_TILES), bool(ZIN_PREFETCH), int(READ_PACE), struct.pack("f", float(scale)))
+           int(ZT_NCRISC_TILES), bool(ZIN_PREFETCH), int(READ_PACE),
+           bool(ZT_VAR_BLK), bool(ZIN_EARLY), bool(KV_TRID),
+           bool(EXP_CONT), int(FAST_RECIP), struct.pack("f", float(scale)))
     if key not in _CACHE:
         _CACHE[key] = _build(q.device(), q, k, v, mask, g, wo, z_in, z_out, scale, rows, out_t, ckc, grid)
     e = _CACHE[key]

@@ -126,6 +126,10 @@ void kernel_main() {
             const uint32_t blk = qi >> 2;
             const uint32_t rem = qi & 3u;
             return (rem < 2 ? 0 : QN / 2) + blk * 2 + (rem & 1u);
+        } else if constexpr (QORD == 4 && QN % 4 == 0) {
+            const uint32_t blk = qi >> 2;
+            const uint32_t rem = qi & 3u;
+            return (rem < 2 ? QN / 2 : 0) + blk * 2 + (rem & 1u);
         } else {
             return qi;
         }
@@ -138,12 +142,6 @@ void kernel_main() {
     const auto oa = TensorAccessor(a_args, get_common_arg_val<uint32_t>(7));
     const auto ob = TensorAccessor(b_args, get_common_arg_val<uint32_t>(8));
     t1_gather::Gather<NB, IL, ABL, T1B8, T1GMASK> gather;
-#if defined(T1_DIRECT_L1_A) && defined(T1_Q_ORDER) && T1_Q_ORDER == 1
-    // Even qi all route to `a` (L1 direct), so reader never uses c_25 staging.
-    gather.init(tt::CBIndex::c_25, tt::CBIndex::c_27, true);
-#else
-    gather.init(tt::CBIndex::c_25, tt::CBIndex::c_27);
-#endif
 #endif
 #if T1STATS
 #if T1SPLIT
@@ -214,6 +212,15 @@ void kernel_main() {
     cb_push_back(gamma_cb, Kt);
     cb_push_back(beta_cb, Kt);
     if constexpr (NG) cb_push_back(wo_cb, Kt * NG);
+#if T1SPLIT
+#if defined(T1_DIRECT_L1_A) && defined(T1_Q_ORDER) && T1_Q_ORDER == 1
+    // Even qi all route to `a` (L1 direct), so reader never uses c_25 staging.
+    gather.init(tt::CBIndex::c_25, tt::CBIndex::c_27, true);
+#else
+    // Init gather after weight_mcast (which uses write_reg_cmd_buf on sender core).
+    gather.init(tt::CBIndex::c_25, tt::CBIndex::c_27);
+#endif
+#endif
 
     // Row tile (b, x, yt) of z is page ((b * S + x) * St + yt) * Kt + dt (trimul_tail.t1_x_page); z_page is unit u's
     // first row tile.
@@ -263,6 +270,7 @@ void kernel_main() {
     constexpr uint32_t NBAR = IL / RB;
     constexpr uint32_t PRE = T1SPLIT && !T1PRE ? (NBAR < T1ZPRE ? NBAR : T1ZPRE) : 0;
     uint32_t pre = 0;   // barriers of unit u already read
+    [[maybe_unused]] uint32_t last_mk_page = ~0u;
 
     for (uint32_t ui = 0; ui < nunits; ++ui) {
         const uint32_t u = u0 + ui * USTRIDE;
@@ -300,8 +308,12 @@ void kernel_main() {
 #if T1SPLIT
         if constexpr (T1GMASK) {
             const uint32_t scratch = get_write_ptr(mscratch_cb);
-            noc_async_read_page((b * St + xt) * St + yt, mk, scratch);
-            noc_async_read_barrier();
+            const uint32_t mk_pg = (b * St + xt) * St + yt;
+            if (mk_pg != last_mk_page) {
+                noc_async_read_page(mk_pg, mk, scratch);
+                noc_async_read_barrier();
+                last_mk_page = mk_pg;
+            }
             gather.mask(scratch, h * IL);
         }
         const bool next = ui + 1 < nunits;
@@ -325,6 +337,7 @@ void kernel_main() {
 #endif
     }
 #if T1SPLIT
+    gather.fini();
     noc_async_write_barrier();
 #endif
 }

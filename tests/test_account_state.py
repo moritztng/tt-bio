@@ -170,10 +170,14 @@ def test_a_conditioning_memo_is_freed(monkeypatch):
     freed = []
     monkeypatch.setattr(account_state, "free", lambda *ts: freed.extend(ts))
     adaln, layer = object.__new__(T.AdaLN), object.__new__(T.DiffusionTransformerLayer)
+    trans = object.__new__(T.ConditionedTransitionBlock)
     adaln._s_memo, adaln._s_memo_src = ("scale", "bias"), "s"
+    adaln._sig_memo = ("sig", adaln._s_memo)
     layer.s_o, layer._s_o_src = "gate", "s"
-    adaln.drop(), layer.drop()
-    assert freed == ["scale", "bias", "gate"]
-    assert adaln._s_memo is adaln._s_memo_src is layer.s_o is layer._s_o_src is None
-    adaln.drop(), layer.drop()  # nothing kept: nothing to free
-    assert freed == ["scale", "bias", "gate", None]
+    trans._s_o, trans._s_o_src = "tgate", "s"
+    adaln.drop(), layer.drop(), trans.drop()
+    assert freed == ["scale", "bias", "sig", "gate", "tgate"]
+    assert adaln._s_memo is adaln._s_memo_src is adaln._sig_memo is None
+    assert layer.s_o is layer._s_o_src is trans._s_o is trans._s_o_src is None
+    adaln.drop(), layer.drop(), trans.drop()  # nothing kept: nothing to free
+    assert freed == ["scale", "bias", "sig", "gate", "tgate", None, None]

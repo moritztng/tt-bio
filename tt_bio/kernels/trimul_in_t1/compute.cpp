@@ -20,12 +20,12 @@
 #include "api/compute/bcast.h"
 #include "api/compute/matmul.h"
 #include "api/compute/eltwise_binary.h"
+#include "api/compute/eltwise_binary_sfpu.h"
 #include "api/compute/reduce.h"
 #include "api/compute/tile_move_copy.h"
 #include "api/compute/eltwise_unary/sfpu_split_includes.h"
 #include "api/compute/eltwise_unary/eltwise_unary.h"
 #include "api/compute/eltwise_unary/rsqrt.h"
-#include "api/compute/eltwise_binary_sfpu.h"
 #include "../trimul_gin_moved/sigmoid_poly.hpp"
 #include "../trimul_gin_moved/sigmoid_lut2.hpp"
 #include "unit.hpp"
@@ -374,38 +374,6 @@ void kernel_main() {
         sigmoid_tile_init();
 #endif
         if constexpr (MASK) cb_wait_front(m_cb, IL);
-#if T1FGATE
-        static_assert(!MASK && !(RNE & 1) && IL % 2 == 0, "T1FGATE: unmasked, no output RNE, even IL");
-        mm_block_init_short(w_cb, xn_cb, true, 2, 2, QN * Kt);
-        reconfig_data_format(xn_cb, w_cb);
-        pack_reconfig_data_format(out_cb);
-        for (uint32_t q = 0; q < QN; ++q) {
-            const uint32_t ocb = T1SPLIT && !(q & 1) ? out_rd_cb : out_cb;
-            cb_reserve_back(ocb, IL);
-            for (uint32_t il0 = 0; il0 < IL; il0 += 2) {
-                tile_regs_acquire();
-                if constexpr (!(ABL & 4)) {
-                    uint32_t i0 = q * Kt;   // the block's second w row is QN * Kt further: g of the same channel tile
-                    uint32_t i1 = il0;
-                    for (uint32_t k = 0; k < Kt; ++k, ++i0, i1 += IL)
-                        matmul_block(w_cb, xn_cb, i0, i1, 0, true, 2, 2, QN * Kt);
-                }
-                tile_regs_commit();
-                PACK(TTI_SEMWAIT(p_stall::STALL_TDMA | p_stall::STALL_CFG,
-                                 semaphore::t6_sem(semaphore::MATH_PACK), p_stall::STALL_ON_ZERO));
-                PACK(TT_SETC16(DEST_TARGET_REG_CFG_MATH_Offset_ADDR32, ckernel::packer::get_packer_dest_offset()));
-                if constexpr (!(ABL & 512)) {
-                    gate_poly_tile_pack<SIGPOLY, 2>(0);
-                    gate_poly_tile_pack<SIGPOLY, 2>(1);
-                }
-                PACK(TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU));
-                pack_tile<true>(0, ocb, il0);
-                pack_tile<true>(1, ocb, il0 + 1);
-                tile_regs_release();
-            }
-            cb_push_back(ocb, IL);
-        }
-#else
         constexpr uint32_t QORD =
 #ifdef T1_Q_ORDER
             T1_Q_ORDER;
@@ -421,10 +389,64 @@ void kernel_main() {
                 const uint32_t blk = qi >> 2;
                 const uint32_t rem = qi & 3u;
                 return (rem < 2 ? 0 : QN / 2) + blk * 2 + (rem & 1u);
+            } else if constexpr (QORD == 4 && QN % 4 == 0) {
+                // Alternating pairs, b first: (b0, b1, a0, a1, b2, b3, a2, a3) so the final tiles are fast L1 `a` writes.
+                const uint32_t blk = qi >> 2;
+                const uint32_t rem = qi & 3u;
+                return (rem < 2 ? QN / 2 : 0) + blk * 2 + (rem & 1u);
             } else {
                 return qi;
             }
         };
+#if T1FGATE
+        static_assert(!MASK && !(RNE & 1) && IL % 2 == 0, "T1FGATE: unmasked, no output RNE, even IL");
+        mm_block_init_short(w_cb, xn_cb, true, 2, 2, QN * Kt);
+        reconfig_data_format(xn_cb, w_cb);
+        pack_reconfig_data_format(out_cb);
+        for (uint32_t qi = 0; qi < QN; ++qi) {
+            const uint32_t q = map_q(qi);
+            const uint32_t ocb = T1SPLIT && !(qi & 1) ? out_rd_cb : out_cb;
+            cb_reserve_back(ocb, IL);
+            for (uint32_t il0 = 0; il0 < IL; il0 += 2) {
+                tile_regs_acquire();
+                if constexpr (!(ABL & 4)) {
+                    uint32_t i0 = q * Kt;   // the block's second w row is QN * Kt further: g of the same channel tile
+                    uint32_t i1 = il0;
+                    for (uint32_t k = 0; k < Kt; ++k, ++i0, i1 += IL)
+                        matmul_block(w_cb, xn_cb, i0, i1, 0, true, 2, 2, QN * Kt);
+                }
+                tile_regs_commit();
+#ifdef T1_PSIG_NOSTALL
+                PACK(TTI_SEMWAIT(p_stall::STALL_TDMA | p_stall::STALL_CFG | p_stall::STALL_SFPU,
+                                 semaphore::t6_sem(semaphore::MATH_PACK), p_stall::STALL_ON_ZERO));
+                PACK(TT_SETC16(DEST_TARGET_REG_CFG_MATH_Offset_ADDR32, ckernel::packer::get_packer_dest_offset()));
+                if constexpr (!(ABL & 512)) {
+                    if constexpr (SIGPOLY == 4) {
+                        if (qi == 0 && il0 == 0) gate_lut2z60_init_pack();
+                        gate_lut2z_tiles_pack_nostall<2, 2>(0);
+                    } else {
+                        if (qi == 0 && il0 == 0) sigmoid_poly_pack_init<SIGPOLY>();
+                        gate_poly_tiles_pack_nostall<SIGPOLY, 2, 2, false>(0);
+                    }
+                }
+                PACK(TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU));
+#else
+                PACK(TTI_SEMWAIT(p_stall::STALL_TDMA | p_stall::STALL_CFG,
+                                 semaphore::t6_sem(semaphore::MATH_PACK), p_stall::STALL_ON_ZERO));
+                PACK(TT_SETC16(DEST_TARGET_REG_CFG_MATH_Offset_ADDR32, ckernel::packer::get_packer_dest_offset()));
+                if constexpr (!(ABL & 512)) {
+                    gate_poly_tile_pack<SIGPOLY, 2>(0);
+                    gate_poly_tile_pack<SIGPOLY, 2>(1);
+                }
+                PACK(TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU));
+#endif
+                pack_tile<true>(0, ocb, il0);
+                pack_tile<true>(1, ocb, il0 + 1);
+                tile_regs_release();
+            }
+            cb_push_back(ocb, IL);
+        }
+#else
         auto emit_g = [&](uint32_t q, bool first_g) {
             pack_reconfig_data_format(g_cb);
             cb_reserve_back(g_cb, IL);
