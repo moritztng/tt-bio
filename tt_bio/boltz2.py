@@ -3301,14 +3301,21 @@ class ConfidenceHeads(nn.Module):
         # Compute the gPDE and giPDE
         pde = pair_dev["pde"] if pair_dev is not None else compute_aggregated_metric(
             pde_logits, end=32)
-        pred_distogram_prob = nn.functional.softmax(
-            pred_distogram_logits, dim=-1
-        ).repeat_interleave(multiplicity, 0)
-        contacts = torch.zeros((1, 1, 1, 64), dtype=pred_distogram_prob.dtype).to(
-            pred_distogram_prob.device
-        )
-        contacts[:, :, :, :20] = 1.0
-        prob_contact = (pred_distogram_prob * contacts).sum(-1)
+        if pair_dev is not None and "prob_contact" in pair_dev:
+            prob_contact = (
+                pair_dev["prob_contact"]
+                if multiplicity == 1
+                else pair_dev["prob_contact"].repeat_interleave(multiplicity, 0)
+            )
+        else:
+            pred_distogram_prob = nn.functional.softmax(
+                pred_distogram_logits, dim=-1
+            ).repeat_interleave(multiplicity, 0)
+            contacts = torch.zeros((1, 1, 1, 64), dtype=pred_distogram_prob.dtype).to(
+                pred_distogram_prob.device
+            )
+            contacts[:, :, :, :20] = 1.0
+            prob_contact = (pred_distogram_prob * contacts).sum(-1)
         token_pad_mask = feats["token_pad_mask"].repeat_interleave(multiplicity, 0)
         token_pad_pair_mask = (
             token_pad_mask.unsqueeze(-1)
@@ -5286,7 +5293,7 @@ class ConfidenceModule(nn.Module):
         self,
         s_inputs,  # Float['b n ts']
         s,  # Float['b n ts']
-        z,  # Float['b n n tz']
+        z,  # Float['b n n tz'] or None when z_device + device distogram own every reader
         x_pred,  # Float['bm m 3']
         feats,
         pred_distogram_logits,
@@ -5294,25 +5301,39 @@ class ConfidenceModule(nn.Module):
         run_sequentially=False,
         use_kernels: bool = False,
         z_device=None,
+        distogram_module=None,
+        contact_tt=None,
     ):
         if run_sequentially and multiplicity > 1:
-            assert z.shape[0] == 1, "Not supported with batch size > 1"
+            assert s.shape[0] == 1, "Not supported with batch size > 1"
+            owned_contact_tt = None
+            if contact_tt is None and distogram_module is not None and z_device is not None:
+                heads_dev = self._tt_heads_device(1)
+                if heads_dev is not None:
+                    owned_contact_tt = heads_dev.contact_from_z(z_device[0], distogram_module)
+                    contact_tt = owned_contact_tt
             out_dicts = []
-            for sample_idx in range(multiplicity):
-                out_dicts.append(  # noqa: PERF401
-                    self.forward(
-                        s_inputs,
-                        s,
-                        z,
-                        x_pred[sample_idx : sample_idx + 1],
-                        feats,
-                        pred_distogram_logits,
-                        multiplicity=1,
-                        run_sequentially=False,
-                        use_kernels=use_kernels,
-                        z_device=z_device,
+            try:
+                for sample_idx in range(multiplicity):
+                    out_dicts.append(  # noqa: PERF401
+                        self.forward(
+                            s_inputs,
+                            s,
+                            z,
+                            x_pred[sample_idx : sample_idx + 1],
+                            feats,
+                            pred_distogram_logits,
+                            multiplicity=1,
+                            run_sequentially=False,
+                            use_kernels=use_kernels,
+                            z_device=z_device,
+                            distogram_module=distogram_module if contact_tt is None else None,
+                            contact_tt=contact_tt,
+                        )
                     )
-                )
+            finally:
+                if owned_contact_tt is not None:
+                    tenstorrent.free(owned_contact_tt)
 
             out_dict = {}
             for key in out_dicts[0]:
@@ -5355,7 +5376,7 @@ class ConfidenceModule(nn.Module):
         mask = feats["token_pad_mask"].repeat_interleave(multiplicity, 0)
         pair_mask = mask[:, :, None] * mask[:, None, :]
 
-        seq_len = z.shape[1]
+        seq_len = s.shape[1]
         s = s.repeat_interleave(multiplicity, 0)
 
         pair_device = self._tt_pair_device(z_device, multiplicity)
@@ -5404,10 +5425,18 @@ class ConfidenceModule(nn.Module):
 
         pair_dev = None
         if keep_z:
-            # `z` is the device tensor, not a host one: the heads read it in place and hand back
-            # the three [1, n, n] reductions that are all anyone downstream wants.
-            pair_dev = heads_device(z, feats["asym_id"], conf_heads_bins(heads_device, mask),
-                                    seq_len, int(z.shape[1]))
+            owned_contact_tt = None
+            if contact_tt is None and distogram_module is not None and z_device is not None:
+                owned_contact_tt = heads_device.contact_from_z(z_device[0], distogram_module)
+                contact_tt = owned_contact_tt
+            try:
+                # `z` is the device tensor, not a host one: the heads read it in place and hand back
+                # the [1, n, n] reductions that are all anyone downstream wants.
+                pair_dev = heads_device(z, feats["asym_id"], conf_heads_bins(heads_device, mask),
+                                        seq_len, int(z.shape[1]), contact_tt=contact_tt)
+            finally:
+                if owned_contact_tt is not None:
+                    tenstorrent.free(owned_contact_tt)
             z = None
 
         out_dict = {}
@@ -6119,9 +6148,12 @@ class Boltz2(nn.Module):
         diffusion_samples: int = 1,
         max_parallel_samples: Optional[int] = None,
         run_confidence_sequentially: bool = False,
+        need_z: bool = True,
+        need_pdistogram: bool = True,
     ) -> dict[str, Tensor]:
         steps = self._fold_steps(feats, recycling_steps, num_sampling_steps, diffusion_samples,
-                                 max_parallel_samples, run_confidence_sequentially)
+                                 max_parallel_samples, run_confidence_sequentially,
+                                 need_z=need_z, need_pdistogram=need_pdistogram)
         try:
             sample_kwargs = next(steps)
             while True:
@@ -6137,6 +6169,8 @@ class Boltz2(nn.Module):
         feats_list: list,
         recycling_steps: int = 0,
         num_sampling_steps: Optional[int] = None,
+        need_z: bool = True,
+        need_pdistogram: bool = True,
     ) -> list:
         """Several folds, one sample each, with ONE diffusion rollout for all of them.
 
@@ -6147,10 +6181,12 @@ class Boltz2(nn.Module):
         output per fold, in order.
         """
         if len(feats_list) == 1:
-            return [self.forward(feats_list[0], recycling_steps, num_sampling_steps)]
+            return [self.forward(feats_list[0], recycling_steps, num_sampling_steps,
+                                 need_z=need_z, need_pdistogram=need_pdistogram)]
         assert self.use_tenstorrent and self.run_trunk_and_structure and not self.skip_run_structure \
             and not self.affinity_prediction, "forward_many: the device structure path, no affinity"
-        runs = [self._fold_steps(f, recycling_steps, num_sampling_steps, 1, None, False) for f in feats_list]
+        runs = [self._fold_steps(f, recycling_steps, num_sampling_steps, 1, None, False,
+                                 need_z=need_z, need_pdistogram=need_pdistogram) for f in feats_list]
         kws = [next(r) for r in runs]
         stack = tenstorrent.stack_structures
         k0 = kws[0]
@@ -6202,6 +6238,8 @@ class Boltz2(nn.Module):
         diffusion_samples: int,
         max_parallel_samples: Optional[int],
         run_confidence_sequentially: bool,
+        need_z: bool = True,
+        need_pdistogram: bool = True,
     ):
         """One fold as a generator: it yields the sampler's arguments and resumes with its output, so
         `forward` runs the sampler at once and `forward_many` can run several folds' in one rollout."""
@@ -6324,12 +6362,33 @@ class Boltz2(nn.Module):
             and _device_confidence()
             and tenstorrent.PairAssemblyDevice.supports_confidence(self.confidence_module)
         )
+        # When every consumer of the trunk's pair tensor runs on device and the caller did not
+        # ask for `z` or `pdistogram` on host, compute the distogram contact probability on the
+        # card (riding ConfidenceHeadsDevice's CH_CONTACT channel) and skip downloading the
+        # 134 MB [1, n, n, token_z] tensor altogether.
+        device_distogram = (
+            device_confidence
+            and not need_pdistogram
+            and (diffusion_samples == 1 or run_confidence_sequentially)
+            and self.distogram_module.num_distograms == 1
+            and self.distogram_module.num_bins >= 20
+            and self.confidence_module._tt_heads_device(1) is not None
+        )
+        skip_z_download = (
+            use_resident_trunk
+            and (device_conditioning or self.skip_run_structure)
+            and (not self.confidence_prediction or (device_confidence and device_distogram))
+            and not need_z
+            and not need_pdistogram
+            and not self.affinity_prediction
+        )
         device_z = None
         if use_resident_trunk:
             _trunk = self._tt_trunk_module()
             s, z = _trunk(s_inputs, s_init, z_init, feats, recycling_steps,
                           z_init_build=z_init_build, progress_fn=_pfn,
-                          keep_device_z=device_conditioning or device_confidence)
+                          keep_device_z=device_conditioning or device_confidence,
+                          download_z=not skip_z_download)
             if device_conditioning or device_confidence:
                 # Taken once and owned here, because two stages read it: the diffusion
                 # conditioning before the sampler and the confidence head after it.
@@ -6386,7 +6445,11 @@ class Boltz2(nn.Module):
                     use_kernels=self.use_kernels,
                 )
 
-        pdistogram = self.distogram_module(z)
+        pdistogram = (
+            None
+            if (device_distogram or (z is None and not need_pdistogram))
+            else self.distogram_module(z)
+        )
         dict_out = {
             "pdistogram": pdistogram,
             "s": s,
@@ -6405,7 +6468,7 @@ class Boltz2(nn.Module):
                 z_to_p, token_trans_bias = self._tt_cond_module()(
                     device_z[0], relative_position_encoding
                     if relative_position_encoding is not None else (self.rel_pos, feats),
-                    z.shape[1], device_z[1], keep_z_to_p=pair_dev is not None,
+                    s.shape[1], device_z[1], keep_z_to_p=pair_dev is not None,
                 )
                 q, c, to_keys, atom_enc_bias, atom_dec_bias = (
                     self.diffusion_conditioning.forward_atoms(
@@ -6468,7 +6531,7 @@ class Boltz2(nn.Module):
                 self.confidence_module(
                     s_inputs=s_inputs.detach(),
                     s=s.detach(),
-                    z=z.detach(),
+                    z=None if z is None else z.detach(),
                     x_pred=(
                         dict_out["sample_atom_coords"].detach()
                         if not self.skip_run_structure
@@ -6476,7 +6539,9 @@ class Boltz2(nn.Module):
                     ),
                     feats=feats,
                     pred_distogram_logits=(
-                        dict_out["pdistogram"][
+                        None
+                        if dict_out["pdistogram"] is None
+                        else dict_out["pdistogram"][
                             :, :, :, 0
                         ].detach()  # TODO only implemented for 1 distogram
                     ),
@@ -6484,6 +6549,7 @@ class Boltz2(nn.Module):
                     run_sequentially=run_confidence_sequentially,
                     use_kernels=self.use_kernels,
                     z_device=device_z if device_confidence else None,
+                    distogram_module=self.distogram_module if device_distogram else None,
                 )
             )
             _dram_peak(f"confidence done [samples={diffusion_samples}]")
@@ -6709,6 +6775,8 @@ class Boltz2(nn.Module):
             The prediction dictionary.
         """
         try:
+            need_z = bool(self.predict_args.get("need_z", False))
+            need_pdistogram = "pdistogram" in self.predict_args.get("keys_dict_out", ())
             out = self(
                 batch,
                 recycling_steps=self.predict_args["recycling_steps"],
@@ -6716,6 +6784,8 @@ class Boltz2(nn.Module):
                 diffusion_samples=self.predict_args["diffusion_samples"],
                 max_parallel_samples=self.predict_args["max_parallel_samples"],
                 run_confidence_sequentially=True,
+                need_z=need_z,
+                need_pdistogram=need_pdistogram,
             )
             return self._pred_dict(batch, out)
         except RuntimeError as e:  # catch out of memory exceptions
@@ -6730,8 +6800,11 @@ class Boltz2(nn.Module):
     def predict_many(self, batches: list) -> list:
         """`predict_step` for several one-sample folds whose diffusion runs as one batch (`forward_many`)."""
         assert self.predict_args["diffusion_samples"] == 1, "predict_many folds one sample per input"
+        need_z = bool(self.predict_args.get("need_z", False))
+        need_pdistogram = "pdistogram" in self.predict_args.get("keys_dict_out", ())
         outs = self.forward_many(batches, recycling_steps=self.predict_args["recycling_steps"],
-                                 num_sampling_steps=self.predict_args["sampling_steps"])
+                                 num_sampling_steps=self.predict_args["sampling_steps"],
+                                 need_z=need_z, need_pdistogram=need_pdistogram)
         return [self._pred_dict(b, o) for b, o in zip(batches, outs)]
 
     def _pred_dict(self, batch: dict[str, Tensor], out: dict) -> dict:
