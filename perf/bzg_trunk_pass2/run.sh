@@ -58,5 +58,18 @@ flock /tmp/bzg-chip-$chip.lock taskset -c $chip,$((chip + 32)) timeout 5400 \
     exit $?
 fi
 
+if [[ $mode == py ]]; then
+    script=${1:?script name under perf/bzg_trunk_pass2}
+    tag=${2:?output tag}
+    shift 2
+    "$ssh33" "set -euo pipefail
+export TT_VISIBLE_DEVICES=$chip TT_BIO_CACHE=/home/ttuser/bzg/cache BOLTZ_CACHE=/home/ttuser/bzg/cache OMP_NUM_THREADS=2
+export TT_METAL_CACHE=$root/metal-cache PATH=/home/ttuser/bzg/env/bin:\$PATH
+cd $tree
+flock /tmp/bzg-chip-$chip.lock taskset -c $chip,$((chip + 32)) timeout 5400 \
+  python3 perf/bzg_trunk_pass2/$script --out $root/out/$tag.json $*"
+    exit $?
+fi
+
 echo "Unknown mode: $mode" >&2
 exit 2
