@@ -287,7 +287,8 @@ BH_LEVERS_NORMAL = LEVERS_NORMAL | {"triatt_tail", "adaln_mod", "transition_ws",
                                    "ws_l1dest", "ws_psilu", "ws_lut2", "dit_shoist", "adaln_at", "triatt_tail_t_pipe",
                                    "triatt_ln_b8", "triatt_ln_b8g", "transition_b8", "triatt_sdpa_tail", "dit_gres",
                                    "dit_gres_n3", "dit_qbox", "dit_shard", "dit_fc123g", "atom_mod", "dit_tl1",
-                                   "dit_cond_l1", "dit_act_l1", "pair_ln", "pair_ln_hm", "apb_qkvf_bf16"}
+                                   "dit_cond_l1", "dit_act_l1", "pair_ln", "pair_ln_hm", "apb_qkvf_bf16",
+                                   "dit_hifi2", "dit_mask8", "dit_w8"}
 # atom_l1 + dit_chunk + dit_fc123g + dit_hifi2 + dit_mask8 + dit_shard + small_mm (f_h2 stack, with _dit_fc123g_kb
 # L1-budget K-block sizing so 5-sample BH diffusion fits at bw=2 <= 900 KB): clean p150a 512 x 1 fast, 4 in-process
 # pairs at AICLK 1350 MHz, -0.716 s (-6.9%) median (bh_p150a_ab/f_h2, spd-m-boltz2-7, 2026-12-09). 43/44-fold fast
@@ -310,11 +311,18 @@ BH_LEVERS_NORMAL = LEVERS_NORMAL | {"triatt_tail", "adaln_mod", "transition_ws",
 # Benchlocked 6-pair interleaved ABBA on cdk2x2_512, AICLK min median 1312-1325 MHz: -0.443 s/fold on top of the
 # rest of fast and -0.697 s/fold against normal (roughly double what fast bought before), moving the page cell
 # 0.375 A CA. The same three FAILED the stricter normal bar as one block (run7/n_prec: DockQ -0.0077
-# [-0.0176, -0.0001] excludes 0, pose median 1.587 A vs a 1.564 A floor), so they are fast-only until the split
-# grade (run9: triatt_lofi alone vs dit_hifi2+dit_mask8+dit_w8) says which half carries the cost.
+# [-0.0176, -0.0001] excludes 0, pose median 1.587 A vs a 1.564 A floor), so the split grade (run9) priced the two
+# halves separately against the same base and only the token-DiT half entered normal; see the normal grade below.
+# dit_hifi2 + dit_mask8 + dit_w8 in BH_LEVERS_NORMAL (n_w8, 2026-12-17): token-DiT weights cached as bfloat8_b with
+# its matmuls and mask at HiFi2/bfp8. 44-fold BH normal grade against 659e18c1f normal (11 complexes x seeds
+# 101-104, 5 samples, qb2 p300c, run9/n_w8 vs run6/m62): PASS, 0 failed/non-finite, DockQ -0.0039
+# [-0.0150, +0.0044], CA-lDDT -0.0023 [-0.0061, +0.0027], pLDDT -0.0018 (worst complex -0.006), ipTM +0.0462,
+# docking 24/44 both arms, same-seed pose median 1.276 A against a 1.564 A A/A seed floor. Worth -0.246 s of
+# 200-step diffusion replay (2.299 -> 2.062 s, probe_v4_all on cdk2x2_512 at AICLK 1331-1350 MHz). triatt_lofi
+# stays fast-only: stacked on top of this set it is what pushed the normal grade off the bar (DockQ -0.0039 ->
+# -0.0077, pose 1.276 -> 1.587 A), so normal takes the token-DiT half and not the pair-stream one.
 BH_LEVERS_FAST = BH_LEVERS_NORMAL | {"acc_off", "trimul_bres_bh", "opm_b8", "trimul_gin", "ie_dev",
-                                     "dit_chunk", "dit_hifi2", "dit_mask8", "small_mm",
-                                     "triatt_lofi", "dit_w8", "dit_qkvf_h2"}
+                                     "dit_chunk", "small_mm", "triatt_lofi", "dit_qkvf_h2"}
 
 
 def _under_levers(method):
