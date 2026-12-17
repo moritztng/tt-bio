@@ -60,6 +60,12 @@ ARMS = {
     "b8": ("HiFi4", False, False, None, None, True, {"_mask": "bfp8"}),
     "b8_nomask": ("HiFi4", False, False, None, None, True, {"_mask": "bfp8", "ABLATE_MASK_READ": "1"}),
     "b8_lofi": ("LoFi", False, False, None, None, True, {"_mask": "bfp8"}),
+    # with the bias bfp8 the call is near the compute floor, so the box plan matters again: q128 doubles the
+    # number of units (8 x 16 x 4 = 512 over 110 cores, 93 % wave efficiency vs 78 %) at the same bias bytes.
+    "b8_hifi2": ("HiFi2", False, False, None, None, True, {"_mask": "bfp8"}),
+    "b8_q128": ("HiFi4", False, False, 128, None, True, {"_mask": "bfp8"}),
+    "b8_q128k512": ("HiFi4", False, False, 128, 512, True, {"_mask": "bfp8"}),
+    "b8_q128_hifi2": ("HiFi2", False, False, 128, None, True, {"_mask": "bfp8"}),
 }
 
 
