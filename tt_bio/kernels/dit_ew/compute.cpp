@@ -75,6 +75,7 @@ ALWI void ew_lut2_tile(uint32_t idst) {
 void kernel_main() {
     constexpr uint32_t MODE = get_compile_time_arg_val(0); // 0=SIG, 1=SIG_MUL, 2=SILU_MUL3
     constexpr uint32_t BLK = get_compile_time_arg_val(1);
+    constexpr uint32_t FAST_SIG = get_compile_time_arg_val(2); // 0=exact SFPU, 1=lut2
     const uint32_t nt = get_arg_val<uint32_t>(0);
     constexpr uint32_t cb0 = tt::CBIndex::c_0, cb1 = tt::CBIndex::c_1, cb2 = tt::CBIndex::c_2;
     constexpr uint32_t cb_t0 = tt::CBIndex::c_24, cb_t1 = tt::CBIndex::c_25;
@@ -83,14 +84,16 @@ void kernel_main() {
     if constexpr (MODE == 0) {
         unary_op_init_common(cb0, cb_o);
         copy_tile_to_dst_init_short(cb0);
-        ew_lut2_init();
+        if constexpr (FAST_SIG) ew_lut2_init();
+        else sigmoid_tile_init();
         for (uint32_t i = 0; i < nt; i += BLK) {
             const uint32_t n = (nt - i < BLK) ? (nt - i) : BLK;
             cb_wait_front(cb0, n);
             tile_regs_acquire();
             for (uint32_t j = 0; j < n; ++j) {
                 copy_tile(cb0, j, j);
-                ew_lut2_tile<false>(j);
+                if constexpr (FAST_SIG) ew_lut2_tile<false>(j);
+                else sigmoid_tile(j);
             }
             tile_regs_commit();
             cb_pop_front(cb0, n);
@@ -102,16 +105,18 @@ void kernel_main() {
         }
     } else if constexpr (MODE == 1) {
         binary_op_init_common(cb1, cb0, cb_o);
-        ew_lut2_init();
+        if constexpr (FAST_SIG) ew_lut2_init();
         for (uint32_t i = 0; i < nt; i += BLK) {
             const uint32_t n = (nt - i < BLK) ? (nt - i) : BLK;
             cb_wait_front(cb0, n);
             cb_reserve_back(cb_t0, n);
             tile_regs_acquire();
             copy_tile_to_dst_init_short(cb0);
+            if constexpr (!FAST_SIG) sigmoid_tile_init();
             for (uint32_t j = 0; j < n; ++j) {
                 copy_tile(cb0, j, j);
-                ew_lut2_tile<false>(j);
+                if constexpr (FAST_SIG) ew_lut2_tile<false>(j);
+                else sigmoid_tile(j);
             }
             tile_regs_commit();
             cb_pop_front(cb0, n);
@@ -136,16 +141,18 @@ void kernel_main() {
         }
     } else {
         binary_op_init_common(cb0, cb1, cb_o);
-        ew_lut2_init();
+        if constexpr (FAST_SIG) ew_lut2_init();
         for (uint32_t i = 0; i < nt; i += BLK) {
             const uint32_t n = (nt - i < BLK) ? (nt - i) : BLK;
             cb_wait_front(cb0, n);
             cb_reserve_back(cb_t0, n);
             tile_regs_acquire();
             copy_tile_to_dst_init_short(cb0);
+            if constexpr (!FAST_SIG) silu_tile_init();
             for (uint32_t j = 0; j < n; ++j) {
                 copy_tile(cb0, j, j);
-                ew_lut2_tile<true>(j);
+                if constexpr (FAST_SIG) ew_lut2_tile<true>(j);
+                else silu_tile(j);
             }
             tile_regs_commit();
             cb_pop_front(cb0, n);

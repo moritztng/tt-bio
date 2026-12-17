@@ -29,7 +29,7 @@ def _ok(t, shape=None):
             and (shape is None or tuple(t.padded_shape) == shape))
 
 
-def _build(dev, mode: int, nt: int, t0, t1, t2, out):
+def _build(dev, mode: int, nt: int, t0, t1, t2, out, fast: bool = False):
     gs = dev.compute_with_storage_grid_size()
     gx, gy = int(gs.x), int(gs.y)
     nc = gx * gy
@@ -66,7 +66,7 @@ def _build(dev, mode: int, nt: int, t0, t1, t2, out):
     )
     cp = ttnn.KernelDescriptor(
         kernel_source=str(KERNEL_DIR / "compute.cpp"), source_type=src, core_ranges=crs,
-        compile_time_args=[mode, _BLK], runtime_args=cp_rt,
+        compile_time_args=[mode, _BLK, int(bool(fast))], runtime_args=cp_rt,
         config=ttnn.ComputeConfigDescriptor(
             math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False, fp32_dest_acc_en=False,
         ),
@@ -74,7 +74,7 @@ def _build(dev, mode: int, nt: int, t0, t1, t2, out):
     return {"kernels": [rd, wr, cp], "cbs": cbs}
 
 
-def _launch(mode: int, t0, t1, t2, memory_config=None, out=None):
+def _launch(mode: int, t0, t1, t2, memory_config=None, out=None, fast: bool = False):
     dev = t0.device()
     if dev.arch() == ttnn.Arch.WORMHOLE_B0 or _ops.declines_under_tape("dit_ew"):
         STATS[1] += 1
@@ -96,11 +96,11 @@ def _launch(mode: int, t0, t1, t2, memory_config=None, out=None):
     elif not _ok(out, ps):
         STATS[1] += 1
         return None
-    key = (dev.id(), mode, nt, t0.memory_config().buffer_type, t1.memory_config().buffer_type,
+    key = (dev.id(), mode, nt, bool(fast), t0.memory_config().buffer_type, t1.memory_config().buffer_type,
            t2.memory_config().buffer_type, out.memory_config().buffer_type)
     entry = _CACHE.get(key)
     if entry is None:
-        entry = _CACHE[key] = _build(dev, mode, nt, t0, t1, t2, out)
+        entry = _CACHE[key] = _build(dev, mode, nt, t0, t1, t2, out, fast=fast)
     rd, wr, cp = entry["kernels"]
     rd.common_runtime_args = [t0.buffer_address(), t1.buffer_address(), t2.buffer_address()]
     wr.common_runtime_args = [out.buffer_address()]
@@ -111,13 +111,13 @@ def _launch(mode: int, t0, t1, t2, memory_config=None, out=None):
     return out
 
 
-def sigmoid(x, memory_config=None):
-    return _launch(0, x, x, x, memory_config=memory_config)
+def sigmoid(x, memory_config=None, fast: bool = True):
+    return _launch(0, x, x, x, memory_config=memory_config, fast=fast)
 
 
-def sig_mul(a, g, memory_config=None, out=None):
-    return _launch(1, g, a, a, memory_config=memory_config, out=out)
+def sig_mul(a, g, memory_config=None, out=None, fast: bool = False):
+    return _launch(1, g, a, a, memory_config=memory_config, out=out, fast=fast)
 
 
-def silu_mul3(g, a, b, memory_config=None, out=None):
-    return _launch(2, g, a, b, memory_config=memory_config, out=out)
+def silu_mul3(g, a, b, memory_config=None, out=None, fast: bool = False):
+    return _launch(2, g, a, b, memory_config=memory_config, out=out, fast=fast)

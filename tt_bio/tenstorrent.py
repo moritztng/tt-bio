@@ -1138,7 +1138,7 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
           "dit_cond_jit", "relp_gather", "apb_cat", "dit_qkvf", "trimul_bres", "atomp_dev", "ie_dev", "lm_qk_chain",
           "lm_gate_ng", "lm_sdpa_stock", "lm_ln_stock", "lm_k64", "lm_linear", "triatt_hifi2", "dit_cond_jcat", "triatt_lofi", "triatt_k1", "ef2_atom_rope", "trunk_hifi2", "dit_sigf32",
           "triatt_ln_b8", "triatt_ln_b8g", "trimul_t1w8", "atom_l1", "trimul_gin_w8", "dit_l1", "opm_b8cfg", "trimul_bres_bh", "ws_psilu",
-            "trimul_t2fold", "dit_mask8", "trimul_bres_b8", "ws_b8_plain", "dit_shard", "dit_shoist_mm", "dit_step_mm", "dit_fc123g", "dit_tl1", "dit_cond_grid", "dit_cond_l1", "dit_act_l1", "dit_ew_lut2", "dit_adaln_row", "trimul_t1_psig", "trimul_t2_psig", "pz_device", "dit_mod16", "pair_mm_tr", "triatt_q10", "bres_ta_hifi3", "pair_block", "pair_tail",
+            "trimul_t2fold", "dit_mask8", "trimul_bres_b8", "ws_b8_plain", "dit_shard", "dit_shoist_mm", "dit_step_mm", "dit_fc123g", "dit_tl1", "dit_cond_grid", "dit_cond_l1", "dit_act_l1", "dit_ew_lut2", "dit_ew_exact", "dit_adaln_row", "trimul_t1_psig", "trimul_t2_psig", "pz_device", "dit_mod16", "pair_mm_tr", "triatt_q10", "bres_ta_hifi3", "pair_block", "pair_tail",
            "pair_bias_rms", "pair_write_res", "dit_cond_steps", "trimul_bres_hifi2", "pair_tail_small", "pair_bf16z",
            "pair_tail_cm", "pair_batch", "pair_block_hifi2", "trimul_t1g8", "trimul_tail_hifi2", "pair_bfp8z",
            "trimul_t1_fgate", "trimul_t1_fgmask", "trimul_t1b8_near", "pair_x8", "pair_x8t", "tok_recycle_mm", "tok_w8", "trimul_x8", "ws_ln_resid", "dit_pad_short", "bg_featproc", "ef2_msa_ffn", "ef2_opm_proj",
@@ -1187,7 +1187,7 @@ UNGRADED_LEVERS = frozenset({"atom_mod", "triatt_tail_pg", "trimul_t1b8_near", "
                              "trimul_t1_stats", "trimul_t1_stats2", "pair_bias_fuse", "small_mm",
                              "pz_rows_dev", "trimul_t1_il4", "trimul_t1_il4g", "trimul_t2_wmc", "ws_hsplit_wmc", "ws_hsplit_seed", "ws_hsplit_mmred", "triatt_tail_wmc",
                              "dit_mmgate", "triatt_tail_t_pipe", "apb_sdpa", "apb_qkvf", "triatt_stream", "triatt_pack_grid", "pair_recycle",
-                             "dit_cond_l1", "dit_act_l1", "dit_ew_lut2", "dit_adaln_row"})
+                             "dit_cond_l1", "dit_act_l1", "dit_ew_lut2", "dit_ew_exact", "dit_adaln_row"})
 # trimul_gin is fast-only. Fast grade (fast vs fast+trimul_gin, Wormhole, 9DBP/9W89/9W8A, 21 paired folds)
 # PASS: docking 5/21 -> 9/21, every CI covers 0 or sits on the better side. Normal grade against stack6
 # (23 paired folds) FAIL on dockq, lddt_ca and irmsd. The loss is two 9W8A cold folds, where stack6 lands
@@ -15933,7 +15933,9 @@ class AttentionPairBias(Module):
             if _FAST_MODE:
                 o = ttnn.typecast(o, ttnn.bfloat16)
             if l1_o:
-                o_lut = _dit_ew.sig_mul(o, g, memory_config=ttnn.L1_MEMORY_CONFIG) if lever("dit_ew_lut2") else None
+                _ew_lut = lever("dit_ew_lut2")
+                o_lut = (_dit_ew.sig_mul(o, g, memory_config=ttnn.L1_MEMORY_CONFIG, fast=_ew_lut)
+                         if (_ew_lut or lever("dit_ew_exact")) else None)
                 if o_lut is not None:
                     ttnn.deallocate(o)
                     o = o_lut
@@ -18613,8 +18615,9 @@ class ConditionedTransitionBlock(Module):
                 memory_config=mc,
             )
             ttnn.deallocate(a)
-            b = (_dit_ew.silu_mul3(gates, a_swish, a_b, memory_config=mc)
-                 if lever("dit_ew_lut2") and mc == ttnn.L1_MEMORY_CONFIG else None)
+            _ew_lut = lever("dit_ew_lut2")
+            b = (_dit_ew.silu_mul3(gates, a_swish, a_b, memory_config=mc, fast=_ew_lut)
+                 if (_ew_lut or lever("dit_ew_exact")) and mc == ttnn.L1_MEMORY_CONFIG else None)
             if b is not None:
                 ttnn.deallocate(gates)
                 ttnn.deallocate(a_swish)
