@@ -75,6 +75,13 @@ ABL_SETTINGS: list[tuple[str, dict]] = [
 ]
 
 
+#: Fidelity arms. The kernel takes its `(fidelity, approx, fp32_acc, full_sync)` as the `ckc` argument
+#: of the live call, so an arm here is one argument swap, no lever and no rebuild of the model: it
+#: prices the projection's fidelity exactly where the fold runs it. These change values by design,
+#: so each reports its relative RMS against the base arm's outputs instead of bit-exactness.
+FID_ARMS = ["base", "HiFi2", "LoFi", "HiFi4"]
+
+
 def _sequence(path: Path) -> str:
     for line in path.read_text().splitlines():
         if "sequence:" in line:
@@ -87,6 +94,8 @@ def main() -> int:
     ap.add_argument("--batch", type=int, default=1)
     ap.add_argument("--burn-s", type=float, default=3.0)
     ap.add_argument("--call", type=int, default=3, help="which _launch call to sweep on")
+    ap.add_argument("--fid", action="store_true",
+                    help="sweep the projection's MathFidelity on the live call (changes values)")
     ap.add_argument("--abl", action="store_true",
                     help="sweep the kernel's stage-skip masks instead of its schedule knobs (timing only)")
     ap.add_argument("--out", required=True)
@@ -122,11 +131,21 @@ def main() -> int:
 
     _launch = TL._launch
     seen = {"n": 0, "done": False}
-    settings = ABL_SETTINGS if a.abl else SETTINGS
+    settings = [(n, {}) for n in FID_ARMS] if a.fid else (ABL_SETTINGS if a.abl else SETTINGS)
     KNOBS = sorted({k for _, d in settings for k in d})
 
     def host_of(outs):
         return [ttnn.to_torch(o).clone() for o in outs]
+
+    def rel_rms(h, base):
+        out = []
+        for p_, q_ in zip(h, base):
+            if p_.shape != q_.shape:
+                out.append(None)
+                continue
+            p64, q64 = p_.double(), q_.double()
+            out.append(round(float((p64 - q64).pow(2).mean().sqrt() / q64.pow(2).mean().sqrt()), 6))
+        return out
 
     def sweep(args, kw):
         saved = {k: getattr(TL, k) for k in KNOBS}
@@ -137,6 +156,11 @@ def main() -> int:
             for k, v in knobs.items():
                 setattr(TL, k, v)
             row = dict(setting=name, knobs={k: str(v) for k, v in knobs.items()})
+            args = list(args)
+            if a.fid:
+                # args[6] is the live `ckc` tuple (fidelity, approx, fp32_acc, full_sync).
+                args[6] = base_ckc if name == "base" else (getattr(ttnn.MathFidelity, name),) + tuple(base_ckc[1:])
+                row["ckc"] = [str(v) for v in args[6]]
             try:
                 r = _launch(*args, **kw)
                 ttnn.synchronize_device(dev)
@@ -150,6 +174,8 @@ def main() -> int:
                     else:
                         row["bit_exact_vs_base"] = all(
                             p.shape == q.shape and torch.equal(p, q) for p, q in zip(h, base_host))
+                        if not row["bit_exact_vs_base"]:
+                            row["rel_rms_vs_base"] = rel_rms(h, base_host)
                     time.sleep(0.5)
                     n, t0 = 0, time.perf_counter()
                     while time.perf_counter() - t0 < a.burn_s:
@@ -172,9 +198,13 @@ def main() -> int:
         for k in KNOBS:
             setattr(TL, k, saved[k])
 
+    base_ckc = None
+
     def wrap(*args, **kw):
+        nonlocal base_ckc
         seen["n"] += 1
         if seen["n"] == a.call and not seen["done"]:
+            base_ckc = tuple(args[6])
             seen["done"] = True
             sweep(args, kw)
         return _launch(*args, **kw)
@@ -212,11 +242,11 @@ def main() -> int:
     out["finished"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     flush()
 
-    ok = [r for r in out["rows"] if r.get("ms_per_call") and (a.abl or r.get("bit_exact_vs_base"))]
+    ok = [r for r in out["rows"] if r.get("ms_per_call") and (a.abl or a.fid or r.get("bit_exact_vs_base"))]
     if ok:
         best = min(ok, key=lambda r: r["ms_per_call"])
         base = next((r for r in out["rows"] if r["setting"] == "base"), {})
-        print(f"best{' (timing only)' if a.abl else ' bit-exact'}: {best['setting']} {best['ms_per_call']} ms/call vs base "
+        print(f"best{' (timing only)' if a.abl or a.fid else ' bit-exact'}: {best['setting']} {best['ms_per_call']} ms/call vs base "
               f"{base.get('ms_per_call')} ({best.get('mJ_per_call')} vs {base.get('mJ_per_call')} mJ/call)",
               flush=True)
     return 0
