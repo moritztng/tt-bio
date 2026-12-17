@@ -86,6 +86,7 @@ class Derived:
     expect: tuple[str, ...] = ()         # files that must exist and verify inside
     min_entries: int = 0                 # or: at least this many entries
     discard_archive: bool = False        # unlink the source once the output verifies
+    base_key: str | None = None          # another row this output is built on top of
 
 
 @dataclass(frozen=True)
@@ -94,12 +95,13 @@ class Artifact:
 
     key: str
     models: tuple[str, ...]              # CLI model names that load it
-    source: str                          # "file" | "hf-repo" | "manual"
+    source: str                          # "file" | "hf-repo" | "hf-tensors" | "manual"
     licence: str
     repo: str | None = None              # HF repo id
     revision: str | None = None          # HF tag/commit to pin; None means the repo default
     filename: str | None = None          # path within the repo, or the flat file's name
     allow: tuple[str, ...] = ()          # hub paths to snapshot; empty takes the whole repo
+    tensors: tuple[str, ...] = ()        # for "hf-tensors": tensor-name prefixes to range-read
     url: str | None = None               # direct download, tried after the hub
     sha256: str | None = None            # of the finished file, when we have verified one
     subdir: str = ""                     # cache-relative dir for flat files
@@ -147,7 +149,7 @@ class Artifact:
         A hub source is fetched by the hub client rather than by a URL of ours, so it
         names the API endpoint for its repo: what a diagnosis needs is "can this machine
         talk to that host", and the answer is per host, not per file."""
-        if self.source == "hf-repo" and self.repo:
+        if self.source in ("hf-repo", "hf-tensors") and self.repo:
             return (_hf_api_url(self.repo),)
         return tuple(_hf_api_url(hf[0]) if (hf := split_hf(s)) else s for s in self.sources)
 
@@ -388,9 +390,9 @@ _ROWS: tuple[Artifact, ...] = (
              note="Obsolete PDB entry to successor map for Mol-1's template search"),
 
     # -- ESMFold2 / ESMC / SaProt: whole HF repos, read from the hub cache ------
-    Artifact("esmfold2", ("esmfold2",), "hf-repo", "MIT (Biohub)",
+    Artifact("esmfold2", ("esmfold2", "esmfold2.1"), "hf-repo", "MIT (Biohub)",
              repo=ESMFOLD2_REPO, approx_bytes=1352914698),
-    Artifact("esmfold2-fast", ("esmfold2-fast",), "hf-repo", "MIT (Biohub)",
+    Artifact("esmfold2-fast", ("esmfold2-fast", "esmfold2.1-fast"), "hf-repo", "MIT (Biohub)",
              repo=ESMFOLD2_FAST_REPO, approx_bytes=751619276),
     # Every ESMFold2 variant reads the CCD molecule dict out of biohub/ESMFold2
     # (_vendor/esm/models/esmfold2/conformers.py::load_ccd); ESMFold2-Fast's repo has none and
@@ -398,13 +400,30 @@ _ROWS: tuple[Artifact, ...] = (
     # this row only adds a fetch for a host that preflights one of the others alone. The dict is
     # chemistry, not weights, so the 2.0 copy is the right one for 2.1 as well.
     # ESMFold2.1: same architecture, retrained confidence head. Both repos are published in the
-    # post-2026-09-14 layout only (six shards, HF-native config, ESMC-6B bundled in), so what the
-    # user downloads here is 26.1-26.3 GB of which 25.4 GB is a second copy of the ESMC-6B we
-    # already pin and 29.7 MB is the new head. tt_bio/esmfold2_schema.py is what reads it.
-    Artifact("esmfold2.1", ("esmfold2.1",), "hf-repo", "MIT (Biohub)",
-             repo=ESMFOLD2_21_REPO, approx_bytes=26319761071),
-    Artifact("esmfold2.1-fast", ("esmfold2.1-fast",), "hf-repo", "MIT (Biohub)",
-             repo=ESMFOLD2_21_FAST_REPO, approx_bytes=26135620071),
+    # post-2026-09-14 layout only (six shards, HF-native config, ESMC-6B bundled in), 26.1-26.3 GB
+    # each, of which 25.4 GB is a second copy of the ESMC-6B we already pin and 29.7 MB is the new
+    # head. So these rows fetch the head and nothing else, and build the checkpoint on top of the
+    # ESMFold2 row above: 1.38 GB instead of 26.32 GB, and no republishing of Biohub's weights
+    # under our account. tt_bio/esmfold2_variant.py has the measurements this rests on.
+    Artifact("esmfold2.1", ("esmfold2.1",), "hf-tensors", "MIT (Biohub)",
+             repo=ESMFOLD2_21_REPO, tensors=("confidence_head.",),
+             filename="confidence_head.safetensors", subdir="esmfold2.1",
+             sha256="acf36595c649f22f6cca9708c63cd1c76334d0cfab8eb2f17aeb7728a8b79c30",
+             approx_bytes=29747416,
+             derived=Derived("esmfold2.1/checkpoint", "esmfold2-variant",
+                             expect=("model.safetensors", "config.json"), base_key="esmfold2"),
+             note="ESMFold2.1's retrained confidence head; the rest of the checkpoint is the "
+                  "ESMFold2 one, verified byte-identical at both pinned revisions"),
+    Artifact("esmfold2.1-fast", ("esmfold2.1-fast",), "hf-tensors", "MIT (Biohub)",
+             repo=ESMFOLD2_21_FAST_REPO, tensors=("confidence_head.",),
+             filename="confidence_head.safetensors", subdir="esmfold2.1-fast",
+             sha256="10de57b12bcc41815c11cf2aa7f123265babae1ebe8c1b40afc38a2e4c4be925",
+             approx_bytes=29747416,
+             derived=Derived("esmfold2.1-fast/checkpoint", "esmfold2-variant",
+                             expect=("model.safetensors", "config.json"),
+                             base_key="esmfold2-fast"),
+             note="ESMFold2.1-Fast's retrained confidence head; it shares only 1 of its 97 "
+                  "tensors with ESMFold2.1's, so it is its own retrain"),
     Artifact("esmfold2-ccd", ("esmfold2-fast", "esmfold2.1", "esmfold2.1-fast"), "hf-repo",
              "MIT (Biohub); CCD data PDB terms",
              repo=ESMFOLD2_REPO, filename="ccd.pkl", allow=("ccd.pkl",), approx_bytes=417306584,
@@ -1254,7 +1273,7 @@ def ensure_derived(archive: Path, spec: Derived, *, root: str | Path | None = No
     staging = out_dir.with_name(f"{out_dir.name}.stage-{os.getpid()}")
     shutil.rmtree(staging, ignore_errors=True)
     try:
-        _produce(spec.producer, archive, staging, quiet=quiet)
+        _produce(spec.producer, archive, staging, quiet=quiet, spec=spec, root=root)
         if not _derived_ok(staging, spec):
             raise RuntimeError(
                 f"extracting {archive.name} produced an incomplete {spec.subdir}, "
@@ -1270,7 +1289,8 @@ def ensure_derived(archive: Path, spec: Derived, *, root: str | Path | None = No
     return out_dir
 
 
-def _produce(producer: str, archive: Path, staging: Path, *, quiet: bool = False) -> None:
+def _produce(producer: str, archive: Path, staging: Path, *, quiet: bool = False,
+             spec: "Derived | None" = None, root: "str | Path | None" = None) -> None:
     if producer == "tar":
         import tarfile
         _echo(f"Extracting {archive.name}", quiet)
@@ -1334,6 +1354,23 @@ def _produce(producer: str, archive: Path, staging: Path, *, quiet: bool = False
         from tt_bio.rfd3.design import extract_rfd3_weights
         _echo("Extracting RFD3 weights", quiet)
         extract_rfd3_weights(archive, staging)
+    elif producer == "esmfold2-variant":
+        # The published 2.1 repos are 26.32 GB of which 29.7 MB is new, so the checkpoint is
+        # assembled from the 2.0 pin this host already has plus that head. See
+        # tt_bio/esmfold2_variant.py for why that is the same weights and not an approximation.
+        from tt_bio.esmfold2_variant import assemble_variant
+
+        if spec is None or spec.base_key is None:
+            raise ValueError("the esmfold2-variant producer needs a Derived.base_key")
+        base_snapshot = fetch(spec.base_key, root=root, quiet=quiet)
+        _echo(f"Assembling {staging.name} from {spec.base_key} and {archive.name}", quiet)
+        staging.mkdir(parents=True, exist_ok=True)
+        assemble_variant(base_snapshot / "model.safetensors", archive,
+                         staging / "model.safetensors")
+        # The config is the base's: same architecture, and it is the layout the vendored loader
+        # reads. 2.1's own config differs from 2.0's only in `inference_num_steps`, which every
+        # tt-bio entry point sets explicitly, so carrying the base's changes nothing anyone runs.
+        shutil.copyfile(base_snapshot / "config.json", staging / "config.json")
     else:
         raise ValueError(f"unknown producer {producer!r}")
 
@@ -1563,7 +1600,7 @@ def _fetch_locked(art, *, root, force: bool, quiet: bool) -> Path:
                              allow=art.allow, force=force, quiet=quiet)
         return snap / art.filename if art.filename else snap
 
-    if art.source != "file":
+    if art.source not in ("file", "hf-tensors"):
         raise ValueError(f"unknown source {art.source!r} for {art.key}")
 
     path = art.dest(root)
@@ -1576,12 +1613,45 @@ def _fetch_locked(art, *, root, force: bool, quiet: bool) -> Path:
         out = cache_root(root) / art.derived.subdir
         if not force and (_marker(out).exists() and out.is_dir() or _derived_ok(out, art.derived)):
             return ensure_derived(path, art.derived, root=root, quiet=quiet)
-        _echo(f"Downloading {art.key} "
-              f"(~{art.approx_bytes / _GB:.1f} GiB, {source_host(art.sources[0])})", quiet)
-    try:
-        path = fetch_file(art.sources, path, sha256=art.sha256, force=force, quiet=quiet)
-    except DownloadFailed as e:
-        raise WeightsUnavailable(art, e, root) from None
+        if art.sources:                  # an hf-tensors row is fetched by range request
+            _echo(f"Downloading {art.key} "
+                  f"(~{art.approx_bytes / _GB:.1f} GiB, {source_host(art.sources[0])})", quiet)
+    if art.source == "hf-tensors":
+        # Not a file in the repo: a named subset of one shard's tensors, pulled by range
+        # request. `filename`/`allow` cannot express "the 97 tensors called confidence_head.*",
+        # and the alternative is downloading 26 GB to keep 29.7 MB of it.
+        from tt_bio.esmfold2_variant import fetch_tensor_subset
+
+        if not force and path.exists() and (not art.sha256 or sha256_of(path) == art.sha256):
+            return ensure_derived(path, art.derived, root=root, quiet=quiet) \
+                if art.derived else path
+        _echo(f"Fetching {art.key} "
+              f"(~{art.approx_bytes / _MB:.0f} MiB of {art.repo}, by range request)", quiet)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        staging = path.with_name(f".{path.name}.{os.getpid()}")
+        url = f"hf://{art.repo}/{art.tensors[0]}*@{art.revision}"
+        try:
+            for prefix in art.tensors:
+                fetch_tensor_subset(art.repo, art.revision, prefix, staging)
+            got = sha256_of(staging)
+            if art.sha256 and got != art.sha256:
+                # Both ends are pinned, so this cannot be upstream moving: it is a corrupt
+                # transfer, or a revision that is no longer what it was.
+                raise DownloadFailed(art.key, [(url, "range", f"sha256 {got}, expected "
+                                                             f"{art.sha256}", None)])
+            os.replace(staging, path)
+        except DownloadFailed as e:
+            raise WeightsUnavailable(art, e, root) from None
+        except OSError as e:
+            raise WeightsUnavailable(
+                art, DownloadFailed(art.key, [(url, "range", str(e), None)]), root) from None
+        finally:
+            staging.unlink(missing_ok=True)
+    else:
+        try:
+            path = fetch_file(art.sources, path, sha256=art.sha256, force=force, quiet=quiet)
+        except DownloadFailed as e:
+            raise WeightsUnavailable(art, e, root) from None
 
     if art.derived:
         return ensure_derived(path, art.derived, root=root, force=force, quiet=quiet)

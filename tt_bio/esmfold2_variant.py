@@ -57,6 +57,22 @@ def _range(url: str, start: int, end: int) -> bytes:
     return blob
 
 
+def _get(url: str, limit: int) -> bytes:
+    """A whole small file, refusing anything over ``limit``.
+
+    Not a range request: a range wider than the file is answered with the file, which is
+    correct of the server and indistinguishable from an origin that ignores Range, so the
+    strict length check in ``_range`` cannot be applied to a read whose length is not known
+    up front.
+    """
+    req = urllib.request.Request(url, headers={"User-Agent": _UA})
+    with urllib.request.urlopen(req, timeout=_TIMEOUT) as fh:
+        blob = fh.read(limit + 1)
+    if len(blob) > limit:
+        raise RuntimeError(f"{url} is larger than the {limit} bytes expected of it")
+    return blob
+
+
 def shard_header(url: str) -> tuple[dict, int]:
     """The safetensors header of ``url`` and the offset its data section starts at."""
     n = struct.unpack("<Q", _range(url, 0, 7))[0]
@@ -75,8 +91,8 @@ def _shard_for(repo: str, revision: str, prefix: str) -> str:
     Read from the repo's own index rather than hardcoded: a re-publish that re-shards the
     model must not silently send us at the wrong file, and the index is 240 KB.
     """
-    index = json.loads(_range(_hub_url(repo, revision, "model.safetensors.index.json"), 0,
-                              1 << 22).decode())["weight_map"]
+    index = json.loads(_get(_hub_url(repo, revision, "model.safetensors.index.json"),
+                            1 << 24).decode())["weight_map"]
     shards = {v for k, v in index.items() if k.startswith(prefix)}
     if not shards:
         raise RuntimeError(f"no tensor under {prefix!r} in {repo}@{revision}")
@@ -126,9 +142,15 @@ def fetch_tensor_subset(repo: str, revision: str, prefix: str, out: Path) -> Pat
             tensors[name] = np.frombuffer(raw, dtype=dtype).reshape(entry["shape"]).copy()
 
     out.parent.mkdir(parents=True, exist_ok=True)
-    # Deterministic metadata: no local paths and no timestamps, so two hosts that fetch the
-    # same pinned revision write the same bytes and a sha256 can be pinned against it.
-    save_file(tensors, str(out), metadata={"source": f"{repo}@{revision}", "prefix": prefix})
+    # One metadata key, holding JSON, rather than one key per field. safetensors carries
+    # `__metadata__` through a Rust HashMap, whose iteration order is randomised per process:
+    # two keys came out in either order and the same fetch produced two different files. One
+    # key cannot be reordered, so the output is byte-reproducible and a sha256 can be pinned
+    # against it. Nothing here is host-specific, so two hosts on the same pinned revision
+    # write the same bytes.
+    provenance = json.dumps({"prefix": prefix, "shard": shard, "source": f"{repo}@{revision}"},
+                            sort_keys=True, separators=(",", ":"))
+    save_file(tensors, str(out), metadata={"tt_bio": provenance})
     return out
 
 
