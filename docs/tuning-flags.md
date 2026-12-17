@@ -1059,6 +1059,33 @@ cross-chip CIF SHA-256 matches (chips 20 vs 21). Each sub-group (`pair_ln` + `pa
 passed the same normal grade alone. Together they take 0.154 s off an 8-fold batch of 512-token folds (5.159 to 4.999 s
 a fold paired median -0.1537 s across 4 interleaved ABBA pairs on chip 21 at 1318 MHz median, min 1168 / max 1350 MHz,
 loadavg 5.18 to 9.42, 0 declines).
+In the traced Boltz-2 diffusion loop, coordinates stage to device as `ROW_MAJOR` bfloat16 and tilize on-device inside
+the captured trace (avoiding host 3-to-32 width padding every step), `weighted_rigid_align` uses a 3D `torch.bmm` fast
+path with hoisted mask weights, next-step CPU augmentation and Gaussian noise draws overlap with non-blocking device
+trace execution (preserving RNG draw order), atom-level `ConditionedTransitionBlock` memoizes its step-invariant
+`output_projection(s)` across steps, and on Blackhole 12x10 `dit_gres_mm` uses `transpose=False` `(13, 4, 2, 1, 2)` at
+`100 <= M <= 130` tiles so all 120 cores stay active with identical K-reduction order. Same bits (`coords` and `z`
+identical across all 8 folds, cross-chip chips 0 and 3, and 10 multi-size checks from 256 to 1024 tokens): 0.222 s off
+the synced diffusion stage (1.796 to 1.576 s a fold paired median across 4 interleaved ABBA pairs on chip 0 at
+1275-1337 MHz median, total fold 5.259 to 4.926 s / -0.371 s paired median; corroborated at -0.190 s diffusion /
+-0.248 s total in reverse-load same-chip A/B).
+On Blackhole, Boltz-2's non-trunk, non-diffusion stages also enable the device input embedder (`ie_dev` in
+`BH_LEVERS_NORMAL`, inherited by `BH_LEVERS_FAST`), compute distogram contact probabilities directly on device
+(`ConfidenceHeadsDevice.contact_from_z`, keeping `[1, P, P, 64]` logits/probs in DRAM to avoid L1 CB clashes at
+544-704 tokens) so the trunk skips the host `z` readback whenever callers do not request `z` or `pdistogram`,
+tilize `PairAssemblyDevice` uploads on device with 1-gather `joint_table` relative positions and exact
+zero-restraint/zero-bond fast paths, run `PairConditioningDevice` transitions via `ws_swiglu` with cached
+`joint_table` relative positions, reuse per-fold host index/window tables via `fold_cache`, and skip redundant
+single-chain uploads and bin rebuilds in `InputAtomEncoderDevice` and `ConfidenceHeadsDevice`. Graded as one stack on
+the normal bar across 11 complexes x 4 seeds (44 paired folds): DockQ -0.0022 [-0.0143, +0.0077], CA-lDDT +0.0004
+[-0.0002, +0.0011], TM -0.0017 [-0.0065, +0.0015], LRMSD +1.0941 [-0.2346, +2.7405], iRMSD +0.1864 [-0.3752, +0.8949],
+pLDDT -0.0006 [-0.0018, +0.0007], ipTM -0.0005 [-0.0429, +0.0373] (every 95 % CI covers 0), same-seed top pose median
+1.011 A against a 1.639 A seed floor, docking 24 of 44 both ways, 0 non-finite, 20/20 cross-chip CIF SHA-256 matches
+(chips 20/21 vs 5/7), and 9/9 bit-exact multi-size/ragged/multi-chain parity checks from 256 to 1024 tokens with 0 OOM.
+Together they cut the non-trunk, non-diffusion stages from 1,200.9 to 296.3 ms a fold synced and take 0.743 s off an
+8-fold batch of 512-token folds (5.139 to 4.396 s a fold paired median -0.7434 s across 4 interleaved ABBA pairs on
+chip 4 at 1287-1306 MHz median, min 1200 / max 1350 MHz over 309 samples, loadavg 3.87 to 9.51, coords and pLDDT
+digests identical across chips 4 and 5).
 
 **RFD4** runs its trunk's pair transition and triangle-multiplication input projection with block-fp8
 weights and a bf16 matmul kernel, and runs the pair transition (`pair_block`) and the triangle
