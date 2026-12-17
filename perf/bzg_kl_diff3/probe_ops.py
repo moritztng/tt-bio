@@ -63,11 +63,11 @@ def err_stats(a: torch.Tensor, ref64: torch.Tensor, base: torch.Tensor | None = 
 
 def run_fam1(dev):
     torch.manual_seed(0)
-    ckc = ttnn.BlackholeComputeKernelConfig(
+    ckc = ttnn.WormholeComputeKernelConfig(
         math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False,
         fp32_dest_acc_en=True, packer_l1_acc=True,
     )
-    ckc_approx = ttnn.BlackholeComputeKernelConfig(
+    ckc_approx = ttnn.WormholeComputeKernelConfig(
         math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=True,
         fp32_dest_acc_en=True, packer_l1_acc=True,
     )
@@ -233,7 +233,7 @@ def run_fam1(dev):
 
 def run_fam2(dev):
     torch.manual_seed(0)
-    ckc = ttnn.BlackholeComputeKernelConfig(
+    ckc = ttnn.WormholeComputeKernelConfig(
         math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False,
         fp32_dest_acc_en=True, packer_l1_acc=True,
     )
@@ -358,7 +358,7 @@ def run_fam3(dev):
         a_tt = ttnn.from_torch(a_pt, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16, device=dev)
         m_tt = ttnn.from_torch(m_a2t, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16, device=dev)
         mt_tt = ttnn.from_torch(m_a2t.transpose(1, 2).contiguous(), layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16, device=dev)
-        ckc_mm = ttnn.BlackholeComputeKernelConfig(math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False,
+        ckc_mm = ttnn.WormholeComputeKernelConfig(math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False,
                                                    fp32_dest_acc_en=True, packer_l1_acc=True)
 
         def a2t_base():
