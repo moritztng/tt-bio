@@ -253,50 +253,21 @@ def _patch_dram_read_split(src: str) -> str:
     return src.replace(_READ_ANCHOR, _READ_SPLIT + _READ_ANCHOR)
 
 
-# Firmware idle loops (Blackhole). Between programs every Tensix RISC-V (BRISC, NCRISC, three TRISCs, ~130 cores)
-# spins on an L1 mailbox: ``invalidate_l1_cache()`` (a ``fence`` on Blackhole) and a load, back to back. Wormhole
-# pads each iteration with five nops ("avoid hammering L1"); Blackhole runs it bare. An attached idle p300c draws
-# ~60 W against ~24 W closed, and under the 130 W board cap every idle watt is clock the fold cannot have. The patch
-# pads each Blackhole wait iteration with FW_IDLE_NOPS nops: a few tens of ns more before a core sees its go
-# signal, the same instructions once it runs, so outputs are unchanged by construction. Firmware is otherwise
-# loaded precompiled, so an overlay that patches it also sets TT_METAL_DISABLE_PRECOMPILED_FW (see enable()).
+# Tensix clock gating (Blackhole). BRISC firmware ships enable_power_management(): clock gates on the FPU, SFPU,
+# register blocks and NoC with a 32-cycle hysteresis. device_setup() leaves the call commented out, so every Tensix
+# clocks its compute units whether a kernel uses them or not. On a p300c an open idle chip draws ~58 W against
+# ~16 W closed (core rail, AICLK 1350), and the dispatch kernels and firmware spin loops explain under 1 W of it.
+# Clock gates change when a unit is clocked, not what it computes. DEST gating stays off as the firmware sets it.
+# Firmware is otherwise loaded precompiled, so an overlay that patches it also sets TT_METAL_DISABLE_PRECOMPILED_FW
+# (see enable()).
 FW_SRC = "tt_metal/hw/firmware/src/tt-1xx"
-FW_IDLE_NOPS = 32
-_WH_PAD = re.compile(r'#if defined\(ARCH_WORMHOLE\)\n(?:\s*//[^\n]*\n)*(\s*)asm volatile\("nop; nop; nop; nop; nop"\);\n#endif\n')
-_FW_SPINS = {  # file -> (bare Blackhole spin anchors, WH-padded spins), counts checked so a moved loop raises
-    "brisc.cc": (
-        ["DISPATCH_ENABLE_FLAG_PRELOAD)) {\n            invalidate_l1_cache();\n"],
-        1,
-    ),
-    "ncrisc.cc": (["while (*ncrisc_run != RUN_SYNC_MSG_GO) {\n            invalidate_l1_cache();\n"], 1),
-    "trisc.cc": ([], 1),
-}
+_CG_OFF = "    // FIXME MT: enable later\n    // enable_power_management();\n"
 
 
-def _fw_backoff(name: str, nops: int):
-    pad = f'asm volatile(".rept {nops}\\n\\tnop\\n\\t.endr");'
-
-    def patch(src: str) -> str:
-        bare, n_wh = _FW_SPINS[name]
-        src, n = _WH_PAD.subn(
-            lambda m: f'#if defined(ARCH_WORMHOLE)\n{m.group(1)}asm volatile("nop; nop; nop; nop; nop");\n'
-            f"#elif defined(ARCH_BLACKHOLE)\n{m.group(1)}{pad}\n#endif\n",
-            src,
-        )
-        if n != n_wh:
-            raise RuntimeError(f"fw_idle_backoff: {name} WH-padded spin matched {n} times, expected {n_wh}")
-        for a in bare:
-            if src.count(a) != 1:
-                raise RuntimeError(f"fw_idle_backoff: {name} spin anchor matched {src.count(a)} times")
-            indent = a.rsplit("\n", 2)[-2].split("invalidate")[0]
-            src = src.replace(a, a + f"#if defined(ARCH_BLACKHOLE)\n{indent}{pad}\n#endif\n")
-        return src
-
-    return patch
-
-
-def fw_idle_backoff(nops: int = FW_IDLE_NOPS) -> dict:
-    return {f"{FW_SRC}/{name}": _fw_backoff(name, nops) for name in _FW_SPINS}
+def _patch_fw_clock_gating(src: str) -> str:
+    if src.count(_CG_OFF) != 1:
+        raise RuntimeError("fw_clock_gating: brisc.cc device_setup() anchor moved or already patched")
+    return src.replace(_CG_OFF, "#if defined(ARCH_BLACKHOLE)\n    enable_power_management();\n#endif\n")
 
 
 PATCHES = {
@@ -317,7 +288,7 @@ PATCHES = {
         for arch in ARCHES
         for name, fn in (("ckernel_sfpu_gelu.h", _patch_gelu_f32), ("ckernel_sfpu_gelu_f32.h", _add_gelu_f32))
     },
-    "fw_idle_backoff": fw_idle_backoff(),
+    "fw_clock_gating": {f"{FW_SRC}/brisc.cc": _patch_fw_clock_gating},
 }
 
 
