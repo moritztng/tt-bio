@@ -15,6 +15,7 @@ void kernel_main() {
     constexpr uint32_t NB = get_compile_time_arg_val(3);
     constexpr uint32_t W_B = get_compile_time_arg_val(4);
     constexpr uint32_t NB_COUNT = NT / NB;
+    // Every push is K_CHUNK tiles (a push never wraps the CB); the host only passes k_span % K_CHUNK == 0.
     constexpr uint32_t K_CHUNK = 2;
 
     constexpr auto w_args = TensorAccessorArgs<5>();
@@ -57,7 +58,7 @@ void kernel_main() {
         const uint32_t x_base = (b * KT + k0) * NT + n_blk * NB;
 
         for (uint32_t k = 0; k < k_span; k += K_CHUNK) {
-            const uint32_t kc = (k_span - k < K_CHUNK) ? (k_span - k) : K_CHUNK;
+            constexpr uint32_t kc = K_CHUNK;
             cb_reserve_back(cb_w, kc);
             cb_reserve_back(cb_x, kc * NB);
             uint32_t pw = get_write_ptr(cb_w);

@@ -176,19 +176,24 @@ ALWI void gate_poly_tile_pack(uint32_t ip) {
 #if defined(TRISC_PACK) && (defined(GATE_PACK_THREAD) || defined(T1_PSIG) || defined(T2_PSIG) || defined(WS_PACK_SILU) || defined(TAIL_PG))
 namespace ckernel {
 namespace sfpu {
-template <uint32_t V, uint32_t GAP>
-ALWI void _gate_poly_pack_nostall_(uint32_t ip) {
-    _sig_init_<V>();
-    math::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(ip);
+template <uint32_t V, uint32_t GAP, uint32_t NTILES = 1, bool DO_INIT = true>
+ALWI void _gate_poly_tiles_pack_nostall_(uint32_t ip0) {
+    if constexpr (DO_INIT) _sig_init_<V>();
+    math::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(ip0);
     TTI_STALLWAIT(p_stall::STALL_SFPU, p_stall::CFGEXU);
 #pragma GCC unroll 0
-    for (int face = 0; face < 4; face++) {
+    for (uint32_t face = 0; face < 4 * NTILES; face++) {
         _sig_rows_<V, true, GAP * 32>();
         math::inc_dst_addr<8>();
         math::inc_dst_addr<8>();
     }
     TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::WAIT_SFPU);
     math::clear_dst_reg_addr();
+}
+
+template <uint32_t V, uint32_t GAP>
+ALWI void _gate_poly_pack_nostall_(uint32_t ip) {
+    _gate_poly_tiles_pack_nostall_<V, GAP, 1, true>(ip);
 }
 
 template <uint32_t V, uint32_t NTILES = 1, bool DO_INIT = true>
@@ -224,10 +229,15 @@ ALWI void sigmoid_poly_tiles_pack_nostall(uint32_t idst0) {
     PACK((ckernel::sfpu::_sigmoid_poly_tiles_pack_nostall_<V, NTILES, DO_INIT>(idst0)));
 }
 
-#ifdef GATE_PACK_THREAD
+#if defined(GATE_PACK_THREAD) || defined(T1_PSIG)
 template <uint32_t V, uint32_t GAP>
 ALWI void gate_poly_tile_pack_nostall(uint32_t ip) {
     PACK((ckernel::sfpu::_gate_poly_pack_nostall_<V, GAP>(ip)));
+}
+
+template <uint32_t V, uint32_t GAP, uint32_t NTILES = 2, bool DO_INIT = false>
+ALWI void gate_poly_tiles_pack_nostall(uint32_t ip0) {
+    PACK((ckernel::sfpu::_gate_poly_tiles_pack_nostall_<V, GAP, NTILES, DO_INIT>(ip0)));
 }
 #endif
 

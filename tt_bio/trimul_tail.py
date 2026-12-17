@@ -304,17 +304,23 @@ SIGPOLY = env_flag("TT_BIO_TRIMUL_SIGPOLY", True)
 SIGPOLY_OV = None                 # optional override (1=poly8, 2=poly6, 3=BH SFPLUTFP32 LUT2)
 
 
-def _sigpoly(allow_lut2=False):
-    """The kernels' SIGPOLY arg: 0 metal's sigmoid, 1 degree-8 poly, 2 degree-6 poly, 3 BH LUT2 (T1/T2 only)."""
+def _sigpoly(allow_lut2=False, allow_lut2z=False):
+    """The kernels' SIGPOLY arg: 0 metal's sigmoid, 1 degree-8 poly, 2 degree-6 poly,
+    3 BH LUT2 (T1/T2 only), 4 BH zero-leakage LUT2 s=0.60 (T1 only)."""
     if SIGPOLY_OV is not None:
         v = int(SIGPOLY_OV)
+        if v == 4:
+            return 4 if allow_lut2z else 1
         return v if (allow_lut2 or v != 3) else 1
     if not SIGPOLY:
         return 0
-    if allow_lut2 and _lever("trimul_sig_lut2"):
+    if allow_lut2 or allow_lut2z:
         from .tenstorrent import is_wormhole
         if not is_wormhole():
-            return 3
+            if allow_lut2z and _lever("trimul_t1_lut2z"):
+                return 4
+            if allow_lut2 and _lever("trimul_sig_lut2"):
+                return 3
     return 2 if _lever("trimul_sig6") else 1
 # Round DST to bf16 nearest-even in those two kernels: bit 0 before the output pack, bit 1 before the p/g
 # packs, bit 2 (resident tail, EPI 2) the product before the residual add, whose move into srcA truncates.
@@ -1967,6 +1973,8 @@ T1_RR = False                     # A/B knob: round-robin unit assignment across
 T1_Q_ORDER = 0                    # A/B knob: channel-tile order (0=seq, 1=R:a/W:b, 2=alternating aa/bb)
 T1_DIRECT_L1_A = False            # A/B knob: bypass local gather for L1-resident a
 T1_LN_BATCH = False               # A/B knob: 4-row stage-major batched LayerNorm in T1 (bit-exact)
+T1_H_OUTER = False                # A/B knob: decode unit h outer (u -> b, h, xt, yt) for collision-free rr
+T1_GATH_WR = False                # A/B knob: dual-cmd-buf non-posted TRID=1 local L1 write gather
 T1_B8 = 0                         # bench knob: a and b as bfp8 (lever trimul_t1b8 in a model)
 T1_C256 = 0                       # bench knob: the c_z 256 / 384 plans without their levers
 # Output tiles T1's writer gathers per read barrier (a divisor of 32) by plan key, where L1 holds the staging
@@ -2071,7 +2079,8 @@ def set_t1(on: bool) -> bool:
 
 
 def t1_cb_plan(kt, ct2, ntg, mask, rb=None, nb=None, il=None, w8=False, split=False, b8=False, fg=False, plan=None,
-               ng=None, qn=None, pre=False, stats=False, skip_rd_stage=False, dbl_out=None, ln_batch=None):
+               ng=None, qn=None, pre=False, stats=False, skip_rd_stage=False, dbl_out=None,
+               ln_batch=None, fgd=None, zpre=None):
     """T1's circular buffers per core for one launch of the (kt, ct2, ntg) plan,
     ([(index, tiles)], [(index, fp32 tiles)]); tiles are bf16 but in T1_W_CBS under `w8` and T1_B8_CBS under `b8`.
     Independent of N: N only sets how many units each core runs. `split` (T1_SPLIT): c_2's two channel tiles become
@@ -2088,28 +2097,31 @@ def t1_cb_plan(kt, ct2, ntg, mask, rb=None, nb=None, il=None, w8=False, split=Fa
     256-byte stats pages."""
     nb = _t1_nb_pref((kt, ct2, ntg)) if nb is None else nb
     rb = T1_RB if rb is None else rb
+    fgd = T1_FGD if fgd is None else int(fgd)
+    zpre = T1_ZPRE if zpre is None else int(zpre)
     groups, plan_il = plan or t1_plan((kt, ct2, ntg), w8)
     il = plan_il if il is None else il
     ln_batch = bool((T1_LN_BATCH if ln_batch is None else ln_batch) and not pre and not stats and not (T1_LN1 and groups > 1))
     dbl_out = bool(T1_DBL_OUT if dbl_out is None else dbl_out)
     rb = 4 if ln_batch else min(rb, il // 4)           # 8 at 32-row units (as before), 4 at 16, 2 at 8
     qn, ng = ct2 // groups if qn is None else qn, -(-ntg // groups) if ng is None else ng
+    st_n = 32 if nb == 32 else 2 * nb
     bf = [(0, 2 * qn * kt),      # [Wp^T | Wg^T] of the group, resident
           (1, il * kt),          # layer_norm(z) of one unit, slot dt * il + row
           (2, 2 * il),           # a / b tiles to the writer, two channel tiles
           (4, il),
           (5, il),               # p and sigmoid(g)
-          (7, max(2, T1_ZPRE) * rb * kt),   # raw z rows, double buffered (T1_ZPRE: deeper)
+          (7, max(2, zpre) * rb * kt),      # raw z rows, double buffered (zpre: deeper)
           (8, kt), (9, kt),      # gamma, beta
           (10, 1),               # 1/K reduce scaler
-          (24, 2 * nb)]          # the writer's gather staging
+          (24, st_n)]            # the writer's gather staging
     if split:
-        out_mult = 2 if dbl_out else 1
+        out_mult = 1 if fg else (2 if dbl_out else 1)
         bf[2] = (2, out_mult * il)
         bf += [(21, out_mult * il),  # the reader's a / b channel tile
-               (25, 1 if skip_rd_stage else 2 * nb)]         # the reader's gather staging
+               (25, 1 if skip_rd_stage else st_n)]         # the reader's gather staging
     if fg:
-        bf = [(i, T1_FGD * t if i in (2, 21) else t) for i, t in bf if i not in (4, 5)]
+        bf = [(i, fgd * t if i in (2, 21) else t) for i, t in bf if i not in (4, 5)]
     if b8 and il == 8:
         slots = qn // (2 if split else 1)
         bf += [(26, -(-slots // 2))] + ([(27, -(-slots // 2))] if split else [])
@@ -2127,8 +2139,8 @@ def t1_cb_plan(kt, ct2, ntg, mask, rb=None, nb=None, il=None, w8=False, split=Fa
     f32 = [(11, 1), (12, ln_s), (13, ln_s), (14, ln_s), (16, ln_s * kt), (17, ln_s * kt)]   # eps, mean, var, rstd, xc, tmp
     if stats:
         assert rb * 256 <= 2048
-        f32[1] = (12, max(2, T1_ZPRE) * rb)
-        f32[3] = (14, max(2, T1_ZPRE) * rb)
+        f32[1] = (12, max(2, zpre) * rb)
+        f32[3] = (14, max(2, zpre) * rb)
         bf += [(22, 1)]          # one barrier's stats pages
     if pre:
         bf, f32 = [(i, t) for i, t in bf if i != 7], [(i, t) for i, t in f32 if i not in (16, 17)]
@@ -2158,7 +2170,7 @@ T1_G8_KEYS = {(12, 16, 12), (10, 20, 10), (14, 28, 14), (8, 16, 8), (12, 24, 12)
 T1_FG = False
 T1_GMASK_STATS = [0]             # calls that actually moved a mask to the gather
 T1_GMASK = False                 # probe gather masking independently of the gate multiply
-T1_FG_KEYS = {(12, 16, 12)}
+T1_FG_KEYS = {(12, 16, 12), (4, 8, 4)}
 T1_FGD = 2                        # channel tiles in each a / b CB under t1_fgate
 # Bench knobs for T1's reader under T1_SPLIT (kernels/trimul_in_t1/reader.cpp): T1_ZPRE barriers of the next item read
 # ahead of the gathers (c_7 holds max(2, T1_ZPRE)), T1_ZIL the rest read between gather tiles. Bit-identical.
@@ -2182,9 +2194,9 @@ def t1_cb_b8(i, w8, b8):
 
 
 def t1_cb_bytes(kt, ct2, ntg, mask, rb=None, nb=None, w8=False, split=False, b8=False, il=None, plan=None, ng=None,
-                qn=None, pre=False, fg=False, skip_rd_stage=False, dbl_out=None, ln_batch=None):
+                qn=None, pre=False, fg=False, skip_rd_stage=False, dbl_out=None, ln_batch=None, fgd=None, zpre=None):
     bf, f32 = t1_cb_plan(kt, ct2, ntg, mask, rb, nb, il=il, w8=w8, split=split, b8=b8, plan=plan, ng=ng, qn=qn, pre=pre, fg=fg,
-                         skip_rd_stage=skip_rd_stage, dbl_out=dbl_out, ln_batch=ln_batch)
+                         skip_rd_stage=skip_rd_stage, dbl_out=dbl_out, ln_batch=ln_batch, fgd=fgd, zpre=zpre)
     return (sum(t * (MG.tile_bytes(ttnn.bfloat8_b) if t1_cb_b8(i, w8, b8) else BF16_TILE) for i, t in bf)
             + sum(t for _, t in f32) * FP32_TILE)
 
@@ -2272,6 +2284,32 @@ def t1_mask_ok(mask, x):
             and mask.memory_config() == ttnn.DRAM_MEMORY_CONFIG)
 
 
+# Audit for the `mask01` claim trimul_t1_fgmask rides on (TT_BIO_T1_MASK01_AUDIT=1). Under the fused gate a
+# masked call computes UNMASKED and the gathers zero `a` where the mask is 0, which equals the masked result
+# only if the mask really holds nothing but 0 and 1. Counts [calls, calls with a value outside {0, 1}] and
+# keeps the worst offending value seen.
+T1_MASK01_AUDIT = [0, 0, 0.0]
+
+
+def t1_mask01_audit(mask):
+    """Download `mask` once per call and record any value that is neither 0 nor 1."""
+    m = ttnn.to_torch(mask).float()
+    bad = (m != 0) & (m != 1)
+    T1_MASK01_AUDIT[0] += 1
+    if T1_MASK01_AUDIT[0] == 1:
+        print(f"T1_MASK01_AUDIT: live, first mask {tuple(m.shape)} min {float(m.min()):.6g} "
+              f"max {float(m.max()):.6g} zeros {int((m == 0).sum())}", flush=True)
+    if T1_MASK01_AUDIT[0] % 200 == 0:
+        print(f"T1_MASK01_AUDIT: {T1_MASK01_AUDIT[0]} masked fused-gate calls, "
+              f"{T1_MASK01_AUDIT[1]} with a value outside {{0, 1}}", flush=True)
+    if bool(bad.any()):
+        T1_MASK01_AUDIT[1] += 1
+        worst = float(m[bad].abs().max())
+        T1_MASK01_AUDIT[2] = max(T1_MASK01_AUDIT[2], worst)
+        print(f"T1_MASK01_AUDIT: {int(bad.sum())} of {m.numel()} mask values outside "
+              f"{{0, 1}}, worst |v| = {worst:.6g}", flush=True)
+
+
 def t1_any() -> bool:
     """T1 may serve some plan: the knob, trimul_t1 (every plan's master), or a wide plan's own lever."""
     from .tenstorrent import lever
@@ -2347,8 +2385,12 @@ def _build_t1(x, ln_w, ln_b, wpT, wgT, wgo, outs, grid, ckc, mask, eps, il, nb, 
     q0, qn, n0, ng = launch or t1_group(ct2, ntg, groups, group)
     if opts is None:
         opts = (bool(T1_LN_BATCH), bool(T1_RR), bool(T1_DIRECT_L1_A), int(T1_Q_ORDER),
-                bool(T1_DBL_OUT), int(T1_WFL), bool(T1_PSIG_NOSTALL), int(T1_ZIL))
-    opt_lnb, opt_rr, opt_dl1a, opt_qo, opt_dbl, opt_wfl, opt_nostall, opt_zil = opts
+                bool(T1_DBL_OUT), int(T1_WFL), bool(T1_PSIG_NOSTALL), int(T1_ZIL),
+                bool(T1_H_OUTER), bool(T1_GATH_WR), int(T1_FGD), int(T1_ZPRE))
+    elif len(opts) == 8:
+        opts = tuple(opts) + (bool(T1_H_OUTER), bool(T1_GATH_WR), int(T1_FGD), int(T1_ZPRE))
+    (opt_lnb, opt_rr, opt_dl1a, opt_qo, opt_dbl, opt_wfl, opt_nostall, opt_zil,
+     opt_ho, opt_gwr, opt_fgd, opt_zpre) = opts
     ln_batch = bool(opt_lnb and ln1 == 0 and stats is None)
     rb = 4 if ln_batch else min(T1_RB, il // 4)
     gx, gy = grid
@@ -2381,7 +2423,7 @@ def _build_t1(x, ln_w, ln_b, wpT, wgT, wgo, outs, grid, ckc, mask, eps, il, nb, 
     abl = [("ABL", str(T1_ABL))] if T1_ABL else []
     if T1_L1_OUTPUT == "ab":
         abl.append(("T1_DIRECT_L1", "1"))
-    dl1a = bool(opt_dl1a and outs[0].memory_config() == ttnn.L1_MEMORY_CONFIG and not b8 and not gm)
+    dl1a = bool(opt_dl1a and outs[0].memory_config() == ttnn.L1_MEMORY_CONFIG and not b8)
     skip_rd_stage = bool(dl1a and split and opt_qo == 1)
     if dl1a:
         abl.append(("T1_DIRECT_L1_A", "1"))
@@ -2391,9 +2433,14 @@ def _build_t1(x, ln_w, ln_b, wpT, wgT, wgo, outs, grid, ckc, mask, eps, il, nb, 
         abl.append(("T1_Q_ORDER", str(int(opt_qo))))
     if ln_batch:
         abl.append(("T1_LN_BATCH", "1"))
+    if opt_ho:
+        abl.append(("T1_H_OUTER", "1"))
+    if opt_gwr:
+        abl.append(("T1_GATH_WR", "1"))
     if opt_wfl:
         abl.append(("T1WFL", "1"))
-    if _t1_psig():
+    sp_sig = _sigpoly(True, allow_lut2z=True)
+    if _t1_psig() or (fg and sp_sig and not RNE & 2):
         abl.append(("T1_PSIG", "1"))
         if T1_PSIG_FIRST:
             abl.append(("T1_PSIG_FIRST", "1"))
@@ -2402,14 +2449,15 @@ def _build_t1(x, ln_w, ln_b, wpT, wgT, wgo, outs, grid, ckc, mask, eps, il, nb, 
     xout, pre = [("T1XOUT", "1")] if ln1 == 1 else [], [("T1PRE", "1")] if ln1 == 2 else []
     if pair:
         abl.append(("T1PAIR", "1"))
-    sp = [("T1SPLIT", "1"), ("T1ZPRE", str(T1_ZPRE)), ("T1ZIL", str(opt_zil))] if split else []
+    sp = [("T1SPLIT", "1"), ("T1ZPRE", str(int(opt_zpre))), ("T1ZIL", str(opt_zil))] if split else []
     st = [("T1STATS", "1"), ("T1STATS_RND", str(T1_STATS_RND))] if stats is not None else []
     reader = ttnn.KernelDescriptor(
         kernel_source=str(d / "reader.cpp"), source_type=src, core_ranges=core_grid,
         compile_time_args=[kt, qn, St, cmask, ng, rb, (inv << 16) | inv,
                            eps_bits, q0, n0, ntg, il]
         + acc(xn if ln1 == 2 else x) + acc(wpT) + acc(wgT) + acc(wgo) + acc(ln_w) + acc(ln_b) + acc(m)
-        + ([ct2, nb] + acc(outs[0]) + acc(outs[1]) if split else []) + (acc(stats) if st else []),
+        + ([ct2, nb] + acc(outs[0]) + acc(outs[1]) if split else [])
+        + (acc(stats) if st else []),
         defines=abl + pre + sp + st + gmd + ([("T1B8", "1")] if b8 else []) + ([("T1MCAST", "1")] if mcast else []),
         runtime_args=rd, common_runtime_args=[0] * ((9 if split else 7) + bool(st) + len(mc)),
         config=ttnn.ReaderConfigDescriptor())
@@ -2421,7 +2469,7 @@ def _build_t1(x, ln_w, ln_b, wpT, wgT, wgo, outs, grid, ckc, mask, eps, il, nb, 
         common_runtime_args=[0] * (4 if ln1 == 1 or gm else 3), config=ttnn.WriterConfigDescriptor())
     compute = ttnn.KernelDescriptor(
         kernel_source=str(d / "compute.cpp"), source_type=src, core_ranges=core_grid,
-        compile_time_args=[kt, qn, T1_SBW, cmask, _sigpoly(True), RNE, ng, q0, ct2, il],
+        compile_time_args=[kt, qn, T1_SBW, cmask, sp_sig, RNE, ng, q0, ct2, il],
         defines=abl + xout + pre + sp + st + ([("T1FGATE", "1")] if fg else [])
         + ([("LN_BLK", str(T1_LN_BLK))] if T1_LN_BLK != 1 else []), runtime_args=cp,
         # fp32 DEST always, as T2: the LayerNorm statistics live in fp32 CBs. The fidelity stays
@@ -2430,7 +2478,8 @@ def _build_t1(x, ln_w, ln_b, wpT, wgT, wgo, outs, grid, ckc, mask, eps, il, nb, 
             math_fidelity=fid, math_approx_mode=approx, fp32_dest_acc_en=True,
             dst_full_sync_en=full))
     bf, f32 = t1_cb_plan(kt, ct2, ntg, "gather" if gm else mask is not None, nb=nb, il=il, w8=w8, split=split, b8=b8, fg=fg, ng=ng, qn=qn,
-                         pre=ln1 == 2, stats=bool(st), skip_rd_stage=skip_rd_stage, dbl_out=opt_dbl, ln_batch=ln_batch)
+                         pre=ln1 == 2, stats=bool(st), skip_rd_stage=skip_rd_stage,
+                         dbl_out=opt_dbl, ln_batch=ln_batch, fgd=opt_fgd, zpre=opt_zpre)
     g8 = outs[2].dtype == ttnn.bfloat8_b
     cbs = ([_cb_fmt(i, core_grid, t, ttnn.bfloat8_b)
             if t1_cb_b8(i, w8, b8) or (g8 and i == 19) or (i == 7 and x.dtype == ttnn.bfloat8_b)
@@ -2469,19 +2518,64 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
     base_grid = tuple(T1_GRID_OVERRIDE) if globals().get("T1_GRID_OVERRIDE") else grid
     from .tenstorrent import is_wormhole
     g8 = bool(g8 or T1_G8) and pkey in T1_G8_KEYS
+    sp_sig = _sigpoly(True, allow_lut2z=True)
+    bh_fg = (device is not None and not is_wormhole() and pkey == (4, 8, 4)
+             and groups == 1 and not pair and stats is None and not (b8 or T1_B8) and not w8
+             and not T1_ABL and not T1_GMASK and T1_L1_OUTPUT in ("auto", "")
+             and t1_fgate(pkey, mask, fg, mask01) and sp_sig in (2, 4))
     auto_l1 = (T1_L1_OUTPUT == "auto" and device is not None and not is_wormhole()
                and pkey == (4, 8, 4) and (B, S) == (1, 512) and groups == 1 and not pair
                and stats is None and not (b8 or T1_B8) and not w8
-               and not T1_ABL and not T1_GMASK and not t1_fgate(pkey, mask, fg, mask01))
+               and not T1_ABL and not T1_GMASK and not bh_fg and not t1_fgate(pkey, mask, fg, mask01))
     l1_out = ""
     t1_opts = (bool(T1_LN_BATCH), bool(T1_RR), bool(T1_DIRECT_L1_A), int(T1_Q_ORDER),
-               bool(T1_DBL_OUT), int(T1_WFL), bool(T1_PSIG_NOSTALL), int(T1_ZIL))
-    if auto_l1:
+               bool(T1_DBL_OUT), int(T1_WFL), bool(T1_PSIG_NOSTALL), int(T1_ZIL),
+               bool(T1_H_OUTER), bool(T1_GATH_WR), int(T1_FGD), int(T1_ZPRE))
+    planned = False
+    if bh_fg:
+        cand_sp = bool(sp or _t1_knob(T1_SPLIT, pkey, 0))
+        if sp_sig == 4:
+            fg_cands = [(min(il, T1_ROWS) if T1_ROWS else 16, 4, 2, 1, 1),
+                        (min(il, T1_ROWS) if T1_ROWS else 8, 4, 2, 2, 0)]
+            dram_il, dram_fgd, dram_zpre, dram_zil = (min(il, T1_ROWS) if T1_ROWS else (8 if S <= 256 else 16), 2, 1, 1)
+        else:
+            fg_cands = [(min(il, T1_ROWS) if T1_ROWS else 8, 4, 4, 2, 0),
+                        (min(il, T1_ROWS) if T1_ROWS else 8, 4, 2, 2, 0)]
+            dram_il, dram_fgd, dram_zpre, dram_zil = (min(il, T1_ROWS) if T1_ROWS else 8, 4, 2, 0)
+        cb_mask = "gather" if mask is not None else False
+        if T1_L1_OUTPUT == "auto" and (B, S) == (1, 512) and cand_sp:
+            from .triatt_qkv import _free_l1
+            free = _free_l1(device)
+            for cand_il, cand_nb, cand_fgd, cand_zpre, cand_zil in fg_cands:
+                cand_grid = t1_grid(base_grid, B * (S // TILE) ** 2 * (32 // cand_il))
+                cb = t1_cb_bytes(*pkey, cb_mask, nb=cand_nb, split=True, il=cand_il, fg=True,
+                                 ln_batch=True, fgd=cand_fgd, zpre=cand_zpre)
+                share = -(-(C * S * S // 1024) // (cand_grid[0] * cand_grid[1])) * BF16_TILE
+                if cb + share <= free:
+                    l1_out, il, grid, nb, split = "a", cand_il, cand_grid, cand_nb, True
+                    b8, fg, gm = False, True, (mask is not None)
+                    t1_opts = (True, True, False, 4, False, 1, True, cand_zil, True, True, cand_fgd, cand_zpre)
+                    planned = True
+                    break
+        if not planned and cand_sp:
+            il = dram_il
+            grid = t1_grid(base_grid, B * (S // TILE) ** 2 * (32 // il))
+            l1_out, nb, split, b8, fg, gm = "", 4, True, False, True, (mask is not None)
+            t1_opts = (True, True, False, 4, False, 1, True, dram_zil, True, True, dram_fgd, dram_zpre)
+            planned = True
+    if not planned and auto_l1:
         from .triatt_qkv import _free_l1
         cand_sp = bool(sp or _t1_knob(T1_SPLIT, pkey, 0))
-        sp_sig = _sigpoly(True)
+        # trimul_t1_hrr: the bit-exact half of T1's second pass, on the plan Boltz-2 already ships. Decoding a
+        # core's unit with h outer makes the round-robin assignment collision free, so IL=8 at channel-tile
+        # order 4 with the dual-cmd-buf write gather holds its 16-row units without the IL=4 plan's local
+        # staging round trip: 0.7730 ms a call against 0.8487 at 512 tokens and 1284 MHz, byte for byte the
+        # same a, b and g_out (perf/bzg_kl_t1/probe_wave9.py, state/bzg/KLT1.md). It carries no gate fusion
+        # and no gather masking, so there is nothing in it for an accuracy grade to catch.
         if T1_ROWS:
             cands = [(min(il, T1_ROWS), _t1_nb_pref(pkey) if T1_NB else 32, bool(T1_RR), int(T1_ZIL), False)]
+        elif sp_sig == 2 and not g8 and _lever("trimul_t1_hrr"):
+            cands = [(8, 4, True, 0, None), (4, 8, False, 1, True), (4, 16, False, 0, True), (4, 32, False, 0, False)]
         elif sp_sig == 3 and g8:
             cands = [(8, 16, True, 1, True), (4, 32, False, 0, False)]
         elif sp_sig == 3:
@@ -2493,16 +2587,18 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
         free = _free_l1(device)
         for cand_il, cand_nb, cand_rr, cand_zil, use_fast in cands:
             cand_grid = t1_grid(base_grid, B * (S // TILE) ** 2 * (32 // cand_il))
-            cand_opts = (True, cand_rr, True, 1, True, 1, True, cand_zil) if use_fast else t1_opts
+            cand_opts = ((True, True, False, 4, True, 1, True, cand_zil, True, True, T1_FGD, 2) if use_fast is None
+                         else (True, cand_rr, True, 1, True, 1, True, cand_zil, False, False, T1_FGD, T1_ZPRE)
+                         if use_fast else t1_opts)
             skip_rd = bool(cand_opts[2] and cand_sp and cand_opts[3] == 1)
             cb = t1_cb_bytes(*pkey, mask is not None, nb=cand_nb, split=cand_sp, il=cand_il, fg=False,
                              skip_rd_stage=skip_rd, dbl_out=cand_opts[4], ln_batch=cand_opts[0])
             share = -(-(C * S * S // 1024) // (cand_grid[0] * cand_grid[1])) * BF16_TILE
             if cand_sp and cb + share <= free:
                 l1_out, il, grid, nb, split = "a", cand_il, cand_grid, cand_nb, True
-                b8, fg, gm, t1_opts = False, False, False, cand_opts
+                b8, fg, gm, t1_opts, planned = False, False, False, cand_opts, True
                 break
-    if not l1_out:
+    if not planned:
         grid = base_grid
         il = t1_rows(il, B * (S // TILE) ** 2, grid[0] * grid[1])
         grid = t1_grid(grid, B * (S // TILE) ** 2 * (32 // il))
@@ -2522,11 +2618,13 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
         if l1_out:
             from .triatt_qkv import _free_l1
             if (pkey != (4, 8, 4) or (B, S) != (1, 512) or groups != 1 or pair or stats is not None
-                    or b8 or w8 or (fg and l1_out != "b") or T1_ABL or l1_out not in ("a", "b", "g", "ab")
+                    or b8 or w8 or (fg and l1_out not in ("a", "b")) or T1_ABL or l1_out not in ("a", "b", "g", "ab")
                     or (l1_out == "ab" and (split or il != 4))):
                 raise ValueError("unsupported T1 placement experiment")
             cb_mask = "gather" if gm else mask is not None
-            cb = t1_cb_bytes(*pkey, cb_mask, nb=nb, split=split, il=il, fg=fg)
+            skip_rd = bool(t1_opts[2] and split and t1_opts[3] == 1 and l1_out == "a")
+            cb = t1_cb_bytes(*pkey, cb_mask, nb=nb, split=split, il=il, fg=fg,
+                             skip_rd_stage=skip_rd, dbl_out=t1_opts[4], ln_batch=t1_opts[0])
             cores = grid[0] * grid[1]
             share = -(-(C * S * S // 1024) // cores) * BF16_TILE
             if cb + share * len(l1_out) > _free_l1(device):
@@ -2558,9 +2656,9 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
     yield gout
     outs = (whole or a_b()) + [gout]
     key = ("t1", l1_out, str(x.padded_shape), str(x.dtype), str(wpT.padded_shape), str(wgo.padded_shape), tuple(grid),
-           tuple(str(c) for c in ckc), mask is not None, float(eps), _sigpoly(True), RNE, nb,
+           tuple(str(c) for c in ckc), mask is not None, float(eps), sp_sig, RNE, nb,
            T1_RB, T1_SBW, T1_ABL, _t1_psig(), bool(T1_PSIG_FIRST), t1_opts,
-           b8, il, w8, split, mcast, g8, gm, fg, T1_FGD if fg else 0, T1_ZPRE,
+           b8, il, w8, split, mcast, g8, gm, fg,
            T1_LN_BLK, pair, stats is not None, T1_STATS_RND)
     lay = t1_layout(pkey, w8, not pair and (T1_LNPASS or _lever("trimul_t1_lnpass")), il, mask is not None, nb,
                     None if pair else t1_regroup(pkey, w8, il, mask is not None, nb))
