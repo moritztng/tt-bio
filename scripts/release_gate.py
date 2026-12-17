@@ -207,6 +207,7 @@ import gate_journal  # noqa: E402  (per-arm verdict journal, so a killed run kee
 # prepending REPO_ROOT. A gate that silently switched to scoring the checkout instead of the
 # package it was pointed at would be measuring something else (parity-gate-scores-installed-
 # package-not-checkout), and that is not this commit's business to change.
+from tt_bio import esmfold2_ids  # noqa: E402
 from tt_bio.device_lease import CONTENDED_EXIT_CODE  # noqa: E402
 
 # The default foldable gate target: examples/prot.yaml == PDB 7ROA, a 117-residue
@@ -263,6 +264,9 @@ MODELS = {
     "esmfold2":      {"max_rmsd": 8.0, "min_tm": 0.40},
     "esmfold2-fast": {"max_rmsd": 4.5, "min_tm": 0.60},
     "protenix-v2":   {"max_rmsd": 6.0, "min_tm": 0.50},
+    # esmfold2.1 / esmfold2.1-fast are appended below from the id they derive from, so the two
+    # floors cannot drift apart: a 2.1 checkpoint folds 7ROA through the same trunk on the same
+    # weights, and only its confidence head was retrained, which this arm does not read.
     # protenix-v1, upstream's own Protenix v0.5.0 base checkpoint, shipped as
     # `predict --model protenix-v1`. Same tt_bio/protenix.py class as protenix-v2 at half
     # the pair width (c_z 128) and 4 trunk recycles instead of 10, so it can fold
@@ -704,6 +708,20 @@ CAPACITY_LEGS = [
 # Every foldable model is on the ladder unless it carries a written reason here. A reason is
 # not a pass: it records what the arm does NOT cover, so the gap is readable.
 SIZE_LADDER_EXEMPT = {
+    "esmfold2.1":      "The 2026-11-30 ESMFold2 checkpoint. Measured, not assumed: at the pinned "
+                       "revisions every tensor outside confidence_head.* is byte-identical to "
+                       "esmfold2's and the two configs match, so every size-dependent path on "
+                       "the ladder executes the same weights at the same widths and a rung that "
+                       "goes dark goes dark for both. esmfold2 is on the ladder and carries that "
+                       "coverage. What this does NOT cover is the confidence head itself, which "
+                       "is the part that was retrained; that is graded by the esmfold2.1 legs in "
+                       "full_parity_gate.py, which read pLDDT directly. Widening the arm to a "
+                       "second rung set is a release-owner call.",
+    "esmfold2.1-fast": "The 2026-11-30 ESMFold2-Fast checkpoint, and the same case as esmfold2.1 "
+                       "above one step further out: esmfold2-fast is itself off the ladder, and "
+                       "this checkpoint is byte-identical to it outside confidence_head.*. Its "
+                       "confidence head is graded by the esmfold2.1-fast legs in "
+                       "full_parity_gate.py.",
     "esmfold2-fast": "The lighter ESMFold2 checkpoint. esmfold2 is on the ladder and the "
                      "two share every size-dependent path; adding a second rung set costs "
                      "~4 more folds per release for a checkpoint that differs in width, "
@@ -763,6 +781,8 @@ SIZE_LADDER_EXEMPT.update({
 # the ladder the moment it is on the CLI.
 from tt_bio.main import AFFINITY_MODELS as _AFFINITY, PREDICT_MODELS as _PREDICT  # noqa: E402
 SIZE_LADDER_MODELS = tuple(m for m in _PREDICT + _AFFINITY if m not in SIZE_LADDER_EXEMPT)
+# Same floors for a 2.1 checkpoint as for the id it derives from (see the comment in MODELS).
+MODELS = esmfold2_ids.with_variants(MODELS)
 SIZE_LADDER_RUNGS = tuple(int(x) for x in
                           os.environ.get("RELEASE_GATE_SIZE_RUNGS",
                                          "256,512,640,768,896,1024").split(",")

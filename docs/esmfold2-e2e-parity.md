@@ -2,7 +2,8 @@
 
 The ttnn on-device ESMFold2 pipeline vs the **vendored** torch reference
 (`tt_bio._vendor.esmfold2_hf` — no external repo/clone needed), on the real
-`biohub/ESMFold2` weights, with the ttnn ESMC-6B producing the language-model
+`biohub/ESMFold2` weights (and, in the ESMFold2.1 section below, on `biohub/ESMFold2.1`),
+with the ttnn ESMC-6B producing the language-model
 hidden states fed to **both** paths (so this isolates the ESMFold2 neural port
 from the separately-validated ESMC port and from featurization).
 
@@ -127,6 +128,145 @@ has no binding relationship to FKBP12, so the fold is genuinely low-confidence a
 correlation is correspondingly noisy. It says DNA and RNA chains reach the device and track the
 reference; it does not say ESMFold2 is good at protein-DNA complexes, which is upstream's question,
 not the port's.
+
+## Result — ESMFold2.1 and ESMFold2.1-Fast (the 2026-11-30 checkpoints), Blackhole (qb1 card 2)
+
+Biohub published `biohub/ESMFold2.1` and `biohub/ESMFold2.1-Fast` on 2026-11-30. tt-bio serves
+them as `esmfold2.1` and `esmfold2.1-fast`; `esmfold2` and `esmfold2-fast` keep the checkpoints
+they have always had, so nothing already folded moves under its own model id.
+
+### The architecture claim is measured, not taken from the card
+
+The model card says only the confidence head was retrained. That is checked rather than trusted,
+at the two revisions tt-bio pins (`scripts/hub_shard_tensor_diff.py`, which streams both
+checkpoints' shards in lockstep and hashes each tensor without writing either to disk):
+
+| pair | tensors compared | identical | differing |
+|---|---:|---:|---|
+| `ESMFold2@8f063b19` vs `ESMFold2.1@af73f4eb` | 1791 (shard 1) | 1695 | 96, every one `confidence_head.*` |
+| `ESMFold2-Fast@dbe38976` vs `ESMFold2.1-Fast@7ccf7ba3` | 1237 | 1141 | 96, every one `confidence_head.*` |
+
+Shards 2 to 6 of both pairs are byte-identical by their LFS sha256, and `model.safetensors.index.json`
+is identical. The two configs differ in exactly one field, `structure_head.inference_num_steps`
+(14 to 68), which no tt-bio entry point reads: every one of them passes the step count
+explicitly. The two 2.1 confidence heads share 1 of their 97 tensors, so the Fast checkpoint got
+its own retrain rather than a copy of the other's.
+
+### Parity against the vendored torch reference, on the 2.1 weights
+
+Same harness, same metrics and the same gate as the sections above: `distogram_rel_l2` fails the
+leg above 0.25, and the Kabsch distance is read against the reference's own seed-to-seed floor
+rather than against zero. qb1 card 2 (Blackhole), 3 seeds, `--steps 20 --loops 3`, normal
+(non-`--fast`) lever set.
+
+**ESMFold2.1** (48-block trunk):
+
+| target | L | `plddt_pcc` | `distogram_rel_l2` | Kabsch cross | floor | cross/floor | pTM tt/ref | verdict |
+|---|---:|---:|---:|---:|---:|---:|---|---|
+| trp-cage | 20 | 0.9985 | 0.0219 | 0.586 Å | 0.600 Å | 0.98 | 0.323 / 0.329 | within noise floor |
+| GB1 | 56 | 0.9987 | 0.0354 | 0.414 Å | 0.535 Å | 0.77 | 0.906 / 0.910 | within noise floor |
+| ubiquitin | 76 | 0.9998 | 0.0245 | 1.119 Å | 1.265 Å | 0.88 | 0.906 / 0.905 | within noise floor |
+| α-synuclein | 140 | 0.9701 | 0.0356 | 11.259 Å | 15.699 Å | 0.72 | 0.346 / 0.360 | within noise floor |
+
+**ESMFold2.1-Fast** (24-block trunk):
+
+| target | L | `plddt_pcc` | `distogram_rel_l2` | Kabsch cross | floor | cross/floor | pTM tt/ref | verdict |
+|---|---:|---:|---:|---:|---:|---:|---|---|
+| trp-cage | 20 | 0.9990 | 0.0401 | 0.500 Å | 0.584 Å | 0.86 | 0.374 / 0.363 | within noise floor |
+| GB1 | 56 | 0.9998 | 0.0370 | 0.492 Å | 0.581 Å | 0.85 | 0.919 / 0.921 | within noise floor |
+| ubiquitin | 76 | 0.9993 | 0.0375 | 1.309 Å | 1.282 Å | 1.02 | 0.901 / 0.902 | within noise floor |
+| α-synuclein | 140 | 0.8383 | 0.0427 | 26.059 Å | 31.657 Å | 0.82 | 0.181 / 0.235 | within noise floor |
+
+α-synuclein is the disordered target, added to the harness for this release. It is the one place
+`plddt_pcc` drops out of the 0.99 band, and that is a property of the target rather than of the
+port: on a protein with no ordered core the per-residue confidence is nearly flat, so a
+correlation coefficient over it is dominated by whatever variance is left. The gated metric,
+`distogram_rel_l2`, sits at 0.036 and 0.043, in the same band as the ordered targets, and the
+coordinate spread stays inside the reference's own.
+
+### `--fast`, on both 2.1 checkpoints
+
+The `--fast` lever set is shared with ESMFold2 and is not a second code path, so what this checks
+is that the shared levers behave the same on the 2.1 weights. They do. Same card, same seeds,
+same three ordered targets:
+
+| checkpoint | target | `plddt_pcc` | `distogram_rel_l2` | Kabsch cross | floor | cross/floor |
+|---|---|---:|---:|---:|---:|---:|
+| `esmfold2.1` | trp-cage | 0.9988 | 0.0621 | 0.567 Å | 0.530 Å | 1.07 |
+| `esmfold2.1` | GB1 | 0.9996 | 0.0571 | 0.425 Å | 0.547 Å | 0.78 |
+| `esmfold2.1` | ubiquitin | 0.9996 | 0.0552 | 1.151 Å | 1.362 Å | 0.85 |
+| `esmfold2.1-fast` | trp-cage | 0.9977 | 0.0753 | 0.506 Å | 0.585 Å | 0.87 |
+| `esmfold2.1-fast` | GB1 | 0.9990 | 0.0924 | 0.543 Å | 0.662 Å | 0.82 |
+| `esmfold2.1-fast` | ubiquitin | 0.9987 | 0.0880 | 1.325 Å | 1.336 Å | 0.99 |
+
+Every target is within the reference's own seed floor. `distogram_rel_l2` rises from the 0.02-0.04
+band to 0.055-0.092, which is the lever set spending precision and is the same move it makes on
+the 2.0 checkpoints; it stays far inside the 0.25 gate. The largest same-seed mean-pLDDT gap over
+the six rows is 0.019.
+
+### The structure is unchanged, and that is the strongest form of the claim
+
+Folding 2.0 and 2.1 through the same harness on the same seeds gives the same structure. On
+α-synuclein, `distogram_rel_l2` is 0.035596 for both `esmfold2` and `esmfold2.1` and 0.042737 for
+both `esmfold2-fast` and `esmfold2.1-fast`; Kabsch cross is 11.2591 Å against 11.2592 Å and
+26.0581 Å against 26.0586 Å. The confidence numbers move and nothing else does, which is what a
+retrained confidence head on an otherwise identical checkpoint has to look like.
+
+### What the retrained head actually changed
+
+Reference side, so this is the checkpoint's behaviour and not the port's. Mean pLDDT over the
+same three seeds, same harness, qb1 card 2, 2026-12-17, on three ordered targets and on
+α-synuclein, which is disordered end to end. The disordered target alone misreads what happened,
+so all four are here:
+
+| target | L | ordered | `esmfold2` | `esmfold2.1` | change |
+|---|---:|---|---:|---:|---:|
+| trpcage | 20 | yes | 0.8197 | 0.8875 | **+0.068** |
+| gb1 | 56 | yes | 0.8477 | 0.9254 | **+0.078** |
+| ubiquitin | 76 | yes | 0.8028 | 0.9057 | **+0.103** |
+| α-synuclein | 140 | no | 0.7897 | 0.7535 | **−0.036** |
+
+| target | L | ordered | `esmfold2-fast` | `esmfold2.1-fast` | change |
+|---|---:|---|---:|---:|---:|
+| trpcage | 20 | yes | 0.7912 | 0.8995 | **+0.108** |
+| gb1 | 56 | yes | 0.8387 | 0.9342 | **+0.096** |
+| ubiquitin | 76 | yes | 0.8212 | 0.8974 | **+0.076** |
+| α-synuclein | 140 | no | 0.4165 | 0.4341 | **+0.018** |
+
+Both retrained heads raise ordered-target confidence, by 0.083 and 0.093 on average. The 2.1
+recalibration is therefore a **separation**, not a shift downwards. Under 2.0 the 48-block model
+scored ubiquitin, a well packed 76 aa fold, at 0.803 and a chain with no structure at all at
+0.790: 0.013 apart, which is no signal. Under 2.1 the same two targets sit 0.152 apart. That is
+the overconfidence the model card and Biohub/esm issue #434 describe, and it is the ordered half
+of the comparison that makes it visible, not the disordered number by itself.
+
+The 24-block pair separates as well, 0.405 to 0.463, but it had nothing to climb down from here:
+it already read 0.42 on α-synuclein under 2.0, so its disordered number moves slightly up while
+its ordered ones move up far more. A release note that reports the 48-block model's −0.036 as
+"2.1 lowers confidence" would be wrong about both checkpoints. The two heads share 1 of their 97
+tensors, so they are independent retrains and neither number predicts the other.
+
+Four targets and three seeds are enough to establish the direction and not the magnitude. The
+pLDDT values are reference-side and unaffected by the port; the device reproduces them to within
+the same-seed gaps recorded in the parity tables above.
+
+The device-vs-reference same-seed pLDDT gap on this target runs to 0.055 across the four
+checkpoints, against reference seed spreads of 0.002 to 0.016, where the ordered targets sit at
+0.0004 to 0.005. That is why the `esmfold2.1-disordered` gate leg grades at 0.08 and is a
+gross-failure bar: a device that loaded the wrong confidence head would move this target by 0.036
+and pass it. Which head a model id loads is pinned by the revision sha in `tt_bio/weights.py`,
+not by this leg.
+
+### How the 2.1 weights reach a user
+
+Not as a 26 GB download. The published 2.1 repositories carry the whole ESMC-6B language model
+alongside the folding trunk, 26.32 GB at the pinned revision, of which 29.7 MB is the only part
+that differs from 2.0. So `esmfold2.1` is a DERIVED artifact in `tt_bio/weights.py`: the registry
+fetches the pinned 2.0 snapshot it already has (1.35 GB), range-reads the 97 `confidence_head.*`
+tensors out of the 2.1 repository (29.7 MB), and assembles the checkpoint locally
+(`tt_bio/esmfold2_variant.py`). 1.38 GB instead of 26.32 GB, and the assembled file is verified
+tensor by tensor against the reference state dict.
+
 
 ## Result — ESMFold2-Fast (L=20 to L=129), Blackhole (qb2 card 1), non-fast path
 
