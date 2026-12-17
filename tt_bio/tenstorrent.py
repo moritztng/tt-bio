@@ -1145,7 +1145,7 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
           "trimul_gin", "trunk_hifi3", "dit_sdpa32", "silu_f32", "ln_f32", "triatt_tail", "transition_bw",
           "transition_shard", "dit_mm16", "atom_k1", "dit_b8", "dit_qkv16", "atom_mm16", "adaln_mod", "atom_kvcat", "atom_frame", "atom_adaln32", "atom_ws", "atom_gres",
           "atom_mod", "swiglu_fc12g", "msa_sample", "dit_sdpa_pm", "dit_s16", "dit_chunk", "dit_bpad", "conf_bins", "trimul_t1", "trimul_t2",
-          "trimul_t2g", "triatt_tail_bias", "dit_cond_hifi2", "transition_ws", "ws_ln", "trimul_t1_dram",
+          "trimul_t2g", "triatt_tail_bias", "dit_cond_hifi2", "atom_hifi2", "atom_lofi", "transition_ws", "ws_ln", "trimul_t1_dram",
           "trimul_t2m", "trimul_t2cm", "dit_fuse", "pair_mm", "ref_memo", "edm_device", "ws_l1acc", "ws_resid", "pib_where", "relp_host",
           "trimul_t2w", "narrow_bw16", "ws_l1dest", "opm_jd", "trimul_gin_hifi2", "trimul_gin_b8",
           "ef2_bit_draw", "ef2_pair_init", "ef2_lm_combine", "ef2_relpos_lookup",
@@ -1185,7 +1185,7 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
 # trunk_trace changes no arithmetic -- a replay is the captured program on new input-buffer contents --
 # so it owes a digest comparison rather than a fold grade. It is named here so that it stays out of
 # every shared --fast set until RFD4's own set asks for it.
-UNGRADED_LEVERS = frozenset({"atom_mod", "triatt_tail_pg", "trimul_t1b8_near", "pwa_mm_hifi3", "atom_ws", "atom_gres", "trunk_trace", "triatt_tail_zt", "triatt_sdpa_tail", "triatt_head_groups", "triatt_tail_free", "dit_z16", "dit_bf16", "atom_kvcat", "bres_ta_hifi3", "pz_device", "trimul_b8in", "inproj_k6", "inproj_split", "dit_bpad", "atom_mm16", "triatt_tail_bias", "dit_cond_hifi2", "ws_ln", "dit_fuse",
+UNGRADED_LEVERS = frozenset({"atom_hifi2", "atom_lofi", "atom_mod", "triatt_tail_pg", "trimul_t1b8_near", "pwa_mm_hifi3", "atom_ws", "atom_gres", "trunk_trace", "triatt_tail_zt", "triatt_sdpa_tail", "triatt_head_groups", "triatt_tail_free", "dit_z16", "dit_bf16", "atom_kvcat", "bres_ta_hifi3", "pz_device", "trimul_b8in", "inproj_k6", "inproj_split", "dit_bpad", "atom_mm16", "triatt_tail_bias", "dit_cond_hifi2", "ws_ln", "dit_fuse",
                              "pair_mm", "ref_memo", "trimul_t2m", "edm_device", "ws_l1acc", "pib_where", "relp_host", "trimul_t2w",
                              "narrow_bw16", "ws_l1dest", "trimul_gin_hifi2", "trimul_gin_b8",
                              "ef2_bit_draw", "ef2_pair_init", "ef2_lm_combine",
@@ -10909,22 +10909,50 @@ def _clear_tiles(cache_dir):
             os.remove(os.path.join(cache_dir, f))
 
 
-_HIFI2_CKCS = {}
+_FID_CKCS = {}
 
 
-def _hifi2_ckc(c):
-    """`c` at HiFi2, everything else kept; one object per source config so program caches keep hitting."""
-    h = _HIFI2_CKCS.get(id(c))
+def _fid_ckc(c, fid):
+    """`c` at fidelity `fid`, everything else kept; one object per (source config, fidelity) so program caches
+    keep hitting."""
+    h = _FID_CKCS.get((id(c), fid))
     if h is None:
-        h = _HIFI2_CKCS[id(c)] = (c, type(c)(math_fidelity=ttnn.MathFidelity.HiFi2, math_approx_mode=c.math_approx_mode,
-                                              fp32_dest_acc_en=c.fp32_dest_acc_en, packer_l1_acc=c.packer_l1_acc))
+        h = _FID_CKCS[(id(c), fid)] = (c, type(c)(math_fidelity=fid, math_approx_mode=c.math_approx_mode,
+                                                  fp32_dest_acc_en=c.fp32_dest_acc_en, packer_l1_acc=c.packer_l1_acc))
     return h[1]
 
 
+def _hifi2_ckc(c):
+    return _fid_ckc(c, ttnn.MathFidelity.HiFi2)
+
+
+# Low-fidelity sites: a module marked with a lever (`mark_fidelity_site`) reads its compute config at that lever's
+# fidelity while the lever is on. dit_hifi2 is the bf16 token DiT; atom_hifi2 / atom_lofi are the diffusion module's
+# own linears, the single conditioner and the atom encoder + decoder (the rest of the per-step diffusion math).
+_SITE_FIDELITY = {"dit_hifi2": "HiFi2", "atom_hifi2": "HiFi2", "atom_lofi": "LoFi"}
+
+
+def mark_fidelity_site(root, name, recurse=True):
+    """Put `root` (and, with `recurse`, every Module under it) on lever `name`'s fidelity."""
+    seen, todo = set(), [root]
+    while todo:
+        m = todo.pop()
+        if id(m) in seen:
+            continue
+        seen.add(id(m))
+        if name not in m._fid_sites:
+            m._fid_sites = m._fid_sites + (name,)
+        if recurse:
+            for v in vars(m).values():
+                for x in (v if isinstance(v, (list, tuple)) else (v,)):
+                    if isinstance(x, Module):
+                        todo.append(x)
+
+
 class Module:
-    # Set on the bf16 token DiT's modules (`DiffusionTransformer.mark_hifi2_site`): under dit_hifi2 their
-    # compute config reads at HiFi2, decided per access so a lever set chosen after construction applies.
-    _hifi2_site = False
+    # Levers whose fidelity this module's compute config reads at (`mark_fidelity_site`), decided per access so a
+    # lever set chosen after construction applies.
+    _fid_sites = ()
 
     def __init__(
         self,
@@ -10938,8 +10966,10 @@ class Module:
     @property
     def compute_kernel_config(self):
         c = self._ckc
-        if self._hifi2_site and c is not None and lever("dit_hifi2"):
-            return _hifi2_ckc(c)
+        if c is not None:
+            for name in self._fid_sites:
+                if lever(name):
+                    return _fid_ckc(c, getattr(ttnn.MathFidelity, _SITE_FIDELITY[name]))
         return c
 
     @compute_kernel_config.setter
@@ -19097,17 +19127,7 @@ class DiffusionTransformer(Module):
     def mark_hifi2_site(self):
         """Put this token DiT and every module under it on dit_hifi2 (`Module.compute_kernel_config`).
         The caller marks only a bf16 token DiT; the fp32 one keeps the model's fidelity."""
-        seen, todo = set(), [self]
-        while todo:
-            m = todo.pop()
-            if id(m) in seen:
-                continue
-            seen.add(id(m))
-            m._hifi2_site = True
-            for v in vars(m).values():
-                for x in (v if isinstance(v, (list, tuple)) else (v,)):
-                    if isinstance(x, Module):
-                        todo.append(x)
+        mark_fidelity_site(self, "dit_hifi2")
 
     def _cond_grid(self):
         """`dit_cond_grid`: the sigmoid conditioning linears' core grid (none: ttnn's own pick)."""
@@ -21030,6 +21050,12 @@ class Diffusion(Module):
         self.feat_to_pos_linear_weight = self.torch_to_tt(
             "atom_attention_decoder.atom_feat_to_atom_pos_update.1.weight"
         )
+        # atom_hifi2 / atom_lofi: every other module the per-step diffusion math runs through. The diffusion module
+        # itself is marked alone (its own linears), never recursively, so the token DiT keeps its own lever.
+        for name in ("atom_hifi2", "atom_lofi"):
+            mark_fidelity_site(self, name, recurse=False)
+            for m in (self.encoder, self.decoder, self.conditioner_transition_0, self.conditioner_transition_1):
+                mark_fidelity_site(m, name)
 
     def _condition_once(self, s_trunk, s_inputs, c):
         """The rollout-invariant half of the single conditioning, and `c` cut into atom windows."""
