@@ -48,6 +48,9 @@ ARMS = {
     "nomask": ("HiFi4", False, False, None, None, True, {"ABLATE_MASK_READ": "1"}),
     "nomask_lofi": ("LoFi", False, False, None, None, True, {"ABLATE_MASK_READ": "1"}),
     "dst16": ("HiFi4", False, False, None, None, False, {}),
+    # the reader's DRAM/NoC read barrier cadence: the wheel's get_barrier_read_threshold gives 2 tiles at ~110+ cores
+    **{f"bar{t}": ("HiFi4", False, False, None, None, True, {"READER_BARRIER_T": str(t)}) for t in (4, 8, 16, 32, 64)},
+    "bar16_lofi": ("LoFi", False, False, None, None, True, {"READER_BARRIER_T": "16"}),
 }
 
 
