@@ -78,6 +78,9 @@ def main() -> int:
     ap.add_argument("--batch", type=int, default=8)
     ap.add_argument("--op-steps", default="3,4,5,6")
     ap.add_argument("--out", required=True)
+    ap.add_argument("--lever", choices=("both", "rotate_points", "dit_out_rm"), default="both",
+                    help="what arm 'on' enables; arm 'off' always disables both")
+    ap.add_argument("--pairs", type=int, default=4)
     a = ap.parse_args()
     op_steps = {int(x) for x in a.op_steps.split(",")}
     out_path = Path(a.out)
@@ -174,19 +177,21 @@ def main() -> int:
         finally:
             rec["step"].append(time.perf_counter() - t0)
 
+    bmm = lambda x, R: torch.bmm(x, R)
+    no_outrm = lambda n: False if n == "dit_out_rm" else _lever(n)
+    on_rot = _rot if a.lever in ("both", "rotate_points") else bmm
+    on_lever = _lever if a.lever in ("both", "dit_out_rm") else no_outrm
+    assert _lever("dit_out_rm"), "dit_out_rm is not on by default here, the arms would not differ"
+
     def set_arm(arm):
-        if arm == "off":
-            B2.rotate_points = lambda x, R: torch.bmm(x, R)
-            T.lever = lambda n: False if n == "dit_out_rm" else _lever(n)
-        else:
-            B2.rotate_points, T.lever = _rot, _lever
+        B2.rotate_points, T.lever = (bmm, no_outrm) if arm == "off" else (on_rot, on_lever)
         ad.score_model._release_trace()
 
     B2.AtomDiffusion.sample = sample_w
     T.DiffusionModule.forward_traced = ft_w
     legs = []
     try:
-        order = [arm for p in range(4) for arm in (("off", "on") if p % 2 == 0 else ("on", "off"))]
+        order = [arm for p in range(a.pairs) for arm in (("off", "on") if p % 2 == 0 else ("on", "off"))]
         for arm in order:
             set_arm(arm)
             rec["sample"].clear(); rec["step"].clear()
@@ -217,6 +222,7 @@ def main() -> int:
         a_, b_ = legs[i], legs[i + 1]
         on, off = (a_, b_) if a_["arm"] == "on" else (b_, a_)
         pairs.append({k: round(on[k] - off[k], 4) for k in ("diff_s_fold", "steady_diff_s_fold", "host_between_ms_step", "step_ms_median", "wall_s_fold")})
+    out["lever"] = a.lever
     out["pairs_on_minus_off"] = pairs
     out["median_on_minus_off"] = {k: round(statistics.median(p[k] for p in pairs), 4) for k in pairs[0]}
     out["digests"] = sorted({l["digest"] for l in legs})
