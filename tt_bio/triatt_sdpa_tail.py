@@ -242,7 +242,9 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
     )
     use_streaming = use_v4
     use_zt_split = bool(out_t) and (ZT_NCRISC_TILES > 0) and (not is_wormhole())
-    use_reader_tail = use_zt_split or (READ_PACE > 0)
+    read_pace = 0 if is_wormhole() else int(READ_PACE)
+    zin_prefetch = bool(ZIN_PREFETCH) and (not is_wormhole())
+    use_reader_tail = use_zt_split or (read_pace > 0)
     zt_split_m = Sq_chunk_t - min(int(ZT_NCRISC_TILES), Sq_chunk_t // 2) if use_zt_split else Sq_chunk_t
     keep_cbs = {29} if use_v4 else set()  # cb_sum_A for ping-pong deferred GATE(nb-1)
     unused_cbs = _UNUSED_ONE_K_CBS - keep_cbs
@@ -405,8 +407,8 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
         reader_defs["ZT_SPLIT"] = "1"
         if TAIL_ABL:
             reader_defs["TAIL_ABL"] = str(TAIL_ABL)
-    if READ_PACE > 0:
-        reader_defs["READ_PACE"] = str(int(READ_PACE))
+    if read_pace > 0:
+        reader_defs["READ_PACE"] = str(read_pace)
 
     compute_defs = dict(common_defs)
     if not p["fp32_dest_acc"]:
@@ -440,12 +442,12 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
         writer_defs["TAIL_ABL"] = str(TAIL_ABL)
     if use_zt_split:
         writer_defs["ZT_SPLIT"] = "1"
-    if ZIN_PREFETCH:
+    if zin_prefetch:
         writer_defs["ZIN_PREFETCH"] = "1"
     if use_v4:
         writer_defs["DEFERRED_GATE"] = "1"
-    if READ_PACE > 0:
-        writer_defs["READ_PACE"] = str(int(READ_PACE))
+    if read_pace > 0:
+        writer_defs["READ_PACE"] = str(read_pace)
 
     q_a, k_a, v_a, m_a = q.buffer_address(), k.buffer_address(), v.buffer_address(), mask.buffer_address()
     wo_a, g_a, zin_a, zout_a = wo.buffer_address(), g.buffer_address(), z_in.buffer_address(), z_out.buffer_address()

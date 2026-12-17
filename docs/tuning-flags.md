@@ -1017,7 +1017,13 @@ non-skewed DRAM bias), 2D weight multicast (`AUTO_W_MCAST`), 4-row stage-major b
 projection (`AUTO_CMP_BATCH=4`, `BBLK=2`), NOC-paced plain reads (`AUTO_R_PACE=1`), and local L1 CPU bias gather
 (`AUTO_BG_CPU`). Same bits (`coords` equal, max diff 0.0 across sizes 224 to 512 including ragged 300 and 333), taking
 a further 0.164 s off an 8-fold batch of 512-token folds (6.356 to 6.201 s a fold at 1343 MHz median; 0.812 to 0.475 ms
-per call at 512 tokens).
+per call at 512 tokens). `triatt_sdpa_tail` runs a staged zero-reconfig Blackhole pipeline (`TAIL_STREAMING=4`,
+`SUBEXP_MATH_TILES=6`, `QK_SEED_SRCB=4`) that splits `sub_exp` across `TRISC_MATH` and `TRISC_PACK`, overlaps deferred
+gate and reciprocal SFPU work on `TRISC_PACK` with `MAX`/`PV`/`QK` on `TRISC_MATH`, splits transposed `z^T` writes
+across `NOC_1` and `NOC_0` (`ZT_NCRISC_TILES=3`), prefetches `z_in` and the next gate ahead of the head all-gather
+(`ZIN_PREFETCH`), and paces DRAM reads (`READ_PACE=8`). Same bits (`coords` and `z` equal, max diff 0.0 across all 8
+folds and 14 multi-size checks from 128 to 1024 tokens), taking another 0.167 s off an 8-fold batch of 512-token folds
+(6.113 to 5.949 s a fold across 4 interleaved ABBA pairs at 1325-1350 MHz median).
 
 **RFD4** runs its trunk's pair transition and triangle-multiplication input projection with block-fp8
 weights and a bf16 matmul kernel, and runs the pair transition (`pair_block`) and the triangle
