@@ -149,12 +149,6 @@ void kernel_main() {
 #endif
     constexpr bool RD_GM = T1GMASK && !(QORD == 3);
     t1_gather::Gather<NB, IL, ABL, T1B8, RD_GM> gather;
-#if defined(T1_DIRECT_L1_A) && defined(T1_Q_ORDER) && T1_Q_ORDER == 1
-    // Even qi all route to `a` (L1 direct), so reader never uses c_25 staging.
-    gather.init(tt::CBIndex::c_25, tt::CBIndex::c_27, true);
-#else
-    gather.init(tt::CBIndex::c_25, tt::CBIndex::c_27);
-#endif
 #endif
 #if T1STATS
 #if T1SPLIT
@@ -261,6 +255,15 @@ void kernel_main() {
     cb_push_back(gamma_cb, Kt);
     cb_push_back(beta_cb, Kt);
     if constexpr (NG) cb_push_back(wo_cb, Kt * NG);
+#if T1SPLIT
+#if defined(T1_DIRECT_L1_A) && defined(T1_Q_ORDER) && T1_Q_ORDER == 1
+    // Even qi all route to `a` (L1 direct), so reader never uses c_25 staging.
+    gather.init(tt::CBIndex::c_25, tt::CBIndex::c_27, true);
+#else
+    // Init gather after weight_mcast (which uses write_reg_cmd_buf on sender core).
+    gather.init(tt::CBIndex::c_25, tt::CBIndex::c_27);
+#endif
+#endif
 
     // Row tile (b, x, yt) of z is page ((b * S + x) * St + yt) * Kt + dt (trimul_tail.t1_x_page); z_page is unit u's
     // first row tile.

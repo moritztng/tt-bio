@@ -85,10 +85,8 @@ struct Gather {
                 constexpr bool POSTED = (T1_GATH_WR == 3);
                 const uint64_t local_stage = get_noc_addr(stage0);
                 ncrisc_noc_write_set_state<POSTED, true>(noc_index, write_reg_cmd_buf, local_stage, RB);
-                ncrisc_noc_write_set_state<POSTED, true>(noc_index, write_at_cmd_buf, local_stage, RB);
                 if constexpr (!POSTED) {
                     ncrisc_noc_set_transaction_id(noc_index, write_reg_cmd_buf, 1);
-                    ncrisc_noc_set_transaction_id(noc_index, write_at_cmd_buf, 1);
                 }
             }
 #endif
@@ -109,7 +107,6 @@ struct Gather {
         if constexpr (!B8) {
             if (stage0) {
                 ncrisc_noc_set_transaction_id(noc_index, write_reg_cmd_buf, 0);
-                ncrisc_noc_set_transaction_id(noc_index, write_at_cmd_buf, 0);
             }
         }
 #endif
@@ -337,9 +334,19 @@ struct Gather {
 #ifdef T1_GATH_WR
 #if T1_GATH_WR == 2
             noc_async_write_set_trid(1);
-#endif
-#if T1_GATH_WR < 3
             noc_async_write_one_packet_set_state<false>(local_stage, B8 ? RB8 : RB);
+#elif T1_GATH_WR == 1
+            noc_async_write_one_packet_set_state<false>(local_stage, B8 ? RB8 : RB);
+#elif T1_GATH_WR >= 3
+            if constexpr (!B8 && !(SKIP & 32)) {
+                constexpr bool POSTED = (T1_GATH_WR == 3);
+                ncrisc_noc_write_set_state<POSTED, true>(noc_index, write_cmd_buf, local_stage, RB);
+                if constexpr (!POSTED) {
+                    ncrisc_noc_set_transaction_id(noc_index, write_cmd_buf, 1);
+                }
+            } else if constexpr (B8 && !(SKIP & 32)) {
+                noc_async_write_one_packet_set_state<false>(local_stage, RB8);
+            }
 #endif
 #endif
             [[maybe_unused]] uint32_t last_s = 0, last_d = 0;
@@ -383,9 +390,9 @@ struct Gather {
 #if defined(T1_GATH_WR) && T1_GATH_WR >= 3
                             constexpr bool POSTED = (T1_GATH_WR == 3);
                             ncrisc_noc_write_with_state<noc_mode, POSTED, false, true>(
-                                noc_index, write_reg_cmd_buf, sl, d0);
+                                noc_index, write_cmd_buf, sl, d0);
                             ncrisc_noc_write_with_state<noc_mode, POSTED, false, true>(
-                                noc_index, write_at_cmd_buf, sr, d0 + FB);
+                                noc_index, write_reg_cmd_buf, sr, d0 + FB);
                             last_s = sr; last_d = d0 + FB;
 #elif defined(T1_GATH_WR)
                             noc_async_write_one_packet_with_state<false>(sl, d0);
@@ -402,9 +409,9 @@ struct Gather {
 #if defined(T1_GATH_WR) && T1_GATH_WR >= 3
                             constexpr bool POSTED = (T1_GATH_WR == 3);
                             ncrisc_noc_write_with_state<noc_mode, POSTED, false, true>(
-                                noc_index, write_reg_cmd_buf, s0, d0);
+                                noc_index, write_cmd_buf, s0, d0);
                             ncrisc_noc_write_with_state<noc_mode, POSTED, false, true>(
-                                noc_index, write_at_cmd_buf, s0 + FB, d0 + FB);
+                                noc_index, write_reg_cmd_buf, s0 + FB, d0 + FB);
                             last_s = s0 + FB; last_d = d0 + FB;
 #elif defined(T1_GATH_WR)
                             noc_async_write_one_packet_with_state<false>(s0, d0);
@@ -420,8 +427,8 @@ struct Gather {
             }
 #if defined(T1_GATH_WR) && T1_GATH_WR == 3
             if constexpr (!B8 && !(SKIP & 32)) {
+                while (!noc_cmd_buf_ready(noc_index, write_cmd_buf));
                 while (!noc_cmd_buf_ready(noc_index, write_reg_cmd_buf));
-                while (!noc_cmd_buf_ready(noc_index, write_at_cmd_buf));
                 if constexpr (noc_mode == DM_DEDICATED_NOC) {
                     noc_posted_writes_num_issued[noc_index] += 2u * NB * IL;
                 }
@@ -439,6 +446,7 @@ struct Gather {
                     noc_nonposted_writes_acked[noc_index] += nw;
                 }
                 noc_async_write_barrier_with_trid(1);
+                ncrisc_noc_set_transaction_id(noc_index, write_cmd_buf, 0);
             }
 #elif defined(T1_GATH_WR)
 #if T1_GATH_WR == 2
