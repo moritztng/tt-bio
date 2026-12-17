@@ -12,7 +12,7 @@ interleaved in ABBA rounds so clock and loadavg drift land on every arm alike:
             host thread is idle during the fold (cell minus contention).
 
 Modifiers: "<arm>+tt" replays the trunk from a capture; "<arm>+oldaug" featurises with the per-uid
-conformer augmentation loop instead of the batched augment_conformers; "<arm>+spin|yield|pause|sleep|hybrid"
+conformer augmentation loop instead of the batched augment_conformers; "<arm>+spin|yield|pause|sleep[us]|hybrid[us]"
 sets how ttnn's host threads wait for the device (perf/bzg_hostspin/spinwait.c, loaded with LD_PRELOAD).
 
 Every block records wall, the gap to the previous block, main-thread and process CPU, CPU per
@@ -233,6 +233,11 @@ def main() -> int:
         tag, (arm, *mods) = arm, arm.split("+")
         if set(mods) - {"tt", "oldaug", *policies}:
             raise SystemExit(f"unknown modifier in {tag!r}")
+        for m in mods:      # "sleep<us>" / "hybrid<us>": that nap, or that PAUSE phase, in microseconds
+            k = m.rstrip("0123456789")
+            if m not in policies and k in ("sleep", "hybrid") and m != k:
+                us = int(m[len(k):]) * 1000
+                policies[m] = (3, us, 0) if k == "sleep" else (4, a.sleep_ns, us)
         pol = [m for m in mods if m in policies]
         if pol and (sw_set is None or not float(os.environ.get("TT_METAL_OPERATION_TIMEOUT_SECONDS") or 0)):
             raise SystemExit(f"{tag!r} needs LD_PRELOAD=spinwait.so and TT_METAL_OPERATION_TIMEOUT_SECONDS > 0")
