@@ -89,13 +89,12 @@ LEVERS_NORMAL = frozenset({"trimul_ibw", "trimul_tail", "trunk_hifi3", "dit_sdpa
 # 44 paired, top pose median 1.251 A vs 1.797 A, docking 24/44 both, pLDDT within 0.004 per complex (spd-integrate
 # gb2t). 512 x 1: Wormhole 25.9 -> 24.1 s, p150a 13.58 -> 13.03 s (spd-gap-small). Their normal grade fails the
 # 0.6 A kill bar on both (top pose 0.876 / 0.845 A), so normal keeps the incumbent.
-# diffusion_bf16 is NOT in this set: no code on Boltz-2's path reads it. The lever is read by openfold3_fold.py and
-# protenix.py only, Boltz-2 builds its own DiffusionTransformer whose activations are bf16 either way, and
-# capabilities.py offers --diffusion_precision for Protenix and Mol-1 alone. Dropping it folds a byte-identical CIF:
-# page cell 512 x 1 on p300c, one process per arm, fast with and without it (bzx-precision-graded screen2, 2026-12-16).
-# It had sat in the set since the port claiming a precision trade that never happened. The same dead name is still in
+# diffusion_bf16, dit_sdpa and atom_sdpa are NOT in this set: no code on Boltz-2's path reads any of them
+# (diffusion_bf16 is read by openfold3_fold.py and protenix.py; dit_sdpa by protenix.py; atom_sdpa by
+# openfold3_atom_transformer.py and protenix.py). Dropping them folds byte-identical CIFs on the 512 x 1 page cell
+# (p300c, one process per arm, bzx-precision-graded screen2 and screen4, 2026-12-16). The same dead names remain in
 # the BoltzGen copy (boltzgen/model/models/boltz.py).
-LEVERS_FAST = frozenset({"acc_off", "dit_sdpa", "transition_b8", "opm_b8", "atom_sdpa",
+LEVERS_FAST = frozenset({"acc_off", "transition_b8", "opm_b8",
                          "trimul_ibw", "trimul_tail", "trimul_gin", "trunk_hifi3", "dit_sdpa32", "silu_f32",
                          "triatt_tail", "adaln_mod", "transition_ws", "trimul_t1", "trimul_t2", "ws_resid",
                          "opm_jd", "atomp_dev"})
@@ -204,15 +203,6 @@ WH_LEVERS_FAST = LEVERS_FAST | {"triatt_ln", "apb_ln", "dit_cond_jit", "trimul_s
 # pairs at AICLK median 1331-1343 MHz, -0.38 s median (n2bh, 2026-11-20). 44-fold fast grade vs the set before them
 # (g2bh): PASS, top pose median 1.042 A (floor 1.584 A), DockQ +0.0052 [-0.0007, +0.0135], CA-lDDT -0.0005
 # [-0.0019, +0.0007], docking 24 -> 24.
-# atom_l1 + dit_chunk + dit_fc123g + dit_hifi2 + dit_mask8 + dit_shard + small_mm (f_h2 stack, with _dit_fc123g_kb
-# L1-budget K-block sizing so 5-sample BH diffusion fits at bw=2 <= 900 KB): clean p150a 512 x 1 fast, 4 in-process
-# pairs at AICLK 1350 MHz, -0.716 s (-6.9%) median (bh_p150a_ab/f_h2, spd-m-boltz2-7, 2026-12-09). 43/44-fold fast
-# grade on qb2 (g1bhf3, 2026-12-10): PASS, 0 failed/non-finite, top pose median 1.684 A (floor 1.716 A), CA-lDDT
-# -0.0028 [-0.0075, +0.0039], pLDDT -0.0020 [-0.0033, -0.0007], ipTM +0.0466 [+0.0255, +0.0695], docking 23 -> 23.
-BH_LEVERS_FAST = LEVERS_FAST | {"dit_shoist", "ie_dev", "dit_qkvf", "dit_qkvf_h4", "triatt_ln", "triatt_ln_b8",
-                                "triatt_ln_b8g", "atom_kvw", "trimul_x8", "pair_x8t", "adaln_at",
-                                "atom_l1", "dit_chunk", "dit_fc123g", "dit_hifi2", "dit_mask8", "dit_shard",
-                                "small_mm"}
 # Blackhole normal adds the fast set's fusions that change no arithmetic or only regroup an fp32 modulate: triatt_tail,
 # adaln_mod, transition_ws, ws_resid. p150a 512 x 1, in-process pairs at AICLK ~1349 MHz: -0.60 s median (l0bh,
 # spd-m-boltz2-3, 2026-11-05). 44-fold normal grade on p150a against TT_BIO_LEVERS=none (gsbh): PASS, top pose median
@@ -271,6 +261,18 @@ BH_LEVERS_NORMAL = LEVERS_NORMAL | {"triatt_tail", "adaln_mod", "transition_ws",
                                    "triatt_ln", "trimul_t1", "trimul_t1_psig", "ws_l1dest", "ws_psilu", "dit_shoist",
                                    "adaln_at", "triatt_tail_t_pipe", "triatt_ln_b8", "triatt_ln_b8g", "transition_b8",
                                    "triatt_sdpa_tail", "dit_gres", "dit_shard", "dit_fc123g", "atom_mod", "dit_tl1"}
+# atom_l1 + dit_chunk + dit_fc123g + dit_hifi2 + dit_mask8 + dit_shard + small_mm (f_h2 stack, with _dit_fc123g_kb
+# L1-budget K-block sizing so 5-sample BH diffusion fits at bw=2 <= 900 KB): clean p150a 512 x 1 fast, 4 in-process
+# pairs at AICLK 1350 MHz, -0.716 s (-6.9%) median (bh_p150a_ab/f_h2, spd-m-boltz2-7, 2026-12-09). 43/44-fold fast
+# grade on qb2 (g1bhf3, 2026-12-10): PASS, 0 failed/non-finite, top pose median 1.684 A (floor 1.716 A), CA-lDDT
+# -0.0028 [-0.0075, +0.0039], pLDDT -0.0020 [-0.0033, -0.0007], ipTM +0.0466 [+0.0255, +0.0695], docking 23 -> 23.
+# Blackhole --fast is composed additively over BH_LEVERS_NORMAL so it never falls behind normal when new fusions land
+# (before this change BH_LEVERS_FAST was built from LEVERS_FAST and missed nine normal wins: atom_mod, dit_gres,
+# dit_tl1, triatt_k1, triatt_sdpa_tail, triatt_tail_t_pipe, trimul_t1_psig, ws_l1dest, ws_psilu). acc_off stays in
+# fast: on the 44-fold BH fast grade (run4, 5 samples) dropping it passed accuracy (CA-lDDT +0.0016, pose 1.200 A vs
+# 1.854 A floor) but cost +0.84 s/fold median (0.970x).
+BH_LEVERS_FAST = BH_LEVERS_NORMAL | {"acc_off", "opm_b8", "trimul_gin", "ie_dev",
+                                     "dit_chunk", "dit_hifi2", "dit_mask8", "small_mm"}
 
 
 def _under_levers(method):
