@@ -26,7 +26,6 @@
 #include "api/compute/eltwise_unary/sfpu_split_includes.h"
 #include "api/compute/eltwise_unary/eltwise_unary.h"
 #include "api/compute/eltwise_unary/rsqrt.h"
-#include "api/compute/compute_kernel_api/binary_dest_reuse_tiles.h"
 #include "../trimul_gin_moved/sigmoid_poly.hpp"
 #include "../trimul_gin_moved/sigmoid_lut2.hpp"
 #include "unit.hpp"
