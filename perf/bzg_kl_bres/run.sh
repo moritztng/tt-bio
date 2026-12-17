@@ -2,7 +2,7 @@
 # Detached bzg-kl-bres campaign on .33 chips 4, 5, 13, 25 (state/bzg/HOLDER). Guard before launch and every 5 min;
 # on a foreign user every job is stopped within ~60 s and STOPPED is written.
 #   c4 : B=8 cfcb_512 ABBA (timing lock, 20 Hz power), then the multi-size probe (smoke + fp64 op error)
-#   c5, c13, c25 : grade folds, arms n0 (main) and bres2 (+trimul_bres_hifi2), 11-set + cropped 512 set,
+#   c5, c13, c25 : grade folds, arms n0 (main) and bres2 (+trimul_bres_hifi2), cropped 512 set,
 #                  seeds 101-104 x 5 samples; c25 then repeats the size probe for cross-chip digests
 set -u
 R=/home/ttuser/bzg/bzg-kl-bres
@@ -54,9 +54,11 @@ lane() {  # lane NAME steps...
   "$@"
   log "end $name rc=$?"
 }
-A="9TH6,9W89,9W8A,9TY2,9TH6_512,9W89_512,9W8A_512,9TY2_512"
-B="9W3L,9LV4,9LLG,28VJ,9W3L_512,9LV4_512,9LLG_512,28VJ_512"
-C="9HL2,9DBP,9PCQ,9HL2_512,9DBP_512,9PCQ_512"
+# The cropped 512 set only: every 11-set complex is 515-791 tokens, where bmm_res never serves Boltz-2 normal, so the
+# lever is bit-inert there (probe_sizes.py checks off == on digests at 256/384/768/1024)
+A="9TH6_512,9W89_512,9W8A_512,9TY2_512"
+B="9W3L_512,9LV4_512,9LLG_512,28VJ_512"
+C="9HL2_512,9DBP_512,9PCQ_512"
 BRES="bres2:L=+trimul_bres_hifi2"
 c4() {
   [ -s "$RUN/abba.done" ] || { job 4 10800 "$RUN/abba.log" perf/bzg_kl_bres/ab_b8_fold.py --out "$RUN/abba.json" \
