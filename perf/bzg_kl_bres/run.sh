@@ -79,8 +79,9 @@ while :; do
   for _ in $(seq 60); do sleep 5; done
   g=$(bash "$G") || {
     log "STOP foreign: $g"; echo "$(date -u +%FT%TZ) $g" > "$RUN/STOPPED"
-    for p in "${PIDS[@]}"; do kill -INT -- "-$p" 2>/dev/null; done; sleep 20
-    for p in "${PIDS[@]}"; do kill -9 -- "-$p" 2>/dev/null; done; exit 4; }
+    # timeout(1) puts each job in its own process group, so the jobs are stopped by their --out path too
+    for p in "${PIDS[@]}"; do kill -INT -- "-$p" 2>/dev/null; done; pkill -INT -f -- "--out $RUN/"; sleep 20
+    for p in "${PIDS[@]}"; do kill -9 -- "-$p" 2>/dev/null; done; pkill -KILL -f -- "--out $RUN/"; exit 4; }
 done
 log "ALL LANES FINISHED"
 date -u +%FT%TZ > "$RUN/ALL_DONE"
