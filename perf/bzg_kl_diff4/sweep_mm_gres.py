@@ -128,16 +128,18 @@ def main() -> int:
                 for r in ok:
                     cfg = tuple(r["cfg"])
                     legs = []
+                    pair = (("base", BASE), ("cand", cfg))
                     for rnd in range(a.rounds):
-                        order = (BASE, cfg, cfg, BASE) if rnd % 2 == 0 else (cfg, BASE, BASE, cfg)
-                        for c in order:
+                        order = (pair[0], pair[1], pair[1], pair[0]) if rnd % 2 == 0 else \
+                                (pair[1], pair[0], pair[0], pair[1])
+                        for label, c in order:
                             ttnn.synchronize_device(dev)
                             t0 = time.perf_counter()
                             for _ in range(a.reps):
                                 o = run(c)
                                 ttnn.deallocate(o)
                             ttnn.synchronize_device(dev)
-                            legs.append((("base" if c == BASE else "cand"), 1e3 * (time.perf_counter() - t0) / a.reps))
+                            legs.append((label, 1e3 * (time.perf_counter() - t0) / a.reps))
                     per = {k: sorted(ms for n2, ms in legs if n2 == k) for k in ("base", "cand")}
                     r["ms_base"] = round(statistics.median(per["base"]), 4)
                     r["ms_cand"] = round(statistics.median(per["cand"]), 4)
