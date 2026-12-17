@@ -138,13 +138,19 @@ struct Gather {
                         if (!((side ? xr : xl) >> il & 1u)) continue;
                         const uint32_t* mp =
                             reinterpret_cast<const uint32_t*>(face_row(mk0, r0 + il) + side * FB);
-                        uint32_t mb[8];
-                        for (uint32_t k = 0; k < 8; ++k) mb[k] = m32(mp[k]);
+                        uint32_t mb[8], nz_idx[8], z_idx[8];
+                        uint32_t nnz = 0, nz = 0;
+                        for (uint32_t k = 0; k < 8; ++k) {
+                            const uint32_t m = m32(mp[k]);
+                            mb[k] = m;
+                            if (m == 0) z_idx[nz++] = k;
+                            else if (m != 0xFFFFFFFFu) nz_idx[nnz++] = k;
+                        }
                         for (uint32_t c = 0; c < 32; ++c) {
                             uint32_t* sp =
                                 reinterpret_cast<uint32_t*>(face_row(src + il * TB, c) + side * FB);
-                            sp[0] &= mb[0]; sp[1] &= mb[1]; sp[2] &= mb[2]; sp[3] &= mb[3];
-                            sp[4] &= mb[4]; sp[5] &= mb[5]; sp[6] &= mb[6]; sp[7] &= mb[7];
+                            for (uint32_t i = 0; i < nnz; ++i) sp[nz_idx[i]] &= mb[nz_idx[i]];
+                            for (uint32_t i = 0; i < nz; ++i) sp[z_idx[i]] = 0;
                         }
                     }
                 asm volatile("" ::: "memory");
