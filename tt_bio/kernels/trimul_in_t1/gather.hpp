@@ -353,30 +353,42 @@ struct Gather {
             noc_async_read_barrier();
 #endif
             if constexpr (GM && !(SKIP & 32)) {
+                auto m32 = [](uint32_t mw) -> uint32_t {
+                    return ((mw & 0xFFFFu) ? 0xFFFFu : 0u) | ((mw >> 16) ? 0xFFFF0000u : 0u);
+                };
                 for (uint32_t side = 0; side < 2 && (xl | xr); ++side)
                     for (uint32_t il = 0; il < IL; ++il) {
                         if (!((side ? xr : xl) >> il & 1u)) continue;
                         const uint32_t r = r0 + il;
-                        volatile tt_l1_ptr uint16_t* m =
-                            reinterpret_cast<volatile tt_l1_ptr uint16_t*>(face_row(mk0, r) + side * FB);
-                        for (uint32_t j = 0; j < NB; ++j) {
-                            const uint32_t st = gbase + j * SB;
-                            if constexpr (B8) {
+                        if constexpr (B8) {
+                            volatile tt_l1_ptr uint16_t* m =
+                                reinterpret_cast<volatile tt_l1_ptr uint16_t*>(face_row(mk0, r) + side * FB);
+                            for (uint32_t j = 0; j < NB; ++j) {
+                                const uint32_t st = gbase + j * SB;
                                 volatile tt_l1_ptr uint8_t* d = reinterpret_cast<volatile tt_l1_ptr uint8_t*>(
                                     st + EB + ((r >> 4) * 2 + side) * FB8 + (r & 15) * RB8);
                                 for (uint32_t k = 0; k < 16; ++k)
                                     if (!m[k]) d[k] = 0;
-                            } else {
-                                volatile tt_l1_ptr uint16_t* d =
-                                    reinterpret_cast<volatile tt_l1_ptr uint16_t*>(face_row(st, r) + side * FB);
-                                for (uint32_t k = 0; k < 16; ++k)
-                                    if (!m[k]) d[k] = 0;
+                            }
+                        } else {
+                            const uint32_t* mp =
+                                reinterpret_cast<const uint32_t*>(face_row(mk0, r) + side * FB);
+                            uint32_t mb[8];
+                            for (uint32_t k = 0; k < 8; ++k) mb[k] = m32(mp[k]);
+                            for (uint32_t j = 0; j < NB; ++j) {
+                                const uint32_t st = gbase + j * SB;
+                                uint32_t* d = reinterpret_cast<uint32_t*>(face_row(st, r) + side * FB);
+                                d[0] &= mb[0]; d[1] &= mb[1]; d[2] &= mb[2]; d[3] &= mb[3];
+                                d[4] &= mb[4]; d[5] &= mb[5]; d[6] &= mb[6]; d[7] &= mb[7];
                             }
                         }
                     }
+                asm volatile("" ::: "memory");
             }
             for (uint32_t j = 0; j < NB; ++j, page += SS) {
-                if constexpr ((SKIP & 64) || (SKIP & 4096)) continue;
+                if constexpr (SKIP & 64) continue;
+                if (masked && (SKIP & 2048)) continue;
+                if (!masked && (SKIP & 4096)) continue;
                 const uint32_t st = gbase + j * SB;
                 if constexpr (B8 && IL == 8) {
                     const uint32_t off = EB + (r0 >> 4) * 2 * FB8 + (r0 & 15) * RB8;
