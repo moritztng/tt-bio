@@ -106,6 +106,7 @@ SKIP_ZERO_ATTN_MASK = True
 # under `triatt_ln_b8`, to price what folding that narrow into triatt_ln's packer is worth. Values are WRONG; this is
 # never set in a model path.
 SKIP_BIAS_B8 = False
+SKIP_S_TRACK = ""  # bench-only ablation: "trans" skips transition_s, "all" skips the single track
 # Diagnostic: audit every mask a module declares 0/1 (`mask01`) before T1's fused gate trusts it
 # (trimul_tail.t1_mask01_audit). Off by default, it downloads the mask on every masked T1 call.
 T1_MASK01_AUDIT = bool(os.environ.get("TT_BIO_T1_MASK01_AUDIT"))
@@ -17529,6 +17530,8 @@ class PairformerLayer(Module):
             # block, so this block's part of it is the pair bias its attention would add.
             self.s_on_host.append(self.attention_pair_bias.compute_bias(_z_compute(z, wide)))
             return s, z
+        if self.transform_s and SKIP_S_TRACK == "all":
+            return s, z
         if self.transform_s:
             # An fp32 single track keeps its per-token part only through an fp32 norm: `ttnn.layer_norm` on
             # the bf16 copy loses it the same way the Transition's norm did (`fp32_layer_norm`).
@@ -17558,6 +17561,8 @@ class PairformerLayer(Module):
             s = self._s_residual(s, s_update)
             _layer_tap("s_apb", s)
 
+            if SKIP_S_TRACK == "trans":
+                return s, z
             s_update = self.transition_s(s if self.s_fp32 else self._s_compute(s), mask=trans_mask_s)
             s = self._s_residual(s, s_update)
             _layer_tap("s_transition", s)

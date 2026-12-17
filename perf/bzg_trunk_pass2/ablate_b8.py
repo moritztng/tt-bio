@@ -81,13 +81,15 @@ def main() -> int:
     batches = [to_batch(state.prepare(p, method=None, progress=state.pfn)[0], state.torch_device) for p in paths]
 
     abl = {s.strip() for s in a.ablate.split(",") if s.strip()}
-    assert abl <= {"back", "bias"}, f"unknown ablation {abl - {'back', 'bias'}}"
+    known = {"back", "bias", "trans_s", "s_track"}
+    assert abl <= known, f"unknown ablation {abl - known}"
     model._levers = set(boltz2.BH_LEVERS_NORMAL)
 
     def apply_arm(b: int):
         """Arm 0 is the untouched path; arm 1 deletes the chosen handoffs (wrong values, timing only)."""
         RP.SKIP_BACK = bool(b) and "back" in abl
         T.SKIP_BIAS_B8 = bool(b) and "bias" in abl
+        T.SKIP_S_TRACK = ("all" if "s_track" in abl else "trans" if "trans_s" in abl else "") if b else ""
 
     def run(b: int):
         torch.manual_seed(0)
