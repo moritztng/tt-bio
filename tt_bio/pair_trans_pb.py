@@ -53,6 +53,8 @@ STAGE_MASK = 63
 
 _CACHE: dict = {}
 STATS = [0, 0, 0]     # (trans_only served, trans_pb served, declined)
+TRACE_CFG = 0         # 1 -> record every launch's derived configuration in LAST (diagnostic only)
+LAST: dict = {}
 
 
 def weights(w1: torch.Tensor, w2: torch.Tensor, w3: torch.Tensor, device, dtype=ttnn.bfloat16, half_w1: bool = True):
@@ -466,6 +468,7 @@ def pair_trans_pb(
         LN_FIDELITY, LN_RFID, LN_QFID, LN_CFID, LN_GFID, ABL, STAGE_MASK,
     )
     entry = _CACHE.get(key)
+    entry_was_built = entry is None
     if entry is None:
         entry = _CACHE[key] = _build(
             z, w12, w3, gz, bz, z_out, pb_args, grid, fidelity, eps,
@@ -483,12 +486,24 @@ def pair_trans_pb(
         pb_out.buffer_address() if pb_out is not None else 0,
     )
     pd = MG.bound_descriptor(entry, addrs)
+    pd_was_rebound = pd is None
     if pd is None:
         reader, writer, _ = entry["kernels"]
         reader.common_runtime_args = list(addrs[:8]) + entry["mc"]
         writer.common_runtime_args = [addrs[8], addrs[9]]
         pd = ttnn.ProgramDescriptor(kernels=entry["kernels"], semaphores=entry["sems"], cbs=entry["cbs"])
         MG.remember_bound(entry, addrs, pd)
+
+    if TRACE_CFG:
+        LAST.clear()
+        LAST.update(key=repr(key), cb_req=int(cb_req), lcf=int(_lcf(dev)),
+                    built=entry_was_built, addrs=[int(a) for a in addrs],
+                    rebound=pd_was_rebound, z_is_out=bool(z_out is z),
+                    cb_names=[c for c in sorted(entry.get("cb_debug", {}))] if isinstance(entry, dict) else [],
+                    grid=[int(g) for g in grid], mt=int(mt), hm=int(hm), kt=int(kt), nh=int(nh), ct=int(ct),
+                    mb=int(mb), j_chunk=int(j_chunk), rb=int(rb), wb=int(wb), ln1p=int(ln1p),
+                    sq_bf16=int(sq_bf16), all_bf16=int(all_bf16), fast_rsqrt=int(fast_rsqrt),
+                    resid=bool(resid), serial=entry.get("serial"))
 
     tensors = [z, w12, w3, gz, bz]
     if pb_args is not None:
