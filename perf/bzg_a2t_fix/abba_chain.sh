@@ -6,6 +6,7 @@ R=/home/ttuser/bzg/bzg-a2t-fix; TREE=$R/tree; PY=/home/ttuser/bzg/env/bin/python
 export TT_BIO_CACHE=/home/ttuser/bzg/cache BOLTZ_CACHE=/home/ttuser/bzg/cache
 export OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=2 MKL_NUM_THREADS=2
 . /home/ttuser/bzg/bzg-main-grade/n0/perf/bzg_precision/pod_lib.sh
+CLAIM_N0=$(wc -l < $CLAIM)   # only claim lines written after launch count, or 2026-11 history trips foreign()
 until grep -q "GRADE CHAIN DONE\|STOPPED" $R/grade_chain.log 2>/dev/null; do sleep 60; done
 [ -e $R/STOPPED ] && exit 3
 why=$(foreign) && { echo "$(date -u +%FT%TZ) NOT LAUNCHING ABBA: $why"; exit 3; }

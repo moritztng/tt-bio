@@ -7,6 +7,7 @@ GPY=/home/ttuser/bzg/bzg-precision-graded/gradeenv/bin/python
 DATA=$G/spd-data; Q=$R/qg
 export TT_BIO_CACHE=/home/ttuser/bzg/cache BOLTZ_CACHE=/home/ttuser/bzg/cache
 . $G/n0/perf/bzg_precision/pod_lib.sh
+CLAIM_N0=$(wc -l < $CLAIM)   # only claim lines written after launch count, or 2026-11 history trips foreign()
 A=9TH6_512,9W8A_512,9W3L_512,9LLG_512,9HL2_512,9PCQ_512; B=9W89_512,9TY2_512,9LV4_512,28VJ_512,9DBP_512
 log() { echo "$(date -u +%FT%TZ) $*"; }
 while pgrep -f bzg_a2t_fix/probe.py > /dev/null; do sleep 20; done
