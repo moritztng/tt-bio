@@ -1971,6 +1971,7 @@ T1_LN_FAST = False                # A/B knob: matmul mean/var + in-DST xc^2 + fu
 T1_H_OUTER = False                # A/B knob: decode unit h outer (u -> b, h, xt, yt) for collision-free rr
 T1_G_READER = False               # A/B knob: move g_out DRAM writes from writer to reader (under T1_SPLIT)
 T1_GATH_WR = False                # A/B knob: local L1 self-write instead of self-read for b gather
+T1_GATH_CPU = False               # A/B knob: RISC-V 32-bit L1-to-L1 gather (zero NOC traffic during gather)
 T1_B8 = 0                         # bench knob: a and b as bfp8 (lever trimul_t1b8 in a model)
 T1_C256 = 0                       # bench knob: the c_z 256 / 384 plans without their levers
 # Output tiles T1's writer gathers per read barrier (a divisor of 32) by plan key, where L1 holds the staging
@@ -2404,6 +2405,8 @@ def _build_t1(x, ln_w, ln_b, wpT, wgT, wgo, outs, grid, ckc, mask, eps, il, nb, 
         abl.append(("T1_G_READER", "1"))
     if T1_GATH_WR:
         abl.append(("T1_GATH_WR", "1"))
+    if T1_GATH_CPU:
+        abl.append(("T1_GATH_CPU", "1"))
     if opt_wfl:
         abl.append(("T1WFL", "1"))
     if _t1_psig() or (fg and _sigpoly() and not RNE & 2):
@@ -2576,7 +2579,7 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
     key = ("t1", l1_out, str(x.padded_shape), str(x.dtype), str(wpT.padded_shape), str(wgo.padded_shape), tuple(grid),
            tuple(str(c) for c in ckc), mask is not None, float(eps), _sigpoly(True), RNE, nb,
            T1_RB, T1_SBW, T1_ABL, _t1_psig(), bool(T1_PSIG_FIRST), t1_opts,
-           bool(T1_LN_FAST), bool(T1_H_OUTER), bool(T1_G_READER), bool(T1_GATH_WR),
+           bool(T1_LN_FAST), bool(T1_H_OUTER), bool(T1_G_READER), bool(T1_GATH_WR), bool(T1_GATH_CPU),
            b8, il, w8, split, mcast, g8, gm, fg, T1_FGD if fg else 0, T1_ZPRE,
            T1_LN_BLK, pair, stats is not None, T1_STATS_RND)
     lay = t1_layout(pkey, w8, not pair and (T1_LNPASS or _lever("trimul_t1_lnpass")), il, mask is not None, nb,

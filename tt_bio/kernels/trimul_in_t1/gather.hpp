@@ -130,18 +130,24 @@ struct Gather {
             // `a` is in interleaved L1: bypass local gather staging and send face rows directly to target L1 bank.
             static_assert(!B8);
             if constexpr (GM && !(SKIP & 32)) {
+                auto m32 = [](uint32_t mw) -> uint32_t {
+                    return ((mw & 0xFFFFu) ? 0xFFFFu : 0u) | ((mw >> 16) ? 0xFFFF0000u : 0u);
+                };
                 for (uint32_t side = 0; side < 2 && (xl | xr); ++side)
                     for (uint32_t il = 0; il < IL; ++il) {
                         if (!((side ? xr : xl) >> il & 1u)) continue;
-                        volatile tt_l1_ptr uint16_t* m =
-                            reinterpret_cast<volatile tt_l1_ptr uint16_t*>(face_row(mk0, r0 + il) + side * FB);
+                        const uint32_t* mp =
+                            reinterpret_cast<const uint32_t*>(face_row(mk0, r0 + il) + side * FB);
+                        uint32_t mb[8];
+                        for (uint32_t k = 0; k < 8; ++k) mb[k] = m32(mp[k]);
                         for (uint32_t c = 0; c < 32; ++c) {
-                            volatile tt_l1_ptr uint16_t* s =
-                                reinterpret_cast<volatile tt_l1_ptr uint16_t*>(face_row(src + il * TB, c) + side * FB);
-                            for (uint32_t k = 0; k < 16; ++k)
-                                if (!m[k]) s[k] = 0;
+                            uint32_t* sp =
+                                reinterpret_cast<uint32_t*>(face_row(src + il * TB, c) + side * FB);
+                            sp[0] &= mb[0]; sp[1] &= mb[1]; sp[2] &= mb[2]; sp[3] &= mb[3];
+                            sp[4] &= mb[4]; sp[5] &= mb[5]; sp[6] &= mb[6]; sp[7] &= mb[7];
                         }
                     }
+                asm volatile("" ::: "memory");
             }
             const uint32_t d_off0 = (r0 >> 4) * 2 * FB + (r0 & 15) * RB;
             for (uint32_t c = 0; c < 32; ++c, page += SS) {
@@ -168,6 +174,99 @@ struct Gather {
             cb_pop_front(src_cb, IL);
             return;
         }
+#endif
+#ifdef T1_GATH_CPU
+        // RISC-V unrolled 32-bit L1-to-L1 gather: zero NOC traffic during gather, full overlap with
+        // async NOC writes of the opposite staging buffer, and inline 0/1 mask folding.
+        static_assert(!B8);
+        auto m32 = [](uint32_t mw) -> uint32_t {
+            return ((mw & 0xFFFFu) ? 0xFFFFu : 0u) | ((mw >> 16) ? 0xFFFF0000u : 0u);
+        };
+        for (uint32_t c0 = 0; c0 < 32; c0 += NB) {
+            const uint32_t grp = (c0 / NB) & 1u;
+            const uint32_t gbase = stage0 + grp * NB * TB;
+            if (dirty[grp]) noc_async_writes_flushed();
+            for (uint32_t j = 0; j < NB && !(SKIP & 32); ++j) {
+                const uint32_t c = c0 + j;
+                const uint32_t st = gbase + j * TB;
+                uint32_t s_addr = src + (c >> 4) * 2 * FB + (c & 15) * RB;
+                uint32_t d_addr = st + off0;
+                for (uint32_t il = 0; il < IL; ++il, s_addr += TB) {
+                    if constexpr (IL == 32) d_addr = face_row(st, r0 + il);
+                    // Left face (32 B)
+                    {
+                        uint32_t* dl = reinterpret_cast<uint32_t*>(d_addr);
+                        if constexpr (GM) {
+                            if ((zl >> il) & 1u) {
+                                dl[0] = 0; dl[1] = 0; dl[2] = 0; dl[3] = 0;
+                                dl[4] = 0; dl[5] = 0; dl[6] = 0; dl[7] = 0;
+                            } else {
+                                const uint32_t* sl = reinterpret_cast<const uint32_t*>(s_addr);
+                                uint32_t v0 = sl[0], v1 = sl[1], v2 = sl[2], v3 = sl[3];
+                                uint32_t v4 = sl[4], v5 = sl[5], v6 = sl[6], v7 = sl[7];
+                                if (__builtin_expect((xl >> il) & 1u, 0)) {
+                                    const uint32_t* mp = reinterpret_cast<const uint32_t*>(face_row(mk0, r0 + il));
+                                    v0 &= m32(mp[0]); v1 &= m32(mp[1]); v2 &= m32(mp[2]); v3 &= m32(mp[3]);
+                                    v4 &= m32(mp[4]); v5 &= m32(mp[5]); v6 &= m32(mp[6]); v7 &= m32(mp[7]);
+                                }
+                                dl[0] = v0; dl[1] = v1; dl[2] = v2; dl[3] = v3;
+                                dl[4] = v4; dl[5] = v5; dl[6] = v6; dl[7] = v7;
+                            }
+                        } else {
+                            const uint32_t* sl = reinterpret_cast<const uint32_t*>(s_addr);
+                            uint32_t v0 = sl[0], v1 = sl[1], v2 = sl[2], v3 = sl[3];
+                            uint32_t v4 = sl[4], v5 = sl[5], v6 = sl[6], v7 = sl[7];
+                            dl[0] = v0; dl[1] = v1; dl[2] = v2; dl[3] = v3;
+                            dl[4] = v4; dl[5] = v5; dl[6] = v6; dl[7] = v7;
+                        }
+                    }
+                    // Right face (32 B)
+                    {
+                        uint32_t* dr = reinterpret_cast<uint32_t*>(d_addr + FB);
+                        if constexpr (GM) {
+                            if ((zr >> il) & 1u) {
+                                dr[0] = 0; dr[1] = 0; dr[2] = 0; dr[3] = 0;
+                                dr[4] = 0; dr[5] = 0; dr[6] = 0; dr[7] = 0;
+                            } else {
+                                const uint32_t* sr = reinterpret_cast<const uint32_t*>(s_addr + FB);
+                                uint32_t v0 = sr[0], v1 = sr[1], v2 = sr[2], v3 = sr[3];
+                                uint32_t v4 = sr[4], v5 = sr[5], v6 = sr[6], v7 = sr[7];
+                                if (__builtin_expect((xr >> il) & 1u, 0)) {
+                                    const uint32_t* mp = reinterpret_cast<const uint32_t*>(face_row(mk0, r0 + il) + FB);
+                                    v0 &= m32(mp[0]); v1 &= m32(mp[1]); v2 &= m32(mp[2]); v3 &= m32(mp[3]);
+                                    v4 &= m32(mp[4]); v5 &= m32(mp[5]); v6 &= m32(mp[6]); v7 &= m32(mp[7]);
+                                }
+                                dr[0] = v0; dr[1] = v1; dr[2] = v2; dr[3] = v3;
+                                dr[4] = v4; dr[5] = v5; dr[6] = v6; dr[7] = v7;
+                            }
+                        } else {
+                            const uint32_t* sr = reinterpret_cast<const uint32_t*>(s_addr + FB);
+                            uint32_t v0 = sr[0], v1 = sr[1], v2 = sr[2], v3 = sr[3];
+                            uint32_t v4 = sr[4], v5 = sr[5], v6 = sr[6], v7 = sr[7];
+                            dr[0] = v0; dr[1] = v1; dr[2] = v2; dr[3] = v3;
+                            dr[4] = v4; dr[5] = v5; dr[6] = v6; dr[7] = v7;
+                        }
+                    }
+                    if constexpr (IL < 32) d_addr += RB;
+                }
+            }
+            asm volatile("" ::: "memory");
+            for (uint32_t j = 0; j < NB; ++j, page += SS) {
+                if constexpr (SKIP & 64) continue;
+                if (masked && (SKIP & 2048)) continue;
+                if (!masked && (SKIP & 4096)) continue;
+                const uint32_t st = gbase + j * TB;
+                const uint64_t dst = out.get_noc_addr(page, off0);
+                noc_async_write(st + off0, dst, wlen);
+                if constexpr (IL < 16) noc_async_write(st + off0 + FB, dst + FB, wlen);
+            }
+            dirty[grp] = true;
+        }
+        if constexpr (T1WFL) noc_async_writes_flushed();
+        else noc_async_write_barrier();
+        dirty[0] = dirty[1] = false;
+        cb_pop_front(src_cb, IL);
+        return;
 #endif
         [[maybe_unused]] const uint32_t page0 = page;
         [[maybe_unused]] const uint32_t hold = hold0 + slot * 32 * HB;
