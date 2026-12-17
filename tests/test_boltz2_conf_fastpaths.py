@@ -101,12 +101,20 @@ def test_atom_window_tokens_cached_matches_uncached():
 
 
 def test_confidence_heads_device_keeps_logits_and_probs_in_dram():
-    import inspect
-    from tt_bio import tenstorrent as T
+    import ast
+    from pathlib import Path
 
-    for fn in (T.ConfidenceHeadsDevice._reduce, T.ConfidenceHeadsDevice.contact_from_z):
-        src = inspect.getsource(fn)
-        assert "L1_MEMORY_CONFIG" not in src, (
-            f"{fn.__qualname__} must keep [1,P,P,64] logits/probs in DRAM: stock ttnn.linear "
+    src_path = Path(B.__file__).with_name("tenstorrent.py")
+    src_text = src_path.read_text()
+    tree = ast.parse(src_text)
+    cls = next(
+        n for n in tree.body
+        if isinstance(n, ast.ClassDef) and n.name == "ConfidenceHeadsDevice"
+    )
+    methods = {n.name: ast.get_source_segment(src_text, n) for n in cls.body if isinstance(n, ast.FunctionDef)}
+    for name in ("_reduce", "contact_from_z"):
+        assert name in methods, f"ConfidenceHeadsDevice.{name} missing"
+        assert "L1_MEMORY_CONFIG" not in methods[name], (
+            f"ConfidenceHeadsDevice.{name} must keep [1,P,P,64] logits/probs in DRAM: stock ttnn.linear "
             "allocates ~1.44 MB/core of static CBs at P=544..704 and clashes with L1 buffers"
         )
