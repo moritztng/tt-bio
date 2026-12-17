@@ -115,6 +115,24 @@ def _configs():
         "lofi_v1_no_ag":    ({"_CKC": CKC_LOFI, "ZT_VAR_BLK": 1, "EXP_CONT": True, "FAST_RECIP": 1, "KV_TRID": True, "ZIN_EARLY": True, "TAIL_ABL": 2 | 16}, False),
         "lofi_v1_no_kv":    ({"_CKC": CKC_LOFI, "ZT_VAR_BLK": 1, "EXP_CONT": True, "FAST_RECIP": 1, "KV_TRID": True, "ZIN_EARLY": True, "CORE_ABL": 2}, False),
         "lofi_v1_nodf":     ({"_CKC": CKC_LOFI, "ZT_VAR_BLK": 1, "EXP_CONT": True, "FAST_RECIP": 1, "KV_TRID": True, "ZIN_EARLY": True, "TAIL_ABL": DF_SKIP, "CORE_ABL": 3}, False),
+
+        # Pass 3: KV_CHAIN_EN=False + SUBEXP_MATH_TILES + ZT_VAR_BLK=2 tuning
+        "h2_v1_sp2_nk":     ({"ZT_VAR_BLK": 1, "EXP_CONT": True, "FAST_RECIP": 1, "ZIN_EARLY": True, "ZT_NCRISC_TILES": 2, "KV_CHAIN_EN": False}, True),
+        "h2_v2_sp3_nk":     ({"ZT_VAR_BLK": 2, "EXP_CONT": True, "FAST_RECIP": 1, "ZIN_EARLY": True, "ZT_NCRISC_TILES": 3, "KV_CHAIN_EN": False}, True),
+        "h2_v2_sp2_nk":     ({"ZT_VAR_BLK": 2, "EXP_CONT": True, "FAST_RECIP": 1, "ZIN_EARLY": True, "ZT_NCRISC_TILES": 2, "KV_CHAIN_EN": False}, True),
+        "h2_v1_sp2_m5":     ({"ZT_VAR_BLK": 1, "EXP_CONT": True, "FAST_RECIP": 1, "KV_TRID": True, "ZIN_EARLY": True, "ZT_NCRISC_TILES": 2, "SUBEXP_MATH_TILES": 5}, True),
+        "h2_v1_sp2_m7":     ({"ZT_VAR_BLK": 1, "EXP_CONT": True, "FAST_RECIP": 1, "KV_TRID": True, "ZIN_EARLY": True, "ZT_NCRISC_TILES": 2, "SUBEXP_MATH_TILES": 7}, True),
+        "lofi_v2_nk_sp3":   ({"_CKC": CKC_LOFI, "ZT_VAR_BLK": 2, "EXP_CONT": True, "FAST_RECIP": 1, "ZIN_EARLY": True, "ZT_NCRISC_TILES": 3, "KV_CHAIN_EN": False}, True),
+        "lofi_v2_nk_sp4":   ({"_CKC": CKC_LOFI, "ZT_VAR_BLK": 2, "EXP_CONT": True, "FAST_RECIP": 1, "ZIN_EARLY": True, "ZT_NCRISC_TILES": 4, "KV_CHAIN_EN": False}, True),
+        "lofi_v2_nk_sp2":   ({"_CKC": CKC_LOFI, "ZT_VAR_BLK": 2, "EXP_CONT": True, "FAST_RECIP": 1, "ZIN_EARLY": True, "ZT_NCRISC_TILES": 2, "KV_CHAIN_EN": False}, True),
+        "lofi_v1_nk_sp3":   ({"_CKC": CKC_LOFI, "ZT_VAR_BLK": 1, "EXP_CONT": True, "FAST_RECIP": 1, "ZIN_EARLY": True, "ZT_NCRISC_TILES": 3, "KV_CHAIN_EN": False}, True),
+        "lofi_v1_nk_sp4":   ({"_CKC": CKC_LOFI, "ZT_VAR_BLK": 1, "EXP_CONT": True, "FAST_RECIP": 1, "ZIN_EARLY": True, "ZT_NCRISC_TILES": 4, "KV_CHAIN_EN": False}, True),
+        "lofi_v2_m5":       ({"_CKC": CKC_LOFI, "ZT_VAR_BLK": 2, "EXP_CONT": True, "FAST_RECIP": 1, "KV_TRID": True, "ZIN_EARLY": True, "SUBEXP_MATH_TILES": 5}, True),
+        "lofi_v2_m7":       ({"_CKC": CKC_LOFI, "ZT_VAR_BLK": 2, "EXP_CONT": True, "FAST_RECIP": 1, "KV_TRID": True, "ZIN_EARLY": True, "SUBEXP_MATH_TILES": 7}, True),
+        "lofi_v2_sp4":      ({"_CKC": CKC_LOFI, "ZT_VAR_BLK": 2, "EXP_CONT": True, "FAST_RECIP": 1, "KV_TRID": True, "ZIN_EARLY": True, "ZT_NCRISC_TILES": 4}, True),
+        "lofi_v2_rp4":      ({"_CKC": CKC_LOFI, "ZT_VAR_BLK": 2, "EXP_CONT": True, "FAST_RECIP": 1, "KV_TRID": True, "ZIN_EARLY": True, "READ_PACE": 4}, True),
+        "lofi_v2_rp16":     ({"_CKC": CKC_LOFI, "ZT_VAR_BLK": 2, "EXP_CONT": True, "FAST_RECIP": 1, "KV_TRID": True, "ZIN_EARLY": True, "READ_PACE": 16}, True),
+        "lofi_v2_nk_m5":    ({"_CKC": CKC_LOFI, "ZT_VAR_BLK": 2, "EXP_CONT": True, "FAST_RECIP": 1, "ZIN_EARLY": True, "ZT_NCRISC_TILES": 3, "KV_CHAIN_EN": False, "SUBEXP_MATH_TILES": 5}, True),
     }
 
 
@@ -266,7 +284,7 @@ def main() -> int:
         "GATE_PACK_THREAD_EN", "QK_SEED_SRCB", "SUBEXP_SPLIT", "QK_TILEWISE_MAX",
         "ALIGN1_PLAIN", "TAIL_STREAMING", "SUBEXP_MATH_TILES",
         "ZT_NCRISC_TILES", "ZIN_PREFETCH", "READ_PACE",
-        "ZT_VAR_BLK", "ZIN_EARLY", "KV_TRID", "EXP_CONT", "FAST_RECIP", "GATE_POLY_MODE",
+        "ZT_VAR_BLK", "ZIN_EARLY", "KV_TRID", "KV_CHAIN_EN", "EXP_CONT", "FAST_RECIP", "GATE_POLY_MODE",
         "COMP_ABL", "CORE_ABL", "IM_BFP8",
     ]
     saved_defaults = {k: getattr(ST, k) for k in knob_names if hasattr(ST, k)}
