@@ -15,6 +15,9 @@
 #ifndef W_MCAST
 #define W_MCAST 0
 #endif
+#ifndef ABL
+#define ABL 0
+#endif
 #include "ttnn/kernel/dataflow/generate_reduce_scaler.hpp"
 #if W_MCAST
 #include "../common/weight_mcast.hpp"
@@ -114,20 +117,24 @@ void kernel_main() {
                 r = r0 + (ir >= nrows ? ir - nrows : ir);
             }
             for (uint32_t k = 0; k < Kt; ++k, dst += tb) {
-                noc_async_read_page(r * Kt + k, x, dst);
-                if constexpr (R_PACE > 0) {
-                    if (--pace_rem == 0) {
-                        noc_async_read_barrier();
-                        pace_rem = R_PACE;
+                if constexpr ((ABL & 2) == 0) {
+                    noc_async_read_page(r * Kt + k, x, dst);
+                    if constexpr (R_PACE > 0) {
+                        if (--pace_rem == 0) {
+                            noc_async_read_barrier();
+                            pace_rem = R_PACE;
+                        }
                     }
                 }
             }
         }
-        if constexpr (R_PACE == 0) {
-            noc_async_read_barrier();
-        } else if (pace_rem != R_PACE) {
-            noc_async_read_barrier();
-            pace_rem = R_PACE;
+        if constexpr ((ABL & 2) == 0) {
+            if constexpr (R_PACE == 0) {
+                noc_async_read_barrier();
+            } else if (pace_rem != R_PACE) {
+                noc_async_read_barrier();
+                pace_rem = R_PACE;
+            }
         }
         cb_push_back(x_cb, b * Kt);
     }

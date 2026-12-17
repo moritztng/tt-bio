@@ -34,6 +34,10 @@ HM_SPLIT = 4       # cut 16-row units in multiples of 4 rows (keeps CMP_BATCH=4 
 HM_U_STRIDE = 17   # coprime unit stride for bank staggering in HM mode (1 = off)
 LN_FIDELITY = "HiFi4"
 LN_RFID = "HiFi2"
+LN_QFID = None      # None -> LN_FIDELITY
+LN_CFID = None      # None -> LN_FIDELITY
+LN_GFID = None      # None -> LN_FIDELITY
+ABL = 0             # bench-only ablation: 1=skip compute body, 2=skip reader x DRAM reads
 
 _CACHE: dict = {}
 STATS = [0, 0, 0]   # (pair_ln served, pair_ln_proj_hm served, declined)
@@ -155,7 +159,8 @@ def _build(x, w, gamma, beta, out, grid, ckc, eps, kt, nw, mt, hm, mb, bblk, rb,
         + acc(x) + acc(w_tok) + acc(gamma) + acc(beta),
         defines=([("R_PACE", str(r_pace))] if r_pace else [])
         + ([("W_MCAST", "1")] if mcast else [])
-        + ([("HM", "1")] if hm else []),
+        + ([("HM", "1")] if hm else [])
+        + ([("ABL", str(ABL))] if ABL else []),
         runtime_args=rd,
         common_runtime_args=[0] * (4 + len(mc)),
         config=ttnn.ReaderConfigDescriptor(),
@@ -182,7 +187,10 @@ def _build(x, w, gamma, beta, out, grid, ckc, eps, kt, nw, mt, hm, mb, bblk, rb,
             ("BBLK", str(bblk)),
             ("LN_FIDELITY", f"MathFidelity::{LN_FIDELITY}"),
             ("LN_RFID", f"MathFidelity::{LN_RFID}"),
-        ] + ([("HM", "1")] if hm else []),
+            ("LN_QFID", f"MathFidelity::{LN_QFID or LN_FIDELITY}"),
+            ("LN_CFID", f"MathFidelity::{LN_CFID or LN_FIDELITY}"),
+            ("LN_GFID", f"MathFidelity::{LN_GFID or LN_FIDELITY}"),
+        ] + ([("HM", "1")] if hm else []) + ([("ABL", str(ABL))] if ABL else []),
         runtime_args=cp,
         config=ttnn.ComputeConfigDescriptor(
             math_fidelity=fid,
@@ -234,7 +242,7 @@ def _launch(x, w, gamma, beta, out, grid, ckc, eps, kt, nw, mt, hm):
         kt, nw, mt, hm, tuple(grid),
         tuple(str(a) for a in ckc),
         float(eps), mb, bblk, rb, wb, r_pace, mcast, STAGGER, HM_SPLIT, u_stride,
-        LN_FIDELITY, LN_RFID,
+        LN_FIDELITY, LN_RFID, LN_QFID, LN_CFID, LN_GFID, ABL,
     )
     entry = _CACHE.get(key)
     if entry is None:
