@@ -1011,7 +1011,13 @@ All 44 normal-gate folds are bit-identical (0.000 A median/max pose deviation), 
 at 1318-1350 MHz. The 512-token L1 contraction itself runs the `a`-resident, `b`-column-streamed `bmm_res` kernel
 (`RES_A`, NOC-paced L1 `a` reads on NCRISC overlapped with rotated DRAM `b` columns on BRISC, automatic fallback to
 `ns=2` when L1 is tighter). Same bits (`coords` and `z` equal, max diff 0.0), taking a further 0.094 s off an 8-fold
-batch of 512-token folds (6.335 to 6.242 s a fold at 1343 MHz median).
+batch of 512-token folds (6.335 to 6.242 s a fold at 1343 MHz median). The triangle-attention LayerNorm and qkvgb
+projection (`triatt_ln`) defaults on Blackhole to a 2-row L1-bias split (`FINE_SPLIT`, keeping whole 16-row units for
+non-skewed DRAM bias), 2D weight multicast (`AUTO_W_MCAST`), 4-row stage-major batched LayerNorm with bias-first
+projection (`AUTO_CMP_BATCH=4`, `BBLK=2`), NOC-paced plain reads (`AUTO_R_PACE=1`), and local L1 CPU bias gather
+(`AUTO_BG_CPU`). Same bits (`coords` equal, max diff 0.0 across sizes 224 to 512 including ragged 300 and 333), taking
+a further 0.164 s off an 8-fold batch of 512-token folds (6.356 to 6.201 s a fold at 1343 MHz median; 0.812 to 0.475 ms
+per call at 512 tokens).
 
 **RFD4** runs its trunk's pair transition and triangle-multiplication input projection with block-fp8
 weights and a bf16 matmul kernel, and runs the pair transition (`pair_block`) and the triangle
