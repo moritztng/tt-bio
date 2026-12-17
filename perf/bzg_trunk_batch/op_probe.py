@@ -580,14 +580,31 @@ def probe_single_track(device, chip_id, ckc, ckc_args, grid):
                                  compute_kernel_config=ckc, memory_config=ttnn.L1_MEMORY_CONFIG)
         upd = apb(s_norm, biases_l1[b], bias_precomputed=True)
         ttnn.deallocate(s_norm)
-        ttnn.add_(s_in, upd)
+        out = ttnn.add(s_in, upd)
         ttnn.deallocate(upd)
+        ttnn.deallocate(out)
 
     def run_ts_only(b: int):
         s_in = ss[b]
         upd = ts(s_in)
-        ttnn.add_(s_in, upd)
+        out = ttnn.add(s_in, upd)
         ttnn.deallocate(upd)
+        ttnn.deallocate(out)
+
+    # Check B=8 L1 bias fit for APB
+    b8_bias_probe = "unknown"
+    try:
+        b8_l1 = mk_tt((8, H, S, S), device, mc=ttnn.L1_MEMORY_CONFIG, seed=118)
+        s_norm = ttnn.layer_norm(ss[8], weight=pre_w, bias=pre_b, epsilon=1e-5,
+                                 compute_kernel_config=ckc, memory_config=ttnn.L1_MEMORY_CONFIG)
+        upd = apb(s_norm, b8_l1, bias_precomputed=True)
+        ttnn.synchronize_device(device)
+        b8_bias_probe = f"ok_l1_finite={bool(torch.isfinite(ttnn.to_torch(upd)).all())}"
+        ttnn.deallocate(s_norm)
+        ttnn.deallocate(upd)
+        ttnn.deallocate(b8_l1)
+    except Exception as exc:
+        b8_bias_probe = f"error:{type(exc).__name__}:{str(exc)[:140]}"
 
     res_hm = time_interleaved(device, chip_id, [("b1_prod_l1", 1, run_pair_ln_hm_b1)])
     res_apb = time_interleaved(device, chip_id, [
@@ -606,10 +623,43 @@ def probe_single_track(device, chip_id, ckc, ckc_args, grid):
         ttnn.deallocate(t)
     return {
         "calls_per_fold": 256,
+        "b8_bias_l1_probe": b8_bias_probe,
         "pair_ln_hm_b1": res_hm,
         "apb_single_only": res_apb,
         "transition_s_only": res_ts,
     }
+
+
+def probe_msa_single_seq(device, chip_id, ckc):
+    """MSA Transition(m) at single-sequence padded_msa=32, S=512, c_m=64 (16 calls/fold)."""
+    S, M, CM = 512, 32, 64
+    g = torch.Generator().manual_seed(130)
+    rw = lambda *shp: (torch.randn(shp, generator=g) * 0.05).to(torch.bfloat16)
+    mt_sd = {
+        "norm.weight": torch.ones(CM, dtype=torch.bfloat16),
+        "norm.bias": torch.zeros(CM, dtype=torch.bfloat16),
+        "fc1.weight": rw(4 * CM, CM),
+        "fc2.weight": rw(4 * CM, CM),
+        "fc3.weight": rw(CM, 4 * CM),
+    }
+    mt = tt.Transition(mt_sd, ckc)
+    ms = {b: mk_tt((b, M, S, CM), device, seed=131 + b) for b in (1, 2, 4)}
+
+    def run_mt(b: int):
+        m_in = ms[b]
+        upd = mt(m_in)
+        out = ttnn.add(m_in, upd)
+        ttnn.deallocate(upd)
+        ttnn.deallocate(out)
+
+    res = time_interleaved(device, chip_id, [
+        ("b1_prod", 1, lambda: run_mt(1)),
+        ("b2", 2, lambda: run_mt(2)),
+        ("b4", 4, lambda: run_mt(4)),
+    ])
+    for t in ms.values():
+        ttnn.deallocate(t)
+    return {"calls_per_fold": 16, "msa_transition": res}
 
 
 def main():
@@ -650,9 +700,11 @@ def main():
         results["ops"]["triatt_ln"] = probe_triatt_ln(device, args.chip, ckc_args, grid)
         print("=== 6/7 TriAtt sdpa_tail ===", flush=True)
         results["ops"]["triatt_sdpa_tail"] = probe_triatt_sdpa_tail(device, args.chip)
-        print("=== 7/7 Pair Transition + Single Track ===", flush=True)
+        print("=== 7/8 Pair Transition + Single Track ===", flush=True)
         results["ops"]["pair_transition"] = probe_pair_transition(device, args.chip, ckc, grid)
         results["ops"]["single_track"] = probe_single_track(device, args.chip, ckc, ckc_args, grid)
+        print("=== 8/8 MSA Transition (single-seq) ===", flush=True)
+        results["ops"]["msa_single_seq"] = probe_msa_single_seq(device, args.chip, ckc)
 
     Path(args.out).parent.mkdir(parents=True, exist_ok=True)
     Path(args.out).write_text(json.dumps(results, indent=2))
@@ -667,10 +719,11 @@ def main():
         ("permute_back", 544, ops["permute_back_pk"]["arms"]["b1_prod_l1_to_l1"], ops["permute_back_pk"]["arms"]["b1_dram_to_dram"], ops["permute_back_pk"]["arms"]["b2_dram_to_dram"]),
         ("TriMul T2", 544, ops["trimul_t2"]["arms"]["b1_prod_l1y"], ops["trimul_t2"]["arms"]["b1_dram_y"], ops["trimul_t2"]["arms"]["b2_dram_y"]),
         ("TriAtt LN", 544, ops["triatt_ln"]["arms"]["b1_prod_l1qgb_hm"], ops["triatt_ln"]["arms"]["b1_dram_nohm"], ops["triatt_ln"]["arms"]["b2_dram_nohm"]),
-        ("TriAtt SDPA*", 544, ops["triatt_sdpa_tail"]["arms"]["b1_prod_l1qgb_outt1"], ops["triatt_sdpa_tail"]["arms"]["b1_dram_outt0"], ops["triatt_sdpa_tail"]["arms"]["b2_dram_1mask_outt0"]),
+        ("TriAtt SDPA*", 544, ops["triatt_sdpa_tail"]["arms"]["b1_prod_l1qgb_outt0"], ops["triatt_sdpa_tail"]["arms"]["b1_dram_clean_outt0"], ops["triatt_sdpa_tail"]["arms"]["b2_dram_1mask_outt0"]),
         ("Pair Trans", 272, ops["pair_transition"]["total"]["b1_prod_l1norm"], ops["pair_transition"]["total"]["b1_dram_norm"], ops["pair_transition"]["total"]["b2_dram_norm"]),
         ("APB single", 256, ops["single_track"]["apb_single_only"]["b1_prod_l1"], ops["single_track"]["apb_single_only"]["b1_prod_l1"], ops["single_track"]["apb_single_only"]["b2_l1"]),
         ("Trans(s)", 256, ops["single_track"]["transition_s_only"]["b1_prod"], ops["single_track"]["transition_s_only"]["b1_prod"], ops["single_track"]["transition_s_only"]["b2"]),
+        ("MSA Trans", 16, ops["msa_single_seq"]["msa_transition"]["b1_prod"], ops["msa_single_seq"]["msa_transition"]["b1_prod"], ops["msa_single_seq"]["msa_transition"]["b2"]),
     ]
     print("\nOp               |  n  | B=1 prod (ms/f) | B=1 DRAM (ms/f) | B=2 /fold (ms/f) | B2 vs Prod | B2 vs DRAM | AICLK med")
     print("-" * 112)
