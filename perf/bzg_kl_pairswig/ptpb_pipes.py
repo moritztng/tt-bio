@@ -69,9 +69,10 @@ def main():
     import torch.nn.functional as F
     torch.set_grad_enabled(False)
     import ttnn
-    from clocksample import during
     import tt_bio.tenstorrent as T
     import tt_bio.pair_trans_pb as PTPB
+    sys.path.insert(0, str(HERE))
+    from clkproc import Sampler
 
     dev = T.get_device()
     grid = tuple(T.COMPUTE_GRID_MAIN)
@@ -100,14 +101,9 @@ def main():
     w12, w3 = PTPB.weights(w1_pt, w2_pt, w3_pt, dev, dtype=ttnn.bfloat16, half_w1=bool(PROD["W1_HALF"]))
     rel = lambda x, y: float((x.double() - y).norm() / y.norm())
 
-    def clk_med(s):
-        for v in s.values():
-            if isinstance(v, dict) and "median" in v:
-                return float(v["median"]), float(v["min"]), float(v["max"]), int(v["n"])
-        return 0.0, 0.0, 0.0, 0
-
     res = {"S": S, "ncalls": a.ncalls, "reps": a.reps, "prod": PROD, "cases": {}}
     want = set(x for x in a.only.split(",") if x)
+    sampler = Sampler(str(Path(a.out).with_suffix(".clk.tsv")), period=0.05)
 
     for name, abl, sm, note in CASES:
         if want and name not in want:
@@ -140,7 +136,8 @@ def main():
             once()
         ttnn.synchronize_device(dev)
         dts = []
-        with during(period=0.15) as clk:
+        with sampler as clk:
+            w0 = time.time()
             for _ in range(a.reps):
                 ttnn.synchronize_device(dev)
                 t0 = time.perf_counter()
@@ -148,20 +145,20 @@ def main():
                     once()
                 ttnn.synchronize_device(dev)
                 dts.append((time.perf_counter() - t0) * 1e3 / a.ncalls)
+            w1 = time.time()
+            win = clk.window(w0, w1)
         med = round(statistics.median(dts), 4)
-        cm, cmin, cmax, cn = clk_med(clk.summary())
-        pw = [w for ws in clk.power.values() for w in ws if w is not None]
+        cm = win.get("aiclk_med")
         row = {"abl": abl, "stage_mask": sm, "note": note, "ms": med,
-               "norm1350": round(med * (cm / 1350.0), 4) if cm > 0 else None,
-               "aiclk_med": cm, "aiclk_min": cmin, "aiclk_max": cmax, "aiclk_n": cn,
-               "w_mean": round(statistics.mean(pw), 1) if pw else None,
-               "w_max": round(max(pw), 1) if pw else None, "w_n": len(pw),
-               "mJ_per_call": round(statistics.mean(pw) * med, 2) if pw else None,
+               "norm1350": round(med * (cm / 1350.0), 4) if cm else None,
+               "mJ_per_call": round(win["w_mean"] * med, 2) if win.get("w_mean") else None,
+               "clock_artifact": bool(cm and cm < 1200),
                "all": [round(x, 4) for x in dts]}
+        row.update(win)
         row.update(acc)
         res["cases"][name] = row
-        print(f"{name:14s} {med:7.4f} ms  @{cm:4.0f} MHz (n={cn})  -> {row['norm1350']} @1350  "
-              f"{row['w_mean']} W  {acc}", flush=True)
+        print(f"{name:14s} {med:7.4f} ms  @{cm} MHz (n={win.get('aiclk_n')})  -> {row['norm1350']} @1350  "
+              f"{win.get('w_mean')} W  {acc}", flush=True)
         ttnn.deallocate(z_run)
         Path(a.out).write_text(json.dumps(res, indent=2) + "\n")
 
