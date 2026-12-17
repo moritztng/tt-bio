@@ -1,0 +1,352 @@
+{
+ "machine": "DC16-2-BG-0103-u13-33",
+ "chip": 4,
+ "node": 4,
+ "B": 8,
+ "lever": "trimul_bres_hifi2",
+ "git": "3fdf909ce",
+ "started": "2026-12-17T08:52:06Z",
+ "legs": [
+  {
+   "arm": "off",
+   "s_fold": 3.8693,
+   "J_fold": 478.3,
+   "digest": "db558ef456918c5e",
+   "fidelity": {
+    "HiFi3": 4352,
+    "HiFi4": 128,
+    "HiFi2": 0
+   },
+   "bmm_res_served_declined": [
+    4480,
+    0
+   ],
+   "load": [
+    24.1,
+    26.87
+   ],
+   "power": {
+    "n": 388,
+    "W_mean": 123.6,
+    "W_max": 216.0,
+    "frac_above_pmax": 0.456,
+    "aiclk_med": 1250.0,
+    "aiclk_min": 1168,
+    "aiclk_max": 1350,
+    "I_mean": 163.2,
+    "T_max": 62.6,
+    "V_mean": 765.2,
+    "J": 3826.01
+   }
+  },
+  {
+   "arm": "on",
+   "s_fold": 3.878,
+   "J_fold": 497.9,
+   "digest": "1aab24ccf32e06f6",
+   "fidelity": {
+    "HiFi3": 0,
+    "HiFi4": 0,
+    "HiFi2": 4480
+   },
+   "bmm_res_served_declined": [
+    4480,
+    0
+   ],
+   "load": [
+    26.87,
+    27.43
+   ],
+   "power": {
+    "n": 391,
+    "W_mean": 128.4,
+    "W_max": 216.0,
+    "frac_above_pmax": 0.486,
+    "aiclk_med": 1237,
+    "aiclk_min": 1187,
+    "aiclk_max": 1350,
+    "I_mean": 169.2,
+    "T_max": 64.0,
+    "V_mean": 765.4,
+    "J": 3983.45
+   }
+  },
+  {
+   "arm": "on",
+   "s_fold": 3.8316,
+   "J_fold": 485.8,
+   "digest": "1aab24ccf32e06f6",
+   "fidelity": {
+    "HiFi3": 0,
+    "HiFi4": 0,
+    "HiFi2": 4480
+   },
+   "bmm_res_served_declined": [
+    4480,
+    0
+   ],
+   "load": [
+    27.43,
+    24.17
+   ],
+   "power": {
+    "n": 360,
+    "W_mean": 126.8,
+    "W_max": 219.0,
+    "frac_above_pmax": 0.494,
+    "aiclk_med": 1237.0,
+    "aiclk_min": 1181,
+    "aiclk_max": 1350,
+    "I_mean": 166.3,
+    "T_max": 65.0,
+    "V_mean": 765.3,
+    "J": 3886.77
+   }
+  },
+  {
+   "arm": "off",
+   "s_fold": 3.9038,
+   "J_fold": 496.2,
+   "digest": "db558ef456918c5e",
+   "fidelity": {
+    "HiFi3": 4352,
+    "HiFi4": 128,
+    "HiFi2": 0
+   },
+   "bmm_res_served_declined": [
+    4480,
+    0
+   ],
+   "load": [
+    24.17,
+    24.44
+   ],
+   "power": {
+    "n": 385,
+    "W_mean": 127.1,
+    "W_max": 228.0,
+    "frac_above_pmax": 0.494,
+    "aiclk_med": 1237,
+    "aiclk_min": 1162,
+    "aiclk_max": 1350,
+    "I_mean": 167.9,
+    "T_max": 65.7,
+    "V_mean": 760.9,
+    "J": 3969.37
+   }
+  },
+  {
+   "arm": "off",
+   "s_fold": 3.8328,
+   "J_fold": 489.8,
+   "digest": "db558ef456918c5e",
+   "fidelity": {
+    "HiFi3": 4352,
+    "HiFi4": 128,
+    "HiFi2": 0
+   },
+   "bmm_res_served_declined": [
+    4480,
+    0
+   ],
+   "load": [
+    24.44,
+    24.62
+   ],
+   "power": {
+    "n": 369,
+    "W_mean": 127.8,
+    "W_max": 215.0,
+    "frac_above_pmax": 0.531,
+    "aiclk_med": 1231,
+    "aiclk_min": 1162,
+    "aiclk_max": 1350,
+    "I_mean": 169.4,
+    "T_max": 66.3,
+    "V_mean": 761.8,
+    "J": 3918.63
+   }
+  },
+  {
+   "arm": "on",
+   "s_fold": 3.885,
+   "J_fold": 481.0,
+   "digest": "1aab24ccf32e06f6",
+   "fidelity": {
+    "HiFi3": 0,
+    "HiFi4": 0,
+    "HiFi2": 4480
+   },
+   "bmm_res_served_declined": [
+    4480,
+    0
+   ],
+   "load": [
+    24.62,
+    24.96
+   ],
+   "power": {
+    "n": 378,
+    "W_mean": 123.8,
+    "W_max": 219.0,
+    "frac_above_pmax": 0.458,
+    "aiclk_med": 1231.0,
+    "aiclk_min": 1181,
+    "aiclk_max": 1350,
+    "I_mean": 163.7,
+    "T_max": 66.6,
+    "V_mean": 764.4,
+    "J": 3847.7
+   }
+  },
+  {
+   "arm": "on",
+   "s_fold": 3.8327,
+   "J_fold": 481.0,
+   "digest": "1aab24ccf32e06f6",
+   "fidelity": {
+    "HiFi3": 0,
+    "HiFi4": 0,
+    "HiFi2": 4480
+   },
+   "bmm_res_served_declined": [
+    4480,
+    0
+   ],
+   "load": [
+    24.96,
+    23.16
+   ],
+   "power": {
+    "n": 372,
+    "W_mean": 125.5,
+    "W_max": 221.0,
+    "frac_above_pmax": 0.46,
+    "aiclk_med": 1231.0,
+    "aiclk_min": 1181,
+    "aiclk_max": 1350,
+    "I_mean": 167.3,
+    "T_max": 66.6,
+    "V_mean": 763.4,
+    "J": 3848.0
+   }
+  },
+  {
+   "arm": "off",
+   "s_fold": 3.887,
+   "J_fold": 497.9,
+   "digest": "db558ef456918c5e",
+   "fidelity": {
+    "HiFi3": 4352,
+    "HiFi4": 128,
+    "HiFi2": 0
+   },
+   "bmm_res_served_declined": [
+    4480,
+    0
+   ],
+   "load": [
+    23.16,
+    22.27
+   ],
+   "power": {
+    "n": 382,
+    "W_mean": 128.1,
+    "W_max": 236.0,
+    "frac_above_pmax": 0.516,
+    "aiclk_med": 1231.0,
+    "aiclk_min": 1156,
+    "aiclk_max": 1350,
+    "I_mean": 169.6,
+    "T_max": 66.7,
+    "V_mean": 761.1,
+    "J": 3983.44
+   }
+  }
+ ],
+ "walls": {
+  "off": [
+   3.8693,
+   3.9038,
+   3.8328,
+   3.887
+  ],
+  "on": [
+   3.878,
+   3.8316,
+   3.885,
+   3.8327
+  ]
+ },
+ "digests": {
+  "off": [
+   "db558ef456918c5e",
+   "db558ef456918c5e",
+   "db558ef456918c5e",
+   "db558ef456918c5e"
+  ],
+  "on": [
+   "1aab24ccf32e06f6",
+   "1aab24ccf32e06f6",
+   "1aab24ccf32e06f6",
+   "1aab24ccf32e06f6"
+  ]
+ },
+ "warm_off": {
+  "digest": "db558ef456918c5e",
+  "fidelity": {
+   "HiFi3": 4352,
+   "HiFi4": 128
+  },
+  "cold_fidelity": {
+   "HiFi3": 4352,
+   "HiFi4": 128
+  },
+  "bmm_res_served_declined": [
+   4480,
+   0
+  ]
+ },
+ "warm_on": {
+  "digest": "1aab24ccf32e06f6",
+  "fidelity": {
+   "HiFi3": 0,
+   "HiFi4": 0,
+   "HiFi2": 4480
+  },
+  "cold_fidelity": {
+   "HiFi3": 0,
+   "HiFi4": 0,
+   "HiFi2": 4480
+  },
+  "bmm_res_served_declined": [
+   4480,
+   0
+  ]
+ },
+ "outputs_equal": false,
+ "coords_maxdiff_A": 51.52226257324219,
+ "lock_taken": "2026-12-17T09:16:53Z",
+ "quiet_wait_s": 1201.1,
+ "lock_released": "2026-12-17T09:21:00Z",
+ "delta_s_per_fold": [
+  0.0087,
+  -0.0722,
+  0.0522,
+  -0.0543
+ ],
+ "delta_J_per_fold": [
+  19.6,
+  -10.4,
+  -8.8,
+  -16.9
+ ],
+ "median_off": 3.8781,
+ "median_on": 3.8554,
+ "median_delta": -0.0228,
+ "median_delta_J": -9.6,
+ "deterministic": {
+  "off": true,
+  "on": true
+ }
+}

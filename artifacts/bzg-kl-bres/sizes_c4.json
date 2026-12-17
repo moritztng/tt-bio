@@ -1,0 +1,225 @@
+{
+ "chip": "4",
+ "lever": "trimul_bres_hifi2",
+ "sizes": {
+  "256": {
+   "S": 256,
+   "off_s": 243.04,
+   "off_digest": "576f8889e1fa9ff5",
+   "off_finite": true,
+   "off_fidelity": {},
+   "on_s": 4.49,
+   "on_digest": "576f8889e1fa9ff5",
+   "on_finite": true,
+   "on_fidelity": {},
+   "coords_maxdiff_A": 0.0,
+   "plddt_mean_delta": 0.0,
+   "op_error": [],
+   "lever_served": 0,
+   "ok": true
+  },
+  "384": {
+   "S": 384,
+   "off_s": 191.37,
+   "off_digest": "1f19ae63f0ffbee2",
+   "off_finite": true,
+   "off_fidelity": {},
+   "on_s": 4.77,
+   "on_digest": "1f19ae63f0ffbee2",
+   "on_finite": true,
+   "on_fidelity": {},
+   "coords_maxdiff_A": 0.0,
+   "plddt_mean_delta": 0.0,
+   "op_error": [],
+   "lever_served": 0,
+   "ok": true
+  },
+  "512": {
+   "S": 512,
+   "off_s": 60.36,
+   "off_digest": "3031318e46f26fba",
+   "off_finite": true,
+   "off_fidelity": {
+    "HiFi3": 544,
+    "HiFi4": 16
+   },
+   "on_s": 5.5,
+   "on_digest": "989a8f78328a4aca",
+   "on_finite": true,
+   "on_fidelity": {
+    "HiFi3": 0,
+    "HiFi4": 0,
+    "HiFi2": 560
+   },
+   "coords_maxdiff_A": 38.0423,
+   "plddt_mean_delta": 0.00683,
+   "op_error": [
+    {
+     "shape_a": [
+      1,
+      128,
+      512,
+      512
+     ],
+     "dtype_a": "BFLOAT16",
+     "dtype_b": "BFLOAT16",
+     "ta": false,
+     "tb": true,
+     "served": "HiFi2",
+     "HiFi4": 0.001938,
+     "HiFi3": 0.001938,
+     "HiFi2": 0.003193
+    },
+    {
+     "shape_a": [
+      1,
+      128,
+      512,
+      512
+     ],
+     "dtype_a": "BFLOAT16",
+     "dtype_b": "BFLOAT16",
+     "ta": true,
+     "tb": false,
+     "served": "HiFi2",
+     "HiFi4": 0.001235,
+     "HiFi3": 0.001236,
+     "HiFi2": 0.00323
+    },
+    {
+     "shape_a": [
+      1,
+      128,
+      512,
+      512
+     ],
+     "dtype_a": "BFLOAT16",
+     "dtype_b": "BFLOAT16",
+     "ta": false,
+     "tb": true,
+     "served": "HiFi2",
+     "HiFi4": 0.001814,
+     "HiFi3": 0.001814,
+     "HiFi2": 0.003692
+    },
+    {
+     "shape_a": [
+      1,
+      128,
+      512,
+      512
+     ],
+     "dtype_a": "BFLOAT16",
+     "dtype_b": "BFLOAT16",
+     "ta": true,
+     "tb": false,
+     "served": "HiFi2",
+     "HiFi4": 0.001826,
+     "HiFi3": 0.001825,
+     "HiFi2": 0.003391
+    }
+   ],
+   "lever_served": 560,
+   "ok": true
+  },
+  "768": {
+   "S": 768,
+   "off_s": 225.36,
+   "off_digest": "4da3a232e406aaa4",
+   "off_finite": true,
+   "off_fidelity": {
+    "HiFi3": 0,
+    "HiFi4": 0,
+    "HiFi2": 0
+   },
+   "on_s": 11.6,
+   "on_digest": "4da3a232e406aaa4",
+   "on_finite": true,
+   "on_fidelity": {
+    "HiFi3": 0,
+    "HiFi4": 0,
+    "HiFi2": 0
+   },
+   "coords_maxdiff_A": 0.0,
+   "plddt_mean_delta": 0.0,
+   "op_error": [],
+   "lever_served": 0,
+   "ok": true
+  },
+  "1024": {
+   "S": 1024,
+   "off_s": 238.2,
+   "off_digest": "1a6d908fce079a68",
+   "off_finite": true,
+   "off_fidelity": {
+    "HiFi3": 0,
+    "HiFi4": 0,
+    "HiFi2": 0
+   },
+   "on_s": 20.65,
+   "on_digest": "1a6d908fce079a68",
+   "on_finite": true,
+   "on_fidelity": {
+    "HiFi3": 0,
+    "HiFi4": 0,
+    "HiFi2": 0
+   },
+   "coords_maxdiff_A": 0.0,
+   "plddt_mean_delta": 0.0,
+   "op_error": [],
+   "lever_served": 0,
+   "ok": true
+  }
+ },
+ "synthetic": {
+  "512": {
+   "shape_a": [
+    1,
+    128,
+    512,
+    512
+   ],
+   "dtype_a": "BFLOAT16",
+   "dtype_b": "BFLOAT16",
+   "ta": false,
+   "tb": false,
+   "served": "HiFi2",
+   "HiFi4": 0.001685,
+   "HiFi3": 0.001687,
+   "HiFi2": 0.004377
+  },
+  "768": {
+   "shape_a": [
+    1,
+    128,
+    768,
+    768
+   ],
+   "dtype_a": "BFLOAT16",
+   "dtype_b": "BFLOAT16",
+   "ta": false,
+   "tb": false,
+   "served": "HiFi2",
+   "HiFi4": null,
+   "HiFi3": null,
+   "HiFi2": null
+  },
+  "1024": {
+   "shape_a": [
+    1,
+    128,
+    1024,
+    1024
+   ],
+   "dtype_a": "BFLOAT16",
+   "dtype_b": "BFLOAT16",
+   "ta": false,
+   "tb": false,
+   "served": "HiFi2",
+   "HiFi4": null,
+   "HiFi3": null,
+   "HiFi2": null
+  }
+ },
+ "ALL_PASS": true
+}

@@ -295,6 +295,14 @@ BH_LEVERS_NORMAL = LEVERS_NORMAL | {"triatt_tail", "adaln_mod", "transition_ws",
                                    "dit_gres_n3", "dit_qbox", "dit_shard", "dit_fc123g", "atom_mod", "dit_tl1",
                                    "dit_cond_l1", "dit_act_l1", "pair_ln", "pair_ln_hm", "apb_qkvf_bf16", "ie_dev",
                                    "dit_ew_f32", "dit_sparse_a2t", "dit_cond_sh8", "atom_trans_gres"}
+# trimul_bres_hifi2 stays OUT of the Blackhole normal set. Boltz-2's normal set has no trimul_bres, so bmm_res
+# serves the lever only on the auto_l1 T1 path (an L1 `a` of exactly [1, 128, 512, 512]): 512-token folds only,
+# 560 calls a fold, bit-inert at 256/384/768/1024 (same digest both arms, two chips). It buys nothing there --
+# B=8 cfcb_512 ABBA, 8 legs on Galaxy .33 chip 4 at AICLK median 1234 MHz: 3.8732 -> 3.8568 s/fold (-0.016,
+# pooled sd 0.030, t = -0.79) and 490.6 -> 486.4 J/fold, both inside leg noise, against a predicted -0.06 s/fold.
+# The einsum's rel RMS vs float64 doubles (HiFi3 0.0012-0.0019 -> HiFi2 0.0032-0.0037; HiFi3 costs nothing over
+# HiFi4). Cropped-512 11-set normal grade, 44 paired folds, seeds 101-104 (state/bzg/KLBRES.md, 2026-12-17): FAIL
+# on ipTM -0.0325 [-0.0673, -0.0037], docking 21/44 -> 18/44, DockQ -0.0092. Priced accuracy for no time.
 # atom_l1 + dit_chunk + dit_fc123g + dit_hifi2 + dit_mask8 + dit_shard + small_mm (f_h2 stack, with _dit_fc123g_kb
 # L1-budget K-block sizing so 5-sample BH diffusion fits at bw=2 <= 900 KB): clean p150a 512 x 1 fast, 4 in-process
 # pairs at AICLK 1350 MHz, -0.716 s (-6.9%) median (bh_p150a_ab/f_h2, spd-m-boltz2-7, 2026-12-09). 43/44-fold fast
