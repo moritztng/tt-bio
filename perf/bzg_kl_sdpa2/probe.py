@@ -69,6 +69,27 @@ def _configs():
         "im_bfp8":          ({"IM_BFP8": True}, True),
         "im_bfp8_lofi":     ({"IM_BFP8": True, "_CKC": CKC_LOFI}, True),
         "im_bfp8_r8_lofi":  ({"IM_BFP8": True, "ZT_R_OVERRIDE": 8, "_CKC": CKC_LOFI}, True),
+
+        # Pass 2 dual-pipe levers (individual + stacked, HiFi2 bit-exact + LoFi graded)
+        "zt_var":           ({"ZT_VAR_BLK": True}, True),
+        "zt_var_sp4":       ({"ZT_VAR_BLK": True, "ZT_NCRISC_TILES": 4}, True),
+        "exp_cont":         ({"EXP_CONT": True}, True),
+        "frecip1":          ({"FAST_RECIP": 1}, True),
+        "frecip2":          ({"FAST_RECIP": 2}, True),
+        "lut2":             ({"GATE_POLY_MODE": 3}, True),
+        "h2_exact":         ({"ZT_VAR_BLK": True, "EXP_CONT": True}, True),
+        "h2_frecip1":       ({"ZT_VAR_BLK": True, "EXP_CONT": True, "FAST_RECIP": 1}, True),
+        "h2_full":          ({"ZT_VAR_BLK": True, "EXP_CONT": True, "FAST_RECIP": 1, "GATE_POLY_MODE": 3}, True),
+        "lofi_zt":          ({"_CKC": CKC_LOFI, "ZT_VAR_BLK": True}, True),
+        "lofi_zt_exp":      ({"_CKC": CKC_LOFI, "ZT_VAR_BLK": True, "EXP_CONT": True}, True),
+        "lofi_zt_exp_r1":   ({"_CKC": CKC_LOFI, "ZT_VAR_BLK": True, "EXP_CONT": True, "FAST_RECIP": 1}, True),
+        "lofi_full":        ({"_CKC": CKC_LOFI, "ZT_VAR_BLK": True, "EXP_CONT": True, "FAST_RECIP": 1, "GATE_POLY_MODE": 3}, True),
+        "lofi_full_sp4":    ({"_CKC": CKC_LOFI, "ZT_VAR_BLK": True, "EXP_CONT": True, "FAST_RECIP": 1, "GATE_POLY_MODE": 3, "ZT_NCRISC_TILES": 4}, True),
+        "lofi_full_m5":     ({"_CKC": CKC_LOFI, "ZT_VAR_BLK": True, "EXP_CONT": True, "FAST_RECIP": 1, "GATE_POLY_MODE": 3, "SUBEXP_MATH_TILES": 5}, True),
+        "lofi_full_m7":     ({"_CKC": CKC_LOFI, "ZT_VAR_BLK": True, "EXP_CONT": True, "FAST_RECIP": 1, "GATE_POLY_MODE": 3, "SUBEXP_MATH_TILES": 7}, True),
+        "lofi_full_nodf":   ({"_CKC": CKC_LOFI, "ZT_VAR_BLK": True, "EXP_CONT": True, "FAST_RECIP": 1, "GATE_POLY_MODE": 3, "TAIL_ABL": DF_SKIP, "CORE_ABL": 3}, False),
+        "lofi_full_nopkt":  ({"_CKC": CKC_LOFI, "ZT_VAR_BLK": True, "EXP_CONT": True, "FAST_RECIP": 1, "GATE_POLY_MODE": 3, "TAIL_ABL": 64}, False),
+        "lofi_full_nocpy":  ({"_CKC": CKC_LOFI, "ZT_VAR_BLK": True, "EXP_CONT": True, "FAST_RECIP": 1, "GATE_POLY_MODE": 3, "TAIL_ABL": 128}, False),
     }
 
 
@@ -220,6 +241,7 @@ def main() -> int:
         "GATE_PACK_THREAD_EN", "QK_SEED_SRCB", "SUBEXP_SPLIT", "QK_TILEWISE_MAX",
         "ALIGN1_PLAIN", "TAIL_STREAMING", "SUBEXP_MATH_TILES",
         "ZT_NCRISC_TILES", "ZIN_PREFETCH", "READ_PACE",
+        "ZT_VAR_BLK", "EXP_CONT", "FAST_RECIP", "GATE_POLY_MODE",
         "COMP_ABL", "CORE_ABL", "IM_BFP8",
     ]
     saved_defaults = {k: getattr(ST, k) for k in knob_names if hasattr(ST, k)}

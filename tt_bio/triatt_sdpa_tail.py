@@ -56,9 +56,13 @@ SUBEXP_MATH_TILES = 6  # tiles of SUBEXP run on TRISC_MATH in v4 (remainder on T
 ZT_NCRISC_TILES = 3  # q-tiles of z^T (capped at Sq_chunk_t // 2) offloaded from BRISC/NOC_1 to NCRISC/NOC_0
 ZIN_PREFETCH = True  # issue z_in and next g async reads before AG so noc_async_read_barrier overlaps AG
 READ_PACE = 8  # NOC read pacing (tiles per noc_async_read_barrier; 0 = legacy 64 / unpaced)
+ZT_VAR_BLK = False  # variable face-aligned z^T blocks (align=1, 1-buf R<=16, deferred stateful send_zt)
+EXP_CONT = False  # continuous multi-tile SFPLOADMACRO EXP without inter-tile CFG/drain stalls
+FAST_RECIP = 0  # 0=stock 2-NR compat, 1=BH SFPARECIP+1-NR 2-row continuous, 2=BH SFPARECIP+2-NR
+GATE_POLY_MODE = 2  # 2=poly6, 3=zero-leak SFPLUTFP32 TABLE1 (gate_lut2)
 COMP_ABL = 0  # bench-only compute stage ablation bitmask
 CORE_ABL = 0  # bench-only reader Q/K/V ablation bitmask
-IM_BFP8 = False  # experimental: store cb_qk_im (c_24) in bfp8_b instead of bfloat16
+IM_BFP8 = False  # experimental: store cb_qkt_im (c_24) in bfp8_b instead of bfloat16
 # Largest S the lever serves. On Blackhole at 1024 the unfused SDPA with `triatt_pack_grid` + `triatt_stream` saves more
 # of the fold than this kernel does (state/opendde-v2/WC/ZPASS.md), so BH stops at 512. On Wormhole at S=768
 # L1 headroom shrinks k_buf/R and regresses +11-15 s/fold (pvd-wh-opendde ab-n768-st3/ab-f768-st3), so WH stops at 512 too.
@@ -245,6 +249,7 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
     )
     use_streaming = use_v4
     use_zt_split = bool(out_t) and (ZT_NCRISC_TILES > 0) and (not is_wormhole())
+    use_zt_var = bool(out_t) and bool(ZT_VAR_BLK) and (not is_wormhole())
     read_pace = 0 if is_wormhole() else int(READ_PACE)
     zin_prefetch = bool(ZIN_PREFETCH) and (not is_wormhole())
     use_reader_tail = use_zt_split or (read_pace > 0)
@@ -265,7 +270,8 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
             (18, H * Sq_chunk_t, tile_b, ttnn.bfloat16),                       # cb_y_all (dedicated, enables overlap)
         ]
         if out_t:
-            extra_cbs.append((19, 2 * R * Sq_chunk_t, tile_b, ttnn.bfloat16))  # cb_t_scratch (z^T staging x 2)
+            zt_bufs = 1 if use_zt_var else 2
+            extra_cbs.append((19, zt_bufs * R * Sq_chunk_t, tile_b, ttnn.bfloat16))  # cb_t_scratch
         if not p["fp32_dest_acc"]:
             extra_cbs.append((20, 1, tile_b, ttnn.bfloat16))                   # cb_zero (for add_tiles acc_to_dest z_in)
         spec = SG.cb_table(p, q_dtype=q.dtype, k_dtype=k.dtype, v_dtype=v.dtype,
@@ -290,7 +296,12 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
     if any(t.memory_config().buffer_type == ttnn.BufferType.L1 for t in (q, k, v, g, mask)):
         lcf = ttnn.get_memory_view(device, ttnn.BufferType.L1).largest_contiguous_bytes_free_per_bank
         budget = min(budget, min(lcf) if isinstance(lcf, (list, tuple)) else lcf)
-    r_choices = (ZT_R_OVERRIDE,) if ZT_R_OVERRIDE in (2, 4, 8, 16) else zt_r_choices(B, batch_pf, out_t)
+    if ZT_R_OVERRIDE in (2, 4, 8, 16):
+        r_choices = (ZT_R_OVERRIDE,)
+    elif use_zt_var:
+        r_choices = (16, 8, 4)
+    else:
+        r_choices = zt_r_choices(B, batch_pf, out_t)
     kb_choices = ((K_BUF_OVERRIDE,) if K_BUF_OVERRIDE in (1, 2)
                   else (1,) if S > 512 and out_t else (2, 1))
     cb_spec = None
@@ -326,7 +337,8 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
         ])
 
     # Build core assignment map: logical (x, y) -> work tuple.
-    b_ranges = _split_mult(B, batch_pf, R if out_t else (1 if ALIGN1_PLAIN else 8))
+    b_align = 1 if (use_zt_var or (not out_t and ALIGN1_PLAIN)) else (R if out_t else 8)
+    b_ranges = _split_mult(B, batch_pf, b_align)
     core_work: dict[tuple[int, int], tuple] = {}
     core_of: dict[tuple[int, int, int], tuple[int, int]] = {}
     group_phys: list[list[tuple[int, int]]] = []
@@ -410,6 +422,8 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
         reader_defs["KV_CHAIN_EVERY_BATCH"] = "1"
     if use_zt_split:
         reader_defs["ZT_SPLIT"] = "1"
+        if use_zt_var:
+            reader_defs["ZT_VAR_BLK"] = "1"
         if TAIL_ABL:
             reader_defs["TAIL_ABL"] = str(TAIL_ABL)
     if read_pace > 0:
@@ -422,7 +436,7 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
         compute_defs["BF16_DST_WO"] = "1"
     if not (TAIL_ABL & 4):
         compute_defs["GATE_EPILOGUE"] = "1"
-        compute_defs["GATE_POLY"] = "2"
+        compute_defs["GATE_POLY"] = str(2 if is_wormhole() else int(GATE_POLY_MODE))
         compute_defs["GATE_GRANULARITY"] = str(SG.valid_granularity(Sq_chunk_t, max(ds // 2, 1)))
         if not p["fp32_dest_acc"] and GATE_PACK_THREAD_EN and not is_wormhole():
             compute_defs["GATE_PACK_THREAD"] = "1"
@@ -435,6 +449,10 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
         compute_defs["TAIL_STREAMING"] = "4"
         compute_defs["SUBEXP_MATH_TILES"] = str(int(SUBEXP_MATH_TILES))
         compute_defs["TAIL_MATH_APPROX"] = "1" if p["math_approx"] else "0"
+        if EXP_CONT:
+            compute_defs["EXP_CONT"] = "1"
+        if FAST_RECIP:
+            compute_defs["FAST_RECIP"] = str(int(FAST_RECIP))
     if COMP_ABL:
         compute_defs["COMP_ABL"] = str(int(COMP_ABL))
     if IM_BFP8 and not is_wormhole():
@@ -453,6 +471,8 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
         writer_defs["TAIL_ABL"] = str(TAIL_ABL)
     if use_zt_split:
         writer_defs["ZT_SPLIT"] = "1"
+    if use_zt_var:
+        writer_defs["ZT_VAR_BLK"] = "1"
     if zin_prefetch:
         writer_defs["ZIN_PREFETCH"] = "1"
     if use_v4:
@@ -560,6 +580,7 @@ def sdpa_tail(q, k, v, mask, g, wo, z_in, z_out, scale: float,
            int(SUBEXP_SPLIT), bool(SUBEXP_XSGATE), bool(QK_TILEWISE_MAX),
            int(TAIL_STREAMING), int(SUBEXP_MATH_TILES),
            int(ZT_NCRISC_TILES), bool(ZIN_PREFETCH), int(READ_PACE),
+           bool(ZT_VAR_BLK), bool(EXP_CONT), int(FAST_RECIP), int(GATE_POLY_MODE),
            int(COMP_ABL), int(CORE_ABL), bool(IM_BFP8), struct.pack("f", float(scale)))
     if key not in _CACHE:
         _CACHE[key] = _build(q.device(), q, k, v, mask, g, wo, z_in, z_out, scale, rows, out_t, ckc, grid)
