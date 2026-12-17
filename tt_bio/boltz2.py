@@ -287,9 +287,6 @@ WH_LEVERS_FAST = LEVERS_FAST | {"triatt_ln", "apb_ln", "dit_cond_jit", "trimul_s
 # [-0.0143, +0.0077], CA-lDDT +0.0004 [-0.0002, +0.0011], TM -0.0017 [-0.0065, +0.0015], pLDDT -0.0006 [-0.0018, +0.0007],
 # ipTM -0.0005 [-0.0429, +0.0373] (every 95 % CI covers 0), same-seed top pose median 1.011 A against 1.639 A seed floor,
 # docking 24/44 both arms, l512 CA-lDDT 0.781 vs A/A 0.757, 20/20 cross-chip CIF SHA-256 match (chips 20-21 vs 5,7).
-# dit_out_rm (the traced diffusion step's [B, N, 3] output untilized inside the trace instead of on the host) in
-# Blackhole normal: changes no arithmetic; B=8 cfcb_512 fold digest ce164f992251ef9b with it on, the same as
-# main65 without it (bzg-kl-diff4, out/outrm_on_c23.json, 2026-12-17).
 BH_LEVERS_NORMAL = LEVERS_NORMAL | {"triatt_tail", "adaln_mod", "transition_ws", "ws_resid", "atom_l1", "dit_qkvf",
                                    "dit_qkvf_h4", "trimul_t2", "trimul_t2_psig", "trimul_sig6", "atom_kvw",
                                    "trimul_x8", "pair_x8t", "triatt_k1", "triatt_ln", "trimul_t1", "trimul_t1_psig",
@@ -297,8 +294,7 @@ BH_LEVERS_NORMAL = LEVERS_NORMAL | {"triatt_tail", "adaln_mod", "transition_ws",
                                    "triatt_ln_b8", "triatt_ln_b8g", "transition_b8", "triatt_sdpa_tail", "dit_gres",
                                    "dit_gres_n3", "dit_qbox", "dit_shard", "dit_fc123g", "atom_mod", "dit_tl1",
                                    "dit_cond_l1", "dit_act_l1", "pair_ln", "pair_ln_hm", "apb_qkvf_bf16", "ie_dev",
-                                   "dit_ew_f32", "dit_sparse_a2t", "dit_cond_sh8", "atom_trans_gres",
-                                   "dit_out_rm"}
+                                   "dit_ew_f32", "dit_sparse_a2t", "dit_cond_sh8", "atom_trans_gres"}
 # atom_l1 + dit_chunk + dit_fc123g + dit_hifi2 + dit_mask8 + dit_shard + small_mm (f_h2 stack, with _dit_fc123g_kb
 # L1-budget K-block sizing so 5-sample BH diffusion fits at bw=2 <= 900 KB): clean p150a 512 x 1 fast, 4 in-process
 # pairs at AICLK 1350 MHz, -0.716 s (-6.9%) median (bh_p150a_ab/f_h2, spd-m-boltz2-7, 2026-12-09). 43/44-fold fast
@@ -494,9 +490,10 @@ def random_rotations(n: int, dtype=None, device=None, generator=None) -> torch.T
 def rotate_points(x, R):
     """`torch.bmm(x, R)` for [B, N, 3] points and [B, 3, 3] rotations, as `bmm(R^T, x^T)^T`: the same products summed
     in the same order (bit-identical), but the [B, N, 3] form sends MKL a 3-wide output it handles ~3x slower.
-    Measured on .33 at B=8, N=4128, loadavg 33: 0.354 -> 0.167 ms on one thread, 0.180 -> 0.095 ms on two
-    (perf/bzg_kl_diff4, bzg-kl-diff4 section 6), `.contiguous()` included so every later reduction sees the
-    layout it always saw. Two of these run on the critical path of every diffusion step."""
+    Measured on .33 at B=8, N=4128, loadavg 33: 0.354 -> 0.167 ms on one thread, 0.180 -> 0.095 ms on two,
+    `.contiguous()` included so every later reduction sees the layout it always saw. Two of these run on the
+    critical path of every diffusion step; served B=8 cfcb_512, 4 in-process ABBA pairs a chip, AICLK median
+    1225-1243 MHz: -0.022 / -0.004 s a fold (chips 6 / 7), digest unchanged (bzg-kl-diff4, 2026-12-17)."""
     if x.ndim != 3 or R.ndim != 3 or x.shape[-1] != 3 or x.is_cuda:
         return torch.bmm(x, R)
     return torch.bmm(R.transpose(1, 2), x.transpose(1, 2)).transpose(1, 2).contiguous()
