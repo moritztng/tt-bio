@@ -226,7 +226,8 @@ def test_boltz2_mode_sets_name_only_known_levers():
                                                     "triatt_ln_b8", "triatt_ln_b8g", "transition_b8",
                                                     "triatt_sdpa_tail", "triatt_lofi", "dit_gres", "dit_gres_n3", "dit_qbox",
                                                     "dit_shard", "dit_fc123g", "atom_mod", "dit_tl1", "dit_cond_l1",
-                                                    "dit_act_l1", "pair_ln", "pair_ln_hm", "apb_qkvf_bf16", "ie_dev"}
+                                                    "dit_act_l1", "pair_ln", "pair_ln_hm", "apb_qkvf_bf16", "ie_dev",
+                                                    "dit_ew_f32", "dit_sparse_a2t", "dit_cond_sh8", "atom_trans_gres"}
     assert B.WH_LEVERS_NORMAL <= B.WH_LEVERS_FAST
     assert B.BH_LEVERS_NORMAL <= B.BH_LEVERS_FAST
     assert B.BH_LEVERS_FAST - B.BH_LEVERS_NORMAL == {"acc_off", "trimul_bres_bh", "opm_b8", "trimul_gin",
@@ -545,3 +546,15 @@ def test_weighted_rigid_align_3d_bmm_matches_einsum():
     assert torch.allclose(fast, ref, atol=1e-6, rtol=1e-6)
     assert torch.equal(fast, fast_pre)
 
+
+
+def test_diff3_levers_are_named_boltz2_only_and_blackhole_only():
+    """The four B=8 diffusion levers (kl-diff3) are graded on Boltz-2's Blackhole fold, so they are named
+    in Boltz-2's own Blackhole sets and kept out of every shared set."""
+    from tt_bio import boltz2
+
+    diff3 = {"dit_ew_f32", "dit_sparse_a2t", "dit_cond_sh8", "atom_trans_gres"}
+    assert diff3 <= frozenset(T.LEVERS)
+    assert diff3 <= T.UNGRADED_LEVERS and not diff3 & (T.NORMAL_LEVERS | T.FAST_LEVERS)
+    assert diff3 <= boltz2.BH_LEVERS_NORMAL <= boltz2.BH_LEVERS_FAST
+    assert not diff3 & (boltz2.WH_LEVERS_NORMAL | boltz2.WH_LEVERS_FAST)
