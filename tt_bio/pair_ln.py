@@ -30,7 +30,7 @@ W_BATCH = 4
 R_PACE = 1
 W_MCAST = True
 STAGGER = True
-HM_SPLIT = 4       # cut 16-row units in multiples of 4 rows (keeps CMP_BATCH=4 full & 128 B aligned)
+HM_SPLIT = None    # None -> 2 for L1 outputs (64 B aligned, 70 max rows @ 512), 4 for DRAM (128 B aligned)
 HM_U_STRIDE = 17   # coprime unit stride for bank staggering in HM mode (1 = off)
 LN_FIDELITY = "HiFi4"
 LN_RFID = "HiFi2"
@@ -63,6 +63,8 @@ def _mcast_args(device, gx, gy):
 
 
 def _lcf(dev):
+    if not hasattr(ttnn, "get_memory_view") or not hasattr(dev, "id"):
+        return 1 << 30
     lcf = ttnn.get_memory_view(dev, ttnn.BufferType.L1).largest_contiguous_bytes_free_per_bank
     return min(lcf) if isinstance(lcf, (list, tuple)) else lcf
 
@@ -123,6 +125,15 @@ def _check_common(x, gamma, beta, max_kt=8) -> bool:
     return True
 
 
+def _hm_step(out, hm: int, m: int) -> int:
+    if not hm:
+        return 1
+    req = HM_SPLIT
+    if req is None:
+        req = 2 if out.memory_config().buffer_type == ttnn.BufferType.L1 else 4
+    return req if (req > 0 and m % req == 0) else 16
+
+
 def _build(x, w, gamma, beta, out, grid, ckc, eps, kt, nw, mt, hm, mb, bblk, rb, wb, r_pace, mcast, u_stride):
     m = 1
     for d in list(x.padded_shape)[:-1]:
@@ -132,7 +143,7 @@ def _build(x, w, gamma, beta, out, grid, ckc, eps, kt, nw, mt, hm, mb, bblk, rb,
     ncores = gx * gy
     core_grid = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(gx - 1, gy - 1))])
 
-    step = HM_SPLIT if (hm and m % HM_SPLIT == 0) else (16 if hm else 1)
+    step = _hm_step(out, hm, m)
     splits = _split_rows(m, ncores, step)
     mc, mc_sems = _mcast_args(x.device(), gx, gy) if mcast else ([], [])
 
@@ -272,14 +283,13 @@ def _launch(x, w, gamma, beta, out, grid, ckc, eps, kt, nw, mt, hm):
 
 def pair_ln(x, gamma, beta, grid, eps=1e-5, memory_config=ttnn.L1_MEMORY_CONFIG, ckc=None):
     """Fast Blackhole LayerNorm `x -> out` (same shape, bf16 TILE), or None if declined."""
-    if not _check_common(x, gamma, beta, max_kt=8):
+    from .tenstorrent import _l1_bank_share, is_wormhole
+    if is_wormhole() or not _check_common(x, gamma, beta, max_kt=8):
         STATS[2] += 1
         return None
     kt = int(x.shape[-1]) // TILE
     dev = x.device()
     if memory_config.buffer_type == ttnn.BufferType.L1:
-        # Ensure L1 fits output + CBs cleanly
-        from .tenstorrent import _l1_bank_share
         share = _l1_bank_share(x.padded_shape, 2)
         if _lcf(dev) < share + _cb_bytes(kt, 0, CMP_BATCH, 0, RB, W_BATCH) + 65536:
             STATS[2] += 1
@@ -298,7 +308,8 @@ def pair_ln_proj_hm(
     `x`: `[S, S, K]` (3D) or `[1, S, S, K]` (4D), bf16 TILE, `S % 32 == 0`, `K <= 256`.
     `w`: `[K, H]` bf16 TILE DRAM, `1 <= H <= 32`. Returns None if declined.
     """
-    if not _check_common(x, gamma, beta, max_kt=8):
+    from .tenstorrent import _PAIR_L1_CONSUMER_RESERVE, _l1_bank_share, is_wormhole
+    if is_wormhole() or not _check_common(x, gamma, beta, max_kt=8):
         STATS[2] += 1
         return None
     if w.dtype != ttnn.bfloat16 or w.layout != ttnn.TILE_LAYOUT:
@@ -327,9 +338,9 @@ def pair_ln_proj_hm(
     dev = x.device()
     out_shape = ttnn.Shape([1, h, s0, s0] if rank4 else [h, s0, s0])
     if memory_config.buffer_type == ttnn.BufferType.L1:
-        from .tenstorrent import _l1_bank_share
         share = _l1_bank_share(out_shape, 2)
-        if _lcf(dev) < share + _cb_bytes(kt, 1, CMP_BATCH, h, RB, W_BATCH) + 65536:
+        reserve = max(65536, _PAIR_L1_CONSUMER_RESERVE)
+        if _lcf(dev) < share + _cb_bytes(kt, 1, CMP_BATCH, h, RB, W_BATCH) + reserve:
             memory_config = ttnn.DRAM_MEMORY_CONFIG
     out = ttnn.allocate_tensor_on_device(out_shape, ttnn.bfloat16, ttnn.TILE_LAYOUT, dev, memory_config)
     return _launch(x, w, gamma, beta, out, grid, ckc, eps, kt, 1, mt, h)
