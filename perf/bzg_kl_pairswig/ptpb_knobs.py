@@ -27,6 +27,18 @@ for p in (ROOT, ROOT / "perf", ROOT / "perf" / "other512", ROOT / "scripts" / "g
 
 from ptpb_pipes import PROD  # noqa: E402  (same production config, one definition)
 
+ENERGY_CASES = [
+    # Same math, different schedule: under a held 130 W these should tie if the call is energy-bound.
+    ("prod",          dict()),
+    ("b2",            dict(CMP_BATCH=2)),
+    ("b16_j32",       dict(CMP_BATCH=16, J_CHUNK=32)),
+    # Different energy, same schedule: these should move in proportion to J/call.
+    ("fc_lofi",       dict(FC1_FID="LoFi", FC2_FID="LoFi", FC3_FID="LoFi")),
+    ("fc_hifi3",      dict(FC1_FID="HiFi3", FC2_FID="HiFi3", FC3_FID="HiFi3")),
+    ("fc_hifi4",      dict(FC1_FID="HiFi4", FC2_FID="HiFi4", FC3_FID="HiFi4")),
+    ("prod_again",    dict()),
+]
+
 CASES = [
     ("prod_b4_j16",   dict()),
     ("b2_j16",        dict(CMP_BATCH=2)),
@@ -50,6 +62,7 @@ def main():
     ap.add_argument("--S", type=int, default=512)
     ap.add_argument("--ncalls", type=int, default=1000)
     ap.add_argument("--reps", type=int, default=7)
+    ap.add_argument("--set", choices=["knobs", "energy"], default="knobs")
     a = ap.parse_args()
 
     import torch
@@ -92,7 +105,7 @@ def main():
     res = {"S": S, "ncalls": a.ncalls, "reps": a.reps, "prod": PROD, "cases": {}}
     sampler = Sampler(str(Path(a.out).with_suffix(".clk.tsv")), period=0.05)
 
-    for name, kw in CASES:
+    for name, kw in (ENERGY_CASES if a.set == "energy" else CASES):
         for k, v in PROD.items():
             setattr(PTPB, k, v)
         PTPB.ABL, PTPB.STAGE_MASK = 0, 63
