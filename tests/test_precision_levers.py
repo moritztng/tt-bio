@@ -227,7 +227,7 @@ def test_boltz2_mode_sets_name_only_known_levers():
                                                     "triatt_sdpa_tail", "triatt_lofi", "dit_gres", "dit_gres_n3", "dit_qbox",
                                                     "dit_shard", "dit_fc123g", "atom_mod", "dit_tl1", "dit_cond_l1",
                                                     "dit_act_l1", "pair_ln", "pair_ln_hm", "apb_qkvf_bf16", "ie_dev",
-                                                    "dit_ew_f32", "dit_sparse_a2t", "dit_cond_sh8", "atom_trans_gres"}
+                                                    "dit_ew_f32", "dit_cond_sh8", "atom_trans_gres"}
     assert B.WH_LEVERS_NORMAL <= B.WH_LEVERS_FAST
     assert B.BH_LEVERS_NORMAL <= B.BH_LEVERS_FAST
     assert B.BH_LEVERS_FAST - B.BH_LEVERS_NORMAL == {"acc_off", "trimul_bres_bh", "opm_b8", "trimul_gin",
@@ -556,5 +556,7 @@ def test_diff3_levers_are_named_boltz2_only_and_blackhole_only():
     diff3 = {"dit_ew_f32", "dit_sparse_a2t", "dit_cond_sh8", "atom_trans_gres"}
     assert diff3 <= frozenset(T.LEVERS)
     assert diff3 <= T.UNGRADED_LEVERS and not diff3 & (T.NORMAL_LEVERS | T.FAST_LEVERS)
-    assert diff3 <= boltz2.BH_LEVERS_NORMAL <= boltz2.BH_LEVERS_FAST
+    assert diff3 - {"dit_sparse_a2t"} <= boltz2.BH_LEVERS_NORMAL <= boltz2.BH_LEVERS_FAST
     assert not diff3 & (boltz2.WH_LEVERS_NORMAL | boltz2.WH_LEVERS_FAST)
+    # Ungated until fixed: it collapses some cropped 512-token inputs (state/bzg/MAINGRADE.md).
+    assert "dit_sparse_a2t" not in boltz2.BH_LEVERS_FAST

@@ -1016,6 +1016,8 @@ of 44 both ways. The CA-lDDT and TM means come from one complex whose three seed
 whose DockQ improves by 0.17; the other ten move by at most 0.002 pLDDT. It takes 0.15 s off an 8-fold batch of
 512-token folds, 0.151 s of it inside the diffusion stage (3.997 to 3.851 s a fold across 4 interleaved ABBA pairs,
 AICLK median 1262-1293 MHz sampled during the folds).
+`dit_sparse_a2t` is no longer on by default: on some cropped 512-token inputs it collapses the fold (pLDDT 0.90 to
+0.41), so Blackhole runs the dense atom-to-token projections until it is fixed. It stays available by name.
 Between two traced diffusion steps the device waits on the sampler's host math, about 4 ms a step at B=8. The
 sampler rotates its points as `bmm(R^T, x^T)^T` (`boltz2.rotate_points`): the same products in the same order as
 `bmm(x, R)`, which the host's BLAS handles 2-3x faster than a 3-wide output. The fold is bit-identical and an 8-fold
