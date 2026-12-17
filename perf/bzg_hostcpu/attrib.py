@@ -53,10 +53,14 @@ def threads_cpu() -> dict[int, tuple[str, float]]:
 
 
 def per_name(th0, th1, main_tid, folds):
+    """CPU s/fold per thread name: Python's own name where the thread is a Python thread (the OS comm of
+    every thread is 'python'), the OS comm for native ones (ttnn's completion reader, OpenMP)."""
+    import threading
+    pyname = {t.native_id: t.name.split("_")[0] for t in threading.enumerate() if t.native_id}
     agg = defaultdict(float)
     for tid, (comm, c1) in th1.items():
         c0 = th0.get(tid, (comm, 0.0))[1]
-        name = "MAIN" if tid == main_tid else comm
+        name = "MAIN" if tid == main_tid else pyname.get(tid, "native:" + comm)
         agg[name] += c1 - c0
     return {k: round(v / folds, 3) for k, v in sorted(agg.items(), key=lambda kv: -kv[1]) if v / folds >= 0.01}
 
