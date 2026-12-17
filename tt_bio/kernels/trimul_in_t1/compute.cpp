@@ -514,8 +514,12 @@ void kernel_main() {
             if constexpr (!(ABL & 8)) {
                 const bool masked = MASK && t1_q::Route<CT2, Q0, QN>::is_a(Q0 + q);
                 if (masked) {
+#ifdef T1_LN_BATCH
                     // Hoist init/reconfig across GM_BLK tiles (IL when IL <= 16, else 4 to keep IL=32 L1 budget).
                     constexpr uint32_t GM_BLK = IL <= 16 ? IL : 4;
+#else
+                    constexpr uint32_t GM_BLK = 4;
+#endif
                     for (uint32_t g0 = 0; g0 < IL; g0 += GM_BLK) {
                         cb_reserve_back(gm_cb, GM_BLK);
                         mul_bcast_rows_init_short(g_cb, m_cb);

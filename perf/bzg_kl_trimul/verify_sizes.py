@@ -117,6 +117,7 @@ def main() -> int:
         def run_t1_and_t2(levers, baseline=False):
             if baseline:
                 _set_main_baseline(TT)
+                TT.T2_ZW = (S <= 768)
                 if S != 512:
                     TT.T1_ROWS = 0
                     TT.T1_NB = 0

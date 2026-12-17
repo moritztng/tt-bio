@@ -2120,7 +2120,7 @@ def t1_cb_plan(kt, ct2, ntg, mask, rb=None, nb=None, il=None, w8=False, split=Fa
         bf += [(28, 1)] + ([(3, 1)] if split else [])
     elif mask:
         bf += [(3, 1), (6, il),  # the mask tile and its row-broadcast cuts
-               (15, il if il <= 16 else 4)]  # g * m of one channel tile (hoisted for IL <= 16)
+               (15, il if (ln_batch and il <= 16) else 4)]  # g * m of one block (hoisted for IL <= 16 under T1_LN_BATCH)
     if T1_LN1 and groups > 1 and not pre:
         bf += [(20, 2 * kt)]     # xn of one row tile to the writer (T1_LN1), double buffered
     ln_s = 4 if ln_batch else 1

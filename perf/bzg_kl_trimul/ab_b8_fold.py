@@ -111,7 +111,7 @@ def main() -> int:
             TT.T2_XPACE = 0
             TT.T2_GPACE = 0
             TT.T2_WPACE = 0
-            TT.T2_ZW = False
+            TT.T2_ZW = True
             TT.T2_ZW_KEYS = {(10, 10), (4, 4)}
             TT.T2_PSIG = 0
             TT.T2_PSIG_FIRST = False
