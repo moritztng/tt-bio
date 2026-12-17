@@ -1594,6 +1594,12 @@ def fused_tail_ln(x, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None, mov
 # T1 skips g_out (NG = 0) and writes 1-2 MB ROW_MAJOR fp32 row-stats of z (`rstd_out` = 1 for rstd only, 2 for
 # mean + rstd). T2 reads z once, computes g = LN_in(z) @ Wg and p = LN_out(x) @ Wp with folded gamma/beta,
 # overlaps packer-thread sigmoid(g) with LN_out(x) and p rows, and writes z += p * sigmoid(g) in place.
+# It saves 134 MB of DRAM traffic per call and is worth -0.107 s per B=8 cfcb_512 fold (4.972 -> 4.846 s,
+# AICLK median 1287 MHz), but it is OFF everywhere: the 11-complex 44-fold normal grade FAILs it in all three
+# precision shapes (ext1/fold1/HiFi2, ext2/fold0/HiFi2, ext1/fold1/HiFi3). Each loses CA-lDDT by 0.0011-0.0015
+# with the 95 % CI excluding 0, against an A/A seed floor of 0.0020, and the same-seed top-pose median is
+# 0.79-1.02 A against the 0.60 A bar. Recomputing g in T2 is not bit-exact to T1's own g GEMM, and the gate
+# multiplies the whole tail output, so the difference does not average out (state/bzg/KLT2.md).
 T2_ZGATE = env_flag("TT_BIO_T2_ZGATE", False)
 T2_ZGATE_EXT = int(os.environ.get("TT_BIO_T2_ZGATE_EXT", "2"))        # 1: rstd (FOLD_Z=1), 2: mean+rstd (exact DST FOLD_Z=0)
 T2_ZGATE_FOLD = int(os.environ.get("TT_BIO_T2_ZGATE_FOLD", "1"))      # 1: 1-pass LN_out(x) centered Wp, 0: 2-pass LN_out(x)

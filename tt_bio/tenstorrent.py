@@ -1189,6 +1189,9 @@ UNGRADED_LEVERS = frozenset({"atom_mod", "triatt_tail_pg", "trimul_t1b8_near", "
                              "dit_mmgate", "triatt_tail_t_pipe", "apb_sdpa", "apb_qkvf", "triatt_stream", "triatt_pack_grid", "pair_recycle",
                              "dit_cond_l1", "dit_act_l1", "pair_ln", "pair_ln_hm", "apb_qkvf_bf16",
                              "trimul_t2_zgate"})
+# trimul_t2_zgate is graded and FAILED, not merely ungraded: the 11-complex 44-fold normal grade rejects all
+# three precision shapes on CA-lDDT (CI excludes 0) despite -0.107 s per B=8 fold. Keep it out of every mode
+# set; the measurement and the two follow-ups live in trimul_tail.py's lever comment and state/bzg/KLT2.md.
 # trimul_gin is fast-only. Fast grade (fast vs fast+trimul_gin, Wormhole, 9DBP/9W89/9W8A, 21 paired folds)
 # PASS: docking 5/21 -> 9/21, every CI covers 0 or sits on the better side. Normal grade against stack6
 # (23 paired folds) FAIL on dockq, lddt_ca and irmsd. The loss is two 9W8A cold folds, where stack6 lands
