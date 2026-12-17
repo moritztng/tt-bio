@@ -195,7 +195,7 @@ def run_stats(out_path: Path):
     pf = model.pairformer_module.module
     tz_stats = []
     pb_stats = []
-    for li, layer in enumerate(pf.layers):
+    for li, layer in enumerate(pf.blocks):
         tz = layer.transition_z
         g = ttnn.to_torch(tz.norm_weight).float().reshape(-1)
         bt = ttnn.to_torch(tz.norm_bias).float().reshape(-1)
@@ -242,16 +242,22 @@ def run_stats(out_path: Path):
         std = (z64.var(dim=-1, unbiased=False, keepdim=True) + 1e-5).sqrt()
         ratio = (mu.abs() / std).squeeze(-1)
 
-        # Transition_z check: compare fp64 LN(z) @ W1 vs bf16 FOLD=1 and FOLD=0
+        # Transition_z check: compare fp64 LN(z) @ W1 vs bf16 FOLD=1 and FOLD=0 and 1-pass fp32 var
         tz = layer.transition_z
         g64 = ttnn.to_torch(tz.norm_weight).double().reshape(-1)
         b64 = ttnn.to_torch(tz.norm_bias).double().reshape(-1)
-        # Reconstruct W1 from transition_z.fc1_weight or ws_parts
-        w12_tt = tz._ws_parts_b8[0][0] if getattr(tz, "_ws_parts_b8", None) else tz._ws_parts[0][0]
-        w12_64 = ttnn.to_torch(w12_tt).double()  # [128, 1024]
-        w1_64 = w12_64[:, :512]
+        w1_64 = tz.weights["fc1.weight"].t().double()  # [128, 512]
         ln_ref = ((z64 - mu) / std) * g64 + b64
         y_ref = ln_ref @ w1_64
+
+        # 1-pass fp32 var: E[z^2] - E[z]^2 (using bf16 z inputs, fp32 accum)
+        zf32 = z64.to(torch.bfloat16).float()
+        m1_32 = zf32.mean(dim=-1, keepdim=True)
+        m2_32 = (zf32 * zf32).mean(dim=-1, keepdim=True)
+        var_1p = (m2_32 - m1_32 * m1_32).clamp(min=0.0)
+        rstd_1p = torch.rsqrt(var_1p + 1e-5)
+        ln_1p = ((zf32 - m1_32) * rstd_1p * g64.float() + b64.float()).to(torch.bfloat16).double()
+        y_1p_bf16 = ln_1p @ w1_64.to(torch.bfloat16).double()
 
         # Simulated bf16 FOLD=1: y = ((z_bf16 @ W_c_bf16) * rstd_bf16) + b_W_bf16
         Wg = g64[:, None] * w1_64
@@ -283,10 +289,16 @@ def run_stats(out_path: Path):
         Wpc = Wpg - Wpg.mean(dim=0, keepdim=True)
         bwp = bp64 @ wpb64
         zp_bf = zp64.to(torch.bfloat16).double()
+        zpf32 = zp64.to(torch.bfloat16).float()
+        mp1 = zpf32.mean(dim=-1, keepdim=True)
+        mp2 = (zpf32 * zpf32).mean(dim=-1, keepdim=True)
+        rstdp_1p = torch.rsqrt((mp2 - mp1 * mp1).clamp(min=0.0) + 1e-5).double()
         rstdp_bf = (1.0 / stdp).to(torch.bfloat16).double()
         pb_f1 = (zp_bf @ Wpc.to(torch.bfloat16).double()) * rstdp_bf + bwp.to(torch.bfloat16).double()
+        pb_f1_1p = (zp_bf @ Wpc.to(torch.bfloat16).double()) * rstdp_1p + bwp.to(torch.bfloat16).double()
         zpc_bf = (zp_bf - mup.to(torch.bfloat16).double()).to(torch.bfloat16).double()
         pb_f0 = (zpc_bf @ Wpg.to(torch.bfloat16).double()) * rstdp_bf + bwp.to(torch.bfloat16).double()
+        pb_f0_1p = (zpc_bf @ Wpg.to(torch.bfloat16).double()) * rstdp_1p + bwp.to(torch.bfloat16).double()
         pb_stock = lnp_ref.to(torch.bfloat16).double() @ wpb64.to(torch.bfloat16).double()
 
         rec = dict(
@@ -295,13 +307,17 @@ def run_stats(out_path: Path):
             z_mu_over_std_p99=round(float(ratio.quantile(0.99)), 3),
             z_mu_over_std_max=round(float(ratio.max()), 3),
             tz_rel_stock=round(rel(y_stock_bf16, y_ref), 5),
+            tz_rel_1p_bf16=round(rel(y_1p_bf16, y_ref), 5),
             tz_rel_f1_bf16=round(rel(y_f1_bf16, y_ref), 5),
             tz_rel_f0_bf16=round(rel(y_f0_bf16, y_ref), 5),
             zp_mu_over_std_med=round(float(ratiop.median()), 3),
             zp_mu_over_std_p99=round(float(ratiop.quantile(0.99)), 3),
+            zp_mu_over_std_max=round(float(ratiop.max()), 3),
             pb_rel_stock=round(rel(pb_stock, pb_ref), 5),
             pb_rel_f1_bf16=round(rel(pb_f1, pb_ref), 5),
+            pb_rel_f1_1p=round(rel(pb_f1_1p, pb_ref), 5),
             pb_rel_f0_bf16=round(rel(pb_f0, pb_ref), 5),
+            pb_rel_f0_1p=round(rel(pb_f0_1p, pb_ref), 5),
         )
         evals.append(rec)
         print(json.dumps(rec), flush=True)
