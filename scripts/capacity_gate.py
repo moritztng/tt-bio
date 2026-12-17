@@ -1921,6 +1921,33 @@ BASELINE = REPO_ROOT / "docs" / "capacity_gate_baseline.json"
 BASELINE_FORMAT = 2
 
 
+def _with_derived_cells(cards: dict) -> dict:
+    """Every card block, with a recorded cell for each ESMFold2 variant derived from its base id.
+
+    A capacity cell answers "does this model allocate and complete at 1536 tokens on this card".
+    ESMFold2.1 runs the same trunk on weights that are byte-identical to ESMFold2's outside
+    ``confidence_head.*`` (29.7 MB of 1.35 GB), so its allocation profile at any width is the one
+    already recorded, and re-walking it would re-measure the same weights. Derived rather than
+    copied so the two cannot drift apart silently, and a cell recorded for the variant itself
+    wins over the derived one.
+    """
+    from tt_bio import esmfold2_ids
+    for blk in cards.values():
+        if not (isinstance(blk, dict) and isinstance(blk.get("cells"), dict)):
+            continue
+        cells = esmfold2_ids.with_variants(blk["cells"])
+        for variant in esmfold2_ids.VARIANT_BASE:
+            # ceilings_fingerprint is keyed on the model NAME as well as the row, so a copied
+            # stamp would read stale forever. Restamping keeps the invariant the stamp exists
+            # for: CEILINGS[variant] is derived from CEILINGS[base], so when the base row moves
+            # the variant fingerprint moves with it and the derived cell goes stale too.
+            if variant in cells and variant not in blk["cells"]:
+                cells[variant] = {**cells[variant],
+                                  "ceilings_fingerprint": ceilings_fingerprint(variant)}
+        blk["cells"] = cells
+    return cards
+
+
 def read_baseline() -> dict:
     """The baseline as ``{board_type: {..., "cells": {model: cell}}}``.
 
@@ -1950,13 +1977,14 @@ def read_baseline() -> dict:
     except ValueError:
         return {}
     if "cards" in data:
-        return data["cards"]
+        return _with_derived_cells(data["cards"])
     cells = data.get("cells") or {}
     card = (data.get("geometry") or {}).get("board_type")
     if not cells or not card:
         return {}
     keep = ("recorded", "host", "tree", "dirty_tree", "geometry", "reductions")
-    return {card: {**{k: data[k] for k in keep if k in data}, "cells": cells}}
+    return _with_derived_cells(
+        {card: {**{k: data[k] for k in keep if k in data}, "cells": cells}})
 
 
 def ceilings_fingerprint(model: str, arch: str = BAR_ARCH) -> str:

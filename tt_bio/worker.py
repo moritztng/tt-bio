@@ -28,6 +28,7 @@ from typing import Any
 
 import torch
 
+from tt_bio import esmfold2_ids
 from tt_bio.device_lease import CONTENDED_EXIT_CODE, DeviceInUseError, install_parent_death_guard
 from tt_bio.host_controller import (HEARTBEAT_PER_LEASE, LEASE_S, LONG_POLL_S,
                                     ControllerClient, HttpProgressQueue, diffusion_precision,
@@ -433,7 +434,7 @@ HUNG_CHIP_EXIT_CODE = 76
 
 #: Every ESMFold2 model id. 2.1 is the same architecture with a retrained confidence head, so
 #: it belongs in every rule 2.0 is in; one tuple, rather than a 2.1 arm bolted onto each test.
-ESMFOLD2_MODELS = ("esmfold2", "esmfold2-fast", "esmfold2.1", "esmfold2.1-fast")
+ESMFOLD2_MODELS = esmfold2_ids.FAMILY
 
 
 def _chip_hung(exc: BaseException | None = None) -> bool:
