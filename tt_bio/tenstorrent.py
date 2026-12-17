@@ -22601,8 +22601,7 @@ class PairAssemblyDevice:
         pad = padded - n
         if pad:
             t = torch.nn.functional.pad(t, (0, 0, 0, pad, 0, pad))
-        return ttnn.from_torch(t, layout=ttnn.TILE_LAYOUT, device=get_device(),
-                               dtype=ttnn.bfloat16)
+        return upload(t, ttnn.bfloat16, get_device())
 
     def _contact(self, packed):
         """``ContactConditioning.forward`` over the packed upload.
@@ -22755,9 +22754,9 @@ class ConfidenceHeadsDevice:
     can re-enter a coordinate. The scores move by a bf16 rounding; the atoms do not move at all.
     """
 
-    CH_PAE, CH_TM, CH_PDE = 0, 1, 2
+    CH_PAE, CH_TM, CH_PDE, CH_CONTACT = 0, 1, 2, 3
     CH = 32                                   # one tile: the narrowest a device result can be
-    CH_KEEP = 4                               # ... but only three channels carry anything
+    CH_KEEP = 4                               # PAE, TM, PDE, and optional distogram prob_contact
 
     @staticmethod
     def supports(heads) -> bool:
@@ -22813,14 +22812,56 @@ class ConfidenceHeadsDevice:
         ttnn.deallocate(probs)
         return out
 
-    def __call__(self, z_tt, asym_id, bins, seq_len, padded):
-        """``{"pae", "pde", "tm"}``, each host ``[1, n, n]``, from the device ``z``.
+    def contact_from_z(self, z_tt, distogram_module, n_contact_bins: int = 20):
+        """``softmax(distogram(z + z^T))[..., :20].sum(-1)`` in channel ``CH_CONTACT``.
+
+        Runs directly on the trunk's device pair tensor ``z_tt`` (NOT consumed) so the caller
+        never downloads the full ``[1, n, n, token_z]`` pair tensor or runs the host distogram
+        softmax just to weight gPDE/giPDE. Result is ``[1, P, P, 32]`` with only ``CH_CONTACT``
+        nonzero, ready to add into ``__call__``'s output and ride the existing download.
+        """
+        dist = distogram_module.distogram
+        n_bins = int(dist.out_features)
+        cache_key = (id(dist), n_contact_bins)
+        cached = getattr(self, "_dist_cache", None)
+        if cached is None or cached[0] != cache_key:
+            dev = get_device()
+            w = ttnn.from_torch(dist.weight.detach().t().contiguous(),
+                                layout=ttnn.TILE_LAYOUT, device=dev, dtype=ttnn.bfloat16)
+            b = (ttnn.from_torch(dist.bias.detach().reshape(1, -1).contiguous(),
+                                 layout=ttnn.TILE_LAYOUT, device=dev, dtype=ttnn.bfloat16)
+                 if dist.bias is not None else None)
+            c = torch.zeros(n_bins, self.CH)
+            c[:n_contact_bins, self.CH_CONTACT] = 1.0
+            c_tt = ttnn.from_torch(c, layout=ttnn.TILE_LAYOUT, device=dev, dtype=ttnn.bfloat16)
+            self._dist_cache = (cache_key, w, b, c_tt)
+        _, w, b, c_tt = self._dist_cache
+
+        padded = int(z_tt.shape[1])
+        mc = (ttnn.L1_MEMORY_CONFIG if _l1_fits(2 * padded * padded * n_bins, 2.5)
+              else ttnn.DRAM_MEMORY_CONFIG)
+        zt = ttnn.permute(z_tt, (0, 2, 1, 3))
+        zsym = ttnn.add(z_tt, zt)
+        ttnn.deallocate(zt)
+        logits = ops.linear(zsym, w, bias=b, compute_kernel_config=self.compute_kernel_config,
+                            core_grid=CORE_GRID_MAIN, memory_config=mc)
+        ttnn.deallocate(zsym)
+        probs = ttnn.softmax(logits, dim=-1, memory_config=mc)
+        ttnn.deallocate(logits)
+        out = self._linear(probs, c_tt)
+        ttnn.deallocate(probs)
+        return out
+
+    def __call__(self, z_tt, asym_id, bins, seq_len, padded, contact_tt=None):
+        """``{"pae", "pde", "tm"}`` (plus ``"prob_contact"`` when ``contact_tt`` is given),
+        each host ``[1, n, n]``, from the device ``z``.
 
         ``z_tt`` is the confidence pairformer's own output and IS consumed here -- the caller
-        hands it over rather than downloading it. ``bins`` is ``(pae centres, TM curve over the
-        pae centres, pde centres)``, built by the caller so the bin definition stays in the one
-        place that owns it. ``tm`` is the expectation ``compute_ptms`` would otherwise take over
-        the full pae logits on the host.
+        hands it over rather than downloading it. ``contact_tt`` (if given) is NOT consumed so
+        multi-sample confidence can reuse it across samples. ``bins`` is ``(pae centres, TM curve
+        over the pae centres, pde centres)``, built by the caller so the bin definition stays in
+        the one place that owns it. ``tm`` is the expectation ``compute_ptms`` would otherwise
+        take over the full pae logits on the host.
         """
         self.wall.start()
         zt = ttnn.permute(z_tt, (0, 2, 1, 3))
@@ -22833,10 +22874,13 @@ class ConfidenceHeadsDevice:
                                {self.CH_PAE: pae_centres, self.CH_TM: tm_value})
         a_pde = self._contract(self.n_pde_bins, {self.CH_PDE: pde_centres})
 
-        # intra and inter are summed under complementary masks, so compute each arm whole --
-        # pae and pde land in disjoint channels of the same 32-wide tensor and add for free.
+        same_1d = asym_id.reshape(-1)
+        single_chain = int(same_1d.min().item()) == int(same_1d.max().item())
+
+        # intra and inter are summed under complementary masks. On a single chain the inter mask
+        # is identically zero, so skip the dead inter arm and the select gather entirely.
         arms = []
-        for i in (0, 1):
+        for i in ((0,) if single_chain else (0, 1)):
             arm = self._reduce(z_tt, self.pae[i], a_pae)
             arm = ttnn.add_(arm, self._reduce(zsym, self.pde[i], a_pde))
             arms.append(arm)
@@ -22846,13 +22890,17 @@ class ConfidenceHeadsDevice:
         ttnn.deallocate(a_pde)
         self.wall.mark("heads")
 
-        same = asym_id.reshape(-1)
-        same = (same[:, None] == same[None, :]).long()
-        mask = pair_gather(same, self.select_table, padded)
-        out = ttnn.where(mask, arms[0], arms[1])
-        ttnn.deallocate(mask)
-        for arm in arms:
-            ttnn.deallocate(arm)
+        if single_chain:
+            out = arms[0]
+        else:
+            same = (same_1d[:, None] == same_1d[None, :]).long()
+            mask = pair_gather(same, self.select_table, padded)
+            out = ttnn.where(mask, arms[0], arms[1])
+            ttnn.deallocate(mask)
+            for arm in arms:
+                ttnn.deallocate(arm)
+        if contact_tt is not None:
+            out = ttnn.add_(out, contact_tt)
         self.wall.mark("same-chain select")
 
         # The tile is read whole and cut on the host, on both parts. Wormhole used to untilize and
@@ -22864,9 +22912,12 @@ class ConfidenceHeadsDevice:
         t = t[:, :seq_len, :seq_len, :self.CH_KEEP].to(torch.float32)
         ttnn.deallocate(out)
         self.wall.mark("download")
-        return {"pae": t[..., self.CH_PAE].contiguous(),
-                "pde": t[..., self.CH_PDE].contiguous(),
-                "tm": t[..., self.CH_TM].contiguous()}
+        res = {"pae": t[..., self.CH_PAE].contiguous(),
+               "pde": t[..., self.CH_PDE].contiguous(),
+               "tm": t[..., self.CH_TM].contiguous()}
+        if contact_tt is not None:
+            res["prob_contact"] = t[..., self.CH_CONTACT].contiguous()
+        return res
 
 
 class TemplateRecycle:
@@ -23355,13 +23406,14 @@ class TrunkModule(TorchWrapper):
 
     def forward(self, s_inputs, s_init, z_init, feats, recycling_steps,
                 relative_position_encoding=None, progress_fn=None, keep_device_z=False,
-                z_init_build=None):
+                z_init_build=None, download_z=True):
         """``z_init`` is the host pair tensor, or None with ``z_init_build`` given instead.
 
         ``z_init_build(s_inputs, feats, seq_len, seq_pad)`` returns the padded pair tensor
         already on the device, so the 134 MB upload this method would otherwise do never
         happens. It is called here rather than by the caller because the padded size is this
-        method's to decide.
+        method's to decide. ``download_z=False`` skips the host ``z`` readback when every
+        downstream consumer reads ``pop_device_z()`` on the card.
         """
         if self._device_z is not None:      # a caller that asked for it and never took it
             ttnn.deallocate(self._device_z[0])
@@ -23383,7 +23435,7 @@ class TrunkModule(TorchWrapper):
             s, z = self._iteration(s, z, st)
 
         s_out = self._to_torch(s)[:, :seq_len, :]
-        z_out = self._to_torch(z)[:, :seq_len, :seq_len, :]
+        z_out = self._to_torch(z)[:, :seq_len, :seq_len, :] if download_z else None
         ttnn.deallocate(s)
         if keep_device_z:
             self._device_z = (z, st["seq_pad"])
