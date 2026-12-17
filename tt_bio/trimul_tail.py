@@ -1213,7 +1213,7 @@ def t2_gin_why(x, wp, resid, gin, wg, copy, stream16, moved, stats):
     """None when the plain form can form g from `gin` = (in_w, in_b, wg_out, z_stats) itself, else the reason."""
     from .tenstorrent import is_wormhole
     in_w, in_b, wgo, st = gin
-    K, N = (int(d) for d in wp.shape[-2:])
+    K, N = int(wp.shape[-2]), int(wp.shape[-1])
     xs = [int(d) for d in x.shape]
     if (is_wormhole() or wg is not None or copy is not None or stream16 or moved is not None or stats is not None
             or K != N):
@@ -1573,7 +1573,7 @@ def fused_tail_ln(x, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None, mov
             k = ("t2:" + why, "x".join(str(int(d)) for d in x.padded_shape))
             REJECTS[k] = REJECTS.get(k, 0) + 1
             return None
-        g = _GinG(tuple(int(d) for d in x.shape[:-1]) + (int(wp.shape[-1]),))
+        g = _GinG(tuple(int(d) for d in x.shape)[:-1] + (int(wp.shape[-1]),))
     why = t2_eligible(x, ln_w, ln_b, wp, g, resid, wg, copy, stream16 and copy is None) or (
         "res32_moved" if copy is not None and moved is not None else None)
     if why is not None:
