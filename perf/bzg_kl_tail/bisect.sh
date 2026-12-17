@@ -13,8 +13,10 @@ GUARD=/home/ttuser/bzg/census/guard.sh
 INPUT=${1:-9TH6}
 CHIPS=(26 27 1 30)
 # name:lever spec ("" = the branch default, which after the gating commit must fold exactly like main)
+# `pbk_tz8` (the permute_back_pk 8-tile tilize block) was the broken site and is gone from the tree:
+# on its own it read 9TH6 pLDDT 0.46691 against the all-off 0.86466, which is the whole stack's failure.
 CONFIGS=("none:" "msa_slice:+msa_slice" "pwa_wt:+pwa_wt" "s_l1:+s_l1"
-         "apb_q64:+apb_q64" "pbk_tz8:+pbk_tz8" "mg_bind:+mg_bind")
+         "apb_q64:+apb_q64" "mg_bind:+mg_bind")
 
 mkdir -p "$RUN"
 export TT_BIO_CACHE=/home/ttuser/bzg/cache BOLTZ_CACHE=/home/ttuser/bzg/cache OMP_NUM_THREADS=2

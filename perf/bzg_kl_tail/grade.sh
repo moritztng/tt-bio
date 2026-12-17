@@ -7,6 +7,9 @@ set -u
 ROOT=/home/ttuser/bzg/bzg-kl-tail
 TREE_A=${TREE_A:-$ROOT/tt-bio-main}
 TREE_B=${TREE_B:-$ROOT/tt-bio}
+# Lever spec for the test arm. With every tail site gated (apb_q64, msa_slice, s_l1, mg_bind, pwa_wt)
+# the two arms can be ONE tree: the base arm folds the default set, the test arm that set plus these.
+TAIL_LEVERS=${TAIL_LEVERS:-}
 RUN=${RUN:-$ROOT/out/grade1}
 DATA=${DATA:-/home/ttuser/bzg/bzg-precision-graded/spd-data}
 PY=/home/ttuser/bzg/env/bin/python
@@ -31,6 +34,7 @@ JOBS=("main $A1 $TREE_A $H1 $ROOT/out/metal-cache-ab-a-c26"
 PIDS=()
 for j in "${JOBS[@]}"; do
     read -r name chip tree inputs seed <<< "$j"
+    levers=""; [ "$name" = tail ] && levers=$TAIL_LEVERS
     out=$RUN/$name/c$chip
     [ -s "$out/done" ] && { log "skip $name c$chip: done"; continue; }
     mkdir -p "$out"
@@ -41,6 +45,7 @@ for j in "${JOBS[@]}"; do
             flock "/tmp/bzg-chip-$chip.lock" taskset -c "$chip,$((chip + 32))" \
                 env PYTHONPATH="$tree" TT_METAL_CACHE="$RUN/mcache/c$chip" TT_VISIBLE_DEVICES="$chip" \
                     TT_BIO_LEASE_CARDS="$chip" TT_BIO_LEASE_HOLDER=worker:bzg-kl-tail \
+                    ${levers:+TT_BIO_LEVERS=$levers} \
                 timeout 10800 "$PY" perf/spd/bench.py --model boltz2 --data "$DATA" --out "$out" \
                     --chip "$chip" --arm "$name" --inputs "$inputs" --seed 101 --warm 3 \
                     > "$out/bench.log.$try" 2>&1 \

@@ -1149,7 +1149,7 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
            "apb_qkvg", "dit_q128", "pz_rows_dev", "trimul_t1_il4", "trimul_t1_il4g", "trimul_t2_wmc", "ws_hsplit_wmc", "ws_hsplit_seed", "ws_hsplit_mmred", "triatt_tail_wmc", "triatt_tail_zt",
            "dit_mmgate", "triatt_tail_t_pipe", "apb_sdpa", "apb_qkvf", "triatt_stream", "triatt_pack_grid", "triatt_tail_pg",
            # bzg-kl-tail: B=8 trunk long-tail levers, each gating one site so a grade can bisect them.
-           "apb_q64", "msa_slice", "pwa_wt", "s_l1", "pbk_tz8", "mg_bind",
+           "apb_q64", "msa_slice", "pwa_wt", "s_l1", "mg_bind",
            "pwa_heads", "pwa_mm_hifi3", "pair_recycle", "triatt_sdpa_tail",
            "pair_ln", "pair_ln_hm", "apb_qkvf_bf16")
 # Named but in no shared mode set until their fold grade puts them in one. ESMFold2's own --fast set
