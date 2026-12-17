@@ -1060,6 +1060,24 @@ passed the same normal grade alone. Together they take 0.154 s off an 8-fold bat
 a fold paired median -0.1537 s across 4 interleaved ABBA pairs on chip 21 at 1318 MHz median, min 1168 / max 1350 MHz,
 loadavg 5.18 to 9.42, 0 declines).
 
+On Blackhole, Boltz-2's diffusion transformer also keeps the token blocks' weights as block-fp8, runs the bf16
+diffusion linears at HiFi2 and reads the attention mask in the low-precision format (`dit_w8`, `dit_hifi2`,
+`dit_mask8`), which is about 40 GB less weight traffic over the 200 diffusion steps of a 512-token fold. Graded as
+one set on the normal bar across 11 complexes x 4 seeds (44 paired folds): DockQ -0.0039 [-0.0150, +0.0044],
+CA-lDDT -0.0023 [-0.0061, +0.0027], pLDDT -0.0018 (worst complex -0.006), ipTM +0.0462, same-seed top pose median
+1.276 A against a 1.564 A seed floor, docking 24 of 44 both ways, 0 non-finite. It takes 0.246 s off the 200-step
+diffusion replay of a 512-token fold with the clock at 1331 to 1350 MHz during the folds, and the landed default
+folds bit-identically to the graded set.
+`--fast` adds two more on Blackhole: triangle attention's fused attention runs at LoFi instead of HiFi2
+(`triatt_lofi`) and the token blocks' fused qkv attention at HiFi2 instead of HiFi4 (`dit_qkvf_h2`). Graded on the
+fast bar on the same 44 folds: CA-lDDT -0.0053 [-0.0107, +0.0015] against the 0.03 bar, pLDDT -0.0024 (worst
+complex -0.009 against 0.05), DockQ -0.0121, ipTM +0.0495 [+0.0230, +0.0877], docking 24 of 44 both ways, same-seed
+top pose 1.632 A against the 1.564 A seed floor. `--fast` now takes 0.697 s off a 512-token fold against normal
+mode, against 0.457 s before (6 interleaved ABBA pairs under a box lock, clock 1312 to 1325 MHz during the folds).
+`triatt_lofi` passes the normal bar on its own (DockQ +0.0016 [-0.0038, +0.0077], top pose 0.806 A), but stacked on
+the block-fp8 diffusion set it fails it (DockQ -0.0077 [-0.0176, -0.0001], top pose 1.587 A), so normal mode takes
+the diffusion set and leaves this one to `--fast`.
+
 **RFD4** runs its trunk's pair transition and triangle-multiplication input projection with block-fp8
 weights and a bf16 matmul kernel, and runs the pair transition (`pair_block`) and the triangle
 multiplication's output (`pair_tail`) as one program each with the residual add into the fp32 pair stream,
