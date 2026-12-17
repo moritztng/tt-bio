@@ -841,6 +841,15 @@ _FAST_MODE = False
 #                   accumulation kept. Boltz-2 / BoltzGen's token DiT takes it through
 #                   `Module.compute_kernel_config`, so its layer norms and modulation run at HiFi2 too. On a Galaxy chip they are math-bound at HiFi4 (768 x 3072:
 #                   107 us, ~23 TF/s at 1000 MHz) and take 2.5 s of the 512-token fold.
+#   dit_sp500       step-scoped token-DiT precision: the diffusion rollout captures TWO traces at the same step
+#   dit_sp750       count, one under the active set and one under it plus `DIT_STEPPREC_LO`, and replays the cheap
+#   dit_sp875       one for the first 500 / 750 / 875 per mille of the steps, the full-fidelity one for the rest.
+#                   Every step still runs: this trades precision on the high-noise steps, where the structure is not
+#                   yet resolved, for none on the refinement steps. The step index is the rollout's own `times`
+#                   looked up in `set_time_schedule`'s list, so it carries no per-rollout state and stays right when
+#                   two `diff_lanes` lanes interleave. Full-schedule ceiling at B=8 on a Blackhole Galaxy chip:
+#                   -0.222 s/fold of device replay, -0.179 normalised to 1350 MHz (state/bzg/DITSTEPPREC.md), of
+#                   which a switch at K keeps K/steps. Needs a doubled "diffusion" trace region.
 #   dit_qsplit      `_sdpa32` / `_sdpa32_fused` (the token DiT's attention) take the q chunk that puts the fewest
 #                   rows on the busiest core: 128 at 512 tokens and one sample, 64 busy cores where 256 left 32.
 #                   The k chunk stays, so each row's arithmetic is unchanged: expected bit-exact (fold A/B digest).
@@ -1166,7 +1175,8 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
            "dit_mmgate", "triatt_tail_t_pipe", "apb_sdpa", "apb_qkvf", "triatt_stream", "triatt_pack_grid", "triatt_tail_pg",
            "pwa_heads", "pwa_mm_hifi3", "pair_recycle", "triatt_sdpa_tail",
            "pair_ln", "pair_ln_hm", "apb_qkvf_bf16", "dit_w8", "dit_qkvf_h2",
-           "dit_ew_f32", "dit_sparse_a2t", "dit_cond_sh8", "atom_trans_gres", "pair_trans_pb", "pair_trans_pb_lofi", "diff_lanes")
+           "dit_ew_f32", "dit_sparse_a2t", "dit_cond_sh8", "atom_trans_gres", "pair_trans_pb", "pair_trans_pb_lofi", "diff_lanes",
+           "dit_sp500", "dit_sp750", "dit_sp875")
 # Named but in no shared mode set until their fold grade puts them in one. ESMFold2's own --fast set
 # (esmfold2_runtime.LEVERS_FAST) names trimul_b8in and the ef2_* switches, graded on ESMFold2's fold. AF2 names
 # triatt_tail_bias and pair_mm in its own set: graded on AF2-IG only, and each would reach any other
@@ -1207,7 +1217,7 @@ UNGRADED_LEVERS = frozenset({"atom_mod", "triatt_tail_pg", "trimul_t1b8_near", "
                              "dit_mmgate", "triatt_tail_t_pipe", "apb_sdpa", "apb_qkvf", "triatt_stream", "triatt_pack_grid", "pair_recycle",
                              "dit_cond_l1", "dit_act_l1", "pair_ln", "pair_ln_hm", "apb_qkvf_bf16", "dit_w8", "dit_qkvf_h2",
                              "dit_ew_f32", "dit_sparse_a2t", "dit_cond_sh8", "atom_trans_gres", "pair_trans_pb", "pair_trans_pb_lofi",
-                             "diff_lanes"})
+                             "diff_lanes", "dit_sp500", "dit_sp750", "dit_sp875"})
 # trimul_gin is fast-only. Fast grade (fast vs fast+trimul_gin, Wormhole, 9DBP/9W89/9W8A, 21 paired folds)
 # PASS: docking 5/21 -> 9/21, every CI covers 0 or sits on the better side. Normal grade against stack6
 # (23 paired folds) FAIL on dockq, lddt_ca and irmsd. The loss is two 9W8A cold folds, where stack6 lands
@@ -1470,6 +1480,26 @@ def parse_levers(spec, own=()) -> frozenset:
             raise ValueError(f"unknown precision lever {n!r}; known: {', '.join(LEVERS)}")
         out = out - names if op == "-" else out | names
     return frozenset(out)
+
+
+#: What the step-scoped precision schedule (`dit_sp<permille>`) adds for the high-noise steps, on top of whatever
+#: set is active. `dit_mask8` is deliberately not here: the `_sdpa32` mask is cast once per fold in `finish_bias`,
+#: outside both captures, so one bfp8 mask would be read by the full-fidelity arm too and the switch would be a
+#: lie. Everything here is per-step work or a lever-keyed weight cache (`_cat_weights`' `w_b8`, `_qkv_w`'s
+#: `qkv_b8`, `TransitionModule._w8`), so the two precisions coexist with no shared tensor.
+DIT_STEPPREC_LO = ("dit_hifi2", "dit_w8", "dit_qkvf_h2")
+_DIT_SP_RE = re.compile(r"dit_sp(\d+)")
+
+
+def dit_stepprec_permille() -> int:
+    """Per mille of a rollout's steps that run the low-fidelity trace, from the active `dit_sp<permille>`;
+    0 when none is active, which is the single-capture path every fold takes today."""
+    return max((int(m.group(1)) for m in map(_DIT_SP_RE.fullmatch, _LEVERS) if m), default=0)
+
+
+def dit_stepprec_levers():
+    """The low-fidelity arm's lever scope: the active set plus `DIT_STEPPREC_LO`, same `_ALSO`."""
+    return levers(frozenset(_LEVERS) | set(DIT_STEPPREC_LO), also=_ALSO)
 
 
 @contextlib.contextmanager
@@ -5400,7 +5430,8 @@ _BMM_CFG_REFUSED: set = set()
 LATCH_STATS: dict = {n: {"served": 0, "refused": 0, "blocked": 0, "declined": 0, "why": []}
                      for n in ("l1_out", "narrow_l1_out", "transpose_l1", "transpose_stage",
                                "pair_bias_ln_l1", "bmm_cfg", "sdpa_q_chunk", "transition_bw",
-                               "transition_shard", "swiglu_fc12g", "dit_shard", "dit_fc123g", "dit_cond_steps", "dit_l1")}
+                               "transition_shard", "swiglu_fc12g", "dit_shard", "dit_fc123g", "dit_cond_steps", "dit_l1",
+                               "dit_stepprec")}
 
 
 def _latch(name: str, field: str, why: object = None) -> None:
@@ -9865,7 +9896,12 @@ def trace_region_bytes(capture):
     if mb:
         return int(mb) << 20
     try:
-        return TRACE_REGIONS[capture][arch_name()]
+        # `dit_sp<permille>` holds a second diffusion capture per lane at the other precision, so it needs
+        # twice the region. The levers are known here when a set is named (TT_BIO_LEVERS, or a model already
+        # built); when they are not, the second capture refuses and the rollout runs single-arm (`_capture_diff_trace`).
+        n = 2 if capture == "diffusion" and (dit_stepprec_permille()
+                                             or _DIT_SP_RE.search(os.environ.get("TT_BIO_LEVERS", ""))) else 1
+        return n * TRACE_REGIONS[capture][arch_name()]
     except KeyError:
         raise ValueError(f"no trace region for capture {capture!r} on {arch_name()}; "
                          f"known captures: {sorted(TRACE_REGIONS)}") from None
@@ -22176,11 +22212,37 @@ class DiffusionModule(TorchWrapper):
     def _release_trace(self):
         tr = getattr(self, "_diff_trace", None)
         if tr is not None:
-            try:
-                ttnn.release_trace(self.tt_device, tr["tid"])
-            except Exception:
-                pass
+            for tid in (tr["tid"], (tr.get("lo") or (None,))[0]):
+                if tid is None:
+                    continue
+                try:
+                    ttnn.release_trace(self.tt_device, tid)
+                except Exception:
+                    pass
             self._diff_trace = None
+
+    def _stepprec_lo(self, times: torch.Tensor) -> bool:
+        """Whether this step replays the low-fidelity arm: the first `dit_sp<permille>` of the rollout's steps.
+
+        The step index is this step's own `times` found in the schedule `set_time_schedule` was given, the same
+        exact-float lookup `_cond_step` makes (both sides compute `c_noise` on a float32 tensor of the same
+        `sigma * (1 + gamma)`, so the floats are identical). Deriving it from the input instead of counting
+        steps keeps it stateless, so two `diff_lanes` lanes sharing nothing but the device each get their own
+        right answer. No schedule, or a `times` that is not in it, falls back to full fidelity.
+        """
+        sched = getattr(self, "_time_schedule", None)
+        if not sched:
+            _latch("dit_stepprec", "declined", "no schedule")
+            return False
+        t = float(times.reshape(-1)[0])
+        k = next((i for i, x in enumerate(sched) if x == t), None)
+        if k is None:
+            _latch("dit_stepprec", "declined", f"times {t} not in the schedule")
+            return False
+        _latch("dit_stepprec", "served")
+        # Rounded toward full fidelity: a step count the fraction does not divide gives the cheap arm the
+        # floor, not the ceiling. Exact at the 200 steps Boltz-2 ships, and the safe side everywhere else.
+        return (k + 1) * 1000 <= dit_stepprec_permille() * len(sched)
 
     def _capture_diff_trace(
         self, r_padded: torch.Tensor, times: torch.Tensor,
@@ -22216,16 +22278,35 @@ class DiffusionModule(TorchWrapper):
         if tr is not primed:
             _ = _step()   # warmup / compile
             _ = _step()   # 2nd warmup: populate lazy _s_conditioned/_c_reshaped + per-layer s_o
+            if dit_stepprec_permille():
+                # The low-fidelity arm's bfp8 weight copies are persistent state and every cast of one declines
+                # inside a capture, so they are built here with the other warmups -- before ANY lane captures,
+                # for `prime_traced`'s reason: state allocated after a capture can land in that trace's scratch.
+                with dit_stepprec_levers():
+                    _ = _step()
+                    _ = _step()
         self._diff_trace = tr
         if capture:
             ttnn.synchronize_device(self.tt_device)
             tr["tid"], tr["out"] = capture_trace(self.tt_device, _step)
+            if dit_stepprec_permille():
+                with dit_stepprec_levers():
+                    ttnn.synchronize_device(self.tt_device)
+                    try:
+                        tr["lo"] = capture_trace(self.tt_device, _step)
+                    except RuntimeError as e:
+                        # Almost always the trace region: the second arm did not fit. Every step then replays
+                        # the full-fidelity arm already captured above, which is what the fold does without the
+                        # lever, so this costs the lever's seconds and changes no number.
+                        tr["lo"] = None
+                        _latch("dit_stepprec", "refused", e)
         return tr
 
     def _execute_traced(self, r, times, s_inputs, s_trunk, q, c, bias_encoder, bias_token, bias_decoder,
                         keys_indexing, mask, atom_to_token, capture=True):
         """Stage ``r`` / ``times`` into the captured input buffers and queue the replay (non-blocking); capture
-        first if this (B, N_padded) has no trace. Returns ``(trace, N)``."""
+        first if this (B, N_padded) has no trace. Returns ``(trace, N, this step's output tensor)``: under
+        `dit_sp<permille>` the trace holds two arms and the step's noise level picks which one replays."""
         require_trace_region("the diffusion trace")
         seq_len, N, N_padded = self._populate_diffusion_cache(
             r.shape[0], s_inputs, s_trunk, q, c,
@@ -22242,20 +22323,21 @@ class DiffusionModule(TorchWrapper):
                 self._release_trace()
             tr = self._capture_diff_trace(r, times, large, B, N_padded, capture=capture)
             if not capture:
-                return tr, N
+                return tr, N, None
+        tid, out = tr["lo"] if (tr.get("lo") and self._stepprec_lo(times)) else (tr["tid"], tr["out"])
         ttnn.copy_host_to_device_tensor(self._host_tt_rm(r) if tr["rm_in"] else self._host_tt(r), tr["in_r"])
         ttnn.copy_host_to_device_tensor(self._host_tt(times), tr["in_times"])
-        ttnn.execute_trace(self.tt_device, tr["tid"], cq_id=0, blocking=False)
-        return tr, N
+        ttnn.execute_trace(self.tt_device, tid, cq_id=0, blocking=False)
+        return tr, N, out
 
     def forward_traced(self, r: torch.Tensor, times: torch.Tensor, *cond, during_device=None, **kw) -> torch.Tensor:
         """Traced equivalent of ``forward`` (same conditioning arguments). Captures the per-step DiT device
         graph once per (B, N_padded) and replays it each step with the new ``r`` / ``times`` staged into the
         captured input buffers. Requires a device opened with get_device(trace="diffusion")."""
-        tr, N = self._execute_traced(r, times, *cond, **kw)
+        _, N, out = self._execute_traced(r, times, *cond, **kw)
         if during_device is not None:
             during_device()
-        result = torch.Tensor(ttnn.to_torch(tr["out"])).to(torch.float32)
+        result = torch.Tensor(ttnn.to_torch(out)).to(torch.float32)
         return result[:, :N, :]
 
     # Diffusion LANES: several cross-fold batches, each on its own DiT state (`lane`), denoised in lockstep so
@@ -22270,8 +22352,8 @@ class DiffusionModule(TorchWrapper):
     def launch_traced(self, r: torch.Tensor, times: torch.Tensor, *cond, **kw):
         """Queue this step's replay and a non-blocking read of its output behind it; `collect_traced` waits.
         The read is queued before any other lane's replay, so it never waits on that lane."""
-        tr, N = self._execute_traced(r, times, *cond, **kw)
-        host = ttnn.from_device(tr["out"], blocking=False)
+        _, N, out = self._execute_traced(r, times, *cond, **kw)
+        host = ttnn.from_device(out, blocking=False)
         return host, ttnn.record_event(self.tt_device), N
 
     @staticmethod
