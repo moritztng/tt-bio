@@ -1,0 +1,50 @@
+{
+ "chip": 7,
+ "B": 16,
+ "levers": "-diff_lanes",
+ "started": "2026-12-17T19:09:04Z",
+ "cold_s": 72.0,
+ "warm_s": 66.73,
+ "replay": {
+  "n": 200,
+  "ms_per_step": 135.701,
+  "clk_n": 0
+ },
+ "d2h_ms": 2.283,
+ "shapes": {
+  "out": [
+   16,
+   4480,
+   3
+  ],
+  "in_r": [
+   16,
+   4480,
+   3
+  ],
+  "rm_in": true
+ },
+ "fold": {
+  "wall_s": 94.99,
+  "s_per_fold": 5.9369,
+  "steps": 200,
+  "in_call_ms_med": 141.265,
+  "between_ms_med": 3.764,
+  "step_ms_med": 145.033,
+  "diffusion_s": 57.964,
+  "clk_n": 429,
+  "clk_W_mean": 108.4,
+  "clk_W_p90": 189.0,
+  "clk_W_max": 250.0,
+  "clk_frac_above_pmax": 0.263,
+  "clk_aiclk_med": 1325,
+  "clk_aiclk_mean": 1322.5,
+  "clk_aiclk_min": 1250,
+  "clk_I_mean": 138.9,
+  "clk_T_max": 65.4,
+  "clk_V_mean": 788.6
+ },
+ "bubble_ms_per_step": 9.332,
+ "bubble_s_per_fold": 0.1166,
+ "finished": "2026-12-17T19:12:58Z"
+}
