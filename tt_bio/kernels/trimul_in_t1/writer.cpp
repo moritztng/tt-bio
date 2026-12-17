@@ -90,6 +90,10 @@ void kernel_main() {
             return (rem < 2 ? 0 : QN / 2) + blk * 2 + (rem & 1u);
         } else if constexpr (QORD == 3 && QN % 2 == 0) {
             return (qi >> 1) + (1u - (qi & 1u)) * (QN / 2);
+        } else if constexpr (QORD == 4 && QN % 4 == 0) {
+            const uint32_t blk = qi >> 2;
+            const uint32_t rem = qi & 3u;
+            return (rem < 2 ? QN / 2 : 0) + blk * 2 + (rem & 1u);
         } else {
             return qi;
         }
@@ -164,5 +168,6 @@ void kernel_main() {
             else gather.tile(out_cb, ob, page, h * IL, SS, slot);
         }
     }
+    gather.fini();
     noc_async_write_barrier();
 }

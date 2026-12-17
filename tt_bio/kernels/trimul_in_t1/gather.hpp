@@ -80,6 +80,18 @@ struct Gather {
             constexpr uint32_t SN = NB == 32 ? 32 : 2 * NB;
             cb_reserve_back(stage_cb, SN);
             stage0 = get_write_ptr(stage_cb);
+#if defined(T1_GATH_WR) && T1_GATH_WR >= 3
+            if constexpr (!B8) {
+                constexpr bool POSTED = (T1_GATH_WR == 3);
+                const uint64_t local_stage = get_noc_addr(stage0);
+                ncrisc_noc_write_set_state<POSTED, true>(noc_index, write_reg_cmd_buf, local_stage, RB);
+                ncrisc_noc_write_set_state<POSTED, true>(noc_index, write_at_cmd_buf, local_stage, RB);
+                if constexpr (!POSTED) {
+                    ncrisc_noc_set_transaction_id(noc_index, write_reg_cmd_buf, 1);
+                    ncrisc_noc_set_transaction_id(noc_index, write_at_cmd_buf, 1);
+                }
+            }
+#endif
         } else {
             stage0 = 0;
         }
@@ -90,6 +102,17 @@ struct Gather {
         }
         dirty[0] = dirty[1] = false;
         mk0 = 0;
+    }
+
+    void fini() {
+#if !defined(T1_DIRECT_L1) && defined(T1_GATH_WR) && T1_GATH_WR == 4
+        if constexpr (!B8) {
+            if (stage0) {
+                ncrisc_noc_set_transaction_id(noc_index, write_reg_cmd_buf, 0);
+                ncrisc_noc_set_transaction_id(noc_index, write_at_cmd_buf, 0);
+            }
+        }
+#endif
     }
 
     // Channel tile `page` (its first output tile, channel c = 0) of unit rows r0 .. r0 + IL - 1; `out` is a or b.
@@ -315,8 +338,11 @@ struct Gather {
 #if T1_GATH_WR == 2
             noc_async_write_set_trid(1);
 #endif
+#if T1_GATH_WR < 3
             noc_async_write_one_packet_set_state<false>(local_stage, B8 ? RB8 : RB);
 #endif
+#endif
+            [[maybe_unused]] uint32_t last_s = 0, last_d = 0;
             for (uint32_t j = 0; j < NB && !(SKIP & 32); ++j) {
                 const uint32_t c = c0 + j;
                 const uint32_t st = gbase + j * SB;
@@ -354,7 +380,14 @@ struct Gather {
                             const uint32_t mr = face_row(mk0, r0 + il);
                             const uint32_t sl = (zl >> il & 1u) ? mr : s0;
                             const uint32_t sr = (zr >> il & 1u) ? mr + FB : s0 + FB;
-#ifdef T1_GATH_WR
+#if defined(T1_GATH_WR) && T1_GATH_WR >= 3
+                            constexpr bool POSTED = (T1_GATH_WR == 3);
+                            ncrisc_noc_write_with_state<noc_mode, POSTED, false, true>(
+                                noc_index, write_reg_cmd_buf, sl, d0);
+                            ncrisc_noc_write_with_state<noc_mode, POSTED, false, true>(
+                                noc_index, write_at_cmd_buf, sr, d0 + FB);
+                            last_s = sr; last_d = d0 + FB;
+#elif defined(T1_GATH_WR)
                             noc_async_write_one_packet_with_state<false>(sl, d0);
                             noc_async_write_one_packet_with_state<false>(sr, d0 + FB);
 #else
@@ -366,7 +399,14 @@ struct Gather {
                     } else {
                         for (uint32_t il = 0; il < IL; ++il, s0 += TB) {
                             if constexpr (IL == 32) d0 = face_row(st, r0 + il);
-#ifdef T1_GATH_WR
+#if defined(T1_GATH_WR) && T1_GATH_WR >= 3
+                            constexpr bool POSTED = (T1_GATH_WR == 3);
+                            ncrisc_noc_write_with_state<noc_mode, POSTED, false, true>(
+                                noc_index, write_reg_cmd_buf, s0, d0);
+                            ncrisc_noc_write_with_state<noc_mode, POSTED, false, true>(
+                                noc_index, write_at_cmd_buf, s0 + FB, d0 + FB);
+                            last_s = s0 + FB; last_d = d0 + FB;
+#elif defined(T1_GATH_WR)
                             noc_async_write_one_packet_with_state<false>(s0, d0);
                             noc_async_write_one_packet_with_state<false>(s0 + FB, d0 + FB);
 #else
@@ -378,7 +418,29 @@ struct Gather {
                     }
                 }
             }
-#ifdef T1_GATH_WR
+#if defined(T1_GATH_WR) && T1_GATH_WR == 3
+            if constexpr (!B8 && !(SKIP & 32)) {
+                while (!noc_cmd_buf_ready(noc_index, write_reg_cmd_buf));
+                while (!noc_cmd_buf_ready(noc_index, write_at_cmd_buf));
+                if constexpr (noc_mode == DM_DEDICATED_NOC) {
+                    noc_posted_writes_num_issued[noc_index] += 2u * NB * IL;
+                }
+                noc_async_write_set_trid(1);
+                noc_async_write_one_packet_set_state<false>(local_stage, RB);
+                noc_async_write_one_packet_with_state<false>(last_s, last_d);
+                noc_async_write_barrier_with_trid(1);
+                noc_async_write_set_trid(0);
+            }
+#elif defined(T1_GATH_WR) && T1_GATH_WR == 4
+            if constexpr (!B8 && !(SKIP & 32)) {
+                constexpr uint32_t nw = 2u * NB * IL;
+                if constexpr (noc_mode == DM_DEDICATED_NOC) {
+                    noc_nonposted_writes_num_issued[noc_index] += nw;
+                    noc_nonposted_writes_acked[noc_index] += nw;
+                }
+                noc_async_write_barrier_with_trid(1);
+            }
+#elif defined(T1_GATH_WR)
 #if T1_GATH_WR == 2
             noc_async_write_barrier_with_trid(1);
             noc_async_write_set_trid(0);
@@ -424,23 +486,43 @@ struct Gather {
                     }
                 asm volatile("" ::: "memory");
             }
-            for (uint32_t j = 0; j < NB; ++j, page += SS) {
-                if constexpr (SKIP & 64) continue;
-                if (masked && (SKIP & 2048)) continue;
-                if (!masked && (SKIP & 4096)) continue;
-                const uint32_t st = gbase + j * SB;
-                if constexpr (B8 && IL == 8) {
-                    const uint32_t off = EB + (r0 >> 4) * 2 * FB8 + (r0 & 15) * RB8;
-                    const uint64_t dst = out.get_noc_addr(page, off);
-                    noc_async_write(st + off, dst, 8 * RB8);
-                    noc_async_write(st + off + FB8, dst + FB8, 8 * RB8);
-                } else if constexpr (B8) {
-                    noc_async_write(st, out.get_noc_addr(page), TB8);
-                } else {
-                    const uint64_t dst = out.get_noc_addr(page, off0);
-                    noc_async_write(st + off0, dst, wlen);
-                    if constexpr (IL < 16) noc_async_write(st + off0 + FB, dst + FB, wlen);
+            const bool do_out = !(SKIP & 64) && !(masked && (SKIP & 2048)) && !(!masked && (SKIP & 4096));
+            if (do_out) {
+                for (uint32_t j = 0; j < NB; ++j, page += SS) {
+                    const uint32_t st = gbase + j * SB;
+                    if constexpr (B8 && IL == 8) {
+                        const uint32_t off = EB + (r0 >> 4) * 2 * FB8 + (r0 & 15) * RB8;
+                        const uint64_t dst = out.get_noc_addr(page, off);
+                        noc_async_write(st + off, dst, 8 * RB8);
+                        noc_async_write(st + off + FB8, dst + FB8, 8 * RB8);
+                    } else if constexpr (B8) {
+                        noc_async_write(st, out.get_noc_addr(page), TB8);
+                    } else {
+                        const uint64_t dst = out.get_noc_addr(page, off0);
+#if defined(T1_GATH_WR) && T1_GATH_WR >= 3
+                        if constexpr (IL < 16) {
+                            noc_async_write_one_packet_set_state<false>(dst, wlen);
+                            ncrisc_noc_write_with_state<noc_mode, false, false, true>(
+                                noc_index, write_cmd_buf, st + off0, static_cast<uint32_t>(dst));
+                            ncrisc_noc_write_with_state<noc_mode, false, false, true>(
+                                noc_index, write_cmd_buf, st + off0 + FB, static_cast<uint32_t>(dst) + FB);
+                        } else {
+                            noc_async_write(st + off0, dst, wlen);
+                        }
+#else
+                        noc_async_write(st + off0, dst, wlen);
+                        if constexpr (IL < 16) noc_async_write(st + off0 + FB, dst + FB, wlen);
+#endif
+                    }
                 }
+#if defined(T1_GATH_WR) && T1_GATH_WR >= 3
+                if constexpr (!B8 && IL < 16 && noc_mode == DM_DEDICATED_NOC) {
+                    noc_nonposted_writes_num_issued[noc_index] += 2u * NB;
+                    noc_nonposted_writes_acked[noc_index] += 2u * NB;
+                }
+#endif
+            } else {
+                page += NB * SS;
             }
             dirty[grp] = true;
         }

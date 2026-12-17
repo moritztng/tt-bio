@@ -524,6 +524,11 @@ void kernel_main() {
             } else if constexpr (QORD == 3 && QN % 2 == 0) {
                 // Even qi -> b (reader), odd qi -> a (writer): splits b DRAM writes (NOC 0) from g_out DRAM writes (NOC 1).
                 return (qi >> 1) + (1u - (qi & 1u)) * (QN / 2);
+            } else if constexpr (QORD == 4 && QN % 4 == 0) {
+                // Alternating pairs, b first: (b0, b1, a0, a1, b2, b3, a2, a3) so the final tiles are fast L1 `a` writes.
+                const uint32_t blk = qi >> 2;
+                const uint32_t rem = qi & 3u;
+                return (rem < 2 ? QN / 2 : 0) + blk * 2 + (rem & 1u);
             } else {
                 return qi;
             }
@@ -553,6 +558,9 @@ void kernel_main() {
                 if constexpr (!(ABL & 512)) {
                     if constexpr (SIGPOLY == 4) {
                         if (qi == 0 && il0 == 0) gate_lut2z_init_pack();
+                        gate_lut2z_tiles_pack_nostall<2, 2>(0);
+                    } else if constexpr (SIGPOLY == 5) {
+                        if (qi == 0 && il0 == 0) gate_lut2z60_init_pack();
                         gate_lut2z_tiles_pack_nostall<2, 2>(0);
                     } else {
                         if (qi == 0 && il0 == 0) sigmoid_poly_pack_init<SIGPOLY>();
