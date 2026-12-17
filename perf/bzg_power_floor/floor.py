@@ -291,7 +291,8 @@ def run_abba(a) -> int:
         cache.mkdir(parents=True, exist_ok=True)
         env = dict(os.environ, TT_VISIBLE_DEVICES=str(a.chip), TT_BIO_LEASE_CARDS=str(a.chip),
                    TT_BIO_LEASE_HOLDER="worker:bzg-power-floor", TT_METAL_CACHE=str(cache),
-                   OMP_NUM_THREADS="2", OPENBLAS_NUM_THREADS="2", MKL_NUM_THREADS="2", PYTHONPATH=str(REPO))
+                   OMP_NUM_THREADS="2", OPENBLAS_NUM_THREADS="2", MKL_NUM_THREADS="2", PYTHONPATH=str(REPO),
+                   TT_BIO_BH_CLOCK_GATING="1" if arm == "B" else "0")  # explicit: gating is default-on on the branch
         leg = legs_dir / f"leg{i}_p{p}_{arm}.json"
         cmd = ["flock", f"/tmp/bzg-chip-{a.chip}.lock", "taskset", "-c", a.cores, sys.executable, __file__,
                "--mode", "single", "--batch", str(a.batch), "--out", str(leg)]
