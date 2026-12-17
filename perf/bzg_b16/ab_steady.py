@@ -192,6 +192,8 @@ def main() -> int:
     git_sha = subprocess.run(
         ["git", "-C", str(ROOT), "rev-parse", "--short", "HEAD"], capture_output=True, text=True
     ).stdout.strip()
+    if not git_sha and (ROOT / ".git_sha").exists():
+        git_sha = (ROOT / ".git_sha").read_text().strip()
 
     work = Path(tempfile.mkdtemp(prefix=f"bzg-b{a.wide}-"))
     seq = _sequence(FIXTURE)
