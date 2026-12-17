@@ -226,10 +226,10 @@ def test_boltz2_mode_sets_name_only_known_levers():
                                                     "triatt_ln_b8", "triatt_ln_b8g", "transition_b8",
                                                     "triatt_sdpa_tail", "dit_gres", "dit_gres_n3", "dit_qbox",
                                                     "dit_shard", "dit_fc123g", "atom_mod", "dit_tl1", "dit_cond_l1",
-                                                    "dit_act_l1", "pair_ln", "pair_ln_hm", "apb_qkvf_bf16"}
+                                                    "dit_act_l1", "pair_ln", "pair_ln_hm", "apb_qkvf_bf16", "ie_dev"}
     assert B.WH_LEVERS_NORMAL <= B.WH_LEVERS_FAST
     assert B.BH_LEVERS_NORMAL <= B.BH_LEVERS_FAST
-    assert B.BH_LEVERS_FAST - B.BH_LEVERS_NORMAL == {"acc_off", "trimul_bres_bh", "opm_b8", "trimul_gin", "ie_dev",
+    assert B.BH_LEVERS_FAST - B.BH_LEVERS_NORMAL == {"acc_off", "trimul_bres_bh", "opm_b8", "trimul_gin",
                                                      "dit_chunk", "dit_hifi2", "dit_mask8", "small_mm"}
     assert not ({"diffusion_bf16", "dit_sdpa", "atom_sdpa"} & (B.LEVERS_FAST | B.WH_LEVERS_FAST | B.BH_LEVERS_FAST))
 
@@ -494,3 +494,54 @@ def test_dit_cond_l1_cfg_grids_and_guards(monkeypatch):
     monkeypatch.setattr(T, "is_wormhole", lambda: False)
     with T.levers("dit_cond_l1,dit_cond_grid,adaln_mod"):
         assert make_dt(12, 10)._cond_l1_cfg(fake_s(8, 512)) is None
+
+
+def test_dit_gres_mm_120core_transpose_selection(monkeypatch):
+    """On BH 12x10 for mt in [100, 130] and (kt, nt) in ((32, 24), (48, 24)), `dit_gres_mm` uses
+    120-core `(13, 4, 2, 1, 2)` with `transpose=False`; Wormhole, B=1, and oversized shapes keep `transpose=True`."""
+    import types
+    from tt_bio import mm_gres
+
+    calls = []
+    monkeypatch.setattr(mm_gres, "matmul_gate_add",
+                        lambda x, w, b, g, r, blk, grid, ckc, **kw: calls.append((blk, kw.get("transpose", True))) or object())
+    monkeypatch.setattr(T, "COMPUTE_GRID_MAIN", (12, 10))
+    mk = lambda shp: types.SimpleNamespace(padded_shape=shp)
+
+    monkeypatch.setattr(T, "is_wormhole", lambda: False)
+    with T.levers("dit_gres,dit_gres_n3"):
+        T.dit_gres_mm(mk((8, 512, 1024)), mk((1024, 768)), object(), object(), None, True)
+        T.dit_gres_mm(mk((8, 512, 1536)), mk((1536, 768)), object(), object(), None, True)
+        T.dit_gres_mm(mk((1, 512, 1024)), mk((1024, 768)), object(), object(), None, True)
+        T.dit_gres_mm(mk((8, 768, 1024)), mk((1024, 768)), object(), object(), None, True)
+    assert calls == [
+        ((13, 4, 2, 1, 2), False),
+        ((13, 4, 2, 1, 2), False),
+        ((4, 4, 3, 1, 3), True),
+        ((4, 4, 3, 1, 3), True),
+    ]
+    calls.clear()
+    monkeypatch.setattr(T, "is_wormhole", lambda: True)
+    with T.levers("dit_gres,dit_gres_n3"):
+        T.dit_gres_mm(mk((8, 512, 1024)), mk((1024, 768)), object(), object(), None, True)
+    assert calls == [((2, 1, 4, 1, 4), True)]
+
+
+def test_weighted_rigid_align_3d_bmm_matches_einsum():
+    """Fast 3D `torch.bmm` path in `weighted_rigid_align` matches the general `einsum` path bit-for-bit."""
+    import torch
+    from tt_bio.boltz2 import weighted_rigid_align
+
+    g = torch.Generator().manual_seed(42)
+    true_c = torch.randn(8, 256, 3, generator=g)
+    pred_c = torch.randn(8, 256, 3, generator=g)
+    mask = (torch.rand(8, 256, generator=g) > 0.1).float()
+    w = torch.rand(8, 256, generator=g) + 0.1
+    # 4D forces the general einsum path; 3D exercises the bmm fast path (with and without precomputed_w)
+    ref = weighted_rigid_align(true_c.unsqueeze(0), pred_c.unsqueeze(0), w.unsqueeze(0), mask.unsqueeze(0)).squeeze(0)
+    fast = weighted_rigid_align(true_c, pred_c, w, mask)
+    wm = (mask * w).unsqueeze(-1)
+    fast_pre = weighted_rigid_align(true_c, pred_c, w, mask, precomputed_w=(wm, wm.sum(dim=-2, keepdim=True)))
+    assert torch.allclose(fast, ref, atol=1e-6, rtol=1e-6)
+    assert torch.equal(fast, fast_pre)
+

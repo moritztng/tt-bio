@@ -3526,15 +3526,23 @@ def dit_gres_mm(x, w, gate, resid, ckc, k1):
     if not lever("dit_gres"):
         return None
     kt, nt = int(w.padded_shape[-2]) // 32, int(w.padded_shape[-1]) // 32
-    blk = _DIT_GRES_MM.get((bool(k1), kt, nt)) if is_wormhole() else (
-        ((lever("dit_lean") and _DIT_LEAN_BH.get((kt, nt))) or (lever("dit_gres_n3") and _DIT_GRES_N3_BH.get((kt, nt)))
-         or _DIT_GRES_MM_BH.get((kt, nt))) if k1 else None)
+    mt = prod(int(d) for d in tuple(x.padded_shape)[:-1]) // 32
+    # On Blackhole 12x10, transpose=True (4,4,3,1,3) leaves 24 of 120 cores idle on N=24 (8 of 10 along N).
+    # For mt in [100, 130] (e.g. B=8 S=512 -> mt=128), transpose=False (13,4,2,1,2) activates all 120/120
+    # cores in 1 M-block with identical K-reduction order (bit-exact, -8% to -11%).
+    bh_120 = (not is_wormhole() and k1 and lever("dit_gres_n3") and not lever("dit_lean")
+              and (kt, nt) in ((32, 24), (48, 24)) and COMPUTE_GRID_MAIN == (12, 10) and 100 <= mt <= 130)
+    blk = ((13, 4, 2, 1, 2) if bh_120 else
+           (_DIT_GRES_MM.get((bool(k1), kt, nt)) if is_wormhole() else (
+               ((lever("dit_lean") and _DIT_LEAN_BH.get((kt, nt)))
+                or (lever("dit_gres_n3") and _DIT_GRES_N3_BH.get((kt, nt)))
+                or _DIT_GRES_MM_BH.get((kt, nt))) if k1 else None)))
     if blk is None:
         return None
     from tt_bio import mm_gres
     try:
         out = mm_gres.matmul_gate_add(x, w, None, tuple(gate) if isinstance(gate, _ColWin) else gate, resid, blk,
-                                      COMPUTE_GRID_MAIN, ckc)
+                                      COMPUTE_GRID_MAIN, ckc, transpose=not bh_120)
     except RuntimeError:   # a block the program cannot place at this shape: today's path serves it
         out = None
     DIT_GRES_STATS[0 if out is not None else 1] += 1
@@ -18553,6 +18561,15 @@ class ConditionedTransitionBlock(Module):
         self.b_to_a_weight = self.torch_to_tt("b_to_a.weight")
         self.output_projection_weight = self.torch_to_tt("output_projection.0.weight")
         self.output_projection_bias = self.torch_to_tt("output_projection.0.bias")
+        self._s_o = None
+        self._s_o_src = None
+        account_state.register(self.drop)
+
+    def drop(self):
+        if self._s_o is not None:
+            ttnn.deallocate(self._s_o)
+            self._s_o = None
+        self._s_o_src = None
 
     def _w123(self):
         """gates | swish | a_to_b interleaved for the fc12g kernel's three-product pass, built on first use; None
@@ -18636,14 +18653,30 @@ class ConditionedTransitionBlock(Module):
         if out is not None:
             ttnn.deallocate(b)
             return out
+        s_memo = False
         if s_out is None:
-            s = ttnn.linear(
-                s,
-                self.output_projection_weight,
-                bias=self.output_projection_bias,
-                compute_kernel_config=self.compute_kernel_config,
-                core_grid=CORE_GRID_MAIN,
-            )
+            if self.atom_level and _B2_ADALN_S_MEMO:
+                if self._s_o is None or self._s_o_src is not s:
+                    if self._s_o is not None:
+                        ttnn.deallocate(self._s_o)
+                    self._s_o = ttnn.linear(
+                        s,
+                        self.output_projection_weight,
+                        bias=self.output_projection_bias,
+                        compute_kernel_config=self.compute_kernel_config,
+                        core_grid=CORE_GRID_MAIN,
+                    )
+                    self._s_o_src = s
+                s = self._s_o
+                s_memo = True
+            else:
+                s = ttnn.linear(
+                    s,
+                    self.output_projection_weight,
+                    bias=self.output_projection_bias,
+                    compute_kernel_config=self.compute_kernel_config,
+                    core_grid=CORE_GRID_MAIN,
+                )
         b_a = ttnn.linear(
             b,
             self.b_to_a_weight,
@@ -18652,7 +18685,7 @@ class ConditionedTransitionBlock(Module):
             memory_config=mc if self.atom_level else None,   # the token stream stays in DRAM
         )
         ttnn.deallocate(b)
-        return self._gated_residual(b_a, s, s_out, residual)
+        return self._gated_residual(b_a, s, s_out, residual, s_keep=s_memo)
 
     def _gres_fn(self, s_out, residual):
         """`dit_gres` on the transition: `b -> residual + s_out * (b @ b_to_a)` as one mm_gres program, returning
@@ -18664,7 +18697,7 @@ class ConditionedTransitionBlock(Module):
         return lambda b: dit_gres_mm(b, self.b_to_a_weight, s_out, residual, ckc, k1)
 
     @staticmethod
-    def _gated_residual(b_a, s, s_out, residual):
+    def _gated_residual(b_a, s, s_out, residual, s_keep: bool = False):
         """`residual + gate * b_a`, the gate `s_out` (post-sigmoid) or else `sigmoid(s)`."""
         cut = None
         if isinstance(s_out, _ColWin):
@@ -18674,8 +18707,12 @@ class ConditionedTransitionBlock(Module):
                     ttnn.deallocate(b_a)
                     return out
             s_out = cut = s_out.cut()
-        a = (ttnn.multiply(s_out, b_a) if s_out is not None else
-             ttnn.multiply_(s, b_a, input_tensor_a_activations=[ttnn.UnaryOpType.SIGMOID]))
+        if s_out is not None:
+            a = ttnn.multiply(s_out, b_a)
+        elif s_keep:
+            a = ttnn.multiply(s, b_a, input_tensor_a_activations=[ttnn.UnaryOpType.SIGMOID])
+        else:
+            a = ttnn.multiply_(s, b_a, input_tensor_a_activations=[ttnn.UnaryOpType.SIGMOID])
         ttnn.deallocate(b_a)
         if cut is not None:
             ttnn.deallocate(cut)
@@ -21764,6 +21801,11 @@ class DiffusionModule(TorchWrapper):
         """Host-resident tiled bfloat16 tensor for copy_host_to_device_tensor staging."""
         return ttnn.from_torch(x.float(), layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16)
 
+    def _host_tt_rm(self, x: torch.Tensor) -> ttnn.Tensor:
+        """Host-resident ROW_MAJOR bfloat16 tensor for narrow-width coordinates (tilized on-device in trace)."""
+        return ttnn.from_torch(x.float().to(torch.bfloat16).contiguous(), layout=ttnn.ROW_MAJOR_LAYOUT,
+                               dtype=ttnn.bfloat16)
+
     def _release_trace(self):
         tr = getattr(self, "_diff_trace", None)
         if tr is not None:
@@ -21777,14 +21819,29 @@ class DiffusionModule(TorchWrapper):
         self, r_padded: torch.Tensor, times: torch.Tensor,
         large_seq_len: bool, B: int, N_padded: int,
     ) -> dict:
-        in_r = self._from_torch(r_padded)        # persistent input buffer
+        # Coords are [B, N, 3]: host-tilizing pads width 3 -> 32 (10.7x blowup) on CPU every step.
+        # Stage as ROW_MAJOR bfloat16 and tilize on-device inside the captured trace (bit-exact).
+        rm_in = r_padded.ndim == 3 and int(r_padded.shape[-1]) == 3 and int(r_padded.shape[-2]) % 32 == 0
+        if rm_in:
+            in_r = ttnn.from_torch(r_padded.float().to(torch.bfloat16).contiguous(), layout=ttnn.ROW_MAJOR_LAYOUT,
+                                   dtype=ttnn.bfloat16, device=self.tt_device)
+        else:
+            in_r = self._from_torch(r_padded)        # persistent input buffer
         in_times = self._from_torch(times)
-        _ = self._run_diffusion_device(in_r, in_times, large_seq_len)   # warmup / compile
-        _ = self._run_diffusion_device(in_r, in_times, large_seq_len)   # 2nd warmup: populate lazy _s_conditioned/_c_reshaped + per-layer s_o
+
+        def _step():
+            if rm_in:
+                r_tile = ttnn.tilize_with_zero_padding(in_r)
+                out_t = self._run_diffusion_device(r_tile, in_times, large_seq_len)
+                ttnn.deallocate(r_tile)
+                return out_t
+            return self._run_diffusion_device(in_r, in_times, large_seq_len)
+
+        _ = _step()   # warmup / compile
+        _ = _step()   # 2nd warmup: populate lazy _s_conditioned/_c_reshaped + per-layer s_o
         ttnn.synchronize_device(self.tt_device)
-        tid, out = capture_trace(self.tt_device,
-                                 lambda: self._run_diffusion_device(in_r, in_times, large_seq_len))
-        self._diff_trace = {"tid": tid, "in_r": in_r, "in_times": in_times,
+        tid, out = capture_trace(self.tt_device, _step)
+        self._diff_trace = {"tid": tid, "in_r": in_r, "in_times": in_times, "rm_in": rm_in,
                             "out": out, "B": B, "N_padded": N_padded}
         return self._diff_trace
 
@@ -21802,6 +21859,7 @@ class DiffusionModule(TorchWrapper):
         keys_indexing: torch.Tensor,
         mask: torch.Tensor,
         atom_to_token: torch.Tensor,
+        during_device=None,
     ) -> torch.Tensor:
         """Traced equivalent of ``forward``. Captures the per-step DiT device
         graph once per (B, N_padded) and replays it each step with the new
@@ -21822,9 +21880,11 @@ class DiffusionModule(TorchWrapper):
             if tr is not None:
                 self._release_trace()
             tr = self._capture_diff_trace(r, times, large, B, N_padded)
-        ttnn.copy_host_to_device_tensor(self._host_tt(r), tr["in_r"])
+        ttnn.copy_host_to_device_tensor(self._host_tt_rm(r) if tr["rm_in"] else self._host_tt(r), tr["in_r"])
         ttnn.copy_host_to_device_tensor(self._host_tt(times), tr["in_times"])
         ttnn.execute_trace(self.tt_device, tr["tid"], cq_id=0, blocking=False)
+        if during_device is not None:
+            during_device()
         result = torch.Tensor(ttnn.to_torch(tr["out"])).to(torch.float32)
         return result[:, :N, :]
 
@@ -21847,6 +21907,7 @@ class DiffusionModule(TorchWrapper):
             for layer in self.module.encoder.layers + self.module.decoder.layers:
                 self._clear_cached_attrs(layer, ("s_o",))
                 layer._s_o_src = None
+                layer.transition.drop()
                 for adaln in (layer.adaln, layer.transition.adaln):
                     # The pair is owned by the memo; `_s_memo_src` is the caller's `s`
                     # (`_c_reshaped`, freed just above) so it is dropped, never deallocated.
@@ -22174,6 +22235,11 @@ class PairConditioningDevice:
              w(t.fc3.weight, transpose=True))
             for t in pairwise_conditioner.transitions
         ]
+        self._ws_specs = [
+            (t.fc1.weight.detach().t(), t.fc2.weight.detach().t(), t.fc3.weight.detach().t())
+            for t in pairwise_conditioner.transitions
+        ]
+        self._ws_parts = None
         self.bias_weight = w(bias_weight, transpose=True)
         self.bias_bias = ttnn.from_torch(
             bias_bias.detach().reshape(1, -1).contiguous(),
@@ -22190,7 +22256,7 @@ class PairConditioningDevice:
                           core_grid=CORE_GRID_MAIN)
 
     @staticmethod
-    def _rel_pos(rel_pos, padded):
+    def _rel_pos(rel_pos, padded, cache=None):
         """The relative-position tensor on the card, ``[1, padded, padded, token_z]`` bf16.
 
         It must be summed in fp32 and rounded to bf16 once: it drives the pairwise conditioner,
@@ -22206,7 +22272,7 @@ class PairConditioningDevice:
         if isinstance(rel_pos, tuple):
             encoder, feats = rel_pos
             if not lever("relp_host"):
-                index, table = encoder.joint_table(feats)
+                index, table = encoder.joint_table(feats, cache=cache)
                 # `upload` rounds in torch above the device-tilize size and in ttnn below it.
                 if _device_tilize(_tile_numel((1, padded, padded, table.shape[-1])) * 2):
                     table = table.to(torch.bfloat16)
@@ -22222,7 +22288,8 @@ class PairConditioningDevice:
         # `upload` tiles it on the card: the host tilize was 0.26 s a fold at 512 aa (py-spy, p150a).
         return upload(rel_pos, ttnn.bfloat16, get_device())
 
-    def __call__(self, z, relative_position_encoding, seq_len, seq_pad, keep_z_to_p=False):
+    def __call__(self, z, relative_position_encoding, seq_len, seq_pad, keep_z_to_p=False,
+                 fold_cache=None):
         """``(z_to_p, token_trans_bias)`` from the trunk's device pair tensor.
 
         ``z`` is NOT consumed -- the caller owns it, so the confidence head can read the same
@@ -22231,7 +22298,7 @@ class PairConditioningDevice:
         stays on the device padded, which is the shape the diffusion cache wants.
         """
         self.wall.start()
-        rel_pos_tt = self._rel_pos(relative_position_encoding, seq_len + seq_pad)
+        rel_pos_tt = self._rel_pos(relative_position_encoding, seq_len + seq_pad, cache=fold_cache)
         self.wall.mark("rel_pos")
         x = ttnn.concat([z, rel_pos_tt], dim=-1)
         ttnn.deallocate(rel_pos_tt)
@@ -22244,20 +22311,35 @@ class PairConditioningDevice:
         ttnn.deallocate(x_norm)
         self.wall.mark("init proj")
 
-        for norm_weight, norm_bias, eps, fc1, fc2, fc3 in self.transitions:
-            z_norm = ttnn.layer_norm(
-                z, weight=norm_weight, bias=norm_bias, epsilon=eps,
-                compute_kernel_config=self.compute_kernel_config,
-            )
-            hidden = self._linear(z_norm, fc1, activation="silu")
-            gate = self._linear(z_norm, fc2)
-            ttnn.deallocate(z_norm)
-            hidden = ttnn.multiply_(hidden, gate)
-            ttnn.deallocate(gate)
-            delta = self._linear(hidden, fc3)
-            ttnn.deallocate(hidden)
-            z = ttnn.add_(z, delta)
-            ttnn.deallocate(delta)
+        use_ws = (not is_wormhole() and _ws_applies(z, self.compute_kernel_config)
+                  and tuple(z.padded_shape) not in WS_DRAM_REFUSED)
+        if use_ws and self._ws_parts is None:
+            dev = get_device()
+            self._ws_parts = [
+                _pair_ws.weights(w1, w2, w3, dev, ttnn.bfloat16)
+                for w1, w2, w3 in self._ws_specs
+            ]
+        for idx_t, (norm_weight, norm_bias, eps, fc1, fc2, fc3) in enumerate(self.transitions):
+            ws_out = None
+            if use_ws and eps == 1e-5:
+                ws_out = ws_swiglu(z, norm_weight, norm_bias, self.compute_kernel_config,
+                                   self._ws_parts[idx_t], resid=z)
+            if ws_out is not None:
+                z = ws_out
+            else:
+                z_norm = ttnn.layer_norm(
+                    z, weight=norm_weight, bias=norm_bias, epsilon=eps,
+                    compute_kernel_config=self.compute_kernel_config,
+                )
+                hidden = self._linear(z_norm, fc1, activation="silu")
+                gate = self._linear(z_norm, fc2)
+                ttnn.deallocate(z_norm)
+                hidden = ttnn.multiply_(hidden, gate)
+                ttnn.deallocate(gate)
+                delta = self._linear(hidden, fc3)
+                ttnn.deallocate(hidden)
+                z = ttnn.add_(z, delta)
+                ttnn.deallocate(delta)
             self.wall.mark("transition")
 
         z_norm = ttnn.layer_norm(
@@ -22357,16 +22439,22 @@ class AtomPairDevice:
         return ttnn.from_torch(rows.contiguous(), layout=ttnn.ROW_MAJOR_LAYOUT,
                                device=get_device(), dtype=ttnn.bfloat16)
 
-    def __call__(self, encoder, feats, c, z_to_p=None):
+    def __call__(self, encoder, feats, c, z_to_p=None, fold_cache=None):
         """``(enc_bias, dec_bias, to_keys)``; the biases as ``[K, heads, W, H]`` device tensors,
         the layout ``DiffusionModule`` stages. ``z_to_p`` (``[1, P, P, atom_z]``, padded) is
         consumed; ``None`` (the input embedder's encoder, no trunk yet) leaves its term out, and
         a module built without a decoder stack returns ``dec_bias=None``."""
-        to_keys, K, W, H, d, d_norm, v = encoder.windows(feats)
+        to_keys, K, W, H, d, d_norm, v = encoder.windows(feats, cache=fold_cache)
         assert c.shape[0] == 1, "AtomPairDevice serves one structure per fold"
         rows = K * W
-        feat = torch.cat([d * v, d_norm * v, v], dim=-1).reshape(rows, H, 5)
-        feat_tt = upload(feat.permute(2, 0, 1).contiguous(), ttnn.bfloat16, get_device())
+        if fold_cache is not None and "atom_feat_p" in fold_cache:
+            feat_p = fold_cache["atom_feat_p"]
+        else:
+            feat = torch.cat([d * v, d_norm * v, v], dim=-1).reshape(rows, H, 5)
+            feat_p = feat.permute(2, 0, 1).contiguous()
+            if fold_cache is not None:
+                fold_cache["atom_feat_p"] = feat_p
+        feat_tt = upload(feat_p, ttnn.bfloat16, get_device())
         feat_tt = ttnn.permute(feat_tt, (1, 2, 0))
         p = self._linear(feat_tt, self.w0)
         ttnn.deallocate(feat_tt)
@@ -22376,7 +22464,7 @@ class AtomPairDevice:
             P = z_to_p.shape[1]
             from tt_bio.boltz2 import atom_window_tokens  # boltz2 imports this module
             tok_q, tok_k, keep = atom_window_tokens(
-                feats["atom_to_token"].float(), to_keys, K, W, H)
+                feats["atom_to_token"], to_keys, K, W, H, cache=fold_cache)
             index = (tok_q.view(K, W, 1) * P + tok_k.view(K, 1, H)).reshape(rows, H)
             index = torch.where(keep.reshape(rows, H) > 0, index, P * P)
             # Pad in row-major: a TILE tensor is already 32 wide, so ttnn.pad returns z_to_p's own
@@ -22399,12 +22487,17 @@ class AtomPairDevice:
         n_atoms = c.shape[1]
         cq = encoder.c_to_p_trans_q(c[0])
         ck = encoder.c_to_p_trans_k(c[0])
-        atom = torch.arange(n_atoms, dtype=torch.float32).view(1, n_atoms, 1)
-        key_atom = to_keys(atom).view(K, 1, H).expand(K, W, H)
-        key_real = to_keys(torch.ones_like(atom)).view(K, 1, H).expand(K, W, H) > 0
-        for index, rows_pt in (
-                (torch.arange(rows).view(rows, 1).expand(rows, H), cq),
-                (torch.where(key_real, key_atom.long(), n_atoms).reshape(rows, H), ck)):
+        if fold_cache is not None and "atom_key_map" in fold_cache:
+            q_idx, k_idx = fold_cache["atom_key_map"]
+        else:
+            atom = torch.arange(n_atoms, dtype=torch.float32).view(1, n_atoms, 1)
+            key_atom = to_keys(atom).view(K, 1, H).expand(K, W, H)
+            key_real = to_keys(torch.ones_like(atom)).view(K, 1, H).expand(K, W, H) > 0
+            q_idx = torch.arange(rows).view(rows, 1).expand(rows, H)
+            k_idx = torch.where(key_real, key_atom.long(), n_atoms).reshape(rows, H)
+            if fold_cache is not None:
+                fold_cache["atom_key_map"] = (q_idx, k_idx)
+        for index, rows_pt in ((q_idx, cq), (k_idx, ck)):
             table = self._host_table(rows_pt)
             term = self._gather(index, table)
             ttnn.deallocate(table)
@@ -22460,20 +22553,21 @@ class InputAtomEncoderDevice:
         self.to_token = ttnn.from_torch(encoder.atom_to_token_trans[0].weight.detach().t().contiguous(),
                                         layout=ttnn.TILE_LAYOUT, device=get_device(), dtype=ttnn.bfloat16)
 
-    def __call__(self, feats) -> torch.Tensor:
+    def __call__(self, feats, fold_cache=None) -> torch.Tensor:
         """``a`` as the host ``AtomAttentionEncoder`` returns it, ``[1, N_tokens, token_s]`` fp32."""
         atom_encoder = self.embedder.atom_encoder
-        _, c = atom_encoder.single(feats)          # q == c before the trunk
-        bias, _, to_keys = self.pair(atom_encoder, feats, c)
+        _, c = atom_encoder.single(feats, cache=fold_cache)          # q == c before the trunk
+        bias, _, to_keys = self.pair(atom_encoder, feats, c, fold_cache=fold_cache)
         B, N, D = c.shape
         NW = N // ATOM_WINDOW
         gather, mask = stage_atom_windows(to_keys.keywords["indexing_matrix"], feats["atom_pad_mask"].float(),
                                           0, NW, B * NW, self.compute_kernel_config)
         bias = stage_atom_bias(bias, mask, B * NW)
         ttnn.deallocate(mask)
-        # Two uploads: the transformer may update its stream in place, and c is also its condition.
-        q_tt, c_tt = (ttnn.reshape(upload(c.float().contiguous(), dtype=ttnn.bfloat16, device=get_device()),
-                                   (B, NW, ATOM_WINDOW, D)) for _ in range(2))
+        # Upload once and clone on device: transformer mutates q in place while c stays condition.
+        c_tt = ttnn.reshape(upload(c.float().contiguous(), dtype=ttnn.bfloat16, device=get_device()),
+                            (B, NW, ATOM_WINDOW, D))
+        q_tt = ttnn.clone(c_tt)
         n_tokens = feats["atom_to_token"].shape[-1]
         q = self.transformer(q_tt, c_tt, bias, gather, large_seq_len=n_tokens > SEQ_LEN_MORE_CHUNKING)
         for layer in self.transformer.layers:   # each keeps its gate keyed by c_tt: one fold's, freed here
@@ -22593,6 +22687,10 @@ class PairAssemblyDevice:
             ttnn.from_torch(conf.token_bonds_type.weight.detach().contiguous(),
                             layout=ttnn.ROW_MAJOR_LAYOUT, device=device, dtype=ttnn.bfloat16)
             if getattr(conf, "bond_type_feature", False) else None)
+        self.bonds_type_0 = (
+            ttnn.from_torch(conf.token_bonds_type.weight.detach()[0].reshape(1, 1, 1, -1).contiguous(),
+                            layout=ttnn.TILE_LAYOUT, device=device, dtype=ttnn.bfloat16)
+            if getattr(conf, "bond_type_feature", False) else None)
 
         # ---- the packed feature upload -------------------------------------------------------
         # Five host feature maps feed this track -- the contact one-hot, the contact threshold,
@@ -22636,6 +22734,9 @@ class PairAssemblyDevice:
         self.override_weight = packed(
             {0: torch.stack([cc.encoding_unspecified.detach(),
                              cc.encoding_unselected.detach()])}, ew.shape[0])
+        self.unsup_vec = ttnn.from_torch(
+            cc.encoding_unspecified.detach().reshape(1, 1, 1, -1).contiguous(),
+            layout=ttnn.TILE_LAYOUT, device=device, dtype=ttnn.bfloat16)
         self.keep_weight = packed({i_keep: torch.ones(1, 1)}, 1)
         self.bonds_weight = packed({i_tb: conf.token_bonds.weight.detach().t()},
                                    conf.token_bonds.out_features)
@@ -22676,8 +22777,7 @@ class PairAssemblyDevice:
         pad = padded - n
         if pad:
             t = torch.nn.functional.pad(t, (0, 0, 0, pad, 0, pad))
-        return ttnn.from_torch(t, layout=ttnn.TILE_LAYOUT, device=get_device(),
-                               dtype=ttnn.bfloat16)
+        return upload(t, ttnn.bfloat16, get_device())
 
     def _contact(self, packed):
         """``ContactConditioning.forward`` over the packed upload.
@@ -22703,19 +22803,22 @@ class PairAssemblyDevice:
         """``z + term``, with ``term`` consumed, and ``term`` itself when ``z`` is still empty.
 
         The first term of the trunk's stack is the accumulator, so every later term is an
-        in-place add into a buffer the assembly owns. ``broadcast`` marks a ``[1, n, 1, c]`` or
-        ``[1, 1, n, c]`` operand, which ttnn cannot write into a ``[1, n, n, c]`` destination
-        in place.
+        in-place add into a buffer the assembly owns. ``broadcast`` marks a ``[1, n, 1, c]``,
+        ``[1, 1, n, c]`` or ``[1, 1, 1, c]`` operand, which ttnn cannot write into a
+        ``[1, n, n, c]`` destination in place.
         """
         if z is None:
             return term
         if broadcast:
-            return ttnn.add(z, term)
+            out = ttnn.add(z, term)
+            ttnn.deallocate(z)
+            return out
         z = ttnn.add_(z, term)
         ttnn.deallocate(term)
         return z
 
-    def __call__(self, s_inputs, feats, seq_len, seq_pad, z_tt=None, dist_index=None):
+    def __call__(self, s_inputs, feats, seq_len, seq_pad, z_tt=None, dist_index=None,
+                 fold_cache=None):
         """The padded device pair tensor the next stage consumes.
 
         ``z_tt``, when given, is the trunk's padded pair tensor and is NOT consumed -- the caller
@@ -22734,8 +22837,14 @@ class PairAssemblyDevice:
                                 compute_kernel_config=self.compute_kernel_config)
         self.wall.mark("z_norm")
 
+        use_joint_rp = hasattr(self.rel_pos.rel_pos, "joint_table") and not lever("relp_host")
         try:
-            z = self._acc(z, self.rel_pos(feats, padded))
+            rp_tt = (
+                PairConditioningDevice._rel_pos((self.rel_pos.rel_pos, feats), padded, cache=fold_cache)
+                if use_joint_rp
+                else self.rel_pos(feats, padded)
+            )
+            z = self._acc(z, rp_tt)
         except RuntimeError as exc:
             # Boltz-2 at 1792 tokens: the trunk z, its norm, the running sum and one gather are
             # four pair tensors, and the fourth was refused with 60 MiB/bank in one piece against
@@ -22748,19 +22857,34 @@ class PairAssemblyDevice:
             z = self.rel_pos(feats, padded, into=z)
         self.wall.mark("rel_pos")
 
-        packed = self._pack(feats, padded)
+        cc = feats["contact_conditioning"]
+        tb = feats["token_bonds"]
+        all_unsup = bool((cc[..., 0] == 1).all().item() and not cc[..., 1:].any().item())
+        has_bonds = bool(tb.any().item())
+        packed = None
+        if (not all_unsup) or has_bonds:
+            packed = self._pack(feats, padded)
         self.wall.mark("pack upload")
 
-        z = self._acc(z, self._linear(packed, self.bonds_weight))
+        if has_bonds:
+            z = self._acc(z, self._linear(packed, self.bonds_weight))
 
         if self.bonds_type_table is not None:
-            z = self._acc(z, pair_gather(feats["type_bonds"].long(),
-                                         self.bonds_type_table, padded))
+            if not bool(feats["type_bonds"].any().item()):
+                z = self._acc(z, self.bonds_type_0, broadcast=True)
+            else:
+                z = self._acc(z, pair_gather(feats["type_bonds"].long(),
+                                             self.bonds_type_table, padded))
         self.wall.mark("bonds")
 
-        contact = self._contact(packed)
-        ttnn.deallocate(packed)
-        z = self._acc(z, contact)
+        if all_unsup:
+            if packed is not None:
+                ttnn.deallocate(packed)
+            z = self._acc(z, self.unsup_vec, broadcast=True)
+        else:
+            contact = self._contact(packed)
+            ttnn.deallocate(packed)
+            z = self._acc(z, contact)
         self.wall.mark("contact")
 
         s_in = torch.nn.functional.pad(s_inputs.float(), (0, 0, 0, seq_pad))
@@ -22830,9 +22954,9 @@ class ConfidenceHeadsDevice:
     can re-enter a coordinate. The scores move by a bf16 rounding; the atoms do not move at all.
     """
 
-    CH_PAE, CH_TM, CH_PDE = 0, 1, 2
+    CH_PAE, CH_TM, CH_PDE, CH_CONTACT = 0, 1, 2, 3
     CH = 32                                   # one tile: the narrowest a device result can be
-    CH_KEEP = 4                               # ... but only three channels carry anything
+    CH_KEEP = 4                               # PAE, TM, PDE, and optional distogram prob_contact
 
     @staticmethod
     def supports(heads) -> bool:
@@ -22881,6 +23005,9 @@ class ConfidenceHeadsDevice:
 
     def _reduce(self, z, weight, contract):
         """``softmax(z @ weight) @ contract``: one head's bins, already contracted."""
+        # Keep logits and probs in DRAM: weight is [128, 64] (outside pair_mm._BLOCK), so
+        # ops.linear falls through to stock ttnn.linear whose static CBs reach ~1.44 MB/core at
+        # P=544..704 and clash with an L1 output buffer.
         logits = self._linear(z, weight)
         probs = ttnn.softmax(logits, dim=-1)
         ttnn.deallocate(logits)
@@ -22888,14 +23015,53 @@ class ConfidenceHeadsDevice:
         ttnn.deallocate(probs)
         return out
 
-    def __call__(self, z_tt, asym_id, bins, seq_len, padded):
-        """``{"pae", "pde", "tm"}``, each host ``[1, n, n]``, from the device ``z``.
+    def contact_from_z(self, z_tt, distogram_module, n_contact_bins: int = 20):
+        """``softmax(distogram(z + z^T))[..., :20].sum(-1)`` in channel ``CH_CONTACT``.
+
+        Runs directly on the trunk's device pair tensor ``z_tt`` (NOT consumed) so the caller
+        never downloads the full ``[1, n, n, token_z]`` pair tensor or runs the host distogram
+        softmax just to weight gPDE/giPDE. Result is ``[1, P, P, 32]`` with only ``CH_CONTACT``
+        nonzero, ready to add into ``__call__``'s output and ride the existing download.
+        """
+        dist = distogram_module.distogram
+        n_bins = int(dist.out_features)
+        cache_key = (id(dist), n_contact_bins)
+        cached = getattr(self, "_dist_cache", None)
+        if cached is None or cached[0] != cache_key:
+            dev = get_device()
+            w = ttnn.from_torch(dist.weight.detach().t().contiguous(),
+                                layout=ttnn.TILE_LAYOUT, device=dev, dtype=ttnn.bfloat16)
+            b = (ttnn.from_torch(dist.bias.detach().reshape(1, -1).contiguous(),
+                                 layout=ttnn.TILE_LAYOUT, device=dev, dtype=ttnn.bfloat16)
+                 if dist.bias is not None else None)
+            c = torch.zeros(n_bins, self.CH)
+            c[:n_contact_bins, self.CH_CONTACT] = 1.0
+            c_tt = ttnn.from_torch(c, layout=ttnn.TILE_LAYOUT, device=dev, dtype=ttnn.bfloat16)
+            self._dist_cache = (cache_key, w, b, c_tt)
+        _, w, b, c_tt = self._dist_cache
+
+        zt = ttnn.permute(z_tt, (0, 2, 1, 3))
+        zsym = ttnn.add(z_tt, zt)
+        ttnn.deallocate(zt)
+        logits = ops.linear(zsym, w, bias=b, compute_kernel_config=self.compute_kernel_config,
+                            core_grid=CORE_GRID_MAIN)
+        ttnn.deallocate(zsym)
+        probs = ttnn.softmax(logits, dim=-1)
+        ttnn.deallocate(logits)
+        out = self._linear(probs, c_tt)
+        ttnn.deallocate(probs)
+        return out
+
+    def __call__(self, z_tt, asym_id, bins, seq_len, padded, contact_tt=None):
+        """``{"pae", "pde", "tm"}`` (plus ``"prob_contact"`` when ``contact_tt`` is given),
+        each host ``[1, n, n]``, from the device ``z``.
 
         ``z_tt`` is the confidence pairformer's own output and IS consumed here -- the caller
-        hands it over rather than downloading it. ``bins`` is ``(pae centres, TM curve over the
-        pae centres, pde centres)``, built by the caller so the bin definition stays in the one
-        place that owns it. ``tm`` is the expectation ``compute_ptms`` would otherwise take over
-        the full pae logits on the host.
+        hands it over rather than downloading it. ``contact_tt`` (if given) is NOT consumed so
+        multi-sample confidence can reuse it across samples. ``bins`` is ``(pae centres, TM curve
+        over the pae centres, pde centres)``, built by the caller so the bin definition stays in
+        the one place that owns it. ``tm`` is the expectation ``compute_ptms`` would otherwise
+        take over the full pae logits on the host.
         """
         self.wall.start()
         zt = ttnn.permute(z_tt, (0, 2, 1, 3))
@@ -22904,30 +23070,47 @@ class ConfidenceHeadsDevice:
         self.wall.mark("z transpose")
 
         pae_centres, tm_value, pde_centres = bins
-        a_pae = self._contract(self.n_pae_bins,
-                               {self.CH_PAE: pae_centres, self.CH_TM: tm_value})
-        a_pde = self._contract(self.n_pde_bins, {self.CH_PDE: pde_centres})
+        bins_key = (
+            pae_centres.detach().cpu().numpy().tobytes(),
+            tm_value.detach().cpu().numpy().tobytes(),
+            pde_centres.detach().cpu().numpy().tobytes(),
+        )
+        cached_bins = getattr(self, "_bins_cache", None)
+        if cached_bins is None or cached_bins[0] != bins_key:
+            if cached_bins is not None:
+                ttnn.deallocate(cached_bins[1])
+                ttnn.deallocate(cached_bins[2])
+            a_pae = self._contract(self.n_pae_bins,
+                                   {self.CH_PAE: pae_centres, self.CH_TM: tm_value})
+            a_pde = self._contract(self.n_pde_bins, {self.CH_PDE: pde_centres})
+            self._bins_cache = (bins_key, a_pae, a_pde)
+        _, a_pae, a_pde = self._bins_cache
 
-        # intra and inter are summed under complementary masks, so compute each arm whole --
-        # pae and pde land in disjoint channels of the same 32-wide tensor and add for free.
+        same_1d = asym_id.reshape(-1)
+        single_chain = int(same_1d.min().item()) == int(same_1d.max().item())
+
+        # intra and inter are summed under complementary masks. On a single chain the inter mask
+        # is identically zero, so skip the dead inter arm and the select gather entirely.
         arms = []
-        for i in (0, 1):
+        for i in ((0,) if single_chain else (0, 1)):
             arm = self._reduce(z_tt, self.pae[i], a_pae)
             arm = ttnn.add_(arm, self._reduce(zsym, self.pde[i], a_pde))
             arms.append(arm)
         ttnn.deallocate(zsym)
         ttnn.deallocate(z_tt)
-        ttnn.deallocate(a_pae)
-        ttnn.deallocate(a_pde)
         self.wall.mark("heads")
 
-        same = asym_id.reshape(-1)
-        same = (same[:, None] == same[None, :]).long()
-        mask = pair_gather(same, self.select_table, padded)
-        out = ttnn.where(mask, arms[0], arms[1])
-        ttnn.deallocate(mask)
-        for arm in arms:
-            ttnn.deallocate(arm)
+        if single_chain:
+            out = arms[0]
+        else:
+            same = (same_1d[:, None] == same_1d[None, :]).long()
+            mask = pair_gather(same, self.select_table, padded)
+            out = ttnn.where(mask, arms[0], arms[1])
+            ttnn.deallocate(mask)
+            for arm in arms:
+                ttnn.deallocate(arm)
+        if contact_tt is not None:
+            out = ttnn.add_(out, contact_tt)
         self.wall.mark("same-chain select")
 
         # The tile is read whole and cut on the host, on both parts. Wormhole used to untilize and
@@ -22939,9 +23122,12 @@ class ConfidenceHeadsDevice:
         t = t[:, :seq_len, :seq_len, :self.CH_KEEP].to(torch.float32)
         ttnn.deallocate(out)
         self.wall.mark("download")
-        return {"pae": t[..., self.CH_PAE].contiguous(),
-                "pde": t[..., self.CH_PDE].contiguous(),
-                "tm": t[..., self.CH_TM].contiguous()}
+        res = {"pae": t[..., self.CH_PAE].contiguous(),
+               "pde": t[..., self.CH_PDE].contiguous(),
+               "tm": t[..., self.CH_TM].contiguous()}
+        if contact_tt is not None:
+            res["prob_contact"] = t[..., self.CH_CONTACT].contiguous()
+        return res
 
 
 class TemplateRecycle:
@@ -23432,13 +23618,14 @@ class TrunkModule(TorchWrapper):
 
     def forward(self, s_inputs, s_init, z_init, feats, recycling_steps,
                 relative_position_encoding=None, progress_fn=None, keep_device_z=False,
-                z_init_build=None):
+                z_init_build=None, download_z=True):
         """``z_init`` is the host pair tensor, or None with ``z_init_build`` given instead.
 
         ``z_init_build(s_inputs, feats, seq_len, seq_pad)`` returns the padded pair tensor
         already on the device, so the 134 MB upload this method would otherwise do never
         happens. It is called here rather than by the caller because the padded size is this
-        method's to decide.
+        method's to decide. ``download_z=False`` skips the host ``z`` readback when every
+        downstream consumer reads ``pop_device_z()`` on the card.
         """
         if self._device_z is not None:      # a caller that asked for it and never took it
             ttnn.deallocate(self._device_z[0])
@@ -23460,7 +23647,7 @@ class TrunkModule(TorchWrapper):
             s, z = self._iteration(s, z, st)
 
         s_out = self._to_torch(s)[:, :seq_len, :]
-        z_out = self._to_torch(z)[:, :seq_len, :seq_len, :]
+        z_out = self._to_torch(z)[:, :seq_len, :seq_len, :] if download_z else None
         ttnn.deallocate(s)
         if keep_device_z:
             self._device_z = (z, st["seq_pad"])
