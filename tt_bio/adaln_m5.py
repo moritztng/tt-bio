@@ -39,17 +39,29 @@ def _cb(idx: int, grid, tiles: int, dtype):
     return ttnn.CBDescriptor(total_size=tiles * MG.tile_bytes(dtype), core_ranges=grid, format_descriptors=[fmt])
 
 
-def _win(win, rows: int, k: int):
-    """Validate an fp32 TILE interleaved `_ColWin` `(t, off, width, row)` -> `(s_tiles, rh_tiles, page_off)`."""
+def _win(win, a_shape, k: int, in_dtype):
+    """Validate an interleaved `_ColWin` `(t, off, width, row)` -> `(s_tiles, rh_tiles, page_off, per_row)`.
+
+    Supports both shared conditioning (`lead == 1` or stepped `row`, `shape[-2] == a_shape[-2]`,
+    broadcast across leading samples `m`) and per-row conditioning (`shape[:-1] == a_shape[:-1]`,
+    `row is None`, flattened into `m = 1, rh = prod(pad[:-1]) // 32`).
+    """
     t, off, width, row = win
     shape = [int(d) for d in t.shape]
-    lead = math.prod(shape[:-2])
-    if (t.dtype != ttnn.float32 or t.layout != ttnn.TILE_LAYOUT or t.is_sharded() or width != k
-            or off % TILE or off + width > shape[-1] or shape[-1] % TILE or shape[-2] != rows
-            or not (lead == 1 if row is None else 0 <= row < lead)):
+    if (t.dtype != in_dtype or t.layout != ttnn.TILE_LAYOUT or t.is_sharded() or width != k
+            or off % TILE or off + width > shape[-1] or shape[-1] % TILE):
         return None
-    s, rh = shape[-1] // TILE, -(-rows // TILE)
-    return s, rh, off // TILE + (row or 0) * rh * s
+    s = shape[-1] // TILE
+    if row is None and shape[:-1] == a_shape[:-1]:
+        rh = math.prod(shape[:-1]) // TILE
+        if math.prod(shape[:-1]) % TILE:
+            return None
+        return s, rh, off // TILE, True
+    lead = math.prod(shape[:-2])
+    if shape[-2] != a_shape[-2] or not (lead == 1 if row is None else 0 <= row < lead):
+        return None
+    rh = -(-a_shape[-2] // TILE)
+    return s, rh, off // TILE + (row or 0) * rh * s, False
 
 
 def _pack_strips(m: int, gx: int, gy: int, dev):
@@ -145,17 +157,18 @@ def _build(x, out, g, b, m: int, rh: int, kt: int, dtype, eps: float, win_ct, mc
         config=ttnn.ComputeConfigDescriptor(
             math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False, fp32_dest_acc_en=True))
 
+    in_dtype = x.dtype
     f32, bf16 = ttnn.float32, ttnn.bfloat16
     cbs = [
-        _cb(0, grid, 2 * kt, f32),     # cb_x (double-buffered)
-        _cb(1, grid, kt, f32),         # cb_g (single-buffered, fixed addr for mcast)
-        _cb(2, grid, kt, f32),         # cb_b (single-buffered, fixed addr for mcast)
-        _cb(3, grid, 1, bf16),         # cb_scaler (1.0f)
-        _cb(5, grid, 1, f32),          # cb_mean
-        _cb(7, grid, 1, f32),          # cb_rstd
-        _cb(24, grid, kt, f32),        # cb_xc
-        _cb(25, grid, kt, f32),        # cb_tmp
-        _cb(16, grid, 2 * kt, dtype),  # cb_out (double-buffered)
+        _cb(0, grid, 2 * kt, in_dtype),     # cb_x (double-buffered)
+        _cb(1, grid, kt, in_dtype),         # cb_g (single-buffered, fixed addr for mcast)
+        _cb(2, grid, kt, in_dtype),         # cb_b (single-buffered, fixed addr for mcast)
+        _cb(3, grid, 1, bf16),              # cb_scaler (1.0f)
+        _cb(5, grid, 1, f32),               # cb_mean
+        _cb(7, grid, 1, f32),               # cb_rstd
+        _cb(24, grid, kt, f32),             # cb_xc
+        _cb(25, grid, kt, f32),             # cb_tmp
+        _cb(16, grid, 2 * blk, dtype),      # cb_out (double-buffered BLK tiles)
     ]
     pd = ttnn.ProgramDescriptor(kernels=[reader, writer, compute], semaphores=sems, cbs=cbs)
     global ADDR_WRITE_MODE
@@ -167,45 +180,59 @@ def _build(x, out, g, b, m: int, rh: int, kt: int, dtype, eps: float, win_ct, mc
     return {"pd": pd, "kernels": [reader, writer, compute], "cbs": cbs, "sems": sems}
 
 
-def adaln(a, scale, shift, epsilon: float = 1e-5, dtype=None, mcast: bool | None = None):
-    """`shift + LN(a, epsilon) * scale` written at `dtype` (`bfloat16` or `float32`).
+def adaln(a, scale, shift, epsilon: float = 1e-5, dtype=None, mcast: bool | None = None,
+          memory_config=ttnn.DRAM_MEMORY_CONFIG):
+    """`shift + LN(a, epsilon) * scale` written at `dtype` (`bfloat16` or `float32`) into `memory_config`.
 
     Returns None (nothing allocated) when shape/dtype/layout is unsupported so the caller falls back.
+    Supports both `float32` and `bfloat16` inputs (exact fp32 mean/var/rsqrt and RNE bf16 pack).
     When `mcast` is None, uses multicast (`True`) whenever `m >= 2` (falling back to the per-row
     sample loop if the grid cannot pack disjoint `m`-core strips): beats the sample loop at 512,
     1024 and 2048 rows on Blackhole.
     """
-    dtype = dtype or a.dtype
+    in_dtype = a.dtype
+    dtype = dtype or in_dtype
     pad = [int(d) for d in a.padded_shape]
     shape = [int(d) for d in a.shape]
     k = pad[-1]
-    if (a.dtype != ttnn.float32 or dtype not in (ttnn.bfloat16, ttnn.float32)
+    if (in_dtype not in (ttnn.float32, ttnn.bfloat16) or dtype not in (ttnn.bfloat16, ttnn.float32)
             or a.layout != ttnn.TILE_LAYOUT or a.is_sharded() or shape[-1] != k or k % TILE
             or pad[-2] % TILE):
         STATS[1] += 1
         return None
-    m = math.prod(pad[:-2])
-    rh = pad[-2] // TILE
     kt = k // TILE
-    ws, wb = _win(scale, shape[-2], k), _win(shift, shape[-2], k)
-    if ws is None or wb is None or m < 1 or rh < 1:
+    ws, wb = _win(scale, shape, k, in_dtype), _win(shift, shape, k, in_dtype)
+    if ws is None or wb is None or ws[3] != wb[3]:
+        STATS[1] += 1
+        return None
+    if ws[3]:
+        # Per-row conditioning (e.g. batched B=8 token DiT): flatten all leading dims into rh across all cores.
+        if shape[:-1] != pad[:-1]:
+            STATS[1] += 1
+            return None
+        m = 1
+        rh = math.prod(pad[:-1]) // TILE
+    else:
+        m = math.prod(pad[:-2])
+        rh = pad[-2] // TILE
+    if m < 1 or rh < 1:
         STATS[1] += 1
         return None
     use_mcast = (m >= 2) if mcast is None else bool(mcast and m >= 2)
     dev = a.device()
     win_ct = (ws[0], ws[1], wb[0], wb[1])
-    key = (dev.id(), m, rh, kt, dtype, float(epsilon), win_ct, use_mcast,
+    key = (dev.id(), m, rh, kt, in_dtype, dtype, float(epsilon), win_ct, use_mcast,
            a.memory_config().buffer_type, scale[0].memory_config().buffer_type,
-           shift[0].memory_config().buffer_type)
-    out = ttnn.allocate_tensor_on_device(a.shape, dtype, ttnn.TILE_LAYOUT, dev, ttnn.DRAM_MEMORY_CONFIG)
+           shift[0].memory_config().buffer_type, memory_config.buffer_type)
+    out = ttnn.allocate_tensor_on_device(a.shape, dtype, ttnn.TILE_LAYOUT, dev, memory_config)
     entry = _CACHE.get(key)
     if entry is None:
         entry = _build(a, out, scale[0], shift[0], m, rh, kt, dtype, epsilon, win_ct, use_mcast)
         if entry is None and use_mcast:
             use_mcast = False
-            key = (dev.id(), m, rh, kt, dtype, float(epsilon), win_ct, False,
+            key = (dev.id(), m, rh, kt, in_dtype, dtype, float(epsilon), win_ct, False,
                    a.memory_config().buffer_type, scale[0].memory_config().buffer_type,
-                   shift[0].memory_config().buffer_type)
+                   shift[0].memory_config().buffer_type, memory_config.buffer_type)
             entry = _CACHE.get(key) or _build(a, out, scale[0], shift[0], m, rh, kt, dtype, epsilon, win_ct, False)
         if entry is None:
             ttnn.deallocate(out)

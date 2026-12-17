@@ -92,7 +92,13 @@ void kernel_main() {
 #endif
 #ifdef MM_RESID
     constexpr uint32_t resid_tile_size = get_tile_size(tt::CBIndex::c_5);
-    constexpr auto resid_args = TensorAccessorArgs<in2_args.next_compile_time_args_offset()>();
+#ifdef FUSE_BIAS
+    constexpr uint32_t resid_args_cta_offset = in2_args.next_compile_time_args_offset();
+#else
+    constexpr uint32_t resid_args_cta_offset =
+        tensor_accessor::detail::get_tensor_accessor_args_cta_offset<N_chunks, out_tensor_args_cta_offset>();
+#endif
+    constexpr auto resid_args = TensorAccessorArgs<resid_args_cta_offset>();
     const auto resid_reader = TensorAccessor(resid_args, resid_addr, resid_tile_size);
 #endif
 #ifdef MM_GRES
@@ -209,6 +215,9 @@ void kernel_main() {
             uint32_t n_tile_end = std::min(n_tile + N_block_tiles, N_end_tile);
             uint32_t current_N_block_tiles = n_tile_end - n_tile;
             uint32_t current_N_tiles_bytes = current_N_block_tiles * in1_tile_size;
+#ifdef MM_RESID
+            bool resid_prefetched = false;
+#endif
             for (uint32_t k_block_iter = 0; k_block_iter < K_num_blocks; k_block_iter++) {
                 if (defer_write && k_block_iter == defer_write_k_block) {
                     if constexpr (is_output_writer) {
@@ -293,6 +302,19 @@ void kernel_main() {
 
                     noc_semaphore_set_remote(in1_valid_semaphore_addr, in1_receiver_semaphore_noc_addr);
                 }
+#ifdef MM_RESID
+                if constexpr (!is_output_writer && !is_injector_core) {
+                    if (!resid_prefetched) {
+                        issue_resid_block_async<M_block_tiles, N_block_tiles>(
+                            resid_reader, out_shape, resid_tile_size, m_tile, m_tile_end, n_tile, n_tile_end);
+#ifdef MM_GRES
+                        issue_gate_block_async<M_block_tiles, N_block_tiles, MM_GRES_GATE_WT>(
+                            gate_reader, out_shape, gate_tile_size, gate_page0, m_tile, m_tile_end, n_tile, n_tile_end);
+#endif
+                        resid_prefetched = true;
+                    }
+                }
+#endif
             }
 #ifdef FUSE_BIAS
             if constexpr (!is_output_writer) {
@@ -315,11 +337,18 @@ void kernel_main() {
 #endif
 #ifdef MM_RESID
             if constexpr (!is_output_writer) {
-                read_resid_block<M_block_tiles, N_block_tiles>(
-                    resid_reader, out_shape, resid_tile_size, m_tile, m_tile_end, n_tile, n_tile_end);
+                if (!resid_prefetched) {
+                    issue_resid_block_async<M_block_tiles, N_block_tiles>(
+                        resid_reader, out_shape, resid_tile_size, m_tile, m_tile_end, n_tile, n_tile_end);
 #ifdef MM_GRES
-                read_gate_block<M_block_tiles, N_block_tiles, MM_GRES_GATE_WT>(
-                    gate_reader, out_shape, gate_tile_size, gate_page0, m_tile, m_tile_end, n_tile, n_tile_end);
+                    issue_gate_block_async<M_block_tiles, N_block_tiles, MM_GRES_GATE_WT>(
+                        gate_reader, out_shape, gate_tile_size, gate_page0, m_tile, m_tile_end, n_tile, n_tile_end);
+#endif
+                }
+                noc_async_read_barrier();
+                cb_push_back(tt::CBIndex::c_5, out_block_num_tiles);
+#ifdef MM_GRES
+                cb_push_back(tt::CBIndex::c_6, out_block_num_tiles);
 #endif
             }
 #endif
