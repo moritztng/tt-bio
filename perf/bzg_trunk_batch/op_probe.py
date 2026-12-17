@@ -564,8 +564,6 @@ def probe_single_track(device, chip_id, ckc, ckc_args, grid):
     pre_w, pre_b = mk_vec(CS, device, 1.0), mk_vec(CS, device, 0.0)
 
     ss = {b: mk_tt((b, S, CS), device, seed=100 + b) for b in (1, 2, 4, 8)}
-    biases_l1 = {b: mk_tt((b, H, S, S), device, mc=ttnn.L1_MEMORY_CONFIG, seed=110 + b) for b in (1, 2, 4)}
-    # Check if B=8 bias [8, 16, 512, 512] = 67 MB = 560 KB/core fits L1 alongside APB
     z1 = mk_tt((1, S, S, CZ), device, seed=120)
 
     def run_pair_ln_hm_b1():
@@ -591,21 +589,24 @@ def probe_single_track(device, chip_id, ckc, ckc_args, grid):
         ttnn.deallocate(upd)
         ttnn.deallocate(out)
 
-    # Check B=8 L1 bias fit for APB
+    # Check B=8 L1 bias fit for APB (only B=8 alive in L1, nothing else)
     b8_bias_probe = "unknown"
+    b8_l1 = s_norm_8 = upd_8 = None
     try:
         b8_l1 = mk_tt((8, H, S, S), device, mc=ttnn.L1_MEMORY_CONFIG, seed=118)
-        s_norm = ttnn.layer_norm(ss[8], weight=pre_w, bias=pre_b, epsilon=1e-5,
-                                 compute_kernel_config=ckc, memory_config=ttnn.L1_MEMORY_CONFIG)
-        upd = apb(s_norm, b8_l1, bias_precomputed=True)
+        s_norm_8 = ttnn.layer_norm(ss[8], weight=pre_w, bias=pre_b, epsilon=1e-5,
+                                   compute_kernel_config=ckc, memory_config=ttnn.L1_MEMORY_CONFIG)
+        upd_8 = apb(s_norm_8, b8_l1, bias_precomputed=True)
         ttnn.synchronize_device(device)
-        b8_bias_probe = f"ok_l1_finite={bool(torch.isfinite(ttnn.to_torch(upd)).all())}"
-        ttnn.deallocate(s_norm)
-        ttnn.deallocate(upd)
-        ttnn.deallocate(b8_l1)
+        b8_bias_probe = f"ok_l1_finite={bool(torch.isfinite(ttnn.to_torch(upd_8)).all())}"
     except Exception as exc:
         b8_bias_probe = f"error:{type(exc).__name__}:{str(exc)[:140]}"
+    finally:
+        for t in (upd_8, s_norm_8, b8_l1):
+            if t is not None:
+                ttnn.deallocate(t)
 
+    biases_l1 = {b: mk_tt((b, H, S, S), device, mc=ttnn.L1_MEMORY_CONFIG, seed=110 + b) for b in (1, 2, 4)}
     res_hm = time_interleaved(device, chip_id, [("b1_prod_l1", 1, run_pair_ln_hm_b1)])
     res_apb = time_interleaved(device, chip_id, [
         ("b1_prod_l1", 1, lambda: run_apb_only(1)),
