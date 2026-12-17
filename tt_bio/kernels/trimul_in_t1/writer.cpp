@@ -101,6 +101,7 @@ void kernel_main() {
     constexpr uint32_t TB = t1_gather::TB;
     t1_gather::Gather<NB, IL, ABL, T1B8, T1GMASK> gather;
     gather.init(stage_cb, tt::CBIndex::c_26);
+    [[maybe_unused]] uint32_t last_mk_page = ~0u;
 
     for (uint32_t ui = 0; ui < nunits; ++ui) {
         const uint32_t u = u0 + ui * USTRIDE;
@@ -118,6 +119,7 @@ void kernel_main() {
             }
         }
 #endif
+#ifndef T1_G_READER
         if constexpr (NG) {
             // trimul_tail.t1_g_page: row tile (b, xt*32 + il, yt), channel tile n.
             uint32_t page = ((b * S + xt * 32 + h * IL) * St + yt) * NTGT + N0;
@@ -126,15 +128,24 @@ void kernel_main() {
                 cb_wait_front(go_cb, NG);
                 uint32_t r = get_read_ptr(go_cb);
                 for (uint32_t n = 0; n < NG; ++n, r += tg)
-                    if constexpr (!(ABL & 64)) noc_async_write_page(page + n, og, r);
+                    if constexpr (!(ABL & 64) && !(ABL & 8192)) noc_async_write_page(page + n, og, r);
                 noc_async_writes_flushed();
                 cb_pop_front(go_cb, NG);
             }
         }
+#endif
 #if T1GMASK
-        noc_async_read_page((b * St + xt) * St + yt, mk, mscratch);
-        noc_async_read_barrier();
-        gather.mask(mscratch, h * IL);
+#if !(T1SPLIT && defined(T1_Q_ORDER) && T1_Q_ORDER == 1)
+        {
+            const uint32_t mk_pg = (b * St + xt) * St + yt;
+            if (mk_pg != last_mk_page) {
+                noc_async_read_page(mk_pg, mk, mscratch);
+                noc_async_read_barrier();
+                last_mk_page = mk_pg;
+            }
+            gather.mask(mscratch, h * IL);
+        }
+#endif
 #endif
         for (uint32_t qi = T1SPLIT; qi < QN; qi += 1 + T1SPLIT) {
             const uint32_t q = Q0 + map_q(qi);

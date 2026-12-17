@@ -1967,6 +1967,10 @@ T1_RR = False                     # A/B knob: round-robin unit assignment across
 T1_Q_ORDER = 0                    # A/B knob: channel-tile order (0=seq, 1=R:a/W:b, 2=alternating aa/bb)
 T1_DIRECT_L1_A = False            # A/B knob: bypass local gather for L1-resident a
 T1_LN_BATCH = False               # A/B knob: 4-row stage-major batched LayerNorm in T1 (bit-exact)
+T1_LN_FAST = False                # A/B knob: matmul mean/var + in-DST xc^2 + fused gamma/beta in T1_LN_BATCH
+T1_H_OUTER = False                # A/B knob: decode unit h outer (u -> b, h, xt, yt) for collision-free rr
+T1_G_READER = False               # A/B knob: move g_out DRAM writes from writer to reader (under T1_SPLIT)
+T1_GATH_WR = False                # A/B knob: local L1 self-write instead of self-read for b gather
 T1_B8 = 0                         # bench knob: a and b as bfp8 (lever trimul_t1b8 in a model)
 T1_C256 = 0                       # bench knob: the c_z 256 / 384 plans without their levers
 # Output tiles T1's writer gathers per read barrier (a divisor of 32) by plan key, where L1 holds the staging
@@ -2104,7 +2108,7 @@ def t1_cb_plan(kt, ct2, ntg, mask, rb=None, nb=None, il=None, w8=False, split=Fa
           (10, 1),               # 1/K reduce scaler
           (24, 2 * nb)]          # the writer's gather staging
     if split:
-        out_mult = 2 if dbl_out else 1
+        out_mult = 1 if fg else (2 if dbl_out else 1)
         bf[2] = (2, out_mult * il)
         bf += [(21, out_mult * il),  # the reader's a / b channel tile
                (25, 1 if skip_rd_stage else 2 * nb)]         # the reader's gather staging
@@ -2381,7 +2385,7 @@ def _build_t1(x, ln_w, ln_b, wpT, wgT, wgo, outs, grid, ckc, mask, eps, il, nb, 
     abl = [("ABL", str(T1_ABL))] if T1_ABL else []
     if T1_L1_OUTPUT == "ab":
         abl.append(("T1_DIRECT_L1", "1"))
-    dl1a = bool(opt_dl1a and outs[0].memory_config() == ttnn.L1_MEMORY_CONFIG and not b8 and not gm)
+    dl1a = bool(opt_dl1a and outs[0].memory_config() == ttnn.L1_MEMORY_CONFIG and not b8)
     skip_rd_stage = bool(dl1a and split and opt_qo == 1)
     if dl1a:
         abl.append(("T1_DIRECT_L1_A", "1"))
@@ -2391,9 +2395,18 @@ def _build_t1(x, ln_w, ln_b, wpT, wgT, wgo, outs, grid, ckc, mask, eps, il, nb, 
         abl.append(("T1_Q_ORDER", str(int(opt_qo))))
     if ln_batch:
         abl.append(("T1_LN_BATCH", "1"))
+        if T1_LN_FAST:
+            abl.append(("T1_LN_FAST", "1"))
+    if T1_H_OUTER:
+        abl.append(("T1_H_OUTER", "1"))
+    g_reader = bool(T1_G_READER and split and stats is None)
+    if g_reader:
+        abl.append(("T1_G_READER", "1"))
+    if T1_GATH_WR:
+        abl.append(("T1_GATH_WR", "1"))
     if opt_wfl:
         abl.append(("T1WFL", "1"))
-    if _t1_psig():
+    if _t1_psig() or (fg and _sigpoly() and not RNE & 2):
         abl.append(("T1_PSIG", "1"))
         if T1_PSIG_FIRST:
             abl.append(("T1_PSIG_FIRST", "1"))
@@ -2409,9 +2422,10 @@ def _build_t1(x, ln_w, ln_b, wpT, wgT, wgo, outs, grid, ckc, mask, eps, il, nb, 
         compile_time_args=[kt, qn, St, cmask, ng, rb, (inv << 16) | inv,
                            eps_bits, q0, n0, ntg, il]
         + acc(xn if ln1 == 2 else x) + acc(wpT) + acc(wgT) + acc(wgo) + acc(ln_w) + acc(ln_b) + acc(m)
-        + ([ct2, nb] + acc(outs[0]) + acc(outs[1]) if split else []) + (acc(stats) if st else []),
+        + ([ct2, nb] + acc(outs[0]) + acc(outs[1]) + (acc(outs[2]) if g_reader else []) if split else [])
+        + (acc(stats) if st else []),
         defines=abl + pre + sp + st + gmd + ([("T1B8", "1")] if b8 else []) + ([("T1MCAST", "1")] if mcast else []),
-        runtime_args=rd, common_runtime_args=[0] * ((9 if split else 7) + bool(st) + len(mc)),
+        runtime_args=rd, common_runtime_args=[0] * ((10 if g_reader else 9 if split else 7) + bool(st) + len(mc)),
         config=ttnn.ReaderConfigDescriptor())
     writer = ttnn.KernelDescriptor(
         kernel_source=str(d / "writer.cpp"), source_type=src, core_ranges=core_grid,
@@ -2522,11 +2536,13 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
         if l1_out:
             from .triatt_qkv import _free_l1
             if (pkey != (4, 8, 4) or (B, S) != (1, 512) or groups != 1 or pair or stats is not None
-                    or b8 or w8 or (fg and l1_out != "b") or T1_ABL or l1_out not in ("a", "b", "g", "ab")
+                    or b8 or w8 or (fg and l1_out not in ("a", "b")) or T1_ABL or l1_out not in ("a", "b", "g", "ab")
                     or (l1_out == "ab" and (split or il != 4))):
                 raise ValueError("unsupported T1 placement experiment")
             cb_mask = "gather" if gm else mask is not None
-            cb = t1_cb_bytes(*pkey, cb_mask, nb=nb, split=split, il=il, fg=fg)
+            skip_rd = bool(t1_opts[2] and split and t1_opts[3] == 1 and l1_out == "a")
+            cb = t1_cb_bytes(*pkey, cb_mask, nb=nb, split=split, il=il, fg=fg,
+                             skip_rd_stage=skip_rd, dbl_out=t1_opts[4], ln_batch=t1_opts[0])
             cores = grid[0] * grid[1]
             share = -(-(C * S * S // 1024) // cores) * BF16_TILE
             if cb + share * len(l1_out) > _free_l1(device):
@@ -2560,6 +2576,7 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
     key = ("t1", l1_out, str(x.padded_shape), str(x.dtype), str(wpT.padded_shape), str(wgo.padded_shape), tuple(grid),
            tuple(str(c) for c in ckc), mask is not None, float(eps), _sigpoly(True), RNE, nb,
            T1_RB, T1_SBW, T1_ABL, _t1_psig(), bool(T1_PSIG_FIRST), t1_opts,
+           bool(T1_LN_FAST), bool(T1_H_OUTER), bool(T1_G_READER), bool(T1_GATH_WR),
            b8, il, w8, split, mcast, g8, gm, fg, T1_FGD if fg else 0, T1_ZPRE,
            T1_LN_BLK, pair, stats is not None, T1_STATS_RND)
     lay = t1_layout(pkey, w8, not pair and (T1_LNPASS or _lever("trimul_t1_lnpass")), il, mask is not None, nb,
@@ -2597,11 +2614,13 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
                 split, mcast, fg, pair, lay[g], row_stats, gm, opts=t1_opts)
         reader, writer, _ = entry["kernels"]
         src = xn if ln1 == 2 else x
+        g_reader = bool(T1_G_READER and split and stats is None)
         reader.common_runtime_args = [src.buffer_address(), wpT.buffer_address(), wgT.buffer_address(),
                                       wgo.buffer_address(), ln_w.buffer_address(),
                                       ln_b.buffer_address(),
                                       (mask if mask is not None else x).buffer_address()] + (
-                                     [outs[0].buffer_address(), outs[1].buffer_address()] if split else []) + (
+                                     [outs[0].buffer_address(), outs[1].buffer_address()]
+                                     + ([outs[2].buffer_address()] if g_reader else []) if split else []) + (
                                      [stats.buffer_address()] if stats is not None and ln1 != 2 else []) + entry["mc"]
         writer.common_runtime_args = [o.buffer_address() for o in outs] + (
             [xn.buffer_address()] if ln1 == 1 else [mask.buffer_address()] if gm else [])
