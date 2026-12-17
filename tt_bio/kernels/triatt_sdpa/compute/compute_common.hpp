@@ -1750,7 +1750,7 @@ ALWI void matmul_blocks(
         for (uint32_t in1_subblock = 0; in1_subblock < in1_num_subblocks; ++in1_subblock) {
             tile_regs_acquire();
 
-#if defined(QK_MASK_PRELOAD) && !(defined(CORE_ABL) && (CORE_ABL & 2048))
+#ifdef QK_MASK_PRELOAD
             if (preload_mask) {
                 // Seed DST with the mask so the matmul accumulates QK^T onto it: the scores are
                 // packed once with the bias already in, and the separate add pass goes away.
@@ -2469,13 +2469,6 @@ void sdpa_inner_loop(
 #endif
             {
             TZONE("TA_QK");
-#if defined(CORE_ABL) && (CORE_ABL & 8)
-            cb_wait_front(cb_k_in, k_chunk_tiles);
-            cb_wait_front(cb_q_in, q_chunk_tiles);
-            cb_reserve_back(cb_qk_im, qk_chunk_tiles);
-            cb_push_back(cb_qk_im, qk_chunk_tiles);
-            cb_pop_front(cb_k_in, k_chunk_tiles);
-#else
             reconfig_data_format(cb_k_in, cb_q_in);
             pack_reconfig_data_format(cb_qk_im);
             matmul_blocks(
@@ -2510,7 +2503,6 @@ void sdpa_inner_loop(
 #endif
 #endif
             );
-#endif
             }
 
             /**
@@ -2623,11 +2615,6 @@ void sdpa_inner_loop(
              */
             {
             TZONE("TA_MAX");
-#if defined(CORE_ABL) && (CORE_ABL & 16)
-            cb_wait_front(cb_qk_im, qk_chunk_tiles);
-            cb_reserve_back(alias_cur_max, Sq_chunk_t);
-            cb_push_back(alias_cur_max, Sq_chunk_t);
-#else
             reconfig_data_format(cb_qk_im, cb_identity_scale_in);
             // The packer still holds cb_qk_im's format from the matmul and the mask add. The row
             // statistics are bf16, so a narrower score CB needs the packer moved before the max
@@ -2639,7 +2626,6 @@ void sdpa_inner_loop(
 #else
             reduce_c<PoolType::MAX, ReduceDim::REDUCE_ROW, cb_qk_im, cb_identity_scale_in, Sq_chunk_t, Sk_chunk_t>(
                 alias_cur_max, alias_prev_max, processed_k_chunks > 0);
-#endif
 #endif
             }
 
@@ -2655,15 +2641,8 @@ void sdpa_inner_loop(
              */
             {
             TZONE("TA_SUBEXP");
-#if defined(CORE_ABL) && (CORE_ABL & 32)
-            cb_wait_front(cb_qk_im, qk_chunk_tiles);
-            cb_wait_front(alias_cur_max, Sq_chunk_t);
-            cb_reserve_back(alias_cur_sum, Sq_chunk_t);
-            cb_push_back(alias_cur_sum, Sq_chunk_t);
-#else
             sub_exp_block_bcast_cols_inplace<cb_qk_im, Sq_chunk_t, scale_fp32, true>(
                 alias_cur_max, alias_cur_sum, Sk_chunk_t);
-#endif
             }
 
             // Reconfigure unpackers: srcA (context 0) = cb_v_in, srcB (context 1) = cb_qk_im (operands are swapped in matmul)
@@ -2675,14 +2654,6 @@ void sdpa_inner_loop(
 #endif
             {
             TZONE("TA_PV");
-#if defined(CORE_ABL) && (CORE_ABL & 64)
-            cb_wait_front(cb_v_in, v_chunk_tiles);
-            cb_wait_front(cb_qk_im, qk_chunk_tiles);
-            cb_reserve_back(alias_mm2_cur_out, out_chunk_tiles);
-            cb_push_back(alias_mm2_cur_out, out_chunk_tiles);
-            cb_pop_front(cb_v_in, v_chunk_tiles);
-            cb_pop_front(cb_qk_im, qk_chunk_tiles);
-#else
             reconfig_data_format(cb_v_in, cb_qk_im);
             pack_reconfig_data_format(alias_mm2_cur_out);
 
@@ -2707,7 +2678,6 @@ void sdpa_inner_loop(
 #endif
 
             cb_pop_front(cb_qk_im, qk_chunk_tiles);
-#endif
             }
             reconfig_data_format(alias_prev_max, alias_cur_max);
 
@@ -2752,11 +2722,7 @@ void sdpa_inner_loop(
          */
         {
         TZONE("TA_RSUM");
-#if !(defined(CORE_ABL) && (CORE_ABL & 128))
         matmul_reduce<Sq_chunk_t>(cb_col_identity, alias_prev_sum);
-#else
-        cb_wait_front(alias_prev_sum, Sq_chunk_t);
-#endif
         }
 
         /**
@@ -2872,25 +2838,11 @@ void sdpa_inner_loop(
             /* cb_cur_sum = 1.0 / cb_cur_sum */
             {
             TZONE("TA_RECIP");
-#if !(defined(CORE_ABL) && (CORE_ABL & 128))
             recip_block_inplace(alias_prev_sum, Sq_chunk_t);
-#endif
             }
 
             /* cb_out_accumulate_im *= cb_cur_sum */
             TZONE("TA_NORM");  // to the end of the iteration: normalise, pack out, pops
-#if defined(CORE_ABL) && (CORE_ABL & 256)
-            cb_wait_front(alias_mm2_prev_out, out_chunk_tiles);
-            cb_wait_front(alias_prev_sum, Sq_chunk_t);
-#ifdef GATE_EPILOGUE
-            cb_wait_front(tt::CBIndex::c_12, Sq_chunk_t);
-            cb_pop_front(tt::CBIndex::c_12, Sq_chunk_t);
-#endif
-            cb_reserve_back(cb_out, out_chunk_tiles);
-            cb_push_back(cb_out, out_chunk_tiles);
-            cb_pop_front(alias_prev_sum, Sq_chunk_t);
-            cb_pop_front(alias_mm2_prev_out, out_chunk_tiles);
-#else
             pack_reconfig_data_format(cb_out);
 #ifdef GATE_EPILOGUE
             // ...and *= sigmoid(gate) in the same DST acquire. c_12 is the gate CB the reader
@@ -2899,7 +2851,6 @@ void sdpa_inner_loop(
                 alias_mm2_prev_out, alias_prev_sum, tt::CBIndex::c_12, cb_out);
 #else
             mul_block_bcast_cols<Sq_chunk_t, vDHt, false, false>(alias_mm2_prev_out, alias_prev_sum, cb_out);
-#endif
 #endif
 
             // free up cb_prev_max after K chunks
