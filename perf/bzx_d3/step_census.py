@@ -197,6 +197,15 @@ def main() -> int:
                 step_s.append(time.perf_counter() - s)
                 if hasattr(out, "shape"):
                     ttnn.deallocate(out)
+            # wall mode: keep the chip on this step ~1 s so the 0.2 s sampler reads the clock it ran at
+            # (5 reps x 12 ms fit inside one sampler period and came back unclocked). Profile mode
+            # must not add programs: step_report splits the CSV by --reps.
+            t_end = time.perf_counter() + (1.0 if a.mode == "wall" else 0.0)
+            while time.perf_counter() < t_end:
+                out = step_orig(self_obj, *ar, **kw)
+                ttnn.synchronize_device(dev)
+                if hasattr(out, "shape"):
+                    ttnn.deallocate(out)
         fence()
         OUT["aiclk"] = clk.summary()
         OUT["step_synced_ms"] = [round(1e3 * x, 3) for x in step_s]
