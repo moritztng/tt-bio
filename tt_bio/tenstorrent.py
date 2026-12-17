@@ -15890,8 +15890,15 @@ class AttentionPairBias(Module):
                   and _l1_fits(_padded_bytes((B, F, 3 * H * dh), 2), 2.5, _PAIR_L1_CONSUMER_RESERVE)
                   else ttnn.DRAM_MEMORY_CONFIG)
         xs = ttnn.concat([zeros, ttnn.reshape(s, (B, K * W, D)), zeros], dim=1, memory_config=kvw_mc)
+        # The output exists BEFORE the linear runs. ttnn sizes an auto-configured matmul's circular buffers
+        # to the free L1 below the lowest live buffer, and only then allocates its own output; an L1 output
+        # therefore lands on top of the buffers just planned. 1024 tokens at 5 samples died that way
+        # ("static circular buffer region ends at 1118720", output at 1112064). Handed in, the output is
+        # part of what the config sees.
         qkv = ttnn.linear(xs, kvw_w, bias=kvw_b, compute_kernel_config=self.compute_kernel_config,
-                          core_grid=CORE_GRID_MAIN, dtype=_dtype(), memory_config=kvw_mc)
+                          core_grid=CORE_GRID_MAIN, dtype=_dtype(), memory_config=kvw_mc,
+                          optional_output_tensor=ttnn.allocate_tensor_on_device(
+                              ttnn.Shape([B, F, 3 * H * dh]), _dtype(), ttnn.TILE_LAYOUT, dev, kvw_mc))
         ttnn.deallocate(xs)
         q, k, v = ttnn.experimental.nlp_create_qkv_heads(ttnn.reshape(qkv, (B, 1, F, 3 * H * dh)), num_heads=H,
                                                           num_kv_heads=H, transpose_k_heads=False,
