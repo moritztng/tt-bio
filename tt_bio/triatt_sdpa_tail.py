@@ -51,13 +51,14 @@ QK_SEED_SRCB = 4
 SUBEXP_SPLIT = 0
 SUBEXP_XSGATE = True
 QK_TILEWISE_MAX = False
-TAIL_STREAMING = 4  # 4=v4, 5=v5 (row-pipelined QK||EXP), 0=sdpa_standard
+TAIL_STREAMING = 4  # 4=v4 (staged zero-reconfig + MATH/PACK split SUBEXP + overlapped GATE/RECIP), 0=sdpa_standard
 SUBEXP_MATH_TILES = 6  # tiles of SUBEXP run on TRISC_MATH in v4 (remainder on TRISC_PACK)
 ZT_NCRISC_TILES = 3  # q-tiles of z^T (capped at Sq_chunk_t // 2) offloaded from BRISC/NOC_1 to NCRISC/NOC_0
 ZIN_PREFETCH = True  # issue z_in and next g async reads before AG so noc_async_read_barrier overlaps AG
 READ_PACE = 8  # NOC read pacing (tiles per noc_async_read_barrier; 0 = legacy 64 / unpaced)
-V5_NO_L1ACC_SUM = 0  # 0=L1-acc sumpack (bit-exact), 1=FPU P@col_id RSUM, 2=elwadd tree + 1-tile col_id RSUM
-GATE_POLY_MODE = 2  # 2=degree-6 poly (default), 3=zero-leak Blackhole SFPLUTFP32 LUT2
+COMP_ABL = 0  # bench-only compute stage ablation bitmask
+CORE_ABL = 0  # bench-only reader Q/K/V ablation bitmask
+IM_BFP8 = False  # experimental: store cb_qk_im (c_24) in bfp8_b instead of bfloat16
 # Largest S the lever serves. On Blackhole at 1024 the unfused SDPA with `triatt_pack_grid` + `triatt_stream` saves more
 # of the fold than this kernel does (state/opendde-v2/WC/ZPASS.md), so BH stops at 512. On Wormhole at S=768
 # L1 headroom shrinks k_buf/R and regresses +11-15 s/fold (pvd-wh-opendde ab-n768-st3/ab-f768-st3), so WH stops at 512 too.
@@ -232,7 +233,7 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
     gate_g = SG.valid_granularity(Sq_chunk_t, max(p["dst_size"] // 2, 1))
     use_v4 = (
         want_streaming
-        and TAIL_STREAMING in (4, 5)
+        and TAIL_STREAMING == 4
         and not p["fp32_dest_acc"]
         and GATE_PACK_THREAD_EN
         and p["qk_sb_h"] == 1
@@ -242,14 +243,13 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
         and Sq_chunk_t == 2 * gate_g
         and Sq_chunk_t <= p["dst_size"]
     )
-    use_v5 = use_v4 and (TAIL_STREAMING == 5)
     use_streaming = use_v4
     use_zt_split = bool(out_t) and (ZT_NCRISC_TILES > 0) and (not is_wormhole())
     read_pace = 0 if is_wormhole() else int(READ_PACE)
     zin_prefetch = bool(ZIN_PREFETCH) and (not is_wormhole())
     use_reader_tail = use_zt_split or (read_pace > 0)
     zt_split_m = Sq_chunk_t - min(int(ZT_NCRISC_TILES), Sq_chunk_t // 2) if use_zt_split else Sq_chunk_t
-    keep_cbs = ({29, 31} if use_v5 else ({29} if use_v4 else set()))
+    keep_cbs = {29} if use_v4 else set()  # cb_sum_A for ping-pong deferred GATE(nb-1)
     unused_cbs = _UNUSED_ONE_K_CBS - keep_cbs
 
     # Circular buffers: base SDPA CBs (one_k_trim + unused A/sink CBs omitted, double-buffered cb_out) + sdpa_tail CBs.
@@ -270,7 +270,9 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
             extra_cbs.append((20, 1, tile_b, ttnn.bfloat16))                   # cb_zero (for add_tiles acc_to_dest z_in)
         spec = SG.cb_table(p, q_dtype=q.dtype, k_dtype=k.dtype, v_dtype=v.dtype,
                            mask_dtype=mask.dtype, out_dtype=ttnn.bfloat16,
-                           mask_cb_tiles=persistent, extra_cbs=extra_cbs, one_k_trim=True)
+                           mask_cb_tiles=persistent, extra_cbs=extra_cbs,
+                           im_dtype=(ttnn.bfloat8_b if (IM_BFP8 and not is_wormhole()) else None),
+                           one_k_trim=True)
         # Omit unused one-k CBs, apply k_buf / v_buf (and 2x q_buf when k_buf == 2), and size cb_out (c_16).
         return [(idx,
                  k_buf * Sq_chunk_t * p["DHt"] if idx == 0 else
@@ -278,7 +280,7 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
                  v_buf * Sk_chunk_t if idx == 2 else
                  (1 if use_v4 else 2) * Sq_chunk_t if idx == 16 else
                  p["statistics_tiles"] if (idx == 29 and use_v4) else
-                 (2 if use_v5 else 1) if idx == 31 else n,
+                 1 if idx == 31 else n,
                  page, df)
                 for idx, n, page, df in spec if idx not in unused_cbs]
 
@@ -412,13 +414,15 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
             reader_defs["TAIL_ABL"] = str(TAIL_ABL)
     if read_pace > 0:
         reader_defs["READ_PACE"] = str(read_pace)
+    if CORE_ABL:
+        reader_defs["CORE_ABL"] = str(int(CORE_ABL))
 
     compute_defs = dict(common_defs)
     if not p["fp32_dest_acc"]:
         compute_defs["BF16_DST_WO"] = "1"
     if not (TAIL_ABL & 4):
         compute_defs["GATE_EPILOGUE"] = "1"
-        compute_defs["GATE_POLY"] = str(int(GATE_POLY_MODE) if (not is_wormhole() and GATE_POLY_MODE == 3) else 2)
+        compute_defs["GATE_POLY"] = "2"
         compute_defs["GATE_GRANULARITY"] = str(SG.valid_granularity(Sq_chunk_t, max(ds // 2, 1)))
         if not p["fp32_dest_acc"] and GATE_PACK_THREAD_EN and not is_wormhole():
             compute_defs["GATE_PACK_THREAD"] = "1"
@@ -428,11 +432,13 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
         compute_defs["QK_SEED_SRCB"] = str(int(QK_SEED_SRCB))
     if use_v4:
         compute_defs["TRIATT_STREAMING"] = "12"
-        compute_defs["TAIL_STREAMING"] = "5" if use_v5 else "4"
+        compute_defs["TAIL_STREAMING"] = "4"
         compute_defs["SUBEXP_MATH_TILES"] = str(int(SUBEXP_MATH_TILES))
         compute_defs["TAIL_MATH_APPROX"] = "1" if p["math_approx"] else "0"
-        if V5_NO_L1ACC_SUM in (1, 2):
-            compute_defs["V5_NO_L1ACC_SUM"] = str(int(V5_NO_L1ACC_SUM))
+    if COMP_ABL:
+        compute_defs["COMP_ABL"] = str(int(COMP_ABL))
+    if IM_BFP8 and not is_wormhole():
+        compute_defs["IM_BFP8"] = "1"
     if SUBEXP_SPLIT:
         compute_defs["SUBEXP_SPLIT"] = str(int(SUBEXP_SPLIT))
         if SUBEXP_XSGATE:
@@ -554,7 +560,7 @@ def sdpa_tail(q, k, v, mask, g, wo, z_in, z_out, scale: float,
            int(SUBEXP_SPLIT), bool(SUBEXP_XSGATE), bool(QK_TILEWISE_MAX),
            int(TAIL_STREAMING), int(SUBEXP_MATH_TILES),
            int(ZT_NCRISC_TILES), bool(ZIN_PREFETCH), int(READ_PACE),
-           int(V5_NO_L1ACC_SUM), int(GATE_POLY_MODE), struct.pack("f", float(scale)))
+           int(COMP_ABL), int(CORE_ABL), bool(IM_BFP8), struct.pack("f", float(scale)))
     if key not in _CACHE:
         _CACHE[key] = _build(q.device(), q, k, v, mask, g, wo, z_in, z_out, scale, rows, out_t, ckc, grid)
     e = _CACHE[key]

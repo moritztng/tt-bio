@@ -332,7 +332,7 @@ void kernel_main() {
         cb_reserve_back(cb_z_in, Sq_chunk_t);
 #if ZIN_PREFETCH
         // Issue z_in(nb) DRAM read early (overlaps with cb_out wait + AG on separate NOC_1 read channel).
-#if !(TAIL_ABL & 8)
+#if !(TAIL_ABL & 8) && !(TAIL_ABL & 512)
         {
             uint32_t zp = get_write_ptr(cb_z_in);
             const uint32_t z_row = (nb * St + q0) * NQH + nq;
