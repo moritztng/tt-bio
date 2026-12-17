@@ -28,6 +28,7 @@ import time
 from pathlib import Path
 
 LOCK_PATH = "/tmp/bzg-timing.lock"
+DIFF_WALL: list = []
 
 
 def _digest(tensors) -> str:
@@ -92,7 +93,24 @@ def _setup_model(repo: Path, batch_n: int, arm: str):
     model = state.model
     batches = [to_batch(state.prepare(p, method=None, progress=state.pfn)[0], state.torch_device) for p in paths]
 
+    # Diffusion-stage wall: the lever only changes the rollout, and the whole-fold wall carries host noise
+    # (+-0.1 s/fold a pair on a loaded pod) larger than the effect. One sync either side of the rollout,
+    # the same on both arms.
+    sm = model.structure_module
+    inner = sm.sample
+
+    def timed_sample(*a, **k):
+        ttnn.synchronize_device(T.get_device())
+        t = time.perf_counter()
+        out = inner(*a, **k)
+        ttnn.synchronize_device(T.get_device())
+        DIFF_WALL.append(time.perf_counter() - t)
+        return out
+
+    sm.sample = timed_sample
+
     def run_once():
+        DIFF_WALL.clear()
         seed_everything(0)
         with state._maybe_ref_bf16():
             preds = model.predict_many(batches)
@@ -204,6 +222,8 @@ def _run_single(args) -> int:
         visible=os.environ.get("TT_VISIBLE_DEVICES"),
         B=args.batch,
         wall_s=round(dt, 4),
+        diff_wall_s=round(sum(DIFF_WALL), 4),
+        diff_s_per_fold=round(sum(DIFF_WALL) / args.batch, 4),
         s_per_fold=round(dt / args.batch, 4),
         aiclk=clk_entry,
         levers=os.environ.get("TT_BIO_LEVERS"),
@@ -310,6 +330,11 @@ def _run_abba(args) -> int:
             off_j_per_fold=la.get("j_per_fold"),
             on_j_per_fold=lb.get("j_per_fold"),
             on_bias8=lb.get("bias8_delta"),
+            off_diff_s_per_fold=la.get("diff_s_per_fold"),
+            on_diff_s_per_fold=lb.get("diff_s_per_fold"),
+            diff_delta_s_per_fold=(round(lb["diff_s_per_fold"] - la["diff_s_per_fold"], 4)
+                                   if la.get("diff_s_per_fold") is not None and lb.get("diff_s_per_fold") is not None
+                                   else None),
         ))
 
     summary = dict(
@@ -323,6 +348,8 @@ def _run_abba(args) -> int:
         on_median_s_per_fold=round(statistics.median(b_vals), 4),
         paired_delta_median_s_per_fold=round(statistics.median(deltas), 4),
         paired_deltas=deltas,
+        diff_paired_deltas=[r["diff_delta_s_per_fold"] for r in pair_rows],
+        diff_paired_delta_median_s_per_fold=_med([r["diff_delta_s_per_fold"] for r in pair_rows], 4),
         off_median_j_per_fold=_med([l.get("j_per_fold") for l in legs if l["arm"] == "A"]),
         on_median_j_per_fold=_med([l.get("j_per_fold") for l in legs if l["arm"] == "B"]),
         linear_32x_folds_per_hour=round(32 * 3600 / statistics.median(b_vals), 1),
@@ -337,9 +364,9 @@ def _run_abba(args) -> int:
     return 0
 
 
-def _med(xs):
+def _med(xs, nd=1):
     xs = [x for x in xs if x is not None]
-    return round(statistics.median(xs), 1) if xs else None
+    return round(statistics.median(xs), nd) if xs else None
 
 
 def main() -> int:
