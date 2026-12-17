@@ -125,7 +125,7 @@ def sample_aiclk(stop, out, *, period=2.0, load=None, power=None, stamps=None):
                     power.setdefault(i, []).append(w)
         except Exception:
             pass
-        time.sleep(period)
+        stop.wait(period)
 
 
 class during:
