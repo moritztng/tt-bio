@@ -30,6 +30,7 @@
 #include "api/compute/eltwise_unary/sfpu_split_includes.h"
 #include "api/compute/eltwise_unary/eltwise_unary.h"
 #include "api/compute/eltwise_unary/rsqrt.h"
+#define T2_PSIG 1
 #include "../trimul_gin_moved/sigmoid_poly.hpp"
 #include "../trimul_gin_moved/sigmoid_lut2.hpp"
 #if defined(TRISC_PACK)
