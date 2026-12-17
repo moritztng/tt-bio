@@ -301,8 +301,20 @@ BH_LEVERS_NORMAL = LEVERS_NORMAL | {"triatt_tail", "adaln_mod", "transition_ws",
 # of this composed set vs normal (run5/fnew vs run5/m0, qb2 p300c, AICLK 1325-1350): PASS, 0 failed/non-finite,
 # CA-lDDT -0.0049 [-0.0112, +0.0027], DockQ -0.0027 [-0.0122, +0.0059], TM -0.0030 [-0.0079, +0.0026], pLDDT -0.0011
 # (worst complex -0.005 vs 0.05 bar), ipTM +0.0741, docking 24 -> 24, pose 1.767 A CA / 1.913 A AA (floor 1.288 A).
+# triatt_lofi + dit_w8 + dit_qkvf_h2 (graded precision set, 2026-12-17): triangle attention's fused SDPA at LoFi,
+# token-DiT matmul weights cached as bfloat8_b (~83 GB/fold of DRAM reads saved over 200 diffusion steps), and the
+# 4,800 token-DiT SDPA calls at HiFi2 instead of the HiFi4 dit_qkvf_h4 pins them to. 44-fold BH fast grade against
+# 659e18c1f normal (11 complexes x seeds 101-104, 5 samples, qb2 p300c, run7/f_prec): PASS, 0 failed/non-finite,
+# CA-lDDT -0.0053 [-0.0107, +0.0015] against the 0.03 bar, pLDDT -0.0024 (worst complex -0.009 vs the 0.05 bar),
+# DockQ -0.0121, ipTM +0.0495, docking 24/44 both arms, same-seed pose 1.632 A against a 1.564 A A/A seed floor.
+# Benchlocked 6-pair interleaved ABBA on cdk2x2_512, AICLK min median 1312-1325 MHz: -0.443 s/fold on top of the
+# rest of fast and -0.697 s/fold against normal (roughly double what fast bought before), moving the page cell
+# 0.375 A CA. The same three FAILED the stricter normal bar as one block (run7/n_prec: DockQ -0.0077
+# [-0.0176, -0.0001] excludes 0, pose median 1.587 A vs a 1.564 A floor), so they are fast-only until the split
+# grade (run9: triatt_lofi alone vs dit_hifi2+dit_mask8+dit_w8) says which half carries the cost.
 BH_LEVERS_FAST = BH_LEVERS_NORMAL | {"acc_off", "trimul_bres_bh", "opm_b8", "trimul_gin", "ie_dev",
-                                     "dit_chunk", "dit_hifi2", "dit_mask8", "small_mm"}
+                                     "dit_chunk", "dit_hifi2", "dit_mask8", "small_mm",
+                                     "triatt_lofi", "dit_w8", "dit_qkvf_h2"}
 
 
 def _under_levers(method):
