@@ -367,11 +367,7 @@ void kernel_main() {
 #else
         constexpr bool keep_x = false;
 #endif
-#ifdef LN_PACK_BLK
-        auto pack_x = [](uint32_t j, uint32_t i) { pack_tile<true>(j, cb_x, i); };
-#else
         auto pack_x = [](uint32_t i) { pack_tile<true>(0, cb_x, i); };
-#endif
 #if defined(WS_NO_LN)   // attribution only: the raw row is consumed, c_0 is pushed unwritten
         cb_wait_front(LnCbs::x, LnCbs::Kt);
         if constexpr (!keep_x) cb_pop_front(LnCbs::x, LnCbs::Kt);
