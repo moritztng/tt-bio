@@ -256,21 +256,41 @@ WH_LEVERS_FAST = LEVERS_FAST | {"triatt_ln", "apb_ln", "dit_cond_jit", "trimul_s
 # [-0.0045, +0.0043], CA-lDDT +0.0011, ipTM -0.0032 (interval covers 0), same-seed top pose 0.669 A against a 1.424 A
 # seed floor, docking 24/44 both arms, 0 non-finite, card-independent. Traced cfcb_512 on a Galaxy chip at AICLK
 # 1337-1350: -0.113 s a fold, 19 ABBA pairs over three legs, 95 % CI [-0.180, -0.080] (bzg-dit-fuse, 2026-12-16).
+# ws_lut2 (Blackhole 5-op SFPLUTFP32 TABLE1 LUT2 SiLU in pair_swiglu_ws, replacing the 19-op degree-6 polynomial;
+# Blackhole-only guard): 44-fold normal grade on 11 complexes x 4 seeds (grade2, bzg-kl-swiglu, 2026-12-17), PASS:
+# DockQ -0.0017 [-0.0082, +0.0039], CA-lDDT -0.0000 [-0.0014, +0.0010], TM -0.0007 [-0.0028, +0.0014],
+# pLDDT +0.0002 [-0.0010, +0.0013], ipTM -0.0020 [-0.0289, +0.0249], same-seed top pose median 1.226 A against a
+# 1.639 A A/A seed floor (kill bar 0.60 A), docking 24/44 both arms, 0 non-finite, 20/20 cross-chip CIF SHA-256 match
+# (chips 13 vs 14). B=8 cfcb_512 ABBA on Galaxy .33 chip 10 at AICLK median 1343 MHz (min 1250): -0.1679 s/fold
+# (6.2356 -> 6.0677 s/fold, 4/4 pairs, combined with bit-exact WS_OPT, permute_back_pk L1 WG=1/RR=1, SKIP_ZERO_ATTN_MASK).
+# apb_ln and ws_lofi both FAIL the same normal grade (lrmsd/irmsd and ipTM) and stay off.
+# trimul_sig6 + trimul_t2_psig (degree-6 gate sigmoid polynomial in T1/T2 plus T2 packer-thread sigmoid overlap):
+# normal grade as one stack on the 11 complexes x 4 seeds (Blackhole .33 chips 22-23, 0 failed folds):
+# CA-lDDT +0.0004 [-0.0002, +0.0010], DockQ -0.0055 [-0.0141, +0.0024], TM -0.0034 [-0.0096, +0.0004],
+# ipTM -0.0024 [-0.0310, +0.0237], pLDDT -0.0007 [-0.0022, +0.0005] (every 95 % CI covers 0), same-seed top pose
+# 1.023 A median against 1.639 A A/A seed floor, docking 24/44 both arms, 2/2 cross-chip card-independent (chips 22 vs 23).
+# B=8 cfcb_512 ABBA on Galaxy .33 chip 23 at AICLK median 1300 MHz (min 1212): -0.1126 s/fold paired median
+# (5.6864 -> 5.5596 s/fold, 4/4 pairs, combined with bit-exact Blackhole T1/T2 schedules; bzg-kl-trimul, 2026-12-17).
 BH_LEVERS_NORMAL = LEVERS_NORMAL | {"triatt_tail", "adaln_mod", "transition_ws", "ws_resid", "atom_l1", "dit_qkvf",
-                                   "dit_qkvf_h4", "trimul_t2", "atom_kvw", "trimul_x8", "pair_x8t", "triatt_k1",
-                                   "triatt_ln", "trimul_t1", "trimul_t1_psig", "ws_l1dest", "ws_psilu", "dit_shoist",
-                                   "adaln_at", "triatt_tail_t_pipe", "triatt_ln_b8", "triatt_ln_b8g", "transition_b8",
-                                   "triatt_sdpa_tail", "dit_gres", "dit_shard", "dit_fc123g", "atom_mod", "dit_tl1"}
+                                   "dit_qkvf_h4", "trimul_t2", "trimul_t2_psig", "trimul_sig6", "atom_kvw",
+                                   "trimul_x8", "pair_x8t", "triatt_k1", "triatt_ln", "trimul_t1", "trimul_t1_psig",
+                                   "ws_l1dest", "ws_psilu", "ws_lut2", "dit_shoist", "adaln_at", "triatt_tail_t_pipe",
+                                   "triatt_ln_b8", "triatt_ln_b8g", "transition_b8", "triatt_sdpa_tail", "dit_gres",
+                                   "dit_gres_n3", "dit_qbox", "dit_shard", "dit_fc123g", "atom_mod", "dit_tl1",
+                                   "dit_cond_l1", "dit_act_l1"}
 # atom_l1 + dit_chunk + dit_fc123g + dit_hifi2 + dit_mask8 + dit_shard + small_mm (f_h2 stack, with _dit_fc123g_kb
 # L1-budget K-block sizing so 5-sample BH diffusion fits at bw=2 <= 900 KB): clean p150a 512 x 1 fast, 4 in-process
 # pairs at AICLK 1350 MHz, -0.716 s (-6.9%) median (bh_p150a_ab/f_h2, spd-m-boltz2-7, 2026-12-09). 43/44-fold fast
 # grade on qb2 (g1bhf3, 2026-12-10): PASS, 0 failed/non-finite, top pose median 1.684 A (floor 1.716 A), CA-lDDT
 # -0.0028 [-0.0075, +0.0039], pLDDT -0.0020 [-0.0033, -0.0007], ipTM +0.0466 [+0.0255, +0.0695], docking 23 -> 23.
 # Blackhole --fast is composed additively over BH_LEVERS_NORMAL so it never falls behind normal when new fusions land
-# (before this change BH_LEVERS_FAST was built from LEVERS_FAST and missed nine normal wins: atom_mod, dit_gres,
-# dit_tl1, triatt_k1, triatt_sdpa_tail, triatt_tail_t_pipe, trimul_t1_psig, ws_l1dest, ws_psilu). acc_off stays in
-# fast: on the 44-fold BH fast grade (run4, 5 samples) dropping it passed accuracy (CA-lDDT +0.0016, pose 1.200 A vs
-# 1.854 A floor) but cost +0.84 s/fold median (0.970x).
+# (before this change BH_LEVERS_FAST was built from LEVERS_FAST and missed 16 normal wins, and auto_l1 bmm_res passed
+# _trimul_einsum_ckc instead of _trimul_bres_ckc so acc_off declined 1104/1120 contractions per fold). acc_off stays in
+# fast paired with trimul_bres_bh: on the 44-fold BH fast grade (run4, 5 samples) dropping acc_off passed accuracy
+# (CA-lDDT +0.0016, pose 1.200 A vs 1.854 A floor) but cost +0.84 s/fold median (0.970x). Full 44-fold BH fast grade
+# of this composed set vs normal (run5/fnew vs run5/m0, qb2 p300c, AICLK 1325-1350): PASS, 0 failed/non-finite,
+# CA-lDDT -0.0049 [-0.0112, +0.0027], DockQ -0.0027 [-0.0122, +0.0059], TM -0.0030 [-0.0079, +0.0026], pLDDT -0.0011
+# (worst complex -0.005 vs 0.05 bar), ipTM +0.0741, docking 24 -> 24, pose 1.767 A CA / 1.913 A AA (floor 1.288 A).
 BH_LEVERS_FAST = BH_LEVERS_NORMAL | {"acc_off", "trimul_bres_bh", "opm_b8", "trimul_gin", "ie_dev",
                                      "dit_chunk", "dit_hifi2", "dit_mask8", "small_mm"}
 

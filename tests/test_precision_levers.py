@@ -219,12 +219,14 @@ def test_boltz2_mode_sets_name_only_known_levers():
         "dit_cond_steps", "adaln_mod", "transition_ws", "ws_resid", "trimul_sig6", "trimul_t2",
         "trimul_t1", "triatt_ln_b8", "triatt_ln_b8g", "ws_psilu", "atom_kvw", "trimul_x8", "pair_x8t", "pwa_heads"}
     assert B.BH_LEVERS_NORMAL - B.LEVERS_NORMAL == {"triatt_tail", "adaln_mod", "transition_ws", "ws_resid", "atom_l1",
-                                                    "dit_qkvf", "dit_qkvf_h4", "trimul_t2", "atom_kvw", "trimul_x8",
-                                                    "pair_x8t", "triatt_k1", "triatt_ln", "trimul_t1", "trimul_t1_psig",
-                                                    "ws_l1dest", "ws_psilu", "dit_shoist",
-                                                    "adaln_at", "triatt_tail_t_pipe", "triatt_ln_b8",
-                                                    "triatt_ln_b8g", "transition_b8", "triatt_sdpa_tail", "dit_gres",
-                                                    "dit_shard", "dit_fc123g", "atom_mod", "dit_tl1"}
+                                                    "dit_qkvf", "dit_qkvf_h4", "trimul_t2", "trimul_t2_psig",
+                                                    "trimul_sig6", "atom_kvw", "trimul_x8", "pair_x8t", "triatt_k1",
+                                                    "triatt_ln", "trimul_t1", "trimul_t1_psig", "ws_l1dest", "ws_psilu",
+                                                    "ws_lut2", "dit_shoist", "adaln_at", "triatt_tail_t_pipe",
+                                                    "triatt_ln_b8", "triatt_ln_b8g", "transition_b8",
+                                                    "triatt_sdpa_tail", "dit_gres", "dit_gres_n3", "dit_qbox",
+                                                    "dit_shard", "dit_fc123g", "atom_mod", "dit_tl1", "dit_cond_l1",
+                                                    "dit_act_l1"}
     assert B.WH_LEVERS_NORMAL <= B.WH_LEVERS_FAST
     assert B.BH_LEVERS_NORMAL <= B.BH_LEVERS_FAST
     assert B.BH_LEVERS_FAST - B.BH_LEVERS_NORMAL == {"acc_off", "trimul_bres_bh", "opm_b8", "trimul_gin", "ie_dev",
@@ -440,3 +442,55 @@ def test_signed_spec_edits_the_models_own_set(monkeypatch):
     monkeypatch.delenv("TT_BIO_LEVERS")
     assert T.model_levers(normal=own) == own
     assert T.parse_levers("+opm_b8") == {"opm_b8"}
+
+
+def test_ws_lut2_and_ws_opt_are_blackhole_only(monkeypatch):
+    """`ws_lut2` (SFPLUTFP32) and `WS_OPT` stay off on Wormhole so WH kernels are untouched."""
+    from tt_bio import pair_swiglu_ws as PWS
+    monkeypatch.setattr(T, "is_wormhole", lambda: True)
+    with pytest.raises(AssertionError, match="Blackhole-only"):
+        PWS.pair_swiglu(None, None, None, silu_poly=3)
+    seen = {}
+    monkeypatch.setattr(PWS, "_run", lambda *a, **kw: seen.update(defines=a[4]))
+    PWS.pair_swiglu(None, None, None, pack_silu=True, resid=object())
+    keys = {k for k, _ in seen["defines"]}
+    assert not (keys & {"WS_PSILU_NOSTALL", "WS_STAGGER", "WS_MERGE_RD", "WS_RD_PACE", "WS_SILU_LUT2"})
+
+
+def test_dit_cond_l1_cfg_grids_and_guards(monkeypatch):
+    """`dit_cond_l1` picks a kb=2 2D mcast ProgramConfig across BH 11x10/12x10/13x10 grids at B=8 S=512
+    and declines narrow batches, Wormhole, `dit_cond_grid`, and shapes exceeding the 1 MB CB reserve."""
+    import types
+    import ttnn
+
+    def make_dt(gx, gy):
+        dt = object.__new__(T.DiffusionTransformer)
+        dt.atom_level = False
+        dt.dim = 768
+        dt.device = types.SimpleNamespace(compute_with_storage_grid_size=lambda: ttnn.CoreCoord(gx, gy))
+        return dt
+
+    def fake_s(b, s, d=768):
+        return types.SimpleNamespace(dtype=ttnn.bfloat16, shape=(b, s, d), padded_shape=(b, s, d))
+
+    monkeypatch.setattr(T, "is_wormhole", lambda: False)
+    monkeypatch.setattr(T, "_l1_fits", lambda nbytes, mult=1.0, reserve=0:
+                        (nbytes / 120) * mult + reserve <= 1461760)
+    with T.levers("dit_cond_l1,adaln_mod"):
+        for gx, gy, exp_gx in ((11, 10, 8), (12, 10, 12), (13, 10, 12)):
+            cfg = make_dt(gx, gy)._cond_l1_cfg(fake_s(8, 512))
+            assert cfg is not None
+            assert cfg.in0_block_w == 2
+            assert int(cfg.compute_with_storage_grid_size.x) == exp_gx
+            assert int(cfg.compute_with_storage_grid_size.y) == gy
+            assert cfg.per_core_M % cfg.out_subblock_h == 0
+            assert cfg.per_core_N % cfg.out_subblock_w == 0
+        # Narrower batches and oversized wide shapes decline cleanly
+        assert make_dt(12, 10)._cond_l1_cfg(fake_s(1, 512)) is None
+        assert make_dt(12, 10)._cond_l1_cfg(fake_s(8, 384)) is None
+        assert make_dt(12, 10)._cond_l1_cfg(fake_s(8, 768)) is None
+        monkeypatch.setattr(T, "is_wormhole", lambda: True)
+        assert make_dt(12, 10)._cond_l1_cfg(fake_s(8, 512)) is None
+    monkeypatch.setattr(T, "is_wormhole", lambda: False)
+    with T.levers("dit_cond_l1,dit_cond_grid,adaln_mod"):
+        assert make_dt(12, 10)._cond_l1_cfg(fake_s(8, 512)) is None
