@@ -34,7 +34,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--batch", type=int, default=8)
     ap.add_argument("--pairs", type=int, default=4)
-    ap.add_argument("--mode", choices=("triatt_end_l1", "gmv_cache", "both"), required=True)
+    ap.add_argument("--mode", choices=("triatt_end_l1", "gmv_cache", "both", "ws_single"), required=True)
     ap.add_argument("--l1-outs", default="qgb")
     ap.add_argument("--quiet-wait", type=int, default=900)
     ap.add_argument("--lock", default="/tmp/bzg-timing.lock")
@@ -98,12 +98,26 @@ def main() -> int:
             gmv_hits[1] += 1
         return v
 
+    from tt_bio import pair_swiglu_ws as PWS
+    ws_calls = {"hsplit3d": 0, "ws3d": 0}
+    _hs, _ws = PWS.pair_swiglu_hsplit, T.ws_swiglu
+
+    def hs_count(x, *k, **kw):
+        ws_calls["hsplit3d"] += len(x.shape) == 3
+        return _hs(x, *k, **kw)
+
+    def ws_count(x, *k, **kw):
+        ws_calls["ws3d"] += len(x.shape) == 3
+        return _ws(x, *k, **kw)
+    PWS.pair_swiglu_hsplit, T.ws_swiglu = hs_count, ws_count
+
     use_tal1 = a.mode in ("triatt_end_l1", "both")
     use_gmv = a.mode in ("gmv_cache", "both")
 
     def apply_arm(b: int):
         TL.L1_OUTS = a.l1_outs if (b and use_tal1) else None
         ttnn.get_memory_view = cached_gmv if (b and use_gmv) else orig_gmv
+        model._levers = set(boltz2.BH_LEVERS_NORMAL) | ({"ws_single", "ws_hsplit"} if (b and a.mode == "ws_single") else set())
 
     def run(b: int):
         torch.manual_seed(0)
@@ -133,6 +147,7 @@ def main() -> int:
         out[f"tl_stats_{'AB'[b]}"] = [x - y for x, y in zip(TL.STATS, tl0)]
         out[f"tst_stats_{'AB'[b]}"] = [x - y for x, y in zip(TST.STATS, tst0)]
     out["gmv_misses_hits"] = list(gmv_hits)
+    out["ws_calls_3d"] = dict(ws_calls)
     out["coords_equal"] = all(torch.equal(x, y) for x, y in zip(ref[0], ref[1]))
     out["max_abs_diff"] = round(max(float((x - y).abs().max().item()) for x, y in zip(ref[0], ref[1])), 6)
     out["all_finite_A"] = all(bool(torch.isfinite(x).all()) for x in ref[0])

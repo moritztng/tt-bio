@@ -832,6 +832,8 @@ _FAST_MODE = False
 #                   the sum rounds at t's magnitude as before, once per chunk instead of once per add.
 #   ws_resid2       with ws_resid and ws_chain, where the weights take n > 1 hidden chunks: the last chunk adds z and
 #                   the chain's partial sum into its fp32 dest, so z + t rounds once and the residual add_ pass goes.
+#   ws_single       transition_ws on the single track's 3-D s too: transition_s plus its residual run as the one
+#                   swiglu program (`ws_hsplit` where the hidden takes several chunks) instead of six ops. GATED.
 #   ws_hsplit       with transition_ws, an add_to_input transition whose weights take n > 1 hidden chunks runs as ONE
 #                   program (`pair_swiglu_ws.pair_swiglu_hsplit`): groups of n cores, chunk j resident on core j, the
 #                   LayerNorm once, the normed row relayed and fc3's float32 partial passed core to core, z added in
@@ -1154,7 +1156,7 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
           "trimul_t2w", "narrow_bw16", "ws_l1dest", "opm_jd", "trimul_gin_hifi2", "trimul_gin_b8",
           "ef2_bit_draw", "ef2_pair_init", "ef2_lm_combine", "ef2_relpos_lookup",
           "ef2_atom_ffn_split", "dit_hifi2", "dit_qsplit", "dit_qbox", "dit_mask_bf16", "dit_mask_chain", "dit_mask_mcast", "dit_kv_res", "dit_mask_dest", "dit_bias8", "dit_adaln_m5", "trimul_t1b8", "trimul_t1_c256", "trimul_t1_c384", "trimul_t1_c320", "trimul_t1_c448", "trimul_t1_c512",
-          "dit_shoist", "triatt_ln", "apb_ln", "ws_lofi", "ws_lut2", "ws_chain", "ws_resid2", "ws_hsplit", "dit_kc", "dit_mask16", "trimul_sig6", "trimul_sig_lut2", "trimul_t1_lut2z", "trimul_gin_fuse",
+          "dit_shoist", "triatt_ln", "apb_ln", "ws_lofi", "ws_lut2", "ws_chain", "ws_resid2", "ws_hsplit", "ws_single", "dit_kc", "dit_mask16", "trimul_sig6", "trimul_sig_lut2", "trimul_t1_lut2z", "trimul_gin_fuse",
           "dit_cond_jit", "relp_gather", "apb_cat", "dit_qkvf", "trimul_bres", "atomp_dev", "ie_dev", "lm_qk_chain",
           "lm_gate_ng", "lm_sdpa_stock", "lm_ln_stock", "lm_k64", "lm_linear", "triatt_hifi2", "dit_cond_jcat", "triatt_lofi", "triatt_k1", "ef2_atom_rope", "trunk_hifi2", "dit_sigf32",
           "triatt_ln_b8", "triatt_ln_b8g", "trimul_t1w8", "atom_l1", "trimul_gin_w8", "dit_l1", "opm_b8cfg", "trimul_bres_bh", "ws_psilu",
@@ -1189,7 +1191,7 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
 # trunk_trace changes no arithmetic -- a replay is the captured program on new input-buffer contents --
 # so it owes a digest comparison rather than a fold grade. It is named here so that it stays out of
 # every shared --fast set until RFD4's own set asks for it.
-UNGRADED_LEVERS = frozenset({"atom_mod", "triatt_tail_pg", "trimul_t1b8_near", "pwa_mm_hifi3", "atom_ws", "atom_gres", "trunk_trace", "triatt_tail_zt", "triatt_sdpa_tail", "triatt_head_groups", "triatt_tail_free", "dit_z16", "dit_bf16", "atom_kvcat", "bres_ta_hifi3", "pz_device", "trimul_b8in", "inproj_k6", "inproj_split", "dit_bpad", "atom_mm16", "triatt_tail_bias", "dit_cond_hifi2", "ws_ln", "dit_fuse",
+UNGRADED_LEVERS = frozenset({"ws_single", "atom_mod", "triatt_tail_pg", "trimul_t1b8_near", "pwa_mm_hifi3", "atom_ws", "atom_gres", "trunk_trace", "triatt_tail_zt", "triatt_sdpa_tail", "triatt_head_groups", "triatt_tail_free", "dit_z16", "dit_bf16", "atom_kvcat", "bres_ta_hifi3", "pz_device", "trimul_b8in", "inproj_k6", "inproj_split", "dit_bpad", "atom_mm16", "triatt_tail_bias", "dit_cond_hifi2", "ws_ln", "dit_fuse",
                              "pair_mm", "ref_memo", "trimul_t2m", "edm_device", "ws_l1acc", "pib_where", "relp_host", "trimul_t2w",
                              "narrow_bw16", "ws_l1dest", "trimul_gin_hifi2", "trimul_gin_b8",
                              "ef2_bit_draw", "ef2_pair_init", "ef2_lm_combine",
@@ -16494,7 +16496,8 @@ def _dit_transition_sharded(a, w_sw, w_gt, w_ab, w_ba, ckc, w3=None, out_fn=None
 def _ws_applies(x, ckc) -> bool:
     """`transition_ws` is on and this pair input can take it: 4-D bf16, no tape, and not where the
     Wormhole fp32-dest guard is on (the kernel keeps all of K in dest)."""
-    return (lever("transition_ws") and len(x.shape) == 4 and not ops.taping() and x.dtype == ttnn.bfloat16
+    return (lever("transition_ws") and (len(x.shape) == 4 or (len(x.shape) == 3 and lever("ws_single")))
+            and not ops.taping() and x.dtype == ttnn.bfloat16
             and not _dest_guard.tail_exposed(ckc))
 
 
@@ -17563,8 +17566,12 @@ class PairformerLayer(Module):
 
             if SKIP_S_TRACK == "trans":
                 return s, z
-            s_update = self.transition_s(s if self.s_fp32 else self._s_compute(s), mask=trans_mask_s)
-            s = self._s_residual(s, s_update)
+            if (lever("ws_single") and trans_mask_s is None and not self.s_fp32_residual
+                    and s.dtype == ttnn.bfloat16 and not ops.taping()):
+                s = self.transition_s(s, add_to_input=True)
+            else:
+                s_update = self.transition_s(s if self.s_fp32 else self._s_compute(s), mask=trans_mask_s)
+                s = self._s_residual(s, s_update)
             _layer_tap("s_transition", s)
         return s, z
 
