@@ -13,8 +13,8 @@ KDIR = Path(T.__file__).resolve().parent / "kernels" / "trimul_t2_zgate"
 
 def _aiclk():
     try:
-        from tt_bio import diag
-        return diag.aiclk(0)
+        from perf.bzg_kl_trimul.roofline_probe import clk
+        return clk()
     except Exception:
         return None
 
@@ -132,12 +132,18 @@ def _time_fn(dev, fn, warm=15, reps=150):
 
 def main():
     os.environ["TT_BIO_FAST"] = "0"
-    TT.set_perf_profile("normal")
-    dev = TT.init_device()
+    from tt_bio import boltz2
+    dev = TT.get_device()
     grid = tuple(TT.COMPUTE_GRID_MAIN)
     S, C = 512, 128
     eps = 1e-5
     torch.manual_seed(42)
+
+    with TT.lever_scope(set(boltz2.BH_LEVERS_NORMAL)):
+        _run(dev, grid, S, C, eps)
+
+
+def _run(dev, grid, S, C, eps):
 
     # Test with realistic non-zero mean + variance (Boltz-2 pair rep has mean ~0.3-1.5, std ~1-3)
     x_t = (torch.randn(1, S, S, C) * 1.4 + 0.5).to(torch.bfloat16)
