@@ -126,7 +126,8 @@ def main() -> int:
             if name == "base":
                 base_got = got
             else:
-                out["parity"]["gfold_vs_base_update"] = rel(got - base_got, base_got - host(z0).reshape(got.shape))
+                z0h = host(z0).reshape(got.shape)
+                out["parity"]["gfold_vs_base_update"] = rel(got - z0h, base_got - z0h)
             ttnn.deallocate(z)
             r = got = None
         print(json.dumps(out["parity"]), flush=True)
