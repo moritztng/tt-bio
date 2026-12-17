@@ -29,6 +29,18 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[2]
 
 
+def a2t_sparse_state() -> dict:
+    """Lever flag plus every live diffusion runtime cache's a2t_sparse entry (None when the lever is off)."""
+    import gc
+
+    from tt_bio.tenstorrent import TorchWrapper, lever
+
+    caches = [o._runtime_cache for o in gc.get_objects()
+              if isinstance(o, TorchWrapper) and "a2t_sparse" in getattr(o, "_runtime_cache", {})]
+    vals = [c["a2t_sparse"] is not None for c in caches]
+    return {"lever": lever("dit_sparse_a2t"), "caches": len(caches), "set": any(vals) or lever("dit_sparse_a2t")}
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--width", type=int, default=8)
@@ -203,6 +215,10 @@ def main() -> int:
         r.pop("_next")
         r["digests"], r["plddt"] = wf.result()
         rec["warmup"].append(r)
+        if w == 0:
+            rec["a2t_sparse"] = a2t_sparse_state()
+            if rec["a2t_sparse"]["set"]:
+                raise SystemExit(f"dit_sparse_a2t is ON: {rec['a2t_sparse']}")
         print(
             f"[warm {w}] {r['s_per_fold']:.4f} s/fold  wall={r['wall_s']:.3f}s  "
             f"aiclk={r['aiclk_median']}  load={r['loadavg'][0]}  dg={r['digests'][0]}",
