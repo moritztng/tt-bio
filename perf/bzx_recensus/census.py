@@ -104,7 +104,7 @@ def main() -> int:
                 else:
                     k0 = "dit/atom_dec" if seen.get("enc") else "dit/atom_enc"
                     seen["enc"] = not seen.get("enc")
-            key = f"diff/{key0}" if f"{B2}:AtomDiffusion.sample" in stack and "AtomDiffusion" not in k0 else k0
+            key = f"diff/{k0}" if f"{B2}:AtomDiffusion.sample" in stack and "AtomDiffusion" not in k0 else k0
             sync()
             t0, c0, n0 = time.perf_counter(), time.thread_time(), cnt["n"]
             stack.append(k0)
