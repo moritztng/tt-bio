@@ -10,7 +10,7 @@
 set -u
 ROW=${ROW:-/home/ttuser/bzg/bzg-dh2-grade}; T=$ROW/tt-bio
 PY=${PY:-/home/ttuser/bzg/env/bin/python}
-CHIP=${CHIP:-28}; REP=${REP:-2}; PAIRS=${PAIRS:-4}
+CHIP=${CHIP:-28}; REP=${REP:-2}; PAIRS=${PAIRS:-4}; START=${START:-1}
 TAG=${TAG:-g1}; LEV=${LEV:-+dit_cond_grid}
 OUT=${OUT:-$ROW/timing4}; mkdir -p "$OUT"
 cd "$T" || exit 1
@@ -52,7 +52,7 @@ leg() {  # leg <name> <levers>
   log "leg $name rc=$? load $(load)"
 }
 
-for p in $(seq 1 $PAIRS); do
+for p in $(seq $START $PAIRS); do
   [ -s "$OUT/STOPPED" ] && { log "STOPPED: $(cat $OUT/STOPPED)"; break; }
   (
     exec 8> /tmp/bzg-timing.lock
@@ -74,7 +74,9 @@ def cell(path, B):
     d = json.load(open(path))
     for c in d["cells"]:
         if c["B"] == B:
-            return c["s_per_fold"], c["aiclk"]["median"]
+            # aiclk is keyed by device id, so the median lives one level down (it read
+            # "MISSING 'median'" on a run whose legs were both on disk)
+            return c["s_per_fold"], min(v["median"] for v in c["aiclk"].values())
     raise KeyError(f"{path}: no B={B}")
 for B in (8, 1):
     ds = []
