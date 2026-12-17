@@ -27,6 +27,7 @@ void kernel_main() {
     constexpr uint32_t TR = get_compile_time_arg_val(1);    // 1: transpose each tilized tile, 0: write it as is
     constexpr uint32_t X8 = get_compile_time_arg_val(2);    // 1: in_cb is bfp8, so srcA switches format per stage
     constexpr uint32_t O8 = get_compile_time_arg_val(3);    // 1: out_cb is bfp8 (`pair_x8t`), so the packer switches too
+    constexpr uint32_t TZ = get_compile_time_arg_val(4);    // tiles per tilize_block (lever `pbk_tz8`: 8, stock: 1)
     const uint32_t nunits = get_arg_val<uint32_t>(0);
     constexpr uint32_t in_cb = tt::CBIndex::c_0, rm_cb = tt::CBIndex::c_1, t_cb = tt::CBIndex::c_2;
     constexpr uint32_t out_cb = tt::CBIndex::c_16;
@@ -66,13 +67,13 @@ void kernel_main() {
         constexpr bool tr = TR && !(ABL & 8);
         constexpr uint32_t tz_cb = tr ? t_cb : out_cb;
         if constexpr (X8) reconfig_data_format_srca(rm_cb);
-        tilize_init(rm_cb, 8, tz_cb);
-        for (uint32_t i = 0; i < 32; i += 8) {
-            cb_wait_front(rm_cb, 8);
-            cb_reserve_back(tz_cb, 8);
-            tilize_block(rm_cb, 8, tz_cb);
-            cb_push_back(tz_cb, 8);
-            cb_pop_front(rm_cb, 8);
+        tilize_init(rm_cb, TZ, tz_cb);
+        for (uint32_t i = 0; i < 32; i += TZ) {
+            cb_wait_front(rm_cb, TZ);
+            cb_reserve_back(tz_cb, TZ);
+            tilize_block(rm_cb, TZ, tz_cb);
+            cb_push_back(tz_cb, TZ);
+            cb_pop_front(rm_cb, TZ);
         }
         tilize_uninit(rm_cb, tz_cb);
         if constexpr (!tr) continue;

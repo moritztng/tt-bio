@@ -11,6 +11,13 @@ import ttnn
 from tt_bio import tenstorrent as T
 
 
+@pytest.fixture(autouse=True)
+def _q64_on():
+    """The plan is lever-gated (`apb_q64`), so the test turns it on explicitly."""
+    with T.levers(T._LEVERS | {"apb_q64"}):
+        yield
+
+
 class _Dev:
     def __init__(self, arch, x=13, y=10):
         self._arch, self._g = arch, ttnn.CoreCoord(x, y)

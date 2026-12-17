@@ -1148,6 +1148,8 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
            "triatt_head_groups", "triatt_tail_free", "small_mm",
            "apb_qkvg", "dit_q128", "pz_rows_dev", "trimul_t1_il4", "trimul_t1_il4g", "trimul_t2_wmc", "ws_hsplit_wmc", "ws_hsplit_seed", "ws_hsplit_mmred", "triatt_tail_wmc", "triatt_tail_zt",
            "dit_mmgate", "triatt_tail_t_pipe", "apb_sdpa", "apb_qkvf", "triatt_stream", "triatt_pack_grid", "triatt_tail_pg",
+           # bzg-kl-tail: B=8 trunk long-tail levers, each gating one site so a grade can bisect them.
+           "apb_q64", "msa_slice", "pwa_wt", "s_l1", "pbk_tz8", "mg_bind",
            "pwa_heads", "pwa_mm_hifi3", "pair_recycle", "triatt_sdpa_tail",
            "pair_ln", "pair_ln_hm", "apb_qkvf_bf16")
 # Named but in no shared mode set until their fold grade puts them in one. ESMFold2's own --fast set
@@ -3767,7 +3769,7 @@ def _sdpa32_chunks(dev, B: int, heads: int, n: int, apb_bf16: bool = False):
     k_chunk = 32 if dev.arch() == ttnn.Arch.WORMHOLE_B0 and not (lever("dit_kc") or lever("dit_kl1")) else big
     # Blackhole pairformer APB (B=1, H=16, n<=768): q_chunk=64 fills 64-96 cores unboxed with the
     # same k_chunk (bit-exact) and avoids box-split's extra dispatch/synchronization overhead.
-    if apb_bf16 and dev.arch() != ttnn.Arch.WORMHOLE_B0 and big == 256 and n <= 768:
+    if apb_bf16 and lever("apb_q64") and dev.arch() != ttnn.Arch.WORMHOLE_B0 and big == 256 and n <= 768:
         return 64, k_chunk, (g.x, g.y), None
     cores = g.x * g.y
 
@@ -15983,7 +15985,7 @@ class AttentionPairBias(Module):
         x = self._gres(o, o_weight, gres, self.compute_kernel_config,
                        bool(getattr(self.compute_kernel_config, "fp32_dest_acc_en", False)))
         if x is None:
-            l1_s_out = (not is_wormhole() and len(s.shape) == 3 and not self.token_dit
+            l1_s_out = (lever("s_l1") and not is_wormhole() and len(s.shape) == 3 and not self.token_dit
                         and int(o.shape[0]) * int(o.shape[1]) <= 1024)
             out_mc = ttnn.L1_MEMORY_CONFIG if (l1_o and (self.atom_level or l1_s_out)) else None
             x = ttnn.linear(
@@ -16846,7 +16848,7 @@ class Transition(Module):
             # element of 1.9M by 9.5e-7 (pair 736, b8fid_check --repeat 3, deterministic either way).
             ckc = self.compute_kernel_config
             fc3_mc = (ttnn.L1_MEMORY_CONFIG
-                      if (not is_wormhole() and not ops.taping() and len(x.shape) == 3
+                      if (lever("s_l1") and not is_wormhole() and not ops.taping() and len(x.shape) == 3
                           and _tape_mc == ttnn.L1_MEMORY_CONFIG
                           and int(x.shape[0]) * int(x.shape[1]) <= 1024)
                       else ttnn.DRAM_MEMORY_CONFIG)
@@ -19457,9 +19459,11 @@ class PairWeightedAveraging(Module):
         if (_PWA_CMAJOR and self.head_dim == S
                 and 3 * blk * H * S * int(mc.shape[-1]) * 2 <= PWA_DEPTH_BUDGET_BYTES):
             w_cat = ws if isinstance(ws, ttnn.Tensor) else ttnn.concat(list(ws), dim=0)
-            wt = self._fused_weights_t(packed)
-            reps = wt if blk == 1 else [ttnn.repeat(w, (blk, 1, 1)) for w in wt]
-            parts = [self._heads_cmajor(mc if rows <= blk else mc[r:min(r + blk, rows)], w_cat, reps, lin)
+            wt = (self._fused_weights_t(packed) if lever("pwa_wt")
+                  else [ttnn.unsqueeze(ttnn.transpose(w, -2, -1), 0) for w in packed])
+            reps = wt if (blk == 1 and lever("pwa_wt")) else [ttnn.repeat(w, (blk, 1, 1)) for w in wt]
+            parts = [self._heads_cmajor(mc if (rows <= blk and lever("pwa_wt")) else mc[r:min(r + blk, rows)],
+                                        w_cat, reps, lin)
                      for r in range(0, rows, blk)]
             if reps is not wt:
                 for w in reps:
@@ -19715,7 +19719,7 @@ class PairWeightedAveraging(Module):
                 PWA_FUSED_STATS[0] += 1
                 if ws:
                     return self._heads_fused(mc, ws, packed)
-                own = (token_weights(as_tensor=True) if self._batch_head_weights()
+                own = (token_weights(as_tensor=lever("pwa_wt")) if self._batch_head_weights()
                        else [token_weight(i) for i in range(self.n_heads)])
                 try:
                     return self._heads_fused(mc, own, packed)
@@ -20737,7 +20741,7 @@ class MSA(Module):
         # in PairWeightedAveraging and msa_transition is per-row along dim 1, and OuterProductMean
         # zeroes/drops tail rows. Slicing before the MSA blocks avoids 32x wasted PWA + transition
         # work when n_msa is small (or tile-aligned, leaving OPM's contraction axis unpadded).
-        if (not ops.taping() and isinstance(n_msa, int)
+        if (lever("msa_slice") and not ops.taping() and isinstance(n_msa, int)
                 and 0 < n_msa < int(m.shape[1])
                 and (n_msa <= OPM_SMALL_DEPTH_MAX or n_msa % 32 == 0)
                 and msa_mask is not None and tuple(msa_mask.shape) == (int(m.shape[1]), 1, 1)):

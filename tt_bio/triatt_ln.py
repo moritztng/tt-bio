@@ -471,7 +471,8 @@ def _launch(x, w, ln_w, ln_b, outs, grid, ckc, eps, H, MT, tag, plan, cols=None,
                                      cols, hm, mb, mcast, r_pace, bg_cpu)
     addrs = (x.buffer_address(), w.buffer_address(), ln_w.buffer_address(), ln_b.buffer_address(),
              *(o.buffer_address() for o in outs))
-    pd = MG.bound_descriptor(entry, addrs)
+    from .tenstorrent import lever as _lever
+    pd = MG.bound_descriptor(entry, addrs) if _lever("mg_bind") else None
     fresh = pd is None
     if fresh:
         reader, writer, _ = entry["kernels"]
@@ -488,7 +489,7 @@ def _launch(x, w, ln_w, ln_b, outs, grid, ckc, eps, H, MT, tag, plan, cols=None,
         for o in outs:
             ttnn.deallocate(o)
         return _reject("cb_clash", x)
-    if fresh:
+    if fresh and _lever("mg_bind"):
         MG.remember_bound(entry, addrs, pd)
     STATS[0] += 1
     if H:
