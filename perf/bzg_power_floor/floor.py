@@ -284,9 +284,9 @@ def run_abba(a) -> int:
         rr = subprocess.run(["flock", "-w", "300", "/tmp/bzg-reset.lock", "tt-smi", "-r", str(a.chip)],
                             env={k: v for k, v in os.environ.items() if k != "TT_VISIBLE_DEVICES"},
                             capture_output=True, text=True)
-        if rr.returncode != 0:
-            print(f"RESET FAILED before leg {i}: {rr.stdout[-500:]} {rr.stderr[-500:]}", file=sys.stderr, flush=True)
-            return 5
+        # on .33 tt-smi resets the chip, then exits 1 re-discovering the box (dead chip 8 reads 0xffffffff); the
+        # leg's idle_W shows whether the reset took
+        print(f"reset chip {a.chip} before leg {i}: rc={rr.returncode}", flush=True)
         cache = out.parent / f"metal-cache-{arm}-c{a.chip}"
         cache.mkdir(parents=True, exist_ok=True)
         env = dict(os.environ, TT_VISIBLE_DEVICES=str(a.chip), TT_BIO_LEASE_CARDS=str(a.chip),
