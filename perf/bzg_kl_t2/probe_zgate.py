@@ -188,7 +188,7 @@ def _run(dev, grid, S, C, eps):
         for ten in (wp_f, wg_f, bp_f, bg_f):
             dst.append(ttnn.from_torch(ten, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev))
 
-    ckc = (ttnn.MathFidelity.HiFi4, True, False, True, False)
+    ckc = (ttnn.MathFidelity.HiFi4, False, True, False)
 
     # 1. Baseline shipping T2
     z_ship = ttnn.from_torch(z_t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev)
