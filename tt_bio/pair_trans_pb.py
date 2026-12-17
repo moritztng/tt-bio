@@ -25,10 +25,10 @@ W_MCAST = True
 STAGGER = True
 HM_SPLIT = None
 HM_U_STRIDE = 17
-B_MODE = 1          # 0=interleaved 1x4, 1=in-DST gate (no cb_fc2), 2=interleaved 2x2
-FC3_SEP = 0         # 0=seed_res in DST (no cb_fc3), 1=batched fc3 + add_tiles
+B_MODE = 0          # 0=interleaved 1x4, 1=in-DST gate (no cb_fc2), 2=interleaved 2x2
+FC3_SEP = 1         # 0=seed_res in DST (no cb_fc3), 1=batched fc3 + add_tiles
 MM2X2_FC3 = 0
-LN1P = 1            # 0=2-pass LN, 1=1-pass + in-DST affine, 2=1-pass + batched affine
+LN1P = 2            # 0=2-pass LN, 1=1-pass + in-DST affine, 2=1-pass + batched affine
 SQ_BF16 = 1         # 0=fp32 cb_tmp, 1=bf16 cb_tmp
 ALL_BF16 = 1        # 1=all intermediate CBs bf16 (zero reconfig_data_format when w12/w3 are bf16)
 W1_HALF = 1         # 1=w1 pre-scaled by 0.5 (4-instr/row pipelined SFPLUTFP32 SiLU)
@@ -355,6 +355,7 @@ def pair_trans_pb(
     resid: bool = True,
     pb=None,
     pb_l1: bool = True,
+    lofi: bool = False,
 ):
     """Fused Transition(z) (+ optional APB._pair_bias)."""
     from .tenstorrent import _PAIR_L1_CONSUMER_RESERVE, _l1_bank_share, is_wormhole
@@ -415,10 +416,11 @@ def pair_trans_pb(
     w1_half = int(W1_HALF)
     fast_rsqrt = int(FAST_RSQRT)
     base_fid = _fid_name(fidelity)
+    fc_default = "LoFi" if lofi else base_fid
     gate_fid = _fid_name(GATE_FID)
-    fc1_fid = _fid_name(FC1_FID or base_fid)
-    fc2_fid = _fid_name(FC2_FID or base_fid)
-    fc3_fid = _fid_name(FC3_FID or base_fid)
+    fc1_fid = _fid_name(FC1_FID or fc_default)
+    fc2_fid = _fid_name(FC2_FID or fc_default)
+    fc3_fid = _fid_name(FC3_FID or fc_default)
     pb_fid = _fid_name(PB_FID)
     mean_fid = _fid_name(MEAN_FID)
 
