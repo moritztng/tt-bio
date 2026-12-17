@@ -4775,15 +4775,7 @@ class AtomDiffusion(Module):
         network_condition_kwargs: dict,
         during_device=None,
     ):
-        batch, device = noised_atom_coords.shape[0], noised_atom_coords.device
-
-        if isinstance(sigma, float):
-            sigma = torch.full((batch,), sigma, device=device)
-
-        padded_sigma = rearrange(sigma, "b -> b 1 1")
-
-        r_noisy = self.c_in(padded_sigma) * noised_atom_coords
-        times = self.c_noise(sigma)
+        padded_sigma, r_noisy, times = self._precondition(noised_atom_coords, sigma)
 
         if self.use_tenstorrent:
             # forward_traced replays a captured ttnn trace of the per-step DiT
@@ -4797,26 +4789,7 @@ class AtomDiffusion(Module):
             r_update = _fn(
                 r=r_noisy,
                 times=times,
-                s_inputs=network_condition_kwargs["s_inputs"],
-                s_trunk=network_condition_kwargs["s_trunk"],
-                q=network_condition_kwargs["diffusion_conditioning"]["q"],
-                c=network_condition_kwargs["diffusion_conditioning"]["c"],
-                bias_encoder=network_condition_kwargs["diffusion_conditioning"][
-                    "atom_enc_bias"
-                ],
-                bias_token=network_condition_kwargs["diffusion_conditioning"][
-                    "token_trans_bias"
-                ],
-                bias_decoder=network_condition_kwargs["diffusion_conditioning"][
-                    "atom_dec_bias"
-                ],
-                keys_indexing=network_condition_kwargs["diffusion_conditioning"][
-                    "to_keys"
-                ].keywords["indexing_matrix"],
-                mask=network_condition_kwargs["feats"]["atom_pad_mask"],
-                atom_to_token=network_condition_kwargs["feats"][
-                    "atom_to_token"
-                ],
+                **self._device_conditioning(network_condition_kwargs),
                 **({"during_device": during_device} if self._diffusion_trace and during_device is not None else {}),
             )
         else:
@@ -4825,12 +4798,30 @@ class AtomDiffusion(Module):
                 times=times,
                 **network_condition_kwargs,
             )
+        return self._denoised(padded_sigma, noised_atom_coords, r_update)
 
-        denoised_coords = (
+    def _precondition(self, noised_atom_coords, sigma):
+        batch, device = noised_atom_coords.shape[0], noised_atom_coords.device
+        if isinstance(sigma, float):
+            sigma = torch.full((batch,), sigma, device=device)
+        padded_sigma = rearrange(sigma, "b -> b 1 1")
+        return padded_sigma, self.c_in(padded_sigma) * noised_atom_coords, self.c_noise(sigma)
+
+    def _denoised(self, padded_sigma, noised_atom_coords, r_update):
+        return (
             self.c_skip(padded_sigma) * noised_atom_coords
             + self.c_out(padded_sigma) * r_update
         )
-        return denoised_coords
+
+    @staticmethod
+    def _device_conditioning(kw):
+        dc = kw["diffusion_conditioning"]
+        return dict(
+            s_inputs=kw["s_inputs"], s_trunk=kw["s_trunk"], q=dc["q"], c=dc["c"],
+            bias_encoder=dc["atom_enc_bias"], bias_token=dc["token_trans_bias"], bias_decoder=dc["atom_dec_bias"],
+            keys_indexing=dc["to_keys"].keywords["indexing_matrix"],
+            mask=kw["feats"]["atom_pad_mask"], atom_to_token=kw["feats"]["atom_to_token"],
+        )
 
     def sample_schedule(self, num_sampling_steps=None):
         num_sampling_steps = default(num_sampling_steps, self.num_sampling_steps)
@@ -5181,6 +5172,111 @@ class AtomDiffusion(Module):
         if set_schedule:
             set_schedule(None)
         return dict(sample_atom_coords=atom_coords, diff_token_repr=token_repr)
+
+    def sample_lanes(self, lanes: list, num_sampling_steps=None, progress_fn=None):
+        """Several cross-fold batches (each one `sample(**batch)` would take), denoised in lockstep on their own
+        DiT lanes, so the device replays one lane's step while the host runs another lane's sampler (the
+        rigid align and update consume the step's output, so a single batch leaves the device idle for them).
+
+        Per lane this is `sample` exactly: the same arithmetic in the same order, and the same RNG draws, each
+        lane starting from the RNG state `sample` would start from (lanes after the first replay it). The
+        device program per lane is the same width-W trace a lone batch replays. Unsteered, trace on, one sample
+        per structure: what `forward_many` hands it. Returns one `sample` output per lane."""
+        assert self.use_tenstorrent and self._diffusion_trace, "sample_lanes: the traced device sampler"
+        for b in lanes:
+            st = b["steering_args"]
+            assert not any(st[k] for k in ("fk_steering", "physical_guidance_update", "contact_guidance_update")), \
+                "sample_lanes: unsteered batches only"
+        n_steps = default(num_sampling_steps, self.num_sampling_steps)
+        sigmas = self.sample_schedule(n_steps)
+        gammas = torch.where(sigmas > self.gamma_min, self.gamma_0, 0.0)
+        steps = [(sm.item(), st.item(), g.item()) for sm, st, g in zip(sigmas[:-1], sigmas[1:], gammas[1:])]
+        sched = [self.c_noise(torch.full((1,), sm * (1 + g)))[0].item() for sm, _, g in steps]
+        step_scale = self.step_scale
+        _sds = os.environ.get("TT_BIO_SHARED_DRAW_SEED")
+        if _sds:
+            torch.manual_seed(int(_sds))
+        rng0 = torch.get_rng_state()
+        models = getattr(self, "_lane_models", None) or [self.score_model]
+        while len(models) < len(lanes):
+            models.append(self.score_model.lane())
+        self._lane_models = models
+
+        def draw(L, fn):
+            torch.set_rng_state(L["rng"])
+            out = fn()
+            L["rng"] = torch.get_rng_state()
+            return out
+
+        state = []
+        for b, m in zip(lanes, models):
+            am = b["atom_mask"]
+            shape = (*am.shape, 3)
+            L = dict(model=m, mask=am, rows=int(am.shape[0]), shape=shape, rng=rng0.clone(), pending=None,
+                     cond=self._device_conditioning(b))
+            L["coords"] = draw(L, lambda: sigmas[0] * torch.randn(shape, device=self.device))
+            L["w"] = None
+            if self.alignment_reverse_diff:
+                _am_f = am.float()
+                if not torch.any(_am_f.sum(dim=-1) < (shape[-1] + 1)):
+                    _w = (_am_f * _am_f).unsqueeze(-1)
+                    L["w"] = (_w, _w.sum(dim=-2, keepdim=True))
+            m.set_time_schedule(sched)
+            state.append(L)
+
+        def noisy_input(L, sigma_tm, gamma):
+            t_hat = sigma_tm * (1 + gamma)
+            noise_var = self.noise_scale**2 * (t_hat**2 - sigma_tm**2)
+            coords = L["coords"]
+            with serial_host():
+                random_R, random_tr = draw(L, lambda: compute_random_augmentation(
+                    L["rows"], device=coords.device, dtype=coords.dtype))
+                coords = coords - coords.mean(dim=-2, keepdims=True)
+                coords = rotate_points(coords, random_R) + random_tr
+            eps = draw(L, lambda: sqrt(noise_var) * torch.randn(L["shape"], device=self.device))
+            return t_hat, coords + eps
+
+        # Prime every lane (conditioning, lazy caches, input buffers) before any lane captures: a trace replays
+        # over the DRAM that was free at its capture, which must not hold another lane's persistent state.
+        for L in state:
+            t_hat = steps[0][0] * (1 + steps[0][2])
+            _, r0, times0 = self._precondition(L["coords"], t_hat)
+            L["model"].prime_traced(r0, times0, **L["cond"])
+
+        def finish(L):
+            t_hat, sigma_t, padded_sigma, noisy = L["pending"]
+            denoised = self._denoised(padded_sigma, noisy, L["model"].collect_traced(L["handle"]))
+            if self.alignment_reverse_diff:
+                with torch.autocast("cuda", enabled=False):
+                    noisy = weighted_rigid_align(noisy.float(), denoised.float(), L["mask"].float(),
+                                                 L["mask"].float(), precomputed_w=L["w"])
+                noisy = noisy.to(denoised)
+            denoised_over_sigma = (noisy - denoised) / t_hat
+            L["coords"] = noisy + step_scale * (sigma_t - t_hat) * denoised_over_sigma
+            L["pending"] = None
+
+        with torch.no_grad():
+            for step_idx, (sigma_tm, sigma_t, gamma) in enumerate(steps):
+                if progress_fn and step_idx % 10 == 0:
+                    progress_fn("diffusion", step=step_idx, total=len(steps))
+                for L in state:
+                    if L["pending"] is not None:
+                        finish(L)
+                    t_hat, noisy = noisy_input(L, sigma_tm, gamma)
+                    padded_sigma, r_noisy, times = self._precondition(noisy, t_hat)
+                    L["handle"] = L["model"].launch_traced(r_noisy, times, **L["cond"])
+                    L["pending"] = (t_hat, sigma_t, padded_sigma, noisy)
+            for L in state:
+                finish(L)
+        torch.set_rng_state(state[0]["rng"])
+        outs = []
+        for L in state:
+            _write_sample_digest(L["coords"], L["rows"])
+            L["model"].set_time_schedule(None)
+            if L["model"] is not self.score_model:   # the first lane is reset with the module, like `sample`'s
+                L["model"].reset_static_cache()
+            outs.append(dict(sample_atom_coords=L["coords"], diff_token_repr=None))
+        return outs
 
     def loss_weight(self, sigma):
         return (sigma**2 + self.sigma_data**2) / ((sigma * self.sigma_data) ** 2)
@@ -6385,19 +6481,32 @@ class Boltz2(nn.Module):
                        and not bool(k["feats"].get("template_force", torch.zeros(1)).any()) for k in kws)
             assert free, "forward_many: contact or template constraints need per-fold guidance"
             steer["contact_guidance_update"] = False
-        batch = dict(k0, steering_args=steer)
-        batch.update(
-            s_trunk=stack([k["s_trunk"] for k in kws]),
-            s_inputs=stack([k["s_inputs"] for k in kws]),
-            atom_mask=stack([k["atom_mask"] for k in kws]),
-            feats={n: stack([k["feats"][n] for k in kws]) for n in ("atom_pad_mask", "atom_to_token")},
-            diffusion_conditioning=dict(
-                to_keys=keys,
-                **{n: stack([c[n] for c in conds])
-                   for n in ("q", "c", "atom_enc_bias", "atom_dec_bias", "token_trans_bias")}),
-        )
+        def stacked(ks):
+            cs = [k["diffusion_conditioning"] for k in ks]
+            return dict(
+                k0, steering_args=steer,
+                s_trunk=stack([k["s_trunk"] for k in ks]),
+                s_inputs=stack([k["s_inputs"] for k in ks]),
+                atom_mask=stack([k["atom_mask"] for k in ks]),
+                feats={n: stack([k["feats"][n] for k in ks]) for n in ("atom_pad_mask", "atom_to_token")},
+                diffusion_conditioning=dict(
+                    to_keys=keys,
+                    **{n: stack([c[n] for c in cs])
+                       for n in ("q", "c", "atom_enc_bias", "atom_dec_bias", "token_trans_bias")}),
+            )
+
+        # diff_lanes: an even batch of >= 4 folds rolls out as two half-batches in lockstep, one replaying on the
+        # device while the other's sampler runs on the host (`sample_lanes`); per half the same work and draws as
+        # that half alone.
+        half = len(kws) // 2
         with torch.autocast("cuda", enabled=False):
-            out = self.structure_module.sample(**batch)
+            if tenstorrent.lever("diff_lanes") and len(kws) % 2 == 0 and half >= 2 and self.structure_module._diffusion_trace:
+                lanes = self.structure_module.sample_lanes(
+                    [stacked(kws[:half]), stacked(kws[half:])], num_sampling_steps=k0.get("num_sampling_steps"),
+                    progress_fn=k0.get("progress_fn"))
+                out = {n: (torch.cat([o[n] for o in lanes]) if lanes[0][n] is not None else None) for n in lanes[0]}
+            else:
+                out = self.structure_module.sample(**stacked(kws))
         results = []
         for b, run in enumerate(runs):
             # Each fold's confidence head starts from a clean cache, as it does after `forward`'s reset.
