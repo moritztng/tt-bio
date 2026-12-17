@@ -114,7 +114,8 @@ def main() -> int:
     ap.add_argument("--gate16", action="store_true",
                     help="lever A (bzg-kl-tln2): base vs the gate packed bf16 (triatt_ln_b8g off) on the live call, ABAB")
     ap.add_argument("--ln1p", action="store_true",
-                    help="lever B (bzg-kl-tln2): base vs one-pass LN statistics (TL.LN1P) on the live call, ABAB, with "
+                    help="lever B (bzg-kl-tln2): base vs one-pass LN statistics (TL.LN1P, only in commit 6719eee37a; measured "
+                         "+0.044 ms/call and taken back out) on the live call, ABAB, with "
                          "every arm's outputs graded against a float64 reference of the same call")
     ap.add_argument("--quick", action="store_true",
                     help="base and base_again only: time the call the fold built (A/B a lever set via TT_BIO_LEVERS)")
@@ -213,7 +214,7 @@ def main() -> int:
         if a.ln1p:
             ref["outs"] = fp64_ref(args)
             out["mu_over_std"] = ref["mu_over_std"]
-        saved = {k: getattr(TL, k) for k in KNOBS}
+        saved = {k: getattr(TL, k, None) for k in KNOBS}
         orig = list(args)
         base_host = None
         for name, knobs in settings:

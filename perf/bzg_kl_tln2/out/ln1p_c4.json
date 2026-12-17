@@ -1,0 +1,170 @@
+{
+ "chip": 4,
+ "B": 1,
+ "burn_s": 4.0,
+ "limits": {
+  "power1_max_W": 130.0
+ },
+ "started": "2026-12-17T10:22:25Z",
+ "rows": [
+  {
+   "setting": "base",
+   "knobs": {},
+   "rel_rms_vs_fp64": [
+    0.008215,
+    0.006799,
+    0.00837,
+    0.006608,
+    0.002287
+   ],
+   "bit_exact_vs_base": true,
+   "calls": 8000,
+   "ms_per_call": 0.5006,
+   "n": 47,
+   "W_mean": 130.4,
+   "W_p90": 145.0,
+   "W_max": 149.0,
+   "frac_above_pmax": 0.745,
+   "aiclk_med": 1187,
+   "aiclk_mean": 1184.6,
+   "aiclk_min": 1162,
+   "I_mean": 182.2,
+   "T_max": 57.2,
+   "V_mean": 731.3,
+   "mJ_per_call": 65.28,
+   "s_per_fold_at_560": 0.2804
+  },
+  {
+   "setting": "ln1p",
+   "knobs": {
+    "LN1P": "True"
+   },
+   "rel_rms_vs_fp64": [
+    0.008159,
+    0.006761,
+    0.008309,
+    0.006519,
+    0.00254
+   ],
+   "bit_exact_per_out": [
+    false,
+    false,
+    false,
+    false,
+    false
+   ],
+   "bit_exact_vs_base": false,
+   "rel_rms_vs_base": [
+    0.00447,
+    0.004006,
+    0.004883,
+    0.003528,
+    0.001971
+   ],
+   "calls": 7344,
+   "ms_per_call": 0.5447,
+   "n": 57,
+   "W_mean": 130.1,
+   "W_p90": 145.0,
+   "W_max": 147.0,
+   "frac_above_pmax": 0.684,
+   "aiclk_med": 1200,
+   "aiclk_mean": 1201.7,
+   "aiclk_min": 1193,
+   "I_mean": 174.2,
+   "T_max": 58.6,
+   "V_mean": 747.5,
+   "mJ_per_call": 70.87,
+   "s_per_fold_at_560": 0.3051
+  },
+  {
+   "setting": "base_again",
+   "knobs": {},
+   "rel_rms_vs_fp64": [
+    0.008215,
+    0.006799,
+    0.00837,
+    0.006608,
+    0.002287
+   ],
+   "bit_exact_per_out": [
+    true,
+    true,
+    true,
+    true,
+    true
+   ],
+   "bit_exact_vs_base": true,
+   "rel_rms_vs_base": [
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0
+   ],
+   "calls": 8000,
+   "ms_per_call": 0.5009,
+   "n": 46,
+   "W_mean": 122.9,
+   "W_p90": 143.0,
+   "W_max": 149.0,
+   "frac_above_pmax": 0.457,
+   "aiclk_med": 1187.0,
+   "aiclk_mean": 1188.8,
+   "aiclk_min": 1168,
+   "I_mean": 167.9,
+   "T_max": 60.1,
+   "V_mean": 731.6,
+   "mJ_per_call": 61.56,
+   "s_per_fold_at_560": 0.2805
+  },
+  {
+   "setting": "ln1p_again",
+   "knobs": {
+    "LN1P": "True"
+   },
+   "rel_rms_vs_fp64": [
+    0.008159,
+    0.006761,
+    0.008309,
+    0.006519,
+    0.00254
+   ],
+   "bit_exact_per_out": [
+    false,
+    false,
+    false,
+    false,
+    false
+   ],
+   "bit_exact_vs_base": false,
+   "rel_rms_vs_base": [
+    0.00447,
+    0.004006,
+    0.004883,
+    0.003528,
+    0.001971
+   ],
+   "calls": 7344,
+   "ms_per_call": 0.5452,
+   "n": 44,
+   "W_mean": 130.4,
+   "W_p90": 142.0,
+   "W_max": 146.0,
+   "frac_above_pmax": 0.727,
+   "aiclk_med": 1200.0,
+   "aiclk_mean": 1199.7,
+   "aiclk_min": 1193,
+   "I_mean": 178.2,
+   "T_max": 61.0,
+   "V_mean": 739.5,
+   "mJ_per_call": 71.09,
+   "s_per_fold_at_560": 0.3053
+  }
+ ],
+ "mu_over_std": {
+  "max": 0.0963,
+  "p99": 0.0849,
+  "mean": 0.0415
+ }
+}
