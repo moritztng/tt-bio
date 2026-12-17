@@ -1,9 +1,9 @@
 #!/bin/bash
-# bzx-recensus measurement chain, qb2 card 2. One device process at a time; every fold under benchlock.
+# bzx-recensus measurement chain, qb2 card 0 (fleet lease qb2-card0). One device process at a time; every fold under benchlock.
 WT=/home/ttuser/.coworker/wt/bzx-recensus; cd $WT
 O=$WT/perf/bzx_recensus/out; mkdir -p $O
 PY=/home/ttuser/tt-bio-dev/env/bin/python
-export TT_VISIBLE_DEVICES=2 TT_BIO_LEASE_CARDS=2 TT_BIO_LEASE_HOLDER=worker:bzx-recensus
+export TT_VISIBLE_DEVICES=0 TT_BIO_LEASE_CARDS=0 TT_BIO_LEASE_HOLDER=worker:bzx-recensus
 BL=/home/ttuser/.coworker/scripts/benchlock.sh
 export BENCHLOCK_LOAD_WAIT_S=3600
 log() { echo "$(date -u +%FT%TZ) $*" >> $O/chain.log; }
@@ -18,11 +18,11 @@ locked() { local n=$1 tm=$2; shift 2; local i
 X="$PY perf/of3_4xpd/xmodel_ab.py --model boltz2 --tree $WT --size 512"
 C="$PY perf/bzx_recensus/census.py"
 log "chain start pid $$ main $(git rev-parse --short HEAD)"
-locked timed_normal 5400 $X --repeat 4 --label normal --out $O/timed_normal.json
-locked timed_fast 5400 $X --repeat 4 --label fast --fast --out $O/timed_fast.json
-locked census_normal 5400 $C --reps 2 --phase-reps 2 --out $O/census_normal.json
-locked census_fast 5400 $C --fast --reps 2 --phase-reps 2 --out $O/census_fast.json
-locked notrace_normal 5400 $C --no-trace --reps 1 --phase-reps 2 --out $O/notrace_normal.json
-locked abl_rec0 5400 $X --repeat 3 --recycles 0 --label rec0 --out $O/abl_rec0.json
-locked abl_steps100 5400 $X --repeat 3 --steps 100 --label steps100 --out $O/abl_steps100.json
+locked timed_normal 14400 $X --repeat 4 --label normal --out $O/timed_normal.json
+locked timed_fast 14400 $X --repeat 4 --label fast --fast --out $O/timed_fast.json
+locked census_normal 14400 $C --reps 2 --phase-reps 2 --out $O/census_normal.json
+locked census_fast 14400 $C --fast --reps 2 --phase-reps 2 --out $O/census_fast.json
+locked notrace_normal 14400 $C --no-trace --reps 1 --phase-reps 2 --out $O/notrace_normal.json
+locked abl_rec0 14400 $X --repeat 3 --recycles 0 --label rec0 --out $O/abl_rec0.json
+locked abl_steps100 14400 $X --repeat 3 --steps 100 --label steps100 --out $O/abl_steps100.json
 log "chain done"
