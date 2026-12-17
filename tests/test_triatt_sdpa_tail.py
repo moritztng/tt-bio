@@ -76,3 +76,13 @@ def test_zt_r_choices_cut_the_largest_row_range():
     assert zt_r_choices(512, 3, True)[0] == 16
     assert zt_r_choices(512, 16, True)[0] == 16
     assert zt_r_choices(512, 15, False) == (8,)
+
+
+def test_v4_and_dataflow_defaults():
+    assert ST.TAIL_STREAMING == 4
+    assert ST.SUBEXP_MATH_TILES == 6
+    assert ST.QK_SEED_SRCB == 4
+    assert ST.ZT_NCRISC_TILES == 3
+    assert ST.ZIN_PREFETCH is True
+    assert ST.READ_PACE == 8
+
