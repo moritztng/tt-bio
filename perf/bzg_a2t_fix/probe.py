@@ -33,7 +33,7 @@ def sparse_bmm(w, x, starts, k_span, ckc=None, memory_config=ttnn.DRAM_MEMORY_CO
     if MODE == "nosparse":
         return None
     out = _sparse(w, x, starts, k_span, ckc, memory_config)
-    if MODE == "check" and out is not None and not T.CAPTURING[0] and len(LOG) < 40:
+    if MODE.startswith("check") and out is not None and not T.CAPTURING[0] and len(LOG) < 40:
         W = ttnn.to_torch(w).double(); X = ttnn.to_torch(x).double(); O = ttnn.to_torch(out).double()
         ref = torch.matmul(W, X)
         st = ttnn.to_torch(starts).to(torch.int64).flatten()
@@ -46,6 +46,17 @@ def sparse_bmm(w, x, starts, k_span, ckc=None, memory_config=ttnn.DRAM_MEMORY_CO
                 miss += 1
         rel, mx = _rel(O, ref)
         bad_rows = ((O - ref).abs().amax(-1) > 0.05 * (ref.abs().amax() + 1e-9)).nonzero()
+        bt = lambda t: str(t.memory_config().buffer_type).split(".")[-1]  # noqa: E731
+        retry = ""
+        if not rel < 1e-2:
+            xd = ttnn.to_memory_config(x, ttnn.DRAM_MEMORY_CONFIG)
+            wd = ttnn.to_memory_config(w, ttnn.DRAM_MEMORY_CONFIG)
+            o2 = _sparse(wd, xd, starts, k_span, ckc, memory_config)
+            r2, _ = _rel(ttnn.to_torch(o2).double(), ref)
+            o3 = _sparse(w, x, starts, k_span, ckc, memory_config)
+            r3, _ = _rel(ttnn.to_torch(o3).double(), ref)
+            retry = f" retry_dram_operands_rel={r2:.3e} retry_same_operands_rel={r3:.3e}"
+        _say(f"buffers w={bt(w)} x={bt(x)} out={bt(out)} starts={bt(starts)}{retry}")
         LOG.append(("sparse", tuple(W.shape), tuple(X.shape), k_span, rel, mx, miss))
         _say(f"sparse W{tuple(W.shape)} X{tuple(X.shape)} k_span={k_span} rel_l2_f64={rel:.3e} max={mx:.3e} "
              f"window_miss_rows={miss} bad_rows={bad_rows.shape[0]} first={bad_rows[:4].tolist()}")
@@ -68,7 +79,7 @@ def linear(x, w, *a, **kw):
         kw.pop("program_config")
         return _linear(x, w, *a, activation="relu", core_grid=T.CORE_GRID_MAIN, **kw)
     out = _linear(x, w, *a, **kw)
-    if MODE == "check" and not T.CAPTURING[0] and len(LOG) < 40:
+    if MODE.startswith("check") and not T.CAPTURING[0] and len(LOG) < 40:
         pc = kw["program_config"]
         X = ttnn.to_torch(x).double(); Wt = ttnn.to_torch(w).double(); O = ttnn.to_torch(out).double()
         ref = torch.relu(torch.matmul(X, Wt))
