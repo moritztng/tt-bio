@@ -876,8 +876,6 @@ _FAST_MODE = False
 #                   is what the call is bound by on Blackhole: halving it is -0.054 ms a call of 0.252. The cast is
 #                   declined for a bias whose first padded-key column is not a multiple of 16, since bfp8 shares an
 #                   exponent per 16 columns and the -1e9 there would flush its block's real biases to zero.
-#   dit_sdpa_hifi2  the token DiT attention's QK and PV matmuls at HiFi2 (`sdpa32_ckc`). Worth 0.005 ms a call on
-#                   its own and 0.016 behind `dit_bias8`, which takes the bias read off the critical path.
 #   dit_lean        on Blackhole, the token DiT's DRAM-bound projections on blocks that re-read less: dit_gres's two on
 #                   one that reads W once per 8 row tiles at a core's own 3-tile output width, apb_qkvg's at N block 8
 #                   from 1024 rows up (`_DIT_LEAN_BH`), and the Protenix family's hoisted gates written bf16 (the shared
@@ -1142,7 +1140,7 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
           "trimul_t2m", "trimul_t2cm", "dit_fuse", "pair_mm", "ref_memo", "edm_device", "ws_l1acc", "ws_resid", "pib_where", "relp_host",
           "trimul_t2w", "narrow_bw16", "ws_l1dest", "opm_jd", "trimul_gin_hifi2", "trimul_gin_b8",
           "ef2_bit_draw", "ef2_pair_init", "ef2_lm_combine", "ef2_relpos_lookup",
-          "ef2_atom_ffn_split", "dit_hifi2", "dit_qsplit", "dit_qbox", "dit_mask_bf16", "dit_mask_chain", "dit_mask_mcast", "dit_kv_res", "dit_mask_dest", "dit_bias8", "dit_sdpa_hifi2", "dit_adaln_m5", "trimul_t1b8", "trimul_t1_c256", "trimul_t1_c384", "trimul_t1_c320", "trimul_t1_c448", "trimul_t1_c512",
+          "ef2_atom_ffn_split", "dit_hifi2", "dit_qsplit", "dit_qbox", "dit_mask_bf16", "dit_mask_chain", "dit_mask_mcast", "dit_kv_res", "dit_mask_dest", "dit_bias8", "dit_adaln_m5", "trimul_t1b8", "trimul_t1_c256", "trimul_t1_c384", "trimul_t1_c320", "trimul_t1_c448", "trimul_t1_c512",
           "dit_shoist", "triatt_ln", "apb_ln", "ws_lofi", "ws_lut2", "ws_chain", "ws_resid2", "ws_hsplit", "dit_kc", "dit_mask16", "trimul_sig6", "trimul_sig_lut2", "trimul_gin_fuse",
           "dit_cond_jit", "relp_gather", "apb_cat", "dit_qkvf", "trimul_bres", "atomp_dev", "ie_dev", "lm_qk_chain",
           "lm_gate_ng", "lm_sdpa_stock", "lm_ln_stock", "lm_k64", "lm_linear", "triatt_hifi2", "dit_cond_jcat", "triatt_lofi", "triatt_k1", "ef2_atom_rope", "trunk_hifi2", "dit_sigf32",
@@ -1182,7 +1180,7 @@ UNGRADED_LEVERS = frozenset({"atom_mod", "triatt_tail_pg", "trimul_t1b8_near", "
                              "pair_mm", "ref_memo", "trimul_t2m", "edm_device", "ws_l1acc", "pib_where", "relp_host", "trimul_t2w",
                              "narrow_bw16", "ws_l1dest", "trimul_gin_hifi2", "trimul_gin_b8",
                              "ef2_bit_draw", "ef2_pair_init", "ef2_lm_combine",
-                             "ef2_relpos_lookup", "ef2_atom_ffn_split", "dit_hifi2", "dit_qsplit", "dit_qbox", "dit_mask_bf16", "dit_mask_chain", "dit_mask_mcast", "dit_mask_dest", "dit_bias8", "dit_sdpa_hifi2", "dit_adaln_m5",
+                             "ef2_relpos_lookup", "ef2_atom_ffn_split", "dit_hifi2", "dit_qsplit", "dit_qbox", "dit_mask_bf16", "dit_mask_chain", "dit_mask_mcast", "dit_mask_dest", "dit_bias8", "dit_adaln_m5",
                              "trimul_t1b8", "trimul_t1_c256", "trimul_t1_c384", "trimul_t1_c320", "trimul_t1_c448", "trimul_t1_c512",
                              "dit_shoist", "triatt_ln", "apb_ln", "ws_lofi", "ws_lut2", "ws_chain", "ws_resid2", "ws_hsplit", "dit_kc", "dit_mask16", "trimul_sig6", "trimul_sig_lut2", "trimul_gin_fuse",
                              "dit_cond_jit", "relp_gather", "apb_cat", "dit_qkvf", "triatt_hifi2", "dit_cond_jcat",
@@ -3430,18 +3428,6 @@ _ZERO_MASKS_SETTLED = {}  # key -> settled tensor (settle_shape_keyed moves fres
 # -1e4 / sqrt(head_dim), far below any score, and exp sends it to exactly 0.
 _SDPA32_PAD_MASK = -1e4
 _SDPA32_CKC = (ttnn.MathFidelity.HiFi4, False, True, False)
-_SDPA32_CKC_HIFI2 = (ttnn.MathFidelity.HiFi2, False, True, False)
-
-
-def sdpa32_ckc(ckc=None):
-    """The token DiT attention's compute config: `dit_sdpa_hifi2` runs its QK and PV matmuls at HiFi2.
-
-    Both operands are bf16, so HiFi2 drops the low mantissa passes: at the served Boltz-2 shape the op's relative
-    L2 against a float64 reference moves 0.018636 -> 0.019611 (LoFi, for scale, is 0.050862). It only pays once
-    the bias is no longer the limiter: with the bf16 bias it is worth 0.005 ms a call, with `dit_bias8` 0.016.
-    """
-    base = ckc or _SDPA32_CKC
-    return _SDPA32_CKC_HIFI2 if (base is _SDPA32_CKC and lever("dit_sdpa_hifi2")) else base
 
 
 def k1_linear(x, w, bias=None, *, compute_kernel_config, dtype, activation=None):
@@ -3840,7 +3826,7 @@ def _sdpa32(q, k, v, mask, scale: float) -> ttnn.Tensor:
     chunk, k_chunk, grid, boxes = _sdpa32_chunks(dev, int(q.shape[0]), int(q.shape[1]), n)
     out = ttnn.allocate_tensor_on_device(ttnn.Shape([int(q.shape[i]) for i in range(3)] + [int(v.shape[3])]), ttnn.float32,
                                          ttnn.TILE_LAYOUT, dev, ttnn.DRAM_MEMORY_CONFIG)
-    SG.sdpa(dev, q, k, v, mask, out, chunk, k_chunk, grid, sdpa32_ckc(), scale, boxes=boxes,
+    SG.sdpa(dev, q, k, v, mask, out, chunk, k_chunk, grid, _SDPA32_CKC, scale, boxes=boxes,
             pv_l1acc=_sdpa32_pv_l1acc(dev, k_chunk))
     return out
 
@@ -3889,7 +3875,7 @@ def _sdpa32_fused(qkv, mask, scale: float, heads: int, out_dtype=ttnn.float32, c
     out = ttnn.allocate_tensor_on_device(ttnn.Shape([S, 1, n, out_w or w // 3]), out_dtype,
                                          ttnn.TILE_LAYOUT, dev, memory_config or ttnn.DRAM_MEMORY_CONFIG)
     l1acc = _sdpa32_pv_l1acc(dev, k_chunk)
-    SG.sdpa(dev, qkv, qkv, qkv, mask, out, chunk, k_chunk, grid, sdpa32_ckc(ckc), scale,
+    SG.sdpa(dev, qkv, qkv, qkv, mask, out, chunk, k_chunk, grid, ckc or _SDPA32_CKC, scale,
             qkv_fused=heads, boxes=boxes, mask_chain=n >= 512 and lever("dit_mask_chain"),
             mask_mcast=n >= 512 and lever("dit_mask_mcast"),
             pv_l1acc=l1acc, mask_preload=lever("dit_mask_dest") and not l1acc, kv_resident=lever("dit_kv_res"))
