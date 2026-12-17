@@ -64,7 +64,8 @@ FAST_RECIP = 0  # 0=stock 2-NR compat, 1=BH SFPARECIP+1-NR 2-row continuous, 2=S
 # 1 is off by default although its float64 relative error on the op is strictly lower than the stock reciprocal
 # on all 12 smoke shapes: on the 512-token ground-truth grade (44 paired folds, state/bzg/KLSDPA2.md) it costs
 # DockQ -0.0062 CI [-0.0139, -0.0007] and TM -0.0069 CI [-0.0148, -0.0006], both excluding zero. A lower
-# isolated-op error does not imply an equal or better fold.
+# isolated-op error does not imply an equal or better fold. The rest of the schedule is bit-exact and the
+# `triatt_lofi` fidelity lever passes the same grade on its own, so FAST_RECIP is the one thing held back.
 # Largest S the lever serves. On Blackhole at 1024 the unfused SDPA with `triatt_pack_grid` + `triatt_stream` saves more
 # of the fold than this kernel does (state/opendde-v2/WC/ZPASS.md), so BH stops at 512. On Wormhole at S=768
 # L1 headroom shrinks k_buf/R and regresses +11-15 s/fold (pvd-wh-opendde ab-n768-st3/ab-f768-st3), so WH stops at 512 too.
