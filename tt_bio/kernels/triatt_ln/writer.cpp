@@ -32,9 +32,6 @@ inline uint32_t row_of(uint32_t r0, uint32_t i) {
 #ifndef ABL_W
 #define ABL_W 0   // bench-only (triatt_ln.ABL bit 4): skip the DRAM writes
 #endif
-#ifndef WR_PACE
-#define WR_PACE 0 // tiles per noc_async_writes_flushed inside a row (0 = once per row)
-#endif
 #ifndef BG_CPU
 #define BG_CPU 0  // 1: gather HM bias rows via local L1 uint32_t copy instead of NOC read + barrier
 #endif
@@ -93,7 +90,6 @@ void write_heads(uint32_t r0, uint32_t nrows, uint32_t out_cb, uint32_t tb, uint
         uint32_t src = get_read_ptr(out_cb);
         constexpr uint32_t P = MT + HP;
         const uint32_t base = (r / MT) * H * P + r % MT;
-        uint32_t w_inflight = 0;
         for (uint32_t j = 0, n = n0; j < NW && n < n_end; ++j, ++n) {
             if (NQ && j == nq) src = get_read_ptr(hi_cb);
             const uint32_t page = base + (n % H) * P;
@@ -124,9 +120,6 @@ void write_heads(uint32_t r0, uint32_t nrows, uint32_t out_cb, uint32_t tb, uint
                     } else {
                         noc_async_write_page(r, ob, s);
                     }
-            }
-            if constexpr (WR_PACE > 0) {
-                if (++w_inflight == WR_PACE) { noc_async_writes_flushed(); w_inflight = 0; }
             }
         }
         if (HM && hm) {

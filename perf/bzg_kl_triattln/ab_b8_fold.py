@@ -33,8 +33,12 @@ def main() -> int:
     ap.add_argument("--pairs", type=int, default=4)
     ap.add_argument("--quiet-wait", type=int, default=1200)
     ap.add_argument("--max-load", type=float, default=10.0)
-    ap.add_argument("--off-json", default="{}", help="JSON overrides for triatt_ln attrs in OFF arm")
-    ap.add_argument("--on-json", default="{}", help="JSON overrides for triatt_ln attrs in ON arm")
+    ap.add_argument(
+        "--off-json",
+        default='{"SPLIT": 16, "W_MCAST": false, "CMP_BATCH": 1, "R_PACE": 0, "BG_CPU": false}',
+        help="JSON overrides for triatt_ln attrs in OFF arm (default: main PR #55 behavior)",
+    )
+    ap.add_argument("--on-json", default="{}", help="JSON overrides for triatt_ln attrs in ON arm (default: branch defaults)")
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
 
