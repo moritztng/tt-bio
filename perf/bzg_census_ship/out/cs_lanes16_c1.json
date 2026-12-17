@@ -1,0 +1,102 @@
+{
+ "chip": 1,
+ "B": 16,
+ "levers": null,
+ "started": "2026-12-17T19:20:06Z",
+ "cold_s": 62.711,
+ "warm_s": 57.235,
+ "replay_overhead_s": 21.545,
+ "fold": {
+  "wall_s_excl_replay": 57.731,
+  "s_per_fold": 3.6082,
+  "sample_lanes_s": 20.534,
+  "sample_lanes_s_per_fold": 1.2834,
+  "prime_s": 0.465,
+  "prime_s_per_fold": 0.0291,
+  "capture_s": 0.215,
+  "capture_s_per_fold": 0.0134,
+  "steady_s": 19.743,
+  "steady_s_per_fold": 1.2339,
+  "drain_and_other_s": 0.111,
+  "n_lanes": 2,
+  "n_launches": 400,
+  "n_steady_launches": 398,
+  "pair_step_ms_med": 99.322,
+  "lane_step_ms_med": 49.63,
+  "launch_ms_med": 0.809,
+  "launch_h2d_ms_med": 0.736,
+  "launch_exec_ms_med": 0.073,
+  "collect_ms_med": 45.973,
+  "collect_sync_ms_med": 43.221,
+  "collect_totorch_ms_med": 2.329,
+  "host_after_collect_ms_med": 2.74,
+  "loop_gap_ms_med": 0.009,
+  "clk_n": 334,
+  "clk_W_mean": 139.0,
+  "clk_W_p90": 197.0,
+  "clk_W_max": 221.0,
+  "clk_frac_above_pmax": 0.596,
+  "clk_aiclk_med": 1243.0,
+  "clk_aiclk_mean": 1245.3,
+  "clk_aiclk_min": 1200,
+  "clk_I_mean": 185.1,
+  "clk_T_max": 65.3,
+  "clk_V_mean": 753.4
+ },
+ "replays": {
+  "single_lane": {
+   "n": 200,
+   "ms_per_step": 48.442,
+   "clk_n": 178,
+   "clk_W_mean": 130.4,
+   "clk_W_p90": 174.0,
+   "clk_W_max": 196.0,
+   "clk_frac_above_pmax": 0.489,
+   "clk_aiclk_med": 1212.0,
+   "clk_aiclk_mean": 1215.7,
+   "clk_aiclk_min": 1181,
+   "clk_I_mean": 176.4,
+   "clk_T_max": 64.5,
+   "clk_V_mean": 742.4
+  },
+  "alt_lanes": {
+   "n": 200,
+   "ms_per_step": 48.427,
+   "clk_n": 172,
+   "clk_W_mean": 130.0,
+   "clk_W_p90": 170.0,
+   "clk_W_max": 204.0,
+   "clk_frac_above_pmax": 0.529,
+   "clk_aiclk_med": 1218.0,
+   "clk_aiclk_mean": 1216.7,
+   "clk_aiclk_min": 1175,
+   "clk_I_mean": 176.0,
+   "clk_T_max": 64.4,
+   "clk_V_mean": 741.8
+  }
+ },
+ "xfer": {
+  "d2h_from_device_ms": 0.762,
+  "d2h_to_torch_ms": 1.162,
+  "h2d_r_ms": 1.383,
+  "h2d_times_ms": 0.038,
+  "shapes": {
+   "out": [
+    8,
+    4480,
+    3
+   ],
+   "in_r": [
+    8,
+    4480,
+    3
+   ],
+   "rm_in": true
+  }
+ },
+ "residual_bubble_vs_alt_ms": 1.234,
+ "residual_bubble_vs_alt_s_per_fold": 0.0309,
+ "residual_bubble_vs_single_ms": 1.219,
+ "residual_bubble_vs_single_s_per_fold": 0.0305,
+ "finished": "2026-12-17T19:23:26Z"
+}
