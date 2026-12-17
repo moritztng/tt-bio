@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import gc
 import os
 import sys
@@ -289,10 +290,14 @@ WH_LEVERS_FAST = LEVERS_FAST | {"triatt_ln", "apb_ln", "dit_cond_jit", "trimul_s
 BH_LEVERS_NORMAL = LEVERS_NORMAL | {"triatt_tail", "adaln_mod", "transition_ws", "ws_resid", "atom_l1", "dit_qkvf",
                                    "dit_qkvf_h4", "trimul_t2", "trimul_t2_psig", "trimul_sig6", "atom_kvw",
                                    "trimul_x8", "pair_x8t", "triatt_k1", "triatt_ln", "trimul_t1", "trimul_t1_psig",
+                                   "trimul_t1_hrr",
                                    "ws_l1dest", "ws_psilu", "ws_lut2", "dit_shoist", "adaln_at", "triatt_tail_t_pipe",
-                                   "triatt_ln_b8", "triatt_ln_b8g", "transition_b8", "triatt_sdpa_tail", "dit_gres",
+                                   "triatt_ln_b8", "triatt_ln_b8g", "transition_b8", "triatt_sdpa_tail", "triatt_lofi", "dit_gres",
                                    "dit_gres_n3", "dit_qbox", "dit_shard", "dit_fc123g", "atom_mod", "dit_tl1",
-                                   "dit_cond_l1", "dit_act_l1", "pair_ln", "pair_ln_hm", "apb_qkvf_bf16", "ie_dev"}
+                                   "dit_cond_l1", "dit_act_l1", "pair_ln", "pair_ln_hm", "apb_qkvf_bf16", "ie_dev",
+                                   "dit_ew_f32", "dit_cond_sh8", "atom_trans_gres"}
+# dit_sparse_a2t is out of the Blackhole normal set: it collapses 3 of 11 cropped 512-token inputs (9LV4_512,
+# 9TY2_512, 9W3L_512 pLDDT 0.90 -> 0.41 on every seed and chip, state/bzg/MAINGRADE.md) and is a wrong transform.
 # atom_l1 + dit_chunk + dit_fc123g + dit_hifi2 + dit_mask8 + dit_shard + small_mm (f_h2 stack, with _dit_fc123g_kb
 # L1-budget K-block sizing so 5-sample BH diffusion fits at bw=2 <= 900 KB): clean p150a 512 x 1 fast, 4 in-process
 # pairs at AICLK 1350 MHz, -0.716 s (-6.9%) median (bh_p150a_ab/f_h2, spd-m-boltz2-7, 2026-12-09). 43/44-fold fast
@@ -485,6 +490,18 @@ def random_rotations(n: int, dtype=None, device=None, generator=None) -> torch.T
     return quaternion_to_matrix(quaternions)
 
 
+def rotate_points(x, R):
+    """`torch.bmm(x, R)` for [B, N, 3] points and [B, 3, 3] rotations, as `bmm(R^T, x^T)^T`: the same products summed
+    in the same order (bit-identical), but the [B, N, 3] form sends MKL a 3-wide output it handles ~3x slower.
+    Measured on .33 at B=8, N=4128, loadavg 33: 0.354 -> 0.167 ms on one thread, 0.180 -> 0.095 ms on two,
+    `.contiguous()` included so every later reduction sees the layout it always saw. Two of these run on the
+    critical path of every diffusion step; served B=8 cfcb_512, 4 in-process ABBA pairs a chip, AICLK median
+    1225-1243 MHz: -0.022 / -0.004 s a fold (chips 6 / 7), digest unchanged (bzg-kl-diff4, 2026-12-17)."""
+    if x.ndim != 3 or R.ndim != 3 or x.shape[-1] != 3 or x.is_cuda:
+        return torch.bmm(x, R)
+    return torch.bmm(R.transpose(1, 2), x.transpose(1, 2)).transpose(1, 2).contiguous()
+
+
 def compute_random_augmentation(multiplicity, s_trans=1.0, device=None, dtype=torch.float32):
     R = random_rotations(multiplicity, dtype=dtype, device=device)
     random_trans = torch.randn((multiplicity, 1, 3), dtype=dtype, device=device) * s_trans
@@ -576,7 +593,7 @@ def weighted_rigid_align(true_coords, pred_coords, weights, mask, precomputed_w=
         U_scaled = U.clone()
         U_scaled[:, :, -1] *= det.unsqueeze(-1)
         rot_matrix = torch.bmm(U_scaled, Vt).to(dtype=original_dtype)
-        return torch.bmm(true_coords_centered, rot_matrix.transpose(1, 2)) + pred_centroid
+        return rotate_points(true_coords_centered, rot_matrix.transpose(1, 2)) + pred_centroid
 
     cov_matrix = torch.einsum(
         "... n i, ... n j -> ... i j", weights * pred_coords_centered, true_coords_centered
@@ -4512,7 +4529,7 @@ class TemplateV2Module(nn.Module):
         self.u_proj = nn.Linear(template_dim, token_z, bias=False)
         _, _, PairformerNoSeqModule_, _ = _get_pytorch_modules()
         self.pairformer = (
-            tenstorrent.PairformerModule(2, 32, 4, None, None, False)
+            tenstorrent.PairformerModule(2, 32, 4, None, None, False, mask01=True)
             if use_tenstorrent
             else PairformerNoSeqModule_(
                 template_dim,
@@ -4959,7 +4976,7 @@ class AtomDiffusion(Module):
                     )
                     eps = None
                 atom_coords = atom_coords - atom_coords.mean(dim=-2, keepdims=True)
-                atom_coords = torch.bmm(atom_coords, random_R) + random_tr
+                atom_coords = rotate_points(atom_coords, random_R) + random_tr
                 if (
                     steering_args["physical_guidance_update"]
                     or steering_args["contact_guidance_update"]
@@ -5134,7 +5151,9 @@ class AtomDiffusion(Module):
                         token_repr = token_repr[resample_indices]
 
             if self.alignment_reverse_diff:
-                with torch.autocast("cuda", enabled=False), serial_host():
+                with torch.autocast("cuda", enabled=False), (
+                    serial_host() if rows == 1 else contextlib.nullcontext()
+                ):
                     atom_coords_noisy = weighted_rigid_align(
                         atom_coords_noisy.float(),
                         atom_coords_denoised.float(),
@@ -5402,7 +5421,7 @@ class ConfidenceModule(nn.Module):
         pairformer_args["v2"] = True
         _, PairformerModule_, _, _ = _get_pytorch_modules()
         self.pairformer_stack = (
-            tenstorrent.PairformerModule(8, 32, 4, 24, 16, True)
+            tenstorrent.PairformerModule(8, 32, 4, 24, 16, True, mask01=True)
             if use_tenstorrent
             else PairformerModule_(
                 token_s,
@@ -5663,7 +5682,7 @@ class AffinityModule(nn.Module):
         _, _, PairformerNoSeqModule_, _ = _get_pytorch_modules()
         self.pairformer_stack = (
             tenstorrent.PairformerModule(
-                pairformer_args["num_blocks"], 32, 4, None, None, False, affinity=True
+                pairformer_args["num_blocks"], 32, 4, None, None, False, affinity=True, mask01=True
             )
             if use_tenstorrent
             else PairformerNoSeqModule_(token_z, **pairformer_args)
@@ -6019,6 +6038,7 @@ class Boltz2(nn.Module):
                 avg_n_heads=8,
                 tri_att_head_dim=32,
                 tri_att_n_heads=4,
+                mask01=True,
             )
             if use_tenstorrent
             else MSAModule_(
@@ -6040,6 +6060,7 @@ class Boltz2(nn.Module):
             else tenstorrent.PairformerModule(
                 64, 32, 4, 24, 16, True,
                 tri_att_sdpa_hifi=tenstorrent.triatt_sdpa_hifi_site("boltz2.trunk"),
+                mask01=True,
             )
             if use_tenstorrent
             else PairformerModule_(token_s, token_z, **pairformer_args)

@@ -47,6 +47,12 @@
 #ifndef TAIL_MATH_APPROX
 #define TAIL_MATH_APPROX 1
 #endif
+#ifndef EXP_CONT
+#define EXP_CONT 0
+#endif
+#ifndef FAST_RECIP
+#define FAST_RECIP 0
+#endif
 
 #if defined(ARCH_BLACKHOLE) && defined(PERSISTENT_MASK) && defined(QK_MASK_PRELOAD) && defined(QK_SEED_SRCB) && \
     defined(TRIATT_STREAMING) && (TAIL_STREAMING == 4)
@@ -55,6 +61,62 @@ template <uint32_t Sq_chunk_t>
 inline void st_v4_pack_recip_block() {
     using namespace ckernel;
     const uint32_t base = get_dest_buffer_base();
+#if FAST_RECIP > 0
+    // Blackhole hardware SFPARECIP (7-bit seed) + 1 (or 2) Newton-Raphson steps, 2-row interleaved
+    // to hide MAD latency, with continuous DST stepping across all Sq_chunk_t tiles (no per-tile CFG stalls).
+    // Softmax row-sum >= 1.0 always (exp(max - max) = 1.0), so no 0/inf/NaN guard is needed.
+    TT_SETC16(DEST_TARGET_REG_CFG_MATH_Offset_ADDR32, base);
+    TTI_STALLWAIT(p_stall::STALL_SFPU, p_stall::CFGEXU);
+    TTI_SETRWC(p_setrwc::CLR_NONE, 0, 0, 0, 0, p_setrwc::SET_D);
+    const sfpi::vFloat two = 2.0f;
+#pragma GCC unroll 0
+    for (uint32_t tf = 0; tf < Sq_chunk_t * 2; ++tf) {
+        sfpi::vFloat in0 = sfpi::dst_reg[0];
+        sfpi::vFloat in1 = sfpi::dst_reg[2];
+        sfpi::vFloat y0 = sfpi::approx_recip(in0);
+        sfpi::vFloat y1 = sfpi::approx_recip(in1);
+        sfpi::vFloat nin0 = -in0;
+        sfpi::vFloat nin1 = -in1;
+        sfpi::vFloat t0 = nin0 * y0 + two;
+        sfpi::vFloat t1 = nin1 * y1 + two;
+        y0 = y0 * t0;
+        y1 = y1 * t1;
+#if FAST_RECIP >= 2
+        t0 = nin0 * y0 + two;
+        t1 = nin1 * y1 + two;
+        y0 = y0 * t0;
+        y1 = y1 * t1;
+#endif
+        sfpi::dst_reg[0] = y0;
+        sfpi::dst_reg[2] = y1;
+
+        sfpi::vFloat in2 = sfpi::dst_reg[4];
+        sfpi::vFloat in3 = sfpi::dst_reg[6];
+        sfpi::vFloat y2 = sfpi::approx_recip(in2);
+        sfpi::vFloat y3 = sfpi::approx_recip(in3);
+        sfpi::vFloat nin2 = -in2;
+        sfpi::vFloat nin3 = -in3;
+        sfpi::vFloat t2 = nin2 * y2 + two;
+        sfpi::vFloat t3 = nin3 * y3 + two;
+        y2 = y2 * t2;
+        y3 = y3 * t3;
+#if FAST_RECIP >= 2
+        t2 = nin2 * y2 + two;
+        t3 = nin3 * y3 + two;
+        y2 = y2 * t2;
+        y3 = y3 * t3;
+#endif
+        sfpi::dst_reg[4] = y2;
+        sfpi::dst_reg[6] = y3;
+
+        math::inc_dst_addr<8>();
+        math::inc_dst_addr<8>();
+        math::inc_dst_addr<8>();
+        math::inc_dst_addr<8>();
+    }
+    TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::WAIT_SFPU);
+    math::clear_dst_reg_addr();
+#else
     for (uint32_t j = 0; j < Sq_chunk_t; ++j) {
         TT_SETC16(DEST_TARGET_REG_CFG_MATH_Offset_ADDR32, (j << 6) + base);
         TTI_STALLWAIT(p_stall::STALL_SFPU, p_stall::CFGEXU);
@@ -79,6 +141,30 @@ inline void st_v4_pack_recip_block() {
         TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::WAIT_SFPU);
         math::clear_dst_reg_addr();
     }
+#endif
+}
+
+inline void st_v4_pack_exp_run_range(uint32_t j_start, uint32_t j_end) {
+#if EXP_CONT
+    using namespace ckernel;
+    const uint32_t base = get_dest_buffer_base();
+    TT_SETC16(DEST_TARGET_REG_CFG_MATH_Offset_ADDR32, (j_start << 6) + base);
+    TTI_STALLWAIT(p_stall::STALL_SFPU, p_stall::CFGEXU);
+    TTI_SETRWC(p_setrwc::CLR_NONE, 0, 0, 0, 0, p_setrwc::SET_D);
+    const uint32_t reps = 2 * (j_end - j_start);
+    for (uint32_t r = 0; r < reps; ++r) {
+        lltt::replay(0, 32);
+    }
+    TTI_SFPNOP;
+    TTI_SFPSHFT2(p_sfpu::LREG2, p_sfpu::LREG14, p_sfpu::LREG4, 5);
+    TTI_SFPNOP;
+    TTI_SFPSHFT2(p_sfpu::LREG3, p_sfpu::LREG14, p_sfpu::LREG4, 5);
+    TTI_SFPNOP;
+    TTI_SFPNOP;
+    TTI_SETRWC(p_setrwc::CLR_NONE, 0, 0, 0, 0, p_setrwc::SET_D);
+#else
+    st_pack_exp_run_range(j_start, j_end);
+#endif
 }
 #endif
 #ifdef TRISC_MATH
@@ -135,6 +221,21 @@ inline void st_v4_math_exp_run_range(uint32_t j_start, uint32_t j_end) {
     // restore .dest.incr = 2 before running SFPLOADMACRO replay.
     st_v4_math_exp_addrmod_init();
     TTI_SETRWC(p_setrwc::CLR_NONE, 0, 0, 0, 0, p_setrwc::SET_D);
+#if EXP_CONT
+    math::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(j_start);
+    TTI_STALLWAIT(p_stall::STALL_SFPU, p_stall::CFGEXU);
+    const uint32_t reps = 2 * (j_end - j_start);
+    for (uint32_t r = 0; r < reps; ++r) {
+        lltt::replay(0, 32);
+    }
+    TTI_SFPNOP;
+    TTI_SFPSHFT2(p_sfpu::LREG2, p_sfpu::LREG14, p_sfpu::LREG4, 5);
+    TTI_SFPNOP;
+    TTI_SFPSHFT2(p_sfpu::LREG3, p_sfpu::LREG14, p_sfpu::LREG4, 5);
+    TTI_SFPNOP;
+    TTI_SFPNOP;
+    TTI_SETRWC(p_setrwc::CLR_NONE, 0, 0, 0, 0, p_setrwc::SET_D);
+#else
     for (uint32_t j = j_start; j < j_end; ++j) {
         if (j > j_start) {
             TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::WAIT_SFPU);
@@ -151,6 +252,7 @@ inline void st_v4_math_exp_run_range(uint32_t j_start, uint32_t j_end) {
         TTI_SFPNOP;
         TTI_SETRWC(p_setrwc::CLR_NONE, 0, 0, 0, 0, p_setrwc::SET_D);
     }
+#endif
     // Stall SYNC (as well as CFG) on WAIT_SFPU so tile_regs_commit()'s SEMPOST(MATH_PACK)
     // cannot fire before TRISC_MATH's final EXP tile finishes in SFPU.
     TTI_STALLWAIT(p_stall::STALL_CFG | p_stall::STALL_SYNC, p_stall::WAIT_SFPU);
@@ -365,7 +467,7 @@ void sdpa_tail_v4_step(
                 // PACK: wait for MATH SUB+EXP(0..M-1), run EXP(M..sbw-1) (overlapped with MATH's next SUB),
                 // release SFPU immediately back to MATH, then 1x blocked QKT pack + sbw sumpacks.
                 PACK((st_pack_wait_for_math_sfpu()));
-                PACK((st_pack_exp_run_range(M, sbw)));
+                PACK((st_v4_pack_exp_run_range(M, sbw)));
                 PACK(TTI_STALLWAIT(p_stall::STALL_PACK | p_stall::STALL_SYNC, p_stall::WAIT_SFPU));
                 PACK((t6_semaphore_post<p_stall::NONE>(semaphore::UNPACK_OPERAND_SYNC)));
                 PACK((llk_pack_mop_config<false, false, false>(cb_qkt_im, sbw)));
