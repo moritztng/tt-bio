@@ -1309,14 +1309,22 @@ class Host:
     def marked_bad(self, card) -> str | None:
         """The mark that takes `card` out of service (BAD_MARKS), or None. A host that does not
         answer reads as unmarked: the leg then meets the same lost connection and is retried."""
-        local = LOCAL_BLOCKS / f"cardblock-{self.name}-{card}"
+        # `card` is the UMD / PCI-order index (TT_VISIBLE_DEVICES, chipN.BAD); a cardblock names the
+        # /dev/tenstorrent node, which differs on qb1 (UMD 1 is node 2). Checking the UMD index there ran
+        # release legs on dirty qb1 node 2 for hours on 12-17 and starved chip_recover of the lock.
+        node = ("n=$(for d in /sys/class/tenstorrent/tenstorrent!*; do echo \"$(basename \"$(readlink -f "
+                f"\"$d/device\")\") ${{d##*!}}\"; done | sort | awk 'NR == {int(card) + 1} {{print $2}}'); "
+                f"n=${{n:-{card}}}")
+        r = self.ssh(f"{node}; echo node=$n; for f in {BAD_MARKS[0].format(card=card)} "
+                     f"~/.coworker/state/cardblock-{self.name}-$n; do [ -e \"$f\" ] && echo \"$f\"; done; true",
+                     capture_output=True, timeout=120)
+        out = (r.stdout or "").split() if r.returncode == 0 else []
+        n = next((w[5:] for w in out if w.startswith("node=")), str(card))
+        local = LOCAL_BLOCKS / f"cardblock-{self.name}-{n}"
         if local.exists():
             return str(local)
-        marks = " ".join(m.format(card=card, host=self.name) for m in BAD_MARKS)
-        r = self.ssh(f"for f in {marks}; do [ -e \"$f\" ] && echo \"$f\"; done; true",
-                     capture_output=True, timeout=120)
-        found = (r.stdout or "").split()
-        return found[0] if r.returncode == 0 and found else None
+        found = [w for w in out if not w.startswith("node=")]
+        return found[0] if found else None
 
     def card_dead(self, card) -> str | None:
         """Why `card` failed CARD_PROBE_TRIES probes in a row, or None once one passes."""
