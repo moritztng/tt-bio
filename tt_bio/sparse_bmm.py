@@ -105,13 +105,13 @@ def _cb_raw(idx: int, core_grid, page_bytes: int):
     return ttnn.CBDescriptor(total_size=page_bytes, core_ranges=core_grid, format_descriptors=[fmt])
 
 
-def _build(dev, B: int, Mt: int, Kt: int, Nt: int, nb: int, w, x, starts, out, ckc):
+def _build(dev, B: int, W_B: int, Mt: int, Kt: int, Nt: int, nb: int, w, x, starts, out, ckc):
     num_units = B * Mt * (Nt // nb)
     core_grid, genq_ct, rd_rt, cp_rt, wr_rt = _assign_units(dev, num_units)
     acc = lambda t: list(ttnn.TensorAccessorArgs(t).get_compile_time_args())  # noqa: E731
     src = ttnn.KernelDescriptor.SourceType.FILE_PATH
 
-    rd_ct = [Mt, Kt, Nt, nb] + acc(w) + acc(x) + acc(starts) + genq_ct
+    rd_ct = [Mt, Kt, Nt, nb, W_B] + acc(w) + acc(x) + acc(starts) + genq_ct
     wr_ct = [Nt, nb] + acc(out) + genq_ct
     cp_ct = [nb] + genq_ct
 
@@ -154,17 +154,17 @@ def _build(dev, B: int, Mt: int, Kt: int, Nt: int, nb: int, w, x, starts, out, c
 
 def sparse_bmm(w: ttnn.Tensor, x: ttnn.Tensor, starts: ttnn.Tensor, k_span: int,
                compute_kernel_config=None, memory_config=ttnn.DRAM_MEMORY_CONFIG):
-    """Compute `Out[B, M, N] = W[B, M, K] @ X[B, K, N]` reading only `[k_start, k_start + k_span)`."""
+    """Compute `Out[B, M, N] = W[W_B, M, K] @ X[B, K, N]` (`W_B in {1, B}`) over `[k_start, k_start + k_span)`."""
     if (w.dtype != ttnn.bfloat16 or x.dtype != ttnn.bfloat16
             or w.layout != ttnn.TILE_LAYOUT or x.layout != ttnn.TILE_LAYOUT
             or w.memory_config().memory_layout != ttnn.TensorMemoryLayout.INTERLEAVED
             or x.memory_config().memory_layout != ttnn.TensorMemoryLayout.INTERLEAVED
             or len(w.shape) != 3 or len(x.shape) != 3
-            or int(w.shape[0]) != int(x.shape[0]) or int(w.shape[2]) != int(x.shape[1])):
+            or int(w.shape[0]) not in (1, int(x.shape[0])) or int(w.shape[2]) != int(x.shape[1])):
         STATS[1] += 1
         return None
-    B, M, K = (int(d) for d in w.shape)
-    N = int(x.shape[2])
+    W_B, M, K = (int(d) for d in w.shape)
+    B, _, N = (int(d) for d in x.shape)
     if M % TILE or K % TILE or N % TILE or k_span <= 0 or k_span > K // TILE:
         STATS[1] += 1
         return None
@@ -173,12 +173,12 @@ def sparse_bmm(w: ttnn.Tensor, x: ttnn.Tensor, starts: ttnn.Tensor, k_span: int,
     dev = w.device()
     out = ttnn.allocate_tensor_on_device(ttnn.Shape([B, M, N]), ttnn.bfloat16, ttnn.TILE_LAYOUT, dev, memory_config)
     fid = getattr(compute_kernel_config, "math_fidelity", ttnn.MathFidelity.HiFi4)
-    key = (_dev_key(dev), B, Mt, Kt, Nt, nb, int(starts.shape[-1]), fid, genq.compact(),
+    key = (_dev_key(dev), B, W_B, Mt, Kt, Nt, nb, int(starts.shape[-1]), fid, genq.compact(),
            w.memory_config().buffer_type, x.memory_config().buffer_type,
            starts.memory_config().buffer_type, memory_config.buffer_type)
     entry = _CACHE.get(key)
     if entry is None:
-        entry = _CACHE[key] = _build(dev, B, Mt, Kt, Nt, nb, w, x, starts, out, compute_kernel_config)
+        entry = _CACHE[key] = _build(dev, B, W_B, Mt, Kt, Nt, nb, w, x, starts, out, compute_kernel_config)
     cr_rd = [w.buffer_address(), x.buffer_address(), starts.buffer_address(), int(k_span)]
     cr_wr = [out.buffer_address()]
     cr_cp = [int(k_span)]
