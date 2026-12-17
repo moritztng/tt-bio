@@ -198,6 +198,17 @@ NESSO_REVISION = "v1.0.0"      # not `main`: main carries only a config.json
 # row loses its pin or a new unpinned third-party repo is added.
 ESMFOLD2_REPO = "biohub/ESMFold2"
 ESMFOLD2_FAST_REPO = "biohub/ESMFold2-Fast"
+#: ESMFold2.1 (2026-11-30). Upstream retrained ONLY the confidence head, to stop pLDDT being
+#: confident on disordered regions. Verified here rather than taken from the model card: streaming
+#: both repos' shards in lockstep and hashing every tensor, 1695 of 1791 tensors in shard 1 are
+#: byte-identical to ESMFold2 and the 96 that differ are all `confidence_head.*` (1141 of 1237 and
+#: the same 96 for the Fast pair); shards 2-6 identical by LFS sha256; the configs differ only in
+#: `inference_num_steps`, which tt-bio sets from the CLI. See scripts/hub_shard_tensor_diff.py.
+#:
+#: These are separate model ids on purpose. `esmfold2` and `esmfold2-fast` keep the checkpoints
+#: above, so no result anyone has already published under those ids moves.
+ESMFOLD2_21_REPO = "biohub/ESMFold2.1"
+ESMFOLD2_21_FAST_REPO = "biohub/ESMFold2.1-Fast"
 RFD4_REPO = "nvidia/RFD4-Proteina"
 MOL1_REPO = "RUIMA294264/Mol-1"
 #: The ESM-2 650M Nesso-1 conditions on (tt_bio/nesso1_input.py). The hub now redirects it to
@@ -208,6 +219,8 @@ CELLGEMMA_REPO = "google/cellgemma-e4b"
 HF_REVISIONS = {
     ESMFOLD2_REPO: "8fc3ff471022fdce52c77030685eb775de0c00a3",
     ESMFOLD2_FAST_REPO: "c6c7958d63f5f2f1f0fed0bb9462316f8ccceea6",
+    ESMFOLD2_21_REPO: "af73f4eb996c88c0ffdfab1e20a7e7488fc53ec2",
+    ESMFOLD2_21_FAST_REPO: "7ccf7ba3d0b8fbd7833fa90461635b743d5a378a",
     "biohub/ESMC-6B": "45b0fa5d7fb06faefbd5e3b89bdcef35d564e79a",
     MOL1_REPO: "1ee94bcc3e56c7aa7d2bcb831810b5ce3c359cf4",
     "biohub/esmc-300m-2024-12": "7f10b20ae75017b2dbc884070e03434515709a8d",
@@ -379,11 +392,21 @@ _ROWS: tuple[Artifact, ...] = (
              repo=ESMFOLD2_REPO, approx_bytes=1352914698),
     Artifact("esmfold2-fast", ("esmfold2-fast",), "hf-repo", "MIT (Biohub)",
              repo=ESMFOLD2_FAST_REPO, approx_bytes=751619276),
-    # Both ESMFold2 variants read the CCD molecule dict out of biohub/ESMFold2
-    # (_vendor/esm/models/esmfold2/conformers.py::load_ccd); ESMFold2-Fast's repo has none.
-    # The full esmfold2 snapshot above already carries it, so this row only adds a fetch for
-    # a host that preflights esmfold2-fast alone.
-    Artifact("esmfold2-ccd", ("esmfold2-fast",), "hf-repo", "MIT (Biohub); CCD data PDB terms",
+    # Every ESMFold2 variant reads the CCD molecule dict out of biohub/ESMFold2
+    # (_vendor/esm/models/esmfold2/conformers.py::load_ccd); ESMFold2-Fast's repo has none and
+    # neither 2.1 repo ships one either. The full esmfold2 snapshot above already carries it, so
+    # this row only adds a fetch for a host that preflights one of the others alone. The dict is
+    # chemistry, not weights, so the 2.0 copy is the right one for 2.1 as well.
+    # ESMFold2.1: same architecture, retrained confidence head. Both repos are published in the
+    # post-2026-09-14 layout only (six shards, HF-native config, ESMC-6B bundled in), so what the
+    # user downloads here is 26.1-26.3 GB of which 25.4 GB is a second copy of the ESMC-6B we
+    # already pin and 29.7 MB is the new head. tt_bio/esmfold2_schema.py is what reads it.
+    Artifact("esmfold2.1", ("esmfold2.1",), "hf-repo", "MIT (Biohub)",
+             repo=ESMFOLD2_21_REPO, approx_bytes=26319761071),
+    Artifact("esmfold2.1-fast", ("esmfold2.1-fast",), "hf-repo", "MIT (Biohub)",
+             repo=ESMFOLD2_21_FAST_REPO, approx_bytes=26135620071),
+    Artifact("esmfold2-ccd", ("esmfold2-fast", "esmfold2.1", "esmfold2.1-fast"), "hf-repo",
+             "MIT (Biohub); CCD data PDB terms",
              repo=ESMFOLD2_REPO, filename="ccd.pkl", allow=("ccd.pkl",), approx_bytes=417306584,
              note="CCD molecule dict ESMFold2 and ESMFold2-Fast featurize ligands from"),
     Artifact("esmc-300m", ("esmc-300m",), "hf-repo", "MIT (Biohub)",
