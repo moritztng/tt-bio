@@ -2566,8 +2566,16 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
     if not planned and auto_l1:
         from .triatt_qkv import _free_l1
         cand_sp = bool(sp or _t1_knob(T1_SPLIT, pkey, 0))
+        # trimul_t1_hrr: the bit-exact half of T1's second pass, on the plan Boltz-2 already ships. Decoding a
+        # core's unit with h outer makes the round-robin assignment collision free, so IL=8 at channel-tile
+        # order 4 with the dual-cmd-buf write gather holds its 16-row units without the IL=4 plan's local
+        # staging round trip: 0.7730 ms a call against 0.8487 at 512 tokens and 1284 MHz, byte for byte the
+        # same a, b and g_out (perf/bzg_kl_t1/probe_wave9.py, state/bzg/KLT1.md). It carries no gate fusion
+        # and no gather masking, so there is nothing in it for an accuracy grade to catch.
         if T1_ROWS:
             cands = [(min(il, T1_ROWS), _t1_nb_pref(pkey) if T1_NB else 32, bool(T1_RR), int(T1_ZIL), False)]
+        elif sp_sig == 2 and not g8 and _lever("trimul_t1_hrr"):
+            cands = [(8, 4, True, 0, None), (4, 8, False, 1, True), (4, 16, False, 0, True), (4, 32, False, 0, False)]
         elif sp_sig == 3 and g8:
             cands = [(8, 16, True, 1, True), (4, 32, False, 0, False)]
         elif sp_sig == 3:
@@ -2579,7 +2587,9 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
         free = _free_l1(device)
         for cand_il, cand_nb, cand_rr, cand_zil, use_fast in cands:
             cand_grid = t1_grid(base_grid, B * (S // TILE) ** 2 * (32 // cand_il))
-            cand_opts = (True, cand_rr, True, 1, True, 1, True, cand_zil, False, False, T1_FGD, T1_ZPRE) if use_fast else t1_opts
+            cand_opts = ((True, True, False, 4, True, 1, True, cand_zil, True, True, T1_FGD, 2) if use_fast is None
+                         else (True, cand_rr, True, 1, True, 1, True, cand_zil, False, False, T1_FGD, T1_ZPRE)
+                         if use_fast else t1_opts)
             skip_rd = bool(cand_opts[2] and cand_sp and cand_opts[3] == 1)
             cb = t1_cb_bytes(*pkey, mask is not None, nb=cand_nb, split=cand_sp, il=cand_il, fg=False,
                              skip_rd_stage=skip_rd, dbl_out=cand_opts[4], ln_batch=cand_opts[0])
