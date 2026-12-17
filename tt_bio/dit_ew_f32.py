@@ -1,14 +1,13 @@
 """120-core fp32-DST elementwise/activation kernels for bf16 DiT L1/DRAM tensors.
 
-Uses `rfd4_swiglu/swiglu_sfpu.hpp`'s 32-instruction minimax-exp + 2-step Newton reciprocal
-(`rel err <= 6.5e-6` over `[-88, 88]`) in fp32 DEST (`fp32_dest_acc_en=True`) with IEEE
+Uses a minimax-exp + Newton reciprocal in fp32 DEST (`fp32_dest_acc_en=True`) with IEEE
 nearest-even bf16 rounding before pack. All four ops run in-place on `a` (each core owns a
-disjoint contiguous tile range and reads each `GRAN`-tile chunk into CBs before writing back,
+disjoint contiguous tile range and reads each `gran`-tile chunk into CBs before writing back,
 zero extra L1 allocation):
   - `sigmoid_inplace(a)`          : `a <- sigmoid(a)`
   - `mul_sigmoid_inplace(a, g)`   : `a <- a * sigmoid(g)`
   - `mul_silu_inplace(a, g)`      : `a <- a * silu(g)`
-  - `swiglu3_inplace(a, b, g)`    : `a <- (a * b) * silu(g)` (exact bf16*bf16->fp32 on FPU)
+  - `swiglu3_inplace(a, b, g)`    : `a <- (a * b) * silu(g)` (zero inner-loop re-inits)
 """
 from __future__ import annotations
 
@@ -21,7 +20,8 @@ from .rne_add import _split_plan, _tile_count
 
 KERNEL_DIR = Path(__file__).resolve().parent / "kernels" / "dit_ew_f32"
 TILE = 32
-GRAN = 4
+DEFAULT_GRAN = 8
+DEFAULT_NEWTON = 2
 TILE_BYTES = TILE * TILE * 2
 
 _CACHE: dict = {}
@@ -41,9 +41,9 @@ def _dev_key(dev):
     return id(dev)
 
 
-def _cb(idx: int, core_grid):
+def _cb(idx: int, core_grid, gran: int):
     fmt = ttnn.CBFormatDescriptor(buffer_index=idx, data_format=ttnn.bfloat16, page_size=TILE_BYTES)
-    return ttnn.CBDescriptor(total_size=2 * GRAN * TILE_BYTES, core_ranges=core_grid, format_descriptors=[fmt])
+    return ttnn.CBDescriptor(total_size=2 * gran * TILE_BYTES, core_ranges=core_grid, format_descriptors=[fmt])
 
 
 def _assign_tiles(device, num_tiles: int):
@@ -77,14 +77,14 @@ def _eligible(*tensors) -> bool:
     return _tile_count(tensors[0]) > 0
 
 
-def _build(dev, mode: int, tensors):
+def _build(dev, mode: int, tensors, gran: int, newton: int):
     n_in = len(tensors)
     num_tiles = _tile_count(tensors[0])
     core_grid, genq_ct, rd_rt, cp_rt, wr_rt = _assign_tiles(dev, num_tiles)
     acc = lambda t: list(ttnn.TensorAccessorArgs(t).get_compile_time_args())  # noqa: E731
     src = ttnn.KernelDescriptor.SourceType.FILE_PATH
 
-    rd_ct = [GRAN, n_in]
+    rd_ct = [gran, n_in]
     for t in tensors:
         rd_ct += acc(t)
     rd_ct += genq_ct
@@ -95,15 +95,15 @@ def _build(dev, mode: int, tensors):
         config=ttnn.ReaderConfigDescriptor())
     writer = ttnn.KernelDescriptor(
         kernel_source=str(KERNEL_DIR / "writer.cpp"), source_type=src, core_ranges=core_grid,
-        compile_time_args=[GRAN] + acc(tensors[0]) + genq_ct, runtime_args=wr_rt, common_runtime_args=[0],
+        compile_time_args=[gran] + acc(tensors[0]) + genq_ct, runtime_args=wr_rt, common_runtime_args=[0],
         config=ttnn.WriterConfigDescriptor())
     compute = ttnn.KernelDescriptor(
         kernel_source=str(KERNEL_DIR / "compute.cpp"), source_type=src, core_ranges=core_grid,
-        compile_time_args=[GRAN, mode] + genq_ct, runtime_args=cp_rt,
+        compile_time_args=[gran, mode, newton] + genq_ct, runtime_args=cp_rt,
         config=ttnn.ComputeConfigDescriptor(
             math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False, fp32_dest_acc_en=True))
 
-    cbs = [_cb(i, core_grid) for i in range(n_in)] + [_cb(16, core_grid)]
+    cbs = [_cb(i, core_grid, gran) for i in range(n_in)] + [_cb(16, core_grid, gran)]
     pd = ttnn.ProgramDescriptor(kernels=[reader, writer, compute], semaphores=[], cbs=cbs)
 
     global ADDR_WRITE_MODE
@@ -116,18 +116,18 @@ def _build(dev, mode: int, tensors):
     return {"pd": pd, "kernels": [reader, writer, compute], "cbs": cbs}
 
 
-def _run(mode: int, *tensors):
+def _run(mode: int, *tensors, gran: int = DEFAULT_GRAN, newton: int = DEFAULT_NEWTON):
     if not _eligible(*tensors):
         STATS[1] += 1
         return None
     a = tensors[0]
     dev = a.device()
     num_tiles = _tile_count(a)
-    key = (_dev_key(dev), mode, num_tiles, genq.compact(),
+    key = (_dev_key(dev), mode, num_tiles, gran, newton, genq.compact(),
            tuple(t.memory_config().buffer_type for t in tensors))
     entry = _CACHE.get(key)
     if entry is None:
-        entry = _CACHE[key] = _build(dev, mode, tensors)
+        entry = _CACHE[key] = _build(dev, mode, tensors, gran, newton)
     common_r = [t.buffer_address() for t in tensors]
     common_w = [a.buffer_address()]
     if ADDR_WRITE_MODE == "in_place":
@@ -139,28 +139,27 @@ def _run(mode: int, *tensors):
         reader.common_runtime_args = common_r
         writer.common_runtime_args = common_w
         pd = entry["pd"] = ttnn.ProgramDescriptor(kernels=[reader, writer, compute], semaphores=[], cbs=entry["cbs"])
-    # generic_op accepts the input tensor list; pass [a, a] for 1-input in-place so generic_op sees >=2 slots if needed
     io = list(tensors) if len(tensors) >= 2 else [a, a]
     ttnn.generic_op(io, pd)
     STATS[0] += 1
     return a
 
 
-def sigmoid_inplace(a):
+def sigmoid_inplace(a, *, gran: int = DEFAULT_GRAN, newton: int = DEFAULT_NEWTON):
     """In-place `a <- sigmoid(a)` in fp32 DEST with RNE bf16; returns `a` or None on decline."""
-    return _run(0, a)
+    return _run(0, a, gran=gran, newton=newton)
 
 
-def mul_sigmoid_inplace(a, g):
+def mul_sigmoid_inplace(a, g, *, gran: int = DEFAULT_GRAN, newton: int = DEFAULT_NEWTON):
     """In-place `a <- a * sigmoid(g)` in fp32 DEST with RNE bf16; returns `a` or None on decline."""
-    return _run(1, a, g)
+    return _run(1, a, g, gran=gran, newton=newton)
 
 
-def mul_silu_inplace(a, g):
+def mul_silu_inplace(a, g, *, gran: int = DEFAULT_GRAN, newton: int = DEFAULT_NEWTON):
     """In-place `a <- a * silu(g)` in fp32 DEST with RNE bf16; returns `a` or None on decline."""
-    return _run(2, a, g)
+    return _run(2, a, g, gran=gran, newton=newton)
 
 
-def swiglu3_inplace(a, b, g):
+def swiglu3_inplace(a, b, g, *, gran: int = DEFAULT_GRAN, newton: int = DEFAULT_NEWTON):
     """In-place `a <- (a * b) * silu(g)` in fp32 DEST with RNE bf16; returns `a` or None on decline."""
-    return _run(3, a, b, g)
+    return _run(3, a, b, g, gran=gran, newton=newton)
