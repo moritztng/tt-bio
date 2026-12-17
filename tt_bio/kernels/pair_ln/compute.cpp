@@ -33,6 +33,9 @@ constexpr uint32_t NW = get_compile_time_arg_val(1);
 #ifndef BBLK
 #define BBLK 4
 #endif
+#ifndef ABL
+#define ABL 0
+#endif
 
 constexpr uint32_t w_cb = tt::CBIndex::c_0;
 constexpr uint32_t xn_cb = tt::CBIndex::c_1;
@@ -167,7 +170,13 @@ void kernel_main() {
 
     for (uint32_t r = 0; r < nrows; r += CMP_BATCH) {
         const uint32_t B = (nrows - r < CMP_BATCH) ? (nrows - r) : CMP_BATCH;
-        if constexpr (NW == 0) {
+        if constexpr (ABL & 1) {
+            constexpr uint32_t OT = (NW == 0) ? Kt : NW;
+            cb_wait_front(cb_x, B * Kt);
+            cb_pop_front(cb_x, B * Kt);
+            cb_reserve_back(out_cb, B * OT);
+            cb_push_back(out_cb, B * OT);
+        } else if constexpr (NW == 0) {
             layer_norm_batch(B, out_cb);
         } else if constexpr (HM && NW == 1) {
             layer_norm_batch(B, xn_cb);
