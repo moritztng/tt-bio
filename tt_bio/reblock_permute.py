@@ -711,6 +711,11 @@ def _prepare_back(x, out, device):
 # 3.18 ms at 1024. TT_BIO_PBPK=0 turns it off.
 _PBPK = None
 STATS_PBPK = [0]
+# Bench-only ablation (bzg-trunk-pass2): skip the move entirely and hand back the destination unwritten, to price
+# what deleting the TriMul -> T2 handoff is worth before building a kernel that fuses it. The values are WRONG;
+# never set this in a model path. STATS_SKIP counts the calls that declined to move.
+SKIP_BACK = False
+STATS_SKIP = [0]
 
 
 def _pbpk():
@@ -740,6 +745,9 @@ def reblock_permute_back(x, memory_config=None, device=None, out=None, c_off=0):
     assert c_off % TILE_W == 0 and c_off + C <= c_out and [int(out.shape[i]) for i in range(3)] == [B, N, N], (
         "reblock_permute_back: the channel slice must be tile-aligned and inside `out`",
         C, c_off, [int(d) for d in out.shape])
+    if SKIP_BACK:
+        STATS_SKIP[0] += 1
+        return out
     if _pbpk() and (x.memory_config().memory_layout == out.memory_config().memory_layout
                     == ttnn.TensorMemoryLayout.INTERLEAVED):
         from . import permute_back_pk as _pk

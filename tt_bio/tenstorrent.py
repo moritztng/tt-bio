@@ -102,6 +102,10 @@ _TRIATT_BLOCK_REFUSED: dict = {}
 # Skip constructing and adding an all-zero additive attn_mask when mask_1d is all-ones (bit-exact);
 # False restores the old zero-add path for A/B.
 SKIP_ZERO_ATTN_MASK = True
+# Bench-only ablation (bzg-trunk-pass2): hand the fused SDPA an UNWRITTEN bfp8 bias instead of narrowing the bf16 one
+# under `triatt_ln_b8`, to price what folding that narrow into triatt_ln's packer is worth. Values are WRONG; this is
+# never set in a model path.
+SKIP_BIAS_B8 = False
 # Diagnostic: audit every mask a module declares 0/1 (`mask01`) before T1's fused gate trusts it
 # (trimul_tail.t1_mask01_audit). Off by default, it downloads the mask on every masked T1 call.
 T1_MASK01_AUDIT = bool(os.environ.get("TT_BIO_T1_MASK01_AUDIT"))
@@ -14317,7 +14321,11 @@ class TriangleAttention(Module):
             if fused is not None and pre_qkv[0].dtype == ttnn.bfloat8_b:
                 # triatt_ln_b8: the fused SDPA serves only uniform operands, and the head-major bias
                 # (H x S x S, 1/16 of the pair at 8 heads) is cheap to narrow after its permute.
-                narrowed = ttnn.typecast(triangle_bias, ttnn.bfloat8_b, memory_config=triangle_bias.memory_config())
+                narrowed = (
+                    ttnn.allocate_tensor_on_device(triangle_bias.shape, ttnn.bfloat8_b, ttnn.TILE_LAYOUT,
+                                                   triangle_bias.device(), triangle_bias.memory_config())
+                    if SKIP_BIAS_B8 else
+                    ttnn.typecast(triangle_bias, ttnn.bfloat8_b, memory_config=triangle_bias.memory_config()))
                 ttnn.deallocate(triangle_bias)
                 triangle_bias = narrowed
             dram_peak(f"tri_att({'end' if self.ending else 'start'}) bias built [z={'x'.join(str(d) for d in x.shape)}]")
