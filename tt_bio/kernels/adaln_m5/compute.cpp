@@ -123,24 +123,22 @@ void kernel_main() {
             }
             cb_wait_front(cb_xc, KT);
             cb_wait_front(cb_rstd, 1);
+            reconfig_data_format(cb_xc, cb_rstd);
             pack_reconfig_data_format(cb_out);
             for (uint32_t i0 = 0; i0 < KT; i0 += BLK) {
                 const uint32_t n = (KT - i0 < BLK) ? (KT - i0) : BLK;
                 cb_reserve_back(cb_out, n);
                 tile_regs_acquire();
-                reconfig_data_format(cb_xc, cb_rstd);
                 mul_bcast_cols_init_short(cb_xc, cb_rstd);
                 for (uint32_t j = 0; j < n; ++j) {
                     mul_tiles_bcast_cols(cb_xc, cb_rstd, i0 + j, 0, j);
                 }
                 binary_dest_reuse_tiles_init<EltwiseBinaryType::ELWMUL, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_g);
-                reconfig_data_format_srcb(cb_g);
                 for (uint32_t j = 0; j < n; ++j) {
                     binary_dest_reuse_tiles<EltwiseBinaryType::ELWMUL, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(
                         cb_g, i0 + j, j);
                 }
                 binary_dest_reuse_tiles_init<EltwiseBinaryType::ELWADD, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_b);
-                reconfig_data_format_srcb(cb_b);
                 for (uint32_t j = 0; j < n; ++j) {
                     binary_dest_reuse_tiles<EltwiseBinaryType::ELWADD, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(
                         cb_b, i0 + j, j);
