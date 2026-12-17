@@ -65,6 +65,20 @@ __attribute__((always_inline)) inline void _sig_lut2_rows_() {
     TTI_SFPSTORE(p_sfpu::LREG7, 0, ADDR_MOD_7, 14);
 }
 
+ALWI void _sig_lut2z60_init_() {
+    sfpi::vConstFloatPrgm0 = 0.5f;   // LREG12
+    sfpi::vConstFloatPrgm1 = 1.0f;   // LREG13
+    sfpi::vConstFloatPrgm2 = 0.60f;  // LREG14
+    // L2-optimal fp16 coefficients for h(|u|) = sigmoid(|u|/0.60) - 0.5 on TABLE1 bins [0, 0.5, 1, 1.5, 2, 3, inf].
+    // Exact zero continuity at x = 0 (B0 = 0) and exact zero saturation leakage for |x| >= 5.0 (A5 = 0, B5 = 0.5).
+    _sig_lut2_load_imm32_(0, 0x349D3672u);  // A0=0.4028 (0x3672), A1=0.2883 (0x349D)
+    _sig_lut2_load_imm32_(4, 0x2B777C00u);  // B0=0.0    (0x7C00), B1=0.0583 (0x2B77)
+    _sig_lut2_load_imm32_(1, 0x2D42314Au);  // A2=0.1653 (0x314A), A3=0.0822 (0x2D42)
+    _sig_lut2_load_imm32_(5, 0x34DC31C6u);  // B2=0.1804 (0x31C6), B3=0.3037 (0x34DC)
+    _sig_lut2_load_imm32_(2, 0x7C0026D4u);  // A4=0.0267 (0x26D4), A5=0.0    (0x7C00)
+    _sig_lut2_load_imm32_(6, 0x380036A9u);  // B4=0.4163 (0x36A9), B5=0.5000 (0x3800)
+}
+
 ALWI void _sig_lut2z_init_() {
     sfpi::vConstFloatPrgm0 = 0.5f;   // LREG12
     sfpi::vConstFloatPrgm1 = 1.0f;   // LREG13
@@ -168,6 +182,10 @@ ALWI void sigmoid_lut2_tiles_pack_nostall(uint32_t idst0) {
 
 ALWI void gate_lut2z_init_pack() {
     PACK((ckernel::sfpu::_sig_lut2z_init_()));
+}
+
+ALWI void gate_lut2z60_init_pack() {
+    PACK((ckernel::sfpu::_sig_lut2z60_init_()));
 }
 
 template <uint32_t GAP, uint32_t NTILES = 2>
