@@ -268,18 +268,25 @@ BH_LEVERS_FAST = LEVERS_FAST | {"dit_shoist", "ie_dev", "dit_qkvf", "dit_qkvf_h4
 # (chips 13 vs 14). B=8 cfcb_512 ABBA on Galaxy .33 chip 10 at AICLK median 1343 MHz (min 1250): -0.1679 s/fold
 # (6.2356 -> 6.0677 s/fold, 4/4 pairs, combined with bit-exact WS_OPT, permute_back_pk L1 WG=1/RR=1, SKIP_ZERO_ATTN_MASK).
 # apb_ln and ws_lofi both FAIL the same normal grade (lrmsd/irmsd and ipTM) and stay off.
+# trimul_sig6 + trimul_t2_psig (degree-6 gate sigmoid polynomial in T1/T2 plus T2 packer-thread sigmoid overlap):
+# normal grade as one stack on the 11 complexes x 4 seeds (Blackhole .33 chips 22-23, 0 failed folds):
+# CA-lDDT +0.0004 [-0.0002, +0.0010], DockQ -0.0055 [-0.0141, +0.0024], TM -0.0034 [-0.0096, +0.0004],
+# ipTM -0.0024 [-0.0310, +0.0237], pLDDT -0.0007 [-0.0022, +0.0005] (every 95 % CI covers 0), same-seed top pose
+# 1.023 A median against 1.639 A A/A seed floor, docking 24/44 both arms, 2/2 cross-chip card-independent (chips 22 vs 23).
+# B=8 cfcb_512 ABBA on Galaxy .33 chip 23 at AICLK median 1300 MHz (min 1212): -0.1126 s/fold paired median
+# (5.6864 -> 5.5596 s/fold, 4/4 pairs, combined with bit-exact Blackhole T1/T2 schedules; bzg-kl-trimul, 2026-12-17).
 # ie_dev (Boltz-2 input-embedder atom encoder on device) in Blackhole normal: 44-fold BH normal grade on Galaxy .33
 # (chips 5-7, 11 complexes x 4 seeds + l512, grade_iedev.md, 2026-12-17): PASS, 0 failed/non-finite, DockQ +0.0013
 # [-0.0051, +0.0071], CA-lDDT +0.0003 [-0.0006, +0.0015], pLDDT -0.0010, ipTM -0.0130 (interval covers 0),
 # same-seed top pose 0.988 A against 1.639 A seed floor, docking 24/44 both arms, l512 CA-lDDT 0.854 vs A/A 0.757.
 # Cuts input_embedder from 479.4 -> 49.8 ms/fold (-430 ms/fold at B=8 cfcb_512).
 BH_LEVERS_NORMAL = LEVERS_NORMAL | {"triatt_tail", "adaln_mod", "transition_ws", "ws_resid", "atom_l1", "dit_qkvf",
-                                   "dit_qkvf_h4", "trimul_t2", "atom_kvw", "trimul_x8", "pair_x8t", "triatt_k1",
-                                   "triatt_ln", "trimul_t1", "trimul_t1_psig", "ws_l1dest", "ws_psilu", "ws_lut2",
-                                   "dit_shoist", "adaln_at", "triatt_tail_t_pipe", "triatt_ln_b8", "triatt_ln_b8g",
-                                   "transition_b8", "triatt_sdpa_tail", "dit_gres", "dit_gres_n3", "dit_qbox",
-                                   "dit_shard", "dit_fc123g", "atom_mod", "dit_tl1", "dit_cond_l1", "dit_act_l1",
-                                   "ie_dev"}
+                                   "dit_qkvf_h4", "trimul_t2", "trimul_t2_psig", "trimul_sig6", "atom_kvw",
+                                   "trimul_x8", "pair_x8t", "triatt_k1", "triatt_ln", "trimul_t1", "trimul_t1_psig",
+                                   "ws_l1dest", "ws_psilu", "ws_lut2", "dit_shoist", "adaln_at", "triatt_tail_t_pipe",
+                                   "triatt_ln_b8", "triatt_ln_b8g", "transition_b8", "triatt_sdpa_tail", "dit_gres",
+                                   "dit_gres_n3", "dit_qbox", "dit_shard", "dit_fc123g", "atom_mod", "dit_tl1",
+                                   "dit_cond_l1", "dit_act_l1", "ie_dev"}
 
 
 def _under_levers(method):
