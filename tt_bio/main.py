@@ -81,6 +81,8 @@ from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 
+from tt_bio import esmfold2_ids
+
 import click
 from click.core import ParameterSource
 import numpy as np
@@ -143,8 +145,10 @@ from tt_bio.worker import (SHARED_OUTPUT_PREFIX, prefetch_msas, read_worker_capt
 # — see tt-bio-shared-diffusion-global-env-default-regression).
 _MODEL_RESULTS_PREFIX = {
     "boltz2": "boltz2_results",
-    "esmfold2": "esmfold2_results",
-    "esmfold2-fast": "esmfold2_results",
+    # Every ESMFold2 id, 2.1 included: see tt_bio/esmfold2_ids.py for why the variants are
+    # derived here rather than listed. This dict is what PREDICT_MODELS is built from, so a row
+    # added here is what makes a checkpoint a first-class `--model` choice.
+    **{m: "esmfold2_results" for m in esmfold2_ids.FAMILY},
     "protenix-v1": "protenix_results",
     "protenix-v2": "protenix_results",
     "mol1": "mol1_results",
@@ -173,6 +177,9 @@ OF3_FAMILY = ("openfold3", "openbind")
 # The OpenDDE engine (tt_bio.opendde): OpenDDE, OpenDDE-AbAg, and OpenDDE v2 (wider variant with a
 # distance-constraint input). Anything that means "rides the OpenDDE worker path" reads this.
 OPENDDE_FAMILY = ("opendde", "opendde-abag", "opendde-v2")
+#: ESMFold2, ESMFold2-Fast and their 2.1 counterparts. 2.1 is the same architecture with a
+#: retrained confidence head, so every rule below that names ESMFold2 names all four.
+ESMFOLD2_FAMILY = esmfold2_ids.FAMILY
 MODEL_ALIASES = {}
 
 
@@ -2667,7 +2674,7 @@ def _source_col(art) -> str:
     "files.ipd.uw.edu" is the answer to the question a reader actually has."""
     if art.source == "manual":
         return "manual"
-    if art.source == "hf-repo":
+    if art.source in ("hf-repo", "hf-tensors"):
         return "huggingface.co"
     hosts = dict.fromkeys(weights.source_host(s) for s in art.sources)
     return ",".join(hosts) if len(hosts) == 1 else f"{next(iter(hosts))}+{len(hosts) - 1}"
@@ -3650,8 +3657,7 @@ RECYCLING_STEPS = {
     "opendde": 10,
     "opendde-abag": 10,
     "opendde-v2": 10,
-    "esmfold2": 10,
-    "esmfold2-fast": 10,
+    **{m: 10 for m in ESMFOLD2_FAMILY},
     "rf3": 10,
     "bioemu2": 3,
 }
@@ -3661,7 +3667,7 @@ RECYCLING_STEPS_DEFAULT = 3
 #: off the live progress stream, not asserted: esmfold2 shows "Trunk 0/11" at its default
 #: of 10, openfold3 "Trunk 0/4" at 3, while rf3 and opendde show 10/10 at 10. The help is
 #: built from this, because it used to name openfold3 alone.
-TRUNK_CYCLES_PLUS_ONE = ("boltz2", "esmfold2", "esmfold2-fast", "openfold3", "openbind", "bioemu2")
+TRUNK_CYCLES_PLUS_ONE = ("boltz2", *ESMFOLD2_FAMILY, "openfold3", "openbind", "bioemu2")
 
 
 def _check_recycling_steps(recycling_steps, model):
@@ -3681,7 +3687,7 @@ def _check_recycling_steps(recycling_steps, model):
 #: Requested diffusion-sampling steps per model, and what the request executes where the
 #: two differ (see _resolve_sampling_steps for why). The help is built from this: it used
 #: to say "every other model 200" while rf3 has shipped 50 since its port.
-SAMPLING_STEPS = {"esmfold2": 100, "esmfold2-fast": 100, "rf3": 50}
+SAMPLING_STEPS = {**{m: 100 for m in ESMFOLD2_FAMILY}, "rf3": 50}
 SAMPLING_STEPS_DEFAULT = 200
 SAMPLING_STEPS_EXECUTED = {100: 68, 50: 49}
 
@@ -3788,7 +3794,7 @@ MSA_DEFAULT_MODELS = ("boltz2", "protenix-v1", "protenix-v2", "mol1", "openfold3
 # is built from this tuple so the two cannot drift: the help used to omit rf3,
 # and passing the flag with --model boltz2 was accepted and then died mid-run
 # with "Missing MSAs", blaming the user for supplying no source.
-MSA_ENDPOINT_MODELS = ("esmfold2", "esmfold2-fast", "protenix-v1", "protenix-v2", "mol1",
+MSA_ENDPOINT_MODELS = (*ESMFOLD2_FAMILY, "protenix-v1", "protenix-v2", "mol1",
                        "openfold3", "openbind", *OPENDDE_FAMILY, "rf3", "bioemu2")
 
 
@@ -4033,6 +4039,9 @@ def _resolve_msa_default(model, use_msa_server, msa_db_path, msa_endpoint,
               help="Structure model. boltz2: MSA + Pairformer (MSA-dependent; MSA on by default). "
                    "esmfold2: ESMC-6B + 48-block trunk + diffusion (single-sequence; optional MSA). "
                    "esmfold2-fast: lighter 24-block checkpoint (single-sequence, no MSA encoder). "
+                   "esmfold2.1 / esmfold2.1-fast: the 2026-11-30 checkpoints, identical to the "
+                   "above apart from a retrained confidence head (better-calibrated pLDDT on "
+                   "disordered regions). "
                    "protenix-v1: ByteDance Protenix v0.5.0, AF3-family (Pairformer trunk + atom diffusion), MSA-dependent (MSA on by default). "
                    "protenix-v2: the later Protenix release on the same stack, wider pair track. "
                    "openfold3: OpenFold3 (AF3-family; MSA + template embedder + atom diffusion), "
@@ -4204,7 +4213,7 @@ def predict(data, out_dir, cache, checkpoint, accelerator, recycling_steps, samp
 
     from tt_bio.capabilities import unread_flags
 
-    if model in ("esmfold2", "esmfold2-fast", *PROTENIX_FAMILY, "openfold3", "openbind", *OPENDDE_FAMILY,
+    if model in (*ESMFOLD2_FAMILY, *PROTENIX_FAMILY, "openfold3", "openbind", *OPENDDE_FAMILY,
                  "rf3", "af2ig", "bioemu2"):
         # ESMFold2, Protenix, OpenFold3, OpenDDE and RF3 ride the SAME scheduler / worker /
         # progress path as Boltz-2: build a run config, then fan jobs across devices via
@@ -4270,10 +4279,11 @@ def predict(data, out_dir, cache, checkpoint, accelerator, recycling_steps, samp
             if unread:
                 click.secho(f"Note: --model af2ig does not read {', '.join(unread)}: it folds "
                             f"one sequence per chain and draws no samples.", fg="yellow")
-        if model == "esmfold2-fast" and (use_msa_server or msa_db_path):
+        if model in esmfold2_ids.NO_MSA_ENCODER and (use_msa_server or msa_db_path):
+            with_msa = esmfold2_ids.WITH_MSA_ENCODER[model]
             click.echo()
-            click.secho("Note: --model esmfold2-fast has no MSA encoder; folding single-sequence "
-                        "(use --model esmfold2 to use the MSA).", fg="yellow")
+            click.secho(f"Note: --model {model} has no MSA encoder; folding single-sequence "
+                        f"(use --model {with_msa} to use the MSA).", fg="yellow")
         # Protenix-v2 and OpenDDE are MSA-dependent; _resolve_msa_default guarantees a
         # source (local DB or online) is set above unless the user passed
         # --single_sequence, so single-sequence folding here is always an explicit choice.

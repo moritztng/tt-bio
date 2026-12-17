@@ -106,6 +106,8 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
+from tt_bio import esmfold2_ids
+
 # --- What binds at the top of the range ------------------------------------------------------
 # The brief's question "memory or runtime?" is a field, not a footnote: a ceiling that used to be a
 # memory wall and is now a wall-clock wall is a different piece of work, and the two are fixed by
@@ -1359,6 +1361,12 @@ CEILINGS: dict[str, dict[str, Ceiling]] = {
         "bh": _unmeasured("single-cell perturbation LLM (tt-bio perturb); context/batch ceiling not walked on Blackhole"),
     },
 }
+
+# ESMFold2.1 is ESMFold2 with a retrained confidence head and nothing else: at the pinned
+# revisions every tensor outside confidence_head.* is byte-identical and the configs match, so the
+# walked ceiling above IS the 2.1 ceiling -- re-walking it would re-measure the same trunk on the
+# same weights. The row is derived rather than copied so the two cannot drift apart silently.
+CEILINGS = esmfold2_ids.with_variants(CEILINGS)
 
 _NO_ROW = _unmeasured("no row for this architecture: nothing has been measured on it")
 

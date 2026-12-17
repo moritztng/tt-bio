@@ -60,10 +60,17 @@ struct Gather {
             for (uint32_t il = 0; il < IL; ++il) {
                 volatile tt_l1_ptr uint32_t* p =
                     reinterpret_cast<volatile tt_l1_ptr uint32_t*>(face_row(mk, r0 + il) + side * FB);
+                const uint32_t w0 = p[0], w1 = p[1], w2 = p[2], w3 = p[3];
+                const uint32_t w4 = p[4], w5 = p[5], w6 = p[6], w7 = p[7];
+                if ((w0 & w1 & w2 & w3 & w4 & w5 & w6 & w7) == 0x3F803F80u) continue;
+                if (((w0 | w1 | w2 | w3 | w4 | w5 | w6 | w7) & 0x7FFF7FFFu) == 0u) {
+                    z |= 1u << il;
+                    continue;
+                }
                 uint32_t n = 0;
                 for (uint32_t k = 0; k < 8; ++k) {
                     const uint32_t w = p[k];
-                    n += ((w & 0xFFFFu) != 0) + ((w >> 16) != 0);
+                    n += ((w & 0x7FFFu) != 0) + (((w >> 16) & 0x7FFFu) != 0);
                 }
                 if (n == 0) z |= 1u << il;
                 else if (n != 16) m |= 1u << il;
@@ -77,8 +84,16 @@ struct Gather {
     void init(uint32_t stage_cb, uint32_t hold_cb = 0, bool skip_stage = false) {
 #ifndef T1_DIRECT_L1
         if (!skip_stage) {
-            cb_reserve_back(stage_cb, 2 * NB);
+            constexpr uint32_t SN = NB == 32 ? 32 : 2 * NB;
+            cb_reserve_back(stage_cb, SN);
             stage0 = get_write_ptr(stage_cb);
+#ifdef T1_GATH_WR
+            if constexpr (!B8) {
+                const uint64_t local_stage = get_noc_addr(stage0);
+                ncrisc_noc_write_set_state<false, true>(noc_index, write_reg_cmd_buf, local_stage, RB);
+                ncrisc_noc_set_transaction_id(noc_index, write_reg_cmd_buf, 1);
+            }
+#endif
         } else {
             stage0 = 0;
         }
@@ -89,6 +104,16 @@ struct Gather {
         }
         dirty[0] = dirty[1] = false;
         mk0 = 0;
+    }
+
+    void fini() {
+#if !defined(T1_DIRECT_L1) && defined(T1_GATH_WR)
+        if constexpr (!B8) {
+            if (stage0) {
+                ncrisc_noc_set_transaction_id(noc_index, write_reg_cmd_buf, 0);
+            }
+        }
+#endif
     }
 
     // Channel tile `page` (its first output tile, channel c = 0) of unit rows r0 .. r0 + IL - 1; `out` is a or b.
@@ -128,16 +153,56 @@ struct Gather {
 #ifdef T1_DIRECT_L1_A
         if (masked) {
             // `a` is in interleaved L1: bypass local gather staging and send face rows directly to target L1 bank.
-            static_assert(!B8 && !GM);
+            static_assert(!B8);
+            if constexpr (GM && !(SKIP & 32)) {
+                auto m32 = [](uint32_t mw) -> uint32_t {
+                    return ((mw & 0xFFFFu) ? 0xFFFFu : 0u) | ((mw >> 16) ? 0xFFFF0000u : 0u);
+                };
+                for (uint32_t side = 0; side < 2 && (xl | xr); ++side)
+                    for (uint32_t il = 0; il < IL; ++il) {
+                        if (!((side ? xr : xl) >> il & 1u)) continue;
+                        const uint32_t* mp =
+                            reinterpret_cast<const uint32_t*>(face_row(mk0, r0 + il) + side * FB);
+                        uint32_t mb[8], nz_idx[8], z_idx[8];
+                        uint32_t nnz = 0, nz = 0;
+                        for (uint32_t k = 0; k < 8; ++k) {
+                            const uint32_t m = m32(mp[k]);
+                            mb[k] = m;
+                            if (m == 0) z_idx[nz++] = k;
+                            else if (m != 0xFFFFFFFFu) nz_idx[nnz++] = k;
+                        }
+                        for (uint32_t c = 0; c < 32; ++c) {
+                            uint32_t* sp =
+                                reinterpret_cast<uint32_t*>(face_row(src + il * TB, c) + side * FB);
+                            for (uint32_t i = 0; i < nnz; ++i) sp[nz_idx[i]] &= mb[nz_idx[i]];
+                            for (uint32_t i = 0; i < nz; ++i) sp[z_idx[i]] = 0;
+                        }
+                    }
+                asm volatile("" ::: "memory");
+            }
+            const uint32_t d_off0 = (r0 >> 4) * 2 * FB + (r0 & 15) * RB;
+            const bool has_z = GM && ((zl | zr) != 0);
             for (uint32_t c = 0; c < 32; ++c, page += SS) {
                 const uint64_t dst = out.get_noc_addr(page);
                 noc_async_write_one_packet_set_state<false>(dst, RB);
-                for (uint32_t il = 0; il < IL; ++il) {
-                    const uint32_t s = face_row(src + il * TB, c);
-                    const uint32_t d = face_row(static_cast<uint32_t>(dst), r0 + il);
-                    if constexpr (!(SKIP & 64)) {
-                        noc_async_write_one_packet_with_state<false>(s, d);
-                        noc_async_write_one_packet_with_state<false>(s + FB, d + FB);
+                uint32_t s = src + (c >> 4) * 2 * FB + (c & 15) * RB;
+                uint32_t d = static_cast<uint32_t>(dst) + d_off0;
+                if constexpr (!(SKIP & 64) && !(SKIP & 2048)) {
+                    if (has_z) {
+                        for (uint32_t il = 0; il < IL; ++il, s += TB) {
+                            if constexpr (IL == 32) d = face_row(static_cast<uint32_t>(dst), r0 + il);
+                            const uint32_t mr = face_row(mk0, r0 + il);
+                            noc_async_write_one_packet_with_state<false>(zl >> il & 1u ? mr : s, d);
+                            noc_async_write_one_packet_with_state<false>(zr >> il & 1u ? mr + FB : s + FB, d + FB);
+                            if constexpr (IL < 32) d += RB;
+                        }
+                    } else {
+                        for (uint32_t il = 0; il < IL; ++il, s += TB) {
+                            if constexpr (IL == 32) d = face_row(static_cast<uint32_t>(dst), r0 + il);
+                            noc_async_write_one_packet_with_state<false>(s, d);
+                            noc_async_write_one_packet_with_state<false>(s + FB, d + FB);
+                            if constexpr (IL < 32) d += RB;
+                        }
                     }
                 }
             }
@@ -167,11 +232,24 @@ struct Gather {
                 }
         }
         // Per tile: any other read on this core's NOC (reader.cpp's z pages) reprograms the read command buffer.
+#ifdef T1_GATH_WR
+        const uint64_t local_stage = get_noc_addr(stage0);
+#else
         noc_async_read_one_packet_set_state(get_noc_addr(stage0), B8 ? RB8 : RB);
+#endif
+        const bool has_z_gath = GM && masked && ((zl | zr) != 0);
         for (uint32_t c0 = 0; c0 < 32; c0 += NB) {
             const uint32_t grp = (c0 / NB) & 1u;
             const uint32_t gbase = stage0 + grp * NB * SB;
             if (dirty[grp]) noc_async_writes_flushed();
+#ifdef T1_GATH_WR
+            if constexpr (!B8 && !(SKIP & 32)) {
+                ncrisc_noc_write_set_state<false, true>(noc_index, write_cmd_buf, local_stage, RB);
+                ncrisc_noc_set_transaction_id(noc_index, write_cmd_buf, 1);
+            } else if constexpr (B8 && !(SKIP & 32)) {
+                noc_async_write_one_packet_set_state<false>(local_stage, RB8);
+            }
+#endif
             for (uint32_t j = 0; j < NB && !(SKIP & 32); ++j) {
                 const uint32_t c = c0 + j;
                 const uint32_t st = gbase + j * SB;
@@ -202,56 +280,131 @@ struct Gather {
                 } else {
                     // destination row r0 + il, the same face arithmetic
                     uint32_t s0 = src + (c >> 4) * 2 * FB + (c & 15) * RB;
-                    for (uint32_t il = 0; il < IL; ++il, s0 += TB) {
-                        const uint32_t r = r0 + il;
-                        const uint32_t d0 = st + (r >> 4) * 2 * FB + (r & 15) * RB;
-                        const uint32_t mr = face_row(mk0, r);
-                        const uint32_t sl = zl >> il & 1u ? mr : s0;
-                        const uint32_t sr = zr >> il & 1u ? mr + FB : s0 + FB;
-                        noc_async_read_one_packet_with_state(sl, d0);
-                        noc_async_read_one_packet_with_state(sr, d0 + FB);
+                    uint32_t d0 = st + off0;
+                    if (has_z_gath) {
+                        for (uint32_t il = 0; il < IL; ++il, s0 += TB) {
+                            if constexpr (IL == 32) d0 = face_row(st, r0 + il);
+                            const uint32_t mr = face_row(mk0, r0 + il);
+                            const uint32_t sl = (zl >> il & 1u) ? mr : s0;
+                            const uint32_t sr = (zr >> il & 1u) ? mr + FB : s0 + FB;
+#ifdef T1_GATH_WR
+                            ncrisc_noc_write_with_state<noc_mode, false, false, true>(
+                                noc_index, write_cmd_buf, sl, d0);
+                            ncrisc_noc_write_with_state<noc_mode, false, false, true>(
+                                noc_index, write_reg_cmd_buf, sr, d0 + FB);
+#else
+                            noc_async_read_one_packet_with_state(sl, d0);
+                            noc_async_read_one_packet_with_state(sr, d0 + FB);
+#endif
+                            if constexpr (IL < 32) d0 += RB;
+                        }
+                    } else {
+                        for (uint32_t il = 0; il < IL; ++il, s0 += TB) {
+                            if constexpr (IL == 32) d0 = face_row(st, r0 + il);
+#ifdef T1_GATH_WR
+                            ncrisc_noc_write_with_state<noc_mode, false, false, true>(
+                                noc_index, write_cmd_buf, s0, d0);
+                            ncrisc_noc_write_with_state<noc_mode, false, false, true>(
+                                noc_index, write_reg_cmd_buf, s0 + FB, d0 + FB);
+#else
+                            noc_async_read_one_packet_with_state(s0, d0);
+                            noc_async_read_one_packet_with_state(s0 + FB, d0 + FB);
+#endif
+                            if constexpr (IL < 32) d0 += RB;
+                        }
                     }
                 }
             }
+#ifdef T1_GATH_WR
+            if constexpr (!B8 && !(SKIP & 32)) {
+                static_assert(noc_mode == DM_DEDICATED_NOC, "T1_GATH_WR requires DM_DEDICATED_NOC");
+                constexpr uint32_t nw = 2u * NB * IL;
+                noc_nonposted_writes_num_issued[noc_index] += nw;
+                noc_nonposted_writes_acked[noc_index] += nw;
+                noc_async_write_barrier_with_trid(1);
+                ncrisc_noc_set_transaction_id(noc_index, write_cmd_buf, 0);
+            } else if constexpr (B8 && !(SKIP & 32)) {
+                noc_async_write_barrier();
+            }
+#else
             noc_async_read_barrier();
+#endif
             if constexpr (GM && !(SKIP & 32)) {
+                auto m32 = [](uint32_t mw) -> uint32_t {
+                    return ((mw & 0x7FFFu) ? 0xFFFFu : 0u) | (((mw >> 16) & 0x7FFFu) ? 0xFFFF0000u : 0u);
+                };
                 for (uint32_t side = 0; side < 2 && (xl | xr); ++side)
                     for (uint32_t il = 0; il < IL; ++il) {
                         if (!((side ? xr : xl) >> il & 1u)) continue;
                         const uint32_t r = r0 + il;
-                        volatile tt_l1_ptr uint16_t* m =
-                            reinterpret_cast<volatile tt_l1_ptr uint16_t*>(face_row(mk0, r) + side * FB);
-                        for (uint32_t j = 0; j < NB; ++j) {
-                            const uint32_t st = gbase + j * SB;
-                            if constexpr (B8) {
+                        if constexpr (B8) {
+                            volatile tt_l1_ptr uint16_t* m =
+                                reinterpret_cast<volatile tt_l1_ptr uint16_t*>(face_row(mk0, r) + side * FB);
+                            for (uint32_t j = 0; j < NB; ++j) {
+                                const uint32_t st = gbase + j * SB;
                                 volatile tt_l1_ptr uint8_t* d = reinterpret_cast<volatile tt_l1_ptr uint8_t*>(
                                     st + EB + ((r >> 4) * 2 + side) * FB8 + (r & 15) * RB8);
                                 for (uint32_t k = 0; k < 16; ++k)
                                     if (!m[k]) d[k] = 0;
-                            } else {
-                                volatile tt_l1_ptr uint16_t* d =
-                                    reinterpret_cast<volatile tt_l1_ptr uint16_t*>(face_row(st, r) + side * FB);
-                                for (uint32_t k = 0; k < 16; ++k)
-                                    if (!m[k]) d[k] = 0;
+                            }
+                        } else {
+                            const uint32_t* mp =
+                                reinterpret_cast<const uint32_t*>(face_row(mk0, r) + side * FB);
+                            uint32_t mb[8], nz_idx[8], z_idx[8];
+                            uint32_t nnz = 0, nz = 0;
+                            for (uint32_t k = 0; k < 8; ++k) {
+                                const uint32_t m = m32(mp[k]);
+                                mb[k] = m;
+                                if (m == 0u) z_idx[nz++] = k;
+                                else if (m != 0xFFFFFFFFu) nz_idx[nnz++] = k;
+                            }
+                            for (uint32_t j = 0; j < NB; ++j) {
+                                const uint32_t st = gbase + j * SB;
+                                uint32_t* d = reinterpret_cast<uint32_t*>(face_row(st, r) + side * FB);
+                                for (uint32_t i = 0; i < nnz; ++i) d[nz_idx[i]] &= mb[nz_idx[i]];
+                                for (uint32_t i = 0; i < nz; ++i) d[z_idx[i]] = 0u;
                             }
                         }
                     }
+                asm volatile("" ::: "memory");
             }
-            for (uint32_t j = 0; j < NB; ++j, page += SS) {
-                if constexpr (SKIP & 64) continue;
-                const uint32_t st = gbase + j * SB;
-                if constexpr (B8 && IL == 8) {
-                    const uint32_t off = EB + (r0 >> 4) * 2 * FB8 + (r0 & 15) * RB8;
-                    const uint64_t dst = out.get_noc_addr(page, off);
-                    noc_async_write(st + off, dst, 8 * RB8);
-                    noc_async_write(st + off + FB8, dst + FB8, 8 * RB8);
-                } else if constexpr (B8) {
-                    noc_async_write(st, out.get_noc_addr(page), TB8);
-                } else {
-                    const uint64_t dst = out.get_noc_addr(page, off0);
-                    noc_async_write(st + off0, dst, wlen);
-                    if constexpr (IL < 16) noc_async_write(st + off0 + FB, dst + FB, wlen);
+            const bool do_out = !(SKIP & 64) && !(masked && (SKIP & 2048)) && !(!masked && (SKIP & 4096));
+            if (do_out) {
+                for (uint32_t j = 0; j < NB; ++j, page += SS) {
+                    const uint32_t st = gbase + j * SB;
+                    if constexpr (B8 && IL == 8) {
+                        const uint32_t off = EB + (r0 >> 4) * 2 * FB8 + (r0 & 15) * RB8;
+                        const uint64_t dst = out.get_noc_addr(page, off);
+                        noc_async_write(st + off, dst, 8 * RB8);
+                        noc_async_write(st + off + FB8, dst + FB8, 8 * RB8);
+                    } else if constexpr (B8) {
+                        noc_async_write(st, out.get_noc_addr(page), TB8);
+                    } else {
+                        const uint64_t dst = out.get_noc_addr(page, off0);
+#ifdef T1_GATH_WR
+                        if constexpr (IL < 16) {
+                            noc_async_write_one_packet_set_state<false>(dst, wlen);
+                            ncrisc_noc_write_with_state<noc_mode, false, false, true>(
+                                noc_index, write_cmd_buf, st + off0, static_cast<uint32_t>(dst));
+                            ncrisc_noc_write_with_state<noc_mode, false, false, true>(
+                                noc_index, write_cmd_buf, st + off0 + FB, static_cast<uint32_t>(dst) + FB);
+                        } else {
+                            noc_async_write(st + off0, dst, wlen);
+                        }
+#else
+                        noc_async_write(st + off0, dst, wlen);
+                        if constexpr (IL < 16) noc_async_write(st + off0 + FB, dst + FB, wlen);
+#endif
+                    }
                 }
+#ifdef T1_GATH_WR
+                if constexpr (!B8 && IL < 16) {
+                    noc_nonposted_writes_num_issued[noc_index] += 2u * NB;
+                    noc_nonposted_writes_acked[noc_index] += 2u * NB;
+                }
+#endif
+            } else {
+                page += NB * SS;
             }
             dirty[grp] = true;
         }
