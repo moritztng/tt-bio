@@ -12,7 +12,9 @@
 #                                 conditioning, which the first (full-fidelity) warmups populate, so the forced
 #                                 -lo fold reads full-fidelity conditioning where `lo` reads its own.
 #   chip 13  sizesA            -- the lever at 256 and 512 tokens   } the multi-size OOM smoke, split over two
-#   chip 20  sizesB            -- the lever at 1024 and 1536 tokens } chips so the long sizes do not serialise.
+#   chip 27  sizesB            -- the lever at 1024 and 1536 tokens } chips so the long sizes do not serialise.
+#                                 27, not 20: `abba.sh` times chips 18-23 and 25, and a second process
+#                                 opening a chip mid-leg would both fail to open and spoil that leg.
 #   chip 15  sp                -- the real unforced switch at 512, the fold the sweep graded.
 #
 #   bash smoke.sh [lever]      lever defaults to dit_sp750; TREE=<dir> picks the tree (default the graded one).
@@ -89,7 +91,7 @@ LV_LO="-diff_lanes+dit_hifi2+dit_w8+dit_qkvf_h2"
 ( run1 n0    6  9TH6_512 "$LV_N0"; run1 sphi  6  9TH6_512 "$LV_SP" TT_BIO_DIT_STEPPREC_ARM=hi ) &
 ( run1 lo    7  9TH6_512 "$LV_LO"; run1 splo  7  9TH6_512 "$LV_SP" TT_BIO_DIT_STEPPREC_ARM=lo ) &
 ( run1 sizesA 13 9TH6_256,9TH6_512 "$LV_SP" ) &
-( run1 sizesB 20 l1024,l1536        "$LV_SP" ) &
+( run1 sizesB 27 l1024,l1536        "$LV_SP" ) &
 ( run1 sp     15 9TH6_512           "$LV_SP" ) &
 wait
 
