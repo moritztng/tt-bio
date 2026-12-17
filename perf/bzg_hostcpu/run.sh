@@ -3,7 +3,7 @@
 # Census guard before launch and every 5 min; on foreign use the job group is stopped and ALERT written.
 # Launch detached: setsid nohup bash perf/bzg_hostcpu/run.sh ... >/dev/null 2>&1 &
 set -euo pipefail
-R=/home/ttuser/bzg/bzg-hostcpu
+R=${BZG_DIR:-/home/ttuser/bzg/bzg-hostcpu}
 G=/home/ttuser/bzg/census/guard.sh
 NAME=$1; CHIP=$2; SCRIPT=$3; shift 3
 L=$R/out/$NAME.log; S=$R/out/$NAME.status

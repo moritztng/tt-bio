@@ -11,9 +11,9 @@ interleaved in ABBA rounds so clock and loadavg drift land on every arm alike:
   idlehost  the cell loop with featurisation done before the block and the write after it, so the
             host thread is idle during the fold (cell minus contention).
 
-Modifier: "<arm>+oldaug" featurises with the per-uid conformer augmentation loop instead of the
-batched augment_conformers. (The "+tt" trunk-replay arms of HOSTCPU.md ran on f15199e1fd/c5b594733f;
-trunk replay was rejected and is not on main.)
+Modifiers: "<arm>+tt" replays the trunk from a capture; "<arm>+oldaug" featurises with the per-uid
+conformer augmentation loop instead of the batched augment_conformers; "<arm>+spin|yield|pause|sleep|hybrid"
+sets how ttnn's host threads wait for the device (perf/bzg_hostspin/spinwait.c, loaded with LD_PRELOAD).
 
 Every block records wall, the gap to the previous block, main-thread and process CPU, CPU per
 thread name, AICLK sampled during it and loadavg. A final optional block runs the cell arm under
@@ -82,6 +82,8 @@ def main() -> int:
     ap.add_argument("--quiet-wait", type=float, default=900.0)
     ap.add_argument("--spy", default="", help="py-spy binary; omit to skip the spy block")
     ap.add_argument("--spy-blocks", type=int, default=2)
+    ap.add_argument("--sleep-ns", type=int, default=20000, help="nanosleep of the sleep/hybrid policies")
+    ap.add_argument("--hybrid-ns", type=int, default=50000, help="PAUSE phase of a wait under the hybrid policy")
     ap.add_argument("--work-dir", required=True)
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
@@ -172,6 +174,9 @@ def main() -> int:
             return state.model.predict_many(batches)
 
     def timed(arm, rnd, body):
+        sw = (ctypes.c_long * 3)()
+        if sw_stats is not None:
+            sw_stats(sw)
         th0, ru0, tc0 = threads_cpu(), resource.getrusage(resource.RUSAGE_SELF), time.thread_time()
         with clocksample.during(period=0.5) as clk:
             t0 = time.time()
@@ -186,8 +191,17 @@ def main() -> int:
              "threads_per_fold": per_name(th0, th1, main_tid, a.width), "aiclk": med,
              "clock_artifact": med is None or clocksample.is_clock_artifact(med, arch),
              "loadavg": round(os.getloadavg()[0], 2)}
+        if sw_stats is not None:
+            sw_stats(sw)
+            r["spinwait_per_fold"] = {"calls": sw[0] // a.width, "waits": sw[1] // a.width,
+                                      "slept_s": round(sw[2] / 1e9 / a.width, 3)}
         r.update(extra or {})
         return r
+
+    holders = [o for o in [state.model, *vars(state.model).values()]
+               if isinstance(getattr(o, "_levers", None), frozenset)]
+    base_levers = {id(o): o._levers - {"trunk_trace"} for o in holders}
+    rec["base_has_trunk_trace"] = any("trunk_trace" in o._levers for o in holders)
 
     import tt_bio.data.featurizer as F
     batched_aug = F.augment_conformers
@@ -201,11 +215,31 @@ def main() -> int:
                     ref_pos[included][None], resolved_mask[included][None], centering=True,
                     generator=generator)[0]
 
+    # "<arm>+<policy>": how ttnn's host threads wait for the device, switched in-process by the LD_PRELOAD
+    # probe perf/bzg_hostspin/spinwait.c (needs TT_METAL_OPERATION_TIMEOUT_SECONDS > 0, which routes every
+    # completion-queue and prefetch-queue poll through sched_yield). (mode, a, b) as in spinwait.c.
+    sw_set = getattr(ctypes.CDLL(None), "spinwait_set", None)
+    sw_stats = getattr(ctypes.CDLL(None), "spinwait_stats", None)
+    policies = {"spin": (1, 0, 0), "yield": (0, 0, 0), "pause": (2, 32, 0), "sleep": (3, a.sleep_ns, 0),
+                "hybrid": (4, a.sleep_ns, a.hybrid_ns)}
+    rec["spinwait"] = {"shim": sw_set is not None,
+                       "timeout_knob": os.environ.get("TT_METAL_OPERATION_TIMEOUT_SECONDS"),
+                       "sleep_ns": a.sleep_ns, "hybrid_ns": a.hybrid_ns}
+
     def run_arm(arm, rnd, nblocks):
-        # "<arm>+oldaug": featurisation with the per-uid conformer augmentation loop
+        # "<arm>+tt": the same arm with the Boltz-2 trunk replayed from a capture (lever trunk_trace);
+        # "<arm>+oldaug": featurisation with the per-uid conformer augmentation loop;
+        # "<arm>+<policy>": the device-wait policy above
         tag, (arm, *mods) = arm, arm.split("+")
-        if set(mods) - {"oldaug"}:
+        if set(mods) - {"tt", "oldaug", *policies}:
             raise SystemExit(f"unknown modifier in {tag!r}")
+        pol = [m for m in mods if m in policies]
+        if pol and (sw_set is None or not float(os.environ.get("TT_METAL_OPERATION_TIMEOUT_SECONDS") or 0)):
+            raise SystemExit(f"{tag!r} needs LD_PRELOAD=spinwait.so and TT_METAL_OPERATION_TIMEOUT_SECONDS > 0")
+        if sw_set is not None:
+            sw_set(*map(ctypes.c_long, policies[pol[0] if pol else "yield"]))
+        for o in holders:
+            o._levers = base_levers[id(o)] | ({"trunk_trace"} if "tt" in mods else set())
         F.augment_conformers = loop_aug if "oldaug" in mods else batched_aug
         blocks = run_arm_(arm, rnd, nblocks)
         for b in blocks:
@@ -249,7 +283,7 @@ def main() -> int:
         nxt.result()
         return blocks
 
-    # warm: one block of each kind of path, untimed
+    # warm: one block of each kind of path, untimed (a "+tt" arm captures its trunk here)
     arms = a.arms.split(",")
     run_arm("plain", -1, 1)
     for arm in dict.fromkeys(x.replace("plain", "cell").replace("nobeside", "cell").replace("idlehost", "cell")
