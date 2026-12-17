@@ -13017,6 +13017,12 @@ class TriangleMultiplication(Module):
                             t2m_pending = (x_chunk, c_done, back_mc)
                             c_done += int(x_chunk.shape[1])
                             continue
+                        if (c_done == 0 and int(x_chunk.shape[1]) == self._hidden and lever("trimul_t2pk")
+                                and x_chunk.dtype == x_out.dtype):
+                            # T2PK re-tiles the whole hidden where it lies; the move happens only if T2 declines.
+                            t2m_pending = (x_chunk, c_done, back_mc, "pk")
+                            c_done += int(x_chunk.shape[1])
+                            continue
                         if (c_done + int(x_chunk.shape[1]) == self._hidden and not back_ln_skip
                                 and _back_ln.eligible(x_chunk, x_out, c_done)):
                             # The last chunk's move also writes the output norm (back_ln.py).
@@ -13319,13 +13325,20 @@ class TriangleMultiplication(Module):
             x_cm = None
 
         def t2m_flush():
-            """The move T2m skipped, for every route but T2m itself."""
+            """The move T2m (or T2PK) skipped, for every route but T2m (T2PK) itself."""
             nonlocal t2m_pending
             if t2m_pending is not None:
                 _reblock.reblock_permute_back(t2m_pending[0], t2m_pending[2], out=x_out,
                                               c_off=t2m_pending[1])
-                ttnn.deallocate(t2m_pending[0])
-                t2m_pending = None
+                t2m_done()
+
+        def t2m_pk():
+            return t2m_pending is not None and t2m_pending[3:] == ("pk",)
+
+        def t2m_done():
+            nonlocal t2m_pending
+            ttnn.deallocate(t2m_pending[0])
+            t2m_pending = None
         if rows_tail:
             t2m_flush()
         if rows_tail and (host_acc or keep_chunks):
@@ -13359,15 +13372,21 @@ class TriangleMultiplication(Module):
             x_norm_in = None
         if (stream32 is not None and g_out_fused is not None and not x_normed and not add_to_input
                 and self.p_out_bias is None and not ops.taping()):
-            t2m_flush()
             fused = None
-            for st in ((stats_out, None) if stats_out is not None and stream32 is x_in else (None,)):
-                fused = _trimul_tail.fused_tail_ln(
-                    x, self.out_norm_weight, self.out_norm_bias, self.out_p_weight, g_out_fused, stream32,
-                    _mm_generic.ckc_args(self.compute_kernel_config), tuple(COMPUTE_GRID_MAIN),
-                    copy=None if stream32 is x_in else x_in, stream16=stream32 is x_in, stats=st)
+            for pk in ((True, False) if t2m_pk() else (False,)):
+                if not pk:
+                    t2m_flush()
+                for st in ((stats_out, None) if stats_out is not None and stream32 is x_in else (None,)):
+                    fused = _trimul_tail.fused_tail_ln(
+                        x, self.out_norm_weight, self.out_norm_bias, self.out_p_weight, g_out_fused, stream32,
+                        _mm_generic.ckc_args(self.compute_kernel_config), tuple(COMPUTE_GRID_MAIN),
+                        copy=None if stream32 is x_in else x_in, stream16=stream32 is x_in, stats=st,
+                        xcm=t2m_pending[0] if pk else None)
+                    if fused is not None:
+                        self.stats_written = st is not None
+                        break
                 if fused is not None:
-                    self.stats_written = st is not None
+                    t2m_done()
                     break
             if fused is not None:
                 ttnn.deallocate(x)
@@ -13390,10 +13409,12 @@ class TriangleMultiplication(Module):
             t2_wg = self.g_out_weight if t2_gate else None
             fused = None
             if t2m_pending is not None:
-                fused = _trimul_tail.fused_tail_ln(x, *t2_args, wg=t2_wg, moved=t2m_pending[:2])
+                if t2m_pk():
+                    fused = _trimul_tail.fused_tail_ln(x, *t2_args, wg=t2_wg, xcm=t2m_pending[0])
+                else:
+                    fused = _trimul_tail.fused_tail_ln(x, *t2_args, wg=t2_wg, moved=t2m_pending[:2])
                 if fused is not None:
-                    ttnn.deallocate(t2m_pending[0])
-                    t2m_pending = None
+                    t2m_done()
             t2m_flush()
             if fused is None:
                 fused = _trimul_tail.fused_tail_ln(x, *t2_args, wg=t2_wg)
