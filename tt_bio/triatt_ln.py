@@ -73,6 +73,20 @@ def head_pitch(MT) -> int:
 BIAS_HEADS = {"wormhole": False, "blackhole": True}
 #: bench-only stage skips (kernels/triatt_ln/compute.cpp ABL; perf/spd_m_protenix/tl_attr.py), 0 in production
 ABL = 0
+#: reader NOC pacing: in-flight tile reads per noc_async_read_barrier in plain x reads (None = arch default, 0 = off)
+R_PACE = None
+AUTO_R_PACE = {"wormhole": 0, "blackhole": 1}
+#: gather HM bias rows via local L1 CPU load/store instead of local NOC read + barrier (None = arch default)
+BG_CPU = None
+AUTO_BG_CPU = {"wormhole": False, "blackhole": True}
+#: core (0,0) reads w/gamma/beta from DRAM once and 2D-multicasts to the grid (g == 1, !lns; None = arch default)
+W_MCAST = None
+AUTO_W_MCAST = {"wormhole": False, "blackhole": True}
+#: stage-major batched LN + bias-first batched projection (None = arch default, 1 = off, 2..4 = rows/batch)
+CMP_BATCH = None
+AUTO_CMP_BATCH = {"wormhole": 1, "blackhole": 4}
+#: tiles per DST acquire inside CMP_BATCH LN eltwise stages (1..4)
+BBLK = 2
 #: rotate each core's plain-read rows by its row-split index, so the cores of a group do not all start on the same
 #: row residue and hit the same few DRAM banks in lockstep (head-major pages of one row tile are MT apart). Order
 #: only: every row is read, computed and written exactly as before. OpenDDE WH normal fold, same chip, CIFs identical,
@@ -82,6 +96,17 @@ STAGGER = True
 LN_BLK = 1
 #: row tiles of output the compute-to-writer CBs (c_2, c_4) hold; deeper decouples compute from the writer's bursts
 OUT_ROWS = 2
+#: rows a core's range is cut at under TR and HM: 16 whole units, 2 the finest (a core whose range starts or ends inside
+#: a unit reads and writes only its rows of the unit's half tiles, in 64 B pieces). 0 picks by `FINE_SPLIT`.
+SPLIT = 0
+#: parts where `unit_split` cuts every 2 rows once whole units leave the busiest core 1.2x the mean or more. Blackhole,
+#: Boltz-2 triatt_ln on 120 cores, ms/call start / end, torch.equal with outputs poisoned first (perf/bzg_pilot_neon_adv,
+#: .33, 1306-1350 MHz): 256 tokens 0.347 / 0.346 -> 0.257 / 0.256 (busiest 32 -> 18 rows), 320 0.362 / 0.361 -> 0.344 /
+#: 0.344 (32 -> 28), 448 0.746 / 0.748 -> 0.641 / 0.647 (64 -> 54). 384 (48 -> 40) is the one size it costs: 0.479 /
+#: 0.481 -> 0.487 / 0.485 over 10 interleaved passes, ~3 ms a fold; skew alone does not separate it from 320 and 448.
+#: 512 (80 rows against a 68.3 mean) stays whole: cut every 2 it reads 0.820 -> 0.884, every 8 0.832, so the call is
+#: bound by its bytes there, not its tail.
+FINE_SPLIT = {"wormhole": False, "blackhole": True}
 #: with two column groups (plain read), the two cores of a pair each read and norm every other row and copy the
 #: partner's normed tiles for the rest over the NOC (reader.cpp), so no row is read or normed twice. Same
 #: tiles into the same projection, so bit-identical. Only with bfp8 q|k|v (`_share`), i.e. OpenDDE WH fast today.
@@ -147,6 +172,18 @@ def split_rows(m, ncores):
     return out
 
 
+def unit_split(m, ncores, fine=False, l1_bias=False):
+    """`split_rows` for m rows that run in 16-row units (TR, HM): [(first row, rows)] per core, cut every SPLIT rows, or
+    with SPLIT 0 every 2 where `fine`, every core gets a whole unit, and either `l1_bias` (partial bias writes land in
+    L1, so any non-divisible unit count wins) or whole units leave the busiest core >= 1.2x the mean (DRAM bias).
+    With fewer units than cores each core already holds at most one, and cutting them only adds partial-unit reads."""
+    assert SPLIT in (0, 2, 4, 8, 16), f"triatt_ln.SPLIT {SPLIT}: 0 or a 2-row multiple that divides 16 (64 B pieces)"
+    units = m // 16
+    skewed = (l1_bias and units % ncores != 0) or (5 * 16 * -(-units // ncores) * ncores >= 6 * m)
+    cut = SPLIT or (2 if fine and units >= ncores and skewed else 16)
+    return [(cut * a, cut * n) for a, n in split_rows(m // cut, ncores)]
+
+
 def out_page(r, h, H, MT):
     """writer.cpp: head-major page of row tile r, head tile h (kernels/triatt HEAD_MAJOR_MT)."""
     return ((r // MT) * H + h) * MT + r % MT
@@ -162,10 +199,23 @@ def _cb(idx, core_grid, tiles, dtype=ttnn.bfloat16):
                              format_descriptors=[fmt])
 
 
-def _cb_bytes(kt, nw, tr, share=False):
+def _cb_bytes(kt, nw, tr, share=False, mb=1):
     """L1 bytes per core of `_build`'s circular buffers."""
-    bf = kt * nw + 2 * kt + OUT_ROWS * nw + (tr * 16 * kt + 16 if tr else 2 * RB * kt) + 2 * kt + 1 + share * (2 * kt + 2)
-    return bf * MG.tile_bytes(ttnn.bfloat16) + (4 + 2 * kt) * MG.tile_bytes(ttnn.float32)
+    mb = max(1, int(mb))
+    bf = (kt * nw + max(2, mb) * kt + OUT_ROWS * nw
+          + (tr * 16 * kt + 16 if tr else max(2 * RB, mb + RB) * kt)
+          + 2 * kt + 1 + share * (2 * kt + 2))
+    fp = (1 + 3 * mb + 2 * mb * kt) * MG.tile_bytes(ttnn.float32)
+    return bf * MG.tile_bytes(ttnn.bfloat16) + fp
+
+
+def _mcast_args(device, gx, gy):
+    """weight_mcast.hpp's common args for (0, 0)..(gx-1, gy-1), sender (0, 0), and its two semaphores."""
+    phys = lambda cx, cy: device.worker_core_from_logical_core(ttnn.CoreCoord(cx, cy))  # noqa: E731
+    lo, hi = phys(0, 0), phys(gx - 1, gy - 1)
+    grid = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(gx - 1, gy - 1))])
+    return ([lo.x, lo.y, hi.x, hi.y, gx * gy, (lo.x << 16) | lo.y],
+            [ttnn.SemaphoreDescriptor(id=i, core_ranges=grid, initial_value=0) for i in (0, 1)])
 
 
 def _lcf(dev):
@@ -230,7 +280,8 @@ def _cb_tiles(cols, nw):
     return OUT_ROWS * lcm([q for _, q, _ in cols]), OUT_ROWS * lcm([nw - q for _, q, _ in cols if nw > q])
 
 
-def _build(x, w, ln_w, ln_b, outs, grid, ckc, eps, H, MT, tr, g, nw, cols=None, hm=0):
+def _build(x, w, ln_w, ln_b, outs, grid, ckc, eps, H, MT, tr, g, nw, cols=None, hm=0,
+           mb=1, mcast=False, r_pace=0, bg_cpu=False):
     kt, nwf = int(x.shape[-1]) // TILE, int(w.padded_shape[-1]) // TILE
     m = 1
     for d in list(x.padded_shape)[:-1]:
@@ -239,27 +290,34 @@ def _build(x, w, ln_w, ln_b, outs, grid, ckc, eps, H, MT, tr, g, nw, cols=None, 
     gx, gy = grid
     core_grid = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(gx - 1, gy - 1))])
     rd, wr, cp = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
-    # TR and HM split 16-row units (2 per row-tile pair (bt, jt)), the rest splits row tiles. Core c is in
-    # column group c % g, and every group splits the same rows.
+    # TR and HM walk rows in 16-row units (2 per row-tile pair (bt, jt)) and split them every SPLIT rows, the rest
+    # splits row tiles. Core c is in column group c % g, and every group splits the same rows.
     units = tr or hm
-    split = split_rows(m // 16 if units else m, gx * gy // g) + [(0, 0)] * (g - 1)   # the idle remainder
+    from .tenstorrent import is_wormhole
+    fine = FINE_SPLIT["wormhole" if is_wormhole() else "blackhole"]
+    l1_bias = bool(hm) and not tr and outs[-1].memory_config().buffer_type == ttnn.BufferType.L1
+    split = (unit_split(m, gx * gy // g, fine, l1_bias) if units else split_rows(m, gx * gy // g)) + [(0, 0)] * (g - 1)   # idle
     nq = max(q for _, q, _ in cols) if cols else 0
     lns = _share(g, tr, H, bool(nq))
+    mb = int(mb) if (mb > 1 and not lns and tr != 1) else 1
+    mcast = bool(mcast) and g == 1 and not lns and gx * gy > 1
+    mc, mc_sems = _mcast_args(x.device(), gx, gy) if mcast else ([], [])
     phys = lambda c: x.device().worker_core_from_logical_core(ttnn.CoreCoord(c % gx, c // gx))  # noqa: E731
     c2, c4 = _cb_tiles(cols, nw) if cols else (OUT_ROWS * nw, 0)
+    if c4 and mb > OUT_ROWS:
+        c4 = mb * (c4 // OUT_ROWS)
     for c in range(gx * gy):
         r0, n = split[c // g]
         cx, cy = c % gx, c // gx
-        rows = 16 * n if units else n
         n0, q, end = cols[c % g] if cols else ((c % g) * nw, 0, nwf)
         s = (c // g) % n if STAGGER and not units and n else 0
         bi = 4 * H - n0 if hm and 0 <= 4 * H - n0 < nw else 0xFFFF   # the bias tile's place in this group, if any
         own = 2 + c % g if lns else 0
         part = [phys(c - c % g + j) for j in range(g) if j != c % g] if lns and n else []   # partners, group order
-        rd[cx][cy] = [r0, n if tr else rows, int(bool(tr)), MT, n0, s, own, g] + [v for q_ in part for v in (q_.x, q_.y)] \
-            + [0, 0] * (g - 1 - len(part))   # TR reads units, plain rows
-        wr[cx][cy] = [r0, rows, int(bool(tr)), MT, n0, q, end, s, hm if bi != 0xFFFF else 0]
-        cp[cx][cy] = [rows, q, c % g, bi]
+        rd[cx][cy] = [r0, n, int(bool(tr)), MT, n0, s, own, g] + [v for q_ in part for v in (q_.x, q_.y)] \
+            + [0, 0] * (g - 1 - len(part)) + ([int(c == 0)] if mcast else [])
+        wr[cx][cy] = [r0, n, int(bool(tr)), MT, n0, q, end, s, hm if bi != 0xFFFF else 0]
+        cp[cx][cy] = [n, q, c % g, bi]
     inv = struct.unpack("<I", struct.pack("<f", 1.0 / int(x.shape[-1])))[0] >> 16
     eps_bits = struct.unpack("<I", struct.pack("<f", float(eps)))[0]
     acc = lambda t: list(ttnn.TensorAccessorArgs(t).get_compile_time_args())  # noqa: E731
@@ -267,33 +325,42 @@ def _build(x, w, ln_w, ln_b, outs, grid, ckc, eps, H, MT, tr, g, nw, cols=None, 
     reader = ttnn.KernelDescriptor(
         kernel_source=str(KERNEL_DIR / "reader.cpp"), source_type=src, core_ranges=core_grid,
         compile_time_args=[kt, nw, RB, (inv << 16) | inv, eps_bits, nwf] + acc(x) + acc(w) + acc(ln_w) + acc(ln_b),
-        defines=([("ABL_R", "1")] if ABL & 8 else []) + [("HM", "1")] * bool(hm),
-        runtime_args=rd, common_runtime_args=[0] * 4, config=ttnn.ReaderConfigDescriptor())
+        defines=([("ABL_R", "1")] if ABL & 8 else [])
+        + ([("ABL_RW", "1")] if ABL & 16 else [])
+        + ([("R_PACE", str(r_pace))] if r_pace else [])
+        + ([("W_MCAST", "1")] if mcast else [])
+        + [("HM", "1")] * bool(hm),
+        runtime_args=rd, common_runtime_args=[0] * (4 + len(mc)), config=ttnn.ReaderConfigDescriptor())
     writer = ttnn.KernelDescriptor(
         kernel_source=str(KERNEL_DIR / "writer.cpp"), source_type=src, core_ranges=core_grid,
         compile_time_args=[H, MT, nw, nwf] + sum((acc(o) for o in outs), []),
-        defines=([("ABL_W", "1")] if ABL & 4 else []) + _nq(nq) + [("HP", "1")] * _hp(outs, H, MT) + [("HM", "1")] * bool(hm),
+        defines=([("ABL_W", "1")] if ABL & 4 else [])
+        + ([("BG_CPU", "1")] if bg_cpu else [])
+        + _nq(nq) + [("HP", "1")] * _hp(outs, H, MT) + [("HM", "1")] * bool(hm),
         runtime_args=wr, common_runtime_args=[0] * len(outs), config=ttnn.WriterConfigDescriptor())
     fid, approx, _, full = ckc
     compute = ttnn.KernelDescriptor(
         kernel_source=str(KERNEL_DIR / "compute.cpp"), source_type=src, core_ranges=core_grid,
-        compile_time_args=[kt, nw, 0, ABL], runtime_args=cp, defines=_nq(nq) + _lnblk() + [("LNS", str(g))] * lns + [("HM", "1")] * bool(hm),   # RNE off: pack truncates, as T1 ships
+        compile_time_args=[kt, nw, 0, ABL & 3], runtime_args=cp,
+        defines=_nq(nq) + _lnblk() + [("LNS", str(g))] * lns + [("HM", "1")] * bool(hm)
+        + ([("CMP_BATCH", str(mb)), ("BBLK", str(BBLK))] if mb > 1 else []),   # RNE off: pack truncates, as T1 ships
         config=ttnn.ComputeConfigDescriptor(math_fidelity=fid, math_approx_mode=approx,
                                             fp32_dest_acc_en=True, dst_full_sync_en=full))
-    cbs = [_cb(0, core_grid, kt * nw), _cb(1, core_grid, 2 * kt), _cb(2, core_grid, c2, outs[0].dtype),
-           _cb(7, core_grid, tr * 16 * kt if tr else 2 * RB * kt), _cb(8, core_grid, kt), _cb(9, core_grid, kt),
+    cbs = [_cb(0, core_grid, kt * nw), _cb(1, core_grid, max(2, mb) * kt), _cb(2, core_grid, c2, outs[0].dtype),
+           _cb(7, core_grid, tr * 16 * kt if tr else max(2 * RB, mb + RB) * kt), _cb(8, core_grid, kt), _cb(9, core_grid, kt),
            _cb(10, core_grid, 1)]
     if tr:
         cbs.append(_cb(3, core_grid, 16))   # the 32 half tiles of one channel tile
     if c4:
         cbs.append(_cb(4, core_grid, c4))   # the bf16 rest: bias, and the gate unless triatt_ln_b8g
     if hm:
-        cbs += [_cb(15, core_grid, hm), _cb(18, core_grid, 1)]   # HM: the writer's stages, compute's bias tile
+        cbs += [_cb(15, core_grid, hm), _cb(18, core_grid, mb)]   # HM: the writer's stages, compute's bias tile(s)
     if lns:
         cbs += [_cb(5, core_grid, 2 * kt), _cb(6, core_grid, 2)]   # the partner's xn, own-xn tokens
-    cbs += [_cb(i, core_grid, t, ttnn.float32) for i, t in ((11, 1), (12, 1), (13, 1), (14, 1), (16, kt), (17, kt))]
-    sems = [ttnn.SemaphoreDescriptor(id=0, core_ranges=core_grid, initial_value=0)] if lns else []
-    return {"kernels": [reader, writer, compute], "cbs": cbs, "sems": sems}
+    cbs += [_cb(i, core_grid, t, ttnn.float32)
+            for i, t in ((11, 1), (12, mb), (13, mb), (14, mb), (16, mb * kt), (17, mb * kt))]
+    sems = mc_sems if mcast else ([ttnn.SemaphoreDescriptor(id=0, core_ranges=core_grid, initial_value=0)] if lns else [])
+    return {"kernels": [reader, writer, compute], "cbs": cbs, "sems": sems, "mc": mc}
 
 
 def ln_qkvgb_heads(x, ln_w, ln_b, w, ckc, n_heads, head_dim, bias_channels, grid, eps=1e-5, transposed=False,
@@ -371,20 +438,40 @@ def _hp(outs, H, MT):
 
 
 def _launch(x, w, ln_w, ln_b, outs, grid, ckc, eps, H, MT, tag, plan, cols=None, hm=0):
+    from .tenstorrent import is_wormhole
+    arch = "wormhole" if is_wormhole() else "blackhole"
     g, nw, tr = plan
+    lns = _share(g, tr, H, bool(cols))
+    kt = int(x.shape[-1]) // TILE
+    req_mb = AUTO_CMP_BATCH[arch] if CMP_BATCH is None else int(CMP_BATCH)
+    mb = req_mb if (req_mb > 1 and not lns and tr != 1) else 1
+    if mb > 1:
+        extra_hm = (hm + mb) * MG.tile_bytes(ttnn.bfloat16) if hm else 0
+        try:
+            lcf = _lcf(x.device())
+        except TypeError:
+            lcf = None
+        if lcf is not None and _cb_bytes(kt, nw, tr, lns, mb) + extra_hm > lcf:
+            mb = 1
+    req_mcast = AUTO_W_MCAST[arch] if W_MCAST is None else bool(W_MCAST)
+    mcast = req_mcast and g == 1 and not lns and grid[0] * grid[1] > 1
+    r_pace = AUTO_R_PACE[arch] if R_PACE is None else int(R_PACE)
+    bg_cpu = AUTO_BG_CPU[arch] if BG_CPU is None else bool(BG_CPU)
     # x's buffer type is in the reader's compile-time args (TensorAccessorArgs): an L1 pair (the ending
     # block's transpose) must not reuse a DRAM pair's program. Same for each output's buffer type.
     key = (x.device().id(), str(x.memory_config().buffer_type),
            tuple(str(o.memory_config().buffer_type) for o in outs),
            tuple(int(d) for d in x.padded_shape), tuple(int(d) for d in w.padded_shape), H, tag,
-           tuple(grid), tuple(str(a) for a in ckc), float(eps), plan, ABL, STAGGER, LN_BLK, OUT_ROWS, RB, LN_SHARE, tuple(LN_SHARE_WIDE.values()), tuple(cols or ()),
-           _hp(outs, H, MT), hm)
+           tuple(grid), tuple(str(a) for a in ckc), float(eps), plan, ABL, STAGGER, LN_BLK, OUT_ROWS, SPLIT,
+           tuple(FINE_SPLIT.values()), RB, LN_SHARE, tuple(LN_SHARE_WIDE.values()), tuple(cols or ()),
+           _hp(outs, H, MT), hm, r_pace, bg_cpu, mb, BBLK if mb > 1 else 0, mcast)
     entry = _CACHE.get(key)
     if entry is None:
-        entry = _CACHE[key] = _build(x, w, ln_w, ln_b, outs, grid, ckc, eps, H, MT, tr, g, nw, cols, hm)
+        entry = _CACHE[key] = _build(x, w, ln_w, ln_b, outs, grid, ckc, eps, H, MT, tr, g, nw,
+                                     cols, hm, mb, mcast, r_pace, bg_cpu)
     reader, writer, _ = entry["kernels"]
     reader.common_runtime_args = [x.buffer_address(), w.buffer_address(), ln_w.buffer_address(),
-                                  ln_b.buffer_address()]
+                                  ln_b.buffer_address()] + entry.get("mc", [])
     writer.common_runtime_args = [o.buffer_address() for o in outs]
     pd = ttnn.ProgramDescriptor(kernels=entry["kernels"], semaphores=entry["sems"], cbs=entry["cbs"])
     try:

@@ -130,7 +130,8 @@ def _ok(f, fy, is_y, ht, row=None, is_z=False):
 
 
 @_ops.fused_kernel("addcmul_at")
-def addcmul_at(x, y, z, width, x_off=0, y_off=0, z_off=0, out_dtype=None, x_row=None, z_row=None):
+def addcmul_at(x, y, z, width, x_off=0, y_off=0, z_off=0, out_dtype=None, x_row=None, z_row=None,
+               memory_config=None):
     """``x[.., off_x:off_x+width] + y[..] * z[..]`` (offsets and width in elements, tile-aligned; `x_row` / `z_row`
     the row block of a stacked x / z, see the module docstring).
 
@@ -153,11 +154,13 @@ def addcmul_at(x, y, z, width, x_off=0, y_off=0, z_off=0, out_dtype=None, x_row=
     wt = width // TILE
     device = y.device()
     out_dtype = out_dtype or fy[4]
+    out_mc = memory_config or ttnn.DRAM_MEMORY_CONFIG
     out = ttnn.allocate_tensor_on_device(ttnn.Shape(fy[0][:-1] + [width]), out_dtype, ttnn.TILE_LAYOUT, device,
-                                         ttnn.DRAM_MEMORY_CONFIG)
+                                         out_mc)
     rx, rz = _rows(fx, ht, x_row), _rows(fz, ht, z_row)
     # The buffer types are compile-time args of the TensorAccessors: an L1 operand must not reuse a DRAM program.
-    key = (device.id(), ht, wt, fx[1:3], fy[2], fz[1:3], rx, rz, fy[4], fz[4], out_dtype, *(f[6].buffer_type for f in (fx, fy, fz)))
+    key = (device.id(), ht, wt, fx[1:3], fy[2], fz[1:3], rx, rz, fy[4], fz[4], out_dtype,
+           *(f[6].buffer_type for f in (fx, fy, fz)), out_mc.buffer_type)
     entry = _CACHE.get(key)
     if entry is None:
         entry = _CACHE[key] = _build(x, y, z, out, device, ht, wt, x_row, z_row, fx, fy, fz)
