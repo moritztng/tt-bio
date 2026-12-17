@@ -99,7 +99,10 @@ void kernel_main() {
         for (uint32_t i = 0; i < 512; ++i) p[i] = SCALER;
         cb_push_back(cb_scaler, 1);
     }
-#if (LN1P == 0) || (HM && !PB_FOLD)
+#ifndef FAST_RSQRT
+#define FAST_RSQRT 1
+#endif
+#if (LN1P == 0) || (FAST_RSQRT == 2) || (HM && !PB_FOLD)
     {
         cb_reserve_back(cb_eps, 1);
         auto* p = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_eps));

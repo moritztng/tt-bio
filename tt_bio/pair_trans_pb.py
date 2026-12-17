@@ -30,10 +30,12 @@ FC3_SEP = 1         # 0=seed_res in DST (no cb_fc3), 1=batched fc3 + add_tiles
 MM2X2_FC3 = 0
 LN1P = 2            # 0=2-pass LN, 1=1-pass + in-DST affine, 2=1-pass + batched affine,
                     # 3=2 with the variance taken from the centered values (no E[z^2]-E[z]^2)
+                    # 4=3 with E[z] from the row reduce instead of the ones-matmul (exact mean)
 SQ_BF16 = 1         # 0=fp32 cb_tmp, 1=bf16 cb_tmp
 ALL_BF16 = 1        # 1=all intermediate CBs bf16 (zero reconfig_data_format when w12/w3 are bf16)
 W1_HALF = 1         # 1=w1 pre-scaled by 0.5 (4-instr/row pipelined SFPLUTFP32 SiLU)
-FAST_RSQRT = 1      # 1=10-bit approx + 1 Newton step (~20-bit fp32), 0=23-bit SQRT body
+FAST_RSQRT = 1      # 1=10-bit approx + 1 Newton step (~20-bit fp32), 0=23-bit SQRT body,
+                    # 2=stock cb_eps add + rsqrt_tile (LN1P 3/4 only; diagnostic reference)
 GATE_FID = "HiFi2"
 FC1_FID = None      # None -> inherit kernel fidelity
 FC2_FID = None
@@ -143,7 +145,7 @@ def _cb_bytes(kt: int, nh: int, ct: int, wdtype, mb: int, j_chunk: int, hm: int,
     w_bytes = (kt * 2 * nh + nh * ct) * MG.tile_bytes(wdtype)
     gate_tiles = 8 if b_mode == 1 else (mb * j_chunk)
     fc2_tiles = 0 if b_mode == 1 else (mb * j_chunk)
-    need_eps = (ln1p == 0) or (hm > 0 and not pb_fold)
+    need_eps = (ln1p == 0) or (int(FAST_RSQRT) == 2) or (hm > 0 and not pb_fold)
     need_xc = (ln1p != 1) or (hm > 0 and not pb_fold)
     bf = (
         max(2 * wb, mb + wb) * ct
@@ -229,6 +231,7 @@ def _build(z, w12, w3, gz, bz, z_out, pb_args, grid, fidelity, eps, kt, nh, ct, 
         ("HM", "1" if hm else "0"),
         ("PB_FOLD", str(pb_fold)),
         ("LN1P", str(ln1p)),
+        ("FAST_RSQRT", str(fast_rsqrt)),
     ]
     if ABL:
         rdefs += [("ABL", str(ABL))]
@@ -303,7 +306,7 @@ def _build(z, w12, w3, gz, bz, z_out, pb_args, grid, fidelity, eps, kt, nh, ct, 
         ),
     )
 
-    need_eps = (ln1p == 0) or (hm > 0 and not pb_fold)
+    need_eps = (ln1p == 0) or (int(FAST_RSQRT) == 2) or (hm > 0 and not pb_fold)
     need_xc = (ln1p != 1) or (hm > 0 and not pb_fold)
     gate_tiles = 8 if b_mode == 1 else (mb * j_chunk)
     inter_dt = ttnn.bfloat16 if all_bf16 else ttnn.float32
