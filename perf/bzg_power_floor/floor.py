@@ -3,16 +3,16 @@
 
 One chip (TT_VISIBLE_DEVICES, a UMD index; sysfs is read on its /dev node via tt_bio.runtime).
 
-  --mode floor --arm closed|bare|fw|ttbio|warm [--nops N] --secs S --out X.json
+  --mode floor --arm closed|bare|fw|ttbio|warm [--fw] --secs S --out X.json
       closed  nothing opened, telemetry only
       bare    ttnn.open_device(0), no tt_bio import (the wheel's precompiled firmware)
-      fw      tt_bio overlay + fw_idle_backoff(N), firmware JIT-built (N=0: same JIT path, stock loops)
+      fw      bare open through the tt_bio overlay with fw_clock_gating, firmware JIT-built
       ttbio   tt_bio.tenstorrent.get_device(trace="diffusion"), the open every fold uses
-      warm    ttbio + Boltz-2 loaded + one B=8 cfcb_512 batch run, then idle (add --nops N for the patch)
-  --mode single --nops N --out X.json      one B=8 leg: cold + warm untimed, then a timed batch under
+      warm    ttbio + Boltz-2 loaded + one B=8 cfcb_512 batch run, then idle (--fw: with fw_clock_gating)
+  --mode single [--fw] --out X.json         one B=8 leg: cold + warm untimed, then a timed batch under
                                            /tmp/bzg-timing.lock with board power / AICLK / Vcore sampled inside it
-  --mode abba --pairs 4 --nops N --chip C --cores a,b --out X.json
-      A = main (precompiled firmware), B = main + fw_idle_backoff(N); A B B A ..., own TT_METAL_CACHE per arm,
+  --mode abba --pairs 4 --chip C --cores a,b --out X.json
+      A = main (precompiled firmware), B = main + fw_clock_gating; A B B A ..., own TT_METAL_CACHE per arm,
       pod guard before every leg.
 Telemetry is read-only sysfs. Nothing here writes a limit, a clock or firmware to flash.
 """
@@ -104,11 +104,10 @@ class Sampler:
         }
 
 
-def _fw_overlay(nops: int):
-    """Point this process at an overlay with fw_idle_backoff(nops); must run before ttnn is imported."""
+def _fw_overlay():
+    """Point this process at an overlay with fw_clock_gating; must run before ttnn is imported."""
     from tt_bio import metal_overlay as M
-    M.PATCHES["fw_idle_backoff"] = M.fw_idle_backoff(nops)
-    return M.enable(("fw_idle_backoff",))
+    return M.enable(("fw_clock_gating",))
 
 
 def _digest(tensors) -> str:
@@ -191,11 +190,11 @@ def _env_facts() -> dict:
 
 def run_floor(a) -> int:
     node = _node()
-    res = {"arm": a.arm, "label": a.label, "nops": a.nops, "node": node, "secs": a.secs}
+    res = {"arm": a.arm, "label": a.label, "fw": a.fw, "node": node, "secs": a.secs}
     t_open = time.time()
     dev = None
-    if a.arm in ("fw",) or (a.arm == "warm" and a.nops is not None):
-        res["overlay"] = str(_fw_overlay(a.nops))
+    if a.arm == "fw" or (a.arm == "warm" and a.fw):
+        res["overlay"] = str(_fw_overlay())
     if a.arm == "bare" or a.arm == "fw":
         import ttnn
         dev = ttnn.open_device(device_id=0)
@@ -228,9 +227,9 @@ def run_floor(a) -> int:
 
 def run_single(a) -> int:
     node = _node()
-    if a.nops is not None:
-        _fw_overlay(a.nops)
-    run_once = _setup_model(a.batch, f"leg{a.nops}")
+    if a.fw:
+        _fw_overlay()
+    run_once = _setup_model(a.batch, f"leg{'B' if a.fw else 'A'}")
     _ = run_once()
     warm = run_once()
     t_wait = time.time()
@@ -245,7 +244,7 @@ def run_single(a) -> int:
         load1 = os.getloadavg()[0]
         fcntl.flock(lock, fcntl.LOCK_UN)
     res = dict(
-        arm="B" if a.nops is not None else "A", nops=a.nops, node=node, B=a.batch,
+        arm="B" if a.fw else "A", node=node, B=a.batch,
         git=_rev(),
         wall_s=round(dt, 4), s_per_fold=round(dt / a.batch, 4),
         tele=s.summary(t0, t1), J_per_fold=None,
@@ -284,7 +283,7 @@ def run_abba(a) -> int:
         cmd = ["flock", f"/tmp/bzg-chip-{a.chip}.lock", "taskset", "-c", a.cores, sys.executable, __file__,
                "--mode", "single", "--batch", str(a.batch), "--out", str(leg)]
         if arm == "B":
-            cmd += ["--nops", str(a.nops)]
+            cmd += ["--fw"]
         print(f"=== LEG {i} pair={p} arm={arm} {time.strftime('%H:%M:%SZ', time.gmtime())} ===", flush=True)
         r = subprocess.run(cmd, env=env)
         if r.returncode != 0:
@@ -300,7 +299,7 @@ def run_abba(a) -> int:
                          A_W=la["tele"].get("W_mean"), B_W=lb["tele"].get("W_mean"),
                          A_J=la["J_per_fold"], B_J=lb["J_per_fold"]))
     med = lambda k: round(statistics.median(r[k] for r in rows), 4)  # noqa: E731
-    summ = dict(finished=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), chip=a.chip, B=a.batch, nops=a.nops,
+    summ = dict(finished=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), chip=a.chip, B=a.batch, B_patch="fw_clock_gating",
                 A_med=med("A"), B_med=med("B"), d_med=med("d"), deltas=[r["d"] for r in rows],
                 A_clk_med=med("A_clk"), B_clk_med=med("B_clk"), A_W_med=med("A_W"), B_W_med=med("B_W"),
                 A_digests=sorted({l["coords_digest"] for l in legs if l["arm"] == "A"}),
@@ -315,7 +314,7 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--mode", choices=("floor", "single", "abba"), required=True)
     ap.add_argument("--arm", choices=("closed", "bare", "fw", "ttbio", "warm"))
-    ap.add_argument("--nops", type=int, default=None, help="fw_idle_backoff nops per spin iteration")
+    ap.add_argument("--fw", action="store_true", help="add the fw_clock_gating firmware overlay patch")
     ap.add_argument("--secs", type=float, default=60.0)
     ap.add_argument("--settle", type=float, default=5.0)
     ap.add_argument("--batch", type=int, default=8)
