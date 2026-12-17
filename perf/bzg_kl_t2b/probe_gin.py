@@ -53,6 +53,37 @@ def run(mod, dev, z_t, m_d, levers, verbose=False):
     return h
 
 
+PHASE = {}
+
+
+def wrap_phases(dev):
+    """Synchronised wall time of every T1 and T2 call (attribution only, never the A/B number)."""
+    for name in ("fused_in_ln", "fused_tail_ln"):
+        fn = getattr(T, name)
+
+        def timed(*args, _fn=fn, _name=name, **kw):
+            ttnn.synchronize_device(dev)
+            t0 = time.perf_counter()
+            out = _fn(*args, **kw)
+            ttnn.synchronize_device(dev)
+            PHASE.setdefault(_name, []).append((time.perf_counter() - t0) * 1e3)
+            return out
+        setattr(T, name, timed)
+
+
+def phase_legs(mod, dev, z, m_d, base, gin, reps):
+    for arm in "ABBA":
+        with TT.lever_scope(base if arm == "A" else gin):
+            for _ in range(3):
+                mod(z, m_d, add_to_input=True)
+            PHASE.clear()
+            for _ in range(reps):
+                mod(z, m_d, add_to_input=True)
+            med = {k: sorted(v)[len(v) // 2] for k, v in PHASE.items()}
+            print(f"  phase {arm} " + " ".join(f"{k}={v:.4f}ms(n={len(PHASE[k])})" for k, v in med.items())
+                  + f" aiclk {aiclk()}", flush=True)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--sizes", default="256,384,512,768,1024")
@@ -61,6 +92,7 @@ def main():
     ap.add_argument("--reps", type=int, default=50)
     ap.add_argument("--form", type=int, default=1)
     ap.add_argument("--verbose", action="store_true")
+    ap.add_argument("--phase", action="store_true")
     a = ap.parse_args()
     T.T2_GIN_FORM = a.form
     dev = TT.get_device()
@@ -107,6 +139,10 @@ def main():
                 ttnn.synchronize_device(dev)
                 return (time.perf_counter() - t0) * 1e3 / a.reps, c0, aiclk()
 
+        if a.phase:
+            wrap_phases(dev)
+            phase_legs(mod, dev, z, m_d, base, gin, 20)
+            return
         res = {"A": [], "B": []}
         for arm in "ABBAABBA":
             dt, c0, c1 = leg(base if arm == "A" else gin)
