@@ -2284,6 +2284,32 @@ def t1_mask_ok(mask, x):
             and mask.memory_config() == ttnn.DRAM_MEMORY_CONFIG)
 
 
+# Audit for the `mask01` claim trimul_t1_fgmask rides on (TT_BIO_T1_MASK01_AUDIT=1). Under the fused gate a
+# masked call computes UNMASKED and the gathers zero `a` where the mask is 0, which equals the masked result
+# only if the mask really holds nothing but 0 and 1. Counts [calls, calls with a value outside {0, 1}] and
+# keeps the worst offending value seen.
+T1_MASK01_AUDIT = [0, 0, 0.0]
+
+
+def t1_mask01_audit(mask):
+    """Download `mask` once per call and record any value that is neither 0 nor 1."""
+    m = ttnn.to_torch(mask).float()
+    bad = (m != 0) & (m != 1)
+    T1_MASK01_AUDIT[0] += 1
+    if T1_MASK01_AUDIT[0] == 1:
+        print(f"T1_MASK01_AUDIT: live, first mask {tuple(m.shape)} min {float(m.min()):.6g} "
+              f"max {float(m.max()):.6g} zeros {int((m == 0).sum())}", flush=True)
+    if T1_MASK01_AUDIT[0] % 200 == 0:
+        print(f"T1_MASK01_AUDIT: {T1_MASK01_AUDIT[0]} masked fused-gate calls, "
+              f"{T1_MASK01_AUDIT[1]} with a value outside {{0, 1}}", flush=True)
+    if bool(bad.any()):
+        T1_MASK01_AUDIT[1] += 1
+        worst = float(m[bad].abs().max())
+        T1_MASK01_AUDIT[2] = max(T1_MASK01_AUDIT[2], worst)
+        print(f"T1_MASK01_AUDIT: {int(bad.sum())} of {m.numel()} mask values outside "
+              f"{{0, 1}}, worst |v| = {worst:.6g}", flush=True)
+
+
 def t1_any() -> bool:
     """T1 may serve some plan: the knob, trimul_t1 (every plan's master), or a wide plan's own lever."""
     from .tenstorrent import lever

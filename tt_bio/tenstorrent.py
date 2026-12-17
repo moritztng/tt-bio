@@ -100,6 +100,9 @@ _TRIATT_BLOCK_REFUSED: dict = {}
 # Skip constructing and adding an all-zero additive attn_mask when mask_1d is all-ones (bit-exact);
 # False restores the old zero-add path for A/B.
 SKIP_ZERO_ATTN_MASK = True
+# Diagnostic: audit every mask a module declares 0/1 (`mask01`) before T1's fused gate trusts it
+# (trimul_tail.t1_mask01_audit). Off by default, it downloads the mask on every masked T1 call.
+T1_MASK01_AUDIT = bool(os.environ.get("TT_BIO_T1_MASK01_AUDIT"))
 # Cap on OPM's per-I-block matmul result, which is (rows*c_a, c_b*tokens) in bf16 and therefore
 # grows with the SQUARE of the token count at fixed `rows`. At OPM_CHUNK_SIZE=256 and 992 padded
 # tokens that single tensor is 520093696 B -- which is exactly, to the byte, the allocation 9i3p
@@ -11729,6 +11732,8 @@ class TriangleMultiplication(Module):
             self._t1_w[(w8, gx)] = (up(wpT), up(wgT), up(wgo) if w8 else None)
         wts = self._t1_w[(w8, gx)]
         fold = mask is not None and TT1.t1_mask_ok(mask, x)
+        if T1_MASK01_AUDIT and fold and self.mask01:
+            TT1.t1_mask01_audit(mask)
         ckc = _mm_generic.ckc_args(self.compute_kernel_config)
         if lever("trimul_gin_hifi2"):
             ckc = (ttnn.MathFidelity.HiFi2,) + ckc[1:]
