@@ -26,7 +26,7 @@ g=$(bash /home/ttuser/bzg/census/guard.sh) || { log "refused: $g"; exit 3; }
 log "verify start on chip 28"
 ( cd $T/perf/bzg_triatt_lx && env TT_VISIBLE_DEVICES=28 TT_BIO_LEASE_CARDS=28 \
   TT_BIO_LEASE_HOLDER=worker:bzg-triatt-lx TT_METAL_CACHE=$R/mcache/c28 PYTHONPATH=$T \
-  timeout 5400 $PY ab_b8_fold.py --a '' --b '-triatt_lofi+triatt_lofi_sn' --pairs 0 --quiet-wait 0 \
+  timeout 5400 $PY ab_b8_fold.py --a '' --b=-triatt_lofi+triatt_lofi_sn --pairs 0 --quiet-wait 0 \
   --out $V ) >> $R/out/sn_verify.log 2>&1
 log "verify rc=$?"
 
