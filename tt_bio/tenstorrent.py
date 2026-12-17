@@ -43,6 +43,7 @@ from . import rne_add as _rne_add
 from . import pair_swiglu_ws as _pair_ws
 from . import pair_transpose_add as _pair_tr_add
 from . import dit_ew_f32 as _dit_ew_f32
+from . import sig_bf16 as _sig_bf16
 from . import sparse_bmm as _sparse_bmm
 from .envflags import env_flag, env_int
 from .device_lease import device_init_lock, dispatch_probe_record, exit_if_stuck
@@ -1022,6 +1023,10 @@ _FAST_MODE = False
 #   dit_cond_grid   the token DiT conditioning block's two sigmoid linears (768 -> 24 x 1536, bias + fused sigmoid)
 #                   on CORE_GRID_MAIN instead of ttnn's own pick: at a cross-fold batch's M = 4096 the pick runs them
 #                   in 5.85 ms, the main grid in 4.48 ms. The plain shift linear keeps the pick (3.51 against 3.68).
+#   dit_sig_bf16    where the token DiT conditioning block's two sigmoid linears run on ttnn's own grid (the
+#                   sigmoid not fused), their separate sigmoid pass as `sig_bf16`: the same SFPU routine and 16-bit
+#                   DEST as ttnn's unary, so the same bits (all 65536 bf16 inputs), with deeper buffers so the SFPU
+#                   hides behind the DRAM stream. [512, 36864]: 312 -> 228 us a pass, two a diffusion step.
 #   dit_tl1         Boltz-2's token DiT transition, where it runs as three linears (dit_shard declined, as at a
 #                   cross-fold batch's M = 4096), writes its three hidden products to L1 when they fit. Same
 #                   arithmetic; at M = 4096 a 768->1536 linear reads 0.153 ms with a DRAM output, 0.118 ms with L1.
@@ -1166,7 +1171,7 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
            "dit_mmgate", "triatt_tail_t_pipe", "apb_sdpa", "apb_qkvf", "triatt_stream", "triatt_pack_grid", "triatt_tail_pg",
            "pwa_heads", "pwa_mm_hifi3", "pair_recycle", "triatt_sdpa_tail",
            "pair_ln", "pair_ln_hm", "apb_qkvf_bf16", "dit_w8", "dit_qkvf_h2",
-           "dit_ew_f32", "dit_sparse_a2t", "dit_cond_sh8", "atom_trans_gres", "pair_trans_pb", "pair_trans_pb_lofi", "diff_lanes")
+           "dit_ew_f32", "dit_sparse_a2t", "dit_cond_sh8", "atom_trans_gres", "pair_trans_pb", "pair_trans_pb_lofi", "diff_lanes", "dit_sig_bf16")
 # Named but in no shared mode set until their fold grade puts them in one. ESMFold2's own --fast set
 # (esmfold2_runtime.LEVERS_FAST) names trimul_b8in and the ef2_* switches, graded on ESMFold2's fold. AF2 names
 # triatt_tail_bias and pair_mm in its own set: graded on AF2-IG only, and each would reach any other
@@ -1207,7 +1212,7 @@ UNGRADED_LEVERS = frozenset({"atom_mod", "triatt_tail_pg", "trimul_t1b8_near", "
                              "dit_mmgate", "triatt_tail_t_pipe", "apb_sdpa", "apb_qkvf", "triatt_stream", "triatt_pack_grid", "pair_recycle",
                              "dit_cond_l1", "dit_act_l1", "pair_ln", "pair_ln_hm", "apb_qkvf_bf16", "dit_w8", "dit_qkvf_h2",
                              "dit_ew_f32", "dit_sparse_a2t", "dit_cond_sh8", "atom_trans_gres", "pair_trans_pb", "pair_trans_pb_lofi",
-                             "diff_lanes"})
+                             "diff_lanes", "dit_sig_bf16"})
 # trimul_gin is fast-only. Fast grade (fast vs fast+trimul_gin, Wormhole, 9DBP/9W89/9W8A, 21 paired folds)
 # PASS: docking 5/21 -> 9/21, every CI covers 0 or sits on the better side. Normal grade against stack6
 # (23 paired folds) FAIL on dockq, lddt_ca and irmsd. The loss is two 9W8A cold folds, where stack6 lands
@@ -19119,6 +19124,19 @@ class DiffusionTransformer(Module):
         the activation is not fused, and `_SIGMOID_F32` run as a separate pass is wrong (0.76 max error, D3b')."""
         return mm_sigmoid(ckc) if grid else "sigmoid"
 
+    def _sig_linear(self, x, w, b, ckc, grid):
+        """`sigmoid(x @ w + b)` for the conditioning block: fused into the matmul on an explicit `grid`, else the
+        linear and then its sigmoid as a separate pass, `sig_bf16` under `dit_sig_bf16` (ttnn's own pass, bit for
+        bit, faster) or ttnn's. ttnn runs exactly that pair for `activation="sigmoid"` on its own grid."""
+        if grid or not lever("dit_sig_bf16"):
+            return ttnn.linear(x, w, bias=b, compute_kernel_config=ckc, activation=self._cond_sig(ckc, grid), **grid)
+        y = ttnn.linear(x, w, bias=b, compute_kernel_config=ckc)
+        out = _sig_bf16.sigmoid(y)
+        if out is None:
+            out = ttnn.sigmoid(y)
+        ttnn.deallocate(y)
+        return out
+
     def _cond_ckc(self):
         """The conditioning projections' kernel config: HiFi2 under `dit_cond_hifi2`, in the hoisted block and in
         `cond_steps` alike, else the module's own."""
@@ -19305,10 +19323,9 @@ class DiffusionTransformer(Module):
                                     compute_kernel_config=self.compute_kernel_config)
             ckc = self._cond_ckc()
             grid = self._cond_grid()
-            sig = self._cond_sig(ckc, grid)
             if _B2_ADALN_ADDCMUL or lever("adaln_mod"):
                 sw, sb, bw = self._cond_weights_split()
-                o_ad = (ttnn.linear(s_hat, sw, bias=sb, compute_kernel_config=ckc, activation=sig, **grid),
+                o_ad = (self._sig_linear(s_hat, sw, sb, ckc, grid),
                         ttnn.linear(s_hat, bw, compute_kernel_config=ckc))
             else:
                 o_ad = ttnn.linear(s_hat, adw, bias=adb, compute_kernel_config=ckc)
@@ -19316,7 +19333,7 @@ class DiffusionTransformer(Module):
             # `activation="sigmoid"` here is where both output projections' sigmoids go: the
             # attention one already carried it in its own linear, and the transition one moves
             # off its multiply, which is told not to re-apply it.
-            o_op = ttnn.linear(s, opw, bias=opb, compute_kernel_config=ckc, activation=sig, **grid)
+            o_op = self._sig_linear(s, opw, opb, ckc, grid)
             cond_all = (o_ad, o_op)
 
         d = self.dim
