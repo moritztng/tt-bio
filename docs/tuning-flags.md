@@ -1024,6 +1024,17 @@ across `NOC_1` and `NOC_0` (`ZT_NCRISC_TILES=3`), prefetches `z_in` and the next
 (`ZIN_PREFETCH`), and paces DRAM reads (`READ_PACE=8`). Same bits (`coords` and `z` equal, max diff 0.0 across all 8
 folds and 14 multi-size checks from 128 to 1024 tokens), taking another 0.167 s off an 8-fold batch of 512-token folds
 (6.113 to 5.949 s a fold across 4 interleaved ABBA pairs at 1325-1350 MHz median).
+On Blackhole, pair transitions (`pair_swiglu_ws`) also replace the 19-op degree-6 polynomial SiLU with a 5-op
+`SFPLUTFP32` TABLE1 LUT2 approximation (`ws_lut2`, Blackhole-only), paired with bit-exact Blackhole I/O and scheduling
+defaults (`WS_OPT`: no extra packer stall, full core row stagger, merged 2-tile NOC-paced residual reads, skipping
+redundant `fc3` matmul re-init), L1 `permute_back_pk` defaults (`WG=1, RR=1`), and skipping all-zero additive
+attention masks (`SKIP_ZERO_ATTN_MASK`) while keeping padded bias adds in L1. Graded on the normal bar across 11
+complexes x 4 seeds (44 paired folds): DockQ -0.0017 [-0.0082, +0.0039], CA-lDDT -0.0000 [-0.0014, +0.0010], TM -0.0007
+[-0.0028, +0.0014], pLDDT +0.0002 [-0.0010, +0.0013], ipTM -0.0020 [-0.0289, +0.0249], same-seed top pose median
+1.226 A against a 1.639 A seed floor, docking 24 of 44 both ways, 0 non-finite, and 20/20 cross-chip CIF SHA-256
+matches. The non-`ws_lut2` optimizations are bit-exact at fold level (`coords` equal, max diff 0.0). Together they take
+0.168 s off an 8-fold batch of 512-token folds (6.236 to 6.068 s a fold across 4 interleaved ABBA pairs at 1343 MHz
+median).
 
 **RFD4** runs its trunk's pair transition and triangle-multiplication input projection with block-fp8
 weights and a bf16 matmul kernel, and runs the pair transition (`pair_block`) and the triangle
