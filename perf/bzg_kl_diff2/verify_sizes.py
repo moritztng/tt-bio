@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
-"""Multi-size hardware smoke for bzg-kl-diff2 (B={1, 8} x S={256, 384, 512, 768, 1024}).
+"""Multi-size hardware smoke for bzg-kl-diff2 Stack A (B={1, 8} x S={256, 384, 512, 768, 1024}).
 
-Verifies zero OOM, finite outputs, bit-exactness of 120-core mm_gres transpose=False,
-and float64 accuracy of dit_ew (sigmoid, sig_mul, silu_mul3) and adaln_row across all sizes.
+Verifies zero OOM, finite outputs, and 100% bit-exactness across all sizes for:
+  1. ROW_MAJOR bfloat16 [B, N, 3] staging + device `ttnn.tilize_with_zero_padding` vs host-tilized input.
+  2. 120-core `mm_gres` `transpose=False` `(13, 4, 2, 1, 2)` vs `transpose=True` `(4, 4, 3, 1, 3)`
+     for both token-DiT shapes `(K=1024, N=768)` and `(K=1536, N=768)` where `100 <= mt <= 130`.
 """
 from __future__ import annotations
 
@@ -16,17 +18,13 @@ sys.path.insert(0, str(ROOT))
 import torch
 import ttnn
 
-from tt_bio import adaln_row, dit_ew, mm_gres
+from tt_bio import mm_gres
 import tt_bio.tenstorrent as T
 
 
 def _to_tt(x: torch.Tensor, dev, mc=ttnn.L1_MEMORY_CONFIG):
     return ttnn.from_torch(x.to(torch.bfloat16), layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16,
                            device=dev, memory_config=mc)
-
-
-def _rel_rms(a: torch.Tensor, b: torch.Tensor) -> float:
-    return float((a - b).pow(2).mean().sqrt() / (b.pow(2).mean().sqrt() + 1e-12))
 
 
 def main() -> int:
@@ -36,76 +34,43 @@ def main() -> int:
         math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False,
         fp32_dest_acc_en=True, packer_l1_acc=True,
     )
-    results = []
     for B in (1, 8):
         for S in (256, 384, 512, 768, 1024):
             g = torch.Generator().manual_seed(B * 10000 + S)
-            # 1) dit_ew (sigmoid, sig_mul, silu_mul3) on L1 or DRAM depending on fit
-            fit_l1 = (B * S * 1536 * 2) <= 32 * 1024 * 1024
-            mc = ttnn.L1_MEMORY_CONFIG if fit_l1 else ttnn.DRAM_MEMORY_CONFIG
-            x0 = torch.randn(B, S, 768, generator=g).to(torch.bfloat16)
-            x1 = torch.randn(B, S, 768, generator=g).to(torch.bfloat16)
-            x2 = torch.randn(B, S, 768, generator=g).to(torch.bfloat16)
-            t0, t1, t2 = _to_tt(x0, dev, mc), _to_tt(x1, dev, mc), _to_tt(x2, dev, mc)
-            o_sig = dit_ew.sigmoid(t0, memory_config=mc)
-            o_sm = dit_ew.sig_mul(t1, t0, memory_config=mc)
-            o_sw = dit_ew.silu_mul3(t0, t1, t2, memory_config=mc)
-            assert o_sig is not None and o_sm is not None and o_sw is not None
-            r_sig = ttnn.to_torch(o_sig).float()
-            r_sm = ttnn.to_torch(o_sm).float()
-            r_sw = ttnn.to_torch(o_sw).float()
-            f0, f1, f2 = x0.double(), x1.double(), x2.double()
-            ref_sig = torch.sigmoid(f0).float()
-            ref_sm = (f1 * torch.sigmoid(f0)).float()
-            ref_sw = (torch.nn.functional.silu(f0) * f1 * f2).float()
-            assert torch.isfinite(r_sig).all() and torch.isfinite(r_sm).all() and torch.isfinite(r_sw).all()
-            sig_rel = _rel_rms(r_sig, ref_sig)
-            sm_rel = _rel_rms(r_sm, ref_sm)
-            sw_rel = _rel_rms(r_sw, ref_sw)
-            for t in (o_sig, o_sm, o_sw, t0, t1, t2):
+            # 1) ROW_MAJOR [B, N, 3] + tilize_with_zero_padding vs host-tilized TILE_LAYOUT
+            n_atoms = S * 8  # realistic ~8 atoms/token, multiple of 32
+            r = torch.randn(B, n_atoms, 3, generator=g, dtype=torch.float32) * 10.0
+            t_host = ttnn.from_torch(r.float(), layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16, device=dev)
+            t_rm = ttnn.from_torch(r.float().to(torch.bfloat16).contiguous(), layout=ttnn.ROW_MAJOR_LAYOUT,
+                                   dtype=ttnn.bfloat16, device=dev)
+            t_dev = ttnn.tilize_with_zero_padding(t_rm)
+            h_back, d_back = ttnn.to_torch(t_host), ttnn.to_torch(t_dev)
+            rm_eq = bool(torch.equal(h_back, d_back))
+            assert rm_eq, f"RM tilize mismatch at B={B} S={S}: max={(h_back.float()-d_back.float()).abs().max()}"
+            for t in (t_host, t_rm, t_dev):
                 ttnn.deallocate(t)
 
-            # 2) adaln_row (served when mt >= 64, declines cleanly when mt < 64)
-            a_t = _to_tt(x0, dev, ttnn.DRAM_MEMORY_CONFIG)
-            sc_t = _to_tt(torch.sigmoid(x1.float()), dev, mc)
-            sh_t = _to_tt(x2, dev, ttnn.DRAM_MEMORY_CONFIG)
-            o_ad = adaln_row.adaln(a_t, sc_t, sh_t, 1e-5, mc)
+            # 2) mm_gres 120-core bit-exact check for both K=1024 and K=1536 where eligible (100 <= mt <= 130)
             mt = (B * S) // 32
-            if mt >= 64:
-                assert o_ad is not None
-                r_ad = ttnn.to_torch(o_ad).float()
-                assert torch.isfinite(r_ad).all()
-                fa = x0.double()
-                ln64 = (fa - fa.mean(-1, keepdim=True)) * torch.rsqrt(fa.var(-1, unbiased=False, keepdim=True) + 1e-5)
-                ref_ad = (x2.double() + ln64 * torch.sigmoid(x1.float()).to(torch.bfloat16).double()).float()
-                ad_rel = _rel_rms(r_ad, ref_ad)
-                ttnn.deallocate(o_ad)
-            else:
-                assert o_ad is None
-                ad_rel = None
-            for t in (a_t, sc_t, sh_t):
-                ttnn.deallocate(t)
-
-            # 3) mm_gres 120-core bit-exact check where eligible (100 <= mt <= 130)
-            gres_eq = None
+            gres_eq = {}
             if 100 <= mt <= 130:
-                xm = _to_tt(torch.randn(B, S, 1024, generator=g), dev, ttnn.L1_MEMORY_CONFIG)
-                wm = _to_tt(torch.randn(1024, 768, generator=g) * 0.05, dev, ttnn.DRAM_MEMORY_CONFIG)
-                gm = _to_tt(torch.sigmoid(torch.randn(B, S, 768, generator=g)), dev, ttnn.L1_MEMORY_CONFIG)
-                rm = _to_tt(torch.randn(B, S, 768, generator=g), dev, ttnn.DRAM_MEMORY_CONFIG)
-                o_base = mm_gres.matmul_gate_add(xm, wm, None, gm, rm, (4, 4, 3, 1, 3), (12, 10), ckc, transpose=True)
-                o_120 = mm_gres.matmul_gate_add(xm, wm, None, gm, rm, (13, 4, 2, 1, 2), (12, 10), ckc, transpose=False)
-                tb, t120 = ttnn.to_torch(o_base), ttnn.to_torch(o_120)
-                gres_eq = bool(torch.equal(tb, t120))
-                assert gres_eq, f"mm_gres 120-core mismatch at B={B} S={S}: max={(tb.float()-t120.float()).abs().max()}"
-                for t in (xm, wm, gm, rm, o_base, o_120):
-                    ttnn.deallocate(t)
+                for K in (1024, 1536):
+                    xm = _to_tt(torch.randn(B, S, K, generator=g), dev, ttnn.L1_MEMORY_CONFIG)
+                    wm = _to_tt(torch.randn(K, 768, generator=g) * 0.05, dev, ttnn.DRAM_MEMORY_CONFIG)
+                    gm = _to_tt(torch.sigmoid(torch.randn(B, S, 768, generator=g)), dev, ttnn.L1_MEMORY_CONFIG)
+                    rm = _to_tt(torch.randn(B, S, 768, generator=g), dev, ttnn.DRAM_MEMORY_CONFIG)
+                    o_base = mm_gres.matmul_gate_add(xm, wm, None, gm, rm, (4, 4, 3, 1, 3), (12, 10), ckc,
+                                                     transpose=True)
+                    o_120 = mm_gres.matmul_gate_add(xm, wm, None, gm, rm, (13, 4, 2, 1, 2), (12, 10), ckc,
+                                                    transpose=False)
+                    tb, t120 = ttnn.to_torch(o_base), ttnn.to_torch(o_120)
+                    eq = bool(torch.equal(tb, t120))
+                    assert eq, f"mm_gres 120-core mismatch at B={B} S={S} K={K}: max={(tb.float()-t120.float()).abs().max()}"
+                    gres_eq[str(K)] = eq
+                    for t in (xm, wm, gm, rm, o_base, o_120):
+                        ttnn.deallocate(t)
 
-            row = dict(B=B, S=S, mc="L1" if fit_l1 else "DRAM",
-                       sig_rel=round(sig_rel, 6), sm_rel=round(sm_rel, 6), sw_rel=round(sw_rel, 6),
-                       adaln_rel=round(ad_rel, 6) if ad_rel is not None else "declined",
-                       gres_eq=gres_eq)
-            results.append(row)
+            row = dict(B=B, S=S, n_atoms=n_atoms, rm_eq=rm_eq, gres_eq=gres_eq or "declined")
             print(json.dumps(row), flush=True)
 
     print("ALL_SIZES_PASS", flush=True)

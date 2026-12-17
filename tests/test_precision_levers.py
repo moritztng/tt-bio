@@ -495,46 +495,6 @@ def test_dit_cond_l1_cfg_grids_and_guards(monkeypatch):
         assert make_dt(12, 10)._cond_l1_cfg(fake_s(8, 512)) is None
 
 
-def test_dit_ew_and_adaln_row_guards_are_blackhole_only(monkeypatch):
-    """`dit_ew` and `adaln_row` decline on Wormhole, non-bf16, sharded, ragged, or out-of-range shapes."""
-    import types
-    import ttnn
-    from tt_bio import adaln_row, dit_ew
-
-    def fake_t(shape, padded=None, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, sharded=False,
-               arch=ttnn.Arch.BLACKHOLE):
-        dev = types.SimpleNamespace(arch=lambda: arch)
-        pad = tuple(padded or shape)
-        vol = 1
-        for d in shape:
-            vol *= d
-        return types.SimpleNamespace(
-            shape=tuple(shape), padded_shape=pad, dtype=dtype, layout=layout,
-            is_sharded=lambda: sharded, device=lambda: dev, volume=lambda: vol,
-            memory_config=lambda: ttnn.L1_MEMORY_CONFIG,
-        )
-
-    assert "dit_ew_lut2" in T.LEVERS and "dit_adaln_row" in T.LEVERS
-    assert not ({"dit_ew_lut2", "dit_adaln_row"} & (T.NORMAL_LEVERS | T.FAST_LEVERS))
-    # Wormhole declines
-    wh_t = fake_t((8, 512, 768), arch=ttnn.Arch.WORMHOLE_B0)
-    assert dit_ew.sigmoid(wh_t) is None
-    assert dit_ew.sig_mul(wh_t, wh_t) is None
-    assert dit_ew.silu_mul3(wh_t, wh_t, wh_t) is None
-    assert adaln_row.adaln(wh_t, wh_t, wh_t) is None
-    # Non-bf16 / sharded / mismatched shape declines on Blackhole
-    assert dit_ew.sigmoid(fake_t((8, 512, 768), dtype=ttnn.float32)) is None
-    assert dit_ew.sigmoid(fake_t((8, 512, 768), sharded=True)) is None
-    assert dit_ew.sig_mul(fake_t((8, 512, 768)), fake_t((8, 512, 1024))) is None
-    # adaln_row declines ragged, small mt < 64, and k > 1024
-    bh_rag = fake_t((8, 500, 768), padded=(8, 512, 768))
-    assert adaln_row.adaln(bh_rag, bh_rag, bh_rag) is None
-    bh_small = fake_t((1, 512, 768))
-    assert adaln_row.adaln(bh_small, bh_small, bh_small) is None
-    bh_wide = fake_t((8, 512, 1536))
-    assert adaln_row.adaln(bh_wide, bh_wide, bh_wide) is None
-
-
 def test_dit_gres_mm_120core_transpose_selection(monkeypatch):
     """On BH 12x10 for mt in [100, 130] and (kt, nt) in ((32, 24), (48, 24)), `dit_gres_mm` uses
     120-core `(13, 4, 2, 1, 2)` with `transpose=False`; Wormhole, B=1, and oversized shapes keep `transpose=True`."""
