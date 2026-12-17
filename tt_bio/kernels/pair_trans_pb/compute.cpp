@@ -1129,17 +1129,17 @@ void kernel_main() {
             // 2. rstd(z') via rstd_1p_fast (no cb_m1sq, VectorMode::C -> faces 0 & 2 hold all 16 heads!)
             rstd_1p_fast(cb_zb, B, /*pop_src=*/true, /*pop_mean=*/true);
 
-            // 3. pb = P * rstd + b_pb -> cb_pb2 (faces 0 & 2 exact for all H=16 heads!)
+            // 3. pb = P * rstd + b_pb -> cb_pb2 (BroadcastType::COL reads col 0 from VectorMode::C -> exact for H=1..32!)
             cb_wait_front(cb_pbtmp, B);
             cb_wait_front(cb_rstd, B);
             RECFG(cb_pbtmp, cb_rstd);
             PRECFG(cb_pb2);
-            mul_tiles_init(cb_pbtmp, cb_rstd);
-            ln_prologue::mul_math_init<BroadcastType::NONE, MathFidelity::HiFi4>(cb_pbtmp, cb_rstd);
+            mul_bcast_cols_init_short(cb_pbtmp, cb_rstd);
+            ln_prologue::mul_math_init<BroadcastType::COL, MathFidelity::HiFi4>(cb_pbtmp, cb_rstd);
             cb_reserve_back(cb_pb2, B);
             tile_regs_acquire();
             for (uint32_t b = 0; b < B; ++b) {
-                ln_prologue::mul<BroadcastType::NONE, MathFidelity::HiFi4>(cb_pbtmp, cb_rstd, b, b, b);
+                ln_prologue::mul<BroadcastType::COL, MathFidelity::HiFi4>(cb_pbtmp, cb_rstd, b, b, b);
             }
             RECFG(cb_bpb, cb_pb2);
             UNPACK((llk_unpack_A_init<BroadcastType::NONE, true, EltwiseBinaryReuseDestType::DEST_TO_SRCB>(

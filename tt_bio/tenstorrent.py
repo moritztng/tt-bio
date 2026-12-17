@@ -15020,7 +15020,7 @@ class AttentionPairBias(Module):
         """Pre-folded `(W_pb_c, b_pb)` for `pair_trans_pb`, or None when this module does not qualify."""
         if "ptpb" not in self._cat_w:
             if (not self.compute_pair_bias or self.atom_level or self.dtype != ttnn.bfloat16
-                    or not (1 <= self.n_heads <= 32)
+                    or self._raw_fp32() or not (1 <= self.n_heads <= 32)
                     or "proj_z.0.weight" not in self.weights or "proj_z.0.bias" not in self.weights
                     or "proj_z.1.weight" not in self.weights
                     or int(self.weights["proj_z.0.weight"].numel()) != 128
@@ -16690,13 +16690,13 @@ class Transition(Module):
                 or int(self.weights["fc1.weight"].shape[0]) != 512
                 or int(self.weights["fc1.weight"].shape[1]) != 128):
             return None
-        if getattr(self, "_ptpb", None) is None:
-            self._ptpb = _pair_trans_pb.weights(
+        if "ptpb" not in self._ws_cache:
+            self._ws_cache["ptpb"] = _pair_trans_pb.weights(
                 self.weights["fc1.weight"].t(), self.weights["fc2.weight"].t(),
                 self.weights["fc3.weight"].t(), self.device,
                 dtype=ttnn.bfloat16, half_w1=bool(_pair_trans_pb.W1_HALF),
             )
-        w12, w3 = self._ptpb
+        w12, w3 = self._ws_cache["ptpb"]
         return _pair_trans_pb.pair_trans_pb(
             x, w12, w3, self.norm_weight, self.norm_bias, tuple(COMPUTE_GRID_MAIN),
             fidelity=ttnn.MathFidelity.HiFi2, resid=add_to_input, pb=pb, pb_l1=pb_l1,
