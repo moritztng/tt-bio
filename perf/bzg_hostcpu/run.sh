@@ -7,13 +7,13 @@ R=/home/ttuser/bzg/bzg-hostcpu
 G=/home/ttuser/bzg/census/guard.sh
 NAME=$1; CHIP=$2; SCRIPT=$3; shift 3
 L=$R/out/$NAME.log; S=$R/out/$NAME.status
-mkdir -p "$R/out" "$R/metal-cache" "$R/work"
+mkdir -p "$R/out" "${METAL_CACHE:-$R/metal-cache}" "$R/work"
 g=$(bash "$G") || { echo "$(date -u +%FT%TZ) $g" > "$R/ALERT"; echo "refused: $g" > "$S"; exit 3; }
 
 export PATH=/home/ttuser/bzg/env/bin:$PATH
 export TT_VISIBLE_DEVICES=$CHIP
 export TT_BIO_CACHE=/home/ttuser/bzg/cache BOLTZ_CACHE=/home/ttuser/bzg/cache
-export TT_METAL_CACHE=$R/metal-cache
+export TT_METAL_CACHE=${METAL_CACHE:-$R/metal-cache}
 export OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 OPENBLAS_NUM_THREADS=2
 
 cd "$(dirname "$(readlink -f "$0")")/../.."
