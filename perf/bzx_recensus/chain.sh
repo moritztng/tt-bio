@@ -1,9 +1,9 @@
 #!/bin/bash
-# bzx-recensus measurement chain, qb2 card 0 (fleet lease qb2-card0). One device process at a time; every fold under benchlock.
+# bzx-recensus measurement chain, qb2 card 2 (fleet lease qb2-card2). One device process at a time; every fold under benchlock.
 WT=/home/ttuser/.coworker/wt/bzx-recensus; cd $WT
 O=$WT/perf/bzx_recensus/out; mkdir -p $O
 PY=/home/ttuser/tt-bio-dev/env/bin/python
-export TT_VISIBLE_DEVICES=0 TT_BIO_LEASE_CARDS=0 TT_BIO_LEASE_HOLDER=worker:bzx-recensus
+export TT_VISIBLE_DEVICES=2 TT_BIO_LEASE_CARDS=2 TT_BIO_LEASE_HOLDER=worker:bzx-recensus
 BL=/home/ttuser/.coworker/scripts/benchlock.sh
 export BENCHLOCK_LOAD_WAIT_S=3600
 log() { echo "$(date -u +%FT%TZ) $*" >> $O/chain.log; }
