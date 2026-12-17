@@ -295,7 +295,7 @@ BH_LEVERS_NORMAL = LEVERS_NORMAL | {"triatt_tail", "adaln_mod", "transition_ws",
                                    "triatt_ln_b8", "triatt_ln_b8g", "transition_b8", "triatt_sdpa_tail", "triatt_lofi", "dit_gres",
                                    "dit_gres_n3", "dit_qbox", "dit_shard", "dit_fc123g", "atom_mod", "dit_tl1",
                                    "dit_cond_l1", "dit_act_l1", "pair_ln", "pair_ln_hm", "apb_qkvf_bf16", "ie_dev",
-                                   "dit_ew_f32", "dit_cond_sh8", "atom_trans_gres"}
+                                   "dit_ew_f32", "dit_cond_sh8", "atom_trans_gres", "pair_trans_pb"}
 # dit_sparse_a2t is out of the Blackhole normal set: it collapses 3 of 11 cropped 512-token inputs (9LV4_512,
 # 9TY2_512, 9W3L_512 pLDDT 0.90 -> 0.41 on every seed and chip, state/bzg/MAINGRADE.md) and is a wrong transform.
 # atom_l1 + dit_chunk + dit_fc123g + dit_hifi2 + dit_mask8 + dit_shard + small_mm (f_h2 stack, with _dit_fc123g_kb

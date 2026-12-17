@@ -228,7 +228,8 @@ def test_boltz2_mode_sets_name_only_known_levers():
                                                     "triatt_sdpa_tail", "triatt_lofi", "dit_gres", "dit_gres_n3", "dit_qbox",
                                                     "dit_shard", "dit_fc123g", "atom_mod", "dit_tl1", "dit_cond_l1",
                                                     "dit_act_l1", "pair_ln", "pair_ln_hm", "apb_qkvf_bf16", "ie_dev",
-                                                    "dit_ew_f32", "dit_cond_sh8", "atom_trans_gres"}
+                                                    "dit_ew_f32", "dit_cond_sh8", "atom_trans_gres",
+                                                    "pair_trans_pb"}
     assert B.WH_LEVERS_NORMAL <= B.WH_LEVERS_FAST
     assert B.BH_LEVERS_NORMAL <= B.BH_LEVERS_FAST
     assert B.BH_LEVERS_FAST - B.BH_LEVERS_NORMAL == {"acc_off", "trimul_bres_bh", "opm_b8", "trimul_gin",
