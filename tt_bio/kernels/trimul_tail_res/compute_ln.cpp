@@ -215,22 +215,25 @@ static_assert(!MOVED && !FOLD && !GATE && !EXTRA, "T2_RETILE is the plain form")
 static_assert(32 % Mb == 0, "a unit is 32 row tiles, whole blocks");
 
 ALWI void retile_unit() {
+    // T2's DEST is float32 (half sync: 4 tiles a round), so the rounds are 4 tiles where permute_back_pk's are 8.
+    // bf16 and bfp8 values pass a float32 DEST unchanged.
+    constexpr uint32_t RT = 4;
     cb_reserve_back(cb_x, 32 * Kt);
     for (uint32_t ct = 0; ct < Kt; ++ct) {
         reconfig_data_format_srca(cb_in);
         copy_tile_to_dst_init_short(cb_in);
         pack_reconfig_data_format(cb_rm);
-        pack_untilize_dest_init<8, 32>(cb_rm);
+        pack_untilize_dest_init<RT, 32>(cb_rm);
         cb_reserve_back(cb_rm, 32);
-        for (uint32_t g = 0; g < 4; ++g) {
-            cb_wait_front(cb_in, 8);
+        for (uint32_t g = 0; g < 32 / RT; ++g) {
+            cb_wait_front(cb_in, RT);
             tile_regs_acquire();
-            for (uint32_t k = 0; k < 8; ++k) copy_tile(cb_in, k, k);
+            for (uint32_t k = 0; k < RT; ++k) copy_tile(cb_in, k, k);
             tile_regs_commit();
             tile_regs_wait();
-            pack_untilize_dest<8, 32>(cb_rm, 1, g);
+            pack_untilize_dest<RT, 32>(cb_rm, 1, g);
             tile_regs_release();
-            cb_pop_front(cb_in, 8);
+            cb_pop_front(cb_in, RT);
         }
         pack_untilize_uninit(cb_rm);
         cb_push_back(cb_rm, 32);
@@ -249,15 +252,15 @@ ALWI void retile_unit() {
         reconfig_data_format_srca(cb_tz);
         pack_reconfig_data_format(cb_x);
         transpose_wh_init_short(cb_tz);
-        for (uint32_t i0 = 0; i0 < 32; i0 += 8) {
-            cb_wait_front(cb_tz, 8);
+        for (uint32_t i0 = 0; i0 < 32; i0 += RT) {
+            cb_wait_front(cb_tz, RT);
             tile_regs_acquire();
-            for (uint32_t k = 0; k < 8; ++k) transpose_wh_tile(cb_tz, k, k);
+            for (uint32_t k = 0; k < RT; ++k) transpose_wh_tile(cb_tz, k, k);
             tile_regs_commit();
             tile_regs_wait();
-            for (uint32_t k = 0; k < 8; ++k) pack_tile<true>(k, cb_x, (i0 + k) * Kt + ct);
+            for (uint32_t k = 0; k < RT; ++k) pack_tile<true>(k, cb_x, (i0 + k) * Kt + ct);
             tile_regs_release();
-            cb_pop_front(cb_tz, 8);
+            cb_pop_front(cb_tz, RT);
         }
     }
     cb_push_back(cb_x, 32 * Kt);
