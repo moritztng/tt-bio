@@ -37,12 +37,13 @@ def _dev_key(dev):
     return id(dev)
 
 
-def build_window_meta(w_pt: torch.Tensor, dev):
-    """From dense `[B, M, K]` torch tensor `w_pt` (multiple-of-32 M, K), return `(starts_tt, k_span)`.
+def window_starts(w_pt: torch.Tensor):
+    """Host half of `build_window_meta`: return `(starts_buf, k_span)` for dense `[B, M, K]` `w_pt`.
 
-    `starts_tt` is a single-page `[1, L]` uint32 ROW_MAJOR device tensor (`L >= B * Mt`, padded to 8-word
-    alignment) storing `k_start[b * Mt + m]`. Returns `(None, 0)` if shapes are not tile-aligned or if
-    `k_span >= Kt` (not sparse enough to benefit).
+    `starts_buf` is a `[1, L]` int32 torch tensor (`L >= B * Mt`, padded to 8-word alignment) holding
+    `k_start[b * Mt + m]`, the first K-tile each row window reads. Returns `(None, 0)` when the shape is not
+    tile-aligned or the window is not narrower than K (nothing to save). Every non-zero tile of row
+    `b * Mt + m` lies inside `[k_start, k_start + k_span)`, so the windowed sum is exact.
     """
     if w_pt.ndim != 3:
         return None, 0
@@ -67,6 +68,15 @@ def build_window_meta(w_pt: torch.Tensor, dev):
     L = ((B * Mt + 7) // 8) * 8
     buf = torch.zeros((1, L), dtype=torch.int32)
     buf[0, :B * Mt] = k_start.to(torch.int32)
+    return buf, k_span
+
+
+def build_window_meta(w_pt: torch.Tensor, dev):
+    """`window_starts` plus the device upload: `(starts_tt, k_span)`, `starts_tt` a `[1, L]` uint32 ROW_MAJOR
+    DRAM tensor. `(None, 0)` when `window_starts` finds nothing to save."""
+    buf, k_span = window_starts(w_pt)
+    if buf is None:
+        return None, 0
     starts_tt = ttnn.from_torch(
         buf, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=dev,
         memory_config=ttnn.DRAM_MEMORY_CONFIG,
