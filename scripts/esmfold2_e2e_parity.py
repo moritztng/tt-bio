@@ -67,8 +67,8 @@ import torch
 
 from pharma_parity import noise_floor_verdict, summarize
 
-# Representative single-domain proteins (no MSA): short, medium, medium-long, and a
-# pharma-realistic length. Hen egg-white lysozyme (L129) is the model antigen in antibody
+# Representative single-domain proteins (no MSA): short, medium, medium-long, a
+# pharma-realistic length, and one disordered target. Hen egg-white lysozyme (L129) is the model antigen in antibody
 # drug-discovery assays (HyHEL10-class complexes) and extends the leg past the L76 ubiquitin
 # ceiling toward the 150-450 aa range pharma targets actually live in.
 PROTEINS = {
@@ -77,6 +77,14 @@ PROTEINS = {
     "ubiquitin": "MQIFVKTLTGKTITLEVEPSDTIENVKAKIQDKEGIPPDQQRLIFAGKQLEDGRTLSDYNIQKESTLHLVLRLRGG",  # 76
     "lysozyme": ("KVFGRCELAAAMKRHGLDNYRGYSLGNWVCAAKFESNFNTQATNRNTDGSTDYGILQINSRWWCNDG"
                  "RTPGSRNLCNIPCSALLSSDITASVNCAKKIVSDGNGMNAWVAWRNRCKGTDVQAWIRGCRL"),        # 129
+    # Human alpha-synuclein (UniProt P37840): the textbook intrinsically disordered protein,
+    # no folded core, and the target class ESMFold2.1's retrained confidence head is meant to
+    # stop calling confident. It is here so a pLDDT leg can show that behaviour rather than
+    # assert it: on a target with no structure to be confident about, a well-calibrated head
+    # reports low pLDDT, and tt-bio has to track the reference down there as closely as it
+    # does on an ordered target.
+    "synuclein": ("MDVFMKGLSKAKEGVVAAAEKTKQGVAEAAGKTKEGVLYVGSKTKEGVVHGVATVAEKTKEQVTNVGGAVVT"
+                  "GVTAVAQKTVEGAGSIAAATGFVKKDQLGKNEEGAPQEGILEDMPVDPDNEAYEMPSEEGYQDYEPEA"),   # 140
 }
 
 # A --proteins entry that is not in PROTEINS is looked up here: the fold fixtures the perf
