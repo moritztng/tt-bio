@@ -1,11 +1,11 @@
-import json,sys,statistics as st
+import glob,json,sys,statistics as st
 run=sys.argv[1]; arms=sys.argv[2].split(',')
 d={}
 for a in arms:
     try:
-        for l in open(f'{run}/{a}/c2/bench.jsonl'):
+        for l in open(sorted(glob.glob(f'{run}/{a}/c*/bench.jsonl'))[0]):
             r=json.loads(l)
-            if r.get('ev')=='rep' and r['seed']!=101: d[(a,r['input'],r['seed'])]=(r['fold_s'],r['aiclk']['2']['median'],r['aiclk']['2']['min'])
+            if r.get('ev')=='rep' and r['seed']!=101: d[(a,r['input'],r['seed'])]=(r['fold_s'],next(iter(r['aiclk'].values()))['median'],next(iter(r['aiclk'].values()))['min'])
     except FileNotFoundError: pass
 base=arms[0]
 for a in arms[1:]:
