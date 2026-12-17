@@ -53,3 +53,26 @@ def test_split_defaults_to_wormhole_only(monkeypatch):
         assert bmm_res._plan(32, 32, t, t, transpose_a=True) == want
     monkeypatch.setattr(bmm_res, "BRES_SPLIT", True)
     assert bmm_res._plan(32, 32, t, t, transpose_a=True) == (2, 1)
+
+
+def test_plan_res_a_fits_512_l1_and_falls_back_cleanly():
+    b16 = bmm_res.MG.tile_bytes(ttnn.bfloat16)
+    b8 = bmm_res.MG.tile_bytes(ttnn.bfloat8_b)
+    # Outgoing (TA=0): 256*2048 + 32*2048 + 8*1088 = 598528 <= 602496
+    assert bmm_res._plan_res_a(16, 16, b16, b16, b8, False, 602496) == (2, 1, 0, 598528)
+    # Incoming (TA=1): out_depth=1, a_raw=4 (602368) fits 602496; tight 600000 steps down to a_raw=2 (598272)
+    assert bmm_res._plan_res_a(16, 16, b16, b16, b8, True, 602496, ag_raw=2) == (1, 2, 4, 602368)
+    assert bmm_res._plan_res_a(16, 16, b16, b16, b8, True, 600000, ag_raw=2) == (1, 2, 2, 598272)
+    # Below minimum (e.g. 110-core p300c ~527 KB free): declines cleanly (None) so caller falls back to ns=2
+    assert bmm_res._plan_res_a(16, 16, b16, b16, b8, False, 527000) is None
+    assert bmm_res._plan_res_a(16, 16, b16, b16, b8, True, 527000) is None
+
+
+def test_tail_split_res_a_steps_down_across_bh_grids():
+    # Galaxy BH 120 cores: rem=8, 8*8=64 <= 120 -> (2, 4)
+    assert bmm_res._tail_split_res_a(128, 120, 16, 16, 4, 2, 4) == (2, 4)
+    # p300c 110 cores: rem=18, 18*8=144 > 110 -> steps down to 18*4=72 <= 110
+    tm, tn = bmm_res._tail_split_res_a(128, 110, 16, 16, 4, 2, 4)
+    assert tm * tn == 4 and 18 * tm * tn <= 110
+    # p150a 130 cores: C < avail -> no tail wave
+    assert bmm_res._tail_split_res_a(128, 130, 16, 16, 4, 2, 4) == (1, 1)
