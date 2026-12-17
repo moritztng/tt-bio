@@ -56,6 +56,24 @@ SETTINGS: list[tuple[str, dict]] = [
     ("base_again", {}),
 ]
 
+#: `ABL` is the kernel's bench-only stage-skip mask (1 the LayerNorm, 2 the projection, 4 the DRAM
+#: writes, 8 the DRAM reads of x, ORed). A skipped stage makes the output wrong by design, so these
+#: arms are timing only: they say which stage the production configuration is actually bound by.
+ABL_SETTINGS: list[tuple[str, dict]] = [
+    ("base", {}),
+    ("no_ln", {"ABL": 1}),
+    ("no_proj", {"ABL": 2}),
+    ("no_write", {"ABL": 4}),
+    ("no_read", {"ABL": 8}),
+    ("no_math", {"ABL": 3}),
+    ("read_only", {"ABL": 7}),
+    ("write_only", {"ABL": 11}),
+    ("dram_only", {"ABL": 12}),
+    ("ln_only", {"ABL": 14}),
+    ("proj_only", {"ABL": 13}),
+    ("base_again", {}),
+]
+
 
 def _sequence(path: Path) -> str:
     for line in path.read_text().splitlines():
@@ -69,6 +87,8 @@ def main() -> int:
     ap.add_argument("--batch", type=int, default=1)
     ap.add_argument("--burn-s", type=float, default=3.0)
     ap.add_argument("--call", type=int, default=3, help="which _launch call to sweep on")
+    ap.add_argument("--abl", action="store_true",
+                    help="sweep the kernel's stage-skip masks instead of its schedule knobs (timing only)")
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
 
@@ -102,7 +122,8 @@ def main() -> int:
 
     _launch = TL._launch
     seen = {"n": 0, "done": False}
-    KNOBS = sorted({k for _, d in SETTINGS for k in d})
+    settings = ABL_SETTINGS if a.abl else SETTINGS
+    KNOBS = sorted({k for _, d in settings for k in d})
 
     def host_of(outs):
         return [ttnn.to_torch(o).clone() for o in outs]
@@ -110,7 +131,7 @@ def main() -> int:
     def sweep(args, kw):
         saved = {k: getattr(TL, k) for k in KNOBS}
         base_host = None
-        for name, knobs in SETTINGS:
+        for name, knobs in settings:
             for k in KNOBS:
                 setattr(TL, k, saved[k])
             for k, v in knobs.items():
@@ -191,11 +212,11 @@ def main() -> int:
     out["finished"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     flush()
 
-    ok = [r for r in out["rows"] if r.get("ms_per_call") and r.get("bit_exact_vs_base")]
+    ok = [r for r in out["rows"] if r.get("ms_per_call") and (a.abl or r.get("bit_exact_vs_base"))]
     if ok:
         best = min(ok, key=lambda r: r["ms_per_call"])
         base = next((r for r in out["rows"] if r["setting"] == "base"), {})
-        print(f"best bit-exact: {best['setting']} {best['ms_per_call']} ms/call vs base "
+        print(f"best{' (timing only)' if a.abl else ' bit-exact'}: {best['setting']} {best['ms_per_call']} ms/call vs base "
               f"{base.get('ms_per_call')} ({best.get('mJ_per_call')} vs {base.get('mJ_per_call')} mJ/call)",
               flush=True)
     return 0
