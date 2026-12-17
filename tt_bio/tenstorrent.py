@@ -1149,7 +1149,7 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
            "apb_qkvg", "dit_q128", "pz_rows_dev", "trimul_t1_il4", "trimul_t1_il4g", "trimul_t2_wmc", "ws_hsplit_wmc", "ws_hsplit_seed", "ws_hsplit_mmred", "triatt_tail_wmc", "triatt_tail_zt",
            "dit_mmgate", "triatt_tail_t_pipe", "apb_sdpa", "apb_qkvf", "triatt_stream", "triatt_pack_grid", "triatt_tail_pg",
            "pwa_heads", "pwa_mm_hifi3", "pair_recycle", "triatt_sdpa_tail",
-           "pair_ln", "pair_ln_hm", "apb_qkvf_bf16")
+           "pair_ln", "pair_ln_hm", "apb_qkvf_bf16", "trimul_t2_zgate")
 # Named but in no shared mode set until their fold grade puts them in one. ESMFold2's own --fast set
 # (esmfold2_runtime.LEVERS_FAST) names trimul_b8in and the ef2_* switches, graded on ESMFold2's fold. AF2 names
 # triatt_tail_bias and pair_mm in its own set: graded on AF2-IG only, and each would reach any other
@@ -1188,7 +1188,8 @@ UNGRADED_LEVERS = frozenset({"atom_mod", "triatt_tail_pg", "trimul_t1b8_near", "
                              "trimul_t1_stats", "trimul_t1_stats2", "pair_bias_fuse", "small_mm",
                              "pz_rows_dev", "trimul_t1_il4", "trimul_t1_il4g", "trimul_t2_wmc", "ws_hsplit_wmc", "ws_hsplit_seed", "ws_hsplit_mmred", "triatt_tail_wmc",
                              "dit_mmgate", "triatt_tail_t_pipe", "apb_sdpa", "apb_qkvf", "triatt_stream", "triatt_pack_grid", "pair_recycle",
-                             "dit_cond_l1", "dit_act_l1", "pair_ln", "pair_ln_hm", "apb_qkvf_bf16"})
+                             "dit_cond_l1", "dit_act_l1", "pair_ln", "pair_ln_hm", "apb_qkvf_bf16",
+                             "trimul_t2_zgate"})
 # trimul_gin is fast-only. Fast grade (fast vs fast+trimul_gin, Wormhole, 9DBP/9W89/9W8A, 21 paired folds)
 # PASS: docking 5/21 -> 9/21, every CI covers 0 or sits on the better side. Normal grade against stack6
 # (23 paired folds) FAIL on dockq, lddt_ca and irmsd. The loss is two 9W8A cold folds, where stack6 lands
@@ -11662,8 +11663,29 @@ class TriangleMultiplication(Module):
             self._gp_gout_cache[key] = cached
         return cached
 
-    def _t1_in(self, x, mask, H, shp, stats=None, big=False):
-        """T1's `(a, b, g_out, a_masked, groups, pairs)` for this call, or None, in which case nothing ran.
+    def _t2_zgate_want(self, x, H, shp, add_to_input, fused_residual, stream32, stats, row_norm) -> int:
+        """Row-stats width (1 or 2) T1 should emit for `trimul_t2_zgate`, or 0 when inactive/ineligible."""
+        TT1 = _trimul_tail
+        if is_wormhole() or not (TT1.T2_ZGATE or lever("trimul_t2_zgate")):
+            return 0
+        if (not add_to_input or fused_residual is not None or stream32 is not None
+                or stats is not None or row_norm or ops.taping() or _FAST_MODE
+                or self.p_out_bias is not None or self.g_out_bias is not None
+                or lever("trimul_t2cm") or lever("pair_tail_cm") or lever("trimul_t2m")):
+            return 0
+        if (self._hidden != 128 or len(shp) not in (3, 4) or shp[-1] != 128
+                or H < TT1.MIN_N or H % 32 != 0 or [int(d) for d in x.padded_shape] != shp):
+            return 0
+        if ((int(self.out_p_weight.shape[-2]), int(self.out_p_weight.shape[-1])) != (128, 128)
+                or (int(self.g_out_weight.shape[-2]), int(self.g_out_weight.shape[-1])) != (128, 128)):
+            return 0
+        if (x.dtype != ttnn.bfloat16 or x.layout != ttnn.TILE_LAYOUT
+                or x.memory_config() != ttnn.DRAM_MEMORY_CONFIG):
+            return 0
+        return TT1.t2_zgate_ext()
+
+    def _t1_in(self, x, mask, H, shp, stats=None, big=False, rstd_out=0):
+        """T1's `(a, b, g_out, a_masked, groups, pairs, rstd_out)` for this call, or None, in which case nothing ran.
         Under trimul_t1_gx a and b are None and `pairs` yields each of the `groups` channel groups' (a, b).
 
         Asks for exactly the route the channel loop would otherwise take at this shape with the
@@ -11695,7 +11717,8 @@ class TriangleMultiplication(Module):
         # plus g_out). Its own outputs are a, b and g_out, so it is held to that budget on those. Pricing it
         # on the fused projection declined OpenDDE's c_z 384 above 591 tokens, the 608 and 640 buckets where
         # JapanFold's 550-600 aa folds land.
-        t1_bytes = (2 * self._hidden + shp[-1]) * H * H * batch * 2
+        t1_bytes = (2 * self._hidden + (0 if rstd_out else shp[-1])) * H * H * batch * 2 + (
+            (256 if rstd_out == 2 else 128) * H * (H // 32) * batch if rstd_out else 0)
         # This route is refused above unless the chunk memory is DRAM, so the operands are not L1.
         pc = _triangle_mul_program_config((H + 31) // 32, _trimul_ibw_full(), _trimul_subblock(), False)
         t1_cap = _t1_cap(H, self._hidden, batch)
@@ -11731,18 +11754,26 @@ class TriangleMultiplication(Module):
         ckc = _mm_generic.ckc_args(self.compute_kernel_config)
         if lever("trimul_gin_hifi2"):
             ckc = (ttnn.MathFidelity.HiFi2,) + ckc[1:]
-        run = TT1.fused_in_ln_pairs if gx else TT1.fused_in_ln
-        outs = run(
+        ro = int(rstd_out) if (rstd_out and not gx and not w8 and stats is None) else 0
+        if gx:
+            outs = TT1.fused_in_ln_pairs(
+                x, self.in_norm_weight, self.in_norm_bias, *wts[:2], wts[2] or self.g_out_weight,
+                ckc, tuple(COMPUTE_GRID_MAIN),
+                mask=mask if fold else None, b8=lever("trimul_t1b8") and (mask is None or fold), g8=lever("trimul_t1g8"),
+                fg=lever("trimul_t1_fgate"), sp=lever("trimul_t1split"), stats=stats,
+                mask01=self.mask01 and lever("trimul_t1_fgmask"), b8_near=lever("trimul_t1b8_near"))
+            if outs is None:
+                return None
+            return (None, None, outs[0], fold, gx, outs[1], 0)
+        outs = TT1.fused_in_ln(
             x, self.in_norm_weight, self.in_norm_bias, *wts[:2], wts[2] or self.g_out_weight,
             ckc, tuple(COMPUTE_GRID_MAIN),
             mask=mask if fold else None, b8=lever("trimul_t1b8") and (mask is None or fold), g8=lever("trimul_t1g8"),
             fg=lever("trimul_t1_fgate"), sp=lever("trimul_t1split"), stats=stats,
-            mask01=self.mask01 and lever("trimul_t1_fgmask"), b8_near=lever("trimul_t1b8_near"))
+            mask01=self.mask01 and lever("trimul_t1_fgmask"), b8_near=lever("trimul_t1b8_near"), rstd_out=ro)
         if outs is None:
             return None
-        if gx:   # (None, None, g_out, fold, groups, the generator yielding each group's (a, b))
-            return (None, None, outs[0], fold, gx, outs[1])
-        return (outs[0], outs[1], outs[2], fold, 1, None)
+        return (outs[0], outs[1], outs[2], fold, 1, None, ro)
 
     def _gout_eligible(self, x_norm_in, H, n_pairs, group, memory_config, row_norm) -> bool:
         """Whether `g_out` may ride the in-projection. Every decline names its own reason."""
@@ -12198,7 +12229,10 @@ class TriangleMultiplication(Module):
         # refusal retry and the tail).
         t1_big = ((row_norm or H > SEQ_LEN_MORE_CHUNKING) and lever("trimul_t1_big")
                   and tuple(shp) not in _TRIMUL_T1_BIG_REFUSED)
-        t1 = None if row_norm and not t1_big else self._t1_in(x, mask, H, shp, stats, big=t1_big)
+        t2_zgate_ro = self._t2_zgate_want(x, H, shp, add_to_input, fused_residual, stream32, stats, row_norm)
+        t1 = None if row_norm and not t1_big else self._t1_in(
+            x, mask, H, shp, stats, big=t1_big, rstd_out=0 if t1_big else t2_zgate_ro)
+        t1_rstd_out = 0 if t1 is None else t1[6]
         t1_big = t1_big and t1 is not None
         if t1_big:
             TRIMUL_T1_BIG_STATS[0] += 1
@@ -13112,6 +13146,7 @@ class TriangleMultiplication(Module):
                             for _t in pair:
                                 ttnn.deallocate(_t)
                     t1 = None
+                    t1_rstd_out = 0
                     if t1_big:
                         _TRIMUL_T1_BIG_REFUSED.add(tuple(shp))   # one refused attempt a shape, not one a call
                         TRIMUL_T1_BIG_STATS[2] += 1
@@ -13349,6 +13384,28 @@ class TriangleMultiplication(Module):
                 ttnn.deallocate(g_out_fused)
                 self.took_residual = True
                 return fused
+        if t1_rstd_out > 0 and g_out_fused is not None and not x_normed and add_to_input and not ops.taping():
+            t2m_flush()
+            fused = _trimul_tail.fused_tail_zgate(
+                x, self.out_norm_weight, self.out_norm_bias, self.out_p_weight,
+                self.in_norm_weight, self.in_norm_bias, self.g_out_weight, x_in,
+                _mm_generic.ckc_args(self.compute_kernel_config), tuple(COMPUTE_GRID_MAIN),
+                stats=g_out_fused, ext_rstd=t1_rstd_out)
+            if fused is not None:
+                ttnn.deallocate(x)
+                if x_norm_in is not None:
+                    ttnn.deallocate(x_norm_in)
+                TRIMUL_GOUT_STATS[0] += 1
+                ttnn.deallocate(g_out_fused)
+                return fused
+            # Defensive fallback if zgate declined at runtime: recover x_norm_in so normal tail runs.
+            ttnn.deallocate(g_out_fused)
+            g_out_fused = None
+            t1_rstd_out = 0
+            if x_norm_in is None:
+                x_norm_in = ttnn.layer_norm(
+                    x_in, weight=self.in_norm_weight, bias=self.in_norm_bias, epsilon=1e-5,
+                    compute_kernel_config=ln_compute_kernel_config(self.compute_kernel_config))
         t2_gate = (g_out_fused is None and x_norm_in is not None and self.g_out_bias is None
                    and (_trimul_tail.T2 or lever("trimul_t2g")))
         if (self._t2_serves(g_out_fused, x_norm_in, H, add_to_input) and not x_normed

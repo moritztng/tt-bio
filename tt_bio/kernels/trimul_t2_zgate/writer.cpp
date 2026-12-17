@@ -21,6 +21,18 @@ void kernel_main() {
 
     for (uint32_t b = 0; b < nblocks; ++b) {
         const uint32_t m = m0 + b * Mb;
+#if defined(T2Z_ROW_WRITE) && T2Z_ROW_WRITE
+        for (uint32_t mi = 0; mi < Mb; ++mi) {
+            cb_wait_front(out_cb, Nt);
+            if constexpr (!NOWRITE) {
+                uint32_t r = get_read_ptr(out_cb);
+                const uint32_t p0 = (m + mi) * Nt;
+                for (uint32_t t = 0; t < Nt; ++t, r += tb) noc_async_write_page(p0 + t, o0, r);
+                noc_async_writes_flushed();
+            }
+            cb_pop_front(out_cb, Nt);
+        }
+#else
         cb_wait_front(out_cb, MN);
         if constexpr (!NOWRITE) {
             uint32_t r = get_read_ptr(out_cb);
@@ -33,6 +45,7 @@ void kernel_main() {
             noc_async_writes_flushed();
         }
         cb_pop_front(out_cb, MN);
+#endif
     }
     noc_async_write_barrier();
 }

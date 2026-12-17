@@ -48,7 +48,7 @@ constexpr auto LN_RFID = MathFidelity::HiFi2;  // exact for bf16/bfp8 * (1/128 =
 #ifdef T2Z_LN_VFID
 constexpr auto LN_VFID = static_cast<MathFidelity>(T2Z_LN_VFID);
 #else
-constexpr auto LN_VFID = MathFidelity::HiFi3;  // tf32 10-bit mantissa * 2^-7 on Mb tiles
+constexpr auto LN_VFID = MathFidelity::HiFi2;  // exact for fp32 * (1/128 = 2^-7, SrcB_lo == 0)
 #endif
 #ifdef T2Z_LN_QFID
 constexpr auto LN_QFID = static_cast<MathFidelity>(T2Z_LN_QFID);
@@ -128,6 +128,19 @@ template <MathFidelity FID>
 ALWI void dest_mul_none(uint32_t icb, uint32_t itile, uint32_t idst) {
     UNPACK((llk_unpack_A<BroadcastType::NONE, true, EltwiseBinaryReuseDestType::DEST_TO_SRCB>(icb, itile)));
     MATH((llk_math_eltwise_binary<ELWMUL, BroadcastType::NONE, DST_ACCUM_MODE, FID, EltwiseBinaryReuseDestType::DEST_TO_SRCB>(
+        idst, true)));
+}
+
+template <MathFidelity FID>
+ALWI void dest_mul_bcast_col_init(uint32_t icb) {
+    UNPACK((llk_unpack_A_init<BroadcastType::COL, true, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(false, false, icb)));
+    MATH((llk_math_eltwise_binary_init<ELWMUL, BroadcastType::COL, FID, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(false)));
+}
+
+template <MathFidelity FID>
+ALWI void dest_mul_bcast_col(uint32_t icb, uint32_t itile, uint32_t idst) {
+    UNPACK((llk_unpack_A<BroadcastType::COL, true, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(icb, itile)));
+    MATH((llk_math_eltwise_binary<ELWMUL, BroadcastType::COL, DST_ACCUM_MODE, FID, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(
         idst, true)));
 }
 
@@ -367,36 +380,21 @@ void kernel_main() {
         cb_wait_front(cb_rz, Mb);
         if constexpr (!(ABL & 1)) {
             reconfig_data_format(cb_z, cb_mz);
-            pack_reconfig_data_format(cb_xc);
-            sub_bcast_cols_init_short(cb_z, cb_mz);
-            cb_reserve_back(cb_xc, MK);
-            for (uint32_t mi = 0; mi < Mb; ++mi) {
-                const uint32_t base = mi * Kt;
-                tile_regs_acquire();
-                for (uint32_t j = 0; j < Kt; ++j) sub_tiles_bcast_cols(cb_z, cb_mz, base + j, mi, j);
-                tile_regs_commit();
-                tile_regs_wait();
-                for (uint32_t j = 0; j < Kt; ++j) pack_tile(j, cb_xc);
-                tile_regs_release();
-            }
-            cb_push_back(cb_xc, MK);
-            cb_wait_front(cb_xc, MK);
-            reconfig_data_format(cb_xc, cb_rz);
             pack_reconfig_data_format(cb_lnz);
-            mul_bcast_cols_init_short(cb_xc, cb_rz);
-            mul_bcast_col_math_init<LN_CFID>(cb_xc, cb_rz);
             cb_reserve_back(cb_lnz, MK);
             for (uint32_t mi = 0; mi < Mb; ++mi) {
                 const uint32_t base = mi * Kt;
                 tile_regs_acquire();
-                for (uint32_t j = 0; j < Kt; ++j) mul_bcast_col<LN_CFID>(cb_xc, cb_rz, base + j, mi, j);
+                sub_bcast_cols_init_short(cb_z, cb_mz);
+                for (uint32_t j = 0; j < Kt; ++j) sub_tiles_bcast_cols(cb_z, cb_mz, base + j, mi, j);
+                dest_mul_bcast_col_init<LN_CFID>(cb_rz);
+                for (uint32_t j = 0; j < Kt; ++j) dest_mul_bcast_col<LN_CFID>(cb_rz, mi, j);
                 tile_regs_commit();
                 tile_regs_wait();
                 for (uint32_t j = 0; j < Kt; ++j) pack_tile(j, cb_lnz);
                 tile_regs_release();
             }
             cb_push_back(cb_lnz, MK);
-            cb_pop_front(cb_xc, MK);
         } else {
             cb_reserve_back(cb_lnz, MK);
             cb_push_back(cb_lnz, MK);
