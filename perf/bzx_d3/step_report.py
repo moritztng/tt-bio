@@ -18,6 +18,9 @@ from pathlib import Path
 
 REGIONS = ("dit_enc", "dit_token", "dit_dec", "cond", "s_to_a")
 FENCE = 3
+DRAM_GBPS = 430.0   # Blackhole mixed read+write DRAM rate, ROOF.md (roof-triangle-arith-efficiency)
+BPE = {"BFLOAT16": 2.0, "FLOAT32": 4.0, "UINT32": 4.0, "INT32": 4.0, "UINT16": 2.0,
+       "BFLOAT8_B": 1088 / 1024, "BFLOAT4_B": 576 / 1024}
 
 
 def num(r, k):
@@ -27,15 +30,42 @@ def num(r, k):
         return 0.0
 
 
+def dim(r, k):
+    """Padded extent of a tracy shape cell, which reads `padded[logical]` (`129[129]`)."""
+    v = (r.get(k) or "").split("[")[0]
+    try:
+        return float(v)
+    except ValueError:
+        return 0.0
+
+
 def is_mark(r):
     return (r.get("OP CODE", "") or "").startswith("Unary") and int(num(r, "CORE COUNT")) == 1
 
 
 def shape_key(r):
-    for k in ("INPUT_0_W", "INPUT_0_Y", "INPUT_0_Z", "INPUT_0_X"):
-        if r.get(k):
-            return "x".join(str(r.get(c) or "") for c in ("INPUT_0_W", "INPUT_0_Z", "INPUT_0_Y", "INPUT_0_X"))
+    if r.get("INPUT_0_X_PAD[LOGICAL]"):
+        return "x".join(str(int(dim(r, f"INPUT_0_{c}_PAD[LOGICAL]"))) for c in "WZYX")
     return (r.get("ATTRIBUTES") or "")[:48]
+
+
+def io_bytes(r):
+    """(DRAM bytes, L1 bytes) of a program's listed input and output tensors."""
+    dram = l1 = 0.0
+    for io, n in (("INPUT", 8), ("OUTPUT", 4)):
+        for i in range(n):
+            p = f"{io}_{i}_"
+            if not r.get(p + "X_PAD[LOGICAL]"):
+                continue
+            el = 1.0
+            for c in "WZYX":
+                el *= dim(r, f"{p}{c}_PAD[LOGICAL]") or 1.0
+            b = el * BPE.get((r.get(p + "DATATYPE") or "").upper(), 2.0)
+            if "L1" in (r.get(p + "MEMORY") or "").upper():
+                l1 += b
+            else:
+                dram += b
+    return dram, l1
 
 
 def main() -> int:
@@ -67,7 +97,7 @@ def main() -> int:
     region_toks = toks[fences[-2] + 1:fences[-1]]
     per_reg = {m: 0.0 for m in (*REGIONS, "other")}
     nprog = {m: 0 for m in per_reg}
-    agg: dict = collections.defaultdict(lambda: [0, 0.0])     # (region, op, cores, shape) -> [n, us]
+    agg: dict = collections.defaultdict(lambda: [0, 0.0, 0.0, 0.0])  # key -> [n, us, DRAM B, L1 B]
     seq: dict = {m: [] for m in per_reg}
     cur, rep = "other", 0
     marks = []
@@ -92,6 +122,9 @@ def main() -> int:
         e = agg[key]
         e[0] += 1
         e[1] += d
+        db, lb = io_bytes(r)
+        e[2] += db
+        e[3] += lb
         if rep == 0 and len(seq[cur]) < 4000:
             seq[cur].append({"op": r.get("OP CODE"), "us": round(d, 2),
                              "cores": int(num(r, "CORE COUNT")),
@@ -101,8 +134,13 @@ def main() -> int:
     table = sorted(({"region": k[0], "op": k[1], "cores": k[2], "shape": k[3], "fid": k[4],
                      "calls_per_rep": round(v[0] / a.reps, 2),
                      "us_per_rep": round(v[1] / a.reps, 2),
-                     "us_per_call": round(v[1] / max(v[0], 1), 2)}
+                     "us_per_call": round(v[1] / max(v[0], 1), 2),
+                     "dram_kb_per_call": round(v[2] / max(v[0], 1) / 1024, 1),
+                     "l1_kb_per_call": round(v[3] / max(v[0], 1) / 1024, 1),
+                     "floor_us_per_call": round(v[2] / max(v[0], 1) / (DRAM_GBPS * 1e3), 2)}
                     for k, v in agg.items()), key=lambda d: -d["us_per_rep"])
+    for t in table:
+        t["x_floor"] = round(t["us_per_call"] / max(t["floor_us_per_call"], 0.01), 1)
     out = {"csv": csvs[-1], "reps": a.reps, "mark_runs": marks[:60],
            "region_device_ms_per_rep": {m: round(v / a.reps / 1e3, 4) for m, v in per_reg.items()},
            "programs_per_rep": {m: round(v / a.reps, 1) for m, v in nprog.items()},
@@ -115,6 +153,7 @@ def main() -> int:
                                           "step_device_ms_per_rep", "step_programs_per_rep")}, indent=1))
     for t in table[:a.top]:
         print(f"  {t['us_per_rep']:8.2f} us  x{t['calls_per_rep']:6.1f}  {t['us_per_call']:7.2f}/call  "
+              f"{t['dram_kb_per_call']:9.1f}KB floor {t['floor_us_per_call']:6.2f} x{t['x_floor']:6.1f}  "
               f"{t['region']:10s} {t['op']:34s} c={t['cores']:3d} {t['fid']:8s} {t['shape']}")
     return 0
 
