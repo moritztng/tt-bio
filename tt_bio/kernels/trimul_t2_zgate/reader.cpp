@@ -3,10 +3,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // trimul tail T2 z-gate reader (Blackhole, weights resident):
-// Reads resident Wp + Wg into c_1 and folded biases bp + bg into c_4, then per block of Mb row
-// tiles reads z (c_7, DRAM) first so compute starts LN_in(z) immediately, then x (c_0, L1/DRAM).
+// Fills c_10 (all 1024 bf16 entries = 1/K for matmul row-mean) and c_11 (eps), reads resident
+// Wp + Wg into c_1 and folded biases bp + bg into c_4, then per block of Mb row tiles reads
+// z (c_7, DRAM) first so compute starts LN_in(z) immediately, then x (c_0, L1/DRAM).
 #include "api/dataflow/dataflow_api.h"
-#include "ttnn/kernel/dataflow/generate_reduce_scaler.hpp"
 
 void kernel_main() {
     constexpr uint32_t Kt = get_compile_time_arg_val(0);
@@ -44,7 +44,12 @@ void kernel_main() {
     const uint32_t tw = get_tile_size(cb_w);
     const uint32_t tb = get_tile_size(cb_bias);
 
-    generate_reduce_scaler(cb_scaler, SCALER);
+    {
+        cb_reserve_back(cb_scaler, 1);
+        volatile tt_l1_ptr uint32_t* p = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_scaler));
+        for (uint32_t i = 0; i < 512; ++i) p[i] = SCALER;
+        cb_push_back(cb_scaler, 1);
+    }
     {
         cb_reserve_back(cb_eps, 1);
         volatile tt_l1_ptr uint32_t* p = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_eps));
