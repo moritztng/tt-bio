@@ -98,13 +98,13 @@ def node_of(chip: int) -> int:
 def fidelity_counter() -> dict:
     """Count the fidelity every triangle-attention SDPA call is launched with, by wrapping
     `tenstorrent.triatt_lofi_on` where both call sites (`triatt_sdpa_tail.sdpa_tail`, `triatt_sdpa._ckc`) read
-    it. Returns {"LoFi": n, "HiFi2": n}, which is what proves a scoped arm is actually scoped."""
+    it, passing the caller's `ending` variant straight through (`triatt_lofi_sn` reads it). Returns {"LoFi": n, "HiFi2": n}, which is what proves a scoped arm is actually scoped."""
     import tt_bio.tenstorrent as T
     seen: dict[str, int] = {}
     orig = T.triatt_lofi_on
 
-    def counted():
-        v = orig()
+    def counted(ending=None):
+        v = orig(ending)
         k = "LoFi" if v else "HiFi2"
         seen[k] = seen.get(k, 0) + 1
         return v

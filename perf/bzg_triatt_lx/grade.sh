@@ -15,11 +15,13 @@ PY=/home/ttuser/bzg/env/bin/python
 GPY=/home/ttuser/bzg/bzg-precision-graded/gradeenv/bin/python
 DATA=$R/spd-data
 N0=/home/ttuser/bzg/bzg-main-grade
-Q=$R/gq
+Q=$R/gq-$(echo $ARMS | tr -d " ")   # arm-scoped: job ids are positional, so two runs must not share a queue
 LEASE=/tmp/tt-bio-device-leases/$(hostname)-card
 export TT_BIO_CACHE=/home/ttuser/bzg/cache BOLTZ_CACHE=/home/ttuser/bzg/cache
 export OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 OPENBLAS_NUM_THREADS=2
 CHIPS=${CHIPS:-"28 29 30 14 16 17"}
+# Arms to fold this run. Each is a lever spec in levers_of; n0 always comes from bzg-main-grade.
+ARMS=${ARMS:-"lofi lx"}
 # Four input shards so 16 jobs spread evenly over six chips.
 SHARDS="9TH6_512,9W8A_512,9W3L_512 9LLG_512,9HL2_512,9PCQ_512 9W89_512,9TY2_512,9LV4_512 28VJ_512,9DBP_512"
 . $T/perf/bzg_precision/pod_lib.sh
@@ -30,7 +32,7 @@ log() { echo "$(date -u +%FT%TZ) $*"; }
 
 mkdir -p $Q/todo $Q/taken $R/grade
 n=0
-for arm in lofi lx; do
+for arm in $ARMS; do
   for j in "runA 101" "runB 105"; do
     for sh in $SHARDS; do
       set -- $j
@@ -40,7 +42,13 @@ for arm in lofi lx; do
   done
 done
 
-levers_of() { [ "$1" = lx ] && echo "-triatt_lofi+triatt_lofi_lx" || echo NONE; }
+levers_of() {
+  case $1 in
+    lx) echo "-triatt_lofi+triatt_lofi_lx" ;;   # LoFi in every recycling cycle but the last
+    sn) echo "-triatt_lofi+triatt_lofi_sn" ;;   # LoFi on the starting-node triangle attention only
+    *)  echo NONE ;;                            # lofi: main as shipped
+  esac
+}
 free() { flock -n "$LEASE$1.json" true 2>/dev/null || [ ! -e "$LEASE$1.json" ]; }
 stopped() { [ -e $R/grade/STOPPED ] && echo yes; }
 
@@ -106,7 +114,7 @@ ls $Q/todo/g* >/dev/null 2>&1 && log "WARN jobs left: $(ls $Q/todo)"
 kill $G 2>/dev/null
 
 cd $T || exit 1
-for arm in lx lofi; do
+for arm in $ARMS; do
   $GPY perf/spd/grade.py $N0/runC/n0 $N0/runD/n0 $R/grade/runA/$arm $R/grade/runB/$arm \
     --base n0 --test $arm --mode normal --data $DATA --out $R/grade/grade_512_${arm}_vs_n0.md \
     > $R/grade/grade_512_${arm}_vs_n0.log 2>&1
