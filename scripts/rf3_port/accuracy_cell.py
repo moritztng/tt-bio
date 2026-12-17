@@ -748,7 +748,9 @@ def main() -> int:
     from tt_bio.rf3 import model as rf3_model
     from tt_bio.tenstorrent import get_device
 
-    dev = get_device()
+    # Opened as worker.py's rf3 branch opens it, with the denoiser trace region reserved
+    # (TT_BIO_TRACE_REGION_MB overrides its size; the release gate sets the serving worst case).
+    dev = get_device(trace="rf3" if rf3_model.TRACE else None)
     # The shipped compute kernel config, verbatim from worker.py's rf3 branch.
     kcfg = ttnn.init_device_compute_kernel_config(
         dev.arch(), math_fidelity=ttnn.MathFidelity.HiFi4,
