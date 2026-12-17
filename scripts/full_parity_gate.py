@@ -334,22 +334,30 @@ LEGS = [
         committed_json="", seeds=(0, 1, 2, 3, 4),
         note="24-block trunk on the 2026-11-30 checkpoint; same targets as the esmfold2-fast "
              "leg, same reason for an empty committed record"),
-    # THE POINT OF 2.1, and the one thing the structure legs above cannot see. Biohub retrained
-    # the confidence head to stop ESMFold2 reading confident on disordered regions, so the leg
-    # that grades the fix folds a protein that is disordered end to end: human alpha-synuclein
-    # (UniProt P37840, 140 aa), the same target scripts/esmfold2_e2e_parity.py carries.
+    # THE DISORDERED TARGET, which the structure legs above cannot stand in for. Biohub
+    # retrained the confidence head to stop ESMFold2 reading confident on disordered regions, so
+    # the graded set gets a protein that is disordered end to end: human alpha-synuclein
+    # (UniProt P37840, 140 aa), the target scripts/esmfold2_e2e_parity.py carries for this.
     #
-    # Measured here 2026-12-17 on qb1 card 2 (Blackhole p150a, 3 seeds, 20 steps, 3 loops):
-    # the 2.0 reference reads mean plDDT 0.787-0.794 on this target and the 2.1 reference reads
-    # 0.426-0.439 on the same seeds through the same harness. That gap IS the retrain, and it is
-    # why a 2.1 checkpoint silently loading 2.0 confidence weights would be caught here.
+    # Measured 2026-12-17 on qb1 card 2 (Blackhole, 3 seeds, 20 steps, 3 loops), reference side,
+    # the same seeds through the same harness:
+    #     esmfold2      0.787-0.794     esmfold2.1      0.752-0.755    (-0.036)
+    #     esmfold2-fast 0.409-0.426     esmfold2.1-fast 0.426-0.439    (+0.018)
+    # The retrain lowers the 48-block model's confidence on a disordered target, which is the
+    # effect the model card describes. It does NOT lower the 24-block model's: that checkpoint
+    # reads 0.42 here already and had no overconfidence to remove, and its 2.1 head moves the
+    # other way. The two 2.1 heads share 1 of their 97 tensors, so they are separate retrains
+    # and there is no reason for one number to predict the other.
     #
-    # The bar is LOOSE on purpose and is not the 0.005 the 512 aa leg uses. A flat confidence
-    # landscape has nothing for the device's bf16 trunk to agree with: the same-seed device-vs-
-    # reference gap measured 0.055 / 0.003 / 0.011 over three seeds against a 0.013 reference
-    # seed spread, where the ordered targets sit at 0.0004-0.005. 0.08 catches the failure this
-    # leg exists for (the head not being the 2.1 head, a 0.36 move) and does not fire on the
-    # noise that target geometry guarantees.
+    # WHAT THE BAR DOES AND DOES NOT DO. 0.08 is a gross-failure bar on the device-vs-reference
+    # same-seed gap, not a discriminator between checkpoints, and it is deliberately not the
+    # 0.005 the 512 aa leg uses. A flat confidence landscape gives the bf16 trunk nothing to
+    # agree with: that gap measured up to 0.055 across the four checkpoints here (0.035 esmfold2,
+    # 0.042 esmfold2.1, 0.034 esmfold2-fast, 0.055 esmfold2.1-fast) against reference seed
+    # spreads of 0.002-0.016, where the ordered targets sit at 0.0004-0.005. A device that loaded
+    # the WRONG confidence head would move this target by 0.036 and pass, so which head a model
+    # id loads is pinned by the revision sha in tt_bio/weights.py and by esmfold2_variant's
+    # assembly, not by this leg.
     Leg("esmfold2.1-disordered", "esmfold2.1", "esmfold2", "",
         committed_json="", seeds=(0, 1, 2), max_plddt_delta=0.08, max_plddt_delta_fast=0.08,
         device_args=("--proteins", "synuclein", "--steps", "20", "--loops", "3"),
