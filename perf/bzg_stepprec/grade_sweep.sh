@@ -86,6 +86,17 @@ guard() { while sleep 60; do why=$(foreign) && { log "STOP: $why"; echo "$why" >
 # jobs done, 45 dropped, no grade. Every script here polls `foreign` itself every 60 s, so a real intruder still
 # stops this run within a minute; nothing is lost by not sharing the file. A stale sentinel must never outlive the
 # run that wrote it, hence the `rm -f` (and `$Q/ALLDONE`, which otherwise retires the guard at once on a resume).
+# Clearing the sentinel is only safe once the PREVIOUS instance is dead, and at 22:59:25Z it was not. Run 2's
+# guard stopped it at 22:56:12Z, but `bench()` retries three times with 60/120/180 s sleeps, so its workers were
+# still draining minutes later; this `rm -f` then un-stopped them, run 2 fell through its own `stopped()` check
+# and graded the half-finished run at 23:05:25Z (two `INSUFFICIENT: missing complexes` verdicts) while run 3 was
+# still folding. Two top-level instances on one queue. So: one instance, enforced by a pid file, and refuse
+# rather than clear if the holder is alive.
+if [ -e $R/gq/PID ] && kill -0 "$(cat $R/gq/PID 2>/dev/null)" 2>/dev/null && [ "$(cat $R/gq/PID)" != $$ ]; then
+  log "NOT LAUNCHING: grade_sweep.sh $(cat $R/gq/PID) is still alive (stop it and let it drain first)"; exit 4
+fi
+echo $$ > $R/gq/PID
+trap 'rm -f $R/gq/PID' EXIT
 rm -f $R/STOPPED-grade_sweep $Q/ALLDONE
 why=$(foreign) && { log "NOT LAUNCHING: $why"; exit 3; }
 log "sweep start tree=$(md5sum $R/$T/tt_bio/tenstorrent.py | cut -c1-8) jobs=$(ls $Q/todo | wc -l)"
