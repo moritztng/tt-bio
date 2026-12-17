@@ -51,6 +51,9 @@ constexpr uint32_t ABL = get_compile_time_arg_val(3);
 #ifndef MM2X2
 #define MM2X2 0      // 1: 2x2 subblock matmul in CMP_BATCH projection (reuses both xn and w)
 #endif
+#ifndef LN_FUSE
+#define LN_FUSE 0    // 1: fuse var+rstd and (xc*rstd)*gamma+beta in DEST via binary_dest_reuse_tiles
+#endif
 constexpr uint32_t SBW = 4;                              // fp32 half-sync DST holds 4 tiles
 constexpr uint32_t NFULL = NW / SBW * SBW;
 
@@ -204,6 +207,70 @@ ALWI void layer_norm_batch(uint32_t B) {
     cb_pop_front(cb_mean, B);
     cb_wait_front(cb_xc, B * Kt);
     stage_batch<B_MUL>(cb_xc, cb_xc, cb_tmp, B);
+#if LN_FUSE
+    reconfig_data_format(cb_tmp, cb_scaler);
+    pack_reconfig_data_format(cb_rstd);
+    cb_wait_front(cb_tmp, B * Kt);
+    cb_reserve_back(cb_rstd, B);
+    tile_regs_acquire();
+    reduce_init<REDUCE_OP, REDUCE_DIM, true>(cb_tmp, cb_scaler, cb_rstd);
+    MATH((llk_math_reduce_init<REDUCE_OP, REDUCE_DIM, DST_ACCUM_MODE, LN_RFID, true>()));
+    for (uint32_t b = 0; b < B; ++b) {
+        for (uint32_t i = 0; i < Kt; ++i) {
+            MATH((llk_math_reduce<REDUCE_OP, REDUCE_DIM, DST_ACCUM_MODE, LN_RFID, false, true>(cb_tmp, cb_scaler, b)));
+            UNPACK((llk_unpack_AB_reduce<REDUCE_OP, REDUCE_DIM>(cb_tmp, cb_scaler, b * Kt + i, 0)));
+        }
+    }
+    reduce_uninit<true>();
+    reconfig_data_format(cb_tmp, cb_eps);
+    binary_dest_reuse_tiles_init<EltwiseBinaryType::ELWADD, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_eps);
+    for (uint32_t b = 0; b < B; ++b) {
+        binary_dest_reuse_tiles<EltwiseBinaryType::ELWADD, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_eps, 0, b);
+    }
+    rsqrt_tile_init();
+    for (uint32_t b = 0; b < B; ++b) rsqrt_tile(b);
+    tile_regs_commit();
+    tile_regs_wait();
+    for (uint32_t b = 0; b < B; ++b) pack_tile(b, cb_rstd);
+    tile_regs_release();
+    cb_push_back(cb_rstd, B);
+    cb_pop_front(cb_tmp, B * Kt);
+
+    cb_wait_front(cb_rstd, B);
+    pack_reconfig_data_format(xn_cb);
+    cb_reserve_back(xn_cb, B * Kt);
+    for (uint32_t row = 0; row < B; ++row) {
+        const uint32_t base = row * Kt;
+        for (uint32_t i0 = 0; i0 < Kt; i0 += BBLK) {
+            const uint32_t n = (Kt - i0 < BBLK) ? (Kt - i0) : BBLK;
+            tile_regs_acquire();
+            reconfig_data_format(cb_xc, cb_rstd);
+            mul_bcast_cols_init_short(cb_xc, cb_rstd);
+            ln_prologue::mul_math_init<BroadcastType::COL, LN_CFID>(cb_xc, cb_rstd);
+            for (uint32_t j = 0; j < n; ++j) {
+                ln_prologue::mul<BroadcastType::COL, LN_CFID>(cb_xc, cb_rstd, base + i0 + j, row, j);
+            }
+            reconfig_data_format(cb_xc, cb_gamma);
+            binary_dest_reuse_tiles_init<EltwiseBinaryType::ELWMUL, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_gamma);
+            for (uint32_t j = 0; j < n; ++j) {
+                binary_dest_reuse_tiles<EltwiseBinaryType::ELWMUL, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(
+                    cb_gamma, i0 + j, j);
+            }
+            binary_dest_reuse_tiles_init<EltwiseBinaryType::ELWADD, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_beta);
+            for (uint32_t j = 0; j < n; ++j) {
+                binary_dest_reuse_tiles<EltwiseBinaryType::ELWADD, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(
+                    cb_beta, i0 + j, j);
+            }
+            tile_regs_commit();
+            tile_regs_wait();
+            for (uint32_t j = 0; j < n; ++j) pack_tile(j, xn_cb);
+            tile_regs_release();
+        }
+    }
+    cb_push_back(xn_cb, B * Kt);
+    cb_pop_front(cb_xc, B * Kt);
+    cb_pop_front(cb_rstd, B);
+#else
     row_mean_batch(cb_tmp, cb_var, B, true);
     cb_wait_front(cb_var, B);
     reconfig_data_format(cb_var, cb_eps);
@@ -230,6 +297,7 @@ ALWI void layer_norm_batch(uint32_t B) {
     cb_wait_front(cb_xc, B * Kt);
     stage_batch<B_ADD_ROW>(cb_xc, cb_beta, xn_cb, B);
     cb_pop_front(cb_xc, B * Kt);
+#endif
 }
 
 ALWI void project_batch(uint32_t B, uint32_t nq, uint32_t bi) {

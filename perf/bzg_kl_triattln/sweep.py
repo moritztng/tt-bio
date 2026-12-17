@@ -163,6 +163,18 @@ SUITES = {
         "abl3_sp2_hp_rp1": {"ABL": 3, "SPLIT": 2, "L1_NO_HP": False, "W_MCAST": 1, "CMP_BATCH": 4, "BBLK": 2, "BG_CPU": 1, "R_PACE": 1},
         "abl3_sp2_nohp_rp1": {"ABL": 3, "SPLIT": 2, "L1_NO_HP": True, "W_MCAST": 1, "CMP_BATCH": 4, "BBLK": 2, "BG_CPU": 1, "R_PACE": 1},
     },
+    "s4_lnfuse": {
+        "default": {},
+        "sp2_nohp_rp1": {"SPLIT": 2, "L1_NO_HP": True, "W_MCAST": 1, "CMP_BATCH": 4, "BBLK": 2, "BG_CPU": 1, "R_PACE": 1},
+        "sp2_nohp_fuse_b4": {"SPLIT": 2, "L1_NO_HP": True, "W_MCAST": 1, "CMP_BATCH": 4, "BBLK": 4, "BG_CPU": 1, "R_PACE": 1, "LN_FUSE": 1},
+        "sp2_nohp_fuse_b2": {"SPLIT": 2, "L1_NO_HP": True, "W_MCAST": 1, "CMP_BATCH": 4, "BBLK": 2, "BG_CPU": 1, "R_PACE": 1, "LN_FUSE": 1},
+        "sp2_hp_fuse_b4": {"SPLIT": 2, "L1_NO_HP": False, "W_MCAST": 1, "CMP_BATCH": 4, "BBLK": 4, "BG_CPU": 1, "R_PACE": 1, "LN_FUSE": 1},
+        "sp2_hp_fuse_b2": {"SPLIT": 2, "L1_NO_HP": False, "W_MCAST": 1, "CMP_BATCH": 4, "BBLK": 2, "BG_CPU": 1, "R_PACE": 1, "LN_FUSE": 1},
+        "sp2_hp_fuse_rp2": {"SPLIT": 2, "L1_NO_HP": False, "W_MCAST": 1, "CMP_BATCH": 4, "BBLK": 4, "BG_CPU": 1, "R_PACE": 2, "LN_FUSE": 1},
+        "sp2_hp_fuse_rp0": {"SPLIT": 2, "L1_NO_HP": False, "W_MCAST": 1, "CMP_BATCH": 4, "BBLK": 4, "BG_CPU": 1, "R_PACE": 0, "LN_FUSE": 1},
+        "abl28_sp2_fuse_b4": {"ABL": 28, "SPLIT": 2, "CMP_BATCH": 4, "BBLK": 4, "LN_FUSE": 1},
+        "abl28_sp2_fuse_b2": {"ABL": 28, "SPLIT": 2, "CMP_BATCH": 4, "BBLK": 2, "LN_FUSE": 1},
+    },
 }
 
 

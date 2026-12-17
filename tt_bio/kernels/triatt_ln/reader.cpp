@@ -38,6 +38,9 @@
 #ifndef W_MCAST
 #define W_MCAST 0 // 1: core (0,0) reads w/gamma/beta from DRAM once and multicasts to grid (g == 1, !lns)
 #endif
+#ifndef LN_FUSE
+#define LN_FUSE 0 // 1: broadcast row 0 of gamma/beta across all 32 rows for in-DEST LN fusion
+#endif
 #include "ttnn/kernel/dataflow/generate_reduce_scaler.hpp"
 #if W_MCAST
 #include "../common/weight_mcast.hpp"
@@ -120,6 +123,28 @@ void kernel_main() {
             } else {
                 noc_async_read_barrier();
             }
+#if LN_FUSE
+            auto bcast_row0 = [](uint32_t base) {
+                for (uint32_t t = 0; t < Kt; ++t) {
+                    volatile tt_l1_ptr uint32_t* f0 = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base + t * 2048);
+                    volatile tt_l1_ptr uint32_t* f1 = f0 + 128;
+                    for (uint32_t r = 1; r < 16; ++r) {
+                        for (uint32_t w = 0; w < 8; ++w) {
+                            f0[r * 8 + w] = f0[w];
+                            f1[r * 8 + w] = f1[w];
+                        }
+                    }
+                    for (uint32_t r = 0; r < 16; ++r) {
+                        for (uint32_t w = 0; w < 8; ++w) {
+                            f0[256 + r * 8 + w] = f0[w];
+                            f1[256 + r * 8 + w] = f1[w];
+                        }
+                    }
+                }
+            };
+            bcast_row0(get_write_ptr(gamma_cb));
+            bcast_row0(get_write_ptr(beta_cb));
+#endif
         }
 #if W_MCAST
         if (w_sender) {
