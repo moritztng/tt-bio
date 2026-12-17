@@ -197,6 +197,10 @@ def _run_abba(args) -> int:
             "MKL_NUM_THREADS": "2",
             "PYTHONPATH": str(repo),
         })
+        # One tree can carry both arms: the B legs fold with --levers-b on top of the default set.
+        env.pop("TT_BIO_LEVERS", None)
+        if arm == "B" and args.levers_b:
+            env["TT_BIO_LEVERS"] = args.levers_b
         cmd = [
             "flock", f"/tmp/bzg-chip-{args.chip}.lock",
             "taskset", "-c", args.cores,
@@ -245,6 +249,7 @@ def _run_abba(args) -> int:
         chip=args.chip,
         B=args.batch,
         pairs=args.pairs,
+        levers_b=args.levers_b,
         git_a=legs[0]["git"] if schedule[0][0] == "A" else legs[1]["git"],
         git_b=legs[1]["git"] if schedule[1][0] == "B" else legs[0]["git"],
         off_median_s_per_fold=round(statistics.median(a_vals), 4),
@@ -269,6 +274,7 @@ def main() -> int:
     ap.add_argument("--arm", help="Arm label (--mode single)")
     ap.add_argument("--repo-a", help="Baseline origin/main checkout (--mode abba)")
     ap.add_argument("--repo-b", help="Branch checkout (--mode abba)")
+    ap.add_argument("--levers-b", default="", help="TT_BIO_LEVERS for the B legs only, e.g. +apb_q64+s_l1")
     ap.add_argument("--chip", type=int, default=4)
     ap.add_argument("--cores", default="4,36")
     ap.add_argument("--batch", type=int, default=8)
