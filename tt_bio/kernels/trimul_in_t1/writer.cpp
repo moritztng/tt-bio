@@ -71,6 +71,27 @@ void kernel_main() {
 #endif
     const uint32_t u0 = get_arg_val<uint32_t>(0);
     const uint32_t nunits = get_arg_val<uint32_t>(1);
+#ifdef T1_USTRIDE
+    constexpr uint32_t USTRIDE = T1_USTRIDE;
+#else
+    constexpr uint32_t USTRIDE = 1;
+#endif
+#ifdef T1_Q_ORDER
+    constexpr uint32_t QORD = T1_Q_ORDER;
+#else
+    constexpr uint32_t QORD = 0;
+#endif
+    auto map_q = [](uint32_t qi) -> uint32_t {
+        if constexpr (QORD == 1 && QN % 2 == 0) {
+            return (qi >> 1) + (qi & 1u) * (QN / 2);
+        } else if constexpr (QORD == 2 && QN % 4 == 0) {
+            const uint32_t blk = qi >> 2;
+            const uint32_t rem = qi & 3u;
+            return (rem < 2 ? 0 : QN / 2) + blk * 2 + (rem & 1u);
+        } else {
+            return qi;
+        }
+    };
 
     constexpr uint32_t out_cb = tt::CBIndex::c_2;
     constexpr uint32_t go_cb = tt::CBIndex::c_19;
@@ -81,7 +102,8 @@ void kernel_main() {
     t1_gather::Gather<NB, IL, ABL, T1B8, T1GMASK> gather;
     gather.init(stage_cb, tt::CBIndex::c_26);
 
-    for (uint32_t u = u0; u < u0 + nunits; ++u) {
+    for (uint32_t ui = 0; ui < nunits; ++ui) {
+        const uint32_t u = u0 + ui * USTRIDE;
         const auto [b, xt, h, yt] = t1_unit::decode<St, H, T1B8 && IL == 8>(u);
         const uint32_t cube = xt * St + yt;
 #if T1XOUT
@@ -114,10 +136,11 @@ void kernel_main() {
         noc_async_read_barrier();
         gather.mask(mscratch, h * IL);
 #endif
-        for (uint32_t q = Q0 + T1SPLIT; q < Q0 + QN; q += 1 + T1SPLIT) {
+        for (uint32_t qi = T1SPLIT; qi < QN; qi += 1 + T1SPLIT) {
+            const uint32_t q = Q0 + map_q(qi);
             using R = t1_q::Route<CT2, Q0, QN>;
             const uint32_t page = (b * R::CT + R::ch(q)) * 32 * SS + cube;
-            const uint32_t slot = (q - Q0) / (1 + T1SPLIT);
+            const uint32_t slot = qi / (1 + T1SPLIT);
             if (R::is_a(q)) gather.tile(out_cb, oa, page, h * IL, SS, slot, true);
             else gather.tile(out_cb, ob, page, h * IL, SS, slot);
         }

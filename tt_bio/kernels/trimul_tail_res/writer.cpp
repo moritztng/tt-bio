@@ -46,7 +46,13 @@ void kernel_main() {
     auto read_z = [&](uint32_t m) {
         cb_reserve_back(z_cb, Mb * Nt);
         uint32_t w = get_write_ptr(z_cb);
-        for (uint32_t t = 0; t < Mb * Nt; ++t, w += tz) noc_async_read_page(m * Nt + t, o0, w);
+        constexpr uint32_t MN = Mb * Nt;
+        for (uint32_t t = 0; t < MN; ++t, w += tz) {
+            noc_async_read_page(m * Nt + t, o0, w);
+#if defined(T2_GPACE) && T2_GPACE > 0
+            if (((t + 1) % T2_GPACE) == 0 && (t + 1) < MN) noc_async_read_barrier();
+#endif
+        }
     };
     if (nblocks) {
         read_z(m0);
@@ -65,7 +71,15 @@ void kernel_main() {
         for (uint32_t i = 0; i < Mb; ++i) {
             const uint32_t row = (m + i) * Ns;
             if constexpr (NOWRITE) continue;
-            for (uint32_t c = 0; c < Ns; ++c, r += tb) noc_async_write_page(row + c, o0, r);
+            for (uint32_t c = 0; c < Ns; ++c, r += tb) {
+                noc_async_write_page(row + c, o0, r);
+#if defined(T2_WPACE) && T2_WPACE > 0
+                if constexpr (SPLIT == 1) {
+                    const uint32_t n = i * Ns + c + 1;
+                    if ((n % T2_WPACE) == 0 && n < Mb * Ns) noc_async_writes_flushed();
+                }
+#endif
+            }
             if constexpr (SPLIT == 2) {
                 for (uint32_t c = 0; c < Ns; ++c, r += tb) noc_async_write_page(row + c, o1, r);
             }

@@ -1035,6 +1035,17 @@ complexes x 4 seeds (44 paired folds): DockQ -0.0017 [-0.0082, +0.0039], CA-lDDT
 matches. The non-`ws_lut2` optimizations are bit-exact at fold level (`coords` equal, max diff 0.0). Together they take
 0.168 s off an 8-fold batch of 512-token folds (6.236 to 6.068 s a fold across 4 interleaved ABBA pairs at 1343 MHz
 median).
+On Blackhole, the triangle-multiplication input and output kernels (`trimul_in_t1`, `trimul_tail_res`) also default
+to NOC-paced 8-tile gather (`nb=8`), batched LayerNorm, double-buffered L1 `a` writes, and packer-overlapped gate
+sigmoid without extra packer stalls (bit-exact layer, verified `torch.equal` across 256 to 1024 tokens), paired with
+the degree-6 gate sigmoid polynomial (`trimul_sig6`) and T2 packer-thread sigmoid overlap (`trimul_t2_psig`). Graded
+as one stack on the normal bar across 11 complexes x 4 seeds (44 paired folds): CA-lDDT +0.0004 [-0.0002, +0.0010],
+DockQ -0.0055 [-0.0141, +0.0024], TM -0.0034 [-0.0096, +0.0004], ipTM -0.0024 [-0.0310, +0.0237], pLDDT -0.0007
+[-0.0022, +0.0005], same-seed top pose median 1.023 A against a 1.639 A seed floor, docking 24 of 44 both ways,
+0 non-finite, and byte-identical across chips 22 and 23. Together they take 0.113 s off an 8-fold batch of 512-token
+folds (5.686 to 5.560 s a fold across 4 interleaved ABBA pairs at 1300 MHz median, min 1212 MHz; T1 1.061 to 0.873 ms
+and T2 0.640 to 0.527 ms per call at 512 tokens, with T2 float64 relative error reduced 25%). `trimul_sig_lut2` failed
+the normal bar and stays off by default.
 
 **RFD4** runs its trunk's pair transition and triangle-multiplication input projection with block-fp8
 weights and a bf16 matmul kernel, and runs the pair transition (`pair_block`) and the triangle

@@ -181,10 +181,10 @@ def test_kernel_page_expressions_match_the_python_mirror():
     assert "return T1PAIR ? q - Q0 < QN / 2 : q < CT2 / 2;" in unit
     assert "return T1PAIR ? (q - Q0) % (QN / 2) : (q < CT ? q : q - CT);" in unit
     assert "t1_q::Route<CT2, Q0, QN>::is_a(Q0 + q)" in (KDIR / "compute.cpp").read_text()
-    # T1_SPLIT: compute's even channel tiles (from the launch's first) go to the reader, the odd ones to the writer.
-    assert "for (uint32_t q = Q0 + T1SPLIT; q < Q0 + QN; q += 1 + T1SPLIT)" in writer
-    assert "for (uint32_t q = Q0; q < Q0 + QN; q += 2)" in reader
-    assert "T1SPLIT && !(q & 1) ? out_rd_cb : out_cb" in (KDIR / "compute.cpp").read_text()
+    # T1_SPLIT: compute's even channel indices (from the launch's first) go to the reader, the odd ones to the writer.
+    assert "for (uint32_t qi = T1SPLIT; qi < QN; qi += 1 + T1SPLIT)" in writer
+    assert "for (uint32_t qi = 0; qi < QN; qi += 2)" in reader
+    assert "T1SPLIT && !(qi & 1) ? out_rd_cb : out_cb" in (KDIR / "compute.cpp").read_text()
 
 
 # ---------------------------------------------------------------- weights
@@ -557,7 +557,7 @@ def test_t1_reuses_descriptors_and_rebinds_buffers(monkeypatch):
 
     builds, launches = [], []
 
-    def build(*args):
+    def build(*args, **kwargs):
         builds.append((args[-2] is not None, args[-1]))
         return dict(kernels=[SimpleNamespace() for _ in range(3)], mc=[], sems=[], cbs=[])
 
@@ -614,3 +614,24 @@ def test_direct_operands_fit_beside_t1(monkeypatch):
     operand = -(-(512 * 512 * 128 // 1024) // banks) * 2048
     room = L1_ALLOCATOR_BANK - 2 * operand
     assert TTL.t1_cb_bytes(4, 8, 4, True, il=4) <= room < TTL.t1_cb_bytes(4, 8, 4, True, il=8)
+
+
+def test_bh_t1_fast_schedule_and_t2_pacing_leave_wormhole_untouched(monkeypatch):
+    """BH T1 fast CBs (skip_rd_stage, dbl_out, ln_batch) fit alongside L1 operand a, and BH T2 defaults
+    (batched LN, NOC credit pacing, reader-side z) are inert on Wormhole."""
+    l1_a = -(-(128 * 512 * 512 // 1024) // 120) * 2048
+    cb = TTL.t1_cb_bytes(4, 8, 4, True, nb=8, split=True, il=4, skip_rd_stage=True, dbl_out=True, ln_batch=True)
+    assert cb + l1_a <= L1_ALLOCATOR_BANK
+    x_l1 = _Fake([1, 512, 512, 128], mem=ttnn.L1_MEMORY_CONFIG)
+    g_bf = _Fake([1, 512, 512, 128])
+    monkeypatch.setattr(T, "is_wormhole", lambda: False)
+    assert TTL._t2_zw(4, 4, x_l1) is False
+    assert TTL._t2_pace(4, 4, x_l1, g_bf, None, psig=0) == (4, 1, 0)
+    assert TTL._t2_pace(4, 4, x_l1, g_bf, None, psig=2) == (4, 2, 0)
+    assert TTL._t2_ln_batch_on(4, 4, 4, False, False, None, 0, None, L1_ALLOCATOR_BANK, psig=2) is True
+    monkeypatch.setattr(T, "is_wormhole", lambda: True)
+    assert TTL._t2_zw(4, 4, x_l1) is True
+    assert TTL._t2_pace(4, 4, x_l1, g_bf, None, psig=2) == (0, 0, 0)
+    assert TTL._t2_ln_batch_on(4, 4, 4, False, False, None, 0, None, L1_ALLOCATOR_BANK, psig=2) is False
+    with T.levers("trimul_sig_lut2"):
+        assert TTL._sigpoly(True) == 1
