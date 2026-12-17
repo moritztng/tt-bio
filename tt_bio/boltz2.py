@@ -290,6 +290,7 @@ WH_LEVERS_FAST = LEVERS_FAST | {"triatt_ln", "apb_ln", "dit_cond_jit", "trimul_s
 BH_LEVERS_NORMAL = LEVERS_NORMAL | {"triatt_tail", "adaln_mod", "transition_ws", "ws_resid", "atom_l1", "dit_qkvf",
                                    "dit_qkvf_h4", "trimul_t2", "trimul_t2_psig", "trimul_sig6", "atom_kvw",
                                    "trimul_x8", "pair_x8t", "triatt_k1", "triatt_ln", "trimul_t1", "trimul_t1_psig",
+                                   "trimul_t1_hrr",
                                    "ws_l1dest", "ws_psilu", "ws_lut2", "dit_shoist", "adaln_at", "triatt_tail_t_pipe",
                                    "triatt_ln_b8", "triatt_ln_b8g", "transition_b8", "triatt_sdpa_tail", "triatt_lofi", "dit_gres",
                                    "dit_gres_n3", "dit_qbox", "dit_shard", "dit_fc123g", "atom_mod", "dit_tl1",
@@ -4528,7 +4529,7 @@ class TemplateV2Module(nn.Module):
         self.u_proj = nn.Linear(template_dim, token_z, bias=False)
         _, _, PairformerNoSeqModule_, _ = _get_pytorch_modules()
         self.pairformer = (
-            tenstorrent.PairformerModule(2, 32, 4, None, None, False)
+            tenstorrent.PairformerModule(2, 32, 4, None, None, False, mask01=True)
             if use_tenstorrent
             else PairformerNoSeqModule_(
                 template_dim,
@@ -5420,7 +5421,7 @@ class ConfidenceModule(nn.Module):
         pairformer_args["v2"] = True
         _, PairformerModule_, _, _ = _get_pytorch_modules()
         self.pairformer_stack = (
-            tenstorrent.PairformerModule(8, 32, 4, 24, 16, True)
+            tenstorrent.PairformerModule(8, 32, 4, 24, 16, True, mask01=True)
             if use_tenstorrent
             else PairformerModule_(
                 token_s,
@@ -5681,7 +5682,7 @@ class AffinityModule(nn.Module):
         _, _, PairformerNoSeqModule_, _ = _get_pytorch_modules()
         self.pairformer_stack = (
             tenstorrent.PairformerModule(
-                pairformer_args["num_blocks"], 32, 4, None, None, False, affinity=True
+                pairformer_args["num_blocks"], 32, 4, None, None, False, affinity=True, mask01=True
             )
             if use_tenstorrent
             else PairformerNoSeqModule_(token_z, **pairformer_args)
@@ -6037,6 +6038,7 @@ class Boltz2(nn.Module):
                 avg_n_heads=8,
                 tri_att_head_dim=32,
                 tri_att_n_heads=4,
+                mask01=True,
             )
             if use_tenstorrent
             else MSAModule_(
@@ -6058,6 +6060,7 @@ class Boltz2(nn.Module):
             else tenstorrent.PairformerModule(
                 64, 32, 4, 24, 16, True,
                 tri_att_sdpa_hifi=tenstorrent.triatt_sdpa_hifi_site("boltz2.trunk"),
+                mask01=True,
             )
             if use_tenstorrent
             else PairformerModule_(token_s, token_z, **pairformer_args)
