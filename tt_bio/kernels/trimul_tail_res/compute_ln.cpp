@@ -385,6 +385,13 @@ ALWI void gin_block() {
     cb_wait_front(cb_z, blk);
     cb_wait_front(cb_mz, Mb);
     cb_wait_front(cb_rz, Mb);
+#if T2_GIN == 3
+    // Timing-only ceiling (NOT exact, never served by default): skip LN_in, g = z @ Wg_out.
+    constexpr uint32_t cb_ga = cb_z;
+    cb_pop_front(cb_mz, Mb);
+    cb_pop_front(cb_rz, Mb);
+#else
+    constexpr uint32_t cb_ga = cb_xb;
     cb_reserve_back(cb_xb, Mb * Kt);
 #if T2_GIN == 2
     static_assert(Kt <= 4, "one row tile in a half-sync fp32 dest");
@@ -434,24 +441,27 @@ ALWI void gin_block() {
     cb_push_back(cb_xb, Mb * Kt);
     cb_pop_front(cb_mz, Mb);
     cb_pop_front(cb_rz, Mb);
-
-    cb_wait_front(cb_xb, Mb * Kt);                                             // g = xn @ Wg_out
-    mm_block_init_short(cb_xb, cb_w, false, Nt, 1, Kt);
-    reconfig_data_format(cb_w, cb_xb);
+    cb_wait_front(cb_xb, Mb * Kt);
+#endif
+                                                                               // g = xn @ Wg_out
+    mm_block_init_short(cb_ga, cb_w, false, Nt, 1, Kt);
+    reconfig_data_format(cb_w, cb_ga);
     pack_reconfig_data_format(cb_g);
     cb_reserve_back(cb_g, blk);
     for (uint32_t mi = 0; mi < Mb; ++mi) {
         tile_regs_acquire();
         uint32_t i0 = mi * Kt;
         uint32_t i1 = Kt * Nt;
-        for (uint32_t k = 0; k < Kt; ++k, ++i0, i1 += Nt) matmul_block(cb_xb, cb_w, i0, i1, 0, false, Nt, 1, Kt);
+        for (uint32_t k = 0; k < Kt; ++k, ++i0, i1 += Nt) matmul_block(cb_ga, cb_w, i0, i1, 0, false, Nt, 1, Kt);
         tile_regs_commit();
         tile_regs_wait();
         for (uint32_t i = 0; i < Nt; ++i) pack_tile(i, cb_g);
         tile_regs_release();
     }
     cb_push_back(cb_g, blk);
+#if T2_GIN != 3
     cb_pop_front(cb_xb, Mb * Kt);
+#endif
 }
 #endif
 
