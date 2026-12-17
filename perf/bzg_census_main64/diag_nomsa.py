@@ -26,9 +26,16 @@ def _digest(t) -> str:
     return hashlib.sha256(t.detach().cpu().float().contiguous().numpy().tobytes()).hexdigest()[:16]
 
 
-def _setup(repo: Path, batch_n: int, arm: str):
+def _setup(repo: Path, batch_n: int, arm: str, overrides: dict | None = None):
     for p in (repo, repo / "perf", repo / "perf" / "other512", repo / "scripts" / "gpu_vs_tt"):
         sys.path.insert(0, str(p))
+
+    if overrides:
+        from tt_bio import pair_trans_pb as _ptpb
+        for k, v in overrides.items():
+            if not hasattr(_ptpb, k):
+                raise SystemExit(f"pair_trans_pb has no knob {k}")
+            setattr(_ptpb, k, v)
 
     from tt_bio.main import ensure_p300_mesh_descriptor
     ensure_p300_mesh_descriptor()
@@ -105,10 +112,17 @@ def main() -> int:
     ap.add_argument("--arm", required=True, help="label only; the caller sets TT_BIO_LEVERS")
     ap.add_argument("--batch", type=int, default=8)
     ap.add_argument("--out", required=True)
+    ap.add_argument("--set", dest="knobs", default="",
+                    help="comma-separated tt_bio.pair_trans_pb knob overrides, e.g. LN1P=0,FAST_RSQRT=0")
     args = ap.parse_args()
 
+    overrides = {}
+    for item in filter(None, (x.strip() for x in args.knobs.split(","))):
+        k, _, v = item.partition("=")
+        overrides[k.strip()] = int(v) if v.strip().lstrip("-").isdigit() else v.strip()
+
     repo = Path(args.repo).resolve()
-    run = _setup(repo, args.batch, args.arm)
+    run = _setup(repo, args.batch, args.arm, overrides)
     big = list(range(args.batch))
     _ = run(big)                      # cold
     warm = _rows(run(big), big)       # warm B=N
@@ -123,6 +137,7 @@ def main() -> int:
     res = dict(
         arm=args.arm,
         levers=os.environ.get("TT_BIO_LEVERS"),
+        knob_overrides=overrides,
         levers_set="TT_BIO_LEVERS" in os.environ,
         repo=str(repo),
         git=subprocess.run(["git", "-C", str(repo), "rev-parse", "--short", "HEAD"],
