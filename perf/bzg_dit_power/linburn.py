@@ -124,7 +124,7 @@ def main() -> int:
             if st.get("n"):
                 st["mJ_call"] = round(st["W_mean"] * ms, 2)
                 st["ms_at_1350"] = round(ms * st["aiclk_mean"] / 1350, 5)
-            return dict(ms=round(ms, 5), n=n, **st)
+            return dict(ms=round(ms, 5), calls=n, **st)
 
         r = arms["base"](); ref = ttnn.to_torch(r).float(); ttnn.deallocate(r)
         cell = dict(K=K, N=N, bias=has_b, per_step=per_step, form=form, arms={})
