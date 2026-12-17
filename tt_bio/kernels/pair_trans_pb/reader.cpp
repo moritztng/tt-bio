@@ -3,12 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // pair_trans_pb reader (tt_bio/pair_trans_pb.py):
-//   Fused Pairformer Transition(z) + optional AttentionPairBias._pair_bias reader.
-//   Loads resident bf16 weights (w12, w3, gamma_z, beta_z, and if HM: w_pb, gamma_pb, beta_pb)
-//   once via 2D weight_mcast from core (0, 0). Replicates row 0 of gamma/beta across all 32 rows
-//   on sender before multicast so compute can use BroadcastType::NONE DEST_TO_SRCB fusion.
-//   Streams raw z in batches of RB rows into cb_xraw (c_7) in either bank-staggered linear order
-//   (HM == 0) or coprime-strided HM half-unit order (HM == 1).
+//   Supports bf16 or bfp8 w12/w3, and PB_FOLD=0 (wpb, gpb, bpb) or PB_FOLD=1 (wpb_c [Kt], bpb_folded [1]).
 #include "api/dataflow/dataflow_api.h"
 #include "ttnn/kernel/dataflow/generate_reduce_scaler.hpp"
 #ifndef R_PACE
@@ -16,6 +11,9 @@
 #endif
 #ifndef HM
 #define HM 0
+#endif
+#ifndef PB_FOLD
+#define PB_FOLD 0
 #endif
 #ifndef W_MCAST
 #define W_MCAST 1
@@ -109,12 +107,17 @@ void kernel_main() {
     const uint32_t abz = get_write_ptr(cb_beta);
 #if HM
     cb_reserve_back(cb_wpb, Kt);
+    const uint32_t awpb = get_write_ptr(cb_wpb);
+    const uint32_t twpb = get_tile_size(cb_wpb);
+#if PB_FOLD
+    cb_reserve_back(cb_bpb, 1);
+    const uint32_t abpb = get_write_ptr(cb_bpb);
+#else
     cb_reserve_back(cb_gpb, Kt);
     cb_reserve_back(cb_bpb, Kt);
-    const uint32_t awpb = get_write_ptr(cb_wpb);
     const uint32_t agpb = get_write_ptr(cb_gpb);
     const uint32_t abpb = get_write_ptr(cb_bpb);
-    const uint32_t twpb = get_tile_size(cb_wpb);
+#endif
 #endif
 
     if (w_sender) {
@@ -124,25 +127,39 @@ void kernel_main() {
         for (uint32_t p = 0; p < Kt; ++p) noc_async_read_page(p, sbz, abz + p * tg);
 #if HM
         for (uint32_t p = 0; p < Kt; ++p) noc_async_read_page(p, swpb, awpb + p * twpb);
+#if PB_FOLD
+        noc_async_read_page(0, sbpb, abpb);
+#else
         for (uint32_t p = 0; p < Kt; ++p) noc_async_read_page(p, sgpb, agpb + p * tg);
         for (uint32_t p = 0; p < Kt; ++p) noc_async_read_page(p, sbpb, abpb + p * tg);
+#endif
 #endif
         noc_async_read_barrier();
         bcast_row0_tiles(agz, Kt, tg);
         bcast_row0_tiles(abz, Kt, tg);
 #if HM
+#if PB_FOLD
+        bcast_row0_tiles(abpb, 1, tg);
+#else
         bcast_row0_tiles(agpb, Kt, tg);
         bcast_row0_tiles(abpb, Kt, tg);
+#endif
 #endif
     }
 #if W_MCAST
     if (w_sender) {
 #if HM
+#if PB_FOLD
+        const uint32_t addrs[] = {a12, a3, agz, abz, awpb, abpb};
+        const uint32_t bytes[] = {Kt * 2 * NH * t12, NH * CT * t3, Kt * tg, Kt * tg, Kt * twpb, tg};
+        weight_mcast::send<8>(addrs, bytes, 6);
+#else
         const uint32_t addrs[] = {a12, a3, agz, abz, awpb, agpb, abpb};
         const uint32_t bytes[] = {
             Kt * 2 * NH * t12, NH * CT * t3, Kt * tg, Kt * tg, Kt * twpb, Kt * tg, Kt * tg
         };
         weight_mcast::send<8>(addrs, bytes, 7);
+#endif
 #else
         const uint32_t addrs[] = {a12, a3, agz, abz};
         const uint32_t bytes[] = {Kt * 2 * NH * t12, NH * CT * t3, Kt * tg, Kt * tg};
@@ -159,8 +176,12 @@ void kernel_main() {
     cb_push_back(cb_beta, Kt);
 #if HM
     cb_push_back(cb_wpb, Kt);
+#if PB_FOLD
+    cb_push_back(cb_bpb, 1);
+#else
     cb_push_back(cb_gpb, Kt);
     cb_push_back(cb_bpb, Kt);
+#endif
 #endif
 
     constexpr uint32_t N_UNITS = 2 * MT * MT;

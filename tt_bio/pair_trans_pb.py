@@ -1,14 +1,4 @@
-"""Fused Blackhole Pairformer Transition(z) + optional AttentionPairBias._pair_bias kernel.
-
-Replaces the 3-op sequence:
-  pair_ln(z) -> pair_swiglu_ws(x_norm, resid=z) -> pair_ln_proj_hm(z')
-with ONE single-pass Blackhole kernel (`kernels/pair_trans_pb/`):
-  - Cuts DRAM traffic 2x (268.4 MB -> 134.2 MB/call: read z once, write z' once; pb_hm -> L1).
-  - Uses uniform bf16 resident weights (2D multicast) -> ZERO reconfig_data_format across SwiGLU+fc3.
-  - Stage-major batched (`CMP_BATCH = 2 or 4`): 1-2 mm_block_init_short for ALL fc1+fc2 across B rows,
-    1-2 mul_tiles_init for gate, 1 mm_block_init_short for fc3, fused (xc*rstd)*gamma+beta LN tail.
-  - Also serves standalone Transition(z) (`HM = 0`, e.g. MSA / Confidence / PairConditioning).
-"""
+"""Fused Blackhole Pairformer Transition(z) + optional AttentionPairBias._pair_bias kernel."""
 
 from __future__ import annotations
 
@@ -16,6 +6,7 @@ import math
 import struct
 from pathlib import Path
 
+import torch
 import ttnn
 
 from . import mm_generic as MG
@@ -32,20 +23,44 @@ WB = 4
 R_PACE = 1
 W_MCAST = True
 STAGGER = True
-HM_SPLIT = None       # None -> 2 for L1 pb_hm, 4 for DRAM
+HM_SPLIT = None
 HM_U_STRIDE = 17
 FC2_SEP = 1
-FC3_SEP = 1
-LN_FUSE_TAIL = 1
-LN_FIDELITY = "HiFi4"
+FC3_SEP = 0
+MM2X2 = 1
+GATE_FID = "HiFi2"
+PB_FOLD = 1
+LN_FIDELITY = "HiFi2"
 LN_RFID = "HiFi2"
 LN_QFID = None
 LN_CFID = None
 LN_GFID = None
-ABL = 0               # bench-only: 1=skip compute, 2=skip reader x DRAM, 4=skip writer DRAM/L1
+ABL = 0
+STAGE_MASK = 63
 
 _CACHE: dict = {}
 STATS = [0, 0, 0]     # (trans_only served, trans_pb served, declined)
+
+
+def fold_pb_weights(gamma_pb: torch.Tensor, beta_pb: torch.Tensor, w_pb: torch.Tensor, device):
+    """Pre-fold APB._pair_bias LayerNorm into (W_pb_c [C, H], b_pb [1, 1, 1, 32]) bf16 TILE DRAM.
+
+    Exact math: LN(z') @ W_pb = ((z' @ W_pb_c) * rstd) + b_pb,
+    where W_g = diag(gamma_pb) @ W_pb, W_pb_c = W_g - mean(W_g, dim=0), b_pb = beta_pb @ W_pb.
+    """
+    g64 = gamma_pb.double().reshape(-1)
+    b64 = beta_pb.double().reshape(-1)
+    w64 = w_pb.double()  # [C, H]
+    wg = g64[:, None] * w64
+    wc = wg - wg.mean(dim=0, keepdim=True)
+    bw = b64 @ w64  # [H]
+    bw32 = torch.zeros(1, 1, 1, TILE, dtype=torch.bfloat16)
+    bw32[0, 0, 0, : bw.shape[0]] = bw.to(torch.bfloat16)
+    up = lambda t: ttnn.from_torch(
+        t.contiguous(), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT,
+        device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG,
+    )
+    return up(wc.to(torch.bfloat16)), up(bw32)
 
 
 def _cb(idx, core_grid, tiles, dtype=ttnn.bfloat16):
@@ -94,35 +109,35 @@ def _u_stride(n_units: int, req: int) -> int:
     return s
 
 
-def _cb_bytes(kt: int, nh: int, ct: int, mb: int, j_chunk: int, hm: int, rb: int, wb: int,
-              fc2_sep: int, fc3_sep: int, do_resid: bool) -> int:
+def _cb_bytes(kt: int, nh: int, ct: int, wdtype, mb: int, j_chunk: int, hm: int, rb: int, wb: int,
+              fc2_sep: int, fc3_sep: int, pb_fold: int, do_resid: bool) -> int:
+    w_bytes = (kt * 2 * nh + nh * ct) * MG.tile_bytes(wdtype)
     bf = (
-        kt * 2 * nh                         # cb_w12
-        + nh * ct                           # cb_w3
-        + max(2 * wb, mb + wb) * ct         # cb_out
-        + mb * j_chunk                      # cb_gate
-        + (mb * j_chunk if fc2_sep else 0)  # cb_fc2
-        + mb * nh                           # cb_hid
-        + mb * kt                           # cb_x
-        + max(2 * rb, mb + rb) * kt         # cb_xraw
-        + 2 * kt                            # cb_gamma, cb_beta
-        + 1                                 # cb_scaler
+        max(2 * wb, mb + wb) * ct
+        + mb * j_chunk
+        + (mb * j_chunk if fc2_sep else 0)
+        + mb * nh
+        + mb * kt
+        + max(2 * rb, mb + rb) * kt
+        + 2 * kt
+        + 1
     )
     if hm:
         bf += (
-            hm                              # cb_stage (c_15)
-            + mb * ct                       # cb_zb
-            + 3 * kt                        # cb_wpb, cb_gpb, cb_bpb
-            + mb                            # cb_pbtmp
-            + max(2 * wb, mb + wb)          # cb_pbout
+            hm
+            + mb * ct
+            + kt + (1 if pb_fold else 2 * kt)
+            + (0 if pb_fold else mb)
+            + max(2 * wb, mb + wb)
         )
     fp = (
-        1                                   # cb_eps
-        + 3 * mb                            # cb_mean, cb_var, cb_rstd
-        + 2 * mb * kt                       # cb_xc, cb_tmp
-        + (mb * ct if (do_resid and fc3_sep) else 0)  # cb_fc3
+        1
+        + 3 * mb
+        + 2 * mb * kt
+        + (mb * ct if (do_resid and fc3_sep) else 0)
+        + (mb if (hm and pb_fold) else 0)
     )
-    return bf * MG.tile_bytes(ttnn.bfloat16) + fp * MG.tile_bytes(ttnn.float32)
+    return w_bytes + bf * MG.tile_bytes(ttnn.bfloat16) + fp * MG.tile_bytes(ttnn.float32)
 
 
 def _hm_step(pb_out, hm: int, m: int) -> int:
@@ -135,7 +150,7 @@ def _hm_step(pb_out, hm: int, m: int) -> int:
 
 
 def _build(z, w12, w3, gz, bz, z_out, pb_args, grid, fidelity, eps, kt, nh, ct, mt, hm,
-           mb, j_chunk, rb, wb, r_pace, mcast, u_stride, fc2_sep, fc3_sep, ln_fuse_tail, do_resid):
+           mb, j_chunk, rb, wb, r_pace, mcast, u_stride, fc2_sep, fc3_sep, mm2x2, gate_fid, pb_fold, do_resid):
     m = 1
     for d in list(z.padded_shape)[:-1]:
         m *= int(d)
@@ -169,8 +184,12 @@ def _build(z, w12, w3, gz, bz, z_out, pb_args, grid, fidelity, eps, kt, nh, ct, 
         wpb, gpb, bpb, _ = pb_args
         rct += acc(wpb) + acc(gpb) + acc(bpb)
 
-    rdefs = ([("R_PACE", str(r_pace))] if r_pace else [("R_PACE", "0")])
-    rdefs += [("W_MCAST", "1" if mcast else "0"), ("HM", "1" if hm else "0")]
+    rdefs = [
+        ("R_PACE", str(r_pace)),
+        ("W_MCAST", "1" if mcast else "0"),
+        ("HM", "1" if hm else "0"),
+        ("PB_FOLD", str(pb_fold)),
+    ]
     if ABL:
         rdefs += [("ABL", str(ABL))]
 
@@ -205,9 +224,12 @@ def _build(z, w12, w3, gz, bz, z_out, pb_args, grid, fidelity, eps, kt, nh, ct, 
         ("J_CHUNK", str(j_chunk)),
         ("FC2_SEP", str(fc2_sep)),
         ("FC3_SEP", str(fc3_sep)),
-        ("LN_FUSE_TAIL", str(ln_fuse_tail)),
+        ("MM2X2", str(mm2x2)),
+        ("GATE_FID", f"MathFidelity::{gate_fid}"),
+        ("PB_FOLD", str(pb_fold)),
         ("DO_RESID", "1" if do_resid else "0"),
         ("HM", "1" if hm else "0"),
+        ("STAGE_MASK", str(STAGE_MASK)),
         ("LN_FIDELITY", f"MathFidelity::{LN_FIDELITY}"),
         ("LN_RFID", f"MathFidelity::{LN_RFID}"),
         ("LN_QFID", f"MathFidelity::{LN_QFID or LN_FIDELITY}"),
@@ -220,7 +242,7 @@ def _build(z, w12, w3, gz, bz, z_out, pb_args, grid, fidelity, eps, kt, nh, ct, 
         kernel_source=str(KERNEL_DIR / "compute.cpp"),
         source_type=src,
         core_ranges=core_grid,
-        compile_time_args=[kt, nh, ct],
+        compile_time_args=[kt, nh, ct, eps_bits],
         defines=cdefs,
         runtime_args=cp,
         config=ttnn.ComputeConfigDescriptor(
@@ -232,8 +254,8 @@ def _build(z, w12, w3, gz, bz, z_out, pb_args, grid, fidelity, eps, kt, nh, ct, 
     )
 
     cbs = [
-        _cb(0, core_grid, kt * 2 * nh),
-        _cb(1, core_grid, nh * ct),
+        _cb(0, core_grid, kt * 2 * nh, w12.dtype),
+        _cb(1, core_grid, nh * ct, w3.dtype),
         _cb(2, core_grid, max(2 * wb, mb + wb) * ct),
         _cb(3, core_grid, mb * j_chunk),
         _cb(5, core_grid, mb * nh),
@@ -258,11 +280,12 @@ def _build(z, w12, w3, gz, bz, z_out, pb_args, grid, fidelity, eps, kt, nh, ct, 
             _cb(15, core_grid, hm),
             _cb(19, core_grid, mb * ct),
             _cb(20, core_grid, kt),
-            _cb(21, core_grid, kt),
-            _cb(22, core_grid, kt),
-            _cb(23, core_grid, mb),
+            _cb(22, core_grid, 1 if pb_fold else kt),
+            _cb(23, core_grid, mb, ttnn.float32 if pb_fold else ttnn.bfloat16),
             _cb(24, core_grid, max(2 * wb, mb + wb)),
         ]
+        if not pb_fold:
+            cbs.append(_cb(21, core_grid, kt))
     return {"kernels": [reader, writer, compute], "cbs": cbs, "sems": mc_sems, "mc": mc}
 
 
@@ -276,11 +299,9 @@ def pair_trans_pb(
 ):
     """Fused Transition(z) (+ optional APB._pair_bias).
 
-    `pb`: optional `(w_pb, gamma_pb, beta_pb)` (all bf16 TILE DRAM, `w_pb` `[C, H]` with `1 <= H <= 32`).
-    Returns:
-      - if `pb is None`: `z_out` (`z` updated in-place if `resid`, else new DRAM tensor) or None if declined.
-      - if `pb is not None`: `(z_out, pb_hm)` where `pb_hm` is `[1, H, S, S]` bf16 TILE (L1 if fits, else DRAM),
-        or None if declined.
+    `pb`:
+      - when `PB_FOLD == 0`: `(w_pb, gamma_pb, beta_pb)`
+      - when `PB_FOLD == 1`: `(w_pb_c, b_pb)` (from `fold_pb_weights`)
     """
     from .tenstorrent import _PAIR_L1_CONSUMER_RESERVE, _l1_bank_share, is_wormhole
     if is_wormhole() or ops.taping():
@@ -288,7 +309,7 @@ def pair_trans_pb(
         return None
     if (z.dtype != ttnn.bfloat16 or z.layout != ttnn.TILE_LAYOUT
             or z.memory_config().buffer_type != ttnn.BufferType.DRAM
-            or w12.dtype != ttnn.bfloat16 or w3.dtype != ttnn.bfloat16
+            or w12.dtype != w3.dtype or w12.dtype not in (ttnn.bfloat16, ttnn.bfloat8_b)
             or gz.dtype != ttnn.bfloat16 or bz.dtype != ttnn.bfloat16):
         STATS[2] += 1
         return None
@@ -304,8 +325,15 @@ def pair_trans_pb(
     mt = 1
     pb_out = None
     pb_args = None
+    pb_fold = int(PB_FOLD) if pb is not None else 0
     if pb is not None:
-        wpb, gpb, bpb = pb
+        if len(pb) == 2:
+            pb_fold = 1
+            wpb, bpb = pb
+            gpb = bpb
+        else:
+            pb_fold = 0
+            wpb, gpb, bpb = pb
         shp = [int(d) for d in z.shape]
         if (len(shp) != 4 or shp[0] != 1 or shp[1] != shp[2] or shp[1] % TILE != 0
                 or wpb.dtype != ttnn.bfloat16 or gpb.dtype != ttnn.bfloat16 or bpb.dtype != ttnn.bfloat16
@@ -326,9 +354,10 @@ def pair_trans_pb(
     u_stride = _u_stride(2 * mt * mt, int(HM_U_STRIDE)) if hm else 1
     fc2_sep = int(FC2_SEP)
     fc3_sep = int(FC3_SEP)
-    ln_fuse_tail = int(LN_FUSE_TAIL)
+    mm2x2 = int(MM2X2)
+    gate_fid = str(GATE_FID)
 
-    cb_req = _cb_bytes(kt, nh, ct, mb, j_chunk, hm, rb, wb, fc2_sep, fc3_sep, resid)
+    cb_req = _cb_bytes(kt, nh, ct, w12.dtype, mb, j_chunk, hm, rb, wb, fc2_sep, fc3_sep, pb_fold, resid)
     if hm:
         pb_shape = ttnn.Shape([1, hm, mt * TILE, mt * TILE])
         pb_mc = ttnn.L1_MEMORY_CONFIG if pb_l1 else ttnn.DRAM_MEMORY_CONFIG
@@ -354,19 +383,19 @@ def pair_trans_pb(
     )
     key = (
         dev.id(), tuple(int(d) for d in z.padded_shape),
-        kt, nh, ct, mt, hm,
+        kt, nh, ct, str(w12.dtype), mt, hm,
         str(pb_out.memory_config().buffer_type) if pb_out is not None else "none",
         tuple(grid), str(fidelity), float(eps),
         mb, j_chunk, rb, wb, r_pace, mcast, STAGGER, HM_SPLIT, u_stride,
-        fc2_sep, fc3_sep, ln_fuse_tail, resid,
-        LN_FIDELITY, LN_RFID, LN_QFID, LN_CFID, LN_GFID, ABL,
+        fc2_sep, fc3_sep, mm2x2, gate_fid, pb_fold, resid,
+        LN_FIDELITY, LN_RFID, LN_QFID, LN_CFID, LN_GFID, ABL, STAGE_MASK,
     )
     entry = _CACHE.get(key)
     if entry is None:
         entry = _CACHE[key] = _build(
             z, w12, w3, gz, bz, z_out, pb_args, grid, fidelity, eps,
             kt, nh, ct, mt, hm, mb, j_chunk, rb, wb, r_pace, mcast, u_stride,
-            fc2_sep, fc3_sep, ln_fuse_tail, resid,
+            fc2_sep, fc3_sep, mm2x2, gate_fid, pb_fold, resid,
         )
     reader, writer, _ = entry["kernels"]
     reader.common_runtime_args = [
@@ -384,10 +413,7 @@ def pair_trans_pb(
     tensors = [z, w12, w3, gz, bz]
     if pb_args is not None:
         tensors += [pb_args[0], pb_args[1], pb_args[2], pb_out]
-    if not resid:
-        tensors.append(z_out)
-    else:
-        tensors.append(z)
+    tensors.append(z_out)
     try:
         ttnn.generic_op(tensors, pd)
     except RuntimeError as exc:
