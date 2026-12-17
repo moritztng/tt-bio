@@ -1,4 +1,4 @@
-"""Prototype correctness + roofline + ablation benchmark for trimul_t2_zgate on Blackhole."""
+"""Prototype correctness + roofline + ablation benchmark for trimul_t2_zgate v3 on Blackhole."""
 import os
 import struct
 import time
@@ -94,7 +94,6 @@ def _build_zgate(x, z, wp, wg, bp, bg, grid, eps, mb, sigpoly, fold, abl, define
     def cb(i, n, dt=bf16):
         return T._cb_fmt(i, core_grid, n, dt)
 
-    sep_p = not any(k == "T2Z_SEP_P" and v == "0" for k, v in defines)
     rstd_bf16 = any(k == "T2Z_RSTD_BF16" and v == "1" for k, v in defines)
     cbs = [
         cb(0, 2 * mk, x.dtype),
@@ -102,7 +101,8 @@ def _build_zgate(x, z, wp, wg, bp, bg, grid, eps, mb, sigpoly, fold, abl, define
         cb(2, 2 * blk, bf16),
         cb(3, mk, bf16),
         cb(4, 2 * nt, bf16),
-        cb(5, blk, bf16),
+        cb(5, 2 * nt, bf16),
+        cb(6, mk, bf16),
         cb(7, 2 * blk, bf16),
         cb(10, 1, bf16),
         cb(11, 1, f32),
@@ -111,8 +111,6 @@ def _build_zgate(x, z, wp, wg, bp, bg, grid, eps, mb, sigpoly, fold, abl, define
         cb(14, mb, bf16 if rstd_bf16 else f32),
         cb(17, mb, f32),
     ]
-    if sep_p:
-        cbs.append(cb(6, blk, bf16))
     if not fold:
         cbs.append(cb(16, mk, bf16))
     return ttnn.ProgramDescriptor(kernels=[reader, writer, compute], cbs=cbs)
@@ -191,26 +189,25 @@ def _run(dev, grid, S, C, eps):
     ttnn.deallocate(z_ship)
 
     h2 = [("T2Z_G_MM_FID", "2"), ("T2Z_P_MM_FID", "2")]
-    h2_all = h2 + [("T2Z_LN_QFID", "2"), ("T2Z_LN_VFID", "2")]
+    h3 = [("T2Z_G_MM_FID", "3"), ("T2Z_P_MM_FID", "3")]
+    h2_epi = h2 + [("T2Z_EPI_FID", "2"), ("T2Z_LN_CFID", "2")]
     configs = [
         ("dram_nopace",        4, 2, True,  31, []),
-        ("f1_h4_sep_nopace",   4, 2, True,   0, []),
-        ("f1_h4_sep_z4x4",     4, 2, True,   0, [("T2Z_ZPACE", "4"), ("T2Z_XPACE", "4")]),
-        ("f1_h4_fus_nopace",   4, 2, True,   0, [("T2Z_SEP_P", "0")]),
-        ("f1_h2_sep_nopace",   4, 2, True,   0, h2),
-        ("f1_h2_fus_nopace",   4, 2, True,   0, h2 + [("T2Z_SEP_P", "0")]),
-        ("f1_h2all_fus",       4, 2, True,   0, h2_all + [("T2Z_SEP_P", "0")]),
-        ("f0_h4_sep_nopace",   4, 2, False,  0, []),
-        ("f0_h4_fus_nopace",   4, 2, False,  0, [("T2Z_SEP_P", "0")]),
-        ("f0_h2_fus_nopace",   4, 2, False,  0, h2 + [("T2Z_SEP_P", "0")]),
-        ("f1_h4_sep_comp",     4, 2, True,  96, []),
-        ("f1_h4_fus_comp",     4, 2, True,  96, [("T2Z_SEP_P", "0")]),
-        ("f1_h2_fus_comp",     4, 2, True,  96, h2 + [("T2Z_SEP_P", "0")]),
-        ("f0_h4_fus_comp",     4, 2, False, 96, [("T2Z_SEP_P", "0")]),
-        ("f1_only_LNz",        4, 2, True,  96|2|4|8|16, []),
-        ("f1_only_gMM_sig",    4, 2, True,  96|1|4|8, []),
-        ("f1_only_pMM_sep",    4, 2, True,  96|1|2|4|16, []),
-        ("f1_only_pMM_fus",    4, 2, True,  96|1|2|4|16, [("T2Z_SEP_P", "0")]),
+        ("f1_h4_nopace",       4, 2, True,   0, []),
+        ("f1_h4_z4x4",         4, 2, True,   0, [("T2Z_ZPACE", "4"), ("T2Z_XPACE", "4")]),
+        ("f1_h3_nopace",       4, 2, True,   0, h3),
+        ("f1_h2_nopace",       4, 2, True,   0, h2),
+        ("f1_h2_epi2",         4, 2, True,   0, h2_epi),
+        ("f1_h4_rstd16",       4, 2, True,   0, [("T2Z_RSTD_BF16", "1")]),
+        ("f0_h4_nopace",       4, 2, False,  0, []),
+        ("f0_h3_nopace",       4, 2, False,  0, h3),
+        ("f0_h2_nopace",       4, 2, False,  0, h2),
+        ("f1_h4_comp",         4, 2, True,  96, []),
+        ("f1_h2_comp",         4, 2, True,  96, h2),
+        ("f1_h2_epi2_comp",    4, 2, True,  96, h2_epi),
+        ("f1_no_LNz_comp",     4, 2, True,  96|1, []),
+        ("f1_no_LNz_h2_comp",  4, 2, True,  96|1, h2_epi),
+        ("f1_no_sig_comp",     4, 2, True,  96|16, []),
     ]
 
     for name, mb, sig, fold, abl, defs in configs:
