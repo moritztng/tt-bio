@@ -27,7 +27,7 @@ from tt_bio.data.types import (
     TemplateInfo,
     Tokenized,
 )
-from tt_bio.boltz2 import center_random_augmentation
+from tt_bio.boltz2 import _copysign, center_random_augmentation, quaternion_to_matrix
 
 ####################################################################################################
 # HELPERS
@@ -1109,6 +1109,82 @@ def process_token_features(  # noqa: C901, PLR0915, PLR0912
     return token_features
 
 
+# A conformer this small is centred and rotated in one batched pass; a larger one goes through
+# center_random_augmentation. Below it, torch sums the conformer's atoms in index order and multiplies
+# by the rotation in its naive bmm kernel, which is the order the batched pass uses, so both give the
+# same bits.
+_BATCHED_CONFORMER_ATOMS = 16
+
+
+def _row_sum(x: Tensor) -> Tensor:
+    """``x.sum(1)`` for a (K, n < 16, 3) tensor, added in the order torch's CPU kernel adds one
+    conformer: four interleaved partial sums from zero, the tail into the first, then the partials
+    folded left (the trailing ``+ 0`` is its zero-level fold, which turns -0 into +0)."""
+    n = x.shape[1]
+    acc = [torch.zeros_like(x[:, 0]) for _ in range(4)]
+    for i in range(n // 4 * 4):
+        acc[i % 4] = acc[i % 4] + x[:, i]
+    for i in range(n // 4 * 4, n):
+        acc[0] = acc[0] + x[:, i]
+    acc = [a + 0.0 for a in acc]
+    return ((acc[0] + acc[1]) + acc[2]) + acc[3]
+
+
+def augment_conformers(ref_pos: Tensor, resolved_mask: Tensor, ref_space_uid: Tensor, generator=None) -> None:
+    """Centre and randomly roto-translate every reference conformer of ``ref_pos`` in place.
+
+    Bit-identical to calling center_random_augmentation on each uid in 0 .. max-1 that has a resolved
+    atom (the last uid is left alone, as upstream does): the rotation and translation are drawn per
+    conformer, in uid order, from ``generator``; only the arithmetic is batched.
+    """
+    if ref_space_uid.numel() == 0:
+        return
+    order = torch.argsort(ref_space_uid, stable=True)
+    uids, counts = torch.unique_consecutive(ref_space_uid[order], return_counts=True)
+    starts = torch.cumsum(counts, 0) - counts
+    present = torch.zeros(len(uids), dtype=torch.long).index_add_(
+        0, torch.repeat_interleave(torch.arange(len(uids)), counts), resolved_mask[order].long())
+    last = int(ref_space_uid.max())
+    small, quats, trans = [], [], []
+    for g in (present > 0).nonzero().flatten().tolist():
+        if int(uids[g]) >= last:
+            break
+        idx = order[int(starts[g]):int(starts[g] + counts[g])]
+        if len(idx) >= _BATCHED_CONFORMER_ATOMS:
+            ref_pos[idx] = center_random_augmentation(
+                ref_pos[idx][None], resolved_mask[idx][None], centering=True, generator=generator)[0]
+            continue
+        small.append(idx)
+        quats.append(torch.randn((1, 4), dtype=ref_pos.dtype, generator=generator))
+        trans.append(torch.randn((1, 1, 3), dtype=ref_pos.dtype, generator=generator))
+    if not small:
+        return
+    # Pad every conformer to the widest one: (K, M) atom index, (K, M, 3) coordinates.
+    width = max(len(i) for i in small)
+    atom = torch.zeros(len(small), width, dtype=torch.long)
+    valid = torch.zeros(len(small), width, dtype=torch.bool)
+    for k, idx in enumerate(small):
+        atom[k, :len(idx)] = idx
+        valid[k, :len(idx)] = True
+    x = ref_pos[atom]
+    w = resolved_mask[atom] & valid
+    xm = x * w[:, :, None]
+    sizes = torch.tensor([len(i) for i in small])
+    total = torch.empty(len(small), 3, dtype=x.dtype)
+    for n in sizes.unique().tolist():
+        rows = (sizes == n).nonzero().flatten()
+        total[rows] = _row_sum(xm[rows, :n])
+    mean = (total / w.sum(1, keepdim=True))[:, None]
+    x = x - mean
+    q = torch.cat(quats)
+    q = q / _copysign(torch.sqrt((q * q).sum(1)), q[:, 0])[:, None]
+    rot = quaternion_to_matrix(q)
+    y = x[:, :, 0:1] * rot[:, None, 0] + x[:, :, 1:2] * rot[:, None, 1]
+    y = y + x[:, :, 2:3] * rot[:, None, 2]
+    y = y + torch.cat(trans)
+    ref_pos[atom[valid]] = y[valid]
+
+
 def process_atom_features(
     data: Tokenized,
     random: np.random.Generator,
@@ -1468,13 +1544,7 @@ def process_atom_features(
         coords = override_coords.unsqueeze(0)
 
     # Apply random roto-translation to the input conformers
-    for i in range(torch.max(ref_space_uid)):
-        included = ref_space_uid == i
-        if torch.sum(included) > 0 and torch.any(resolved_mask[included]):
-            ref_pos[included] = center_random_augmentation(
-                ref_pos[included][None], resolved_mask[included][None], centering=True,
-                generator=conformer_gen,
-            )[0]
+    augment_conformers(ref_pos, resolved_mask, ref_space_uid, conformer_gen)
 
     # Compute padding and apply
     if max_atoms is not None:

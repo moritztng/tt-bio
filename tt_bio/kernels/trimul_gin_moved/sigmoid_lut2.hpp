@@ -65,6 +65,54 @@ __attribute__((always_inline)) inline void _sig_lut2_rows_() {
     TTI_SFPSTORE(p_sfpu::LREG7, 0, ADDR_MOD_7, 14);
 }
 
+ALWI void _sig_lut2z60_init_() {
+    sfpi::vConstFloatPrgm0 = 0.5f;   // LREG12
+    sfpi::vConstFloatPrgm1 = 1.0f;   // LREG13
+    sfpi::vConstFloatPrgm2 = 0.60f;  // LREG14
+    // L2-optimal fp16 coefficients for h(|u|) = sigmoid(|u|/0.60) - 0.5 on TABLE1 bins [0, 0.5, 1, 1.5, 2, 3, inf].
+    // Exact zero continuity at x = 0 (B0 = 0) and exact zero saturation leakage for |x| >= 5.0 (A5 = 0, B5 = 0.5).
+    _sig_lut2_load_imm32_(0, 0x349D3672u);  // A0=0.4028 (0x3672), A1=0.2883 (0x349D)
+    _sig_lut2_load_imm32_(4, 0x2B777C00u);  // B0=0.0    (0x7C00), B1=0.0583 (0x2B77)
+    _sig_lut2_load_imm32_(1, 0x2D42314Au);  // A2=0.1653 (0x314A), A3=0.0822 (0x2D42)
+    _sig_lut2_load_imm32_(5, 0x34DC31C6u);  // B2=0.1804 (0x31C6), B3=0.3037 (0x34DC)
+    _sig_lut2_load_imm32_(2, 0x7C0026D4u);  // A4=0.0267 (0x26D4), A5=0.0    (0x7C00)
+    _sig_lut2_load_imm32_(6, 0x380036A9u);  // B4=0.4163 (0x36A9), B5=0.5000 (0x3800)
+}
+
+template <uint32_t GAP, int ITERATIONS = 8>
+__attribute__((always_inline)) inline void _gate_lut2z_rows_() {
+    static_assert(ITERATIONS == 8);
+    constexpr uint32_t GBASE = 2 * GAP * 32;
+    TTI_SFPLOAD(p_sfpu::LREG3, 0, ADDR_MOD_7, GBASE);
+#define _GATE_LUT2Z_STEP_(D)                                                                      \
+    TTI_SFPMUL(p_sfpu::LREG3, 14, p_sfpu::LCONST_0, p_sfpu::LREG3, 0);                            \
+    TTI_SFPNOP;                                                                                   \
+    TTI_SFPLUTFP32(p_sfpu::LREG7, 6);                                                             \
+    TTI_SFPLOAD(p_sfpu::LREG3, 0, ADDR_MOD_7, 2 * (D));                                           \
+    TTI_SFPMAD(p_sfpu::LREG7, 13, 12, p_sfpu::LREG7, 0);                                          \
+    TTI_SFPNOP;                                                                                   \
+    TTI_SFPMUL(p_sfpu::LREG7, p_sfpu::LREG3, p_sfpu::LCONST_0, p_sfpu::LREG7, 0);                 \
+    TTI_SFPLOAD(p_sfpu::LREG3, 0, ADDR_MOD_7, GBASE + 2 * ((D) + 1));                             \
+    TTI_SFPSTORE(p_sfpu::LREG7, 0, ADDR_MOD_7, 2 * (D))
+    _GATE_LUT2Z_STEP_(0);
+    _GATE_LUT2Z_STEP_(1);
+    _GATE_LUT2Z_STEP_(2);
+    _GATE_LUT2Z_STEP_(3);
+    _GATE_LUT2Z_STEP_(4);
+    _GATE_LUT2Z_STEP_(5);
+    _GATE_LUT2Z_STEP_(6);
+#undef _GATE_LUT2Z_STEP_
+    TTI_SFPMUL(p_sfpu::LREG3, 14, p_sfpu::LCONST_0, p_sfpu::LREG3, 0);
+    TTI_SFPNOP;
+    TTI_SFPLUTFP32(p_sfpu::LREG7, 6);
+    TTI_SFPLOAD(p_sfpu::LREG3, 0, ADDR_MOD_7, 14);
+    TTI_SFPMAD(p_sfpu::LREG7, 13, 12, p_sfpu::LREG7, 0);
+    TTI_SFPNOP;
+    TTI_SFPMUL(p_sfpu::LREG7, p_sfpu::LREG3, p_sfpu::LCONST_0, p_sfpu::LREG7, 0);
+    TTI_SFPNOP;
+    TTI_SFPSTORE(p_sfpu::LREG7, 0, ADDR_MOD_7, 14);
+}
+
 #if defined(TRISC_PACK) && (defined(T1_PSIG) || defined(T2_PSIG))
 template <uint32_t NTILES = 1>
 ALWI void _sig_lut2_tiles_pack_nostall_(uint32_t idst0) {
@@ -73,6 +121,20 @@ ALWI void _sig_lut2_tiles_pack_nostall_(uint32_t idst0) {
 #pragma GCC unroll 0
     for (uint32_t f = 0; f < 4 * NTILES; ++f) {
         _sig_lut2_rows_<8>();
+        math::inc_dst_addr<8>();
+        math::inc_dst_addr<8>();
+    }
+    TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::WAIT_SFPU);
+    math::clear_dst_reg_addr();
+}
+
+template <uint32_t GAP, uint32_t NTILES = 2>
+ALWI void _gate_lut2z_tiles_pack_nostall_(uint32_t ip0) {
+    math::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(ip0);
+    TTI_STALLWAIT(p_stall::STALL_SFPU, p_stall::CFGEXU);
+#pragma GCC unroll 0
+    for (uint32_t f = 0; f < 4 * NTILES; ++f) {
+        _gate_lut2z_rows_<GAP, 8>();
         math::inc_dst_addr<8>();
         math::inc_dst_addr<8>();
     }
@@ -102,5 +164,14 @@ ALWI void sigmoid_lut2_init_pack() {
 template <uint32_t NTILES = 1>
 ALWI void sigmoid_lut2_tiles_pack_nostall(uint32_t idst0) {
     PACK((ckernel::sfpu::_sig_lut2_tiles_pack_nostall_<NTILES>(idst0)));
+}
+
+ALWI void gate_lut2z60_init_pack() {
+    PACK((ckernel::sfpu::_sig_lut2z60_init_()));
+}
+
+template <uint32_t GAP, uint32_t NTILES = 2>
+ALWI void gate_lut2z_tiles_pack_nostall(uint32_t ip0) {
+    PACK((ckernel::sfpu::_gate_lut2z_tiles_pack_nostall_<GAP, NTILES>(ip0)));
 }
 #endif
