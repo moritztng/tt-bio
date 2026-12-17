@@ -141,7 +141,7 @@ def _boltz2_sampler(monkeypatch, fits=None):
     ad = boltz2.AtomDiffusion(score_model_args={"token_s": 384})
     widths = []
 
-    def net(r, sigma, network_condition_kwargs):
+    def net(r, sigma, network_condition_kwargs, **_kw):
         widths.append(r.shape[0])
         assert network_condition_kwargs["multiplicity"] == r.shape[0]
         if fits is not None and r.shape[0] > fits:
