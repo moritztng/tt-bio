@@ -1,8 +1,6 @@
 """Card-free unit tests for `tt_bio.opm_small` and shallow-depth OPM slicing / TrunkRecycle cycle-0."""
 from __future__ import annotations
 
-import pytest
-
 import tt_bio.opm_small as opm_small
 import tt_bio.tenstorrent as T
 
