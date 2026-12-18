@@ -11,13 +11,21 @@ Run pinned on one Blackhole card with TT_VISIBLE_DEVICES & TT_BIO_LEASE_CARDS se
 from __future__ import annotations
 
 import argparse
+import sys
 import time
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO))
+
 import torch
 
 import tt_bio.pair_ln as pair_ln
 import tt_bio.tenstorrent as T
 import tt_bio.trimul_tail as trimul_tail
 import ttnn
+
+assert Path(T.__file__).resolve().is_relative_to(REPO), f"tt_bio from {T.__file__}"
 
 
 def rel_rms(got: torch.Tensor, ref: torch.Tensor) -> float:
