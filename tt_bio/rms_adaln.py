@@ -72,14 +72,15 @@ def _cb(idx: int, grid, tiles: int, dtype):
     return ttnn.CBDescriptor(total_size=tiles * MG.tile_bytes(dtype), core_ranges=grid, format_descriptors=[fmt])
 
 
-def _set_addr_mode(pd):
+def _set_addr_mode(pd, n_r: int = 3):
     global ADDR_WRITE_MODE
     if ADDR_WRITE_MODE is None:
-        probe = 0xABCD1234
-        pd.kernels[0].common_runtime_args = [probe, 0, 0]
+        probe = [0xABCD1234] + [0] * (n_r - 1)
+        pd.kernels[0].common_runtime_args = probe
         ADDR_WRITE_MODE = (
-            "in_place" if list(pd.kernels[0].common_runtime_args)[0] == probe else "rebuild_pd"
+            "in_place" if list(pd.kernels[0].common_runtime_args)[0] == 0xABCD1234 else "rebuild_pd"
         )
+        pd.kernels[0].common_runtime_args = [0] * n_r
 
 
 def _core_plan(dev, rh: int):
@@ -223,7 +224,25 @@ def eligible_fwd_packed(x, gb) -> bool:
     return 1 <= kt <= _MAX_KT and rh >= 1
 
 
-def _build_fwd(x, g_pre, beta, out, rh: int, kt: int, eps: float, *, packed: bool = False):
+def eligible_fwd_bcast(x, gb, col_off: int = 0) -> bool:
+    if not RMS_ADALN_FUSED or _ops.declines_under_tape("rms_adaln"):
+        return False
+    if any(t.dtype != ttnn.bfloat16 or t.layout != ttnn.TILE_LAYOUT or t.is_sharded()
+           for t in (x, gb)):
+        return False
+    shape = [int(d) for d in x.shape]
+    pad = [int(d) for d in x.padded_shape]
+    gpad = [int(d) for d in gb.padded_shape]
+    if (len(shape) < 2 or shape[-1] != pad[-1] or pad[-1] % TILE or pad[-2] % TILE
+            or gpad[-1] % TILE or gpad[-2] % TILE):
+        return False
+    kt = pad[-1] // TILE
+    rh = math.prod(pad[:-1]) // TILE
+    total_wt = gpad[-1] // TILE
+    return 1 <= kt <= _MAX_KT and rh >= 1 and 0 <= col_off and col_off + 2 * kt <= total_wt
+
+
+def _build_fwd(x, g_pre, beta, out, rh: int, kt: int, eps: float, *, packed: bool = False, bcast: bool = False):
     dev = x.device()
     grid, rd, cp, wr, p_ways, kt_local = _row_split_plan(dev, rh, kt)
     blk = math.gcd(BLK, kt_local)
@@ -232,11 +251,13 @@ def _build_fwd(x, g_pre, beta, out, rh: int, kt: int, eps: float, *, packed: boo
     acc = lambda t: list(ttnn.TensorAccessorArgs(t).get_compile_time_args())  # noqa: E731
     src = ttnn.KernelDescriptor.SourceType.FILE_PATH
 
+    n_common_r = 8 if bcast else 3
+    defines = [("BCAST_GB", "1")] if bcast else ([("PACKED_GB", "1")] if packed else [])
     reader = ttnn.KernelDescriptor(
         kernel_source=str(KERNEL_DIR / "reader_fwd.cpp"), source_type=src, core_ranges=grid,
         compile_time_args=[kt, kt_local, p_ways, scaler] + acc(x) + acc(g_pre) + acc(beta),
-        runtime_args=rd, common_runtime_args=[0, 0, 0],
-        defines=[("PACKED_GB", "1")] if packed else [],
+        runtime_args=rd, common_runtime_args=[0] * n_common_r,
+        defines=defines,
         config=ttnn.ReaderConfigDescriptor(),
     )
     writer = ttnn.KernelDescriptor(
@@ -284,7 +305,7 @@ def _build_fwd(x, g_pre, beta, out, rh: int, kt: int, eps: float, *, packed: boo
             ttnn.SemaphoreDescriptor(id=1, core_ranges=grid, initial_value=0),
         ]
     pd = ttnn.ProgramDescriptor(kernels=[reader, writer, compute], semaphores=sems, cbs=cbs)
-    _set_addr_mode(pd)
+    _set_addr_mode(pd, n_common_r)
     return {"pd": pd, "kernels": [reader, writer, compute], "cbs": cbs, "sems": sems}
 
 
@@ -417,6 +438,46 @@ def rms_adaln_packed(x, gb, eps: float = 1e-5):
         entry = _build_fwd(x, gb, gb, out, rh, kt, eps, packed=True)
         _FWD_CACHE[key] = entry
     common_r = [x.buffer_address(), gb.buffer_address(), gb.buffer_address()]
+    common_w = [out.buffer_address()]
+    if ADDR_WRITE_MODE == "in_place":
+        pd = entry["pd"]
+        pd.kernels[0].common_runtime_args = common_r
+        pd.kernels[1].common_runtime_args = common_w
+    else:
+        reader, writer, _ = entry["kernels"]
+        reader.common_runtime_args = common_r
+        writer.common_runtime_args = common_w
+        pd = entry["pd"] = ttnn.ProgramDescriptor(kernels=entry["kernels"], semaphores=entry["sems"], cbs=entry["cbs"])
+    ttnn.generic_op([x, gb, out], pd)
+    STATS[0] += 1
+    return out
+
+
+@_ops.fused_kernel("rms_adaln_bcast")
+def rms_adaln_bcast(x, gb, eps: float = 1e-5, *, row_base: int = 0, row_stride: int = 1, col_off: int = 0):
+    """`rms_norm(x, eps) * sigmoid(g) + beta` reading tile-broadcast `(g, beta)` from packed `gb`."""
+    if not eligible_fwd_bcast(x, gb, col_off=col_off):
+        STATS[1] += 1
+        return None
+    pad = [int(d) for d in x.padded_shape]
+    gpad = [int(d) for d in gb.padded_shape]
+    kt = pad[-1] // TILE
+    rh = math.prod(pad[:-1]) // TILE
+    nt_rows = pad[-2] // TILE
+    total_wt = gpad[-1] // TILE
+    dev = x.device()
+    gs = dev.compute_with_storage_grid_size()
+    key = ("bcast", _dev_key(dev), rh, kt, float(eps), gs.x, gs.y,
+           x.memory_config().buffer_type, gb.memory_config().buffer_type)
+    out = ttnn.allocate_tensor_on_device(x.shape, ttnn.bfloat16, ttnn.TILE_LAYOUT, dev, ttnn.DRAM_MEMORY_CONFIG)
+    entry = _FWD_CACHE.get(key)
+    if entry is None:
+        entry = _build_fwd(x, gb, gb, out, rh, kt, eps, bcast=True)
+        _FWD_CACHE[key] = entry
+    common_r = [
+        x.buffer_address(), gb.buffer_address(), gb.buffer_address(),
+        int(row_base), int(row_stride), int(total_wt), int(col_off), int(nt_rows),
+    ]
     common_w = [out.buffer_address()]
     if ADDR_WRITE_MODE == "in_place":
         pd = entry["pd"]
