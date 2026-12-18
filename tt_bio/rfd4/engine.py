@@ -81,22 +81,27 @@ class DesignOutput:
         return hashlib.sha256("".join(self.digests()).encode()).hexdigest()
 
 
-#: The bytes T1, the trimul's fused in-projection, may write in one call (`tenstorrent._TRIMUL_INPROJ_FUSED_BYTES`),
-#: and what one design costs it a pair row: a and b (256 hidden channels each) and g_out (c_z 384), bf16.
+#: The bytes the default width prices T1's outputs against: the fused in-projection's footprint preference
+#: (`tenstorrent._TRIMUL_INPROJ_FUSED_BYTES`), and what one design costs T1 a pair row: a and b (256 hidden channels
+#: each) and g_out (c_z 384), bf16. T1 itself is gated on the part's DRAM share (`tenstorrent._t1_cap`), several
+#: times this on every part; `max_parallel_samples="t1_share"` prices on that share instead and stays opt-in until
+#: graded as a stack (state/rfn/WIDTH.md).
 T1_BUDGET_BYTES = 1024 * 2 ** 20
 T1_BYTES_PER_PAIR_ROW = (2 * 256 + 384) * 2
+#: The widest sample width graded (16 designs at 128 tokens). A grading bound, not a hardware one.
+MAX_WIDTH = 16
 
 
-def auto_width(n_tokens: int) -> int:
-    """The default sample width at `n_tokens`: the most designs whose T1 outputs fit T1's byte budget, at most 16,
-    the widest graded (128 tokens). That is 16 to 192 tokens, 9 at 256, 5 at 320, 2 at 512, 1 from 545. The trunk
-    takes the batch as one triangle call (`pair_batch`); a wider batch would fall off T1 onto the channel loop, the
-    slow path at every size. Up to that bound wider is faster on Blackhole, in whole designs, paired: 256 tokens at
-    8 against 4 1.042x, 320 at 5 against 2 1.071x, 352 at 4 against 2 1.072x (p300c, ~1240 MHz). The width does not
-    change a design's numerics: with the a / b dtype held, 256 tokens at 8 and at 4 give the same digests. A width
-    DRAM refuses narrows by itself."""
+def auto_width(n_tokens: int, budget: int = T1_BUDGET_BYTES) -> int:
+    """The default sample width at `n_tokens`: the most designs whose T1 outputs fit `budget`, at most `MAX_WIDTH`.
+    On the default budget that is 16 to 192 tokens, 9 at 256, 5 at 320, 2 at 512, 1 from 545. The trunk takes the
+    batch as one triangle call (`pair_batch`); a batch past T1's real gate would fall off T1 onto the channel loop,
+    the slow path at every size. Up to that bound wider is faster on Blackhole, in whole designs, paired: 256 tokens
+    at 8 against 4 1.042x, 320 at 5 against 2 1.071x, 352 at 4 against 2 1.072x (p300c, ~1240 MHz). The width does
+    not change a design's numerics: with the a / b dtype held, 256 tokens at 8 and at 4 give the same digests. A
+    width DRAM refuses narrows by itself."""
     n = -(-max(1, int(n_tokens)) // 32) * 32
-    return min(16, max(1, T1_BUDGET_BYTES // (T1_BYTES_PER_PAIR_ROW * n * n)))
+    return min(MAX_WIDTH, max(1, int(budget) // (T1_BYTES_PER_PAIR_ROW * n * n)))
 
 
 def job_batch(n_tokens: int) -> tuple[int, int]:
@@ -256,6 +261,16 @@ class DesignEngine:
         return cls(weights, **kwargs)
 
     @host_threads(HOST_THREADS)
+    def width(self, n_tokens: int) -> int | None:
+        """Designs a device step at `n_tokens`: `auto_width` on the default budget ("auto"), on this card's T1
+        share of DRAM, the budget T1 is really gated on ("t1_share", opt-in until graded), or a fixed width."""
+        if self.max_parallel_samples == "auto":
+            return auto_width(n_tokens)
+        if self.max_parallel_samples == "t1_share":
+            from tt_bio.tenstorrent import t1_share_bytes
+            return auto_width(n_tokens, t1_share_bytes(self._device))
+        return self.max_parallel_samples
+
     def design(self, features: dict, *, num_designs: int, nsteps: int, seed: int,
                first: int = 0,
                rng: str = "per_design", partial_t_backbone: float | None = None,
@@ -336,7 +351,7 @@ class DesignEngine:
             inverse_folding=inverse_folding, inverse_folding_method=inverse_folding_method)
         x_1 = self.clean_sample(batch, num_designs=num_designs, seed=seed) if start.is_partial else None
 
-        cap = auto_width(n_tokens) if self.max_parallel_samples == "auto" else self.max_parallel_samples
+        cap = self.width(n_tokens)
         design_cap = max(1, cap // n_branches) if cap is not None else None
         network = _network.FlowNetwork(self.glue, _CardTrunk(self.trunk, self._device, self.pair), batch,
                                        plan=_sampler.step_plan(spec, start),

@@ -2162,11 +2162,16 @@ def forget_trimul_inproj_refusals() -> None:
 T1_DRAM_DEN = 3
 
 
+def t1_share_bytes(device=None) -> int:
+    """The part's T1 share of DRAM before any refusal: a third of it, never below the fused projection's measured
+    cap, so a part that reports no DRAM (or no open device) keeps that cap."""
+    return max(_TRIMUL_INPROJ_FUSED_BYTES, _dram_total_bytes(device) // T1_DRAM_DEN)
+
+
 def _t1_cap(seq_len: int, hidden: int, batch: int) -> int:
     """Bytes T1's outputs (a, b, g_out) may occupy at this shape: the part's T1 share of DRAM, halved with the
     shape's fused budget each time the device refused that shape."""
-    share = max(_TRIMUL_INPROJ_FUSED_BYTES, _dram_total_bytes() // T1_DRAM_DEN)
-    return share * _trimul_inproj_budget(seq_len, hidden, batch) // _TRIMUL_INPROJ_FUSED_BYTES
+    return t1_share_bytes() * _trimul_inproj_budget(seq_len, hidden, batch) // _TRIMUL_INPROJ_FUSED_BYTES
 
 
 # Narrowest channel chunk the in-projection may take. The channel loop consumes the fused
