@@ -202,16 +202,20 @@ def run_part1_breakdown(dev, trunk, levs, cfg, n: int, b: int, out_path: Path):
 
     def _minmm_label(a, kw, r):
         x, w = a[1], a[2]
-        kt = int(x.padded_shape[-1]) // 32
-        nt = int(w.padded_shape[-1]) // 32
-        mt = math.prod(int(d) for d in x.padded_shape[:-1]) // 32
+        x_ps = [int(d) for d in x.padded_shape]
+        w_ps = [int(d) for d in w.padded_shape]
+        kt = x_ps[-1] // 32
+        nt = w_ps[-1] // 32
+        mt = math.prod(x_ps[:-1]) // 32
         return f"tok_min_mm({mt}x{kt}x{nt})" if r is not None else "tok_min_mm_DECLINED"
 
     def _opslin_label(a, kw, r):
         x, w = a[0], a[1]
-        k = int(x.shape[-1])
-        n_ = int(w.shape[-1])
-        m = math.prod(int(d) for d in x.shape[:-1])
+        x_s = [int(d) for d in x.shape]
+        w_s = [int(d) for d in w.shape]
+        k = x_s[-1]
+        n_ = w_s[-1]
+        m = math.prod(x_s[:-1])
         return f"ops.linear({m}x{k}x{n_})"
 
     try:
@@ -473,13 +477,16 @@ def run_part2_minmm_sweep(dev, out_path: Path):
 
                         # Trace 10 consecutive ops inside 1 trace to eliminate host sync noise!
                         def run_batch():
-                            outs = []
+                            last = None
                             for _ in range(10):
-                                outs.append(ttnn.experimental.minimal_matmul(
+                                o_i = ttnn.experimental.minimal_matmul(
                                     x_tt, w_tt, bias_tensor=b_arg, dtype=ttnn.bfloat16,
                                     compute_kernel_config=ckc, config=cfg_mm,
-                                ))
-                            return outs
+                                )
+                                if last is not None:
+                                    ttnn.deallocate(last)
+                                last = o_i
+                            return [last]
 
                         from tt_bio import tenstorrent as T
                         tid, tres = T.capture_trace(dev, run_batch)
@@ -567,7 +574,7 @@ def run_part3_trunk_ab(dev, trunk, levs, cfg, best_hifi2: dict, best_lofi: dict,
         def make_minmm_patched(table: dict, force_lofi: bool):
             def patched(mod, x, w, bias=None, dtype=None, **kw):
                 if force_lofi:
-                    ckc = kw.get("compute_kernel_config", mod.compute_kernel_config)
+                    ckc = kw.get("compute_kernel_config") or mod.compute_kernel_config
                     kw = dict(kw)
                     kw["compute_kernel_config"] = type(ckc)(
                         math_fidelity=ttnn.MathFidelity.LoFi,
