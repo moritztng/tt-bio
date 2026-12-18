@@ -45,6 +45,13 @@ case "$JOB" in
          echo "--- mol1 $a $(date -u +%FT%TZ)"
          timeout 2400 python perf/spd/bench.py --model mol1 --chip $CHIP --arm "$a:fast$L" --inputs ${INP:-9TH6_512} \
            --seed 101 --warm 3 --data /home/ttuser/bxf/spd-data --out $W/mol1/$a-c$CHIP-$(date +%H%M%S); echo "rc=$?"; done;;
+  ddev2) # trimul_t1_xn8 in OpenDDE v2's fold (c_z = 512 pair: T1 plans several channel groups). Both arms arm
+       # trimul_t1_c512 explicitly: this branch predates main's dd186b30b, which put it in the BH --fast set, so
+       # without it T1 declines every call and the lever has nothing to act on.
+       for a in ${ARMS:-base xn8 xn8 base}; do L="+trimul_t1_c512"; [ "$a" = xn8 ] && L="$L+trimul_t1_xn8"
+         echo "--- ddev2 $a levers=$L $(date -u +%FT%TZ)"
+         timeout 2400 python perf/spd/bench.py --model opendde --chip $CHIP --arm "$a:fast:L=$L" --inputs ${INP:-9TH6_512} \
+           --seed 101 --warm 3 --data /home/ttuser/bxf/spd-data --out $W/ddev2/$a-c$CHIP-$(date +%H%M%S); echo "rc=$?"; done;;
   fold) timeout 3600 python perf/bxf_esmf/probe_arm1.py --out $W/fold_base.json --label base --repeat 4; echo "rc=$?";;
 esac
 echo "=== done $(date -u +%FT%TZ) ==="
