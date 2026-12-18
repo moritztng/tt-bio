@@ -306,6 +306,7 @@ class _DevPair:
 
     __slots__ = ("t", "seq_len", "host", "keep", "_tmp")
     dtype = torch.float32
+    device = torch.device("cpu")
 
     def __init__(self, t, seq_len, tmp=False):
         self.t, self.seq_len, self.host, self.keep, self._tmp = t, int(seq_len), None, None, tmp
@@ -956,6 +957,10 @@ def set_device_injection(on: bool) -> None:
 # (tenstorrent.upload / download, bit for bit the host permutation). Off = host tilize in ttnn.from_torch.
 DEVICE_UPLOAD = True
 EF2_INJECT_FUSE = False
+_DEV_PAIR_STATE = env_flag("TT_BIO_ESMFOLD2_DEV_PAIR_STATE", None)
+DEV_PAIR_STATE_STATS = [0, 0]  # [on-device rand+erfinv, host draw+upload]
+_DEV_LM_DROPOUT = env_flag("TT_BIO_ESMFOLD2_DEV_LM_DROPOUT", None)
+DEV_LM_DROPOUT_STATS = [0, 0]  # [on-device dropout, host keep mask]
 
 #: Cast the fold's resident pair to bf16 on a host thread instead of the main one. Nothing reads `zt` until
 #: the trunk's first step has built its injection, so the cast (268 MB at 512 aa, 9 % of the fold's
@@ -1085,9 +1090,10 @@ def _add_pair(z, t, ftw, n=None):
 
 
 def _install_pair_state_draw(model):
-    """Start `_PairStateDraw` at forward entry; `_init_pair_state` takes the result."""
+    """Start `_PairStateDraw` at forward entry; `_init_pair_state` takes the result (or draws on device)."""
     import functools
     import inspect
+    import math
     import types
 
     draw = _PairStateDraw()
@@ -1095,15 +1101,38 @@ def _install_pair_state_draw(model):
     sig = inspect.signature(fwd)
     c_z = model.config.d_pair
 
+    def _use_dev(b):
+        return (b == 1 and not model.training
+                and E.gate(_DEV_PAIR_STATE, "ef2_dev_pair_state"))
+
     @functools.wraps(fwd)
     def forward(*args, **kwargs):
         mask = sig.bind(*args, **kwargs).arguments["token_attention_mask"]
-        if PAIR_STATE_THREAD:
+        if PAIR_STATE_THREAD and not _use_dev(int(mask.shape[0])):
             draw.start((mask.shape[0], mask.shape[1], mask.shape[1], c_z))
         return fwd(*args, **kwargs)
 
+    def _init_pair_state(self, ref):
+        if _use_dev(int(ref.shape[0])):
+            import ttnn
+            L, cz = int(ref.shape[1]), int(ref.shape[-1])
+            n = _bucket_len(L)
+            std = math.sqrt(2.0 / (5.0 * cz))
+            seed = int(torch.randint(0, 2**31 - 1, (1,)).item())
+            u = ttnn.rand((1, n, n, cz), device=self.folding_trunk.m.tt_device,
+                          dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT,
+                          low=-0.9973002, high=0.9973002, seed=seed)
+            e = ttnn.erfinv(u)
+            ttnn.deallocate(u)
+            zt = ttnn.multiply(e, std * math.sqrt(2.0))
+            ttnn.deallocate(e)
+            DEV_PAIR_STATE_STATS[0] += 1
+            return _DevPair(zt, L)
+        DEV_PAIR_STATE_STATS[1] += 1
+        return draw.take(ref)
+
     model.forward = forward
-    model._init_pair_state = types.MethodType(lambda self, ref: draw.take(ref), model)
+    model._init_pair_state = types.MethodType(_init_pair_state, model)
 
 
 def _install_resident_trunk_loop(model):
@@ -1213,9 +1242,19 @@ def _install_resident_trunk_loop(model):
         msa_dev = msa_loops is not None and msa_fixed is None
         on_dev = (_DEVICE_INJECTION and per_loop and isinstance(lm_z, _DevPair)
                   and (not msa_dev or overwrite))
+        dev_drop = on_dev and lm_p > 0.0 and E.gate(_DEV_LM_DROPOUT, "ef2_dev_lm_dropout")
         # The first keep mask draws on its thread while the uploads below run (no RNG use in between).
-        draws = _KeepDraws(lm_z.shape, lm_p, total_steps) if on_dev else None
-        if E.gate(_ZT_BG, "ef2_zt_bg"):
+        draws = _KeepDraws(lm_z.shape, lm_p, total_steps) if (on_dev and not dev_drop) else None
+        if isinstance(z, _DevPair):
+            zt_pool = zt_cast = None
+            zt = z.t
+            if pad and int(zt.shape[1]) != Lp + pad:
+                src = zt
+                zt = ttnn.pad(src, [(0, 0), (0, pad), (0, pad), (0, 0)], value=0.0)
+                ttnn.deallocate(src)
+            elif pad:
+                zt = ttnn.multiply_(zt, real4)
+        elif E.gate(_ZT_BG, "ef2_zt_bg"):
             from concurrent.futures import ThreadPoolExecutor
 
             zt_dt = torch.bfloat16 if DEVICE_UPLOAD else torch.float32
@@ -1265,11 +1304,22 @@ def _install_resident_trunk_loop(model):
                 out = ttnn.multiply_(out, real4)
             return out
 
+        def _draw_lm_x():
+            if dev_drop:
+                seed = int(torch.randint(0, 2**31 - 1, (1,)).item())
+                DEV_LM_DROPOUT_STATS[0] += 1
+                return _DevPair(
+                    ttnn.experimental.dropout(lm_z.t, probability=lm_p, scale=1.0 / (1.0 - lm_p), seed=seed),
+                    lm_z.seq_len,
+                )
+            DEV_LM_DROPOUT_STATS[1] += 1
+            return _lm_dropout(lm_z, lm_p, draws.take())
+
         def inject_dev(step):
             # A per-loop MSA pair is encoded before the LM pair is refined: the MSA encoder is the tighter of the two
             # on a 12 GiB chip, and in the other order it runs with the refined pair held beside it.
             b = base if base is not None else msa_base(msa_loops[min(step, len(msa_loops) - 1)])
-            x = _lm_dropout(lm_z, lm_p, draws.take())
+            x = _draw_lm_x()
             refined = _trunk_on_device(self.lm_encoder.m, x, to_host=False)
             if not _aliases(refined, x.t):
                 ttnn.deallocate(x.t)
@@ -1290,7 +1340,7 @@ def _install_resident_trunk_loop(model):
             E.report_progress("trunk", _step, total_steps)
             if on_dev and not pad and EF2_INJECT_FUSE:
                 b = base if base is not None else msa_base(msa_loops[min(_step, len(msa_loops) - 1)])
-                x = _lm_dropout(lm_z, lm_p, draws.take())
+                x = _draw_lm_x()
                 refined = _trunk_on_device(self.lm_encoder.m, x, to_host=False)
                 if not _aliases(refined, x.t):
                     ttnn.deallocate(x.t)

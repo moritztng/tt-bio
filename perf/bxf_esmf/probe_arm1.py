@@ -109,15 +109,17 @@ for _ in range(args.repeat):
     MEMO["k"] = 0
     with clocksample.during(period=0.4) as clk:
         t0 = time.perf_counter()
-        one_fold()
+        res = one_fold() or {}
         ttnn.synchronize_device(dev)
         dt = time.perf_counter() - t0
     sclk = clk.summary() if hasattr(clk, "summary") else {}
     s0 = next(iter(sclk.values())) if sclk else {}
     cifs = sorted(struct_dir.glob("*.cif"))
     dig = hashlib.sha256(cifs[0].read_bytes()).hexdigest()[:16] if cifs else ""
+    plddt = res.get("plddt")
+    ptm = res.get("ptm")
     folds.append({"wall_s": round(dt, 4), "aiclk_median": s0.get("median"),
-                  "aiclk_min": s0.get("min"), "digest": dig})
+                  "aiclk_min": s0.get("min"), "digest": dig, "plddt": plddt, "ptm": ptm})
 
 rec = {"label": args.label, "levers_arg": args.levers, "dmabl": args.dmabl, "t2abl": args.t2abl, "t1abl": args.t1abl, "set": args.set, "t1_stats": {k: list(getattr(_trimul_tail_mod, k)) for k in ("T1_STATS", "T1_MC_STATS", "T1_FG_STATS", "T2CM_STATS", "T2PK_STATS")}, "t1_dm_8_16_8": [list(_trimul_tail_mod.t1_dm((8, 16, 8), m, True, b8=True)) for m in (False, True)], "memo_unpack": [args.memo_unpack, len(MEMO["masks"]), MEMO["hits"]], "conf_flat": list(ER.CONF_FLAT_STATS), "t2pk_why": dict(_trimul_tail_mod.T2PK_WHY), "model": args.model, "fast": args.fast,
        "levers_live": sorted(cur), "folds": folds,
@@ -126,5 +128,11 @@ rec = {"label": args.label, "levers_arg": args.levers, "dmabl": args.dmabl, "t2a
        "chip": os.environ.get("TT_VISIBLE_DEVICES"), "loadavg": [round(x, 2) for x in os.getloadavg()], "t_unix": time.time()}
 Path(args.out).parent.mkdir(parents=True, exist_ok=True)
 Path(args.out).write_text(json.dumps(rec, indent=2) + "\n")
-print("%-14s wall=%6.3fs  clk=%s/%s  dig=%s  conf=%s" % (args.label, rec["wall_median_s"],
-      folds[-1]["aiclk_median"], folds[-1]["aiclk_min"], rec["digest"], rec["conf_flat"]), flush=True)
+rec["plddt"] = folds[-1].get("plddt")
+rec["ptm"] = folds[-1].get("ptm")
+rec["dev_pair_state"] = list(ER.DEV_PAIR_STATE_STATS)
+rec["dev_lm_dropout"] = list(ER.DEV_LM_DROPOUT_STATS)
+Path(args.out).write_text(json.dumps(rec, indent=2) + "\n")
+print("%-14s wall=%6.3fs  clk=%s/%s  plddt=%s  ptm=%s  dig=%s  rng=%s/%s" % (
+      args.label, rec["wall_median_s"], folds[-1]["aiclk_median"], folds[-1]["aiclk_min"],
+      rec["plddt"], rec["ptm"], rec["digest"], rec["dev_pair_state"], rec["dev_lm_dropout"]), flush=True)
