@@ -29,7 +29,8 @@ for mode in fast normal; do
   echo "$(date -u +%FT%TZ) start $mode load=$(cut -d' ' -f1-3 /proc/loadavg)" >> $L
   timeout 5400 $PY perf/bxf_of3/batch_parity.py --tree $WT --data /home/ttuser/spd-data \
       --a 9HL2_512 --b 28VJ_512 $FASTARG --out $O/$mode.json > $O/$mode.log 2>&1
-  echo "$(date -u +%FT%TZ) end $mode rc=$? $(tr -d '\n' < $O/$mode.json 2>/dev/null | head -c 400)" >> $L
+  rc=$?
+  echo "$(date -u +%FT%TZ) end $mode rc=$rc $(tr -d '\n' < $O/$mode.json 2>/dev/null | head -c 400)" >> $L
 done
 touch $O/DONE
 echo "$(date -u +%FT%TZ) LANE DONE" >> $L

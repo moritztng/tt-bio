@@ -69,7 +69,7 @@ def main():
     from tt_bio import tenstorrent as T
     from tt_bio.main import _resolve_sampling_steps
     from tt_bio.openfold3_fold import kabsch_rmsd
-    from tt_bio.worker import _WorkerState
+    from tt_bio.worker import _WorkerState, _ensure_local_artifacts
 
     noop = lambda *x, **k: None
     _E.set_progress(noop)
@@ -84,6 +84,7 @@ def main():
                msa_pairing_strategy="greedy", msa_server_username=None,
                msa_server_password=None, api_key_value=None, max_msa_seqs=8192,
                write_pae=False, write_pde=False, write_embeddings=False, method=None)
+    _ensure_local_artifacts(cfg)          # fills the checkpoint paths the worker reads
     state = _WorkerState("tenstorrent")
     state.load_model(cfg)
     state.bind_run("of3-batch-parity", cfg)

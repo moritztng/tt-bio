@@ -25,5 +25,6 @@ g=$(bash $GUARD 2>&1 | grep FOREIGN | grep -v "user=ttuser cwd=/home/ttuser/bxf/
 FASTARG=""; [ "$MODE" = fast ] && FASTARG="--fast"
 timeout 7200 $PY perf/bxf_of3/batch_parity.py --tree $WT --data $DATA \
     --a 9HL2_512 --b 28VJ_512 $FASTARG --out $O/$MODE.json >> $L 2>&1
-echo "$(date -u +%FT%TZ) end rc=$? $(tr -d '\n' < $O/$MODE.json 2>/dev/null | head -c 400)" >> $L
+rc=$?
+echo "$(date -u +%FT%TZ) end rc=$rc $(tr -d '\n' < $O/$MODE.json 2>/dev/null | head -c 400)" >> $L
 touch $O/DONE-$MODE
