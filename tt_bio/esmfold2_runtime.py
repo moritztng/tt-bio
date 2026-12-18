@@ -1892,6 +1892,14 @@ _LM_STOCK = "+lm_sdpa_stock+lm_ln_stock"
 # The ESMC language model on Blackhole as ESMFold2 folded it before ESMC took the Wormhole LM path there: graded on
 # ESMC's embeddings only, not on a fold yet.
 _BH_LM_KEEP = "+lm_qk_chain+lm_gate_ng+lm_k64+lm_linear"
+# ef2_atom_rope and atom_l1 sat in _WH_EXTRA only, so Blackhole never took either, though neither is
+# Wormhole-specific: the rope lever is an exact permutation matmul and atom_l1 is placement only. Both are
+# BIT-EXACT on Blackhole (CIF digest 34068b4cbb70dfbd with and without, 512 aa cdk2x2) and both pay there.
+# In-process A/B against LEVERS_FAST, p150a qb1 card 3 at 1350 MHz in every leg, ESMFold2-Fast --fast 512 aa
+# (artifacts/bxf-esmf/probe_fold_levers.json, probe_fold_detached.log): ef2_atom_rope 6.681 -> 6.433 s
+# (diffusion draw 1.187 -> 0.915 s), atom_l1 6.681 -> 6.599 s (draw -> 1.120 s), and the PAIR 6.730 -> 6.217 s
+# (-0.513 s, draw 1.244 -> 0.785 s). They overlap in the atom transformer, so the pair beats the sum of the two.
+_BH_EXTRA = "+ef2_atom_rope+atom_l1"
 
 
 def fold_levers(fast: bool) -> str:
@@ -1907,7 +1915,7 @@ def fold_levers(fast: bool) -> str:
         levers = "+".join(n for n in levers.split("+") if n not in drop)
         levers += (_WH_FAST_EXTRA if fast else _WH_NORMAL_EXTRA) + _WH_EXTRA
     else:
-        levers += _BH_LM_KEEP
+        levers += _BH_LM_KEEP + _BH_EXTRA
     return levers + _LM_STOCK + spec
 
 
