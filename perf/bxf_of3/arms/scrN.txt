@@ -1,0 +1,17 @@
+base1
+ws_psilu +ws_psilu
+ws_lut2 +ws_lut2
+dit_hifi2 +dit_hifi2
+triatt_ln_b8 +triatt_ln_b8
+triatt_ln_b8g +triatt_ln_b8+triatt_ln_b8g
+trimul_sig6 +trimul_sig6
+triatt_lofi_sn +triatt_lofi_sn
+base2
+dit_b8 +dit_b8
+dit_kc +dit_kc
+dit_mask8 +dit_mask8
+dit_mask16 +dit_mask16
+dit_sigf32 +dit_sigf32
+apb_ln +apb_ln
+triatt_hifi2 +triatt_hifi2
+base3

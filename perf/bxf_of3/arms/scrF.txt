@@ -1,0 +1,16 @@
+base1
+pair_ln +pair_ln
+pair_trans_pb +pair_trans_pb
+transition_b8 +transition_b8
+ws_resid +ws_resid
+trimul_gin +trimul_gin
+triatt_lofi +triatt_lofi
+pair_ln_hm +pair_ln+pair_ln_hm
+base2
+trimul_gin_hifi2 +trimul_gin_hifi2
+trimul_bres_b8 +trimul_bres_b8
+trimul_t1b8 +trimul_t1b8
+trimul_t1_il4 +trimul_t1_il4
+trimul_t1_fgate +trimul_t1_fgate
+triatt_pack_grid +triatt_pack_grid
+base3
