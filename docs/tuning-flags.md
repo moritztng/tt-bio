@@ -1076,7 +1076,12 @@ SDPA at `LoFi` fidelity, which is a `--fast` lever (3.980 to 3.865 s a fold acro
 median 1262-1293 MHz sampled during the folds). `triatt_lofi` was in normal mode until a 88-fold grade of the
 512-token set found that it is the whole of a TM drift of -0.0076 [-0.0148, -0.0013] there; without it the same
 stack scores -0.0032 [-0.0080, +0.0015] and passes. Its earlier 44-fold normal grade (DockQ -0.0024
-[-0.0135, +0.0081], top pose 1.83 A against 2.18 A between seeds) was too small to see it.
+[-0.0135, +0.0081], top pose 1.83 A against 2.18 A between seeds) was too small to see it. Scoping LoFi to the
+starting-node triangle attention only (`triatt_lofi_sn`, fused SDPA tail, `S <= 512`) stays in Blackhole normal mode:
+it is bit-identical on the native 11-complex set (`S > 512`), passes the 88-fold cropped-512 normal grade (DockQ
++0.0020 [-0.0018, +0.0062], TM -0.0018 [-0.0058, +0.0009], pose 1.378 A vs 2.216 A floor vs `main + #82`; DockQ
+-0.0125 [-0.0262, +0.0004] vs PR #79 ship base, docking 48 of 88), and saves 0.029 s/fold median (-0.032 s/fold mean,
+95% CI [-0.042, -0.022], 3.333 to 3.306 s/fold across 8 width-16 ABBA pairs at 1332-1336 MHz and 160 W).
 On Blackhole, pair transitions (`pair_swiglu_ws`) also replace the 19-op degree-6 polynomial SiLU with a 5-op
 `SFPLUTFP32` TABLE1 LUT2 approximation (`ws_lut2`, Blackhole-only), paired with bit-exact Blackhole I/O and scheduling
 defaults (`WS_OPT`: no extra packer stall, full core row stagger, merged 2-tile NOC-paced residual reads, skipping
@@ -1150,18 +1155,24 @@ Together they cut the non-trunk, non-diffusion stages from 1,200.9 to 296.3 ms a
 chip 4 at 1287-1306 MHz median, min 1200 / max 1350 MHz over 309 samples, loadavg 3.87 to 9.51, coords and pLDDT
 digests identical across chips 4 and 5).
 
-On Blackhole, `--fast` keeps the diffusion transformer's token-block weights as block-fp8, runs the bf16 diffusion
-linears at HiFi2, reads the attention mask in the low-precision format (`dit_w8`, `dit_hifi2`, `dit_mask8`), and runs
-triangle attention's fused attention at LoFi and the token blocks' fused qkv attention at HiFi2 instead of HiFi4
-(`triatt_lofi`, `dit_qkvf_h2`). The block-fp8 weights alone are about 40 GB less weight traffic over the 200 diffusion
-steps of a 512-token fold. Graded on the fast bar across 11 complexes x 4 seeds (44 paired folds): CA-lDDT -0.0053
-[-0.0107, +0.0015] against the 0.03 bar, pLDDT -0.0024 (worst complex -0.009 against 0.05), DockQ -0.0121, ipTM
-+0.0495 [+0.0230, +0.0877], docking 24 of 44 both ways, same-seed top pose 1.632 A against a 1.564 A seed floor.
-The block-fp8 diffusion set was also measured on the stricter normal bar and left out of normal mode: on its own it
-passed (DockQ -0.0039 [-0.0150, +0.0044], top pose 1.276 A against a 1.564 A floor) and it is worth 0.246 s of the
-200-step diffusion replay, but on the current normal set it fails, both stacked on it (TM -0.0033, 95 % CI upper
--0.0001) and swapped in for `triatt_lofi` (same-seed top pose 1.698 A against a 1.543 A seed floor), on 44 paired
-folds each.
+On Blackhole, normal mode also keeps the diffusion transformer's token-block weights as block-fp8 (`dit_w8`), runs
+the bf16 diffusion linears at HiFi2 (`dit_hifi2`), and runs the token blocks' fused qkv attention at HiFi2 instead of
+HiFi4 (`dit_qkvf_h2`), while keeping the attention mask in bf16 (`dit_mask8` stays in `--fast`). The block-fp8
+weights alone save about 40 GB of weight traffic over the 200 diffusion steps of a 512-token fold. Graded on the
+normal bar across 11 complexes x 8 seeds (88 paired folds per set, 0 failed or non-finite): full-size PASS (DockQ
+-0.0073 [-0.0210, +0.0029], CA-lDDT -0.0036 [-0.0081, +0.0023], TM -0.0031 [-0.0070, +0.0015], pLDDT -0.0024 with
+worst complex -0.005, ipTM +0.0425 [+0.0219, +0.0659], same-seed top pose median 1.316 A against a 1.485 A seed
+floor, docking 48 of 88 both ways); cropped-512 PASS (DockQ -0.0146 [-0.0314, +0.0008], CA-lDDT -0.0049 [-0.0101,
++0.0021], TM -0.0064 [-0.0193, +0.0056], pLDDT -0.0026 with worst complex -0.008, ipTM +0.0688 [+0.0306, +0.1232],
+top pose 1.883 A against a 2.016 A floor, docking 48 of 88 both ways). Multi-size smoke from 256 to 1536 tokens
+passes with 0 OOM. In locked 130 W ABBA timing on Galaxy (512 tokens, AICLK sampled during folds, 0 clock artifacts,
+stable digests): -0.1943 s/fold at B=8 across 13 pairs on 7 chips (3.7649 at 1234 MHz to 3.5617 s at 1231 MHz, range
+-0.2410 to -0.1755) and -0.2166 s/fold at width 16 with `diff_lanes` across 8 pairs on 4 chips (3.7337 to 3.5105 s at
+1222 MHz, range -0.2437 to -0.1797). Adding `dit_mask8` pushed the earlier 44-fold normal pose median past the seed
+floor (1.698 A against 1.543 A), so `dit_mask8` stays in `--fast` alongside `triatt_lofi`. `--fast` graded across 11
+complexes x 4 seeds (44 paired folds): CA-lDDT -0.0053 [-0.0107, +0.0015] against the 0.03 bar, pLDDT -0.0024 (worst
+complex -0.009 against 0.05), DockQ -0.0121, ipTM +0.0495 [+0.0230, +0.0877], docking 24 of 44 both ways, same-seed
+top pose 1.632 A against a 1.564 A seed floor.
 
 On Blackhole, a Boltz-2 batch of 16 or more folds rolls its diffusion out as two half-batches in lockstep
 (`diff_lanes`, on by default): one half replays on the chip while the other half's sampler runs on the host, so
