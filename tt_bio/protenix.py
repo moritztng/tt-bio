@@ -327,9 +327,15 @@ WH_V2_FAST = frozenset({"dit_gres", "atom_ws", "atom_gres", "atom_kvcat", "edm_d
 # [-0.0048, +0.0044], CA-lDDT +0.0024 [+0.0003, +0.0054], pLDDT +0.0004 [+0.0002, +0.0006], ipTM -0.0012 [-0.0020, -0.0006].
 # Paired warm folds on qb1 p150a at AICLK 1350 MHz: cdk2x2 512 x 1 24.913 -> 22.404 s (-2.509 s, -10.07%), set512 5-sample
 # median -22.88% (11/11 faster).
-BH_V2_NORMAL = frozenset({"trimul_t1w8", "ws_psilu", "pz_device", "edm_device",
-                          "triatt_pack_grid", "triatt_tail_t_pipe", "dit_mask_mcast", "dit_kv_res",
-                          "dit_qbox", "dit_q128", "dit_mask_chain", "dit_qkvf", "dit_rec_k", "dit_step_mm",
+# Shared Blackhole fp32 recentred token-DiT attention stack: fused QKV-read SDPA (dit_qkvf),
+# one-program recentre (dit_rec_k), and bit-exact SDPA scheduling/L1 residency (dit_qbox, dit_q128,
+# dit_mask_chain, dit_mask_mcast, dit_kv_res). Every Protenix-family DiffusionModule calls
+# enable_recentre() (3a5d2c8a5); without this set, Blackhole normal models falling back to shared
+# NORMAL_LEVERS (PXDesign, Protenix-v1) run the unfused 6-op _recentre fallback on every DiT call.
+BH_DIT_FP32_NORMAL = frozenset({"dit_mask_mcast", "dit_kv_res", "dit_qbox", "dit_q128",
+                                "dit_mask_chain", "dit_qkvf", "dit_rec_k"})
+BH_V2_NORMAL = BH_DIT_FP32_NORMAL | frozenset({"trimul_t1w8", "ws_psilu", "pz_device", "edm_device",
+                          "triatt_pack_grid", "triatt_tail_t_pipe", "dit_step_mm",
                           "dit_gres", "dit_mmgate", "dit_lean", "dit_hifi2", "dit_adaln_m5", "dit_mask_bf16",
                           "apb_qkvg", "adaln32", "adaln_mod", "atom_mm16", "atom_l1", "atom_frame",
                           "atom_adaln32", "atom_ws", "atom_kvcat", "atom_gres", "small_mm", "pz_rows_dev",
@@ -542,10 +548,11 @@ def mode_levers(state_dict):
     wh_both = TRIATT_LN | DIT_MM_WH | TRIATT_Q10_WH | X8_WH | APB_SDPA_WH | PWA_HEADS_WH if v2 and wh else frozenset()
     wh_v2 = WS_FAST | TRIATT_LN_B8_FAST | GIN_W8_FAST | T1W8_FAST | OPM_B8CFG_FAST | WH_PAIR_FAST | WH_V2_FAST
     fast = WH_FAST_LEVERS | wh_both | (wh_v2 if v2 else frozenset()) if wh else FAST_LEVERS | (BH_V2_FAST | APB_BH_FAST if v2 else frozenset())
+    bh_dit = frozenset() if wh else BH_DIT_FP32_NORMAL
     if m1:
-        fast = NORMAL_LEVERS | ws | m1 | (MOL1_WH_FAST if wh else MOL1_BH_FAST)
+        fast = NORMAL_LEVERS | ws | m1 | bh_dit | (MOL1_WH_FAST if wh else MOL1_BH_FAST)
     return _T.model_levers((NORMAL_LEVERS | T2_TAIL | WS_CHAIN | QSPLIT_NORMAL | BRES_NORMAL | TRIATT_LN | WS_RESID_NORMAL | T1_PSIG | TRIATT_K1
-                            | (WH_V2_NORMAL | WH_PAIR_NORMAL if wh else BH_V2_NORMAL | BH_PAIR_NORMAL) if v2 else NORMAL_LEVERS | ws)
+                            | (WH_V2_NORMAL | WH_PAIR_NORMAL if wh else BH_V2_NORMAL | BH_PAIR_NORMAL) if v2 else NORMAL_LEVERS | ws | bh_dit)
                            - (BH_NORMAL_DROP if v2 and not wh else frozenset()) | wh_both | m1,
                            fast | SHOIST_FAST | DIT_SEAM_FAST | T1_PSIG | TRIATT_K1 if v2 else fast)
 

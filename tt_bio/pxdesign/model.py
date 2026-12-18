@@ -29,7 +29,9 @@ import ttnn
 
 from .. import tenstorrent as _T
 from ..protenix import (DIT_MM_WH, QSPLIT_NORMAL, AtomAttentionEncoder, AtomFeaturization, DiffusionModule,
-                        Protenix, edm_sample)
+                        Protenix, edm_sample,
+    BH_DIT_FP32_NORMAL,
+)
 from .featurize import condition_template_index
 from ..envflags import env_flag
 
@@ -69,7 +71,8 @@ DESIGN_GAMMA_MIN = 0.01
 # +adaln32+atom_adaln32+atom_frame+dit_gres+dit_kv_res+dit_mask_mcast+edm_device+atom_ws+dit_adaln_m5+dit_z16;
 # CA-CA bond error +0.0012 [-0.0013, +0.0038] A, fit-RMSD +0.19 [-0.38, +0.76] A, rg -0.36 [-0.97, +0.24] A,
 # contact residues -0.5 [-3.9, +2.9]; warm 19.69 -> 17.91 s (-9.1 %, 0.90x A100).
-# Blackhole takes the family set until its own grade.
+# Blackhole takes the shared Protenix-family fp32 recentred token-DiT stack (BH_DIT_FP32_NORMAL).
+BH_DESIGN_LEVERS = _T.NORMAL_LEVERS | BH_DIT_FP32_NORMAL
 WH_DESIGN_LEVERS = (_T.NORMAL_LEVERS | QSPLIT_NORMAL | DIT_MM_WH
                     | {"adaln_mod", "atom_kvcat", "atom_mm16", "pz_device", "dit_shoist", "dit_kc", "dit_mask8",
                        "adaln32", "atom_adaln32", "atom_frame", "dit_gres", "dit_kv_res", "dit_mask_mcast",
@@ -108,7 +111,7 @@ class ProtenixDesign(Protenix):
         # The diffusion module is Protenix's, so it builds and samples under the family's
         # normal lever set, plus WH_DESIGN_LEVERS on Wormhole (`levers` / TT_BIO_LEVERS
         # override it); the trunk levers in that set have nothing to act on here.
-        self._levers = _TT.model_levers(normal=WH_DESIGN_LEVERS if _TT.is_wormhole() else None, spec=levers)
+        self._levers = _TT.model_levers(normal=WH_DESIGN_LEVERS if _TT.is_wormhole() else BH_DESIGN_LEVERS, spec=levers)
         with _TT.levers(self._levers):
             self._build(resolved_fp32, compute_kernel_config)
 
