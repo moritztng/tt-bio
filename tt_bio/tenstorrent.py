@@ -1859,6 +1859,21 @@ _PAIR_L1_CONSUMER_RESERVE = 640 * 1024
 # (leaving ~400 KB/core for live L1 buffers). Reserving 1 MB/core keeps dit_cond_l1 / dit_act_l1 safely clear
 # at B=8 S=512 while declining B=8 S>=768 before any CB clash.
 _DIT_L1_RESERVE = 1024 * 1024
+_DITACT_OFF = frozenset(
+    t for t in os.environ.get("TT_BIO_DITACT_OFF", "").replace(",", " ").split() if t)
+
+
+def _ditact(site: str) -> bool:
+    """`dit_act_l1` read for ONE of its L1 placement sites.
+
+    `dit_act_l1` turns on eight separate L1 placements, and at the shipped sample default a
+    512-token OpenDDE v2 fold dies with `Statically allocated circular buffers in program 654
+    clash with L1 buffers` (L1 buffer at 960512, CB region to 1018368). The lever bisects to
+    itself and no further, so `TT_BIO_DITACT_OFF` names sites to force to DRAM and the leg that
+    stops clashing names the site. Unset -- which is every run that is not this bisect -- every
+    site reads the lever exactly as before.
+    """
+    return lever("dit_act_l1") and site not in _DITACT_OFF
 _TEMPLATE_L1_NORM = True
 
 # Matmul fidelity for the trunk. The FPU is a 5b x 7b multiplier: srcA contributes a hidden bit plus
@@ -15621,7 +15636,7 @@ class AttentionPairBias(Module):
                         and len(s.shape) == 3 and sdpa32_chunk(int(s.shape[-2])) is not None)
             tok_qkv_l1 = (lp is None and not self.kq_norm and not self._raw_fp32() and not self.recentre
                           and cat_w is not None and z is not None
-                          and ((lever("dit_act_l1") and self.token_dit and _B2_TOKEN_DIT_SDPA
+                          and ((_ditact("qkv") and self.token_dit and _B2_TOKEN_DIT_SDPA
                                 and bias_precomputed and seq_mask is None and lever("dit_qkvf")
                                 and int(z.shape[-1]) == int(s.shape[-2]))
                                or apb_bf16)
@@ -15795,7 +15810,7 @@ class AttentionPairBias(Module):
                 o = ttnn.permute(o, (0, 2, 1))
         else:
             if not ((s.memory_config() == ttnn.DRAM_MEMORY_CONFIG
-                     or (lever("dit_act_l1") and lever("atom_kvw")
+                     or (_ditact("kvws") and lever("atom_kvw")
                          and s.memory_config() == ttnn.L1_MEMORY_CONFIG))
                     and s.dtype == _dtype()):
                 s = ttnn.to_memory_config(s, ttnn.DRAM_MEMORY_CONFIG, dtype=_dtype())
@@ -15947,7 +15962,7 @@ class AttentionPairBias(Module):
         kvw_w, kvw_b, bias_kvw, zeros = self._prepare_atom_kvw(B, K, W, D, s.dtype, z, dev)
         F = 2 * L + K * W                     # L zero rows on both ends: Wk - L - W == L
         kvw_mc = (ttnn.L1_MEMORY_CONFIG
-                  if lever("dit_act_l1") and s.dtype == ttnn.bfloat16
+                  if _ditact("kvw") and s.dtype == ttnn.bfloat16
                   and _l1_fits(_padded_bytes((B, F, 3 * H * dh), 2), 2.5, _PAIR_L1_CONSUMER_RESERVE)
                   else ttnn.DRAM_MEMORY_CONFIG)
         xs = ttnn.concat([zeros, ttnn.reshape(s, (B, K * W, D)), zeros], dim=1, memory_config=kvw_mc)
@@ -16082,7 +16097,7 @@ class AttentionPairBias(Module):
             # Three copies at the DiT reserve price `o`, the gate and the product together; refusing
             # sends them to DRAM, which is already what this lever does at larger token counts.
             o_l1 = _l1_fits(_padded_bytes((int(qkv.shape[0]), n, hp), 2), 3.0, _DIT_L1_RESERVE)
-            o_mc = (ttnn.L1_MEMORY_CONFIG if not fp32 and (lever("dit_act_l1") or apb_bf16) and not self.recentre
+            o_mc = (ttnn.L1_MEMORY_CONFIG if not fp32 and (_ditact("o") or apb_bf16) and not self.recentre
                     and n == seq and qkv.memory_config() == ttnn.L1_MEMORY_CONFIG and o_l1 else None)
             o = (_sdpa32_fused(ttnn.unsqueeze(qkv, 1), z, self.head_dim ** -0.5, self.n_heads, out_w=hp) if fp32 else
                  _sdpa32_fused(ttnn.unsqueeze(qkv, 1), z, self.head_dim ** -0.5, self.n_heads,
@@ -16143,7 +16158,7 @@ class AttentionPairBias(Module):
             ttnn.deallocate(o)
             return x
         g_weight, o_weight = cat_w or (self.g_weight, self.o_weight)
-        l1_o = ((lever("dit_act_l1") or lever("apb_qkvf_bf16")) and o.memory_config() == ttnn.L1_MEMORY_CONFIG
+        l1_o = ((_ditact("outp") or lever("apb_qkvf_bf16")) and o.memory_config() == ttnn.L1_MEMORY_CONFIG
                 and not _FAST_MODE and o.dtype == self.dtype)
         if not gated:
             if g is None:
@@ -18660,7 +18675,7 @@ class AdaLN(Module):
             self._sig_memo = (ttnn.sigmoid(terms[0], memory_config=ttnn.DRAM_MEMORY_CONFIG), terms)
         an = ttnn.layer_norm(a, epsilon=1e-5, compute_kernel_config=self.compute_kernel_config,
                              memory_config=memory_config)
-        out_mc = (ttnn.L1_MEMORY_CONFIG if lever("dit_act_l1") and not large_seq_len
+        out_mc = (ttnn.L1_MEMORY_CONFIG if _ditact("amod") and not large_seq_len
                   and _atom_l1(a.shape, a.dtype) is not None else ttnn.DRAM_MEMORY_CONFIG)
         out = ttnn.addcmul(terms[1], an, self._sig_memo[0], value=1.0, memory_config=out_mc)
         ttnn.deallocate(an)
@@ -18713,7 +18728,7 @@ class AdaLN(Module):
         if self.atom_level:
             a = ttnn.to_memory_config(a, memory_config=memory_config)
         mt = prod(int(d) for d in tuple(a.padded_shape)[:-1]) // 32
-        tok_l1 = (not self.atom_level and lever("dit_act_l1") and a.dtype == ttnn.bfloat16
+        tok_l1 = (not self.atom_level and _ditact("tokl1") and a.dtype == ttnn.bfloat16
                   and isinstance(s_terms, _SigTerms) and isinstance(s_terms[0], _ColWin)
                   and dtype in (None, ttnn.bfloat16)
                   and not (lever("dit_shard") and 64 < mt < 128)
@@ -18879,7 +18894,7 @@ class ConditionedTransitionBlock(Module):
         b_a = (_dit_transition_sharded(a, self.swish_weight, self.gates_weight, self.a_to_b_weight,
                                        b_to_a_w, self.compute_kernel_config, self._w123(), out_fn=gres)
                if lever("dit_shard") and not self.atom_level and self.a_to_b_gate
-               and not (lever("dit_act_l1") and lever("dit_tl1")
+               and not (_ditact("shard") and lever("dit_tl1")
                         and prod(int(d) for d in tuple(a.padded_shape)[:-1]) // 32 >= 128) else None)
         if gres is not None and b_a is not None:
             b_a, fused = b_a
