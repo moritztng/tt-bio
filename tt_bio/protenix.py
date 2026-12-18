@@ -455,7 +455,16 @@ MOL1_BH = MOL1_T1 | MOL1_DIT_BH | T1_PSIG | {"trimul_t2", "trimul_t2w", "trimul_
 # trimul_t1g8 (g_out bfp8) graded over the rest of this set, qb2 p300c ABBA: 512 67.75 -> 66.21 s at AICLK 1275-1300,
 # 0.523 A median vs the 1.97 A seed floor; 1024 266.5 -> 260.3 s at 1237-1250, 0.091 A vs 0.538. At 256 it reads -0.8 %
 # for 0.52 A of the 0.60 A bar, so it stays off there.
-MOL1_BH_512 = frozenset({"transition_b8", "ws_b8_plain", "trimul_x8", "trimul_t1w8", "trimul_t1g8"})
+# trimul_t1_c448g2 (bit-identical, no grade owed): c_z 448's T1 runs two channel groups instead of four, so the
+# fold reads the pair tensor twice a call, not four times. t1_fit plans against 0.85 x L1 and (2, 8) needs
+# 1254016 B against that 1242496 B budget, missing by 11520 B while fitting the real 1461760 B bank with 207 KB
+# spare; _t1_tight_here takes it only where it fits the live part. Splitting channels moves no arithmetic, and
+# the digests confirm it: .33 p300c, launches 4 -> 2 at every size, same digests and pLDDT as the base arm.
+# 512 tokens B=4 40.7781 -> 39.8788 s/fold at AICLK 1325/1318 (-2.21 %, repeated on a second chip 40.9356 ->
+# 39.9550); 768 102.3550 -> 100.6776 at 1296/1293; 1024 194.0858 -> 192.0214 at 1293/1290. The large sizes were
+# checked because t1_plan also feeds the gx route decision against _t1_cap: no refusal appeared at either.
+MOL1_BH_512 = frozenset({"transition_b8", "ws_b8_plain", "trimul_x8", "trimul_t1w8", "trimul_t1g8",
+                         "trimul_t1_c448g2"})
 SIZE_LEVERS_MIN_TOKENS = 512
 
 
