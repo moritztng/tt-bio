@@ -325,22 +325,46 @@ def writer_scope():
             signal.signal(signal.SIGTERM, prev)
 
 
+def _write_design_chunk(rows, mask: dict, atom_array, paths: list) -> list[Path]:
+    return [write_design(rows, mask, atom_array, p, row=k) for k, p in enumerate(paths)]
+
+
 def write_designs(output, features: dict, atom_array, paths) -> list[Path]:
     """`write_design` for rows 0..len(paths)-1 of `output`, several at a time.
 
     A write is ~0.2 s of single-threaded Python at 224 tokens and starts only once the card has
     finished, so a batch written one design after another adds that per design to the wall.
-    The batch goes to `writer_pool`. Each writer gets its own row (copied, so a view does not ship
-    the whole batch) and the padding mask, which is all `write_cif` reads from `features`. The
-    files are identical to a serial write.
+    The batch goes to `writer_pool`, chunked one chunk per worker so `atom_array` is pickled
+    once per worker instead of once per design, and each worker gets its contiguous slice of
+    `output` plus the padding mask (all `write_cif` reads from `features`). The files are
+    identical to a serial write.
     """
     paths = list(paths)
     pool = writer_pool(len(paths))
     if pool is None:
         return [write_design(output, features, atom_array, p, row=k) for k, p in enumerate(paths)]
     mask = {"padding_mask": features["padding_mask"].clone()}
+    n = len(paths)
+    n_chunks = min(n, pool._max_workers)
+    base, rem = divmod(n, n_chunks)
+    slices = []
+    start = 0
+    for c in range(n_chunks):
+        end = start + base + (1 if c < rem else 0)
+        slices.append((start, end))
+        start = end
     with _main_hidden():  # writers start inside submit
-        jobs = [pool.submit(write_design, _Row(*(getattr(output, f)[k:k + 1].detach().cpu().clone()
-                                                  for f in _Row._fields)), mask, atom_array, p)
-                for k, p in enumerate(paths)]
-    return [j.result() for j in jobs]
+        jobs = [
+            pool.submit(
+                _write_design_chunk,
+                _Row(*(getattr(output, f)[s:e].detach().cpu().clone() for f in _Row._fields)),
+                mask,
+                atom_array,
+                paths[s:e],
+            )
+            for s, e in slices
+        ]
+    out: list[Path] = []
+    for j in jobs:
+        out.extend(j.result())
+    return out

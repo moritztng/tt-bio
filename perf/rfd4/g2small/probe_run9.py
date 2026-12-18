@@ -106,16 +106,16 @@ V6_EXTRA_LEVERS = (
 def _build_v6_trunk(state_nn, cfg):
     from tt_bio import tenstorrent as T
     from tt_bio.rfd4 import trunk as TR
-    levs = frozenset(TR.NORMAL_LEVERS) | frozenset(V6_EXTRA_LEVERS)
-    with T.lever_scope(levs):
-        tr = TR.Trunk(
-            T.WeightScope(dict(state_nn)),
-            TR.compute_kernel_config(),
-            nlayers=cfg["nlayers"],
-            n_heads=cfg["nheads"],
-            every_n=cfg["update_pair_repr_every_n"],
-            residual_dtype=ttnn.float32,
-        )
+    os.environ["TT_BIO_RFD4_LEVERS"] = ",".join(f"+{x}" for x in V6_EXTRA_LEVERS)
+    levs = TR.mode_levers(False)
+    tr = TR.Trunk(
+        T.WeightScope(dict(state_nn)),
+        T.trunk_compute_kernel_config(TR.compute_kernel_config()),
+        nlayers=cfg["nlayers"],
+        n_heads=cfg["nheads"],
+        every_n=cfg["update_pair_repr_every_n"],
+        residual_dtype=ttnn.float32,
+    )
     return tr, levs
 
 
