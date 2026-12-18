@@ -2,12 +2,15 @@
 from __future__ import annotations
 
 import os
+import pickle
 import sys
+import tempfile
 from pathlib import Path
 
 import torch
 
 from tt_bio.hostproc import (
+    Boltz2HostProcess,
     _ArenaSlot,
     _compact_pred,
     _create_memfd,
@@ -74,3 +77,29 @@ def test_compact_pred_filters_large_optional_tensors():
     assert set(c0.keys()) == {"exception", "coords", "masks", "plddt", "confidence_score", "complex_plddt"}
     c1 = _compact_pred(pred, write_pae=True, write_pde=False, write_embeddings=True)
     assert {"pae", "pde", "token_masks", "s", "z"}.issubset(c1.keys())
+
+
+def test_hostproc_spawn_lifecycle_and_error_cleanup():
+    from tt_bio.data import const
+
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        # Missing mol_dir must raise RuntimeError cleanly without leaking worker process.
+        bad_cfg = {"mol_dir": tmp / "missing_mols", "msa_dir": tmp / "msa"}
+        try:
+            Boltz2HostProcess(bad_cfg, n_slots=1, slot_bytes=4096)
+            raise AssertionError("expected RuntimeError on missing mol_dir")
+        except RuntimeError as exc:
+            assert "failed to start" in str(exc) or "init_err" in str(exc)
+
+        # Valid dummy canonicals: verify spawn, ready handshake, drop_block, and clean shutdown.
+        mol_dir = tmp / "mols"
+        mol_dir.mkdir()
+        for tok in const.canonical_tokens:
+            (mol_dir / f"{tok}.pkl").write_bytes(pickle.dumps({"tok": tok}))
+        cfg = {"mol_dir": mol_dir, "msa_dir": tmp / "msa"}
+        with Boltz2HostProcess(cfg, n_slots=2, slot_bytes=4096, nice=10, torch_threads=1) as proc:
+            assert proc.worker_pid > 0
+            assert proc.worker_pid != os.getpid()
+            proc.drop_block(999)
+        assert not proc._proc.is_alive()
