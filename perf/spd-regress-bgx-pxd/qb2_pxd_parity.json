@@ -1,0 +1,33 @@
+{
+ "cand_spec": "+dit_qkvf+dit_rec_k+dit_rec_g+dit_mask_mcast+dit_kv_res+dit_qbox+dit_q128+dit_mask_chain",
+ "seeds": [
+  {
+   "seed": 0,
+   "rmsd_A": 5.9471,
+   "max_abs_A": 21.95283,
+   "base_fit_rmsd": 3.0209,
+   "cand_fit_rmsd": 2.8884
+  },
+  {
+   "seed": 1,
+   "rmsd_A": 0.74429,
+   "max_abs_A": 4.47996,
+   "base_fit_rmsd": 2.8192,
+   "cand_fit_rmsd": 3.0116
+  },
+  {
+   "seed": 2,
+   "rmsd_A": 0.88651,
+   "max_abs_A": 5.10981,
+   "base_fit_rmsd": 3.9027,
+   "cand_fit_rmsd": 4.08
+  },
+  {
+   "seed": 3,
+   "rmsd_A": 2.28106,
+   "max_abs_A": 15.55653,
+   "base_fit_rmsd": 3.4191,
+   "cand_fit_rmsd": 3.1064
+  }
+ ]
+}
