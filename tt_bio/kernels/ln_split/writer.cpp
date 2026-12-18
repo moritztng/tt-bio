@@ -49,6 +49,16 @@ void kernel_main() {
     noc_semaphore_set(p2, 0);
 
     constexpr uint32_t out_cb = tt::CBIndex::c_2;
+#if defined(LN_FAST) && LN_FAST
+    const uint32_t ob = get_tile_size(out_cb);
+    cb_wait_front(out_cb, KC);
+    uint32_t rp = get_read_ptr(out_cb);
+    for (uint32_t t = 0; t < KC; ++t, rp += ob) {
+        noc_async_write_page(r * KT + k0 + t, o, rp);
+    }
+    noc_async_write_barrier();
+    cb_pop_front(out_cb, KC);
+#else
     for (uint32_t t = 0; t < KC; ++t) {
         cb_wait_front(out_cb, 1);
         noc_async_write_page(r * KT + k0 + t, o, get_read_ptr(out_cb));
@@ -56,4 +66,5 @@ void kernel_main() {
         cb_pop_front(out_cb, 1);
     }
     noc_async_write_barrier();
+#endif
 }
