@@ -343,6 +343,11 @@ class DesignEngine:
                                        conditioning=self.conditioning,
                                        cfg=cfg_spec, max_branch_batch=cap,
                                        save_trajectory_every=save_trajectory_every)
+        # Keep on-card heads enabled for interleaved lanes too: collect() otherwise downloads the
+        # full [width, n, 768] fp32 token stream (25 MB/step at 128 b64) before launching the next
+        # lane instead of the [width, n, 35] head outputs (~12x smaller), and lanes would differ
+        # from single-chunk runs of the same width.
+        network.device_heads = self._card_heads() if self.heads_on_card else None
         args = dict(n_designs=num_designs, n_tokens=n_tokens, seed=seed, rng_mode=rng, first=first,
                     emit_masks=compute_flow_emit_masks(batch), groups=_groups(batch),
                     coord_cond_mask=batch.get("coord_cond_mask"), start=start, x_1=x_1,
@@ -365,8 +370,6 @@ class DesignEngine:
                 self.trunk.counted = ran  # an abandoned trajectory produced nothing; the chunker reruns it whole
                 gc.collect()
         if out is None:
-            # No lanes: the host heads would sit between trunk calls, so they run on the card.
-            network.device_heads = self._card_heads() if self.heads_on_card else None
             if rng == "upstream":
                 torch.manual_seed(seed)
             chunked = _sampler.ChunkedNetwork(network, spec, max_parallel_samples=design_cap)
