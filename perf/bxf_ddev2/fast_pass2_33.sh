@@ -28,7 +28,8 @@ run_one() {
   timeout 2400 "$PY" perf/spd/bench.py --model opendde-v2 --out "$OUT/${MODE}_c${CHIP}_${tag}" --chip "$CHIP" \
       --arm "${tag}:fast:L=${lv}" --inputs 9TH6_512 --seed 101 --warm 3 --samples 1 \
       --data /home/ttuser/bxf/spd-data >> "$LOG" 2>&1
-  echo "=== END $(date -u +%FT%TZ) rc=$? chip=$CHIP tag=$tag ===" >> "$LOG"
+  rc=$?
+  echo "=== END $(date -u +%FT%TZ) rc=$rc chip=$CHIP tag=$tag ===" >> "$LOG"
 }
 seq_run() { local i=0; for a in "$@"; do i=$((i+1)); case $a in
     base)   run_one "l${i}_base"   "$WS" ;;
@@ -50,7 +51,8 @@ run_rate() {  # <tag> <levers-or-empty> <samples>
         --size 512 --target cdk2x2 --fast --repeat 3 --samples "$s" --max-parallel-samples "$s" \
         --label "$tag" --out "$OUT/rate_c${CHIP}_${tag}.json" >> "$LOG" 2>&1
   fi
-  echo "=== END $(date -u +%FT%TZ) rc=$? chip=$CHIP tag=$tag ===" >> "$LOG"
+  rc=$?
+  echo "=== END $(date -u +%FT%TZ) rc=$rc chip=$CHIP tag=$tag ===" >> "$LOG"
 }
 
 case "$MODE" in
@@ -64,8 +66,9 @@ case "$MODE" in
     for s in 1 8; do
       echo "=== START $(date -u +%FT%TZ) chip=$CHIP mode=hostprof samples=$s ===" >> "$LOG"
       timeout 3600 "$PY" perf/bxf_ddev2/subprof.py --out "$OUT/subprof_cand_s${s}_c${CHIP}.json" \
-          --size 512 --target cdk2x2 --samples "$s" --fast --levers "$WS" >> "$LOG" 2>&1
-      echo "=== END $(date -u +%FT%TZ) rc=$? samples=$s ===" >> "$LOG"
+          --size 512 --target cdk2x2 --samples "$s" --fast --levers="$WS" >> "$LOG" 2>&1
+      rc=$?
+      echo "=== END $(date -u +%FT%TZ) rc=$rc samples=$s ===" >> "$LOG"
     done ;;
   *) echo "bad mode: $MODE" >> "$LOG"; exit 2 ;;
 esac
