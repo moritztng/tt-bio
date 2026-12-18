@@ -1,0 +1,17 @@
+base1
+trimul_t1w8 +trimul_t1w8
+trimul_t1g8 +trimul_t1g8
+trimul_t1_lnpass +trimul_t1_lnpass
+trimul_t1_il4g +trimul_t1_il4+trimul_t1_il4g
+trimul_t1_gx +trimul_t1_gx
+trimul_t1_big +trimul_t1_big
+trimul_t1split +trimul_t1split
+base2
+trimul_t1b8_near +trimul_t1b8+trimul_t1b8_near
+trimul_t2fold +trimul_t2fold
+trimul_gin_w8 +trimul_gin+trimul_gin_w8
+trimul_gin_b8 +trimul_gin+trimul_gin_b8
+trimul_tail_hifi2 +trimul_tail_hifi2
+pair_x8 +pair_x8
+pair_bfp8z +pair_bfp8z
+base3

@@ -1,0 +1,17 @@
+base1
+triatt_tail_free +triatt_tail_free
+triatt_head_groups +triatt_head_groups
+triatt_stream +triatt_stream
+triatt_q10 +triatt_q10
+pair_block +pair_block
+pair_block_hifi2 +pair_block+pair_block_hifi2
+pair_tail +pair_tail
+base2
+pair_tail_cm +pair_tail+pair_tail_cm
+pair_batch +pair_batch
+pair_mm +pair_mm
+pair_mm_tr +pair_mm+pair_mm_tr
+pair_bias_rms +pair_bias_rms
+pair_write_res +pair_write_res
+ws_b8_plain +ws_b8_plain
+base3
