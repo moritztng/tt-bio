@@ -38,7 +38,7 @@ cat > "1-rfn-wh-token-$name.sh" <<CELL
 # cap: 2700
 [ -f ~/japanfold/env.sh ] && . ~/japanfold/env.sh > /dev/null 2>&1
 R=\$HOME/rfn/rfn-wh-token; TC=\$R/trees/t$CAND; TB=\$R/trees/t$BASE
-CACHE=/home/ubuntu/spd/bat-lever/cache
+CACHE=/home/ubuntu/japanfold/cache; [ -d "\$CACHE" ] || CACHE=/home/ubuntu/spd/bat-lever/cache
 SPEC=\$TC/perf/dsfix/fixtures/rfd4_S336.yaml
 OUT=\$R/out/$name
 [ -f \$OUT/ok ] && exit 0
@@ -75,13 +75,15 @@ cat > "1-rfn-wh-token-ver.sh" <<CELL
 # cap: 2700
 [ -f ~/japanfold/env.sh ] && . ~/japanfold/env.sh > /dev/null 2>&1
 R=\$HOME/rfn/rfn-wh-token; TC=\$R/trees/t$CAND; TB=\$R/trees/t$BASE
-CACHE=/home/ubuntu/spd/bat-lever/cache
+CACHE=/home/ubuntu/japanfold/cache; [ -d "\$CACHE" ] || CACHE=/home/ubuntu/spd/bat-lever/cache
 SPEC336=\$TC/perf/dsfix/fixtures/rfd4_S336.yaml
 OUT=\$R/out/ver
 [ -f \$OUT/ok ] && exit 0
 mkdir -p \$OUT \$R/specs
 mk_spec() {
-  local sz=\$1; local dst=\$R/specs/rfd4_S\${sz}.yaml
+  local sz=\$1; local frozen=/home/ubuntu/spd/rfd4-wh/inputs/pdl1-\${sz}.yaml
+  if [ -f "\$frozen" ]; then echo "\$frozen"; return 0; fi
+  local dst=\$R/specs/rfd4_S\${sz}.yaml
   sed -e "s|\"221-221, |\"\$((sz-115))-\$((sz-115)), |" \\
       -e "s|input: \.\./\.\./|input: \$TC/perf/|" "\$SPEC336" > "\$dst"
   echo "\$dst"
