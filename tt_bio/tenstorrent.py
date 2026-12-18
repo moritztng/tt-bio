@@ -15812,29 +15812,15 @@ class AttentionPairBias(Module):
                 o = ttnn.reshape(o, (B, K, W, D_S))
         return self._gate_out(s, o, cat_w, gres)
 
-    def _atom_kvw(self, s, z, keys_indexing):
-        """`atom_kvw`: the windowed atom attention with every key window read in place, `[B, K, W, D_S]`, or None
-        where it does not serve.
+    def _atom_kvw_eligible(self, B: int, K: int, W: int, z, keys_indexing) -> bool:
+        return (lever("atom_kvw") and z is not None and isinstance(keys_indexing, _AtomShiftGather) and not self.kq_norm
+                and self._lp is None and not (_FP32_SOFTMAX or self.fp32_softmax)
+                and self.head_dim % 32 == 0 and W == ATOM_WINDOW
+                and len(z.shape) == 4 and int(z.shape[-1]) == ATOM_DIM and int(z.shape[-2]) == ATOM_WINDOW
+                and int(z.shape[0]) * int(z.shape[1]) in (K * self.n_heads, B * K * self.n_heads))
 
-        Today's path materialises the key windows (`_atom_shift_gather`: a row-major shift, four slices and a
-        concat), projects K and V on all four copies of every atom, pads each 32-row query window to 128 rows so
-        one head split serves q and kv, and runs the stock SDPA. Here one fused q|k|v projection runs once per
-        atom on the stream framed by ATOM_KVW_LEAD zero rows at each end, one head split cuts it, and the SDPA
-        reader takes window i's queries and its ATOM_KVW_KEYS-key superset straight from that frame. The superset
-        bias is today's bias with -1e9 on the extra keys, built once per bias tensor (one a layer a fold)."""
-        ok = (lever("atom_kvw") and z is not None and isinstance(keys_indexing, _AtomShiftGather) and not self.kq_norm
-              and self._lp is None and not (_FP32_SOFTMAX or self.fp32_softmax)
-              and self.head_dim % 32 == 0 and int(s.shape[2]) == ATOM_WINDOW
-              and len(z.shape) == 4 and int(z.shape[-1]) == ATOM_DIM and int(z.shape[-2]) == ATOM_WINDOW
-              and int(z.shape[0]) * int(z.shape[1]) in (int(s.shape[1]) * self.n_heads,
-                                                         int(s.shape[0]) * int(s.shape[1]) * self.n_heads))
-        ATOM_KVW_STATS[0 if ok else 1] += 1
-        if not ok:
-            return None
-        from . import sdpa_generic as SG
-        B, K, W, D = (int(d) for d in s.shape)
+    def _prepare_atom_kvw(self, B: int, K: int, W: int, D: int, dtype, z, dev):
         H, dh, L, Wk = self.n_heads, self.head_dim, ATOM_KVW_LEAD, ATOM_KVW_KEYS
-        dev = s.device()
         if "kvw" not in self._cat_w:
             w = self.weights
             self._cat_w["kvw"] = (
@@ -15875,12 +15861,34 @@ class AttentionPairBias(Module):
                 x = ttnn.concat(parts, dim=1)
                 for t in parts:
                     ttnn.deallocate(t)
+            ttnn.deallocate(fill)
             self._kvw_bias[B] = hit = (z, x)
-        F = 2 * L + K * W                     # L zero rows on both ends: Wk - L - W == L
-        zeros = self._kvw_zeros.get((B, D, s.dtype))
+        zeros = self._kvw_zeros.get((B, D, dtype))
         if zeros is None:
-            zeros = self._kvw_zeros[(B, D, s.dtype)] = ttnn.zeros((B, L, D), dtype=s.dtype,
-                                                                   layout=ttnn.TILE_LAYOUT, device=dev)
+            zeros = self._kvw_zeros[(B, D, dtype)] = ttnn.zeros((B, L, D), dtype=dtype,
+                                                                 layout=ttnn.TILE_LAYOUT, device=dev)
+        return kvw_w, kvw_b, hit[1], zeros
+
+    def _atom_kvw(self, s, z, keys_indexing):
+        """`atom_kvw`: the windowed atom attention with every key window read in place, `[B, K, W, D_S]`, or None
+        where it does not serve.
+
+        Today's path materialises the key windows (`_atom_shift_gather`: a row-major shift, four slices and a
+        concat), projects K and V on all four copies of every atom, pads each 32-row query window to 128 rows so
+        one head split serves q and kv, and runs the stock SDPA. Here one fused q|k|v projection runs once per
+        atom on the stream framed by ATOM_KVW_LEAD zero rows at each end, one head split cuts it, and the SDPA
+        reader takes window i's queries and its ATOM_KVW_KEYS-key superset straight from that frame. The superset
+        bias is today's bias with -1e9 on the extra keys, built once per bias tensor (one a layer a fold)."""
+        B, K, W, D = (int(d) for d in s.shape)
+        ok = self._atom_kvw_eligible(B, K, W, z, keys_indexing)
+        ATOM_KVW_STATS[0 if ok else 1] += 1
+        if not ok:
+            return None
+        from . import sdpa_generic as SG
+        H, dh, L, Wk = self.n_heads, self.head_dim, ATOM_KVW_LEAD, ATOM_KVW_KEYS
+        dev = s.device()
+        kvw_w, kvw_b, bias_kvw, zeros = self._prepare_atom_kvw(B, K, W, D, s.dtype, z, dev)
+        F = 2 * L + K * W                     # L zero rows on both ends: Wk - L - W == L
         kvw_mc = (ttnn.L1_MEMORY_CONFIG
                   if lever("dit_act_l1") and s.dtype == ttnn.bfloat16
                   and _l1_fits(_padded_bytes((B, F, 3 * H * dh), 2), 2.5, _PAIR_L1_CONSUMER_RESERVE)
@@ -15900,7 +15908,7 @@ class AttentionPairBias(Module):
         o = ttnn.allocate_tensor_on_device(ttnn.Shape([1, B * H * K, W, dh]), ttnn.bfloat16, ttnn.TILE_LAYOUT, dev,
                                            kvw_mc)
         g = dev.compute_with_storage_grid_size()
-        SG.sdpa(dev, q, k, v, hit[1], o, W, Wk, (g.x, g.y), _ATOM_KVW_CKC, dh ** -0.5, kv_window=(K, Wk, L, W))
+        SG.sdpa(dev, q, k, v, bias_kvw, o, W, Wk, (g.x, g.y), _ATOM_KVW_CKC, dh ** -0.5, kv_window=(K, Wk, L, W))
         for t in (q, k, v):
             ttnn.deallocate(t)
         o = ttnn.experimental.nlp_concat_heads(ttnn.reshape(o, (B, H, K * W, dh)), memory_config=kvw_mc)
@@ -22277,13 +22285,27 @@ class DiffusionModule(TorchWrapper):
             t = t.reshape(pack_shape)
         return ttnn.from_torch(t, layout=ttnn.ROW_MAJOR_LAYOUT, dtype=ttnn.bfloat16)
 
-    def _prime_memos(self, large_seq_len: bool) -> None:
+    def _prime_memos(self, large_seq_len: bool) -> bool:
         """Populate rollout-invariant memos directly so steady-state batches skip eager warmup DiT steps."""
         m = self.module
         m._condition_once(self._cache_get("s_trunk"), self._cache_get("s_inputs"), self._cache_get("c"))
         c_r = m._c_reshaped
+        q = self._cache_get("q")
+        keys_indexing = self._cache_get("keys_indexing")
+        B_q, N_q, D_q = (int(d) for d in q.shape)
+        NW_q = N_q // ATOM_WINDOW
+        kvw_primed = True
+        for tf, bias in ((m.encoder, self._cache_get("bias_encoder")),
+                         (m.decoder, self._cache_get("bias_decoder"))):
+            if not isinstance(bias, (list, tuple)):
+                kvw_primed = False
+                continue
+            for layer, z_layer in zip(tf.layers, bias):
+                apb = layer.attn_pair_bias
+                if apb._atom_kvw_eligible(B_q, NW_q, ATOM_WINDOW, z_layer, keys_indexing):
+                    apb._prepare_atom_kvw(B_q, NW_q, ATOM_WINDOW, D_q, q.dtype, z_layer, self.tt_device)
         if not _B2_ADALN_S_MEMO:
-            return
+            return kvw_primed
         atom_mod = bool(lever("atom_mod"))
         want_sig = bool(lever("atom_trans_gres") and lever("adaln_mod"))
         for layer in m.encoder.layers + m.decoder.layers:
@@ -22323,6 +22345,7 @@ class DiffusionModule(TorchWrapper):
                     tr._s_o = so_lin
                 tr._s_o_src = c_r
                 tr._s_o_sig = want_sig
+        return kvw_primed
 
     def _release_trace(self):
         tr = getattr(self, "_diff_trace", None)
@@ -22380,14 +22403,15 @@ class DiffusionModule(TorchWrapper):
             return self._run_diffusion_device(in_r, in_times, large_seq_len)
 
         if tr is not primed:
-            self._prime_memos(large_seq_len)
+            primed_all = self._prime_memos(large_seq_len)
             shapes = getattr(self, "_traced_shapes", None)
             if shapes is None:
                 shapes = self._traced_shapes = set()
             tkey = (B, N_padded, large_seq_len, frozenset(_LEVERS), _PROGRAM_CACHE_GEN[0])
-            if tkey not in shapes:
+            if (not primed_all) or (tkey not in shapes):
                 _ = _step()   # first batch for this lane/shape: compile programs + lazy weight caches
-                shapes.add(tkey)
+                if primed_all:
+                    shapes.add(tkey)
         self._diff_trace = tr
         if capture:
             ttnn.synchronize_device(self.tt_device)
@@ -22492,6 +22516,11 @@ class DiffusionModule(TorchWrapper):
                 for adaln in (layer.adaln, layer.transition.adaln):
                     # Drops `_s_memo`, `_sig_memo` and `_s_memo_src` together (`AdaLN.drop`).
                     adaln.drop()
+                kb = getattr(layer.attn_pair_bias, "_kvw_bias", None)
+                if kb:
+                    for _, x in kb.values():
+                        ttnn.deallocate(x)
+                    kb.clear()
 
 
 class MSAModule(TorchWrapper):
