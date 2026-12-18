@@ -1,0 +1,17 @@
+#!/bin/bash
+# push_tree.sh SHA...  (BOX=ubuntu@<box>): export tt_bio/perf/tests at each SHA straight out of git and rsync it to
+# BOX:~/rfn/rfn-wh-fuse/trees/t<sha10>, so a lend-pool cell can run that exact tree on a box that never had it.
+# git archive, not a copy of the worktree: no __pycache__, no stray edits, and TREE_SHA is what run_cell.sh logs.
+set -eu
+BOX=${BOX:-ubuntu@172.16.102.108}
+WT=$(git rev-parse --show-toplevel)
+for sha in "$@"; do
+  s=$(git -C "$WT" rev-parse --short=10 "$sha")
+  tmp=$(mktemp -d /tmp/whfuse-tree-XXXXXX); d=$tmp/t$s; mkdir -p "$d"
+  paths=""; for p in tt_bio perf tests; do git -C "$WT" cat-file -e "$sha:$p" 2>/dev/null && paths="$paths $p"; done
+  git -C "$WT" archive "$sha" $paths | tar -x -C "$d"
+  echo "$s" > "$d/TREE_SHA"
+  rsync -a --delete -e "ssh -o BatchMode=yes -o ConnectTimeout=10" "$d" "$BOX:rfn/rfn-wh-fuse/trees/"
+  rm -rf "$tmp"
+  echo "$(date -u +%FT%TZ) pushed t$s ($(echo $paths)) to $BOX"
+done

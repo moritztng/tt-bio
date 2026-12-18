@@ -1202,7 +1202,8 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
            "pwa_heads", "pwa_mm_hifi3", "pair_recycle", "triatt_sdpa_tail",
            "pair_ln", "pair_ln_hm", "apb_qkvf_bf16", "dit_w8", "dit_qkvf_h2",
            "dit_ew_f32", "dit_sparse_a2t", "dit_cond_sh8", "atom_trans_gres", "pair_trans_pb", "pair_trans_pb_lofi", "diff_lanes", "dit_sig_bf16", "dit_sig_cons", "dit_gres_m2", "dit_act_l1_tok", "dit_cond_l1_b1",
-           "tok_exact_clean", "tok_adaln_packed", "tok_qkv_packed", "tok_qkvg_packed", "tok_adaln_w8", "tok_mm2d", "tok_min_mm", "tok_min_mm_f16", "tok_attn_mask_fused", "tok_rms_adaln", "tok_rms_adaln_packed", "tok_cond_bcast")
+           "tok_exact_clean", "tok_adaln_packed", "tok_qkv_packed", "tok_qkvg_packed", "tok_adaln_w8", "tok_mm2d", "tok_min_mm", "tok_min_mm_f16", "tok_attn_mask_fused", "tok_rms_adaln", "tok_rms_adaln_packed", "tok_cond_bcast",
+           "trimul_t2pk", "trimul_ln_fused")
 # Named but in no shared mode set until their fold grade puts them in one. ESMFold2's own --fast set
 # (esmfold2_runtime.LEVERS_FAST) names trimul_b8in and the ef2_* switches, graded on ESMFold2's fold. AF2 names
 # triatt_tail_bias and pair_mm in its own set: graded on AF2-IG only, and each would reach any other
@@ -1213,7 +1214,8 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
 # pair_bfp8z (that pair stream as bfloat8_b), trimul_t1_fgate, pair_recycle and pair_bias_fuse, graded on RFD4's
 # designs; its Wormhole normal set (rfd4.trunk.WH_NORMAL_LEVERS) adds trimul_t1_stats, trimul_t1_fgmask,
 # trimul_t2_psig, trimul_t1b8_near and pair_block_lofi; its Wormhole --fast set (WH_FAST_LEVERS) drops
-# pair_bias_fuse and adds mask_at_mix_z8 and pair_block_lofi.
+# pair_bias_fuse and adds mask_at_mix_z8 and pair_block_lofi. Both Wormhole sets add trimul_t2pk and
+# trimul_ln_fused, and both add the WH_TOKEN_LEVERS.
 # OpenFold3's own --fast set names dit_fuse, edm_device, ws_l1dest, and dit_kc, dit_mask16, triatt_hifi2, ws_psilu and dit_mask8 (Wormhole),
 # graded on OpenFold3 / OpenBind-0, and the bit-exact triatt_ln (openfold3_fold.FAST_LEVERS).
 # ref_memo is host featurisation, OpenFold3 / OpenBind-0 only: one reference conformer per residue type
@@ -1221,7 +1223,7 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
 # trunk_trace changes no arithmetic -- a replay is the captured program on new input-buffer contents --
 # so it owes a digest comparison rather than a fold grade. It is named here so that it stays out of
 # every shared --fast set until RFD4's own set asks for it.
-UNGRADED_LEVERS = frozenset({"atom_mod", "trimul_t1_b8b", "triatt_tail_pg", "trimul_t1b8_near", "pwa_mm_hifi3", "atom_ws", "atom_gres", "trunk_trace", "triatt_tail_zt", "triatt_sdpa_tail", "triatt_head_groups", "triatt_tail_free", "dit_z16", "dit_bf16", "atom_kvcat", "bres_ta_hifi3", "pz_device", "trimul_b8in", "inproj_k6", "inproj_split", "dit_bpad", "atom_mm16", "triatt_tail_bias", "dit_cond_hifi2", "ws_ln", "dit_fuse",
+UNGRADED_LEVERS = frozenset({"trimul_t2pk", "trimul_ln_fused", "trimul_t1_b8b", "atom_mod", "triatt_tail_pg", "trimul_t1b8_near", "pwa_mm_hifi3", "atom_ws", "atom_gres", "trunk_trace", "triatt_tail_zt", "triatt_sdpa_tail", "triatt_head_groups", "triatt_tail_free", "dit_z16", "dit_bf16", "atom_kvcat", "bres_ta_hifi3", "pz_device", "trimul_b8in", "inproj_k6", "inproj_split", "dit_bpad", "atom_mm16", "triatt_tail_bias", "dit_cond_hifi2", "ws_ln", "dit_fuse",
                              "pair_mm", "ref_memo", "trimul_t2m", "edm_device", "ws_l1acc", "pib_where", "relp_host", "trimul_t2w",
                              "narrow_bw16", "ws_l1dest", "trimul_gin_hifi2", "trimul_gin_b8",
                              "ef2_bit_draw", "ef2_pair_init", "ef2_lm_combine",
@@ -13105,6 +13107,21 @@ class TriangleMultiplication(Module):
                             t2m_pending = (x_chunk, c_done, back_mc)
                             c_done += int(x_chunk.shape[1])
                             continue
+                        t2_stream = (stream32 is not None and not add_to_input and self.p_out_bias is None
+                                     and not ops.taping())
+                        if (c_done == 0 and int(x_chunk.shape[1]) == self._hidden and lever("trimul_t2pk")
+                                and x_chunk.dtype == x_out.dtype
+                                and g_out_fused is not None   # T2PK is the plain form, not GATE
+                                and (t2_stream or self._t2_serves(g_out_fused, x_norm_in, H, add_to_input))
+                                and _trimul_tail.t2pk_preflight(
+                                    x_chunk, x_out, self._hidden // 32, int(self.out_p_weight.shape[-1]) // 32,
+                                    tuple(COMPUTE_GRID_MAIN), g_out_fused, stream32 if t2_stream else x_in,
+                                    copy=None if (not t2_stream or stream32 is x_in) else x_in,
+                                    record=True) is None):
+                            # T2PK re-tiles the whole hidden where it lies; the move happens only if T2 declines.
+                            t2m_pending = (x_chunk, c_done, back_mc, "pk")
+                            c_done += int(x_chunk.shape[1])
+                            continue
                         if (c_done + int(x_chunk.shape[1]) == self._hidden and not back_ln_skip
                                 and _back_ln.eligible(x_chunk, x_out, c_done)):
                             # The last chunk's move also writes the output norm (back_ln.py).
@@ -13407,11 +13424,19 @@ class TriangleMultiplication(Module):
             x_cm = None
 
         def t2m_flush():
-            """The move T2m skipped, for every route but T2m itself."""
+            """The move T2m (or T2PK) skipped, for every route but T2m (T2PK) itself."""
             nonlocal t2m_pending
             if t2m_pending is not None:
                 _reblock.reblock_permute_back(t2m_pending[0], t2m_pending[2], out=x_out,
                                               c_off=t2m_pending[1])
+                t2m_done()
+
+        def t2m_pk():
+            return t2m_pending is not None and t2m_pending[3:] == ("pk",)
+
+        def t2m_done():
+            nonlocal t2m_pending
+            if t2m_pending is not None:
                 ttnn.deallocate(t2m_pending[0])
                 t2m_pending = None
         if rows_tail:
@@ -13447,15 +13472,21 @@ class TriangleMultiplication(Module):
             x_norm_in = None
         if (stream32 is not None and g_out_fused is not None and not x_normed and not add_to_input
                 and self.p_out_bias is None and not ops.taping()):
-            t2m_flush()
             fused = None
-            for st in ((stats_out, None) if stats_out is not None and stream32 is x_in else (None,)):
-                fused = _trimul_tail.fused_tail_ln(
-                    x, self.out_norm_weight, self.out_norm_bias, self.out_p_weight, g_out_fused, stream32,
-                    _mm_generic.ckc_args(self.compute_kernel_config), tuple(COMPUTE_GRID_MAIN),
-                    copy=None if stream32 is x_in else x_in, stream16=stream32 is x_in, stats=st)
+            for pk in ((True, False) if t2m_pk() else (False,)):
+                if not pk:
+                    t2m_flush()
+                for st in ((stats_out, None) if stats_out is not None and stream32 is x_in else (None,)):
+                    fused = _trimul_tail.fused_tail_ln(
+                        x, self.out_norm_weight, self.out_norm_bias, self.out_p_weight, g_out_fused, stream32,
+                        _mm_generic.ckc_args(self.compute_kernel_config), tuple(COMPUTE_GRID_MAIN),
+                        copy=None if stream32 is x_in else x_in, stream16=stream32 is x_in, stats=st,
+                        xcm=t2m_pending[0] if pk else None)
+                    if fused is not None:
+                        self.stats_written = st is not None
+                        break
                 if fused is not None:
-                    self.stats_written = st is not None
+                    t2m_done()
                     break
             if fused is not None:
                 ttnn.deallocate(x)
@@ -13478,10 +13509,12 @@ class TriangleMultiplication(Module):
             t2_wg = self.g_out_weight if t2_gate else None
             fused = None
             if t2m_pending is not None:
-                fused = _trimul_tail.fused_tail_ln(x, *t2_args, wg=t2_wg, moved=t2m_pending[:2])
+                if t2m_pk():
+                    fused = _trimul_tail.fused_tail_ln(x, *t2_args, wg=t2_wg, xcm=t2m_pending[0])
+                else:
+                    fused = _trimul_tail.fused_tail_ln(x, *t2_args, wg=t2_wg, moved=t2m_pending[:2])
                 if fused is not None:
-                    ttnn.deallocate(t2m_pending[0])
-                    t2m_pending = None
+                    t2m_done()
             t2m_flush()
             if fused is None:
                 fused = _trimul_tail.fused_tail_ln(x, *t2_args, wg=t2_wg)
