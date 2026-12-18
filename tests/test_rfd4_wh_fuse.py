@@ -71,3 +71,43 @@ def test_t2pk_l1_accounting_352_b4_fits_wormhole():
         psig=2, ln_batch=True, stats=False, pk_in=2,
     )
     assert cb_bytes <= wh_limit, f"352 b4 T2PK Mb=2 + ln_batch CB bytes {cb_bytes} > WH limit {wh_limit}"
+
+
+def test_t2pk_preflight_avoids_memory_view_and_gates_shapes(monkeypatch):
+    ttnn = pytest.importorskip("ttnn")
+
+    class FakeTensor:
+        def __init__(self, shape, dtype):
+            self.shape = shape
+            self.padded_shape = shape
+            self.dtype = dtype
+            self.layout = ttnn.TILE_LAYOUT
+
+        def memory_config(self):
+            return ttnn.DRAM_MEMORY_CONFIG
+
+    monkeypatch.setattr(T, "_l1_bank_bytes", lambda: 1_499_136)
+    monkeypatch.setattr(T, "is_wormhole", lambda: True)
+    monkeypatch.setattr(TT, "T2PK_MB", None)
+    monkeypatch.setattr(TT, "_cb_room", lambda _tt: (_ for _ in ()).throw(AssertionError("must not call _cb_room")))
+
+    with T.lever_scope(frozenset({"trimul_t2pk", "trimul_t2_psig", "trimul_sig6"})):
+        # 352 b4 bfp8 x -> passes preflight
+        xcm4 = FakeTensor([4, 256, 352, 352], ttnn.bfloat8_b)
+        x4 = FakeTensor([4, 352, 352, 256], ttnn.bfloat8_b)
+        g4 = FakeTensor([4, 352, 352, 384], ttnn.bfloat8_b)
+        z4 = FakeTensor([4, 352, 352, 384], ttnn.bfloat16)
+        assert TT.t2pk_preflight(xcm4, x4, 8, 12, (8, 9), g4, z4) is None
+        # 352 b1 bf16 x -> declines on balance in pure host check (no get_memory_view)
+        xcm1 = FakeTensor([1, 256, 352, 352], ttnn.bfloat16)
+        x1 = FakeTensor([1, 352, 352, 256], ttnn.bfloat16)
+        g1 = FakeTensor([1, 352, 352, 384], ttnn.bfloat8_b)
+        z1 = FakeTensor([1, 352, 352, 384], ttnn.bfloat16)
+        assert TT.t2pk_preflight(xcm1, x1, 8, 12, (8, 9), g1, z1) == "balance"
+        # 512 b1 bf16 x (256 units, bal=0.889) -> declines on l1 in pure host check
+        xcm5 = FakeTensor([1, 256, 512, 512], ttnn.bfloat16)
+        x5 = FakeTensor([1, 512, 512, 256], ttnn.bfloat16)
+        g5 = FakeTensor([1, 512, 512, 384], ttnn.bfloat8_b)
+        z5 = FakeTensor([1, 512, 512, 384], ttnn.bfloat16)
+        assert TT.t2pk_preflight(xcm5, x5, 8, 12, (8, 9), g5, z5) == "l1"
+
