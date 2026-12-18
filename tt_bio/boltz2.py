@@ -298,6 +298,14 @@ WH_LEVERS_FAST = LEVERS_FAST | {"triatt_ln", "apb_ln", "dit_cond_jit", "trimul_s
 # [-0.0143, +0.0077], CA-lDDT +0.0004 [-0.0002, +0.0011], TM -0.0017 [-0.0065, +0.0015], pLDDT -0.0006 [-0.0018, +0.0007],
 # ipTM -0.0005 [-0.0429, +0.0373] (every 95 % CI covers 0), same-seed top pose median 1.011 A against 1.639 A seed floor,
 # docking 24/44 both arms, l512 CA-lDDT 0.781 vs A/A 0.757, 20/20 cross-chip CIF SHA-256 match (chips 20-21 vs 5,7).
+# dit_qsplit + dit_sdpa_rd + dit_sig_cons + dit_sig_bf16 (bit-exact token-DiT levers, bzx-dit-roof, 2026-12-18):
+# dit_qsplit picks q=128 on 64 cores at B=1 512 aa (no-op at B=5/8); dit_sdpa_rd sets NO_Q_SUBBLOCK_PUSH=1 and
+# READER_BARRIER_T=8 on L1 QKV so Q @ K0^T overlaps the DRAM mask fetch; dit_sig_cons applies the AdaLN hoist
+# sigmoid inside ln_split.adaln using the exact bf16 SFPU routine (overlapped with variance all-gather);
+# dit_sig_bf16 runs the output-gate hoist sigmoid with deeper CBs (GRAN=8, DEPTH=8). Clean benchlocked traced ABBA
+# on cdk2x2_512 (qb2 card 0, n=6, AICLK medians 1325 on / 1334 off, min 1225 MHz): -0.220 s/fold paired median
+# (6/6 pairs negative, steady-state 5.211 -> 4.995 s), 12/12 warm folds bit-exact CIF SHA-256 89d30e30138ad90c;
+# individually SDPA-ZONE -0.163 s (AICLK 1315/1334) and D3b -0.067 s (AICLK 1325/1334), both bit-exact.
 BH_LEVERS_NORMAL = LEVERS_NORMAL | {"triatt_tail", "adaln_mod", "transition_ws", "ws_resid", "atom_l1", "dit_qkvf",
                                    "dit_qkvf_h4", "trimul_t2", "trimul_t2_psig", "trimul_sig6", "atom_kvw",
                                    "trimul_x8", "pair_x8t", "triatt_k1", "triatt_ln", "trimul_t1", "trimul_t1_psig",
@@ -307,7 +315,7 @@ BH_LEVERS_NORMAL = LEVERS_NORMAL | {"triatt_tail", "adaln_mod", "transition_ws",
                                    "dit_gres_n3", "dit_qbox", "dit_shard", "dit_fc123g", "atom_mod", "dit_tl1",
                                    "dit_cond_l1", "dit_act_l1", "pair_ln", "pair_ln_hm", "apb_qkvf_bf16", "ie_dev",
                                    "dit_ew_f32", "dit_cond_sh8", "atom_trans_gres", "dit_bias8", "pair_trans_pb",
-                                   "diff_lanes"}
+                                   "diff_lanes", "dit_qsplit", "dit_sdpa_rd", "dit_sig_cons", "dit_sig_bf16"}
 # triatt_lofi is fast-only (2026-12-17): it is the whole of the drift that the 88-fold cropped-512 normal grade saw
 # between PR #53 and PR #74. Bisected by PR on 88 paired folds per arm (state/bzg/MAINGRADE.md): #65 TM -0.0032
 # [-0.0080, +0.0015] passes, #70 (the PR that put triatt_lofi in Blackhole normal) TM -0.0076 [-0.0148, -0.0013]
