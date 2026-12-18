@@ -52,6 +52,9 @@ def main():
     ap.add_argument("--atom-loop", dest="atom_loop", action="store_true",
                     help="loop the atom encoder/decoder per member, batch the token DiT only "
                          "(the shape a cross-target fold_many is forced into)")
+    ap.add_argument("--mps", type=int, default=None,
+                    help="max_parallel_samples; the default 5 chunks S=8 into 5+3 and caps the "
+                         "member axis below the width being priced")
     ap.add_argument("--reps", type=int, default=3)
     ap.add_argument("--out", required=True, type=Path)
     ap.add_argument("--tree", type=Path, default=None)   # the shared .33 lane passes it
@@ -72,6 +75,12 @@ def main():
         if mgd:
             os.environ["TT_MESH_GRAPH_DESC_PATH"] = mgd
     B.SAMPLING_STEPS = _resolve_sampling_steps(None, "openfold3")
+    if a.mps:
+        # fold() reads this as a module global when the caller passes none, and build_fold does
+        # not expose it. Setting it here keeps all S members in ONE diffusion-module call, which
+        # is the width the member axis is being measured at; left at 5, S=8 would silently be
+        # two chunks and read back as a width-5 result.
+        F.DEFAULT_MAX_PARALLEL_SAMPLES = a.mps
     fx = TREE / "perf" / "size512" / "fixtures"
     one_fold = B.build_fold("openfold3", TREE / ".msa_xmodel_openfold3_512",
                             fx / "cdk2x2_512.yaml", fx / "cdk2x2_512.a3m",
@@ -253,7 +262,7 @@ def main():
         dm._denoise_samples = orig
     cs = clk.summary().get(0) or {}
     res = {"fast": a.fast, "samples": a.samples, "unshared": a.unshared,
-           "atom_loop": a.atom_loop,
+           "atom_loop": a.atom_loop, "mps": a.mps,
            "member_cond": a.member_cond, "stack_arg": a.stack,
            "stacked": sorted(k for k, v in stacked.items()
                              if k != "src" and hasattr(v, "shape") and int(v.shape[0]) > 1),
