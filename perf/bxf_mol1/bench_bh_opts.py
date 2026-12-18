@@ -38,8 +38,7 @@ def to_tt(t, dt=ttnn.bfloat16, mc=ttnn.DRAM_MEMORY_CONFIG):
 def timed(fn, reps=12):
     fn()
     ttnn.synchronize_device(dev)
-    _c = [int(os.environ.get("TT_VISIBLE_DEVICES", "0").split(",")[0])]
-    with clocksample.during(chips=_c, period=0.05) as clk:
+    with clocksample.during(period=0.05) as clk:
         ttnn.synchronize_device(dev)
         t0 = time.perf_counter()
         for _ in range(reps):
@@ -115,9 +114,7 @@ for C, ncalls, use_ws in [(320, 1600, False), (448, 480, True)]:
         try:
             outs = run_t1(**kw)
             if outs is None:
-                with TT.levers(frozenset({"trimul_t2", "trimul_t2w", "trimul_t2_psig", "pair_x8t", "trimul_x8"})):
-                    why = T.t2_eligible(xin, ln_w, ln_b, wp, g_d, zt)
-                print(f"  C={C} {name:20s}: DECLINED why={why}", flush=True)
+                print(f"  C={C} {name:20s}: DECLINED", flush=True)
                 continue
             ttnn.synchronize_device(dev)
             a, b, go = ttnn.to_torch(outs[0]), ttnn.to_torch(outs[1]), ttnn.to_torch(outs[2])
