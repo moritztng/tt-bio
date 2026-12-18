@@ -258,3 +258,35 @@ def test_merge_conds_handles_non_sliceable_ttnn_shape(monkeypatch):
     assert tuple(merged["dit_block_biases"][0].shape) == (2, 16, 32, 32)
     assert b0_dev.freed and b1_dev.freed
     assert c0["dit_block_biases"] == [None, None]
+
+
+def test_rollout_ok_accepts_merged_cond_with_device_biases(monkeypatch):
+    import types
+    import tt_bio.protenix as px
+
+    class _FakeBias:
+        def __init__(self, st):
+            self._st = st
+
+        def storage_type(self):
+            return self._st
+
+    fake_ttnn = types.SimpleNamespace(
+        StorageType=types.SimpleNamespace(DEVICE="DEVICE", HOST="HOST"),
+    )
+    monkeypatch.setattr(px, "ttnn", fake_ttnn)
+
+    dm = object.__new__(px.DiffusionModule)
+    dm.device_dit = True
+    dm._atom_cond = lambda cond, **kw: None
+
+    merged_dev = {
+        "_members": 4,
+        "dit_block_biases": [_FakeBias("DEVICE"), _FakeBias("DEVICE")],
+    }
+    merged_parked = {
+        "_members": 4,
+        "dit_block_biases": [_FakeBias("DEVICE"), _FakeBias("HOST")],
+    }
+    assert dm.rollout_ok(merged_dev, 4) is True
+    assert dm.rollout_ok(merged_parked, 4) is False

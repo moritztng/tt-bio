@@ -108,7 +108,8 @@ def main() -> int:
     if a.mode == "parity":
         B = a.batch
         feats, chains, cspecs, bonds = state._opendde_inputs(tgt, job_cfg)
-        tr = bool(job_cfg.get("trace"))
+        tr = bool(W._protenix_trace(job_cfg) and W._protenix_region_reserved())
+        out["resolved_trace"] = tr
         n_step = job_cfg["sampling_steps"]
         n_cycles = job_cfg["recycling_steps"]
         with torch.no_grad():

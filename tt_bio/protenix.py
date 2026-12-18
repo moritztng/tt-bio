@@ -2257,9 +2257,9 @@ class DiffusionModule(_KeyedWeights):
 
     def rollout_ok(self, cond, M):
         """Whether `rollout_device` can run this fold: the traced path's own conditions (device DiT,
-        biases resident), one chunk of one target."""
+        biases resident), one chunk (single-target or merged multi-target batch)."""
         self._atom_cond(cond)
-        if not (self.device_dit and cond.get("dit_z") is not None) or "_members" in cond:
+        if not (self.device_dit and (cond.get("dit_z") is not None or "dit_block_biases" in cond)):
             return False
         if "dit_block_biases" not in cond:
             cond["dit_block_biases"] = self._dit_block_biases(
