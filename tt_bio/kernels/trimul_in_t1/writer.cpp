@@ -118,7 +118,7 @@ void kernel_main() {
             for (uint32_t il = 0; il < IL; ++il, page += St * Kt) {
                 cb_wait_front(xo_cb, Kt);
                 uint32_t r = get_read_ptr(xo_cb);
-                for (uint32_t dt = 0; dt < Kt; ++dt, r += TB) noc_async_write_page(page + dt, oxn, r);
+                for (uint32_t dt = 0, xtb = get_tile_size(xo_cb); dt < Kt; ++dt, r += xtb) noc_async_write_page(page + dt, oxn, r);
                 noc_async_writes_flushed();
                 cb_pop_front(xo_cb, Kt);
             }

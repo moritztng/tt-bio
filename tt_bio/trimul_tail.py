@@ -1977,6 +1977,7 @@ T1_H_OUTER = False                # A/B knob: decode unit h outer (u -> b, h, xt
 T1_GATH_WR = False                # A/B knob: dual-cmd-buf non-posted TRID=1 local L1 write gather
 T1_B8 = 0                         # bench knob: a and b as bfp8 (lever trimul_t1b8 in a model)
 T1_B8_IL16 = 0                    # bench knob: bfp8 a / b also at 16-row items (lever trimul_t1b8_il16)
+T1_XN8 = 0                        # bench knob: the channel-group plans store xn as bfp8 (half the xn write + re-reads)
 T1_C256 = 0                       # bench knob: the c_z 256 / 384 plans without their levers
 # Output tiles T1's writer gathers per read barrier (a divisor of 32) by plan key, where L1 holds the staging
 # (2 * NB tiles); else gin_moved's GIN_MOVE_NB. An int (bench knob) applies to every key. T1 at RFD4's key is bound by
@@ -2449,6 +2450,9 @@ def _build_t1(x, ln_w, ln_b, wpT, wgT, wgo, outs, grid, ckc, mask, eps, il, nb, 
         if opt_nostall:
             abl.append(("T1_PSIG_NOSTALL", "1"))
     xout, pre = [("T1XOUT", "1")] if ln1 == 1 else [], [("T1PRE", "1")] if ln1 == 2 else []
+    xn8 = bool(ln1 and xn is not None and xn.dtype == ttnn.bfloat8_b)
+    if xn8 and ln1 == 1:
+        xout.append(("T1X8", "1"))
     if pair:
         abl.append(("T1PAIR", "1"))
     sp = [("T1SPLIT", "1"), ("T1ZPRE", str(int(opt_zpre))), ("T1ZIL", str(opt_zil))] if split else []
@@ -2485,6 +2489,7 @@ def _build_t1(x, ln_w, ln_b, wpT, wgT, wgo, outs, grid, ckc, mask, eps, il, nb, 
     g8 = outs[2].dtype == ttnn.bfloat8_b
     cbs = ([_cb_fmt(i, core_grid, t, ttnn.bfloat8_b)
             if t1_cb_b8(i, w8, b8) or (g8 and i == 19) or (i == 7 and x.dtype == ttnn.bfloat8_b)
+            or (xn8 and ((ln1 == 1 and i == 20) or (ln1 == 2 and i == 1)))
             else _cb(i, core_grid, t) for i, t in bf]
            + [_cb_fmt(i, core_grid, t, ttnn.float32) for i, t in f32])
     return {"kernels": [reader, writer, compute], "cbs": cbs, "mc": mc, "sems": sems}
@@ -2673,7 +2678,7 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
     xn = None
     if T1_LN1 and groups > 1:
         try:
-            xn = alloc(shp)
+            xn = alloc(shp, ttnn.bfloat8_b if T1_XN8 else ttnn.bfloat16)
         except RuntimeError as exc:
             if not is_alloc_refusal(exc):
                 raise
@@ -2690,7 +2695,8 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
         row_stats = stats if ln1 != 2 else None
         launch_key = key + (g, ln1, lay[g], ln_w.memory_config().buffer_type, ln_b.memory_config().buffer_type,
                             str(row_stats.memory_config()) if row_stats is not None else None,
-                            device.id() if (mcast and device is not None) else None)
+                            device.id() if (mcast and device is not None) else None,
+                            str(xn.dtype) if xn is not None else None)
         entry = _CACHE.get(launch_key)
         if pair and g:
             outs[:2] = a_b()

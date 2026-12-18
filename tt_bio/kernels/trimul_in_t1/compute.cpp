@@ -133,7 +133,13 @@ ALWI void layer_norm_row(uint32_t il) {
         cb_reserve_back(xo_cb, Kt);
         ln_prologue::layer_norm_row<LnCbs>(xn_cb, [il](uint32_t i) {
             pack_tile<true>(0, xn_cb, i * IL + il);
+#ifdef T1X8
+            pack_reconfig_data_format(xn_cb, xo_cb);   // xn stored bfp8 for the later groups (trimul_tail.T1_XN8)
             pack_tile<true>(0, xo_cb, i);
+            pack_reconfig_data_format(xo_cb, xn_cb);
+#else
+            pack_tile<true>(0, xo_cb, i);
+#endif
         });
         cb_push_back(xo_cb, Kt);
     } else {
