@@ -30,8 +30,8 @@ FAST_GROUP_ARMS: list[tuple[str, str, dict[str, str]]] = [
     ("f_ref_memo",     "+ref_memo", {}),
     ("f_dit_shoist",   "+dit_shoist", {}),
     ("f_dit_stack",    "+dit_shoist,+dit_hifi2,+dit_sdpa_rd,+dit_kv_res,+dit_kl1", {}),
-    ("f_triatt_tail",  "+triatt_sdpa_tail,+triatt_k1,+triatt_tail_t_pipe", {}),
-    ("f_triatt_lofi",  "+triatt_sdpa_tail,+triatt_k1,+triatt_tail_t_pipe,+triatt_lofi_sn", {}),
+    ("f_triatt_tail",  "+triatt_sdpa_tail,+triatt_sdpa_f32s,+triatt_k1,+triatt_tail_t_pipe", {}),
+    ("f_triatt_lofi",  "+triatt_sdpa_tail,+triatt_sdpa_f32s,+triatt_k1,+triatt_tail_t_pipe,+triatt_lofi_sn", {}),
     ("f_trans_pb",     "+pair_trans_pb,+ws_lut2,+ws_resid,+transition_b8,+pair_ln", {}),
     ("f_trimul_t12",   "+trimul_t1_psig,+trimul_t2_psig,+trimul_t1_hrr,+trimul_t2fold,+trimul_bres_bh,+trimul_gin_hifi2_sn,+opm_b8", {}),
     ("f_trimul_x8",    "-trimul_t2cm,+pair_x8t,+trimul_x8,+trimul_t1_psig,+trimul_t2_psig,+trimul_t1_hrr,+trimul_bres_bh,+trimul_gin_hifi2_sn,+opm_b8", {}),
@@ -89,13 +89,21 @@ def _run_one(args: argparse.Namespace) -> None:
 
         if i == 0 and isinstance(m, dict):
             plddt = m.get("plddt", m.get("complex_plddt"))
-            cif_sha = str(m.get("cif_sha256") or "")[:16]
+            sha = m.get("cif_sha256")
+            if isinstance(sha, dict):          # {"cdk2x2_512.cif": "924bef520d402973"} (tt_baseline)
+                sha = next(iter(sha.values()), "")
+            cif_sha = str(sha or "")[:16]
             if not cif_sha:
                 cif_path = m.get("cif") or m.get("cif_path") or m.get("path")
                 if cif_path and Path(cif_path).exists():
                     cif_sha = hashlib.sha256(Path(cif_path).read_bytes()).hexdigest()[:16]
 
         cs = clk.summary().get(0) or {}
+        try:
+            from tt_bio import triatt_sdpa_tail as _tst
+            sdpa_tail_stats = list(_tst.STATS)
+        except Exception:
+            sdpa_tail_stats = None
         folds.append({
             "wall_s": round(wall_s, 4),
             "fold_s": round(float(fold_s), 4),
@@ -104,6 +112,7 @@ def _run_one(args: argparse.Namespace) -> None:
             "aiclk_median": cs.get("median"),
             "aiclk_min": cs.get("min"),
             "aiclk_n": cs.get("n", 0),
+            "sdpa_tail_served_declined": sdpa_tail_stats,
         })
 
     walls = [f["wall_s"] for f in folds]
@@ -124,6 +133,7 @@ def _run_one(args: argparse.Namespace) -> None:
         "aiclk_median": round(statistics.median(clks), 1) if clks else None,
         "aiclk_min": min((f["aiclk_min"] for f in folds if f["aiclk_min"] is not None), default=None),
         "cif_sha": cif_sha,
+        "sdpa_tail_served_declined": folds[-1].get("sdpa_tail_served_declined"),
         "plddt": plddt,
         "folds": folds,
     }
