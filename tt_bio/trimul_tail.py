@@ -1383,10 +1383,10 @@ def _build_t2(x, ln_w, ln_b, wp, g, resid, grid, ckc, block, eps, wg=None, moved
     acc = lambda t: list(ttnn.TensorAccessorArgs(t).get_compile_time_args())
     src = ttnn.KernelDescriptor.SourceType.FILE_PATH
     d = KERNEL_DIR.parent / "trimul_tail_res"
-    ln_fused = bool(T2_LN_FUSED and not gate and not fold and moved is None and not EXTRA and stats is None)
+    ln_fused = int(T2_LN_FUSED) if (T2_LN_FUSED and not gate and not fold and moved is None and not EXTRA and stats is None) else 0
     ln_batch = bool((ln_batch or ln_fused) and (Mb > 1 or ln_fused) and not gate and not fold and moved is None and not EXTRA and stats is None)
     if ln_fused:
-        defines = defines + [("T2_LN_FUSED", "1"), ("T2_LN_EPS", f"0x{eps_bits:08x}u")]
+        defines = defines + [("T2_LN_FUSED", str(ln_fused)), ("T2_LN_EPS", f"0x{eps_bits:08x}u")]
     if moved is None:
         reader = ttnn.KernelDescriptor(
             kernel_source=str(d / "reader_ln.cpp"), source_type=src, core_ranges=core_grid,
@@ -1652,7 +1652,7 @@ def fused_tail_ln(x, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None, mov
     spec = lambda t: (str(t.padded_shape), str(t.dtype), str(t.memory_config()))
     key = ("t2", spec(x), spec(wp), spec(g), str(resid.dtype), spec(ln_w), spec(ln_b), wg is not None, tuple(grid),
            tuple(str(c) for c in ckc), float(eps), _sigpoly(True),
-           RNE, RES_RNE, T2_ABL, psig, _t2_psig_first(psig), ln_batch, bool(T2_LN_FUSED), int(T2_LN_BLK), pace,
+           RNE, RES_RNE, T2_ABL, psig, _t2_psig_first(psig), ln_batch, int(T2_LN_FUSED), int(T2_LN_BLK), pace,
            T2_DMABL, T2_GROW, T2_S1K, T2_SBIG, T2_SSTR, _t2_zw(kt, nt, x), tuple(block),
            None if moved is None else (spec(moved[0]), moved[1], P), fold, copy is not None,
            _t2_mcast(kt, nt, wg is not None, 0, grid, _rows(x)), str(t2_mm_fid(kt, nt, wg is not None)), stats is not None,
@@ -2596,7 +2596,7 @@ def _build_t1(x, ln_w, ln_b, wpT, wgT, wgo, outs, grid, ckc, mask, eps, il, nb, 
     if ln_mb:
         abl.append(("T1_LN_BATCH", str(ln_mb)))
     if T1_LN_FUSED and ln1 != 2:
-        abl.append(("T1_LN_FUSED", "1"))
+        abl.append(("T1_LN_FUSED", str(int(T1_LN_FUSED))))
         abl.append(("T1_LN_EPS", f"0x{eps_bits:08x}u"))
     if opt_ho:
         abl.append(("T1_H_OUTER", "1"))
@@ -2824,7 +2824,7 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
            tuple(str(c) for c in ckc), mask is not None, float(eps), sp_sig, RNE, nb,
            T1_RB, T1_SBW, T1_ABL, _t1_psig(), bool(T1_PSIG_FIRST), t1_opts,
            b8, il, w8, split, mcast, g8, gm, fg,
-           T1_LN_BLK, bool(T1_LN_FUSED), pair, stats is not None, T1_STATS_RND)
+           T1_LN_BLK, int(T1_LN_FUSED), pair, stats is not None, T1_STATS_RND)
     lay = t1_layout(pkey, w8, not pair and (T1_LNPASS or _lever("trimul_t1_lnpass")), il, mask is not None, nb,
                     None if pair else t1_regroup(pkey, w8, il, mask is not None, nb))
     if T1_NOG:

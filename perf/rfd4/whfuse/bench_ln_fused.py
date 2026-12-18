@@ -116,17 +116,22 @@ for B in (4, 1):
 
     if B == 4:
         ARMS = [
-            ("seq_base", {"T2_SBW": 1, "T2_PSIG_FIRST": False, "T2_LN_BATCH": False, "T2_LN_BLK": 1, "T2_LN_FUSED": False, "T2_ZW": False}, False, 1),
-            ("seq_best", {"T2_SBW": 4, "T2_PSIG_FIRST": True, "T2_LN_BATCH": True, "T2_LN_BLK": 1, "T2_LN_FUSED": False, "T2_ZW": False}, False, 4),
-            ("seq_fused", {"T2_SBW": 4, "T2_PSIG_FIRST": True, "T2_LN_BATCH": True, "T2_LN_BLK": 1, "T2_LN_FUSED": True, "T2_ZW": False}, False, 4),
-            ("pk_mb2_lnb", {"T2_SBW": 4, "T2_PSIG_FIRST": True, "T2_LN_BATCH": True, "T2_LN_BLK": 1, "T2_LN_FUSED": False, "T2_ZW": False, "T2PK_MB": 2, "T2PK_IN": 2}, True, 1),
-            ("pk_mb2_fused", {"T2_SBW": 4, "T2_PSIG_FIRST": True, "T2_LN_BATCH": True, "T2_LN_BLK": 1, "T2_LN_FUSED": True, "T2_ZW": False, "T2PK_MB": 2, "T2PK_IN": 2}, True, 1),
+            ("seq_base", {"T2_SBW": 1, "T2_PSIG_FIRST": False, "T2_LN_BATCH": False, "T2_LN_BLK": 1, "T2_LN_FUSED": 0, "T2_ZW": False}, False, 1),
+            ("seq_best", {"T2_SBW": 4, "T2_PSIG_FIRST": True, "T2_LN_BATCH": True, "T2_LN_BLK": 1, "T2_LN_FUSED": 0, "T2_ZW": False}, False, 4),
+            ("seq_f1", {"T2_SBW": 4, "T2_PSIG_FIRST": True, "T2_LN_BATCH": True, "T2_LN_BLK": 1, "T2_LN_FUSED": 1, "T2_ZW": False}, False, 4),
+            ("seq_f2", {"T2_SBW": 4, "T2_PSIG_FIRST": True, "T2_LN_BATCH": True, "T2_LN_BLK": 1, "T2_LN_FUSED": 2, "T2_ZW": False}, False, 4),
+            ("seq_f3", {"T2_SBW": 4, "T2_PSIG_FIRST": True, "T2_LN_BATCH": True, "T2_LN_BLK": 1, "T2_LN_FUSED": 3, "T2_ZW": False}, False, 4),
+            ("pk_mb2_lnb", {"T2_SBW": 4, "T2_PSIG_FIRST": True, "T2_LN_BATCH": True, "T2_LN_BLK": 1, "T2_LN_FUSED": 0, "T2_ZW": False, "T2PK_MB": 2, "T2PK_IN": 2}, True, 1),
+            ("pk_mb2_f1", {"T2_SBW": 4, "T2_PSIG_FIRST": True, "T2_LN_BATCH": True, "T2_LN_BLK": 1, "T2_LN_FUSED": 1, "T2_ZW": False, "T2PK_MB": 2, "T2PK_IN": 2}, True, 1),
+            ("pk_mb2_f2", {"T2_SBW": 4, "T2_PSIG_FIRST": True, "T2_LN_BATCH": True, "T2_LN_BLK": 1, "T2_LN_FUSED": 2, "T2_ZW": False, "T2PK_MB": 2, "T2PK_IN": 2}, True, 1),
+            ("pk_mb2_f3", {"T2_SBW": 4, "T2_PSIG_FIRST": True, "T2_LN_BATCH": True, "T2_LN_BLK": 1, "T2_LN_FUSED": 3, "T2_ZW": False, "T2PK_MB": 2, "T2PK_IN": 2}, True, 1),
         ]
     else:
         ARMS = [
-            ("seq_base", {"T2_SBW": 1, "T2_PSIG_FIRST": False, "T2_LN_BATCH": False, "T2_LN_BLK": 1, "T2_LN_FUSED": False, "T2_ZW": False}, False, 1),
-            ("seq_best", {"T2_SBW": 4, "T2_PSIG_FIRST": True, "T2_LN_BATCH": False, "T2_LN_BLK": 4, "T2_LN_FUSED": False, "T2_ZW": False}, False, 4),
-            ("seq_fused", {"T2_SBW": 4, "T2_PSIG_FIRST": True, "T2_LN_BATCH": True, "T2_LN_BLK": 1, "T2_LN_FUSED": True, "T2_ZW": False}, False, 4),
+            ("seq_base", {"T2_SBW": 1, "T2_PSIG_FIRST": False, "T2_LN_BATCH": False, "T2_LN_BLK": 1, "T2_LN_FUSED": 0, "T2_ZW": False}, False, 1),
+            ("seq_best", {"T2_SBW": 4, "T2_PSIG_FIRST": True, "T2_LN_BATCH": False, "T2_LN_BLK": 4, "T2_LN_FUSED": 0, "T2_ZW": False}, False, 4),
+            ("seq_f1", {"T2_SBW": 4, "T2_PSIG_FIRST": True, "T2_LN_BATCH": True, "T2_LN_BLK": 1, "T2_LN_FUSED": 1, "T2_ZW": False}, False, 4),
+            ("seq_f2", {"T2_SBW": 4, "T2_PSIG_FIRST": True, "T2_LN_BATCH": True, "T2_LN_BLK": 1, "T2_LN_FUSED": 2, "T2_ZW": False}, False, 4),
         ]
 
     rec = {"kind": "t2", "n": n, "batch": B, "parity": {}, "ms": {}}
@@ -141,14 +146,23 @@ for B in (4, 1):
             ttnn.deallocate(z)
             if ref is None:
                 ref = ht
-            rec["parity"][name] = {
+            diff = (ref.float() - ht.float()).abs()
+            mx = float(diff.max())
+            p = {
                 "bit_equal": bool(torch.equal(ref, ht)),
-                "max_abs": round(float((ref.float() - ht.float()).abs().max()), 6),
+                "max_abs": round(mx, 6),
                 "rel_rms_fp64": rel_rms(ht, ref64),
             }
+            if mx > 0.1:
+                idx = int(diff.argmax())
+                coords = list(torch.unravel_index(torch.tensor(idx), diff.shape))
+                coords = [int(c) for c in coords]
+                p["worst"] = {"coords": coords, "ref": float(ref[tuple(coords)]), "ht": float(ht[tuple(coords)]),
+                              "gt_0p1": int((diff > 0.1).sum())}
+            rec["parity"][name] = p
         z = up(zh)
         ms = {name: [] for name, *_ in ARMS}
-        with clocksample.during(period=0.5) as clk:
+        with clocksample.during(period=0.2) as clk:
             for r in range(A.rounds):
                 order = ARMS if r % 2 == 0 else list(reversed(ARMS))
                 for name, cfg, use_pk, wg in order:
@@ -209,19 +223,19 @@ for B, stats_list in ((4, (False, True)), (1, (False,))):
         st = stats_t if use_stats else None
         if not use_stats:
             ARMS = [
-                ("base", {"T1_LN_BLK": 1, "T1_PSIG_NOSTALL": False, "T1_LN_BATCH": False, "T1_LN_FUSED": False, "T1_RR": False, "T1_H_OUTER": False}),
-                ("ln4_ns", {"T1_LN_BLK": 4, "T1_PSIG_NOSTALL": True, "T1_LN_BATCH": False, "T1_LN_FUSED": False, "T1_RR": False, "T1_H_OUTER": False}),
-                ("fused_mb1", {"T1_LN_BLK": 4, "T1_PSIG_NOSTALL": True, "T1_LN_BATCH": False, "T1_LN_FUSED": True, "T1_RR": False, "T1_H_OUTER": False}),
-                ("mb2_only", {"T1_LN_BLK": 4, "T1_PSIG_NOSTALL": True, "T1_LN_BATCH": 2, "T1_LN_FUSED": False, "T1_RR": False, "T1_H_OUTER": False}),
-                ("fused_mb2", {"T1_LN_BLK": 4, "T1_PSIG_NOSTALL": True, "T1_LN_BATCH": 2, "T1_LN_FUSED": True, "T1_RR": False, "T1_H_OUTER": False}),
-                ("fused_mb2_rr", {"T1_LN_BLK": 4, "T1_PSIG_NOSTALL": True, "T1_LN_BATCH": 2, "T1_LN_FUSED": True, "T1_RR": True, "T1_H_OUTER": True}),
+                ("base", {"T1_LN_BLK": 1, "T1_PSIG_NOSTALL": False, "T1_LN_BATCH": False, "T1_LN_FUSED": 0, "T1_RR": False, "T1_H_OUTER": False}),
+                ("ln4_ns", {"T1_LN_BLK": 4, "T1_PSIG_NOSTALL": True, "T1_LN_BATCH": False, "T1_LN_FUSED": 0, "T1_RR": False, "T1_H_OUTER": False}),
+                ("f1_stats", {"T1_LN_BLK": 4, "T1_PSIG_NOSTALL": True, "T1_LN_BATCH": False, "T1_LN_FUSED": 1, "T1_RR": False, "T1_H_OUTER": False}),
+                ("f2_p4", {"T1_LN_BLK": 4, "T1_PSIG_NOSTALL": True, "T1_LN_BATCH": False, "T1_LN_FUSED": 2, "T1_RR": False, "T1_H_OUTER": False}),
+                ("f3_both", {"T1_LN_BLK": 4, "T1_PSIG_NOSTALL": True, "T1_LN_BATCH": False, "T1_LN_FUSED": 3, "T1_RR": False, "T1_H_OUTER": False}),
+                ("f1_rr_ho", {"T1_LN_BLK": 4, "T1_PSIG_NOSTALL": True, "T1_LN_BATCH": False, "T1_LN_FUSED": 1, "T1_RR": True, "T1_H_OUTER": True}),
             ]
         else:
             ARMS = [
-                ("base", {"T1_LN_BLK": 1, "T1_PSIG_NOSTALL": False, "T1_LN_BATCH": False, "T1_LN_FUSED": False, "T1_RR": False, "T1_H_OUTER": False}),
-                ("ln4_ns", {"T1_LN_BLK": 4, "T1_PSIG_NOSTALL": True, "T1_LN_BATCH": False, "T1_LN_FUSED": False, "T1_RR": False, "T1_H_OUTER": False}),
-                ("fused_st", {"T1_LN_BLK": 4, "T1_PSIG_NOSTALL": True, "T1_LN_BATCH": False, "T1_LN_FUSED": True, "T1_RR": False, "T1_H_OUTER": False}),
-                ("fused_st_rr", {"T1_LN_BLK": 4, "T1_PSIG_NOSTALL": True, "T1_LN_BATCH": False, "T1_LN_FUSED": True, "T1_RR": True, "T1_H_OUTER": True}),
+                ("base", {"T1_LN_BLK": 1, "T1_PSIG_NOSTALL": False, "T1_LN_BATCH": False, "T1_LN_FUSED": 0, "T1_RR": False, "T1_H_OUTER": False}),
+                ("ln4_ns", {"T1_LN_BLK": 4, "T1_PSIG_NOSTALL": True, "T1_LN_BATCH": False, "T1_LN_FUSED": 0, "T1_RR": False, "T1_H_OUTER": False}),
+                ("f2_st", {"T1_LN_BLK": 4, "T1_PSIG_NOSTALL": True, "T1_LN_BATCH": False, "T1_LN_FUSED": 2, "T1_RR": False, "T1_H_OUTER": False}),
+                ("f2_st_rr", {"T1_LN_BLK": 4, "T1_PSIG_NOSTALL": True, "T1_LN_BATCH": False, "T1_LN_FUSED": 2, "T1_RR": True, "T1_H_OUTER": True}),
             ]
 
         rec = {"kind": "t1", "n": n, "batch": B, "stats": use_stats, "parity": {}, "ms": {}}
