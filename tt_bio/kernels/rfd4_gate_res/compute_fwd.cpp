@@ -95,40 +95,73 @@ void kernel_main() {
         }
 
         if constexpr (DUAL) {
-            for (uint32_t j = 0; j < n; ++j) {
-                tile_regs_acquire();
-                if constexpr (BCAST_G) {
-                    reconfig_data_format(cb_ones, cb_g);
-                    mul_bcast_rows_init_short(cb_ones, cb_g);
-                    mul_tiles_bcast_rows(cb_ones, cb_g, 0, j, 0);
-                } else {
-                    reconfig_data_format_srca(cb_g);
-                    copy_tile_to_dst_init_short(cb_g);
-                    copy_tile(cb_g, j, 0);
-                }
-                if constexpr (MASKED) {
-                    reconfig_data_format(cb_h, cb_m);
-                    mul_bcast_cols_init_short(cb_h, cb_m);
-                    mul_tiles_bcast_cols(cb_h, cb_m, j, 0, 1);
-                } else {
-                    reconfig_data_format_srca(cb_h);
-                    copy_tile_to_dst_init_short(cb_h);
-                    copy_tile(cb_h, j, 1);
-                }
-                reconfig_data_format_srca(cb_x);
-                copy_tile_to_dst_init_short(cb_x);
-                copy_tile(cb_x, j, 2);  // DST 2 = x (fp32 exact)
+            if constexpr (!USE_SIGMOID && !MASKED && !BCAST_G) {
+                // Fast 2-tile FPU h*g + 2-row-pipelined SFPU add+RNE (bit-exact with fp32 mul+add).
+                for (uint32_t j = 0; j < n; j += 2) {
+                    const uint32_t m = (n - j >= 2) ? 2 : 1;
+                    tile_regs_acquire();
+                    reconfig_data_format(cb_h, cb_g);
+                    mul_tiles_init(cb_h, cb_g);
+                    for (uint32_t t = 0; t < m; ++t) {
+                        mul_tiles(cb_h, cb_g, j + t, j + t, t);
+                    }
+                    reconfig_data_format_srca(cb_x);
+                    copy_tile_to_dst_init_short(cb_x);
+                    for (uint32_t t = 0; t < m; ++t) {
+                        copy_tile(cb_x, j + t, 2 + t);
+                    }
+                    for (uint32_t t = 0; t < m; ++t) {
+                        gr_add_dual_tile<2>(t);
+                    }
+                    tile_regs_commit();
 
-                // Single fused SFPU pass: y = x + h * phi(g) -> DST 2 (fp32), DST 0 (RNE bf16)
-                gr_fwd_dual_tile<USE_SIGMOID != 0>(0);
-                tile_regs_commit();
+                    tile_regs_wait();
+                    pack_reconfig_data_format(cb_y);
+                    for (uint32_t t = 0; t < m; ++t) {
+                        pack_tile(2 + t, cb_y);
+                    }
+                    pack_reconfig_data_format(cb_lo);
+                    for (uint32_t t = 0; t < m; ++t) {
+                        pack_tile(t, cb_lo);
+                    }
+                    tile_regs_release();
+                }
+            } else {
+                for (uint32_t j = 0; j < n; ++j) {
+                    tile_regs_acquire();
+                    if constexpr (BCAST_G) {
+                        reconfig_data_format(cb_ones, cb_g);
+                        mul_bcast_rows_init_short(cb_ones, cb_g);
+                        mul_tiles_bcast_rows(cb_ones, cb_g, 0, j, 0);
+                    } else {
+                        reconfig_data_format_srca(cb_g);
+                        copy_tile_to_dst_init_short(cb_g);
+                        copy_tile(cb_g, j, 0);
+                    }
+                    if constexpr (MASKED) {
+                        reconfig_data_format(cb_h, cb_m);
+                        mul_bcast_cols_init_short(cb_h, cb_m);
+                        mul_tiles_bcast_cols(cb_h, cb_m, j, 0, 1);
+                    } else {
+                        reconfig_data_format_srca(cb_h);
+                        copy_tile_to_dst_init_short(cb_h);
+                        copy_tile(cb_h, j, 1);
+                    }
+                    reconfig_data_format_srca(cb_x);
+                    copy_tile_to_dst_init_short(cb_x);
+                    copy_tile(cb_x, j, 2);  // DST 2 = x (fp32 exact)
 
-                tile_regs_wait();
-                pack_reconfig_data_format(cb_y);
-                pack_tile(2, cb_y);
-                pack_reconfig_data_format(cb_lo);
-                pack_tile(0, cb_lo);
-                tile_regs_release();
+                    // Single fused SFPU pass: y = x + h * phi(g) -> DST 2 (fp32), DST 0 (RNE bf16)
+                    gr_fwd_dual_tile<USE_SIGMOID != 0>(0);
+                    tile_regs_commit();
+
+                    tile_regs_wait();
+                    pack_reconfig_data_format(cb_y);
+                    pack_tile(2, cb_y);
+                    pack_reconfig_data_format(cb_lo);
+                    pack_tile(0, cb_lo);
+                    tile_regs_release();
+                }
             }
         } else {
             // 2-tile DEST batching: DST[0..m-1] holds g -> u -> y, DST[2..2+m-1] holds h(*m) then x.

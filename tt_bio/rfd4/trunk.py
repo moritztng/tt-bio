@@ -320,10 +320,91 @@ def _tok_mm2d_linear(mod, x, w, bias=None, dtype=None, **kw):
     return ttnn.linear(x, w, bias=bias, dtype=dt, program_config=pc, compute_kernel_config=ckc)
 
 
+#: `[served, declined]` counters for `tok_min_mm` (WH per-shape minimal_matmul on token linears).
+TOK_MIN_MM_STATS = [0, 0]
+_TOK_MIN_MM_CFG_CACHE: dict = {}
+
+# Measured fastest WH (8x9, 72 cores) minimal_matmul blocks from c9_micro (336 b4 + 128 b8):
+# (kt, nt) -> (M_block, K_block, N_block, subblock_h, subblock_w, allow_f16_acc)
+_TOK_MIN_MM_WH = {
+    (24, 24): (8, 4, 4, 2, 2, False),   # attn_768 (o_proj / g_proj): f32 acc fastest (1.20x)
+    (24, 96): (4, 4, 6, 2, 2, True),    # qkvg_3072: 1.065x (1.35x vs split qkv + g)
+    (24, 128): (4, 4, 8, 2, 2, True),   # trans_up (768 -> 4096): 1.114x
+    (64, 24): (8, 4, 4, 2, 2, True),    # trans_dn (2048 -> 768): 1.126x
+    (8, 24): (4, 4, 4, 2, 2, True),     # scale (256 -> 768) fallback when tok_cond_bcast off
+    (8, 48): (4, 4, 6, 2, 2, True),     # adaln_pk (256 -> 1536) fallback when tok_cond_bcast off
+}
+
+
+def _tok_min_mm_linear(mod, x, w, bias=None, dtype=None, **kw):
+    """Run an untaped WH token-track linear on `minimal_matmul` for measured shapes, or return None."""
+    use_f16 = lever("tok_min_mm_f16")
+    if not (use_f16 or lever("tok_min_mm")) or ops.taping():
+        return None
+    if kw.get("activation") is not None or kw.get("memory_config") is not None:
+        return None
+    if (x.layout != ttnn.TILE_LAYOUT or w.layout != ttnn.TILE_LAYOUT
+            or x.is_sharded() or w.is_sharded() or len(w.shape) != 2):
+        TOK_MIN_MM_STATS[1] += 1
+        return None
+    dt = ttnn.bfloat16 if dtype is None else dtype
+    if x.dtype != ttnn.bfloat16 or dt != ttnn.bfloat16 or w.dtype not in (ttnn.bfloat16, ttnn.bfloat8_b):
+        return None
+    x_ps = [int(d) for d in x.padded_shape]
+    w_ps = [int(d) for d in w.padded_shape]
+    if [int(d) for d in x.shape] != x_ps or [int(d) for d in w.shape] != w_ps:
+        return None
+    m = math.prod(x_ps[:-1])
+    k = x_ps[-1]
+    n = w_ps[-1]
+    if m % 32 or k % 32 or n % 32:
+        return None
+    mt, kt, nt = m // 32, k // 32, n // 32
+    if mt < 8:
+        return None
+    dev = x.device()
+    g = dev.compute_with_storage_grid_size()
+    gx, gy = int(g.x), int(g.y)
+    if gx > 8:
+        return None
+    spec = _TOK_MIN_MM_WH.get((kt, nt))
+    if spec is None:
+        return None
+    mb, kb, nb, sh, sw, allow_f16 = spec
+    if mt < mb:
+        mb = 4 if mt >= 4 else 2
+        sh = min(sh, mb)
+    key = (mb, kb, nb, sh, sw, gx, gy)
+    cfg = _TOK_MIN_MM_CFG_CACHE.get(key)
+    if cfg is None:
+        cfg = _TOK_MIN_MM_CFG_CACHE[key] = ttnn.MinimalMatmulConfig(
+            M_block_size=mb, K_block_size=kb, N_block_size=nb,
+            subblock_h=sh, subblock_w=sw,
+            compute_with_storage_grid_size=ttnn.CoreCoord(gx, gy),
+        )
+    ckc = kw.get("compute_kernel_config", mod.compute_kernel_config)
+    if use_f16 and allow_f16 and getattr(ckc, "fp32_dest_acc_en", True):
+        ckc = type(ckc)(
+            math_fidelity=ckc.math_fidelity,
+            math_approx_mode=ckc.math_approx_mode,
+            fp32_dest_acc_en=False,
+            packer_l1_acc=ckc.packer_l1_acc,
+        )
+    x2d = x if len(x_ps) == 2 else ttnn.reshape(x, (m, k))
+    y2d = ttnn.experimental.minimal_matmul(
+        x2d, w, bias_tensor=bias, dtype=dt, compute_kernel_config=ckc, config=cfg,
+    )
+    TOK_MIN_MM_STATS[0] += 1
+    return y2d if len(x_ps) == 2 else ttnn.reshape(y2d, (*x_ps[:-1], n))
+
+
 class _TokLinMixin:
-    """Routes untaped token-track linears through `tok_mm2d` when enabled."""
+    """Routes untaped token-track linears through `tok_min_mm` / `tok_mm2d` when enabled."""
 
     def _lin(self, x, w, bias=None, dtype=None, **kw):
+        out = _tok_min_mm_linear(self, x, w, bias=bias, dtype=dtype, **kw)
+        if out is not None:
+            return out
         out = _tok_mm2d_linear(self, x, w, bias=bias, dtype=dtype, **kw)
         if out is not None:
             return out
@@ -415,9 +496,10 @@ class AdaptiveNorm(_TokLinMixin, Module):
         """`cn` is rms0(cond) when the caller already has it."""
         if packed_gb is not None:
             from .. import rms_adaln as _RA
-            all_gb, row_base, row_stride, col_off = packed_gb
-            out = _RA.rms_adaln_bcast(
-                x, all_gb, EPS, row_base=row_base, row_stride=row_stride, col_off=col_off,
+            all_ad_g, all_ad_b, row_base, row_stride, col_off = packed_gb
+            out = _RA.rms_adaln_bcast_sep(
+                x, all_ad_g, all_ad_b, EPS, row_base=row_base, row_stride=row_stride, col_off=col_off,
+                pre_sigmoid=True,
             )
             if out is not None:
                 return _mul_mask(out, mask)
@@ -725,11 +807,29 @@ class PairBiasAttention(_TokLinMixin, Module):
         # Keep float32 Q/K/V projections on the precise HiFi4 config when attn_fp32 is on.
         self.qkv_ckc = ckc if ad == ttnn.float32 else self.wckc
         qd = wd if ad == self.dtype else ad
-        if lever("tok_qkv_packed") and not ops.taping():
+        self.qkvg_w = self.qkvg_b = None
+        if lever("tok_qkvg_packed") and not ops.taping() and ad == self.dtype:
+            qkvg_w = torch.cat([
+                self.weights["to_qkv.weight"].to(torch.float32),
+                self.weights["to_g.weight"].to(torch.float32),
+            ], dim=0).t().contiguous()
+            qkvg_b = torch.cat([
+                self.weights["to_qkv.bias"].to(torch.float32),
+                self.weights["to_g.bias"].to(torch.float32),
+            ], dim=0).contiguous()
+            self.qkvg_w = ttnn.from_torch(qkvg_w, dtype=qd, layout=ttnn.TILE_LAYOUT, device=self.device)
+            self.qkvg_b = ttnn.from_torch(qkvg_b, dtype=ad, layout=ttnn.TILE_LAYOUT, device=self.device)
+            self.qkv_w = self.qkv_b = None
+            self.q_w = self.k_w = self.v_w = None
+            self.q_b = self.k_b = self.v_b = None
+            self.g_w = self.g_b = None
+        elif lever("tok_qkv_packed") and not ops.taping():
             self.qkv_w = self.torch_to_tt("to_qkv.weight", transform=lambda w: w.t(), dtype=qd)
             self.qkv_b = self.torch_to_tt("to_qkv.bias", transform=lambda b: b, dtype=ad)
             self.q_w = self.k_w = self.v_w = None
             self.q_b = self.k_b = self.v_b = None
+            self.g_w = self.torch_to_tt("to_g.weight", dtype=wd)
+            self.g_b = self.torch_to_tt("to_g.bias", transform=lambda x: x, dtype=self.dtype)
         else:
             self.qkv_w = self.qkv_b = None
             self.q_w = self.torch_to_tt("to_qkv.weight", transform=lambda w: w[:inner].t(), dtype=qd)
@@ -738,8 +838,8 @@ class PairBiasAttention(_TokLinMixin, Module):
             self.q_b = self.torch_to_tt("to_qkv.bias", transform=lambda b: b[:inner], dtype=ad)
             self.k_b = self.torch_to_tt("to_qkv.bias", transform=lambda b: b[inner:2 * inner], dtype=ad)
             self.v_b = self.torch_to_tt("to_qkv.bias", transform=lambda b: b[2 * inner:], dtype=ad)
-        self.g_w = self.torch_to_tt("to_g.weight", dtype=wd)
-        self.g_b = self.torch_to_tt("to_g.bias", transform=lambda x: x, dtype=self.dtype)
+            self.g_w = self.torch_to_tt("to_g.weight", dtype=wd)
+            self.g_b = self.torch_to_tt("to_g.bias", transform=lambda x: x, dtype=self.dtype)
         self.out_w = self.torch_to_tt("to_out_node.weight", dtype=wd)
         self.out_b = self.torch_to_tt("to_out_node.bias", transform=lambda x: x, dtype=self.dtype)
         self.qk_norm = "q_layer_norm.weight" in self.weights
@@ -776,7 +876,35 @@ class PairBiasAttention(_TokLinMixin, Module):
         # and avoids 2x input DRAM traffic plus forward/backward typecasts.
         aq = a if (untaped_bf16 or (a.dtype == ttnn.bfloat16 and ad == ttnn.float32)) else _as(a, ad)
         fuse_g = GATE_FUSE_TAPED and ops.taping()
-        if self.qkv_w is not None:
+        qkvg_stride = 0
+        if self.qkvg_w is not None:
+            qkvg = self._lin(aq, self.qkvg_w, bias=self.qkvg_b, dtype=ad, compute_kernel_config=cq)
+            if aq is not a:
+                ttnn.deallocate(aq)
+            ttnn.deallocate(a)
+            qkv_heads = _rope_qkv.qkv_qk_rms_heads_packed(
+                qkvg, self.q_norm_w if self.qk_norm else None,
+                self.k_norm_w if self.qk_norm else None, self.n_heads, EPS, packed_chunks=4,
+            )
+            if qkv_heads is not None:
+                q, k, v = qkv_heads
+                g = qkvg
+                qkvg_stride = 4 * (self.inner // 32)
+                fuse_g = True
+            else:
+                sx = [int(d) for d in qkvg.shape]
+                c_dim = sx[-1] // 4
+                b0, e0 = [0] * len(sx), list(sx); e0[-1] = c_dim
+                b1, e1 = [0] * len(sx), list(sx); b1[-1] = c_dim; e1[-1] = 2 * c_dim
+                b2, e2 = [0] * len(sx), list(sx); b2[-1] = 2 * c_dim; e2[-1] = 3 * c_dim
+                b3, e3 = [0] * len(sx), list(sx); b3[-1] = 3 * c_dim
+                q = ttnn.slice(qkvg, b0, e0)
+                k = ttnn.slice(qkvg, b1, e1)
+                v = ttnn.slice(qkvg, b2, e2)
+                g = ttnn.slice(qkvg, b3, e3)
+                ttnn.deallocate(qkvg)
+                fuse_g = True
+        elif self.qkv_w is not None:
             qkv = self._lin(aq, self.qkv_w, bias=self.qkv_b, dtype=ad, compute_kernel_config=cq)
             g = self._lin(a, self.g_w, bias=self.g_b, dtype=self.dtype,
                           activation=None if fuse_g else "sigmoid", compute_kernel_config=c)
@@ -866,11 +994,21 @@ class PairBiasAttention(_TokLinMixin, Module):
             for t in (q, k, v) + ((bias,) if own else ()):
                 ttnn.deallocate(t)
         if len(o.shape) == 3:
+            if qkvg_stride:
+                sx = [int(d) for d in g.shape]
+                b3, e3 = [0] * len(sx), list(sx); b3[-1] = 3 * (sx[-1] // 4)
+                g_sl = ttnn.slice(g, b3, e3)
+                ttnn.deallocate(g)
+                g = g_sl
             gated = _mul_sigmoid(o, g) if fuse_g else ttnn.multiply(o, g)
             ttnn.deallocate(o)
             ttnn.deallocate(g)
         else:
-            gated = _rope_qkv.merge_heads_gate(o, g, gate_sigmoid=fuse_g, out_dtype=self.dtype)
+            kt = self.inner // 32
+            gated = _rope_qkv.merge_heads_gate(
+                o, g, gate_sigmoid=fuse_g, out_dtype=self.dtype,
+                g_row_stride=qkvg_stride, g_col_off=(3 * kt if qkvg_stride else 0),
+            )
             if gated is not None:
                 ttnn.deallocate(o)
                 ttnn.deallocate(g)
@@ -880,6 +1018,12 @@ class PairBiasAttention(_TokLinMixin, Module):
                 if om.dtype != self.dtype:
                     o32, om = om, ttnn.typecast(om, self.dtype)
                     ttnn.deallocate(o32)
+                if qkvg_stride:
+                    sx = [int(d) for d in g.shape]
+                    b3, e3 = [0] * len(sx), list(sx); b3[-1] = 3 * (sx[-1] // 4)
+                    g_sl = ttnn.slice(g, b3, e3)
+                    ttnn.deallocate(g)
+                    g = g_sl
                 gated = _mul_sigmoid(om, g) if fuse_g else ttnn.multiply(om, g)
                 ttnn.deallocate(om)
                 ttnn.deallocate(g)
@@ -938,10 +1082,10 @@ class TrunkBlock(Module):
         Does not free `x`."""
         given, h = x, _as(x, self.dtype) if low is None else low
         if cond_ctx is not None:
-            all_gb, all_g, row_base, row_stride, mod0, wt = cond_ctx
-            mhba_gb = (all_gb, row_base, row_stride, mod0 * 2 * wt)
+            all_ad_g, all_ad_b, all_g, row_base, row_stride, mod0, wt = cond_ctx
+            mhba_gb = (all_ad_g, all_ad_b, row_base, row_stride, mod0 * wt)
             mhba_g = (all_g, row_base, row_stride, mod0 * wt)
-            tr_gb = (all_gb, row_base, row_stride, (mod0 + 1) * 2 * wt)
+            tr_gb = (all_ad_g, all_ad_b, row_base, row_stride, (mod0 + 1) * wt)
             tr_g = (all_g, row_base, row_stride, (mod0 + 1) * wt)
         else:
             mhba_gb = mhba_g = tr_gb = tr_g = None
@@ -1627,10 +1771,11 @@ class Trunk(_TokLinMixin, Module):
         if "pair_bias_rms" in self._levers:
             self.bias_wts = [dit_pair_bias.rms_weight([mhas[i].bias_w_host for i in g], self.device)
                              for g in self.bias_groups]
-        self._all_adaln_w = self._all_adaln_b = self._all_scale_w = self._all_scale_b = None
+        self._all_adaln_gw = self._all_adaln_gb = self._all_adaln_bw = None
+        self._all_scale_w = self._all_scale_b = None
         self._cond_wt = 0
         if "tok_cond_bcast" in self._levers and not training and self.dtype == ttnn.bfloat16:
-            adaln_ws, adaln_bs, scale_ws, scale_bs = [], [], [], []
+            adaln_gws, adaln_gbs, adaln_bws, scale_ws, scale_bs = [], [], [], [], []
             c_out = int(self.blocks[0].mhba.adaln.weights["to_gamma.0.weight"].shape[0])
             if c_out % 32 == 0 and c_out <= 1024:
                 for blk in self.blocks:
@@ -1640,17 +1785,22 @@ class Trunk(_TokLinMixin, Module):
                         gw = (ad.weights["to_gamma.0.weight"].to(torch.float32) * w).t()
                         bw = (ad.weights["to_beta.weight"].to(torch.float32) * w).t()
                         gb = ad.weights["to_gamma.0.bias"].to(torch.float32)
-                        adaln_ws.append(torch.cat([gw, bw], dim=1))
-                        adaln_bs.append(torch.cat([gb, torch.zeros_like(gb)], dim=0))
+                        adaln_gws.append(gw)
+                        adaln_gbs.append(gb)
+                        adaln_bws.append(bw)
                         sc = sub.scale_output
                         scale_ws.append(sc.weights["to_adaln_zero_gamma.0.weight"].to(torch.float32).t())
                         scale_bs.append(sc.weights["to_adaln_zero_gamma.0.bias"].to(torch.float32))
-                self._all_adaln_w = ttnn.from_torch(
-                    torch.cat(adaln_ws, dim=1).contiguous(),
+                self._all_adaln_gw = ttnn.from_torch(
+                    torch.cat(adaln_gws, dim=1).contiguous(),
                     dtype=self.dtype, layout=ttnn.TILE_LAYOUT, device=self.device,
                 )
-                self._all_adaln_b = ttnn.from_torch(
-                    torch.cat(adaln_bs, dim=0).contiguous(),
+                self._all_adaln_gb = ttnn.from_torch(
+                    torch.cat(adaln_gbs, dim=0).contiguous(),
+                    dtype=self.dtype, layout=ttnn.TILE_LAYOUT, device=self.device,
+                )
+                self._all_adaln_bw = ttnn.from_torch(
+                    torch.cat(adaln_bws, dim=1).contiguous(),
                     dtype=self.dtype, layout=ttnn.TILE_LAYOUT, device=self.device,
                 )
                 self._all_scale_w = ttnn.from_torch(
@@ -1715,7 +1865,7 @@ class Trunk(_TokLinMixin, Module):
         """If every unmasked token in each batch item shares the same conditioning row, upload ONE
         packed `[depth * B_eff, 32, dim_cond]` bf16 tensor instead of `depth` full `[B, N, dim_cond]`
         tensors. Returns `(c_tt, (depth, b_eff))` or `None` if any residue varies."""
-        if self._all_adaln_w is None or ops.taping() or not conds:
+        if self._all_adaln_gw is None or ops.taping() or not conds:
             return None
         mb = mask.bool()
         if not bool(mb[:, 0].all()):
@@ -2112,12 +2262,13 @@ class Trunk(_TokLinMixin, Module):
         s, z = borrowed
         penult = (None, None)
         self._ran = (0, 0)
-        all_gb = all_g = None
-        if cond_packed is not None and self._all_adaln_w is not None and not ops.taping():
+        all_ad_g = all_ad_b = all_g = None
+        if cond_packed is not None and self._all_adaln_gw is not None and not ops.taping():
             n_depth, b_eff = cond_packed
             c_pack = conds[0]
             cn_pack = _rms(c_pack, None, self.compute_kernel_config)
-            all_gb = self._cond_lin(cn_pack, self._all_adaln_w, self._all_adaln_b, activation=None)
+            all_ad_g = self._cond_lin(cn_pack, self._all_adaln_gw, self._all_adaln_gb, activation="sigmoid")
+            all_ad_b = self._cond_lin(cn_pack, self._all_adaln_bw, None, activation=None)
             ttnn.deallocate(cn_pack)
             all_g = self._cond_lin(c_pack, self._all_scale_w, self._all_scale_b, activation="sigmoid")
             cond_seq = [None] * n_depth
@@ -2206,13 +2357,15 @@ class Trunk(_TokLinMixin, Module):
                             merged[kn] = _tt.KERNELS[kn]
                     prev_k = ops.set_kernel_entries(merged)
                 try:
-                    c_ctx = (all_gb, all_g, cyc * b_eff, 0 if b_eff == 1 else 1) if all_gb is not None else None
+                    c_ctx = (all_ad_g, all_ad_b, all_g, cyc * b_eff, 0 if b_eff == 1 else 1) if all_ad_g is not None else None
                     s, z = self.run_pass(s_in, z_in, c, masks, zb=zb, keep_inputs=keep_in, cond_ctx=c_ctx)
                 finally:
                     if prev_k is not None:
                         ops.set_kernel_entries(prev_k)
-        if all_gb is not None:
-            ttnn.deallocate(all_gb)
+        if all_ad_g is not None:
+            ttnn.deallocate(all_ad_g)
+        if all_ad_b is not None:
+            ttnn.deallocate(all_ad_b)
         if all_g is not None:
             ttnn.deallocate(all_g)
         if res_mask is not None and lever("mask_at_mix"):

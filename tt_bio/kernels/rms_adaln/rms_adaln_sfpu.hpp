@@ -79,21 +79,27 @@ __attribute__((always_inline)) inline void _rms_adaln_exp_inv1pe_pair_(
     }
 }
 
-template <int ITERATIONS = 8>
+template <bool PRE_SIGMOID = false, int ITERATIONS = 8>
 __attribute__((always_inline)) inline void _rms_adaln_fwd_rows_() {
     static_assert(ITERATIONS % 2 == 0);
     constexpr uint32_t GOFF = 32;
     constexpr uint32_t BOFF = 64;
 #pragma GCC unroll 0
     for (int d = 0; d < ITERATIONS / 2; d++) {
-        sfpi::vFloat e0, e1, y0, y1;
-        _rms_adaln_exp_inv1pe_pair_<GOFF>(e0, e1, y0, y1);
-        sfpi::vFloat g0 = sfpi::dst_reg[GOFF];
-        sfpi::vFloat g1 = sfpi::dst_reg[GOFF + 1];
-        v_if (g0 < 0.0f) { y0 = y0 * e0; }
-        v_endif;
-        v_if (g1 < 0.0f) { y1 = y1 * e1; }
-        v_endif;
+        sfpi::vFloat y0, y1;
+        if constexpr (PRE_SIGMOID) {
+            y0 = sfpi::dst_reg[GOFF];
+            y1 = sfpi::dst_reg[GOFF + 1];
+        } else {
+            sfpi::vFloat e0, e1;
+            _rms_adaln_exp_inv1pe_pair_<GOFF>(e0, e1, y0, y1);
+            sfpi::vFloat g0 = sfpi::dst_reg[GOFF];
+            sfpi::vFloat g1 = sfpi::dst_reg[GOFF + 1];
+            v_if (g0 < 0.0f) { y0 = y0 * e0; }
+            v_endif;
+            v_if (g1 < 0.0f) { y1 = y1 * e1; }
+            v_endif;
+        }
         sfpi::vFloat xn0 = sfpi::dst_reg[0];
         sfpi::vFloat xn1 = sfpi::dst_reg[1];
         sfpi::vFloat b0 = sfpi::dst_reg[BOFF];
@@ -168,9 +174,10 @@ ALWI void rms_adaln_sfpu_init() {
     MATH((ckernel::sfpu::_rms_adaln_sfpu_init_()));
 }
 
+template <bool PRE_SIGMOID = false>
 ALWI void rms_adaln_fwd_sfpu_tile(uint32_t idst) {
     MATH((_llk_math_eltwise_unary_sfpu_params_<false>(
-        []() __attribute__((always_inline)) { ckernel::sfpu::_rms_adaln_fwd_rows_(); },
+        []() __attribute__((always_inline)) { ckernel::sfpu::_rms_adaln_fwd_rows_<PRE_SIGMOID>(); },
         idst, (int)VectorMode::RC)));
 }
 
