@@ -1980,7 +1980,12 @@ _BH_LM_KEEP = "+lm_qk_chain+lm_gate_ng+lm_k64+lm_linear"
 # In-fold A-B-B-A, qb1 p150a card 1, ESMFold2-Fast --fast 512 aa, 120 s steady a leg, AICLK 1350 in every leg,
 # digest 156f1d824a97d3ce on all four, 275 of 275 loops served (artifacts/bxf-esmf/keepmul_ab):
 # 5.5558 / 5.5214 / 5.5003 / 5.5930 s/fold, -0.064 s (-1.1 %). Tested on Blackhole only, so it stays off Wormhole.
-_BH_EXTRA = "+ef2_atom_rope+atom_l1+ef2_keep_mul"
+# ef2_conf_rm too: the confidence head untilizes its narrow results on the device before reading them (_read_narrow),
+# so a [1,L,L,3] fp32 expectation crosses as 3 columns, not a 32-wide tile. Same values: bit-equal reads
+# (perf/bxf_esmf/conf_rm_check.py, 51 -> 12 ms a fp32 read), same digest. In-fold A-B-B-A, qb1 p150a card 1, -Fast
+# --fast 512 aa, AICLK 1350 every leg, digest 156f1d824a97d3ce on all four, 78 of 78 reads served
+# (artifacts/bxf-esmf/confrm_ab), medians 5.5276 / 5.4276 / 5.4268 / 5.5679 s/fold: -0.121 s (-2.2 %).
+_BH_EXTRA = "+ef2_atom_rope+atom_l1+ef2_keep_mul+ef2_conf_rm"
 # Blackhole --fast takes three more on top of _BH_EXTRA. ws_lut2 runs the pair SwiGLU sigmoid from the 3-segment
 # LUT instead of the degree-2 polynomial, ws_psilu moves that silu onto the packer thread, and trimul_bres_hifi2 runs
 # the trimul einsum at HiFi2. None is Wormhole-specific; Blackhole simply had no --fast set of its own to hold them.
