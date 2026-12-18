@@ -1,0 +1,865 @@
+{
+ "harness": "bxf/rfd4_pack",
+ "spec": "perf/dsfix/fixtures/rfd4_S336.yaml",
+ "seed": 42,
+ "designs": 16,
+ "host": "DC16-2-BG-0103-u13-33",
+ "card": "1",
+ "levers": "+pair_block_lofi,+trimul_t2pk,+trimul_t2_psig,+trimul_ln_fused,+trimul_t1b8_near,+trimul_t1_lofi,+tok_exact_clean,+tok_cond_bcast,+tok_qkvg_packed,+tok_attn_mask_fused,+tok_rms_adaln_packed,+tok_min_mm_f16,+tok_mm2d,+trimul_t1_fgmask,+trimul_t1_stats",
+ "started": "2026-12-18T13:04:30Z",
+ "rows": [
+  {
+   "rep": 0,
+   "leg": "off",
+   "per_call": 16,
+   "heads_on_card": false,
+   "sample_width": 8,
+   "t1_taken": 5040,
+   "t1_declined": 0,
+   "t1_why": {},
+   "extra_levers": [],
+   "extra_levers_read": {},
+   "wall_s": 122.02,
+   "s_per_design": 7.6263,
+   "card_s_per_design": 7.4477,
+   "widths": [
+    8
+   ],
+   "lanes_per_call": 2,
+   "passes_per_design": 180.0,
+   "trace": {
+    "replays_per_design": 0.0,
+    "wanted": false,
+    "live": 0,
+    "refused": 0,
+    "region_mb": 0.0
+   },
+   "aiclk_mhz": 1312,
+   "aiclk_min_mhz": 1287,
+   "aiclk_samples": 87,
+   "watts_median": 125.0,
+   "load_per_core_max": 0.32,
+   "digests": [
+    "fd9225610007e3d3",
+    "e14f8490a27656a1",
+    "57fb1cff25eda235",
+    "557e5a05b8a92f80",
+    "c73aea6a7ee94549",
+    "eb660f4848af31a3",
+    "8b8fdbe5f4cd7e97",
+    "afa2afe1bb80c7a0",
+    "cdcda9bfc6eb40b4",
+    "b2eac12397594c0a",
+    "1c102d34ae2cd750",
+    "53c5c744fc9aa7b1",
+    "8952ad525b079ca6",
+    "9f9f4a9e9b82ffbf",
+    "90819a54b3fa6009",
+    "d88595e35891e25d"
+   ],
+   "t": "2026-12-18T13:12:50Z"
+  },
+  {
+   "rep": 0,
+   "leg": "+trimul_t1_stats2",
+   "per_call": 16,
+   "heads_on_card": false,
+   "sample_width": 8,
+   "t1_taken": 5040,
+   "t1_declined": 0,
+   "t1_why": {},
+   "extra_levers": [
+    "trimul_t1_stats2"
+   ],
+   "extra_levers_read": {
+    "trimul_t1_stats2": 2520
+   },
+   "wall_s": 120.918,
+   "s_per_design": 7.5574,
+   "card_s_per_design": 7.3743,
+   "widths": [
+    8
+   ],
+   "lanes_per_call": 2,
+   "passes_per_design": 180.0,
+   "trace": {
+    "replays_per_design": 0.0,
+    "wanted": false,
+    "live": 0,
+    "refused": 0,
+    "region_mb": 0.0
+   },
+   "aiclk_mhz": 1312,
+   "aiclk_min_mhz": 1287,
+   "aiclk_samples": 86,
+   "watts_median": 118.0,
+   "load_per_core_max": 0.3,
+   "digests": [
+    "921b83775542ebf8",
+    "72b0d2351792f3a3",
+    "0f2df89162300b1b",
+    "2618ebd092d3a850",
+    "075d0e9a13f8a3d4",
+    "81f8af2540d59284",
+    "33db1a45a7851b13",
+    "6a5fcfeb3d7dc640",
+    "4230724b56ca8150",
+    "467bfea04a865106",
+    "151e396d59121934",
+    "b22f0d0ecd074fb9",
+    "fe0ca148c37aeb12",
+    "597bfa59222c0ce0",
+    "cf0af96baa013942",
+    "eacdbd6f52e21724"
+   ],
+   "t": "2026-12-18T13:14:51Z",
+   "vs_base": {
+    "base": "off",
+    "same_digest": 0,
+    "max_abs_A": 24.986,
+    "rmsd_A": 12.157,
+    "ca_rmsd_A": 12.19686,
+    "seq_identity_min": 0.372,
+    "n_res_missing_max": 0,
+    "incomparable": 0
+   }
+  },
+  {
+   "rep": 0,
+   "leg": "+trimul_t2+pair_block_fast",
+   "per_call": 16,
+   "heads_on_card": false,
+   "sample_width": 8,
+   "t1_taken": 5040,
+   "t1_declined": 0,
+   "t1_why": {},
+   "extra_levers": [
+    "trimul_t2",
+    "pair_block_fast"
+   ],
+   "extra_levers_read": {
+    "trimul_t2": 5040,
+    "pair_block_fast": 2520
+   },
+   "wall_s": 122.044,
+   "s_per_design": 7.6277,
+   "card_s_per_design": 7.4433,
+   "widths": [
+    8
+   ],
+   "lanes_per_call": 2,
+   "passes_per_design": 180.0,
+   "trace": {
+    "replays_per_design": 0.0,
+    "wanted": false,
+    "live": 0,
+    "refused": 0,
+    "region_mb": 0.0
+   },
+   "aiclk_mhz": 1312,
+   "aiclk_min_mhz": 1281,
+   "aiclk_samples": 87,
+   "watts_median": 120.0,
+   "load_per_core_max": 0.23,
+   "digests": [
+    "fd9225610007e3d3",
+    "e14f8490a27656a1",
+    "57fb1cff25eda235",
+    "557e5a05b8a92f80",
+    "c73aea6a7ee94549",
+    "eb660f4848af31a3",
+    "8b8fdbe5f4cd7e97",
+    "afa2afe1bb80c7a0",
+    "cdcda9bfc6eb40b4",
+    "b2eac12397594c0a",
+    "1c102d34ae2cd750",
+    "53c5c744fc9aa7b1",
+    "8952ad525b079ca6",
+    "9f9f4a9e9b82ffbf",
+    "90819a54b3fa6009",
+    "d88595e35891e25d"
+   ],
+   "t": "2026-12-18T13:16:53Z",
+   "vs_base": {
+    "base": "off",
+    "same_digest": 16,
+    "max_abs_A": 0,
+    "rmsd_A": 0,
+    "ca_rmsd_A": 0,
+    "seq_identity_min": 1.0,
+    "n_res_missing_max": 0,
+    "incomparable": 0
+   }
+  },
+  {
+   "rep": 1,
+   "leg": "+trimul_t2+pair_block_fast",
+   "per_call": 16,
+   "heads_on_card": false,
+   "sample_width": 8,
+   "t1_taken": 5040,
+   "t1_declined": 0,
+   "t1_why": {},
+   "extra_levers": [
+    "trimul_t2",
+    "pair_block_fast"
+   ],
+   "extra_levers_read": {
+    "trimul_t2": 5040,
+    "pair_block_fast": 2520
+   },
+   "wall_s": 122.071,
+   "s_per_design": 7.6295,
+   "card_s_per_design": 7.4423,
+   "widths": [
+    8
+   ],
+   "lanes_per_call": 2,
+   "passes_per_design": 180.0,
+   "trace": {
+    "replays_per_design": 0.0,
+    "wanted": false,
+    "live": 0,
+    "refused": 0,
+    "region_mb": 0.0
+   },
+   "aiclk_mhz": 1312,
+   "aiclk_min_mhz": 1287,
+   "aiclk_samples": 87,
+   "watts_median": 123.0,
+   "load_per_core_max": 0.25,
+   "digests": [
+    "fd9225610007e3d3",
+    "e14f8490a27656a1",
+    "57fb1cff25eda235",
+    "557e5a05b8a92f80",
+    "c73aea6a7ee94549",
+    "eb660f4848af31a3",
+    "8b8fdbe5f4cd7e97",
+    "afa2afe1bb80c7a0",
+    "cdcda9bfc6eb40b4",
+    "b2eac12397594c0a",
+    "1c102d34ae2cd750",
+    "53c5c744fc9aa7b1",
+    "8952ad525b079ca6",
+    "9f9f4a9e9b82ffbf",
+    "90819a54b3fa6009",
+    "d88595e35891e25d"
+   ],
+   "t": "2026-12-18T13:18:55Z",
+   "vs_base": {
+    "base": "off",
+    "same_digest": 16,
+    "max_abs_A": 0,
+    "rmsd_A": 0,
+    "ca_rmsd_A": 0,
+    "seq_identity_min": 1.0,
+    "n_res_missing_max": 0,
+    "incomparable": 0
+   }
+  },
+  {
+   "rep": 1,
+   "leg": "+trimul_t1_stats2",
+   "per_call": 16,
+   "heads_on_card": false,
+   "sample_width": 8,
+   "t1_taken": 5040,
+   "t1_declined": 0,
+   "t1_why": {},
+   "extra_levers": [
+    "trimul_t1_stats2"
+   ],
+   "extra_levers_read": {
+    "trimul_t1_stats2": 2520
+   },
+   "wall_s": 120.957,
+   "s_per_design": 7.5598,
+   "card_s_per_design": 7.371,
+   "widths": [
+    8
+   ],
+   "lanes_per_call": 2,
+   "passes_per_design": 180.0,
+   "trace": {
+    "replays_per_design": 0.0,
+    "wanted": false,
+    "live": 0,
+    "refused": 0,
+    "region_mb": 0.0
+   },
+   "aiclk_mhz": 1318,
+   "aiclk_min_mhz": 1287,
+   "aiclk_samples": 86,
+   "watts_median": 119.0,
+   "load_per_core_max": 0.24,
+   "digests": [
+    "921b83775542ebf8",
+    "72b0d2351792f3a3",
+    "0f2df89162300b1b",
+    "2618ebd092d3a850",
+    "075d0e9a13f8a3d4",
+    "81f8af2540d59284",
+    "33db1a45a7851b13",
+    "6a5fcfeb3d7dc640",
+    "4230724b56ca8150",
+    "467bfea04a865106",
+    "151e396d59121934",
+    "b22f0d0ecd074fb9",
+    "fe0ca148c37aeb12",
+    "597bfa59222c0ce0",
+    "cf0af96baa013942",
+    "eacdbd6f52e21724"
+   ],
+   "t": "2026-12-18T13:20:56Z",
+   "vs_base": {
+    "base": "off",
+    "same_digest": 0,
+    "max_abs_A": 24.986,
+    "rmsd_A": 12.157,
+    "ca_rmsd_A": 12.19686,
+    "seq_identity_min": 0.372,
+    "n_res_missing_max": 0,
+    "incomparable": 0
+   }
+  },
+  {
+   "rep": 1,
+   "leg": "off",
+   "per_call": 16,
+   "heads_on_card": false,
+   "sample_width": 8,
+   "t1_taken": 5040,
+   "t1_declined": 0,
+   "t1_why": {},
+   "extra_levers": [],
+   "extra_levers_read": {},
+   "wall_s": 122.141,
+   "s_per_design": 7.6338,
+   "card_s_per_design": 7.4429,
+   "widths": [
+    8
+   ],
+   "lanes_per_call": 2,
+   "passes_per_design": 180.0,
+   "trace": {
+    "replays_per_design": 0.0,
+    "wanted": false,
+    "live": 0,
+    "refused": 0,
+    "region_mb": 0.0
+   },
+   "aiclk_mhz": 1318,
+   "aiclk_min_mhz": 1287,
+   "aiclk_samples": 88,
+   "watts_median": 121.0,
+   "load_per_core_max": 0.37,
+   "digests": [
+    "fd9225610007e3d3",
+    "e14f8490a27656a1",
+    "57fb1cff25eda235",
+    "557e5a05b8a92f80",
+    "c73aea6a7ee94549",
+    "eb660f4848af31a3",
+    "8b8fdbe5f4cd7e97",
+    "afa2afe1bb80c7a0",
+    "cdcda9bfc6eb40b4",
+    "b2eac12397594c0a",
+    "1c102d34ae2cd750",
+    "53c5c744fc9aa7b1",
+    "8952ad525b079ca6",
+    "9f9f4a9e9b82ffbf",
+    "90819a54b3fa6009",
+    "d88595e35891e25d"
+   ],
+   "t": "2026-12-18T13:22:59Z"
+  },
+  {
+   "rep": 2,
+   "leg": "off",
+   "per_call": 16,
+   "heads_on_card": false,
+   "sample_width": 8,
+   "t1_taken": 5040,
+   "t1_declined": 0,
+   "t1_why": {},
+   "extra_levers": [],
+   "extra_levers_read": {},
+   "wall_s": 122.132,
+   "s_per_design": 7.6333,
+   "card_s_per_design": 7.4466,
+   "widths": [
+    8
+   ],
+   "lanes_per_call": 2,
+   "passes_per_design": 180.0,
+   "trace": {
+    "replays_per_design": 0.0,
+    "wanted": false,
+    "live": 0,
+    "refused": 0,
+    "region_mb": 0.0
+   },
+   "aiclk_mhz": 1318,
+   "aiclk_min_mhz": 1287,
+   "aiclk_samples": 88,
+   "watts_median": 118.0,
+   "load_per_core_max": 0.3,
+   "digests": [
+    "fd9225610007e3d3",
+    "e14f8490a27656a1",
+    "57fb1cff25eda235",
+    "557e5a05b8a92f80",
+    "c73aea6a7ee94549",
+    "eb660f4848af31a3",
+    "8b8fdbe5f4cd7e97",
+    "afa2afe1bb80c7a0",
+    "cdcda9bfc6eb40b4",
+    "b2eac12397594c0a",
+    "1c102d34ae2cd750",
+    "53c5c744fc9aa7b1",
+    "8952ad525b079ca6",
+    "9f9f4a9e9b82ffbf",
+    "90819a54b3fa6009",
+    "d88595e35891e25d"
+   ],
+   "t": "2026-12-18T13:25:01Z"
+  },
+  {
+   "rep": 2,
+   "leg": "+trimul_t1_stats2",
+   "per_call": 16,
+   "heads_on_card": false,
+   "sample_width": 8,
+   "t1_taken": 5040,
+   "t1_declined": 0,
+   "t1_why": {},
+   "extra_levers": [
+    "trimul_t1_stats2"
+   ],
+   "extra_levers_read": {
+    "trimul_t1_stats2": 2520
+   },
+   "wall_s": 120.809,
+   "s_per_design": 7.5506,
+   "card_s_per_design": 7.3736,
+   "widths": [
+    8
+   ],
+   "lanes_per_call": 2,
+   "passes_per_design": 180.0,
+   "trace": {
+    "replays_per_design": 0.0,
+    "wanted": false,
+    "live": 0,
+    "refused": 0,
+    "region_mb": 0.0
+   },
+   "aiclk_mhz": 1318,
+   "aiclk_min_mhz": 1287,
+   "aiclk_samples": 85,
+   "watts_median": 117.0,
+   "load_per_core_max": 0.23,
+   "digests": [
+    "921b83775542ebf8",
+    "72b0d2351792f3a3",
+    "0f2df89162300b1b",
+    "2618ebd092d3a850",
+    "075d0e9a13f8a3d4",
+    "81f8af2540d59284",
+    "33db1a45a7851b13",
+    "6a5fcfeb3d7dc640",
+    "4230724b56ca8150",
+    "467bfea04a865106",
+    "151e396d59121934",
+    "b22f0d0ecd074fb9",
+    "fe0ca148c37aeb12",
+    "597bfa59222c0ce0",
+    "cf0af96baa013942",
+    "eacdbd6f52e21724"
+   ],
+   "t": "2026-12-18T13:27:02Z",
+   "vs_base": {
+    "base": "off",
+    "same_digest": 0,
+    "max_abs_A": 24.986,
+    "rmsd_A": 12.157,
+    "ca_rmsd_A": 12.19686,
+    "seq_identity_min": 0.372,
+    "n_res_missing_max": 0,
+    "incomparable": 0
+   }
+  },
+  {
+   "rep": 2,
+   "leg": "+trimul_t2+pair_block_fast",
+   "per_call": 16,
+   "heads_on_card": false,
+   "sample_width": 8,
+   "t1_taken": 5040,
+   "t1_declined": 0,
+   "t1_why": {},
+   "extra_levers": [
+    "trimul_t2",
+    "pair_block_fast"
+   ],
+   "extra_levers_read": {
+    "trimul_t2": 5040,
+    "pair_block_fast": 2520
+   },
+   "wall_s": 121.947,
+   "s_per_design": 7.6217,
+   "card_s_per_design": 7.4423,
+   "widths": [
+    8
+   ],
+   "lanes_per_call": 2,
+   "passes_per_design": 180.0,
+   "trace": {
+    "replays_per_design": 0.0,
+    "wanted": false,
+    "live": 0,
+    "refused": 0,
+    "region_mb": 0.0
+   },
+   "aiclk_mhz": 1318,
+   "aiclk_min_mhz": 1281,
+   "aiclk_samples": 86,
+   "watts_median": 119.0,
+   "load_per_core_max": 0.21,
+   "digests": [
+    "fd9225610007e3d3",
+    "e14f8490a27656a1",
+    "57fb1cff25eda235",
+    "557e5a05b8a92f80",
+    "c73aea6a7ee94549",
+    "eb660f4848af31a3",
+    "8b8fdbe5f4cd7e97",
+    "afa2afe1bb80c7a0",
+    "cdcda9bfc6eb40b4",
+    "b2eac12397594c0a",
+    "1c102d34ae2cd750",
+    "53c5c744fc9aa7b1",
+    "8952ad525b079ca6",
+    "9f9f4a9e9b82ffbf",
+    "90819a54b3fa6009",
+    "d88595e35891e25d"
+   ],
+   "t": "2026-12-18T13:29:04Z",
+   "vs_base": {
+    "base": "off",
+    "same_digest": 16,
+    "max_abs_A": 0,
+    "rmsd_A": 0,
+    "ca_rmsd_A": 0,
+    "seq_identity_min": 1.0,
+    "n_res_missing_max": 0,
+    "incomparable": 0
+   }
+  }
+ ],
+ "warmup": [
+  {
+   "rep": -1,
+   "leg": "off",
+   "per_call": 16,
+   "heads_on_card": false,
+   "sample_width": 8,
+   "t1_taken": 5040,
+   "t1_declined": 0,
+   "t1_why": {},
+   "extra_levers": [],
+   "extra_levers_read": {},
+   "wall_s": 125.718,
+   "s_per_design": 7.8574,
+   "card_s_per_design": 7.5505,
+   "widths": [
+    8
+   ],
+   "lanes_per_call": 2,
+   "passes_per_design": 180.0,
+   "trace": {
+    "replays_per_design": 0.0,
+    "wanted": false,
+    "live": 0,
+    "refused": 0,
+    "region_mb": 0.0
+   },
+   "aiclk_mhz": 1318,
+   "aiclk_min_mhz": 1287,
+   "aiclk_samples": 92,
+   "watts_median": 119.0,
+   "load_per_core_max": 0.25,
+   "digests": [
+    "e50d9aeeecccb722",
+    "d11182e844e74152",
+    "a32a47aa90f6480b",
+    "467a861bb75a7f4d",
+    "1f7b1d11d0e23f53",
+    "a22f2714663f60d1",
+    "6c11c7032979a79b",
+    "719391faf1372689",
+    "b93d7180986f528a",
+    "bea38a567f481390",
+    "32d07fe829ce63ff",
+    "a2e469d1343df2b8",
+    "cbd9dbaee6aada8e",
+    "37e697c92309e397",
+    "74607f2d2b973e3e",
+    "b3a2c9cc84a6e333"
+   ],
+   "t": "2026-12-18T13:06:43Z"
+  },
+  {
+   "rep": -1,
+   "leg": "+trimul_t1_stats2",
+   "per_call": 16,
+   "heads_on_card": false,
+   "sample_width": 8,
+   "t1_taken": 5040,
+   "t1_declined": 0,
+   "t1_why": {},
+   "extra_levers": [
+    "trimul_t1_stats2"
+   ],
+   "extra_levers_read": {
+    "trimul_t1_stats2": 2520
+   },
+   "wall_s": 122.445,
+   "s_per_design": 7.6528,
+   "card_s_per_design": 7.4479,
+   "widths": [
+    8
+   ],
+   "lanes_per_call": 2,
+   "passes_per_design": 180.0,
+   "trace": {
+    "replays_per_design": 0.0,
+    "wanted": false,
+    "live": 0,
+    "refused": 0,
+    "region_mb": 0.0
+   },
+   "aiclk_mhz": 1312,
+   "aiclk_min_mhz": 1287,
+   "aiclk_samples": 89,
+   "watts_median": 119.0,
+   "load_per_core_max": 0.46,
+   "digests": [
+    "4be41dc891b2cb85",
+    "3d3976b0289325a1",
+    "ee519d4dc4233bf2",
+    "a4a1ecdf47cea126",
+    "867e17af9162f1ae",
+    "e490da7b1f224c0d",
+    "88c8235c15343b3f",
+    "54a40baa66f6f50d",
+    "8c157252b2f9ee1f",
+    "f0258c91349a3a21",
+    "5410bf69c443ec1b",
+    "a471647822d1e2b5",
+    "cd848ef5bb202b2b",
+    "e0fe64c6a90dd966",
+    "10a53a6830b7b0fe",
+    "de162cff56b57cd8"
+   ],
+   "t": "2026-12-18T13:08:45Z"
+  },
+  {
+   "rep": -1,
+   "leg": "+trimul_t2+pair_block_fast",
+   "per_call": 16,
+   "heads_on_card": false,
+   "sample_width": 8,
+   "t1_taken": 5040,
+   "t1_declined": 0,
+   "t1_why": {},
+   "extra_levers": [
+    "trimul_t2",
+    "pair_block_fast"
+   ],
+   "extra_levers_read": {
+    "trimul_t2": 5040,
+    "pair_block_fast": 2520
+   },
+   "wall_s": 121.969,
+   "s_per_design": 7.623,
+   "card_s_per_design": 7.4452,
+   "widths": [
+    8
+   ],
+   "lanes_per_call": 2,
+   "passes_per_design": 180.0,
+   "trace": {
+    "replays_per_design": 0.0,
+    "wanted": false,
+    "live": 0,
+    "refused": 0,
+    "region_mb": 0.0
+   },
+   "aiclk_mhz": 1312,
+   "aiclk_min_mhz": 1287,
+   "aiclk_samples": 87,
+   "watts_median": 121.0,
+   "load_per_core_max": 0.47,
+   "digests": [
+    "e50d9aeeecccb722",
+    "d11182e844e74152",
+    "a32a47aa90f6480b",
+    "467a861bb75a7f4d",
+    "1f7b1d11d0e23f53",
+    "a22f2714663f60d1",
+    "6c11c7032979a79b",
+    "719391faf1372689",
+    "b93d7180986f528a",
+    "bea38a567f481390",
+    "32d07fe829ce63ff",
+    "a2e469d1343df2b8",
+    "cbd9dbaee6aada8e",
+    "37e697c92309e397",
+    "74607f2d2b973e3e",
+    "b3a2c9cc84a6e333"
+   ],
+   "t": "2026-12-18T13:10:47Z"
+  }
+ ],
+ "errors": [],
+ "tree": "535a83538",
+ "model_init_s": 7.048,
+ "nsteps": 60,
+ "summary": {
+  "off": {
+   "n": 3,
+   "s_per_design_median": 7.6333,
+   "s_per_design_min": 7.6263,
+   "card_s_per_design_median": 7.4466,
+   "paired_speedup_vs_base_median": 1.0,
+   "paired_speedup_range": [
+    1.0,
+    1.0
+   ],
+   "paired_card_speedup_median": 1.0,
+   "aiclk_median_of_legs": 1318,
+   "aiclk_min": 1287,
+   "clock_artifact": false,
+   "watts_median": 121.0,
+   "load_per_core_max": 0.37,
+   "passes_per_design": [
+    180.0
+   ],
+   "widths": [
+    8
+   ],
+   "extra_levers_read": {},
+   "trace": {
+    "replays_per_design": 0.0,
+    "wanted": false,
+    "live": 0,
+    "refused": 0,
+    "region_mb": 0.0
+   },
+   "t1_taken": 5040,
+   "t1_declined": 0,
+   "t1_why": {},
+   "vs_base": []
+  },
+  "+trimul_t1_stats2": {
+   "n": 3,
+   "s_per_design_median": 7.5574,
+   "s_per_design_min": 7.5506,
+   "card_s_per_design_median": 7.3736,
+   "paired_speedup_vs_base_median": 1.0098,
+   "paired_speedup_range": [
+    1.0091,
+    1.011
+   ],
+   "paired_card_speedup_median": 1.0099,
+   "aiclk_median_of_legs": 1318,
+   "aiclk_min": 1287,
+   "clock_artifact": false,
+   "watts_median": 118.0,
+   "load_per_core_max": 0.3,
+   "passes_per_design": [
+    180.0
+   ],
+   "widths": [
+    8
+   ],
+   "extra_levers_read": {
+    "trimul_t1_stats2": 2520
+   },
+   "trace": {
+    "replays_per_design": 0.0,
+    "wanted": false,
+    "live": 0,
+    "refused": 0,
+    "region_mb": 0.0
+   },
+   "t1_taken": 5040,
+   "t1_declined": 0,
+   "t1_why": {},
+   "vs_base": [
+    {
+     "base": "off",
+     "same_digest": 0,
+     "max_abs_A": 24.986,
+     "rmsd_A": 12.157,
+     "ca_rmsd_A": 12.19686,
+     "seq_identity_min": 0.372,
+     "n_res_missing_max": 0,
+     "incomparable": 0
+    }
+   ]
+  },
+  "+trimul_t2+pair_block_fast": {
+   "n": 3,
+   "s_per_design_median": 7.6277,
+   "s_per_design_min": 7.6217,
+   "card_s_per_design_median": 7.4423,
+   "paired_speedup_vs_base_median": 1.0006,
+   "paired_speedup_range": [
+    0.9998,
+    1.0015
+   ],
+   "paired_card_speedup_median": 1.0006,
+   "aiclk_median_of_legs": 1312,
+   "aiclk_min": 1281,
+   "clock_artifact": false,
+   "watts_median": 120.0,
+   "load_per_core_max": 0.25,
+   "passes_per_design": [
+    180.0
+   ],
+   "widths": [
+    8
+   ],
+   "extra_levers_read": {
+    "trimul_t2": 5040,
+    "pair_block_fast": 2520
+   },
+   "trace": {
+    "replays_per_design": 0.0,
+    "wanted": false,
+    "live": 0,
+    "refused": 0,
+    "region_mb": 0.0
+   },
+   "t1_taken": 5040,
+   "t1_declined": 0,
+   "t1_why": {},
+   "vs_base": [
+    {
+     "base": "off",
+     "same_digest": 16,
+     "max_abs_A": 0,
+     "rmsd_A": 0,
+     "ca_rmsd_A": 0,
+     "seq_identity_min": 1.0,
+     "n_res_missing_max": 0,
+     "incomparable": 0
+    }
+   ]
+  }
+ },
+ "reps_done": 3
+}
