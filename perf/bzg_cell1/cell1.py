@@ -50,6 +50,8 @@ def main() -> int:
     ap.add_argument("--target", default="cfcb")
     ap.add_argument("--timing-lock", default="")
     ap.add_argument("--timing-lock-mode", choices=("ex", "sh"), default="ex")
+    ap.add_argument("--host-mode", choices=("thread", "process"), default="thread")
+    ap.add_argument("--host-nice", type=int, default=10)
     ap.add_argument("--work-dir", required=True)
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
@@ -75,6 +77,8 @@ def main() -> int:
         "pid": os.getpid(),
         "git": git_sha,
         "width": a.width,
+        "host_mode": a.host_mode,
+        "host_nice": a.host_nice if a.host_mode == "process" else None,
         "warmup_target": a.warmup,
         "duration_target_s": a.duration_s,
         "omp": os.environ.get("OMP_NUM_THREADS"),
@@ -143,7 +147,15 @@ def main() -> int:
     )
     dump()
 
-    host = ThreadPoolExecutor(1, thread_name_prefix="bzg-host")
+    if a.host_mode == "process":
+        from tt_bio.hostproc import Boltz2HostProcess
+
+        host_proc = Boltz2HostProcess(cfg, nice=a.host_nice, torch_threads=a.threads)
+        rec["host_worker_pid"] = host_proc.worker_pid
+        host = None
+    else:
+        host_proc = None
+        host = ThreadPoolExecutor(1, thread_name_prefix="bzg-host")
 
     def _prep_one(p: Path):
         feats, st = state.prepare(p, method=cfg.get("method"), progress=state.pfn)
@@ -167,6 +179,18 @@ def main() -> int:
 
     write = hostlane.beside(write)
 
+    def submit_prep(paths: list[Path]):
+        if host_proc is not None:
+            return host_proc.submit_prep(paths)
+        return host.submit(prep, paths)
+
+    def finish_write(wf):
+        if host_proc is not None:
+            dg, pl, _m, _w_wall, w_cpu = wf.result()
+            return dg, pl, w_cpu
+        dg, pl = wf.result()
+        return dg, pl, 0.0
+
     def stage_paths(tag: str) -> list[Path]:
         d = work / "inputs" / tag
         d.mkdir(parents=True, exist_ok=True)
@@ -181,17 +205,31 @@ def main() -> int:
         ru0, tc0 = resource.getrusage(resource.RUSAGE_SELF), time.thread_time()
         with clocksample.during(period=1.0) as clk:
             t0 = time.time()
-            prepared = prep_fut.result()
-            nxt = then()
-            if cfg.get("seed") is not None:
-                seed_everything(cfg["seed"])
-            with torch.no_grad(), state._maybe_ref_bf16():
-                preds = state.model.predict_many([p[2] for p in prepared])
+            if host_proc is not None:
+                b_id, slot_idx, batches, _p_wall, p_cpu = host_proc.unpack_prep(prep_fut.result())
+                n = len(batches)
+                nxt = then()
+                if cfg.get("seed") is not None:
+                    seed_everything(cfg["seed"])
+                with torch.no_grad(), state._maybe_ref_bf16():
+                    preds = state.model.predict_many(batches)
+                wf = host_proc.submit_write(b_id, preds, sdir, compute_digests=True)
+                del preds, batches
+                host_proc.release_slot(slot_idx)
+            else:
+                prepared = prep_fut.result()
+                p_cpu = 0.0
+                n = len(prepared)
+                nxt = then()
+                if cfg.get("seed") is not None:
+                    seed_everything(cfg["seed"])
+                with torch.no_grad(), state._maybe_ref_bf16():
+                    preds = state.model.predict_many([p[2] for p in prepared])
+                wf = host.submit(write, prepared, preds, sdir)
             t1 = time.time()
         tc1, ru1 = time.thread_time(), resource.getrusage(resource.RUSAGE_SELF)
         s = clk.summary()
         med = min((v["median"] for v in s.values()), default=None)
-        n = len(prepared)
         return {
             "folds": n,
             "width": n,
@@ -201,19 +239,21 @@ def main() -> int:
             "s_per_fold": round((t1 - t0) / n, 4),
             "main_cpu_s": round(tc1 - tc0, 3),
             "proc_cpu_s": round((ru1.ru_utime + ru1.ru_stime) - (ru0.ru_utime + ru0.ru_stime), 3),
+            "host_prep_cpu_s": round(p_cpu, 3),
             "aiclk": s,
             "aiclk_median": med,
             "clock_artifact": med is None or clocksample.is_clock_artifact(med, arch),
             "loadavg": [round(x, 2) for x in os.getloadavg()],
             "_next": nxt,
-        }, host.submit(write, prepared, preds, sdir)
+        }, wf
 
     # 1) Warmup blocks (no timing lock held)
     for w in range(a.warmup):
         ps = stage_paths(f"warm{w}")
-        r, wf = fold_wide(host.submit(prep, ps), work / f"out_warm{w}", lambda: None)
+        r, wf = fold_wide(submit_prep(ps), work / f"out_warm{w}", lambda: None)
         r.pop("_next")
-        r["digests"], r["plddt"] = wf.result()
+        r["digests"], r["plddt"], w_cpu = finish_write(wf)
+        r["host_write_cpu_s"] = round(w_cpu, 3)
         rec["warmup"].append(r)
         if w == 0:
             rec["a2t_sparse"] = a2t_sparse_state()
@@ -239,9 +279,10 @@ def main() -> int:
         print(f"[lock] acquired {a.timing_lock} ({a.timing_lock_mode}) after {wait_s:.2f}s", flush=True)
         if wait_s > 5.0:
             ps = stage_paths("warm_postlock")
-            r, wf = fold_wide(host.submit(prep, ps), work / "out_warm_postlock", lambda: None)
+            r, wf = fold_wide(submit_prep(ps), work / "out_warm_postlock", lambda: None)
             r.pop("_next")
-            r["digests"], r["plddt"] = wf.result()
+            r["digests"], r["plddt"], w_cpu = finish_write(wf)
+            r["host_write_cpu_s"] = round(w_cpu, 3)
             rec["warmup"].append(r)
             print(f"[warm postlock] {r['s_per_fold']:.4f} s/fold  aiclk={r['aiclk_median']}", flush=True)
             dump()
@@ -250,19 +291,20 @@ def main() -> int:
     try:
         t_steady_mono = time.monotonic()
         b = 0
-        nxt = host.submit(prep, stage_paths(f"b{b}"))
+        nxt = submit_prep(stage_paths(f"b{b}"))
         last = None
         while True:
             sdir = work / f"out_b{b}"
             # Keep feeding blocks until steady window reaches duration_s
             def queue_next(idx=b + 1):
-                return host.submit(prep, stage_paths(f"b{idx}"))
+                return submit_prep(stage_paths(f"b{idx}"))
 
             r, wf = fold_wide(nxt, sdir, queue_next)
             nxt = r.pop("_next")
             if last is not None:
                 lr, lwf = last
-                lr["digests"], lr["plddt"] = lwf.result()
+                lr["digests"], lr["plddt"], w_cpu = finish_write(lwf)
+                lr["host_write_cpu_s"] = round(w_cpu, 3)
                 rec["blocks"].append(lr)
                 dump()
             elapsed = time.monotonic() - t_steady_mono
@@ -276,14 +318,24 @@ def main() -> int:
             if elapsed >= a.duration_s:
                 break
         # Drain the pre-queued next prep and last write
-        nxt.result()
+        if host_proc is not None:
+            b_id, s_idx, _b, _, _ = host_proc.unpack_prep(nxt.result())
+            del _b
+            host_proc.release_slot(s_idx)
+            host_proc.drop_block(b_id)
+        else:
+            nxt.result()
         if last is not None:
             lr, lwf = last
-            lr["digests"], lr["plddt"] = lwf.result()
+            lr["digests"], lr["plddt"], w_cpu = finish_write(lwf)
+            lr["host_write_cpu_s"] = round(w_cpu, 3)
             rec["blocks"].append(lr)
             dump()
     finally:
-        host.shutdown(wait=True)
+        if host_proc is not None:
+            host_proc.shutdown(wait=True)
+        if host is not None:
+            host.shutdown(wait=True)
         if lock_fh is not None:
             fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
             lock_fh.close()
@@ -302,6 +354,8 @@ def main() -> int:
     loads = [x["loadavg"][0] for x in blks]
     warm_sets = {tuple(x["digests"]) for x in rec["warmup"]}
     steady_sets = {tuple(x["digests"]) for x in blks}
+    proc_cpu_pf = sum(x["proc_cpu_s"] for x in blks) / n_folds
+    host_cpu_pf = sum(x.get("host_prep_cpu_s", 0.0) + x.get("host_write_cpu_s", 0.0) for x in blks) / n_folds
 
     rec["summary"] = {
         "n_blocks": len(blks),
@@ -321,7 +375,9 @@ def main() -> int:
         "loadavg_min": min(loads) if loads else None,
         "loadavg_max": max(loads) if loads else None,
         "main_cpu_s_per_fold": round(sum(x["main_cpu_s"] for x in blks) / n_folds, 3),
-        "proc_cpu_s_per_fold": round(sum(x["proc_cpu_s"] for x in blks) / n_folds, 3),
+        "proc_cpu_s_per_fold": round(proc_cpu_pf, 3),
+        "host_cpu_s_per_fold": round(host_cpu_pf, 3),
+        "total_cpu_s_per_fold": round(proc_cpu_pf + host_cpu_pf, 3),
         "warm_digest_sets": len(warm_sets),
         "steady_digest_sets": len(steady_sets),
         "all_digests_identical": len(warm_sets | steady_sets) == 1,
