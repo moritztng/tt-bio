@@ -25,6 +25,8 @@ ap.add_argument("--repeat", type=int, default=3)
 ap.add_argument("--dmabl", type=int, default=0,
                 help="trimul_tail.T2_DMABL, set before the build: 1 skips T2CM's L1 gather reads, "
                      "2 its stage DRAM reads, 3 both. The values are wrong; this prices the two halves.")
+ap.add_argument("--t2abl", type=int, default=0,
+                help="trimul_tail.T2_ABL, set before the build: bits 1 LN, 2 p GEMM, 4 gate GEMM + sigmoid, 8 epilogue. Prices T2CM's COMPUTE phases in the fold the way --dmabl priced its data movement. Values move; diagnostic only.")
 ap.add_argument("--normal", dest="fast", action="store_false")
 ap.set_defaults(fast=True)
 args = ap.parse_args()
@@ -40,6 +42,8 @@ from tt_bio import trimul_tail as _trimul_tail_mod
 
 if args.dmabl:
     _trimul_tail_mod.T2_DMABL = args.dmabl
+if args.t2abl:
+    _trimul_tail_mod.T2_ABL = args.t2abl
 
 cur = set(T.parse_levers(ER.fold_levers(args.fast)))
 for tok in args.levers.replace("+", " +").replace("-", " -").split():
@@ -70,7 +74,7 @@ for _ in range(args.repeat):
     folds.append({"wall_s": round(dt, 4), "aiclk_median": s0.get("median"),
                   "aiclk_min": s0.get("min"), "digest": dig})
 
-rec = {"label": args.label, "levers_arg": args.levers, "dmabl": args.dmabl, "model": args.model, "fast": args.fast,
+rec = {"label": args.label, "levers_arg": args.levers, "dmabl": args.dmabl, "t2abl": args.t2abl, "model": args.model, "fast": args.fast,
        "levers_live": sorted(cur), "folds": folds,
        "wall_median_s": round(statistics.median(f["wall_s"] for f in folds), 4),
        "digest": folds[-1]["digest"], "host": os.uname().nodename,
