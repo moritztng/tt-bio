@@ -97,6 +97,10 @@ def _run_one(args: argparse.Namespace) -> None:
                 cif_path = m.get("cif") or m.get("cif_path") or m.get("path")
                 if cif_path and Path(cif_path).exists():
                     cif_sha = hashlib.sha256(Path(cif_path).read_bytes()).hexdigest()[:16]
+            if not cif_sha and meta.get("struct_dir"):   # tt_baseline folds write here and return no digest
+                cifs = sorted(Path(meta["struct_dir"]).glob("*.cif"))
+                if cifs:
+                    cif_sha = hashlib.sha256(cifs[0].read_bytes()).hexdigest()[:16]
 
         cs = clk.summary().get(0) or {}
         try:
