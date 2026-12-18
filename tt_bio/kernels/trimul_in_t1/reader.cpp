@@ -192,6 +192,9 @@ void kernel_main() {
 #if T1MCAST
     constexpr uint32_t MC = (T1SPLIT ? 9 : 7) + T1STATS;   // weight_mcast.hpp's common args
     const bool sender = get_arg_val<uint32_t>(2);
+#if T1WSTREAM
+    const uint32_t row_py = get_arg_val<uint32_t>(4);
+#endif
     if (sender) {
 #endif
     uint32_t w;
@@ -243,7 +246,7 @@ void kernel_main() {
 #if T1WSTREAM
         const uint32_t addr[] = {get_write_ptr(gamma_cb), get_write_ptr(beta_cb)};
         const uint32_t bytes[] = {Kt * gtb, Kt * gtb};
-        weight_mcast::send<MC>(addr, bytes, 2);
+        weight_mcast::send_row<MC>(addr, bytes, 2, row_py, 1);
 #else
         const uint32_t addr[] = {get_write_ptr(w_cb), get_write_ptr(gamma_cb), get_write_ptr(beta_cb),
                                  NG ? get_write_ptr(wo_cb) : 0};
@@ -251,7 +254,11 @@ void kernel_main() {
         weight_mcast::send<MC>(addr, bytes, NG ? 4 : 3);
 #endif
     } else {
+#if T1WSTREAM
+        weight_mcast::receive_row<MC>(row_py, 1);
+#else
         weight_mcast::receive<MC>();
+#endif
     }
 #endif
 #if !T1WSTREAM
@@ -336,9 +343,10 @@ void kernel_main() {
                 for (uint32_t n = 0; n < GSBW; ++n, p += otb)
                     noc_async_read_page(k * NTGT + N0 + n0 + n, wo, p);
             noc_async_read_barrier();
-            weight_mcast::send_seq<MC>(dst, Kt * GSBW * otb, mcast_seq++);
+            const uint32_t b = Kt * GSBW * otb;
+            weight_mcast::send_row<MC>(&dst, &b, 1, row_py, mcast_seq++);
         } else {
-            weight_mcast::receive_seq<MC>(mcast_seq++);
+            weight_mcast::receive_row<MC>(row_py, mcast_seq++);
         }
 #else
         if (active) {
@@ -361,9 +369,10 @@ void kernel_main() {
             for (uint32_t t = (Q0 + q) * Kt; t < (Q0 + q + 1) * Kt; ++t, p += wtb) noc_async_read_page(t, wp, p);
             for (uint32_t t = (Q0 + q) * Kt; t < (Q0 + q + 1) * Kt; ++t, p += wtb) noc_async_read_page(t, wg, p);
             noc_async_read_barrier();
-            weight_mcast::send_seq<MC>(dst, 2 * Kt * wtb, mcast_seq++);
+            const uint32_t b = 2 * Kt * wtb;
+            weight_mcast::send_row<MC>(&dst, &b, 1, row_py, mcast_seq++);
         } else {
-            weight_mcast::receive_seq<MC>(mcast_seq++);
+            weight_mcast::receive_row<MC>(row_py, mcast_seq++);
         }
 #else
         if (active) {
