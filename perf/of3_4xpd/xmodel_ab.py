@@ -196,8 +196,14 @@ def main():
     # its clock is not a measurement.
     def one(tag):
         phase_s.clear()
+        # Host-CPU accounting beside the wall: thread_time is the dispatching thread's own CPU,
+        # process_time counts every worker thread. A fold whose main-thread CPU approaches its wall
+        # cannot be shortened by any lever that only shortens device time, however well it grades.
+        # time.thread_time()/process_time() are counters, not instruments: no syncs, no wrappers.
+        tc0, tp0 = time.thread_time(), time.process_time()
         with clocksample.during(period=1.0) as clk:
             fold_s, m = one_fold()
+        main_cpu_s, proc_cpu_s = time.thread_time() - tc0, time.process_time() - tp0
         cs = clk.summary().get(0) or {}
         for p in sorted(struct_dir.glob("*.cif")):  # the structure itself, for an RMSD between arms
             shutil.copyfile(p, a.out.parent / f"{tag}_{p.name}")
@@ -205,6 +211,9 @@ def main():
         if plddt is None:
             plddt = m.get("complex_plddt")
         return {"tag": tag, "fold_s": round(fold_s, 3), "plddt": plddt,
+                "main_cpu_s": round(main_cpu_s, 3), "proc_cpu_s": round(proc_cpu_s, 3),
+                "host_frac_main": round(main_cpu_s / fold_s, 3) if fold_s else None,
+                "proc_cpu_per_wall": round(proc_cpu_s / fold_s, 3) if fold_s else None,
                 "conf": {k: m[k] for k in ("confidence_score", "ptm", "iptm", "complex_plddt",
                                            "complex_iplddt") if k in m},
                 "n_tokens": m.get("n_tokens"), "n_atoms": m.get("n_atoms"),
