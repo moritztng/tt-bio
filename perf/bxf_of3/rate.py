@@ -7,6 +7,10 @@ tree has it, and a tree without it measures the same loop serially. Every target
 on content can read as a win. The rate is the wall of jobs 2..N over N-1 (job 1 pays the compiles and has no
 prefetch in front of it); `--passes 2` runs the list twice and reads only the second pass.
 
+`--abba` (prefetch tree only): ONE process runs a warm pass, then serial / prefetch / prefetch / serial passes, so the
+A/B carries no process-to-process variance, and hashes every job's ATOM/HETATM records. A fold repeats bit-identically
+within a process, so equal hashes across the serial and prefetch passes prove the prefetch changes no arithmetic.
+
   python perf/bxf_of3/rate.py --tree $WT --data ~/spd-data --inputs 9TH6_512,9W89_512,... [--fast] --out x.json
 """
 import argparse
@@ -27,6 +31,7 @@ def main():
     ap.add_argument("--fast", action="store_true")
     ap.add_argument("--samples", type=int, default=5)
     ap.add_argument("--passes", type=int, default=2)
+    ap.add_argument("--abba", action="store_true", help="warm, serial, prefetch, prefetch, serial in one process")
     ap.add_argument("--out", type=Path, required=True)
     a = ap.parse_args()
 
@@ -65,7 +70,17 @@ def main():
            "host": os.uname().nodename, "card": os.environ.get("TT_VISIBLE_DEVICES"),
            "started": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "passes": []}
 
-    for p in range(a.passes):
+    import hashlib
+    modes = ["warm", "serial", "prefetch", "prefetch", "serial"] if a.abba else ["auto"] * a.passes
+    assert not a.abba or prefetch, "--abba needs the prefetch tree"
+
+    def atoms_digest(out):
+        h = hashlib.sha256()
+        for f in sorted(out.rglob("*.cif")):
+            h.update(b"".join(ln for ln in f.read_bytes().splitlines(True) if ln.startswith((b"ATOM", b"HETATM"))))
+        return h.hexdigest()[:16]
+
+    for p, mode in enumerate(modes):
         jobs = [{"id": f"p{p}-{n}", "name": f"{n}.yaml",
                  "input_b64": base64.b64encode((a.data / "inputs" / f"{n}.yaml").read_bytes()).decode()}
                 for n in names]
@@ -73,23 +88,36 @@ def main():
         with clocksample.during(period=1.0) as clk:
             t_all = time.perf_counter()
             for k, job in enumerate(jobs):
-                state.upcoming = jobs[k + 1] if k + 1 < len(jobs) else None
+                serial = mode in ("warm", "serial")
+                state.upcoming = jobs[k + 1] if k + 1 < len(jobs) and not serial else None
                 d = Path(tempfile.mkdtemp(prefix=f"of3-rate-{job['id']}-", dir=work))
                 (d / "out").mkdir()
                 path = stage_input(job, d / job["name"])
                 t0 = time.perf_counter()
                 state.fold_one(path, dict(cfg, struct_dir=str(d / "out"), job_id=job["id"]))
-                folds.append({"job": job["id"], "wall_s": round(time.perf_counter() - t0, 3)})
+                folds.append({"job": job["id"], "wall_s": round(time.perf_counter() - t0, 3),
+                              "atoms": atoms_digest(d / "out")})
                 print(f"[rate] pass {p} {job['id']} {folds[-1]['wall_s']} s", flush=True)
             total = time.perf_counter() - t_all
         cs = clk.summary().get(0) or {}
         steady = sum(f["wall_s"] for f in folds[1:]) / (len(folds) - 1)
-        rec["passes"].append({"folds": folds, "total_s": round(total, 3), "rate_s": round(steady, 3),
+        rec["passes"].append({"mode": mode, "folds": folds, "total_s": round(total, 3), "rate_s": round(steady, 3),
                               "aiclk": {k: cs.get(k) for k in ("median", "min", "max", "n")}})
-        print(f"[rate] pass {p} RATE {steady:.3f} s/fold (jobs 2..{len(folds)}), aiclk {cs.get('median')}",
+        print(f"[rate] pass {p} {mode} RATE {steady:.3f} s/fold (jobs 2..{len(folds)}), aiclk {cs.get('median')}",
               flush=True)
         a.out.parent.mkdir(parents=True, exist_ok=True)
         a.out.write_text(json.dumps(rec, indent=1) + "\n")
+    if a.abba:
+        by = {}
+        for ps in rec["passes"]:
+            for f in ps["folds"]:
+                by.setdefault(f["job"].split("-", 1)[1], set()).add(f["atoms"])
+        rec["identical"] = sum(len(v) == 1 for v in by.values())
+        r = lambda m: [ps["rate_s"] for ps in rec["passes"] if ps["mode"] == m]
+        rec["abba"] = {"serial": r("serial"), "prefetch": r("prefetch")}
+        a.out.write_text(json.dumps(rec, indent=1) + "\n")
+        print(f"[rate] ABBA serial {r('serial')} prefetch {r('prefetch')}; atoms identical "
+              f"{rec['identical']}/{len(by)} targets across all passes", flush=True)
 
 
 if __name__ == "__main__":
