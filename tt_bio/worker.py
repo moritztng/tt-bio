@@ -1304,7 +1304,7 @@ def _openfold3_fold_kwargs(model, host: "OpenFold3HostInputs") -> dict:
             model.ckc, rafe_sd, host.features, host.aux["atom_mask"], n_pad=host.aux["NP"])
     else:
         cl0_d, plm0_d = None, None
-        cl0, plm0 = ref_atom_embed(rafe_sd, host.features)
+        cl0, plm0 = ref_atom_embed(rafe_sd, host.features, host.aux["nb"])
     dm_aux_host = dict(
         cl0=cl0, plm0=plm0, cl0_d=cl0_d, plm0_d=plm0_d, atom_mask=host.aux["atom_mask"],
         atom_to_token_index=host.aux["atom_to_token_index"],

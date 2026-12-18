@@ -315,12 +315,28 @@ def ref_atom_block_inputs(features: dict, atom_mask: torch.Tensor):
     return dlm, vlm, inv_sq_dists
 
 
-def ref_atom_embed(w: dict, features: dict) -> tuple[torch.Tensor, torch.Tensor]:
+def _pad_blocks(x: torch.Tensor, nb: int | None) -> torch.Tensor:
+    """Append empty blocks so a block tensor carries the bucketed block count."""
+    if nb is None or x.shape[0] >= nb:
+        return x
+    return F.pad(x, (0,) * (2 * (x.dim() - 1)) + (0, nb - x.shape[0]))
+
+
+def ref_atom_embed(w: dict, features: dict,
+                   nb: int | None = None) -> tuple[torch.Tensor, torch.Tensor]:
     """Host replica of OF3 ``RefAtomFeatureEmbedder`` (Algorithm 5, line 1-7).
 
     ``w`` is the encoder's ``ref_atom_feature_embedder`` sub-state-dict (all eight
     linears are bias-free in the OF3 checkpoint). Returns ``cl`` [n_atom, c_atom] and
     ``plm`` [nb, n_query, n_key, c_atom_pair].
+
+    ``nb`` is the block count the rest of the fold is running at. It is the target's own
+    unless `derive_block_aux` bucketed it up, and ``plm`` is the one tensor on this leg built
+    from ``features`` rather than from that aux, so without this it keeps the target's real
+    block count while every other block tensor carries the bucketed one, and the atom
+    transformer reshapes a pair bias of the wrong volume. The appended blocks are zero, which
+    is what the block they pad is: `aux["invalid_mask"]` is True there and `vlm` is 0, so the
+    pair bias is -1e9 and nothing in a pad block reaches an atom.
     """
     names = ("linear_ref_pos", "linear_ref_charge", "linear_ref_mask",
              "linear_ref_element", "linear_ref_atom_chars")
@@ -334,14 +350,14 @@ def ref_atom_embed(w: dict, features: dict) -> tuple[torch.Tensor, torch.Tensor]
             + _lin(inv_sq_dists, w, "linear_inv_sq_dists") * vlm
             + _lin(vlm, w, "linear_valid_mask") * vlm
         )
-        return cl, plm
+        return cl, _pad_blocks(plm, nb)
     # The same sum in one buffer. vlm is 0/1, so multiplying each term by it and then the sum
     # once are equal values, and a one-wide linear is one product per element. Bit-identical
     # to the three-term form, at half the host time (eight 34 MB passes become four).
     plm = _lin(dlm, w, "linear_ref_offset")
     plm.add_(inv_sq_dists * w["linear_inv_sq_dists.weight"].float()[:, 0])
     plm.add_(w["linear_valid_mask.weight"].float()[:, 0])
-    return cl, plm.mul_(vlm)
+    return cl, _pad_blocks(plm.mul_(vlm), nb)
 
 
 def ref_atom_device_inputs(dev, features: dict, atom_mask: torch.Tensor,
@@ -395,9 +411,14 @@ def atom_pair_completion(enc: dict, cl: torch.Tensor, plm: torch.Tensor,
     # In place, in two scratch buffers: the same ops in the same order as
     # (plm + cl_lm*mask) -> 3-layer relu MLP -> (plm + h)*mask, bit for bit, without
     # allocating a fresh 34 MB tensor per op.
-    pm = pair_mask.unsqueeze(-1)
-    cl_lm = torch.add(_lin(cl_l.relu().unsqueeze(-2), enc, "linear_l"),
-                      _lin(cl_m.relu().unsqueeze(-3), enc, "linear_m"))
+    # `plm` already carries the block count the fold is running at, bucketed or not, and this
+    # leg re-blocks `cl` from the atom mask, which only ever knows the target's real one. Pad
+    # to `plm` rather than the other way round: an appended block is empty, its pair mask is 0,
+    # and `plm` is 0 there too, so completion leaves it 0.
+    nb_run = plm.shape[0]
+    pm = _pad_blocks(pair_mask.unsqueeze(-1), nb_run)
+    cl_lm = _pad_blocks(torch.add(_lin(cl_l.relu().unsqueeze(-2), enc, "linear_l"),
+                                  _lin(cl_m.relu().unsqueeze(-3), enc, "linear_m")), nb_run)
     plm = cl_lm.mul_(pm).add_(plm)
     flat = plm.view(-1, plm.shape[-1])
     a, b = torch.empty_like(flat), torch.empty_like(flat)
@@ -424,7 +445,7 @@ def run_input_atom_encoder(dev, compute_kernel_config, sd: dict, features: dict,
     atom_mask = aux["atom_mask"]
     n_atom, nb, NP = aux["n_atom"], aux["nb"], aux["NP"]
 
-    cl, plm = ref_atom_embed(_sub(enc, "ref_atom_feature_embedder"), features)
+    cl, plm = ref_atom_embed(_sub(enc, "ref_atom_feature_embedder"), features, nb)
     plm = atom_pair_completion(enc, cl, plm, atom_mask)
 
     at = at or input_atom_transformer(compute_kernel_config, sd)
