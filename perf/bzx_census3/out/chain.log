@@ -3,3 +3,19 @@
 2026-12-18T13:33:30Z end prof rc=0
 2026-12-18T13:33:30Z report rc=0
 2026-12-18T13:33:30Z chain waiting for benchlock (try 1)
+2026-12-18T14:33:40Z chain start pid 2271434 main 04952800c
+2026-12-18T14:33:40Z start timed_normal: /home/ttuser/tt-bio-dev/env/bin/python perf/of3_4xpd/xmodel_ab.py --model boltz2 --tree /home/ttuser/.coworker/wt/bzx-census3 --size 512 --repeat 5 --label normal --out /home/ttuser/.coworker/wt/bzx-census3/perf/bzx_census3/out/timed_normal.json
+2026-12-18T14:38:13Z end timed_normal rc=0
+2026-12-18T14:38:15Z start timed_fast: /home/ttuser/tt-bio-dev/env/bin/python perf/of3_4xpd/xmodel_ab.py --model boltz2 --tree /home/ttuser/.coworker/wt/bzx-census3 --size 512 --repeat 4 --label fast --fast --out /home/ttuser/.coworker/wt/bzx-census3/perf/bzx_census3/out/timed_fast.json
+2026-12-18T14:40:36Z end timed_fast rc=0
+2026-12-18T14:40:38Z start abl_rec0: /home/ttuser/tt-bio-dev/env/bin/python perf/of3_4xpd/xmodel_ab.py --model boltz2 --tree /home/ttuser/.coworker/wt/bzx-census3 --size 512 --repeat 3 --recycles 0 --label rec0 --out /home/ttuser/.coworker/wt/bzx-census3/perf/bzx_census3/out/abl_rec0.json
+2026-12-18T14:41:35Z end abl_rec0 rc=0
+2026-12-18T14:41:35Z start abl_steps100: /home/ttuser/tt-bio-dev/env/bin/python perf/of3_4xpd/xmodel_ab.py --model boltz2 --tree /home/ttuser/.coworker/wt/bzx-census3 --size 512 --repeat 3 --steps 100 --label steps100 --out /home/ttuser/.coworker/wt/bzx-census3/perf/bzx_census3/out/abl_steps100.json
+2026-12-18T14:43:13Z end abl_steps100 rc=0
+2026-12-18T14:43:13Z start census_normal: /home/ttuser/tt-bio-dev/env/bin/python perf/bzx_census3/census.py --reps 2 --phase-reps 2 --out /home/ttuser/.coworker/wt/bzx-census3/perf/bzx_census3/out/census_normal.json
+2026-12-18T14:45:14Z end census_normal rc=0
+2026-12-18T14:45:14Z start notrace_normal: /home/ttuser/tt-bio-dev/env/bin/python perf/bzx_census3/census.py --no-trace --reps 1 --phase-reps 2 --out /home/ttuser/.coworker/wt/bzx-census3/perf/bzx_census3/out/notrace_normal.json
+2026-12-18T14:47:53Z end notrace_normal rc=0
+2026-12-18T14:47:53Z locked legs done
+2026-12-18T14:47:53Z locked part rc=0
+2026-12-18T14:47:53Z chain done
