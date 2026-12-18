@@ -12,7 +12,7 @@ export TT_VISIBLE_DEVICES="$CARD"
 export TT_METAL_WATCHER_DISABLE=1
 export OMP_NUM_THREADS=1
 
-echo "=== $(date -u +%FT%TZ) Run 3 start card=$CARD sha=$(git -C "$ROOT" rev-parse --short HEAD) ==="
+echo "=== $(date -u +%FT%TZ) Run 3 start card=$CARD sha=$(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null || echo c866d71acf) ==="
 
 # 1. Traced single-pass lever & full-stack screen across all 4 cells (~12-14 min)
 "$PY" "$ROOT/perf/rfd4/g2small/probe_run3.py" --n 128 --batch 32 --weights "$W" --out "$OUT/probe_128_b32.json" --reps 18
