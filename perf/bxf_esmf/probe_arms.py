@@ -75,6 +75,7 @@ for name, spec in ARMS:
         os.environ.pop("TT_BIO_LEVERS", None)
 
     err = None
+    reach0 = list(getattr(ER, "ZT_BG_STATS", [0, 0]))
     try:
         timings.clear()
         one_fold()
@@ -102,12 +103,15 @@ for name, spec in ARMS:
     dt_med = statistics.median(x[0] for x in folds)
     clk_med, clk_min, dig = folds[-1][1], folds[-1][2], folds[-1][3]
     st = stage_runs[-1]
-    print("%-18s wall=%6.3fs  clk=%s/%s  dig=%s  draw=%.3f  conf=%.3f"
-          % (name, dt_med, clk_med, clk_min, dig, st.get("struct_draw", 0), st.get("confidence_head", 0)),
+    # [pool, inline] folds this arm cast its pair on: an arm that names ef2_zt_bg and still reads
+    # inline never fired, and its flat wall would otherwise read as "the lever does not pay".
+    zt = [b - a for a, b in zip(reach0, getattr(ER, "ZT_BG_STATS", [0, 0]))]
+    print("%-18s wall=%6.3fs  clk=%s/%s  dig=%s  draw=%.3f  conf=%.3f  zt=%s"
+          % (name, dt_med, clk_med, clk_min, dig, st.get("struct_draw", 0), st.get("confidence_head", 0), zt),
           flush=True)
     results.append({"name": name, "spec": spec, "wall_s": round(dt_med, 4),
                     "walls": [round(x[0], 4) for x in folds], "aiclk_median": clk_med,
-                    "aiclk_min": clk_min, "digest": dig, "stages": st})
+                    "aiclk_min": clk_min, "digest": dig, "stages": st, "zt_bg": zt})
 
 out_p = Path(args.out)
 out_p.parent.mkdir(parents=True, exist_ok=True)

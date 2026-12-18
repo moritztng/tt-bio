@@ -906,6 +906,7 @@ DEVICE_UPLOAD = True
 #: main-thread CPU) runs beside that device work instead of in front of it. Bit-exact: `upload` does the same
 #: cast itself, so the bytes that cross PCIe are the ones the inline path sent. Unset follows the ef2_zt_bg lever.
 _ZT_BG = env_flag("TT_BIO_ESMFOLD2_ZT_BG", None)
+ZT_BG_STATS = [0, 0]  # [folds whose pair cast ran on the pool, folds that cast inline]
 
 # Off = esm 3.4.1's inline draw from the global RNG (perf/spd_gap_esmf/ab.py flips it between folds).
 PAIR_STATE_THREAD = True
@@ -1164,9 +1165,11 @@ def _install_resident_trunk_loop(model):
             zt_dt = torch.bfloat16 if DEVICE_UPLOAD else torch.float32
             zt_pool = ThreadPoolExecutor(1)
             zt_cast, zt = zt_pool.submit(lambda: padz(z).to(zt_dt)), None
+            ZT_BG_STATS[0] += 1
         else:
             zt_pool = zt_cast = None
             zt = up(padz(z).float())
+            ZT_BG_STATS[1] += 1
         ipt = None if per_loop else up(
             padz(inject_proj(msa_loops[0] if msa_loops else None)).float())
         at = ftw._from_torch(a.reshape(1, 1, 1, -1).float())  # parcae a, broadcasts over L,L
