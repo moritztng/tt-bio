@@ -44,6 +44,8 @@ def load_leg(d: pathlib.Path) -> dict | None:
                     stats = line.split("WHFUSE_STATS:", 1)[1].strip()
                 break
     by_seed = {int(r["seed"]): r for r in warm}
+    # One record per seed: a restarted cell can log a seed twice, and the second reading is the one on disk.
+    warm = [by_seed[s] for s in sorted(by_seed)]
     des_pd = [r["design_s"] / r["designs"] for r in warm]
     wall_pd = [r["wall_s"] / r["designs"] for r in warm]
     clks = [r["aiclk_mhz"] for r in warm if r.get("aiclk_mhz") is not None]
