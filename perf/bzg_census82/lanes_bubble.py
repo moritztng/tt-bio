@@ -86,6 +86,23 @@ class SubprocessSampler:
         except OSError:
             pass
 
+    def __enter__(self):
+        return self.start()
+
+    def __exit__(self, *exc):
+        self.stop()
+        return False
+
+    def summary(self):
+        if not self.rows:
+            return {}
+        return {
+            "n": len(self.rows),
+            "aiclk_med": round(statistics.median(r[1] for r in self.rows), 1),
+            "W_mean": round(sum(r[2] for r in self.rows) / len(self.rows), 2),
+            "T_max": round(max(r[4] for r in self.rows), 1),
+        }
+
     def window(self, t0: float, t1: float):
         return [r for r in self.rows if t0 <= r[0] < t1]
 
