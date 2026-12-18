@@ -774,13 +774,14 @@ class FlowGlue(torch.nn.Module):
             return s_init, self.pair_repr_builder(batch)
         return s_init, self.pair_split.inputs(batch, pair_constant, modulation)
 
-    def heads(self, s, batch: dict, *, insertion: bool = True, device_heads=None
-              ) -> dict[str, dict[str, object]]:
+    def heads(self, s, batch: dict, *, insertion: bool = True, sequence: bool = True,
+              device_heads=None) -> dict[str, dict[str, object]]:
         """The four readouts. `emit_masks` decide which tokens a modality may move.
 
         The sampler reads the insertion logits from the final step alone (`sampler.SamplerOutput`),
-        and they are a [tokens, tokens] bilinear map, so `insertion=False` leaves them out of a step
-        whose output is only a state update. Every other readout is computed as it always was.
+        and sequence logits from the final step (and trajectory snapshot steps when requested), so
+        `insertion=False` / `sequence=False` leave them out of steps whose output is only a state
+        update.
 
         When ``s`` is a device tensor (not a ``torch.Tensor``) or ``device_heads`` is supplied,
         dispatches to :class:`tt_bio.rfd4.heads.DeviceHeads` on card; host ``torch.Tensor`` inputs
@@ -791,7 +792,7 @@ class FlowGlue(torch.nn.Module):
                 raise TypeError(
                     "FlowGlue.heads received a device tensor without `device_heads` attached "
                     "(pass device_heads=... or attach glue._device_heads)")
-            return dh(s, batch, insertion=insertion)
+            return dh(s, batch, insertion=insertion, sequence=sequence)
         from tt_bio._vendor.rfd4_prep._cif.model_masks import compute_flow_emit_masks
 
         emit = compute_flow_emit_masks(batch)
@@ -801,7 +802,7 @@ class FlowGlue(torch.nn.Module):
             "local_latents": {param["local_latents"]:
                               self.local_latents_linear(s) * emit["local_latents"][..., None]},
         }
-        if self.sequence_readout_enabled:
+        if sequence and self.sequence_readout_enabled:
             seq_s = s.detach() if getattr(self, "sequence_readout_detach", True) else s
             out["sequence"] = {"logits": self.sequence_readout(seq_s) * batch["padding_mask"][..., None]}
         if insertion:
@@ -834,7 +835,8 @@ class FlowNetwork:
 
     def __init__(self, glue: FlowGlue, trunk: Callable, batch: dict, *,
                  condition_on_recycle_remaining: bool = True, plan: list | None = None,
-                 conditioning=None, cfg=None, max_branch_batch: int | None = None):
+                 conditioning=None, cfg=None, max_branch_batch: int | None = None,
+                 save_trajectory_every: int = 0):
         self.glue = glue
         self.trunk = trunk
         self.batch = batch
@@ -865,6 +867,7 @@ class FlowNetwork:
         #: The design's fixed sequence-feature projection, per lane width (`tt_bio.rfd4.seq`).
         self._seq_constant: dict = {}
         self.plan = plan
+        self.save_trajectory_every = int(save_trajectory_every)
         self._conditioned: dict = {}
         self._like = None
         #: A `heads.DeviceHeads` runs the heads on the card, on s before it is read back, and
@@ -873,6 +876,7 @@ class FlowNetwork:
         #: trunk whose `collect` takes a readout.
         self.device_heads = None
         self._head_masks: dict = {}
+        self._head_emit_host: dict = {}
 
     def __call__(self, x_t: dict[str, Any], t: dict[str, float], *, recycle_depth: int,
                  step: int) -> dict[str, dict[str, Any]]:
@@ -1112,13 +1116,31 @@ class FlowNetwork:
         """`FlowGlue.heads` on the trunk's s while it is still on the card, read back."""
         import ttnn
 
+        from .. import ops
         from ..tenstorrent import download
 
         dh = self.device_heads
+        keep_ins = self.keeps_insertion(step)
+        keep_seq = self.keeps_sequence(step)
+        if not ops.taping() and getattr(dh, "_ca_ll_hi", None) is not None and hasattr(dh, "call_host"):
+            hkey = (int(s_out.shape[0]), n)
+            masks_h = self._head_emit_host.get(hkey)
+            if masks_h is None:
+                from tt_bio._vendor.rfd4_prep._cif.model_masks import compute_flow_emit_masks
+
+                emit = compute_flow_emit_masks(batch)
+                masks_h = (
+                    torch.as_tensor(emit["bb_ca"], dtype=torch.float32)[..., None],
+                    torch.as_tensor(emit["local_latents"], dtype=torch.float32)[..., None],
+                    torch.as_tensor(batch["padding_mask"], dtype=torch.float32)[..., None],
+                )
+                self._head_emit_host[hkey] = masks_h
+            return dh.call_host(s_out, n, masks_h[0], masks_h[1], masks_h[2],
+                                insertion=keep_ins, sequence=keep_seq)
         key = (int(s_out.shape[0]), int(s_out.shape[1]))
         if key not in self._head_masks:  # the emit masks read the features only, never the state
             self._head_masks[key] = dh._upload_masks(batch, key[1])
-        out = dh(s_out, batch, insertion=self.keeps_insertion(step), masks_dev=self._head_masks[key])
+        out = dh(s_out, batch, insertion=keep_ins, sequence=keep_seq, masks_dev=self._head_masks[key])
         host = {}
         for head, fields in out.items():
             host[head] = {}
@@ -1142,7 +1164,8 @@ class FlowNetwork:
                         n_rows = int(g_s.shape[0])
                         b_cur = int(batch["padding_mask"].shape[0])
                         b_exp = _repeat_batch(batch, n_rows // b_cur) if b_cur != n_rows else batch
-                        g_out = self.glue.heads(g_s, b_exp, insertion=self.keeps_insertion(step))
+                        g_out = self.glue.heads(g_s, b_exp, insertion=self.keeps_insertion(step),
+                                                sequence=self.keeps_sequence(step))
                     else:
                         g_out = g_s
                     n_sub = int(next(iter(next(iter(g_out.values())).values())).shape[0]) // n_designs
@@ -1156,10 +1179,12 @@ class FlowNetwork:
         if not torch.is_tensor(s):  # the card ran them (`device_heads`)
             return s
         with torch.no_grad():
-            return self.glue.heads(s, batch, insertion=self.keeps_insertion(step))
+            return self.glue.heads(s, batch, insertion=self.keeps_insertion(step),
+                                   sequence=self.keeps_sequence(step))
 
     def release(self) -> None:
         """Free the emit masks the card's heads read; the heads' weights belong to the engine."""
+        self._head_emit_host.clear()
         if not self._head_masks:
             return
         import ttnn
@@ -1176,6 +1201,14 @@ class FlowNetwork:
         5.05 ms a step at 620 tokens, 0.298 s of a design's 0.303 s (`perf/rfd4/heads/cost.py`).
         Without a plan the network cannot know which step is last and computes every readout."""
         return self.plan is None or step >= len(self.plan) - 1
+
+    def keeps_sequence(self, step: int) -> bool:
+        """Whether this step's sequence logits can still be read. The sampler keeps them from its
+        last step and any trajectory snapshot step (`save_trajectory_every`), so earlier steps skip
+        the [b, n, 768 -> 147] fp32 readout and its PCIe download."""
+        if self.plan is None or step >= len(self.plan) - 1:
+            return True
+        return self.save_trajectory_every > 0 and step % self.save_trajectory_every == 0
 
 
 def _repeat_batch(batch: dict, repeats: int) -> dict:
