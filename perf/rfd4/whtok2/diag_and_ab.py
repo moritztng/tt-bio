@@ -310,10 +310,12 @@ def run_ab(a, dev, state_nn, cfg, TR, T):
         ("adaln_packed", "+tok_adaln_packed", False),
         ("qkv_packed", "+tok_qkv_packed", False),
         ("adaln_w8", "+tok_adaln_packed,+tok_adaln_w8", False),
-        ("stack_eager", "+tok_exact_clean,+tok_adaln_packed,+tok_qkv_packed", False),
-        ("stack_w8_eager", "+tok_exact_clean,+tok_adaln_packed,+tok_qkv_packed,+tok_adaln_w8", False),
-        ("stack_traced", "+trunk_trace,+tok_exact_clean,+tok_adaln_packed,+tok_qkv_packed", True),
-        ("stack_w8_traced", "+trunk_trace,+tok_exact_clean,+tok_adaln_packed,+tok_qkv_packed,+tok_adaln_w8", True),
+        ("mm2d", "+tok_mm2d", False),
+        ("attn_mask_fused", "+tok_attn_mask_fused", False),
+        ("stack_eager", "+tok_exact_clean,+tok_adaln_packed,+tok_qkv_packed,+tok_mm2d,+tok_attn_mask_fused", False),
+        ("stack_w8_eager", "+tok_exact_clean,+tok_adaln_packed,+tok_qkv_packed,+tok_adaln_w8,+tok_mm2d,+tok_attn_mask_fused", False),
+        ("stack_traced", "+trunk_trace,+tok_exact_clean,+tok_adaln_packed,+tok_qkv_packed,+tok_mm2d,+tok_attn_mask_fused", True),
+        ("stack_w8_traced", "+trunk_trace,+tok_exact_clean,+tok_adaln_packed,+tok_qkv_packed,+tok_adaln_w8,+tok_mm2d,+tok_attn_mask_fused", True),
         ("base_end", "", False),
     ]
     if a.arms:
@@ -349,6 +351,7 @@ def run_ab(a, dev, state_nn, cfg, TR, T):
             rq0 = list(_RQ.STATS)
             gr0 = dict(_GR.STATS)
             af0 = list(_AF.STATS)
+            mm2d0 = list(TR.TOK_MM2D_STATS)
             adaln_keys0 = [k for k in _TBF._PROG_CACHE if k and k[0] == "adaln_fwd"]
 
             # Time eager
@@ -379,6 +382,7 @@ def run_ab(a, dev, state_nn, cfg, TR, T):
                     "rope_qkv": [b - a0 for a0, b in zip(rq0, _RQ.STATS)],
                     "gate_res": {k: _GR.STATS[k] - gr0[k] for k in _GR.STATS},
                     "attn_fused": [b - a0 for a0, b in zip(af0, _AF.STATS)],
+                    "tok_mm2d": [b - a0 for a0, b in zip(mm2d0, TR.TOK_MM2D_STATS)],
                     "adaln_fwd_cached": len([k for k in _TBF._PROG_CACHE if k and k[0] == "adaln_fwd"]),
                 },
             }

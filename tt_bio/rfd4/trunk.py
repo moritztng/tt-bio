@@ -23,6 +23,7 @@ passed as None and every multiply by it is skipped: x * 1 is x, bit for bit (`tr
 from __future__ import annotations
 
 import logging
+import math
 
 import ttnn
 
@@ -40,7 +41,7 @@ from ..envflags import env_flag
 from ..tenstorrent import (CORE_GRID_MAIN, Module, TriangleMultiplication, WeightScope, _pair_proj_minimal_matmul,
                            TraceScratch, _sdpa_program_config_for_lengths, bfp8_fidelity, device_generation,
                            download, dram_rise, fused_sdpa,
-                           lever, lever_scope, model_levers, refusals_learned, trace_region_size,
+                           lever, lever_scope, mm_sigmoid, model_levers, refusals_learned, trace_region_size,
                            under_lever_scope, upload)
 
 _log = logging.getLogger(__name__)
@@ -171,7 +172,156 @@ def _with_fidelity(ckc, fidelity: str | None, *, fp32_acc: bool | None = None, a
     )
 
 
-class _SeqLinMixin:
+#: `[served, declined]` counters for `tok_mm2d` (2D multicast `fuse_batch=True` on token linears).
+TOK_MM2D_STATS = [0, 0]
+_TOK_MM2D_PC_CACHE: dict = {}
+
+
+def _tok_mm2d_subblock(h_tiles: int, w_tiles: int, cap: int = 4) -> tuple[int, int]:
+    return max(
+        ((sh, sw) for sh in range(1, min(h_tiles, cap) + 1)
+         for sw in range(1, min(w_tiles, cap) + 1)
+         if h_tiles % sh == 0 and w_tiles % sw == 0 and sh * sw <= cap),
+        key=lambda hw: (hw[0] * hw[1], hw[1]),
+    )
+
+
+def _tok_mm2d_plan(
+    mt: int, kt: int, nt: int, max_gx: int, max_gy: int, *,
+    in0_tb: int = 2048, in1_tb: int = 2048, out_tb: int = 2048,
+    fp32_acc: bool = True, has_bias: bool = False, budget: int = 900_000,
+) -> tuple[int, int, int, int, int, int, int, int, int] | None:
+    """Analytic 2D multicast (`fuse_batch=True`) plan `(gx, gy, pm, pn, kb, sh, sw, oh, ow)`."""
+    if mt < 8 or nt < 8 or kt < 1 or max_gx < 1 or max_gy < 1:
+        return None
+    gx = min(max_gx, nt)
+    gy = min(range(1, min(max_gy, mt) + 1), key=lambda g: (math.ceil(mt / g), g))
+    pm = math.ceil(mt / gy)
+    pn = math.ceil(nt / gx)
+    cap = 4 if fp32_acc else 8
+
+    def _fit_kb(oh: int, ow: int):
+        sh, sw = _tok_mm2d_subblock(oh, ow, cap)
+        for kb in (16, 12, 8, 6, 4, 2, 1):
+            if kt % kb != 0:
+                continue
+            inter_tb = (4096 if fp32_acc else out_tb) if kt > kb else 0
+            bias_b = ow * out_tb if has_bias else 0
+            l1 = 2 * oh * kb * in0_tb + 2 * ow * kb * in1_tb + oh * ow * (out_tb + inter_tb) + bias_b
+            if l1 <= budget:
+                return (gx, gy, pm, pn, kb, sh, sw, oh, ow)
+        return None
+
+    best = _fit_kb(pm, pn)
+    if not has_bias and pn >= 16 and pn % 2 == 0 and (best is None or best[4] < 4):
+        alt = _fit_kb(pm, pn // 2)
+        if alt is not None and (best is None or alt[4] > best[4]):
+            best = alt
+    return best
+
+
+def _tok_mm2d_linear(mod, x, w, bias=None, dtype=None, **kw):
+    """Run an untaped token-track linear with explicit 2D multicast (`fuse_batch=True`), or return None."""
+    if not lever("tok_mm2d") or ops.taping():
+        return None
+    if kw.get("memory_config") is not None:
+        TOK_MM2D_STATS[1] += 1
+        return None
+    if (x.layout != ttnn.TILE_LAYOUT or w.layout != ttnn.TILE_LAYOUT
+            or x.is_sharded() or w.is_sharded() or len(w.shape) != 2):
+        TOK_MM2D_STATS[1] += 1
+        return None
+    dt = ttnn.bfloat16 if dtype is None else dtype
+    allowed = (ttnn.bfloat16, ttnn.bfloat8_b)
+    if x.dtype not in allowed or w.dtype not in allowed or dt not in allowed:
+        TOK_MM2D_STATS[1] += 1
+        return None
+    if list(x.shape) != list(x.padded_shape) or list(w.shape) != list(w.padded_shape):
+        TOK_MM2D_STATS[1] += 1
+        return None
+    m = math.prod(int(d) for d in x.padded_shape[:-1])
+    k = int(x.padded_shape[-1])
+    n = int(w.padded_shape[-1])
+    if m % 32 or k % 32 or n % 32:
+        TOK_MM2D_STATS[1] += 1
+        return None
+    ckc = kw.get("compute_kernel_config", mod.compute_kernel_config)
+    act = kw.get("activation")
+    if act is None:
+        fused_act = None
+        act_key = None
+    elif act == "sigmoid":
+        sig = mm_sigmoid(ckc)
+        fused_act = sig if isinstance(sig, ttnn.UnaryWithParam) else ttnn.UnaryWithParam(ttnn.UnaryOpType.SIGMOID)
+        act_key = ("sig", isinstance(sig, ttnn.UnaryWithParam))
+    elif isinstance(act, ttnn.UnaryWithParam):
+        fused_act = act
+        act_key = ("uwp", repr(act))
+    elif act == "silu":
+        fused_act = ttnn.UnaryWithParam(ttnn.UnaryOpType.SILU)
+        act_key = "silu"
+    elif act == "relu":
+        fused_act = ttnn.UnaryWithParam(ttnn.UnaryOpType.RELU)
+        act_key = "relu"
+    else:
+        TOK_MM2D_STATS[1] += 1
+        return None
+
+    dev = x.device()
+    g = dev.compute_with_storage_grid_size()
+    max_gx, max_gy = int(g.x), int(g.y)
+    in0_tb = 1088 if x.dtype == ttnn.bfloat8_b else 2048
+    in1_tb = 1088 if w.dtype == ttnn.bfloat8_b else 2048
+    out_tb = 1088 if dt == ttnn.bfloat8_b else 2048
+    fp32_acc = bool(getattr(ckc, "fp32_dest_acc_en", True))
+    budget = 900_000 if max_gx <= 8 else 1_150_000
+    key = (m // 32, k // 32, n // 32, max_gx, max_gy, in0_tb, in1_tb, out_tb,
+           fp32_acc, bias is not None, act_key, budget)
+    pc = _TOK_MM2D_PC_CACHE.get(key)
+    if pc is None:
+        plan = _tok_mm2d_plan(
+            m // 32, k // 32, n // 32, max_gx, max_gy,
+            in0_tb=in0_tb, in1_tb=in1_tb, out_tb=out_tb,
+            fp32_acc=fp32_acc, has_bias=(bias is not None), budget=budget,
+        )
+        if plan is None:
+            _TOK_MM2D_PC_CACHE[key] = False
+            TOK_MM2D_STATS[1] += 1
+            return None
+        gx, gy, pm, pn, kb, sh, sw, oh, ow = plan
+        pc = ttnn.MatmulMultiCoreReuseMultiCastProgramConfig(
+            compute_with_storage_grid_size=ttnn.CoreCoord(gx, gy),
+            in0_block_w=kb,
+            out_subblock_h=sh,
+            out_subblock_w=sw,
+            out_block_h=oh,
+            out_block_w=ow,
+            per_core_M=pm,
+            per_core_N=pn,
+            transpose_mcast=False,
+            fused_activation=fused_act,
+            fuse_batch=True,
+        )
+        _TOK_MM2D_PC_CACHE[key] = pc
+    elif pc is False:
+        TOK_MM2D_STATS[1] += 1
+        return None
+
+    TOK_MM2D_STATS[0] += 1
+    return ttnn.linear(x, w, bias=bias, dtype=dt, program_config=pc, compute_kernel_config=ckc)
+
+
+class _TokLinMixin:
+    """Routes untaped token-track linears through `tok_mm2d` when enabled."""
+
+    def _lin(self, x, w, bias=None, dtype=None, **kw):
+        out = _tok_mm2d_linear(self, x, w, bias=bias, dtype=dtype, **kw)
+        if out is not None:
+            return out
+        return super()._lin(x, w, bias=bias, dtype=dtype, **kw)
+
+
+class _SeqLinMixin(_TokLinMixin):
     """Routes eligible 3D token-sequence linears through BH 12x10 `seq_mm` (fwd/dX/dW+db)."""
 
     def _lin(self, x, w, bias=None, dtype=None, **kw):
@@ -191,7 +341,7 @@ class _SeqLinMixin:
         return super()._lin(x, w, bias=bias, dtype=dtype, **kw)
 
 
-class AdaptiveNorm(Module):
+class AdaptiveNorm(_TokLinMixin, Module):
     """`AdaptiveLayerNorm`: norm(x) * sigmoid(W_g norm_c(c) + b_g) + W_b norm_c(c), then mask.
 
     `self.norm` has no elementwise weight; `norm_cond` does, and it is folded into both
@@ -318,7 +468,7 @@ class AdaptiveNorm(Module):
         return _mul_mask(out, mask)
 
 
-class AdaptiveScale(Module):
+class AdaptiveScale(_TokLinMixin, Module):
     """`AdaptiveOutputScale`: x * sigmoid(W c + b) * mask. The bias trains to -2, so this gates
     a freshly initialised block almost shut; at inference it is an ordinary per-channel gate. The
     sigmoid runs in the matmul's epilogue."""
@@ -439,7 +589,7 @@ def pair_biases(zb, w, mask_scaled, ckc, dtype):
     return out
 
 
-class PairBiasAttention(Module):
+class PairBiasAttention(_TokLinMixin, Module):
     """`PairBiasAttention`: RMSNorm, packed QKV with bias, optional QK norm over the packed head
     axis, pair-bias from RMSNorm(z), sigmoid gate, output projection.
 
@@ -515,9 +665,10 @@ class PairBiasAttention(Module):
             ttnn.deallocate(ms)
         return out
 
-    def __call__(self, x, z, pair_bias_mask, bias=None):
+    def __call__(self, x, z, pair_bias_mask, bias=None, *, attn_mask=None):
         """`bias` is this block's pre-scaled pair bias when the caller has it (it is then neither
-        recomputed nor freed); otherwise it is built from `z` and `pair_bias_mask`."""
+        recomputed nor freed); otherwise it is built from `z` and `pair_bias_mask`. `attn_mask`,
+        when given, is the unscaled [b, 1, n, n] additive mask fused directly into `pair_bias_attn`."""
         ckc = self.compute_kernel_config
         a = _rms(x, self.node_norm_w, ckc)
         c, cq = self.wckc, self.qkv_ckc
@@ -583,11 +734,19 @@ class PairBiasAttention(Module):
         if own:
             bias = self.pair_bias(z, pair_bias_mask)
         o = _attn_fused.pair_bias_attn(q, k, v, bias, n_heads=self.n_heads,
-                                       scale=self.head_dim ** -0.5, out_dtype=self.dtype)
+                                       scale=self.head_dim ** -0.5, out_dtype=self.dtype,
+                                       attn_mask=attn_mask)
         if o is not None:
             for t in (q, k, v) + ((bias,) if own else ()):
                 ttnn.deallocate(t)
         else:
+            if attn_mask is not None:
+                ms = ttnn.multiply(attn_mask, self.head_dim ** 0.5)
+                bias_m = ttnn.add(bias, ms)
+                ttnn.deallocate(ms)
+                if own:
+                    ttnn.deallocate(bias)
+                bias, own = bias_m, True
             if qkv_heads is None:
                 qkv = ttnn.concat([q, k, v], dim=-1)
                 for t in (q, k, v):
@@ -643,10 +802,10 @@ class AttnADALN(Module):
         self.scale_output = AdaptiveScale(self.scope("scale_output"), ckc, dtype=self.dtype, mm_ckc=mm_ckc)
 
     def __call__(self, x, z, cond, mask, pair_bias_mask, cn=None, bias=None,
-                 *, residual=None, res_dtype=None, low_dtype=None):
+                 *, residual=None, res_dtype=None, low_dtype=None, attn_mask=None):
         """`cn` and `bias` are the trunk's per-pass shares (see `TrunkBlock`)."""
         h = self.adaln(x, cond, mask, cn)
-        a = self.mha(h, z, pair_bias_mask, bias)
+        a = self.mha(h, z, pair_bias_mask, bias, attn_mask=attn_mask)
         ttnn.deallocate(h)
         out = self.scale_output(a, cond, mask, residual=residual, res_dtype=res_dtype, low_dtype=low_dtype)
         ttnn.deallocate(a)
@@ -667,7 +826,8 @@ class TrunkBlock(Module):
         self.transition = TransitionADALN(self.scope("transition"), ckc, dtype=self.dtype,
                                           mm_ckc=mm_ckc, bfp8=(bfp8_mode in ("mlp", "trunk", "mlp_act", "trunk_act")))
 
-    def __call__(self, x, z, cond, mask, pair_bias_mask, res_mask=None, cn=None, bias=None, low=None, carry=False):
+    def __call__(self, x, z, cond, mask, pair_bias_mask, res_mask=None, cn=None, bias=None, low=None, carry=False,
+                 *, attn_mask=None):
         """`x` is the masked residual stream in `residual_dtype`; the sublayers read a `dtype` copy
         of it, as autocast hands a matmul bf16 inputs. Both sublayers mask their own output, so the
         residual adds need no mask (`res_mask` is accepted for the old call shape and unused).
@@ -676,7 +836,7 @@ class TrunkBlock(Module):
         made it (consumed here); with `carry` the block returns `(x, its dtype copy)` for the next one.
         Does not free `x`."""
         given, h = x, _as(x, self.dtype) if low is None else low
-        subs = (lambda h, **kw: self.mhba(h, z, cond, mask, pair_bias_mask, cn, bias, **kw),
+        subs = (lambda h, **kw: self.mhba(h, z, cond, mask, pair_bias_mask, cn, bias, attn_mask=attn_mask, **kw),
                 lambda h, **kw: self.transition(h, cond, mask, cn, **kw))
         for k, sub in enumerate(subs):
             want_low = self.dtype if (k + 1 < len(subs) or carry) else None
@@ -1242,7 +1402,7 @@ CARRY_LOW = True
 RECYCLE_Z8 = True
 
 
-class Trunk(Module):
+class Trunk(_TokLinMixin, Module):
     """`LocalLatentsTransformer._run_trunk` in inference: `nlayers` trunk blocks with a pair update
     after every `every_n`-th one but the last, run once per recycle.
 
@@ -1613,7 +1773,14 @@ class Trunk(Module):
                 self._ran = (self._ran[0], self._ran[1] + len(g))
             self._ran = (self._ran[0] + 1, self._ran[1])
             return s, z
-        mask_scaled = None if bias_mask is None else ttnn.multiply(bias_mask, self.head_dim ** 0.5)
+        attn_mask_fused = (
+            bias_mask is not None
+            and lever("tok_attn_mask_fused")
+            and not ops.taping()
+            and _attn_fused.ATTN_FUSED
+        )
+        mha_mask = bias_mask if attn_mask_fused else None
+        mask_scaled = None if (bias_mask is None or attn_mask_fused) else ttnn.multiply(bias_mask, self.head_dim ** 0.5)
         if zb is None:
             # The first group's pair bias reads z. The fused bias program unpacks a bfloat8_b pair (`pair_bfp8z`)
             # itself, as it does for every later group, so only the composed path needs the `dtype` copy.
@@ -1631,7 +1798,8 @@ class Trunk(Module):
                     biases = self._group_biases(self._group_at[i], zb, mask_scaled)
             bias = biases.pop(0)
             carry = CARRY_LOW and i + 1 < len(self.blocks)
-            s_new = block(s, zb, cond, mask, bias_mask, res_mask, cn=cn, bias=bias, low=low, carry=carry)
+            s_new = block(s, zb, cond, mask, bias_mask, res_mask, cn=cn, bias=bias, low=low, carry=carry,
+                          attn_mask=mha_mask)
             s_new, low = s_new if carry else (s_new, None)
             self._ran = (self._ran[0], self._ran[1] + 1)
             ttnn.deallocate(bias)
