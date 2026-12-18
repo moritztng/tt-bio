@@ -309,10 +309,10 @@ def main() -> None:
             header["reps"].append(rep)
             log_f.write(json.dumps(rep) + "\n")
             print(
-                f"[p{p_idx} {name}] wall={rep[wall_s]:.3f}s fold={rep[fold_s]:.3f}s "
-                f"pcf={rep[cache_for_s]:.3f}s clr={int(rep[cache_cleared])} "
-                f"prog={prog0}->{prog1} jit+={rep[jit_new]} clk={med_clk} "
-                f"plddt={rep[plddt]} dg={digest} err={bool(err)}",
+                f"[p{p_idx} {name}] wall={rep['wall_s']:.3f}s fold={rep['fold_s']:.3f}s "
+                f"pcf={rep['cache_for_s']:.3f}s clr={int(rep['cache_cleared'])} "
+                f"prog={prog0}->{prog1} jit+={rep['jit_new']} clk={med_clk} "
+                f"plddt={rep['plddt']} dg={digest} err={bool(err)}",
                 flush=True,
             )
             save()
