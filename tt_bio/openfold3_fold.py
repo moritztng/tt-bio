@@ -768,9 +768,11 @@ class OpenFold3(Module):
 
         One sample per target: the sample axis and the member axis are the same axis in the
         diffusion module, and a batch of targets is the one worth spending it on. Targets must
-        already share their atom and token counts -- bucket before calling; the sampler refuses
-        a token mask that differs across members rather than folding one target's over
-        another's coordinates.
+        already share their TOKEN count and the padded atom count their blocks come out at --
+        bucket before calling (`derive_block_aux(..., block_bucket=...)` is what makes a set of
+        real targets agree); the sampler refuses a token mask that differs across members
+        rather than folding one target's over another's coordinates. Their real atom counts may
+        differ, and for real targets they do.
 
         ``seeds`` gives target b its own seed; without it every member draws from ``seed``,
         which is what ``fold(target, seed=seed)`` draws for a single sample. A member therefore
@@ -783,13 +785,13 @@ class OpenFold3(Module):
         if B == 1:
             return [self.fold(no_rollout_steps=no_rollout_steps, seed=seed,
                               progress_fn=progress_fn, distogram=distogram, **targets[0])]
-        n_atom = targets[0]["n_atom"]
+        na_list = [t["n_atom"] for t in targets]
         n_token = targets[0]["n_token"]
         for b, tgt in enumerate(targets):
-            if (tgt["n_atom"], tgt["n_token"]) != (n_atom, n_token):
+            if tgt["n_token"] != n_token:
                 raise ValueError(
-                    f"target {b} has {tgt['n_atom']} atoms / {tgt['n_token']} tokens against "
-                    f"{n_atom} / {n_token} for target 0: bucket the batch before fold_many")
+                    f"target {b} has {tgt['n_token']} tokens against {n_token} for target 0: "
+                    f"bucket the batch before fold_many")
         conds = [self._trunk_cond(
             template_feat=t["template_feat"], msa_feat=t["msa_feat"], s_input=t["s_input"],
             relpos=t["relpos"], token_bonds=t["token_bonds"], token_mask=t["token_mask"],
@@ -797,12 +799,22 @@ class OpenFold3(Module):
             progress_fn=progress_fn, template_slots=t.get("template_slots"))
             for t in targets]
         nb, NP, n_tok_pad = conds[0]["nb"], conds[0]["NP"], conds[0]["n_tok_pad"]
+        # The members keep their own atom counts, but the shape the atom legs actually run at
+        # is the padded NP, and the DiT runs once over one stack, so those have to agree. That
+        # is what `block_bucket` is for: without it real targets of one token count arrive on
+        # five different NP and nothing can batch.
+        for b, tc in enumerate(conds):
+            if (tc["nb"], tc["NP"], tc["n_tok_pad"]) != (nb, NP, n_tok_pad):
+                raise ValueError(
+                    f"target {b} pads to {tc['NP']} atoms / {tc['n_tok_pad']} tokens against "
+                    f"{NP} / {n_tok_pad} for target 0: bucket the batch before fold_many")
         dram_peak("of3 fold_many: trunks done")
         noise_schedule = create_noise_schedule(no_rollout_steps, **self.ns_cfg)
         member_seeds = list(seeds) if seeds is not None else [seed] * B
         if len(member_seeds) != B:
             raise ValueError(f"{len(member_seeds)} seeds for {B} targets")
-        rollouts = [self._gen_rollout(noise_schedule, n_atom, member_seeds[b]) for b in range(B)]
+        rollouts = [self._gen_rollout(noise_schedule, na_list[b], member_seeds[b])
+                    for b in range(B)]
         _, _, _, _, t_l, c_tau_l = rollouts[0]
         members = []
         for b, (tc, tgt, r) in enumerate(zip(conds, targets, rollouts)):
@@ -825,13 +837,13 @@ class OpenFold3(Module):
             })
         xl_final_devs = self.sampler.run_members(
             members, conds[0]["aux"]["tok_pad_tt"], conds[0]["aux"]["tok_col_pad_tt"],
-            n_atom, NP, nb, n_token, n_tok_pad, t_l, c_tau_l, self.step_scale,
+            na_list, NP, nb, n_token, n_tok_pad, t_l, c_tau_l, self.step_scale,
             progress_fn=progress_fn)
         del rollouts
         results = []
         for b, (tc, tgt, xf) in enumerate(zip(conds, targets, xl_final_devs)):
             ttnn.deallocate(tc["relpos_dev"])    # the sampler's pair branch was its last reader
-            sample = torch.Tensor(ttnn.to_torch(xf)).float().reshape(n_atom, 3)
+            sample = torch.Tensor(ttnn.to_torch(xf)).float().reshape(tgt["n_atom"], 3)
             ttnn.deallocate(xf)
             confidence = []
             cah = tgt.get("confidence_aux_host")
