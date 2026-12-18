@@ -465,6 +465,16 @@ _BARRIER_ALT = ("#ifdef READER_BARRIER_T\n"
                 "    constexpr uint32_t barrier_threshold = get_barrier_read_threshold<q_tile_bytes, num_cores>();\n"
                 "#endif")
 
+# NO_Q_SUBBLOCK_PUSH: fetch Q before K0/MASK0 so compute starts Q @ K0^T immediately instead of idling behind
+# the entire DRAM mask fetch (the wheel sets use_q_subblock_push = q_num_subblocks > 1, which interleaves K0 and
+# all MASK0 tiles ahead of the first Q tile). Same tiles in the same order: bit-exact.
+_NO_Q_SUBBLOCK_ORIG = "    constexpr bool use_q_subblock_push = (q_num_subblocks > 1);"
+_NO_Q_SUBBLOCK_ALT = ("#ifdef NO_Q_SUBBLOCK_PUSH\n"
+                      "    constexpr bool use_q_subblock_push = false;\n"
+                      "#else\n"
+                      "    constexpr bool use_q_subblock_push = (q_num_subblocks > 1);\n"
+                      "#endif")
+
 # MASK_CHAIN (`build(mask_chain=True)`): a batch-broadcast mask is read from DRAM once per (head, q range) instead
 # of once per sample. The cores that walk the same heads and q chunks for different samples form a unicast chain on
 # the K/V chain's semaphores and coordinates (the K/V chain itself never fires: its batch is out of range): the first
@@ -547,7 +557,7 @@ def qkv_fused_kernel_dir(frame=False) -> Path:
     rows = "(nb * QKV_ROWS_T + {r}) * QKV_FUSED_W"
     kv_rows = "(nb * QKV_ROWS_T + {r}) * AF_KV_W"
     reader = (_kdir() / "dataflow/reader_interleaved.cpp").read_text()
-    for orig, alt in ((_BARRIER_ORIG, _BARRIER_ALT), (_MASK_READ_ORIG, _MASK_READ_CHAIN), (_MASK_PUSH_ORIG, _MASK_PUSH_CHAIN),
+    for orig, alt in ((_BARRIER_ORIG, _BARRIER_ALT), (_NO_Q_SUBBLOCK_ORIG, _NO_Q_SUBBLOCK_ALT), (_MASK_READ_ORIG, _MASK_READ_CHAIN), (_MASK_PUSH_ORIG, _MASK_PUSH_CHAIN),
                       *zip(_KV_READ_ORIG, _KV_READ_RESIDENT)):
         assert reader.count(orig) == 1, ("mask_chain / kv_resident: the wheel's reader changed", orig)
         reader = reader.replace(orig, alt, 1)

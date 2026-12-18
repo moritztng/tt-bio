@@ -1,0 +1,56 @@
+{
+ "exact": {
+  "all_bf16_patterns_equal": true,
+  "all_bf16_finite_mismatch": 0,
+  "linear_act_equal": true,
+  "linear_act_vs_ttnn_sigmoid_equal": true
+ },
+ "cells": [
+  {
+   "arm": "ttnn",
+   "us": 311.0,
+   "us_min": 310.2
+  },
+  {
+   "arm": "clone",
+   "us": 197.5,
+   "us_min": 195.5
+  },
+  {
+   "arm": "sig_g8d4",
+   "us": 243.8,
+   "us_min": 241.7
+  },
+  {
+   "arm": "sig_g8d8",
+   "us": 228.9,
+   "us_min": 224.3
+  },
+  {
+   "arm": "sig_g8d12",
+   "us": 233.4,
+   "us_min": 230.2
+  },
+  {
+   "arm": "sig_g8d16",
+   "us": 231.6,
+   "us_min": 229.3
+  },
+  {
+   "arm": "l1_ttnn",
+   "us": 18.6,
+   "us_min": 17.4
+  },
+  {
+   "arm": "l1_clone",
+   "us": 8.7,
+   "us_min": 8.2
+  },
+  {
+   "arm": "l1_sig_g8d4",
+   "us": 35.6,
+   "us_min": 32.3
+  }
+ ],
+ "aiclk": {}
+}
