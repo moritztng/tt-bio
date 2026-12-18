@@ -170,7 +170,7 @@ def main() -> int:
             T.DiffusionTransformer._cond_ckc = orig_cond_ckc
 
         try:
-            with T.use_levers(state.model._levers):
+            with T.lever_scope(state.model._levers):
                 arm_cond = dict(cond)
                 if bt_cpu is not None:
                     arm_cond["bias_token"] = ttnn.from_torch(
