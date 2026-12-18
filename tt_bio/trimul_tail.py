@@ -1977,7 +1977,7 @@ T1_H_OUTER = False                # A/B knob: decode unit h outer (u -> b, h, xt
 T1_GATH_WR = False                # A/B knob: dual-cmd-buf non-posted TRID=1 local L1 write gather
 T1_B8 = 0                         # bench knob: a and b as bfp8 (lever trimul_t1b8 in a model)
 T1_B8_IL16 = 0                    # bench knob: bfp8 a / b also at 16-row items (lever trimul_t1b8_il16)
-T1_XN8 = 0                        # bench knob: the channel-group plans store xn as bfp8 (half the xn write + re-reads)
+T1_XN8 = 0                        # bench knob for lever trimul_t1_xn8: channel-group plans store xn as bfp8 (half the xn write + re-reads)
 T1_C256 = 0                       # bench knob: the c_z 256 / 384 plans without their levers
 # Output tiles T1's writer gathers per read barrier (a divisor of 32) by plan key, where L1 holds the staging
 # (2 * NB tiles); else gin_moved's GIN_MOVE_NB. An int (bench knob) applies to every key. T1 at RFD4's key is bound by
@@ -2678,7 +2678,7 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
     xn = None
     if T1_LN1 and groups > 1:
         try:
-            xn = alloc(shp, ttnn.bfloat8_b if T1_XN8 else ttnn.bfloat16)
+            xn = alloc(shp, ttnn.bfloat8_b if T1_XN8 or _lever("trimul_t1_xn8") else ttnn.bfloat16)
         except RuntimeError as exc:
             if not is_alloc_refusal(exc):
                 raise
