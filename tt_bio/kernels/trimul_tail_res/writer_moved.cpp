@@ -14,6 +14,9 @@
 #ifndef T2_DMABL
 #define T2_DMABL 0
 #endif
+#ifndef T2_RD_GZ
+#define T2_RD_GZ 0
+#endif
 
 void kernel_main() {
     constexpr uint32_t Kt = get_compile_time_arg_val(0);
@@ -87,47 +90,117 @@ void kernel_main() {
         cb_pop_front(out_cb, Mb * Nt);
     };
 
+    constexpr bool WR_G = !(T2_RD_GZ & 1);
+    constexpr bool WR_Z = !(T2_RD_GZ & 2);
+    constexpr bool WR_ANY_READ = WR_G || WR_Z || ((EXTRA & 4) != 0);
+    const uint32_t nblocks = num_units * BPU;
+    if constexpr (!WR_ANY_READ) {
+        for (uint32_t b = 0; b < nblocks; ++b) {
+            cb_wait_front(out_cb, Mb * Nt);
+            uint32_t m = block_m(b);
+            uint32_t r = get_read_ptr(out_cb);
+            for (uint32_t k = 0; k < ((T2_DMABL & 8) ? 0 : Mb); ++k, m += St) {
+                for (uint32_t t = 0; t < Nt; ++t, r += tb) {
+                    if constexpr (EXTRA & 8) noc_async_write_page(m * Nt + t, o, r);
+                    else noc_async_write_page(m * Nt + t, z, r);
+                }
+            }
+            noc_async_writes_flushed();
+            cb_pop_front(out_cb, Mb * Nt);
+        }
+        noc_async_write_barrier();
+    } else {
 #if T2_WOVERLAP
-    auto issue_read = [&](uint32_t m) {
-        cb_reserve_back(g_cb, Mb * gt);
-        cb_reserve_back(z_cb, Mb * Nt);
-        uint32_t wg = get_write_ptr(g_cb), wz = get_write_ptr(z_cb);
-        if constexpr (EXTRA & 4) {
-            cb_reserve_back(mask_cb, Nt);
-            uint32_t wm = get_write_ptr(mask_cb);
-            const uint32_t tm = get_tile_size(mask_cb);
-            const uint32_t jt = m % St;
-            for (uint32_t t = 0; t < Nt; ++t, wm += tm) noc_async_read_page(jt * Nt + t, mk, wm);
+        auto issue_read = [&](uint32_t m) {
+            uint32_t wg = 0, wz = 0;
+            if constexpr (WR_G) {
+                cb_reserve_back(g_cb, Mb * gt);
+                wg = get_write_ptr(g_cb);
+            }
+            if constexpr (WR_Z) {
+                cb_reserve_back(z_cb, Mb * Nt);
+                wz = get_write_ptr(z_cb);
+            }
+            if constexpr (EXTRA & 4) {
+                cb_reserve_back(mask_cb, Nt);
+                uint32_t wm = get_write_ptr(mask_cb);
+                const uint32_t tm = get_tile_size(mask_cb);
+                const uint32_t jt = m % St;
+                for (uint32_t t = 0; t < Nt; ++t, wm += tm) noc_async_read_page(jt * Nt + t, mk, wm);
+            }
+            for (uint32_t r = 0; r < ((T2_DMABL & 4) ? 0 : Mb); ++r, m += St) {
+                if constexpr (WR_G) {
+                    for (uint32_t t = 0; t < gt; ++t, wg += tg) noc_async_read_page(m * gt + t, g, wg);
+                }
+                if constexpr (WR_Z) {
+                    for (uint32_t t = 0; t < Nt; ++t, wz += tb) noc_async_read_page(m * Nt + t, z, wz);
+                }
+            }
+        };
+        auto finish_read = [&]() {
+            noc_async_read_barrier();
+            if constexpr (WR_G) cb_push_back(g_cb, Mb * gt);
+            if constexpr (WR_Z) cb_push_back(z_cb, Mb * Nt);
+            if constexpr (EXTRA & 4) cb_push_back(mask_cb, Nt);
+        };
+        if (nblocks > 0) {
+            issue_read(block_m(0));
+            finish_read();
         }
-        for (uint32_t r = 0; r < ((T2_DMABL & 4) ? 0 : Mb); ++r, m += St) {
-            for (uint32_t t = 0; t < gt; ++t, wg += tg) noc_async_read_page(m * gt + t, g, wg);
-            for (uint32_t t = 0; t < Nt; ++t, wz += tb) noc_async_read_page(m * Nt + t, z, wz);
+        if (nblocks > 1) {
+            issue_read(block_m(1));
         }
-    };
-    auto finish_read = [&]() {
-        noc_async_read_barrier();
-        cb_push_back(g_cb, Mb * gt);
-        cb_push_back(z_cb, Mb * Nt);
-        if constexpr (EXTRA & 4) cb_push_back(mask_cb, Nt);
-    };
-    const uint32_t nblocks = num_units * BPU;
-    if (nblocks > 0) {
-        issue_read(block_m(0));
-        finish_read();
-    }
-    for (uint32_t b = 1; b < nblocks; ++b) {
-        issue_read(block_m(b));
-        write_block(block_m(b - 1));
-        finish_read();
-    }
-    if (nblocks > 0) write_block(block_m(nblocks - 1));
+        for (uint32_t b = 0; b < nblocks; ++b) {
+            cb_wait_front(out_cb, Mb * Nt);
+            uint32_t m = block_m(b);
+            uint32_t r = get_read_ptr(out_cb);
+            for (uint32_t k = 0; k < ((T2_DMABL & 8) ? 0 : Mb); ++k, m += St) {
+                for (uint32_t t = 0; t < Nt; ++t, r += tb) {
+                    if constexpr (EXTRA & 8) noc_async_write_page(m * Nt + t, o, r);
+                    else noc_async_write_page(m * Nt + t, z, r);
+                }
+            }
+            if (b + 1 < nblocks) finish_read();
+            if (b + 2 < nblocks) issue_read(block_m(b + 2));
+            noc_async_writes_flushed();
+            cb_pop_front(out_cb, Mb * Nt);
+        }
+        noc_async_write_barrier();
 #else
-    const uint32_t nblocks = num_units * BPU;
-    for (uint32_t b = 0; b < nblocks; ++b) {
-        read_block(block_m(b));
-        if (b > 0) write_block(block_m(b - 1));
-    }
-    if (nblocks > 0) write_block(block_m(nblocks - 1));
+        for (uint32_t b = 0; b < nblocks; ++b) {
+            uint32_t m = block_m(b);
+            uint32_t wg = 0, wz = 0;
+            if constexpr (WR_G) {
+                cb_reserve_back(g_cb, Mb * gt);
+                wg = get_write_ptr(g_cb);
+            }
+            if constexpr (WR_Z) {
+                cb_reserve_back(z_cb, Mb * Nt);
+                wz = get_write_ptr(z_cb);
+            }
+            if constexpr (EXTRA & 4) {
+                cb_reserve_back(mask_cb, Nt);
+                uint32_t wm = get_write_ptr(mask_cb);
+                const uint32_t tm = get_tile_size(mask_cb);
+                const uint32_t jt = m % St;
+                for (uint32_t t = 0; t < Nt; ++t, wm += tm) noc_async_read_page(jt * Nt + t, mk, wm);
+            }
+            for (uint32_t r = 0; r < ((T2_DMABL & 4) ? 0 : Mb); ++r, m += St) {
+                if constexpr (WR_G) {
+                    for (uint32_t t = 0; t < gt; ++t, wg += tg) noc_async_read_page(m * gt + t, g, wg);
+                }
+                if constexpr (WR_Z) {
+                    for (uint32_t t = 0; t < Nt; ++t, wz += tb) noc_async_read_page(m * Nt + t, z, wz);
+                }
+            }
+            noc_async_read_barrier();
+            if constexpr (WR_G) cb_push_back(g_cb, Mb * gt);
+            if constexpr (WR_Z) cb_push_back(z_cb, Mb * Nt);
+            if constexpr (EXTRA & 4) cb_push_back(mask_cb, Nt);
+            if (b > 0) write_block(block_m(b - 1));
+        }
+        if (nblocks > 0) write_block(block_m(nblocks - 1));
 #endif
+    }
     noc_async_write_barrier();
 }

@@ -909,6 +909,7 @@ T2_ABL = 0
 T2_DMABL = 0
 T2_WOVERLAP = False
 T2_STAGE_DBL = False
+T2_RD_GZ = 0
 # T2m / T2CM stage read size (bench only, 0 in every model path): reader_moved.cpp reads the stage's bytes as
 # T2_SBIG-byte contiguous reads with wrong values, to price a layout with a unit's stage in large pages.
 T2_SBIG = 0
@@ -1388,19 +1389,20 @@ def _build_t2(x, ln_w, ln_b, wp, g, resid, grid, ckc, block, eps, wg=None, moved
             + (acc(stats) if stats is not None else []),
             runtime_args=wr, common_runtime_args=[0, 0, 0], defines=defines, config=ttnn.WriterConfigDescriptor())
     else:
+        rd_gz = int(T2_RD_GZ) if stage_dbl else 0
         reader = ttnn.KernelDescriptor(
             kernel_source=str(d / "reader_moved.cpp"), source_type=src, core_ranges=core_grid,
-            compile_time_args=[kt, nt, St, Cp, P, scaler, eps_bits, int(gate), EXTRA] + acc(chunk) + acc(x)
+            compile_time_args=[kt, nt, St, Cp, P, scaler, eps_bits, int(gate), EXTRA, Mb] + acc(chunk) + acc(x)
             + acc(wp) + acc(wg if gate else wp) + acc(ln_w) + acc(ln_b)
-            + acc(ex[0] if EXTRA & 1 else wp) + acc(ex[1] if EXTRA & 2 else wp),
-            runtime_args=rd, common_runtime_args=[0] * (8 + len(mc)),
-            defines=([("T2MCAST", "1")] if mcast else []) + ([("T2_ROT", "1")] if rot else []) + _t2m_dm_defines(grow, stage_dbl),
+            + acc(ex[0] if EXTRA & 1 else wp) + acc(ex[1] if EXTRA & 2 else wp) + acc(g) + acc(resid),
+            runtime_args=rd, common_runtime_args=[0] * (10 + len(mc)),
+            defines=([("T2MCAST", "1")] if mcast else []) + ([("T2_ROT", "1")] if rot else []) + _t2m_dm_defines(grow, stage_dbl, rd_gz),
             config=ttnn.ReaderConfigDescriptor())
         writer = ttnn.KernelDescriptor(
             kernel_source=str(d / "writer_moved.cpp"), source_type=src, core_ranges=core_grid,
             compile_time_args=[kt, nt, St, Mb, P, int(gate), EXTRA] + acc(g) + acc(resid)
             + acc(ex[2] if EXTRA & 4 else resid) + acc(ex[3] if EXTRA & 8 else resid),
-            runtime_args=wr, common_runtime_args=[0] * 4, defines=_t2m_dm_defines(False),
+            runtime_args=wr, common_runtime_args=[0] * 4, defines=_t2m_dm_defines(False, False, rd_gz),
             config=ttnn.WriterConfigDescriptor())
     fid, approx, _, full = ckc
     ccfg = ttnn.ComputeConfigDescriptor(math_fidelity=fid, math_approx_mode=approx, fp32_dest_acc_en=True,
@@ -1472,9 +1474,10 @@ def _build_t2(x, ln_w, ln_b, wp, g, resid, grid, ckc, block, eps, wg=None, moved
     return {"kernels": [reader, writer, compute], "cbs": cbs, "mc": mc, "sems": sems}
 
 
-def _t2m_dm_defines(grow, stage_dbl=False):
+def _t2m_dm_defines(grow, stage_dbl=False, rd_gz=0):
     return [(k, str(int(v))) for k, v in (("T2_DMABL", T2_DMABL), ("T2_WOVERLAP", int(T2_WOVERLAP)),
-                                          ("T2_STAGE_DBL", int(stage_dbl)), ("T2_GROW", grow), ("T2_S1K", T2_S1K),
+                                          ("T2_STAGE_DBL", int(stage_dbl)), ("T2_RD_GZ", int(rd_gz)),
+                                          ("T2_GROW", grow), ("T2_S1K", T2_S1K),
                                           ("T2_SBIG", T2_SBIG), ("T2_SSTR", T2_SSTR)) if v]
 
 
@@ -1614,7 +1617,8 @@ def fused_tail_ln(x, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None, mov
                                       stats.buffer_address() if stats is not None else 0]
     else:
         reader.common_runtime_args = [moved[0].buffer_address(), x.buffer_address(), wp.buffer_address(),
-                                      wg_.buffer_address(), ln_w.buffer_address(), ln_b.buffer_address()] + entry["mc"]
+                                      wg_.buffer_address(), ln_w.buffer_address(), ln_b.buffer_address(),
+                                      wp.buffer_address(), wp.buffer_address(), g.buffer_address(), resid.buffer_address()] + entry["mc"]
         writer.common_runtime_args = [g.buffer_address(), resid.buffer_address()]
     pd = ttnn.ProgramDescriptor(kernels=entry["kernels"], semaphores=entry["sems"], cbs=entry["cbs"])
     ttnn.generic_op([x, wp, g, ln_w, ln_b] + ([] if copy is None else [copy]) + [resid] + ([wg] if wg is not None else [])
@@ -1829,7 +1833,7 @@ def fused_tail_ln_cm(xcm, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None
     key = ("t2cm", spec(xcm), spec(wp), spec(g), str(resid.dtype), spec(ln_w), spec(ln_b), tuple(grid),
            tuple(str(c) for c in ckc), float(eps), _sigpoly(True), RNE, RES_RNE, T2_ABL, _t2_psig(), T2_DMABL, T2_GROW, T2_S1K, T2_SBIG, T2_SSTR, T2_ZW, tuple(block), P, gate,
            tuple(None if t is None else spec(t) for t in ex), c_off, _t2_mcast(kt, nt, gate, extra, grid, int(xcm.padded_shape[-1]) ** 2),
-           str(t2_mm_fid(kt, nt, gate)), bool(rot), T2_LN_BLK, bool(T2_LN_FAST), bool(T2_WOVERLAP), bool(T2_STAGE_DBL))
+           str(t2_mm_fid(kt, nt, gate)), bool(rot), T2_LN_BLK, bool(T2_LN_FAST), bool(T2_WOVERLAP), bool(T2_STAGE_DBL), int(T2_RD_GZ))
     entry = _CACHE.get(key)
     if entry is None:
         # x is only read for the channels before c_off, so with c_off 0 xcm stands in for it.
@@ -1838,7 +1842,7 @@ def fused_tail_ln_cm(xcm, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None
     reader, writer, _ = entry["kernels"]
     a, addr = xcm.buffer_address(), lambda t, d: (t if t is not None else d).buffer_address()  # noqa: E731
     reader.common_runtime_args = [a, a if prev is None else prev[0].buffer_address(), wp.buffer_address(), addr(wg, wp), ln_w.buffer_address(),
-                                  ln_b.buffer_address(), addr(bp, wp), addr(bg, wp)] + entry["mc"]
+                                  ln_b.buffer_address(), addr(bp, wp), addr(bg, wp), g.buffer_address(), resid.buffer_address()] + entry["mc"]
     writer.common_runtime_args = [g.buffer_address(), resid.buffer_address(), addr(mask, resid),
                                   addr(out, resid)]
     pd = ttnn.ProgramDescriptor(kernels=entry["kernels"], semaphores=entry["sems"], cbs=entry["cbs"])
