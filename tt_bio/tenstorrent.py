@@ -12965,7 +12965,7 @@ class TriangleMultiplication(Module):
                     bres_split = getattr(_bmm_res, "FORCE_SPLIT", 0)
                     use_bres = bool(bres_split and branch == "t1" and (
                         bres_split != "auto_l1"
-                        or (not is_wormhole() and tuple(a_chunk.shape) == (1, 128, 512, 512) and a_in_l1)))
+                        or (not is_wormhole() and tuple(a_chunk.shape) in ((1, 128, 512, 512), (1, 256, 512, 512)) and a_in_l1)))
                     if use_bres:
                         out_dt = ttnn.bfloat8_b if x8(out_mc) else ttnn.bfloat16
                         bres_out_mc = ttnn.L1_MEMORY_CONFIG if "x" in back_l1 else out_mc
@@ -12984,7 +12984,7 @@ class TriangleMultiplication(Module):
                                     a_pace=0 if defer_a else 4,
                                     ag_raw=2 if defer_a else None,
                                     b_pace=8 if defer_a else 0,
-                                    out_dtype=out_dt, out_memory_config=bres_out_mc)
+                                    rot=cm_rot, out_dtype=out_dt, out_memory_config=bres_out_mc)
                             # Fallback when res_a declines or is disabled:
                             # Outgoing (TA=0): depth=2, a_depth=1 fits 565 KB <= 602 KB.
                             # Incoming (TA=1): depth=1, a_depth=2, ag=4 pipelines reader + transpose_wh.

@@ -907,6 +907,7 @@ T2_ABL = 0
 # T2m / T2CM data-movement ablation (bench only, 0 in every model path): reader_moved.cpp bits 1 skip the gather's
 # L1 reads, 2 skip the stage's DRAM reads; writer_moved.cpp 4 skips the g / z reads, 8 the writes.
 T2_DMABL = 0
+T2_WOVERLAP = False
 # T2m / T2CM stage read size (bench only, 0 in every model path): reader_moved.cpp reads the stage's bytes as
 # T2_SBIG-byte contiguous reads with wrong values, to price a layout with a unit's stage in large pages.
 T2_SBIG = 0
@@ -1469,7 +1470,7 @@ def _build_t2(x, ln_w, ln_b, wp, g, resid, grid, ckc, block, eps, wg=None, moved
 
 
 def _t2m_dm_defines(grow):
-    return [(k, str(int(v))) for k, v in (("T2_DMABL", T2_DMABL), ("T2_GROW", grow), ("T2_S1K", T2_S1K),
+    return [(k, str(int(v))) for k, v in (("T2_DMABL", T2_DMABL), ("T2_WOVERLAP", int(T2_WOVERLAP)), ("T2_GROW", grow), ("T2_S1K", T2_S1K),
                                               ("T2_SBIG", T2_SBIG), ("T2_SSTR", T2_SSTR)) if v]
 
 
@@ -1817,7 +1818,7 @@ def fused_tail_ln_cm(xcm, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None
     key = ("t2cm", spec(xcm), spec(wp), spec(g), str(resid.dtype), spec(ln_w), spec(ln_b), tuple(grid),
            tuple(str(c) for c in ckc), float(eps), _sigpoly(True), RNE, RES_RNE, T2_ABL, _t2_psig(), T2_DMABL, T2_GROW, T2_S1K, T2_SBIG, T2_SSTR, T2_ZW, tuple(block), P, gate,
            tuple(None if t is None else spec(t) for t in ex), c_off, _t2_mcast(kt, nt, gate, extra, grid, int(xcm.padded_shape[-1]) ** 2),
-           str(t2_mm_fid(kt, nt, gate)), bool(rot), T2_LN_BLK, bool(T2_LN_FAST))
+           str(t2_mm_fid(kt, nt, gate)), bool(rot), T2_LN_BLK, bool(T2_LN_FAST), bool(T2_WOVERLAP))
     entry = _CACHE.get(key)
     if entry is None:
         # x is only read for the channels before c_off, so with c_off 0 xcm stands in for it.
@@ -2189,7 +2190,7 @@ T1_G8_KEYS = {(12, 16, 12), (10, 20, 10), (14, 28, 14), (8, 16, 8), (12, 24, 12)
 T1_FG = False
 T1_GMASK_STATS = [0]             # calls that actually moved a mask to the gather
 T1_GMASK = False                 # probe gather masking independently of the gate multiply
-T1_FG_KEYS = {(12, 16, 12), (4, 8, 4)}
+T1_FG_KEYS = {(12, 16, 12), (4, 8, 4), (8, 16, 8)}
 T1_FGD = 2                        # channel tiles in each a / b CB under t1_fgate
 # Bench knobs for T1's reader under T1_SPLIT (kernels/trimul_in_t1/reader.cpp): T1_ZPRE barriers of the next item read
 # ahead of the gathers (c_7 holds max(2, T1_ZPRE)), T1_ZIL the rest read between gather tiles. Bit-identical.
@@ -2641,16 +2642,21 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
         nb, split = t1_dm(pkey, mask is not None and not gm, w8, b8, sp)
         if l1_out:
             from .triatt_qkv import _free_l1
-            if (pkey != (4, 8, 4) or (B, S) != (1, 512) or groups != 1 or pair or stats is not None
-                    or b8 or w8 or (fg and l1_out not in ("a", "b")) or T1_ABL or l1_out not in ("a", "b", "g", "ab")
+            if (pkey not in ((4, 8, 4), (8, 16, 8)) or (B, S) != (1, 512) or groups != 1 or pair or stats is not None
+                    or (pkey == (4, 8, 4) and (b8 or w8)) or (pkey == (8, 16, 8) and l1_out != "a")
+                    or (fg and l1_out not in ("a", "b")) or T1_ABL or l1_out not in ("a", "b", "g", "ab")
                     or (l1_out == "ab" and (split or il != 4))):
                 raise ValueError("unsupported T1 placement experiment")
             cb_mask = "gather" if gm else mask is not None
             skip_rd = bool(t1_opts[2] and split and t1_opts[3] == 1 and l1_out == "a")
-            cb = t1_cb_bytes(*pkey, cb_mask, nb=nb, split=split, il=il, fg=fg,
-                             skip_rd_stage=skip_rd, dbl_out=t1_opts[4], ln_batch=t1_opts[0])
+            cb = t1_cb_bytes(*pkey, cb_mask, nb=nb, split=split, il=il, w8=w8, b8=b8, fg=fg,
+                             skip_rd_stage=skip_rd, dbl_out=t1_opts[4], ln_batch=t1_opts[0],
+                             fgd=t1_opts[10], zpre=t1_opts[11])
+            if g8:
+                cb -= pkey[2] * (BF16_TILE - MG.tile_bytes(ttnn.bfloat8_b))
             cores = grid[0] * grid[1]
-            share = -(-(C * S * S // 1024) // cores) * BF16_TILE
+            tb_out = MG.tile_bytes(ttnn.bfloat8_b) if (b8 and l1_out in ("a", "b")) else BF16_TILE
+            share = -(-(C * S * S // 1024) // cores) * tb_out
             if cb + share * len(l1_out) > _free_l1(device):
                 raise ValueError(f"T1 placement exceeds free L1: {cb=} {share=}")
     mc = _t1_knob(T1_MCAST, pkey, 0)

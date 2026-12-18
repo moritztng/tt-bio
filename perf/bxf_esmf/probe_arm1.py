@@ -65,6 +65,8 @@ _SET_MODS = {
     "bmm_res": _bmm_res_mod,
     "esmfold2": _esmfold2_mod,
     "tenstorrent": T,
+    "esmfold2_runtime": ER,
+    "pair_inject": __import__("tt_bio.pair_inject", fromlist=["*"]),
 }
 for _kv in args.set:
     _k, _v = _kv.split("=", 1)

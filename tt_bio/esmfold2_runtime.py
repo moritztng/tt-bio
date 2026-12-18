@@ -955,6 +955,7 @@ def set_device_injection(on: bool) -> None:
 # The resident trunk's pair-sized transfers (z, the injection, its base, the trunk output) tilize on the chip
 # (tenstorrent.upload / download, bit for bit the host permutation). Off = host tilize in ttnn.from_torch.
 DEVICE_UPLOAD = True
+EF2_INJECT_FUSE = False
 
 #: Cast the fold's resident pair to bf16 on a host thread instead of the main one. Nothing reads `zt` until
 #: the trunk's first step has built its injection, so the cast (268 MB at 512 aa, 9 % of the fold's
@@ -1284,8 +1285,27 @@ def _install_resident_trunk_loop(model):
             # zeroes it; the slice and pad it replaces compiled for every length.
             return ttnn.multiply_(out, real4) if pad else out
 
+        from . import pair_inject as _pair_inject
         for _step in range(total_steps):
             E.report_progress("trunk", _step, total_steps)
+            if on_dev and not pad and EF2_INJECT_FUSE:
+                b = base if base is not None else msa_base(msa_loops[min(_step, len(msa_loops) - 1)])
+                x = _lm_dropout(lm_z, lm_p, draws.take())
+                refined = _trunk_on_device(self.lm_encoder.m, x, to_host=False)
+                if not _aliases(refined, x.t):
+                    ttnn.deallocate(x.t)
+                if zt is None:
+                    zt = up(zt_cast.result())
+                    zt_pool.shutdown(wait=False)
+                znew = _pair_inject.fused_inject(b, refined, ln_w, ln_b, b_t, at, zt, ck, eps=norm.eps)
+                ttnn.deallocate(refined)
+                if b is not base:
+                    ttnn.deallocate(b)
+                if znew is None:
+                    raise RuntimeError("pair_inject.fused_inject declined unexpectedly")
+                INJECTION_STATS[0] += 1
+                zt = ftw.module(znew, mask)
+                continue
             if on_dev:
                 ipt = inject_dev(_step)
                 INJECTION_STATS[0] += 1
