@@ -31,6 +31,9 @@ ap.add_argument("--t1abl", type=int, default=0,
                 help="trimul_tail.T1_ABL (kernels/trimul_in_t1), set before the build: 1 LN, 2 g_out matmul, "
                      "4 [a|b] matmuls, 8 gate multiply, 512 sigmoid, 16 z reads, 32 writer gather, 64 writer writes. "
                      "Values move; diagnostic only. (GIN_MOVE_ABL never fired: ESMFold2 does not run gin_moved.)")
+ap.add_argument("--set", action="append", default=[], metavar="NAME=VALUE",
+                help="set a trimul_tail module knob before the build (python literal), e.g. T1_NB=8. "
+                     "Repeatable. For the bit-exact A/B knobs; the digest says whether it fired.")
 ap.add_argument("--normal", dest="fast", action="store_false")
 ap.set_defaults(fast=True)
 args = ap.parse_args()
@@ -50,6 +53,11 @@ if args.t2abl:
     _trimul_tail_mod.T2_ABL = args.t2abl
 if args.t1abl:
     _trimul_tail_mod.T1_ABL = args.t1abl  # ESMFold2 runs the multicast T1 (T1_MC_STATS), not gin_moved
+import ast as _ast
+for _kv in args.set:
+    _k, _v = _kv.split("=", 1)
+    assert hasattr(_trimul_tail_mod, _k), f"trimul_tail has no knob {_k}"
+    setattr(_trimul_tail_mod, _k, _ast.literal_eval(_v))
 
 cur = set(T.parse_levers(ER.fold_levers(args.fast)))
 for tok in args.levers.replace("+", " +").replace("-", " -").split():
@@ -80,7 +88,7 @@ for _ in range(args.repeat):
     folds.append({"wall_s": round(dt, 4), "aiclk_median": s0.get("median"),
                   "aiclk_min": s0.get("min"), "digest": dig})
 
-rec = {"label": args.label, "levers_arg": args.levers, "dmabl": args.dmabl, "t2abl": args.t2abl, "t1abl": args.t1abl, "model": args.model, "fast": args.fast,
+rec = {"label": args.label, "levers_arg": args.levers, "dmabl": args.dmabl, "t2abl": args.t2abl, "t1abl": args.t1abl, "set": args.set, "t1_dm_8_16_8": [list(_trimul_tail_mod.t1_dm((8, 16, 8), m, True, b8=True)) for m in (False, True)], "model": args.model, "fast": args.fast,
        "levers_live": sorted(cur), "folds": folds,
        "wall_median_s": round(statistics.median(f["wall_s"] for f in folds), 4),
        "digest": folds[-1]["digest"], "host": os.uname().nodename,
