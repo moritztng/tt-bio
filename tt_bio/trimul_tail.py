@@ -2509,8 +2509,8 @@ def _build_t1(x, ln_w, ln_b, wpT, wgT, wgo, outs, grid, ckc, mask, eps, il, nb, 
         compile_time_args=[kt, qn, T1_SBW, cmask, sp_sig, RNE, ng, q0, ct2, il],
         defines=abl + xout + pre + sp + st + ([("T1FGATE", "1")] if fg else [])
         + ([("LN_BLK", str(T1_LN_BLK))] if T1_LN_BLK != 1 else [])
-        + ([("LN_FAST_MEAN", "1"), ("LN_FAST_VAR", "1")] if T1_LN_FAST else [])
-        + ([("LN_TMP1", "1")] if (ln_tmp1 and T1_LN_FAST and not ln_batch and ln1 == 0 and stats is None) else [])
+        + ([("LN_FAST_MEAN", "1"), ("LN_FAST_VAR", "1")] if (T1_LN_FAST or (ln_tmp1 and not ln_batch and ln1 == 0 and stats is None)) else [])
+        + ([("LN_TMP1", "1")] if (ln_tmp1 and not ln_batch and ln1 == 0 and stats is None) else [])
         + ([("LN_FIDELITY", "MathFidelity::HiFi4")] if (T1_LOFI or T1_HIFI2) else []), runtime_args=cp,
         # fp32 DEST always, as T2: the LayerNorm statistics live in fp32 CBs. The fidelity stays
         # the caller's, so the projections run as the incumbent in-projection runs them.
@@ -2520,7 +2520,7 @@ def _build_t1(x, ln_w, ln_b, wpT, wgT, wgo, outs, grid, ckc, mask, eps, il, nb, 
     bf, f32 = t1_cb_plan(kt, ct2, ntg, "gather" if gm else mask is not None, nb=nb, il=il, w8=w8, split=split, b8=b8, fg=fg, ng=ng, qn=qn,
                          pre=ln1 == 2, stats=bool(st), skip_rd_stage=skip_rd_stage,
                          dbl_out=opt_dbl, ln_batch=ln_batch, fgd=opt_fgd, zpre=opt_zpre,
-                         ln_tmp1=bool(ln_tmp1 and T1_LN_FAST and not ln_batch and ln1 == 0 and stats is None))
+                         ln_tmp1=bool(ln_tmp1 and not ln_batch and ln1 == 0 and stats is None))
     g8 = outs[2].dtype == ttnn.bfloat8_b
     cbs = ([_cb_fmt(i, core_grid, t, ttnn.bfloat8_b)
             if t1_cb_b8(i, w8, b8) or (g8 and i == 19) or (i == 7 and x.dtype == ttnn.bfloat8_b)
@@ -2655,7 +2655,7 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
         fg = t1_fgate(pkey, mask, fg, mask01) and groups == 1
         auto_a = (T1_L1_OUTPUT == "a_fit")
         l1_out = "" if T1_L1_OUTPUT == "auto" else ("a" if auto_a else T1_L1_OUTPUT)
-        ln_tmp1 = bool(T1_LN_TMP1 and T1_LN_FAST and not t1_opts[0] and stats is None)
+        ln_tmp1 = bool(T1_LN_TMP1 and not t1_opts[0] and stats is None)
         # A binary mask may be folded after the multiply even with separate p and g.
         # Require explicit caller knowledge and the one-group layout for this probe.
         if T1_GMASK and mask is not None and (not mask01 or groups != 1 or pair or l1_out not in ("a", "b")):
@@ -2685,7 +2685,7 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
                 tb_out = MG.tile_bytes(ttnn.bfloat8_b) if (b8 and l1_out in ("a", "b")) else BF16_TILE
                 share = -(-(C * S * S // 1024) // cores) * tb_out
                 free_l1 = _free_l1(device)
-                if cb + share * len(l1_out) > free_l1 and not ln_tmp1 and T1_LN_FAST and not t1_opts[0] and stats is None:
+                if cb + share * len(l1_out) > free_l1 and not ln_tmp1 and not t1_opts[0] and stats is None:
                     cb_t1 = t1_cb_bytes(*pkey, cb_mask, nb=nb, split=split, il=il, w8=w8, b8=b8, fg=fg,
                                         skip_rd_stage=skip_rd, dbl_out=t1_opts[4], ln_batch=t1_opts[0],
                                         fgd=t1_opts[10], zpre=t1_opts[11], ln_tmp1=True)
