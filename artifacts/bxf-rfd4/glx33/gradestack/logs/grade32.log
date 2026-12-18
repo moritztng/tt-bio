@@ -1,0 +1,7 @@
+=== 2026-12-18T12:45:41Z base=16 stack=16 designs on disk (want 32 each) ===
+=== SHORT ARM, not grading ===
+=== 2026-12-18T13:04:26Z base=32 stack=32 designs on disk (want 32 each) ===
+binder: PASS (5 metrics graded) -> /home/ttuser/bxf/bxf-rfd4/gradestack/quality-stack32.json
+=== quality rc=0 ===
+STRUCTURE n=32 designed-chain CA RMSD median 6.42 A (max 19.43) against seed floor median 31.37 A, ratio 0.205 (kill line 0.5)
+=== 2026-12-18T13:04:53Z grade32 done ===

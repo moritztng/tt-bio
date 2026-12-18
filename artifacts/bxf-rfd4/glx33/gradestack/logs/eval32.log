@@ -1,0 +1,18 @@
+=== 2026-12-18T13:06:38Z evaluate ref (design tag, no oracle) ===
+Done — /home/ttuser/bxf/bxf-rfd4/gradestack/eval32_ref/evaluation_metrics/per_example_metrics.csv
+=== evaluate ref rc=0 ===
+=== 2026-12-18T13:06:45Z evaluate tt (design tag, no oracle) ===
+Done — /home/ttuser/bxf/bxf-rfd4/gradestack/eval32_tt/evaluation_metrics/per_example_metrics.csv
+=== evaluate tt rc=0 ===
+=== 2026-12-18T13:06:51Z regrade with the design columns ===
+binder: PASS (14 metrics graded) -> /home/ttuser/bxf/bxf-rfd4/gradestack/quality-stack32-design.json
+=== grade rc=0 done 2026-12-18T13:07:02Z ===
+=== 2026-12-18T13:07:07Z evaluate ref (design tag, no oracle) ===
+Done — /home/ttuser/bxf/bxf-rfd4/gradestack/eval32_ref/evaluation_metrics/per_example_metrics.csv
+=== evaluate ref rc=0 ===
+=== 2026-12-18T13:07:13Z evaluate tt (design tag, no oracle) ===
+Done — /home/ttuser/bxf/bxf-rfd4/gradestack/eval32_tt/evaluation_metrics/per_example_metrics.csv
+=== evaluate tt rc=0 ===
+=== 2026-12-18T13:07:19Z regrade with the design columns ===
+binder: PASS (14 metrics graded) -> /home/ttuser/bxf/bxf-rfd4/gradestack/quality-stack32-design.json
+=== grade rc=0 done 2026-12-18T13:07:30Z ===

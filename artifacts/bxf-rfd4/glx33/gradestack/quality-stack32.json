@@ -1,0 +1,316 @@
+{
+ "verdict": "PASS",
+ "seed_floor": {},
+ "features": {
+  "binder": {
+   "n": 32,
+   "n_tt": 32,
+   "n_ref": 32,
+   "metrics": {
+    "clash_metrics.frac_atoms_clashing_1p5A": {
+     "kind": "dist",
+     "missing": true,
+     "n_tt": 0,
+     "n_ref": 0,
+     "oracle": false
+    },
+    "bond_length_metrics.bond_length.frac_unreasonable": {
+     "kind": "dist",
+     "missing": true,
+     "n_tt": 0,
+     "n_ref": 0,
+     "oracle": false
+    },
+    "amino_acid_composition.ala_fraction": {
+     "kind": "dist",
+     "missing": true,
+     "n_tt": 0,
+     "n_ref": 0,
+     "oracle": false
+    },
+    "amino_acid_composition.gly_fraction": {
+     "kind": "dist",
+     "missing": true,
+     "n_tt": 0,
+     "n_ref": 0,
+     "oracle": false
+    },
+    "sse_distribution.helix_fraction_coi": {
+     "kind": "dist",
+     "missing": true,
+     "n_tt": 0,
+     "n_ref": 0,
+     "oracle": false
+    },
+    "sse_distribution.sheet_fraction_coi": {
+     "kind": "dist",
+     "missing": true,
+     "n_tt": 0,
+     "n_ref": 0,
+     "oracle": false
+    },
+    "sse_distribution.num_ss_elements_coi": {
+     "kind": "dist",
+     "missing": true,
+     "n_tt": 0,
+     "n_ref": 0,
+     "oracle": false
+    },
+    "geom.radius_of_gyration": {
+     "d": 0.1875,
+     "p": 0.633868,
+     "p_asymp": 0.580885,
+     "n_tt": 32,
+     "n_ref": 32,
+     "median_tt": 21.248225,
+     "median_ref": 21.018333,
+     "delta_median": 0.229892,
+     "kind": "dist",
+     "tt": 21.248225,
+     "ref": 21.018333,
+     "bar": "KS p >= 0.05, or inside the seed floor",
+     "seed_floor": null,
+     "inside_seed_floor": false,
+     "pass": true,
+     "oracle": false
+    },
+    "geom.frac_ca_bond_outlier": {
+     "d": 0.09375,
+     "p": 0.425629,
+     "p_asymp": 0.998157,
+     "n_tt": 32,
+     "n_ref": 32,
+     "median_tt": 0.0,
+     "median_ref": 0.0,
+     "delta_median": 0.0,
+     "kind": "dist",
+     "tt": 0.0,
+     "ref": 0.0,
+     "bar": "KS p >= 0.05, or inside the seed floor",
+     "seed_floor": null,
+     "inside_seed_floor": false,
+     "pass": true,
+     "oracle": false
+    },
+    "geom.ca_clash_frac": {
+     "d": 0.0,
+     "p": 1.0,
+     "p_asymp": 1.0,
+     "n_tt": 32,
+     "n_ref": 32,
+     "median_tt": 0.0,
+     "median_ref": 0.0,
+     "delta_median": 0.0,
+     "kind": "dist",
+     "tt": 0.0,
+     "ref": 0.0,
+     "bar": "KS p >= 0.05, or inside the seed floor",
+     "seed_floor": null,
+     "inside_seed_floor": false,
+     "pass": true,
+     "oracle": false
+    },
+    "pre_oracle_pass": {
+     "kind": "rate",
+     "missing": true,
+     "n_tt": 0,
+     "n_ref": 0,
+     "oracle": false
+    },
+    "amino_acid_composition.n_generated_unknown_residues": {
+     "kind": "guard",
+     "missing": true,
+     "n_tt": 0,
+     "oracle": false
+    },
+    "geom.n_nonfinite_coords": {
+     "kind": "guard",
+     "tt": 0.0,
+     "ref": null,
+     "n_tt": 32,
+     "bar": "mean <= 0.0",
+     "pass": true,
+     "oracle": false
+    },
+    "geom.chain_not_found": {
+     "kind": "guard",
+     "tt": 0.0,
+     "ref": null,
+     "n_tt": 32,
+     "bar": "mean <= 0.0",
+     "pass": true,
+     "oracle": false
+    },
+    "oracle_ppi.ptm_coi": {
+     "kind": "dist",
+     "missing": true,
+     "n_tt": 0,
+     "n_ref": 0,
+     "oracle": true
+    },
+    "oracle_ppi.iptm_coi": {
+     "kind": "dist",
+     "missing": true,
+     "n_tt": 0,
+     "n_ref": 0,
+     "oracle": true
+    },
+    "oracle_ppi.min_ipae_coi": {
+     "kind": "dist",
+     "missing": true,
+     "n_tt": 0,
+     "n_ref": 0,
+     "oracle": true
+    },
+    "refolded_target_backbone_aligned_binder_rmsd.rmsd": {
+     "kind": "dist",
+     "missing": true,
+     "n_tt": 0,
+     "n_ref": 0,
+     "oracle": true
+    },
+    "hotspot_obedience.hotspot_obedience": {
+     "kind": "dist",
+     "missing": true,
+     "n_tt": 0,
+     "n_ref": 0,
+     "oracle": false
+    },
+    "interchain_interactions.hbond_atom_count_coi": {
+     "kind": "dist",
+     "missing": true,
+     "n_tt": 0,
+     "n_ref": 0,
+     "oracle": false
+    },
+    "interchain_interactions.hydrophobic_atom_count_coi": {
+     "kind": "dist",
+     "missing": true,
+     "n_tt": 0,
+     "n_ref": 0,
+     "oracle": false
+    },
+    "interchain_interactions.saltbridge_residue_count_coi": {
+     "kind": "dist",
+     "missing": true,
+     "n_tt": 0,
+     "n_ref": 0,
+     "oracle": false
+    },
+    "ppi.pass": {
+     "kind": "rate",
+     "missing": true,
+     "n_tt": 0,
+     "n_ref": 0,
+     "oracle": true
+    },
+    "ppi.all_metrics_present": {
+     "kind": "guard",
+     "missing": true,
+     "n_tt": 0,
+     "oracle": true
+    }
+   },
+   "rebinding": {
+    "tt": {
+     "checked": 0,
+     "mismatches": [],
+     "unavailable": [],
+     "artifact_sha256": {},
+     "duplicate_designs": [],
+     "source_sha": null,
+     "source_on_main": null,
+     "reasons": [],
+     "verdict": "BOUND"
+    },
+    "ref": {
+     "checked": 0,
+     "mismatches": [],
+     "unavailable": [],
+     "artifact_sha256": {},
+     "duplicate_designs": [],
+     "source_sha": null,
+     "source_on_main": null,
+     "reasons": [],
+     "verdict": "BOUND"
+    }
+   },
+   "diversity": {
+    "unique_tt": 32,
+    "unique_ref": 32,
+    "n_tt": 32,
+    "n_ref": 32,
+    "unique_frac_tt": 1.0,
+    "unique_frac_ref": 1.0,
+    "p": 1.0,
+    "collapsed": false,
+    "bar": "Fisher exact p >= 0.05 against a drop, and more than one unique sequence",
+    "pass": true
+   },
+   "n_graded_metrics": 5,
+   "missing_oracle_metrics": [
+    "oracle_ppi.ptm_coi",
+    "oracle_ppi.iptm_coi",
+    "oracle_ppi.min_ipae_coi",
+    "refolded_target_backbone_aligned_binder_rmsd.rmsd",
+    "ppi.pass",
+    "ppi.all_metrics_present"
+   ],
+   "failed": [],
+   "seed_floor_source": null,
+   "seed_floor_kind": null,
+   "verdict": "PASS",
+   "notes": [
+    "clash_metrics.frac_atoms_clashing_1p5A: column absent on both arms",
+    "bond_length_metrics.bond_length.frac_unreasonable: column absent on both arms",
+    "amino_acid_composition.ala_fraction: column absent on both arms",
+    "amino_acid_composition.gly_fraction: column absent on both arms",
+    "sse_distribution.helix_fraction_coi: column absent on both arms",
+    "sse_distribution.sheet_fraction_coi: column absent on both arms",
+    "sse_distribution.num_ss_elements_coi: column absent on both arms",
+    "pre_oracle_pass: column absent on both arms",
+    "amino_acid_composition.n_generated_unknown_residues: column absent on both arms",
+    "oracle_ppi.ptm_coi: no oracle run",
+    "oracle_ppi.iptm_coi: no oracle run",
+    "oracle_ppi.min_ipae_coi: no oracle run",
+    "refolded_target_backbone_aligned_binder_rmsd.rmsd: no oracle run",
+    "hotspot_obedience.hotspot_obedience: column absent on both arms",
+    "interchain_interactions.hbond_atom_count_coi: column absent on both arms",
+    "interchain_interactions.hydrophobic_atom_count_coi: column absent on both arms",
+    "interchain_interactions.saltbridge_residue_count_coi: column absent on both arms",
+    "ppi.pass: no oracle run",
+    "ppi.all_metrics_present: no oracle run",
+    "no seed floor calibrated for this family"
+   ],
+   "allow_no_oracle": true,
+   "allow_no_floor": true,
+   "label": "bxf-rfd4 TIMED STACK 32: rfn-bh-small 535a83538 V6_LOFI+V6_TOK+fgmask+stats at sample width 8, b16, vs main b16 auto width, S336, 32 paired designs, .33",
+   "tags": [
+    "design",
+    "ppi_refolding",
+    "hotspot_conditioning",
+    "interchain_interactions"
+   ]
+  }
+ },
+ "paths": {
+  "binder": {
+   "tt": {
+    "root": "/home/ttuser/bxf/bxf-rfd4/gradestack/pool32/tt",
+    "n": 32,
+    "n_designs_parsed": 32,
+    "n_unique_sequences": 32,
+    "csvs": []
+   },
+   "ref": {
+    "root": "/home/ttuser/bxf/bxf-rfd4/gradestack/pool32/ref",
+    "n": 32,
+    "n_designs_parsed": 32,
+    "n_unique_sequences": 32,
+    "csvs": []
+   }
+  }
+ },
+ "harness": "perf/rfd4/quality.py",
+ "updated": "2026-12-18T13:04:53Z"
+}

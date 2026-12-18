@@ -1,0 +1,55 @@
+=== 2026-12-18T12:34:48Z gen32 base chip=2 pid=3782685 sha=cd2366d73 width=4 ===
+2026-12-18 12:34:49.300 +00:00 | DEBUG    | ttnn:<module>:77 - Initial ttnn.CONFIG:
+Config{cache_path=/home/ttuser/.cache/ttnn,model_cache_path=/home/ttuser/.cache/ttnn/models,tmp_dir=/tmp/ttnn,enable_model_cache=false,enable_fast_runtime_mode=true,throw_exception_on_fallback=false,enable_logging=false,enable_graph_report=false,enable_detailed_buffer_report=false,enable_detailed_tensor_report=false,enable_comparison_mode=false,comparison_mode_should_raise_exception=false,comparison_mode_pcc=0.9999,root_report_path=generated/ttnn/reports,report_name=std::nullopt,std::nullopt}
+Environment variable CCD_MIRROR_PATH not set. Will not be able to use function requiring this variable. To set it you may:
+  (1) add the line 'export VAR_NAME=path/to/variable' to your .bashrc or .zshrc file
+  (2) set it in your current shell with 'export VAR_NAME=path/to/variable'
+  (3) write it to a .env file in the root of the atomworks.io repository
+Environment variable PDB_MIRROR_PATH not set. Will not be able to use function requiring this variable. To set it you may:
+  (1) add the line 'export VAR_NAME=path/to/variable' to your .bashrc or .zshrc file
+  (2) set it in your current shell with 'export VAR_NAME=path/to/variable'
+  (3) write it to a .env file in the root of the atomworks.io repository
+Fetching 2 files:   0%|          | 0/2 [00:00<?, ?it/s]Fetching 2 files: 100%|██████████| 2/2 [00:00<00:00, 390.46it/s]
+[tt-bio] open waits for the device bring-up lock /tmp/tt-bio-device-open.lock: held by pid 3782708 (worker:bxf-rfd4, open, TT_VISIBLE_DEVICES=3, `perf/bxf/rfd4_pack.py --out /home/ttuser/bxf/bxf-rfd4/gradestack/stack/result.json --legs b16 --width 8 --designs 32 --reps 1`) since 2026-12-18T12:34:53Z, 0 s ago; a holder still in it at 600 s is ended
+[tt-bio] open took the device bring-up lock after 0 s
+Expandable segment sentinel insertion copied annotation values without explicit re-derivation for source atom_idx=1874: ['is_aromatic', 'is_backbone_atom', 'label_alt_id', 'stereo', 'transformation_id']
+Environment variable CCD_MIRROR_PATH not set. Will not be able to use function requiring this variable. To set it you may:
+  (1) add the line 'export VAR_NAME=path/to/variable' to your .bashrc or .zshrc file
+  (2) set it in your current shell with 'export VAR_NAME=path/to/variable'
+  (3) write it to a .env file in the root of the atomworks.io repository
+Environment variable PDB_MIRROR_PATH not set. Will not be able to use function requiring this variable. To set it you may:
+  (1) add the line 'export VAR_NAME=path/to/variable' to your .bashrc or .zshrc file
+  (2) set it in your current shell with 'export VAR_NAME=path/to/variable'
+  (3) write it to a .env file in the root of the atomworks.io repository
+Expandable segment sentinel insertion copied annotation values without explicit re-derivation for source atom_idx=1874: ['is_aromatic', 'is_backbone_atom', 'label_alt_id', 'stereo', 'transformation_id']
+Environment variable CCD_MIRROR_PATH not set. Will not be able to use function requiring this variable. To set it you may:
+  (1) add the line 'export VAR_NAME=path/to/variable' to your .bashrc or .zshrc file
+  (2) set it in your current shell with 'export VAR_NAME=path/to/variable'
+  (3) write it to a .env file in the root of the atomworks.io repository
+Environment variable PDB_MIRROR_PATH not set. Will not be able to use function requiring this variable. To set it you may:
+  (1) add the line 'export VAR_NAME=path/to/variable' to your .bashrc or .zshrc file
+  (2) set it in your current shell with 'export VAR_NAME=path/to/variable'
+  (3) write it to a .env file in the root of the atomworks.io repository
+{"kind": "warmup", "rep": -1, "leg": "b16", "per_call": 16, "heads_on_card": false, "sample_width": 4, "t1_taken": 20160, "t1_declined": 0, "t1_why": {}, "extra_levers": [], "extra_levers_read": {}, "wall_s": 323.068, "s_per_design": 10.0959, "card_s_per_design": 9.914, "widths": [4], "lanes_per_call": 4, "passes_per_design": 180.0, "trace": {"replays_per_design": 0.0, "wanted": false, "live": 0, "refused": 0, "region_mb": 0.0}, "aiclk_mhz": 1325, "aiclk_min_mhz": 1275, "aiclk_samples": 271, "watts_median": 107.0, "load_per_core_max": 0.59, "digests": ["366c21dadd53e673", "1677b2d2b38c0394", "affd1d49d519a824", "fb813e9d3cc0abda", "32c32177df38f883", "85fde30321e6536e", "fe33edc79fc554a6", "d95178892db648b0", "af98682126a05281", "0797898a1d9f3ac7", "ced69bf4c4a25244", "498a848f09c77ee0", "f138926057e974cc", "0c3a3360141a854f", "07822664ad3d6bfe", "0352c1ce0079e56f", "2e10201a4f34d77d", "41e5b32fabc22b0a", "e40c5c25dfe42d58", "3be649535723e81d", "75f9daadf3c22420", "fd533cb289cacbfe", "b569110f0dbe2dd6", "11421e73fa2310f7", "72be985e0cff784d", "b5ccf54a9c139882", "bde418a88bdd95ac", "87247d0bfa8400e5", "ef6a755c05a80e06", "ad7881656812a665", "30d334baaef6f0e1", "13ce8018138c138e"], "t": "2026-12-18T12:40:20Z"}
+Expandable segment sentinel insertion copied annotation values without explicit re-derivation for source atom_idx=1874: ['is_aromatic', 'is_backbone_atom', 'label_alt_id', 'stereo', 'transformation_id']
+Environment variable CCD_MIRROR_PATH not set. Will not be able to use function requiring this variable. To set it you may:
+  (1) add the line 'export VAR_NAME=path/to/variable' to your .bashrc or .zshrc file
+  (2) set it in your current shell with 'export VAR_NAME=path/to/variable'
+  (3) write it to a .env file in the root of the atomworks.io repository
+Environment variable PDB_MIRROR_PATH not set. Will not be able to use function requiring this variable. To set it you may:
+  (1) add the line 'export VAR_NAME=path/to/variable' to your .bashrc or .zshrc file
+  (2) set it in your current shell with 'export VAR_NAME=path/to/variable'
+  (3) write it to a .env file in the root of the atomworks.io repository
+Expandable segment sentinel insertion copied annotation values without explicit re-derivation for source atom_idx=1874: ['is_aromatic', 'is_backbone_atom', 'label_alt_id', 'stereo', 'transformation_id']
+Environment variable CCD_MIRROR_PATH not set. Will not be able to use function requiring this variable. To set it you may:
+  (1) add the line 'export VAR_NAME=path/to/variable' to your .bashrc or .zshrc file
+  (2) set it in your current shell with 'export VAR_NAME=path/to/variable'
+  (3) write it to a .env file in the root of the atomworks.io repository
+Environment variable PDB_MIRROR_PATH not set. Will not be able to use function requiring this variable. To set it you may:
+  (1) add the line 'export VAR_NAME=path/to/variable' to your .bashrc or .zshrc file
+  (2) set it in your current shell with 'export VAR_NAME=path/to/variable'
+  (3) write it to a .env file in the root of the atomworks.io repository
+{"kind": "timed", "rep": 0, "leg": "b16", "per_call": 16, "heads_on_card": false, "sample_width": 4, "t1_taken": 20160, "t1_declined": 0, "t1_why": {}, "extra_levers": [], "extra_levers_read": {}, "wall_s": 319.545, "s_per_design": 9.9858, "card_s_per_design": 9.8567, "widths": [4], "lanes_per_call": 4, "passes_per_design": 180.0, "trace": {"replays_per_design": 0.0, "wanted": false, "live": 0, "refused": 0, "region_mb": 0.0}, "aiclk_mhz": 1318, "aiclk_min_mhz": 1275, "aiclk_samples": 270, "watts_median": 112.0, "load_per_core_max": 0.45, "digests": ["49269887c218068c", "28629eb4afee1ae2", "006b557bb97a287f", "5754f7ca93153824", "f3b16e74f510f0f6", "d47110209e8f3720", "01e624d4a5d70d86", "6c2ad2f550675a21", "f5da80e6077e4de4", "9b793f4e87fd158d", "ed90c11d17ca1b23", "ee539af3e31582c5", "ccc8ade8804cb908", "9eecbadd563eeb96", "04eab9a8bd4b3db8", "3ae6af35c26991a1", "0e2fd43ea1aee220", "708e5a7c0afa2294", "103990eecb491031", "d9930b13ddc4fff7", "975c1a1e273c4cca", "e623ff2b96753426", "82fb56536c145177", "4dcb310bcf0c1084", "e846cb56b8d824c1", "a3d69707f7f1f5fe", "cccd423bc983b0f3", "80050f39a0731e10", "ca53df2709d1cad0", "88c1e824c3f1caea", "0a09a11642ec9ac9", "972d4201dd2603bc"], "t": "2026-12-18T12:45:40Z"}
+{"kind": "summary", "errors": [], "b16": {"n": 1, "s_per_design_median": 9.9858, "s_per_design_min": 9.9858, "card_s_per_design_median": 9.8567, "paired_speedup_vs_base_median": 1.0, "paired_speedup_range": [1.0, 1.0], "paired_card_speedup_median": 1.0, "aiclk_median_of_legs": 1318, "aiclk_min": 1275, "clock_artifact": false, "watts_median": 112.0, "load_per_core_max": 0.45, "passes_per_design": [180.0], "widths": [4], "extra_levers_read": {}, "trace": {"replays_per_design": 0.0, "wanted": false, "live": 0, "refused": 0, "region_mb": 0.0}, "t1_taken": 20160, "t1_declined": 0, "t1_why": {}, "vs_base": []}}
+=== 2026-12-18T12:45:41Z gen32 base rc=0 ===
+64
