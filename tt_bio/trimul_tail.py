@@ -992,9 +992,18 @@ def t2_wide(kt, nt):
     return kt == nt and kt > 8
 
 
+# Bench knob (`TT_BIO_T2_MB`): force T2's wide-key rows-per-block instead of the largest that fits. Used to
+# find out whether Mb is bit-identical (it should be: rows are independent and K stays one block) and whether a
+# smaller block clears the static-CB clash the planner's idle-L1 gate does not see.
+T2_MB = os.environ.get("TT_BIO_T2_MB")
+
+
 @lru_cache(maxsize=None)
 def _t2_fit_here(kt, nt):
     from .tenstorrent import _l1_bank_bytes
+    if T2_MB:
+        mb = int(T2_MB)
+        return (mb, kt, 1, mb, 1) if (mb * nt) % 4 == 0 else None
     return t2_fit_block(kt, nt, _l1_bank_bytes())
 
 

@@ -21,6 +21,13 @@ case "$JOB" in
         # declines every c_z > 256 call with key=<kt>x<nt>, which is why the first t2 pass served nothing.
         L="$ESM"; [ "$c" != 256 ] && L="$ESM+trimul_t1_c$c+trimul_t2w"
         $R perf/spd_trimul/t2cm.py --c $c --ns 256,512 --reps 10 --base "$L-trimul_t2cm" --out $W/t2w_c$c.jsonl; echo "rc=$?"; done;;
+  t2mb) # is T2's wide-key rows-per-block (Mb) bit-identical, and does a smaller block clear the static-CB
+        # clash that killed c_z 320/448/512? c320 is the only key with a legal smaller Mb (nt=10: 4 or 2).
+        for c in ${CZ:-320 448 512}; do for mb in ${MBS:-4 2 1}; do
+          echo "--- c=$c mb=$mb $(date -u +%FT%TZ)"
+          TT_BIO_T2_MB=$mb $R perf/spd_trimul/t2cm.py --c $c --ns 512 --reps 6 \\
+            --base "$ESM+trimul_t1_c$c+trimul_t2w-trimul_t2cm" --out $W/t2mb_c$c.jsonl
+          rc=$?; echo "rc=$rc"; done; done;;
   sbw) # compute side alone (ABL 112 = all movement off; 116 also drops the [a|b] matmul) vs matmul block width and
        # fidelity, in the fold's exact T1 config: tests whether the [a|b] matmul is unpacker-bound
        K="T1_PSIG=1,T1_G8=1,T1_B8=1,T1_B8_IL16=1"
