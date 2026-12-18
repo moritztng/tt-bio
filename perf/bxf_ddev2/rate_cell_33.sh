@@ -26,8 +26,21 @@ STACK="${WS}+triatt_lofi${APB}${DIT}"
 LOG="$OUT/${MODE}_w${W}_c${CHIP}.log"
 
 # A leg: arm spec is built here so "fast" and "normal" differ only in the mode token.
+# Wait until no other process holds this chip. The first launch of this cell collided with the tail of the
+# pass-3 legs and lost three first legs to DeviceInUseError, which costs the ABBA its bracket.
+wait_free() {
+  local i
+  for i in $(seq 1 360); do
+    pgrep -f "[b]ench.py .*--chip $CHIP " > /dev/null || return 0
+    sleep 10
+  done
+  echo "=== WAIT-TIMEOUT $(date -u +%FT%TZ) chip=$CHIP still held after 3600s ===" >> "$LOG"
+  return 1
+}
+
 run_one() {
   local tag=$1 spec=$2
+  wait_free
   echo "=== START $(date -u +%FT%TZ) chip=$CHIP w=$W tag=$tag load=$(cut -d' ' -f1-3 /proc/loadavg) sha=$(git rev-parse --short HEAD) ===" >> "$LOG"
   timeout 5400 "$PY" perf/spd/bench.py --model opendde-v2 --out "$OUT/${MODE}_w${W}_c${CHIP}_${tag}" \
       --chip "$CHIP" --arm "$spec" --inputs 9TH6_512 --seed 101 --warm 2 --samples "$W" \
@@ -48,5 +61,7 @@ case "$MODE" in
     run_one l2_stack "stack:fast:L=${STACK}"
     run_one l3_norm  "mainnormal"
     ;;
+  base1)   run_one r_base "mainfast:fast" ;;
+  norm1)   run_one r_norm "mainnormal" ;;
   *) echo "unknown mode $MODE" >&2; exit 2 ;;
 esac
