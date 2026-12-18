@@ -1,8 +1,7 @@
 set -u
-# bxf-esmf: screen T1's bit-exact A/B knobs in the fold. T1 costs the fold 1.1-1.3 s; its movement floor is
-# the writer gather (-0.55 with compute off), its compute floor the [a|b] matmuls + gate sigmoid. One process
-# an arm (knobs are read at build). Usage: t1knob.sh CHIP TAG ARM... where ARM is "-" (base) or a
-# space-separated list of NAME=VALUE passed to probe_arm1 --set.
+# bxf-esmf: screen T1 knobs/levers in the fold, one process an arm (read at build). Usage: t1knob.sh CHIP TAG ARM...
+# where ARM is "-" (base) or space-separated tokens: NAME=VALUE goes to probe_arm1 --set (a trimul_tail knob),
+# L:+lever / L:-lever goes to --levers. Base first and last on every chip.
 D=/home/ttuser/bzg
 W=$D/bxf-esmf
 CHIP=$1; TAG=$2; shift 2
@@ -14,11 +13,17 @@ export TMPDIR="$W/tmp" PYTHONUNBUFFERED=1
 mkdir -p "$W/$TAG"
 n=0
 for arm in "$@"; do
-  n=$((n+1)); sets=(); lab=base
-  if [ "$arm" != "-" ]; then for kv in $arm; do sets+=(--set "$kv"); done; lab=$(echo "$arm" | tr " =" "_-"); fi
+  n=$((n+1)); args=(); lev=""; lab=base
+  if [ "$arm" != "-" ]; then
+    for tok in $arm; do
+      case "$tok" in L:*) lev="$lev${tok#L:}";; *) args+=(--set "$tok");; esac
+    done
+    lab=$(echo "$arm" | tr " =:{}(),+" "_--____p" | cut -c1-60)
+  fi
+  [ -n "$lev" ] && args+=("--levers=$lev")
   echo "--- $n $lab $(date -u +%FT%TZ)"
   TT_VISIBLE_DEVICES=$CHIP TT_BIO_LEASE_CARDS=$CHIP TT_BIO_LEASE_HOLDER=worker:bxf-esmf \
-    timeout 1800 python perf/bxf_esmf/probe_arm1.py ${sets[@]+"${sets[@]}"} --repeat 4 \
+    timeout 1800 python perf/bxf_esmf/probe_arm1.py ${args[@]+"${args[@]}"} --repeat 4 \
       --label "$lab" --out "$W/$TAG/$n-$lab.json"
   echo "--- $n $lab rc=$? $(date -u +%FT%TZ)"
 done
