@@ -326,6 +326,11 @@ def run_ab(a, dev, state_nn, cfg, TR, T):
     _free_trunk(tmp_tr, dev)
     per_design = 60.0 / a.batch / 1e3
 
+    from tt_bio.rfd4 import attn_fused as _AF
+    from tt_bio.rfd4 import gate_res_fused as _GR
+    from tt_bio.rfd4 import rope_qkv_fused as _RQ
+    from tt_bio.rfd4 import trunk_bias_fused as _TBF
+
     results = {}
     ref_s = None
     base_ms = None
@@ -340,6 +345,11 @@ def run_ab(a, dev, state_nn, cfg, TR, T):
                 ttnn.synchronize_device(dev)
                 ttnn.deallocate(so)
                 ttnn.deallocate(zo)
+
+            rq0 = list(_RQ.STATS)
+            gr0 = dict(_GR.STATS)
+            af0 = list(_AF.STATS)
+            adaln_keys0 = [k for k in _TBF._PROG_CACHE if k and k[0] == "adaln_fwd"]
 
             # Time eager
             walls, disps = [], []
@@ -365,6 +375,12 @@ def run_ab(a, dev, state_nn, cfg, TR, T):
                 "eager_walls": [round(x, 3) for x in walls],
                 "eager_dispatch_ms": round(statistics.median(disps), 3),
                 "eager_s_per_design": round(med * per_design, 3),
+                "kernel_deltas": {
+                    "rope_qkv": [b - a0 for a0, b in zip(rq0, _RQ.STATS)],
+                    "gate_res": {k: _GR.STATS[k] - gr0[k] for k in _GR.STATS},
+                    "attn_fused": [b - a0 for a0, b in zip(af0, _AF.STATS)],
+                    "adaln_fwd_cached": len([k for k in _TBF._PROG_CACHE if k and k[0] == "adaln_fwd"]),
+                },
             }
             if ref_s is None:
                 ref_s = s_out_t
@@ -419,11 +435,12 @@ def main():
     a = ap.parse_args()
 
     from tt_bio import tenstorrent as T
+    from tt_bio.rfd4 import engine as E
     from tt_bio.rfd4 import network as N
     from tt_bio.rfd4 import trunk as TR
 
     dev = T.get_device(trace="rfd4")
-    state, config = N.load_checkpoint(a.weights)
+    state, config = N.load_checkpoint(E._resolve_weights(a.weights))
     cfg = config["nn"]
     state_nn = {k: v.float() for k, v in N._sub(state, "nn.").items()}
 
