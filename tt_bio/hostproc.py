@@ -407,18 +407,32 @@ class Boltz2HostProcess:
             "mol_dir": str(cfg["mol_dir"]),
             "msa_dir": str(cfg["msa_dir"]),
         }
-        self._proc = ctx.Process(
-            target=_worker_main,
-            args=(child_conn, init_cfg, n_slots, slot_bytes, nice, torch_threads),
-            name="tt-bio-hostproc",
-            daemon=True,
-        )
-        self._proc.start()
+        # Ensure spawned child imports tt_bio from the exact same tree as the parent,
+        # even when the caller used sys.path.insert() without setting PYTHONPATH.
+        repo_root = str(Path(__file__).resolve().parents[1])
+        old_pypath = os.environ.get("PYTHONPATH")
+        os.environ["PYTHONPATH"] = f"{repo_root}:{old_pypath}" if old_pypath else repo_root
+        try:
+            self._proc = ctx.Process(
+                target=_worker_main,
+                args=(child_conn, init_cfg, n_slots, slot_bytes, nice, torch_threads),
+                name="tt-bio-hostproc",
+                daemon=True,
+            )
+            self._proc.start()
+        finally:
+            if old_pypath is None:
+                os.environ.pop("PYTHONPATH", None)
+            else:
+                os.environ["PYTHONPATH"] = old_pypath
         child_conn.close()
 
         for s in self._slots:
             send_handle(self._parent_conn, s.fd, self._proc.pid)
 
+        if not self._parent_conn.poll(60.0):
+            self._proc.terminate()
+            raise RuntimeError("Boltz2HostProcess timed out waiting for worker ready")
         ready = self._parent_conn.recv()
         if not (isinstance(ready, tuple) and ready[0] == "ready"):
             raise RuntimeError(f"Boltz2HostProcess failed to start: {ready!r}")
