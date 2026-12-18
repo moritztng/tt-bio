@@ -230,13 +230,13 @@ def test_boltz2_mode_sets_name_only_known_levers():
                                                     "dit_act_l1", "pair_ln", "pair_ln_hm", "apb_qkvf_bf16", "ie_dev",
                                                     "dit_ew_f32", "dit_cond_sh8", "atom_trans_gres", "dit_bias8",
                                                     "pair_trans_pb", "diff_lanes", "dit_qsplit", "dit_sdpa_rd",
-                                                    "dit_sig_cons", "dit_sig_bf16", "trimul_gin_hifi2_sn",
-                                                    "triatt_lofi_sn"}
+                                                    "dit_sig_cons", "dit_sig_bf16", "dit_hifi2", "dit_w8",
+                                                    "dit_qkvf_h2",
+                                                    "trimul_gin_hifi2_sn", "triatt_lofi_sn"}
     assert B.WH_LEVERS_NORMAL <= B.WH_LEVERS_FAST
     assert B.BH_LEVERS_NORMAL <= B.BH_LEVERS_FAST
     assert B.BH_LEVERS_FAST - B.BH_LEVERS_NORMAL == {"acc_off", "trimul_bres_bh", "opm_b8", "trimul_gin", "triatt_lofi",
-                                                     "dit_chunk", "dit_hifi2", "dit_mask8", "dit_w8", "small_mm",
-                                                     "dit_qkvf_h2"}
+                                                     "dit_chunk", "dit_mask8", "small_mm"}
     assert not ({"diffusion_bf16", "dit_sdpa", "atom_sdpa"} & (B.LEVERS_FAST | B.WH_LEVERS_FAST | B.BH_LEVERS_FAST))
 
 
@@ -502,18 +502,17 @@ def test_dit_cond_l1_cfg_grids_and_guards(monkeypatch):
         assert make_dt(12, 10)._cond_l1_cfg(fake_s(8, 512)) is None
 
 
-def test_dit_w8_and_dit_qkvf_h2_fast_only_and_triatt_lofi_tail(monkeypatch):
+def test_dit_w8_and_dit_qkvf_h2_in_bh_normal_and_triatt_lofi_tail(monkeypatch):
     import tt_bio.boltz2 as B2
-    assert {"dit_w8", "dit_qkvf_h2"} <= frozenset(T.LEVERS)
-    # Graded on Boltz-2 only, so both stay out of every shared cross-model set. The token-DiT three
-    # (dit_w8 + dit_hifi2 + dit_mask8) are fast-only: they passed the normal bar on the older 659e18c1f base
-    # (run9/n_w8, pose 1.276 A vs a 1.564 A floor) but FAIL it on the current normal set both ways, stacked on
-    # top of it (grade_union.md, TM CI [-0.0063, -0.0001]) and swapped in for triatt_lofi (grade_bisect.md,
-    # pose 1.698 A vs a 1.543 A floor). triatt_lofi is in BH normal; dit_qkvf_h2 has only ever been fast.
-    assert {"dit_w8", "dit_qkvf_h2"} <= T.UNGRADED_LEVERS
-    assert not ({"dit_w8", "dit_qkvf_h2"} & (T.FAST_LEVERS | T.NORMAL_LEVERS))
-    assert {"dit_w8", "dit_qkvf_h2", "triatt_lofi"} <= B2.BH_LEVERS_FAST
-    assert not ({"dit_w8", "dit_hifi2", "dit_mask8", "dit_qkvf_h2", "triatt_lofi"} & B2.BH_LEVERS_NORMAL)
+    assert {"dit_hifi2", "dit_w8", "dit_qkvf_h2"} <= frozenset(T.LEVERS)
+    # Graded on Boltz-2 Blackhole normal only (88 paired folds on both the 11-complex and cropped-512 sets,
+    # state/bzg/DITSTEPPREC.md), so they stay out of every shared cross-model set and Wormhole sets.
+    # dit_mask8 and triatt_lofi remain Blackhole --fast-only.
+    assert {"dit_hifi2", "dit_w8", "dit_qkvf_h2"} <= T.UNGRADED_LEVERS
+    assert not ({"dit_hifi2", "dit_w8", "dit_qkvf_h2"} & (T.FAST_LEVERS | T.NORMAL_LEVERS))
+    assert {"dit_hifi2", "dit_w8", "dit_qkvf_h2"} <= B2.BH_LEVERS_NORMAL <= B2.BH_LEVERS_FAST
+    assert {"dit_mask8", "triatt_lofi"} <= B2.BH_LEVERS_FAST
+    assert not ({"dit_mask8", "triatt_lofi"} & B2.BH_LEVERS_NORMAL)
     assert not ({"dit_w8", "dit_qkvf_h2", "triatt_lofi"} & B2.WH_LEVERS_FAST)
     # Verify triatt_sdpa_tail selects LoFi only when triatt_lofi + lofi_allowed()
     import tt_bio.triatt_sdpa_tail as TST
