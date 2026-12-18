@@ -88,15 +88,23 @@ run_gap "gap_128_b64" --spec "$SPEC128" --weights "$W" --batch 64 --levers "${V6
 # The two levers bxf-rfd4 found at 336, priced whole-design at the small cells.
 run_fair "128_b64_v6fg" "${COMMON_ENV[@]}" TT_BIO_LEVERS="${V6_FG}" \
   -- "${FAIR128[@]}" --batch 64 --lane-width 64 --heads-on-card --out "$OUT/fair_128_b64_v6fg"
+# Landing question: the graded stack forces six T1/T2 knobs by env (COMMON_ENV), which are module
+# globals in the shared trimul_tail.py. If the levers alone read the same, the Blackhole flip is a
+# lever-set change in rfd4/trunk.py only and no shared kernel default moves.
+run_fair "128_b64_v6_noenv" TT_BIO_LEVERS="${V6_LOFI},${V6_TOK}" \
+  -- "${FAIR128[@]}" --batch 64 --lane-width 64 --heads-on-card --out "$OUT/fair_128_b64_v6_noenv"
 # 256 has already cleared its 1.35x bar at b32; these legs only ask whether it keeps climbing.
 run_fair "256_b16_v6" "${COMMON_ENV[@]}" TT_BIO_LEVERS="${V6_LOFI},${V6_TOK}" \
   -- "${FAIR256[@]}" --batch 16 --lane-width 16 --heads-on-card --out "$OUT/fair_256_b16_v6"
-run_fair "256_b64_v6" "${COMMON_ENV[@]}" TT_BIO_LEVERS="${V6_LOFI},${V6_TOK}" \
-  -- "${FAIR256[@]}" --batch 64 --lane-width 64 --heads-on-card --out "$OUT/fair_256_b64_v6"
 run_fair "256_b8_base" -- "${FAIR256[@]}" --batch 8 --lane-width 8 --out "$OUT/fair_256_b8_base"
 run_gap "gap_256_b16" --spec "$SPEC256" --weights "$W" --batch 16 --levers "${V6_LOFI},${V6_TOK}" \
   --heads-on-card --out "$OUT/gap_256_b16_eager.json"
 run_fair "256_b16_v6fg" "${COMMON_ENV[@]}" TT_BIO_LEVERS="${V6_FG}" \
   -- "${FAIR256[@]}" --batch 16 --lane-width 16 --heads-on-card --out "$OUT/fair_256_b16_v6fg"
+run_fair "256_b16_v6_noenv" TT_BIO_LEVERS="${V6_LOFI},${V6_TOK}" \
+  -- "${FAIR256[@]}" --batch 16 --lane-width 16 --heads-on-card --out "$OUT/fair_256_b16_v6_noenv"
+# Lowest value last: 256 has cleared its bar, this only asks whether width keeps paying past b32.
+run_fair "256_b64_v6" "${COMMON_ENV[@]}" TT_BIO_LEVERS="${V6_LOFI},${V6_TOK}" \
+  -- "${FAIR256[@]}" --batch 64 --lane-width 64 --heads-on-card --out "$OUT/fair_256_b64_v6"
 
 echo "$(stamp) === Run 8 ALLDONE ==="
