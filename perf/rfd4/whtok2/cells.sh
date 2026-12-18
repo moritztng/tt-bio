@@ -18,6 +18,6 @@ r=\$?; [ \$r = 0 ] && touch \$o/ok; exit \$r
 CELL
 }
 mk c1_site336b4 300 "336 b4 unsynced site_cost + dispatch + trunk_trace" "--mode site_cost --n 352 --real 336 --batch 4 --depth 3 --reps 2"
-mk c2_ab336b4   300 "336 b4 paired A/B token levers + trace" "--mode ab --n 352 --real 336 --batch 4 --depth 3 --reps 4"
+mk c2_ab336b4   300 "336 b4 paired A/B token levers + trace" "--mode ab --n 352 --real 336 --batch 4 --depth 3 --reps 3"
 mk c3_site128b8 300 "128 b8 unsynced site_cost + dispatch + trunk_trace" "--mode site_cost --n 128 --real 128 --batch 8 --depth 3 --reps 2"
-mk c4_ab128b8   300 "128 b8 paired A/B token levers + trace" "--mode ab --n 128 --real 128 --batch 8 --depth 3 --reps 5"
+mk c4_ab128b8   300 "128 b8 paired A/B token levers + trace" "--mode ab --n 128 --real 128 --batch 8 --depth 3 --reps 4"
