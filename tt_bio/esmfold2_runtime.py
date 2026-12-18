@@ -1914,7 +1914,19 @@ _BH_EXTRA = "+ef2_atom_rope+atom_l1"
 #   full set:      CA-lDDT -0.0001 [-0.0016, +0.0013], DockQ -0.0007 [-0.0050, +0.0040], pLDDT -0.0012,
 #     docking 30 of 55 both, top-pose median 1.270 A against a 1.616 A seed floor. PASS.
 # Normal mode keeps only the bit-exact _BH_EXTRA pair: these three are graded at the fast bar, not the normal one.
-_BH_FAST_EXTRA = "+ws_lut2+ws_psilu+trimul_bres_hifi2"
+#
+# trimul_t1b8 + trimul_t1b8_il16 join them: the native bfp8 T1 gather, which used to decline at ESMFold2's IL=16
+# (a gather.hpp static_assert) and is now expressed there directly. Graded as the whole stack against the stack
+# without it, 11 complexes x 5 seeds x 5 samples, qb1 card 3, fast bar (artifacts/bxf-esmf/grade_il16, reports
+# in ~/bxf-esmf/report-il16-{s512,full}.md on pc):
+#   512-token set: CA-lDDT -0.0010 [-0.0025, +0.0000], DockQ -0.0009 [-0.0041, +0.0025], pLDDT +0.0001,
+#     docking 30 of 55 both, same-seed top-pose median 1.057 A against a 2.017 A A/A seed floor. PASS.
+#   full set:      CA-lDDT +0.0001 [-0.0011, +0.0015], DockQ -0.0014 [-0.0071, +0.0030], ipTM -0.0094, pLDDT
+#     -0.0013, docking 27 of 52 both, top-pose median 0.946 A against a 1.430 A seed floor. PASS.
+#     (its g0 leg took a SIGBUS at 52 of 55 reps, so one complex pairs 2 seeds instead of 5; 11 complexes stand.)
+# In-fold screen on the graded stack: 5.712 -> 5.543 s (-0.169 s) at 1350 MHz, inside that loaded box's
+# leg-to-leg drift, so the benchlocked A-B-B-A rate cell is what confirms the second.
+_BH_FAST_EXTRA = "+ws_lut2+ws_psilu+trimul_bres_hifi2+trimul_t1b8+trimul_t1b8_il16"
 
 
 def fold_levers(fast: bool) -> str:
