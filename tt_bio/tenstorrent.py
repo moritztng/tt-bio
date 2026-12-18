@@ -14366,6 +14366,9 @@ class TriangleAttention(Module):
                     if (not is_wormhole() and lever("triatt_sdpa_tail") and add_to_input and not ops.taping()
                         and not (_FP32_SOFTMAX or (self.fp32_softmax and not (_fused_hifi_on(self.fused_hifi) and lever("triatt_sdpa_f32s")))
                                  or _TRIATT_DUALPROBE or self.subtile or self.o_bias is not None)
+                        and self.head_dim == 32 and self.n_heads in (4, 8, 12, 16)
+                        and int(self.o_weight.shape[-2]) == self.n_heads * 32
+                        and int(self.o_weight.shape[-1]) == self.n_heads * 32
                         and int(x.shape[1]) <= _triatt_sdpa_tail.max_s()
                         and int(x.shape[2]) <= _triatt_sdpa_tail.max_s()
                         and int(x.shape[1]) >= 64 and int(x.shape[1]) % 64 == 0 and int(x.shape[2]) % 32 == 0)
@@ -14920,6 +14923,12 @@ class TriangleAttention(Module):
                 # that form too, so o stays head-major for it and the head concat goes.
                 g3d = (len(g.shape) != 4 and self.o_bias is not None and not self.subtile
                        and self.head_dim == 32 and _triatt_qkv.tail_on(biased=True))
+                # Stock SDPA requires its mask in DRAM; if triatt_ln placed triangle_bias in L1
+                # for triatt_sdpa_tail and sdpa_tail declined at runtime, move it back to DRAM.
+                if triangle_bias.memory_config().buffer_type != ttnn.BufferType.DRAM:
+                    _tb_dram = ttnn.to_memory_config(triangle_bias, ttnn.DRAM_MEMORY_CONFIG)
+                    ttnn.deallocate(triangle_bias)
+                    triangle_bias = _tb_dram
                 o = attend(qkv, triangle_bias, len(g.shape) == 4 or g3d,
                            g if len(g.shape) == 4 else None)
             if qkv is not None and not isinstance(qkv, tuple):  # the triple is freed inside attend
