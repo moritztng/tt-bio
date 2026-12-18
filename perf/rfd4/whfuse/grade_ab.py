@@ -102,11 +102,31 @@ def run_quality(work: pathlib.Path, tt_cifs: list[pathlib.Path], ref_cifs: list[
     return {"rc": r.returncode, "verdict": data.get("verdict"), "binder": data.get("features", {}).get("binder")}
 
 
+def check_cifs_finite(leg_dir: pathlib.Path) -> dict:
+    """Verify every generated CIF in a leg loads cleanly with all finite CA coordinates."""
+    import numpy as np
+    cifs = sorted(leg_dir.glob("b*/measure-s*/*.cif"))
+    n_ok = 0
+    nonfinite = []
+    for p in cifs:
+        try:
+            st_obj = e2e_grade.load(str(p))
+            coords = np.asarray(st_obj.coord)
+            if coords.size == 0 or not np.isfinite(coords).all():
+                nonfinite.append(p.name)
+            else:
+                n_ok += 1
+        except Exception as e:
+            nonfinite.append(f"{p.name}:{e}")
+    return {"n_cifs": len(cifs), "n_finite": n_ok, "bad": nonfinite}
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--dir", required=True, type=pathlib.Path)
     ap.add_argument("--batch", type=int, default=4)
     ap.add_argument("--grade", action="store_true", help="run per-design CA RMSD + quality.py binder grade")
+    ap.add_argument("--xchip-ref", type=pathlib.Path, help="reference leg dir (e.g. abb4/cand-a) for xchip-b4 digest check")
     ap.add_argument("--label", default="rfn-wh-fuse cand vs base")
     ap.add_argument("--out", type=pathlib.Path)
     a = ap.parse_args()
@@ -117,11 +137,36 @@ def main():
         if info is not None:
             legs[name] = info
 
+    extra_legs = {}
+    for name in ("xchip-b4", "fast-b4", "smoke-128", "smoke-256", "smoke-512"):
+        info = load_leg(a.dir / name)
+        if info is not None:
+            extra_legs[name] = info
+
     report = {
         "dir": str(a.dir),
         "batch": a.batch,
         "legs": {k: {kk: vv for kk, vv in v.items() if kk != "by_seed"} for k, v in legs.items()},
     }
+    if extra_legs:
+        report["extra_legs"] = {
+            k: {**{kk: vv for kk, vv in v.items() if kk != "by_seed"}, "cif_check": check_cifs_finite(a.dir / k)}
+            for k, v in extra_legs.items()
+        }
+        if "xchip-b4" in extra_legs and a.xchip_ref is not None:
+            ref = load_leg(a.xchip_ref)
+            if ref is not None:
+                xc, rb = extra_legs["xchip-b4"]["by_seed"], ref["by_seed"]
+                shared = sorted(set(xc) & set(rb))
+                eq = [s for s in shared if xc[s]["design_digests"] == rb[s]["design_digests"]]
+                report["xchip_check"] = {
+                    "xchip": extra_legs["xchip-b4"]["chip"],
+                    "ref_chip": ref["chip"],
+                    "distinct_chips": extra_legs["xchip-b4"]["chip"] != ref["chip"],
+                    "seeds": shared,
+                    "equal_seeds": len(eq),
+                    "all_equal": len(eq) == len(shared) and bool(shared),
+                }
 
     # Counterbalanced ABBA timing summary
     pairs = []
