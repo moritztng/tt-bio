@@ -604,9 +604,15 @@ class OF3DiffusionTransformer(Module):
         # 2b + 1), the adaLN shifts, and the two sigmoid gates (APB output at 2b, transition at
         # 2b + 1). The blocks read their columns in place (`addcmul_at`): 144 [N,384]x[384,768]
         # linears a step become 3, 0.48 s of a 512-token p150a fold's device time (cen68).
+        # The wide terms are stored at the stack's own activation dtype, not a hardcoded bfloat16.
+        # OpenFold3's DiT runs float32 activations, and bfloat16 wide terms there would hand
+        # `addcmul_at` a bfloat16 x (the adaLN shift) against a float32 y (the LayerNorm output),
+        # which it declines, so the blocks would fall back to exactly the 144 small linears this
+        # exists to remove. Same arithmetic at either dtype: one wide linear over the concatenated
+        # weights, each block reading its own 768 columns in place.
         self.hoist = None
-        if self.blocks[0].fuse and self._act_dtype == ttnn.bfloat16 and _T.lever("dit_shoist"):
-            bf = lambda w: ttnn.from_torch(w.float().contiguous(), dtype=ttnn.bfloat16,  # noqa: E731
+        if self.blocks[0].fuse and _T.lever("dit_shoist"):
+            bf = lambda w: ttnn.from_torch(w.float().contiguous(), dtype=self._act_dtype,  # noqa: E731
                                            layout=ttnn.TILE_LAYOUT, device=self.device)
             sc_w, sc_b, sb_w, g_w, g_b = [], [], [], [], []
             for blk in self.blocks:
