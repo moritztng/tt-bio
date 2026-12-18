@@ -73,12 +73,12 @@ void kernel_main() {
         mm_init(cb_sq, cb_scaler, cb_rstd);
         cb_wait_front(cb_scaler, 1);
         cb_wait_front(cb_gamma, Kt);
+    } else if constexpr (DO_RMS) {
+        binary_op_init_common(cb_scaler, cb_x, cb_rstd);
+        cb_wait_front(cb_scaler, 1);
+        cb_wait_front(cb_gamma, Kt);
     } else {
         binary_op_init_common(cb_x, cb_x, cb_out);
-        if constexpr (DO_RMS) {
-            cb_wait_front(cb_scaler, 1);
-            cb_wait_front(cb_gamma, Kt);
-        }
     }
 
     for (uint32_t r = 0; r < num_rows; ++r) {
@@ -103,15 +103,14 @@ void kernel_main() {
                 cb_push_back(cb_sq, Kt);
                 cb_wait_front(cb_sq, Kt);
 
-                // Fast FPU row-reduction (1-pass reduce_tile) + hardware col-0 broadcast mul_tiles_bcast_cols!
+                // Systolic matmul_tiles row reduction (~8x faster than GAPOOL reduce_tile; fills all 32 cols).
                 cb_reserve_back(cb_rstd, 1);
-                reconfig_data_format(cb_sq, cb_scaler);
-                reduce_init<PoolType::SUM, ReduceDim::REDUCE_ROW, true>(cb_sq, cb_scaler, cb_rstd);
+                reconfig_data_format(cb_scaler, cb_sq);
+                mm_init_short(cb_sq, cb_scaler);
                 tile_regs_acquire();
                 for (uint32_t k = 0; k < Kt; ++k) {
-                    reduce_tile<PoolType::SUM, ReduceDim::REDUCE_ROW, true>(cb_sq, cb_scaler, k, 0, 0);
+                    matmul_tiles(cb_sq, cb_scaler, k, 0, 0);
                 }
-                reduce_uninit();
                 binop_with_scalar_tile_init();
                 if constexpr (MEAN_FIX != 0) mul_unary_tile(0, MEAN_FIX);
                 add_unary_tile(0, EPS_BITS);
@@ -126,14 +125,14 @@ void kernel_main() {
                 cb_pop_front(cb_sq, Kt);
                 cb_wait_front(cb_rstd, 1);
 
-                // x * rstd (hardware col-0 bcast) -> cb_sq, then * gamma -> cb_out (CH4 FPU).
+                // x * rstd (all 32 cols filled -> plain FPU mul_tiles) -> cb_sq, then * gamma -> cb_out (CH4 FPU).
                 reconfig_data_format(cb_x, cb_rstd);
-                mul_bcast_cols_init_short(cb_x, cb_rstd);
+                mul_tiles_init(cb_x, cb_rstd);
                 pack_reconfig_data_format(cb_sq);
                 cb_reserve_back(cb_sq, Kt);
                 for (uint32_t k = 0; k < Kt; k += CH4) {
                     tile_regs_acquire();
-                    for (uint32_t j = 0; j < CH4; ++j) mul_tiles_bcast_cols(cb_x, cb_rstd, k + j, 0, j);
+                    for (uint32_t j = 0; j < CH4; ++j) mul_tiles(cb_x, cb_rstd, k + j, 0, j);
                     tile_regs_commit();
                     tile_regs_wait();
                     for (uint32_t j = 0; j < CH4; ++j) pack_tile(j, cb_sq);

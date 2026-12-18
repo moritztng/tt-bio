@@ -30,8 +30,10 @@ void kernel_main() {
     // WS_PB: compile args from WS_PB_ARGS: NT (n / 32), HO (heads per output), HV (real heads), the bias accessor; common args
     // from 2: one address per output [B, HV, n, n]. Head h of the 32 goes to output h / HO, head h % HO, if real.
     constexpr uint32_t PB_NT = get_compile_time_arg_val(WS_PB_ARGS), PB_HO = get_compile_time_arg_val(WS_PB_ARGS + 1),
-                       PB_HV = get_compile_time_arg_val(WS_PB_ARGS + 2), cb_pb = 30;
+                       PB_HV = get_compile_time_arg_val(WS_PB_ARGS + 2), cb_pb = 30, PB_NOUT = 32 / PB_HO;
     constexpr auto pb_args = TensorAccessorArgs<WS_PB_ARGS + 3>();
+    const auto sp0 = TensorAccessor(pb_args, get_common_arg_val<uint32_t>(2));
+    const auto sp1 = TensorAccessor(pb_args, get_common_arg_val<uint32_t>(PB_NOUT > 1 ? 3 : 2));
 #ifdef WS_PB_PAIR
     // WS_PB_PAIR (Blackhole, whose DRAM takes 64 B writes): the core walks its row tiles as (pair row i / 2, jb, i & 1),
     // as the reader, and c_29 holds the even row's 32 B per head half until the odd row completes the 64 B
@@ -90,10 +92,10 @@ void kernel_main() {
             const uint32_t doff = (ii >> 4) * 1024 + (ii & 15) * 32;
             cb_wait_front(cb_pb, 1);
             const uint32_t src = get_read_ptr(cb_pb);
-            for (uint32_t h = 0; h < 32; ++h) {
-                if (h % PB_HO < PB_HV) {
-                    const auto sp = TensorAccessor(pb_args, get_common_arg_val<uint32_t>(2 + h / PB_HO));
-                    const uint64_t dst = sp.get_noc_addr(((b * PB_HV + h % PB_HO) * PB_NT + ib) * PB_NT + jb, doff);
+            auto emit_out = [&](const auto& sp, uint32_t o) {
+                for (uint32_t hh = 0; hh < PB_HV; ++hh) {
+                    const uint32_t h = o * PB_HO + hh;
+                    const uint64_t dst = sp.get_noc_addr(((b * PB_HV + hh) * PB_NT + ib) * PB_NT + jb, doff);
                     const uint32_t s0 = src + (h >> 4) * 1024 + (h & 15) * 32;
 #ifdef WS_PB_PAIR
                     const uint32_t st = stage + h * 128 + (ii & 1) * 32;
@@ -108,11 +110,21 @@ void kernel_main() {
                     noc_async_write(s0 + 512, dst + 512, 32);
 #endif
                 }
+            };
+            if constexpr (PB_NOUT == 1) {
+                emit_out(sp0, 0);
+            } else if constexpr (PB_NOUT == 2) {
+                emit_out(sp0, 0);
+                emit_out(sp1, 1);
+            } else {
+                for (uint32_t o = 0; o < PB_NOUT; ++o) {
+                    emit_out(TensorAccessor(pb_args, get_common_arg_val<uint32_t>(2 + o)), o);
+                }
             }
-    #ifdef WS_WFL
-        noc_async_writes_flushed();
+#ifdef WS_WFL
+            noc_async_writes_flushed();
 #else
-        noc_async_write_barrier();
+            noc_async_write_barrier();
 #endif
             cb_pop_front(cb_pb, 1);
         }

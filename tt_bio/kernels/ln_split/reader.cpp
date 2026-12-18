@@ -34,12 +34,14 @@ void kernel_main() {
     uint32_t w = get_write_ptr(x_cb);
     for (uint32_t t = 0; t < KC; ++t, w += tb) noc_async_read_page(r * KT + k0 + t, x, w);
     generate_reduce_scaler(scaler_cb, SCALER);
+#if !defined(LN_FAST) || !LN_FAST
     {
         cb_reserve_back(eps_cb, 1);
         volatile tt_l1_ptr uint32_t* p = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(eps_cb));
         for (uint32_t i = 0; i < 1024; ++i) p[i] = EPS;
         cb_push_back(eps_cb, 1);
     }
+#endif
     noc_async_read_barrier();
     cb_push_back(x_cb, KC);
     if constexpr (HAS_W) {
@@ -56,6 +58,14 @@ void kernel_main() {
         const uint32_t p0 = (r % RH_B) * S_B + get_common_arg_val<uint32_t>(4) + k0;
         for (uint32_t t = 0; t < KC; ++t, w += tb) noc_async_read_page(p0 + t, bt, w);
     }
+#if defined(LN_FAST) && LN_FAST
+    {
+        cb_reserve_back(eps_cb, 1);
+        uint32_t* p = reinterpret_cast<uint32_t*>(get_write_ptr(eps_cb));
+        for (uint32_t i = 0; i < 1024; ++i) p[i] = EPS;
+        cb_push_back(eps_cb, 1);
+    }
+#endif
     noc_async_read_barrier();
     if constexpr (HAS_W) cb_push_back(gamma_cb, KC);
     if constexpr (HAS_B) cb_push_back(beta_cb, KC);

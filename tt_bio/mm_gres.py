@@ -35,9 +35,14 @@ def _dev_key(dev):
 
 
 def _zero_row(dev, n: int):
-    key = (_dev_key(dev), n)
+    from tt_bio.tenstorrent import device_generation
+    key = (device_generation(), _dev_key(dev), n)
     z = _ZEROS.get(key)
     if z is None or not z.is_allocated():
+        # Drop stale handles from prior device generations (after cleanup() + reopen, is_allocated() stays True
+        # on the closed device and its old DRAM address aliases fresh allocations on the new device).
+        for k in [k for k in _ZEROS if k[0] != key[0]]:
+            _ZEROS.pop(k, None)
         z = _ZEROS[key] = ttnn.from_torch(torch.zeros(1, n), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT,
                                           device=dev)
     return z

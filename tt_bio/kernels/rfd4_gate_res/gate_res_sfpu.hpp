@@ -105,6 +105,25 @@ __attribute__((always_inline)) inline void _gr_fwd_dual_rows_() {
     }
 }
 
+// Forward DUAL=1 (fast FPU h*g path): from dst[0]=h*g (already fp32 from FPU mul_tiles), dst[XOFF]=x (fp32):
+//   y = x + (h * g)
+//   dst[XOFF] = y (exact fp32)
+//   dst[0]    = rne_bf16(y)
+template <uint32_t XOFF, int ITERATIONS = 8>
+__attribute__((always_inline)) inline void _gr_add_dual_rows_() {
+    static_assert(ITERATIONS % 2 == 0);
+#pragma GCC unroll 0
+    for (int d = 0; d < ITERATIONS / 2; ++d) {
+        sfpi::vFloat y0 = sfpi::vFloat(sfpi::dst_reg[0]) + sfpi::vFloat(sfpi::dst_reg[XOFF]);
+        sfpi::vFloat y1 = sfpi::vFloat(sfpi::dst_reg[1]) + sfpi::vFloat(sfpi::dst_reg[XOFF + 1]);
+        sfpi::dst_reg[XOFF] = y0;
+        sfpi::dst_reg[XOFF + 1] = y1;
+        _gr_store_rne_bf16_<0>(y0);
+        _gr_store_rne_bf16_<1>(y1);
+        sfpi::dst_reg += 2;
+    }
+}
+
 // Forward DUAL=0: dst[0] = dst[HOFF] * (USE_SIGMOID ? sigmoid(dst[0]) : dst[0])
 // (with optional RNE bf16 rounding when !HAS_RES && RNE_Y, and optional zeroing of dst[HOFF]
 // so a subsequent bf16 copy_tile into dst[HOFF] starts from 0 under fp32_dest_acc_en).
@@ -231,6 +250,13 @@ template <bool USE_SIGMOID>
 ALWI void gr_fwd_dual_tile(uint32_t idst) {
     MATH((_llk_math_eltwise_unary_sfpu_params_<false>(
         []() __attribute__((always_inline)) { ckernel::sfpu::_gr_fwd_dual_rows_<USE_SIGMOID>(); },
+        idst, (int)VectorMode::RC)));
+}
+
+template <uint32_t X_REL>
+ALWI void gr_add_dual_tile(uint32_t idst) {
+    MATH((_llk_math_eltwise_unary_sfpu_params_<false>(
+        []() __attribute__((always_inline)) { ckernel::sfpu::_gr_add_dual_rows_<X_REL * 32>(); },
         idst, (int)VectorMode::RC)));
 }
 

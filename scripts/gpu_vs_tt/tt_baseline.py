@@ -330,10 +330,15 @@ class Instrument:
 def build_fold(model: str, msa_dir: Path, target: Path, a3m: Path,
                samples: int = DIFFUSION_SAMPLES, hoist: bool = False,
                instrument: bool = False, fast: bool = False, trace: bool | None = None,
-               recycling_steps: int | None = None, write_pae: bool = False):
+               recycling_steps: int | None = None, write_pae: bool = False,
+               max_parallel_samples: int | None = None):
     """Open the card, load the model, seed the MSA cache; return ``(one_fold, meta)``.
 
     ``write_pae`` folds the way JapanFold serves (PAE/PDE logits back to the host and written).
+
+    ``max_parallel_samples`` caps how many diffusion samples share one trajectory
+    (unset: ``protenix.DEFAULT_MAX_PARALLEL_SAMPLES`` = 5, so an 8-sample fold runs 5 then 3).
+    A rate cell on the sample axis has to set it, or the batch it names is not the batch that ran.
 
     Split out of ``measure`` so the multi-card fan-out driver (``tt_concurrency.py``)
     folds through exactly the same path as the single-card latency baseline. Aggregate
@@ -391,7 +396,8 @@ def build_fold(model: str, msa_dir: Path, target: Path, a3m: Path,
     cfg = dict(
         model=model, fast=fast, output_format="cif",
         recycling_steps=recycles, sampling_steps=SAMPLING_STEPS,
-        diffusion_samples=samples, seed=SEED, trace=trace,
+        diffusion_samples=samples, max_parallel_samples=max_parallel_samples,
+        seed=SEED, trace=trace,
         msa_dir=str(msa_dir), struct_dir=str(struct_dir),
         use_msa_server=True, msa_db_path=None, use_envdb=False, msa_endpoint=None,
         single_sequence=False, msa_server_url="https://api.colabfold.com",

@@ -187,7 +187,7 @@ def _probe(model, tmp_path, monkeypatch):
         return _fold(tmp_path, model, _BioEmu2Stub())
     if model == "boltz2":
         return _boltz2(tmp_path)
-    if model in ("esmfold2", "esmfold2-fast"):
+    if model in ("esmfold2", "esmfold2-fast", "esmfold2.1", "esmfold2.1-fast"):
         return _fold(tmp_path, model, _ESMFold2Stub())
     if model in ("protenix-v1", "protenix-v2", "mol1", "opendde", "opendde-abag", "opendde-v2"):
         return _fold(tmp_path, model, _ProtenixStub())

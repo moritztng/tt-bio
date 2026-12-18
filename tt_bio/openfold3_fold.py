@@ -214,6 +214,24 @@ WH_NORMAL_MODEL_LEVERS = {**NORMAL_MODEL_LEVERS,
 # (wh_f_ab2, warm1-3 medians): OpenFold3 14.043 -> 13.625 s (-2.98 %), OpenBind-0 14.160 -> 13.662 s (-3.52 %).
 WH_FAST_LEVERS = FAST_LEVERS - {"ws_lofi", "trimul_t2cm", "trimul_bres_hifi2"} | {
     "trimul_t1_psig", "trimul_t2_psig", "trimul_t2fold", "triatt_tail_t_pipe", "dit_kv_res", "dit_kl1"}
+# OpenFold3 on Blackhole serves its own sets on top of the shared ones (OpenBind-0 keeps the shared ones): the
+# Boltz-2 Blackhole trunk levers (tri-attention tail, trimul x8, opm_b8) with trimul_x8 replacing trimul_t2cm, plus
+# ref_memo (one reference conformer per residue type). Normal adds the pair-transition group too; --fast leaves that
+# group out and adds ws_lut2 + dit_hifi2. Graded as stacks, paired seeds, 44 folds per set (bxf-of3, 2026-12-18):
+# normal, 11-set PASS, CA-lDDT +0.0022 [-0.0007, +0.0052], docking 18 -> 21/44, top pose median 0.963 A (floor 1.856 A);
+# 512-token set PASS, CA-lDDT -0.0016 [-0.0058, +0.0016], docking 24 -> 24/44. Fast, 11-set PASS, CA-lDDT -0.0012
+# [-0.0034, +0.0012], docking 23 -> 22/44, top pose median 0.948 A (floor 1.392 A); 512-token set (with the pair group)
+# PASS, CA-lDDT +0.0013 [-0.0016, +0.0046], docking 25 -> 24/44. The pair group is out of --fast because with the rest
+# of the fast stack it moved one 11-set binder (9HL2) from DockQ 0.67 to 0.05, and no single member of it does.
+# The graded stacks also held trimul_gin_hifi2_sn, a HiFi3 -> HiFi2 cut main has since reverted; leaving a fidelity
+# cut out only moves the stack toward the reference.
+_OF3_BH_TRUNK = frozenset({"ref_memo", "triatt_sdpa_tail", "triatt_sdpa_f32s", "triatt_k1", "triatt_tail_t_pipe",
+                           "pair_x8t", "trimul_x8", "trimul_t1_psig", "trimul_t2_psig", "trimul_t1_hrr",
+                           "trimul_bres_bh", "opm_b8"})
+BH_MODEL_LEVERS = {"openfold3": (
+    NORMAL_LEVERS - {"trimul_t2cm"} | NORMAL_MODEL_LEVERS["openfold3"] | _OF3_BH_TRUNK
+    | {"pair_trans_pb", "ws_resid", "transition_b8", "pair_ln"},
+    FAST_LEVERS - {"trimul_t2cm"} | _OF3_BH_TRUNK | {"ws_lut2", "dit_hifi2"})}
 
 def kabsch_rmsd(pred_ca, gt_ca):
     """Optimal-superposition Cα-RMSD (Kabsch). pred_ca, gt_ca: [N, 3].
@@ -439,12 +457,15 @@ class OpenFold3(Module):
         """``levers``: the precision levers (``tenstorrent.LEVERS``) this model builds and folds
         under, active only inside its own build and fold, as for Protenix-v2. None takes the
         mode's set (``tenstorrent.model_levers``): ``NORMAL_LEVERS`` / ``FAST_LEVERS`` below (``WH_*`` on Wormhole),
-        plus ``NORMAL_MODEL_LEVERS[model]`` (``WH_NORMAL_MODEL_LEVERS`` on Wormhole) in normal mode, and nothing
+        plus ``NORMAL_MODEL_LEVERS[model]`` (``WH_NORMAL_MODEL_LEVERS`` on Wormhole) in normal mode, or the
+        model's own Blackhole pair ``BH_MODEL_LEVERS[model]`` when it has one, and nothing
         else, the older bfp8 trunk is off inside the scope. ``model``: the family id the weights belong to (openfold3, openbind)."""
-        wh = _T.is_wormhole()
-        normal = (WH_NORMAL_LEVERS | WH_NORMAL_MODEL_LEVERS.get(model, frozenset()) if wh
-                  else NORMAL_LEVERS | NORMAL_MODEL_LEVERS.get(model, frozenset()))
-        self._levers = _T.model_levers(normal, WH_FAST_LEVERS if wh else FAST_LEVERS, spec=levers)
+        if _T.is_wormhole():
+            normal, fast = WH_NORMAL_LEVERS | WH_NORMAL_MODEL_LEVERS.get(model, frozenset()), WH_FAST_LEVERS
+        else:
+            normal, fast = BH_MODEL_LEVERS.get(
+                model, (NORMAL_LEVERS | NORMAL_MODEL_LEVERS.get(model, frozenset()), FAST_LEVERS))
+        self._levers = _T.model_levers(normal, fast, spec=levers)
         with _T.lever_scope(self._levers):
             self._build(sd, compute_kernel_config, num_cycles)
 

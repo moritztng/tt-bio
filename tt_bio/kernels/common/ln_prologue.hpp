@@ -43,6 +43,20 @@
 #ifndef LN_BLK
 #define LN_BLK 1
 #endif
+// LN_NO_GB: skip * gamma and + beta (folded into the following matmul's weights and bias on host); packs xc * rstd
+// straight into `out` in blocks of LN_BLK, bypassing C::tmp, C::gamma and C::beta.
+#ifndef LN_NO_GB
+#define LN_NO_GB 0
+#endif
+// LN_FAST_MEAN / LN_FAST_VAR: collapse the Kt channel tiles into 1 fp32 tile in C::tmp via FPU acc_to_dest before a
+// single row-reduction with C::scaler (mean: Kt/2 pairwise add_tiles; var: Kt mul_tiles of xc^2), replacing Kt
+// reductions + (Kt-1) tmp packs with 1. Opt-in; default 0 leaves every other caller bit-identical.
+#ifndef LN_FAST_MEAN
+#define LN_FAST_MEAN 0
+#endif
+#ifndef LN_FAST_VAR
+#define LN_FAST_VAR 0
+#endif
 
 // LN_FIDELITY: the math fidelity of the prologue's multiplies and row reductions (default the kernel's own, so every
 // kernel that does not set it compiles to the same instructions). pair_swiglu_hsplit runs its matmuls at HiFi2 for bfp8
@@ -135,6 +149,38 @@ ALWI void row_mean(uint32_t in, uint32_t out, bool pop) {
     if (pop) cb_pop_front(in, C::Kt);
 }
 
+// Single-tile row reduction: reduces the one tile at the front of `in` (popped) with C::scaler into `out`.
+template <class C>
+ALWI void row_mean_1(uint32_t in, uint32_t out) {
+#if LN_MMRED
+    reconfig_data_format(C::scaler, in);
+#else
+    reconfig_data_format(in, C::scaler);
+#endif
+    pack_reconfig_data_format(out);
+    cb_wait_front(in, 1);
+    cb_reserve_back(out, 1);
+    tile_regs_acquire();
+#if LN_MMRED
+    UNPACK((llk_unpack_AB_matmul_init(in, C::scaler, 0)));
+    MATH((llk_math_matmul_init<LN_RFID, MM_THROTTLE>(in, C::scaler, 0)));
+    UNPACK((llk_unpack_AB_matmul(in, C::scaler, 0, 0)));
+    MATH((llk_math_matmul<LN_RFID, MM_THROTTLE>(0)));
+#else
+    reduce_init<REDUCE_OP, REDUCE_DIM, true>(in, C::scaler, out);
+    MATH((llk_math_reduce_init<REDUCE_OP, REDUCE_DIM, DST_ACCUM_MODE, LN_RFID, true>()));
+    MATH((llk_math_reduce<REDUCE_OP, REDUCE_DIM, DST_ACCUM_MODE, LN_RFID, false, true>(in, C::scaler, 0)));
+    UNPACK((llk_unpack_AB_reduce<REDUCE_OP, REDUCE_DIM>(in, C::scaler, 0, 0)));
+    reduce_uninit<true>();
+#endif
+    tile_regs_commit();
+    tile_regs_wait();
+    pack_tile(0, out);
+    tile_regs_release();
+    cb_push_back(out, 1);
+    cb_pop_front(in, 1);
+}
+
 enum Op { SUB_COL, MUL_COL, MUL_ROW, MUL };
 
 // out[i] = a[i] (op) b[i or 0], Kt tiles, BLK of them per dest acquire (4 fits a half-sync fp32 dest). Neither input
@@ -193,7 +239,29 @@ ALWI void rstd() {
 // LayerNorm (outer_residual OR_STATS), which keep x and the mean (POP false).
 template <class C, bool POP>
 ALWI void row_stats() {
-    row_mean<C>(C::x, C::mean, false);                    // mean
+    if constexpr (LN_FAST_MEAN && C::Kt >= 2 && (C::Kt % 2 == 0)) {
+        cb_wait_front(C::x, C::Kt);
+        reconfig_data_format(C::x, C::x);
+        pack_reconfig_data_format(C::tmp);
+        cb_reserve_back(C::tmp, 1);
+        tile_regs_acquire();
+        add_tiles_init(C::x, C::x, false);
+        add_tiles(C::x, C::x, 0, 1, 0);
+        if constexpr (C::Kt >= 4) {
+            add_tiles_init(C::x, C::x, true);
+            for (uint32_t i = 2; i < C::Kt; i += 2) {
+                add_tiles(C::x, C::x, i, i + 1, 0);
+            }
+        }
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_tile(0, C::tmp);
+        tile_regs_release();
+        cb_push_back(C::tmp, 1);
+        row_mean_1<C>(C::tmp, C::mean);
+    } else {
+        row_mean<C>(C::x, C::mean, false);                // mean
+    }
     cb_wait_front(C::mean, 1);
     stage<C, SUB_COL, LN_BLK>(C::x, C::mean, C::xc);              // xc = x - mean
     if constexpr (POP) {
@@ -203,6 +271,26 @@ ALWI void row_stats() {
     cb_wait_front(C::xc, C::Kt);
     if constexpr (LN_ABL & 2) {
         row_mean<C>(C::xc, C::var, false);
+    } else if constexpr (LN_FAST_VAR) {
+        reconfig_data_format(C::xc, C::xc);
+        pack_reconfig_data_format(C::tmp);
+        cb_reserve_back(C::tmp, 1);
+        tile_regs_acquire();
+        mul_tiles_init(C::xc, C::xc);
+        MATH((llk_math_eltwise_binary_init_with_operands<ELWMUL, NONE, LN_QFID>(C::xc, C::xc, false)));
+        mul<BroadcastType::NONE, LN_QFID>(C::xc, C::xc, 0, 0, 0);
+        if constexpr (C::Kt > 1) {
+            MATH((llk_math_eltwise_binary_init_with_operands<ELWMUL, NONE, LN_QFID>(C::xc, C::xc, true)));
+            for (uint32_t i = 1; i < C::Kt; ++i) {
+                mul<BroadcastType::NONE, LN_QFID>(C::xc, C::xc, i, i, 0);
+            }
+        }
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_tile(0, C::tmp);
+        tile_regs_release();
+        cb_push_back(C::tmp, 1);
+        row_mean_1<C>(C::tmp, C::var);
     } else {
         stage<C, MUL, LN_BLK>(C::xc, C::xc, C::tmp);              // xc^2
         row_mean<C>(C::tmp, C::var, true);                // var (biased, as layer_norm)
@@ -241,6 +329,26 @@ ALWI void layer_norm_row(uint32_t out, Pack pack) {
     } else {
         row_stats<C, true>();
     }
+#if LN_NO_GB
+    reconfig_data_format(C::xc, C::rstd);
+    pack_reconfig_data_format(out);
+    mul_bcast_cols_init_short(C::xc, C::rstd);
+    mul_math_init<BroadcastType::COL, LN_CFID>(C::xc, C::rstd);
+    for (uint32_t i0 = 0; i0 < C::Kt; i0 += LN_BLK) {
+        const uint32_t n = C::Kt - i0 < LN_BLK ? C::Kt - i0 : LN_BLK;
+        tile_regs_acquire();
+        for (uint32_t j = 0; j < n; ++j) {
+            mul<BroadcastType::COL, LN_CFID>(C::xc, C::rstd, i0 + j, 0, j);
+        }
+        tile_regs_commit();
+        tile_regs_wait();
+        for (uint32_t j = 0; j < n; ++j) pack_tile(j, out);
+        tile_regs_release();
+    }
+    cb_pop_front(C::xc, C::Kt);
+    cb_pop_front(C::rstd, 1);
+    return;
+#endif
     stage<C, MUL_COL, LN_BLK>(C::xc, C::rstd, C::tmp);            // norm = xc * rstd
     cb_pop_front(C::xc, C::Kt);
     cb_pop_front(C::rstd, 1);
@@ -267,6 +375,19 @@ ALWI void layer_norm_row(uint32_t out, Pack pack) {
     reconfig_data_format(C::xc, C::beta);                 // + beta, packed by the caller's hook
     pack_reconfig_data_format(out);
     add_bcast_rows_init_short(C::xc, C::beta);
+#ifdef LN_PACK_BLK
+    for (uint32_t i0 = 0; i0 < C::Kt; i0 += LN_BLK) {
+        const uint32_t n = C::Kt - i0 < LN_BLK ? C::Kt - i0 : LN_BLK;
+        tile_regs_acquire();
+        for (uint32_t j = 0; j < n; ++j) {
+            add_tiles_bcast_rows(C::xc, C::beta, i0 + j, i0 + j, j);
+        }
+        tile_regs_commit();
+        tile_regs_wait();
+        for (uint32_t j = 0; j < n; ++j) pack_tile(j, out);
+        tile_regs_release();
+    }
+#else
     for (uint32_t i = 0; i < C::Kt; ++i) {
         tile_regs_acquire();
         add_tiles_bcast_rows(C::xc, C::beta, i, i, 0);
@@ -275,6 +396,7 @@ ALWI void layer_norm_row(uint32_t out, Pack pack) {
         pack(i);
         tile_regs_release();
     }
+#endif
     cb_pop_front(C::xc, C::Kt);
 }
 

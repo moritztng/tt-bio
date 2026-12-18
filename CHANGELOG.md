@@ -6,6 +6,23 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
 ## [Unreleased]
 
 ### Changed
+- **RFD4-Proteina is faster on Wormhole in both normal and `--fast` modes.** The fused pair transition
+  (`pair_block_lofi`) folds its LayerNorm affine into the first projection in float64, reuses the input buffer for
+  the residual add at 4-tile output groups, runs hardware packer ReLU and 4-tile FPU LayerNorm reductions, and runs
+  its two transition matmuls at LoFi with block-fp8 internal activations while keeping HiFi4 on LayerNorm and the
+  fused pair bias. On one Wormhole Galaxy chip at 1000 MHz, 336-token designs in the 352 bucket drop from 19.57 to
+  17.98 s each at batch 4 (-8.1 %, 1.089x, counterbalanced), from 24.03 to 22.36 s at batch 1 (-6.9 %, 1.075x), and
+  from 19.47 to 17.94 s under `--fast` at 352 batch 4 (-7.8 %, 1.085x). On 32 binder designs the designed chain
+  moves 5.13 A median against a 28.38 A seed-to-seed spread (32/32 under), radius of gyration KS p is 0.967,
+  clashes and bond outliers are unchanged, cross-chip digests match 4/4, and 128/256/512 shapes pass finiteness
+  checks. `TT_BIO_LEVERS=-pair_block_lofi` restores the previous kernel (`pair_block_fast` offers the HiFi2 bf16
+  variant at 18.45 s/design). Blackhole and RFD4 training are unchanged.
+- **RFD4 designs are faster on Wormhole.** The token track now serves a call that needs no pair output without
+  making one, packs q, k, v and the gate into one projection, applies the attention mask inside the attention
+  kernel, turns the 252 per-block adaLN and scale linears into 3 multicast linears, and gives every token-track
+  linear a per-shape matmul program. Four 336-token designs take 19.39 s each instead of 19.92 on one chip at
+  1000 MHz (-2.7 %), and 128-token designs at batch 8 save 0.13 s each. Same 60 steps and 180 trunk passes; the
+  binder grade passes.
 - **Boltz-2 folds 16 or more structures at a time faster on Blackhole.** A batch of 16 or more now runs its
   diffusion as two half-batches in lockstep, so one half computes on the chip while the other half's sampler
   runs on the host: 0.064 s a fold, with bit-identical structures. Smaller batches are unchanged.

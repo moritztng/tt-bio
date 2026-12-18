@@ -65,6 +65,10 @@ def test_cpu_qt_planner_and_l1_budget():
     assert AF.choose_fwd_qt(1, 12, 8, 2, 120, 1_340_000, 4096, 2048, 2048) == 1
     # B=8, H=12, Nt=8, 120 cores -> Qt=8 gives 96 units (1 round)
     assert AF.choose_fwd_qt(8, 12, 8, 2, 120, 1_340_000, 4096, 2048, 2048) == 8
+    # Prime Nt=11 (352 bucket) uses non-dividing Qt=4 on WH 72 cores (144 units = 2 exact rounds)
+    assert AF.choose_fwd_qt(4, 12, 11, 2, 72, 1_000_000, 2048, 2048, 2048, tail_mask=True) == 4
+    # Prime Nt=11 on BH 120 cores picks Qt=6 (96 units = 1 round)
+    assert AF.choose_fwd_qt(4, 12, 11, 2, 120, 1_340_000, 2048, 2048, 2048, tail_mask=True) == 6
     # Backward L1 footprint fits Blackhole budget at N=256, D=64, fp32
     assert AF._bw_cb_bytes(8, 2, 4096, 4096, 2048) < 1_340_000
     assert AF._blk_for(8) == 4
