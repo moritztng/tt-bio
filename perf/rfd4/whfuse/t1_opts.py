@@ -92,7 +92,7 @@ levers = frozenset({"pair_bf16z", "pair_batch", "trimul_t1", "trimul_t1w8", "tri
 for use_stats in (False, True):
     st = stats_t if use_stats else None
     rec = {"n": n, "batch": B, "stats": use_stats, "bit_equal": {}, "ms": {}}
-    with T.with_levers(levers):
+    with T.lever_scope(levers):
         TT.set_t1(True)
         TT.T1_C256 = 1
 
@@ -125,7 +125,7 @@ for use_stats in (False, True):
                 rec[f"max_abs_{name}"] = [round(float((a.float() - b.float()).abs().max()), 6) for a, b in zip(ref, ht)]
 
         ms = {name: [] for name, _ in ARMS}
-        with clocksample.sampler(dev) as clk:
+        with clocksample.during(period=0.5) as clk:
             for r in range(A.rounds):
                 order = ARMS if r % 2 == 0 else list(reversed(ARMS))
                 for name, cfg in order:
