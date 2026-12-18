@@ -253,8 +253,14 @@ def main() -> None:
     # 1b. Trunk trace replay: the pass-4 profile's own lever (62.5 % of MainThread is ttnn's
     #     dispatch wrapper). Captures on the cold fold, so every timed fold replays all 4 cycles.
     #     Its digest must equal the baseline's -- a replay that is not bit-exact is a bug.
-    _launch_arm("n_trunk_trace", out_dir, fast=False, levers="+of3_trunk_trace", repeat=args.repeat)
-    _launch_arm("f_trunk_trace", out_dir, fast=True, levers="+of3_trunk_trace", repeat=args.repeat)
+    #     The region reserved for "openfold3" is 64 MiB, sized for the 1,600-op diffusion step; a
+    #     48-block stack is RFD4-trunk sized (its entry is 192 MiB), so the arm raises the region
+    #     or the capture is simply refused and the arm measures the eager path.
+    trace_env = {"TT_BIO_TRACE_REGION_MB": "192"}
+    _launch_arm("n_trunk_trace", out_dir, fast=False, levers="+of3_trunk_trace",
+                extra_env=trace_env, repeat=args.repeat, timeout_s=600)
+    _launch_arm("f_trunk_trace", out_dir, fast=True, levers="+of3_trunk_trace",
+                extra_env=trace_env, repeat=args.repeat, timeout_s=600)
 
     # 2. Grouped lever screens on top of --fast
     results: dict[str, dict] = {}
