@@ -51,17 +51,6 @@ class _LazyTenstorrent:
 tenstorrent = _LazyTenstorrent()
 
 
-def _set_trunk_final_cycle(flag: bool) -> None:
-    """Tell `tt_bio.tenstorrent` whether the trunk is in its final recycling cycle (`triatt_lofi_lx` reads it).
-
-    The module is looked up in `sys.modules` so the CPU/GPU path never imports ttnn, and the flag is set on the
-    module itself: `_LazyTenstorrent` only forwards reads, so `tenstorrent.X = v` would write to the proxy and
-    the module would never see it."""
-    mod = sys.modules.get("tt_bio.tenstorrent")
-    if mod is not None:
-        mod.TRUNK_FINAL_CYCLE = flag
-
-
 # Boltz-2's precision levers (tenstorrent.LEVERS) per mode: the shared kernels' switches, graded on
 # this model's own accuracy set before a name goes in, so a lever graded only on another model never
 # reaches it. A harness grades a candidate through the serving path with TT_BIO_LEVERS.
@@ -306,6 +295,19 @@ WH_LEVERS_FAST = LEVERS_FAST | {"triatt_ln", "apb_ln", "dit_cond_jit", "trimul_s
 # on cdk2x2_512 (qb2 card 0, n=6, AICLK medians 1325 on / 1334 off, min 1225 MHz): -0.220 s/fold paired median
 # (6/6 pairs negative, steady-state 5.211 -> 4.995 s), 12/12 warm folds bit-exact CIF SHA-256 89d30e30138ad90c;
 # individually SDPA-ZONE -0.163 s (AICLK 1315/1334) and D3b -0.067 s (AICLK 1325/1334), both bit-exact.
+# trimul_gin_hifi2_sn + triatt_lofi_sn (starting-node-only trunk fidelity stack, bzg-variant-fidelity, 2026-12-18):
+# starting-node TriangleMultiplication in-projection at HiFi2 (ending stays HiFi3) and starting-node TriangleAttention
+# sdpa_tail at LoFi (ending stays HiFi2, no-op above 512 tokens). Graded as one stack on 88 paired folds per set
+# (11 complexes x seeds 101-108, 0 failed/non-finite, docking 48/88 in every arm): PASS on all four release gates
+# (11-set vs main79: DockQ +0.0031, TM -0.0006, ipTM -0.0107 [-0.0246, +0.0013], pose 0.855 vs 1.485 A floor;
+# 11-set vs n0: DockQ +0.0065 [+0.0008, +0.0128], TM +0.0007, ipTM -0.0017, pose 0.815 vs 1.549 A;
+# cropped-512 vs main79: DockQ +0.0016, TM -0.0028, ipTM -0.0003 [-0.0295, +0.0272], pose 1.695 vs 2.016 A;
+# cropped-512 vs n0: DockQ +0.0005, TM -0.0005, ipTM -0.0121 [-0.0385, +0.0091], pose 1.578 vs 2.042 A).
+# Graded directly against both previously rejected full-op arms: strictly better TM vs rejected triatt_lofi
+# (+0.0086 [+0.0036, +0.0140] on cropped-512) and strictly better ipTM vs rejected KLJOULES trimul_gin_hifi2
+# (+0.0162 [+0.0066, +0.0266] on cropped-512). Pure-160 W 8-pair warm-switch ABBA on Galaxy .33 chip 14 (B=8
+# cfcb_512, AICLK median 1325 MHz during the folds, host load 4.0-14.5): 3.4418 -> 3.3903 s/fold, -0.0498 s/fold
+# paired median / -0.0537 s/fold paired mean (95 % CI [-0.0632, -0.0443], 8/8 pairs negative, deterministic).
 BH_LEVERS_NORMAL = LEVERS_NORMAL | {"triatt_tail", "adaln_mod", "transition_ws", "ws_resid", "atom_l1", "dit_qkvf",
                                    "dit_qkvf_h4", "trimul_t2", "trimul_t2_psig", "trimul_sig6", "atom_kvw",
                                    "trimul_x8", "pair_x8t", "triatt_k1", "triatt_ln", "trimul_t1", "trimul_t1_psig",
@@ -315,7 +317,8 @@ BH_LEVERS_NORMAL = LEVERS_NORMAL | {"triatt_tail", "adaln_mod", "transition_ws",
                                    "dit_gres_n3", "dit_qbox", "dit_shard", "dit_fc123g", "atom_mod", "dit_tl1",
                                    "dit_cond_l1", "dit_act_l1", "pair_ln", "pair_ln_hm", "apb_qkvf_bf16", "ie_dev",
                                    "dit_ew_f32", "dit_cond_sh8", "atom_trans_gres", "dit_bias8", "pair_trans_pb",
-                                   "diff_lanes", "dit_qsplit", "dit_sdpa_rd", "dit_sig_cons", "dit_sig_bf16"}
+                                   "diff_lanes", "dit_qsplit", "dit_sdpa_rd", "dit_sig_cons", "dit_sig_bf16",
+                                   "trimul_gin_hifi2_sn", "triatt_lofi_sn"}
 # triatt_lofi is fast-only (2026-12-17): it is the whole of the drift that the 88-fold cropped-512 normal grade saw
 # between PR #53 and PR #74. Bisected by PR on 88 paired folds per arm (state/bzg/MAINGRADE.md): #65 TM -0.0032
 # [-0.0080, +0.0015] passes, #70 (the PR that put triatt_lofi in Blackhole normal) TM -0.0076 [-0.0148, -0.0013]
@@ -6751,8 +6754,6 @@ class Boltz2(nn.Module):
             for i in range(recycling_steps + 1):
                 if _pfn:
                     _pfn("trunk", step=i, total=recycling_steps + 1)
-                # Mirrors TrunkModule.forward: triatt_lofi_lx keeps the final cycle at HiFi2.
-                _set_trunk_final_cycle(i == recycling_steps)
                 # Apply recycling
                 s = s_init + self.s_recycle(self.s_norm(s))
                 z = z_init + self.z_recycle(self.z_norm(z))
@@ -6796,7 +6797,6 @@ class Boltz2(nn.Module):
                     pair_mask=pair_mask,
                     use_kernels=self.use_kernels,
                 )
-            _set_trunk_final_cycle(False)
 
         pdistogram = (
             None

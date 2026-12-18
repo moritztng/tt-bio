@@ -570,9 +570,9 @@ def sdpa_tail(q, k, v, mask, g, wo, z_in, z_out, scale: float,
         STATS[1] += 1
         return None
 
-    # Default ckc: HiFi2 (or LoFi when `triatt_lofi`, `triatt_lofi_lx` outside the trunk's final recycling
-    # cycle, or `triatt_lofi_sn` on a starting-node call, is active on Blackhole), math_approx=True,
-    # fp32_dest_acc=False. `ending` is the caller's variant, which only the node-scoped lever reads.
+    # Default ckc: HiFi2 (or LoFi when `triatt_lofi`, or `triatt_lofi_sn` on a starting-node call, is
+    # active on Blackhole), math_approx=True, fp32_dest_acc=False. `ending` is the caller's variant,
+    # which only the node-scoped lever reads.
     if ckc is None:
         ckc = (ttnn.MathFidelity.LoFi if triatt_lofi_on(ending) else ttnn.MathFidelity.HiFi2,
                True, False, False)
