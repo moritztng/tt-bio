@@ -25,6 +25,12 @@ def main():
                     help="DIAGNOSTIC ONLY: cap the MSA rows the trunk sees. Fewer rows is less of the "
                          "model's own work and can never be a lever; it is here to prove how much of the "
                          "served trunk is MSA depth, which the 35-row page fixture does not carry.")
+    ap.add_argument("--no-cache-clear", action="store_true",
+                    help="Hold the ttnn program cache across targets instead of letting "
+                         "`program_cache_for` clear it when the shape signature changes. A "
+                         "MEASUREMENT of what that clear costs: ttnn 0.68.0's cache hash collides "
+                         "with no equality check (tt-metal #45821), so a fold under this flag may "
+                         "be wrong, which is why every fold prints its pLDDT.")
     ap.add_argument("--out", type=Path, required=True)
     a = ap.parse_args()
     tree = a.tree.resolve()
@@ -140,7 +146,9 @@ def main():
         for x in trunk_parts:
             setattr(trunk_obj, x, saved_part[x])
 
-    out = {"tree": str(tree), "fast": a.fast, "samples": a.samples, "inputs": names,
+    if a.no_cache_clear:
+        T.program_cache_for = lambda *x, **k: None
+    out = {"tree": str(tree), "no_cache_clear": bool(a.no_cache_clear), "fast": a.fast, "samples": a.samples, "inputs": names,
            "host": os.uname().nodename, "card": os.environ.get("TT_VISIBLE_DEVICES"),
            "levers": os.environ.get("TT_BIO_LEVERS", ""), "bucket": os.environ.get("OF3_ATOM_BUCKET", ""), "max_msa_seqs": cfg["max_msa_seqs"],
            "started": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "passes": []}
@@ -172,7 +180,8 @@ def main():
                 W.openfold3_host_inputs = _spy
                 t0 = time.perf_counter()
                 try:
-                    state.fold_one(path, dict(cfg, struct_dir=str(d / "out"), job_id=job["id"]))()
+                    res = state.fold_one(path, dict(cfg, struct_dir=str(d / "out"),
+                                                    job_id=job["id"]))()
                 finally:
                     W.openfold3_host_inputs = orig_hi
                 wall = time.perf_counter() - t0
@@ -180,8 +189,13 @@ def main():
                     disarm()
                 st = {k: {kk: (round(vv, 4) if isinstance(vv, float) else vv) for kk, vv in v.items()}
                       for k, v in rec.items()}
+                try:                      # a probe that prints no confidence cannot see a broken fold
+                    met = res[0] if isinstance(res, tuple) else {}
+                    conf = {k: met[k] for k in ("complex_plddt", "ptm", "iptm") if k in met}
+                except Exception:
+                    conf = {}
                 row = {"job": n, "wall_s": round(wall, 3), "stage_input_s": round(stage_s, 3),
-                       "shape": shapes.get(n, {}), "stages": st}
+                       "shape": shapes.get(n, {}), "conf": conf, "stages": st}
                 if armed:
                     top = ("openfold3_host_inputs", "openfold3_device_fold", "_openfold3_emit")
                     named = sum(st[k]["synced_s"] for k in top if k in st)
@@ -197,7 +211,7 @@ def main():
                             st["model.fold"]["synced_s"]
                             - sum(st[s]["synced_s"] for s in stages if s in st), 3)
                 folds.append(row)
-                print(f"[stl] {tag} {n} wall {wall:.3f} s" +
+                print(f"[stl] {tag} {n} wall {wall:.3f} s plddt {conf.get('complex_plddt')}" +
                       (f" residual {row['residual_s']:.3f}" if armed else ""), flush=True)
         cs = clk.summary().get(0) or {}
         out["passes"].append({"tag": tag, "armed": armed, "folds": folds,
