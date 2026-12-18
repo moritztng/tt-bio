@@ -78,6 +78,7 @@ void kernel_main() {
     constexpr auto r2_args = TensorAccessorArgs<r_args.next_compile_time_args_offset()>();
     const auto sr2 = TensorAccessor(r2_args, get_common_arg_val<uint32_t>(8));
     constexpr uint32_t cb_res2 = 24;
+    const uint32_t tr2 = get_tile_size(cb_res2);
 #endif
 #ifdef WS_GRES   // the gate of `z + t * g`, z's form and float32; its address takes resid2's slot (never both)
     constexpr auto gr_args = TensorAccessorArgs<r_args.next_compile_time_args_offset()>();
@@ -283,13 +284,6 @@ void kernel_main() {
 #endif
         }
 #endif
-#ifdef WS_RESID2
-        cb_reserve_back(cb_res2, CT);
-        uint32_t wr2 = get_write_ptr(cb_res2);
-        for (uint32_t c = 0; c < CT; ++c, wr2 += tr) {
-            noc_async_read_page(r * CT + c, sr2, wr2);
-        }
-#endif
 #ifdef WS_GRES
         cb_reserve_back(cb_gres, CT);
         uint32_t wg = get_write_ptr(cb_gres);
@@ -298,8 +292,22 @@ void kernel_main() {
         }
 #endif
 #endif
+#ifdef WS_RESID2
+#if defined(WS_RES_X) && !defined(WS_MERGE_RD)
         noc_async_read_barrier();
-#if !defined(WS_RESID) || defined(WS_RES_X) || defined(WS_MERGE_RD)
+        cb_push_back(cb_x, KT);
+#endif
+        cb_reserve_back(cb_res2, CT);
+        uint32_t wr2 = get_write_ptr(cb_res2);
+        for (uint32_t c = 0; c < CT; ++c, wr2 += tr2) {
+            noc_async_read_page(r * CT + c, sr2, wr2);
+#ifdef WS_RD_PACE
+            if (((c + 1) & (WS_RD_PACE - 1)) == 0) noc_async_read_barrier();
+#endif
+        }
+#endif
+        noc_async_read_barrier();
+#if !defined(WS_RESID) || (defined(WS_RES_X) && !defined(WS_RESID2)) || defined(WS_MERGE_RD)
         cb_push_back(cb_x, KT);
 #endif
 #ifdef WS_RELU_BW
@@ -307,6 +315,7 @@ void kernel_main() {
 #endif
 #if defined(WS_RESID) && !defined(WS_RES_X)
         cb_push_back(cb_res, CT);
+#endif
 #ifdef WS_RESID2
         cb_push_back(cb_res2, CT);
 #endif

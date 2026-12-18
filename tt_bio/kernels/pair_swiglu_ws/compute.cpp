@@ -94,7 +94,11 @@ void seed_res(uint32_t cb_res, uint32_t in0, uint32_t in1, uint32_t K, uint32_t 
     add_tiles_init(cb_res, cb_res2);
     reconfig_data_format(in1, cb_res, in0, cb_res2);
     for (uint32_t i = 0; i < N; ++i) {
+#ifdef WS_RES_X
+        add_tiles(cb_res, cb_res2, i0 + i, i, i);
+#else
         add_tiles(cb_res, cb_res2, i0 + i, i0 + i, i);
+#endif
     }
     mm_block_init_short(in0, in1, false, N, 1, K);
     reconfig_data_format(cb_res, in1, cb_res2, in0);
@@ -657,9 +661,9 @@ void kernel_main() {
 #endif
 #if defined(WS_RESID) && !defined(WS_RES_X)
             cb_wait_front(cb_res, OG);
+#endif
 #ifdef WS_RESID2
             cb_wait_front(24, OG);
-#endif
 #endif
 #ifdef WS_L1ACC
 #if defined(WS_RESID) && !defined(WS_GRES)
@@ -736,9 +740,9 @@ void kernel_main() {
 #endif
 #if defined(WS_RESID) && !defined(WS_RES_X)
             cb_pop_front(cb_res, OG);
+#endif
 #ifdef WS_RESID2
             cb_pop_front(24, OG);
-#endif
 #endif
             tile_regs_commit();
             cb_reserve_back(cb_out, OG);

@@ -1196,7 +1196,7 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
            "trimul_t1_fgate", "trimul_t1_fgmask", "trimul_t1b8_near", "pair_x8", "pair_x8t", "triatt_sdpa_f32s", "tok_recycle_mm", "tok_w8", "trimul_x8", "ws_ln_resid", "dit_pad_short", "bg_featproc", "ef2_msa_ffn", "ef2_opm_proj",
            "trimul_t1_gx", "trimul_t1_big", "trimul_t1_lnpass", "trimul_t1split", "trimul_t1_hrr", "adaln_at", "adaln32", "dit_kl1", "mask_at_mix", "mask_at_mix_z8", "trunk_trace", "dit_z16",
            "dit_qkvf_h4", "dit_rec_at", "dit_rec_k", "dit_rec_g",
-           "ws_ln_t1l1", "ws_bh_chunks", "dit_gres", "dit_lean", "dit_gres_n3", "atom_kvw", "trimul_t1_stats", "trimul_t1_stats2", "pair_bias_fuse",
+           "ws_ln_t1l1", "ws_bh_chunks", "ws_ln_multi", "dit_gres", "dit_lean", "dit_gres_n3", "atom_kvw", "trimul_t1_stats", "trimul_t1_stats2", "pair_bias_fuse",
            "triatt_head_groups", "triatt_tail_free", "small_mm",
            "apb_qkvg", "dit_q128", "pz_rows_dev", "trimul_t1_il4", "trimul_t1_il4g", "trimul_t2_wmc", "ws_hsplit_wmc", "ws_hsplit_seed", "ws_hsplit_mmred", "triatt_tail_wmc", "triatt_tail_zt",
            "dit_mmgate", "triatt_tail_t_pipe", "apb_sdpa", "apb_qkvf", "triatt_stream", "triatt_pack_grid", "triatt_tail_pg",
@@ -1241,7 +1241,7 @@ UNGRADED_LEVERS = frozenset({"trimul_t2pk", "trimul_ln_fused", "atom_mod", "tria
                              "pair_tail_cm", "pair_batch", "pair_block_hifi2", "pair_block_fast", "pair_block_lofi", "trimul_t1g8",
                              "trimul_tail_hifi2", "pair_bfp8z", "trimul_t1_fgate", "pair_x8", "pair_x8t",
                              "tok_recycle_mm", "tok_w8", "trimul_x8", "ws_ln_resid", "triatt_sdpa_f32s", "dit_pad_short", "bg_featproc", "ef2_msa_ffn", "ef2_opm_proj",
-                             "trimul_t1_gx", "trimul_t1_big", "trimul_t1_lnpass", "trimul_t1split", "ws_ln_t1l1", "ws_bh_chunks", "dit_gres", "dit_lean", "dit_gres_n3", "atom_kvw",
+                             "trimul_t1_gx", "trimul_t1_big", "trimul_t1_lnpass", "trimul_t1split", "ws_ln_t1l1", "ws_bh_chunks", "ws_ln_multi", "dit_gres", "dit_lean", "dit_gres_n3", "atom_kvw",
                              "trimul_t1_stats", "trimul_t1_stats2", "pair_bias_fuse", "small_mm",
                              "pz_rows_dev", "trimul_t1_il4", "trimul_t1_il4g", "trimul_t2_wmc", "ws_hsplit_wmc", "ws_hsplit_seed", "ws_hsplit_mmred", "triatt_tail_wmc",
                              "dit_mmgate", "triatt_tail_t_pipe", "apb_sdpa", "apb_qkvf", "triatt_stream", "triatt_pack_grid", "pair_recycle",
@@ -16753,6 +16753,20 @@ def ws_swiglu(x, norm_weight, norm_bias, ckc, parts, resid=None):
                                    resid=resid)
         # generic_op hands back a new handle over resid's buffer; the caller owns (and frees) its own
         return out if resid is None else resid
+    # Multi-chunk fused LayerNorm (ws_ln_multi): fuses LayerNorm into every hidden chunk and uses WS_RES_X + WS_RESID2
+    # on the final chunk so raw x stays in c_5 while the partial sum streams into c_24. Eliminates pair_ln + 3x DRAM
+    # (8x -> 5x at 2 chunks) with the same single-rounding residual accuracy as ws_resid2.
+    if (lever("ws_ln_multi") and len(parts) > 1 and resid is x and resid2
+            and lever("ws_ln_resid") and _pair_ws.eligible(x, *parts[0], ln=(norm_weight, norm_bias), l1acc=acc)
+            and all(_pair_ws.eligible(x, w12, w3, ln=(norm_weight, norm_bias), l1acc=acc, resid=x, resid2=x)
+                    for w12, w3 in parts[1:])):
+        ln_arg = (norm_weight, norm_bias, 1e-5)
+        out = _pair_ws.pair_swiglu(x, *parts[0], fid, silu_poly=sp, ln=ln_arg, l1acc=acc, pack_silu=ps)
+        for w12, w3 in parts[1:-1]:
+            _pair_ws.pair_swiglu(x, w12, w3, fid, silu_poly=sp, ln=ln_arg, l1acc=acc, pack_silu=ps, resid=out)
+        _pair_ws.pair_swiglu(x, *parts[-1], fid, silu_poly=sp, ln=ln_arg, l1acc=acc, pack_silu=ps, resid=x, resid2=out)
+        ttnn.deallocate(out)
+        return resid
     ln_mc = ttnn.DRAM_MEMORY_CONFIG
     if WS_LN_L1 and not is_wormhole() and len(parts) == 1 and int(x.padded_shape[-1]) <= 128:
         share = _l1_bank_share(x.padded_shape, 2)

@@ -147,7 +147,7 @@ RES_X = True
 
 def _res_x(x, ln, resid, resid2) -> bool:
     """The prologue's raw x row is the residual (`x + f(LN(x))`): fc3 seeds from it in c_5 (WS_RES_X), no c_20."""
-    return RES_X and bool(ln) and resid is x and resid2 is None
+    return RES_X and bool(ln) and resid is x
 
 
 def gres_eligible(x, w12, w3, resid, gate, l1acc=False) -> bool:
@@ -253,11 +253,14 @@ def _build(x, w12, w3, out, device, mt, kt, nh, ct, fidelity, defines, silu_poly
         cbs = ([cb(X_CB, kt, x.dtype), cb(W3_CB, nh * ct, w3.dtype), cb(HID_CB, nh, act_dt), cb(OUT_CB, ct, rd)]
                + ([] if nocopy or gres is not None else [cb(OUTB_CB, ct)]) + [cb(RES_CB, ct, rd)]
                + ([] if gres is None else [cb(GRES_CB, ct, ttnn.float32)]) + cbs[4:])
-    elif ("WS_RESID", "1") in defines and ("WS_RES_X", "1") not in defines:
-        base = (_l1_bytes(kt, nh, ct, w12.dtype, x.dtype) + (ln_bytes(kt) if ln is not None else 0)
-                + (_SW * 2 * _TILE if ("WS_L1ACC", "1") in defines else 0))
-        depth = _res_depth(base, ct, 1 + (resid2 is not None)) * ct
-        cbs += [cb(RES_CB, depth)] + ([] if resid2 is None else [cb(RES2_CB, depth)])
+    elif ("WS_RESID", "1") in defines:
+        res_x = ("WS_RES_X", "1") in defines
+        n_res = (not res_x) + (resid2 is not None)
+        if n_res:
+            base = (_l1_bytes(kt, nh, ct, w12.dtype, x.dtype) + (ln_bytes(kt) if ln is not None else 0)
+                    + (_SW * 2 * _TILE if ("WS_L1ACC", "1") in defines else 0))
+            depth = _res_depth(base, ct, n_res) * ct
+            cbs += ([] if res_x else [cb(RES_CB, depth)]) + ([] if resid2 is None else [cb(RES2_CB, depth)])
     scaler = eps_bits = 0
     if ln is not None:
         import struct
