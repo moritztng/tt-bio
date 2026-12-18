@@ -152,16 +152,21 @@ def run_part1_breakdown(dev, trunk, levs, cfg, n: int, b: int, out_path: Path):
     from tt_bio import (
         bmm_res,
         dit_pair_bias,
-        gate_res_fused,
         outer_residual,
+        pair_recycle,
         pair_swiglu_ws,
         rms_adaln,
-        rope_qkv,
-        swiglu_fused,
+        rne_add,
         tenstorrent as T,
         trimul_tail as TT,
     )
-    from tt_bio.rfd4 import attn_fused, trunk as TR
+    from tt_bio.rfd4 import (
+        attn_fused,
+        gate_res_fused,
+        rope_qkv_fused as rope_qkv,
+        swiglu_fused,
+        trunk as TR,
+    )
 
     s, z, conds_host, mask_host, masks = _make_inputs(dev, cfg, n, b, trunk.pair_residual_dtype)
     pk = trunk.pack_conds_host(conds_host, mask_host, dev)
@@ -217,6 +222,7 @@ def run_part1_breakdown(dev, trunk, levs, cfg, n: int, b: int, out_path: Path):
         wrap(pair_swiglu_ws, "pair_relu", "pair_relu_lofi")
         wrap(outer_residual, "outer_residual", "outer_residual")
         wrap(TR, "_tok_min_mm_linear", _minmm_label)
+        wrap(TR, "_tok_mm2d_linear", "tok_mm2d")
         wrap(TR.ops, "linear", _opslin_label)
         wrap(attn_fused, "pair_bias_attn", "rfd4_attn")
         wrap(rope_qkv, "qkv_qk_rms_heads_packed", "rope_qkv_heads")
@@ -225,14 +231,12 @@ def run_part1_breakdown(dev, trunk, levs, cfg, n: int, b: int, out_path: Path):
         wrap(gate_res_fused, "gate_res_packed", "gate_res_fused")
         wrap(rms_adaln, "rms_adaln_bcast_sep", "rms_adaln_bcast")
         wrap(dit_pair_bias, "rms_pair_bias", "dit_rms_pair_bias")
-        if hasattr(dit_pair_bias, "pair_biases"):
-            wrap(dit_pair_bias, "pair_biases", "dit_pair_biases")
-        if hasattr(TR, "_cond_lin"):
-            wrap(TR, "_cond_lin", "cond_lin")
-        if hasattr(TR.PairRecycle, "__call__"):
-            wrap(TR.PairRecycle, "__call__", "pair_recycle")
-        if hasattr(TR.TokenRecycle, "__call__"):
-            wrap(TR.TokenRecycle, "__call__", "tok_recycle")
+        wrap(pair_recycle, "pair_recycle", "pair_recycle")
+        wrap(rne_add, "residual_dual", "rne_residual_dual")
+        wrap(ttnn, "rms_norm", "ttnn_rms_norm")
+        wrap(ttnn, "layer_norm", "ttnn_layer_norm")
+        if hasattr(TR.Trunk, "_cond_lin"):
+            wrap(TR.Trunk, "_cond_lin", "cond_lin")
 
         with T.lever_scope(levs):
             o = trunk(s, z, cs, masks, need_pair=False, cond_packed=cond_packed)
@@ -398,10 +402,14 @@ def run_part2_minmm_sweep(dev, out_path: Path):
     all_results = {"grid": [gx, gy], "mts": {}}
     best_hifi2 = {}
     best_lofi = {}
+    top_names_256 = {}
 
     for mt in (256, 128):
         mt_res = {}
         for (kt, nt), configs in shape_specs.items():
+            if mt == 128 and (kt, nt) in top_names_256:
+                keep = top_names_256[(kt, nt)]
+                configs = [c for c in configs if c[0] in keep]
             M, K, N = mt * 32, kt * 32, nt * 32
             gen = torch.Generator().manual_seed(42 + kt + nt)
             xh = torch.randn(M, K, generator=gen) * 0.5
@@ -513,6 +521,11 @@ def run_part2_minmm_sweep(dev, out_path: Path):
                     best_hifi2[(kt, nt)] = tuple(ok_h2[0]["spec"])
                 if ok_lo:
                     best_lofi[(kt, nt)] = tuple(ok_lo[0]["spec"])
+                top_names_256[(kt, nt)] = (
+                    {"WH_cur"}
+                    | {e["name"] for e in ok_h2[:3]}
+                    | {e["name"] for e in ok_lo[:3]}
+                )
 
             mt_res[f"{kt}x{nt}"] = {
                 "wh_ref": wh_ref,
