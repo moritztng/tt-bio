@@ -25,6 +25,12 @@ export OPENBLAS_NUM_THREADS=4
 export MKL_NUM_THREADS=4
 
 stamp() { date -u +"%Y-%m-%dT%H:%M:%SZ"; }
+# The booked window is shorter than the full leg list, so each leg is skipped when it cannot finish
+# inside it; the `.done` markers let the next window pick up exactly where this one stopped.
+WINDOW_S="${WINDOW_S:-3000}"
+DEADLINE="${DEADLINE:-$(( $(date +%s) + WINDOW_S - 180 ))}"
+LEG_S="${LEG_S:-600}"
+room() { [ $(( DEADLINE - $(date +%s) )) -ge "$1" ]; }
 echo "$(stamp) === Run 7 start host=$(hostname) card=$CARD sha=$(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null || echo synced) load=$(cut -d' ' -f1-3 /proc/loadavg) ==="
 
 COMMON_ENV=(TT_BIO_T2_SBW=4 TT_BIO_T2_LN_FUSED=3 TT_BIO_T2_ZW=1 TT_BIO_T1_LN_FUSED=3 TT_BIO_T1_LN_BATCH=0 TT_BIO_T1_GATH_WR=1)
@@ -41,7 +47,8 @@ run_fair() {
   local -a envs=()
   while [ "$#" -gt 0 ] && [ "$1" != "--" ]; do envs+=("$1"); shift; done
   [ "$#" -gt 0 ] && shift
-  if [ -f "$OUT/$label.done" ]; then echo "$(stamp) [skip] $label"; return 0; fi
+  if [ -f "$OUT/$label.done" ]; then echo "$(stamp) [skip done] $label"; return 0; fi
+  if ! room "$LEG_S"; then echo "$(stamp) [skip window] $label, $(( DEADLINE - $(date +%s) ))s left"; return 0; fi
   echo "$(stamp) [fair] $label"
   timeout -s INT -k 60 900 env "${envs[@]}" "$PY" "$ROOT/perf/rfd4/fair/run.py" "$@" \
     && touch "$OUT/$label.done" || echo "$(stamp) [fair] $label WARN rc=$?"
@@ -64,11 +71,11 @@ run_fair "128_b128_v6" "${COMMON_ENV[@]}" TT_BIO_LEVERS="${V6_LOFI},${V6_TOK}" \
   -- "${FAIR128[@]}" --batch 128 --lane-width 128 --heads-on-card --out "$OUT/fair_128_b128_v6"
 
 # Host/dispatch decomposition of the 10-14 % whole-design gap over the traced trunk.
-echo "$(stamp) [gap_diag] 128 b64 eager"
+room 700 && echo "$(stamp) [gap_diag] 128 b64 eager" && \
 timeout -s INT -k 60 600 env "${COMMON_ENV[@]}" "$PY" "$ROOT/perf/rfd4/g2small/gap_diag.py" \
   --spec "$SPEC128" --weights "$W" --batch 64 --levers "${V6_LOFI},${V6_TOK}" --heads-on-card \
   --out "$OUT/gap_128_b64_eager.json" || echo "$(stamp) [gap_diag] 128_b64_eager WARN rc=$?"
-echo "$(stamp) [gap_diag] 256 b16 eager"
+room 700 && echo "$(stamp) [gap_diag] 256 b16 eager" && \
 timeout -s INT -k 60 600 env "${COMMON_ENV[@]}" "$PY" "$ROOT/perf/rfd4/g2small/gap_diag.py" \
   --spec "$SPEC256" --weights "$W" --batch 16 --levers "${V6_LOFI},${V6_TOK}" --heads-on-card \
   --out "$OUT/gap_256_b16_eager.json" || echo "$(stamp) [gap_diag] 256_b16_eager WARN rc=$?"
