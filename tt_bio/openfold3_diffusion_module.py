@@ -528,6 +528,11 @@ class OF3DiffusionModule(Module):
         them to ``_denoise_members``, which loops the atom legs and runs the token DiT once over
         the stack.
 
+        ``n_atom`` may be one count for all members or one per member. Members of a batch share
+        their PADDED atom count ``NP`` -- that is what the stack and the kernels need -- but
+        real targets do not share a real atom count, and every use of ``n_atom`` below sits
+        inside a per-member loop, so it does not have to be shared either.
+
         ``members`` is a list of dicts, one per target, each carrying that target's ``si``,
         ``rl_noisy``, ``xl_noisy`` and ``t`` plus the fixed aux named in ``MEMBER_AUX``.
         ``zij_stack`` is the members' conditioned pair already stacked on the member axis --
@@ -618,7 +623,7 @@ class OF3DiffusionModule(Module):
                                self._member(enc_key_block_idxs_tt, k),
                                self._member(enc_valid_mask, k),
                                self._member(enc_mask_bias, k),
-                               n_atom, NP, nb, cache=mcache[k])
+                               self._member(n_atom, k), NP, nb, cache=mcache[k])
             ttnn.deallocate(ql_pad)
             ql_list.append(ql_k)
             ai.append(self._pre_dit(ql_k, si_k, self._member(atom_to_token_mean_tt, k),
@@ -646,7 +651,7 @@ class OF3DiffusionModule(Module):
                                 self._member(enc_key_block_idxs_tt, k),
                                 self._member(enc_valid_mask, k),
                                 self._member(enc_mask_bias, k),
-                                n_atom, NP, nb, mcache[k])
+                                self._member(n_atom, k), NP, nb, mcache[k])
             out.append(self._edm(xl_k, rl_u, self._member(atom_mask_col_na, k), t_k, sigma_data)
                        if edm else rl_u)
         if S > 1:
