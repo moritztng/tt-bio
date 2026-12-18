@@ -32,6 +32,7 @@ loaded from its own sharded safetensors instead.
 
 from __future__ import annotations
 
+import contextlib
 import os
 import types
 
@@ -2055,7 +2056,14 @@ _BH_LM_KEEP = "+lm_qk_chain+lm_gate_ng+lm_k64+lm_linear"
 # (perf/bxf_esmf/conf_rm_check.py, 51 -> 12 ms a fp32 read), same digest. In-fold A-B-B-A, qb1 p150a card 1, -Fast
 # --fast 512 aa, AICLK 1350 every leg, digest 156f1d824a97d3ce on all four, 78 of 78 reads served
 # (artifacts/bxf-esmf/confrm_ab), medians 5.5276 / 5.4276 / 5.4268 / 5.5679 s/fold: -0.121 s (-2.2 %).
-_BH_EXTRA = "+ef2_atom_rope+atom_l1+ef2_keep_mul+ef2_conf_rm"
+# ef2_dev_pair_state and ef2_dev_lm_dropout draw on the device instead of on the host. The pair state was
+# 184.3 ms of host RNG plus a 117.7 ms upload a fold; ttnn.rand -> erfinv -> multiply reproduces it in 4.44 ms
+# (mean 0.00008, std 0.03870 against 0.03900, range +-0.1133, all finite). The 11 per-loop LM dropout masks were
+# 74.8 ms; ttnn.experimental.dropout runs them in 0.69 ms a call (zero fraction 0.2452, mean 1.0024). Both change
+# the random draw, so they move the structure and are graded, not asserted bit-exact. Galaxy .33 chip 18,
+# ESMFold2-Fast --fast 512 aa, warm median of 4, AICLK 1325-1350 in-fold: 4.800 -> 4.528 s on top of the knob
+# block (-0.272 s, 1.175x against the 5.311/5.324 s base bracket).
+_BH_EXTRA = "+ef2_atom_rope+atom_l1+ef2_keep_mul+ef2_conf_rm+ef2_dev_pair_state+ef2_dev_lm_dropout"
 # Blackhole --fast takes three more on top of _BH_EXTRA. ws_lut2 runs the pair SwiGLU sigmoid from the 3-segment
 # LUT instead of the degree-2 polynomial, ws_psilu moves that silu onto the packer thread, and trimul_bres_hifi2 runs
 # the trimul einsum at HiFi2. None is Wormhole-specific; Blackhole simply had no --fast set of its own to hold them.
@@ -2082,7 +2090,72 @@ _BH_EXTRA = "+ef2_atom_rope+atom_l1+ef2_keep_mul+ef2_conf_rm"
 #     (its g0 leg took a SIGBUS at 52 of 55 reps, so one complex pairs 2 seeds instead of 5; 11 complexes stand.)
 # In-fold screen on the graded stack: 5.712 -> 5.543 s (-0.169 s) at 1350 MHz, inside that loaded box's
 # leg-to-leg drift, so the benchlocked A-B-B-A rate cell is what confirms the second.
-_BH_FAST_EXTRA = "+ws_lut2+ws_psilu+trimul_bres_hifi2+trimul_t1b8+trimul_t1b8_il16"
+# The trunk/diffusion group below had nowhere to live before this split and so never reached either mode on
+# Blackhole. adaln_at is the one that pays in the real fold: the wave-12 ablation priced the 6-lever DiT group
+# on an UNTRACED draw and read every one of them a winner, but the fold runs the draw traced and the group as a
+# group LOSES 0.265 s there, while adaln_at alone wins 0.70 s (dit_mmgate is worth nothing in-fold).
+# Galaxy .33 chip 18, ESMFold2-Fast --fast 512 aa, warm median of 4, base bracket 5.672/5.394 s, AICLK
+# 1325-1350 in-fold: 4.707 s with this group (1.175x).
+_BH_FAST_EXTRA = ("+ws_lut2+ws_psilu+trimul_bres_hifi2+trimul_t1b8+trimul_t1b8_il16"
+                  "+ef2_conf_flat+trimul_t2_psig+trimul_sig_lut2+dit_shoist+dit_w8+dit_hifi2+adaln_at")
+# Blackhole's normal set. Until this split ESMFold2 had ONE lever string per mode for both architectures, so a
+# Blackhole-only lever had nowhere to live and the normal mode ran none of them. This carries the fast group's
+# trunk levers plus the four that the normal screen cleared (ws_lut2, the bfp8 T1 gather pair, trimul_t1g8 and
+# the HiFi2 trimul einsum). Two deliberate exclusions: ws_lofi, which is the WHOLE pLDDT move the first normal
+# stack showed (0.9172 -> 0.8865 for -0.27 s, cumulative chain wave14/c21_w14.log) and stays fast-only; and
+# ef2_lm_combine, which already failed a normal-bar grade. ws_psilu is left out because it does not fire here:
+# it wrote the same CIF digest as the arm before it.
+# Galaxy .33 chip 21, ESMFold2-Fast --normal 512 aa, warm median of 4, base bracket 7.103/6.793 s, AICLK
+# 1331-1350 in-fold: 4.897 s, 1.419x, pLDDT 0.9164 against the base's 0.9172.
+_BH_NORMAL_EXTRA = ("+ef2_conf_flat+trimul_t2_psig+trimul_sig_lut2+dit_shoist+dit_w8+dit_hifi2+adaln_at"
+                    "+ws_lut2+trimul_t1b8+trimul_t1b8_il16+trimul_t1g8+trimul_bres_hifi2")
+
+
+# Blackhole knob block, carried by the lever `ef2_bh_knobs`. These are module tuning globals rather than
+# levers, so every one of them was measured on Blackhole by a probe that set them by hand and NONE of them
+# reached the serving path: ESMFold2 folds a user's request with all of them at their Wormhole-era defaults.
+# One lever carries the whole block because it is graded as a stack anyway (perturbations are sub-additive,
+# so a stack is approved as a stack), and one name keeps it arm-able, diff-able and revertible.
+# Measured on Galaxy .33 chip 18, ESMFold2-Fast --fast, 512 aa cdk2x2 page fixture, warm median of 4, AICLK
+# sampled in-fold (1325-1350 median, never under 1293), base bracket 5.311 / 5.324 s: the block alone reads
+# 4.800 s (1.108x). pair_swiglu_ws.WS_ACT8 is deliberately NOT in it: on its own it folds to plddt=nan
+# (1-by-1 bisect, wave13/c21_w13.log), which a digest-only probe cannot see.
+_BH_KNOBS = (
+    ("trimul_tail", "T2_ROT_CM", True),
+    ("trimul_tail", "T2_LN_BLK", 4),
+    ("trimul_tail", "T2_LN_FAST", True),
+    ("trimul_tail", "T2_HIFI2", True),
+    ("trimul_tail", "T1_LN_BLK", 4),
+    ("trimul_tail", "T1_LN_FAST", True),
+    ("trimul_tail", "T1_HIFI2", True),
+    ("trimul_tail", "T1_LN_FUSED", 0),
+    ("trimul_tail", "T2_STAGE_DBL", True),
+    ("trimul_tail", "T2_WOVERLAP", True),
+    ("trimul_tail", "T2_RD_GZ", 0),
+    ("bmm_res", "DRAM_TAIL_SPLIT", 4),
+    ("pair_swiglu_ws", "WS_LN_BLK", 4),
+    ("pair_swiglu_ws", "WS_LN_FAST", True),
+    ("esmfold2", "EF2_DIFF_FUSE", True),
+    ("esmfold2_runtime", "EF2_INJECT_FUSE", True),
+)
+
+
+@contextlib.contextmanager
+def _bh_knob_scope():
+    """`_BH_KNOBS` applied for the duration of one fold and restored after it, so a Wormhole fold, another
+    model in the same process and anything that reads these globals outside the fold see them unchanged."""
+    import importlib
+
+    saved = []
+    for mod_name, attr, value in _BH_KNOBS:
+        mod = importlib.import_module(f"tt_bio.{mod_name}")
+        saved.append((mod, attr, getattr(mod, attr)))
+        setattr(mod, attr, value)
+    try:
+        yield
+    finally:
+        for mod, attr, value in reversed(saved):
+            setattr(mod, attr, value)
 
 
 def fold_levers(fast: bool) -> str:
@@ -2098,7 +2171,8 @@ def fold_levers(fast: bool) -> str:
         levers = "+".join(n for n in levers.split("+") if n not in drop)
         levers += (_WH_FAST_EXTRA if fast else _WH_NORMAL_EXTRA) + _WH_EXTRA
     else:
-        levers += _BH_LM_KEEP + _BH_EXTRA + (_BH_FAST_EXTRA if fast else "")
+        levers += (_BH_LM_KEEP + _BH_EXTRA + "+ef2_bh_knobs"
+                   + (_BH_FAST_EXTRA if fast else _BH_NORMAL_EXTRA))
     return levers + _LM_STOCK + spec
 
 
@@ -2113,7 +2187,16 @@ def fold_scope(fast: bool):
     0.82 A vs 1.71 A seed floor, docking 30 -> 33 of 44. Both models fold clean at 768, 1088 and 1536 tokens on the
     Blackhole path, 24-33 % faster than the old one at each size."""
     from tt_bio import tenstorrent
-    return tenstorrent.lever_scope(fold_levers(fast))
+
+    @contextlib.contextmanager
+    def scope():
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(tenstorrent.lever_scope(fold_levers(fast)))
+            if tenstorrent.lever("ef2_bh_knobs"):
+                stack.enter_context(_bh_knob_scope())
+            yield
+
+    return scope()
 
 
 def fold_complex(model, chains, *, num_loops=3, num_sampling_steps=20,
