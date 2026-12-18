@@ -22874,16 +22874,23 @@ class DiffusionModule(TorchWrapper):
             and not self.module.token_transformer_fp32
         )
 
+        did_prime = False
         if want_persistent:
             primed_all = self._prime_memos(large_seq_len)
-            pkey = self._persistent_trace_key(B, N_padded, large_seq_len, rm_in, pack_shape, primed_all)
-            pt = getattr(self, "_persistent_trace", None)
-            if pt is not None and pt["key"] == pkey:
-                self._refresh_persistent_slots(pt, B)
-                self._diff_trace = pt["tr"]
-                return pt["tr"]
-            if pt is not None:
-                self._release_persistent_trace()
+            did_prime = True
+            if not primed_all:
+                want_persistent = False
+                if getattr(self, "_persistent_trace", None) is not None:
+                    self._release_persistent_trace()
+            else:
+                pkey = self._persistent_trace_key(B, N_padded, large_seq_len, rm_in, pack_shape, primed_all)
+                pt = getattr(self, "_persistent_trace", None)
+                if pt is not None and pt["key"] == pkey:
+                    self._refresh_persistent_slots(pt, B)
+                    self._diff_trace = pt["tr"]
+                    return pt["tr"]
+                if pt is not None:
+                    self._release_persistent_trace()
 
         if primed is not None and primed.get("tid") is None and (primed["B"], primed["N_padded"]) == (B, N_padded):
             tr = primed
@@ -22901,7 +22908,7 @@ class DiffusionModule(TorchWrapper):
                 in_r = self._from_torch(r_padded)        # persistent input buffer
             tr = {"tid": None, "in_r": in_r, "in_times": self._from_torch(times), "rm_in": rm_in,
                   "pack_shape": pack_shape, "out": None, "B": B, "N_padded": N_padded, "large": large_seq_len}
-            if not want_persistent:
+            if not did_prime:
                 primed_all = self._prime_memos(large_seq_len)
         in_r, in_times, rm_in, pack_shape = tr["in_r"], tr["in_times"], tr["rm_in"], tr["pack_shape"]
 
