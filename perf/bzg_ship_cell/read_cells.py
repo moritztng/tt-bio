@@ -38,7 +38,7 @@ for w in sorted({v["w"] for v in legs.values() if v["arm"] == TEST}):
     base = [v for v in legs.values() if v["arm"] == BASE and v["chip"] in chips]
     deltas = []
     for v in ship:
-        b = legs.get(f"{BASE}_w8_c{v['chip']}_p{v['p']}")
+        b = legs.get(f"{BASE}_w{w}_c{v['chip']}_p{v['p']}") or legs.get(f"{BASE}_w8_c{v['chip']}_p{v['p']}")
         if b:
             deltas.append(v["spf"] - b["spf"])
     print(f"\n{TEST} w{w} on chips {chips}: {len(ship)} {TEST} legs, {len(base)} {BASE} legs, {len(deltas)} pairs")
