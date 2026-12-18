@@ -1,0 +1,5 @@
+=== 2026-12-18T11:53:18Z base=33 stack=33 cifs on disk ===
+binder: PASS (5 metrics graded) -> /home/ttuser/bxf/bxf-rfd4/grade33/quality-v6fg.json
+=== quality rc=0 ===
+STRUCTURE n=32 designed-chain CA RMSD median 6.56 A (max 21.68) against seed floor median 28.91 A, ratio 0.227 (kill line 0.5)
+=== 2026-12-18T11:53:44Z gradepair done ===

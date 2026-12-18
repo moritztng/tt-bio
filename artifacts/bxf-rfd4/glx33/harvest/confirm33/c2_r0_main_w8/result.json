@@ -1,0 +1,158 @@
+{
+ "harness": "bxf/rfd4_pack",
+ "spec": "perf/dsfix/fixtures/rfd4_S336.yaml",
+ "seed": 42,
+ "designs": 16,
+ "host": "DC16-2-BG-0103-u13-33",
+ "card": "2",
+ "levers": null,
+ "started": "2026-12-18T12:01:32Z",
+ "rows": [
+  {
+   "rep": 0,
+   "leg": "b16",
+   "per_call": 16,
+   "heads_on_card": false,
+   "sample_width": 8,
+   "t1_taken": 5040,
+   "t1_declined": 0,
+   "t1_why": {},
+   "extra_levers": [],
+   "extra_levers_read": {},
+   "wall_s": 140.156,
+   "s_per_design": 8.7597,
+   "card_s_per_design": 8.6295,
+   "widths": [
+    8
+   ],
+   "lanes_per_call": 2,
+   "passes_per_design": 180.0,
+   "trace": {
+    "replays_per_design": 0.0,
+    "wanted": false,
+    "live": 0,
+    "refused": 0,
+    "region_mb": 0.0
+   },
+   "aiclk_mhz": 1306,
+   "aiclk_min_mhz": 1262,
+   "aiclk_samples": 100,
+   "watts_median": 115.0,
+   "load_per_core_max": 0.26,
+   "digests": [
+    "ae6b6c0665dcf6f0",
+    "d1d56783d73a6f22",
+    "eb087ae7efdc8aee",
+    "bf601f06454e3404",
+    "bc91df88dbd544f5",
+    "05377e1a08a3215d",
+    "039b2f7006d53c47",
+    "58d272e546b5bafe",
+    "ab173374a74f017e",
+    "21d8b7f51c4ffbdd",
+    "0137681df00ca73c",
+    "d06f9c8327d94c2c",
+    "fd0efa308442e739",
+    "f2d637627a2629af",
+    "caac2c11baa642c8",
+    "2e28762da2baf008"
+   ],
+   "t": "2026-12-18T12:06:22Z"
+  }
+ ],
+ "warmup": [
+  {
+   "rep": -1,
+   "leg": "b16",
+   "per_call": 16,
+   "heads_on_card": false,
+   "sample_width": 8,
+   "t1_taken": 5040,
+   "t1_declined": 0,
+   "t1_why": {},
+   "extra_levers": [],
+   "extra_levers_read": {},
+   "wall_s": 143.62,
+   "s_per_design": 8.9763,
+   "card_s_per_design": 8.7333,
+   "widths": [
+    8
+   ],
+   "lanes_per_call": 2,
+   "passes_per_design": 180.0,
+   "trace": {
+    "replays_per_design": 0.0,
+    "wanted": false,
+    "live": 0,
+    "refused": 0,
+    "region_mb": 0.0
+   },
+   "aiclk_mhz": 1312,
+   "aiclk_min_mhz": 1262,
+   "aiclk_samples": 103,
+   "watts_median": 113.0,
+   "load_per_core_max": 0.35,
+   "digests": [
+    "f6983c16e404e198",
+    "7d38ce2c6d9e2d45",
+    "5877b7762e5a5977",
+    "509360f1bfc6fcf0",
+    "7f230ea360886935",
+    "d736f026bc5395e3",
+    "96cca7621b703b65",
+    "8b032c961e60d325",
+    "1f744b7e1147e7b3",
+    "38f033d7ebac871c",
+    "8c313c8d7b937a38",
+    "8b733014cfb12683",
+    "fbddede111369544",
+    "b451e080a5c4e142",
+    "c05f98096ab6acdd",
+    "bb31021a1836455f"
+   ],
+   "t": "2026-12-18T12:04:02Z"
+  }
+ ],
+ "errors": [],
+ "tree": "cd2366d73",
+ "model_init_s": 6.787,
+ "nsteps": 60,
+ "summary": {
+  "b16": {
+   "n": 1,
+   "s_per_design_median": 8.7597,
+   "s_per_design_min": 8.7597,
+   "card_s_per_design_median": 8.6295,
+   "paired_speedup_vs_base_median": 1.0,
+   "paired_speedup_range": [
+    1.0,
+    1.0
+   ],
+   "paired_card_speedup_median": 1.0,
+   "aiclk_median_of_legs": 1306,
+   "aiclk_min": 1262,
+   "clock_artifact": false,
+   "watts_median": 115.0,
+   "load_per_core_max": 0.26,
+   "passes_per_design": [
+    180.0
+   ],
+   "widths": [
+    8
+   ],
+   "extra_levers_read": {},
+   "trace": {
+    "replays_per_design": 0.0,
+    "wanted": false,
+    "live": 0,
+    "refused": 0,
+    "region_mb": 0.0
+   },
+   "t1_taken": 5040,
+   "t1_declined": 0,
+   "t1_why": {},
+   "vs_base": []
+  }
+ },
+ "reps_done": 1
+}

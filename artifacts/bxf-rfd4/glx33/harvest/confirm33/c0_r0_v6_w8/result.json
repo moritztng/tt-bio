@@ -1,0 +1,158 @@
+{
+ "harness": "bxf/rfd4_pack",
+ "spec": "perf/dsfix/fixtures/rfd4_S336.yaml",
+ "seed": 42,
+ "designs": 16,
+ "host": "DC16-2-BG-0103-u13-33",
+ "card": "0",
+ "levers": "+pair_block_lofi,+trimul_t2pk,+trimul_t2_psig,+trimul_ln_fused,+trimul_t1b8_near,+trimul_t1_lofi,+tok_exact_clean,+tok_cond_bcast,+tok_qkvg_packed,+tok_attn_mask_fused,+tok_rms_adaln_packed,+tok_min_mm_f16,+tok_mm2d",
+ "started": "2026-12-18T11:56:48Z",
+ "rows": [
+  {
+   "rep": 0,
+   "leg": "b16",
+   "per_call": 16,
+   "heads_on_card": false,
+   "sample_width": 8,
+   "t1_taken": 5040,
+   "t1_declined": 0,
+   "t1_why": {},
+   "extra_levers": [],
+   "extra_levers_read": {},
+   "wall_s": 126.368,
+   "s_per_design": 7.898,
+   "card_s_per_design": 7.7105,
+   "widths": [
+    8
+   ],
+   "lanes_per_call": 2,
+   "passes_per_design": 180.0,
+   "trace": {
+    "replays_per_design": 0.0,
+    "wanted": false,
+    "live": 0,
+    "refused": 0,
+    "region_mb": 0.0
+   },
+   "aiclk_mhz": 1312,
+   "aiclk_min_mhz": 1287,
+   "aiclk_samples": 91,
+   "watts_median": 124.0,
+   "load_per_core_max": 0.33,
+   "digests": [
+    "fadee0c22cec5416",
+    "a4de5aa76e5548bf",
+    "afb030017f4e39f3",
+    "4633e3214fcb803c",
+    "8dc827458f05ea6f",
+    "506fb948c8dabc23",
+    "7b2991803d6541d6",
+    "5b44bd91da053aeb",
+    "19f4d49fb4c643d0",
+    "9969702d725582d3",
+    "fefcb474ce66b253",
+    "099f4d578643d0eb",
+    "79ee721f5a980531",
+    "98454ba10a49775f",
+    "cec5f9f222beb653",
+    "a6385e5f2ce9b479"
+   ],
+   "t": "2026-12-18T12:01:11Z"
+  }
+ ],
+ "warmup": [
+  {
+   "rep": -1,
+   "leg": "b16",
+   "per_call": 16,
+   "heads_on_card": false,
+   "sample_width": 8,
+   "t1_taken": 5040,
+   "t1_declined": 0,
+   "t1_why": {},
+   "extra_levers": [],
+   "extra_levers_read": {},
+   "wall_s": 129.754,
+   "s_per_design": 8.1096,
+   "card_s_per_design": 7.816,
+   "widths": [
+    8
+   ],
+   "lanes_per_call": 2,
+   "passes_per_design": 180.0,
+   "trace": {
+    "replays_per_design": 0.0,
+    "wanted": false,
+    "live": 0,
+    "refused": 0,
+    "region_mb": 0.0
+   },
+   "aiclk_mhz": 1312,
+   "aiclk_min_mhz": 1281,
+   "aiclk_samples": 95,
+   "watts_median": 127.0,
+   "load_per_core_max": 0.28,
+   "digests": [
+    "f2f01613cc459981",
+    "96934ab3a3a106e0",
+    "09cbe5eb94f36302",
+    "f120595c6bf0dcd4",
+    "f595e34273997e3b",
+    "f19cfdc26ead7627",
+    "a779d339d69d925e",
+    "23bf66436c34de06",
+    "02a60a0394a27e28",
+    "38940d788e1c3a21",
+    "e0130c3951dc6aeb",
+    "7c0a38425318f10f",
+    "0894a9227ac0af24",
+    "6597ce21d37be881",
+    "c6d8f7ad0ad1d127",
+    "6bb876a9c9e36cec"
+   ],
+   "t": "2026-12-18T11:59:04Z"
+  }
+ ],
+ "errors": [],
+ "tree": "535a83538",
+ "model_init_s": 6.749,
+ "nsteps": 60,
+ "summary": {
+  "b16": {
+   "n": 1,
+   "s_per_design_median": 7.898,
+   "s_per_design_min": 7.898,
+   "card_s_per_design_median": 7.7105,
+   "paired_speedup_vs_base_median": 1.0,
+   "paired_speedup_range": [
+    1.0,
+    1.0
+   ],
+   "paired_card_speedup_median": 1.0,
+   "aiclk_median_of_legs": 1312,
+   "aiclk_min": 1287,
+   "clock_artifact": false,
+   "watts_median": 124.0,
+   "load_per_core_max": 0.33,
+   "passes_per_design": [
+    180.0
+   ],
+   "widths": [
+    8
+   ],
+   "extra_levers_read": {},
+   "trace": {
+    "replays_per_design": 0.0,
+    "wanted": false,
+    "live": 0,
+    "refused": 0,
+    "region_mb": 0.0
+   },
+   "t1_taken": 5040,
+   "t1_declined": 0,
+   "t1_why": {},
+   "vs_base": []
+  }
+ },
+ "reps_done": 1
+}

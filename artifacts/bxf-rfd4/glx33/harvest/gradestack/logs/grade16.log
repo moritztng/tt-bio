@@ -1,0 +1,10 @@
+=== 2026-12-18T12:08:29Z base=16 stack=16 designs on disk ===
+binder: INSUFFICIENT_N (5 metrics graded) -> /home/ttuser/bxf/bxf-rfd4/gradestack/quality-stack16.json
+=== quality rc=1 ===
+STRUCTURE n=16 designed-chain CA RMSD median 7.90 A (max 16.22) against seed floor median 33.24 A, ratio 0.238 (kill line 0.5)
+=== 2026-12-18T12:08:43Z grade16 done ===
+=== 2026-12-18T12:08:49Z base=16 stack=16 designs on disk ===
+binder: INSUFFICIENT_N (5 metrics graded) -> /home/ttuser/bxf/bxf-rfd4/gradestack/quality-stack16.json
+=== quality rc=1 ===
+STRUCTURE n=16 designed-chain CA RMSD median 7.90 A (max 16.22) against seed floor median 33.24 A, ratio 0.238 (kill line 0.5)
+=== 2026-12-18T12:09:02Z grade16 done ===
