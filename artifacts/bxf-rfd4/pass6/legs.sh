@@ -14,7 +14,7 @@
 set -u
 WT=/home/ttuser/.coworker/wt/bxf-rfd4
 PY=/home/ttuser/tt-bio-dev/env/bin/python3
-OUT=$WT/artifacts/bxf-rfd4/pass6
+OUT=${OUT:-$WT/artifacts/bxf-rfd4/pass6}
 LOG=$OUT/run.log
 STACK=trimul_t1_fgmask,trimul_t1_stats,trimul_t2_psig,trimul_t1b8_near
 PACK=${1:-b4}; WIDTH=${2:-}; DESIGNS=${3:-8}; REPS=${4:-4}
