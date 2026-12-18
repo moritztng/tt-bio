@@ -11,13 +11,21 @@ Run pinned on one Blackhole card with TT_VISIBLE_DEVICES & TT_BIO_LEASE_CARDS se
 from __future__ import annotations
 
 import argparse
+import sys
 import time
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO))
+
 import torch
 
 import tt_bio.pair_ln as pair_ln
 import tt_bio.tenstorrent as T
 import tt_bio.trimul_tail as trimul_tail
 import ttnn
+
+assert Path(T.__file__).resolve().is_relative_to(REPO), f"tt_bio from {T.__file__}"
 
 
 def rel_rms(got: torch.Tensor, ref: torch.Tensor) -> float:
@@ -138,6 +146,11 @@ def bench_t1_fgate(dev, s=512, reps=10):
     grid = tuple(T.COMPUTE_GRID_MAIN)
     ckc = (ttnn.MathFidelity.HiFi2, False, True, False)
     torch.manual_seed(1)
+    with T.levers({"trimul_t1_c320", "trimul_t1_c448", "trimul_t1_dram", "trimul_t1_psig"}):
+        _bench_t1_fgate_inner(dev, grid, ckc, s, reps)
+
+
+def _bench_t1_fgate_inner(dev, grid, ckc, s, reps):
     for c_z in (320, 448):
         x_h = torch.randn(1, s, s, c_z, dtype=torch.bfloat16)
         g_h = torch.randn(c_z, dtype=torch.bfloat16) * 0.2 + 1.0
@@ -177,7 +190,7 @@ def bench_t1_fgate(dev, s=512, reps=10):
                         ),
                         dev, reps=reps,
                     )
-                    assert outs is not None, f"T1 declined c_z={c_z} w8={w8} fg={fg} b8={b8}"
+                    assert outs is not None, f"T1 declined c_z={c_z} w8={w8} fg={fg} b8={b8} why={trimul_tail.T1_WHY}"
                     ea = rel_rms(ttnn.to_torch(outs[0]), ref_a)
                     eb = rel_rms(ttnn.to_torch(outs[1]), ref_b)
                     eg = rel_rms(ttnn.to_torch(outs[2]), ref_go)
@@ -198,14 +211,14 @@ def main():
     ap.add_argument("--s", type=int, default=512)
     ap.add_argument("--reps", type=int, default=10)
     args = ap.parse_args()
-    T.ensure_p300_mesh_descriptor()
-    dev = T.open_device()
+    from tt_bio.main import ensure_p300_mesh_descriptor
+    ensure_p300_mesh_descriptor()
+    dev = T.get_device()
     try:
-        T.setup_device(dev)
         bench_pair_ln(dev, s=args.s, reps=args.reps)
         bench_t1_fgate(dev, s=args.s, reps=args.reps)
     finally:
-        T.close_device(dev)
+        T.cleanup()
 
 
 if __name__ == "__main__":
