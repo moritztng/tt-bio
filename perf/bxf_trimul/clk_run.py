@@ -12,9 +12,13 @@ import clocksample
 script = sys.argv[1]
 sys.argv = sys.argv[1:]
 sys.path.insert(0, str(Path(script).resolve().parent))
+# The CLK line prints however the script ends: t2cm.py and friends end in sys.exit, which used to skip it, so every
+# micro cell before 2026-12-18T14:4xZ is unclocked.
+rc = 0
 with clocksample.during(period=0.4) as clk:
     try:
         runpy.run_path(script, run_name="__main__")
-    finally:
-        pass
-print("CLK " + json.dumps(clk.summary() if hasattr(clk, "summary") else {}), flush=True)
+    except SystemExit as e:
+        rc = e.code if isinstance(e.code, int) else (0 if e.code is None else 1)
+print("CLK " + json.dumps(clk.summary()), flush=True)
+sys.exit(rc)
