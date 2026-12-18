@@ -7,7 +7,7 @@ Measures exact device-synced ms/call, in-loop AICLK, bit-equality vs base, and r
   3. Pair SwiGLU: WS_LN_BLK/WS_LN_FAST/WS_ACT8.
 """
 from __future__ import annotations
-import argparse, json, statistics, sys, time
+import argparse, json, os, statistics, sys, time
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
@@ -32,7 +32,7 @@ args = ap.parse_args()
 dev = T.get_device()
 grid = tuple(T.COMPUTE_GRID_MAIN)
 S, C, H_FF = 512, 256, 1024
-print(f"host={Path(/etc/hostname).read_text().strip()} grid={grid} ncores={grid[0]*grid[1]} arch={T.arch_name()} l1={T._l1_bank_bytes()}", flush=True)
+print(f"host={os.uname().nodename} grid={grid} ncores={grid[0]*grid[1]} arch={T.arch_name()} l1={T._l1_bank_bytes()}", flush=True)
 
 
 def rel_rms(a: torch.Tensor, ref64: torch.Tensor) -> float:
