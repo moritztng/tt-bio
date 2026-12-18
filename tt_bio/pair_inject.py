@@ -143,7 +143,7 @@ def _build(base, refined, ln_w, ln_b, b_t, at, zt, ckc, eps):
         ("LN_FAST_MEAN", "1" if LN_FAST else "0"),
         ("LN_FAST_VAR", "1" if LN_FAST else "0"),
     ]
-    fid, fp32_acc, _ = ckc[:3]
+    fid = ckc[0]
     reader = ttnn.KernelDescriptor(
         kernel_source=str(KERNEL_DIR / "reader.cpp"),
         core_ranges=core_grid,
@@ -170,7 +170,7 @@ def _build(base, refined, ln_w, ln_b, b_t, at, zt, ckc, eps):
         runtime_args=cp_args,
         config=ttnn.ComputeConfigDescriptor(
             math_fidelity=fid,
-            fp32_dest_acc_en=bool(fp32_acc),
+            fp32_dest_acc_en=True,
             dst_full_sync_en=False,
             math_approx_mode=False,
         ),
