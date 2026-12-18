@@ -218,20 +218,26 @@ def main():
             if not (c and b):
                 continue
             shared = sorted(set(c["by_seed"]) & set(b["by_seed"]))
-            for s in shared:
-                ac = cifs_for_seed(a.dir / f"cand-{part}", a.batch, s)
-                rc = cifs_for_seed(a.dir / f"base-{part}", a.batch, s)
+            per_seed_ac = {s: cifs_for_seed(a.dir / f"cand-{part}", a.batch, s) for s in shared}
+            per_seed_rc = {s: cifs_for_seed(a.dir / f"base-{part}", a.batch, s) for s in shared}
+            for idx, s in enumerate(shared):
+                ac, rc = per_seed_ac[s], per_seed_rc[s]
                 keys = sorted(set(ac) & set(rc))
                 for k in keys:
                     tt_cifs.append(ac[k])
                     ref_cifs.append(rc[k])
                 for k in keys:
-                    fl_k = (k + 1) % len(rc) if len(rc) > 1 else None
-                    if fl_k is None or fl_k not in rc:
+                    if len(rc) > 1:
+                        other_p = rc.get((k + 1) % len(rc))
+                    elif len(shared) > 1:
+                        other_p = per_seed_rc[shared[(idx + 1) % len(shared)]].get(k)
+                    else:
+                        other_p = None
+                    if other_p is None:
                         continue
                     ours = e2e_grade.load(str(ac[k]))
                     up = e2e_grade.load(str(rc[k]))
-                    other = e2e_grade.load(str(rc[fl_k]))
+                    other = e2e_grade.load(str(other_p))
                     if designed is None:
                         designed, targets = e2e_grade.designed_and_target(up)
                     pr = e2e_grade.compare(ours, up, designed, targets)
