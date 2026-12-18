@@ -17,8 +17,10 @@ void kernel_main() {
     constexpr uint32_t layout_bnhd = get_compile_time_arg_val(4);
     constexpr uint32_t KV_SHARE = get_compile_time_arg_val(5);
     constexpr uint32_t HAS_MASK = get_compile_time_arg_val(6);
+    constexpr uint32_t TAIL_VALID = get_compile_time_arg_val(7);
+    constexpr uint32_t MASK_VAL_BF16 = get_compile_time_arg_val(8);
 
-    constexpr auto q_args = TensorAccessorArgs<7>();
+    constexpr auto q_args = TensorAccessorArgs<9>();
     constexpr auto k_args = TensorAccessorArgs<q_args.next_compile_time_args_offset()>();
     constexpr auto v_args = TensorAccessorArgs<k_args.next_compile_time_args_offset()>();
     constexpr auto bias_args = TensorAccessorArgs<v_args.next_compile_time_args_offset()>();
@@ -28,7 +30,7 @@ void kernel_main() {
     const auto k_acc = TensorAccessor(k_args, get_common_arg_val<uint32_t>(1));
     const auto v_acc = TensorAccessor(v_args, get_common_arg_val<uint32_t>(2));
     const auto bias_acc = TensorAccessor(bias_args, get_common_arg_val<uint32_t>(3));
-    const auto mask_acc = TensorAccessor(mask_args, HAS_MASK ? get_common_arg_val<uint32_t>(4) : 0);
+    const auto mask_acc = TensorAccessor(mask_args, (HAS_MASK == 1) ? get_common_arg_val<uint32_t>(4) : 0);
 
     const uint32_t u_start = get_arg_val<uint32_t>(0);
     const uint32_t u_count = get_arg_val<uint32_t>(1);
@@ -45,7 +47,7 @@ void kernel_main() {
     const uint32_t tb_k = get_tile_size(cb_k);
     const uint32_t tb_v = get_tile_size(cb_v);
     const uint32_t tb_bias = get_tile_size(cb_bias);
-    const uint32_t tb_mask = HAS_MASK ? get_tile_size(cb_mask) : 0;
+    const uint32_t tb_mask = (HAS_MASK == 1) ? get_tile_size(cb_mask) : 0;
 
     constexpr uint32_t nq_chunks = Nt / Qt;
     constexpr uint32_t hd_tiles = H * Dt;
@@ -108,6 +110,23 @@ void kernel_main() {
                 sp[i] = 0x3f803f80u;
             }
             cb_push_back(cb_scaler, 1);
+            if constexpr (HAS_MASK == 2) {
+                cb_reserve_back(cb_mask, 1);
+                auto* mp = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_mask));
+                for (uint32_t f = 0; f < 4; ++f) {
+                    const uint32_t c0 = (f & 1) ? 16 : 0;
+                    for (uint32_t row = 0; row < 16; ++row) {
+                        const uint32_t base_w = f * 128 + row * 8;
+                        for (uint32_t k = 0; k < 8; ++k) {
+                            const uint32_t c_even = c0 + 2 * k;
+                            const uint32_t v0 = (c_even >= TAIL_VALID) ? MASK_VAL_BF16 : 0u;
+                            const uint32_t v1 = (c_even + 1 >= TAIL_VALID) ? MASK_VAL_BF16 : 0u;
+                            mp[base_w + k] = (v1 << 16) | v0;
+                        }
+                    }
+                }
+                cb_push_back(cb_mask, 1);
+            }
             scaler_ready = true;
         }
         noc_async_read_barrier();
@@ -143,21 +162,21 @@ void kernel_main() {
             const uint32_t row_off = bias_base + r * Nt;
             uint32_t wm = 0;
             const uint32_t m_off = mask_base + r * Nt;
-            if constexpr (HAS_MASK) {
+            if constexpr (HAS_MASK == 1) {
                 cb_reserve_back(cb_mask, Nt);
                 wm = get_write_ptr(cb_mask);
             }
             uint32_t j = bshift;
             for (uint32_t t = 0; t < Nt; ++t) {
                 noc_async_read_page(row_off + j, bias_acc, wb + j * tb_bias);
-                if constexpr (HAS_MASK) {
+                if constexpr (HAS_MASK == 1) {
                     noc_async_read_page(m_off + j, mask_acc, wm + j * tb_mask);
                 }
                 if (++j == Nt) j = 0;
             }
             noc_async_read_barrier();
             cb_push_back(cb_bias, Nt);
-            if constexpr (HAS_MASK) {
+            if constexpr (HAS_MASK == 1) {
                 cb_push_back(cb_mask, Nt);
             }
         }
