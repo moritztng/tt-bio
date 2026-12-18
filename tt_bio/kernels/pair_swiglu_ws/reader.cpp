@@ -322,6 +322,5 @@ void kernel_main() {
 #ifdef WS_GRES
         cb_push_back(cb_gres, CT);
 #endif
-#endif
     }
 }
