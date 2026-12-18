@@ -12,8 +12,11 @@ WT=/home/ttuser/.coworker/wt/bxf-ddev2
 PY=/home/ttuser/tt-bio-dev/env/bin/python3
 QB1=ttuser@tt-quietbox
 if [ -z "${NOPULL:-}" ]; then
-  for _ in $(seq 1 120); do
-    ~/.coworker/scripts/glx33.sh "pgrep -f \"[b]ench.py .*--out $SRC\" > /dev/null" || break
+  # the remote must ANSWER "FREE": an ssh hiccup used to return non-zero and break the wait, which
+  # scored a tree that still had a leg folding into it (2026-12-18).
+  for _ in $(seq 1 180); do
+    st=$(~/.coworker/scripts/glx33.sh "pgrep -f \"[b]ench.py .*--out $SRC\" >/dev/null && echo BUSY || echo FREE" 2>/dev/null | tr -d '\r' | tail -1)
+    [ "$st" = FREE ] && break
     sleep 60
   done
   ~/.coworker/scripts/glx33.sh "tar czf - -C $SRC ." | ssh -o BatchMode=yes "$QB1" "mkdir -p $G && tar xzf - -C $G" || exit 3
