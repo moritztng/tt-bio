@@ -2056,14 +2056,16 @@ _BH_LM_KEEP = "+lm_qk_chain+lm_gate_ng+lm_k64+lm_linear"
 # (perf/bxf_esmf/conf_rm_check.py, 51 -> 12 ms a fp32 read), same digest. In-fold A-B-B-A, qb1 p150a card 1, -Fast
 # --fast 512 aa, AICLK 1350 every leg, digest 156f1d824a97d3ce on all four, 78 of 78 reads served
 # (artifacts/bxf-esmf/confrm_ab), medians 5.5276 / 5.4276 / 5.4268 / 5.5679 s/fold: -0.121 s (-2.2 %).
-# ef2_dev_pair_state and ef2_dev_lm_dropout draw on the device instead of on the host. The pair state was
+# ef2_dev_pair_state and ef2_dev_lm_dropout are FAST ONLY (they sit at the head of _BH_FAST_EXTRA): both move the
+# random draw, and normal mode is graded on a pLDDT CI test that the Blackhole group did not clear.
+# They draw on the device instead of on the host. The pair state was
 # 184.3 ms of host RNG plus a 117.7 ms upload a fold; ttnn.rand -> erfinv -> multiply reproduces it in 4.44 ms
 # (mean 0.00008, std 0.03870 against 0.03900, range +-0.1133, all finite). The 11 per-loop LM dropout masks were
 # 74.8 ms; ttnn.experimental.dropout runs them in 0.69 ms a call (zero fraction 0.2452, mean 1.0024). Both change
 # the random draw, so they move the structure and are graded, not asserted bit-exact. Galaxy .33 chip 18,
 # ESMFold2-Fast --fast 512 aa, warm median of 4, AICLK 1325-1350 in-fold: 4.800 -> 4.528 s on top of the knob
 # block (-0.272 s, 1.175x against the 5.311/5.324 s base bracket).
-_BH_EXTRA = "+ef2_atom_rope+atom_l1+ef2_keep_mul+ef2_conf_rm+ef2_dev_pair_state+ef2_dev_lm_dropout"
+_BH_EXTRA = "+ef2_atom_rope+atom_l1+ef2_keep_mul+ef2_conf_rm"
 # Blackhole --fast takes three more on top of _BH_EXTRA. ws_lut2 runs the pair SwiGLU sigmoid from the 3-segment
 # LUT instead of the degree-2 polynomial, ws_psilu moves that silu onto the packer thread, and trimul_bres_hifi2 runs
 # the trimul einsum at HiFi2. None is Wormhole-specific; Blackhole simply had no --fast set of its own to hold them.
@@ -2099,32 +2101,24 @@ _BH_EXTRA = "+ef2_atom_rope+atom_l1+ef2_keep_mul+ef2_conf_rm+ef2_dev_pair_state+
 # against a 5.672/5.394 s base bracket the group reads 4.707 s with adaln_at alone, 4.391 s with the gres
 # three, and against a 7.054 s base arm in the next (more loaded) session 4.993 s and 4.662 s with
 # dit_shoist_mm on top. Same ordering in --normal, so both modes take the same five.
-_BH_FAST_EXTRA = ("+ws_lut2+ws_psilu+trimul_bres_hifi2+trimul_t1b8+trimul_t1b8_il16"
+_BH_FAST_EXTRA = ("+ef2_dev_pair_state+ef2_dev_lm_dropout+ef2_bh_knobs"
+                  "+ws_lut2+ws_psilu+trimul_bres_hifi2+trimul_t1b8+trimul_t1b8_il16"
                   "+ef2_conf_flat+trimul_t2_psig+trimul_sig_lut2+dit_shoist+dit_w8+dit_hifi2"
                   "+adaln_at+dit_gres+dit_gres_n3+dit_gres_m2+dit_shoist_mm")
-# Blackhole's normal set. Until this split ESMFold2 had ONE lever string per mode for both architectures, so a
-# Blackhole-only lever had nowhere to live and the normal mode ran none of them. This carries the fast group's
-# trunk levers plus the four that the normal screen cleared (ws_lut2, the bfp8 T1 gather pair, trimul_t1g8 and
-# the HiFi2 trimul einsum). Two deliberate exclusions: ws_lofi, which is the WHOLE pLDDT move the first normal
-# stack showed (0.9172 -> 0.8865 for -0.27 s, cumulative chain wave14/c21_w14.log) and stays fast-only; and
-# ef2_lm_combine, which already failed a normal-bar grade. ws_psilu is left out because it does not fire here:
-# it wrote the same CIF digest as the arm before it.
-# Galaxy .33 chip 21, ESMFold2-Fast --normal 512 aa, warm median of 4, base bracket 7.103/6.793 s, AICLK
-# 1331-1350 in-fold: 4.897 s, 1.419x, pLDDT 0.9164 against the base's 0.9172.
-# trimul_sig_lut2 is the one lever this set does NOT take, and the fast set keeps it. The first version of
-# this set carried it and failed the normal grade on both accuracy sets (pLDDT -0.0089, CI [-0.0130,
-# -0.0049], bar 0.005), while the same group passed both sets in fast mode, where the bar is a flat 0.03.
-# A leave-one-out screen on the three complexes that dropped most (11 arms, Galaxy .33 chips 18/19/21,
-# 3 complexes x 5 seeds an arm, pLDDT read straight out of bench.jsonl) priced every candidate against
-# main's set: of the -0.0178 the group costs on that panel, trimul_sig_lut2 alone is +0.0114 of it, the
-# DiT group +0.0076, trimul_t1g8 +0.0048, the knob block +0.0019, and the bfp8 T1 gather pair is -0.0028,
-# i.e. it CARRIES accuracy and removing it would hurt. Dropping trimul_sig_lut2 is also nearly free: on
-# the serving path in normal mode the group reads 1.219x, dropping trimul_t1g8 costs 0.55 s of that and
-# the knob block another 0.57 s, so cutting either of those would hand back the whole win for 0.002 of
-# pLDDT. One lever out, the rest stay.
-_BH_NORMAL_EXTRA = ("+ef2_conf_flat+trimul_t2_psig+dit_shoist+dit_w8+dit_hifi2"
-                    "+adaln_at+dit_gres+dit_gres_n3+dit_gres_m2+dit_shoist_mm"
-                    "+ws_lut2+trimul_t1b8+trimul_t1b8_il16+trimul_t1g8+trimul_bres_hifi2")
+# Blackhole NORMAL takes none of these, and that is a measured verdict, not an omission. The same group was
+# armed in normal mode and graded on both accuracy sets, 11 complexes x 5 seeds x 5 samples a leg: the
+# 512-token set failed on pose (median same-seed deviation 2.487 A against a 1.859 A bar) and the full set on
+# confidence (pLDDT -0.0089, CI [-0.0130, -0.0049], bar 0.005). It is a MODE split, not a set split: the fast
+# bar is a flat 0.03 on pLDDT and the normal bar is 0.005 with a CI test, so the same perturbation clears one
+# and not the other. Two repairs were graded on four more legs and both failed. A leave-one-out screen on the
+# three complexes that dropped most ranked trimul_sig_lut2 as +0.0114 of the group's -0.0178 pLDDT, and cutting
+# it (g2b) did fix confidence (-0.0031 on the panel) while the 512 set still failed on POSE at 2.359 A, which
+# the screen never measured; cutting trimul_t1g8 as well (g3b) passed the full set and made 512 worse at
+# 3.211 A. So the screen ranked the wrong quantity and the normal group has no subset that clears both sets.
+# Speed cost of staying out: the group reads 1.16x in normal mode on p150a (10.62 -> 9.15 s, ESMFold2 --normal,
+# 512 aa cdk2x2, AICLK 1350 in-fold, A-B-B-A in one lane). That ratio is not available at the normal accuracy
+# bar. ws_lofi is a separate, older exclusion: it is the whole normal-mode pLDDT move on its own (0.9172 ->
+# 0.8865 for -0.27 s) and stays fast-only for the same reason.
 
 
 # Blackhole knob block, carried by the lever `ef2_bh_knobs`. These are module tuning globals rather than
@@ -2199,8 +2193,7 @@ def fold_levers(fast: bool) -> str:
         levers = "+".join(n for n in levers.split("+") if n not in drop)
         levers += (_WH_FAST_EXTRA if fast else _WH_NORMAL_EXTRA) + _WH_EXTRA
     else:
-        levers += (_BH_LM_KEEP + _BH_EXTRA + "+ef2_bh_knobs"
-                   + (_BH_FAST_EXTRA if fast else _BH_NORMAL_EXTRA))
+        levers += _BH_LM_KEEP + _BH_EXTRA + (_BH_FAST_EXTRA if fast else "")
     return levers + _LM_STOCK + spec
 
 
