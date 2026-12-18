@@ -224,6 +224,8 @@ def main():
     ap.add_argument("--data", type=Path, default=Path("~/spd-data").expanduser())
     ap.add_argument("--out", type=Path)
     ap.add_argument("--min-seeds", type=int, default=4, help="charter: 4; lower only to test the harness")
+    ap.add_argument("--expect-test-levers", default=None,
+                    help="refuse unless the test arm folded under exactly this TT_BIO_LEVERS spec")
     ap.add_argument("--jobs", type=int, default=_default_jobs(),
                     help="worker processes (default: cores - 2, capped so each worker gets ~2.5 GB of the memory "
                          "available now; SPD_GRADE_JOBS overrides)")
@@ -274,7 +276,29 @@ def main():
 
     M = ["dockq", "lddt_ca", "tm", "lrmsd", "irmsd", "plddt", "iptm"]
     LOWER_BETTER = {"lrmsd", "irmsd"}
+    # An arm NAME is not an arm. bxf-esmf 12-18: a leg launched as `--arm g2` (no `L=`) and a leg
+    # launched as `--arm g2:L=-trimul_sig_lut2` write the same out dir under the same arm name, and
+    # bench.jsonl is append-mode, so the report read \"g2 vs g0\" while every scored fold was the
+    # model default, digest for digest against the g1 leg it was meant to repair. `no_op` cannot see
+    # it: the void arm differs from the BASE just fine. So print the lever spec each arm actually
+    # folded under, and refuse a leg whose reps disagree about it.
+    spec = defaultdict(set)
+    for r in reps:
+        spec[r["arm"]].add((r.get("arm_env") or {}).get("TT_BIO_LEVERS", ""))
+    mixed = {k: sorted(v) for k, v in spec.items() if len(v) > 1}
+    if mixed:
+        sys.exit(f"arm spec is not constant within an arm: {mixed}. Two launchers wrote one run dir; "
+                 f"score each arm from its own dir.")
+    if a.expect_test_levers is not None and a.expect_test_levers not in spec.get(a.test, {""}):
+        sys.exit(f"test arm {a.test} folded under TT_BIO_LEVERS={sorted(spec.get(a.test, {}))!r}, "
+                 f"not the expected {a.expect_test_levers!r}: the arm never carried its lever spec.")
+
+    def _spec(arm):
+        v = sorted(spec.get(arm, set()))
+        return v[0] if v and v[0] else "(model default, TT_BIO_LEVERS unset)"
+
     out = [f"# grade: {a.test} vs {a.base}, {a.mode} mode\n",
+           f"Arms: base {a.base} under {_spec(a.base)}; test {a.test} under {_spec(a.test)}\n",
            f"Records: {len(reps)} reps from {len(a.runs)} run dirs; failed/non-finite folds: {len(failed)}"
            + (f" {sorted(set(failed))[:12]}" if failed else "") + "\n"]
     verdicts = {}
