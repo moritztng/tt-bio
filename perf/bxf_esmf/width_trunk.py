@@ -116,21 +116,35 @@ def main() -> int:
 
         ref = {}
 
-        def leg(B: int, tag: str) -> dict:
+        def host_pair(B: int):
             z = base.repeat(B, 1, 1, 1).contiguous()
             # Give each member its own values so a batched trunk cannot pass the equality
             # check by broadcasting member 0 over the batch.
             for b in range(1, B):
                 z[b] = z[b].roll(shifts=7 * b, dims=0)
+            return z
+
+        def leg(B: int, tag: str) -> dict:
+            # Upload OUTSIDE the timed region and keep the result on the device: the fold runs
+            # its trunk on a resident pair (_run_one_loop), so a timed host round trip of the
+            # L^2 x 256 pair would be 268 MB of transfer the real path never pays, and it would
+            # scale with B and fake a verdict in either direction.
+            dev = ER._DevPair(trunk._from_torch(host_pair(B)), L)
+            ttnn.synchronize_device(trunk.tt_device)
             err = None
             out = None
             with clocksample.during(period=1.0) as clk:
                 t = time.time()
                 try:
-                    out = trunk(z)
+                    out_dev = ER._trunk_on_device(trunk, dev, to_host=False)
+                    ttnn.synchronize_device(trunk.tt_device)  # the wall must contain the work
                 except Exception as exc:  # noqa: BLE001  (an OOM here is the finding)
                     err = f"{type(exc).__name__}: {exc}"[:400]
+                    out_dev = None
                 wall = time.time() - t
+            if out_dev is not None:
+                out = trunk._to_torch(out_dev)
+                ttnn.deallocate(out_dev)
             s = clk.summary()
             med = min((v["median"] for v in s.values()), default=None)
             d = {"tag": tag, "B": B, "wall_s": round(wall, 4),
@@ -155,9 +169,15 @@ def main() -> int:
 
     # ---- summary: per-member cost by B, and member equality across B ----
     by_b: dict[int, list[float]] = {}
+    seen: set[int] = set()
     for d in rec["legs"]:
-        if d["error"] is None:
-            by_b.setdefault(d["B"], []).append(d["wall_s"])
+        if d["error"] is not None:
+            continue
+        if d["B"] not in seen:   # first leg at this B builds its programs; it is not a measurement
+            seen.add(d["B"])
+            d["warmup"] = True
+            continue
+        by_b.setdefault(d["B"], []).append(d["wall_s"])
     summ = {str(B): {"n": len(v), "wall_median_s": round(statistics.median(v), 4),
                      "s_per_member": round(statistics.median(v) / B, 4)}
             for B, v in sorted(by_b.items())}
