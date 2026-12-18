@@ -64,21 +64,21 @@ def main():
         w = ttnn.from_torch(w_h, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16, device=dev)
         moved = S * S * c_z * 2 + S * S * N * 2
 
-        ms4 = timed(lambda: ttnn.linear(z, w, compute_kernel_config=ckc), dev, reps=a.reps)
-
+        # Agreement FIRST, while both outputs are live: a check run after the timing loops reads
+        # recycled memory and lies (it reported max|d| 7.6 where the true gap is 0.09).
         zf = ttnn.reshape(z, (1, S * S, c_z))
-        ms_flat = timed(lambda: ttnn.linear(zf, w, compute_kernel_config=ckc), dev, reps=a.reps)
-        ms_reshape = timed(lambda: ttnn.reshape(z, (1, S * S, c_z)), dev, reps=a.reps)
-
-        # correctness: the flat result, reshaped back, must equal the 4D result exactly
         o4 = ttnn.linear(z, w, compute_kernel_config=ckc)
         of = ttnn.linear(zf, w, compute_kernel_config=ckc)
-        t4 = ttnn.to_torch(o4).to(torch.float64).reshape(-1)
-        tf = ttnn.to_torch(of).to(torch.float64).reshape(-1)
+        t4 = ttnn.to_torch(o4).to(torch.float64).reshape(-1, N)
+        tf = ttnn.to_torch(of).to(torch.float64).reshape(-1, N)
         same = bool(torch.equal(t4, tf))
         max_abs = float((t4 - tf).abs().max())
         ttnn.deallocate(o4)
         ttnn.deallocate(of)
+
+        ms4 = timed(lambda: ttnn.linear(z, w, compute_kernel_config=ckc), dev, reps=a.reps)
+        ms_flat = timed(lambda: ttnn.linear(zf, w, compute_kernel_config=ckc), dev, reps=a.reps)
+        ms_reshape = timed(lambda: ttnn.reshape(z, (1, S * S, c_z)), dev, reps=a.reps)
 
         r = {"c_z": c_z, "N": N, "ms_4d": round(ms4, 3), "ms_flat": round(ms_flat, 3),
              "ms_reshape": round(ms_reshape, 4),
