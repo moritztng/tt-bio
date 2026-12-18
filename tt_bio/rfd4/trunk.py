@@ -462,6 +462,28 @@ class AdaptiveNorm(_TokLinMixin, Module):
             ttnn.deallocate(prod)
             ttnn.deallocate(beta)
             return _mul_mask(out, mask)
+        if lever("tok_rms_adaln") and not ops.taping() and mask is None:
+            from .. import rms_adaln as _RA
+            g_pre = self._lin(cn, self.gamma_w, bias=self.gamma_b, dtype=self.dtype,
+                              compute_kernel_config=self.mm_ckc)
+            beta = self._lin(cn, self.beta_w, dtype=self.dtype, compute_kernel_config=self.mm_ckc)
+            if own:
+                ttnn.deallocate(cn)
+            out = _RA.rms_adaln(x, g_pre, beta, EPS)
+            if out is not None:
+                ttnn.deallocate(g_pre)
+                ttnn.deallocate(beta)
+                return out
+            xn = _rms(x, None, ckc)
+            gamma = ttnn.sigmoid(g_pre)
+            ttnn.deallocate(g_pre)
+            prod = ttnn.multiply(xn, gamma)
+            ttnn.deallocate(xn)
+            ttnn.deallocate(gamma)
+            out = ttnn.add(prod, beta)
+            ttnn.deallocate(prod)
+            ttnn.deallocate(beta)
+            return out
         xn = _rms(x, None, ckc)
         gamma = self._lin(cn, self.gamma_w, bias=self.gamma_b, dtype=self.dtype, activation="sigmoid",
                           compute_kernel_config=self.mm_ckc)

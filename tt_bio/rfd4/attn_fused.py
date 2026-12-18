@@ -101,7 +101,7 @@ def _fwd_cb_bytes(nt: int, dt: int, qt: int, qkv_tb: int, bias_tb: int, out_tb: 
         + nt * dt * qkv_tb      # cb_k
         + nt * dt * qkv_tb      # cb_v
         + 2 * nt * bias_tb      # cb_bias (double-buffered rows)
-        + 2 * nt * mask_tb      # cb_mask (optional [B, 1, N, N] additive mask)
+        + 3 * nt * mask_tb      # cb_mask (2*nt) + cb_bm (nt) when optional [B, 1, N, N] mask is fused
         + 2048                  # cb_scaler
         + qt * nt * f32         # cb_s
         + qt * nt * f32         # cb_p
@@ -444,7 +444,7 @@ def _build_fwd(q, k, v, bias, out, B: int, H: int, nt: int, dt: int, qt: int,
     mask_tb = _tile_bytes(attn_mask.dtype) if has_mask else 0
     sq_sbh, sq_sbw = _blk_for(qt), 1
     o_sbh, o_sbw = _largest_subblock(qt, dt, DST_TILES_FP32_ACC)
-    blk_nt = _blk_for(nt, 2 if has_mask else DST_TILES_FP32_ACC)
+    blk_nt = min(nt, DST_TILES_FP32_ACC) if has_mask else _blk_for(nt, DST_TILES_FP32_ACC)
     extra_bias = max(0, qt - 2) * nt * _tile_bytes(bias.dtype)
     bias_all = (
         _fwd_cb_bytes(nt, dt, qt, _tile_bytes(q.dtype), _tile_bytes(bias.dtype), _tile_bytes(out.dtype),
@@ -511,6 +511,7 @@ def _build_fwd(q, k, v, bias, out, B: int, H: int, nt: int, dt: int, qt: int,
     ]
     if has_mask:
         cbs.append(_cb(11, grid, 2 * nt, attn_mask.dtype))  # cb_mask
+        cbs.append(_cb(12, grid, nt, bias.dtype))           # cb_bm (bias + mask, bf16)
     sems = (
         [
             ttnn.SemaphoreDescriptor(id=0, core_ranges=grid, initial_value=0),
