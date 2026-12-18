@@ -565,6 +565,127 @@ def compute_random_augmentation(multiplicity, s_trans=1.0, device=None, dtype=to
     return R, random_trans
 
 
+_B2_FAST_DIFF_HOST = True
+try:
+    import numba as _numba
+
+    @_numba.njit(cache=True)
+    def _diff_prep_noisy(noisy, t_sum, wsum_denom, c_skip, cskip_noisy, true_c):
+        """Overlapped with device trace: compute c_skip * noisy and noisy - (t_sum / w_sum) in one L1 pass."""
+        N = noisy.shape[0]
+        ws = np.float32(wsum_denom)
+        cs = np.float32(c_skip)
+        tx = np.float32(t_sum[0] / ws)
+        ty = np.float32(t_sum[1] / ws)
+        tz = np.float32(t_sum[2] / ws)
+        for i in range(N):
+            x0, x1, x2 = noisy[i, 0], noisy[i, 1], noisy[i, 2]
+            cskip_noisy[i, 0] = np.float32(cs * x0)
+            cskip_noisy[i, 1] = np.float32(cs * x1)
+            cskip_noisy[i, 2] = np.float32(cs * x2)
+            true_c[i, 0] = x0 - tx
+            true_c[i, 1] = x1 - ty
+            true_c[i, 2] = x2 - tz
+
+    @_numba.njit(cache=True)
+    def _diff_mul_w(x, w, out):
+        N = x.shape[0]
+        for i in range(N):
+            wi = w[i]
+            out[i, 0] = np.float32(x[i, 0] * wi)
+            out[i, 1] = np.float32(x[i, 1] * wi)
+            out[i, 2] = np.float32(x[i, 2] * wi)
+
+    @_numba.njit(cache=True)
+    def _diff_denoised_add(cskip_noisy, r_upd, c_out, denoised):
+        N = r_upd.shape[0]
+        co = np.float32(c_out)
+        for i in range(N):
+            denoised[i, 0] = cskip_noisy[i, 0] + np.float32(co * r_upd[i, 0])
+            denoised[i, 1] = cskip_noisy[i, 1] + np.float32(co * r_upd[i, 1])
+            denoised[i, 2] = cskip_noisy[i, 2] + np.float32(co * r_upd[i, 2])
+
+    @_numba.njit(cache=True)
+    def _diff_pred_center_ones(denoised, p_sum, wsum_denom, pred_c, pc_out):
+        N = denoised.shape[0]
+        ws = np.float32(wsum_denom)
+        px = np.float32(p_sum[0] / ws)
+        py = np.float32(p_sum[1] / ws)
+        pz = np.float32(p_sum[2] / ws)
+        pc_out[0], pc_out[1], pc_out[2] = px, py, pz
+        for i in range(N):
+            pred_c[i, 0] = denoised[i, 0] - px
+            pred_c[i, 1] = denoised[i, 1] - py
+            pred_c[i, 2] = denoised[i, 2] - pz
+
+    @_numba.njit(cache=True)
+    def _diff_pred_center_weighted(denoised, w, p_sum, wsum_denom, w_pred_c, pc_out):
+        N = denoised.shape[0]
+        ws = np.float32(wsum_denom)
+        px = np.float32(p_sum[0] / ws)
+        py = np.float32(p_sum[1] / ws)
+        pz = np.float32(p_sum[2] / ws)
+        pc_out[0], pc_out[1], pc_out[2] = px, py, pz
+        for i in range(N):
+            wi = w[i]
+            w_pred_c[i, 0] = np.float32(wi * np.float32(denoised[i, 0] - px))
+            w_pred_c[i, 1] = np.float32(wi * np.float32(denoised[i, 1] - py))
+            w_pred_c[i, 2] = np.float32(wi * np.float32(denoised[i, 2] - pz))
+
+    @_numba.njit(cache=True)
+    def _diff_rot_euler(true_c, rot, pc, denoised, t_hat, euler_s, nxt):
+        """Bit-exact non-FMA rotate_points(true_c, rot^T) + pc + Euler update."""
+        N = true_c.shape[0]
+        r00, r01, r02 = rot[0, 0], rot[0, 1], rot[0, 2]
+        r10, r11, r12 = rot[1, 0], rot[1, 1], rot[1, 2]
+        r20, r21, r22 = rot[2, 0], rot[2, 1], rot[2, 2]
+        px, py, pz = pc[0], pc[1], pc[2]
+        th = np.float32(t_hat)
+        es = np.float32(euler_s)
+        for i in range(N):
+            x, y, z = true_c[i, 0], true_c[i, 1], true_c[i, 2]
+            ax = np.float32(np.float32(np.float32(r00 * x) + np.float32(r01 * y)) + np.float32(r02 * z)) + px
+            ay = np.float32(np.float32(np.float32(r10 * x) + np.float32(r11 * y)) + np.float32(r12 * z)) + py
+            az = np.float32(np.float32(np.float32(r20 * x) + np.float32(r21 * y)) + np.float32(r22 * z)) + pz
+            dx = np.float32(ax - denoised[i, 0]) / th
+            dy = np.float32(ay - denoised[i, 1]) / th
+            dz = np.float32(az - denoised[i, 2]) / th
+            nxt[i, 0] = ax + np.float32(es * dx)
+            nxt[i, 1] = ay + np.float32(es * dy)
+            nxt[i, 2] = az + np.float32(es * dz)
+
+    @_numba.njit(cache=True)
+    def _diff_aug_precond(nxt, m_sum, N_f, R, tr, eps, c_in, next_noisy, r_noisy):
+        """Bit-exact non-FMA center + rotate_points(R) + tr + eps + c_in scaling."""
+        N = nxt.shape[0]
+        nf = np.float32(N_f)
+        mx = np.float32(m_sum[0] / nf)
+        my = np.float32(m_sum[1] / nf)
+        mz = np.float32(m_sum[2] / nf)
+        r00, r01, r02 = R[0, 0], R[0, 1], R[0, 2]
+        r10, r11, r12 = R[1, 0], R[1, 1], R[1, 2]
+        r20, r21, r22 = R[2, 0], R[2, 1], R[2, 2]
+        tx, ty, tz = tr[0], tr[1], tr[2]
+        ci = np.float32(c_in)
+        for i in range(N):
+            x = nxt[i, 0] - mx
+            y = nxt[i, 1] - my
+            z = nxt[i, 2] - mz
+            rx = np.float32(np.float32(np.float32(np.float32(x * r00) + np.float32(y * r10)) + np.float32(z * r20)) + tx) + eps[i, 0]
+            ry = np.float32(np.float32(np.float32(np.float32(x * r01) + np.float32(y * r11)) + np.float32(z * r21)) + ty) + eps[i, 1]
+            rz = np.float32(np.float32(np.float32(np.float32(x * r02) + np.float32(y * r12)) + np.float32(z * r22)) + tz) + eps[i, 2]
+            next_noisy[i, 0] = rx
+            next_noisy[i, 1] = ry
+            next_noisy[i, 2] = rz
+            r_noisy[i, 0] = np.float32(ci * rx)
+            r_noisy[i, 1] = np.float32(ci * ry)
+            r_noisy[i, 2] = np.float32(ci * rz)
+
+    _NUMBA_DIFF_OK = True
+except Exception:
+    _NUMBA_DIFF_OK = False
+
+
 def randomly_rotate(coords, return_second_coords=False, second_coords=None, generator=None):
     R = random_rotations(len(coords), coords.dtype, coords.device, generator=generator)
     if return_second_coords:
@@ -4999,6 +5120,31 @@ class AtomDiffusion(Module):
                 _w = (_am_f * _am_f).unsqueeze(-1)
                 _precomputed_w = (_w, _w.sum(dim=-2, keepdim=True))
         _prefetched = [None]
+        if (
+            _B2_FAST_DIFF_HOST
+            and _NUMBA_DIFF_OK
+            and self.use_tenstorrent
+            and self._diffusion_trace
+            and not _steered
+            and rows == 1
+            and chunk_width == 1
+            and self.alignment_reverse_diff
+            and _precomputed_w is not None
+            and dump_fn is None
+            and atom_coords.device.type == "cpu"
+            and atom_coords.dtype == torch.float32
+            and hasattr(self.score_model, "prepare_traced_fast")
+        ):
+            _fast_out = self._sample_b1_traced_fast(
+                atom_coords, _step_scalars, step_scale, _precomputed_w,
+                network_condition_kwargs, progress_fn, _prefetched,
+            )
+            if _fast_out is not None:
+                atom_coords = _fast_out
+                _write_sample_digest(atom_coords, chunk_width)
+                if set_schedule:
+                    set_schedule(None)
+                return dict(sample_atom_coords=atom_coords, diff_token_repr=token_repr)
         for step_idx, (sigma_tm, sigma_t, gamma) in enumerate(_step_scalars):
             # Every 10th step, not every step: the progress emit is not free here. A/B on a
             # 20 aa single-sequence fold, 10 warm folds per arm in alternating blocks on one
@@ -5225,6 +5371,179 @@ class AtomDiffusion(Module):
         if set_schedule:
             set_schedule(None)
         return dict(sample_atom_coords=atom_coords, diff_token_repr=token_repr)
+
+    def _sample_b1_traced_fast(
+        self,
+        atom_coords: torch.Tensor,
+        step_scalars: list[tuple[float, float, float]],
+        step_scale: float,
+        precomputed_w: tuple[torch.Tensor, torch.Tensor],
+        network_condition_kwargs: dict,
+        progress_fn,
+        prefetched_fallback: list,
+    ) -> torch.Tensor | None:
+        """Bit-exact fast host loop for B=1 unsteered traced Blackhole/TT diffusion.
+
+        Eliminates per-step Python dispatch, dict building, host-tilizing of ``times``,
+        and temporary ``[1, N, 3]`` allocations, while overlapping step ``t``'s noisy
+        centroid/centering/c_skip scaling and step ``t+1``'s RNG draws with the non-blocking
+        device trace replay. Reductions (sum, 3x3 cov bmm, 3x3 SVD, det, rot) stay in PyTorch
+        for bit-for-bit identity with ``sample()``.
+        """
+        import ttnn
+
+        n_steps = len(step_scalars)
+        if n_steps == 0:
+            return atom_coords
+        sm_mod = self.score_model
+        dev_tt = sm_mod.tt_device
+        N = int(atom_coords.shape[1])
+        shape = (1, N, 3)
+        w_t, w_sum_t = precomputed_w
+        w_sum_f = float(w_sum_t.item())
+        all_ones = bool((w_t == 1.0).all())
+        v_w = None if all_ones else w_t[0, :, 0].contiguous().numpy()
+
+        # Precompute exact per-step float32 scalars and cached host-tiled times tensors once.
+        sched_info = []
+        times_hosts = []
+        times_0_torch = None
+        for idx, (sigma_tm, sigma_t, gamma) in enumerate(step_scalars):
+            t_hat = sigma_tm * (1 + gamma)
+            noise_var = self.noise_scale**2 * (t_hat**2 - sigma_tm**2)
+            sig_t = torch.full((1,), t_hat, device=atom_coords.device)
+            ps = sig_t.view(1, 1, 1)
+            c_in_s = float(self.c_in(ps).item())
+            c_skip_s = float(self.c_skip(ps).item())
+            c_out_s = float(self.c_out(ps).item())
+            times_k = self.c_noise(sig_t)
+            if idx == 0:
+                times_0_torch = times_k
+            times_hosts.append(sm_mod._host_tt_time(times_k))
+            euler_s = step_scale * (sigma_t - t_hat)
+            sched_info.append((t_hat, noise_var, c_in_s, c_skip_s, c_out_s, euler_s))
+
+        # Preallocate persistent host buffers (all fit in L1d/L2 cache for N ~ 4k).
+        b_noisy = torch.empty(shape, dtype=torch.float32)
+        b_r_noisy = torch.empty(shape, dtype=torch.float32)
+        b_rupd = torch.empty(shape, dtype=torch.float32)
+        b_cskip = torch.empty(shape, dtype=torch.float32)
+        b_den = torch.empty(shape, dtype=torch.float32)
+        b_tc = torch.empty(shape, dtype=torch.float32)
+        b_pc = torch.empty(shape, dtype=torch.float32)
+        b_nxt = torch.empty(shape, dtype=torch.float32)
+        b_wtmp = None if all_ones else torch.empty(shape, dtype=torch.float32)
+        b_tsum = torch.empty((1, 1, 3), dtype=torch.float32)
+        b_psum = torch.empty((1, 1, 3), dtype=torch.float32)
+        b_msum = torch.empty((1, 1, 3), dtype=torch.float32)
+        b_cov = torch.empty((1, 3, 3), dtype=torch.float32)
+        pc_np = np.empty(3, dtype=np.float32)
+
+        v_noisy = b_noisy[0].numpy()
+        v_r_noisy = b_r_noisy[0].numpy()
+        v_rupd = b_rupd[0].numpy()
+        v_cskip = b_cskip[0].numpy()
+        v_den = b_den[0].numpy()
+        v_tc = b_tc[0].numpy()
+        v_pc = b_pc[0].numpy()
+        v_nxt = b_nxt[0].numpy()
+        v_wtmp = None if all_ones else b_wtmp[0].numpy()
+        v_tsum = b_tsum[0, 0].numpy()
+        v_psum = b_psum[0, 0].numpy()
+        v_msum = b_msum[0, 0].numpy()
+        v_pc_t = b_pc.transpose(1, 2)
+        N_f = float(N)
+
+        cond_kw = self._device_conditioning(network_condition_kwargs)
+
+        with serial_host():
+            # Step 0 RNG draw (identical draw order to sample(); reusable on fallback).
+            t_hat_0, nv_0, c_in_0, _, _, _ = sched_info[0]
+            R0, tr0 = compute_random_augmentation(1, device=atom_coords.device, dtype=atom_coords.dtype)
+            eps0 = sqrt(nv_0) * torch.randn(shape, device=self.device)
+            torch.sum(atom_coords, dim=-2, keepdim=True, out=b_msum)
+            _diff_aug_precond(
+                atom_coords[0].numpy(), v_msum, N_f,
+                R0[0].numpy(), tr0[0, 0].numpy(), eps0[0].numpy(),
+                c_in_0, v_noisy, v_r_noisy,
+            )
+
+            prep = sm_mod.prepare_traced_fast(b_r_noisy, times_0_torch, **cond_kw)
+            if prep is None:
+                prefetched_fallback[0] = (R0, tr0, eps0)
+                return None
+            tr, _ = prep
+            N_padded = tr["N_padded"]
+            pack_shape = tr["pack_shape"]
+            in_r = tr["in_r"]
+            in_times = tr["in_times"]
+            out_tt = tr["out"]
+            tid = tr["tid"]
+
+            b_pk = torch.zeros((1, N_padded, 3), dtype=torch.bfloat16)
+            b_pk_n = b_pk[:, :N, :]
+            b_pk_v = b_pk.reshape(pack_shape)
+            b_pk_n.copy_(b_r_noisy)
+
+            for step_idx in range(n_steps):
+                if progress_fn and step_idx % 10 == 0:
+                    progress_fn("diffusion", step=step_idx, total=n_steps)
+                t_hat_k, _, _, c_skip_k, c_out_k, euler_k = sched_info[step_idx]
+
+                # Queue H2D + non-blocking device trace replay.
+                ttnn.copy_host_to_device_tensor(
+                    ttnn.from_torch(b_pk_v, layout=ttnn.ROW_MAJOR_LAYOUT, dtype=ttnn.bfloat16),
+                    in_r,
+                )
+                ttnn.copy_host_to_device_tensor(times_hosts[step_idx], in_times)
+                ttnn.execute_trace(dev_tt, tid, cq_id=0, blocking=False)
+
+                # Overlapped with device execution: next step's RNG + this step's noisy-only terms.
+                has_next = step_idx + 1 < n_steps
+                if has_next:
+                    _, nv_next, c_in_next, _, _, _ = sched_info[step_idx + 1]
+                    R_next, tr_next = compute_random_augmentation(1, device=atom_coords.device, dtype=atom_coords.dtype)
+                    eps_next = sqrt(nv_next) * torch.randn(shape, device=self.device)
+                if all_ones:
+                    torch.sum(b_noisy, dim=-2, keepdim=True, out=b_tsum)
+                else:
+                    _diff_mul_w(v_noisy, v_w, v_wtmp)
+                    torch.sum(b_wtmp, dim=-2, keepdim=True, out=b_tsum)
+                _diff_prep_noisy(v_noisy, v_tsum, w_sum_f, c_skip_k, v_cskip, v_tc)
+
+                # Blocking D2H + critical-path exact fp32 rigid alignment + Euler + next aug/pack.
+                out_bf16 = torch.Tensor(ttnn.to_torch(out_tt)).reshape(1, N_padded, 3)
+                b_rupd.copy_(out_bf16[:, :N, :])
+                _diff_denoised_add(v_cskip, v_rupd, c_out_k, v_den)
+
+                if all_ones:
+                    torch.sum(b_den, dim=-2, keepdim=True, out=b_psum)
+                    _diff_pred_center_ones(v_den, v_psum, w_sum_f, v_pc, pc_np)
+                else:
+                    _diff_mul_w(v_den, v_w, v_wtmp)
+                    torch.sum(b_wtmp, dim=-2, keepdim=True, out=b_psum)
+                    _diff_pred_center_weighted(v_den, v_w, v_psum, w_sum_f, v_pc, pc_np)
+
+                torch.bmm(v_pc_t, b_tc, out=b_cov)
+                U, S, Vh = torch.linalg.svd(b_cov)
+                if float(S[0, 2]) <= 1e-15 and not (N < 4):
+                    print("Warning: Excessively low rank of cross-correlation.")
+                det = torch.det(torch.bmm(U, Vh))
+                U[:, :, -1] *= det.unsqueeze(-1)
+                rot = torch.bmm(U, Vh)
+
+                _diff_rot_euler(v_tc, rot[0].numpy(), pc_np, v_den, t_hat_k, euler_k, v_nxt)
+
+                if has_next:
+                    torch.sum(b_nxt, dim=-2, keepdim=True, out=b_msum)
+                    _diff_aug_precond(
+                        v_nxt, v_msum, N_f,
+                        R_next[0].numpy(), tr_next[0, 0].numpy(), eps_next[0].numpy(),
+                        c_in_next, v_noisy, v_r_noisy,
+                    )
+                    b_pk_n.copy_(b_r_noisy)
+
+        return b_nxt
 
     def sample_lanes(self, lanes: list, num_sampling_steps=None, progress_fn=None):
         """Several cross-fold batches (each one `sample(**batch)` would take), denoised in lockstep on their own
