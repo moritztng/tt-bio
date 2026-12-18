@@ -135,20 +135,28 @@ def main():
     fine_host = defaultdict(float)
     fine_drain = defaultdict(float)
 
-    def fine_wrap(bucket, fn):
-        def w(*args, **kw):
+    class fine_wrap:
+        """Synced timer around a callable; attribute reads pass through (trunk_input._w etc.)."""
+
+        def __init__(self, bucket, fn):
+            self._bucket, self._fn = bucket, fn
+
+        def __getattr__(self, k):
+            return getattr(self._fn, k)
+
+        def __call__(self, *args, **kw):
             ttnn.synchronize_device(dev)
             t0 = time.perf_counter()
-            r = fn(*args, **kw)
+            r = self._fn(*args, **kw)
             t1 = time.perf_counter()
             ttnn.synchronize_device(dev)
             t2 = time.perf_counter()
-            fine[bucket] += t2 - t0
-            fine_host[bucket] += t1 - t0
-            fine_drain[bucket] += t2 - t1
-            fine_n[bucket] += 1
+            b = self._bucket
+            fine[b] += t2 - t0
+            fine_host[b] += t1 - t0
+            fine_drain[b] += t2 - t1
+            fine_n[b] += 1
             return r
-        return w
 
     def wrap_pl(prefix, pl):
         pl.triangle_multiplication_start = fine_wrap(f"{prefix}.trimul_out", pl.triangle_multiplication_start)

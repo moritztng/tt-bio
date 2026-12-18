@@ -165,9 +165,9 @@ def main() -> int:
         tag = "cold" if w == 0 else f"warm{w - 1}"
         r = run_serial_unit(tag)
         rec["warmup"].append(r)
-        print(f"[{tag}] {r[s_per_fold]:.4f} s/fold (wall={r[wall_s]:.3f}s, B={a.width}) "
-              f"aiclk={r[aiclk_median]} cpu/wall={r[proc_cpu_per_wall]} "
-              f"load={r[loadavg][0]} plddt={r[plddt]} dg={r[digests][:1]}", flush=True)
+        print(f"[{tag}] {r['s_per_fold']:.4f} s/fold (wall={r['wall_s']:.3f}s, B={a.width}) "
+              f"aiclk={r['aiclk_median']} cpu/wall={r['proc_cpu_per_wall']} "
+              f"load={r['loadavg'][0]} plddt={r['plddt']} dg={r['digests'][:1]}", flush=True)
         dump()
 
     # Steady state
@@ -224,10 +224,10 @@ def main() -> int:
                 steady_folds += 1
                 i += 1
                 elapsed = time.time() - t_steady0
-                print(f"[steady {i-1}] {row[s_per_fold]:.4f} s/fold (chip={row[chip_s]:.3f}s, "
-                      f"wait_fin={row[wait_prev_finish_s]:.3f}s) aiclk={med} "
-                      f"main_cpu={row[main_cpu_s]} proc_cpu={row[proc_cpu_s]} "
-                      f"load={row[loadavg][0]} elapsed={elapsed:.1f}s", flush=True)
+                print(f"[steady {i-1}] {row['s_per_fold']:.4f} s/fold (chip={row['chip_s']:.3f}s, "
+                      f"wait_fin={row['wait_prev_finish_s']:.3f}s) aiclk={med} "
+                      f"main_cpu={row['main_cpu_s']} proc_cpu={row['proc_cpu_s']} "
+                      f"load={row['loadavg'][0]} elapsed={elapsed:.1f}s", flush=True)
                 dump()
                 if (elapsed >= a.duration_s and steady_folds >= a.min_folds) or steady_folds >= a.max_folds:
                     break
@@ -250,9 +250,9 @@ def main() -> int:
             steady_folds += a.width
             i += 1
             elapsed = time.time() - t_steady0
-            print(f"[steady {i-1}] {r[s_per_fold]:.4f} s/fold (wall={r[wall_s]:.3f}s, B={a.width}) "
-                  f"aiclk={r[aiclk_median]} main_cpu={r[main_cpu_s]} proc_cpu={r[proc_cpu_s]} "
-                  f"load={r[loadavg][0]} elapsed={elapsed:.1f}s", flush=True)
+            print(f"[steady {i-1}] {r['s_per_fold']:.4f} s/fold (wall={r['wall_s']:.3f}s, B={a.width}) "
+                  f"aiclk={r['aiclk_median']} main_cpu={r['main_cpu_s']} proc_cpu={r['proc_cpu_s']} "
+                  f"load={r['loadavg'][0]} elapsed={elapsed:.1f}s", flush=True)
             dump()
             if (elapsed >= a.duration_s and steady_folds >= a.min_folds) or steady_folds >= a.max_folds:
                 break
@@ -289,10 +289,10 @@ def main() -> int:
     rec["ended"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     dump()
     s = rec["summary"]
-    print(f"[rate] {a.label} throughput={s[s_per_fold_throughput]:.4f} s/fold "
-          f"med={s[s_per_fold_median]:.4f} @ AICLK {s[aiclk_median]} MHz "
-          f"(folds={s[folds]}, B={a.width}, overlap={s[overlap]}, CV {s[cv_pct]}%, "
-          f"cpu/wall {s[proc_cpu_per_wall_median]}, plddt={s[plddt]}, digests={s[digests]})",
+    print(f"[rate] {a.label} throughput={s['s_per_fold_throughput']:.4f} s/fold "
+          f"med={s['s_per_fold_median']:.4f} @ AICLK {s['aiclk_median']} MHz "
+          f"(folds={s['folds']}, B={a.width}, overlap={s['overlap']}, CV {s['cv_pct']}%, "
+          f"cpu/wall {s['proc_cpu_per_wall_median']}, plddt={s['plddt']}, digests={s['digests']})",
           flush=True)
     return 0
 
