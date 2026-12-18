@@ -134,6 +134,7 @@ def main() -> int:
     ap.add_argument("--main-cpus", default="")
     ap.add_argument("--bg-cpus", default="")
     ap.add_argument("--park-threads", action="store_true")
+    ap.add_argument("--interop-threads", type=int, default=0)
     ap.add_argument("--barrier-dir", default="")
     ap.add_argument("--barrier-n", type=int, default=0)
     a = ap.parse_args()
@@ -201,9 +202,10 @@ def main() -> int:
     torch.set_grad_enabled(False)
     if a.threads:
         torch.set_num_threads(a.threads)
-    if a.park_threads:
+    interop = a.interop_threads or (1 if a.park_threads else 0)
+    if interop:
         try:
-            torch.set_num_interop_threads(1)
+            torch.set_num_interop_threads(interop)
         except RuntimeError:
             pass
     rec["torch_threads"] = torch.get_num_threads()

@@ -99,6 +99,7 @@ run_one_chip() { # run_one_chip <chip> <arm> <round> <barrier_dir> <n_chips>
   node=$(chip_to_node "$c") || return 1
   [ -d "$mc" ] || cp -a "$SEED_CACHE" "$mc" 2>/dev/null || mkdir -p "$mc"
 
+  local thr=2
   local taskset_cmd=() extra_args=() extra_env=()
   case "$arm" in
     none)
@@ -122,6 +123,30 @@ run_one_chip() { # run_one_chip <chip> <arm> <round> <barrier_dir> <n_chips>
       extra_args+=(--main-cpus "$core" --bg-cpus "$sib" --park-threads)
       extra_env+=(OMP_WAIT_POLICY=PASSIVE GOMP_SPINCOUNT=0 KMP_BLOCKTIME=0 NUMPY_MADVISE_HUGEPAGE=0)
       ;;
+    ccd_pair)
+      core=$(chip_to_spread_core "$c")
+      sib=$((core + 32))
+      taskset_cmd=(taskset -c "${core},${sib}")
+      ;;
+    corepair_t1)
+      thr=1
+      taskset_cmd=(taskset -c "${c},$((c + 32))")
+      extra_args+=(--interop-threads 1)
+      ;;
+    ccd_pair_t1)
+      thr=1
+      core=$(chip_to_spread_core "$c")
+      sib=$((core + 32))
+      taskset_cmd=(taskset -c "${core},${sib}")
+      extra_args+=(--interop-threads 1)
+      ;;
+    ccd_split_t1)
+      thr=1
+      core=$(chip_to_spread_core "$c")
+      sib=$((core + 32))
+      taskset_cmd=(taskset -c "${core},${sib}")
+      extra_args+=(--main-cpus "$core" --bg-cpus "$sib" --interop-threads 1)
+      ;;
     *)
       log "ERROR: unknown arm $arm"
       return 2
@@ -141,12 +166,12 @@ run_one_chip() { # run_one_chip <chip> <arm> <round> <barrier_dir> <n_chips>
       TT_BIO_CACHE=/home/ttuser/bzg/cache \
       BOLTZ_CACHE=/home/ttuser/bzg/cache \
       TT_METAL_CACHE="$mc" \
-      OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 OPENBLAS_NUM_THREADS=2 \
+      OMP_NUM_THREADS="$thr" MKL_NUM_THREADS="$thr" OPENBLAS_NUM_THREADS="$thr" NUMEXPR_NUM_THREADS="$thr" \
       "${extra_env[@]}" \
       flock -w 600 "/tmp/bzg-chip-${c}.lock" \
       "${taskset_cmd[@]}" \
       timeout 1800 "$PY" -u "$TREE/perf/bzg_conctax/cell_conctax.py" \
-        --arm "$arm" --width "$WIDTH" --warmup 2 --duration-s "$DUR" --threads 2 \
+        --arm "$arm" --width "$WIDTH" --warmup 2 --duration-s "$DUR" --threads "$thr" \
         --timing-lock /tmp/bzg-timing.lock --timing-lock-mode sh \
         --barrier-dir "$bdir" --barrier-n "$nchips" \
         --work-dir "$wdir" --out "$jout" "${extra_args[@]}" >> "$lout" 2>&1
