@@ -2122,11 +2122,13 @@ def rms_adaln_packed(
     gamma_b,
     mask,
     eps: float,
+    *,
+    force: bool = False,
 ):
     """Taped/untaped fused packed masked RMS-AdaLN. Returns ``None`` if ineligible."""
     from .. import ops
 
-    if not ADALN_PACKED_FUSED:
+    if not (ADALN_PACKED_FUSED or force):
         return None
     if not ops.taping():
         if not can_fuse_adaln_packed(x, gb, gamma_b, mask):
