@@ -441,9 +441,17 @@ def row_list(device, x, rows):
                            device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG), n
 
 
+_FID_CPP = {
+    ttnn.MathFidelity.LoFi: "MathFidelity::LoFi",
+    ttnn.MathFidelity.HiFi2: "MathFidelity::HiFi2",
+    ttnn.MathFidelity.HiFi3: "MathFidelity::HiFi3",
+    ttnn.MathFidelity.HiFi4: "MathFidelity::HiFi4",
+}
+
+
 @ops.fused_kernel("pair_relu")
 def pair_relu(x, w1, b1, w2, b2, fidelity=ttnn.MathFidelity.HiFi4, ln=None, bw_weights=None, resid=None, pb=None,
-              keep_x=False):
+              keep_x=False, *, fast=False, folded=False, act8=False, aux_fidelity=None):
     """AF2's Transition after its norm, `relu(x @ w1 + b1) @ w2 + b2`, for a bf16 TILE `x` [..., C]; a new bf16 DRAM
     tensor [..., C_out]. Weights as `relu_weights` returns them. `ln` = (gamma, beta, eps) runs the LayerNorm in the
     kernel first, as `pair_swiglu`. Same fp32 dest accumulation, the bias summed into it before the products.
@@ -462,10 +470,36 @@ def pair_relu(x, w1, b1, w2, b2, fidelity=ttnn.MathFidelity.HiFi4, ln=None, bw_w
     the bias tiles, so the core split and row order stay the default. Blackhole's DRAM takes 64 B writes, so there
     (`WS_PB_PAIR`) a core walks pair rows two at a time and writes both rows of a bias tile at once. Returns `(x, x, biases)`, biases a list of n_out [B, heads, n, n].
 
+    `fast`: reuses the LN raw-x buffer as the in-place residual (`WS_RES_X`, OG=4), runs ReLU on the packer
+    (`WS_PACK_RELU`), and enables 4-tile LN + FPU 1-tile variance/mean/pb-sq reductions (`LN_BLK`, `LN_MMRED`,
+    `LN_FAST_VAR`, `LN_FAST_MEAN`, `WS_PB_SQ1`, `WS_WFL`). `folded`: weights were built with `relu_weights_folded`
+    so the LN prologue skips gamma/beta (`LN_NO_GB`). `act8`: packs the normed x and ReLU hidden as bfp8 (`WS_ACT8`).
+    `aux_fidelity`: separate MathFidelity for the LN prologue and `pb` matmul (`LN_FIDELITY`, `WS_PB_FID`).
+
     Under a tape it runs only through its entry in `taped_ttnn` (`pair_relu`), which needs `bw_weights`
     (`relu_bw_weights`) and `ln`, and takes a residual only with `keep_x`; otherwise it returns None and the caller's composed ops run."""
     if ops.declines_under_tape("pair_relu"):
         return None
+    fast_defs = ()
+    if fast:
+        fast_defs += (("WS_PACK_RELU", "1"),)
+        if WFL:
+            fast_defs += (("WS_WFL", "1"),)
+        if ln is not None:
+            kt = int(x.padded_shape[-1]) // 32
+            fast_defs += (("LN_BLK", str(min(4, kt))), ("LN_MMRED", "1"),
+                          ("LN_FAST_VAR", "1"), ("LN_FAST_MEAN", "1"))
+    if folded and ln is not None:
+        fast_defs += (("LN_NO_GB", "1"),)
+    if act8:
+        fast_defs += (("WS_ACT8", "1"),)
+    if aux_fidelity is not None and aux_fidelity != fidelity:
+        cname = _FID_CPP[aux_fidelity]
+        if ln is not None:
+            fast_defs += (("LN_FIDELITY", cname),)
+        if pb is not None:
+            fast_defs += (("WS_PB_FID", cname),)
+    res_x = fast and resid is x and ln is not None
     if pb is not None:
         assert pb_eligible(x) and resid is x, "pb needs pb_eligible(x) and the in-place pair stream"
         wt, eps, heads, n_out = pb
@@ -477,26 +511,32 @@ def pair_relu(x, w1, b1, w2, b2, fidelity=ttnn.MathFidelity.HiFi4, ln=None, bw_w
                                                x.device(), ttnn.DRAM_MEMORY_CONFIG) for _ in range(n_out)]
         pbd = (("WS_PB", "1"), ("WS_PB_NT", str(n // 32)), ("WS_PB_HO", str(ho)), ("WS_PB_HV", str(heads)),
                      ("WS_PB_INVC", bits(1.0 / int(x.padded_shape[-1]))), ("WS_PB_EPS", bits(float(eps))))
+        if fast:
+            pbd += (("WS_PB_SQ1", "1"),)
         from .tenstorrent import is_wormhole
         if not is_wormhole():
             pbd += (("WS_PB_PAIR", "1"),)
-        defines = (("WS_RESID", "1"), ("WS_RES32", "1"), ("WS_RES_NOCOPY", "1")) + (
-            (("WS_Z8", "1"),) if x.dtype == ttnn.bfloat8_b else ()) + pbd
+        res_defs = (("WS_RESID", "1"), ("WS_RES_X", "1")) if res_x else (
+            ("WS_RESID", "1"), ("WS_RES32", "1"), ("WS_RES_NOCOPY", "1"))
+        defines = res_defs + ((("WS_Z8", "1"),) if x.dtype == ttnn.bfloat8_b else ()) + pbd + fast_defs
         _run(x, w1, w2, fidelity, defines, SILU_POLY, ln, resid, (b1, b2), pb=(wt, outs))
         return resid, x, outs
     if keep_x:
         assert resid is x and x.dtype == ttnn.bfloat16, "keep_x is x + f(x) for the bf16 pair stream"
         out = ttnn.allocate_tensor_on_device(x.shape, ttnn.bfloat16, ttnn.TILE_LAYOUT, x.device(),
                                              ttnn.DRAM_MEMORY_CONFIG)
-        defines = (("WS_RESID", "1"), ("WS_RES32", "1"), ("WS_RES_NOCOPY", "1"))
+        res_defs = (("WS_RESID", "1"), ("WS_RES_X", "1")) if res_x else (
+            ("WS_RESID", "1"), ("WS_RES32", "1"), ("WS_RES_NOCOPY", "1"))
+        defines = res_defs + fast_defs
         return _run(x, w1, w2, fidelity, defines, SILU_POLY, ln, out, (b1, b2), resid_src=x)
     if resid is not None:
         # generic_op hands back a new handle over resid's buffer; the caller keeps its own two
-        defines = (("WS_RESID", "1"), ("WS_RES32", "1")) + ((("WS_RES_NOCOPY", "1"),) if resid is x else ()) + (
-            (("WS_Z8", "1"),) if x.dtype == ttnn.bfloat8_b else ())
+        res_defs = (("WS_RESID", "1"), ("WS_RES_X", "1")) if res_x else (
+            (("WS_RESID", "1"), ("WS_RES32", "1")) + ((("WS_RES_NOCOPY", "1"),) if resid is x else ()))
+        defines = res_defs + ((("WS_Z8", "1"),) if x.dtype == ttnn.bfloat8_b else ()) + fast_defs
         _run(x, w1, w2, fidelity, defines, SILU_POLY, ln, resid, (b1, b2))
         return resid, x
-    return _run(x, w1, w2, fidelity, (), SILU_POLY, ln, None, (b1, b2))
+    return _run(x, w1, w2, fidelity, fast_defs, SILU_POLY, ln, None, (b1, b2))
 
 
 def pb_eligible(x) -> bool:
