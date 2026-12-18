@@ -34,6 +34,7 @@ def main():
     torch.set_grad_enabled(False)
     import ttnn
     import tt_bio.tenstorrent as T
+    import tt_bio.openfold3_trunk as TR
     import tt_bio.worker as W
     from tt_bio import esmfold2 as _E
     from tt_bio import openfold3_host_prep as HP
@@ -64,6 +65,7 @@ def main():
     dev = state.model.device
 
     rec = {}
+    shapes = {}
 
     def bracket(name, fn, sync=True):
         def w(*args, **kw):
@@ -89,7 +91,12 @@ def main():
         if getattr(mod, attr, None) is None:
             continue
         patched.append((mod, attr, getattr(mod, attr)))
+    patched.append((TR, "msa_embed", TR.msa_embed))
     m = state.model
+    trunk_obj = getattr(m, "trunk", None)
+    trunk_parts = [x for x in ("template", "msa_module", "pf_trace", "glue")
+                   if getattr(trunk_obj, x, None) is not None] if trunk_obj is not None else []
+    saved_part = {x: getattr(trunk_obj, x) for x in trunk_parts}
     stages = [s for s in ("input_glue", "trunk", "_gen_rollout", "sampler", "_confidence")
               if getattr(m, s, None) is not None]
     saved_stage = {s: getattr(m, s) for s in stages}
@@ -103,6 +110,8 @@ def main():
             setattr(m, s, bracket(s, saved_stage[s]))
         m.fold = bracket("model.fold", saved_fold)
         state._openfold3_emit = bracket("_openfold3_emit", saved_emit)
+        for x in trunk_parts:
+            setattr(trunk_obj, x, bracket(f"trunk.{x}", saved_part[x]))
 
     def disarm():
         for mod, attr, orig in patched:
@@ -111,6 +120,8 @@ def main():
             setattr(m, s, saved_stage[s])
         m.fold = saved_fold
         state._openfold3_emit = saved_emit
+        for x in trunk_parts:
+            setattr(trunk_obj, x, saved_part[x])
 
     out = {"tree": str(tree), "fast": a.fast, "samples": a.samples, "inputs": names,
            "host": os.uname().nodename, "card": os.environ.get("TT_VISIBLE_DEVICES"),
@@ -130,14 +141,30 @@ def main():
                 stage_s = time.perf_counter() - t_s
                 if armed:
                     arm()
+                orig_hi = W.openfold3_host_inputs
+
+                def _spy(*args, _n=n, _f=orig_hi, **kw):
+                    h = _f(*args, **kw)
+                    try:
+                        shapes[_n] = {"n_token": int(h.aux["n_token"]), "n_atom": int(h.aux["n_atom"]),
+                                      "msa_rows": int(h.msa_feat.shape[0]),
+                                      "n_chain": len(getattr(h, "chains", []) or [])}
+                    except Exception as e:                       # a shape read must never kill a lane
+                        shapes[_n] = {"error": repr(e)}
+                    return h
+                W.openfold3_host_inputs = _spy
                 t0 = time.perf_counter()
-                state.fold_one(path, dict(cfg, struct_dir=str(d / "out"), job_id=job["id"]))()
+                try:
+                    state.fold_one(path, dict(cfg, struct_dir=str(d / "out"), job_id=job["id"]))()
+                finally:
+                    W.openfold3_host_inputs = orig_hi
                 wall = time.perf_counter() - t0
                 if armed:
                     disarm()
                 st = {k: {kk: (round(vv, 4) if isinstance(vv, float) else vv) for kk, vv in v.items()}
                       for k, v in rec.items()}
-                row = {"job": n, "wall_s": round(wall, 3), "stage_input_s": round(stage_s, 3), "stages": st}
+                row = {"job": n, "wall_s": round(wall, 3), "stage_input_s": round(stage_s, 3),
+                       "shape": shapes.get(n, {}), "stages": st}
                 if armed:
                     top = ("openfold3_host_inputs", "openfold3_device_fold", "_openfold3_emit")
                     named = sum(st[k]["synced_s"] for k in top if k in st)
