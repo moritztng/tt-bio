@@ -1042,7 +1042,7 @@ AICLK median 1262-1293 MHz sampled during the folds).
 `dit_sparse_a2t` is no longer on by default: on some cropped 512-token inputs it collapses the fold (pLDDT 0.90 to
 0.41), so Blackhole runs the dense atom-to-token projections until it is fixed. It stays available by name.
 A single fold (one diffusion sample at a time) keeps more of the token transformer on chip between programs: the
-four per-layer activations and the gated-residual output stay in L1 on an 8x8 grid (`dit_gres_m2`, `dit_act_l1_tok`),
+four per-layer activations and the gated-residual output stay in L1 (`dit_gres_m2`, `dit_act_l1_tok`), the attention output projection and fused SwiGLU transition (`fc12g` + `b_to_a` + gated residual) run L1-resident on 96 cores (`dit_gres_96`, `dit_fc12g_b2a_96`),
 and the three AdaLN conditioning streams are projected straight into L1 eight layers at a time (`dit_cond_l1_b1`).
 Same bits (one CIF digest across 16 folds, and across both arms at 256, 768 and 1024 tokens), taking 0.14 s off a
 512-token fold (4.72 to 4.55 s median over 8 interleaved pairs, AICLK 1294-1328 MHz sampled during the folds).

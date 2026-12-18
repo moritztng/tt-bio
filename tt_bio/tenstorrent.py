@@ -1201,7 +1201,7 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
            "dit_mmgate", "triatt_tail_t_pipe", "apb_sdpa", "apb_qkvf", "triatt_stream", "triatt_pack_grid", "triatt_tail_pg",
            "pwa_heads", "pwa_mm_hifi3", "pair_recycle", "triatt_sdpa_tail",
            "pair_ln", "pair_ln_hm", "apb_qkvf_bf16", "dit_w8", "dit_qkvf_h2",
-           "dit_ew_f32", "dit_sparse_a2t", "dit_cond_sh8", "atom_trans_gres", "pair_trans_pb", "pair_trans_pb_lofi", "diff_lanes", "dit_sig_bf16", "dit_sig_cons", "dit_gres_m2", "dit_act_l1_tok", "dit_cond_l1_b1",
+           "dit_ew_f32", "dit_sparse_a2t", "dit_cond_sh8", "atom_trans_gres", "pair_trans_pb", "pair_trans_pb_lofi", "diff_lanes", "dit_sig_bf16", "dit_sig_cons", "dit_gres_m2", "dit_gres_96", "dit_fc12g_b2a_96", "dit_fc12g_f32", "dit_fc12g_fpu", "dit_lofi", "dit_act_l1_tok", "dit_cond_l1_b1",
            "tok_exact_clean", "tok_adaln_packed", "tok_qkv_packed", "tok_qkvg_packed", "tok_adaln_w8", "tok_mm2d", "tok_min_mm", "tok_min_mm_f16", "tok_attn_mask_fused", "tok_rms_adaln", "tok_rms_adaln_packed", "tok_cond_bcast")
 # Named but in no shared mode set until their fold grade puts them in one. ESMFold2's own --fast set
 # (esmfold2_runtime.LEVERS_FAST) names trimul_b8in and the ef2_* switches, graded on ESMFold2's fold. AF2 names
@@ -1243,7 +1243,7 @@ UNGRADED_LEVERS = frozenset({"atom_mod", "triatt_tail_pg", "trimul_t1b8_near", "
                              "dit_mmgate", "triatt_tail_t_pipe", "apb_sdpa", "apb_qkvf", "triatt_stream", "triatt_pack_grid", "pair_recycle",
                              "dit_cond_l1", "dit_act_l1", "pair_ln", "pair_ln_hm", "apb_qkvf_bf16", "dit_w8", "dit_qkvf_h2",
                              "dit_ew_f32", "dit_sparse_a2t", "dit_cond_sh8", "atom_trans_gres", "pair_trans_pb", "pair_trans_pb_lofi",
-                             "diff_lanes", "dit_sig_bf16", "dit_sig_cons", "dit_gres_m2", "dit_act_l1_tok", "dit_cond_l1_b1",
+                             "diff_lanes", "dit_sig_bf16", "dit_sig_cons", "dit_gres_m2", "dit_gres_96", "dit_fc12g_b2a_96", "dit_fc12g_f32", "dit_fc12g_fpu", "dit_lofi", "dit_act_l1_tok", "dit_cond_l1_b1",
                              "tok_exact_clean", "tok_adaln_packed", "tok_qkv_packed", "tok_qkvg_packed", "tok_adaln_w8", "tok_mm2d", "tok_min_mm", "tok_min_mm_f16", "tok_attn_mask_fused", "tok_rms_adaln", "tok_rms_adaln_packed", "tok_cond_bcast"})
 # trimul_gin is fast-only. Fast grade (fast vs fast+trimul_gin, Wormhole, 9DBP/9W89/9W8A, 21 paired folds)
 # PASS: docking 5/21 -> 9/21, every CI covers 0 or sits on the better side. Normal grade against stack6
@@ -3604,6 +3604,20 @@ def dit_gres_mm(x, w, gate, resid, ckc, k1, memory_config=None):
     # cores in 1 M-block with identical K-reduction order (bit-exact, -8% to -11%).
     bh_120 = (not is_wormhole() and k1 and lever("dit_gres_n3") and not lever("dit_lean")
               and (kt, nt) in ((32, 24), (48, 24)) and COMPUTE_GRID_MAIN == (12, 10) and 100 <= mt <= 130)
+    # 96-core (8x12) zero-RTA multicast gated-residual linear: 12 N-cols (N_block=2) x 8 M-rows (M_block=2),
+    # bit-exact with mm_gres (same K_block=4, fp32-DST, exact bf16 SFPU sigmoid when sig_gate=True).
+    if (not is_wormhole() and k1 and lever("dit_gres_96") and lever("dit_gres_n3") and not lever("dit_lean")
+            and (kt, nt) in ((32, 24), (48, 24)) and mt == 16 and resid.dtype == ttnn.bfloat16
+            and COMPUTE_GRID_MAIN[0] >= 11 and COMPUTE_GRID_MAIN[1] >= 9):
+        from tt_bio import dit_mcast
+        out = dit_mcast.matmul_gate_add_8x12v3(
+            x, w, tuple(gate) if isinstance(gate, _ColWin) else gate, resid, ckc,
+            memory_config=memory_config or ttnn.DRAM_MEMORY_CONFIG, kb=4,
+            sig_gate=isinstance(gate, _SigColWin),
+        )
+        if out is not None:
+            DIT_GRES_STATS[0] += 1
+            return out
     # At B=1 512aa (mt=16, nt=24), (4,4,3,1,3) on (11,10) pads every active core to M_block=4 for only 2 real
     # row tiles (50% wasted work + 46 idle cores). (2,4,3,1,3) on (8,8) keeps K_block=4 and subblock=1x3 (bit-exact).
     bh_m2 = (not is_wormhole() and k1 and lever("dit_gres_m2") and lever("dit_gres_n3") and not lever("dit_lean")
@@ -11004,6 +11018,18 @@ def _hifi2_ckc(c):
     return h[1]
 
 
+_LOFI_CKCS: dict = {}
+
+
+def _lofi_ckc(c):
+    """`c` at LoFi, everything else kept; gated precision knob for token-DiT screening."""
+    h = _LOFI_CKCS.get(id(c))
+    if h is None:
+        h = _LOFI_CKCS[id(c)] = (c, type(c)(math_fidelity=ttnn.MathFidelity.LoFi, math_approx_mode=c.math_approx_mode,
+                                             fp32_dest_acc_en=c.fp32_dest_acc_en, packer_l1_acc=c.packer_l1_acc))
+    return h[1]
+
+
 class Module:
     # Set on the bf16 token DiT's modules (`DiffusionTransformer.mark_hifi2_site`): under dit_hifi2 their
     # compute config reads at HiFi2, decided per access so a lever set chosen after construction applies.
@@ -11021,8 +11047,11 @@ class Module:
     @property
     def compute_kernel_config(self):
         c = self._ckc
-        if self._hifi2_site and c is not None and lever("dit_hifi2"):
-            return _hifi2_ckc(c)
+        if self._hifi2_site and c is not None:
+            if lever("dit_lofi"):
+                return _lofi_ckc(c)
+            if lever("dit_hifi2"):
+                return _hifi2_ckc(c)
         return c
 
     @compute_kernel_config.setter
@@ -18849,6 +18878,27 @@ class ConditionedTransitionBlock(Module):
                 layout=ttnn.TILE_LAYOUT, device=self.device, dtype=self.a_to_b_weight.dtype)
         return self._w3
 
+    def _w123_12(self):
+        """gates | swish | a_to_b interleaved across 12 N-cols for 96-core `fc12g_b2a_8x12`."""
+        if not (lever("dit_fc123g") and lever("silu_f32")):
+            return None
+        from tt_bio import dit_mcast
+        if self._dit_w8_on():
+            if "w3_12" not in self._w8:
+                if CAPTURING[0]:
+                    return getattr(self, "_w3_12", None)
+                swish, gates = torch.chunk(self.weights["swish_gate.0.weight"], chunks=2, dim=0)
+                self._w8["w3_12"] = ttnn.from_torch(
+                    dit_mcast.interleave_w3_8x12(gates.t(), swish.t(), self.weights["a_to_b.weight"].t()),
+                    layout=ttnn.TILE_LAYOUT, device=self.device, dtype=ttnn.bfloat8_b)
+            return self._w8["w3_12"]
+        if getattr(self, "_w3_12", None) is None:
+            swish, gates = torch.chunk(self.weights["swish_gate.0.weight"], chunks=2, dim=0)
+            self._w3_12 = ttnn.from_torch(
+                dit_mcast.interleave_w3_8x12(gates.t(), swish.t(), self.weights["a_to_b.weight"].t()),
+                layout=ttnn.TILE_LAYOUT, device=self.device, dtype=self.a_to_b_weight.dtype)
+        return self._w3_12
+
     def __call__(
         self, a: ttnn.Tensor, s: ttnn.Tensor, large_seq_len: bool = False, cond=None, residual=None,
         free_after_adaln=None, out_mc=None,
@@ -18864,6 +18914,27 @@ class ConditionedTransitionBlock(Module):
         if callable(s_out):
             s_out = s_out()
         b_to_a_w = self._w_b8("b2a", self.b_to_a_weight)
+        if (lever("dit_fc12g_b2a_96") and lever("dit_shard") and lever("dit_fc123g") and lever("silu_f32")
+                and lever("dit_gres") and not is_wormhole() and not self.atom_level and self.a_to_b_gate
+                and residual is not None and isinstance(s_out, _ColWin)
+                and COMPUTE_GRID_MAIN[0] >= 11 and COMPUTE_GRID_MAIN[1] >= 9
+                and a.dtype == ttnn.bfloat16 and residual.dtype == ttnn.bfloat16
+                and prod(int(d) for d in tuple(a.padded_shape)[:-1]) == 512
+                and int(a.padded_shape[-1]) == 768 and int(self.swish_weight.shape[-1]) == 1536
+                and int(b_to_a_w.shape[-1]) == 768):
+            w3_12 = self._w123_12()
+            if w3_12 is not None:
+                from tt_bio import dit_mcast
+                fused_out = dit_mcast.fc12g_b2a_8x12(
+                    a, w3_12, b_to_a_w, tuple(s_out), residual, self.compute_kernel_config,
+                    memory_config=out_mc or ttnn.DRAM_MEMORY_CONFIG,
+                    exact_partials=not lever("dit_fc12g_f32"),
+                    sig_gate=isinstance(s_out, _SigColWin),
+                    mul_fpu=lever("dit_fc12g_fpu"),
+                )
+                if fused_out is not None:
+                    ttnn.deallocate(a)
+                    return fused_out
         gres = self._gres_fn(s_out, residual, b_to_a_w, out_mc=out_mc)
         b_a = (_dit_transition_sharded(a, self.swish_weight, self.gates_weight, self.a_to_b_weight,
                                        b_to_a_w, self.compute_kernel_config, self._w123(), out_fn=gres)

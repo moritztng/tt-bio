@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-// RISCV_1 (NOC_1): Zero-RTA 8x12 (96-core) hardware-multicast in0 reader + overlapped 2x2 gate/resid reader.
+// RISCV_1 (NOC_1): Zero-RTA 8x12 (96-core) hardware-multicast in0 reader + gate/resid reader.
+// When MM_GRES_SIG is defined, preloads cb_gate BEFORE block 0 so TRISC computes sigmoid during block-0 DRAM read!
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
 
@@ -76,6 +77,20 @@ void kernel_main() {
         const uint32_t row0 = m_start + mc * 2;
         const uint32_t row1 = row0 + 1;
 
+#ifdef MM_GRES_SIG
+        // Preload gate tiles first so TRISC runs fp32 sigmoid during block-0 DRAM weight read!
+        cb_reserve_back(cb_gate, 4);
+        {
+            uint32_t gw = get_write_ptr(cb_gate);
+            noc_async_read_page(row0 * G_STRIDE + g_col_off + n_start,     g, gw);
+            noc_async_read_page(row0 * G_STRIDE + g_col_off + n_start + 1, g, gw + tb_g);
+            noc_async_read_page(row1 * G_STRIDE + g_col_off + n_start,     g, gw + 2 * tb_g);
+            noc_async_read_page(row1 * G_STRIDE + g_col_off + n_start + 1, g, gw + 3 * tb_g);
+            noc_async_read_barrier();
+        }
+        cb_push_back(cb_gate, 4);
+#endif
+
         for (uint32_t b = 0; b < NB; ++b) {
             cb_reserve_back(cb_in0, blk_tiles);
             if (role != 0) {
@@ -102,14 +117,15 @@ void kernel_main() {
             cb_push_back(cb_in0, blk_tiles);
 
             if (b + 1 == NB) {
+#ifndef MM_GRES_SIG
                 cb_reserve_back(cb_gate, 4);
-                cb_reserve_back(cb_resid, 4);
                 uint32_t gw = get_write_ptr(cb_gate);
                 noc_async_read_page(row0 * G_STRIDE + g_col_off + n_start,     g, gw);
                 noc_async_read_page(row0 * G_STRIDE + g_col_off + n_start + 1, g, gw + tb_g);
                 noc_async_read_page(row1 * G_STRIDE + g_col_off + n_start,     g, gw + 2 * tb_g);
                 noc_async_read_page(row1 * G_STRIDE + g_col_off + n_start + 1, g, gw + 3 * tb_g);
-
+#endif
+                cb_reserve_back(cb_resid, 4);
                 uint32_t rw = get_write_ptr(cb_resid);
                 noc_async_read_page(row0 * NT + n_start,     r, rw);
                 noc_async_read_page(row0 * NT + n_start + 1, r, rw + tb_r);
@@ -117,7 +133,9 @@ void kernel_main() {
                 noc_async_read_page(row1 * NT + n_start + 1, r, rw + 3 * tb_r);
 
                 noc_async_read_barrier();
+#ifndef MM_GRES_SIG
                 cb_push_back(cb_gate, 4);
+#endif
                 cb_push_back(cb_resid, 4);
             }
         }

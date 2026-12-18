@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
-// RISCV_1 (NOC_1): Zero-RTA 8x12 (96-core) fused fc12g -> b_to_a L1-resident reader/peer-mcast.
+// RISCV_1 (NOC_1): Zero-RTA 8x12 (96-core) fused fc12g -> b_to_a L1-resident reader & 1-hop Ring All-Gather.
 // Stage 1: streams a[2r..2r+1, 0..23] ONCE (3x16 tiles) into cb_a (48 tiles resident for all 6 fc12g blocks).
-// Stage 2: 12-step peer-to-peer horizontal L1 multicast of cb_b_local (8 tiles/core) into cb_b_mcast,
-//          plus overlapped 2x2 gate & resid reads on the final step.
+//          Reserves 96-tile cb_b_mcast & zeros 24 L1 ring flags BEFORE the b=0 row sync barrier.
+// Overlap: preloads gate2 (4t) + resid (4t) and runs 1-hop Ring All-Gather of sc=0 (4t) DURING sc=1 compute.
+// Stage 2: 1-hop Ring All-Gather of sc=1 (4t) on NOC_1 (zero contention, zero ready-barriers), pushing 8t/step.
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
 
@@ -40,9 +41,7 @@ void kernel_main() {
 
     const uint32_t r_idx = (ly < 8) ? ly : lx;
     const uint32_t c_idx = (ly < 8) ? lx : 11;
-    const uint32_t row0 = r_idx * 2;
-    const uint32_t row1 = row0 + 1;
-    const uint32_t n_start = c_idx * 2;
+    const uint32_t row0 = r_idx * 2, row1 = row0 + 1, n_start = c_idx * 2;
 
     const auto a_acc = TensorAccessor(a_args, a_addr);
     const auto g_acc = TensorAccessor(g_args, g_addr);
@@ -53,38 +52,54 @@ void kernel_main() {
     constexpr uint32_t cb_b_mcast = tt::CBIndex::c_4;
     constexpr uint32_t cb_gate2   = tt::CBIndex::c_6;
     constexpr uint32_t cb_resid   = tt::CBIndex::c_7;
+    constexpr uint32_t cb_flags   = tt::CBIndex::c_10;
 
     const uint32_t tb_a = get_tile_size(cb_a);
     const uint32_t tb_b = get_tile_size(cb_b_local);
     const uint32_t tb_g = get_tile_size(cb_gate2);
     const uint32_t tb_r = get_tile_size(cb_resid);
 
-    // Semaphores:
-    // 0: s1_ready, 1: s1_valid
-    // 2: w_ready,  3: w_valid (owned by RISCV_0)
-    // 4: const_one (permanent 1, never mutated)
-    // 5: s2_ready, 6: s2_valid
-    volatile tt_l1_ptr uint32_t* s1_ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(0));
-    volatile tt_l1_ptr uint32_t* s1_valid = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(1));
+    volatile tt_l1_ptr uint32_t* s1_ready  = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(0));
+    volatile tt_l1_ptr uint32_t* s1_valid  = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(1));
     volatile tt_l1_ptr uint32_t* const_one = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(4));
-    volatile tt_l1_ptr uint32_t* s2_ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(5));
-    volatile tt_l1_ptr uint32_t* s2_valid = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(6));
-    const uint32_t s1_valid_addr = get_semaphore(1);
+    const uint32_t s1_valid_addr  = get_semaphore(1);
     const uint32_t const_one_addr = get_semaphore(4);
-    const uint32_t s2_valid_addr = get_semaphore(6);
     *const_one = 1;
 
-    // ---- STAGE 1: Load & multicast a[row0..row1, 0..23] ONCE in NB1=3 chunks of 16 tiles ----
+    // Reserve all 96 tiles of cb_b_mcast & zero 24 ring flags BEFORE Stage 1 b=0 barrier!
+    cb_reserve_back(cb_b_mcast, 96);
+    const uint32_t b_mcast_base = get_write_ptr(cb_b_mcast);
+    const uint32_t flags_base   = get_write_ptr(cb_flags);
+    volatile tt_l1_ptr uint32_t* flags = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(flags_base);
+    for (uint32_t i = 0; i < 24; ++i) {
+        flags[i * 4] = 0;
+    }
+
     const uint32_t s1_role = (c_idx == W_BAND - 1) ? 1u : ((W_BAND == 11 && c_idx == 11) ? 2u : 0u);
     constexpr uint32_t S1_ND = W_BAND - 1;
     const uint32_t ry = phys_y[r_idx];
     const uint64_t s1_mcast = (s1_role == 1)
         ? get_noc_multicast_addr(phys_x[W_BAND - 2], ry, phys_x[0], ry, 0) : 0;
-    const uint64_t s1_sready = (s1_role == 0)
+    const uint64_t s1_sready = (s1_role != 1)
         ? get_noc_addr(phys_x[W_BAND - 1], ry, get_semaphore(0)) : 0;
+    const uint64_t ex_noc = (W_BAND == 11) ? get_noc_addr(phys_x[r_idx], phys_y[8], 0) : 0;
+    const uint64_t self_noc = get_noc_addr(mx, my, 0);
+
+    // Left neighbor on the 12-core horizontal ring (1 hop -x on NOC_1)
+    const uint32_t left_c = (c_idx == 0) ? 11u : (c_idx - 1u);
+    const uint32_t left_x = (left_c < W_BAND) ? phys_x[left_c] : phys_x[r_idx];
+    const uint32_t left_y = (left_c < W_BAND) ? ry : phys_y[8];
+    const uint64_t left_noc = get_noc_addr(left_x, left_y, 0);
+
     constexpr uint32_t s1_blk_tiles = 2 * KB1;
     const uint32_t s1_blk_bytes = s1_blk_tiles * tb_a;
 
+    if (s1_role == 2) {
+        noc_semaphore_set(s1_valid, 0);
+        noc_semaphore_inc(s1_sready, 1);
+    }
+
+    // ---- STAGE 1: Load & multicast a[row0..row1, 0..23] in 3x16-tile chunks ----
     for (uint32_t b = 0; b < NB1; ++b) {
         cb_reserve_back(cb_a, s1_blk_tiles);
         if (s1_role != 0) {
@@ -98,10 +113,16 @@ void kernel_main() {
             }
             noc_async_read_barrier();
             if (s1_role == 1) {
-                noc_semaphore_wait(s1_ready, S1_ND);
+                const uint32_t need = (W_BAND == 11 && b == 0) ? 11u : S1_ND;
+                noc_semaphore_wait(s1_ready, need);
                 noc_semaphore_set(s1_ready, 0);
                 noc_async_write_multicast(ptr, s1_mcast | ptr, s1_blk_bytes, S1_ND, true);
                 noc_semaphore_set_multicast(const_one_addr, s1_mcast | s1_valid_addr, S1_ND, false);
+                if (W_BAND == 11 && b == 0) {
+                    noc_semaphore_set_remote(const_one_addr, ex_noc | s1_valid_addr);
+                }
+            } else if (b == 0) {
+                noc_semaphore_wait(s1_valid, 1);
             }
         } else {
             noc_semaphore_set(s1_valid, 0);
@@ -111,79 +132,76 @@ void kernel_main() {
         cb_push_back(cb_a, s1_blk_tiles);
     }
 
-    // ---- STAGE 2: 12-step peer-to-peer horizontal L1 multicast of cb_b_local (8 tiles/core) ----
-    // Precompute multicast targets for when THIS core is the sender (step == c_idx)
-    const uint32_t s2_bytes = 8 * tb_b;
-    const uint64_t self_noc = get_noc_addr(mx, my, 0);
-    const uint64_t ex_noc = (W_BAND == 11) ? get_noc_addr(phys_x[r_idx], phys_y[8], 0) : 0;
+    // ---- OVERLAP DURING Stage 1: preload gate2 (4t) & resid (4t) ----
+    cb_reserve_back(cb_gate2, 4);
+    cb_reserve_back(cb_resid, 4);
+    {
+        uint32_t gw = get_write_ptr(cb_gate2);
+        noc_async_read_page(row0 * G_STRIDE + g_col_off + n_start,     g_acc, gw);
+        noc_async_read_page(row0 * G_STRIDE + g_col_off + n_start + 1, g_acc, gw + tb_g);
+        noc_async_read_page(row1 * G_STRIDE + g_col_off + n_start,     g_acc, gw + 2 * tb_g);
+        noc_async_read_page(row1 * G_STRIDE + g_col_off + n_start + 1, g_acc, gw + 3 * tb_g);
+        uint32_t rw = get_write_ptr(cb_resid);
+        noc_async_read_page(row0 * NT2 + n_start,     r_acc, rw);
+        noc_async_read_page(row0 * NT2 + n_start + 1, r_acc, rw + tb_r);
+        noc_async_read_page(row1 * NT2 + n_start,     r_acc, rw + 2 * tb_r);
+        noc_async_read_page(row1 * NT2 + n_start + 1, r_acc, rw + 3 * tb_r);
+        noc_async_read_barrier();
+    }
+    cb_push_back(cb_gate2, 4);
+    cb_push_back(cb_resid, 4);
 
-    for (uint32_t step = 0; step < 12; ++step) {
-        cb_reserve_back(cb_b_mcast, 8);
-        const uint32_t dst_ptr = get_write_ptr(cb_b_mcast);
-
-        if (c_idx == step) {
-            cb_wait_front(cb_b_local, 8);
-            const uint32_t src_ptr = get_read_ptr(cb_b_local);
-            noc_semaphore_wait(s2_ready, 11);
-            noc_semaphore_set(s2_ready, 0);
-
-            if (step < W_BAND) {
-                // Left segment: 0 .. step-1 (straight -x on NOC_1)
-                if (step > 0) {
-                    const uint64_t ml = get_noc_multicast_addr(phys_x[step - 1], ry, phys_x[0], ry, 0);
-                    noc_async_write_multicast(src_ptr, ml | dst_ptr, s2_bytes, step, true);
-                    noc_semaphore_set_multicast(const_one_addr, ml | s2_valid_addr, step, false);
-                }
-                // Right segment: step+1 .. W_BAND-1
-                if (step + 1 < W_BAND) {
-                    const uint32_t nr = W_BAND - 1 - step;
-                    const uint64_t mr = get_noc_multicast_addr(phys_x[W_BAND - 1], ry, phys_x[step + 1], ry, 0);
-                    noc_async_write_multicast(src_ptr, mr | dst_ptr, s2_bytes, nr, true);
-                    noc_semaphore_set_multicast(const_one_addr, mr | s2_valid_addr, nr, false);
-                }
-                // Extra 12th column core (r_idx, 8) on 11x10
-                if constexpr (W_BAND == 11) {
-                    noc_async_write(src_ptr, ex_noc | dst_ptr, s2_bytes);
-                    noc_semaphore_set_remote(const_one_addr, ex_noc | s2_valid_addr);
-                }
-            } else {
-                // step == 11 on 11x10: multicast to entire row (0..10, r_idx) in ONE shot!
-                const uint64_t mall = get_noc_multicast_addr(phys_x[10], ry, phys_x[0], ry, 0);
-                noc_async_write_multicast(src_ptr, mall | dst_ptr, s2_bytes, 11, true);
-                noc_semaphore_set_multicast(const_one_addr, mall | s2_valid_addr, 11, false);
+    // ---- STAGE 2A (overlapped with sc=1!): 1-hop Ring All-Gather of sc=0 (4 tiles = 8 KB) ----
+    const uint32_t half_bytes = 4 * tb_b;
+    cb_wait_front(cb_b_local, 4);
+    const uint32_t b_src0 = get_read_ptr(cb_b_local);
+    {
+        const uint32_t my_off = c_idx * 8 * tb_b;
+        noc_async_read(self_noc | b_src0, b_mcast_base + my_off, half_bytes);
+        noc_async_write(b_src0, left_noc | (b_mcast_base + my_off), half_bytes);
+        noc_semaphore_set_remote(const_one_addr, left_noc | (flags_base + c_idx * 16));
+        flags[c_idx * 4] = 1;
+        uint32_t slot = c_idx;
+        for (uint32_t s = 1; s <= 11; ++s) {
+            slot = (slot == 11) ? 0 : (slot + 1);
+            while (flags[slot * 4] == 0) {}
+            if (s < 11) {
+                const uint32_t off = slot * 8 * tb_b;
+                noc_async_write(b_mcast_base + off, left_noc | (b_mcast_base + off), half_bytes);
+                noc_semaphore_set_remote(const_one_addr, left_noc | (flags_base + slot * 16));
             }
-            // Self copy via local NOC read (never blocks on remote multicast writes!)
-            noc_async_read(self_noc | src_ptr, dst_ptr, s2_bytes);
-            noc_async_read_barrier();
-        } else {
-            const uint32_t sx = (step < W_BAND) ? phys_x[step] : phys_x[r_idx];
-            const uint32_t sy = (step < W_BAND) ? ry : phys_y[8];
-            const uint64_t sr_noc = get_noc_addr(sx, sy, get_semaphore(5));
-            noc_semaphore_set(s2_valid, 0);
-            noc_semaphore_inc(sr_noc, 1);
-            noc_semaphore_wait(s2_valid, 1);
         }
-        cb_push_back(cb_b_mcast, 8);
+    }
 
-        // Overlap gate & resid reads with the final Stage 2 step compute!
-        if (step == 11) {
-            cb_reserve_back(cb_gate2, 4);
-            cb_reserve_back(cb_resid, 4);
-            uint32_t gw = get_write_ptr(cb_gate2);
-            noc_async_read_page(row0 * G_STRIDE + g_col_off + n_start,     g_acc, gw);
-            noc_async_read_page(row0 * G_STRIDE + g_col_off + n_start + 1, g_acc, gw + tb_g);
-            noc_async_read_page(row1 * G_STRIDE + g_col_off + n_start,     g_acc, gw + 2 * tb_g);
-            noc_async_read_page(row1 * G_STRIDE + g_col_off + n_start + 1, g_acc, gw + 3 * tb_g);
-
-            uint32_t rw = get_write_ptr(cb_resid);
-            noc_async_read_page(row0 * NT2 + n_start,     r_acc, rw);
-            noc_async_read_page(row0 * NT2 + n_start + 1, r_acc, rw + tb_r);
-            noc_async_read_page(row1 * NT2 + n_start,     r_acc, rw + 2 * tb_r);
-            noc_async_read_page(row1 * NT2 + n_start + 1, r_acc, rw + 3 * tb_r);
-
-            noc_async_read_barrier();
-            cb_push_back(cb_gate2, 4);
-            cb_push_back(cb_resid, 4);
+    // ---- STAGE 2B: 1-hop Ring All-Gather of sc=1 (4 tiles = 8 KB) with incremental push ----
+    cb_wait_front(cb_b_local, 8);
+    const uint32_t b_src1 = b_src0 + half_bytes;
+    uint32_t pushed = 0;
+    {
+        const uint32_t my_off = c_idx * 8 * tb_b + half_bytes;
+        noc_async_read(self_noc | b_src1, b_mcast_base + my_off, half_bytes);
+        noc_async_write(b_src1, left_noc | (b_mcast_base + my_off), half_bytes);
+        noc_semaphore_set_remote(const_one_addr, left_noc | (flags_base + (12 + c_idx) * 16));
+        noc_async_read_barrier();
+        flags[(12 + c_idx) * 4] = 1;
+        while (pushed < 12 && flags[(12 + pushed) * 4] != 0) {
+            cb_push_back(cb_b_mcast, 8);
+            ++pushed;
+        }
+        uint32_t slot = c_idx;
+        for (uint32_t s = 1; s <= 11; ++s) {
+            slot = (slot == 11) ? 0 : (slot + 1);
+            const uint32_t f_idx = 12 + slot;
+            while (flags[f_idx * 4] == 0) {}
+            if (s < 11) {
+                const uint32_t off = slot * 8 * tb_b + half_bytes;
+                noc_async_write(b_mcast_base + off, left_noc | (b_mcast_base + off), half_bytes);
+                noc_semaphore_set_remote(const_one_addr, left_noc | (flags_base + f_idx * 16));
+            }
+            while (pushed < 12 && flags[(12 + pushed) * 4] != 0) {
+                cb_push_back(cb_b_mcast, 8);
+                ++pushed;
+            }
         }
     }
     noc_async_write_barrier();
