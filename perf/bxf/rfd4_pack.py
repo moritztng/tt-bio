@@ -109,6 +109,8 @@ def main():
                     help="one lever (or a comma-separated stack) A/B'd against the default set at --pack")
     ap.add_argument("--pack", default="page", choices=sorted(PACKS),
                     help="the packing every arm of an --ab-lever or --lever-legs run uses")
+    ap.add_argument("--dry-run", action="store_true",
+                    help="print the legs this invocation would run and exit, before any device is opened")
     ap.add_argument("--width-legs", default=None,
                     help="one leg per sample width (comma-separated, `auto` allowed), every leg handing all "
                          "--designs designs to ONE design() call so the engine chooses lanes. `auto` is "
@@ -142,6 +144,11 @@ def main():
     for tag, per_call, _, _ in legs:
         if a.designs % per_call:
             sys.exit(f"leg {tag} designs {per_call} a call, which does not divide --designs {a.designs}")
+
+    if a.dry_run:
+        print(json.dumps({"legs": [{"tag": t, "per_call": pc, "heads_on_card": h, "extra": list(e)}
+                                   for t, pc, h, e in legs], "designs": a.designs, "reps": a.reps}))
+        return
 
     import torch
 
