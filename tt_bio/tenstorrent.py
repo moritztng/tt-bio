@@ -16106,8 +16106,29 @@ class AttentionPairBias(Module):
                     ttnn.deallocate(u)
         else:
             # The fp32 program stays at HiFi4 even recentred: HiFi2 here tilts the BH bond error radial again (diffcost.md s8).
+            # The L1 chain this starts needs ONE budget that covers the whole of it. `qkv` is
+            # already in L1 on a budget of its own (`tok_qkv_l1`, headroom 1.5) that priced `qkv`
+            # alone; `o` lands beside it keyed on `qkv.memory_config()`, and `_out_proj`'s `l1_o`
+            # then keeps the gate and the gated product there keyed on `o.memory_config()`. Four
+            # tensors on a one-tensor budget.
+            #
+            # It bites in the device-resident EDM rollout, which runs the whole multiplicity as
+            # one chunk, so the footprint scales with the sample chunk width: a 512-token
+            # OpenDDE v2 fold folded at 2, 3 and 4 samples and died at 5 with `Statically
+            # allocated circular buffers in program 654 clash with L1 buffers` (L1 buffer at
+            # 960512, CB region to 1018368). Ten and sixteen samples folded only because the
+            # chunker splits them and `edm_device` stands down, so the leading dim never reached
+            # five there: a static placement that fails at one width is a latent crash for any
+            # input that lands on it. Priced whole, five samples refuses 62.9 MB and `o` goes to
+            # DRAM, which self-disables the rest of the chain behind it.
+            #
+            # A per-site bisect (BH .33, 2026-12-18) showed breaking any single link clears the
+            # clash and costs nothing measurable: 50.07 / 50.14 / 50.37 s for the three candidate
+            # sites against 51.71 s with every `dit_act_l1` placement in DRAM, AICLK 1325-1343.
+            o_l1 = _l1_fits(_padded_bytes(tuple(qkv.shape), 2)
+                            + 3 * _padded_bytes((int(qkv.shape[0]), n, hp), 2), 1.0, _DIT_L1_RESERVE)
             o_mc = (ttnn.L1_MEMORY_CONFIG if not fp32 and (lever("dit_act_l1") or apb_bf16) and not self.recentre
-                    and n == seq and qkv.memory_config() == ttnn.L1_MEMORY_CONFIG else None)
+                    and n == seq and qkv.memory_config() == ttnn.L1_MEMORY_CONFIG and o_l1 else None)
             o = (_sdpa32_fused(ttnn.unsqueeze(qkv, 1), z, self.head_dim ** -0.5, self.n_heads, out_w=hp) if fp32 else
                  _sdpa32_fused(ttnn.unsqueeze(qkv, 1), z, self.head_dim ** -0.5, self.n_heads,
                                out_dtype=ttnn.bfloat16,
