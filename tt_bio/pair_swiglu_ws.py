@@ -219,7 +219,10 @@ def _build(x, w12, w3, out, device, mt, kt, nh, ct, fidelity, defines, silu_poly
         fmt = ttnn.CBFormatDescriptor(buffer_index=idx, data_format=dtype, page_size=size)
         return ttnn.CBDescriptor(total_size=tiles * size, core_ranges=grid, format_descriptors=[fmt])
 
-    cbs = [cb(X_CB, 2 * kt, x.dtype), cb(W3_CB, nh * ct, w3.dtype), cb(HID_CB, 2 * nh), cb(OUT_CB, 2 * ct, out.dtype)]
+    act_dt = ttnn.bfloat8_b if ("WS_ACT8", "1") in defines else ttnn.bfloat16
+    hid_depth = nh if (bias is not None and not bw) else 2 * nh
+    cbs = [cb(X_CB, 2 * kt, x.dtype), cb(W3_CB, nh * ct, w3.dtype), cb(HID_CB, hid_depth, act_dt),
+           cb(OUT_CB, 2 * ct, out.dtype)]
     if bias is None or bw:
         cbs += [cb(W12_CB, kt * 2 * nh, w12.dtype), cb(GATE_CB, 2 * _SW)]
     if bw:
@@ -237,7 +240,7 @@ def _build(x, w12, w3, out, device, mt, kt, nh, ct, fidelity, defines, silu_poly
         # which compute alone fills and drains, go single-buffered to pay for them (same L1 as without). NOCOPY: the
         # residual is x and the sum bf16, no copy. `gres`: the float32 gate beside the residual, the sum over z only.
         rd = x.dtype if nocopy else ttnn.float32       # bfloat8_b under pair_bfp8z (WS_Z8)
-        cbs = ([cb(X_CB, kt, x.dtype), cb(W3_CB, nh * ct, w3.dtype), cb(HID_CB, nh), cb(OUT_CB, ct, rd)]
+        cbs = ([cb(X_CB, kt, x.dtype), cb(W3_CB, nh * ct, w3.dtype), cb(HID_CB, nh, act_dt), cb(OUT_CB, ct, rd)]
                + ([] if nocopy or gres is not None else [cb(OUTB_CB, ct)]) + [cb(RES_CB, ct, rd)]
                + ([] if gres is None else [cb(GRES_CB, ct, ttnn.float32)]) + cbs[4:])
     elif ("WS_RESID", "1") in defines and ("WS_RES_X", "1") not in defines:
@@ -248,11 +251,14 @@ def _build(x, w12, w3, out, device, mt, kt, nh, ct, fidelity, defines, silu_poly
     scaler = eps_bits = 0
     if ln is not None:
         import struct
-        # The normalised x the matmuls read, bf16. One row deep: the packer writes it only after the unpacker has
-        # popped the last row, and the math thread cannot start that row's norm earlier anyway. Bit-identical.
-        cbs[0] = cb(X_CB, kt)
-        cbs += [cb(XRAW_CB, 2 * kt, x.dtype), cb(GAMMA_CB, kt), cb(BETA_CB, kt), cb(SCALER_CB, 1)]
-        cbs += [cb(i, kt if n is None else n, ttnn.float32) for i, n in LN_F32_CBS]
+        # The normalised x the matmuls read (bf16, or bfp8 under WS_ACT8). One row deep: the packer writes it only after
+        # the unpacker has popped the last row, and the math thread cannot start that row's norm earlier anyway.
+        cbs[0] = cb(X_CB, kt, act_dt)
+        no_gb = ("LN_NO_GB", "1") in defines
+        fast_var = ("LN_FAST_VAR", "1") in defines
+        cbs += [cb(XRAW_CB, 2 * kt, x.dtype)] + ([] if no_gb else [cb(GAMMA_CB, kt), cb(BETA_CB, kt)]) + [cb(SCALER_CB, 1)]
+        cbs += [cb(i, 1 if (i == 18 and no_gb and fast_var) else (kt if n is None else n), ttnn.float32)
+                for i, n in LN_F32_CBS]
         inv = struct.unpack("<I", struct.pack("<f", 1.0 / (32 * kt)))[0] >> 16
         scaler = (inv << 16) | inv          # 1/K as a packed bf16 pair, exact for K a power of two
         eps_bits = struct.unpack("<I", struct.pack("<f", float(ln[2])))[0]
@@ -289,7 +295,9 @@ def _build(x, w12, w3, out, device, mt, kt, nh, ct, fidelity, defines, silu_poly
     rdef = wdef = cdef = list(defines)
     if pb is not None:
         # WS_PB: z' again in c_16's format, W^T, ones, z'^2, a row tile's [heads, 32] tile for the writer to scatter
-        cbs += [cb(ZB_CB, ct, out.dtype), cb(PW_CB, kt), cb(ONE_CB, 1), cb(SQ_CB, kt), cb(PB_CB, 2)]
+        sq1 = ("WS_PB_SQ1", "1") in defines
+        cbs += [cb(ZB_CB, ct, out.dtype), cb(PW_CB, kt), cb(ONE_CB, 1),
+                cb(SQ_CB, 1 if sq1 else kt, ttnn.float32 if sq1 else ttnn.bfloat16), cb(PB_CB, 2)]
         if unit == 2:   # 32 heads x 2 face rows x 64 B, and 64 B to align it
             cbs.append(cb(PB_STAGE_CB, 3))
         dd = dict(defines)
@@ -433,9 +441,17 @@ def row_list(device, x, rows):
                            device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG), n
 
 
+_FID_CPP = {
+    ttnn.MathFidelity.LoFi: "MathFidelity::LoFi",
+    ttnn.MathFidelity.HiFi2: "MathFidelity::HiFi2",
+    ttnn.MathFidelity.HiFi3: "MathFidelity::HiFi3",
+    ttnn.MathFidelity.HiFi4: "MathFidelity::HiFi4",
+}
+
+
 @ops.fused_kernel("pair_relu")
 def pair_relu(x, w1, b1, w2, b2, fidelity=ttnn.MathFidelity.HiFi4, ln=None, bw_weights=None, resid=None, pb=None,
-              keep_x=False):
+              keep_x=False, *, fast=False, folded=False, act8=False, aux_fidelity=None):
     """AF2's Transition after its norm, `relu(x @ w1 + b1) @ w2 + b2`, for a bf16 TILE `x` [..., C]; a new bf16 DRAM
     tensor [..., C_out]. Weights as `relu_weights` returns them. `ln` = (gamma, beta, eps) runs the LayerNorm in the
     kernel first, as `pair_swiglu`. Same fp32 dest accumulation, the bias summed into it before the products.
@@ -454,10 +470,36 @@ def pair_relu(x, w1, b1, w2, b2, fidelity=ttnn.MathFidelity.HiFi4, ln=None, bw_w
     the bias tiles, so the core split and row order stay the default. Blackhole's DRAM takes 64 B writes, so there
     (`WS_PB_PAIR`) a core walks pair rows two at a time and writes both rows of a bias tile at once. Returns `(x, x, biases)`, biases a list of n_out [B, heads, n, n].
 
+    `fast`: reuses the LN raw-x buffer as the in-place residual (`WS_RES_X`, OG=4), runs ReLU on the packer
+    (`WS_PACK_RELU`), and enables 4-tile LN + FPU 1-tile variance/mean/pb-sq reductions (`LN_BLK`, `LN_MMRED`,
+    `LN_FAST_VAR`, `LN_FAST_MEAN`, `WS_PB_SQ1`, `WS_WFL`). `folded`: weights were built with `relu_weights_folded`
+    so the LN prologue skips gamma/beta (`LN_NO_GB`). `act8`: packs the normed x and ReLU hidden as bfp8 (`WS_ACT8`).
+    `aux_fidelity`: separate MathFidelity for the LN prologue and `pb` matmul (`LN_FIDELITY`, `WS_PB_FID`).
+
     Under a tape it runs only through its entry in `taped_ttnn` (`pair_relu`), which needs `bw_weights`
     (`relu_bw_weights`) and `ln`, and takes a residual only with `keep_x`; otherwise it returns None and the caller's composed ops run."""
     if ops.declines_under_tape("pair_relu"):
         return None
+    fast_defs = ()
+    if fast:
+        fast_defs += (("WS_PACK_RELU", "1"),)
+        if WFL:
+            fast_defs += (("WS_WFL", "1"),)
+        if ln is not None:
+            kt = int(x.padded_shape[-1]) // 32
+            fast_defs += (("LN_BLK", str(min(4, kt))), ("LN_MMRED", "1"),
+                          ("LN_FAST_VAR", "1"), ("LN_FAST_MEAN", "1"))
+    if folded and ln is not None:
+        fast_defs += (("LN_NO_GB", "1"),)
+    if act8:
+        fast_defs += (("WS_ACT8", "1"),)
+    if aux_fidelity is not None and aux_fidelity != fidelity:
+        cname = _FID_CPP[aux_fidelity]
+        if ln is not None:
+            fast_defs += (("LN_FIDELITY", cname),)
+        if pb is not None:
+            fast_defs += (("WS_PB_FID", cname),)
+    res_x = fast and resid is x and ln is not None
     if pb is not None:
         assert pb_eligible(x) and resid is x, "pb needs pb_eligible(x) and the in-place pair stream"
         wt, eps, heads, n_out = pb
@@ -469,26 +511,32 @@ def pair_relu(x, w1, b1, w2, b2, fidelity=ttnn.MathFidelity.HiFi4, ln=None, bw_w
                                                x.device(), ttnn.DRAM_MEMORY_CONFIG) for _ in range(n_out)]
         pbd = (("WS_PB", "1"), ("WS_PB_NT", str(n // 32)), ("WS_PB_HO", str(ho)), ("WS_PB_HV", str(heads)),
                      ("WS_PB_INVC", bits(1.0 / int(x.padded_shape[-1]))), ("WS_PB_EPS", bits(float(eps))))
+        if fast:
+            pbd += (("WS_PB_SQ1", "1"),)
         from .tenstorrent import is_wormhole
         if not is_wormhole():
             pbd += (("WS_PB_PAIR", "1"),)
-        defines = (("WS_RESID", "1"), ("WS_RES32", "1"), ("WS_RES_NOCOPY", "1")) + (
-            (("WS_Z8", "1"),) if x.dtype == ttnn.bfloat8_b else ()) + pbd
+        res_defs = (("WS_RESID", "1"), ("WS_RES_X", "1")) if res_x else (
+            ("WS_RESID", "1"), ("WS_RES32", "1"), ("WS_RES_NOCOPY", "1"))
+        defines = res_defs + ((("WS_Z8", "1"),) if x.dtype == ttnn.bfloat8_b else ()) + pbd + fast_defs
         _run(x, w1, w2, fidelity, defines, SILU_POLY, ln, resid, (b1, b2), pb=(wt, outs))
         return resid, x, outs
     if keep_x:
         assert resid is x and x.dtype == ttnn.bfloat16, "keep_x is x + f(x) for the bf16 pair stream"
         out = ttnn.allocate_tensor_on_device(x.shape, ttnn.bfloat16, ttnn.TILE_LAYOUT, x.device(),
                                              ttnn.DRAM_MEMORY_CONFIG)
-        defines = (("WS_RESID", "1"), ("WS_RES32", "1"), ("WS_RES_NOCOPY", "1"))
+        res_defs = (("WS_RESID", "1"), ("WS_RES_X", "1")) if res_x else (
+            ("WS_RESID", "1"), ("WS_RES32", "1"), ("WS_RES_NOCOPY", "1"))
+        defines = res_defs + fast_defs
         return _run(x, w1, w2, fidelity, defines, SILU_POLY, ln, out, (b1, b2), resid_src=x)
     if resid is not None:
         # generic_op hands back a new handle over resid's buffer; the caller keeps its own two
-        defines = (("WS_RESID", "1"), ("WS_RES32", "1")) + ((("WS_RES_NOCOPY", "1"),) if resid is x else ()) + (
-            (("WS_Z8", "1"),) if x.dtype == ttnn.bfloat8_b else ())
+        res_defs = (("WS_RESID", "1"), ("WS_RES_X", "1")) if res_x else (
+            (("WS_RESID", "1"), ("WS_RES32", "1")) + ((("WS_RES_NOCOPY", "1"),) if resid is x else ()))
+        defines = res_defs + ((("WS_Z8", "1"),) if x.dtype == ttnn.bfloat8_b else ()) + fast_defs
         _run(x, w1, w2, fidelity, defines, SILU_POLY, ln, resid, (b1, b2))
         return resid, x
-    return _run(x, w1, w2, fidelity, (), SILU_POLY, ln, None, (b1, b2))
+    return _run(x, w1, w2, fidelity, fast_defs, SILU_POLY, ln, None, (b1, b2))
 
 
 def pb_eligible(x) -> bool:
@@ -505,6 +553,16 @@ def relu_weights(w1: torch.Tensor, b1: torch.Tensor, w2: torch.Tensor, b2: torch
     up = lambda t, d=ttnn.bfloat16: ttnn.from_torch(t.contiguous(), dtype=d, layout=ttnn.TILE_LAYOUT,  # noqa: E731
                                                     device=device)
     return up(w1, dtype), up(b1.reshape(1, -1).expand(32, -1)), up(w2, dtype), up(b2.reshape(1, -1).expand(32, -1))
+
+
+def relu_weights_folded(w1: torch.Tensor, b1: torch.Tensor, w2: torch.Tensor, b2: torch.Tensor,
+                        ln_w: torch.Tensor, ln_b: torch.Tensor, device, dtype=ttnn.bfloat16):
+    """`relu_weights` with LayerNorm's affine `(ln_w, ln_b)` folded into `(w1, b1)` in float64:
+    `w1' = diag(ln_w) @ w1`, `b1' = ln_b @ w1 + b1`, so the kernel's LN prologue skips `* gamma` and `+ beta`."""
+    w1_64 = w1.double()
+    w1_f = (ln_w.double().reshape(-1, 1) * w1_64).float()
+    b1_f = (ln_b.double() @ w1_64 + b1.double()).float()
+    return relu_weights(w1_f, b1_f, w2, b2, device, dtype=dtype)
 
 
 def relu_eligible(x, w1, w2, ln=(), resid=None) -> bool:

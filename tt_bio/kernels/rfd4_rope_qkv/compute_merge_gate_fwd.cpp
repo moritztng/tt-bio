@@ -27,9 +27,35 @@ void kernel_main() {
     constexpr uint32_t DO_SIGMOID = get_compile_time_arg_val(1);
     constexpr uint32_t SAME_IN_DT = get_compile_time_arg_val(2);
     constexpr uint32_t OUT_BF16 = get_compile_time_arg_val(3);
+    constexpr uint32_t BOTH_BF16 = get_compile_time_arg_val(4);
     constexpr uint32_t cb_o = 0, cb_g = 1, cb_out = 16;
 
-    if constexpr (DO_GATE) {
+    if constexpr (DO_GATE && !DO_SIGMOID && BOTH_BF16 && OUT_BF16) {
+        // Pure FPU 4-tile batched multiply for bf16 o * g (no sigmoid).
+        binary_op_init_common(cb_o, cb_g, cb_out);
+        reconfig_data_format(cb_o, cb_g);
+        mul_tiles_init(cb_o, cb_g);
+        pack_reconfig_data_format(cb_out);
+        for (uint32_t i = 0; i < num_tiles; i += 4) {
+            const uint32_t n = (num_tiles - i < 4) ? (num_tiles - i) : 4;
+            cb_wait_front(cb_o, n);
+            cb_wait_front(cb_g, n);
+            cb_reserve_back(cb_out, n);
+            tile_regs_acquire();
+            for (uint32_t j = 0; j < n; ++j) {
+                mul_tiles(cb_o, cb_g, j, j, j);
+            }
+            tile_regs_commit();
+            tile_regs_wait();
+            for (uint32_t j = 0; j < n; ++j) {
+                pack_tile(j, cb_out);
+            }
+            tile_regs_release();
+            cb_pop_front(cb_o, n);
+            cb_pop_front(cb_g, n);
+            cb_push_back(cb_out, n);
+        }
+    } else if constexpr (DO_GATE) {
         binary_op_init_common(cb_o, cb_g, cb_out);
         pack_reconfig_data_format(cb_out);
         if constexpr (DO_SIGMOID) {
