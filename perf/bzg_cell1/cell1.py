@@ -55,11 +55,24 @@ def main() -> int:
     ap.add_argument("--host-nice", type=int, default=10)
     ap.add_argument("--host-threads", type=int, default=1)
     ap.add_argument("--host-sched", choices=("other", "idle"), default="other")
+    ap.add_argument("--cpu-affinity", choices=("auto", "ccd", "corepair", "none"), default="auto")
+    ap.add_argument("--barrier-dir", default="")
+    ap.add_argument("--barrier-n", type=int, default=0)
     ap.add_argument("--work-dir", required=True)
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
 
     chip = os.environ["TT_VISIBLE_DEVICES"]
+    sys.path.insert(0, str(REPO))
+    from tt_bio.runtime import apply_device_cpu_affinity
+
+    try:
+        chip_idx = int(chip.split(",")[0].strip())
+    except ValueError:
+        chip_idx = None
+    if chip_idx is not None:
+        apply_device_cpu_affinity(chip_idx, mode=a.cpu_affinity)
+
     work = Path(a.work_dir)
     if work.exists():
         shutil.rmtree(work)
@@ -84,6 +97,7 @@ def main() -> int:
         "host_nice": a.host_nice if a.host_mode == "process" else None,
         "host_threads": a.host_threads if a.host_mode == "process" else None,
         "host_sched": a.host_sched if a.host_mode == "process" else None,
+        "cpu_affinity_mode": a.cpu_affinity,
         "warmup_target": a.warmup,
         "duration_target_s": a.duration_s,
         "omp": os.environ.get("OMP_NUM_THREADS"),
@@ -100,7 +114,6 @@ def main() -> int:
 
     dump()
 
-    sys.path.insert(0, str(REPO))
     sys.path.insert(0, str(REPO / "scripts" / "gpu_vs_tt"))
     sys.path.insert(0, str(REPO / "perf"))
     sys.path.insert(0, str(REPO / "perf" / "other512"))
@@ -275,6 +288,18 @@ def main() -> int:
             flush=True,
         )
         dump()
+
+    # 1b) Optional concurrent pre-lock barrier so all N chips enter steady state together
+    if a.barrier_dir and a.barrier_n > 1:
+        bdir = Path(a.barrier_dir)
+        bdir.mkdir(parents=True, exist_ok=True)
+        (bdir / f"ready_c{chip}").write_text(f"{os.getpid()}\n")
+        t_b = time.perf_counter()
+        while len(list(bdir.glob("ready_c*"))) < a.barrier_n:
+            if time.perf_counter() - t_b > 300.0:
+                break
+            time.sleep(0.2)
+        rec["barrier_wait_s"] = round(time.perf_counter() - t_b, 2)
 
     # 2) Acquire timing lock for steady window
     lock_fh = None

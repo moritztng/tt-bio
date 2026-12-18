@@ -112,6 +112,7 @@ from tt_bio.host_controller import (
 from tt_bio.energy import DEFAULT_ENERGY_SAMPLE_HZ, PowerProfiler
 from tt_bio.progress import DebugDisplay, NullDisplay, ProgressDisplay
 from tt_bio.runtime import (
+    CPU_AFFINITY_MODES,
     P300_SUBSYSTEMS,
     bind_host_threads,
     build_local_workers,
@@ -120,6 +121,8 @@ from tt_bio.runtime import (
     mpi_env_warning,
     detect_tenstorrent_devices,
     discover_jobs,
+    plan_worker_cpu_affinity,
+    tt_bdf_to_index,
 )
 from tt_bio.worker import (SHARED_OUTPUT_PREFIX, prefetch_msas, read_worker_capture,
                             run_worker_loop)
@@ -1419,7 +1422,15 @@ def _warn_conflicting_mpi_env() -> list[str]:
     return found
 
 
-def _local_workers(accelerator: str, num_devices: int, device_ids: str | None, max_workers: int) -> list:
+def _local_workers(
+    accelerator: str,
+    num_devices: int,
+    device_ids: str | None,
+    max_workers: int,
+    *,
+    cpu_affinity: str = "auto",
+    pin_single: bool = False,
+) -> list:
     """Build a list of WorkerSlot objects covering this host's accelerators."""
     if accelerator != "tenstorrent":
         return build_local_workers(accelerator, [object()], [0])
@@ -1434,12 +1445,23 @@ def _local_workers(accelerator: str, num_devices: int, device_ids: str | None, m
         )
     workers = build_local_workers("tenstorrent", [object()] * len(devices), devices)
     assigns = _build_worker_device_assignments([int(w.device_id) for w in workers])
+    dev_ids = [int(w.device_id) for w in workers]
+    should_pin = (
+        cpu_affinity != "none"
+        and (
+            cpu_affinity != "auto"
+            or len(workers) > 1
+            or (pin_single and len(tt_bdf_to_index()) > 1)
+        )
+    )
+    aff_plan = plan_worker_cpu_affinity(dev_ids, mode=cpu_affinity) if should_pin else {}
     return [
         replace(
             w,
             visible_devices=str(assigns[int(w.device_id)]["visible_devices"]),
             logical_device_id=int(assigns[int(w.device_id)]["logical_device_id"]),
             mesh_graph_descriptor=assigns[int(w.device_id)].get("mesh_graph_descriptor"),
+            cpu_affinity=aff_plan.get(int(w.device_id)),
         )
         for w in workers
     ]
@@ -2767,10 +2789,14 @@ def _prune_weights(rows, root, yes: bool) -> None:
 @click.option("--accelerator", type=click.Choice(["gpu", "cpu", "tenstorrent"]), default="tenstorrent")
 @click.option("--num_devices", default=0, type=int, help="Number of TT devices to use (0=all available)")
 @click.option("--device_ids", default=None, type=str, help="Comma-separated TT device IDs to use")
+@click.option("--cpu-affinity", "cpu_affinity", type=click.Choice(list(CPU_AFFINITY_MODES)),
+              default="auto", show_default=True,
+              help="Per-chip host CPU affinity policy (auto=ccd, spreads workers across NUMA/L3 CCD domains; none=unpinned).")
 @click.option("--debug", is_flag=True, help="Do not suppress worker output")
-def worker_cmd(connect, accelerator, num_devices, device_ids, debug):
+def worker_cmd(connect, accelerator, num_devices, device_ids, cpu_affinity, debug):
     """Serve a controller with a worker per local chip, respawning any that dies."""
-    workers = _local_workers(accelerator, num_devices, device_ids, max_workers=10_000)
+    workers = _local_workers(accelerator, num_devices, device_ids, max_workers=10_000,
+                             cpu_affinity=cpu_affinity, pin_single=True)
     click.echo(f"Connecting {len(workers)} worker{'s' if len(workers) != 1 else ''} to {connect}")
     if accelerator == "tenstorrent":
         click.echo(f"  Devices: {[int(w.device_id) for w in workers]}")
@@ -2791,13 +2817,16 @@ def worker_cmd(connect, accelerator, num_devices, device_ids, debug):
 @click.option("--accelerator", type=click.Choice(["gpu", "cpu", "tenstorrent"]), default="tenstorrent")
 @click.option("--num_devices", default=0, type=int, help="Local devices to serve with (0=all). Ignored with --no-local-workers.")
 @click.option("--device_ids", default=None, type=str, help="Comma-separated TT device IDs to use locally")
+@click.option("--cpu-affinity", "cpu_affinity", type=click.Choice(list(CPU_AFFINITY_MODES)),
+              default="auto", show_default=True,
+              help="Per-chip host CPU affinity policy for local workers (auto=ccd, none=unpinned).")
 @click.option("--no-local-workers", "no_local_workers", is_flag=True,
               help="Start no workers; the caller starts them with `tt-bio worker --connect`, "
                    "for example to own each chip's worker itself.")
 @click.option("--state-dir", default=None, type=click.Path(),
               help="Where to keep the controller's SQLite state (default: a temp dir, discarded on exit).")
 @click.option("--debug", is_flag=True, help="Do not suppress local worker output")
-def controller_cmd(port, lease_s, max_leases, accelerator, num_devices, device_ids, no_local_workers, state_dir, debug):
+def controller_cmd(port, lease_s, max_leases, accelerator, num_devices, device_ids, cpu_affinity, no_local_workers, state_dir, debug):
     """Run a persistent controller for this host's chips.
 
     Starts the scheduler on 127.0.0.1 and, unless --no-local-workers, a worker
@@ -2826,7 +2855,8 @@ def controller_cmd(port, lease_s, max_leases, accelerator, num_devices, device_i
     workers, procs = [], []
     if not no_local_workers:
         try:
-            workers = _local_workers(accelerator, num_devices, device_ids, max_workers=10_000)
+            workers = _local_workers(accelerator, num_devices, device_ids, max_workers=10_000,
+                                     cpu_affinity=cpu_affinity, pin_single=True)
         except RuntimeError as exc:
             click.secho(f"No local workers ({exc}); coordinator-only.", fg="yellow")
         if workers:
@@ -4021,6 +4051,9 @@ def _resolve_msa_default(model, use_msa_server, msa_db_path, msa_endpoint,
                    "predicts side by side on one host — each would otherwise size its "
                    "thread pools to every core and they would fight for the CPU. Use "
                    "cores//concurrent-predicts.")
+@click.option("--cpu-affinity", "cpu_affinity", type=click.Choice(list(CPU_AFFINITY_MODES)),
+              default="auto", show_default=True,
+              help="Per-chip host CPU affinity policy for multi-card local runs (auto=ccd on >=2 workers, none=unpinned).")
 @click.option("--fast", is_flag=True, help="Use block-fp8 for some operations (slightly lower precision, faster)")
 @click.option("--diffusion_precision", type=click.Choice(["fp32", "bf16"]), default=None,
               help="(Protenix) Precision of the diffusion module. fp32 (default) matches the "
@@ -4068,7 +4101,7 @@ def predict(data, out_dir, cache, checkpoint, accelerator, recycling_steps, samp
             method, max_msa_seqs, subsample_msa, num_subsampled_msa, no_kernels, trace, diffusion_trace,
             use_tfg_guidance, trunk_cache, write_pae, contact_cutoff, write_pde, write_embeddings, heads, affinity_mw_correction,
             sampling_steps_affinity, diffusion_samples_affinity, affinity_checkpoint,
-            num_devices, device_ids, host_threads, fast, diffusion_precision, debug, log,
+            num_devices, device_ids, host_threads, cpu_affinity, fast, diffusion_precision, debug, log,
             report_energy, energy_sample_hz, energy_metric, controller, run_id, owner, model, **search_tools):
     """Run structure prediction.
 
@@ -4366,7 +4399,8 @@ def predict(data, out_dir, cache, checkpoint, accelerator, recycling_steps, samp
                                              struct_dir=struct_dir, model=model, debug=debug, log=log, run_id=run_id)
             _exit_for_failed_jobs(failed + len(refused), total, results_path)
             return
-        workers = _local_workers("tenstorrent", num_devices, device_ids, max_workers=max(len(jobs), 1))
+        workers = _local_workers("tenstorrent", num_devices, device_ids, max_workers=max(len(jobs), 1),
+                                 cpu_affinity=cpu_affinity)
         _cap_worker_threads(len(workers), host_threads)
         failed = _dispatch_run(run_payload, workers, total=len(jobs), results_path=results_path,
                                struct_dir=struct_dir, model=model, debug=debug, log=log)
@@ -4508,6 +4542,7 @@ def predict(data, out_dir, cache, checkpoint, accelerator, recycling_steps, samp
     workers = _local_workers(
         "tenstorrent" if use_tt else accelerator,
         num_devices, device_ids, max_workers=max(len(jobs), 1),
+        cpu_affinity=cpu_affinity,
     )
     devices = [int(w.device_id) for w in workers if w.accelerator == "tenstorrent"]
     _cap_worker_threads(len(workers), host_threads)

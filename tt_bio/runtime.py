@@ -265,6 +265,7 @@ class WorkerSlot:
     visible_devices: str | None = None
     logical_device_id: int = 0
     mesh_graph_descriptor: str | None = None
+    cpu_affinity: tuple[int, ...] | None = None
 
     @property
     def label(self) -> str:
@@ -400,6 +401,298 @@ def umd_index_to_dev_node() -> dict[int, int]:
 def dev_node_to_umd_index() -> dict[int, int]:
     """``/dev/tenstorrent/N`` node number -> UMD device index."""
     return {node: idx for idx, node in umd_index_to_dev_node().items()}
+
+
+CPU_AFFINITY_MODES = ("auto", "ccd", "corepair", "none")
+_CPU_SYSFS = "/sys/devices/system/cpu"
+
+
+def _parse_cpulist(spec: str) -> list[int]:
+    """Parse a Linux sysfs CPU list like ``0-3,32-35`` into sorted unique CPU ids."""
+    cpus: set[int] = set()
+    for part in spec.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if "-" in part:
+            lo, hi = part.split("-", 1)
+            cpus.update(range(int(lo), int(hi) + 1))
+        else:
+            cpus.add(int(part))
+    return sorted(cpus)
+
+
+def _online_cpus(cpu_sysfs: str = _CPU_SYSFS) -> set[int]:
+    """Online logical CPU ids from sysfs, or empty set when unavailable."""
+    try:
+        return set(_parse_cpulist(Path(cpu_sysfs, "online").read_text()))
+    except (OSError, ValueError):
+        return set()
+
+
+def tt_device_numa_nodes(sysfs: str | None = None) -> dict[int, int]:
+    """UMD device index -> PCIe NUMA node (>= 0) from sysfs.
+
+    Omits chips whose ``numa_node`` reads ``-1`` (NPS1 / single-domain or unspecified).
+    """
+    sysfs = sysfs or _SYSFS_CLASS
+    by_bdf = tt_bdf_to_index()
+    out: dict[int, int] = {}
+    for entry in glob.glob(f"{sysfs}/tenstorrent!*/device"):
+        real = os.path.realpath(entry)
+        bdf = os.path.basename(real).lower()
+        idx = by_bdf.get(bdf)
+        if idx is None:
+            continue
+        try:
+            node = int(Path(real, "numa_node").read_text().strip())
+        except (OSError, ValueError):
+            continue
+        if node >= 0:
+            out[idx] = node
+    return out
+
+
+def host_cpu_topology(
+    allowed_cpus: set[int] | None = None,
+    *,
+    cpu_sysfs: str = _CPU_SYSFS,
+) -> dict[int, list[list[tuple[int, ...]]]]:
+    """Discover physical CPU cores grouped by NUMA node and L3/CCD cache domain.
+
+    Returns ``{numa_node: [domain_0_cores, domain_1_cores, ...]}`` where each
+    core is a sorted tuple of SMT sibling logical CPUs within ``allowed_cpus``.
+    Reads Linux sysfs only (no ``numactl`` or ``lscpu`` dependency) and falls
+    back cleanly to a single node/domain when sysfs is absent.
+    """
+    if allowed_cpus is None:
+        if hasattr(os, "sched_getaffinity"):
+            allowed = set(os.sched_getaffinity(0))
+        else:
+            allowed = set(range(os.cpu_count() or 1))
+    else:
+        allowed = set(allowed_cpus)
+    if not allowed:
+        return {}
+
+    # (numa, l3_key) -> set of canonical core sibling tuples
+    grouped: dict[tuple[int, str], set[tuple[int, ...]]] = {}
+    for cpu in sorted(allowed):
+        cdir = Path(cpu_sysfs, f"cpu{cpu}")
+        numa = 0
+        try:
+            nodes = [int(p.name[4:]) for p in cdir.glob("node[0-9]*") if p.name[4:].isdigit()]
+            if nodes:
+                numa = min(nodes)
+        except OSError:
+            pass
+
+        l3_key: str | None = None
+        l3_path = cdir / "cache" / "index3" / "shared_cpu_list"
+        try:
+            if l3_path.exists():
+                l3_key = l3_path.read_text().strip()
+            else:
+                idxs = sorted(
+                    (int(p.name[5:]), p / "shared_cpu_list")
+                    for p in (cdir / "cache").glob("index[0-9]*")
+                    if p.name[5:].isdigit() and (p / "shared_cpu_list").exists()
+                )
+                if idxs:
+                    l3_key = idxs[-1][1].read_text().strip()
+        except OSError:
+            l3_key = None
+        if not l3_key:
+            try:
+                l3_key = f"pkg:{(cdir / 'topology' / 'physical_package_id').read_text().strip()}"
+            except OSError:
+                l3_key = f"node:{numa}"
+
+        try:
+            sibs = tuple(c for c in _parse_cpulist((cdir / "topology" / "thread_siblings_list").read_text())
+                         if c in allowed)
+        except (OSError, ValueError):
+            sibs = (cpu,)
+        if not sibs:
+            sibs = (cpu,)
+        grouped.setdefault((numa, l3_key), set()).add(sibs)
+
+    by_numa: dict[int, list[list[tuple[int, ...]]]] = {}
+    for (numa, _l3), cores in grouped.items():
+        by_numa.setdefault(numa, []).append(sorted(cores))
+    for numa in by_numa:
+        by_numa[numa].sort(key=lambda dom: dom[0][0])
+    return dict(sorted(by_numa.items()))
+
+
+def _chunk_cores(
+    domains: list[list[tuple[int, ...]]],
+    cores_per_chip: int,
+    spread_domains: bool,
+) -> list[tuple[int, ...]]:
+    """Build disjoint CPU-set chunks of ``cores_per_chip`` physical cores.
+
+    When ``spread_domains`` is True (``ccd`` mode), consecutive chip slots are
+    interleaved round-robin across L3/CCD domains so co-resident workers spread
+    across separate L3 caches while each multi-core worker's own cores stay
+    inside one L3 domain whenever possible.
+    """
+    if not domains:
+        return []
+    k = max(1, cores_per_chip)
+    if not spread_domains:
+        flat = sorted(c for dom in domains for c in dom)
+        if not flat:
+            return []
+        chunks = []
+        for i in range(0, len(flat), k):
+            grp = flat[i:i + k]
+            if len(grp) == k or not chunks:
+                chunks.append(tuple(sorted(cpu for core in grp for cpu in core)))
+        return chunks
+
+    per_dom: list[list[tuple[int, ...]]] = []
+    leftovers: list[tuple[int, ...]] = []
+    for dom in domains:
+        dchunks = []
+        full = (len(dom) // k) * k
+        for i in range(0, full, k):
+            dchunks.append(tuple(sorted(cpu for core in dom[i:i + k] for cpu in core)))
+        if full < len(dom):
+            leftovers.extend(dom[full:])
+        if dchunks:
+            per_dom.append(dchunks)
+
+    out: list[tuple[int, ...]] = []
+    if per_dom:
+        max_len = max(len(d) for d in per_dom)
+        for i in range(max_len):
+            for d in per_dom:
+                if i < len(d):
+                    out.append(d[i])
+    for i in range(0, len(leftovers), k):
+        grp = leftovers[i:i + k]
+        if len(grp) == k or not out:
+            out.append(tuple(sorted(cpu for core in grp for cpu in core)))
+    return out
+
+
+def plan_worker_cpu_affinity(
+    device_ids: list[int],
+    *,
+    mode: str = "auto",
+    total_devices: int | None = None,
+    allowed_cpus: set[int] | None = None,
+    topology: dict[int, list[list[tuple[int, ...]]]] | None = None,
+    device_numa: dict[int, int] | None = None,
+) -> dict[int, tuple[int, ...]]:
+    """Plan a deterministic, disjoint per-chip CPU affinity map.
+
+    Modes:
+      - ``none``: return ``{}`` (leave OS scheduling untouched).
+      - ``corepair``: bind each chip to its NUMA-local physical core slot in
+        ascending core order (on a 32-core / 64-thread Galaxy, chip ``k`` -> ``(k, k+32)``).
+      - ``ccd``: round-robin interleave physical core slots across L3/CCD
+        domains within each chip's PCIe NUMA node. Using host-global chip
+        indices makes independent single-chip processes on the same host
+        collision-free while spreading any subset of chips across L3 caches.
+      - ``auto``: resolves to ``ccd``.
+    """
+    if mode not in CPU_AFFINITY_MODES:
+        raise ValueError(f"Unknown cpu affinity mode '{mode}' (choose from {', '.join(CPU_AFFINITY_MODES)})")
+    if mode == "none" or not device_ids:
+        return {}
+
+    eff_mode = "ccd" if mode == "auto" else mode
+    topo = host_cpu_topology(allowed_cpus) if topology is None else topology
+    if not topo:
+        return {}
+
+    if total_devices is None:
+        detected = len(tt_bdf_to_index()) or len(glob.glob("/dev/tenstorrent/[0-9]*"))
+        n_host = max(detected, max(device_ids) + 1)
+    else:
+        n_host = max(int(total_devices), max(device_ids) + 1)
+
+    dev_numa = tt_device_numa_nodes() if device_numa is None else device_numa
+    avail_nodes = sorted(topo)
+    chips_by_node: dict[int, list[int]] = {n: [] for n in avail_nodes}
+    for d in range(n_host):
+        node = dev_numa.get(d)
+        if node in chips_by_node:
+            chips_by_node[node].append(d)
+        else:
+            # Spread chips without a specific NUMA node evenly across nodes.
+            target = avail_nodes[(d * len(avail_nodes)) // max(1, n_host)]
+            chips_by_node[target].append(d)
+
+    requested = set(device_ids)
+    plan: dict[int, tuple[int, ...]] = {}
+    spread = eff_mode == "ccd"
+    for node, node_chips in chips_by_node.items():
+        if not node_chips:
+            continue
+        domains = topo[node]
+        n_cores = sum(len(dom) for dom in domains)
+        if n_cores == 0:
+            continue
+        cores_per_chip = max(1, n_cores // len(node_chips))
+        chunks = _chunk_cores(domains, cores_per_chip, spread_domains=spread)
+        if not chunks:
+            continue
+        for rank, chip in enumerate(node_chips):
+            if chip in requested:
+                plan[chip] = chunks[rank % len(chunks)]
+    return plan
+
+
+def apply_cpu_affinity(cpus: tuple[int, ...] | list[int] | set[int] | None) -> tuple[int, ...]:
+    """Pin the current process to ``cpus`` (best-effort on Linux); return resulting affinity."""
+    if not hasattr(os, "sched_getaffinity"):
+        return ()
+    if cpus:
+        try:
+            os.sched_setaffinity(0, set(cpus))
+        except OSError:
+            pass
+    try:
+        return tuple(sorted(os.sched_getaffinity(0)))
+    except OSError:
+        return ()
+
+
+def apply_device_cpu_affinity(
+    device_id: int,
+    *,
+    mode: str = "auto",
+    total_devices: int | None = None,
+    respect_existing: bool = True,
+    cpu_sysfs: str = _CPU_SYSFS,
+) -> tuple[int, ...]:
+    """Pin a single-chip process to its topology-aware CPU set.
+
+    When ``mode == 'auto'`` and ``respect_existing`` is True, an external pin
+    (e.g. ``taskset`` or a cgroup cpuset narrower than the host's online CPUs)
+    is left intact so operator overrides always win.
+    """
+    if not hasattr(os, "sched_getaffinity"):
+        return ()
+    current = set(os.sched_getaffinity(0))
+    if mode == "none":
+        return tuple(sorted(current))
+    if mode == "auto" and respect_existing:
+        online = _online_cpus(cpu_sysfs)
+        if online and current < online:
+            return tuple(sorted(current))
+    topo = host_cpu_topology(current, cpu_sysfs=cpu_sysfs)
+    plan = plan_worker_cpu_affinity(
+        [int(device_id)],
+        mode=mode,
+        total_devices=total_devices,
+        allowed_cpus=current,
+        topology=topo,
+    )
+    return apply_cpu_affinity(plan.get(int(device_id)))
 
 
 def visible_device_indices(visible: str) -> list[int]:
