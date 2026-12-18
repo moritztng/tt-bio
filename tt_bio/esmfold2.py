@@ -240,12 +240,13 @@ class PairUpdateBlock(Module):
         # tri_mul_out = outgoing (ending=False); tri_mul_in = incoming (ending=True).
         self.tri_out = TriangleMultiplication(
             False, _remap_trimul(sd, "tri_mul_out._engine"), compute_kernel_config,
-            gated_move=True, mask01=True,
+            gated_move=True,
         )
         self.tri_in = TriangleMultiplication(
             True, _remap_trimul(sd, "tri_mul_in._engine"), compute_kernel_config,
-            gated_move=True, mask01=True,
+            gated_move=True,
         )
+        self.tri_out.mask01 = self.tri_in.mask01 = True
         self.transition = SwiGLUFFN(
             _remap_transition(sd), compute_kernel_config, fuse_swiglu=True
         )
