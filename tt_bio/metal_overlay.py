@@ -469,8 +469,8 @@ def blackhole_host() -> bool:
 def ensure_bh_overlay() -> Path | None:
     """The Blackhole overlay (``bh_dram_read_split``, ``fw_clock_gating``) on a Blackhole host. Returns the overlay,
     or None when not applied."""
-    want = tuple(name for name, flag in (("bh_dram_read_split", "TT_BIO_BH_DRAM_READ_SPLIT"),
-                                         ("fw_clock_gating", "TT_BIO_BH_CLOCK_GATING")) if env_flag(flag, True))
+    want = tuple(name for name, on in (("bh_dram_read_split", env_flag("TT_BIO_BH_DRAM_READ_SPLIT", True)),
+                                       ("fw_clock_gating", env_flag("TT_BIO_BH_CLOCK_GATING", True))) if on)
     if not want:
         return None
     if "TT_METAL_RUNTIME_ROOT" in os.environ and "TT_BIO_METAL_OVERLAY" not in os.environ:
