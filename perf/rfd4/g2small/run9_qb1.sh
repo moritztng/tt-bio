@@ -9,7 +9,11 @@ PY="/home/ttuser/tt-bio-dev/env/bin/python"
 WEIGHTS="/home/ttuser/rfd4-bundle"
 
 mkdir -p "$OUT"
+export PATH="$HOME/.local/bin:/home/ttuser/.tenstorrent-venv/bin:/home/ttuser/tt-bio-dev/env/bin:$PATH"
 export TT_VISIBLE_DEVICES="$CARD"
+export TT_BIO_LEASE_CARDS="$CARD"
+export TT_BIO_LEASE_HOLDER="worker:rfn-bh-small-r9"
+export TT_BIO_LEASE_TIMEOUT="${TT_BIO_LEASE_TIMEOUT:-1500}"
 export TT_METAL_WATCHER_DISABLE=1
 export OMP_NUM_THREADS=1
 export MKL_NUM_THREADS=1
