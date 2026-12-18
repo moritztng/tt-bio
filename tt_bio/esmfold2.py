@@ -56,6 +56,15 @@ from tt_bio.addcmul_at import addcmul_at
 
 _ROW = lambda x: x.reshape(1, -1)
 
+
+def _lin4d(lin, x, w, bias=None, **kw):
+    """Flatten a [1, L, L, C] pair linear to [1, 1, L*L, C] under ef2_conf_flat."""
+    if lever("ef2_conf_flat") and len(x.shape) == 4 and int(x.shape[0]) == 1 and int(x.shape[1]) > 1:
+        d = [int(v) for v in x.shape]
+        y = lin(ttnn.reshape(x, (1, 1, d[1] * d[2], d[3])), w, bias=bias, **kw)
+        return ttnn.reshape(y, (1, d[1], d[2], int(y.shape[-1])))
+    return lin(x, w, bias=bias, **kw)
+
 _DTYPE = ttnn.bfloat16  # activation dtype for the diffusion / encoders
 
 # Cache step-invariant diffusion quantities (pair_bias from z, atom conditioning
@@ -229,11 +238,11 @@ class PairUpdateBlock(Module):
         # tri_mul_out = outgoing (ending=False); tri_mul_in = incoming (ending=True).
         self.tri_out = TriangleMultiplication(
             False, _remap_trimul(sd, "tri_mul_out._engine"), compute_kernel_config,
-            gated_move=True,
+            gated_move=True, mask01=True,
         )
         self.tri_in = TriangleMultiplication(
             True, _remap_trimul(sd, "tri_mul_in._engine"), compute_kernel_config,
-            gated_move=True,
+            gated_move=True, mask01=True,
         )
         self.transition = SwiGLUFFN(
             _remap_transition(sd), compute_kernel_config, fuse_swiglu=True
@@ -467,7 +476,7 @@ class AttentionPairBias(Module):
         z_norm = ttnn.layer_norm(
             z, weight=self.pair_norm_w, bias=self.pair_norm_b, epsilon=1e-5, compute_kernel_config=ck
         )
-        pb = self._lin(z_norm, self.pair_bias_w, memory_config=ttnn.DRAM_MEMORY_CONFIG)  # [B, L, L, H], cached
+        pb = _lin4d(self._lin, z_norm, self.pair_bias_w, memory_config=ttnn.DRAM_MEMORY_CONFIG)  # [B, L, L, H], cached
         ttnn.deallocate(z_norm)
         pair_bias = ttnn.permute(pb, (0, 3, 1, 2))  # [B, H, L, L]
         ttnn.deallocate(pb)
@@ -564,8 +573,10 @@ class DiffusionTransformerModel(Module):
                               up(torch.cat(gw, 1)), up(torch.cat(gb).reshape(1, -1)))
         w_sc, b_sc, w_sh, w_g, b_g = self._shoist_w
         s_hat = ttnn.layer_norm(s, epsilon=1e-5, compute_kernel_config=self.compute_kernel_config)
-        out = (self._lin(s_hat, w_sc, b_sc, activation="sigmoid"), self._lin(s_hat, w_sh),
-               self._lin(s, w_g, b_g, activation="sigmoid"))
+        dram = ttnn.DRAM_MEMORY_CONFIG
+        out = (self._lin(s_hat, w_sc, b_sc, activation="sigmoid", memory_config=dram),
+               self._lin(s_hat, w_sh, memory_config=dram),
+               self._lin(s, w_g, b_g, activation="sigmoid", memory_config=dram))
         ttnn.deallocate(s_hat)
         return out
 
@@ -662,12 +673,12 @@ class TransitionLayer(Module):
         ck = self.compute_kernel_config
         lin = self._lin
         xn = ttnn.layer_norm(x, weight=self.norm_w, bias=self.norm_b, epsilon=1e-5, compute_kernel_config=ck)
-        a = lin(xn, self.a_w)
-        b = lin(xn, self.b_w)
+        a = _lin4d(lin, xn, self.a_w)
+        b = _lin4d(lin, xn, self.b_w)
         ttnn.deallocate(xn)
         gated = ttnn.multiply(ttnn.silu(a), b)
         ttnn.deallocate(a); ttnn.deallocate(b)
-        out = lin(gated, self.out_w)
+        out = _lin4d(lin, gated, self.out_w)
         ttnn.deallocate(gated)
         return out
 
@@ -747,7 +758,7 @@ class DiffusionConditioningModel(Module):
         finally:
             ttnn.deallocate(zc)
         try:
-            return self._lin(zn, self.z_proj_w)
+            return _lin4d(self._lin, zn, self.z_proj_w)
         finally:
             ttnn.deallocate(zn)
 
@@ -1079,9 +1090,9 @@ class SWAAtomBlock(Module):
         self._mod = None       # cached adaLN modulation chunks (see __call__)
         self._mod_src = None   # identity of the conditioning c_l they were built from
 
-    def _modulate(self, x, scale, shift):
+    def _modulate(self, x, scale1, shift):
         ck = self.compute_kernel_config
-        return ttnn.add(ttnn.multiply(_rms_norm(x, ck), ttnn.add(scale, 1.0)), shift)
+        return ttnn.add(ttnn.multiply(_rms_norm(x, ck), scale1), shift)
 
     def __call__(self, x, c_l, cos, sin, attn_mask, valid=None):
         ck = self.compute_kernel_config
@@ -1100,6 +1111,9 @@ class SWAAtomBlock(Module):
             mod = lin(ttnn.silu(c_l), self.adaln_w, memory_config=ttnn.DRAM_MEMORY_CONFIG)  # [B,N,6d], cached
             sa, ca, ga, sf, cf, gf = ttnn.chunk(mod, 6, dim=-1)
             ttnn.deallocate(mod)
+            ca1 = ttnn.add(ca, 1.0); ttnn.deallocate(ca)
+            cf1 = ttnn.add(cf, 1.0); ttnn.deallocate(cf)
+            ca, cf = ca1, cf1
             self._mod = (sa, ca, ga, sf, cf, gf)
             self._mod_src = c_l
 
@@ -2238,9 +2252,11 @@ class StructureHead(TorchWrapper):
         # only happens where B·L² fits the budget, so that costs at most one
         # L≈390 pair conditioning.
         if multiplicity > 1:
+            bcast_z = lever("dit_qkvf")
             rep = lambda v: (ttnn.repeat(v, [multiplicity] + [1] * (len(v.shape) - 1))
                              if isinstance(v, ttnn.Tensor) else v)
-            dmm._ctx = {k: rep(v) for k, v in self._base.items()}
+            dmm._ctx = {k: (v if bcast_z and k in ("z", "key_mask") else rep(v))
+                        for k, v in self._base.items()}
             ref_mask = ref_mask.repeat(multiplicity, 1)
 
         def denoise(x_noisy, t_hat):
@@ -2261,8 +2277,8 @@ class StructureHead(TorchWrapper):
             return sample_structure(denoise, N, ref_mask, steps=steps,
                                     sigma_data=sigma, seed=seed)
         finally:
-            self._release_trace()
             if dmm._ctx is not self._base:
+                self._release_trace()
                 # the replicas, not what they share with the base (the SWAWindow is batched in place)
                 dmm._ctx = {k: v for k, v in dmm._ctx.items() if v is not self._base.get(k)}
                 dmm.release_cache()
@@ -2287,7 +2303,7 @@ class StructureHead(TorchWrapper):
             tr = None
         if tr is None:
             self._eager_steps = getattr(self, "_eager_steps", 0) + 1
-            if self._eager_steps > 2 and DIFFUSION_TRACE and trace_region_size() > 0:
+            if self._eager_steps > 1 and DIFFUSION_TRACE and trace_region_size() > 0:
                 tr = self._capture_step(n_raw, r_input, key)
             if tr is None:
                 DIFFUSION_TRACE_STATS[1] += 1
@@ -2332,6 +2348,7 @@ class StructureHead(TorchWrapper):
             ttnn.deallocate(tr[k])
 
     def release(self):
+        self._release_trace()
         self.module._ctx = getattr(self, "_base", {}) or {}
         self.module.release_cache()
         self._base = self._ref_mask = None
@@ -2352,7 +2369,7 @@ class DistogramHead(Module):
         self.b = self.torch_to_tt("bias", transform=_ROW)
 
     def __call__(self, z: ttnn.Tensor) -> ttnn.Tensor:
-        return self._lin(z, self.w, bias=self.b)
+        return _lin4d(self._lin, z, self.w, bias=self.b)
 
 
 class DistogramHeadModel(TorchWrapper):

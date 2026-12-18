@@ -1019,7 +1019,7 @@ T2_BLOCK = {(12, 12): (2, 12, 1, 2, 1), (8, 12): (2, 12, 1, 2, 1)}
 # (kt, nt) keys whose plain-form T2 reads Wp, gamma and beta on one core and multicasts them (reader_ln /
 # reader_moved T2MCAST, common/weight_mcast.hpp) instead of every core pulling the same 228 KB: RFD4's tail.
 # Same bytes in the same CBs, bit-identical. A/B knob (stack_ab --base-set "trimul_tail.T2_MCAST=set()").
-T2_MCAST = {(8, 12), (4, 4)}
+T2_MCAST = {(8, 12), (4, 4), (8, 8)}
 # T2_ZW: the plain-form T2's z read moves from the reader to the writer, which prefetches the next block's z rows
 # while compute works and then writes the block in place. Same bytes into the same CB, bit-identical. T2 is bound on
 # its reader (x, g and z on one RISC), the writer idles. Taken at T2_ZW_KEYS: c_z 320 runs a trimul call 1.011-1.017x

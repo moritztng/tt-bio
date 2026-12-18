@@ -597,7 +597,7 @@ class _ReadoutAdapter(torch.nn.Module):
         import ttnn
         if self.w is None:
             self.w = self.ftw._from_torch(self.lin.weight.detach().t().contiguous().float())
-        out = ttnn.linear(z.t, self.w, compute_kernel_config=self.ftw.compute_kernel_config)
+        out = _pair_mm(z.t, self.w, self.ftw.compute_kernel_config)
         ttnn.deallocate(z.t)
         return _DevPair(out, z.seq_len)
 
@@ -1278,7 +1278,7 @@ def _install_resident_trunk_loop(model):
                 ttnn.deallocate(b)
             n = ttnn.layer_norm(s, weight=ln_w, bias=ln_b, epsilon=norm.eps, compute_kernel_config=ck)
             ttnn.deallocate(s)
-            out = ttnn.linear(n, b_t, compute_kernel_config=ck)
+            out = _pair_mm(n, b_t, ck)
             ttnn.deallocate(n)
             # The host path pads the projection with zeros and LN(0) @ b is not zero. One multiply at the bucket
             # zeroes it; the slice and pad it replaces compiled for every length.
