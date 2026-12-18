@@ -45,8 +45,10 @@ import os
 
 import ttnn
 
-from .tenstorrent import (Module, Pairformer, accurate_softmax_site, msa_embed,
+from .tenstorrent import (Module, Pairformer, TraceScratch, accurate_softmax_site,
+                          device_generation, dram_rise, lever, msa_embed, trace_region_size,
                           triatt_sdpa_hifi_site)
+from . import ops
 from .openfold3_weights import remap_pairformer_stack, is_openbind, _sub
 
 # `m` up to this size stays on the chip for the whole trunk, up to this many tokens; past either, it
@@ -111,6 +113,158 @@ class OF3TrunkGlue(Module):
         ttnn.deallocate(sn)
         ttnn.deallocate(ds)
         return s
+
+
+class _PairformerTrace:
+    """One capture of the 48-block Pairformer, replayed for every later cycle and every later fold.
+
+    The stack is the same program in every recycle cycle and in every fold of the same token
+    bucket: the shapes and dtypes do not move, there is no host branch inside it, and a replay is
+    the captured program run on new buffer contents, so no arithmetic changes. That is the point.
+    Pass 4 measured 62.5 % of an OpenFold3 fold's main thread inside ttnn's per-op dispatch
+    wrapper with the card's clock pinned at 1350 MHz, and 192 Pairformer layer executions are
+    where that op count lives. A replay removes the dispatch; no precision lever can reach it.
+
+    Everything the captured program reads lives in buffers this cache owns, because a capture
+    records ADDRESSES, not tensors: a mask allocated per fold is a dangling address on the next
+    fold and the replay would read whatever landed there. So each call stages s, z and the two
+    masks into buffers that outlive the fold, and the captured program reads only those. The
+    staging is four DRAM copies against 48 blocks of dispatch it replaces.
+
+    Behind the `of3_trunk_trace` lever, and ungraded: it owes a digest comparison (a replay that
+    is not bit-exact is a bug, not a trade), and it holds a `TraceScratch` hole for the life of
+    the process, which is DRAM the diffusion rollout no longer has.
+    """
+
+    def __init__(self, stack):
+        self.stack = stack
+        self.traces: dict = {}
+        self.stage: dict = {}
+        self.warm: dict = {}
+        self.rise: dict = {}
+        self.failed: set = set()
+        self.scratch = None
+
+    @staticmethod
+    def wanted() -> bool:
+        """Never under a tape (a replay hands back raw outputs the tape never saw) and never
+        without a trace region reserved at device open: a run that reserved none stays eager."""
+        return lever("of3_trunk_trace") and trace_region_size() > 0 and not ops.taping()
+
+    @staticmethod
+    def _key(s, z, masks):
+        # The device generation is part of the key: a later open gets a fresh device, and a
+        # capture taken on the old one names a program that no longer exists.
+        return (device_generation(), tuple(s.shape), s.dtype, tuple(z.shape), z.dtype,
+                tuple(None if m is None else (tuple(m.shape), m.dtype) for m in masks))
+
+    def __call__(self, device, s, z, pair_mask, attn_mask):
+        if not self.wanted():
+            return self.stack(s, z, pair_mask, attn_mask, attn_mask)
+        key = self._key(s, z, (pair_mask, attn_mask))
+        if key in self.failed:
+            return self.stack(s, z, pair_mask, attn_mask, attn_mask)
+        st = self._stage(key, s, z, pair_mask, attn_mask)
+        tr = self.traces.get(key)
+        if tr is not None:
+            return self._replay(device, tr, s, z)
+        return self._eager_then_capture(device, key, st, s, z, pair_mask, attn_mask)
+
+    def _stage(self, key, s, z, pair_mask, attn_mask):
+        """This call's inputs in the buffers the captured program reads. Created on the first
+        call of a shape, refilled on every later one (including the first call of a new fold,
+        whose masks are fresh tensors at addresses the capture never saw)."""
+        st = self.stage.get(key)
+        if st is None:
+            st = self.stage[key] = {
+                "s": ttnn.clone(s), "z": ttnn.clone(z),
+                "pm": None if pair_mask is None else ttnn.clone(pair_mask),
+                "am": None if attn_mask is None else ttnn.clone(attn_mask),
+            }
+        else:
+            ttnn.copy(s, st["s"])
+            ttnn.copy(z, st["z"])
+            if pair_mask is not None:
+                ttnn.copy(pair_mask, st["pm"])
+            if attn_mask is not None:
+                ttnn.copy(attn_mask, st["am"])
+        return st
+
+    def _eager_then_capture(self, device, key, st, s, z, pair_mask, attn_mask):
+        run = lambda: self.stack(s, z, pair_mask, attn_mask, attn_mask)   # noqa: E731
+        n = self.warm[key] = self.warm.get(key, 0) + 1
+        if n < 2:
+            # Two eager calls before a capture, as RFD4's trunk does: a capture that records a
+            # lazy cache being filled replays the fill.
+            return run()
+        if key in self.rise:
+            out = run()
+        else:
+            # The size of the hole the capture needs is this call's DRAM rise, and the call had
+            # to run anyway -- so it is measured here rather than in an extra pass of its own.
+            out, self.rise[key] = dram_rise(device, run)
+        self._capture(device, key, st)
+        return out
+
+    def _capture(self, device, key, st):
+        if self.scratch is None or self.scratch.dev is not device:
+            self.scratch = TraceScratch(device)
+        need = self.rise[key] + self.rise[key] // 4 + self.scratch.CHUNK
+        held: dict = {}
+
+        def run():
+            # The blocks free what they are handed, so the program reads COPIES of the staging
+            # buffers and the buffers themselves survive every replay.
+            s_in, z_in = ttnn.clone(st["s"]), ttnn.clone(st["z"])
+            held["out"] = self.stack(s_in, z_in, st["pm"], st["am"], st["am"])
+
+        try:
+            tids = self.scratch.capture(need, max(need, 6 * need // 4), [run])
+            if tids is None:
+                raise RuntimeError(f"no DRAM hole of {need >> 20} MiB for the capture")
+        except Exception as exc:  # noqa: BLE001 -- a region too small, a program that refuses
+            # Said out loud: an arm whose capture was refused is an EAGER arm, and without this
+            # it reads in the numbers as "tracing bought nothing" and not "tracing never ran".
+            print(f"[trace] of3 pairformer: capture refused, staying eager: "
+                  f"{str(exc).splitlines()[0][:200]}", flush=True)
+            self.failed.add(key)
+            return
+        self.traces[key] = {"tid": tids[0], "out": held["out"], "stage": st}
+        print(f"[trace] of3 pairformer: captured z={tuple(st['z'].shape)} "
+              f"(hole {need >> 20} MiB), {len(self.traces)} live", flush=True)
+
+    def _replay(self, device, tr, s, z):
+        # `_stage` has already refilled the buffers the program reads. The eager path's first
+        # block frees what it was handed, so free it here too or the trunk leaks a pair a cycle.
+        ttnn.deallocate(s)
+        ttnn.deallocate(z)
+        ttnn.execute_trace(device, tr["tid"], cq_id=0, blocking=False)
+        # The capture writes the same two tensors on every replay, so the caller gets copies:
+        # the glue that reads them and the next replay that overwrites them both outlive them.
+        s_out, z_out = tr["out"]
+        return ttnn.clone(s_out), ttnn.clone(z_out)
+
+    def release(self, device):
+        """Free every capture, the buffers it reads and writes, and the hole it was taken in."""
+        for tr in self.traces.values():
+            try:
+                ttnn.release_trace(device, tr["tid"])
+            except Exception:  # noqa: BLE001 -- a closed device has released them already
+                pass
+            for t in tr["out"]:
+                if t is not None and t.is_allocated():
+                    ttnn.deallocate(t)
+        for st in self.stage.values():
+            for t in st.values():
+                if t is not None and t.is_allocated():
+                    ttnn.deallocate(t)
+        self.traces.clear()
+        self.stage.clear()
+        self.warm.clear()
+        self.rise.clear()
+        if self.scratch is not None:
+            self.scratch.release()
+            self.scratch = None
 
 
 class OF3Trunk(Module):
@@ -199,6 +353,9 @@ class OF3Trunk(Module):
             # The template site stays OFF: alone it moves the c730 ipTM from 0.67 to 0.48 (spd-of3
             # ab11t). The confidence site ships ON (openfold3_confidence.py); see there.
             tri_att_sdpa_hifi=triatt_sdpa_hifi_site("openfold3.trunk", True))
+        # One capture of the 48-block stack, replayed for the later cycles and folds. Off
+        # unless `of3_trunk_trace` is armed; see `_PairformerTrace`.
+        self.pf_trace = _PairformerTrace(self.pairformer)
         self.template = TemplateEmbedder(
             _sub(state_dict, "template_embedder"), compute_kernel_config,
             transpose_bias=tri_att_end_bias_follows_pair)
@@ -257,5 +414,6 @@ class OF3Trunk(Module):
             ttnn.deallocate(z_tmpl)
             z = self.msa_module(m, z, pair_mask, attn_mask)[1]   # device 4-block MSA module (degraded z); m reused next cycle
             s = self.glue.glue_s(s, s_init)              # device s-glue
-            s, z = self.pairformer(s, z, pair_mask, attn_mask, attn_mask)  # device 48-block Pairformer
+            # device 48-block Pairformer, replayed from a capture under `of3_trunk_trace`
+            s, z = self.pf_trace(self.device, s, z, pair_mask, attn_mask)
         return s, z

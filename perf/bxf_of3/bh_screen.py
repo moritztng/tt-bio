@@ -250,6 +250,12 @@ def main() -> None:
     base_f = _launch_arm("base_fast", out_dir, fast=True, repeat=args.repeat)
     ref_fast_s = base_f.get("wall_median_s", 99.0) if base_f.get("status") == "ok" else 99.0
 
+    # 1b. Trunk trace replay: the pass-4 profile's own lever (62.5 % of MainThread is ttnn's
+    #     dispatch wrapper). Captures on the cold fold, so every timed fold replays all 4 cycles.
+    #     Its digest must equal the baseline's -- a replay that is not bit-exact is a bug.
+    _launch_arm("n_trunk_trace", out_dir, fast=False, levers="+of3_trunk_trace", repeat=args.repeat)
+    _launch_arm("f_trunk_trace", out_dir, fast=True, levers="+of3_trunk_trace", repeat=args.repeat)
+
     # 2. Grouped lever screens on top of --fast
     results: dict[str, dict] = {}
     for name, spec, extra_env in FAST_GROUP_ARMS:
