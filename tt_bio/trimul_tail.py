@@ -2383,6 +2383,7 @@ T1_B8_CBS = (2, 21, 24, 25)       # a / b on their way out and the gather stagin
 # trimul_t1g8: g_out (c_19 and the DRAM tensor) bfp8 at RFD4's key, Mol-1's c_z 320 / 448 keys and Protenix-v2's
 # c_z 256 (whichever model turns the lever on); T1_G8 forces it on for the benches.
 T1_G8 = False
+T1_GRID_OVERRIDE = None   # a probe sets a (rows, cols) grid here to replace the planned one
 T1_G8_KEYS = {(12, 16, 12), (10, 20, 10), (14, 28, 14), (8, 16, 8), (12, 24, 12)}
 # Boltz-2's trunk key (4, 8, 4) (c_z 128, hidden 128, g_out 128) is deliberately NOT here. Priced on the S1 + S4
 # normal stack at 512 tokens on a p300c chip, 11 x 10 grid, AICLK 1331-1343: 8.650 s a warm fold with the lever on
@@ -2772,7 +2773,7 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
     w8 = bool(t1_w8(wpT, wgT, wgo))
     pkey = (int(x.shape[-1]) // TILE, 2 * C // TILE, int(wgo.shape[-1]) // TILE)
     groups, il = t1_plan(pkey, w8)
-    base_grid = tuple(T1_GRID_OVERRIDE) if globals().get("T1_GRID_OVERRIDE") else grid
+    base_grid = tuple(T1_GRID_OVERRIDE) if T1_GRID_OVERRIDE else grid
     from .tenstorrent import is_wormhole
     g8 = bool(g8 or T1_G8) and pkey in T1_G8_KEYS
     sp_sig = _sigpoly(True, allow_lut2z=True)
