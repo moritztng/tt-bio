@@ -23,11 +23,14 @@ export TT_METAL_WATCHER_DISABLE=1
 export OMP_NUM_THREADS=4
 export OPENBLAS_NUM_THREADS=4
 export MKL_NUM_THREADS=4
+# The booking board is advisory: a fleet row can hold a chip it did not book, and the default 120 s
+# lease wait killed two Grade 1 attempts. Wait the holder out instead of losing the leg.
+export TT_BIO_LEASE_TIMEOUT="${TT_BIO_LEASE_TIMEOUT:-1500}"
 
 stamp() { date -u +"%Y-%m-%dT%H:%M:%SZ"; }
 WINDOW_S="${WINDOW_S:-5400}"
 DEADLINE="${DEADLINE:-$(( $(date +%s) + WINDOW_S - 180 ))}"
-LEG_S="${LEG_S:-700}"
+LEG_S="${LEG_S:-700}"  # plus up to TT_BIO_LEASE_TIMEOUT of lease wait inside the leg
 room() { [ $(( DEADLINE - $(date +%s) )) -ge "$1" ]; }
 echo "$(stamp) === Run 8 start host=$(hostname) card=$CARD sha=$(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null || echo synced) load=$(cut -d' ' -f1-3 /proc/loadavg) ==="
 
@@ -51,7 +54,7 @@ run_fair() {
   if [ -f "$OUT/$label.done" ]; then echo "$(stamp) [skip done] $label"; return 0; fi
   if ! room "$LEG_S"; then echo "$(stamp) [skip window] $label, $(( DEADLINE - $(date +%s) ))s left"; return 0; fi
   echo "$(stamp) [fair] $label"
-  timeout -s INT -k 60 1200 env "${envs[@]}" "$PY" "$ROOT/perf/rfd4/fair/run.py" "$@" \
+  timeout -s INT -k 60 2400 env "${envs[@]}" "$PY" "$ROOT/perf/rfd4/fair/run.py" "$@" \
     && touch "$OUT/$label.done" || echo "$(stamp) [fair] $label WARN rc=$?"
 }
 
@@ -62,7 +65,7 @@ run_gap() {
   if [ -f "$OUT/$label.done" ]; then echo "$(stamp) [skip done] $label"; return 0; fi
   if ! room 800; then echo "$(stamp) [skip window] $label, $(( DEADLINE - $(date +%s) ))s left"; return 0; fi
   echo "$(stamp) [gap_diag] $label"
-  if timeout -s INT -k 60 750 env "${COMMON_ENV[@]}" "$PY" "$ROOT/perf/rfd4/g2small/gap_diag.py" "$@"; then
+  if timeout -s INT -k 60 2000 env "${COMMON_ENV[@]}" "$PY" "$ROOT/perf/rfd4/g2small/gap_diag.py" "$@"; then
     touch "$OUT/$label.done"
   else
     echo "$(stamp) [gap_diag] $label FAILED rc=$?"
