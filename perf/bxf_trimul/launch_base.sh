@@ -63,12 +63,13 @@ case "$JOB" in
          echo "--- mol1cm $a T2_FIT_CM=$F $(date -u +%FT%TZ)"
          TT_BIO_T2_FIT_CM=$F timeout 2400 python perf/spd/bench.py --model mol1 --chip $CHIP --arm "$a:fast" --inputs ${INP:-9TH6_512} \
            --seed 101 --warm 3 --data /home/ttuser/bxf/spd-data --out $W/mol1cm/$a-c$CHIP-$(date +%H%M%S); echo "rc=$?"; done;;
-  mol1) # trimul_t1_xn8 in Mol-1's fold (its c_z 448 pairmixer runs T1 as 4 channel groups): ARMS in order, one
-       # process each, warm 3 on one 512-token input
-       for a in ${ARMS:-base xn8 xn8 base}; do L=""; [ "$a" = xn8 ] && L=":L=+trimul_t1_xn8"
-         echo "--- mol1 $a $(date -u +%FT%TZ)"
+  mol1) # lever LV (default trimul_t1_xn8) in the Mol-1 fold (its c_z 448 pairmixer runs T1 as channel groups): ARMS in
+       # order, one process each, warm 3 on one 512-token input. reach.trimul_t1_ws counts wstream's served calls.
+       LV=${LV:-trimul_t1_xn8}; O=$W/mol1; [ "$LV" != trimul_t1_xn8 ] && O=$W/mol1-$LV
+       for a in ${ARMS:-base lv lv base}; do L=""; [ "$a" != base ] && L=":L=+$LV"
+         echo "--- mol1 $a $LV $(date -u +%FT%TZ)"
          timeout 2400 python perf/spd/bench.py --model mol1 --chip $CHIP --arm "$a:fast$L" --inputs ${INP:-9TH6_512} \
-           --seed 101 --warm 3 --data /home/ttuser/bxf/spd-data --out $W/mol1/$a-c$CHIP-$(date +%H%M%S); echo "rc=$?"; done;;
+           --seed 101 --warm 3 --data /home/ttuser/bxf/spd-data --out $O/$a-c$CHIP-$(date +%H%M%S); echo "rc=$?"; done;;
   ddev2) # trimul_t1_xn8 in OpenDDE v2's fold (c_z = 512 pair: T1 plans several channel groups). Both arms arm
        # trimul_t1_c512 explicitly: this branch predates main's dd186b30b, which put it in the BH --fast set, so
        # without it T1 declines every call and the lever has nothing to act on.
