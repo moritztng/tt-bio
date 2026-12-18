@@ -109,15 +109,17 @@ for _ in range(args.repeat):
     MEMO["k"] = 0
     with clocksample.during(period=0.4) as clk:
         t0 = time.perf_counter()
-        res = one_fold() or {}
+        res = one_fold()
         ttnn.synchronize_device(dev)
         dt = time.perf_counter() - t0
+    # build_fold's one_fold returns (seconds, metrics); metrics carries plddt/ptm.
+    met = res[1] if isinstance(res, tuple) and len(res) == 2 and isinstance(res[1], dict) else (res if isinstance(res, dict) else {})
     sclk = clk.summary() if hasattr(clk, "summary") else {}
     s0 = next(iter(sclk.values())) if sclk else {}
     cifs = sorted(struct_dir.glob("*.cif"))
     dig = hashlib.sha256(cifs[0].read_bytes()).hexdigest()[:16] if cifs else ""
-    plddt = res.get("plddt")
-    ptm = res.get("ptm")
+    plddt = met.get("plddt")
+    ptm = met.get("ptm")
     folds.append({"wall_s": round(dt, 4), "aiclk_median": s0.get("median"),
                   "aiclk_min": s0.get("min"), "digest": dig, "plddt": plddt, "ptm": ptm})
 
