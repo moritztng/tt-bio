@@ -1956,7 +1956,13 @@ _BH_LM_KEEP = "+lm_qk_chain+lm_gate_ng+lm_k64+lm_linear"
 # (artifacts/bxf-esmf/probe_fold_levers.json, probe_fold_detached.log): ef2_atom_rope 6.681 -> 6.433 s
 # (diffusion draw 1.187 -> 0.915 s), atom_l1 6.681 -> 6.599 s (draw -> 1.120 s), and the PAIR 6.730 -> 6.217 s
 # (-0.513 s, draw 1.244 -> 0.785 s). They overlap in the atom transformer, so the pair beats the sum of the two.
-_BH_EXTRA = "+ef2_atom_rope+atom_l1"
+# ef2_keep_mul joins them: the per-loop LM dropout masks the pair from the packed keep words in one program
+# (tt_bio/keep_mul.py) instead of 32 unpack slabs, a concat and a multiply. BIT-EXACT: diff 0 at 100/400/448/512 aa
+# against the slab path, padding rows included (perf/bxf_esmf/keep_mul_check.py), 5.87 -> 1.59 ms a loop at 512 aa.
+# In-fold A-B-B-A, qb1 p150a card 1, ESMFold2-Fast --fast 512 aa, 120 s steady a leg, AICLK 1350 in every leg,
+# digest 156f1d824a97d3ce on all four, 275 of 275 loops served (artifacts/bxf-esmf/keepmul_ab):
+# 5.5558 / 5.5214 / 5.5003 / 5.5930 s/fold, -0.064 s (-1.1 %). Tested on Blackhole only, so it stays off Wormhole.
+_BH_EXTRA = "+ef2_atom_rope+atom_l1+ef2_keep_mul"
 # Blackhole --fast takes three more on top of _BH_EXTRA. ws_lut2 runs the pair SwiGLU sigmoid from the 3-segment
 # LUT instead of the degree-2 polynomial, ws_psilu moves that silu onto the packer thread, and trimul_bres_hifi2 runs
 # the trimul einsum at HiFi2. None is Wormhole-specific; Blackhole simply had no --fast set of its own to hold them.
