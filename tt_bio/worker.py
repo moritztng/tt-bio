@@ -1212,6 +1212,12 @@ def openfold3_host_inputs(path: Path, cfg: dict[str, Any], *, model_name: str = 
         features,
         max_sequences=int(cfg.get("msa_cap") or cfg.get("of3_max_msa_seqs") or 16384),
         seed=0)
+    if block_bucket is None:
+        # An env escape hatch so the accuracy grade can run a base and a test arm that differ
+        # only by the bucket. The bucket is not bit-exact -- it moves every tile boundary on
+        # the atom axis -- so it has to be graded, and a grade needs the two arms in one
+        # harness, not two trees.
+        block_bucket = int(os.environ.get("OF3_ATOM_BUCKET", "0") or 0) or None
     aux = derive_block_aux(features, block_bucket=block_bucket)
     template_feat, template_slots = derived_template_slots(features)
     relpos = (derive_relpos_codes(features) if env_flag(RELPOS_CODES, True)
