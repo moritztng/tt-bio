@@ -19192,8 +19192,10 @@ class DiffusionTransformer(Module):
         # the interleaved A/B selects its arm, finds `"w" not in self._cond_cache` and builds on demand.
         if _B2_DIT_COND_HOIST and not atom_level:
             self._cond_weights()
-            if lever("dit_cond_l1_b1") and not is_wormhole() and len(self.layers) % 6 == 0:
-                self._cond_weights_chunks(6)
+            if lever("dit_cond_l1_b1") and not is_wormhole():
+                g0 = next((g for g in (8, 6) if len(self.layers) % g == 0), None)
+                if g0 is not None:
+                    self._cond_weights_chunks(g0)
 
     def mark_hifi2_site(self):
         """Put this token DiT and every module under it on dit_hifi2 (`Module.compute_kernel_config`).
@@ -19400,7 +19402,10 @@ class DiffusionTransformer(Module):
 
     def _cond_l1_b1_cfg(self, a, s, shoist, grid):
         """`dit_cond_l1_b1`: chunked L1 conditioning `(G, ProgramConfig)` at `in0_block_w=2` (bit-exact to
-        ttnn's wide hoisted conditioning) for single-sample token DiT, keeping all 3 conditioning streams in L1."""
+        ttnn's wide hoisted conditioning) for single-sample token DiT, keeping all 3 conditioning streams in L1.
+
+        Prefers 1D in0-multicast across the full grid (96 active cores vs 88 on 11x8 at 512aa, G=8 -> 3 chunks/step,
+        -601 us/step = -120 ms/fold traced at HiFi2) and falls back to 2D mcast when 1D CBs exceed 512 KiB."""
         if not (_B2_DIT_COND_HOIST and not self.atom_level and lever("dit_cond_l1_b1")
                 and not is_wormhole() and not ops.taping() and shoist and not grid
                 and lever("dit_sig_cons") and lever("adaln_at") and lever("dit_sig_bf16")
@@ -19409,21 +19414,33 @@ class DiffusionTransformer(Module):
             return None
         mt = int(s.padded_shape[-2]) // 32
         kt = int(s.padded_shape[-1]) // 32
-        if mt > 64 or mt % 8 != 0 or kt % 2 != 0 or (2 * self.dim) % 32 != 0:
+        if mt > 64 or kt % 2 != 0 or (2 * self.dim) % 32 != 0:
             return None
         gs = self.device.compute_with_storage_grid_size()
-        gx, gy = int(gs.x), 8
-        if int(gs.y) < gy:
-            return None
-        pm = mt // gy
+        gx, gy_full = int(gs.x), int(gs.y)
+        ncores = gx * gy_full
         n_layers = len(self.layers)
         one_layer_bytes = _padded_bytes(tuple(s.shape)[:-1] + (2 * self.dim,), 2)
-        for g in (6, 4, 3, 2):
+        for g in (8, 6, 4, 3, 2):
             if n_layers % g != 0:
                 continue
-            if not _l1_fits(3 * g * one_layer_bytes, 2.0, _DIT_L1_RESERVE):
+            # All 3 live streams (sc, sh, so; sig_bf16 runs in place) plus 15% slack outside _DIT_L1_RESERVE.
+            if not _l1_fits(3 * g * one_layer_bytes, 1.15, _DIT_L1_RESERVE):
                 continue
             nt = (g * 2 * self.dim) // 32
+            pn_1d = -(-nt // ncores)
+            sb_1d = next(((sh, sw) for sh, sw in ((1, 4), (2, 2), (1, 3), (4, 1), (1, 2), (2, 1), (1, 1))
+                          if mt % sh == 0 and pn_1d % sw == 0), None)
+            if sb_1d is not None and mt * pn_1d * 4096 + (mt + pn_1d) * 2 * 2 * 2048 <= 512 * 1024:
+                cfg = ttnn.MatmulMultiCoreReuseMultiCast1DProgramConfig(
+                    compute_with_storage_grid_size=ttnn.CoreCoord(gx, gy_full),
+                    in0_block_w=2, out_subblock_h=sb_1d[0], out_subblock_w=sb_1d[1],
+                    per_core_M=mt, per_core_N=pn_1d, fuse_batch=True, mcast_in0=True,
+                )
+                return g, cfg
+            if mt % 8 != 0 or gy_full < 8:
+                continue
+            pm = mt // 8
             pn_min = -(-nt // gx)
             sb_w = next((d for d in (4, 3, 2) if pn_min % d == 0), None)
             if sb_w is not None:
@@ -19434,7 +19451,7 @@ class DiffusionTransformer(Module):
             if pm * pn * 4096 + (pm + pn) * 2 * 2 * 2048 > 512 * 1024:
                 continue
             cfg = ttnn.MatmulMultiCoreReuseMultiCastProgramConfig(
-                compute_with_storage_grid_size=ttnn.CoreCoord(gx, gy),
+                compute_with_storage_grid_size=ttnn.CoreCoord(gx, 8),
                 in0_block_w=2, out_subblock_h=1, out_subblock_w=sb_w,
                 per_core_M=pm, per_core_N=pn, transpose_mcast=False,
             )
