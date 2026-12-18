@@ -129,11 +129,15 @@ def _reach():
     out = {k: list(getattr(tt, n)) for k, n in (("opm_small_depth", "OPM_SMALL_DEPTH_STATS"),
                                                  ("opm_depth_join", "OPM_DEPTH_JOIN_STATS")) if hasattr(tt, n)}
     # The trimul T1 input side the same way: [served, declined] and the call-site decline reasons.
+    # getattr, not attribute access: this harness is run from trees whose engine predates a counter
+    # (T1_WS_STATS arrived with trimul_t1_wstream), and a missing counter must not kill the leg after
+    # the fold it was measuring already ran.
     t1 = sys.modules.get("tt_bio.trimul_tail")
-    if t1 is not None and any(t1.T1_STATS):
+    if t1 is not None and any(getattr(t1, "T1_STATS", ())):
         out["trimul_t1"] = list(t1.T1_STATS)
-        out["trimul_t1_why"] = dict(t1.T1_WHY)
-        out["trimul_t1_ws"] = list(t1.T1_WS_STATS)
+        out["trimul_t1_why"] = dict(getattr(t1, "T1_WHY", {}))
+        if hasattr(t1, "T1_WS_STATS"):
+            out["trimul_t1_ws"] = list(t1.T1_WS_STATS)
     return out
 
 
