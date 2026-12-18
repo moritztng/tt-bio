@@ -101,7 +101,8 @@ def main() -> int:
 
     fixdir = REPO / "perf" / "size512" / "fixtures"
     tgt, a3m = fixdir / f"{a.target}_{a.size}.yaml", fixdir / f"{a.target}_{a.size}.a3m"
-    msa_dir = REPO / f".msa_rate_{a.model}_{a.size}"
+    _c = os.environ.get("TT_VISIBLE_DEVICES", "0").replace(",", "_")
+    msa_dir = REPO / f".msa_rate_{a.model}_{a.size}_c{_c}"
 
     t_load = time.perf_counter()
     _one_fold, meta, state = B.build_fold(a.model, msa_dir, tgt, a3m, fast=a.fast)[:3]
@@ -111,9 +112,16 @@ def main() -> int:
     struct_root = Path(meta["struct_dir"])
     levers_live = sorted(getattr(state.model, "_levers", frozenset())
                          | getattr(state.model, "_size_levers", frozenset()))
+    fold_many_widths: list[int] = []
+    if hasattr(state.model, "fold_many"):
+        _orig_fm = state.model.fold_many
+        def _count_fm(feats_list, *args, **kwargs):
+            fold_many_widths.append(len(feats_list))
+            return _orig_fm(feats_list, *args, **kwargs)
+        state.model.fold_many = _count_fm
     rec.update(arch=arch, grid=meta.get("grid"), recycling_steps=meta["recycling_steps"],
                sampling_steps=B.SAMPLING_STEPS, samples=meta["diffusion_samples"],
-               levers_live=levers_live)
+               levers_live=levers_live, fold_many_widths=fold_many_widths)
     dump()
 
     def _finish_slot(fn, sdir: Path):
@@ -165,9 +173,9 @@ def main() -> int:
         tag = "cold" if w == 0 else f"warm{w - 1}"
         r = run_serial_unit(tag)
         rec["warmup"].append(r)
-        print(f"[{tag}] {r[s_per_fold]:.4f} s/fold (wall={r[wall_s]:.3f}s, B={a.width}) "
-              f"aiclk={r[aiclk_median]} cpu/wall={r[proc_cpu_per_wall]} "
-              f"load={r[loadavg][0]} plddt={r[plddt]} dg={r[digests][:1]}", flush=True)
+        print(f"[{tag}] {r['s_per_fold']:.4f} s/fold (wall={r['wall_s']:.3f}s, B={a.width}) "
+              f"aiclk={r['aiclk_median']} cpu/wall={r['proc_cpu_per_wall']} "
+              f"load={r['loadavg'][0]} plddt={r['plddt']} dg={r['digests'][:1]}", flush=True)
         dump()
 
     # Steady state
@@ -224,10 +232,10 @@ def main() -> int:
                 steady_folds += 1
                 i += 1
                 elapsed = time.time() - t_steady0
-                print(f"[steady {i-1}] {row[s_per_fold]:.4f} s/fold (chip={row[chip_s]:.3f}s, "
-                      f"wait_fin={row[wait_prev_finish_s]:.3f}s) aiclk={med} "
-                      f"main_cpu={row[main_cpu_s]} proc_cpu={row[proc_cpu_s]} "
-                      f"load={row[loadavg][0]} elapsed={elapsed:.1f}s", flush=True)
+                print(f"[steady {i-1}] {row['s_per_fold']:.4f} s/fold (chip={row['chip_s']:.3f}s, "
+                      f"wait_fin={row['wait_prev_finish_s']:.3f}s) aiclk={med} "
+                      f"main_cpu={row['main_cpu_s']} proc_cpu={row['proc_cpu_s']} "
+                      f"load={row['loadavg'][0]} elapsed={elapsed:.1f}s", flush=True)
                 dump()
                 if (elapsed >= a.duration_s and steady_folds >= a.min_folds) or steady_folds >= a.max_folds:
                     break
@@ -250,9 +258,9 @@ def main() -> int:
             steady_folds += a.width
             i += 1
             elapsed = time.time() - t_steady0
-            print(f"[steady {i-1}] {r[s_per_fold]:.4f} s/fold (wall={r[wall_s]:.3f}s, B={a.width}) "
-                  f"aiclk={r[aiclk_median]} main_cpu={r[main_cpu_s]} proc_cpu={r[proc_cpu_s]} "
-                  f"load={r[loadavg][0]} elapsed={elapsed:.1f}s", flush=True)
+            print(f"[steady {i-1}] {r['s_per_fold']:.4f} s/fold (wall={r['wall_s']:.3f}s, B={a.width}) "
+                  f"aiclk={r['aiclk_median']} main_cpu={r['main_cpu_s']} proc_cpu={r['proc_cpu_s']} "
+                  f"load={r['loadavg'][0]} elapsed={elapsed:.1f}s", flush=True)
             dump()
             if (elapsed >= a.duration_s and steady_folds >= a.min_folds) or steady_folds >= a.max_folds:
                 break
@@ -285,14 +293,15 @@ def main() -> int:
         "ptm": f[0].get("ptm"),
         "digests": sorted({d for x in f for d in x.get("digests", [])}),
         "loadavg_max": max(x["loadavg"][0] for x in f),
+        "fold_many_widths": list(fold_many_widths),
     }
     rec["ended"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     dump()
     s = rec["summary"]
-    print(f"[rate] {a.label} throughput={s[s_per_fold_throughput]:.4f} s/fold "
-          f"med={s[s_per_fold_median]:.4f} @ AICLK {s[aiclk_median]} MHz "
-          f"(folds={s[folds]}, B={a.width}, overlap={s[overlap]}, CV {s[cv_pct]}%, "
-          f"cpu/wall {s[proc_cpu_per_wall_median]}, plddt={s[plddt]}, digests={s[digests]})",
+    print(f"[rate] {a.label} throughput={s['s_per_fold_throughput']:.4f} s/fold "
+          f"med={s['s_per_fold_median']:.4f} @ AICLK {s['aiclk_median']} MHz "
+          f"(folds={s['folds']}, B={a.width}, overlap={s['overlap']}, CV {s['cv_pct']}%, "
+          f"cpu/wall {s['proc_cpu_per_wall_median']}, plddt={s['plddt']}, digests={s['digests']})",
           flush=True)
     return 0
 

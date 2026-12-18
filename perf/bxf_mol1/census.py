@@ -40,6 +40,8 @@ def main():
     import ttnn
     import tt_bio.protenix as P
     import tt_bio.tenstorrent as T
+    import tt_bio.bmm_res as BR
+    import tt_bio.pair_ln as PLN
     import tt_bio.triatt_ln as TLN
     import tt_bio.triatt_sdpa_tail as TST
     import tt_bio.trimul_tail as TT
@@ -48,7 +50,8 @@ def main():
 
     fixdir = tree / "perf" / "size512" / "fixtures"
     tgt, a3m = fixdir / f"{a.target}_{a.size}.yaml", fixdir / f"{a.target}_{a.size}.a3m"
-    msa_dir = tree / f".msa_xmodel_mol1_{a.size}"
+    _c = os.environ.get("TT_VISIBLE_DEVICES", "0").replace(",", "_")
+    msa_dir = tree / f".msa_xmodel_mol1_{a.size}_c{_c}"
     one_fold, meta, state = B.build_fold("mol1", msa_dir, tgt, a3m, fast=a.fast, instrument=False)[:3]
     m = state.model
     dev = m.diffusion.dev
@@ -135,20 +138,28 @@ def main():
     fine_host = defaultdict(float)
     fine_drain = defaultdict(float)
 
-    def fine_wrap(bucket, fn):
-        def w(*args, **kw):
+    class fine_wrap:
+        """Synced timer around a callable; attribute reads pass through (trunk_input._w etc.)."""
+
+        def __init__(self, bucket, fn):
+            self._bucket, self._fn = bucket, fn
+
+        def __getattr__(self, k):
+            return getattr(self._fn, k)
+
+        def __call__(self, *args, **kw):
             ttnn.synchronize_device(dev)
             t0 = time.perf_counter()
-            r = fn(*args, **kw)
+            r = self._fn(*args, **kw)
             t1 = time.perf_counter()
             ttnn.synchronize_device(dev)
             t2 = time.perf_counter()
-            fine[bucket] += t2 - t0
-            fine_host[bucket] += t1 - t0
-            fine_drain[bucket] += t2 - t1
-            fine_n[bucket] += 1
+            b = self._bucket
+            fine[b] += t2 - t0
+            fine_host[b] += t1 - t0
+            fine_drain[b] += t2 - t1
+            fine_n[b] += 1
             return r
-        return w
 
     def wrap_pl(prefix, pl):
         pl.triangle_multiplication_start = fine_wrap(f"{prefix}.trimul_out", pl.triangle_multiplication_start)
@@ -192,15 +203,19 @@ def main():
         "n_msa_blocks": len(m.trunk.MSA),
         "n_tpl_blocks": len(m.trunk.TPL),
         "n_cycles": m.trunk.N_CYCLES,
-        "trimul_routes": dict(T.TRIMUL_ROUTES),
-        "t1_stats": list(TT.T1_STATS),
-        "t1_why": dict(TT.T1_WHY),
-        "t2_stats": list(TT.T2_STATS),
-        "t2cm_stats": list(TT.T2CM_STATS),
-        "bmm_res": list(T.BMM_RES_STATS),
+        "trimul_routes": dict(getattr(T, "TRIMUL_ROUTES", {})),
+        "t1_stats": list(getattr(TT, "T1_STATS", [])),
+        "t1_why": dict(getattr(TT, "T1_WHY", {})),
+        "t2_stats": list(getattr(TT, "T2_STATS", [])),
+        "t2cm_stats": list(getattr(TT, "T2CM_STATS", [])),
+        "bmm_res_stats": list(getattr(BR, "STATS", [])),
+        "pair_ln_stats": list(getattr(PLN, "STATS", [])),
         "opm_small_depth": list(getattr(T, "OPM_SMALL_DEPTH_STATS", [])),
-        "triatt_ln_stats": list(TLN.STATS),
-        "triatt_sdpa_tail_stats": list(TST.STATS),
+        "triatt_ln_stats": list(getattr(TLN, "STATS", [])),
+        "triatt_ln_rejects": {str(k): v for k, v in getattr(TLN, "REJECTS", {}).items()},
+        "triatt_sdpa_tail_stats": list(getattr(TST, "STATS", [])),
+        "trimul_rejects": {str(k): v for k, v in getattr(TT, "REJECTS", {}).items()},
+        "t1_gmask_stats": list(getattr(TT, "T1_GMASK_STATS", [])),
         "latches": {k: {f: v for f, v in r.items() if f != "why" and v}
                     for k, r in getattr(T, "LATCH_STATS", {}).items() if any(v for f, v in r.items() if f != "why")},
         "programs": int(dev.num_program_cache_entries()),
@@ -235,13 +250,15 @@ def main():
     }
     a.out.parent.mkdir(parents=True, exist_ok=True)
     a.out.write_text(json.dumps(res, indent=2))
-    print(f"\n=== SUMMARY (bare={bare[wall_s]}s, coarse={coarse_run[wall_s]}s, fine={fine_run[wall_s]}s) ===")
+    print(f"\n=== SUMMARY (bare={bare['wall_s']}s, coarse={coarse_run['wall_s']}s, fine={fine_run['wall_s']}s) ===")
     print("COARSE:", res["coarse_s"])
     print("DIFF PROBE:", probe)
     for row in res["fine_rows"]:
-        print(f"  {row[family]:26s} {row[total_s]:7.3f}s ({row[share_of_bare_pct]:5.1f}%)  "
-              f"host={row[host_s]:6.3f}s drain={row[drain_s]:6.3f}s  "
-              f"n={row[calls]:4d}  {row[ms_per_call]:6.2f} ms/call")
+        print(f"  {row['family']:26s} {row['total_s']:7.3f}s ({row['share_of_bare_pct']:5.1f}%)  "
+              f"host={row['host_s']:6.3f}s drain={row['drain_s']:6.3f}s  "
+              f"n={row['calls']:4d}  {row['ms_per_call']:6.2f} ms/call")
+    print("REACH:", {k: stats[k] for k in ("t1_stats", "t2_stats", "t2cm_stats", "bmm_res_stats",
+          "pair_ln_stats", "triatt_ln_stats", "triatt_sdpa_tail_stats", "t1_gmask_stats")})
     print("WROTE", a.out, flush=True)
 
 
