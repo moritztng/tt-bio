@@ -3127,7 +3127,7 @@ class _SigColWin(_ColWin):
 def _win_addcmul(x, y, win):
     """`x + y * win` with `win` read in place, or None where `addcmul_at` declines."""
     t, off, width, row = win
-    return _addcmul_at(x, y, t, width, z_off=off, z_row=row)
+    return _addcmul_at(x, y, t, width, z_off=off, z_row=row, sig_z=isinstance(win, _SigColWin))
 # Every diffusion sample of a fold sees the same noise level and the same trunk output, so the
 # token conditioning `s` and everything the DiT derives from it (the hoisted AdaLN and gate
 # projections, the conditioner transitions, s_to_a) are the same row for each sample. With the
@@ -3590,7 +3590,8 @@ def dit_gres_mm(x, w, gate, resid, ckc, k1):
     from tt_bio import mm_gres
     try:
         out = mm_gres.matmul_gate_add(x, w, None, tuple(gate) if isinstance(gate, _ColWin) else gate, resid, blk,
-                                      COMPUTE_GRID_MAIN, ckc, transpose=not bh_120)
+                                      COMPUTE_GRID_MAIN, ckc, transpose=not bh_120,
+                                      sig_gate=isinstance(gate, _SigColWin))
     except RuntimeError:   # a block the program cannot place at this shape: today's path serves it
         out = None
     DIT_GRES_STATS[0 if out is not None else 1] += 1
@@ -9395,6 +9396,7 @@ CAPTURING = [0]   # open trace captures: nothing may upload to the device inside
 
 #: The input shape signature the device program cache was last filled under (`program_cache_for`).
 _PROGRAM_CACHE_SHAPES = [None]
+_PROGRAM_CACHE_GEN = [0]
 
 
 def input_shapes(feats) -> tuple:
@@ -9514,6 +9516,7 @@ def _clear_programs(dev) -> None:
     dev.disable_and_clear_program_cache()
     dev.enable_program_cache()
     _PROGRAM_CACHE_SHAPES[0] = None
+    _PROGRAM_CACHE_GEN[0] += 1
 
 
 def evict_shape_keyed(dev=None) -> tuple[int, int]:
@@ -15823,29 +15826,16 @@ class AttentionPairBias(Module):
                 o = ttnn.reshape(o, (B, K, W, D_S))
         return self._gate_out(s, o, cat_w, gres)
 
-    def _atom_kvw(self, s, z, keys_indexing):
-        """`atom_kvw`: the windowed atom attention with every key window read in place, `[B, K, W, D_S]`, or None
-        where it does not serve.
+    def _atom_kvw_eligible(self, B: int, K: int, W: int, z, keys_indexing) -> bool:
+        self._load_kq_norm()
+        return (lever("atom_kvw") and z is not None and isinstance(keys_indexing, _AtomShiftGather) and not self.kq_norm
+                and self._lp is None and not (_FP32_SOFTMAX or self.fp32_softmax)
+                and self.head_dim % 32 == 0 and W == ATOM_WINDOW
+                and len(z.shape) == 4 and int(z.shape[-1]) == ATOM_DIM and int(z.shape[-2]) == ATOM_WINDOW
+                and int(z.shape[0]) * int(z.shape[1]) in (K * self.n_heads, B * K * self.n_heads))
 
-        Today's path materialises the key windows (`_atom_shift_gather`: a row-major shift, four slices and a
-        concat), projects K and V on all four copies of every atom, pads each 32-row query window to 128 rows so
-        one head split serves q and kv, and runs the stock SDPA. Here one fused q|k|v projection runs once per
-        atom on the stream framed by ATOM_KVW_LEAD zero rows at each end, one head split cuts it, and the SDPA
-        reader takes window i's queries and its ATOM_KVW_KEYS-key superset straight from that frame. The superset
-        bias is today's bias with -1e9 on the extra keys, built once per bias tensor (one a layer a fold)."""
-        ok = (lever("atom_kvw") and z is not None and isinstance(keys_indexing, _AtomShiftGather) and not self.kq_norm
-              and self._lp is None and not (_FP32_SOFTMAX or self.fp32_softmax)
-              and self.head_dim % 32 == 0 and int(s.shape[2]) == ATOM_WINDOW
-              and len(z.shape) == 4 and int(z.shape[-1]) == ATOM_DIM and int(z.shape[-2]) == ATOM_WINDOW
-              and int(z.shape[0]) * int(z.shape[1]) in (int(s.shape[1]) * self.n_heads,
-                                                         int(s.shape[0]) * int(s.shape[1]) * self.n_heads))
-        ATOM_KVW_STATS[0 if ok else 1] += 1
-        if not ok:
-            return None
-        from . import sdpa_generic as SG
-        B, K, W, D = (int(d) for d in s.shape)
+    def _prepare_atom_kvw(self, B: int, K: int, W: int, D: int, dtype, z, dev):
         H, dh, L, Wk = self.n_heads, self.head_dim, ATOM_KVW_LEAD, ATOM_KVW_KEYS
-        dev = s.device()
         if "kvw" not in self._cat_w:
             w = self.weights
             self._cat_w["kvw"] = (
@@ -15886,12 +15876,34 @@ class AttentionPairBias(Module):
                 x = ttnn.concat(parts, dim=1)
                 for t in parts:
                     ttnn.deallocate(t)
+            ttnn.deallocate(fill)
             self._kvw_bias[B] = hit = (z, x)
-        F = 2 * L + K * W                     # L zero rows on both ends: Wk - L - W == L
-        zeros = self._kvw_zeros.get((B, D, s.dtype))
+        zeros = self._kvw_zeros.get((B, D, dtype))
         if zeros is None:
-            zeros = self._kvw_zeros[(B, D, s.dtype)] = ttnn.zeros((B, L, D), dtype=s.dtype,
-                                                                   layout=ttnn.TILE_LAYOUT, device=dev)
+            zeros = self._kvw_zeros[(B, D, dtype)] = ttnn.zeros((B, L, D), dtype=dtype,
+                                                                 layout=ttnn.TILE_LAYOUT, device=dev)
+        return kvw_w, kvw_b, hit[1], zeros
+
+    def _atom_kvw(self, s, z, keys_indexing):
+        """`atom_kvw`: the windowed atom attention with every key window read in place, `[B, K, W, D_S]`, or None
+        where it does not serve.
+
+        Today's path materialises the key windows (`_atom_shift_gather`: a row-major shift, four slices and a
+        concat), projects K and V on all four copies of every atom, pads each 32-row query window to 128 rows so
+        one head split serves q and kv, and runs the stock SDPA. Here one fused q|k|v projection runs once per
+        atom on the stream framed by ATOM_KVW_LEAD zero rows at each end, one head split cuts it, and the SDPA
+        reader takes window i's queries and its ATOM_KVW_KEYS-key superset straight from that frame. The superset
+        bias is today's bias with -1e9 on the extra keys, built once per bias tensor (one a layer a fold)."""
+        B, K, W, D = (int(d) for d in s.shape)
+        ok = self._atom_kvw_eligible(B, K, W, z, keys_indexing)
+        ATOM_KVW_STATS[0 if ok else 1] += 1
+        if not ok:
+            return None
+        from . import sdpa_generic as SG
+        H, dh, L, Wk = self.n_heads, self.head_dim, ATOM_KVW_LEAD, ATOM_KVW_KEYS
+        dev = s.device()
+        kvw_w, kvw_b, bias_kvw, zeros = self._prepare_atom_kvw(B, K, W, D, s.dtype, z, dev)
+        F = 2 * L + K * W                     # L zero rows on both ends: Wk - L - W == L
         kvw_mc = (ttnn.L1_MEMORY_CONFIG
                   if lever("dit_act_l1") and s.dtype == ttnn.bfloat16
                   and _l1_fits(_padded_bytes((B, F, 3 * H * dh), 2), 2.5, _PAIR_L1_CONSUMER_RESERVE)
@@ -15911,7 +15923,7 @@ class AttentionPairBias(Module):
         o = ttnn.allocate_tensor_on_device(ttnn.Shape([1, B * H * K, W, dh]), ttnn.bfloat16, ttnn.TILE_LAYOUT, dev,
                                            kvw_mc)
         g = dev.compute_with_storage_grid_size()
-        SG.sdpa(dev, q, k, v, hit[1], o, W, Wk, (g.x, g.y), _ATOM_KVW_CKC, dh ** -0.5, kv_window=(K, Wk, L, W))
+        SG.sdpa(dev, q, k, v, bias_kvw, o, W, Wk, (g.x, g.y), _ATOM_KVW_CKC, dh ** -0.5, kv_window=(K, Wk, L, W))
         for t in (q, k, v):
             ttnn.deallocate(t)
         o = ttnn.experimental.nlp_concat_heads(ttnn.reshape(o, (B, H, K * W, dh)), memory_config=kvw_mc)
@@ -18662,6 +18674,11 @@ class AdaLN(Module):
             (sc_t, sc_off, width, sc_row), (sh_t, sh_off, _, sh_row) = s_terms
             out_mc = ttnn.L1_MEMORY_CONFIG if tok_l1 else ttnn.DRAM_MEMORY_CONFIG
             if isinstance(s_terms[0], _SigColWin):
+                out = _addcmul_at(sh_t, a, sc_t, width, x_off=sh_off, z_off=sc_off, out_dtype=dtype,
+                                  x_row=sh_row, z_row=sc_row, memory_config=out_mc, sig_z=True)
+                if out is not None:
+                    ttnn.deallocate(a)
+                    return out
                 cut_sc = s_terms[0].cut()
                 sl = ttnn.sigmoid(cut_sc)
                 ttnn.deallocate(cut_sc)
@@ -18945,7 +18962,12 @@ class ConditionedTransitionBlock(Module):
                 if out is not None:
                     ttnn.deallocate(b_a)
                     return out
-            s_out = cut = s_out.cut()
+            raw_cut = s_out.cut()
+            if isinstance(s_out, _SigColWin):
+                s_out = cut = ttnn.sigmoid(raw_cut)
+                ttnn.deallocate(raw_cut)
+            else:
+                s_out = cut = raw_cut
         if s_out is not None:
             if residual is not None and lever("adaln_mod") and tuple(s_out.shape) == tuple(b_a.shape):
                 a = ttnn.addcmul(residual, s_out, b_a, value=1.0)
@@ -19071,7 +19093,12 @@ class DiffusionTransformerLayer(Module):
                 out = _win_addcmul(a, b, so)
                 if out is not None:
                     return out
-                so = so.cut()
+                raw_cut = so.cut()
+                if isinstance(so, _SigColWin):
+                    so = ttnn.sigmoid(raw_cut)
+                    ttnn.deallocate(raw_cut)
+                else:
+                    so = raw_cut
             # adaln_mod: the gated residual a + s_o * b as one addcmul (the product is not rounded
             # first). Same shapes only: a sample-batched b against a shared s_o keeps the broadcast.
             if lever("adaln_mod") and tuple(so.shape) == tuple(b.shape):
@@ -19424,11 +19451,16 @@ class DiffusionTransformer(Module):
                 sw, sb, bw, ow, ob = wp[i]
                 mc = ttnn.L1_MEMORY_CONFIG
                 ew_sig = lever("dit_ew_f32") and not is_wormhole() and not ops.taping()
+                sig_cons = (ew_sig and lever("dit_sig_cons") and lever("dit_gres")
+                            and s_hat.dtype == ttnn.bfloat16 and s.dtype == ttnn.bfloat16)
                 y_sc = ttnn.linear(s_hat, sw, bias=sb, compute_kernel_config=ckc, program_config=cfg, memory_config=mc)
-                sc = _dit_ew_f32.sigmoid_inplace(y_sc) if ew_sig else None
-                if sc is None:
-                    sc = ttnn.sigmoid(y_sc, memory_config=mc)
-                    ttnn.deallocate(y_sc)
+                if sig_cons:
+                    sc = y_sc
+                else:
+                    sc = _dit_ew_f32.sigmoid_inplace(y_sc) if ew_sig else None
+                    if sc is None:
+                        sc = ttnn.sigmoid(y_sc, memory_config=mc)
+                        ttnn.deallocate(y_sc)
                 # Keep sh in DRAM and defer so until after qkv+SDPA so peak L1 during qkv stays
                 # sc + b_in + qkv (~367 KB/core at B=8 S=512, clear of qkv's ~1.11 MB static CBs).
                 sh = ttnn.linear(s_hat, bw, compute_kernel_config=ckc, program_config=sh_cfg,
@@ -19439,10 +19471,13 @@ class DiffusionTransformer(Module):
                     if live[2] is None:
                         y_so = ttnn.linear(s, ow, bias=ob, compute_kernel_config=ckc, program_config=cfg,
                                            memory_config=mc)
-                        so = _dit_ew_f32.sigmoid_inplace(y_so) if ew_sig else None
-                        if so is None:
-                            so = ttnn.sigmoid(y_so, memory_config=mc)
-                            ttnn.deallocate(y_so)
+                        if sig_cons:
+                            so = y_so
+                        else:
+                            so = _dit_ew_f32.sigmoid_inplace(y_so) if ew_sig else None
+                            if so is None:
+                                so = ttnn.sigmoid(y_so, memory_config=mc)
+                                ttnn.deallocate(y_so)
                         live[2] = so
                     return live[2]
 
@@ -19453,8 +19488,9 @@ class DiffusionTransformer(Module):
                             live[k] = None
 
                 w = lambda t, j: _ColWin(t, j * d, d)  # noqa: E731
-                return (_SigTerms((w(sc, 0), w(sh, 0))), lambda: w(get_so(), 0),
-                        _SigTerms((w(sc, 1), w(sh, 1))), lambda: w(get_so(), 1), free_ad), live
+                ws = (lambda t, j: _SigColWin(t, j * d, d)) if sig_cons else w  # noqa: E731
+                return (_SigTerms((ws(sc, 0), w(sh, 0))), lambda: ws(get_so(), 0),
+                        _SigTerms((ws(sc, 1), w(sh, 1))), lambda: ws(get_so(), 1), free_ad), live
             if jit is not None:
                 s_hat, wp = jit
                 ckc, grid = self.compute_kernel_config, self._cond_grid()
@@ -22257,10 +22293,74 @@ class DiffusionModule(TorchWrapper):
         """Host-resident tiled bfloat16 tensor for copy_host_to_device_tensor staging."""
         return ttnn.from_torch(x.float(), layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16)
 
-    def _host_tt_rm(self, x: torch.Tensor) -> ttnn.Tensor:
+    def _host_tt_rm(self, x: torch.Tensor, pack_shape: tuple | None = None) -> ttnn.Tensor:
         """Host-resident ROW_MAJOR bfloat16 tensor for narrow-width coordinates (tilized on-device in trace)."""
-        return ttnn.from_torch(x.float().to(torch.bfloat16).contiguous(), layout=ttnn.ROW_MAJOR_LAYOUT,
-                               dtype=ttnn.bfloat16)
+        t = x.float().to(torch.bfloat16).contiguous()
+        if pack_shape is not None:
+            t = t.reshape(pack_shape)
+        return ttnn.from_torch(t, layout=ttnn.ROW_MAJOR_LAYOUT, dtype=ttnn.bfloat16)
+
+    def _prime_memos(self, large_seq_len: bool) -> bool:
+        """Populate rollout-invariant memos directly so steady-state batches skip eager warmup DiT steps."""
+        m = self.module
+        m._condition_once(self._cache_get("s_trunk"), self._cache_get("s_inputs"), self._cache_get("c"))
+        c_r = m._c_reshaped
+        q = self._cache_get("q")
+        keys_indexing = self._cache_get("keys_indexing")
+        B_q, N_q, D_q = (int(d) for d in q.shape)
+        NW_q = N_q // ATOM_WINDOW
+        kvw_primed = True
+        for tf, bias in ((m.encoder, self._cache_get("bias_encoder")),
+                         (m.decoder, self._cache_get("bias_decoder"))):
+            if not isinstance(bias, (list, tuple)):
+                kvw_primed = False
+                continue
+            for layer, z_layer in zip(tf.layers, bias):
+                apb = layer.attn_pair_bias
+                if apb._atom_kvw_eligible(B_q, NW_q, ATOM_WINDOW, z_layer, keys_indexing):
+                    apb._prepare_atom_kvw(B_q, NW_q, ATOM_WINDOW, D_q, q.dtype, z_layer, self.tt_device)
+        if not _B2_ADALN_S_MEMO:
+            return kvw_primed
+        atom_mod = bool(lever("atom_mod"))
+        want_sig = bool(lever("atom_trans_gres") and lever("adaln_mod"))
+        for layer in m.encoder.layers + m.decoder.layers:
+            if layer.s_o is None or layer._s_o_src is not c_r:
+                if layer.s_o is not None:
+                    ttnn.deallocate(layer.s_o)
+                layer.s_o = ttnn.linear(
+                    c_r,
+                    layer.output_projection_weight,
+                    bias=layer.output_projection_bias,
+                    compute_kernel_config=layer.compute_kernel_config,
+                    core_grid=CORE_GRID_MAIN,
+                    activation=mm_sigmoid(layer.compute_kernel_config),
+                )
+                layer._s_o_src = c_r
+            for adaln in (layer.adaln, layer.transition.adaln):
+                terms = adaln.s_terms(c_r, large_seq_len)
+                if atom_mod and (adaln._sig_memo is None or adaln._sig_memo[1] is not terms):
+                    if adaln._sig_memo is not None:
+                        ttnn.deallocate(adaln._sig_memo[0])
+                    adaln._sig_memo = (ttnn.sigmoid(terms[0], memory_config=ttnn.DRAM_MEMORY_CONFIG), terms)
+            tr = layer.transition
+            if tr._s_o is None or tr._s_o_src is not c_r or tr._s_o_sig != want_sig:
+                if tr._s_o is not None:
+                    ttnn.deallocate(tr._s_o)
+                so_lin = ttnn.linear(
+                    c_r,
+                    tr.output_projection_weight,
+                    bias=tr.output_projection_bias,
+                    compute_kernel_config=tr.compute_kernel_config,
+                    core_grid=CORE_GRID_MAIN,
+                )
+                if want_sig:
+                    tr._s_o = ttnn.sigmoid(so_lin, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+                    ttnn.deallocate(so_lin)
+                else:
+                    tr._s_o = so_lin
+                tr._s_o_src = c_r
+                tr._s_o_sig = want_sig
+        return kvw_primed
 
     def _release_trace(self):
         tr = getattr(self, "_diff_trace", None)
@@ -22275,36 +22375,58 @@ class DiffusionModule(TorchWrapper):
         self, r_padded: torch.Tensor, times: torch.Tensor,
         large_seq_len: bool, B: int, N_padded: int, capture: bool = True,
     ) -> dict:
-        """Stage the persistent input buffers, run the step twice (compile, then the lazy per-batch caches), and
-        capture it. ``capture=False`` stops after the warm steps (`prime_traced`): a lane primed that way owns every
-        persistent buffer it will ever need before any other lane's capture borrows free DRAM as trace scratch."""
+        """Stage the persistent input buffers, populate rollout memos (and run one compile warmup the first time
+        this lane sees (B, N_padded)), then capture the trace. ``capture=False`` stops before capture (`prime_traced`):
+        a lane primed that way owns every persistent buffer it will ever need before any other lane's capture borrows
+        free DRAM as trace scratch."""
         primed = getattr(self, "_diff_trace", None)
         if primed is not None and primed.get("tid") is None and (primed["B"], primed["N_padded"]) == (B, N_padded):
             tr = primed
         else:
-            # Coords are [B, N, 3]: host-tilizing pads width 3 -> 32 (10.7x blowup) on CPU every step.
-            # Stage as ROW_MAJOR bfloat16 and tilize on-device inside the captured trace (bit-exact).
+            # Coords are [B, N, 3]: host-tilizing pads width 3 -> 32 (10.7x blowup) and bare RM [B, N, 3]
+            # sends 35,840 tiny 6-byte pages over PCIe. Pack into wide RM rows (B, N//pack_k, 3*pack_k) for
+            # both H2D and D2H and reshape/tilize/untilize on-device inside the captured trace (bit-exact).
             rm_in = r_padded.ndim == 3 and int(r_padded.shape[-1]) == 3 and int(r_padded.shape[-2]) % 32 == 0
             if rm_in:
-                in_r = ttnn.from_torch(r_padded.float().to(torch.bfloat16).contiguous(), layout=ttnn.ROW_MAJOR_LAYOUT,
-                                       dtype=ttnn.bfloat16, device=self.tt_device)
+                pack_k = 128 if N_padded % 128 == 0 else 32
+                pack_shape = (B, N_padded // pack_k, 3 * pack_k)
+                in_r = ttnn.from_torch(
+                    r_padded.float().to(torch.bfloat16).contiguous().reshape(pack_shape),
+                    layout=ttnn.ROW_MAJOR_LAYOUT, dtype=ttnn.bfloat16, device=self.tt_device,
+                )
             else:
+                pack_shape = None
                 in_r = self._from_torch(r_padded)        # persistent input buffer
             tr = {"tid": None, "in_r": in_r, "in_times": self._from_torch(times), "rm_in": rm_in,
-                  "out": None, "B": B, "N_padded": N_padded, "large": large_seq_len}
-        in_r, in_times, rm_in = tr["in_r"], tr["in_times"], tr["rm_in"]
+                  "pack_shape": pack_shape, "out": None, "B": B, "N_padded": N_padded, "large": large_seq_len}
+        in_r, in_times, rm_in, pack_shape = tr["in_r"], tr["in_times"], tr["rm_in"], tr["pack_shape"]
 
         def _step():
             if rm_in:
-                r_tile = ttnn.tilize_with_zero_padding(in_r)
+                r_rm = ttnn.reshape(in_r, (B, N_padded, 3))
+                r_tile = ttnn.tilize_with_zero_padding(r_rm)
+                if r_rm.buffer_address() != in_r.buffer_address():
+                    ttnn.deallocate(r_rm)
                 out_t = self._run_diffusion_device(r_tile, in_times, large_seq_len)
                 ttnn.deallocate(r_tile)
-                return out_t
+                out_rm = ttnn.to_layout(out_t, ttnn.ROW_MAJOR_LAYOUT)
+                ttnn.deallocate(out_t)
+                out_pk = ttnn.reshape(out_rm, pack_shape)
+                if out_pk.buffer_address() != out_rm.buffer_address():
+                    ttnn.deallocate(out_rm)
+                return out_pk
             return self._run_diffusion_device(in_r, in_times, large_seq_len)
 
         if tr is not primed:
-            _ = _step()   # warmup / compile
-            _ = _step()   # 2nd warmup: populate lazy _s_conditioned/_c_reshaped + per-layer s_o
+            primed_all = self._prime_memos(large_seq_len)
+            shapes = getattr(self, "_traced_shapes", None)
+            if shapes is None:
+                shapes = self._traced_shapes = set()
+            tkey = (B, N_padded, large_seq_len, frozenset(_LEVERS), _PROGRAM_CACHE_GEN[0])
+            if (not primed_all) or (tkey not in shapes):
+                _ = _step()   # first batch for this lane/shape: compile programs + lazy weight caches
+                if primed_all:
+                    shapes.add(tkey)
         self._diff_trace = tr
         if capture:
             ttnn.synchronize_device(self.tt_device)
@@ -22332,7 +22454,9 @@ class DiffusionModule(TorchWrapper):
             tr = self._capture_diff_trace(r, times, large, B, N_padded, capture=capture)
             if not capture:
                 return tr, N
-        ttnn.copy_host_to_device_tensor(self._host_tt_rm(r) if tr["rm_in"] else self._host_tt(r), tr["in_r"])
+        ttnn.copy_host_to_device_tensor(
+            self._host_tt_rm(r, tr["pack_shape"]) if tr["rm_in"] else self._host_tt(r), tr["in_r"]
+        )
         ttnn.copy_host_to_device_tensor(self._host_tt(times), tr["in_times"])
         ttnn.execute_trace(self.tt_device, tr["tid"], cq_id=0, blocking=False)
         return tr, N
@@ -22344,8 +22468,10 @@ class DiffusionModule(TorchWrapper):
         tr, N = self._execute_traced(r, times, *cond, **kw)
         if during_device is not None:
             during_device()
-        result = torch.Tensor(ttnn.to_torch(tr["out"])).to(torch.float32)
-        return result[:, :N, :]
+        result = torch.Tensor(ttnn.to_torch(tr["out"]))
+        if tr["pack_shape"] is not None:
+            result = result.reshape(tr["B"], tr["N_padded"], 3)
+        return result[:, :N, :].to(torch.float32)
 
     # Diffusion LANES: several cross-fold batches, each on its own DiT state (`lane`), denoised in lockstep so
     # the device replays one lane's step while the host runs another lane's sampler (Boltz2 `sample_lanes`).
@@ -22361,13 +22487,17 @@ class DiffusionModule(TorchWrapper):
         The read is queued before any other lane's replay, so it never waits on that lane."""
         tr, N = self._execute_traced(r, times, *cond, **kw)
         host = ttnn.from_device(tr["out"], blocking=False)
-        return host, ttnn.record_event(self.tt_device), N
+        unpack = (tr["B"], tr["N_padded"]) if tr["pack_shape"] is not None else None
+        return host, ttnn.record_event(self.tt_device), N, unpack
 
     @staticmethod
     def collect_traced(handle) -> torch.Tensor:
-        host, event, N = handle
+        host, event, N, unpack = handle
         ttnn.event_synchronize(event)
-        return torch.Tensor(ttnn.to_torch(host)).to(torch.float32)[:, :N, :]
+        out = torch.Tensor(ttnn.to_torch(host))
+        if unpack is not None:
+            out = out.reshape(unpack[0], unpack[1], 3)
+        return out[:, :N, :].to(torch.float32)
 
     def lane(self) -> "DiffusionModule":
         """A second adapter over the SAME device weights with its own per-batch state and trace. The module
@@ -22401,6 +22531,11 @@ class DiffusionModule(TorchWrapper):
                 for adaln in (layer.adaln, layer.transition.adaln):
                     # Drops `_s_memo`, `_sig_memo` and `_s_memo_src` together (`AdaLN.drop`).
                     adaln.drop()
+                kb = getattr(layer.attn_pair_bias, "_kvw_bias", None)
+                if kb:
+                    for _, x in kb.values():
+                        ttnn.deallocate(x)
+                    kb.clear()
 
 
 class MSAModule(TorchWrapper):

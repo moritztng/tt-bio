@@ -18,6 +18,9 @@
 #include "llk_math_eltwise_unary_sfpu_silu.h"
 #include "llk_math_eltwise_binary_sfpu_binop.h"
 #endif
+#ifdef MM_GRES_SIG
+#include "../dit_ew_f32/dit_ew_sfpu.hpp"
+#endif
 
 void copy_block(uint32_t in_cb, uint32_t out_cb, uint32_t M_block_tiles, uint32_t N_block_tiles) {
     copy_tile_to_dst_init_short(in_cb);
@@ -258,10 +261,41 @@ void add_bias_gate_resid_block(
 #else
     const uint32_t dg = N_block_tiles % 4 == 0 ? 4 : N_block_tiles % 2 == 0 ? 2 : 1;
 #endif
+#ifdef MM_GRES_SIG
+    constexpr uint32_t sig_cb = tt::CBIndex::c_7;
+    MATH((ckernel::sfpu::_dit_ew_sfpu_init_()));
+#endif
     pack_reconfig_data_format(out_cb);
     for (uint32_t m = 0; m < M_block_tiles; m++) {
         for (uint32_t n0 = 0; n0 < N_block_tiles; n0 += dg) {
             const uint32_t t0 = m * N_block_tiles + n0;
+#ifdef MM_GRES_SIG
+            cb_reserve_back(sig_cb, dg);
+            reconfig_data_format_srca(gate_cb);
+            pack_reconfig_data_format(sig_cb);
+            copy_tile_to_dst_init_short(gate_cb);
+            tile_regs_acquire();
+            for (uint32_t j = 0; j < dg; j++) {
+                copy_tile(gate_cb, t0 + j, j);
+            }
+            for (uint32_t j = 0; j < dg; j++) {
+                dit_ew_f32_tile<0, 0, 2>(j);
+            }
+            tile_regs_commit();
+            tile_regs_wait();
+            for (uint32_t j = 0; j < dg; j++) {
+                pack_tile(j, sig_cb);
+            }
+            tile_regs_release();
+            cb_push_back(sig_cb, dg);
+            cb_wait_front(sig_cb, dg);
+            pack_reconfig_data_format(out_cb);
+            const uint32_t g_cb = sig_cb;
+            const uint32_t g_off = 0;
+#else
+            const uint32_t g_cb = gate_cb;
+            const uint32_t g_off = t0;
+#endif
             tile_regs_acquire();
 #ifdef MM_GRES_FP32
             reconfig_data_format_srca(in_cb);
@@ -269,15 +303,15 @@ void add_bias_gate_resid_block(
             for (uint32_t j = 0; j < dg; j++) {
                 copy_tile(in_cb, t0 + j, j);
             }
-            copy_tile_to_dst_init_short_with_dt(in_cb, gate_cb);
+            copy_tile_to_dst_init_short_with_dt(in_cb, g_cb);
             for (uint32_t j = 0; j < dg; j++) {
-                copy_tile(gate_cb, t0 + j, dg + j);
+                copy_tile(g_cb, g_off + j, dg + j);
             }
             mul_binary_tile_init();
             for (uint32_t j = 0; j < dg; j++) {
                 mul_binary_tile(j, dg + j, j);
             }
-            copy_tile_to_dst_init_short_with_dt(gate_cb, resid_cb);
+            copy_tile_to_dst_init_short_with_dt(g_cb, resid_cb);
             for (uint32_t j = 0; j < dg; j++) {
                 copy_tile(resid_cb, t0 + j, dg + j);
             }
@@ -291,11 +325,11 @@ void add_bias_gate_resid_block(
             for (uint32_t j = 0; j < dg; j++) {
                 add_tiles_bcast<BroadcastType::ROW>(in_cb, bias_cb, t0 + j, n0 + j, j);
             }
-            binary_dest_reuse_tiles_init<EltwiseBinaryType::ELWMUL, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(gate_cb);
-            reconfig_data_format_srcb(gate_cb);
+            binary_dest_reuse_tiles_init<EltwiseBinaryType::ELWMUL, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(g_cb);
+            reconfig_data_format_srcb(g_cb);
             for (uint32_t j = 0; j < dg; j++) {
                 binary_dest_reuse_tiles<EltwiseBinaryType::ELWMUL, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(
-                    gate_cb, t0 + j, j);
+                    g_cb, g_off + j, j);
             }
             binary_dest_reuse_tiles_init<EltwiseBinaryType::ELWADD, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(resid_cb);
             reconfig_data_format_srcb(resid_cb);
@@ -310,6 +344,9 @@ void add_bias_gate_resid_block(
                 pack_tile(j, out_cb);
             }
             tile_regs_release();
+#ifdef MM_GRES_SIG
+            cb_pop_front(sig_cb, dg);
+#endif
         }
         cb_push_back(out_cb, N_block_tiles);
     }
