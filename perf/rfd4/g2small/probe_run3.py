@@ -96,7 +96,7 @@ def _set_tok_fidelity(trunk, w_fid: str, ada_fid: str):
     saved = []
     w_ckc = TR._with_fidelity(trunk.compute_kernel_config, w_fid)
     a_ckc = TR._with_fidelity(trunk.compute_kernel_config, ada_fid)
-    for blk in trunk.layers:
+    for blk in trunk.blocks:
         for obj in (blk.mhba.mha, blk.transition.transition):
             if hasattr(obj, "wckc"):
                 saved.append((obj, "wckc", obj.wckc))
