@@ -444,8 +444,28 @@ MOL1_DIT_BH = frozenset({"dit_shoist", "atom_mm16", "adaln_mod"})
 # that hand the sample-broadcast mask core to core from 512 tokens. One call, 5 samples: 1024 1.495 -> 1.168 ms, 512
 # 0.432 -> 0.410. qb1 p150a at AICLK 1350, 3 warm folds per arm, coords identical: 512 74.93 -> 74.23 s, 1024 294.28 ->
 # 291.84 s (state/mol1/evidence/bh/diffstep.md).
-MOL1_BH = MOL1_T1 | MOL1_DIT_BH | T1_PSIG | {"trimul_t2", "trimul_t2w", "trimul_bres", "trunk_hifi2",
-                                            "ws_l1dest", "edm_device", "atom_l1", "inproj_split", "trimul_t2cm",
+# Plus the 45 Blackhole kernel levers the fleet already ships for other Protenix-family models, armed for Mol-1 as one
+# stack (`MOL1_BH_L3`), and `trimul_t2cm` dropped because the T2 tail levers supersede it. Nothing new in the kernels:
+# every name below is already registered and already graded on another model, so this is a lever arming and not a port.
+# Blackhole only -- Wormhole keeps its own `MOL1_WH` set, which these shapes are not tiled for.
+# Perf, within-chip B=4 ABBA on a .33 Galaxy chip (4 legs, A B A B): main 48.94 s/fold at AICLK 1331 against this stack
+# plus trimul_t1_wstream and ws_bh_chunks at 36.68 s/fold at 1306-1312. On its own the stack reads 51.897 -> 39.461 s/fold
+# at B=1 (1337 / 1325 MHz).
+# Accuracy, 44 paired folds a set, seed 101 + 3 warm, scored by perf/spd/grade.py: PASS on both verdict sets. The 11-complex
+# docking set reads DockQ +0.0148 [+0.0013, +0.0362], CA-lDDT +0.0030, TM +0.0028, pLDDT +0.0007, ipTM +0.0097, with the
+# same-seed top pose at 0.454 A against that panel own 0.850 A re-seed floor and 0.221 A on the complexes that reproduce
+# inside 2x the 0.60 A bar. The 512-aa set reads DockQ +0.0094, CA-lDDT +0.0029, TM +0.0014, pose 0.214 A.
+# Evidence: state/bxf/MOL1.md and state/bxf/VERDICT-mol1.md.
+MOL1_BH_L3 = frozenset({
+    "triatt_sdpa_tail", "triatt_tail_zt", "triatt_pack_grid", "triatt_tail_t_pipe", "pair_x8t", "ws_lut2",
+    "ws_hsplit", "ws_ln", "ws_ln_resid", "pair_ln", "pair_ln_hm", "apb_qkvg", "apb_sdpa", "apb_qkvf", "apb_cat",
+    "pwa_heads", "trimul_t1_lnpass", "trimul_t1_hrr", "trimul_t1_il4", "trimul_t1_il4g", "trimul_t1_fgate",
+    "trimul_t1b8", "trimul_t2_psig", "trimul_bres_bh", "dit_mask_mcast", "dit_kv_res", "dit_q128", "dit_rec_k",
+    "dit_step_mm", "dit_gres", "dit_mmgate", "dit_lean", "dit_hifi2", "dit_adaln_m5", "dit_mask_bf16", "adaln32",
+    "atom_frame", "atom_adaln32", "atom_ws", "atom_kvcat", "atom_gres", "small_mm", "pz_rows_dev", "dit_shoist_mm",
+    "dit_ew_f32"})
+MOL1_BH = MOL1_T1 | MOL1_DIT_BH | T1_PSIG | MOL1_BH_L3 | {"trimul_t2", "trimul_t2w", "trimul_bres", "trunk_hifi2",
+                                            "ws_l1dest", "edm_device", "atom_l1", "inproj_split",
                                             "dit_qkvf", "trimul_t1split", "dit_qbox", "dit_mask_chain"}
 # Mol-1 on Blackhole from 512 padded tokens (`size_levers`): bfp8 pair-transition weights in one chunk on the plain SwiGLU
 # kernel, the reblock move back writing bfp8 and T1's resident weights in bfp8. Graded as one stack over MOL1_BH, qb1
