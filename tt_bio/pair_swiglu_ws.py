@@ -219,7 +219,10 @@ def _build(x, w12, w3, out, device, mt, kt, nh, ct, fidelity, defines, silu_poly
         fmt = ttnn.CBFormatDescriptor(buffer_index=idx, data_format=dtype, page_size=size)
         return ttnn.CBDescriptor(total_size=tiles * size, core_ranges=grid, format_descriptors=[fmt])
 
-    cbs = [cb(X_CB, 2 * kt, x.dtype), cb(W3_CB, nh * ct, w3.dtype), cb(HID_CB, 2 * nh), cb(OUT_CB, 2 * ct, out.dtype)]
+    act_dt = ttnn.bfloat8_b if ("WS_ACT8", "1") in defines else ttnn.bfloat16
+    hid_depth = nh if (bias is not None and not bw) else 2 * nh
+    cbs = [cb(X_CB, 2 * kt, x.dtype), cb(W3_CB, nh * ct, w3.dtype), cb(HID_CB, hid_depth, act_dt),
+           cb(OUT_CB, 2 * ct, out.dtype)]
     if bias is None or bw:
         cbs += [cb(W12_CB, kt * 2 * nh, w12.dtype), cb(GATE_CB, 2 * _SW)]
     if bw:
@@ -237,7 +240,7 @@ def _build(x, w12, w3, out, device, mt, kt, nh, ct, fidelity, defines, silu_poly
         # which compute alone fills and drains, go single-buffered to pay for them (same L1 as without). NOCOPY: the
         # residual is x and the sum bf16, no copy. `gres`: the float32 gate beside the residual, the sum over z only.
         rd = x.dtype if nocopy else ttnn.float32       # bfloat8_b under pair_bfp8z (WS_Z8)
-        cbs = ([cb(X_CB, kt, x.dtype), cb(W3_CB, nh * ct, w3.dtype), cb(HID_CB, nh), cb(OUT_CB, ct, rd)]
+        cbs = ([cb(X_CB, kt, x.dtype), cb(W3_CB, nh * ct, w3.dtype), cb(HID_CB, nh, act_dt), cb(OUT_CB, ct, rd)]
                + ([] if nocopy or gres is not None else [cb(OUTB_CB, ct)]) + [cb(RES_CB, ct, rd)]
                + ([] if gres is None else [cb(GRES_CB, ct, ttnn.float32)]) + cbs[4:])
     elif ("WS_RESID", "1") in defines and ("WS_RES_X", "1") not in defines:
@@ -248,10 +251,11 @@ def _build(x, w12, w3, out, device, mt, kt, nh, ct, fidelity, defines, silu_poly
     scaler = eps_bits = 0
     if ln is not None:
         import struct
-        # The normalised x the matmuls read, bf16. One row deep: the packer writes it only after the unpacker has
-        # popped the last row, and the math thread cannot start that row's norm earlier anyway. Bit-identical.
-        cbs[0] = cb(X_CB, kt)
-        cbs += [cb(XRAW_CB, 2 * kt, x.dtype), cb(GAMMA_CB, kt), cb(BETA_CB, kt), cb(SCALER_CB, 1)]
+        # The normalised x the matmuls read (bf16, or bfp8 under WS_ACT8). One row deep: the packer writes it only after
+        # the unpacker has popped the last row, and the math thread cannot start that row's norm earlier anyway.
+        cbs[0] = cb(X_CB, kt, act_dt)
+        no_gb = ("LN_NO_GB", "1") in defines
+        cbs += [cb(XRAW_CB, 2 * kt, x.dtype)] + ([] if no_gb else [cb(GAMMA_CB, kt), cb(BETA_CB, kt)]) + [cb(SCALER_CB, 1)]
         cbs += [cb(i, kt if n is None else n, ttnn.float32) for i, n in LN_F32_CBS]
         inv = struct.unpack("<I", struct.pack("<f", 1.0 / (32 * kt)))[0] >> 16
         scaler = (inv << 16) | inv          # 1/K as a packed bf16 pair, exact for K a power of two
@@ -505,6 +509,16 @@ def relu_weights(w1: torch.Tensor, b1: torch.Tensor, w2: torch.Tensor, b2: torch
     up = lambda t, d=ttnn.bfloat16: ttnn.from_torch(t.contiguous(), dtype=d, layout=ttnn.TILE_LAYOUT,  # noqa: E731
                                                     device=device)
     return up(w1, dtype), up(b1.reshape(1, -1).expand(32, -1)), up(w2, dtype), up(b2.reshape(1, -1).expand(32, -1))
+
+
+def relu_weights_folded(w1: torch.Tensor, b1: torch.Tensor, w2: torch.Tensor, b2: torch.Tensor,
+                        ln_w: torch.Tensor, ln_b: torch.Tensor, device, dtype=ttnn.bfloat16):
+    """`relu_weights` with LayerNorm's affine `(ln_w, ln_b)` folded into `(w1, b1)` in float64:
+    `w1' = diag(ln_w) @ w1`, `b1' = ln_b @ w1 + b1`, so the kernel's LN prologue skips `* gamma` and `+ beta`."""
+    w1_64 = w1.double()
+    w1_f = (ln_w.double().reshape(-1, 1) * w1_64).float()
+    b1_f = (ln_b.double() @ w1_64 + b1.double()).float()
+    return relu_weights(w1_f, b1_f, w2, b2, device, dtype=dtype)
 
 
 def relu_eligible(x, w1, w2, ln=(), resid=None) -> bool:
