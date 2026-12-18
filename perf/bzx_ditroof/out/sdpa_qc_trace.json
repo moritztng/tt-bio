@@ -1,0 +1,50 @@
+{
+ "arms": {
+  "base": {
+   "digest": "af02cf73f51a2b5e",
+   "chunks": [
+    256,
+    256,
+    "(11, 10)",
+    null
+   ],
+   "us": 79.43,
+   "us_min": 79.05
+  },
+  "dit_q128": {
+   "digest": "af02cf73f51a2b5e",
+   "chunks": [
+    128,
+    256,
+    "(11, 10)",
+    null
+   ],
+   "us": 49.29,
+   "us_min": 48.95
+  },
+  "qc64": {
+   "digest": "af02cf73f51a2b5e",
+   "chunks": [
+    64,
+    256,
+    "(11, 10)",
+    null
+   ],
+   "us": 57.49,
+   "us_min": 57.18
+  },
+  "qc32": {
+   "digest": "af02cf73f51a2b5e",
+   "chunks": [
+    32,
+    256,
+    "(11, 10)",
+    null
+   ],
+   "us": 68.83,
+   "us_min": 68.11
+  }
+ },
+ "trace": true,
+ "aiclk": {}
+}

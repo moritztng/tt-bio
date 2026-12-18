@@ -1,0 +1,6 @@
+S6 grade walls (warm reps, s6 - n0 same input+seed), from run_s6/*/k*/bench.jsonl.
+NOT a timing claim: three cards ran at once, load 4-10, and s6/k2 was rerun on card 0 while n0/k2 ran on card 3.
+The benchlocked timing is chain3 in state/bzx/STACKS.md (S6 section): -0.115 s a fold.
+Paired warm folds: 36. delta median -0.612 s, mean -0.682 s.
+AICLK fold medians across both arms: median 1312 MHz, min 1237, max 1350.
+Page cell l512, card 3 both arms: seed 102 17.407 -> 16.993 s (1268/1237 MHz), seed 103 17.443 -> 16.992 s (1268/1256), seed 104 17.331 -> 17.262 s (1262/1243).

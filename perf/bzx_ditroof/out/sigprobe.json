@@ -1,0 +1,100 @@
+{
+ "grid": [
+  11,
+  10
+ ],
+ "cells": [
+  {
+   "cols": 36864,
+   "mem": "DRAM",
+   "op": "sigmoid",
+   "us": 318.1,
+   "us_min": 313.5
+  },
+  {
+   "cols": 36864,
+   "mem": "DRAM",
+   "op": "relu",
+   "us": 207.5,
+   "us_min": 206.0
+  },
+  {
+   "cols": 36864,
+   "mem": "DRAM",
+   "op": "exp",
+   "us": 293.6,
+   "us_min": 289.7
+  },
+  {
+   "cols": 36864,
+   "mem": "DRAM",
+   "op": "clone",
+   "us": 200.6,
+   "us_min": 198.8
+  },
+  {
+   "cols": 3072,
+   "mem": "DRAM",
+   "op": "sigmoid",
+   "us": 24.0,
+   "us_min": 23.5
+  },
+  {
+   "cols": 3072,
+   "mem": "DRAM",
+   "op": "relu",
+   "us": 20.5,
+   "us_min": 20.1
+  },
+  {
+   "cols": 3072,
+   "mem": "DRAM",
+   "op": "exp",
+   "us": 25.0,
+   "us_min": 24.6
+  },
+  {
+   "cols": 3072,
+   "mem": "DRAM",
+   "op": "clone",
+   "us": 19.3,
+   "us_min": 19.1
+  },
+  {
+   "cols": 3072,
+   "mem": "L1",
+   "op": "sigmoid",
+   "us": 17.7,
+   "us_min": 17.5
+  },
+  {
+   "cols": 3072,
+   "mem": "L1",
+   "op": "relu",
+   "us": 11.2,
+   "us_min": 10.6
+  },
+  {
+   "cols": 3072,
+   "mem": "L1",
+   "op": "exp",
+   "us": 16.9,
+   "us_min": 16.2
+  },
+  {
+   "cols": 3072,
+   "mem": "L1",
+   "op": "clone",
+   "us": 8.9,
+   "us_min": 8.2
+  }
+ ],
+ "aiclk": {
+  "0": {
+   "min": 1350,
+   "max": 1350,
+   "median": 1350,
+   "n": 4
+  }
+ }
+}
