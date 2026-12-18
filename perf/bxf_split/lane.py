@@ -74,6 +74,18 @@ def main() -> int:
             finally:
                 stamp("out")
         engine.design = eng
+        # Where the post-design wall goes: the writes themselves vs tearing the writer pool and its
+        # forkserver down at the end of every design() call (writer_scope -> close_writers).
+        for name in ("write_designs", "close_writers"):
+            fn = getattr(IO, name)
+
+            def timed(*x, _fn=fn, _k=name, **k):
+                t = time.perf_counter()
+                try:
+                    return _fn(*x, **k)
+                finally:
+                    seg[_k + "_s"] = seg.get(_k + "_s", 0.0) + time.perf_counter() - t
+            setattr(IO, name, timed)
         out_root = Path(tempfile.mkdtemp(prefix="bxf-split-rfd4-"))
         n = {"i": 0}
 
@@ -116,6 +128,7 @@ def main() -> int:
              "fold_s": round(seg["out"] - seg["in"], 4), "fold_cpu_s": round(seg["out_cpu"] - seg["in_cpu"], 4),
              "post_s": round(seg["t1"] - seg["out"], 4), "post_cpu_s": round(seg["t1_cpu"] - seg["out_cpu"], 4),
              "outputs_s": round(outputs_s, 4),
+             **{k: round(v, 4) for k, v in seg.items() if k in ("write_designs_s", "close_writers_s")},
              "aiclk": {k: cs.get(k) for k in ("median", "min", "max", "n")},
              "loadavg": open("/proc/loadavg").read().split()[:3]}
         r["movable_frac"] = round((r["post_s"] + r["outputs_s"]) / (r["wall_s"] + r["outputs_s"]), 4)
