@@ -809,6 +809,22 @@ model: ESMFold2 CA-lDDT -0.0009 [-0.0051, +0.0019], ESMFold2-Fast -0.0014 [-0.00
 0.54 A and 0.58 A against 1.85 A and 1.64 A between seeds. At 512 residues on p150a it takes 1.68 s off ESMFold2 and
 0.96 s off ESMFold2-Fast, 2.3 s off ESMFold2-Fast at 1024.
 
+Blackhole `--fast` adds a further group that normal mode does not take: the pair SwiGLU sigmoid from a
+3-segment lookup and its silu on the packer thread (`ws_lut2`, `ws_psilu`), the trimul einsum and its
+bfp8 T1 gather (`trimul_bres_hifi2`, `trimul_t1b8`, `trimul_t1b8_il16`, `trimul_t2_psig`,
+`trimul_sig_lut2`), a flat confidence read (`ef2_conf_flat`), the pair-state and per-loop dropout draws
+on the device instead of the host (`ef2_dev_pair_state`, `ef2_dev_lm_dropout`), the Blackhole module
+tuning block (`ef2_bh_knobs`), and the diffusion transformer's hoisted conditioning, block-fp8 token
+weights, HiFi2 linears and gated residual (`adaln_at`, `dit_shoist`, `dit_shoist_mm`, `dit_w8`,
+`dit_hifi2`, `dit_gres`, `dit_gres_n3`, `dit_gres_m2`). At 512 residues on p150a (1350 MHz) it takes
+ESMFold2-Fast `--fast` from 5.46 to 4.69 s and ESMFold2 `--fast` from 8.30 to 7.76 s. Graded as a stack
+on the fast bar, 11 complexes x 5 seeds x 5 samples on each of two accuracy sets: pLDDT -0.0016 on the
+512-token set and -0.0077 on the full set, against a 0.03 bar. **Normal mode does not take it**: the same
+group fails the normal bar on both sets (512-token pose median 2.487 A against 1.859 A; full-set pLDDT
+-0.0089, CI [-0.0130, -0.0049], bar 0.005), and so do the two subsets that drop its worst-ranked levers.
+The fast bar is a flat 0.03 on pLDDT and the normal bar is 0.005 with a CI test, so the same perturbation
+clears one and not the other.
+
 **Accuracy: moves, inside the fast bar.** On 11 complexes x 4 seeds on Blackhole, ESMFold2-Fast
 `--fast` against the same mode without the stack: CA-lDDT -0.0000 [-0.0003, +0.0002], TM-score
 +0.0013, docking success 24/44 in both arms. ESMFold2 with the stack in normal mode clears the fast
