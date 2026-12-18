@@ -43,6 +43,11 @@ def test_a_model_names_its_own_sets_and_the_harness_switch_still_wins(monkeypatc
     assert of3.WH_NORMAL_MODEL_LEVERS["openbind"] == {"dit_fuse", "dit_l1", "dit_kl1", "apb_ln", "trimul_sig6"}
     assert of3.NORMAL_LEVERS | of3.NORMAL_MODEL_LEVERS["openfold3"] <= of3.FAST_LEVERS
     assert all(of3.WH_NORMAL_LEVERS | v <= of3.WH_FAST_LEVERS for v in of3.WH_NORMAL_MODEL_LEVERS.values())
+    bh_normal, bh_fast = of3.BH_MODEL_LEVERS["openfold3"]
+    assert set(of3.BH_MODEL_LEVERS) == {"openfold3"} and (bh_normal | bh_fast) <= set(T.LEVERS)
+    assert bh_fast - of3.FAST_LEVERS == of3._OF3_BH_TRUNK | {"ws_lut2", "dit_hifi2"}
+    assert of3.FAST_LEVERS - bh_fast == {"trimul_t2cm"} and "trimul_t2cm" not in bh_normal
+    assert bh_normal - bh_fast == {"pair_trans_pb", "ws_resid", "transition_b8", "pair_ln"}   # 9HL2 pose loss in --fast
 
 
 def test_parse_expands_modes_and_rejects_unknown_names():
@@ -225,22 +230,26 @@ def test_boltz2_mode_sets_name_only_known_levers():
                                                     "ws_l1dest", "ws_psilu",
                                                     "ws_lut2", "dit_shoist", "adaln_at", "triatt_tail_t_pipe",
                                                     "triatt_ln_b8", "triatt_ln_b8g", "transition_b8",
-                                                    "triatt_sdpa_tail", "triatt_lofi", "dit_gres", "dit_gres_n3", "dit_qbox",
+                                                    "triatt_sdpa_tail", "dit_gres", "dit_gres_n3", "dit_qbox",
                                                     "dit_shard", "dit_fc123g", "atom_mod", "dit_tl1", "dit_cond_l1",
                                                     "dit_act_l1", "pair_ln", "pair_ln_hm", "apb_qkvf_bf16", "ie_dev",
                                                     "dit_ew_f32", "dit_cond_sh8", "atom_trans_gres", "dit_bias8",
-                                                    "pair_trans_pb"}
+                                                    "pair_trans_pb", "diff_lanes", "dit_qsplit", "dit_sdpa_rd",
+                                                    "dit_sig_cons", "dit_sig_bf16", "dit_hifi2", "dit_w8",
+                                                    "dit_qkvf_h2", "triatt_lofi_sn", "dit_gres_m2",
+                                                    "dit_act_l1_tok", "dit_cond_l1_b1"}
     assert B.WH_LEVERS_NORMAL <= B.WH_LEVERS_FAST
     assert B.BH_LEVERS_NORMAL <= B.BH_LEVERS_FAST
-    assert B.BH_LEVERS_FAST - B.BH_LEVERS_NORMAL == {"acc_off", "trimul_bres_bh", "opm_b8", "trimul_gin",
-                                                     "dit_chunk", "dit_hifi2", "dit_mask8", "dit_w8", "small_mm",
-                                                     "dit_qkvf_h2"}
+    assert B.BH_LEVERS_FAST - B.BH_LEVERS_NORMAL == {"acc_off", "trimul_bres_bh", "opm_b8", "trimul_gin", "triatt_lofi",
+                                                     "dit_chunk", "dit_mask8", "small_mm"}
     assert not ({"diffusion_bf16", "dit_sdpa", "atom_sdpa"} & (B.LEVERS_FAST | B.WH_LEVERS_FAST | B.BH_LEVERS_FAST))
 
 
 def test_pxdesign_wormhole_set_names_only_known_levers():
-    from tt_bio.pxdesign.model import WH_DESIGN_LEVERS
+    from tt_bio.protenix import BH_DIT_FP32_NORMAL
+    from tt_bio.pxdesign.model import BH_DESIGN_LEVERS, WH_DESIGN_LEVERS
 
+    assert BH_DESIGN_LEVERS == T.NORMAL_LEVERS | BH_DIT_FP32_NORMAL and BH_DESIGN_LEVERS <= set(T.LEVERS)
     assert WH_DESIGN_LEVERS <= set(T.LEVERS)
     assert WH_DESIGN_LEVERS - T.NORMAL_LEVERS == {"adaln_mod", "atom_kvcat", "atom_mm16", "pz_device", "dit_shoist", "dit_qsplit",
                                                    "dit_shoist_mm", "dit_step_mm", "dit_kc", "dit_mask8",
@@ -362,7 +371,7 @@ def test_opendde_fast_set_names_only_known_levers():
                                                 "triatt_ln_b8", "triatt_ln_b8g", "ws_psilu", "trimul_t1_psig"} | WH_DIT | WH_X8 | WH_FAST_S2 | WH_PVD_F
     assert WH_DIT < BH_DIT
     assert WH_X8 == {"trimul_x8", "pair_x8t"} <= set(T.LEVERS)
-    assert BH_FAST_LEVERS == (WH_FAST_LEVERS - WH_X8 - WH_FAST_S2 - WH_PVD_F) | WS_FAST | {"ws_lofi", "trimul_bres_bh"} | BH_DIT | BH_TRUNK | BH_X8_F
+    assert BH_FAST_LEVERS == (WH_FAST_LEVERS - WH_X8 - WH_FAST_S2 - WH_PVD_F) | WS_FAST | {"ws_lofi", "trimul_bres_bh", "trimul_t1_c512"} | BH_DIT | BH_TRUNK | BH_X8_F
     assert BH_FAST_LEVERS <= set(T.LEVERS) | T.UNGRADED_LEVERS
 
 
@@ -500,19 +509,17 @@ def test_dit_cond_l1_cfg_grids_and_guards(monkeypatch):
         assert make_dt(12, 10)._cond_l1_cfg(fake_s(8, 512)) is None
 
 
-def test_dit_w8_and_dit_qkvf_h2_fast_only_and_triatt_lofi_tail(monkeypatch):
+def test_dit_w8_and_dit_qkvf_h2_in_bh_normal_and_triatt_lofi_tail(monkeypatch):
     import tt_bio.boltz2 as B2
-    assert {"dit_w8", "dit_qkvf_h2"} <= frozenset(T.LEVERS)
-    # Graded on Boltz-2 only, so both stay out of every shared cross-model set. The token-DiT three
-    # (dit_w8 + dit_hifi2 + dit_mask8) are fast-only: they passed the normal bar on the older 659e18c1f base
-    # (run9/n_w8, pose 1.276 A vs a 1.564 A floor) but FAIL it on the current normal set both ways, stacked on
-    # top of it (grade_union.md, TM CI [-0.0063, -0.0001]) and swapped in for triatt_lofi (grade_bisect.md,
-    # pose 1.698 A vs a 1.543 A floor). triatt_lofi is in BH normal; dit_qkvf_h2 has only ever been fast.
-    assert {"dit_w8", "dit_qkvf_h2"} <= T.UNGRADED_LEVERS
-    assert not ({"dit_w8", "dit_qkvf_h2"} & (T.FAST_LEVERS | T.NORMAL_LEVERS))
-    assert {"dit_w8", "dit_qkvf_h2", "triatt_lofi"} <= B2.BH_LEVERS_FAST
-    assert not ({"dit_w8", "dit_hifi2", "dit_mask8", "dit_qkvf_h2"} & B2.BH_LEVERS_NORMAL)
-    assert "triatt_lofi" in B2.BH_LEVERS_NORMAL
+    assert {"dit_hifi2", "dit_w8", "dit_qkvf_h2"} <= frozenset(T.LEVERS)
+    # Graded on Boltz-2 Blackhole normal only (88 paired folds on both the 11-complex and cropped-512 sets,
+    # state/bzg/DITSTEPPREC.md), so they stay out of every shared cross-model set and Wormhole sets.
+    # dit_mask8 and triatt_lofi remain Blackhole --fast-only.
+    assert {"dit_hifi2", "dit_w8", "dit_qkvf_h2"} <= T.UNGRADED_LEVERS
+    assert not ({"dit_hifi2", "dit_w8", "dit_qkvf_h2"} & (T.FAST_LEVERS | T.NORMAL_LEVERS))
+    assert {"dit_hifi2", "dit_w8", "dit_qkvf_h2"} <= B2.BH_LEVERS_NORMAL <= B2.BH_LEVERS_FAST
+    assert {"dit_mask8", "triatt_lofi"} <= B2.BH_LEVERS_FAST
+    assert not ({"dit_mask8", "triatt_lofi"} & B2.BH_LEVERS_NORMAL)
     assert not ({"dit_w8", "dit_qkvf_h2", "triatt_lofi"} & B2.WH_LEVERS_FAST)
     # Verify triatt_sdpa_tail selects LoFi only when triatt_lofi + lofi_allowed()
     import tt_bio.triatt_sdpa_tail as TST
@@ -603,3 +610,45 @@ def test_diff3_levers_are_named_boltz2_only_and_blackhole_only():
     assert "dit_bias8" in T.UNGRADED_LEVERS & boltz2.BH_LEVERS_NORMAL and "dit_bias8" not in boltz2.WH_LEVERS_NORMAL
     # Ungated until fixed: it collapses some cropped 512-token inputs (state/bzg/MAINGRADE.md).
     assert "dit_sparse_a2t" not in boltz2.BH_LEVERS_FAST
+
+
+def test_triatt_lofi_sn_lever(monkeypatch):
+    """`triatt_lofi_sn` lowers SDPA fidelity only on the starting-node variant (`ending is False`),
+    stays in Boltz-2's Blackhole sets only, and stays off on Wormhole or for callers without `ending`."""
+    import types
+    from tt_bio import boltz2, triatt_sdpa_tail as TST
+
+    assert "triatt_lofi_sn" in T.LEVERS and "triatt_lofi_sn" in T.UNGRADED_LEVERS
+    assert "triatt_lofi_sn" not in (T.NORMAL_LEVERS | T.FAST_LEVERS)
+    assert "triatt_lofi_sn" in boltz2.BH_LEVERS_NORMAL and "triatt_lofi_sn" in boltz2.BH_LEVERS_FAST
+    assert "triatt_lofi_sn" not in (boltz2.WH_LEVERS_NORMAL | boltz2.WH_LEVERS_FAST)
+
+    monkeypatch.setattr(T, "is_wormhole", lambda: False)
+    with T.levers("triatt_lofi_sn"):
+        assert T.triatt_lofi_on(False) is True
+        assert T.triatt_lofi_on(True) is False
+        assert T.triatt_lofi_on(None) is False
+    with T.levers("triatt_lofi"):
+        assert all(T.triatt_lofi_on(e) is True for e in (False, True, None))
+    monkeypatch.setattr(T, "is_wormhole", lambda: True)
+    with T.levers("triatt_lofi_sn"):
+        assert T.triatt_lofi_on(False) is False
+
+    monkeypatch.setattr(T, "is_wormhole", lambda: False)
+    seen = []
+    monkeypatch.setattr(TST, "_dram_tile", lambda *a, **kw: True)
+    monkeypatch.setattr(TST, "core_groups", lambda g, h: [(0, 0)])
+    monkeypatch.setattr(TST, "plan_chunks", lambda s, b, n: [(0, s)])
+    monkeypatch.setattr(TST, "_build", lambda *a, **kw: seen.append(a[12][0]) or None)
+    t = types.SimpleNamespace(shape=(1, 4, 32, 32), padded_shape=(1, 4, 32, 32), dtype=T.ttnn.bfloat16,
+                              memory_config=lambda: types.SimpleNamespace(buffer_type=T.ttnn.BufferType.DRAM),
+                              buffer_address=lambda: 1, device=lambda: None)
+    wo = types.SimpleNamespace(shape=(128, 128), padded_shape=(128, 128), dtype=T.ttnn.bfloat16,
+                               memory_config=lambda: types.SimpleNamespace(buffer_type=T.ttnn.BufferType.DRAM),
+                               buffer_address=lambda: 2, device=lambda: None)
+    with T.levers("triatt_lofi_sn"):
+        for ending in (False, True, None):
+            TST._CACHE.clear()
+            TST.sdpa_tail(t, t, t, t, t, wo, t, t, 1.0, ending=ending)
+    TST._CACHE.clear()
+    assert seen == [T.ttnn.MathFidelity.LoFi, T.ttnn.MathFidelity.HiFi2, T.ttnn.MathFidelity.HiFi2]

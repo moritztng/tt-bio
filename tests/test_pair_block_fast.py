@@ -19,16 +19,25 @@ def _fake_tensor(shape=(4, 352, 352, 384), dtype=ttnn.bfloat16):
     )
 
 
-def test_pair_block_fast_and_lofi_are_opt_in_only():
+def test_pair_block_fast_and_lofi_lever_sets(monkeypatch):
     for name in ("pair_block_fast", "pair_block_lofi"):
         assert name in T.LEVERS
         assert name in T.UNGRADED_LEVERS
+        assert name in TR.TRAIN_DROPS
         assert name not in T.NORMAL_LEVERS
         assert name not in T.FAST_LEVERS
         assert name not in TR.NORMAL_LEVERS
         assert name not in TR.FAST_LEVERS
-        assert name not in TR.WH_NORMAL_LEVERS
-        assert name not in TR.WH_FAST_LEVERS
+    assert "pair_block_fast" not in TR.WH_NORMAL_LEVERS
+    assert "pair_block_fast" not in TR.WH_FAST_LEVERS
+    assert "pair_block_lofi" in TR.WH_NORMAL_LEVERS
+    assert "pair_block_lofi" in TR.WH_FAST_LEVERS
+    monkeypatch.delenv("TT_BIO_LEVERS", raising=False)
+    monkeypatch.setattr(T, "is_wormhole", lambda: True)
+    for fast in (False, True):
+        monkeypatch.setattr(T, "_FAST_MODE", fast)
+        assert "pair_block_lofi" in TR.mode_levers(training=False)
+        assert "pair_block_lofi" not in TR.mode_levers(training=True)
 
 
 def test_pair_relu_default_defines_unchanged(monkeypatch):

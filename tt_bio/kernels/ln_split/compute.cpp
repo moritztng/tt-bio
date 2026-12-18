@@ -28,6 +28,7 @@ constexpr uint32_t G = get_compile_time_arg_val(1);
 constexpr uint32_t HAS_W = get_compile_time_arg_val(2);
 constexpr uint32_t HAS_B = get_compile_time_arg_val(3);
 constexpr uint32_t FULL = get_compile_time_arg_val(4);
+constexpr uint32_t SIG_W = get_compile_time_arg_val(5);
 
 constexpr uint32_t cb_out = tt::CBIndex::c_2;
 constexpr uint32_t cb_x = tt::CBIndex::c_7;
@@ -44,6 +45,7 @@ constexpr uint32_t cb_tmp = tt::CBIndex::c_17;
 constexpr uint32_t cb_parts2 = tt::CBIndex::c_18;
 constexpr uint32_t cb_var = tt::CBIndex::c_19;
 constexpr uint32_t cb_rstd = tt::CBIndex::c_20;
+constexpr uint32_t cb_sig = tt::CBIndex::c_21;
 
 struct LnCbs {
     static constexpr uint32_t Kt = KC, x = cb_x, gamma = cb_gamma, beta = cb_beta, scaler = cb_scaler, eps = cb_eps,
@@ -113,6 +115,24 @@ ALWI void finish(uint32_t in) {
         reconfig_data_format_srca(in);
         copy_tile_to_dst_init_short(in);
     }
+#if defined(LN_FAST) && LN_FAST
+    cb_reserve_back(cb_out, KC);
+    for (uint32_t i0 = 0; i0 < KC; i0 += 4) {
+        const uint32_t n = KC - i0 < 4 ? KC - i0 : 4;
+        tile_regs_acquire();
+        for (uint32_t j = 0; j < n; ++j) {
+            if constexpr (HAS_B && FULL) add_tiles(in, cb_beta, i0 + j, i0 + j, j);
+            else if constexpr (HAS_B) add_tiles_bcast_rows(in, cb_beta, i0 + j, i0 + j, j);
+            else copy_tile(in, i0 + j, j);
+            round_bf16_rne_tile(j);
+        }
+        tile_regs_commit();
+        tile_regs_wait();
+        for (uint32_t j = 0; j < n; ++j) pack_tile(j, cb_out);
+        tile_regs_release();
+    }
+    cb_push_back(cb_out, KC);
+#else
     for (uint32_t i = 0; i < KC; ++i) {   // one tile at a time, so the writer's DRAM writes overlap this stage
         cb_reserve_back(cb_out, 1);
         tile_regs_acquire();
@@ -126,13 +146,42 @@ ALWI void finish(uint32_t in) {
         tile_regs_release();
         cb_push_back(cb_out, 1);
     }
+#endif
     cb_pop_front(in, KC);
+}
+
+
+// Exact bf16 sigmoid of cb_gamma (KC tiles, popped) into cb_sig, matching ttnn.sigmoid on bf16 bit for bit
+// (exp_21f, one reciprocal iteration, fp16b rounding) even though this kernel runs with fp32_dest_acc_en=true.
+ALWI void sigmoid_bf16_gamma() {
+    cb_wait_front(cb_gamma, KC);
+    cb_reserve_back(cb_sig, KC);
+    reconfig_data_format_srca(cb_gamma);
+    pack_reconfig_data_format(cb_sig);
+    for (uint32_t i0 = 0; i0 < KC; i0 += 4) {
+        const uint32_t n = KC - i0 < 4 ? KC - i0 : 4;
+        tile_regs_acquire();
+        copy_tile_to_dst_init_short(cb_gamma);
+        for (uint32_t j = 0; j < n; ++j) copy_tile(cb_gamma, i0 + j, j);
+        MATH((llk_math_eltwise_unary_sfpu_sigmoid_init<false>()));
+        for (uint32_t j = 0; j < n; ++j) {
+            MATH((llk_math_eltwise_unary_sfpu_sigmoid<false, false>(j, VectorMode::RC)));
+        }
+        tile_regs_commit();
+        tile_regs_wait();
+        for (uint32_t j = 0; j < n; ++j) pack_tile(j, cb_sig);
+        tile_regs_release();
+    }
+    cb_push_back(cb_sig, KC);
+    cb_pop_front(cb_gamma, KC);
 }
 
 void kernel_main() {
     binary_op_init_common(cb_x, cb_scaler, cb_p1);
     cb_wait_front(cb_scaler, 1);
+#if !defined(LN_FAST) || !LN_FAST
     cb_wait_front(cb_eps, 1);
+#endif
 
     ln_prologue::row_mean<LnCbs>(cb_x, cb_p1, false);         // partial sum / K
     sum_parts(cb_parts1, cb_mean);                        // mean
@@ -142,16 +191,22 @@ void kernel_main() {
     cb_pop_front(cb_mean, 1);
     cb_wait_front(cb_xc, KC);
     ln_prologue::row_mean<LnCbs>(cb_tmp, cb_p2, true);        // partial sum (x - mean)^2 / K
+    if constexpr (SIG_W && HAS_W) sigmoid_bf16_gamma();       // overlaps writer all-gather of cb_parts2
     sum_parts(cb_parts2, cb_var);                         // biased variance
+#if defined(LN_FAST) && LN_FAST
+    cb_wait_front(cb_eps, 1);
+#endif
     ln_prologue::rstd<LnCbs>();
     ln_prologue::stage<LnCbs, ln_prologue::MUL_COL, 4>(cb_xc, cb_rstd, cb_tmp);
     cb_pop_front(cb_xc, KC);
     cb_pop_front(cb_rstd, 1);
     if constexpr (HAS_W) {
-        cb_wait_front(cb_gamma, KC);   // read after x: the statistics do not wait for it
+        constexpr uint32_t cb_w = SIG_W ? cb_sig : cb_gamma;
+        cb_wait_front(cb_w, KC);   // read after x: the statistics do not wait for it
         cb_wait_front(cb_tmp, KC);
-        ln_prologue::stage<LnCbs, FULL ? ln_prologue::MUL : ln_prologue::MUL_ROW, 4>(cb_tmp, cb_gamma, cb_xc);
+        ln_prologue::stage<LnCbs, FULL ? ln_prologue::MUL : ln_prologue::MUL_ROW, 4>(cb_tmp, cb_w, cb_xc);
         cb_pop_front(cb_tmp, KC);
+        if constexpr (SIG_W) cb_pop_front(cb_sig, KC);
         finish(cb_xc);
     } else {
         finish(cb_tmp);

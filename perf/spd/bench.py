@@ -10,7 +10,7 @@ shape, compile) then N warm reps, each on its own seed. Every rep appends one JS
     python perf/spd/bench.py --out RUN/of3   --chip 3 --model openfold3 --inputs c730
     python perf/spd/bench.py --out RUN/bc2   --chip 3 --model bindcraft2 --warm 2
 
---model: protenix-v2 (default), protenix-v1, opendde, opendde-abag, openfold3, openbind, boltz2, rf3, af2ig, esmfold2 or esmfold2-fast fold
+--model: protenix-v2 (default), protenix-v1, opendde, opendde-v2, opendde-abag, openfold3, openbind, boltz2, rf3, af2ig, esmfold2 or esmfold2-fast fold
 through `Worker.load_model` and `predict_one`, the code a JapanFold worker runs, and time the model's own fold call
 (`fold`; Boltz-2's `predict_step`, RF3's `predict`, ESMFold2's `forward`; AF2-IG's `af2ig.fold`, which draws no samples
 and reads no seed, so its warm reps are repeats).
@@ -56,12 +56,16 @@ trajectory's own design timing. That is a throughput figure; the default 1 stays
 import argparse, gc, glob, hashlib, json, os, re, socket, subprocess, sys, threading, time
 from pathlib import Path
 
+_REPO_ROOT = str(Path(__file__).resolve().parents[2])
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+
 ap = argparse.ArgumentParser()
 ap.add_argument("--out", required=True, type=Path)
 ap.add_argument("--chip", required=True, type=int, help="UMD index handed to TT_VISIBLE_DEVICES")
 ap.add_argument("--model", default="protenix-v2",
                 choices=("protenix-v2", "protenix-v1", "opendde", "opendde-abag", "openfold3", "openbind", "boltz2", "rf3", "bindcraft2", "af2ig",
-                         "esmfold2", "esmfold2-fast", "mol1"))
+                         "esmfold2", "esmfold2-fast", "mol1", "opendde-v2"))
 ap.add_argument("--arm", default="exact")
 ap.add_argument("--inputs", default="c730")
 ap.add_argument("--warm", type=int, default=3)
@@ -172,7 +176,7 @@ PV2 = a.model == "protenix-v2"
 # `L=+lever` edits the model's own mode set (tenstorrent.model_levers), which every model reads from TT_BIO_LEVERS.
 RELATIVE = LEVER_SPEC is not None and LEVER_SPEC[:1] in ("+", "-")
 if LEVER_SPEC is not None and (RELATIVE and PV2 or a.model in ("openfold3", "openbind", "rf3", "opendde", "opendde-abag", "boltz2", "esmfold2",
-                                           "esmfold2-fast", "mol1")):
+                                           "esmfold2-fast", "mol1", "opendde-v2")):
     # OpenFold3, OpenBind-0, RF3, OpenDDE and Boltz-2 build under `tenstorrent.model_levers()`, ESMFold2 folds under
     # `lever_scope`; all read the set from TT_BIO_LEVERS.
     ARM_ENV["TT_BIO_LEVERS"] = LEVER_SPEC

@@ -234,3 +234,90 @@ with io.writer_scope():
         if proc.poll() is None:
             proc.kill()
             proc.wait()
+
+
+def test_a_kept_scope_leaves_warm_writers_for_the_next_run_and_close_writers_ends_them():
+    """`writer_scope(keep=True)` (a serving worker) keeps the pool and its server across runs:
+    the next run writes on the same processes, and `close_writers` ends them."""
+    import json
+    import subprocess
+    import sys
+
+    script = '''
+import json, multiprocessing.forkserver as fs, os, time
+from tt_bio.rfd4 import io
+
+io._available_mib = lambda: 1 << 20
+os.cpu_count = lambda: 4
+runs = []
+for _ in range(2):
+    with io.writer_scope(keep=True):
+        io.start_writer(2)
+        pool = io.writer_pool(2)
+        runs.append(sorted({pool.submit(os.getpid).result() for _ in range(8)} | {fs._forkserver._forkserver_pid}))
+io.close_writers()
+deadline = time.monotonic() + 5.0
+def alive(pids):
+    out = []
+    for p in pids:
+        try:
+            os.kill(p, 0)
+            out.append(p)
+        except ProcessLookupError:
+            pass
+    return out
+while alive(runs[0]) and time.monotonic() < deadline:
+    time.sleep(0.05)
+print(json.dumps({"runs": runs, "alive": alive(runs[0] + runs[1])}))
+'''
+    res = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=120,
+                         cwd=Path(__file__).resolve().parents[1])
+    assert res.returncode == 0, res.stderr[-2000:]
+    data = json.loads(res.stdout.strip().splitlines()[-1])
+    assert set(data["runs"][1]) <= set(data["runs"][0]), f"second run did not reuse the pool: {data}"
+    assert data["alive"] == [], f"close_writers left processes: {data}"
+
+
+@pytest.mark.parametrize("sig", ["SIGKILL", "SIGTERM"])
+def test_kept_writers_and_their_server_die_with_a_killed_worker(sig):
+    """A worker holding a kept pool between runs has no SIGTERM handler installed and none at
+    all for SIGKILL; its writers and forkserver must still go with it, not live on."""
+    import json
+    import signal
+    import subprocess
+    import sys
+
+    script = '''
+import json, multiprocessing.forkserver as fs, os, time
+from tt_bio.rfd4 import io
+
+io._available_mib = lambda: 1 << 20
+os.cpu_count = lambda: 4
+with io.writer_scope(keep=True):
+    io.start_writer(2)
+    pool = io.writer_pool(2)
+    futs = [pool.submit(time.sleep, 0.5) for _ in range(2)]
+    pids = sorted({f.result() or 0 for f in futs} - {0} | {pool.submit(os.getpid).result() for _ in range(8)}
+                  | {fs._forkserver._forkserver_pid})
+print(json.dumps(pids), flush=True)
+time.sleep(60)
+'''
+    proc = subprocess.Popen([sys.executable, "-c", script], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            text=True, cwd=Path(__file__).resolve().parents[1])
+    pids = []
+    try:
+        line = proc.stdout.readline()
+        assert line, f"child died early: {proc.stderr.read()}"
+        pids = json.loads(line)
+        assert len(pids) >= 2
+        proc.send_signal(getattr(signal, sig))
+        proc.wait(timeout=10)
+        still = _wait_gone(pids, timeout=5.0)
+        assert still == [], f"writer/forkserver pids outlived the worker ({sig}): {still}"
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        for p in pids:
+            if _pid_alive(p):
+                os.kill(p, signal.SIGKILL)

@@ -19,6 +19,11 @@
 #include "api/compute/reconfig_data_format.h"
 #include "api/compute/tile_move_copy.h"
 #endif
+#ifdef ADDCMUL_SIG_Z
+#include "api/compute/reconfig_data_format.h"
+#include "api/compute/tile_move_copy.h"
+#include "../dit_ew_f32/dit_ew_sfpu.hpp"
+#endif
 
 void kernel_main() {
     const uint32_t num_tiles = get_arg_val<uint32_t>(0);
@@ -26,6 +31,11 @@ void kernel_main() {
     constexpr uint32_t cb_x = 0, cb_y = 1, cb_z = 2, cb_out = 16;
 
     binary_op_init_common(cb_y, cb_z, cb_out);
+#ifdef ADDCMUL_SIG_Z
+    MATH((ckernel::sfpu::_dit_ew_sfpu_init_()));
+    reconfig_data_format_srca(cb_z);
+    pack_reconfig_data_format(cb_out);
+#endif
     for (uint32_t i = 0; i < num_tiles; i += GRAN) {
         const uint32_t n = (num_tiles - i < GRAN) ? (num_tiles - i) : GRAN;
         cb_wait_front(cb_x, n);
@@ -51,6 +61,21 @@ void kernel_main() {
             pack_tile(0, cb_out);
             tile_regs_release();
         }
+#elif defined(ADDCMUL_SIG_Z)
+        tile_regs_acquire();
+        copy_tile_to_dst_init_short(cb_z);
+        for (uint32_t j = 0; j < n; ++j) copy_tile(cb_z, j, j);
+        for (uint32_t j = 0; j < n; ++j) dit_ew_f32_tile<0, 0, 2>(j);
+        binary_dest_reuse_tiles_init<EltwiseBinaryType::ELWMUL, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_y);
+        for (uint32_t j = 0; j < n; ++j)
+            binary_dest_reuse_tiles<EltwiseBinaryType::ELWMUL, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_y, j, j);
+        binary_dest_reuse_tiles_init<EltwiseBinaryType::ELWADD, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_x);
+        for (uint32_t j = 0; j < n; ++j)
+            binary_dest_reuse_tiles<EltwiseBinaryType::ELWADD, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_x, j, j);
+        tile_regs_commit();
+        tile_regs_wait();
+        for (uint32_t j = 0; j < n; ++j) pack_tile(j, cb_out);
+        tile_regs_release();
 #else
         tile_regs_acquire();
         mul_tiles_init(cb_y, cb_z);

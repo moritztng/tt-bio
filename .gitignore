@@ -450,3 +450,6 @@ perf/bgx_inputs/out/xlacache/
 perf/bgx_inputs/out/run_*/
 
 !tests/data/mol1_io/features/msa/
+
+# Per-row scratch output: measurement artifacts belong under perf/ (tests/test_repo_root_clean.py)
+/artifacts/

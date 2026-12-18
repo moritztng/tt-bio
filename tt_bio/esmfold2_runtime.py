@@ -430,6 +430,45 @@ def _conf_weights(head, ftw):
 # 0.03 A of float64 (perf/spd_gap_esmf/conf_proj.py).
 
 
+# Finding 12 (bxf-of3, 2026-12-18): a stock matmul on a 4D [1, L, L, c] pair view runs 2.4-3.8x slower than the
+# same call on the flattened [1, 1, L*L, c] view. The confidence head is the only ESMFold2 stage that calls stock
+# matmuls on a pair tensor (the trunk's are custom kernels), so it is the only place the finding can reach here.
+# The flattened view holds the same tiles in the same order, so the reshape is metadata and the arithmetic is the
+# call's own: the digest must not move.
+_CONF_FLAT = env_flag("TT_BIO_ESMFOLD2_CONF_FLAT", None)  # unset: the ef2_conf_flat lever
+CONF_FLAT_STATS = [0, 0]  # pair matmuls run flattened, run as the 4D view
+
+
+def _pair_mm(x, wt, ck):
+    """`ttnn.linear(x, wt)` on a [1, L, L, c] pair, flattened to [1, 1, L*L, c] when `ef2_conf_flat` is on."""
+    import ttnn
+    if E.gate(_CONF_FLAT, "ef2_conf_flat") and len(x.shape) == 4 and int(x.shape[1]) > 1:
+        d = [int(v) for v in x.shape]
+        y = ttnn.linear(ttnn.reshape(x, (1, 1, d[1] * d[2], d[3])), wt, compute_kernel_config=ck)
+        CONF_FLAT_STATS[0] += 1
+        return ttnn.reshape(y, (1, d[1], d[2], int(y.shape[-1])))
+    CONF_FLAT_STATS[1] += 1
+    return ttnn.linear(x, wt, compute_kernel_config=ck)
+
+
+def _read_narrow(t, ftw=None):
+    """Read a device result whose last dim is narrower than a tile. Under ef2_conf_rm the device untilizes it first,
+    which drops the tile padding, so PCIe and the host carry the logical columns only. Otherwise the padded tile
+    tensor crosses whole and the host untilizes it ([1, 512, 512, 3] fp32 padded to 32 is 33.5 MB a read)."""
+    import ttnn
+    if not E.gate(None, "ef2_conf_rm"):
+        return ftw._to_torch(t) if ftw is not None else torch.Tensor(ttnn.to_torch(t))
+    CONF_RM_STATS[0] += 1
+    rm = ttnn.to_layout(t, ttnn.ROW_MAJOR_LAYOUT)
+    out = torch.Tensor(ttnn.to_torch(rm))
+    ttnn.deallocate(rm)
+    return out
+
+
+#: Narrow confidence-head reads that went through the device untilize (ef2_conf_rm), cumulative.
+CONF_RM_STATS = [0]
+
+
 def _expectations_dev(lg, vecs, ck):
     """[1,L,L,64] logits on the device -> [1,L,L,K] host: E[vecs[:, k]] under softmax(logits) per pair."""
     import ttnn
@@ -440,9 +479,9 @@ def _expectations_dev(lg, vecs, ck):
         ttnn.deallocate(t)
     e = ttnn.exp(d)
     ttnn.deallocate(d)
-    pj = ttnn.matmul(e, vecs, compute_kernel_config=ck)
+    pj = _pair_mm(e, vecs, ck)
     ttnn.deallocate(e)
-    out = torch.Tensor(ttnn.to_torch(pj)).float()
+    out = _read_narrow(pj).float()
     ttnn.deallocate(pj)
     return out[..., :-1] / out[..., -1:]
 
@@ -467,7 +506,7 @@ def _conf_pair_dev(head, ftw, z, s_n, relpos, bonds, bins, mask, n, tm_per_bin):
         return type(head)._pair_outputs(head, z, s_n, _host(relpos), _host(bonds), bins, mask, n, tm_per_bin)
     DEVICE_CONF_STATS[0] += 1
     w, ck, L = _conf_weights(head, ftw), ftw.compute_kernel_config, int(bins.shape[-1])
-    lin = lambda x, wt: ttnn.linear(x, wt, compute_kernel_config=ck)
+    lin = lambda x, wt: _pair_mm(x, wt, ck)  # noqa: E731
 
     def ln(x, wb, mod):
         return ttnn.layer_norm(x, weight=wb[0], bias=wb[1], epsilon=mod.eps, compute_kernel_config=ck)
@@ -522,7 +561,7 @@ def _conf_pair_dev(head, ftw, z, s_n, relpos, bonds, bins, mask, n, tm_per_bin):
             if t.is_allocated():
                 ttnn.deallocate(t)
         sc = lin(pair, w["ap"])
-        scores = ftw._to_torch(sc)[:, :L, :L, 0].float()
+        scores = _read_narrow(sc, ftw)[:, :L, :L, 0].float()
         ttnn.deallocate(sc)
         mk = mask[k:k + 1]
         scores = scores + torch.where(mk[:, None, :].bool(), torch.zeros_like(scores), torch.full_like(scores, -1e9))
@@ -808,6 +847,19 @@ def _unpack_keep_dev(w, device, rows, drawn=None):
     return m
 
 
+def _keep_mul(t, w, drawn):
+    """`_unpack_keep_dev(w, ...) * t` in one program (tt_bio/keep_mul.py, lever ef2_keep_mul), bit-identical; None
+    where it declines. The words cross PCIe as before; the bf16 mask is never built."""
+    import ttnn
+    from tt_bio.keep_mul import keep_mul
+    from tt_bio.tenstorrent import upload
+
+    wt = upload(w, dtype=ttnn.int32, device=t.device())
+    m = keep_mul(t, wt, _keep_rows(drawn) // (_KEEP_BITS * int(w.shape[1])))
+    ttnn.deallocate(wt)
+    return m
+
+
 # Off = a length off the 16 grid sends the bf16 mask, as before `_keep_rows` (perf/spd_gap_esmf/ab.py flips it).
 PAD_KEEP = True
 
@@ -835,7 +887,10 @@ def _lm_dropout(lm_z, p, keep=None):
             keep = _packed_keep(keep.bool())
     # The mask is drawn for the real pair and padded to the resident one: the draw does not depend on the bucket.
     if keep.dtype == torch.int32:
-        m = _unpack_keep_dev(_pad_tokens(keep, (2,), n), t.device(), n, lm_z.seq_len)
+        w = _pad_tokens(keep, (2,), n)
+        m = _keep_mul(t, w, lm_z.seq_len or n) if E.gate(None, "ef2_keep_mul") else None
+        if m is None:
+            m = ttnn.multiply_(_unpack_keep_dev(w, t.device(), n, lm_z.seq_len), t)
     else:
         keep = _pad_tokens(keep, (1, 2), n)
         # Uploaded row-major and tiled on the device: a tile-layout from_torch tilizes the pair-sized
@@ -843,9 +898,9 @@ def _lm_dropout(lm_z, p, keep=None):
         rm = ttnn.from_torch(keep, device=t.device(), layout=ttnn.ROW_MAJOR_LAYOUT, dtype=ttnn.bfloat16)
         m = ttnn.to_layout(rm, ttnn.TILE_LAYOUT)
         ttnn.deallocate(rm)
-    # In place on the mask: the dropout allocates no pair-sized buffer of its own. A fresh one did not fit the
-    # fragmented DRAM of a warm 1536 aa ESMFold2 fold on Wormhole (largest free block 100.2 of 100.7 MB a bank).
-    m = ttnn.multiply_(m, t)
+        # In place on the mask: the dropout allocates no pair-sized buffer of its own. A fresh one did not fit the
+        # fragmented DRAM of a warm 1536 aa ESMFold2 fold on Wormhole (largest free block 100.2 of 100.7 MB a bank).
+        m = ttnn.multiply_(m, t)
     m = ttnn.multiply_(m, 1.0 / (1.0 - p))
     return _DevPair(m, lm_z.seq_len)
 
@@ -900,6 +955,13 @@ def set_device_injection(on: bool) -> None:
 # The resident trunk's pair-sized transfers (z, the injection, its base, the trunk output) tilize on the chip
 # (tenstorrent.upload / download, bit for bit the host permutation). Off = host tilize in ttnn.from_torch.
 DEVICE_UPLOAD = True
+
+#: Cast the fold's resident pair to bf16 on a host thread instead of the main one. Nothing reads `zt` until
+#: the trunk's first step has built its injection, so the cast (268 MB at 512 aa, 9 % of the fold's
+#: main-thread CPU) runs beside that device work instead of in front of it. Bit-exact: `upload` does the same
+#: cast itself, so the bytes that cross PCIe are the ones the inline path sent. Unset follows the ef2_zt_bg lever.
+_ZT_BG = env_flag("TT_BIO_ESMFOLD2_ZT_BG", None)
+ZT_BG_STATS = [0, 0]  # [folds whose pair cast ran on the pool, folds that cast inline]
 
 # Off = esm 3.4.1's inline draw from the global RNG (perf/spd_gap_esmf/ab.py flips it between folds).
 PAIR_STATE_THREAD = True
@@ -1152,7 +1214,17 @@ def _install_resident_trunk_loop(model):
                   and (not msa_dev or overwrite))
         # The first keep mask draws on its thread while the uploads below run (no RNG use in between).
         draws = _KeepDraws(lm_z.shape, lm_p, total_steps) if on_dev else None
-        zt = up(padz(z).float())
+        if E.gate(_ZT_BG, "ef2_zt_bg"):
+            from concurrent.futures import ThreadPoolExecutor
+
+            zt_dt = torch.bfloat16 if DEVICE_UPLOAD else torch.float32
+            zt_pool = ThreadPoolExecutor(1)
+            zt_cast, zt = zt_pool.submit(lambda: padz(z).to(zt_dt)), None
+            ZT_BG_STATS[0] += 1
+        else:
+            zt_pool = zt_cast = None
+            zt = up(padz(z).float())
+            ZT_BG_STATS[1] += 1
         ipt = None if per_loop else up(
             padz(inject_proj(msa_loops[0] if msa_loops else None)).float())
         at = ftw._from_torch(a.reshape(1, 1, 1, -1).float())  # parcae a, broadcasts over L,L
@@ -1221,6 +1293,9 @@ def _install_resident_trunk_loop(model):
                 ipt = up(padz(inject_proj(
                     msa_loops[min(_step, len(msa_loops) - 1)] if msa_loops else None)).float())
                 INJECTION_STATS[1] += 1
+            if zt is None:  # the backgrounded cast, joined behind the first step's injection
+                zt = up(zt_cast.result())
+                zt_pool.shutdown(wait=False)
             az = ttnn.multiply(zt, at)
             ttnn.deallocate(zt)
             znew = ttnn.add(az, ipt)
@@ -1892,6 +1967,52 @@ _LM_STOCK = "+lm_sdpa_stock+lm_ln_stock"
 # The ESMC language model on Blackhole as ESMFold2 folded it before ESMC took the Wormhole LM path there: graded on
 # ESMC's embeddings only, not on a fold yet.
 _BH_LM_KEEP = "+lm_qk_chain+lm_gate_ng+lm_k64+lm_linear"
+# ef2_atom_rope and atom_l1 sat in _WH_EXTRA only, so Blackhole never took either, though neither is
+# Wormhole-specific: the rope lever is an exact permutation matmul and atom_l1 is placement only. Both are
+# BIT-EXACT on Blackhole (CIF digest 34068b4cbb70dfbd with and without, 512 aa cdk2x2) and both pay there.
+# In-process A/B against LEVERS_FAST, p150a qb1 card 3 at 1350 MHz in every leg, ESMFold2-Fast --fast 512 aa
+# (artifacts/bxf-esmf/probe_fold_levers.json, probe_fold_detached.log): ef2_atom_rope 6.681 -> 6.433 s
+# (diffusion draw 1.187 -> 0.915 s), atom_l1 6.681 -> 6.599 s (draw -> 1.120 s), and the PAIR 6.730 -> 6.217 s
+# (-0.513 s, draw 1.244 -> 0.785 s). They overlap in the atom transformer, so the pair beats the sum of the two.
+# ef2_keep_mul joins them: the per-loop LM dropout masks the pair from the packed keep words in one program
+# (tt_bio/keep_mul.py) instead of 32 unpack slabs, a concat and a multiply. BIT-EXACT: diff 0 at 100/400/448/512 aa
+# against the slab path, padding rows included (perf/bxf_esmf/keep_mul_check.py), 5.87 -> 1.59 ms a loop at 512 aa.
+# In-fold A-B-B-A, qb1 p150a card 1, ESMFold2-Fast --fast 512 aa, 120 s steady a leg, AICLK 1350 in every leg,
+# digest 156f1d824a97d3ce on all four, 275 of 275 loops served (artifacts/bxf-esmf/keepmul_ab):
+# 5.5558 / 5.5214 / 5.5003 / 5.5930 s/fold, -0.064 s (-1.1 %). Tested on Blackhole only, so it stays off Wormhole.
+# ef2_conf_rm too: the confidence head untilizes its narrow results on the device before reading them (_read_narrow),
+# so a [1,L,L,3] fp32 expectation crosses as 3 columns, not a 32-wide tile. Same values: bit-equal reads
+# (perf/bxf_esmf/conf_rm_check.py, 51 -> 12 ms a fp32 read), same digest. In-fold A-B-B-A, qb1 p150a card 1, -Fast
+# --fast 512 aa, AICLK 1350 every leg, digest 156f1d824a97d3ce on all four, 78 of 78 reads served
+# (artifacts/bxf-esmf/confrm_ab), medians 5.5276 / 5.4276 / 5.4268 / 5.5679 s/fold: -0.121 s (-2.2 %).
+_BH_EXTRA = "+ef2_atom_rope+atom_l1+ef2_keep_mul+ef2_conf_rm"
+# Blackhole --fast takes three more on top of _BH_EXTRA. ws_lut2 runs the pair SwiGLU sigmoid from the 3-segment
+# LUT instead of the degree-2 polynomial, ws_psilu moves that silu onto the packer thread, and trimul_bres_hifi2 runs
+# the trimul einsum at HiFi2. None is Wormhole-specific; Blackhole simply had no --fast set of its own to hold them.
+# (The remark above _WH_EXTRA that ws_psilu costs +0.15 s on Blackhole is a loaded-box page reading; it pays here.)
+# In-process A/B against LEVERS_FAST + _BH_EXTRA, p150a qb1 card 3 at 1350 MHz in every leg, ESMFold2-Fast --fast
+# 512 aa cdk2x2: 6.730 -> 5.730 s for the three as a stack (ws_lut2 + ws_psilu alone 6.262 s).
+# They move the CIF digest, so they are graded as a stack (sub-additive, never summed) on BOTH accuracy sets,
+# 11 complexes x 5 seeds x 5 samples = 55 paired folds each, qb1 card 3, fast bar
+# (artifacts/bxf-esmf/grade, reports in ~/bxf-esmf/report-{s512,full}.md on pc):
+#   512-token set: CA-lDDT +0.0037 [+0.0002, +0.0079], DockQ +0.0077 [+0.0007, +0.0168], pLDDT -0.0002,
+#     docking 29 -> 30 of 55, same-seed top-pose median 1.588 A against a 2.827 A A/A seed floor. PASS.
+#   full set:      CA-lDDT -0.0001 [-0.0016, +0.0013], DockQ -0.0007 [-0.0050, +0.0040], pLDDT -0.0012,
+#     docking 30 of 55 both, top-pose median 1.270 A against a 1.616 A seed floor. PASS.
+# Normal mode keeps only the bit-exact _BH_EXTRA pair: these three are graded at the fast bar, not the normal one.
+#
+# trimul_t1b8 + trimul_t1b8_il16 join them: the native bfp8 T1 gather, which used to decline at ESMFold2's IL=16
+# (a gather.hpp static_assert) and is now expressed there directly. Graded as the whole stack against the stack
+# without it, 11 complexes x 5 seeds x 5 samples, qb1 card 3, fast bar (artifacts/bxf-esmf/grade_il16, reports
+# in ~/bxf-esmf/report-il16-{s512,full}.md on pc):
+#   512-token set: CA-lDDT -0.0010 [-0.0025, +0.0000], DockQ -0.0009 [-0.0041, +0.0025], pLDDT +0.0001,
+#     docking 30 of 55 both, same-seed top-pose median 1.057 A against a 2.017 A A/A seed floor. PASS.
+#   full set:      CA-lDDT +0.0001 [-0.0011, +0.0015], DockQ -0.0014 [-0.0071, +0.0030], ipTM -0.0094, pLDDT
+#     -0.0013, docking 27 of 52 both, top-pose median 0.946 A against a 1.430 A seed floor. PASS.
+#     (its g0 leg took a SIGBUS at 52 of 55 reps, so one complex pairs 2 seeds instead of 5; 11 complexes stand.)
+# In-fold screen on the graded stack: 5.712 -> 5.543 s (-0.169 s) at 1350 MHz, inside that loaded box's
+# leg-to-leg drift, so the benchlocked A-B-B-A rate cell is what confirms the second.
+_BH_FAST_EXTRA = "+ws_lut2+ws_psilu+trimul_bres_hifi2+trimul_t1b8+trimul_t1b8_il16"
 
 
 def fold_levers(fast: bool) -> str:
@@ -1907,7 +2028,7 @@ def fold_levers(fast: bool) -> str:
         levers = "+".join(n for n in levers.split("+") if n not in drop)
         levers += (_WH_FAST_EXTRA if fast else _WH_NORMAL_EXTRA) + _WH_EXTRA
     else:
-        levers += _BH_LM_KEEP
+        levers += _BH_LM_KEEP + _BH_EXTRA + (_BH_FAST_EXTRA if fast else "")
     return levers + _LM_STOCK + spec
 
 

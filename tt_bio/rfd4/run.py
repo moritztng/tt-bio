@@ -58,7 +58,8 @@ def design(spec: str | Path, out_dir: str | Path = "designs", *, num_designs: in
            sampling: dict | None = None, transforms: Sequence[Callable] = (), guidance=None,
            save_trajectory_every: int = 0,
            on_design: Callable[[str, int, Path], None] | None = None,
-           on_write: Callable[[Path], None] | None = None) -> list[Path]:
+           on_write: Callable[[Path], None] | None = None,
+           keep_writers: bool = False) -> list[Path]:
     """Design from ``spec``, write one annotated CIF per design, return their paths.
 
     ``spec`` is an RFD4 condition spec (YAML or JSON), or an annotated CIF when
@@ -80,6 +81,9 @@ def design(spec: str | Path, out_dir: str | Path = "designs", *, num_designs: in
 
     ``on_design(example_id, tokens, cif)`` is called as each design's input is featurized and
     ``on_write(path)`` as each output lands; the CLI prints its progress from both.
+
+    ``keep_writers`` leaves the CIF writer processes running after the call, for a caller that
+    designs again soon (a serving worker); it ends them with ``tt_bio.rfd4.io.close_writers``.
     """
     from tt_bio.rfd4.engine import get_engine
     from tt_bio.rfd4.io import featurize, resolve_inputs, start_writer, write_designs, writer_scope
@@ -134,7 +138,7 @@ def design(spec: str | Path, out_dir: str | Path = "designs", *, num_designs: in
         nsteps = getattr(getattr(engine, "spec", None), "nsteps", 60)
 
     written: list[Path] = []
-    with writer_scope():
+    with writer_scope(keep=keep_writers):
         for design_input in inputs:
             features, atom_array = featurize(design_input.cif, seed=seed)
             if on_design is not None:
