@@ -290,6 +290,12 @@ ALWI void silu_poly_v_tile_pack_nostall(uint32_t idst) {
 }
 #endif
 
+#endif  // WS_PACK_SILU / T1_PSIG / T2_PSIG / TAIL_PG / GATE_PACK_THREAD
+
+// LUT2 silu stands on its own guard: a caller may arm ws_lut2 without any packer feature
+// (ESMFold2 does -- pair_swiglu_ws passes silu_poly=3 with pack_silu False), and both the SFPU
+// primitives below and the MATH-thread wrapper have to exist for it. The pack-thread wrappers
+// inside keep their own WS_PACK_SILU guard.
 #ifdef WS_SILU_LUT2
 // Blackhole SFPLUTFP32 6-entry TABLE1 piecewise-linear tanh(u) for silu(x) = u * tanh(u) + u, u = 0.5 * x.
 // TABLE1 breakpoints on |u| are [0, 0.5, 1.0, 1.5, 2.0, 3.0, inf] (|x| up to 6.0, saturated exact >= 6.0).
@@ -368,13 +374,13 @@ ALWI void silu_lut2_tile_pack(uint32_t idst) {
         []() __attribute__((always_inline)) { ckernel::sfpu::_silu_lut2_rows_<8>(); }, idst, (int)VectorMode::RC)));
 }
 #endif
+// The MATH-thread wrapper, reached by pair_swiglu_ws/compute.cpp whenever WS_SILU_LUT2 is set.
 ALWI void silu_lut2_tile(uint32_t idst) {
     MATH((ckernel::sfpu::_silu_lut2_init_()));
     MATH((_llk_math_eltwise_unary_sfpu_params_<false>(
         []() __attribute__((always_inline)) { ckernel::sfpu::_silu_lut2_rows_<8>(); }, idst, (int)VectorMode::RC)));
 }
-#endif
-#endif
+#endif  // WS_SILU_LUT2
 #ifdef TAIL_PG
 // round_bf16_rne_tile issued by the packer thread on the dest half it holds (triatt_tail's TAIL_PG).
 ALWI void round_bf16_rne_tile_pack(uint32_t idst) {
