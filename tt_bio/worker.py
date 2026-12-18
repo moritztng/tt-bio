@@ -1031,7 +1031,8 @@ class OpenFold3HostInputs:
 
 
 def openfold3_host_inputs(path: Path, cfg: dict[str, Any], *, model_name: str = "openfold3",
-                          levers: tuple = ()) -> "OpenFold3HostInputs":
+                          levers: tuple = (),
+                          block_bucket: int | None = None) -> "OpenFold3HostInputs":
     """Query -> MSA -> features -> block aux, template slots and relpos.
 
     Lifted verbatim out of `_WorkerState._predict_openfold3_one`, which now calls it, so the
@@ -1039,6 +1040,11 @@ def openfold3_host_inputs(path: Path, cfg: dict[str, Any], *, model_name: str = 
     rather than through two copies that drift. Everything here runs on the host, which is why
     it can be tested on a box with no card; the device half (input atom encoder, ref-atom
     embedding, the fold itself) stays in the caller, which owns the model.
+
+    `block_bucket` rounds the atom-block count up to a multiple of it, so two targets whose
+    atom counts differ land on the same padded atom shape. It is what lets a batch of
+    different targets share one diffusion trajectory, and it also collapses the kernel shapes
+    a mixed serving queue compiles. Default None = exactly as many blocks as the atoms need.
     """
     from tt_bio.esmfold2 import report_progress
     from tt_bio.main import _read_bio_chains, _read_bio_constraints, _read_cyclic
@@ -1206,7 +1212,7 @@ def openfold3_host_inputs(path: Path, cfg: dict[str, Any], *, model_name: str = 
         features,
         max_sequences=int(cfg.get("msa_cap") or cfg.get("of3_max_msa_seqs") or 16384),
         seed=0)
-    aux = derive_block_aux(features)
+    aux = derive_block_aux(features, block_bucket=block_bucket)
     template_feat, template_slots = derived_template_slots(features)
     relpos = (derive_relpos_codes(features) if env_flag(RELPOS_CODES, True)
               else derive_relpos(features))

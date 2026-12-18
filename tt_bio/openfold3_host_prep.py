@@ -168,28 +168,56 @@ def derive_relpos_codes(features: dict) -> tuple[torch.Tensor, torch.Tensor]:
     return codes.to(torch.int32), table
 
 
-def derive_block_aux(features: dict) -> dict:
+#: Bucket the atom-block count to a multiple of this when a caller asks for it. Eight puts every
+#: 512-token target in `spd-data` (3942 to 4095 atoms, nb 124 to 128) on nb=128, which is at most
+#: 3.2 % more atom work and turns five kernel shapes into one.
+ATOM_BLOCK_BUCKET = 8
+
+
+def derive_block_aux(features: dict, *, block_bucket: int | None = None) -> dict:
     """Atom-attention block auxiliaries from ``atom_mask``/``atom_to_token_index``.
 
     Same derivations as the ``diffusion_module_xlout`` / ``atom_transformer`` golden
     captures (scripts/of3_diffusion_module_xlout_golden.py).
+
+    ``block_bucket`` rounds the block count ``nb`` up to a multiple of itself, which is the atom
+    axis's version of what ``token_axis`` already does for tokens. Two targets of the same token
+    count still differ in atom count -- every one of the eleven 512-token targets in `spd-data`
+    has a different one -- so without this a batched fold cannot put them on one trajectory, and
+    every distinct atom count also compiles its own kernels. The extra blocks are built masked
+    out and the atom mask is zero there, so the padding changes shapes and not arithmetic.
     """
     atom_mask = features["atom_mask"].float()
     atom_to_token_index = features["atom_to_token_index"].long()
     n_atom = int(atom_mask.shape[0])
     n_token = int(features["token_mask"].shape[0])
-    nb = math.ceil(n_atom / N_QUERY)
+    nb_real = math.ceil(n_atom / N_QUERY)
+    nb = nb_real
+    if block_bucket:
+        nb = -(-nb_real // int(block_bucket)) * int(block_bucket)
     NP = nb * N_QUERY
     pad_right = get_query_block_padding(n_atom, N_QUERY)
+    # The two block builders are handed the REAL block count, so every block that carries an atom
+    # is derived exactly as it is without a bucket; the bucket's extra blocks are appended after,
+    # keyed on atom 0 and marked invalid. Padding the result rather than the input is what makes
+    # this provably a shape change: no existing block's contents move.
     key_block_idxs, invalid_mask = get_block_indices(
         atom_mask=atom_mask, n_query=N_QUERY, n_key=N_KEY, device=torch.device("cpu"))
     mask_trunked = get_pair_atom_block_mask(
-        atom_mask=atom_mask, num_blocks=nb, n_query=N_QUERY, n_key=N_KEY,
+        atom_mask=atom_mask, num_blocks=nb_real, n_query=N_QUERY, n_key=N_KEY,
         pad_len_right_q=pad_right, key_block_idxs=key_block_idxs,
         invalid_mask=invalid_mask)
-    npe_q_indices = F.pad(atom_to_token_index, (0, pad_right), value=0).reshape(nb, N_QUERY).long()
+    npe_q_indices = F.pad(atom_to_token_index, (0, pad_right), value=0).reshape(
+        nb_real, N_QUERY).long()
     npe_k_indices = torch.gather(
-        atom_to_token_index.unsqueeze(0).expand(nb, n_atom), 1, key_block_idxs.long())
+        atom_to_token_index.unsqueeze(0).expand(nb_real, n_atom), 1, key_block_idxs.long())
+    if nb > nb_real:
+        extra = nb - nb_real
+        key_block_idxs = F.pad(key_block_idxs, (0, 0, 0, extra), value=0)
+        invalid_mask = F.pad(invalid_mask, (0, 0, 0, extra), value=True)
+        mask_trunked = F.pad(mask_trunked, (0, 0, 0, 0, 0, extra), value=0.0)
+        npe_q_indices = F.pad(npe_q_indices, (0, 0, 0, extra), value=0)
+        npe_k_indices = F.pad(npe_k_indices, (0, 0, 0, extra), value=0)
     zij_mask = ((~invalid_mask).float())[:, None, :].expand(nb, N_QUERY, N_KEY) * mask_trunked
 
     atom_to_token_mean = torch.zeros(n_token, n_atom)
@@ -226,7 +254,7 @@ def derive_block_aux(features: dict) -> dict:
 
     return dict(
         atom_mask=atom_mask, atom_to_token_index=atom_to_token_index,
-        n_atom=n_atom, n_token=n_token, nb=nb, NP=NP,
+        n_atom=n_atom, n_token=n_token, nb=nb, NP=NP, nb_real=nb_real,
         key_block_idxs=key_block_idxs, invalid_mask=invalid_mask,
         mask_trunked=mask_trunked, npe_q_indices=npe_q_indices,
         npe_k_indices=npe_k_indices, zij_mask=zij_mask,
