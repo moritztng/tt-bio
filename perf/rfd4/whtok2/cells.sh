@@ -21,3 +21,5 @@ mk c1_site336b4 300 "336 b4 unsynced site_cost + dispatch + trunk_trace" "--mode
 mk c2_ab336b4   300 "336 b4 paired A/B token levers" "--mode ab --n 352 --real 336 --batch 4 --depth 3 --reps 3 --arms base_start,exact_clean,adaln_packed,qkv_packed,adaln_w8,mm2d,attn_mask_fused,stack_eager,stack_w8_eager,base_end"
 mk c3_site128b8 300 "128 b8 unsynced site_cost + dispatch + trunk_trace" "--mode site_cost --n 128 --real 128 --batch 8 --depth 3 --reps 2"
 mk c4_ab128b8   300 "128 b8 paired A/B token levers + stack trace" "--mode ab --n 128 --real 128 --batch 8 --depth 3 --reps 4 --arms base_start,exact_clean,adaln_packed,qkv_packed,adaln_w8,mm2d,stack_eager,stack_w8_eager,stack_traced,base_end"
+mk c5_mm336b4   300 "336 b4 paired A/B tok_mm2d + clean token stacks" "--mode ab --n 352 --real 336 --batch 4 --depth 3 --reps 4 --arms base_start,mm2d,exact_mm2d,exact_qkv_mm2d,exact_qkv_mm2d_mask,mm2d_adaln_w8,base_end"
+mk c6_mm128b8   300 "128 b8 paired A/B tok_mm2d + clean token stacks" "--mode ab --n 128 --real 128 --batch 8 --depth 3 --reps 5 --arms base_start,mm2d,exact_mm2d,exact_qkv_mm2d,mm2d_adaln_w8,exact_qkv_mm2d_traced,base_end"

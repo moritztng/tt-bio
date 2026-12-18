@@ -178,10 +178,12 @@ _TOK_MM2D_PC_CACHE: dict = {}
 
 
 def _tok_mm2d_subblock(h_tiles: int, w_tiles: int, cap: int = 4) -> tuple[int, int]:
+    # ttnn's 2D multicast matmul rejects out_subblock_h > 1 unless out_subblock_w == out_block_w.
     return max(
         ((sh, sw) for sh in range(1, min(h_tiles, cap) + 1)
          for sw in range(1, min(w_tiles, cap) + 1)
-         if h_tiles % sh == 0 and w_tiles % sw == 0 and sh * sw <= cap),
+         if h_tiles % sh == 0 and w_tiles % sw == 0 and sh * sw <= cap
+         and (sh == 1 or sw == w_tiles)),
         key=lambda hw: (hw[0] * hw[1], hw[1]),
     )
 
@@ -189,7 +191,7 @@ def _tok_mm2d_subblock(h_tiles: int, w_tiles: int, cap: int = 4) -> tuple[int, i
 def _tok_mm2d_plan(
     mt: int, kt: int, nt: int, max_gx: int, max_gy: int, *,
     in0_tb: int = 2048, in1_tb: int = 2048, out_tb: int = 2048,
-    fp32_acc: bool = True, has_bias: bool = False, budget: int = 900_000,
+    fp32_acc: bool = True, has_bias: bool = False, budget: int = 850_000,
 ) -> tuple[int, int, int, int, int, int, int, int, int] | None:
     """Analytic 2D multicast (`fuse_batch=True`) plan `(gx, gy, pm, pn, kb, sh, sw, oh, ow)`."""
     if mt < 8 or nt < 8 or kt < 1 or max_gx < 1 or max_gy < 1:
@@ -202,7 +204,7 @@ def _tok_mm2d_plan(
 
     def _fit_kb(oh: int, ow: int):
         sh, sw = _tok_mm2d_subblock(oh, ow, cap)
-        for kb in (16, 12, 8, 6, 4, 2, 1):
+        for kb in (32, 24, 16, 12, 8, 6, 4, 2, 1):
             if kt % kb != 0:
                 continue
             inter_tb = (4096 if fp32_acc else out_tb) if kt > kb else 0
@@ -212,11 +214,16 @@ def _tok_mm2d_plan(
                 return (gx, gy, pm, pn, kb, sh, sw, oh, ow)
         return None
 
-    best = _fit_kb(pm, pn)
-    if not has_bias and pn >= 16 and pn % 2 == 0 and (best is None or best[4] < 4):
-        alt = _fit_kb(pm, pn // 2)
-        if alt is not None and (best is None or alt[4] > best[4]):
-            best = alt
+    ow_cands = [pn]
+    if not has_bias and pn >= 8:
+        for d in (2, 3, 4):
+            if pn % d == 0 and pn // d >= 4:
+                ow_cands.append(pn // d)
+    best = None
+    for ow in ow_cands:
+        cand = _fit_kb(pm, ow)
+        if cand is not None and (best is None or (cand[4], cand[8], cand[5] * cand[6]) > (best[4], best[8], best[5] * best[6])):
+            best = cand
     return best
 
 
@@ -236,12 +243,14 @@ def _tok_mm2d_linear(mod, x, w, bias=None, dtype=None, **kw):
     if x.dtype not in allowed or w.dtype not in allowed or dt not in allowed:
         TOK_MM2D_STATS[1] += 1
         return None
-    if list(x.shape) != list(x.padded_shape) or list(w.shape) != list(w.padded_shape):
+    x_ps = [int(d) for d in x.padded_shape]
+    w_ps = [int(d) for d in w.padded_shape]
+    if [int(d) for d in x.shape] != x_ps or [int(d) for d in w.shape] != w_ps:
         TOK_MM2D_STATS[1] += 1
         return None
-    m = math.prod(int(d) for d in x.padded_shape[:-1])
-    k = int(x.padded_shape[-1])
-    n = int(w.padded_shape[-1])
+    m = math.prod(x_ps[:-1])
+    k = x_ps[-1]
+    n = w_ps[-1]
     if m % 32 or k % 32 or n % 32:
         TOK_MM2D_STATS[1] += 1
         return None
@@ -274,7 +283,7 @@ def _tok_mm2d_linear(mod, x, w, bias=None, dtype=None, **kw):
     in1_tb = 1088 if w.dtype == ttnn.bfloat8_b else 2048
     out_tb = 1088 if dt == ttnn.bfloat8_b else 2048
     fp32_acc = bool(getattr(ckc, "fp32_dest_acc_en", True))
-    budget = 900_000 if max_gx <= 8 else 1_150_000
+    budget = 850_000 if max_gx <= 8 else 1_150_000
     key = (m // 32, k // 32, n // 32, max_gx, max_gy, in0_tb, in1_tb, out_tb,
            fp32_acc, bias is not None, act_key, budget)
     pc = _TOK_MM2D_PC_CACHE.get(key)
