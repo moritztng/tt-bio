@@ -22,6 +22,9 @@
 #ifndef OR_WFL
 #define OR_WFL 0
 #endif
+#ifndef OR_EARLY_REL
+#define OR_EARLY_REL 0
+#endif
 
 void kernel_main() {
     constexpr uint32_t GRAN = get_compile_time_arg_val(0);
@@ -72,6 +75,12 @@ void kernel_main() {
         }
         if constexpr (OR_WFL) noc_async_writes_flushed();
         else noc_async_write_barrier();
+#if OR_EARLY_REL
+        cb_pop_front(cb_out, GRAN);
+#ifndef OR_BF16
+        cb_pop_front(cb_lo, GRAN);
+#endif
+#endif
 #if OR_STATS
         for (uint32_t k = 0; k < n; ++k) {
             const uint32_t w = p + k;
@@ -92,9 +101,11 @@ void kernel_main() {
             cb_pop_front(cb_st, 2);
         }
 #endif
+#if !OR_EARLY_REL
         cb_pop_front(cb_out, GRAN);
 #ifndef OR_BF16
         cb_pop_front(cb_lo, GRAN);
+#endif
 #endif
     }
     noc_async_write_barrier();

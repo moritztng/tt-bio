@@ -24,6 +24,12 @@
 #ifndef OR_DM
 #define OR_DM 0
 #endif
+#ifndef OR_DST2
+#define OR_DST2 0
+#endif
+#ifndef OR_EARLY_REL
+#define OR_EARLY_REL 0
+#endif
 #include <cstdint>
 
 #include "api/compute/common.h"
@@ -117,7 +123,8 @@ void kernel_main() {
 #ifndef OR_BF16
         cb_reserve_back(cb_lo, GRAN);
 #endif
-        for (uint32_t k = 0; k < n; ++k) {
+        bool released = false;
+        for (uint32_t k = 0; k < n; ) {
             const uint32_t bj = (p + k) / RUN;
             if (bj != have) {
                 if (have != 0xFFFFFFFF) {
@@ -126,55 +133,115 @@ void kernel_main() {
                 cb_wait_front(cb_i, KT);
                 have = bj;
             }
-            tile_regs_acquire();
-            copy_tile_to_dst_init_short_with_dt(cb_i, cb_z);
-            copy_tile(cb_z, k, 0);
-            reconfig_data_format(cb_i, cb_j);
-#if !(OR_DM & 32)
-            mul_bcast_rows_init_short(cb_i, cb_j);
-            mul_tiles_bcast_rows(cb_i, cb_j, (p + k) % KT, k, 1);
-            add_binary_tile_init();
-#ifndef OR_BF16
-            add_binary_tile(0, 1, 2);
+            uint32_t k_last = k;
+#if OR_DST2 && defined(OR_BF16) && !(OR_DM & 32)
+            if (k + 1 < n && (p + k) % KT != KT - 1) {
+                tile_regs_acquire();
+#ifdef OR_BFP8
+                copy_tile_to_dst_init_short_with_dt(cb_i, cb_z);
+                copy_tile(cb_z, k, 0);
+                copy_tile(cb_z, k + 1, 1);
+                reconfig_data_format(cb_i, cb_j);
+#else
+                copy_tile_to_dst_init_short(cb_z);
+                copy_tile(cb_z, k, 0);
+                copy_tile(cb_z, k + 1, 1);
 #endif
-            add_binary_tile(0, 1, 0);
+                mul_bcast_rows_init_short(cb_i, cb_j);
+                mul_tiles_bcast_rows(cb_i, cb_j, (p + k) % KT, k, 2);
+                mul_tiles_bcast_rows(cb_i, cb_j, (p + k + 1) % KT, k + 1, 3);
+                add_binary_tile_init();
+                add_binary_tile(0, 2, 0);
+                add_binary_tile(1, 3, 1);
 #ifndef OR_BFP8
-            MATH((llk_math_eltwise_unary_sfpu_init<SfpuType::bitwise_and, false>()));
-            MATH((_llk_math_eltwise_unary_sfpu_params_<false>(ckernel::sfpu::orz_rne_bf16_in_place<false>, 0,
-                                                             static_cast<int>(VectorMode::RC))));
+                MATH((llk_math_eltwise_unary_sfpu_init<SfpuType::bitwise_and, false>()));
+                MATH((_llk_math_eltwise_unary_sfpu_params_<false>(ckernel::sfpu::orz_rne_bf16_in_place<false>, 0,
+                                                                 static_cast<int>(VectorMode::RC))));
+                MATH((_llk_math_eltwise_unary_sfpu_params_<false>(ckernel::sfpu::orz_rne_bf16_in_place<false>, 1,
+                                                                 static_cast<int>(VectorMode::RC))));
 #endif
-#endif
-            tile_regs_commit();
-            tile_regs_wait();
-#ifdef OR_BF16
-            pack_tile(0, cb_out);
+                tile_regs_commit();
+                tile_regs_wait();
+                pack_tile(0, cb_out);
+                pack_tile(1, cb_out);
 #if OR_STATS
-            cb_reserve_back(4, 1);
-            pack_tile(0, 4);
-            cb_push_back(4, 1);
+                cb_reserve_back(4, 2);
+                pack_tile(0, 4);
+                pack_tile(1, 4);
+                cb_push_back(4, 2);
+#endif
+                tile_regs_release();
+                k_last = k + 1;
+                k += 2;
+            } else
+#endif
+            {
+                tile_regs_acquire();
+                copy_tile_to_dst_init_short_with_dt(cb_i, cb_z);
+                copy_tile(cb_z, k, 0);
+                reconfig_data_format(cb_i, cb_j);
+#if !(OR_DM & 32)
+                mul_bcast_rows_init_short(cb_i, cb_j);
+                mul_tiles_bcast_rows(cb_i, cb_j, (p + k) % KT, k, 1);
+                add_binary_tile_init();
+#ifndef OR_BF16
+                add_binary_tile(0, 1, 2);
+#endif
+                add_binary_tile(0, 1, 0);
+#ifndef OR_BFP8
+                MATH((llk_math_eltwise_unary_sfpu_init<SfpuType::bitwise_and, false>()));
+                MATH((_llk_math_eltwise_unary_sfpu_params_<false>(ckernel::sfpu::orz_rne_bf16_in_place<false>, 0,
+                                                                 static_cast<int>(VectorMode::RC))));
+#endif
+#endif
+                tile_regs_commit();
+                tile_regs_wait();
+#ifdef OR_BF16
+                pack_tile(0, cb_out);
+#if OR_STATS
+                cb_reserve_back(4, 1);
+                pack_tile(0, 4);
+                cb_push_back(4, 1);
 #endif
 #else
-            pack_reconfig_data_format(cb_out);
-            pack_tile(2, cb_out);
-            pack_reconfig_data_format(cb_lo);
-            pack_tile(0, cb_lo);
+                pack_reconfig_data_format(cb_out);
+                pack_tile(2, cb_out);
+                pack_reconfig_data_format(cb_lo);
+                pack_tile(0, cb_lo);
 #if OR_STATS
-            cb_reserve_back(4, 1);
-            pack_tile(0, 4);
-            cb_push_back(4, 1);
+                cb_reserve_back(4, 1);
+                pack_tile(0, 4);
+                cb_push_back(4, 1);
 #endif
 #endif
-            tile_regs_release();
+                tile_regs_release();
+                k += 1;
+            }
 #if OR_STATS
-            if ((p + k) % KT == KT - 1) forward_stats(cb_i, cb_j, cb_out);
+            if ((p + k_last) % KT == KT - 1) {
+#if OR_EARLY_REL
+                if (k_last + 1 == n) {
+                    cb_pop_front(cb_z, GRAN);
+                    cb_pop_front(cb_j, GRAN);
+                    cb_push_back(cb_out, GRAN);
+#ifndef OR_BF16
+                    cb_push_back(cb_lo, GRAN);
+#endif
+                    released = true;
+                }
+#endif
+                forward_stats(cb_i, cb_j, cb_out);
+            }
 #endif
         }
-        cb_pop_front(cb_z, GRAN);
-        cb_pop_front(cb_j, GRAN);
-        cb_push_back(cb_out, GRAN);
+        if (!released) {
+            cb_pop_front(cb_z, GRAN);
+            cb_pop_front(cb_j, GRAN);
+            cb_push_back(cb_out, GRAN);
 #ifndef OR_BF16
-        cb_push_back(cb_lo, GRAN);
+            cb_push_back(cb_lo, GRAN);
 #endif
+        }
     }
     if (have != 0xFFFFFFFF) {
         cb_pop_front(cb_i, KT);
