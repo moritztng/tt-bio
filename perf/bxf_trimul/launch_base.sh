@@ -47,6 +47,11 @@ case "$JOB" in
          for k in 0 1 0 1; do echo "--- c=$c xn8=$k $(date -u +%FT%TZ)"
            $R perf/spd_trimul/in_t1.py --c $c --hidden $c --ns 256,512 --reps 10 --fid HiFi2 --w8 --set "$K,T1_XN8=$k" \
              --out $W/xn8_c$c.jsonl; echo "rc=$?"; done; done;;
+  t2p4) # T2CM past its planner caps at the wide keys (row parts <= 4, stage gate 0.95 x L1): does it fit beside the
+        # live tensors, is it bit-exact, and does it beat T2 + reblock_permute_back (Blackhole ships max 2 parts, 0.85)
+        for c in ${CZ:-448 512}; do echo "--- c=$c $(date -u +%FT%TZ)"
+          $R perf/bxf_trimul/t2cm_wide.py --maxp 4 --gate ${GATE:-0.95} -- --c $c --ns 512 --reps 10 --base "$ESM+trimul_t1_c$c+trimul_t2w-trimul_t2cm" --out $W/t2p4_c$c.jsonl
+          rc=$?; echo "rc=$rc"; done;;
   mol1cm) # T2's wide-key block picked so T2CM fits (T2_FIT_CM, c_z 320 Mb 4 -> 2) in Mol-1's fold: base = knob off
        for a in ${ARMS:-base cm cm base}; do F=1; [ "$a" = base ] && F=0
          echo "--- mol1cm $a T2_FIT_CM=$F $(date -u +%FT%TZ)"
