@@ -1674,7 +1674,8 @@ WH_TOKEN_LEVERS = frozenset({"tok_exact_clean", "tok_qkvg_packed", "tok_attn_mas
 #: `pair_block_lofi` runs here on the bfp8 pair stream (`WS_Z8 + WS_RES_X + WS_ACT8`, LoFi fc1/fc3, HiFi4 LN):
 #: 352 tokens batch 4 on one Galaxy chip at 1000 MHz, 19.471 -> 17.944 s a design (-1.527 s, 1.0851x), finite CIFs
 #: (state/rfn/WH-TRANSITION.md).
-WH_FAST_LEVERS = (NORMAL_LEVERS - {"pair_bias_fuse"}) | {"mask_at_mix_z8", "pair_block_lofi"} | WH_TOKEN_LEVERS
+WH_FAST_LEVERS = ((NORMAL_LEVERS - {"pair_bias_fuse"})
+                  | {"mask_at_mix_z8", "pair_block_lofi", "trimul_t2pk", "trimul_ln_fused"} | WH_TOKEN_LEVERS)
 #: Wormhole normal adds `trimul_t1_stats`: outer_residual writes the LayerNorm row mean and
 #: rstd of the z it emits, so the outgoing triangle multiplication's T1 skips its own reduction. `pair_bias_fuse`
 #: (also in `NORMAL_LEVERS` for Blackhole, 64 B rows via `WS_PB_PAIR`): the pair transition also computes the next
@@ -1704,6 +1705,9 @@ WH_FAST_LEVERS = (NORMAL_LEVERS - {"pair_bias_fuse"}) | {"mask_at_mix_z8", "pair
 #: tokens, 32 designs a side: binder grade PASS at batch 1 and batch 4. Same chip at 1000 MHz, both levers: 25.29 ->
 #: 24.89 s a design at batch 1, 21.43-21.62 -> 19.95-20.17 at batch 4 in four pairs (state/rfn/GRADE2.md 7, 9).
 #: It is in `NORMAL_LEVERS`, so every set here carries it.
+#: `trimul_t2pk` (bit-exact): T2 reads the contraction's channel-major output directly and re-tiles it with the
+#: packer, skipping `permute_back_pk` where Mb >= 2 and unit balance >= 0.85 (352 b4). `trimul_ln_fused`: fuses
+#: T1 and T2 LayerNorm reductions (`acc_to_dest` mean/var + `var+eps->rsqrt`) and in-DEST affine (state/rfn/WH-FUSE.md).
 #: `pair_block_lofi`: `pair_block` with f64-folded LN affine (`LN_NO_GB`), `WS_RES_X` (`OG=4`, drops the extra `z`
 #: read and fp32 residual unpack), packer hardware ReLU (`WS_PACK_RELU`), 4-tile LN and FPU 1-tile reductions
 #: (`LN_BLK=4`, `LN_MMRED`, `LN_FAST_VAR`, `LN_FAST_MEAN`, `WS_PB_SQ1`, `WS_WFL`), LoFi `fc1`/`fc3` with bfp8 internal
@@ -1712,8 +1716,8 @@ WH_FAST_LEVERS = (NORMAL_LEVERS - {"pair_bias_fuse"}) | {"mask_at_mix_z8", "pair
 #: determinism 4/4 bit-identical, 128 b8 / 256 b4 / 512 b1 smokes finite. Official n=32 binder grade PASS (Rg KS d=0.125
 #: p=0.967, CA RMSD median 5.13 A against a 28.38 A seed floor, 32/32 under; state/rfn/WH-TRANSITION.md). `pair_block_fast`
 #: (HiFi2 bf16, -1.116 s at b4, n=32 PASS) remains opt-in. Blackhole is graded separately.
-WH_NORMAL_LEVERS = NORMAL_LEVERS | {"trimul_t1_stats", "trimul_t1_fgmask", "trimul_t2_psig",
-                                    "trimul_t1b8_near", "pair_block_lofi"} | WH_TOKEN_LEVERS
+WH_NORMAL_LEVERS = (NORMAL_LEVERS | {"trimul_t1_stats", "trimul_t1_fgmask", "trimul_t2_psig", "trimul_t1b8_near",
+                                     "pair_block_lofi", "trimul_t2pk", "trimul_ln_fused"} | WH_TOKEN_LEVERS)
 
 
 #: Levers training leaves out (D43, state/r4t/rows/perf.md): every lever that serves at crop 256. With all on, the
