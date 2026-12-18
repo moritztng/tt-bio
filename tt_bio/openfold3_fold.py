@@ -784,7 +784,7 @@ class OpenFold3(Module):
                 "nb": nb, "NP": NP, "n_tok_pad": n_tok_pad}
 
     @_T.under_lever_scope
-    def fold_many(self, targets, *, no_rollout_steps, seed, progress_fn=None,
+    def fold_many(self, targets, *, no_rollout_steps, seed, seeds=None, progress_fn=None,
                   distogram=True):
         """Fold B DIFFERENT TARGETS down one batched diffusion trajectory. One result each.
 
@@ -805,6 +805,13 @@ class OpenFold3(Module):
         already share their atom and token counts -- bucket before calling; the sampler refuses
         a token mask that differs across members rather than folding one target's over
         another's coordinates.
+
+        ``seeds`` gives target b its own seed; without it every member draws from ``seed``,
+        which is what ``fold(target, seed=seed)`` draws for a single sample. A member therefore
+        gets the same noise it would have got folding alone, so **a target's coordinates do not
+        depend on which batch it landed in or on where in that batch it sat**. That is a
+        contract, not an optimisation: a served batch is assembled by whoever happens to be in
+        the queue, and a user re-running one target alone has to get their structure back.
         """
         B = len(targets)
         if B == 1:
@@ -826,9 +833,10 @@ class OpenFold3(Module):
         nb, NP, n_tok_pad = conds[0]["nb"], conds[0]["NP"], conds[0]["n_tok_pad"]
         dram_peak("of3 fold_many: trunks done")
         noise_schedule = create_noise_schedule(no_rollout_steps, **self.ns_cfg)
-        # Member b draws from seed + b, exactly what folding it alone with this seed would
-        # draw, so a target's coordinates do not depend on who else was in its batch.
-        rollouts = [self._gen_rollout(noise_schedule, n_atom, seed + b) for b in range(B)]
+        member_seeds = list(seeds) if seeds is not None else [seed] * B
+        if len(member_seeds) != B:
+            raise ValueError(f"{len(member_seeds)} seeds for {B} targets")
+        rollouts = [self._gen_rollout(noise_schedule, n_atom, member_seeds[b]) for b in range(B)]
         _, _, _, _, t_l, c_tau_l = rollouts[0]
         members = []
         for b, (tc, tgt, r) in enumerate(zip(conds, targets, rollouts)):
