@@ -916,6 +916,10 @@ _FAST_MODE = False
 #                   tokens (`triatt_sdpa_tail`, Blackhole, c_z 512): o never goes to DRAM and the starting block
 #                   writes z^T itself. Not torch.equal (f64 rel_rms 0.00173 against 0.00169); above 512 the site
 #                   falls through to the unfused SDPA.
+#   triatt_sdpa_f32s  lets a site whose softmax is fp32 take `triatt_sdpa_tail` anyway when the fused HiFi
+#                   SDPA is on, which is OpenFold3's trunk shape. Its own name on purpose: boltz-2 and
+#                   OpenDDE arm `triatt_sdpa_tail` in their default sets, so widening that guard in place
+#                   would have moved their served path with no grade behind it. Owes a digest comparison.
 #   triatt_tail_zt  the starting tri-att tail (residual in place) also writes the sum transposed into a fresh z^T,
 #                   which the ending block reads instead of running its own pair_transpose (Blackhole, square bf16
 #                   pair, no output bias). A copy of the same values: owes a digest comparison, not a grade.
@@ -1174,7 +1178,7 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
             "trimul_t2fold", "dit_mask8", "trimul_bres_b8", "ws_b8_plain", "dit_shard", "dit_shoist_mm", "dit_step_mm", "dit_fc123g", "dit_tl1", "dit_cond_grid", "dit_cond_l1", "dit_act_l1", "trimul_t1_psig", "trimul_t2_psig", "pz_device", "dit_mod16", "pair_mm_tr", "triatt_q10", "bres_ta_hifi3", "pair_block", "pair_tail",
            "pair_bias_rms", "pair_write_res", "dit_cond_steps", "trimul_bres_hifi2", "pair_tail_small", "pair_bf16z",
            "pair_tail_cm", "pair_batch", "pair_block_hifi2", "trimul_t1g8", "trimul_tail_hifi2", "pair_bfp8z",
-           "trimul_t1_fgate", "trimul_t1_fgmask", "trimul_t1b8_near", "pair_x8", "pair_x8t", "tok_recycle_mm", "tok_w8", "trimul_x8", "ws_ln_resid", "dit_pad_short", "bg_featproc", "ef2_msa_ffn", "ef2_opm_proj",
+           "trimul_t1_fgate", "trimul_t1_fgmask", "trimul_t1b8_near", "pair_x8", "pair_x8t", "triatt_sdpa_f32s", "tok_recycle_mm", "tok_w8", "trimul_x8", "ws_ln_resid", "dit_pad_short", "bg_featproc", "ef2_msa_ffn", "ef2_opm_proj",
            "trimul_t1_gx", "trimul_t1_big", "trimul_t1_lnpass", "trimul_t1split", "trimul_t1_hrr", "adaln_at", "adaln32", "dit_kl1", "mask_at_mix", "mask_at_mix_z8", "trunk_trace", "dit_z16",
            "dit_qkvf_h4", "dit_rec_at", "dit_rec_k", "dit_rec_g",
            "ws_ln_t1l1", "dit_gres", "dit_lean", "dit_gres_n3", "atom_kvw", "trimul_t1_stats", "trimul_t1_stats2", "pair_bias_fuse",
@@ -1217,7 +1221,7 @@ UNGRADED_LEVERS = frozenset({"atom_mod", "triatt_tail_pg", "trimul_t1b8_near", "
                              "pair_bias_rms", "pair_write_res", "trimul_bres_hifi2", "pair_tail_small", "pair_bf16z",
                              "pair_tail_cm", "pair_batch", "pair_block_hifi2", "trimul_t1g8",
                              "trimul_tail_hifi2", "pair_bfp8z", "trimul_t1_fgate", "pair_x8", "pair_x8t",
-                             "tok_recycle_mm", "tok_w8", "trimul_x8", "ws_ln_resid", "dit_pad_short", "bg_featproc", "ef2_msa_ffn", "ef2_opm_proj",
+                             "tok_recycle_mm", "tok_w8", "trimul_x8", "ws_ln_resid", "triatt_sdpa_f32s", "dit_pad_short", "bg_featproc", "ef2_msa_ffn", "ef2_opm_proj",
                              "trimul_t1_gx", "trimul_t1_big", "trimul_t1_lnpass", "trimul_t1split", "ws_ln_t1l1", "dit_gres", "dit_lean", "dit_gres_n3", "atom_kvw",
                              "trimul_t1_stats", "trimul_t1_stats2", "pair_bias_fuse", "small_mm",
                              "pz_rows_dev", "trimul_t1_il4", "trimul_t1_il4g", "trimul_t2_wmc", "ws_hsplit_wmc", "ws_hsplit_seed", "ws_hsplit_mmred", "triatt_tail_wmc",
@@ -14336,8 +14340,8 @@ class TriangleAttention(Module):
                 sdpa_l1 = (
                     "qgb"
                     if (not is_wormhole() and lever("triatt_sdpa_tail") and add_to_input and not ops.taping()
-                        and not (_FP32_SOFTMAX or self.fp32_softmax or _TRIATT_DUALPROBE
-                                 or self.subtile or self.o_bias is not None)
+                        and not (_FP32_SOFTMAX or (self.fp32_softmax and not (_fused_hifi_on(self.fused_hifi) and lever("triatt_sdpa_f32s")))
+                                 or _TRIATT_DUALPROBE or self.subtile or self.o_bias is not None)
                         and int(x.shape[1]) <= _triatt_sdpa_tail.max_s()
                         and int(x.shape[2]) <= _triatt_sdpa_tail.max_s()
                         and int(x.shape[1]) >= 64 and int(x.shape[1]) % 64 == 0 and int(x.shape[2]) % 32 == 0)
@@ -14824,8 +14828,8 @@ class TriangleAttention(Module):
                 _pair_bias_stat("g_add")
             zt = getattr(self, "_zt", None)
             sdpa_tail_ok = (lever("triatt_sdpa_tail") and add_to_input and not ops.taping()
-                            and not (_FP32_SOFTMAX or self.fp32_softmax or _TRIATT_DUALPROBE
-                                     or self.subtile or self.o_bias is not None)
+                            and not (_FP32_SOFTMAX or (self.fp32_softmax and not (_fused_hifi_on(self.fused_hifi) and lever("triatt_sdpa_f32s")))
+                                     or _TRIATT_DUALPROBE or self.subtile or self.o_bias is not None)
                             and fold_o is None and isinstance(qkv, tuple) and len(g.shape) == 4
                             and (pitch_rows or int(qkv[0].shape[2])) <= _triatt_sdpa_tail.max_s()
                             and (not self.ending or (transposed and fused is not None)))
