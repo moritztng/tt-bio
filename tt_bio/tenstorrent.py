@@ -18628,20 +18628,25 @@ class AdaLN(Module):
             own = self._s_memo is not s_terms
         if isinstance(s_terms, _SigTerms) and isinstance(s_terms[0], _ColWin):
             (sc_t, sc_off, width, sc_row), (sh_t, sh_off, _, sh_row) = s_terms
+            out_mc = ttnn.L1_MEMORY_CONFIG if tok_l1 else ttnn.DRAM_MEMORY_CONFIG
             if isinstance(s_terms[0], _SigColWin):
-                sl = ttnn.sigmoid(sc_t[..., sc_off:sc_off + width])
+                cut_sc = s_terms[0].cut()
+                sl = ttnn.sigmoid(cut_sc)
+                ttnn.deallocate(cut_sc)
                 out = _addcmul_at(sh_t, a, sl, width, x_off=sh_off, z_off=0, out_dtype=dtype,
-                                  x_row=sh_row, z_row=sc_row, memory_config=memory_config)
-                ttnn.deallocate(sl)
-                ttnn.deallocate(a)
-                return out
-            out = _addcmul_at(sh_t, a, sc_t, width, x_off=sh_off, z_off=sc_off, out_dtype=dtype,
-                              x_row=sh_row, z_row=sc_row,
-                              memory_config=ttnn.L1_MEMORY_CONFIG if tok_l1 else ttnn.DRAM_MEMORY_CONFIG)
-            if out is not None:
-                ttnn.deallocate(a)
-                return out
-            s_terms, own = _SigTerms((s_terms[0].cut(), s_terms[1].cut())), True
+                                  x_row=sh_row, z_row=None, memory_config=out_mc)
+                if out is not None:
+                    ttnn.deallocate(sl)
+                    ttnn.deallocate(a)
+                    return out
+                s_terms, own = _SigTerms((sl, s_terms[1].cut())), True
+            else:
+                out = _addcmul_at(sh_t, a, sc_t, width, x_off=sh_off, z_off=sc_off, out_dtype=dtype,
+                                  x_row=sh_row, z_row=sc_row, memory_config=out_mc)
+                if out is not None:
+                    ttnn.deallocate(a)
+                    return out
+                s_terms, own = _SigTerms((s_terms[0].cut(), s_terms[1].cut())), True
         s_scale, s_bias = s_terms
         if isinstance(s_terms, _SigTerms):
             kw = {} if dtype in (None, a.dtype) else {"output_tensor": ttnn.allocate_tensor_on_device(
@@ -19347,7 +19352,7 @@ class DiffusionTransformer(Module):
             if _B2_ADALN_ADDCMUL or lever("adaln_mod"):
                 sw, sb, bw = self._cond_weights_split()
                 sc_cons = (shoist and not grid and lever("dit_sig_cons") and lever("adaln_at")
-                           and not is_wormhole() and _ln_split.can_adaln(a))
+                           and not is_wormhole() and s_hat.dtype == ttnn.bfloat16 and _ln_split.can_adaln(a))
                 sc_t = (ttnn.linear(s_hat, sw, bias=sb, compute_kernel_config=ckc) if sc_cons
                         else self._sig_linear(s_hat, sw, sb, ckc, grid))
                 o_ad = (sc_t, ttnn.linear(s_hat, bw, compute_kernel_config=ckc))
