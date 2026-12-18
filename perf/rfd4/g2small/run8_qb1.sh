@@ -5,7 +5,7 @@
 # (256 b16 -> b32 was worth +1.8%, 128 b128 was never run) and the 14.2% whole-design host gap,
 # which gap_diag decomposes. The T1/T2 kernel knobs are closed by Run 6 and are not re-probed.
 set -euo pipefail
-CARD="${1:-2}"
+CARD="${1:-3}"
 OUT="${2:-/home/ttuser/scratch/rfn-bh-small/out8}"
 ROOT="$(cd "$(dirname "$0")/../../.." && pwd)"
 PY="${PY:-/home/ttuser/tt-bio-dev/env/bin/python}"
@@ -72,24 +72,31 @@ run_gap() {
   fi
 }
 
-# 1. Width is the one untested mechanism at 128: it paid +1.8% going 256 b16 -> b32 in Run 7, and
-#    128 b128 holds the same pair-tensor footprint as the 256 b32 leg that ran clean.
+# Every ratio Run 8 reports is measured on one card, so each comparison carries its own on-card
+# reference: the width legs need 128 b64 / 256 b16 beside them and the speedups need the Dec 2 main
+# base. Run 7's card-2 numbers are never reused as a denominator for a card-3 leg.
+run_fair "128_b64_v6" "${COMMON_ENV[@]}" TT_BIO_LEVERS="${V6_LOFI},${V6_TOK}" \
+  -- "${FAIR128[@]}" --batch 64 --lane-width 64 --heads-on-card --out "$OUT/fair_128_b64_v6"
+# Width is the one untested mechanism at 128: it paid +1.8% going 256 b16 -> b32 in Run 7, and
+# 128 b128 holds the same pair-tensor footprint as the 256 b32 leg that ran clean.
 run_fair "128_b128_v6" "${COMMON_ENV[@]}" TT_BIO_LEVERS="${V6_LOFI},${V6_TOK}" \
   -- "${FAIR128[@]}" --batch 128 --lane-width 128 --heads-on-card --out "$OUT/fair_128_b128_v6"
-# 2. The host gap is now the largest single item at 128 (9.25 s, 14.2% of a b64 batch).
+run_fair "128_b32_base" -- "${FAIR128[@]}" --batch 32 --lane-width 32 --out "$OUT/fair_128_b32_base"
+# The host gap is now the largest single item at 128 (9.25 s, 14.2% of a b64 batch).
 run_gap "gap_128_b64" --spec "$SPEC128" --weights "$W" --batch 64 --levers "${V6_LOFI},${V6_TOK}" \
   --heads-on-card --out "$OUT/gap_128_b64_eager.json"
-# 3. The two levers bxf-rfd4 found at 336, priced whole-design at the small cells.
+# The two levers bxf-rfd4 found at 336, priced whole-design at the small cells.
 run_fair "128_b64_v6fg" "${COMMON_ENV[@]}" TT_BIO_LEVERS="${V6_FG}" \
   -- "${FAIR128[@]}" --batch 64 --lane-width 64 --heads-on-card --out "$OUT/fair_128_b64_v6fg"
+# 256 has already cleared its 1.35x bar at b32; these legs only ask whether it keeps climbing.
+run_fair "256_b16_v6" "${COMMON_ENV[@]}" TT_BIO_LEVERS="${V6_LOFI},${V6_TOK}" \
+  -- "${FAIR256[@]}" --batch 16 --lane-width 16 --heads-on-card --out "$OUT/fair_256_b16_v6"
+run_fair "256_b64_v6" "${COMMON_ENV[@]}" TT_BIO_LEVERS="${V6_LOFI},${V6_TOK}" \
+  -- "${FAIR256[@]}" --batch 64 --lane-width 64 --heads-on-card --out "$OUT/fair_256_b64_v6"
+run_fair "256_b8_base" -- "${FAIR256[@]}" --batch 8 --lane-width 8 --out "$OUT/fair_256_b8_base"
 run_gap "gap_256_b16" --spec "$SPEC256" --weights "$W" --batch 16 --levers "${V6_LOFI},${V6_TOK}" \
   --heads-on-card --out "$OUT/gap_256_b16_eager.json"
 run_fair "256_b16_v6fg" "${COMMON_ENV[@]}" TT_BIO_LEVERS="${V6_FG}" \
   -- "${FAIR256[@]}" --batch 16 --lane-width 16 --heads-on-card --out "$OUT/fair_256_b16_v6fg"
-# 4. Does width keep paying past b32 at 256? Last, it only widens an already-clearing cell.
-run_fair "256_b64_v6" "${COMMON_ENV[@]}" TT_BIO_LEVERS="${V6_LOFI},${V6_TOK}" \
-  -- "${FAIR256[@]}" --batch 64 --lane-width 64 --heads-on-card --out "$OUT/fair_256_b64_v6"
-# 5. A base re-check closes the run as a drift guard on this card.
-run_fair "128_b32_base" -- "${FAIR128[@]}" --batch 32 --lane-width 32 --out "$OUT/fair_128_b32_base"
 
 echo "$(stamp) === Run 8 ALLDONE ==="
