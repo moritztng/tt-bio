@@ -16071,8 +16071,19 @@ class AttentionPairBias(Module):
                     ttnn.deallocate(u)
         else:
             # The fp32 program stays at HiFi4 even recentred: HiFi2 here tilts the BH bond error radial again (diffcost.md s8).
+            # The attention output's L1 residency needs its own byte budget. `qkv` passed one
+            # (`tok_qkv_l1`, headroom 1.5), but that budget priced ONE tensor: `o` lands beside it,
+            # and `_out_proj`'s `l1_o` then keeps the gate and the gated product in L1 too, because
+            # it keys off `o.memory_config()` alone. At five samples the leading dim is five rows of
+            # tokens and the unpriced chain overflows: a 512-token OpenDDE v2 fold dies with
+            # `Statically allocated circular buffers in program N clash with L1 buffers` (L1 buffer
+            # at 960512, static CB region ends at 1018368; BH .33 c24 and c12, 2026-12-18, where
+            # `dit_act_l1` alone reproduced the clash and the other fifty levers of the arm did not).
+            # Three copies at the DiT reserve price `o`, the gate and the product together; refusing
+            # sends them to DRAM, which is already what this lever does at larger token counts.
+            o_l1 = _l1_fits(_padded_bytes((int(qkv.shape[0]), n, hp), 2), 3.0, _DIT_L1_RESERVE)
             o_mc = (ttnn.L1_MEMORY_CONFIG if not fp32 and (lever("dit_act_l1") or apb_bf16) and not self.recentre
-                    and n == seq and qkv.memory_config() == ttnn.L1_MEMORY_CONFIG else None)
+                    and n == seq and qkv.memory_config() == ttnn.L1_MEMORY_CONFIG and o_l1 else None)
             o = (_sdpa32_fused(ttnn.unsqueeze(qkv, 1), z, self.head_dim ** -0.5, self.n_heads, out_w=hp) if fp32 else
                  _sdpa32_fused(ttnn.unsqueeze(qkv, 1), z, self.head_dim ** -0.5, self.n_heads,
                                out_dtype=ttnn.bfloat16,
