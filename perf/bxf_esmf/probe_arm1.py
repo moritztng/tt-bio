@@ -34,6 +34,10 @@ ap.add_argument("--t1abl", type=int, default=0,
 ap.add_argument("--set", action="append", default=[], metavar="NAME=VALUE",
                 help="set a trimul_tail module knob before the build (python literal), e.g. T1_NB=8. "
                      "Repeatable. For the bit-exact A/B knobs; the digest says whether it fired.")
+ap.add_argument("--memo-unpack", action="store_true",
+                help="PRICING ONLY: the warm fold's `_unpack_keep_dev` masks are kept and every later fold gets a "
+                     "ttnn.clone of the k-th one (same seed, same words, so the digest must match base). Upper bound "
+                     "of a fused unpack-and-multiply kernel: removes the 32-slab loop and the concat, keeps a copy.")
 ap.add_argument("--normal", dest="fast", action="store_false")
 ap.set_defaults(fast=True)
 args = ap.parse_args()
@@ -72,10 +76,25 @@ one_fold, meta, state = B.build_fold(args.model, msa_dir, fixdir / "cdk2x2_512.y
 dev = T.get_device()
 struct_dir = Path(meta["struct_dir"])
 
+MEMO = {"k": 0, "masks": [], "hits": 0}
+if args.memo_unpack:
+    _real_unpack = ER._unpack_keep_dev
+
+    def _memo_unpack(w, device, rows, drawn=None):
+        k = MEMO["k"]
+        MEMO["k"] += 1
+        if k < len(MEMO["masks"]):
+            MEMO["hits"] += 1
+            return ttnn.clone(MEMO["masks"][k], memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        m = _real_unpack(w, device, rows, drawn)
+        MEMO["masks"].append(ttnn.clone(m, memory_config=ttnn.DRAM_MEMORY_CONFIG))
+        return m
+    ER._unpack_keep_dev = _memo_unpack
 one_fold()                                   # warm: JIT, caches, first tape capture
 ttnn.synchronize_device(dev)
 folds = []
 for _ in range(args.repeat):
+    MEMO["k"] = 0
     with clocksample.during(period=0.4) as clk:
         t0 = time.perf_counter()
         one_fold()
@@ -88,7 +107,7 @@ for _ in range(args.repeat):
     folds.append({"wall_s": round(dt, 4), "aiclk_median": s0.get("median"),
                   "aiclk_min": s0.get("min"), "digest": dig})
 
-rec = {"label": args.label, "levers_arg": args.levers, "dmabl": args.dmabl, "t2abl": args.t2abl, "t1abl": args.t1abl, "set": args.set, "t1_stats": {k: list(getattr(_trimul_tail_mod, k)) for k in ("T1_STATS", "T1_MC_STATS", "T1_FG_STATS", "T2CM_STATS")}, "t1_dm_8_16_8": [list(_trimul_tail_mod.t1_dm((8, 16, 8), m, True, b8=True)) for m in (False, True)], "model": args.model, "fast": args.fast,
+rec = {"label": args.label, "levers_arg": args.levers, "dmabl": args.dmabl, "t2abl": args.t2abl, "t1abl": args.t1abl, "set": args.set, "t1_stats": {k: list(getattr(_trimul_tail_mod, k)) for k in ("T1_STATS", "T1_MC_STATS", "T1_FG_STATS", "T2CM_STATS")}, "t1_dm_8_16_8": [list(_trimul_tail_mod.t1_dm((8, 16, 8), m, True, b8=True)) for m in (False, True)], "memo_unpack": [args.memo_unpack, len(MEMO["masks"]), MEMO["hits"]], "model": args.model, "fast": args.fast,
        "levers_live": sorted(cur), "folds": folds,
        "wall_median_s": round(statistics.median(f["wall_s"] for f in folds), 4),
        "digest": folds[-1]["digest"], "host": os.uname().nodename,

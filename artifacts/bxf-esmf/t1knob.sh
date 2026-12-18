@@ -16,7 +16,7 @@ for arm in "$@"; do
   n=$((n+1)); args=(); lev=""; lab=base
   if [ "$arm" != "-" ]; then
     for tok in $arm; do
-      case "$tok" in L:*) lev="$lev${tok#L:}";; *) args+=(--set "$tok");; esac
+      case "$tok" in L:*) lev="$lev${tok#L:}";; F:*) args+=("${tok#F:}");; *) args+=(--set "$tok");; esac
     done
     lab=$(echo "$arm" | tr " =:{}(),+" "_--____p" | cut -c1-60)
   fi
