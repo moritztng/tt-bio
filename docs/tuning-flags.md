@@ -1219,6 +1219,16 @@ The pair transition's two matmuls run at HiFi2 (`pair_block_hifi2`, RFD4's set o
 every bit and the bf16 activation loses its last mantissa bit. The 512-token trunk goes from 25.87 to 24.32 s a
 design (1.064x, 1350 MHz, paired) and 256 1.041x; the designed chain moves 5.1 A median against a 38.8 A
 seed-to-seed spread and the binder grade passes.
+On Wormhole, in both normal and `--fast` modes, the pair transition folds its LayerNorm affine into the first
+projection in float64, reuses the input buffer for the residual add at 4-tile output groups, applies ReLU in the
+packer, runs 4-tile FPU LayerNorm reductions, and runs its two transition matmuls at LoFi with block-fp8 internal
+activations while keeping HiFi4 on LayerNorm and the fused pair bias (`pair_block_lofi`, RFD4's Wormhole sets only).
+At 336 tokens in the 352 bucket on one Galaxy chip at 1000 MHz, four designs drop from 19.57 to 17.98 s each
+(1.089x, counterbalanced), a single design drops from 24.03 to 22.36 s (1.075x), and `--fast` at 352 batch 4 drops
+from 19.47 to 17.94 s (1.085x). On 32 binder designs the designed chain moves 5.13 A median against a 28.38 A
+seed-to-seed spread (32/32 under), radius of gyration KS p is 0.967, clashes and bond outliers are unchanged, and
+cross-chip digests match 4/4. The HiFi2 bf16 variant (`pair_block_fast`, 18.45 s at 336 batch 4, 1.061x, n=32
+pass) stays opt-in. Blackhole and RFD4 training are unchanged.
 The triangle multiplication's input kernel writes its gate in block-fp8 for the output kernel to read
 (`trimul_t1g8`), and the output kernel's projection runs at HiFi2 (`trimul_tail_hifi2`), both RFD4's set only. The
 512-token trunk goes from 23.84 to 23.17 s a design (1.029x, 1350 MHz, paired), 384 1.024x and 256 1.032x; the

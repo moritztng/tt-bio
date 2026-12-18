@@ -57,7 +57,7 @@ def test_mask_at_mix_z8_is_wormhole_fast_only(monkeypatch, wormhole):
     assert "mask_at_mix_z8" not in TR.mode_levers()
     monkeypatch.setattr(T, "_FAST_MODE", True)
     assert ("mask_at_mix_z8" in TR.mode_levers()) == wormhole
-    expected = TR.NORMAL_LEVERS - {"pair_bias_fuse"} if wormhole else TR.NORMAL_LEVERS
+    expected = (TR.NORMAL_LEVERS - {"pair_bias_fuse"}) | {"pair_block_lofi"} if wormhole else TR.NORMAL_LEVERS
     assert TR.mode_levers() - {"mask_at_mix_z8"} == expected
 
 
@@ -71,9 +71,22 @@ def test_pair_stream_fusions_are_wormhole_normal_only(monkeypatch, wormhole):
     monkeypatch.setattr(T, "_FAST_MODE", False)
     fused = {"trimul_t1_stats", "trimul_t1_fgmask", "trimul_t2_psig", "trimul_t1b8_near"}
     assert (fused <= TR.mode_levers()) == wormhole
-    assert TR.mode_levers() - fused == TR.NORMAL_LEVERS
+    expected = TR.NORMAL_LEVERS | {"pair_block_lofi"} if wormhole else TR.NORMAL_LEVERS
+    assert TR.mode_levers() - fused == expected
     monkeypatch.setattr(T, "_FAST_MODE", True)
     assert not fused & TR.mode_levers()
+
+
+@pytest.mark.parametrize("fast", [True, False])
+@pytest.mark.parametrize("wormhole", [True, False])
+def test_pair_block_lofi_is_wormhole_only(monkeypatch, wormhole, fast):
+    """pair_block_lofi is graded for RFD4 on Wormhole (normal and --fast) and stays off on Blackhole and in training."""
+    from tt_bio.rfd4 import trunk as TR
+    monkeypatch.delenv("TT_BIO_LEVERS", raising=False)
+    monkeypatch.setattr(T, "is_wormhole", lambda: wormhole)
+    monkeypatch.setattr(T, "_FAST_MODE", fast)
+    assert ("pair_block_lofi" in TR.mode_levers()) == wormhole
+    assert "pair_block_lofi" not in TR.mode_levers(training=True)
 
 
 @pytest.mark.parametrize("fast", [True, False])
