@@ -142,7 +142,8 @@ trap 'kill "$GPID" 2>/dev/null || true' EXIT
 # Phase 1: 22-complex bit-exactness proof (11-set + cropped-512) + B=8 real-MSA
 # ==============================================================================
 run_bench_arm() {
-  local c=$1 arm=$2 tree=$3 inputs=$4 out="$R/digest/$arm/c$c" try rc=1
+  local c=$1 arm=$2 tree=$3 inputs=$4 try rc=1
+  local out="$R/digest/$arm/c$c"
   mkdir -p "$out" "$R/mcache/c${c}-${arm}"
   [ -d "$R/mcache/c${c}-${arm}/tt-metal" ] || cp -a "$SEED_CACHE/." "$R/mcache/c${c}-${arm}/" 2>/dev/null || true
   for try in 1 2 3; do
