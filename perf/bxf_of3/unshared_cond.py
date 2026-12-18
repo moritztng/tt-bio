@@ -49,6 +49,9 @@ def main():
     # transformers are device-bound and scale with S, a port gains nothing by stacking them,
     # so `--stack zij` is the shape worth pricing: batch the token DiT, loop the atom legs.
     ap.add_argument("--stack", default="cl_pad,plm,zij")
+    ap.add_argument("--atom-loop", dest="atom_loop", action="store_true",
+                    help="loop the atom encoder/decoder per member, batch the token DiT only "
+                         "(the shape a cross-target fold_many is forced into)")
     ap.add_argument("--reps", type=int, default=3)
     ap.add_argument("--out", required=True, type=Path)
     ap.add_argument("--tree", type=Path, default=None)   # the shared .33 lane passes it
@@ -146,12 +149,76 @@ def main():
             cl_pad = stacked.get("cl_pad", cl_pad)
             plm = stacked.get("plm", plm)
             zij = stacked.get("zij", zij)
-        return orig(samples, cl_pad, plm, zij, *rest, **kw)
+        return base(samples, cl_pad, plm, zij, *rest, **kw)
 
+    # --atom-loop is the last unpriced term. A cross-target fold_many CANNOT batch the atom
+    # encoder/decoder: `--member-cond --stack cl_pad,plm` died in
+    # openfold3_atom_transformer._invariants, whose `ttnn.reshape(zb, (1, nb, nq, nk, H))`
+    # hardcodes a leading 1. The port therefore has to run the atom legs once per member and
+    # batch only the token DiT. _denoise_samples' own docstring says that costs no DEVICE work
+    # (235.05 s per sample against 235.14 s batched), but it does cost the dispatch the batched
+    # call was amortising, and width 4 only clears the bar by 0.26 s fast / 0.15 s normal.
+    #
+    # This is the original call graph with the two atom legs unrolled and NOTHING else changed:
+    # same ops, same order per member, one DiT call over the stacked token rep. It is not an
+    # approximation of the port's shape, it is that shape.
+    def atom_loop(samples, cl_pad, plm, zij, atom_mask_col, atom_mask_col_na,
+                  atom_to_token_idx_tt, enc_key_block_idxs_tt, enc_valid_mask,
+                  enc_mask_bias, atom_to_token_mean_tt, token_mask_pad_tt,
+                  tok_mask_col_pad_tt, n_atom, NP, nb, n_token, n_tok_pad,
+                  sigma_data, cache, edm=True):
+        S = len(samples)
+        if S == 1:
+            return orig(samples, cl_pad, plm, zij, atom_mask_col, atom_mask_col_na,
+                        atom_to_token_idx_tt, enc_key_block_idxs_tt, enc_valid_mask,
+                        enc_mask_bias, atom_to_token_mean_tt, token_mask_pad_tt,
+                        tok_mask_col_pad_tt, n_atom, NP, nb, n_token, n_tok_pad,
+                        sigma_data, cache, edm=edm)
+        # A member axis on cl_pad/plm is the thing the atom legs refuse, so under --atom-loop
+        # they take member k's slice; shared conditioning (shape [1, ...]) is passed through.
+        def slice_k(t, k):
+            return t if t is None or int(t.shape[0]) == 1 else t[k:k + 1]
+
+        si = samples[0][0]
+        shared = all(x[0] is si for x in samples)
+        glue = dm._si_glue(si, n_token) if shared else None
+        ql_list, ai = [], []
+        for k, (si_k, rl_k, _xl, _t) in enumerate(samples):
+            cl_k, plm_k = slice_k(cl_pad, k), slice_k(plm, k)
+            ql_pad = dm.npe.ql_at_np(cl_k, rl_k)
+            ql_k = dm.enc_at(ql_pad, cl_k, plm_k, slice_k(atom_mask_col, k),
+                             enc_key_block_idxs_tt, enc_valid_mask, enc_mask_bias,
+                             n_atom, NP, nb, cache=cache)
+            ttnn.deallocate(ql_pad)
+            ql_list.append(ql_k)
+            ai.append(dm._pre_dit(ql_k, si_k, atom_to_token_mean_tt, n_token, n_tok_pad,
+                                  si_proj=glue)[0])
+        if glue is not None:
+            ttnn.deallocate(glue)
+        a_b = _T.stack_samples(ai)
+        s_b = si if shared else _T.stack_samples([x[0] for x in samples])
+        for t in ai:
+            ttnn.deallocate(t)
+        a_b = dm.dit(a_b, s_b, zij, token_mask_pad_tt, tok_mask_col_pad_tt, cache=cache)
+        if s_b is not si:
+            ttnn.deallocate(s_b)
+        out = []
+        for k, (_si, _rl, xl_k, t_k) in enumerate(samples):
+            rl_u = dm._decode(a_b[k:k + 1], ql_list[k], slice_k(cl_pad, k), slice_k(plm, k),
+                              slice_k(atom_mask_col, k), atom_to_token_idx_tt,
+                              enc_key_block_idxs_tt, enc_valid_mask, enc_mask_bias,
+                              n_atom, NP, nb, cache)
+            out.append(dm._edm(xl_k, rl_u, atom_mask_col_na, t_k, sigma_data) if edm else rl_u)
+        ttnn.deallocate(a_b)
+        return out
+
+    base = atom_loop if a.atom_loop else orig
     if a.member_cond:
         dm._denoise_samples = member_cond
     elif a.unshared:
         dm._denoise_samples = unshared
+    elif a.atom_loop:
+        dm._denoise_samples = atom_loop
 
     # Bracket the sampler alone, synced, the same way fold_timeline does.
     rec = {"n": 0, "synced_s": 0.0}
@@ -184,6 +251,7 @@ def main():
         dm._denoise_samples = orig
     cs = clk.summary().get(0) or {}
     res = {"fast": a.fast, "samples": a.samples, "unshared": a.unshared,
+           "atom_loop": a.atom_loop,
            "member_cond": a.member_cond, "stack_arg": a.stack,
            "stacked": sorted(k for k, v in stacked.items()
                              if k != "src" and hasattr(v, "shape") and int(v.shape[0]) > 1),
