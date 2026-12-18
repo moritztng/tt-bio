@@ -31,6 +31,11 @@ def main():
     ap.add_argument("--target", required=True)
     ap.add_argument("--bucket", type=int, default=8)
     ap.add_argument("--fast", action="store_true")
+    ap.add_argument("--poison", action="store_true",
+                    help="run the bucketed arm a second time with LARGE RANDOM values in the "
+                         "appended blocks. If `ai` is bit-identical to the clean bucketed arm, "
+                         "nothing in the pad reaches an answer and the plain-vs-bucketed gap "
+                         "is reduction order, not a mask leak")
     ap.add_argument("--out", required=True, type=Path)
     a = ap.parse_args()
     tree = a.tree.resolve()
@@ -82,6 +87,33 @@ def main():
                       "n_atom": int(host.aux["n_atom"]), "cl": cl, "plm": plm, "ai": ai}
         print(f"[stage] {name} nb={arms[name]['nb']} NP={arms[name]['NP']} "
               f"plm={tuple(plm.shape)} ai={tuple(ai.shape)}", flush=True)
+    if a.poison:
+        import math
+
+        import tt_bio.openfold3_host_prep as HP
+        clean_embed = HP.ref_atom_embed
+
+        def poisoned(w, features, nb=None):
+            cl, plm = clean_embed(w, features, nb)
+            nbr = math.ceil(int(cl.shape[0]) / 32)
+            if plm.shape[0] > nbr:
+                torch.manual_seed(7)
+                plm = plm.clone()
+                plm[nbr:] = torch.randn_like(plm[nbr:]) * 100.0
+            return cl, plm
+
+        HP.ref_atom_embed = poisoned
+        try:
+            host = openfold3_host_inputs(path, cfg, model_name="openfold3",
+                                         levers=tuple(getattr(model, "_levers", ())),
+                                         block_bucket=a.bucket)
+            arms["poisoned"] = {"ai": run_input_atom_encoder(
+                model.device, model.ckc, model.sd, host.features, host.aux,
+                model.input_atom_transformer)}
+        finally:
+            HP.ref_atom_embed = clean_embed
+        print("[stage] poisoned arm done", flush=True)
+
     p, b = arms["plain"], arms["bucketed"]
     nb_real = p["nb"]
 
@@ -95,6 +127,13 @@ def main():
     rec["stages"]["plm_pad_blocks_maxabs"] = float(b["plm"][nb_real:].abs().max()) \
         if b["plm"].shape[0] > nb_real else None
     rec["stages"]["ai"] = gap(p["ai"], b["ai"])
+    if "poisoned" in arms:
+        rec["stages"]["ai_pad_poisoned_vs_clean"] = gap(b["ai"], arms["poisoned"]["ai"])
+        rec["pad_reaches_the_answer"] = not rec["stages"]["ai_pad_poisoned_vs_clean"]["equal"]
+        rec["verdict"] = ("LEAK: the appended blocks change ai"
+                          if rec["pad_reaches_the_answer"] else
+                          "NO LEAK: the appended blocks cannot change ai; the "
+                          "plain-vs-bucketed gap is reduction order")
     rec["first_moving_stage"] = next(
         (k for k in ("cl", "plm_real_blocks", "ai")
          if isinstance(rec["stages"][k], dict) and not rec["stages"][k]["equal"]), None)
