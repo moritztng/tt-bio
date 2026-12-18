@@ -311,7 +311,7 @@ class OF3AtomTransformer(Module):
                else (lambda x: self._superset_device(x, mask_bias, off, W, nb)))
         if M == 1:
             return one(zb)
-        parts = [one(ttnn.slice(zb, (m, 0, 0, 0, 0), (m + 1, *[int(d) for d in zb.shape[1:]])))
+        parts = [one(ttnn.slice(zb, (m, 0, 0, 0, 0), (m + 1, *[int(zb.shape[i]) for i in range(1, len(zb.shape))])))
                  for m in range(M)]
         full = ttnn.concat(parts, dim=0)
         for t in parts:
