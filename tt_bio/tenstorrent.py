@@ -19155,6 +19155,9 @@ class DiffusionTransformerLayer(Module):
         apb = self.attn_pair_bias
         if (D != 128 or W != ATOM_WINDOW or apb.n_heads != 4 or apb.head_dim != 32
                 or int(self.transition.b_to_a_weight.shape[0]) != 2 * D
+                or apb.o_weight.dtype != ttnn.bfloat16 or self.transition.b_to_a_weight.dtype != ttnn.bfloat16
+                or apb.o_weight.memory_config() != ttnn.DRAM_MEMORY_CONFIG
+                or self.transition.b_to_a_weight.memory_config() != ttnn.DRAM_MEMORY_CONFIG
                 or not apb._atom_kvw_eligible(B, K, W, z, keys_indexing)):
             return None
         from . import atom_dit_fuse as _adf, sdpa_generic as _sg

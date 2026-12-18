@@ -195,8 +195,9 @@ def run(a, b, w, bias_rep, z_in, I: int, J: int, c_z: int, compute_kernel_config
     rp = R_PACE if r_pace is None else int(r_pace)
     mc = MCAST if mcast is None else bool(mcast)
     st_flag = STAGGER if stagger is None else bool(stagger)
+    from .tenstorrent import device_generation
     g = dev.compute_with_storage_grid_size()
-    key = (st, I, J, c_z, z_in is not None, str(fid), rp, mc, st_flag, g.x, g.y)
+    key = (device_generation(), st, I, J, c_z, z_in is not None, str(fid), rp, mc, st_flag, g.x, g.y)
     e = _CACHE.get(key)
     if e is None:
         e = _CACHE[key] = _build(a, b, w, bias_rep, z_in, z_out, I, J, c_z, st, fid, rp, mc, st_flag)

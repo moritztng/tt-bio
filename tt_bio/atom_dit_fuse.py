@@ -142,8 +142,9 @@ def adaln_qkvg(a, sc, sh, w_qkvg, qb_rep, B: int, K: int, D: int, lead: int,
     cond_rows = K if int(sc.shape[0]) == 1 and B > 1 else 0
     fid = (getattr(compute_kernel_config, "math_fidelity", ttnn.MathFidelity.HiFi4)
            if compute_kernel_config is not None else ttnn.MathFidelity.HiFi4)
+    from .tenstorrent import device_generation
     g = dev.compute_with_storage_grid_size()
-    key = (B, K, D, lead_t, cond_rows, str(fid), _mem_tag(a), _mem_tag(qkv_out), _mem_tag(g_out), g.x, g.y)
+    key = (device_generation(), B, K, D, lead_t, cond_rows, str(fid), _mem_tag(a), _mem_tag(qkv_out), _mem_tag(g_out), g.x, g.y)
     e = _CACHE_QKV.get(key)
     if e is None:
         e = _CACHE_QKV[key] = _build_qkvg(a, sc, sh, w_qkvg, qb_rep, qkv_out, g_out, B, K, D, lead_t, cond_rows, fid)
@@ -255,8 +256,9 @@ def post_sdpa_trans(o, g_in, a, aso, tsc, tsh, tso, wo, w123, wb2a, B: int, K: i
     cond_rows = K if int(aso.shape[0]) == 1 and B > 1 else 0
     fid = (getattr(compute_kernel_config, "math_fidelity", ttnn.MathFidelity.HiFi4)
            if compute_kernel_config is not None else ttnn.MathFidelity.HiFi4)
+    from .tenstorrent import device_generation
     g = dev.compute_with_storage_grid_size()
-    key = (B, K, D, cond_rows, str(fid), _mem_tag(o), _mem_tag(g_in), _mem_tag(a), _mem_tag(a_out), g.x, g.y)
+    key = (device_generation(), B, K, D, cond_rows, str(fid), _mem_tag(o), _mem_tag(g_in), _mem_tag(a), _mem_tag(a_out), g.x, g.y)
     e = _CACHE_POST.get(key)
     if e is None:
         e = _CACHE_POST[key] = _build_post(o, g_in, a, aso, tsc, tsh, tso, wo, w123, wb2a, a_out, B, K, D, cond_rows, fid)

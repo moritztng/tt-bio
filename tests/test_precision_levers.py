@@ -652,3 +652,25 @@ def test_triatt_lofi_sn_lever(monkeypatch):
             TST.sdpa_tail(t, t, t, t, t, wo, t, t, 1.0, ending=ending)
     TST._CACHE.clear()
     assert seen == [T.ttnn.MathFidelity.LoFi, T.ttnn.MathFidelity.HiFi2, T.ttnn.MathFidelity.HiFi2]
+
+
+def test_atom_fuse_and_opm_fused_levers(monkeypatch):
+    """`opm_fused`, `atom_dit_fuse`, and `atom_sdpa_frame` are registered as ungraded Blackhole-only
+    levers, absent from shared and Wormhole sets, and `opm_fused.eligible` rejects Wormhole and
+    non-tile-aligned sizes."""
+    from tt_bio import boltz2, opm_fused as OF
+
+    new_levers = {"opm_fused", "atom_dit_fuse", "atom_sdpa_frame"}
+    assert new_levers <= frozenset(T.LEVERS)
+    assert new_levers <= T.UNGRADED_LEVERS
+    assert not new_levers & (T.NORMAL_LEVERS | T.FAST_LEVERS)
+    assert not new_levers & (boltz2.WH_LEVERS_NORMAL | boltz2.WH_LEVERS_FAST)
+
+    monkeypatch.setattr(T, "is_wormhole", lambda: True)
+    assert OF.eligible(None, None, None, None, None, 512, 512, 128) == "wormhole"
+    monkeypatch.setattr(T, "is_wormhole", lambda: False)
+    assert OF.eligible(None, None, None, None, None, 512, 512, 128) == "nodev"
+    class _Dummy:
+        def device(self):
+            return object()
+    assert OF.eligible(_Dummy(), None, None, None, None, 507, 507, 128) == "align"
