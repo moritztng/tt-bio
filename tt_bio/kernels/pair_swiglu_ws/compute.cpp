@@ -229,6 +229,13 @@ struct LnCbs {
 
 #ifdef WS_PB
 constexpr uint32_t cb_zb = 6, cb_pw = 7, cb_one = 15, cb_sq = 28, cb_pb = 30;
+#ifndef WS_PB_FID
+#ifdef UCK_CHLKC_MATH
+#define WS_PB_FID MATH_FIDELITY
+#else
+#define WS_PB_FID MathFidelity::HiFi4
+#endif
+#endif
 
 // One row tile: its KT tiles of z' wait at c_6's front.
 template <uint32_t KT>
@@ -236,6 +243,29 @@ ALWI void pb_row() {
     cb_wait_front(cb_zb, KT);
     reconfig_data_format(cb_zb, cb_zb);
     pack_reconfig_data_format(cb_sq);
+#ifdef WS_PB_SQ1
+    cb_reserve_back(cb_sq, 1);
+    tile_regs_acquire();
+    mul_tiles_init(cb_zb, cb_zb);
+    MATH((llk_math_eltwise_binary_init_with_operands<ELWMUL, NONE, WS_PB_FID>(cb_zb, cb_zb, false)));
+    UNPACK((llk_unpack_AB(cb_zb, cb_zb, 0, 0)));
+    MATH((llk_math_eltwise_binary<ELWMUL, NONE, DST_ACCUM_MODE, WS_PB_FID, EltwiseBinaryReuseDestType::NONE>(
+        cb_zb, cb_zb, 0, true)));
+    if constexpr (KT > 1) {
+        MATH((llk_math_eltwise_binary_init_with_operands<ELWMUL, NONE, WS_PB_FID>(cb_zb, cb_zb, true)));
+        for (uint32_t k = 1; k < KT; ++k) {
+            UNPACK((llk_unpack_AB(cb_zb, cb_zb, k, k)));
+            MATH((llk_math_eltwise_binary<ELWMUL, NONE, DST_ACCUM_MODE, WS_PB_FID, EltwiseBinaryReuseDestType::NONE>(
+                cb_zb, cb_zb, 0, true)));
+        }
+    }
+    tile_regs_commit();
+    tile_regs_wait();
+    pack_tile(0, cb_sq);
+    tile_regs_release();
+    cb_push_back(cb_sq, 1);
+    cb_wait_front(cb_sq, 1);
+#else
     mul_tiles_init(cb_zb, cb_zb);
     cb_reserve_back(cb_sq, KT);
     for (uint32_t t0 = 0; t0 < KT; t0 += 4) {
@@ -251,36 +281,28 @@ ALWI void pb_row() {
     }
     cb_push_back(cb_sq, KT);
     cb_wait_front(cb_sq, KT);
+#endif
     tile_regs_acquire();
 #ifndef WS_NO_PB_P
     reconfig_data_format(cb_zb, cb_pw);   // srcA takes in1 (z'), srcB in0 (W^T)
-#ifdef WS_PB_LOFI
     UNPACK((llk_unpack_AB_matmul_init(cb_pw, cb_zb, 1)));
-    MATH((llk_math_matmul_init<MathFidelity::LoFi, MM_THROTTLE>(cb_pw, cb_zb, 1)));
+    MATH((llk_math_matmul_init<WS_PB_FID, MM_THROTTLE>(cb_pw, cb_zb, 1)));
     for (uint32_t c = 0; c < KT; ++c) {
         UNPACK((llk_unpack_AB_matmul(cb_pw, cb_zb, c, c)));
-        MATH((llk_math_matmul<MathFidelity::LoFi, MM_THROTTLE>(0)));
+        MATH((llk_math_matmul<WS_PB_FID, MM_THROTTLE>(0)));
     }
-#else
-    mm_init_short(cb_pw, cb_zb, 1);
-    for (uint32_t c = 0; c < KT; ++c) {
-        matmul_tiles(cb_pw, cb_zb, c, c, 0);
-    }
-#endif
 #endif
 #ifndef WS_NO_PB_S
     reconfig_data_format(cb_sq, cb_one);
-#if defined(WS_PB_LOFI_S) || defined(WS_PB_LOFI)
     UNPACK((llk_unpack_AB_matmul_init(cb_one, cb_sq, 1)));
-    MATH((llk_math_matmul_init<MathFidelity::LoFi, MM_THROTTLE>(cb_one, cb_sq, 1)));
+    MATH((llk_math_matmul_init<WS_PB_FID, MM_THROTTLE>(cb_one, cb_sq, 1)));
+#ifdef WS_PB_SQ1
+    UNPACK((llk_unpack_AB_matmul(cb_one, cb_sq, 0, 0)));
+    MATH((llk_math_matmul<WS_PB_FID, MM_THROTTLE>(1)));
+#else
     for (uint32_t c = 0; c < KT; ++c) {
         UNPACK((llk_unpack_AB_matmul(cb_one, cb_sq, 0, c)));
-        MATH((llk_math_matmul<MathFidelity::LoFi, MM_THROTTLE>(1)));
-    }
-#else
-    mm_init_short(cb_one, cb_sq, 1);
-    for (uint32_t c = 0; c < KT; ++c) {
-        matmul_tiles(cb_one, cb_sq, 0, c, 1);
+        MATH((llk_math_matmul<WS_PB_FID, MM_THROTTLE>(1)));
     }
 #endif
 #endif
@@ -298,7 +320,11 @@ ALWI void pb_row() {
     pack_tile(0, cb_pb);
     tile_regs_release();
     cb_push_back(cb_pb, 1);
+#ifdef WS_PB_SQ1
+    cb_pop_front(cb_sq, 1);
+#else
     cb_pop_front(cb_sq, KT);
+#endif
     cb_pop_front(cb_zb, KT);
 }
 #endif
