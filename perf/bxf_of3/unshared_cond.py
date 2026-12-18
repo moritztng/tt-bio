@@ -43,6 +43,12 @@ def main():
     ap.add_argument("--unshared", action="store_true")
     ap.add_argument("--member-cond", dest="member_cond", action="store_true",
                     help="give every member its OWN pair and atom conditioning (the fold_many shape)")
+    # Which of the three to give a member axis. The first dry run stacked all of them and
+    # died in openfold3_atom_transformer._invariants, which reshapes to a hardcoded leading 1
+    # (`ttnn.reshape(zb, (1, nb, nq, nk, H))`). Since _denoise_samples already says the atom
+    # transformers are device-bound and scale with S, a port gains nothing by stacking them,
+    # so `--stack zij` is the shape worth pricing: batch the token DiT, loop the atom legs.
+    ap.add_argument("--stack", default="cl_pad,plm,zij")
     ap.add_argument("--reps", type=int, default=3)
     ap.add_argument("--out", required=True, type=Path)
     ap.add_argument("--tree", type=Path, default=None)   # the shared .33 lane passes it
@@ -112,8 +118,9 @@ def main():
         S = len(samples)
         if S > 1:
             if not stacked:
+                want = {x for x in a.stack.split(",") if x}
                 for name, t in (("cl_pad", cl_pad), ("plm", plm), ("zij", zij)):
-                    if t is not None and int(t.shape[0]) == 1:
+                    if name in want and t is not None and int(t.shape[0]) == 1:
                         st = _T.stack_samples([t] * S)
                         stacked[name] = st
                         held.append(st)
@@ -160,7 +167,9 @@ def main():
         dm._denoise_samples = orig
     cs = clk.summary().get(0) or {}
     res = {"fast": a.fast, "samples": a.samples, "unshared": a.unshared,
-           "member_cond": a.member_cond, "stacked": sorted(stacked), "clones": n_cloned[0], "wall_s": walls, "sampler_s": samplers,
+           "member_cond": a.member_cond, "stack_arg": a.stack,
+           "stacked": sorted(k for k, v in stacked.items() if int(v.shape[0]) > 1),
+           "clones": n_cloned[0], "wall_s": walls, "sampler_s": samplers,
            "sampler_median_s": round(statistics.median(samplers), 4),
            "sampler_per_sample_s": round(statistics.median(samplers) / a.samples, 4),
            "plddt": plddts, "aiclk_median": cs.get("median"), "aiclk_min": cs.get("min"),
