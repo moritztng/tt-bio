@@ -117,6 +117,37 @@ def test_the_wrapper_never_forwards_none(monkeypatch):
     assert seen[-1]["attn_mask"] is own and len(uploads) == 2
 
 
+def test_the_wrapper_moves_l1_mask_to_dram(monkeypatch):
+    ttnn = pytest.importorskip("ttnn")
+    ten = pytest.importorskip("tt_bio.tenstorrent")
+    seen, moved, freed = [], [], []
+
+    class _Cfg:
+        def __init__(self, bt):
+            self.buffer_type = bt
+
+    class T:
+        dtype = ttnn.bfloat16
+        def __init__(self, bt):
+            self._bt = bt
+        def memory_config(self):
+            return _Cfg(self._bt)
+
+    monkeypatch.setattr(ttnn.transformer, OP,
+                        lambda q, k, v, **kw: seen.append(kw["attn_mask"]) or "o", raising=False)
+    monkeypatch.setattr(ttnn, "to_memory_config",
+                        lambda t, mc: moved.append((t, mc)) or T(ttnn.BufferType.DRAM))
+    monkeypatch.setattr(ttnn, "deallocate", lambda t: freed.append(t))
+    q = T(ttnn.BufferType.DRAM)
+    l1_mask = T(ttnn.BufferType.L1)
+    assert ten.fused_sdpa(q, q, q, l1_mask, scale=0.125) == "o"
+    assert len(moved) == 1 and moved[0][0] is l1_mask
+    assert seen[-1]._bt == ttnn.BufferType.DRAM and len(freed) == 1 and freed[0] is seen[-1]
+    dram_mask = T(ttnn.BufferType.DRAM)
+    assert ten.fused_sdpa(q, q, q, dram_mask, scale=0.125) == "o"
+    assert len(moved) == 1 and seen[-1] is dram_mask and len(freed) == 1
+
+
 def test_cleanup_empties_the_zero_mask_cache(monkeypatch):
     ten = pytest.importorskip("tt_bio.tenstorrent")
     cache = {("dev", 128, 128): ("dev", "zeros")}
