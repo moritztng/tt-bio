@@ -10,6 +10,8 @@ echo "=== $JOB chip $CHIP start $(date -u +%FT%TZ) pid=$$ sha=$(git -C $W/wt rev
 cd "$W/wt" || exit 1
 export PATH="$D/env/bin:$PATH" TT_BIO_CACHE="$D/cache" PYTHONPATH="$W/wt" TMPDIR="$W/tmp" PYTHONUNBUFFERED=1
 export TT_VISIBLE_DEVICES=$CHIP TT_BIO_LEASE_CARDS=$CHIP TT_BIO_LEASE_HOLDER=worker:bxf-trimul
+ESM="$(python -c 'from tt_bio import esmfold2_runtime as ER; print(ER.fold_levers(True))' 2>/dev/null | tail -1)"
+echo "fold levers: $ESM"
 R="timeout 1800 python perf/bxf_trimul/clk_run.py"
 case "$JOB" in
   t1) for c in 256 320 448 512; do echo "--- c=$c $(date -u +%FT%TZ)"
@@ -19,10 +21,11 @@ case "$JOB" in
   sbw) # compute side alone (ABL 112 = all movement off; 116 also drops the [a|b] matmul) vs matmul block width and
        # fidelity, in the fold's exact T1 config: tests whether the [a|b] matmul is unpacker-bound
        K="T1_PSIG=1,T1_G8=1,T1_B8=1,T1_B8_IL16=1"
-       for c in ${CZ:-256 448 512}; do for s in 4 2 1; do echo "--- c=$c sbw=$s fid=HiFi2 $(date -u +%FT%TZ)"
-         $R perf/spd_trimul/in_t1.py --c $c --hidden $c --ns 512 --reps 10 --fid HiFi2 --set "$K,T1_SBW=$s" --abl 112,116 --out $W/sbw_c$c.jsonl; echo "rc=$?"; done
+       for c in ${CZ:-256 448 512}; do export TT_BIO_LEVERS="$ESM"; [ "$c" != 256 ] && TT_BIO_LEVERS="$ESM+trimul_t1_c$c"
+         for s in 4 2 1; do echo "--- c=$c sbw=$s fid=HiFi2 levers=$TT_BIO_LEVERS $(date -u +%FT%TZ)"
+         $R perf/spd_trimul/in_t1.py --c $c --hidden $c --ns 512 --reps 10 --fid HiFi2 --w8 --set "$K,T1_SBW=$s" --abl 112,116 --out $W/sbw_c$c.jsonl; echo "rc=$?"; done
          echo "--- c=$c sbw=4 fid=LoFi $(date -u +%FT%TZ)"
-         $R perf/spd_trimul/in_t1.py --c $c --hidden $c --ns 512 --reps 10 --fid LoFi --set "$K" --abl 112,116 --out $W/sbw_c$c.jsonl; echo "rc=$?"; done;;
+         $R perf/spd_trimul/in_t1.py --c $c --hidden $c --ns 512 --reps 10 --fid LoFi --w8 --set "$K" --abl 112,116 --out $W/sbw_c$c.jsonl; echo "rc=$?"; done;;
   fold) timeout 3600 python perf/bxf_esmf/probe_arm1.py --out $W/fold_base.json --label base --repeat 4; echo "rc=$?";;
 esac
 echo "=== done $(date -u +%FT%TZ) ==="
