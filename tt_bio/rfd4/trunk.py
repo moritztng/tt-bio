@@ -327,10 +327,13 @@ _TOK_MIN_MM_CFG_CACHE: dict = {}
 # Measured fastest WH (8x9, 72 cores) minimal_matmul blocks from c9_micro (336 b4 + 128 b8):
 # (kt, nt) -> (M_block, K_block, N_block, subblock_h, subblock_w, allow_f16_acc)
 _TOK_MIN_MM_WH = {
-    (24, 24): (8, 4, 4, 2, 2, False),   # attn_768 (o_proj / g_proj): f32 acc fastest (1.20x)
+    (24, 24): (8, 4, 4, 2, 2, False),   # attn_768 (o_proj / g_proj / s_proj): f32 acc fastest (1.20x)
+    (24, 72): (4, 4, 6, 2, 2, True),    # qkv_2304 (tok_qkv_packed)
     (24, 96): (4, 4, 6, 2, 2, True),    # qkvg_3072: 1.065x (1.35x vs split qkv + g)
     (24, 128): (4, 4, 8, 2, 2, True),   # trans_up (768 -> 4096): 1.114x
+    (24, 192): (4, 4, 8, 2, 2, True),   # trans_up (768 -> 6144, RFD4 exp=4)
     (64, 24): (8, 4, 4, 2, 2, True),    # trans_dn (2048 -> 768): 1.126x
+    (96, 24): (8, 4, 4, 2, 2, True),    # trans_dn (3072 -> 768, RFD4 exp=4)
     (8, 24): (4, 4, 4, 2, 2, True),     # scale (256 -> 768) fallback when tok_cond_bcast off
     (8, 48): (4, 4, 6, 2, 2, True),     # adaln_pk (256 -> 1536) fallback when tok_cond_bcast off
 }
@@ -393,13 +396,17 @@ def _tok_min_mm_linear(mod, x, w, bias=None, dtype=None, **kw):
             fp32_dest_acc_en=False,
             packer_l1_acc=ckc.packer_l1_acc,
         )
-    x2d = x if len(x_ps) == 2 else ttnn.reshape(x, (m, k))
-    b2d = bias if (bias is None or len(bias.shape) >= 2) else ttnn.reshape(bias, (1, int(bias.shape[-1])))
-    y2d = ttnn.experimental.minimal_matmul(
-        x2d, w, bias_tensor=b2d, dtype=dt, compute_kernel_config=ckc, config=cfg,
-    )
+    own_b = bias is not None and len(bias.shape) < 2
+    b2d = ttnn.reshape(bias, (1, int(bias.shape[-1]))) if own_b else bias
+    try:
+        out = ttnn.experimental.minimal_matmul(
+            x, w, bias_tensor=b2d, dtype=dt, compute_kernel_config=ckc, config=cfg,
+        )
+    finally:
+        if own_b:
+            ttnn.deallocate(b2d)
     TOK_MIN_MM_STATS[0] += 1
-    return y2d if len(x_ps) == 2 else ttnn.reshape(y2d, (*x_ps[:-1], n))
+    return out
 
 
 class _TokLinMixin:
@@ -829,7 +836,7 @@ class PairBiasAttention(_TokLinMixin, Module):
             self.g_w = self.g_b = None
         elif lever("tok_qkv_packed") and not ops.taping():
             self.qkv_w = self.torch_to_tt("to_qkv.weight", transform=lambda w: w.t(), dtype=qd)
-            self.qkv_b = self.torch_to_tt("to_qkv.bias", transform=lambda b: b, dtype=ad)
+            self.qkv_b = self.torch_to_tt("to_qkv.bias", transform=lambda b: b.reshape(1, -1), dtype=ad)
             self.q_w = self.k_w = self.v_w = None
             self.q_b = self.k_b = self.v_b = None
             self.g_w = self.torch_to_tt("to_g.weight", dtype=wd)
@@ -845,7 +852,11 @@ class PairBiasAttention(_TokLinMixin, Module):
             self.g_w = self.torch_to_tt("to_g.weight", dtype=wd)
             self.g_b = self.torch_to_tt("to_g.bias", transform=lambda x: x, dtype=self.dtype)
         self.out_w = self.torch_to_tt("to_out_node.weight", dtype=wd)
-        self.out_b = self.torch_to_tt("to_out_node.bias", transform=lambda x: x, dtype=self.dtype)
+        self.out_b = self.torch_to_tt(
+            "to_out_node.bias",
+            transform=(lambda x: x) if ops.taping() else (lambda x: x.reshape(1, -1)),
+            dtype=self.dtype,
+        )
         self.qk_norm = "q_layer_norm.weight" in self.weights
         if self.qk_norm:
             self.q_norm_w = self.torch_to_tt("q_layer_norm.weight", transform=lambda x: x, dtype=ad)
@@ -1865,13 +1876,15 @@ class Trunk(_TokLinMixin, Module):
         return ttnn.linear(x2, w, bias=b, dtype=self.dtype, activation=activation,
                            core_grid=ttnn.CoreGrid(y=gy, x=gx), compute_kernel_config=ckc)
 
-    def pack_conds_host(self, conds, mask, device):
+    def pack_conds_host(self, conds, mask, device, *, padded: bool = False):
         """If every unmasked token in each batch item shares the same conditioning row, upload ONE
         packed `[depth * B_eff, 32, dim_cond]` bf16 tensor instead of `depth` full `[B, N, dim_cond]`
         tensors. Returns `(c_tt, (depth, b_eff))` or `None` if any residue varies."""
-        if self._all_adaln_gw is None or ops.taping() or not conds:
+        if getattr(self, "_all_adaln_gw", None) is None or ops.taping() or not conds:
             return None
         mb = mask.bool()
+        if (padded or not bool(mb.all())) and "mask_at_mix" not in getattr(self, "_levers", ()):
+            return None
         if not bool(mb[:, 0].all()):
             return None
         same_b = True
@@ -2267,7 +2280,7 @@ class Trunk(_TokLinMixin, Module):
         penult = (None, None)
         self._ran = (0, 0)
         all_ad_g = all_ad_b = all_g = None
-        if cond_packed is not None and self._all_adaln_gw is not None and not ops.taping():
+        if cond_packed is not None and getattr(self, "_all_adaln_gw", None) is not None and not ops.taping():
             n_depth, b_eff = cond_packed
             c_pack = conds[0]
             cn_pack = _rms(c_pack, None, self.compute_kernel_config)
@@ -2463,7 +2476,7 @@ class Trunk(_TokLinMixin, Module):
             z = z_builder(z_init, npad)  # masked on entry to the trunk, like the uploaded one
         else:
             z = up(pad(z_init.float(), [1, 2]) * (mc[:, :, None] * mc[:, None, :]), self.pair_dtype(masks))
-        packed = self.pack_conds_host(conds, mask, device)
+        packed = self.pack_conds_host(conds, mask, device, padded=(npad > 0))
         if packed is not None:
             c_tt, cond_packed = packed
             cs = [c_tt]
@@ -2480,9 +2493,14 @@ class Trunk(_TokLinMixin, Module):
                 if t.is_allocated():
                     ttnn.deallocate(t)
             return n, pair, replayed, None, tuple(self._ran)
+        call_kw = {}
+        if not pair and "tok_exact_clean" in getattr(self, "_levers", ()):
+            call_kw["need_pair"] = False
+        if cond_packed is not None:
+            call_kw["cond_packed"] = cond_packed
         for _ in range(3):
             learned = refusals_learned()
-            s_out, z_out = self(s, z, cs, masks, need_pair=pair, cond_packed=cond_packed)
+            s_out, z_out = self(s, z, cs, masks, **call_kw)
             if refusals_learned() == learned:
                 break
             ttnn.deallocate(s_out)
@@ -2555,10 +2573,15 @@ class Trunk(_TokLinMixin, Module):
         ttnn.synchronize_device(device)
         # The second eager call is measured, not just warmed: `need` is what this call allocates in
         # DRAM, and the capture must happen inside a hole at least that large.
+        call_kw = {}
+        if not need_pair and "tok_exact_clean" in getattr(self, "_levers", ()):
+            call_kw["need_pair"] = False
+        if cond_packed is not None:
+            call_kw["cond_packed"] = cond_packed
         rise = self.__dict__.setdefault("_trace_rise", {})
         if key not in rise:
             out, rise[key] = dram_rise(
-                device, lambda: self(bufs[0], bufs[1], bufs[2], masks, need_pair=need_pair, cond_packed=cond_packed)
+                device, lambda: self(bufs[0], bufs[1], bufs[2], masks, **call_kw)
             )
             for tensor in out:
                 if tensor.is_allocated():
@@ -2575,7 +2598,7 @@ class Trunk(_TokLinMixin, Module):
             # following replay overwrites it: BC2 replayed exactly for 16 calls and then went wrong.
             # So every capture runs inside TraceScratch's hole, which nothing eager can enter.
             def run():
-                held["out"] = self(bufs[0], bufs[1], bufs[2], masks, need_pair=need_pair, cond_packed=cond_packed)
+                held["out"] = self(bufs[0], bufs[1], bufs[2], masks, **call_kw)
 
             tids = scratch.capture(need, max(need, 6 * need // 4), [run])
             if tids is None:
