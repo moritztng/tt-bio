@@ -284,7 +284,7 @@ def _launch(x, w, gamma, beta, out, grid, ckc, eps, kt, nw, mt, hm):
 def pair_ln(x, gamma, beta, grid, eps=1e-5, memory_config=ttnn.L1_MEMORY_CONFIG, ckc=None):
     """Fast Blackhole LayerNorm `x -> out` (same shape, bf16 TILE), or None if declined."""
     from .tenstorrent import _l1_bank_share, is_wormhole
-    if is_wormhole() or not _check_common(x, gamma, beta, max_kt=8):
+    if is_wormhole() or not _check_common(x, gamma, beta, max_kt=14):
         STATS[2] += 1
         return None
     kt = int(x.shape[-1]) // TILE
@@ -305,11 +305,11 @@ def pair_ln_proj_hm(
 ):
     """Fused `permute(layer_norm(x) @ w)` -> `[1, H, S, S]` (if rank4) or `[H, S, S]`, bf16 TILE.
 
-    `x`: `[S, S, K]` (3D) or `[1, S, S, K]` (4D), bf16 TILE, `S % 32 == 0`, `K <= 256`.
+    `x`: `[S, S, K]` (3D) or `[1, S, S, K]` (4D), bf16 TILE, `S % 32 == 0`, `K <= 448`.
     `w`: `[K, H]` bf16 TILE DRAM, `1 <= H <= 32`. Returns None if declined.
     """
     from .tenstorrent import _PAIR_L1_CONSUMER_RESERVE, _l1_bank_share, is_wormhole
-    if is_wormhole() or not _check_common(x, gamma, beta, max_kt=8):
+    if is_wormhole() or not _check_common(x, gamma, beta, max_kt=14):
         STATS[2] += 1
         return None
     if w.dtype != ttnn.bfloat16 or w.layout != ttnn.TILE_LAYOUT:
