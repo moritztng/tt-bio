@@ -86,7 +86,11 @@ void kernel_main() {
         const uint32_t gb_base = gb_row * g_total_wt + g_col_off + k_start;
         for (uint32_t k = 0; k < KT_LOCAL; ++k) {
             noc_async_read_page(gb_base + j, g, wg + j * tb_g);
+#ifdef BCAST_GB_SEP
+            noc_async_read_page(gb_base + j, b, wb + j * tb_b);
+#else
             noc_async_read_page(gb_base + KT + j, g, wb + j * tb_b);
+#endif
             if (++j == KT_LOCAL) j = 0;
         }
 #elif defined(PACKED_GB)

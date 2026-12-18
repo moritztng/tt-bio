@@ -135,11 +135,16 @@ def _disjoint_qkv_plan(dev, rows: int, *, compute_heavy_qk: bool, include_peers:
     if 3 * rows <= total_cores:
         mq = mk = mv = rows
     elif compute_heavy_qk:
-        # V is a zero-compute copy (~3x faster per row than Q/K RMSNorm); give Q/K ~42% each.
-        mv = max(1, min(rows, total_cores // 6))
-        rem = total_cores - mv
-        mq = min(rows, rem // 2)
-        mk = min(rows, rem - mq)
+        if 2 * rows < total_cores:
+            # Every Q/K core handles 1 row; V is a zero-compute DRAM copy and finishes easily on the rest.
+            mq = mk = rows
+            mv = total_cores - 2 * rows
+        else:
+            # V is a zero-compute copy (~3x faster per row than Q/K RMSNorm); give Q/K ~42% each.
+            mv = max(1, min(rows, total_cores // 6))
+            rem = total_cores - mv
+            mq = min(rows, rem // 2)
+            mk = min(rows, rem - mq)
     else:
         mv = min(rows, total_cores // 3)
         rem = total_cores - mv
@@ -212,7 +217,8 @@ def _tile_plan(dev, total_tiles: int):
 # --------------------------------------------------------------------------- Pre-SDPA QKV Forward
 
 def eligible_qkv_fwd(
-    q, k, v, q_gamma=None, k_gamma=None, cos=None, sin=None, *, n_heads: int, packed: bool = False
+    q, k, v, q_gamma=None, k_gamma=None, cos=None, sin=None, *, n_heads: int, packed: bool = False,
+    packed_chunks: int = 3,
 ) -> bool:
     if not ROPE_QKV_FUSED or _exact_fp32_active():
         return False
@@ -233,9 +239,9 @@ def eligible_qkv_fwd(
     if N % TILE != 0 or B < 1:
         return False
     if packed:
-        if W % 3 != 0:
+        if packed_chunks < 3 or W % packed_chunks != 0:
             return False
-        C = W // 3
+        C = W // packed_chunks
     else:
         C = W
     if n_heads < 1 or C % n_heads != 0:
@@ -275,10 +281,11 @@ def eligible_qkv_fwd(
     return l1 <= _L1_BUDGET
 
 
-def _build_qkv_fwd(q, k, v, q_gamma, k_gamma, cos, sin, outs, n_heads: int, eps: float, packed: bool):
+def _build_qkv_fwd(q, k, v, q_gamma, k_gamma, cos, sin, outs, n_heads: int, eps: float, packed: bool,
+                   packed_chunks: int = 3):
     dev = q.device()
     B, N, W = (int(d) for d in q.shape)
-    C = W // 3 if packed else W
+    C = W // packed_chunks if packed else W
     D = C // n_heads
     kt, lt, dt = C // TILE, N // TILE, D // TILE
     rows = B * lt
@@ -287,7 +294,7 @@ def _build_qkv_fwd(q, k, v, q_gamma, k_gamma, cos, sin, outs, n_heads: int, eps:
     do_rope = int(cos is not None)
     ch4 = 4 if kt % 4 == 0 else (2 if kt % 2 == 0 else 1)
     out_chunk = 2 if do_rope else ch4
-    rs = 3 * kt if packed else kt
+    rs = packed_chunks * kt if packed else kt
     to = kt if packed else 0
 
     grid, rd_rt, cp_rt, wr_rt, _, _, max_qk_rows = _disjoint_qkv_plan(
@@ -380,17 +387,17 @@ def _build_qkv_fwd(q, k, v, q_gamma, k_gamma, cos, sin, outs, n_heads: int, eps:
 
 def qkv_heads_fwd_raw(
     q, k, v, q_gamma=None, k_gamma=None, cos=None, sin=None, *,
-    n_heads: int, eps: float = 1e-5, packed: bool = False, _checked: bool = False,
+    n_heads: int, eps: float = 1e-5, packed: bool = False, packed_chunks: int = 3, _checked: bool = False,
 ):
     """Raw device fused QKV (+ optional QK-RMSNorm + optional RoPE) + Head-Split forward."""
     if not _checked and not eligible_qkv_fwd(
-        q, k, v, q_gamma, k_gamma, cos, sin, n_heads=n_heads, packed=packed
+        q, k, v, q_gamma, k_gamma, cos, sin, n_heads=n_heads, packed=packed, packed_chunks=packed_chunks
     ):
         STATS[1] += 1
         return None
     dev = q.device()
     B, N, W = (int(d) for d in q.shape)
-    C = W // 3 if packed else W
+    C = W // packed_chunks if packed else W
     D = C // n_heads
     outs = [
         ttnn.allocate_tensor_on_device(
@@ -410,7 +417,7 @@ def qkv_heads_fwd_raw(
         q_gamma.dtype if do_rms else None,
         cos.dtype if do_rope else None,
         sin.dtype if do_rope else None,
-        float(eps), bool(packed),
+        float(eps), bool(packed), int(packed_chunks) if packed else 1,
         q.memory_config().buffer_type, k.memory_config().buffer_type, v.memory_config().buffer_type,
         gq_t.memory_config().buffer_type, gk_t.memory_config().buffer_type,
         cos_t.memory_config().buffer_type, sin_t.memory_config().buffer_type,
@@ -418,7 +425,7 @@ def qkv_heads_fwd_raw(
     entry = _QKV_FWD_CACHE.get(key)
     if entry is None:
         entry = _QKV_FWD_CACHE[key] = _build_qkv_fwd(
-            q, k, v, q_gamma, k_gamma, cos, sin, outs, n_heads, eps, packed
+            q, k, v, q_gamma, k_gamma, cos, sin, outs, n_heads, eps, packed, packed_chunks=packed_chunks
         )
     common_r = [
         q.buffer_address(), k.buffer_address(), v.buffer_address(),
@@ -789,7 +796,7 @@ def qkv_heads_bw_raw(
 
 # --------------------------------------------------------------------------- Post-SDPA Merge+Gate
 
-def eligible_merge_gate_fwd(o, g=None, *, out_dtype=None) -> bool:
+def eligible_merge_gate_fwd(o, g=None, *, out_dtype=None, g_row_stride: int = 0, g_col_off: int = 0) -> bool:
     if not ROPE_QKV_FUSED or _exact_fp32_active():
         return False
     if (o.dtype not in _BYTES or o.layout != ttnn.TILE_LAYOUT
@@ -803,16 +810,25 @@ def eligible_merge_gate_fwd(o, g=None, *, out_dtype=None) -> bool:
     if N % TILE != 0 or D % TILE != 0 or B < 1 or H < 1:
         return False
     if g is not None:
+        kt = (H * D) // TILE
+        if g_row_stride > 0:
+            if g_col_off < 0 or g_col_off + kt > g_row_stride:
+                return False
+            exp_g = [B, N, g_row_stride * TILE]
+        else:
+            if g_col_off != 0:
+                return False
+            exp_g = [B, N, H * D]
         if (g.dtype not in _BYTES or g.layout != ttnn.TILE_LAYOUT
                 or g.memory_config().memory_layout != ttnn.TensorMemoryLayout.INTERLEAVED
-                or [int(d) for d in g.shape] != [B, N, H * D]
-                or [int(d) for d in g.padded_shape] != [B, N, H * D]):
+                or [int(d) for d in g.shape] != exp_g
+                or [int(d) for d in g.padded_shape] != exp_g):
             return False
     od = out_dtype or (g.dtype if g is not None else o.dtype)
     return od in _BYTES
 
 
-def _build_merge_gate_fwd(o, g, out, *, gate_sigmoid: bool):
+def _build_merge_gate_fwd(o, g, out, *, gate_sigmoid: bool, g_row_stride: int = 0, g_col_off: int = 0):
     dev = o.device()
     B, H, N, D = (int(d) for d in o.shape)
     C = H * D
@@ -828,7 +844,8 @@ def _build_merge_gate_fwd(o, g, out, *, gate_sigmoid: bool):
 
     reader = ttnn.KernelDescriptor(
         kernel_source=str(KERNEL_DIR / "reader_merge_gate_fwd.cpp"), source_type=src,
-        core_ranges=grid, compile_time_args=[GRAN, kt, lt, dt, do_gate] + acc(o) + acc(g_t),
+        core_ranges=grid,
+        compile_time_args=[GRAN, kt, lt, dt, do_gate, int(g_row_stride), int(g_col_off)] + acc(o) + acc(g_t),
         runtime_args=rd_rt, common_runtime_args=[0, 0], config=ttnn.ReaderConfigDescriptor(),
     )
     writer = ttnn.KernelDescriptor(
@@ -847,10 +864,11 @@ def _build_merge_gate_fwd(o, g, out, *, gate_sigmoid: bool):
             modes[1] = ttnn.UnpackToDestMode.UnpackToDestFp32
         cfg.unpack_to_dest_mode = modes
 
+    both_bf16 = int(o.dtype == ttnn.bfloat16 and g_t.dtype == ttnn.bfloat16)
     compute = ttnn.KernelDescriptor(
         kernel_source=str(KERNEL_DIR / "compute_merge_gate_fwd.cpp"), source_type=src,
         core_ranges=grid,
-        compile_time_args=[do_gate, do_sig, int(o.dtype == g_t.dtype), int(out.dtype == ttnn.bfloat16)],
+        compile_time_args=[do_gate, do_sig, int(o.dtype == g_t.dtype), int(out.dtype == ttnn.bfloat16), both_bf16],
         runtime_args=cp_rt, config=cfg,
     )
     cbs = [_cb(0, grid, 2 * GRAN, o.dtype), _cb(16, grid, 2 * GRAN, out.dtype)]
@@ -862,10 +880,13 @@ def _build_merge_gate_fwd(o, g, out, *, gate_sigmoid: bool):
 
 
 def merge_heads_gate_fwd_raw(
-    o, g=None, *, gate_sigmoid: bool = True, out_dtype=None, _checked: bool = False
+    o, g=None, *, gate_sigmoid: bool = True, out_dtype=None, g_row_stride: int = 0, g_col_off: int = 0,
+    _checked: bool = False,
 ):
     """Raw device fused Head-Merge (+ optional cast + optional sigmoid gate) forward."""
-    if not _checked and not eligible_merge_gate_fwd(o, g, out_dtype=out_dtype):
+    if not _checked and not eligible_merge_gate_fwd(
+        o, g, out_dtype=out_dtype, g_row_stride=g_row_stride, g_col_off=g_col_off
+    ):
         STATS[5] += 1
         return None
     dev = o.device()
@@ -877,11 +898,14 @@ def merge_heads_gate_fwd_raw(
     g_t = g if g is not None else o
     key = (
         _dev_key(dev), B, H, N, D, o.dtype, g.dtype if g is not None else None, od,
-        bool(gate_sigmoid), o.memory_config().buffer_type, g_t.memory_config().buffer_type,
+        bool(gate_sigmoid), int(g_row_stride), int(g_col_off),
+        o.memory_config().buffer_type, g_t.memory_config().buffer_type,
     )
     entry = _MG_FWD_CACHE.get(key)
     if entry is None:
-        entry = _MG_FWD_CACHE[key] = _build_merge_gate_fwd(o, g, out, gate_sigmoid=gate_sigmoid)
+        entry = _MG_FWD_CACHE[key] = _build_merge_gate_fwd(
+            o, g, out, gate_sigmoid=gate_sigmoid, g_row_stride=g_row_stride, g_col_off=g_col_off
+        )
     pd = _apply_addrs(entry, [o.buffer_address(), g_t.buffer_address()], [out.buffer_address()])
     io = [o, g, out] if g is not None else [o, out]
     ttnn.generic_op(io, pd)
@@ -1127,12 +1151,13 @@ def qkv_qk_rms_heads(
     return tuple(wrapped)
 
 
-def qkv_qk_rms_heads_packed(qkv, q_gamma, k_gamma, n_heads: int, eps: float):
-    """Untaped fused packed `[B, N, 3*H*D]` + optional QK RMSNorm -> `(Q, K, V)` `[B, H, N, D]`."""
+def qkv_qk_rms_heads_packed(qkv, q_gamma, k_gamma, n_heads: int, eps: float, *, packed_chunks: int = 3):
+    """Untaped fused packed `[B, N, packed_chunks*H*D]` + optional QK RMSNorm -> `(Q, K, V)` `[B, H, N, D]`."""
     if not ROPE_QKV_FUSED or _exact_fp32_active() or ops.taping():
         return None
     return qkv_heads_fwd_raw(
-        qkv, qkv, qkv, q_gamma, k_gamma, None, None, n_heads=n_heads, eps=eps, packed=True
+        qkv, qkv, qkv, q_gamma, k_gamma, None, None, n_heads=n_heads, eps=eps, packed=True,
+        packed_chunks=packed_chunks,
     )
 
 
@@ -1209,7 +1234,7 @@ def rope_qkv_fwd_packed(qkv, cos, sin, n_heads: int):
     return tuple(wrapped)
 
 
-def merge_heads_gate(o, g, *, gate_sigmoid: bool = True, out_dtype=None):
+def merge_heads_gate(o, g, *, gate_sigmoid: bool = True, out_dtype=None, g_row_stride: int = 0, g_col_off: int = 0):
     """Taped + untaped fused `[B, H, N, D] -> [B, N, H*D]` head-merge + optional cast + gate multiply.
 
     Returns `gated` (`[B, N, H*D]`), or `None` on decline. Does not deallocate inputs.
@@ -1217,7 +1242,12 @@ def merge_heads_gate(o, g, *, gate_sigmoid: bool = True, out_dtype=None):
     if not ROPE_QKV_FUSED or _exact_fp32_active():
         return None
     if not ops.taping():
-        return merge_heads_gate_fwd_raw(o, g, gate_sigmoid=gate_sigmoid, out_dtype=out_dtype)
+        return merge_heads_gate_fwd_raw(
+            o, g, gate_sigmoid=gate_sigmoid, out_dtype=out_dtype,
+            g_row_stride=g_row_stride, g_col_off=g_col_off,
+        )
+    if g_row_stride != 0 or g_col_off != 0:
+        return None
 
     ag = _get_ag()
 

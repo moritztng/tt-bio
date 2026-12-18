@@ -327,6 +327,9 @@ def run_ab(a, dev, state_nn, cfg, TR, T):
         ("clean_v3_w8", "+tok_exact_clean,+tok_qkv_packed,+tok_attn_mask_fused,+tok_rms_adaln_packed,+tok_adaln_w8", False),
         ("cond_bcast", "+tok_cond_bcast", False),
         ("clean_v4", "+tok_exact_clean,+tok_qkv_packed,+tok_attn_mask_fused,+tok_cond_bcast", False),
+        ("clean_v5", "+tok_exact_clean,+tok_qkvg_packed,+tok_attn_mask_fused,+tok_cond_bcast,+tok_min_mm", False),
+        ("clean_v5_f16", "+tok_exact_clean,+tok_qkvg_packed,+tok_attn_mask_fused,+tok_cond_bcast,+tok_min_mm_f16", False),
+        ("clean_v5_qkv", "+tok_exact_clean,+tok_qkv_packed,+tok_attn_mask_fused,+tok_cond_bcast,+tok_min_mm", False),
         ("mm2d_rms_adaln", "+tok_exact_clean,+tok_qkv_packed,+tok_mm2d,+tok_rms_adaln", False),
         ("full_clean", "+tok_exact_clean,+tok_qkv_packed,+tok_mm2d,+tok_attn_mask_fused,+tok_rms_adaln", False),
         ("mm2d_adaln_w8", "+tok_exact_clean,+tok_qkv_packed,+tok_mm2d,+tok_adaln_w8", False),
@@ -377,6 +380,7 @@ def run_ab(a, dev, state_nn, cfg, TR, T):
             gr0 = dict(_GR.STATS)
             af0 = list(_AF.STATS)
             mm2d0 = list(TR.TOK_MM2D_STATS)
+            minmm0 = list(TR.TOK_MIN_MM_STATS)
             ra0 = list(_RA.STATS)
             adaln_keys0 = [k for k in _TBF._PROG_CACHE if k and k[0] == "adaln_fwd"]
 
@@ -409,6 +413,7 @@ def run_ab(a, dev, state_nn, cfg, TR, T):
                     "gate_res": {k: _GR.STATS[k] - gr0[k] for k in _GR.STATS},
                     "attn_fused": [b - a0 for a0, b in zip(af0, _AF.STATS)],
                     "tok_mm2d": [b - a0 for a0, b in zip(mm2d0, TR.TOK_MM2D_STATS)],
+                    "tok_min_mm": [b - a0 for a0, b in zip(minmm0, TR.TOK_MIN_MM_STATS)],
                     "rms_adaln": [b - a0 for a0, b in zip(ra0, _RA.STATS)],
                     "adaln_fwd_cached": len([k for k in _TBF._PROG_CACHE if k and k[0] == "adaln_fwd"]),
                 },
