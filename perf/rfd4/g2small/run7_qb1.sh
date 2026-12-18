@@ -54,17 +54,20 @@ run_fair() {
     && touch "$OUT/$label.done" || echo "$(stamp) [fair] $label WARN rc=$?"
 }
 
-# The two cells that carry the row, V6 first: 256 b16 is 2.2 % from 3.00x, 128 b64 is 13 % away.
+# Paired, highest value first: a cell's V6 leg and its Dec 2 main base run back to back on this
+# card, so the ratio never crosses cards. 256 b16 is 2.2 % from 3.00x, 128 b64 is 13 % away.
 run_fair "256_b16_v6" "${COMMON_ENV[@]}" TT_BIO_LEVERS="${V6_LOFI},${V6_TOK}" \
   -- "${FAIR256[@]}" --batch 16 --lane-width 16 --heads-on-card --out "$OUT/fair_256_b16_v6"
+run_fair "256_b8_base" -- "${FAIR256[@]}" --batch 8 --lane-width 8 --out "$OUT/fair_256_b8_base"
 run_fair "128_b64_v6" "${COMMON_ENV[@]}" TT_BIO_LEVERS="${V6_LOFI},${V6_TOK}" \
   -- "${FAIR128[@]}" --batch 64 --lane-width 64 --heads-on-card --out "$OUT/fair_128_b64_v6"
+run_fair "128_b32_base" -- "${FAIR128[@]}" --batch 32 --lane-width 32 --out "$OUT/fair_128_b32_base"
 # V5 on the same card isolates what Wave v5 -> v6 on the token track is worth whole-design.
 run_fair "256_b16_v5" "${COMMON_ENV[@]}" TT_BIO_LEVERS="${V5_LOFI}" \
   -- "${FAIR256[@]}" --batch 16 --lane-width 16 --heads-on-card --out "$OUT/fair_256_b16_v5"
 run_fair "128_b64_v5" "${COMMON_ENV[@]}" TT_BIO_LEVERS="${V5_LOFI}" \
   -- "${FAIR128[@]}" --batch 64 --lane-width 64 --heads-on-card --out "$OUT/fair_128_b64_v5"
-# Wider batch: the 130-core card has the L1 that refused b128 on the 110-core card.
+# Wider batch, where the card has the L1 for it.
 run_fair "256_b32_v6" "${COMMON_ENV[@]}" TT_BIO_LEVERS="${V6_LOFI},${V6_TOK}" \
   -- "${FAIR256[@]}" --batch 32 --lane-width 32 --heads-on-card --out "$OUT/fair_256_b32_v6"
 run_fair "128_b128_v6" "${COMMON_ENV[@]}" TT_BIO_LEVERS="${V6_LOFI},${V6_TOK}" \
@@ -79,8 +82,5 @@ room 700 && echo "$(stamp) [gap_diag] 256 b16 eager" && \
 timeout -s INT -k 60 600 env "${COMMON_ENV[@]}" "$PY" "$ROOT/perf/rfd4/g2small/gap_diag.py" \
   --spec "$SPEC256" --weights "$W" --batch 16 --levers "${V6_LOFI},${V6_TOK}" --heads-on-card \
   --out "$OUT/gap_256_b16_eager.json" || echo "$(stamp) [gap_diag] 256_b16_eager WARN rc=$?"
-
-# Drift guard: the Dec 2 main base again on this card at the end of the window.
-run_fair "256_b8_base_end" -- "${FAIR256[@]}" --batch 8 --lane-width 8 --out "$OUT/fair_256_b8_base_end"
 
 echo "$(stamp) === Run 7 ALLDONE ==="
