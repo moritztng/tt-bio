@@ -1306,7 +1306,7 @@ def _build_t2(x, ln_w, ln_b, wp, g, resid, grid, ckc, block, eps, wg=None, moved
         defines.append(("T2_Z8", "1"))
     gx, gy = grid
     ncores = gx * gy
-    mcast = _t2_mcast(kt, nt, gate, EXTRA, grid, _rows(x) if moved is None else int(x.padded_shape[-1]) ** 2)
+    mcast = _t2_mcast(kt, nt, gate, EXTRA, grid, _rows(x) if moved is None else int(x.padded_shape[0]) * int(x.padded_shape[-1]) ** 2)
     mc, sems = _mcast_args(x.device(), gx, gy) if mcast else ([], [])
     me = lambda c: [int(c == 0)] if mcast else []  # noqa: E731
     grow = moved is not None and T2_GROW and _t2_grow_fits(kt, nt, Mb, gate, moved[1] // TILE, moved[2], EXTRA)
@@ -1336,10 +1336,10 @@ def _build_t2(x, ln_w, ln_b, wp, g, resid, grid, ckc, block, eps, wg=None, moved
             b0 += n
         assert b0 == nb, (b0, nb)
     else:
-        # T2m: work is (it, jt, part) units of R = 32 / P rows i, R / Mb blocks each.
+        # T2m: work is (b, it, jt, part) units of R = 32 / P rows i, R / Mb blocks each.
         chunk, c_off, P = moved
-        St, Cp = int(chunk.shape[2]) // TILE, c_off // TILE
-        units = St * St * P
+        B, St, Cp = int(chunk.shape[0]), int(chunk.shape[2]) // TILE, c_off // TILE
+        units = B * St * St * P
         u0 = 0
         for c in range(ncores):
             n = units // ncores + (c < units % ncores)
@@ -1604,6 +1604,7 @@ def fused_tail_ln(x, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None, mov
 # T2 on the permuted tensor; T2CM had its own reader / writer until T2m's whole-tile staging read
 # matched it (Blackhole c128, N 512 4.51 vs 4.64 ms, N 1024 level, bit-exact).
 T2CM = False            # bench switch, as T2
+T2CM_BATCH = False      # bench switch: allow B > 1 in stream16 T2CM (reader_moved.cpp batch offset)
 T2CM_L1_X = False       # bench switch: allow interleaved L1 xcm in t2cm_eligible
 T2CM_STATS = [0, 0]     # served, declined (lever on)
 
@@ -1645,7 +1646,8 @@ def t2cm_eligible(xcm, ln_w, ln_b, wp, g, resid, ckc=None, wg=None, ex=None, pre
             if not (T2CM_L1_X and t is xcm and t.memory_config().memory_layout == ttnn.TensorMemoryLayout.INTERLEAVED):
                 return "memcfg"
     xs, xps = [int(d) for d in xcm.shape], [int(d) for d in xcm.padded_shape]
-    if len(xs) != 4 or xs[0] != 1 or xs[2] != xs[3] or xs != xps or xs[2] % TILE:
+    batch_ok = xs[0] == 1 or (T2CM_BATCH and stream16 and prev is None and not any(t is not None for t in ex))
+    if len(xs) != 4 or not batch_ok or xs[2] != xs[3] or xs != xps or xs[2] % TILE:
         return "cm_shape"
     c_off = 0
     if prev is not None:
@@ -1654,7 +1656,7 @@ def t2cm_eligible(xcm, ln_w, ln_b, wp, g, resid, ckc=None, wg=None, ex=None, pre
         if why is not None:
             return why
     K = c_off + xs[1]
-    why = _t2_shape_why([1, xs[2], xs[3], K], [1, xps[2], xps[3], K], ln_w, ln_b, wp, g, resid, wg,
+    why = _t2_shape_why([xs[0], xs[2], xs[3], K], [xps[0], xps[2], xps[3], K], ln_w, ln_b, wp, g, resid, wg,
                         res32=stream16)
     if why is not None:
         return why
@@ -1752,9 +1754,11 @@ def t1_rows(plan_il, units, ncores):
 T2CM_STREAM16_BALANCE = 0.85
 
 
-def t2cm_stream16_fits(n, ncores):
+def t2cm_stream16_fits(n, ncores, batch=1):
     """Whether `pair_tail_cm` takes an n-token pair on `ncores` cores (see T2CM_STREAM16_BALANCE)."""
-    units = _tiles(n) ** 2
+    units = batch * _tiles(n) ** 2
+    if batch > 1:
+        return bool(T2CM_BATCH) and units >= ncores
     u = 2 * units
     return balance_split(units, ncores) == 2 and u / (-(-u // ncores) * ncores) >= T2CM_STREAM16_BALANCE
 
@@ -1794,12 +1798,13 @@ def fused_tail_ln_cm(xcm, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None
     block = _t2_block(kt, nt)
     gate, extra = wg is not None, _extra_bits(ex)
     c_off = 0 if prev is None else int(prev[1])
+    B = int(xcm.shape[0])
     parts = lambda m: _t2cm_parts(wp, m, gate, extra, c_off // TILE)  # noqa: E731
-    P = parts(T2CM_MIN_P or balance_split(_tiles(xcm.shape[2]) ** 2, grid[0] * grid[1])) or parts(1)
+    P = parts(T2CM_MIN_P or balance_split(B * _tiles(xcm.shape[2]) ** 2, grid[0] * grid[1])) or parts(1)
     spec = lambda t: (str(t.padded_shape), str(t.dtype), str(t.memory_config()))
     key = ("t2cm", spec(xcm), spec(wp), spec(g), str(resid.dtype), spec(ln_w), spec(ln_b), tuple(grid),
            tuple(str(c) for c in ckc), float(eps), _sigpoly(True), RNE, RES_RNE, T2_ABL, _t2_psig(), T2_DMABL, T2_GROW, T2_S1K, T2_SBIG, T2_SSTR, T2_ZW, tuple(block), P, gate,
-           tuple(None if t is None else spec(t) for t in ex), c_off, _t2_mcast(kt, nt, gate, extra, grid, int(xcm.padded_shape[-1]) ** 2),
+           tuple(None if t is None else spec(t) for t in ex), c_off, _t2_mcast(kt, nt, gate, extra, grid, B * int(xcm.padded_shape[-1]) ** 2),
            str(t2_mm_fid(kt, nt, gate)), bool(rot))
     entry = _CACHE.get(key)
     if entry is None:
