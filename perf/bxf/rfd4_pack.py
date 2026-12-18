@@ -180,6 +180,22 @@ def main():
     T.lever = counting_lever
     RT.lever = counting_lever
 
+    # Whether a trace leg actually REPLAYED. `trunk_trace` is a build-time lever: the capture is taken
+    # when the trunk is built, on a device that reserved a trace region at open. A region too small
+    # refuses the capture and the trunk stays eager (`traces_wanted` also returns False with no region
+    # at all), which times exactly like the off arm -- so an unwitnessed trace leg reads as
+    # "trunk_trace is null on Blackhole" when it in fact measured the eager trunk twice.
+    replays = [0]
+    _replay = RT.Trunk.replay
+
+    def counting_replay(self, *x, **k):
+        out = _replay(self, *x, **k)
+        if out is not None:
+            replays[0] += 1
+        return out
+
+    RT.Trunk.replay = counting_replay
+
     torch.set_grad_enabled(False)
     ensure_p300_mesh_descriptor()
     set_fast_mode(False)                      # the page cell's normal mode
@@ -225,6 +241,7 @@ def main():
         t1_before, why_before = t1_counts()
         reach.clear()
         card_s.clear()
+        replays[0] = 0
         paths, widths = [], []
         with clocksample.during(period=1.0) as clk:
             t0 = time.perf_counter()
@@ -238,6 +255,14 @@ def main():
         engine.trunk._levers = saved_levers
         engine.max_parallel_samples = saved_width
         t1_after, why_after = t1_counts()
+        tw = {"replays_per_design": round(replays[0] / a.designs, 2)}
+        try:                       # a witness that throws must not cost the leg its timing
+            tw["wanted"] = bool(engine.trunk.traces_wanted())
+            tw["live"] = len(engine.trunk.traces)
+            tw["refused"] = len(engine.trunk.__dict__.get("_trace_failed") or ())
+            tw["region_mb"] = round(T.trace_region_size() / 2 ** 20, 1)
+        except Exception as exc:  # noqa: BLE001
+            res["errors"].append(f"rep {rep} leg {tag}: trace witness unavailable: {exc!r}")
         row = {"rep": rep, "leg": tag, "per_call": per_call, "heads_on_card": hoc,
                "sample_width": width,
                "t1_taken": t1_after[0] - t1_before[0], "t1_declined": t1_after[1] - t1_before[1],
@@ -250,6 +275,7 @@ def main():
                "widths": sorted(set(widths)),
                "lanes_per_call": per_call // max(1, min(widths)) if widths else None,
                "passes_per_design": (engine.trunk.counted["passes"] - before) / a.designs,
+               "trace": tw,
                "aiclk_mhz": cs.get("median"), "aiclk_min_mhz": cs.get("min"), "aiclk_samples": cs.get("n", 0),
                "watts_median": round(pw[len(pw) // 2], 1) if pw else None,
                "load_per_core_max": round(max(clk.load), 2) if clk.load else None,
@@ -258,6 +284,15 @@ def main():
         unread = [n for n in extra if not reach.get(n)]
         if unread:
             res["errors"].append(f"rep {rep} leg {tag}: {unread} never read; that leg measures nothing")
+        asked_trace = "trunk_trace" in (os.environ.get("TT_BIO_LEVERS") or "") or "trunk_trace" in extra
+        if asked_trace and not replays[0]:
+            res["errors"].append(f"rep {rep} leg {tag}: trunk_trace asked for and nothing replayed "
+                                 f"(wanted={tw.get('wanted')} live={tw.get('live')} "
+                                 f"refused={tw.get('refused')} region={tw.get('region_mb')} MB); "
+                                 f"this leg timed the eager trunk, not a replay")
+        if not asked_trace and replays[0]:
+            res["errors"].append(f"rep {rep} leg {tag}: {replays[0]} replays in a leg that did not "
+                                 f"ask for trunk_trace; the off arm is not eager")
         if len(paths) != a.designs:
             res["errors"].append(f"rep {rep} leg {tag}: {len(paths)} designs written, want {a.designs}")
         return row, paths
@@ -327,6 +362,7 @@ def main():
                 "passes_per_design": sorted({r["passes_per_design"] for r in per}),
                 "widths": sorted({w for r in per for w in r["widths"]}),
                 "extra_levers_read": per[-1].get("extra_levers_read", {}),
+                "trace": per[-1].get("trace"),
                 "t1_taken": per[-1].get("t1_taken"), "t1_declined": per[-1].get("t1_declined"),
                 "t1_why": per[-1].get("t1_why"),
                 "vs_base": [r["vs_base"] for r in per if "vs_base" in r][-1:],
