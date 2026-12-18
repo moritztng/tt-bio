@@ -2008,15 +2008,19 @@ class DiffusionModule(_KeyedWeights):
                               (self._w_tt_dit(bkey, False, self.dtype) if bkey else None),
                               epsilon=1e-5, compute_kernel_config=self._dit_ckc)
 
-    def _atom_cond(self, cond):
+    def _atom_cond(self, cond, *, terms=True):
         """Hoist the t-INDEPENDENT diffusion conditioning out of the per-step denoise.
         The single-conditioning base, the atom-encoder single c_la, and the windowed
         atom-pair p (+ small_mlp) depend ONLY on the trunk outputs -- not on x_noisy or
         t_hat -- yet were recomputed every sampling step (200x). They are the same kind
         of fixed conditioning already hoisted for the DiT (dit_z / pair bias). Compute
-        once per fold; store resident device tensors in cond. Idempotent."""
+        once per fold; store resident device tensors in cond. Idempotent.
+        ``terms=False`` skips building per-member atom-transformer terms (merge_conds
+        recomputes them on the merged ``c_la_dev``)."""
         import torch
         if "c_la_dev" in cond:
+            if terms and "atxE_terms" not in cond:
+                self._atom_terms(cond)
             return
         s_trunk = cond["s_trunk"].float(); s_inputs = cond["s_inputs"].float()
         c_l = cond["c_l"].float(); p_lm = cond["p_lm"].float(); S = cond["S"].float()
@@ -2048,7 +2052,8 @@ class DiffusionModule(_KeyedWeights):
         mtf = cond["mask_trunked"].float()
         cond["atxE_bias"] = self.atxE.precompute_biases(cond["p_dev"], mtf)
         cond["atxD_bias"] = self.atxD.precompute_biases(cond["p_dev"], mtf)
-        self._atom_terms(cond)
+        if terms:
+            self._atom_terms(cond)
 
     def _atom_terms(self, cond):
         """Both atom transformers' conditioning terms (AtomTransformer.cond_terms) from c_la,
@@ -3879,9 +3884,11 @@ class Protenix:
 
     @_under_size_levers
     def fold_many(self, feats_list, *, n_step=200, seed=None, progress_fn=None,
-                  return_confidence=False, n_cycles=None):
+                  return_confidence=False, n_cycles=None, trace=False,
+                  return_logits=False, distogram=False, confidence_later=False):
         """Fold B targets with ONE batched diffusion trajectory. Returns a list of B coord
-        tensors (1,N,3), or (coords, confs) when return_confidence.
+        tensors (1,N,3), or (coords, confs) when return_confidence (or (coords, callable)
+        when confidence_later=True).
 
         The trunk runs per target: its pair ops already fill the grid at production N, so a
         batch dimension buys nothing there (measured: per-prediction cost at B=8 is 0.93x for
@@ -3890,20 +3897,44 @@ class Protenix:
         stacked on the sampler's multiplicity axis and one denoise per step covers all B.
 
         All targets must share the atom count and the token count; bucket before calling.
+        ``seed`` may be a single int/None or a length-B sequence of per-member seeds.
         Each member draws its own host RNG stream, so member b sees exactly the noise
-        fold(feats_list[b], seed=seed) would have drawn alone.
+        fold(feats_list[b], seed=member_seeds[b]) would have drawn alone.
         """
         B = len(feats_list)
-        if B > 1:
-            _T.program_cache_for(tuple(_T.input_shapes(f) for f in feats_list), self.dev)
+        member_seeds = list(seed) if isinstance(seed, (list, tuple)) else [seed] * B
+        if len(member_seeds) != B:
+            raise ValueError(f"seed sequence has length {len(member_seeds)}, expected {B}")
         if B == 1:
-            out = self.fold(feats_list[0], n_step=n_step, n_sample=1, seed=seed,
+            out = self.fold(feats_list[0], n_step=n_step, n_sample=1, seed=member_seeds[0],
                             progress_fn=progress_fn, return_confidence=return_confidence,
-                            n_cycles=n_cycles)
-            return ([out[0]], [out[1]]) if return_confidence else [out]
+                            n_cycles=n_cycles, trace=trace, return_logits=return_logits,
+                            confidence_later=confidence_later)
+            if not return_confidence:
+                return [out]
+            coords1, conf1 = out
+            if confidence_later:
+                return [coords1], (lambda c=conf1: [c()])
+            return [coords1], [conf1]
+        if trace:
+            _T.require_trace_region("fold_many(trace=True)")
+        _T.program_cache_for(tuple(_T.input_shapes(f) for f in feats_list), self.dev)
         conds, auxs = [], []
-        for feats in feats_list:
-            cond, aux = self._trunk_cond(feats, progress_fn=progress_fn, n_cycles=n_cycles, seed=seed)
+        for idx, (feats, m_seed) in enumerate(zip(feats_list, member_seeds)):
+            cond, aux = self._trunk_cond(feats, progress_fn=progress_fn, n_cycles=n_cycles, seed=m_seed)
+            if idx > 0 and (aux["N"] != auxs[0]["N"] or aux["NT"] != auxs[0]["NT"]):
+                from .esmc import _free_ttnn_tensors
+                _free_ttnn_tensors((cond, conds))
+                raise ValueError(
+                    f"batch member {idx} has (atoms, tokens) ({aux['N']}, {aux['NT']}), "
+                    f"member 0 has ({auxs[0]['N']}, {auxs[0]['NT']}); "
+                    "bucket targets by shape before batching")
+            # Materialise atom conditioning and per-block DiT biases now so dit_z leaves DRAM
+            # before the next target's trunk runs.
+            self.diffusion._atom_cond(cond, terms=False)
+            if self.diffusion.device_dit and cond.get("dit_z") is not None and "dit_block_biases" not in cond:
+                cond["dit_block_biases"] = self.diffusion._dit_block_biases(
+                    cond["dit_z"], cond.get("structural_pair_attn_bias"))
             conds.append(cond)
             auxs.append(aux)
         merged = merge_conds(self.diffusion, conds)
@@ -3912,8 +3943,8 @@ class Protenix:
         # per-step chunking knob (max_parallel_samples) does not apply here -- a chunk would
         # slice the coordinate stream but not the conditioning. DRAM is the limit on B.
         coords = edm_sample(self.diffusion, merged, N, n_step=n_step, multiplicity=B,
-                            max_parallel_samples=B, member_seeds=[seed] * B,
-                            progress_fn=progress_fn)
+                            max_parallel_samples=B, member_seeds=member_seeds,
+                            trace=trace, progress_fn=progress_fn)
         out = [coords[b:b + 1] for b in range(B)]
         from .esmc import _free_ttnn_tensors
         _free_ttnn_tensors((merged, conds))     # sampler state, as in fold()
@@ -3921,8 +3952,16 @@ class Protenix:
             return out
         if progress_fn:
             progress_fn("confidence")
-        confs = [self._confidence_for(auxs[b], feats_list[b], out[b][0]) for b in range(B)]
-        return out, confs
+        conf_items = []
+        for b in range(B):
+            ax = auxs[b]
+            zb = self._confidence_start(ax["s_inputs"], ax["z_trunk"], ax["NT"])
+            conf_items.append(self._confidences(
+                ax["s_inputs"], ax["s_trunk"], ax["z_trunk"], zb, [out[b][0]], feats_list[b],
+                keep_logits=return_logits, distogram=distogram, later=confidence_later))
+        if confidence_later:
+            return out, (lambda items=conf_items: [fn()[0] for fn in items])
+        return out, [c[0] for c in conf_items]
 
     def _confidence_for(self, aux, feats, coords):
         """Confidence head for one prediction's coords (N,3). Same device/host split and the
@@ -5040,7 +5079,7 @@ def merge_conds(diffusion_module, conds):
     """
     B = len(conds)
     for c in conds:
-        diffusion_module._atom_cond(c)
+        diffusion_module._atom_cond(c, terms=False)
         if diffusion_module.device_dit and c.get("dit_z") is not None and "dit_block_biases" not in c:
             c["dit_block_biases"] = diffusion_module._dit_block_biases(
                 c["dit_z"], c.get("structural_pair_attn_bias"))
@@ -5064,8 +5103,25 @@ def merge_conds(diffusion_module, conds):
         m[key] = ([cat([z[b] for z in z_pre]) for b in range(len(z_pre[0]))],
                   None if conds[0][key][1] is None else cat([c[key][1] for c in conds]))
     if conds[0].get("dit_block_biases") is not None:
-        m["dit_block_biases"] = [cat([_T.host_unpark(c["dit_block_biases"][b]) for c in conds])
-                                 for b in range(len(conds[0]["dit_block_biases"]))]
+        # Merge block-by-block, freeing each member's unmerged bias and any host-unpark copy
+        # immediately, and parking merged blocks by reserve so peak DRAM stays ~1x instead of 2x.
+        n_blocks = len(conds[0]["dit_block_biases"])
+        sample_b = conds[0]["dit_block_biases"][0]
+        bpe = 4 if sample_b.dtype == ttnn.float32 else (1 if sample_b.dtype == ttnn.bfloat8_b else 2)
+        reserve = 4 * _T._padded_bytes((B, *tuple(int(d) for d in sample_b.shape[1:])), bpe)
+        merged_biases = []
+        for b in range(n_blocks):
+            origs = [c["dit_block_biases"][b] for c in conds]
+            parts = [_T.host_unpark(o) for o in origs]
+            mb = cat(parts)
+            for p, o, c in zip(parts, origs, conds):
+                if p is not o:
+                    ttnn.deallocate(p)
+                if o is not None and o.storage_type() == ttnn.StorageType.DEVICE:
+                    ttnn.deallocate(o)
+                c["dit_block_biases"][b] = None
+            merged_biases.append(_T.place_by_reserve(mb, reserve))
+        m["dit_block_biases"] = merged_biases
     # dict(conds[0]) carried member 0's atom conditioning terms; the merged c_la has one row
     # block per member, so its terms are recomputed from it.
     diffusion_module._atom_terms(m)

@@ -908,6 +908,13 @@ def _protenix_family() -> tuple[str, ...]:
     return PROTENIX_FAMILY
 
 
+def _opendde_family() -> tuple[str, ...]:
+    """The --model ids the tt_bio.opendde implementation serves."""
+    from tt_bio.main import OPENDDE_FAMILY
+
+    return OPENDDE_FAMILY
+
+
 def _conf_list(conf):
     """The per-sample confidence list of a fold run with confidence_later: the fold returned once the chip was
     done, and this waits for the host lane's post-processing. Called from ``finish``, so in the worker loop it
@@ -920,7 +927,7 @@ def _finishes_on_host(cfg: dict[str, Any]) -> bool:
     """Whether ``fold_one``'s ``finish`` for this run is host work only (OpenDDE, OpenDDE v2, Protenix), so the
     worker loop may write job N's outputs on its finisher thread while the chip folds job N+1. Boltz-2's
     affinity leg runs on the chip after the structure, so it and every other model finish in line."""
-    return cfg.get("model") in ("opendde", "opendde-abag", "opendde-v2", *_protenix_family())
+    return cfg.get("model") in (*_opendde_family(), *_protenix_family())
 
 
 def _trace_default(flag) -> bool:
@@ -1854,18 +1861,9 @@ class _WorkerState:
         feats = {"record": types.SimpleNamespace(affinity=False)}
         return metrics, None, feats
 
-    def _fold_opendde(self, path: Path, cfg: dict[str, Any]):
-        """OpenDDE protein co-fold: sequence(s) -> (optional per-chain MSA) -> on-device
-        structural-token fold -> structure. Rides the SAME MSA stage as Protenix-v2 /
-        ESMFold2 / Boltz-2: each protein chain whose {seq_hash}.a3m is not cached is
-        searched into the shared msa_dir, resolved, and featurized via
-        build_complex_features' block-diagonal MSA. Protein, RNA, DNA and ligand chains all
-        fold; nucleotides split into backbone/base structural tokens. Ligand atoms are tokenized per-atom by
-        build_complex_features and expand to one "atom"-role structural token each
-        (opendde_data.build_structural_token_features), so a covalent inhibitor bonded
-        to a protein Cys is honored end-to-end. Confidence-based best-of-N ranking and
-        CIF writing reuse Protenix-v2's machinery verbatim (OpenDDE.fold rides the same
-        ConfidenceHead / build_complex_features / _write_protenix_structure)."""
+    def _opendde_inputs(self, path: Path, cfg: dict[str, Any]):
+        """Sequences -> (optional per-chain MSA) -> model-ready features for one OpenDDE target.
+        Shared by the single and batched OpenDDE entry points."""
         from tt_bio.esmfold2 import report_progress
         from tt_bio.main import _read_bio_bonds, _read_bio_chains
         from tt_bio.protenix_data import build_complex_features
@@ -1935,9 +1933,18 @@ class _WorkerState:
             from tt_bio.opendde_v2.constraint import distance_constraint_feature
             from tt_bio.tfg.features import entity_groups
             feats["constraint_feature.distance"] = distance_constraint_feature(spec, feats, chains, entity_groups(path))
+        return feats, chains, chain_specs, bonds
+
+    def _fold_opendde(self, path: Path, cfg: dict[str, Any]):
+        """OpenDDE protein co-fold: sequence(s) -> (optional per-chain MSA) -> on-device
+        structural-token fold -> structure. Rides the SAME MSA stage as Protenix-v2 /
+        ESMFold2 / Boltz-2."""
+        from tt_bio.esmfold2 import report_progress
+
+        feats, chains, chain_specs, bonds = self._opendde_inputs(path, cfg)
 
         # OpenDDE.fold rides the Protenix-v2 trunk + EDM sampler, so the same
-        # progress_fn path reports trunk iterations and diffusion steps — no
+        # progress_fn path reports trunk iterations and diffusion steps -- no
         # separate OpenDDE progress wiring, and no premature "diffusion" emit
         # that would skip the trunk phase on the live view.
         n_sample = int(cfg["diffusion_samples"])
@@ -2124,30 +2131,60 @@ class _WorkerState:
             )
         return lambda: self._protenix_emit(path, cfg, feats, chains, chain_specs, coords, _conf_list(conf))
 
+    def fold_many(self, paths: list, cfg: dict[str, Any]):
+        """Fold several targets in one batched diffusion trajectory and return ``finish``, a
+        zero-argument callable giving ``predict_many``'s list of ``(metrics, best, feats)``
+        tuples. For Protenix and OpenDDE families ``finish`` touches no device, so a caller
+        may run it on a host thread while the next batch starts on the chip."""
+        model = cfg.get("model")
+        is_opendde = model in _opendde_family()
+        if ((model not in _protenix_family() and not is_opendde) or len(paths) == 1
+                or int(cfg["diffusion_samples"]) != 1
+                or (is_opendde and cfg.get("use_tfg_guidance"))):
+            res = [self.predict_one(p, cfg) for p in paths]
+            return lambda: res
+
+        from tt_bio.esmfold2 import report_progress
+
+        if is_opendde:
+            prepared = [self._opendde_inputs(p, cfg) for p in paths]
+            # Validate constraints per upstream rules (epitope without --use_tfg_guidance raises).
+            for p, (feats, chains, _cs, bonds) in zip(paths, prepared):
+                _tfg_guidance(p, cfg, feats, chains, bonds)
+            extra = dict(distogram=bool(cfg.get("write_pae")))
+            if cfg.get("trunk_cache"):
+                from tt_bio.cache import TrunkCache
+                extra["trunk_cache"] = TrunkCache(cfg["trunk_cache"])
+        else:
+            prepared = [(*self._protenix_inputs(p, cfg), None) for p in paths]
+            extra = {}
+
+        seeds = [_target_seed(p, cfg) for p in paths]
+        with torch.no_grad(), self._maybe_ref_bf16():
+            coords, confs_later = self.model.fold_many(
+                [f for f, _c, _s, _b in prepared], n_step=cfg["sampling_steps"],
+                seed=seeds, progress_fn=report_progress,
+                return_confidence=True, n_cycles=cfg.get("recycling_steps"),
+                trace=_protenix_trace(cfg) and _protenix_region_reserved(),
+                return_logits=model in UPSTREAM_LAYOUT_MODELS,
+                confidence_later=True, **extra)
+
+        def finish():
+            confs = confs_later()
+            return [self._protenix_emit(p, cfg, prepared[b][0], prepared[b][1], prepared[b][2],
+                                        coords[b], [confs[b]])
+                    for b, p in enumerate(paths)]
+        return finish
+
     def predict_many(self, paths: list, cfg: dict[str, Any]):
         """Fold several targets in one batched diffusion trajectory. Returns one
         (metrics, best, feats) tuple per input path, in input order.
 
-        Only Protenix has a batched path today; anything else folds serially through
-        predict_one, so callers can always use this entry point. Targets must share their
-        atom and token counts (bucket first) -- a mismatch raises.
+        Protenix and OpenDDE families share the batched path; anything else folds serially
+        through predict_one, so callers can always use this entry point. Targets must share
+        their atom and (bucketed) token counts -- a mismatch raises.
         """
-        if (cfg.get("model") not in _protenix_family() or len(paths) == 1
-                or int(cfg["diffusion_samples"]) != 1
-                or any(_target_seed(p, cfg) != (cfg.get("seed") or 0) for p in paths)):
-            return [self.predict_one(p, cfg) for p in paths]
-
-        from tt_bio.esmfold2 import report_progress
-
-        prepared = [self._protenix_inputs(p, cfg) for p in paths]
-        with torch.no_grad(), self._maybe_ref_bf16():
-            coords, confs = self.model.fold_many(
-                [f for f, _c, _s in prepared], n_step=cfg["sampling_steps"],
-                seed=cfg.get("seed") or 0, progress_fn=report_progress,
-                return_confidence=True, n_cycles=cfg.get("recycling_steps"))
-        return [self._protenix_emit(p, cfg, prepared[b][0], prepared[b][1], prepared[b][2],
-                                    coords[b], [confs[b]])
-                for b, p in enumerate(paths)]
+        return self.fold_many(paths, cfg)()
 
 
     def _predict_rf3_one(self, path: Path, cfg: dict[str, Any]):
