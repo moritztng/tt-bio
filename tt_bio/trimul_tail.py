@@ -2078,6 +2078,23 @@ T1_PLANS_W8 = {(8, 16, 8): (1, 16), (12, 24, 12): (2, 8), (12, 16, 12): (1, 8)}
 T1_PLANS_W8_TIGHT = {(14, 28, 14): (2, 8)}
 
 
+@lru_cache(maxsize=None)
+def _t1_tight_here(key):
+    """The tight plan for `key`, but only where it fits THIS part's real L1 bank.
+
+    The bytes behind the table were measured on Blackhole (1461760 B a bank), and `MOL1_BH_512` is folded into
+    `MOL1_WH_FAST`, so the table can reach a part it was never measured on. The whole point of the entry is that
+    it exceeds `t1_fit`'s 0.85 budget, so it cannot be checked against that; it is checked against the real bank
+    instead. A part whose bank is smaller falls through to `t1_fit`'s own search rather than planning circular
+    buffers that do not fit."""
+    tight = T1_PLANS_W8_TIGHT.get(key)
+    if not tight:
+        return None
+    from .tenstorrent import _l1_bank_bytes
+    fits = t1_cb_bytes(*key, True, nb=GIN_MOVE_NB, w8=True, plan=tight) <= _l1_bank_bytes()
+    return tight if fits else None
+
+
 def _t1_psig():
     """T1's gate sigmoid on the packer thread's SFPU (lever trimul_t1_psig): the same sigmoid_poly on the same
     values, so a, b and g_out are bit-identical, but it overlaps the FPU's next [a|b] matmul block instead of
@@ -2090,7 +2107,7 @@ def t1_plan(key, w8=False):
     """(channel groups, row tiles per unit) for a (kt, ct2, ntg) key; `w8`: the weights are bfp8. A key outside the
     measured tables takes `t1_fit`'s plan where one fits, else (1, 32)."""
     if w8 and _lever("trimul_t1_c448g2"):
-        tight = T1_PLANS_W8_TIGHT.get(key)
+        tight = _t1_tight_here(key)
         if tight:
             return tight
     return (w8 and T1_PLANS_W8.get(key)) or T1_PLANS.get(key) or _t1_fit_here(key, w8) or (1, 32)
