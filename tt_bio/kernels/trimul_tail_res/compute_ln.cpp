@@ -408,9 +408,9 @@ ALWI void layer_norm_block_batched() {
         cb_push_back(cb_ln, MK);
         return;
     }
-    // Phase 1: row means for all Mb rows (T2_LN_FUSED: FPU acc_to_dest sum into Mb tiles, then 1 reduce/row).
+    // Phase 1: row means for all Mb rows (T2_LN_FUSED & 1: FPU acc_to_dest sum into Mb tiles, then 1 reduce/row).
     cb_wait_front(cb_x, MK);
-#ifdef T2_LN_FUSED
+#if defined(T2_LN_FUSED) && (T2_LN_FUSED & 1)
     if constexpr (Kt >= 2 && (Kt % 2 == 0)) {
         reconfig_data_format(cb_x, cb_x);
         pack_reconfig_data_format(cb_tmp);
@@ -505,9 +505,9 @@ ALWI void layer_norm_block_batched() {
     cb_pop_front(cb_x, MK);
     cb_pop_front(cb_mean, Mb);
 
-    // Phase 3: var + rstd (T2_LN_FUSED: FPU acc_to_dest sum of xc^2 into Mb tiles, then 1 reduce + eps + rsqrt).
+    // Phase 3: var + rstd (T2_LN_FUSED & 1: FPU acc_to_dest sum of xc^2 into Mb tiles, then 1 reduce + eps + rsqrt).
     cb_wait_front(cb_xc, MK);
-#ifdef T2_LN_FUSED
+#if defined(T2_LN_FUSED) && (T2_LN_FUSED & 1)
     reconfig_data_format(cb_xc, cb_xc);
     pack_reconfig_data_format(cb_tmp);
     cb_reserve_back(cb_tmp, Mb);
@@ -562,52 +562,6 @@ ALWI void layer_norm_block_batched() {
     cb_push_back(cb_rstd, Mb);
     cb_pop_front(cb_tmp, Mb);
     cb_wait_front(cb_rstd, Mb);
-
-    // Phase 4 fused in DEST: cb_ln = ((xc * rstd) * gamma + beta) in 4-tile acquires (cb_ln reserved at entry).
-    pack_reconfig_data_format(cb_ln);
-    for (uint32_t mi = 0; mi < Mb; ++mi) {
-        for (uint32_t i0 = 0; i0 < Kt; i0 += 4) {
-            const uint32_t n = Kt - i0 < 4 ? Kt - i0 : 4;
-            tile_regs_acquire();
-            reconfig_data_format(cb_xc, cb_rstd);
-            mul_bcast_cols_init_short(cb_xc, cb_rstd);
-            ln_prologue::mul_math_init<BroadcastType::COL, LN_CFID>(cb_xc, cb_rstd);
-            for (uint32_t j = 0; j < n; ++j)
-                ln_prologue::mul<BroadcastType::COL, LN_CFID>(cb_xc, cb_rstd, mi * Kt + i0 + j, mi, j);
-
-            reconfig_data_format(cb_gamma, cb_gamma);
-            UNPACK((llk_unpack_A_init<BroadcastType::NONE, true, EltwiseBinaryReuseDestType::DEST_TO_SRCB>(
-                false, false, cb_gamma)));
-            MATH((llk_math_eltwise_binary_init<EltwiseBinaryType::ELWMUL, BroadcastType::NONE, LN_GFID,
-                                               EltwiseBinaryReuseDestType::DEST_TO_SRCB>(false)));
-            for (uint32_t j = 0; j < n; ++j) {
-                UNPACK((llk_unpack_A<BroadcastType::NONE, true, EltwiseBinaryReuseDestType::DEST_TO_SRCB>(
-                    cb_gamma, i0 + j)));
-                MATH((llk_math_eltwise_binary<EltwiseBinaryType::ELWMUL, BroadcastType::NONE, DST_ACCUM_MODE, LN_GFID,
-                                              EltwiseBinaryReuseDestType::DEST_TO_SRCB>(cb_gamma, cb_gamma, j, true)));
-            }
-
-            UNPACK((llk_unpack_A_init<BroadcastType::NONE, true, EltwiseBinaryReuseDestType::DEST_TO_SRCB>(
-                false, false, cb_beta)));
-            MATH((llk_math_eltwise_binary_init<EltwiseBinaryType::ELWADD, BroadcastType::NONE, MathFidelity::LoFi,
-                                               EltwiseBinaryReuseDestType::DEST_TO_SRCB>(false)));
-            for (uint32_t j = 0; j < n; ++j) {
-                UNPACK((llk_unpack_A<BroadcastType::NONE, true, EltwiseBinaryReuseDestType::DEST_TO_SRCB>(
-                    cb_beta, i0 + j)));
-                MATH((llk_math_eltwise_binary<EltwiseBinaryType::ELWADD, BroadcastType::NONE, DST_ACCUM_MODE,
-                                              MathFidelity::LoFi, EltwiseBinaryReuseDestType::DEST_TO_SRCB>(
-                    cb_beta, cb_beta, j, true)));
-            }
-
-            tile_regs_commit();
-            tile_regs_wait();
-            for (uint32_t j = 0; j < n; ++j) pack_tile(j, cb_ln);
-            tile_regs_release();
-        }
-    }
-    cb_push_back(cb_ln, MK);
-    cb_pop_front(cb_xc, MK);
-    cb_pop_front(cb_rstd, Mb);
 #else
     reconfig_data_format(cb_xc, cb_xc);
     pack_reconfig_data_format(cb_tmp);
@@ -671,8 +625,55 @@ ALWI void layer_norm_block_batched() {
     cb_push_back(cb_rstd, Mb);
     cb_pop_front(cb_var, Mb);
     cb_wait_front(cb_rstd, Mb);
+#endif
 
-    // Phase 4: cb_ln = (xc * rstd) * gamma + beta (all BLK = 4).
+    // Phase 4: cb_ln = ((xc * rstd) * gamma + beta) (T2_LN_FUSED & 2: fused in DEST; else 3 staged passes).
+#if defined(T2_LN_FUSED) && (T2_LN_FUSED & 2)
+    pack_reconfig_data_format(cb_ln);
+    for (uint32_t mi = 0; mi < Mb; ++mi) {
+        for (uint32_t i0 = 0; i0 < Kt; i0 += 4) {
+            const uint32_t n = Kt - i0 < 4 ? Kt - i0 : 4;
+            tile_regs_acquire();
+            reconfig_data_format(cb_xc, cb_rstd);
+            mul_bcast_cols_init_short(cb_xc, cb_rstd);
+            ln_prologue::mul_math_init<BroadcastType::COL, LN_CFID>(cb_xc, cb_rstd);
+            for (uint32_t j = 0; j < n; ++j)
+                ln_prologue::mul<BroadcastType::COL, LN_CFID>(cb_xc, cb_rstd, mi * Kt + i0 + j, mi, j);
+
+            reconfig_data_format(cb_gamma, cb_gamma);
+            UNPACK((llk_unpack_A_init<BroadcastType::NONE, true, EltwiseBinaryReuseDestType::DEST_TO_SRCB>(
+                false, false, cb_gamma)));
+            MATH((llk_math_eltwise_binary_init<EltwiseBinaryType::ELWMUL, BroadcastType::NONE, LN_GFID,
+                                               EltwiseBinaryReuseDestType::DEST_TO_SRCB>(false)));
+            for (uint32_t j = 0; j < n; ++j) {
+                UNPACK((llk_unpack_A<BroadcastType::NONE, true, EltwiseBinaryReuseDestType::DEST_TO_SRCB>(
+                    cb_gamma, i0 + j)));
+                MATH((llk_math_eltwise_binary<EltwiseBinaryType::ELWMUL, BroadcastType::NONE, DST_ACCUM_MODE, LN_GFID,
+                                              EltwiseBinaryReuseDestType::DEST_TO_SRCB>(cb_gamma, cb_gamma, j, true)));
+            }
+
+            UNPACK((llk_unpack_A_init<BroadcastType::NONE, true, EltwiseBinaryReuseDestType::DEST_TO_SRCB>(
+                false, false, cb_beta)));
+            MATH((llk_math_eltwise_binary_init<EltwiseBinaryType::ELWADD, BroadcastType::NONE, MathFidelity::LoFi,
+                                               EltwiseBinaryReuseDestType::DEST_TO_SRCB>(false)));
+            for (uint32_t j = 0; j < n; ++j) {
+                UNPACK((llk_unpack_A<BroadcastType::NONE, true, EltwiseBinaryReuseDestType::DEST_TO_SRCB>(
+                    cb_beta, i0 + j)));
+                MATH((llk_math_eltwise_binary<EltwiseBinaryType::ELWADD, BroadcastType::NONE, DST_ACCUM_MODE,
+                                              MathFidelity::LoFi, EltwiseBinaryReuseDestType::DEST_TO_SRCB>(
+                    cb_beta, cb_beta, j, true)));
+            }
+
+            tile_regs_commit();
+            tile_regs_wait();
+            for (uint32_t j = 0; j < n; ++j) pack_tile(j, cb_ln);
+            tile_regs_release();
+        }
+    }
+    cb_push_back(cb_ln, MK);
+    cb_pop_front(cb_xc, MK);
+    cb_pop_front(cb_rstd, Mb);
+#else
     reconfig_data_format(cb_xc, cb_rstd);
     pack_reconfig_data_format(cb_tmp);
     mul_bcast_cols_init_short(cb_xc, cb_rstd);
