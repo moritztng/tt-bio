@@ -1229,6 +1229,45 @@ def openfold3_device_fold(model, host: "OpenFold3HostInputs", *, sampling_steps:
     pair_chains_iptm -- in memory. `write_pae` only mirrors it to disk, so an oracle never needs a
     per-candidate file round trip to read a PAE.
     """
+    from tt_bio.tenstorrent import input_shapes, program_cache_for
+    program_cache_for(
+        (input_shapes(host.features), int(diffusion_samples), int(sampling_steps)), model.device)
+    return model.fold(
+        no_rollout_steps=int(sampling_steps), seed=int(host.seed),
+        no_samples=int(diffusion_samples), progress_fn=progress_fn,
+        max_parallel_samples=max_parallel_samples, distogram=bool(distogram),
+        **_openfold3_fold_kwargs(model, host))
+
+
+def openfold3_device_fold_many(model, hosts, *, sampling_steps: int, distogram: bool = False,
+                               progress_fn=None):
+    """The device half for B targets down ONE diffusion trajectory. One result each, in order.
+
+    The batched twin of `openfold3_device_fold`, and it shares that function's per-target input
+    work rather than carrying a second copy of it: the only difference is that the trunk half runs
+    B times and the rollout once. Each target keeps its own seed, so folding it here and folding
+    it alone draw the same noise.
+
+    Targets must already share their atom and token counts; `fold_many` raises if they do not.
+    """
+    from tt_bio.tenstorrent import input_shapes, program_cache_for
+    program_cache_for(
+        (tuple(input_shapes(h.features) for h in hosts), len(hosts), int(sampling_steps)),
+        model.device)
+    return model.fold_many(
+        [_openfold3_fold_kwargs(model, h) for h in hosts],
+        no_rollout_steps=int(sampling_steps), seed=int(hosts[0].seed),
+        seeds=[int(h.seed) for h in hosts], progress_fn=progress_fn,
+        distogram=bool(distogram))
+
+
+def _openfold3_fold_kwargs(model, host: "OpenFold3HostInputs") -> dict:
+    """One target's `fold` keyword set: the input atom encoder, the ref-atom embedding and the
+    host-side aux both the single and the batched entry point hand to the model.
+
+    Carved out so `fold` and `fold_many` cannot drift: everything here is a function of that one
+    target and nothing in it knows whether it is folding alone or in a batch.
+    """
     import numpy as np
     import torch as _torch
 
@@ -1238,16 +1277,12 @@ def openfold3_device_fold(model, host: "OpenFold3HostInputs", *, sampling_steps:
         input_atom_transformer, run_input_atom_encoder)
     from tt_bio.openfold3_weights import _sub
 
-    dev = model.device
     # ttnn 0.68.0 keys its program cache on a 64-bit shape hash with no equality check
     # (tt-metal #45821), so a program compiled for one shape can be handed to a different one.
     # Protenix and OpenDDE start each fold on a cache filled only by inputs of the same shape
-    # signature (`program_cache_for`); without it here, a second complex of a different size in
-    # the same process can fold on the first one's programs and come out with garbage geometry.
-    # Warm repeats of one input keep their programs.
-    from tt_bio.tenstorrent import input_shapes, program_cache_for
-    program_cache_for(
-        (input_shapes(host.features), int(diffusion_samples), int(sampling_steps)), dev)
+    # signature; both entry points above do the same before calling this, which is why the
+    # signature carries the batch width as well as the shapes.
+    dev = model.device
     if getattr(model, "input_atom_transformer", None) is None:
         model.input_atom_transformer = input_atom_transformer(model.ckc, model.sd)
     ai = run_input_atom_encoder(dev, model.ckc, model.sd, host.features, host.aux,
@@ -1293,16 +1328,13 @@ def openfold3_device_fold(model, host: "OpenFold3HostInputs", *, sampling_steps:
             "start_atom_index", "atom_mask", "token_mask",
             "num_atoms_per_token", "asym_id")})
 
-    return model.fold(
+    return dict(
         template_feat=host.template_feat, template_slots=host.template_slots,
         msa_feat=host.msa_feat, s_input=s_input,
         relpos=host.relpos, token_bonds=host.features["token_bonds"],
         token_mask=host.features["token_mask"], dm_aux_host=dm_aux_host,
         n_atom=host.aux["n_atom"], n_token=host.aux["n_token"],
-        no_rollout_steps=int(sampling_steps), seed=int(host.seed),
-        no_samples=int(diffusion_samples), confidence_aux_host=confidence_aux,
-        progress_fn=progress_fn, max_parallel_samples=max_parallel_samples,
-        distogram=bool(distogram))
+        confidence_aux_host=confidence_aux)
 
 
 class _WorkerState:
@@ -2128,12 +2160,18 @@ class _WorkerState:
         """Fold several targets in one batched diffusion trajectory. Returns one
         (metrics, best, feats) tuple per input path, in input order.
 
-        Only Protenix has a batched path today; anything else folds serially through
+        Protenix and OpenFold3 have a batched path; anything else folds serially through
         predict_one, so callers can always use this entry point. Targets must share their
-        atom and token counts (bucket first) -- a mismatch raises.
+        atom and token counts (bucket first) -- Protenix raises on a mismatch, OpenFold3
+        falls back to folding that batch one target at a time.
         """
-        if (cfg.get("model") not in _protenix_family() or len(paths) == 1
-                or int(cfg["diffusion_samples"]) != 1
+        if len(paths) == 1 or int(cfg["diffusion_samples"]) != 1:
+            return [self.predict_one(p, cfg) for p in paths]
+        if cfg.get("model") == "openfold3":
+            # OpenFold3 carries each target's own seed down the batch, so a batch of targets
+            # with different seeds is fine here where Protenix needs them equal.
+            return self._predict_openfold3_many(paths, cfg)
+        if (cfg.get("model") not in _protenix_family()
                 or any(_target_seed(p, cfg) != (cfg.get("seed") or 0) for p in paths)):
             return [self.predict_one(p, cfg) for p in paths]
 
@@ -2456,18 +2494,53 @@ class _WorkerState:
 
         from tt_bio.esmfold2 import report_progress
 
-        host = openfold3_host_inputs(path, cfg, model_name=cfg.get("model", "openfold3"),
-                                     levers=tuple(getattr(self.model, "_levers", ())))
-        chains, of3_query, features = host.chains, host.of3_query, host.features
-        msa_feat = host.msa_feat
-
-        n_sample = int(cfg["diffusion_samples"])
+        host = self._openfold3_inputs(path, cfg)
         result = openfold3_device_fold(
             self.model, host, sampling_steps=int(cfg["sampling_steps"]),
-            diffusion_samples=n_sample, distogram=bool(cfg.get("write_pae")),
-            progress_fn=report_progress,
+            diffusion_samples=int(cfg["diffusion_samples"]),
+            distogram=bool(cfg.get("write_pae")), progress_fn=report_progress,
             max_parallel_samples=cfg.get("max_parallel_samples"))
+        return self._openfold3_emit(path, cfg, host, result)
 
+    def _openfold3_inputs(self, path: Path, cfg: dict[str, Any]):
+        """One target's host half: MSA stage, featurisation, templates. No card."""
+        return openfold3_host_inputs(path, cfg, model_name=cfg.get("model", "openfold3"),
+                                     levers=tuple(getattr(self.model, "_levers", ())))
+
+    def _predict_openfold3_many(self, paths: list, cfg: dict[str, Any]):
+        """Fold several OpenFold3 targets down one batched diffusion trajectory.
+
+        Same split as the single path -- host inputs, device fold, emit -- with the device half
+        batched. Each target keeps its own seed, so a structure does not depend on who else was
+        in its batch.
+        """
+        from tt_bio.esmfold2 import report_progress
+
+        hosts = [self._openfold3_inputs(p, cfg) for p in paths]
+        shapes = {(h.aux["n_atom"], h.aux["n_token"]) for h in hosts}
+        if len(shapes) > 1:
+            # A batch the scheduler assembled without bucketing is not the user's fault and not
+            # worth failing: the featurisation is done, so fold them one at a time and say so.
+            print(f"  [openfold3] {len(shapes)} distinct shapes in a batch of {len(paths)}: "
+                  f"folding serially")
+            return [self._openfold3_emit(p, cfg, h, openfold3_device_fold(
+                        self.model, h, sampling_steps=int(cfg["sampling_steps"]),
+                        diffusion_samples=1, distogram=bool(cfg.get("write_pae")),
+                        progress_fn=report_progress))
+                    for p, h in zip(paths, hosts)]
+        results = openfold3_device_fold_many(
+            self.model, hosts, sampling_steps=int(cfg["sampling_steps"]),
+            distogram=bool(cfg.get("write_pae")), progress_fn=report_progress)
+        return [self._openfold3_emit(p, cfg, h, r)
+                for p, h, r in zip(paths, hosts, results)]
+
+    def _openfold3_emit(self, path: Path, cfg: dict[str, Any], host, result):
+        """One target's structures, metrics and optional PAE export from its fold result."""
+        import types
+
+        chains, of3_query, features = host.chains, host.of3_query, host.features
+        msa_feat = host.msa_feat
+        n_sample = len(result.samples)
         confs = result.confidence
         order = sorted(range(len(confs)),
                        key=lambda k: confs[k]["ranking_score"], reverse=True)
