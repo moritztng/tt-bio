@@ -28,7 +28,9 @@ ap.add_argument("--dmabl", type=int, default=0,
 ap.add_argument("--t2abl", type=int, default=0,
                 help="trimul_tail.T2_ABL, set before the build: bits 1 LN, 2 p GEMM, 4 gate GEMM + sigmoid, 8 epilogue. Prices T2CM's COMPUTE phases in the fold the way --dmabl priced its data movement. Values move; diagnostic only.")
 ap.add_argument("--t1abl", type=int, default=0,
-                help="trimul_tail.GIN_MOVE_ABL, set before the build: bits 1 sigmoid, 2 the p*g gate epilogue, 4 the writer gather+write, 8 the reader x reads, 16 the matmul blocks. Prices T1 (gin_moved) the way --t2abl prices the tail. Values move; diagnostic only.")
+                help="trimul_tail.T1_ABL (kernels/trimul_in_t1), set before the build: 1 LN, 2 g_out matmul, "
+                     "4 [a|b] matmuls, 8 gate multiply, 512 sigmoid, 16 z reads, 32 writer gather, 64 writer writes. "
+                     "Values move; diagnostic only. (GIN_MOVE_ABL never fired: ESMFold2 does not run gin_moved.)")
 ap.add_argument("--normal", dest="fast", action="store_false")
 ap.set_defaults(fast=True)
 args = ap.parse_args()
@@ -47,7 +49,7 @@ if args.dmabl:
 if args.t2abl:
     _trimul_tail_mod.T2_ABL = args.t2abl
 if args.t1abl:
-    _trimul_tail_mod.GIN_MOVE_ABL = args.t1abl
+    _trimul_tail_mod.T1_ABL = args.t1abl  # ESMFold2 runs the multicast T1 (T1_MC_STATS), not gin_moved
 
 cur = set(T.parse_levers(ER.fold_levers(args.fast)))
 for tok in args.levers.replace("+", " +").replace("-", " -").split():
