@@ -1111,6 +1111,7 @@ T2_LN_BLK = 1
 T2_LN_FAST = False
 T2_LOFI = False
 T1_LN_FAST = False
+T1_LN_TMP1 = False
 T1_HIFI2 = False
 T1_LOFI = False
 
@@ -2114,7 +2115,7 @@ def set_t1(on: bool) -> bool:
 
 def t1_cb_plan(kt, ct2, ntg, mask, rb=None, nb=None, il=None, w8=False, split=False, b8=False, fg=False, plan=None,
                ng=None, qn=None, pre=False, stats=False, skip_rd_stage=False, dbl_out=None,
-               ln_batch=None, fgd=None, zpre=None):
+               ln_batch=None, fgd=None, zpre=None, ln_tmp1=False):
     """T1's circular buffers per core for one launch of the (kt, ct2, ntg) plan,
     ([(index, tiles)], [(index, fp32 tiles)]); tiles are bf16 but in T1_W_CBS under `w8` and T1_B8_CBS under `b8`.
     Independent of N: N only sets how many units each core runs. `split` (T1_SPLIT): c_2's two channel tiles become
@@ -2170,7 +2171,7 @@ def t1_cb_plan(kt, ct2, ntg, mask, rb=None, nb=None, il=None, w8=False, split=Fa
     if T1_LN1 and groups > 1 and not pre:
         bf += [(20, 2 * kt)]     # xn of one row tile to the writer (T1_LN1), double buffered
     ln_s = 4 if ln_batch else 1
-    f32 = [(11, 1), (12, ln_s), (13, ln_s), (14, ln_s), (16, ln_s * kt), (17, ln_s * kt)]   # eps, mean, var, rstd, xc, tmp
+    f32 = [(11, 1), (12, ln_s), (13, ln_s), (14, ln_s), (16, ln_s * kt), (17, 1 if (ln_tmp1 and not ln_batch and not pre and not stats) else ln_s * kt)]   # eps, mean, var, rstd, xc, tmp
     if stats:
         assert rb * 256 <= 2048
         f32[1] = (12, max(2, zpre) * rb)
@@ -2229,9 +2230,10 @@ def t1_cb_b8(i, w8, b8):
 
 
 def t1_cb_bytes(kt, ct2, ntg, mask, rb=None, nb=None, w8=False, split=False, b8=False, il=None, plan=None, ng=None,
-                qn=None, pre=False, fg=False, skip_rd_stage=False, dbl_out=None, ln_batch=None, fgd=None, zpre=None):
+                qn=None, pre=False, fg=False, skip_rd_stage=False, dbl_out=None, ln_batch=None, fgd=None, zpre=None,
+                ln_tmp1=False):
     bf, f32 = t1_cb_plan(kt, ct2, ntg, mask, rb, nb, il=il, w8=w8, split=split, b8=b8, plan=plan, ng=ng, qn=qn, pre=pre, fg=fg,
-                         skip_rd_stage=skip_rd_stage, dbl_out=dbl_out, ln_batch=ln_batch, fgd=fgd, zpre=zpre)
+                         skip_rd_stage=skip_rd_stage, dbl_out=dbl_out, ln_batch=ln_batch, fgd=fgd, zpre=zpre, ln_tmp1=ln_tmp1)
     return (sum(t * (MG.tile_bytes(ttnn.bfloat8_b) if t1_cb_b8(i, w8, b8) else BF16_TILE) for i, t in bf)
             + sum(t for _, t in f32) * FP32_TILE)
 
@@ -2402,7 +2404,7 @@ def t1_w8(wpT, wgT, wgo):
 
 
 def _build_t1(x, ln_w, ln_b, wpT, wgT, wgo, outs, grid, ckc, mask, eps, il, nb, b8=False, group=0, ln1=0, xn=None,
-              split=False, mcast=False, fg=False, pair=False, launch=None, stats=None, gm=False, opts=None):
+              split=False, mcast=False, fg=False, pair=False, launch=None, stats=None, gm=False, opts=None, ln_tmp1=False):
     """The program of channel group `group` of the T1_PLANS entry for this call, `il` row tiles per item.
     `ln1` (T1_LN1): 1 the launch also writes xn into `xn`, 2 it reads xn as `x` and runs no layer_norm.
     `launch`: this launch's (Q0, QN, N0, NG) from t1_layout, else t1_group's for `group`.
@@ -2508,6 +2510,7 @@ def _build_t1(x, ln_w, ln_b, wpT, wgT, wgo, outs, grid, ckc, mask, eps, il, nb, 
         defines=abl + xout + pre + sp + st + ([("T1FGATE", "1")] if fg else [])
         + ([("LN_BLK", str(T1_LN_BLK))] if T1_LN_BLK != 1 else [])
         + ([("LN_FAST_MEAN", "1"), ("LN_FAST_VAR", "1")] if T1_LN_FAST else [])
+        + ([("LN_TMP1", "1")] if (ln_tmp1 and T1_LN_FAST and not ln_batch and ln1 == 0 and stats is None) else [])
         + ([("LN_FIDELITY", "MathFidelity::HiFi4")] if (T1_LOFI or T1_HIFI2) else []), runtime_args=cp,
         # fp32 DEST always, as T2: the LayerNorm statistics live in fp32 CBs. The fidelity stays
         # the caller's, so the projections run as the incumbent in-projection runs them.
@@ -2516,7 +2519,8 @@ def _build_t1(x, ln_w, ln_b, wpT, wgT, wgo, outs, grid, ckc, mask, eps, il, nb, 
             math_approx_mode=approx, fp32_dest_acc_en=True, dst_full_sync_en=full))
     bf, f32 = t1_cb_plan(kt, ct2, ntg, "gather" if gm else mask is not None, nb=nb, il=il, w8=w8, split=split, b8=b8, fg=fg, ng=ng, qn=qn,
                          pre=ln1 == 2, stats=bool(st), skip_rd_stage=skip_rd_stage,
-                         dbl_out=opt_dbl, ln_batch=ln_batch, fgd=opt_fgd, zpre=opt_zpre)
+                         dbl_out=opt_dbl, ln_batch=ln_batch, fgd=opt_fgd, zpre=opt_zpre,
+                         ln_tmp1=bool(ln_tmp1 and T1_LN_FAST and not ln_batch and ln1 == 0 and stats is None))
     g8 = outs[2].dtype == ttnn.bfloat8_b
     cbs = ([_cb_fmt(i, core_grid, t, ttnn.bfloat8_b)
             if t1_cb_b8(i, w8, b8) or (g8 and i == 19) or (i == 7 and x.dtype == ttnn.bfloat8_b)
@@ -2635,6 +2639,7 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
                 l1_out, il, grid, nb, split = "a", cand_il, cand_grid, cand_nb, True
                 b8, fg, gm, t1_opts, planned = False, False, False, cand_opts, True
                 break
+    ln_tmp1 = False
     if not planned:
         grid = base_grid
         il = t1_rows(il, B * (S // TILE) ** 2, grid[0] * grid[1])
@@ -2648,7 +2653,9 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
         b8 = bool(b8 or T1_B8) and (il == 32 or il == 16 and bool(b8_il16 or T1_B8_IL16)
                                     or il == 8 and t1_pair_free(B * (S // TILE) ** 2 * 4, grid[0] * grid[1], b8_near))
         fg = t1_fgate(pkey, mask, fg, mask01) and groups == 1
-        l1_out = "" if T1_L1_OUTPUT == "auto" else T1_L1_OUTPUT
+        auto_a = (T1_L1_OUTPUT == "a_fit")
+        l1_out = "" if T1_L1_OUTPUT == "auto" else ("a" if auto_a else T1_L1_OUTPUT)
+        ln_tmp1 = bool(T1_LN_TMP1 and T1_LN_FAST and not t1_opts[0] and stats is None)
         # A binary mask may be folded after the multiply even with separate p and g.
         # Require explicit caller knowledge and the one-group layout for this probe.
         if T1_GMASK and mask is not None and (not mask01 or groups != 1 or pair or l1_out not in ("a", "b")):
@@ -2657,23 +2664,40 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
         nb, split = t1_dm(pkey, mask is not None and not gm, w8, b8, sp)
         if l1_out:
             from .triatt_qkv import _free_l1
-            if (pkey not in ((4, 8, 4), (8, 16, 8)) or (B, S) != (1, 512) or groups != 1 or pair or stats is not None
+            ok_shape = not (pkey not in ((4, 8, 4), (8, 16, 8)) or (B, S) != (1, 512) or groups != 1 or pair or stats is not None
                     or (pkey == (4, 8, 4) and (b8 or w8)) or (pkey == (8, 16, 8) and l1_out != "a")
                     or (fg and l1_out not in ("a", "b")) or T1_ABL or l1_out not in ("a", "b", "g", "ab")
-                    or (l1_out == "ab" and (split or il != 4))):
-                raise ValueError("unsupported T1 placement experiment")
-            cb_mask = "gather" if gm else mask is not None
-            skip_rd = bool(t1_opts[2] and split and t1_opts[3] == 1 and l1_out == "a")
-            cb = t1_cb_bytes(*pkey, cb_mask, nb=nb, split=split, il=il, w8=w8, b8=b8, fg=fg,
-                             skip_rd_stage=skip_rd, dbl_out=t1_opts[4], ln_batch=t1_opts[0],
-                             fgd=t1_opts[10], zpre=t1_opts[11])
-            if g8:
-                cb -= pkey[2] * (BF16_TILE - MG.tile_bytes(ttnn.bfloat8_b))
-            cores = grid[0] * grid[1]
-            tb_out = MG.tile_bytes(ttnn.bfloat8_b) if (b8 and l1_out in ("a", "b")) else BF16_TILE
-            share = -(-(C * S * S // 1024) // cores) * tb_out
-            if cb + share * len(l1_out) > _free_l1(device):
-                raise ValueError(f"T1 placement exceeds free L1: {cb=} {share=}")
+                    or (l1_out == "ab" and (split or il != 4)))
+            if not ok_shape:
+                if auto_a:
+                    l1_out = ""
+                else:
+                    raise ValueError("unsupported T1 placement experiment")
+            if l1_out:
+                cb_mask = "gather" if gm else mask is not None
+                skip_rd = bool(t1_opts[2] and split and t1_opts[3] == 1 and l1_out == "a")
+                cb = t1_cb_bytes(*pkey, cb_mask, nb=nb, split=split, il=il, w8=w8, b8=b8, fg=fg,
+                                 skip_rd_stage=skip_rd, dbl_out=t1_opts[4], ln_batch=t1_opts[0],
+                                 fgd=t1_opts[10], zpre=t1_opts[11], ln_tmp1=ln_tmp1)
+                if g8:
+                    cb -= 2 * pkey[2] * (BF16_TILE - MG.tile_bytes(ttnn.bfloat8_b))
+                cores = grid[0] * grid[1]
+                tb_out = MG.tile_bytes(ttnn.bfloat8_b) if (b8 and l1_out in ("a", "b")) else BF16_TILE
+                share = -(-(C * S * S // 1024) // cores) * tb_out
+                free_l1 = _free_l1(device)
+                if cb + share * len(l1_out) > free_l1 and not ln_tmp1 and T1_LN_FAST and not t1_opts[0] and stats is None:
+                    cb_t1 = t1_cb_bytes(*pkey, cb_mask, nb=nb, split=split, il=il, w8=w8, b8=b8, fg=fg,
+                                        skip_rd_stage=skip_rd, dbl_out=t1_opts[4], ln_batch=t1_opts[0],
+                                        fgd=t1_opts[10], zpre=t1_opts[11], ln_tmp1=True)
+                    if g8:
+                        cb_t1 -= 2 * pkey[2] * (BF16_TILE - MG.tile_bytes(ttnn.bfloat8_b))
+                    if cb_t1 + share * len(l1_out) <= free_l1:
+                        ln_tmp1, cb = True, cb_t1
+                if cb + share * len(l1_out) > free_l1:
+                    if auto_a:
+                        l1_out = ""
+                    else:
+                        raise ValueError(f"T1 placement exceeds free L1: {cb=} {share=}")
     mc = _t1_knob(T1_MCAST, pkey, 0)
     mcast = bool(mc) and (mc != 2 or split) and grid[0] * grid[1] > 1 and S <= T1_MCAST_SMAX.get(pkey, S)
 
@@ -2704,7 +2728,7 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
            tuple(str(c) for c in ckc), mask is not None, float(eps), sp_sig, RNE, nb,
            T1_RB, T1_SBW, T1_ABL, _t1_psig(), bool(T1_PSIG_FIRST), t1_opts,
            b8, il, w8, split, mcast, g8, gm, fg,
-           T1_LN_BLK, bool(T1_LN_FAST), bool(T1_HIFI2), bool(T1_LOFI), pair, stats is not None, T1_STATS_RND)
+           T1_LN_BLK, bool(T1_LN_FAST), bool(ln_tmp1), bool(T1_HIFI2), bool(T1_LOFI), pair, stats is not None, T1_STATS_RND)
     lay = t1_layout(pkey, w8, not pair and (T1_LNPASS or _lever("trimul_t1_lnpass")), il, mask is not None, nb,
                     None if pair else t1_regroup(pkey, w8, il, mask is not None, nb))
     if T1_NOG:
@@ -2737,7 +2761,7 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
         if entry is None:
             entry = _CACHE[launch_key] = _build_t1(
                 x, ln_w, ln_b, wpT, wgT, wgo, outs, grid, ckc, mask, eps, il, nb, b8, g, ln1, xn,
-                split, mcast, fg, pair, lay[g], row_stats, gm, opts=t1_opts)
+                split, mcast, fg, pair, lay[g], row_stats, gm, opts=t1_opts, ln_tmp1=ln_tmp1)
         reader, writer, _ = entry["kernels"]
         src = xn if ln1 == 2 else x
         reader.common_runtime_args = [src.buffer_address(), wpT.buffer_address(), wgT.buffer_address(),

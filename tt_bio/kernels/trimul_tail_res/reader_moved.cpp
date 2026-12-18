@@ -185,6 +185,7 @@ void kernel_main() {
         noc_async_read_barrier();
     }
     for (uint32_t ui = 0; ui < num_units; ++ui) {
+        if (ui > 0) noc_async_read_barrier();
         const uint32_t u = first_unit + ui;
         const uint32_t part = u % P;
         const uint32_t blk = u / P;
@@ -219,11 +220,6 @@ void kernel_main() {
                     const uint32_t mr = m0 + r * St;
                     for (uint32_t t = 0; t < Nt; ++t, wzp += tz) noc_async_read_page(mr * Nt + t, sz, wzp);
                 }
-            }
-            if (has_next) {
-                const uint32_t c0 = (il * Clt * 32) / R;
-                const uint32_t c1 = ((il + 1) * Clt * 32) / R;
-                issue_stage(u + 1, nxt_stage, c0, c1);
             }
             if constexpr (Cp > 0) {
                 cb_reserve_back(cb_prev, Cp);
@@ -262,6 +258,11 @@ void kernel_main() {
             }
             if (do_g) cb_push_back(g_cb, Mb * gt);
             if (do_z) cb_push_back(z_cb, Mb * Nt);
+            if (has_next) {
+                const uint32_t c0 = (il * Clt * 32) / R;
+                const uint32_t c1 = ((il + 1) * Clt * 32) / R;
+                issue_stage(u + 1, nxt_stage, c0, c1);
+            }
         }
     }
 #else

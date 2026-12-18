@@ -74,6 +74,7 @@ READ_ROT = True
 FORCE_SPLIT = "auto_l1"
 #: A/B switch for the a-resident, b-column-streamed kernel under `auto_l1` (bit-exact, overlaps b DRAM with FPU).
 RES_A = True
+DRAM_TAIL_SPLIT = 1
 #: L1 a core may spend on CBs: b depth * kt * nt + a A_DEPTH * kt (+ kt bf16 staged for transpose_a) + out 2 * nt tiles.
 L1_BUDGET = 1200 * 1024
 _CACHE: dict = {}

@@ -147,10 +147,11 @@ void kernel_main() {
             issue_read(block_m(0));
             finish_read();
         }
-        if (nblocks > 1) {
-            issue_read(block_m(1));
-        }
         for (uint32_t b = 0; b < nblocks; ++b) {
+            if (b + 1 < nblocks) {
+                issue_read(block_m(b + 1));
+                finish_read();
+            }
             cb_wait_front(out_cb, Mb * Nt);
             uint32_t m = block_m(b);
             uint32_t r = get_read_ptr(out_cb);
@@ -160,8 +161,6 @@ void kernel_main() {
                     else noc_async_write_page(m * Nt + t, z, r);
                 }
             }
-            if (b + 1 < nblocks) finish_read();
-            if (b + 2 < nblocks) issue_read(block_m(b + 2));
             noc_async_writes_flushed();
             cb_pop_front(out_cb, Mb * Nt);
         }

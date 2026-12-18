@@ -13011,6 +13011,7 @@ class TriangleMultiplication(Module):
                             a_chunk, b_chunk,
                             compute_kernel_config=_trimul_bres_ckc(self.compute_kernel_config),
                             transpose_a=defer_a, transpose_b=defer_b, b8=lever("trimul_bres_b8"),
+                            tail_split=getattr(_bmm_res, "DRAM_TAIL_SPLIT", 1),
                             rot=cm_rot, out_dtype=ttnn.bfloat8_b if x8(out_mc) else ttnn.bfloat16)
                     x_rot = x_chunk is not None and cm_rot(x_chunk)
                     if x_chunk is None:
