@@ -480,8 +480,11 @@ class OF3AtomTransformer(Module):
                 ttnn.deallocate(kidx)
 
         if mc:
+            # to_memory_config returns its input when x already sits in DRAM, and then
+            # x_l1 IS x: freeing it would hand the caller a dead buffer.
             x, x_l1 = ttnn.to_memory_config(x, ttnn.DRAM_MEMORY_CONFIG), x
-            ttnn.deallocate(x_l1)
+            if x_l1 is not x:
+                ttnn.deallocate(x_l1)
         x = ttnn.to_layout(x, ttnn.ROW_MAJOR_LAYOUT)
         x = ttnn.slice(x, [0, 0, 0], [S, n_atom, 128])
         return ttnn.to_layout(x, ttnn.TILE_LAYOUT)
