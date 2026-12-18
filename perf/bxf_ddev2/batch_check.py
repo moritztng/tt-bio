@@ -79,11 +79,18 @@ def main() -> int:
     def clk_run(fn):
         with clocksample.during(period=0.5) as clk:
             t0 = time.perf_counter()
+            mt0 = time.thread_time()
+            pt0 = time.process_time()
             res = fn()
             ttnn.synchronize_device(dev)
             dt = time.perf_counter() - t0
+            mt = time.thread_time() - mt0
+            pt = time.process_time() - pt0
         sm = clk.summary()
-        node = next(iter(sm.values())) if sm else {}
+        node = dict(next(iter(sm.values()))) if sm else {}
+        node["main_cpu_s"] = round(mt, 3)
+        node["proc_cpu_s"] = round(pt, 3)
+        node["host_frac_main"] = round(mt / dt, 4) if dt > 0 else 0.0
         return dt, res, node
 
     cold_s, cold_res, cold_clk = clk_run(one_fold)
@@ -158,8 +165,10 @@ def main() -> int:
                     clks.append(clk)
                     plddts.append([round(float(m["plddt"]), 6) for m, _, _ in res])
                 med = statistics.median(walls)
+                cv = (statistics.stdev(walls) / statistics.mean(walls) * 100.0) if len(walls) >= 2 else 0.0
                 leg["predict_many_walls_s"] = walls
                 leg["predict_many_med_s"] = round(med, 3)
+                leg["predict_many_cv_pct"] = round(cv, 3)
                 leg["predict_many_s_per_fold"] = round(med / B, 3)
                 leg["predict_many_folds_per_h"] = round(3600.0 * B / med, 2)
                 leg["predict_many_aiclk"] = clks
