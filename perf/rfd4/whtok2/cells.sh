@@ -1,0 +1,23 @@
+#!/bin/bash
+# rfn-wh-token (G3): <=5 min restartable Wormhole lend-pool cells for .108.
+# Usage: cells.sh OUTDIR SHA
+# Writes 1-rfn-wh-token-<cell>.sh; submit ONE at a time to .108:~/spd/pool/queue/ per lend-1218 terms.
+set -eu
+D=${1:?outdir}; SHA=${2:?sha}; mkdir -p "$D"; cd "$D"
+mk() {  # name cap_s description args
+cat > "1-rfn-wh-token-$1.sh" <<CELL
+# rfn-wh-token: G3 token track on wk/rfn-wh-token2 $SHA, $3
+# mem: 40
+# cap: $2
+[ -f ~/japanfold/env.sh ] && . ~/japanfold/env.sh > /dev/null 2>&1
+R=\$HOME/rfn/rfn-wh-token; T=\$R/trees/t$SHA; P=\$HOME/spd/bat-lever; o=\$R/out/$1
+[ -f \$o/ok ] && exit 0
+[ -e \$o ] && mv \$o \$o.partial-\$(date +%s); mkdir -p \$o
+TREE=\$T bash \$R/run_cell.sh \$CHIP \$o/cell $2 -- bash -c "cd \$o && TT_BIO_CACHE=\$P/cache BOLTZ_CACHE=\$P/cache HF_HOME=\$P/cache/huggingface PYTHONPATH=\$T:\$T/perf python \$T/perf/rfd4/whtok2/diag_and_ab.py $4 --weights nvidia/RFD4-Proteina --out \$o/result.json"
+r=\$?; [ \$r = 0 ] && touch \$o/ok; exit \$r
+CELL
+}
+mk c1_site336b4 300 "336 b4 unsynced site_cost + dispatch + trunk_trace" "--mode site_cost --n 352 --real 336 --batch 4 --depth 3 --reps 2"
+mk c2_ab336b4   300 "336 b4 paired A/B token levers + trace" "--mode ab --n 352 --real 336 --batch 4 --depth 3 --reps 4"
+mk c3_site128b8 300 "128 b8 unsynced site_cost + dispatch + trunk_trace" "--mode site_cost --n 128 --real 128 --batch 8 --depth 3 --reps 2"
+mk c4_ab128b8   300 "128 b8 paired A/B token levers + trace" "--mode ab --n 128 --real 128 --batch 8 --depth 3 --reps 5"

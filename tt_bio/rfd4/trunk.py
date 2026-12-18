@@ -204,26 +204,31 @@ class AdaptiveNorm(Module):
         super().__init__(state_dict, ckc)
         self.dtype = dtype or ttnn.bfloat16
         self.mm_ckc = mm_ckc or ckc
+        w8 = lever("tok_adaln_w8")
+        wd = ttnn.bfloat8_b if w8 else self.dtype
+        if w8:
+            self.mm_ckc = _with_fidelity(self.mm_ckc, "hifi2")
         w = self.weights["norm_cond.weight"].to(torch.float32)
         self.gamma_b = self.torch_to_tt("to_gamma.0.bias", transform=lambda x: x, dtype=self.dtype)
         from . import trunk_bias_fused as _tbf
         c_out = int(self.weights["to_gamma.0.weight"].shape[0])
-        if _tbf.ADALN_PACKED_FUSED and self.dtype == ttnn.bfloat16 and c_out % 32 == 0 and c_out <= 1536:
+        if ((_tbf.ADALN_PACKED_FUSED or lever("tok_adaln_packed"))
+                and self.dtype == ttnn.bfloat16 and c_out % 32 == 0 and c_out <= 1536):
             self.gb_w = self.torch_to_tt(
                 "to_gamma.0.weight",
                 transform=lambda m: torch.cat(
                     [(m.float() * w).t(), (self.weights["to_beta.weight"].float() * w).t()],
                     dim=1,
                 ),
-                dtype=self.dtype,
+                dtype=wd,
             )
             self.gamma_w = None
             self.beta_w = None
         else:
             self.gb_w = None
             self.gamma_w = self.torch_to_tt("to_gamma.0.weight", transform=lambda m: (m.float() * w).t(),
-                                            dtype=self.dtype)
-            self.beta_w = self.torch_to_tt("to_beta.weight", transform=lambda m: (m.float() * w).t(), dtype=self.dtype)
+                                            dtype=wd)
+            self.beta_w = self.torch_to_tt("to_beta.weight", transform=lambda m: (m.float() * w).t(), dtype=wd)
 
     def __call__(self, x, cond, mask, cn=None):
         """`cn` is rms0(cond) when the caller already has it."""
@@ -236,7 +241,7 @@ class AdaptiveNorm(Module):
             gb = self._lin(cn, self.gb_w, dtype=self.dtype, compute_kernel_config=self.mm_ckc)
             if own:
                 ttnn.deallocate(cn)
-            fused = _tbf.rms_adaln_packed(x, gb, self.gamma_b, mask, EPS)
+            fused = _tbf.rms_adaln_packed(x, gb, self.gamma_b, mask, EPS, force=True)
             if fused is not None:
                 ttnn.deallocate(gb)
                 return fused
@@ -322,7 +327,11 @@ class AdaptiveScale(Module):
         super().__init__(state_dict, ckc)
         self.dtype = dtype or ttnn.bfloat16
         self.mm_ckc = mm_ckc or ckc
-        self.w = self.torch_to_tt("to_adaln_zero_gamma.0.weight", dtype=self.dtype)
+        w8 = lever("tok_adaln_w8")
+        wd = ttnn.bfloat8_b if w8 else self.dtype
+        if w8:
+            self.mm_ckc = _with_fidelity(self.mm_ckc, "hifi2")
+        self.w = self.torch_to_tt("to_adaln_zero_gamma.0.weight", dtype=wd)
         self.b = self.torch_to_tt("to_adaln_zero_gamma.0.bias", transform=lambda x: x, dtype=self.dtype)
 
     def __call__(self, x, cond, mask, *, residual=None, res_dtype=None, low_dtype=None):
@@ -468,12 +477,19 @@ class PairBiasAttention(Module):
         # Keep float32 Q/K/V projections on the precise HiFi4 config when attn_fp32 is on.
         self.qkv_ckc = ckc if ad == ttnn.float32 else self.wckc
         qd = wd if ad == self.dtype else ad
-        self.q_w = self.torch_to_tt("to_qkv.weight", transform=lambda w: w[:inner].t(), dtype=qd)
-        self.k_w = self.torch_to_tt("to_qkv.weight", transform=lambda w: w[inner:2 * inner].t(), dtype=qd)
-        self.v_w = self.torch_to_tt("to_qkv.weight", transform=lambda w: w[2 * inner:].t(), dtype=qd)
-        self.q_b = self.torch_to_tt("to_qkv.bias", transform=lambda b: b[:inner], dtype=ad)
-        self.k_b = self.torch_to_tt("to_qkv.bias", transform=lambda b: b[inner:2 * inner], dtype=ad)
-        self.v_b = self.torch_to_tt("to_qkv.bias", transform=lambda b: b[2 * inner:], dtype=ad)
+        if lever("tok_qkv_packed") and not ops.taping():
+            self.qkv_w = self.torch_to_tt("to_qkv.weight", transform=lambda w: w.t(), dtype=qd)
+            self.qkv_b = self.torch_to_tt("to_qkv.bias", transform=lambda b: b, dtype=ad)
+            self.q_w = self.k_w = self.v_w = None
+            self.q_b = self.k_b = self.v_b = None
+        else:
+            self.qkv_w = self.qkv_b = None
+            self.q_w = self.torch_to_tt("to_qkv.weight", transform=lambda w: w[:inner].t(), dtype=qd)
+            self.k_w = self.torch_to_tt("to_qkv.weight", transform=lambda w: w[inner:2 * inner].t(), dtype=qd)
+            self.v_w = self.torch_to_tt("to_qkv.weight", transform=lambda w: w[2 * inner:].t(), dtype=qd)
+            self.q_b = self.torch_to_tt("to_qkv.bias", transform=lambda b: b[:inner], dtype=ad)
+            self.k_b = self.torch_to_tt("to_qkv.bias", transform=lambda b: b[inner:2 * inner], dtype=ad)
+            self.v_b = self.torch_to_tt("to_qkv.bias", transform=lambda b: b[2 * inner:], dtype=ad)
         self.g_w = self.torch_to_tt("to_g.weight", dtype=wd)
         self.g_b = self.torch_to_tt("to_g.bias", transform=lambda x: x, dtype=self.dtype)
         self.out_w = self.torch_to_tt("to_out_node.weight", dtype=wd)
@@ -510,24 +526,49 @@ class PairBiasAttention(Module):
         # ttnn.linear(bf16, fp32, dtype=fp32) is bit-exact (0.00e+00) vs casting input to fp32 first
         # and avoids 2x input DRAM traffic plus forward/backward typecasts.
         aq = a if (untaped_bf16 or (a.dtype == ttnn.bfloat16 and ad == ttnn.float32)) else _as(a, ad)
-        q = self._lin(aq, self.q_w, bias=self.q_b, dtype=ad, compute_kernel_config=cq)
-        k = self._lin(aq, self.k_w, bias=self.k_b, dtype=ad, compute_kernel_config=cq)
-        v = self._lin(aq, self.v_w, bias=self.v_b, dtype=ad, compute_kernel_config=cq)
         fuse_g = GATE_FUSE_TAPED and ops.taping()
-        g = self._lin(a, self.g_w, bias=self.g_b, dtype=self.dtype,
-                      activation=None if fuse_g else "sigmoid", compute_kernel_config=c)
-        if aq is not a:
-            ttnn.deallocate(aq)
-        ttnn.deallocate(a)
-        qkv_heads = _rope_qkv.qkv_qk_rms_heads(
-            q, k, v, self.q_norm_w if self.qk_norm else None,
-            self.k_norm_w if self.qk_norm else None, self.n_heads, EPS,
-        )
-        if qkv_heads is not None:
-            for t in (q, k, v):
-                ttnn.deallocate(t)
-            q, k, v = qkv_heads
-        elif self.qk_norm:
+        if self.qkv_w is not None:
+            qkv = self._lin(aq, self.qkv_w, bias=self.qkv_b, dtype=ad, compute_kernel_config=cq)
+            g = self._lin(a, self.g_w, bias=self.g_b, dtype=self.dtype,
+                          activation=None if fuse_g else "sigmoid", compute_kernel_config=c)
+            if aq is not a:
+                ttnn.deallocate(aq)
+            ttnn.deallocate(a)
+            qkv_heads = _rope_qkv.qkv_qk_rms_heads_packed(
+                qkv, self.q_norm_w if self.qk_norm else None,
+                self.k_norm_w if self.qk_norm else None, self.n_heads, EPS,
+            )
+            if qkv_heads is not None:
+                ttnn.deallocate(qkv)
+                q, k, v = qkv_heads
+            else:
+                sx = [int(d) for d in qkv.shape]
+                c_dim = sx[-1] // 3
+                b0, e0 = [0] * len(sx), list(sx); e0[-1] = c_dim
+                b1, e1 = [0] * len(sx), list(sx); b1[-1] = c_dim; e1[-1] = 2 * c_dim
+                b2, e2 = [0] * len(sx), list(sx); b2[-1] = 2 * c_dim
+                q = ttnn.slice(qkv, b0, e0)
+                k = ttnn.slice(qkv, b1, e1)
+                v = ttnn.slice(qkv, b2, e2)
+                ttnn.deallocate(qkv)
+        else:
+            q = self._lin(aq, self.q_w, bias=self.q_b, dtype=ad, compute_kernel_config=cq)
+            k = self._lin(aq, self.k_w, bias=self.k_b, dtype=ad, compute_kernel_config=cq)
+            v = self._lin(aq, self.v_w, bias=self.v_b, dtype=ad, compute_kernel_config=cq)
+            g = self._lin(a, self.g_w, bias=self.g_b, dtype=self.dtype,
+                          activation=None if fuse_g else "sigmoid", compute_kernel_config=c)
+            if aq is not a:
+                ttnn.deallocate(aq)
+            ttnn.deallocate(a)
+            qkv_heads = _rope_qkv.qkv_qk_rms_heads(
+                q, k, v, self.q_norm_w if self.qk_norm else None,
+                self.k_norm_w if self.qk_norm else None, self.n_heads, EPS,
+            )
+            if qkv_heads is not None:
+                for t in (q, k, v):
+                    ttnn.deallocate(t)
+                q, k, v = qkv_heads
+        if qkv_heads is None and self.qk_norm:
             qnw = _as(self.q_norm_w, ad) if untaped_bf16 else self.q_norm_w
             knw = _as(self.k_norm_w, ad) if untaped_bf16 else self.k_norm_w
             qn, kn = _rms(q, qnw, ckc), _rms(k, knw, ckc)
@@ -1440,9 +1481,11 @@ class Trunk(Module):
         ttnn.deallocate(pr)
         return out
 
-    def run_pass(self, s, z, cond, masks, zb=None):
-        """One trunk pass. Consumes `s` and `z` (frees them) and returns the new pair. `zb`, when given, is
+    def run_pass(self, s, z, cond, masks, zb=None, *, keep_inputs: bool = False):
+        """One trunk pass. Consumes `s` and `z` (frees them unless `keep_inputs`) and returns the new pair. `zb`, when given, is
         z's `dtype` copy, made by whoever wrote z, and is consumed too."""
+        s_keep = s if keep_inputs else None
+        z_keep = z if keep_inputs else None
         mask, bias_mask, pair_mask, pair_mask_c, res_mask, res_pair_mask_c = masks
         if mask is not None and lever("mask_at_mix"):
             # Only the attention (over keys) and the triangle multiplication (over the third token) mix tokens; both
@@ -1592,7 +1635,8 @@ class Trunk(Module):
             s_new, low = s_new if carry else (s_new, None)
             self._ran = (self._ran[0], self._ran[1] + 1)
             ttnn.deallocate(bias)
-            ttnn.deallocate(s)
+            if s is not s_keep:
+                ttnn.deallocate(s)
             s = s_new
             pu = self.pair_updates.get(i)
             if pu is not None:
@@ -1600,11 +1644,12 @@ class Trunk(Module):
                 pb = None if not fuse or k is None else (self.bias_wts[k], EPS, self.n_heads, len(self.bias_groups[k]))
                 z_new, zb_new = pu.run(s, z, mask, pair_mask, pair_mask_c, pb=pb, xs=low)
                 made = pu.biases
-                if zb is not z:
+                if zb is not z and zb is not z_keep:
                     ttnn.deallocate(zb)
-                ttnn.deallocate(z)
+                if z is not z_keep:
+                    ttnn.deallocate(z)
                 z, zb = z_new, zb_new
-        if zb is not z:
+        if zb is not z and zb is not z_keep:
             ttnn.deallocate(zb)
         ttnn.deallocate(cn)
         if mask_scaled is not None:
@@ -1623,7 +1668,7 @@ class Trunk(Module):
         return ttnn.bfloat16 if zd == ttnn.bfloat8_b and masks[0] is not None and not padded_ok else zd
 
     @under_lever_scope
-    def __call__(self, s_init, z_init, conds, masks, *, prev=None, return_penultimate=False):
+    def __call__(self, s_init, z_init, conds, masks, *, prev=None, return_penultimate=False, need_pair=True):
         """`conds[k]` is cycle k's conditioning ([b, n, dim_cond]); upstream recomputes it each cycle
         because it carries the remaining-pass count. `masks` is `trunk_masks(...)` built with this
         trunk's residual dtype. Returns the final (s, z) in the residual dtype; the inputs survive.
@@ -1700,8 +1745,12 @@ class Trunk(Module):
                 continue
             with ops.recycle_region(cyc, last):
                 zb = None
+                keep_in = False
                 if s is None:
-                    s_in, z_in = ttnn.clone(s_init), ttnn.clone(z_init)
+                    if lever("tok_exact_clean") and not ops.taping():
+                        s_in, z_in, keep_in = s_init, z_init, True
+                    else:
+                        s_in, z_in = ttnn.clone(s_init), ttnn.clone(z_init)
                 else:
                     s_in = self._recycle(s_init, s, self.s_norm, self.s_proj, self.residual_dtype)
                     z_in = self._recycle(z_init, z, self.z_norm, self.z_proj, zd, low=low)
@@ -1723,16 +1772,19 @@ class Trunk(Module):
                             merged[kn] = _tt.KERNELS[kn]
                     prev_k = ops.set_kernel_entries(merged)
                 try:
-                    s, z = self.run_pass(s_in, z_in, c, masks, zb=zb)
+                    s, z = self.run_pass(s_in, z_in, c, masks, zb=zb, keep_inputs=keep_in)
                 finally:
                     if prev_k is not None:
                         ops.set_kernel_entries(prev_k)
         if res_mask is not None and lever("mask_at_mix"):
             # the passes left the padded tokens unmasked; the call hands them back as zeros, as upstream does
-            ms, mz = _masked_copy(s, res_mask, self.residual_dtype), _masked_copy(z, res_pair_mask_c, zd)
+            ms = _masked_copy(s, res_mask, self.residual_dtype)
             ttnn.deallocate(s)
-            ttnn.deallocate(z)
-            s, z = ms, mz
+            s = ms
+            if need_pair or not (lever("tok_exact_clean") and not ops.taping()):
+                mz = _masked_copy(z, res_pair_mask_c, zd)
+                ttnn.deallocate(z)
+                z = mz
             if penult[0] is not None:
                 pm = masks[5] if penult[1].dtype == self.residual_dtype else masks[3]
                 ps = _masked_copy(penult[0], res_mask, penult[0].dtype)
@@ -1818,7 +1870,7 @@ class Trunk(Module):
         # on the old one; run it again, so a process's first design equals its repeats. Every
         # refusal site remembers its plan, so the count settles; the cap only bounds a site that
         # someday does not.
-        replayed = self.replay(device, s, z, cs, masks)
+        replayed = self.replay(device, s, z, cs, masks, need_pair=pair)
         if replayed is not None:
             for t in (s, z, *cs):
                 if t.is_allocated():
@@ -1826,12 +1878,12 @@ class Trunk(Module):
             return n, pair, replayed, None, tuple(self._ran)
         for _ in range(3):
             learned = refusals_learned()
-            s_out, z_out = self(s, z, cs, masks)
+            s_out, z_out = self(s, z, cs, masks, need_pair=pair)
             if refusals_learned() == learned:
                 break
             ttnn.deallocate(s_out)
             ttnn.deallocate(z_out)
-        self.after_pass(device, s, z, cs, masks)
+        self.after_pass(device, s, z, cs, masks, need_pair=pair)
         return n, pair, (s_out, z_out), (s, z, *cs), tuple(self._ran)
 
     @property
@@ -1850,13 +1902,14 @@ class Trunk(Module):
         return "trunk_trace" in getattr(self, "_levers", ()) and trace_region_size() > 0 and not ops.taping()
 
     @staticmethod
-    def trace_key(s, z, cs):
+    def trace_key(s, z, cs, need_pair: bool = True):
         # The device generation is part of the key: `cleanup()` closes the device and a later open
         # gets a fresh one, so a capture taken on the old device names a program that no longer
         # exists. Keyed this way, a trunk that outlives its device captures again instead.
-        return device_generation(), len(cs), tuple(s.shape), s.dtype, tuple(z.shape), z.dtype
+        base = (device_generation(), len(cs), tuple(s.shape), s.dtype, tuple(z.shape), z.dtype)
+        return base if need_pair else (*base, False)
 
-    def replay(self, device, s, z, cs, masks):
+    def replay(self, device, s, z, cs, masks, *, need_pair: bool = True):
         """This call's `(s_out, z_out)` from its capture, or None if there is none to replay.
 
         The capture's own input buffers are what the program reads, so the step's tensors are copied
@@ -1865,7 +1918,7 @@ class Trunk(Module):
         call rather than counted again -- the work is the captured call's, pass for pass."""
         if not self.traces_wanted():
             return None
-        tr = self.traces.get(self.trace_key(s, z, cs))
+        tr = self.traces.get(self.trace_key(s, z, cs, need_pair))
         if tr is None:
             return None
         ttnn.copy(s, tr["s"])
@@ -1876,7 +1929,7 @@ class Trunk(Module):
         self._ran = tr["ran"]
         return tr["out"]
 
-    def after_pass(self, device, s, z, cs, masks):
+    def after_pass(self, device, s, z, cs, masks, *, need_pair: bool = True):
         """Capture this shape once the eager calls before it have settled every lazy cache.
 
         Two eager calls first, as esmfold2's diffusion step does: a capture that records a cache
@@ -1885,7 +1938,7 @@ class Trunk(Module):
         rather than taking the process down -- the trunk is correct either way, only slower."""
         if not self.traces_wanted():
             return
-        key = self.trace_key(s, z, cs)
+        key = self.trace_key(s, z, cs, need_pair)
         if key in self.traces or key in self.__dict__.setdefault("_trace_failed", set()):
             return
         warm = self.__dict__.setdefault("_trace_warm", {})
@@ -1898,7 +1951,7 @@ class Trunk(Module):
         # DRAM, and the capture must happen inside a hole at least that large.
         rise = self.__dict__.setdefault("_trace_rise", {})
         if key not in rise:
-            out, rise[key] = dram_rise(device, lambda: self(bufs[0], bufs[1], bufs[2], masks))
+            out, rise[key] = dram_rise(device, lambda: self(bufs[0], bufs[1], bufs[2], masks, need_pair=need_pair))
             for tensor in out:
                 if tensor.is_allocated():
                     ttnn.deallocate(tensor)
@@ -1914,7 +1967,7 @@ class Trunk(Module):
             # following replay overwrites it: BC2 replayed exactly for 16 calls and then went wrong.
             # So every capture runs inside TraceScratch's hole, which nothing eager can enter.
             def run():
-                held["out"] = self(bufs[0], bufs[1], bufs[2], masks)
+                held["out"] = self(bufs[0], bufs[1], bufs[2], masks, need_pair=need_pair)
 
             tids = scratch.capture(need, max(need, 6 * need // 4), [run])
             if tids is None:
