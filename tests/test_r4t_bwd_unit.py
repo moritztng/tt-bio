@@ -96,7 +96,7 @@ def test_trunk_call_prev_and_return_penultimate_ownership(monkeypatch):
         out = MockT(init.val + 10 * prev.val, res_dtype)
         return (out, MockT(out.val, ttnn.bfloat16)) if low is not None else out
 
-    def fake_run_pass(s_in, z_in, c, _masks, zb=None):
+    def fake_run_pass(s_in, z_in, c, _masks, zb=None, *, keep_inputs=False, cond_ctx=None):
         return MockT(s_in.val + c, ttnn.float32), MockT(z_in.val + 2 * c, ttnn.float32)
 
     t._recycle = fake_recycle
