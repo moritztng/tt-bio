@@ -226,12 +226,20 @@ def main():
     for attr in ("glue_z", "glue_s"):
         if getattr(trunk.glue, attr, None) is not None:
             setattr(trunk.glue, attr, fam_wrap(f"trunk.{attr}", getattr(trunk.glue, attr)))
-    # diffusion module: its own blocks, 200 steps of them
-    diff = getattr(m, "diffusion", None)
-    for attr, label in (("dit", "dit"), ("enc_at", "diff.enc_at"), ("dec", "diff.dec"),
-                        ("pair_update", "diff.pair_update"), ("npe", "diff.npe")):
-        if diff is not None and getattr(diff, attr, None) is not None:
-            setattr(diff, attr, fam_wrap(label, getattr(diff, attr)))
+    # the sampler: OF3SampleDiffusion holds the conditioning (dc) and the diffusion module (dm),
+    # and dm holds the blocks. The rollout calls dm once per step per sample, so a family that never
+    # fires means the rollout ran from its own trace capture, which is itself the answer.
+    smp = getattr(m, "sampler", None)
+    dm = getattr(smp, "dm", None)
+    if smp is not None and getattr(smp, "dc", None) is not None:
+        smp.dc = fam_wrap("dit.cond", smp.dc)
+    if dm is not None:
+        for attr, label in (("npe", "dit.npe"), ("enc_at", "dit.enc_at"), ("dit", "dit.blocks"),
+                            ("dec", "dit.dec"), ("pair_update", "dit.pair_update")):
+            if getattr(dm, attr, None) is not None:
+                setattr(dm, attr, fam_wrap(label, getattr(dm, attr)))
+        if smp is not None:
+            smp.dm = fam_wrap("dit.step", dm)
 
     sub_run = run_timed("subop_warm")
 
