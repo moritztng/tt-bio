@@ -25,8 +25,7 @@ case "$JOB" in
         # clash that killed c_z 320/448/512? c320 is the only key with a legal smaller Mb (nt=10: 4 or 2).
         for c in ${CZ:-320 448 512}; do for mb in ${MBS:-4 2 1}; do
           echo "--- c=$c mb=$mb $(date -u +%FT%TZ)"
-          TT_BIO_T2_MB=$mb $R perf/spd_trimul/t2cm.py --c $c --ns 512 --reps 6 \\
-            --base "$ESM+trimul_t1_c$c+trimul_t2w-trimul_t2cm" --out $W/t2mb_c$c.jsonl
+          TT_BIO_T2_MB=$mb $R perf/spd_trimul/t2cm.py --c $c --ns 512 --reps 6 --base "$ESM+trimul_t1_c$c+trimul_t2w-trimul_t2cm" --out $W/t2mb_c$c.jsonl
           rc=$?; echo "rc=$rc"; done; done;;
   sbw) # compute side alone (ABL 112 = all movement off; 116 also drops the [a|b] matmul) vs matmul block width and
        # fidelity, in the fold's exact T1 config: tests whether the [a|b] matmul is unpacker-bound
