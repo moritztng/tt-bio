@@ -19,11 +19,14 @@ R=\$HOME/rfn/rfn-wh-fuse; T=\$R/trees/t$3; C=\$HOME/japanfold/cache
 o=\$R/out/abg1/$2; cell=\$R/out/abg1-$1-$2-c$4
 [ -f \$cell/ok ] && exit 0
 mkdir -p \$o \$cell
+# A recall leaves finished designs on disk; write_cif never overwrites, so an attempt resumes past them (never re-runs).
+set -- \$(python3 \$R/cell_resume.py \$o $5 8 1); seed=\$1; left=\$2
+[ "\$left" = 0 ] && { touch \$cell/ok; exit 0; }
 TREE=\$T bash \$R/run_cell.sh \$CHIP \$cell/cell 480 -- \\
   env TT_BIO_CACHE=\$C BOLTZ_CACHE=\$C HF_HOME=\$C/huggingface \\
   python -c "import atexit, os, runpy, sys; from tt_bio import trimul_tail as TT; atexit.register(lambda: print('WHFUSE_STATS:', {'t2pk': getattr(TT, 'T2PK_STATS', None), 't2pk_why': dict(getattr(TT, 'T2PK_WHY', {})), 't2': getattr(TT, 'T2_STATS', None), 't1': getattr(TT, 'T1_STATS', None)}, flush=True)); sys.argv = sys.argv[1:]; sys.path.insert(0, os.path.dirname(sys.argv[0])); runpy.run_path(sys.argv[0], run_name='__main__')" \\
   \$T/perf/rfd4/fair/run.py --spec $SPEC --weights nvidia/RFD4-Proteina \\
-    --out \$o --part wh --shared-box --max-foreign-cores 60 --batch 1 --batches 8 --max-attempts 8 --seed $5
+    --out \$o --part wh --shared-box --max-foreign-cores 60 --batch 1 --batches \$left --max-attempts \$left --seed \$seed
 r=\$?; [ \$r = 0 ] && { echo \$CHIP > \$o/chip-$1-c$4; touch \$cell/ok; }; exit \$r
 CELL
 }
