@@ -771,7 +771,7 @@ void kernel_main() {
             cb_reserve_back(p_cb, IL);
             for (uint32_t il0 = 0; il0 < IL && !(ABL & 4); il0 += SBW) {
                 tile_regs_acquire();
-                uint32_t i0 = q * Kt;
+                uint32_t i0 = T1WSTREAM ? 0 : q * Kt;
                 uint32_t i1 = il0;
                 for (uint32_t k = 0; k < Kt; ++k, ++i0, i1 += IL)
                     matmul_block(w_cb, xn_cb, i0, i1, 0, true, SBW, 1, Kt);
