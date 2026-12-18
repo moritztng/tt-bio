@@ -6,6 +6,8 @@
 #define REDUCE_OP PoolType::SUM
 #define REDUCE_DIM ReduceDim::REDUCE_ROW
 #define LN_BLK 4
+#define LN_FAST_MEAN 0
+#define LN_FAST_VAR 0
 #include "api/compute/compute_kernel_api.h"
 #include "api/compute/bcast.h"
 #include "api/compute/eltwise_binary.h"
@@ -46,8 +48,6 @@ constexpr uint32_t cb_tmp = tt::CBIndex::c_24;
 constexpr uint32_t cb_amid = tt::CBIndex::c_25;
 constexpr uint32_t cb_act = tt::CBIndex::c_26;
 constexpr uint32_t cb_sw = tt::CBIndex::c_27;
-constexpr uint32_t cb_gt = tt::CBIndex::c_28;
-constexpr uint32_t cb_ab = tt::CBIndex::c_29;
 constexpr uint32_t cb_h = tt::CBIndex::c_30;
 constexpr uint32_t cb_out = tt::CBIndex::c_16;
 
@@ -59,11 +59,10 @@ struct LnCbs {
 
 void kernel_main() {
     const uint32_t nr = get_arg_val<uint32_t>(0);
-
-    cb_wait_front(cb_wo, WO_T);
-    cb_wait_front(cb_w123, W123_T);
-    cb_wait_front(cb_wb2a, WB2A_T);
     if (nr == 0) {
+        cb_wait_front(cb_wo, WO_T);
+        cb_wait_front(cb_w123, W123_T);
+        cb_wait_front(cb_wb2a, WB2A_T);
         cb_pop_front(cb_wo, WO_T);
         cb_pop_front(cb_w123, W123_T);
         cb_pop_front(cb_wb2a, WB2A_T);
@@ -71,10 +70,9 @@ void kernel_main() {
     }
 
     binary_op_init_common(cb_o, cb_g, cb_out);
-    cb_wait_front(cb_scaler, 1);
-    cb_wait_front(cb_eps, 1);
 
     for (uint32_t r = 0; r < nr; ++r) {
+        // 1. og = o * sigmoid(g) (starts immediately on row 0 while wo & w123+wb2a load/mcast!)
         cb_wait_front(cb_o, KT);
         cb_wait_front(cb_g, KT);
         cb_reserve_back(cb_act, KT);
@@ -101,6 +99,11 @@ void kernel_main() {
         cb_pop_front(cb_o, KT);
         cb_pop_front(cb_g, KT);
 
+        if (r == 0) {
+            cb_wait_front(cb_wo, WO_T);
+        }
+
+        // 2. b = og @ wo
         cb_wait_front(cb_act, KT);
         cb_reserve_back(cb_sw, KT);
         reconfig_data_format(cb_act, cb_wo);
@@ -117,6 +120,7 @@ void kernel_main() {
         cb_push_back(cb_sw, KT);
         cb_pop_front(cb_act, KT);
 
+        // 3. a_mid = a + aso * b
         cb_wait_front(cb_aso, KT);
         cb_wait_front(cb_sw, KT);
         ln_prologue::stage<LnCbs, ln_prologue::MUL, 4>(cb_aso, cb_sw, cb_xc);
@@ -142,6 +146,12 @@ void kernel_main() {
         cb_pop_front(cb_a, KT);
         cb_pop_front(cb_xc, KT);
 
+        if (r == 0) {
+            cb_wait_front(cb_scaler, 1);
+            cb_wait_front(cb_eps, 1);
+        }
+
+        // 4. Transition AdaLN
         ln_prologue::row_stats<LnCbs, false>();
         cb_pop_front(cb_mean, 1);
         ln_prologue::stage<LnCbs, ln_prologue::MUL_COL, 4>(cb_xc, cb_rstd, cb_tmp);
@@ -173,70 +183,39 @@ void kernel_main() {
         cb_pop_front(cb_xc, KT);
         cb_pop_front(cb_tsh, KT);
 
+        if (r == 0) {
+            cb_wait_front(cb_w123, W123_T);
+        }
+
+        // 5. In-DST fused w123 + SwiGLU3: compute sw[c]->DST0, ab[c]->DST1, gt[c]->DST2, then SFPU directly!
         cb_wait_front(cb_act, KT);
         cb_reserve_back(cb_h, HT);
-        for (uint32_t half = 0; half < 2; ++half) {
-            const uint32_t off = half * KT;
-            reconfig_data_format(cb_act, cb_w123);
-            pack_reconfig_data_format(cb_sw);
-            mm_init_short(cb_act, cb_w123, 0);
-
-            cb_reserve_back(cb_sw, KT);
+        reconfig_data_format(cb_act, cb_w123);
+        pack_reconfig_data_format(cb_h);
+        mm_init_short(cb_act, cb_w123, 0);
+        MATH((ckernel::sfpu::_dit_ew_sfpu_init_()));
+        for (uint32_t c = 0; c < HT; ++c) {
             tile_regs_acquire();
-            for (uint32_t m = 0; m < KT; ++m)
-                for (uint32_t c = 0; c < KT; ++c)
-                    matmul_tiles(cb_act, cb_w123, m, m * W123_N + off + c, c);
-            tile_regs_commit(); tile_regs_wait();
-            pack_tile_block(0, cb_sw, KT);
-            tile_regs_release();
-            cb_push_back(cb_sw, KT);
-
-            cb_reserve_back(cb_gt, KT);
-            tile_regs_acquire();
-            for (uint32_t m = 0; m < KT; ++m)
-                for (uint32_t c = 0; c < KT; ++c)
-                    matmul_tiles(cb_act, cb_w123, m, m * W123_N + HT + off + c, c);
-            tile_regs_commit(); tile_regs_wait();
-            pack_tile_block(0, cb_gt, KT);
-            tile_regs_release();
-            cb_push_back(cb_gt, KT);
-
-            cb_reserve_back(cb_ab, KT);
-            tile_regs_acquire();
-            for (uint32_t m = 0; m < KT; ++m)
-                for (uint32_t c = 0; c < KT; ++c)
-                    matmul_tiles(cb_act, cb_w123, m, m * W123_N + 2 * HT + off + c, c);
-            tile_regs_commit(); tile_regs_wait();
-            pack_tile_block(0, cb_ab, KT);
-            tile_regs_release();
-            cb_push_back(cb_ab, KT);
-
-            cb_wait_front(cb_sw, KT);
-            cb_wait_front(cb_ab, KT);
-            cb_wait_front(cb_gt, KT);
-            reconfig_data_format_srca(cb_sw);
-            pack_reconfig_data_format(cb_h);
-            init_sfpu(cb_sw, cb_h);
-            MATH((ckernel::sfpu::_dit_ew_sfpu_init_()));
-            copy_tile_to_dst_init_short(cb_sw);
-            for (uint32_t j = 0; j < KT; ++j) {
-                tile_regs_acquire();
-                copy_tile(cb_sw, j, 0);
-                copy_tile(cb_ab, j, 1);
-                copy_tile(cb_gt, j, 2);
-                dit_ew_f32_tile<3, 2, 1>(0);
-                tile_regs_commit();
-                tile_regs_wait();
-                pack_tile(0, cb_h);
-                tile_regs_release();
+            for (uint32_t m = 0; m < KT; ++m) {
+                const uint32_t wb = m * W123_N + c;
+                matmul_tiles(cb_act, cb_w123, m, wb, 0);
+                matmul_tiles(cb_act, cb_w123, m, wb + 2 * HT, 1);
+                matmul_tiles(cb_act, cb_w123, m, wb + HT, 2);
             }
-            cb_pop_front(cb_sw, KT);
-            cb_pop_front(cb_ab, KT);
-            cb_pop_front(cb_gt, KT);
+            dit_ew_f32_tile<3, 2, 1>(0);
+            tile_regs_commit();
+            tile_regs_wait();
+            pack_tile(0, cb_h);
+            tile_regs_release();
         }
         cb_push_back(cb_h, HT);
         cb_pop_front(cb_act, KT);
 
+        if (r == 0) {
+            cb_wait_front(cb_wb2a, WB2A_T);
+        }
+
+        // 6. b_a = h @ wb2a
         cb_wait_front(cb_h, HT);
         cb_reserve_back(cb_act, KT);
         reconfig_data_format(cb_h, cb_wb2a);
@@ -253,6 +232,7 @@ void kernel_main() {
         cb_push_back(cb_act, KT);
         cb_pop_front(cb_h, HT);
 
+        // 7. out = a_mid + tso * b_a
         cb_wait_front(cb_tso, KT);
         cb_wait_front(cb_act, KT);
         ln_prologue::stage<LnCbs, ln_prologue::MUL, 4>(cb_tso, cb_act, cb_xc);

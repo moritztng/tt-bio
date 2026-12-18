@@ -15991,9 +15991,11 @@ class AttentionPairBias(Module):
         ttnn.deallocate(xs)
         g = dev.compute_with_storage_grid_size()
         if lever("atom_sdpa_frame") and not is_wormhole() and qkv.dtype == ttnn.bfloat16:
+            qkv4 = ttnn.reshape(qkv, (B, 1, F, 3 * H * dh))
+            b4 = ttnn.reshape(bias_kvw, (B, H * K, W, Wk)) if B > 1 else bias_kvw
             o = ttnn.allocate_tensor_on_device(ttnn.Shape([B, 1, K * W, H * dh]), ttnn.bfloat16, ttnn.TILE_LAYOUT,
                                                dev, kvw_mc)
-            SG.sdpa(dev, qkv, qkv, qkv, bias_kvw, o, W, Wk, (g.x, g.y), _ATOM_KVW_CKC, dh ** -0.5,
+            SG.sdpa(dev, qkv4, qkv4, qkv4, b4, o, W, Wk, (g.x, g.y), _ATOM_KVW_CKC, dh ** -0.5,
                     atom_frame=(K, Wk, L, H))
             ttnn.deallocate(qkv)
         else:
@@ -19179,8 +19181,8 @@ class DiffusionTransformerLayer(Module):
                 activation=mm_sigmoid(self.compute_kernel_config),
             )
             self._s_o_src = s
-        sc1_raw, sh1 = self.adaln._s_terms(s, large_seq_len)
-        sc2_raw, sh2 = self.transition.adaln._s_terms(s, large_seq_len)
+        sc1_raw, sh1 = self.adaln.s_terms(s, large_seq_len)
+        sc2_raw, sh2 = self.transition.adaln.s_terms(s, large_seq_len)
         if self._adf_memo is None or self._adf_memo_src is not s:
             if self._adf_memo is not None:
                 for t in self._adf_memo:
@@ -19209,7 +19211,8 @@ class DiffusionTransformerLayer(Module):
             B, K, D, L, kvw_mc, self.compute_kernel_config)
         o = ttnn.allocate_tensor_on_device(ttnn.Shape([B, 1, K * W, D]), ttnn.bfloat16, ttnn.TILE_LAYOUT, dev, kvw_mc)
         g = dev.compute_with_storage_grid_size()
-        _sg.sdpa(dev, qkv, qkv, qkv, bias_kvw, o, W, Wk, (g.x, g.y), _ATOM_KVW_CKC, dh ** -0.5,
+        b4 = ttnn.reshape(bias_kvw, (B, H * K, W, Wk)) if B > 1 else bias_kvw
+        _sg.sdpa(dev, qkv, qkv, qkv, b4, o, W, Wk, (g.x, g.y), _ATOM_KVW_CKC, dh ** -0.5,
                  atom_frame=(K, Wk, L, H))
         ttnn.deallocate(qkv)
         out = _adf.post_sdpa_trans(
@@ -20909,6 +20912,25 @@ class OuterProductMean(Module):
             else:
                 depth_parts = [(ttnn.multiply_(acp, scale), bcp, Sc)
                                for acp, bcp, Sc in depth_parts]
+        if (lever("opm_fused") and not is_wormhole() and not ops.taping()
+                and depth_parts is None and not legacy and self.o_bias is not None
+                and jd_order(J, C, D)):
+            from . import opm_fused as _opm_f
+            c_z = int(self.o_weight.shape[-1])
+            b_rep = self._bias_rep(c_z)
+            b_use = ttnn.multiply(b_rep, scale) if self.scale_bias else b_rep
+            ip = residual is not None and bool(residual_inplace) and _pair_inplace(residual, True)
+            out = _opm_f.run(
+                a, b, self.o_weight, b_use, residual, I, J, c_z,
+                compute_kernel_config=self.compute_kernel_config, in_place=ip,
+            )
+            if self.scale_bias:
+                ttnn.deallocate(b_use)
+            if out is not None:
+                ttnn.deallocate(a)
+                ttnn.deallocate(b)
+                return out
+
         # bfp8 operands would make the matmul emit bfp8 too, and z's row-major relayout below then
         # untilizes bfp8: at 256 tokens that program's CBs overflow L1 (1709344 B), and it quantizes
         # z, which nothing asked for. So z stays bf16 whatever the operands are.
@@ -21066,27 +21088,6 @@ class OuterProductMean(Module):
                 ttnn.deallocate(out)
                 out = out_r
             return out
-
-        if (lever("opm_fused") and not is_wormhole() and not ops.taping()
-                and depth_parts is None and not legacy and z_dtype is None
-                and jd_order(J, C, D) and residual is not None):
-            from . import opm_fused as _opm_f
-            c_z = int(self.o_weight.shape[-1])
-            r = ttnn.reshape(residual, tuple(residual.shape)[1:])
-            b_rep = self._bias_rep(c_z)
-            b_use = ttnn.multiply(b_rep, scale) if self.scale_bias else b_rep
-            if _opm_f.eligible(a, b, self.o_weight, b_use, z_in=r) is None:
-                out = _opm_f.opm_fused(
-                    a, b, self.o_weight, b_use, z_in=r, in_place=residual_inplace,
-                    ckc_args=_mm_generic.ckc_args(self.compute_kernel_config),
-                )
-                if self.scale_bias:
-                    ttnn.deallocate(b_use)
-                ttnn.deallocate(a)
-                ttnn.deallocate(b)
-                return ttnn.reshape(out, (1, *out.shape))
-            if self.scale_bias:
-                ttnn.deallocate(b_use)
 
         per_row = C * D * J * 2
         # Blocked past SEQ_LEN_MORE_CHUNKING, or once the whole z is over 1/OPM_WHOLE_DRAM_DEN of
