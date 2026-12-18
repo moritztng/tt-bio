@@ -1,0 +1,569 @@
+{
+ "label": "ins-f",
+ "model": "openfold3",
+ "tree": "/home/ttuser/.coworker/wt/bxf-of3",
+ "size": 512,
+ "target": "cdk2x2",
+ "census": false,
+ "fast": true,
+ "write_pae": false,
+ "trace": null,
+ "ab_trace": false,
+ "ab_attr": null,
+ "ab_lever": null,
+ "ttnn": "0.68.0",
+ "host": "tt-quietbox2",
+ "card": "2",
+ "grid": [
+  11,
+  10
+ ],
+ "recycling_steps": 3,
+ "sampling_steps": 200,
+ "samples": 1,
+ "flags": {
+  "ADALN_S_HOIST": true,
+  "FP32_SOFTMAX_BIAS_HOIST": true,
+  "TRIMUL_TAIL_F1": true,
+  "TRANSPOSE_L1_HEADROOM": 1.25
+ },
+ "started": "2026-12-18T04:16:28+0000",
+ "loadavg": [
+  "7.16",
+  "7.36",
+  "7.02"
+ ],
+ "folds": [
+  {
+   "tag": "warm0",
+   "fold_s": 6.661,
+   "plddt": 0.654927,
+   "conf": {
+    "confidence_score": 0.615461,
+    "ptm": 0.457596,
+    "iptm": 0.0,
+    "complex_plddt": 0.654927
+   },
+   "n_tokens": 512,
+   "n_atoms": 4116,
+   "cif_sha256": {
+    "cdk2x2_512.cif": "d4d01553aeaeaf6b"
+   },
+   "loadavg": [
+    "7.56",
+    "7.44",
+    "7.05"
+   ],
+   "aiclk": {
+    "median": 1337,
+    "min": 1325,
+    "max": 1350,
+    "n": 6
+   }
+  },
+  {
+   "tag": "warm1",
+   "fold_s": 6.722,
+   "plddt": 0.654927,
+   "conf": {
+    "confidence_score": 0.615461,
+    "ptm": 0.457596,
+    "iptm": 0.0,
+    "complex_plddt": 0.654927
+   },
+   "n_tokens": 512,
+   "n_atoms": 4116,
+   "cif_sha256": {
+    "cdk2x2_512.cif": "d4d01553aeaeaf6b"
+   },
+   "loadavg": [
+    "7.36",
+    "7.40",
+    "7.04"
+   ],
+   "aiclk": {
+    "median": 1350,
+    "min": 1306,
+    "max": 1350,
+    "n": 6
+   }
+  },
+  {
+   "tag": "warm2",
+   "fold_s": 6.844,
+   "plddt": 0.654927,
+   "conf": {
+    "confidence_score": 0.615461,
+    "ptm": 0.457596,
+    "iptm": 0.0,
+    "complex_plddt": 0.654927
+   },
+   "n_tokens": 512,
+   "n_atoms": 4116,
+   "cif_sha256": {
+    "cdk2x2_512.cif": "d4d01553aeaeaf6b"
+   },
+   "loadavg": [
+    "7.87",
+    "7.50",
+    "7.08"
+   ],
+   "aiclk": {
+    "median": 1350,
+    "min": 1287,
+    "max": 1350,
+    "n": 6
+   }
+  }
+ ],
+ "cold": {
+  "tag": "cold",
+  "fold_s": 9.63,
+  "plddt": 0.654927,
+  "conf": {
+   "confidence_score": 0.615461,
+   "ptm": 0.457596,
+   "iptm": 0.0,
+   "complex_plddt": 0.654927
+  },
+  "n_tokens": 512,
+  "n_atoms": 4116,
+  "cif_sha256": {
+   "cdk2x2_512.cif": "d4d01553aeaeaf6b"
+  },
+  "loadavg": [
+   "7.22",
+   "7.37",
+   "7.02"
+  ],
+  "aiclk": {
+   "median": 1343,
+   "min": 1312,
+   "max": 1350,
+   "n": 9
+  }
+ },
+ "trace_region_bytes": 67108864,
+ "median_s": 6.722,
+ "spread_s": 0.183,
+ "aiclk_mhz": 1350,
+ "aiclk_min": 1287,
+ "phase_times": [
+  {
+   "host": 1.9573,
+   "device": 7.6482,
+   "transfer": 0.0,
+   "total": 9.6304,
+   "residual": 0.0248,
+   "per_fn": {
+    "tt_bio.main:_read_bio_chains": {
+     "s": 0.0006,
+     "n": 1,
+     "nested": 0
+    },
+    "tt_bio.openfold3_data:resolve_openfold3_msas": {
+     "s": 0.0001,
+     "n": 1,
+     "nested": 0
+    },
+    "tt_bio.openfold3_data:build_openfold3_features": {
+     "s": 1.8971,
+     "n": 1,
+     "nested": 0
+    },
+    "tt_bio.openfold3_data:make_openfold3_msa_features": {
+     "s": 0.0007,
+     "n": 1,
+     "nested": 0
+    },
+    "tt_bio.openfold3_host_prep:derive_block_aux": {
+     "s": 0.0021,
+     "n": 1,
+     "nested": 0
+    },
+    "tt_bio.openfold3_host_prep:dedup_template_slots": {
+     "s": 0.011,
+     "n": 1,
+     "nested": 0
+    },
+    "tt_bio.openfold3_host_prep:derive_template_feat": {
+     "s": 0.0004,
+     "n": 1,
+     "nested": 0
+    },
+    "tt_bio.openfold3_host_prep:ref_atom_embed": {
+     "s": 0.0367,
+     "n": 2,
+     "nested": 1
+    },
+    "tt_bio.openfold3_host_prep:run_input_atom_encoder": {
+     "s": 0.3838,
+     "n": 1,
+     "nested": 0
+    },
+    "model.fold": {
+     "s": 7.2645,
+     "n": 1,
+     "nested": 0
+    },
+    "tt_bio.worker:_write_atom_array_structure": {
+     "s": 0.0266,
+     "n": 1,
+     "nested": 0
+    }
+   }
+  },
+  {
+   "host": 0.3841,
+   "device": 6.2538,
+   "transfer": 0.0,
+   "total": 6.6607,
+   "residual": 0.0227,
+   "per_fn": {
+    "tt_bio.main:_read_bio_chains": {
+     "s": 0.0006,
+     "n": 1,
+     "nested": 0
+    },
+    "tt_bio.openfold3_data:resolve_openfold3_msas": {
+     "s": 0.0002,
+     "n": 1,
+     "nested": 0
+    },
+    "tt_bio.openfold3_data:build_openfold3_features": {
+     "s": 0.3266,
+     "n": 1,
+     "nested": 0
+    },
+    "tt_bio.openfold3_data:make_openfold3_msa_features": {
+     "s": 0.0006,
+     "n": 1,
+     "nested": 0
+    },
+    "tt_bio.openfold3_host_prep:derive_block_aux": {
+     "s": 0.0014,
+     "n": 1,
+     "nested": 0
+    },
+    "tt_bio.openfold3_host_prep:dedup_template_slots": {
+     "s": 0.0118,
+     "n": 1,
+     "nested": 0
+    },
+    "tt_bio.openfold3_host_prep:derive_template_feat": {
+     "s": 0.0005,
+     "n": 1,
+     "nested": 0
+    },
+    "tt_bio.openfold3_host_prep:ref_atom_embed": {
+     "s": 0.0339,
+     "n": 2,
+     "nested": 1
+    },
+    "tt_bio.openfold3_host_prep:run_input_atom_encoder": {
+     "s": 0.1531,
+     "n": 1,
+     "nested": 0
+    },
+    "model.fold": {
+     "s": 6.1007,
+     "n": 1,
+     "nested": 0
+    },
+    "tt_bio.worker:_write_atom_array_structure": {
+     "s": 0.0255,
+     "n": 1,
+     "nested": 0
+    }
+   }
+  },
+  {
+   "host": 0.4065,
+   "device": 6.2917,
+   "transfer": 0.0,
+   "total": 6.7216,
+   "residual": 0.0234,
+   "per_fn": {
+    "tt_bio.main:_read_bio_chains": {
+     "s": 0.0006,
+     "n": 1,
+     "nested": 0
+    },
+    "tt_bio.openfold3_data:resolve_openfold3_msas": {
+     "s": 0.0001,
+     "n": 1,
+     "nested": 0
+    },
+    "tt_bio.openfold3_data:build_openfold3_features": {
+     "s": 0.3488,
+     "n": 1,
+     "nested": 0
+    },
+    "tt_bio.openfold3_data:make_openfold3_msa_features": {
+     "s": 0.0007,
+     "n": 1,
+     "nested": 0
+    },
+    "tt_bio.openfold3_host_prep:derive_block_aux": {
+     "s": 0.0013,
+     "n": 1,
+     "nested": 0
+    },
+    "tt_bio.openfold3_host_prep:dedup_template_slots": {
+     "s": 0.0105,
+     "n": 1,
+     "nested": 0
+    },
+    "tt_bio.openfold3_host_prep:derive_template_feat": {
+     "s": 0.0006,
+     "n": 1,
+     "nested": 0
+    },
+    "tt_bio.openfold3_host_prep:ref_atom_embed": {
+     "s": 0.0368,
+     "n": 2,
+     "nested": 1
+    },
+    "tt_bio.openfold3_host_prep:run_input_atom_encoder": {
+     "s": 0.1532,
+     "n": 1,
+     "nested": 0
+    },
+    "model.fold": {
+     "s": 6.1385,
+     "n": 1,
+     "nested": 0
+    },
+    "tt_bio.worker:_write_atom_array_structure": {
+     "s": 0.0253,
+     "n": 1,
+     "nested": 0
+    }
+   }
+  },
+  {
+   "host": 0.489,
+   "device": 6.3284,
+   "transfer": 0.0,
+   "total": 6.8444,
+   "residual": 0.0271,
+   "per_fn": {
+    "tt_bio.main:_read_bio_chains": {
+     "s": 0.0005,
+     "n": 1,
+     "nested": 0
+    },
+    "tt_bio.openfold3_data:resolve_openfold3_msas": {
+     "s": 0.0001,
+     "n": 1,
+     "nested": 0
+    },
+    "tt_bio.openfold3_data:build_openfold3_features": {
+     "s": 0.4278,
+     "n": 1,
+     "nested": 0
+    },
+    "tt_bio.openfold3_data:make_openfold3_msa_features": {
+     "s": 0.0009,
+     "n": 1,
+     "nested": 0
+    },
+    "tt_bio.openfold3_host_prep:derive_block_aux": {
+     "s": 0.0015,
+     "n": 1,
+     "nested": 0
+    },
+    "tt_bio.openfold3_host_prep:dedup_template_slots": {
+     "s": 0.0112,
+     "n": 1,
+     "nested": 0
+    },
+    "tt_bio.openfold3_host_prep:derive_template_feat": {
+     "s": 0.0005,
+     "n": 1,
+     "nested": 0
+    },
+    "tt_bio.openfold3_host_prep:ref_atom_embed": {
+     "s": 0.0358,
+     "n": 2,
+     "nested": 1
+    },
+    "tt_bio.openfold3_host_prep:run_input_atom_encoder": {
+     "s": 0.1495,
+     "n": 1,
+     "nested": 0
+    },
+    "model.fold": {
+     "s": 6.1789,
+     "n": 1,
+     "nested": 0
+    },
+    "tt_bio.worker:_write_atom_array_structure": {
+     "s": 0.0279,
+     "n": 1,
+     "nested": 0
+    }
+   }
+  }
+ ],
+ "reach": {
+  "adaln_calls": 0,
+  "adaln_with_s_terms": 0,
+  "adaln_s_terms_calls": 0
+ },
+ "kernels": {
+  "triatt_sdpa": {
+   "fwd": {
+    "served": 1760,
+    "declined": 0
+   },
+   "pm_over_l1": []
+  },
+  "trimul_tail": {
+   "fwd": {
+    "served": 0,
+    "declined": 0
+   },
+   "rejects": {
+    "('t1:key=2x4x2', '1x512x512x64')": 64,
+    "('t2:key=2x2', '1x512x512x64')": 64
+   }
+  },
+  "reblock_permute": {
+   "fwd": {
+    "served": 0,
+    "declined": 0
+   },
+   "back": {
+    "served": 96,
+    "declined": 0
+   },
+   "gated": {
+    "served": 128,
+    "declined": 0
+   }
+  },
+  "rfd3_bias": {
+   "fwd": {
+    "served": 0,
+    "declined": 0
+   }
+  },
+  "triatt_ln": {
+   "fwd": {
+    "served": 2512,
+    "declined": 0
+   }
+  }
+ },
+ "trimul_routes": {
+  "gated-move|defer": 64,
+  "t1|defer": 1696
+ },
+ "bmm_res": [
+  1760,
+  0
+ ],
+ "trimul_gout": {
+  "stats": [
+   1760,
+   0
+  ],
+  "rejects": {}
+ },
+ "trimul_tail_sub": {
+  "GIN_MOVE_STATS": [
+   0,
+   0
+  ],
+  "RES_STATS": [
+   0,
+   0
+  ],
+  "T1_STATS": [
+   1696,
+   64
+  ],
+  "T2_STATS": [
+   0,
+   64
+  ],
+  "T2CM_STATS": [
+   1664,
+   0
+  ],
+  "MASK_STATS": [
+   0
+  ]
+ },
+ "latches": {
+  "l1_out": {
+   "served": 160,
+   "refused": 0,
+   "blocked": 0,
+   "declined": 0,
+   "why": []
+  },
+  "transpose_l1": {
+   "served": 80,
+   "refused": 0,
+   "blocked": 0,
+   "declined": 0,
+   "why": []
+  },
+  "bmm_cfg": {
+   "served": 1536,
+   "refused": 0,
+   "blocked": 0,
+   "declined": 0,
+   "why": []
+  },
+  "dit_l1": {
+   "served": 8,
+   "refused": 0,
+   "blocked": 0,
+   "declined": 0,
+   "why": []
+  }
+ },
+ "thresholds": {
+  "_IS_SMALL_GRID": false,
+  "SEQ_LEN_MORE_CHUNKING": 1536,
+  "TRANSITION_BATCH_CHUNKING_THRESHOLD": 1024,
+  "TRANSITION_W_CHUNKING_THRESHOLD": 1024,
+  "TRIANGLE_ATT_CHUNK_SIZE_FAST": 1024,
+  "TRANSITION_W_CHUNK_SIZE": 1024,
+  "TRIANGLE_MULT_L1_MAX_SEQ_FAST": 640,
+  "TRIANGLE_MULT_L1_MAX_SEQ": 352,
+  "SMALL_GRID_SEQ_TILE": 0,
+  "SMALL_GRID_PAIR_TILE_AREA": 0,
+  "SDPA_CHUNK_MAX": 256,
+  "PAIRFORMER_PAD_MULTIPLE": 32,
+  "TRIANGLE_MULT_CHUNK_SIZE": 32
+ },
+ "fp32_softmax_stats": {
+  "calls": 0,
+  "blocked": 0,
+  "blocks": 0,
+  "fused": 0,
+  "unfused": 0,
+  "l1": 0,
+  "l1_blocks": 0,
+  "l1_refused": 0,
+  "l1_cores": 0,
+  "l1_free_retired": 0,
+  "l1_free_walked": 0,
+  "l1_padded_diverged": 0,
+  "dram_narrowed": 0
+ },
+ "addcmul_at_stats": [
+  0,
+  0
+ ],
+ "atom_l1_stats": [
+  16,
+  0
+ ],
+ "fp32_softmax_l1_row_caps": {},
+ "transpose_l1_refused_keys": []
+}

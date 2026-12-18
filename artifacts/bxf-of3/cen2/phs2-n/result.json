@@ -1,0 +1,321 @@
+{
+ "label": "phs2-n",
+ "model": "openfold3",
+ "tree": "/home/ttuser/.coworker/wt/bxf-of3",
+ "size": 512,
+ "target": "cdk2x2",
+ "census": false,
+ "fast": false,
+ "write_pae": false,
+ "trace": null,
+ "ab_trace": false,
+ "ab_attr": null,
+ "ab_lever": null,
+ "ttnn": "0.68.0",
+ "host": "tt-quietbox2",
+ "card": "2",
+ "grid": [
+  11,
+  10
+ ],
+ "recycling_steps": 3,
+ "sampling_steps": 200,
+ "samples": 1,
+ "flags": {
+  "ADALN_S_HOIST": true,
+  "FP32_SOFTMAX_BIAS_HOIST": true,
+  "TRIMUL_TAIL_F1": true,
+  "TRANSPOSE_L1_HEADROOM": 1.25
+ },
+ "started": "2026-12-18T04:11:38+0000",
+ "loadavg": [
+  "6.55",
+  "6.53",
+  "6.70"
+ ],
+ "folds": [
+  {
+   "tag": "warm0",
+   "fold_s": 7.653,
+   "plddt": 0.586165,
+   "conf": {
+    "confidence_score": 0.547009,
+    "ptm": 0.390385,
+    "iptm": 0.0,
+    "complex_plddt": 0.586165
+   },
+   "n_tokens": 512,
+   "n_atoms": 4116,
+   "cif_sha256": {
+    "cdk2x2_512.cif": "924bef520d402973"
+   },
+   "loadavg": [
+    "5.76",
+    "6.36",
+    "6.64"
+   ],
+   "aiclk": {
+    "median": 1331,
+    "min": 1300,
+    "max": 1350,
+    "n": 6
+   },
+   "phases": {
+    "TriangleMultiplication.__call__": 1.267,
+    "TriangleAttention.__call__": 1.845,
+    "Transition.__call__": 0.556,
+    "PairformerLayer.__call__": 3.808,
+    "TemplateEmbedder.__call__": 0.181,
+    "MSAModule.__call__": 0.428,
+    "OF3Trunk.__call__": 4.044,
+    "OF3SampleDiffusion.__call__": 2.593
+   }
+  },
+  {
+   "tag": "warm1",
+   "fold_s": 7.616,
+   "plddt": 0.586165,
+   "conf": {
+    "confidence_score": 0.547009,
+    "ptm": 0.390385,
+    "iptm": 0.0,
+    "complex_plddt": 0.586165
+   },
+   "n_tokens": 512,
+   "n_atoms": 4116,
+   "cif_sha256": {
+    "cdk2x2_512.cif": "924bef520d402973"
+   },
+   "loadavg": [
+    "5.33",
+    "6.25",
+    "6.60"
+   ],
+   "aiclk": {
+    "median": 1331,
+    "min": 1293,
+    "max": 1350,
+    "n": 6
+   },
+   "phases": {
+    "TriangleMultiplication.__call__": 1.278,
+    "TriangleAttention.__call__": 1.856,
+    "Transition.__call__": 0.562,
+    "PairformerLayer.__call__": 3.842,
+    "TemplateEmbedder.__call__": 0.181,
+    "MSAModule.__call__": 0.435,
+    "OF3Trunk.__call__": 4.079,
+    "OF3SampleDiffusion.__call__": 2.567
+   }
+  }
+ ],
+ "cold": {
+  "tag": "cold",
+  "fold_s": 10.367,
+  "plddt": 0.586165,
+  "conf": {
+   "confidence_score": 0.547009,
+   "ptm": 0.390385,
+   "iptm": 0.0,
+   "complex_plddt": 0.586165
+  },
+  "n_tokens": 512,
+  "n_atoms": 4116,
+  "cif_sha256": {
+   "cdk2x2_512.cif": "924bef520d402973"
+  },
+  "loadavg": [
+   "6.00",
+   "6.42",
+   "6.66"
+  ],
+  "aiclk": {
+   "median": 1337,
+   "min": 1293,
+   "max": 1350,
+   "n": 9
+  },
+  "phases": {
+   "TriangleMultiplication.__call__": 1.359,
+   "TriangleAttention.__call__": 2.149,
+   "Transition.__call__": 0.804,
+   "PairformerLayer.__call__": 4.438,
+   "TemplateEmbedder.__call__": 0.52,
+   "MSAModule.__call__": 0.546,
+   "OF3Trunk.__call__": 4.782,
+   "OF3SampleDiffusion.__call__": 2.939
+  }
+ },
+ "trace_region_bytes": 67108864,
+ "median_s": 7.634,
+ "spread_s": 0.037,
+ "aiclk_mhz": 1331.0,
+ "aiclk_min": 1293,
+ "reach": {
+  "adaln_calls": 0,
+  "adaln_with_s_terms": 0,
+  "adaln_s_terms_calls": 0
+ },
+ "kernels": {
+  "triatt_sdpa": {
+   "fwd": {
+    "served": 1320,
+    "declined": 0
+   },
+   "pm_over_l1": []
+  },
+  "trimul_tail": {
+   "fwd": {
+    "served": 0,
+    "declined": 0
+   },
+   "rejects": {
+    "('t1:key=2x4x2', '1x512x512x64')": 48,
+    "('t2:key=2x2', '1x512x512x64')": 48
+   }
+  },
+  "reblock_permute": {
+   "fwd": {
+    "served": 0,
+    "declined": 0
+   },
+   "back": {
+    "served": 72,
+    "declined": 0
+   },
+   "gated": {
+    "served": 96,
+    "declined": 0
+   }
+  },
+  "rfd3_bias": {
+   "fwd": {
+    "served": 0,
+    "declined": 0
+   }
+  },
+  "triatt_ln": {
+   "fwd": {
+    "served": 1272,
+    "declined": 0
+   }
+  }
+ },
+ "trimul_routes": {
+  "gated-move|defer": 48,
+  "t1|defer": 1272
+ },
+ "bmm_res": [
+  1272,
+  0
+ ],
+ "trimul_gout": {
+  "stats": [
+   1320,
+   0
+  ],
+  "rejects": {}
+ },
+ "trimul_tail_sub": {
+  "GIN_MOVE_STATS": [
+   0,
+   0
+  ],
+  "RES_STATS": [
+   0,
+   0
+  ],
+  "T1_STATS": [
+   1272,
+   48
+  ],
+  "T2_STATS": [
+   0,
+   48
+  ],
+  "T2CM_STATS": [
+   1248,
+   0
+  ],
+  "MASK_STATS": [
+   0
+  ]
+ },
+ "latches": {
+  "l1_out": {
+   "served": 120,
+   "refused": 0,
+   "blocked": 0,
+   "declined": 0,
+   "why": []
+  },
+  "narrow_l1_out": {
+   "served": 612,
+   "refused": 0,
+   "blocked": 0,
+   "declined": 0,
+   "why": []
+  },
+  "transpose_l1": {
+   "served": 60,
+   "refused": 0,
+   "blocked": 0,
+   "declined": 0,
+   "why": []
+  },
+  "bmm_cfg": {
+   "served": 1152,
+   "refused": 0,
+   "blocked": 0,
+   "declined": 0,
+   "why": []
+  },
+  "dit_l1": {
+   "served": 6,
+   "refused": 0,
+   "blocked": 0,
+   "declined": 0,
+   "why": []
+  }
+ },
+ "thresholds": {
+  "_IS_SMALL_GRID": false,
+  "SEQ_LEN_MORE_CHUNKING": 1536,
+  "TRANSITION_BATCH_CHUNKING_THRESHOLD": 1024,
+  "TRANSITION_W_CHUNKING_THRESHOLD": 1024,
+  "TRIANGLE_ATT_CHUNK_SIZE_FAST": 1024,
+  "TRANSITION_W_CHUNK_SIZE": 1024,
+  "TRIANGLE_MULT_L1_MAX_SEQ_FAST": 640,
+  "TRIANGLE_MULT_L1_MAX_SEQ": 352,
+  "SMALL_GRID_SEQ_TILE": 0,
+  "SMALL_GRID_PAIR_TILE_AREA": 0,
+  "SDPA_CHUNK_MAX": 256,
+  "PAIRFORMER_PAD_MULTIPLE": 32,
+  "TRIANGLE_MULT_CHUNK_SIZE": 32
+ },
+ "fp32_softmax_stats": {
+  "calls": 0,
+  "blocked": 0,
+  "blocks": 0,
+  "fused": 0,
+  "unfused": 0,
+  "l1": 0,
+  "l1_blocks": 0,
+  "l1_refused": 0,
+  "l1_cores": 0,
+  "l1_free_retired": 0,
+  "l1_free_walked": 0,
+  "l1_padded_diverged": 0,
+  "dram_narrowed": 0
+ },
+ "addcmul_at_stats": [
+  0,
+  0
+ ],
+ "atom_l1_stats": [
+  12,
+  0
+ ],
+ "fp32_softmax_l1_row_caps": {},
+ "transpose_l1_refused_keys": []
+}
