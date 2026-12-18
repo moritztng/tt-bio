@@ -1316,3 +1316,30 @@ def test_a_cell_done_on_a_galaxy_that_went_back_to_japanfold_is_not_run_again(tm
     L = json.loads(led.read_text()); L[c["key"]]["hash"] = "changed"; led.write_text(json.dumps(L)); box.queue.clear()
     run(tmp_path)   # the row changed the cell: the old result no longer counts
     assert c["name"] in box.queue
+
+
+def test_a_bh_waiter_holds_a_book_window_while_running_and_drops_it_on_exit(tmp_path):
+    # 12-18 qb2: flx4-referee stopped a feed job that opened chip 1 with no book.py window in a gap after a release
+    sh = _place_bh(tmp_path, [5], "python3 ~/spd/feed/book.py active $CHIP; cat ~/spd/feed/windows.tsv\n", name="4-bk.sh")
+    assert Path(f"{sh}.end").read_text().strip() == "0"
+    log = Path(f"{sh}.log").read_text().splitlines()
+    assert log[0].strip() == "feed:4-bk", log
+    assert any("\tfeed:4-bk\t5\tspd-feed" in line for line in log[1:]), log
+    assert "feed:4-bk" not in (tmp_path / "spd/feed/windows.tsv").read_text()
+
+
+def test_probe_drops_orphaned_feed_booking_of_a_dead_job(tmp_path):
+    now = int(time.time())
+    j = tmp_path / "spd/feed/jobs"; j.mkdir(parents=True)
+    (j / "4-live.sh").write_text(""); (j / "4-live.sh.pid").write_text(str(os.getpid()))
+    (j / "4-done.sh").write_text(""); (j / "4-done.sh.pid").write_text(str(os.getpid())); (j / "4-done.sh.end").write_text("0\n")
+    _book(tmp_path, (now - 10, now + 3600, "feed:4-live", "5"),
+          (now - 10, now + 3600, "feed:4-done", "6"),
+          (now - 10, now + 3600, "feed:4-dead", "7"))
+    a = {"kind": "bh", "cards": [], "sweep": False, "paths": [], "outdirs": {}, "book": feed.BOOK}
+    r = subprocess.run([sys.executable, "-c", feed.PROBE], input=json.dumps(a) + "\n", capture_output=True, text=True,
+                       env=dict(os.environ, HOME=str(tmp_path), TT_SYSFS=str(tmp_path / "sys")), check=True)
+    assert sorted(json.loads(r.stdout)["unbooked"]) == ["feed:4-dead", "feed:4-done"]
+    w = (tmp_path / "spd/feed/windows.tsv").read_text()
+    assert "feed:4-live" in w and "feed:4-done" not in w and "feed:4-dead" not in w
+
