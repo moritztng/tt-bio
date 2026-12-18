@@ -1176,7 +1176,7 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
            "dit_mmgate", "triatt_tail_t_pipe", "apb_sdpa", "apb_qkvf", "triatt_stream", "triatt_pack_grid", "triatt_tail_pg",
            "pwa_heads", "pwa_mm_hifi3", "pair_recycle", "triatt_sdpa_tail",
            "pair_ln", "pair_ln_hm", "apb_qkvf_bf16", "dit_w8", "dit_qkvf_h2",
-           "dit_ew_f32", "dit_sparse_a2t", "dit_cond_sh8", "atom_trans_gres", "pair_trans_pb", "pair_trans_pb_lofi", "diff_lanes", "dit_sig_bf16", "dit_sig_cons", "dit_gres_m2", "dit_act_l1_tok")
+           "dit_ew_f32", "dit_sparse_a2t", "dit_cond_sh8", "atom_trans_gres", "pair_trans_pb", "pair_trans_pb_lofi", "diff_lanes", "dit_sig_bf16", "dit_sig_cons", "dit_gres_m2", "dit_act_l1_tok", "dit_cond_l1_b1")
 # Named but in no shared mode set until their fold grade puts them in one. ESMFold2's own --fast set
 # (esmfold2_runtime.LEVERS_FAST) names trimul_b8in and the ef2_* switches, graded on ESMFold2's fold. AF2 names
 # triatt_tail_bias and pair_mm in its own set: graded on AF2-IG only, and each would reach any other
@@ -1217,7 +1217,7 @@ UNGRADED_LEVERS = frozenset({"atom_mod", "triatt_tail_pg", "trimul_t1b8_near", "
                              "dit_mmgate", "triatt_tail_t_pipe", "apb_sdpa", "apb_qkvf", "triatt_stream", "triatt_pack_grid", "pair_recycle",
                              "dit_cond_l1", "dit_act_l1", "pair_ln", "pair_ln_hm", "apb_qkvf_bf16", "dit_w8", "dit_qkvf_h2",
                              "dit_ew_f32", "dit_sparse_a2t", "dit_cond_sh8", "atom_trans_gres", "pair_trans_pb", "pair_trans_pb_lofi",
-                             "diff_lanes", "dit_sig_bf16", "dit_sig_cons", "dit_gres_m2", "dit_act_l1_tok"})
+                             "diff_lanes", "dit_sig_bf16", "dit_sig_cons", "dit_gres_m2", "dit_act_l1_tok", "dit_cond_l1_b1"})
 # trimul_gin is fast-only. Fast grade (fast vs fast+trimul_gin, Wormhole, 9DBP/9W89/9W8A, 21 paired folds)
 # PASS: docking 5/21 -> 9/21, every CI covers 0 or sits on the better side. Normal grade against stack6
 # (23 paired folds) FAIL on dockq, lddt_ca and irmsd. The loss is two 9W8A cold folds, where stack6 lands
@@ -19161,6 +19161,8 @@ class DiffusionTransformer(Module):
         # the interleaved A/B selects its arm, finds `"w" not in self._cond_cache` and builds on demand.
         if _B2_DIT_COND_HOIST and not atom_level:
             self._cond_weights()
+            if lever("dit_cond_l1_b1") and not is_wormhole() and len(self.layers) % 6 == 0:
+                self._cond_weights_chunks(6)
 
     def mark_hifi2_site(self):
         """Put this token DiT and every module under it on dit_hifi2 (`Module.compute_kernel_config`).
@@ -19341,6 +19343,73 @@ class DiffusionTransformer(Module):
             per_core_M=per_m, per_core_N=per_n, transpose_mcast=False,
         )
 
+    def _cond_weights_chunks(self, g: int):
+        """`dit_cond_l1_b1`: per-chunk `(scale w, b, shift w, gate w, b)` concatenated over `g` consecutive layers."""
+        key = ("wch", g)
+        if key not in self._cond_cache:
+            dt = _dtype(ttnn.bfloat16)
+            up = lambda t: ttnn.from_torch(t, layout=ttnn.TILE_LAYOUT, device=self.device, dtype=dt)
+            chunks = []
+            for i0 in range(0, len(self.layers), g):
+                sw, sb, bw, ow, ob = [], [], [], [], []
+                for layer in self.layers[i0:i0 + g]:
+                    for ad in (layer.adaln, layer.transition.adaln):
+                        scale_w, scale_b, bias_w = ad.folded_weights()
+                        sw.append(scale_w)
+                        sb.append(scale_b)
+                        bw.append(bias_w)
+                    ow.append(layer.weights["output_projection_linear.weight"].t())
+                    ob.append(layer.weights["output_projection_linear.bias"])
+                    ow.append(layer.transition.weights["output_projection.0.weight"].t())
+                    ob.append(layer.transition.weights["output_projection.0.bias"])
+                chunks.append((up(torch.cat(sw, -1)), up(torch.cat(sb, -1)), up(torch.cat(bw, -1)),
+                               up(torch.cat(ow, -1)), up(torch.cat(ob, -1))))
+            self._cond_cache[key] = chunks
+        return self._cond_cache[key]
+
+    def _cond_l1_b1_cfg(self, a, s, shoist, grid):
+        """`dit_cond_l1_b1`: chunked L1 conditioning `(G, ProgramConfig)` at `in0_block_w=2` (bit-exact to
+        ttnn's wide hoisted conditioning) for single-sample token DiT, keeping all 3 conditioning streams in L1."""
+        if not (_B2_DIT_COND_HOIST and not self.atom_level and lever("dit_cond_l1_b1")
+                and not is_wormhole() and not ops.taping() and shoist and not grid
+                and lever("dit_sig_cons") and lever("adaln_at") and lever("dit_sig_bf16")
+                and s.dtype == ttnn.bfloat16 and a.dtype == ttnn.bfloat16
+                and len(s.shape) == 3 and int(s.shape[0]) == 1 and _ln_split.can_adaln(a)):
+            return None
+        mt = int(s.padded_shape[-2]) // 32
+        kt = int(s.padded_shape[-1]) // 32
+        if mt > 64 or mt % 8 != 0 or kt % 2 != 0 or (2 * self.dim) % 32 != 0:
+            return None
+        gs = self.device.compute_with_storage_grid_size()
+        gx, gy = int(gs.x), 8
+        if int(gs.y) < gy:
+            return None
+        pm = mt // gy
+        n_layers = len(self.layers)
+        one_layer_bytes = _padded_bytes(tuple(s.shape)[:-1] + (2 * self.dim,), 2)
+        for g in (6, 4, 3, 2):
+            if n_layers % g != 0:
+                continue
+            if not _l1_fits(3 * g * one_layer_bytes, 2.0, _DIT_L1_RESERVE):
+                continue
+            nt = (g * 2 * self.dim) // 32
+            pn_min = -(-nt // gx)
+            sb_w = next((d for d in (4, 3, 2) if pn_min % d == 0), None)
+            if sb_w is not None:
+                pn = pn_min
+            else:
+                sb_w = next((d for d in (4, 3, 2, 1) if ((pn_min + d - 1) // d) * d <= pn_min + 2), 1)
+                pn = ((pn_min + sb_w - 1) // sb_w) * sb_w
+            if pm * pn * 4096 + (pm + pn) * 2 * 2 * 2048 > 512 * 1024:
+                continue
+            cfg = ttnn.MatmulMultiCoreReuseMultiCastProgramConfig(
+                compute_with_storage_grid_size=ttnn.CoreCoord(gx, gy),
+                in0_block_w=2, out_subblock_h=1, out_subblock_w=sb_w,
+                per_core_M=pm, per_core_N=pn, transpose_mcast=False,
+            )
+            return g, cfg
+        return None
+
     def __call__(
         self,
         a: ttnn.Tensor,
@@ -19353,13 +19422,22 @@ class DiffusionTransformer(Module):
         """`steps`: `(cond_steps(s) of several steps, this step's row block)`, read in place instead of `s`."""
         # L8. One layer_norm and two concatenated matmuls in place of the 24 layers' own 144
         # projections and 48 layer_norms. Read at call time so an interleaved A/B can flip it.
-        cond_all = jit = cond_l1 = None
+        cond_all = jit = cond_l1 = cond_ch = None
         sc_cons = False
         jcat = False
         shoist = lever("dit_shoist") and (_B2_ADALN_ADDCMUL or lever("adaln_mod"))
         l1_cfg = self._cond_l1_cfg(s) if steps is None else None
+        ch_cfg = self._cond_l1_b1_cfg(a, s, shoist, self._cond_grid()) if (steps is None and l1_cfg is None) else None
         if steps is not None:
             pass  # the terms arrive computed, as row blocks of several steps
+        elif ch_cfg is not None:
+            ch_g, ch_pc = ch_cfg
+            cond_ch = (
+                ch_g, ch_pc, self._cond_weights_chunks(ch_g), self._cond_ckc(),
+                ttnn.layer_norm(s, epsilon=1e-5, compute_kernel_config=self.compute_kernel_config,
+                                memory_config=ttnn.L1_MEMORY_CONFIG),
+                [None, None, None], [-1],
+            )
         elif l1_cfg is not None:
             # dit_cond_l1: wide batched token DiT (M > 64 tiles) projects each layer's [D, 2D] scale/shift/gate
             # straight into L1 at kb=2 + exact sigmoid, avoiding three 302 MB DRAM round-trips per step.
@@ -19426,6 +19504,30 @@ class DiffusionTransformer(Module):
                 w = lambda t, j: _ColWin(t, j * d, d, row)  # noqa: E731
                 return (_SigTerms((w(sc, 0), w(sh, 0))), w(so, 0),
                         _SigTerms((w(sc, 1), w(sh, 1))), w(so, 1)), ()
+            if cond_ch is not None:
+                ch_g, ch_pc, wch, ckc, s_hat_l1, ch_live, ch_idx = cond_ch
+                ci, loc = divmod(i, ch_g)
+                if ci != ch_idx[0]:
+                    for k in range(3):
+                        if ch_live[k] is not None:
+                            ttnn.deallocate(ch_live[k])
+                            ch_live[k] = None
+                    sw, sb, bw, ow, ob = wch[ci]
+                    mc = ttnn.L1_MEMORY_CONFIG
+                    sc_c = ttnn.linear(s_hat_l1, sw, bias=sb, compute_kernel_config=ckc, program_config=ch_pc, memory_config=mc)
+                    sh_c = ttnn.linear(s_hat_l1, bw, compute_kernel_config=ckc, program_config=ch_pc, memory_config=mc)
+                    so_c = ttnn.linear(s, ow, bias=ob, compute_kernel_config=ckc, program_config=ch_pc, memory_config=mc)
+                    so_s = _sig_bf16.sigmoid(so_c, in_place=True, depth=8)
+                    if so_s is None:
+                        so_s = ttnn.sigmoid(so_c, memory_config=mc)
+                        ttnn.deallocate(so_c)
+                    ch_live[:] = [sc_c, sh_c, so_s]
+                    ch_idx[0] = ci
+                sc_c, sh_c, so_s = ch_live
+                w = lambda t, j: _ColWin(t, (2 * loc + j) * d, d)  # noqa: E731
+                ws = lambda t, j: _SigColWin(t, (2 * loc + j) * d, d)  # noqa: E731
+                return (_SigTerms((ws(sc_c, 0), w(sh_c, 0))), w(so_s, 0),
+                        _SigTerms((ws(sc_c, 1), w(sh_c, 1))), w(so_s, 1)), ()
             if cond_l1 is not None:
                 s_hat, wp, ckc, cfg, sh_cfg = cond_l1
                 sw, sb, bw, ow, ob = wp[i]
@@ -19530,6 +19632,11 @@ class DiffusionTransformer(Module):
                 dram_peak(self._peak_tag(a))
             return a
         finally:
+            if cond_ch is not None:
+                for t in cond_ch[5]:
+                    if t is not None:
+                        ttnn.deallocate(t)
+                ttnn.deallocate(cond_ch[4])
             if cond_l1 is not None:
                 ttnn.deallocate(cond_l1[0])
             if jit is not None:
