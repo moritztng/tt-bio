@@ -70,6 +70,8 @@ def main():
     state.pfn = noop
     dev = state.model.device
 
+    if a.no_cache_clear:
+        T.program_cache_for = lambda *x, **k: None
     rec = {}
     shapes = {}
 
@@ -113,6 +115,8 @@ def main():
                       (T, "program_cache_for")):
         if getattr(mod, attr, None) is None:
             continue
+        if attr == "program_cache_for" and a.no_cache_clear:
+            continue          # bracketing it would re-arm the clear inside the measured pass
         patched.append((mod, attr, getattr(mod, attr)))
     patched.append((TR, "msa_embed", TR.msa_embed))
     m = state.model
@@ -146,8 +150,6 @@ def main():
         for x in trunk_parts:
             setattr(trunk_obj, x, saved_part[x])
 
-    if a.no_cache_clear:
-        T.program_cache_for = lambda *x, **k: None
     out = {"tree": str(tree), "no_cache_clear": bool(a.no_cache_clear), "fast": a.fast, "samples": a.samples, "inputs": names,
            "host": os.uname().nodename, "card": os.environ.get("TT_VISIBLE_DEVICES"),
            "levers": os.environ.get("TT_BIO_LEVERS", ""), "bucket": os.environ.get("OF3_ATOM_BUCKET", ""), "max_msa_seqs": cfg["max_msa_seqs"],
