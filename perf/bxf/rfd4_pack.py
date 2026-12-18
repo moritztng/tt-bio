@@ -35,7 +35,14 @@ SPEC = "perf/dsfix/fixtures/rfd4_S336.yaml"
 SEED = 42
 
 #: tag -> (designs a `design()` call, heads on the card). `page` is the cell as the gapboard runs it.
-PACKS = {"page": (1, False), "pageh": (1, True), "b4": (4, False), "b4h": (4, True)}
+#: `b4` is one trunk batch (`auto_width(336) = 4`). `b8` and `b16` ask one call for more designs than a
+#: batch holds, which is how the engine turns them into LANES: `design()` splits them into
+#: `auto_width`-wide trajectories and `sampler.run_lanes` runs one lane's host work while another
+#: lane's trunk call is on the card. `b16` is the fleet's own job cap at this size
+#: (`job_batch(336)[1] == 4 * auto_width`). The lane packs leave `heads_on_card` off: the lane driver
+#: keeps the heads on the host by construction, and pass 2 priced the card heads at nothing anyway.
+PACKS = {"page": (1, False), "pageh": (1, True), "b4": (4, False), "b4h": (4, True),
+         "b8": (8, False), "b16": (16, False)}
 
 #: Levers `--ab-lever` cannot flip, because the trunk reads them when it is BUILT (the pair stream's
 #: stored dtype, the recycle program, the bias form, the trace capture), not when it is called. An A/B
@@ -205,6 +212,7 @@ def main():
                "wall_s": round(wall, 3), "s_per_design": round(wall / a.designs, 4),
                "card_s_per_design": round(sum(card_s) / a.designs, 4),
                "widths": sorted(set(widths)),
+               "lanes_per_call": per_call // max(1, min(widths)) if widths else None,
                "passes_per_design": (engine.trunk.counted["passes"] - before) / a.designs,
                "aiclk_mhz": cs.get("median"), "aiclk_min_mhz": cs.get("min"), "aiclk_samples": cs.get("n", 0),
                "watts_median": round(pw[len(pw) // 2], 1) if pw else None,
