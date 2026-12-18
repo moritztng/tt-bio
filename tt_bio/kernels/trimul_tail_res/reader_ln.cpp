@@ -92,7 +92,7 @@ void kernel_main() {
         w = get_write_ptr(beta_cb);
         for (uint32_t t = 0; t < Kt; ++t, w += tv) noc_async_read_page(t, bt, w);
         noc_async_read_barrier();
-#ifdef T2_LN_FUSED
+#if defined(T2_LN_FUSED) && (T2_LN_FUSED & 2)
         // Replicate row 0 of each bf16 gamma / beta tile across all 32 rows once so compute's
         // fused in-DEST Phase 4 applies * gamma + beta with BroadcastType::NONE (DEST_TO_SRCB).
         auto bcast_row0_bf16 = [](uint32_t base_addr, uint32_t ntiles) {
