@@ -2694,13 +2694,25 @@ def _build_t1(x, ln_w, ln_b, wpT, wgT, wgo, outs, grid, ckc, mask, eps, il, nb, 
         splits = [(c, nu // ncores + (c < nu % ncores)) for c in range(ncores)]
     else:
         splits = t1_split(nu, ncores, pair=(b8 or b8b) and il == 8)
-    max_n = max((n for _, n in splits), default=0)
-    for c, (u0, n) in enumerate(splits):
-        cx, cy = c % gx, c // gx
-        rd[cx][cy] = [u0, n] + ([int(c == 0)] if mcast else []) + ([max_n] if wstream else [])
-        wr[cx][cy] = [u0, n]
-        cp[cx][cy] = [n]
-    mc, sems = _mcast_args(x.device(), gx, gy) if mcast else ([], [])
+    if wstream and mcast:
+        row_max = [max((splits[cy * gx + cx][1] for cx in range(gx) if cy * gx + cx < len(splits)), default=0)
+                   for cy in range(gy)]
+        row_py = [x.device().worker_core_from_logical_core(ttnn.CoreCoord(0, cy)).y for cy in range(gy)]
+        for c, (u0, n) in enumerate(splits):
+            cx, cy = c % gx, c // gx
+            rd[cx][cy] = [u0, n, int(cx == 0), row_max[cy], row_py[cy]]
+            wr[cx][cy] = [u0, n]
+            cp[cx][cy] = [n]
+        mc, sems = _mcast_args(x.device(), gx, gy)
+        mc[4] = gx
+    else:
+        max_n = max((n for _, n in splits), default=0)
+        for c, (u0, n) in enumerate(splits):
+            cx, cy = c % gx, c // gx
+            rd[cx][cy] = [u0, n] + ([int(c == 0)] if mcast else []) + ([max_n] if wstream else [])
+            wr[cx][cy] = [u0, n]
+            cp[cx][cy] = [n]
+        mc, sems = _mcast_args(x.device(), gx, gy) if mcast else ([], [])
     # 1/K as a packed bf16 pair (exact for K a power of two) and eps as fp32 bits, as T2 has them.
     inv = struct.unpack("<I", struct.pack("<f", 1.0 / shp[-1]))[0] >> 16
     eps_bits = struct.unpack("<I", struct.pack("<f", float(eps)))[0]
@@ -2953,7 +2965,7 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
             if cb + share * len(l1_out) > _free_l1(device):
                 raise ValueError(f"T1 placement exceeds free L1: {cb=} {share=}")
     mc = _t1_knob(T1_MCAST, pkey, 0)
-    mcast = (grid[0] * grid[1] > 1) if wstream else (
+    mcast = (grid[0] > 1) if wstream else (
         bool(mc) and (mc != 2 or split) and grid[0] * grid[1] > 1 and S <= T1_MCAST_SMAX.get(pkey, S))
 
     def alloc(s, dt=ttnn.bfloat16, role=None):
