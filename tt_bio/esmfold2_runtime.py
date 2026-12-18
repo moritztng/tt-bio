@@ -2111,7 +2111,18 @@ _BH_FAST_EXTRA = ("+ws_lut2+ws_psilu+trimul_bres_hifi2+trimul_t1b8+trimul_t1b8_i
 # it wrote the same CIF digest as the arm before it.
 # Galaxy .33 chip 21, ESMFold2-Fast --normal 512 aa, warm median of 4, base bracket 7.103/6.793 s, AICLK
 # 1331-1350 in-fold: 4.897 s, 1.419x, pLDDT 0.9164 against the base's 0.9172.
-_BH_NORMAL_EXTRA = ("+ef2_conf_flat+trimul_t2_psig+trimul_sig_lut2+dit_shoist+dit_w8+dit_hifi2"
+# trimul_sig_lut2 is the one lever this set does NOT take, and the fast set keeps it. The first version of
+# this set carried it and failed the normal grade on both accuracy sets (pLDDT -0.0089, CI [-0.0130,
+# -0.0049], bar 0.005), while the same group passed both sets in fast mode, where the bar is a flat 0.03.
+# A leave-one-out screen on the three complexes that dropped most (11 arms, Galaxy .33 chips 18/19/21,
+# 3 complexes x 5 seeds an arm, pLDDT read straight out of bench.jsonl) priced every candidate against
+# main's set: of the -0.0178 the group costs on that panel, trimul_sig_lut2 alone is +0.0114 of it, the
+# DiT group +0.0076, trimul_t1g8 +0.0048, the knob block +0.0019, and the bfp8 T1 gather pair is -0.0028,
+# i.e. it CARRIES accuracy and removing it would hurt. Dropping trimul_sig_lut2 is also nearly free: on
+# the serving path in normal mode the group reads 1.219x, dropping trimul_t1g8 costs 0.55 s of that and
+# the knob block another 0.57 s, so cutting either of those would hand back the whole win for 0.002 of
+# pLDDT. One lever out, the rest stay.
+_BH_NORMAL_EXTRA = ("+ef2_conf_flat+trimul_t2_psig+dit_shoist+dit_w8+dit_hifi2"
                     "+adaln_at+dit_gres+dit_gres_n3+dit_gres_m2+dit_shoist_mm"
                     "+ws_lut2+trimul_t1b8+trimul_t1b8_il16+trimul_t1g8+trimul_bres_hifi2")
 
