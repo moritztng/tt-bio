@@ -143,12 +143,17 @@ void kernel_main() {
             }
         }
 
-        // 3. Single-pass fused epilogue: out = (x * rstd) * sigmoid(g) + beta -> cb_out (bf16)
+        // 3. Single-pass fused epilogue: out = (x * rstd) * phi(g) + beta -> cb_out (bf16)
         cb_wait_front(cb_rstd, 1);
         cb_wait_front(cb_g, KT_LOCAL);
         cb_wait_front(cb_b, KT_LOCAL);
         pack_reconfig_data_format(cb_out);
+#ifdef PRE_SIGMOID
+        constexpr bool kPreSigmoid = true;
+#else
+        constexpr bool kPreSigmoid = false;
         rms_adaln_sfpu_init();
+#endif
         for (uint32_t k0 = 0; k0 < KT_LOCAL; k0 += BLK2) {
             const uint32_t m = (KT_LOCAL - k0 < BLK2) ? (KT_LOCAL - k0) : BLK2;
             cb_reserve_back(cb_out, m);
@@ -161,11 +166,11 @@ void kernel_main() {
             reconfig_data_format_srca(cb_g);
             copy_tile_to_dst_init_short(cb_g);
             for (uint32_t j = 0; j < m; ++j) {
-                copy_tile(cb_g, k0 + j, 3 * j + 1);  // DST[1], DST[4] = g
+                copy_tile(cb_g, k0 + j, 3 * j + 1);  // DST[1], DST[4] = g (or sigmoid(g))
                 copy_tile(cb_b, k0 + j, 3 * j + 2);  // DST[2], DST[5] = beta
             }
             for (uint32_t j = 0; j < m; ++j) {
-                rms_adaln_fwd_sfpu_tile(3 * j);
+                rms_adaln_fwd_sfpu_tile<kPreSigmoid>(3 * j);
             }
             tile_regs_commit();
             tile_regs_wait();

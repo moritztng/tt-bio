@@ -224,18 +224,20 @@ def _acc_args(t) -> list[int]:
     return list(ttnn.TensorAccessorArgs(t).get_compile_time_args())
 
 
-def _build_fwd(x, h, g, mask, y, lo, *, use_sigmoid: bool, bcast_g: bool, nt: int, wt: int):
+def _build_fwd(x, h, g, mask, y, lo, *, use_sigmoid: bool, bcast_g: int, nt: int, wt: int):
     dev = h.device()
     has_res = x is not None
     masked = mask is not None
     dual = lo is not None
     rne_y = (y.dtype == ttnn.bfloat16)
     num_tiles = _tile_count(h)
+    bcast_mode = int(bcast_g)
+    bcast_compute = int(bcast_mode == 1)
 
     core_grid, genq_ct, rd_rt, cp_rt, wr_rt = _make_split(dev, num_tiles)
 
     reader_ct = (
-        [GRAN, int(has_res), int(masked), int(bcast_g), wt, nt]
+        [GRAN, int(has_res), int(masked), bcast_mode, wt, nt]
         + _acc_args(h)
         + _acc_args(g)
         + _acc_args(x if has_res else h)
@@ -243,13 +245,13 @@ def _build_fwd(x, h, g, mask, y, lo, *, use_sigmoid: bool, bcast_g: bool, nt: in
         + genq_ct
     )
     writer_ct = (
-        [GRAN, int(dual), int(masked or bcast_g), wt]
+        [GRAN, int(dual), int(masked or bcast_compute), wt]
         + _acc_args(y)
         + _acc_args(lo if dual else y)
         + genq_ct
     )
     compute_ct = (
-        [GRAN, int(has_res), int(dual), int(use_sigmoid), int(masked), int(bcast_g), int(rne_y), wt]
+        [GRAN, int(has_res), int(dual), int(use_sigmoid), int(masked), bcast_compute, int(rne_y), wt]
         + genq_ct
     )
 
@@ -264,10 +266,11 @@ def _build_fwd(x, h, g, mask, y, lo, *, use_sigmoid: bool, bcast_g: bool, nt: in
         cfg.unpack_to_dest_mode = modes
 
     src = ttnn.KernelDescriptor.SourceType.FILE_PATH
+    n_common_r = 8 if bcast_mode == 2 else 4
     reader = ttnn.KernelDescriptor(
         kernel_source=str(KERNEL_DIR / "reader_fwd.cpp"), source_type=src,
         core_ranges=core_grid, compile_time_args=reader_ct, runtime_args=rd_rt,
-        common_runtime_args=[0, 0, 0, 0], config=ttnn.ReaderConfigDescriptor(),
+        common_runtime_args=[0] * n_common_r, config=ttnn.ReaderConfigDescriptor(),
     )
     writer = ttnn.KernelDescriptor(
         kernel_source=str(KERNEL_DIR / "writer_fwd.cpp"), source_type=src,
@@ -289,7 +292,7 @@ def _build_fwd(x, h, g, mask, y, lo, *, use_sigmoid: bool, bcast_g: bool, nt: in
         cbs.append(_cb(_F_X_CB, 2 * GRAN, x.dtype, core_grid))
     if masked:
         cbs.append(_cb(_F_M_CB, 2, ttnn.bfloat16, core_grid))
-    if bcast_g:
+    if bcast_compute:
         cbs.append(_cb(_F_ONES_CB, 1, ttnn.bfloat16, core_grid))
     if dual:
         cbs.append(_cb(_F_LO_CB, 2 * GRAN, ttnn.bfloat16, core_grid))
@@ -686,6 +689,99 @@ def gate_res(x, h, g, *, mask=None, use_sigmoid: bool = True, res_dtype=None, lo
         return None
     dual = (x is not None and x.dtype == ttnn.float32 and low_dtype == ttnn.bfloat16)
     res = gate_res_fwd(x, h, g, mask=mask, use_sigmoid=use_sigmoid, dual=dual)
+    if res is None:
+        return None
+    if dual:
+        return res
+    if low_dtype is not None and x is not None and x.dtype == low_dtype:
+        return res, res
+    return res
+
+
+def gate_res_fwd_packed(x, h, g_packed, *, row_base: int = 0, row_stride: int = 1, col_off: int = 0,
+                        use_sigmoid: bool = False, dual: bool = False):
+    """Fused forward reading tile-broadcast gate `g_packed` (`[U, 32, total_D]`, all 32 rows equal)."""
+    if not GATE_RES_FUSED or _ops.taping():
+        return None
+    if h.dtype != ttnn.bfloat16 or g_packed.dtype != ttnn.bfloat16:
+        return None
+    if not _is_interleaved_tile(h) or not _is_interleaved_tile(g_packed):
+        return None
+    hd = _dims_3d(h.shape)
+    hp = _dims_3d(h.padded_shape)
+    gp = _dims_3d(g_packed.padded_shape)
+    if hd is None or hp is None or gp is None:
+        return None
+    b, n, d = hd
+    if hp[1] != n or hp[2] != d or hp[1] % TILE != 0 or hp[2] % TILE != 0:
+        return None
+    nt, wt = hp[1] // TILE, hp[2] // TILE
+    g_total_wt = gp[2] // TILE
+    if col_off < 0 or col_off + wt > g_total_wt:
+        return None
+    if x is not None:
+        if x.dtype not in _ELEM or not _is_interleaved_tile(x):
+            return None
+        if tuple(int(v) for v in x.shape) != tuple(int(v) for v in h.shape) or _tile_grid(x) != _tile_grid(h):
+            return None
+    if dual and (x is None or x.dtype != ttnn.float32):
+        return None
+    dev = h.device()
+    y_dtype = x.dtype if x is not None else ttnn.bfloat16
+    mc = ttnn.DRAM_MEMORY_CONFIG
+    y = ttnn.allocate_tensor_on_device(h.shape, y_dtype, ttnn.TILE_LAYOUT, dev, mc)
+    lo = ttnn.allocate_tensor_on_device(h.shape, ttnn.bfloat16, ttnn.TILE_LAYOUT, dev, mc) if dual else None
+    gs = dev.compute_with_storage_grid_size()
+    key = (
+        "packed", _dev_key(dev), b, nt, wt, 2, False, bool(use_sigmoid),
+        None if x is None else x.dtype, y_dtype, dual,
+        h.memory_config().buffer_type, g_packed.memory_config().buffer_type,
+        None if x is None else x.memory_config().buffer_type, None,
+        gs.x, gs.y, genq.compact(),
+    )
+    entry = _FWD_CACHE.get(key)
+    if entry is None:
+        entry = _FWD_CACHE[key] = _build_fwd(
+            x, h, g_packed, None, y, lo, use_sigmoid=use_sigmoid, bcast_g=2, nt=nt, wt=wt,
+        )
+    common_r = [
+        h.buffer_address(), g_packed.buffer_address(),
+        0 if x is None else x.buffer_address(), 0,
+        int(row_base), int(row_stride), int(g_total_wt), int(col_off),
+    ]
+    common_w = [y.buffer_address(), 0 if lo is None else lo.buffer_address()]
+    if ADDR_WRITE_MODE == "in_place":
+        pd = entry["pd"]
+        pd.kernels[0].common_runtime_args = common_r
+        pd.kernels[1].common_runtime_args = common_w
+    else:
+        rd, wr, cp = entry["kernels"]
+        rd.common_runtime_args = common_r
+        wr.common_runtime_args = common_w
+        pd = entry["pd"] = ttnn.ProgramDescriptor(kernels=[rd, wr, cp], semaphores=[], cbs=entry["cbs"])
+    io = [h, g_packed]
+    if x is not None:
+        io.append(x)
+    io.append(y)
+    if lo is not None:
+        io.append(lo)
+    ttnn.generic_op(io, pd)
+    STATS["fwd"] += 1
+    return (y, lo) if dual else y
+
+
+def gate_res_packed(x, h, g_packed, *, row_base: int = 0, row_stride: int = 1, col_off: int = 0,
+                    use_sigmoid: bool = False, res_dtype=None, low_dtype=None):
+    """Untaped fused `AdaptiveScale (+ Residual)` reading from packed tile-broadcast `g_packed`."""
+    if not GATE_RES_FUSED or _ops.taping():
+        return None
+    if x is not None and res_dtype is not None and x.dtype != res_dtype:
+        return None
+    dual = (x is not None and x.dtype == ttnn.float32 and low_dtype == ttnn.bfloat16)
+    res = gate_res_fwd_packed(
+        x, h, g_packed, row_base=row_base, row_stride=row_stride, col_off=col_off,
+        use_sigmoid=use_sigmoid, dual=dual,
+    )
     if res is None:
         return None
     if dual:

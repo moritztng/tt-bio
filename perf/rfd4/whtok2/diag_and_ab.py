@@ -88,16 +88,21 @@ def _free_trunk(trunk, dev):
     gc.collect()
 
 
-def _make_inputs(cfg, dev, n: int, real: int, b: int, depth: int, trunk, TR):
+def _make_inputs(cfg, dev, n: int, real: int, b: int, depth: int, trunk, TR, *, row_const_cond: bool = False):
     g = torch.Generator().manual_seed(0)
     s0 = torch.randn(b, n, cfg["token_dim"], generator=g)
     z0 = torch.randn(b, n, n, cfg["pair_repr_dim"], generator=g)
-    c0 = [torch.randn(b, n, cfg["dim_cond"], generator=g) for _ in range(depth)]
+    if row_const_cond:
+        c0 = [torch.randn(1, 1, cfg["dim_cond"], generator=g).expand(b, n, -1).contiguous() for _ in range(depth)]
+    else:
+        c0 = [torch.randn(b, n, cfg["dim_cond"], generator=g) for _ in range(depth)]
     mask = torch.ones(b, n)
     mask[:, real:] = 0
     mc = mask[..., None]
     s0 = s0 * mc
     z0 = z0 * (mc[:, :, None] * mc[:, None, :])
+    if row_const_cond:
+        c0 = [c * mc for c in c0]
 
     def up(t, dt):
         return ttnn.from_torch(t.contiguous(), dtype=dt, layout=ttnn.TILE_LAYOUT, device=dev)
@@ -106,7 +111,7 @@ def _make_inputs(cfg, dev, n: int, real: int, b: int, depth: int, trunk, TR):
     s = up(s0, ttnn.float32)
     z = up(z0, trunk.pair_dtype(masks))
     conds = [up(c, ttnn.bfloat16) for c in c0]
-    return s, z, conds, masks, mask
+    return s, z, conds, masks, mask, c0
 
 
 def _measure_trace_on_trunk(trunk, dev, s, z, conds, masks, reps: int, need_pair: bool = False):
@@ -159,7 +164,7 @@ def run_site_cost(a, dev, state_nn, cfg, TR, T):
     from perf.rfd4.e2e.site_cost import Doubler, install
 
     trunk = _build_trunk(TR, T, state_nn, cfg, "+trunk_trace")
-    s, z, conds, masks, _ = _make_inputs(cfg, dev, a.n, a.real, a.batch, a.depth, trunk, TR)
+    s, z, conds, masks, _, _ = _make_inputs(cfg, dev, a.n, a.real, a.batch, a.depth, trunk, TR)
 
     d = Doubler()
     install(d, TR, T)
@@ -316,6 +321,15 @@ def run_ab(a, dev, state_nn, cfg, TR, T):
         ("exact_qkv_mm2d", "+tok_exact_clean,+tok_qkv_packed,+tok_mm2d", False),
         ("exact_qkv_mm2d_mask", "+tok_exact_clean,+tok_qkv_packed,+tok_mm2d,+tok_attn_mask_fused", False),
         ("rms_adaln", "+tok_rms_adaln", False),
+        ("rms_adaln_packed", "+tok_rms_adaln_packed", False),
+        ("rms_adaln_packed_w8", "+tok_rms_adaln_packed,+tok_adaln_w8", False),
+        ("clean_v3", "+tok_exact_clean,+tok_qkv_packed,+tok_attn_mask_fused,+tok_rms_adaln_packed", False),
+        ("clean_v3_w8", "+tok_exact_clean,+tok_qkv_packed,+tok_attn_mask_fused,+tok_rms_adaln_packed,+tok_adaln_w8", False),
+        ("cond_bcast", "+tok_cond_bcast", False),
+        ("clean_v4", "+tok_exact_clean,+tok_qkv_packed,+tok_attn_mask_fused,+tok_cond_bcast", False),
+        ("clean_v5", "+tok_exact_clean,+tok_qkvg_packed,+tok_attn_mask_fused,+tok_cond_bcast,+tok_min_mm", False),
+        ("clean_v5_f16", "+tok_exact_clean,+tok_qkvg_packed,+tok_attn_mask_fused,+tok_cond_bcast,+tok_min_mm_f16", False),
+        ("clean_v5_qkv", "+tok_exact_clean,+tok_qkv_packed,+tok_attn_mask_fused,+tok_cond_bcast,+tok_min_mm", False),
         ("mm2d_rms_adaln", "+tok_exact_clean,+tok_qkv_packed,+tok_mm2d,+tok_rms_adaln", False),
         ("full_clean", "+tok_exact_clean,+tok_qkv_packed,+tok_mm2d,+tok_attn_mask_fused,+tok_rms_adaln", False),
         ("mm2d_adaln_w8", "+tok_exact_clean,+tok_qkv_packed,+tok_mm2d,+tok_adaln_w8", False),
@@ -332,7 +346,9 @@ def run_ab(a, dev, state_nn, cfg, TR, T):
 
     # Build inputs once (pair_dtype is identical across all these token levers).
     tmp_tr = _build_trunk(TR, T, state_nn, cfg, "")
-    s, z, conds, masks, _ = _make_inputs(cfg, dev, a.n, a.real, a.batch, a.depth, tmp_tr, TR)
+    s, z, conds, masks, mask_h, conds_h = _make_inputs(
+        cfg, dev, a.n, a.real, a.batch, a.depth, tmp_tr, TR, row_const_cond=a.row_const_cond,
+    )
     _free_trunk(tmp_tr, dev)
     per_design = 60.0 / a.batch / 1e3
 
@@ -349,10 +365,13 @@ def run_ab(a, dev, state_nn, cfg, TR, T):
     for name, lev, do_trace in arms:
         print(f"[ab] starting arm={name} levers={lev!r} trace={do_trace}", flush=True)
         trunk = _build_trunk(TR, T, state_nn, cfg, lev)
+        packed = trunk.pack_conds_host(conds_h, mask_h, dev) if a.row_const_cond else None
+        arm_conds = [packed[0]] if packed is not None else conds
+        arm_cp = packed[1] if packed is not None else None
         try:
             # 2 warm calls
             for _ in range(2):
-                so, zo = trunk(s, z, conds, masks, need_pair=False)
+                so, zo = trunk(s, z, arm_conds, masks, need_pair=False, cond_packed=arm_cp)
                 ttnn.synchronize_device(dev)
                 ttnn.deallocate(so)
                 ttnn.deallocate(zo)
@@ -361,6 +380,7 @@ def run_ab(a, dev, state_nn, cfg, TR, T):
             gr0 = dict(_GR.STATS)
             af0 = list(_AF.STATS)
             mm2d0 = list(TR.TOK_MM2D_STATS)
+            minmm0 = list(TR.TOK_MIN_MM_STATS)
             ra0 = list(_RA.STATS)
             adaln_keys0 = [k for k in _TBF._PROG_CACHE if k and k[0] == "adaln_fwd"]
 
@@ -370,7 +390,7 @@ def run_ab(a, dev, state_nn, cfg, TR, T):
             for i in range(a.reps):
                 ttnn.synchronize_device(dev)
                 t0 = time.perf_counter()
-                so, zo = trunk(s, z, conds, masks, need_pair=False)
+                so, zo = trunk(s, z, arm_conds, masks, need_pair=False, cond_packed=arm_cp)
                 td = time.perf_counter() - t0
                 ttnn.synchronize_device(dev)
                 t1 = time.perf_counter()
@@ -393,6 +413,7 @@ def run_ab(a, dev, state_nn, cfg, TR, T):
                     "gate_res": {k: _GR.STATS[k] - gr0[k] for k in _GR.STATS},
                     "attn_fused": [b - a0 for a0, b in zip(af0, _AF.STATS)],
                     "tok_mm2d": [b - a0 for a0, b in zip(mm2d0, TR.TOK_MM2D_STATS)],
+                    "tok_min_mm": [b - a0 for a0, b in zip(minmm0, TR.TOK_MIN_MM_STATS)],
                     "rms_adaln": [b - a0 for a0, b in zip(ra0, _RA.STATS)],
                     "adaln_fwd_cached": len([k for k in _TBF._PROG_CACHE if k and k[0] == "adaln_fwd"]),
                 },
@@ -436,6 +457,8 @@ def run_ab(a, dev, state_nn, cfg, TR, T):
             print(f"[ab] ERROR arm={name}: {exc!r}", flush=True)
         finally:
             _free_trunk(trunk, dev)
+            if packed is not None and packed[0].is_allocated():
+                ttnn.deallocate(packed[0])
 
     return {
         "mode": "ab",
@@ -458,6 +481,7 @@ def main():
     ap.add_argument("--depth", type=int, default=3)
     ap.add_argument("--reps", type=int, default=3)
     ap.add_argument("--arms", default="", help="comma-separated arm subset for --mode ab")
+    ap.add_argument("--row-const-cond", action="store_true", help="use realistic row-constant conditioning")
     a = ap.parse_args()
 
     from tt_bio import tenstorrent as T
