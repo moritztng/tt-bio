@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import fcntl
 import gc
 import hashlib
 import json
@@ -108,10 +109,12 @@ def _install_fast_mmcif_from_ref(ref_write_py: Path) -> None:
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--mode", choices=("gil", "abba", "fastcif_abba"), required=True)
+    ap.add_argument("--mode", choices=("gil", "abba", "fastcif_abba", "tune"), required=True)
     ap.add_argument("--width", type=int, default=16)
     ap.add_argument("--rounds", type=int, default=2)
     ap.add_argument("--threads", type=int, default=2)
+    ap.add_argument("--timing-lock", default="")
+    ap.add_argument("--timing-lock-mode", choices=("ex", "sh"), default="sh")
     ap.add_argument("--work-dir", required=True)
     ap.add_argument("--out", required=True)
     ap.add_argument("--fast-write-py", default="")
@@ -213,10 +216,15 @@ def main() -> int:
     # Better: pass env BZG_FAST_WRITE_PY if set — or spawn hostproc directly!)
     mp_procs: dict[str, Boltz2HostProcess] = {}
     if a.mode in ("gil", "fastcif_abba"):
-        mp_procs["mp_n10"] = Boltz2HostProcess(cfg, nice=10, torch_threads=a.threads)
+        mp_procs["mp_n10"] = Boltz2HostProcess(cfg, nice=10, torch_threads=1)
     elif a.mode == "abba":
         mp_procs["mp_n0"] = Boltz2HostProcess(cfg, nice=0, torch_threads=a.threads)
         mp_procs["mp_n10"] = Boltz2HostProcess(cfg, nice=10, torch_threads=a.threads)
+    elif a.mode == "tune":
+        mp_procs["mp_n10_t2"] = Boltz2HostProcess(cfg, nice=10, torch_threads=2)
+        mp_procs["mp_n10_t1"] = Boltz2HostProcess(cfg, nice=10, torch_threads=1)
+        mp_procs["mp_n19_t1"] = Boltz2HostProcess(cfg, nice=19, torch_threads=1)
+        mp_procs["mp_idle_t1"] = Boltz2HostProcess(cfg, nice=19, torch_threads=1, sched_idle=True)
 
     def run_plain(switch_20us: bool = False):
         old_sw = sys.getswitchinterval()
@@ -376,6 +384,8 @@ def main() -> int:
         arm_seq = ["plain", "cell_thread", "cell_write_only", "cell_prep_only", "cell_switch_only", "cell_mp_n10"]
     elif a.mode == "abba":
         arm_seq = ["plain", "cell_thread", "cell_mp_n0", "cell_mp_n10"]
+    elif a.mode == "tune":
+        arm_seq = ["plain", "cell_thread", "cell_mp_n10_t2", "cell_mp_n10_t1", "cell_mp_n19_t1", "cell_mp_idle_t1"]
     else:
         arm_seq = ["plain", "cell_thread", "cell_mp_n10"]
 
@@ -394,44 +404,63 @@ def main() -> int:
         tmp.write_text(json.dumps(rec, indent=2) + "\n")
         os.replace(tmp, out_path)
 
+    def _run_arm(arm: str) -> dict:
+        if arm == "plain":
+            return run_plain(False)
+        if arm == "cell_switch_only":
+            return run_plain(True)
+        if arm == "cell_thread":
+            return run_thread_arm("cell_thread", True, True)
+        if arm == "cell_write_only":
+            return run_thread_arm("cell_write_only", True, False)
+        if arm == "cell_prep_only":
+            return run_thread_arm("cell_prep_only", False, True)
+        if arm.startswith("cell_mp_"):
+            key = arm[len("cell_"):]
+            return run_mp_arm(arm, mp_procs[key])
+        raise ValueError(arm)
+
     try:
         for r in range(a.rounds):
             order = arm_seq if (r % 2 == 0) else list(reversed(arm_seq))
-            for arm in order:
-                if arm == "plain":
-                    res = run_plain(False)
-                elif arm == "cell_switch_only":
-                    res = run_plain(True)
-                elif arm == "cell_thread":
-                    res = run_thread_arm("cell_thread", True, True)
-                elif arm == "cell_write_only":
-                    res = run_thread_arm("cell_write_only", True, False)
-                elif arm == "cell_prep_only":
-                    res = run_thread_arm("cell_prep_only", False, True)
-                elif arm == "cell_mp_n0":
-                    res = run_mp_arm("cell_mp_n0", mp_procs["mp_n0"])
-                elif arm == "cell_mp_n10":
-                    res = run_mp_arm("cell_mp_n10", mp_procs["mp_n10"])
-                else:
-                    raise ValueError(arm)
-                res["round"] = r
-                rows.append(res)
-                print(
-                    f"[r{r} {arm:17s}] {res['s_per_fold']:.4f} s/f  wall={res['wall_s']:.3f}s  "
-                    f"aiclk={res['aiclk_median']}  main_cpu={res['main_cpu_s_per_fold']:.3f}  "
-                    f"match={res['digests_match']}  load={res['load1']}",
-                    flush=True,
-                )
-                if res.get("gil"):
-                    for g in res["gil"]:
-                        if g["hold_s"] >= 0.01 or g["wait_s"] >= 0.01:
-                            print(
-                                f"    GIL tid={g['tid']} ({g['name']}) acq={g['acquires']} cont={g['contended']} "
-                                f"handoff={g['handoffs_in']} hold={g['hold_s']:.3f}s wait={g['wait_s']:.3f}s "
-                                f"cond={g['cond_wait_s']:.3f}s max_w={g['max_wait_ms']:.2f}ms hist={g['hist_wait']}",
-                                flush=True,
-                            )
-                dump()
+            lock_fh = None
+            try:
+                if a.timing_lock:
+                    t_lk = time.perf_counter()
+                    lock_fh = open(a.timing_lock, "a+")
+                    op = fcntl.LOCK_SH if a.timing_lock_mode == "sh" else fcntl.LOCK_EX
+                    fcntl.flock(lock_fh.fileno(), op)
+                    w_lk = time.perf_counter() - t_lk
+                    print(f"[r{r} lock] acquired {a.timing_lock} ({a.timing_lock_mode}) after {w_lk:.2f}s", flush=True)
+                    if w_lk > 5.0:
+                        if cfg.get("seed") is not None:
+                            seed_everything(cfg["seed"])
+                        with torch.no_grad(), state._maybe_ref_bf16():
+                            _ = state.model.predict_many(plain_batches)
+                for arm in order:
+                    res = _run_arm(arm)
+                    res["round"] = r
+                    rows.append(res)
+                    print(
+                        f"[r{r} {arm:17s}] {res['s_per_fold']:.4f} s/f  wall={res['wall_s']:.3f}s  "
+                        f"aiclk={res['aiclk_median']}  main_cpu={res['main_cpu_s_per_fold']:.3f}  "
+                        f"match={res['digests_match']}  load={res['load1']}",
+                        flush=True,
+                    )
+                    if res.get("gil"):
+                        for g in res["gil"]:
+                            if g["hold_s"] >= 0.01 or g["wait_s"] >= 0.01:
+                                print(
+                                    f"    GIL tid={g['tid']} ({g['name']}) acq={g['acquires']} cont={g['contended']} "
+                                    f"handoff={g['handoffs_in']} hold={g['hold_s']:.3f}s wait={g['wait_s']:.3f}s "
+                                    f"cond={g['cond_wait_s']:.3f}s max_w={g['max_wait_ms']:.2f}ms hist={g['hist_wait']}",
+                                    flush=True,
+                                )
+                    dump()
+            finally:
+                if lock_fh is not None:
+                    fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+                    lock_fh.close()
     finally:
         for p in mp_procs.values():
             p.shutdown(wait=True)
