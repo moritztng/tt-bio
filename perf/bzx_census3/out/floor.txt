@@ -1,0 +1,22 @@
+dit_token  dev  5.299 ms floor  1.195 ms progs   229 above(max(floor,6us))  3.397 ms
+dit_dec    dev  0.630 ms floor  0.139 ms progs    57 above(max(floor,6us))  0.274 ms
+dit_enc    dev  0.629 ms floor  0.139 ms progs    57 above(max(floor,6us))  0.273 ms
+other      dev  0.295 ms floor  0.111 ms progs    14 above(max(floor,6us))  0.170 ms
+cond       dev  0.212 ms floor  0.041 ms progs    18 above(max(floor,6us))  0.117 ms
+s_to_a     dev  0.033 ms floor  0.010 ms progs     2 above(max(floor,6us))  0.021 ms
+total dev 7.098 floor 1.637 progs 377 above 4.253
+programs <12us: 1.060 ms, 132 programs
+  dit_token GenericOpDeviceOperation   c= 64 HiFi2  1x1x512x768        45.01us x 24 floor   8.74 dram   3672KB l1   5376KB
+  dit_token GenericOpDeviceOperation   c= 96 HiFi4  1x1x512x768        16.32us x 48 floor   0.04 dram     16KB l1  27632KB
+  dit_token MatmulDeviceOperation      c= 88 HiFi2  1x1x512x768        15.02us x 48 floor   4.12 dram   1728KB l1   4864KB
+  dit_token GenericOpDeviceOperation   c= 64 HiFi2  1x1x512x1536       24.41us x 24 floor   3.14 dram   1320KB l1  16800KB
+  dit_token GenericOpDeviceOperation   c=110 HiFi2  1x1x512x3072       30.93us x 24 floor  10.36 dram   4352KB l1   6144KB
+  dit_token GenericOpDeviceOperation   c= 64 HiFi2  1x1x512x1024       18.04us x 24 floor   2.02 dram    848KB l1  16352KB
+  dit_token MatmulDeviceOperation      c= 96 HiFi2  1x1x512x768        69.03us x  9 floor  45.72 dram  19200KB l1  12800KB
+  dit_token GenericOpDeviceOperation   c=110 HiFi4  1x1x512x12288      58.47us x  3 floor   0.00 dram      0KB l1  49152KB
+  dit_dec   MatmulDeviceOperation      c= 70 HiFi4  1x140x32x128        9.96us x 15 floor   0.12 dram     51KB l1   4704KB
+  dit_enc   MatmulDeviceOperation      c= 70 HiFi4  1x140x32x128        9.94us x 15 floor   0.12 dram     51KB l1   4704KB
+  dit_token GenericOpDeviceOperation   c=110 HiFi4  1x1x512x1024        5.99us x 24 floor   0.00 dram      0KB l1   4096KB
+  other     MatmulDeviceOperation      c= 64 HiFi4  1x1x4480x768      120.15us x  1 floor  28.50 dram  11968KB l1      0KB
+  cond      MatmulDeviceOperation      c= 80 HiFi4  1x1x512x768        19.56us x  4 floor   2.91 dram   1224KB l1   1584KB
+  dit_enc   GenericOpDeviceOperation   c=110 HiFi2  1x4x4608x32        34.64us x  3 floor  13.34 dram   5600KB l1   6816KB

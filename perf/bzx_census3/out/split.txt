@@ -1,0 +1,60 @@
+{
+ "region_device_ms_per_rep": {
+  "dit_enc": 0.629,
+  "dit_token": 5.2988,
+  "dit_dec": 0.6299,
+  "cond": 0.2118,
+  "s_to_a": 0.033,
+  "other": 0.2954
+ },
+ "programs_per_rep": {
+  "dit_enc": 57.0,
+  "dit_token": 229.0,
+  "dit_dec": 57.0,
+  "cond": 18.0,
+  "s_to_a": 2.0,
+  "other": 14.0
+ },
+ "step_device_ms_per_rep": 7.098,
+ "step_programs_per_rep": 377.0
+}
+   1080.12 us  x  24.0    45.01/call     3672.0KB floor   8.74 x   5.1  dit_token  GenericOpDeviceOperation           c= 64 HiFi2    1x1x512x768
+    783.44 us  x  48.0    16.32/call       16.0KB floor   0.04 x 408.0  dit_token  GenericOpDeviceOperation           c= 96 HiFi4    1x1x512x768
+    742.32 us  x  24.0    30.93/call     4352.0KB floor  10.36 x   3.0  dit_token  GenericOpDeviceOperation           c=110 HiFi2    1x1x512x3072
+    720.81 us  x  48.0    15.02/call     1728.0KB floor   4.12 x   3.6  dit_token  MatmulDeviceOperation              c= 88 HiFi2    1x1x512x768
+    621.29 us  x   9.0    69.03/call    19200.0KB floor  45.72 x   1.5  dit_token  MatmulDeviceOperation              c= 96 HiFi2    1x1x512x768
+    585.72 us  x  24.0    24.41/call     1320.0KB floor   3.14 x   7.8  dit_token  GenericOpDeviceOperation           c= 64 HiFi2    1x1x512x1536
+    433.03 us  x  24.0    18.04/call      848.0KB floor   2.02 x   8.9  dit_token  GenericOpDeviceOperation           c= 64 HiFi2    1x1x512x1024
+    175.41 us  x   3.0    58.47/call        0.0KB floor   0.00 x5847.0  dit_token  GenericOpDeviceOperation           c=110 HiFi4    1x1x512x12288
+    149.39 us  x  15.0     9.96/call       51.2KB floor   0.12 x  83.0  dit_dec    MatmulDeviceOperation              c= 70 HiFi4    1x140x32x128
+    149.17 us  x  15.0     9.94/call       51.2KB floor   0.12 x  82.8  dit_enc    MatmulDeviceOperation              c= 70 HiFi4    1x140x32x128
+    143.83 us  x  24.0     5.99/call        0.0KB floor   0.00 x 599.0  dit_token  GenericOpDeviceOperation           c=110 HiFi4    1x1x512x1024
+    120.15 us  x   1.0   120.15/call    11968.0KB floor  28.50 x   4.2  other      MatmulDeviceOperation              c= 64 HiFi4    1x1x4480x768
+    112.66 us  x  12.0     9.39/call     2800.0KB floor   6.67 x   1.4  dit_dec    TernaryDeviceOperation             c=110 HiFi4    1x140x32x128
+    112.43 us  x  12.0     9.37/call     2800.0KB floor   6.67 x   1.4  dit_enc    TernaryDeviceOperation             c=110 HiFi4    1x140x32x128
+    103.91 us  x   3.0    34.64/call     5600.0KB floor  13.34 x   2.6  dit_enc    GenericOpDeviceOperation           c=110 HiFi2    1x4x4608x32
+    103.83 us  x   3.0    34.61/call     5600.0KB floor  13.34 x   2.6  dit_dec    GenericOpDeviceOperation           c=110 HiFi2    1x4x4608x32
+     78.22 us  x   4.0    19.56/call     1224.0KB floor   2.91 x   6.7  cond       MatmulDeviceOperation              c= 80 HiFi4    1x1x512x768
+     70.99 us  x   6.0    11.83/call     1120.0KB floor   2.67 x   4.4  dit_dec    LayerNormDeviceOperation           c=110 HiFi4    1x140x32x128
+     70.87 us  x   6.0    11.81/call     1120.0KB floor   2.67 x   4.4  dit_enc    LayerNormDeviceOperation           c=110 HiFi4    1x140x32x128
+     48.11 us  x   3.0    16.04/call      120.0KB floor   0.29 x  55.3  dit_dec    MatmulDeviceOperation              c= 72 HiFi4    1x1x4608x128
+     47.59 us  x   3.0    15.86/call      120.0KB floor   0.29 x  54.7  dit_enc    MatmulDeviceOperation              c= 72 HiFi4    1x1x4608x128
+     39.55 us  x   3.0    13.18/call        0.0KB floor   0.00 x1318.0  dit_enc    GenericOpDeviceOperation           c=110 HiFi4    1x140x32x256
+     39.28 us  x   3.0    13.09/call        0.0KB floor   0.00 x1309.0  dit_dec    GenericOpDeviceOperation           c=110 HiFi4    1x140x32x256
+     39.11 us  x   3.0    13.04/call       64.0KB floor   0.15 x  86.9  dit_enc    MatmulDeviceOperation              c= 70 HiFi4    1x140x32x256
+     39.10 us  x   3.0    13.03/call       64.0KB floor   0.15 x  86.9  dit_dec    MatmulDeviceOperation              c= 70 HiFi4    1x140x32x256
+     38.22 us  x   2.0    19.11/call      864.0KB floor   2.06 x   9.3  cond       LayerNormDeviceOperation           c= 16 HiFi4    1x1x512x768
+     36.19 us  x   2.0    18.10/call     1992.0KB floor   4.74 x   3.8  cond       MatmulDeviceOperation              c= 64 HiFi2    1x1x512x1536
+     34.69 us  x   1.0    34.69/call     8032.0KB floor  19.13 x   1.8  other      MatmulDeviceOperation              c= 80 HiFi4    1x1x4480x128
+     27.18 us  x   1.0    27.18/call     5728.0KB floor  13.64 x   2.0  other      MatmulDeviceOperation              c= 70 HiFi4    1x1x128x512
+     26.92 us  x   3.0     8.97/call        0.0KB floor   0.00 x 897.0  dit_dec    NlpCreateHeadsDeviceOperation      c=110          1x1x4608x384
+     26.76 us  x   3.0     8.92/call        0.0KB floor   0.00 x 892.0  dit_enc    NlpCreateHeadsDeviceOperation      c=110          1x1x4608x384
+     26.58 us  x   3.0     8.86/call     2064.0KB floor   4.92 x   1.8  cond       BinaryNgDeviceOperation            c=110 HiFi4    1x1x512x768
+     21.44 us  x   1.0    21.44/call     2256.0KB floor   5.37 x   4.0  other      LayerNormDeviceOperation           c=110 HiFi4    1x1x4480x128
+     20.23 us  x   3.0     6.74/call        0.0KB floor   0.00 x 674.0  dit_dec    GenericOpDeviceOperation           c=110 HiFi4    1x140x32x128
+     20.19 us  x   3.0     6.73/call        0.0KB floor   0.00 x 673.0  dit_enc    GenericOpDeviceOperation           c=110 HiFi4    1x140x32x128
+     19.13 us  x   1.0    19.13/call     1632.0KB floor   3.89 x   4.9  s_to_a     LayerNormDeviceOperation           c= 16 HiFi4    1x1x512x768
+     19.08 us  x   1.0    19.08/call     1632.0KB floor   3.89 x   4.9  other      LayerNormDeviceOperation           c= 16 HiFi4    1x1x512x768
+     17.56 us  x   2.0     8.78/call     3360.0KB floor   8.00 x   1.1  other      BinaryNgDeviceOperation            c=110 HiFi4    1x1x4480x128
+     14.89 us  x   1.0    14.89/call     1408.0KB floor   3.35 x   4.4  other      MatmulDeviceOperation              c= 70 HiFi4    1x1x4480x32
+     13.88 us  x   1.0    13.88/call     2688.0KB floor   6.40 x   2.2  s_to_a     MatmulDeviceOperation              c= 64 HiFi4    1x1x512x768

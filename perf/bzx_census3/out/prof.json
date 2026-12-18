@@ -1,0 +1,139 @@
+{
+ "env": {
+  "started": "2026-12-18T13:28:16+0000",
+  "mode": "profile",
+  "card": "0",
+  "reps": 3,
+  "size": 512,
+  "commit": "eeea7e547",
+  "ttnn": "/home/ttuser/tt-metal-b2z/ttnn/ttnn/__init__.py",
+  "add_levers": "",
+  "levers_env": "(model default)",
+  "loadavg": [
+   "3.37",
+   "3.43",
+   "4.62"
+  ]
+ },
+ "step_arg_shapes": [
+  [
+   1,
+   4480,
+   3
+  ],
+  [
+   1
+  ],
+  [
+   1,
+   512,
+   384
+  ],
+  [
+   1,
+   512,
+   384
+  ],
+  [
+   1,
+   4480,
+   128
+  ],
+  [
+   1,
+   4480,
+   128
+  ],
+  "list",
+  "list",
+  "list",
+  "_AtomShiftGather",
+  [
+   1,
+   4480,
+   512
+  ],
+  [
+   1,
+   4480,
+   512
+  ]
+ ],
+ "aiclk": {},
+ "step_synced_ms": [
+  54.411,
+  53.424,
+  54.508
+ ],
+ "step_synced_ms_median": 54.411,
+ "precursor_s": 22.467,
+ "recycling_steps": 0,
+ "levers": [
+  "adaln_at",
+  "adaln_mod",
+  "apb_qkvf_bf16",
+  "atom_kvw",
+  "atom_l1",
+  "atom_mod",
+  "atom_trans_gres",
+  "atomp_dev",
+  "diff_lanes",
+  "dit_act_l1",
+  "dit_act_l1_tok",
+  "dit_bias8",
+  "dit_cond_l1",
+  "dit_cond_l1_b1",
+  "dit_cond_sh8",
+  "dit_ew_f32",
+  "dit_fc123g",
+  "dit_gres",
+  "dit_gres_m2",
+  "dit_gres_n3",
+  "dit_hifi2",
+  "dit_qbox",
+  "dit_qkvf",
+  "dit_qkvf_h2",
+  "dit_qkvf_h4",
+  "dit_qsplit",
+  "dit_sdpa32",
+  "dit_sdpa_rd",
+  "dit_shard",
+  "dit_shoist",
+  "dit_sig_bf16",
+  "dit_sig_cons",
+  "dit_tl1",
+  "dit_w8",
+  "ie_dev",
+  "opm_jd",
+  "pair_ln",
+  "pair_ln_hm",
+  "pair_trans_pb",
+  "pair_x8t",
+  "silu_f32",
+  "transition_b8",
+  "transition_ws",
+  "triatt_k1",
+  "triatt_ln",
+  "triatt_ln_b8",
+  "triatt_ln_b8g",
+  "triatt_lofi_sn",
+  "triatt_sdpa_tail",
+  "triatt_tail",
+  "triatt_tail_t_pipe",
+  "trimul_ibw",
+  "trimul_sig6",
+  "trimul_t1",
+  "trimul_t1_hrr",
+  "trimul_t1_psig",
+  "trimul_t2",
+  "trimul_t2_psig",
+  "trimul_tail",
+  "trimul_x8",
+  "trunk_hifi3",
+  "ws_l1dest",
+  "ws_lut2",
+  "ws_psilu",
+  "ws_resid"
+ ],
+ "finished": "2026-12-18T13:32:58+0000"
+}
