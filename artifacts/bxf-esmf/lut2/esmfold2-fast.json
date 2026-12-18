@@ -1,0 +1,181 @@
+{
+ "label": "lut2-esmfold2-fast",
+ "model": "esmfold2-fast",
+ "fast": false,
+ "cell": "rate",
+ "width": 1,
+ "host": "tt-quietbox",
+ "card": "1",
+ "pid": 172451,
+ "git": "58e5d2af9",
+ "tree": "/home/ttuser/.coworker/wt/bxf-esmf",
+ "duration_target_s": 1.0,
+ "warmup_target": 1,
+ "levers_added": "ws_lut2",
+ "omp": "4",
+ "started": "2026-12-18T06:04:08Z",
+ "warmup": [
+  {
+   "tag": "cold",
+   "t0": 1797573908.8306339,
+   "t1": 1797573928.802395,
+   "wall_s": 19.9718,
+   "fold_s": 19.9713,
+   "main_cpu_s": 6.05,
+   "proc_cpu_s": 28.402,
+   "host_frac_main": 0.303,
+   "proc_cpu_per_wall": 1.422,
+   "aiclk": {
+    "0": {
+     "min": 1343,
+     "max": 1350,
+     "median": 1350,
+     "n": 16
+    }
+   },
+   "aiclk_median": 1350,
+   "clock_artifact": false,
+   "plddt": 0.9144,
+   "digests": [
+    "2369b2ab8cfd7375"
+   ],
+   "loadavg": [
+    7.61,
+    7.11,
+    7.35
+   ]
+  },
+  {
+   "tag": "warm0",
+   "t0": 1797573928.8040566,
+   "t1": 1797573935.944931,
+   "wall_s": 7.1409,
+   "fold_s": 7.1405,
+   "main_cpu_s": 4.098,
+   "proc_cpu_s": 15.455,
+   "host_frac_main": 0.574,
+   "proc_cpu_per_wall": 2.164,
+   "aiclk": {
+    "0": {
+     "min": 1343,
+     "max": 1350,
+     "median": 1350,
+     "n": 6
+    }
+   },
+   "aiclk_median": 1350,
+   "clock_artifact": false,
+   "plddt": 0.9144,
+   "digests": [
+    "2369b2ab8cfd7375"
+   ],
+   "loadavg": [
+    7.48,
+    7.09,
+    7.35
+   ]
+  }
+ ],
+ "folds": [
+  {
+   "tag": "s0",
+   "t0": 1797573935.9461362,
+   "t1": 1797573943.1181061,
+   "wall_s": 7.172,
+   "fold_s": 7.1717,
+   "main_cpu_s": 4.075,
+   "proc_cpu_s": 15.407,
+   "host_frac_main": 0.568,
+   "proc_cpu_per_wall": 2.148,
+   "aiclk": {
+    "0": {
+     "min": 1343,
+     "max": 1350,
+     "median": 1350,
+     "n": 6
+    }
+   },
+   "aiclk_median": 1350,
+   "clock_artifact": false,
+   "plddt": 0.9144,
+   "digests": [
+    "2369b2ab8cfd7375"
+   ],
+   "loadavg": [
+    7.11,
+    7.02,
+    7.32
+   ]
+  }
+ ],
+ "torch_threads": 4,
+ "load_s": 57.74,
+ "arch": "blackhole",
+ "recycling_steps": 10,
+ "sampling_steps": 100,
+ "samples": 1,
+ "struct_dir": "/tmp/ttbase-esmfold2-fast-5sqhliua/out",
+ "levers_live": [
+  "atom_k1",
+  "conf_bins",
+  "dit_chunk",
+  "dit_mm16",
+  "dit_qkv16",
+  "dit_qkvf",
+  "dit_sdpa",
+  "dit_sdpa32",
+  "ef2_atom_ffn_split",
+  "ef2_bit_draw",
+  "ef2_opm_proj",
+  "ef2_pair_init",
+  "ef2_relpos_lookup",
+  "lm_gate_ng",
+  "lm_k64",
+  "lm_linear",
+  "lm_ln_stock",
+  "lm_qk_chain",
+  "lm_sdpa_stock",
+  "msa_sample",
+  "opm_jd",
+  "silu_f32",
+  "transition_ws",
+  "triatt_tail",
+  "trimul_bres",
+  "trimul_gin",
+  "trimul_gin_hifi2",
+  "trimul_ibw",
+  "trimul_t1",
+  "trimul_t1_c256",
+  "trimul_t1_psig",
+  "trimul_t1w8",
+  "trimul_t2",
+  "trimul_t2cm",
+  "trimul_t2g",
+  "trimul_tail",
+  "ws_ln_resid",
+  "ws_lut2",
+  "ws_resid"
+ ],
+ "tt_bio_levers_env": "atom_k1,conf_bins,dit_chunk,dit_mm16,dit_qkv16,dit_qkvf,dit_sdpa,dit_sdpa32,ef2_atom_ffn_split,ef2_bit_draw,ef2_opm_proj,ef2_pair_init,ef2_relpos_lookup,lm_gate_ng,lm_k64,lm_linear,lm_ln_stock,lm_qk_chain,lm_sdpa_stock,msa_sample,opm_jd,silu_f32,transition_ws,triatt_tail,trimul_bres,trimul_gin,trimul_gin_hifi2,trimul_ibw,trimul_t1,trimul_t1_c256,trimul_t1_psig,trimul_t1w8,trimul_t2,trimul_t2cm,trimul_t2g,trimul_tail,ws_ln_resid,ws_lut2,ws_resid",
+ "summary": {
+  "folds": 1,
+  "steady_wall_s": 7.17,
+  "s_per_fold_median": 7.172,
+  "s_per_fold_mean": 7.172,
+  "s_per_fold_throughput": null,
+  "s_per_fold_min": 7.172,
+  "s_per_fold_max": 7.172,
+  "cv_pct": 0.0,
+  "aiclk_median": 1350,
+  "aiclk_min": 1350,
+  "clock_artifact_folds": 0,
+  "main_cpu_s_median": 4.075,
+  "proc_cpu_s_median": 15.407,
+  "proc_cpu_per_wall_median": 2.148,
+  "digests": [
+   "2369b2ab8cfd7375"
+  ],
+  "loadavg_max": 7.11
+ },
+ "ended": "2026-12-18T06:05:43Z"
+}
