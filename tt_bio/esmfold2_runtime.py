@@ -430,6 +430,27 @@ def _conf_weights(head, ftw):
 # 0.03 A of float64 (perf/spd_gap_esmf/conf_proj.py).
 
 
+# Finding 12 (bxf-of3, 2026-12-18): a stock matmul on a 4D [1, L, L, c] pair view runs 2.4-3.8x slower than the
+# same call on the flattened [1, 1, L*L, c] view. The confidence head is the only ESMFold2 stage that calls stock
+# matmuls on a pair tensor (the trunk's are custom kernels), so it is the only place the finding can reach here.
+# The flattened view holds the same tiles in the same order, so the reshape is metadata and the arithmetic is the
+# call's own: the digest must not move.
+_CONF_FLAT = env_flag("TT_BIO_ESMFOLD2_CONF_FLAT", None)  # unset: the ef2_conf_flat lever
+CONF_FLAT_STATS = [0, 0]  # pair matmuls run flattened, run as the 4D view
+
+
+def _pair_mm(x, wt, ck):
+    """`ttnn.linear(x, wt)` on a [1, L, L, c] pair, flattened to [1, 1, L*L, c] when `ef2_conf_flat` is on."""
+    import ttnn
+    if E.gate(_CONF_FLAT, "ef2_conf_flat") and len(x.shape) == 4 and int(x.shape[1]) > 1:
+        d = [int(v) for v in x.shape]
+        y = ttnn.linear(ttnn.reshape(x, (1, 1, d[1] * d[2], d[3])), wt, compute_kernel_config=ck)
+        CONF_FLAT_STATS[0] += 1
+        return ttnn.reshape(y, (1, d[1], d[2], int(y.shape[-1])))
+    CONF_FLAT_STATS[1] += 1
+    return ttnn.linear(x, wt, compute_kernel_config=ck)
+
+
 def _expectations_dev(lg, vecs, ck):
     """[1,L,L,64] logits on the device -> [1,L,L,K] host: E[vecs[:, k]] under softmax(logits) per pair."""
     import ttnn
@@ -440,7 +461,7 @@ def _expectations_dev(lg, vecs, ck):
         ttnn.deallocate(t)
     e = ttnn.exp(d)
     ttnn.deallocate(d)
-    pj = ttnn.matmul(e, vecs, compute_kernel_config=ck)
+    pj = _pair_mm(e, vecs, ck)
     ttnn.deallocate(e)
     out = torch.Tensor(ttnn.to_torch(pj)).float()
     ttnn.deallocate(pj)
@@ -467,7 +488,7 @@ def _conf_pair_dev(head, ftw, z, s_n, relpos, bonds, bins, mask, n, tm_per_bin):
         return type(head)._pair_outputs(head, z, s_n, _host(relpos), _host(bonds), bins, mask, n, tm_per_bin)
     DEVICE_CONF_STATS[0] += 1
     w, ck, L = _conf_weights(head, ftw), ftw.compute_kernel_config, int(bins.shape[-1])
-    lin = lambda x, wt: ttnn.linear(x, wt, compute_kernel_config=ck)
+    lin = lambda x, wt: _pair_mm(x, wt, ck)  # noqa: E731
 
     def ln(x, wb, mod):
         return ttnn.layer_norm(x, weight=wb[0], bias=wb[1], epsilon=mod.eps, compute_kernel_config=ck)
