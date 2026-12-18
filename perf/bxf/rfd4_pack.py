@@ -135,6 +135,23 @@ def main():
     from tt_bio.rfd4.engine import DesignEngine, get_engine
     from tt_bio.tenstorrent import set_fast_mode
 
+    # Which screened levers the trunk actually READ during a leg. A lever flipped on a call-time
+    # switch that the built program never consults would measure as a clean null, which reads like
+    # "no win on Blackhole" and is instead "never ran". trunk.py binds the name `lever` at import,
+    # so the module's own binding has to be replaced too, not only `tenstorrent.lever`.
+    reach: dict[str, int] = {}
+    import tt_bio.rfd4.trunk as RT
+    _lever = T.lever
+
+    def counting_lever(name):
+        hit = _lever(name)
+        if hit:
+            reach[name] = reach.get(name, 0) + 1
+        return hit
+
+    T.lever = counting_lever
+    RT.lever = counting_lever
+
     torch.set_grad_enabled(False)
     ensure_p300_mesh_descriptor()
     set_fast_mode(False)                      # the page cell's normal mode
@@ -169,6 +186,7 @@ def main():
         saved_levers = engine.trunk._levers
         engine.trunk._levers = frozenset(saved_levers | set(extra))
         before = engine.trunk.counted["passes"]
+        reach.clear()
         card_s.clear()
         paths, widths = [], []
         with clocksample.during(period=1.0) as clk:
@@ -183,6 +201,7 @@ def main():
         engine.trunk._levers = saved_levers
         row = {"rep": rep, "leg": tag, "per_call": per_call, "heads_on_card": hoc,
                "extra_levers": list(extra),
+               "extra_levers_read": {n: reach.get(n, 0) for n in extra},
                "wall_s": round(wall, 3), "s_per_design": round(wall / a.designs, 4),
                "card_s_per_design": round(sum(card_s) / a.designs, 4),
                "widths": sorted(set(widths)),
@@ -192,6 +211,9 @@ def main():
                "load_per_core_max": round(max(clk.load), 2) if clk.load else None,
                "digests": [cif_digest(p) for p in paths],
                "t": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+        unread = [n for n in extra if not reach.get(n)]
+        if unread:
+            res["errors"].append(f"rep {rep} leg {tag}: {unread} never read; that leg measures nothing")
         if len(paths) != a.designs:
             res["errors"].append(f"rep {rep} leg {tag}: {len(paths)} designs written, want {a.designs}")
         return row, paths
@@ -251,6 +273,7 @@ def main():
                 "load_per_core_max": max(r["load_per_core_max"] or 0 for r in per),
                 "passes_per_design": sorted({r["passes_per_design"] for r in per}),
                 "widths": sorted({w for r in per for w in r["widths"]}),
+                "extra_levers_read": per[-1].get("extra_levers_read", {}),
                 "vs_base": [r["vs_base"] for r in per if "vs_base" in r][-1:],
             }
         res["summary"] = summary
