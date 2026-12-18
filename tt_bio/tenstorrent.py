@@ -980,6 +980,14 @@ _FAST_MODE = False
 #   lm_linear       the ESMC language model's projections stay on ttnn.linear and its own program pick where ESMC
 #                   takes minimal_matmul (esmc._esmc_mm) or the 6B's multicast programs (esmc._lin6b_program):
 #                   ESMFold2 on Blackhole until a fold grades it.
+#   ef2_zt_bg       ESMFold2's resident trunk casts its [L, L, c] pair to bf16 on a host thread instead of the
+#                   main one, and uploads it at its first read inside the trunk's first step, so the cast runs
+#                   beside that step's injection. Host scheduling only: `upload` does the same cast, bit for bit.
+#   ef2_keep_mul    ESMFold2's per-loop LM dropout masks the pair straight from the packed keep words in one program
+#                   (tt_bio/keep_mul.py) instead of building the bf16 mask in 32 slabs and multiplying it in.
+#                   Bit-identical to that path at every length (padding rows too); 5.87 -> 1.59 ms a loop at 512 aa.
+#   ef2_conf_rm     ESMFold2's confidence head untilizes its narrow results (row scores, PAE/PDE expectations) on the
+#                   device before reading them, so the read carries the logical columns, not a 32-wide tile. Same values.
 #   ef2_atom_rope   ESMFold2's atom-transformer attention takes rotate_half(q), rotate_half(k) as one exact matmul
 #                   against a signed 32x32 permutation (esmfold2._rope_mm) instead of chunk/neg/concat, 12 times a
 #                   diffusion step on [B, 4, atoms, 32]. The fused rotary_embedding needs head_dim % 64 == 0 (wrp).
@@ -1176,7 +1184,7 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
           "trimul_t2m", "trimul_t2cm", "dit_fuse", "pair_mm", "ref_memo", "edm_device", "ws_l1acc", "ws_resid", "pib_where", "relp_host",
           "trimul_t2w", "narrow_bw16", "ws_l1dest", "opm_jd", "trimul_gin_hifi2", "trimul_gin_b8",
           "ef2_bit_draw", "ef2_pair_init", "ef2_lm_combine", "ef2_relpos_lookup",
-          "ef2_atom_ffn_split", "dit_hifi2", "dit_qsplit", "dit_sdpa_rd", "dit_qbox", "dit_mask_bf16", "dit_mask_chain", "dit_mask_mcast", "dit_kv_res", "dit_mask_dest", "dit_bias8", "dit_adaln_m5", "trimul_t1b8", "trimul_t1b8_il16", "trimul_t1_c256", "trimul_t1_c384", "trimul_t1_c320", "trimul_t1_c448", "trimul_t1_c512",
+          "ef2_atom_ffn_split", "ef2_zt_bg", "ef2_conf_flat", "ef2_keep_mul", "ef2_conf_rm", "dit_hifi2", "dit_qsplit", "dit_sdpa_rd", "dit_qbox", "dit_mask_bf16", "dit_mask_chain", "dit_mask_mcast", "dit_kv_res", "dit_mask_dest", "dit_bias8", "dit_adaln_m5", "trimul_t1b8", "trimul_t1b8_il16", "trimul_t1_c256", "trimul_t1_c384", "trimul_t1_c320", "trimul_t1_c448", "trimul_t1_c512",
           "dit_shoist", "triatt_ln", "apb_ln", "ws_lofi", "ws_lut2", "ws_chain", "ws_resid2", "ws_hsplit", "dit_kc", "dit_mask16", "trimul_sig6", "trimul_sig_lut2", "trimul_t1_lut2z", "trimul_gin_fuse",
           "dit_cond_jit", "relp_gather", "apb_cat", "dit_qkvf", "trimul_bres", "atomp_dev", "ie_dev", "lm_qk_chain",
           "lm_gate_ng", "lm_sdpa_stock", "lm_ln_stock", "lm_k64", "lm_linear", "triatt_hifi2", "dit_cond_jcat", "triatt_lofi", "triatt_lofi_sn", "triatt_k1", "ef2_atom_rope", "trunk_hifi2", "dit_sigf32",
@@ -1219,7 +1227,7 @@ UNGRADED_LEVERS = frozenset({"trimul_t2pk", "trimul_ln_fused", "atom_mod", "tria
                              "pair_mm", "ref_memo", "trimul_t2m", "edm_device", "ws_l1acc", "pib_where", "relp_host", "trimul_t2w",
                              "narrow_bw16", "ws_l1dest", "trimul_gin_hifi2", "trimul_gin_b8",
                              "ef2_bit_draw", "ef2_pair_init", "ef2_lm_combine",
-                             "ef2_relpos_lookup", "ef2_atom_ffn_split", "dit_hifi2", "dit_qsplit", "dit_sdpa_rd", "dit_qbox", "dit_mask_bf16", "dit_mask_chain", "dit_mask_mcast", "dit_mask_dest", "dit_bias8", "dit_adaln_m5",
+                             "ef2_relpos_lookup", "ef2_atom_ffn_split", "ef2_zt_bg", "ef2_conf_flat", "ef2_keep_mul", "ef2_conf_rm", "dit_hifi2", "dit_qsplit", "dit_sdpa_rd", "dit_qbox", "dit_mask_bf16", "dit_mask_chain", "dit_mask_mcast", "dit_mask_dest", "dit_bias8", "dit_adaln_m5",
                              "trimul_t1b8", "trimul_t1b8_il16", "trimul_t1_c256", "trimul_t1_c384", "trimul_t1_c320", "trimul_t1_c448", "trimul_t1_c512",
                              "dit_shoist", "triatt_ln", "apb_ln", "ws_lofi", "ws_lut2", "ws_chain", "ws_resid2", "ws_hsplit", "dit_kc", "dit_mask16", "trimul_sig6", "trimul_sig_lut2", "trimul_t1_lut2z", "trimul_gin_fuse",
                              "dit_cond_jit", "relp_gather", "apb_cat", "dit_qkvf", "triatt_hifi2", "dit_cond_jcat",
@@ -14391,6 +14399,9 @@ class TriangleAttention(Module):
                     if (not is_wormhole() and lever("triatt_sdpa_tail") and add_to_input and not ops.taping()
                         and not (_FP32_SOFTMAX or (self.fp32_softmax and not (_fused_hifi_on(self.fused_hifi) and lever("triatt_sdpa_f32s")))
                                  or _TRIATT_DUALPROBE or self.subtile or self.o_bias is not None)
+                        and self.head_dim == 32 and self.n_heads in (4, 8, 12, 16)
+                        and int(self.o_weight.shape[-2]) == self.n_heads * 32
+                        and int(self.o_weight.shape[-1]) == self.n_heads * 32
                         and int(x.shape[1]) <= _triatt_sdpa_tail.max_s()
                         and int(x.shape[2]) <= _triatt_sdpa_tail.max_s()
                         and int(x.shape[1]) >= 64 and int(x.shape[1]) % 64 == 0 and int(x.shape[2]) % 32 == 0)
@@ -14945,6 +14956,12 @@ class TriangleAttention(Module):
                 # that form too, so o stays head-major for it and the head concat goes.
                 g3d = (len(g.shape) != 4 and self.o_bias is not None and not self.subtile
                        and self.head_dim == 32 and _triatt_qkv.tail_on(biased=True))
+                # Stock SDPA requires its mask in DRAM; if triatt_ln placed triangle_bias in L1
+                # for triatt_sdpa_tail and sdpa_tail declined at runtime, move it back to DRAM.
+                if triangle_bias.memory_config().buffer_type != ttnn.BufferType.DRAM:
+                    _tb_dram = ttnn.to_memory_config(triangle_bias, ttnn.DRAM_MEMORY_CONFIG)
+                    ttnn.deallocate(triangle_bias)
+                    triangle_bias = _tb_dram
                 o = attend(qkv, triangle_bias, len(g.shape) == 4 or g3d,
                            g if len(g.shape) == 4 else None)
             if qkv is not None and not isinstance(qkv, tuple):  # the triple is freed inside attend
