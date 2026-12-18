@@ -2051,6 +2051,7 @@ MIN_N = 160
 T1_STATS = [0, 0]                 # served, declined
 T1_FG_STATS = [0, 0]              # register gate and split gather, counted independently
 T1_MC_STATS = [0]                 # served calls that multicast their weights (T1_MCAST)
+T1_WS_STATS = [0]                 # served calls that streamed their weights in one launch (trimul_t1_wstream)
 T1_REFUSED = set()                # padded x shapes whose outputs DRAM refused (fused_in_ln)
 T1_WHY = {}                       # decline reason -> calls (tenstorrent._t1_in)
 # (kt, ct2, ntg) -> (channel groups, row tiles per unit). c_z 128 (openfold3, boltz2) is one launch of
@@ -3053,6 +3054,7 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
                 T1_FG_STATS[0] += fg
                 T1_FG_STATS[1] += split
                 T1_MC_STATS[0] += mcast
+                T1_WS_STATS[0] += wstream
                 T1_GMASK_STATS[0] += gm
                 MASK_STATS[0] += mask is not None
             yield tuple(outs[:2])
