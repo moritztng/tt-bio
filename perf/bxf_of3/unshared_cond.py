@@ -1,0 +1,138 @@
+#!/usr/bin/env python3
+"""Does the batched rollout's win survive DISTINCT conditioning? (bxf-of3 pass 23)
+
+`fold_timeline --samples S` measured the sampler at k(2)=1.45 fast / 1.49 normal, and that
+looked like a `fold_many` was worth building. But `_denoise_samples`'s own docstring says
+where an S>1 win comes from, and it is not the axis: the samples of one step SHARE their
+noise level, so `si` is one tensor, `shared` is True, the DiT's conditioning linears run once
+instead of S times, and the per-block pair bias stays [1, 16, N, N] and broadcasts. It also
+says the atom transformers are device-bound and scale with S (235.05 s per sample vs 235.14 s
+batched at 730 tokens on Wormhole), so they contribute nothing.
+
+B DISTINCT targets share none of that: each member brings its own si and its own zij, so the
+conditioning linears run B times and the pair bias is [B, 16, N, N]. If the measured k is
+mostly the shared-conditioning effect, `fold_many` buys far less than the S curve implies and
+the port is not worth writing.
+
+This splits the two. `--unshared` hands `_denoise_samples` a distinct `si` per sample (a clone
+of the same values, so the arithmetic is unchanged and the output must not move), which flips
+`shared` to False and makes the DiT conditioning run per member -- exactly the B-targets cost
+for the conditioning half. The pair bias stays shared; that half is priced separately.
+
+    TT_VISIBLE_DEVICES=22 ... python3 perf/bxf_of3/unshared_cond.py --fast --samples 2 \
+        --unshared --out out/u2.json
+"""
+from __future__ import annotations
+
+import argparse
+import gc
+import json
+import os
+import statistics
+import sys
+import time
+from pathlib import Path
+
+TREE = Path(__file__).resolve().parents[2]
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--fast", action="store_true")
+    ap.add_argument("--samples", type=int, default=2)
+    ap.add_argument("--unshared", action="store_true")
+    ap.add_argument("--reps", type=int, default=3)
+    ap.add_argument("--out", required=True, type=Path)
+    ap.add_argument("--tree", type=Path, default=None)   # the shared .33 lane passes it
+    a = ap.parse_args()
+    global TREE
+    TREE = (a.tree or TREE).resolve()
+    for p in (TREE, TREE / "scripts" / "gpu_vs_tt", TREE / "perf"):
+        sys.path.insert(0, str(p))
+    import clocksample
+    import ttnn
+    import tt_baseline as B
+    import tt_bio.openfold3_fold as F
+    from tt_bio.main import (_detect_p300_devices, _find_ttnn_mesh_graph_descriptor,
+                             _resolve_sampling_steps)
+    if _detect_p300_devices() and not os.environ.get("TT_MESH_GRAPH_DESC_PATH"):
+        mgd = _find_ttnn_mesh_graph_descriptor("p150_mesh_graph_descriptor.textproto")
+        if mgd:
+            os.environ["TT_MESH_GRAPH_DESC_PATH"] = mgd
+    B.SAMPLING_STEPS = _resolve_sampling_steps(None, "openfold3")
+    fx = TREE / "perf" / "size512" / "fixtures"
+    one_fold = B.build_fold("openfold3", TREE / ".msa_xmodel_openfold3_512",
+                            fx / "cdk2x2_512.yaml", fx / "cdk2x2_512.a3m",
+                            samples=a.samples, fast=a.fast)[0]
+    one_fold()                                               # cold: compiles
+    models = [o for o in gc.get_objects() if isinstance(o, F.OpenFold3)]
+    assert len(models) == 1, f"expected one OpenFold3, got {len(models)}"
+    m = models[0]
+    dev = m.device
+
+    dm = m.sampler.dm
+    orig = dm._denoise_samples
+    n_cloned = [0]
+
+    def unshared(samples, *args, **kw):
+        """Give every sample its OWN si tensor. Same values, so the output must not move;
+        `shared` goes False, so the DiT conditioning runs per member, as B targets would."""
+        if len(samples) > 1:
+            new = []
+            for (si, rl, xl, t) in samples:
+                c = ttnn.clone(si)
+                n_cloned[0] += 1
+                new.append((c, rl, xl, t))
+            try:
+                return orig(new, *args, **kw)
+            finally:
+                for (c, _r, _x, _t) in new:
+                    ttnn.deallocate(c)
+        return orig(samples, *args, **kw)
+
+    if a.unshared:
+        dm._denoise_samples = unshared
+
+    # Bracket the sampler alone, synced, the same way fold_timeline does.
+    rec = {"n": 0, "synced_s": 0.0}
+    saved = m.sampler
+
+    def bracket(*args, **kw):
+        ttnn.synchronize_device(dev)
+        t0 = time.perf_counter()
+        r = saved(*args, **kw)
+        ttnn.synchronize_device(dev)
+        rec["n"] += 1
+        rec["synced_s"] += time.perf_counter() - t0
+        return r
+
+    m.sampler = bracket
+    walls, samplers, plddts = [], [], []
+    try:
+        with clocksample.during(period=0.25) as clk:
+            for _ in range(a.reps):
+                rec["n"] = 0
+                rec["synced_s"] = 0.0
+                t0 = time.perf_counter()
+                fold_s, out = one_fold()
+                walls.append(round(time.perf_counter() - t0, 4))
+                samplers.append(round(rec["synced_s"], 4))
+                plddts.append(out.get("plddt", out.get("complex_plddt"))
+                              if isinstance(out, dict) else None)
+    finally:
+        m.sampler = saved
+        dm._denoise_samples = orig
+    cs = clk.summary().get(0) or {}
+    res = {"fast": a.fast, "samples": a.samples, "unshared": a.unshared,
+           "clones": n_cloned[0], "wall_s": walls, "sampler_s": samplers,
+           "sampler_median_s": round(statistics.median(samplers), 4),
+           "sampler_per_sample_s": round(statistics.median(samplers) / a.samples, 4),
+           "plddt": plddts, "aiclk_median": cs.get("median"), "aiclk_min": cs.get("min"),
+           "loadavg": os.getloadavg()[0]}
+    print(json.dumps(res), flush=True)
+    a.out.parent.mkdir(parents=True, exist_ok=True)
+    a.out.write_text(json.dumps(res, indent=2) + "\n")
+
+
+if __name__ == "__main__":
+    main()
