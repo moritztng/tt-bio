@@ -138,6 +138,10 @@ def test_t2_fit_block_by_width():
     assert TTL.t2_fit_block(12, 12, L1_ALLOCATOR_BANK) == TTL.T2_BLOCK[(12, 12)]
     assert TTL.t2_fit_block(10, 10, L1_ALLOCATOR_BANK) == (4, 10, 1, 4, 1)
     assert TTL.t2_fit_block(14, 14, L1_ALLOCATOR_BANK) == (2, 14, 1, 2, 1)
+    # with T2CM's part cap (Blackhole 2): c_z 320 drops to Mb 2, where the stage fits in two parts; 448/512 unchanged
+    assert TTL.t2_fit_block(10, 10, L1_ALLOCATOR_BANK, 2) == (2, 10, 1, 2, 1)
+    assert TTL.t2_fit_block(14, 14, L1_ALLOCATOR_BANK, 2) == (2, 14, 1, 2, 1)
+    assert TTL.t2_fit_block(16, 16, L1_ALLOCATOR_BANK, 2) == (1, 16, 1, 1, 1)
     assert TTL.t2_wide(10, 10) and TTL.t2_wide(14, 14) and not TTL.t2_wide(8, 8) and not TTL.t2_wide(8, 12)
 
 

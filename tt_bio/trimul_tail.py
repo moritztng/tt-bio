@@ -996,6 +996,8 @@ def t2_wide(kt, nt):
 # find out whether Mb is bit-identical (it should be: rows are independent and K stays one block) and whether a
 # smaller block clears the static-CB clash the planner's idle-L1 gate does not see.
 T2_MB = os.environ.get("TT_BIO_T2_MB")
+# A/B knob: T2's wide-key block prefers the Mb at which T2CM fits (`t2_fit_block` max_p). True is production.
+T2_FIT_CM = env_flag("TT_BIO_T2_FIT_CM", True)
 
 
 @lru_cache(maxsize=None)
@@ -1004,18 +1006,33 @@ def _t2_fit_here(kt, nt):
     if T2_MB:
         mb = int(T2_MB)
         return (mb, kt, 1, mb, 1) if (mb * nt) % 4 == 0 else None
-    return t2_fit_block(kt, nt, _l1_bank_bytes())
+    from .tenstorrent import arch_name
+    return t2_fit_block(kt, nt, _l1_bank_bytes(), T2CM_MAX_P.get(arch_name(), 1) if T2_FIT_CM else None)
 
 
-def t2_fit_block(kt, nt, l1):
+def t2_fit_block(kt, nt, l1, max_p=None):
     """T2's block at a key outside T2_BLOCK: one K block, so the contraction order is the projection's, and the most
     rows per block (4, 2, else 1) whose plain-form buffers fit L1, or None. c_z 320 gets (4, 10, 1, 4, 1), 448 (2, 14, 1, 2, 1),
     512 (1, 16, 1, 1, 1): its 512 KB Wp leaves room for one row tile (1.07 MB of CBs).
-    The GATE form, which holds Wg too, still declines on its own L1 check where it does not fit."""
-    for mb in (4, 2, 1):
-        if (mb * nt) % 4 == 0 and _t2_tiles(kt, nt, mb) * MG.tile_bytes(ttnn.bfloat16) <= 0.85 * l1:
-            return (mb, kt, 1, mb, 1)
-    return None
+    The GATE form, which holds Wg too, still declines on its own L1 check where it does not fit.
+
+    `max_p`: prefer the largest Mb at which T2CM's stage also fits in at most `max_p` row parts. Mb is bit-identical
+    (rows are independent and K stays one block; c_z 448 at Mb 2 and 1, max_abs_diff 0.0), so this only decides
+    whether T2CM can serve. c_z 320 is the key it moves: Mb 4 needs P = 4 (> Blackhole's 2) and T2CM declined every
+    call; Mb 2 fits at P = 2 and T2CM serves, 512 tokens on a .33 BH chip at 1350 MHz: 7.74 -> 7.39 and 8.15 -> 7.84 ms
+    a call (start / end), bit-exact. Plain T2 at Mb 2 is not slower there (7.74 / 8.15 vs 7.98 / 8.22 at Mb 4).
+    448 and 512 have no Mb at which the stage fits, and keep their plain block."""
+    fits = [mb for mb in (4, 2, 1)
+            if (mb * nt) % 4 == 0 and _t2_tiles(kt, nt, mb) * MG.tile_bytes(ttnn.bfloat16) <= 0.85 * l1]
+    if not fits:
+        return None
+    if max_p:
+        for mb in fits:
+            if any((TILE // P) % mb == 0
+                   and _t2_tiles(kt, nt, mb, False, (0, P)) * MG.tile_bytes(ttnn.bfloat16) <= 0.85 * l1
+                   for P in (1, 2, 4) if P <= max_p):
+                return (mb, kt, 1, mb, 1)
+    return (fits[0], kt, 1, fits[0], 1)
 # RFD4's (8, 12) (hidden 256 -> c_z 384) at the same block, only in the float32-stream form (`copy`, T2_RES32),
 # whose caller (the rfd4 trunk's `pair_tail` lever) gates it: no other model's T2 eligibility changes.
 T2_RES32_KEYS = {(8, 12)}
