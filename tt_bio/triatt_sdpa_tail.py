@@ -547,9 +547,10 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
 
 
 def sdpa_tail(q, k, v, mask, g, wo, z_in, z_out, scale: float,
-              rows: int | None = None, out_t: bool = False, ckc: tuple | None = None):
+              rows: int | None = None, out_t: bool = False, ckc: tuple | None = None,
+              ending: bool | None = None):
     """Run fused SDPA + gated out-projection + residual, returning z_out (or None if declined)."""
-    from .tenstorrent import COMPUTE_GRID_MAIN, lever, lofi_allowed
+    from .tenstorrent import COMPUTE_GRID_MAIN, triatt_lofi_on
     grid = tuple(COMPUTE_GRID_MAIN)
     if (any(not _dram_tile(t, (ttnn.bfloat16, ttnn.bfloat8_b), allow_l1=True) for t in (q, k, v, g, mask))
             or not _dram_tile(wo, (ttnn.bfloat16, ttnn.bfloat8_b))
@@ -569,11 +570,12 @@ def sdpa_tail(q, k, v, mask, g, wo, z_in, z_out, scale: float,
         STATS[1] += 1
         return None
 
-    # Default ckc: HiFi2 (or LoFi when `triatt_lofi` is active on Blackhole), math_approx=True, fp32_dest_acc=False.
+    # Default ckc: HiFi2 (or LoFi when `triatt_lofi`, or `triatt_lofi_sn` on a starting-node call, is
+    # active on Blackhole), math_approx=True, fp32_dest_acc=False. `ending` is the caller's variant,
+    # which only the node-scoped lever reads.
     if ckc is None:
-        fidelity = (ttnn.MathFidelity.LoFi if (lever("triatt_lofi") and lofi_allowed())
-                    else ttnn.MathFidelity.HiFi2)
-        ckc = (fidelity, True, False, False)
+        ckc = (ttnn.MathFidelity.LoFi if triatt_lofi_on(ending) else ttnn.MathFidelity.HiFi2,
+               True, False, False)
     buf_key = tuple(t.memory_config().buffer_type for t in (q, k, v, g, mask))
     key = (B, H, S_raw, S, q.dtype, k.dtype, v.dtype, g.dtype, mask.dtype, wo.dtype, buf_key,
            int(g.padded_shape[2]), int(mask.padded_shape[2]), int(mask.padded_shape[3]),

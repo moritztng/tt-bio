@@ -897,6 +897,9 @@ _FAST_MODE = False
 #                   scales with their sigmoid, the two shifts, the two gates), whose halves the layer reads in place
 #                   (`addcmul_at`); same K, so each term's arithmetic is unchanged.
 #   triatt_lofi     triangle attention's fused SDPA (QK^T and PV) at LoFi instead of HiFi2; the softmax is unchanged.
+#   triatt_lofi_sn  triatt_lofi scoped to the STARTING-node triangle attention: LoFi there, HiFi2 for the
+#                   ending-node one, in every cycle. Half the calls. The fused tail is the only path that
+#                   knows its variant, so the unfused fallback stays HiFi2.
 #   triatt_tail_free  the tri-att tail into z^T prices its stage against the L1 free now, not 0.75 of a bank, so
 #                   512 channels take the 8-row block (one program, no pair_transpose_add). Same sums a row; moves
 #                   which program writes the ending update, so not torch.equal at the block.
@@ -1162,7 +1165,7 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
           "ef2_atom_ffn_split", "dit_hifi2", "dit_qsplit", "dit_sdpa_rd", "dit_qbox", "dit_mask_bf16", "dit_mask_chain", "dit_mask_mcast", "dit_kv_res", "dit_mask_dest", "dit_bias8", "dit_adaln_m5", "trimul_t1b8", "trimul_t1_c256", "trimul_t1_c384", "trimul_t1_c320", "trimul_t1_c448", "trimul_t1_c512",
           "dit_shoist", "triatt_ln", "apb_ln", "ws_lofi", "ws_lut2", "ws_chain", "ws_resid2", "ws_hsplit", "dit_kc", "dit_mask16", "trimul_sig6", "trimul_sig_lut2", "trimul_t1_lut2z", "trimul_gin_fuse",
           "dit_cond_jit", "relp_gather", "apb_cat", "dit_qkvf", "trimul_bres", "atomp_dev", "ie_dev", "lm_qk_chain",
-          "lm_gate_ng", "lm_sdpa_stock", "lm_ln_stock", "lm_k64", "lm_linear", "triatt_hifi2", "dit_cond_jcat", "triatt_lofi", "triatt_k1", "ef2_atom_rope", "trunk_hifi2", "dit_sigf32",
+          "lm_gate_ng", "lm_sdpa_stock", "lm_ln_stock", "lm_k64", "lm_linear", "triatt_hifi2", "dit_cond_jcat", "triatt_lofi", "triatt_lofi_sn", "triatt_k1", "ef2_atom_rope", "trunk_hifi2", "dit_sigf32",
           "triatt_ln_b8", "triatt_ln_b8g", "trimul_t1w8", "atom_l1", "trimul_gin_w8", "dit_l1", "opm_b8cfg", "trimul_bres_bh", "ws_psilu",
             "trimul_t2fold", "dit_mask8", "trimul_bres_b8", "ws_b8_plain", "dit_shard", "dit_shoist_mm", "dit_step_mm", "dit_fc123g", "dit_tl1", "dit_cond_grid", "dit_cond_l1", "dit_act_l1", "trimul_t1_psig", "trimul_t2_psig", "pz_device", "dit_mod16", "pair_mm_tr", "triatt_q10", "bres_ta_hifi3", "pair_block", "pair_tail",
            "pair_bias_rms", "pair_write_res", "dit_cond_steps", "trimul_bres_hifi2", "pair_tail_small", "pair_bf16z",
@@ -1203,7 +1206,7 @@ UNGRADED_LEVERS = frozenset({"atom_mod", "triatt_tail_pg", "trimul_t1b8_near", "
                              "trimul_t1b8", "trimul_t1_c256", "trimul_t1_c384", "trimul_t1_c320", "trimul_t1_c448", "trimul_t1_c512",
                              "dit_shoist", "triatt_ln", "apb_ln", "ws_lofi", "ws_lut2", "ws_chain", "ws_resid2", "ws_hsplit", "dit_kc", "dit_mask16", "trimul_sig6", "trimul_sig_lut2", "trimul_t1_lut2z", "trimul_gin_fuse",
                              "dit_cond_jit", "relp_gather", "apb_cat", "dit_qkvf", "triatt_hifi2", "dit_cond_jcat",
-                             "triatt_lofi", "triatt_k1", "ef2_atom_rope", "trunk_hifi2", "dit_sigf32", "triatt_ln_b8",
+                             "triatt_lofi", "triatt_lofi_sn", "triatt_k1", "ef2_atom_rope", "trunk_hifi2", "dit_sigf32", "triatt_ln_b8",
                              "triatt_ln_b8g", "trimul_t1w8", "trimul_gin_w8", "opm_b8cfg", "trimul_bres_bh", "ws_psilu",
                              "trimul_t2fold", "dit_mask8", "trimul_bres_b8", "ws_b8_plain", "dit_shoist_mm", "dit_step_mm", "dit_fc123g",
                              "trimul_t1_psig", "dit_mod16", "pair_mm_tr", "triatt_q10", "pair_block", "pair_tail",
@@ -1376,6 +1379,17 @@ def lever(name: str) -> bool:
 def lever_built(name: str) -> bool:
     """Whether a build must prepare for `name`: active, or in a set the model may fold under (`_ALSO`)."""
     return name in _LEVERS or name in _ALSO
+
+
+def triatt_lofi_on(ending: bool | None = None) -> bool:
+    """Whether this triangle-attention SDPA call runs at LoFi instead of HiFi2.
+
+    `ending` is the call's own variant: False for the starting-node triangle attention, True for the
+    ending-node one, None for a caller that does not know (the unfused fallback). `triatt_lofi_sn`
+    reads it and is the only lever that needs it; a None caller never gets LoFi from it.
+    """
+    return lofi_allowed() and (lever("triatt_lofi")
+                               or (lever("triatt_lofi_sn") and ending is False))
 
 
 _SILU_CKCS = {}
@@ -14828,7 +14842,7 @@ class TriangleAttention(Module):
                     if t_zt is not None:
                         fused_z = _triatt_sdpa_tail.sdpa_tail(
                             q_t, k_t, v_t, b_t, g, self.o_weight, x_in, t_zt,
-                            self.scale ** -1, rows=pitch_rows, out_t=True)
+                            self.scale ** -1, rows=pitch_rows, out_t=True, ending=False)
                         if fused_z is not None:
                             zt.append(t_zt)
                             zt.append("zt_only")
@@ -14837,11 +14851,11 @@ class TriangleAttention(Module):
                     if fused_z is None:
                         fused_z = _triatt_sdpa_tail.sdpa_tail(
                             q_t, k_t, v_t, b_t, g, self.o_weight, x_in, x_in,
-                            self.scale ** -1, rows=pitch_rows, out_t=False)
+                            self.scale ** -1, rows=pitch_rows, out_t=False, ending=False)
                 else:
                     fused_z = _triatt_sdpa_tail.sdpa_tail(
                         q_t, k_t, v_t, b_t, g, self.o_weight, x, x_in,
-                        self.scale ** -1, rows=pitch_rows, out_t=True)
+                        self.scale ** -1, rows=pitch_rows, out_t=True, ending=True)
                 if b_t is not triangle_bias:
                     ttnn.deallocate(b_t)
                 if fused_z is not None:
