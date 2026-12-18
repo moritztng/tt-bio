@@ -41,6 +41,13 @@ case "$JOB" in
          echo "--- c=$c abl levers=$TT_BIO_LEVERS $(date -u +%FT%TZ)"
          $R perf/spd_trimul/in_t1.py --c $c --hidden $c --ns 512 --reps 10 --fid HiFi2 --w8 --set "$K" \
            --abl ${ABLS:-639,527,112,116,624,559,543,591,1,2,4,16,32,64,512} --out $W/abl_c$c.jsonl; echo "rc=$?"; done;;
+  sig) # T1 gate sigmoid form (SIGPOLY_OV 1 poly8 = fold default, 2 poly6, 3 BH LUT2, 4 BH zero-leak LUT2) at the
+       # fold's T1 config, movement on; error vs float64 per arm. Sigmoid is 0.79 ms of c256's 2.27 ms compute side.
+       K="T1_PSIG=1,T1_G8=1,T1_B8=1,T1_B8_IL16=1"
+       for c in ${CZ:-256}; do export TT_BIO_LEVERS="$ESM"; [ "$c" != 256 ] && TT_BIO_LEVERS="$ESM+trimul_t1_c$c"
+         for v in ${ARMS:-1 2 3 4 1}; do echo "--- c=$c SIGPOLY_OV=$v $(date -u +%FT%TZ)"
+           $R perf/spd_trimul/in_t1.py --c $c --hidden $c --ns 512 --reps 10 --fid HiFi2 --w8 --set "$K,SIGPOLY_OV=$v" \
+             --out $W/sig_c$c.jsonl; echo "rc=$?"; done; done;;
   ws) # T1_WSTREAM (single-launch weight-streaming T1 via multicast): base, ws, base, ws; w8 and bf16 weights
        K="T1_PSIG=1,T1_G8=1,T1_B8=1,T1_B8_IL16=1"
        WFLAG="--w8"; [ "${W8:-1}" = 0 ] && WFLAG=""
