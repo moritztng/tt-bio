@@ -7,6 +7,7 @@ target in that process and carries the trace captures, so the served steady stat
     python3 perf/bxf_ddev2/served6_read.py <served6 dir>
 """
 import json
+import re
 import statistics as st
 import sys
 from pathlib import Path
@@ -15,7 +16,8 @@ root = Path(sys.argv[1] if len(sys.argv) > 1 else ".")
 legs = {}
 for f in sorted(root.glob("*/bench.jsonl")):
     leg = f.parent.name
-    arm = "held" if "B_" in leg else "clear"
+    m = re.search(r"_leg\d+([AB])_", leg)
+    arm = "held" if m and m.group(1) == "B" else "clear"
     reps = [json.loads(l) for l in open(f)]
     reps = [r for r in reps if r.get("ev") == "rep"]
     seen, rows = {}, []
