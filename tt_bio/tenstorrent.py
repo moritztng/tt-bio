@@ -1176,7 +1176,7 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
            "dit_mmgate", "triatt_tail_t_pipe", "apb_sdpa", "apb_qkvf", "triatt_stream", "triatt_pack_grid", "triatt_tail_pg",
            "pwa_heads", "pwa_mm_hifi3", "pair_recycle", "triatt_sdpa_tail",
            "pair_ln", "pair_ln_hm", "apb_qkvf_bf16", "dit_w8", "dit_qkvf_h2",
-           "dit_ew_f32", "dit_sparse_a2t", "dit_cond_sh8", "atom_trans_gres", "pair_trans_pb", "pair_trans_pb_lofi", "diff_lanes", "dit_sig_bf16", "dit_sig_cons")
+           "dit_ew_f32", "dit_sparse_a2t", "dit_cond_sh8", "atom_trans_gres", "pair_trans_pb", "pair_trans_pb_lofi", "diff_lanes", "dit_sig_bf16", "dit_sig_cons", "dit_gres_m2", "dit_act_l1_tok")
 # Named but in no shared mode set until their fold grade puts them in one. ESMFold2's own --fast set
 # (esmfold2_runtime.LEVERS_FAST) names trimul_b8in and the ef2_* switches, graded on ESMFold2's fold. AF2 names
 # triatt_tail_bias and pair_mm in its own set: graded on AF2-IG only, and each would reach any other
@@ -1217,7 +1217,7 @@ UNGRADED_LEVERS = frozenset({"atom_mod", "triatt_tail_pg", "trimul_t1b8_near", "
                              "dit_mmgate", "triatt_tail_t_pipe", "apb_sdpa", "apb_qkvf", "triatt_stream", "triatt_pack_grid", "pair_recycle",
                              "dit_cond_l1", "dit_act_l1", "pair_ln", "pair_ln_hm", "apb_qkvf_bf16", "dit_w8", "dit_qkvf_h2",
                              "dit_ew_f32", "dit_sparse_a2t", "dit_cond_sh8", "atom_trans_gres", "pair_trans_pb", "pair_trans_pb_lofi",
-                             "diff_lanes", "dit_sig_bf16", "dit_sig_cons"})
+                             "diff_lanes", "dit_sig_bf16", "dit_sig_cons", "dit_gres_m2", "dit_act_l1_tok"})
 # trimul_gin is fast-only. Fast grade (fast vs fast+trimul_gin, Wormhole, 9DBP/9W89/9W8A, 21 paired folds)
 # PASS: docking 5/21 -> 9/21, every CI covers 0 or sits on the better side. Normal grade against stack6
 # (23 paired folds) FAIL on dockq, lddt_ca and irmsd. The loss is two 9W8A cold folds, where stack6 lands
@@ -3552,7 +3552,7 @@ def dit_mmgate(x, n, w12_for, lp):
     return out
 
 
-def dit_gres_mm(x, w, gate, resid, ckc, k1):
+def dit_gres_mm(x, w, gate, resid, ckc, k1, memory_config=None):
     """`resid + gate * (x @ w)` as one mm_gres matmul (`dit_gres`), or None where it does not serve: the lever off, no
     measured block for the shape (Blackhole: fp32 accumulation only), a gate the kernel cannot read in place, a
     residual whose rows are not x's. `gate` is a tensor or a `_ColWin`, with x's rows or one sample's rows shared by
@@ -3566,17 +3566,25 @@ def dit_gres_mm(x, w, gate, resid, ckc, k1):
     # cores in 1 M-block with identical K-reduction order (bit-exact, -8% to -11%).
     bh_120 = (not is_wormhole() and k1 and lever("dit_gres_n3") and not lever("dit_lean")
               and (kt, nt) in ((32, 24), (48, 24)) and COMPUTE_GRID_MAIN == (12, 10) and 100 <= mt <= 130)
+    # At B=1 512aa (mt=16, nt=24), (4,4,3,1,3) on (11,10) pads every active core to M_block=4 for only 2 real
+    # row tiles (50% wasted work + 46 idle cores). (2,4,3,1,3) on (8,8) keeps K_block=4 and subblock=1x3 (bit-exact).
+    bh_m2 = (not is_wormhole() and k1 and lever("dit_gres_m2") and lever("dit_gres_n3") and not lever("dit_lean")
+             and (kt, nt) in ((32, 24), (48, 24)) and mt == 16
+             and COMPUTE_GRID_MAIN[0] >= 8 and COMPUTE_GRID_MAIN[1] >= 8)
     blk = ((13, 4, 2, 1, 2) if bh_120 else
+           (2, 4, 3, 1, 3) if bh_m2 else
            (_DIT_GRES_MM.get((bool(k1), kt, nt)) if is_wormhole() else (
                ((lever("dit_lean") and _DIT_LEAN_BH.get((kt, nt)))
                 or (lever("dit_gres_n3") and _DIT_GRES_N3_BH.get((kt, nt)))
                 or _DIT_GRES_MM_BH.get((kt, nt))) if k1 else None)))
     if blk is None:
         return None
+    grid = (8, 8) if bh_m2 else COMPUTE_GRID_MAIN
     from tt_bio import mm_gres
     try:
         out = mm_gres.matmul_gate_add(x, w, None, tuple(gate) if isinstance(gate, _ColWin) else gate, resid, blk,
-                                      COMPUTE_GRID_MAIN, ckc, transpose=not bh_120)
+                                      grid, ckc, memory_config=memory_config or ttnn.DRAM_MEMORY_CONFIG,
+                                      transpose=not bh_120)
     except RuntimeError:   # a block the program cannot place at this shape: today's path serves it
         out = None
     DIT_GRES_STATS[0 if out is not None else 1] += 1
@@ -16034,7 +16042,8 @@ class AttentionPairBias(Module):
         if gres is None or self.atom_level:
             return None
         gate = gres[1]() if callable(gres[1]) else gres[1]
-        out = dit_gres_mm(o, o_weight, gate, gres[0], ckc, k1)
+        out_mc = gres[2] if len(gres) > 2 else None
+        out = dit_gres_mm(o, o_weight, gate, gres[0], ckc, k1, memory_config=out_mc)
         self.gres_hit = out is not None
         return out
 
@@ -18603,7 +18612,10 @@ class AdaLN(Module):
         memory_config = _adaln_memory_config(self.atom_level, large_seq_len)
         if (not self.atom_level and lever("adaln_at") and s_terms is not None and dtype in (None, ttnn.bfloat16)
                 and isinstance(s_terms, _SigTerms) and isinstance(s_terms[0], _ColWin)):
-            out = _ln_split.adaln(a, s_terms[0], s_terms[1], sig_w=isinstance(s_terms[0], _SigColWin))
+            l1_tok = (lever("dit_act_l1_tok") and not is_wormhole() and not ops.taping()
+                      and _l1_fits(_padded_bytes(a.shape, 2), 8.0, _DIT_L1_RESERVE))
+            out = _ln_split.adaln(a, s_terms[0], s_terms[1], sig_w=isinstance(s_terms[0], _SigColWin),
+                                  memory_config=ttnn.L1_MEMORY_CONFIG if l1_tok else None, fast=l1_tok)
             if out is not None:
                 return out
         if (not self.atom_level and lever("dit_adaln_m5") and a.dtype == ttnn.float32 and isinstance(s_terms, _SigTerms)
@@ -18774,7 +18786,7 @@ class ConditionedTransitionBlock(Module):
 
     def __call__(
         self, a: ttnn.Tensor, s: ttnn.Tensor, large_seq_len: bool = False, cond=None, residual=None,
-        free_after_adaln=None,
+        free_after_adaln=None, out_mc=None,
     ) -> ttnn.Tensor:
         """`cond`, when given, is `(s_terms, s_out)` already computed by the caller, with `s_out`
         ALREADY through its sigmoid -- the concatenated projection applies it in the matmul's own
@@ -18787,7 +18799,7 @@ class ConditionedTransitionBlock(Module):
         if callable(s_out):
             s_out = s_out()
         b_to_a_w = self._w_b8("b2a", self.b_to_a_weight)
-        gres = self._gres_fn(s_out, residual, b_to_a_w)
+        gres = self._gres_fn(s_out, residual, b_to_a_w, out_mc=out_mc)
         b_a = (_dit_transition_sharded(a, self.swish_weight, self.gates_weight, self.a_to_b_weight,
                                        b_to_a_w, self.compute_kernel_config, self._w123(), out_fn=gres)
                if lever("dit_shard") and not self.atom_level and self.a_to_b_gate
@@ -18911,7 +18923,7 @@ class ConditionedTransitionBlock(Module):
         ttnn.deallocate(b)
         return self._gated_residual(b_a, s, s_out, residual, s_keep=s_memo)
 
-    def _gres_fn(self, s_out, residual, b_to_a_w=None):
+    def _gres_fn(self, s_out, residual, b_to_a_w=None, out_mc=None):
         """`dit_gres` on the transition: `b -> residual + s_out * (b @ b_to_a)` as one mm_gres program, returning
         None where it declines; None outright unless the token DiT hands in a windowed gate and the residual."""
         if residual is None or self.atom_level or not isinstance(s_out, _ColWin) or not lever("dit_gres"):
@@ -18919,7 +18931,7 @@ class ConditionedTransitionBlock(Module):
         ckc = self.compute_kernel_config
         k1 = bool(getattr(ckc, "fp32_dest_acc_en", False))
         w = self.b_to_a_weight if b_to_a_w is None else b_to_a_w
-        return lambda b: dit_gres_mm(b, w, s_out, residual, ckc, k1)
+        return lambda b: dit_gres_mm(b, w, s_out, residual, ckc, k1, memory_config=out_mc)
 
     @staticmethod
     def _gated_residual(b_a, s, s_out, residual, s_keep: bool = False):
@@ -19019,6 +19031,7 @@ class DiffusionTransformerLayer(Module):
         keys_indexing: "ttnn.Tensor | _AtomShiftGather | None" = None,
         large_seq_len: bool = False,
         cond=None,
+        out_l1: bool = False,
     ) -> ttnn.Tensor:
         """`cond`, when given, is this layer's slice of the hoisted conditioning half:
         `(attn_s_terms, attn_s_out, trans_s_terms, trans_s_out)`, both `s_out` post-sigmoid."""
@@ -19040,13 +19053,16 @@ class DiffusionTransformerLayer(Module):
                 self.s_o, self._s_o_src = s_o, s
         else:
             s_o = self.s_o
+        l1_res = (not self.atom_level and not self.no_residual and lever("dit_act_l1_tok")
+                  and not is_wormhole() and not ops.taping() and a.dtype == ttnn.bfloat16
+                  and _ln_split.can_adaln(a) and _l1_fits(_padded_bytes(a.shape, 2), 8.0, _DIT_L1_RESERVE))
         b_in = self.adaln(a, s, large_seq_len=large_seq_len, s_terms=t_attn)
         if not self.atom_level:
             # z is the bias the sampler staged once per rollout (`_stage_token_bias`): scaled, permuted and padded
             # past the sequence, which is what `bias_precomputed` reads (finish_bias is the identity here), so q, k
             # and v reach that width with one pad of the fused qkv instead of three.
-            b = self.attn_pair_bias(b_in, z, bias_precomputed=True,
-                                    gres=None if self.no_residual else (a, s_o))
+            gres_arg = None if self.no_residual else ((a, s_o, ttnn.L1_MEMORY_CONFIG) if l1_res else (a, s_o))
+            b = self.attn_pair_bias(b_in, z, bias_precomputed=True, gres=gres_arg)
         else:
             b = self.attn_pair_bias(b_in, z, keys_indexing)
         ttnn.deallocate(b_in)
@@ -19083,12 +19099,17 @@ class DiffusionTransformerLayer(Module):
         elif (isinstance(s_o2_pre, _ColWin) or callable(s_o2_pre)
               or (self.atom_level and not self.no_residual and _B2_ADALN_S_MEMO
                   and lever("atom_trans_gres") and lever("adaln_mod") and cond is None)):
+            a_in = a
             a = gated(a)
             if a is not b:
                 ttnn.deallocate(b)
-            a = self.transition(a, s, large_seq_len=large_seq_len,
-                                cond=(t_trans, s_o2_pre) if cond is not None else None,
-                                residual=a, free_after_adaln=free_ad)
+            a_next = self.transition(a, s, large_seq_len=large_seq_len,
+                                     cond=(t_trans, s_o2_pre) if cond is not None else None,
+                                     residual=a, free_after_adaln=free_ad,
+                                     out_mc=ttnn.L1_MEMORY_CONFIG if (l1_res and out_l1) else None)
+            if l1_res and a is not a_in and a is not a_next:
+                ttnn.deallocate(a)
+            a = a_next
         else:
             a = gated(a)
             if a is not b:
@@ -19472,13 +19493,17 @@ class DiffusionTransformer(Module):
             return (terms, parts[4], type(terms)((parts[2], parts[3])), parts[5]), parts
 
         try:
+            n_layers = len(self.layers)
             if isinstance(z, (list, tuple)):
                 # L7: the head-ranges were cut once per fold (AtomDiffusion._hoist_layer_bias),
                 # because z is constant across the whole denoise rollout.
                 for i, (layer, z_layer) in enumerate(zip(self.layers, z)):
                     cond, parts = bundle(i)
+                    prev_a = a
                     a = layer(a, s, z_layer, keys_indexing, large_seq_len=large_seq_len,
-                              cond=cond)
+                              cond=cond, out_l1=i + 1 < n_layers)
+                    if i > 0 and prev_a is not a and prev_a.memory_config() == ttnn.L1_MEMORY_CONFIG:
+                        ttnn.deallocate(prev_a)
                     for x in parts:
                         if x is not None:
                             ttnn.deallocate(x)
@@ -19487,6 +19512,7 @@ class DiffusionTransformer(Module):
             dim = z.shape[1] // len(self.layers)
             for i, layer in enumerate(self.layers):
                 cond, parts = bundle(i)
+                prev_a = a
                 a = layer(
                     a,
                     s,
@@ -19494,7 +19520,10 @@ class DiffusionTransformer(Module):
                     keys_indexing,
                     large_seq_len=large_seq_len,
                     cond=cond,
+                    out_l1=i + 1 < n_layers,
                 )
+                if i > 0 and prev_a is not a and prev_a.memory_config() == ttnn.L1_MEMORY_CONFIG:
+                    ttnn.deallocate(prev_a)
                 for x in parts:
                     if x is not None:
                         ttnn.deallocate(x)
