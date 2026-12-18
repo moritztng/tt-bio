@@ -54,8 +54,9 @@ timeout -s INT -k 60 300 env "${COMMON_ENV[@]}" "$PY" "$ROOT/perf/rfd4/g2small/g
   || echo "$(stamp) [gap_diag] 256_b16_trace WARN rc=$?"
 
 # 2. Whole-design fair/run.py paired A/B with V6 stack (including fixed trimul_t1b8_near at 128 b128 & 256 b32!)
-FAIR128=(--spec "$SPEC128" --weights "$W" --part p300c-dev --batches 3 --shared-box --max-foreign-cores 64 --quiet-timeout 0)
-FAIR256=(--spec "$SPEC256" --weights "$W" --part p300c-dev --batches 3 --shared-box --max-foreign-cores 64 --quiet-timeout 0)
+PART="${PART:-p150a-dev}"
+FAIR128=(--spec "$SPEC128" --weights "$W" --part "$PART" --batches 3 --shared-box --max-foreign-cores 64 --quiet-timeout 0)
+FAIR256=(--spec "$SPEC256" --weights "$W" --part "$PART" --batches 3 --shared-box --max-foreign-cores 64 --quiet-timeout 0)
 
 run_fair() {
   local label="$1"; shift
