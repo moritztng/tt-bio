@@ -1,6 +1,6 @@
 #!/bin/bash
 # bxf-of3 pass 8: per-stage card-idle budget of the page fold (fold_timeline.py), then the dit_shoist
-# L1-refusal repro. Untimed attribution, no lock. Waits for the accuracy grade (grade/pid) to release card 2.
+# free tracer (shoist_probe.py). Untimed attribution, no lock. Waits for the accuracy grade (grade/pid) to release card 2.
 set -u
 WT=/home/ttuser/.coworker/wt/bxf-of3; PY=/home/ttuser/tt-bio-dev/env/bin/python3; CARD=2
 OUT=$WT/artifacts/bxf-of3/timeline; LOG=$OUT/run.log; mkdir -p "$OUT"; cd "$WT" || exit 1
@@ -17,11 +17,10 @@ run base_normal "" ""
 run base_fast "" --fast
 run stack_fast "$SF" --fast
 run stack_normal "$SN" ""
-for L in "+dit_shoist,-dit_l1" "+dit_shoist"; do
+for L in "+dit_shoist" "+dit_shoist,-dit_l1"; do
   t=shoist_${L//[^a-z0-9]/_}
   echo "=== $(date -u +%FT%TZ) $t" >> "$LOG"
-  dev TT_BIO_LEVERS="$L" timeout 600 "$PY" perf/bxf_of3/bh_screen.py --one --fast --repeat 1 --name "$t" \
-      --out "$OUT/$t.json" >> "$OUT/$t.log" 2>&1
+  dev TT_BIO_LEVERS="$L" timeout 600 "$PY" perf/bxf_of3/shoist_probe.py --out "$OUT/$t.json" > "$OUT/$t.log" 2>&1
   echo "=== rc=$? $(date -u +%FT%TZ) $t" >> "$LOG"
 done
 echo "ALL DONE $(date -u +%FT%TZ)" >> "$LOG"
