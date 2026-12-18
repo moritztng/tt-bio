@@ -176,7 +176,7 @@ PV2 = a.model == "protenix-v2"
 # `L=+lever` edits the model's own mode set (tenstorrent.model_levers), which every model reads from TT_BIO_LEVERS.
 RELATIVE = LEVER_SPEC is not None and LEVER_SPEC[:1] in ("+", "-")
 if LEVER_SPEC is not None and (RELATIVE and PV2 or a.model in ("openfold3", "openbind", "rf3", "opendde", "opendde-abag", "boltz2", "esmfold2",
-                                           "esmfold2-fast", "mol1")):
+                                           "esmfold2-fast", "mol1", "opendde-v2")):
     # OpenFold3, OpenBind-0, RF3, OpenDDE and Boltz-2 build under `tenstorrent.model_levers()`, ESMFold2 folds under
     # `lever_scope`; all read the set from TT_BIO_LEVERS.
     ARM_ENV["TT_BIO_LEVERS"] = LEVER_SPEC
