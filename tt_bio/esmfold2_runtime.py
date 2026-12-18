@@ -829,6 +829,19 @@ def _unpack_keep_dev(w, device, rows, drawn=None):
     return m
 
 
+def _keep_mul(t, w, drawn):
+    """`_unpack_keep_dev(w, ...) * t` in one program (tt_bio/keep_mul.py, lever ef2_keep_mul), bit-identical; None
+    where it declines. The words cross PCIe as before; the bf16 mask is never built."""
+    import ttnn
+    from tt_bio.keep_mul import keep_mul
+    from tt_bio.tenstorrent import upload
+
+    wt = upload(w, dtype=ttnn.int32, device=t.device())
+    m = keep_mul(t, wt, _keep_rows(drawn) // (_KEEP_BITS * int(w.shape[1])))
+    ttnn.deallocate(wt)
+    return m
+
+
 # Off = a length off the 16 grid sends the bf16 mask, as before `_keep_rows` (perf/spd_gap_esmf/ab.py flips it).
 PAD_KEEP = True
 
@@ -856,7 +869,10 @@ def _lm_dropout(lm_z, p, keep=None):
             keep = _packed_keep(keep.bool())
     # The mask is drawn for the real pair and padded to the resident one: the draw does not depend on the bucket.
     if keep.dtype == torch.int32:
-        m = _unpack_keep_dev(_pad_tokens(keep, (2,), n), t.device(), n, lm_z.seq_len)
+        w = _pad_tokens(keep, (2,), n)
+        m = _keep_mul(t, w, lm_z.seq_len or n) if E.gate(None, "ef2_keep_mul") else None
+        if m is None:
+            m = ttnn.multiply_(_unpack_keep_dev(w, t.device(), n, lm_z.seq_len), t)
     else:
         keep = _pad_tokens(keep, (1, 2), n)
         # Uploaded row-major and tiled on the device: a tile-layout from_torch tilizes the pair-sized
@@ -864,9 +880,9 @@ def _lm_dropout(lm_z, p, keep=None):
         rm = ttnn.from_torch(keep, device=t.device(), layout=ttnn.ROW_MAJOR_LAYOUT, dtype=ttnn.bfloat16)
         m = ttnn.to_layout(rm, ttnn.TILE_LAYOUT)
         ttnn.deallocate(rm)
-    # In place on the mask: the dropout allocates no pair-sized buffer of its own. A fresh one did not fit the
-    # fragmented DRAM of a warm 1536 aa ESMFold2 fold on Wormhole (largest free block 100.2 of 100.7 MB a bank).
-    m = ttnn.multiply_(m, t)
+        # In place on the mask: the dropout allocates no pair-sized buffer of its own. A fresh one did not fit the
+        # fragmented DRAM of a warm 1536 aa ESMFold2 fold on Wormhole (largest free block 100.2 of 100.7 MB a bank).
+        m = ttnn.multiply_(m, t)
     m = ttnn.multiply_(m, 1.0 / (1.0 - p))
     return _DevPair(m, lm_z.seq_len)
 
