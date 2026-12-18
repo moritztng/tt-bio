@@ -24,85 +24,70 @@ import ttnn  # noqa: E402
 
 
 def run_one_diag(spec_path: str, weights: str, batch: int, levers: str, heads_on_card: bool, out_path: Path):
+    """Time one warm `DesignEngine.design()` and split it by FlowNetwork stage.
+
+    `FlowNetwork` is rebuilt inside every `design()` call, so the stages are timed by wrapping the
+    class methods for the measured call, not an instance.
+    """
     os.environ["TT_BIO_LEVERS"] = levers
+    from tt_bio import rfd4
     from tt_bio.rfd4 import engine as E
+    from tt_bio.rfd4 import network as N
 
-    eng = E.Engine(weights, heads_on_card=heads_on_card)
-    feats = eng.featurize(spec_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    eng = E.DesignEngine(weights, recipe="thinking_medium")
+    eng.heads_on_card = heads_on_card
+    eng.max_parallel_samples = batch
+    ex = rfd4.prepare_examples(spec_path, out_path.parent / "inputs")[0]
+    feats, _atom_array = rfd4.featurize(ex.cif, seed=1000)
+    dev = eng._device
 
-    # Warmup (compile)
     t_c0 = time.perf_counter()
     eng.design(feats, num_designs=batch, nsteps=eng.spec.nsteps, seed=1000, rng="per_design")
-    ttnn.synchronize_device(eng.device)
+    ttnn.synchronize_device(dev)
     compile_s = time.perf_counter() - t_c0
 
-    # Wrap network stages and AE decoder for the warm timed batch
-    net = eng.network
-    acc = {"prepare_s": 0.0, "launch_s": 0.0, "collect_s": 0.0, "complete_s": 0.0, "ae_decode_s": 0.0,
-           "card_heads_s": 0.0, "n_steps": 0}
-    orig_prep = net.prepare
-    orig_launch = net.launch
-    orig_collect = net.collect
-    orig_complete = net.complete
-    orig_ch = net._card_heads
-    orig_dec = getattr(eng, "decode", None)
+    acc = {"prepare_s": 0.0, "launch_s": 0.0, "collect_s": 0.0, "complete_s": 0.0,
+           "card_heads_s": 0.0, "decode_s": 0.0, "n_prepare": 0}
+    stages = {"prepare": "prepare_s", "launch": "launch_s", "collect": "collect_s",
+              "complete": "complete_s", "_card_heads": "card_heads_s"}
+    saved = {}
 
-    def w_prep(*a, **kw):
-        t0 = time.perf_counter()
-        r = orig_prep(*a, **kw)
-        acc["prepare_s"] += time.perf_counter() - t0
-        acc["n_steps"] += 1
-        return r
+    def wrap(owner, name, key, counts=False):
+        orig = getattr(owner, name)
+        saved[(owner, name)] = orig
 
-    def w_launch(*a, **kw):
-        t0 = time.perf_counter()
-        r = orig_launch(*a, **kw)
-        acc["launch_s"] += time.perf_counter() - t0
-        return r
-
-    def w_collect(*a, **kw):
-        t0 = time.perf_counter()
-        r = orig_collect(*a, **kw)
-        acc["collect_s"] += time.perf_counter() - t0
-        return r
-
-    def w_complete(*a, **kw):
-        t0 = time.perf_counter()
-        r = orig_complete(*a, **kw)
-        acc["complete_s"] += time.perf_counter() - t0
-        return r
-
-    def w_ch(*a, **kw):
-        t0 = time.perf_counter()
-        r = orig_ch(*a, **kw)
-        acc["card_heads_s"] += time.perf_counter() - t0
-        return r
-
-    net.prepare = w_prep
-    net.launch = w_launch
-    net.collect = w_collect
-    net.complete = w_complete
-    net._card_heads = w_ch
-    if orig_dec is not None:
-        def w_dec(*a, **kw):
+        def timed(*a, **kw):
             t0 = time.perf_counter()
-            r = orig_dec(*a, **kw)
-            acc["ae_decode_s"] += time.perf_counter() - t0
-            return r
-        eng.decode = w_dec
+            try:
+                return orig(*a, **kw)
+            finally:
+                acc[key] += time.perf_counter() - t0
+                if counts:
+                    acc["n_prepare"] += 1
+        setattr(owner, name, timed)
 
-    with clocksample.during(period=0.25) as clk:
-        ttnn.synchronize_device(eng.device)
-        t0 = time.perf_counter()
-        eng.design(feats, num_designs=batch, nsteps=eng.spec.nsteps, seed=1010, rng="per_design")
-        ttnn.synchronize_device(eng.device)
-        total_s = time.perf_counter() - t0
+    for name, key in stages.items():
+        wrap(N.FlowNetwork, name, key, counts=(name == "prepare"))
+    wrap(E.DesignEngine, "decode", "decode_s")
+    try:
+        with clocksample.during(period=0.25) as clk:
+            ttnn.synchronize_device(dev)
+            t0 = time.perf_counter()
+            eng.design(feats, num_designs=batch, nsteps=eng.spec.nsteps, seed=1010, rng="per_design")
+            ttnn.synchronize_device(dev)
+            total_s = time.perf_counter() - t0
+    finally:
+        for (owner, name), orig in saved.items():
+            setattr(owner, name, orig)
 
-    accounted = acc["prepare_s"] + acc["launch_s"] + acc["collect_s"] + acc["complete_s"] + acc["ae_decode_s"]
+    # `_card_heads` runs inside `collect`, so it is a split of it, not an addition.
+    accounted = acc["prepare_s"] + acc["launch_s"] + acc["collect_s"] + acc["complete_s"] + acc["decode_s"]
     rec = {
         "spec": Path(spec_path).name,
         "batch": batch,
         "levers": levers,
+        "heads_on_card": heads_on_card,
         "omp": os.environ.get("OMP_NUM_THREADS"),
         "compile_s": round(compile_s, 3),
         "total_design_s": round(total_s, 3),
@@ -112,14 +97,14 @@ def run_one_diag(spec_path: str, weights: str, batch: int, levers: str, heads_on
         "collect_s": round(acc["collect_s"], 3),
         "card_heads_s": round(acc["card_heads_s"], 3),
         "complete_s": round(acc["complete_s"], 3),
-        "ae_decode_s": round(acc["ae_decode_s"], 3),
+        "decode_s": round(acc["decode_s"], 3),
         "sampler_other_s": round(total_s - accounted, 3),
-        "n_steps": acc["n_steps"],
+        "n_prepare": acc["n_prepare"],
+        "chunk_width": getattr(eng, "chunk_width", None),
         "aiclk": clk.summary(),
         "load": round(os.getloadavg()[0], 2),
     }
     print(json.dumps(rec, indent=2), flush=True)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(rec, indent=2) + "\n")
 
 

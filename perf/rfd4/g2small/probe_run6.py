@@ -161,12 +161,32 @@ def _measure_call_traced(dev, trunk, s, z, conds_host, mask_host, masks, levers,
 
     # Prepare device conditioning (packed if tok_cond_bcast, else full [B, N, dc] list)
     cond_packed = None
+    pack_declined = None
     if use_cond_pack:
-        pk = trunk.pack_conds_host(conds_host, mask_host, dev)
-        assert pk is not None, "pack_conds_host returned None for row-constant cond"
+        # `pack_conds_host` reads the trunk's OWN lever set and its packed adaln weights, so the
+        # case's levers have to be in place before it is asked.
+        orig_lev_pack = trunk._levers
+        trunk._levers = frozenset(levers)
+        try:
+            pk = trunk.pack_conds_host(conds_host, mask_host, dev)
+        finally:
+            trunk._levers = orig_lev_pack
+    else:
+        pk = None
+    if use_cond_pack and pk is not None:
         c_tt, cond_packed = pk
         cs = [c_tt]
     else:
+        if use_cond_pack:
+            # Declined: say which of the three preconditions failed instead of losing the case.
+            pack_declined = {
+                "all_adaln_gw_built": getattr(trunk, "_all_adaln_gw", None) is not None,
+                "tok_cond_bcast_in_case_levers": "tok_cond_bcast" in set(levers),
+                "tok_cond_bcast_at_build": "tok_cond_bcast" in set(trunk._levers),
+                "mask_all_true": bool(mask_host.bool().all()),
+                "mask_at_mix_in_levers": "mask_at_mix" in set(levers),
+            }
+            print(json.dumps({"name": "pack_conds_declined", "why": pack_declined}), flush=True)
         cs = [ttnn.from_torch(c.contiguous(), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev)
               for c in conds_host]
 
@@ -237,6 +257,8 @@ def _measure_call_traced(dev, trunk, s, z, conds_host, mask_host, masks, levers,
         "per_pass_ms": round((traced_ms if traced_ms is not None else statistics.median(e_ms)) / len(conds_host), 3),
         "clk": _clk(clk),
         "load": round(os.getloadavg()[0], 2),
+        "cond_packed": cond_packed is not None,
+        "pack_declined": pack_declined,
     }, ref_s
 
 
