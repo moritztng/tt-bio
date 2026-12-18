@@ -79,7 +79,7 @@ __attribute__((always_inline)) inline void _rms_adaln_exp_inv1pe_pair_(
     }
 }
 
-template <bool PRE_SIGMOID = false, int ITERATIONS = 8>
+template <bool PreSigmoid = false, int ITERATIONS = 8>
 __attribute__((always_inline)) inline void _rms_adaln_fwd_rows_() {
     static_assert(ITERATIONS % 2 == 0);
     constexpr uint32_t GOFF = 32;
@@ -87,7 +87,7 @@ __attribute__((always_inline)) inline void _rms_adaln_fwd_rows_() {
 #pragma GCC unroll 0
     for (int d = 0; d < ITERATIONS / 2; d++) {
         sfpi::vFloat y0, y1;
-        if constexpr (PRE_SIGMOID) {
+        if constexpr (PreSigmoid) {
             y0 = sfpi::dst_reg[GOFF];
             y1 = sfpi::dst_reg[GOFF + 1];
         } else {
@@ -174,10 +174,10 @@ ALWI void rms_adaln_sfpu_init() {
     MATH((ckernel::sfpu::_rms_adaln_sfpu_init_()));
 }
 
-template <bool PRE_SIGMOID = false>
+template <bool PreSigmoid = false>
 ALWI void rms_adaln_fwd_sfpu_tile(uint32_t idst) {
     MATH((_llk_math_eltwise_unary_sfpu_params_<false>(
-        []() __attribute__((always_inline)) { ckernel::sfpu::_rms_adaln_fwd_rows_<PRE_SIGMOID>(); },
+        []() __attribute__((always_inline)) { ckernel::sfpu::_rms_adaln_fwd_rows_<PreSigmoid>(); },
         idst, (int)VectorMode::RC)));
 }
 
