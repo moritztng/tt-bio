@@ -16,6 +16,7 @@ export HOLDER=worker:bxf-rfd4
 export SEEDS=31
 export ARMS="base: stack:+trimul_t1_fgmask,+trimul_t1_stats,+trimul_t2_psig,+trimul_t1b8_near"
 cd $WT || exit 1
+echo $$ > $R/pid
 echo "=== $(date -u +%FT%TZ) device leg, card $C, sha $(git rev-parse --short HEAD)" >> $R/run.log
 bash perf/rfd4/bat/grade620.sh "$C" "$R" device >> $R/run.log 2>&1
 echo "=== $(date -u +%FT%TZ) device rc=$? ; grade leg" >> $R/run.log

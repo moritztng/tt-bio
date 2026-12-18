@@ -18,7 +18,9 @@ WT=/home/ttuser/.coworker/wt/bxf-rfd4
 export OUT=$WT/artifacts/bxf-rfd4/pass8
 LOG=$OUT/run.log
 CARD=${1:-0}
+WAITFILE=${WAITFILE:-}
 WAITPID=${WAITPID:-0}
+[ -n "$WAITFILE" ] && [ -s "$WAITFILE" ] && WAITPID=$(cat "$WAITFILE")
 cd "$WT" || exit 1
 mkdir -p "$OUT"
 if [ "$WAITPID" != 0 ]; then

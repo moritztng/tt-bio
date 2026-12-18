@@ -19,9 +19,9 @@ def time_trunk(trunk, sink: list) -> None:
         started[id(pending)] = t
         return pending
 
-    def timed_collect(pending):
+    def timed_collect(pending, *args, **kwargs):
         t = started.pop(id(pending))
-        out = collect(pending)
+        out = collect(pending, *args, **kwargs)
         sink.append(time.perf_counter() - t)
         return out
 
