@@ -146,6 +146,11 @@ def bench_t1_fgate(dev, s=512, reps=10):
     grid = tuple(T.COMPUTE_GRID_MAIN)
     ckc = (ttnn.MathFidelity.HiFi2, False, True, False)
     torch.manual_seed(1)
+    with T.levers({"trimul_t1_c320", "trimul_t1_c448", "trimul_t1_dram", "trimul_t1_psig"}):
+        _bench_t1_fgate_inner(dev, grid, ckc, s, reps)
+
+
+def _bench_t1_fgate_inner(dev, grid, ckc, s, reps):
     for c_z in (320, 448):
         x_h = torch.randn(1, s, s, c_z, dtype=torch.bfloat16)
         g_h = torch.randn(c_z, dtype=torch.bfloat16) * 0.2 + 1.0
@@ -185,7 +190,7 @@ def bench_t1_fgate(dev, s=512, reps=10):
                         ),
                         dev, reps=reps,
                     )
-                    assert outs is not None, f"T1 declined c_z={c_z} w8={w8} fg={fg} b8={b8}"
+                    assert outs is not None, f"T1 declined c_z={c_z} w8={w8} fg={fg} b8={b8} why={trimul_tail.T1_WHY}"
                     ea = rel_rms(ttnn.to_torch(outs[0]), ref_a)
                     eb = rel_rms(ttnn.to_torch(outs[1]), ref_b)
                     eg = rel_rms(ttnn.to_torch(outs[2]), ref_go)

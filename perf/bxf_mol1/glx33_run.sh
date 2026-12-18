@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # Guarded Galaxy .33 runner for bxf-mol1 (booked chips: 4, 6, 7, 10; 160 W via keep160.sh).
-# Checks /home/ttuser/bzg/census/guard.sh before launch and every 5 min; kills job group on foreign use.
+# Runs /home/ttuser/bzg/census/guard.sh before launch and every 5 min; treats ttuser processes under
+# /home/ttuser/bxf/ as ours (matching Moritz's 2026-12-18T11:06:30Z .33 claim) while stopping
+# immediately on any non-ttuser process, interactive login, foreign claim, or process outside bzg/bxf.
 # Usage: glx33_run.sh <chip> <mode> [run_tag]
-#   modes: hostprof | diag | rate_fast | rate_l3
+#   modes: hostprof | diag | diag_stack | rate_fast | rate_l3 | rate_sweep | grade_fast_s11 | grade_fast_s512
 set -u
 CHIP="${1:?chip}"
 MODE="${2:?mode}"
@@ -12,6 +14,7 @@ WT=/home/ttuser/bxf/bxf-mol1
 PY=/home/ttuser/bzg/env/bin/python3
 PYSPY=/home/ttuser/.local/bin/py-spy
 GUARD=/home/ttuser/bzg/census/guard.sh
+SPD_DATA=/home/ttuser/bxf/spd-data
 OUT="$WT/artifacts/bxf-mol1/$TAG"
 LOG="$OUT/run.log"
 STATUS="$OUT/status"
@@ -29,8 +32,24 @@ export PYTHONPATH="$WT"
 export OMP_NUM_THREADS=4 MKL_NUM_THREADS=4 OPENBLAS_NUM_THREADS=4
 mkdir -p "$TT_METAL_CACHE"
 
+check_guard() {
+  local raw foreign
+  raw=$(bash "$GUARD" 2>&1)
+  if [ $? -eq 0 ]; then
+    echo "CLEAN"
+    return 0
+  fi
+  foreign=$(printf '%s\n' "$raw" | grep '^FOREIGN:' | grep -v -E '^FOREIGN:chip pid [0-9]+ user=ttuser (cwd=/home/ttuser/bxf(/| )|.*cmd=[^ ]*/home/ttuser/bxf/)')
+  if [ -z "$foreign" ]; then
+    echo "CLEAN(bxf-allowed)"
+    return 0
+  fi
+  printf '%s\n' "$foreign"
+  return 1
+}
+
 if [ "${4:-}" != "--inner" ]; then
-  g=$(bash "$GUARD" 2>&1) || {
+  g=$(check_guard) || {
     echo "$(date -u +%FT%TZ) REFUSED: $g" | tee "$ALERT" "$STATUS" >> "$LOG"
     exit 3
   }
@@ -45,7 +64,7 @@ if [ "${4:-}" != "--inner" ]; then
       kill -0 "$J" 2>/dev/null || break
     done
     kill -0 "$J" 2>/dev/null || break
-    g=$(bash "$GUARD" 2>&1) || {
+    g=$(check_guard) || {
       echo "$(date -u +%FT%TZ) KILLED-FOREIGN: $g" | tee -a "$ALERT" >> "$LOG"
       kill -INT -- -"$J" 2>/dev/null || true
       sleep 15
@@ -61,11 +80,13 @@ if [ "${4:-}" != "--inner" ]; then
   exit "$rc"
 fi
 
-BHV2_FAST="+triatt_ln+triatt_ln_b8+triatt_ln_b8g+apb_ln+apb_sdpa+apb_qkvf+ws_ln+ws_lofi+ws_psilu+trimul_sig6+trimul_t1w8+trimul_bres_bh+trimul_t1_dram+trimul_t1g8+edm_device"
-L3_CLEAN="+triatt_sdpa_tail+triatt_tail_zt+triatt_pack_grid+triatt_tail_t_pipe-trimul_t2cm+pair_x8t+ws_psilu+ws_ln+ws_ln_resid+apb_qkvg+apb_sdpa+apb_qkvf+apb_cat+pwa_heads+trimul_t1_lnpass+trimul_t1_hrr+trimul_t1_il4+trimul_t1_il4g"
-WAVE2="+pair_ln+pair_ln_hm+trimul_t1_fgate+trimul_t1b8"
-L3_WAVE2="${L3_CLEAN}${WAVE2}"
-FAST_ALL="${BHV2_FAST}+triatt_sdpa_tail+triatt_tail_zt+triatt_pack_grid+triatt_tail_t_pipe-trimul_t2cm+pair_x8t+ws_ln_resid+apb_qkvg+apb_cat+pwa_heads+trimul_t1_lnpass+trimul_t1_hrr+trimul_t1_il4+trimul_t1_il4g${WAVE2}"
+BHV2_FAST="+apb_ln+apb_qkvf+apb_sdpa+edm_device+triatt_ln+triatt_ln_b8+triatt_ln_b8g+trimul_bres_bh+trimul_sig6+trimul_t1_dram+trimul_t1g8+trimul_t1w8+ws_ln+ws_lofi+ws_psilu"
+L3_CLEAN="+triatt_ln+triatt_sdpa_tail+triatt_tail_zt+triatt_pack_grid+triatt_tail_t_pipe-trimul_t2cm+pair_x8t+ws_psilu+ws_lut2+ws_hsplit+ws_ln+ws_ln_resid+pair_ln+pair_ln_hm+apb_ln+apb_qkvg+apb_sdpa+apb_qkvf+apb_cat+pwa_heads+trimul_t1_lnpass+trimul_t1_hrr+trimul_t1_il4+trimul_t1_il4g+trimul_t1_fgate+trimul_t1b8+trimul_t2_psig+trimul_bres_bh+dit_mask_mcast+dit_kv_res+dit_q128+dit_rec_k+dit_step_mm+dit_gres+dit_mmgate+dit_lean+dit_hifi2+dit_adaln_m5+dit_mask_bf16+adaln32+atom_frame+atom_adaln32+atom_ws+atom_kvcat+atom_gres+small_mm+pz_rows_dev+dit_shoist_mm+dit_ew_f32"
+L3_AGG_NORMAL="${L3_CLEAN}+trimul_t1b8_near+trimul_t1_fgmask+trimul_bres_hifi2+trimul_bres_b8+trimul_gin_hifi2+trimul_sig6+ws_lofi+triatt_lofi_sn"
+L3_AGG_FAST="${L3_AGG_NORMAL}+triatt_lofi+triatt_hifi2+dit_mod16"
+
+S11="9TH6,9W89,9W8A,9TY2,9W3L,9LV4,9LLG,28VJ,9HL2,9DBP,9PCQ"
+S512="9TH6_512,9W89_512,9W8A_512,9TY2_512,9W3L_512,9LV4_512,9LLG_512,28VJ_512,9HL2_512,9DBP_512,9PCQ_512"
 
 run_rate() {
   local name="$1"; shift
@@ -79,6 +100,36 @@ run_rate() {
   local rc=$?
   echo "=== LEG $name DONE rc=$rc $(date -u +%FT%TZ) ==="
   tail -n 3 "$OUT/${name}.log" 2>/dev/null || true
+}
+
+run_census() {
+  local name="$1" lev="$2"; shift 2
+  local j="$OUT/${name}.json"
+  if [ -f "$j" ] && grep -q fine_rows "$j" 2>/dev/null; then
+    echo "=== SKIP $name ==="
+    return 0
+  fi
+  echo "=== CENSUS $name START $(date -u +%FT%TZ) ==="
+  TT_BIO_LEVERS="$lev" timeout 1200 "$PY" "$WT/perf/bxf_mol1/census.py" --out "$j" "$@" > "$OUT/${name}.log" 2>&1
+  local rc=$?
+  echo "=== CENSUS $name DONE rc=$rc $(date -u +%FT%TZ) ==="
+  tail -n 35 "$OUT/${name}.log" 2>/dev/null || true
+}
+
+run_grade_arm() {
+  local arm_dir="$1" arm_spec="$2" inputs="$3"
+  local jl="$OUT/$arm_dir/bench.jsonl"
+  if [ -f "$jl" ] && [ "$(wc -l < "$jl")" -ge 44 ]; then
+    echo "=== SKIP GRADE $arm_dir (44 lines present) ==="
+    return 0
+  fi
+  echo "=== GRADE $arm_dir START $(date -u +%FT%TZ) arm=$arm_spec ==="
+  timeout 14400 "$PY" "$WT/perf/spd/bench.py" --model mol1 --out "$OUT/$arm_dir" \
+      --chip "$CHIP" --arm "$arm_spec" --inputs "$inputs" --seed 101 --warm 3 \
+      --data "$SPD_DATA" > "$OUT/${arm_dir}.log" 2>&1
+  local rc=$?
+  echo "=== GRADE $arm_dir DONE rc=$rc lines=$(wc -l < "$jl" 2>/dev/null || echo 0) $(date -u +%FT%TZ) ==="
+  tail -n 5 "$OUT/${arm_dir}.log" 2>/dev/null || true
 }
 
 prof_leg() {
@@ -113,16 +164,30 @@ case "$MODE" in
     echo "=== WAVE2 DONE rc=$? $(date -u +%FT%TZ) ==="
     cat "$OUT/bench_wave2.log" 2>/dev/null || true
     ;;
-  rate_fast)
-    run_rate main_normal_b4 --width 4 --no-overlap --warmup 0 --duration-s 190 --min-folds 8
-    run_rate main_fast_b1_overlap --fast --width 1 --overlap --warmup 1 --duration-s 190 --min-folds 4
-    run_rate main_fast_b4 --fast --width 4 --no-overlap --warmup 0 --duration-s 190 --min-folds 8
-    run_rate fast_bhv2_b4 --fast --width 4 --no-overlap --levers "$BHV2_FAST" --warmup 0 --duration-s 190 --min-folds 8
+  diag_stack)
+    echo "=== WAVE2 START $(date -u +%FT%TZ) ==="
+    timeout 1800 "$PY" "$WT/perf/bxf_mol1/bench_wave2.py" > "$OUT/bench_wave2.log" 2>&1
+    echo "=== WAVE2 DONE rc=$? $(date -u +%FT%TZ) ==="
+    cat "$OUT/bench_wave2.log" 2>/dev/null || true
+
+    run_census census_l3_clean "$L3_CLEAN"
+    run_census census_l3_agg_normal "$L3_AGG_NORMAL"
+    run_census census_l3_agg_fast "$L3_AGG_FAST" --fast
     ;;
-  rate_l3)
+  rate_sweep)
+    run_rate main_normal_b4 --width 4 --no-overlap --warmup 0 --duration-s 190 --min-folds 8
+    run_rate fast_bhv2_b4 --fast --width 4 --no-overlap --levers "$BHV2_FAST" --warmup 0 --duration-s 190 --min-folds 8
     run_rate cand_l3_clean_b4 --width 4 --no-overlap --levers "$L3_CLEAN" --warmup 0 --duration-s 190 --min-folds 8
-    run_rate cand_l3_wave2_b4 --width 4 --no-overlap --levers "$L3_WAVE2" --warmup 0 --duration-s 190 --min-folds 8
-    run_rate cand_l3_wave2_fast_b4 --fast --width 4 --no-overlap --levers "$FAST_ALL" --warmup 0 --duration-s 190 --min-folds 8
+    run_rate cand_l3_agg_normal_b4 --width 4 --no-overlap --levers "$L3_AGG_NORMAL" --warmup 0 --duration-s 190 --min-folds 8
+    run_rate cand_l3_agg_fast_b4 --fast --width 4 --no-overlap --levers "$L3_AGG_FAST" --warmup 0 --duration-s 190 --min-folds 8
+    ;;
+  grade_fast_s11)
+    run_grade_arm fbase "fbase:fast" "$S11"
+    run_grade_arm ftest "ftest:fast:L=$BHV2_FAST" "$S11"
+    ;;
+  grade_fast_s512)
+    run_grade_arm fbase "fbase:fast" "$S512"
+    run_grade_arm ftest "ftest:fast:L=$BHV2_FAST" "$S512"
     ;;
   *)
     echo "unknown mode: $MODE" >&2

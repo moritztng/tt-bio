@@ -40,6 +40,8 @@ def main():
     import ttnn
     import tt_bio.protenix as P
     import tt_bio.tenstorrent as T
+    import tt_bio.bmm_res as BR
+    import tt_bio.pair_ln as PLN
     import tt_bio.triatt_ln as TLN
     import tt_bio.triatt_sdpa_tail as TST
     import tt_bio.trimul_tail as TT
@@ -206,10 +208,14 @@ def main():
         "t1_why": dict(getattr(TT, "T1_WHY", {})),
         "t2_stats": list(getattr(TT, "T2_STATS", [])),
         "t2cm_stats": list(getattr(TT, "T2CM_STATS", [])),
-        "bmm_res": list(getattr(T, "BMM_RES_STATS", [])),
+        "bmm_res_stats": list(getattr(BR, "STATS", [])),
+        "pair_ln_stats": list(getattr(PLN, "STATS", [])),
         "opm_small_depth": list(getattr(T, "OPM_SMALL_DEPTH_STATS", [])),
         "triatt_ln_stats": list(getattr(TLN, "STATS", [])),
+        "triatt_ln_rejects": {str(k): v for k, v in getattr(TLN, "REJECTS", {}).items()},
         "triatt_sdpa_tail_stats": list(getattr(TST, "STATS", [])),
+        "trimul_rejects": {str(k): v for k, v in getattr(TT, "REJECTS", {}).items()},
+        "t1_gmask_stats": list(getattr(TT, "T1_GMASK_STATS", [])),
         "latches": {k: {f: v for f, v in r.items() if f != "why" and v}
                     for k, r in getattr(T, "LATCH_STATS", {}).items() if any(v for f, v in r.items() if f != "why")},
         "programs": int(dev.num_program_cache_entries()),
@@ -251,6 +257,8 @@ def main():
         print(f"  {row['family']:26s} {row['total_s']:7.3f}s ({row['share_of_bare_pct']:5.1f}%)  "
               f"host={row['host_s']:6.3f}s drain={row['drain_s']:6.3f}s  "
               f"n={row['calls']:4d}  {row['ms_per_call']:6.2f} ms/call")
+    print("REACH:", {k: stats[k] for k in ("t1_stats", "t2_stats", "t2cm_stats", "bmm_res_stats",
+          "pair_ln_stats", "triatt_ln_stats", "triatt_sdpa_tail_stats", "t1_gmask_stats")})
     print("WROTE", a.out, flush=True)
 
 
