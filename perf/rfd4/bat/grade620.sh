@@ -11,7 +11,7 @@ mkdir -p $R; R=$(cd $R && pwd); cd $WT
 export PYTHONPATH=$WT:$WT/perf
 stamp() { echo "$1 $(date -u +%FT%TZ) load $(cut -d" " -f1 /proc/loadavg)" >> $R/done; }
 if [ $LEG = device ]; then
-  export TT_VISIBLE_DEVICES=$C TT_BIO_LEASE_CARDS=$C TT_BIO_LEASE_HOLDER=worker:bat-lever
+  export TT_VISIBLE_DEVICES=$C TT_BIO_LEASE_CARDS=$C TT_BIO_LEASE_HOLDER=${HOLDER:-worker:bat-lever}
   exec 9>"${LOCK:-$HOME/spd_qb2_chip$C.lock}"; flock -w 21600 9 || { stamp "flock timeout"; exit 3; }
   BASE=$($PY -c "from tt_bio.rfd4.trunk import NORMAL_LEVERS as L; print(\",\".join(sorted(L)))" 2>/dev/null | tail -1)
   stamp "start chip $C sha $(git rev-parse --short HEAD) seeds 0..$N"
