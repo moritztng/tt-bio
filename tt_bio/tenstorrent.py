@@ -12365,7 +12365,7 @@ class TriangleMultiplication(Module):
             # free in 42.7 MiB pieces and refused its 512 MiB pair (flow-release-2026112701). A wrong guess
             # only costs that reallocation, as before.
             pre_dt = (ttnn.bfloat8_b if batch == 1 and fused_residual is None and not lever("trimul_t2cm")
-                      and not lever("pair_tail_cm") and self._x8t_out(add_to_input)
+                      and not lever("pair_tail_cm") and self._x8t_out(add_to_input, stream32)
                       and _reblock.back_x8_ok(memory_config, 1) else _dtype())
             while x_out_pre is None and not keep_chunks:
                 try:
@@ -12955,14 +12955,14 @@ class TriangleMultiplication(Module):
                     if auto_back:
                         back_l1 = ("xy" if (not is_wormhole() and branch == "t1"
                                             and tuple(a_chunk.shape) == (1, 128, 512, 512)
-                                            and a_in_l1 and x8(out_mc) and self._x8t_out(add_to_input))
+                                            and a_in_l1 and x8(out_mc) and self._x8t_out(add_to_input, stream32))
                                    else "")
                     else:
                         back_l1 = raw_back
                         if back_l1 and (branch != "t1" or back_l1 not in ("x", "y", "xy")
                                         or tuple(a_chunk.shape) != (1, 128, 512, 512)
                                         or _trimul_tail.T1_L1_OUTPUT not in ("", "a", "b")
-                                        or not x8(out_mc) or not self._x8t_out(add_to_input)):
+                                        or not x8(out_mc) or not self._x8t_out(add_to_input, stream32)):
                             raise ValueError("unsupported triangle back placement experiment")
                     bres_split = getattr(_bmm_res, "FORCE_SPLIT", 0)
                     use_bres = bool(bres_split and branch == "t1" and (
@@ -13083,7 +13083,7 @@ class TriangleMultiplication(Module):
                         # form reads the output projection's key. Nothing else reads a bfp8 x: Protenix-v2's template
                         # trimul (c 64, key 2x2) took the unfused tail on it and clashed in L1 (spd-fix-bhpair).
                         out_dt = x_chunk.dtype
-                        if x_chunk.dtype == ttnn.bfloat8_b and not self._x8t_out(add_to_input):
+                        if x_chunk.dtype == ttnn.bfloat8_b and not self._x8t_out(add_to_input, stream32):
                             out_dt = ttnn.bfloat16
                         if x_out is None and x_out_pre is not None:
                             if x_out_pre.dtype == out_dt:
@@ -13634,11 +13634,13 @@ class TriangleMultiplication(Module):
             _trimul_tail.REJECTS[k] = _trimul_tail.REJECTS.get(k, 0) + 1
         return ok
 
-    def _x8t_out(self, add_to_input):
+    def _x8t_out(self, add_to_input, stream32=None):
         """Whether a bfp8 moved x lands in a bfp8 output (`pair_x8t`): only where a T2 form reads the output
-        projection's key. T2 needs `add_to_input` (`_t2_serves`), so a caller that adds the update itself
-        (OpenFold3's confidence head) gets bf16, not a bfp8 x the unfused tail would cast straight back."""
-        return add_to_input and lever("pair_x8t") and _trimul_tail.t2_key(
+        projection's key. T2 needs `add_to_input` (`_t2_serves`) or `stream32` (RFD4's pair stream, untaped
+        and bias-free), so a caller that adds the update itself (OpenFold3's confidence head) gets bf16, not
+        a bfp8 x the unfused tail would cast straight back."""
+        t2_in = add_to_input or (stream32 is not None and self.p_out_bias is None and not ops.taping())
+        return t2_in and lever("pair_x8t") and _trimul_tail.t2_key(
             *(_trimul_tail._tiles(int(self.out_p_weight.shape[i])) for i in (-2, -1)), True)
 
     def _t2_serves(self, g_out_fused, x_norm_in, H, add_to_input):
