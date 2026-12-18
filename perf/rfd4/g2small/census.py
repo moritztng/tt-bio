@@ -45,42 +45,36 @@ def _burst_clk(clk):
     }
 
 
+def _safe(obj):
+    if isinstance(obj, dict):
+        return {str(k): _safe(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_safe(v) for v in obj]
+    return obj
+
+
 def _collect_stats():
     from tt_bio import trimul_tail as TT
-    from tt_bio.rfd4 import attn_fused, gate_res_fused, pair_opm_fused, rope_qkv_fused, swiglu_fused
+    from tt_bio.rfd4 import (
+        attn_fused, gate_res_fused, pair_opm_fused, rope_qkv_fused, swiglu_fused, trunk_bias_fused,
+    )
     return {
-        "t1": list(TT.T1_STATS), "t1_why": dict(TT.T1_WHY),
-        "t2": list(TT.T2_STATS), "t2_why": dict(TT.T2_WHY),
-        "t2cm": list(TT.T2CM_STATS), "t2cm_why": dict(TT.T2CM_WHY),
-        "attn_fused": dict(attn_fused.STATS),
-        "swiglu_fused": dict(swiglu_fused.STATS),
-        "gate_res_fused": dict(gate_res_fused.STATS),
-        "rope_qkv_fused": dict(rope_qkv_fused.STATS),
-        "pair_opm_fused": dict(pair_opm_fused.STATS),
+        "t1": _safe(TT.T1_STATS), "t1_why": _safe(TT.T1_WHY),
+        "t2": _safe(TT.T2_STATS), "t2_why": _safe(getattr(TT, "T2_WHY", {})),
+        "t2cm": _safe(TT.T2CM_STATS), "t2cm_why": _safe(getattr(TT, "T2CM_WHY", {})),
+        "attn_fused": _safe(attn_fused.STATS),
+        "swiglu_fused": _safe(swiglu_fused.STATS),
+        "gate_res_fused": _safe(gate_res_fused.STATS),
+        "rope_qkv_fused": _safe(rope_qkv_fused.STATS),
+        "pair_opm_fused": _safe(pair_opm_fused.STATS),
+        "trunk_bias_fused": _safe(getattr(trunk_bias_fused, "STATS", {})),
     }
 
 
-def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--weights", required=True)
-    ap.add_argument("--out", required=True)
-    ap.add_argument("--n", type=int, required=True)
-    ap.add_argument("--batch", type=int, required=True)
-    ap.add_argument("--reps", type=int, default=12)
-    a = ap.parse_args()
-
+def _run_cell(dev, trunk, cfg, n: int, b: int, reps: int, out_path: Path):
     from tt_bio import tenstorrent as T
-    from tt_bio.rfd4 import network as N
     from tt_bio.rfd4 import trunk as TR
 
-    dev = T.get_device(trace="rfd4")
-    state, config = N.load_checkpoint(a.weights)
-    cfg = config["nn"]
-    trunk = TR.Trunk(T.WeightScope({k: v.float() for k, v in N._sub(state, "nn.").items()}),
-                     TR.compute_kernel_config(), nlayers=cfg["nlayers"], n_heads=cfg["nheads"],
-                     every_n=cfg["update_pair_repr_every_n"], residual_dtype=ttnn.float32)
-
-    n, b = a.n, a.batch
     tok, pair, dc = cfg["token_dim"], cfg["pair_repr_dim"], cfg["dim_cond"]
     g = torch.Generator().manual_seed(0)
     s0, z0 = torch.randn(b, n, tok, generator=g), torch.randn(b, n, n, pair, generator=g)
@@ -107,7 +101,7 @@ def main():
         # 1. Warm eager burst
         eager_ms = []
         with clocksample.during(period=0.1) as clk_eager:
-            for _ in range(a.reps):
+            for _ in range(reps):
                 t = time.perf_counter()
                 out = run_one()
                 sync()
@@ -119,7 +113,7 @@ def main():
         sync()
         traced_ms = []
         with clocksample.during(period=0.1) as clk_traced:
-            for _ in range(a.reps):
+            for _ in range(reps):
                 t = time.perf_counter()
                 ttnn.execute_trace(dev, tid, cq_id=0, blocking=True)
                 traced_ms.append(1e3 * (time.perf_counter() - t))
@@ -139,6 +133,12 @@ def main():
         free(out)
         stats_after = _collect_stats()
 
+    free([s, z, cond])
+    for v in (masks.values() if isinstance(masks, dict) else masks):
+        if hasattr(v, "is_allocated") and v.is_allocated():
+            ttnn.deallocate(v)
+    sync()
+
     rows = {k: {**v, "ms": round(v["ms"], 3), "gb": round(v["bytes"] / 1e9, 3),
                 "s_per_design": round(PASSES_PER_DESIGN * v["ms"] / 1e3 / b, 4),
                 "family": FAMILY.get(k.split(":")[0], "other")}
@@ -153,7 +153,7 @@ def main():
 
     em, tm = statistics.median(eager_ms), statistics.median(traced_ms)
     out_doc = {
-        "n": n, "batch": b, "reps": a.reps, "nlayers": cfg["nlayers"],
+        "n": n, "batch": b, "reps": reps, "nlayers": cfg["nlayers"],
         "levers": sorted(trunk._levers),
         "load": round(os.getloadavg()[0], 2),
         "eager_pass_ms_median": round(em, 3),
@@ -178,13 +178,52 @@ def main():
                       for k, v in sorted(fam.items(), key=lambda kv: -kv[1]["ms"])},
         "ops": dict(sorted(rows.items(), key=lambda kv: -kv[1]["ms"])),
     }
-    Path(a.out).parent.mkdir(parents=True, exist_ok=True)
-    Path(a.out).write_text(json.dumps(out_doc, indent=1))
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(out_doc, indent=1))
     print(f"[census n={n} b={b}] eager={em:.2f}ms ({out_doc['eager_trunk_s_per_design']:.3f}s/d) "
           f"traced={tm:.2f}ms ({out_doc['traced_trunk_s_per_design']:.3f}s/d, {em/tm:.3f}x) "
-          f"synced={tot_ms:.1f}ms ({out_doc['census_overshoot']:.2f}x)", flush=True)
-    for k, r in list(out_doc["ops"].items())[:15]:
-        print(f"  {r['ms']:7.2f}ms ({r['s_per_design']:.3f}s/d, {r['n']:3d}x) {k}", flush=True)
+          f"synced={tot_ms:.1f}ms ({out_doc['census_overshoot']:.2f}x) clk={out_doc['traced_clk']['aiclk']}", flush=True)
+    for k, r in list(out_doc["by_family"].items()):
+        print(f"  FAM {r['ms']:7.2f}ms ({r['share_pct']:4.1f}%, {r['s_per_design']:.3f}s/d, {r['n']:4d}x) {k}", flush=True)
+    for k, r in list(out_doc["ops"].items())[:20]:
+        print(f"  OP  {r['ms']:7.2f}ms ({r['s_per_design']:.3f}s/d, {r['n']:3d}x) {k}", flush=True)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--weights", required=True)
+    ap.add_argument("--out", default="")
+    ap.add_argument("--out-dir", default="")
+    ap.add_argument("--n", type=int, default=0)
+    ap.add_argument("--batch", type=int, default=0)
+    ap.add_argument("--cases", default="", help="comma-separated n:b pairs, e.g. 128:32,256:8")
+    ap.add_argument("--reps", type=int, default=8)
+    a = ap.parse_args()
+
+    from tt_bio import tenstorrent as T
+    from tt_bio.rfd4 import network as N
+    from tt_bio.rfd4 import trunk as TR
+
+    dev = T.get_device(trace="rfd4")
+    state, config = N.load_checkpoint(a.weights)
+    cfg = config["nn"]
+    trunk = TR.Trunk(T.WeightScope({k: v.float() for k, v in N._sub(state, "nn.").items()}),
+                     TR.compute_kernel_config(), nlayers=cfg["nlayers"], n_heads=cfg["nheads"],
+                     every_n=cfg["update_pair_repr_every_n"], residual_dtype=ttnn.float32)
+
+    if a.cases:
+        out_dir = Path(a.out_dir)
+        for item in a.cases.split(","):
+            n_s, b_s = item.strip().split(":")
+            n, b = int(n_s), int(b_s)
+            try:
+                _run_cell(dev, trunk, cfg, n, b, a.reps, out_dir / f"census_{n}_b{b}.json")
+            except Exception as e:
+                import traceback
+                print(f"[census n={n} b={b}] FAILED: {type(e).__name__}: {e}", flush=True)
+                traceback.print_exc()
+    else:
+        _run_cell(dev, trunk, cfg, a.n, a.batch, a.reps, Path(a.out))
 
 
 if __name__ == "__main__":
