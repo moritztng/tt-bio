@@ -83,12 +83,21 @@ static ThreadStats *slot_for(int tid) {
     return &g_stats[MAX_THREADS - 1];
 }
 
+static void *resolve_cond_sym(const char *name) {
+    /* On glibc >= 2.34, unversioned dlsym(RTLD_NEXT, "pthread_cond_*") resolves
+     * to the legacy @GLIBC_2.2.5 symbol, which corrupts GLIBC_2.3.2 condvars and
+     * deadlocks C++ std::condition_variable (e.g. ttnn worker pools). */
+    void *fn = dlvsym(RTLD_NEXT, name, "GLIBC_2.3.2");
+    if (!fn) fn = dlsym(RTLD_NEXT, name);
+    return fn;
+}
+
 static void init_syms(void) {
     if (!real_mutex_lock) real_mutex_lock = dlsym(RTLD_NEXT, "pthread_mutex_lock");
     if (!real_mutex_unlock) real_mutex_unlock = dlsym(RTLD_NEXT, "pthread_mutex_unlock");
-    if (!real_cond_timedwait) real_cond_timedwait = dlsym(RTLD_NEXT, "pthread_cond_timedwait");
-    if (!real_cond_wait) real_cond_wait = dlsym(RTLD_NEXT, "pthread_cond_wait");
-    if (!real_cond_signal) real_cond_signal = dlsym(RTLD_NEXT, "pthread_cond_signal");
+    if (!real_cond_timedwait) real_cond_timedwait = resolve_cond_sym("pthread_cond_timedwait");
+    if (!real_cond_wait) real_cond_wait = resolve_cond_sym("pthread_cond_wait");
+    if (!real_cond_signal) real_cond_signal = resolve_cond_sym("pthread_cond_signal");
 }
 
 __attribute__((constructor))
@@ -109,6 +118,8 @@ int gilprof_calibrated(void) {
 }
 
 void gilprof_start(void) {
+    pthread_mutex_t *gm = (pthread_mutex_t *)g_gil_mutex;
+    if (gm) real_mutex_lock(gm);
     g_enabled = 0;
     g_nthreads = 0;
     memset(g_stats, 0, sizeof(g_stats));
@@ -116,9 +127,12 @@ void gilprof_start(void) {
     g_last_holder_tid = g_holder_tid;
     g_hold_start_ns = now_ns();
     g_enabled = 1;
+    if (gm) real_mutex_unlock(gm);
 }
 
 void gilprof_stop(void) {
+    pthread_mutex_t *gm = (pthread_mutex_t *)g_gil_mutex;
+    if (gm) real_mutex_lock(gm);
     if (g_enabled && g_holder_tid) {
         uint64_t t = now_ns();
         ThreadStats *s = slot_for(g_holder_tid);
@@ -127,6 +141,7 @@ void gilprof_stop(void) {
         if (h > s->max_hold_ns) s->max_hold_ns = h;
     }
     g_enabled = 0;
+    if (gm) real_mutex_unlock(gm);
 }
 
 int gilprof_dump_json(char *buf, int buflen) {
