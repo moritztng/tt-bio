@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
-// RISCV_0 (NOC_0): Zero-RTA 8x12 (96-core) fused fc12g -> b_to_a weight streamer + 2x2 output writer.
-// Stage 1: streams 6 blocks of w3_12 ([24, 2] each, in 3x16-tile chunks) vertically down r=1..7.
-// Stage 2: immediately prefetches & streams 12 blocks of w_ba ([4, 2] = 8 tiles each) down r=1..7,
-//          then writes 2x2 output tiles to L1/DRAM.
+// RISCV_0 (NOC_0): Zero-RTA 8x12 (96-core) pipelined DRAM weight streamer + 2x2 output writer.
+// Stage 1: blk=0 pipelined in 3x16t chunks (fast compute start), blk=1..5 bulk 48t chunks into db=2 cb_w1.
+// Stage 2: w_ba in 2x48t bulk chunks into cb_w2 (96t), prefetched during Stage 1, then writes 2x2 output.
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
 
@@ -10,7 +9,7 @@ void kernel_main() {
     constexpr uint32_t KT1 = get_compile_time_arg_val(0); // 24
     constexpr uint32_t KB1 = get_compile_time_arg_val(1); // 8
     constexpr uint32_t NB1 = get_compile_time_arg_val(2); // 3
-    constexpr uint32_t NT1_TOT = get_compile_time_arg_val(3); // 144 (3 * 48)
+    constexpr uint32_t NT1_TOT = get_compile_time_arg_val(3); // 144
     constexpr uint32_t NT2 = get_compile_time_arg_val(4); // 24
     constexpr uint32_t W_BAND = get_compile_time_arg_val(5); // 11 or 12
     constexpr uint32_t phys_x[12] = {
@@ -39,9 +38,7 @@ void kernel_main() {
 
     const uint32_t r_idx = (ly < 8) ? ly : lx;
     const uint32_t c_idx = (ly < 8) ? lx : 11;
-    const uint32_t row0 = r_idx * 2;
-    const uint32_t row1 = row0 + 1;
-    const uint32_t n2_start = c_idx * 2;
+    const uint32_t row0 = r_idx * 2, row1 = row0 + 1, n2_start = c_idx * 2;
     const bool is_sender = (r_idx == 0);
 
     const auto w1_acc = TensorAccessor(w1_args, w1_addr);
@@ -65,59 +62,76 @@ void kernel_main() {
             ? get_noc_multicast_addr(phys_x[c_idx], phys_y[1], phys_x[c_idx], phys_y[7], 0)
             : get_noc_multicast_addr(phys_x[1], phys_y[8], phys_x[7], phys_y[8], 0))
         : 0;
-    const uint64_t sready_noc = is_sender
-        ? 0
-        : ((c_idx < W_BAND)
+    const uint64_t sready_noc = !is_sender
+        ? ((c_idx < W_BAND)
             ? get_noc_addr(phys_x[c_idx], phys_y[0], get_semaphore(2))
-            : get_noc_addr(phys_x[0], phys_y[8], get_semaphore(2)));
+            : get_noc_addr(phys_x[0], phys_y[8], get_semaphore(2)))
+        : 0;
 
     if (is_sender) *w_valid = 1;
 
-    // ---- STAGE 1: 6 weight blocks (sc=0..1, p=0..2), each in NB1=3 chunks of 2*KB1=16 tiles ----
-    constexpr uint32_t w1_chunk_tiles = 2 * KB1;
-    const uint32_t w1_chunk_bytes = w1_chunk_tiles * tb_w1;
-
-    for (uint32_t blk = 0; blk < 6; ++blk) {
-        const uint32_t col_off = c_idx * 12 + blk * 2;
-        for (uint32_t kb = 0; kb < NB1; ++kb) {
-            cb_reserve_back(cb_w1, w1_chunk_tiles);
-            if (is_sender) {
-                const uint32_t ptr = get_write_ptr(cb_w1);
-                uint32_t p = ptr;
-                uint32_t tile_id = (kb * KB1) * NT1_TOT + col_off;
-                for (uint32_t k = 0; k < KB1; ++k) {
-                    noc_async_read_page(tile_id,     w1_acc, p);
-                    noc_async_read_page(tile_id + 1, w1_acc, p + tb_w1);
-                    p += 2 * tb_w1;
-                    tile_id += NT1_TOT;
-                }
-                noc_async_read_barrier();
-                noc_semaphore_wait(w_ready, 7);
-                noc_semaphore_set(w_ready, 0);
-                noc_async_write_multicast(ptr, mcast_base | ptr, w1_chunk_bytes, 7, true);
-                noc_semaphore_set_multicast(w_valid_addr, mcast_base | w_valid_addr, 7, false);
-            } else {
-                noc_semaphore_set(w_valid, 0);
-                noc_semaphore_inc(sready_noc, 1);
-                noc_semaphore_wait(w_valid, 1);
+    // ---- STAGE 1, blk = 0: pipelined 3 x 16t chunks so compute starts immediately ----
+    constexpr uint32_t w1_sub_tiles = 2 * KB1;
+    const uint32_t w1_sub_bytes = w1_sub_tiles * tb_w1;
+    for (uint32_t kb = 0; kb < NB1; ++kb) {
+        cb_reserve_back(cb_w1, w1_sub_tiles);
+        if (is_sender) {
+            const uint32_t ptr = get_write_ptr(cb_w1);
+            uint32_t p = ptr, tile_id = (kb * KB1) * NT1_TOT + c_idx * 12;
+            for (uint32_t k = 0; k < KB1; ++k) {
+                noc_async_read_page(tile_id,     w1_acc, p);
+                noc_async_read_page(tile_id + 1, w1_acc, p + tb_w1);
+                p += 2 * tb_w1; tile_id += NT1_TOT;
             }
-            cb_push_back(cb_w1, w1_chunk_tiles);
+            noc_async_read_barrier();
+            noc_semaphore_wait(w_ready, 7);
+            noc_semaphore_set(w_ready, 0);
+            noc_async_write_multicast(ptr, mcast_base | ptr, w1_sub_bytes, 7, true);
+            noc_semaphore_set_multicast(w_valid_addr, mcast_base | w_valid_addr, 7, false);
+        } else {
+            noc_semaphore_set(w_valid, 0);
+            noc_semaphore_inc(sready_noc, 1);
+            noc_semaphore_wait(w_valid, 1);
         }
+        cb_push_back(cb_w1, w1_sub_tiles);
     }
 
-    // ---- STAGE 2: 12 weight blocks of w_ba ([4, 2] = 8 tiles each), prefetched immediately! ----
-    const uint32_t w2_blk_bytes = 8 * tb_w2;
-    for (uint32_t step = 0; step < 12; ++step) {
-        cb_reserve_back(cb_w2, 8);
+    // ---- STAGE 1, blk = 1..5: bulk 48t chunks into db=2 cb_w1 ----
+    const uint32_t w1_blk_bytes = 48 * tb_w1;
+    for (uint32_t blk = 1; blk < 6; ++blk) {
+        cb_reserve_back(cb_w1, 48);
+        if (is_sender) {
+            const uint32_t ptr = get_write_ptr(cb_w1);
+            uint32_t p = ptr, tile_id = c_idx * 12 + blk * 2;
+            for (uint32_t k = 0; k < KT1; ++k) {
+                noc_async_read_page(tile_id,     w1_acc, p);
+                noc_async_read_page(tile_id + 1, w1_acc, p + tb_w1);
+                p += 2 * tb_w1; tile_id += NT1_TOT;
+            }
+            noc_async_read_barrier();
+            noc_semaphore_wait(w_ready, 7);
+            noc_semaphore_set(w_ready, 0);
+            noc_async_write_multicast(ptr, mcast_base | ptr, w1_blk_bytes, 7, true);
+            noc_semaphore_set_multicast(w_valid_addr, mcast_base | w_valid_addr, 7, false);
+        } else {
+            noc_semaphore_set(w_valid, 0);
+            noc_semaphore_inc(sready_noc, 1);
+            noc_semaphore_wait(w_valid, 1);
+        }
+        cb_push_back(cb_w1, 48);
+    }
+
+    // ---- STAGE 2: ALL 96 tiles of w_ba in 2 x 48t bulk chunks ----
+    const uint32_t w2_blk_bytes = 48 * tb_w2;
+    for (uint32_t half = 0; half < 2; ++half) {
+        cb_reserve_back(cb_w2, 48);
         if (is_sender) {
             const uint32_t ptr = get_write_ptr(cb_w2);
-            uint32_t p = ptr;
-            uint32_t tile_id = (step * 4) * NT2 + n2_start;
-            for (uint32_t k = 0; k < 4; ++k) {
+            uint32_t p = ptr, tile_id = (half * 24) * NT2 + n2_start;
+            for (uint32_t k = 0; k < 24; ++k) {
                 noc_async_read_page(tile_id,     w2_acc, p);
                 noc_async_read_page(tile_id + 1, w2_acc, p + tb_w2);
-                p += 2 * tb_w2;
-                tile_id += NT2;
+                p += 2 * tb_w2; tile_id += NT2;
             }
             noc_async_read_barrier();
             noc_semaphore_wait(w_ready, 7);
@@ -129,7 +143,7 @@ void kernel_main() {
             noc_semaphore_inc(sready_noc, 1);
             noc_semaphore_wait(w_valid, 1);
         }
-        cb_push_back(cb_w2, 8);
+        cb_push_back(cb_w2, 48);
     }
 
     // ---- Output write (2x2 tiles) ----

@@ -1,11 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 // TRISC: 8x12 (96-core) direct fp32-dest 2x2 matmul_block + fused gated residual epilogue
-// (srcA set to fp32 via c_5 format descriptor for exact mm_gres bit-parity).
+// (srcA set to fp32 via c_5 format descriptor for exact mm_gres bit-parity; optional MM_GRES_SIG).
 #include <cstdint>
 #include "api/compute/matmul.h"
 #include "api/compute/eltwise_binary.h"
+#include "api/compute/tile_move_copy.h"
 #include "api/compute/pack.h"
 #include "api/compute/compute_kernel_api.h"
+#ifdef MM_GRES_SIG
+#include "../dit_ew_f32/dit_ew_sfpu.hpp"
+#endif
 
 void kernel_main() {
     constexpr uint32_t KB = get_compile_time_arg_val(0);
@@ -18,14 +22,39 @@ void kernel_main() {
     constexpr uint32_t cb_resid = tt::CBIndex::c_3;
     constexpr uint32_t cb_out = tt::CBIndex::c_4;
     constexpr uint32_t cb_f32 = tt::CBIndex::c_5;
+    constexpr uint32_t cb_sig = tt::CBIndex::c_6;
     constexpr uint32_t blk_tiles = 2 * KB;
 
     mm_block_init(cb_in0, cb_in1, cb_out, false, 2, 2, KB);
+#ifdef MM_GRES_SIG
+    MATH((ckernel::sfpu::_dit_ew_sfpu_init_()));
+#endif
 
     for (uint32_t mc = 0; mc < M_CHUNKS; ++mc) {
+#ifdef MM_GRES_SIG
+        // Compute exact fp32-DST sigmoid on preloaded gate while block-0 DRAM weights arrive!
+        cb_wait_front(cb_gate, 4);
+        cb_reserve_back(cb_sig, 4);
+        reconfig_data_format_srca(cb_gate);
+        pack_reconfig_data_format(cb_sig);
+        copy_tile_to_dst_init_short(cb_gate);
+        tile_regs_acquire();
+        for (uint32_t i = 0; i < 4; ++i) copy_tile(cb_gate, i, i);
+        for (uint32_t i = 0; i < 4; ++i) dit_ew_f32_tile<0, 0, 2>(i);
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_tile_block(0, cb_sig, 4);
+        tile_regs_release();
+        cb_pop_front(cb_gate, 4);
+        cb_push_back(cb_sig, 4);
+        pack_reconfig_data_format(cb_out);
+        reconfig_data_format(cb_in1, cb_in0);
+        mm_block_init_short(cb_in0, cb_in1, false, 2, 2, KB);
+#else
         if (mc > 0) {
             mm_block_init_short_with_dt(cb_in0, cb_in1, cb_resid, false, 2, 2, KB);
         }
+#endif
 
         tile_regs_acquire();
         for (uint32_t b = 0; b < NB; ++b) {
@@ -38,13 +67,18 @@ void kernel_main() {
             cb_pop_front(cb_in1, blk_tiles);
         }
 
-        cb_wait_front(cb_gate, 4);
-        reconfig_data_format(cb_f32, cb_gate);
-        binary_dest_reuse_tiles_init<EltwiseBinaryType::ELWMUL, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_gate);
+#ifdef MM_GRES_SIG
+        constexpr uint32_t g_cb = cb_sig;
+#else
+        constexpr uint32_t g_cb = cb_gate;
+#endif
+        cb_wait_front(g_cb, 4);
+        reconfig_data_format(cb_f32, g_cb);
+        binary_dest_reuse_tiles_init<EltwiseBinaryType::ELWMUL, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(g_cb);
         for (uint32_t i = 0; i < 4; ++i) {
-            binary_dest_reuse_tiles<EltwiseBinaryType::ELWMUL, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_gate, i, i);
+            binary_dest_reuse_tiles<EltwiseBinaryType::ELWMUL, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(g_cb, i, i);
         }
-        cb_pop_front(cb_gate, 4);
+        cb_pop_front(g_cb, 4);
 
         cb_wait_front(cb_resid, 4);
         binary_dest_reuse_tiles_init<EltwiseBinaryType::ELWADD, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_resid);

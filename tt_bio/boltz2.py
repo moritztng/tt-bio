@@ -318,7 +318,7 @@ BH_LEVERS_NORMAL = LEVERS_NORMAL | {"triatt_tail", "adaln_mod", "transition_ws",
                                    "dit_cond_l1", "dit_act_l1", "pair_ln", "pair_ln_hm", "apb_qkvf_bf16", "ie_dev",
                                    "dit_ew_f32", "dit_cond_sh8", "atom_trans_gres", "dit_bias8", "pair_trans_pb",
                                    "diff_lanes", "dit_qsplit", "dit_sdpa_rd", "dit_sig_cons", "dit_sig_bf16",
-                                   "dit_hifi2", "dit_w8", "dit_qkvf_h2", "triatt_lofi_sn", "dit_gres_m2",
+                                   "dit_hifi2", "dit_w8", "dit_qkvf_h2", "triatt_lofi_sn", "dit_gres_m2", "dit_gres_96", "dit_fc12g_b2a_96",
                                    "dit_act_l1_tok", "dit_cond_l1_b1"}
 # dit_gres_m2 + dit_act_l1_tok + dit_cond_l1_b1 (bit-exact, 2026-12-18): single-fold token DiT keeps its four [512, 768]
 # layer activations and its three conditioning streams in L1 between programs (8x8 mm_gres, LN_FAST AdaLN, 1D-mcast
