@@ -81,6 +81,9 @@ GATE_PACK_THREAD_EN = True
 _UNUSED_ONE_K_CBS = frozenset({4, 25, 27, 29, 31})
 
 
+SUPPORTED_HEADS = (4, 8, 10, 12, 14, 16)
+
+
 def core_groups(grid: tuple[int, int], H: int = 16) -> list[list[tuple[int, int]]]:
     """Disjoint 2x(H/2) (or (H/2)x2) rectangles ordered as h = ring_pos * 2 + pair_lane.
 
@@ -219,7 +222,7 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
     H = int(q.shape[1])
     S = int(rows) if rows is not None else int(q.shape[2])
     DH = int(q.shape[3])
-    assert H in (4, 8, 10, 12, 14, 16) and DH == 32, (H, DH)
+    assert H in SUPPORTED_HEADS and DH == 32, (H, DH)
     groups = core_groups(grid, H)
     cfg = plan_chunks(S, B, len(groups))
     assert cfg is not None, (S, B, len(groups))
@@ -575,7 +578,7 @@ def sdpa_tail(q, k, v, mask, g, wo, z_in, z_out, scale: float,
     B, H, S_raw, DH = (int(d) for d in q.shape)
     S = int(rows) if rows is not None else S_raw
     groups = core_groups(grid, H)
-    if H not in (4, 8, 10, 12, 14, 16) or DH != 32 or S > max_s() or not groups or plan_chunks(S, B, len(groups)) is None:
+    if H not in SUPPORTED_HEADS or DH != 32 or S > max_s() or not groups or plan_chunks(S, B, len(groups)) is None:
         STATS[1] += 1
         return None
     if int(wo.shape[-2]) != H * TILE or int(wo.shape[-1]) != H * TILE:
