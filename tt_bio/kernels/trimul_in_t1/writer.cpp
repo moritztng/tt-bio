@@ -23,6 +23,9 @@
 #ifndef T1B8
 #define T1B8 0
 #endif
+#ifndef T1B8_B
+#define T1B8_B 0
+#endif
 // T1XOUT (trimul_tail.T1_LN1): this launch also stores xn, which compute sends first in each unit, row tile
 // by row tile in z's own layout, for the later channel-group launches to read instead of renormalising z.
 #ifndef T1XOUT
@@ -104,13 +107,14 @@ void kernel_main() {
     constexpr uint32_t S = St * 32;
     constexpr uint32_t TB = t1_gather::TB;
     constexpr bool WR_GM = T1GMASK && !(T1SPLIT && QORD == 1);
-    t1_gather::Gather<NB, IL, ABL, T1B8, WR_GM> gather;
+    constexpr bool WR_B8 = T1B8 || T1B8_B;
+    t1_gather::Gather<NB, IL, ABL, WR_B8, WR_GM> gather;
     gather.init(stage_cb, tt::CBIndex::c_26);
     [[maybe_unused]] uint32_t last_mk_page = ~0u;
 
     for (uint32_t ui = 0; ui < nunits; ++ui) {
         const uint32_t u = u0 + ui * USTRIDE;
-        const auto [b, xt, h, yt] = t1_unit::decode<St, H, T1B8 && IL == 8>(u);
+        const auto [b, xt, h, yt] = t1_unit::decode<St, H, WR_B8 && IL == 8>(u);
         const uint32_t cube = xt * St + yt;
 #if T1XOUT
         {

@@ -42,6 +42,9 @@
 #ifndef T1B8
 #define T1B8 0
 #endif
+#ifndef T1B8_B
+#define T1B8_B 0
+#endif
 // T1MCAST (trimul_tail.T1_MCAST): every core needs every resident weight tile, so one core (per-core arg 2 set) reads
 // [Wp^T | Wg^T], gamma, beta and Wg_out from DRAM and multicasts the four CB regions to the grid rectangle instead
 // of each core pulling the same 575 KB (RFD4's key), common/weight_mcast.hpp. The same bytes land in the same CBs:
@@ -224,7 +227,7 @@ void kernel_main() {
 
     // Row tile (b, x, yt) of z is page ((b * S + x) * St + yt) * Kt + dt (trimul_tail.t1_x_page); z_page is unit u's
     // first row tile.
-    constexpr bool PAIR = T1B8 && IL == 8;
+    constexpr bool PAIR = (T1B8 || T1B8_B) && IL == 8;
     auto z_page = [](uint32_t u) -> uint32_t {
         const auto [b, xt, h, yt] = t1_unit::decode<St, H, PAIR>(u);
         return ((b * S + xt * 32 + h * IL) * St + yt) * Kt;
