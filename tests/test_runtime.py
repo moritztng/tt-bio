@@ -453,14 +453,3 @@ def test_plan_worker_cpu_affinity_avoids_externally_pinned_tenants():
     )
     # All 4 chips land strictly on the 4 completely empty CCDs (0, 2, 5, 6)
     assert set(plan4.values()) == {_ccd_cpus(0), _ccd_cpus(2), _ccd_cpus(5), _ccd_cpus(6)}
-    # Also test legacy flat avoid_cpus parameter
-    tenant_flat = {c for m in tenant_masks for c in m}
-    plan4_flat = runtime.plan_worker_cpu_affinity(
-        [18, 19, 20, 21],
-        mode="ccd",
-        total_devices=32,
-        topology=topo,
-        device_numa={i: 0 for i in range(32)},
-        avoid_cpus=tenant_flat,
-    )
-    assert set(plan4_flat.values()) == {_ccd_cpus(0), _ccd_cpus(2), _ccd_cpus(5), _ccd_cpus(6)}

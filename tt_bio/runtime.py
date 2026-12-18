@@ -501,19 +501,6 @@ def externally_pinned_cpu_masks(
     return masks
 
 
-def externally_pinned_cpus(
-    online_cpus: set[int] | None = None,
-    *,
-    proc_root: str = "/proc",
-    cpu_sysfs: str = _CPU_SYSFS,
-) -> set[int]:
-    """Union of CPUs currently pinned by other live user-space processes on this host."""
-    busy: set[int] = set()
-    for mask in externally_pinned_cpu_masks(online_cpus, proc_root=proc_root, cpu_sysfs=cpu_sysfs):
-        busy.update(mask)
-    return busy
-
-
 def tt_device_numa_nodes(sysfs: str | None = None) -> dict[int, int]:
     """UMD device index -> PCIe NUMA node (>= 0) from sysfs.
 
@@ -634,7 +621,6 @@ def plan_worker_cpu_affinity(
     allowed_cpus: set[int] | None = None,
     topology: dict[int, list[list[tuple[int, ...]]]] | None = None,
     device_numa: dict[int, int] | None = None,
-    avoid_cpus: set[int] | None = None,
     avoid_masks: list[set[int]] | None = None,
 ) -> dict[int, tuple[int, ...]]:
     """Plan a deterministic per-chip CPU affinity map.
@@ -645,8 +631,7 @@ def plan_worker_cpu_affinity(
         ascending core order (on a 32-core / 64-thread Galaxy, chip ``k`` -> ``(k, k+32)``).
       - ``ccd``: bind each chip to a full L3/CCD cache domain within its PCIe
         NUMA node, spreading chips across distinct L3/CCD domains while
-        balancing against any already-pinned workers (``avoid_masks`` /
-        ``avoid_cpus``). Giving each chip an L3 domain instead of 1 physical
+        balancing against any already-pinned workers (``avoid_masks``). Giving each chip an L3 domain instead of 1 physical
         core keeps its main thread, ttnn completion poller, OMP threads, and
         isolated host process in one shared L3 without Zen 4 SMT contention
         (measured on Equinix .33 8-chip concurrent Boltz-2: -0.044 s/fold vs
@@ -716,9 +701,6 @@ def plan_worker_cpu_affinity(
                     ov = len(mask & dset)
                     if ov:
                         dom_load[d_idx] += ov / mlen
-        elif avoid_cpus:
-            for d_idx, dom in enumerate(domains):
-                dom_load[d_idx] += float(sum(1 for core in dom if any(c in avoid_cpus for c in core)))
 
         n_dom = len(dom_chunks)
         for rank, chip in enumerate(node_chips):
@@ -751,13 +733,12 @@ def apply_device_cpu_affinity(
     *,
     mode: str = "auto",
     total_devices: int | None = None,
-    respect_existing: bool = True,
     cpu_sysfs: str = _CPU_SYSFS,
     proc_root: str = "/proc",
 ) -> tuple[int, ...]:
     """Pin a single-chip process to its topology-aware CPU set.
 
-    When ``mode == 'auto'`` and ``respect_existing`` is True, an external pin
+    When ``mode == 'auto'``, an external pin
     (e.g. ``taskset`` or a cgroup cpuset narrower than the host's online CPUs)
     is left intact so operator overrides always win.
     """
@@ -767,7 +748,7 @@ def apply_device_cpu_affinity(
     if mode == "none":
         return tuple(sorted(current))
     online = _online_cpus(cpu_sysfs)
-    if mode == "auto" and respect_existing and online and current < online:
+    if mode == "auto" and online and current < online:
         return tuple(sorted(current))
     topo = host_cpu_topology(current, cpu_sysfs=cpu_sysfs)
     avoid_masks = (
