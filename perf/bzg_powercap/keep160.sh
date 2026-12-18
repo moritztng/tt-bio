@@ -6,7 +6,7 @@
 # there (keep/HOT_<node>, delete by hand to retry). On foreign use (census guard) or keep/STOP: every chip back to
 # 130 W, then exit. Every set, restore and trip is logged with its time in keep/keep.tsv, so any leg can be labelled.
 # Chips are /dev/tenstorrent NODES (what tdp takes), not UMD ids: on .33 UMD 16-23 = nodes 24-31, UMD 24-27 =
-# nodes 16-19. Skipped: nodes 5 8 9 12 16 18 (UMD 5 quarantined, 8-9 dead, 12/26 fail bring-up, 24 wedged).
+# Skipped: nodes 8 9 (UMD 8-9 dead). UMD 5,12,24,26,31 were recovered 2026-12-18 and are capped again.
 # Run with setsid nohup; one instance (keep/pid).
 set -u
 R=/home/ttuser/bzg/bzg-powercap-160w
@@ -14,7 +14,7 @@ T=$R/tdpbuild/build/tdp
 G=/home/ttuser/bzg/census/guard.sh
 K=$R/keep
 W=160
-SKIP=" ${KEEP_SKIP:-5 8 9 12 16 18} "
+SKIP=" ${KEEP_SKIP:-8 9} "
 mkdir -p $K
 log() { echo -e "$(date -u +%FT%TZ)\t$*" >> $K/keep.tsv; }
 tdp() { flock -w 10 /tmp/bzg-reset.lock timeout 30 $T "$@" 2>&1 | tail -1; }  # never during a tt-smi -r
