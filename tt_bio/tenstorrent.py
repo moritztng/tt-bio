@@ -1026,6 +1026,8 @@ _FAST_MODE = False
 #   dit_cond_grid   the token DiT conditioning block's two sigmoid linears (768 -> 24 x 1536, bias + fused sigmoid)
 #                   on CORE_GRID_MAIN instead of ttnn's own pick: at a cross-fold batch's M = 4096 the pick runs them
 #                   in 5.85 ms, the main grid in 4.48 ms. The plain shift linear keeps the pick (3.51 against 3.68).
+#   dit_sig_cons    apply the AdaLN scale hoist sigmoid inside its consumer (`ln_split.adaln(sig_w=True)`)
+#                   using the exact bf16 SFPU routine (overlapped with the variance all-gather); bit-exact.
 #   dit_sig_bf16    where the token DiT conditioning block's two sigmoid linears run on ttnn's own grid (the
 #                   sigmoid not fused), their separate sigmoid pass as `sig_bf16`: the same SFPU routine and 16-bit
 #                   DEST as ttnn's unary, so the same bits (all 65536 bf16 inputs), with deeper buffers so the SFPU
@@ -1174,7 +1176,7 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
            "dit_mmgate", "triatt_tail_t_pipe", "apb_sdpa", "apb_qkvf", "triatt_stream", "triatt_pack_grid", "triatt_tail_pg",
            "pwa_heads", "pwa_mm_hifi3", "pair_recycle", "triatt_sdpa_tail",
            "pair_ln", "pair_ln_hm", "apb_qkvf_bf16", "dit_w8", "dit_qkvf_h2",
-           "dit_ew_f32", "dit_sparse_a2t", "dit_cond_sh8", "atom_trans_gres", "pair_trans_pb", "pair_trans_pb_lofi", "diff_lanes", "dit_sig_bf16")
+           "dit_ew_f32", "dit_sparse_a2t", "dit_cond_sh8", "atom_trans_gres", "pair_trans_pb", "pair_trans_pb_lofi", "diff_lanes", "dit_sig_bf16", "dit_sig_cons")
 # Named but in no shared mode set until their fold grade puts them in one. ESMFold2's own --fast set
 # (esmfold2_runtime.LEVERS_FAST) names trimul_b8in and the ef2_* switches, graded on ESMFold2's fold. AF2 names
 # triatt_tail_bias and pair_mm in its own set: graded on AF2-IG only, and each would reach any other
@@ -1215,7 +1217,7 @@ UNGRADED_LEVERS = frozenset({"atom_mod", "triatt_tail_pg", "trimul_t1b8_near", "
                              "dit_mmgate", "triatt_tail_t_pipe", "apb_sdpa", "apb_qkvf", "triatt_stream", "triatt_pack_grid", "pair_recycle",
                              "dit_cond_l1", "dit_act_l1", "pair_ln", "pair_ln_hm", "apb_qkvf_bf16", "dit_w8", "dit_qkvf_h2",
                              "dit_ew_f32", "dit_sparse_a2t", "dit_cond_sh8", "atom_trans_gres", "pair_trans_pb", "pair_trans_pb_lofi",
-                             "diff_lanes", "dit_sig_bf16"})
+                             "diff_lanes", "dit_sig_bf16", "dit_sig_cons"})
 # trimul_gin is fast-only. Fast grade (fast vs fast+trimul_gin, Wormhole, 9DBP/9W89/9W8A, 21 paired folds)
 # PASS: docking 5/21 -> 9/21, every CI covers 0 or sits on the better side. Normal grade against stack6
 # (23 paired folds) FAIL on dockq, lddt_ca and irmsd. The loss is two 9W8A cold folds, where stack6 lands
@@ -3102,6 +3104,10 @@ class _ColWin(tuple):
     def cut(self):
         t, off, width, row = self
         return t[..., off:off + width] if row is None else t[row:row + 1, ..., off:off + width]
+
+
+class _SigColWin(_ColWin):
+    """_ColWin whose consumer applies exact bf16 sigmoid in-kernel (dit_sig_cons)."""
 
 
 def _win_addcmul(x, y, win):
@@ -18579,7 +18585,7 @@ class AdaLN(Module):
         memory_config = _adaln_memory_config(self.atom_level, large_seq_len)
         if (not self.atom_level and lever("adaln_at") and s_terms is not None and dtype in (None, ttnn.bfloat16)
                 and isinstance(s_terms, _SigTerms) and isinstance(s_terms[0], _ColWin)):
-            out = _ln_split.adaln(a, s_terms[0], s_terms[1])
+            out = _ln_split.adaln(a, s_terms[0], s_terms[1], sig_w=isinstance(s_terms[0], _SigColWin))
             if out is not None:
                 return out
         if (not self.atom_level and lever("dit_adaln_m5") and a.dtype == ttnn.float32 and isinstance(s_terms, _SigTerms)
@@ -18622,6 +18628,13 @@ class AdaLN(Module):
             own = self._s_memo is not s_terms
         if isinstance(s_terms, _SigTerms) and isinstance(s_terms[0], _ColWin):
             (sc_t, sc_off, width, sc_row), (sh_t, sh_off, _, sh_row) = s_terms
+            if isinstance(s_terms[0], _SigColWin):
+                sl = ttnn.sigmoid(sc_t[..., sc_off:sc_off + width])
+                out = _addcmul_at(sh_t, a, sl, width, x_off=sh_off, z_off=0, out_dtype=dtype,
+                                  x_row=sh_row, z_row=sc_row, memory_config=memory_config)
+                ttnn.deallocate(sl)
+                ttnn.deallocate(a)
+                return out
             out = _addcmul_at(sh_t, a, sc_t, width, x_off=sh_off, z_off=sc_off, out_dtype=dtype,
                               x_row=sh_row, z_row=sc_row,
                               memory_config=ttnn.L1_MEMORY_CONFIG if tok_l1 else ttnn.DRAM_MEMORY_CONFIG)
@@ -19297,6 +19310,7 @@ class DiffusionTransformer(Module):
         # L8. One layer_norm and two concatenated matmuls in place of the 24 layers' own 144
         # projections and 48 layer_norms. Read at call time so an interleaved A/B can flip it.
         cond_all = jit = cond_l1 = None
+        sc_cons = False
         jcat = False
         shoist = lever("dit_shoist") and (_B2_ADALN_ADDCMUL or lever("adaln_mod"))
         l1_cfg = self._cond_l1_cfg(s) if steps is None else None
@@ -19329,10 +19343,14 @@ class DiffusionTransformer(Module):
                                     compute_kernel_config=self.compute_kernel_config)
             ckc = self._cond_ckc()
             grid = self._cond_grid()
+            sc_cons = False
             if _B2_ADALN_ADDCMUL or lever("adaln_mod"):
                 sw, sb, bw = self._cond_weights_split()
-                o_ad = (self._sig_linear(s_hat, sw, sb, ckc, grid),
-                        ttnn.linear(s_hat, bw, compute_kernel_config=ckc))
+                sc_cons = (shoist and not grid and lever("dit_sig_cons") and lever("adaln_at")
+                           and not is_wormhole() and _ln_split.can_adaln(a))
+                sc_t = (ttnn.linear(s_hat, sw, bias=sb, compute_kernel_config=ckc) if sc_cons
+                        else self._sig_linear(s_hat, sw, sb, ckc, grid))
+                o_ad = (sc_t, ttnn.linear(s_hat, bw, compute_kernel_config=ckc))
             else:
                 o_ad = ttnn.linear(s_hat, adw, bias=adb, compute_kernel_config=ckc)
             ttnn.deallocate(s_hat)
@@ -19422,8 +19440,9 @@ class DiffusionTransformer(Module):
                 # dit_shoist: this layer's columns of the three wide outputs, read in place.
                 (sc, sh), so = cond_all
                 w = lambda t, j: _ColWin(t, (2 * i + j) * d, d)  # noqa: E731
-                return (_SigTerms((w(sc, 0), w(sh, 0))), w(so, 0),
-                        _SigTerms((w(sc, 1), w(sh, 1))), w(so, 1)), ()
+                ws = (lambda t, j: _SigColWin(t, (2 * i + j) * d, d)) if sc_cons else w  # noqa: E731
+                return (_SigTerms((ws(sc, 0), w(sh, 0))), w(so, 0),
+                        _SigTerms((ws(sc, 1), w(sh, 1))), w(so, 1)), ()
             terms, parts = cut(i)
             if terms is None:
                 return None, ()
