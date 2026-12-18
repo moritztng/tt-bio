@@ -1,0 +1,32 @@
+{
+  "fast": true,
+  "warm_fold_s": 5.9393,
+  "replay_s": [
+    0.4247,
+    0.4316,
+    0.4314,
+    0.4305,
+    0.4305,
+    0.4315,
+    0.4313,
+    0.4305
+  ],
+  "replay_median_s": 0.4309,
+  "eager_sync_s": [
+    1.9264,
+    1.7827,
+    1.7825
+  ],
+  "eager_median_s": 1.7827,
+  "per_fold_trunk_device_s": 1.724,
+  "aiclk_median": 1343,
+  "aiclk_min": 1237,
+  "loadavg": 5.92529296875,
+  "diffusion_steps_timed": 199,
+  "sampling_steps": 200,
+  "step_median_s": 0.01029,
+  "step_p90_s": 0.01034,
+  "per_fold_diffusion_device_s": 2.058,
+  "diffusion_aiclk_median": 1331,
+  "diffusion_aiclk_min": 1200
+}
