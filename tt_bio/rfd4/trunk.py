@@ -214,16 +214,22 @@ def _tok_mm2d_plan(
                 return (gx, gy, pm, pn, kb, sh, sw, oh, ow)
         return None
 
+    oh_cands = [pm]
+    if pm > 16:
+        for d in range(2, pm // 2 + 1):
+            if pm % d == 0 and pm // d >= 4:
+                oh_cands.append(pm // d)
     ow_cands = [pn]
     if not has_bias and pn >= 8:
         for d in (2, 3, 4):
             if pn % d == 0 and pn // d >= 4:
                 ow_cands.append(pn // d)
     best = None
-    for ow in ow_cands:
-        cand = _fit_kb(pm, ow)
-        if cand is not None and (best is None or (cand[4], cand[8], cand[5] * cand[6]) > (best[4], best[8], best[5] * best[6])):
-            best = cand
+    for oh in oh_cands:
+        for ow in ow_cands:
+            cand = _fit_kb(oh, ow)
+            if cand is not None and (best is None or (cand[7] == pm, cand[4], cand[7] * cand[8], cand[5] * cand[6]) > (best[7] == pm, best[4], best[7] * best[8], best[5] * best[6])):
+                best = cand
     return best
 
 
@@ -337,7 +343,7 @@ _TOK_MIN_MM_WH = {
 
 
 def _tok_min_mm_linear(mod, x, w, bias=None, dtype=None, **kw):
-    """Run an untaped WH token-track linear on `minimal_matmul` for measured shapes, or return None."""
+    """Run an untaped token-track linear on `minimal_matmul` for measured shapes, or return None."""
     use_f16 = lever("tok_min_mm_f16")
     if not (use_f16 or lever("tok_min_mm")) or ops.taping():
         return None
@@ -365,8 +371,6 @@ def _tok_min_mm_linear(mod, x, w, bias=None, dtype=None, **kw):
     dev = x.device()
     g = dev.compute_with_storage_grid_size()
     gx, gy = int(g.x), int(g.y)
-    if gx > 8:
-        return None
     spec = _TOK_MIN_MM_WH.get((kt, nt))
     if spec is None:
         return None
