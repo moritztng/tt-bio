@@ -1861,6 +1861,7 @@ _PAIR_L1_CONSUMER_RESERVE = 640 * 1024
 _DIT_L1_RESERVE = 1024 * 1024
 _DITACT_OFF = frozenset(
     t for t in os.environ.get("TT_BIO_DITACT_OFF", "").replace(",", " ").split() if t)
+_DITACT_DEBUG = bool(os.environ.get("TT_BIO_DITACT_DEBUG"))
 
 
 def _ditact(site: str) -> bool:
@@ -16096,7 +16097,24 @@ class AttentionPairBias(Module):
             # `dit_act_l1` alone reproduced the clash and the other fifty levers of the arm did not).
             # Three copies at the DiT reserve price `o`, the gate and the product together; refusing
             # sends them to DRAM, which is already what this lever does at larger token counts.
-            o_l1 = _l1_fits(_padded_bytes((int(qkv.shape[0]), n, hp), 2), 3.0, _DIT_L1_RESERVE)
+            # Price the CHAIN, not the tensor. `qkv` is already in L1 on a budget of its own
+            # (`tok_qkv_l1`, headroom 1.5) that covered `qkv` alone; `o` lands beside it and
+            # `_out_proj`'s `l1_o` then holds the gate and the gated product there too, because it
+            # keys off `o.memory_config()`. Four tensors on a one-tensor budget. The device-resident
+            # EDM rollout is where it bites, since that path runs the whole multiplicity as one
+            # chunk: a 512-token OpenDDE v2 fold folds at 2, 3 and 4 samples and dies at 5 with
+            # `Statically allocated circular buffers in program 654 clash with L1 buffers` (L1
+            # buffer at 960512, CB region to 1018368). Ten and sixteen samples fold because the
+            # sample chunker splits them and `edm_device` stands down, so the leading dim never
+            # reaches five there. Forcing any ONE link of the chain to DRAM clears it and costs
+            # nothing measurable (50.07 / 50.14 / 50.37 s against 51.71 s with all eight placements
+            # in DRAM, BH .33, AICLK 1325-1343), so the budget refuses the chain as a whole.
+            o_bytes = _padded_bytes((int(qkv.shape[0]), n, hp), 2)
+            o_l1 = _l1_fits(_padded_bytes(tuple(qkv.shape), 2) + 3 * o_bytes, 1.0, _DIT_L1_RESERVE)
+            if _DITACT_DEBUG:
+                print("[ditact] n=%d hp=%d qkv=%s qkv_B=%d o_B=%d chain_B=%d fits=%s"
+                      % (n, hp, tuple(int(d) for d in qkv.shape), _padded_bytes(tuple(qkv.shape), 2),
+                         o_bytes, _padded_bytes(tuple(qkv.shape), 2) + 3 * o_bytes, o_l1), flush=True)
             o_mc = (ttnn.L1_MEMORY_CONFIG if not fp32 and (_ditact("o") or apb_bf16) and not self.recentre
                     and n == seq and qkv.memory_config() == ttnn.L1_MEMORY_CONFIG and o_l1 else None)
             o = (_sdpa32_fused(ttnn.unsqueeze(qkv, 1), z, self.head_dim ** -0.5, self.n_heads, out_w=hp) if fp32 else
