@@ -119,3 +119,18 @@ def test_t2pk_preflight_avoids_memory_view_and_gates_shapes(monkeypatch):
         z5 = FakeTensor([1, 512, 512, 384], ttnn.bfloat16)
         assert TT.t2pk_preflight(xcm5, x5, 8, 12, (8, 9), g5, z5) == "l1"
 
+
+def test_x8t_out_admits_stream32_for_rfd4_and_refuses_bare_update():
+    """`_x8t_out` must stay True for RFD4's `stream32` pair stream (add_to_input=False) so `pair_x8t`
+    and `trimul_t2pk` both engage, while still refusing callers that add the update themselves (OF3 conf)."""
+    from types import SimpleNamespace
+    tri = T.TriangleMultiplication.__new__(T.TriangleMultiplication)
+    tri.out_p_weight = SimpleNamespace(shape=(256, 384))
+    tri.p_out_bias = None
+    with T.lever_scope(frozenset({"pair_x8t"})):
+        assert tri._x8t_out(add_to_input=True, stream32=None) is True
+        assert tri._x8t_out(add_to_input=False, stream32=object()) is True
+        assert tri._x8t_out(add_to_input=False, stream32=None) is False
+        tri.p_out_bias = object()
+        assert tri._x8t_out(add_to_input=False, stream32=object()) is False
+
