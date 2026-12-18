@@ -255,8 +255,10 @@ def _build(x, w12, w3, out, device, mt, kt, nh, ct, fidelity, defines, silu_poly
         # the unpacker has popped the last row, and the math thread cannot start that row's norm earlier anyway.
         cbs[0] = cb(X_CB, kt, act_dt)
         no_gb = ("LN_NO_GB", "1") in defines
+        fast_var = ("LN_FAST_VAR", "1") in defines
         cbs += [cb(XRAW_CB, 2 * kt, x.dtype)] + ([] if no_gb else [cb(GAMMA_CB, kt), cb(BETA_CB, kt)]) + [cb(SCALER_CB, 1)]
-        cbs += [cb(i, kt if n is None else n, ttnn.float32) for i, n in LN_F32_CBS]
+        cbs += [cb(i, 1 if (i == 18 and no_gb and fast_var) else (kt if n is None else n), ttnn.float32)
+                for i, n in LN_F32_CBS]
         inv = struct.unpack("<I", struct.pack("<f", 1.0 / (32 * kt)))[0] >> 16
         scaler = (inv << 16) | inv          # 1/K as a packed bf16 pair, exact for K a power of two
         eps_bits = struct.unpack("<I", struct.pack("<f", float(ln[2])))[0]
@@ -293,7 +295,9 @@ def _build(x, w12, w3, out, device, mt, kt, nh, ct, fidelity, defines, silu_poly
     rdef = wdef = cdef = list(defines)
     if pb is not None:
         # WS_PB: z' again in c_16's format, W^T, ones, z'^2, a row tile's [heads, 32] tile for the writer to scatter
-        cbs += [cb(ZB_CB, ct, out.dtype), cb(PW_CB, kt), cb(ONE_CB, 1), cb(SQ_CB, kt), cb(PB_CB, 2)]
+        sq1 = ("WS_PB_SQ1", "1") in defines
+        cbs += [cb(ZB_CB, ct, out.dtype), cb(PW_CB, kt), cb(ONE_CB, 1),
+                cb(SQ_CB, 1 if sq1 else kt, ttnn.float32 if sq1 else ttnn.bfloat16), cb(PB_CB, 2)]
         if unit == 2:   # 32 heads x 2 face rows x 64 B, and 64 B to align it
             cbs.append(cb(PB_STAGE_CB, 3))
         dd = dict(defines)
