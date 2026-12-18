@@ -119,7 +119,7 @@ for _ in range(args.repeat):
     folds.append({"wall_s": round(dt, 4), "aiclk_median": s0.get("median"),
                   "aiclk_min": s0.get("min"), "digest": dig})
 
-rec = {"label": args.label, "levers_arg": args.levers, "dmabl": args.dmabl, "t2abl": args.t2abl, "t1abl": args.t1abl, "set": args.set, "t1_stats": {k: list(getattr(_trimul_tail_mod, k)) for k in ("T1_STATS", "T1_MC_STATS", "T1_FG_STATS", "T2CM_STATS")}, "t1_dm_8_16_8": [list(_trimul_tail_mod.t1_dm((8, 16, 8), m, True, b8=True)) for m in (False, True)], "memo_unpack": [args.memo_unpack, len(MEMO["masks"]), MEMO["hits"]], "conf_flat": list(ER.CONF_FLAT_STATS), "model": args.model, "fast": args.fast,
+rec = {"label": args.label, "levers_arg": args.levers, "dmabl": args.dmabl, "t2abl": args.t2abl, "t1abl": args.t1abl, "set": args.set, "t1_stats": {k: list(getattr(_trimul_tail_mod, k)) for k in ("T1_STATS", "T1_MC_STATS", "T1_FG_STATS", "T2CM_STATS", "T2PK_STATS")}, "t1_dm_8_16_8": [list(_trimul_tail_mod.t1_dm((8, 16, 8), m, True, b8=True)) for m in (False, True)], "memo_unpack": [args.memo_unpack, len(MEMO["masks"]), MEMO["hits"]], "conf_flat": list(ER.CONF_FLAT_STATS), "t2pk_why": dict(_trimul_tail_mod.T2PK_WHY), "model": args.model, "fast": args.fast,
        "levers_live": sorted(cur), "folds": folds,
        "wall_median_s": round(statistics.median(f["wall_s"] for f in folds), 4),
        "digest": folds[-1]["digest"], "host": os.uname().nodename,

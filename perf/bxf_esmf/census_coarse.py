@@ -11,6 +11,8 @@ def main():
     ap.add_argument("--fast", action="store_true")
     ap.add_argument("--warm", type=int, default=3)
     ap.add_argument("--out", type=Path, required=True)
+    ap.add_argument("--levers", default="")
+    ap.add_argument("--set", action="append", default=[])
     a = ap.parse_args()
 
     tree = Path(__file__).resolve().parents[2]
@@ -29,6 +31,22 @@ def main():
         if mgd:
             os.environ["TT_MESH_GRAPH_DESC_PATH"] = mgd
 
+    import ast as _ast
+    from tt_bio import (esmfold2_runtime as _ER, esmfold2 as _E, trimul_tail as _TT,
+                        pair_swiglu_ws as _WS, bmm_res as _BR, pair_inject as _PI)
+    _SET_MODS = {"trimul_tail": _TT, "pair_swiglu_ws": _WS, "bmm_res": _BR,
+                 "esmfold2": _E, "tenstorrent": T, "esmfold2_runtime": _ER, "pair_inject": _PI}
+    for _kv in a.set:
+        _k, _v = _kv.split("=", 1)
+        _mn, _at = _k.split(".", 1) if "." in _k else ("trimul_tail", _k)
+        _mod = _SET_MODS[_mn]
+        assert hasattr(_mod, _at), f"{_mn} has no knob {_at}"
+        setattr(_mod, _at, _ast.literal_eval(_v))
+    if a.levers:
+        cur = set(T.parse_levers(_ER.fold_levers(a.fast)))
+        for tok in a.levers.replace("+", " +").replace("-", " -").split():
+            (cur.add if tok[0] == "+" else cur.discard)(tok[1:])
+        os.environ["TT_BIO_LEVERS"] = ",".join(sorted(cur))
     B.SAMPLING_STEPS = _resolve_sampling_steps(None, a.model)
     fixdir = tree / "perf" / "size512" / "fixtures"
     tgt, a3m = fixdir / f"{a.target}_{a.size}.yaml", fixdir / f"{a.target}_{a.size}.a3m"
@@ -151,19 +169,27 @@ def main():
     for k, v in sorted(coarse_stats.items(), key=lambda kv: -kv[1]["s"]):
         print(f"  {k:28s}  {v['s']:7.4f} s  ({100*v['s']/coarse_s:5.1f}%)  n={v['n']:4d}  {v['ms']:7.3f} ms/call", flush=True)
 
+    # Pass 2: Sub-kernel split (trace off so diff sub-blocks report synced time)
+    os.environ["TT_BIO_ESMFOLD2_TRACE"] = "0"
+    sh._trace = None if hasattr(sh, "_trace") else None
     # Pass 2: Trimul sub-kernel split (T1 vs bmm_res vs T2cm vs transition) on ONE fold
     stats.clear()
     wrap_fn(TT_TAIL, "fused_in_ln", "trimul.T1_fused_in_ln", sync=True)
     wrap_fn(BMM_RES, "matmul", "trimul.bmm_res", sync=True)
     wrap_fn(TT_TAIL, "fused_tail_ln_cm", "trimul.T2cm_tail", sync=True)
     wrap_fn(TT_TAIL, "fused_tail_ln", "trimul.T2_tail", sync=True)
+    wrap_fn(ER, "_pair_inject_dev", "trunk.pair_inject", sync=True) if hasattr(ER, "_pair_inject_dev") else None
+    wrap_fn(E.AtomEncoder, "__call__", "diff.atom_encoder", sync=True)
+    wrap_fn(E.AtomDecoder, "__call__", "diff.atom_decoder", sync=True)
+    wrap_fn(E.DiffusionTransformerModel, "__call__", "diff.token_dit", sync=True)
+    wrap_fn(E.DiffusionConditioningModel, "cond_single", "diff.cond_single", sync=True)
     # Also wrap SwiGLUFFN.residual
     wrap_fn(E.TransitionLayer, "__call__", "trunk.transition_layer", sync=True)
     with clocksample.during(period=0.5) as clk:
         sub_s, _ = one_fold()
     cs_sub = clk.summary().get(0) or {}
     sub_stats = {k: {"s": round(v[0], 4), "n": v[1], "ms": round(1000 * v[0] / v[1], 3)}
-                 for k, v in sorted(stats.items()) if k.startswith(("trimul.", "trunk.", "stage.folding_trunk", "stage.lm_encoder"))}
+                 for k, v in sorted(stats.items()) if k.startswith(("trimul.", "trunk.", "diff.", "stage.folding_trunk", "stage.lm_encoder", "stage.struct_draw"))}
     print(f"\n=== TRIMUL & TRUNK SUB-KERNEL SPLIT ({a.model} {mode_s}, wall={sub_s:.4f}s, aiclk={cs_sub.get('median')}) ===", flush=True)
     for k, v in sorted(sub_stats.items(), key=lambda kv: -kv[1]["s"]):
         print(f"  {k:28s}  {v['s']:7.4f} s  n={v['n']:4d}  {v['ms']:7.3f} ms/call", flush=True)
