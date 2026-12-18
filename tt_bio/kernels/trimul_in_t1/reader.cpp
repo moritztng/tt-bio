@@ -197,7 +197,7 @@ void kernel_main() {
             for (uint32_t n = N0; n < N0 + NG; ++n, w += otb) noc_async_read_page(k * NTGT + n, wo, w);
     }
     noc_async_read_barrier();
-#ifdef T1_LN_FUSED
+#if defined(T1_LN_FUSED) && (T1_LN_FUSED & 2)
     // Replicate row 0 of each bf16 gamma / beta tile across all 32 rows once on sender (before
     // multicast) so compute's fused in-DEST affine uses BroadcastType::NONE (DEST_TO_SRCB).
     {
