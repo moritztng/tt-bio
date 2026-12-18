@@ -49,30 +49,44 @@ def cif_digest(p):
     return hashlib.sha256(body).hexdigest()[:16]
 
 
-def coords(path):
-    """(atom keys, Nx3 Angstrom array) of one design, in file order."""
+#: The atoms every residue has whatever its type is. RFD4 designs the sequence with the backbone, so
+#: these are the only atoms two legs are guaranteed to share.
+BACKBONE = ("N", "CA", "C", "O")
+
+
+def residues(path):
+    """{(chain, residue number): (residue name, {atom name: (x, y, z)})} of one design."""
     import gemmi
-    import numpy as np
     st = gemmi.read_structure(str(path))
-    keys, xyz = [], []
-    for ch in st[0]:
-        for r in ch:
-            for at in r:
-                keys.append((ch.name, r.seqid.num, at.name))
-                xyz.append((at.pos.x, at.pos.y, at.pos.z))
-    return keys, np.array(xyz, dtype=float)
+    return {(ch.name, r.seqid.num): (r.name, {at.name: (at.pos.x, at.pos.y, at.pos.z) for at in r})
+            for ch in st[0] for r in ch}
 
 
 def deviation(path, ref_path):
-    """Max |dx|, all-atom RMSD and CA RMSD of `path` against `ref_path`, in Angstrom."""
+    """Backbone deviation of `path` against `ref_path`, in Angstrom, plus the sequence identity.
+
+    RFD4 designs the sequence as well as the backbone, so two legs that differ numerically place
+    different residue types at the same position, and their side chains then carry different atom
+    names. Pass 1 of this harness zipped all atoms in file order and read EVERY leg as incomparable
+    for that reason alone: at 336 tokens the designed chain was SER-1 in the b1 leg and MET-1 in the
+    b4 leg, which shifts every key after it. What the model is graded on is the backbone, which
+    exists whatever the residue is: match N/CA/C/O by (chain, residue number) and report how much of
+    the sequence survived beside it.
+    """
     import numpy as np
-    k, a = coords(path)
-    kr, b = coords(ref_path)
-    if k != kr:
+    a, b = residues(path), residues(ref_path)
+    shared = [k for k in a if k in b]
+    pairs = [(n, a[k][1][n], b[k][1][n]) for k in shared for n in BACKBONE
+             if n in a[k][1] and n in b[k][1]]
+    if not pairs:
         return {"comparable": False}
-    d = a - b
-    ca = np.array([x[2] == "CA" for x in k])
+    names = [n for n, _, _ in pairs]
+    d = np.array([x for _, x, _ in pairs], dtype=float) - np.array([y for _, _, y in pairs], dtype=float)
+    ca = np.array([n == "CA" for n in names])
     return {"comparable": True,
+            "n_res": len(shared),
+            "n_res_missing": len(b) - len(shared),
+            "seq_identity": round(sum(a[k][0] == b[k][0] for k in shared) / len(shared), 4),
             "max_abs_A": round(float(np.abs(d).max()), 5),
             "rmsd_A": round(float(np.sqrt((d ** 2).sum(1).mean())), 5),
             "ca_rmsd_A": round(float(np.sqrt((d[ca] ** 2).sum(1).mean())), 5) if ca.any() else None}
@@ -87,7 +101,11 @@ def main():
     ap.add_argument("--ab-lever", default=None,
                     help="one lever (or a comma-separated stack) A/B'd against the default set at --pack")
     ap.add_argument("--pack", default="page", choices=sorted(PACKS),
-                    help="the packing both arms of an --ab-lever run use")
+                    help="the packing every arm of an --ab-lever or --lever-legs run uses")
+    ap.add_argument("--lever-legs", default=None,
+                    help="screen several levers in ONE process at --pack: legs separated by ;, a stack "
+                         "inside a leg by , . Leg 0 is the default set. One engine build and one "
+                         "interleaved rep per leg, so every arm sees the same clock and the same box.")
     a = ap.parse_args()
     if a.ab_lever:
         names = tuple(n for n in a.ab_lever.split(",") if n)
@@ -95,6 +113,12 @@ def main():
             sys.exit(f"{sorted(set(names) & BUILD_TIME_LEVERS)} is read when the trunk is built; "
                      f"A/B it with two TT_BIO_LEVERS processes, not two legs")
         legs = [("off", *PACKS[a.pack], ()), ("+" + "+".join(names), *PACKS[a.pack], names)]
+    elif a.lever_legs:
+        stacks = [tuple(n for n in part.split(",") if n) for part in a.lever_legs.split(";") if part.strip()]
+        bad = sorted({n for st in stacks for n in st} & BUILD_TIME_LEVERS)
+        if bad:
+            sys.exit(f"{bad} is read when the trunk is built; screen it with TT_BIO_LEVERS processes")
+        legs = [("off", *PACKS[a.pack], ())] + [("+" + "+".join(st), *PACKS[a.pack], st) for st in stacks]
     else:
         legs = [(t, *PACKS[t], ()) for t in a.legs.split(",") if t in PACKS]
     if not legs:
@@ -199,6 +223,8 @@ def main():
                                   "max_abs_A": max((d.get("max_abs_A") or 0) for d in devs),
                                   "rmsd_A": max((d.get("rmsd_A") or 0) for d in devs),
                                   "ca_rmsd_A": max((d.get("ca_rmsd_A") or 0) for d in devs),
+                                  "seq_identity_min": min((d.get("seq_identity") or 1) for d in devs),
+                                  "n_res_missing_max": max((d.get("n_res_missing") or 0) for d in devs),
                                   "incomparable": sum(not d["comparable"] for d in devs)}
             res["rows"].append(row)
             print(json.dumps({"kind": "timed", **row}), flush=True)
