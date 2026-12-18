@@ -29,7 +29,7 @@ def rel_rms(got: torch.Tensor, ref: torch.Tensor) -> float:
 def time_fn(fn, dev, warm=3, reps=10):
     for _ in range(warm):
         out = fn()
-        if isinstance(out, tuple):
+        if isinstance(out, (tuple, list)):
             for t in out:
                 ttnn.deallocate(t)
         elif out is not None:
@@ -40,7 +40,7 @@ def time_fn(fn, dev, warm=3, reps=10):
     for i in range(reps):
         out = fn()
         if i + 1 < reps:
-            if isinstance(out, tuple):
+            if isinstance(out, (tuple, list)):
                 for t in out:
                     ttnn.deallocate(t)
             elif out is not None:

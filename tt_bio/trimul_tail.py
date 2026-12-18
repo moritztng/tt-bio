@@ -1115,7 +1115,7 @@ def _t2_ln_fused(ln_batch, retile, gate, fold, moved, extra, stats):
 # trimul_t2_wmc: the plain-form T2 also multicasts at these keys, up to the given row count. OpenDDE v2's c_z 512 (16, 16)
 # at 256 tokens: 1.30 -> 1.08 ms a call, torch.equal (tail_t2.py --mcast, qb2 p300c c0, 11-21); at 512 it loses
 # (3.64 -> 3.87 ms), so the gate stops at 256 x 256 rows.
-T2_WMC_MAX_ROWS = {(16, 16): 256 * 256}
+T2_WMC_MAX_ROWS = {(16, 16): 256 * 256, (10, 10): 512 * 512, (14, 14): 512 * 512}
 
 
 def _t2_mcast(kt, nt, gate, extra, grid, rows):
@@ -1127,7 +1127,7 @@ def _t2_mcast(kt, nt, gate, extra, grid, rows):
 # (16, 16); the LayerNorm and epilogue multiplies keep the caller's fidelity (compute_ln.cpp T2_MM_FID). T2_HIFI2 forces
 # it on for the benches.
 T2_HIFI2 = False
-T2_HIFI2_KEYS = {(8, 12), (16, 16)}
+T2_HIFI2_KEYS = {(8, 12), (10, 10), (14, 14), (16, 16)}
 
 
 def t2_mm_fid(kt, nt, gate):
