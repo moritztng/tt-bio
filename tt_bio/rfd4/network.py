@@ -1114,10 +1114,7 @@ class FlowNetwork:
 
     def _card_heads(self, s_out, n: int, batch: dict, step: int) -> dict[str, dict[str, Any]]:
         """`FlowGlue.heads` on the trunk's s while it is still on the card, read back."""
-        import ttnn
-
         from .. import ops
-        from ..tenstorrent import download
 
         dh = self.device_heads
         keep_ins = self.keeps_insertion(step)
@@ -1137,6 +1134,9 @@ class FlowNetwork:
                 self._head_emit_host[hkey] = masks_h
             return dh.call_host(s_out, n, masks_h[0], masks_h[1], masks_h[2],
                                 insertion=keep_ins, sequence=keep_seq)
+        import ttnn
+
+        from ..tenstorrent import download
         key = (int(s_out.shape[0]), int(s_out.shape[1]))
         if key not in self._head_masks:  # the emit masks read the features only, never the state
             self._head_masks[key] = dh._upload_masks(batch, key[1])
@@ -1164,8 +1164,10 @@ class FlowNetwork:
                         n_rows = int(g_s.shape[0])
                         b_cur = int(batch["padding_mask"].shape[0])
                         b_exp = _repeat_batch(batch, n_rows // b_cur) if b_cur != n_rows else batch
-                        g_out = self.glue.heads(g_s, b_exp, insertion=self.keeps_insertion(step),
-                                                sequence=self.keeps_sequence(step))
+                        hkw = {"insertion": self.keeps_insertion(step)}
+                        if not self.keeps_sequence(step):
+                            hkw["sequence"] = False
+                        g_out = self.glue.heads(g_s, b_exp, **hkw)
                     else:
                         g_out = g_s
                     n_sub = int(next(iter(next(iter(g_out.values())).values())).shape[0]) // n_designs
@@ -1179,8 +1181,10 @@ class FlowNetwork:
         if not torch.is_tensor(s):  # the card ran them (`device_heads`)
             return s
         with torch.no_grad():
-            return self.glue.heads(s, batch, insertion=self.keeps_insertion(step),
-                                   sequence=self.keeps_sequence(step))
+            hkw = {"insertion": self.keeps_insertion(step)}
+            if not self.keeps_sequence(step):
+                hkw["sequence"] = False
+            return self.glue.heads(s, batch, **hkw)
 
     def release(self) -> None:
         """Free the emit masks the card's heads read; the heads' weights belong to the engine."""
