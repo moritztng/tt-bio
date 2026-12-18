@@ -1,0 +1,280 @@
+#!/usr/bin/env python3
+"""96-core hardware-multicast Token-DiT kernels (24 N-groups x 4 M-rows on 11x10 / 12x10 Blackhole).
+
+dit_mcast_gres: resid + gate * (x @ w), replacing 64-core serial-chain mm_gres for o_proj and b_to_a.
+"""
+from __future__ import annotations
+
+from pathlib import Path
+import ttnn
+
+from .mm_generic import TILE_HW, ckc_args, tile_bytes
+
+KDIR = Path(__file__).resolve().parent / "kernels" / "dit_mcast"
+K_IN0_GRES = str(KDIR / "reader_in0_gres.cpp")
+K_IN1_GRES = str(KDIR / "mcast_in1_writer.cpp")
+K_CMP_GRES = str(KDIR / "compute_gres.cpp")
+
+_GRES_CACHE: dict = {}
+
+
+def _cb(buf_id, cores, dt, page_size, total_size):
+    return ttnn.CBDescriptor(
+        total_size=total_size,
+        core_ranges=cores,
+        format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=buf_id, data_format=dt, page_size=page_size)],
+    )
+
+
+def _layout_24x4(grid_x: int, grid_y: int):
+    """Return (in1_groups, in0_groups) on >=11x10 grid.
+    in1_groups: 24 4-core lines (n_col -> [core_r0, core_r1, core_r2, core_r3]).
+    in0_groups: 1D multicast lines for in0 sharing the same M-row r.
+    """
+    assert grid_x >= 11 and grid_y >= 10, (grid_x, grid_y)
+    in1_groups: list[list[tuple[int, int]]] = []
+    in0_groups: list[list[tuple[int, int]]] = []
+    if grid_x >= 12:
+        # 12x10 (p150a): two 12x4 bands
+        for x in range(12):
+            in1_groups.append([(x, y) for y in range(0, 4)])
+        for x in range(12):
+            in1_groups.append([(x, y) for y in range(4, 8)])
+        for y in range(0, 4):
+            in0_groups.append([(x, y) for x in range(12)])
+        for y in range(4, 8):
+            in0_groups.append([(x, y) for x in range(12)])
+    else:
+        # 11x10 (p300c): two 11x4 vertical bands + two 4x1 horizontal lines on y=8,9
+        for x in range(11):
+            in1_groups.append([(x, y) for y in range(0, 4)])
+        for x in range(11):
+            in1_groups.append([(x, y) for y in range(4, 8)])
+        in1_groups.append([(x, 8) for x in range(0, 4)])
+        in1_groups.append([(x, 9) for x in range(0, 4)])
+        # in0 1D mcast groups: rows 0..7 horizontal (11 cores each), plus 4 vertical pairs (x,8)->(x,9)
+        for y in range(0, 4):
+            in0_groups.append([(x, y) for x in range(11)])
+        for y in range(4, 8):
+            in0_groups.append([(x, y) for x in range(11)])
+        for x in range(0, 4):
+            in0_groups.append([(x, 8), (x, 9)])
+    assert len(in1_groups) == 24
+    return in1_groups, in0_groups
+
+
+def _crs(coords: list[tuple[int, int]]) -> ttnn.CoreRangeSet:
+    # Merge into maximal axis-aligned rectangles so CQ dispatch sees 2-3 CoreRanges instead of 96.
+    pts = set(coords)
+    rects = []
+    while pts:
+        x0, y0 = min(pts, key=lambda c: (c[1], c[0]))
+        x1 = x0
+        while (x1 + 1, y0) in pts:
+            x1 += 1
+        y1 = y0
+        while all((x, y1 + 1) in pts for x in range(x0, x1 + 1)):
+            y1 += 1
+        for y in range(y0, y1 + 1):
+            for x in range(x0, x1 + 1):
+                pts.remove((x, y))
+        rects.append(ttnn.CoreRange(ttnn.CoreCoord(x0, y0), ttnn.CoreCoord(x1, y1)))
+    return ttnn.CoreRangeSet(rects)
+
+
+def can_mcast_gres(x, w, gate_win, resid) -> bool:
+    if x.layout != ttnn.TILE_LAYOUT or w.layout != ttnn.TILE_LAYOUT:
+        return False
+    if x.dtype != ttnn.bfloat16 or resid.dtype != ttnn.bfloat16:
+        return False
+    if isinstance(gate_win, tuple) and len(gate_win) >= 4 and gate_win[3] is not None:
+        return False
+    dev = x.device()
+    gs = dev.compute_with_storage_grid_size()
+    if int(gs.x) < 11 or int(gs.y) < 10:
+        return False
+    a_sh = [int(d) for d in x.padded_shape]
+    b_sh = [int(d) for d in w.padded_shape]
+    m_tot = 1
+    for d in a_sh[:-1]:
+        m_tot *= d
+    Mt = m_tot // TILE_HW
+    Kt = a_sh[-1] // TILE_HW
+    Nt = b_sh[-1] // TILE_HW
+    return Nt == 24 and Mt >= 4 and Mt % 4 == 0 and Kt % 4 == 0
+
+
+def matmul_gate_add_96(x, w, gate_win, resid, ckc, *, memory_config=None, kb=None):
+    """96-core 24x4 dual-1D hardware-multicast resid + gate * (x @ w)."""
+    dev = x.device()
+    gs = dev.compute_with_storage_grid_size()
+    gx, gy = int(gs.x), int(gs.y)
+
+    gate_t, g_off_el, g_w_el = gate_win[0], int(gate_win[1]), int(gate_win[2])
+    assert g_off_el % TILE_HW == 0 and g_w_el == 768, (g_off_el, g_w_el)
+    g_col_off = g_off_el // TILE_HW
+    g_stride = int(gate_t.padded_shape[-1]) // TILE_HW
+
+    a_sh = [int(d) for d in x.padded_shape]
+    b_sh = [int(d) for d in w.padded_shape]
+    m_tot = 1
+    for d in a_sh[:-1]:
+        m_tot *= d
+    Mt = m_tot // TILE_HW
+    Kt = a_sh[-1] // TILE_HW
+    Nt = b_sh[-1] // TILE_HW
+    assert Nt == 24 and Mt % 4 == 0, (Mt, Kt, Nt)
+
+    pm = Mt // 4
+    pm_chunk = min(pm, 4)
+    if kb is None:
+        kb = 8 if Kt % 8 == 0 else 4
+    assert Kt % kb == 0, (Kt, kb)
+    nb = Kt // kb
+
+    mc_out = resid.memory_config() if memory_config is None else memory_config
+    out = ttnn.allocate_tensor_on_device(
+        ttnn.Shape(list(resid.shape)), resid.dtype, ttnn.TILE_LAYOUT, dev, mc_out
+    )
+
+    fid, approx, fp32, dst_full = ckc_args(ckc)
+    key = (
+        id(dev), gx, gy, Mt, Kt, Nt, kb, g_stride,
+        x.dtype, w.dtype, gate_t.dtype, resid.dtype, out.dtype,
+        x.memory_config().buffer_type, w.memory_config().buffer_type,
+        gate_t.memory_config().buffer_type, resid.memory_config().buffer_type,
+        out.memory_config().buffer_type,
+        fid, approx, fp32, dst_full,
+    )
+    prog = _GRES_CACHE.get(key)
+    if prog is None:
+        in1_groups, in0_groups = _layout_24x4(gx, gy)
+        all_coords = [c for g in in1_groups for c in g]
+        in1_senders = [g[0] for g in in1_groups]
+        in1_recvs = [c for g in in1_groups for c in g[1:]]
+        in0_senders = [g[0] for g in in0_groups]
+        in0_recvs = [c for g in in0_groups for c in g[1:]]
+
+        all_crs = _crs(all_coords)
+        in1_s_crs, in1_r_crs = _crs(in1_senders), _crs(in1_recvs)
+        in0_s_crs, in0_r_crs = _crs(in0_senders), _crs(in0_recvs)
+
+        def phys(xy):
+            p = dev.worker_core_from_logical_core(ttnn.CoreCoord(xy[0], xy[1]))
+            return int(p.x), int(p.y)
+
+        # Map each core -> (r_idx, n_col)
+        core_rn = {}
+        for n_col, grp in enumerate(in1_groups):
+            for r_idx, xy in enumerate(grp):
+                core_rn[xy] = (r_idx, n_col)
+
+        in0_ts = tile_bytes(x.dtype)
+        in1_ts = tile_bytes(w.dtype)
+        g_ts = tile_bytes(gate_t.dtype)
+        r_ts = tile_bytes(resid.dtype)
+        o_ts = tile_bytes(out.dtype)
+
+        db = 2 if nb > 1 else 1
+        cbs = [
+            _cb(0, all_crs, x.dtype, in0_ts, db * pm_chunk * kb * in0_ts),
+            _cb(1, all_crs, w.dtype, in1_ts, db * kb * in1_ts),
+            _cb(2, all_crs, gate_t.dtype, g_ts, pm_chunk * g_ts),
+            _cb(3, all_crs, resid.dtype, r_ts, pm_chunk * r_ts),
+            _cb(4, all_crs, out.dtype, o_ts, pm_chunk * o_ts),
+        ]
+        sems = [ttnn.SemaphoreDescriptor(id=i, core_ranges=all_crs, initial_value=0) for i in range(4)]
+
+        ta_x = list(ttnn.TensorAccessorArgs(x).get_compile_time_args())
+        ta_g = list(ttnn.TensorAccessorArgs(gate_t).get_compile_time_args())
+        ta_r = list(ttnn.TensorAccessorArgs(resid).get_compile_time_args())
+        ta_w = list(ttnn.TensorAccessorArgs(w).get_compile_time_args())
+        ta_o = list(ttnn.TensorAccessorArgs(out).get_compile_time_args())
+
+        in0_s_ct = [Kt, kb, nb, Nt, g_stride, pm_chunk, 1] + ta_x + ta_g + ta_r
+        in0_r_ct = [Kt, kb, nb, Nt, g_stride, pm_chunk, 0] + ta_x + ta_g + ta_r
+        in1_s_ct = [Kt, kb, nb, Nt, pm_chunk, 1] + ta_w + ta_o
+        in1_r_ct = [Kt, kb, nb, Nt, pm_chunk, 0] + ta_w + ta_o
+        cmp_ct = [kb, nb, pm_chunk]
+
+        rt_in0_s, rt_in0_r = [], []
+        for grp in in0_groups:
+            sx, sy = phys(grp[0])
+            recvs_phys = [phys(c) for c in grp[1:]]
+            rx0 = min(p[0] for p in recvs_phys)
+            ry0 = min(p[1] for p in recvs_phys)
+            rx1 = max(p[0] for p in recvs_phys)
+            ry1 = max(p[1] for p in recvs_phys)
+            assert rx0 == rx1 or ry0 == ry1, recvs_phys
+            nd = len(recvs_phys)
+            for idx, xy in enumerate(grp):
+                r_idx, n_col = core_rn[xy]
+                cc = ttnn.CoreCoord(xy[0], xy[1])
+                m_start = r_idx * pm
+                if idx == 0:
+                    rt_in0_s.append((cc, [m_start, pm, n_col, rx0, ry0, rx1, ry1, nd]))
+                else:
+                    rt_in0_r.append((cc, [m_start, pm, n_col, sx, sy, 0, 0, 0]))
+
+        rt_in1_s, rt_in1_r, rt_cmp = [], [], []
+        for n_col, grp in enumerate(in1_groups):
+            sx, sy = phys(grp[0])
+            recvs_phys = [phys(c) for c in grp[1:]]
+            rx0 = min(p[0] for p in recvs_phys)
+            ry0 = min(p[1] for p in recvs_phys)
+            rx1 = max(p[0] for p in recvs_phys)
+            ry1 = max(p[1] for p in recvs_phys)
+            assert rx0 == rx1 or ry0 == ry1, recvs_phys
+            nd = len(recvs_phys)
+            for r_idx, xy in enumerate(grp):
+                cc = ttnn.CoreCoord(xy[0], xy[1])
+                m_start = r_idx * pm
+                rt_cmp.append((cc, [pm]))
+                if r_idx == 0:
+                    rt_in1_s.append((cc, [m_start, pm, n_col, rx0, ry0, rx1, ry1, nd]))
+                else:
+                    rt_in1_r.append((cc, [m_start, pm, n_col, sx, sy, 0, 0, 0]))
+
+        in0_common = [x.buffer_address(), gate_t.buffer_address(), resid.buffer_address(), g_col_off]
+        in1_common = [w.buffer_address(), out.buffer_address()]
+
+        k_in0_s = ttnn.KernelDescriptor(
+            kernel_source=K_IN0_GRES, core_ranges=in0_s_crs, compile_time_args=in0_s_ct,
+            common_runtime_args=in0_common, runtime_args=rt_in0_s,
+            config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.NOC_1),
+        )
+        k_in0_r = ttnn.KernelDescriptor(
+            kernel_source=K_IN0_GRES, core_ranges=in0_r_crs, compile_time_args=in0_r_ct,
+            common_runtime_args=in0_common, runtime_args=rt_in0_r,
+            config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.NOC_1),
+        )
+        k_in1_s = ttnn.KernelDescriptor(
+            kernel_source=K_IN1_GRES, core_ranges=in1_s_crs, compile_time_args=in1_s_ct,
+            common_runtime_args=in1_common, runtime_args=rt_in1_s,
+            config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_0),
+        )
+        k_in1_r = ttnn.KernelDescriptor(
+            kernel_source=K_IN1_GRES, core_ranges=in1_r_crs, compile_time_args=in1_r_ct,
+            common_runtime_args=in1_common, runtime_args=rt_in1_r,
+            config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_0),
+        )
+        k_cmp = ttnn.KernelDescriptor(
+            kernel_source=K_CMP_GRES, core_ranges=all_crs, compile_time_args=cmp_ct,
+            runtime_args=rt_cmp,
+            config=ttnn.ComputeConfigDescriptor(
+                math_fidelity=fid, fp32_dest_acc_en=fp32, math_approx_mode=approx, dst_full_sync_en=dst_full,
+            ),
+        )
+        prog = ttnn.ProgramDescriptor(
+            kernels=[k_in0_s, k_in0_r, k_in1_s, k_in1_r, k_cmp], cbs=cbs, semaphores=sems,
+        )
+        _GRES_CACHE[key] = prog
+    else:
+        in0_common = [x.buffer_address(), gate_t.buffer_address(), resid.buffer_address(), g_col_off]
+        in1_common = [w.buffer_address(), out.buffer_address()]
+        prog.kernels[0].common_runtime_args = in0_common
+        prog.kernels[1].common_runtime_args = in0_common
+        prog.kernels[2].common_runtime_args = in1_common
+        prog.kernels[3].common_runtime_args = in1_common
+
+    return ttnn.generic_op([x, w, gate_t, resid, out], prog)
