@@ -74,14 +74,14 @@ one b1-lofi "\$S336" 1 3 +pair_block_lofi 1000 normal
 one xchip-fast "\$S336" 4 1 +pair_block_fast 1000 normal
 one xchip-lofi "\$S336" 4 1 +pair_block_lofi 1000 normal
 
-# 3. 352 b4 --fast (unpadded bfp8 pair stream: WS_Z8 + WS_RES_X + WS_ACT8)
-one f352-base "\$HOME/\$R/specs/rfd4_S352.yaml" 4 2 "" 1000 fast
-one f352-lofi "\$HOME/\$R/specs/rfd4_S352.yaml" 4 2 +pair_block_lofi 1000 fast
-
-# 4. Shape smokes with +pair_block_lofi (128 b8, 256 b4, 512 b1)
+# 3. Shape smokes with +pair_block_lofi (128 b8, 256 b4, 512 b1; shortest first)
 one s128b8-lofi "\$HOME/\$R/specs/rfd4_S128.yaml" 8 1 +pair_block_lofi 1200 normal
 one s256b4-lofi "\$HOME/\$R/specs/rfd4_S256.yaml" 4 1 +pair_block_lofi 1200 normal
 one s512b1-lofi "\$HOME/\$R/specs/rfd4_S512.yaml" 1 1 +pair_block_lofi 1200 normal
+
+# 4. 352 b4 --fast (unpadded bfp8 pair stream: WS_Z8 + WS_RES_X + WS_ACT8)
+one f352-lofi "\$HOME/\$R/specs/rfd4_S352.yaml" 4 1 +pair_block_lofi 1000 fast
+one f352-base "\$HOME/\$R/specs/rfd4_S352.yaml" 4 1 "" 1000 fast
 EOF
 
 chmod +x "$TMP"
