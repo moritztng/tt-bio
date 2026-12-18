@@ -1,0 +1,180 @@
+{
+ "l1_bank_bytes": 1461760,
+ "rows": [
+  {
+   "c_z": 256,
+   "key": [
+    8,
+    16,
+    8
+   ],
+   "w8": false,
+   "plan": [
+    2,
+    16
+   ],
+   "fit": [
+    1,
+    8
+   ],
+   "narrow_rows": [
+    {
+     "il": 8,
+     "regroup": 1,
+     "groups_cb": [
+      {
+       "groups": 1,
+       "cb_bytes": 1101824,
+       "fits": true,
+       "fits_real_l1": true
+      },
+      {
+       "groups": 2,
+       "cb_bytes": 790528,
+       "fits": true,
+       "fits_real_l1": true
+      }
+     ]
+    },
+    {
+     "il": 4,
+     "regroup": 1,
+     "groups_cb": [
+      {
+       "groups": 1,
+       "cb_bytes": 962560,
+       "fits": true,
+       "fits_real_l1": true
+      },
+      {
+       "groups": 2,
+       "cb_bytes": 651264,
+       "fits": true,
+       "fits_real_l1": true
+      }
+     ]
+    },
+    {
+     "il": 2,
+     "regroup": 1,
+     "groups_cb": [
+      {
+       "groups": 1,
+       "cb_bytes": 876544,
+       "fits": true,
+       "fits_real_l1": true
+      },
+      {
+       "groups": 2,
+       "cb_bytes": 565248,
+       "fits": true,
+       "fits_real_l1": true
+      }
+     ]
+    }
+   ],
+   "launches": 2,
+   "layout": [
+    [
+     0,
+     8,
+     0,
+     4
+    ],
+    [
+     8,
+     8,
+     4,
+     4
+    ]
+   ],
+   "cb_bytes_at_plan": 1069056,
+   "smaller_group_options": [
+    {
+     "groups": 1,
+     "il": 32,
+     "cb_bytes": 1937408,
+     "fits": false
+    },
+    {
+     "groups": 1,
+     "il": 16,
+     "cb_bytes": 1380352,
+     "fits": false
+    },
+    {
+     "groups": 1,
+     "il": 8,
+     "cb_bytes": 1101824,
+     "fits": true
+    }
+   ]
+  },
+  {
+   "c_z": 256,
+   "key": [
+    8,
+    16,
+    8
+   ],
+   "w8": true,
+   "plan": [
+    1,
+    16
+   ],
+   "fit": [
+    1,
+    16
+   ],
+   "narrow_rows": [
+    {
+     "il": 8,
+     "regroup": 1,
+     "groups_cb": [
+      {
+       "groups": 1,
+       "cb_bytes": 794624,
+       "fits": true,
+       "fits_real_l1": true
+      }
+     ]
+    },
+    {
+     "il": 4,
+     "regroup": 1,
+     "groups_cb": [
+      {
+       "groups": 1,
+       "cb_bytes": 655360,
+       "fits": true,
+       "fits_real_l1": true
+      }
+     ]
+    },
+    {
+     "il": 2,
+     "regroup": 1,
+     "groups_cb": [
+      {
+       "groups": 1,
+       "cb_bytes": 569344,
+       "fits": true,
+       "fits_real_l1": true
+      }
+     ]
+    }
+   ],
+   "launches": 1,
+   "layout": [
+    [
+     0,
+     16,
+     0,
+     8
+    ]
+   ],
+   "cb_bytes_at_plan": 1073152,
+   "smaller_group_options": []
+  }
+ ]
+}

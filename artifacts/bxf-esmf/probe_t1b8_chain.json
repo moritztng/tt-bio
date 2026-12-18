@@ -1,0 +1,104 @@
+[
+  {
+    "name": "base0",
+    "spec": "",
+    "t1_rr": false,
+    "wall_s": 6.1102,
+    "walls": [
+      6.1297,
+      6.0907
+    ],
+    "aiclk_median": 1350,
+    "aiclk_min": 1343,
+    "digest": "34068b4cbb70dfbd",
+    "stages": {
+      "struct_draw": 0.8201798220397905,
+      "confidence_head": 0.31084123195614666
+    }
+  },
+  {
+    "name": "il16",
+    "spec": "+trimul_t1b8+trimul_t1b8_il16",
+    "t1_rr": false,
+    "wall_s": 5.9572,
+    "walls": [
+      5.9085,
+      6.0059
+    ],
+    "aiclk_median": 1350,
+    "aiclk_min": 1343,
+    "digest": "afb86752b15126ba",
+    "stages": {
+      "struct_draw": 0.8385421989951283,
+      "confidence_head": 0.33813524106517434
+    }
+  },
+  {
+    "name": "stack",
+    "spec": "+ws_lut2+ws_psilu+trimul_bres_hifi2",
+    "t1_rr": false,
+    "wall_s": 5.7117,
+    "walls": [
+      5.6375,
+      5.786
+    ],
+    "aiclk_median": 1350,
+    "aiclk_min": 1337,
+    "digest": "73d47198273459b3",
+    "stages": {
+      "struct_draw": 0.8331653400091454,
+      "confidence_head": 0.3632781140040606
+    }
+  },
+  {
+    "name": "stack_il16",
+    "spec": "+ws_lut2+ws_psilu+trimul_bres_hifi2+trimul_t1b8+trimul_t1b8_il16",
+    "t1_rr": false,
+    "wall_s": 5.5429,
+    "walls": [
+      5.5788,
+      5.507
+    ],
+    "aiclk_median": 1350,
+    "aiclk_min": 1337,
+    "digest": "156f1d824a97d3ce",
+    "stages": {
+      "struct_draw": 0.7530784569680691,
+      "confidence_head": 0.32854968903120607
+    }
+  },
+  {
+    "name": "stack_il16_rr",
+    "spec": "+ws_lut2+ws_psilu+trimul_bres_hifi2+trimul_t1b8+trimul_t1b8_il16",
+    "t1_rr": true,
+    "wall_s": 5.5664,
+    "walls": [
+      5.5877,
+      5.5451
+    ],
+    "aiclk_median": 1350,
+    "aiclk_min": 1337,
+    "digest": "156f1d824a97d3ce",
+    "stages": {
+      "struct_draw": 0.8236277740215883,
+      "confidence_head": 0.3132265789899975
+    }
+  },
+  {
+    "name": "base1",
+    "spec": "",
+    "t1_rr": false,
+    "wall_s": 6.307,
+    "walls": [
+      6.4214,
+      6.1927
+    ],
+    "aiclk_median": 1350,
+    "aiclk_min": 1343,
+    "digest": "34068b4cbb70dfbd",
+    "stages": {
+      "struct_draw": 0.7741604689508677,
+      "confidence_head": 0.3327337409136817
+    }
+  }
+]

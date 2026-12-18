@@ -1,0 +1,174 @@
+{
+ "probe": "width_trunk",
+ "size": 512,
+ "batches": "1,2",
+ "repeat": 2,
+ "fast": false,
+ "model": "esmfold2-fast",
+ "host": "tt-quietbox",
+ "card": "2",
+ "git": "3fb142a1c",
+ "pid": 3868033,
+ "started": "2026-12-18T05:33:21Z",
+ "legs": [
+  {
+   "tag": "r0-B1",
+   "B": 1,
+   "wall_s": 6.4192,
+   "s_per_member": 6.4192,
+   "aiclk": {
+    "0": {
+     "min": 1350,
+     "max": 1350,
+     "median": 1350,
+     "n": 4
+    }
+   },
+   "aiclk_median": 1350,
+   "clock_artifact": false,
+   "loadavg": [
+    6.52,
+    7.81,
+    8.6
+   ],
+   "oom": false,
+   "error": null,
+   "out_mean": -4.528181
+  },
+  {
+   "tag": "r1-B2",
+   "B": 2,
+   "wall_s": 3.8967,
+   "s_per_member": 1.9484,
+   "aiclk": {
+    "0": {
+     "min": 1350,
+     "max": 1350,
+     "median": 1350,
+     "n": 3
+    }
+   },
+   "aiclk_median": 1350,
+   "clock_artifact": false,
+   "loadavg": [
+    6.56,
+    7.8,
+    8.59
+   ],
+   "oom": false,
+   "error": null,
+   "out_mean": -4.514344
+  },
+  {
+   "tag": "r2-B2",
+   "B": 2,
+   "wall_s": 1.3226,
+   "s_per_member": 0.6613,
+   "aiclk": {
+    "0": {
+     "min": 1350,
+     "max": 1350,
+     "median": 1350,
+     "n": 2
+    }
+   },
+   "aiclk_median": 1350,
+   "clock_artifact": false,
+   "loadavg": [
+    6.56,
+    7.8,
+    8.59
+   ],
+   "oom": false,
+   "error": null,
+   "out_mean": -4.514344
+  },
+  {
+   "tag": "r3-B1",
+   "B": 1,
+   "wall_s": 0.6267,
+   "s_per_member": 0.6267,
+   "aiclk": {
+    "0": {
+     "min": 1350,
+     "max": 1350,
+     "median": 1350,
+     "n": 1
+    }
+   },
+   "aiclk_median": 1350,
+   "clock_artifact": false,
+   "loadavg": [
+    6.51,
+    7.77,
+    8.57
+   ],
+   "oom": false,
+   "error": null,
+   "out_mean": -4.528181
+  }
+ ],
+ "notes": [],
+ "levers_live": [
+  "atom_k1",
+  "conf_bins",
+  "dit_chunk",
+  "dit_mm16",
+  "dit_qkv16",
+  "dit_qkvf",
+  "dit_sdpa",
+  "dit_sdpa32",
+  "ef2_atom_ffn_split",
+  "ef2_bit_draw",
+  "ef2_opm_proj",
+  "ef2_pair_init",
+  "ef2_relpos_lookup",
+  "lm_gate_ng",
+  "lm_k64",
+  "lm_linear",
+  "lm_ln_stock",
+  "lm_qk_chain",
+  "lm_sdpa_stock",
+  "msa_sample",
+  "opm_jd",
+  "silu_f32",
+  "transition_ws",
+  "triatt_tail",
+  "trimul_bres",
+  "trimul_gin",
+  "trimul_gin_hifi2",
+  "trimul_ibw",
+  "trimul_t1",
+  "trimul_t1_c256",
+  "trimul_t1_psig",
+  "trimul_t1w8",
+  "trimul_t2",
+  "trimul_t2cm",
+  "trimul_t2g",
+  "trimul_tail",
+  "ws_ln_resid",
+  "ws_resid"
+ ],
+ "repo_id": "biohub/ESMFold2-Fast",
+ "n_layers": 24,
+ "ckpt_load_s": 2.46,
+ "summary": {
+  "1": {
+   "n": 2,
+   "wall_median_s": 3.5229,
+   "s_per_member": 3.5229
+  },
+  "2": {
+   "n": 2,
+   "wall_median_s": 2.6097,
+   "s_per_member": 1.3048
+  },
+  "speedup_B2_vs_2xB1": 2.6999,
+  "member0_max_abs_diff": 0.0,
+  "aiclk_median": 1350.0,
+  "aiclk_min": 1350,
+  "clock_artifact_legs": 0,
+  "oom_legs": 0
+ },
+ "ended": "2026-12-18T05:34:17Z"
+}

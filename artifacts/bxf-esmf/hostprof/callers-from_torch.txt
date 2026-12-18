@@ -1,0 +1,8 @@
+=== Thread 334359 "MainThread"  leaf 'from_torch': 15.96s of 62.15s sampled (25.7%)
+   23.48%    14.59s  upload (tenstorrent.py:9990)
+    1.29%     0.80s  <lambda> (esmfold2.py:2298)
+    0.77%     0.48s  upload (tenstorrent.py:9989)
+    0.06%     0.04s  pair_lookup_device (tenstorrent.py:9969)
+    0.03%     0.02s  _sdpa_mask (esmc.py:368)
+    0.03%     0.02s  pair_lookup_device (tenstorrent.py:9971)
+    0.02%     0.01s  <genexpr> (esmfold2_runtime.py:1176)
