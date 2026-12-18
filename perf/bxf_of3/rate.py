@@ -32,6 +32,9 @@ def main():
     ap.add_argument("--samples", type=int, default=5)
     ap.add_argument("--passes", type=int, default=2)
     ap.add_argument("--abba", action="store_true", help="warm, serial, prefetch, prefetch, serial in one process")
+    ap.add_argument("--width", type=int, default=1,
+                    help="batch W targets per predict_many call (the fold_many rate cell). The rate is "
+                         "the wall of groups 2..G over the targets in them, so group 1 pays the compiles.")
     ap.add_argument("--out", type=Path, required=True)
     a = ap.parse_args()
 
@@ -49,6 +52,8 @@ def main():
 
     names = a.inputs.split(",")
     assert len(set(names)) == len(names) >= 3, "need >= 3 distinct targets"
+    if a.width > 1:
+        a.samples = 1          # predict_many folds one sample a target; the member axis is the batch
     noop = lambda *x, **k: None
     _E.set_progress(noop)
     T.get_device()
@@ -85,6 +90,42 @@ def main():
                  "input_b64": base64.b64encode((a.data / "inputs" / f"{n}.yaml").read_bytes()).decode()}
                 for n in names]
         folds = []
+        if a.width > 1:
+            # The batched cell: W targets go down one predict_many call, which is the entry
+            # point the serving loop uses. A group's wall over its W targets is the per-fold
+            # rate; group 1 pays the compiles and is dropped, exactly as job 1 is below.
+            groups = [jobs[i:i + a.width] for i in range(0, len(jobs), a.width)]
+            groups = [g for g in groups if len(g) == a.width]
+            assert groups, f"--width {a.width} needs at least that many inputs"
+            with clocksample.during(period=1.0) as clk:
+                t_all = time.perf_counter()
+                for gi, grp in enumerate(groups):
+                    d = Path(tempfile.mkdtemp(prefix=f"of3-rate-g{gi}-", dir=work))
+                    (d / "out").mkdir()
+                    paths = [stage_input(job, d / f"{job['id']}-{job['name']}") for job in grp]
+                    t0 = time.perf_counter()
+                    state.predict_many(paths, dict(cfg, struct_dir=str(d / "out"),
+                                                   job_id=f"{p}-g{gi}"))
+                    wall = time.perf_counter() - t0
+                    folds.append({"job": f"g{gi}", "members": [j["id"] for j in grp],
+                                  "wall_s": round(wall, 3),
+                                  "per_fold_s": round(wall / a.width, 3)})
+                    print(f"[rate] pass {p} group {gi} {wall:.3f} s for {a.width} "
+                          f"({wall / a.width:.3f} s/fold)", flush=True)
+                total = time.perf_counter() - t_all
+            cs = clk.summary().get(0) or {}
+            steady = (sum(f["wall_s"] for f in folds[1:]) / ((len(folds) - 1) * a.width)
+                      if len(folds) > 1 else folds[0]["per_fold_s"])
+            rec["passes"].append({"mode": f"width{a.width}", "folds": folds,
+                                  "total_s": round(total, 3), "rate_s": round(steady, 3),
+                                  "groups": len(folds), "width": a.width,
+                                  "loadavg": os.getloadavg()[0],
+                                  "aiclk": {k: cs.get(k) for k in ("median", "min", "max", "n")}})
+            print(f"[rate] pass {p} width{a.width} RATE {steady:.3f} s/fold, aiclk "
+                  f"{cs.get('median')} load {os.getloadavg()[0]:.1f}", flush=True)
+            a.out.parent.mkdir(parents=True, exist_ok=True)
+            a.out.write_text(json.dumps(rec, indent=1) + "\n")
+            continue
         with clocksample.during(period=1.0) as clk:
             t_all = time.perf_counter()
             for k, job in enumerate(jobs):
