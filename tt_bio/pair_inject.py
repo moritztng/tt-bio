@@ -139,6 +139,7 @@ def _build(base, refined, ln_w, ln_b, b_t, at, zt, ckc, eps):
         ("REDUCE_OP", "PoolType::SUM"),
         ("REDUCE_DIM", "ReduceDim::REDUCE_ROW"),
         ("LN_BLK", str(int(LN_BLK))),
+        ("LN_PACK_BLK", "1"),
         ("LN_FAST_MEAN", "1" if LN_FAST else "0"),
         ("LN_FAST_VAR", "1" if LN_FAST else "0"),
     ]

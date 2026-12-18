@@ -908,6 +908,7 @@ T2_ABL = 0
 # L1 reads, 2 skip the stage's DRAM reads; writer_moved.cpp 4 skips the g / z reads, 8 the writes.
 T2_DMABL = 0
 T2_WOVERLAP = False
+T2_STAGE_DBL = False
 # T2m / T2CM stage read size (bench only, 0 in every model path): reader_moved.cpp reads the stage's bytes as
 # T2_SBIG-byte contiguous reads with wrong values, to price a layout with a unit's stage in large pages.
 T2_SBIG = 0
@@ -1322,6 +1323,8 @@ def _build_t2(x, ln_w, ln_b, wp, g, resid, grid, ckc, block, eps, wg=None, moved
     mc, sems = _mcast_args(x.device(), gx, gy) if mcast else ([], [])
     me = lambda c: [int(c == 0)] if mcast else []  # noqa: E731
     grow = moved is not None and T2_GROW and _t2_grow_fits(kt, nt, Mb, gate, moved[1] // TILE, moved[2], EXTRA)
+    stage_dbl = (moved is not None and T2_STAGE_DBL and not T2_SBIG
+                 and _t2_stage_dbl_fits(kt, nt, Mb, gate, moved[1] // TILE, moved[2], EXTRA, grow))
     core_grid = ttnn.CoreRangeSet(
         [ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(gx - 1, gy - 1))])
     rd, wr, cp = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
@@ -1391,7 +1394,7 @@ def _build_t2(x, ln_w, ln_b, wp, g, resid, grid, ckc, block, eps, wg=None, moved
             + acc(wp) + acc(wg if gate else wp) + acc(ln_w) + acc(ln_b)
             + acc(ex[0] if EXTRA & 1 else wp) + acc(ex[1] if EXTRA & 2 else wp),
             runtime_args=rd, common_runtime_args=[0] * (8 + len(mc)),
-            defines=([("T2MCAST", "1")] if mcast else []) + ([("T2_ROT", "1")] if rot else []) + _t2m_dm_defines(grow),
+            defines=([("T2MCAST", "1")] if mcast else []) + ([("T2_ROT", "1")] if rot else []) + _t2m_dm_defines(grow, stage_dbl),
             config=ttnn.ReaderConfigDescriptor())
         writer = ttnn.KernelDescriptor(
             kernel_source=str(d / "writer_moved.cpp"), source_type=src, core_ranges=core_grid,
@@ -1460,7 +1463,7 @@ def _build_t2(x, ln_w, ln_b, wp, g, resid, grid, ckc, block, eps, wg=None, moved
             cbs.append(_cb(18, core_grid, 2 * Cp))
         stage = (kt - Cp) * TILE * 2 * (TILE // P) * TILE     # each channel's part: two faces' rows
         fmt = ttnn.CBFormatDescriptor(buffer_index=24, data_format=ttnn.bfloat16, page_size=stage)
-        cbs.append(ttnn.CBDescriptor(total_size=stage, core_ranges=core_grid, format_descriptors=[fmt]))
+        cbs.append(ttnn.CBDescriptor(total_size=(2 if stage_dbl else 1) * stage, core_ranges=core_grid, format_descriptors=[fmt]))
     nbias = (EXTRA & 1) + (EXTRA >> 1 & 1)
     if nbias:
         cbs.append(_cb(19, core_grid, nbias * nt))
@@ -1469,9 +1472,17 @@ def _build_t2(x, ln_w, ln_b, wp, g, resid, grid, ckc, block, eps, wg=None, moved
     return {"kernels": [reader, writer, compute], "cbs": cbs, "mc": mc, "sems": sems}
 
 
-def _t2m_dm_defines(grow):
-    return [(k, str(int(v))) for k, v in (("T2_DMABL", T2_DMABL), ("T2_WOVERLAP", int(T2_WOVERLAP)), ("T2_GROW", grow), ("T2_S1K", T2_S1K),
-                                              ("T2_SBIG", T2_SBIG), ("T2_SSTR", T2_SSTR)) if v]
+def _t2m_dm_defines(grow, stage_dbl=False):
+    return [(k, str(int(v))) for k, v in (("T2_DMABL", T2_DMABL), ("T2_WOVERLAP", int(T2_WOVERLAP)),
+                                          ("T2_STAGE_DBL", int(stage_dbl)), ("T2_GROW", grow), ("T2_S1K", T2_S1K),
+                                          ("T2_SBIG", T2_SBIG), ("T2_SSTR", T2_SSTR)) if v]
+
+
+def _t2_stage_dbl_fits(kt, nt, Mb, gate, cp, P, extra, grow):
+    from . import tenstorrent as TT
+    extra_stage = -(-(kt - cp) * 32 // P)
+    return ((_t2_tiles(kt, nt, Mb, gate, (cp, P), extra, grow=grow) + extra_stage) * MG.tile_bytes(ttnn.bfloat16)
+            <= 0.85 * TT._l1_bank_bytes())
 
 
 def _t2_grow_fits(kt, nt, Mb, gate, cp, P, extra):
@@ -1818,7 +1829,7 @@ def fused_tail_ln_cm(xcm, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None
     key = ("t2cm", spec(xcm), spec(wp), spec(g), str(resid.dtype), spec(ln_w), spec(ln_b), tuple(grid),
            tuple(str(c) for c in ckc), float(eps), _sigpoly(True), RNE, RES_RNE, T2_ABL, _t2_psig(), T2_DMABL, T2_GROW, T2_S1K, T2_SBIG, T2_SSTR, T2_ZW, tuple(block), P, gate,
            tuple(None if t is None else spec(t) for t in ex), c_off, _t2_mcast(kt, nt, gate, extra, grid, int(xcm.padded_shape[-1]) ** 2),
-           str(t2_mm_fid(kt, nt, gate)), bool(rot), T2_LN_BLK, bool(T2_LN_FAST), bool(T2_WOVERLAP))
+           str(t2_mm_fid(kt, nt, gate)), bool(rot), T2_LN_BLK, bool(T2_LN_FAST), bool(T2_WOVERLAP), bool(T2_STAGE_DBL))
     entry = _CACHE.get(key)
     if entry is None:
         # x is only read for the channels before c_off, so with c_off 0 xcm stands in for it.

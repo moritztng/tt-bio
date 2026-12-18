@@ -123,7 +123,7 @@ rec = {"label": args.label, "levers_arg": args.levers, "dmabl": args.dmabl, "t2a
        "levers_live": sorted(cur), "folds": folds,
        "wall_median_s": round(statistics.median(f["wall_s"] for f in folds), 4),
        "digest": folds[-1]["digest"], "host": os.uname().nodename,
-       "chip": os.environ.get("TT_VISIBLE_DEVICES"), "t_unix": time.time()}
+       "chip": os.environ.get("TT_VISIBLE_DEVICES"), "loadavg": [round(x, 2) for x in os.getloadavg()], "t_unix": time.time()}
 Path(args.out).parent.mkdir(parents=True, exist_ok=True)
 Path(args.out).write_text(json.dumps(rec, indent=2) + "\n")
 print("%-14s wall=%6.3fs  clk=%s/%s  dig=%s  conf=%s" % (args.label, rec["wall_median_s"],
