@@ -103,6 +103,37 @@ def get_leaving_atoms(ccd_code: str) -> np.ndarray:
     return leaving_atoms
 
 
+_HEAVY_CCD_CACHE: dict[tuple[str, MoleculeType | None], AtomArray] = {}
+_TRIMMED_CCD_CACHE: dict[tuple[str, tuple[str, ...], MoleculeType | None], tuple[AtomArray, bool]] = {}
+
+
+def _heavy_ccd_template(ccd_code: str, molecule_type: MoleculeType | None) -> AtomArray:
+    key = (ccd_code, molecule_type)
+    tmpl = _HEAVY_CCD_CACHE.get(key)
+    if tmpl is None:
+        res_array = remove_hydrogens(get_residue_cached(ccd_code))
+        if molecule_type is not None:
+            res_array.set_annotation(
+                "molecule_type_id", np.repeat(molecule_type, len(res_array))
+            )
+        _HEAVY_CCD_CACHE[key] = res_array
+        tmpl = res_array
+    return tmpl
+
+
+def _trimmed_ccd_template(
+    ccd_code: str, leaving_atoms: Iterable[str], molecule_type: MoleculeType | None
+) -> tuple[AtomArray, bool]:
+    key = (ccd_code, tuple(leaving_atoms), molecule_type)
+    hit = _TRIMMED_CCD_CACHE.get(key)
+    if hit is None:
+        tmpl = _heavy_ccd_template(ccd_code, molecule_type)
+        leaving_mask = np.isin(tmpl.atom_name, leaving_atoms)
+        hit = (tmpl[~leaving_mask], bool(leaving_mask.any()))
+        _TRIMMED_CCD_CACHE[key] = hit
+    return hit
+
+
 def atom_array_from_ccd_code(
     ccd_code: str,
     chain_id: str,
@@ -125,17 +156,9 @@ def atom_array_from_ccd_code(
             The MoleculeType of the molecule. If None, no molecule type annotation will
             be set. Defaults to None.
     """
-    res_array = get_residue_cached(ccd_code)
-    res_array = remove_hydrogens(res_array)
-
+    res_array = _heavy_ccd_template(ccd_code, molecule_type).copy()
     res_array.res_id[:] = res_id
     res_array.chain_id[:] = chain_id
-
-    if molecule_type is not None:
-        res_array.set_annotation(
-            "molecule_type_id", np.repeat(molecule_type, len(res_array))
-        )
-
     return res_array
 
 
@@ -662,43 +685,72 @@ def structure_with_ref_mols_from_sequence(
                 )
                 resname_3 = unk_res
 
-        # Construct atom array for the residue
-        res_array = atom_array_from_ccd_code(
-            resname_3,
-            chain_id=chain_id,
-            res_id=res_id,
-            molecule_type=poly_type,
-        )
-
         # Parse into RDKit mol and compute conformer
         if pool_jobs is not None:
+            res_array = atom_array_from_ccd_code(
+                resname_3, chain_id=chain_id, res_id=res_id, molecule_type=poly_type
+            )
             # The type's template is built where the job runs (and cached there), so a
             # process job ships its key, not a Mol.
             pool_jobs.add(res_array, leaving_atoms,
                           (resname_3, poly_type) if REF_MOL_TEMPLATES else None)
         else:
             if REF_MOL_MEMO:
+                memo_key = (resname_3, tuple(leaving_atoms), poly_type)
+                res_array = (
+                    None if memo_key in _REF_MOL_CACHE
+                    else atom_array_from_ccd_code(
+                        resname_3, chain_id=chain_id, res_id=res_id, molecule_type=poly_type
+                    )
+                )
                 processed_ref_mol = _memo_processed_reference_molecule(
-                    res_array, leaving_atoms,
-                    (resname_3, tuple(leaving_atoms), poly_type))
+                    res_array, leaving_atoms, memo_key)
             else:
+                res_array = atom_array_from_ccd_code(
+                    resname_3, chain_id=chain_id, res_id=res_id, molecule_type=poly_type
+                )
                 processed_ref_mol = processed_reference_molecule_from_atom_array(
                     res_array, atoms_to_mask=leaving_atoms
                 )
             processed_reference_mols.append(processed_ref_mol)
 
-        # Remove the leaving atoms from the atom array
-        leaving_atom_mask = np.isin(res_array.atom_name, leaving_atoms)
-        if not leaving_atom_mask.any():
+        # Remove the leaving atoms from the atom array (cached per residue type)
+        trimmed, has_leaving = _trimmed_ccd_template(resname_3, leaving_atoms, poly_type)
+        if not has_leaving:
             logger.warning(
                 f"Residue {resname_3} at position {res_id} has no leaving atoms to "
                 "remove. This could cause issues with incorrect polymer linkage."
             )
-        res_arrays.append(res_array[~leaving_atom_mask])
+        res_arrays.append((trimmed, res_id))
 
-    # One concatenation instead of `atom_array += res_array` per residue, which copied the
-    # growing array every time (quadratic in the chain length).
-    atom_array = struc.concatenate(res_arrays)
+    # Pre-allocate one AtomArray instead of copying & concatenating N Biotite AtomArrays.
+    n_total = sum(len(t) for t, _ in res_arrays)
+    atom_array = struc.AtomArray(n_total)
+    if res_arrays:
+        first_t = res_arrays[0][0]
+        extra_cats = [
+            c for c in first_t.get_annotation_categories()
+            if c not in ("chain_id", "res_id", "ins_code", "res_name", "hetero", "atom_name", "element")
+        ]
+        # Allocate annotations matching first_t dtypes (charge, molecule_type_id, etc.)
+        for cat in extra_cats:
+            atom_array.set_annotation(cat, np.empty(n_total, dtype=first_t.get_annotation(cat).dtype))
+        if len(chain_id) > atom_array.chain_id.dtype.itemsize // 4:
+            atom_array.set_annotation("chain_id", np.full(n_total, chain_id, dtype=f"<U{len(chain_id)}"))
+        else:
+            atom_array.chain_id[:] = chain_id
+        pos = 0
+        for tmpl, rid in res_arrays:
+            end = pos + len(tmpl)
+            atom_array.res_id[pos:end] = rid
+            atom_array.ins_code[pos:end] = tmpl.ins_code
+            atom_array.res_name[pos:end] = tmpl.res_name
+            atom_array.hetero[pos:end] = tmpl.hetero
+            atom_array.atom_name[pos:end] = tmpl.atom_name
+            atom_array.element[pos:end] = tmpl.element
+            for cat in extra_cats:
+                atom_array.get_annotation(cat)[pos:end] = tmpl.get_annotation(cat)
+            pos = end
 
     # Auto-connect bonds
     atom_array.bonds = struc.connect_via_residue_names(atom_array)

@@ -259,9 +259,34 @@ class OpenFold3FoldResult:
         return self.samples[self.best_index]
 
 
-def _disorder_score(atom_array, coordinates) -> float:
-    """OF3 sample-ranking disorder term from predicted protein RASA."""
+_DISORDER_POOL = None
+
+
+def _disorder_pool():
+    global _DISORDER_POOL
+    if _DISORDER_POOL is None:
+        from concurrent.futures import ThreadPoolExecutor
+        _DISORDER_POOL = ThreadPoolExecutor(max_workers=4, thread_name_prefix="of3-sasa")
+    return _DISORDER_POOL
+
+
+def _chain_disorder(chain, scale):
     import numpy as np
+    import biotite.structure as struc
+
+    atom_sasa = struc.sasa(chain, vdw_radii="ProtOr")
+    residue_sasa = struc.apply_residue_wise(chain, atom_sasa, np.sum)
+    _, names = struc.get_residues(chain)
+    maximum = np.array([scale.get(name, 113.0) for name in names])
+    rasa = np.clip(residue_sasa / maximum, 0, 1)
+    half = 12
+    return np.convolve(
+        np.pad(rasa, (half, half), mode="reflect"), np.ones(25), mode="valid"
+    ) / 25
+
+
+def _start_disorder_score(atom_array, coordinates):
+    """Submit per-chain SASA jobs to run concurrently with confidence_head on device."""
     import biotite.structure as struc
 
     from ._vendor.openfold3.core.data.resources.residues import (
@@ -271,20 +296,26 @@ def _disorder_score(atom_array, coordinates) -> float:
     array = atom_array.copy()
     array.coord = coordinates.detach().cpu().numpy()
     protein = array[array.molecule_type_id == MoleculeType.PROTEIN]
-    values = []
+    chains = list(struc.chain_iter(protein))
+    if not chains:
+        return ()
     scale = RESIDUE_SASA_SCALES["Sander"]
-    for chain in struc.chain_iter(protein):
-        atom_sasa = struc.sasa(chain, vdw_radii="ProtOr")
-        residue_sasa = struc.apply_residue_wise(chain, atom_sasa, np.sum)
-        _, names = struc.get_residues(chain)
-        maximum = np.array([scale.get(name, 113.0) for name in names])
-        rasa = np.clip(residue_sasa / maximum, 0, 1)
-        half = 12
-        smoothed = np.convolve(
-            np.pad(rasa, (half, half), mode="reflect"), np.ones(25), mode="valid"
-        ) / 25
-        values.extend(smoothed)
-    return float(np.mean(np.asarray(values) > 0.581)) if values else 0.0
+    pool = _disorder_pool()
+    return [pool.submit(_chain_disorder, chain, scale) for chain in chains]
+
+
+def _finish_disorder_score(futs) -> float:
+    import numpy as np
+
+    if not futs:
+        return 0.0
+    parts = [f.result() for f in futs]
+    return float(np.mean(np.concatenate(parts) > 0.581))
+
+
+def _disorder_score(atom_array, coordinates) -> float:
+    """OF3 sample-ranking disorder term from predicted protein RASA."""
+    return _finish_disorder_score(_start_disorder_score(atom_array, coordinates))
 
 
 
@@ -514,6 +545,9 @@ class OpenFold3(Module):
         if self.confidence_head is None:
             self.confidence_head = OF3ConfidenceHead(
                 self._confidence_sd, self.device, self.ckc)
+        # Biotite Cython sasa releases the GIL; overlap per-chain work with confidence_head on device.
+        disorder_futs = (_start_disorder_score(aux["atom_array"], sample)
+                         if aux.get("atom_array") is not None else ())
         if aux.get("repr_batch") is not None:
             # Reference rule (openfold3 get_token_representative_atoms): CB for
             # protein (CA for glycine), C4/C2 for purine/pyrimidine, first atom for
@@ -578,7 +612,7 @@ class OpenFold3(Module):
             pae_probs = torch.softmax(out["pae_logits"].float(), -1)
         ptm, iptm = ConfidenceHead._ptm_iptm(
             out["pae_logits"], aux.get("asym_id"), has_frame=has_frame, probs=pae_probs)
-        disorder = _disorder_score(aux["atom_array"], sample) if aux.get("atom_array") is not None else 0.0
+        disorder = _finish_disorder_score(disorder_futs)
         has_clash = 0.0
         if all(k in aux for k in ("asym_id", "atom_to_token_index", "atom_mask", "polymer_mask")):
             has_clash = _has_clash(
@@ -729,7 +763,10 @@ class OpenFold3(Module):
         # form), max_parallel_samples per diffusion-module call.
         rollouts = [self._gen_rollout(noise_schedule, n_atom, seed + k) for k in range(no_samples)]
         _, _, _, _, t_l, c_tau_l = rollouts[0]
-        xl_init_devs = [ft(r[0].unsqueeze(0)) for r in rollouts]
+        # Match the bfloat16 rounding ft() applied without forcing a device sync inside sampler().
+        atom_mask_host = dm_aux_host["atom_mask"].float().to(torch.bfloat16).float()
+        xl_init_host = [r[0].float().to(torch.bfloat16).float() for r in rollouts]
+        xl_init_devs = [None] * len(rollouts)
         if max_parallel_samples is None:
             max_parallel_samples = DEFAULT_MAX_PARALLEL_SAMPLES
         xl_final_devs = self.sampler(
@@ -742,13 +779,15 @@ class OpenFold3(Module):
             n_atom, NP, nb, n_token, n_tok_pad,
             noise_schedule, [r[1] for r in rollouts], [r[2] for r in rollouts],
             [r[3] for r in rollouts], t_l, c_tau_l,
-            self.step_scale, progress_fn=progress_fn, max_parallel_samples=max_parallel_samples)
+            self.step_scale, progress_fn=progress_fn, max_parallel_samples=max_parallel_samples,
+            atom_mask_host=atom_mask_host, xl_init_host=xl_init_host)
         del rollouts
         ttnn.deallocate(relpos_dev)      # the sampler's pair branch was its last reader
         samples = []
         for sample_index, (x0, xf) in enumerate(zip(xl_init_devs, xl_final_devs)):
             xl_final = torch.Tensor(ttnn.to_torch(xf)).float().reshape(n_atom, 3)
-            ttnn.deallocate(x0)
+            if x0 is not None:
+                ttnn.deallocate(x0)
             ttnn.deallocate(xf)
             samples.append(xl_final)
             print(f"  [fold] sample {sample_index}: xl_final std={float(xl_final.std()):.4f} "

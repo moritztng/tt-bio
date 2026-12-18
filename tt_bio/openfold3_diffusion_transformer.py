@@ -375,7 +375,7 @@ class _DiTBlock(Module):
         return {"memory_config": ttnn.L1_MEMORY_CONFIG} if fits else {}
 
     def _lin(self, x, w, bias=None, activation=None, **kw):
-        hifi2 = self._wormhole and self._act_dtype == ttnn.bfloat16 and _T.lever("dit_hifi2")
+        hifi2 = self._act_dtype == ttnn.bfloat16 and _T.lever("dit_hifi2")
         ckc = self.ckc_hifi2 if hifi2 else self.compute_kernel_config
         if activation == "sigmoid":
             activation = _T.mm_sigmoid(ckc, f32=self._act_dtype == ttnn.float32)

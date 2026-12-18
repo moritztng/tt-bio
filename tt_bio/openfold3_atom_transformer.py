@@ -285,9 +285,10 @@ class OF3AtomTransformer(Module):
         lead = -(int(off.min()) // nq) * nq              # whole tiles holding the furthest start
         W = lead + nk
         off = off + lead
+        mb_host = ttnn.to_torch(mask_bias).float().reshape(nb, 1, nq, nk) if _SUPERSET_HOST else None
         out = []
         for b in range(3):
-            bias = (self._superset_host(z_bias[b], mask_bias, off, W, nb) if _SUPERSET_HOST
+            bias = (self._superset_host(z_bias[b], mb_host, off, W, nb) if _SUPERSET_HOST
                     else self._superset_device(z_bias[b], mask_bias, off, W, nb))
             terms = ((self._sig(self.adaln_q[b].s_terms(s)), self._sig(self.adaln_k[b].s_terms(s)))
                      if _T.ADALN_S_HOIST else ((), ()))   # () not None: the cache free walks it
@@ -298,8 +299,8 @@ class OF3AtomTransformer(Module):
         """One block's superset bias built on the host (the reference for `_superset_device`)."""
         nq, nk, H, dh = self.N_QUERY, self.N_KEY, self.N_HEADS, self.HEAD_DIM
         col = (off[:, None] + torch.arange(nk))[:, None, None, :].expand(nb, H, nq, nk)
-        zb = (ttnn.to_torch(zb).float().reshape(nb, H, nq, nk)
-              + ttnn.to_torch(mask_bias).float().reshape(nb, 1, nq, nk))
+        mb = mask_bias if isinstance(mask_bias, torch.Tensor) else ttnn.to_torch(mask_bias).float().reshape(nb, 1, nq, nk)
+        zb = ttnn.to_torch(zb).float().reshape(nb, H, nq, nk) + mb
         full = torch.full((nb, H, nq, W), -1e9).scatter_(-1, col, zb)
         full = full.clamp(min=-1e4) * dh ** 0.5
         return _T.upload(full.permute(1, 0, 2, 3).reshape(1, H * nb, nq, W), self._act_dtype, self.device)

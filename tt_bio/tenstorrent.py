@@ -14343,10 +14343,10 @@ class TriangleAttention(Module):
             transposed = self.ending and fused is None
             if fused is None and fusable:
                 sdpa_l1 = (
-                    "qgb"
+                    ("qg" if self._bias_scale != self.scale else "qgb")
                     if (not is_wormhole() and lever("triatt_sdpa_tail") and add_to_input and not ops.taping()
-                        and not (_FP32_SOFTMAX or self.fp32_softmax or _TRIATT_DUALPROBE
-                                 or self.subtile or self.o_bias is not None)
+                        and not (_FP32_SOFTMAX or (self.fp32_softmax and not _fused_hifi_on(self.fused_hifi))
+                                 or _TRIATT_DUALPROBE or self.subtile or self.o_bias is not None)
                         and int(x.shape[1]) <= _triatt_sdpa_tail.max_s()
                         and int(x.shape[2]) <= _triatt_sdpa_tail.max_s()
                         and int(x.shape[1]) >= 64 and int(x.shape[1]) % 64 == 0 and int(x.shape[2]) % 32 == 0)
@@ -14833,8 +14833,8 @@ class TriangleAttention(Module):
                 _pair_bias_stat("g_add")
             zt = getattr(self, "_zt", None)
             sdpa_tail_ok = (lever("triatt_sdpa_tail") and add_to_input and not ops.taping()
-                            and not (_FP32_SOFTMAX or self.fp32_softmax or _TRIATT_DUALPROBE
-                                     or self.subtile or self.o_bias is not None)
+                            and not (_FP32_SOFTMAX or (self.fp32_softmax and not _fused_hifi_on(self.fused_hifi))
+                                     or _TRIATT_DUALPROBE or self.subtile or self.o_bias is not None)
                             and fold_o is None and isinstance(qkv, tuple) and len(g.shape) == 4
                             and (pitch_rows or int(qkv[0].shape[2])) <= _triatt_sdpa_tail.max_s()
                             and (not self.ending or (transposed and fused is not None)))

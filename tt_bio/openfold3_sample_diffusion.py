@@ -152,7 +152,8 @@ class OF3SampleDiffusion:
                  token_mask_pad_tt, tok_mask_col_pad_tt,
                  n_atom, NP, nb, n_token, n_tok_pad,
                  noise_schedule, rots_list, trans_list, noise_list, t_list, c_tau_list,
-                 step_scale, progress_fn=None, max_parallel_samples=None):
+                 step_scale, progress_fn=None, max_parallel_samples=None,
+                 atom_mask_host=None, xl_init_host=None):
         """Run the rollout. Per-step host artefacts (rots/trans/noise/t/c_tau) are
         python lists of host tensors/floats from the golden. Returns final xl [1, n_atom, 3] device.
 
@@ -182,9 +183,15 @@ class OF3SampleDiffusion:
             atom_to_token_mean_tt = _c(atom_to_token_mean_tt)
             npe_zij_mask = _c(npe_zij_mask)
 
-        atom_mask_host = ttnn.to_torch(atom_mask_col_na_dev).float().reshape(n_atom)  # [n_atom]
-        xl_host = torch.stack([ttnn.to_torch(x).float().reshape(n_atom, 3)
-                               for x in xl_init_dev])                            # [S, n_atom, 3]
+        if atom_mask_host is None:
+            atom_mask_host = ttnn.to_torch(atom_mask_col_na_dev).float().reshape(n_atom)  # [n_atom]
+        else:
+            atom_mask_host = atom_mask_host.float().reshape(n_atom)
+        if xl_init_host is None:
+            xl_host = torch.stack([ttnn.to_torch(x).float().reshape(n_atom, 3)
+                                   for x in xl_init_dev])                            # [S, n_atom, 3]
+        else:
+            xl_host = torch.stack([x.float().reshape(n_atom, 3) for x in xl_init_host])
 
         # Loop invariants. Only the single conditioning branch and the atom-level legs see
         # the noise level; the pair branch, its fp32 cast, and every value downstream that
