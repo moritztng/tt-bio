@@ -31,13 +31,7 @@ void kernel_main() {
     constexpr bool SAME_AB = get_compile_time_arg_val(7);
     const uint32_t count = get_arg_val<uint32_t>(1);
     const uint32_t tail_rc = get_arg_val<uint32_t>(4);
-#ifdef BRES_VAR_OG
-    constexpr uint32_t OG = NT >= 4 ? 4 : NT;
-    constexpr uint32_t OG_REM = NT % OG;
-#else
     constexpr uint32_t OG = NT % 4 == 0 ? 4 : (NT % 2 == 0 ? 2 : 1);
-    constexpr uint32_t OG_REM = 0;
-#endif
     constexpr uint32_t cb_a = 0, cb_b = 1, cb_a_raw = 2, cb_b_raw = 3, cb_out = 16;
     if (count == 0 && tail_rc == 0) {
         return;
@@ -101,8 +95,7 @@ void kernel_main() {
                 PACK((pack_reconfig_data_format(cb_out)));
             }
             cb_wait_front(cb_a, KT);
-            constexpr uint32_t N_FULL = NT - OG_REM;
-            for (uint32_t n = 0; n < N_FULL; n += OG) {
+            for (uint32_t n = 0; n < NT; n += OG) {
                 tile_regs_acquire();
 #ifndef BRES_NO_MM  // time attribution only (af2_trimul_bmm_sweep --abl)
                 for (uint32_t k = 0; k < KT; ++k) {
@@ -115,24 +108,6 @@ void kernel_main() {
                 pack_tile_block(0, cb_out, OG);
                 tile_regs_release();
                 cb_push_back(cb_out, OG);
-            }
-            if constexpr (OG_REM > 0) {
-                mm_block_init_short(cb_a, cb_b, TB, OG_REM, 1, KT);
-                tile_regs_acquire();
-#ifndef BRES_NO_MM
-                for (uint32_t k = 0; k < KT; ++k) {
-                    matmul_block(cb_a, cb_b, k, k * NT + N_FULL, 0, TB, OG_REM, 1, KT);
-                }
-#endif
-                tile_regs_commit();
-                cb_reserve_back(cb_out, OG_REM);
-                tile_regs_wait();
-                pack_tile_block(0, cb_out, OG_REM);
-                tile_regs_release();
-                cb_push_back(cb_out, OG_REM);
-                if constexpr (!TA) {
-                    mm_block_init_short(cb_a, cb_b, TB, OG, 1, KT);
-                }
             }
             cb_pop_front(cb_a, KT);
         }

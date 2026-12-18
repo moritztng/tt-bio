@@ -42,13 +42,6 @@ DEPTH = 2
 # The writer releases a group when its writes have left the core, not when DRAM has acknowledged them (writer.cpp
 # OR_WFL). Bit-identical. Off until measured.
 WRITE_FLUSH = False
-# Batch 2 tiles per fp32 DEST acquire under OR_BF16 (compute.cpp OR_DST2). Bit-identical. Off until measured.
-DST2 = False
-# ln_prologue::stage block width under OR_STATS (1 or 4; 4 fits fp32 half-sync DEST). Bit-identical.
-LN_BLK = 1
-# Release cb_z/cb_j and push cb_out before forward_stats in compute, and pop cb_out before cb_st wait in writer
-# (OR_EARLY_REL), so DRAM reads and writes keep running during OR_STATS. Bit-identical. Off until measured.
-EARLY_REL = False
 # pj as [B, n, C] tiles, read a block of 32 rows at a time and row i copied in L1 (kernels/outer_residual/reader.cpp
 # OR_PJT), instead of pj4 [B, n, 1, C] and two 64 B DRAM reads a work tile. Bit-identical. False: the pj4 reads (bench
 # base arm).
@@ -113,12 +106,9 @@ def _build(z, pi, pj4, out, lo, device, stats=None, eps=None):
         cbs += [cb(S_CB, sf, sp, kt), cb(SC_CB, ttnn.bfloat16, b16, 1), cb(EPS_CB, ttnn.float32, f32, 1),
                 cb(MEAN_CB, ttnn.float32, f32, 1), cb(VAR_CB, ttnn.float32, f32, 1), cb(RSTD_CB, ttnn.float32, f32, 1),
                 cb(XC_CB, ttnn.float32, f32, kt), cb(TMP_CB, ttnn.float32, f32, kt),
-                cb(ST_CB, ttnn.float32, f32, 2 * ((DEPTH * GRAN) // kt + 2)), cb(SP_CB, ttnn.float32, 256, 1)]
+                cb(ST_CB, ttnn.float32, f32, 2 * (2 * GRAN // kt + 2)), cb(SP_CB, ttnn.float32, 256, 1)]
     defines = ([("OR_BF16", "1")] if b16z else []) + ([("OR_BFP8", "1")] if b8z else []) + ([("OR_DM", str(DM))] if DM else []) \
-        + ([("OR_PJT", "1")] if pjt else []) + ([("OR_WFL", "1")] if WRITE_FLUSH else []) + ([("OR_STATS", "1")] if stats is not None else []) \
-        + ([("OR_DST2", "1")] if DST2 and b16z else []) \
-        + ([("LN_BLK", str(LN_BLK))] if stats is not None and LN_BLK > 1 else []) \
-        + ([("OR_EARLY_REL", "1")] if EARLY_REL else [])
+        + ([("OR_PJT", "1")] if pjt else []) + ([("OR_WFL", "1")] if WRITE_FLUSH else []) + ([("OR_STATS", "1")] if stats is not None else [])
     st_args = []
     if stats is not None:
         inv = struct.unpack("<I", struct.pack("<f", 1.0 / c))[0] >> 16   # as trimul_tail.fused_in_ln's scaler
@@ -176,8 +166,7 @@ def outer_residual(z, pi, pj, stats_eps=None):
         B, n = int(z.shape[0]), int(z.shape[1])
         stats = ttnn.allocate_tensor_on_device(ttnn.Shape([B, n, n // 32, 64]), ttnn.float32, ttnn.ROW_MAJOR_LAYOUT,
                                                device, ttnn.DRAM_MEMORY_CONFIG)
-    key = (device.id(), tuple(int(d) for d in z.shape), str(z.dtype), GRAN, DM, DEPTH, WRITE_FLUSH,
-           bool(DST2), int(LN_BLK), bool(EARLY_REL), len(pj4.shape), stats_eps)
+    key = (device.id(), tuple(int(d) for d in z.shape), str(z.dtype), GRAN, DM, DEPTH, WRITE_FLUSH, len(pj4.shape), stats_eps)
     if key not in _CACHE:
         _CACHE[key] = _build(z, pi, pj4, out, lo, device, stats, stats_eps)
     kernels, cbs = _CACHE[key]
