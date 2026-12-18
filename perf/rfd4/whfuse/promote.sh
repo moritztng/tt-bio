@@ -19,7 +19,7 @@ timeout 60 ssh -o BatchMode=yes -o ConnectTimeout=10 "$BOX" '
   # a cell that needs 5 recall-shortened attempts for its 8 designs must not be given up on as a failure.
   n=$(ls $R/out/abg1/*/b1/measure-s*/*.cif 2>/dev/null | wc -l); prev=$(cat $R/out/abg1.cifs 2>/dev/null || echo -1)
   echo $n > $R/out/abg1.cifs; [ "$n" -gt "$prev" ] && [ "$prev" -ge 0 ] && progressed=1
-  for f in $R/pending/*.sh; do [ -e "$f" ] || exit 0
+  for f in $R/pending/1-rfn-wh-fuse-*.sh; do [ -e "$f" ] || exit 0
     c=$(basename $f .sh); c=${c#1-rfn-wh-fuse-}
     if [ -f $R/out/$c/ok ] || grep -qsx 0 $R/out/$c.rc; then mv $f $R/pending/done-$(basename $f); continue; fi
     [ -n "${progressed:-}" ] && echo 0 > $R/out/$c.tries   # the banked designs came from this cell
