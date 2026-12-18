@@ -38,7 +38,8 @@ def to_tt(t, dt=ttnn.bfloat16, mc=ttnn.DRAM_MEMORY_CONFIG):
 def timed(fn, reps=12):
     fn()
     ttnn.synchronize_device(dev)
-    with clocksample.during(period=0.1) as clk:
+    _c = [int(os.environ.get("TT_VISIBLE_DEVICES", "0").split(",")[0])]
+    with clocksample.during(chips=_c, period=0.05) as clk:
         ttnn.synchronize_device(dev)
         t0 = time.perf_counter()
         for _ in range(reps):
@@ -73,7 +74,7 @@ for C, ncalls, use_ws in [(320, 1600, False), (448, 480, True)]:
             setattr(T, k, v)
         T.T1_WSTREAM = 1 if use_ws else 0
         try:
-            levs = {"trimul_t1", "trimul_t1w8", "trimul_t1b8", "trimul_t1g8", "trimul_t1_psig", "trimul_t1_fgate", "trimul_t1split", "trimul_t1_c448g2"}
+            levs = {"trimul_t1", "trimul_t1_c320", "trimul_t1_c448", "trimul_t1w8", "trimul_t1b8", "trimul_t1g8", "trimul_t1_psig", "trimul_t1_fgate", "trimul_t1split", "trimul_t1_c448g2"}
             if b8_near: levs.add("trimul_t1b8_near")
             if use_ws: levs.add("trimul_t1_wstream")
             with TT.levers(frozenset(levs)):
@@ -114,7 +115,9 @@ for C, ncalls, use_ws in [(320, 1600, False), (448, 480, True)]:
         try:
             outs = run_t1(**kw)
             if outs is None:
-                print(f"  C={C} {name:20s}: DECLINED", flush=True)
+                with TT.levers(frozenset({"trimul_t2", "trimul_t2w", "trimul_t2_psig", "pair_x8t", "trimul_x8"})):
+                    why = T.t2_eligible(xin, ln_w, ln_b, wp, g_d, zt)
+                print(f"  C={C} {name:20s}: DECLINED why={why}", flush=True)
                 continue
             ttnn.synchronize_device(dev)
             a, b, go = ttnn.to_torch(outs[0]), ttnn.to_torch(outs[1]), ttnn.to_torch(outs[2])
@@ -151,7 +154,7 @@ for C, ncalls in [(320, 1600), (448, 480)]:
             setattr(T, k, v)
         z_t = to_tt(z_h, ttnn.bfloat16)
         try:
-            levs = {"trimul_t2", "trimul_t2w", "trimul_t2_psig", "pair_x8t"}
+            levs = {"trimul_t2", "trimul_t2w", "trimul_t2_psig", "pair_x8t", "trimul_x8"}
             if hifi2: levs.add("trimul_tail_hifi2")
             with TT.levers(frozenset(levs)):
                 out = T.fused_tail_ln(x_in, ln_w, ln_b, wp, g_d, z_t, ckc, GRID)
@@ -161,6 +164,16 @@ for C, ncalls in [(320, 1600), (448, 480)]:
                 setattr(T, k, v)
 
     out0, z0 = run_t2(x_d, {})
+    if out0 is None:
+        with TT.levers(frozenset({"trimul_t2", "trimul_t2w", "trimul_t2_psig", "pair_x8t", "trimul_x8"})):
+            print(f"  C={C} T2 BASE DECLINED why={T.t2_eligible(x_d, ln_w, ln_b, wp, g_d, z0)}", flush=True)
+        ttnn.deallocate(z0)
+        x_d_bf = to_tt(x_h, ttnn.bfloat16)
+        out0, z0 = run_t2(x_d_bf, {})
+        print(f"  C={C} T2 bf16 retry ok={out0 is not None}", flush=True)
+        if out0 is None:
+            ttnn.deallocate(z0); continue
+        x_d = x_d_bf
     ttnn.synchronize_device(dev)
     ref_z = ttnn.to_torch(out0).clone()
     ttnn.deallocate(z0)
@@ -180,7 +193,7 @@ for C, ncalls in [(320, 1600), (448, 480)]:
     if C == 320:
         try:
             x_l1 = to_tt(x_h, ttnn.bfloat8_b, ttnn.L1_MEMORY_CONFIG)
-            t2_cfgs.append(("x_L1+xpace4", x_l1, dict(T2_XPACE=4, T2_GPACE=2, T2_WPACE=4, T2_ZW=False, T2_ZW_KEYS=set()), False))
+            t2_cfgs.append(("x_L1+xpace4", x_l1, dict(T1_L1_BACK="auto", T2_XPACE=4, T2_GPACE=2, T2_WPACE=4, T2_ZW=False, T2_ZW_KEYS=set()), False))
         except Exception as e:
             print(f"  C=320 x_L1 alloc ERR: {e}", flush=True)
 
@@ -191,7 +204,9 @@ for C, ncalls in [(320, 1600), (448, 480)]:
             out, zt = run_t2(xin, knobs, h2)
             if out is None:
                 ttnn.deallocate(zt)
-                print(f"  C={C} {name:20s}: DECLINED", flush=True)
+                with TT.levers(frozenset({"trimul_t2", "trimul_t2w", "trimul_t2_psig", "pair_x8t", "trimul_x8"})):
+                    why = T.t2_eligible(xin, ln_w, ln_b, wp, g_d, zt)
+                print(f"  C={C} {name:20s}: DECLINED why={why}", flush=True)
                 continue
             ttnn.synchronize_device(dev)
             got = ttnn.to_torch(out)
@@ -200,7 +215,7 @@ for C, ncalls in [(320, 1600), (448, 480)]:
             ttnn.deallocate(zt)
             saved = {k: getattr(T, k) for k in knobs}
             for k, v in knobs.items(): setattr(T, k, v)
-            levs = frozenset({"trimul_t2", "trimul_t2w", "trimul_t2_psig", "pair_x8t"} | ({"trimul_tail_hifi2"} if h2 else set()))
+            levs = frozenset({"trimul_t2", "trimul_t2w", "trimul_t2_psig", "pair_x8t", "trimul_x8"} | ({"trimul_tail_hifi2"} if h2 else set()))
             def step():
                 with TT.levers(levs):
                     T.fused_tail_ln(xin, ln_w, ln_b, wp, g_d, z_bench, ckc, GRID)
