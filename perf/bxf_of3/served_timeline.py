@@ -21,6 +21,10 @@ def main():
     ap.add_argument("--inputs", required=True)
     ap.add_argument("--fast", action="store_true")
     ap.add_argument("--samples", type=int, default=1)
+    ap.add_argument("--max-msa", type=int, default=None,
+                    help="DIAGNOSTIC ONLY: cap the MSA rows the trunk sees. Fewer rows is less of the "
+                         "model's own work and can never be a lever; it is here to prove how much of the "
+                         "served trunk is MSA depth, which the 35-row page fixture does not carry.")
     ap.add_argument("--out", type=Path, required=True)
     a = ap.parse_args()
     tree = a.tree.resolve()
@@ -50,6 +54,8 @@ def main():
                msa_pairing_strategy="greedy", msa_server_username=None, msa_server_password=None,
                api_key_value=None, max_msa_seqs=8192, write_pae=False, write_pde=False,
                write_embeddings=False, method=None)
+    if a.max_msa is not None:
+        cfg["max_msa_seqs"] = a.max_msa
     _ensure_local_artifacts(cfg)
     state = _WorkerState("tenstorrent")
     state.load_model(cfg)
@@ -108,7 +114,7 @@ def main():
 
     out = {"tree": str(tree), "fast": a.fast, "samples": a.samples, "inputs": names,
            "host": os.uname().nodename, "card": os.environ.get("TT_VISIBLE_DEVICES"),
-           "levers": os.environ.get("TT_BIO_LEVERS", ""), "bucket": os.environ.get("OF3_ATOM_BUCKET", ""),
+           "levers": os.environ.get("TT_BIO_LEVERS", ""), "bucket": os.environ.get("OF3_ATOM_BUCKET", ""), "max_msa_seqs": cfg["max_msa_seqs"],
            "started": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "passes": []}
 
     def run_pass(tag, armed):
