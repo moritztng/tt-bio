@@ -30,7 +30,13 @@ from tt_bio.runtime import serial_host
 from tt_bio.tenstorrent import (
     _with_fidelity,
     _SDPA32_PAD_MASK,
+    COMPUTE_GRID_MAIN,
     CORE_GRID_MAIN,
+    _DIT_L1_RESERVE,
+    _l1_fits,
+    _padded_bytes,
+    dit_gres_mm,
+    is_wormhole,
     Module,
     TorchWrapper,
     TriangleMultiplication,
@@ -54,6 +60,7 @@ from tt_bio.tenstorrent import (
 )
 from tt_bio.eltwise_fusion import scale_add
 from tt_bio.addcmul_at import addcmul_at
+from tt_bio import ln_split as _ln_split, mm_gate as _mm_gate
 
 _ROW = lambda x: x.reshape(1, -1)
 
@@ -333,6 +340,13 @@ class AdaLN(Module):
 
     def __call__(self, a: ttnn.Tensor, s: ttnn.Tensor, terms=None) -> ttnn.Tensor:
         """`terms`: this block's (sigmoid scale, shift) windows of the step's wide conditioning (dit_shoist)."""
+        if terms is not None and lever("adaln_at"):
+            l1_tok = (lever("dit_act_l1_tok") and not is_wormhole()
+                      and _l1_fits(_padded_bytes(a.shape, 2), 8.0, _DIT_L1_RESERVE))
+            out = _ln_split.adaln(a, terms[0], terms[1], sig_w=False,
+                                  memory_config=ttnn.L1_MEMORY_CONFIG if l1_tok else None, fast=l1_tok)
+            if out is not None:
+                return out
         ck = self.compute_kernel_config
         a_norm = ttnn.layer_norm(a, epsilon=1e-5, compute_kernel_config=ck)
         if terms is not None:
@@ -410,7 +424,7 @@ class AttentionPairBias(Module):
             self._fold = (to_tt(qkv, wd), to_tt(b), to_tt(W("g_proj.weight").t() @ Sg, wd))
         return self._fold
 
-    def __call__(self, a: ttnn.Tensor, s: ttnn.Tensor, z: ttnn.Tensor, terms=None, key_mask=None) -> ttnn.Tensor:
+    def __call__(self, a: ttnn.Tensor, s: ttnn.Tensor, z: ttnn.Tensor, terms=None, key_mask=None, gres=None) -> ttnn.Tensor:
         """`terms` (dit_shoist): the adaLN windows; the output then comes back without its s-gate, which the
         caller applies with the residual add. `key_mask`: see `_pair_bias`."""
         ck = self.compute_kernel_config
@@ -432,7 +446,7 @@ class AttentionPairBias(Module):
             ctx = _sdpa32_fused(qkv, self._pair_bias(z, head_dim, ck, key_mask), head_dim**-0.5, self.num_heads,
                                 out_dtype=_DTYPE)
             ttnn.deallocate(qkv)
-            return self._out(ttnn.reshape(ctx, (B, n, w // 3)), g_pad, s)
+            return self._out(ttnn.reshape(ctx, (B, n, w // 3)), g_pad, s, gres=gres)
         if _APB_FOLD:
             qkv_w, qkv_b, g_w = self._folded()
             qh, kh, vh = self._split_heads(lin(x, qkv_w, qkv_b), self.num_heads)
@@ -503,10 +517,17 @@ class AttentionPairBias(Module):
         ttnn.deallocate(qh); ttnn.deallocate(kh); ttnn.deallocate(vh)
         return self._out(self._merge_heads(ctx), g_pad, s)  # [B, L, H*head_dim_pad]  (pad value dims are 0)
 
-    def _out(self, ctx, g_pad, s):
+    def _out(self, ctx, g_pad, s, gres=None):
         """Gate + out_proj in the padded head layout, then project back to d_model; times the s gate."""
         ctx = ttnn.multiply(ctx, g_pad)
         ttnn.deallocate(g_pad)
+        self.gres_hit = False
+        if gres is not None:
+            out = dit_gres_mm(ctx, self.out_w_padded, gres[1], gres[0], self.compute_kernel_config, True)
+            if out is not None:
+                ttnn.deallocate(ctx)
+                self.gres_hit = True
+                return out
         out = self._lin(ctx, self.out_w_padded)  # [B, L, d_model]
         ttnn.deallocate(ctx)
         if s is None:
@@ -526,17 +547,67 @@ class ConditionedTransitionBlock(Module):
         self.out_w = self.torch_to_tt("lin_out.weight", dtype=wd)
         self.gate_w = self.torch_to_tt("output_gate.weight")
         self.gate_b = self.torch_to_tt("output_gate.bias", transform=_ROW)
+        self._wd = wd
+        self._w12_cache = {}
+        self._swish_ab = None
 
-    def __call__(self, a: ttnn.Tensor, s: ttnn.Tensor, terms=None) -> ttnn.Tensor:
+    def _mmgate_w(self, group: int):
+        w = self._w12_cache.get(group)
+        if w is None:
+            sw = self.weights["lin_swish.weight"].float()
+            h = sw.shape[0] // 2
+            w12 = _mm_gate.interleave(sw[:h].t(), sw[h:].t(), group)
+            w = ttnn.from_torch(w12.contiguous(), dtype=self._wd, layout=ttnn.TILE_LAYOUT, device=self.device)
+            self._w12_cache[group] = w
+        return w
+
+    def _swish_split(self):
+        if self._swish_ab is None:
+            sw = self.weights["lin_swish.weight"].float()
+            h = sw.shape[0] // 2
+            up = lambda t: ttnn.from_torch(t.contiguous(), dtype=self._wd, layout=ttnn.TILE_LAYOUT, device=self.device)
+            self._swish_ab = (up(sw[:h].t()), up(sw[h:].t()))
+        return self._swish_ab
+
+    def __call__(self, a: ttnn.Tensor, s: ttnn.Tensor, terms=None, gres=None) -> ttnn.Tensor:
         """`terms` as AttentionPairBias's: the output then comes back without its s-gate."""
         lin = self._lin
+        ck = self.compute_kernel_config
         x = self.adaln(a, s, terms)
-        sw = lin(x, self.swish_w)
-        ttnn.deallocate(x)
-        a1, a2 = ttnn.chunk(sw, 2, dim=-1)
-        ttnn.deallocate(sw)
-        b = ttnn.multiply(ttnn.silu(a1), a2)
-        ttnn.deallocate(a1); ttnn.deallocate(a2)
+        b = None
+        if lever("dit_mmgate"):
+            gs = x.device().compute_with_storage_grid_size()
+            grid = (int(gs.x), int(gs.y))
+            cfg = _mm_gate.config(x, int(self.swish_w.shape[-1]), int(x.padded_shape[-1]) // 32, grid, False)
+            if cfg is not None:
+                try:
+                    b = _mm_gate.gated(x, self._mmgate_w(cfg[2] // 2 * 32), cfg, ck, grid, out_dtype=_DTYPE)
+                except RuntimeError:
+                    b = None
+        if b is None:
+            if EF2_DIFF_FUSE:
+                w1, w2 = self._swish_split()
+                a1 = lin(x, w1, activation="silu")
+                a2 = lin(x, w2)
+                ttnn.deallocate(x)
+                b = ttnn.multiply(a1, a2)
+                ttnn.deallocate(a1); ttnn.deallocate(a2)
+            else:
+                sw = lin(x, self.swish_w)
+                ttnn.deallocate(x)
+                a1, a2 = ttnn.chunk(sw, 2, dim=-1)
+                ttnn.deallocate(sw)
+                b = ttnn.multiply(ttnn.silu(a1), a2)
+                ttnn.deallocate(a1); ttnn.deallocate(a2)
+        else:
+            ttnn.deallocate(x)
+        self.gres_hit = False
+        if gres is not None:
+            out = dit_gres_mm(b, self.out_w, gres[1], gres[0], ck, True)
+            if out is not None:
+                ttnn.deallocate(b)
+                self.gres_hit = True
+                return out
         out = lin(b, self.out_w)
         ttnn.deallocate(b)
         if terms is not None:
@@ -581,9 +652,21 @@ class DiffusionTransformerModel(Module):
         w_sc, b_sc, w_sh, w_g, b_g = self._shoist_w
         s_hat = ttnn.layer_norm(s, epsilon=1e-5, compute_kernel_config=self.compute_kernel_config)
         dram = ttnn.DRAM_MEMORY_CONFIG
-        out = (self._lin(s_hat, w_sc, b_sc, activation="sigmoid", memory_config=dram),
-               self._lin(s_hat, w_sh, memory_config=dram),
-               self._lin(s, w_g, b_g, activation="sigmoid", memory_config=dram))
+        if lever("dit_shoist_mm"):
+            gx, gy = min(COMPUTE_GRID_MAIN[0], 8), COMPUTE_GRID_MAIN[1]
+            cfg = ttnn.MinimalMatmulConfig(
+                M_block_size=2, K_block_size=1, N_block_size=16, subblock_h=1, subblock_w=4,
+                compute_with_storage_grid_size=ttnn.CoreCoord(gx, gy))
+            def _slin(x, w, b=None, act=None):
+                return ttnn.experimental.minimal_matmul(
+                    x, w, bias_tensor=b, compute_kernel_config=self.compute_kernel_config,
+                    dtype=_DTYPE, memory_config=dram, config=cfg,
+                    fused_activation=ttnn.UnaryWithParam(ttnn.UnaryOpType.SIGMOID) if act else None)
+            out = (_slin(s_hat, w_sc, b_sc, "sigmoid"), _slin(s_hat, w_sh), _slin(s, w_g, b_g, "sigmoid"))
+        else:
+            out = (self._lin(s_hat, w_sc, b_sc, activation="sigmoid", memory_config=dram),
+                   self._lin(s_hat, w_sh, memory_config=dram),
+                   self._lin(s, w_g, b_g, activation="sigmoid", memory_config=dram))
         ttnn.deallocate(s_hat)
         return out
 
@@ -592,17 +675,22 @@ class DiffusionTransformerModel(Module):
         window multiplies it into the residual in one op."""
         sc, sh, g = self._shoist(s)
         W = lambda t, j: _ColWin(t, j * 768, 768)  # noqa: E731
+        gres = lever("dit_gres")
         x = a
         for i, (attn, trans) in enumerate(zip(self.attn, self.trans)):
             for j, blk in ((2 * i, attn), (2 * i + 1, trans)):
                 terms = (W(sc, j), W(sh, j))
-                y = blk(x, s, z, terms, key_mask) if blk is attn else blk(x, s, terms)
-                x_new = _win_addcmul(x, y, W(g, j))
-                if x_new is None:
-                    gj = W(g, j).cut()
-                    x_new = ttnn.addcmul(x, y, gj, value=1.0)
-                    ttnn.deallocate(gj)
-                ttnn.deallocate(y)
+                gr = (x, W(g, j)) if gres else None
+                y = blk(x, s, z, terms, key_mask, gres=gr) if blk is attn else blk(x, s, terms, gres=gr)
+                if gr is not None and getattr(blk, "gres_hit", False):
+                    x_new = y
+                else:
+                    x_new = _win_addcmul(x, y, W(g, j))
+                    if x_new is None:
+                        gj = W(g, j).cut()
+                        x_new = ttnn.addcmul(x, y, gj, value=1.0)
+                        ttnn.deallocate(gj)
+                    ttnn.deallocate(y)
                 if x is not a:
                     ttnn.deallocate(x)
                 x = x_new
