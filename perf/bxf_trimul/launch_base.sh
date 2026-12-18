@@ -16,6 +16,13 @@ case "$JOB" in
         $R perf/spd_trimul/in_t1.py --c $c --hidden $c --ns 256,512 --reps 10 --abl 4,96 --out $W/t1_c$c.jsonl; echo "rc=$?"; done;;
   t2) for c in 256 320 448 512; do echo "--- c=$c $(date -u +%FT%TZ)"
         $R perf/spd_trimul/t2cm.py --c $c --ns 256,512 --reps 10 --out $W/t2_c$c.jsonl; echo "rc=$?"; done;;
+  sbw) # compute side alone (ABL 112 = all movement off; 116 also drops the [a|b] matmul) vs matmul block width and
+       # fidelity, in the fold's exact T1 config: tests whether the [a|b] matmul is unpacker-bound
+       K="T1_PSIG=1,T1_G8=1,T1_B8=1,T1_B8_IL16=1"
+       for c in ${CZ:-256 448 512}; do for s in 4 2 1; do echo "--- c=$c sbw=$s fid=HiFi2 $(date -u +%FT%TZ)"
+         $R perf/spd_trimul/in_t1.py --c $c --hidden $c --ns 512 --reps 10 --fid HiFi2 --set "$K,T1_SBW=$s" --abl 112,116 --out $W/sbw_c$c.jsonl; echo "rc=$?"; done
+         echo "--- c=$c sbw=4 fid=LoFi $(date -u +%FT%TZ)"
+         $R perf/spd_trimul/in_t1.py --c $c --hidden $c --ns 512 --reps 10 --fid LoFi --set "$K" --abl 112,116 --out $W/sbw_c$c.jsonl; echo "rc=$?"; done;;
   fold) timeout 3600 python perf/bxf_esmf/probe_arm1.py --out $W/fold_base.json --label base --repeat 4; echo "rc=$?";;
 esac
 echo "=== done $(date -u +%FT%TZ) ==="
