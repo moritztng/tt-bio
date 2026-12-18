@@ -16,7 +16,7 @@ for leg in pre:$PRE post:$WT; do
   tag=${leg%%:*}; tree=${leg#*:}
   echo "$(date -u +%FT%TZ) start $tag tree=$tree" >> $O/lane.log
   ( cd $tree && PYTHONPATH=$tree TT_METAL_CACHE=$tree/.metal-cache-c0 \
-      timeout 1800 python3 perf/bxf_of3/unshared_cond.py --tree $tree --fast \
+      timeout 1800 /home/ttuser/tt-bio-dev/env/bin/python3 perf/bxf_of3/unshared_cond.py --tree $tree --fast \
       --samples 4 --mps 4 --member-cond --stack cl_pad,plm,zij --reps 2 \
       --out $O/$tag.json ) > $O/$tag.log 2>&1
   echo "$(date -u +%FT%TZ) end $tag rc=$? plddt=$(python3 -c "import json,sys;print(json.load(open('$O/$tag.json'))['plddt'])" 2>/dev/null)" >> $O/lane.log

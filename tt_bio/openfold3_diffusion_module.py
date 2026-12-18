@@ -508,6 +508,67 @@ class OF3DiffusionModule(Module):
         has one value per member or one value for all of them."""
         return x[k] if isinstance(x, (list, tuple)) else x
 
+    #: the fixed per-member device aux `denoise_members` reads out of each member dict, in the
+    #: order `_invariants` and `_denoise_members` take them. Named once so a caller that builds
+    #: the dicts and this driver cannot drift apart silently.
+    MEMBER_AUX = ("cl0", "plm0", "si_trunk", "zij", "atom_mask_col", "atom_mask_col_na",
+                  "atom_to_token_idx_tt", "npe_flat_idx_tt", "npe_zij_mask",
+                  "enc_key_block_idxs_tt", "enc_valid_mask", "enc_mask_bias",
+                  "enc_pair_mask", "atom_to_token_mean_tt")
+
+    def denoise_members(self, members, zij_stack, token_mask_pad_tt, tok_mask_col_pad_tt,
+                        n_atom, NP, nb, n_token, n_tok_pad, sigma_data, cache, edm=True):
+        """One denoise step over B members that are DIFFERENT TARGETS. Returns B results.
+
+        ``__call__``'s ``samples`` axis batches samples of ONE target: one ``cl_pad``, one
+        ``plm``, one pair bias that broadcasts. Across targets none of that holds, so this is
+        the driver for the other axis: it computes each member's own rollout invariants (the
+        NPE broadcasts and the encoder pair update, which are pure functions of that member's
+        ``cl0``/``plm0``/``si_trunk``/``zij``) into that member's own cache slot, and then hands
+        them to ``_denoise_members``, which loops the atom legs and runs the token DiT once over
+        the stack.
+
+        ``members`` is a list of dicts, one per target, each carrying that target's ``si``,
+        ``rl_noisy``, ``xl_noisy`` and ``t`` plus the fixed aux named in ``MEMBER_AUX``.
+        ``zij_stack`` is the members' conditioned pair already stacked on the member axis --
+        stacked ONCE by the caller for the whole rollout, not once a step, because it does not
+        depend on the noise level. Each member's own unstacked ``zij`` stays in its dict, since
+        that is what its invariants are a function of.
+
+        ``cache`` must be the rollout's ``inv_cache``; this owns the ``"members"`` and ``"dit"``
+        slots inside it. Sharing one slot across members would hand member 1 member 0's tensors.
+        """
+        if not isinstance(cache, dict):
+            raise TypeError("denoise_members needs the rollout's dict cache, one slot a member")
+        mcache = cache.setdefault("members", [{} for _ in members])
+        if len(mcache) != len(members):
+            raise ValueError(f"cache carries {len(mcache)} member slots for {len(members)} "
+                             f"members: a batched rollout keeps its width for its whole life")
+        cl_pads, plms = [], []
+        for k, m in enumerate(members):
+            cl_pad, plm = _cached(
+                mcache[k], (id(self), "npe_and_pair_update"),
+                lambda m=m: self._invariants(
+                    m["cl0"], m["plm0"], m["si_trunk"], m["zij"], m["atom_mask_col"],
+                    m["atom_to_token_idx_tt"], m["npe_flat_idx_tt"], m["npe_zij_mask"],
+                    m["enc_key_block_idxs_tt"], m["enc_valid_mask"], m["enc_pair_mask"],
+                    NP, nb))
+            cl_pads.append(cl_pad)
+            plms.append(plm)
+        return self._denoise_members(
+            [(m["si"], m["rl_noisy"], m.get("xl_noisy"), m.get("t")) for m in members],
+            cl_pads, plms, zij_stack,
+            [m["atom_mask_col"] for m in members],
+            [m["atom_mask_col_na"] for m in members],
+            [m["atom_to_token_idx_tt"] for m in members],
+            [m["enc_key_block_idxs_tt"] for m in members],
+            [m["enc_valid_mask"] for m in members],
+            [m["enc_mask_bias"] for m in members],
+            [m["atom_to_token_mean_tt"] for m in members],
+            token_mask_pad_tt, tok_mask_col_pad_tt,
+            n_atom, NP, nb, n_token, n_tok_pad, sigma_data,
+            {"members": mcache, "dit": cache.setdefault("dit", {})}, edm)
+
     def _denoise_members(self, samples, cl_pad, plm, zij, atom_mask_col, atom_mask_col_na,
                          atom_to_token_idx_tt, enc_key_block_idxs_tt, enc_valid_mask,
                          enc_mask_bias, atom_to_token_mean_tt, token_mask_pad_tt,
