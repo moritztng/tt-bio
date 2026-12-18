@@ -93,6 +93,22 @@ def main() -> int:
         node["host_frac_main"] = round(mt / dt, 4) if dt > 0 else 0.0
         return dt, res, node
 
+    # Firing counters: a gate returning true means ALLOWED, not FIRED. Count the diffusion
+    # rollout path each fold actually takes (device-resident rollout vs per-step host round trips).
+    import tt_bio.protenix as _px
+    _reach = {"rollout_device": 0, "denoise_traced": 0}
+    for _name in ("rollout_device", "denoise_traced"):
+        _orig = getattr(_px.DiffusionModule, _name)
+
+        def _wrap(self, *aa, _o=_orig, _n=_name, **kw):
+            _reach[_n] += 1
+            return _o(self, *aa, **kw)
+
+        setattr(_px.DiffusionModule, _name, _wrap)
+
+    def _reach_delta(base):
+        return {k: _reach[k] - base.get(k, 0) for k in _reach}
+
     cold_s, cold_res, cold_clk = clk_run(one_fold)
     print(f"[cold] wall={cold_s:.3f}s plddt={cold_res[1].get('plddt')} aiclk={cold_clk}", flush=True)
 
@@ -147,6 +163,7 @@ def main() -> int:
         out["many_aiclk"] = m_clk
         out["seed_floor_kabsch"] = round(float(kabsch_rmsd(other[0].float(), ref)), 6)
         out["parity"] = rows
+        out["reach_total"] = dict(_reach)
         print(json.dumps(out, indent=2), flush=True)
     else:
         widths = [int(x) for x in a.widths.split(",") if x.strip()]
@@ -160,6 +177,7 @@ def main() -> int:
                 leg["warm_s"] = round(w_dt, 3)
                 leg["warm_aiclk"] = w_clk
                 walls, clks, plddts = [], [], []
+                _rbase = dict(_reach)
                 for r in range(a.repeat):
                     dt, res, clk = clk_run(lambda: state.predict_many(paths, job_cfg))
                     walls.append(round(dt, 3))
@@ -174,6 +192,8 @@ def main() -> int:
                 leg["predict_many_folds_per_h"] = round(3600.0 * B / med, 2)
                 leg["predict_many_aiclk"] = clks
                 leg["plddts"] = plddts
+                leg["reach_per_fold"] = {k: round(v / (a.repeat * B), 3)
+                                         for k, v in _reach_delta(_rbase).items()}
 
                 # Overlapped host prep + output write stream over overlap_batches batches
                 if a.overlap_batches >= 2:
