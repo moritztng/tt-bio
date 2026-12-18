@@ -26,6 +26,10 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--fast", action="store_true")
     ap.add_argument("--reps", type=int, default=2)
+    # The sampler's S axis is the same device shape a cross-target `fold_many` would run on
+    # (`resolve_sample_chunk_width`), so S=1,2,4 on one target prices the batched diffusion
+    # without touching the model: the trunk and the confidence head stay per target either way.
+    ap.add_argument("--samples", type=int, default=1)
     ap.add_argument("--out", type=Path, required=True)
     a = ap.parse_args()
     for p in (TREE, TREE / "scripts" / "gpu_vs_tt", TREE / "perf"):
@@ -42,7 +46,7 @@ def main():
     B.SAMPLING_STEPS = _resolve_sampling_steps(None, "openfold3")
     fx = TREE / "perf" / "size512" / "fixtures"
     one_fold = B.build_fold("openfold3", TREE / ".msa_xmodel_openfold3_512", fx / "cdk2x2_512.yaml",
-                            fx / "cdk2x2_512.a3m", samples=1, fast=a.fast)[0]
+                            fx / "cdk2x2_512.a3m", samples=a.samples, fast=a.fast)[0]
     one_fold()                                                    # cold: compiles
     models = [o for o in gc.get_objects() if isinstance(o, F.OpenFold3)]
     assert len(models) == 1, f"expected one OpenFold3, got {len(models)}"
@@ -97,7 +101,7 @@ def main():
     st = last["stages"]
     named = sum(v["synced_s"] for k, v in st.items() if k != "model.fold")
     cs = clk.summary().get(0) or {}
-    res = {"fast": a.fast, "levers": os.environ.get("TT_BIO_LEVERS", ""),
+    res = {"fast": a.fast, "samples": a.samples, "levers": os.environ.get("TT_BIO_LEVERS", ""),
            "plain_wall_s": [round(x, 4) for x in plain], "synced_runs": runs,
            "fold_glue_s": round(st["model.fold"]["synced_s"] - named, 4),
            "outside_fold_s": round(last["wall_s"] - st["model.fold"]["synced_s"], 4),
