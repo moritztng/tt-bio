@@ -310,7 +310,7 @@ def _build_fwd(x, g_pre, beta, out, rh: int, kt: int, eps: float, *, packed: boo
         kernel_source=str(KERNEL_DIR / "compute_fwd.cpp"), source_type=src, core_ranges=grid,
         compile_time_args=[kt_local, p_ways, mean_fix, _bits(eps), blk, blk2],
         runtime_args=cp,
-        defines=[("PRE_SIGMOID", "1")] if pre_sigmoid else [],
+        defines=[("RMS_ADALN_PRE_SIGMOID", "1")] if pre_sigmoid else [],
         config=cfg,
     )
     bf16, f32 = ttnn.bfloat16, ttnn.float32

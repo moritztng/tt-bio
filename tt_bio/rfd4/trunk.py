@@ -350,6 +350,9 @@ def _tok_min_mm_linear(mod, x, w, bias=None, dtype=None, **kw):
     dt = ttnn.bfloat16 if dtype is None else dtype
     if x.dtype != ttnn.bfloat16 or dt != ttnn.bfloat16 or w.dtype not in (ttnn.bfloat16, ttnn.bfloat8_b):
         return None
+    if bias is not None and (bias.layout != ttnn.TILE_LAYOUT or bias.is_sharded()
+                             or bias.dtype not in (ttnn.bfloat16, ttnn.bfloat8_b)):
+        return None
     x_ps = [int(d) for d in x.padded_shape]
     w_ps = [int(d) for d in w.padded_shape]
     if [int(d) for d in x.shape] != x_ps or [int(d) for d in w.shape] != w_ps:
@@ -391,8 +394,9 @@ def _tok_min_mm_linear(mod, x, w, bias=None, dtype=None, **kw):
             packer_l1_acc=ckc.packer_l1_acc,
         )
     x2d = x if len(x_ps) == 2 else ttnn.reshape(x, (m, k))
+    b2d = bias if (bias is None or len(bias.shape) >= 2) else ttnn.reshape(bias, (1, int(bias.shape[-1])))
     y2d = ttnn.experimental.minimal_matmul(
-        x2d, w, bias_tensor=bias, dtype=dt, compute_kernel_config=ckc, config=cfg,
+        x2d, w, bias_tensor=b2d, dtype=dt, compute_kernel_config=ckc, config=cfg,
     )
     TOK_MIN_MM_STATS[0] += 1
     return y2d if len(x_ps) == 2 else ttnn.reshape(y2d, (*x_ps[:-1], n))
@@ -816,7 +820,7 @@ class PairBiasAttention(_TokLinMixin, Module):
             qkvg_b = torch.cat([
                 self.weights["to_qkv.bias"].to(torch.float32),
                 self.weights["to_g.bias"].to(torch.float32),
-            ], dim=0).contiguous()
+            ], dim=0).reshape(1, -1).contiguous()
             self.qkvg_w = ttnn.from_torch(qkvg_w, dtype=qd, layout=ttnn.TILE_LAYOUT, device=self.device)
             self.qkvg_b = ttnn.from_torch(qkvg_b, dtype=ad, layout=ttnn.TILE_LAYOUT, device=self.device)
             self.qkv_w = self.qkv_b = None
