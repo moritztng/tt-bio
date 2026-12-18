@@ -55,6 +55,9 @@ def main():
     ap.add_argument("--steps", type=int, default=None)
     # Diffusion multiplicity. build_fold's `samples` reaches n_sample; the service offers up to 5.
     ap.add_argument("--samples", type=int, default=None)
+    # Sample-batch width. Unset, tt_bio chunks at DEFAULT_MAX_PARALLEL_SAMPLES (5), so --samples 8
+    # folds 5 then 3 and a cell labelled width 8 was never measured at width 8.
+    ap.add_argument("--max-parallel-samples", type=int, default=None)
     # The served output path: JapanFold folds with write_pae, which brings the PAE/PDE logits to the host.
     ap.add_argument("--write-pae", action="store_true")
     # Per-fold host / device / transfer split from tt_baseline's whole-function brackets (no device
@@ -172,6 +175,7 @@ def main():
     _bf = {} if a.samples is None else {"samples": a.samples}
     _bf["recycling_steps"] = a.recycles
     _bf["write_pae"] = a.write_pae
+    _bf["max_parallel_samples"] = a.max_parallel_samples
     one_fold, meta, state = B.build_fold(a.model, msa_dir, tgt, a3m, fast=a.fast,
                                           instrument=a.instrument, trace=True if a.ab_trace else a.trace,
                                           **_bf)[:3]
@@ -185,6 +189,7 @@ def main():
            "grid": [int(T.COMPUTE_GRID_MAIN[0]), int(T.COMPUTE_GRID_MAIN[1])],
            "recycling_steps": meta["recycling_steps"], "sampling_steps": B.SAMPLING_STEPS,
            "samples": a.samples or B.DIFFUSION_SAMPLES,
+           "max_parallel_samples": a.max_parallel_samples,
            "flags": {k: getattr(T, k, "absent") for k in
                      ("ADALN_S_HOIST", "FP32_SOFTMAX_BIAS_HOIST", "TRIMUL_TAIL_F1",
                       "TRANSPOSE_L1_HEADROOM")},
