@@ -40,6 +40,7 @@ def main():
     from tt_bio import esmfold2 as _E
     from tt_bio import tenstorrent as T
     from tt_bio.main import _resolve_sampling_steps
+    from tt_bio.openfold3_fold import kabsch_rmsd
     from tt_bio.worker import (_ensure_local_artifacts, _WorkerState, openfold3_device_fold,
                                openfold3_host_inputs)
 
@@ -87,7 +88,14 @@ def main():
     xa, xb = coords["plain"], coords["bucketed"]
     rec["same_digest"] = rec["arms"]["plain"]["sha256"] == rec["arms"]["bucketed"]["sha256"]
     rec["same_plddt"] = rec["arms"]["plain"]["plddt"] == rec["arms"]["bucketed"]["plddt"]
-    rec["max_dev_A"] = float((xa - xb).norm(dim=-1).max()) if xa.shape == xb.shape else None
+    # The max per-atom deviation is on UNALIGNED coordinates and is not comparable to the
+    # 0.60 A kill bar or the 1.84 A seed floor, which are aligned RMSDs. Both are reported, and
+    # only the aligned one is read against a bar.
+    same_shape = xa.shape == xb.shape
+    rec["max_dev_A_unaligned"] = float((xa - xb).norm(dim=-1).max()) if same_shape else None
+    rec["aligned_rmsd_A"] = float(kabsch_rmsd(xa.float(), xb.float())) if same_shape else None
+    rec["kill_bar_A"] = 0.60
+    rec["seed_floor_A"] = 1.84
     rec["verdict"] = "PASS" if (rec["same_digest"] and rec["same_plddt"]) else "MOVED"
     a.out.parent.mkdir(parents=True, exist_ok=True)
     a.out.write_text(json.dumps(rec, indent=1) + "\n")
