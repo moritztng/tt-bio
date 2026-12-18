@@ -21,7 +21,9 @@ from biotite.structure import info  # noqa: E402
 from tt_bio._vendor.atomworks.io.template import get_empty_ccd_template  # noqa: E402
 from tt_bio._vendor.rfd4_prep._cif import transforms_unindexing  # noqa: E402,F401  (builds stereo templates)
 from tt_bio._vendor.rfd4_prep.processing import write_cif  # noqa: E402,F401
-from tt_bio.rfd4.io import write_design  # noqa: E402,F401
+from tt_bio.rfd4.io import die_with_parent, write_design  # noqa: E402,F401
+
+die_with_parent()  # the server goes when the process it serves does
 
 torch.set_num_threads(1)
 for _code in ("ALA", "ARG", "ASN", "ASP", "CYS", "GLN", "GLU", "GLY", "HIS", "ILE", "LEU", "LYS",

@@ -34,7 +34,10 @@ def main() -> int:
     rec = {"capture": str(a.capture), "designs": len(names), "design_s": a.design_s, "variants": {}}
 
     def digest(paths):
-        return [hashlib.sha256(Path(p).read_bytes()).hexdigest()[:16] for p in paths]
+        # `_entry.time` is the wall clock of the write; every other byte must match
+        return [hashlib.sha256(b"".join(ln for ln in Path(p).read_bytes().splitlines(True)
+                                         if not ln.startswith(b"_entry.time"))).hexdigest()[:16]
+                for p in paths]
 
     def call(v, i):
         out = root / v / f"c{i}"

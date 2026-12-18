@@ -15,7 +15,7 @@ Main-thread CPU is recorded per segment beside the wall, and AICLK is sampled du
 """
 from __future__ import annotations
 
-import argparse, json, os, statistics, sys, tempfile, time
+import argparse, hashlib, json, os, statistics, sys, tempfile, time
 from pathlib import Path
 
 
@@ -27,6 +27,8 @@ def main() -> int:
     ap.add_argument("--write_pae", action="store_true")
     ap.add_argument("--repeat", type=int, default=4)
     ap.add_argument("--designs", type=int, default=4, help="rfd4: designs a call (bxf-rfd4's b4 cell)")
+    ap.add_argument("--keep_writers", action="store_true",
+                    help="rfd4: keep the CIF writers across calls, as the serving worker does")
     ap.add_argument("--out", type=Path, required=True)
     a = ap.parse_args()
 
@@ -89,12 +91,14 @@ def main() -> int:
         out_root = Path(tempfile.mkdtemp(prefix="bxf-split-rfd4-"))
         n = {"i": 0}
 
+        keep = {"keep_writers": True} if a.keep_writers else {}
+
         def one_call():
             n["i"] += 1
             out = out_root / f"c{n['i']}"
-            design(fixture, out, num_designs=a.designs, seed=42, engine=engine)
+            design(fixture, out, num_designs=a.designs, seed=42, engine=engine, **keep)
             return out, a.designs
-        rec["region"] = f"rfd4.design({fixture.name}, num_designs={a.designs})"
+        rec["region"] = f"rfd4.design({fixture.name}, num_designs={a.designs}, {keep})"
     else:
         import tt_baseline as B
         from tt_bio.main import _resolve_sampling_steps
@@ -121,6 +125,10 @@ def main() -> int:
             out, per = one_call()
             stamp("t1")
         t = time.perf_counter(); W._read_outputs(out); outputs_s = time.perf_counter() - t
+        # every output file but its write clock (`_entry.time`), so two trees can be compared
+        digests = {p.name: hashlib.sha256(b"".join(
+            ln for ln in p.read_bytes().splitlines(True) if not ln.startswith(b"_entry.time"))).hexdigest()[:16]
+            for p in sorted(Path(out).glob("*.cif"))}
         cs = clk.summary().get(0) or {}
         r = {"tag": tag, "per_call": per,
              "wall_s": round(seg["t1"] - seg["t0"], 4),
@@ -130,7 +138,7 @@ def main() -> int:
              "outputs_s": round(outputs_s, 4),
              **{k: round(v, 4) for k, v in seg.items() if k in ("write_designs_s", "close_writers_s")},
              "aiclk": {k: cs.get(k) for k in ("median", "min", "max", "n")},
-             "loadavg": open("/proc/loadavg").read().split()[:3]}
+             "loadavg": open("/proc/loadavg").read().split()[:3], "digests": digests}
         r["movable_frac"] = round((r["post_s"] + r["outputs_s"]) / (r["wall_s"] + r["outputs_s"]), 4)
         print(json.dumps(r), flush=True)
         return r

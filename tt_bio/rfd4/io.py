@@ -35,7 +35,7 @@ logger = logging.getLogger(__name__)
 #: The token length a design is padded to is decided by the engine, not here;
 #: prepare_cif pads to the example's own length and fills absent schema keys.
 __all__ = ["DesignInput", "close_writers", "featurize", "load_spec", "prepare_examples",
-           "resolve_inputs", "start_writer", "write_design", "write_designs",
+           "die_with_parent", "resolve_inputs", "start_writer", "write_design", "write_designs",
            "writer_count", "writer_pool", "writer_scope"]
 
 
@@ -143,11 +143,14 @@ def write_design(output, features: dict, atom_array, path: str | Path, *, row: i
     feature through the engine.
     """
     from tt_bio._vendor.rfd4_prep.processing import write_cif
-    from tt_bio.rfd4.network import _broadcast_batch
 
     # `features` is the one input every design shares (a leading axis of 1), and write_cif
-    # indexes it by `row` like the output, so it gets the output's design axis first.
-    features = _broadcast_batch(features, output.coords_nm.shape[0])
+    # indexes it by `row` like the output, so it gets the output's design axis first. A pool
+    # writer gets one row and skips the import, which costs a fresh writer ~0.8 s.
+    if output.coords_nm.shape[0] > 1:
+        from tt_bio.rfd4.network import _broadcast_batch
+
+        features = _broadcast_batch(features, output.coords_nm.shape[0])
     path = Path(path).expanduser()
     path.parent.mkdir(parents=True, exist_ok=True)
     return Path(write_cif(output, features, atom_array, path, row=row))
@@ -206,6 +209,29 @@ def _main_hidden():
 _PRELOAD = "tt_bio.rfd4._writer_preload"
 
 
+def die_with_parent() -> None:
+    """Have the kernel kill this process when its parent dies (Linux; elsewhere a no-op).
+
+    The forkserver and its writers keep each other alive: every writer holds the server's
+    liveness pipe, and the server only exits once that pipe closes. So a worker that is
+    SIGKILLed, or SIGTERMed outside `writer_scope`, would leave both running for good. The
+    server calls this as it loads `_PRELOAD`, and each writer as it starts.
+    """
+    try:
+        import ctypes
+
+        ctypes.CDLL(None).prctl(1, signal.SIGKILL)  # PR_SET_PDEATHSIG
+    except (OSError, AttributeError):
+        pass
+
+
+def _start_writer_process() -> None:
+    import importlib
+
+    importlib.import_module(_PRELOAD)
+    die_with_parent()
+
+
 def _context():
     import multiprocessing
 
@@ -244,7 +270,6 @@ def writer_pool(n_designs: int):
     before `_context` named the preload: the preload is then silently skipped, and a writer that
     imported torch on its own would start a BLAS/OpenMP pool per process.
     """
-    import importlib
     from concurrent.futures import ProcessPoolExecutor
     from multiprocessing import forkserver
 
@@ -257,8 +282,8 @@ def writer_pool(n_designs: int):
             _POOL.shutdown(wait=False)
         if forkserver._forkserver._forkserver_pid is None:
             _SERVER_STARTED = True
-        _POOL = ProcessPoolExecutor(n, mp_context=_context(), initializer=importlib.import_module,
-                                    initargs=(_PRELOAD,))  # writers start as tasks arrive
+        _POOL = ProcessPoolExecutor(n, mp_context=_context(),
+                                    initializer=_start_writer_process)  # writers start as tasks arrive
     return _POOL
 
 
@@ -296,8 +321,13 @@ def close_writers(*, force: bool = False) -> None:
 
 
 @contextmanager
-def writer_scope():
-    """Tear down the CIF writer pool on every exit of a run: return, exception, or SIGTERM."""
+def writer_scope(keep: bool = False):
+    """Tear down the CIF writer pool on every exit of a run: return, exception, or SIGTERM.
+
+    With ``keep=True`` a normal return leaves the pool and its server running for the next run,
+    so its writers stay warm and nothing is forked or torn down per run. The caller then owns
+    them and ends them with `close_writers`. An exception or SIGTERM still tears them down.
+    """
     installed = False
     prev = None
     if threading.current_thread() is threading.main_thread():
@@ -319,7 +349,8 @@ def writer_scope():
         close_writers(force=True)
         raise
     else:
-        close_writers(force=False)
+        if not keep:
+            close_writers(force=False)
     finally:
         if installed:
             signal.signal(signal.SIGTERM, prev)
