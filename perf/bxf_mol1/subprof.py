@@ -96,8 +96,32 @@ def main():
     sub = defaultdict(float)
     sub_host = defaultdict(float)
     sub_n = defaultdict(int)
+    sub_bytes = {}   # key -> bytes one call moves (tensor args read + results written), first call only
+    sub_shapes = {}  # key -> those tensors' shapes and dtypes, first call only
     fam = defaultdict(float)
     fam_n = defaultdict(int)
+
+    # Tile-layout bytes per element. A bfp8_b tile carries a shared exponent per 16 rows on top of its
+    # 1024 data bytes, so it is 1088 bytes a tile, not 1024.
+    ELEM = {"BFLOAT16": 2.0, "FLOAT32": 4.0, "UINT32": 4.0, "INT32": 4.0, "UINT16": 2.0,
+            "UINT8": 1.0, "BFLOAT8_B": 1088.0 / 1024.0, "BFLOAT4_B": 576.0 / 1024.0}
+
+    def tbytes(t):
+        n = 1
+        for d in t.padded_shape:
+            n *= int(d)
+        return n * ELEM.get(str(t.dtype).split(".")[-1].upper(), 2.0)
+
+    def walk(o, out, depth_=0):
+        """Collect ttnn tensors out of an argument tree, two containers deep."""
+        if hasattr(o, "padded_shape") and hasattr(o, "dtype"):
+            out.append(o)
+        elif depth_ < 2 and isinstance(o, (list, tuple)):
+            for x in o:
+                walk(x, out, depth_ + 1)
+        elif depth_ < 2 and isinstance(o, dict):
+            for x in o.values():
+                walk(x, out, depth_ + 1)
 
     def sub_wrap(name, fn):
         def w(*args, **kw):
@@ -106,12 +130,28 @@ def main():
             depth[0] += 1
             ttnn.synchronize_device(dev)
             t0 = time.perf_counter()
+            r = None
             try:
-                return fn(*args, **kw)
+                r = fn(*args, **kw)
+                return r
             finally:
                 t1 = time.perf_counter()
                 ttnn.synchronize_device(dev)
                 k = f"{cur[0]}|{name}"
+                if k not in sub_bytes:
+                    ins, outs = [], []
+                    walk(args, ins)
+                    walk(kw, ins)
+                    walk(r, outs)
+                    try:
+                        sub_bytes[k] = round(sum(tbytes(t) for t in ins + outs))
+                        sub_shapes[k] = {
+                            "in": [f"{list(t.padded_shape)}:{str(t.dtype).split('.')[-1]}" for t in ins[:8]],
+                            "out": [f"{list(t.padded_shape)}:{str(t.dtype).split('.')[-1]}" for t in outs[:4]],
+                        }
+                    except Exception as exc:  # shape/dtype read failed: say so, do not guess
+                        sub_bytes[k] = 0
+                        sub_shapes[k] = {"error": f"{type(exc).__name__}: {exc}"}
                 sub[k] += time.perf_counter() - t0
                 sub_host[k] += t1 - t0
                 sub_n[k] += 1
@@ -192,6 +232,10 @@ def main():
             "family": f, "subop": name, "total_s": round(sub[k], 3),
             "host_s": round(sub_host[k], 3), "drain_s": round(sub[k] - sub_host[k], 3),
             "calls": sub_n[k], "ms_per_call": round(1000.0 * sub[k] / max(sub_n[k], 1), 3),
+            "bytes_per_call": sub_bytes.get(k, 0),
+            "gb_s": (round(sub_bytes[k] * sub_n[k] / sub[k] / 1e9, 1)
+                     if sub_bytes.get(k) and sub[k] else None),
+            "shapes": sub_shapes.get(k),
         })
     fams = [{"family": k, "total_s": round(v, 3), "calls": fam_n[k],
              "ms_per_call": round(1000.0 * v / max(fam_n[k], 1), 3)}
@@ -211,8 +255,9 @@ def main():
         print(f"  FAMILY {f['family']:<28} {f['total_s']:7.3f}s  n={f['calls']:5d}  {f['ms_per_call']:7.2f} ms/call")
     print()
     for r in rows[:40]:
-        print(f"  {r['family']:<16} {r['subop']:<34} {r['total_s']:7.3f}s  host={r['host_s']:6.3f}s "
-              f"drain={r['drain_s']:6.3f}s  n={r['calls']:5d}  {r['ms_per_call']:7.3f} ms/call")
+        rate = f"{r['gb_s']:7.1f} GB/s" if r["gb_s"] else "       -     "
+        print(f"  {r['family']:<16} {r['subop']:<32} {r['total_s']:7.3f}s n={r['calls']:5d} "
+              f"{r['ms_per_call']:7.3f} ms {r['bytes_per_call'] / 1e6:8.1f} MB {rate}")
     print(f"\nWROTE {a.out}")
 
 
