@@ -21,12 +21,21 @@ echo "[preflight] built $R/gilprof.so"
 set_160w() {
   local chip=$1
   local out
-  out=$(flock -w 20 /tmp/bzg-reset.lock timeout 30 "$TDP" "$chip" set 160 2>&1 | tail -1)
+  out=$(flock -w 300 /tmp/bzg-reset.lock timeout 30 "$TDP" "$chip" set 160 2>&1 | tail -1)
   local telem
-  telem=$(flock -w 20 /tmp/bzg-reset.lock timeout 30 "$TDP" "$chip" telem 2>&1 | tail -1)
+  telem=$(flock -w 300 /tmp/bzg-reset.lock timeout 30 "$TDP" "$chip" telem 2>&1 | tail -1)
   echo "[tdp chip=$chip] set: $out | telem: $telem"
   echo "$telem" | grep -q "tdp_limit 160 " || { echo "FAIL: chip $chip not at 160 W: $telem"; return 1; }
 }
+
+# Reset all 4 chips cleanly in one pass (if NO_RESET!=1) and enforce 160 W before launching workers
+if [ "${NO_RESET:-0}" != "1" ]; then
+  echo "[preflight] resetting chips 3,4,10,11..."
+  env -u TT_VISIBLE_DEVICES flock -w 300 /tmp/bzg-reset.lock tt-smi -r 3,4,10,11 > "$OUT/preflight_reset.log" 2>&1 || true
+fi
+for c in 3 4 10 11; do
+  set_160w "$c"
+done
 
 run_guarded_chip() {
   local name=$1 chip=$2
@@ -41,11 +50,7 @@ run_guarded_chip() {
     export TT_METAL_CACHE=$R/metal-cache
     export OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 OPENBLAS_NUM_THREADS=2
 
-    echo "reset chip=$chip $(date -u +%FT%TZ)" > "$status"
-    env -u TT_VISIBLE_DEVICES flock -w 300 /tmp/bzg-reset.lock tt-smi -r "$chip" >> "$log" 2>&1 || true
-    set_160w "$chip" >> "$log" 2>&1
-
-    echo "start $(date -u +%FT%TZ) chip=$chip cmd=$*" >> "$status"
+    echo "start $(date -u +%FT%TZ) chip=$chip cmd=$*" > "$status"
     setsid flock -w 600 "/tmp/bzg-chip-$chip.lock" \
       taskset -c "$chip,$((chip + 32))" \
       timeout 2400 bash -c "$*" >> "$log" 2>&1 < /dev/null &
@@ -72,7 +77,7 @@ run_guarded_chip() {
     local rc=$?
     set -e
     local t_end
-    t_end=$(flock -w 20 /tmp/bzg-reset.lock timeout 30 "$TDP" "$chip" telem 2>&1 | tail -1 || true)
+    t_end=$(flock -w 300 /tmp/bzg-reset.lock timeout 30 "$TDP" "$chip" telem 2>&1 | tail -1 || true)
     echo "[tdp-end chip=$chip] $t_end" >> "$log"
     echo "rc=$rc end $(date -u +%FT%TZ)" >> "$status"
     exit "$rc"
