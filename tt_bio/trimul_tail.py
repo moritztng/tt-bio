@@ -2304,14 +2304,15 @@ def _t1_nb_pref(key):
     return _t1_knob(T1_NB, key, 0) or GIN_MOVE_NB
 
 
-def t1_dm(key, mask, w8, b8=False, split=False):
+def t1_dm(key, mask, w8, b8=False, split=False, wstream=False, il=None):
     """(NB, split) of T1's writer for the (kt, ct2, ntg) plan: the preferred NB and split (T1_SPLIT or `split`) where
     the staging fits the L1 gate t1_eligible applies, the split with a halved NB next, else GIN_MOVE_NB on the writer
     alone."""
     from .tenstorrent import _l1_bank_bytes
-    fits = lambda nb, sp: t1_cb_bytes(*key, mask, nb=nb, w8=w8, split=sp, b8=b8) <= 0.85 * _l1_bank_bytes()  # noqa: E731
+    plan = (1, il) if wstream and il else None
+    fits = lambda nb, sp: t1_cb_bytes(*key, mask, nb=nb, w8=w8, split=sp, b8=b8, il=il, plan=plan, wstream=wstream) <= 0.85 * _l1_bank_bytes()  # noqa: E731
     nb = _t1_nb_pref(key)
-    if split or _t1_knob(T1_SPLIT, key, 0) and t1_plan(key, w8)[0] == 1:
+    if split or _t1_knob(T1_SPLIT, key, 0) and (wstream or t1_plan(key, w8)[0] == 1):
         for n in (nb, nb // 2):
             if n >= 2 and fits(n, True):
                 return n, True
@@ -2949,7 +2950,7 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
         if T1_GMASK and mask is not None and (not mask01 or groups != 1 or pair or l1_out not in ("a", "b")):
             raise ValueError("gather mask probe requires binary mask and single-group b placement")
         gm = mask is not None and (fg or T1_GMASK)
-        nb, split = t1_dm(pkey, mask is not None and not gm, w8, b8, sp)
+        nb, split = t1_dm(pkey, mask is not None and not gm, w8, b8, sp, wstream=wstream, il=il)
         if l1_out:
             from .triatt_qkv import _free_l1
             if (pkey != (4, 8, 4) or (B, S) != (1, 512) or groups != 1 or pair or stats is not None
