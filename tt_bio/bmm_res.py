@@ -454,6 +454,12 @@ def _matmul(a, b, compute_kernel_config, transpose_a, transpose_b, budget, max_c
         b8 = bool(fit8) and (not fit or ns8 < ns)
         if b8:
             ns, fit = ns8, fit8
+    if depth is not None and depth > fit and ns:
+        nb = _nb(nt, ns)
+        bb = MG.tile_bytes(ttnn.bfloat8_b if b8 else b.dtype)
+        rest = _rest_bytes(kt, nb, ns, MG.tile_bytes(a.dtype), transpose_a, b8, out_bytes=ob, a_depth=a_depth, ta_ag=ta_ag)
+        if depth * kt * nb * bb + rest <= budget:
+            fit = depth
     depth = min(depth or fit, fit)
     if not depth:
         return None

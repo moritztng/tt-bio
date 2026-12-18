@@ -12456,7 +12456,7 @@ class TriangleMultiplication(Module):
         cm_ex = ((self.p_out_bias, self.g_out_bias, fused_residual[0], True) if af2 else None)
         # `pair_tail_cm` (RFD4, bf16 pair stream): pair_tail reads that chunk the same way and adds into x_in.
         cm16 = (stream32 is x_in and lever("pair_tail_cm")
-                and _trimul_tail.t2cm_stream16_fits(H, COMPUTE_GRID_MAIN[0] * COMPUTE_GRID_MAIN[1])
+                and _trimul_tail.t2cm_stream16_fits(H, COMPUTE_GRID_MAIN[0] * COMPUTE_GRID_MAIN[1], batch)
                 and not add_to_input and not ops.taping() and self.p_out_bias is None
                 and _trimul_tail.t2cm_fit(self.out_p_weight) is None)
         cm_on = (cm16 or (af2 and not ops.recording() and H >= _trimul_tail.MIN_N)
@@ -12483,8 +12483,8 @@ class TriangleMultiplication(Module):
         def x8(out_mc):
             # Whether the contraction writes x as bfp8: RFD4's batch under `pair_x8`, or one fold under `trimul_x8`
             # where the one-pass move back takes x into a bf16 pair (never T2CM, which reads bf16 only).
-            return _reblock.back_x8_ok(out_mc, batch) and (batch > 1 or (
-                not cm_on and large_seq and _TRIMUL_BACK_INTO and not _TRIMUL_RAW_CHANNEL_MOVES and not host_acc
+            return _reblock.back_x8_ok(out_mc, batch) and not cm_on and (batch > 1 or (
+                large_seq and _TRIMUL_BACK_INTO and not _TRIMUL_RAW_CHANNEL_MOVES and not host_acc
                 and not keep_chunks))
 
         def keeps_whole(xc, into):
@@ -12927,7 +12927,8 @@ class TriangleMultiplication(Module):
                             a_chunk, b_chunk,
                             compute_kernel_config=_trimul_bres_ckc(self.compute_kernel_config),
                             transpose_a=defer_a, transpose_b=defer_b, b8=lever("trimul_bres_b8"),
-                            rot=cm_rot, out_dtype=ttnn.bfloat8_b if x8(out_mc) else ttnn.bfloat16)
+                            rot=cm_rot, out_dtype=ttnn.bfloat8_b if x8(out_mc) else ttnn.bfloat16,
+                            res_a=bool(getattr(_bmm_res, "FORCE_RES_A", False)))
                     x_rot = x_chunk is not None and cm_rot(x_chunk)
                     if x_chunk is None:
                         # `program_config` is priced against an empty bank. An operand or the result

@@ -43,10 +43,7 @@ def _rel_rms(a: torch.Tensor, b: torch.Tensor) -> float:
 
 def _clear_caches():
     from tt_bio import bmm_res, pair_swiglu_ws, trimul_tail
-    trimul_tail._T1_CACHE.clear()
-    trimul_tail._T2_CACHE.clear()
-    if hasattr(trimul_tail, "_T2M_CACHE"):
-        trimul_tail._T2M_CACHE.clear()
+    trimul_tail._CACHE.clear()
     trimul_tail.T1_REFUSED.clear()
     bmm_res._CACHE.clear()
     pair_swiglu_ws._CACHE.clear()
@@ -89,12 +86,12 @@ def _measure_traced(dev, trunk, s, z, cond, masks, levers, reps: int, want_out: 
 
 
 def _set_fidelity(trunk, target: str, fid):
-    """Temporarily override fidelity on target subsystem ('t1', 't2', 'bmm', 'pair_relu', 'all_pair')."""
+    """Temporarily override fidelity on target subsystem ('t1', 'pair_relu', 'all_pair')."""
     from tt_bio.rfd4 import trunk as TR
     saved = []
     f_ckc = TR._with_fidelity(trunk.compute_kernel_config, fid)
-    for pu in trunk.pair_updates:
-        if target in ("t1", "t2", "bmm", "all_pair"):
+    for pu in trunk.pair_updates.values():
+        if target in ("t1", "all_pair"):
             for tri in (pu.tri_out, pu.tri_in):
                 saved.append((tri, "compute_kernel_config", tri.compute_kernel_config))
                 tri.compute_kernel_config = f_ckc
@@ -105,15 +102,27 @@ def _set_fidelity(trunk, target: str, fid):
 
 
 def _restore(saved):
-    for obj, attr, val in saved:
-        setattr(obj, attr, val)
+    for obj, attr, val in reversed(saved):
+        if isinstance(obj, dict):
+            obj[attr] = val
+        elif val is _MISSING:
+            delattr(obj, attr)
+        else:
+            setattr(obj, attr, val)
+
+
+_MISSING = object()
 
 
 def _apply_attrs(pairs):
     saved = []
     for obj, attr, val in pairs:
-        saved.append((obj, attr, getattr(obj, attr)))
-        setattr(obj, attr, val)
+        if isinstance(obj, dict):
+            saved.append((obj, attr, obj[attr]))
+            obj[attr] = val
+        else:
+            saved.append((obj, attr, getattr(obj, attr, _MISSING)))
+            setattr(obj, attr, val)
     return saved
 
 
@@ -148,22 +157,24 @@ def run_suite(dev, trunk, cfg, n: int, b: int, reps: int, out_path: Path):
                 saved.extend(_set_fidelity(trunk, fidel[0], fidel[1]))
             _clear_caches()
             t1_before = list(TT.T1_STATS)
+            t2cm_before = list(TT.T2CM_STATS)
             r, (ps, pz) = _measure_traced(dev, trunk, s, z, cond, masks, lev, reps, want_out=not abl)
             t1_delta = [TT.T1_STATS[0] - t1_before[0], TT.T1_STATS[1] - t1_before[1]]
+            t2cm_delta = [TT.T2CM_STATS[0] - t2cm_before[0], TT.T2CM_STATS[1] - t2cm_before[1]]
             sp = round(bms / r["ms_median"], 4)
             delta_ms = round(r["ms_median"] - bms, 3)
-            rec = {**r, "speedup": sp, "delta_ms": delta_ms, "t1_served_declined": t1_delta}
+            rec = {**r, "speedup": sp, "delta_ms": delta_ms, "t1_sd": t1_delta, "t2cm_sd": t2cm_delta}
             if not abl and pz is not None:
                 rec["z_rel_rms"] = round(_rel_rms(base_z, pz), 5)
                 rec["s_rel_rms"] = round(_rel_rms(base_s, ps), 5)
                 rec["exact"] = bool(torch.equal(base_z, pz) and torch.equal(base_s, ps))
             results["probes"][name] = rec
-            print(f"  {name:26s} {r['ms_median']:7.2f}ms ({delta_ms:+6.2f}ms, {sp:.4f}x) "
-                  f"t1={t1_delta} exact={rec.get('exact', '-')} zrms={rec.get('z_rel_rms', '-')} "
+            print(f"  {name:28s} {r['ms_median']:7.2f}ms ({delta_ms:+6.2f}ms, {sp:.4f}x) "
+                  f"t1={t1_delta} cm={t2cm_delta} exact={rec.get('exact', '-')} zrms={rec.get('z_rel_rms', '-')} "
                   f"clk={r['clk']['aiclk']}", flush=True)
         except Exception as e:
             results["probes"][name] = {"error": f"{type(e).__name__}: {e}"}
-            print(f"  {name:26s} ERROR: {type(e).__name__}: {e}", flush=True)
+            print(f"  {name:28s} ERROR: {type(e).__name__}: {e}", flush=True)
         finally:
             _restore(saved)
             _clear_caches()
@@ -171,42 +182,75 @@ def run_suite(dev, trunk, cfg, n: int, b: int, reps: int, out_path: Path):
     # 1. trimul_t1b8_near (critical for b64 / b16!)
     probe("t1b8_near", levers=base_levers | {"trimul_t1b8_near"})
 
-    # 2. Individual T1 Blackhole kernel opts (each tested standalone to avoid L1 refusal cascades)
-    for k, val in [
-        ("T1_WFL=1", (TT, "T1_WFL", 1)),
-        ("T1_PSIG_NOSTALL=1", (TT, "T1_PSIG_NOSTALL", True)),
-        ("T1_RR=1", (TT, "T1_RR", True)),
-        ("T1_Q_ORDER=4", (TT, "T1_Q_ORDER", 4)),
-        ("T1_H_OUTER=1", (TT, "T1_H_OUTER", True)),
-        ("T1_GATH_WR=1", (TT, "T1_GATH_WR", True)),
-        ("T1_LN_BATCH=1", (TT, "T1_LN_BATCH", True)),
-        ("T1_SPLIT=1", (TT, "T1_SPLIT", 1)),
-        ("T1_MCAST=1", (TT, "T1_MCAST", 1)),
-        ("T1_FGD=2", (TT, "T1_FGD", 2)),
-        ("T1_ZPRE=2", (TT, "T1_ZPRE", 2)),
-        ("T1_ROWS=16", (TT, "T1_ROWS", 16)),
-        ("T1_ROWS=4", (TT, "T1_ROWS", 4)),
-    ]:
-        probe(k, attrs=[val])
-
-    # 3. T2 opts + token opts
+    # 2. T2_BLOCK[(8,12)] SBW=4 (won -0.51 s/d bit-exact on WH!) + T2 opts + T2_PSIG + T1_STATS
+    probe("T2_SBW=4", attrs=[(TT.T2_BLOCK, (8, 12), (2, 12, 1, 2, 4))])
+    probe("T2_SBW=3", attrs=[(TT.T2_BLOCK, (8, 12), (2, 12, 1, 2, 3))])
+    probe("T2_SBW=2", attrs=[(TT.T2_BLOCK, (8, 12), (2, 12, 1, 2, 2))])
     probe("T2_LN_BATCH=1", attrs=[(TT, "T2_LN_BATCH", True)])
-    probe("T2_MCAST=1", attrs=[(TT, "T2_MCAST", True)])
-    probe("ADALN_PACKED_FUSED=1", attrs=[(TBF, "ADALN_PACKED_FUSED", True)])
+    probe("T2_SBW4+LN_BATCH", attrs=[(TT.T2_BLOCK, (8, 12), (2, 12, 1, 2, 4)), (TT, "T2_LN_BATCH", True)])
+    probe("t2_psig", levers=base_levers | {"trimul_t2_psig"})
+    probe("t2_psig+SBW4", levers=base_levers | {"trimul_t2_psig"},
+          attrs=[(TT.T2_BLOCK, (8, 12), (2, 12, 1, 2, 4))])
+    probe("t1_stats", levers=base_levers | {"trimul_t1_stats"})
+    probe("t1_stats+stats2", levers=base_levers | {"trimul_t1_stats", "trimul_t1_stats2"})
 
-    # 4. bmm_res plan probes (depth / a_depth / res_a)
-    probe("bmm_a_depth=4", attrs=[(bmm_res, "A_DEPTH", 4)])
-    probe("bmm_split=1_dep4", attrs=[(bmm_res, "FORCE_SPLIT", 1), (bmm_res, "FORCE_DEPTH", 4),
-                                     (bmm_res, "FORCE_BUDGET", 1200 * 1024)])
+    # 3. Batched T2CM (B > 1) — eliminates all 14 permute_back_pk calls!
+    probe("T2CM_BATCH_P1", attrs=[(TT, "T2CM_BATCH", True), (TT, "T2CM_MIN_P", 1)])
+    probe("T2CM_BATCH_P2", attrs=[(TT, "T2CM_BATCH", True), (TT, "T2CM_MIN_P", 2)])
+    probe("T2CM_BATCH_P1+SBW4", attrs=[(TT, "T2CM_BATCH", True), (TT, "T2CM_MIN_P", 1),
+                                       (TT.T2_BLOCK, (8, 12), (2, 12, 1, 2, 4))])
+    probe("T2CM_BATCH_P2+SBW4", attrs=[(TT, "T2CM_BATCH", True), (TT, "T2CM_MIN_P", 2),
+                                       (TT.T2_BLOCK, (8, 12), (2, 12, 1, 2, 4))])
+    if b in (64, 16):
+        probe("near+T2CM_P1+SBW4", levers=base_levers | {"trimul_t1b8_near"},
+              attrs=[(TT, "T2CM_BATCH", True), (TT, "T2CM_MIN_P", 1),
+                     (TT.T2_BLOCK, (8, 12), (2, 12, 1, 2, 4))])
+        probe("near+T2_SBW4", levers=base_levers | {"trimul_t1b8_near"},
+              attrs=[(TT.T2_BLOCK, (8, 12), (2, 12, 1, 2, 4))])
 
-    # 5. Fidelity probes (LoFi on pair_relu vs LoFi on all pair ops — measures both speed & numerics)
-    probe("pair_relu_LoFi", levers=base_levers - {"pair_block_hifi2"},
-          fidel=("pair_relu", ttnn.MathFidelity.LoFi))
-    probe("trimul_LoFi", levers=base_levers - {"trimul_gin_hifi2", "trimul_tail_hifi2"},
-          fidel=("t1", ttnn.MathFidelity.LoFi))
+    # 4. bmm_res probes (depth 4/8, a_depth, res_a, no_bres, no_read_rot)
+    probe("bmm_depth=4", attrs=[(bmm_res, "FORCE_SPLIT", 1), (bmm_res, "FORCE_DEPTH", 4),
+                                (bmm_res, "FORCE_BUDGET", 1200 * 1024)])
+    probe("bmm_depth=8", attrs=[(bmm_res, "FORCE_SPLIT", 1), (bmm_res, "FORCE_DEPTH", 8),
+                                (bmm_res, "FORCE_BUDGET", 1200 * 1024)])
+    probe("bmm_a_depth=4", attrs=[(bmm_res, "FORCE_SPLIT", 1), (bmm_res, "FORCE_A_DEPTH", 4),
+                                  (bmm_res, "FORCE_DEPTH", 4), (bmm_res, "FORCE_BUDGET", 1200 * 1024)])
+    probe("bmm_res_a=1", attrs=[(bmm_res, "FORCE_RES_A", True)])
+    probe("bmm_no_read_rot", attrs=[(bmm_res, "READ_ROT", False)])
+    probe("no_trimul_bres", levers=base_levers - {"trimul_bres"})
 
-    # 6. Stage ablations (only on primary cells 128:32 and 256:8)
+    # 5. Token linear (seq_linear untaped)
+    probe("SEQ_MM_UNTAPED=1", attrs=[(TBF, "SEQ_MM_UNTAPED", True)])
+
+    # 6. Individual T1 BH opts (only on primary cells 128:32 and 256:8 to save time)
     if (n, b) in ((128, 32), (256, 8)):
+        for k, val in [
+            ("T1_WFL=1", (TT, "T1_WFL", 1)),
+            ("T1_PSIG_NOSTALL=1", (TT, "T1_PSIG_NOSTALL", True)),
+            ("T1_RR=1", (TT, "T1_RR", True)),
+            ("T1_Q_ORDER=4", (TT, "T1_Q_ORDER", 4)),
+            ("T1_H_OUTER=1", (TT, "T1_H_OUTER", True)),
+            ("T1_GATH_WR=1", (TT, "T1_GATH_WR", True)),
+            ("T1_LN_BATCH=1", (TT, "T1_LN_BATCH", True)),
+            ("T1_SPLIT=1", (TT, "T1_SPLIT", 1)),
+            ("T1_MCAST=1", (TT, "T1_MCAST", 1)),
+            ("T1_FGD=2", (TT, "T1_FGD", 2)),
+            ("T1_ZPRE=2", (TT, "T1_ZPRE", 2)),
+            ("T1_ROWS=16", (TT, "T1_ROWS", 16)),
+            ("T1_ROWS=4", (TT, "T1_ROWS", 4)),
+        ]:
+            probe(k, attrs=[val])
+
+        # 7. Fidelity probes (LoFi speed & numerics on pair_relu / trimul)
+        probe("pair_relu_LoFi", levers=base_levers - {"pair_block_hifi2"},
+              fidel=("pair_relu", ttnn.MathFidelity.LoFi))
+        probe("trimul_LoFi", levers=base_levers - {"trimul_gin_hifi2", "trimul_tail_hifi2", "trimul_bres_hifi2"},
+              fidel=("t1", ttnn.MathFidelity.LoFi))
+        probe("all_pair_LoFi",
+              levers=base_levers - {"pair_block_hifi2", "trimul_gin_hifi2", "trimul_tail_hifi2", "trimul_bres_hifi2"},
+              fidel=("all_pair", ttnn.MathFidelity.LoFi))
+
+        # 8. Stage ablations
         for bit, lbl in [(1, "T1_ABL1_nomm"), (2, "T1_ABL2_nowr"), (4, "T1_ABL4_nord"), (8, "T1_ABL8_noln")]:
             probe(lbl, attrs=[(TT, "T1_ABL", bit)], abl=True)
         for bit, lbl in [(1, "T2_ABL1_nomm"), (2, "T2_ABL2_nowr"), (4, "T2_ABL4_nord"), (8, "T2_ABL8_noln")]:
@@ -229,7 +273,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--weights", required=True)
     ap.add_argument("--cases", default="128:32,256:8,128:64,256:16")
-    ap.add_argument("--reps", type=int, default=8)
+    ap.add_argument("--reps", type=int, default=12)
     ap.add_argument("--out-dir", required=True)
     a = ap.parse_args()
 

@@ -144,10 +144,14 @@ void kernel_main() {
     for (uint32_t u = first_unit; u < first_unit + num_units; ++u) {
         const uint32_t part = u % P;
         const uint32_t blk = u / P;
-        const uint32_t it = blk / St, jt = blk - (blk / St) * St;
+        const uint32_t b_idx = blk / StSt;
+        const uint32_t rem = blk - b_idx * StSt;
+        const uint32_t it_loc = rem / St, jt = rem - it_loc * St;
+        const uint32_t it = b_idx * St + it_loc;
         {
-            uint32_t page = it * St + jt, dst = stage;
-            uint32_t slot = page;   // T2_ROT: channel c's block slot, (it * St + jt + c) % StSt
+            const uint32_t b_base = b_idx * (Clt * 32 * StSt);
+            uint32_t page = b_base + it_loc * St + jt, dst = stage;
+            uint32_t slot = (it_loc * St + jt + (b_idx * Clt * 32) % StSt) % StSt;   // T2_ROT: channel c's block slot
             const uint32_t off = (part * R / 16) * 2 * FACE_BYTES + (part * R % 16) * FACE_ROW_BYTES;
             if constexpr (T2_SBIG) {
                 constexpr uint32_t NR = Clt * 32 * STAGE_TILE / (T2_SBIG ? T2_SBIG : 1);
@@ -156,7 +160,7 @@ void kernel_main() {
                 }
             }
             for (uint32_t c = 0; c < (T2_SBIG ? 0 : Clt * 32); ++c) {
-                const uint64_t a = sx.get_noc_addr(T2_ROT ? c * StSt + slot : page, off);
+                const uint64_t a = sx.get_noc_addr(T2_ROT ? b_base + c * StSt + slot : page, off);
                 if constexpr (T2_DMABL & 2) {
                     (void)a;
                 } else if constexpr (P == 1) {
