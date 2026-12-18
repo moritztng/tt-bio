@@ -138,11 +138,12 @@ def main():
     a = ap.parse_args()
 
     from tt_bio import tenstorrent as T
+    from tt_bio.rfd4 import engine as E
     from tt_bio.rfd4 import network as N
     from tt_bio.rfd4 import trunk as TR
 
     dev = T.get_device(trace=None)
-    state, config = N.load_checkpoint(a.weights)
+    state, config = N.load_checkpoint(E._resolve_weights(a.weights))
     cfg = config["nn"]
     trunk = TR.Trunk(T.WeightScope({k: v.float() for k, v in N._sub(state, "nn.").items()}),
                      TR.compute_kernel_config(), nlayers=cfg["nlayers"], n_heads=cfg["nheads"],
