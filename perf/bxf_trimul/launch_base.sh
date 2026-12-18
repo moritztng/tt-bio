@@ -41,6 +41,12 @@ case "$JOB" in
          echo "--- c=$c abl levers=$TT_BIO_LEVERS $(date -u +%FT%TZ)"
          $R perf/spd_trimul/in_t1.py --c $c --hidden $c --ns 512 --reps 10 --fid HiFi2 --w8 --set "$K" \
            --abl 639,527,112,116,624,559,543,591,1,2,4,16,32,64,512 --out $W/abl_c$c.jsonl; echo "rc=$?"; done;;
+  ws) # T1_WSTREAM (single-launch weight-streaming T1 via multicast): base, ws, base, ws; w8 and bf16 weights
+       K="T1_PSIG=1,T1_G8=1,T1_B8=1,T1_B8_IL16=1"
+       WFLAG="--w8"; [ "${W8:-1}" = 0 ] && WFLAG=""
+       for c in ${CZ:-448 512}; do export TT_BIO_LEVERS="$ESM"; [ "$c" != 256 ] && TT_BIO_LEVERS="$ESM+trimul_t1_c$c"
+         for k in ${ARMS:-0 1 0 1}; do echo "--- c=$c w8=${W8:-1} ws=$k $(date -u +%FT%TZ)"
+           $R perf/spd_trimul/in_t1.py --c $c --hidden $c --ns ${NS:-256,512} --reps 10 --fid HiFi2 $WFLAG --set "$K,T1_WSTREAM=$k"              --out $W/ws_c${c}_w${W8:-1}.jsonl; rc=$?; echo "rc=$rc"; done; done;;
   xn8) # T1_XN8 (xn stored bfp8 between channel-group launches): base, knob, base; each graded vs float64
        K="T1_PSIG=1,T1_G8=1,T1_B8=1,T1_B8_IL16=1"
        for c in ${CZ:-448}; do export TT_BIO_LEVERS="$ESM"; [ "$c" != 256 ] && TT_BIO_LEVERS="$ESM+trimul_t1_c$c"
