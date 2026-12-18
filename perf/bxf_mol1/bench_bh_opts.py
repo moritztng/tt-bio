@@ -73,7 +73,10 @@ for C, ncalls, use_ws in [(320, 1600, False), (448, 480, True)]:
             setattr(T, k, v)
         T.T1_WSTREAM = 1 if use_ws else 0
         try:
-            with TT.levers(frozenset({"trimul_t1_psig", "trimul_t1_fgate", "trimul_t1split", "trimul_t1_c448g2"} | ({"trimul_t1_wstream"} if use_ws else set()))):
+            levs = {"trimul_t1", "trimul_t1_w8", "trimul_t1b8", "trimul_t1g8", "trimul_t1_psig", "trimul_t1_fgate", "trimul_t1split", "trimul_t1_c448g2"}
+            if b8_near: levs.add("trimul_t1b8_near")
+            if use_ws: levs.add("trimul_t1_wstream")
+            with TT.levers(frozenset(levs)):
                 outs = T.fused_in_ln(x, ln_w, ln_b, wp_t, wg_t, wgo_t, ckc, GRID,
                                      b8=b8, g8=True, fg=True, sp=True, b8_near=b8_near)
             return outs
@@ -82,6 +85,9 @@ for C, ncalls, use_ws in [(320, 1600, False), (448, 480, True)]:
                 setattr(T, k, v)
 
     base_outs = run_t1(b8=True, b8_near=True)
+    if base_outs is None:
+        print(f"  C={C} BASE DECLINED why={T.t1_eligible(x, ln_w, ln_b, wp_t, wg_t, wgo_t, None)}", flush=True)
+        continue
     ttnn.synchronize_device(dev)
     ref_a = ttnn.to_torch(base_outs[0]).clone()
     ref_b = ttnn.to_torch(base_outs[1]).clone()
