@@ -1,6 +1,6 @@
 {
   "schema": 3,
-  "updated": "2026-12-17",
+  "updated": "2026-12-18",
   "title": "TT-Bio benchmarks: biomolecular structure prediction, design, binding affinity and docking on Tenstorrent hardware",
   "subtitle": "Nine structure-prediction models, four binder-design models, one binding-affinity model and one molecular-docking model at 512 residues, measured on Tenstorrent Blackhole and on NVIDIA H200, B200 and A100.",
   "notes": [
@@ -558,12 +558,12 @@
       "cells": {
         "p150a": {
           "status": "measured",
-          "s_per_fold": 17.003,
+          "s_per_fold": 17.344,
           "n": 4,
-          "spread_pct": 1.25,
+          "spread_pct": 3.37,
           "aiclk_mhz": 1350,
-          "versions": "tt-bio main a0e02dee4, ttnn 0.68.0, qb1 p150a card 0",
-          "when": "2026-12-17T07:16:29Z",
+          "versions": "tt-bio main 625f464b8, ttnn 0.68.0, qb1 p150a card 2",
+          "when": "2026-12-18T06:58:50Z",
           "parity": "Passes its release-gate accuracy check against the reference implementation on Blackhole, with an MSA (tt-bio 469ed1356)",
           "fast": {
             "s_per_fold": 16.772,
@@ -1348,12 +1348,12 @@
         "cells": {
           "p150a": {
             "status": "measured",
-            "s_per_fold": 3.138,
+            "s_per_fold": 3.064,
             "n": 4,
-            "spread_pct": 4.97,
+            "spread_pct": 3.52,
             "aiclk_mhz": 1350,
-            "versions": "tt-bio main 0d6c84895 + harness perf/bmk/design_cell.py (wk/bmk-tt), ttnn 0.68.0, qb1 p150a card 3",
-            "when": "2026-12-16T20:48:00Z",
+            "versions": "tt-bio main 625f464b8 + harness perf/bmk/design_cell.py (wk/bmk-tt), ttnn 0.68.0, qb1 p150a card 2",
+            "when": "2026-12-18T07:14:35Z",
             "parity": "Passes its release-gate accuracy check against the reference implementation on Blackhole (tt-bio 469ed1356)"
           },
           "h200": {
