@@ -243,10 +243,20 @@ def _worker_main(
     slot_size: int,
     nice: int,
     torch_threads: int,
+    sched_idle: bool = False,
 ) -> None:
     """Entry point for the spawned Boltz-2 host worker (CPU only, never imports ttnn)."""
     try:
-        if nice:
+        if sched_idle and hasattr(os, "SCHED_IDLE") and hasattr(os, "sched_setscheduler"):
+            try:
+                os.sched_setscheduler(0, os.SCHED_IDLE, os.sched_param(0))
+            except OSError:
+                if nice:
+                    try:
+                        os.nice(nice)
+                    except OSError:
+                        pass
+        elif nice:
             try:
                 os.nice(nice)
             except OSError:
@@ -254,6 +264,10 @@ def _worker_main(
         torch.set_grad_enabled(False)
         if torch_threads:
             torch.set_num_threads(torch_threads)
+            try:
+                torch.set_num_interop_threads(1)
+            except RuntimeError:
+                pass
 
         from tt_bio.data.featurizer import Boltz2Featurizer
         from tt_bio.data.mol import load_canonicals
@@ -383,7 +397,8 @@ class Boltz2HostProcess:
         n_slots: int = 2,
         slot_bytes: int = _DEFAULT_SLOT_BYTES,
         nice: int = 10,
-        torch_threads: int = 2,
+        torch_threads: int = 1,
+        sched_idle: bool = False,
     ) -> None:
         self._cfg = dict(cfg)
         self._n_slots = n_slots
@@ -407,24 +422,38 @@ class Boltz2HostProcess:
             "mol_dir": str(cfg["mol_dir"]),
             "msa_dir": str(cfg["msa_dir"]),
         }
-        # Ensure spawned child imports tt_bio from the exact same tree as the parent,
-        # even when the caller used sys.path.insert() without setting PYTHONPATH.
+        # Ensure spawned child imports tt_bio from the exact same tree as the parent
+        # and stays strictly single/low-thread with passive OMP (never competes for
+        # both hyperthreads of the chip's core pair).
         repo_root = str(Path(__file__).resolve().parents[1])
         old_pypath = os.environ.get("PYTHONPATH")
-        os.environ["PYTHONPATH"] = f"{repo_root}:{old_pypath}" if old_pypath else repo_root
+        n_omp = str(max(1, int(torch_threads or 1)))
+        child_env = {
+            "PYTHONPATH": f"{repo_root}:{old_pypath}" if old_pypath else repo_root,
+            "OMP_NUM_THREADS": n_omp,
+            "MKL_NUM_THREADS": n_omp,
+            "OPENBLAS_NUM_THREADS": n_omp,
+            "OMP_WAIT_POLICY": "PASSIVE",
+            "GOMP_SPINCOUNT": "0",
+            "KMP_BLOCKTIME": "0",
+            "NUMPY_MADVISE_HUGEPAGE": "0",
+        }
+        saved_env = {k: os.environ.get(k) for k in child_env}
+        os.environ.update(child_env)
         try:
             self._proc = ctx.Process(
                 target=_worker_main,
-                args=(child_conn, init_cfg, n_slots, slot_bytes, nice, torch_threads),
+                args=(child_conn, init_cfg, n_slots, slot_bytes, nice, torch_threads, sched_idle),
                 name="tt-bio-hostproc",
                 daemon=True,
             )
             self._proc.start()
         finally:
-            if old_pypath is None:
-                os.environ.pop("PYTHONPATH", None)
-            else:
-                os.environ["PYTHONPATH"] = old_pypath
+            for k, old_v in saved_env.items():
+                if old_v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = old_v
         child_conn.close()
 
         for s in self._slots:

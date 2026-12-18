@@ -52,6 +52,8 @@ def main() -> int:
     ap.add_argument("--timing-lock-mode", choices=("ex", "sh"), default="ex")
     ap.add_argument("--host-mode", choices=("thread", "process"), default="thread")
     ap.add_argument("--host-nice", type=int, default=10)
+    ap.add_argument("--host-threads", type=int, default=1)
+    ap.add_argument("--host-sched", choices=("other", "idle"), default="other")
     ap.add_argument("--work-dir", required=True)
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
@@ -79,6 +81,8 @@ def main() -> int:
         "width": a.width,
         "host_mode": a.host_mode,
         "host_nice": a.host_nice if a.host_mode == "process" else None,
+        "host_threads": a.host_threads if a.host_mode == "process" else None,
+        "host_sched": a.host_sched if a.host_mode == "process" else None,
         "warmup_target": a.warmup,
         "duration_target_s": a.duration_s,
         "omp": os.environ.get("OMP_NUM_THREADS"),
@@ -150,7 +154,12 @@ def main() -> int:
     if a.host_mode == "process":
         from tt_bio.hostproc import Boltz2HostProcess
 
-        host_proc = Boltz2HostProcess(cfg, nice=a.host_nice, torch_threads=a.threads)
+        host_proc = Boltz2HostProcess(
+            cfg,
+            nice=a.host_nice,
+            torch_threads=a.host_threads,
+            sched_idle=(a.host_sched == "idle"),
+        )
         rec["host_worker_pid"] = host_proc.worker_pid
         host = None
     else:
