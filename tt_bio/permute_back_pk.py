@@ -25,8 +25,8 @@ OUT_TILES = 16
 WB = 8
 # Units the writer holds and writes row by row across, so a core's consecutive writes go to WG different pages
 # (consecutive under ORD 1) instead of 32 to one bank. 1 = a unit at a time, WB per flush. Bit-identical. None = 4 on
-# Blackhole: the op -3.7 to -8.3 % at c320/c448, 256-1024, p300 AICLK 1175-1350 (mol1-bh-mulroof wg/); 8 was faster
-# at c320 but +6 % at c448 1024. Wormhole is unmeasured and keeps 1.
+# DRAM output (both Blackhole: -3.7 to -8.3 % at c320/c448, 256-1024, p300 AICLK 1175-1350, mol1-bh-mulroof wg/;
+# and Wormhole: 1.4619 -> 1.2539 ms at 352 b4 c256, AICLK 1000, -0.131 s/design, state/rfn/WH-FUSE.md); L1 output keeps 1.
 WG = None
 # Units run channel tile fastest. Channel tile slowest put a unit's 32 reads (stride N^2/1024 pages) and 32 writes
 # (stride N*H/1024) on 3 of Wormhole's 12 DRAM banks: 1.62 vs 1.48 ms at 512 c256, 6.18 vs 5.67 at 1024 (bpk8).
@@ -60,7 +60,7 @@ def permute_back_pk(x, out, grid, c_off=0):
     B, C, N, H = int(x.shape[0]), int(x.shape[1]), int(x.shape[2]), int(out.shape[3])
     St, CT, Ht = N // TILE, C // TILE, H // TILE
     l1_out = out.memory_config().buffer_type == ttnn.BufferType.L1
-    wg = WG if WG is not None else (1 if is_wormhole() or l1_out else 4)
+    wg = WG if WG is not None else (1 if l1_out else 4)
     rr = 1 if (not RR and WG is None and not is_wormhole() and l1_out) else RR
     # The accessor args differ by buffer type (DRAM / L1) and bank layout, so the memory configs are part of the key.
     key = (B, C, N, H, c_off, tuple(grid), str(x.dtype), str(out.dtype), str(x.memory_config()), str(out.memory_config()), ABL, OUT_TILES,
