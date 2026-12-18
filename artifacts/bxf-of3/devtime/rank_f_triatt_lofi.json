@@ -1,0 +1,25 @@
+{
+  "fast": true,
+  "warm_fold_s": 8.6588,
+  "replay_s": [
+    0.542,
+    0.542,
+    0.5436,
+    0.5426,
+    0.5419,
+    0.5422,
+    0.5429,
+    0.5424
+  ],
+  "replay_median_s": 0.5423,
+  "eager_sync_s": [
+    1.7539,
+    1.6402,
+    1.6409
+  ],
+  "eager_median_s": 1.6409,
+  "per_fold_trunk_device_s": 2.169,
+  "aiclk_median": 1337,
+  "aiclk_min": 1300,
+  "loadavg": 12.72119140625
+}
