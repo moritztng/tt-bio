@@ -19,6 +19,9 @@ export TT_METAL_WATCHER_DISABLE=1
 export OMP_NUM_THREADS=4
 export OPENBLAS_NUM_THREADS=4
 export MKL_NUM_THREADS=4
+# Both earlier attempts died on DeviceInUseError after the default 120 s lease wait: the booking
+# board is advisory and a fleet row can hold a chip it did not book. Wait the holder out instead.
+export TT_BIO_LEASE_TIMEOUT="${TT_BIO_LEASE_TIMEOUT:-1500}"
 
 stamp() { date -u +"%Y-%m-%dT%H:%M:%SZ"; }
 echo "$(stamp) === Grade 1 start host=$(hostname) card=$CARD sha=$(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null || echo synced) ==="
@@ -39,14 +42,23 @@ run_leg() {
     echo "$(stamp) [skip] $name already done"
     return 0
   fi
-  rm -rf "$dir"
   echo "$(stamp) [grade] $name seed=$seed"
   local -a hoc=()
   [ "$extra_flag" = "hoc" ] && hoc=(--heads-on-card)
-  timeout -s INT -k 60 600 env "${envs[@]}" "$PY" "$ROOT/perf/rfd4/fair/run.py" \
-    --spec "$SPEC256" --weights "$W" --part p300c-grade --shared-box --max-foreign-cores 64 --quiet-timeout 0 \
-    --batch 16 --lane-width 16 --batches 1 --max-attempts 2 --seed "$seed" "${hoc[@]}" --out "$dir"
-  touch "$dir/done"
+  local attempt
+  for attempt in 1 2 3; do
+    rm -rf "$dir"
+    if timeout -s INT -k 60 2100 env "${envs[@]}" "$PY" "$ROOT/perf/rfd4/fair/run.py" \
+      --spec "$SPEC256" --weights "$W" --part p300c-grade --shared-box --max-foreign-cores 64 --quiet-timeout 0 \
+      --batch 16 --lane-width 16 --batches 1 --max-attempts 2 --seed "$seed" "${hoc[@]}" --out "$dir"; then
+      touch "$dir/done"
+      return 0
+    fi
+    echo "$(stamp) [grade] $name attempt $attempt failed, retrying"
+    sleep 60
+  done
+  echo "$(stamp) [grade] $name GAVE UP after 3 attempts"
+  return 1
 }
 
 # Counterbalanced ABBA: 16 designs/leg x 2 seeds (1000, 1100) = 32 designs per arm
