@@ -7,10 +7,13 @@
 // CB, then written to DRAM. writer.cpp runs it for every channel tile, or under T1SPLIT for the odd ones while
 // reader.cpp runs it for the even ones from its own CBs: the tiles land in the same bytes either way.
 // SKIP: the ABL bits 32 (gather) and 64 (writes) of writer.cpp (ABL itself is a macro there). B8: bfp8 a / b, at IL 32
-// (whole tiles) or IL 8. A bfp8 tile keeps one exponent byte per face row, so an 8-row item owns 8 of a face's 16
+// (whole tiles), IL 16 or IL 8. A bfp8 tile keeps one exponent byte per face row, so an 8-row item owns 8 of a face's 16
 // exponent bytes, which DRAM cannot take alone (16 B write alignment). At IL 8 the item order pairs the two items of a
 // face pair (T1PAIR, unit.hpp), the first leaves its exponent bytes in a hold CB, and the second writes them for both:
 // 32 B a tile at offset (r0 / 16) * 32. Mantissas go as 128 B rows like bf16's 256 B.
+// At IL 16 there is nothing to pair: rows r0 .. r0 + 15 are exactly two whole faces, so the item owns 32 contiguous
+// exponent bytes at (r0 / 16) * 32 and their 512 mantissa bytes at EB + (r0 / 16) * 2 * FB8, one write each and no
+// hold CB. The staging is the IL 32 one with the destination row r0 + il instead of il.
 // GM (T1GMASK, trimul_tail.t1_fgate with a mask): a 0/1 pair mask folded into `a` by the gather, for the compute that
 // has no room for the multiply. `mask()` takes the unit's bf16 mask tile in this core's L1; a face row the mask zeroes
 // is then read from the mask tile's own row (16 zeros) instead of compute's tile, the same NOC traffic and no core
@@ -43,7 +46,8 @@ inline void transpose4(const uint32_t* w, uint32_t* out) {
 
 template <uint32_t NB, uint32_t IL, uint32_t SKIP, bool B8, bool GM = false>
 struct Gather {
-    static_assert(!B8 || IL == 32 || IL == 8, "bfp8 gathers whole tiles or paired 8-row items");
+    static_assert(!B8 || IL == 32 || IL == 16 || IL == 8,
+                  "bfp8 gathers whole tiles, 16-row face halves, or paired 8-row items");
     static constexpr uint32_t SB = B8 ? TB8 : TB;   // staged tile stride
     uint32_t stage0, hold0;
     bool dirty[2];
@@ -264,14 +268,17 @@ struct Gather {
                         noc_async_read_one_packet_with_state(zr >> il & 1u ? mr + FB : s0 + il * TB8 + FB8, d0 + FB8);
                     }
                 } else if constexpr (B8) {
+                    // IL 32 (r0 = 0) and IL 16 (r0 = 0 or 16): the item's rows fill whole faces of the staged tile,
+                    // so it shares no exponent byte with another item and needs no hold.
                     const uint32_t sf = (c >> 4) * 2, sr = c & 15;
                     volatile tt_l1_ptr uint8_t* se = reinterpret_cast<volatile tt_l1_ptr uint8_t*>(src);
                     volatile tt_l1_ptr uint8_t* de = reinterpret_cast<volatile tt_l1_ptr uint8_t*>(st);
-                    for (uint32_t il = 0; il < 32; ++il) {
-                        const uint32_t df = (il >> 4) * 2, dr = il & 15;
+                    for (uint32_t il = 0; il < IL; ++il) {
+                        const uint32_t r = r0 + il;
+                        const uint32_t df = (r >> 4) * 2, dr = r & 15;
                         const uint32_t s0 = src + il * TB8 + EB + sf * FB8 + sr * RB8;
                         const uint32_t d0 = st + EB + df * FB8 + dr * RB8;
-                        const uint32_t mr = face_row(mk0, il);
+                        const uint32_t mr = face_row(mk0, r);
                         noc_async_read_one_packet_with_state(zl >> il & 1u ? mr : s0, d0);
                         noc_async_read_one_packet_with_state(zr >> il & 1u ? mr + FB : s0 + FB8, d0 + FB8);
                         de[df * 16 + dr] = se[il * TB8 + sf * 16 + sr];
@@ -377,6 +384,11 @@ struct Gather {
                         const uint64_t dst = out.get_noc_addr(page, off);
                         noc_async_write(st + off, dst, 8 * RB8);
                         noc_async_write(st + off + FB8, dst + FB8, 8 * RB8);
+                    } else if constexpr (B8 && IL == 16) {
+                        // Two whole faces: 32 exponent bytes (32 B aligned) and their 512 mantissa bytes.
+                        const uint32_t eo = (r0 >> 4) * HB, mo = EB + (r0 >> 4) * 2 * FB8;
+                        noc_async_write(st + eo, out.get_noc_addr(page, eo), HB);
+                        noc_async_write(st + mo, out.get_noc_addr(page, mo), 2 * FB8);
                     } else if constexpr (B8) {
                         noc_async_write(st, out.get_noc_addr(page), TB8);
                     } else {

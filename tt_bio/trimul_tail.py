@@ -1976,6 +1976,7 @@ T1_LN_BATCH = False               # A/B knob: 4-row stage-major batched LayerNor
 T1_H_OUTER = False                # A/B knob: decode unit h outer (u -> b, h, xt, yt) for collision-free rr
 T1_GATH_WR = False                # A/B knob: dual-cmd-buf non-posted TRID=1 local L1 write gather
 T1_B8 = 0                         # bench knob: a and b as bfp8 (lever trimul_t1b8 in a model)
+T1_B8_IL16 = 0                    # bench knob: bfp8 a / b also at 16-row items (lever trimul_t1b8_il16)
 T1_C256 = 0                       # bench knob: the c_z 256 / 384 plans without their levers
 # Output tiles T1's writer gathers per read barrier (a divisor of 32) by plan key, where L1 holds the staging
 # (2 * NB tiles); else gin_moved's GIN_MOVE_NB. An int (bench knob) applies to every key. T1 at RFD4's key is bound by
@@ -2489,7 +2490,7 @@ def _build_t1(x, ln_w, ln_b, wpT, wgT, wgo, outs, grid, ckc, mask, eps, il, nb, 
 
 
 def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg, sp, pair, stats=None, mask01=False,
-                 b8_near=False):
+                 b8_near=False, b8_il16=False):
     """fused_in_ln's launches as a generator: yields nothing and returns when T1 does not take the call; else
     yields `g_out` first (allocated, filled as the groups run), then after each channel-group launch that
     launch's (a, b): the whole hidden's two tensors once, after the last group, or with `pair` (T1PAIR) the
@@ -2602,11 +2603,14 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
         grid = base_grid
         il = t1_rows(il, B * (S // TILE) ** 2, grid[0] * grid[1])
         grid = t1_grid(grid, B * (S // TILE) ** 2 * (32 // il))
-        # `il` is t1_rows' number, not the plan's: a (1, 32) plan whose units balance_split halves runs 16-row items, a
-        # width the bfp8 a / b path has no form for, so b8 goes quietly off and nothing counts the decline. Boltz-2 at
-        # 512 tokens on a 110-core p300c is exactly that case (256 units at 78 % balance, 512 halves at 93 %, il 32 ->
-        # 16) and trimul_t1b8 folds a byte-identical CIF there; it does engage at 256 and 640 tokens, split 1.
-        b8 = bool(b8 or T1_B8) and (il == 32 or il == 8 and t1_pair_free(B * (S // TILE) ** 2 * 4, grid[0] * grid[1], b8_near))
+        # `il` is t1_rows' number, not the plan's: a (1, 32) plan whose units balance_split halves runs 16-row items.
+        # Until trimul_t1b8_il16 that width had no form in the gather, so b8 went quietly off and nothing counted the
+        # decline. Boltz-2 at 512 tokens on a 110-core p300c is exactly that case (256 units at 78 % balance, 512
+        # halves at 93 %, il 32 -> 16) and trimul_t1b8 folds a byte-identical CIF there; it does engage at 256 and 640
+        # tokens, split 1. A 16-row item owns two whole faces of the output tile, so it needs neither the IL 8 path's
+        # exponent hold nor its face pairing (kernels/trimul_in_t1/gather.hpp): it is eligible wherever it is planned.
+        b8 = bool(b8 or T1_B8) and (il == 32 or il == 16 and bool(b8_il16 or T1_B8_IL16)
+                                    or il == 8 and t1_pair_free(B * (S // TILE) ** 2 * 4, grid[0] * grid[1], b8_near))
         fg = t1_fgate(pkey, mask, fg, mask01) and groups == 1
         l1_out = "" if T1_L1_OUTPUT == "auto" else T1_L1_OUTPUT
         # A binary mask may be folded after the multiply even with separate p and g.
@@ -2720,20 +2724,21 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
 
 
 def fused_in_ln(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask=None, eps=1e-5, b8=False, g8=False, fg=False,
-                sp=False, stats=None, mask01=False, b8_near=False):
+                sp=False, stats=None, mask01=False, b8_near=False, b8_il16=False):
     """`[a, b, g_out]` of the trimul input side from the raw pair `x`, one kernel:
     xn = layer_norm(x; ln_w, ln_b, eps), [a | b] = (xn @ wpT^T) * sigmoid(xn @ wgT^T), `a` times
     the pair mask when `mask` is given, both [B, C, S, S] (gin_moved's layout), and
     g_out = xn @ wgo as [*x.shape[:-1], N]. None when T1 is off or does not cover the call;
     nothing is allocated then. `x` is not touched. `b8` (or T1_B8) writes a and b as bfp8 (8-row items only where
-    `t1_pair_free` says so, `b8_near` its wider form), `g8` (or T1_G8) g_out
+    `t1_pair_free` says so, `b8_near` its wider form; 16-row items only under `b8_il16` / T1_B8_IL16), `g8` (or T1_G8) g_out
     at the T1_G8_KEYS (whole tiles: compute packs c_19 as bfp8, the writer moves 1088-byte pages), `fg` (or T1_FG)
     the gate fused in DST (t1_fgate; with a mask only under `mask01`, the caller's word that the mask holds nothing
     but 0 and 1), `sp` both data-movement cores gathering wherever it fits (T1_SPLIT).
     `stats`: x's row statistics from the kernel that wrote it, ROW_MAJOR float32 [B, S, S/32, 64] (per 32-row tile of
     x the 32 row means, then the 32 rsqrt(var + eps), biased variance at this `eps`); the layer_norm then only centres
     and scales."""
-    run = _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg, sp, False, stats, mask01, b8_near)
+    run = _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg, sp, False, stats, mask01,
+                       b8_near, b8_il16)
     gout = next(run, None)
     if gout is None:
         return None
@@ -2742,12 +2747,13 @@ def fused_in_ln(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask=None, eps=1e-5, b8
 
 
 def fused_in_ln_pairs(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask=None, eps=1e-5, b8=False, g8=False, fg=False,
-                      sp=False, stats=None, mask01=False, b8_near=False):
+                      sp=False, stats=None, mask01=False, b8_near=False, b8_il16=False):
     """T1 one channel group at a time (lever trimul_t1_gx): `(g_out, groups)` or None. `wpT` / `wgT` must be in
     t1_pair_rows order for this call's plan (`t1_plan(...)[0]` groups). `groups` yields each group's (a, b),
     [B, hidden / groups, S, S], in channel order; `g_out` is complete once the generator is exhausted. Each group
     computes exactly the tiles the whole-hidden launches compute for those channels, so a, b and g_out are
     bit-identical to fused_in_ln's, sliced. The point is DRAM: only one group's a and b need be live."""
-    run = _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg, sp, True, stats, mask01, b8_near)
+    run = _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg, sp, True, stats, mask01,
+                       b8_near, b8_il16)
     gout = next(run, None)
     return None if gout is None else (gout, run)
