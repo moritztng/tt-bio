@@ -82,6 +82,23 @@ def main():
             return r
         return w
 
+    class _Timed:
+        """Times a trunk sub-object's calls and forwards everything else to it.
+
+        `trunk.template` is an object the trunk also reaches into (`template.features`), so
+        replacing it with a bare function loses those attributes and the fold dies. This keeps
+        the object and only wraps the call."""
+
+        def __init__(self, name, obj):
+            object.__setattr__(self, "_obj", obj)
+            object.__setattr__(self, "_call", bracket(name, obj))
+
+        def __call__(self, *a, **kw):
+            return self._call(*a, **kw)
+
+        def __getattr__(self, k):
+            return getattr(object.__getattribute__(self, "_obj"), k)
+
     # module-level calls the serving path makes, resolved from globals at call time
     patched = []
     for mod, attr in ((W, "openfold3_host_inputs"), (W, "openfold3_device_fold"),
@@ -111,7 +128,7 @@ def main():
         m.fold = bracket("model.fold", saved_fold)
         state._openfold3_emit = bracket("_openfold3_emit", saved_emit)
         for x in trunk_parts:
-            setattr(trunk_obj, x, bracket(f"trunk.{x}", saved_part[x]))
+            setattr(trunk_obj, x, _Timed(f"trunk.{x}", saved_part[x]))
 
     def disarm():
         for mod, attr, orig in patched:
