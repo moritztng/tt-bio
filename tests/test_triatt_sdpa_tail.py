@@ -98,3 +98,18 @@ def test_v4_and_dataflow_defaults():
     assert "triatt_lofi_sn" not in boltz2.WH_LEVERS_NORMAL
     assert "triatt_lofi" not in boltz2.WH_LEVERS_NORMAL
 
+
+
+def test_core_groups_h4_odd_edge():
+    expected = {(10, 10): 25, (11, 10): 27, (13, 10): 32, (8, 9): 18}
+    for grid, n_exp in expected.items():
+        groups = ST.core_groups(grid, H=4)
+        assert len(groups) == n_exp
+        seen = set()
+        for coords in groups:
+            assert len(coords) == 4
+            for x, y in coords:
+                assert 0 <= x < grid[0] and 0 <= y < grid[1]
+                assert (x, y) not in seen
+                seen.add((x, y))
+        assert len(seen) == 4 * n_exp
