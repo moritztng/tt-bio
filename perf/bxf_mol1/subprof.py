@@ -32,7 +32,7 @@ TT_BIO_MODULES = (
     "tt_bio.trimul_tail", "tt_bio.trimul_fused", "tt_bio.bmm_res", "tt_bio.pair_ln",
     "tt_bio.triatt_ln", "tt_bio.triatt_sdpa_tail", "tt_bio.fused_sdpa",
     "tt_bio.pair_swiglu_ws", "tt_bio.pair_mm", "tt_bio.back_ln", "tt_bio.col_mix",
-    "tt_bio.dit_pair_bias", "tt_bio.outer_residual",
+    "tt_bio.dit_pair_bias", "tt_bio.outer_residual", "tt_bio.reblock_permute",
 )
 
 
