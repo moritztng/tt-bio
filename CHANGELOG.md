@@ -6,6 +6,12 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
 ## [Unreleased]
 
 ### Changed
+- **RFD4 designs are faster on Wormhole.** The triangle multiplication's output kernel now restores channel-last
+  order itself instead of running a separate move program when several designs share a batch, and its LayerNorms
+  run in the math unit's accumulator (`trimul_t2pk`, `trimul_ln_fused`). Four 336-token designs take 18.77 s each
+  instead of 19.57 s (1.042x at 1000 MHz) and a single 336-token design 23.65 s instead of 24.16 s. The binder
+  grade passes at batch 4; `TT_BIO_LEVERS=-trimul_ln_fused` gives structures bit-identical to the previous release
+  ([details](docs/tuning-flags.md#tt_bio_levers)).
 - **Boltz-2 folds 16 or more structures at a time faster on Blackhole.** A batch of 16 or more now runs its
   diffusion as two half-batches in lockstep, so one half computes on the chip while the other half's sampler
   runs on the host: 0.064 s a fold, with bit-identical structures. Smaller batches are unchanged.
