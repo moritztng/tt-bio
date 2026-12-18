@@ -106,7 +106,7 @@ V6_EXTRA_LEVERS = (
 def _build_v6_trunk(state_nn, cfg):
     from tt_bio import tenstorrent as T
     from tt_bio.rfd4 import trunk as TR
-    os.environ["TT_BIO_RFD4_LEVERS"] = ",".join(f"+{x}" for x in V6_EXTRA_LEVERS)
+    os.environ["TT_BIO_LEVERS"] = ",".join(f"+{x}" for x in V6_EXTRA_LEVERS)
     levs = TR.mode_levers(False)
     tr = TR.Trunk(
         T.WeightScope(dict(state_nn)),
@@ -217,8 +217,10 @@ def run_part1_breakdown(dev, trunk, levs, cfg, n: int, b: int, out_path: Path):
     try:
         _clear_caches()
         wrap(TT, "fused_in_ln", "T1_fused_in_ln")
+        wrap(TT, "fused_in_ln_pairs", "T1_fused_in_ln_pairs")
         wrap(bmm_res, "matmul", "bmm_res")
         wrap(TT, "fused_tail_ln", "T2_fused_tail_ln")
+        wrap(TT, "fused_tail_ln_cm", "T2_fused_tail_ln_cm")
         wrap(pair_swiglu_ws, "pair_relu", "pair_relu_lofi")
         wrap(outer_residual, "outer_residual", "outer_residual")
         wrap(TR, "_tok_min_mm_linear", _minmm_label)
