@@ -32,6 +32,9 @@ def main():
     ap.add_argument("--fast", action="store_true")
     ap.add_argument("--out", required=True, type=Path)
     ap.add_argument("--tree", type=Path, default=None)
+    ap.add_argument("--steps", type=int, default=None,
+                    help="rollout steps; a SHORT rollout is the control that separates a wiring "
+                         "defect from 200 steps of chaotic amplification")
     a = ap.parse_args()
     global TREE
     TREE = (a.tree or TREE).resolve()
@@ -67,7 +70,7 @@ def main():
     roll = {k: kw.pop(k) for k in ("no_rollout_steps", "seed", "no_samples",
                                    "max_parallel_samples", "distogram") if k in kw}
     kw.pop("progress_fn", None)
-    steps, seed = roll["no_rollout_steps"], roll["seed"]
+    steps, seed = a.steps or roll["no_rollout_steps"], roll["seed"]
 
     t0 = time.perf_counter()
     single = orig(m, no_rollout_steps=steps, seed=seed, no_samples=1, **kw)
