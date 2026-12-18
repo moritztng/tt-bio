@@ -143,6 +143,62 @@ class OF3SampleDiffusion:
             dtype = self._act_dtype
         return ttnn.from_torch(x, layout=layout, device=self.device, dtype=dtype)
 
+    def _member_invariants(self, si_trunk_dev, si_input_dev, zij_trunk_dev, relpos_dev,
+                           pair_mask_dev, cl0_dev, plm0_dev, atom_mask_col_dev,
+                           atom_mask_col_na_dev, enc_mask_bias, enc_pair_mask,
+                           atom_to_token_mean_tt, npe_zij_mask, n_token, n_tok_pad):
+        """One member's rollout invariants: the fp32-diffusion casts and the conditioned pair.
+
+        Only the single conditioning branch and the atom-level legs see the noise level. The
+        pair branch, its fp32 cast, and every value downstream that is a pure function of
+        (zij, cl0, plm0, si_trunk) are the same on all 200 steps, so they are built once --
+        once per MEMBER, since across targets none of them is shared.
+
+        A single fold has one member and a batched fold has B, and both have to cross the
+        fp32-diffusion boundary the same way; carving this out keeps one definition of the cast
+        set and of the pair branch instead of a second copy on the batched path. The two token
+        masks are not here: the token DiT runs once over the member stack, so they are shared
+        and the caller casts them.
+
+        Returns the cast tensors the step loop still reads plus ``zij_pad``, the conditioned
+        pair at the token bucket. Every returned tensor belongs to the caller.
+        """
+        pair_inputs = (zij_trunk_dev, relpos_dev)
+        if self._act_dtype != ttnn.bfloat16:
+            _c = self.to_act_dtype
+            si_trunk_dev, si_input_dev = _c(si_trunk_dev), _c(si_input_dev)
+            zij_trunk_dev, relpos_dev = _c(zij_trunk_dev), _c(relpos_dev)
+            cl0_dev, plm0_dev = _c(cl0_dev), _c(plm0_dev)
+            atom_mask_col_dev = _c(atom_mask_col_dev)
+            atom_mask_col_na_dev = _c(atom_mask_col_na_dev)
+            enc_mask_bias, enc_pair_mask = _c(enc_mask_bias), _c(enc_pair_mask)
+            atom_to_token_mean_tt = _c(atom_to_token_mean_tt)
+            npe_zij_mask = _c(npe_zij_mask)
+        zij_dev = self.dc.pair(zij_trunk_dev, relpos_dev, pair_mask_dev)
+        # The pair branch is their only reader, so its fp32 casts go now rather than riding the
+        # whole rollout beside the conditioned pair: 2.7 GB at 1536 tokens, where this chip
+        # refused the next pair op. The caller's bf16 originals are the caller's.
+        for t, orig in zip((zij_trunk_dev, relpos_dev), pair_inputs):
+            if t is not orig:
+                ttnn.deallocate(t)
+        n_pair = int(zij_dev.shape[1])
+        if n_pair != n_token:
+            # The pair came in at the token bucket (already n_tok_pad wide): zero its pad, which
+            # is what padding the n_token result would have left there.
+            zij_dev = ttnn.multiply_(zij_dev, pair_mask_dev if self._act_dtype == ttnn.bfloat16
+                                     else self.to_act_dtype(pair_mask_dev))
+        zij_pad = pad_dim(zij_dev, self._act_dtype, n_pair, n_tok_pad, dims=2)
+        if zij_pad is not zij_dev:
+            ttnn.deallocate(zij_dev)
+        dram_peak("of3 sampler: conditioning pair built")
+        return {"si_trunk_dev": si_trunk_dev, "si_input_dev": si_input_dev,
+                "cl0_dev": cl0_dev, "plm0_dev": plm0_dev,
+                "atom_mask_col_dev": atom_mask_col_dev,
+                "atom_mask_col_na_dev": atom_mask_col_na_dev,
+                "enc_mask_bias": enc_mask_bias, "enc_pair_mask": enc_pair_mask,
+                "atom_to_token_mean_tt": atom_to_token_mean_tt,
+                "npe_zij_mask": npe_zij_mask, "zij_pad": zij_pad}
+
     @serial_host()  # the per-step host math (augmentation, EDM step) is atom-sized
     def __call__(self, xl_init_dev, si_trunk_dev, si_input_dev, zij_trunk_dev, relpos_dev,
                  token_mask_dev, pair_mask_dev, tok_mask_dev, cl0_dev, plm0_dev,
@@ -168,47 +224,30 @@ class OF3SampleDiffusion:
             xl_init_dev, rots_list, trans_list, noise_list = (
                 [xl_init_dev], [rots_list], [trans_list], [noise_list])
         S = len(xl_init_dev)
-        pair_inputs = (zij_trunk_dev, relpos_dev)
+        inv = self._member_invariants(
+            si_trunk_dev, si_input_dev, zij_trunk_dev, relpos_dev, pair_mask_dev,
+            cl0_dev, plm0_dev, atom_mask_col_dev, atom_mask_col_na_dev,
+            enc_mask_bias, enc_pair_mask, atom_to_token_mean_tt, npe_zij_mask,
+            n_token, n_tok_pad)
+        si_trunk_dev, si_input_dev = inv["si_trunk_dev"], inv["si_input_dev"]
+        cl0_dev, plm0_dev = inv["cl0_dev"], inv["plm0_dev"]
+        atom_mask_col_dev = inv["atom_mask_col_dev"]
+        atom_mask_col_na_dev = inv["atom_mask_col_na_dev"]
+        enc_mask_bias, enc_pair_mask = inv["enc_mask_bias"], inv["enc_pair_mask"]
+        atom_to_token_mean_tt = inv["atom_to_token_mean_tt"]
+        npe_zij_mask = inv["npe_zij_mask"]
+        zij_pad = inv["zij_pad"]
+        # The two token masks are shared across the members a batched rollout carries, so they
+        # are cast here and not inside the per-member invariants.
         if self._act_dtype != ttnn.bfloat16:
-            _c = self.to_act_dtype
-            si_trunk_dev, si_input_dev = _c(si_trunk_dev), _c(si_input_dev)
-            zij_trunk_dev, relpos_dev = _c(zij_trunk_dev), _c(relpos_dev)
-            cl0_dev, plm0_dev = _c(cl0_dev), _c(plm0_dev)
-            atom_mask_col_dev = _c(atom_mask_col_dev)
-            atom_mask_col_na_dev = _c(atom_mask_col_na_dev)
-            enc_mask_bias, enc_pair_mask = _c(enc_mask_bias), _c(enc_pair_mask)
-            token_mask_pad_tt = _c(token_mask_pad_tt)
-            tok_mask_col_pad_tt = _c(tok_mask_col_pad_tt)
-            atom_to_token_mean_tt = _c(atom_to_token_mean_tt)
-            npe_zij_mask = _c(npe_zij_mask)
+            token_mask_pad_tt = self.to_act_dtype(token_mask_pad_tt)
+            tok_mask_col_pad_tt = self.to_act_dtype(tok_mask_col_pad_tt)
 
         atom_mask_host = ttnn.to_torch(atom_mask_col_na_dev).float().reshape(n_atom)  # [n_atom]
         xl_host = torch.stack([ttnn.to_torch(x).float().reshape(n_atom, 3)
                                for x in xl_init_dev])                            # [S, n_atom, 3]
 
-        # Loop invariants. Only the single conditioning branch and the atom-level legs see
-        # the noise level; the pair branch, its fp32 cast, and every value downstream that
-        # is a pure function of (zij, cl0, plm0, si_trunk) are the same on all 200 steps.
-        # inv_cache holds the deep ones (the DiT per-block pair bias); it owns them, so no
-        # consumer deallocates a cached tensor. Freed together after the loop.
-        zij_dev = self.dc.pair(zij_trunk_dev, relpos_dev, pair_mask_dev)
-        # The pair branch is their only reader, so its fp32 casts go now rather than riding the
-        # whole rollout beside the conditioned pair: 2.7 GB at 1536 tokens, where this chip
-        # refused the next pair op. The caller's bf16 originals are the caller's.
-        for t, orig in zip((zij_trunk_dev, relpos_dev), pair_inputs):
-            if t is not orig:
-                ttnn.deallocate(t)
-        n_pair = int(zij_dev.shape[1])
-        if n_pair != n_token:
-            # The pair came in at the token bucket (already n_tok_pad wide): zero its pad, which
-            # is what padding the n_token result would have left there.
-            zij_dev = ttnn.multiply_(zij_dev, pair_mask_dev if self._act_dtype == ttnn.bfloat16
-                                     else self.to_act_dtype(pair_mask_dev))
-        zij_pad = pad_dim(zij_dev, self._act_dtype, n_pair, n_tok_pad, dims=2)
-        if zij_pad is not zij_dev:
-            ttnn.deallocate(zij_dev)
         inv_cache: dict = {}
-        dram_peak("of3 sampler: conditioning pair built")
         width = resolve_sample_chunk_width(S, max_parallel_samples)
 
         dm_args = (si_trunk_dev, None, zij_pad, cl0_dev, plm0_dev, None, None,
