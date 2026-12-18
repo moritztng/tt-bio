@@ -76,13 +76,13 @@ def _free_trunk(trunk, dev):
         trunk.release_traces(dev)
     except Exception:
         pass
-    for t in trunk.device_weights():
-        if t.is_allocated():
+    for t in trunk.device_weights().values():
+        if hasattr(t, "is_allocated") and t.is_allocated():
             ttnn.deallocate(t)
     cached = getattr(trunk, "_masks", None)
     if cached is not None:
         for t in cached[2]:
-            if t is not None and t.is_allocated():
+            if t is not None and hasattr(t, "is_allocated") and t.is_allocated():
                 ttnn.deallocate(t)
         trunk._masks = None
     gc.collect()
@@ -403,8 +403,19 @@ def run_ab(a, dev, state_nn, cfg, TR, T):
                 rec["trace"] = tr_res
 
             results[name] = rec
-            print(f"[ab] done arm={name} eager={med:.2f}ms"
-                  + (f" trace={rec['trace'].get('wall_ms')}ms" if do_trace else ""), flush=True)
+            print(
+                f"[ab] done arm={name} eager={med:.2f}ms"
+                + (f" ({rec['delta_s_per_design']:+.3f}s/d)" if "delta_s_per_design" in rec else "")
+                + (f" trace={rec['trace'].get('wall_ms')}ms" if do_trace else "")
+                + f" bit_exact={rec['diff_vs_base']['bit_exact']} rel_l2={rec['diff_vs_base']['rel_l2']}",
+                flush=True,
+            )
+            Path(a.out).parent.mkdir(parents=True, exist_ok=True)
+            Path(a.out).write_text(json.dumps({
+                "mode": "ab", "partial": True,
+                "n": a.n, "real": a.real, "batch": a.batch, "depth": a.depth, "reps": a.reps,
+                "arms": results,
+            }, indent=1))
         except Exception as exc:  # noqa: BLE001
             results[name] = {"levers": lev, "error": repr(exc)[:400]}
             print(f"[ab] ERROR arm={name}: {exc!r}", flush=True)
