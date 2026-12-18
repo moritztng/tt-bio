@@ -109,6 +109,12 @@ def main():
                     help="one lever (or a comma-separated stack) A/B'd against the default set at --pack")
     ap.add_argument("--pack", default="page", choices=sorted(PACKS),
                     help="the packing every arm of an --ab-lever or --lever-legs run uses")
+    ap.add_argument("--width-legs", default=None,
+                    help="one leg per sample width (comma-separated, `auto` allowed), every leg handing all "
+                         "--designs designs to ONE design() call so the engine chooses lanes. `auto` is "
+                         "engine.auto_width, which prices T1 at the fixed 1 GiB _TRIMUL_INPROJ_FUSED_BYTES "
+                         "while _t1_in itself gates on _t1_cap (max(1 GiB, DRAM/3)), so a wider width may "
+                         "still keep the fused route. Each leg records whether it did.")
     ap.add_argument("--lever-legs", default=None,
                     help="screen several levers in ONE process at --pack: legs separated by ;, a stack "
                          "inside a leg by , . Leg 0 is the default set. One engine build and one "
@@ -120,6 +126,9 @@ def main():
             sys.exit(f"{sorted(set(names) & BUILD_TIME_LEVERS)} is read when the trunk is built; "
                      f"A/B it with two TT_BIO_LEVERS processes, not two legs")
         legs = [("off", *PACKS[a.pack], ()), ("+" + "+".join(names), *PACKS[a.pack], names)]
+    elif a.width_legs:
+        widths_asked = [w.strip() for w in a.width_legs.split(",") if w.strip()]
+        legs = [(f"w{w}", a.designs, False, ()) for w in widths_asked]
     elif a.lever_legs:
         stacks = [tuple(n for n in part.split(",") if n) for part in a.lever_legs.split(";") if part.strip()]
         bad = sorted({n for st in stacks for n in st} & BUILD_TIME_LEVERS)
@@ -188,11 +197,20 @@ def main():
     res["model_init_s"] = round(time.perf_counter() - t, 3)
     res["nsteps"] = engine.spec.nsteps
 
-    def run_leg(tag, per_call, hoc, extra, rep, seed, tagdir):
+    def t1_counts():
+        """(taken, declined, why) of the fused T1 in-projection route so far this process."""
+        tt1 = T._trimul_tail
+        return list(tt1.T1_STATS), dict(tt1.T1_WHY)
+
+    def run_leg(tag, per_call, hoc, extra, rep, seed, tagdir, width=None):
         engine.heads_on_card = hoc
+        saved_width = engine.max_parallel_samples
+        if width is not None:
+            engine.max_parallel_samples = width
         saved_levers = engine.trunk._levers
         engine.trunk._levers = frozenset(saved_levers | set(extra))
         before = engine.trunk.counted["passes"]
+        t1_before, why_before = t1_counts()
         reach.clear()
         card_s.clear()
         paths, widths = [], []
@@ -206,7 +224,13 @@ def main():
         cs = clk.summary().get(0) or {}
         pw = sorted(clk.power.get(0) or [])
         engine.trunk._levers = saved_levers
+        engine.max_parallel_samples = saved_width
+        t1_after, why_after = t1_counts()
         row = {"rep": rep, "leg": tag, "per_call": per_call, "heads_on_card": hoc,
+               "sample_width": width,
+               "t1_taken": t1_after[0] - t1_before[0], "t1_declined": t1_after[1] - t1_before[1],
+               "t1_why": {k: v - why_before.get(k, 0) for k, v in why_after.items()
+                          if v - why_before.get(k, 0)},
                "extra_levers": list(extra),
                "extra_levers_read": {n: reach.get(n, 0) for n in extra},
                "wall_s": round(wall, 3), "s_per_design": round(wall / a.designs, 4),
@@ -226,8 +250,15 @@ def main():
             res["errors"].append(f"rep {rep} leg {tag}: {len(paths)} designs written, want {a.designs}")
         return row, paths
 
+    def leg_width(tag):
+        """The sample width a `--width-legs` leg asks for; None (the engine's own) everywhere else."""
+        if not a.width_legs or not tag.startswith("w"):
+            return None
+        return None if tag == "wauto" else int(tag[1:])
+
     for tag, per_call, hoc, extra in legs:               # one warm-up a leg pays its compile
-        row, _ = run_leg(tag, per_call, hoc, extra, -1, SEED + 1000, work / "warm" / tag)
+        row, _ = run_leg(tag, per_call, hoc, extra, -1, SEED + 1000, work / "warm" / tag,
+                         width=leg_width(tag))
         res["warmup"].append(row)
         print(json.dumps({"kind": "warmup", **row}), flush=True)
 
@@ -236,7 +267,8 @@ def main():
         order = legs if rep % 2 == 0 else legs[::-1]
         written = {}
         for tag, per_call, hoc, extra in order:
-            row, paths = run_leg(tag, per_call, hoc, extra, rep, SEED, work / f"r{rep}" / tag)
+            row, paths = run_leg(tag, per_call, hoc, extra, rep, SEED, work / f"r{rep}" / tag,
+                                 width=leg_width(tag))
             written[tag] = (row, paths)
         ref = written[base][1]
         for tag, (row, paths) in written.items():
@@ -282,6 +314,8 @@ def main():
                 "passes_per_design": sorted({r["passes_per_design"] for r in per}),
                 "widths": sorted({w for r in per for w in r["widths"]}),
                 "extra_levers_read": per[-1].get("extra_levers_read", {}),
+                "t1_taken": per[-1].get("t1_taken"), "t1_declined": per[-1].get("t1_declined"),
+                "t1_why": per[-1].get("t1_why"),
                 "vs_base": [r["vs_base"] for r in per if "vs_base" in r][-1:],
             }
         res["summary"] = summary
