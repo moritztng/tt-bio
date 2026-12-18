@@ -73,11 +73,20 @@ void kernel_main() {
         const uint32_t wg = get_write_ptr(cb_g);
         const uint32_t wb = get_write_ptr(cb_b);
         j = bshift;
+#ifdef PACKED_GB
+        const uint32_t gb_base = r * (2 * KT) + k_start;
+        for (uint32_t k = 0; k < KT_LOCAL; ++k) {
+            noc_async_read_page(gb_base + j, g, wg + j * tb_g);
+            noc_async_read_page(gb_base + KT + j, g, wb + j * tb_b);
+            if (++j == KT_LOCAL) j = 0;
+        }
+#else
         for (uint32_t k = 0; k < KT_LOCAL; ++k) {
             noc_async_read_page(row_base + j, g, wg + j * tb_g);
             noc_async_read_page(row_base + j, b, wb + j * tb_b);
             if (++j == KT_LOCAL) j = 0;
         }
+#endif
         noc_async_read_barrier();
         cb_push_back(cb_g, KT_LOCAL);
         cb_push_back(cb_b, KT_LOCAL);

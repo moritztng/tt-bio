@@ -371,7 +371,27 @@ class AdaptiveNorm(_TokLinMixin, Module):
         self.gamma_b = self.torch_to_tt("to_gamma.0.bias", transform=lambda x: x, dtype=self.dtype)
         from . import trunk_bias_fused as _tbf
         c_out = int(self.weights["to_gamma.0.weight"].shape[0])
-        if ((_tbf.ADALN_PACKED_FUSED or lever("tok_adaln_packed"))
+        self._rms_adaln_packed = bool(
+            lever("tok_rms_adaln_packed") and not ops.taping()
+            and self.dtype == ttnn.bfloat16 and c_out % 32 == 0 and c_out <= 1024
+        )
+        if self._rms_adaln_packed:
+            self.gb_w = self.torch_to_tt(
+                "to_gamma.0.weight",
+                transform=lambda m: torch.cat(
+                    [(m.float() * w).t(), (self.weights["to_beta.weight"].float() * w).t()],
+                    dim=1,
+                ),
+                dtype=wd,
+            )
+            self.gb_b = self.torch_to_tt(
+                "to_gamma.0.bias",
+                transform=lambda b: torch.cat([b.float(), torch.zeros_like(b.float())], dim=0),
+                dtype=self.dtype,
+            )
+            self.gamma_w = None
+            self.beta_w = None
+        elif ((_tbf.ADALN_PACKED_FUSED or lever("tok_adaln_packed"))
                 and self.dtype == ttnn.bfloat16 and c_out % 32 == 0 and c_out <= 1536):
             self.gb_w = self.torch_to_tt(
                 "to_gamma.0.weight",
@@ -381,10 +401,12 @@ class AdaptiveNorm(_TokLinMixin, Module):
                 ),
                 dtype=wd,
             )
+            self.gb_b = None
             self.gamma_w = None
             self.beta_w = None
         else:
             self.gb_w = None
+            self.gb_b = None
             self.gamma_w = self.torch_to_tt("to_gamma.0.weight", transform=lambda m: (m.float() * w).t(),
                                             dtype=wd)
             self.beta_w = self.torch_to_tt("to_beta.weight", transform=lambda m: (m.float() * w).t(), dtype=wd)
@@ -395,6 +417,33 @@ class AdaptiveNorm(_TokLinMixin, Module):
         own = cn is None
         if own:
             cn = _rms(cond, None, ckc)
+        if self._rms_adaln_packed:
+            from .. import rms_adaln as _RA
+            gb = self._lin(cn, self.gb_w, bias=self.gb_b, dtype=self.dtype,
+                           compute_kernel_config=self.mm_ckc)
+            if own:
+                ttnn.deallocate(cn)
+            out = _RA.rms_adaln_packed(x, gb, EPS)
+            if out is not None:
+                ttnn.deallocate(gb)
+                return _mul_mask(out, mask)
+            sx = [int(d) for d in gb.shape]
+            c = sx[-1] // 2
+            beg0, end0 = [0] * len(sx), list(sx); end0[-1] = c
+            beg1, end1 = [0] * len(sx), list(sx); beg1[-1] = c
+            g_pre = ttnn.slice(gb, beg0, end0)
+            beta = ttnn.slice(gb, beg1, end1)
+            ttnn.deallocate(gb)
+            xn = _rms(x, None, ckc)
+            gamma = ttnn.sigmoid(g_pre)
+            ttnn.deallocate(g_pre)
+            prod = ttnn.multiply(xn, gamma)
+            ttnn.deallocate(xn)
+            ttnn.deallocate(gamma)
+            out = ttnn.add(prod, beta)
+            ttnn.deallocate(prod)
+            ttnn.deallocate(beta)
+            return _mul_mask(out, mask)
         if self.gb_w is not None:
             from . import trunk_bias_fused as _tbf
             gb = self._lin(cn, self.gb_w, dtype=self.dtype, compute_kernel_config=self.mm_ckc)
@@ -462,7 +511,7 @@ class AdaptiveNorm(_TokLinMixin, Module):
             ttnn.deallocate(prod)
             ttnn.deallocate(beta)
             return _mul_mask(out, mask)
-        if lever("tok_rms_adaln") and not ops.taping() and mask is None:
+        if lever("tok_rms_adaln") and not ops.taping():
             from .. import rms_adaln as _RA
             g_pre = self._lin(cn, self.gamma_w, bias=self.gamma_b, dtype=self.dtype,
                               compute_kernel_config=self.mm_ckc)
@@ -473,7 +522,7 @@ class AdaptiveNorm(_TokLinMixin, Module):
             if out is not None:
                 ttnn.deallocate(g_pre)
                 ttnn.deallocate(beta)
-                return out
+                return _mul_mask(out, mask)
             xn = _rms(x, None, ckc)
             gamma = ttnn.sigmoid(g_pre)
             ttnn.deallocate(g_pre)
@@ -483,7 +532,7 @@ class AdaptiveNorm(_TokLinMixin, Module):
             out = ttnn.add(prod, beta)
             ttnn.deallocate(prod)
             ttnn.deallocate(beta)
-            return out
+            return _mul_mask(out, mask)
         xn = _rms(x, None, ckc)
         gamma = self._lin(cn, self.gamma_w, bias=self.gamma_b, dtype=self.dtype, activation="sigmoid",
                           compute_kernel_config=self.mm_ckc)
@@ -772,7 +821,8 @@ class PairBiasAttention(_TokLinMixin, Module):
                 ttnn.deallocate(t)
         else:
             if attn_mask is not None:
-                ms = ttnn.multiply(attn_mask, self.head_dim ** 0.5)
+                am_t = pair_bias_mask if isinstance(attn_mask, int) else attn_mask
+                ms = ttnn.multiply(am_t, self.head_dim ** 0.5)
                 bias_m = ttnn.add(bias, ms)
                 ttnn.deallocate(ms)
                 if own:
@@ -1212,6 +1262,32 @@ class PairUpdate(Module):
         return z, zb
 
 
+class _TrunkMasks(tuple):
+    """6-tuple of device masks carrying optional uniform tail-padding width `tail_valid` (1..31)."""
+
+    def __new__(cls, items, tail_valid: int | None = None):
+        obj = super().__new__(cls, items)
+        obj.tail_valid = tail_valid
+        return obj
+
+
+def _uniform_tail_valid(mask_host) -> int | None:
+    """If every row in `[B, N]` is `[1..1, 0..0]` with `0 < N - real < 32`, return `real % 32` (1..31)."""
+    if mask_host is None or mask_host.ndim != 2:
+        return None
+    n = int(mask_host.shape[1])
+    if n < 32 or n % 32 != 0:
+        return None
+    m = mask_host.bool()
+    counts = m.sum(dim=1)
+    real = int(counts[0].item())
+    if not (0 < n - real < 32) or not bool((counts == real).all()):
+        return None
+    if bool(m[:, :real].all()) and not bool(m[:, real:].any()):
+        return real % 32
+    return None
+
+
 def trunk_masks(mask, device, dtype=ttnn.bfloat16, residual_dtype=None, elide=None, *, sharded: bool = False):
     """The device masks one trunk call reads, from a host [b, n] 0/1 token mask: the token mask
     [b, n, 1], the attention's additive [b, 1, n, n] pair mask, the pair mask as [b, n, n]
@@ -1231,15 +1307,18 @@ def trunk_masks(mask, device, dtype=ttnn.bfloat16, residual_dtype=None, elide=No
                                    device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG,
                                    **({"mesh_mapper": mm} if mm is not None else {}))
     if (ELIDE_FULL_MASKS if elide is None else elide) and bool((m == 1).all()):
-        return None, None, None, None, None, None
+        return _TrunkMasks((None, None, None, None, None, None), None)
     tok, pair_c = up(m[..., None]), up(pair[..., None])
     res = residual_dtype or dtype
     if res == dtype:
         res_tok, res_pair_c = tok, pair_c
     else:
         res_tok, res_pair_c = ttnn.typecast(tok, res), ttnn.typecast(pair_c, res)
-    return (tok, up(torch.where(pair.bool(), 0.0, NEG_INF)[:, None]), None if bool(m.all()) else up(pair),
-            pair_c, res_tok, res_pair_c)
+    return _TrunkMasks(
+        (tok, up(torch.where(pair.bool(), 0.0, NEG_INF)[:, None]), None if bool(m.all()) else up(pair),
+         pair_c, res_tok, res_pair_c),
+        _uniform_tail_valid(mask),
+    )
 
 
 #: The pair-biased SDPA's q chunk narrows until batch x heads x chunks fills the grid: at 512 tokens, batch 1, the
@@ -1810,7 +1889,8 @@ class Trunk(_TokLinMixin, Module):
             and not ops.taping()
             and _attn_fused.ATTN_FUSED
         )
-        mha_mask = bias_mask if attn_mask_fused else None
+        tail_valid = getattr(masks, "tail_valid", getattr(self, "_tail_valid", None)) if attn_mask_fused else None
+        mha_mask = (tail_valid if tail_valid is not None else bias_mask) if attn_mask_fused else None
         mask_scaled = None if (bias_mask is None or attn_mask_fused) else ttnn.multiply(bias_mask, self.head_dim ** 0.5)
         if zb is None:
             # The first group's pair bias reads z. The fused bias program unpacks a bfloat8_b pair (`pair_bfp8z`)
@@ -2007,6 +2087,7 @@ class Trunk(_TokLinMixin, Module):
         if cached is not None and cached[0] is device:
             self.drop()
         masks = trunk_masks(mask, device, dtype=self.dtype, residual_dtype=self.residual_dtype)
+        self._tail_valid = _uniform_tail_valid(mask)
         self._masks = (device, mask.clone(), masks)
         return masks
 
@@ -2016,6 +2097,7 @@ class Trunk(_TokLinMixin, Module):
         A trace key is shapes and dtypes, which a different mask of the same shape matches, so the captures
         go with the masks they were taken against, before the masks are freed."""
         cached = self.__dict__.pop("_masks", None)
+        self.__dict__.pop("_tail_valid", None)
         self.release_traces(cached[0] if cached is not None else self.device)
         if cached is not None:
             account_state.free(*{id(t): t for t in cached[2] if t is not None}.values())
