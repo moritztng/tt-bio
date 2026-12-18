@@ -1,0 +1,224 @@
+"""BXF-RFD4: what packing and `heads_on_card` do to the tt-bio.com RFD4 page cell.
+
+The gapboard page cell (`perf/bmk/design_cell.py --model rfd4`) designs one design a call with
+`heads_on_card` off, so it prices the unbatched path, while RFN's measured Blackhole wins came
+from packing designs into one trunk call and from moving the heads onto the card. This harness
+prices both ON the page fixture, in whole designs, through the same `rfd4.design()` call the page
+cell times, with the legs' order reversed on odd reps so clock or host drift lands on both arms.
+
+    TT_VISIBLE_DEVICES=0 TT_BIO_LEASE_CARDS=0 TT_BIO_LEASE_HOLDER=worker:bxf-rfd4 \
+        python3 perf/bxf/rfd4_pack.py --out artifacts/bxf-rfd4/pack1/result.json --reps 8
+
+Every leg produces the same `--designs` designs of the same run (`first_index` / `total_designs`,
+`rng="per_design"`), so design i draws the noise of index i in every leg and the coordinates can
+be compared design by design. Each leg records the AICLK sampled DURING it, board watts, host
+load, the trunk passes the card counted (equal per design across legs, or a leg did less of the
+model's own work) and the per-design deviation in Angstrom against the page leg of the same rep.
+"""
+import argparse
+import hashlib
+import json
+import os
+import statistics
+import sys
+import time
+from pathlib import Path
+
+HERE = Path(__file__).resolve()
+sys.path.insert(0, str(HERE.parents[1]))   # perf/, for clocksample
+sys.path.insert(0, str(HERE.parents[2]))   # the tree under test
+
+import clocksample  # noqa: E402
+
+#: The page fixture and the page protocol: PD-L1 crop, 336 tokens, shipped defaults, seed 42.
+SPEC = "perf/dsfix/fixtures/rfd4_S336.yaml"
+SEED = 42
+
+#: tag -> designs a `design()` call, heads on the card. `page` is the cell as the gapboard runs it.
+LEGS = [("page", 1, False), ("pageh", 1, True), ("b4", 4, False), ("b4h", 4, True)]
+
+
+def cif_digest(p):
+    """sha256 of a CIF without its `_entry.time` stamp (RFD4's writer stamps the wall clock)."""
+    body = b"".join(l for l in Path(p).read_bytes().splitlines(True) if not l.startswith(b"_entry.time"))
+    return hashlib.sha256(body).hexdigest()[:16]
+
+
+def coords(path):
+    """(atom keys, Nx3 Angstrom array) of one design, in file order."""
+    import gemmi
+    import numpy as np
+    st = gemmi.read_structure(str(path))
+    keys, xyz = [], []
+    for ch in st[0]:
+        for r in ch:
+            for at in r:
+                keys.append((ch.name, r.seqid.num, at.name))
+                xyz.append((at.pos.x, at.pos.y, at.pos.z))
+    return keys, np.array(xyz, dtype=float)
+
+
+def deviation(path, ref_path):
+    """Max |dx|, all-atom RMSD and CA RMSD of `path` against `ref_path`, in Angstrom."""
+    import numpy as np
+    k, a = coords(path)
+    kr, b = coords(ref_path)
+    if k != kr:
+        return {"comparable": False}
+    d = a - b
+    ca = np.array([x[2] == "CA" for x in k])
+    return {"comparable": True,
+            "max_abs_A": round(float(np.abs(d).max()), 5),
+            "rmsd_A": round(float(np.sqrt((d ** 2).sum(1).mean())), 5),
+            "ca_rmsd_A": round(float(np.sqrt((d[ca] ** 2).sum(1).mean())), 5) if ca.any() else None}
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--out", type=Path, required=True)
+    ap.add_argument("--designs", type=int, default=4, help="designs a leg, the same designs in every leg")
+    ap.add_argument("--reps", type=int, default=8)
+    ap.add_argument("--legs", default=",".join(t for t, _, _ in LEGS))
+    a = ap.parse_args()
+    legs = [l for l in LEGS if l[0] in a.legs.split(",")]
+    if not legs:
+        sys.exit(f"no leg named in {a.legs!r}")
+    for tag, per_call, _ in legs:
+        if a.designs % per_call:
+            sys.exit(f"leg {tag} designs {per_call} a call, which does not divide --designs {a.designs}")
+
+    import torch
+
+    import tt_bio.tenstorrent as T
+    from tt_bio import rfd4
+    from tt_bio.main import ensure_p300_mesh_descriptor
+    from tt_bio.rfd4.engine import DesignEngine, get_engine
+    from tt_bio.tenstorrent import set_fast_mode
+
+    torch.set_grad_enabled(False)
+    ensure_p300_mesh_descriptor()
+    set_fast_mode(False)                      # the page cell's normal mode
+
+    # The card half of a call, so a leg that only moves host work is visible as such.
+    card_s = []
+    _design = DesignEngine.design
+
+    def timed(self, *x, **k):
+        t = time.perf_counter()
+        try:
+            return _design(self, *x, **k)
+        finally:
+            card_s.append(time.perf_counter() - t)
+
+    DesignEngine.design = timed
+
+    a.out.parent.mkdir(parents=True, exist_ok=True)
+    work = a.out.parent / "work"
+    res = {"harness": "bxf/rfd4_pack", "spec": SPEC, "seed": SEED, "designs": a.designs,
+           "host": os.uname().nodename, "card": os.environ.get("TT_VISIBLE_DEVICES"),
+           "levers": os.environ.get("TT_BIO_LEVERS"), "started": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+           "rows": [], "warmup": [], "errors": []}
+    res["tree"] = os.popen(f"git -C {HERE.parents[2]} rev-parse --short=9 HEAD").read().strip()
+    t = time.perf_counter()
+    engine = get_engine()
+    res["model_init_s"] = round(time.perf_counter() - t, 3)
+    res["nsteps"] = engine.spec.nsteps
+
+    def run_leg(tag, per_call, hoc, rep, seed, tagdir):
+        engine.heads_on_card = hoc
+        before = engine.trunk.counted["passes"]
+        card_s.clear()
+        paths, widths = [], []
+        with clocksample.during(period=1.0) as clk:
+            t0 = time.perf_counter()
+            for first in range(0, a.designs, per_call):
+                paths += rfd4.design(SPEC, tagdir / f"c{first}", num_designs=per_call, first_index=first,
+                                     total_designs=a.designs, seed=seed, engine=engine)
+                widths.append(engine.chunk_width)
+            wall = time.perf_counter() - t0
+        cs = clk.summary().get(0) or {}
+        pw = sorted(clk.power.get(0) or [])
+        row = {"rep": rep, "leg": tag, "per_call": per_call, "heads_on_card": hoc,
+               "wall_s": round(wall, 3), "s_per_design": round(wall / a.designs, 4),
+               "card_s_per_design": round(sum(card_s) / a.designs, 4),
+               "widths": sorted(set(widths)),
+               "passes_per_design": (engine.trunk.counted["passes"] - before) / a.designs,
+               "aiclk_mhz": cs.get("median"), "aiclk_min_mhz": cs.get("min"), "aiclk_samples": cs.get("n", 0),
+               "watts_median": round(pw[len(pw) // 2], 1) if pw else None,
+               "load_per_core_max": round(max(clk.load), 2) if clk.load else None,
+               "digests": [cif_digest(p) for p in paths],
+               "t": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+        if len(paths) != a.designs:
+            res["errors"].append(f"rep {rep} leg {tag}: {len(paths)} designs written, want {a.designs}")
+        return row, paths
+
+    for tag, per_call, hoc in legs:                      # one warm-up a leg pays its compile
+        row, _ = run_leg(tag, per_call, hoc, -1, SEED + 1000, work / "warm" / tag)
+        res["warmup"].append(row)
+        print(json.dumps({"kind": "warmup", **row}), flush=True)
+
+    base = legs[0][0]
+    for rep in range(a.reps):
+        order = legs if rep % 2 == 0 else legs[::-1]
+        written = {}
+        for tag, per_call, hoc in order:
+            row, paths = run_leg(tag, per_call, hoc, rep, SEED, work / f"r{rep}" / tag)
+            written[tag] = (row, paths)
+        ref = written[base][1]
+        for tag, (row, paths) in written.items():
+            if tag != base and len(paths) == len(ref):
+                try:
+                    devs = [deviation(p, r) for p, r in zip(paths, ref)]
+                except Exception as exc:  # a broken comparison must not cost the timings
+                    devs = []
+                    res["errors"].append(f"rep {rep} leg {tag}: deviation failed: {exc!r}")
+            if tag != base and len(paths) == len(ref) and devs:
+                row["vs_base"] = {"base": base,
+                                  "same_digest": sum(row["digests"][i] == written[base][0]["digests"][i]
+                                                     for i in range(len(paths))),
+                                  "max_abs_A": max((d.get("max_abs_A") or 0) for d in devs),
+                                  "rmsd_A": max((d.get("rmsd_A") or 0) for d in devs),
+                                  "ca_rmsd_A": max((d.get("ca_rmsd_A") or 0) for d in devs),
+                                  "incomparable": sum(not d["comparable"] for d in devs)}
+            res["rows"].append(row)
+            print(json.dumps({"kind": "timed", **row}), flush=True)
+
+        summary = {}
+        for tag, _, _ in legs:
+            per = [r for r in res["rows"] if r["leg"] == tag]
+            bas = [r for r in res["rows"] if r["leg"] == base]
+            ratio = [b["s_per_design"] / r["s_per_design"] for r, b in zip(per, bas)]
+            cr = [b["card_s_per_design"] / r["card_s_per_design"] for r, b in zip(per, bas)]
+            summary[tag] = {
+                "n": len(per),
+                "s_per_design_median": round(statistics.median(r["s_per_design"] for r in per), 4),
+                "s_per_design_min": min(r["s_per_design"] for r in per),
+                "card_s_per_design_median": round(statistics.median(r["card_s_per_design"] for r in per), 4),
+                "paired_speedup_vs_page_median": round(statistics.median(ratio), 4),
+                "paired_speedup_range": [round(min(ratio), 4), round(max(ratio), 4)],
+                "paired_card_speedup_median": round(statistics.median(cr), 4),
+                "aiclk_median_of_legs": statistics.median(r["aiclk_mhz"] or 0 for r in per),
+                "aiclk_min": min(r["aiclk_min_mhz"] or 0 for r in per),
+                "clock_artifact": clocksample.is_clock_artifact(
+                    min(r["aiclk_min_mhz"] or 0 for r in per) or None),
+                "watts_median": statistics.median(r["watts_median"] or 0 for r in per),
+                "load_per_core_max": max(r["load_per_core_max"] or 0 for r in per),
+                "passes_per_design": sorted({r["passes_per_design"] for r in per}),
+                "widths": sorted({w for r in per for w in r["widths"]}),
+                "vs_base": [r["vs_base"] for r in per if "vs_base" in r][-1:],
+            }
+        res["summary"] = summary
+        res["reps_done"] = rep + 1
+        a.out.write_text(json.dumps(res, indent=1))
+
+    passes = {tuple(v["passes_per_design"]) for v in summary.values()}
+    if len(passes) != 1:
+        res["errors"].append(f"trunk passes a design differ between legs: "
+                             f"{ {k: v['passes_per_design'] for k, v in summary.items()} }")
+    a.out.write_text(json.dumps(res, indent=1))
+    print(json.dumps({"kind": "summary", "errors": res["errors"], **summary}), flush=True)
+    T.cleanup()
+
+
+if __name__ == "__main__":
+    main()
