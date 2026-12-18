@@ -92,6 +92,29 @@ void kernel_main() {
         w = get_write_ptr(beta_cb);
         for (uint32_t t = 0; t < Kt; ++t, w += tv) noc_async_read_page(t, bt, w);
         noc_async_read_barrier();
+#if defined(T2_LN_FUSED) && (T2_LN_FUSED & 2)
+        // Replicate row 0 of each bf16 gamma / beta tile across all 32 rows once so compute's
+        // fused in-DEST Phase 4 applies * gamma + beta with BroadcastType::NONE (DEST_TO_SRCB).
+        auto bcast_row0_bf16 = [](uint32_t base_addr, uint32_t ntiles) {
+            volatile tt_l1_ptr uint32_t* p = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base_addr);
+            for (uint32_t t = 0; t < ntiles; ++t, p += 512) {
+                for (uint32_t c = 0; c < 8; ++c) {
+                    const uint32_t v0 = p[c];
+                    const uint32_t v1 = p[128 + c];
+                    for (uint32_t r = 1; r < 16; ++r) {
+                        p[r * 8 + c] = v0;
+                        p[128 + r * 8 + c] = v1;
+                    }
+                    for (uint32_t r = 0; r < 16; ++r) {
+                        p[256 + r * 8 + c] = v0;
+                        p[384 + r * 8 + c] = v1;
+                    }
+                }
+            }
+        };
+        bcast_row0_bf16(get_write_ptr(gamma_cb), Kt);
+        bcast_row0_bf16(get_write_ptr(beta_cb), Kt);
+#endif
     }
     if constexpr (T2MCAST) {
         if (sender) {
@@ -106,7 +129,33 @@ void kernel_main() {
     cb_push_back(gamma_cb, Kt);
     cb_push_back(beta_cb, Kt);
 
+#ifdef T2_RETILE
+    // T2_RETILE (= St, compute_ln.cpp): x is the einsum's channel-major [B, Kt * 32, N, N] and m0 the first unit
+    // (b, it, jt). At a unit's first block its Kt * 32 channel tiles x[b, c, it, jt], whole pages, go to c_15 a
+    // channel block (32 tiles) at a time; compute re-tiles them into c_0. The unit's rows it * 32 + i sit St apart.
+    constexpr uint32_t St = T2_RETILE, RS = St, BPU = 32 / Mb;
+    constexpr uint32_t xin_cb = tt::CBIndex::c_15;
+    const uint32_t txi = get_tile_size(xin_cb);
+    (void)tb;
+#else
+    constexpr uint32_t RS = 1;
+#endif
     for (uint32_t b = 0; b < nblocks; ++b) {
+#ifdef T2_RETILE
+        const uint32_t u = m0 + b / BPU;   // u / St = bb * St + it
+        const uint32_t m = ((u / St) * 32 + (b % BPU) * Mb) * St + u % St;
+        if (b % BPU == 0) {
+            const uint32_t bb = u / (St * St), blk = u % (St * St);
+            for (uint32_t ct = 0; ct < Kt; ++ct) {
+                cb_reserve_back(xin_cb, 32);
+                w = get_write_ptr(xin_cb);
+                uint32_t page = (bb * Kt * 32 + ct * 32) * St * St + blk;
+                for (uint32_t c = 0; c < (NOREAD ? 0 : 32); ++c, w += txi, page += St * St) noc_async_read_page(page, x, w);
+                noc_async_read_barrier();
+                cb_push_back(xin_cb, 32);
+            }
+        }
+#else
         const uint32_t m = m0 + b * Mb;
         cb_reserve_back(in0_cb, Mb * Kt);
         w = get_write_ptr(in0_cb);
@@ -119,12 +168,13 @@ void kernel_main() {
         }
         noc_async_read_barrier();
         cb_push_back(in0_cb, Mb * Kt);
+#endif
 
         cb_reserve_back(g_cb, Mb * gt);
         w = get_write_ptr(g_cb);
         constexpr uint32_t MG = Mb * gt;
         for (uint32_t t = 0; t < (NOREAD ? 0 : MG); ++t, w += tg) {
-            noc_async_read_page(m * gt + t, g, w);
+            noc_async_read_page((m + t / gt * RS) * gt + t % gt, g, w);
 #if defined(T2_GPACE) && T2_GPACE > 0
             if (((t + 1) % T2_GPACE) == 0 && (t + 1) < MG) noc_async_read_barrier();
 #endif
@@ -137,7 +187,7 @@ void kernel_main() {
         uint32_t wz = get_write_ptr(z_cb);
         constexpr uint32_t MN = Mb * Nt;
         for (uint32_t t = 0; t < (NOREAD ? 0 : MN); ++t, wz += tz) {
-            noc_async_read_page(m * Nt + t, z, wz);
+            noc_async_read_page((m + t / Nt * RS) * Nt + t % Nt, z, wz);
 #if defined(T2_GPACE) && T2_GPACE > 0
             if (((t + 1) % T2_GPACE) == 0 && (t + 1) < MN) noc_async_read_barrier();
 #endif

@@ -1235,6 +1235,17 @@ inside the attention kernel instead of 21 separate programs a call; the 252 per-
 32 designs a side), and 128-token designs at batch 8 save 0.13 s each. The model does the same 60 steps and 180 trunk
 passes; the designed chain moves and the binder grade passes. Tracing the step was measured and does not help: host
 dispatch is already hidden behind device work, so a captured trace only adds its input copy.
+On Wormhole, when several designs run as one batch, the triangle multiplication's output kernel reads the
+contraction in its channel-major order and puts it back in channel-last order itself, so the separate move program
+is gone (`trimul_t2pk`, both modes). It applies when the batch's pair rows spread evenly over the cores and fit in
+L1; single designs and 512-token designs keep the separate move. Its LayerNorms also compute their statistics and
+the normalisation in the math unit's accumulator (`trimul_ln_fused`, both modes). Measured on their own against the
+release before the fused pair transition above, four 336-token designs go from 19.64 to 18.65 s each on one chip at
+1000 MHz (1.053x) and a single 336-token design from 24.16 to 23.65 s (1.022x; 24.06 to 23.57 s over the 32-design
+counterbalanced grade, 1.021x). Without `trimul_ln_fused` the designs are bit-identical to that release and 0.61 s
+faster at batch 4 (0.23 s at batch 1); with it, the designed chain moves 3.4 A median at batch 4 (against 28.4 A
+seed-to-seed) and 1.25 A at batch 1 (against 27.5 A seed-to-seed), and the binder grade passes at both batch 4 and
+batch 1.
 With several designs a step (`pair_batch`), the triangle multiplication takes the whole sample batch in one call and
 picks its route on the batch's pair rows, so 16 designs of 128 tokens run the route one 512-token design runs, where
 they ran one call per design. At one design a step nothing changes. 128 tokens at width 16 goes from 4.34 to 2.27 s a
