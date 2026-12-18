@@ -146,18 +146,18 @@ def _bw_cb_bytes(nt: int, dt: int, qkv_tb: int, do_tb: int, bias_tb: int) -> int
 def choose_fwd_qt(B: int, H: int, nt: int, dt: int, ncores: int, budget: int,
                   qkv_tb: int, bias_tb: int, out_tb: int, mask_tb: int = 0,
                   tail_mask: bool = False) -> int | None:
-    """Pick the query chunk `Qt` dividing `nt` that minimizes max query tile-rows per core
-    while fitting L1, breaking ties toward larger `Qt` (fewer K/V re-reads)."""
+    """Pick the query chunk `Qt` (1..nt, not required to divide `nt`) that minimizes max query
+    tile-rows per core while fitting L1, breaking ties toward exact divisors, clean subblocks,
+    and larger `Qt` (fewer K/V re-reads)."""
     best_qt = None
     best_key = None
     for qt in range(1, nt + 1):
-        if nt % qt:
-            continue
         if _fwd_cb_bytes(nt, dt, qt, qkv_tb, bias_tb, out_tb, mask_tb=mask_tb, tail_mask=tail_mask) > budget:
             continue
-        units = B * H * (nt // qt)
+        nq_chunks = (nt + qt - 1) // qt
+        units = B * H * nq_chunks
         rounds = (units + ncores - 1) // ncores
-        key = (rounds * (qt + 1), -qt)
+        key = (rounds * (qt + 1), int(nt % qt != 0), -_blk_for(qt), -qt)
         if best_key is None or key < best_key:
             best_key = key
             best_qt = qt
@@ -249,7 +249,7 @@ def _core_plan(dev, total_units: int, nt: int = 8):
 def _fwd_core_plan(dev, bh: int, nt: int, qt: int):
     gs = dev.compute_with_storage_grid_size()
     gx, gy = gs.x, gs.y
-    nq_chunks = nt // qt
+    nq_chunks = (nt + qt - 1) // qt
     total_units = bh * nq_chunks
     ncores = min(total_units, gx * gy)
     kv_share = int(nq_chunks > 1 and total_units <= gx * gy)

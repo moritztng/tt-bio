@@ -49,7 +49,7 @@ void kernel_main() {
     const uint32_t tb_bias = get_tile_size(cb_bias);
     const uint32_t tb_mask = (HAS_MASK == 1) ? get_tile_size(cb_mask) : 0;
 
-    constexpr uint32_t nq_chunks = Nt / Qt;
+    constexpr uint32_t nq_chunks = (Nt + Qt - 1) / Qt;
     constexpr uint32_t hd_tiles = H * Dt;
     constexpr uint32_t col_tiles = Nt * Dt;
     constexpr uint32_t qcol_tiles = Qt * Dt;
@@ -67,6 +67,7 @@ void kernel_main() {
         const uint32_t h = bh % H;
         const uint32_t b = bh / H;
         const uint32_t r0 = qc * Qt;
+        const uint32_t q_len = (r0 + Qt <= Nt) ? Qt : (Nt - r0);
 
         // 1. Read Q_chunk (always) and K (DRAM on qc==0 or !KV_SHARE; L1 recv on qc>0 when KV_SHARE).
         cb_reserve_back(cb_q, qcol_tiles);
@@ -78,7 +79,8 @@ void kernel_main() {
             const uint32_t b_row_base = b * Nt;
             const uint32_t h_col = h * Dt;
             for (uint32_t r = 0; r < Qt; ++r) {
-                const uint32_t row_off = (b_row_base + r0 + r) * hd_tiles + h_col;
+                const uint32_t rr = (r < q_len) ? (r0 + r) : (Nt - 1);
+                const uint32_t row_off = (b_row_base + rr) * hd_tiles + h_col;
                 for (uint32_t d = 0; d < Dt; ++d, wq += tb_q) {
                     noc_async_read_page(row_off + d, q_acc, wq);
                 }
@@ -93,9 +95,12 @@ void kernel_main() {
             }
         } else {
             const uint32_t bh_base = bh * col_tiles;
-            const uint32_t q_base = bh_base + r0 * Dt;
-            for (uint32_t i = 0; i < qcol_tiles; ++i, wq += tb_q) {
-                noc_async_read_page(q_base + i, q_acc, wq);
+            for (uint32_t r = 0; r < Qt; ++r) {
+                const uint32_t rr = (r < q_len) ? (r0 + r) : (Nt - 1);
+                const uint32_t row_base = bh_base + rr * Dt;
+                for (uint32_t d = 0; d < Dt; ++d, wq += tb_q) {
+                    noc_async_read_page(row_base + d, q_acc, wq);
+                }
             }
             if (!KV_SHARE || qc == 0) {
                 for (uint32_t i = 0; i < col_tiles; ++i, wk += tb_k) {
@@ -154,14 +159,15 @@ void kernel_main() {
         cb_push_back(cb_k, col_tiles);
 
         // 2. Stream bias rows (and optional [B, 1, N, N] additive mask rows) with bank stagger.
-        const uint32_t bias_base = (bh * Nt + r0) * Nt;
-        const uint32_t mask_base = (b * Nt + r0) * Nt;
+        const uint32_t bh_nt = bh * Nt;
+        const uint32_t b_nt = b * Nt;
         for (uint32_t r = 0; r < Qt; ++r) {
+            const uint32_t rr = (r < q_len) ? (r0 + r) : (Nt - 1);
             cb_reserve_back(cb_bias, Nt);
             const uint32_t wb = get_write_ptr(cb_bias);
-            const uint32_t row_off = bias_base + r * Nt;
+            const uint32_t row_off = (bh_nt + rr) * Nt;
             uint32_t wm = 0;
-            const uint32_t m_off = mask_base + r * Nt;
+            const uint32_t m_off = (b_nt + rr) * Nt;
             if constexpr (HAS_MASK == 1) {
                 cb_reserve_back(cb_mask, Nt);
                 wm = get_write_ptr(cb_mask);

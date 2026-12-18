@@ -27,6 +27,8 @@ mk c7_fpu336b4  300 "336 b4 paired A/B fast exact attn_mask_fused(blk4) + tok_rm
 mk c8_fpu128b8  300 "128 b8 paired A/B tok_rms_adaln + full clean stack" "--mode ab --n 128 --real 128 --batch 8 --depth 3 --reps 5 --arms base_start,rms_adaln,mm2d_rms_adaln,base_end"
 mk c10_v3_336b4 300 "336 b4 paired A/B zero-DRAM tail mask + rms_adaln_packed + clean_v3 (no mm2d)" "--mode ab --n 352 --real 336 --batch 4 --depth 3 --reps 4 --arms base_start,attn_mask_fused,rms_adaln_packed,rms_adaln_packed_w8,clean_v3,clean_v3_w8,base_end"
 mk c11_v3_128b8 300 "128 b8 paired A/B rms_adaln_packed + clean_v3 (no mm2d)" "--mode ab --n 128 --real 128 --batch 8 --depth 3 --reps 5 --arms base_start,rms_adaln_packed,rms_adaln_packed_w8,clean_v3,clean_v3_w8,base_end"
+mk c12_v4_336b4 300 "336 b4 paired A/B non-div Qt=4 attn + tok_cond_bcast + clean_v4 (row-const cond)" "--mode ab --n 352 --real 336 --batch 4 --depth 3 --reps 4 --row-const-cond --arms base_start,cond_bcast,clean_v3,clean_v4,base_end"
+mk c13_v4_128b8 300 "128 b8 paired A/B tok_cond_bcast + clean_v4 (row-const cond)" "--mode ab --n 128 --real 128 --batch 8 --depth 3 --reps 5 --row-const-cond --arms base_start,cond_bcast,clean_v3,clean_v4,base_end"
 cat > "1-rfn-wh-token-c9_micro.sh" <<CELL
 # rfn-wh-token: G3 token track on wk/rfn-wh-token2 $SHA, 6-shape linear + non-linear micro-sweep at 336 b4 & 128 b8
 # mem: 24
