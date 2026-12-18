@@ -39,3 +39,27 @@ def test_t1_fgate_keys_and_l1_budget_for_mol1():
                 assert cb_fg <= cb_plain, (
                     f"expected fg=True ({cb_fg}) <= plain ({cb_plain}) for key={key} w8={w8} b8={b8}"
                 )
+
+
+def test_wave3_triatt_ln_b8_cols_h10_h14():
+    import tt_bio.triatt_ln as triatt_ln
+    # H=10/14 with gate=True split cleanly at 2*H (20 and 28, both multiples of 4)
+    assert triatt_ln.b8_cols(2, 21, 10, gate=True) == [(0, 20, 20), (20, 20, 41)]
+    assert triatt_ln.b8_cols(2, 29, 14, gate=True) == [(0, 28, 28), (28, 28, 57)]
+    # gate=False leaves odd-2-tile remainder (10 or 14) -> still declined
+    assert triatt_ln.b8_cols(2, 21, 10, gate=False) is None
+    assert triatt_ln.b8_cols(2, 29, 14, gate=False) is None
+
+
+def test_wave3_t2_hifi2_and_wmc_guarded():
+    import tt_bio.tenstorrent as T
+    import tt_bio.trimul_tail as trimul_tail
+    assert (10, 10) in trimul_tail.T2_HIFI2_KEYS
+    assert (14, 14) in trimul_tail.T2_HIFI2_KEYS
+    assert (10, 10) in trimul_tail.T2_WMC_MAX_ROWS
+    assert (14, 14) in trimul_tail.T2_WMC_MAX_ROWS
+    # Off in shipped Mol-1 BH normal/fast sets
+    with T.levers(frozenset()):
+        assert trimul_tail.t2_mm_fid(10, 10, False) is None
+        assert trimul_tail.t2_mm_fid(14, 14, False) is None
+        assert not trimul_tail._t2_mcast(10, 10, False, 0, (12, 10), 512 * 512)
