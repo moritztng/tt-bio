@@ -27,6 +27,8 @@ else:
 
 env = dict(os.environ)
 env["PYTHONPATH"] = str(tree)
+for k in ("TT_BIO_METAL_OVERLAY", "TT_METAL_RUNTIME_ROOT", "TT_METAL_HOME", "TT_METAL_DISABLE_PRECOMPILED_FW"):
+    env.pop(k, None)
 env["TT_VISIBLE_DEVICES"] = env.get("TT_VISIBLE_DEVICES", "1")
 env["TT_BIO_LEASE_CARDS"] = env.get("TT_BIO_LEASE_CARDS", "1")
 env["TT_BIO_LEASE_HOLDER"] = env.get("TT_BIO_LEASE_HOLDER", "worker:spd-regress-bgx-pxd")
@@ -35,8 +37,8 @@ if a.levers is not None:
 
 dev_idx = int(env["TT_VISIBLE_DEVICES"].split(",")[0])
 a.out.parent.mkdir(parents=True, exist_ok=True)
-cmd = ["/home/ttuser/tt-bio/env/bin/python", str(tree / "perf/bmk/design_cell.py"),
-       "--model", a.model, "--repeat", str(a.repeat), "--out", str(a.out)]
+cmd = [sys.executable, str(tree / "perf/bmk/design_cell.py"),
+       "--model", a.model, "--repeat", str(a.repeat), "--out", str(a.out.resolve())]
 
 t0 = time.time()
 with during(period=1.0) as clk:
