@@ -118,6 +118,7 @@ from tt_bio.runtime import (
     build_local_workers,
     chip_summary,
     conflicting_mpi_env,
+    externally_pinned_cpus,
     mpi_env_warning,
     detect_tenstorrent_devices,
     discover_jobs,
@@ -1454,7 +1455,8 @@ def _local_workers(
             or (pin_single and len(tt_bdf_to_index()) > 1)
         )
     )
-    aff_plan = plan_worker_cpu_affinity(dev_ids, mode=cpu_affinity) if should_pin else {}
+    avoid = externally_pinned_cpus() if (should_pin and cpu_affinity in ("auto", "ccd")) else None
+    aff_plan = plan_worker_cpu_affinity(dev_ids, mode=cpu_affinity, avoid_cpus=avoid) if should_pin else {}
     return [
         replace(
             w,

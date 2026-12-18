@@ -430,6 +430,67 @@ def _online_cpus(cpu_sysfs: str = _CPU_SYSFS) -> set[int]:
         return set()
 
 
+def _ancestor_pids(proc_root: str = "/proc") -> set[int]:
+    """This process's PID and its PPid ancestor chain up to PID 1."""
+    seen: set[int] = set()
+    pid = os.getpid()
+    while pid > 1 and pid not in seen:
+        seen.add(pid)
+        ppid = 0
+        try:
+            for line in Path(proc_root, str(pid), "status").read_text().splitlines():
+                if line.startswith("PPid:"):
+                    ppid = int(line.split(":", 1)[1].strip())
+                    break
+        except (OSError, ValueError):
+            break
+        pid = ppid
+    return seen
+
+
+def externally_pinned_cpus(
+    online_cpus: set[int] | None = None,
+    *,
+    proc_root: str = "/proc",
+    cpu_sysfs: str = _CPU_SYSFS,
+) -> set[int]:
+    """CPUs currently pinned by other live user-space processes on this host.
+
+    Reads ``/proc/<pid>/status`` (skipping kernel threads with empty ``cmdline``
+    and skipping this process's own ancestor chain) and collects every
+    ``Cpus_allowed_list`` that is a strict subset of ``online_cpus``. Lets
+    ``ccd`` affinity avoid colliding with a co-resident tenant pinned by a
+    different launcher (e.g. an external ``taskset``).
+    """
+    online = _online_cpus(cpu_sysfs) if online_cpus is None else set(online_cpus)
+    if len(online) <= 1:
+        return set()
+    skip = _ancestor_pids(proc_root)
+    busy: set[int] = set()
+    try:
+        entries = list(Path(proc_root).iterdir())
+    except OSError:
+        return set()
+    for p in entries:
+        if not p.name.isdigit():
+            continue
+        pid = int(p.name)
+        if pid in skip:
+            continue
+        try:
+            if not (p / "cmdline").read_bytes():
+                continue  # kernel thread
+            for line in (p / "status").read_text().splitlines():
+                if line.startswith("Cpus_allowed_list:"):
+                    mask = set(_parse_cpulist(line.split(":", 1)[1]))
+                    if mask and mask < online:
+                        busy.update(mask)
+                    break
+        except (OSError, ValueError):
+            continue
+    return busy
+
+
 def tt_device_numa_nodes(sysfs: str | None = None) -> dict[int, int]:
     """UMD device index -> PCIe NUMA node (>= 0) from sysfs.
 
@@ -585,6 +646,7 @@ def plan_worker_cpu_affinity(
     allowed_cpus: set[int] | None = None,
     topology: dict[int, list[list[tuple[int, ...]]]] | None = None,
     device_numa: dict[int, int] | None = None,
+    avoid_cpus: set[int] | None = None,
 ) -> dict[int, tuple[int, ...]]:
     """Plan a deterministic, disjoint per-chip CPU affinity map.
 
@@ -596,6 +658,9 @@ def plan_worker_cpu_affinity(
         domains within each chip's PCIe NUMA node. Using host-global chip
         indices makes independent single-chip processes on the same host
         collision-free while spreading any subset of chips across L3 caches.
+        When ``avoid_cpus`` is given and a chip's preferred slot is already
+        held by another pinned process, picks the free slot in the least-loaded
+        L3/CCD domain instead.
       - ``auto``: resolves to ``ccd``.
     """
     if mode not in CPU_AFFINITY_MODES:
@@ -629,6 +694,7 @@ def plan_worker_cpu_affinity(
     requested = set(device_ids)
     plan: dict[int, tuple[int, ...]] = {}
     spread = eff_mode == "ccd"
+    used = set(avoid_cpus) if (spread and avoid_cpus) else set()
     for node, node_chips in chips_by_node.items():
         if not node_chips:
             continue
@@ -640,9 +706,25 @@ def plan_worker_cpu_affinity(
         chunks = _chunk_cores(domains, cores_per_chip, spread_domains=spread)
         if not chunks:
             continue
+        dom_sets = [{cpu for core in dom for cpu in core} for dom in domains]
         for rank, chip in enumerate(node_chips):
-            if chip in requested:
-                plan[chip] = chunks[rank % len(chunks)]
+            if chip not in requested:
+                continue
+            chosen = chunks[rank % len(chunks)]
+            if spread and used and any(c in used for c in chosen):
+                free = [ch for ch in chunks if not any(c in used for c in ch)]
+                if free:
+                    def _domain_load(ch: tuple[int, ...]) -> tuple[int, int]:
+                        first = ch[0]
+                        for d_idx, dset in enumerate(dom_sets):
+                            if first in dset:
+                                return (len(dset & used), d_idx)
+                        return (0, 0)
+
+                    chosen = min(free, key=_domain_load)
+            plan[chip] = chosen
+            if spread:
+                used.update(chosen)
     return plan
 
 
@@ -668,6 +750,7 @@ def apply_device_cpu_affinity(
     total_devices: int | None = None,
     respect_existing: bool = True,
     cpu_sysfs: str = _CPU_SYSFS,
+    proc_root: str = "/proc",
 ) -> tuple[int, ...]:
     """Pin a single-chip process to its topology-aware CPU set.
 
@@ -680,17 +763,21 @@ def apply_device_cpu_affinity(
     current = set(os.sched_getaffinity(0))
     if mode == "none":
         return tuple(sorted(current))
-    if mode == "auto" and respect_existing:
-        online = _online_cpus(cpu_sysfs)
-        if online and current < online:
-            return tuple(sorted(current))
+    online = _online_cpus(cpu_sysfs)
+    if mode == "auto" and respect_existing and online and current < online:
+        return tuple(sorted(current))
     topo = host_cpu_topology(current, cpu_sysfs=cpu_sysfs)
+    avoid = (
+        externally_pinned_cpus(online or current, proc_root=proc_root, cpu_sysfs=cpu_sysfs)
+        if mode in ("auto", "ccd") else None
+    )
     plan = plan_worker_cpu_affinity(
         [int(device_id)],
         mode=mode,
         total_devices=total_devices,
         allowed_cpus=current,
         topology=topo,
+        avoid_cpus=avoid,
     )
     return apply_cpu_affinity(plan.get(int(device_id)))
 

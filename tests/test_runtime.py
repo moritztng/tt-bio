@@ -384,6 +384,7 @@ def test_local_workers_sets_cpu_affinity_by_mode(monkeypatch):
     monkeypatch.setattr(runtime.glob, "glob", lambda pat: [f"/dev/tenstorrent/{i}" for i in range(32)])
     monkeypatch.setattr(runtime, "host_cpu_topology", lambda allowed=None: topo)
     monkeypatch.setattr(runtime, "tt_device_numa_nodes", lambda: {i: 0 for i in range(32)})
+    monkeypatch.setattr(M, "externally_pinned_cpus", lambda: set())
     monkeypatch.delenv("TT_VISIBLE_DEVICES", raising=False)
 
     # Multi-card predict (auto) pins across CCDs
@@ -401,3 +402,24 @@ def test_local_workers_sets_cpu_affinity_by_mode(monkeypatch):
     # Explicit corepair pins chip k -> (k, k+32)
     ws_cp = M._local_workers("tenstorrent", 0, "18,19", max_workers=2, cpu_affinity="corepair")
     assert [w.cpu_affinity for w in ws_cp] == [(18, 50), (19, 51)]
+
+
+def test_plan_worker_cpu_affinity_avoids_externally_pinned_tenants():
+    topo = _fake_epyc_galaxy_topo()
+    # Co-resident tenant holds legacy corepair pins for chips 7, 13, 14, 16, 17, 28, 30
+    tenant = {c for k in (7, 13, 14, 16, 17, 28, 30) for c in (k, k + 32)}
+    plan = runtime.plan_worker_cpu_affinity(
+        [18, 19, 20, 21, 22, 23, 25, 27],
+        mode="ccd",
+        total_devices=32,
+        topology=topo,
+        device_numa={i: 0 for i in range(32)},
+        avoid_cpus=tenant,
+    )
+    # Zero overlap with tenant and zero overlap among our 8 chips
+    assigned = set()
+    for c, cpus in plan.items():
+        assert not (set(cpus) & tenant), f"chip {c} collided with tenant on {cpus}"
+        assert not (set(cpus) & assigned), f"chip {c} collided with sibling on {cpus}"
+        assigned.update(cpus)
+    assert len(plan) == 8
