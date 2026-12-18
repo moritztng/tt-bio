@@ -852,7 +852,6 @@ _FAST_MODE = False
 #   dit_qsplit      `_sdpa32` / `_sdpa32_fused` (the token DiT's attention) take the q chunk that puts the fewest
 #                   rows on the busiest core: 128 at 512 tokens and one sample, 64 busy cores where 256 left 32.
 #                   The k chunk stays, so each row's arithmetic is unchanged: expected bit-exact (fold A/B digest).
-#   dit_sdpa_gate   `_sdpa32_fused` prefetches the L1 gate in the writer and fuses `dit_ew_f32.mul_sigmoid_inplace` into its pack tail.
 #   dit_sdpa_rd     `_sdpa32_fused` sets `NO_Q_SUBBLOCK_PUSH=1` (read Q before K0/mask0 so compute starts Q @ K0^T
 #                   while mask0 streams from DRAM) and `READER_BARRIER_T=8` (8-tile read barrier instead of the
 #                   wheel's 2-tile floor). Same tiles in the same order: bit-exact.
@@ -1187,7 +1186,7 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
            "dit_mmgate", "triatt_tail_t_pipe", "apb_sdpa", "apb_qkvf", "triatt_stream", "triatt_pack_grid", "triatt_tail_pg",
            "pwa_heads", "pwa_mm_hifi3", "pair_recycle", "triatt_sdpa_tail",
            "pair_ln", "pair_ln_hm", "apb_qkvf_bf16", "dit_w8", "dit_qkvf_h2",
-           "dit_ew_f32", "dit_sparse_a2t", "dit_cond_sh8", "atom_trans_gres", "pair_trans_pb", "pair_trans_pb_lofi", "diff_lanes", "dit_sig_bf16", "dit_sig_cons", "dit_gres_m2", "dit_act_l1_tok", "dit_cond_l1_b1", "dit_sdpa_gate")
+           "dit_ew_f32", "dit_sparse_a2t", "dit_cond_sh8", "atom_trans_gres", "pair_trans_pb", "pair_trans_pb_lofi", "diff_lanes", "dit_sig_bf16", "dit_sig_cons", "dit_gres_m2", "dit_act_l1_tok", "dit_cond_l1_b1")
 # Named but in no shared mode set until their fold grade puts them in one. ESMFold2's own --fast set
 # (esmfold2_runtime.LEVERS_FAST) names trimul_b8in and the ef2_* switches, graded on ESMFold2's fold. AF2 names
 # triatt_tail_bias and pair_mm in its own set: graded on AF2-IG only, and each would reach any other
@@ -1228,7 +1227,7 @@ UNGRADED_LEVERS = frozenset({"atom_mod", "triatt_tail_pg", "trimul_t1b8_near", "
                              "dit_mmgate", "triatt_tail_t_pipe", "apb_sdpa", "apb_qkvf", "triatt_stream", "triatt_pack_grid", "pair_recycle",
                              "dit_cond_l1", "dit_act_l1", "pair_ln", "pair_ln_hm", "apb_qkvf_bf16", "dit_w8", "dit_qkvf_h2",
                              "dit_ew_f32", "dit_sparse_a2t", "dit_cond_sh8", "atom_trans_gres", "pair_trans_pb", "pair_trans_pb_lofi",
-                             "diff_lanes", "dit_sig_bf16", "dit_sig_cons", "dit_gres_m2", "dit_act_l1_tok", "dit_cond_l1_b1", "dit_sdpa_gate"})
+                             "diff_lanes", "dit_sig_bf16", "dit_sig_cons", "dit_gres_m2", "dit_act_l1_tok", "dit_cond_l1_b1"})
 # trimul_gin is fast-only. Fast grade (fast vs fast+trimul_gin, Wormhole, 9DBP/9W89/9W8A, 21 paired folds)
 # PASS: docking 5/21 -> 9/21, every CI covers 0 or sits on the better side. Normal grade against stack6
 # (23 paired folds) FAIL on dockq, lddt_ca and irmsd. The loss is two 9W8A cold folds, where stack6 lands
@@ -3924,7 +3923,7 @@ _RECENTRE_E: dict = {}
 
 
 def _sdpa32_fused(qkv, mask, scale: float, heads: int, out_dtype=ttnn.float32, ckc=None,
-                  memory_config=None, out_w=None, dit_gate=None) -> ttnn.Tensor:
+                  memory_config=None, out_w=None) -> ttnn.Tensor:
     """`_sdpa32` read straight out of a fused `[S, 1, N, 3 * heads * DH]` qkv projection, written
     `[S, 1, N, heads * DH]`: what nlp_create_qkv_heads, `_sdpa32` and nlp_concat_heads give, as one
     program and the same arithmetic (`sdpa_generic.qkv_fused_kernel_dir`). `memory_config` places the
@@ -3945,7 +3944,7 @@ def _sdpa32_fused(qkv, mask, scale: float, heads: int, out_dtype=ttnn.float32, c
             qkv_fused=heads, boxes=boxes, mask_chain=n >= 512 and lever("dit_mask_chain"),
             mask_mcast=n >= 512 and lever("dit_mask_mcast"),
             pv_l1acc=l1acc, mask_preload=lever("dit_mask_dest") and not l1acc, kv_resident=lever("dit_kv_res"),
-            defines_extra=dex, dit_gate=dit_gate)
+            defines_extra=dex)
     return out
 
 
@@ -15646,12 +15645,8 @@ class AttentionPairBias(Module):
                         z_in = ttnn.add(z_in, seq_mask, memory_config=z_in.memory_config())
                         owned_zm = True
                     sm_in = None
-                # dit_sdpa_gate / dit_rec_g: run the gate projection before SDPA so SDPA/recentre applies * sigmoid(g) in-kernel.
-                dit_sg = (lever("dit_sdpa_gate") and lever("dit_ew_f32") and not is_wormhole() and not ops.taping()
-                          and tok_qkv_l1 and self.token_dit and not apb_bf16 and not _FAST_MODE
-                          and not lever("dit_mask_dest") and self.dtype == ttnn.bfloat16 and int(qkv.shape[-2]) == seq and sdpa32_chunk(seq) is not None)
-                g = (self._gate_proj(s, cat_w[0], memory_config=ttnn.L1_MEMORY_CONFIG) if dit_sg else
-                     self._gate_proj(s, cat_w[0]) if lever("dit_rec_g") and lever("dit_rec_k") and self.recentre
+                # dit_rec_g: the gate projection first, so the recentre program applies sigmoid(g) in its last pass.
+                g = (self._gate_proj(s, cat_w[0]) if lever("dit_rec_g") and lever("dit_rec_k") and self.recentre
                      and lp is None and not _FAST_MODE and self.dtype == ttnn.float32 else None)
                 o = self._qkvf(qkv, z_in, seq, bias_precomputed, sm_in, gate=g, apb_bf16=apb_bf16)
                 if owned_zm:
@@ -16049,19 +16044,11 @@ class AttentionPairBias(Module):
             # The fp32 program stays at HiFi4 even recentred: HiFi2 here tilts the BH bond error radial again (diffcost.md s8).
             o_mc = (ttnn.L1_MEMORY_CONFIG if not fp32 and (lever("dit_act_l1") or apb_bf16) and not self.recentre
                     and n == seq and qkv.memory_config() == ttnn.L1_MEMORY_CONFIG else None)
-            dit_gate = (gate if (gate is not None and not fp32 and not apb and not apb_bf16
-                                 and o_mc == ttnn.L1_MEMORY_CONFIG and not self.recentre
-                                 and lever("dit_sdpa_gate") and lever("dit_ew_f32")
-                                 and not is_wormhole() and not ops.taping() and not lever("dit_mask_dest")
-                                 and gate.dtype == ttnn.bfloat16
-                                 and gate.memory_config() == ttnn.L1_MEMORY_CONFIG) else None)
             o = (_sdpa32_fused(ttnn.unsqueeze(qkv, 1), z, self.head_dim ** -0.5, self.n_heads, out_w=hp) if fp32 else
                  _sdpa32_fused(ttnn.unsqueeze(qkv, 1), z, self.head_dim ** -0.5, self.n_heads,
                                out_dtype=ttnn.bfloat16,
                                ckc=_SDPA32_CKC if (apb_bf16 or (lever("dit_qkvf_h4") and not lever("dit_qkvf_h2"))) else _DIT_QKVF_CKC,
-                               memory_config=o_mc, dit_gate=dit_gate))
-            if dit_gate is not None:
-                gated = True
+                               memory_config=o_mc))
         if self.recentre:
             # The output is the padded head lanes, so the ones lane `enable_recentre` put in V is there.
             o = self._recentre(o, qkv=ttnn.unsqueeze(qkv, 1), v_off=2 * hp, gate=gate,
