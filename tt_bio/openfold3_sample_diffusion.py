@@ -41,7 +41,7 @@ import ttnn
 
 from .envflags import env_flag
 from . import tenstorrent as _T
-from .tenstorrent import _dtype, dram_peak, pad_dim, trace_region_size
+from .tenstorrent import _dtype, dram_peak, pad_dim, stack_samples, trace_region_size
 from .openfold3_diffusion import OF3DiffusionConditioning
 from .openfold3_diffusion_module import OF3DiffusionModule
 from .openfold3_weights import _sub
@@ -305,6 +305,102 @@ class OF3SampleDiffusion:
         out = [self._to_dev(x.unsqueeze(0), ttnn.float32) for x in xl_host]
         return out if many else out[0]
 
+    @serial_host()  # same atom-sized host math as __call__, one row a member
+    def run_members(self, members, token_mask_pad_tt, tok_mask_col_pad_tt,
+                    n_atom, NP, nb, n_token, n_tok_pad, t_list, c_tau_list, step_scale,
+                    progress_fn=None):
+        """Roll B DIFFERENT TARGETS out together. Returns one final ``xl`` [1, n_atom, 3] each.
+
+        ``__call__``'s sample axis batches samples of one target, which share their
+        conditioning. Members are different targets and share none of it, so every term that
+        is a function of the target -- the invariants, the single branch, the atom legs, the
+        host augmentation and the EDM update -- runs per member, and what the batch buys is the
+        token DiT: one taller call a step instead of B. The members must already share their
+        atom and token counts (bucket first); ``denoise_members`` refuses a token mask that
+        differs across them rather than folding member 0's over everyone's coordinates.
+
+        Each entry of ``members`` is that target's ``_trunk_cond`` output plus its own rollout
+        draws: ``rots``/``trans``/``noise`` (per-step lists), ``xl_init_host`` and
+        ``atom_mask_host``. ``t_list``/``c_tau_list`` come from the shared noise schedule, so
+        the members step in lockstep down one trajectory of noise levels, each with its own
+        draws at each level -- member b sees exactly what folding it alone would have drawn.
+        """
+        B = len(members)
+        invs = [self._member_invariants(
+            m["si_trunk_dev"], m["si_input_dev"], m["zij_trunk_dev"], m["relpos_dev"],
+            m["pair_mask_dev"], m["cl0_dev"], m["plm0_dev"], m["atom_mask_col_dev"],
+            m["atom_mask_col_na_dev"], m["enc_mask_bias"], m["enc_pair_mask"],
+            m["atom_to_token_mean_tt"], m["npe_zij_mask"], n_token, n_tok_pad)
+            for m in members]
+        if self._act_dtype != ttnn.bfloat16:
+            token_mask_pad_tt = self.to_act_dtype(token_mask_pad_tt)
+            tok_mask_col_pad_tt = self.to_act_dtype(tok_mask_col_pad_tt)
+        # Stacked ONCE for the whole rollout: the conditioned pair does not depend on the noise
+        # level, and restacking it per step would pay the copy 200 times.
+        zij_stack = stack_samples([inv["zij_pad"] for inv in invs]) if B > 1 else invs[0]["zij_pad"]
+        masks = [m["atom_mask_host"].float().reshape(n_atom) for m in members]
+        xl_host = torch.stack([m["xl_init_host"].float().reshape(n_atom, 3) for m in members])
+        sd = self.sigma_data
+        single_caches: list = [{} for _ in members]
+        dm_cache: dict = {}
+        for tau in range(len(t_list)):
+            if progress_fn:
+                progress_fn("diffusion", step=tau, total=len(t_list))
+            t = float(t_list[tau])
+            xl_noisy = self._augment(xl_host, masks, [m["rots"] for m in members],
+                                     [m["trans"] for m in members],
+                                     [m["noise"] for m in members], tau)
+            # The noise embedding is a function of t alone, so it is built once a step and every
+            # member's single branch reads the same device tensor.
+            n_emb_dev = self._to_dev(fourier_noise_emb(
+                t, sd, self.fourier_w, self.fourier_b).reshape(1, 1, 256))
+            bundle, si_pads, rls = [], [], []
+            for k, (m, inv) in enumerate(zip(members, invs)):
+                si_dev = self.dc.single(inv["si_trunk_dev"], inv["si_input_dev"], n_emb_dev,
+                                        m["tok_mask_dev"], cache=single_caches[k])
+                si_pad = pad_dim(si_dev, self._act_dtype, n_token, n_tok_pad)
+                if si_pad is not si_dev:
+                    ttnn.deallocate(si_dev)
+                si_pads.append(si_pad)
+                rl = self._to_dev(self._pad_atoms_host(
+                    xl_noisy[k] * masks[k][:, None] / math.sqrt(t * t + sd ** 2), n_atom, NP))
+                rls.append(rl)
+                bundle.append({"si": si_pad, "rl_noisy": rl, "zij": inv["zij_pad"],
+                               "si_trunk": inv["si_trunk_dev"],
+                               "cl0": inv["cl0_dev"], "plm0": inv["plm0_dev"],
+                               "atom_mask_col": inv["atom_mask_col_dev"],
+                               "atom_mask_col_na": inv["atom_mask_col_na_dev"],
+                               "atom_to_token_idx_tt": m["atom_to_token_idx_tt"],
+                               "npe_flat_idx_tt": m["npe_flat_idx_tt"],
+                               "npe_zij_mask": inv["npe_zij_mask"],
+                               "enc_key_block_idxs_tt": m["enc_key_block_idxs_tt"],
+                               "enc_valid_mask": m["enc_valid_mask"],
+                               "enc_mask_bias": inv["enc_mask_bias"],
+                               "enc_pair_mask": inv["enc_pair_mask"],
+                               "atom_to_token_mean_tt": inv["atom_to_token_mean_tt"]})
+            outs = self.dm.denoise_members(bundle, zij_stack, token_mask_pad_tt,
+                                           tok_mask_col_pad_tt, n_atom, NP, nb, n_token,
+                                           n_tok_pad, sd, dm_cache, edm=False)
+            ru = torch.stack([ttnn.to_torch(o).float().reshape(n_atom, 3) for o in outs])
+            for y in (*outs, *rls, *si_pads):
+                ttnn.deallocate(y)
+            ttnn.deallocate(n_emb_dev)
+            xl_denoised = torch.stack([
+                self._edm_host(xl_noisy[k], ru[k], masks[k], t, sd) for k in range(B)])
+            delta = (xl_noisy - xl_denoised) / t
+            xl_host = xl_noisy + step_scale * (float(c_tau_list[tau]) - t) * delta
+        if zij_stack is not invs[0]["zij_pad"]:
+            ttnn.deallocate(zij_stack)
+        for inv in invs:
+            ttnn.deallocate(inv["zij_pad"])
+        # dm_cache's own values are the two SLOTS, not tensors: free what is inside them.
+        for c in single_caches:
+            _free_cached(c.values())
+        _free_cached(dm_cache.get("dit", {}).values())
+        for slot in dm_cache.get("members", []):
+            _free_cached(slot.values())
+        return [self._to_dev(x.unsqueeze(0), ttnn.float32) for x in xl_host]
+
     @staticmethod
     def _edm_host(xl_noisy, rl_update, atom_mask_host, t, sigma_data):
         """EDM output scaling on the host in fp32, ``(c_skip * x + c_out * rl_update)``, masked.
@@ -318,15 +414,20 @@ class OF3SampleDiffusion:
 
     @staticmethod
     def _augment(xl_host, atom_mask_host, rots_list, trans_list, noise_list, tau):
-        """centre_random_augmentation + the step's noise, on the host, each sample its own draws."""
+        """centre_random_augmentation + the step's noise, on the host, each sample its own draws.
+
+        ``atom_mask_host`` may be a list, one mask per row: samples of one target share a mask,
+        members of a batched rollout are different targets and do not."""
         xl_noisy = torch.empty_like(xl_host)
+        per_row = isinstance(atom_mask_host, (list, tuple))
         for k in range(xl_host.shape[0]):
             x = xl_host[k]
+            mask = atom_mask_host[k] if per_row else atom_mask_host
             rots = rots_list[k][tau].to(x.dtype)             # [3, 3]
             trans = trans_list[k][tau].to(x.dtype)           # [3]
-            mean_xl = (x * atom_mask_host[:, None]).sum(0) / atom_mask_host.sum().clamp_min(1.0)
+            mean_xl = (x * mask[:, None]).sum(0) / mask.sum().clamp_min(1.0)
             xl_aug = (x - mean_xl) @ rots.t() + trans
-            xl_aug = xl_aug * atom_mask_host[:, None]
+            xl_aug = xl_aug * mask[:, None]
             xl_noisy[k] = xl_aug + noise_list[k][tau].to(x.dtype)
         return xl_noisy
 
