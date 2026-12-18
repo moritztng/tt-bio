@@ -929,8 +929,8 @@ T2_S1K = True
 # float32, 0.00703 bf16; T2 7.32 -> 6.26 ms a call at batch 4 (bf16), 2.05 -> 1.78 at batch 1. T2_PSIG forces a form on
 # for the benches.
 T2_PSIG = 0
-T2_PSIG_FIRST = None              # tri-state: None = auto True when T2_PSIG is on (BH + WH, bit-exact), True/False = force
-T2_LN_BATCH = None                # tri-state: None = auto (BH kt<=4; WH (8,12) batch>=2, fits L1), True/False = force
+T2_PSIG_FIRST = None              # tri-state: None = auto (BH always; WH under T2PK only, bit-exact), True/False = force
+T2_LN_BATCH = None                # tri-state: None = auto (BH kt<=4; WH (8,12) batch>=2 or trimul_ln_fused), True/False = force
 T2_LN_BLK = None                  # tri-state: None = auto (4 on WH, 1 on BH, bit-identical), int = force
 T2_LN_FUSED = None                # tri-state: None = auto under lever trimul_ln_fused (3 T2PK / 1 seq when ln_batch), int/False = force
 T2_XPACE = None                   # tri-state: None = auto on BH (4 for L1 x), int = force (0 = off)
@@ -944,12 +944,13 @@ def _t2_psig(gate=False, fold=False, res32=False, extra=0):
     return mode if not (gate or fold or res32 or extra or RNE) and _sigpoly(True) else 0
 
 
-def _t2_psig_first(psig):
+def _t2_psig_first(psig, retile=None):
     if not psig:
         return False
     if T2_PSIG_FIRST is not None:
         return bool(T2_PSIG_FIRST)
-    return True
+    from .tenstorrent import is_wormhole
+    return (retile is not None) if is_wormhole() else True
 
 
 def _t2_ln_blk():
@@ -1092,7 +1093,7 @@ def _t2_ln_batch_on(kt, nt, Mb, gate, fold, moved, extra, stats, room, psig=0, b
         return bool(T2_LN_BATCH)
     from .tenstorrent import is_wormhole
     if is_wormhole():
-        if (kt, nt) != (8, 12) or batch < 2:
+        if (kt, nt) != (8, 12) or (batch < 2 and not (T2_LN_FUSED is not False and _lever("trimul_ln_fused"))):
             return False
     elif kt > 4:
         return False
@@ -1446,7 +1447,7 @@ def _build_t2(x, ln_w, ln_b, wp, g, resid, grid, ckc, block, eps, wg=None, moved
     elif ln_blk != 1 and kt % int(ln_blk) == 0:
         defines = defines + [("LN_BLK", str(int(ln_blk)))]
     if psig:
-        defines = defines + [("T2_PSIG", "1")] + ([("T2_PSIG_FIRST", "1")] if _t2_psig_first(psig) else [])
+        defines = defines + [("T2_PSIG", "1")] + ([("T2_PSIG_FIRST", "1")] if _t2_psig_first(psig, retile) else [])
     if res32:   # the float32 z straight to DST: through srcA it would lose 13 mantissa bits
         modes = [ttnn.UnpackToDestMode.Default] * 64
         modes[7] = ttnn.UnpackToDestMode.UnpackToDestFp32
@@ -1655,10 +1656,6 @@ def fused_tail_ln(x, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None, mov
             k = ("t2:l1", "x".join(str(int(d)) for d in x.padded_shape))
             REJECTS[k] = REJECTS.get(k, 0) + 1
             return None
-    sbw = (int(T2_SBW) if T2_SBW is not None
-           else (4 if TT.is_wormhole() and (kt, nt) == (8, 12) and nt % 4 == 0 else None))
-    if sbw is not None and 1 <= sbw <= 4 and nt % sbw == 0:
-        block = (*block[:4], sbw)
     fold = (T2_FOLD or TT.lever("trimul_t2fold")) and moved is None and wg is not None and kt == nt and copy is None
     if stats is not None and retile is None and (not stream16 or copy is not None or moved is not None or fold or (
             tiles + _t2_stats_tiles(kt, nt, block[0])) * MG.tile_bytes(
@@ -1681,12 +1678,16 @@ def fused_tail_ln(x, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None, mov
     else:
         ln_batch = _t2_ln_batch_on(kt, nt, block[0], wg is not None, fold, moved, 0, stats, room, psig=psig, batch=batch)
     ln_fused = _t2_ln_fused(ln_batch, retile, wg is not None, fold, moved, 0, stats)
+    sbw = (int(T2_SBW) if T2_SBW is not None
+           else (4 if TT.is_wormhole() and (kt, nt) == (8, 12) and ln_batch and not ln_fused and nt % 4 == 0 else None))
+    if sbw is not None and 1 <= sbw <= 4 and nt % sbw == 0:
+        block = (*block[:4], sbw)
     ln_blk = _t2_ln_blk()
     pace = _t2_pace(kt, nt, x, g, moved, psig=psig)
     spec = lambda t: (str(t.padded_shape), str(t.dtype), str(t.memory_config()))
     key = ("t2", spec(x), spec(wp), spec(g), str(resid.dtype), spec(ln_w), spec(ln_b), wg is not None, tuple(grid),
            tuple(str(c) for c in ckc), float(eps), _sigpoly(True),
-           RNE, RES_RNE, T2_ABL, psig, _t2_psig_first(psig), ln_batch, ln_fused, ln_blk, pace,
+           RNE, RES_RNE, T2_ABL, psig, _t2_psig_first(psig, xcm), ln_batch, ln_fused, ln_blk, pace,
            T2_DMABL, T2_GROW, T2_S1K, T2_SBIG, T2_SSTR, _t2_zw(kt, nt, x), tuple(block),
            None if moved is None else (spec(moved[0]), moved[1], P), fold, copy is not None,
            _t2_mcast(kt, nt, wg is not None, 0, grid, _rows(x)), str(t2_mm_fid(kt, nt, wg is not None)), stats is not None,
@@ -2183,7 +2184,7 @@ T1_NOG = 0                        # bench-only: no launch computes or writes g_o
 T1_LN_BLK = None                  # tri-state: None = auto (4 on WH, 1 on BH, bit-identical), int = force
 T1_PSIG = None                    # tri-state override for lever trimul_t1_psig (None = follow lever, 0/1 = force)
 T1_PSIG_FIRST = True              # run g + packer sigmoid before p matmul so IL == SBW overlaps (bit-exact)
-T1_PSIG_NOSTALL = None            # tri-state: None = auto (True on WH, False on BH outside bh_fg, bit-exact)
+T1_PSIG_NOSTALL = False           # A/B knob: packer sigmoid without STALLWAIT(STALL_SFPU, MATH) (bit-exact)
 T1_DBL_OUT = False                # A/B knob: double-buffer c_2 / c_21 under T1_SPLIT
 T1_RR = False                     # A/B knob: round-robin unit assignment across cores (breaks DRAM bank lockstep)
 T1_Q_ORDER = 0                    # A/B knob: channel-tile order (0=seq, 1=R:a/W:b, 2=alternating aa/bb)
@@ -2600,10 +2601,7 @@ def _t1_ln_blk():
 
 
 def _t1_psig_nostall():
-    if T1_PSIG_NOSTALL is not None:
-        return bool(T1_PSIG_NOSTALL)
-    from .tenstorrent import is_wormhole
-    return is_wormhole()
+    return bool(T1_PSIG_NOSTALL)
 
 
 def _t1_ln_fused(B, stats, ln1=0):

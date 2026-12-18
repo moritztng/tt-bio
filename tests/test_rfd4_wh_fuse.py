@@ -22,11 +22,15 @@ def test_wh_fuse_levers_registered_and_scoped():
 def test_t1_and_t2_bitexact_wh_defaults(monkeypatch, wormhole):
     monkeypatch.setattr(T, "is_wormhole", lambda: wormhole)
     monkeypatch.setattr(TT, "T1_LN_BLK", None)
-    monkeypatch.setattr(TT, "T1_PSIG_NOSTALL", None)
+    monkeypatch.setattr(TT, "T1_PSIG_NOSTALL", False)
     monkeypatch.setattr(TT, "T2_LN_BLK", None)
+    monkeypatch.setattr(TT, "T2_PSIG_FIRST", None)
     assert TT._t1_ln_blk() == (4 if wormhole else 1)
-    assert TT._t1_psig_nostall() is wormhole
+    assert TT._t1_psig_nostall() is False
     assert TT._t2_ln_blk() == (4 if wormhole else 1)
+    # T2_PSIG_FIRST: always on BH; on WH only under T2PK (retile is not None) so non-PK b1 avoids the sig6 stall.
+    assert TT._t2_psig_first(2, None) is (not wormhole)
+    assert TT._t2_psig_first(2, object()) is True
 
 
 def test_t1_ln_fused_auto_dispatch(monkeypatch):
@@ -47,12 +51,16 @@ def test_t2_ln_fused_and_batch_auto_dispatch(monkeypatch):
     monkeypatch.setattr(TT, "T2_LN_BATCH", None)
     monkeypatch.setattr(T, "is_wormhole", lambda: True)
     room = 1_395_424
-    # On WH (8, 12), ln_batch activates for batch >= 2 and stays off at batch 1.
-    assert TT._t2_ln_batch_on(8, 12, 2, False, False, None, 0, None, room, psig=2, batch=4) is True
-    assert TT._t2_ln_batch_on(8, 12, 2, False, False, None, 0, None, room, psig=2, batch=1) is False
+    # On WH (8, 12), ln_batch activates for batch >= 2 unconditionally, and at batch 1 only under trimul_ln_fused.
+    with T.lever_scope(frozenset()):
+        assert TT._t2_ln_batch_on(8, 12, 2, False, False, None, 0, None, room, psig=2, batch=4) is True
+        assert TT._t2_ln_batch_on(8, 12, 2, False, False, None, 0, None, room, psig=2, batch=1) is False
+    with T.lever_scope(frozenset({"trimul_ln_fused"})):
+        assert TT._t2_ln_batch_on(8, 12, 2, False, False, None, 0, None, room, psig=2, batch=1) is True
     # Blackhole stays gated at kt <= 4 (untouched for RFD4 (8, 12)).
     monkeypatch.setattr(T, "is_wormhole", lambda: False)
-    assert TT._t2_ln_batch_on(8, 12, 2, False, False, None, 0, None, room, psig=2, batch=4) is False
+    with T.lever_scope(frozenset({"trimul_ln_fused"})):
+        assert TT._t2_ln_batch_on(8, 12, 2, False, False, None, 0, None, room, psig=2, batch=4) is False
 
     with T.lever_scope(frozenset()):
         assert TT._t2_ln_fused(True, 11, False, False, None, 0, None) == 0
