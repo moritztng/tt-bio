@@ -26,7 +26,7 @@ FP32_TILE = 4096
 
 MB = 2
 MCAST = True
-LN_FAST = True
+LN_FAST = False
 LN_BLK = 4
 
 _CACHE: dict = {}
