@@ -1,9 +1,13 @@
 """Fused Atom DiT layer kernels (`kernels/atom_dit_fuse`): 19 programs/layer -> 3 programs/layer.
 
 1. `adaln_qkvg`: Attention AdaLN + zero-framed Q|K|V projection + G projection (5 -> 1 program).
+   Writer (NOC 1) loads and multicasts weights in parallel (2 senders) while Reader (NOC 0) +
+   Compute execute row 0 AdaLN, hiding weight DRAM/mcast latency.
 2. `sdpa_generic.sdpa(..., atom_frame=...)`: QKV-fused windowed SDPA with compact output (3 -> 1 program).
 3. `post_sdpa_trans`: o*sigmoid(g) -> o_proj -> gated residual -> Transition AdaLN ->
-   SwiGLU3 (swish/gates/a2b) -> b_to_a -> gated residual (11 -> 1 program).
+   in-DST fused SwiGLU3 (w123 + swiglu3) -> b_to_a -> gated residual (11 -> 1 program).
+   Writer (NOC 1) loads and multicasts w123+wb2a in parallel (4 senders) while Reader (NOC 0) +
+   Compute execute o*sigmoid(g) -> o_proj -> residual -> Transition AdaLN.
 """
 from __future__ import annotations
 
@@ -31,12 +35,10 @@ def _fp32_bits(val: float) -> int:
     return struct.unpack("<I", struct.pack("<f", float(val)))[0]
 
 
-def _mcast_args(device, gx: int, gy: int):
+def _mcast_rect(device, gx: int, gy: int):
     phys = lambda cx, cy: device.worker_core_from_logical_core(ttnn.CoreCoord(cx, cy))  # noqa: E731
     lo, hi = phys(0, 0), phys(gx - 1, gy - 1)
-    grid = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(gx - 1, gy - 1))])
-    return ([lo.x, lo.y, hi.x, hi.y, gx * gy, (lo.x << 16) | lo.y],
-            [ttnn.SemaphoreDescriptor(id=i, core_ranges=grid, initial_value=0) for i in (0, 1)])
+    return [lo.x, lo.y, hi.x, hi.y, gx * gy, (lo.x << 16) | lo.y]
 
 
 def _split(total: int, ncores: int) -> list[tuple[int, int]]:
@@ -59,7 +61,7 @@ def _build_qkvg(a, sc, sh, w_qkvg, qb_rep, qkv_out, g_out, B: int, K: int, D: in
     gx, gy = g.x, g.y
     ncores = gx * gy
     kt = D // TILE
-    use_mcast = ncores > 1
+    use_mcast = ncores >= 2
     core_grid = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(gx - 1, gy - 1))])
 
     def cb(idx, tiles, fp32=False):
@@ -94,11 +96,14 @@ def _build_qkvg(a, sc, sh, w_qkvg, qb_rep, qkv_out, g_out, B: int, K: int, D: in
         cx, cy = c % gx, c // gx
         r0, nr = rows_split[c]
         z0, zn = z_split[c]
-        rd[cx][cy] = [r0, nr, int(c == 0)]
+        sender_id = c if (use_mcast and c < 2) else 255
+        rd[cx][cy] = [r0, nr]
         cp[cx][cy] = [nr]
-        wr[cx][cy] = [r0, nr, z0, zn]
+        wr[cx][cy] = [r0, nr, z0, zn, sender_id]
 
-    mc_args, sems = _mcast_args(dev, gx, gy) if use_mcast else ([], [])
+    mc_args = _mcast_rect(dev, gx, gy) if use_mcast else []
+    sems = ([ttnn.SemaphoreDescriptor(id=i, core_ranges=core_grid, initial_value=0) for i in (0, 1, 2)]
+            if use_mcast else [])
     acc = lambda t: list(ttnn.TensorAccessorArgs(t).get_compile_time_args())  # noqa: E731
     src = ttnn.KernelDescriptor.SourceType.FILE_PATH
     scaler = _packed_bf16_scaler(D)
@@ -106,9 +111,8 @@ def _build_qkvg(a, sc, sh, w_qkvg, qb_rep, qkv_out, g_out, B: int, K: int, D: in
 
     reader = ttnn.KernelDescriptor(
         kernel_source=str(KERNEL_DIR / "adaln_qkvg_reader.cpp"), source_type=src, core_ranges=core_grid,
-        compile_time_args=[kt, scaler, eps, int(use_mcast), cond_rows]
-        + acc(a) + acc(sc) + acc(sh) + acc(w_qkvg) + acc(qb_rep),
-        runtime_args=rd, common_runtime_args=[0, 0, 0, 0, 0] + mc_args,
+        compile_time_args=[kt, scaler, eps, cond_rows] + acc(a) + acc(sc) + acc(sh),
+        runtime_args=rd, common_runtime_args=[0, 0, 0],
         config=ttnn.ReaderConfigDescriptor(),
     )
     compute = ttnn.KernelDescriptor(
@@ -119,8 +123,9 @@ def _build_qkvg(a, sc, sh, w_qkvg, qb_rep, qkv_out, g_out, B: int, K: int, D: in
     )
     writer = ttnn.KernelDescriptor(
         kernel_source=str(KERNEL_DIR / "adaln_qkvg_writer.cpp"), source_type=src, core_ranges=core_grid,
-        compile_time_args=[kt, K, lead_t] + acc(qkv_out) + acc(g_out),
-        runtime_args=wr, common_runtime_args=[0, 0],
+        compile_time_args=[kt, K, lead_t, int(use_mcast)]
+        + acc(qkv_out) + acc(g_out) + acc(w_qkvg) + acc(qb_rep),
+        runtime_args=wr, common_runtime_args=[0, 0, 0, 0] + mc_args,
         config=ttnn.WriterConfigDescriptor(),
     )
     return {"kernels": [reader, compute, writer], "cbs": cbs, "sems": sems, "mc": mc_args}
@@ -143,11 +148,11 @@ def adaln_qkvg(a, sc, sh, w_qkvg, qb_rep, B: int, K: int, D: int, lead: int,
     if e is None:
         e = _CACHE_QKV[key] = _build_qkvg(a, sc, sh, w_qkvg, qb_rep, qkv_out, g_out, B, K, D, lead_t, cond_rows, fid)
     reader, _, writer = e["kernels"]
-    reader.common_runtime_args = [
-        a.buffer_address(), sc.buffer_address(), sh.buffer_address(),
+    reader.common_runtime_args = [a.buffer_address(), sc.buffer_address(), sh.buffer_address()]
+    writer.common_runtime_args = [
+        qkv_out.buffer_address(), g_out.buffer_address(),
         w_qkvg.buffer_address(), qb_rep.buffer_address(),
     ] + e["mc"]
-    writer.common_runtime_args = [qkv_out.buffer_address(), g_out.buffer_address()]
     pd = ttnn.ProgramDescriptor(kernels=e["kernels"], semaphores=e["sems"], cbs=e["cbs"])
     ttnn.generic_op([a, sc, sh, w_qkvg, qb_rep, qkv_out, g_out], pd)
     return qkv_out, g_out
@@ -159,7 +164,8 @@ def _build_post(o, g_in, a, aso, tsc, tsh, tso, wo, w123, wb2a, a_out, B: int, K
     gx, gy = g.x, g.y
     ncores = gx * gy
     kt = D // TILE
-    use_mcast = ncores > 1
+    use_mcast_wo = ncores >= 2
+    use_mcast_w = ncores >= 5
     core_grid = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(gx - 1, gy - 1))])
 
     def cb(idx, tiles, fp32=False):
@@ -189,8 +195,6 @@ def _build_post(o, g_in, a, aso, tsc, tsh, tso, wo, w123, wb2a, a_out, B: int, K
         cb(25, kt),
         cb(26, kt),
         cb(27, kt),
-        cb(28, kt),
-        cb(29, kt),
         cb(30, 2 * kt),
         cb(16, 2 * kt),
     ]
@@ -200,11 +204,22 @@ def _build_post(o, g_in, a, aso, tsc, tsh, tso, wo, w123, wb2a, a_out, B: int, K
     for c in range(ncores):
         cx, cy = c % gx, c // gx
         r0, nr = rows_split[c]
+        # Writer senders for w123+wb2a: cores 1..4 (so core 0 handles wo on NOC 0 without sharing DRAM read)
+        w_sid = (c - 1) if (use_mcast_w and 1 <= c <= 4) else 255
         rd[cx][cy] = [r0, nr, int(c == 0)]
         cp[cx][cy] = [nr]
-        wr[cx][cy] = [r0, nr]
+        wr[cx][cy] = [r0, nr, w_sid]
 
-    mc_args, sems = _mcast_args(dev, gx, gy) if use_mcast else ([], [])
+    mc_wo = _mcast_rect(dev, gx, gy) if use_mcast_wo else []
+    if use_mcast_w:
+        phys = lambda cx, cy: dev.worker_core_from_logical_core(ttnn.CoreCoord(cx, cy))  # noqa: E731
+        lo, hi = phys(0, 0), phys(gx - 1, gy - 1)
+        s0 = phys(1 % gx, 1 // gx)
+        mc_w = [lo.x, lo.y, hi.x, hi.y, ncores, (s0.x << 16) | s0.y]
+    else:
+        mc_w = []
+    sem_ids = list(range(7)) if use_mcast_w else ([0, 1] if use_mcast_wo else [])
+    sems = [ttnn.SemaphoreDescriptor(id=i, core_ranges=core_grid, initial_value=0) for i in sem_ids]
     acc = lambda t: list(ttnn.TensorAccessorArgs(t).get_compile_time_args())  # noqa: E731
     src = ttnn.KernelDescriptor.SourceType.FILE_PATH
     scaler = _packed_bf16_scaler(D)
@@ -212,10 +227,9 @@ def _build_post(o, g_in, a, aso, tsc, tsh, tso, wo, w123, wb2a, a_out, B: int, K
 
     reader = ttnn.KernelDescriptor(
         kernel_source=str(KERNEL_DIR / "post_trans_reader.cpp"), source_type=src, core_ranges=core_grid,
-        compile_time_args=[kt, scaler, eps, int(use_mcast), cond_rows]
-        + acc(o) + acc(g_in) + acc(a) + acc(aso) + acc(tsc) + acc(tsh) + acc(tso)
-        + acc(wo) + acc(w123) + acc(wb2a),
-        runtime_args=rd, common_runtime_args=[0] * 10 + mc_args,
+        compile_time_args=[kt, scaler, eps, int(use_mcast_wo), cond_rows]
+        + acc(o) + acc(g_in) + acc(a) + acc(aso) + acc(tsc) + acc(tsh) + acc(tso) + acc(wo),
+        runtime_args=rd, common_runtime_args=[0] * 8 + mc_wo,
         config=ttnn.ReaderConfigDescriptor(),
     )
     compute = ttnn.KernelDescriptor(
@@ -226,11 +240,11 @@ def _build_post(o, g_in, a, aso, tsc, tsh, tso, wo, w123, wb2a, a_out, B: int, K
     )
     writer = ttnn.KernelDescriptor(
         kernel_source=str(KERNEL_DIR / "post_trans_writer.cpp"), source_type=src, core_ranges=core_grid,
-        compile_time_args=[kt] + acc(a_out),
-        runtime_args=wr, common_runtime_args=[0],
+        compile_time_args=[kt, int(use_mcast_w)] + acc(a_out) + acc(w123) + acc(wb2a),
+        runtime_args=wr, common_runtime_args=[0, 0, 0] + mc_w,
         config=ttnn.WriterConfigDescriptor(),
     )
-    return {"kernels": [reader, compute, writer], "cbs": cbs, "sems": sems, "mc": mc_args}
+    return {"kernels": [reader, compute, writer], "cbs": cbs, "sems": sems, "mc_wo": mc_wo, "mc_w": mc_w}
 
 
 def post_sdpa_trans(o, g_in, a, aso, tsc, tsh, tso, wo, w123, wb2a, B: int, K: int, D: int,
@@ -249,10 +263,11 @@ def post_sdpa_trans(o, g_in, a, aso, tsc, tsh, tso, wo, w123, wb2a, B: int, K: i
     reader, _, writer = e["kernels"]
     reader.common_runtime_args = [
         o.buffer_address(), g_in.buffer_address(), a.buffer_address(), aso.buffer_address(),
-        tsc.buffer_address(), tsh.buffer_address(), tso.buffer_address(),
-        wo.buffer_address(), w123.buffer_address(), wb2a.buffer_address(),
-    ] + e["mc"]
-    writer.common_runtime_args = [a_out.buffer_address()]
+        tsc.buffer_address(), tsh.buffer_address(), tso.buffer_address(), wo.buffer_address(),
+    ] + e["mc_wo"]
+    writer.common_runtime_args = [
+        a_out.buffer_address(), w123.buffer_address(), wb2a.buffer_address(),
+    ] + e["mc_w"]
     pd = ttnn.ProgramDescriptor(kernels=e["kernels"], semaphores=e["sems"], cbs=e["cbs"])
     ttnn.generic_op([o, g_in, a, aso, tsc, tsh, tso, wo, w123, wb2a, a_out], pd)
     return a_out

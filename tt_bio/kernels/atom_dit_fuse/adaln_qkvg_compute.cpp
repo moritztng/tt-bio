@@ -6,6 +6,8 @@
 #define REDUCE_OP PoolType::SUM
 #define REDUCE_DIM ReduceDim::REDUCE_ROW
 #define LN_BLK 4
+#define LN_FAST_MEAN 1
+#define LN_FAST_VAR 1
 #include "api/compute/compute_kernel_api.h"
 #include "api/compute/bcast.h"
 #include "api/compute/eltwise_binary.h"
@@ -45,10 +47,9 @@ struct LnCbs {
 
 void kernel_main() {
     const uint32_t nr = get_arg_val<uint32_t>(0);
-
-    cb_wait_front(cb_w, W_TILES);
-    cb_wait_front(cb_qb, KT);
     if (nr == 0) {
+        cb_wait_front(cb_w, W_TILES);
+        cb_wait_front(cb_qb, KT);
         cb_pop_front(cb_w, W_TILES);
         cb_pop_front(cb_qb, KT);
         return;
@@ -88,6 +89,11 @@ void kernel_main() {
         cb_push_back(cb_bin, KT);
         cb_pop_front(cb_xc, KT);
         cb_pop_front(cb_sh, KT);
+
+        if (r == 0) {
+            cb_wait_front(cb_w, W_TILES);
+            cb_wait_front(cb_qb, KT);
+        }
 
         cb_wait_front(cb_bin, KT);
         cb_reserve_back(cb_qkv, 3 * KT);
