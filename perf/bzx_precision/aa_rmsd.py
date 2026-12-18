@@ -20,7 +20,7 @@ def coords(cif, keys):
 
 def index_arm(arm_dir):
     out = {}
-    for cdir in sorted(arm_dir.glob("c*")):
+    for cdir in sorted([*arm_dir.glob("c*"), *arm_dir.glob("k*")]):
         if not cdir.is_dir(): continue
         for sd in sorted(cdir.glob("struct_*")):
             inp, seed = sd.name[len("struct_"):].rsplit("_s", 1)
