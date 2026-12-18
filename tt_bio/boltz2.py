@@ -308,19 +308,6 @@ WH_LEVERS_FAST = LEVERS_FAST | {"triatt_ln", "apb_ln", "dit_cond_jit", "trimul_s
 # (cfcb_512, AICLK sampled during folds, 0 clock artifacts, stable digests): B=8 13 pairs chips 18-23,25 -0.1943
 # s/fold median (3.7649 @ 1234 -> 3.5617 @ 1231 MHz, range -0.2410..-0.1755); width-16 8 pairs chips 0,1,2,29
 # -0.2166 s/fold median (3.7337 -> 3.5105 @ 1222 MHz, range -0.2437..-0.1797).
-# trimul_gin_hifi2_sn + triatt_lofi_sn (starting-node-only trunk fidelity stack, bzg-variant-fidelity, 2026-12-18):
-# starting-node TriangleMultiplication in-projection at HiFi2 (ending stays HiFi3) and starting-node TriangleAttention
-# sdpa_tail at LoFi (ending stays HiFi2, no-op above 512 tokens). Graded as one stack on 88 paired folds per set
-# (11 complexes x seeds 101-108, 0 failed/non-finite, docking 48/88 in every arm): PASS on all four release gates
-# (11-set vs main79: DockQ +0.0031, TM -0.0006, ipTM -0.0107 [-0.0246, +0.0013], pose 0.855 vs 1.485 A floor;
-# 11-set vs n0: DockQ +0.0065 [+0.0008, +0.0128], TM +0.0007, ipTM -0.0017, pose 0.815 vs 1.549 A;
-# cropped-512 vs main79: DockQ +0.0016, TM -0.0028, ipTM -0.0003 [-0.0295, +0.0272], pose 1.695 vs 2.016 A;
-# cropped-512 vs n0: DockQ +0.0005, TM -0.0005, ipTM -0.0121 [-0.0385, +0.0091], pose 1.578 vs 2.042 A).
-# Graded directly against both previously rejected full-op arms: strictly better TM vs rejected triatt_lofi
-# (+0.0086 [+0.0036, +0.0140] on cropped-512) and strictly better ipTM vs rejected KLJOULES trimul_gin_hifi2
-# (+0.0162 [+0.0066, +0.0266] on cropped-512). Pure-160 W 8-pair warm-switch ABBA on Galaxy .33 chip 14 (B=8
-# cfcb_512, AICLK median 1325 MHz during the folds, host load 4.0-14.5): 3.4418 -> 3.3903 s/fold, -0.0498 s/fold
-# paired median / -0.0537 s/fold paired mean (95 % CI [-0.0632, -0.0443], 8/8 pairs negative, deterministic).
 BH_LEVERS_NORMAL = LEVERS_NORMAL | {"triatt_tail", "adaln_mod", "transition_ws", "ws_resid", "atom_l1", "dit_qkvf",
                                    "dit_qkvf_h4", "trimul_t2", "trimul_t2_psig", "trimul_sig6", "atom_kvw",
                                    "trimul_x8", "pair_x8t", "triatt_k1", "triatt_ln", "trimul_t1", "trimul_t1_psig",
@@ -331,7 +318,7 @@ BH_LEVERS_NORMAL = LEVERS_NORMAL | {"triatt_tail", "adaln_mod", "transition_ws",
                                    "dit_cond_l1", "dit_act_l1", "pair_ln", "pair_ln_hm", "apb_qkvf_bf16", "ie_dev",
                                    "dit_ew_f32", "dit_cond_sh8", "atom_trans_gres", "dit_bias8", "pair_trans_pb",
                                    "diff_lanes", "dit_qsplit", "dit_sdpa_rd", "dit_sig_cons", "dit_sig_bf16",
-                                   "dit_hifi2", "dit_w8", "dit_qkvf_h2", "trimul_gin_hifi2_sn", "triatt_lofi_sn"}
+                                   "dit_hifi2", "dit_w8", "dit_qkvf_h2", "triatt_lofi_sn"}
 # triatt_lofi is fast-only (2026-12-17): it is the whole of the drift that the 88-fold cropped-512 normal grade saw
 # between PR #53 and PR #74. Bisected by PR on 88 paired folds per arm (state/bzg/MAINGRADE.md): #65 TM -0.0032
 # [-0.0080, +0.0015] passes, #70 (the PR that put triatt_lofi in Blackhole normal) TM -0.0076 [-0.0148, -0.0013]

@@ -231,8 +231,7 @@ def test_boltz2_mode_sets_name_only_known_levers():
                                                     "dit_ew_f32", "dit_cond_sh8", "atom_trans_gres", "dit_bias8",
                                                     "pair_trans_pb", "diff_lanes", "dit_qsplit", "dit_sdpa_rd",
                                                     "dit_sig_cons", "dit_sig_bf16", "dit_hifi2", "dit_w8",
-                                                    "dit_qkvf_h2",
-                                                    "trimul_gin_hifi2_sn", "triatt_lofi_sn"}
+                                                    "dit_qkvf_h2", "triatt_lofi_sn"}
     assert B.WH_LEVERS_NORMAL <= B.WH_LEVERS_FAST
     assert B.BH_LEVERS_NORMAL <= B.BH_LEVERS_FAST
     assert B.BH_LEVERS_FAST - B.BH_LEVERS_NORMAL == {"acc_off", "trimul_bres_bh", "opm_b8", "trimul_gin", "triatt_lofi",
@@ -607,17 +606,16 @@ def test_diff3_levers_are_named_boltz2_only_and_blackhole_only():
     assert "dit_sparse_a2t" not in boltz2.BH_LEVERS_FAST
 
 
-def test_variant_scoped_trunk_fidelity_levers(monkeypatch):
-    """`triatt_lofi_sn` and `trimul_gin_hifi2_sn` lower fidelity only on the starting-node variant (`ending is False`),
-    stay in Boltz-2's Blackhole sets only, and stay off on Wormhole or for callers that do not pass `ending`."""
+def test_triatt_lofi_sn_lever(monkeypatch):
+    """`triatt_lofi_sn` lowers SDPA fidelity only on the starting-node variant (`ending is False`),
+    stays in Boltz-2's Blackhole sets only, and stays off on Wormhole or for callers without `ending`."""
     import types
     from tt_bio import boltz2, triatt_sdpa_tail as TST
 
-    sn = {"triatt_lofi_sn", "trimul_gin_hifi2_sn"}
-    assert sn <= frozenset(T.LEVERS) and sn <= T.UNGRADED_LEVERS
-    assert not sn & (T.NORMAL_LEVERS | T.FAST_LEVERS)
-    assert sn <= boltz2.BH_LEVERS_NORMAL <= boltz2.BH_LEVERS_FAST
-    assert not sn & (boltz2.WH_LEVERS_NORMAL | boltz2.WH_LEVERS_FAST)
+    assert "triatt_lofi_sn" in T.LEVERS and "triatt_lofi_sn" in T.UNGRADED_LEVERS
+    assert "triatt_lofi_sn" not in (T.NORMAL_LEVERS | T.FAST_LEVERS)
+    assert "triatt_lofi_sn" in boltz2.BH_LEVERS_NORMAL and "triatt_lofi_sn" in boltz2.BH_LEVERS_FAST
+    assert "triatt_lofi_sn" not in (boltz2.WH_LEVERS_NORMAL | boltz2.WH_LEVERS_FAST)
 
     monkeypatch.setattr(T, "is_wormhole", lambda: False)
     with T.levers("triatt_lofi_sn"):
@@ -630,14 +628,6 @@ def test_variant_scoped_trunk_fidelity_levers(monkeypatch):
     with T.levers("triatt_lofi_sn"):
         assert T.triatt_lofi_on(False) is False
 
-    with T.levers("trimul_gin_hifi2_sn"):
-        assert T.trimul_gin_hifi2_on(False) is True
-        assert T.trimul_gin_hifi2_on(True) is False
-        assert T.trimul_gin_hifi2_on(None) is False
-    with T.levers("trimul_gin_hifi2"):
-        assert all(T.trimul_gin_hifi2_on(e) is True for e in (False, True, None))
-
-    # Verify sdpa_tail picks LoFi only for ending=False under triatt_lofi_sn.
     monkeypatch.setattr(T, "is_wormhole", lambda: False)
     seen = []
     monkeypatch.setattr(TST, "_dram_tile", lambda *a, **kw: True)
@@ -656,4 +646,3 @@ def test_variant_scoped_trunk_fidelity_levers(monkeypatch):
             TST.sdpa_tail(t, t, t, t, t, wo, t, t, 1.0, ending=ending)
     TST._CACHE.clear()
     assert seen == [T.ttnn.MathFidelity.LoFi, T.ttnn.MathFidelity.HiFi2, T.ttnn.MathFidelity.HiFi2]
-
