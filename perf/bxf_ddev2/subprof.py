@@ -38,8 +38,8 @@ def main():
     ap.add_argument("--samples", type=int, default=1)
     ap.add_argument("--fast", action="store_true")
     ap.add_argument("--levers", default="")
-    ap.add_argument("--families", default="trunk,refiner,conf,sampler",
-                    help="comma list of family prefixes to charge sub-ops for")
+    ap.add_argument("--families", default="trunk,refiner,conf",
+                    help="comma list of family prefixes to charge sub-ops for (sampler is traced)")
     a = ap.parse_args()
 
     tree = Path(__file__).resolve().parents[2]
@@ -139,6 +139,9 @@ def main():
         "main_cpu_s": round(stage_host[k], 3),
         "calls": stage_n[k],
     } for k in sorted(stages, key=lambda k: -stages[k])]
+    print("\n=== stage split (bare %.3fs, staged %.3fs) ===" % (bare["fold_s"], stage_run["fold_s"]), flush=True)
+    for s in stage_rows:
+        print("  STAGE %-24s %7.3fs  main_cpu=%6.3fs  n=%d" % (s["stage"], s["total_s"], s["main_cpu_s"], s["calls"]), flush=True)
 
     # ---- pass 2: per-family sub-op host-enqueue vs device-drain split ----------------------
     charged = set(a.families.split(","))
@@ -150,9 +153,10 @@ def main():
     fam = defaultdict(float)
     fam_n = defaultdict(int)
 
+    import tt_bio.tenstorrent as _TT
     def sub_wrap(name, fn):
         def w(*args, **kw):
-            if depth[0] or cur[0] is None or cur[0].split(".")[0] not in charged:
+            if depth[0] or _TT.CAPTURING[0] or cur[0] is None or cur[0].split(".")[0] not in charged:
                 return fn(*args, **kw)
             depth[0] += 1
             ttnn.synchronize_device(dev)
