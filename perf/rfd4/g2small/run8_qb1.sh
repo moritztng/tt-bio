@@ -4,6 +4,8 @@
 # only 128 is short (needs 1.45x, so +6.9% on top of V6). Two candidates are left: more width
 # (256 b16 -> b32 was worth +1.8%, 128 b128 was never run) and the 14.2% whole-design host gap,
 # which gap_diag decomposes. The T1/T2 kernel knobs are closed by Run 6 and are not re-probed.
+# The 256 legs moved to Run 8B on qb1 card 1 (run8b_qb1.sh), which sat idle until 20:01Z, so this
+# window spends all 150 min on the open cell.
 set -euo pipefail
 CARD="${1:-3}"
 OUT="${2:-/home/ttuser/scratch/rfn-bh-small/out8}"
@@ -89,32 +91,47 @@ fair128() { local label="$1" levers="$2" b="$3"; shift 3
 fair256() { local label="$1" levers="$2" b="$3"; shift 3
   run_fair "$label" "$@" TT_BIO_LEVERS="$levers" \
     -- "${FAIR256[@]}" --batch "$b" --lane-width "$b" --heads-on-card --out "$OUT/fair_$label"; }
+# `--lane-width` below `--batch` is what puts engine.design() on the interleaved-lane path.
+fair128l() { local label="$1" levers="$2" b="$3" lane="$4"; shift 4
+  run_fair "$label" "$@" TT_BIO_LEVERS="$levers" \
+    -- "${FAIR128[@]}" --batch "$b" --lane-width "$lane" --out "$OUT/fair_$label"; }
+# Heads on the host, no lanes: the control that separates the lane path from the heads' location.
+fair128_hh() { local label="$1" levers="$2" b="$3"; shift 3
+  run_fair "$label" "$@" TT_BIO_LEVERS="$levers" \
+    -- "${FAIR128[@]}" --batch "$b" --lane-width "$b" --out "$OUT/fair_$label"; }
 
 fair128 "128_b64_v6"    "${V6_LOFI},${V6_TOK}" 64 "${COMMON_ENV[@]}"
 fair128 "128_b64_v6fg"  "${V6_FG}" 64 "${COMMON_ENV[@]}"
 fair128 "128_b64_v6fgs2" "${V6_FGS2}" 64 "${COMMON_ENV[@]}"
 fair128 "128_b64_v6_r2" "${V6_LOFI},${V6_TOK}" 64 "${COMMON_ENV[@]}"
 run_fair "128_b32_base" -- "${FAIR128[@]}" --batch 32 --lane-width 32 --out "$OUT/fair_128_b32_base"
-# Width is the one untested mechanism at 128: it paid +1.8% going 256 b16 -> b32 in Run 7, and
+# Interleaved lanes are the one untried attack on the 9.25 s (14.2%) host gap: `sampler.run_lanes`
+# prepares one lane's next call while the card runs another, so the host half of a step hides behind
+# the other lane's trunk. engine.design() takes that path whenever lane_width < batch with
+# rng=per_design. The 620-token WH reading (no gain) was on a card busy 82.2 of 87.2 s; at 128 the
+# card idles, which is exactly the regime the lane path is for. Heads run on the host there by
+# construction (they are the hidden `complete` stage), so `128_b64_v6_hh` is its control.
+LEG_S=1100
+fair128l "128_b128_l64_v6" "${V6_LOFI},${V6_TOK}" 128 64 "${COMMON_ENV[@]}"
+# Width is the other untested mechanism at 128: it paid +1.8% going 256 b16 -> b32 in Run 7, and
 # 128 b128 holds the same pair-tensor footprint as the 256 b32 leg that ran clean.
 fair128 "128_b128_v6" "${V6_LOFI},${V6_TOK}" 128 "${COMMON_ENV[@]}"
 # The host gap is now the largest single item at 128 (9.25 s, 14.2% of a b64 batch).
+LEG_S=700
 run_gap "gap_128_b64" --spec "$SPEC128" --weights "$W" --batch 64 --levers "${V6_LOFI},${V6_TOK}" \
   --heads-on-card --out "$OUT/gap_128_b64_eager.json"
+# Control for the lane leg: same stack and width, heads on the host, no lanes. The lane leg differs
+# from `128_b64_v6` in two things at once (lanes, heads location); this one isolates the second.
+fair128_hh "128_b64_v6_hh" "${V6_LOFI},${V6_TOK}" 64 "${COMMON_ENV[@]}"
 # Landing question: the graded stack forces six T1/T2 knobs by env (COMMON_ENV), which are module
 # globals in the shared trimul_tail.py. If the levers alone read the same, the Blackhole flip is a
 # lever-set change in rfd4/trunk.py only and no shared kernel default moves.
 fair128 "128_b64_v6_noenv" "${V6_LOFI},${V6_TOK}" 64
-# 256 has already cleared its 1.35x bar at b32; these legs price the same levers there.
-fair256 "256_b16_v6"     "${V6_LOFI},${V6_TOK}" 16 "${COMMON_ENV[@]}"
-fair256 "256_b16_v6fg"   "${V6_FG}" 16 "${COMMON_ENV[@]}"
-fair256 "256_b16_v6fgs2" "${V6_FGS2}" 16 "${COMMON_ENV[@]}"
-fair256 "256_b16_v6_r2"  "${V6_LOFI},${V6_TOK}" 16 "${COMMON_ENV[@]}"
-run_fair "256_b8_base" -- "${FAIR256[@]}" --batch 8 --lane-width 8 --out "$OUT/fair_256_b8_base"
-run_gap "gap_256_b16" --spec "$SPEC256" --weights "$W" --batch 16 --levers "${V6_LOFI},${V6_TOK}" \
-  --heads-on-card --out "$OUT/gap_256_b16_eager.json"
-fair256 "256_b16_v6_noenv" "${V6_LOFI},${V6_TOK}" 16
-# Lowest value last: this only asks whether width keeps paying past b32.
-fair256 "256_b64_v6" "${V6_LOFI},${V6_TOK}" 64 "${COMMON_ENV[@]}"
+# If b128 wins on width, where is the knee: b96 is the rung between it and b64.
+fair128 "128_b96_v6" "${V6_LOFI},${V6_TOK}" 96 "${COMMON_ENV[@]}"
+# A second lane shape, only if the window still holds: three lanes of 64 amortise the host tail
+# further, at the cost of a longer batch.
+LEG_S=1500
+fair128l "128_b192_l64_v6" "${V6_LOFI},${V6_TOK}" 192 64 "${COMMON_ENV[@]}"
 
 echo "$(stamp) === Run 8 ALLDONE ==="
