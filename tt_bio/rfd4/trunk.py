@@ -1196,12 +1196,22 @@ class PairUpdate(Module):
         self.pair_write = pair_write
         # pair_block: the transition's weights for one `pair_relu` program, bfp8 (in bf16 they would not fit L1)
         self.tr_ws = None
+        self.tr_ws_folded = False
         if lever("pair_block"):
             from .. import pair_swiglu_ws
             g = lambda k: self.weights[f"transition_out.{k}"].float()  # noqa: E731
-            self.tr_ws = pair_swiglu_ws.relu_weights(g("linear_1.weight").t(), g("linear_1.bias"),
-                                                     g("linear_2.weight").t(), g("linear_2.bias"), self.device,
-                                                     dtype=ttnn.bfloat8_b)
+            if lever("pair_block_fast") or lever("pair_block_lofi"):
+                self.tr_ws = pair_swiglu_ws.relu_weights_folded(
+                    g("linear_1.weight").t(), g("linear_1.bias"),
+                    g("linear_2.weight").t(), g("linear_2.bias"),
+                    g("layer_norm.weight"), g("layer_norm.bias"),
+                    self.device, dtype=ttnn.bfloat8_b,
+                )
+                self.tr_ws_folded = True
+            else:
+                self.tr_ws = pair_swiglu_ws.relu_weights(g("linear_1.weight").t(), g("linear_1.bias"),
+                                                         g("linear_2.weight").t(), g("linear_2.bias"), self.device,
+                                                         dtype=ttnn.bfloat8_b)
         ident = lambda x: x  # noqa: E731
         self.ln_w = self.torch_to_tt("layer_norm_in.weight", transform=ident, dtype=self.dtype)
         self.ln_b = self.torch_to_tt("layer_norm_in.bias", transform=ident, dtype=self.dtype)
@@ -1306,16 +1316,22 @@ class PairUpdate(Module):
         ln = (self.tr_ln_w, self.tr_ln_b)
         if not pair_swiglu_ws.relu_eligible(z, w1, w2, ln, resid=resid):
             return None
+        fast = lever("pair_block_fast") or lever("pair_block_lofi")
+        lofi = lever("pair_block_lofi")
         ufid = None if ops.taping() else getattr(self, "_untaped_relu_fid", None)
         if ufid is not None:
-            fid = ufid
+            fid, aux_fid, act8 = ufid, None, False
+        elif lofi:
+            fid, aux_fid, act8 = ttnn.MathFidelity.LoFi, ttnn.MathFidelity.HiFi4, True
         else:
             fid = ttnn.MathFidelity.HiFi2 if lever("pair_block_hifi2") else self.compute_kernel_config.math_fidelity
+            aux_fid, act8 = None, False
+        kw = dict(fidelity=fid, ln=ln + (EPS,), resid=resid,
+                  fast=fast, folded=self.tr_ws_folded, act8=act8, aux_fidelity=aux_fid)
         if pb is not None and resid is z and pair_swiglu_ws.pb_eligible(z):
-            z, zb, self.biases = pair_swiglu_ws.pair_relu(z, w1, b1, w2, b2, fidelity=fid, ln=ln + (EPS,), resid=resid,
-                                                          pb=pb)
+            z, zb, self.biases = pair_swiglu_ws.pair_relu(z, w1, b1, w2, b2, pb=pb, **kw)
             return z, zb
-        return pair_swiglu_ws.pair_relu(z, w1, b1, w2, b2, fidelity=fid, ln=ln + (EPS,), resid=resid)
+        return pair_swiglu_ws.pair_relu(z, w1, b1, w2, b2, **kw)
 
     def _transition(self, z, pair_mask_c):
         """The masked transition update."""
@@ -1655,7 +1671,10 @@ WH_TOKEN_LEVERS = frozenset({"tok_exact_clean", "tok_qkvg_packed", "tok_attn_mas
 #: is ungraded (state/spd-m-rfd4.md).
 #: `pair_recycle` runs here on the bfp8 pair stream: 336 tokens on one Galaxy chip at 1000 MHz, 25.37 -> 25.08 s a
 #: design at batch 1 and 22.34 -> 22.06 at batch 4; binder grade PASS, 32 designs a side at both (state/rfn/GRADE2.md 7).
-WH_FAST_LEVERS = (NORMAL_LEVERS - {"pair_bias_fuse"}) | {"mask_at_mix_z8"} | WH_TOKEN_LEVERS
+#: `pair_block_lofi` runs here on the bfp8 pair stream (`WS_Z8 + WS_RES_X + WS_ACT8`, LoFi fc1/fc3, HiFi4 LN):
+#: 352 tokens batch 4 on one Galaxy chip at 1000 MHz, 19.471 -> 17.944 s a design (-1.527 s, 1.0851x), finite CIFs
+#: (state/rfn/WH-TRANSITION.md).
+WH_FAST_LEVERS = (NORMAL_LEVERS - {"pair_bias_fuse"}) | {"mask_at_mix_z8", "pair_block_lofi"} | WH_TOKEN_LEVERS
 #: Wormhole normal adds `trimul_t1_stats`: outer_residual writes the LayerNorm row mean and
 #: rstd of the z it emits, so the outgoing triangle multiplication's T1 skips its own reduction. `pair_bias_fuse`
 #: (also in `NORMAL_LEVERS` for Blackhole, 64 B rows via `WS_PB_PAIR`): the pair transition also computes the next
@@ -1685,8 +1704,16 @@ WH_FAST_LEVERS = (NORMAL_LEVERS - {"pair_bias_fuse"}) | {"mask_at_mix_z8"} | WH_
 #: tokens, 32 designs a side: binder grade PASS at batch 1 and batch 4. Same chip at 1000 MHz, both levers: 25.29 ->
 #: 24.89 s a design at batch 1, 21.43-21.62 -> 19.95-20.17 at batch 4 in four pairs (state/rfn/GRADE2.md 7, 9).
 #: It is in `NORMAL_LEVERS`, so every set here carries it.
+#: `pair_block_lofi`: `pair_block` with f64-folded LN affine (`LN_NO_GB`), `WS_RES_X` (`OG=4`, drops the extra `z`
+#: read and fp32 residual unpack), packer hardware ReLU (`WS_PACK_RELU`), 4-tile LN and FPU 1-tile reductions
+#: (`LN_BLK=4`, `LN_MMRED`, `LN_FAST_VAR`, `LN_FAST_MEAN`, `WS_PB_SQ1`, `WS_WFL`), LoFi `fc1`/`fc3` with bfp8 internal
+#: activations (`WS_ACT8`), and HiFi4 kept on LN and pair bias. 336 tokens in the 352 bucket at 1000 MHz: counterbalanced
+#: batch 4 19.570 -> 17.979 s a design (-1.591 s, 1.0885x), batch 1 24.027 -> 22.361 (-1.665 s, 1.0745x), cross-chip
+#: determinism 4/4 bit-identical, 128 b8 / 256 b4 / 512 b1 smokes finite. Official n=32 binder grade PASS (Rg KS d=0.125
+#: p=0.967, CA RMSD median 5.13 A against a 28.38 A seed floor, 32/32 under; state/rfn/WH-TRANSITION.md). `pair_block_fast`
+#: (HiFi2 bf16, -1.116 s at b4, n=32 PASS) remains opt-in. Blackhole is graded separately.
 WH_NORMAL_LEVERS = NORMAL_LEVERS | {"trimul_t1_stats", "trimul_t1_fgmask", "trimul_t2_psig",
-                                    "trimul_t1b8_near"} | WH_TOKEN_LEVERS
+                                    "trimul_t1b8_near", "pair_block_lofi"} | WH_TOKEN_LEVERS
 
 
 #: Levers training leaves out (D43, state/r4t/rows/perf.md): every lever that serves at crop 256. With all on, the
@@ -1697,7 +1724,8 @@ WH_NORMAL_LEVERS = NORMAL_LEVERS | {"trimul_t1_stats", "trimul_t1_fgmask", "trim
 #: B1 (r4t-bwd, default off): run non-final recycle cycles under `ops.suspend_tape()` ("fp32" or "bf16").
 RECYCLE_SERVE = ""
 
-TRAIN_DROPS = frozenset({"dit_sigf32", "pair_bf16z", "tok_recycle_mm", "tok_w8", "transition_b8"})
+TRAIN_DROPS = frozenset({"dit_sigf32", "pair_bf16z", "tok_recycle_mm", "tok_w8", "transition_b8",
+                         "pair_block_fast", "pair_block_lofi"})
 
 
 def mode_levers(training: bool = False) -> frozenset:
