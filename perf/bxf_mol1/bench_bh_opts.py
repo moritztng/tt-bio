@@ -73,7 +73,7 @@ for C, ncalls, use_ws in [(320, 1600, False), (448, 480, True)]:
             setattr(T, k, v)
         T.T1_WSTREAM = 1 if use_ws else 0
         try:
-            levs = {"trimul_t1", "trimul_t1_w8", "trimul_t1b8", "trimul_t1g8", "trimul_t1_psig", "trimul_t1_fgate", "trimul_t1split", "trimul_t1_c448g2"}
+            levs = {"trimul_t1", "trimul_t1w8", "trimul_t1b8", "trimul_t1g8", "trimul_t1_psig", "trimul_t1_fgate", "trimul_t1split", "trimul_t1_c448g2"}
             if b8_near: levs.add("trimul_t1b8_near")
             if use_ws: levs.add("trimul_t1_wstream")
             with TT.levers(frozenset(levs)):
@@ -152,7 +152,7 @@ for C, ncalls in [(320, 1600), (448, 480)]:
         z_t = to_tt(z_h, ttnn.bfloat16)
         try:
             levs = {"trimul_t2", "trimul_t2w", "trimul_t2_psig", "pair_x8t"}
-            if hifi2: levs.add("trimul_t2_hifi2")
+            if hifi2: levs.add("trimul_tail_hifi2")
             with TT.levers(frozenset(levs)):
                 out = T.fused_tail_ln(x_in, ln_w, ln_b, wp, g_d, z_t, ckc, GRID)
             return out, z_t
@@ -200,7 +200,7 @@ for C, ncalls in [(320, 1600), (448, 480)]:
             ttnn.deallocate(zt)
             saved = {k: getattr(T, k) for k in knobs}
             for k, v in knobs.items(): setattr(T, k, v)
-            levs = frozenset({"trimul_t2", "trimul_t2w", "trimul_t2_psig", "pair_x8t"} | ({"trimul_t2_hifi2"} if h2 else set()))
+            levs = frozenset({"trimul_t2", "trimul_t2w", "trimul_t2_psig", "pair_x8t"} | ({"trimul_tail_hifi2"} if h2 else set()))
             def step():
                 with TT.levers(levs):
                     T.fused_tail_ln(xin, ln_w, ln_b, wp, g_d, z_bench, ckc, GRID)
