@@ -39,6 +39,12 @@ case "$JOB" in
          for k in 0 1 0 1; do echo "--- c=$c xn8=$k $(date -u +%FT%TZ)"
            $R perf/spd_trimul/in_t1.py --c $c --hidden $c --ns 256,512 --reps 10 --fid HiFi2 --w8 --set "$K,T1_XN8=$k" \
              --out $W/xn8_c$c.jsonl; echo "rc=$?"; done; done;;
+  mol1) # trimul_t1_xn8 in Mol-1's fold (its c_z 448 pairmixer runs T1 as 4 channel groups): ARMS in order, one
+       # process each, warm 3 on one 512-token input
+       for a in ${ARMS:-base xn8 xn8 base}; do L=""; [ "$a" = xn8 ] && L=":L=+trimul_t1_xn8"
+         echo "--- mol1 $a $(date -u +%FT%TZ)"
+         timeout 2400 python perf/spd/bench.py --model mol1 --chip $CHIP --arm "$a:fast$L" --inputs ${INP:-9TH6_512} \
+           --seed 101 --warm 3 --data /home/ttuser/bxf/spd-data --out $W/mol1/$a-c$CHIP-$(date +%H%M%S); echo "rc=$?"; done;;
   fold) timeout 3600 python perf/bxf_esmf/probe_arm1.py --out $W/fold_base.json --label base --repeat 4; echo "rc=$?";;
 esac
 echo "=== done $(date -u +%FT%TZ) ==="
