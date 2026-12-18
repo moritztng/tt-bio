@@ -1,0 +1,166 @@
+"""Where a SERVED OpenFold3 fold's 12.5 s goes, with no unattributed remainder by construction.
+
+`fold_timeline.py` prices the PAGE fold (one pre-featurised fixture). The rate cell runs the serving
+path -- `stage_input` -> `_openfold3_inputs` -> `openfold3_device_fold` -> `_openfold3_emit` -- and
+pass 32 could name only 6.9 s of its 12.5 s. This brackets every top-level call that path makes, at
+the same two levels `fold_timeline` uses (host_s = until the call returns, synced_s = until the card
+is drained after it), so the stage times add up to the fold wall and the residual line is printed
+rather than inferred.
+
+  python3 perf/bxf_of3/served_timeline.py --tree $WT --data ~/spd-data \
+      --inputs 28VJ_512,9DBP_512,9HL2_512 [--fast] --out x.json
+"""
+import argparse, base64, json, os, sys, tempfile, time
+from pathlib import Path
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--tree", type=Path, required=True)
+    ap.add_argument("--data", type=Path, default=Path("~/spd-data").expanduser())
+    ap.add_argument("--inputs", required=True)
+    ap.add_argument("--fast", action="store_true")
+    ap.add_argument("--samples", type=int, default=1)
+    ap.add_argument("--out", type=Path, required=True)
+    a = ap.parse_args()
+    tree = a.tree.resolve()
+    sys.path.insert(0, str(tree)); sys.path.insert(0, str(tree / "perf"))
+    import clocksample
+    import torch
+    torch.set_grad_enabled(False)
+    import ttnn
+    import tt_bio.tenstorrent as T
+    import tt_bio.worker as W
+    from tt_bio import esmfold2 as _E
+    from tt_bio import openfold3_host_prep as HP
+    from tt_bio.main import _resolve_sampling_steps
+    from tt_bio.worker import _WorkerState, _ensure_local_artifacts, stage_input
+    assert Path(T.__file__).resolve().is_relative_to(tree), f"tt_bio came from {T.__file__}"
+
+    names = a.inputs.split(",")
+    noop = lambda *x, **k: None
+    _E.set_progress(noop)
+    T.get_device()
+    work = Path(tempfile.mkdtemp(prefix="of3-stl-"))
+    cfg = dict(model="openfold3", fast=a.fast, output_format="cif", recycling_steps=None,
+               sampling_steps=_resolve_sampling_steps(None, "openfold3"), diffusion_samples=a.samples,
+               seed=101, trace=False, msa_dir=str(a.data / "msa"), msa_cache_only=True,
+               struct_dir=str(work / "out"), use_msa_server=True, msa_db_path=None, use_envdb=False,
+               msa_endpoint=None, single_sequence=False, msa_server_url="https://api.colabfold.com",
+               msa_pairing_strategy="greedy", msa_server_username=None, msa_server_password=None,
+               api_key_value=None, max_msa_seqs=8192, write_pae=False, write_pde=False,
+               write_embeddings=False, method=None)
+    _ensure_local_artifacts(cfg)
+    state = _WorkerState("tenstorrent")
+    state.load_model(cfg)
+    state.bind_run("of3-stl", cfg)
+    state.pfn = noop
+    dev = state.model.device
+
+    rec = {}
+
+    def bracket(name, fn, sync=True):
+        def w(*args, **kw):
+            if sync:
+                ttnn.synchronize_device(dev)
+            t0 = time.perf_counter()
+            r = fn(*args, **kw)
+            th = time.perf_counter() - t0
+            if sync:
+                ttnn.synchronize_device(dev)
+            ts = time.perf_counter() - t0
+            row = rec.setdefault(name, {"n": 0, "host_s": 0.0, "synced_s": 0.0})
+            row["n"] += 1; row["host_s"] += th; row["synced_s"] += ts
+            return r
+        return w
+
+    # module-level calls the serving path makes, resolved from globals at call time
+    patched = []
+    for mod, attr in ((W, "openfold3_host_inputs"), (W, "openfold3_device_fold"),
+                      (W, "_openfold3_fold_kwargs"), (HP, "run_input_atom_encoder"),
+                      (HP, "ref_atom_embed"), (HP, "ref_atom_embed_device"),
+                      (T, "program_cache_for")):
+        if getattr(mod, attr, None) is None:
+            continue
+        patched.append((mod, attr, getattr(mod, attr)))
+    m = state.model
+    stages = [s for s in ("input_glue", "trunk", "_gen_rollout", "sampler", "_confidence")
+              if getattr(m, s, None) is not None]
+    saved_stage = {s: getattr(m, s) for s in stages}
+    saved_fold = m.fold
+    saved_emit = state._openfold3_emit
+
+    def arm():
+        for mod, attr, orig in patched:
+            setattr(mod, attr, bracket(attr, orig))
+        for s in stages:
+            setattr(m, s, bracket(s, saved_stage[s]))
+        m.fold = bracket("model.fold", saved_fold)
+        state._openfold3_emit = bracket("_openfold3_emit", saved_emit)
+
+    def disarm():
+        for mod, attr, orig in patched:
+            setattr(mod, attr, orig)
+        for s in stages:
+            setattr(m, s, saved_stage[s])
+        m.fold = saved_fold
+        state._openfold3_emit = saved_emit
+
+    out = {"tree": str(tree), "fast": a.fast, "samples": a.samples, "inputs": names,
+           "host": os.uname().nodename, "card": os.environ.get("TT_VISIBLE_DEVICES"),
+           "levers": os.environ.get("TT_BIO_LEVERS", ""), "bucket": os.environ.get("OF3_ATOM_BUCKET", ""),
+           "started": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "passes": []}
+
+    def run_pass(tag, armed):
+        folds = []
+        with clocksample.during(period=1.0) as clk:
+            for n in names:
+                rec.clear()
+                job = {"id": f"{tag}-{n}", "name": f"{n}.yaml",
+                       "input_b64": base64.b64encode((a.data / "inputs" / f"{n}.yaml").read_bytes()).decode()}
+                d = Path(tempfile.mkdtemp(prefix=f"of3-stl-{job['id']}-", dir=work)); (d / "out").mkdir()
+                t_s = time.perf_counter()
+                path = stage_input(job, d / job["name"])
+                stage_s = time.perf_counter() - t_s
+                if armed:
+                    arm()
+                t0 = time.perf_counter()
+                state.fold_one(path, dict(cfg, struct_dir=str(d / "out"), job_id=job["id"]))()
+                wall = time.perf_counter() - t0
+                if armed:
+                    disarm()
+                st = {k: {kk: (round(vv, 4) if isinstance(vv, float) else vv) for kk, vv in v.items()}
+                      for k, v in rec.items()}
+                row = {"job": n, "wall_s": round(wall, 3), "stage_input_s": round(stage_s, 3), "stages": st}
+                if armed:
+                    top = ("openfold3_host_inputs", "openfold3_device_fold", "_openfold3_emit")
+                    named = sum(st[k]["synced_s"] for k in top if k in st)
+                    row["top_named_s"] = round(named, 3)
+                    row["residual_s"] = round(wall - named, 3)
+                    if "openfold3_device_fold" in st:
+                        inner = ("_openfold3_fold_kwargs", "model.fold", "program_cache_for")
+                        row["device_fold_residual_s"] = round(
+                            st["openfold3_device_fold"]["synced_s"]
+                            - sum(st[k]["synced_s"] for k in inner if k in st), 3)
+                    if "model.fold" in st:
+                        row["fold_glue_s"] = round(
+                            st["model.fold"]["synced_s"]
+                            - sum(st[s]["synced_s"] for s in stages if s in st), 3)
+                folds.append(row)
+                print(f"[stl] {tag} {n} wall {wall:.3f} s" +
+                      (f" residual {row['residual_s']:.3f}" if armed else ""), flush=True)
+        cs = clk.summary().get(0) or {}
+        out["passes"].append({"tag": tag, "armed": armed, "folds": folds,
+                              "loadavg": os.getloadavg()[0],
+                              "aiclk": {k: cs.get(k) for k in ("median", "min", "max", "n")}})
+        a.out.parent.mkdir(parents=True, exist_ok=True)
+        a.out.write_text(json.dumps(out, indent=1) + "\n")
+
+    run_pass("p0", False)        # compiles + a plain warm wall to compare the bracketed pass against
+    run_pass("p1", False)
+    run_pass("p2", True)
+    print("SERVED TIMELINE DONE", flush=True)
+
+
+if __name__ == "__main__":
+    main()
