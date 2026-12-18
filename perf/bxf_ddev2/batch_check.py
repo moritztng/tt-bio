@@ -87,7 +87,7 @@ def main() -> int:
         return dt, res, node
 
     cold_s, cold_res, cold_clk = clk_run(one_fold)
-    print(f"[cold] wall={cold_s:.3f}s plddt={cold_res[0].get('plddt')} aiclk={cold_clk}", flush=True)
+    print(f"[cold] wall={cold_s:.3f}s plddt={cold_res[1].get('plddt')} aiclk={cold_clk}", flush=True)
 
     out = {
         "model": "opendde-v2", "mode": a.mode, "size": a.size, "target": a.target,
