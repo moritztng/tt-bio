@@ -75,24 +75,26 @@ def gate_window(gate, m_tiles: int):
 
 
 def matmul_gate_add(x, w, b, gate, resid, cfg, grid, ckc, memory_config=ttnn.DRAM_MEMORY_CONFIG, out_dtype=None,
-                    transpose=True):
+                    transpose=True, sig_gate=False):
     """resid + gate * (x @ w + b), [.., N] at `out_dtype` (default the residual's), for block config `cfg` (M, K, N, subblock_h, subblock_w) on `grid`, or
     None where the residual's tile grid is not the output's or the gate's rows neither match nor divide it (the
     caller keeps the projection and the addcmul). `b` may be None; `gate` a tensor or a `(t, off, width, row)` window
-    of one, with the output's rows or one sample's rows shared by every sample."""
+    of one, with the output's rows or one sample's rows shared by every sample. When `sig_gate=True` (bfloat16 gate),
+    applies exact fp32-DST sigmoid with RNE bf16 rounding to the gate in-kernel (`dit_ew_f32` exact)."""
     n = int(w.padded_shape[-1])
     m_tiles = 1
     for d in list(x.padded_shape)[:-1]:
         m_tiles *= d
     m_tiles //= 32
     win = gate_window(gate, m_tiles)
+    ck = MG.ckc_args(ckc)
     if (win is None or list(resid.padded_shape)[:-1] != list(x.padded_shape)[:-1] or int(resid.padded_shape[-1]) != n
-            or resid.layout != ttnn.TILE_LAYOUT or (gate[2] if isinstance(gate, tuple) else int(gate.shape[-1])) != n):
+            or resid.layout != ttnn.TILE_LAYOUT or (gate[2] if isinstance(gate, tuple) else int(gate.shape[-1])) != n
+            or (sig_gate and (win[0].dtype != ttnn.bfloat16 or not bool(ck[2])))):
         STATS[1] += 1
         return None
     g, page0, wt, gmt = win
     dev = x.device()
-    ck = MG.ckc_args(ckc)
     # fp32 accumulation into an fp32 stream with no bias: the epilogue runs on the SFPU at fp32 (compute.cpp,
     # MM_GRES_FP32); the FPU path would round the residual to tf32
     fp32 = bool(ck[2]) and resid.dtype == ttnn.float32 and b is None
@@ -103,7 +105,7 @@ def matmul_gate_add(x, w, b, gate, resid, cfg, grid, ckc, memory_config=ttnn.DRA
                                          memory_config)
     spec = lambda t: (tuple(t.padded_shape), t.dtype, t.memory_config().buffer_type, t.memory_config().memory_layout)
     key = (spec(x), spec(w), spec(b), spec(resid), spec(g), wt, spec(out), tuple(cfg), tuple(grid),
-           tuple(str(c) for c in ck), fp32, gmt, bool(transpose))
+           tuple(str(c) for c in ck), fp32, gmt, bool(transpose), bool(sig_gate))
     entry = _CACHE.get(key)
     defs = {"MM_RESID": 1, "MM_GRES": 1, "MM_GRES_GATE_WT": wt, "MM_GRES_GATE_MT": gmt}
     if entry is None:
@@ -112,9 +114,13 @@ def matmul_gate_add(x, w, b, gate, resid, cfg, grid, ckc, memory_config=ttnn.DRA
         core_grid = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid[0] - 1, grid[1] - 1))])
         entry["cbs"].append(MG._cb(5, core_grid, MG.tile_bytes(resid.dtype), cfg[0] * cfg[2], resid.dtype))
         entry["cbs"].append(MG._cb(6, core_grid, MG.tile_bytes(g.dtype), cfg[0] * cfg[2], g.dtype))
+        if sig_gate:
+            entry["cbs"].append(MG._cb(7, core_grid, MG.tile_bytes(g.dtype), 4, g.dtype))
         compute = entry["kernels"][4]
         compute.kernel_source = str(KERNEL_DIR / "compute.cpp")
-        compute.defines = [("FUSE_BIAS", "1"), ("MM_RESID", "1"), ("MM_GRES", "1")] + ([("MM_GRES_FP32", "1")] if fp32 else [])
+        compute.defines = ([("FUSE_BIAS", "1"), ("MM_RESID", "1"), ("MM_GRES", "1")]
+                           + ([("MM_GRES_FP32", "1")] if fp32 else [])
+                           + ([("MM_GRES_SIG", "1")] if sig_gate else []))
         if fp32:
             cfg_c = ttnn.ComputeConfigDescriptor(math_fidelity=ck[0], math_approx_mode=ck[1], fp32_dest_acc_en=True,
                                                  dst_full_sync_en=ck[3])
