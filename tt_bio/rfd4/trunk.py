@@ -1133,7 +1133,7 @@ FAST_LEVERS = NORMAL_LEVERS
 #: is ungraded (state/spd-m-rfd4.md).
 #: `pair_recycle` runs here on the bfp8 pair stream: 336 tokens on one Galaxy chip at 1000 MHz, 25.37 -> 25.08 s a
 #: design at batch 1 and 22.34 -> 22.06 at batch 4; binder grade PASS, 32 designs a side at both (state/rfn/GRADE2.md 7).
-WH_FAST_LEVERS = (NORMAL_LEVERS - {"pair_bias_fuse"}) | {"mask_at_mix_z8"}
+WH_FAST_LEVERS = (NORMAL_LEVERS - {"pair_bias_fuse"}) | {"mask_at_mix_z8", "trimul_t2pk", "trimul_ln_fused"}
 #: Wormhole normal adds `trimul_t1_stats`: outer_residual writes the LayerNorm row mean and
 #: rstd of the z it emits, so the outgoing triangle multiplication's T1 skips its own reduction. `pair_bias_fuse`
 #: (also in `NORMAL_LEVERS` for Blackhole, 64 B rows via `WS_PB_PAIR`): the pair transition also computes the next
@@ -1163,8 +1163,11 @@ WH_FAST_LEVERS = (NORMAL_LEVERS - {"pair_bias_fuse"}) | {"mask_at_mix_z8"}
 #: tokens, 32 designs a side: binder grade PASS at batch 1 and batch 4. Same chip at 1000 MHz, both levers: 25.29 ->
 #: 24.89 s a design at batch 1, 21.43-21.62 -> 19.95-20.17 at batch 4 in four pairs (state/rfn/GRADE2.md 7, 9).
 #: It is in `NORMAL_LEVERS`, so every set here carries it.
+#: `trimul_t2pk` (bit-exact): T2 reads the contraction's channel-major output directly and re-tiles it with the
+#: packer, skipping `permute_back_pk` where Mb >= 2 and unit balance >= 0.85 (352 b4). `trimul_ln_fused`: fuses
+#: T1 and T2 LayerNorm reductions (`acc_to_dest` mean/var + `var+eps->rsqrt`) and in-DEST affine (state/rfn/WH-FUSE.md).
 WH_NORMAL_LEVERS = NORMAL_LEVERS | {"trimul_t1_stats", "trimul_t1_fgmask", "trimul_t2_psig",
-                                    "trimul_t1b8_near"}
+                                    "trimul_t1b8_near", "trimul_t2pk", "trimul_ln_fused"}
 
 
 #: Levers training leaves out (D43, state/r4t/rows/perf.md): every lever that serves at crop 256. With all on, the
