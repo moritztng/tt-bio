@@ -29,10 +29,10 @@ PYTHON = sys.executable
 FAST_GROUP_ARMS: list[tuple[str, str, dict[str, str]]] = [
     ("f_ref_memo",     "+ref_memo", {}),
     ("f_dit_shoist",   "+dit_shoist", {}),
-    ("f_dit_stack",    "+dit_shoist,+dit_hifi2,+dit_q128,+dit_sdpa_rd,+dit_kv_res,+dit_kl1", {}),
-    ("f_triatt_tail",  "+triatt_sdpa_tail,+triatt_k1,+triatt_tail_t_pipe,+triatt_tail_zt", {}),
-    ("f_triatt_lofi",  "+triatt_sdpa_tail,+triatt_k1,+triatt_tail_t_pipe,+triatt_tail_zt,+triatt_lofi_sn", {}),
-    ("f_trans_pb",     "+pair_trans_pb,+ws_lut2,+ws_resid,+ws_ln_resid,+transition_b8,+pair_ln,+pair_ln_hm", {}),
+    ("f_dit_stack",    "+dit_shoist,+dit_hifi2,+dit_sdpa_rd,+dit_kv_res,+dit_kl1", {}),
+    ("f_triatt_tail",  "+triatt_sdpa_tail,+triatt_k1,+triatt_tail_t_pipe", {}),
+    ("f_triatt_lofi",  "+triatt_sdpa_tail,+triatt_k1,+triatt_tail_t_pipe,+triatt_lofi_sn", {}),
+    ("f_trans_pb",     "+pair_trans_pb,+ws_lut2,+ws_resid,+transition_b8,+pair_ln", {}),
     ("f_trimul_t12",   "+trimul_t1_psig,+trimul_t2_psig,+trimul_t1_hrr,+trimul_t2fold,+trimul_bres_bh,+trimul_gin_hifi2_sn,+opm_b8", {}),
     ("f_trimul_x8",    "-trimul_t2cm,+pair_x8t,+trimul_x8,+trimul_t1_psig,+trimul_t2_psig,+trimul_t1_hrr,+trimul_bres_bh,+trimul_gin_hifi2_sn,+opm_b8", {}),
     ("f_superset_dev", "", {"TT_BIO_OF3_SUPERSET_HOST": "0"}),
@@ -300,7 +300,7 @@ def main() -> None:
     if results.get("f_triatt_tail", {}).get("status") == "ok":
         norm_cons_parts.append(spec_map["f_triatt_tail"])
     if results.get("f_trans_pb", {}).get("status") == "ok":
-        norm_cons_parts.append("+pair_trans_pb,+ws_lut2,+ws_resid,+ws_ln_resid,+pair_ln,+pair_ln_hm")
+        norm_cons_parts.append("+pair_trans_pb,+ws_lut2,+ws_resid,+pair_ln")
     if tm_pick:
         norm_cons_parts.append("+trimul_t1_psig,+trimul_t2_psig,+trimul_t1_hrr,+trimul_bres_bh")
     norm_cons_spec = _merge_specs(norm_cons_parts)
