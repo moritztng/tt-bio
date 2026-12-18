@@ -1,0 +1,655 @@
+{
+ "label": "normal",
+ "model": "openfold3",
+ "tree": "/home/ttuser/.coworker/wt/bxf-of3",
+ "fast": false,
+ "size": 512,
+ "target": "cdk2x2",
+ "pid": 3416988,
+ "card": "1",
+ "host": "tt-quietbox",
+ "torch_threads": 16,
+ "ncpu": 32,
+ "omp": null,
+ "timed_region": "predict_one (featurize + fold + CIF write)",
+ "sampling_steps": 200,
+ "recycling_steps": 3,
+ "started": "2026-12-18T05:09:23Z",
+ "folds": [
+  {
+   "tag": "warm0",
+   "fold_s": 7.756,
+   "wall_s": 7.757,
+   "main_cpu_s": 5.45,
+   "proc_cpu_s": 14.175,
+   "main_cpu_frac": 0.703,
+   "proc_cpu_frac": 1.827,
+   "threads_cpu_s": {
+    "native:python3": 8.59,
+    "MAIN": 5.45,
+    "Thread-2": 0.05,
+    "QueueFeederThread": 0.04
+   },
+   "plddt": 0.59588,
+   "aiclk": {
+    "median": 1350,
+    "min": 1350,
+    "max": 1350,
+    "n": 6
+   },
+   "loadavg": [
+    "10.85",
+    "8.61",
+    "7.86"
+   ]
+  },
+  {
+   "tag": "warm1",
+   "fold_s": 7.847,
+   "wall_s": 7.847,
+   "main_cpu_s": 5.54,
+   "proc_cpu_s": 15.782,
+   "main_cpu_frac": 0.706,
+   "proc_cpu_frac": 2.011,
+   "threads_cpu_s": {
+    "native:python3": 10.1,
+    "MAIN": 5.55,
+    "Thread-2": 0.05,
+    "QueueFeederThread": 0.05
+   },
+   "plddt": 0.59588,
+   "aiclk": {
+    "median": 1350,
+    "min": 1343,
+    "max": 1350,
+    "n": 7
+   },
+   "loadavg": [
+    "11.06",
+    "8.74",
+    "7.91"
+   ]
+  },
+  {
+   "tag": "warm2",
+   "fold_s": 7.757,
+   "wall_s": 7.757,
+   "main_cpu_s": 5.48,
+   "proc_cpu_s": 14.053,
+   "main_cpu_frac": 0.706,
+   "proc_cpu_frac": 1.812,
+   "threads_cpu_s": {
+    "native:python3": 8.45,
+    "MAIN": 5.49,
+    "QueueFeederThread": 0.05,
+    "Thread-2": 0.05
+   },
+   "plddt": 0.59588,
+   "aiclk": {
+    "median": 1350,
+    "min": 1343,
+    "max": 1350,
+    "n": 7
+   },
+   "loadavg": [
+    "10.65",
+    "8.69",
+    "7.90"
+   ]
+  },
+  {
+   "tag": "warm3",
+   "fold_s": 7.758,
+   "wall_s": 7.759,
+   "main_cpu_s": 5.46,
+   "proc_cpu_s": 14.323,
+   "main_cpu_frac": 0.704,
+   "proc_cpu_frac": 1.846,
+   "threads_cpu_s": {
+    "native:python3": 8.78,
+    "MAIN": 5.46,
+    "QueueFeederThread": 0.05,
+    "Thread-2": 0.04
+   },
+   "plddt": 0.59588,
+   "aiclk": {
+    "median": 1350,
+    "min": 1350,
+    "max": 1350,
+    "n": 7
+   },
+   "loadavg": [
+    "10.85",
+    "8.80",
+    "7.94"
+   ]
+  }
+ ],
+ "cold": {
+  "tag": "cold",
+  "fold_s": 195.94,
+  "wall_s": 195.94,
+  "main_cpu_s": 8.65,
+  "proc_cpu_s": 43.046,
+  "main_cpu_frac": 0.044,
+  "proc_cpu_frac": 0.22,
+  "threads_cpu_s": {
+   "native:python3": 30.81,
+   "MAIN": 8.65,
+   "of3-embed": 2.58,
+   "of3-conformer": 0.19
+  },
+  "plddt": 0.59588,
+  "aiclk": {
+   "median": 1350,
+   "min": 1343,
+   "max": 1350,
+   "n": 60
+  },
+  "loadavg": [
+   "11.30",
+   "8.62",
+   "7.85"
+  ]
+ },
+ "median": {
+  "wall_s": 7.758,
+  "fold_s": 7.758,
+  "main_cpu_s": 5.47,
+  "proc_cpu_s": 14.249,
+  "spread_s": 0.09,
+  "aiclk": 1350.0
+ },
+ "spy": {
+  "rc": 0,
+  "raw": "/home/ttuser/.coworker/wt/bxf-of3/artifacts/bxf-of3/host1/normal.spy.txt",
+  "main_tid": 3416988,
+  "stderr": "",
+  "summary": {
+   "threads": [
+    [
+     "thread (0x77D55E58A000): MainThread",
+     3396
+    ],
+    [
+     "thread (0x77CBCE3F5640): of3-embed",
+     3396
+    ],
+    [
+     "thread (0x77CBCF3F7640): of3-embed",
+     3396
+    ],
+    [
+     "thread (0x77CBD13FB640): of3-embed",
+     3396
+    ],
+    [
+     "thread (0x77CBCBBF0640): of3-conformer_22",
+     3396
+    ],
+    [
+     "thread (0x77CBCA2ED640): of3-embed",
+     3396
+    ],
+    [
+     "thread (0x77CBCABEE640): of3-embed",
+     3396
+    ],
+    [
+     "thread (0x77CBCD3F3640): of3-embed",
+     3396
+    ],
+    [
+     "thread (0x77CBDA40D640): of3-embed",
+     3396
+    ],
+    [
+     "thread (0x77CBDAC0E640): of3-conformer_7",
+     3396
+    ]
+   ],
+   "top": {
+    "thread (0x77D55E58A000): MainThread": [
+     [
+      "__call__ decorators.py:473 < to_torch core.py:398 < __call__ decorators.py:473",
+      844
+     ],
+     [
+      "main main (hostprof.py:136 < <module> <module> (hostprof.py:169",
+      293
+     ],
+     [
+      "__call__ decorators.py:473 < stage openfold3_sample_diffusion.py:452 < _rollout_edm_device openfold3_sample_diffusion.py:520",
+      194
+     ],
+     [
+      "_disorder_score openfold3_fold.py:277 < _confidence openfold3_fold.py:581 < <listcomp> openfold3_fold.py:770",
+      83
+     ],
+     [
+      "from_torch core.py:340 < __call__ decorators.py:473 < build_dm_device_aux openfold3_fold.py:389",
+      77
+     ],
+     [
+      "from_torch core.py:340 < __call__ decorators.py:473 < upload tenstorrent.py:9990",
+      63
+     ],
+     [
+      "__call__ decorators.py:473 < batched_matmul tenstorrent.py:5710 < __call__ tenstorrent.py:15738",
+      48
+     ],
+     [
+      "__call__ decorators.py:473 < _l1_layer_norm tenstorrent.py:7271 < whole tenstorrent.py:15967",
+      46
+     ],
+     [
+      "__call__ decorators.py:473 < gated_out_proj triatt_qkv.py:761 < gop tenstorrent.py:14532",
+      45
+     ],
+     [
+      "__call__ decorators.py:473 < _t1_launches trimul_tail.py:2709 < fused_in_ln trimul_tail.py:2740",
+      44
+     ],
+     [
+      "__call__ decorators.py:473 < _attend_heads tenstorrent.py:14431 < attend tenstorrent.py:14404",
+      43
+     ],
+     [
+      "__call__ decorators.py:473 < sdpa sdpa_generic.py:1453 < sdpa triatt_sdpa.py:840",
+      42
+     ],
+     [
+      "__call__ decorators.py:473 < _run pair_swiglu_ws.py:591 < pair_swiglu pair_swiglu_ws.py:412",
+      40
+     ],
+     [
+      "__call__ decorators.py:473 < __getitem__ core.py:146 < __call__ decorators.py:473",
+      40
+     ],
+     [
+      "__call__ decorators.py:473 < __call__ tenstorrent.py:15741 < __call__ tenstorrent.py:17693",
+      39
+     ]
+    ],
+    "thread (0x77CBCE3F5640): of3-embed": [
+     [
+      "_timed_helper conformer.py:131 < run run (threading.py:953 < _bootstrap_inner _bootstrap_inner (threading.py:1016",
+      3396
+     ]
+    ],
+    "thread (0x77CBCF3F7640): of3-embed": [
+     [
+      "_timed_helper conformer.py:131 < run run (threading.py:953 < _bootstrap_inner _bootstrap_inner (threading.py:1016",
+      3396
+     ]
+    ],
+    "thread (0x77CBE2D1C640): QueueFeederThread": [
+     [
+      "_send connection.py:368 < _send_bytes connection.py:411 < send_bytes connection.py:200",
+      38
+     ],
+     [
+      "dumps reduction.py:51 < _feed queues.py:244 < run run (threading.py:953",
+      11
+     ],
+     [
+      "__getattr__ atoms.py:314 < dumps reduction.py:51 < _feed queues.py:244",
+      1
+     ]
+    ],
+    "thread (0x77CBD13FB640): of3-embed": [
+     [
+      "_timed_helper conformer.py:131 < run run (threading.py:953 < _bootstrap_inner _bootstrap_inner (threading.py:1016",
+      3396
+     ]
+    ],
+    "thread (0x77CBCBBF0640): of3-conformer_22": [
+     [
+      "_worker thread.py:81 < run run (threading.py:953 < _bootstrap_inner _bootstrap_inner (threading.py:1016",
+      3396
+     ]
+    ],
+    "thread (0x77CBE351D640): Thread-2": [
+     [
+      "_recv connection.py:379 < _recv_bytes connection.py:421 < recv connection.py:250",
+      38
+     ],
+     [
+      "_recv connection.py:379 < _recv_bytes connection.py:414 < recv connection.py:250",
+      6
+     ],
+     [
+      "recv connection.py:251 < wait_result_broken_or_wakeup process.py:392 < run process.py:320",
+      5
+     ],
+     [
+      "_recv connection.py:379 < _recv_bytes connection.py:414 < recv_bytes connection.py:216",
+      3
+     ],
+     [
+      "recv connection.py:251 < wait_result_broken_or_wakeup process.py:400 < run process.py:320",
+      2
+     ],
+     [
+      "wait_result_broken_or_wakeup process.py:403 < run process.py:326 < _bootstrap_inner _bootstrap_inner (threading.py:1016",
+      1
+     ],
+     [
+      "wait_result_broken_or_wakeup process.py:401 < run process.py:320 < _bootstrap_inner _bootstrap_inner (threading.py:1016",
+      1
+     ],
+     [
+      "add_call_item_to_queue process.py:365 < run process.py:318 < _bootstrap_inner _bootstrap_inner (threading.py:1016",
+      1
+     ],
+     [
+      "set_result _base.py:545 < process_result_item process.py:426 < run process.py:318",
+      1
+     ]
+    ],
+    "thread (0x77CBCA2ED640): of3-embed": [
+     [
+      "_timed_helper conformer.py:131 < run run (threading.py:953 < _bootstrap_inner _bootstrap_inner (threading.py:1016",
+      3396
+     ]
+    ],
+    "thread (0x77CC06F5F640): Thread-3 (sample_aiclk)": [
+     [
+      "_sysfs_reading clocksample.py:95 < sample_aiclk clocksample.py:133 < run run (threading.py:953",
+      27
+     ],
+     [
+      "_sysfs_reading clocksample.py:89 < sample_aiclk clocksample.py:133 < run run (threading.py:953",
+      21
+     ],
+     [
+      "_sysfs_reading clocksample.py:90 < sample_aiclk clocksample.py:133 < run run (threading.py:953",
+      13
+     ],
+     [
+      "_sysfs_reading clocksample.py:96 < sample_aiclk clocksample.py:133 < run run (threading.py:953",
+      12
+     ],
+     [
+      "_joinrealpath _joinrealpath (posixpath.py:428 < _joinrealpath _joinrealpath (posixpath.py:453 < realpath realpath (posixpath.py:393",
+      8
+     ],
+     [
+      "_joinrealpath _joinrealpath (posixpath.py:428 < realpath realpath (posixpath.py:393 < tt_dev_node_bdfs runtime.py:339",
+      5
+     ],
+     [
+      "_joinrealpath _joinrealpath (posixpath.py:453 < realpath realpath (posixpath.py:393 < tt_dev_node_bdfs runtime.py:339",
+      4
+     ],
+     [
+      "sample_aiclk clocksample.py:130 < run run (threading.py:953 < _bootstrap_inner _bootstrap_inner (threading.py:1016",
+      1
+     ],
+     [
+      "lexists lexists (posixpath.py:177 < _lexists _lexists (glob.py:180 < _glob0 _glob0 (glob.py:101",
+      1
+     ]
+    ],
+    "thread (0x77CBCABEE640): of3-embed": [
+     [
+      "_timed_helper conformer.py:131 < run run (threading.py:953 < _bootstrap_inner _bootstrap_inner (threading.py:1016",
+      3396
+     ]
+    ],
+    "thread (0x77CBCD3F3640): of3-embed": [
+     [
+      "_timed_helper conformer.py:131 < run run (threading.py:953 < _bootstrap_inner _bootstrap_inner (threading.py:1016",
+      3396
+     ]
+    ],
+    "thread (0x77CBDA40D640): of3-embed": [
+     [
+      "_timed_helper conformer.py:131 < run run (threading.py:953 < _bootstrap_inner _bootstrap_inner (threading.py:1016",
+      3396
+     ]
+    ],
+    "thread (0x77CBDAC0E640): of3-conformer_7": [
+     [
+      "_worker thread.py:81 < run run (threading.py:953 < _bootstrap_inner _bootstrap_inner (threading.py:1016",
+      3396
+     ]
+    ],
+    "thread (0x77CBDF417640): of3-embed": [
+     [
+      "_timed_helper conformer.py:131 < run run (threading.py:953 < _bootstrap_inner _bootstrap_inner (threading.py:1016",
+      3396
+     ]
+    ],
+    "thread (0x77CC04314640): of3-conformer_0": [
+     [
+      "_worker thread.py:81 < run run (threading.py:953 < _bootstrap_inner _bootstrap_inner (threading.py:1016",
+      3396
+     ]
+    ],
+    "thread (0x77CBD9C0C640): of3-conformer_8": [
+     [
+      "_worker thread.py:81 < run run (threading.py:953 < _bootstrap_inner _bootstrap_inner (threading.py:1016",
+      3396
+     ]
+    ],
+    "thread (0x77CBCEBF6640): of3-conformer_19": [
+     [
+      "_worker thread.py:81 < run run (threading.py:953 < _bootstrap_inner _bootstrap_inner (threading.py:1016",
+      3396
+     ]
+    ],
+    "thread (0x77CBD4C02640): of3-conformer_13": [
+     [
+      "_worker thread.py:81 < run run (threading.py:953 < _bootstrap_inner _bootstrap_inner (threading.py:1016",
+      3396
+     ]
+    ],
+    "thread (0x77CBE0C1A640): of3-conformer_1": [
+     [
+      "_worker thread.py:81 < run run (threading.py:953 < _bootstrap_inner _bootstrap_inner (threading.py:1016",
+      3396
+     ]
+    ],
+    "thread (0x77CBDDC14640): of3-conformer_4": [
+     [
+      "_worker thread.py:81 < run run (threading.py:953 < _bootstrap_inner _bootstrap_inner (threading.py:1016",
+      3396
+     ]
+    ],
+    "thread (0x77CBDCC12640): of3-conformer_5": [
+     [
+      "_worker thread.py:81 < run run (threading.py:953 < _bootstrap_inner _bootstrap_inner (threading.py:1016",
+      3396
+     ]
+    ],
+    "thread (0x77CBDC411640): of3-embed": [
+     [
+      "_timed_helper conformer.py:131 < run run (threading.py:953 < _bootstrap_inner _bootstrap_inner (threading.py:1016",
+      3396
+     ]
+    ],
+    "thread (0x77CBD3C00640): of3-conformer_14": [
+     [
+      "_worker thread.py:81 < run run (threading.py:953 < _bootstrap_inner _bootstrap_inner (threading.py:1016",
+      3396
+     ]
+    ],
+    "thread (0x77CBD6405640): of3-embed": [
+     [
+      "_timed_helper conformer.py:131 < run run (threading.py:953 < _bootstrap_inner _bootstrap_inner (threading.py:1016",
+      3396
+     ]
+    ],
+    "thread (0x77CBCCBF2640): of3-conformer_21": [
+     [
+      "_worker thread.py:81 < run run (threading.py:953 < _bootstrap_inner _bootstrap_inner (threading.py:1016",
+      3396
+     ]
+    ],
+    "thread (0x77CBDE415640): of3-embed": [
+     [
+      "_timed_helper conformer.py:131 < run run (threading.py:953 < _bootstrap_inner _bootstrap_inner (threading.py:1016",
+      3396
+     ]
+    ],
+    "thread (0x77CBD8409640): of3-embed": [
+     [
+      "_timed_helper conformer.py:131 < run run (threading.py:953 < _bootstrap_inner _bootstrap_inner (threading.py:1016",
+      3396
+     ]
+    ],
+    "thread (0x77CBD1BFC640): of3-conformer_16": [
+     [
+      "_worker thread.py:81 < run run (threading.py:953 < _bootstrap_inner _bootstrap_inner (threading.py:1016",
+      3396
+     ]
+    ],
+    "thread (0x77CBD0BFA640): of3-conformer_17": [
+     [
+      "_worker thread.py:81 < run run (threading.py:953 < _bootstrap_inner _bootstrap_inner (threading.py:1016",
+      3396
+     ]
+    ],
+    "thread (0x77CBD7407640): of3-embed": [
+     [
+      "_timed_helper conformer.py:131 < run run (threading.py:953 < _bootstrap_inner _bootstrap_inner (threading.py:1016",
+      3396
+     ]
+    ],
+    "thread (0x77CBD7C08640): of3-conformer_10": [
+     [
+      "_worker thread.py:81 < run run (threading.py:953 < _bootstrap_inner _bootstrap_inner (threading.py:1016",
+      3396
+     ]
+    ],
+    "thread (0x77CBD2BFE640): of3-conformer_15": [
+     [
+      "_worker thread.py:81 < run run (threading.py:953 < _bootstrap_inner _bootstrap_inner (threading.py:1016",
+      3396
+     ]
+    ],
+    "thread (0x77CBD6C06640): of3-conformer_11": [
+     [
+      "_worker thread.py:81 < run run (threading.py:953 < _bootstrap_inner _bootstrap_inner (threading.py:1016",
+      3396
+     ]
+    ],
+    "thread (0x77CBDB40F640): of3-embed": [
+     [
+      "_timed_helper conformer.py:131 < run run (threading.py:953 < _bootstrap_inner _bootstrap_inner (threading.py:1016",
+      3396
+     ]
+    ],
+    "thread (0x77CBD23FD640): of3-embed": [
+     [
+      "_timed_helper conformer.py:131 < run run (threading.py:953 < _bootstrap_inner _bootstrap_inner (threading.py:1016",
+      3396
+     ]
+    ],
+    "thread (0x77CBDEC16640): of3-conformer_3": [
+     [
+      "_worker thread.py:81 < run run (threading.py:953 < _bootstrap_inner _bootstrap_inner (threading.py:1016",
+      3396
+     ]
+    ],
+    "thread (0x77CBD8C0A640): of3-conformer_9": [
+     [
+      "_worker thread.py:81 < run run (threading.py:953 < _bootstrap_inner _bootstrap_inner (threading.py:1016",
+      3396
+     ]
+    ],
+    "thread (0x77CBCDBF4640): of3-conformer_20": [
+     [
+      "_worker thread.py:81 < run run (threading.py:953 < _bootstrap_inner _bootstrap_inner (threading.py:1016",
+      3396
+     ]
+    ],
+    "thread (0x77CBCB3EF640): of3-conformer_23": [
+     [
+      "_worker thread.py:81 < run run (threading.py:953 < _bootstrap_inner _bootstrap_inner (threading.py:1016",
+      3396
+     ]
+    ],
+    "thread (0x77CBCFBF8640): of3-conformer_18": [
+     [
+      "_worker thread.py:81 < run run (threading.py:953 < _bootstrap_inner _bootstrap_inner (threading.py:1016",
+      3396
+     ]
+    ],
+    "thread (0x77CBE141B640): of3-embed": [
+     [
+      "_timed_helper conformer.py:131 < run run (threading.py:953 < _bootstrap_inner _bootstrap_inner (threading.py:1016",
+      3396
+     ]
+    ],
+    "thread (0x77CBD5403640): of3-embed": [
+     [
+      "_timed_helper conformer.py:131 < run run (threading.py:953 < _bootstrap_inner _bootstrap_inner (threading.py:1016",
+      3396
+     ]
+    ],
+    "thread (0x77CBDBC10640): of3-conformer_6": [
+     [
+      "_worker thread.py:81 < run run (threading.py:953 < _bootstrap_inner _bootstrap_inner (threading.py:1016",
+      3396
+     ]
+    ],
+    "thread (0x77CBDFC18640): of3-conformer_2": [
+     [
+      "_worker thread.py:81 < run run (threading.py:953 < _bootstrap_inner _bootstrap_inner (threading.py:1016",
+      3396
+     ]
+    ],
+    "thread (0x77CBD33FF640): of3-embed": [
+     [
+      "_timed_helper conformer.py:131 < run run (threading.py:953 < _bootstrap_inner _bootstrap_inner (threading.py:1016",
+      3396
+     ]
+    ],
+    "thread (0x77CBE0419640): of3-embed": [
+     [
+      "_timed_helper conformer.py:131 < run run (threading.py:953 < _bootstrap_inner _bootstrap_inner (threading.py:1016",
+      3396
+     ]
+    ],
+    "thread (0x77CBD5C04640): of3-conformer_12": [
+     [
+      "_worker thread.py:81 < run run (threading.py:953 < _bootstrap_inner _bootstrap_inner (threading.py:1016",
+      3396
+     ]
+    ],
+    "thread (0x77CBDD413640): of3-embed": [
+     [
+      "_timed_helper conformer.py:131 < run run (threading.py:953 < _bootstrap_inner _bootstrap_inner (threading.py:1016",
+      3396
+     ]
+    ],
+    "thread (0x77CBD03F9640): of3-embed": [
+     [
+      "_timed_helper conformer.py:131 < run run (threading.py:953 < _bootstrap_inner _bootstrap_inner (threading.py:1016",
+      3396
+     ]
+    ],
+    "thread (0x77CBCC3F1640): of3-embed": [
+     [
+      "_timed_helper conformer.py:131 < run run (threading.py:953 < _bootstrap_inner _bootstrap_inner (threading.py:1016",
+      3396
+     ]
+    ],
+    "thread (0x77CBD4401640): of3-embed": [
+     [
+      "_timed_helper conformer.py:131 < run run (threading.py:953 < _bootstrap_inner _bootstrap_inner (threading.py:1016",
+      3396
+     ]
+    ],
+    "thread (0x77CBD940B640): of3-embed": [
+     [
+      "_timed_helper conformer.py:131 < run run (threading.py:953 < _bootstrap_inner _bootstrap_inner (threading.py:1016",
+      3396
+     ]
+    ]
+   }
+  }
+ }
+}
