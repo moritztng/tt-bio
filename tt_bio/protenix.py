@@ -472,11 +472,16 @@ def size_levers(state_dict):
     """The levers a checkpoint's normal mode adds from `SIZE_LEVERS_MIN_TOKENS` padded tokens: `MOL1_BH_512` for Mol-1
     on Blackhole in either mode, else none. Wormhole keeps `MOL1_BH_512` in `MOL1_WH_FAST` (--fast only) so normal mode
     preserves full bf16/fp32 trunk precision. None under a harness set (TT_BIO_LEVERS) that names the whole set; one
-    that edits the mode's set (`+lever`) keeps them."""
-    if os.environ.get("TT_BIO_LEVERS", "").lstrip()[:1] not in ("", "+", "-") or _T.is_wormhole():
+    that edits the mode's set (`+lever` / `-lever`) keeps them minus any explicitly dropped with `-lever`."""
+    spec = os.environ.get("TT_BIO_LEVERS", "")
+    if spec.lstrip()[:1] not in ("", "+", "-") or _T.is_wormhole():
         return frozenset()
     widths = Trunk._pair_widths(state_dict)
-    return MOL1_BH_512 if widths and widths <= WS_NORMAL_WIDTHS and 448 in widths else frozenset()
+    base = MOL1_BH_512 if widths and widths <= WS_NORMAL_WIDTHS and 448 in widths else frozenset()
+    if base and spec.lstrip()[:1] in ("+", "-"):
+        # Honor -lever subtractions against size_levers too (+lever goes through mode_levers).
+        base = base & _T.parse_levers(spec, base)
+    return base
 
 
 def _under_size_levers(method):
