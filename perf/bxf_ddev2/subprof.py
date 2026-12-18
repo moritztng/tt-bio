@@ -36,6 +36,13 @@ def main():
     ap.add_argument("--size", type=int, default=512)
     ap.add_argument("--target", default="cdk2x2")
     ap.add_argument("--samples", type=int, default=1)
+    ap.add_argument("--notrace", action="store_true",
+                    help="fold with the ttnn trace OFF. The denoise normally replays a captured "
+                         "trace, so no Python ttnn op is called inside it and every sub-op wrapper "
+                         "is bypassed: sampler.edm charges 45.3 s in one call and 0.456 s of "
+                         "sub-ops. Trace off is the only way to see the composition, but it is a "
+                         "DIFFERENT fold (per-step dispatch instead of replay), so the result is "
+                         "read as composition, never quoted as the sampler's cost.")
     ap.add_argument("--mps", type=int, default=None,
                     help="max_parallel_samples: how many samples share one device denoise call. "
                          "Unset = protenix.DEFAULT_MAX_PARALLEL_SAMPLES (5), which is what ships, so "
@@ -69,7 +76,7 @@ def main():
     msa_dir = tree / f".msa_subprof_ddev2_{a.size}_c{_c}"
     one_fold, meta, state = B.build_fold(
         "opendde-v2", msa_dir, tgt, a3m, samples=a.samples, fast=a.fast, instrument=False,
-        max_parallel_samples=a.mps)[:3]
+        max_parallel_samples=a.mps, trace=(False if a.notrace else None))[:3]
     m = state.model
     P = m._protenix
     dev = m.dev
@@ -278,6 +285,7 @@ def main():
     out = {
         "model": "opendde-v2", "size": a.size, "samples": a.samples, "fast": a.fast,
         "max_parallel_samples": a.mps,
+        "notrace": a.notrace,
         "card": os.environ.get("TT_VISIBLE_DEVICES", "?"),
         "levers": a.levers, "charged_families": sorted(charged),
         "cold": cold, "bare_warm": bare, "stage_warm": stage_run, "subop_warm": sub_run,
