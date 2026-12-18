@@ -13022,7 +13022,12 @@ class TriangleMultiplication(Module):
                         if (c_done == 0 and int(x_chunk.shape[1]) == self._hidden and lever("trimul_t2pk")
                                 and x_chunk.dtype == x_out.dtype
                                 and g_out_fused is not None   # T2PK is the plain form, not GATE
-                                and (t2_stream or self._t2_serves(g_out_fused, x_norm_in, H, add_to_input))):
+                                and (t2_stream or self._t2_serves(g_out_fused, x_norm_in, H, add_to_input))
+                                and _trimul_tail.t2pk_preflight(
+                                    x_chunk, x_out, self._hidden // 32, int(self.out_p_weight.shape[-1]) // 32,
+                                    tuple(COMPUTE_GRID_MAIN), g_out_fused, stream32 if t2_stream else x_in,
+                                    copy=None if (not t2_stream or stream32 is x_in) else x_in,
+                                    record=True) is None):
                             # T2PK re-tiles the whole hidden where it lies; the move happens only if T2 declines.
                             t2m_pending = (x_chunk, c_done, back_mc, "pk")
                             c_done += int(x_chunk.shape[1])

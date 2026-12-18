@@ -1602,7 +1602,6 @@ def fused_tail_ln(x, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None, mov
             return None
     retile = None
     retile_in = T2PK_IN
-    room = _cb_room(TT)
     psig = _t2_psig(wg is not None, False, copy is not None, 0)
     if xcm is not None:
         why = t2pk_eligible(xcm, x, kt, 1, wg, moved, copy)
@@ -1613,7 +1612,7 @@ def fused_tail_ln(x, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None, mov
         retile = int(xcm.shape[2]) // TILE
         # T2PK uses exact CB byte accounting (bfp8 x/g + psig + optional ln_batch) and requires Mb >= 2 and
         # unit balance >= 0.85 unless T2PK_MB is forced (352 b4: 484 units on 72 cores, bal 0.960, Mb=2 wins;
-        # 352 b1: 121 units, bal 0.840, bf16 x -> Mb=1, declines cleanly to permute_back_pk WG=4 + T2).
+        # 352 b1: 121 units, bal 0.840, bf16 x -> Mb=1, declines cleanly to permute_back_pk + T2).
         if T2PK_MB is None:
             ncores = grid[0] * grid[1]
             nu = int(xcm.shape[0]) * retile * retile
@@ -1623,7 +1622,7 @@ def fused_tail_ln(x, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None, mov
                 T2_STATS[1] += 1
                 return None
         all_dram = (g.memory_config() == ttnn.DRAM_MEMORY_CONFIG and resid.memory_config() == ttnn.DRAM_MEMORY_CONFIG)
-        pk_limit = int(0.91 * TT._l1_bank_bytes()) if all_dram else room
+        pk_limit = int(0.91 * TT._l1_bank_bytes()) if all_dram else _cb_room(TT)
         mbs = (T2PK_MB,) if T2PK_MB is not None else ((block[0],) if block[0] >= 2 else ())
         ins = (T2PK_IN,) if T2PK_IN == 1 else (T2PK_IN, 1)
         picked = None
@@ -1648,6 +1647,7 @@ def fused_tail_ln(x, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None, mov
         retile_in = picked[1]
         tiles = -(-picked[2] // MG.tile_bytes(ttnn.bfloat16))
     else:
+        room = _cb_room(TT)
         tiles = (_t2_tiles(kt, nt, block[0], wg is not None, (moved[1] // TILE, P)) if moved is not None
                  else _t2_tiles(kt, nt, block[0], wg is not None, res32=copy is not None))
         if tiles * MG.tile_bytes(ttnn.bfloat16) > room:
@@ -1777,6 +1777,36 @@ def t2pk_eligible(xcm, x, kt, Mb, wg, moved, copy):
             or xcm.memory_config().memory_layout != ttnn.TensorMemoryLayout.INTERLEAVED):
         return "dtype"
     return None
+
+
+def t2pk_preflight(xcm, x, kt, nt, grid, g, resid, wg=None, moved=None, copy=None, record=False):
+    """Pure-host T2PK fit check (no get_memory_view pipeline drain): None when T2PK can serve on `grid`,
+    else the decline reason. Called before deferring `permute_back_pk` so shapes that decline on balance
+    (352 b1) or L1 (512 b1) run `permute_back_pk` immediately without a failed T2PK attempt."""
+    why = t2pk_eligible(xcm, x, kt, 1, wg, moved, copy)
+    if why is None:
+        retile = int(xcm.shape[2]) // TILE
+        if T2PK_MB is None:
+            ncores = grid[0] * grid[1]
+            nu = int(xcm.shape[0]) * retile * retile
+            if nu / (((nu + ncores - 1) // ncores) * ncores) < 0.85:
+                why = "balance"
+    if why is None:
+        from . import tenstorrent as TT
+        block = _t2_block(kt, nt)
+        mbs = (T2PK_MB,) if T2PK_MB is not None else ((block[0],) if (block is not None and block[0] >= 2) else ())
+        ins = (T2PK_IN,) if T2PK_IN == 1 else (T2PK_IN, 1)
+        psig = _t2_psig(wg is not None, False, copy is not None, 0)
+        all_dram = (g.memory_config() == ttnn.DRAM_MEMORY_CONFIG and resid.memory_config() == ttnn.DRAM_MEMORY_CONFIG)
+        cap = int((0.91 if all_dram else 0.85) * TT._l1_bank_bytes())
+        if not any(TILE % mb == 0 and (mb * nt) % 4 == 0
+                   and _t2pk_cb_bytes(kt, nt, mb, x.dtype, g.dtype, resid.dtype,
+                                      psig=psig, ln_batch=False, stats=False, pk_in=rin) <= cap
+                   for mb in mbs for rin in ins):
+            why = "l1"
+    if why is not None and record:
+        T2PK_WHY[why] = T2PK_WHY.get(why, 0) + 1
+    return why
 
 
 T2PK = False            # bench switch, as T2
