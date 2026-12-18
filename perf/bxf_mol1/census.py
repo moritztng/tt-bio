@@ -57,15 +57,15 @@ def main():
     def run_timed(tag):
         with clocksample.during(period=0.5) as clk:
             t0 = time.perf_counter()
-            r = one_fold()
+            fold_s, m = one_fold()
             ttnn.synchronize_device(dev)
             wall = time.perf_counter() - t0
         sm = clk.summary()
-        # Pick the opened node (or all active nodes)
         node_clk = next(iter(sm.values())) if sm else {}
         load = open("/proc/loadavg").read().split()[:3]
-        print(f"[{tag}] wall={wall:.3f}s plddt={r.get(plddt)} aiclk={node_clk} load={load}", flush=True)
-        return {"wall_s": round(wall, 3), "plddt": r.get("plddt"), "aiclk": node_clk, "all_aiclk": sm, "loadavg": load}
+        plddt = m.get("plddt") if isinstance(m, dict) else None
+        print(f"[{tag}] wall={wall:.3f}s fold_s={fold_s:.3f}s plddt={plddt} aiclk={node_clk} load={load}", flush=True)
+        return {"wall_s": round(wall, 3), "fold_s": round(fold_s, 3), "plddt": plddt, "aiclk": node_clk, "all_aiclk": sm, "loadavg": load}
 
     # 1. Cold + 2. Bare warm
     cold = run_timed("cold")

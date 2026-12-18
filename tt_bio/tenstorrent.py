@@ -3986,8 +3986,19 @@ def fused_sdpa(q, k, v, attn_mask=None, *, scale: float, is_causal: bool = False
         attn_mask = hit[1]
     if q.dtype == ttnn.float32:
         return _sdpa_fp32(q, k, v, attn_mask, scale)
-    return ttnn.transformer.scaled_dot_product_attention(
-        q, k, v, attn_mask=attn_mask, is_causal=is_causal, scale=scale, **kw)
+    mask_dram = None
+    if (attn_mask is not None and hasattr(attn_mask, "memory_config")
+            and attn_mask.memory_config().buffer_type != ttnn.BufferType.DRAM):
+        # Stock SDPA hard-fatals on an L1 mask (e.g. triatt_ln l1_outs under triatt_ln_b8
+        # when a narrow site like Mol-1 template embedder c_z=64 falls through to stock SDPA).
+        mask_dram = ttnn.to_memory_config(attn_mask, ttnn.DRAM_MEMORY_CONFIG)
+        attn_mask = mask_dram
+    try:
+        return ttnn.transformer.scaled_dot_product_attention(
+            q, k, v, attn_mask=attn_mask, is_causal=is_causal, scale=scale, **kw)
+    finally:
+        if mask_dram is not None:
+            ttnn.deallocate(mask_dram)
 
 
 def _sdpa_fp32(q, k, v, mask, scale):
