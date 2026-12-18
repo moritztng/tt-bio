@@ -533,133 +533,6 @@ _KV_READ_RESIDENT = tuple("#ifdef KV_RESIDENT\n"
                           "                        } else\n#endif\n" + o for x, o in zip("kv", _KV_READ_ORIG))
 
 
-_DIT_GATE_WRITER_PATCHES = (
-    ("    constexpr auto out_args = TensorAccessorArgs<21>();",
-     "    constexpr auto out_args = TensorAccessorArgs<21>();\n"
-     "#ifdef DIT_GATE_FUSED\n"
-     "    constexpr auto gate_args = TensorAccessorArgs<out_args.next_compile_time_args_offset()>();\n"
-     "    const uint32_t gate_addr = get_arg_val<uint32_t>(14);\n"
-     "#endif"),
-    ("    const auto out_writer = TensorAccessor(out_args, out_addr, tile_bytes);",
-     "    const auto out_writer = TensorAccessor(out_args, out_addr, tile_bytes);\n"
-     "#ifdef DIT_GATE_FUSED\n"
-     "    const auto gate_reader = TensorAccessor(gate_args, gate_addr, tile_bytes);\n"
-     "#endif"),
-    ("                    write_block(",
-     "#ifdef DIT_GATE_FUSED\n"
-     "                    {\n"
-     "                        constexpr uint32_t cb_gate_in = tt::CBIndex::c_12;\n"
-     "                        cb_reserve_back(cb_gate_in, out_chunk_tiles);\n"
-     "                        uint32_t g_tile_id = out_tile_id;\n"
-     "                        uint32_t g_write_addr = get_write_ptr(cb_gate_in);\n"
-     "                        uint32_t g_bar = 0;\n"
-     "                        for (uint32_t row = 0; row < out_row_tile_count; ++row) {\n"
-     "                            for (uint32_t col = 0; col < vDHt; ++col) {\n"
-     "                                noc_async_read_tile(g_tile_id, gate_reader, g_write_addr);\n"
-     "                                ++g_tile_id;\n"
-     "                                g_write_addr += tile_bytes;\n"
-     "                                if (++g_bar == barrier_threshold) {\n"
-     "                                    noc_async_read_barrier();\n"
-     "                                    g_bar = 0;\n"
-     "                                }\n"
-     "                            }\n"
-     "                            g_tile_id += OUT_FUSED_W - DHT_FUSED;\n"
-     "                        }\n"
-     "                        noc_async_read_barrier();\n"
-     "                        cb_push_back(cb_gate_in, out_chunk_tiles);\n"
-     "                    }\n"
-     "#endif\n"
-     "                    write_block("),
-)
-
-_DIT_GATE_COMPUTE_INC_ORIG = '#include "api/compute/reduce_custom.h"'
-_DIT_GATE_COMPUTE_INC_ALT = (
-    '#include "api/compute/reduce_custom.h"\n'
-    '#ifdef DIT_GATE_FUSED\n'
-    '#include "dit_ew_sfpu.hpp"\n'
-    '#endif'
-)
-_DIT_GATE_COMPUTE_NORM_ORIG = (
-    "            /* cb_out_accumulate_im *= cb_cur_sum */\n"
-    "            pack_reconfig_data_format(cb_out);\n"
-    "            mul_block_bcast_cols<Sq_chunk_t, vDHt, false, false>(alias_mm2_prev_out, alias_prev_sum, cb_out);"
-)
-_DIT_GATE_COMPUTE_NORM_ALT = (
-    "            /* cb_out_accumulate_im *= cb_cur_sum */\n"
-    "#ifdef DIT_GATE_FUSED\n"
-    "            {\n"
-    "                constexpr uint32_t cb_gate_in = tt::CBIndex::c_12;\n"
-    "                constexpr uint32_t cb_o_tmp = tt::CBIndex::c_13;\n"
-    "                pack_reconfig_data_format(cb_o_tmp);\n"
-    "                mul_block_bcast_cols<Sq_chunk_t, vDHt, false, false>(alias_mm2_prev_out, alias_prev_sum, cb_o_tmp);\n"
-    "                cb_wait_front(cb_o_tmp, out_chunk_tiles);\n"
-    "                cb_wait_front(cb_gate_in, out_chunk_tiles);\n"
-    "                cb_reserve_back(cb_out, out_chunk_tiles);\n"
-    "                reconfig_data_format_srca(cb_o_tmp);\n"
-    "                copy_tile_to_dst_init_short(cb_o_tmp);\n"
-    "                pack_reconfig_data_format(cb_out);\n"
-    "                MATH((ckernel::sfpu::_dit_ew_sfpu_init_()));\n"
-    "                for (uint32_t j = 0; j < out_chunk_tiles; j += 2) {\n"
-    "                    const uint32_t m = (out_chunk_tiles - j >= 2) ? 2 : 1;\n"
-    "                    tile_regs_acquire();\n"
-    "                    for (uint32_t t = 0; t < m; ++t) {\n"
-    "                        copy_tile(cb_o_tmp, j + t, t);\n"
-    "                    }\n"
-    "                    for (uint32_t t = 0; t < m; ++t) {\n"
-    "                        copy_tile(cb_gate_in, j + t, 2 + t);\n"
-    "                    }\n"
-    "                    for (uint32_t t = 0; t < m; ++t) {\n"
-    "                        dit_ew_f32_tile<1, 2, 2>(t);\n"
-    "                    }\n"
-    "                    tile_regs_commit();\n"
-    "                    tile_regs_wait();\n"
-    "                    for (uint32_t t = 0; t < m; ++t) {\n"
-    "                        pack_tile(t, cb_out);\n"
-    "                    }\n"
-    "                    tile_regs_release();\n"
-    "                }\n"
-    "                cb_pop_front(cb_o_tmp, out_chunk_tiles);\n"
-    "                cb_pop_front(cb_gate_in, out_chunk_tiles);\n"
-    "                cb_push_back(cb_out, out_chunk_tiles);\n"
-    "            }\n"
-    "#else\n"
-    "            pack_reconfig_data_format(cb_out);\n"
-    "            mul_block_bcast_cols<Sq_chunk_t, vDHt, false, false>(alias_mm2_prev_out, alias_prev_sum, cb_out);\n"
-    "#endif"
-)
-
-
-def dit_gate_compute_dir() -> Path:
-    """The wheel's SDPA compute kernel with `dit_ew_f32.mul_sigmoid_inplace` fused into its pack tail.
-
-    Packs normalized output to bf16 `cb_o_tmp` (c_13) first so rounding matches the separate SDPA ->
-    `dit_ew_f32` boundary bit-for-bit, then applies exact `dit_ew_f32_tile<1, 2, 2>` with gate tiles
-    prefetched by `writer_interleaved.cpp` into `cb_gate_in` (c_12)."""
-    kd = _kdir()
-    common = (kd / "compute/compute_common.hpp").read_text()
-    for orig, alt in ((_DIT_GATE_COMPUTE_INC_ORIG, _DIT_GATE_COMPUTE_INC_ALT),
-                      (_DIT_GATE_COMPUTE_NORM_ORIG, _DIT_GATE_COMPUTE_NORM_ALT)):
-        assert common.count(orig) == 1, ("dit_gate: the wheel's SDPA compute kernel changed", orig)
-        common = common.replace(orig, alt, 1)
-    sfpu = (Path(__file__).resolve().parent / "kernels/dit_ew_f32/sfpu.hpp").read_text()
-    files = {
-        "compute/compute_common.hpp": common,
-        "compute/dit_ew_sfpu.hpp": sfpu,
-        "compute/sdpa.cpp": (kd / "compute/sdpa.cpp").read_text(),
-        "compute/compute_streaming.hpp": (kd / "compute/compute_streaming.hpp").read_text(),
-    }
-    import hashlib
-    d = (Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "tt_bio" / "sdpa_dit_gate"
-         / hashlib.sha1("".join(files[k] for k in sorted(files)).encode()).hexdigest()[:12])
-    if not (d / "compute/compute_common.hpp").exists():
-        for name, src in files.items():
-            (d / name).parent.mkdir(parents=True, exist_ok=True)
-            tmp = d / (name + f".{os.getpid()}")
-            tmp.write_text(src)
-            tmp.replace(d / name)
-    return d
-
-
 def qkv_fused_kernel_dir(frame=False) -> Path:
     """The wheel's SDPA reader and writer reading q, k and v straight out of one fused projection.
 
@@ -704,10 +577,6 @@ def qkv_fused_kernel_dir(frame=False) -> Path:
     reader = _twin(reader, _KV_WINDOW_ORIG[1], "                        const uint32_t v_start_tile_id = " + v_id)
     writer = _twin((_kdir() / "dataflow/writer_interleaved.cpp").read_text(), _OUT_ID_ORIG,
                    "                    uint32_t out_tile_id = " + o_id)
-    if not frame:
-        for orig, alt in _DIT_GATE_WRITER_PATCHES:
-            assert writer.count(orig) == 1, ("dit_gate: the wheel's writer changed", orig)
-            writer = writer.replace(orig, alt, 1)
     import hashlib
     d = (Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "tt_bio"
          / ("sdpa_atom_frame" if frame else "sdpa_qkv_fused")
@@ -910,7 +779,6 @@ def fuse_qkv_cbs(p, Ct, x_buffer_factor=2, dtype=ttnn.bfloat16):
 
 
 CB_GATE_IN = 12
-CB_O_TMP = 13
 
 
 def gate_cbs(p, gate_buffer_factor=2, dtype=ttnn.bfloat16):
@@ -955,7 +823,7 @@ def build(device, q, k, v, mask, out, q_chunk_size, k_chunk_size, grid, ckc, sca
           out_im_dtype=None, stats_dtype=None, kv_window=None, qkv_fused=None, css=None,
           keypad=None, merged_out=False, rows=None, kv_chain=False, boxes=None,
           mask_chain=False, mask_mcast=False, pv_l1acc=False, atom_frame=None, mask_preload=False,
-          streaming=False, linear_work=False, kv_resident=False, dit_gate=None):
+          streaming=False, linear_work=False, kv_resident=False):
     """The ProgramDescriptor for the fold's SDPA call.
 
     `rows` is the real sequence length when q, k and v are head-pitched `[B, H, rows + 32, DH]`
@@ -1122,18 +990,6 @@ def build(device, q, k, v, mask, out, q_chunk_size, k_chunk_size, grid, ckc, sca
         assert [int(d) for d in gate_t.padded_shape] == [p["B"], p["NQH"], p["Sq"], p["DH"]], \
             (gate_t.padded_shape, (p["B"], p["NQH"], p["Sq"], p["DH"]))
         extra_cbs = list(extra_cbs) + gate_cbs(p, gate_buffer_factor, gate_t.dtype)
-    if dit_gate is not None:
-        assert qkv_fused is not None and gate is None and fuse_qkv is None and css is None and keypad is None
-        assert not pv_l1acc and not mask_preload and not streaming and not linear_work
-        assert p["dst_size"] >= 4, ("dit_gate needs dst_size >= 4", p["dst_size"])
-        assert dit_gate.dtype == ttnn.bfloat16 and out.dtype == ttnn.bfloat16
-        assert tuple(int(d) for d in dit_gate.padded_shape)[-2:] == tuple(int(d) for d in out.padded_shape)[-2:], \
-            (dit_gate.padded_shape, out.padded_shape)
-        oc = p["Sq_chunk_t"] * p["vDHt"]
-        extra_cbs = list(extra_cbs) + [
-            (CB_GATE_IN, oc, tile_bytes(dit_gate.dtype), dit_gate.dtype),
-            (CB_O_TMP, oc, tile_bytes(out.dtype), out.dtype),
-        ]
     if css is not None:
         extra_cbs = list(extra_cbs) + [(CB_CSS, 1, 4 * css_w, ttnn.uint32)]
     kp_w = None if keypad is None else int(keypad.padded_shape[-1])
@@ -1202,7 +1058,7 @@ def build(device, q, k, v, mask, out, q_chunk_size, k_chunk_size, grid, ckc, sca
         0,                                   # is_chunked
         0,                                   # sliding_window_size
         0,                                   # lightweight mask (streaming only)
-    ] + acc(out) + ([] if dit_gate is None else acc(dit_gate))
+    ] + acc(out)
 
     compute_ct = [
         p["B"], p["NQH"], p["NKH"], p["Skt"], p["DHt"], p["vDHt"], p["Sq_chunk_t"],
@@ -1294,8 +1150,6 @@ def build(device, q, k, v, mask, out, q_chunk_size, k_chunk_size, grid, ckc, sca
                        KEYPAD_W=str(kp_w))
     if kv_resident:
         defines["KV_RESIDENT"] = "1"
-    if dit_gate is not None:
-        defines["DIT_GATE_FUSED"] = "1"
     if defines_extra:
         defines.update({str(a): str(b) for a, b in dict(defines_extra).items()})
     if linear_work:
@@ -1373,8 +1227,6 @@ def build(device, q, k, v, mask, out, q_chunk_size, k_chunk_size, grid, ckc, sca
         assert not pv_l1acc, "mask_preload runs tt_bio's own compute kernel"
         assert not (streaming or linear_work), "mask_preload is not built with streaming or the pack grid"
         compute_src = str(Path(__file__).resolve().parent / "kernels/triatt_sdpa/compute/sdpa.cpp")
-    if dit_gate is not None:
-        compute_src = str(dit_gate_compute_dir() / "compute/sdpa.cpp")
 
     q_a, k_a, v_a = q.buffer_address(), k.buffer_address(), v.buffer_address()
     m_a, o_a = mask.buffer_address(), out.buffer_address()
@@ -1383,7 +1235,6 @@ def build(device, q, k, v, mask, out, q_chunk_size, k_chunk_size, grid, ckc, sca
         x_a, w_a = fuse_qkv[0].buffer_address(), fuse_qkv[1].buffer_address()
     if gate is not None:
         g_a = gate[0].buffer_address()
-    dg_a = 0 if dit_gate is None else dit_gate.buffer_address()
     css_tail = ([], []) if css is None else ([css[0].buffer_address()], list(css[1]))
 
     kp_tail = [] if keypad is None else [keypad.buffer_address()]
@@ -1437,7 +1288,7 @@ def build(device, q, k, v, mask, out, q_chunk_size, k_chunk_size, grid, ckc, sca
                    + chain_args(i, lb, lbe, ln, lq, lqe)    # chain metadata, no-chain zeros unless kv_chain
                    + ([] if fuse_qkv is None else [x_a, w_a])
                    + ([] if gate is None else [g_a]) + css_tail[0] + kp_tail))
-        wr.append((core, [o_a, i, lb, lbe, ln, lne, lq, lqe, 1, 0, 0, 0] + ([] if dit_gate is None else [0, 0, dg_a])))
+        wr.append((core, [o_a, i, lb, lbe, ln, lne, lq, lqe, 1, 0, 0, 0]))
         cr.append((core, [i, lb, lbe, ln, lne, lq, lqe, 1, 0, 0] + css_tail[1]))
 
     kernels = [
@@ -1462,8 +1313,7 @@ def build(device, q, k, v, mask, out, q_chunk_size, k_chunk_size, grid, ckc, sca
             "fuse": None if fuse_qkv is None else (Ct, proj_h, x_a, w_a),
             "gate": None if gate is None else g_a,
             "css": None if css is None else (css_tail[0][0], tuple(css_tail[1])),
-            "kp": None if keypad is None else kp_tail[0],
-            "dit_gate": None if dit_gate is None else dg_a}
+            "kp": None if keypad is None else kp_tail[0]}
 
 
 def _uniform_dataformat(q, k, v, out, mask):
@@ -1530,8 +1380,7 @@ def sdpa(device, q, k, v, mask, out, q_chunk_size, k_chunk_size, grid, ckc, scal
            bool(kw.get("linear_work")),
            # compiled in as EXP_APPROX_MODE: without it a same-shape approx call gets the exact program, or the reverse
            bool(kw.get("exp_approx_mode")),
-           None if kw.get("keypad") is None else tuple(kw["keypad"].padded_shape),
-           None if kw.get("dit_gate") is None else (tuple(kw["dit_gate"].padded_shape), kw["dit_gate"].dtype, kw["dit_gate"].memory_config().buffer_type))
+           None if kw.get("keypad") is None else tuple(kw["keypad"].padded_shape))
     e = _CACHE.get(key)
     if e is None:
         e = _CACHE[key] = build(device, q, k, v, mask, out, q_chunk_size, k_chunk_size, grid,
@@ -1546,11 +1395,9 @@ def sdpa(device, q, k, v, mask, out, q_chunk_size, k_chunk_size, grid, ckc, scal
     css_bind = None if css is None else (css[0].buffer_address(), tuple(css[1]))
     kp = kw.get("keypad")
     kp_addr = None if kp is None else kp.buffer_address()
-    dg = kw.get("dit_gate")
-    dg_addr = None if dg is None else dg.buffer_address()
-    bound = (addrs, fuse_addrs, gate_addr, css_bind, kp_addr, dg_addr)
+    bound = (addrs, fuse_addrs, gate_addr, css_bind, kp_addr)
     held = (e["addrs"], None if fuse is None else e["fuse"][2:], None if gate is None else e["gate"],
-            e.get("css"), e.get("kp"), e.get("dit_gate"))
+            e.get("css"), e.get("kp"))
     if bound != held:
         pd = bound_descriptor(e, bound)
         if pd is None:
@@ -1570,8 +1417,6 @@ def sdpa(device, q, k, v, mask, out, q_chunk_size, k_chunk_size, grid, ckc, scal
                     a[-1] = kp_addr
             for _, a in wr:
                 a[0] = addrs[4]
-                if dg is not None:
-                    a[14] = dg_addr
             if css is not None:
                 for _, a in cr:
                     a[10:] = css_bind[1]
@@ -1593,7 +1438,6 @@ def sdpa(device, q, k, v, mask, out, q_chunk_size, k_chunk_size, grid, ckc, scal
             e["gate"] = gate_addr
         e["css"] = css_bind
         e["kp"] = kp_addr
-        e["dit_gate"] = dg_addr
     # The fold's reader never touches q/k/v -- they are here for their shapes, and the tensors the
     # program actually reads are x and w.
     operands = [q, k, v, mask, out] if fuse is None else [fuse[0], fuse[1], mask, out]
@@ -1605,7 +1449,5 @@ def sdpa(device, q, k, v, mask, out, q_chunk_size, k_chunk_size, grid, ckc, scal
         operands = operands + [css[0]]
     if kp is not None:
         operands = operands + [kp]
-    if dg is not None:
-        operands = operands + [dg]
     ttnn.generic_op(operands, e["pd"])
     return out
