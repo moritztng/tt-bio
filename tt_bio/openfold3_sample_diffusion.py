@@ -395,10 +395,14 @@ class OF3SampleDiffusion:
                                "enc_mask_bias": inv["enc_mask_bias"],
                                "enc_pair_mask": inv["enc_pair_mask"],
                                "atom_to_token_mean_tt": inv["atom_to_token_mean_tt"]})
+            # Each member keeps its own atom count here: the atom legs run inside a per-member
+            # loop, so only the padded NP has to be shared. The results come back at each
+            # member's own length and are padded back to NP for the stacked host arithmetic.
             outs = self.dm.denoise_members(bundle, zij_stack, token_mask_pad_tt,
-                                           tok_mask_col_pad_tt, NP, NP, nb, n_token,
+                                           tok_mask_col_pad_tt, na, NP, nb, n_token,
                                            n_tok_pad, sd, dm_cache, edm=False)
-            ru = torch.stack([ttnn.to_torch(o).float().reshape(NP, 3) for o in outs])
+            ru = torch.stack([self._pad_rows(
+                ttnn.to_torch(o).float().reshape(na[k], 3), NP) for k, o in enumerate(outs)])
             for y in (*outs, *rls, *si_pads):
                 ttnn.deallocate(y)
             ttnn.deallocate(n_emb_dev)
