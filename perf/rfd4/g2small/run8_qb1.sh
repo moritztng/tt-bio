@@ -28,7 +28,7 @@ export MKL_NUM_THREADS=4
 export TT_BIO_LEASE_TIMEOUT="${TT_BIO_LEASE_TIMEOUT:-1500}"
 
 stamp() { date -u +"%Y-%m-%dT%H:%M:%SZ"; }
-WINDOW_S="${WINDOW_S:-5400}"
+WINDOW_S="${WINDOW_S:-9000}"
 DEADLINE="${DEADLINE:-$(( $(date +%s) + WINDOW_S - 180 ))}"
 LEG_S="${LEG_S:-700}"  # plus up to TT_BIO_LEASE_TIMEOUT of lease wait inside the leg
 room() { [ $(( DEADLINE - $(date +%s) )) -ge "$1" ]; }
@@ -41,6 +41,9 @@ V6_LOFI="+pair_block_lofi,+trimul_t2pk,+trimul_t2_psig,+trimul_ln_fused,+trimul_
 # are tile-aligned, so trimul_t1_fgmask (a padded-T1 lever) should be a no-op here and trimul_t1_stats
 # is the only one with a mechanism; this leg says which, whole-design.
 V6_FG="${V6_LOFI},${V6_TOK},+trimul_t1_fgmask,+trimul_t1_stats"
+# bxf-rfd4: trimul_t1_stats2 is +1.0% on this branch at 336 (and -2.5% on main, whose fused LayerNorm
+# differs), digest-moving and ungraded. Kept only at >= 1% here, and then graded inside the fg stack.
+V6_FGS2="${V6_FG},+trimul_t1_stats2"
 
 PART="${PART:-p150a-dev}"
 FAIR128=(--spec "$SPEC128" --weights "$W" --part "$PART" --batches 3 --shared-box --max-foreign-cores 64 --quiet-timeout 0)
@@ -75,36 +78,43 @@ run_gap() {
 # Every ratio Run 8 reports is measured on one card, so each comparison carries its own on-card
 # reference: the width legs need 128 b64 / 256 b16 beside them and the speedups need the Dec 2 main
 # base. Run 7's card-2 numbers are never reused as a denominator for a card-3 leg.
-run_fair "128_b64_v6" "${COMMON_ENV[@]}" TT_BIO_LEVERS="${V6_LOFI},${V6_TOK}" \
-  -- "${FAIR128[@]}" --batch 64 --lane-width 64 --heads-on-card --out "$OUT/fair_128_b64_v6"
+#
+# The 336-token levers (fg = trimul_t1_fgmask + trimul_t1_stats, s2 = + trimul_t1_stats2) are priced
+# A B C A: V6, V6+fg, V6+fg+s2, V6 again, back to back, so clock or host drift between the first and
+# last V6 shows up as a bracket instead of as a lever. 336 pads to 352 and 128/256 do not pad at all,
+# so a lever flat here is gated by padded width rather than shipped everywhere.
+fair128() { local label="$1" levers="$2" b="$3"; shift 3
+  run_fair "$label" "$@" TT_BIO_LEVERS="$levers" \
+    -- "${FAIR128[@]}" --batch "$b" --lane-width "$b" --heads-on-card --out "$OUT/fair_$label"; }
+fair256() { local label="$1" levers="$2" b="$3"; shift 3
+  run_fair "$label" "$@" TT_BIO_LEVERS="$levers" \
+    -- "${FAIR256[@]}" --batch "$b" --lane-width "$b" --heads-on-card --out "$OUT/fair_$label"; }
+
+fair128 "128_b64_v6"    "${V6_LOFI},${V6_TOK}" 64 "${COMMON_ENV[@]}"
+fair128 "128_b64_v6fg"  "${V6_FG}" 64 "${COMMON_ENV[@]}"
+fair128 "128_b64_v6fgs2" "${V6_FGS2}" 64 "${COMMON_ENV[@]}"
+fair128 "128_b64_v6_r2" "${V6_LOFI},${V6_TOK}" 64 "${COMMON_ENV[@]}"
+run_fair "128_b32_base" -- "${FAIR128[@]}" --batch 32 --lane-width 32 --out "$OUT/fair_128_b32_base"
 # Width is the one untested mechanism at 128: it paid +1.8% going 256 b16 -> b32 in Run 7, and
 # 128 b128 holds the same pair-tensor footprint as the 256 b32 leg that ran clean.
-run_fair "128_b128_v6" "${COMMON_ENV[@]}" TT_BIO_LEVERS="${V6_LOFI},${V6_TOK}" \
-  -- "${FAIR128[@]}" --batch 128 --lane-width 128 --heads-on-card --out "$OUT/fair_128_b128_v6"
-run_fair "128_b32_base" -- "${FAIR128[@]}" --batch 32 --lane-width 32 --out "$OUT/fair_128_b32_base"
+fair128 "128_b128_v6" "${V6_LOFI},${V6_TOK}" 128 "${COMMON_ENV[@]}"
 # The host gap is now the largest single item at 128 (9.25 s, 14.2% of a b64 batch).
 run_gap "gap_128_b64" --spec "$SPEC128" --weights "$W" --batch 64 --levers "${V6_LOFI},${V6_TOK}" \
   --heads-on-card --out "$OUT/gap_128_b64_eager.json"
-# The two levers bxf-rfd4 found at 336, priced whole-design at the small cells.
-run_fair "128_b64_v6fg" "${COMMON_ENV[@]}" TT_BIO_LEVERS="${V6_FG}" \
-  -- "${FAIR128[@]}" --batch 64 --lane-width 64 --heads-on-card --out "$OUT/fair_128_b64_v6fg"
 # Landing question: the graded stack forces six T1/T2 knobs by env (COMMON_ENV), which are module
 # globals in the shared trimul_tail.py. If the levers alone read the same, the Blackhole flip is a
 # lever-set change in rfd4/trunk.py only and no shared kernel default moves.
-run_fair "128_b64_v6_noenv" TT_BIO_LEVERS="${V6_LOFI},${V6_TOK}" \
-  -- "${FAIR128[@]}" --batch 64 --lane-width 64 --heads-on-card --out "$OUT/fair_128_b64_v6_noenv"
-# 256 has already cleared its 1.35x bar at b32; these legs only ask whether it keeps climbing.
-run_fair "256_b16_v6" "${COMMON_ENV[@]}" TT_BIO_LEVERS="${V6_LOFI},${V6_TOK}" \
-  -- "${FAIR256[@]}" --batch 16 --lane-width 16 --heads-on-card --out "$OUT/fair_256_b16_v6"
+fair128 "128_b64_v6_noenv" "${V6_LOFI},${V6_TOK}" 64
+# 256 has already cleared its 1.35x bar at b32; these legs price the same levers there.
+fair256 "256_b16_v6"     "${V6_LOFI},${V6_TOK}" 16 "${COMMON_ENV[@]}"
+fair256 "256_b16_v6fg"   "${V6_FG}" 16 "${COMMON_ENV[@]}"
+fair256 "256_b16_v6fgs2" "${V6_FGS2}" 16 "${COMMON_ENV[@]}"
+fair256 "256_b16_v6_r2"  "${V6_LOFI},${V6_TOK}" 16 "${COMMON_ENV[@]}"
 run_fair "256_b8_base" -- "${FAIR256[@]}" --batch 8 --lane-width 8 --out "$OUT/fair_256_b8_base"
 run_gap "gap_256_b16" --spec "$SPEC256" --weights "$W" --batch 16 --levers "${V6_LOFI},${V6_TOK}" \
   --heads-on-card --out "$OUT/gap_256_b16_eager.json"
-run_fair "256_b16_v6fg" "${COMMON_ENV[@]}" TT_BIO_LEVERS="${V6_FG}" \
-  -- "${FAIR256[@]}" --batch 16 --lane-width 16 --heads-on-card --out "$OUT/fair_256_b16_v6fg"
-run_fair "256_b16_v6_noenv" TT_BIO_LEVERS="${V6_LOFI},${V6_TOK}" \
-  -- "${FAIR256[@]}" --batch 16 --lane-width 16 --heads-on-card --out "$OUT/fair_256_b16_v6_noenv"
-# Lowest value last: 256 has cleared its bar, this only asks whether width keeps paying past b32.
-run_fair "256_b64_v6" "${COMMON_ENV[@]}" TT_BIO_LEVERS="${V6_LOFI},${V6_TOK}" \
-  -- "${FAIR256[@]}" --batch 64 --lane-width 64 --heads-on-card --out "$OUT/fair_256_b64_v6"
+fair256 "256_b16_v6_noenv" "${V6_LOFI},${V6_TOK}" 16
+# Lowest value last: this only asks whether width keeps paying past b32.
+fair256 "256_b64_v6" "${V6_LOFI},${V6_TOK}" 64 "${COMMON_ENV[@]}"
 
 echo "$(stamp) === Run 8 ALLDONE ==="
