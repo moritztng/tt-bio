@@ -60,23 +60,20 @@ class GilProfiler:
             tid = threading.get_native_id()
             self.lib.gilprof_begin_calibrate(tid)
             started.set()
-            # Busy Python loop so this thread must wait in take_gil while main holds GIL
-            x = 0
-            while not done.is_set():
-                x += 1
-                if x % 5000 == 0 and self.lib.gilprof_calibrated():
-                    break
+            # Yield GIL so main reliably enters its pure-Python hold loop before sentinel
+            # wakes into take_gil -> pthread_cond_timedwait (avoids CPython ctypes convoy).
+            time.sleep(0.02)
+            while not done.is_set() and not self.lib.gilprof_calibrated():
+                time.sleep(0.005)
 
         t = threading.Thread(target=sentinel, name="gil-calib", daemon=True)
         t.start()
         started.wait(timeout=2.0)
-        # Hold the GIL in pure Python long enough for sentinel to hit cond_timedwait
+        # Hold the GIL in pure Python (no ctypes calls) long enough for sentinel to hit cond_timedwait
         deadline = time.perf_counter() + 0.15
         acc = 0
         while time.perf_counter() < deadline:
             acc += 1
-            if acc % 10000 == 0 and self.lib.gilprof_calibrated():
-                break
         done.set()
         t.join(timeout=2.0)
         if not self.lib.gilprof_calibrated():
