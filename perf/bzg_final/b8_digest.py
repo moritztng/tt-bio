@@ -97,7 +97,10 @@ def main() -> int:
     out_dir = a.work_dir / "cifs"
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    T.DIT_ADDCMUL_STATS[:] = [0, 0]
+    import tt_bio.addcmul_at as AA
+    import tt_bio.mm_gres as MG
+    AA.STATS[:] = [0, 0]
+    MG.STATS[:] = [0, 0]
     T.DIT_GRES_STATS[:] = [0, 0]
 
     if a.host_mode == "process":
@@ -141,8 +144,9 @@ def main() -> int:
         "chip": os.environ.get("TT_VISIBLE_DEVICES"),
         "cifs": cifs,
         "plddts": plddts,
-        "addcmul_at_stats": list(T.DIT_ADDCMUL_STATS),
-        "mm_gres_stats": list(T.DIT_GRES_STATS),
+        "addcmul_at_stats": list(AA.STATS),
+        "mm_gres_stats": list(MG.STATS),
+        "dit_gres_stats": list(T.DIT_GRES_STATS),
     }
     a.out.write_text(json.dumps(rec, indent=1) + "\n")
     print(f"[b8_digest] {a.target} w={a.width} mode={a.host_mode} dg0={cifs[0]} "

@@ -81,13 +81,14 @@ def cmd_digest(d: pathlib.Path) -> int:
                     continue
                 key = (r["input"], int(r["seed"]))
                 sdir = pathlib.Path(r["struct_dir"]) if r.get("struct_dir") else p.parent / f"s_{r['input']}_s{r['seed']}"
+                m = r.get("metrics") or {}
                 out[key] = {
-                    "sha256": r.get("sha256"),
+                    "sha256": r.get("digest") or r.get("sha256"),
                     "tokens": r.get("tokens"),
                     "chip": r.get("chip"),
                     "finite": r.get("finite"),
-                    "plddt": r.get("plddt"),
-                    "iptm": r.get("iptm"),
+                    "plddt": m.get("plddt", r.get("plddt")),
+                    "iptm": m.get("iptm", r.get("iptm")),
                     "cifs": _cif_digests(sdir),
                 }
         return out
