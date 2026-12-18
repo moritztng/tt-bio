@@ -41,6 +41,8 @@ def main():
     ap.add_argument("--fast", action="store_true")
     ap.add_argument("--samples", type=int, default=2)
     ap.add_argument("--unshared", action="store_true")
+    ap.add_argument("--member-cond", dest="member_cond", action="store_true",
+                    help="give every member its OWN pair and atom conditioning (the fold_many shape)")
     ap.add_argument("--reps", type=int, default=3)
     ap.add_argument("--out", required=True, type=Path)
     ap.add_argument("--tree", type=Path, default=None)   # the shared .33 lane passes it
@@ -53,6 +55,7 @@ def main():
     import ttnn
     import tt_baseline as B
     import tt_bio.openfold3_fold as F
+    import tt_bio.tenstorrent as _T
     from tt_bio.main import (_detect_p300_devices, _find_ttnn_mesh_graph_descriptor,
                              _resolve_sampling_steps)
     if _detect_p300_devices() and not os.environ.get("TT_MESH_GRAPH_DESC_PATH"):
@@ -90,7 +93,40 @@ def main():
                     ttnn.deallocate(c)
         return orig(samples, *args, **kw)
 
-    if a.unshared:
+    # --member-cond goes one level deeper than --unshared: it hands `_denoise_samples` a
+    # cl_pad, plm and zij with a LEADING MEMBER AXIS instead of the shared [1, ...] the samples
+    # path relies on, which is the exact shape a cross-target fold_many produces. Every member
+    # gets a COPY of the one target's conditioning, so the arithmetic is unchanged and the pLDDT
+    # must stay bit-identical to the shared arm; what changes is that the DiT's per-block pair
+    # bias becomes [S, 16, N, N] instead of [1, 16, N, N] and stops broadcasting, and the atom
+    # legs read a per-member cl/plm. That is the half of the fold_many cost I have only been
+    # able to estimate (~0.095 s a target at B=2 from the 400 GB/s clone roof), and it is also
+    # the first thing in the port that can simply REFUSE on device.
+    #
+    # The gather indices stay shared on purpose: every member here is the same target, so the
+    # indices are valid for all of them, and offsetting them is the port's own problem.
+    held: list = []
+    stacked: dict = {}
+
+    def member_cond(samples, cl_pad, plm, zij, *rest, **kw):
+        S = len(samples)
+        if S > 1:
+            if not stacked:
+                for name, t in (("cl_pad", cl_pad), ("plm", plm), ("zij", zij)):
+                    if t is not None and int(t.shape[0]) == 1:
+                        st = _T.stack_samples([t] * S)
+                        stacked[name] = st
+                        held.append(st)
+                    else:
+                        stacked[name] = t
+            cl_pad = stacked.get("cl_pad", cl_pad)
+            plm = stacked.get("plm", plm)
+            zij = stacked.get("zij", zij)
+        return orig(samples, cl_pad, plm, zij, *rest, **kw)
+
+    if a.member_cond:
+        dm._denoise_samples = member_cond
+    elif a.unshared:
         dm._denoise_samples = unshared
 
     # Bracket the sampler alone, synced, the same way fold_timeline does.
@@ -124,7 +160,7 @@ def main():
         dm._denoise_samples = orig
     cs = clk.summary().get(0) or {}
     res = {"fast": a.fast, "samples": a.samples, "unshared": a.unshared,
-           "clones": n_cloned[0], "wall_s": walls, "sampler_s": samplers,
+           "member_cond": a.member_cond, "stacked": sorted(stacked), "clones": n_cloned[0], "wall_s": walls, "sampler_s": samplers,
            "sampler_median_s": round(statistics.median(samplers), 4),
            "sampler_per_sample_s": round(statistics.median(samplers) / a.samples, 4),
            "plddt": plddts, "aiclk_median": cs.get("median"), "aiclk_min": cs.get("min"),
