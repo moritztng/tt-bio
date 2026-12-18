@@ -77,6 +77,9 @@ def sigmoid(x, memory_config=None, gran=GRAN, depth=DEPTH):
     for d in ps[:-2]:
         num_tiles *= d
     num_tiles *= (ps[-2] // 32) * (ps[-1] // 32)
+    if num_tiles == 0:
+        STATS[1] += 1
+        return None
     device = x.device()
     out_mc = memory_config or mc
     out = ttnn.allocate_tensor_on_device(x.shape, ttnn.bfloat16, ttnn.TILE_LAYOUT, device, out_mc)

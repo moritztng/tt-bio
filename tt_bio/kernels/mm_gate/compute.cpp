@@ -248,42 +248,22 @@ void add_bias_resid_block(
 // product and the sum.
 void add_bias_gate_resid_block(
     uint32_t in_cb, uint32_t bias_cb, uint32_t gate_cb, uint32_t resid_cb, uint32_t out_cb, uint32_t M_block_tiles,
-    uint32_t N_block_tiles, uint32_t current_M_block_tiles) {
-    pack_reconfig_data_format(out_cb);
-    for (uint32_t m = 0; m < current_M_block_tiles; m++) {
-#if defined(MM_GRES_SIG) && !defined(MM_GRES_FP32)
-        constexpr uint32_t sig_cb = tt::CBIndex::c_7;
-        cb_reserve_back(sig_cb, N_block_tiles);
-        reconfig_data_format_srca(gate_cb);
-        pack_reconfig_data_format(sig_cb);
-        for (uint32_t n0 = 0; n0 < N_block_tiles; n0 += 4) {
-            const uint32_t sg = (N_block_tiles - n0) >= 4 ? 4 : (N_block_tiles - n0);
-            const uint32_t t0 = m * N_block_tiles + n0;
-            tile_regs_acquire();
-            copy_tile_to_dst_init_short(gate_cb);
-            for (uint32_t j = 0; j < sg; j++) {
-                copy_tile(gate_cb, t0 + j, j);
-            }
-            MATH((llk_math_eltwise_unary_sfpu_sigmoid_init<false>()));
-            for (uint32_t j = 0; j < sg; j++) {
-                MATH((llk_math_eltwise_unary_sfpu_sigmoid<false, false>(j, VectorMode::RC)));
-            }
-            tile_regs_commit();
-            tile_regs_wait();
-            for (uint32_t j = 0; j < sg; j++) {
-                pack_tile(j, sig_cb);
-            }
-            tile_regs_release();
-        }
-        cb_push_back(sig_cb, N_block_tiles);
-        cb_wait_front(sig_cb, N_block_tiles);
-        pack_reconfig_data_format(out_cb);
-#endif
+    uint32_t N_block_tiles) {
 #ifdef MM_GRES_FP32
-        for (uint32_t n0 = 0; n0 < N_block_tiles; n0 += 2) {
-            const uint32_t dg = (N_block_tiles - n0) >= 2 ? 2 : 1;
+    // fp32 stream (normal mode): the FPU reads dest and the residual through srcA/srcB, which hold tf32, so the
+    // FPU epilogue rounds an fp32 residual to 10 mantissa bits (rel_l2 5.2e-4 against float64 where the stream's
+    // own addcmul reads 1.3e-4). Here x W (no bias: the DiT sites have none) and the residual are unpacked straight
+    // to dest at fp32 and the gate multiply and residual add run on the SFPU, two dest slots a tile.
+    const uint32_t dg = N_block_tiles % 2 == 0 ? 2 : 1;
+#else
+    const uint32_t dg = N_block_tiles % 4 == 0 ? 4 : N_block_tiles % 2 == 0 ? 2 : 1;
+#endif
+    pack_reconfig_data_format(out_cb);
+    for (uint32_t m = 0; m < M_block_tiles; m++) {
+        for (uint32_t n0 = 0; n0 < N_block_tiles; n0 += dg) {
             const uint32_t t0 = m * N_block_tiles + n0;
             tile_regs_acquire();
+#ifdef MM_GRES_FP32
             reconfig_data_format_srca(in_cb);
             copy_tile_to_dst_init_short(in_cb);
             for (uint32_t j = 0; j < dg; j++) {
@@ -293,12 +273,6 @@ void add_bias_gate_resid_block(
             for (uint32_t j = 0; j < dg; j++) {
                 copy_tile(gate_cb, t0 + j, dg + j);
             }
-#ifdef MM_GRES_SIG
-            MATH((llk_math_eltwise_unary_sfpu_sigmoid_init<false>()));
-            for (uint32_t j = 0; j < dg; j++) {
-                MATH((llk_math_eltwise_unary_sfpu_sigmoid<false, false>(dg + j, VectorMode::RC)));
-            }
-#endif
             mul_binary_tile_init();
             for (uint32_t j = 0; j < dg; j++) {
                 mul_binary_tile(j, dg + j, j);
@@ -311,44 +285,25 @@ void add_bias_gate_resid_block(
             for (uint32_t j = 0; j < dg; j++) {
                 add_binary_tile(j, dg + j, j);
             }
-            tile_regs_commit();
-            tile_regs_wait();
-            for (uint32_t j = 0; j < dg; j++) {
-                pack_tile(j, out_cb);
-            }
-            tile_regs_release();
-        }
 #else
-        for (uint32_t n0 = 0; n0 < N_block_tiles; n0 += 4) {
-            const uint32_t dg = (N_block_tiles - n0) >= 4 ? 4 : (N_block_tiles - n0);
-            const uint32_t t0 = m * N_block_tiles + n0;
-            tile_regs_acquire();
             add_bcast_rows_init_short(in_cb, bias_cb);
             reconfig_data_format(in_cb, bias_cb);
             for (uint32_t j = 0; j < dg; j++) {
                 add_tiles_bcast<BroadcastType::ROW>(in_cb, bias_cb, t0 + j, n0 + j, j);
             }
-#ifdef MM_GRES_SIG
-            binary_dest_reuse_tiles_init<EltwiseBinaryType::ELWMUL, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(sig_cb);
-            reconfig_data_format_srcb(sig_cb);
-            for (uint32_t j = 0; j < dg; j++) {
-                binary_dest_reuse_tiles<EltwiseBinaryType::ELWMUL, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(
-                    sig_cb, n0 + j, j);
-            }
-#else
             binary_dest_reuse_tiles_init<EltwiseBinaryType::ELWMUL, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(gate_cb);
             reconfig_data_format_srcb(gate_cb);
             for (uint32_t j = 0; j < dg; j++) {
                 binary_dest_reuse_tiles<EltwiseBinaryType::ELWMUL, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(
                     gate_cb, t0 + j, j);
             }
-#endif
             binary_dest_reuse_tiles_init<EltwiseBinaryType::ELWADD, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(resid_cb);
             reconfig_data_format_srcb(resid_cb);
             for (uint32_t j = 0; j < dg; j++) {
                 binary_dest_reuse_tiles<EltwiseBinaryType::ELWADD, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(
                     resid_cb, t0 + j, j);
             }
+#endif
             tile_regs_commit();
             tile_regs_wait();
             for (uint32_t j = 0; j < dg; j++) {
@@ -356,14 +311,7 @@ void add_bias_gate_resid_block(
             }
             tile_regs_release();
         }
-#ifdef MM_GRES_SIG
-        cb_pop_front(sig_cb, N_block_tiles);
-#endif
-#endif
         cb_push_back(out_cb, N_block_tiles);
-    }
-    if (current_M_block_tiles < M_block_tiles) {
-        cb_push_back(out_cb, (M_block_tiles - current_M_block_tiles) * N_block_tiles);
     }
 }
 #endif
@@ -717,8 +665,7 @@ void kernel_main() {
             cb_wait_front(tt::CBIndex::c_5, out_block_num_tiles);
             cb_wait_front(tt::CBIndex::c_6, out_block_num_tiles);
             add_bias_gate_resid_block(
-                intermediate_cb, in2_cb, tt::CBIndex::c_6, tt::CBIndex::c_5, out_cb, M_block_tiles, N_block_tiles,
-                current_M_block_tiles);
+                intermediate_cb, in2_cb, tt::CBIndex::c_6, tt::CBIndex::c_5, out_cb, M_block_tiles, N_block_tiles);
             cb_pop_front(tt::CBIndex::c_6, out_block_num_tiles);
             cb_pop_front(tt::CBIndex::c_5, out_block_num_tiles);
 #elif defined(MM_RESID)

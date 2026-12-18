@@ -13,6 +13,8 @@ def test_qkv_fused_kernels_patch_every_site(tmp_path, monkeypatch):
     writer = (d / "writer_interleaved.cpp").read_text()
     common = (d / "dataflow_common.hpp").read_text()
     assert reader.count("#ifdef QKV_FUSED_W") == 3 and SG._Q_WINDOW_ORIG in reader
+    assert reader.count("#ifdef NO_Q_SUBBLOCK_PUSH") == 1 and SG._NO_Q_SUBBLOCK_ORIG in reader
+    assert reader.count("#ifdef READER_BARRIER_T") == 1 and SG._BARRIER_ORIG in reader
     assert all(line in reader for line in SG._KV_WINDOW_ORIG)
     assert writer.count("#ifdef QKV_FUSED_W") == 1 and SG._OUT_ID_ORIG in writer
     assert common.count("#ifdef QKV_FUSED_W") == len(SG._QKV_ROW_SKIPS)
