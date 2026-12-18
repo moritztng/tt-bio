@@ -451,6 +451,24 @@ def _pair_mm(x, wt, ck):
     return ttnn.linear(x, wt, compute_kernel_config=ck)
 
 
+def _read_narrow(t, ftw=None):
+    """Read a device result whose last dim is narrower than a tile. Under ef2_conf_rm the device untilizes it first,
+    which drops the tile padding, so PCIe and the host carry the logical columns only. Otherwise the padded tile
+    tensor crosses whole and the host untilizes it ([1, 512, 512, 3] fp32 padded to 32 is 33.5 MB a read)."""
+    import ttnn
+    if not E.gate(None, "ef2_conf_rm"):
+        return ftw._to_torch(t) if ftw is not None else torch.Tensor(ttnn.to_torch(t))
+    CONF_RM_STATS[0] += 1
+    rm = ttnn.to_layout(t, ttnn.ROW_MAJOR_LAYOUT)
+    out = torch.Tensor(ttnn.to_torch(rm))
+    ttnn.deallocate(rm)
+    return out
+
+
+#: Narrow confidence-head reads that went through the device untilize (ef2_conf_rm), cumulative.
+CONF_RM_STATS = [0]
+
+
 def _expectations_dev(lg, vecs, ck):
     """[1,L,L,64] logits on the device -> [1,L,L,K] host: E[vecs[:, k]] under softmax(logits) per pair."""
     import ttnn
@@ -463,7 +481,7 @@ def _expectations_dev(lg, vecs, ck):
     ttnn.deallocate(d)
     pj = _pair_mm(e, vecs, ck)
     ttnn.deallocate(e)
-    out = torch.Tensor(ttnn.to_torch(pj)).float()
+    out = _read_narrow(pj).float()
     ttnn.deallocate(pj)
     return out[..., :-1] / out[..., -1:]
 
@@ -543,7 +561,7 @@ def _conf_pair_dev(head, ftw, z, s_n, relpos, bonds, bins, mask, n, tm_per_bin):
             if t.is_allocated():
                 ttnn.deallocate(t)
         sc = lin(pair, w["ap"])
-        scores = ftw._to_torch(sc)[:, :L, :L, 0].float()
+        scores = _read_narrow(sc, ftw)[:, :L, :L, 0].float()
         ttnn.deallocate(sc)
         mk = mask[k:k + 1]
         scores = scores + torch.where(mk[:, None, :].bool(), torch.zeros_like(scores), torch.full_like(scores, -1e9))
