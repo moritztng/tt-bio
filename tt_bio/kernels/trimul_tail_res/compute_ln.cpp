@@ -21,10 +21,15 @@
 #include "api/compute/reduce.h"
 #include "api/compute/tile_move_copy.h"
 #include "api/compute/eltwise_unary/sfpu_split_includes.h"
+#include "api/compute/eltwise_unary/binop_with_scalar.h"
 #include "api/compute/eltwise_unary/eltwise_unary.h"
 #include "api/compute/eltwise_unary/rsqrt.h"
 #include "api/compute/eltwise_binary_sfpu.h"
 #include "api/compute/transpose_wh.h"
+#ifdef T2_RETILE
+#include "api/compute/pack_untilize.h"
+#include "api/compute/tilize.h"
+#endif
 #include "../trimul_gin_moved/sigmoid_poly.hpp"
 #include "../trimul_gin_moved/sigmoid_lut2.hpp"
 #if defined(T2_PSIG) && defined(TRISC_PACK)
@@ -194,6 +199,79 @@ struct LnCbs {
         eps = cb_eps, mean = cb_mean, var = cb_var, rstd = cb_rstd, xc = cb_xc, tmp = cb_tmp;
 };
 
+#ifdef T2_RETILE
+// T2_RETILE (trimul_tail.fused_tail_ln_pk, lever `trimul_t2pk`): x arrives channel-major, a unit (b, it, jt) at a
+// time: Kt blocks of 32 channel tiles x[b, c, it, jt] ([i x j] each) in c_15, channel block ct by ct. Per block, the
+// re-tiling permute_back_pk does: the 32 tiles packed untilized as one row (c_28), so page i is pair row i's [c x j]
+// block; each page tilized (c_29); each tile transposed in the unpacker to [j x c] and packed at row i's slot ct of
+// cb_x. After the Kt blocks cb_x holds the unit's 32 row tiles in the order the plain form reads them, packed in cb_x's
+// format (bfp8 at a batch, as `pair_x8t` packs the moved x), so everything after is the plain form on the same bits.
+// The NOC gather of T2CM / T2m and their one-tile-a-round transposes are what lost to the move (state/rfn/WH-FUSE.md).
+constexpr uint32_t cb_rm = tt::CBIndex::c_28;    // RETILE: 32 row-major pages, bf16
+constexpr uint32_t cb_tz = tt::CBIndex::c_29;    // RETILE: the 32 tilized [c x j] tiles, bf16
+#ifdef T2_RES32
+static_assert(false, "T2_RETILE is the stream16 form");
+#endif
+static_assert(!MOVED && !FOLD && !GATE && !EXTRA, "T2_RETILE is the plain form");
+static_assert(32 % Mb == 0, "a unit is 32 row tiles, whole blocks");
+
+ALWI void retile_unit() {
+    // T2's DEST is float32 (half sync: 4 tiles a round), so the rounds are 4 tiles where permute_back_pk's are 8.
+    // bf16 and bfp8 values pass a float32 DEST unchanged.
+    constexpr uint32_t RT = 4;
+    cb_reserve_back(cb_x, 32 * Kt);
+    for (uint32_t ct = 0; ct < Kt; ++ct) {
+        reconfig_data_format_srca(cb_in);
+        copy_tile_to_dst_init_short(cb_in);
+        pack_reconfig_data_format(cb_rm);
+        pack_untilize_dest_init<RT, 32>(cb_rm);
+        cb_reserve_back(cb_rm, 32);
+        for (uint32_t g = 0; g < 32 / RT; ++g) {
+            cb_wait_front(cb_in, RT);
+            tile_regs_acquire();
+            for (uint32_t k = 0; k < RT; ++k) copy_tile(cb_in, k, k);
+            tile_regs_commit();
+            tile_regs_wait();
+            pack_untilize_dest<RT, 32>(cb_rm, 1, g);
+            tile_regs_release();
+            cb_pop_front(cb_in, RT);
+        }
+        pack_untilize_uninit(cb_rm);
+        cb_push_back(cb_rm, 32);
+
+        reconfig_data_format_srca(cb_rm);
+        pack_reconfig_data_format(cb_tz);
+        tilize_init(cb_rm, 1, cb_tz);
+        for (uint32_t i = 0; i < 32; ++i) {
+            cb_wait_front(cb_rm, 1);
+            cb_reserve_back(cb_tz, 1);
+            tilize_block(cb_rm, 1, cb_tz);
+            cb_push_back(cb_tz, 1);
+            cb_pop_front(cb_rm, 1);
+        }
+        tilize_uninit(cb_rm, cb_tz);
+
+        reconfig_data_format_srca(cb_tz);
+        pack_reconfig_data_format(cb_x);
+        transpose_wh_init_short(cb_tz);
+        for (uint32_t i0 = 0; i0 < 32; i0 += RT) {
+            cb_wait_front(cb_tz, RT);
+            tile_regs_acquire();
+            for (uint32_t k = 0; k < RT; ++k) transpose_wh_tile(cb_tz, k, k);
+            tile_regs_commit();
+            tile_regs_wait();
+            for (uint32_t k = 0; k < RT; ++k) pack_tile<true>(k, cb_x, (i0 + k) * Kt + ct);
+            tile_regs_release();
+            cb_pop_front(cb_tz, RT);
+        }
+    }
+    cb_push_back(cb_x, 32 * Kt);
+#ifdef T2_PSIG
+    PACK((llk_math_eltwise_unary_sfpu_silu_init<true>()));   // the untilize / tilize inits above reprogram the packer
+#endif
+}
+#endif
+
 // One 32-row tile of x (Kt tiles at the front of cb_x, popped) -> Kt bf16 tiles appended to cb_ln.
 ALWI void layer_norm_row() {
     if constexpr (MOVED) {
@@ -330,31 +408,81 @@ ALWI void layer_norm_block_batched() {
         cb_push_back(cb_ln, MK);
         return;
     }
-    // Phase 1: row means for all Mb rows (up to 4 rows per DST acquire).
+    // Phase 1: row means for all Mb rows (T2_LN_FUSED & 1: FPU acc_to_dest sum into Mb tiles, then 1 reduce/row).
     cb_wait_front(cb_x, MK);
-    reconfig_data_format(cb_x, cb_scaler);
-    pack_reconfig_data_format(cb_mean);
-    cb_reserve_back(cb_mean, Mb);
-    reduce_init<REDUCE_OP, REDUCE_DIM, true>(cb_x, cb_scaler, cb_mean);
-    MATH((llk_math_reduce_init<REDUCE_OP, REDUCE_DIM, DST_ACCUM_MODE, LN_RFID, true>()));
-    for (uint32_t m0 = 0; m0 < Mb; m0 += 4) {
-        const uint32_t nm = Mb - m0 < 4 ? Mb - m0 : 4;
-        tile_regs_acquire();
-        for (uint32_t j = 0; j < nm; ++j) {
-            const uint32_t base = (m0 + j) * Kt;
-            for (uint32_t i = 0; i < Kt; ++i) {
-                MATH((llk_math_reduce<REDUCE_OP, REDUCE_DIM, DST_ACCUM_MODE, LN_RFID, false, true>(
-                    cb_x, cb_scaler, j)));
-                UNPACK((llk_unpack_AB_reduce<REDUCE_OP, REDUCE_DIM>(cb_x, cb_scaler, base + i, 0)));
+#if defined(T2_LN_FUSED) && (T2_LN_FUSED & 1)
+    if constexpr (Kt >= 2 && (Kt % 2 == 0)) {
+        reconfig_data_format(cb_x, cb_x);
+        pack_reconfig_data_format(cb_tmp);
+        cb_reserve_back(cb_tmp, Mb);
+        for (uint32_t m0 = 0; m0 < Mb; m0 += 4) {
+            const uint32_t nm = Mb - m0 < 4 ? Mb - m0 : 4;
+            tile_regs_acquire();
+            add_tiles_init(cb_x, cb_x, false);
+            for (uint32_t j = 0; j < nm; ++j)
+                add_tiles(cb_x, cb_x, (m0 + j) * Kt + 0, (m0 + j) * Kt + 1, j);
+            if constexpr (Kt >= 4) {
+                add_tiles_init(cb_x, cb_x, true);
+                for (uint32_t j = 0; j < nm; ++j)
+                    for (uint32_t i = 2; i < Kt; i += 2)
+                        add_tiles(cb_x, cb_x, (m0 + j) * Kt + i, (m0 + j) * Kt + i + 1, j);
             }
+            tile_regs_commit();
+            tile_regs_wait();
+            for (uint32_t j = 0; j < nm; ++j) pack_tile(j, cb_tmp);
+            tile_regs_release();
         }
-        tile_regs_commit();
-        tile_regs_wait();
-        for (uint32_t j = 0; j < nm; ++j) pack_tile(j, cb_mean);
-        tile_regs_release();
+        cb_push_back(cb_tmp, Mb);
+
+        cb_wait_front(cb_tmp, Mb);
+        reconfig_data_format(cb_tmp, cb_scaler);
+        pack_reconfig_data_format(cb_mean);
+        cb_reserve_back(cb_mean, Mb);
+        reduce_init<REDUCE_OP, REDUCE_DIM, true>(cb_tmp, cb_scaler, cb_mean);
+        MATH((llk_math_reduce_init<REDUCE_OP, REDUCE_DIM, DST_ACCUM_MODE, LN_RFID, true>()));
+        for (uint32_t m0 = 0; m0 < Mb; m0 += 4) {
+            const uint32_t nm = Mb - m0 < 4 ? Mb - m0 : 4;
+            tile_regs_acquire();
+            for (uint32_t j = 0; j < nm; ++j) {
+                MATH((llk_math_reduce<REDUCE_OP, REDUCE_DIM, DST_ACCUM_MODE, LN_RFID, false, true>(
+                    cb_tmp, cb_scaler, j)));
+                UNPACK((llk_unpack_AB_reduce<REDUCE_OP, REDUCE_DIM>(cb_tmp, cb_scaler, m0 + j, 0)));
+            }
+            tile_regs_commit();
+            tile_regs_wait();
+            for (uint32_t j = 0; j < nm; ++j) pack_tile(j, cb_mean);
+            tile_regs_release();
+        }
+        reduce_uninit<true>();
+        cb_push_back(cb_mean, Mb);
+        cb_pop_front(cb_tmp, Mb);
+    } else
+#endif
+    {
+        reconfig_data_format(cb_x, cb_scaler);
+        pack_reconfig_data_format(cb_mean);
+        cb_reserve_back(cb_mean, Mb);
+        reduce_init<REDUCE_OP, REDUCE_DIM, true>(cb_x, cb_scaler, cb_mean);
+        MATH((llk_math_reduce_init<REDUCE_OP, REDUCE_DIM, DST_ACCUM_MODE, LN_RFID, true>()));
+        for (uint32_t m0 = 0; m0 < Mb; m0 += 4) {
+            const uint32_t nm = Mb - m0 < 4 ? Mb - m0 : 4;
+            tile_regs_acquire();
+            for (uint32_t j = 0; j < nm; ++j) {
+                const uint32_t base = (m0 + j) * Kt;
+                for (uint32_t i = 0; i < Kt; ++i) {
+                    MATH((llk_math_reduce<REDUCE_OP, REDUCE_DIM, DST_ACCUM_MODE, LN_RFID, false, true>(
+                        cb_x, cb_scaler, j)));
+                    UNPACK((llk_unpack_AB_reduce<REDUCE_OP, REDUCE_DIM>(cb_x, cb_scaler, base + i, 0)));
+                }
+            }
+            tile_regs_commit();
+            tile_regs_wait();
+            for (uint32_t j = 0; j < nm; ++j) pack_tile(j, cb_mean);
+            tile_regs_release();
+        }
+        reduce_uninit<true>();
+        cb_push_back(cb_mean, Mb);
     }
-    reduce_uninit<true>();
-    cb_push_back(cb_mean, Mb);
 
     // Phase 2: xc = x - mean across all Mb rows (BLK = 4).
     cb_wait_front(cb_mean, Mb);
@@ -377,8 +505,64 @@ ALWI void layer_norm_block_batched() {
     cb_pop_front(cb_x, MK);
     cb_pop_front(cb_mean, Mb);
 
-    // Phase 3: tmp = xc^2, var = row_mean(tmp), rstd = rsqrt(var + eps) for all Mb rows.
+    // Phase 3: var + rstd (T2_LN_FUSED & 1: FPU acc_to_dest sum of xc^2 into Mb tiles, then 1 reduce + eps + rsqrt).
     cb_wait_front(cb_xc, MK);
+#if defined(T2_LN_FUSED) && (T2_LN_FUSED & 1)
+    reconfig_data_format(cb_xc, cb_xc);
+    pack_reconfig_data_format(cb_tmp);
+    cb_reserve_back(cb_tmp, Mb);
+    for (uint32_t m0 = 0; m0 < Mb; m0 += 4) {
+        const uint32_t nm = Mb - m0 < 4 ? Mb - m0 : 4;
+        tile_regs_acquire();
+        mul_tiles_init(cb_xc, cb_xc);
+        MATH((llk_math_eltwise_binary_init_with_operands<ELWMUL, NONE, LN_QFID>(cb_xc, cb_xc, false)));
+        for (uint32_t j = 0; j < nm; ++j) {
+            const uint32_t idx = (m0 + j) * Kt;
+            ln_prologue::mul<BroadcastType::NONE, LN_QFID>(cb_xc, cb_xc, idx, idx, j);
+        }
+        if constexpr (Kt > 1) {
+            MATH((llk_math_eltwise_binary_init_with_operands<ELWMUL, NONE, LN_QFID>(cb_xc, cb_xc, true)));
+            for (uint32_t j = 0; j < nm; ++j) {
+                const uint32_t base = (m0 + j) * Kt;
+                for (uint32_t i = 1; i < Kt; ++i)
+                    ln_prologue::mul<BroadcastType::NONE, LN_QFID>(cb_xc, cb_xc, base + i, base + i, j);
+            }
+        }
+        tile_regs_commit();
+        tile_regs_wait();
+        for (uint32_t j = 0; j < nm; ++j) pack_tile(j, cb_tmp);
+        tile_regs_release();
+    }
+    cb_push_back(cb_tmp, Mb);
+
+    cb_wait_front(cb_tmp, Mb);
+    reconfig_data_format(cb_tmp, cb_scaler);
+    pack_reconfig_data_format(cb_rstd);
+    cb_reserve_back(cb_rstd, Mb);
+    for (uint32_t m0 = 0; m0 < Mb; m0 += 4) {
+        const uint32_t nm = Mb - m0 < 4 ? Mb - m0 : 4;
+        reduce_init<REDUCE_OP, REDUCE_DIM, true>(cb_tmp, cb_scaler, cb_rstd);
+        MATH((llk_math_reduce_init<REDUCE_OP, REDUCE_DIM, DST_ACCUM_MODE, LN_RFID, true>()));
+        tile_regs_acquire();
+        for (uint32_t j = 0; j < nm; ++j) {
+            MATH((llk_math_reduce<REDUCE_OP, REDUCE_DIM, DST_ACCUM_MODE, LN_RFID, false, true>(
+                cb_tmp, cb_scaler, j)));
+            UNPACK((llk_unpack_AB_reduce<REDUCE_OP, REDUCE_DIM>(cb_tmp, cb_scaler, m0 + j, 0)));
+        }
+        reduce_uninit<true>();
+        binop_with_scalar_tile_init();
+        for (uint32_t j = 0; j < nm; ++j) add_unary_tile(j, T2_LN_EPS);
+        rsqrt_tile_init();
+        for (uint32_t j = 0; j < nm; ++j) rsqrt_tile(j);
+        tile_regs_commit();
+        tile_regs_wait();
+        for (uint32_t j = 0; j < nm; ++j) pack_tile(j, cb_rstd);
+        tile_regs_release();
+    }
+    cb_push_back(cb_rstd, Mb);
+    cb_pop_front(cb_tmp, Mb);
+    cb_wait_front(cb_rstd, Mb);
+#else
     reconfig_data_format(cb_xc, cb_xc);
     pack_reconfig_data_format(cb_tmp);
     mul_tiles_init(cb_xc, cb_xc);
@@ -441,8 +625,55 @@ ALWI void layer_norm_block_batched() {
     cb_push_back(cb_rstd, Mb);
     cb_pop_front(cb_var, Mb);
     cb_wait_front(cb_rstd, Mb);
+#endif
 
-    // Phase 4: cb_ln = (xc * rstd) * gamma + beta (all BLK = 4).
+    // Phase 4: cb_ln = ((xc * rstd) * gamma + beta) (T2_LN_FUSED & 2: fused in DEST; else 3 staged passes).
+#if defined(T2_LN_FUSED) && (T2_LN_FUSED & 2)
+    pack_reconfig_data_format(cb_ln);
+    for (uint32_t mi = 0; mi < Mb; ++mi) {
+        for (uint32_t i0 = 0; i0 < Kt; i0 += 4) {
+            const uint32_t n = Kt - i0 < 4 ? Kt - i0 : 4;
+            tile_regs_acquire();
+            reconfig_data_format(cb_xc, cb_rstd);
+            mul_bcast_cols_init_short(cb_xc, cb_rstd);
+            ln_prologue::mul_math_init<BroadcastType::COL, LN_CFID>(cb_xc, cb_rstd);
+            for (uint32_t j = 0; j < n; ++j)
+                ln_prologue::mul<BroadcastType::COL, LN_CFID>(cb_xc, cb_rstd, mi * Kt + i0 + j, mi, j);
+
+            reconfig_data_format(cb_gamma, cb_gamma);
+            UNPACK((llk_unpack_A_init<BroadcastType::NONE, true, EltwiseBinaryReuseDestType::DEST_TO_SRCB>(
+                false, false, cb_gamma)));
+            MATH((llk_math_eltwise_binary_init<EltwiseBinaryType::ELWMUL, BroadcastType::NONE, LN_GFID,
+                                               EltwiseBinaryReuseDestType::DEST_TO_SRCB>(false)));
+            for (uint32_t j = 0; j < n; ++j) {
+                UNPACK((llk_unpack_A<BroadcastType::NONE, true, EltwiseBinaryReuseDestType::DEST_TO_SRCB>(
+                    cb_gamma, i0 + j)));
+                MATH((llk_math_eltwise_binary<EltwiseBinaryType::ELWMUL, BroadcastType::NONE, DST_ACCUM_MODE, LN_GFID,
+                                              EltwiseBinaryReuseDestType::DEST_TO_SRCB>(cb_gamma, cb_gamma, j, true)));
+            }
+
+            UNPACK((llk_unpack_A_init<BroadcastType::NONE, true, EltwiseBinaryReuseDestType::DEST_TO_SRCB>(
+                false, false, cb_beta)));
+            MATH((llk_math_eltwise_binary_init<EltwiseBinaryType::ELWADD, BroadcastType::NONE, MathFidelity::LoFi,
+                                               EltwiseBinaryReuseDestType::DEST_TO_SRCB>(false)));
+            for (uint32_t j = 0; j < n; ++j) {
+                UNPACK((llk_unpack_A<BroadcastType::NONE, true, EltwiseBinaryReuseDestType::DEST_TO_SRCB>(
+                    cb_beta, i0 + j)));
+                MATH((llk_math_eltwise_binary<EltwiseBinaryType::ELWADD, BroadcastType::NONE, DST_ACCUM_MODE,
+                                              MathFidelity::LoFi, EltwiseBinaryReuseDestType::DEST_TO_SRCB>(
+                    cb_beta, cb_beta, j, true)));
+            }
+
+            tile_regs_commit();
+            tile_regs_wait();
+            for (uint32_t j = 0; j < n; ++j) pack_tile(j, cb_ln);
+            tile_regs_release();
+        }
+    }
+    cb_push_back(cb_ln, MK);
+    cb_pop_front(cb_xc, MK);
+    cb_pop_front(cb_rstd, Mb);
+#else
     reconfig_data_format(cb_xc, cb_rstd);
     pack_reconfig_data_format(cb_tmp);
     mul_bcast_cols_init_short(cb_xc, cb_rstd);
@@ -502,6 +733,7 @@ ALWI void layer_norm_block_batched() {
     }
     cb_push_back(cb_ln, MK);
     cb_pop_front(cb_xc, MK);
+#endif
 }
 #endif
 
@@ -521,6 +753,9 @@ void kernel_main() {
     if constexpr (NBIAS > 0) cb_wait_front(cb_bias, NBIAS * Nt);
 
     for (uint32_t b = 0; b < nblocks; ++b) {
+#ifdef T2_RETILE
+        if (b % (32 / Mb) == 0) retile_unit();
+#endif
         // 1. LayerNorm prologue, row tile by row tile (FOLD: rstd only; T2_LN_BATCH: stage-major over Mb rows).
         constexpr uint32_t cb_a = FOLD ? cb_x : cb_ln;
         if constexpr (FOLD) {
