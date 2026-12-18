@@ -14,6 +14,89 @@ from tt_bio.data import const
 from tt_bio.data.pdb import chain_map, remarks
 from tt_bio.data.types import Structure
 
+_DIGIT_TRANS = str.maketrans("", "", "0123456789")
+_CIF_RESERVED_5 = ("data_", "save_", "loop_", "stop_", "?", ".")
+
+
+def _cif_str(obj: str) -> str:
+    """Exact match for ``ihm.format.CifWriter._repr`` on strings."""
+    if (
+        obj
+        and '"' not in obj
+        and "'" not in obj
+        and " " not in obj
+        and not obj.startswith("_")
+        and not obj.startswith("global_")
+        and not obj.startswith("[")
+        and not obj.startswith("]")
+        and obj[:5] not in _CIF_RESERVED_5
+    ):
+        return obj
+    return repr(obj)
+
+
+def _cif_float(val: float) -> str:
+    """Exact match for ``ihm.format.CifWriter._repr`` on floats."""
+    if abs(val) < 1e-3 and val != 0.0:
+        return "%.3g" % val
+    return "%.3f" % val
+
+
+_ATOM_SITE_HEADER = (
+    "#\nloop_\n"
+    "_atom_site.group_PDB\n"
+    "_atom_site.id\n"
+    "_atom_site.type_symbol\n"
+    "_atom_site.label_atom_id\n"
+    "_atom_site.label_alt_id\n"
+    "_atom_site.label_comp_id\n"
+    "_atom_site.label_seq_id\n"
+    "_atom_site.auth_seq_id\n"
+    "_atom_site.pdbx_PDB_ins_code\n"
+    "_atom_site.label_asym_id\n"
+    "_atom_site.Cartn_x\n"
+    "_atom_site.Cartn_y\n"
+    "_atom_site.Cartn_z\n"
+    "_atom_site.occupancy\n"
+    "_atom_site.label_entity_id\n"
+    "_atom_site.auth_asym_id\n"
+    "_atom_site.auth_comp_id\n"
+    "_atom_site.B_iso_or_equiv\n"
+    "_atom_site.pdbx_PDB_model_num\n"
+)
+
+
+class _FastModelDumper(modelcif.dumper._ModelDumper):
+    """Byte-identical fast ``_atom_site`` writer for ``to_mmcif`` (skips per-atom ``Atom`` + ``_LineWriter``)."""
+
+    def dump_atoms(self, system, writer, add_ihm=True):
+        fast = getattr(system, "_tt_bio_fast_atoms", None)
+        if fast is None or add_ihm or getattr(writer, "_line_wrap", True):
+            return super().dump_atoms(system, writer, add_ihm=add_ihm)
+        seen_types = {}
+        fh = writer.fh
+        wrote = False
+        ordinal = 0
+        for _group, model in system._all_models():
+            model_id = str(model._id)
+            lines = fast(model_id, seen_types, ordinal)
+            if lines:
+                if not wrote:
+                    fh.write(_ATOM_SITE_HEADER)
+                    wrote = True
+                fh.write("".join(lines))
+                ordinal += len(lines)
+        if wrote:
+            fh.write("#\n")
+        return seen_types
+
+
+class _FastModelCIFVariant(modelcif.dumper.ModelCIFVariant):
+    _dumpers = [
+        _FastModelDumper if d is modelcif.dumper._ModelDumper else d
+        for d in modelcif.dumper.ModelCIFVariant._dumpers
+    ]
+
 
 def to_mmcif(
     structure: Structure,
@@ -294,16 +377,112 @@ def to_mmcif(
                         res_num += 1
 
     # Add the model and modeling protocol to the file and write them out:
+    plddt_vals = plddts.tolist() if plddts is not None else None
     model = _MyModel(assembly=modeled_assembly, name="Model")
     if plddts is not None:
         model.add_plddt(plddts)
 
+    def _fast_atoms(model_id: str, seen_types: dict, ordinal_start: int) -> list[str]:
+        all_atoms = structure.atoms
+        all_coords = all_atoms["coords"].tolist()
+        all_present = all_atoms["is_present"].tolist()
+        all_names = all_atoms["name"].tolist()
+        all_elems = None if boltz2 else all_atoms["element"].tolist()
+        ambig = const.ambiguous_atoms
+        nonpoly_id = const.chain_type_ids["NONPOLYMER"]
+
+        lines: list[str] = []
+        append = lines.append
+        ordinal = ordinal_start
+        res_num = 0
+        prev_polymer_resnum = -1
+        ligand_index_offset = 0
+
+        for chain in structure.chains:
+            is_het = chain["mol_type"] == nonpoly_id
+            group_pdb = "HETATM" if is_het else "ATOM"
+            chain_idx = chain["asym_id"]
+            asym = asym_unit_map[chain_idx]
+            asym_id_s = _cif_str(asym._id)
+            entity_id_s = str(asym.entity._id)
+            strand_id_s = _cif_str(asym.strand_id)
+            is_poly = asym.entity.is_polymeric()
+            asym_seq = asym.sequence
+
+            res_start = int(chain["res_idx"])
+            res_end = res_start + int(chain["res_num"])
+            residues = structure.residues[res_start:res_end]
+            for residue in residues:
+                res_name = str(residue["name"])
+                residue_index = int(residue["res_idx"]) + 1
+                comp_id_s = _cif_str(asym_seq[residue_index - 1].id)
+                label_seq_s = str(residue_index) if is_poly else "."
+                auth_seq_id, ins = asym._get_auth_seq_id_ins_code(residue_index)
+                auth_seq_s = str(auth_seq_id)
+                ins_s = _cif_str(ins) if ins else "?"
+
+                atom_start = int(residue["atom_idx"])
+                atom_end = atom_start + int(residue["atom_num"])
+
+                if not is_het:
+                    biso_s = (
+                        "100.000"
+                        if plddt_vals is None
+                        else _cif_float(round(plddt_vals[res_num + ligand_index_offset] * 100, 3))
+                    )
+                    prev_polymer_resnum = res_num
+
+                for idx in range(atom_start, atom_end):
+                    if not all_present[idx]:
+                        continue
+                    if boltz2:
+                        atom_name = str(all_names[idx])
+                        atom_key = atom_name.translate(_DIGIT_TRANS)
+                        if atom_key in ambig:
+                            entry = ambig[atom_key]
+                            if isinstance(entry, str):
+                                element = entry
+                            elif res_name in entry:
+                                element = entry[res_name]
+                            else:
+                                element = entry["*"]
+                        else:
+                            element = atom_key[0]
+                    else:
+                        raw_name = all_names[idx]
+                        atom_name = "".join(chr(c + 32) for c in raw_name if c != 0)
+                        element = periodic_table.GetElementSymbol(int(all_elems[idx]))
+                    element = element.upper()
+                    seen_types[element] = None
+
+                    if is_het:
+                        ligand_index_offset += 1
+                        biso_s = (
+                            "100.000"
+                            if plddt_vals is None
+                            else _cif_float(round(plddt_vals[prev_polymer_resnum + ligand_index_offset] * 100, 3))
+                        )
+
+                    pos = all_coords[idx]
+                    ordinal += 1
+                    append(
+                        f"{group_pdb} {ordinal} {element} {_cif_str(atom_name)} . "
+                        f"{comp_id_s} {label_seq_s} {auth_seq_s} {ins_s} {asym_id_s} "
+                        f"{pos[0]:.5f} {pos[1]:.5f} {pos[2]:.5f} 1 {entity_id_s} "
+                        f"{strand_id_s} {comp_id_s} {biso_s} {model_id}\n"
+                    )
+
+                if not is_het:
+                    res_num += 1
+        return lines
+
     model_group = ModelGroup([model], name="All models")
     system.model_groups.append(model_group)
+    system._tt_bio_fast_atoms = _fast_atoms
     ihm.dumper.set_line_wrap(False)
 
     fh = io.StringIO()
-    dumper.write(fh, [system])
+    dumper.write(fh, [system], variant=_FastModelCIFVariant, check=False)
     return fh.getvalue()
 
 
