@@ -484,6 +484,114 @@ class OF3DiffusionModule(Module):
         ttnn.deallocate(rl_update)
         return out
 
+    @staticmethod
+    def _one(x, name):
+        """A conditioning argument the batched call can only have ONE of, across members.
+
+        The token DiT runs once over the stack, so its token masks cannot vary member by
+        member. A list is accepted only when every entry is the same tensor; anything else is
+        a mis-bucketed batch and is refused here rather than quietly folding member 0's mask
+        over everyone's coordinates."""
+        if not isinstance(x, (list, tuple)):
+            return x
+        if any(t is not x[0] for t in x):
+            raise ValueError(f"{name} differs across members: bucket the batch so the members "
+                             f"share their token count before calling fold_many")
+        return x[0]
+
+    @staticmethod
+    def _member(x, k):
+        """Member ``k``'s view of a conditioning argument.
+
+        A per-member list gives its ``k``-th entry; anything else is shared across the members
+        and is returned as it stands. Nothing here slices a member axis: an argument either
+        has one value per member or one value for all of them."""
+        return x[k] if isinstance(x, (list, tuple)) else x
+
+    def _denoise_members(self, samples, cl_pad, plm, zij, atom_mask_col, atom_mask_col_na,
+                         atom_to_token_idx_tt, enc_key_block_idxs_tt, enc_valid_mask,
+                         enc_mask_bias, atom_to_token_mean_tt, token_mask_pad_tt,
+                         tok_mask_col_pad_tt, n_atom, NP, nb, n_token, n_tok_pad,
+                         sigma_data, cache, edm=True):
+        """One step for B members that are DIFFERENT TARGETS, not samples of one target.
+
+        ``_denoise_samples`` can batch everything because its members share a target: one
+        ``cl_pad``, one ``plm``, one set of gather indices, one ``[1, 16, N, N]`` pair bias
+        that broadcasts. Across targets none of that holds, and the atom legs cannot simply
+        take a member axis instead: ``AtomTransformer._invariants`` reshapes its block-local
+        pair to a hardcoded leading 1, so a stacked ``cl_pad`` dies there rather than running
+        slower. So this splits the step the only way the shapes allow:
+
+        * the atom encoder, the token aggregation and the atom decoder run ONCE PER MEMBER,
+          each on that member's own conditioning. They lose nothing by it -- the atom
+          transformers are device-bound and their cost already scaled with the axis (the A/B
+          in ``_denoise_samples``: 235.05 s per sample against 235.14 s batched) -- but the
+          loop does pay the dispatch the single call was amortising.
+        * the 24-block token DiT runs ONCE over the stacked token rep, which is where a
+          cross-target batch actually pays: a taller matmul and one dispatch instead of B.
+          ``zij`` arrives already stacked on the member axis (the sampler stacks it once, not
+          once a step), so the per-block pair bias is ``[B, 16, N, N]`` and no longer
+          broadcasts. Measured on the page fixture, that costs 0.06-0.09 s a fold at B=2 and
+          0.15-0.23 s at B=4, against a batching win several times larger.
+
+        Per-member conditioning arrives as a list; a shared argument arrives as itself
+        (``_member``). ``cache`` must be ``{"members": [dict, ...], "dit": dict}``: the atom
+        legs' invariants are functions of that member's own ``cl_pad``/``plm``, so sharing one
+        cache across members would hand member 1 member 0's tensors. The DiT's pair bias is a
+        function of the stacked ``zij`` and so is cached once for all of them.
+        """
+        S = len(samples)
+        mcache = cache["members"] if isinstance(cache, dict) and "members" in cache else [cache] * S
+        dcache = cache["dit"] if isinstance(cache, dict) and "dit" in cache else cache
+        si = samples[0][0]
+        shared = all(x[0] is si for x in samples)
+        # The glue term is a function of si alone, so it is computed once only when every
+        # member really does share one si. Across targets they do not, and each _pre_dit
+        # builds its own -- the same work fold() does for that target on its own.
+        glue = self._si_glue(si, n_token) if shared and S > 1 else None
+        ql_list, ai = [], []
+        for k, (si_k, rl_k, _xl, _t) in enumerate(samples):
+            cl_k, plm_k = self._member(cl_pad, k), self._member(plm, k)
+            ql_pad = self.npe.ql_at_np(cl_k, rl_k)
+            ql_k = self.enc_at(ql_pad, cl_k, plm_k, self._member(atom_mask_col, k),
+                               self._member(enc_key_block_idxs_tt, k),
+                               self._member(enc_valid_mask, k),
+                               self._member(enc_mask_bias, k),
+                               n_atom, NP, nb, cache=mcache[k])
+            ttnn.deallocate(ql_pad)
+            ql_list.append(ql_k)
+            ai.append(self._pre_dit(ql_k, si_k, self._member(atom_to_token_mean_tt, k),
+                                    n_token, n_tok_pad, si_proj=glue)[0])
+        if glue is not None:
+            ttnn.deallocate(glue)
+        a_b = stack_samples(ai) if S > 1 else ai[0]
+        s_b = si if shared else stack_samples([x[0] for x in samples])
+        if S > 1:
+            for t in ai:
+                ttnn.deallocate(t)
+        # The DiT runs once, so its two token masks have to be one tensor for every member.
+        # That is a real bring-up constraint, not a silent member-0 pick: bucket the batch so
+        # the members share their token count, the way protenix.fold_many requires.
+        a_b = self.dit(a_b, s_b, zij, self._one(token_mask_pad_tt, "token_mask_pad_tt"),
+                       self._one(tok_mask_col_pad_tt, "tok_mask_col_pad_tt"), cache=dcache)
+        if s_b is not si:
+            ttnn.deallocate(s_b)
+        out = []
+        for k, (_si, _rl, xl_k, t_k) in enumerate(samples):
+            rl_u = self._decode(a_b[k:k + 1] if S > 1 else a_b, ql_list[k],
+                                self._member(cl_pad, k), self._member(plm, k),
+                                self._member(atom_mask_col, k),
+                                self._member(atom_to_token_idx_tt, k),
+                                self._member(enc_key_block_idxs_tt, k),
+                                self._member(enc_valid_mask, k),
+                                self._member(enc_mask_bias, k),
+                                n_atom, NP, nb, mcache[k])
+            out.append(self._edm(xl_k, rl_u, self._member(atom_mask_col_na, k), t_k, sigma_data)
+                       if edm else rl_u)
+        if S > 1:
+            ttnn.deallocate(a_b)
+        return out
+
     def _invariants(self, cl0, plm0, si_trunk, zij, atom_mask_col,
                     atom_to_token_idx_tt, npe_flat_idx_tt, npe_zij_mask,
                     enc_key_block_idxs_tt, enc_valid_mask, enc_pair_mask, NP, nb):
