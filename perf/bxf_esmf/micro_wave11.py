@@ -99,7 +99,7 @@ def bench(section, name, fn, check_fn=None, iters=args.iters, warm=3, calls_per_
         }
         results.append(rec)
         ex_s = " ".join(f"{k}={v}" for k, v in extra.items())
-        print(f"  [{section:6s}] {name:34s} {dt:7.3f} ms ({rec[fold_s]:5.3f} s/{calls_per_fold}) clk={aiclk} {ex_s}", flush=True)
+        fs = rec["fold_s"]; print(f"  [{section:6s}] {name:34s} {dt:7.3f} ms ({fs:5.3f} s/{calls_per_fold}) clk={aiclk} {ex_s}", flush=True)
         return rec
     except Exception as e:
         rec = {"section": section, "name": name, "error": f"{type(e).__name__}: {e}"}
@@ -118,7 +118,7 @@ ln_b_h = torch.randn(1, C) * 0.05
 g_in_t = torch.randn(C, 2 * C) * 0.05
 p_in_t = torch.randn(C, 2 * C) * 0.05
 g_out_t = torch.randn(C, C) * 0.05
-mask_h = torch.ones(1, S, S, 1)
+mask_h = torch.ones(1, S, S)
 
 # float64 reference for T1
 xf = x_h.double()
@@ -312,6 +312,36 @@ bench("t2pk", "mb2_in2_f3_hifi2", make_t2pk({"T2PK_MB": 2, "T2PK_IN": 2, "T2_LN_
 bench("t2pk", "mb2_in1_f3_hifi2", make_t2pk({"T2PK_MB": 2, "T2PK_IN": 1, "T2_LN_FUSED": 3, "T2_HIFI2": True}), t2_check)
 bench("t2pk", "mb4_in2_f3_hifi2", make_t2pk({"T2PK_MB": 4, "T2PK_IN": 2, "T2_LN_FUSED": 3, "T2_HIFI2": True}), t2_check)
 bench("t2pk", "mb2_in2_f3_lofi", make_t2pk({"T2PK_MB": 2, "T2PK_IN": 2, "T2_LN_FUSED": 3, "T2_LOFI": True}), t2_check)
+
+# T2PK with bfp8 xcm (trimul_x8 + pair_x8t): halves xcm DRAM (128->64 MB) + halves L1 cb_x (512->256 KB)!
+xcm_b8_d = to_tt(xcm_h, ttnn.bfloat8_b)
+x_dummy_b8_d = to_tt(x_moved_h, ttnn.bfloat8_b)
+
+def make_t2pk_b8(overrides, levers="trimul_t2,trimul_t2pk,trimul_x8,pair_x8t,trimul_t2_psig,trimul_sig_lut2,trimul_ln_fused", ck=ck_hifi3):
+    def _run():
+        reset_t2()
+        for k, v in overrides.items():
+            setattr(TT, k, v)
+        z_copy = ttnn.clone(z_orig_d, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        with T.lever_scope(levers):
+            out = TT.fused_tail_ln(x_dummy_b8_d, ln_w_d, ln_b_d, wp_d, g_d, z_copy, _ck4(ck), grid, eps=1e-5, xcm=xcm_b8_d)
+        if out is None:
+            ttnn.deallocate(z_copy)
+        return out
+    return _run
+
+bench("t2pk8", "b8_mb2_in2_f3_hifi2", make_t2pk_b8({"T2PK_MB": 2, "T2PK_IN": 2, "T2_LN_FUSED": 3, "T2_HIFI2": True}), t2_check)
+bench("t2pk8", "b8_mb4_in2_f3_hifi2", make_t2pk_b8({"T2PK_MB": 4, "T2PK_IN": 2, "T2_LN_FUSED": 3, "T2_HIFI2": True}), t2_check)
+bench("t2pk8", "b8_mb4_in2_f3_lofi", make_t2pk_b8({"T2PK_MB": 4, "T2PK_IN": 2, "T2_LN_FUSED": 3, "T2_LOFI": True}), t2_check)
+bench("t2pk8", "b8_mb2_in1_f3_hifi2", make_t2pk_b8({"T2PK_MB": 2, "T2PK_IN": 1, "T2_LN_FUSED": 3, "T2_HIFI2": True}), t2_check)
+
+# Also price bmm_res bf16 vs bfp8 output!
+a_b8_d = to_tt(xcm_h, ttnn.bfloat8_b)
+b_b8_d = to_tt(xcm_h, ttnn.bfloat8_b)
+bench("bmm", "dram_bf16_out_ts1", lambda: BR.matmul(a_b8_d, b_b8_d, compute_kernel_config=ck_hifi2, transpose_a=False, transpose_b=True, tail_split=1, rot=True, out_dtype=ttnn.bfloat16))
+bench("bmm", "dram_bfp8_out_ts1", lambda: BR.matmul(a_b8_d, b_b8_d, compute_kernel_config=ck_hifi2, transpose_a=False, transpose_b=True, tail_split=1, rot=False, out_dtype=ttnn.bfloat8_b))
+bench("bmm", "dram_bfp8_out_ts4", lambda: BR.matmul(a_b8_d, b_b8_d, compute_kernel_config=ck_hifi2, transpose_a=False, transpose_b=True, tail_split=4, rot=False, out_dtype=ttnn.bfloat8_b))
+bench("bmm", "dram_bfp8_out_lofi", lambda: BR.matmul(a_b8_d, b_b8_d, compute_kernel_config=ck_lofi, transpose_a=False, transpose_b=True, tail_split=1, rot=False, out_dtype=ttnn.bfloat8_b))
 reset_t2()
 
 # =========================================================================
