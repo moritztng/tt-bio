@@ -35,6 +35,8 @@ def main() -> int:
     ap.add_argument("--max-load", type=float, default=48.0)
     ap.add_argument("--a", default="", help="arm A lever spec against the built set (default: main as shipped)")
     ap.add_argument("--b", required=True, help="arm B lever spec, e.g. -triatt_lofi")
+    ap.add_argument("--warm-switch", action="store_true",
+                    help="run one untimed fold after switching arms so every timed leg has a warm program cache")
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
 
@@ -58,6 +60,7 @@ def main() -> int:
             served, [TT.STATS[i] - s0[i] for i in range(2)]
 
     out = dict(machine=socket.gethostname(), chip=chip, node=node_of(chip), B=a.batch, arms=specs,
+               warm_switch=bool(a.warm_switch),
                git=subprocess.run(["git", "-C", str(ROOT), "rev-parse", "--short", "HEAD"],
                                   capture_output=True, text=True).stdout.strip(),
                started=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -93,8 +96,14 @@ def main() -> int:
     print(json.dumps(dict(event="lock_taken", at=out["lock_taken"], load=os.getloadavg()[0])), flush=True)
     try:
         order = [k for p in range(a.pairs) for k in (("a", "b") if p % 2 == 0 else ("b", "a"))]
+        prev_key = "b"  # warm loop above ends on arm b
         for key in order:
             set_arm(model, specs[key], base)
+            if a.warm_switch and key != prev_key:
+                # program_signature() includes self._levers, so switching arms clears the device program
+                # cache; refill it untimed so every timed leg measures steady-state serving speed.
+                run()
+            prev_key = key
             la0 = os.getloadavg()[0]
             t0 = time.perf_counter()
             ts, served, stats = run()

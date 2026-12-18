@@ -72,6 +72,18 @@ def main() -> int:
                   f"load {q['load'][0]}-{q['load'][1]}  AICLK {q['aiclk'][0]}-{q['aiclk'][1]}"
                   f"{'' if q in clean else '   DIRTY'}")
         print(f"   all quads   {ci([q['delta'] for q in qs])}")
+        if not d.get("warm_switch") and len(qs) >= 3:
+            # Without --warm-switch, warm ends on arm b so leg 0 (a) clears the program cache and quad 0
+            # carries two cold-cache a legs vs one cold + one warm b leg. Quads 1..N are balanced, and
+            # repeat legs (same arm as previous) measure warm-cache steady state directly.
+            print(f"   bal quads1+ {ci([q['delta'] for q in qs[1:]])}")
+            legs = d["legs"]
+            rp = [legs[i]["s_fold"] - legs[i + 2]["s_fold"]
+                  for i in range(2, len(legs) - 2, 4)
+                  if legs[i]["arm"] == "b" and legs[i - 1]["arm"] == "b"
+                  and legs[i + 2]["arm"] == "a" and legs[i + 1]["arm"] == "a"]
+            if len(rp) >= 2:
+                print(f"   warm-repeat {ci(rp)}")
         if clean and len(clean) != len(qs):
             print(f"   clean only  {ci([q['delta'] for q in clean])}")
         print(f"   index-zip   {ci(d['delta_s_per_fold'])}   (what the json's median_delta comes from)")
