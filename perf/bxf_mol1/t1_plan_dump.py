@@ -56,7 +56,22 @@ def main():
                     nb = TT1.t1_cb_bytes(*key, True, nb=TT1.GIN_MOVE_NB, w8=w8, plan=(g, cand_il))
                     why.append({"groups": g, "il": cand_il, "cb_bytes": int(nb),
                                 "fits": bool(nb <= budget)})
+            # The live stack carries trimul_t1_il4 + trimul_t1_il4g, which cut row tiles below the plan's
+            # and then re-group. Print what the fold would actually run at each narrower row count.
+            narrow = []
+            TT1.T1_REGROUP = 1   # the lever's own knob: ask for the regroup without a fold's env
+            for cand_il in (8, 4, 2):
+                ent = {"il": cand_il, "regroup": TT1.t1_regroup(key, w8, cand_il), "groups_cb": []}
+                for g in range(1, groups + 1):
+                    if (2 * c_z // 32) % g:
+                        continue
+                    nb = TT1.t1_cb_bytes(*key, True, nb=TT1.GIN_MOVE_NB, w8=w8, il=cand_il, plan=(g, cand_il))
+                    ent["groups_cb"].append({"groups": g, "cb_bytes": int(nb), "fits": bool(nb <= budget),
+                                             "fits_real_l1": bool(nb <= l1)})
+                narrow.append(ent)
+            TT1.T1_REGROUP = 0
             row = {"c_z": c_z, "key": list(key), "w8": w8, "plan": list(plan), "fit": list(fit) if fit else None,
+                   "narrow_rows": narrow,
                    "launches": len(layout), "layout": [list(x) for x in layout],
                    "cb_bytes_at_plan": int(TT1.t1_cb_bytes(*key, True, nb=TT1.GIN_MOVE_NB, w8=w8, plan=plan)),
                    "smaller_group_options": why}
@@ -67,6 +82,10 @@ def main():
             for w in why:
                 print(f"      would-be groups={w['groups']} il={w['il']:2d}: {w['cb_bytes']} B "
                       f"{'FITS' if w['fits'] else 'over budget'}", flush=True)
+            for ent in narrow:
+                cells = " ".join(f"g{c['groups']}={c['cb_bytes']}{'*' if c['fits'] else ('~' if c['fits_real_l1'] else '')}"
+                                 for c in ent["groups_cb"])
+                print(f"      il={ent['il']:2d} t1_regroup->{ent['regroup']} groups  {cells}", flush=True)
 
     a.out.parent.mkdir(parents=True, exist_ok=True)
     a.out.write_text(json.dumps({"l1_bank_bytes": l1, "rows": rows}, indent=1))
