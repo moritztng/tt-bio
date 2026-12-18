@@ -150,3 +150,42 @@ def test_worker_predict_many_routes_opendde_v2_and_guards_guidance():
     cfg_g = dict(cfg, use_tfg_guidance=True)
     st.predict_many(paths, cfg_g)
     assert called["predict_one"] == 2
+
+
+def test_worker_prepare_many_and_single_overlap(monkeypatch, tmp_path):
+    """prepare_many runs pure host prep and fold_many accepts prepared= for B>=1,
+    returning a device-free finish callable."""
+    from tt_bio import worker as W
+
+    inp_calls = []
+    emit_calls = []
+    model_calls = []
+
+    class FakeModel:
+        def fold_many(self, feats_list, **kw):
+            model_calls.append((len(feats_list), kw["seed"]))
+            B = len(feats_list)
+            coords = [torch.full((1, 4, 3), float(b + 1)) for b in range(B)]
+            return coords, (lambda: [{"plddt": 0.9} for _ in range(B)])
+
+    state = W._WorkerState.__new__(W._WorkerState)
+    state.accelerator = "tenstorrent"
+    state.model = FakeModel()
+    state._opendde_inputs = lambda p, cfg: (inp_calls.append(p.name) or {"p": p.name}, [], [], [])
+    state._protenix_emit = lambda p, cfg, f, c, cs, xy, confs: (
+        emit_calls.append(p.name), ({"plddt": confs[0]["plddt"], "name": p.name}, None, {}))[1]
+    monkeypatch.setattr(W, "_tfg_guidance", lambda *a, **k: None)
+    monkeypatch.setattr(W, "_protenix_trace", lambda cfg: False)
+    monkeypatch.setattr(W, "_protenix_region_reserved", lambda: False)
+
+    p0 = tmp_path / "a.yaml"
+    cfg = {"model": "opendde-v2", "diffusion_samples": 1, "sampling_steps": 20, "seed": 7}
+    prep = state.prepare_many([p0], cfg)
+    assert inp_calls == ["a.yaml"]
+    fin = state.fold_many([p0], cfg, prepared=prep)
+    assert inp_calls == ["a.yaml"], "fold_many must reuse prepared inputs without re-featurizing"
+    assert model_calls == [(1, [7])]
+    assert emit_calls == [], "output write must stay deferred until finish()"
+    res = fin()
+    assert emit_calls == ["a.yaml"]
+    assert res[0][0]["plddt"] == 0.9

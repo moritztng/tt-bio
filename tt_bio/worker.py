@@ -2131,32 +2131,48 @@ class _WorkerState:
             )
         return lambda: self._protenix_emit(path, cfg, feats, chains, chain_specs, coords, _conf_list(conf))
 
-    def fold_many(self, paths: list, cfg: dict[str, Any]):
-        """Fold several targets in one batched diffusion trajectory and return ``finish``, a
-        zero-argument callable giving ``predict_many``'s list of ``(metrics, best, feats)``
-        tuples. For Protenix and OpenDDE families ``finish`` touches no device, so a caller
-        may run it on a host thread while the next batch starts on the chip."""
+    def prepare_many(self, paths: list, cfg: dict[str, Any]):
+        """Pure-host featurization and constraint validation for ``fold_many`` (touches no
+        device), so a caller may prepare batch N+1 on a host thread while the chip folds
+        batch N."""
+        model = cfg.get("model")
+        if model in _opendde_family():
+            prepared = [self._opendde_inputs(p, cfg) for p in paths]
+            # Validate constraints per upstream rules (epitope without --use_tfg_guidance raises).
+            for p, (feats, chains, _cs, bonds) in zip(paths, prepared):
+                _tfg_guidance(p, cfg, feats, chains, bonds)
+            return prepared
+        if model in _protenix_family():
+            return [(*self._protenix_inputs(p, cfg), None) for p in paths]
+        return None
+
+    def fold_many(self, paths: list, cfg: dict[str, Any], *, prepared=None):
+        """Fold one or more targets in a single batched diffusion trajectory and return
+        ``finish``, a zero-argument callable giving ``predict_many``'s list of
+        ``(metrics, best, feats)`` tuples. For Protenix and OpenDDE families ``finish``
+        touches no device and ``prepared`` may come from :meth:`prepare_many` on a host
+        thread, letting both input prep and output write overlap with the chip."""
         model = cfg.get("model")
         is_opendde = model in _opendde_family()
-        if ((model not in _protenix_family() and not is_opendde) or len(paths) == 1
+        if ((model not in _protenix_family() and not is_opendde)
                 or int(cfg["diffusion_samples"]) != 1
                 or (is_opendde and cfg.get("use_tfg_guidance"))):
+            if len(paths) == 1:
+                fin = self.fold_one(paths[0], cfg)
+                return lambda: [fin()]
             res = [self.predict_one(p, cfg) for p in paths]
             return lambda: res
 
         from tt_bio.esmfold2 import report_progress
 
+        if prepared is None:
+            prepared = self.prepare_many(paths, cfg)
         if is_opendde:
-            prepared = [self._opendde_inputs(p, cfg) for p in paths]
-            # Validate constraints per upstream rules (epitope without --use_tfg_guidance raises).
-            for p, (feats, chains, _cs, bonds) in zip(paths, prepared):
-                _tfg_guidance(p, cfg, feats, chains, bonds)
             extra = dict(distogram=bool(cfg.get("write_pae")))
             if cfg.get("trunk_cache"):
                 from tt_bio.cache import TrunkCache
                 extra["trunk_cache"] = TrunkCache(cfg["trunk_cache"])
         else:
-            prepared = [(*self._protenix_inputs(p, cfg), None) for p in paths]
             extra = {}
 
         seeds = [_target_seed(p, cfg) for p in paths]

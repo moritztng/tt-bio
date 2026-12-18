@@ -87,7 +87,7 @@ def main() -> int:
         return dt, res, node
 
     cold_s, cold_res, cold_clk = clk_run(one_fold)
-    print(f"[cold] wall={cold_s:.3f}s plddt={cold_res[1].get(plddt)} aiclk={cold_clk}", flush=True)
+    print(f"[cold] wall={cold_s:.3f}s plddt={cold_res[0].get('plddt')} aiclk={cold_clk}", flush=True)
 
     out = {
         "model": "opendde-v2", "mode": a.mode, "size": a.size, "target": a.target,
@@ -165,18 +165,24 @@ def main() -> int:
                 leg["predict_many_aiclk"] = clks
                 leg["plddts"] = plddts
 
-                # Overlapped host-finish stream over overlap_batches back-to-back batches
+                # Overlapped host prep + output write stream over overlap_batches batches
                 if a.overlap_batches >= 2:
                     def run_overlap():
-                        pending = None
                         with ThreadPoolExecutor(max_workers=1) as pool:
-                            for _ in range(a.overlap_batches):
-                                fin = state.fold_many(paths, job_cfg)
-                                if pending is not None:
-                                    pending.result()
-                                pending = pool.submit(fin)
-                            if pending is not None:
-                                pending.result()
+                            cur_prep = state.prepare_many(paths, job_cfg)
+                            pending_fin = None
+                            for k in range(a.overlap_batches):
+                                need_next = (k + 1) < a.overlap_batches
+                                def _host_step(pf=pending_fin, prep_next=need_next):
+                                    if pf is not None:
+                                        pf()
+                                    return state.prepare_many(paths, job_cfg) if prep_next else None
+                                host_fut = pool.submit(_host_step)
+                                fin = state.fold_many(paths, job_cfg, prepared=cur_prep)
+                                cur_prep = host_fut.result()
+                                pending_fin = fin
+                            if pending_fin is not None:
+                                pending_fin()
                     ov_dt, _, ov_clk = clk_run(run_overlap)
                     n_tot = B * a.overlap_batches
                     leg["overlap_batches"] = a.overlap_batches

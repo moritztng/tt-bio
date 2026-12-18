@@ -279,17 +279,18 @@ def main():
     a.out.parent.mkdir(parents=True, exist_ok=True)
     a.out.write_text(json.dumps(out, indent=1))
 
-    print(f"\n=== stage split (bare {bare[fold_s]:.3f}s, staged {stage_run[fold_s]:.3f}s) ===")
+    print("\n=== stage split (bare %.3fs, staged %.3fs) ===" % (bare["fold_s"], stage_run["fold_s"]))
     for s in stage_rows:
-        print(f"  STAGE {s[stage]:<24} {s[total_s]:7.3f}s  main_cpu={s[main_cpu_s]:6.3f}s  n={s[calls]}")
-    print(f"\n=== family host vs drain (subop {sub_run[fold_s]:.3f}s) ===")
+        print("  STAGE %-24s %7.3fs  main_cpu=%6.3fs  n=%d" % (
+            s["stage"], s["total_s"], s["main_cpu_s"], s["calls"]))
+    print("\n=== family host vs drain (subop %.3fs) ===" % sub_run["fold_s"])
     for f in fam_hd_rows:
-        print(f"  FAM {f[family]:<22} charged={f[charged_s]:6.3f}s  host={f[host_s]:6.3f}s  "
-              f"drain={f[drain_s]:6.3f}s  host%={100*f[host_share]:5.1f}%  n={f[calls]}")
+        print("  FAM %-22s charged=%6.3fs  host=%6.3fs  drain=%6.3fs  host%%=%5.1f%%  n=%d" % (
+            f["family"], f["charged_s"], f["host_s"], f["drain_s"], 100 * f["host_share"], f["calls"]))
     print("\n=== top 35 subops ===")
     for r in rows[:35]:
-        print(f"  {r[family]:<20} {r[subop]:<32} {r[total_s]:6.3f}s  host={r[host_s]:6.3f}s  "
-              f"drain={r[drain_s]:6.3f}s  n={r[calls]:5d}  {r[ms_per_call]:7.3f} ms/call")
+        print("  %-20s %-32s %6.3fs  host=%6.3fs  drain=%6.3fs  n=%5d  %7.3f ms/call" % (
+            r["family"], r["subop"], r["total_s"], r["host_s"], r["drain_s"], r["calls"], r["ms_per_call"]))
     print(f"\nWROTE {a.out}")
 
 
