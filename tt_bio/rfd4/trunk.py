@@ -726,12 +726,22 @@ class PairUpdate(Module):
         self.pair_write = pair_write
         # pair_block: the transition's weights for one `pair_relu` program, bfp8 (in bf16 they would not fit L1)
         self.tr_ws = None
+        self.tr_ws_folded = False
         if lever("pair_block"):
             from .. import pair_swiglu_ws
             g = lambda k: self.weights[f"transition_out.{k}"].float()  # noqa: E731
-            self.tr_ws = pair_swiglu_ws.relu_weights(g("linear_1.weight").t(), g("linear_1.bias"),
-                                                     g("linear_2.weight").t(), g("linear_2.bias"), self.device,
-                                                     dtype=ttnn.bfloat8_b)
+            if lever("pair_block_fast") or lever("pair_block_lofi"):
+                self.tr_ws = pair_swiglu_ws.relu_weights_folded(
+                    g("linear_1.weight").t(), g("linear_1.bias"),
+                    g("linear_2.weight").t(), g("linear_2.bias"),
+                    g("layer_norm.weight"), g("layer_norm.bias"),
+                    self.device, dtype=ttnn.bfloat8_b,
+                )
+                self.tr_ws_folded = True
+            else:
+                self.tr_ws = pair_swiglu_ws.relu_weights(g("linear_1.weight").t(), g("linear_1.bias"),
+                                                         g("linear_2.weight").t(), g("linear_2.bias"), self.device,
+                                                         dtype=ttnn.bfloat8_b)
         ident = lambda x: x  # noqa: E731
         self.ln_w = self.torch_to_tt("layer_norm_in.weight", transform=ident, dtype=self.dtype)
         self.ln_b = self.torch_to_tt("layer_norm_in.bias", transform=ident, dtype=self.dtype)
@@ -836,16 +846,22 @@ class PairUpdate(Module):
         ln = (self.tr_ln_w, self.tr_ln_b)
         if not pair_swiglu_ws.relu_eligible(z, w1, w2, ln, resid=resid):
             return None
+        fast = lever("pair_block_fast") or lever("pair_block_lofi")
+        lofi = lever("pair_block_lofi")
         ufid = None if ops.taping() else getattr(self, "_untaped_relu_fid", None)
         if ufid is not None:
-            fid = ufid
+            fid, aux_fid, act8 = ufid, None, False
+        elif lofi:
+            fid, aux_fid, act8 = ttnn.MathFidelity.LoFi, ttnn.MathFidelity.HiFi4, True
         else:
             fid = ttnn.MathFidelity.HiFi2 if lever("pair_block_hifi2") else self.compute_kernel_config.math_fidelity
+            aux_fid, act8 = None, False
+        kw = dict(fidelity=fid, ln=ln + (EPS,), resid=resid,
+                  fast=fast, folded=self.tr_ws_folded, act8=act8, aux_fidelity=aux_fid)
         if pb is not None and resid is z and pair_swiglu_ws.pb_eligible(z):
-            z, zb, self.biases = pair_swiglu_ws.pair_relu(z, w1, b1, w2, b2, fidelity=fid, ln=ln + (EPS,), resid=resid,
-                                                          pb=pb)
+            z, zb, self.biases = pair_swiglu_ws.pair_relu(z, w1, b1, w2, b2, pb=pb, **kw)
             return z, zb
-        return pair_swiglu_ws.pair_relu(z, w1, b1, w2, b2, fidelity=fid, ln=ln + (EPS,), resid=resid)
+        return pair_swiglu_ws.pair_relu(z, w1, b1, w2, b2, **kw)
 
     def _transition(self, z, pair_mask_c):
         """The masked transition update."""
