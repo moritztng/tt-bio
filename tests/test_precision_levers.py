@@ -241,8 +241,10 @@ def test_boltz2_mode_sets_name_only_known_levers():
 
 
 def test_pxdesign_wormhole_set_names_only_known_levers():
-    from tt_bio.pxdesign.model import WH_DESIGN_LEVERS
+    from tt_bio.protenix import BH_DIT_FP32_NORMAL
+    from tt_bio.pxdesign.model import BH_DESIGN_LEVERS, WH_DESIGN_LEVERS
 
+    assert BH_DESIGN_LEVERS == T.NORMAL_LEVERS | BH_DIT_FP32_NORMAL and BH_DESIGN_LEVERS <= set(T.LEVERS)
     assert WH_DESIGN_LEVERS <= set(T.LEVERS)
     assert WH_DESIGN_LEVERS - T.NORMAL_LEVERS == {"adaln_mod", "atom_kvcat", "atom_mm16", "pz_device", "dit_shoist", "dit_qsplit",
                                                    "dit_shoist_mm", "dit_step_mm", "dit_kc", "dit_mask8",
