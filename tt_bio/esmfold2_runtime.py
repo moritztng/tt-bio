@@ -2094,10 +2094,14 @@ _BH_EXTRA = "+ef2_atom_rope+atom_l1+ef2_keep_mul+ef2_conf_rm+ef2_dev_pair_state+
 # Blackhole. adaln_at is the one that pays in the real fold: the wave-12 ablation priced the 6-lever DiT group
 # on an UNTRACED draw and read every one of them a winner, but the fold runs the draw traced and the group as a
 # group LOSES 0.265 s there, while adaln_at alone wins 0.70 s (dit_mmgate is worth nothing in-fold).
-# Galaxy .33 chip 18, ESMFold2-Fast --fast 512 aa, warm median of 4, base bracket 5.672/5.394 s, AICLK
-# 1325-1350 in-fold: 4.707 s with this group (1.175x).
+# dit_gres (with dit_gres_n3, dit_gres_m2) and dit_shoist_mm pay on top of adaln_at; dit_mmgate does not and
+# is left out. Galaxy .33 chip 18, ESMFold2-Fast --fast 512 aa, warm median of 4, AICLK 1318-1350 in-fold:
+# against a 5.672/5.394 s base bracket the group reads 4.707 s with adaln_at alone, 4.391 s with the gres
+# three, and against a 7.054 s base arm in the next (more loaded) session 4.993 s and 4.662 s with
+# dit_shoist_mm on top. Same ordering in --normal, so both modes take the same five.
 _BH_FAST_EXTRA = ("+ws_lut2+ws_psilu+trimul_bres_hifi2+trimul_t1b8+trimul_t1b8_il16"
-                  "+ef2_conf_flat+trimul_t2_psig+trimul_sig_lut2+dit_shoist+dit_w8+dit_hifi2+adaln_at")
+                  "+ef2_conf_flat+trimul_t2_psig+trimul_sig_lut2+dit_shoist+dit_w8+dit_hifi2"
+                  "+adaln_at+dit_gres+dit_gres_n3+dit_gres_m2+dit_shoist_mm")
 # Blackhole's normal set. Until this split ESMFold2 had ONE lever string per mode for both architectures, so a
 # Blackhole-only lever had nowhere to live and the normal mode ran none of them. This carries the fast group's
 # trunk levers plus the four that the normal screen cleared (ws_lut2, the bfp8 T1 gather pair, trimul_t1g8 and
@@ -2107,7 +2111,8 @@ _BH_FAST_EXTRA = ("+ws_lut2+ws_psilu+trimul_bres_hifi2+trimul_t1b8+trimul_t1b8_i
 # it wrote the same CIF digest as the arm before it.
 # Galaxy .33 chip 21, ESMFold2-Fast --normal 512 aa, warm median of 4, base bracket 7.103/6.793 s, AICLK
 # 1331-1350 in-fold: 4.897 s, 1.419x, pLDDT 0.9164 against the base's 0.9172.
-_BH_NORMAL_EXTRA = ("+ef2_conf_flat+trimul_t2_psig+trimul_sig_lut2+dit_shoist+dit_w8+dit_hifi2+adaln_at"
+_BH_NORMAL_EXTRA = ("+ef2_conf_flat+trimul_t2_psig+trimul_sig_lut2+dit_shoist+dit_w8+dit_hifi2"
+                    "+adaln_at+dit_gres+dit_gres_n3+dit_gres_m2+dit_shoist_mm"
                     "+ws_lut2+trimul_t1b8+trimul_t1b8_il16+trimul_t1g8+trimul_bres_hifi2")
 
 
