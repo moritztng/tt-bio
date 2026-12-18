@@ -64,9 +64,9 @@ ln_b = up(0.1 * torch.randn(1, C, generator=gen))
 wpT = up(torch.randn(2 * H, C, generator=gen) / C ** 0.5, ttnn.bfloat8_b)
 wgT = up(torch.randn(2 * H, C, generator=gen) / C ** 0.5, ttnn.bfloat8_b)
 wgo = up(torch.randn(C, C, generator=gen) / C ** 0.5, ttnn.bfloat8_b)
-mh = torch.ones(B, n, n, 1, dtype=torch.bfloat16)
-mh[:, 336:, :, :] = 0
-mh[:, :, 336:, :] = 0
+mh = torch.ones(B, n, n, dtype=torch.bfloat16)
+mh[:, 336:, :] = 0
+mh[:, :, 336:] = 0
 mask = up(mh)
 stats_t = up(torch.cat([torch.randn(B, n, n // 32, 32, generator=gen) * 0.1,
                         torch.ones(B, n, n // 32, 32) * 0.9], dim=-1),
@@ -74,7 +74,7 @@ stats_t = up(torch.cat([torch.randn(B, n, n // 32, 32, generator=gen) * 0.1,
 
 emit({"start": True, "n": n, "batch": B, "grid": grid, "arch": T.arch_name(), "ckc": [str(c) for c in ckc]})
 
-KNOBS = ("T1_LN_BLK", "T1_PSIG_NOSTALL", "T1_Q_ORDER", "T1_WFL", "T1_ZIL")
+KNOBS = ("T1_LN_BLK", "T1_PSIG_NOSTALL", "T1_Q_ORDER", "T1_WFL", "T1_ZIL", "T1_RR", "T1_GATH_WR", "T1_H_OUTER")
 DEFAULTS = {k: getattr(TT, k) for k in KNOBS}
 ARMS = [
     ("base", {}),
@@ -83,8 +83,11 @@ ARMS = [
     ("qo4", {"T1_Q_ORDER": 4}),
     ("wfl1", {"T1_WFL": 1}),
     ("zil1", {"T1_ZIL": 1}),
+    ("rr1", {"T1_RR": True}),
+    ("gath_wr", {"T1_GATH_WR": True}),
+    ("rr_ho", {"T1_RR": True, "T1_H_OUTER": True}),
     ("ln4_nostall", {"T1_LN_BLK": 4, "T1_PSIG_NOSTALL": True}),
-    ("all4", {"T1_LN_BLK": 4, "T1_PSIG_NOSTALL": True, "T1_Q_ORDER": 4, "T1_WFL": 1}),
+    ("all_best", {"T1_LN_BLK": 4, "T1_PSIG_NOSTALL": True, "T1_Q_ORDER": 4, "T1_WFL": 1, "T1_RR": True, "T1_GATH_WR": True}),
 ]
 levers = frozenset({"pair_bf16z", "pair_batch", "trimul_t1", "trimul_t1w8", "trimul_t1b8", "trimul_t1b8_near",
                     "trimul_t1g8", "trimul_t1_fgate", "trimul_t1_fgmask", "trimul_t1_psig", "trimul_sig6"})
@@ -130,8 +133,11 @@ for use_stats in (False, True):
                 order = ARMS if r % 2 == 0 else list(reversed(ARMS))
                 for name, cfg in order:
                     ms[name].append(timed(make_call(cfg)))
-        rec["ms"] = {name: round(statistics.median(v), 4) for name, v in ms.items()}
+        med = {name: round(statistics.median(v), 4) for name, v in ms.items()}
+        rec["ms"] = med
         rec["ms_rounds"] = ms
         rec["aiclk"] = clk.summary()
+        calls_per_dir = 7 * 180 / B
+        rec["saved_s_per_design"] = {k: round((med["base"] - med[k]) * calls_per_dir / 1e3, 3) for k in med}
         rec["rejects"] = {str(k): v for k, v in TT.REJECTS.items()}
     emit(rec)
