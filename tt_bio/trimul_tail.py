@@ -1063,26 +1063,34 @@ def _t2_pace(kt, nt, x, g, moved, psig=0):
             ag, aw = 2, 4 if _sigpoly(True) == 3 else 0
         else:
             ag, aw = (2 if psig else 1), 0
-    elif x.memory_config() == ttnn.L1_MEMORY_CONFIG:
-        ax, ag, aw = 4, 0, 0
     else:
-        ax = ag = aw = 0
+        ax = 4 if x.memory_config() == ttnn.L1_MEMORY_CONFIG else 0
+        if g.dtype == ttnn.bfloat8_b:
+            ag, aw = 2, 4
+        else:
+            ag, aw = (2 if psig else 1), 0
     return (ax if T2_XPACE is None else int(T2_XPACE),
             ag if T2_GPACE is None else int(T2_GPACE),
             aw if T2_WPACE is None else int(T2_WPACE))
 
 
-def _t2_ln_batch_on(kt, nt, Mb, gate, fold, moved, extra, stats, room, psig=0):
+def _t2_ln_batch_on(kt, nt, Mb, gate, fold, moved, extra, stats, room, psig=0,
+                    x_dtype=None, g_dtype=None, resid_dtype=None):
     """Whether plain T2 uses stage-major batched LayerNorm across Mb rows (4-tile DST acquires, bit-exact)."""
     if Mb <= 1 or gate or fold or moved is not None or extra or stats is not None:
         return False
     if T2_LN_BATCH is not None:
         return bool(T2_LN_BATCH)
     from .tenstorrent import is_wormhole
-    if is_wormhole() or kt > 4:
+    if is_wormhole():
         return False
     extra_tiles = (6 + 4 * kt) * (Mb - 1) + ((2 if psig == 1 else 1) * Mb * nt if psig else 0)
-    return (_t2_tiles(kt, nt, Mb, gate, None, extra) + extra_tiles) * MG.tile_bytes(ttnn.bfloat16) <= room
+    bf16_b = MG.tile_bytes(ttnn.bfloat16)
+    b8_save = bf16_b - MG.tile_bytes(ttnn.bfloat8_b)
+    save = ((2 * Mb * kt if x_dtype == ttnn.bfloat8_b else 0)
+            + (2 * Mb * nt if g_dtype == ttnn.bfloat8_b else 0)
+            + (4 * Mb * nt if resid_dtype == ttnn.bfloat8_b else 0)) * b8_save
+    return (_t2_tiles(kt, nt, Mb, gate, None, extra) + extra_tiles) * bf16_b - save <= room
 
 
 # trimul_t2_wmc: the plain-form T2 also multicasts at these keys, up to the given row count. OpenDDE v2's c_z 512 (16, 16)
@@ -1561,7 +1569,7 @@ def fused_tail_ln(x, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None, mov
     if fold:
         wp, ln_b = _fold_weights(wp, ln_w, ln_b)
     psig = _t2_psig(wg is not None, fold, copy is not None, 0)
-    ln_batch = _t2_ln_batch_on(kt, nt, block[0], wg is not None, fold, moved, 0, stats, room, psig=psig)
+    ln_batch = _t2_ln_batch_on(kt, nt, block[0], wg is not None, fold, moved, 0, stats, room, psig=psig, x_dtype=x.dtype, g_dtype=g.dtype, resid_dtype=None if copy is not None else resid.dtype)
     pace = _t2_pace(kt, nt, x, g, moved, psig=psig)
     spec = lambda t: (str(t.padded_shape), str(t.dtype), str(t.memory_config()))
     key = ("t2", spec(x), spec(wp), spec(g), str(resid.dtype), spec(ln_w), spec(ln_b), wg is not None, tuple(grid),

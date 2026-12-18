@@ -98,15 +98,25 @@ def weights(w1: torch.Tensor, w2: torch.Tensor, w3: torch.Tensor, device, dtype=
     return out
 
 
+def _chunk_budget() -> int:
+    """Non-prologue L1 chunk budget: `_L1_BUDGET`, or 0.85 of a Blackhole bank under `ws_bh_chunks`."""
+    from .tenstorrent import _l1_bank_bytes, is_wormhole, lever
+    if not is_wormhole() and lever("ws_bh_chunks"):
+        return max(_L1_BUDGET, int(0.85 * _l1_bank_bytes()))
+    return _L1_BUDGET
+
+
 def hidden_chunks(kt, nh, ct, dtype) -> list[int]:
-    """Hidden tiles per chunk: the fewest chunks whose largest fits `_L1_BUDGET`, each a multiple of `_SW` and the
+    """Hidden tiles per chunk: the fewest chunks whose largest fits `_chunk_budget()`, each a multiple of `_SW` and the
     larger ones first. Ragged where `_SW` units do not divide evenly: Mol-1's c_z 448 in bfp8 takes 16, 16, 12, 12
-    tiles where equal chunks need seven of 8, and every chunk re-reads x and the running partial."""
+    tiles under `_L1_BUDGET` (20, 20, 16 under `ws_bh_chunks` on Blackhole), where every chunk re-reads x and the partial."""
+    budget = _chunk_budget()
+    res_pad = 2 * ct * _TILE if budget > _L1_BUDGET else 0
     units = nh // _SW
     for p in range(1, units + 1):
         q, r = divmod(units, p)
         sizes = [(q + (n < r)) * _SW for n in range(p)]
-        if _l1_bytes(kt, sizes[0], ct, dtype) <= _L1_BUDGET:
+        if _l1_bytes(kt, sizes[0], ct, dtype) + res_pad <= budget:
             return sizes
     return [nh]
 
@@ -172,7 +182,7 @@ def eligible(x, w12, w3, ln=(), l1acc=False, resid=None, resid2=None, out32=Fals
     base = (_l1_bytes(kt, nh, ct, w12.dtype, x.dtype) + (ln_bytes(kt) if ln else 0)
             + (_SW * 2 * _TILE if l1acc else 0) + (2 * ct * _TILE if out32 else 0))
     n_res = (resid is not None and not _res_x(x, ln, resid, resid2)) + (resid2 is not None)
-    return base + n_res * _res_depth(base, ct, n_res) * ct * _TILE <= (_ln_budget() if ln else _L1_BUDGET)
+    return base + n_res * _res_depth(base, ct, n_res) * ct * _TILE <= (_ln_budget() if ln else _chunk_budget())
 
 
 def _form_ok(x, w12, w3, ln=(), resid=None, resid2=None) -> bool:

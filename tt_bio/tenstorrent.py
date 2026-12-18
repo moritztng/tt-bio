@@ -1196,7 +1196,7 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
            "trimul_t1_fgate", "trimul_t1_fgmask", "trimul_t1b8_near", "pair_x8", "pair_x8t", "triatt_sdpa_f32s", "tok_recycle_mm", "tok_w8", "trimul_x8", "ws_ln_resid", "dit_pad_short", "bg_featproc", "ef2_msa_ffn", "ef2_opm_proj",
            "trimul_t1_gx", "trimul_t1_big", "trimul_t1_lnpass", "trimul_t1split", "trimul_t1_hrr", "adaln_at", "adaln32", "dit_kl1", "mask_at_mix", "mask_at_mix_z8", "trunk_trace", "dit_z16",
            "dit_qkvf_h4", "dit_rec_at", "dit_rec_k", "dit_rec_g",
-           "ws_ln_t1l1", "dit_gres", "dit_lean", "dit_gres_n3", "atom_kvw", "trimul_t1_stats", "trimul_t1_stats2", "pair_bias_fuse",
+           "ws_ln_t1l1", "ws_bh_chunks", "dit_gres", "dit_lean", "dit_gres_n3", "atom_kvw", "trimul_t1_stats", "trimul_t1_stats2", "pair_bias_fuse",
            "triatt_head_groups", "triatt_tail_free", "small_mm",
            "apb_qkvg", "dit_q128", "pz_rows_dev", "trimul_t1_il4", "trimul_t1_il4g", "trimul_t2_wmc", "ws_hsplit_wmc", "ws_hsplit_seed", "ws_hsplit_mmred", "triatt_tail_wmc", "triatt_tail_zt",
            "dit_mmgate", "triatt_tail_t_pipe", "apb_sdpa", "apb_qkvf", "triatt_stream", "triatt_pack_grid", "triatt_tail_pg",
@@ -1239,7 +1239,7 @@ UNGRADED_LEVERS = frozenset({"atom_mod", "triatt_tail_pg", "trimul_t1b8_near", "
                              "pair_tail_cm", "pair_batch", "pair_block_hifi2", "pair_block_fast", "pair_block_lofi", "trimul_t1g8",
                              "trimul_tail_hifi2", "pair_bfp8z", "trimul_t1_fgate", "pair_x8", "pair_x8t",
                              "tok_recycle_mm", "tok_w8", "trimul_x8", "ws_ln_resid", "triatt_sdpa_f32s", "dit_pad_short", "bg_featproc", "ef2_msa_ffn", "ef2_opm_proj",
-                             "trimul_t1_gx", "trimul_t1_big", "trimul_t1_lnpass", "trimul_t1split", "ws_ln_t1l1", "dit_gres", "dit_lean", "dit_gres_n3", "atom_kvw",
+                             "trimul_t1_gx", "trimul_t1_big", "trimul_t1_lnpass", "trimul_t1split", "ws_ln_t1l1", "ws_bh_chunks", "dit_gres", "dit_lean", "dit_gres_n3", "atom_kvw",
                              "trimul_t1_stats", "trimul_t1_stats2", "pair_bias_fuse", "small_mm",
                              "pz_rows_dev", "trimul_t1_il4", "trimul_t1_il4g", "trimul_t2_wmc", "ws_hsplit_wmc", "ws_hsplit_seed", "ws_hsplit_mmred", "triatt_tail_wmc",
                              "dit_mmgate", "triatt_tail_t_pipe", "apb_sdpa", "apb_qkvf", "triatt_stream", "triatt_pack_grid", "pair_recycle",
@@ -12963,11 +12963,31 @@ class TriangleMultiplication(Module):
                     raw_back = _trimul_tail.T1_L1_BACK
                     auto_back = raw_back == "auto"
                     a_in_l1 = a_chunk.memory_config().buffer_type == ttnn.BufferType.L1
+                    bmm_l1_budget = None
                     if auto_back:
-                        back_l1 = ("xy" if (not is_wormhole() and branch == "t1"
-                                            and tuple(a_chunk.shape) == (1, 128, 512, 512)
-                                            and a_in_l1 and x8(out_mc) and self._x8t_out(add_to_input))
-                                   else "")
+                        if (not is_wormhole() and branch == "t1"
+                                and tuple(a_chunk.shape) == (1, 128, 512, 512)
+                                and a_in_l1 and x8(out_mc) and self._x8t_out(add_to_input)):
+                            back_l1 = "xy"
+                        elif (not is_wormhole() and branch == "t1" and not a_in_l1 and not cm_on
+                              and x8(out_mc) and self._x8t_out(add_to_input)
+                              and _trimul_bres_serves(out_mc, program_config, prod(list(a_chunk.shape)[:-2]))):
+                            out_l1_share = _l1_bank_share(a_chunk.shape, 1) // 1024 * 1088
+                            live_free = _triatt_qkv._free_l1(self.device) - out_l1_share - 64 * 1024
+                            ckc_b = _trimul_bres_ckc(self.compute_kernel_config)
+                            kt_b = int(a_chunk.shape[-2 if defer_a else -1]) // 32
+                            nt_b = int(b_chunk.shape[-2 if defer_b else -1]) // 32
+                            cand_bud = min(_bmm_res.L1_BUDGET, live_free)
+                            if (cand_bud > 0
+                                    and _bmm_res.cb_bytes(kt_b, nt_b, a_chunk.dtype, b_chunk.dtype,
+                                                          transpose_a=defer_a, compute_kernel_config=ckc_b,
+                                                          budget=cand_bud) > 0):
+                                back_l1 = "x"
+                                bmm_l1_budget = cand_bud
+                            else:
+                                back_l1 = ""
+                        else:
+                            back_l1 = ""
                     else:
                         back_l1 = raw_back
                         if back_l1 and (branch != "t1" or back_l1 not in ("x", "y", "xy")
@@ -13019,12 +13039,16 @@ class TriangleMultiplication(Module):
                                 tail_split=getattr(_bmm_res, "FORCE_TAIL_SPLIT", 4 if bres_split == "auto_l1" else 1),
                                 a_depth=ad, ta_ag=ag,
                                 out_dtype=out_dt, out_memory_config=bres_out_mc)
-                    elif not back_l1 and _trimul_bres_serves(out_mc, program_config, prod(list(a_chunk.shape)[:-2])):
+                    elif ((not back_l1 or bmm_l1_budget is not None)
+                          and _trimul_bres_serves(out_mc, program_config, prod(list(a_chunk.shape)[:-2]))):
                         x_chunk = _bmm_res.matmul(
                             a_chunk, b_chunk,
                             compute_kernel_config=_trimul_bres_ckc(self.compute_kernel_config),
                             transpose_a=defer_a, transpose_b=defer_b, b8=lever("trimul_bres_b8"),
-                            rot=cm_rot, out_dtype=ttnn.bfloat8_b if x8(out_mc) else ttnn.bfloat16)
+                            rot=cm_rot, out_dtype=ttnn.bfloat8_b if x8(out_mc) else ttnn.bfloat16,
+                            out_memory_config=ttnn.L1_MEMORY_CONFIG if bmm_l1_budget is not None else out_mc,
+                            budget=bmm_l1_budget if bmm_l1_budget is not None else _bmm_res.L1_BUDGET,
+                            tail_split=4 if not is_wormhole() else 1)
                     x_rot = x_chunk is not None and cm_rot(x_chunk)
                     if x_chunk is None:
                         # `program_config` is priced against an empty bank. An operand or the result
