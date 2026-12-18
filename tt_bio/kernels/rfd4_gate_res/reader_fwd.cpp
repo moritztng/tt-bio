@@ -37,6 +37,11 @@ void kernel_main() {
     constexpr uint32_t Wt = get_compile_time_arg_val(4);
     constexpr uint32_t Nt = get_compile_time_arg_val(5);
 
+    const uint32_t g_row_base = (BCAST_G == 2) ? get_common_arg_val<uint32_t>(4) : 0;
+    const uint32_t g_row_stride = (BCAST_G == 2) ? get_common_arg_val<uint32_t>(5) : 1;
+    const uint32_t g_total_wt = (BCAST_G == 2) ? get_common_arg_val<uint32_t>(6) : Wt;
+    const uint32_t g_col_off = (BCAST_G == 2) ? get_common_arg_val<uint32_t>(7) : 0;
+
     constexpr auto h_args = TensorAccessorArgs<6>();
     constexpr auto g_args = TensorAccessorArgs<h_args.next_compile_time_args_offset()>();
     constexpr auto x_args = TensorAccessorArgs<g_args.next_compile_time_args_offset()>();
@@ -62,7 +67,7 @@ void kernel_main() {
         num_tiles = get_arg_val<uint32_t>(1);
     }
 
-    if constexpr (BCAST_G) {
+    if constexpr (BCAST_G == 1) {
         fill_ones_bf16_tile(cb_ones);
     }
 
@@ -71,16 +76,16 @@ void kernel_main() {
     const uint32_t tile_x = HAS_RES ? get_tile_size(cb_x) : 0;
 
     uint32_t page = first_tile;
-    uint32_t row = (MASKED || BCAST_G) ? (first_tile / Wt) : 0;
-    uint32_t col = (MASKED || BCAST_G) ? (first_tile % Wt) : 0;
-    uint32_t b = BCAST_G ? (row / Nt) : 0;
-    uint32_t nt = BCAST_G ? (row % Nt) : 0;
+    uint32_t row = (MASKED || BCAST_G != 0) ? (first_tile / Wt) : 0;
+    uint32_t col = (MASKED || BCAST_G != 0) ? (first_tile % Wt) : 0;
+    uint32_t b = (BCAST_G != 0) ? (row / Nt) : 0;
+    uint32_t nt = (BCAST_G != 0) ? (row % Nt) : 0;
     uint32_t cb_pos = 0;
     bool need_mask = (MASKED != 0);
 
     for (uint32_t i = 0; i < num_tiles; ) {
         uint32_t n = (num_tiles - i < GRAN) ? (num_tiles - i) : GRAN;
-        if constexpr (MASKED || BCAST_G) {
+        if constexpr (MASKED || BCAST_G == 1) {
             const uint32_t row_rem = Wt - col;
             if (n > row_rem) {
                 n = row_rem;
@@ -113,7 +118,16 @@ void kernel_main() {
         for (uint32_t j = 0; j < n; ++j) {
             noc_async_read_page(page + j, sh, wh);
             wh += tile_h;
-            if constexpr (BCAST_G) {
+            if constexpr (BCAST_G == 2) {
+                noc_async_read_page((g_row_base + b * g_row_stride) * g_total_wt + g_col_off + col, sg, wg);
+                if (++col == Wt) {
+                    col = 0;
+                    if (++nt == Nt) {
+                        nt = 0;
+                        ++b;
+                    }
+                }
+            } else if constexpr (BCAST_G == 1) {
                 noc_async_read_page(b * Wt + col + j, sg, wg);
             } else {
                 noc_async_read_page(page + j, sg, wg);
@@ -139,7 +153,7 @@ void kernel_main() {
 
         page += n;
         i += n;
-        if constexpr (MASKED || BCAST_G) {
+        if constexpr (MASKED || BCAST_G == 1) {
             cb_pos += n;
             if (cb_pos == 2 * GRAN) {
                 cb_pos = 0;
@@ -151,7 +165,7 @@ void kernel_main() {
                 if constexpr (MASKED) {
                     need_mask = true;
                 }
-                if constexpr (BCAST_G) {
+                if constexpr (BCAST_G == 1) {
                     if (++nt == Nt) {
                         nt = 0;
                         ++b;

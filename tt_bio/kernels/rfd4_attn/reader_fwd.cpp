@@ -17,8 +17,10 @@ void kernel_main() {
     constexpr uint32_t layout_bnhd = get_compile_time_arg_val(4);
     constexpr uint32_t KV_SHARE = get_compile_time_arg_val(5);
     constexpr uint32_t HAS_MASK = get_compile_time_arg_val(6);
+    constexpr uint32_t TAIL_VALID = get_compile_time_arg_val(7);
+    constexpr uint32_t MASK_VAL_BF16 = get_compile_time_arg_val(8);
 
-    constexpr auto q_args = TensorAccessorArgs<7>();
+    constexpr auto q_args = TensorAccessorArgs<9>();
     constexpr auto k_args = TensorAccessorArgs<q_args.next_compile_time_args_offset()>();
     constexpr auto v_args = TensorAccessorArgs<k_args.next_compile_time_args_offset()>();
     constexpr auto bias_args = TensorAccessorArgs<v_args.next_compile_time_args_offset()>();
@@ -28,7 +30,7 @@ void kernel_main() {
     const auto k_acc = TensorAccessor(k_args, get_common_arg_val<uint32_t>(1));
     const auto v_acc = TensorAccessor(v_args, get_common_arg_val<uint32_t>(2));
     const auto bias_acc = TensorAccessor(bias_args, get_common_arg_val<uint32_t>(3));
-    const auto mask_acc = TensorAccessor(mask_args, HAS_MASK ? get_common_arg_val<uint32_t>(4) : 0);
+    const auto mask_acc = TensorAccessor(mask_args, (HAS_MASK == 1) ? get_common_arg_val<uint32_t>(4) : 0);
 
     const uint32_t u_start = get_arg_val<uint32_t>(0);
     const uint32_t u_count = get_arg_val<uint32_t>(1);
@@ -45,9 +47,9 @@ void kernel_main() {
     const uint32_t tb_k = get_tile_size(cb_k);
     const uint32_t tb_v = get_tile_size(cb_v);
     const uint32_t tb_bias = get_tile_size(cb_bias);
-    const uint32_t tb_mask = HAS_MASK ? get_tile_size(cb_mask) : 0;
+    const uint32_t tb_mask = (HAS_MASK == 1) ? get_tile_size(cb_mask) : 0;
 
-    constexpr uint32_t nq_chunks = Nt / Qt;
+    constexpr uint32_t nq_chunks = (Nt + Qt - 1) / Qt;
     constexpr uint32_t hd_tiles = H * Dt;
     constexpr uint32_t col_tiles = Nt * Dt;
     constexpr uint32_t qcol_tiles = Qt * Dt;
@@ -65,6 +67,7 @@ void kernel_main() {
         const uint32_t h = bh % H;
         const uint32_t b = bh / H;
         const uint32_t r0 = qc * Qt;
+        const uint32_t q_len = (r0 + Qt <= Nt) ? Qt : (Nt - r0);
 
         // 1. Read Q_chunk (always) and K (DRAM on qc==0 or !KV_SHARE; L1 recv on qc>0 when KV_SHARE).
         cb_reserve_back(cb_q, qcol_tiles);
@@ -76,7 +79,8 @@ void kernel_main() {
             const uint32_t b_row_base = b * Nt;
             const uint32_t h_col = h * Dt;
             for (uint32_t r = 0; r < Qt; ++r) {
-                const uint32_t row_off = (b_row_base + r0 + r) * hd_tiles + h_col;
+                const uint32_t rr = (r < q_len) ? (r0 + r) : (Nt - 1);
+                const uint32_t row_off = (b_row_base + rr) * hd_tiles + h_col;
                 for (uint32_t d = 0; d < Dt; ++d, wq += tb_q) {
                     noc_async_read_page(row_off + d, q_acc, wq);
                 }
@@ -91,9 +95,12 @@ void kernel_main() {
             }
         } else {
             const uint32_t bh_base = bh * col_tiles;
-            const uint32_t q_base = bh_base + r0 * Dt;
-            for (uint32_t i = 0; i < qcol_tiles; ++i, wq += tb_q) {
-                noc_async_read_page(q_base + i, q_acc, wq);
+            for (uint32_t r = 0; r < Qt; ++r) {
+                const uint32_t rr = (r < q_len) ? (r0 + r) : (Nt - 1);
+                const uint32_t row_base = bh_base + rr * Dt;
+                for (uint32_t d = 0; d < Dt; ++d, wq += tb_q) {
+                    noc_async_read_page(row_base + d, q_acc, wq);
+                }
             }
             if (!KV_SHARE || qc == 0) {
                 for (uint32_t i = 0; i < col_tiles; ++i, wk += tb_k) {
@@ -108,6 +115,23 @@ void kernel_main() {
                 sp[i] = 0x3f803f80u;
             }
             cb_push_back(cb_scaler, 1);
+            if constexpr (HAS_MASK == 2) {
+                cb_reserve_back(cb_mask, 1);
+                auto* mp = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_mask));
+                for (uint32_t f = 0; f < 4; ++f) {
+                    const uint32_t c0 = (f & 1) ? 16 : 0;
+                    for (uint32_t row = 0; row < 16; ++row) {
+                        const uint32_t base_w = f * 128 + row * 8;
+                        for (uint32_t k = 0; k < 8; ++k) {
+                            const uint32_t c_even = c0 + 2 * k;
+                            const uint32_t v0 = (c_even >= TAIL_VALID) ? MASK_VAL_BF16 : 0u;
+                            const uint32_t v1 = (c_even + 1 >= TAIL_VALID) ? MASK_VAL_BF16 : 0u;
+                            mp[base_w + k] = (v1 << 16) | v0;
+                        }
+                    }
+                }
+                cb_push_back(cb_mask, 1);
+            }
             scaler_ready = true;
         }
         noc_async_read_barrier();
@@ -135,29 +159,30 @@ void kernel_main() {
         cb_push_back(cb_k, col_tiles);
 
         // 2. Stream bias rows (and optional [B, 1, N, N] additive mask rows) with bank stagger.
-        const uint32_t bias_base = (bh * Nt + r0) * Nt;
-        const uint32_t mask_base = (b * Nt + r0) * Nt;
+        const uint32_t bh_nt = bh * Nt;
+        const uint32_t b_nt = b * Nt;
         for (uint32_t r = 0; r < Qt; ++r) {
+            const uint32_t rr = (r < q_len) ? (r0 + r) : (Nt - 1);
             cb_reserve_back(cb_bias, Nt);
             const uint32_t wb = get_write_ptr(cb_bias);
-            const uint32_t row_off = bias_base + r * Nt;
+            const uint32_t row_off = (bh_nt + rr) * Nt;
             uint32_t wm = 0;
-            const uint32_t m_off = mask_base + r * Nt;
-            if constexpr (HAS_MASK) {
+            const uint32_t m_off = (b_nt + rr) * Nt;
+            if constexpr (HAS_MASK == 1) {
                 cb_reserve_back(cb_mask, Nt);
                 wm = get_write_ptr(cb_mask);
             }
             uint32_t j = bshift;
             for (uint32_t t = 0; t < Nt; ++t) {
                 noc_async_read_page(row_off + j, bias_acc, wb + j * tb_bias);
-                if constexpr (HAS_MASK) {
+                if constexpr (HAS_MASK == 1) {
                     noc_async_read_page(m_off + j, mask_acc, wm + j * tb_mask);
                 }
                 if (++j == Nt) j = 0;
             }
             noc_async_read_barrier();
             cb_push_back(cb_bias, Nt);
-            if constexpr (HAS_MASK) {
+            if constexpr (HAS_MASK == 1) {
                 cb_push_back(cb_mask, Nt);
             }
         }
