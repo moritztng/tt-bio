@@ -3,6 +3,8 @@
 # (bzg-orchestrator 2026-12-16T12:25Z), whose cmdline is the tt-smi venv path. Match on cwd as well as cmdline,
 # or a sibling's reset reads as an intruder and kills our arms (it did at 12:19:56Z).
 CLAIM=${CLAIM:-/mnt/tt-data/pod_lock/claim}
+# Lines already in the claim file when the library loads are history, not new arrivals.
+CLAIM_N0=${CLAIM_N0:-$(wc -l < "$CLAIM" 2>/dev/null || echo 0)}
 
 # A pid from `fuser` is a SNAPSHOT: by the time we classify it the process may be gone, and every read below
 # then comes back empty. Empty must read as "gone", never as "not ours" - `bzg-powercap-160w`'s keeper (live
@@ -36,7 +38,7 @@ foreign() {    # prints a reason and returns 0 if anyone outside the campaign is
 $(tr '\0' ' ' < /proc/$p/cmdline 2>/dev/null | cut -c1-120)"; return 0
   done
   who_out=$(who); [ -n "$who_out" ] && { echo "login: $who_out"; return 0; }
-  new=$(tail -n +$((${CLAIM_N0:-0} + 1)) $CLAIM | grep -E '\.33\b|host 33\b|galaxy-33|-33\b' | grep -v mthuening)
+  new=$(tail -n +$(($CLAIM_N0 + 1)) $CLAIM | grep -E '\.33\b|host 33\b|galaxy-33|-33\b' | grep -v mthuening)
   [ -n "$new" ] && { echo "claim: $new"; return 0; }
   return 1
 }

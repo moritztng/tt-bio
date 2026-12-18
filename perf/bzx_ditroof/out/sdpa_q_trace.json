@@ -1,0 +1,28 @@
+{
+ "arms": {
+  "base": {
+   "digest": "af02cf73f51a2b5e",
+   "chunks": [
+    256,
+    256,
+    "(11, 10)",
+    null
+   ],
+   "us": 79.45,
+   "us_min": 79.35
+  },
+  "dit_q128": {
+   "digest": "af02cf73f51a2b5e",
+   "chunks": [
+    128,
+    256,
+    "(11, 10)",
+    null
+   ],
+   "us": 48.87,
+   "us_min": 48.62
+  }
+ },
+ "trace": true,
+ "aiclk": {}
+}
