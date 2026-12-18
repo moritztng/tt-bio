@@ -70,6 +70,9 @@
 #ifndef T1FGATE
 #define T1FGATE 0
 #endif
+#ifndef T1WSTREAM
+#define T1WSTREAM 0
+#endif
 
 constexpr uint32_t Kt = get_compile_time_arg_val(0);
 constexpr uint32_t QN = get_compile_time_arg_val(1);        // [a | b] channel tiles of this launch
@@ -551,12 +554,16 @@ void kernel_main() {
 #ifdef T1_PSIG
     PACK((llk_math_eltwise_unary_sfpu_silu_init<true>()));   // the packer thread's SFPU address modes
 #endif
+#if !T1WSTREAM
     cb_wait_front(w_cb, 2 * QN * Kt);
+#endif
     cb_wait_front(cb_gamma, Kt);
     cb_wait_front(cb_beta, Kt);
     cb_wait_front(cb_scaler, 1);
     cb_wait_front(cb_eps, 1);
+#if !T1WSTREAM
     if constexpr (NG) cb_wait_front(wo_cb, Kt * NG);
+#endif
 
     for (uint32_t u = 0; u < nunits; ++u) {
         // 1. layer_norm of the unit's IL row tiles (T1PRE: the reader fills xn_cb with them).
@@ -573,11 +580,32 @@ void kernel_main() {
         }
         cb_wait_front(xn_cb, IL * Kt);
 
-        // 2. g_out = xn @ Wg_out, row tile by row tile, one K block in k order.
+        // 2. g_out = xn @ Wg_out, one K block in k order (T1WSTREAM: n0 outer so wo_cb streams Kt * GSBW tiles).
         if constexpr (NG) {
             mm_block_init_short(xn_cb, wo_cb, false, GSBW, 1, Kt);
             reconfig_data_format(wo_cb, xn_cb);
             pack_reconfig_data_format(go_cb);
+#if T1WSTREAM
+            for (uint32_t n0 = 0; n0 < NG; n0 += GSBW) {
+                cb_wait_front(wo_cb, Kt * GSBW);
+                for (uint32_t il = 0; il < IL; ++il) {
+                    cb_reserve_back(go_cb, GSBW);
+                    if constexpr (!(ABL & 2)) {
+                        tile_regs_acquire();
+                        uint32_t i0 = il;
+                        uint32_t i1 = 0;
+                        for (uint32_t k = 0; k < Kt; ++k, i0 += IL, i1 += GSBW)
+                            matmul_block(xn_cb, wo_cb, i0, i1, 0, false, GSBW, 1, Kt);
+                        tile_regs_commit();
+                        tile_regs_wait();
+                        for (uint32_t i = 0; i < GSBW; ++i) pack_tile<true>(i, go_cb, i);
+                        tile_regs_release();
+                    }
+                    cb_push_back(go_cb, GSBW);
+                }
+                cb_pop_front(wo_cb, Kt * GSBW);
+            }
+#else
             for (uint32_t il = 0; il < IL; ++il) {
                 cb_reserve_back(go_cb, NG);
                 for (uint32_t n0 = 0; n0 < NG && !(ABL & 2); n0 += GSBW) {
@@ -593,6 +621,7 @@ void kernel_main() {
                 }
                 cb_push_back(go_cb, NG);
             }
+#endif
         }
 
         // 3. gin_moved's gated projection on xn. The sigmoid is re-initialised every unit: the
@@ -639,7 +668,7 @@ void kernel_main() {
             for (uint32_t il0 = 0; il0 < IL; il0 += 2) {
                 tile_regs_acquire();
                 if constexpr (!(ABL & 4)) {
-                    uint32_t i0 = q * Kt;   // the block's second w row is QN * Kt further: g of the same channel tile
+                    uint32_t i0 = T1WSTREAM ? 0 : q * Kt;   // the block's second w row is QN * Kt further: g of the same channel tile
                     uint32_t i1 = il0;
                     for (uint32_t k = 0; k < Kt; ++k, ++i0, i1 += IL)
                         matmul_block(w_cb, xn_cb, i0, i1, 0, true, 2, 2, QN * Kt);
@@ -681,7 +710,7 @@ void kernel_main() {
             cb_reserve_back(g_cb, IL);
             for (uint32_t il0 = 0; il0 < IL && !(ABL & 4); il0 += SBW) {
                 tile_regs_acquire();
-                uint32_t i0 = (QN + q) * Kt;
+                uint32_t i0 = T1WSTREAM ? Kt : (QN + q) * Kt;
                 uint32_t i1 = il0;
                 for (uint32_t k = 0; k < Kt; ++k, ++i0, i1 += IL)
                     matmul_block(w_cb, xn_cb, i0, i1, 0, true, SBW, 1, Kt);
@@ -821,7 +850,7 @@ void kernel_main() {
             cb_pop_front(p_cb, IL);
             cb_pop_front(g_cb, IL);
         };
-#if defined(T1_PIPE_G) && defined(T1_PSIG)
+#if !T1WSTREAM && defined(T1_PIPE_G) && defined(T1_PSIG)
         // 1-channel lookahead on g (g_cb depth = 2*IL): hides V=1 packer sigmoid behind p[qi] + g[qi+1]
         // without delaying out_cb[0] until all QN channels finish.
         mm_block_init_short(w_cb, xn_cb, true, SBW, 1, Kt);
@@ -840,6 +869,9 @@ void kernel_main() {
 #else
         for (uint32_t qi = 0; qi < QN; ++qi) {
             const uint32_t q = map_q(qi);
+#if T1WSTREAM
+            cb_wait_front(w_cb, 2 * Kt);
+#endif
 #if defined(T1_PSIG) && defined(T1_PSIG_FIRST)
             mm_block_init_short(w_cb, xn_cb, true, SBW, 1, Kt);
             reconfig_data_format(xn_cb, w_cb);
@@ -852,6 +884,9 @@ void kernel_main() {
             mm_block_init_short(w_cb, xn_cb, true, SBW, 1, Kt);
             reconfig_data_format(xn_cb, w_cb);
             emit_g(q, qi == 0);
+#endif
+#if T1WSTREAM
+            cb_pop_front(w_cb, 2 * Kt);
 #endif
             emit_gate(qi, q);
         }
