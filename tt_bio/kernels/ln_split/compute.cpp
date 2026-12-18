@@ -115,6 +115,24 @@ ALWI void finish(uint32_t in) {
         reconfig_data_format_srca(in);
         copy_tile_to_dst_init_short(in);
     }
+#if defined(LN_FAST) && LN_FAST
+    cb_reserve_back(cb_out, KC);
+    for (uint32_t i0 = 0; i0 < KC; i0 += 4) {
+        const uint32_t n = KC - i0 < 4 ? KC - i0 : 4;
+        tile_regs_acquire();
+        for (uint32_t j = 0; j < n; ++j) {
+            if constexpr (HAS_B && FULL) add_tiles(in, cb_beta, i0 + j, i0 + j, j);
+            else if constexpr (HAS_B) add_tiles_bcast_rows(in, cb_beta, i0 + j, i0 + j, j);
+            else copy_tile(in, i0 + j, j);
+            round_bf16_rne_tile(j);
+        }
+        tile_regs_commit();
+        tile_regs_wait();
+        for (uint32_t j = 0; j < n; ++j) pack_tile(j, cb_out);
+        tile_regs_release();
+    }
+    cb_push_back(cb_out, KC);
+#else
     for (uint32_t i = 0; i < KC; ++i) {   // one tile at a time, so the writer's DRAM writes overlap this stage
         cb_reserve_back(cb_out, 1);
         tile_regs_acquire();
@@ -128,6 +146,7 @@ ALWI void finish(uint32_t in) {
         tile_regs_release();
         cb_push_back(cb_out, 1);
     }
+#endif
     cb_pop_front(in, KC);
 }
 
@@ -160,7 +179,9 @@ ALWI void sigmoid_bf16_gamma() {
 void kernel_main() {
     binary_op_init_common(cb_x, cb_scaler, cb_p1);
     cb_wait_front(cb_scaler, 1);
+#if !defined(LN_FAST) || !LN_FAST
     cb_wait_front(cb_eps, 1);
+#endif
 
     ln_prologue::row_mean<LnCbs>(cb_x, cb_p1, false);         // partial sum / K
     sum_parts(cb_parts1, cb_mean);                        // mean
@@ -172,6 +193,9 @@ void kernel_main() {
     ln_prologue::row_mean<LnCbs>(cb_tmp, cb_p2, true);        // partial sum (x - mean)^2 / K
     if constexpr (SIG_W && HAS_W) sigmoid_bf16_gamma();       // overlaps writer all-gather of cb_parts2
     sum_parts(cb_parts2, cb_var);                         // biased variance
+#if defined(LN_FAST) && LN_FAST
+    cb_wait_front(cb_eps, 1);
+#endif
     ln_prologue::rstd<LnCbs>();
     ln_prologue::stage<LnCbs, ln_prologue::MUL_COL, 4>(cb_xc, cb_rstd, cb_tmp);
     cb_pop_front(cb_xc, KC);

@@ -55,6 +55,20 @@ def _f32_bits(v: float) -> int:
     return struct.unpack("<I", struct.pack("<f", float(v)))[0]
 
 
+def _bf16_bits(v: float) -> int:
+    u = _f32_bits(v)
+    return ((u + 0x7FFF + ((u >> 16) & 1)) >> 16) & 0xFFFF
+
+
+def _mask_mode(attn_mask) -> tuple[int, int]:
+    """Return `(has_mask, tail_valid)`: 0=none, 1=4D tensor [B,1,N,N], 2=1-tile tail (1..31 valid cols)."""
+    if attn_mask is None:
+        return 0, 0
+    if isinstance(attn_mask, int):
+        return (2, attn_mask) if 1 <= attn_mask < TILE else (-1, 0)
+    return 1, 0
+
+
 def _tile_bytes(dtype) -> int:
     if dtype == ttnn.float32:
         return 4096
@@ -93,13 +107,16 @@ def _cb_budget(dev) -> int:
         return 1_300_000
 
 
-def _fwd_cb_bytes(nt: int, dt: int, qt: int, qkv_tb: int, bias_tb: int, out_tb: int) -> int:
+def _fwd_cb_bytes(nt: int, dt: int, qt: int, qkv_tb: int, bias_tb: int, out_tb: int,
+                  mask_tb: int = 0, tail_mask: bool = False) -> int:
     f32 = 4096
+    mask_bytes = (4096 if tail_mask else 3 * nt * mask_tb)
     return (
         qt * dt * qkv_tb        # cb_q
         + nt * dt * qkv_tb      # cb_k
         + nt * dt * qkv_tb      # cb_v
         + 2 * nt * bias_tb      # cb_bias (double-buffered rows)
+        + mask_bytes            # cb_mask + cb_bm when optional mask is fused
         + 2048                  # cb_scaler
         + qt * nt * f32         # cb_s
         + qt * nt * f32         # cb_p
@@ -127,19 +144,20 @@ def _bw_cb_bytes(nt: int, dt: int, qkv_tb: int, do_tb: int, bias_tb: int) -> int
 
 
 def choose_fwd_qt(B: int, H: int, nt: int, dt: int, ncores: int, budget: int,
-                  qkv_tb: int, bias_tb: int, out_tb: int) -> int | None:
-    """Pick the query chunk `Qt` dividing `nt` that minimizes max query tile-rows per core
-    while fitting L1, breaking ties toward larger `Qt` (fewer K/V re-reads)."""
+                  qkv_tb: int, bias_tb: int, out_tb: int, mask_tb: int = 0,
+                  tail_mask: bool = False) -> int | None:
+    """Pick the query chunk `Qt` (1..nt, not required to divide `nt`) that minimizes max query
+    tile-rows per core while fitting L1, breaking ties toward exact divisors, clean subblocks,
+    and larger `Qt` (fewer K/V re-reads)."""
     best_qt = None
     best_key = None
     for qt in range(1, nt + 1):
-        if nt % qt:
+        if _fwd_cb_bytes(nt, dt, qt, qkv_tb, bias_tb, out_tb, mask_tb=mask_tb, tail_mask=tail_mask) > budget:
             continue
-        if _fwd_cb_bytes(nt, dt, qt, qkv_tb, bias_tb, out_tb) > budget:
-            continue
-        units = B * H * (nt // qt)
+        nq_chunks = (nt + qt - 1) // qt
+        units = B * H * nq_chunks
         rounds = (units + ncores - 1) // ncores
-        key = (rounds * (qt + 1), -qt)
+        key = (rounds * (qt + 1), int(nt % qt != 0), -_blk_for(qt), -qt)
         if best_key is None or key < best_key:
             best_key = key
             best_qt = qt
@@ -231,7 +249,7 @@ def _core_plan(dev, total_units: int, nt: int = 8):
 def _fwd_core_plan(dev, bh: int, nt: int, qt: int):
     gs = dev.compute_with_storage_grid_size()
     gx, gy = gs.x, gs.y
-    nq_chunks = nt // qt
+    nq_chunks = (nt + qt - 1) // qt
     total_units = bh * nq_chunks
     ncores = min(total_units, gx * gy)
     kv_share = int(nq_chunks > 1 and total_units <= gx * gy)
@@ -381,13 +399,17 @@ def _exact_fp32_active() -> bool:
     return getattr(fn, "__module__", "").startswith("tt_bio.train.exact_fp32")
 
 
-def eligible_fwd(q, k, v, bias, *, n_heads: int, out_dtype=None) -> bool:
+def eligible_fwd(q, k, v, bias, *, n_heads: int, out_dtype=None, attn_mask=None) -> bool:
     if not ATTN_FUSED or _exact_fp32_active():
         return False
     parsed = _parse_shape(q, k, v, bias, n_heads)
     if parsed is None:
         return False
-    if not _check_tensors((q, k, v, bias)):
+    has_mask, _tail_valid = _mask_mode(attn_mask)
+    if has_mask < 0:
+        return False
+    ts = (q, k, v, bias, attn_mask) if has_mask == 1 else (q, k, v, bias)
+    if not _check_tensors(ts):
         return False
     if q.dtype != k.dtype or q.dtype != v.dtype:
         return False
@@ -395,11 +417,19 @@ def eligible_fwd(q, k, v, bias, *, n_heads: int, out_dtype=None) -> bool:
     if od not in (ttnn.float32, ttnn.bfloat16):
         return False
     B, H, N, D, _ = parsed
+    mask_tb = 0
+    if has_mask == 1:
+        if (attn_mask.dtype != ttnn.bfloat16
+                or [int(d) for d in attn_mask.shape] != [B, 1, N, N]
+                or list(attn_mask.shape) != list(attn_mask.padded_shape)):
+            return False
+        mask_tb = _tile_bytes(attn_mask.dtype)
     dev = q.device()
     gs = dev.compute_with_storage_grid_size()
     qt = choose_fwd_qt(
         B, H, N // TILE, D // TILE, gs.x * gs.y, _cb_budget(dev),
         _tile_bytes(q.dtype), _tile_bytes(bias.dtype), _tile_bytes(od),
+        mask_tb=mask_tb, tail_mask=(has_mask == 2),
     )
     return qt is not None
 
@@ -427,30 +457,38 @@ def _acc(t):
 
 
 def _build_fwd(q, k, v, bias, out, B: int, H: int, nt: int, dt: int, qt: int,
-               layout_bnhd: int, scale: float):
+               layout_bnhd: int, scale: float, attn_mask=None):
     dev = q.device()
     grid, rd, cp, wr, kv_share = _fwd_core_plan(dev, B * H, nt, qt)
+    has_mask, tail_valid = _mask_mode(attn_mask)
+    mask_tb = _tile_bytes(attn_mask.dtype) if has_mask == 1 else 0
+    mask_val_bf16 = _bf16_bits(-1e4 / scale) if has_mask == 2 else 0
     sq_sbh, sq_sbw = _blk_for(qt), 1
     o_sbh, o_sbw = _largest_subblock(qt, dt, DST_TILES_FP32_ACC)
-    blk_nt = _blk_for(nt)
+    blk_nt = min(nt, DST_TILES_FP32_ACC)
     extra_bias = max(0, qt - 2) * nt * _tile_bytes(bias.dtype)
     bias_all = (
-        _fwd_cb_bytes(nt, dt, qt, _tile_bytes(q.dtype), _tile_bytes(bias.dtype), _tile_bytes(out.dtype))
+        _fwd_cb_bytes(nt, dt, qt, _tile_bytes(q.dtype), _tile_bytes(bias.dtype), _tile_bytes(out.dtype),
+                      mask_tb=mask_tb, tail_mask=(has_mask == 2))
         + extra_bias <= _cb_budget(dev)
     )
     bias_cb_tiles = qt * nt if bias_all else 2 * nt
 
-    reader_ct = [H, nt, dt, qt, layout_bnhd, kv_share] + _acc(q) + _acc(k) + _acc(v) + _acc(bias)
+    reader_ct = (
+        [H, nt, dt, qt, layout_bnhd, kv_share, has_mask, tail_valid, mask_val_bf16]
+        + _acc(q) + _acc(k) + _acc(v) + _acc(bias) + _acc(attn_mask if has_mask == 1 else bias)
+    )
     writer_ct = [H, nt, dt, qt, layout_bnhd] + _acc(out)
-    compute_ct = [nt, dt, qt, _f32_bits(scale), sq_sbh, sq_sbw, o_sbh, o_sbw, blk_nt]
+    compute_ct = [nt, dt, qt, _f32_bits(scale), sq_sbh, sq_sbw, o_sbh, o_sbw, blk_nt, has_mask]
 
+    n_common_r = 5 if has_mask == 1 else 4
     reader = ttnn.KernelDescriptor(
         kernel_source=str(KERNEL_DIR / "reader_fwd.cpp"),
         source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
         core_ranges=grid,
         compile_time_args=reader_ct,
         runtime_args=rd,
-        common_runtime_args=[0, 0, 0, 0],
+        common_runtime_args=[0] * n_common_r,
         config=ttnn.ReaderConfigDescriptor(),
     )
     writer = ttnn.KernelDescriptor(
@@ -492,6 +530,12 @@ def _build_fwd(q, k, v, bias, out, B: int, H: int, nt: int, dt: int, qt: int,
         _cb(10, grid, 1, f32),              # cb_sum
         _cb(16, grid, qt * dt, out.dtype),  # cb_o
     ]
+    if has_mask == 1:
+        cbs.append(_cb(11, grid, 2 * nt, attn_mask.dtype))  # cb_mask
+        cbs.append(_cb(12, grid, nt, bias.dtype))           # cb_bm (bias + mask, bf16)
+    elif has_mask == 2:
+        cbs.append(_cb(11, grid, 1, bf16))                  # cb_mask (1-tile zero-DRAM tail mask)
+        cbs.append(_cb(12, grid, 1, bias.dtype))            # cb_bm (1-tile tail bias + mask)
     sems = (
         [
             ttnn.SemaphoreDescriptor(id=0, core_ranges=grid, initial_value=0),
@@ -500,7 +544,7 @@ def _build_fwd(q, k, v, bias, out, B: int, H: int, nt: int, dt: int, qt: int,
         if kv_share else []
     )
     pd = ttnn.ProgramDescriptor(kernels=[reader, writer, compute], semaphores=sems, cbs=cbs)
-    _set_addr_mode(pd, 4)
+    _set_addr_mode(pd, n_common_r)
     return {"pd": pd, "kernels": [reader, writer, compute], "cbs": cbs, "sems": sems}
 
 
@@ -613,9 +657,9 @@ def _build_bw(q, k, v, do, bias, dq, dk, dv, dbias, B: int, H: int, nt: int, dt:
     return {"pd": pd, "kernels": [reader, writer, compute], "cbs": cbs, "sems": sems}
 
 
-def pair_bias_attn_fwd(q, k, v, bias, *, n_heads: int, scale: float, out_dtype=None):
-    """Raw fused forward: `O = softmax((Q @ K^T + bias) * scale) @ V`, or `None` on decline."""
-    if not eligible_fwd(q, k, v, bias, n_heads=n_heads, out_dtype=out_dtype):
+def pair_bias_attn_fwd(q, k, v, bias, *, n_heads: int, scale: float, out_dtype=None, attn_mask=None):
+    """Raw fused forward: `O = softmax((Q @ K^T + bias) * scale [+ attn_mask]) @ V`, or `None` on decline."""
+    if not eligible_fwd(q, k, v, bias, n_heads=n_heads, out_dtype=out_dtype, attn_mask=attn_mask):
         STATS[1] += 1
         return None
     B, H, N, D, layout_bnhd = _parse_shape(q, k, v, bias, n_heads)
@@ -623,9 +667,12 @@ def pair_bias_attn_fwd(q, k, v, bias, *, n_heads: int, scale: float, out_dtype=N
     od = out_dtype or q.dtype
     dev = q.device()
     gs = dev.compute_with_storage_grid_size()
+    has_mask, tail_valid = _mask_mode(attn_mask)
+    mask_tb = _tile_bytes(attn_mask.dtype) if has_mask == 1 else 0
     qt = choose_fwd_qt(
         B, H, nt, dt, gs.x * gs.y, _cb_budget(dev),
         _tile_bytes(q.dtype), _tile_bytes(bias.dtype), _tile_bytes(od),
+        mask_tb=mask_tb, tail_mask=(has_mask == 2),
     )
     out = ttnn.allocate_tensor_on_device(q.shape, od, ttnn.TILE_LAYOUT, dev, ttnn.DRAM_MEMORY_CONFIG)
     key = (
@@ -633,12 +680,17 @@ def pair_bias_attn_fwd(q, k, v, bias, *, n_heads: int, scale: float, out_dtype=N
         q.dtype, bias.dtype, od, _f32_bits(scale),
         q.memory_config().buffer_type, k.memory_config().buffer_type,
         v.memory_config().buffer_type, bias.memory_config().buffer_type,
+        has_mask, tail_valid,
+        attn_mask.dtype if has_mask == 1 else None,
+        attn_mask.memory_config().buffer_type if has_mask == 1 else None,
     )
     entry = _FWD_CACHE.get(key)
     if entry is None:
-        entry = _build_fwd(q, k, v, bias, out, B, H, nt, dt, qt, layout_bnhd, scale)
+        entry = _build_fwd(q, k, v, bias, out, B, H, nt, dt, qt, layout_bnhd, scale, attn_mask=attn_mask)
         _FWD_CACHE[key] = entry
     common_r = [q.buffer_address(), k.buffer_address(), v.buffer_address(), bias.buffer_address()]
+    if has_mask == 1:
+        common_r.append(attn_mask.buffer_address())
     common_w = [out.buffer_address()]
     if _ADDR_WRITE_MODE == "in_place":
         pd = entry["pd"]
@@ -649,7 +701,8 @@ def pair_bias_attn_fwd(q, k, v, bias, *, n_heads: int, scale: float, out_dtype=N
         reader.common_runtime_args = common_r
         writer.common_runtime_args = common_w
         pd = entry["pd"] = ttnn.ProgramDescriptor(kernels=entry["kernels"], semaphores=entry["sems"], cbs=entry["cbs"])
-    ttnn.generic_op([q, k, v, bias, out], pd)
+    tensors = [q, k, v, bias, attn_mask, out] if has_mask == 1 else [q, k, v, bias, out]
+    ttnn.generic_op(tensors, pd)
     STATS[0] += 1
     return out
 
@@ -696,21 +749,24 @@ def pair_bias_attn_bw(q, k, v, bias, do, *, n_heads: int, scale: float):
     return dq, dk, dv, dbias
 
 
-def pair_bias_attn(q, k, v, bias, *, n_heads: int, scale: float, out_dtype=None):
+def pair_bias_attn(q, k, v, bias, *, n_heads: int, scale: float, out_dtype=None, attn_mask=None):
     """Taped-or-untaped fused PairBiasAttention; returns `None` if ineligible so caller falls back."""
     if not ATTN_FUSED or ttnn is None:
         return None
     ag = sys.modules.get("tt_bio.autograd")
     if ag is None:
         return pair_bias_attn_fwd(
-            q, k, v, bias, n_heads=n_heads, scale=scale, out_dtype=out_dtype,
+            q, k, v, bias, n_heads=n_heads, scale=scale, out_dtype=out_dtype, attn_mask=attn_mask,
         )
     taped = ag._on_tape((q, k, v, bias), {})
     if not taped:
         return pair_bias_attn_fwd(
             ag._unwrap(q), ag._unwrap(k), ag._unwrap(v), ag._unwrap(bias),
             n_heads=n_heads, scale=scale, out_dtype=out_dtype,
+            attn_mask=None if attn_mask is None else ag._unwrap(attn_mask),
         )
+    if attn_mask is not None:
+        return None
 
     tq, tk, tv, tb = ag._wrap(q), ag._wrap(k), ag._wrap(v), ag._wrap(bias)
     rq, rk, rv, rb = tq.value, tk.value, tv.value, tb.value

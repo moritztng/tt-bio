@@ -43,6 +43,11 @@ def test_a_model_names_its_own_sets_and_the_harness_switch_still_wins(monkeypatc
     assert of3.WH_NORMAL_MODEL_LEVERS["openbind"] == {"dit_fuse", "dit_l1", "dit_kl1", "apb_ln", "trimul_sig6"}
     assert of3.NORMAL_LEVERS | of3.NORMAL_MODEL_LEVERS["openfold3"] <= of3.FAST_LEVERS
     assert all(of3.WH_NORMAL_LEVERS | v <= of3.WH_FAST_LEVERS for v in of3.WH_NORMAL_MODEL_LEVERS.values())
+    bh_normal, bh_fast = of3.BH_MODEL_LEVERS["openfold3"]
+    assert set(of3.BH_MODEL_LEVERS) == {"openfold3"} and (bh_normal | bh_fast) <= set(T.LEVERS)
+    assert bh_fast - of3.FAST_LEVERS == of3._OF3_BH_TRUNK | {"ws_lut2", "dit_hifi2"}
+    assert of3.FAST_LEVERS - bh_fast == {"trimul_t2cm"} and "trimul_t2cm" not in bh_normal
+    assert bh_normal - bh_fast == {"pair_trans_pb", "ws_resid", "transition_b8", "pair_ln"}   # 9HL2 pose loss in --fast
 
 
 def test_parse_expands_modes_and_rejects_unknown_names():
@@ -231,7 +236,8 @@ def test_boltz2_mode_sets_name_only_known_levers():
                                                     "dit_ew_f32", "dit_cond_sh8", "atom_trans_gres", "dit_bias8",
                                                     "pair_trans_pb", "diff_lanes", "dit_qsplit", "dit_sdpa_rd",
                                                     "dit_sig_cons", "dit_sig_bf16", "dit_hifi2", "dit_w8",
-                                                    "dit_qkvf_h2", "triatt_lofi_sn"}
+                                                    "dit_qkvf_h2", "triatt_lofi_sn", "dit_gres_m2",
+                                                    "dit_act_l1_tok", "dit_cond_l1_b1"}
     assert B.WH_LEVERS_NORMAL <= B.WH_LEVERS_FAST
     assert B.BH_LEVERS_NORMAL <= B.BH_LEVERS_FAST
     assert B.BH_LEVERS_FAST - B.BH_LEVERS_NORMAL == {"acc_off", "trimul_bres_bh", "opm_b8", "trimul_gin", "triatt_lofi",
@@ -365,7 +371,7 @@ def test_opendde_fast_set_names_only_known_levers():
                                                 "triatt_ln_b8", "triatt_ln_b8g", "ws_psilu", "trimul_t1_psig"} | WH_DIT | WH_X8 | WH_FAST_S2 | WH_PVD_F
     assert WH_DIT < BH_DIT
     assert WH_X8 == {"trimul_x8", "pair_x8t"} <= set(T.LEVERS)
-    assert BH_FAST_LEVERS == (WH_FAST_LEVERS - WH_X8 - WH_FAST_S2 - WH_PVD_F) | WS_FAST | {"ws_lofi", "trimul_bres_bh"} | BH_DIT | BH_TRUNK | BH_X8_F
+    assert BH_FAST_LEVERS == (WH_FAST_LEVERS - WH_X8 - WH_FAST_S2 - WH_PVD_F) | WS_FAST | {"ws_lofi", "trimul_bres_bh", "trimul_t1_c512"} | BH_DIT | BH_TRUNK | BH_X8_F
     assert BH_FAST_LEVERS <= set(T.LEVERS) | T.UNGRADED_LEVERS
 
 

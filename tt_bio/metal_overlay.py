@@ -336,10 +336,16 @@ def build(names, root: Path | None = None, cache: Path | None = None) -> Path:
     (tmp / ".complete").write_text("\n".join(sorted(files)) + "\n")
     try:
         tmp.rename(out)
-    except OSError:  # another process built the same overlay first
-        if not (out / ".complete").exists():
-            raise
-        shutil.rmtree(tmp, ignore_errors=True)
+    except OSError:
+        if not (out / ".complete").exists():  # a remnant, not a build: move it aside and take the key
+            _retire(out)
+            try:
+                tmp.rename(out)
+            except OSError:
+                if not (out / ".complete").exists():
+                    raise
+        if tmp.exists():  # another process built the same overlay first
+            shutil.rmtree(tmp, ignore_errors=True)
     _prune(cache, keep=out)
     _use(out)
     return out
@@ -371,10 +377,41 @@ def _use(out: Path) -> bool:
     return True
 
 
+# A prune can race a JIT writer that still points at the overlay (code that predates the lock): the writer recreates
+# jit/ under the key after the rmtree, leaving a directory with no build in it. Every later build then failed to
+# rename onto it (qb1, 2026-12-18: ~120 failed starts in 20 min), so a build retires such a remnant instead.
+def _retire(out: Path) -> None:
+    """Move a directory with no .complete off ``out`` and delete it, unless a process holds it."""
+    try:
+        lockf = open(out / ".lock", "a")
+    except OSError:
+        return  # already gone
+    with lockf:
+        try:
+            fcntl.flock(lockf, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return
+        if (out / ".complete").exists():
+            return  # a build landed meanwhile
+        dead = out.with_name(f".{out.name}.dead.{os.getpid()}")
+        try:
+            out.rename(dead)
+        except OSError:
+            return
+    shutil.rmtree(dead, ignore_errors=True)
+
+
 def _prune(cache: Path, keep: Path) -> None:
     now = time.time()
     for old in cache.iterdir():
-        if old == keep or old.name.startswith(".") or not old.is_dir():
+        if old.name.startswith(".") and old.is_dir() and not old.is_symlink():
+            try:  # the temp dir of a crashed build, or a retired remnant
+                if now - old.lstat().st_mtime >= PRUNE_IDLE_S:
+                    shutil.rmtree(old, ignore_errors=True)
+            except OSError:
+                pass
+            continue
+        if old == keep or not old.is_dir():
             continue
         try:
             if now - (old / ".complete").stat().st_mtime < PRUNE_IDLE_S:

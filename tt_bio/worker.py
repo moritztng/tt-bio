@@ -3004,6 +3004,7 @@ def run_worker_loop(
     finally:
         finisher.shutdown(wait=True)   # a finishing job's outputs and result still go out
         state.reset()
+        _free_rfd4_engine()
         _cleanup_worker_capture()
 
 
@@ -3515,7 +3516,7 @@ def _execute_rfd4_job_inprocess(
                               total_designs=total, nsteps=cfg.get("nsteps"), seed=seed,
                               annotated_cif=True, engine=engine,
                               on_design=lambda _id, n, _cif: tokens.append(n),
-                              **extra_design)
+                              keep_writers=True, **extra_design)
         row.update({"status": "ok", "tokens": tokens[0] if tokens else None,
                     "names": [p.name[:-len("_generated.cif")] for p in written],
                     "runtime_s": round(time.time() - t_design, 1)})
@@ -3548,8 +3549,12 @@ _RFD4_ENGINE: tuple[Any, Any] = (None, None)
 
 
 def _free_rfd4_engine() -> None:
-    """Drop this worker's RFD4 engine, if it holds one. Called before a predict model loads."""
+    """Drop this worker's RFD4 engine, if it holds one, and the CIF writers its designs keep warm.
+    Called before a predict model loads and as the worker exits."""
     global _RFD4_ENGINE
+    io = sys.modules.get("tt_bio.rfd4.io")  # a worker that never designed has no writers
+    if io is not None:
+        io.close_writers()
     if _RFD4_ENGINE[1] is not None:
         _RFD4_ENGINE = (None, None)
         gc.collect()
