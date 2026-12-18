@@ -12,8 +12,8 @@ How it works:
     imports no ``ttnn`` in the worker process.
   - Transfers input feature tensors zero-copy through a 2-slot ring of anonymous Linux
     ``memfd`` shared-memory arenas (no ``/dev/shm`` files, automatically reclaimed by the
-    kernel even on ``SIGKILL``; falls back to ``SharedMemory`` on non-Linux). Unpacking
-    16 x 77 tensors (~1.54 GB) via ``torch.frombuffer`` takes ~1.3 ms on the main thread.
+    kernel even on ``SIGKILL``). Unpacking 16 x 77 tensors (~1.54 GB) via
+    ``torch.frombuffer`` takes ~1.3 ms on the main thread.
   - Keeps ``input_struct`` and ``record`` inside the host worker process keyed by block id
     so they never cross IPC, and transfers only the compact prediction tensors required by
     ``write_result`` (< 1 MB for 16 standard CIF folds).
@@ -92,19 +92,7 @@ class _ArenaSlot:
         self.size = size
         self.mm = mmap.mmap(fd, size)
 
-    def grow(self, new_size: int) -> None:
-        self.mm.close()
-        os.ftruncate(self.fd, new_size)
-        self.size = new_size
-        self.mm = mmap.mmap(self.fd, new_size)
-
-    def remap(self, new_size: int) -> None:
-        if new_size != self.size:
-            self.mm.close()
-            self.size = new_size
-            self.mm = mmap.mmap(self.fd, new_size)
-
-    def close(self) -> None:
+    def _close_mmap(self) -> None:
         if self.mm is not None:
             try:
                 self.mm.close()
@@ -112,6 +100,21 @@ class _ArenaSlot:
                 gc.collect()
                 self.mm.close()
             self.mm = None
+
+    def grow(self, new_size: int) -> None:
+        self._close_mmap()
+        os.ftruncate(self.fd, new_size)
+        self.size = new_size
+        self.mm = mmap.mmap(self.fd, new_size)
+
+    def remap(self, new_size: int) -> None:
+        if new_size != self.size:
+            self._close_mmap()
+            self.size = new_size
+            self.mm = mmap.mmap(self.fd, new_size)
+
+    def close(self) -> None:
+        self._close_mmap()
         if self.fd >= 0:
             os.close(self.fd)
             self.fd = -1
@@ -276,15 +279,23 @@ def _worker_main(
 
         mol_dir = Path(init_cfg["mol_dir"])
         msa_dir = Path(init_cfg["msa_dir"])
-        ccd = load_canonicals(mol_dir)
-        tokenizer = Boltz2Tokenizer()
-        featurizer = Boltz2Featurizer()
-        cpu_dev = torch.device("cpu")
-
         slots: list[_ArenaSlot] = []
-        for _ in range(n_slots):
-            fd = recv_handle(conn)
-            slots.append(_ArenaSlot(fd, slot_size))
+        try:
+            for _ in range(n_slots):
+                fd = recv_handle(conn)
+                slots.append(_ArenaSlot(fd, slot_size))
+
+            ccd = load_canonicals(mol_dir)
+            tokenizer = Boltz2Tokenizer()
+            featurizer = Boltz2Featurizer()
+            cpu_dev = torch.device("cpu")
+        except BaseException as exc:
+            import traceback
+            try:
+                conn.send(("init_err", f"{type(exc).__name__}: {exc}\n{traceback.format_exc()}"))
+            except OSError:
+                pass
+            return
 
         # Keep (record, input_struct) per block_id in worker RAM so they never cross IPC.
         meta_store: dict[int, list[tuple[Any, Any]]] = {}
@@ -456,16 +467,29 @@ class Boltz2HostProcess:
                     os.environ[k] = old_v
         child_conn.close()
 
-        for s in self._slots:
-            send_handle(self._parent_conn, s.fd, self._proc.pid)
+        try:
+            for s in self._slots:
+                send_handle(self._parent_conn, s.fd, self._proc.pid)
 
-        if not self._parent_conn.poll(60.0):
-            self._proc.terminate()
-            raise RuntimeError("Boltz2HostProcess timed out waiting for worker ready")
-        ready = self._parent_conn.recv()
-        if not (isinstance(ready, tuple) and ready[0] == "ready"):
-            raise RuntimeError(f"Boltz2HostProcess failed to start: {ready!r}")
-        self.worker_pid: int = int(ready[1])
+            if not self._parent_conn.poll(60.0):
+                raise RuntimeError("Boltz2HostProcess timed out waiting for worker ready")
+            ready = self._parent_conn.recv()
+            if not (isinstance(ready, tuple) and ready[0] == "ready"):
+                raise RuntimeError(f"Boltz2HostProcess failed to start: {ready!r}")
+            self.worker_pid: int = int(ready[1])
+        except BaseException:
+            self._closed = True
+            if self._proc.is_alive():
+                self._proc.terminate()
+            self._proc.join(timeout=5.0)
+            try:
+                self._parent_conn.close()
+            except OSError:
+                pass
+            for s in self._slots:
+                s.close()
+            self._slots.clear()
+            raise
 
         # Lightweight reader thread ONLY sleeps on pipe poll/recv (zero CPU, zero GIL hold)
         # to resolve Futures asynchronously as responses arrive.
@@ -590,6 +614,12 @@ class Boltz2HostProcess:
         with self._lock:
             if not self._closed:
                 self._parent_conn.send(("drop", block_id))
+
+    def __enter__(self) -> Boltz2HostProcess:
+        return self
+
+    def __exit__(self, *_exc) -> None:
+        self.shutdown(wait=True)
 
     def shutdown(self, wait: bool = True) -> None:
         with self._slot_cond:

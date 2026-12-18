@@ -3,7 +3,8 @@
 
 Matches perf/bzg_scale32/server.py --width 8 on the FAIR ColabFold-CUDA protocol
 (cfcb_512 single sequence, 3 recycles, 200 steps, 1 sample, shipped BH defaults,
-diffusion trace on, overlapped host featurisation and CIF write on one thread).
+diffusion trace on, overlapped host featurisation and CIF write in a process-isolated
+worker by default or on one thread with --host-mode thread).
 
     TT_VISIBLE_DEVICES=30 python perf/bzg_cell1/cell1.py \
         --width 8 --warmup 2 --duration-s 300 --threads 2 \
@@ -50,7 +51,7 @@ def main() -> int:
     ap.add_argument("--target", default="cfcb")
     ap.add_argument("--timing-lock", default="")
     ap.add_argument("--timing-lock-mode", choices=("ex", "sh"), default="ex")
-    ap.add_argument("--host-mode", choices=("thread", "process"), default="thread")
+    ap.add_argument("--host-mode", choices=("thread", "process"), default="process")
     ap.add_argument("--host-nice", type=int, default=10)
     ap.add_argument("--host-threads", type=int, default=1)
     ap.add_argument("--host-sched", choices=("other", "idle"), default="other")
