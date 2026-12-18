@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# bxf-mol1: host-attribution census on qb2 card 1 (profile, not a cell).
+# bxf-mol1: host-attribution census on one qb2 card (CARD, default 0) (profile, not a cell).
 # The rate2 cells showed the fold is host-thread bound (43.1 s main-thread CPU inside a
 # 47.2 s B=4 fold), so this asks WHERE that host time goes.
 # It still takes benchlock.sh: it folds continuously, which would contaminate anyone
@@ -16,12 +16,13 @@ PYSPY=/home/ttuser/.local/bin/py-spy
 RUN="${RUN:-hostprof1}"; export RUN
 OUT="$WT/artifacts/bxf-mol1/$RUN"
 LOG="$OUT/run.log"
-CHIPLOCK=/home/ttuser/spd_qb2_chip1.lock
+: "${CARD:=0}"
+CHIPLOCK=/home/ttuser/spd_qb2_chip$CARD.lock
 BL=/home/ttuser/.coworker/scripts/benchlock.sh
 cd "$WT" || exit 1
 mkdir -p "$OUT"
 
-export TT_VISIBLE_DEVICES=1 TT_BIO_LEASE_CARDS=1 TT_BIO_LEASE_HOLDER=worker:bxf-mol1
+export TT_VISIBLE_DEVICES=$CARD TT_BIO_LEASE_CARDS=$CARD TT_BIO_LEASE_HOLDER=worker:bxf-mol1
 export OMP_NUM_THREADS=4 MKL_NUM_THREADS=4 OPENBLAS_NUM_THREADS=4
 export PYTHONPATH="$WT"
 

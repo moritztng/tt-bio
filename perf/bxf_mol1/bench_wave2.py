@@ -206,14 +206,14 @@ def main():
     ap.add_argument("--s", type=int, default=512)
     ap.add_argument("--reps", type=int, default=10)
     args = ap.parse_args()
-    T.ensure_p300_mesh_descriptor()
-    dev = T.open_device()
+    from tt_bio.main import ensure_p300_mesh_descriptor
+    ensure_p300_mesh_descriptor()
+    dev = T.get_device()
     try:
-        T.setup_device(dev)
         bench_pair_ln(dev, s=args.s, reps=args.reps)
         bench_t1_fgate(dev, s=args.s, reps=args.reps)
     finally:
-        T.close_device(dev)
+        T.cleanup()
 
 
 if __name__ == "__main__":
