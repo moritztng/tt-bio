@@ -17424,21 +17424,25 @@ class Transition(Module):
             return x
         chunks = ttnn.chunk(x, -(-H // transition_h_chunk_size), dim=1)
         dram_peak(f"transition4d chunked (eager, h={transition_h_chunk_size}) [z={'x'.join(str(d) for d in x.shape)}]")
+        # The row blocks join through `_acc_concat`, whose refused device join assembles the same bytes on the
+        # host. `_concat_to` here was the one pair-transition join without that fallback, so `host_acc_after_refusal`'s
+        # "re-running it with them joined on the host" re-ran the same device concat: OpenDDE v2's refiner at
+        # Nw 1472 on a Wormhole chip with 1.1 GB more resident was refused 150 MiB twice and the fold died, the
+        # 150 MiB class of JapanFold's 12-13 OpenDDE v2 OOMs (state/jwc/FAIL.md).
         if add_rows:
             # w-chunked: no shipped shape lands here (see the W gate above); keep the old join + add_.
             TRANSITION_ADD_ROWS_STATS[1] += 1
-            out = _concat_to([
+            out = _acc_concat([
                 ttnn.concat([swiglu(c[:, :, w:min(w + w_chunk, W), :]) for w in range(0, W, w_chunk)], dim=2)
                 for c in chunks
-            ], 1, None)
+            ], 1, False)
             return _add_input(x, out)
         if not w_chunked:
-            return _concat_to(
-                [swiglu(c) for c in chunks], 1, memory_config)
-        return _concat_to([
+            return _acc_concat([swiglu(c) for c in chunks], 1, False, memory_config)
+        return _acc_concat([
             ttnn.concat([swiglu(c[:, :, w:min(w + w_chunk, W), :]) for w in range(0, W, w_chunk)], dim=2)
             for c in chunks
-        ], 1, memory_config)
+        ], 1, False, memory_config)
 
 
 def _z_compute(z: ttnn.Tensor, wide: bool) -> ttnn.Tensor:
