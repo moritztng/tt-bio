@@ -1105,7 +1105,8 @@ _FAST_MODE = False
 #                   4-tile LN and FPU 1-tile reductions (LN_BLK=4, LN_MMRED, LN_FAST_VAR, LN_FAST_MEAN, WS_PB_SQ1,
 #                   WS_WFL) at the caller's fidelity (state/rfn/WH-TRANSITION.md)
 #   pair_block_lofi pair_block_fast with LoFi fc1/fc3 matmuls, bfp8 internal activations (WS_ACT8), and HiFi4 kept on
-#                   the LN prologue and pair-bias matmul (LN_FIDELITY/WS_PB_FID, state/rfn/WH-TRANSITION.md)
+#                   the LN prologue and pair-bias matmul (LN_FIDELITY/WS_PB_FID). Graded on RFD4 Wormhole sets,
+#                   normal and --fast (rfd4.trunk.WH_NORMAL_LEVERS, WH_FAST_LEVERS, state/rfn/WH-TRANSITION.md)
 #   pair_x8         with pair_batch, the triangle contraction writes its channel-major output as bfp8 where the batched
 #                   move back (`permute_back_pk`) takes it, which reads it so and writes bf16: the one tensor written and
 #                   read through DRAM between them halves. bfp8 blocks run along j inside one channel, and the tail
@@ -1181,8 +1182,8 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
 # trimul_bres_hifi2, pair_bf16z, pair_tail_cm, trimul_t1b8, pair_block_hifi2, trimul_t1g8, trimul_tail_hifi2,
 # pair_bfp8z (that pair stream as bfloat8_b), trimul_t1_fgate, pair_recycle and pair_bias_fuse, graded on RFD4's
 # designs; its Wormhole normal set (rfd4.trunk.WH_NORMAL_LEVERS) adds trimul_t1_stats, trimul_t1_fgmask,
-# trimul_t2_psig and trimul_t1b8_near; its Wormhole --fast set (WH_FAST_LEVERS) drops pair_bias_fuse and adds
-# mask_at_mix_z8.
+# trimul_t2_psig, trimul_t1b8_near and pair_block_lofi; its Wormhole --fast set (WH_FAST_LEVERS) drops
+# pair_bias_fuse and adds mask_at_mix_z8 and pair_block_lofi.
 # OpenFold3's own --fast set names dit_fuse, edm_device, ws_l1dest, and dit_kc, dit_mask16, triatt_hifi2, ws_psilu and dit_mask8 (Wormhole),
 # graded on OpenFold3 / OpenBind-0, and the bit-exact triatt_ln (openfold3_fold.FAST_LEVERS).
 # ref_memo is host featurisation, OpenFold3 / OpenBind-0 only: one reference conformer per residue type
