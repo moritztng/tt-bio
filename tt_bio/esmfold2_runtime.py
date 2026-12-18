@@ -901,6 +901,12 @@ def set_device_injection(on: bool) -> None:
 # (tenstorrent.upload / download, bit for bit the host permutation). Off = host tilize in ttnn.from_torch.
 DEVICE_UPLOAD = True
 
+#: Cast the fold's resident pair to bf16 on a host thread instead of the main one. Nothing reads `zt` until
+#: the trunk's first step has built its injection, so the cast (268 MB at 512 aa, 9 % of the fold's
+#: main-thread CPU) runs beside that device work instead of in front of it. Bit-exact: `upload` does the same
+#: cast itself, so the bytes that cross PCIe are the ones the inline path sent. Unset follows the ef2_zt_bg lever.
+_ZT_BG = env_flag("TT_BIO_ESMFOLD2_ZT_BG", None)
+
 # Off = esm 3.4.1's inline draw from the global RNG (perf/spd_gap_esmf/ab.py flips it between folds).
 PAIR_STATE_THREAD = True
 
@@ -1152,7 +1158,15 @@ def _install_resident_trunk_loop(model):
                   and (not msa_dev or overwrite))
         # The first keep mask draws on its thread while the uploads below run (no RNG use in between).
         draws = _KeepDraws(lm_z.shape, lm_p, total_steps) if on_dev else None
-        zt = up(padz(z).float())
+        if E.gate(_ZT_BG, "ef2_zt_bg"):
+            from concurrent.futures import ThreadPoolExecutor
+
+            zt_dt = torch.bfloat16 if DEVICE_UPLOAD else torch.float32
+            zt_pool = ThreadPoolExecutor(1)
+            zt_cast, zt = zt_pool.submit(lambda: padz(z).to(zt_dt)), None
+        else:
+            zt_pool = zt_cast = None
+            zt = up(padz(z).float())
         ipt = None if per_loop else up(
             padz(inject_proj(msa_loops[0] if msa_loops else None)).float())
         at = ftw._from_torch(a.reshape(1, 1, 1, -1).float())  # parcae a, broadcasts over L,L
@@ -1221,6 +1235,9 @@ def _install_resident_trunk_loop(model):
                 ipt = up(padz(inject_proj(
                     msa_loops[min(_step, len(msa_loops) - 1)] if msa_loops else None)).float())
                 INJECTION_STATS[1] += 1
+            if zt is None:  # the backgrounded cast, joined behind the first step's injection
+                zt = up(zt_cast.result())
+                zt_pool.shutdown(wait=False)
             az = ttnn.multiply(zt, at)
             ttnn.deallocate(zt)
             znew = ttnn.add(az, ipt)
