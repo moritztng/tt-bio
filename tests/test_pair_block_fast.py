@@ -23,6 +23,7 @@ def test_pair_block_fast_and_lofi_are_opt_in_only():
     for name in ("pair_block_fast", "pair_block_lofi"):
         assert name in T.LEVERS
         assert name in T.UNGRADED_LEVERS
+        assert name in TR.TRAIN_DROPS
         assert name not in T.NORMAL_LEVERS
         assert name not in T.FAST_LEVERS
         assert name not in TR.NORMAL_LEVERS

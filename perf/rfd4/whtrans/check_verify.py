@@ -11,6 +11,11 @@ import os
 import pathlib
 import statistics as st
 import subprocess
+import sys
+
+WT = pathlib.Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(WT / "perf/rfd4"))
+import geometry  # noqa: E402
 
 BOX = os.environ.get("BOX", "ubuntu@172.16.102.108")
 REMOTE = "spd/rfn-wh-transition/out/ver"
@@ -50,12 +55,12 @@ def summarize(cell: pathlib.Path) -> dict:
     ds = [r["design_s"] / r["designs"] for r in warm]
     clks = [r["aiclk_mhz"] for r in warm if r.get("aiclk_mhz") is not None]
     cmins = [r["aiclk_min_mhz"] for r in warm if r.get("aiclk_min_mhz") is not None]
-    cifs = sorted(cell.rglob("*.cif"))
-    # Quick finiteness check on CIFs (no NaN/inf tokens)
+    cifs = sorted(cell.rglob("*_s*_d*.cif"))
+    # Real coordinate finiteness + geometry check via perf/rfd4/geometry.py
     bad_cif = []
     for f in cifs:
-        txt = f.read_text(errors="ignore")
-        if " nan " in txt.lower() or " inf " in txt.lower() or len(txt) < 1000:
+        g = geometry.design_geometry(f)
+        if not g or g.get("geom.n_nonfinite_coords", 1.0) > 0 or g.get("geom.n_ca", 0.0) < 3:
             bad_cif.append(f.name)
     chip = (cell / "chip").read_text().strip() if (cell / "chip").exists() else ""
     return {
