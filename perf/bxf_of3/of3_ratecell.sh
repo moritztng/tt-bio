@@ -21,7 +21,7 @@ export TT_BIO_CACHE=/home/ttuser/bzg/cache BOLTZ_CACHE=/home/ttuser/bzg/cache
 export OMP_NUM_THREADS=8 MKL_NUM_THREADS=8
 for mode in fast normal; do
   f=""; [ $mode = fast ] && f=--fast
-  for leg in w1a:1 w6:6 w1b:1; do
+  for leg in w1a:1 w4:4 w6:6 w1b:1; do
     tag=${leg%%:*}; W=${leg##*:}
     for try in 1 2; do
       of3_gate_wait 0 $O/lane.log 480 || exit 4

@@ -36,7 +36,7 @@ for _ in $(seq 1 960); do [ -f $G ] && break; sleep 30; done
   exit 5; }
 echo "$(date -u +%FT%TZ) gate open: $(head -c 200 $G)" >> $L
 FASTARG=""; [ "$MODE" = fast ] && FASTARG="--fast"
-for leg in w1a:1 w6:6 w1b:1; do
+for leg in w1a:1 w4:4 w6:6 w1b:1; do
   tag=${leg%%:*}; W=${leg##*:}
   g=$(bash $GUARD 2>&1 | grep FOREIGN | grep -v "user=ttuser cwd=/home/ttuser/bxf/")
   [ -n "$g" ] && { echo "$(date -u +%FT%TZ) STOP foreign: $g" >> $L; exit 4; }
