@@ -48,6 +48,9 @@ def main() -> int:
     ap.add_argument("--max-folds", type=int, default=200)
     ap.add_argument("--threads", type=int, default=0, help="torch.set_num_threads; 0 leaves it alone")
     ap.add_argument("--levers", default=None, help="comma list added to the model's lever set")
+    ap.add_argument("--set", action="append", default=[], metavar="NAME=VALUE",
+                    help="module knob set before the build, same syntax as probe_arm1.py "
+                         "(e.g. T2_ROT_CM=True, bmm_res.DRAM_TAIL_SPLIT=4); repeatable")
     ap.add_argument("--label", default="rate")
     ap.add_argument("--out", type=Path, required=True)
     a = ap.parse_args()
@@ -95,6 +98,23 @@ def main() -> int:
         if mgd:
             os.environ["TT_MESH_GRAPH_DESC_PATH"] = mgd
     B.SAMPLING_STEPS = _resolve_sampling_steps(None, a.model)
+
+    # Module knobs must be set BEFORE build_fold: the build reads them when it plans the kernels.
+    if a.set:
+        import ast as _ast
+        from tt_bio import (bmm_res as _bmm_res, esmfold2 as _esmfold2,
+                            esmfold2_runtime as _er, pair_inject as _pair_inject,
+                            pair_swiglu_ws as _pair_ws, trimul_tail as _trimul_tail)
+        _mods = {"trimul_tail": _trimul_tail, "pair_swiglu_ws": _pair_ws, "bmm_res": _bmm_res,
+                 "esmfold2": _esmfold2, "tenstorrent": T, "esmfold2_runtime": _er,
+                 "pair_inject": _pair_inject}
+        for kv in a.set:
+            k, v = kv.split("=", 1)
+            mn, at = k.split(".", 1) if "." in k else ("trimul_tail", k)
+            mod = _mods[mn]
+            assert hasattr(mod, at), f"{mn} has no knob {at}"
+            setattr(mod, at, _ast.literal_eval(v))
+    rec["set"] = a.set
 
     fixdir = REPO / "perf" / "size512" / "fixtures"
     tgt, a3m = fixdir / f"{a.target}_{a.size}.yaml", fixdir / f"{a.target}_{a.size}.a3m"
