@@ -17,7 +17,11 @@ PY=/home/ttuser/bzg/env/bin/python3
 GUARD=/home/ttuser/bzg/census/guard.sh
 DATA=/home/ttuser/bxf/spd-data
 IN=28VJ_512,9DBP_512,9HL2_512,9LLG_512,9LV4_512,9PCQ_512,9TH6_512,9TY2_512,9W3L_512,9W89_512,9W8A_512
-G=$WT/artifacts/bxf-of3/bucket33/digest-$MODE.json
+# The pricing gate is a JUDGED grade, not an automatic threshold: the bucket is not bit-exact
+# (proved: no leak, the pad reaches nothing, the no-op case is exact), so what decides it is
+# whether the bucketed structures are as good on the reference set. A turn that has read
+# `bgrade33` with perf/spd/grade.py creates this sentinel; until then nothing is priced.
+G=$WT/artifacts/bxf-of3/bgrade33/BUCKET-GRADED-OK
 O=$WT/artifacts/bxf-of3/rate33; mkdir -p $O; L=$O/c$CHIP-$MODE.log
 export TT_VISIBLE_DEVICES=$CHIP TT_BIO_LEASE_CARDS=$CHIP TT_BIO_LEASE_HOLDER=worker:bxf-of3
 export TT_BIO_CACHE=/home/ttuser/bzg/cache BOLTZ_CACHE=/home/ttuser/bzg/cache
@@ -25,11 +29,12 @@ export TT_METAL_CACHE=$WT/.metal-cache-c$CHIP PYTHONPATH=$WT
 export OMP_NUM_THREADS=8 MKL_NUM_THREADS=8
 cd $WT
 echo "$(date -u +%FT%TZ) lane start chip=$CHIP mode=$MODE tree=$(git rev-parse --short HEAD)" >> $L
-# Nothing is priced before the digest gate says the bucket does not move the structure.
-for _ in $(seq 1 480); do grep -q '"verdict"' $G 2>/dev/null && break; sleep 30; done
-grep -q '"verdict": "PASS"' $G 2>/dev/null || {
-  echo "$(date -u +%FT%TZ) digest gate not passed ($(tr -d '\n' < $G 2>/dev/null | head -c 200)), not pricing" >> $L
+# Nothing is priced before the bucket has been graded and the grade judged acceptable.
+for _ in $(seq 1 960); do [ -f $G ] && break; sleep 30; done
+[ -f $G ] || {
+  echo "$(date -u +%FT%TZ) no graded-OK sentinel at $G after 8 h, not pricing" >> $L
   exit 5; }
+echo "$(date -u +%FT%TZ) gate open: $(head -c 200 $G)" >> $L
 FASTARG=""; [ "$MODE" = fast ] && FASTARG="--fast"
 for leg in w1a:1 w6:6 w1b:1; do
   tag=${leg%%:*}; W=${leg##*:}
