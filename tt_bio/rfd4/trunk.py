@@ -1624,6 +1624,29 @@ NORMAL_LEVERS = frozenset({"trimul_t1", "pair_mm", "pair_mm_tr", "transition_b8"
 #: (state/rfn/GRADE2.md 14).
 #: `--fast` on Blackhole runs the same set: its two extra levers were graded into the default (bet 23).
 FAST_LEVERS = NORMAL_LEVERS
+#: The Wormhole token track (rfn-wh-token, state/rfn/WH-TOKEN2.md). Five levers that leave every step, recycle and
+#: trunk pass the model does alone and cut what the token track spends around them. Tracing the step is not one of
+#: them: host dispatch enqueues the ~3,568 ops of a depth-3 trunk call in 77-81 ms behind 381-1259 ms of device
+#: work, so it is already hidden, and a captured trace only adds its input copy (measured +0.042 s a design at
+#: 336 b4, +0.003 at 128 b8 -- both killed).
+#: `tok_exact_clean`: a serving call that needs no pair output stops cloning and masking one, and the capture and
+#: replay paths pass the same `need_pair=False`. -7.245 ms a trunk call at 336 b4, bit-exact.
+#: `tok_qkvg_packed`: q, k, v and the gate come from one packed projection instead of four. Bit-exact.
+#: `tok_attn_mask_fused`: the attention mask is applied inside the attention kernel from the tail-valid row, so the
+#: 21 mask programs a call and their DRAM round trip disappear. -5.456 ms at 336 b4.
+#: `tok_cond_bcast`: the 252 per-block adaLN and scale linears become 3 one-dimensional multicast linears over the
+#: whole stack, with the gamma fold and the pre-sigmoid done once at load. -14.253 ms at 336 b4, -11.540 at 128 b8.
+#: `tok_min_mm`: every token-track linear takes a per-shape minimal matmul program, no reshape. 170/170 linears a
+#: trunk call served.
+#: Together on one Galaxy chip at AICLK 1000 MHz, warm, synced, instrument off: trunk call 1257.8 -> 1226.3 ms at
+#: 336 b4 (-0.473 s a design) and 380.4 -> 363.7 ms at 128 b8 (-0.126 s a design), rel L2 0.00182 / 0.00215 against
+#: the same tree with the five off, cos 0.9999983 / 0.9999977. Whole design, counterbalanced ABBA on one chip at
+#: 1000 MHz, 336 tokens batch 4: 19.390 against 19.920 s a design, -0.530 s (-2.66 %), base drift +0.025 s across
+#: the hour. Binder grade at 336 tokens, 32 designs a side (state/rfn/WH-TOKEN2.md).
+#: All five are inert while the tape is on (`ops.taping()`, or `training` for `tok_cond_bcast`), so training
+#: numerics do not move and none of them belongs in TRAIN_DROPS.
+WH_TOKEN_LEVERS = frozenset({"tok_exact_clean", "tok_qkvg_packed", "tok_attn_mask_fused",
+                             "tok_cond_bcast", "tok_min_mm"})
 #: Wormhole `--fast` adds `mask_at_mix_z8` and leaves `pair_bias_fuse` out (ungraded under Wormhole `--fast`). At the gapboard shape (336 tokens in the 352 bucket, thinking_medium, b1)
 #: it is -1.31 / -1.46 s on a 28.56 s design (-4.9 %), WH paired A/B on one Galaxy chip at AICLK 1000, two rounds of
 #: 6 per arm. Grade at that shape, 12 paired seeds: designed-chain CA RMSD median 6.73 A against a 28.51 A seed floor,
@@ -1632,7 +1655,7 @@ FAST_LEVERS = NORMAL_LEVERS
 #: is ungraded (state/spd-m-rfd4.md).
 #: `pair_recycle` runs here on the bfp8 pair stream: 336 tokens on one Galaxy chip at 1000 MHz, 25.37 -> 25.08 s a
 #: design at batch 1 and 22.34 -> 22.06 at batch 4; binder grade PASS, 32 designs a side at both (state/rfn/GRADE2.md 7).
-WH_FAST_LEVERS = (NORMAL_LEVERS - {"pair_bias_fuse"}) | {"mask_at_mix_z8"}
+WH_FAST_LEVERS = (NORMAL_LEVERS - {"pair_bias_fuse"}) | {"mask_at_mix_z8"} | WH_TOKEN_LEVERS
 #: Wormhole normal adds `trimul_t1_stats`: outer_residual writes the LayerNorm row mean and
 #: rstd of the z it emits, so the outgoing triangle multiplication's T1 skips its own reduction. `pair_bias_fuse`
 #: (also in `NORMAL_LEVERS` for Blackhole, 64 B rows via `WS_PB_PAIR`): the pair transition also computes the next
@@ -1663,7 +1686,7 @@ WH_FAST_LEVERS = (NORMAL_LEVERS - {"pair_bias_fuse"}) | {"mask_at_mix_z8"}
 #: 24.89 s a design at batch 1, 21.43-21.62 -> 19.95-20.17 at batch 4 in four pairs (state/rfn/GRADE2.md 7, 9).
 #: It is in `NORMAL_LEVERS`, so every set here carries it.
 WH_NORMAL_LEVERS = NORMAL_LEVERS | {"trimul_t1_stats", "trimul_t1_fgmask", "trimul_t2_psig",
-                                    "trimul_t1b8_near"}
+                                    "trimul_t1b8_near"} | WH_TOKEN_LEVERS
 
 
 #: Levers training leaves out (D43, state/r4t/rows/perf.md): every lever that serves at crop 256. With all on, the

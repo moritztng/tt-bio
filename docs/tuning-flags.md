@@ -1210,6 +1210,15 @@ Also on Wormhole, in both modes, a recycle's pair input is one program instead o
 add (`pair_recycle`): nothing is rounded before the add, so designs move and the binder grade passes at batch 1 and
 batch 4. With the block-fp8 pairing above, four 336-token designs go from 21.5 to 20.0 s each on one chip at
 1000 MHz; under `--fast` the program alone saves 0.3 s a design.
+On Wormhole, in both modes, RFD4's token track also runs with less around it (`tok_exact_clean`,
+`tok_qkvg_packed`, `tok_attn_mask_fused`, `tok_cond_bcast`, `tok_min_mm`, RFD4's set only). A serving call that needs
+no pair output stops making one; q, k, v and the gate come from one packed projection; the attention mask is applied
+inside the attention kernel instead of 21 separate programs a call; the 252 per-block adaLN and scale linears become
+3 multicast linears over the whole stack; and every token-track linear takes a per-shape minimal matmul program. Four
+336-token designs go from 19.92 to 19.39 s each on one chip at 1000 MHz (-2.7 %, counterbalanced same-chip ABBA,
+32 designs a side), and 128-token designs at batch 8 save 0.13 s each. The model does the same 60 steps and 180 trunk
+passes; the designed chain moves and the binder grade passes. Tracing the step was measured and does not help: host
+dispatch is already hidden behind device work, so a captured trace only adds its input copy.
 With several designs a step (`pair_batch`), the triangle multiplication takes the whole sample batch in one call and
 picks its route on the batch's pair rows, so 16 designs of 128 tokens run the route one 512-token design runs, where
 they ran one call per design. At one design a step nothing changes. 128 tokens at width 16 goes from 4.34 to 2.27 s a
