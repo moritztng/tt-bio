@@ -1056,6 +1056,8 @@ def _t2_zw(kt, nt, x):
         # On 120-core BH c_z 128 with batched LN and NOC credit pacing, reader-side z avoids writer
         # read/write bank collisions and beats T2_ZW across poly8, poly6+psig, and LUT2.
         return False
+    if not is_wormhole() and (kt, nt) == (8, 12) and _lever("trimul_ln_fused"):
+        return True
     return (kt, nt) in T2_ZW_KEYS and _rows(x) <= T2_ZW_MAX_ROWS
 
 
@@ -1095,7 +1097,7 @@ def _t2_ln_batch_on(kt, nt, Mb, gate, fold, moved, extra, stats, room, psig=0, b
     if is_wormhole():
         if (kt, nt) != (8, 12) or batch < 2:
             return False
-    elif kt > 4:
+    elif kt > 4 and not ((kt, nt) == (8, 12) and _lever("trimul_ln_fused")):
         return False
     extra_tiles = (6 + 4 * kt) * (Mb - 1) + ((2 if psig == 1 else 1) * Mb * nt if psig else 0)
     return (_t2_tiles(kt, nt, Mb, gate, None, extra) + extra_tiles) * MG.tile_bytes(ttnn.bfloat16) <= room
@@ -1660,7 +1662,8 @@ def fused_tail_ln(x, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None, mov
             REJECTS[k] = REJECTS.get(k, 0) + 1
             return None
     sbw = (int(T2_SBW) if T2_SBW is not None
-           else (4 if TT.is_wormhole() and (kt, nt) == (8, 12) and nt % 4 == 0 else None))
+           else (4 if (kt, nt) == (8, 12) and nt % 4 == 0
+                 and (TT.is_wormhole() or TT.lever("trimul_ln_fused")) else None))
     if sbw is not None and 1 <= sbw <= 4 and nt % sbw == 0:
         block = (*block[:4], sbw)
     fold = (T2_FOLD or TT.lever("trimul_t2fold")) and moved is None and wg is not None and kt == nt and copy is None
@@ -2173,7 +2176,15 @@ T1_LN_FUSED = (int(os.environ["TT_BIO_T1_LN_FUSED"]) if os.environ.get("TT_BIO_T
                else None)         # tri-state: None = auto under lever trimul_ln_fused, int/False = force
 T1_LN_HIFI4 = env_flag("TT_BIO_T1_LN_HIFI4", False)  # keep T1 LayerNorm at HiFi4 when T1 GEMMs run at LoFi/HiFi2
 T1_H_OUTER = False                # A/B knob: decode unit h outer (u -> b, h, xt, yt) for collision-free rr
-T1_GATH_WR = env_flag("TT_BIO_T1_GATH_WR", False)    # A/B knob: dual-cmd-buf non-posted TRID=1 local L1 write gather
+T1_GATH_WR = (env_flag("TT_BIO_T1_GATH_WR", False)
+              if "TT_BIO_T1_GATH_WR" in os.environ else None)  # tri-state: None = auto (True on BH under trimul_ln_fused, False on WH)
+
+
+def _t1_gath_wr() -> bool:
+    if T1_GATH_WR is not None:
+        return bool(T1_GATH_WR)
+    from .tenstorrent import is_wormhole
+    return (not is_wormhole()) and _lever("trimul_ln_fused")
 T1_B8 = 0                         # bench knob: a and b as bfp8 (lever trimul_t1b8 in a model)
 T1_C256 = 0                       # bench knob: the c_z 256 / 384 plans without their levers
 # Output tiles T1's writer gathers per read barrier (a divisor of 32) by plan key, where L1 holds the staging
@@ -2620,9 +2631,9 @@ def _build_t1(x, ln_w, ln_b, wpT, wgT, wgo, outs, grid, ckc, mask, eps, il, nb, 
     if opts is None:
         opts = (T1_LN_BATCH, bool(T1_RR), bool(T1_DIRECT_L1_A), int(T1_Q_ORDER),
                 bool(T1_DBL_OUT), int(T1_WFL), _t1_psig_nostall(), int(T1_ZIL),
-                bool(T1_H_OUTER), bool(T1_GATH_WR), int(T1_FGD), int(T1_ZPRE))
+                bool(T1_H_OUTER), _t1_gath_wr(), int(T1_FGD), int(T1_ZPRE))
     elif len(opts) == 8:
-        opts = tuple(opts) + (bool(T1_H_OUTER), bool(T1_GATH_WR), int(T1_FGD), int(T1_ZPRE))
+        opts = tuple(opts) + (bool(T1_H_OUTER), _t1_gath_wr(), int(T1_FGD), int(T1_ZPRE))
     (opt_lnb, opt_rr, opt_dl1a, opt_qo, opt_dbl, opt_wfl, opt_nostall, opt_zil,
      opt_ho, opt_gwr, opt_fgd, opt_zpre) = opts
     ln_mb = _t1_ln_batch_mb(opt_lnb, il, ln1 == 2, stats is not None, bool(T1_LN1 and groups > 1))
@@ -2772,7 +2783,7 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
     l1_out = ""
     t1_opts = (T1_LN_BATCH, bool(T1_RR), bool(T1_DIRECT_L1_A), int(T1_Q_ORDER),
                bool(T1_DBL_OUT), int(T1_WFL), _t1_psig_nostall(), int(T1_ZIL),
-               bool(T1_H_OUTER), bool(T1_GATH_WR), int(T1_FGD), int(T1_ZPRE))
+               bool(T1_H_OUTER), _t1_gath_wr(), int(T1_FGD), int(T1_ZPRE))
     planned = False
     if bh_fg:
         cand_sp = bool(sp or _t1_knob(T1_SPLIT, pkey, 0))

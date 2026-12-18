@@ -341,7 +341,8 @@ class DesignEngine:
         network = _network.FlowNetwork(self.glue, _CardTrunk(self.trunk, self._device, self.pair), batch,
                                        plan=_sampler.step_plan(spec, start),
                                        conditioning=self.conditioning,
-                                       cfg=cfg_spec, max_branch_batch=cap)
+                                       cfg=cfg_spec, max_branch_batch=cap,
+                                       save_trajectory_every=save_trajectory_every)
         args = dict(n_designs=num_designs, n_tokens=n_tokens, seed=seed, rng_mode=rng, first=first,
                     emit_masks=compute_flow_emit_masks(batch), groups=_groups(batch),
                     coord_cond_mask=batch.get("coord_cond_mask"), start=start, x_1=x_1,
