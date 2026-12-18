@@ -22,6 +22,9 @@ ap.add_argument("--label", required=True)
 ap.add_argument("--levers", default="")
 ap.add_argument("--model", default="esmfold2-fast")
 ap.add_argument("--repeat", type=int, default=3)
+ap.add_argument("--dmabl", type=int, default=0,
+                help="trimul_tail.T2_DMABL, set before the build: 1 skips T2CM's L1 gather reads, "
+                     "2 its stage DRAM reads, 3 both. The values are wrong; this prices the two halves.")
 ap.add_argument("--normal", dest="fast", action="store_false")
 ap.set_defaults(fast=True)
 args = ap.parse_args()
@@ -33,6 +36,10 @@ import tt_baseline as B
 from tt_bio import tenstorrent as T
 from tt_bio import esmfold2_runtime as ER
 from tt_bio.main import _resolve_sampling_steps
+from tt_bio import trimul_tail as _trimul_tail_mod
+
+if args.dmabl:
+    _trimul_tail_mod.T2_DMABL = args.dmabl
 
 cur = set(T.parse_levers(ER.fold_levers(args.fast)))
 for tok in args.levers.replace("+", " +").replace("-", " -").split():
@@ -63,7 +70,7 @@ for _ in range(args.repeat):
     folds.append({"wall_s": round(dt, 4), "aiclk_median": s0.get("median"),
                   "aiclk_min": s0.get("min"), "digest": dig})
 
-rec = {"label": args.label, "levers_arg": args.levers, "model": args.model, "fast": args.fast,
+rec = {"label": args.label, "levers_arg": args.levers, "dmabl": args.dmabl, "model": args.model, "fast": args.fast,
        "levers_live": sorted(cur), "folds": folds,
        "wall_median_s": round(statistics.median(f["wall_s"] for f in folds), 4),
        "digest": folds[-1]["digest"], "host": os.uname().nodename,
