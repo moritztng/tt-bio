@@ -61,11 +61,6 @@ from .envflags import env_flag
 KERNEL_DIR = Path(__file__).resolve().parent / "kernels" / "bmm_res"
 A_CB, B_CB, A_RAW_CB, B_RAW_CB, OUT_CB = 0, 1, 2, 3, 16
 A_DEPTH = 2            # row tiles of a in flight per core
-OUT_DEPTH = 2          # output drain slots in flight per core
-#: A/B switch: use OG = min(4, NB) with remainder tail when NB is not a multiple of 4 and W == NB (bit-exact).
-VAR_OG = False
-#: Default tail-wave row split for remainder channels (1 = off; uneven row splits supported).
-TAIL_SPLIT = 1
 SPLIT_GROUP = 4        # a split call's transposed-a read group in tiles (compute's own transpose grouping)
 #: None (unset) splits on Wormhole only. On a Blackhole p150a at 1350 MHz the split einsum lost to ttnn.matmul at 1024
 #: tokens: ESMFold2-Fast 41.49 -> 42.00 s normal, 31.82 -> 32.30 s --fast, ESMFold2 --fast 54.09 -> 54.72 s.
@@ -96,13 +91,12 @@ def _groups(kt, nb, ns, transpose_a, small=False, ta_ag=0):
     return ag, (4 if nb % 4 == 0 else 2 if nb % 2 == 0 else 1)
 
 
-def _rest_bytes(kt, nb, ns, a_bytes, transpose_a, b8=False, out_bytes=None, a_depth=A_DEPTH, ta_ag=0,
-                out_depth=OUT_DEPTH):
+def _rest_bytes(kt, nb, ns, a_bytes, transpose_a, b8=False, out_bytes=None, a_depth=A_DEPTH, ta_ag=0):
     """Every CB but b's: a's row tiles (the raw transposed groups + the bf16 stage), the output and B8's b stage."""
     bf16 = MG.tile_bytes(ttnn.bfloat16)
     ob = bf16 if out_bytes is None else out_bytes
     ag, w = _groups(kt, nb, ns, transpose_a, b8, ta_ag)
-    return a_depth * ag * a_bytes + transpose_a * kt * bf16 + out_depth * w * ob + b8 * 2 * _bg(kt, nb) * bf16
+    return a_depth * ag * a_bytes + transpose_a * kt * bf16 + 2 * w * ob + b8 * 2 * _bg(kt, nb) * bf16
 
 
 def _bg(kt, nb):
@@ -116,13 +110,9 @@ def _nb(nt, ns):
 
 
 def _plan(kt, nt, a_bytes, b_bytes, budget=L1_BUDGET, transpose_a=False, split=None, b8=False,
-          out_bytes=None, a_depth=None, ta_ag=0, out_depth=None):
+          out_bytes=None, a_depth=A_DEPTH, ta_ag=0):
     """(column blocks ns, b units in flight 2 or 1) for the fewest blocks that fit, or (0, 0). `split` None takes
     BRES_SPLIT; False allows only ns = 1, an int asks for that many (fewer where the same width covers NT in fewer)."""
-    if a_depth is None:
-        a_depth = A_DEPTH
-    if out_depth is None:
-        out_depth = OUT_DEPTH
     if split is None:
         from .tenstorrent import arch_name     # ttnn.get_arch_name() would open the card to plan
         split = BRES_SPLIT if BRES_SPLIT is not None else arch_name() == "wormhole_b0"
@@ -135,8 +125,7 @@ def _plan(kt, nt, a_bytes, b_bytes, budget=L1_BUDGET, transpose_a=False, split=N
     for ns in cands:
         nb = _nb(nt, ns)
         ns = _nb(nt, nb)
-        rest = _rest_bytes(kt, nb, ns, a_bytes, transpose_a, b8, out_bytes=out_bytes, a_depth=a_depth, ta_ag=ta_ag,
-                           out_depth=out_depth)
+        rest = _rest_bytes(kt, nb, ns, a_bytes, transpose_a, b8, out_bytes=out_bytes, a_depth=a_depth, ta_ag=ta_ag)
         for depth in (2, 1):
             if depth * kt * nb * b_bytes + rest <= budget:
                 return ns, depth
@@ -164,14 +153,14 @@ def rot_pays(device, n) -> bool:
 
 
 def _build(a, b, out, C, mt, kt, nt, ta, tb, ns, depth, fidelity, max_cores, abl=0, b8=False, rot=False,
-           tail_split=1, a_depth=A_DEPTH, ta_ag=0, out_depth=OUT_DEPTH):
+           tail_split=1, a_depth=A_DEPTH, ta_ag=0):
     g = a.device().compute_with_storage_grid_size()
     total_units = C * ns
     nb = _nb(nt, ns)
     ag, w = _groups(kt, nb, ns, ta, b8, ta_ag)
     avail = min(max_cores, g.x * g.y) if max_cores else g.x * g.y
     use_ts = (tail_split > 1 and avail == g.x * g.y and total_units >= avail
-              and (total_units % avail) > 0 and mt >= tail_split
+              and (total_units % avail) > 0 and mt % tail_split == 0
               and (total_units % avail) * tail_split <= avail)
     if use_ts:
         grid = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(g.x - 1, g.y - 1))])
@@ -187,15 +176,15 @@ def _build(a, b, out, C, mt, kt, nt, ta, tb, ns, depth, fidelity, max_cores, abl
     if use_ts:
         base = total_units // avail
         rem = total_units % avail
+        slice_rows = mt // tail_split
         idx = 0
         for cx in range(g.x):
             for cy in range(g.y):
                 first = idx * base
                 if idx < rem * tail_split:
                     tu = avail * base + (idx // tail_split)
-                    sub = idx % tail_split
-                    tr0 = (sub * mt) // tail_split
-                    trc = ((sub + 1) * mt) // tail_split - tr0
+                    tr0 = (idx % tail_split) * slice_rows
+                    trc = slice_rows
                 else:
                     tu = tr0 = trc = 0
                 rd[cx][cy] = cp[cx][cy] = wr[cx][cy] = [first, base, tu, tr0, trc]
@@ -226,15 +215,13 @@ def _build(a, b, out, C, mt, kt, nt, ta, tb, ns, depth, fidelity, max_cores, abl
                                    config=ttnn.WriterConfigDescriptor())
     slot = ag if (ns > 1 or b8) and ag < kt else 0
     same_ab = int((ttnn.bfloat8_b if b8 else b.dtype) == a.dtype)
-    var_og = bool(VAR_OG) and w == nb
-    c_defs = ([("BRES_NO_MM", "1")] if abl & 1 else []) + ([("BRES_VAR_OG", "1")] if var_og else [])
     compute = ttnn.KernelDescriptor(
         kernel_source=str(KERNEL_DIR / "compute.cpp"), source_type=path, core_ranges=grid,
         compile_time_args=[mt, kt, nb, int(ta), int(tb), slot, bg, same_ab], runtime_args=cp,
-        defines=c_defs,
+        defines=[("BRES_NO_MM", "1")] if abl & 1 else [],
         config=ttnn.ComputeConfigDescriptor(math_fidelity=fidelity, fp32_dest_acc_en=True))
     a_cb = cb(A_CB, kt, ttnn.bfloat16) if ta else cb(A_CB, a_depth * kt, a.dtype)
-    cbs = [a_cb, cb(B_CB, depth * kt * nb, ttnn.bfloat8_b if b8 else b.dtype), cb(OUT_CB, out_depth * w, out.dtype)]
+    cbs = [a_cb, cb(B_CB, depth * kt * nb, ttnn.bfloat8_b if b8 else b.dtype), cb(OUT_CB, 2 * w, out.dtype)]
     if ta:
         cbs.append(cb(A_RAW_CB, a_depth * ag, a.dtype))
     if b8:
@@ -377,7 +364,7 @@ RES_A_STATS = [0, 0]   # res_a calls served, declined
 
 def matmul(a, b, compute_kernel_config=None, transpose_a=False, transpose_b=False, budget=L1_BUDGET, max_cores=0,
            depth=None, abl=0, split=None, b8=None, rot=False, out_dtype=ttnn.bfloat16,
-           out_memory_config=None, tail_split=None, a_depth=None, ta_ag=0,
+           out_memory_config=None, tail_split=1, a_depth=A_DEPTH, ta_ag=0,
            res_a=False, tail_n_split=1, l1_rot=True, a_chunk_rows=4, out_depth=None,
            ag_raw=None, a_raw_tiles=None, a_pace=4, b_pace=0):
     """``a @ b`` over the channel axis as a new bf16 DRAM tensor, or None if the call is outside what the kernel does.
@@ -404,16 +391,12 @@ def matmul(a, b, compute_kernel_config=None, transpose_a=False, transpose_b=Fals
 
 
 def _matmul(a, b, compute_kernel_config, transpose_a, transpose_b, budget, max_cores, depth, abl, split, b8, rot,
-            out_dtype=ttnn.bfloat16, out_memory_config=None, tail_split=None, a_depth=None, ta_ag=0,
+            out_dtype=ttnn.bfloat16, out_memory_config=None, tail_split=1, a_depth=A_DEPTH, ta_ag=0,
             res_a=False, tail_n_split=1, l1_rot=True, a_chunk_rows=4, out_depth=None,
             ag_raw=None, a_raw_tiles=None, a_pace=4, b_pace=0):
     from . import ops
     if ops.declines_under_tape("bmm_res", a, b):
         return None
-    if tail_split is None:
-        tail_split = TAIL_SPLIT
-    if a_depth is None:
-        a_depth = A_DEPTH
     if compute_kernel_config is not None and not compute_kernel_config.fp32_dest_acc_en:
         return None
     fidelity = ttnn.MathFidelity.HiFi4 if compute_kernel_config is None else compute_kernel_config.math_fidelity
@@ -462,13 +445,12 @@ def _matmul(a, b, compute_kernel_config, transpose_a, transpose_b, budget, max_c
         kernels[0].common_runtime_args = [b.buffer_address()]
         kernels[1].common_runtime_args = [out.buffer_address(), a.buffer_address()]
         return ttnn.generic_op([a, b, out], ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs))
-    od = OUT_DEPTH if out_depth is None else out_depth
     ns, fit = _plan(kt, nt, MG.tile_bytes(a.dtype), MG.tile_bytes(b.dtype), budget, transpose_a, split,
-                    out_bytes=ob, a_depth=a_depth, ta_ag=ta_ag, out_depth=od)
+                    out_bytes=ob, a_depth=a_depth, ta_ag=ta_ag)
     b8 = bool(b8) and b.dtype == ttnn.bfloat16 and ns != 1
     if b8:
         ns8, fit8 = _plan(kt, nt, MG.tile_bytes(a.dtype), MG.tile_bytes(ttnn.bfloat8_b), budget, transpose_a, split, True,
-                          out_bytes=ob, a_depth=a_depth, ta_ag=ta_ag, out_depth=od)
+                          out_bytes=ob, a_depth=a_depth, ta_ag=ta_ag)
         b8 = bool(fit8) and (not fit or ns8 < ns)
         if b8:
             ns, fit = ns8, fit8
@@ -485,10 +467,10 @@ def _matmul(a, b, compute_kernel_config, transpose_a, transpose_b, budget, max_c
     key = (dev.id(), tuple(sa), tuple(sb), a.dtype, b.dtype, a.memory_config().buffer_type,
            b.memory_config().buffer_type, out.memory_config().buffer_type,
            transpose_a, transpose_b, ns, depth, fidelity, max_cores, abl, b8, rot, out_dtype,
-           tail_split, a_depth, ta_ag, od, bool(READ_ROT), bool(VAR_OG))
+           tail_split, a_depth, ta_ag, bool(READ_ROT))
     if key not in _CACHE:
         _CACHE[key] = _build(a, b, out, C, mt, kt, nt, transpose_a, transpose_b, ns, depth, fidelity, max_cores, abl, b8,
-                             rot, tail_split=tail_split, a_depth=a_depth, ta_ag=ta_ag, out_depth=od)
+                             rot, tail_split=tail_split, a_depth=a_depth, ta_ag=ta_ag)
     kernels, cbs = _CACHE[key]
     kernels[0].common_runtime_args = [a.buffer_address(), b.buffer_address()]
     kernels[1].common_runtime_args = [out.buffer_address()]
