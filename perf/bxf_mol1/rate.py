@@ -111,9 +111,16 @@ def main() -> int:
     struct_root = Path(meta["struct_dir"])
     levers_live = sorted(getattr(state.model, "_levers", frozenset())
                          | getattr(state.model, "_size_levers", frozenset()))
+    fold_many_widths: list[int] = []
+    if hasattr(state.model, "fold_many"):
+        _orig_fm = state.model.fold_many
+        def _count_fm(feats_list, *args, **kwargs):
+            fold_many_widths.append(len(feats_list))
+            return _orig_fm(feats_list, *args, **kwargs)
+        state.model.fold_many = _count_fm
     rec.update(arch=arch, grid=meta.get("grid"), recycling_steps=meta["recycling_steps"],
                sampling_steps=B.SAMPLING_STEPS, samples=meta["diffusion_samples"],
-               levers_live=levers_live)
+               levers_live=levers_live, fold_many_widths=fold_many_widths)
     dump()
 
     def _finish_slot(fn, sdir: Path):
@@ -285,6 +292,7 @@ def main() -> int:
         "ptm": f[0].get("ptm"),
         "digests": sorted({d for x in f for d in x.get("digests", [])}),
         "loadavg_max": max(x["loadavg"][0] for x in f),
+        "fold_many_widths": list(fold_many_widths),
     }
     rec["ended"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     dump()

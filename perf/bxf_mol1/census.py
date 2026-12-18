@@ -243,13 +243,13 @@ def main():
     }
     a.out.parent.mkdir(parents=True, exist_ok=True)
     a.out.write_text(json.dumps(res, indent=2))
-    print(f"\n=== SUMMARY (bare={bare[wall_s]}s, coarse={coarse_run[wall_s]}s, fine={fine_run[wall_s]}s) ===")
+    print(f"\n=== SUMMARY (bare={bare['wall_s']}s, coarse={coarse_run['wall_s']}s, fine={fine_run['wall_s']}s) ===")
     print("COARSE:", res["coarse_s"])
     print("DIFF PROBE:", probe)
     for row in res["fine_rows"]:
-        print(f"  {row[family]:26s} {row[total_s]:7.3f}s ({row[share_of_bare_pct]:5.1f}%)  "
-              f"host={row[host_s]:6.3f}s drain={row[drain_s]:6.3f}s  "
-              f"n={row[calls]:4d}  {row[ms_per_call]:6.2f} ms/call")
+        print(f"  {row['family']:26s} {row['total_s']:7.3f}s ({row['share_of_bare_pct']:5.1f}%)  "
+              f"host={row['host_s']:6.3f}s drain={row['drain_s']:6.3f}s  "
+              f"n={row['calls']:4d}  {row['ms_per_call']:6.2f} ms/call")
     print("WROTE", a.out, flush=True)
 
 
