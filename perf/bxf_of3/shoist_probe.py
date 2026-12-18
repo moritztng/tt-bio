@@ -44,7 +44,7 @@ def main():
         st = "".join(traceback.format_stack(limit=7)[:-1])
         ad = _addr(t)
         if ad is not None:
-            by_addr[ad] = st
+            by_addr.setdefault(ad, []).append(st)
         by_id[id(t)] = st
         return real_dealloc(t, *args, **kw)
 
@@ -60,10 +60,24 @@ def main():
         except Exception as e:
             report.update(error=str(e)[:400], ai_pad_addr=ad, ai_pad_shape=str(getattr(ai_pad, "shape", "?")),
                           freed_by_id=by_id.get(ident), freed_by_addr=by_addr.get(ad) if ad else None,
+                          dit_out_addr=out_addr.get("dit_out"), dit_out_is_ai_pad=out_addr.get("dit_out_id") == ident,
+                          freed_dit_out=by_addr.get(out_addr.get("dit_out")),
                           is_allocated=getattr(ai_pad, "is_allocated", lambda: "?")())
             raise
 
     cls._decode = decode
+    import tt_bio.openfold3_diffusion_transformer as DT
+    dit_cls = DT.OF3DiffusionTransformer
+    real_dit = dit_cls.__call__
+    out_addr = {}
+
+    def dit_call(self, *args, **kw):
+        out = real_dit(self, *args, **kw)
+        out_addr["dit_out"] = _addr(out)
+        out_addr["dit_out_id"] = id(out)
+        return out
+
+    dit_cls.__call__ = dit_call
     B.SAMPLING_STEPS = _resolve_sampling_steps(None, "openfold3")
     fx = TREE / "perf" / "size512" / "fixtures"
     try:
@@ -75,8 +89,11 @@ def main():
         report.setdefault("error", str(e)[:400])
         report["outcome"] = "crashed"
     print(json.dumps({k: v for k, v in report.items() if not k.startswith("freed")}), flush=True)
-    for k in ("freed_by_id", "freed_by_addr"):
-        print(f"--- {k}:\n{report.get(k)}", flush=True)
+    for k in ("freed_by_id", "freed_by_addr", "freed_dit_out"):
+        v = report.get(k)
+        if isinstance(v, list):
+            v = f"{len(v)} free(s) at this address:\n" + "\n--\n".join(v)
+        print(f"--- {k}:\n{v}", flush=True)
     a.out.parent.mkdir(parents=True, exist_ok=True)
     a.out.write_text(json.dumps(report, indent=2) + "\n")
 

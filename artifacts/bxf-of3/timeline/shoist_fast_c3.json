@@ -1,0 +1,14 @@
+{
+  "levers": "+dit_shoist",
+  "fast": true,
+  "error": "TT_THROW @ /project/ttnn/core/tensor/storage.cpp:60: tt::exception\ninfo:\nBuffer is not allocated\nbacktrace:\n --- /home/ttuser/tt-bio-dev/env/lib/python3.12/site-packages/ttnn/build/lib/_ttnncpp.so(+0x55d668) [0x71f86dd5d668]\n --- /home/ttuser/tt-bio-dev/env/lib/python3.12/site-packages/ttnn/build/lib/_ttnncpp.so(+0x64368a) [0x71f86de4368a]\n --- ttnn::prim::LayerNormDeviceOperation::validate_on_pro",
+  "ai_pad_addr": null,
+  "ai_pad_shape": "Shape([1, 512, 768])",
+  "freed_by_id": null,
+  "freed_by_addr": null,
+  "dit_out_addr": null,
+  "dit_out_is_ai_pad": true,
+  "freed_dit_out": null,
+  "is_allocated": false,
+  "outcome": "crashed"
+}
