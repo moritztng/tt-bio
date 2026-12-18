@@ -4,7 +4,7 @@
 #   MPS "def" leaves the shipped cap alone; a number passes --max-parallel-samples.
 set -u
 CHIP=$1 TAG=$2 SPEC=$3 INPUTS=$4 SAMPLES=$5 MPS=$6 WARM=$7; shift 7
-WT=/home/ttuser/bxf/ddev2-ditact   # WT_OVERRIDE lets one leg run a DIFFERENT tree (merge-tree verification)
+WT=${WT_OVERRIDE:-/home/ttuser/bxf/ddev2-ditact}   # WT_OVERRIDE runs the leg from a DIFFERENT tree (merge-tree verification)
 PY=/home/ttuser/bzg/env/bin/python3
 OUT=${OUTROOT:-$WT/artifacts/bxf-ddev2/leg33}
 # TAG may carry a path (grade_dit17/s11-dit17/c13): the run dir is $OUT/$TAG, the log flattens it
