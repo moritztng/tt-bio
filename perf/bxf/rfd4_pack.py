@@ -34,8 +34,13 @@ import clocksample  # noqa: E402
 SPEC = "perf/dsfix/fixtures/rfd4_S336.yaml"
 SEED = 42
 
-#: tag -> designs a `design()` call, heads on the card. `page` is the cell as the gapboard runs it.
-LEGS = [("page", 1, False), ("pageh", 1, True), ("b4", 4, False), ("b4h", 4, True)]
+#: tag -> (designs a `design()` call, heads on the card). `page` is the cell as the gapboard runs it.
+PACKS = {"page": (1, False), "pageh": (1, True), "b4": (4, False), "b4h": (4, True)}
+
+#: Levers `--ab-lever` cannot flip, because the trunk reads them when it is BUILT (the pair stream's
+#: stored dtype, the recycle program, the bias form, the trace capture), not when it is called. An A/B
+#: on one of these needs two processes with TT_BIO_LEVERS, not one with two legs.
+BUILD_TIME_LEVERS = frozenset({"pair_bfp8z", "pair_bf16z", "pair_recycle", "pair_bias_rms", "trunk_trace"})
 
 
 def cif_digest(p):
@@ -78,12 +83,23 @@ def main():
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--designs", type=int, default=4, help="designs a leg, the same designs in every leg")
     ap.add_argument("--reps", type=int, default=8)
-    ap.add_argument("--legs", default=",".join(t for t, _, _ in LEGS))
+    ap.add_argument("--legs", default=",".join(PACKS))
+    ap.add_argument("--ab-lever", default=None,
+                    help="one lever (or a comma-separated stack) A/B'd against the default set at --pack")
+    ap.add_argument("--pack", default="page", choices=sorted(PACKS),
+                    help="the packing both arms of an --ab-lever run use")
     a = ap.parse_args()
-    legs = [l for l in LEGS if l[0] in a.legs.split(",")]
+    if a.ab_lever:
+        names = tuple(n for n in a.ab_lever.split(",") if n)
+        if set(names) & BUILD_TIME_LEVERS:
+            sys.exit(f"{sorted(set(names) & BUILD_TIME_LEVERS)} is read when the trunk is built; "
+                     f"A/B it with two TT_BIO_LEVERS processes, not two legs")
+        legs = [("off", *PACKS[a.pack], ()), ("+" + "+".join(names), *PACKS[a.pack], names)]
+    else:
+        legs = [(t, *PACKS[t], ()) for t in a.legs.split(",") if t in PACKS]
     if not legs:
         sys.exit(f"no leg named in {a.legs!r}")
-    for tag, per_call, _ in legs:
+    for tag, per_call, _, _ in legs:
         if a.designs % per_call:
             sys.exit(f"leg {tag} designs {per_call} a call, which does not divide --designs {a.designs}")
 
@@ -124,8 +140,10 @@ def main():
     res["model_init_s"] = round(time.perf_counter() - t, 3)
     res["nsteps"] = engine.spec.nsteps
 
-    def run_leg(tag, per_call, hoc, rep, seed, tagdir):
+    def run_leg(tag, per_call, hoc, extra, rep, seed, tagdir):
         engine.heads_on_card = hoc
+        saved_levers = engine.trunk._levers
+        engine.trunk._levers = frozenset(saved_levers | set(extra))
         before = engine.trunk.counted["passes"]
         card_s.clear()
         paths, widths = [], []
@@ -138,7 +156,9 @@ def main():
             wall = time.perf_counter() - t0
         cs = clk.summary().get(0) or {}
         pw = sorted(clk.power.get(0) or [])
+        engine.trunk._levers = saved_levers
         row = {"rep": rep, "leg": tag, "per_call": per_call, "heads_on_card": hoc,
+               "extra_levers": list(extra),
                "wall_s": round(wall, 3), "s_per_design": round(wall / a.designs, 4),
                "card_s_per_design": round(sum(card_s) / a.designs, 4),
                "widths": sorted(set(widths)),
@@ -152,8 +172,8 @@ def main():
             res["errors"].append(f"rep {rep} leg {tag}: {len(paths)} designs written, want {a.designs}")
         return row, paths
 
-    for tag, per_call, hoc in legs:                      # one warm-up a leg pays its compile
-        row, _ = run_leg(tag, per_call, hoc, -1, SEED + 1000, work / "warm" / tag)
+    for tag, per_call, hoc, extra in legs:               # one warm-up a leg pays its compile
+        row, _ = run_leg(tag, per_call, hoc, extra, -1, SEED + 1000, work / "warm" / tag)
         res["warmup"].append(row)
         print(json.dumps({"kind": "warmup", **row}), flush=True)
 
@@ -161,8 +181,8 @@ def main():
     for rep in range(a.reps):
         order = legs if rep % 2 == 0 else legs[::-1]
         written = {}
-        for tag, per_call, hoc in order:
-            row, paths = run_leg(tag, per_call, hoc, rep, SEED, work / f"r{rep}" / tag)
+        for tag, per_call, hoc, extra in order:
+            row, paths = run_leg(tag, per_call, hoc, extra, rep, SEED, work / f"r{rep}" / tag)
             written[tag] = (row, paths)
         ref = written[base][1]
         for tag, (row, paths) in written.items():
@@ -184,7 +204,7 @@ def main():
             print(json.dumps({"kind": "timed", **row}), flush=True)
 
         summary = {}
-        for tag, _, _ in legs:
+        for tag, _, _, _ in legs:
             per = [r for r in res["rows"] if r["leg"] == tag]
             bas = [r for r in res["rows"] if r["leg"] == base]
             ratio = [b["s_per_design"] / r["s_per_design"] for r, b in zip(per, bas)]
@@ -194,7 +214,7 @@ def main():
                 "s_per_design_median": round(statistics.median(r["s_per_design"] for r in per), 4),
                 "s_per_design_min": min(r["s_per_design"] for r in per),
                 "card_s_per_design_median": round(statistics.median(r["card_s_per_design"] for r in per), 4),
-                "paired_speedup_vs_page_median": round(statistics.median(ratio), 4),
+                "paired_speedup_vs_base_median": round(statistics.median(ratio), 4),
                 "paired_speedup_range": [round(min(ratio), 4), round(max(ratio), 4)],
                 "paired_card_speedup_median": round(statistics.median(cr), 4),
                 "aiclk_median_of_legs": statistics.median(r["aiclk_mhz"] or 0 for r in per),
