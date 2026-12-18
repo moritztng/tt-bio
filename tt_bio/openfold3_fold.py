@@ -659,20 +659,20 @@ class OpenFold3(Module):
             "distogram": out["distogram_logits"],
         }
 
-    @_T.under_lever_scope
-    def fold(self, *, template_feat, msa_feat, s_input, relpos, token_bonds,
-             token_mask, dm_aux_host, n_atom, n_token, no_rollout_steps, seed,
-             no_samples=1, confidence_aux_host=None, progress_fn=None,
-             template_slots=None, max_parallel_samples=None, distogram=True):
-        """Run the device input glue + trunk and confidence-rank fresh rollouts.
+    def _trunk_cond(self, *, template_feat, msa_feat, s_input, relpos, token_bonds,
+                    token_mask, dm_aux_host, n_atom, n_token, progress_fn=None,
+                    template_slots=None):
+        """Everything ``fold`` does before the sampler, for ONE target: the token bucket, the
+        device input glue, the trunk, the masks and ``build_dm_device_aux``.
 
-        ``msa_feat`` is the searched, post-subsample 34-channel MSA input. The returned
-        result keeps every sample and identifies ``coordinates`` / ``best_index`` using
-        the OF3 sample-ranking score (0.8 ipTM + 0.2 pTM + 0.5 disorder - 100 clash).
-        ``max_parallel_samples`` caps how many samples share one diffusion-module call
-        (default ``protenix.DEFAULT_MAX_PARALLEL_SAMPLES``); it moves memory and time, not a
-        sample's draws. ``distogram=False`` skips the trunk distogram (only ``--write_pae``
-        reads it), which saves its [N, N, 64] fp32 read-back; the confidence reports None for it.
+        Split out of ``fold`` so a batched call can run it once per target and then take ONE
+        rollout over the members, the way ``protenix.OwnModel._trunk_cond`` does. ``fold`` and
+        ``fold_many`` therefore run the same trunk, byte for byte: this is a move, not a
+        rewrite, and a single fold is bit-identical across the split.
+
+        The returned dict is exactly what the sampler and the confidence head read. ``nb``,
+        ``NP`` and ``n_tok_pad`` ride along rather than being recomputed by the caller, so
+        there is one definition of the token bucket per target and not two.
         """
         import torch.nn.functional as F
         from .token_axis import (TILE, bucket_enabled, bucket_multiple, bucketed_width,
@@ -777,6 +777,36 @@ class OpenFold3(Module):
             n_tok_pad=n_tok_pad,
             cl0_d=dm_aux_host.get("cl0_d"), plm0_d=dm_aux_host.get("plm0_d"))
 
+        return {"si_trunk_d": si_trunk_d, "si_input_dev": si_input_dev,
+                "zij_trunk_d": zij_trunk_d, "relpos_dev": relpos_dev,
+                "tm_dev": tm_dev, "pair_mask_dev": pair_mask_dev,
+                "tok_mask_dev": tok_mask_dev, "aux": aux,
+                "nb": nb, "NP": NP, "n_tok_pad": n_tok_pad}
+
+    @_T.under_lever_scope
+    def fold(self, *, template_feat, msa_feat, s_input, relpos, token_bonds,
+             token_mask, dm_aux_host, n_atom, n_token, no_rollout_steps, seed,
+             no_samples=1, confidence_aux_host=None, progress_fn=None,
+             template_slots=None, max_parallel_samples=None, distogram=True):
+        """Run the device input glue + trunk and confidence-rank fresh rollouts.
+
+        ``msa_feat`` is the searched, post-subsample 34-channel MSA input. The returned
+        result keeps every sample and identifies ``coordinates`` / ``best_index`` using
+        the OF3 sample-ranking score (0.8 ipTM + 0.2 pTM + 0.5 disorder - 100 clash).
+        ``max_parallel_samples`` caps how many samples share one diffusion-module call
+        (default ``protenix.DEFAULT_MAX_PARALLEL_SAMPLES``); it moves memory and time, not a
+        sample's draws. ``distogram=False`` skips the trunk distogram (only ``--write_pae``
+        reads it), which saves its [N, N, 64] fp32 read-back; the confidence reports None for it.
+        """
+        tc = self._trunk_cond(
+            template_feat=template_feat, msa_feat=msa_feat, s_input=s_input, relpos=relpos,
+            token_bonds=token_bonds, token_mask=token_mask, dm_aux_host=dm_aux_host,
+            n_atom=n_atom, n_token=n_token, progress_fn=progress_fn,
+            template_slots=template_slots)
+        si_trunk_d, si_input_dev = tc["si_trunk_d"], tc["si_input_dev"]
+        zij_trunk_d, relpos_dev = tc["zij_trunk_d"], tc["relpos_dev"]
+        tm_dev, pair_mask_dev, tok_mask_dev = tc["tm_dev"], tc["pair_mask_dev"], tc["tok_mask_dev"]
+        aux, nb, NP, n_tok_pad = tc["aux"], tc["nb"], tc["NP"], tc["n_tok_pad"]
         dram_peak("of3 diffusion entry")
         noise_schedule = create_noise_schedule(no_rollout_steps, **self.ns_cfg)
         # Every sample's draws up front, each from its own seed, so a sample's numbers do not
