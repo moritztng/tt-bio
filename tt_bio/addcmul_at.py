@@ -52,7 +52,7 @@ def _facts(t):
             t.memory_config())
 
 
-def _build(x, y, z, out, device, ht, wt, x_row, z_row, fx, fy, fz):
+def _build(x, y, z, out, device, ht, wt, x_row, z_row, fx, fy, fz, sig_z=False):
     f32 = y.dtype == ttnn.float32
     num_tiles = ht * wt
     g = device.compute_with_storage_grid_size()
@@ -97,10 +97,11 @@ def _build(x, y, z, out, device, ht, wt, x_row, z_row, fx, fy, fz):
             if t.dtype == ttnn.float32:   # a bf16 z goes through SrcA, exact
                 modes[i] = ttnn.UnpackToDestMode.UnpackToDestFp32
         cfg.unpack_to_dest_mode = modes
+    defines = [("ADDCMUL_SFPU", "1")] if f32 else ([("ADDCMUL_SIG_Z", "1")] if sig_z else [])
     compute = ttnn.KernelDescriptor(
         kernel_source=str(KERNEL_DIR / "compute_addcmul_at.cpp"),
         source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH, core_ranges=core_grid,
-        compile_time_args=[_GRAN], defines=[("ADDCMUL_SFPU", "1")] if f32 else [],
+        compile_time_args=[_GRAN], defines=defines,
         runtime_args=compute_rt, config=cfg)
     cbs = [cb(X_CB), cb(Y_CB), cb(Z_CB, z.dtype), cb(OUT_CB, out.dtype)]
     pd = ttnn.ProgramDescriptor(kernels=[reader, writer, compute], semaphores=[], cbs=cbs)
@@ -131,9 +132,10 @@ def _ok(f, fy, is_y, ht, row=None, is_z=False):
 
 @_ops.fused_kernel("addcmul_at")
 def addcmul_at(x, y, z, width, x_off=0, y_off=0, z_off=0, out_dtype=None, x_row=None, z_row=None,
-               memory_config=None):
+               memory_config=None, sig_z=False):
     """``x[.., off_x:off_x+width] + y[..] * z[..]`` (offsets and width in elements, tile-aligned; `x_row` / `z_row`
-    the row block of a stacked x / z, see the module docstring).
+    the row block of a stacked x / z, see the module docstring). When `sig_z=True` (bfloat16 only), applies exact
+    fp32-DST sigmoid with RNE bf16 rounding to `z` in-kernel (matching `dit_ew_f32.sigmoid_inplace` bit-for-bit).
 
     The result is a dense tensor of `out_dtype` (default `y`'s; the packer converts), `y`'s leading
     shape and `width` columns: bfloat16 on the
@@ -144,6 +146,7 @@ def addcmul_at(x, y, z, width, x_off=0, y_off=0, z_off=0, out_dtype=None, x_row=
     ht = fy[1]
     if (width % TILE or any(o % TILE for o in (x_off, y_off, z_off))
             or fy[4] not in (ttnn.bfloat16, ttnn.float32)
+            or (sig_z and (fy[4] != ttnn.bfloat16 or fz[4] != ttnn.bfloat16))
             or (out_dtype or fy[4]) not in _TILE_BYTES
             or not all(_ok(f, fy, t is y, ht, r, t is z) for t, f, r in ((x, fx, x_row), (y, fy, None), (z, fz, z_row)))
             or any(o + width > f[0][-1] for f, o in ((fx, x_off), (fy, y_off), (fz, z_off)))
@@ -160,10 +163,10 @@ def addcmul_at(x, y, z, width, x_off=0, y_off=0, z_off=0, out_dtype=None, x_row=
     rx, rz = _rows(fx, ht, x_row), _rows(fz, ht, z_row)
     # The buffer types are compile-time args of the TensorAccessors: an L1 operand must not reuse a DRAM program.
     key = (device.id(), ht, wt, fx[1:3], fy[2], fz[1:3], rx, rz, fy[4], fz[4], out_dtype,
-           *(f[6].buffer_type for f in (fx, fy, fz)), out_mc.buffer_type)
+           *(f[6].buffer_type for f in (fx, fy, fz)), out_mc.buffer_type, bool(sig_z))
     entry = _CACHE.get(key)
     if entry is None:
-        entry = _CACHE[key] = _build(x, y, z, out, device, ht, wt, x_row, z_row, fx, fy, fz)
+        entry = _CACHE[key] = _build(x, y, z, out, device, ht, wt, x_row, z_row, fx, fy, fz, sig_z=bool(sig_z))
     # A row block is a page offset: block b of a stacked operand starts b * (its rows) * (its width) pages in.
     common_r = [x.buffer_address(), x_off // TILE + (x_row or 0) * rx * fx[2], y.buffer_address(),
                 y_off // TILE, z.buffer_address(), z_off // TILE + (z_row or 0) * rz * fz[2]]

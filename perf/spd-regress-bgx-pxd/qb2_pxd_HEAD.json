@@ -1,0 +1,93 @@
+{
+ "model": "pxdesign",
+ "fast": false,
+ "protocol": "bmk-page-design",
+ "size": null,
+ "samples": 1,
+ "repeat": 4,
+ "fixture": "perf/pxdesign/targets/laczc_512_nomsa.yaml",
+ "fixture_sha256": "48a6b5c0c5d9ca9b36bccda5a9f2258a9b5b8569b4631754cc724e1985b8f713",
+ "tree": "2f59726af",
+ "ttnn": "0.68.0",
+ "host": "tt-quietbox2",
+ "card": "2",
+ "started": "2026-12-18T02:28:36Z",
+ "folds": [
+  {
+   "tag": "cold",
+   "seed": 0,
+   "fold_s": 76.552,
+   "feat_s": 0.077,
+   "design_s": 76.47,
+   "write_s": 0.005,
+   "n_token": 592,
+   "coord_sha16": "c1d9378e8503295c",
+   "cif_sha256": "c0c576ead5609714"
+  },
+  {
+   "tag": "warm1",
+   "seed": 1,
+   "fold_s": 11.042,
+   "feat_s": 0.073,
+   "design_s": 10.963,
+   "write_s": 0.006,
+   "n_token": 592,
+   "coord_sha16": "56c2ca8310e2ad2e",
+   "cif_sha256": "aae6314c5fccb6fc"
+  },
+  {
+   "tag": "warm2",
+   "seed": 2,
+   "fold_s": 11.912,
+   "feat_s": 0.123,
+   "design_s": 11.784,
+   "write_s": 0.004,
+   "n_token": 592,
+   "coord_sha16": "b6145575c06a6d3e",
+   "cif_sha256": "bd096979aa8f2c9a"
+  },
+  {
+   "tag": "warm3",
+   "seed": 3,
+   "fold_s": 10.496,
+   "feat_s": 0.063,
+   "design_s": 10.429,
+   "write_s": 0.004,
+   "n_token": 592,
+   "coord_sha16": "87696c1b5949fb56",
+   "cif_sha256": "d2ba607faad1052e"
+  },
+  {
+   "tag": "warm4",
+   "seed": 0,
+   "fold_s": 10.634,
+   "feat_s": 0.061,
+   "design_s": 10.568,
+   "write_s": 0.006,
+   "n_token": 592,
+   "coord_sha16": "c1d9378e8503295c",
+   "cif_sha256": "c0c576ead5609714"
+  }
+ ],
+ "errors": [],
+ "target_cif_sha256": "206d95b5f73d08bd323dd272bcff8d4fc4eaaafc2f9317e02f1bd738260f0a04",
+ "model_init_s": 3.782,
+ "warm_median_s": 10.838,
+ "warm_spread_pct": 13.07,
+ "finished": "2026-12-18T02:30:43Z",
+ "ok": true,
+ "bisect_sha": "HEAD",
+ "bisect_levers": null,
+ "wall_s": 127.81,
+ "aiclk": {
+  "min": 800,
+  "max": 1350,
+  "median": 1350,
+  "n": 128
+ },
+ "loadavg": {
+  "min": 0.361602783203125,
+  "median": 0.410675048828125,
+  "max": 0.503204345703125
+ }
+}

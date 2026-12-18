@@ -25,6 +25,7 @@ class Tokenizer(ABC):
 
 
 from dataclasses import dataclass
+import math
 from typing import Optional
 
 import numpy as np
@@ -119,15 +120,25 @@ def compute_frame(
         The frame.
 
     """
-    v1 = c - ca
-    v2 = n - ca
-    e1 = v1 / (np.linalg.norm(v1) + 1e-10)
-    u2 = v2 - e1 * np.dot(e1.T, v2)
-    e2 = u2 / (np.linalg.norm(u2) + 1e-10)
-    e3 = np.cross(e1, e2)
-    rot = np.column_stack([e1, e2, e3])
-    t = ca
-    return rot, t
+    v1x = float(c[0] - ca[0])
+    v1y = float(c[1] - ca[1])
+    v1z = float(c[2] - ca[2])
+    inv1 = 1.0 / (math.sqrt(v1x * v1x + v1y * v1y + v1z * v1z) + 1e-10)
+    e1x, e1y, e1z = v1x * inv1, v1y * inv1, v1z * inv1
+    v2x = float(n[0] - ca[0])
+    v2y = float(n[1] - ca[1])
+    v2z = float(n[2] - ca[2])
+    dot = e1x * v2x + e1y * v2y + e1z * v2z
+    u2x = v2x - e1x * dot
+    u2y = v2y - e1y * dot
+    u2z = v2z - e1z * dot
+    inv2 = 1.0 / (math.sqrt(u2x * u2x + u2y * u2y + u2z * u2z) + 1e-10)
+    e2x, e2y, e2z = u2x * inv2, u2y * inv2, u2z * inv2
+    e3x = e1y * e2z - e1z * e2y
+    e3y = e1z * e2x - e1x * e2z
+    e3z = e1x * e2y - e1y * e2x
+    rot = np.array(((e1x, e2x, e3x), (e1y, e2y, e3y), (e1z, e2z, e3z)), dtype=np.float64)
+    return rot, ca
 
 
 def get_unk_token(chain: np.ndarray) -> int:
