@@ -88,9 +88,9 @@ struct Gather {
             cb_reserve_back(stage_cb, SN);
             stage0 = get_write_ptr(stage_cb);
 #ifdef T1_GATH_WR
-            if constexpr (!B8) {
+            if constexpr (!B8 || IL == 8) {
                 const uint64_t local_stage = get_noc_addr(stage0);
-                ncrisc_noc_write_set_state<false, true>(noc_index, write_reg_cmd_buf, local_stage, RB);
+                ncrisc_noc_write_set_state<false, true>(noc_index, write_reg_cmd_buf, local_stage, B8 ? RB8 : RB);
                 ncrisc_noc_set_transaction_id(noc_index, write_reg_cmd_buf, 1);
             }
 #endif
@@ -108,7 +108,7 @@ struct Gather {
 
     void fini() {
 #if !defined(T1_DIRECT_L1) && defined(T1_GATH_WR)
-        if constexpr (!B8) {
+        if constexpr (!B8 || IL == 8) {
             if (stage0) {
                 ncrisc_noc_set_transaction_id(noc_index, write_reg_cmd_buf, 0);
             }
@@ -234,6 +234,9 @@ struct Gather {
         // Per tile: any other read on this core's NOC (reader.cpp's z pages) reprograms the read command buffer.
 #ifdef T1_GATH_WR
         const uint64_t local_stage = get_noc_addr(stage0);
+        if constexpr (B8 && IL != 8) {
+            noc_async_read_one_packet_set_state(local_stage, RB8);
+        }
 #else
         noc_async_read_one_packet_set_state(get_noc_addr(stage0), B8 ? RB8 : RB);
 #endif
@@ -243,11 +246,9 @@ struct Gather {
             const uint32_t gbase = stage0 + grp * NB * SB;
             if (dirty[grp]) noc_async_writes_flushed();
 #ifdef T1_GATH_WR
-            if constexpr (!B8 && !(SKIP & 32)) {
-                ncrisc_noc_write_set_state<false, true>(noc_index, write_cmd_buf, local_stage, RB);
+            if constexpr ((!B8 || IL == 8) && !(SKIP & 32)) {
+                ncrisc_noc_write_set_state<false, true>(noc_index, write_cmd_buf, local_stage, B8 ? RB8 : RB);
                 ncrisc_noc_set_transaction_id(noc_index, write_cmd_buf, 1);
-            } else if constexpr (B8 && !(SKIP & 32)) {
-                noc_async_write_one_packet_set_state<false>(local_stage, RB8);
             }
 #endif
             for (uint32_t j = 0; j < NB && !(SKIP & 32); ++j) {
@@ -260,8 +261,17 @@ struct Gather {
                         const uint32_t r = r0 + il;
                         const uint32_t d0 = st + EB + (r >> 4) * 2 * FB8 + (r & 15) * RB8;
                         const uint32_t mr = face_row(mk0, r);
-                        noc_async_read_one_packet_with_state(zl >> il & 1u ? mr : s0 + il * TB8, d0);
-                        noc_async_read_one_packet_with_state(zr >> il & 1u ? mr + FB : s0 + il * TB8 + FB8, d0 + FB8);
+                        const uint32_t sl = (zl >> il & 1u) ? mr : s0 + il * TB8;
+                        const uint32_t sr = (zr >> il & 1u) ? mr + FB : s0 + il * TB8 + FB8;
+#ifdef T1_GATH_WR
+                        ncrisc_noc_write_with_state<noc_mode, false, false, true>(
+                            noc_index, write_cmd_buf, sl, d0);
+                        ncrisc_noc_write_with_state<noc_mode, false, false, true>(
+                            noc_index, write_reg_cmd_buf, sr, d0 + FB8);
+#else
+                        noc_async_read_one_packet_with_state(sl, d0);
+                        noc_async_read_one_packet_with_state(sr, d0 + FB8);
+#endif
                     }
                 } else if constexpr (B8) {
                     const uint32_t sf = (c >> 4) * 2, sr = c & 15;
@@ -316,15 +326,15 @@ struct Gather {
                 }
             }
 #ifdef T1_GATH_WR
-            if constexpr (!B8 && !(SKIP & 32)) {
+            if constexpr ((!B8 || IL == 8) && !(SKIP & 32)) {
                 static_assert(noc_mode == DM_DEDICATED_NOC, "T1_GATH_WR requires DM_DEDICATED_NOC");
                 constexpr uint32_t nw = 2u * NB * IL;
                 noc_nonposted_writes_num_issued[noc_index] += nw;
                 noc_nonposted_writes_acked[noc_index] += nw;
                 noc_async_write_barrier_with_trid(1);
                 ncrisc_noc_set_transaction_id(noc_index, write_cmd_buf, 0);
-            } else if constexpr (B8 && !(SKIP & 32)) {
-                noc_async_write_barrier();
+            } else if constexpr (B8 && IL != 8 && !(SKIP & 32)) {
+                noc_async_read_barrier();
             }
 #else
             noc_async_read_barrier();
@@ -375,8 +385,16 @@ struct Gather {
                     if constexpr (B8 && IL == 8) {
                         const uint32_t off = EB + (r0 >> 4) * 2 * FB8 + (r0 & 15) * RB8;
                         const uint64_t dst = out.get_noc_addr(page, off);
+#ifdef T1_GATH_WR
+                        noc_async_write_one_packet_set_state<false>(dst, 8 * RB8);
+                        ncrisc_noc_write_with_state<noc_mode, false, false, true>(
+                            noc_index, write_cmd_buf, st + off, static_cast<uint32_t>(dst));
+                        ncrisc_noc_write_with_state<noc_mode, false, false, true>(
+                            noc_index, write_cmd_buf, st + off + FB8, static_cast<uint32_t>(dst) + FB8);
+#else
                         noc_async_write(st + off, dst, 8 * RB8);
                         noc_async_write(st + off + FB8, dst + FB8, 8 * RB8);
+#endif
                     } else if constexpr (B8) {
                         noc_async_write(st, out.get_noc_addr(page), TB8);
                     } else {
@@ -398,7 +416,7 @@ struct Gather {
                     }
                 }
 #ifdef T1_GATH_WR
-                if constexpr (!B8 && IL < 16) {
+                if constexpr ((!B8 && IL < 16) || (B8 && IL == 8)) {
                     noc_nonposted_writes_num_issued[noc_index] += 2u * NB;
                     noc_nonposted_writes_acked[noc_index] += 2u * NB;
                 }
