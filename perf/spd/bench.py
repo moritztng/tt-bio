@@ -98,6 +98,13 @@ ap.add_argument("--trajectories", default="1",
 ap.add_argument("--structure", choices=("card", "host"),
                 help="BindCraft 2: where AF2's structure module runs; default: bindcraft2.campaign_predictor's own choice "
                      "(card under the fast round on Blackhole)")
+ap.add_argument("--hold-program-cache", action="store_true",
+                help="MEASUREMENT ONLY: make `program_cache_for` a no-op, so the ttnn program cache is "
+                     "held across inputs instead of cleared whenever the shape signature changes. This "
+                     "prices what the clear costs a served queue of distinct targets, which no "
+                     "single-target page cell can see. ttnn 0.68.0 keys its cache on a colliding 64-bit "
+                     "hash with no equality check (tt-metal #45821), so a fold under this flag may be "
+                     "WRONG: read every rep's digest and confidence, and never ship it.")
 ap.add_argument("--no-coords", action="store_true")
 ap.add_argument("--profile", action="store_true",
                 help="cProfile each fold into OUT/prof_<i>_<input>_s<seed>.pstats (+ .txt, top by own time); "
@@ -455,6 +462,9 @@ import ttnn  # noqa: E402
 import tt_bio  # noqa: E402
 import tt_bio.tenstorrent as T  # noqa: E402
 import tt_bio.protenix as P  # noqa: E402
+
+if a.hold_program_cache:  # a measurement arm, not a shippable mode: see --hold-program-cache
+    T.program_cache_for = lambda *x, **k: None
 
 FOLD = ["-"]
 if a.trace_fillpad:
