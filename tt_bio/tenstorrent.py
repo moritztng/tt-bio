@@ -646,13 +646,6 @@ _FAST_MODE = False
 #                   of 3.82 ms; ESMFold2's c_z 256 call does not reach T1). ESMFold2's call at 512 on p150a
 #                   (1350 MHz): normal set 9.37 -> 8.71 ms, rel_rms vs float64 0.0088 -> 0.0106; fast set 8.62 -> 8.33
 #                   ms, 0.0088 -> 0.0107 (HiFi3 in the normal set: 9.02 ms at the same error as HiFi4)
-#   trimul_gin_hifi2_sn  trimul_gin_hifi2 scoped to the STARTING-node triangle multiplication (`tri_mul_out`,
-#                   `TriangleMultiplication.ending is False`): HiFi2 there, the trunk's HiFi3 for the
-#                   ending-node one, in every recycling cycle. Half the in-projection launches. The unscoped
-#                   lever FAILs Boltz-2's 88-fold cropped-512 grade on ipTM (-0.0251 [-0.0577, -0.0002],
-#                   state/bzg/KLJOULES.md) and the cycle-scoped `_lx` form recovered 11 % of that for a 76 %
-#                   cut in HiFi2 launches, so the variant axis is the one left to try (it is the axis that
-#                   worked for `triatt_lofi_sn`). A caller that does not know its variant keeps HiFi3.
 #   trunk_trace     RFD4's trunk replays each call from a capture instead of dispatching its 2,301 ops again,
 #                   one capture per recycle depth. Changes no arithmetic: a replay is the captured program on new
 #                   input-buffer contents. It is a lever because it needs a trace region reserved at device open
@@ -1167,7 +1160,7 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
           "atom_mod", "swiglu_fc12g", "msa_sample", "dit_sdpa_pm", "dit_s16", "dit_chunk", "dit_bpad", "conf_bins", "trimul_t1", "trimul_t2",
           "trimul_t2g", "triatt_tail_bias", "dit_cond_hifi2", "transition_ws", "ws_ln", "trimul_t1_dram",
           "trimul_t2m", "trimul_t2cm", "dit_fuse", "pair_mm", "ref_memo", "edm_device", "ws_l1acc", "ws_resid", "pib_where", "relp_host",
-          "trimul_t2w", "narrow_bw16", "ws_l1dest", "opm_jd", "trimul_gin_hifi2", "trimul_gin_hifi2_sn", "trimul_gin_b8",
+          "trimul_t2w", "narrow_bw16", "ws_l1dest", "opm_jd", "trimul_gin_hifi2", "trimul_gin_b8",
           "ef2_bit_draw", "ef2_pair_init", "ef2_lm_combine", "ef2_relpos_lookup",
           "ef2_atom_ffn_split", "dit_hifi2", "dit_qsplit", "dit_sdpa_rd", "dit_qbox", "dit_mask_bf16", "dit_mask_chain", "dit_mask_mcast", "dit_kv_res", "dit_mask_dest", "dit_bias8", "dit_adaln_m5", "trimul_t1b8", "trimul_t1_c256", "trimul_t1_c384", "trimul_t1_c320", "trimul_t1_c448", "trimul_t1_c512",
           "dit_shoist", "triatt_ln", "apb_ln", "ws_lofi", "ws_lut2", "ws_chain", "ws_resid2", "ws_hsplit", "dit_kc", "dit_mask16", "trimul_sig6", "trimul_sig_lut2", "trimul_t1_lut2z", "trimul_gin_fuse",
@@ -1207,7 +1200,7 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
 # every shared --fast set until RFD4's own set asks for it.
 UNGRADED_LEVERS = frozenset({"atom_mod", "triatt_tail_pg", "trimul_t1b8_near", "pwa_mm_hifi3", "atom_ws", "atom_gres", "trunk_trace", "triatt_tail_zt", "triatt_sdpa_tail", "triatt_head_groups", "triatt_tail_free", "dit_z16", "dit_bf16", "atom_kvcat", "bres_ta_hifi3", "pz_device", "trimul_b8in", "inproj_k6", "inproj_split", "dit_bpad", "atom_mm16", "triatt_tail_bias", "dit_cond_hifi2", "ws_ln", "dit_fuse",
                              "pair_mm", "ref_memo", "trimul_t2m", "edm_device", "ws_l1acc", "pib_where", "relp_host", "trimul_t2w",
-                             "narrow_bw16", "ws_l1dest", "trimul_gin_hifi2", "trimul_gin_hifi2_sn", "trimul_gin_b8",
+                             "narrow_bw16", "ws_l1dest", "trimul_gin_hifi2", "trimul_gin_b8",
                              "ef2_bit_draw", "ef2_pair_init", "ef2_lm_combine",
                              "ef2_relpos_lookup", "ef2_atom_ffn_split", "dit_hifi2", "dit_qsplit", "dit_sdpa_rd", "dit_qbox", "dit_mask_bf16", "dit_mask_chain", "dit_mask_mcast", "dit_mask_dest", "dit_bias8", "dit_adaln_m5",
                              "trimul_t1b8", "trimul_t1_c256", "trimul_t1_c384", "trimul_t1_c320", "trimul_t1_c448", "trimul_t1_c512",
@@ -1397,16 +1390,6 @@ def triatt_lofi_on(ending: bool | None = None) -> bool:
     """
     return lofi_allowed() and (lever("triatt_lofi")
                                or (lever("triatt_lofi_sn") and ending is False))
-
-
-def trimul_gin_hifi2_on(ending: bool | None = None) -> bool:
-    """Whether this triangle-multiplication in-projection runs at HiFi2 instead of the trunk's fidelity.
-
-    `ending` is the call's own variant: False for the starting-node multiplication (`tri_mul_out`), True for
-    the ending-node one (`tri_mul_in`), None for a caller that does not know. `trimul_gin_hifi2_sn` reads it
-    and is the only lever that needs it; a None caller never gets HiFi2 from it.
-    """
-    return lever("trimul_gin_hifi2") or (lever("trimul_gin_hifi2_sn") and ending is False)
 
 
 _SILU_CKCS = {}
@@ -11820,7 +11803,7 @@ class TriangleMultiplication(Module):
         if T1_MASK01_AUDIT and fold and self.mask01:
             TT1.t1_mask01_audit(mask)
         ckc = _mm_generic.ckc_args(self.compute_kernel_config)
-        if trimul_gin_hifi2_on(self.ending):
+        if lever("trimul_gin_hifi2"):
             ckc = (ttnn.MathFidelity.HiFi2,) + ckc[1:]
         run = TT1.fused_in_ln_pairs if gx else TT1.fused_in_ln
         outs = run(
@@ -12654,7 +12637,7 @@ class TriangleMultiplication(Module):
                         # two tensors. Only the plain channel moves are left.
                         wa, wb = self._gp_in_gated(chunk_size, group)[i]
                         ckc = _mm_generic.ckc_args(self.compute_kernel_config)
-                        if trimul_gin_hifi2_on(self.ending):
+                        if lever("trimul_gin_hifi2"):
                             ckc = (ttnn.MathFidelity.HiFi2,) + ckc[1:]
                         if _trimul_tail.GIN_MOVE and defer:
                             # The channel moves fused in as well (both chunks leave as (0,3,1,2)
