@@ -1103,9 +1103,20 @@ T2_HIFI2 = False
 T2_HIFI2_KEYS = {(8, 12), (16, 16)}
 
 
+T2_ROT_CM = False
+T2_LN_BLK = 1
+T2_LN_FAST = False
+T2_LOFI = False
+T1_LN_FAST = False
+T1_HIFI2 = False
+T1_LOFI = False
+
+
 def t2_mm_fid(kt, nt, gate):
     """The p GEMM's own fidelity when it is not the caller's, else None."""
     from .tenstorrent import hifi2_allowed
+    if T2_LOFI and not gate:
+        return ttnn.MathFidelity.LoFi
     if T2_HIFI2 and not gate:
         return ttnn.MathFidelity.HiFi2
     on = _lever("trimul_tail_hifi2") and hifi2_allowed()  # HiFi2 here hangs Wormhole chips
@@ -1398,6 +1409,12 @@ def _build_t2(x, ln_w, ln_b, wp, g, resid, grid, ckc, block, eps, wg=None, moved
         defines = defines + [("T2_LN_BATCH", "1")]
     if psig:
         defines = defines + [("T2_PSIG", "1")] + ([("T2_PSIG_FIRST", "1")] if _t2_psig_first(psig) else [])
+    if T2_LN_BLK != 1:
+        defines = defines + [("LN_BLK", str(T2_LN_BLK))]
+        if moved is not None and grow and T2_LN_BLK >= 4:
+            defines = defines + [("T2_XPOSE4", "1")]
+    if T2_LN_FAST:
+        defines = defines + [("LN_FAST_MEAN", "1"), ("LN_FAST_VAR", "1")]
     if res32:   # the float32 z straight to DST: through srcA it would lose 13 mantissa bits
         modes = [ttnn.UnpackToDestMode.Default] * 64
         modes[7] = ttnn.UnpackToDestMode.UnpackToDestFp32
@@ -1800,7 +1817,7 @@ def fused_tail_ln_cm(xcm, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None
     key = ("t2cm", spec(xcm), spec(wp), spec(g), str(resid.dtype), spec(ln_w), spec(ln_b), tuple(grid),
            tuple(str(c) for c in ckc), float(eps), _sigpoly(True), RNE, RES_RNE, T2_ABL, _t2_psig(), T2_DMABL, T2_GROW, T2_S1K, T2_SBIG, T2_SSTR, T2_ZW, tuple(block), P, gate,
            tuple(None if t is None else spec(t) for t in ex), c_off, _t2_mcast(kt, nt, gate, extra, grid, int(xcm.padded_shape[-1]) ** 2),
-           str(t2_mm_fid(kt, nt, gate)), bool(rot))
+           str(t2_mm_fid(kt, nt, gate)), bool(rot), T2_LN_BLK, bool(T2_LN_FAST))
     entry = _CACHE.get(key)
     if entry is None:
         # x is only read for the channels before c_off, so with c_off 0 xcm stands in for it.
@@ -2473,12 +2490,14 @@ def _build_t1(x, ln_w, ln_b, wpT, wgT, wgo, outs, grid, ckc, mask, eps, il, nb, 
         kernel_source=str(d / "compute.cpp"), source_type=src, core_ranges=core_grid,
         compile_time_args=[kt, qn, T1_SBW, cmask, sp_sig, RNE, ng, q0, ct2, il],
         defines=abl + xout + pre + sp + st + ([("T1FGATE", "1")] if fg else [])
-        + ([("LN_BLK", str(T1_LN_BLK))] if T1_LN_BLK != 1 else []), runtime_args=cp,
+        + ([("LN_BLK", str(T1_LN_BLK))] if T1_LN_BLK != 1 else [])
+        + ([("LN_FAST_MEAN", "1"), ("LN_FAST_VAR", "1")] if T1_LN_FAST else [])
+        + ([("LN_FIDELITY", "MathFidelity::HiFi4")] if (T1_LOFI or T1_HIFI2) else []), runtime_args=cp,
         # fp32 DEST always, as T2: the LayerNorm statistics live in fp32 CBs. The fidelity stays
         # the caller's, so the projections run as the incumbent in-projection runs them.
         config=ttnn.ComputeConfigDescriptor(
-            math_fidelity=fid, math_approx_mode=approx, fp32_dest_acc_en=True,
-            dst_full_sync_en=full))
+            math_fidelity=(ttnn.MathFidelity.LoFi if T1_LOFI else ttnn.MathFidelity.HiFi2 if T1_HIFI2 else fid),
+            math_approx_mode=approx, fp32_dest_acc_en=True, dst_full_sync_en=full))
     bf, f32 = t1_cb_plan(kt, ct2, ntg, "gather" if gm else mask is not None, nb=nb, il=il, w8=w8, split=split, b8=b8, fg=fg, ng=ng, qn=qn,
                          pre=ln1 == 2, stats=bool(st), skip_rd_stage=skip_rd_stage,
                          dbl_out=opt_dbl, ln_batch=ln_batch, fgd=opt_fgd, zpre=opt_zpre)
@@ -2664,7 +2683,7 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
            tuple(str(c) for c in ckc), mask is not None, float(eps), sp_sig, RNE, nb,
            T1_RB, T1_SBW, T1_ABL, _t1_psig(), bool(T1_PSIG_FIRST), t1_opts,
            b8, il, w8, split, mcast, g8, gm, fg,
-           T1_LN_BLK, pair, stats is not None, T1_STATS_RND)
+           T1_LN_BLK, bool(T1_LN_FAST), bool(T1_HIFI2), bool(T1_LOFI), pair, stats is not None, T1_STATS_RND)
     lay = t1_layout(pkey, w8, not pair and (T1_LNPASS or _lever("trimul_t1_lnpass")), il, mask is not None, nb,
                     None if pair else t1_regroup(pkey, w8, il, mask is not None, nb))
     if T1_NOG:

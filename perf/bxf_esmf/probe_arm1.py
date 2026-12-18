@@ -58,10 +58,20 @@ if args.t2abl:
 if args.t1abl:
     _trimul_tail_mod.T1_ABL = args.t1abl  # ESMFold2 runs the multicast T1 (T1_MC_STATS), not gin_moved
 import ast as _ast
+from tt_bio import pair_swiglu_ws as _pair_ws_mod, bmm_res as _bmm_res_mod, esmfold2 as _esmfold2_mod
+_SET_MODS = {
+    "trimul_tail": _trimul_tail_mod,
+    "pair_swiglu_ws": _pair_ws_mod,
+    "bmm_res": _bmm_res_mod,
+    "esmfold2": _esmfold2_mod,
+    "tenstorrent": T,
+}
 for _kv in args.set:
     _k, _v = _kv.split("=", 1)
-    assert hasattr(_trimul_tail_mod, _k), f"trimul_tail has no knob {_k}"
-    setattr(_trimul_tail_mod, _k, _ast.literal_eval(_v))
+    _mn, _at = _k.split(".", 1) if "." in _k else ("trimul_tail", _k)
+    _mod = _SET_MODS[_mn]
+    assert hasattr(_mod, _at), f"{_mn} has no knob {_at}"
+    setattr(_mod, _at, _ast.literal_eval(_v))
 
 cur = set(T.parse_levers(ER.fold_levers(args.fast)))
 for tok in args.levers.replace("+", " +").replace("-", " -").split():

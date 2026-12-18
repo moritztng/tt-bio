@@ -12584,10 +12584,10 @@ class TriangleMultiplication(Module):
                         own_switch=af2, stream16=cm16) is None)
 
         def cm_rot(out):
-            # `bmm_res.matmul(rot=)`: rotate x only where RFD4's stream16 T2CM keeps it and then reads it (it
+            # `bmm_res.matmul(rot=)`: rotate x only where T2CM keeps it and then reads it (it
             # reads it unless the row-blocked tail takes over, decided by state fixed before this call).
-            return (cm16 and not af2 and not rows_tail_now() and _bmm_res.rot_pays(out.device(), H)
-                    and keeps_whole(out, moves(out)[2]))
+            return ((cm16 or (_trimul_tail.T2_ROT_CM and cm_on)) and not af2 and not rows_tail_now()
+                    and _bmm_res.rot_pays(out.device(), H) and keeps_whole(out, moves(out)[2]))
         x_cm_rot = False             # x_cm was written page-rotated (`cm_rot`)
         pre_split = None
         taped_gout_xw = None

@@ -28,6 +28,7 @@ from tt_bio.esmc import SwiGLUFFN, apply_rotary
 from tt_bio.envflags import env_flag
 from tt_bio.runtime import serial_host
 from tt_bio.tenstorrent import (
+    _with_fidelity,
     _SDPA32_PAD_MASK,
     CORE_GRID_MAIN,
     Module,
@@ -71,6 +72,7 @@ _DTYPE = ttnn.bfloat16  # activation dtype for the diffusion / encoders
 # c, the atom adaLN modulation) across the ~20 sampling steps, keyed by source-
 # tensor identity. Bit-identical to recomputing.
 _STEP_CACHE = True
+EF2_DIFF_FUSE = False
 
 # The token DiT's q/k/v/g with the 48 -> 64 head padding folded into the weights (AttentionPairBias
 # ._folded): two matmuls per block instead of six plus a chunk and a concat. Same arithmetic.
@@ -384,11 +386,12 @@ class AttentionPairBias(Module):
         Op = torch.zeros(Dpad, d_model)  # padded out_proj input dim
         for h in range(H):
             Op[h * hdp : h * hdp + hd, :] = owt[h * hd : (h + 1) * hd, :]
-        to_tt = lambda x: ttnn.from_torch(
-            x, layout=ttnn.TILE_LAYOUT, device=self.device, dtype=_DTYPE
+        wd = ttnn.bfloat8_b if lever("dit_w8") else _DTYPE
+        to_tt = lambda x, d=_DTYPE: ttnn.from_torch(
+            x, layout=ttnn.TILE_LAYOUT, device=self.device, dtype=d
         )
         self.scatter_g = to_tt(Sg)
-        self.out_w_padded = to_tt(Op)
+        self.out_w_padded = to_tt(Op, wd)
         self._Sg = Sg
         self._fold = None  # (qkv_w, qkv_b, g_w) with the head padding folded in, built on first use
 
@@ -401,8 +404,9 @@ class AttentionPairBias(Module):
             kv = W("kv_proj.weight")
             qkv = torch.cat([W("q_proj.weight").t() @ Sg, kv[:d].t() @ Sg, kv[d:].t() @ Sg], dim=1)
             b = torch.cat([W("q_proj.bias").reshape(1, -1) @ Sg, torch.zeros(1, 2 * Sg.shape[1])], dim=1)
-            to_tt = lambda x: ttnn.from_torch(x, layout=ttnn.TILE_LAYOUT, device=self.device, dtype=_DTYPE)
-            self._fold = (to_tt(qkv), to_tt(b), to_tt(W("g_proj.weight").t() @ Sg))
+            wd = ttnn.bfloat8_b if lever("dit_w8") else _DTYPE
+            to_tt = lambda x, d=_DTYPE: ttnn.from_torch(x, layout=ttnn.TILE_LAYOUT, device=self.device, dtype=d)
+            self._fold = (to_tt(qkv, wd), to_tt(b), to_tt(W("g_proj.weight").t() @ Sg, wd))
         return self._fold
 
     def __call__(self, a: ttnn.Tensor, s: ttnn.Tensor, z: ttnn.Tensor, terms=None, key_mask=None) -> ttnn.Tensor:
@@ -421,7 +425,7 @@ class AttentionPairBias(Module):
             # re-assembly. The token axis arrives padded to sdpa32_rows (DiffusionTransformerModel).
             qkv_w, qkv_b, g_w = self._folded()
             qkv = ttnn.unsqueeze(lin(x, qkv_w, qkv_b), 1)
-            g_pad = ttnn.sigmoid(lin(x, g_w))
+            g_pad = lin(x, g_w, activation="sigmoid") if EF2_DIFF_FUSE else ttnn.sigmoid(lin(x, g_w))
             ttnn.deallocate(x)
             B, _, n, w = (int(d) for d in qkv.shape)
             ctx = _sdpa32_fused(qkv, self._pair_bias(z, head_dim, ck, key_mask), head_dim**-0.5, self.num_heads,
@@ -516,8 +520,9 @@ class ConditionedTransitionBlock(Module):
     def __init__(self, state_dict: Weights, compute_kernel_config):
         super().__init__(state_dict, compute_kernel_config)
         self.adaln = AdaLN(self.scope("adaln"), compute_kernel_config)
-        self.swish_w = self.torch_to_tt("lin_swish.weight")
-        self.out_w = self.torch_to_tt("lin_out.weight")
+        wd = ttnn.bfloat8_b if lever("dit_w8") else _DTYPE
+        self.swish_w = self.torch_to_tt("lin_swish.weight", dtype=wd)
+        self.out_w = self.torch_to_tt("lin_out.weight", dtype=wd)
         self.gate_w = self.torch_to_tt("output_gate.weight")
         self.gate_b = self.torch_to_tt("output_gate.bias", transform=_ROW)
 
@@ -567,10 +572,11 @@ class DiffusionTransformerModel(Module):
                     w_sc, b_sc, w_sh = blk.adaln.folded()
                     sw.append(w_sc); sb.append(b_sc); hw.append(w_sh)
                     gw.append(blk.weights[g + "weight"].float().t()); gb.append(blk.weights[g + "bias"].float())
-            up = lambda t: ttnn.from_torch(t.contiguous(), dtype=_DTYPE, layout=ttnn.TILE_LAYOUT,  # noqa: E731
-                                           device=self.device)
-            self._shoist_w = (up(torch.cat(sw, 1)), up(torch.cat(sb).reshape(1, -1)), up(torch.cat(hw, 1)),
-                              up(torch.cat(gw, 1)), up(torch.cat(gb).reshape(1, -1)))
+            wd = ttnn.bfloat8_b if lever("dit_w8") else _DTYPE
+            up = lambda t, d=_DTYPE: ttnn.from_torch(t.contiguous(), dtype=d, layout=ttnn.TILE_LAYOUT,  # noqa: E731
+                                                     device=self.device)
+            self._shoist_w = (up(torch.cat(sw, 1), wd), up(torch.cat(sb).reshape(1, -1)), up(torch.cat(hw, 1), wd),
+                              up(torch.cat(gw, 1), wd), up(torch.cat(gb).reshape(1, -1)))
         w_sc, b_sc, w_sh, w_g, b_g = self._shoist_w
         s_hat = ttnn.layer_norm(s, epsilon=1e-5, compute_kernel_config=self.compute_kernel_config)
         dram = ttnn.DRAM_MEMORY_CONFIG
@@ -1043,9 +1049,10 @@ class SWAAttention(Module):
     def __init__(self, n_heads: int, state_dict: Weights, compute_kernel_config):
         super().__init__(state_dict, compute_kernel_config)
         self.n_heads = n_heads
-        self.qkv_w = self.torch_to_tt("Wqkv.weight")
-        self.gate_w = self.torch_to_tt("gate_proj.weight")
-        self.out_w = self.torch_to_tt("out_proj.weight")
+        wd = ttnn.bfloat8_b if lever("dit_w8") else _DTYPE
+        self.qkv_w = self.torch_to_tt("Wqkv.weight", dtype=wd)
+        self.gate_w = self.torch_to_tt("gate_proj.weight", dtype=wd)
+        self.out_w = self.torch_to_tt("out_proj.weight", dtype=wd)
 
     def __call__(self, x, cos, sin, attn_mask, valid=None):
         ck = self.compute_kernel_config
@@ -1067,7 +1074,7 @@ class SWAAttention(Module):
         # valid atoms via masked 0*inf in later blocks (matches reference out*valid).
         if valid is not None:
             ctx = ttnn.multiply(ctx, valid)
-        gate = ttnn.sigmoid(lin(x, self.gate_w))
+        gate = lin(x, self.gate_w, activation="sigmoid") if EF2_DIFF_FUSE else ttnn.sigmoid(lin(x, self.gate_w))
         ctx = ttnn.multiply(ctx, gate)
         ttnn.deallocate(gate)
         out = lin(ctx, self.out_w)
@@ -1082,11 +1089,12 @@ class SWAAtomBlock(Module):
         super().__init__(state_dict, compute_kernel_config)
         self.adaln_w = self.torch_to_tt("adaln_modulation.1.weight")
         self.attn = SWAAttention(n_heads, self.scope("attn"), compute_kernel_config)
-        self.ffn_up = self.torch_to_tt("ffn.w_up.weight")
+        wd = ttnn.bfloat8_b if lever("dit_w8") else _DTYPE
+        self.ffn_up = self.torch_to_tt("ffn.w_up.weight", dtype=wd)
         h = self.weights["ffn.w_up.weight"].shape[0] // 2
-        self.ffn_up_ab = tuple(self.torch_to_tt("ffn.w_up.weight", lambda w, s=s: w[s].t())
+        self.ffn_up_ab = tuple(self.torch_to_tt("ffn.w_up.weight", lambda w, s=s: w[s].t(), dtype=wd)
                                for s in (slice(0, h), slice(h, None)))
-        self.ffn_down = self.torch_to_tt("ffn.w_down.weight")
+        self.ffn_down = self.torch_to_tt("ffn.w_down.weight", dtype=wd)
         self._mod = None       # cached adaLN modulation chunks (see __call__)
         self._mod_src = None   # identity of the conditioning c_l they were built from
 
@@ -1119,18 +1127,24 @@ class SWAAtomBlock(Module):
 
         attn_in = self._modulate(x, ca, sa)
         attn_out = self.attn(attn_in, cos, sin, attn_mask, valid)
-        x = ttnn.add(x, ttnn.multiply(ga, attn_out))
+        x = ttnn.addcmul(x, ga, attn_out, value=1.0) if EF2_DIFF_FUSE else ttnn.add(x, ttnn.multiply(ga, attn_out))
         ttnn.deallocate(attn_out)
 
         ffn_in = self._modulate(x, cf, sf)
-        if gate(ATOM_FFN_SPLIT, "ef2_atom_ffn_split"):
-            h1, h2 = (lin(ffn_in, w) for w in self.ffn_up_ab)
+        if EF2_DIFF_FUSE and gate(ATOM_FFN_SPLIT, "ef2_atom_ffn_split"):
+            h1 = lin(ffn_in, self.ffn_up_ab[0], activation="silu")
+            h2 = lin(ffn_in, self.ffn_up_ab[1])
+            ttnn.deallocate(ffn_in)
+            ffn_out = lin(ttnn.multiply(h1, h2), self.ffn_down)
         else:
-            h1, h2 = ttnn.chunk(lin(ffn_in, self.ffn_up), 2, dim=-1)
-        ttnn.deallocate(ffn_in)
-        ffn_out = lin(ttnn.multiply(ttnn.silu(h1), h2), self.ffn_down)
+            if gate(ATOM_FFN_SPLIT, "ef2_atom_ffn_split"):
+                h1, h2 = (lin(ffn_in, w) for w in self.ffn_up_ab)
+            else:
+                h1, h2 = ttnn.chunk(lin(ffn_in, self.ffn_up), 2, dim=-1)
+            ttnn.deallocate(ffn_in)
+            ffn_out = lin(ttnn.multiply(ttnn.silu(h1), h2), self.ffn_down)
         ttnn.deallocate(h1); ttnn.deallocate(h2)
-        x = ttnn.add(x, ttnn.multiply(gf, ffn_out))
+        x = ttnn.addcmul(x, gf, ffn_out, value=1.0) if EF2_DIFF_FUSE else ttnn.add(x, ttnn.multiply(gf, ffn_out))
         ttnn.deallocate(ffn_out)
         return x
 
@@ -1251,11 +1265,12 @@ class DiffusionModuleModel(Module):
     def __init__(self, state_dict: Weights, compute_kernel_config):
         super().__init__(state_dict, compute_kernel_config)
         ck = compute_kernel_config
+        ck_dit = _with_fidelity(ck, "hifi2") if lever("dit_hifi2") else ck
         self.conditioning = DiffusionConditioningModel(self.scope("conditioning"), ck)
-        self.atom_encoder = AtomEncoder(4, 3, self.scope("atom_encoder"), ck)
-        self.atom_decoder = AtomDecoder(4, 3, self.scope("atom_decoder"), ck)
+        self.atom_encoder = AtomEncoder(4, 3, self.scope("atom_encoder"), ck_dit)
+        self.atom_decoder = AtomDecoder(4, 3, self.scope("atom_decoder"), ck_dit)
         self.token_transformer = DiffusionTransformerModel(
-            16, 12, self.scope("token_transformer"), ck,
+            16, 12, self.scope("token_transformer"), ck_dit,
             accurate_softmax=accurate_softmax_site("esmfold2.token_transformer"))
         self.s_step_norm_w = self.torch_to_tt("s_step_norm.weight")
         self.s_step_norm_b = self.torch_to_tt("s_step_norm.bias")
