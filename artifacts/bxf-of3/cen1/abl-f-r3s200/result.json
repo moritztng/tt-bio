@@ -1,0 +1,311 @@
+{
+ "label": "abl-f-r3s200",
+ "model": "openfold3",
+ "tree": "/home/ttuser/.coworker/wt/bxf-of3",
+ "size": 512,
+ "target": "cdk2x2",
+ "census": false,
+ "fast": true,
+ "write_pae": false,
+ "trace": null,
+ "ab_trace": false,
+ "ab_attr": null,
+ "ab_lever": null,
+ "ttnn": "0.68.0",
+ "host": "tt-quietbox2",
+ "card": "2",
+ "grid": [
+  11,
+  10
+ ],
+ "recycling_steps": 3,
+ "sampling_steps": 200,
+ "samples": 1,
+ "flags": {
+  "ADALN_S_HOIST": true,
+  "FP32_SOFTMAX_BIAS_HOIST": true,
+  "TRIMUL_TAIL_F1": true,
+  "TRANSPOSE_L1_HEADROOM": 1.25
+ },
+ "started": "2026-12-18T04:05:35+0000",
+ "loadavg": [
+  "9.75",
+  "7.06",
+  "6.88"
+ ],
+ "folds": [
+  {
+   "tag": "warm0",
+   "fold_s": 7.253,
+   "plddt": 0.654927,
+   "conf": {
+    "confidence_score": 0.615461,
+    "ptm": 0.457596,
+    "iptm": 0.0,
+    "complex_plddt": 0.654927
+   },
+   "n_tokens": 512,
+   "n_atoms": 4116,
+   "cif_sha256": {
+    "cdk2x2_512.cif": "d4d01553aeaeaf6b"
+   },
+   "loadavg": [
+    "9.39",
+    "7.15",
+    "6.92"
+   ],
+   "aiclk": {
+    "median": 1337,
+    "min": 1300,
+    "max": 1350,
+    "n": 6
+   }
+  },
+  {
+   "tag": "warm1",
+   "fold_s": 7.141,
+   "plddt": 0.654927,
+   "conf": {
+    "confidence_score": 0.615461,
+    "ptm": 0.457596,
+    "iptm": 0.0,
+    "complex_plddt": 0.654927
+   },
+   "n_tokens": 512,
+   "n_atoms": 4116,
+   "cif_sha256": {
+    "cdk2x2_512.cif": "d4d01553aeaeaf6b"
+   },
+   "loadavg": [
+    "8.88",
+    "7.11",
+    "6.91"
+   ],
+   "aiclk": {
+    "median": 1331,
+    "min": 1300,
+    "max": 1350,
+    "n": 6
+   }
+  },
+  {
+   "tag": "warm2",
+   "fold_s": 8.204,
+   "plddt": 0.654927,
+   "conf": {
+    "confidence_score": 0.615461,
+    "ptm": 0.457596,
+    "iptm": 0.0,
+    "complex_plddt": 0.654927
+   },
+   "n_tokens": 512,
+   "n_atoms": 4116,
+   "cif_sha256": {
+    "cdk2x2_512.cif": "d4d01553aeaeaf6b"
+   },
+   "loadavg": [
+    "8.65",
+    "7.09",
+    "6.90"
+   ],
+   "aiclk": {
+    "median": 1350,
+    "min": 1306,
+    "max": 1350,
+    "n": 7
+   }
+  }
+ ],
+ "cold": {
+  "tag": "cold",
+  "fold_s": 12.618,
+  "plddt": 0.654927,
+  "conf": {
+   "confidence_score": 0.615461,
+   "ptm": 0.457596,
+   "iptm": 0.0,
+   "complex_plddt": 0.654927
+  },
+  "n_tokens": 512,
+  "n_atoms": 4116,
+  "cif_sha256": {
+   "cdk2x2_512.cif": "d4d01553aeaeaf6b"
+  },
+  "loadavg": [
+   "9.51",
+   "7.13",
+   "6.91"
+  ],
+  "aiclk": {
+   "median": 1350,
+   "min": 1306,
+   "max": 1350,
+   "n": 11
+  }
+ },
+ "trace_region_bytes": 67108864,
+ "median_s": 7.253,
+ "spread_s": 1.063,
+ "aiclk_mhz": 1337,
+ "aiclk_min": 1300,
+ "reach": {
+  "adaln_calls": 0,
+  "adaln_with_s_terms": 0,
+  "adaln_s_terms_calls": 0
+ },
+ "kernels": {
+  "triatt_sdpa": {
+   "fwd": {
+    "served": 1760,
+    "declined": 0
+   },
+   "pm_over_l1": []
+  },
+  "trimul_tail": {
+   "fwd": {
+    "served": 0,
+    "declined": 0
+   },
+   "rejects": {
+    "('t1:key=2x4x2', '1x512x512x64')": 64,
+    "('t2:key=2x2', '1x512x512x64')": 64
+   }
+  },
+  "reblock_permute": {
+   "fwd": {
+    "served": 0,
+    "declined": 0
+   },
+   "back": {
+    "served": 96,
+    "declined": 0
+   },
+   "gated": {
+    "served": 128,
+    "declined": 0
+   }
+  },
+  "rfd3_bias": {
+   "fwd": {
+    "served": 0,
+    "declined": 0
+   }
+  },
+  "triatt_ln": {
+   "fwd": {
+    "served": 2512,
+    "declined": 0
+   }
+  }
+ },
+ "trimul_routes": {
+  "gated-move|defer": 64,
+  "t1|defer": 1696
+ },
+ "bmm_res": [
+  1760,
+  0
+ ],
+ "trimul_gout": {
+  "stats": [
+   1760,
+   0
+  ],
+  "rejects": {}
+ },
+ "trimul_tail_sub": {
+  "GIN_MOVE_STATS": [
+   0,
+   0
+  ],
+  "RES_STATS": [
+   0,
+   0
+  ],
+  "T1_STATS": [
+   1696,
+   64
+  ],
+  "T2_STATS": [
+   0,
+   64
+  ],
+  "T2CM_STATS": [
+   1664,
+   0
+  ],
+  "MASK_STATS": [
+   0
+  ]
+ },
+ "latches": {
+  "l1_out": {
+   "served": 160,
+   "refused": 0,
+   "blocked": 0,
+   "declined": 0,
+   "why": []
+  },
+  "transpose_l1": {
+   "served": 80,
+   "refused": 0,
+   "blocked": 0,
+   "declined": 0,
+   "why": []
+  },
+  "bmm_cfg": {
+   "served": 1536,
+   "refused": 0,
+   "blocked": 0,
+   "declined": 0,
+   "why": []
+  },
+  "dit_l1": {
+   "served": 8,
+   "refused": 0,
+   "blocked": 0,
+   "declined": 0,
+   "why": []
+  }
+ },
+ "thresholds": {
+  "_IS_SMALL_GRID": false,
+  "SEQ_LEN_MORE_CHUNKING": 1536,
+  "TRANSITION_BATCH_CHUNKING_THRESHOLD": 1024,
+  "TRANSITION_W_CHUNKING_THRESHOLD": 1024,
+  "TRIANGLE_ATT_CHUNK_SIZE_FAST": 1024,
+  "TRANSITION_W_CHUNK_SIZE": 1024,
+  "TRIANGLE_MULT_L1_MAX_SEQ_FAST": 640,
+  "TRIANGLE_MULT_L1_MAX_SEQ": 352,
+  "SMALL_GRID_SEQ_TILE": 0,
+  "SMALL_GRID_PAIR_TILE_AREA": 0,
+  "SDPA_CHUNK_MAX": 256,
+  "PAIRFORMER_PAD_MULTIPLE": 32,
+  "TRIANGLE_MULT_CHUNK_SIZE": 32
+ },
+ "fp32_softmax_stats": {
+  "calls": 0,
+  "blocked": 0,
+  "blocks": 0,
+  "fused": 0,
+  "unfused": 0,
+  "l1": 0,
+  "l1_blocks": 0,
+  "l1_refused": 0,
+  "l1_cores": 0,
+  "l1_free_retired": 0,
+  "l1_free_walked": 0,
+  "l1_padded_diverged": 0,
+  "dram_narrowed": 0
+ },
+ "addcmul_at_stats": [
+  0,
+  0
+ ],
+ "atom_l1_stats": [
+  16,
+  0
+ ],
+ "fp32_softmax_l1_row_caps": {},
+ "transpose_l1_refused_keys": []
+}
