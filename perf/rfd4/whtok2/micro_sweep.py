@@ -310,63 +310,76 @@ def _sweep_linear(dev, B: int, N: int, K: int, Out: int, *, w_dtype_name: str, f
 
 def _bench_non_linear(dev, grid_xy):
     from tt_bio.rfd4 import attn_fused as AF
+    from tt_bio.rfd4 import rope_qkv_fused as RQ
+    from tt_bio.rfd4 import swiglu_fused as SG
+    from tt_bio.rfd4 import gate_res_fused as GR
     from tt_bio import rms_adaln as RA
     from tt_bio import dit_pair_bias as DPB
     from tt_bio.rfd4 import trunk_bias_fused as TBF
 
     out = {}
-
-    # 1. rfd4_attn at 336 in 352 b4: unmasked vs HAS_MASK=1 (4D DRAM) vs HAS_MASK=2 (tail_valid=16)
-    B, N, real, H, D = 4, 352, 336, 16, 48
-    scale = D ** -0.5
     g = torch.Generator().manual_seed(7)
-    qh = torch.randn(B, N, H * D, generator=g, dtype=torch.bfloat16)
-    kh = torch.randn(B, N, H * D, generator=g, dtype=torch.bfloat16)
-    vh = torch.randn(B, N, H * D, generator=g, dtype=torch.bfloat16)
-    bh = torch.randn(B, H, N, N, generator=g, dtype=torch.bfloat16) * 0.5
+
+    # 1. rfd4_attn at 336 in 352 b4 (H=12, D=64) AND 128 b8
+    H, D = 12, 64
+    scale = D ** -0.5
+    for tag, B, N, real in (("336b4", 4, 352, 336), ("128b8", 8, 128, 128)):
+        qh = torch.randn(B, N, H * D, generator=g, dtype=torch.bfloat16)
+        kh = torch.randn(B, N, H * D, generator=g, dtype=torch.bfloat16)
+        vh = torch.randn(B, N, H * D, generator=g, dtype=torch.bfloat16)
+        bh = torch.randn(B, H, N, N, generator=g, dtype=torch.bfloat16) * 0.5
+        q = ttnn.from_torch(qh, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        k = ttnn.from_torch(kh, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        v = ttnn.from_torch(vh, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        b = ttnn.from_torch(bh, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        if real < N:
+            m1d = torch.zeros(B, N, dtype=torch.float32)
+            m1d[:, :real] = 1.0
+            mpair = (m1d[:, :, None] * m1d[:, None, :]).bool()
+            am_h = torch.where(mpair, 0.0, -1e4)[:, None].to(torch.bfloat16)
+            am_scaled_h = (am_h.float() * (D ** 0.5)).to(torch.bfloat16)
+            bh_masked = (bh.float() + am_scaled_h.float()).to(torch.bfloat16)
+            bm = ttnn.from_torch(bh_masked, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+            am = ttnn.from_torch(am_h, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+            ref_t = AF.pair_bias_attn_fwd(q, k, v, bm, n_heads=H, scale=scale, out_dtype=ttnn.bfloat16, attn_mask=None)
+            _sync(dev)
+            ref_h = ttnn.to_torch(ref_t).double()
+            _free(ref_t)
+            o_m1 = AF.pair_bias_attn_fwd(q, k, v, b, n_heads=H, scale=scale, out_dtype=ttnn.bfloat16, attn_mask=am)
+            o_m2 = AF.pair_bias_attn_fwd(q, k, v, b, n_heads=H, scale=scale, out_dtype=ttnn.bfloat16, attn_mask=real % 32)
+            _sync(dev)
+            err_m1 = _err(o_m1, ref_h, slice_real=real)
+            err_m2 = _err(o_m2, ref_h, slice_real=real)
+            _free((o_m1, o_m2))
+            u0, _ = _time_op(dev, lambda: AF.pair_bias_attn_fwd(q, k, v, bm, n_heads=H, scale=scale, out_dtype=ttnn.bfloat16, attn_mask=None))
+            u1, _ = _time_op(dev, lambda: AF.pair_bias_attn_fwd(q, k, v, b, n_heads=H, scale=scale, out_dtype=ttnn.bfloat16, attn_mask=am))
+            u2, _ = _time_op(dev, lambda: AF.pair_bias_attn_fwd(q, k, v, b, n_heads=H, scale=scale, out_dtype=ttnn.bfloat16, attn_mask=real % 32))
+            out[f"rfd4_attn_{tag}"] = {
+                "unmasked_blk4_us": u0, "unmasked_42_ms": round(u0 * 42 / 1000, 3),
+                "mask_4d_us": u1, "mask_4d_42_ms": round(u1 * 42 / 1000, 3), "mask_4d_err_real": err_m1,
+                "mask_tail_us": u2, "mask_tail_42_ms": round(u2 * 42 / 1000, 3), "mask_tail_err_real": err_m2,
+            }
+            _free((bm, am))
+        else:
+            u0, _ = _time_op(dev, lambda: AF.pair_bias_attn_fwd(q, k, v, b, n_heads=H, scale=scale, out_dtype=ttnn.bfloat16, attn_mask=None))
+            out[f"rfd4_attn_{tag}"] = {
+                "unmasked_blk4_us": u0, "unmasked_42_ms": round(u0 * 42 / 1000, 3),
+            }
+        _free((q, k, v, b))
+
+    # 2. bias_read at 336 in 352 b4: dit_pair_bias.rms_pair_bias vs trunk_bias_fused.group_biases
+    B, N, real = 4, 352, 336
     m1d = torch.zeros(B, N, dtype=torch.float32)
     m1d[:, :real] = 1.0
     mpair = (m1d[:, :, None] * m1d[:, None, :]).bool()
     am_h = torch.where(mpair, 0.0, -1e4)[:, None].to(torch.bfloat16)
     am_scaled_h = (am_h.float() * (D ** 0.5)).to(torch.bfloat16)
-    bh_masked = (bh.float() + am_scaled_h.float()).to(torch.bfloat16)
-
-    q = ttnn.from_torch(qh, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-    k = ttnn.from_torch(kh, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-    v = ttnn.from_torch(vh, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-    b = ttnn.from_torch(bh, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-    bm = ttnn.from_torch(bh_masked, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-    am = ttnn.from_torch(am_h, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-
-    ref_t = AF.pair_bias_attn_fwd(q, k, v, bm, n_heads=H, scale=scale, out_dtype=ttnn.bfloat16, attn_mask=None)
-    _sync(dev)
-    ref_h = ttnn.to_torch(ref_t).double()
-    _free(ref_t)
-
-    o_m1 = AF.pair_bias_attn_fwd(q, k, v, b, n_heads=H, scale=scale, out_dtype=ttnn.bfloat16, attn_mask=am)
-    o_m2 = AF.pair_bias_attn_fwd(q, k, v, b, n_heads=H, scale=scale, out_dtype=ttnn.bfloat16, attn_mask=real % 32)
-    _sync(dev)
-    err_m1 = _err(o_m1, ref_h, slice_real=real)
-    err_m2 = _err(o_m2, ref_h, slice_real=real)
-    _free((o_m1, o_m2))
-
-    u0, _ = _time_op(dev, lambda: AF.pair_bias_attn_fwd(q, k, v, bm, n_heads=H, scale=scale, out_dtype=ttnn.bfloat16, attn_mask=None))
-    u1, _ = _time_op(dev, lambda: AF.pair_bias_attn_fwd(q, k, v, b, n_heads=H, scale=scale, out_dtype=ttnn.bfloat16, attn_mask=am))
-    u2, _ = _time_op(dev, lambda: AF.pair_bias_attn_fwd(q, k, v, b, n_heads=H, scale=scale, out_dtype=ttnn.bfloat16, attn_mask=real % 32))
-    out["rfd4_attn_336b4"] = {
-        "unmasked_blk4_us": u0, "unmasked_42_ms": round(u0 * 42 / 1000, 3),
-        "mask_4d_us": u1, "mask_4d_42_ms": round(u1 * 42 / 1000, 3), "mask_4d_err_real": err_m1,
-        "mask_tail_us": u2, "mask_tail_42_ms": round(u2 * 42 / 1000, 3), "mask_tail_err_real": err_m2,
-    }
-    _free((q, k, v, b, bm, am))
-
-    # 2. bias_read at 336 in 352 b4: dit_pair_bias.rms_pair_bias vs trunk_bias_fused.group_biases
     zb_h = torch.randn(B, N, N, 128, generator=g, dtype=torch.bfloat16)
-    wt_h = torch.randn(128, 32, generator=g, dtype=torch.bfloat16) * 0.1  # n_out=2, H=16 -> 32
+    wt0 = torch.randn(128, H, generator=g, dtype=torch.bfloat16) * 0.1
+    wt1 = torch.randn(128, H, generator=g, dtype=torch.bfloat16) * 0.1
     zb = ttnn.from_torch(zb_h, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-    # dit_pair_bias expects [n_out*H, 128] or [128, n_out*H]? Check via rms_eligible
-    w_dpb = ttnn.from_torch(wt_h.t().contiguous(), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-    w_tbf = ttnn.from_torch(wt_h, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    w_dpb = DPB.rms_weight([wt0, wt1], dev)
+    w_tbf = ttnn.from_torch(torch.cat([wt0, wt1], dim=1).contiguous(), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev, memory_config=ttnn.DRAM_MEMORY_CONFIG)
     ms_t = ttnn.from_torch(am_scaled_h, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev, memory_config=ttnn.DRAM_MEMORY_CONFIG)
     br = {}
     try:
@@ -390,7 +403,7 @@ def _bench_non_linear(dev, grid_xy):
     out["bias_read_336b4"] = br
     _free((zb, w_dpb, w_tbf, ms_t))
 
-    # 3. rms_adaln vs rms_adaln_packed at 336 b4 AND 128 b8
+    # 3. Remaining non-linear token ops at 336 b4 AND 128 b8
     for tag, (bb, nn_) in (("336b4", (4, 352)), ("128b8", (8, 128))):
         xh = torch.randn(bb, nn_, 768, generator=g, dtype=torch.bfloat16)
         gh = torch.randn(bb, nn_, 768, generator=g, dtype=torch.bfloat16)
@@ -422,7 +435,30 @@ def _bench_non_linear(dev, grid_xy):
             "packed_us": u_pk, "packed_84_ms": round(u_pk * 84 / 1000, 3), "err_pk": e_pk,
             "bit_exact_vs_unpacked": bit_exact_vs_unpacked,
         }
-        _free((xt, gt, bt, gbt))
+
+        # node_norm (rms_norm), gate_res, swiglu_packed, qkv_qk_rms_heads_packed, merge_heads_gate
+        nw = ttnn.from_torch(torch.ones(768, dtype=torch.bfloat16), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        ckc4 = _ckc("hifi4", True)
+        u_rn, _ = _time_op(dev, lambda: ttnn.rms_norm(xt, weight=nw, epsilon=1e-5, compute_kernel_config=ckc4))
+        u_gr, _ = _time_op(dev, lambda: GR.gate_res_fwd(xt, gt, bt, use_sigmoid=True))
+
+        qkv_t = ttnn.from_torch(torch.randn(bb, nn_, 2304, generator=g, dtype=torch.bfloat16), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        qnw = ttnn.from_torch(torch.ones(768, dtype=torch.bfloat16), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        knw = ttnn.from_torch(torch.ones(768, dtype=torch.bfloat16), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        u_qkv, _ = _time_op(dev, lambda: RQ.qkv_qk_rms_heads_packed(qkv_t, qnw, knw, H, 1e-5))
+        oh_t = ttnn.from_torch(torch.randn(bb, H, nn_, D, generator=g, dtype=torch.bfloat16), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        u_mhg, _ = _time_op(dev, lambda: RQ.merge_heads_gate(oh_t, gt, gate_sigmoid=True, out_dtype=ttnn.bfloat16))
+        xg_t = ttnn.from_torch(torch.randn(bb, nn_, 4096, generator=g, dtype=torch.bfloat16), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        u_sg, _ = _time_op(dev, lambda: SG.swiglu_packed(xg_t))
+
+        out[f"other_nl_{tag}"] = {
+            "rms_norm_us": u_rn, "rms_norm_42_ms": round(u_rn * 42 / 1000, 3),
+            "gate_res_us": u_gr, "gate_res_84_ms": round(u_gr * 84 / 1000, 3),
+            "qkv_heads_pk_us": u_qkv, "qkv_heads_pk_42_ms": round(u_qkv * 42 / 1000, 3),
+            "merge_heads_gate_us": u_mhg, "merge_heads_gate_42_ms": round(u_mhg * 42 / 1000, 3),
+            "swiglu_pk_us": u_sg, "swiglu_pk_42_ms": round(u_sg * 42 / 1000, 3),
+        }
+        _free((xt, gt, bt, gbt, nw, qkv_t, qnw, knw, oh_t, xg_t))
 
     return out
 
@@ -444,15 +480,16 @@ def main():
 
         shapes = [
             # (tag, K, Out, w_dtype, fid, bias, act, calls_per_trunk)
-            ("adaln_1_bf16", 256, 768, "bf16", "hifi4", True, "sigmoid", 168),
-            ("adaln_1_bfp8", 256, 768, "bfp8", "hifi2", True, "sigmoid", 168),
+            ("scale_bf16", 256, 768, "bf16", "hifi4", True, None, 84),
             ("adaln_pk_bf16", 256, 1536, "bf16", "hifi4", True, None, 84),
             ("adaln_pk_bfp8", 256, 1536, "bfp8", "hifi2", True, None, 84),
             ("adaln_pk_lofi", 256, 1536, "bfp8", "lofi", True, None, 84),
-            ("attn_768_bfp8", 768, 768, "bfp8", "hifi2", True, None, 210),
-            ("attn_768_lofi", 768, 768, "bfp8", "lofi", True, None, 210),
+            ("attn_768_bfp8", 768, 768, "bfp8", "hifi2", True, None, 84),
+            ("attn_768_lofi", 768, 768, "bfp8", "lofi", True, None, 84),
             ("qkv_2304_bfp8", 768, 2304, "bfp8", "hifi2", True, None, 42),
             ("qkv_2304_lofi", 768, 2304, "bfp8", "lofi", True, None, 42),
+            ("qkvg_3072_bfp8", 768, 3072, "bfp8", "hifi2", True, None, 42),
+            ("qkvg_3072_lofi", 768, 3072, "bfp8", "lofi", True, None, 42),
             ("trans_up_bfp8", 768, 4096, "bfp8", "hifi2", False, None, 42),
             ("trans_up_lofi", 768, 4096, "bfp8", "lofi", False, None, 42),
             ("trans_dn_bfp8", 2048, 768, "bfp8", "hifi2", False, None, 42),
