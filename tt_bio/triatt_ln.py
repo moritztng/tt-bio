@@ -268,7 +268,7 @@ def b8_cols(g, nw, H, gate=False):
     nb = (4 if gate else 3) * H
     if g == 1:
         return [(0, nb, 4 * H + 1)] if nb % 4 == 0 else None
-    if g == 2 and H % 4 == 0 and nw == 2 * H + 1:
+    if g == 2 and (2 * H) % 4 == 0 and (nb - 2 * H) % 4 == 0 and nw == 2 * H + 1:
         return [(0, 2 * H, 2 * H), (2 * H, nb - 2 * H, 4 * H + 1)]
     return None
 
