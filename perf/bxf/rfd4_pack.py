@@ -117,6 +117,11 @@ def main():
                          "engine.auto_width, which prices T1 at the fixed 1 GiB _TRIMUL_INPROJ_FUSED_BYTES "
                          "while _t1_in itself gates on _t1_cap (max(1 GiB, DRAM/3)), so a wider width may "
                          "still keep the fused route. Each leg records whether it did.")
+    ap.add_argument("--width", type=int, default=None,
+                    help="force the sample width (engine.max_parallel_samples) on every leg of a "
+                         "--legs / --lever-legs / --ab-lever run, so a lever is screened at the width "
+                         "measured fastest instead of at engine.auto_width's. --width-legs carries a "
+                         "width per leg and ignores it.")
     ap.add_argument("--lever-legs", default=None,
                     help="screen several levers in ONE process at --pack: legs separated by ;, a stack "
                          "inside a leg by , . Leg 0 is the default set. One engine build and one "
@@ -258,9 +263,10 @@ def main():
         return row, paths
 
     def leg_width(tag):
-        """The sample width a `--width-legs` leg asks for; None (the engine's own) everywhere else."""
+        """The sample width a leg asks for: the one its `--width-legs` tag names, else `--width`,
+        else None, which leaves the engine its own `auto_width`."""
         if not a.width_legs or not tag.startswith("w"):
-            return None
+            return a.width
         return None if tag == "wauto" else int(tag[1:])
 
     for tag, per_call, hoc, extra in legs:               # one warm-up a leg pays its compile
