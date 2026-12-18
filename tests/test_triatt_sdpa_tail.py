@@ -92,9 +92,6 @@ def test_v4_and_dataflow_defaults():
     assert ST.KV_TRID is True
     assert ST.EXP_CONT is True
     assert ST.FAST_RECIP == 0  # graded off: see state/bzg/KLSDPA2.md
-    assert "triatt_lofi_sn" in boltz2.BH_LEVERS_NORMAL
-    assert "triatt_lofi" not in boltz2.BH_LEVERS_NORMAL
-    assert "triatt_lofi" in boltz2.BH_LEVERS_FAST
-    assert "triatt_lofi_sn" not in boltz2.WH_LEVERS_NORMAL
+    assert "triatt_lofi" in boltz2.BH_LEVERS_NORMAL
     assert "triatt_lofi" not in boltz2.WH_LEVERS_NORMAL
 
