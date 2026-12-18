@@ -76,3 +76,22 @@ def test_adaln_sig_w_is_bit_exact_against_separate_sigmoid(b, n, c, offs):
     got = LS.adaln(da, (dsc, o_sc, c, None), (dsh, o_sh, c, None), EPS, sig_w=True)
     assert ref is not None and got is not None
     assert torch.equal(ttnn.to_torch(got), ttnn.to_torch(ref))
+
+
+def test_adaln_l1_fast_is_bit_exact_against_dram_default():
+    dev = T.get_device()
+    g = torch.Generator().manual_seed(999)
+    a = (torch.randn(1, 512, 768, generator=g) * 3 + torch.randn(1, 1, 768, generator=g)).to(torch.bfloat16)
+    raw_sc = (torch.randn(1, 512, 4 * 768, generator=g) * 4).to(torch.bfloat16)
+    sh = (torch.randn(1, 512, 4 * 768, generator=g) / 2).to(torch.bfloat16)
+    da_d = _dev(a, dev)
+    da_l = ttnn.from_torch(a.contiguous(), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev,
+                           memory_config=ttnn.L1_MEMORY_CONFIG)
+    dsc, dsh = _dev(raw_sc, dev), _dev(sh, dev)
+    assert LS.can_adaln(da_l)
+    ref = LS.adaln(da_d, (dsc, 768, 768, None), (dsh, 0, 768, None), EPS, sig_w=True)
+    got = LS.adaln(da_l, (dsc, 768, 768, None), (dsh, 0, 768, None), EPS, sig_w=True,
+                   memory_config=ttnn.L1_MEMORY_CONFIG, fast=True)
+    assert ref is not None and got is not None
+    assert got.memory_config() == ttnn.L1_MEMORY_CONFIG
+    assert torch.equal(ttnn.to_torch(got), ttnn.to_torch(ref))

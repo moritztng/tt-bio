@@ -781,7 +781,11 @@ WH_FAST_LEVERS = (FAST_LEVERS | {"trimul_t1_c384", "ws_resid2", "trimul_t1w8", "
 # [-0.0004, +0.0019], pLDDT +0.0002 [-0.0004, +0.0009], ipTM +0.0085, docking 25/44 -> 26/44.
 BH_X8_F = (WH_X8 | {"trimul_t1g8", "apb_sdpa", "apb_qkvf", "dit_fc123g", "dit_mask8", "dit_shoist_mm", "dit_step_mm",
                     "dit_lean", "dit_mmgate", "dit_gres", "atom_ws", "atom_gres", "atom_kvcat"})
-BH_FAST_LEVERS = (WH_FAST_LEVERS - WH_X8 - WH_FAST_S2 - WH_PVD_F) | WS_FAST | {"ws_lofi", "trimul_bres_bh"} | BH_DIT | BH_TRUNK | BH_X8_F
+# Blackhole fast also takes trimul_t1_c512, which normal has carried since 2026-11-11 (above). Without it OpenDDE v2's
+# c_z 512 pair declines T1 on every call under --fast (T1_STATS 0 served / 5480 declined, cdk2x2 512) and falls back
+# to the unfused gated path: fast read 55.1 s against normal's 41.8 s (qb1 card 0, 2026-12-18). No-op at c_z 384.
+BH_FAST_LEVERS = ((WH_FAST_LEVERS - WH_X8 - WH_FAST_S2 - WH_PVD_F) | WS_FAST | {"ws_lofi", "trimul_bres_bh", "trimul_t1_c512"}
+                  | BH_DIT | BH_TRUNK | BH_X8_F)
 # Wormhole fast writes triangle attention's q, k, v and gate bfp8 out of the fused LayerNorm (protenix.TRIATT_LN_B8_FAST),
 # now that the kernel does it on OpenDDE's two column groups. At fast's HiFi2 trunk the bf16 write was the cost: 640 x
 # c384 15.76 -> 11.05 ms per call (1000 MHz, spd-m-opendde lbg). Galaxy chip, separate-process ABBA, 2 warm folds per
