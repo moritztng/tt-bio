@@ -932,7 +932,7 @@ T2_PSIG = 0
 T2_PSIG_FIRST = None              # tri-state: None = auto on BH when T2_PSIG is on, True/False = force
 T2_LN_BATCH = None                # tri-state: None = auto on BH (kt <= 4, fits L1), True/False = force
 T2_LN_BLK = 1                     # channel tiles per DST acquire in T2's ln_prologue (1 or 4, bit-identical)
-T2_LN_FUSED = False               # fuse var+eps+rsqrt and in-DEST Phase 4 (*rstd*gamma+beta) in T2's LayerNorm
+T2_LN_FUSED = env_flag("TT_BIO_T2_LN_FUSED", False)  # fuse var+eps+rsqrt and in-DEST Phase 4 (*rstd*gamma+beta) in T2's LayerNorm
 T2_XPACE = None                   # tri-state: None = auto on BH (4 for L1 x), int = force (0 = off)
 T2_GPACE = None                   # tri-state: None = auto on BH (1 plain / 2 psig or bfp8 g), int = force
 T2_WPACE = None                   # tri-state: None = auto on BH under LUT2 bfp8 g (4), int = force
@@ -1106,12 +1106,15 @@ def _t2_mcast(kt, nt, gate, extra, grid, rows):
 # (16, 16); the LayerNorm and epilogue multiplies keep the caller's fidelity (compute_ln.cpp T2_MM_FID). T2_HIFI2 forces
 # it on for the benches.
 T2_HIFI2 = False
+T2_LOFI = env_flag("TT_BIO_T2_LOFI", False)
 T2_HIFI2_KEYS = {(8, 12), (16, 16)}
 
 
 def t2_mm_fid(kt, nt, gate):
     """The p GEMM's own fidelity when it is not the caller's, else None."""
     from .tenstorrent import hifi2_allowed
+    if T2_LOFI and not gate:
+        return ttnn.MathFidelity.LoFi
     if T2_HIFI2 and not gate:
         return ttnn.MathFidelity.HiFi2
     on = _lever("trimul_tail_hifi2") and hifi2_allowed()  # HiFi2 here hangs Wormhole chips
@@ -1697,7 +1700,7 @@ T2PK_WHY = {}
 T2PK_IN = 2
 # Bench knobs: force T2PK's Mb (None = largest fitting of (block[0], 1)) or T2's matmul subblock width SBW (None = block[4]).
 T2PK_MB = None
-T2_SBW = None
+T2_SBW = int(os.environ["TT_BIO_T2_SBW"]) if os.environ.get("TT_BIO_T2_SBW") else None
 
 
 def _t2pk_cb_bytes(kt, nt, Mb, xdt, gdt, zdt, psig=0, ln_batch=False, stats=False, pk_in=None):
@@ -2128,10 +2131,12 @@ T1_DBL_OUT = False                # A/B knob: double-buffer c_2 / c_21 under T1_
 T1_RR = False                     # A/B knob: round-robin unit assignment across cores (breaks DRAM bank lockstep)
 T1_Q_ORDER = 0                    # A/B knob: channel-tile order (0=seq, 1=R:a/W:b, 2=alternating aa/bb)
 T1_DIRECT_L1_A = False            # A/B knob: bypass local gather for L1-resident a
-T1_LN_BATCH = False               # A/B knob: stage-major batched LayerNorm in T1 (False/0, True, or 2/4 rows)
-T1_LN_FUSED = False               # fuse var+eps+rsqrt and in-DEST affine (*rstd*gamma+beta) in T1 LayerNorm
+T1_LN_BATCH = (int(os.environ["TT_BIO_T1_LN_BATCH"]) if os.environ.get("TT_BIO_T1_LN_BATCH", "").isdigit()
+               else env_flag("TT_BIO_T1_LN_BATCH", False))  # A/B knob: stage-major batched LayerNorm in T1 (False/0, True, or 2/4 rows)
+T1_LN_FUSED = env_flag("TT_BIO_T1_LN_FUSED", False)  # fuse var+eps+rsqrt and in-DEST affine (*rstd*gamma+beta) in T1 LayerNorm
+T1_LN_HIFI4 = env_flag("TT_BIO_T1_LN_HIFI4", False)  # keep T1 LayerNorm at HiFi4 when T1 GEMMs run at LoFi/HiFi2
 T1_H_OUTER = False                # A/B knob: decode unit h outer (u -> b, h, xt, yt) for collision-free rr
-T1_GATH_WR = False                # A/B knob: dual-cmd-buf non-posted TRID=1 local L1 write gather
+T1_GATH_WR = env_flag("TT_BIO_T1_GATH_WR", False)    # A/B knob: dual-cmd-buf non-posted TRID=1 local L1 write gather
 T1_B8 = 0                         # bench knob: a and b as bfp8 (lever trimul_t1b8 in a model)
 T1_C256 = 0                       # bench knob: the c_z 256 / 384 plans without their levers
 # Output tiles T1's writer gathers per read barrier (a divisor of 32) by plan key, where L1 holds the staging
@@ -2603,6 +2608,8 @@ def _build_t1(x, ln_w, ln_b, wpT, wgT, wgo, outs, grid, ckc, mask, eps, il, nb, 
     if T1_LN_FUSED and ln1 != 2:
         abl.append(("T1_LN_FUSED", "1"))
         abl.append(("T1_LN_EPS", f"0x{eps_bits:08x}u"))
+    if T1_LN_HIFI4:
+        abl.append(("LN_FIDELITY", "MathFidelity::HiFi4"))
     if opt_ho:
         abl.append(("T1_H_OUTER", "1"))
     if opt_gwr:
@@ -2829,7 +2836,7 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
            tuple(str(c) for c in ckc), mask is not None, float(eps), sp_sig, RNE, nb,
            T1_RB, T1_SBW, T1_ABL, _t1_psig(), bool(T1_PSIG_FIRST), t1_opts,
            b8, il, w8, split, mcast, g8, gm, fg,
-           T1_LN_BLK, bool(T1_LN_FUSED), pair, stats is not None, T1_STATS_RND)
+           T1_LN_BLK, bool(T1_LN_FUSED), bool(T1_LN_HIFI4), pair, stats is not None, T1_STATS_RND)
     lay = t1_layout(pkey, w8, not pair and (T1_LNPASS or _lever("trimul_t1_lnpass")), il, mask is not None, nb,
                     None if pair else t1_regroup(pkey, w8, il, mask is not None, nb))
     if T1_NOG:

@@ -2223,7 +2223,7 @@ def seq_linear(
     if not _seq_mm.SEQ_MM_ENABLED:
         return None
 
-    import sys as _sys; ag = _sys.modules["tt_bio.autograd"]
+    from .. import autograd as ag
     from .. import tenstorrent as TT
 
     tx, tw = ag._wrap(x), ag._wrap(w)
