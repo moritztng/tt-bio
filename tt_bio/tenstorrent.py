@@ -12989,7 +12989,7 @@ class TriangleMultiplication(Module):
                             # Outgoing (TA=0): depth=2, a_depth=1 fits 565 KB <= 602 KB.
                             # Incoming (TA=1): depth=1, a_depth=2, ag=4 pipelines reader + transpose_wh.
                             if b_chunk.dtype == ttnn.bfloat8_b:
-                                sp, dep, ad, ag, bud = ((1, 1, 1, 4, live_free) if defer_a
+                                sp, dep, ad, ag, bud = ((1, 1, 2, 4, live_free) if defer_a
                                                         else (1, 1, 2, 0, live_free))
                             else:
                                 sp, dep, ad, ag, bud = ((2, 1, 2, 4, min(580 * 1024, live_free)) if defer_a

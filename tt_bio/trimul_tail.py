@@ -2580,12 +2580,10 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
         # and no gather masking, so there is nothing in it for an accuracy grade to catch.
         want_b8b = bool(T1_B8_B or _lever("trimul_t1_b8b"))
         if want_b8b:
-            if T1_B8_B == 16:
-                cands = [(16, 8, True, 0, "b8b"), (8, 4, False, 0, "b8b")]
-            elif T1_B8_B == 8:
-                cands = [(8, 4, False, 0, "b8b"), (16, 8, True, 0, "b8b")]
+            if T1_B8_B == 8:
+                cands = [(8, 4, False, 0, "b8b"), (16, 16, True, 0, "b8b"), (16, 8, True, 0, "b8b")]
             else:
-                cands = [(8, 4, False, 0, "b8b"), (16, 8, True, 0, "b8b")]
+                cands = [(16, 16, True, 0, "b8b"), (16, 8, True, 0, "b8b"), (8, 4, False, 0, "b8b")]
         elif T1_ROWS:
             cands = [(min(il, T1_ROWS), _t1_nb_pref(pkey) if T1_NB else 32, bool(T1_RR), int(T1_ZIL), False)]
         elif sp_sig == 2 and not g8 and _lever("trimul_t1_hrr"):
