@@ -48,7 +48,8 @@ def main():
 
     fixdir = tree / "perf" / "size512" / "fixtures"
     tgt, a3m = fixdir / f"{a.target}_{a.size}.yaml", fixdir / f"{a.target}_{a.size}.a3m"
-    msa_dir = tree / f".msa_xmodel_mol1_{a.size}"
+    _c = os.environ.get("TT_VISIBLE_DEVICES", "0").replace(",", "_")
+    msa_dir = tree / f".msa_xmodel_mol1_{a.size}_c{_c}"
     one_fold, meta, state = B.build_fold("mol1", msa_dir, tgt, a3m, fast=a.fast, instrument=False)[:3]
     m = state.model
     dev = m.diffusion.dev

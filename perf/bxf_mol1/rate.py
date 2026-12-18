@@ -101,7 +101,8 @@ def main() -> int:
 
     fixdir = REPO / "perf" / "size512" / "fixtures"
     tgt, a3m = fixdir / f"{a.target}_{a.size}.yaml", fixdir / f"{a.target}_{a.size}.a3m"
-    msa_dir = REPO / f".msa_rate_{a.model}_{a.size}"
+    _c = os.environ.get("TT_VISIBLE_DEVICES", "0").replace(",", "_")
+    msa_dir = REPO / f".msa_rate_{a.model}_{a.size}_c{_c}"
 
     t_load = time.perf_counter()
     _one_fold, meta, state = B.build_fold(a.model, msa_dir, tgt, a3m, fast=a.fast)[:3]
