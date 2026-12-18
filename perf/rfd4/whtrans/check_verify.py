@@ -18,7 +18,7 @@ sys.path.insert(0, str(WT / "perf/rfd4"))
 import geometry  # noqa: E402
 
 BOX = os.environ.get("BOX", "ubuntu@172.16.102.108")
-REMOTE = "spd/rfn-wh-transition/out/ver"
+REMOTE = os.environ.get("REMOTE", "spd/rfn-wh-transition/out/ver")
 TAGS = (
     "b1-base", "b1-fast", "b1-lofi",
     "xchip-fast", "xchip-lofi",
@@ -27,11 +27,14 @@ TAGS = (
 )
 
 
-def pull(work: pathlib.Path) -> list[str]:
+def pull(work: pathlib.Path, force: bool = False) -> list[str]:
     done = []
     for tag in TAGS:
         dst = work / "ver" / tag
         dst.mkdir(parents=True, exist_ok=True)
+        if not force and (dst / "done").exists():
+            done.append(tag)
+            continue
         r = subprocess.run(
             ["rsync", "-a", "--prune-empty-dirs", "--include=*/", "--include=*.cif",
              "--include=runs.jsonl", "--include=done", "--include=chip", "--exclude=*",
