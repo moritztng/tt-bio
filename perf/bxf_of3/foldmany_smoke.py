@@ -89,6 +89,11 @@ def main():
 
     x0, x1 = many[0].samples[0], many[1].samples[0]
     xs = single.samples[0]
+    # The bar is written in aligned Angstrom (0.60 A kill bar at 512 aa, 1.84 A seed floor), so
+    # the unaligned max coordinate difference below is reported beside it and not instead of it:
+    # it counts the global rotation the rollout's own augmentation leaves in the frame.
+    from tt_bio.openfold3_fold import kabsch_rmsd
+    aligned = float(kabsch_rmsd(x0.double(), xs.double()))
     out = {"fast": a.fast, "steps": steps, "seed": seed,
            # No clock is sampled here and these walls are not paired: they say the batched
            # path RAN, nothing about how fast it is. The width curve is the timing instrument.
@@ -96,6 +101,7 @@ def main():
            "many_s_indicative": round(t_many, 4),
            "member_vs_member_max_A": float((x0 - x1).abs().max()),
            "member0_vs_single_max_A": float((x0 - xs).abs().max()),
+           "member0_vs_single_aligned_rmsd_A": round(aligned, 4),
            "plddt_single": plddt(single),
            "plddt_members": [plddt(r) for r in many]}
     a.out.parent.mkdir(parents=True, exist_ok=True)
