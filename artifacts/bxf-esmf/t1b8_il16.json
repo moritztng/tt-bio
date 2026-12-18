@@ -1,0 +1,59 @@
+{
+ "key": "(8, 16, 8)",
+ "N": 512,
+ "C": 256,
+ "arch": "Arch.BLACKHOLE",
+ "arms": {
+  "bf16": {
+   "wall_s": 2.1368,
+   "a_dtype": "DataType.BFLOAT16",
+   "b_dtype": "DataType.BFLOAT16",
+   "g_dtype": "DataType.BFLOAT16",
+   "rel_rms_vs_fp64": {
+    "a": 0.0035779132297726595,
+    "b": 0.003580029155283807,
+    "g": 0.0025879505482547084
+   },
+   "finite": true
+  },
+  "b8_decline": {
+   "wall_s": 0.0041,
+   "a_dtype": "DataType.BFLOAT16",
+   "b_dtype": "DataType.BFLOAT16",
+   "g_dtype": "DataType.BFLOAT16",
+   "rel_rms_vs_fp64": {
+    "a": 0.0035779132297726595,
+    "b": 0.003580029155283807,
+    "g": 0.0025879505482547084
+   },
+   "finite": true,
+   "vs_bf16_arm": {
+    "a_rel_rms": 0.0,
+    "b_rel_rms": 0.0,
+    "a_max_abs": 0.0,
+    "a_ref_max_abs": 5.96875,
+    "g_bitexact": true
+   }
+  },
+  "b8_il16": {
+   "wall_s": 2.0016,
+   "a_dtype": "DataType.BFLOAT8_B",
+   "b_dtype": "DataType.BFLOAT8_B",
+   "g_dtype": "DataType.BFLOAT16",
+   "rel_rms_vs_fp64": {
+    "a": 0.009351344655263627,
+    "b": 0.009351558857779609,
+    "g": 0.0025879505482547084
+   },
+   "finite": true,
+   "vs_bf16_arm": {
+    "a_rel_rms": 0.009259846462021404,
+    "b_rel_rms": 0.009258199807948215,
+    "a_max_abs": 0.046875,
+    "a_ref_max_abs": 5.96875,
+    "g_bitexact": true
+   }
+  }
+ },
+ "gate_ok": true
+}
