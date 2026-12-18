@@ -323,8 +323,13 @@ class OF3SampleDiffusion:
         is a function of the target -- the invariants, the single branch, the atom legs, the
         host augmentation and the EDM update -- runs per member, and what the batch buys is the
         token DiT: one taller call a step instead of B. The members must already share their
-        atom and token counts (bucket first); ``denoise_members`` refuses a token mask that
-        differs across them rather than folding member 0's over everyone's coordinates.
+        PADDED atom count ``NP`` and their token count (bucket first); ``denoise_members``
+        refuses a token mask that differs across them rather than folding member 0's over
+        everyone's coordinates. Their REAL atom counts may differ: ``n_atom`` takes a list,
+        every per-atom host tensor is padded to ``NP`` with a zero mask, and each member is cut
+        back to its own atoms at the end. Real targets of one token count do not share an atom
+        count -- the eleven 512-token targets in spd-data bring eleven -- so requiring that too
+        would mean a batch of real work never batches.
 
         Each entry of ``members`` is that target's ``_trunk_cond`` output plus its own rollout
         draws: ``rots``/``trans``/``noise`` (per-step lists), ``xl_init_host`` and
@@ -333,6 +338,11 @@ class OF3SampleDiffusion:
         draws at each level -- member b sees exactly what folding it alone would have drawn.
         """
         B = len(members)
+        na = list(n_atom) if isinstance(n_atom, (list, tuple)) else [int(n_atom)] * B
+        if len(na) != B:
+            raise ValueError(f"{len(na)} atom counts for {B} members")
+        if max(na) > NP:
+            raise ValueError(f"a member brings {max(na)} atoms over a padded {NP}")
         invs = [self._member_invariants(
             m["si_trunk_dev"], m["si_input_dev"], m["zij_trunk_dev"], m["relpos_dev"],
             m["pair_mask_dev"], m["cl0_dev"], m["plm0_dev"], m["atom_mask_col_dev"],
@@ -345,8 +355,16 @@ class OF3SampleDiffusion:
         # Stacked ONCE for the whole rollout: the conditioned pair does not depend on the noise
         # level, and restacking it per step would pay the copy 200 times.
         zij_stack = stack_samples([inv["zij_pad"] for inv in invs]) if B > 1 else invs[0]["zij_pad"]
-        masks = [m["atom_mask_host"].float().reshape(n_atom) for m in members]
-        xl_host = torch.stack([m["xl_init_host"].float().reshape(n_atom, 3) for m in members])
+        # Everything host-side runs at NP, the shared padded atom count: a pad atom carries a
+        # zero mask, so it drops out of the augmentation mean, the EDM update and the device
+        # legs alike, and each member is cut back to its own atoms on the way out.
+        masks = [self._pad_rows(m["atom_mask_host"].float().reshape(na[k]), NP)
+                 for k, m in enumerate(members)]
+        xl_host = torch.stack([self._pad_rows(m["xl_init_host"].float().reshape(na[k], 3), NP)
+                               for k, m in enumerate(members)])
+        # Padded once, not once a step. A member's draws at its own atoms are untouched, so it
+        # still sees exactly the noise it would have drawn folding alone.
+        noises = [[self._pad_rows(z, NP) for z in m["noise"]] for m in members]
         sd = self.sigma_data
         single_caches: list = [{} for _ in members]
         dm_cache: dict = {}
@@ -355,8 +373,7 @@ class OF3SampleDiffusion:
                 progress_fn("diffusion", step=tau, total=len(t_list))
             t = float(t_list[tau])
             xl_noisy = self._augment(xl_host, masks, [m["rots"] for m in members],
-                                     [m["trans"] for m in members],
-                                     [m["noise"] for m in members], tau)
+                                     [m["trans"] for m in members], noises, tau)
             # The noise embedding is a function of t alone, so it is built once a step and every
             # member's single branch reads the same device tensor.
             n_emb_dev = self._to_dev(fourier_noise_emb(
@@ -370,7 +387,7 @@ class OF3SampleDiffusion:
                     ttnn.deallocate(si_dev)
                 si_pads.append(si_pad)
                 rl = self._to_dev(self._pad_atoms_host(
-                    xl_noisy[k] * masks[k][:, None] / math.sqrt(t * t + sd ** 2), n_atom, NP))
+                    xl_noisy[k] * masks[k][:, None] / math.sqrt(t * t + sd ** 2), NP, NP))
                 rls.append(rl)
                 bundle.append({"si": si_pad, "rl_noisy": rl, "zij": inv["zij_pad"],
                                "si_trunk": inv["si_trunk_dev"],
@@ -386,9 +403,9 @@ class OF3SampleDiffusion:
                                "enc_pair_mask": inv["enc_pair_mask"],
                                "atom_to_token_mean_tt": inv["atom_to_token_mean_tt"]})
             outs = self.dm.denoise_members(bundle, zij_stack, token_mask_pad_tt,
-                                           tok_mask_col_pad_tt, n_atom, NP, nb, n_token,
+                                           tok_mask_col_pad_tt, NP, NP, nb, n_token,
                                            n_tok_pad, sd, dm_cache, edm=False)
-            ru = torch.stack([ttnn.to_torch(o).float().reshape(n_atom, 3) for o in outs])
+            ru = torch.stack([ttnn.to_torch(o).float().reshape(NP, 3) for o in outs])
             for y in (*outs, *rls, *si_pads):
                 ttnn.deallocate(y)
             ttnn.deallocate(n_emb_dev)
@@ -406,7 +423,8 @@ class OF3SampleDiffusion:
         _free_cached(dm_cache.get("dit", {}).values())
         for slot in dm_cache.get("members", []):
             _free_cached(slot.values())
-        return [self._to_dev(x.unsqueeze(0), ttnn.float32) for x in xl_host]
+        return [self._to_dev(xl_host[k][:na[k]].contiguous().unsqueeze(0), ttnn.float32)
+                for k in range(B)]
 
     @staticmethod
     def _edm_host(xl_noisy, rl_update, atom_mask_host, t, sigma_data):
@@ -693,6 +711,14 @@ class OF3SampleDiffusion:
                       *(x for st in st_smp for x in st)]:
                 ttnn.deallocate(y)
         return out
+
+    @staticmethod
+    def _pad_rows(x, NP):
+        """Pad a per-atom host tensor up to the batch's padded atom count, zeros below."""
+        n = x.shape[0]
+        if n == NP:
+            return x
+        return torch.nn.functional.pad(x, (0, NP - n) if x.dim() == 1 else (0, 0, 0, NP - n))
 
     @staticmethod
     def _pad_atoms_host(x, n_atom, NP):
