@@ -1221,6 +1221,15 @@ Also on Wormhole, in both modes, a recycle's pair input is one program instead o
 add (`pair_recycle`): nothing is rounded before the add, so designs move and the binder grade passes at batch 1 and
 batch 4. With the block-fp8 pairing above, four 336-token designs go from 21.5 to 20.0 s each on one chip at
 1000 MHz; under `--fast` the program alone saves 0.3 s a design.
+On Wormhole, when several designs run as one batch, the triangle multiplication's output kernel reads the
+contraction in its channel-major order and puts it back in channel-last order itself, so the separate move program
+is gone (`trimul_t2pk`, both modes). It applies when the batch's pair rows spread evenly over the cores and fit in
+L1; single designs and 512-token designs keep the separate move. Its LayerNorms also compute their statistics and
+the normalisation in the math unit's accumulator (`trimul_ln_fused`, both modes). Four 336-token designs go from
+19.57 to 18.77 s each on one chip at 1000 MHz (1.042x, 32 designs an arm, counterbalanced), and a single 336-token
+design from 24.16 to 23.65 s (1.022x). Without `trimul_ln_fused` the designs are bit-identical to the previous
+release and 0.61 s faster at batch 4; with it, the designed chain moves 3.4 A median against a 28.4 A
+seed-to-seed spread and the binder grade passes at batch 4.
 With several designs a step (`pair_batch`), the triangle multiplication takes the whole sample batch in one call and
 picks its route on the batch's pair rows, so 16 designs of 128 tokens run the route one 512-token design runs, where
 they ran one call per design. At one design a step nothing changes. 128 tokens at width 16 goes from 4.34 to 2.27 s a
