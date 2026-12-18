@@ -36,6 +36,11 @@ def main():
     ap.add_argument("--size", type=int, default=512)
     ap.add_argument("--target", default="cdk2x2")
     ap.add_argument("--samples", type=int, default=1)
+    ap.add_argument("--mps", type=int, default=None,
+                    help="max_parallel_samples: how many samples share one device denoise call. "
+                         "Unset = protenix.DEFAULT_MAX_PARALLEL_SAMPLES (5), which is what ships, so "
+                         "a 16-sample census runs four chunks of four and the device-resident EDM "
+                         "rollout (lever edm_device, gated on one chunk) does not fire.")
     ap.add_argument("--fast", action="store_true")
     ap.add_argument("--levers", default="")
     ap.add_argument("--families", default="trunk,refiner,conf",
@@ -63,7 +68,8 @@ def main():
     _c = os.environ.get("TT_VISIBLE_DEVICES", "0").replace(",", "_")
     msa_dir = tree / f".msa_subprof_ddev2_{a.size}_c{_c}"
     one_fold, meta, state = B.build_fold(
-        "opendde-v2", msa_dir, tgt, a3m, samples=a.samples, fast=a.fast, instrument=False)[:3]
+        "opendde-v2", msa_dir, tgt, a3m, samples=a.samples, fast=a.fast, instrument=False,
+        max_parallel_samples=a.mps)[:3]
     m = state.model
     P = m._protenix
     dev = m.dev
@@ -271,6 +277,7 @@ def main():
 
     out = {
         "model": "opendde-v2", "size": a.size, "samples": a.samples, "fast": a.fast,
+        "max_parallel_samples": a.mps,
         "card": os.environ.get("TT_VISIBLE_DEVICES", "?"),
         "levers": a.levers, "charged_families": sorted(charged),
         "cold": cold, "bare_warm": bare, "stage_warm": stage_run, "subop_warm": sub_run,
