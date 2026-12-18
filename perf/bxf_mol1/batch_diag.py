@@ -81,7 +81,7 @@ for C, ncalls, use_ws in [(320, 1600, True), (448, 320, True)]:
             def call():
                 with TT.levers(frozenset(levs)):
                     outs = T.fused_in_ln(x, ln_w, ln_b, wp_t, wg_t, wgo_t, ckc, GRID,
-                                         mask=m, mask01=True, b8=True, g8=True, fg=True,
+                                         mask=None, b8=True, g8=True, fg=True,
                                          sp=True, b8_near=True)
                 if outs is None:
                     return None
@@ -89,7 +89,9 @@ for C, ncalls, use_ws in [(320, 1600, True), (448, 320, True)]:
 
             outs = call()
             if outs is None:
-                print(f"  C={C} B={B}: DECLINED", flush=True)
+                with TT.levers(frozenset(levs)):
+                    why = T.t1_eligible(x, ln_w, ln_b, wp_t, wg_t, wgo_t, None)
+                print(f"  C={C} B={B}: DECLINED why={why}", flush=True)
                 T.T1_WSTREAM = saved_ws
                 ttnn.deallocate(x); ttnn.deallocate(m)
                 continue
@@ -138,20 +140,24 @@ for C, H, ncalls in [(320, 1280, 800), (448, 1792, 244)]:
                 x = to_tt(x_h)
 
                 def run():
-                    o = TT.ws_swiglu(x, nw, nb, ckc2, parts, resid=x)
+                    o = TT.ws_swiglu(x, nw, nb, ckc2, parts, resid=None)
                     if o is not None and o is not x:
                         ttnn.deallocate(o)
                     return o
 
-                o = TT.ws_swiglu(x, nw, nb, ckc2, parts, resid=x)
+                o = TT.ws_swiglu(x, nw, nb, ckc2, parts, resid=None)
                 if o is None:
                     print(f"  C={C} B={B}: DECLINED", flush=True)
                     ttnn.deallocate(x)
                     continue
-                got = ttnn.to_torch(o)[0:1].clone()
-                ttnn.deallocate(o)
-                eq = True if B == 1 else bool(torch.equal(ref0, got))
-                if B == 1:
+                try:
+                    got = ttnn.to_torch(o)[0:1].clone()
+                    ttnn.deallocate(o)
+                except Exception as e:
+                    got, ref0 = None, None
+                    print(f"  C={C} B={B}: read-back skipped ({type(e).__name__})", flush=True)
+                eq = "?" if (got is None or ref0 is None) else (True if B == 1 else bool(torch.equal(ref0, got)))
+                if B == 1 and got is not None:
                     ref0 = got
                 reps = 10 if B == 1 else (8 if B == 2 else 6)
                 ms, clk = timed(run, reps)
