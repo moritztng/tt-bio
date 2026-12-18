@@ -2508,10 +2508,11 @@ class _WorkerState:
             max_parallel_samples=cfg.get("max_parallel_samples"))
         return self._openfold3_emit(path, cfg, host, result)
 
-    def _openfold3_inputs(self, path: Path, cfg: dict[str, Any]):
+    def _openfold3_inputs(self, path: Path, cfg: dict[str, Any], *, block_bucket=None):
         """One target's host half: MSA stage, featurisation, templates. No card."""
         return openfold3_host_inputs(path, cfg, model_name=cfg.get("model", "openfold3"),
-                                     levers=tuple(getattr(self.model, "_levers", ())))
+                                     levers=tuple(getattr(self.model, "_levers", ())),
+                                     block_bucket=block_bucket)
 
     def _predict_openfold3_many(self, paths: list, cfg: dict[str, Any]):
         """Fold several OpenFold3 targets down one batched diffusion trajectory.
@@ -2519,11 +2520,20 @@ class _WorkerState:
         Same split as the single path -- host inputs, device fold, emit -- with the device half
         batched. Each target keeps its own seed, so a structure does not depend on who else was
         in its batch.
+
+        The batch is featurised with the atom-block bucket on, which is what puts targets of
+        different atom counts on one padded atom shape. What has to match is that padded shape
+        and the token count; the real atom counts may differ and in a real queue they do. A
+        batch that still does not match is folded one target at a time rather than refused.
         """
         from tt_bio.esmfold2 import report_progress
+        from tt_bio.openfold3_host_prep import ATOM_BLOCK_BUCKET
 
-        hosts = [self._openfold3_inputs(p, cfg) for p in paths]
-        shapes = {(h.aux["n_atom"], h.aux["n_token"]) for h in hosts}
+        # Bucketed because real targets of one token count do not share an atom count: the
+        # eleven 512-token targets in spd-data bring eleven, over five padded atom counts, so
+        # an unbucketed batch of real work would always fall through to folding serially.
+        hosts = [self._openfold3_inputs(p, cfg, block_bucket=ATOM_BLOCK_BUCKET) for p in paths]
+        shapes = {(h.aux["NP"], h.aux["n_token"]) for h in hosts}
         if len(shapes) > 1:
             # A batch the scheduler assembled without bucketing is not the user's fault and not
             # worth failing: the featurisation is done, so fold them one at a time and say so.
