@@ -36,7 +36,7 @@ BOX = os.environ.get("BOX", "ubuntu@172.16.102.108")
 REMOTE = dict.fromkeys(("fx", "fxb4", "mfx", "mainb4", "wstack", "wstackb4", "main2", "main2b4", "t1b8", "t1b8b4", "wb", "wbb4", "prc", "prcb4", "prb", "prbb4", "prf", "prfb4", "pfb", "pfbb4", "prt", "prtb4", "stk", "stkb4", "stkb", "stkbb4", "stf", "stfb4", "stfb", "stfbb4", "stk4t", "stkb4t"), "spd/rfn-grade2/out")  # arm -> out dir on the box, where it is not rfn-grade's
 ARM_BOX = {}  # arm -> box, for an arm run on another box than BOX
 PY = os.environ.get("PY", "/home/moritz/rfd4-cpu-venv/bin/python")
-CELLS = {a: (f"{a}-a", f"{a}-b") for a in ("ref", "l1", "psig", "fx", "fxb4", "mfx", "mainb4", "wstack", "wstackb4", "main2", "main2b4", "t1b8", "t1b8b4", "wb", "wbb4", "prc", "prcb4", "prb", "prbb4", "prf", "prfb4", "pfb", "pfbb4", "prt", "prtb4", "stk", "stkb4", "stkb", "stkbb4", "stf", "stfb4", "stfb", "stfbb4", "stk4t", "stkb4t")}
+CELLS = {a: (f"{a}-a", f"{a}-b") for a in ("ref", "l1", "psig", "fx", "fxb4", "mfx", "mainb4", "wstack", "wstackb4", "main2", "main2b4", "t1b8", "t1b8b4", "wb", "wbb4", "prc", "prcb4", "prb", "prbb4", "prf", "prfb4", "pfb", "pfbb4", "prt", "prtb4", "stk", "stkb4", "stkb", "stkbb4", "stf", "stfb4", "stfb", "stfbb4", "stk4t", "stkb4t", "cand", "base")}
 CAMPAIGN_QUALITY = pathlib.Path("/home/moritz/.coworker/state/rfd4/QUALITY.json")
 
 
@@ -146,7 +146,12 @@ ARM_SHA = {"ref": "00d10f67a9", "l1": "0391dd574a", "psig": "5fa5509e63", "fx": 
            "stf": "52f9693934 --fast +pair_recycle", "stfb4": "52f9693934 --fast +pair_recycle",
            "stfb": "52f9693934 --fast", "stfbb4": "52f9693934 --fast",
            # stk4t / stkb4t: stkb4 / stkbb4 again, for the same-chip wall only (a recall split both first cells).
-           "stk4t": "52f9693934+trimul_t1b8_near+pair_recycle", "stkb4t": "52f9693934"}
+           "stk4t": "52f9693934+trimul_t1b8_near+pair_recycle", "stkb4t": "52f9693934",
+           # rfn-wh-token (G3 Wormhole token track): cand = wk/rfn-wh-token2 d9b5bbc5d3 with the five
+           # token levers on, base = main 3dac3bb187, same tree pair on the same chip in a
+           # counterbalanced ABBA (cand-a/base-a seeds 1010-1013, base-b/cand-b seeds 1110-1113).
+           "cand": "d9b5bbc5d3+tok_exact_clean+tok_qkvg_packed+tok_attn_mask_fused+tok_cond_bcast+tok_min_mm",
+           "base": "3dac3bb187"}
 
 
 def on_main(sha):

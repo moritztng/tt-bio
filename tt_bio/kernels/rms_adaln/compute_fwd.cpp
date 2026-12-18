@@ -148,7 +148,7 @@ void kernel_main() {
         cb_wait_front(cb_g, KT_LOCAL);
         cb_wait_front(cb_b, KT_LOCAL);
         pack_reconfig_data_format(cb_out);
-#ifdef PRE_SIGMOID
+#ifdef RMS_ADALN_PRE_SIGMOID
         constexpr bool kPreSigmoid = true;
 #else
         constexpr bool kPreSigmoid = false;

@@ -36,6 +36,7 @@ void kernel_main() {
     constexpr uint32_t BCAST_G = get_compile_time_arg_val(3);
     constexpr uint32_t Wt = get_compile_time_arg_val(4);
     constexpr uint32_t Nt = get_compile_time_arg_val(5);
+    static_assert(!(BCAST_G == 2 && MASKED), "BCAST_G==2 requires MASKED==0");
 
     const uint32_t g_row_base = (BCAST_G == 2) ? get_common_arg_val<uint32_t>(4) : 0;
     const uint32_t g_row_stride = (BCAST_G == 2) ? get_common_arg_val<uint32_t>(5) : 1;
