@@ -26,6 +26,12 @@ case "$JOB" in
          $R perf/spd_trimul/in_t1.py --c $c --hidden $c --ns 512 --reps 10 --fid HiFi2 --w8 --set "$K,T1_SBW=$s" --abl 112,116 --out $W/sbw_c$c.jsonl; echo "rc=$?"; done
          echo "--- c=$c sbw=4 fid=LoFi $(date -u +%FT%TZ)"
          $R perf/spd_trimul/in_t1.py --c $c --hidden $c --ns 512 --reps 10 --fid LoFi --w8 --set "$K" --abl 112,116 --out $W/sbw_c$c.jsonl; echo "rc=$?"; done;;
+  abl) # esmf's t1micro2 stage table, at the wide c_z keys (fold levers + trimul_t1_c<c>, bfp8 weights, HiFi2)
+       K="T1_PSIG=1,T1_G8=1,T1_B8=1,T1_B8_IL16=1"
+       for c in ${CZ:-448}; do export TT_BIO_LEVERS="$ESM"; [ "$c" != 256 ] && TT_BIO_LEVERS="$ESM+trimul_t1_c$c"
+         echo "--- c=$c abl levers=$TT_BIO_LEVERS $(date -u +%FT%TZ)"
+         $R perf/spd_trimul/in_t1.py --c $c --hidden $c --ns 512 --reps 10 --fid HiFi2 --w8 --set "$K" \
+           --abl 639,527,112,116,624,559,543,591,1,2,4,16,32,64,512 --out $W/abl_c$c.jsonl; echo "rc=$?"; done;;
   fold) timeout 3600 python perf/bxf_esmf/probe_arm1.py --out $W/fold_base.json --label base --repeat 4; echo "rc=$?";;
 esac
 echo "=== done $(date -u +%FT%TZ) ==="
