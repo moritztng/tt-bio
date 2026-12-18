@@ -126,10 +126,19 @@ def core_groups(grid: tuple[int, int], H: int = 16) -> list[list[tuple[int, int]
     if H == 4:
         if gx < 2 or gy < 2:
             return []
-        return [
+        groups = [
             [(2 * g + lane, 2 * ry + r) for r in range(2) for lane in range(2)]
             for ry in range(gy // 2) for g in range(gx // 2)
         ]
+        # Pack leftover odd column / row as 1x4 / 4x1 groups (1-hop pair, 2-hop ring):
+        # 11x10: 25->27 groups (batch_pf 12->13), 13x10: 30->32 (batch_pf 15->16, 512/16=32 exact), 8x9: 16->18 (72/72).
+        if gx % 2 == 1 and gy >= 4:
+            for ry in range(gy // 4):
+                groups.append([(gx - 1, 4 * ry + r * 2 + lane) for r in range(2) for lane in range(2)])
+        if gy % 2 == 1 and gx >= 4:
+            for rx in range(gx // 4):
+                groups.append([(4 * rx + r * 2 + lane, gy - 1) for r in range(2) for lane in range(2)])
+        return groups
     return []
 
 
