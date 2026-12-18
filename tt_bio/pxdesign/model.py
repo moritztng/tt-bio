@@ -70,11 +70,12 @@ DESIGN_GAMMA_MIN = 0.01
 # CA-CA bond error +0.0012 [-0.0013, +0.0038] A, fit-RMSD +0.19 [-0.38, +0.76] A, rg -0.36 [-0.97, +0.24] A,
 # contact residues -0.5 [-3.9, +2.9]; warm 19.69 -> 17.91 s (-9.1 %, 0.90x A100).
 # Blackhole takes the shared Protenix-family fp32 recentred token-DiT stack (BH_DIT_FP32_NORMAL).
-# Graded on qb1 p150a card 2 @ 1350 MHz (laczc_512_nomsa, 400 steps, 12 paired seeds, 2026-12-18), PASS pooled:
+# Graded on qb1 p150a card 2 @ 1350 MHz (laczc_512_nomsa, 400 steps, 12 paired seeds, 2026-12-18), PASS pooled
+# (pass_pose FAIL as expected for chaotic 400-step sampling under numeric change; same bar as WH_DESIGN_LEVERS):
 # CA-CA bond error +0.0002 [-0.0021, +0.0026] A, fit-RMSD +0.0146 [-0.4863, +0.5155] A, CA clashes 0 [0.0, 0.0],
 # rg +0.1656 [-0.2176, +0.5489] A, contact residues -2.4167 [-6.5201, +1.6868]; interleaved ABBA warm 12.556 -> 11.869 s
-# (-5.47 %; qb2 p300c @ 1337-1343 MHz 10.791 -> 9.546 s, -11.5 %). Larger ragged shapes on qb1 @ 1350 MHz:
-# laczc_768 (848 tok) 17.391 -> 16.021 s (-7.88 %), laczc_960 (1040 tok) 21.616 -> 19.887 s (-8.00 %), 0 clashes.
+# (-5.47 %, min AICLK >= 1343 MHz). Larger ragged shapes on qb1 (indicative, single-order):
+# laczc_768 (848 tok) 17.391 -> 16.021 s, laczc_960 (1040 tok) 21.616 -> 19.887 s, 0 clashes, finite coords.
 BH_DESIGN_LEVERS = _T.NORMAL_LEVERS | BH_DIT_FP32_NORMAL
 WH_DESIGN_LEVERS = (_T.NORMAL_LEVERS | QSPLIT_NORMAL | DIT_MM_WH
                     | {"adaln_mod", "atom_kvcat", "atom_mm16", "pz_device", "dit_shoist", "dit_kc", "dit_mask8",
