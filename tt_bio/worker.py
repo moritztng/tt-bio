@@ -130,7 +130,22 @@ def _report_fatal(message: str) -> None:
 
 
 def _apply_tt_environment(worker_info: dict[str, Any]) -> None:
-    """Configure TT visibility for this worker before importing ttnn."""
+    """Configure TT visibility and host CPU affinity before importing ttnn or torch."""
+    cpus = worker_info.get("cpu_affinity")
+    if cpus:
+        from . import runtime
+
+        pinned = runtime.apply_cpu_affinity(cpus)
+        if pinned:
+            cap = len(pinned)
+            for var in runtime.HOST_THREAD_VARS:
+                cur = os.environ.get(var)
+                if cur is not None:
+                    try:
+                        if int(cur) > cap:
+                            os.environ[var] = str(cap)
+                    except ValueError:
+                        pass
     if worker_info["accelerator"] != "tenstorrent":
         return
     os.environ["TT_VISIBLE_DEVICES"] = str(worker_info.get("visible_devices") or worker_info["device_id"])
