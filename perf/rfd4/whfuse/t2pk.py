@@ -17,6 +17,7 @@ ap.add_argument("--reps", type=int, default=20)
 ap.add_argument("--rounds", type=int, default=3)
 ap.add_argument("--stats", action="store_true")
 ap.add_argument("--pk-in", type=int, default=2)
+ap.add_argument("--sbws", default="1,4")
 ap.add_argument("--out")
 A = ap.parse_args()
 
@@ -56,8 +57,12 @@ def timed(f):
     return round(statistics.median(ms), 4)
 
 
-emit({"start": True, "n": A.n, "grid": grid, "ckc": [str(c) for c in ckc], "arch": T.arch_name(), "pk_in": A.pk_in})
+l1_view = ttnn.get_memory_view(dev, ttnn.BufferType.L1)
+emit({"start": True, "n": A.n, "grid": grid, "ckc": [str(c) for c in ckc], "arch": T.arch_name(), "pk_in": A.pk_in,
+      "l1_total": int(l1_view.total_bytes_per_bank), "l1_free": int(l1_view.largest_contiguous_bytes_free_per_bank),
+      "l1_bank": int(T._l1_bank_bytes())})
 levers = frozenset({"pair_bf16z", "pair_tail", "pair_batch", "trimul_t2_psig", "trimul_tail_hifi2"})
+sbws = [int(v) for v in A.sbws.split(",") if v]
 for B in [int(v) for v in A.batches.split(",") if v]:
     n = A.n
     rec = {"n": n, "batch": B, "stats": A.stats}
@@ -73,41 +78,76 @@ for B in [int(v) for v in A.batches.split(",") if v]:
         st = lambda: (up(torch.zeros(B, n, n // 32, 64), ttnn.float32, ttnn.ROW_MAJOR_LAYOUT) if A.stats else None)  # noqa: E731
         sts = {"seq": st(), "pk": st()}
 
-        def t2(z, s, xcm=None):
-            return TT.fused_tail_ln(xo, d["gamma"], d["beta"], d["w"], d["g"], z, ckc, grid, stream16=True, stats=s,
-                                    xcm=xcm)
+        def t2(z, s, xcm=None, sbw=None):
+            TT.T2_SBW = sbw
+            try:
+                return TT.fused_tail_ln(xo, d["gamma"], d["beta"], d["w"], d["g"], z, ckc, grid, stream16=True, stats=s,
+                                        xcm=xcm)
+            finally:
+                TT.T2_SBW = None
 
-        def seq(z):
+        def seq(z, sbw=None):
             PK.permute_back_pk(d["xcm"], xo, grid)
-            if t2(z, sts["seq"]) is None:
+            if t2(z, sts["seq"], sbw=sbw) is None:
                 raise RuntimeError(f"T2 declined: {dict(TT.REJECTS)}")
 
-        def pk(z):
-            if t2(z, sts["pk"], d["xcm"]) is None:
+        def pk(z, sbw=None):
+            if t2(z, sts["pk"], d["xcm"], sbw=sbw) is None:
                 raise RuntimeError(f"T2PK declined: {dict(TT.T2PK_WHY)} {dict(TT.REJECTS)}")
 
         with T.lever_scope(levers | {"trimul_t2pk"}):
-            za, zb = up(zh), up(zh)
-            seq(za); ttnn.synchronize_device(dev)
+            za = up(zh)
+            seq(za, sbw=1); ttnn.synchronize_device(dev)
+            a = ttnn.to_torch(za).float()
+            sa = ttnn.to_torch(sts["seq"]) if A.stats else None
             ttnn.deallocate(xo)   # T2PK never writes the moved x: a fresh destination shows it is not read either
             xo = ttnn.allocate_tensor_on_device(ttnn.Shape([B, n, n, K]), xdt, ttnn.TILE_LAYOUT, dev, ttnn.DRAM_MEMORY_CONFIG)
-            pk(zb); ttnn.synchronize_device(dev)
-            a, b = ttnn.to_torch(za).float(), ttnn.to_torch(zb).float()
+            zb = up(zh)
+            pk(zb, sbw=1); ttnn.synchronize_device(dev)
+            b = ttnn.to_torch(zb).float()
             rec.update(bit_equal=bool(torch.equal(a, b)), n_diff=int((a != b).sum()), max_abs_diff=float((a - b).abs().max()),
                        finite=bool(torch.isfinite(b).all()), upd_rms=float((a - zh.float()).pow(2).mean().sqrt()))
             if A.stats:
-                sa, sb = ttnn.to_torch(sts["seq"]), ttnn.to_torch(sts["pk"])
+                sb = ttnn.to_torch(sts["pk"])
                 rec["stats_bit_equal"] = bool(torch.equal(sa, sb))
+            # Also check bit-equality for extra sbws (e.g. sbw=4) on both plain T2 and T2PK
+            extra_bits = {}
+            for s in sbws:
+                if s == 1:
+                    continue
+                zc = up(zh)
+                seq(zc, sbw=s); ttnn.synchronize_device(dev)
+                c = ttnn.to_torch(zc).float()
+                extra_bits[f"seq_sbw{s}_bit_equal"] = bool(torch.equal(a, c))
+                extra_bits[f"seq_sbw{s}_max_diff"] = float((a - c).abs().max())
+                ttnn.deallocate(zc)
+                zd = up(zh)
+                pk(zd, sbw=s); ttnn.synchronize_device(dev)
+                e = ttnn.to_torch(zd).float()
+                extra_bits[f"pk_sbw{s}_bit_equal"] = bool(torch.equal(a, e))
+                extra_bits[f"pk_sbw{s}_max_diff"] = float((a - e).abs().max())
+                ttnn.deallocate(zd)
+            if extra_bits:
+                rec["extra_bits"] = extra_bits
             rec["T2PK_STATS"] = list(TT.T2PK_STATS)
+            arms = [(f"seq_sbw{s}", lambda s=s: seq(za, sbw=s)) for s in sbws] + [
+                (f"pk_sbw{s}", lambda s=s: pk(zb, sbw=s)) for s in sbws]
+            res = {k: [] for k, _ in arms}
             with clocksample.during(period=0.5) as clk:
-                rs, rp = [], []
                 for _ in range(A.rounds):
-                    rs.append(timed(lambda: seq(za)))
-                    rp.append(timed(lambda: pk(zb)))
-            rec.update(seq_ms=rs, pk_ms=rp, seq_med=statistics.median(rs), pk_med=statistics.median(rp),
-                       saved_ms=round(statistics.median(rs) - statistics.median(rp), 4),
-                       s_design_saved=round((statistics.median(rs) - statistics.median(rp)) * 14 * 180 / 1e3 / B, 3),
+                    for k, fn in arms:
+                        res[k].append(timed(fn))
+            med = {k: round(statistics.median(v), 4) for k, v in res.items()}
+            rec.update(arms_ms=res, arms_med=med,
+                       seq_ms=res["seq_sbw1"], pk_ms=res["pk_sbw1"],
+                       seq_med=med["seq_sbw1"], pk_med=med["pk_sbw1"],
+                       saved_ms=round(med["seq_sbw1"] - med["pk_sbw1"], 4),
+                       s_design_saved=round((med["seq_sbw1"] - med["pk_sbw1"]) * 14 * 180 / 1e3 / B, 3),
                        aiclk=clk.summary())
+            for s in sbws:
+                if s != 1:
+                    rec[f"seq_sbw{s}_saved_s"] = round((med["seq_sbw1"] - med[f"seq_sbw{s}"]) * 14 * 180 / 1e3 / B, 3)
+                    rec[f"pk_sbw{s}_saved_s"] = round((med["seq_sbw1"] - med[f"pk_sbw{s}"]) * 14 * 180 / 1e3 / B, 3)
             for t in (za, zb):
                 ttnn.deallocate(t)
         for t in list(d.values()) + [xo] + [s for s in sts.values() if s is not None]:

@@ -239,6 +239,7 @@ ALWI void retile_unit() {
         cb_push_back(cb_rm, 32);
 
         reconfig_data_format_srca(cb_rm);
+        pack_reconfig_data_format(cb_tz);
         tilize_init(cb_rm, 1, cb_tz);
         for (uint32_t i = 0; i < 32; ++i) {
             cb_wait_front(cb_rm, 1);

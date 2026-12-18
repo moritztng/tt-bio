@@ -1569,23 +1569,47 @@ def fused_tail_ln(x, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None, mov
             T2_STATS[1] += 1
             return None
     retile = None
+    room = _cb_room(TT)
     if xcm is not None:
-        why = t2pk_eligible(xcm, x, kt, block[0], wg, moved, copy)
+        why = t2pk_eligible(xcm, x, kt, 1, wg, moved, copy)
         if why is not None:
             T2PK_WHY[why] = T2PK_WHY.get(why, 0) + 1
             T2_STATS[1] += 1
             return None
         retile = int(xcm.shape[2]) // TILE
-    tiles = (_t2_tiles(kt, nt, block[0], wg is not None, (moved[1] // TILE, P)) if moved is not None
-             else _t2_tiles(kt, nt, block[0], wg is not None, res32=copy is not None))
-    if retile:
-        tiles += _t2pk_extra_tiles(kt, block[0], x.dtype)
-    room = _cb_room(TT)
-    if tiles * MG.tile_bytes(ttnn.bfloat16) > room:
-        T2_STATS[1] += 1
-        k = ("t2:l1", "x".join(str(int(d)) for d in x.padded_shape))
-        REJECTS[k] = REJECTS.get(k, 0) + 1
-        return None
+        # T2PK's unit CB (32 * kt tiles) + scratch CBs may need Mb stepped down from block[0] (2 -> 1 at c_z 384).
+        # Account for stats CBs too when picking Mb so a fitting Mb = 1 is chosen instead of declining at Mb = 2.
+        st_limit = 0.85 * TT._l1_bank_bytes()
+        mbs = (T2PK_MB,) if T2PK_MB is not None else tuple(dict.fromkeys((block[0], 1)))
+        picked = None
+        for mb in mbs:
+            if TILE % mb or (mb * nt) % 4:
+                continue
+            t = _t2_tiles(kt, nt, mb, wg is not None, res32=copy is not None) + _t2pk_extra_tiles(kt, mb, x.dtype)
+            if t * MG.tile_bytes(ttnn.bfloat16) > room:
+                continue
+            if stats is not None and (t + _t2_stats_tiles(kt, nt, mb)) * MG.tile_bytes(ttnn.bfloat16) > min(room, st_limit):
+                continue
+            picked = (mb, t)
+            break
+        if picked is None:
+            T2PK_WHY["l1"] = T2PK_WHY.get("l1", 0) + 1
+            T2_STATS[1] += 1
+            k = ("t2:l1", "x".join(str(int(d)) for d in x.padded_shape))
+            REJECTS[k] = REJECTS.get(k, 0) + 1
+            return None
+        block = (picked[0], block[1], block[2], min(block[3], picked[0]), block[4])
+        tiles = picked[1]
+    else:
+        tiles = (_t2_tiles(kt, nt, block[0], wg is not None, (moved[1] // TILE, P)) if moved is not None
+                 else _t2_tiles(kt, nt, block[0], wg is not None, res32=copy is not None))
+        if tiles * MG.tile_bytes(ttnn.bfloat16) > room:
+            T2_STATS[1] += 1
+            k = ("t2:l1", "x".join(str(int(d)) for d in x.padded_shape))
+            REJECTS[k] = REJECTS.get(k, 0) + 1
+            return None
+    if T2_SBW is not None and 1 <= int(T2_SBW) <= 4 and nt % int(T2_SBW) == 0:
+        block = (*block[:4], int(T2_SBW))
     fold = (T2_FOLD or TT.lever("trimul_t2fold")) and moved is None and wg is not None and kt == nt and copy is None
     if stats is not None and (not stream16 or copy is not None or moved is not None or fold or (
             tiles + _t2_stats_tiles(kt, nt, block[0])) * MG.tile_bytes(
@@ -1643,6 +1667,9 @@ T2PK_STATS = [0]
 T2PK_WHY = {}
 # Channel blocks (32 tiles each) of the next unit the reader may stage ahead in c_15. A/B knob, bit-identical.
 T2PK_IN = 2
+# Bench knobs: force T2PK's Mb (None = largest fitting of (block[0], 1)) or T2's matmul subblock width SBW (None = block[4]).
+T2PK_MB = None
+T2_SBW = None
 
 
 def _t2pk_extra_tiles(kt, Mb, xdt):
