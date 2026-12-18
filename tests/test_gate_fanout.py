@@ -32,6 +32,7 @@ def _no_real_bad_marks(tmp_path, monkeypatch):
     monkeypatch.setattr(gf, "BAD_MARKS", (f"{tmp_path}/locks/chip{{card}}.BAD",
                                           f"{tmp_path}/host-state/cardblock-{{host}}-{{card}}"))
     monkeypatch.setattr(gf, "CHIP_RECOVER", tmp_path / "no-chip-recover.py")
+    monkeypatch.setattr(gf, "TT_CLASS", tmp_path / "no-tt-class")
 
 
 def _legs():

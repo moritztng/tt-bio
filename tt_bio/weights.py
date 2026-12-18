@@ -1549,7 +1549,7 @@ def fetch(key: str, *, root: str | Path | None = None, force: bool = False,
         return p
 
     if art.source == "manual":
-        dest = cache_root(root) / art.filename
+        dest = resolve(key, root)  # the conformer table sits beside an overridden opendde-v2 checkpoint
         if not dest.exists():
             raise FileNotFoundError(
                 f"{art.key} checkpoint not found. tt-bio does not download it ({art.licence}). "

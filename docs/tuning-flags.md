@@ -1076,7 +1076,12 @@ SDPA at `LoFi` fidelity, which is a `--fast` lever (3.980 to 3.865 s a fold acro
 median 1262-1293 MHz sampled during the folds). `triatt_lofi` was in normal mode until a 88-fold grade of the
 512-token set found that it is the whole of a TM drift of -0.0076 [-0.0148, -0.0013] there; without it the same
 stack scores -0.0032 [-0.0080, +0.0015] and passes. Its earlier 44-fold normal grade (DockQ -0.0024
-[-0.0135, +0.0081], top pose 1.83 A against 2.18 A between seeds) was too small to see it.
+[-0.0135, +0.0081], top pose 1.83 A against 2.18 A between seeds) was too small to see it. Scoping LoFi to the
+starting-node triangle attention only (`triatt_lofi_sn`, fused SDPA tail, `S <= 512`) stays in Blackhole normal mode:
+it is bit-identical on the native 11-complex set (`S > 512`), passes the 88-fold cropped-512 normal grade (DockQ
++0.0020 [-0.0018, +0.0062], TM -0.0018 [-0.0058, +0.0009], pose 1.378 A vs 2.216 A floor vs `main + #82`; DockQ
+-0.0125 [-0.0262, +0.0004] vs PR #79 ship base, docking 48 of 88), and saves 0.029 s/fold median (-0.032 s/fold mean,
+95% CI [-0.042, -0.022], 3.333 to 3.306 s/fold across 8 width-16 ABBA pairs at 1332-1336 MHz and 160 W).
 On Blackhole, pair transitions (`pair_swiglu_ws`) also replace the 19-op degree-6 polynomial SiLU with a 5-op
 `SFPLUTFP32` TABLE1 LUT2 approximation (`ws_lut2`, Blackhole-only), paired with bit-exact Blackhole I/O and scheduling
 defaults (`WS_OPT`: no extra packer stall, full core row stagger, merged 2-tile NOC-paced residual reads, skipping

@@ -161,6 +161,8 @@ POOL_POLL_S = 30
 #: gate.json listed it as a worker though both marks were set.
 BAD_MARKS = ("~/spd/locks/chip{card}.BAD", "~/.coworker/state/cardblock-{host}-{card}")
 LOCAL_BLOCKS = Path(os.environ.get("COWORKER_DIR", Path.home() / ".coworker")) / "state"
+#: Where a host lists its /dev/tenstorrent nodes, read to map a UMD index to its node.
+TT_CLASS = "/sys/class/tenstorrent"
 #: A card the probe proved dead goes to the fleet's recovery path, which resets and verifies it and
 #: puts it back. Retiring it only for this run left qb2:3 idle and listed healthy for 3 h on 11-16:
 #: its ARC was alive, so nothing else could tell it opened and would not dispatch.
@@ -1312,11 +1314,11 @@ class Host:
         # `card` is the UMD / PCI-order index (TT_VISIBLE_DEVICES, chipN.BAD); a cardblock names the
         # /dev/tenstorrent node, which differs on qb1 (UMD 1 is node 2). Checking the UMD index there ran
         # release legs on dirty qb1 node 2 for hours on 12-17 and starved chip_recover of the lock.
-        node = ("n=$(for d in /sys/class/tenstorrent/tenstorrent!*; do echo \"$(basename \"$(readlink -f "
+        node = (f"n=$(for d in {TT_CLASS}/tenstorrent!*; do [ -e \"$d\" ] && echo \"$(basename \"$(readlink -f "
                 f"\"$d/device\")\") ${{d##*!}}\"; done | sort | awk 'NR == {int(card) + 1} {{print $2}}'); "
                 f"n=${{n:-{card}}}")
         r = self.ssh(f"{node}; echo node=$n; for f in {BAD_MARKS[0].format(card=card)} "
-                     f"~/.coworker/state/cardblock-{self.name}-$n; do [ -e \"$f\" ] && echo \"$f\"; done; true",
+                     f"{BAD_MARKS[1].format(host=self.name, card='$n')}; do [ -e \"$f\" ] && echo \"$f\"; done; true",
                      capture_output=True, timeout=120)
         out = (r.stdout or "").split() if r.returncode == 0 else []
         n = next((w[5:] for w in out if w.startswith("node=")), str(card))

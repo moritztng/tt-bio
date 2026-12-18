@@ -1,0 +1,104 @@
+{
+ "order": [
+  "A1_base",
+  "B1_cand",
+  "B2_cand",
+  "A2_base"
+ ],
+ "A1_base": 12.459,
+ "B1_cand": 12.098,
+ "B2_cand": 11.64,
+ "A2_base": 12.653,
+ "base_mean_s": 12.556,
+ "cand_mean_s": 11.869,
+ "delta_s": -0.687,
+ "delta_pct": -5.47,
+ "speedup_x": 1.058,
+ "base_levers": [
+  "atom_k1",
+  "conf_bins",
+  "dit_chunk",
+  "dit_mm16",
+  "dit_qkv16",
+  "dit_sdpa",
+  "dit_sdpa32",
+  "msa_sample",
+  "opm_jd",
+  "silu_f32",
+  "triatt_tail",
+  "trimul_ibw",
+  "trimul_tail",
+  "trunk_hifi3"
+ ],
+ "cand_levers": [
+  "atom_k1",
+  "conf_bins",
+  "dit_chunk",
+  "dit_kv_res",
+  "dit_mask_chain",
+  "dit_mask_mcast",
+  "dit_mm16",
+  "dit_q128",
+  "dit_qbox",
+  "dit_qkv16",
+  "dit_qkvf",
+  "dit_rec_k",
+  "dit_sdpa",
+  "dit_sdpa32",
+  "msa_sample",
+  "opm_jd",
+  "silu_f32",
+  "triatt_tail",
+  "trimul_ibw",
+  "trimul_tail",
+  "trunk_hifi3"
+ ],
+ "aiclk": {
+  "A1": {
+   "min": 1343,
+   "max": 1350,
+   "median": 1350,
+   "n": 68
+  },
+  "B1": {
+   "min": 1350,
+   "max": 1350,
+   "median": 1350,
+   "n": 68
+  },
+  "B2": {
+   "min": 1343,
+   "max": 1350,
+   "median": 1350,
+   "n": 67
+  },
+  "A2": {
+   "min": 1343,
+   "max": 1350,
+   "median": 1350,
+   "n": 70
+  }
+ },
+ "loadavg": {
+  "A1": {
+   "min": 0.4841461181640625,
+   "median": 0.51416015625,
+   "max": 0.5621490478515625
+  },
+  "B1": {
+   "min": 0.54638671875,
+   "median": 0.5968475341796875,
+   "max": 0.69488525390625
+  },
+  "B2": {
+   "min": 0.4762115478515625,
+   "median": 0.52642822265625,
+   "max": 0.6409149169921875
+  },
+  "A2": {
+   "min": 0.4811248779296875,
+   "median": 0.5034942626953125,
+   "max": 0.554107666015625
+  }
+ }
+}

@@ -812,3 +812,17 @@ def test_saprot_1_3b_real_snapshot_size_is_not_flagged_incomplete(tmp_path):
     art = weights.ARTIFACTS["saprot-1.3b"]
     assert weights._hf_snapshot_incomplete(tmp_path, art, 5_204_102_744) is None
     assert weights._hf_snapshot_incomplete(tmp_path, art, 1024) is not None
+
+
+def test_opendde_v2_conformers_beside_an_overridden_checkpoint_fetch(tmp_path, monkeypatch):
+    # resolve() and the worker read the conformer table beside $TT_BIO_OPENDDE_V2; fetch(), the CLI's
+    # pre-check, must accept the same place or a fold is refused before it starts.
+    ckpt = tmp_path / "drop" / "opendde_v2.pt"
+    ckpt.parent.mkdir()
+    for f in (ckpt, ckpt.with_name("ccd_table.npz")):
+        with zipfile.ZipFile(f, "w") as z:
+            z.writestr("x", "y")
+    for v in weights.ARTIFACTS["opendde-v2-ccd"].env_vars:
+        monkeypatch.delenv(v, raising=False)
+    monkeypatch.setenv("TT_BIO_OPENDDE_V2", str(ckpt))
+    assert weights.fetch("opendde-v2-ccd", root=tmp_path / "cache") == ckpt.with_name("ccd_table.npz")

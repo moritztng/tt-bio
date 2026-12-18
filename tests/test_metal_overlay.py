@@ -1,5 +1,6 @@
 """metal_overlay builds a patched view of a runtime root without writing into it."""
 import os
+import shutil
 
 import pytest
 
@@ -261,3 +262,18 @@ def test_a_new_overlay_prunes_idle_ones_nobody_holds(tmp_path):
     # A later process reusing a pruned key rebuilds it rather than trusting the gone directory.
     again = MO.build(["silu_f32"], root=tmp_path / "idle" / "ttnn", cache=cache)
     assert again == old["idle"] and (again / ".complete").exists()
+
+
+def test_a_build_retires_a_remnant_squatting_on_its_key(tmp_path):
+    cache, root = tmp_path / "cache", _root(tmp_path)
+    out = MO.build(["silu_f32"], root=root, cache=cache)
+    MO._HELD.pop(out).close()
+    for entry in out.iterdir():  # a prune emptied it, then a stray JIT writer recreated jit/ under the key
+        shutil.rmtree(entry) if entry.is_dir() and not entry.is_symlink() else entry.unlink()
+    (out / "jit" / "firmware").mkdir(parents=True)
+    crashed = cache / f".{out.name}.1"
+    crashed.mkdir()
+    os.utime(crashed, (0, 0))
+    again = MO.build(["silu_f32"], root=root, cache=cache)
+    assert again == out and (out / ".complete").exists() and not (out / "jit" / "firmware").exists()
+    assert [p.name for p in cache.iterdir() if p.name.startswith(".")] == []

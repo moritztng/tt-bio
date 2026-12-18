@@ -1,0 +1,114 @@
+{
+ "model": "boltzgen",
+ "fast": false,
+ "protocol": "bmk-page-design",
+ "size": null,
+ "samples": 1,
+ "repeat": 4,
+ "fixture": "perf/dsfix/fixtures/bg_R3.yaml",
+ "fixture_sha256": "d08d13832e14b847444e4486d7d6c5d7d149fc71a7f671e82c187f0757e22eee",
+ "tree": "1bcf2a085",
+ "ttnn": "0.68.0",
+ "host": "tt-quietbox2",
+ "card": "2",
+ "started": "2026-12-18T02:42:52Z",
+ "folds": [
+  {
+   "tag": "cold",
+   "design": 1,
+   "fold_s": 118.618,
+   "steps": [
+    500
+   ]
+  },
+  {
+   "tag": "warm1",
+   "design": 2,
+   "fold_s": 18.287,
+   "steps": [
+    500
+   ]
+  },
+  {
+   "tag": "warm2",
+   "design": 3,
+   "fold_s": 18.305,
+   "steps": [
+    500
+   ]
+  },
+  {
+   "tag": "dropped",
+   "design": 4,
+   "fold_s": 22.76,
+   "steps": [
+    500
+   ]
+  },
+  {
+   "tag": "warm3",
+   "design": 5,
+   "fold_s": 19.019,
+   "steps": [
+    500
+   ]
+  },
+  {
+   "tag": "warm4",
+   "design": 6,
+   "fold_s": 18.312,
+   "steps": [
+    500
+   ]
+  }
+ ],
+ "errors": [],
+ "argv": [
+  "/home/ttuser/tt-bio-dev/env/bin/python",
+  "-u",
+  "-m",
+  "tt_bio.main",
+  "design",
+  "perf/dsfix/fixtures/bg_R3.yaml",
+  "--model",
+  "boltzgen",
+  "--steps",
+  "design",
+  "--num_designs",
+  "6",
+  "--out_dir",
+  "/home/ttuser/.coworker/wt/spd-regress-bgx-pxd/perf/spd-regress-bgx-pxd/work/bg",
+  "--debug",
+  "--log"
+ ],
+ "dropped": {
+  "1": "cold",
+  "4": "checkpoint switch"
+ },
+ "cif_sha256": [
+  "8c73eebada527e7a",
+  "9371c8f2bd5b2b5f",
+  "a34e61c94256a880",
+  "c955ab7bd4698f04",
+  "8c576bafe80f6914",
+  "4b967e4c14a2bb9a"
+ ],
+ "warm_median_s": 18.309,
+ "warm_spread_pct": 4.0,
+ "finished": "2026-12-18T02:47:12Z",
+ "ok": true,
+ "bisect_sha": "1bcf2a085",
+ "bisect_levers": null,
+ "wall_s": 260.53,
+ "aiclk": {
+  "min": 800,
+  "max": 1350,
+  "median": 1350,
+  "n": 261
+ },
+ "loadavg": {
+  "min": 0.292724609375,
+  "median": 0.510498046875,
+  "max": 0.56982421875
+ }
+}
