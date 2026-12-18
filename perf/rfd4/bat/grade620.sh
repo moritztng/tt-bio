@@ -6,13 +6,13 @@
 set -u
 C=$1; R=$2; LEG=${3:-device}; WT=$(cd "$(dirname "$0")/../../.." && pwd)
 PY=${PY:-$HOME/scratch/shipflow/venv312-8edb023e00db/bin/python}
-W=$HOME/rfd4-bundle; SPEC=$WT/perf/pvo_gpu/rfd4/9TH6-A-b120.yaml; N=${SEEDS:-15}
+W=${W:-$HOME/rfd4-bundle}; SPEC=${SPEC:-$WT/perf/pvo_gpu/rfd4/9TH6-A-b120.yaml}; N=${SEEDS:-15}
 mkdir -p $R; R=$(cd $R && pwd); cd $WT
 export PYTHONPATH=$WT:$WT/perf
 stamp() { echo "$1 $(date -u +%FT%TZ) load $(cut -d" " -f1 /proc/loadavg)" >> $R/done; }
 if [ $LEG = device ]; then
   export TT_VISIBLE_DEVICES=$C TT_BIO_LEASE_CARDS=$C TT_BIO_LEASE_HOLDER=worker:bat-lever
-  exec 9>"$HOME/spd_qb2_chip$C.lock"; flock -w 21600 9 || { stamp "flock timeout"; exit 3; }
+  exec 9>"${LOCK:-$HOME/spd_qb2_chip$C.lock}"; flock -w 21600 9 || { stamp "flock timeout"; exit 3; }
   BASE=$($PY -c "from tt_bio.rfd4.trunk import NORMAL_LEVERS as L; print(\",\".join(sorted(L)))" 2>/dev/null | tail -1)
   stamp "start chip $C sha $(git rev-parse --short HEAD) seeds 0..$N"
   for arm in ${ARMS:-base:}; do name=${arm%%:*}; ex=${arm#*:}
@@ -36,7 +36,7 @@ else
       --out $R/grade-$OURS/s$k.json > /dev/null 2>&1 || echo "grade $OURS s$k failed" >> $R/done
   done
   nice -n 19 $PY perf/rfd4/quality.py grade --feature binder --tt $R/pool-$OURS/tt --ref $R/pool-$OURS/ref \
-    --allow-no-oracle --label "bat-lever $OURS vs $REF, 9TH6 + 120-mer, $((N+1)) seeds" \
+    --allow-no-oracle --label "bat-lever $OURS vs $REF, $(basename "$SPEC" .yaml), $((N+1)) seeds" \
     --out $R/quality-$OURS.json > $R/quality-$OURS.log 2>&1
   stamp "grade $OURS rc=$?"
   $PY - "$R/grade-$OURS" <<'PY' >> $R/SUMMARY.txt
