@@ -1,0 +1,92 @@
+#!/usr/bin/env bash
+# Run 8: what is left at the 128 cell after Run 7. Run 7 put V6 at 1.3558x (128 b64) and 1.3714x
+# (256 b32) against its own paired base on qb1 card 2, so the 256 cell has cleared its 1.35x bar and
+# only 128 is short (needs 1.45x, so +6.9% on top of V6). Two candidates are left: more width
+# (256 b16 -> b32 was worth +1.8%, 128 b128 was never run) and the 14.2% whole-design host gap,
+# which gap_diag decomposes. The T1/T2 kernel knobs are closed by Run 6 and are not re-probed.
+set -euo pipefail
+CARD="${1:-2}"
+OUT="${2:-/home/ttuser/scratch/rfn-bh-small/out8}"
+ROOT="$(cd "$(dirname "$0")/../../.." && pwd)"
+PY="${PY:-/home/ttuser/tt-bio-dev/env/bin/python}"
+W="${W:-/home/ttuser/rfd4-bundle}"
+SPEC128="${SPEC128:-/home/ttuser/rfn-census/inputs/pdl1-128.yaml}"
+SPEC256="${SPEC256:-/home/ttuser/rfn-census/inputs/pdl1-256.yaml}"
+
+mkdir -p "$OUT"
+export PATH="$HOME/.local/bin:/home/ttuser/.tenstorrent-venv/bin:/home/ttuser/tt-bio-dev/env/bin:$PATH"
+export TT_VISIBLE_DEVICES="$CARD"
+export TT_BIO_LEASE_CARDS="$CARD"
+export TT_BIO_LEASE_HOLDER="worker:rfn-bh-small-r8"
+export PYTHONPATH="$ROOT"
+export TT_METAL_WATCHER_DISABLE=1
+export OMP_NUM_THREADS=4
+export OPENBLAS_NUM_THREADS=4
+export MKL_NUM_THREADS=4
+
+stamp() { date -u +"%Y-%m-%dT%H:%M:%SZ"; }
+WINDOW_S="${WINDOW_S:-5400}"
+DEADLINE="${DEADLINE:-$(( $(date +%s) + WINDOW_S - 180 ))}"
+LEG_S="${LEG_S:-700}"
+room() { [ $(( DEADLINE - $(date +%s) )) -ge "$1" ]; }
+echo "$(stamp) === Run 8 start host=$(hostname) card=$CARD sha=$(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null || echo synced) load=$(cut -d' ' -f1-3 /proc/loadavg) ==="
+
+COMMON_ENV=(TT_BIO_T2_SBW=4 TT_BIO_T2_LN_FUSED=3 TT_BIO_T2_ZW=1 TT_BIO_T1_LN_FUSED=3 TT_BIO_T1_LN_BATCH=0 TT_BIO_T1_GATH_WR=1)
+V6_TOK="+tok_exact_clean,+tok_cond_bcast,+tok_qkvg_packed,+tok_attn_mask_fused,+tok_rms_adaln_packed,+tok_min_mm_f16,+tok_mm2d"
+V6_LOFI="+pair_block_lofi,+trimul_t2pk,+trimul_t2_psig,+trimul_ln_fused,+trimul_t1b8_near,+trimul_t1_lofi"
+# bxf-rfd4 measured these two as +3.6% on top of V6 at 336 tokens on a Blackhole Galaxy. 128 and 256
+# are tile-aligned, so trimul_t1_fgmask (a padded-T1 lever) should be a no-op here and trimul_t1_stats
+# is the only one with a mechanism; this leg says which, whole-design.
+V6_FG="${V6_LOFI},${V6_TOK},+trimul_t1_fgmask,+trimul_t1_stats"
+
+PART="${PART:-p150a-dev}"
+FAIR128=(--spec "$SPEC128" --weights "$W" --part "$PART" --batches 3 --shared-box --max-foreign-cores 64 --quiet-timeout 0)
+FAIR256=(--spec "$SPEC256" --weights "$W" --part "$PART" --batches 3 --shared-box --max-foreign-cores 64 --quiet-timeout 0)
+
+run_fair() {
+  local label="$1"; shift
+  local -a envs=()
+  while [ "$#" -gt 0 ] && [ "$1" != "--" ]; do envs+=("$1"); shift; done
+  [ "$#" -gt 0 ] && shift
+  if [ -f "$OUT/$label.done" ]; then echo "$(stamp) [skip done] $label"; return 0; fi
+  if ! room "$LEG_S"; then echo "$(stamp) [skip window] $label, $(( DEADLINE - $(date +%s) ))s left"; return 0; fi
+  echo "$(stamp) [fair] $label"
+  timeout -s INT -k 60 1200 env "${envs[@]}" "$PY" "$ROOT/perf/rfd4/fair/run.py" "$@" \
+    && touch "$OUT/$label.done" || echo "$(stamp) [fair] $label WARN rc=$?"
+}
+
+# Run 7's `|| echo WARN rc=$?` fired with rc=0 whenever `room` was false, which reads as a failed
+# diagnostic instead of a skipped one. Say skip and failure apart.
+run_gap() {
+  local label="$1"; shift
+  if [ -f "$OUT/$label.done" ]; then echo "$(stamp) [skip done] $label"; return 0; fi
+  if ! room 800; then echo "$(stamp) [skip window] $label, $(( DEADLINE - $(date +%s) ))s left"; return 0; fi
+  echo "$(stamp) [gap_diag] $label"
+  if timeout -s INT -k 60 750 env "${COMMON_ENV[@]}" "$PY" "$ROOT/perf/rfd4/g2small/gap_diag.py" "$@"; then
+    touch "$OUT/$label.done"
+  else
+    echo "$(stamp) [gap_diag] $label FAILED rc=$?"
+  fi
+}
+
+# 1. Width is the one untested mechanism at 128: it paid +1.8% going 256 b16 -> b32 in Run 7, and
+#    128 b128 holds the same pair-tensor footprint as the 256 b32 leg that ran clean.
+run_fair "128_b128_v6" "${COMMON_ENV[@]}" TT_BIO_LEVERS="${V6_LOFI},${V6_TOK}" \
+  -- "${FAIR128[@]}" --batch 128 --lane-width 128 --heads-on-card --out "$OUT/fair_128_b128_v6"
+# 2. The host gap is now the largest single item at 128 (9.25 s, 14.2% of a b64 batch).
+run_gap "gap_128_b64" --spec "$SPEC128" --weights "$W" --batch 64 --levers "${V6_LOFI},${V6_TOK}" \
+  --heads-on-card --out "$OUT/gap_128_b64_eager.json"
+# 3. The two levers bxf-rfd4 found at 336, priced whole-design at the small cells.
+run_fair "128_b64_v6fg" "${COMMON_ENV[@]}" TT_BIO_LEVERS="${V6_FG}" \
+  -- "${FAIR128[@]}" --batch 64 --lane-width 64 --heads-on-card --out "$OUT/fair_128_b64_v6fg"
+run_gap "gap_256_b16" --spec "$SPEC256" --weights "$W" --batch 16 --levers "${V6_LOFI},${V6_TOK}" \
+  --heads-on-card --out "$OUT/gap_256_b16_eager.json"
+run_fair "256_b16_v6fg" "${COMMON_ENV[@]}" TT_BIO_LEVERS="${V6_FG}" \
+  -- "${FAIR256[@]}" --batch 16 --lane-width 16 --heads-on-card --out "$OUT/fair_256_b16_v6fg"
+# 4. Does width keep paying past b32 at 256? Last, it only widens an already-clearing cell.
+run_fair "256_b64_v6" "${COMMON_ENV[@]}" TT_BIO_LEVERS="${V6_LOFI},${V6_TOK}" \
+  -- "${FAIR256[@]}" --batch 64 --lane-width 64 --heads-on-card --out "$OUT/fair_256_b64_v6"
+# 5. A base re-check closes the run as a drift guard on this card.
+run_fair "128_b32_base" -- "${FAIR128[@]}" --batch 32 --lane-width 32 --out "$OUT/fair_128_b32_base"
+
+echo "$(stamp) === Run 8 ALLDONE ==="
