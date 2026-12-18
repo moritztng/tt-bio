@@ -784,8 +784,19 @@ BH_X8_F = (WH_X8 | {"trimul_t1g8", "apb_sdpa", "apb_qkvf", "dit_fc123g", "dit_ma
 # Blackhole fast also takes trimul_t1_c512, which normal has carried since 2026-11-11 (above). Without it OpenDDE v2's
 # c_z 512 pair declines T1 on every call under --fast (T1_STATS 0 served / 5480 declined, cdk2x2 512) and falls back
 # to the unfused gated path: fast read 55.1 s against normal's 41.8 s (qb1 card 0, 2026-12-18). No-op at c_z 384.
-BH_FAST_LEVERS = ((WH_FAST_LEVERS - WH_X8 - WH_FAST_S2 - WH_PVD_F) | WS_FAST | {"ws_lofi", "trimul_bres_bh", "trimul_t1_c512"}
-                  | BH_DIT | BH_TRUNK | BH_X8_F)
+# Blackhole fast was built off the Wormhole fast set and so never took 27 kernel wins BH normal has carried
+# for weeks. Re-using them in fast is worth 1.15x on the 512-aa page cell and costs nothing in accuracy:
+# both verdict sets PASS (s11 CA-lDDT +0.0003 / pLDDT +0.0006, s512 -0.0004 / -0.0026), and the same-seed
+# top-pose move is under each complex's OWN re-seed move on 11 of 11 complexes of both sets (0.262 A on the
+# 4 complexes of s512 that reproduce within 2x the 0.60 A bar, N=16 of 44 folds, seed floor 1.798 A).
+# ws_chain and ws_ln come OFF: the hsplit pair below supersedes them and they collide at the same site.
+BH_FAST_NK = ({"triatt_sdpa_tail", "triatt_tail_wmc", "triatt_tail_t_pipe", "triatt_tail_pg", "triatt_tail_zt",
+               "triatt_tail_free", "triatt_head_groups", "triatt_pack_grid", "triatt_stream", "ws_hsplit",
+               "ws_hsplit_mmred", "ws_hsplit_wmc", "ws_b8_plain", "ws_l1acc", "trimul_t1_big", "trimul_t1_c256",
+               "trimul_t1_il4", "trimul_t2_wmc", "dit_adaln_m5", "dit_mask_mcast", "dit_hifi2", "dit_kv_res",
+               "pz_rows_dev", "small_mm", "atom_frame", "trimul_bres_hifi2", "trimul_gin_hifi2"})
+BH_FAST_LEVERS = (((WH_FAST_LEVERS - WH_X8 - WH_FAST_S2 - WH_PVD_F) | WS_FAST | {"ws_lofi", "trimul_bres_bh", "trimul_t1_c512"}
+                  | BH_DIT | BH_TRUNK | BH_X8_F | BH_FAST_NK) - {"ws_chain", "ws_ln"})
 # Wormhole fast writes triangle attention's q, k, v and gate bfp8 out of the fused LayerNorm (protenix.TRIATT_LN_B8_FAST),
 # now that the kernel does it on OpenDDE's two column groups. At fast's HiFi2 trunk the bf16 write was the cost: 640 x
 # c384 15.76 -> 11.05 ms per call (1000 MHz, spd-m-opendde lbg). Galaxy chip, separate-process ABBA, 2 warm folds per
