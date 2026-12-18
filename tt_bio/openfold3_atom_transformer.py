@@ -187,22 +187,31 @@ class OF3AtomTransformer(Module):
         In the sampler rollout ``s`` is the atom conditioning ``cl`` and ``z`` the blocked
         pair ``plm``; both are loop invariants, so this whole group is computed once per
         rollout instead of once per step. The sampler owns the cache, so a cached tensor
-        must never be deallocated by a consumer."""
+        must never be deallocated by a consumer.
+
+        ``s`` and ``z`` may carry a leading MEMBER axis M (one conditioning per target in a
+        cross-target batch, ``_denoise_members``); every invariant then has leading dim M and
+        lines up row for row with an ``a`` of M samples. M = 1 is the single-target shape."""
         nq, nk, H = self.N_QUERY, self.N_KEY, self.N_HEADS
+        M = int(z.shape[0])
+        assert int(s.shape[0]) == M, (tuple(s.shape), tuple(z.shape))
         z_ln = ttnn.layer_norm(z, weight=self.ln_z_w, epsilon=1e-5,
                                compute_kernel_config=self.compute_kernel_config)
         z_bias = []
         for b in range(3):
             zb = self._lin(z_ln, f"blocks.{b}.attention_pair_bias.linear_z.weight")
             zb = ttnn.to_layout(zb, ttnn.ROW_MAJOR_LAYOUT)
-            zb = ttnn.permute(ttnn.reshape(zb, (1, nb, nq, nk, H)), (0, 1, 4, 2, 3))
+            zb = ttnn.permute(ttnn.reshape(zb, (M, nb, nq, nk, H)), (0, 1, 4, 2, 3))
             z_bias.append(ttnn.to_layout(zb, ttnn.TILE_LAYOUT))
         ttnn.deallocate(z_ln)
         # s blocks are fixed across blocks (s = cl does not evolve).
         s_q = ttnn.to_layout(s, ttnn.ROW_MAJOR_LAYOUT)
-        s_q = ttnn.reshape(s_q, (1, nb, nq, 128))
+        s_q = ttnn.reshape(s_q, (M, nb, nq, 128))
         s_q = ttnn.to_layout(s_q, ttnn.TILE_LAYOUT)
-        s_k = self._gather_keys(s, key_block_idxs_tt, valid_mask, nb)
+        kidx = key_block_idxs_tt if M == 1 else sample_offset_index(key_block_idxs_tt, M, int(s.shape[1]))
+        s_k = self._gather_keys(s, kidx, valid_mask, nb)
+        if kidx is not key_block_idxs_tt:
+            ttnn.deallocate(kidx)
         ada_raw = [self._lin(s, f"blocks.{b}.attention_pair_bias.linear_ada_out.weight",
                              f"blocks.{b}.attention_pair_bias.linear_ada_out.bias")
                    for b in range(3)]
@@ -287,12 +296,27 @@ class OF3AtomTransformer(Module):
         off = off + lead
         out = []
         for b in range(3):
-            bias = (self._superset_host(z_bias[b], mask_bias, off, W, nb) if _SUPERSET_HOST
-                    else self._superset_device(z_bias[b], mask_bias, off, W, nb))
+            bias = self._superset_members(z_bias[b], mask_bias, off, W, nb)
             terms = ((self._sig(self.adaln_q[b].s_terms(s)), self._sig(self.adaln_k[b].s_terms(s)))
                      if _T.ADALN_S_HOIST else ((), ()))   # () not None: the cache free walks it
             out.append((bias, *terms))
         return out
+
+    def _superset_members(self, zb, mask_bias, off, W, nb):
+        """One block's superset bias, ``[M, H*nb, nq, W]``: one ``[1, ...]`` bias per member
+        of ``zb``'s leading axis, stacked so the SDPA reads a per-batch mask. The members
+        share the key windows (one index), so ``off`` and ``W`` are common to all of them."""
+        M = int(zb.shape[0])
+        one = ((lambda x: self._superset_host(x, mask_bias, off, W, nb)) if _SUPERSET_HOST
+               else (lambda x: self._superset_device(x, mask_bias, off, W, nb)))
+        if M == 1:
+            return one(zb)
+        parts = [one(ttnn.slice(zb, (m, 0, 0, 0, 0), (m + 1, *[int(d) for d in zb.shape[1:]])))
+                 for m in range(M)]
+        full = ttnn.concat(parts, dim=0)
+        for t in parts:
+            ttnn.deallocate(t)
+        return full
 
     def _superset_host(self, zb, mask_bias, off, W, nb):
         """One block's superset bias built on the host (the reference for `_superset_device`)."""
