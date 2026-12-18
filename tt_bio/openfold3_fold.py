@@ -750,6 +750,100 @@ class OpenFold3(Module):
                 "nb": nb, "NP": NP, "n_tok_pad": n_tok_pad}
 
     @_T.under_lever_scope
+    def fold_many(self, targets, *, no_rollout_steps, seed, progress_fn=None,
+                  distogram=True):
+        """Fold B DIFFERENT TARGETS down one batched diffusion trajectory. One result each.
+
+        Each entry of ``targets`` is the keyword set ``fold`` takes for one target
+        (``template_feat``, ``msa_feat``, ``s_input``, ``relpos``, ``token_bonds``,
+        ``token_mask``, ``dm_aux_host``, ``n_atom``, ``n_token``, and optionally
+        ``confidence_aux_host`` and ``template_slots``). Returns a list of
+        ``OpenFold3FoldResult``, one per target, in input order.
+
+        The trunk runs per target: its pair ops already fill the grid at production N, so a
+        batch axis buys nothing there. The diffusion is the opposite -- its tensors are atom-
+        and token-sized and leave the grid idle -- so the B conditionings go down one rollout
+        and the token DiT runs once a step over the stack. ``fold`` and ``fold_many`` share
+        ``_trunk_cond``, so a batched member runs the same trunk as a single fold.
+
+        One sample per target: the sample axis and the member axis are the same axis in the
+        diffusion module, and a batch of targets is the one worth spending it on. Targets must
+        already share their atom and token counts -- bucket before calling; the sampler refuses
+        a token mask that differs across members rather than folding one target's over
+        another's coordinates.
+        """
+        B = len(targets)
+        if B == 1:
+            return [self.fold(no_rollout_steps=no_rollout_steps, seed=seed,
+                              progress_fn=progress_fn, distogram=distogram, **targets[0])]
+        n_atom = targets[0]["n_atom"]
+        n_token = targets[0]["n_token"]
+        for b, tgt in enumerate(targets):
+            if (tgt["n_atom"], tgt["n_token"]) != (n_atom, n_token):
+                raise ValueError(
+                    f"target {b} has {tgt['n_atom']} atoms / {tgt['n_token']} tokens against "
+                    f"{n_atom} / {n_token} for target 0: bucket the batch before fold_many")
+        conds = [self._trunk_cond(
+            template_feat=t["template_feat"], msa_feat=t["msa_feat"], s_input=t["s_input"],
+            relpos=t["relpos"], token_bonds=t["token_bonds"], token_mask=t["token_mask"],
+            dm_aux_host=t["dm_aux_host"], n_atom=t["n_atom"], n_token=t["n_token"],
+            progress_fn=progress_fn, template_slots=t.get("template_slots"))
+            for t in targets]
+        nb, NP, n_tok_pad = conds[0]["nb"], conds[0]["NP"], conds[0]["n_tok_pad"]
+        dram_peak("of3 fold_many: trunks done")
+        noise_schedule = create_noise_schedule(no_rollout_steps, **self.ns_cfg)
+        # Member b draws from seed + b, exactly what folding it alone with this seed would
+        # draw, so a target's coordinates do not depend on who else was in its batch.
+        rollouts = [self._gen_rollout(noise_schedule, n_atom, seed + b) for b in range(B)]
+        _, _, _, _, t_l, c_tau_l = rollouts[0]
+        members = []
+        for b, (tc, tgt, r) in enumerate(zip(conds, targets, rollouts)):
+            aux = tc["aux"]
+            members.append({
+                "si_trunk_dev": tc["si_trunk_d"], "si_input_dev": tc["si_input_dev"],
+                "zij_trunk_dev": tc["zij_trunk_d"], "relpos_dev": tc["relpos_dev"],
+                "pair_mask_dev": tc["pair_mask_dev"], "tok_mask_dev": tc["tok_mask_dev"],
+                "cl0_dev": aux["cl0_d"], "plm0_dev": aux["plm0_d"],
+                "atom_mask_col_dev": aux["amc_d"], "atom_mask_col_na_dev": aux["amc_na_d"],
+                "atom_to_token_idx_tt": aux["idx_tt"], "npe_flat_idx_tt": aux["flat_tt"],
+                "npe_zij_mask": aux["zij_mask_d"], "enc_key_block_idxs_tt": aux["kidx_tt"],
+                "enc_valid_mask": aux["valid_d"], "enc_mask_bias": aux["mb_d"],
+                "enc_pair_mask": aux["pm_d"], "atom_to_token_mean_tt": aux["mean_d"],
+                "rots": r[1], "trans": r[2], "noise": r[3],
+                # Match the bfloat16 rounding ft() applied, as fold() does.
+                "xl_init_host": r[0].float().to(torch.bfloat16).float(),
+                "atom_mask_host": tgt["dm_aux_host"]["atom_mask"].float()
+                                      .to(torch.bfloat16).float(),
+            })
+        xl_final_devs = self.sampler.run_members(
+            members, conds[0]["aux"]["tok_pad_tt"], conds[0]["aux"]["tok_col_pad_tt"],
+            n_atom, NP, nb, n_token, n_tok_pad, t_l, c_tau_l, self.step_scale,
+            progress_fn=progress_fn)
+        del rollouts
+        results = []
+        for b, (tc, tgt, xf) in enumerate(zip(conds, targets, xl_final_devs)):
+            ttnn.deallocate(tc["relpos_dev"])    # the sampler's pair branch was its last reader
+            sample = torch.Tensor(ttnn.to_torch(xf)).float().reshape(n_atom, 3)
+            ttnn.deallocate(xf)
+            confidence = []
+            cah = tgt.get("confidence_aux_host")
+            if cah is not None:
+                if progress_fn is not None:
+                    progress_fn("confidence", step=0, total=0)
+                si_trunk = torch.Tensor(ttnn.to_torch(tc["si_trunk_d"])).float().reshape(n_token, -1)
+                shared = {"zij_trunk_d": tc["zij_trunk_d"]}
+                if not distogram:
+                    shared["distogram"] = None
+                confidence = [self._confidence(sample, tgt["s_input"], si_trunk, None, cah, shared)]
+                if "z_ij_d" in shared:
+                    li_d, lj_d, tables_d = shared["z_ij_d"]
+                    for t in (li_d, lj_d, *tables_d):
+                        ttnn.deallocate(t)
+            results.append(OpenFold3FoldResult([sample], confidence, 0))
+        dram_peak(f"of3 fold_many done [members={B}]")
+        return results
+
+    @_T.under_lever_scope
     def fold(self, *, template_feat, msa_feat, s_input, relpos, token_bonds,
              token_mask, dm_aux_host, n_atom, n_token, no_rollout_steps, seed,
              no_samples=1, confidence_aux_host=None, progress_fn=None,
