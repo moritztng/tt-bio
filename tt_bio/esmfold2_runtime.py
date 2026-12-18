@@ -1892,6 +1892,29 @@ _LM_STOCK = "+lm_sdpa_stock+lm_ln_stock"
 # The ESMC language model on Blackhole as ESMFold2 folded it before ESMC took the Wormhole LM path there: graded on
 # ESMC's embeddings only, not on a fold yet.
 _BH_LM_KEEP = "+lm_qk_chain+lm_gate_ng+lm_k64+lm_linear"
+# ef2_atom_rope and atom_l1 sat in _WH_EXTRA only, so Blackhole never took either, though neither is
+# Wormhole-specific: the rope lever is an exact permutation matmul and atom_l1 is placement only. Both are
+# BIT-EXACT on Blackhole (CIF digest 34068b4cbb70dfbd with and without, 512 aa cdk2x2) and both pay there.
+# In-process A/B against LEVERS_FAST, p150a qb1 card 3 at 1350 MHz in every leg, ESMFold2-Fast --fast 512 aa
+# (artifacts/bxf-esmf/probe_fold_levers.json, probe_fold_detached.log): ef2_atom_rope 6.681 -> 6.433 s
+# (diffusion draw 1.187 -> 0.915 s), atom_l1 6.681 -> 6.599 s (draw -> 1.120 s), and the PAIR 6.730 -> 6.217 s
+# (-0.513 s, draw 1.244 -> 0.785 s). They overlap in the atom transformer, so the pair beats the sum of the two.
+_BH_EXTRA = "+ef2_atom_rope+atom_l1"
+# Blackhole --fast takes three more on top of _BH_EXTRA. ws_lut2 runs the pair SwiGLU sigmoid from the 3-segment
+# LUT instead of the degree-2 polynomial, ws_psilu moves that silu onto the packer thread, and trimul_bres_hifi2 runs
+# the trimul einsum at HiFi2. None is Wormhole-specific; Blackhole simply had no --fast set of its own to hold them.
+# (The remark above _WH_EXTRA that ws_psilu costs +0.15 s on Blackhole is a loaded-box page reading; it pays here.)
+# In-process A/B against LEVERS_FAST + _BH_EXTRA, p150a qb1 card 3 at 1350 MHz in every leg, ESMFold2-Fast --fast
+# 512 aa cdk2x2: 6.730 -> 5.730 s for the three as a stack (ws_lut2 + ws_psilu alone 6.262 s).
+# They move the CIF digest, so they are graded as a stack (sub-additive, never summed) on BOTH accuracy sets,
+# 11 complexes x 5 seeds x 5 samples = 55 paired folds each, qb1 card 3, fast bar
+# (artifacts/bxf-esmf/grade, reports in ~/bxf-esmf/report-{s512,full}.md on pc):
+#   512-token set: CA-lDDT +0.0037 [+0.0002, +0.0079], DockQ +0.0077 [+0.0007, +0.0168], pLDDT -0.0002,
+#     docking 29 -> 30 of 55, same-seed top-pose median 1.588 A against a 2.827 A A/A seed floor. PASS.
+#   full set:      CA-lDDT -0.0001 [-0.0016, +0.0013], DockQ -0.0007 [-0.0050, +0.0040], pLDDT -0.0012,
+#     docking 30 of 55 both, top-pose median 1.270 A against a 1.616 A seed floor. PASS.
+# Normal mode keeps only the bit-exact _BH_EXTRA pair: these three are graded at the fast bar, not the normal one.
+_BH_FAST_EXTRA = "+ws_lut2+ws_psilu+trimul_bres_hifi2"
 
 
 def fold_levers(fast: bool) -> str:
@@ -1907,7 +1930,7 @@ def fold_levers(fast: bool) -> str:
         levers = "+".join(n for n in levers.split("+") if n not in drop)
         levers += (_WH_FAST_EXTRA if fast else _WH_NORMAL_EXTRA) + _WH_EXTRA
     else:
-        levers += _BH_LM_KEEP
+        levers += _BH_LM_KEEP + _BH_EXTRA + (_BH_FAST_EXTRA if fast else "")
     return levers + _LM_STOCK + spec
 
 
