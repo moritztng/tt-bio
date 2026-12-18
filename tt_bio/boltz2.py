@@ -295,6 +295,19 @@ WH_LEVERS_FAST = LEVERS_FAST | {"triatt_ln", "apb_ln", "dit_cond_jit", "trimul_s
 # on cdk2x2_512 (qb2 card 0, n=6, AICLK medians 1325 on / 1334 off, min 1225 MHz): -0.220 s/fold paired median
 # (6/6 pairs negative, steady-state 5.211 -> 4.995 s), 12/12 warm folds bit-exact CIF SHA-256 89d30e30138ad90c;
 # individually SDPA-ZONE -0.163 s (AICLK 1315/1334) and D3b -0.067 s (AICLK 1325/1334), both bit-exact.
+# dit_hifi2 + dit_w8 + dit_qkvf_h2 (token-DiT precision, bzg-dit-stepprec, 2026-12-18): runs the bf16 token-DiT
+# linears at HiFi2, caches their weights as bfloat8_b, and runs the 4,800 token-DiT _sdpa32_fused calls at HiFi2
+# (overriding dit_qkvf_h4), while keeping the attention mask in bf16 (dit_mask8 stays --fast-only: adding dit_mask8
+# caused the earlier grade_bisect pose failure). Graded on the normal bar against the PR #79 ship stack on Galaxy
+# .33 (88 paired folds per set, 11 complexes x 8 seeds, 0 failed/non-finite): 11-set PASS (DockQ -0.0073 [-0.0210,
+# +0.0029], CA-lDDT -0.0036 [-0.0081, +0.0023], TM -0.0031 [-0.0070, +0.0015], pLDDT -0.0024, worst complex -0.005,
+# ipTM +0.0425 [+0.0219, +0.0659], same-seed pose median 1.316 A vs 1.485 A seed floor, docking 48/88 both arms);
+# cropped-512 PASS (DockQ -0.0146 [-0.0314, +0.0008], CA-lDDT -0.0049 [-0.0101, +0.0021], TM -0.0064 [-0.0193,
+# +0.0056], pLDDT -0.0026, worst complex -0.008, ipTM +0.0688 [+0.0306, +0.1232], pose 1.883 A vs 2.016 A floor,
+# docking 48/88 both arms). Multi-size smoke 256..1536 PASS (0 OOM, 0 non-finite). Locked 130 W ABBA on Galaxy .33
+# (cfcb_512, AICLK sampled during folds, 0 clock artifacts, stable digests): B=8 13 pairs chips 18-23,25 -0.1943
+# s/fold median (3.7649 @ 1234 -> 3.5617 @ 1231 MHz, range -0.2410..-0.1755); width-16 8 pairs chips 0,1,2,29
+# -0.2166 s/fold median (3.7337 -> 3.5105 @ 1222 MHz, range -0.2437..-0.1797).
 BH_LEVERS_NORMAL = LEVERS_NORMAL | {"triatt_tail", "adaln_mod", "transition_ws", "ws_resid", "atom_l1", "dit_qkvf",
                                    "dit_qkvf_h4", "trimul_t2", "trimul_t2_psig", "trimul_sig6", "atom_kvw",
                                    "trimul_x8", "pair_x8t", "triatt_k1", "triatt_ln", "trimul_t1", "trimul_t1_psig",
@@ -304,7 +317,8 @@ BH_LEVERS_NORMAL = LEVERS_NORMAL | {"triatt_tail", "adaln_mod", "transition_ws",
                                    "dit_gres_n3", "dit_qbox", "dit_shard", "dit_fc123g", "atom_mod", "dit_tl1",
                                    "dit_cond_l1", "dit_act_l1", "pair_ln", "pair_ln_hm", "apb_qkvf_bf16", "ie_dev",
                                    "dit_ew_f32", "dit_cond_sh8", "atom_trans_gres", "dit_bias8", "pair_trans_pb",
-                                   "diff_lanes", "dit_qsplit", "dit_sdpa_rd", "dit_sig_cons", "dit_sig_bf16"}
+                                   "diff_lanes", "dit_qsplit", "dit_sdpa_rd", "dit_sig_cons", "dit_sig_bf16",
+                                   "dit_hifi2", "dit_w8", "dit_qkvf_h2"}
 # triatt_lofi is fast-only (2026-12-17): it is the whole of the drift that the 88-fold cropped-512 normal grade saw
 # between PR #53 and PR #74. Bisected by PR on 88 paired folds per arm (state/bzg/MAINGRADE.md): #65 TM -0.0032
 # [-0.0080, +0.0015] passes, #70 (the PR that put triatt_lofi in Blackhole normal) TM -0.0076 [-0.0148, -0.0013]
@@ -345,22 +359,11 @@ BH_LEVERS_NORMAL = LEVERS_NORMAL | {"triatt_tail", "adaln_mod", "transition_ws",
 # 0.375 A CA. The same three FAILED the stricter normal bar as one block (run7/n_prec: DockQ -0.0077
 # [-0.0176, -0.0001] excludes 0, pose median 1.587 A vs a 1.564 A floor), so the split grade (run9) priced the two
 # halves separately against the same base and only the token-DiT half entered normal; see the normal grade below.
-# dit_hifi2 + dit_mask8 + dit_w8 are fast-only (graded on this base, 2026-12-17): the token DiT caches its matmul
-# weights as bfloat8_b and runs its matmuls and mask at HiFi2/bfp8, worth -0.246 s of 200-step diffusion replay
-# (2.299 -> 2.062 s, probe_v4_all on cdk2x2_512 at AICLK 1331-1350 MHz). They passed the normal bar alone against the
-# older 659e18c1f base (run9/n_w8: DockQ -0.0039 [-0.0150, +0.0044], pose 1.276 A vs a 1.564 A floor), but on the
-# current normal set they do not. Two 44-fold BH normal grades on qb2 p300c (11 complexes x seeds 101-104, 5 samples,
-# base = this set without them): stacked on top of the full set, TM -0.0033 [-0.0063, -0.0001] excludes 0
-# (grade_union.md); with triatt_lofi swapped out for them, same-seed pose median 1.698 A against a 1.543 A A/A seed
-# floor (grade_bisect.md). Both FAIL, so the token-DiT three live in --fast; triatt_lofi later left normal too,
-# on the 88-fold bisect above.
-# dit_qkvf_h2 (fast-only): overrides dit_qkvf_h4 so the 4,800 token-DiT _sdpa32_fused calls run at HiFi2 instead of
-# HiFi4. 44-fold BH fast grade with dit_w8 and triatt_lofi against 659e18c1f normal (run7/f_prec): PASS, 0
-# failed/non-finite, CA-lDDT -0.0053 [-0.0107, +0.0015] against the 0.03 bar, pLDDT -0.0024 (worst complex -0.009 vs
-# the 0.05 bar), docking 24/44 both arms, same-seed pose 1.632 A against a 1.564 A floor. Benchlocked 6-pair
-# interleaved ABBA on cdk2x2_512 at AICLK min median 1312-1325 MHz: -0.443 s/fold on top of the rest of fast.
+# dit_mask8 stays fast-only: adding the bfp8 attention mask on top of dit_hifi2 + dit_w8 pushed the earlier 44-fold
+# grade_bisect pose median above the seed floor (1.698 A vs 1.543 A), whereas dit_hifi2 + dit_w8 + dit_qkvf_h2
+# without dit_mask8 passed 88-fold normal grades on both the 11-complex and cropped-512 sets (see BH_LEVERS_NORMAL).
 BH_LEVERS_FAST = BH_LEVERS_NORMAL | {"acc_off", "trimul_bres_bh", "opm_b8", "trimul_gin", "triatt_lofi",
-                                     "dit_chunk", "dit_hifi2", "dit_mask8", "dit_w8", "small_mm", "dit_qkvf_h2"}
+                                     "dit_chunk", "dit_mask8", "small_mm"}
 
 
 def _under_levers(method):
