@@ -1031,7 +1031,7 @@ class OpenFold3HostInputs:
 
 
 def openfold3_host_inputs(path: Path, cfg: dict[str, Any], *, model_name: str = "openfold3",
-                          levers: tuple = ()) -> "OpenFold3HostInputs":
+                          levers: tuple = (), quiet: bool = False) -> "OpenFold3HostInputs":
     """Query -> MSA -> features -> block aux, template slots and relpos.
 
     Lifted verbatim out of `_WorkerState._predict_openfold3_one`, which now calls it, so the
@@ -1147,7 +1147,7 @@ def openfold3_host_inputs(path: Path, cfg: dict[str, Any], *, model_name: str = 
     # IndexError. Relink it under the canonical name first; bytes unchanged.
     of3_query = normalize_openfold3_msa_paths(
         of3_query, msa_dir, openbind=(model == "openbind"))
-    if want_msa:
+    if want_msa and not quiet:   # a prefetch (quiet) runs beside ANOTHER job's fold: its progress is not ours
         report_progress("msa")
     of3_query = resolve_openfold3_msas(
         of3_query, msa_dir, target_id=path.stem,
@@ -2470,7 +2470,7 @@ class _WorkerState:
             return                            # the job's own staging reports it
         job_cfg = dict(cfg, job_id=job["id"])
         self._of3_ready[job["id"]] = self._of3_pool.submit(
-            openfold3_host_inputs, path, job_cfg, model_name=model_name, levers=levers)
+            openfold3_host_inputs, path, job_cfg, model_name=model_name, levers=levers, quiet=True)
 
     def _predict_openfold3_one(self, path: Path, cfg: dict[str, Any]):
         """OpenFold3 fold: sequence(s) -> per-chain MSA -> fixture-free on-device fold
