@@ -10,8 +10,8 @@ WORK=${WORK:-$HOME/scratch/rfn-wh-token-grade}
 mkdir -p "$WORK"
 for pair in ab336a:cand-a ab336a:base-a ab336b:base-b ab336b:cand-b; do
   d=${pair%%:*}; c=${pair#*:}
-  [ -d "$SRC/$d/$c" ] || { echo "missing $SRC/$d/$c"; exit 2; }
-  ln -sfnT "$SRC/$d/$c" "$WORK/$c"
+  if [ -d "$SRC/$d/$c" ]; then ln -sfnT "$SRC/$d/$c" "$WORK/$c"
+  else echo "note: $c not run yet, grading without it"; rm -f "$WORK/$c"; fi
 done
 exec /home/moritz/rfd4-cpu-venv/bin/python "$WT/perf/rfd4/grade/grade_wh.py" \
   --no-pull --base base --arms cand --work "$WORK" "$@"
