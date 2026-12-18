@@ -18,7 +18,9 @@ FLOOR (A/A, base arm only): |base(s) - base(s')| over seed pairs, per metric, an
 top poses (CA RMSD after a whole-complex fit, resolved residues only). What re-running the base with another seed
 moves; every test delta is read against it.
 PAIRED: test(s) - base(s), same seed; averaged per complex over seeds, then a percentile bootstrap over complexes
-(20,000 resamples) for the 95 % interval. Same-seed pose deviation test vs base is quoted in A beside the floor.
+(20,000 resamples) for the 95 % interval. Same-seed pose deviation test vs base is quoted in A beside the floor,
+pooled and again on the REPRODUCIBLE SUBSET: the complexes whose own A/A pose median is within the kill bar, with
+N of the total. A pooled median over a panel holding multi-pose complexes measures the panel, not the lever.
 
 Inputs outside the 11-set (size ladder, c730, PopVax: no deposited structure) get a NO-TRUTH table: the test's top
 pose against the base's at the same seed (CA RMSD, CA-lDDT with the base as reference, pLDDT delta) beside the same
@@ -289,7 +291,7 @@ def main():
 
         # A/A floor of the base arm.
         P(f"### FLOOR (A/A, {a.base} seed vs seed, median / mean of |diff|)\n")
-        floor, pose_floor = {}, []
+        floor, pose_floor, pose_floor_by = {}, [], defaultdict(list)
         for p in pdbs:
             ss = sorted(s for q, s in B if q == p)
             for s1, s2 in itertools.combinations(ss, 2):
@@ -298,6 +300,7 @@ def main():
                 x, y = B[(p, s1)]["top_ca"], B[(p, s2)]["top_ca"]
                 if x is not None and y is not None:
                     pose_floor.append(rmsd(x, y))
+                    pose_floor_by[p].append(rmsd(x, y))
         P("| metric | n pairs | median | mean |\n|---|---|---|---|")
         for m in M:
             v = floor.get(m, [])
@@ -337,6 +340,54 @@ def main():
         far = sorted(((rmsd(T[k]["top_ca"], B[k]["top_ca"]), k) for k in paired
                       if T[k]["top_ca"] is not None and B[k]["top_ca"] is not None), reverse=True)[:3]
         P("Largest same-seed pose deviations: " + ", ".join(f"{p} seed {s} {d:.2f} A" for d, (p, s) in far) + "\n")
+
+        # Reproducible subset (orchestrator 2026-12-18): a pooled median over a panel whose own members move
+        # several Angstrom when rerun against themselves measures the panel, not the lever. Re-read the same-seed
+        # deviation on the complexes whose own A/A pose median is within the kill bar. The A/A arm picks the
+        # subset, never the test, and N is always on the page beside the pooled number.
+        repro = {p: statistics.median(v) for p, v in pose_floor_by.items() if v}
+        keep = {p for p, d in repro.items() if d <= KILL_BAR}
+        sub = [rmsd(T[k]["top_ca"], B[k]["top_ca"]) for k in paired if k[0] in keep
+               and T[k]["top_ca"] is not None and B[k]["top_ca"] is not None]
+        # Per complex, the lever's same-seed move beside that complex's own re-seed move. Scale-free, nothing
+        # chosen by hand: a complex that is stable against itself and moves under the test is the leak this read
+        # is looking for.
+        dev_by = defaultdict(list)
+        for k in paired:
+            if T[k]["top_ca"] is not None and B[k]["top_ca"] is not None:
+                dev_by[k[0]].append(rmsd(T[k]["top_ca"], B[k]["top_ca"]))
+        P(f"| complex | A/A pose median (A) | {a.test} vs {a.base} same-seed median (A) | ratio |"
+          "\n|---|---|---|---|")
+        over = []
+        for p in sorted(repro):
+            d = statistics.median(dev_by[p]) if dev_by.get(p) else float("nan")
+            P(f"| {p} | {repro[p]:.2f} | {d:.2f} | {d / repro[p]:.2f} |")
+            if d > repro[p]:
+                over.append(p)
+        P(f"\nComplexes whose same-seed deviation exceeds their OWN A/A re-seed deviation: "
+          f"{len(over)} of {len(repro)}" + (f" {sorted(over)}" if over else "") + ".")
+        if sub:
+            P(f"REPRODUCIBLE SUBSET (own A/A median <= {KILL_BAR} A): {len(keep)} of {len(pdbs)} complexes "
+              f"{sorted(keep)}, {len(sub)} of {len(dev)} paired folds. Same-seed deviation on it: median "
+              f"{statistics.median(sub):.3f} A, max {max(sub):.3f} A, against pooled median "
+              f"{statistics.median(dev):.3f} A and kill bar {KILL_BAR} A.\n")
+        else:
+            P(f"REPRODUCIBLE SUBSET (own A/A median <= {KILL_BAR} A): EMPTY, 0 of {len(pdbs)} complexes. The "
+              f"lowest per-complex A/A median on this panel is {min(repro.values()):.2f} A, so the {KILL_BAR} A "
+              f"bar is below what the panel reproduces against itself on EVERY complex and no lever can be read "
+              f"against it here. Pooled median {statistics.median(dev):.3f} A; use the per-complex ratios "
+              f"above.")
+            # Fall back to the most reproducible complexes the panel actually has, at a threshold fixed in code
+            # (2x the kill bar) so the subset is never picked by which complexes flatter the test.
+            keep2 = {q for q, d in repro.items() if d <= 2 * KILL_BAR}
+            sub2 = [rmsd(T[k]["top_ca"], B[k]["top_ca"]) for k in paired if k[0] in keep2
+                    and T[k]["top_ca"] is not None and B[k]["top_ca"] is not None]
+            if sub2:
+                P(f"MOST REPRODUCIBLE SUBSET (own A/A median <= {2 * KILL_BAR} A, 2x the bar, threshold fixed "
+                  f"in code): {len(keep2)} of {len(pdbs)} complexes {sorted(keep2)}, {len(sub2)} of {len(dev)} "
+                  f"paired folds. Same-seed deviation on it: median {statistics.median(sub2):.3f} A, max "
+                  f"{max(sub2):.3f} A, against the {KILL_BAR} A kill bar.")
+            P("")
 
         # Verdict.
         why = []
