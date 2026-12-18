@@ -189,3 +189,72 @@ def test_worker_prepare_many_and_single_overlap(monkeypatch, tmp_path):
     res = fin()
     assert emit_calls == ["a.yaml"]
     assert res[0][0]["plddt"] == 0.9
+
+
+def test_merge_conds_handles_non_sliceable_ttnn_shape(monkeypatch):
+    """ttnn.Shape supports integer indexing and iteration but rejects slice indexing."""
+    from tt_bio import protenix as PX, tenstorrent as TT
+
+    class StrictShape:
+        def __init__(self, dims):
+            self._dims = tuple(dims)
+        def __len__(self):
+            return len(self._dims)
+        def __getitem__(self, idx):
+            if not isinstance(idx, int):
+                raise TypeError(f"StrictShape rejects {type(idx).__name__}")
+            return self._dims[idx]
+
+    class FakeTensor:
+        def __init__(self, dims, dtype="bf16", on_dev=True):
+            self.shape = StrictShape(dims)
+            self.dtype = dtype
+            self._on_dev = on_dev
+            self.freed = False
+        def storage_type(self):
+            return "DEV" if self._on_dev else "HOST"
+
+    class FakeDiff:
+        device_dit = True
+        def _atom_cond(self, c, *, terms=True):
+            pass
+        def _atom_terms(self, m):
+            m["_terms_recomputed"] = True
+
+    fake_ttnn = SimpleNamespace(
+        float32="fp32", bfloat8_b="bfp8", TILE_LAYOUT="TILE",
+        StorageType=SimpleNamespace(DEVICE="DEV"),
+        reshape=lambda t, shp: FakeTensor(shp, t.dtype),
+        concat=lambda ts, dim=0: FakeTensor(
+            (sum(t.shape[0] for t in ts), *tuple(ts[0].shape)[1:]), ts[0].dtype),
+        to_layout=lambda t, lay: t,
+        deallocate=lambda t: setattr(t, "freed", True),
+    )
+    monkeypatch.setattr(PX, "ttnn", fake_ttnn)
+    monkeypatch.setattr(TT, "host_unpark", lambda t: t if t._on_dev else FakeTensor(tuple(t.shape), t.dtype, True))
+    monkeypatch.setattr(TT, "place_by_reserve", lambda t, r: t)
+
+    def make_cond():
+        return {
+            "c_l": torch.zeros(64, 128),
+            "s_inputs": torch.zeros(16, 449),
+            "c_la_dev": FakeTensor((64, 128)),
+            "ss_base": FakeTensor((16, 384)),
+            "Smean_dev": FakeTensor((16, 64)),
+            "S_dev": FakeTensor((64, 16)),
+            "p_dev": FakeTensor((2, 32, 128, 16)),
+            "atxE_bias": ([FakeTensor((2, 4, 32, 128))], None),
+            "atxD_bias": ([FakeTensor((2, 4, 32, 128))], None),
+            "dit_block_biases": [FakeTensor((1, 16, 32, 32), on_dev=True),
+                                 FakeTensor((1, 16, 32, 32), on_dev=False)],
+        }
+
+    c0, c1 = make_cond(), make_cond()
+    b0_dev, b1_dev = c0["dit_block_biases"][0], c1["dit_block_biases"][0]
+    merged = PX.merge_conds(FakeDiff(), [c0, c1])
+    assert merged["_members"] == 2
+    assert merged["_terms_recomputed"] is True
+    assert len(merged["dit_block_biases"]) == 2
+    assert tuple(merged["dit_block_biases"][0].shape) == (2, 16, 32, 32)
+    assert b0_dev.freed and b1_dev.freed
+    assert c0["dit_block_biases"] == [None, None]

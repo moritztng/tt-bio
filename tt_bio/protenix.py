@@ -5108,7 +5108,7 @@ def merge_conds(diffusion_module, conds):
         n_blocks = len(conds[0]["dit_block_biases"])
         sample_b = conds[0]["dit_block_biases"][0]
         bpe = 4 if sample_b.dtype == ttnn.float32 else (1 if sample_b.dtype == ttnn.bfloat8_b else 2)
-        reserve = 4 * _T._padded_bytes((B, *tuple(int(d) for d in sample_b.shape[1:])), bpe)
+        reserve = 4 * _T._padded_bytes((B, *tuple(int(d) for d in sample_b.shape)[1:]), bpe)
         merged_biases = []
         for b in range(n_blocks):
             origs = [c["dit_block_biases"][b] for c in conds]
