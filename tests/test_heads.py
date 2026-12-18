@@ -102,7 +102,7 @@ def test_no_head_writes_nothing(tmp_path):
 
 
 def test_the_models_with_a_head_adapter_read_it():
-    assert FLAG_READERS["--head"] == ("boltz2", "esmfold2", "esmfold2-fast")
+    assert FLAG_READERS["--head"] == ("boltz2", "esmfold2", "esmfold2-fast", "esmfold2.1", "esmfold2.1-fast")
 
 
 class _Esmfold2(torch.nn.Module):
