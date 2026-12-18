@@ -1,0 +1,1 @@
+/home/ttuser/.coworker/wt/bxf-rfd4/artifacts/bxf-rfd4/grade1/grade-stack: n=32 designed-chain CA RMSD median 1.74 A (max 6.66) against a seed floor median 28.07 A, ratio 0.062 (kill line 0.5)
