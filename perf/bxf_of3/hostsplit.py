@@ -30,10 +30,21 @@ def main() -> int:
     ap.add_argument("--fast", action="store_true")
     a = ap.parse_args()
     sys.path.insert(0, str(a.tree))
-    from tt_bio.worker import openfold3_host_inputs
+    from tt_bio.main import _resolve_sampling_steps
+    from tt_bio.worker import openfold3_host_inputs, _ensure_local_artifacts
 
     names = [n for n in a.inputs.split(",") if n]
-    cfg = {"model": "openfold3", "fast": a.fast, "samples": 1, "seed": 101}
+    # The cfg the rate lane folds with, so this times the serving path's own featurisation.
+    cfg = dict(model="openfold3", fast=a.fast, output_format="cif", recycling_steps=None,
+               sampling_steps=_resolve_sampling_steps(None, "openfold3"), diffusion_samples=1,
+               seed=101, trace=False, msa_dir=str(a.data / "msa"), msa_cache_only=True,
+               struct_dir=None, use_msa_server=True, msa_db_path=None, use_envdb=False,
+               msa_endpoint=None, single_sequence=False,
+               msa_server_url="https://api.colabfold.com", msa_pairing_strategy="greedy",
+               msa_server_username=None, msa_server_password=None, api_key_value=None,
+               max_msa_seqs=8192, write_pae=False, write_pde=False, write_embeddings=False,
+               method=None)
+    _ensure_local_artifacts(cfg)
     rec = {"tree": str(a.tree), "host": os.uname().nodename, "fast": a.fast,
            "inputs": names, "passes": []}
     for p in range(a.repeat):
