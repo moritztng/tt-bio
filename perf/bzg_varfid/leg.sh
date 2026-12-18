@@ -9,8 +9,8 @@ NAME=$1
 CHIP=$2
 shift 2
 case "$CHIP" in
-  14|16|17|28|30) ;;
-  *) echo "refused: chip $CHIP not in booked {14,16,17,28,30}"; exit 2 ;;
+  3|4|10|11|14|16|17|28|30) ;;
+  *) echo "refused: chip $CHIP not in booked {3,4,10,11,14,16,17,28,30}"; exit 2 ;;
 esac
 TIMING=0
 if [[ ${1:-} == --timing-lock ]]; then TIMING=1; shift; fi
