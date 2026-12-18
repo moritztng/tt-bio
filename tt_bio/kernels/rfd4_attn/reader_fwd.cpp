@@ -16,16 +16,19 @@ void kernel_main() {
     constexpr uint32_t Qt = get_compile_time_arg_val(3);
     constexpr uint32_t layout_bnhd = get_compile_time_arg_val(4);
     constexpr uint32_t KV_SHARE = get_compile_time_arg_val(5);
+    constexpr uint32_t HAS_MASK = get_compile_time_arg_val(6);
 
-    constexpr auto q_args = TensorAccessorArgs<6>();
+    constexpr auto q_args = TensorAccessorArgs<7>();
     constexpr auto k_args = TensorAccessorArgs<q_args.next_compile_time_args_offset()>();
     constexpr auto v_args = TensorAccessorArgs<k_args.next_compile_time_args_offset()>();
     constexpr auto bias_args = TensorAccessorArgs<v_args.next_compile_time_args_offset()>();
+    constexpr auto mask_args = TensorAccessorArgs<bias_args.next_compile_time_args_offset()>();
 
     const auto q_acc = TensorAccessor(q_args, get_common_arg_val<uint32_t>(0));
     const auto k_acc = TensorAccessor(k_args, get_common_arg_val<uint32_t>(1));
     const auto v_acc = TensorAccessor(v_args, get_common_arg_val<uint32_t>(2));
     const auto bias_acc = TensorAccessor(bias_args, get_common_arg_val<uint32_t>(3));
+    const auto mask_acc = TensorAccessor(mask_args, HAS_MASK ? get_common_arg_val<uint32_t>(4) : 0);
 
     const uint32_t u_start = get_arg_val<uint32_t>(0);
     const uint32_t u_count = get_arg_val<uint32_t>(1);
@@ -36,11 +39,13 @@ void kernel_main() {
     constexpr uint32_t cb_v = tt::CBIndex::c_2;
     constexpr uint32_t cb_bias = tt::CBIndex::c_3;
     constexpr uint32_t cb_scaler = tt::CBIndex::c_4;
+    constexpr uint32_t cb_mask = tt::CBIndex::c_11;
 
     const uint32_t tb_q = get_tile_size(cb_q);
     const uint32_t tb_k = get_tile_size(cb_k);
     const uint32_t tb_v = get_tile_size(cb_v);
     const uint32_t tb_bias = get_tile_size(cb_bias);
+    const uint32_t tb_mask = HAS_MASK ? get_tile_size(cb_mask) : 0;
 
     constexpr uint32_t nq_chunks = Nt / Qt;
     constexpr uint32_t hd_tiles = H * Dt;
@@ -129,19 +134,32 @@ void kernel_main() {
         cb_push_back(cb_q, qcol_tiles);
         cb_push_back(cb_k, col_tiles);
 
-        // 2. Stream bias rows with bank stagger while compute executes Q @ K^T and softmax.
+        // 2. Stream bias rows (and optional [B, 1, N, N] additive mask rows) with bank stagger.
         const uint32_t bias_base = (bh * Nt + r0) * Nt;
+        const uint32_t mask_base = (b * Nt + r0) * Nt;
         for (uint32_t r = 0; r < Qt; ++r) {
             cb_reserve_back(cb_bias, Nt);
             const uint32_t wb = get_write_ptr(cb_bias);
             const uint32_t row_off = bias_base + r * Nt;
+            uint32_t wm = 0;
+            const uint32_t m_off = mask_base + r * Nt;
+            if constexpr (HAS_MASK) {
+                cb_reserve_back(cb_mask, Nt);
+                wm = get_write_ptr(cb_mask);
+            }
             uint32_t j = bshift;
             for (uint32_t t = 0; t < Nt; ++t) {
                 noc_async_read_page(row_off + j, bias_acc, wb + j * tb_bias);
+                if constexpr (HAS_MASK) {
+                    noc_async_read_page(m_off + j, mask_acc, wm + j * tb_mask);
+                }
                 if (++j == Nt) j = 0;
             }
             noc_async_read_barrier();
             cb_push_back(cb_bias, Nt);
+            if constexpr (HAS_MASK) {
+                cb_push_back(cb_mask, Nt);
+            }
         }
 
         // 3. Read V on qc==0 (or !KV_SHARE) and forward over L1 NOC to peer chunks!
