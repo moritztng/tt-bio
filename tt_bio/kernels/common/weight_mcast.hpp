@@ -38,6 +38,31 @@ inline void receive() {
     noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(1)), 1);
 }
 
+// Repeated multicast of one region, sequenced by monotonically increasing `seq` (starts at 2 after initial send/receive).
+template <uint32_t MC>
+inline void send_seq(uint32_t addr, uint32_t bytes, uint32_t seq) {
+    const uint32_t x0 = get_common_arg_val<uint32_t>(MC), y0 = get_common_arg_val<uint32_t>(MC + 1);
+    const uint32_t x1 = get_common_arg_val<uint32_t>(MC + 2), y1 = get_common_arg_val<uint32_t>(MC + 3);
+    const uint32_t ncores = get_common_arg_val<uint32_t>(MC + 4);
+    const uint64_t m = noc_index == 0 ? get_noc_multicast_addr(x0, y0, x1, y1, 0)
+                                      : get_noc_multicast_addr(x1, y1, x0, y0, 0);
+    volatile tt_l1_ptr uint32_t* ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(0));
+    volatile tt_l1_ptr uint32_t* valid = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(1));
+    noc_semaphore_wait(ready, ncores - 1);
+    noc_semaphore_set(ready, 0);
+    noc_async_write_multicast(addr, m | addr, bytes, ncores - 1, true);
+    *valid = seq;
+    noc_semaphore_set_multicast(get_semaphore(1), m | get_semaphore(1), ncores - 1);
+    noc_async_write_barrier();
+}
+
+template <uint32_t MC>
+inline void receive_seq(uint32_t seq) {
+    const uint32_t sender_xy = get_common_arg_val<uint32_t>(MC + 5);
+    noc_semaphore_inc(get_noc_addr(sender_xy >> 16, sender_xy & 0xffff, get_semaphore(0)), 1);
+    noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(1)), seq);
+}
+
 // The same for a core set given as rectangles in runtime args from A on: nrect, then x0, y0, x1, y1, ndest per
 // rectangle (NOC coordinates; ndest counts the rectangle's cores other than the sender). A raster range of the grid
 // is at most three rectangles. Semaphores R (ready, on the sender) and V (valid), so a
