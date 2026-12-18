@@ -448,29 +448,30 @@ def _ancestor_pids(proc_root: str = "/proc") -> set[int]:
     return seen
 
 
-def externally_pinned_cpus(
+def externally_pinned_cpu_masks(
     online_cpus: set[int] | None = None,
     *,
     proc_root: str = "/proc",
     cpu_sysfs: str = _CPU_SYSFS,
-) -> set[int]:
-    """CPUs currently pinned by other live user-space processes on this host.
+) -> list[set[int]]:
+    """Distinct pinned-worker CPU masks currently held by other live user-space processes.
 
     Reads ``/proc/<pid>/status`` (skipping kernel threads with empty ``cmdline``
     and skipping this process's own ancestor chain) and collects every
-    ``Cpus_allowed_list`` that is a strict subset of ``online_cpus``. Lets
-    ``ccd`` affinity avoid colliding with a co-resident tenant pinned by a
-    different launcher (e.g. an external ``taskset``).
+    ``Cpus_allowed_list`` that is a strict subset of ``online_cpus``. Child
+    processes that inherit the exact same mask as their parent (e.g. a spawned
+    ``Boltz2HostProcess`` or ``timeout`` wrapper) are deduplicated so each
+    independent worker tree counts once when balancing load across L3/CCD domains.
     """
     online = _online_cpus(cpu_sysfs) if online_cpus is None else set(online_cpus)
     if len(online) <= 1:
-        return set()
+        return []
     skip = _ancestor_pids(proc_root)
-    busy: set[int] = set()
+    pinned: dict[int, tuple[int, set[int]]] = {}
     try:
         entries = list(Path(proc_root).iterdir())
     except OSError:
-        return set()
+        return []
     for p in entries:
         if not p.name.isdigit():
             continue
@@ -480,14 +481,36 @@ def externally_pinned_cpus(
         try:
             if not (p / "cmdline").read_bytes():
                 continue  # kernel thread
+            ppid = 0
+            mask: set[int] | None = None
             for line in (p / "status").read_text().splitlines():
-                if line.startswith("Cpus_allowed_list:"):
+                if line.startswith("PPid:"):
+                    ppid = int(line.split(":", 1)[1].strip())
+                elif line.startswith("Cpus_allowed_list:"):
                     mask = set(_parse_cpulist(line.split(":", 1)[1]))
-                    if mask and mask < online:
-                        busy.update(mask)
-                    break
+            if mask and mask < online:
+                pinned[pid] = (ppid, mask)
         except (OSError, ValueError):
             continue
+    masks: list[set[int]] = []
+    for pid, (ppid, mask) in sorted(pinned.items()):
+        parent = pinned.get(ppid)
+        if parent is not None and parent[1] == mask:
+            continue  # child inheriting parent's pin
+        masks.append(mask)
+    return masks
+
+
+def externally_pinned_cpus(
+    online_cpus: set[int] | None = None,
+    *,
+    proc_root: str = "/proc",
+    cpu_sysfs: str = _CPU_SYSFS,
+) -> set[int]:
+    """Union of CPUs currently pinned by other live user-space processes on this host."""
+    busy: set[int] = set()
+    for mask in externally_pinned_cpu_masks(online_cpus, proc_root=proc_root, cpu_sysfs=cpu_sysfs):
+        busy.update(mask)
     return busy
 
 
@@ -589,53 +612,18 @@ def host_cpu_topology(
 def _chunk_cores(
     domains: list[list[tuple[int, ...]]],
     cores_per_chip: int,
-    spread_domains: bool,
 ) -> list[tuple[int, ...]]:
-    """Build disjoint CPU-set chunks of ``cores_per_chip`` physical cores.
-
-    When ``spread_domains`` is True (``ccd`` mode), consecutive chip slots are
-    interleaved round-robin across L3/CCD domains so co-resident workers spread
-    across separate L3 caches while each multi-core worker's own cores stay
-    inside one L3 domain whenever possible.
-    """
-    if not domains:
+    """Build disjoint contiguous CPU-set chunks of ``cores_per_chip`` physical cores."""
+    flat = sorted(c for dom in domains for c in dom)
+    if not flat:
         return []
     k = max(1, cores_per_chip)
-    if not spread_domains:
-        flat = sorted(c for dom in domains for c in dom)
-        if not flat:
-            return []
-        chunks = []
-        for i in range(0, len(flat), k):
-            grp = flat[i:i + k]
-            if len(grp) == k or not chunks:
-                chunks.append(tuple(sorted(cpu for core in grp for cpu in core)))
-        return chunks
-
-    per_dom: list[list[tuple[int, ...]]] = []
-    leftovers: list[tuple[int, ...]] = []
-    for dom in domains:
-        dchunks = []
-        full = (len(dom) // k) * k
-        for i in range(0, full, k):
-            dchunks.append(tuple(sorted(cpu for core in dom[i:i + k] for cpu in core)))
-        if full < len(dom):
-            leftovers.extend(dom[full:])
-        if dchunks:
-            per_dom.append(dchunks)
-
-    out: list[tuple[int, ...]] = []
-    if per_dom:
-        max_len = max(len(d) for d in per_dom)
-        for i in range(max_len):
-            for d in per_dom:
-                if i < len(d):
-                    out.append(d[i])
-    for i in range(0, len(leftovers), k):
-        grp = leftovers[i:i + k]
-        if len(grp) == k or not out:
-            out.append(tuple(sorted(cpu for core in grp for cpu in core)))
-    return out
+    chunks = []
+    for i in range(0, len(flat), k):
+        grp = flat[i:i + k]
+        if len(grp) == k or not chunks:
+            chunks.append(tuple(sorted(cpu for core in grp for cpu in core)))
+    return chunks
 
 
 def plan_worker_cpu_affinity(
@@ -647,20 +635,22 @@ def plan_worker_cpu_affinity(
     topology: dict[int, list[list[tuple[int, ...]]]] | None = None,
     device_numa: dict[int, int] | None = None,
     avoid_cpus: set[int] | None = None,
+    avoid_masks: list[set[int]] | None = None,
 ) -> dict[int, tuple[int, ...]]:
-    """Plan a deterministic, disjoint per-chip CPU affinity map.
+    """Plan a deterministic per-chip CPU affinity map.
 
     Modes:
       - ``none``: return ``{}`` (leave OS scheduling untouched).
       - ``corepair``: bind each chip to its NUMA-local physical core slot in
         ascending core order (on a 32-core / 64-thread Galaxy, chip ``k`` -> ``(k, k+32)``).
-      - ``ccd``: round-robin interleave physical core slots across L3/CCD
-        domains within each chip's PCIe NUMA node. Using host-global chip
-        indices makes independent single-chip processes on the same host
-        collision-free while spreading any subset of chips across L3 caches.
-        When ``avoid_cpus`` is given and a chip's preferred slot is already
-        held by another pinned process, picks the free slot in the least-loaded
-        L3/CCD domain instead.
+      - ``ccd``: bind each chip to a full L3/CCD cache domain within its PCIe
+        NUMA node, spreading chips across distinct L3/CCD domains while
+        balancing against any already-pinned workers (``avoid_masks`` /
+        ``avoid_cpus``). Giving each chip an L3 domain instead of 1 physical
+        core keeps its main thread, ttnn completion poller, OMP threads, and
+        isolated host process in one shared L3 without Zen 4 SMT contention
+        (measured on Equinix .33 8-chip concurrent Boltz-2: -0.044 s/fold vs
+        1-core ``corepair``, -0.009 s/fold vs unpinned ``none``, bit-exact).
       - ``auto``: resolves to ``ccd``.
     """
     if mode not in CPU_AFFINITY_MODES:
@@ -693,8 +683,6 @@ def plan_worker_cpu_affinity(
 
     requested = set(device_ids)
     plan: dict[int, tuple[int, ...]] = {}
-    spread = eff_mode == "ccd"
-    used = set(avoid_cpus) if (spread and avoid_cpus) else set()
     for node, node_chips in chips_by_node.items():
         if not node_chips:
             continue
@@ -702,29 +690,44 @@ def plan_worker_cpu_affinity(
         n_cores = sum(len(dom) for dom in domains)
         if n_cores == 0:
             continue
-        cores_per_chip = max(1, n_cores // len(node_chips))
-        chunks = _chunk_cores(domains, cores_per_chip, spread_domains=spread)
-        if not chunks:
+        if eff_mode == "corepair":
+            cores_per_chip = max(1, n_cores // len(node_chips))
+            chunks = _chunk_cores(domains, cores_per_chip)
+            if not chunks:
+                continue
+            for rank, chip in enumerate(node_chips):
+                if chip not in requested:
+                    continue
+                plan[chip] = chunks[rank % len(chunks)]
             continue
-        dom_sets = [{cpu for core in dom for cpu in core} for dom in domains]
+
+        # ccd mode: bind each chip to a full L3/CCD domain, balanced across domains.
+        dom_chunks = [tuple(sorted(cpu for core in dom for cpu in core)) for dom in domains if dom]
+        if not dom_chunks:
+            continue
+        dom_sets = [set(ch) for ch in dom_chunks]
+        dom_load = [0.0] * len(dom_chunks)
+        if avoid_masks:
+            for mask in avoid_masks:
+                if not mask:
+                    continue
+                mlen = float(len(mask))
+                for d_idx, dset in enumerate(dom_sets):
+                    ov = len(mask & dset)
+                    if ov:
+                        dom_load[d_idx] += ov / mlen
+        elif avoid_cpus:
+            for d_idx, dom in enumerate(domains):
+                dom_load[d_idx] += float(sum(1 for core in dom if any(c in avoid_cpus for c in core)))
+
+        n_dom = len(dom_chunks)
         for rank, chip in enumerate(node_chips):
             if chip not in requested:
                 continue
-            chosen = chunks[rank % len(chunks)]
-            if spread and used and any(c in used for c in chosen):
-                free = [ch for ch in chunks if not any(c in used for c in ch)]
-                if free:
-                    def _domain_load(ch: tuple[int, ...]) -> tuple[int, int]:
-                        first = ch[0]
-                        for d_idx, dset in enumerate(dom_sets):
-                            if first in dset:
-                                return (len(dset & used), d_idx)
-                        return (0, 0)
-
-                    chosen = min(free, key=_domain_load)
-            plan[chip] = chosen
-            if spread:
-                used.update(chosen)
+            pref = rank % n_dom
+            d_idx = min(range(n_dom), key=lambda i: (round(dom_load[i], 6), (i - pref) % n_dom))
+            plan[chip] = dom_chunks[d_idx]
+            dom_load[d_idx] += 1.0
     return plan
 
 
@@ -767,8 +770,8 @@ def apply_device_cpu_affinity(
     if mode == "auto" and respect_existing and online and current < online:
         return tuple(sorted(current))
     topo = host_cpu_topology(current, cpu_sysfs=cpu_sysfs)
-    avoid = (
-        externally_pinned_cpus(online or current, proc_root=proc_root, cpu_sysfs=cpu_sysfs)
+    avoid_masks = (
+        externally_pinned_cpu_masks(online or current, proc_root=proc_root, cpu_sysfs=cpu_sysfs)
         if mode in ("auto", "ccd") else None
     )
     plan = plan_worker_cpu_affinity(
@@ -777,7 +780,7 @@ def apply_device_cpu_affinity(
         total_devices=total_devices,
         allowed_cpus=current,
         topology=topo,
-        avoid_cpus=avoid,
+        avoid_masks=avoid_masks,
     )
     return apply_cpu_affinity(plan.get(int(device_id)))
 

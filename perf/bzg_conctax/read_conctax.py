@@ -26,6 +26,22 @@ def _fmt(val: float | None, fmt: str, width: int) -> str:
     return format(val, fmt) if val is not None else "-".rjust(width)
 
 
+def _fmt_cpulist(cpus: list[int] | None) -> str:
+    if not cpus:
+        return "-"
+    xs = sorted(set(cpus))
+    ranges = []
+    lo = hi = xs[0]
+    for c in xs[1:]:
+        if c == hi + 1:
+            hi = c
+        else:
+            ranges.append(f"{lo}-{hi}" if hi > lo else str(lo))
+            lo = hi = c
+    ranges.append(f"{lo}-{hi}" if hi > lo else str(lo))
+    return ",".join(ranges)
+
+
 def main() -> int:
     out_dir = pathlib.Path(sys.argv[1])
     rows = []
@@ -152,7 +168,7 @@ def main() -> int:
     print("\n=== OBSERVED AFFINITIES (round 1) ===")
     for arm in sorted(by_arm):
         r1 = sorted((x for x in by_arm[arm] if x["rnd"] == 1), key=lambda x: x["chip"])
-        sample = ", ".join(f"c{x['chip']}:{len(x['aff']) if x['aff'] and len(x['aff']) > 4 else x['aff']}" for x in r1)
+        sample = ", ".join(f"c{x['chip']}:{_fmt_cpulist(x['aff'])}" for x in r1)
         print(f"  {arm:12s}: {sample}")
 
     return 5 if digest_mismatch else 0

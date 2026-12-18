@@ -265,28 +265,41 @@ def _fake_epyc_galaxy_topo():
     }
 
 
-def test_plan_worker_cpu_affinity_ccd_is_bijection_and_spreads_ccds():
+def _ccd_cpus(ccd: int) -> tuple[int, ...]:
+    return tuple(sorted(c for i in range(4) for c in (ccd * 4 + i, ccd * 4 + i + 32)))
+
+
+def test_plan_worker_cpu_affinity_ccd_assigns_full_l3_domains_and_spreads_ccds():
     topo = _fake_epyc_galaxy_topo()
     all_plan = runtime.plan_worker_cpu_affinity(
         list(range(32)), mode="ccd", total_devices=32, topology=topo, device_numa={i: 0 for i in range(32)}
     )
     assert len(all_plan) == 32
-    # Every chip gets a unique physical core SMT sibling pair (zero collisions across all 32 chips)
-    assert len(set(all_plan.values())) == 32
-    assert all(len(cpus) == 2 and cpus[1] == cpus[0] + 32 for cpus in all_plan.values())
+    # Every chip gets a full 4-core / 8-thread L3/CCD domain (4 chips per CCD across 32 chips)
+    assert all(len(cpus) == 8 for cpus in all_plan.values())
+    counts = {ccd: sum(1 for cpus in all_plan.values() if cpus == _ccd_cpus(ccd)) for ccd in range(8)}
+    assert counts == {ccd: 4 for ccd in range(8)}
     # Any contiguous root complex of 8 chips spans all 8 distinct CCDs (1 chip per 32 MiB L3)
     for start in (0, 8, 16, 24):
-        ccds = {all_plan[c][0] // 4 for c in range(start, start + 8)}
-        assert len(ccds) == 8
-    # Independent single-chip queries return the exact same collision-free cores as the 32-chip plan
+        assert len({all_plan[c] for c in range(start, start + 8)}) == 8
+    # Non-contiguous 8-chip subset [18..23, 25, 27] also spans all 8 distinct CCDs (chip 27 avoids chip 19's CCD 3)
     sub = runtime.plan_worker_cpu_affinity(
         [18, 19, 20, 21, 22, 23, 25, 27], mode="auto", total_devices=32,
         topology=topo, device_numa={i: 0 for i in range(32)},
     )
-    for c, cpus in sub.items():
-        assert cpus == all_plan[c]
-    # 7 distinct CCDs for [18..23, 25, 27] (vs 3 CCDs with 4-way pile-up in corepair)
-    assert len({cpus[0] // 4 for cpus in sub.values()}) == 7
+    assert len(set(sub.values())) == 8
+    # Sequential independent single-chip processes observing live avoid_masks achieve the exact same 8 distinct CCDs
+    live_masks: list[set[int]] = []
+    seq = {}
+    for c in [18, 19, 20, 21, 22, 23, 25, 27]:
+        p = runtime.plan_worker_cpu_affinity(
+            [c], mode="auto", total_devices=32, topology=topo,
+            device_numa={i: 0 for i in range(32)}, avoid_masks=live_masks,
+        )
+        seq[c] = p[c]
+        live_masks.append(set(p[c]))
+    assert seq == sub
+    assert len(set(seq.values())) == 8
 
 
 def test_plan_worker_cpu_affinity_corepair_and_none():
@@ -339,6 +352,28 @@ def test_host_cpu_topology_parses_sysfs_tree(tmp_path):
     assert topo == {0: [[(0, 4), (1, 5)], [(2, 6), (3, 7)]]}
 
 
+def test_externally_pinned_cpu_masks_deduplicates_child_processes(tmp_path):
+    # Parent worker (pid 1000) pinned to CCD 0 + child hostproc (pid 1001) inheriting CCD 0 -> 1 mask.
+    # Kernel thread (pid 1002, empty cmdline) and unpinned proc (pid 1003) are ignored.
+    proc = tmp_path / "proc"
+    sysfs = tmp_path / "cpu"
+    sysfs.mkdir()
+    (sysfs / "online").write_text("0-63\n")
+    for pid, ppid, cmd, mask in (
+        (1000, 1, b"python\x00cell1.py", "0-3,32-35"),
+        (1001, 1000, b"python\x00hostproc", "0-3,32-35"),
+        (1002, 2, b"", "0"),
+        (1003, 1, b"bash", "0-63"),
+        (1004, 1, b"python\x00worker", "4-7,36-39"),
+    ):
+        d = proc / str(pid)
+        d.mkdir(parents=True)
+        (d / "cmdline").write_bytes(cmd)
+        (d / "status").write_text(f"Name:\tp\nPPid:\t{ppid}\nCpus_allowed_list:\t{mask}\n")
+    masks = runtime.externally_pinned_cpu_masks(proc_root=str(proc), cpu_sysfs=str(sysfs))
+    assert masks == [set(_ccd_cpus(0)), set(_ccd_cpus(1))]
+
+
 def test_apply_device_cpu_affinity_respects_external_pin_in_auto_mode(tmp_path, monkeypatch):
     (tmp_path / "online").write_text("0-7\n")
     set_calls = []
@@ -354,18 +389,18 @@ def test_worker_apply_tt_environment_clamps_omp_to_pinned_cpus(monkeypatch):
 
     pinned = []
     monkeypatch.setattr(worker.os, "sched_setaffinity", lambda pid, cpus: pinned.append(set(cpus)))
-    monkeypatch.setattr(worker.os, "sched_getaffinity", lambda pid: {10, 42})
-    monkeypatch.setenv("OMP_NUM_THREADS", "8")
-    monkeypatch.setenv("MKL_NUM_THREADS", "8")
+    monkeypatch.setattr(worker.os, "sched_getaffinity", lambda pid: set(_ccd_cpus(2)))
+    monkeypatch.setenv("OMP_NUM_THREADS", "16")
+    monkeypatch.setenv("MKL_NUM_THREADS", "2")
     worker._apply_tt_environment({
         "accelerator": "tenstorrent",
         "device_id": 18,
         "visible_devices": "18",
         "logical_device_id": 0,
-        "cpu_affinity": (10, 42),
+        "cpu_affinity": _ccd_cpus(2),
     })
-    assert pinned == [{10, 42}]
-    assert os.environ["OMP_NUM_THREADS"] == "2"
+    assert pinned == [set(_ccd_cpus(2))]
+    assert os.environ["OMP_NUM_THREADS"] == "8"
     assert os.environ["MKL_NUM_THREADS"] == "2"
     assert os.environ["TT_VISIBLE_DEVICES"] == "18"
 
@@ -384,18 +419,18 @@ def test_local_workers_sets_cpu_affinity_by_mode(monkeypatch):
     monkeypatch.setattr(runtime.glob, "glob", lambda pat: [f"/dev/tenstorrent/{i}" for i in range(32)])
     monkeypatch.setattr(runtime, "host_cpu_topology", lambda allowed=None: topo)
     monkeypatch.setattr(runtime, "tt_device_numa_nodes", lambda: {i: 0 for i in range(32)})
-    monkeypatch.setattr(M, "externally_pinned_cpus", lambda: set())
+    monkeypatch.setattr(M, "externally_pinned_cpu_masks", lambda: [])
     monkeypatch.delenv("TT_VISIBLE_DEVICES", raising=False)
 
-    # Multi-card predict (auto) pins across CCDs
+    # Multi-card predict (auto) pins each chip to a distinct full L3/CCD domain
     ws = M._local_workers("tenstorrent", 0, "18,19,20,21", max_workers=4, cpu_affinity="auto")
-    assert [w.cpu_affinity for w in ws] == [(10, 42), (14, 46), (18, 50), (22, 54)]
+    assert [w.cpu_affinity for w in ws] == [_ccd_cpus(2), _ccd_cpus(3), _ccd_cpus(4), _ccd_cpus(5)]
     # Single-card predict (auto, pin_single=False) stays unpinned
     ws1 = M._local_workers("tenstorrent", 0, "18", max_workers=1, cpu_affinity="auto", pin_single=False)
     assert ws1[0].cpu_affinity is None
-    # Single-card worker/controller on a multi-chip host (pin_single=True) pins to its disjoint CCD slot
+    # Single-card worker/controller on a multi-chip host (pin_single=True) pins to its L3/CCD domain
     ws1_srv = M._local_workers("tenstorrent", 0, "18", max_workers=1, cpu_affinity="auto", pin_single=True)
-    assert ws1_srv[0].cpu_affinity == (10, 42)
+    assert ws1_srv[0].cpu_affinity == _ccd_cpus(2)
     # Explicit none disables pinning
     ws_none = M._local_workers("tenstorrent", 0, "18,19", max_workers=2, cpu_affinity="none", pin_single=True)
     assert [w.cpu_affinity for w in ws_none] == [None, None]
@@ -406,20 +441,26 @@ def test_local_workers_sets_cpu_affinity_by_mode(monkeypatch):
 
 def test_plan_worker_cpu_affinity_avoids_externally_pinned_tenants():
     topo = _fake_epyc_galaxy_topo()
-    # Co-resident tenant holds legacy corepair pins for chips 7, 13, 14, 16, 17, 28, 30
-    tenant = {c for k in (7, 13, 14, 16, 17, 28, 30) for c in (k, k + 32)}
-    plan = runtime.plan_worker_cpu_affinity(
-        [18, 19, 20, 21, 22, 23, 25, 27],
+    # Co-resident tenant holds legacy corepair pins on CCDs 1, 3, 4, 7 (CCDs 0, 2, 5, 6 are empty)
+    tenant_masks = [{k, k + 32} for k in (7, 13, 14, 16, 17, 28, 30)]
+    plan4 = runtime.plan_worker_cpu_affinity(
+        [18, 19, 20, 21],
         mode="ccd",
         total_devices=32,
         topology=topo,
         device_numa={i: 0 for i in range(32)},
-        avoid_cpus=tenant,
+        avoid_masks=tenant_masks,
     )
-    # Zero overlap with tenant and zero overlap among our 8 chips
-    assigned = set()
-    for c, cpus in plan.items():
-        assert not (set(cpus) & tenant), f"chip {c} collided with tenant on {cpus}"
-        assert not (set(cpus) & assigned), f"chip {c} collided with sibling on {cpus}"
-        assigned.update(cpus)
-    assert len(plan) == 8
+    # All 4 chips land strictly on the 4 completely empty CCDs (0, 2, 5, 6)
+    assert set(plan4.values()) == {_ccd_cpus(0), _ccd_cpus(2), _ccd_cpus(5), _ccd_cpus(6)}
+    # Also test legacy flat avoid_cpus parameter
+    tenant_flat = {c for m in tenant_masks for c in m}
+    plan4_flat = runtime.plan_worker_cpu_affinity(
+        [18, 19, 20, 21],
+        mode="ccd",
+        total_devices=32,
+        topology=topo,
+        device_numa={i: 0 for i in range(32)},
+        avoid_cpus=tenant_flat,
+    )
+    assert set(plan4_flat.values()) == {_ccd_cpus(0), _ccd_cpus(2), _ccd_cpus(5), _ccd_cpus(6)}
