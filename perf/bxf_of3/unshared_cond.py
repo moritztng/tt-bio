@@ -115,9 +115,25 @@ def main():
     stacked: dict = {}
 
     def member_cond(samples, cl_pad, plm, zij, *rest, **kw):
+        """The stacked copies are keyed on the SOURCE tensors, not memoised once.
+
+        The fold rebuilds `zij` / `cl_pad` / `plm` and frees the previous fold's, so a cache
+        built on the first call and never reset makes rep 2 replay its captured graph against
+        rep 1's freed tensor: the first op to touch the stale side throws
+        `TT_THROW storage.cpp:60` (seen at `ql_at_np`'s `ttnn.add`). Rebuilding whenever any
+        source identity changes keeps one stack alive per fold and no more."""
         S = len(samples)
         if S > 1:
-            if not stacked:
+            src = (cl_pad, plm, zij)
+            if stacked.get("src") is None or any(
+                    x is not y for x, y in zip(stacked["src"], src)):
+                for t in held:
+                    try:
+                        ttnn.deallocate(t)
+                    except Exception:            # already gone with its fold; not an error
+                        pass
+                held.clear()
+                stacked.clear()
                 want = {x for x in a.stack.split(",") if x}
                 for name, t in (("cl_pad", cl_pad), ("plm", plm), ("zij", zij)):
                     if name in want and t is not None and int(t.shape[0]) == 1:
@@ -126,6 +142,7 @@ def main():
                         held.append(st)
                     else:
                         stacked[name] = t
+                stacked["src"] = src
             cl_pad = stacked.get("cl_pad", cl_pad)
             plm = stacked.get("plm", plm)
             zij = stacked.get("zij", zij)
@@ -168,7 +185,8 @@ def main():
     cs = clk.summary().get(0) or {}
     res = {"fast": a.fast, "samples": a.samples, "unshared": a.unshared,
            "member_cond": a.member_cond, "stack_arg": a.stack,
-           "stacked": sorted(k for k, v in stacked.items() if int(v.shape[0]) > 1),
+           "stacked": sorted(k for k, v in stacked.items()
+                             if k != "src" and hasattr(v, "shape") and int(v.shape[0]) > 1),
            "clones": n_cloned[0], "wall_s": walls, "sampler_s": samplers,
            "sampler_median_s": round(statistics.median(samplers), 4),
            "sampler_per_sample_s": round(statistics.median(samplers) / a.samples, 4),
