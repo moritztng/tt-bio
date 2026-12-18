@@ -79,7 +79,10 @@ def main():
 
     def plddt(res):
         c = res.confidence[res.best_index] if res.confidence else None
-        return float(c["plddt"].mean()) if c is not None and "plddt" in c else None
+        if c is None or "plddt" not in c:
+            return None
+        v = c["plddt"]
+        return float(v.mean()) if hasattr(v, "mean") else float(v)
 
     x0, x1 = many[0].samples[0], many[1].samples[0]
     xs = single.samples[0]
