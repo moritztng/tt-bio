@@ -59,12 +59,25 @@ case "$MODE" in
     run_one base2    "ws_base:fast:L=$BASE"
     ;;
   rate)
-    run_one base_s5  "fastbase:fast" 5
-    run_one cand_s5  "fastnk_b8_ws:fast:L=$BASE" 5
-    run_one base_s8  "fastbase:fast" 8
-    run_one cand_s8  "fastnk_b8_ws:fast:L=$BASE" 8
-    run_one cand_s16 "fastnk_b8_ws:fast:L=$BASE" 16
-    run_one base_s16 "fastbase:fast" 16
+    run_rate() {
+      local tag=$1 lv=$2 s=$3
+      echo "=== START $(date -u +%FT%TZ) chip=$CHIP mode=rate tag=$tag samples=$s sha=$(git rev-parse --short HEAD) ===" >> "$LOG"
+      if [ -n "$lv" ]; then
+        TT_BIO_LEVERS="$lv" timeout 2400 "$PY" perf/of3_4xpd/xmodel_ab.py --model opendde-v2 --tree "$WT"             --size 512 --target cdk2x2 --fast --repeat 3 --samples "$s" --max-parallel-samples "$s"             --label "$tag" --out "$OUT/rate_c${CHIP}_${tag}.json" >> "$LOG" 2>&1
+      else
+        env -u TT_BIO_LEVERS timeout 2400 "$PY" perf/of3_4xpd/xmodel_ab.py --model opendde-v2 --tree "$WT"             --size 512 --target cdk2x2 --fast --repeat 3 --samples "$s" --max-parallel-samples "$s"             --label "$tag" --out "$OUT/rate_c${CHIP}_${tag}.json" >> "$LOG" 2>&1
+      fi
+      rc=$?
+      echo "=== END $(date -u +%FT%TZ) rc=$rc chip=$CHIP tag=$tag ===" >> "$LOG"
+    }
+    run_rate base_s1  ""      1
+    run_rate cand_s1  "$BASE" 1
+    run_rate base_s5  ""      5
+    run_rate cand_s5  "$BASE" 5
+    run_rate cand_s8  "$BASE" 8
+    run_rate base_s8  ""      8
+    run_rate cand_s16 "$BASE" 16
+    run_rate base_s16 ""      16
     ;;
   *) echo "bad mode: $MODE" >> "$LOG"; exit 2 ;;
 esac
