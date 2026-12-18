@@ -96,11 +96,11 @@ def main():
                 n_cloned[0] += 1
                 new.append((c, rl, xl, t))
             try:
-                return orig(new, *args, **kw)
+                return base(new, *args, **kw)
             finally:
                 for (c, _r, _x, _t) in new:
                     ttnn.deallocate(c)
-        return orig(samples, *args, **kw)
+        return base(samples, *args, **kw)
 
     # --member-cond goes one level deeper than --unshared: it hands `_denoise_samples` a
     # cl_pad, plm and zij with a LEADING MEMBER AXIS instead of the shared [1, ...] the samples
@@ -149,7 +149,7 @@ def main():
             cl_pad = stacked.get("cl_pad", cl_pad)
             plm = stacked.get("plm", plm)
             zij = stacked.get("zij", zij)
-        return base(samples, cl_pad, plm, zij, *rest, **kw)
+        return mid(samples, cl_pad, plm, zij, *rest, **kw)
 
     # --atom-loop is the last unpriced term. A cross-target fold_many CANNOT batch the atom
     # encoder/decoder: `--member-cond --stack cl_pad,plm` died in
@@ -212,13 +212,15 @@ def main():
         ttnn.deallocate(a_b)
         return out
 
+    # The three arms COMPOSE, innermost first: atom_loop is the call graph, unshared gives
+    # every member its own si, member_cond gives every member its own pair. All three together
+    # are the cross-target fold_many shape with nothing left shared but the gather indices.
     base = atom_loop if a.atom_loop else orig
+    mid = unshared if a.unshared else base
     if a.member_cond:
         dm._denoise_samples = member_cond
-    elif a.unshared:
-        dm._denoise_samples = unshared
-    elif a.atom_loop:
-        dm._denoise_samples = atom_loop
+    elif a.unshared or a.atom_loop:
+        dm._denoise_samples = mid
 
     # Bracket the sampler alone, synced, the same way fold_timeline does.
     rec = {"n": 0, "synced_s": 0.0}
