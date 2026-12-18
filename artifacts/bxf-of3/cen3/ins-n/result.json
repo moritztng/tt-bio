@@ -1,0 +1,576 @@
+{
+ "label": "ins-n",
+ "model": "openfold3",
+ "tree": "/home/ttuser/.coworker/wt/bxf-of3",
+ "size": 512,
+ "target": "cdk2x2",
+ "census": false,
+ "fast": false,
+ "write_pae": false,
+ "trace": null,
+ "ab_trace": false,
+ "ab_attr": null,
+ "ab_lever": null,
+ "ttnn": "0.68.0",
+ "host": "tt-quietbox2",
+ "card": "2",
+ "grid": [
+  11,
+  10
+ ],
+ "recycling_steps": 3,
+ "sampling_steps": 200,
+ "samples": 1,
+ "flags": {
+  "ADALN_S_HOIST": true,
+  "FP32_SOFTMAX_BIAS_HOIST": true,
+  "TRIMUL_TAIL_F1": true,
+  "TRANSPOSE_L1_HEADROOM": 1.25
+ },
+ "started": "2026-12-18T04:19:47+0000",
+ "loadavg": [
+  "12.19",
+  "9.26",
+  "7.80"
+ ],
+ "folds": [
+  {
+   "tag": "warm0",
+   "fold_s": 7.726,
+   "plddt": 0.586165,
+   "conf": {
+    "confidence_score": 0.547009,
+    "ptm": 0.390385,
+    "iptm": 0.0,
+    "complex_plddt": 0.586165
+   },
+   "n_tokens": 512,
+   "n_atoms": 4116,
+   "cif_sha256": {
+    "cdk2x2_512.cif": "924bef520d402973"
+   },
+   "loadavg": [
+    "11.72",
+    "9.44",
+    "7.91"
+   ],
+   "aiclk": {
+    "median": 1343,
+    "min": 1300,
+    "max": 1350,
+    "n": 7
+   }
+  },
+  {
+   "tag": "warm1",
+   "fold_s": 11.622,
+   "plddt": 0.586165,
+   "conf": {
+    "confidence_score": 0.547009,
+    "ptm": 0.390385,
+    "iptm": 0.0,
+    "complex_plddt": 0.586165
+   },
+   "n_tokens": 512,
+   "n_atoms": 4116,
+   "cif_sha256": {
+    "cdk2x2_512.cif": "924bef520d402973"
+   },
+   "loadavg": [
+    "11.34",
+    "9.46",
+    "7.94"
+   ],
+   "aiclk": {
+    "median": 1350,
+    "min": 1293,
+    "max": 1350,
+    "n": 10
+   }
+  },
+  {
+   "tag": "warm2",
+   "fold_s": 16.683,
+   "plddt": 0.586165,
+   "conf": {
+    "confidence_score": 0.547009,
+    "ptm": 0.390385,
+    "iptm": 0.0,
+    "complex_plddt": 0.586165
+   },
+   "n_tokens": 512,
+   "n_atoms": 4116,
+   "cif_sha256": {
+    "cdk2x2_512.cif": "924bef520d402973"
+   },
+   "loadavg": [
+    "12.56",
+    "9.81",
+    "8.08"
+   ],
+   "aiclk": {
+    "median": 1350,
+    "min": 1300,
+    "max": 1350,
+    "n": 16
+   }
+  }
+ ],
+ "cold": {
+  "tag": "cold",
+  "fold_s": 16.369,
+  "plddt": 0.586165,
+  "conf": {
+   "confidence_score": 0.547009,
+   "ptm": 0.390385,
+   "iptm": 0.0,
+   "complex_plddt": 0.586165
+  },
+  "n_tokens": 512,
+  "n_atoms": 4116,
+  "cif_sha256": {
+   "cdk2x2_512.cif": "924bef520d402973"
+  },
+  "loadavg": [
+   "11.61",
+   "9.38",
+   "7.88"
+  ],
+  "aiclk": {
+   "median": 1350,
+   "min": 1318,
+   "max": 1350,
+   "n": 17
+  }
+ },
+ "trace_region_bytes": 67108864,
+ "median_s": 11.622,
+ "spread_s": 8.957,
+ "aiclk_mhz": 1350,
+ "aiclk_min": 1293,
+ "phase_times": [
+  {
+   "host": 3.6467,
+   "device": 12.7062,
+   "transfer": 0.0,
+   "total": 16.3691,
+   "residual": 0.0162,
+   "per_fn": {
+    "tt_bio.main:_read_bio_chains": {
+     "s": 0.0008,
+     "n": 1,
+     "nested": 0
+    },
+    "tt_bio.openfold3_data:resolve_openfold3_msas": {
+     "s": 0.0001,
+     "n": 1,
+     "nested": 0
+    },
+    "tt_bio.openfold3_data:build_openfold3_features": {
+     "s": 2.234,
+     "n": 1,
+     "nested": 0
+    },
+    "tt_bio.openfold3_data:make_openfold3_msa_features": {
+     "s": 0.0007,
+     "n": 1,
+     "nested": 0
+    },
+    "tt_bio.openfold3_host_prep:derive_block_aux": {
+     "s": 0.0018,
+     "n": 1,
+     "nested": 0
+    },
+    "tt_bio.openfold3_host_prep:dedup_template_slots": {
+     "s": 0.0124,
+     "n": 1,
+     "nested": 0
+    },
+    "tt_bio.openfold3_host_prep:derive_template_feat": {
+     "s": 0.0004,
+     "n": 1,
+     "nested": 0
+    },
+    "tt_bio.openfold3_host_prep:ref_atom_embed": {
+     "s": 0.0363,
+     "n": 2,
+     "nested": 1
+    },
+    "tt_bio.openfold3_host_prep:run_input_atom_encoder": {
+     "s": 2.1308,
+     "n": 1,
+     "nested": 0
+    },
+    "model.fold": {
+     "s": 10.5754,
+     "n": 1,
+     "nested": 0
+    },
+    "tt_bio.worker:_write_atom_array_structure": {
+     "s": 1.3775,
+     "n": 1,
+     "nested": 0
+    }
+   }
+  },
+  {
+   "host": 0.4771,
+   "device": 7.222,
+   "transfer": 0.0,
+   "total": 7.7265,
+   "residual": 0.0274,
+   "per_fn": {
+    "tt_bio.main:_read_bio_chains": {
+     "s": 0.0006,
+     "n": 1,
+     "nested": 0
+    },
+    "tt_bio.openfold3_data:resolve_openfold3_msas": {
+     "s": 0.0001,
+     "n": 1,
+     "nested": 0
+    },
+    "tt_bio.openfold3_data:build_openfold3_features": {
+     "s": 0.3344,
+     "n": 1,
+     "nested": 0
+    },
+    "tt_bio.openfold3_data:make_openfold3_msa_features": {
+     "s": 0.0007,
+     "n": 1,
+     "nested": 0
+    },
+    "tt_bio.openfold3_host_prep:derive_block_aux": {
+     "s": 0.0016,
+     "n": 1,
+     "nested": 0
+    },
+    "tt_bio.openfold3_host_prep:dedup_template_slots": {
+     "s": 0.0141,
+     "n": 1,
+     "nested": 0
+    },
+    "tt_bio.openfold3_host_prep:derive_template_feat": {
+     "s": 0.0004,
+     "n": 1,
+     "nested": 0
+    },
+    "tt_bio.openfold3_host_prep:ref_atom_embed": {
+     "s": 0.0469,
+     "n": 2,
+     "nested": 1
+    },
+    "tt_bio.openfold3_host_prep:run_input_atom_encoder": {
+     "s": 0.1671,
+     "n": 1,
+     "nested": 0
+    },
+    "model.fold": {
+     "s": 7.0549,
+     "n": 1,
+     "nested": 0
+    },
+    "tt_bio.worker:_write_atom_array_structure": {
+     "s": 0.0972,
+     "n": 1,
+     "nested": 0
+    }
+   }
+  },
+  {
+   "host": 4.4482,
+   "device": 7.1482,
+   "transfer": 0.0,
+   "total": 11.6223,
+   "residual": 0.0258,
+   "per_fn": {
+    "tt_bio.main:_read_bio_chains": {
+     "s": 0.0008,
+     "n": 1,
+     "nested": 0
+    },
+    "tt_bio.openfold3_data:resolve_openfold3_msas": {
+     "s": 0.0002,
+     "n": 1,
+     "nested": 0
+    },
+    "tt_bio.openfold3_data:build_openfold3_features": {
+     "s": 0.8231,
+     "n": 1,
+     "nested": 0
+    },
+    "tt_bio.openfold3_data:make_openfold3_msa_features": {
+     "s": 0.0239,
+     "n": 1,
+     "nested": 0
+    },
+    "tt_bio.openfold3_host_prep:derive_block_aux": {
+     "s": 0.0261,
+     "n": 1,
+     "nested": 0
+    },
+    "tt_bio.openfold3_host_prep:dedup_template_slots": {
+     "s": 0.045,
+     "n": 1,
+     "nested": 0
+    },
+    "tt_bio.openfold3_host_prep:derive_template_feat": {
+     "s": 0.0248,
+     "n": 1,
+     "nested": 0
+    },
+    "tt_bio.openfold3_host_prep:ref_atom_embed": {
+     "s": 0.0431,
+     "n": 2,
+     "nested": 1
+    },
+    "tt_bio.openfold3_host_prep:run_input_atom_encoder": {
+     "s": 0.1842,
+     "n": 1,
+     "nested": 0
+    },
+    "model.fold": {
+     "s": 6.964,
+     "n": 1,
+     "nested": 0
+    },
+    "tt_bio.worker:_write_atom_array_structure": {
+     "s": 3.4826,
+     "n": 1,
+     "nested": 0
+    }
+   }
+  },
+  {
+   "host": 9.6046,
+   "device": 7.0502,
+   "transfer": 0.0,
+   "total": 16.6833,
+   "residual": 0.0284,
+   "per_fn": {
+    "tt_bio.main:_read_bio_chains": {
+     "s": 0.0006,
+     "n": 1,
+     "nested": 0
+    },
+    "tt_bio.openfold3_data:resolve_openfold3_msas": {
+     "s": 0.0001,
+     "n": 1,
+     "nested": 0
+    },
+    "tt_bio.openfold3_data:build_openfold3_features": {
+     "s": 0.6537,
+     "n": 1,
+     "nested": 0
+    },
+    "tt_bio.openfold3_data:make_openfold3_msa_features": {
+     "s": 0.0028,
+     "n": 1,
+     "nested": 0
+    },
+    "tt_bio.openfold3_host_prep:derive_block_aux": {
+     "s": 0.0019,
+     "n": 1,
+     "nested": 0
+    },
+    "tt_bio.openfold3_host_prep:dedup_template_slots": {
+     "s": 0.0163,
+     "n": 1,
+     "nested": 0
+    },
+    "tt_bio.openfold3_host_prep:derive_template_feat": {
+     "s": 0.0005,
+     "n": 1,
+     "nested": 0
+    },
+    "tt_bio.openfold3_host_prep:ref_atom_embed": {
+     "s": 0.039,
+     "n": 2,
+     "nested": 1
+    },
+    "tt_bio.openfold3_host_prep:run_input_atom_encoder": {
+     "s": 0.1768,
+     "n": 1,
+     "nested": 0
+    },
+    "model.fold": {
+     "s": 6.8735,
+     "n": 1,
+     "nested": 0
+    },
+    "tt_bio.worker:_write_atom_array_structure": {
+     "s": 8.91,
+     "n": 1,
+     "nested": 0
+    }
+   }
+  }
+ ],
+ "reach": {
+  "adaln_calls": 0,
+  "adaln_with_s_terms": 0,
+  "adaln_s_terms_calls": 0
+ },
+ "kernels": {
+  "triatt_sdpa": {
+   "fwd": {
+    "served": 1760,
+    "declined": 0
+   },
+   "pm_over_l1": []
+  },
+  "trimul_tail": {
+   "fwd": {
+    "served": 0,
+    "declined": 0
+   },
+   "rejects": {
+    "('t1:key=2x4x2', '1x512x512x64')": 64,
+    "('t2:key=2x2', '1x512x512x64')": 64
+   }
+  },
+  "reblock_permute": {
+   "fwd": {
+    "served": 0,
+    "declined": 0
+   },
+   "back": {
+    "served": 96,
+    "declined": 0
+   },
+   "gated": {
+    "served": 128,
+    "declined": 0
+   }
+  },
+  "rfd3_bias": {
+   "fwd": {
+    "served": 0,
+    "declined": 0
+   }
+  },
+  "triatt_ln": {
+   "fwd": {
+    "served": 1696,
+    "declined": 0
+   }
+  }
+ },
+ "trimul_routes": {
+  "gated-move|defer": 64,
+  "t1|defer": 1696
+ },
+ "bmm_res": [
+  1696,
+  0
+ ],
+ "trimul_gout": {
+  "stats": [
+   1760,
+   0
+  ],
+  "rejects": {}
+ },
+ "trimul_tail_sub": {
+  "GIN_MOVE_STATS": [
+   0,
+   0
+  ],
+  "RES_STATS": [
+   0,
+   0
+  ],
+  "T1_STATS": [
+   1696,
+   64
+  ],
+  "T2_STATS": [
+   0,
+   64
+  ],
+  "T2CM_STATS": [
+   1664,
+   0
+  ],
+  "MASK_STATS": [
+   0
+  ]
+ },
+ "latches": {
+  "l1_out": {
+   "served": 160,
+   "refused": 0,
+   "blocked": 0,
+   "declined": 0,
+   "why": []
+  },
+  "narrow_l1_out": {
+   "served": 816,
+   "refused": 0,
+   "blocked": 0,
+   "declined": 0,
+   "why": []
+  },
+  "transpose_l1": {
+   "served": 80,
+   "refused": 0,
+   "blocked": 0,
+   "declined": 0,
+   "why": []
+  },
+  "bmm_cfg": {
+   "served": 1536,
+   "refused": 0,
+   "blocked": 0,
+   "declined": 0,
+   "why": []
+  },
+  "dit_l1": {
+   "served": 8,
+   "refused": 0,
+   "blocked": 0,
+   "declined": 0,
+   "why": []
+  }
+ },
+ "thresholds": {
+  "_IS_SMALL_GRID": false,
+  "SEQ_LEN_MORE_CHUNKING": 1536,
+  "TRANSITION_BATCH_CHUNKING_THRESHOLD": 1024,
+  "TRANSITION_W_CHUNKING_THRESHOLD": 1024,
+  "TRIANGLE_ATT_CHUNK_SIZE_FAST": 1024,
+  "TRANSITION_W_CHUNK_SIZE": 1024,
+  "TRIANGLE_MULT_L1_MAX_SEQ_FAST": 640,
+  "TRIANGLE_MULT_L1_MAX_SEQ": 352,
+  "SMALL_GRID_SEQ_TILE": 0,
+  "SMALL_GRID_PAIR_TILE_AREA": 0,
+  "SDPA_CHUNK_MAX": 256,
+  "PAIRFORMER_PAD_MULTIPLE": 32,
+  "TRIANGLE_MULT_CHUNK_SIZE": 32
+ },
+ "fp32_softmax_stats": {
+  "calls": 0,
+  "blocked": 0,
+  "blocks": 0,
+  "fused": 0,
+  "unfused": 0,
+  "l1": 0,
+  "l1_blocks": 0,
+  "l1_refused": 0,
+  "l1_cores": 0,
+  "l1_free_retired": 0,
+  "l1_free_walked": 0,
+  "l1_padded_diverged": 0,
+  "dram_narrowed": 0
+ },
+ "addcmul_at_stats": [
+  0,
+  0
+ ],
+ "atom_l1_stats": [
+  16,
+  0
+ ],
+ "fp32_softmax_l1_row_caps": {},
+ "transpose_l1_refused_keys": []
+}
