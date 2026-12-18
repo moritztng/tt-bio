@@ -17,8 +17,10 @@ case "$JOB" in
   t1) for c in 256 320 448 512; do echo "--- c=$c $(date -u +%FT%TZ)"
         $R perf/spd_trimul/in_t1.py --c $c --hidden $c --ns 256,512 --reps 10 --abl 4,96 --out $W/t1_c$c.jsonl; echo "rc=$?"; done;;
   t2) for c in ${CZ:-256 320 448 512}; do echo "--- c=$c $(date -u +%FT%TZ)"
-        L="$ESM"; [ "$c" != 256 ] && L="$ESM+trimul_t1_c$c"
-        $R perf/spd_trimul/t2cm.py --c $c --ns 256,512 --reps 10 --base "$L-trimul_t2cm" --out $W/t2_c$c.jsonl; echo "rc=$?"; done;;
+        # trimul_t2w is what admits a wide key (t2_key: kt == nt > 8 only under that lever). Without it T2
+        # declines every c_z > 256 call with key=<kt>x<nt>, which is why the first t2 pass served nothing.
+        L="$ESM"; [ "$c" != 256 ] && L="$ESM+trimul_t1_c$c+trimul_t2w"
+        $R perf/spd_trimul/t2cm.py --c $c --ns 256,512 --reps 10 --base "$L-trimul_t2cm" --out $W/t2w_c$c.jsonl; echo "rc=$?"; done;;
   sbw) # compute side alone (ABL 112 = all movement off; 116 also drops the [a|b] matmul) vs matmul block width and
        # fidelity, in the fold's exact T1 config: tests whether the [a|b] matmul is unpacker-bound
        K="T1_PSIG=1,T1_G8=1,T1_B8=1,T1_B8_IL16=1"
