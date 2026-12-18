@@ -32,6 +32,7 @@ print('dram', tt._dram_total_bytes(d), 'share', s, *(f'{n}:{r(16, auto_width(n))
 arm() {  # label size width designs batches
   local label=$1 size=$2 width=$3 designs=$4 nb=$5
   [ -f "$OUT/$label.done" ] && { echo "$(stamp) [skip done] $label"; return 0; }
+  [ -e "$OUT/$label" ] && mv "$OUT/$label" "$OUT/$label.partial-$(date +%s)"
   echo "$(stamp) [arm] $label size=$size width=$width"
   timeout -s INT -k 60 3600 "$PY" "$ROOT/perf/rfd4/fair/run.py" --spec "$(spec "$size")" --weights "$W" \
       --out "$OUT/$label" --part "$PART" --batch "$designs" --lane-width "$width" --batches "$nb" --max-attempts "$nb" \
