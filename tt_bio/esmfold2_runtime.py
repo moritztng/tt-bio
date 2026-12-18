@@ -2151,8 +2151,20 @@ def _bh_knob_scope():
     model in the same process and anything that reads these globals outside the fold see them unchanged."""
     import importlib
 
+    from tt_bio.tenstorrent import lever
+
+    # T2_LN_FAST folds to plddt=nan on its own: 1 fold per arm in --normal, Galaxy .33 chip 19
+    # (wave16/c19_w16.log), T2_LN_BLK=4 alone is bit-identical to the base (same CIF digest) and clean,
+    # T2_LN_FAST alone is nan, the pair is nan, and the pair WITH trimul_t2_psig is clean at 0.9149.
+    # So the fast LN path is only correct under the packer-thread sigmoid. The BH sets always carry
+    # trimul_t2_psig, which is why the measured stack is clean; this guard is what stops the knob from
+    # NaN-ing silently for anyone who arms the block without that lever.
+    skip = set() if lever("trimul_t2_psig") else {("trimul_tail", "T2_LN_FAST")}
+
     saved = []
     for mod_name, attr, value in _BH_KNOBS:
+        if (mod_name, attr) in skip:
+            continue
         mod = importlib.import_module(f"tt_bio.{mod_name}")
         saved.append((mod, attr, getattr(mod, attr)))
         setattr(mod, attr, value)
