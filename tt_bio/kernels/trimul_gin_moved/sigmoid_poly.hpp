@@ -289,6 +289,7 @@ ALWI void silu_poly_v_tile_pack_nostall(uint32_t idst) {
     PACK((ckernel::sfpu::_silu_poly_pack_nostall_<V>(idst)));
 }
 #endif
+#endif  // WS_PACK_SILU / T1_PSIG / T2_PSIG / TAIL_PG / GATE_PACK_THREAD (pack-thread helpers)
 
 #ifdef WS_SILU_LUT2
 // Blackhole SFPLUTFP32 6-entry TABLE1 piecewise-linear tanh(u) for silu(x) = u * tanh(u) + u, u = 0.5 * x.
@@ -373,7 +374,6 @@ ALWI void silu_lut2_tile(uint32_t idst) {
     MATH((_llk_math_eltwise_unary_sfpu_params_<false>(
         []() __attribute__((always_inline)) { ckernel::sfpu::_silu_lut2_rows_<8>(); }, idst, (int)VectorMode::RC)));
 }
-#endif
 #endif
 #ifdef TAIL_PG
 // round_bf16_rne_tile issued by the packer thread on the dest half it holds (triatt_tail's TAIL_PG).
