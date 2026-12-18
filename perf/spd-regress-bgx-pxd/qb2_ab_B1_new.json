@@ -1,0 +1,93 @@
+{
+ "model": "pxdesign",
+ "fast": false,
+ "protocol": "bmk-page-design",
+ "size": null,
+ "samples": 1,
+ "repeat": 4,
+ "fixture": "perf/pxdesign/targets/laczc_512_nomsa.yaml",
+ "fixture_sha256": "48a6b5c0c5d9ca9b36bccda5a9f2258a9b5b8569b4631754cc724e1985b8f713",
+ "tree": "246ab3b3c",
+ "ttnn": "0.68.0",
+ "host": "tt-quietbox2",
+ "card": "2",
+ "started": "2026-12-18T03:03:32Z",
+ "folds": [
+  {
+   "tag": "cold",
+   "seed": 0,
+   "fold_s": 10.419,
+   "feat_s": 0.063,
+   "design_s": 10.351,
+   "write_s": 0.005,
+   "n_token": 592,
+   "coord_sha16": "c097bcbac927d9f4",
+   "cif_sha256": "5a9f1e0a05b41619"
+  },
+  {
+   "tag": "warm1",
+   "seed": 1,
+   "fold_s": 9.549,
+   "feat_s": 0.236,
+   "design_s": 9.309,
+   "write_s": 0.004,
+   "n_token": 592,
+   "coord_sha16": "64f42d8ca1c37358",
+   "cif_sha256": "d42764452311c6e4"
+  },
+  {
+   "tag": "warm2",
+   "seed": 2,
+   "fold_s": 9.536,
+   "feat_s": 0.067,
+   "design_s": 9.464,
+   "write_s": 0.005,
+   "n_token": 592,
+   "coord_sha16": "1d719bda68c46f13",
+   "cif_sha256": "bc15ef7391e20d8d"
+  },
+  {
+   "tag": "warm3",
+   "seed": 3,
+   "fold_s": 10.079,
+   "feat_s": 0.068,
+   "design_s": 10.005,
+   "write_s": 0.006,
+   "n_token": 592,
+   "coord_sha16": "0e655bda5222011e",
+   "cif_sha256": "930b1c2bd5c4c166"
+  },
+  {
+   "tag": "warm4",
+   "seed": 0,
+   "fold_s": 9.542,
+   "feat_s": 0.065,
+   "design_s": 9.473,
+   "write_s": 0.005,
+   "n_token": 592,
+   "coord_sha16": "c097bcbac927d9f4",
+   "cif_sha256": "5a9f1e0a05b41619"
+  }
+ ],
+ "errors": [],
+ "target_cif_sha256": "206d95b5f73d08bd323dd272bcff8d4fc4eaaafc2f9317e02f1bd738260f0a04",
+ "model_init_s": 113.554,
+ "warm_median_s": 9.546,
+ "warm_spread_pct": 5.69,
+ "finished": "2026-12-18T03:06:17Z",
+ "ok": true,
+ "bisect_sha": "HEAD",
+ "bisect_levers": null,
+ "wall_s": 166.03,
+ "aiclk": {
+  "min": 800,
+  "max": 1350,
+  "median": 1337,
+  "n": 166
+ },
+ "loadavg": {
+  "min": 0.363494873046875,
+  "median": 0.608856201171875,
+  "max": 0.839202880859375
+ }
+}

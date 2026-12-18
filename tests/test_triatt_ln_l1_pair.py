@@ -56,3 +56,36 @@ def test_cb_clash_declines_and_frees_outputs(monkeypatch):
                      (1, 17, 2)) is None
     assert freed == outs and L.STATS[1] == before + 1
     assert any(k[0] == "cb_clash" for k in L.REJECTS)
+
+
+def test_l1_outs_gated_by_per_core_footprint(monkeypatch):
+    # Boltz-2 H=4 S=512 "qgb" (~611 KB/core on 12x10) stays in L1; OpenDDE v2 H=16 S=512 (~2.45 MB/core)
+    # must decline L1 so it never starves sdpa_tail or leaves bias in L1 for stock SDPA.
+    alloc_mcs = []
+
+    def fake_alloc(shape, dt, layout, dev, mc):
+        alloc_mcs.append(mc)
+        return SimpleNamespace(padded_shape=list(shape), shape=list(shape), dtype=dt, layout=layout,
+                               memory_config=lambda: mc, buffer_address=lambda: 0, device=lambda: dev)
+
+    monkeypatch.setattr(L.ttnn, "allocate_tensor_on_device", fake_alloc)
+    monkeypatch.setattr(L, "_lcf", lambda dev: 1_461_760)
+    monkeypatch.setattr(L, "_check", lambda *a, **k: None)
+    monkeypatch.setattr(L, "_plan", lambda *a, **k: (1, 17, 2))
+    monkeypatch.setattr(L, "b8_cols", lambda *a, **k: [1] * 17)
+    from tt_bio import tenstorrent as TT
+    monkeypatch.setattr(TT, "lever", lambda name: name in ("triatt_ln", "triatt_ln_b8", "triatt_ln_b8g"))
+    monkeypatch.setattr(L, "_launch", lambda *a, **k: "ok")
+    dev = SimpleNamespace(id=lambda: 0)
+    mk = lambda shp: SimpleNamespace(**vars(_t(shp)), buffer_address=lambda: 0, device=lambda: dev)
+
+    alloc_mcs.clear()
+    assert L.ln_qkvgb_heads(mk([512, 512, 128]), mk([1, 128]), mk([1, 128]), mk([128, 32 * 17]),
+                            ("hifi2",), 4, 32, 4, (12, 10), l1_outs="qgb") == "ok"
+    assert alloc_mcs[0] == L.ttnn.L1_MEMORY_CONFIG and alloc_mcs[3] == L.ttnn.L1_MEMORY_CONFIG
+    assert alloc_mcs[4] == L.ttnn.L1_MEMORY_CONFIG
+
+    alloc_mcs.clear()
+    assert L.ln_qkvgb_heads(mk([512, 512, 512]), mk([1, 512]), mk([1, 512]), mk([512, 32 * 65]),
+                            ("hifi2",), 16, 32, 16, (12, 10), l1_outs="qgb") == "ok"
+    assert all(mc == L.ttnn.DRAM_MEMORY_CONFIG for mc in alloc_mcs)

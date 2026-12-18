@@ -919,9 +919,10 @@ def test_trunk_masks_sharded_flag(monkeypatch):
     mock_ttnn.typecast = lambda t, dt: t.device().make_tensor([s.clone() for s in t._buf.shards])
     src = Path("tt_bio/rfd4/trunk.py").read_text()
     tree = ast.parse(src)
-    fn_node = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "trunk_masks")
+    want = {"trunk_masks", "_TrunkMasks", "_uniform_tail_valid"}
+    nodes = [n for n in tree.body if isinstance(n, (ast.FunctionDef, ast.ClassDef)) and n.name in want]
     ns = {"torch": torch, "ttnn": mock_ttnn, "ELIDE_FULL_MASKS": True, "NEG_INF": -1e9}
-    exec(compile(ast.Module(body=[fn_node], type_ignores=[]), "tt_bio/rfd4/trunk.py", "exec"), ns)
+    exec(compile(ast.Module(body=nodes, type_ignores=[]), "tt_bio/rfd4/trunk.py", "exec"), ns)
     trunk_masks = ns["trunk_masks"]
 
     dev4 = _FakeMeshDevice(2, 2)

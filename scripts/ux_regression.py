@@ -116,8 +116,11 @@ MSA_DEPENDENT = set(tt_bio_main.MSA_DEFAULT_MODELS) & set(FOLD_MODELS)
 ABAG_DATA = REPO_ROOT / "examples" / "1ahw_abag.yaml"
 # af2ig scores a designed complex (a structure plus the binder's sequence) and refuses a
 # bare chain list, so it folds the fixture its perf leg and tests/test_af2ig_input.py use.
+# opendde-v2 folds the shape its users fail at on Wormhole: 768 tokens of protein + dsDNA ran
+# out of device DRAM in production while trpcage passed every release.
 FOLD_DATA = {"opendde-abag": ABAG_DATA,
-             "af2ig": REPO_ROOT / "examples" / "af2_designed_complex.yaml"}
+             "af2ig": REPO_ROOT / "examples" / "af2_designed_complex.yaml",
+             "opendde-v2": REPO_ROOT / "tests" / "fixtures" / "opendde_v2" / "dsdna768.yaml"}
 # AF2-IG samples nothing (tt_bio/main.py: "no diffusion, no seed"): its live view runs
 # prep -> trunk -> saving, so a missing diffusion stage is its correct stream.
 NO_DIFFUSION = {"af2ig"}
@@ -297,6 +300,18 @@ def _subprocess_env(extra: dict | None = None) -> dict:
     if extra:
         env.update(extra)
     return env
+
+
+def _failed_job_error(results_path: Path) -> str:
+    """First failed job's error from results.json, or "" when there is none to read."""
+    try:
+        rows = json.loads(results_path.read_text())
+    except (OSError, ValueError):
+        return ""
+    for r in rows if isinstance(rows, list) else []:
+        if isinstance(r, dict) and r.get("status") == "failed" and r.get("error"):
+            return str(r["error"]).splitlines()[0][:300]
+    return ""
 
 
 def _run(cmd: list[str], *, env: dict | None = None, timeout: int | None = PER_MODEL_TIMEOUT_S,
@@ -692,7 +707,7 @@ def run_fold(model: str, base: Path) -> dict:
     # uses trpcage. The CLI path is identical, only --model and the input file differ.
     data = FOLD_DATA.get(model, DATA)
     name = data.stem
-    timeout = ABAG_MODEL_TIMEOUT_S if model == "opendde-abag" else PER_MODEL_TIMEOUT_S
+    timeout = ABAG_MODEL_TIMEOUT_S if model in ("opendde-abag", "opendde-v2") else PER_MODEL_TIMEOUT_S
     from tt_bio.main import predict_results_dir_name
     out_dir = base / f"out_{model}"
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -720,8 +735,10 @@ def run_fold(model: str, base: Path) -> dict:
         # nanobind prints its leak report after the real error, so skip it for the reason.
         tail = [l for l in (proc.stderr or proc.stdout or "").strip().splitlines()
                 if not _NANOBIND_EXIT_NOISE.search(l)]
-        row["error"] = (f"predict exited {proc.returncode}: "
-                        f"{tail[-1] if tail else ''}")
+        # The job's own recorded error beats the last stderr line: device teardown
+        # chatter ("close took the device bring-up lock ...") prints after the failure.
+        why = _failed_job_error(results_path) or (tail[-1] if tail else "")
+        row["error"] = f"predict exited {proc.returncode}: {why}"
         return row
 
     # Leg 1: live progress view

@@ -1041,6 +1041,11 @@ whose DockQ improves by 0.17; the other ten move by at most 0.002 pLDDT. It take
 AICLK median 1262-1293 MHz sampled during the folds).
 `dit_sparse_a2t` is no longer on by default: on some cropped 512-token inputs it collapses the fold (pLDDT 0.90 to
 0.41), so Blackhole runs the dense atom-to-token projections until it is fixed. It stays available by name.
+A single fold (one diffusion sample at a time) keeps more of the token transformer on chip between programs: the
+four per-layer activations and the gated-residual output stay in L1 on an 8x8 grid (`dit_gres_m2`, `dit_act_l1_tok`),
+and the three AdaLN conditioning streams are projected straight into L1 eight layers at a time (`dit_cond_l1_b1`).
+Same bits (one CIF digest across 16 folds, and across both arms at 256, 768 and 1024 tokens), taking 0.14 s off a
+512-token fold (4.72 to 4.55 s median over 8 interleaved pairs, AICLK 1294-1328 MHz sampled during the folds).
 Between two traced diffusion steps the device waits on the sampler's host math, about 4 ms a step at B=8. The
 sampler rotates its points as `bmm(R^T, x^T)^T` (`boltz2.rotate_points`): the same products in the same order as
 `bmm(x, R)`, which the host's BLAS handles 2-3x faster than a 3-wide output. The fold is bit-identical and an 8-fold
@@ -1076,7 +1081,12 @@ SDPA at `LoFi` fidelity, which is a `--fast` lever (3.980 to 3.865 s a fold acro
 median 1262-1293 MHz sampled during the folds). `triatt_lofi` was in normal mode until a 88-fold grade of the
 512-token set found that it is the whole of a TM drift of -0.0076 [-0.0148, -0.0013] there; without it the same
 stack scores -0.0032 [-0.0080, +0.0015] and passes. Its earlier 44-fold normal grade (DockQ -0.0024
-[-0.0135, +0.0081], top pose 1.83 A against 2.18 A between seeds) was too small to see it.
+[-0.0135, +0.0081], top pose 1.83 A against 2.18 A between seeds) was too small to see it. Scoping LoFi to the
+starting-node triangle attention only (`triatt_lofi_sn`, fused SDPA tail, `S <= 512`) stays in Blackhole normal mode:
+it is bit-identical on the native 11-complex set (`S > 512`), passes the 88-fold cropped-512 normal grade (DockQ
++0.0020 [-0.0018, +0.0062], TM -0.0018 [-0.0058, +0.0009], pose 1.378 A vs 2.216 A floor vs `main + #82`; DockQ
+-0.0125 [-0.0262, +0.0004] vs PR #79 ship base, docking 48 of 88), and saves 0.029 s/fold median (-0.032 s/fold mean,
+95% CI [-0.042, -0.022], 3.333 to 3.306 s/fold across 8 width-16 ABBA pairs at 1332-1336 MHz and 160 W).
 On Blackhole, pair transitions (`pair_swiglu_ws`) also replace the 19-op degree-6 polynomial SiLU with a 5-op
 `SFPLUTFP32` TABLE1 LUT2 approximation (`ws_lut2`, Blackhole-only), paired with bit-exact Blackhole I/O and scheduling
 defaults (`WS_OPT`: no extra packer stall, full core row stagger, merged 2-tile NOC-paced residual reads, skipping
@@ -1150,18 +1160,24 @@ Together they cut the non-trunk, non-diffusion stages from 1,200.9 to 296.3 ms a
 chip 4 at 1287-1306 MHz median, min 1200 / max 1350 MHz over 309 samples, loadavg 3.87 to 9.51, coords and pLDDT
 digests identical across chips 4 and 5).
 
-On Blackhole, `--fast` keeps the diffusion transformer's token-block weights as block-fp8, runs the bf16 diffusion
-linears at HiFi2, reads the attention mask in the low-precision format (`dit_w8`, `dit_hifi2`, `dit_mask8`), and runs
-triangle attention's fused attention at LoFi and the token blocks' fused qkv attention at HiFi2 instead of HiFi4
-(`triatt_lofi`, `dit_qkvf_h2`). The block-fp8 weights alone are about 40 GB less weight traffic over the 200 diffusion
-steps of a 512-token fold. Graded on the fast bar across 11 complexes x 4 seeds (44 paired folds): CA-lDDT -0.0053
-[-0.0107, +0.0015] against the 0.03 bar, pLDDT -0.0024 (worst complex -0.009 against 0.05), DockQ -0.0121, ipTM
-+0.0495 [+0.0230, +0.0877], docking 24 of 44 both ways, same-seed top pose 1.632 A against a 1.564 A seed floor.
-The block-fp8 diffusion set was also measured on the stricter normal bar and left out of normal mode: on its own it
-passed (DockQ -0.0039 [-0.0150, +0.0044], top pose 1.276 A against a 1.564 A floor) and it is worth 0.246 s of the
-200-step diffusion replay, but on the current normal set it fails, both stacked on it (TM -0.0033, 95 % CI upper
--0.0001) and swapped in for `triatt_lofi` (same-seed top pose 1.698 A against a 1.543 A seed floor), on 44 paired
-folds each.
+On Blackhole, normal mode also keeps the diffusion transformer's token-block weights as block-fp8 (`dit_w8`), runs
+the bf16 diffusion linears at HiFi2 (`dit_hifi2`), and runs the token blocks' fused qkv attention at HiFi2 instead of
+HiFi4 (`dit_qkvf_h2`), while keeping the attention mask in bf16 (`dit_mask8` stays in `--fast`). The block-fp8
+weights alone save about 40 GB of weight traffic over the 200 diffusion steps of a 512-token fold. Graded on the
+normal bar across 11 complexes x 8 seeds (88 paired folds per set, 0 failed or non-finite): full-size PASS (DockQ
+-0.0073 [-0.0210, +0.0029], CA-lDDT -0.0036 [-0.0081, +0.0023], TM -0.0031 [-0.0070, +0.0015], pLDDT -0.0024 with
+worst complex -0.005, ipTM +0.0425 [+0.0219, +0.0659], same-seed top pose median 1.316 A against a 1.485 A seed
+floor, docking 48 of 88 both ways); cropped-512 PASS (DockQ -0.0146 [-0.0314, +0.0008], CA-lDDT -0.0049 [-0.0101,
++0.0021], TM -0.0064 [-0.0193, +0.0056], pLDDT -0.0026 with worst complex -0.008, ipTM +0.0688 [+0.0306, +0.1232],
+top pose 1.883 A against a 2.016 A floor, docking 48 of 88 both ways). Multi-size smoke from 256 to 1536 tokens
+passes with 0 OOM. In locked 130 W ABBA timing on Galaxy (512 tokens, AICLK sampled during folds, 0 clock artifacts,
+stable digests): -0.1943 s/fold at B=8 across 13 pairs on 7 chips (3.7649 at 1234 MHz to 3.5617 s at 1231 MHz, range
+-0.2410 to -0.1755) and -0.2166 s/fold at width 16 with `diff_lanes` across 8 pairs on 4 chips (3.7337 to 3.5105 s at
+1222 MHz, range -0.2437 to -0.1797). Adding `dit_mask8` pushed the earlier 44-fold normal pose median past the seed
+floor (1.698 A against 1.543 A), so `dit_mask8` stays in `--fast` alongside `triatt_lofi`. `--fast` graded across 11
+complexes x 4 seeds (44 paired folds): CA-lDDT -0.0053 [-0.0107, +0.0015] against the 0.03 bar, pLDDT -0.0024 (worst
+complex -0.009 against 0.05), DockQ -0.0121, ipTM +0.0495 [+0.0230, +0.0877], docking 24 of 44 both ways, same-seed
+top pose 1.632 A against a 1.564 A seed floor.
 
 On Blackhole, a Boltz-2 batch of 16 or more folds rolls its diffusion out as two half-batches in lockstep
 (`diff_lanes`, on by default): one half replays on the chip while the other half's sampler runs on the host, so
@@ -1219,6 +1235,17 @@ inside the attention kernel instead of 21 separate programs a call; the 252 per-
 32 designs a side), and 128-token designs at batch 8 save 0.13 s each. The model does the same 60 steps and 180 trunk
 passes; the designed chain moves and the binder grade passes. Tracing the step was measured and does not help: host
 dispatch is already hidden behind device work, so a captured trace only adds its input copy.
+On Wormhole, when several designs run as one batch, the triangle multiplication's output kernel reads the
+contraction in its channel-major order and puts it back in channel-last order itself, so the separate move program
+is gone (`trimul_t2pk`, both modes). It applies when the batch's pair rows spread evenly over the cores and fit in
+L1; single designs and 512-token designs keep the separate move. Its LayerNorms also compute their statistics and
+the normalisation in the math unit's accumulator (`trimul_ln_fused`, both modes). Measured on their own against the
+release before the fused pair transition above, four 336-token designs go from 19.64 to 18.65 s each on one chip at
+1000 MHz (1.053x) and a single 336-token design from 24.16 to 23.65 s (1.022x; 24.06 to 23.57 s over the 32-design
+counterbalanced grade, 1.021x). Without `trimul_ln_fused` the designs are bit-identical to that release and 0.61 s
+faster at batch 4 (0.23 s at batch 1); with it, the designed chain moves 3.4 A median at batch 4 (against 28.4 A
+seed-to-seed) and 1.25 A at batch 1 (against 27.5 A seed-to-seed), and the binder grade passes at both batch 4 and
+batch 1.
 With several designs a step (`pair_batch`), the triangle multiplication takes the whole sample batch in one call and
 picks its route on the batch's pair rows, so 16 designs of 128 tokens run the route one 512-token design runs, where
 they ran one call per design. At one design a step nothing changes. 128 tokens at width 16 goes from 4.34 to 2.27 s a
@@ -1228,6 +1255,16 @@ The pair transition's two matmuls run at HiFi2 (`pair_block_hifi2`, RFD4's set o
 every bit and the bf16 activation loses its last mantissa bit. The 512-token trunk goes from 25.87 to 24.32 s a
 design (1.064x, 1350 MHz, paired) and 256 1.041x; the designed chain moves 5.1 A median against a 38.8 A
 seed-to-seed spread and the binder grade passes.
+On Wormhole, in both normal and `--fast` modes, the pair transition folds its LayerNorm affine into the first
+projection in float64, reuses the input buffer for the residual add at 4-tile output groups, applies ReLU in the
+packer, runs 4-tile FPU LayerNorm reductions, and runs its two transition matmuls at LoFi with block-fp8 internal
+activations while keeping HiFi4 on LayerNorm and the fused pair bias (`pair_block_lofi`, RFD4's Wormhole sets only).
+At 336 tokens in the 352 bucket on one Galaxy chip at 1000 MHz, four designs drop from 19.57 to 17.98 s each
+(1.089x, counterbalanced), a single design drops from 24.03 to 22.36 s (1.075x), and `--fast` at 352 batch 4 drops
+from 19.47 to 17.94 s (1.085x). On 32 binder designs the designed chain moves 5.13 A median against a 28.38 A
+seed-to-seed spread (32/32 under), radius of gyration KS p is 0.967, clashes and bond outliers are unchanged, and
+cross-chip digests match 4/4. The HiFi2 bf16 variant (`pair_block_fast`, 18.45 s at 336 batch 4, 1.061x, n=32
+pass) stays opt-in. Blackhole and RFD4 training are unchanged.
 The triangle multiplication's input kernel writes its gate in block-fp8 for the output kernel to read
 (`trimul_t1g8`), and the output kernel's projection runs at HiFi2 (`trimul_tail_hifi2`), both RFD4's set only. The
 512-token trunk goes from 23.84 to 23.17 s a design (1.029x, 1350 MHz, paired), 384 1.024x and 256 1.032x; the

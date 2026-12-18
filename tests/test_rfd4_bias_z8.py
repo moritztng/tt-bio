@@ -47,7 +47,8 @@ def _run(monkeypatch, bias_z8, z_dtype=ttnn.bfloat8_b, carry_low=True):
         read.append(zb)
         return [new(f"bias{j}") for j in range(n_out)]
 
-    def block(s, zb, cond, mask, bias_mask, res_mask, cn, bias, low=None, carry=False):
+    def block(s, zb, cond, mask, bias_mask, res_mask, cn, bias, low=None, carry=False, attn_mask=None,
+              cond_ctx=None):
         assert not (s.freed or zb.freed or bias.freed)
         if low is not None:   # the block before made this block's copy of s; a block frees the copy it reads
             assert not low.freed
