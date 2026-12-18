@@ -6,6 +6,12 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
 ## [Unreleased]
 
 ### Changed
+- **RFD4 designs are faster on Wormhole.** The token track now serves a call that needs no pair output without
+  making one, packs q, k, v and the gate into one projection, applies the attention mask inside the attention
+  kernel, turns the 252 per-block adaLN and scale linears into 3 multicast linears, and gives every token-track
+  linear a per-shape matmul program. Four 336-token designs take 19.39 s each instead of 19.92 on one chip at
+  1000 MHz (-2.7 %), and 128-token designs at batch 8 save 0.13 s each. Same 60 steps and 180 trunk passes; the
+  binder grade passes.
 - **Boltz-2 folds 16 or more structures at a time faster on Blackhole.** A batch of 16 or more now runs its
   diffusion as two half-batches in lockstep, so one half computes on the chip while the other half's sampler
   runs on the host: 0.064 s a fold, with bit-identical structures. Smaller batches are unchanged.
