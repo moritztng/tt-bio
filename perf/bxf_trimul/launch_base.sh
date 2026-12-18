@@ -40,7 +40,7 @@ case "$JOB" in
        for c in ${CZ:-448}; do export TT_BIO_LEVERS="$ESM"; [ "$c" != 256 ] && TT_BIO_LEVERS="$ESM+trimul_t1_c$c"
          echo "--- c=$c abl levers=$TT_BIO_LEVERS $(date -u +%FT%TZ)"
          $R perf/spd_trimul/in_t1.py --c $c --hidden $c --ns 512 --reps 10 --fid HiFi2 --w8 --set "$K" \
-           --abl 639,527,112,116,624,559,543,591,1,2,4,16,32,64,512 --out $W/abl_c$c.jsonl; echo "rc=$?"; done;;
+           --abl ${ABLS:-639,527,112,116,624,559,543,591,1,2,4,16,32,64,512} --out $W/abl_c$c.jsonl; echo "rc=$?"; done;;
   ws) # T1_WSTREAM (single-launch weight-streaming T1 via multicast): base, ws, base, ws; w8 and bf16 weights
        K="T1_PSIG=1,T1_G8=1,T1_B8=1,T1_B8_IL16=1"
        WFLAG="--w8"; [ "${W8:-1}" = 0 ] && WFLAG=""
