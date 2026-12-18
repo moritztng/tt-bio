@@ -15813,6 +15813,7 @@ class AttentionPairBias(Module):
         return self._gate_out(s, o, cat_w, gres)
 
     def _atom_kvw_eligible(self, B: int, K: int, W: int, z, keys_indexing) -> bool:
+        self._load_kq_norm()
         return (lever("atom_kvw") and z is not None and isinstance(keys_indexing, _AtomShiftGather) and not self.kq_norm
                 and self._lp is None and not (_FP32_SOFTMAX or self.fp32_softmax)
                 and self.head_dim % 32 == 0 and W == ATOM_WINDOW
