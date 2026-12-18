@@ -368,13 +368,20 @@ ALWI void silu_lut2_tile_pack(uint32_t idst) {
         []() __attribute__((always_inline)) { ckernel::sfpu::_silu_lut2_rows_<8>(); }, idst, (int)VectorMode::RC)));
 }
 #endif
+#endif  // WS_PACK_SILU / T1_PSIG / T2_PSIG / TAIL_PG / GATE_PACK_THREAD
+
+// The MATH-thread LUT2 silu sat inside the packer-feature block that ends above, so a caller arming
+// ws_lut2 WITHOUT ws_psilu (ESMFold2 does: pair_swiglu_ws passes silu_poly=3 with pack_silu False)
+// compiled pair_swiglu_ws/compute.cpp:506 against a declaration the preprocessor had removed, and the
+// fold died in the JIT (\"silu_lut2_tile was not declared in this scope\", trisc0/1/2, TT_THROW).
+// Boltz-2 never saw it because its Blackhole set arms ws_psilu beside ws_lut2. It belongs under
+// WS_SILU_LUT2 alone: same instructions, one more caller shape able to reach them.
 ALWI void silu_lut2_tile(uint32_t idst) {
     MATH((ckernel::sfpu::_silu_lut2_init_()));
     MATH((_llk_math_eltwise_unary_sfpu_params_<false>(
         []() __attribute__((always_inline)) { ckernel::sfpu::_silu_lut2_rows_<8>(); }, idst, (int)VectorMode::RC)));
 }
-#endif
-#endif
+#endif  // WS_SILU_LUT2
 #ifdef TAIL_PG
 // round_bf16_rne_tile issued by the packer thread on the dest half it holds (triatt_tail's TAIL_PG).
 ALWI void round_bf16_rne_tile_pack(uint32_t idst) {
