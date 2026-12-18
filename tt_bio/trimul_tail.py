@@ -2067,6 +2067,15 @@ T1_KEYS = set(T1_PLANS)
 # RFD4's c_z 384 / hidden 256 fits one launch of 8-row units, so xn is never written and read back: 512 tokens on
 # a p300c chip at 1350 MHz, 11.1 -> 10.6 ms a call (16-row units: 13.9 ms; state/rfd4/bets/tri4.md).
 T1_PLANS_W8 = {(8, 16, 8): (1, 16), (12, 24, 12): (2, 8), (12, 16, 12): (1, 8)}
+# trimul_t1_c448g2: Mol-1's c_z 448 at bfp8 weights plans (4, 8), four channel groups, so the fold reads the pair
+# tensor four times for one T1 call (measured in-fold, perf/bxf_mol1/t1_groups_infold.py: LAUNCHES=4, 732 calls a
+# fold at 512 aa). Two groups needs 1254016 B of circular buffers against t1_fit's 0.85 x L1 = 1242496 B budget: it
+# misses by 11520 B, 0.93 %, while fitting real L1 (1461760 B) with 207 KB to spare. t1_fit will not take that on its
+# own and should not -- the margin is there for every other caller. This table lets Mol-1's one shape take it behind
+# a lever. Splitting channels moves no arithmetic (see t1_fit), so the output is bit-identical and the lever owes a
+# rate reading, not a grade. trimul_t1_il4g cannot reach it: t1_rows never cuts this shape to 4 rows (balance_split
+# does not split the units), so the regroup that fits at (2, 4) never fires.
+T1_PLANS_W8_TIGHT = {(14, 28, 14): (2, 8)}
 
 
 def _t1_psig():
@@ -2080,6 +2089,10 @@ def _t1_psig():
 def t1_plan(key, w8=False):
     """(channel groups, row tiles per unit) for a (kt, ct2, ntg) key; `w8`: the weights are bfp8. A key outside the
     measured tables takes `t1_fit`'s plan where one fits, else (1, 32)."""
+    if w8 and _lever("trimul_t1_c448g2"):
+        tight = T1_PLANS_W8_TIGHT.get(key)
+        if tight:
+            return tight
     return (w8 and T1_PLANS_W8.get(key)) or T1_PLANS.get(key) or _t1_fit_here(key, w8) or (1, 32)
 
 
