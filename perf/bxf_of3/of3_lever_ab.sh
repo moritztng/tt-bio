@@ -26,19 +26,19 @@ echo "$(date -u +%FT%TZ) chip $CHIP $MODE arm=$ARM spec=$SPEC tree $(cd $WT && g
 # The arm has to BE in the set before a timing means anything: a name that does not resolve scores
 # as its own control and reads as a flat null.
 cd "$WT" || exit 3
-TT_BIO_LEVERS="$SPEC" $PY - "$MODE" "$SPEC" >> "$L" 2>&1 <<'PYEOF'
-import sys
+$PY - "$MODE" "$SPEC" >> "$L" 2>&1 <<'PYEOF'
+import os, sys
+os.environ.pop("TT_BIO_LEVERS", None)   # the base leg must resolve WITHOUT the arm in the env
 import tt_bio.openfold3_fold as O, tt_bio.tenstorrent as T
 mode, spec = sys.argv[1], sys.argv[2]
 normal, fast = O.BH_MODEL_LEVERS["openfold3"]
-base = T.model_levers(normal, fast, spec=None)
-armed = T.model_levers(normal, fast, spec=spec)
+T._FAST_MODE = (mode == "fast")          # model_levers picks the mode off this global, not an argument
+base, armed = T.model_levers(normal, fast, spec=None), T.model_levers(normal, fast, spec=spec)
 want = [p.lstrip("+") for p in spec.split(",") if p.startswith("+")]
-pick = (lambda s: s[1] if mode == "fast" else s[0]) if isinstance(base, tuple) else (lambda s: s)
-b, a = pick(base), pick(armed)
-missing = [w for w in want if w not in a]
-print("RESOLVED base=%d armed=%d added=%s missing=%s" % (len(b), len(a), sorted(set(a) - set(b)), missing))
-sys.exit(5 if missing else 0)
+missing = [w for w in want if w not in armed]
+print("RESOLVED mode=%s base=%d armed=%d added=%s missing=%s"
+      % (mode, len(base), len(armed), sorted(set(armed) - set(base)), missing))
+sys.exit(5 if missing or not set(armed) - set(base) else 0)
 PYEOF
 rc=$?
 [ $rc -ne 0 ] && { echo "$(date -u +%FT%TZ) STOP arm does not resolve rc=$rc" >> "$L"; exit 5; }
