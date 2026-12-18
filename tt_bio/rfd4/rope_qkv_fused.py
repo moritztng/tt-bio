@@ -1127,6 +1127,15 @@ def qkv_qk_rms_heads(
     return tuple(wrapped)
 
 
+def qkv_qk_rms_heads_packed(qkv, q_gamma, k_gamma, n_heads: int, eps: float):
+    """Untaped fused packed `[B, N, 3*H*D]` + optional QK RMSNorm -> `(Q, K, V)` `[B, H, N, D]`."""
+    if not ROPE_QKV_FUSED or _exact_fp32_active() or ops.taping():
+        return None
+    return qkv_heads_fwd_raw(
+        qkv, qkv, qkv, q_gamma, k_gamma, None, None, n_heads=n_heads, eps=eps, packed=True
+    )
+
+
 def rope_qkv_fwd_packed(qkv, cos, sin, n_heads: int):
     """Taped + untaped fused packed `[B, N, 3*H*D]` + NeoX RoPE -> `(Q_rope, K_rope, V)` `[B, H, N, D]`."""
     if not ROPE_QKV_FUSED or _exact_fp32_active():
