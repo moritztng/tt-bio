@@ -931,6 +931,7 @@ T2_S1K = True
 T2_PSIG = 0
 T2_PSIG_FIRST = None              # tri-state: None = auto on BH when T2_PSIG is on, True/False = force
 T2_LN_BATCH = None                # tri-state: None = auto on BH (kt <= 4, fits L1), True/False = force
+T2_LN_BLK = 1                     # channel tiles per DST acquire in T2's ln_prologue (1 or 4, bit-identical)
 T2_XPACE = None                   # tri-state: None = auto on BH (4 for L1 x), int = force (0 = off)
 T2_GPACE = None                   # tri-state: None = auto on BH (1 plain / 2 psig or bfp8 g), int = force
 T2_WPACE = None                   # tri-state: None = auto on BH under LUT2 bfp8 g (4), int = force
@@ -1414,6 +1415,8 @@ def _build_t2(x, ln_w, ln_b, wp, g, resid, grid, ckc, block, eps, wg=None, moved
     psig = _t2_psig(gate, fold, res32, EXTRA)
     if ln_batch:
         defines = defines + [("T2_LN_BATCH", "1")]
+    elif T2_LN_BLK != 1 and kt % int(T2_LN_BLK) == 0:
+        defines = defines + [("LN_BLK", str(int(T2_LN_BLK)))]
     if psig:
         defines = defines + [("T2_PSIG", "1")] + ([("T2_PSIG_FIRST", "1")] if _t2_psig_first(psig) else [])
     if res32:   # the float32 z straight to DST: through srcA it would lose 13 mantissa bits
@@ -1624,7 +1627,7 @@ def fused_tail_ln(x, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None, mov
     spec = lambda t: (str(t.padded_shape), str(t.dtype), str(t.memory_config()))
     key = ("t2", spec(x), spec(wp), spec(g), str(resid.dtype), spec(ln_w), spec(ln_b), wg is not None, tuple(grid),
            tuple(str(c) for c in ckc), float(eps), _sigpoly(True),
-           RNE, RES_RNE, T2_ABL, psig, _t2_psig_first(psig), ln_batch, pace,
+           RNE, RES_RNE, T2_ABL, psig, _t2_psig_first(psig), ln_batch, int(T2_LN_BLK), pace,
            T2_DMABL, T2_GROW, T2_S1K, T2_SBIG, T2_SSTR, _t2_zw(kt, nt, x), tuple(block),
            None if moved is None else (spec(moved[0]), moved[1], P), fold, copy is not None,
            _t2_mcast(kt, nt, wg is not None, 0, grid, _rows(x)), str(t2_mm_fid(kt, nt, wg is not None)), stats is not None,
