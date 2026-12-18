@@ -62,8 +62,8 @@ void kernel_main() {
 #ifdef WS_LN
     constexpr auto g_args = TensorAccessorArgs<w3_args.next_compile_time_args_offset()>();
     constexpr auto b_args = TensorAccessorArgs<g_args.next_compile_time_args_offset()>();
-    const auto sg = TensorAccessor(g_args, get_common_arg_val<uint32_t>(3));
-    const auto sb = TensorAccessor(b_args, get_common_arg_val<uint32_t>(4));
+    [[maybe_unused]] const auto sg = TensorAccessor(g_args, get_common_arg_val<uint32_t>(3));
+    [[maybe_unused]] const auto sb = TensorAccessor(b_args, get_common_arg_val<uint32_t>(4));
 #endif
 #ifdef WS_RESID
 #ifdef WS_LN
@@ -159,11 +159,19 @@ void kernel_main() {
     uint32_t w;
 #ifdef WS_LN
     constexpr uint32_t cb_gamma = 8, cb_beta = 9, cb_scaler = 10, cb_eps = 11;
+#if defined(LN_MMRED) && LN_MMRED
+    cb_reserve_back(cb_scaler, 1);
+    volatile tt_l1_ptr uint32_t* sc = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_scaler));
+    for (uint32_t i = 0; i < 512; ++i) sc[i] = SCALER;
+    cb_push_back(cb_scaler, 1);
+#else
     generate_reduce_scaler(cb_scaler, SCALER);
+#endif
     cb_reserve_back(cb_eps, 1);
     volatile tt_l1_ptr uint32_t* e = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_eps));
     for (uint32_t i = 0; i < 1024; ++i) e[i] = EPS;
     cb_push_back(cb_eps, 1);
+#if !defined(LN_NO_GB) || !LN_NO_GB
     cb_reserve_back(cb_gamma, KT);
     cb_reserve_back(cb_beta, KT);
     const uint32_t tg = get_tile_size(cb_gamma);   // bf16; the raw x in c_5 is bfp8 under WS_Z8
@@ -171,6 +179,7 @@ void kernel_main() {
     for (uint32_t p = 0; p < KT; ++p, w += tg) noc_async_read_page(p, sg, w);
     w = get_write_ptr(cb_beta);
     for (uint32_t p = 0; p < KT; ++p, w += tg) noc_async_read_page(p, sb, w);
+#endif
 #endif
 #if defined(WS_RELU) || defined(WS_RELU_BW)
     const uint32_t tb = get_tile_size(cb_b1);
@@ -191,8 +200,10 @@ void kernel_main() {
     cb_push_back(cb_b3, CT);
 #endif
 #ifdef WS_LN
+#if !defined(LN_NO_GB) || !LN_NO_GB
     cb_push_back(cb_gamma, KT);
     cb_push_back(cb_beta, KT);
+#endif
 #endif
     cb_push_back(cb_w12, KT * W12);
     cb_push_back(cb_w3, NH * CT);

@@ -59,7 +59,7 @@ def _vec_ok(v, k):
                          and math.prod(int(d) for d in v.shape) == k and not v.is_sharded())
 
 
-def _build(x, out, w, b, g, eps, aff=None, sig_w=False):
+def _build(x, out, w, b, g, eps, aff=None, sig_w=False, fast=False):
     """`aff`: None for gamma / beta vectors, else the AdaLN windows' (tile width, row tiles) of scale then shift."""
     dev = x.device()
     pad = [int(d) for d in x.padded_shape]
@@ -85,18 +85,20 @@ def _build(x, out, w, b, g, eps, aff=None, sig_w=False):
     eps_bits = struct.unpack("<I", struct.pack("<f", float(eps)))[0]
     acc = lambda t: list(ttnn.TensorAccessorArgs(t).get_compile_time_args())  # noqa: E731
     src = ttnn.KernelDescriptor.SourceType.FILE_PATH
+    defs = [("LN_FAST", "1")] if fast else []
     reader = ttnn.KernelDescriptor(
         kernel_source=str(KERNEL_DIR / "reader.cpp"), source_type=src, core_ranges=grid,
         compile_time_args=[kt, kc, (inv << 16) | inv, eps_bits, int(w is not None), int(b is not None)]
         + list(aff or (0, 1, 0, 1)) + acc(x) + acc(w if w is not None else x) + acc(b if b is not None else x),
-        runtime_args=rd, common_runtime_args=[0] * 5, config=ttnn.ReaderConfigDescriptor())
+        runtime_args=rd, common_runtime_args=[0] * 5, defines=defs, config=ttnn.ReaderConfigDescriptor())
     writer = ttnn.KernelDescriptor(
         kernel_source=str(KERNEL_DIR / "writer.cpp"), source_type=src, core_ranges=grid,
         compile_time_args=[g, kt, kc] + acc(out), runtime_args=wr, common_runtime_args=[0],
-        config=ttnn.WriterConfigDescriptor())
+        defines=defs, config=ttnn.WriterConfigDescriptor())
     compute = ttnn.KernelDescriptor(
         kernel_source=str(KERNEL_DIR / "compute.cpp"), source_type=src, core_ranges=grid,
         compile_time_args=[kc, g, int(w is not None), int(b is not None), int(aff is not None), int(sig_w)],
+        defines=defs,
         config=ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False,
                                             fp32_dest_acc_en=True))
     bf, f32 = ttnn.bfloat16, ttnn.float32
@@ -166,7 +168,8 @@ def can_adaln(a):
     """True when `adaln(a, scale, shift)` will accept `a` (shape/dtype/memcfg/grid/tape)."""
     pad = [int(d) for d in a.padded_shape]
     k = pad[-1]
-    if (a.dtype != ttnn.bfloat16 or a.layout != ttnn.TILE_LAYOUT or a.memory_config() != ttnn.DRAM_MEMORY_CONFIG
+    if (a.dtype != ttnn.bfloat16 or a.layout != ttnn.TILE_LAYOUT
+            or a.memory_config() not in (ttnn.DRAM_MEMORY_CONFIG, ttnn.L1_MEMORY_CONFIG)
             or list(a.shape) != pad or k % TILE or _ops.declines_under_tape("adaln")):
         return False
     gs = a.device().compute_with_storage_grid_size()
@@ -174,13 +177,17 @@ def can_adaln(a):
     return any(kt % d == 0 and mt * d <= gs.x * gs.y for d in range(2, kt + 1))
 
 
-def adaln(a, scale, shift, epsilon=1e-5, sig_w=False):
+def adaln(a, scale, shift, epsilon=1e-5, sig_w=False, memory_config=None, fast=False):
     """`shift + layer_norm(a) * scale` (no affine), scale and shift `(t, off, width, row)` windows every sample of
-    `a` reads; bf16 out in DRAM. None (nothing allocated) where it declines: as `layer_norm`, plus the window rules
-    (`_win`) and a grid that cannot split each row tile over at least two cores."""
+    `a` reads; bf16 out in `memory_config` (default DRAM, or L1 interleaved). None (nothing allocated) where it
+    declines: as `layer_norm`, plus the window rules (`_win`) and a grid that cannot split each row tile over at least
+    two cores."""
     pad = [int(d) for d in a.padded_shape]
     k = pad[-1]
-    if (a.dtype != ttnn.bfloat16 or a.layout != ttnn.TILE_LAYOUT or a.memory_config() != ttnn.DRAM_MEMORY_CONFIG
+    mc = memory_config or ttnn.DRAM_MEMORY_CONFIG
+    if (a.dtype != ttnn.bfloat16 or a.layout != ttnn.TILE_LAYOUT
+            or a.memory_config() not in (ttnn.DRAM_MEMORY_CONFIG, ttnn.L1_MEMORY_CONFIG)
+            or mc not in (ttnn.DRAM_MEMORY_CONFIG, ttnn.L1_MEMORY_CONFIG)
             or list(a.shape) != pad or k % TILE or _ops.declines_under_tape("adaln")):
         STATS[1] += 1
         return None
@@ -192,13 +199,15 @@ def adaln(a, scale, shift, epsilon=1e-5, sig_w=False):
     if ws is None or wb is None or g is None:
         STATS[1] += 1
         return None
-    out = ttnn.allocate_tensor_on_device(a.shape, ttnn.bfloat16, ttnn.TILE_LAYOUT, dev, ttnn.DRAM_MEMORY_CONFIG)
+    out = ttnn.allocate_tensor_on_device(a.shape, ttnn.bfloat16, ttnn.TILE_LAYOUT, dev, mc)
     aff = (ws[0], ws[1], wb[0], wb[1])
     key = (dev.id(), tuple(pad), "adaln", aff, float(epsilon), g, IM_DTYPE,
-           scale[0].memory_config().buffer_type, shift[0].memory_config().buffer_type, bool(sig_w))
+           a.memory_config().buffer_type, mc.buffer_type,
+           scale[0].memory_config().buffer_type, shift[0].memory_config().buffer_type,
+           bool(sig_w), bool(fast))
     entry = _CACHE.get(key)
     if entry is None:
-        entry = _CACHE[key] = _build(a, out, scale[0], shift[0], g, epsilon, aff, sig_w=bool(sig_w))
+        entry = _CACHE[key] = _build(a, out, scale[0], shift[0], g, epsilon, aff, sig_w=bool(sig_w), fast=bool(fast))
     reader, writer, _ = entry["kernels"]
     reader.common_runtime_args = [a.buffer_address(), scale[0].buffer_address(), shift[0].buffer_address(),
                                   ws[2], wb[2]]

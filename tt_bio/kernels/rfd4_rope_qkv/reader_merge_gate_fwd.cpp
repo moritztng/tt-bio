@@ -20,11 +20,13 @@ void kernel_main() {
     constexpr uint32_t LT = get_compile_time_arg_val(2);
     constexpr uint32_t DT = get_compile_time_arg_val(3);
     constexpr uint32_t DO_GATE = get_compile_time_arg_val(4);
+    constexpr uint32_t G_ROW_STRIDE = get_compile_time_arg_val(5);
+    constexpr uint32_t G_COL_OFF = get_compile_time_arg_val(6);
     constexpr uint32_t H = Kt / DT;
     constexpr uint32_t LTDT = LT * DT;
     constexpr uint32_t cb_o = 0, cb_g = 1;
 
-    constexpr auto o_args = TensorAccessorArgs<5>();
+    constexpr auto o_args = TensorAccessorArgs<7>();
     constexpr auto g_args = TensorAccessorArgs<o_args.next_compile_time_args_offset()>();
     const auto so = TensorAccessor(o_args, get_common_arg_val<uint32_t>(0));
     const auto sg = TensorAccessor(g_args, get_common_arg_val<uint32_t>(1));
@@ -40,6 +42,7 @@ void kernel_main() {
     uint32_t lt = r - b * LT;
     uint32_t h = c / DT;
     uint32_t s = c - h * DT;
+    uint32_t gp = G_ROW_STRIDE ? (r * G_ROW_STRIDE + G_COL_OFF + c) : 0;
 
     for (uint32_t i = 0; i < num_tiles; i += GRAN) {
         const uint32_t n = (num_tiles - i < GRAN) ? (num_tiles - i) : GRAN;
@@ -54,18 +57,25 @@ void kernel_main() {
             noc_async_read_page(op, so, wo);
             wo += to;
             if constexpr (DO_GATE) {
-                noc_async_read_page(p, sg, wg);
+                noc_async_read_page(G_ROW_STRIDE ? gp : p, sg, wg);
                 wg += tg;
             }
             if (++s == DT) {
                 s = 0;
                 if (++h == H) {
                     h = 0;
+                    if constexpr (G_ROW_STRIDE) {
+                        gp += G_ROW_STRIDE - Kt + 1;
+                    }
                     if (++lt == LT) {
                         lt = 0;
                         ++b;
                     }
+                } else if constexpr (G_ROW_STRIDE) {
+                    ++gp;
                 }
+            } else if constexpr (G_ROW_STRIDE) {
+                ++gp;
             }
         }
         noc_async_read_barrier();

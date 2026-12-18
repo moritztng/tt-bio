@@ -65,8 +65,9 @@ def _build(device, num_tiles, src_bt, out_bt, x, out, gran, depth):
     return {"kernels": [reader, writer, compute], "cbs": cbs}
 
 
-def sigmoid(x, memory_config=None, gran=GRAN, depth=DEPTH):
-    """`ttnn.sigmoid(x)` as this program, a new tensor of x's shape; None where it declines."""
+def sigmoid(x, memory_config=None, gran=GRAN, depth=DEPTH, in_place=False):
+    """`ttnn.sigmoid(x)` as this program, a new tensor of x's shape (or `x` mutated when `in_place=True`);
+    None where it declines."""
     mc = x.memory_config()
     if (x.dtype != ttnn.bfloat16 or x.layout != ttnn.TILE_LAYOUT
             or mc.memory_layout != ttnn.TensorMemoryLayout.INTERLEAVED):
@@ -81,8 +82,8 @@ def sigmoid(x, memory_config=None, gran=GRAN, depth=DEPTH):
         STATS[1] += 1
         return None
     device = x.device()
-    out_mc = memory_config or mc
-    out = ttnn.allocate_tensor_on_device(x.shape, ttnn.bfloat16, ttnn.TILE_LAYOUT, device, out_mc)
+    out_mc = mc if in_place else (memory_config or mc)
+    out = x if in_place else ttnn.allocate_tensor_on_device(x.shape, ttnn.bfloat16, ttnn.TILE_LAYOUT, device, out_mc)
     key = (device.id(), num_tiles, mc.buffer_type, out_mc.buffer_type, gran, depth)
     entry = _CACHE.get(key)
     if entry is None:
@@ -92,4 +93,5 @@ def sigmoid(x, memory_config=None, gran=GRAN, depth=DEPTH):
     writer.common_runtime_args = [out.buffer_address()]
     pd = ttnn.ProgramDescriptor(kernels=[reader, writer, compute], semaphores=[], cbs=entry["cbs"])
     STATS[0] += 1
-    return ttnn.generic_op([x, out], pd)
+    ttnn.generic_op([x, out], pd)
+    return out

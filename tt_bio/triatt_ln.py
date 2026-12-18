@@ -411,8 +411,22 @@ def ln_qkvgb_heads(x, ln_w, ln_b, w, ckc, n_heads, head_dim, bias_channels, grid
     nq = (4 if gate else 3) * H if cols else 0
     STATS[2] += bool(nq)
     eff_l1 = l1_outs if L1_OUTS is None else L1_OUTS
-    l1_set = set(eff_l1) if (eff_l1 and shp[0] <= 512 and shp[1] <= 512 and nq >= 3 * H
-                             and _lcf(dev) >= 1_300_000) else set()
+    l1_set = set()
+    if eff_l1 and shp[0] <= 512 and shp[1] <= 512 and nq >= 3 * H:
+        lcf = _lcf(dev)
+        if lcf >= 1_300_000:
+            cand = set(eff_l1)
+            cores = max(1, grid[0] * grid[1])
+            mt_pad, hd_t = (shp[1] + TILE - 1) // TILE, (head_dim + TILE - 1) // TILE
+            qkvg_tiles = shp[0] * n_heads * mt_pad * hd_t
+            est = sum(qkvg_tiles * MG.tile_bytes(ttnn.bfloat8_b if nq > i * H else ttnn.bfloat16)
+                      for i, nm in enumerate(("q", "k", "v", "g")) if nm in cand)
+            if "b" in cand:
+                est += bias_channels * ((shp[0] + TILE - 1) // TILE) * mt_pad * MG.tile_bytes(ttnn.bfloat16)
+            # Leave >= 650 KB/core free for sdpa_tail CBs (Boltz-2 H=4 S=512 "qgb" is ~611 KB/core;
+            # OpenDDE v2 H=16 S=512 "qgb" is ~2.45 MB/core and would starve sdpa_tail, crashing stock SDPA on L1 mask).
+            if (est + cores - 1) // cores <= lcf - 650_000:
+                l1_set = cand
     hp = 0 if (L1_NO_HP and (l1_set & {"q", "k", "v", "g"})) else (head_pitch(MT) if pitch and shp[1] == MT * TILE else 0)
     STATS[3] += hp
     names = ("q", "k", "v", "g")

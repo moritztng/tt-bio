@@ -23,7 +23,7 @@ void kernel_main() {
     constexpr uint32_t cb_o = tt::CBIndex::c_16;
     const uint32_t tb_o = get_tile_size(cb_o);
 
-    constexpr uint32_t nq_chunks = Nt / Qt;
+    constexpr uint32_t nq_chunks = (Nt + Qt - 1) / Qt;
     constexpr uint32_t hd_tiles = H * Dt;
     constexpr uint32_t col_tiles = Nt * Dt;
     constexpr uint32_t qcol_tiles = Qt * Dt;
@@ -34,13 +34,14 @@ void kernel_main() {
         const uint32_t h = bh % H;
         const uint32_t b = bh / H;
         const uint32_t r0 = qc * Qt;
+        const uint32_t q_len = (r0 + Qt <= Nt) ? Qt : (Nt - r0);
 
         cb_wait_front(cb_o, qcol_tiles);
         uint32_t ro = get_read_ptr(cb_o);
         if constexpr (layout_bnhd) {
             const uint32_t b_row_base = b * Nt;
             const uint32_t h_col = h * Dt;
-            for (uint32_t r = 0; r < Qt; ++r) {
+            for (uint32_t r = 0; r < q_len; ++r) {
                 const uint32_t row_off = (b_row_base + r0 + r) * hd_tiles + h_col;
                 for (uint32_t d = 0; d < Dt; ++d, ro += tb_o) {
                     noc_async_write_page(row_off + d, out_acc, ro);
@@ -48,7 +49,8 @@ void kernel_main() {
             }
         } else {
             const uint32_t q_base = bh * col_tiles + r0 * Dt;
-            for (uint32_t i = 0; i < qcol_tiles; ++i, ro += tb_o) {
+            const uint32_t w_tiles = q_len * Dt;
+            for (uint32_t i = 0; i < w_tiles; ++i, ro += tb_o) {
                 noc_async_write_page(q_base + i, out_acc, ro);
             }
         }

@@ -18,6 +18,13 @@ void kernel_main() {
     const auto x = TensorAccessor(x_args, get_common_arg_val<uint32_t>(0));
     const auto g = TensorAccessor(g_args, get_common_arg_val<uint32_t>(1));
     const auto b = TensorAccessor(b_args, get_common_arg_val<uint32_t>(2));
+#ifdef BCAST_GB
+    const uint32_t g_row_base = get_common_arg_val<uint32_t>(3);
+    const uint32_t g_row_stride = get_common_arg_val<uint32_t>(4);
+    const uint32_t g_total_wt = get_common_arg_val<uint32_t>(5);
+    const uint32_t g_col_off = get_common_arg_val<uint32_t>(6);
+    const uint32_t nt_rows = get_common_arg_val<uint32_t>(7);
+#endif
 
     const uint32_t r0 = get_arg_val<uint32_t>(0);
     const uint32_t nr = get_arg_val<uint32_t>(1);
@@ -73,11 +80,33 @@ void kernel_main() {
         const uint32_t wg = get_write_ptr(cb_g);
         const uint32_t wb = get_write_ptr(cb_b);
         j = bshift;
+#ifdef BCAST_GB
+        const uint32_t b_idx = r / nt_rows;
+        const uint32_t gb_row = g_row_base + b_idx * g_row_stride;
+        const uint32_t gb_base = gb_row * g_total_wt + g_col_off + k_start;
+        for (uint32_t k = 0; k < KT_LOCAL; ++k) {
+            noc_async_read_page(gb_base + j, g, wg + j * tb_g);
+#ifdef BCAST_GB_SEP
+            noc_async_read_page(gb_base + j, b, wb + j * tb_b);
+#else
+            noc_async_read_page(gb_base + KT + j, g, wb + j * tb_b);
+#endif
+            if (++j == KT_LOCAL) j = 0;
+        }
+#elif defined(PACKED_GB)
+        const uint32_t gb_base = r * (2 * KT) + k_start;
+        for (uint32_t k = 0; k < KT_LOCAL; ++k) {
+            noc_async_read_page(gb_base + j, g, wg + j * tb_g);
+            noc_async_read_page(gb_base + KT + j, g, wb + j * tb_b);
+            if (++j == KT_LOCAL) j = 0;
+        }
+#else
         for (uint32_t k = 0; k < KT_LOCAL; ++k) {
             noc_async_read_page(row_base + j, g, wg + j * tb_g);
             noc_async_read_page(row_base + j, b, wb + j * tb_b);
             if (++j == KT_LOCAL) j = 0;
         }
+#endif
         noc_async_read_barrier();
         cb_push_back(cb_g, KT_LOCAL);
         cb_push_back(cb_b, KT_LOCAL);
