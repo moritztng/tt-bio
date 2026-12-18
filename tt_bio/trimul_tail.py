@@ -2673,7 +2673,7 @@ def _build_t1(x, ln_w, ln_b, wpT, wgT, wgo, outs, grid, ckc, mask, eps, il, nb, 
     if t1_lnf:
         abl.append(("T1_LN_FUSED", str(t1_lnf)))
         abl.append(("T1_LN_EPS", f"0x{eps_bits:08x}u"))
-    if T1_LN_HIFI4:
+    if T1_LN_HIFI4 or fid == ttnn.MathFidelity.LoFi:
         abl.append(("LN_FIDELITY", "MathFidelity::HiFi4"))
     if opt_ho:
         abl.append(("T1_H_OUTER", "1"))
