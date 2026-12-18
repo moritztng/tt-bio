@@ -120,6 +120,7 @@ void kernel_main() {
     constexpr uint32_t cb_max = tt::CBIndex::c_9;
     constexpr uint32_t cb_sum = tt::CBIndex::c_10;
     constexpr uint32_t cb_mask = tt::CBIndex::c_11;
+    constexpr uint32_t cb_bm = tt::CBIndex::c_12;
     constexpr uint32_t cb_o = tt::CBIndex::c_16;
 
     constexpr uint32_t score_tiles = Qt * Nt;
@@ -142,56 +143,56 @@ void kernel_main() {
         for (uint32_t r = 0; r < Qt; ++r) {
             const uint32_t row_off = r * Nt;
 
-            // 2a. cb_row = (cb_s[r] + cb_bias) * scale [+ cb_mask]
+            // 2a. cb_row = (cb_s[r] + (cb_bias [+ cb_mask])) * scale
             cb_wait_front(cb_bias, Nt);
             if constexpr (HAS_MASK) {
                 cb_wait_front(cb_mask, Nt);
+                cb_reserve_back(cb_bm, Nt);
+                reconfig_data_format(cb_bias, cb_mask);
+                pack_reconfig_data_format(cb_bm);
+                add_tiles_init(cb_bias, cb_mask);
+                for (uint32_t j = 0; j < Nt; j += blk_nt) {
+                    const uint32_t m = (Nt - j < blk_nt) ? (Nt - j) : blk_nt;
+                    tile_regs_acquire();
+                    for (uint32_t t = 0; t < m; ++t) {
+                        add_tiles(cb_bias, cb_mask, j + t, j + t, t);
+                    }
+                    tile_regs_commit();
+                    tile_regs_wait();
+                    for (uint32_t t = 0; t < m; ++t) {
+                        pack_tile(t, cb_bm);
+                    }
+                    tile_regs_release();
+                }
+                cb_push_back(cb_bm, Nt);
+                cb_pop_front(cb_bias, Nt);
+                cb_pop_front(cb_mask, Nt);
+                cb_wait_front(cb_bm, Nt);
             }
+            constexpr uint32_t cb_b = HAS_MASK ? cb_bm : cb_bias;
             cb_reserve_back(cb_row, Nt);
+            reconfig_data_format(cb_s, cb_b);
             pack_reconfig_data_format(cb_row);
-            if constexpr (!HAS_MASK) {
-                reconfig_data_format(cb_s, cb_bias);
-                add_tiles_init(cb_s, cb_bias);
-                binop_with_scalar_tile_init();
-            }
+            add_tiles_init(cb_s, cb_b);
+            binop_with_scalar_tile_init();
             for (uint32_t j = 0; j < Nt; j += blk_nt) {
+                const uint32_t m = (Nt - j < blk_nt) ? (Nt - j) : blk_nt;
                 tile_regs_acquire();
-                if constexpr (HAS_MASK) {
-                    reconfig_data_format(cb_s, cb_bias);
-                    add_tiles_init(cb_s, cb_bias);
+                for (uint32_t t = 0; t < m; ++t) {
+                    add_tiles(cb_s, cb_b, row_off + j + t, j + t, t);
                 }
-                for (uint32_t t = 0; t < blk_nt; ++t) {
-                    add_tiles(cb_s, cb_bias, row_off + j + t, j + t, t);
-                }
-                if constexpr (HAS_MASK) {
-                    binop_with_scalar_tile_init();
-                }
-                for (uint32_t t = 0; t < blk_nt; ++t) {
+                for (uint32_t t = 0; t < m; ++t) {
                     mul_unary_tile(t, scale_bits);
-                }
-                if constexpr (HAS_MASK) {
-                    reconfig_data_format_srca(cb_mask);
-                    copy_tile_to_dst_init_short(cb_mask);
-                    for (uint32_t t = 0; t < blk_nt; ++t) {
-                        copy_tile(cb_mask, j + t, blk_nt + t);
-                    }
-                    add_binary_tile_init();
-                    for (uint32_t t = 0; t < blk_nt; ++t) {
-                        add_binary_tile(t, blk_nt + t, t);
-                    }
                 }
                 tile_regs_commit();
                 tile_regs_wait();
-                for (uint32_t t = 0; t < blk_nt; ++t) {
+                for (uint32_t t = 0; t < m; ++t) {
                     pack_tile(t, cb_row);
                 }
                 tile_regs_release();
             }
             cb_push_back(cb_row, Nt);
-            cb_pop_front(cb_bias, Nt);
-            if constexpr (HAS_MASK) {
-                cb_pop_front(cb_mask, Nt);
-            }
+            cb_pop_front(cb_b, Nt);
 
             // 2b. cb_max = max_j cb_row[j]
             cb_wait_front(cb_row, Nt);
@@ -218,16 +219,17 @@ void kernel_main() {
             sub_bcast_cols_init_short(cb_row, cb_max);
             rfd4_attn_exp_init();
             for (uint32_t j = 0; j < Nt; j += blk_nt) {
+                const uint32_t m = (Nt - j < blk_nt) ? (Nt - j) : blk_nt;
                 tile_regs_acquire();
-                for (uint32_t t = 0; t < blk_nt; ++t) {
+                for (uint32_t t = 0; t < m; ++t) {
                     sub_tiles_bcast_cols(cb_row, cb_max, j + t, 0, t);
                 }
-                for (uint32_t t = 0; t < blk_nt; ++t) {
+                for (uint32_t t = 0; t < m; ++t) {
                     rfd4_attn_exp_f32_tile(t);
                 }
                 tile_regs_commit();
                 tile_regs_wait();
-                for (uint32_t t = 0; t < blk_nt; ++t) {
+                for (uint32_t t = 0; t < m; ++t) {
                     pack_tile(t, cb_exp);
                 }
                 tile_regs_release();
@@ -256,13 +258,14 @@ void kernel_main() {
             pack_reconfig_data_format(cb_p);
             mul_tiles_init(cb_exp, cb_sum);
             for (uint32_t j = 0; j < Nt; j += blk_nt) {
+                const uint32_t m = (Nt - j < blk_nt) ? (Nt - j) : blk_nt;
                 tile_regs_acquire();
-                for (uint32_t t = 0; t < blk_nt; ++t) {
+                for (uint32_t t = 0; t < m; ++t) {
                     mul_tiles(cb_exp, cb_sum, j + t, 0, t);
                 }
                 tile_regs_commit();
                 tile_regs_wait();
-                for (uint32_t t = 0; t < blk_nt; ++t) {
+                for (uint32_t t = 0; t < m; ++t) {
                     pack_tile<true>(t, cb_p, row_off + j + t);
                 }
                 tile_regs_release();

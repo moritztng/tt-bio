@@ -315,6 +315,9 @@ def run_ab(a, dev, state_nn, cfg, TR, T):
         ("exact_mm2d", "+tok_exact_clean,+tok_mm2d", False),
         ("exact_qkv_mm2d", "+tok_exact_clean,+tok_qkv_packed,+tok_mm2d", False),
         ("exact_qkv_mm2d_mask", "+tok_exact_clean,+tok_qkv_packed,+tok_mm2d,+tok_attn_mask_fused", False),
+        ("rms_adaln", "+tok_rms_adaln", False),
+        ("mm2d_rms_adaln", "+tok_exact_clean,+tok_qkv_packed,+tok_mm2d,+tok_rms_adaln", False),
+        ("full_clean", "+tok_exact_clean,+tok_qkv_packed,+tok_mm2d,+tok_attn_mask_fused,+tok_rms_adaln", False),
         ("mm2d_adaln_w8", "+tok_exact_clean,+tok_qkv_packed,+tok_mm2d,+tok_adaln_w8", False),
         ("exact_qkv_mm2d_traced", "+trunk_trace,+tok_exact_clean,+tok_qkv_packed,+tok_mm2d", True),
         ("stack_eager", "+tok_exact_clean,+tok_adaln_packed,+tok_qkv_packed,+tok_mm2d,+tok_attn_mask_fused", False),
@@ -337,6 +340,7 @@ def run_ab(a, dev, state_nn, cfg, TR, T):
     from tt_bio.rfd4 import gate_res_fused as _GR
     from tt_bio.rfd4 import rope_qkv_fused as _RQ
     from tt_bio.rfd4 import trunk_bias_fused as _TBF
+    from tt_bio import rms_adaln as _RA
 
     results = {}
     ref_s = None
@@ -357,6 +361,7 @@ def run_ab(a, dev, state_nn, cfg, TR, T):
             gr0 = dict(_GR.STATS)
             af0 = list(_AF.STATS)
             mm2d0 = list(TR.TOK_MM2D_STATS)
+            ra0 = list(_RA.STATS)
             adaln_keys0 = [k for k in _TBF._PROG_CACHE if k and k[0] == "adaln_fwd"]
 
             # Time eager
@@ -388,6 +393,7 @@ def run_ab(a, dev, state_nn, cfg, TR, T):
                     "gate_res": {k: _GR.STATS[k] - gr0[k] for k in _GR.STATS},
                     "attn_fused": [b - a0 for a0, b in zip(af0, _AF.STATS)],
                     "tok_mm2d": [b - a0 for a0, b in zip(mm2d0, TR.TOK_MM2D_STATS)],
+                    "rms_adaln": [b - a0 for a0, b in zip(ra0, _RA.STATS)],
                     "adaln_fwd_cached": len([k for k in _TBF._PROG_CACHE if k and k[0] == "adaln_fwd"]),
                 },
             }
