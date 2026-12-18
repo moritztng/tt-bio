@@ -365,7 +365,7 @@ def test_opendde_fast_set_names_only_known_levers():
                                                 "triatt_ln_b8", "triatt_ln_b8g", "ws_psilu", "trimul_t1_psig"} | WH_DIT | WH_X8 | WH_FAST_S2 | WH_PVD_F
     assert WH_DIT < BH_DIT
     assert WH_X8 == {"trimul_x8", "pair_x8t"} <= set(T.LEVERS)
-    assert BH_FAST_LEVERS == (WH_FAST_LEVERS - WH_X8 - WH_FAST_S2 - WH_PVD_F) | WS_FAST | {"ws_lofi", "trimul_bres_bh"} | BH_DIT | BH_TRUNK | BH_X8_F
+    assert BH_FAST_LEVERS == (WH_FAST_LEVERS - WH_X8 - WH_FAST_S2 - WH_PVD_F) | WS_FAST | {"ws_lofi", "trimul_bres_bh", "trimul_t1_c512"} | BH_DIT | BH_TRUNK | BH_X8_F
     assert BH_FAST_LEVERS <= set(T.LEVERS) | T.UNGRADED_LEVERS
 
 
