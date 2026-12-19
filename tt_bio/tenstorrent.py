@@ -20267,13 +20267,13 @@ class PairWeightedAveraging(Module):
         rows = int(mc.shape[0])
         pad = -rows % 32
         if pad:
-            z = ttnn.zeros((pad, *mc.shape[1:]), dtype=mc.dtype, layout=ttnn.TILE_LAYOUT,
+            z = ttnn.zeros((pad, *tuple(mc.shape)[1:]), dtype=mc.dtype, layout=ttnn.TILE_LAYOUT,
                            device=mc.device())
             mp = ttnn.concat([mc, z], dim=0)
             ttnn.deallocate(z)
             out = self._heads_unpadded(mp, ws)
             ttnn.deallocate(mp)
-            res = ttnn.slice(out, (0, 0, 0), (rows, *out.shape[1:]))
+            res = ttnn.slice(out, (0, 0, 0), (rows, *tuple(out.shape)[1:]))
             ttnn.deallocate(out)
             return res
         H, hd = self.n_heads, self.head_dim
