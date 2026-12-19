@@ -1,0 +1,17 @@
+file	arm	tree	target	mode	card	coord_sha256	n_atom	wall_s
+c11.28VJ_512.normal.base.1.json	base	orch-of3base	28VJ_512	normal	11	fc424183412016c41e57dd10026be1651ff9747638e8cd2e6577e2050f0d7189	3952	159.964
+c11.28VJ_512.normal.base.2.json	base	orch-of3base	28VJ_512	normal	11	fc424183412016c41e57dd10026be1651ff9747638e8cd2e6577e2050f0d7189	3952	21.18
+c11.28VJ_512.normal.branch.1.json	branch	bxf-of3	28VJ_512	normal	11	b8ed55491b5e93978fa34b2728a3b4784f7f88c472cab0d2d95f0fcbac532327	3952	164.712
+c11.28VJ_512.normal.branch.2.json	branch	bxf-of3	28VJ_512	normal	11	b8ed55491b5e93978fa34b2728a3b4784f7f88c472cab0d2d95f0fcbac532327	3952	20.004
+c12.9LLG_512.normal.base.1.json	base	orch-of3base	9LLG_512	normal	12	7914b9cde286b2b2d16f9ae5cd3d5625e01e07728fba0d4fd7f3622e21ed427c	4029	160.761
+c12.9LLG_512.normal.base.2.json	base	orch-of3base	9LLG_512	normal	12	7914b9cde286b2b2d16f9ae5cd3d5625e01e07728fba0d4fd7f3622e21ed427c	4029	18.709
+c12.9LLG_512.normal.branch.1.json	branch	bxf-of3	9LLG_512	normal	12	b5c22e573ee88891ce44f60aa24957df6c9a055c5d09ebac262bb267783e7062	4029	166.12
+c12.9LLG_512.normal.branch.2.json	branch	bxf-of3	9LLG_512	normal	12	b5c22e573ee88891ce44f60aa24957df6c9a055c5d09ebac262bb267783e7062	4029	17.924
+c14.28VJ_512.fast.base.1.json	base	orch-of3base	28VJ_512	fast	14	95f1edc5716b2815123b63acaa3d27fbd0ba5c5ee6b0496c3e3b8bdb74da641f	3952	158.51
+c14.28VJ_512.fast.base.2.json	base	orch-of3base	28VJ_512	fast	14	95f1edc5716b2815123b63acaa3d27fbd0ba5c5ee6b0496c3e3b8bdb74da641f	3952	20.22
+c14.28VJ_512.fast.branch.1.json	branch	bxf-of3	28VJ_512	fast	14	9d4ed59aca5f4903d5059962f2cd5fea630349a47842f46ee2744668a3f486da	3952	162.341
+c14.28VJ_512.fast.branch.2.json	branch	bxf-of3	28VJ_512	fast	14	9d4ed59aca5f4903d5059962f2cd5fea630349a47842f46ee2744668a3f486da	3952	18.668
+c16.9LLG_512.fast.base.1.json	base	orch-of3base	9LLG_512	fast	16	1e3306e5065af040212c0f5b04aa7177d35b497e9b959da522bf660f6a1c1c55	4029	159.589
+c16.9LLG_512.fast.base.2.json	base	orch-of3base	9LLG_512	fast	16	1e3306e5065af040212c0f5b04aa7177d35b497e9b959da522bf660f6a1c1c55	4029	18.294
+c16.9LLG_512.fast.branch.1.json	branch	bxf-of3	9LLG_512	fast	16	ce6a0555210a787bbf30b9b5f8a28c91cc7e5ec8c03fb8f0626620cfa56b4147	4029	164.244
+c16.9LLG_512.fast.branch.2.json	branch	bxf-of3	9LLG_512	fast	16	ce6a0555210a787bbf30b9b5f8a28c91cc7e5ec8c03fb8f0626620cfa56b4147	4029	17.016
