@@ -14,6 +14,15 @@
 #   - 128 b192 l64 keepacc        (A) /
 #   - 128 b128 l64 keepacc        (the second pair of Run 12's cell, for the mean of two runs)
 #
+# Added after reading the lever table: `trunk_trace` ALREADY EXISTS (tt_bio/tenstorrent.py), replays
+# the trunk from a capture instead of dispatching its 2,301 ops, and is bit-exact (a replay is the
+# captured program on new input-buffer contents). It was measured as worth nothing at PopVax's
+# 620-token Wormhole cell -- and the entry says why, in one sentence: the card was busy 82.2 s of
+# 87.2, so dispatch ran inside the card's busy window. 128 tokens on Blackhole is the opposite
+# regime (CENSUS: triangle kernels at 0.16 of roof; Run 8: 1.76 s of in-loop gaps at b64), and the
+# entry itself says to keep the lever for exactly that case. So the trace ABBA goes FIRST, ahead of
+# the b192 width arms: it is the only remaining lever that is bit-exact, so it needs no grade.
+#
 # Note on clocks: Run 12's legs sat at busy AICLK medians 1318-1331 MHz where Run 10 held 1343-1350
 # on the same card, and the cell scales with the clock, so the arm order puts the widest arm first.
 set -euo pipefail
@@ -72,21 +81,29 @@ run_fair() {
 SHIP=(TT_BIO_LEVERS="$V6" TT_BIO_BRES_WC="$WC128" TT_BIO_OR_WFL="$WFL")
 KA=("${SHIP[@]}" TT_BIO_TOK_MIN_MM_BH=1 TT_BIO_TOK_MIN_MM_BH_KEEPACC=1)
 
+KA_TR=("${KA[@]}")
+KA_TR[0]="TT_BIO_LEVERS=${V6},+trunk_trace"
+
 run_fair "128_b32_base" 200 \
   -- "${FAIR128[@]}" --batch 32 --lane-width 32 --out "$OUT/fair_128_b32_base"
 
-run_fair "128_b192_l64_keepacc_a1" 640 "${KA[@]}" \
-  -- "${FAIR128[@]}" --batch 192 --lane-width 64 --heads-on-card --out "$OUT/fair_128_b192_l64_keepacc_a1"
+# ABBA 1: trunk_trace on top of keepacc, at Run 12's cell so it is directly comparable.
+run_fair "128_b128_l64_keepacc_a1" 460 "${KA[@]}" \
+  -- "${FAIR128[@]}" --batch 128 --lane-width 64 --heads-on-card --out "$OUT/fair_128_b128_l64_keepacc_a1"
 
 for leg in b1 b2; do
-  run_fair "128_b192_l64_ship_$leg" 640 "${SHIP[@]}" \
-    -- "${FAIR128[@]}" --batch 192 --lane-width 64 --heads-on-card --out "$OUT/fair_128_b192_l64_ship_$leg"
+  run_fair "128_b128_l64_katrace_$leg" 460 "${KA_TR[@]}" \
+    -- "${FAIR128[@]}" --batch 128 --lane-width 64 --heads-on-card --out "$OUT/fair_128_b128_l64_katrace_$leg"
 done
 
-run_fair "128_b192_l64_keepacc_a2" 640 "${KA[@]}" \
-  -- "${FAIR128[@]}" --batch 192 --lane-width 64 --heads-on-card --out "$OUT/fair_128_b192_l64_keepacc_a2"
+run_fair "128_b128_l64_keepacc_a2" 460 "${KA[@]}" \
+  -- "${FAIR128[@]}" --batch 128 --lane-width 64 --heads-on-card --out "$OUT/fair_128_b128_l64_keepacc_a2"
 
-run_fair "128_b128_l64_keepacc_b3" 460 "${KA[@]}" \
-  -- "${FAIR128[@]}" --batch 128 --lane-width 64 --heads-on-card --out "$OUT/fair_128_b128_l64_keepacc_b3"
+# Then the width that has held the high-water mark, with and without the trace.
+run_fair "128_b192_l64_katrace" 640 "${KA_TR[@]}" \
+  -- "${FAIR128[@]}" --batch 192 --lane-width 64 --heads-on-card --out "$OUT/fair_128_b192_l64_katrace"
+
+run_fair "128_b192_l64_keepacc" 640 "${KA[@]}" \
+  -- "${FAIR128[@]}" --batch 192 --lane-width 64 --heads-on-card --out "$OUT/fair_128_b192_l64_keepacc"
 
 echo "$(stamp) === Run 13 ALLDONE ==="
