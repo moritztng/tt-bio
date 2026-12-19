@@ -8,6 +8,9 @@
 # both, L5 and L1b back to back on card 2 with 12 ABBA pairs each (11 graded after the cold pair).
 # Orchestrator 06:08Z 12-19 (retargeted 15:16Z to d262c83c2): first one page-protocol timing of main on chip 1 (xmodel_ab, 512 aa,
 # shipped defaults, cold + 4 warm, AICLK sampled during each fold), the admission re-time of the cell.
+# Orchestrator 15:38Z: then the owed p150a boltz2 size-ladder fragment re-record on d262c83c2 (card 1, 8 host
+# threads, --size-ladder-fragment, record only: ~76 min last time), then the ABBA legs. Booking 3 h.
+# Both main legs run in a pristine git worktree of d262c83c2 (release_gate stamps `git rev-parse`).
 set -uo pipefail
 WT=/home/ttuser/.coworker/wt/bzx-trunk-trace
 PY=/home/ttuser/tt-bio-dev/env/bin/python3
@@ -17,7 +20,8 @@ SUM="$OUT/summarize_ab.py"
 FLOOR="$OUT/quiet_aa_floor.json"
 CARDS=0,1
 REPEAT="${REPEAT:-12}"
-MAIN="$WT/.main_d262c83c2"
+MAIN=/home/ttuser/scratch/bzx-trunk-trace-main-d262
+WIN_S=10800
 cd "$WT" || exit 1
 export PYTHONPATH="$WT"
 export TT_VISIBLE_DEVICES=2
@@ -26,8 +30,8 @@ export TT_BIO_LEASE_HOLDER=worker:bzx-trunk-trace
 
 echo "=== QUIET WAIT $(date -u +%FT%TZ) pid=$$ ==="
 while :; do
-  read -r start end < <(python3 "$BOOK" add bzx-trunk-trace "$CARDS" 2400 \
-    --note "L1b/L5 quiet ABBA, all usable cards (floor+both+l5+l1b)" | tail -1)
+  read -r start end < <(python3 "$BOOK" add bzx-trunk-trace "$CARDS" "$WIN_S" \
+    --note "d262 main retime + p150a boltz2 ladder record + L1b/L5 quiet ABBA" | tail -1)
   now=$(date +%s)
   if [ -n "${start:-}" ] && [ "$now" -ge "$start" ] \
      && ! python3 "$BOOK" active 2 --except fleet-bzx-trunk-trace >/dev/null \
@@ -35,7 +39,7 @@ while :; do
   sleep 60
 done
 echo "=== QUIET START $(date -u +%FT%TZ) window=$(date -u -d @"$start" +%TZ)-$(date -u -d @"$end" +%TZ) load=$(cut -d' ' -f1-3 /proc/loadavg) ==="
-python3 "$BOOK" add bzx-trunk-trace-c2 2 2400 --now --note "card 2 hold for the bzx-trunk-trace quiet legs" >/dev/null
+python3 "$BOOK" add bzx-trunk-trace-c2 2 "$WIN_S" --now --note "card 2 hold for the bzx-trunk-trace quiet legs" >/dev/null
 python3 "$BOOK" list | sed 's/^/book: /'
 
 run_leg() {
@@ -47,22 +51,37 @@ run_leg() {
     timeout 900 /home/ttuser/.coworker/scripts/benchlock.sh "bzx-trunk-trace-$name" -- \
     "$PY" perf/of3_4xpd/xmodel_ab.py --model boltz2 --tree "$WT" --size 512 --trace \
       --repeat "$REPEAT" "$@" --label "$name" --out "$json"
-  echo "$(date -u +%TZ) [$name] rc=$?"
+  local rc=$?; echo "$(date -u +%TZ) [$name] rc=$rc"
 }
 
 retime() {
   local json="$OUT/main_retime.json"
   [ -s "$json" ] && { echo "--- [main_retime] exists ---"; return 0; }
-  echo "--- QUIET [main_retime] $(cat "$MAIN/TREE_SHA") chip 1 $(date -u +%FT%TZ) load=$(cut -d' ' -f1 /proc/loadavg) ---"
+  echo "--- QUIET [main_retime] $(git -C "$MAIN" rev-parse --short HEAD) chip 1 $(date -u +%FT%TZ) load=$(cut -d' ' -f1 /proc/loadavg) ---"
   ( cd "$MAIN" && PYTHONPATH="$MAIN" TT_VISIBLE_DEVICES=1 TT_BIO_LEASE_CARDS=1 \
     BENCHLOCK_MAXLOAD=99 BENCHLOCK_WAIT_S=1200 \
     timeout 900 /home/ttuser/.coworker/scripts/benchlock.sh bzx-trunk-trace-main_retime -- \
     "$PY" perf/of3_4xpd/xmodel_ab.py --model boltz2 --tree "$MAIN" --size 512 --repeat 4 \
       --label normal --out "$json" )
-  echo "$(date -u +%TZ) [main_retime] rc=$?"
+  local rc=$?; echo "$(date -u +%TZ) [main_retime] rc=$rc"
+}
+
+ladder() {
+  local done="$OUT/LADDER_RECORD_DONE"
+  [ -e "$done" ] && { echo "--- [ladder_record] exists ---"; return 0; }
+  echo "--- QUIET [ladder_record] $(git -C "$MAIN" rev-parse --short HEAD) card 1 $(date -u +%FT%TZ) load=$(cut -d' ' -f1 /proc/loadavg) ---"
+  ( cd "$MAIN" && PYTHONPATH="$MAIN" TT_VISIBLE_DEVICES=1 TT_BIO_LEASE_CARDS=1 \
+    OMP_NUM_THREADS=8 MKL_NUM_THREADS=8 OPENBLAS_NUM_THREADS=8 NUMEXPR_NUM_THREADS=8 \
+    BENCHLOCK_MAXLOAD=99 BENCHLOCK_WAIT_S=1200 \
+    flock /home/ttuser/spd_qb1_card1.lock /home/ttuser/.coworker/scripts/benchlock.sh bzx-trunk-trace-ladder -- \
+    timeout 7200 "$PY" scripts/release_gate.py --model size-ladder --size-ladder-models boltz2 \
+      --host-threads 8 --size-ladder-record --size-ladder-fragment ) > "$OUT/ladder_record.log" 2>&1
+  local rc=$?; echo "$(date -u +%TZ) [ladder_record] rc=$rc"
+  [ $rc = 0 ] && date -u +%FT%TZ > "$done"
 }
 
 retime
+ladder
 run_leg quiet_aa_floor --ab-lever none
 run_leg quiet_both --ab-attr "tt_bio.tenstorrent:_B2_PERSISTENT_DIFF_TRACE,tt_bio.boltz2:_B2_FAST_DIFF_HOST"
 run_leg quiet_l5   --ab-attr "tt_bio.boltz2:_B2_FAST_DIFF_HOST"
