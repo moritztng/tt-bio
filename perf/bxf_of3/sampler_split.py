@@ -23,14 +23,16 @@ from pathlib import Path
 
 TREE = Path(__file__).resolve().parents[2]
 
-# The five DISJOINT pieces of one denoise step, in call order: together they are the step.
-TOP = (("npe", "ql_at_np"), ("dm", "enc_at"), ("dm", "_pre_dit"), ("dm", "dit"), ("dm", "_post_dit"))
-# Pieces that run INSIDE one of the five (`_si_glue` in `_pre_dit`; `_decode` and `_edm` in
-# `_post_dit`), plus `_invariants`, which the rollout caches and so runs once, not once a step.
-# Reported for attribution, never added to the step: their time is already inside their parent's,
-# and their own brackets inflate that parent.
-NESTED = (("dm", "_si_glue"), ("dm", "_decode"), ("dm", "_edm"), ("dm", "_invariants"))
-PIECES = TOP + NESTED
+# Every piece of the denoise step worth naming. Which of them are DISJOINT is not fixed by this
+# list and must not be assumed: the single-sample route runs `_post_encoder` -> `_pre_dit`, `dit`,
+# `_post_dit` -> `_decode`, while the rollout's sample-axis route (`_denoise_samples`, what a
+# served fold actually takes) calls `_decode` itself and never enters `_post_dit` at all. So the
+# bracket records each call's PARENT, and only the calls that ran with no other piece open are
+# summed into the step. `_invariants` is reported too: the rollout caches it, so it runs once a
+# fold, not once a step, and its `n` proves that.
+PIECES = (("npe", "ql_at_np"), ("dm", "enc_at"), ("dm", "_pre_dit"), ("dm", "dit"),
+          ("dm", "_post_dit"), ("dm", "_si_glue"), ("dm", "_decode"), ("dm", "_edm"),
+          ("dm", "_invariants"))
 
 
 def main():
@@ -63,18 +65,26 @@ def main():
     dev, dm = m.device, m.sampler.dm
     owners = {"dm": dm, "npe": dm.npe}
 
-    rec = {}
+    rec, open_stack = {}, []
 
     def bracket(name, fn):
         def w(*args, **kw):
+            parent = open_stack[-1] if open_stack else None
             ttnn.synchronize_device(dev)
             t0 = time.perf_counter()
-            r = fn(*args, **kw)
+            open_stack.append(name)
+            try:
+                r = fn(*args, **kw)
+            finally:
+                open_stack.pop()
             th = time.perf_counter() - t0
             ttnn.synchronize_device(dev)
             ts = time.perf_counter() - t0
-            row = rec.setdefault(name, {"n": 0, "host_s": 0.0, "synced_s": 0.0})
+            row = rec.setdefault(name, {"n": 0, "host_s": 0.0, "synced_s": 0.0, "parents": {}})
             row["n"] += 1; row["host_s"] += th; row["synced_s"] += ts
+            row["parents"][parent] = row["parents"].get(parent, 0) + 1
+            if parent is None:
+                row["top_s"] = row.get("top_s", 0.0) + ts
             return r
         return w
 
@@ -88,7 +98,6 @@ def main():
         return real_step(self, *args, **kw)
 
     saved = {k: getattr(owners[o], k) for o, k in PIECES if hasattr(owners[o], k)}
-    top_names = {k for _, k in TOP}
     for o, k in PIECES:
         if hasattr(owners[o], k):
             setattr(owners[o], k, bracket(k, getattr(owners[o], k)))
@@ -106,16 +115,21 @@ def main():
         type(dm).__call__ = real_step
     steps = rec.get("ql_at_np", {}).get("n") or rec.get("null", {}).get("n") or 1
     cs = clk.summary().get(0) or {}
-    piece_sum = sum(v["synced_s"] for k, v in rec.items() if k in top_names)
+    # The step is the pieces that ran with nothing else open, minus the once-a-fold invariants
+    # and the overhead probe. A piece that always ran inside another contributes nothing here.
+    top_names = {k for k, v in rec.items()
+                 if v.get("top_s") and k not in ("null", "_invariants")}
+    piece_sum = sum(rec[k]["top_s"] for k in top_names)
     res = {"fast": a.fast, "target": a.target, "steps": steps, "wall_s": round(wall, 4),
            "levers": os.environ.get("TT_BIO_LEVERS", ""),
            "null_bracket_s": round(rec.get("null", {}).get("synced_s", 0.0), 4),
            "pieces": {k: {"n": v["n"], "host_s": round(v["host_s"], 4),
                           "synced_s": round(v["synced_s"], 4),
+                          "top_level_s": round(v.get("top_s", 0.0), 4),
+                          "parents": {str(p): c for p, c in v.get("parents", {}).items()},
                           "ms_per_step": round(v["synced_s"] / steps * 1e3, 4),
-                          "share_of_step": (round(v["synced_s"] / piece_sum, 4)
-                                            if k in top_names else None),
-                          "nested": k not in top_names}
+                          "share_of_step": (round(v["top_s"] / piece_sum, 4)
+                                            if k in top_names else None)}
                       for k, v in sorted(rec.items())},
            "piece_sum_s": round(piece_sum, 4),
            "step_eager_ms": round(piece_sum / steps * 1e3, 4),

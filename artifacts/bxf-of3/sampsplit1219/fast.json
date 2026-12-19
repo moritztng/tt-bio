@@ -1,0 +1,79 @@
+{
+  "fast": true,
+  "target": "cdk2x2",
+  "steps": 200,
+  "wall_s": 7.4625,
+  "levers": "",
+  "null_bracket_s": 0.0045,
+  "pieces": {
+    "_decode": {
+      "n": 200,
+      "host_s": 0.6144,
+      "synced_s": 0.6253,
+      "ms_per_step": 3.1263,
+      "share_of_step": null,
+      "nested": true
+    },
+    "_invariants": {
+      "n": 1,
+      "host_s": 0.0009,
+      "synced_s": 0.0096,
+      "ms_per_step": 0.0479,
+      "share_of_step": null,
+      "nested": true
+    },
+    "_pre_dit": {
+      "n": 200,
+      "host_s": 0.0594,
+      "synced_s": 0.0639,
+      "ms_per_step": 0.3196,
+      "share_of_step": 0.0195,
+      "nested": false
+    },
+    "_si_glue": {
+      "n": 200,
+      "host_s": 0.0081,
+      "synced_s": 0.0135,
+      "ms_per_step": 0.0676,
+      "share_of_step": null,
+      "nested": true
+    },
+    "dit": {
+      "n": 200,
+      "host_s": 2.6101,
+      "synced_s": 2.6621,
+      "ms_per_step": 13.3105,
+      "share_of_step": 0.8127,
+      "nested": false
+    },
+    "enc_at": {
+      "n": 200,
+      "host_s": 0.5179,
+      "synced_s": 0.5281,
+      "ms_per_step": 2.6404,
+      "share_of_step": 0.1612,
+      "nested": false
+    },
+    "null": {
+      "n": 200,
+      "host_s": 0.0001,
+      "synced_s": 0.0045,
+      "ms_per_step": 0.0224,
+      "share_of_step": null,
+      "nested": true
+    },
+    "ql_at_np": {
+      "n": 200,
+      "host_s": 0.0125,
+      "synced_s": 0.0214,
+      "ms_per_step": 0.107,
+      "share_of_step": 0.0065,
+      "nested": false
+    }
+  },
+  "piece_sum_s": 3.2755,
+  "step_eager_ms": 16.3776,
+  "aiclk_median": 1350,
+  "aiclk_min": 1306,
+  "loadavg": 3.97216796875
+}

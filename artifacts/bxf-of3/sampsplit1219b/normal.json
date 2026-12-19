@@ -1,0 +1,103 @@
+{
+  "fast": false,
+  "target": "cdk2x2",
+  "steps": 200,
+  "wall_s": 7.7901,
+  "levers": "",
+  "null_bracket_s": 0.0045,
+  "pieces": {
+    "_decode": {
+      "n": 200,
+      "host_s": 0.5983,
+      "synced_s": 0.6111,
+      "top_level_s": 0.6111,
+      "parents": {
+        "None": 200
+      },
+      "ms_per_step": 3.0553,
+      "share_of_step": 0.1604
+    },
+    "_invariants": {
+      "n": 1,
+      "host_s": 0.0009,
+      "synced_s": 0.0095,
+      "top_level_s": 0.0095,
+      "parents": {
+        "None": 1
+      },
+      "ms_per_step": 0.0476,
+      "share_of_step": null
+    },
+    "_pre_dit": {
+      "n": 200,
+      "host_s": 0.0589,
+      "synced_s": 0.0633,
+      "top_level_s": 0.0633,
+      "parents": {
+        "None": 200
+      },
+      "ms_per_step": 0.3163,
+      "share_of_step": 0.0166
+    },
+    "_si_glue": {
+      "n": 200,
+      "host_s": 0.008,
+      "synced_s": 0.0133,
+      "top_level_s": 0.0,
+      "parents": {
+        "_pre_dit": 200
+      },
+      "ms_per_step": 0.0665,
+      "share_of_step": null
+    },
+    "dit": {
+      "n": 200,
+      "host_s": 2.5048,
+      "synced_s": 2.5617,
+      "top_level_s": 2.5617,
+      "parents": {
+        "None": 200
+      },
+      "ms_per_step": 12.8083,
+      "share_of_step": 0.6726
+    },
+    "enc_at": {
+      "n": 200,
+      "host_s": 0.5359,
+      "synced_s": 0.5482,
+      "top_level_s": 0.5482,
+      "parents": {
+        "None": 200
+      },
+      "ms_per_step": 2.7409,
+      "share_of_step": 0.1439
+    },
+    "null": {
+      "n": 200,
+      "host_s": 0.0002,
+      "synced_s": 0.0045,
+      "top_level_s": 0.0045,
+      "parents": {
+        "None": 200
+      },
+      "ms_per_step": 0.0224,
+      "share_of_step": null
+    },
+    "ql_at_np": {
+      "n": 200,
+      "host_s": 0.0135,
+      "synced_s": 0.0243,
+      "top_level_s": 0.0243,
+      "parents": {
+        "None": 200
+      },
+      "ms_per_step": 0.1216,
+      "share_of_step": 0.0064
+    }
+  },
+  "piece_sum_s": 3.8085,
+  "step_eager_ms": 19.0424,
+  "aiclk_median": 1350,
+  "aiclk_min": 1318,
+  "loadavg": 4.10009765625
+}

@@ -1,0 +1,103 @@
+{
+  "fast": true,
+  "target": "cdk2x2",
+  "steps": 200,
+  "wall_s": 7.4332,
+  "levers": "",
+  "null_bracket_s": 0.0056,
+  "pieces": {
+    "_decode": {
+      "n": 200,
+      "host_s": 0.5767,
+      "synced_s": 0.59,
+      "top_level_s": 0.59,
+      "parents": {
+        "None": 200
+      },
+      "ms_per_step": 2.9501,
+      "share_of_step": 0.1536
+    },
+    "_invariants": {
+      "n": 1,
+      "host_s": 0.001,
+      "synced_s": 0.0096,
+      "top_level_s": 0.0096,
+      "parents": {
+        "None": 1
+      },
+      "ms_per_step": 0.0482,
+      "share_of_step": null
+    },
+    "_pre_dit": {
+      "n": 200,
+      "host_s": 0.0604,
+      "synced_s": 0.0651,
+      "top_level_s": 0.0651,
+      "parents": {
+        "None": 200
+      },
+      "ms_per_step": 0.3256,
+      "share_of_step": 0.017
+    },
+    "_si_glue": {
+      "n": 200,
+      "host_s": 0.0083,
+      "synced_s": 0.0139,
+      "top_level_s": 0.0,
+      "parents": {
+        "_pre_dit": 200
+      },
+      "ms_per_step": 0.0696,
+      "share_of_step": null
+    },
+    "dit": {
+      "n": 200,
+      "host_s": 2.5899,
+      "synced_s": 2.6376,
+      "top_level_s": 2.6376,
+      "parents": {
+        "None": 200
+      },
+      "ms_per_step": 13.188,
+      "share_of_step": 0.6866
+    },
+    "enc_at": {
+      "n": 200,
+      "host_s": 0.5135,
+      "synced_s": 0.5259,
+      "top_level_s": 0.5259,
+      "parents": {
+        "None": 200
+      },
+      "ms_per_step": 2.6296,
+      "share_of_step": 0.1369
+    },
+    "null": {
+      "n": 200,
+      "host_s": 0.0003,
+      "synced_s": 0.0056,
+      "top_level_s": 0.0056,
+      "parents": {
+        "None": 200
+      },
+      "ms_per_step": 0.0281,
+      "share_of_step": null
+    },
+    "ql_at_np": {
+      "n": 200,
+      "host_s": 0.0123,
+      "synced_s": 0.0227,
+      "top_level_s": 0.0227,
+      "parents": {
+        "None": 200
+      },
+      "ms_per_step": 0.1135,
+      "share_of_step": 0.0059
+    }
+  },
+  "piece_sum_s": 3.8414,
+  "step_eager_ms": 19.2068,
+  "aiclk_median": 1350,
+  "aiclk_min": 1312,
+  "loadavg": 4.10009765625
+}
