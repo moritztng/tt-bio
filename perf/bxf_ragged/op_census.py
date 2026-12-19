@@ -330,8 +330,15 @@ class OpCensus:
                 key=lambda x: -x["total_s"],
             )[:25]
 
+        # Per-target spike list (so target 1 cold compiles don't crowd out target 2!)
+        flagged_spike_by_target = defaultdict(list)
+        for r in flagged_spike:
+            if len(flagged_spike_by_target[r["target"]]) < 80:
+                flagged_spike_by_target[r["target"]].append(r)
+
         return {
             "flagged_spike_10x": flagged_spike[:40],
+            "flagged_spike_10x_by_target": dict(flagged_spike_by_target),
             "flagged_ragged_first": flagged_ragged_first[:40],
             "flagged_ragged_warm": flagged_ragged_warm[:40],
             "flagged_ragged_sync": flagged_ragged_sync[:40],
