@@ -1826,6 +1826,42 @@ def test_a_worker_on_a_chip_marked_bad_runs_no_leg_and_its_legs_run_elsewhere(tm
     assert set(ran) == {1} and len(res) == len(legs)
 
 
+def test_a_chip_blocked_while_its_leg_waits_in_the_flock_runs_nothing_and_requeues(tmp_path):
+    """rel-87c21ded8 bh/pytest_device_0-4, 12-19: queued on qb1 node 0 at 03:30Z, the cardblock landed at 03:49Z
+    while the leg sat in the card's flock, and it exec'd on the dirty chip at 04:31Z. The leg must read the marks
+    after it gets the flock, run nothing, and come back to the worker as a requeue (execute returns None)."""
+    import fcntl
+    h = gf.Host("qb1", {"arch": "bh", "card_type": "p150a", "root": str(tmp_path),
+                        "lock": str(tmp_path / "card{card}.lock")}, "a" * 40)
+    (tmp_path / "trees" / ("a" * 12)).mkdir(parents=True)
+    ran = tmp_path / "ran"
+    leg = gf.Leg("pytest_device_0-4", ["touch", str(ran)], "parity")
+    out = tmp_path / "out"
+    with open(tmp_path / "card0.lock", "w") as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        p = subprocess.Popen(["bash", "-c", h.command(leg, 0, str(out))], stdout=subprocess.PIPE, text=True)
+        time.sleep(1)
+        (tmp_path / "host-state").mkdir()
+        (tmp_path / "host-state" / "cardblock-qb1-0").touch()
+    text, _ = p.communicate(timeout=30)
+    assert p.returncode == gf.CARD_BLOCKED_RC and gf.CARD_BLOCKED in text and not ran.exists()
+    assert "##LEG-START" not in text
+
+    (tmp_path / "host-state" / "cardblock-qb1-0").unlink()
+    p = subprocess.run(["bash", "-c", h.command(leg, 0, str(tmp_path / "out2"))], capture_output=True, text=True)
+    assert p.returncode == 0 and ran.exists()
+
+    def run(host, card, leg, rdir, f):
+        f.write(f"{gf.CARD_BLOCKED} /x/cardblock-qb1-0\n")
+        return gf.CARD_BLOCKED_RC
+    old = gf.run_over_ssh
+    gf.run_over_ssh = run
+    try:
+        assert gf.make_executor("a" * 40, tmp_path / "gate", None, {}, "o")(h, 0, leg) is None
+    finally:
+        gf.run_over_ssh = old
+
+
 def test_a_serving_galaxy_that_lends_no_chip_reads_as_paused(tmp_path, monkeypatch):
     """pool.sh starts nothing on a JapanFold-serving box with no chip lent, so its legs go elsewhere, but only once
     none has been lent for NONE_LENT_S: one read between two lends is the agent recalling a chip, not a lent box."""
