@@ -2687,7 +2687,7 @@ def _t1_ln_fused(B, stats, ln1=0):
 
 def _build_t1(x, ln_w, ln_b, wpT, wgT, wgo, outs, grid, ckc, mask, eps, il, nb, b8=False, group=0, ln1=0, xn=None,
               split=False, mcast=False, fg=False, pair=False, launch=None, stats=None, gm=False, opts=None,
-              no_gb=0, xn8=False, b8b=False, wstream=False):
+              no_gb=0, xn8=False, b8b=False, wstream=False, wpair=0):
     """The program of channel group `group` of the T1_PLANS entry for this call, `il` row tiles per item.
     `ln1` (T1_LN1): 1 the launch also writes xn into `xn`, 2 it reads xn as `x` and runs no layer_norm.
     `launch`: this launch's (Q0, QN, N0, NG) from t1_layout, else t1_group's for `group`.
@@ -2783,7 +2783,7 @@ def _build_t1(x, ln_w, ln_b, wpT, wgT, wgo, outs, grid, ckc, mask, eps, il, nb, 
         abl.append(("T1_GATH_WR", "1"))
     if opt_wfl:
         abl.append(("T1WFL", "1"))
-    wpair = int(T1_WPAIR) if (T1_WPAIR and b8 and il == 8 and split and not skip_rd_stage) else 0
+    wpair = int(wpair) if (wpair and b8 and il == 8 and split and not skip_rd_stage) else 0
     if wpair:
         abl.append(("T1_WPAIR", str(wpair)))
     sp_sig = _sigpoly(True, allow_lut2z=True)
@@ -2849,7 +2849,7 @@ def _build_t1(x, ln_w, ln_b, wpT, wgT, wgo, outs, grid, ckc, mask, eps, il, nb, 
 
 
 def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg, sp, pair, stats=None, mask01=False,
-                 b8_near=False, b8_il16=False, no_gb=0, xn8=False):
+                 b8_near=False, b8_il16=False, no_gb=0, xn8=False, wpair=False):
     """fused_in_ln's launches as a generator: yields nothing and returns when T1 does not take the call; else
     yields `g_out` first (allocated, filled as the groups run), then after each channel-group launch that
     launch's (a, b): the whole hidden's two tensors once, after the last group, or with `pair` (T1PAIR) the
@@ -3044,12 +3044,13 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
     outs = (whole or a_b()) + [gout]
     no_gb = 1 if (T1_LN_NO_GB or no_gb) else 0
     xn8 = bool(xn8 or T1_XN8)
+    want_wpair = int(T1_WPAIR) if T1_WPAIR else (2 if wpair else 0)
     key = ("t1", l1_out, str(x.padded_shape), str(x.dtype), str(wpT.padded_shape), str(wgo.padded_shape), tuple(grid),
            tuple(str(c) for c in ckc), mask is not None, float(eps), sp_sig, RNE, nb,
            T1_RB, T1_SBW, T1_ABL, _t1_psig(), bool(T1_PSIG_FIRST), t1_opts,
            b8, b8b, il, w8, split, mcast, g8, gm, fg,
            _t1_ln_blk(), _t1_ln_fused(B, stats, 0), bool(T1_LN_HIFI4), no_gb, xn8,
-           pair, stats is not None, T1_STATS_RND, wstream, int(T1_WPAIR), T1_PROF is not None)
+           pair, stats is not None, T1_STATS_RND, wstream, want_wpair, T1_PROF is not None)
     lay = [(0, pkey[1], 0, pkey[2])] if wstream else t1_layout(
         pkey, w8, not pair and (T1_LNPASS or _lever("trimul_t1_lnpass")), il, mask is not None, nb,
         None if pair else t1_regroup(pkey, w8, il, mask is not None, nb))
@@ -3081,10 +3082,20 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
         if pair and g:
             outs[:2] = a_b()
         if entry is None:
+            wp_g = 0
+            if want_wpair and b8 and il == 8 and split and not wstream:
+                from .tenstorrent import _l1_bank_bytes
+                t1_lnf_g = _t1_ln_fused(B, row_stats, ln1)
+                q_g, ng_g = lay[g][1], lay[g][3]
+                if t1_cb_bytes(*pkey, "gather" if gm else mask is not None, nb=nb, w8=w8, split=split, b8=b8,
+                               il=il, ng=ng_g, qn=q_g, pre=ln1 == 2, fg=fg, dbl_out=t1_opts[4],
+                               ln_batch=t1_opts[0], fgd=t1_opts[10], zpre=t1_opts[11], no_gb=no_gb,
+                               t1_lnf=t1_lnf_g, xn8=xn8 and ln1 == 0, b8b=b8b, wpair=want_wpair) <= 0.85 * _l1_bank_bytes():
+                    wp_g = want_wpair
             entry = _CACHE[launch_key] = _build_t1(
                 x, ln_w, ln_b, wpT, wgT, wgo, outs, grid, ckc, mask, eps, il, nb, b8, g, ln1, xn,
                 split, mcast, fg, pair, lay[g], row_stats, gm, opts=t1_opts, no_gb=no_gb, xn8=xn8, b8b=b8b,
-                wstream=wstream)
+                wstream=wstream, wpair=wp_g)
         reader, writer, _ = entry["kernels"]
         src = xn if ln1 == 2 else x
         reader.common_runtime_args = [src.buffer_address(), wpT.buffer_address(), wgT.buffer_address(),
@@ -3117,7 +3128,7 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
 
 
 def fused_in_ln(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask=None, eps=1e-5, b8=False, g8=False, fg=False,
-                sp=False, stats=None, mask01=False, b8_near=False, b8_il16=False, no_gb=0, xn8=False):
+                sp=False, stats=None, mask01=False, b8_near=False, b8_il16=False, no_gb=0, xn8=False, wpair=False):
     """`[a, b, g_out]` of the trimul input side from the raw pair `x`, one kernel:
     xn = layer_norm(x; ln_w, ln_b, eps), [a | b] = (xn @ wpT^T) * sigmoid(xn @ wgT^T), `a` times
     the pair mask when `mask` is given, both [B, C, S, S] (gin_moved's layout), and
@@ -3130,9 +3141,9 @@ def fused_in_ln(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask=None, eps=1e-5, b8
     `stats`: x's row statistics from the kernel that wrote it, ROW_MAJOR float32 [B, S, S/32, 64] (per 32-row tile of
     x the 32 row means, then the 32 rsqrt(var + eps), biased variance at this `eps`); the layer_norm then only centres
     and scales. `no_gb` (or T1_LN_NO_GB): gamma is folded into the weights on host (zero-bias LN). `xn8` (or T1_XN8):
-    pack single-group `xn_cb` (c_1) as bfp8."""
+    pack single-group `xn_cb` (c_1) as bfp8. `wpair` (or T1_WPAIR): pair-combined mantissa hold (bit-exact)."""
     run = _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg, sp, False, stats, mask01,
-                       b8_near, b8_il16, no_gb=no_gb, xn8=xn8)
+                       b8_near, b8_il16, no_gb=no_gb, xn8=xn8, wpair=wpair)
     gout = next(run, None)
     if gout is None:
         return None
@@ -3141,13 +3152,14 @@ def fused_in_ln(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask=None, eps=1e-5, b8
 
 
 def fused_in_ln_pairs(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask=None, eps=1e-5, b8=False, g8=False, fg=False,
-                      sp=False, stats=None, mask01=False, b8_near=False, b8_il16=False, no_gb=0, xn8=False):
+                      sp=False, stats=None, mask01=False, b8_near=False, b8_il16=False, no_gb=0, xn8=False,
+                      wpair=False):
     """T1 one channel group at a time (lever trimul_t1_gx): `(g_out, groups)` or None. `wpT` / `wgT` must be in
     t1_pair_rows order for this call's plan (`t1_plan(...)[0]` groups). `groups` yields each group's (a, b),
     [B, hidden / groups, S, S], in channel order; `g_out` is complete once the generator is exhausted. Each group
     computes exactly the tiles the whole-hidden launches compute for those channels, so a, b and g_out are
     bit-identical to fused_in_ln's, sliced. The point is DRAM: only one group's a and b need be live."""
     run = _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg, sp, True, stats, mask01,
-                       b8_near, b8_il16, no_gb=no_gb, xn8=xn8)
+                       b8_near, b8_il16, no_gb=no_gb, xn8=xn8, wpair=wpair)
     gout = next(run, None)
     return None if gout is None else (gout, run)
