@@ -169,3 +169,30 @@ def test_grade_ab_keeps_a_discarded_batch_out_of_the_timing_mean(tmp_path):
     assert info["design_s_mean"] == 16.0  # the 24.0 s/design contended batch is out
     assert info["aiclk_median"] == 1000.0  # and so is its depressed clock
     assert 1011 in info["discards"] and 1011 in info["by_seed"]  # still available to the structural grade
+
+def test_grade_ab_pairs_every_counterbalanced_round_on_disk(tmp_path):
+    """A second round (c, d) extends the ABBA and the graded population without renaming a leg."""
+    import json
+    import subprocess
+    import sys
+
+    def leg(name, per_design):
+        d = tmp_path / name
+        d.mkdir()
+        recs = [{"kind": "warm", "phase": "measure", "seed": s, "designs": 4, "design_s": 4 * per_design,
+                 "wall_s": 4 * per_design + 1, "aiclk_mhz": 1000, "aiclk_min_mhz": 960, "card": "9"}
+                for s in (10, 11)]
+        (d / "runs.jsonl").write_text("".join(json.dumps(r) + "\n" for r in recs))
+
+    for part in ("a", "b", "c", "d"):
+        leg(f"cand-{part}", 16.0)
+        leg(f"base-{part}", 16.5)
+    out = tmp_path / "grade.json"
+    r = subprocess.run([sys.executable, "perf/rfd4/whfuse/grade_ab.py", "--dir", str(tmp_path), "--out", str(out)],
+                       capture_output=True, text=True,
+                       cwd=str(pathlib.Path(__file__).resolve().parents[1]))
+    assert r.returncode == 0, r.stderr
+    rep = json.loads(out.read_text())
+    assert [p["part"] for p in rep["pairs"]] == ["a", "b", "c", "d"]
+    assert rep["abba"]["n_parts"] == 4
+    assert rep["abba"]["delta_design_s"] == -0.5
