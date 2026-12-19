@@ -20,7 +20,7 @@ echo "$(date -u +%FT%TZ) chip $CHIP $MODE main=$(git -C $MAIN rev-parse --short 
 for leg in m1 l1 l2 m2; do
   case $leg in m*) T=$MAIN;; *) T=$LAND;; esac
   echo "$(date -u +%FT%TZ) start $leg tree=$T" >> "$L"
-  ( cd "$T" && PYTHONPATH=$T timeout 3600 $PY $WT/perf/bxf_of3/of3_solo_fold.py --tree "$T" $F --seed 101 \
+  ( cd "$T" && PYTHONPATH=$T timeout 3600 $PY $WT/perf/bxf_of3/of3_solo_fold.py --tree "$T" $F --seed 101 --data "${DATA:-/home/ttuser/bxf/spd-data}" \
       --targets "$@" --outdir "$O/$leg" ) > "$O/$leg.log" 2>&1
   echo "$(date -u +%FT%TZ) end $leg rc=$?" >> "$L"
 done
