@@ -46,12 +46,14 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--fast", action="store_true")
+    ap.add_argument("--model", default="openfold3", choices=("openfold3", "mol1"),
+                    help="mol1: Protenix's token DiT (`_token_dit_device`), stack only: eager, traced, call count")
     ap.add_argument("--size", type=int, default=512)
     ap.add_argument("--target", default="cdk2x2")
     ap.add_argument("--grab-call", type=int, default=3, help="which DiT stack call of the fold to grab")
     ap.add_argument("--reps", type=int, default=20)
     a = ap.parse_args()
-    assert os.environ.get("OF3_DIFFUSION_TRACE") == "0", "run with OF3_DIFFUSION_TRACE=0"
+    assert a.model != "openfold3" or os.environ.get("OF3_DIFFUSION_TRACE") == "0", "run with OF3_DIFFUSION_TRACE=0"
     a.out.parent.mkdir(parents=True, exist_ok=True)
 
     from tt_bio.main import _detect_p300_devices, _find_ttnn_mesh_graph_descriptor, _resolve_sampling_steps
@@ -66,9 +68,9 @@ def main() -> int:
     import tt_bio.openfold3_diffusion_transformer as D
     assert Path(T.__file__).resolve().is_relative_to(ROOT), T.__file__
 
-    B.SAMPLING_STEPS = _resolve_sampling_steps(None, "openfold3")
+    B.SAMPLING_STEPS = _resolve_sampling_steps(None, a.model)
     fx = ROOT / "perf" / "size512" / "fixtures"
-    built = B.build_fold("openfold3", ROOT / f".msa_xmodel_openfold3_{a.size}",
+    built = B.build_fold(a.model, ROOT / f".msa_xmodel_{a.model}_{a.size}",
                          fx / f"{a.target}_{a.size}.yaml", fx / f"{a.target}_{a.size}.a3m", fast=a.fast)
     one_fold, state = built[0], built[2]
     dev = None  # read off the grabbed tensor
@@ -209,7 +211,41 @@ def main() -> int:
                 pass
         raise Grabbed
 
-    D.OF3DiffusionTransformer.__call__ = grab
+    if a.model == "mol1":
+        # Protenix's token DiT: step 0 of the rollout runs eagerly (edm_device traces from step 1), so call 1 is grabbed
+        # outside any capture. It reads its inputs without freeing them, so it re-runs in place.
+        import tt_bio.protenix as P
+        real_dit = P.DiffusionModule._token_dit_device
+
+        def grab_mol1(self, a_t, s_t, biases, NT):
+            nonlocal dev
+            dev = a_t.device()
+            OUT.update(model="mol1", a_shape=list(a_t.shape), NT=NT)
+            run = lambda: ttnn.deallocate(real_dit(self, a_t, s_t, biases, NT))  # noqa: E731
+            OUT["stack_eager_ms"], OUT["stack_eager_aiclk"] = clocked(run, 5)
+            try:
+                OUT["stack_traced_ms"], OUT["stack_aiclk"] = traced(run, a.reps)
+            except Exception as e:  # noqa: BLE001 - a host upload inside the stack refuses capture
+                OUT["stack_traced_error"] = str(e)[:200]
+            counts = collections.Counter()
+            saved = {}
+            for n in TTNN_OPS:
+                if hasattr(ttnn, n):
+                    fn = saved[n] = getattr(ttnn, n)
+                    setattr(ttnn, n, lambda *ar, _f=fn, _n=n, **kw: (counts.update([_n]), _f(*ar, **kw))[1])
+            try:
+                run(); ttnn.synchronize_device(dev)
+            finally:
+                for n, fn in saved.items():
+                    setattr(ttnn, n, fn)
+            OUT["calls_by_name"], OUT["calls_ttnn"] = dict(counts), sum(counts.values())
+            print(f"[mol1] eager {OUT['stack_eager_ms']:.3f} ms {OUT['stack_eager_aiclk']} traced "
+                  f"{OUT.get('stack_traced_ms', OUT.get('stack_traced_error'))} {OUT.get('stack_aiclk')} "
+                  f"ttnn calls {OUT['calls_ttnn']} {OUT['calls_by_name']}", flush=True)
+            raise Grabbed
+        P.DiffusionModule._token_dit_device = grab_mol1
+    else:
+        D.OF3DiffusionTransformer.__call__ = grab
     try:
         one_fold()
     except Grabbed:
