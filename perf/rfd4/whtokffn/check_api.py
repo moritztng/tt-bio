@@ -56,6 +56,8 @@ def ttnn_missing(files: list[str]) -> list[str]:
 
     bad = []
     for f in files:
+        if Path(f).resolve() == Path(__file__).resolve():
+            continue  # its own docstring names ttnn.ARCH on purpose
         for chain in sorted(set(re.findall(r"\bttnn((?:\.[A-Za-z_]\w*)+)", Path(f).read_text()))):
             obj = ttnn
             for part in chain.lstrip(".").split("."):
