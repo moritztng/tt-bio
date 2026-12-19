@@ -10679,14 +10679,48 @@ def device_generation():
     return _device_generation
 
 
+def _holds_device_tensor(v, depth: int = 0) -> bool:
+    if isinstance(v, ttnn.Tensor):
+        return v.storage_type() == ttnn.StorageType.DEVICE
+    if depth < 2 and isinstance(v, (tuple, list)):
+        return any(_holds_device_tensor(x, depth + 1) for x in v)
+    if depth < 2 and isinstance(v, dict):
+        return any(_holds_device_tensor(x, depth + 1) for x in v.values())
+    return False
+
+
+def drop_device_caches() -> int:
+    """Drop every entry of a tt_bio module-level dict whose value holds a device tensor.
+
+    Run by cleanup() while the device is still open. A worker closes and reopens its chip
+    on a model switch, and a module-level cache survives that: keyed on ``device.id()``,
+    which the reopened chip shares, or on ``id(device)``, which a new device object can
+    reuse, it hands a later fold a tensor whose buffer points at the closed device's freed
+    allocator. A custom program built on it dies in ``TensorAccessorArgs`` ->
+    ``AllocatorImpl::get_alignment`` (SIGSEGV at 0x2c): 191 prod worker deaths
+    2026-12-16..19, in bursts when an account's mol1 sweep landed on chips serving
+    opendde-v2. One sweep here instead of a device_generation() key in each of the ~200
+    caches, so a cache added later is covered too. Returns the entries dropped."""
+    dropped = 0
+    for name, mod in list(sys.modules.items()):
+        if mod is None or not (name == "tt_bio" or name.startswith("tt_bio.")):
+            continue
+        for obj in list(vars(mod).values()):
+            if type(obj) is dict:
+                stale = [k for k, v in list(obj.items()) if _holds_device_tensor(v)]
+                for k in stale:
+                    obj.pop(k, None)
+                dropped += len(stale)
+    return dropped
+
+
 def cleanup():
     global _device, _trace_region_size, _device_lease, _device_generation
     if _device is not None:
         # Drain queued work before closing so teardown is deterministic; a hung chip raises
         # here, once, instead of timing out again inside _close_device_locked.
         _drain_or_raise(_device)
-        _ZERO_MASKS.clear()  # device tensors, freed while the device is still open
-        _ZERO_MASKS_SETTLED.clear()
+        drop_device_caches()  # device tensors, freed while the device is still open
         _close_device_locked(_device)
         _device = None
         _trace_region_size = 0
