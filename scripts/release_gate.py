@@ -156,6 +156,7 @@ docs/size-generality.md.
     python scripts/release_gate.py --model esmc-300m
     python scripts/release_gate.py --model opendde-abag
     python scripts/release_gate.py --model rf3-1024aa
+    python scripts/release_gate.py --model opendde-v2-dsdna
     python scripts/release_gate.py --model capacity
     python scripts/release_gate.py --model size-ladder
     # re-record the size-ladder baseline after an intentional size-affecting change
@@ -1145,9 +1146,35 @@ RF3_1024AA_TIMEOUT_S = int(os.environ.get("RELEASE_GATE_RF3_1024AA_TIMEOUT", "18
 # (state/gate-adequacy fieldfail-rf3).
 RF3_1024AA_SERVING_CAPTURE = "af2"
 
+# --- OpenDDE v2 on protein + dsDNA, 592 tokens -------------------------------------------
+# opendde-v2 is the only served fold model with no accuracy leg anywhere in the gate. It was
+# exempted everywhere (SIZE_LADDER_EXEMPT below, perf_regression.SPECS_EXEMPT,
+# ux_regression) on the grounds that its checkpoint is not public, and that is true of the
+# public trees -- but the Wormhole galaxies that SERVE it carry the weights, so on the
+# serving hardware the exemption was costing coverage nobody was choosing to give up:
+# 5665 predict jobs in 30 days, 2.1 % of them failing, graded by nothing.
+#
+# The target is PDB 1A3Q, the NF-kappa-B p52 homodimer on its kappaB site: 2 x 285 aa plus an
+# 11 bp duplex, 592 tokens. Three things at once, which is why this is one leg and not three:
+#   accuracy -- CA-RMSD/TM of the confidence-selected fold to the deposited structure,
+#               scored by tests/test_structure.py, the harness every fold leg uses;
+#   size     -- 592 tokens, where users run, against 117 aa for the shared target;
+#   the field failure -- production jobs run out of device memory on nucleic-acid inputs
+#               between 513 and 768 tokens while every all-protein leg passes. A fold that
+#               cannot allocate is a FAIL here, so the leg reproduces it.
+# The chip is opened the way a serving worker leaves it (RF3_1024AA_SERVING_CAPTURE, see
+# there): a leg that opens a chip with no trace region has more DRAM than any user's fold.
+OPENDDE_V2_DSDNA_DATA = REPO_ROOT / "examples" / "1a3q.yaml"
+OPENDDE_V2_DSDNA_NAME = OPENDDE_V2_DSDNA_DATA.stem  # ground truth: ground_truth_structures/1a3q.cif
+# opendde's own floor on the shared target, unchanged: both run the same OpenDDE trunk and
+# diffusion head, and a floor is this gate's gross-failure catch, not a per-target target.
+# Re-anchor it to ~2x measured (the discipline every other floor here follows) once this leg
+# has a recorded reading on the serving card.
+OPENDDE_V2_DSDNA_FLOOR = MODELS["opendde"]
+
 DEFAULT_ARMS = ("boltzgen", "rfd3", "opendde-abag", "capacity",
                 "l1-budget", "batch-position", "nesso1", "pxdesign",
-                "rf3-1024aa", "rfd3-fusion")
+                "rf3-1024aa", "rfd3-fusion", "opendde-v2-dsdna")
 
 
 def default_arms() -> list:
@@ -1265,7 +1292,12 @@ def _msa_args(model: str) -> list:
     from tt_bio.main import MSA_DEFAULT_MODELS
     if model not in MSA_DEFAULT_MODELS:
         return []
-    return ["--msa_dir", MSA_DIR] if MSA_DIR else ["--use_msa_server"]
+    if not MSA_DIR:
+        return ["--use_msa_server"]
+    # The gate hosts have no route to api.colabfold.com, so a cache miss must fail with the
+    # missing hash printed, not retry a dead endpoint five times per chain and then die deep
+    # in the fold with a verdict that reads like a missed accuracy floor.
+    return ["--msa_dir", MSA_DIR, "--msa_cache_only"]
 
 
 #: Third-party scorers that only the GATE needs, keyed by the arm that needs one. These are
@@ -1454,6 +1486,8 @@ def _preflight_msa_cache(models: list) -> None:
         targets.append(DATA)
     if "opendde-abag" in models:
         targets.append(OPENDDE_ABAG_DATA)
+    if "opendde-v2-dsdna" in models:
+        targets.append(OPENDDE_V2_DSDNA_DATA)
 
     from tt_bio.cache import cached, seq_hash
 
@@ -1530,6 +1564,8 @@ def _contended(row) -> bool:
 
 def _verdict(row) -> str:
     """The per-row result cell, shared by every leg so contention reads the same everywhere."""
+    if row.get("skipped"):
+        return f"SKIP ({row['skipped']})"
     if row.get("gate"):
         return "PASS"
     if _contended(row):
@@ -1794,9 +1830,13 @@ def _load_esmc_parity_harness():
     return mod
 
 
-def _results_cifs(results_dir: Path) -> list[Path]:
+def _results_cifs(results_dir: Path, name: str = None) -> list[Path]:
+    #: The arm's own target name, not the shared NAME: the opendde-v2-dsdna arm folded 1a3q
+    #: cleanly and still read "predict wrote no CIF output" because this glob was pinned to
+    #: the default fixture (rel 29500a19b, fanout5). A per-target arm must glob its own name.
     d = results_dir / "structures"
-    return sorted(d.glob(f"{NAME}*.cif")) if d.exists() else []
+    name = name or NAME
+    return sorted(d.glob(f"{name}*.cif")) if d.exists() else []
 
 
 def _parse_gate(cifs: list[Path], name: str = NAME) -> None:
@@ -1874,15 +1914,25 @@ def _predict_geometry(cifs: list, geom) -> dict:
             "worst_contact": contact, "fails": fails}
 
 
-def run_model(model: str, harness, keep: bool) -> dict:
-    """Fold, parse, and ground-truth-score one model. Returns a result row."""
+def run_model(model: str, harness, keep: bool, data: Path = None, name: str = None,
+              thresholds: dict = None, env: dict = None, label: str = None) -> dict:
+    """Fold, parse, and ground-truth-score one model. Returns a result row.
+
+    The shared gate target (DATA/NAME/MODELS[model]) is the default. An arm that scores the
+    same way on a DIFFERENT target passes its own `data`/`name`/`thresholds` rather than
+    growing a second copy of this function: `label` is what the row is called in the summary
+    (an arm name, where that differs from the model), and `env` is merged into the fold's
+    environment (the serving trace region, for one).
+    """
     from tt_bio.main import predict_results_dir_name
-    out = RUN_DIR / predict_results_dir_name(model, NAME)
+    data, name = data or DATA, name or NAME
+    thresholds = thresholds or MODELS[model]
+    out = RUN_DIR / predict_results_dir_name(model, name)
     if out.exists():
         shutil.rmtree(out)  # never score a stale run if this predict crashes
 
     cmd = [
-        sys.executable, "-m", "tt_bio.main", "predict", str(DATA),
+        sys.executable, "-m", "tt_bio.main", "predict", str(data),
         "--model", model,
         "--sampling_steps", str(_sampling_steps(model)),
         "--diffusion_samples", str(DIFFUSION_SAMPLES),
@@ -1891,14 +1941,15 @@ def run_model(model: str, harness, keep: bool) -> dict:
         "--out_dir", str(RUN_DIR),
     ] + ((["--fast"] if FAST else [])
           + (["--diffusion_trace"] if (DIFFUSION_TRACE and model == "boltz2") else []))
-    print(f"\n{'='*70}\n[{model}] folding {DATA.name} "
+    print(f"\n{'='*70}\n[{label or model}] folding {data.name} "
           f"({_sampling_steps(model)} steps, {DIFFUSION_SAMPLES} samples)\n{'='*70}",
           flush=True)
 
-    row = {"model": model, "seconds": None, "rmsd": None, "tm": None,
+    row = {"model": label or model, "seconds": None, "rmsd": None, "tm": None,
            "parse": False, "geom": None, "gate": False, "error": None}
     t0 = time.monotonic()
-    rc, timed_out = _run_fold(cmd, FOLD_TIMEOUT_S, cwd=REPO_ROOT)
+    rc, timed_out = _run_fold(cmd, FOLD_TIMEOUT_S, cwd=REPO_ROOT,
+                              env=({**os.environ, **env} if env else None))
     row["seconds"] = time.monotonic() - t0
     if timed_out:
         row["error"] = (f"predict timed out after {FOLD_TIMEOUT_S}s (flaky MSA server? set "
@@ -1908,9 +1959,9 @@ def run_model(model: str, harness, keep: bool) -> dict:
         row["error"] = f"predict exited {rc}"
         return row
 
-    cifs = _results_cifs(out)
+    cifs = _results_cifs(out, name)
     try:
-        _parse_gate(cifs)
+        _parse_gate(cifs, name)
         row["parse"] = True
     except Exception as e:
         row["error"] = f"CIF parse failed: {e}"
@@ -1919,7 +1970,7 @@ def run_model(model: str, harness, keep: bool) -> dict:
     # Ground-truth RMSD/TM of the confidence-selected structure (harness reads
     # <model>_results_<NAME>/ and examples/ground_truth_structures/ relative to REPO_ROOT).
     try:
-        rmsd, tm = harness.evaluate(NAME, results_dir=out)  # no thresholds -> returns numbers, never raises
+        rmsd, tm = harness.evaluate(name, results_dir=out)  # no thresholds -> returns numbers, never raises
     except Exception as e:
         row["error"] = f"RMSD eval failed: {e}"
         return row
@@ -1940,7 +1991,7 @@ def run_model(model: str, harness, keep: bool) -> dict:
     for line in g["fails"]:
         print(f"[{model}]   GEOMETRY FAIL {line}", flush=True)
 
-    th = MODELS[model]
+    th = thresholds
     row["gate"] = (rmsd <= th["max_rmsd"]) and (tm >= th["min_tm"]) and not g["fails"]
     if not row["gate"] and g["fails"]:
         row["error"] = "; ".join(g["fails"])[:300]
@@ -2533,6 +2584,35 @@ def run_nesso1(keep: bool) -> dict:
         row["error"] = (f"worst scalar {rep['X_device_vs_torch_key']} at "
                         f"{rep['X_over_R']:.3f}xR, device spread {rep['max_device_spread']:.3g}")
     return row
+
+
+def run_opendde_v2_dsdna(keep: bool) -> dict:
+    """Fold 1A3Q with opendde-v2 on a serving-shaped chip and score it against the crystal."""
+    from tt_bio import weights
+    from tt_bio.tenstorrent import TRACE_REGIONS
+
+    row = {"model": "opendde-v2-dsdna", "seconds": None, "rmsd": None, "tm": None,
+           "parse": False, "geom": None, "gate": False, "error": None}
+    # weights.resolve, not a path guess: it reads the same override env, staged cache and
+    # conformer-table rule tt_bio/worker.py loads the fold through.
+    have = [weights.resolve(k) for k in ("opendde-v2", "opendde-v2-ccd")]
+    if not all(p is not None and Path(p).is_file() for p in have):
+        # Not a pass and not a failure: the checkpoint is not public, so a tree without it
+        # cannot have an opinion about the fold. Said out loud, with the fix, because the
+        # silent version of this is how the model ended up ungraded in the first place.
+        row["skipped"] = ("opendde-v2 checkpoint or conformer table absent — set "
+                          "TT_BIO_OPENDDE_V2 / TT_BIO_OPENDDE_V2_CONFORMERS, or stage both "
+                          "under <cache>/opendde-v2/ (the serving galaxies carry them at "
+                          "~/opendde-v2/weights/)")
+        row["gate"] = True
+        return row
+    region_mb = max(TRACE_REGIONS[RF3_1024AA_SERVING_CAPTURE].values()) >> 20
+    print(f"[opendde-v2-dsdna] chip opened with a {region_mb} MiB trace region, the warmest "
+          f"serving state", flush=True)
+    return run_model("opendde-v2", _load_structure_harness(), keep,
+                     data=OPENDDE_V2_DSDNA_DATA, name=OPENDDE_V2_DSDNA_NAME,
+                     thresholds=OPENDDE_V2_DSDNA_FLOOR, label="opendde-v2-dsdna",
+                     env={"TT_BIO_TRACE_REGION_MB": str(region_mb)})
 
 
 def run_rf3_1024aa(keep: bool) -> dict:
@@ -5972,6 +6052,7 @@ def main() -> int:
     want_nesso1 = "nesso1" in models
     want_rf3_1024aa = "rf3-1024aa" in models
     want_rfd3_fusion = "rfd3-fusion" in models
+    want_opendde_v2_dsdna = "opendde-v2-dsdna" in models
     want_size_ladder = "size-ladder" in models
     # What this run's size-ladder leg will actually score, so its journal record describes it.
     _sl_models = (args.size_ladder_models.split(",") if args.size_ladder_models else None)
@@ -6049,6 +6130,24 @@ def main() -> int:
             "GATE PASS — rf3 at 997 aa cleared the crystal floor",
             "GATE FAIL — rf3 at 997 aa missed the crystal floor (see above)",
             "rf3 at 997 aa"))
+
+    if want_opendde_v2_dsdna:
+        orow = run_opendde_v2_dsdna(args.keep)
+        print(f"\n{'#'*78}\nRELEASE GATE — {OPENDDE_V2_DSDNA_NAME} (opendde-v2, 592 tokens: "
+              f"2 x 285 aa + an 11 bp DNA duplex)\n{'#'*78}")
+        rmsd = f"{orow['rmsd']:.3f}" if orow["rmsd"] is not None else "  -  "
+        tm = f"{orow['tm']:.3f}" if orow["tm"] is not None else "  -  "
+        wall = f"{orow['seconds']:.0f}s" if orow["seconds"] is not None else "-"
+        floor = f"<={OPENDDE_V2_DSDNA_FLOOR['max_rmsd']}/>={OPENDDE_V2_DSDNA_FLOOR['min_tm']}"
+        print(f"{orow['model']:<18}{rmsd:>10}{tm:>8}{floor:>16}{wall:>9}  {_verdict(orow)}")
+        print(f"{'#'*78}")
+        all_pass &= orow["gate"]
+        _headline("opendde-v2-dsdna", _gate_line(
+            orow,
+            "GATE PASS — opendde-v2 cleared the crystal floor on protein + dsDNA at 592 tokens",
+            "GATE FAIL — opendde-v2 missed the floor, the geometry or the allocation at 592 "
+            "tokens on protein + dsDNA (see above)",
+            "opendde-v2 on protein + dsDNA"))
 
     if want_rfd3_fusion:
         fr = run_rfd3_fusion(args.keep)

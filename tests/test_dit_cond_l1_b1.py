@@ -30,6 +30,8 @@ def test_sig_bf16_inplace_l1_matches_all_bf16_bits():
 
 @pytest.mark.parametrize("fidelity", [ttnn.MathFidelity.HiFi2, ttnn.MathFidelity.HiFi4])
 def test_dit_cond_l1_b1_chunked_1d_matches_hoisted_dram_bit_exact(fidelity):
+    if T.is_wormhole():   # the 1D mcast grid reaches column 10; serving gates the lever off Wormhole too
+        pytest.skip("dit_cond_l1_b1 is Blackhole-only")
     dev = T.get_device()
     g = torch.Generator().manual_seed(123)
     M, D, G = 512, 768, 8
