@@ -358,7 +358,20 @@ _TOK_MIN_MM_BH = {
     (8, 24): (4, 4, 4, 2, 2, True),     # scale (256 -> 768) fallback
     (8, 48): (4, 4, 6, 2, 2, True),     # adaln_pk (256 -> 1536) fallback
 }
+# The BH table buys two separable things. Re-blocking is the big half (`(24, 12)` 312 -> 82 us) and
+# does not touch the arithmetic. Destination accumulation in f16 is the other half, and only two
+# entries newly take it: `(24, 12)`, which WH never ran through `minimal_matmul` at all, and
+# `(24, 24)`, where WH measured f32 accumulation as the FASTER choice anyway. Grade 2 graded the two
+# halves together at 128 and failed on `Rg`, so this variant keeps each shape on the accumulation
+# precision today's default already uses, and runs fp32 for a shape WH never ran.
+_TOK_MIN_MM_BH_KEEPACC = {
+    k: v[:5] + (bool(_TOK_MIN_MM_WH.get(k, (0, 0, 0, 0, 0, False))[5]),)
+    for k, v in _TOK_MIN_MM_BH.items()
+}
+
 _TOK_MIN_MM_USE_BH = env_flag("TT_BIO_TOK_MIN_MM_BH", False)
+#: Use the BH blocks without the f16-accumulation half (see `_TOK_MIN_MM_BH_KEEPACC`).
+_TOK_MIN_MM_BH_KEEPACC_ON = env_flag("TT_BIO_TOK_MIN_MM_BH_KEEPACC", False)
 
 
 def _tok_min_mm_linear(mod, x, w, bias=None, dtype=None, **kw):
@@ -393,7 +406,10 @@ def _tok_min_mm_linear(mod, x, w, bias=None, dtype=None, **kw):
     dev = x.device()
     g = dev.compute_with_storage_grid_size()
     gx, gy = int(g.x), int(g.y)
-    tbl = _TOK_MIN_MM_BH if (_TOK_MIN_MM_USE_BH and gx * gy > 80) else _TOK_MIN_MM_WH
+    if _TOK_MIN_MM_USE_BH and gx * gy > 80:
+        tbl = _TOK_MIN_MM_BH_KEEPACC if _TOK_MIN_MM_BH_KEEPACC_ON else _TOK_MIN_MM_BH
+    else:
+        tbl = _TOK_MIN_MM_WH
     spec = tbl.get((kt, nt))
     if spec is None:
         return None
