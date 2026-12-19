@@ -55,6 +55,14 @@ run_fair a1 460 "${KA[@]}"   -- "${FAIR128[@]}" "${CELL[@]}" --out "$OUT/fair_a1
 run_fair b1 460 "${GRES[@]}" -- "${FAIR128[@]}" "${CELL[@]}" --out "$OUT/fair_b1"
 run_fair b2 460 "${GRES[@]}" -- "${FAIR128[@]}" "${CELL[@]}" --out "$OUT/fair_b2"
 run_fair a2 460 "${KA[@]}"   -- "${FAIR128[@]}" "${CELL[@]}" --out "$OUT/fair_a2"
+# Device parity of the next lever's kernel (tok_adaln_node_norm, tree2 = 808f6134a5), no timing.
+T2="$(dirname "$ROOT")/tree2"
+if [ -d "$T2" ] && [ ! -f "$OUT/probe_post_rms.done" ] && room 240; then
+  echo "$(stamp) [probe] post_rms on $T2"
+  timeout -s INT -k 30 600 env PYTHONPATH="$T2" "$PY" "$T2/perf/rfd4/tokblock/probe_post_rms.py" \
+    > "$OUT/probe_post_rms.log" 2>&1 && touch "$OUT/probe_post_rms.done" || echo "$(stamp) [probe] WARN rc=$?"
+  grep PROBE "$OUT/probe_post_rms.log" || tail -5 "$OUT/probe_post_rms.log"
+fi
 # The G2 denominator's anchor, in-window, if room is left.
 run_fair base_b32 200 -- "${FAIR128[@]}" --batch 32 --lane-width 32 --out "$OUT/fair_base_b32"
 echo "$(stamp) === tokblock run1 ALLDONE ==="
