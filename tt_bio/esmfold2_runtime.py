@@ -2130,6 +2130,8 @@ _BH_FAST_EXTRA = ("+ef2_dev_pair_state+ef2_dev_lm_dropout+ef2_bh_knobs"
 # sampled in-fold (1325-1350 median, never under 1293), base bracket 5.311 / 5.324 s: the block alone reads
 # 4.800 s (1.108x). pair_swiglu_ws.WS_ACT8 is deliberately NOT in it: on its own it folds to plddt=nan
 # (1-by-1 bisect, wave13/c21_w13.log), which a digest-only probe cannot see.
+#: Knobs `_bh_knob_scope` could not apply on this tree (missing module or global), newest scope only.
+BH_KNOB_SKIPS: list[str] = []
 _BH_KNOBS = (
     ("trimul_tail", "T2_ROT_CM", True),
     ("trimul_tail", "T2_LN_BLK", 4),
@@ -2166,11 +2168,24 @@ def _bh_knob_scope():
     # NaN-ing silently for anyone who arms the block without that lever.
     skip = set() if lever("trimul_t2_psig") else {("trimul_tail", "T2_LN_FAST")}
 
+    # A knob whose global is not in the tree is DECLINED, not raised on. Half of this block only exists
+    # beside its kernel work, so on a tree that carries the name but not the body a bare getattr turned
+    # "arm this lever" into an AttributeError before the fold started (2026-12-19, wk/bxf-esmf-land).
+    # Declining instead means such a tree folds the knobs it has, and BH_KNOB_SKIPS says which it did not,
+    # so a probe can see that the armed block is not the graded block.
+    BH_KNOB_SKIPS.clear()
     saved = []
     for mod_name, attr, value in _BH_KNOBS:
         if (mod_name, attr) in skip:
             continue
-        mod = importlib.import_module(f"tt_bio.{mod_name}")
+        try:
+            mod = importlib.import_module(f"tt_bio.{mod_name}")
+        except ImportError:
+            BH_KNOB_SKIPS.append(f"{mod_name}.{attr}:no-module")
+            continue
+        if not hasattr(mod, attr):
+            BH_KNOB_SKIPS.append(f"{mod_name}.{attr}:no-global")
+            continue
         saved.append((mod, attr, getattr(mod, attr)))
         setattr(mod, attr, value)
     try:
