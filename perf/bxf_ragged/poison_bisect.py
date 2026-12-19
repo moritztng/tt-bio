@@ -109,7 +109,9 @@ print("RESULT:" + json.dumps({{
     "taps": taps,
 }}))
 """
-    p = subprocess.run([py, "-c", code], env=env, capture_output=True, text=True, check=True)
+    p = subprocess.run([py, "-c", code], env=env, capture_output=True, text=True)
+    if p.returncode != 0:
+        raise RuntimeError(f"rc={p.returncode}\nSTDOUT:\n{p.stdout[-4000:]}\nSTDERR:\n{p.stderr[-4000:]}")
     for line in reversed(p.stdout.splitlines()):
         if line.startswith("RESULT:"):
             return json.loads(line[len("RESULT:"):])
