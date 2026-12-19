@@ -586,6 +586,20 @@ def _search_threads(queries: int = 1) -> int:
     return max(share, min(idle, _SEARCH_MAX_THREADS))
 
 
+def _search_one_by_one(queries: int) -> bool:
+    """Whether an unpaired search of ``queries`` sequences runs one search per sequence, side
+    by side, instead of one batched call.
+
+    Only without a worker share and only when every query gets its _SEARCH_MAX_THREADS: then
+    nothing is oversubscribed, and most MMseqs2 steps thread over queries, so a batch of a few
+    leaves most of its threads idle. On a prod Galaxy 3 chains took 7.1 s batched at 24
+    threads and 3.9 s as 3 searches at 8, 2 chains 5.8 -> 3.9 s, every a3m byte-identical
+    (state/jwc/MSA.md). Bigger batches keep the one pass over the database.
+    """
+    return (not os.environ.get("OMP_NUM_THREADS")
+            and 1 < queries <= (os.cpu_count() or 1) // _SEARCH_MAX_THREADS)
+
+
 def compute_msa_offline(seqs: dict[str, str], target_id: str, msa_dir: Path,
                         db_path: str, use_env: bool = False,
                         pairing_strategy: str = "greedy", pair: bool = False,
@@ -593,7 +607,8 @@ def compute_msa_offline(seqs: dict[str, str], target_id: str, msa_dir: Path,
     """Generate MSAs locally via colabfold_search against a local database.
 
     By default every sequence is searched on its own in one batched call: one unpaired
-    ``{name}.a3m`` each. ``pair=True`` treats the sequences as one complex's chains and
+    ``{name}.a3m`` each. A few sequences search one by one, side by side
+    (:func:`_search_one_by_one`), with the same bytes out. ``pair=True`` treats the sequences as one complex's chains and
     writes each chain's species-paired rows instead, row j of every ``{name}.a3m`` from the
     same genome, the shape the ColabFold server's pair endpoint returns.
 
@@ -606,6 +621,14 @@ def compute_msa_offline(seqs: dict[str, str], target_id: str, msa_dir: Path,
     ``chain_cache`` lets a paired search reuse each chain's own search from an earlier complex
     (:func:`_paired_by_chain`); the output is the same bytes either way.
     """
+    if not pair and _search_one_by_one(len(seqs)):
+        from concurrent.futures import ThreadPoolExecutor
+
+        with ThreadPoolExecutor(len(seqs)) as pool:
+            for job in [pool.submit(compute_msa_offline, {name: seq}, name, msa_dir, db_path,
+                                    use_env=use_env) for name, seq in seqs.items()]:
+                job.result()
+        return
     click.echo(f"MSA for {target_id} ({len(seqs)} sequences, offline, "
                f"pairing={pairing_strategy if pair else 'none'})")
     colabfold_bin = _find_colabfold_search()
