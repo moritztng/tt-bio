@@ -35,9 +35,15 @@ def main():
     ap.add_argument("--out", required=True, type=Path)
     a = ap.parse_args()
     tree = a.tree.resolve()
+    # `--tree` must be the ONLY tt_bio on the path. This script's own directory is already
+    # sys.path[0], and the worktree root it sits under is a full tt-bio checkout: putting that
+    # root on the path ahead of the tree silently folds with the wrong branch (12-19, this lane
+    # read a fast batch deviation of 0.26 A against the ladder's 5.44 A for exactly that reason).
     sys.path.insert(0, str(tree))
-    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-    from batch_indep import digest, read_cif_atoms  # same tree, same reader
+    from batch_indep import digest, read_cif_atoms  # the reader, by file, from this directory
+    import tt_bio
+    if not Path(tt_bio.__file__).resolve().is_relative_to(tree):
+        raise SystemExit(f"tt_bio came from {tt_bio.__file__}, not from --tree {tree}")
     from tt_bio import esmfold2 as _E
     from tt_bio import tenstorrent as T
     from tt_bio.main import _resolve_sampling_steps
