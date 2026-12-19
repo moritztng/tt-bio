@@ -444,6 +444,28 @@ MOL1_DIT_BH = frozenset({"dit_shoist", "atom_mm16", "adaln_mod"})
 # that hand the sample-broadcast mask core to core from 512 tokens. One call, 5 samples: 1024 1.495 -> 1.168 ms, 512
 # 0.432 -> 0.410. qb1 p150a at AICLK 1350, 3 warm folds per arm, coords identical: 512 74.93 -> 74.23 s, 1024 294.28 ->
 # 291.84 s (state/mol1/evidence/bh/diffstep.md).
+# Plus the 45 Blackhole kernel levers the fleet already ships for other Protenix-family models, armed for Mol-1 as one
+# stack (`MOL1_BH_L3`), and `trimul_t2cm` dropped because the T2 tail levers supersede it. Nothing new in the kernels:
+# every name below is already registered and already graded on another model, so this is a lever arming and not a port.
+# Blackhole only -- Wormhole keeps its own `MOL1_WH` set, which these shapes are not tiled for.
+# Perf, within-chip B=4 ABBA on a .33 Galaxy chip (4 legs, A B A B): main 48.94 s/fold at AICLK 1331 against this stack
+# plus trimul_t1_wstream and ws_bh_chunks at 36.68 s/fold at 1306-1312. On its own the stack reads 51.897 -> 39.461 s/fold
+# at B=1 (1337 / 1325 MHz).
+# Accuracy, 44 paired folds a set, seed 101 + 3 warm, scored by perf/spd/grade.py: PASS on both verdict sets. The 11-complex
+# docking set reads DockQ +0.0148 [+0.0013, +0.0362], CA-lDDT +0.0030, TM +0.0028, pLDDT +0.0007, ipTM +0.0097, with the
+# same-seed top pose at 0.454 A against that panel own 0.850 A re-seed floor and 0.221 A on the complexes that reproduce
+# inside 2x the 0.60 A bar. The 512-aa set reads DockQ +0.0094, CA-lDDT +0.0029, TM +0.0014, pose 0.214 A.
+# Evidence: state/bxf/MOL1.md and state/bxf/VERDICT-mol1.md.
+MOL1_BH_L3 = frozenset({
+    "triatt_sdpa_tail", "triatt_tail_zt", "triatt_pack_grid", "triatt_tail_t_pipe", "pair_x8t", "ws_lut2",
+    "ws_hsplit", "ws_ln", "ws_ln_resid", "pair_ln", "pair_ln_hm", "apb_qkvg", "apb_sdpa", "apb_qkvf", "apb_cat",
+    "pwa_heads", "trimul_t1_lnpass", "trimul_t1_hrr", "trimul_t1_il4", "trimul_t1_il4g", "trimul_t1_fgate",
+    "trimul_t1b8", "trimul_t2_psig", "trimul_bres_bh", "dit_mask_mcast", "dit_kv_res", "dit_q128", "dit_rec_k",
+    "dit_step_mm", "dit_gres", "dit_mmgate", "dit_lean", "dit_hifi2", "dit_adaln_m5", "dit_mask_bf16", "adaln32",
+    "atom_frame", "atom_adaln32", "atom_ws", "atom_kvcat", "atom_gres", "small_mm", "pz_rows_dev", "dit_shoist_mm",
+    "dit_ew_f32"})
+# trimul_t2cm leaves normal mode with this stack: the T2 tail levers supersede it.
+MOL1_BH_L3_DROP = frozenset({"trimul_t2cm"})
 MOL1_BH = MOL1_T1 | MOL1_DIT_BH | T1_PSIG | {"trimul_t2", "trimul_t2w", "trimul_bres", "trunk_hifi2",
                                             "ws_l1dest", "edm_device", "atom_l1", "inproj_split", "trimul_t2cm",
                                             "dit_qkvf", "trimul_t1split", "dit_qbox", "dit_mask_chain"}
@@ -455,7 +477,16 @@ MOL1_BH = MOL1_T1 | MOL1_DIT_BH | T1_PSIG | {"trimul_t2", "trimul_t2w", "trimul_
 # trimul_t1g8 (g_out bfp8) graded over the rest of this set, qb2 p300c ABBA: 512 67.75 -> 66.21 s at AICLK 1275-1300,
 # 0.523 A median vs the 1.97 A seed floor; 1024 266.5 -> 260.3 s at 1237-1250, 0.091 A vs 0.538. At 256 it reads -0.8 %
 # for 0.52 A of the 0.60 A bar, so it stays off there.
-MOL1_BH_512 = frozenset({"transition_b8", "ws_b8_plain", "trimul_x8", "trimul_t1w8", "trimul_t1g8"})
+# trimul_t1_c448g2 (bit-identical, no grade owed): c_z 448's T1 runs two channel groups instead of four, so the
+# fold reads the pair tensor twice a call, not four times. t1_fit plans against 0.85 x L1 and (2, 8) needs
+# 1254016 B against that 1242496 B budget, missing by 11520 B while fitting the real 1461760 B bank with 207 KB
+# spare; _t1_tight_here takes it only where it fits the live part. Splitting channels moves no arithmetic, and
+# the digests confirm it: .33 p300c, launches 4 -> 2 at every size, same digests and pLDDT as the base arm.
+# 512 tokens B=4 40.7781 -> 39.8788 s/fold at AICLK 1325/1318 (-2.21 %, repeated on a second chip 40.9356 ->
+# 39.9550); 768 102.3550 -> 100.6776 at 1296/1293; 1024 194.0858 -> 192.0214 at 1293/1290. The large sizes were
+# checked because t1_plan also feeds the gx route decision against _t1_cap: no refusal appeared at either.
+MOL1_BH_512 = frozenset({"transition_b8", "ws_b8_plain", "trimul_x8", "trimul_t1w8", "trimul_t1g8",
+                         "trimul_t1_c448g2"})
 SIZE_LEVERS_MIN_TOKENS = 512
 
 
@@ -463,11 +494,16 @@ def size_levers(state_dict):
     """The levers a checkpoint's normal mode adds from `SIZE_LEVERS_MIN_TOKENS` padded tokens: `MOL1_BH_512` for Mol-1
     on Blackhole in either mode, else none. Wormhole keeps `MOL1_BH_512` in `MOL1_WH_FAST` (--fast only) so normal mode
     preserves full bf16/fp32 trunk precision. None under a harness set (TT_BIO_LEVERS) that names the whole set; one
-    that edits the mode's set (`+lever`) keeps them."""
-    if os.environ.get("TT_BIO_LEVERS", "").lstrip()[:1] not in ("", "+", "-") or _T.is_wormhole():
+    that edits the mode's set (`+lever` / `-lever`) keeps them minus any explicitly dropped with `-lever`."""
+    spec = os.environ.get("TT_BIO_LEVERS", "")
+    if spec.lstrip()[:1] not in ("", "+", "-") or _T.is_wormhole():
         return frozenset()
     widths = Trunk._pair_widths(state_dict)
-    return MOL1_BH_512 if widths and widths <= WS_NORMAL_WIDTHS and 448 in widths else frozenset()
+    base = MOL1_BH_512 if widths and widths <= WS_NORMAL_WIDTHS and 448 in widths else frozenset()
+    if base and spec.lstrip()[:1] in ("+", "-"):
+        # Honor -lever subtractions against size_levers too (+lever goes through mode_levers).
+        base = base & _T.parse_levers(spec, base)
+    return base
 
 
 def _under_size_levers(method):
@@ -544,6 +580,8 @@ def mode_levers(state_dict):
     # graded at: Mol-1 (448 and 320) takes WIDE_NORMAL in normal mode, and the trimul set graded on each chip.
     ws = WIDE_NORMAL if widths and widths <= WS_NORMAL_WIDTHS and not v2 else frozenset()
     m1 = (MOL1_WH if wh else MOL1_BH) if ws and 448 in widths else frozenset()
+    # MOL1_BH_L3 is graded in normal mode only, so --fast keeps the set it already ships until it has its own grade.
+    m1n = (m1 | MOL1_BH_L3) - MOL1_BH_L3_DROP if m1 and not wh else m1
     wh_both = TRIATT_LN | DIT_MM_WH | TRIATT_Q10_WH | X8_WH | APB_SDPA_WH | PWA_HEADS_WH if v2 and wh else frozenset()
     wh_v2 = WS_FAST | TRIATT_LN_B8_FAST | GIN_W8_FAST | T1W8_FAST | OPM_B8CFG_FAST | WH_PAIR_FAST | WH_V2_FAST
     fast = WH_FAST_LEVERS | wh_both | (wh_v2 if v2 else frozenset()) if wh else FAST_LEVERS | (BH_V2_FAST | APB_BH_FAST if v2 else frozenset())
@@ -551,7 +589,7 @@ def mode_levers(state_dict):
         fast = NORMAL_LEVERS | ws | m1 | (MOL1_WH_FAST if wh else MOL1_BH_FAST)
     return _T.model_levers((NORMAL_LEVERS | T2_TAIL | WS_CHAIN | QSPLIT_NORMAL | BRES_NORMAL | TRIATT_LN | WS_RESID_NORMAL | T1_PSIG | TRIATT_K1
                             | (WH_V2_NORMAL | WH_PAIR_NORMAL if wh else BH_V2_NORMAL | BH_PAIR_NORMAL) if v2 else NORMAL_LEVERS | ws)
-                           - (BH_NORMAL_DROP if v2 and not wh else frozenset()) | wh_both | m1,
+                           - (BH_NORMAL_DROP if v2 and not wh else frozenset()) | wh_both | m1n,
                            fast | SHOIST_FAST | DIT_SEAM_FAST | T1_PSIG | TRIATT_K1 if v2 else fast)
 
 
