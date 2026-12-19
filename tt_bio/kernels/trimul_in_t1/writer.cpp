@@ -39,6 +39,9 @@
 #ifndef T1GMASK
 #define T1GMASK 0
 #endif
+#ifndef T1WSTREAM
+#define T1WSTREAM 0
+#endif
 #include "api/dataflow/dataflow_api.h"
 #include "gather.hpp"
 #include "unit.hpp"
@@ -130,8 +133,23 @@ void kernel_main() {
 #endif
         if constexpr (NG) {
             // trimul_tail.t1_g_page: row tile (b, xt*32 + il, yt), channel tile n.
-            uint32_t page = ((b * S + xt * 32 + h * IL) * St + yt) * NTGT + N0;
+            const uint32_t page0 = ((b * S + xt * 32 + h * IL) * St + yt) * NTGT + N0;
             const uint32_t tg = get_tile_size(go_cb);    // bf16, or bfp8 under trimul_t1g8
+#if T1WSTREAM
+            constexpr uint32_t GSBW = NG % 4 == 0 ? 4 : (NG % 2 == 0 ? 2 : 1);
+            for (uint32_t n0 = 0; n0 < NG; n0 += GSBW) {
+                uint32_t page = page0 + n0;
+                for (uint32_t il = 0; il < IL; ++il, page += St * NTGT) {
+                    cb_wait_front(go_cb, GSBW);
+                    uint32_t r = get_read_ptr(go_cb);
+                    for (uint32_t n = 0; n < GSBW; ++n, r += tg)
+                        if constexpr (!(ABL & 64) && !(ABL & 8192)) noc_async_write_page(page + n, og, r);
+                    noc_async_writes_flushed();
+                    cb_pop_front(go_cb, GSBW);
+                }
+            }
+#else
+            uint32_t page = page0;
             for (uint32_t il = 0; il < IL; ++il, page += St * NTGT) {
                 cb_wait_front(go_cb, NG);
                 uint32_t r = get_read_ptr(go_cb);
@@ -140,6 +158,7 @@ void kernel_main() {
                 noc_async_writes_flushed();
                 cb_pop_front(go_cb, NG);
             }
+#endif
         }
 #if T1GMASK
 #if !(T1SPLIT && defined(T1_Q_ORDER) && T1_Q_ORDER == 1)

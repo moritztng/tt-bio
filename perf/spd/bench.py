@@ -126,6 +126,7 @@ def _reach():
     if t1 is not None and any(t1.T1_STATS):
         out["trimul_t1"] = list(t1.T1_STATS)
         out["trimul_t1_why"] = dict(t1.T1_WHY)
+        out["trimul_t1_ws"] = list(t1.T1_WS_STATS)
     return out
 
 

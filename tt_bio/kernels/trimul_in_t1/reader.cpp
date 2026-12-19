@@ -70,6 +70,9 @@
 #ifndef T1GMASK
 #define T1GMASK 0
 #endif
+#ifndef T1WSTREAM
+#define T1WSTREAM 0
+#endif
 #include "api/dataflow/dataflow_api.h"
 #include "unit.hpp"
 #if T1MCAST
@@ -178,27 +181,39 @@ void kernel_main() {
         for (uint32_t i = 0; i < 1024; ++i) p[i] = EPS;
         cb_push_back(eps_cb, 1);
     }
+#if !T1WSTREAM
     cb_reserve_back(w_cb, 2 * QN * Kt);
+#endif
     cb_reserve_back(gamma_cb, Kt);
     cb_reserve_back(beta_cb, Kt);
+#if !T1WSTREAM
     if constexpr (NG) cb_reserve_back(wo_cb, Kt * NG);
+#endif
 #if T1MCAST
     constexpr uint32_t MC = (T1SPLIT ? 9 : 7) + T1STATS;   // weight_mcast.hpp's common args
     const bool sender = get_arg_val<uint32_t>(2);
+#if T1WSTREAM
+    const uint32_t row_py = get_arg_val<uint32_t>(4);
+#endif
     if (sender) {
 #endif
-    uint32_t w = get_write_ptr(w_cb);
+    uint32_t w;
+#if !T1WSTREAM
+    w = get_write_ptr(w_cb);
     for (uint32_t t = Q0 * Kt; t < (Q0 + QN) * Kt; ++t, w += wtb) noc_async_read_page(t, wp, w);
     for (uint32_t t = Q0 * Kt; t < (Q0 + QN) * Kt; ++t, w += wtb) noc_async_read_page(t, wg, w);
+#endif
     w = get_write_ptr(gamma_cb);
     for (uint32_t t = 0; t < Kt; ++t, w += gtb) noc_async_read_page(t, gm, w);
     w = get_write_ptr(beta_cb);
     for (uint32_t t = 0; t < Kt; ++t, w += gtb) noc_async_read_page(t, bt, w);
+#if !T1WSTREAM
     if constexpr (NG) {
         w = get_write_ptr(wo_cb);
         for (uint32_t k = 0; k < Kt; ++k)
             for (uint32_t n = N0; n < N0 + NG; ++n, w += otb) noc_async_read_page(k * NTGT + n, wo, w);
     }
+#endif
     noc_async_read_barrier();
 #if defined(T1_LN_FUSED) && (T1_LN_FUSED & 2)
     // Replicate row 0 of each bf16 gamma / beta tile across all 32 rows once on sender (before
@@ -228,18 +243,32 @@ void kernel_main() {
 #if T1MCAST
     }
     if (sender) {
+#if T1WSTREAM
+        const uint32_t addr[] = {get_write_ptr(gamma_cb), get_write_ptr(beta_cb)};
+        const uint32_t bytes[] = {Kt * gtb, Kt * gtb};
+        weight_mcast::send_row<MC>(addr, bytes, 2, row_py, 1);
+#else
         const uint32_t addr[] = {get_write_ptr(w_cb), get_write_ptr(gamma_cb), get_write_ptr(beta_cb),
                                  NG ? get_write_ptr(wo_cb) : 0};
         const uint32_t bytes[] = {2 * QN * Kt * wtb, Kt * gtb, Kt * gtb, Kt * NG * otb};
         weight_mcast::send<MC>(addr, bytes, NG ? 4 : 3);
+#endif
     } else {
+#if T1WSTREAM
+        weight_mcast::receive_row<MC>(row_py, 1);
+#else
         weight_mcast::receive<MC>();
+#endif
     }
 #endif
+#if !T1WSTREAM
     cb_push_back(w_cb, 2 * QN * Kt);
+#endif
     cb_push_back(gamma_cb, Kt);
     cb_push_back(beta_cb, Kt);
+#if !T1WSTREAM
     if constexpr (NG) cb_push_back(wo_cb, Kt * NG);
+#endif
 #if T1SPLIT
 #if defined(T1_DIRECT_L1_A) && defined(T1_Q_ORDER) && T1_Q_ORDER == 1
     // Even qi all route to `a` (L1 direct), so reader never uses c_25 staging.
@@ -300,6 +329,120 @@ void kernel_main() {
     uint32_t pre = 0;   // barriers of unit u already read
     [[maybe_unused]] uint32_t last_mk_page = ~0u;
 
+#if T1WSTREAM
+    constexpr uint32_t GSBW = NG % 4 == 0 ? 4 : (NG % 2 == 0 ? 2 : 1);
+    const uint32_t max_nunits = get_arg_val<uint32_t>(2 + T1MCAST);
+    uint32_t mcast_seq = 2;
+    auto stream_wo = [&](uint32_t n0, bool active) {
+        if (active) cb_reserve_back(wo_cb, Kt * GSBW);
+        const uint32_t dst = get_write_ptr(wo_cb);
+#if T1MCAST
+        if (sender) {
+            uint32_t p = dst;
+            for (uint32_t k = 0; k < Kt; ++k)
+                for (uint32_t n = 0; n < GSBW; ++n, p += otb)
+                    noc_async_read_page(k * NTGT + N0 + n0 + n, wo, p);
+            noc_async_read_barrier();
+            const uint32_t b = Kt * GSBW * otb;
+            weight_mcast::send_row<MC>(&dst, &b, 1, row_py, mcast_seq++);
+        } else {
+            weight_mcast::receive_row<MC>(row_py, mcast_seq++);
+        }
+#else
+        if (active) {
+            uint32_t p = dst;
+            for (uint32_t k = 0; k < Kt; ++k)
+                for (uint32_t n = 0; n < GSBW; ++n, p += otb)
+                    noc_async_read_page(k * NTGT + N0 + n0 + n, wo, p);
+            noc_async_read_barrier();
+        }
+#endif
+        if (active) cb_push_back(wo_cb, Kt * GSBW);
+    };
+    auto stream_q = [&](uint32_t qi, bool active) {
+        const uint32_t q = map_q(qi);
+        if (active) cb_reserve_back(w_cb, 2 * Kt);
+        const uint32_t dst = get_write_ptr(w_cb);
+#if T1MCAST
+        if (sender) {
+            uint32_t p = dst;
+            for (uint32_t t = (Q0 + q) * Kt; t < (Q0 + q + 1) * Kt; ++t, p += wtb) noc_async_read_page(t, wp, p);
+            for (uint32_t t = (Q0 + q) * Kt; t < (Q0 + q + 1) * Kt; ++t, p += wtb) noc_async_read_page(t, wg, p);
+            noc_async_read_barrier();
+            const uint32_t b = 2 * Kt * wtb;
+            weight_mcast::send_row<MC>(&dst, &b, 1, row_py, mcast_seq++);
+        } else {
+            weight_mcast::receive_row<MC>(row_py, mcast_seq++);
+        }
+#else
+        if (active) {
+            uint32_t p = dst;
+            for (uint32_t t = (Q0 + q) * Kt; t < (Q0 + q + 1) * Kt; ++t, p += wtb) noc_async_read_page(t, wp, p);
+            for (uint32_t t = (Q0 + q) * Kt; t < (Q0 + q + 1) * Kt; ++t, p += wtb) noc_async_read_page(t, wg, p);
+            noc_async_read_barrier();
+        }
+#endif
+        if (active) cb_push_back(w_cb, 2 * Kt);
+    };
+    for (uint32_t ui = 0; ui < max_nunits; ++ui) {
+        const bool active = ui < nunits;
+        const uint32_t u = u0 + (active ? ui : 0) * USTRIDE;
+        [[maybe_unused]] const auto [b, xt, h, yt] = t1_unit::decode<St, H, PAIR>(u);
+        if (active) {
+            read_rows(z_page(u), 0, IL);
+            if constexpr (MASK) {
+                const uint32_t scratch = get_write_ptr(mscratch_cb);
+                noc_async_read_page((b * St + xt) * St + yt, mk, scratch);
+                noc_async_read_barrier();
+                cb_reserve_back(m_cb, IL);
+                uint32_t d = get_write_ptr(m_cb);
+                volatile tt_l1_ptr uint32_t* src = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scratch);
+                for (uint32_t il = h * IL; il < h * IL + IL; ++il, d += gtb) {
+                    volatile tt_l1_ptr uint32_t* dst = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(d);
+                    const uint32_t s0 = (((il >> 4) * 2) * 256 + (il & 15) * 16) / 2;
+                    for (uint32_t k = 0; k < 8; ++k) {
+                        dst[k] = src[s0 + k];
+                        dst[128 + k] = src[s0 + 128 + k];
+                    }
+                }
+                cb_push_back(m_cb, IL);
+            }
+#if T1SPLIT
+            if constexpr (T1GMASK) {
+                const uint32_t scratch = get_write_ptr(mscratch_cb);
+                const uint32_t mk_pg = (b * St + xt) * St + yt;
+                if (mk_pg != last_mk_page) {
+                    noc_async_read_page(mk_pg, mk, scratch);
+                    noc_async_read_barrier();
+                    last_mk_page = mk_pg;
+                }
+                gather.mask(scratch, h * IL);
+            }
+#endif
+        } else if (ui == nunits && nunits > 0) {
+            // Wait until this core's compute has popped its last unit's streamed weights before sender overwrites L1.
+            cb_reserve_back(w_cb, 4 * Kt);
+            if constexpr (NG) cb_reserve_back(wo_cb, 2 * Kt * GSBW);
+        }
+        if constexpr (NG) {
+            for (uint32_t n0 = 0; n0 < NG; n0 += GSBW) stream_wo(n0, active);
+        }
+        stream_q(0, active);
+        const uint32_t cube = xt * St + yt;
+        for (uint32_t qi = 0; qi < QN; ++qi) {
+            if (qi + 1 < QN) stream_q(qi + 1, active);
+#if T1SPLIT
+            if (active && !(qi & 1u)) {
+                const uint32_t q = Q0 + map_q(qi);
+                using R = t1_q::Route<2 * CT, Q0, QN>;
+                const uint32_t pg = (b * R::CT + R::ch(q)) * 32 * St * St + cube;
+                if (R::is_a(q)) gather.tile(tt::CBIndex::c_21, oa, pg, h * IL, St * St, qi / 2, true);
+                else gather.tile(tt::CBIndex::c_21, ob, pg, h * IL, St * St, qi / 2);
+            }
+#endif
+        }
+    }
+#else
     for (uint32_t ui = 0; ui < nunits; ++ui) {
         const uint32_t u = u0 + ui * USTRIDE;
         [[maybe_unused]] const auto [b, xt, h, yt] = t1_unit::decode<St, H, PAIR>(u);   // the mask's and the gather's
@@ -364,6 +507,7 @@ void kernel_main() {
         }
 #endif
     }
+#endif
 #if T1SPLIT
     gather.fini();
     noc_async_write_barrier();
