@@ -30,6 +30,10 @@ DEADLINE="${DEADLINE:-$(( $(date +%s) + WINDOW_S - 90 ))}"
 room() { [ $(( DEADLINE - $(date +%s) )) -ge "$1" ]; }
 echo "$(stamp) === tokblock run2 start host=$(hostname) card=$CARD tree=$(cat "$ROOT/TREE_SHA" 2>/dev/null) ==="
 
+# The stack's kernel must have passed its device parity probe (end of Run 1) before anything is timed.
+PROBE_OK="$(dirname "$ROOT")/run1/probe_post_rms.done"
+if [ ! -f "$PROBE_OK" ]; then echo "$(stamp) [abort] no $PROBE_OK: post_rms kernel not verified"; exit 3; fi
+
 V6_TOK="+tok_exact_clean,+tok_cond_bcast,+tok_qkvg_packed,+tok_attn_mask_fused,+tok_rms_adaln_packed,+tok_min_mm_f16,+tok_mm2d"
 V6="+pair_block_lofi,+trimul_t2pk,+trimul_t2_psig,+trimul_ln_fused,+trimul_t1b8_near,+trimul_t1_lofi,${V6_TOK}"
 FAIR128=(--spec "$SPEC128" --weights "$W" --part "$PART" --batches 3 --shared-box --max-foreign-cores 64 --quiet-timeout 0)
