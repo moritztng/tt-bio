@@ -182,7 +182,8 @@ def _sdpa_bf16(q, k, v, attn_mask, scale):
     return ctx
 
 C_Z = 256  # pair channels
-from .token_axis import bounded_rows as _bounded_rows, bucket_multiple as _bucket_multiple, pad_amount
+from .token_axis import (bounded_rows as _bounded_rows, bucket_multiple as _bucket_multiple,
+                         pad_amount, pad_poison as _pad_poison)
 
 # token-dim tile bucket for the folding trunk (pads + masks + slices), from the fleet value.
 PAD_MULTIPLE = _bucket_multiple("esmfold2")
@@ -2210,8 +2211,9 @@ class StructureHead(TorchWrapper):
         ], dim=-1)
         if Na > N:
             p = Na - N
-            atom_feats = F.pad(atom_feats, (0, 0, 0, p))
-            ref_pos = F.pad(ref_pos, (0, 0, 0, p))
+            pv = _pad_poison()
+            atom_feats = F.pad(atom_feats, (0, 0, 0, p), value=pv)
+            ref_pos = F.pad(ref_pos, (0, 0, 0, p), value=pv)
             ref_space_uid = F.pad(ref_space_uid, (0, p))
             ref_mask = F.pad(ref_mask, (0, p), value=False)
             tok_idx = F.pad(tok_idx, (0, p), value=0)
@@ -2262,7 +2264,7 @@ class StructureHead(TorchWrapper):
             r_noisy = x_noisy / denom[:, None, None]
             r_input = torch.cat([r_noisy, torch.zeros_like(r_noisy)], dim=-1)  # [B,N,6]
             if Na > N:
-                r_input = F.pad(r_input, (0, 0, 0, Na - N))
+                r_input = F.pad(r_input, (0, 0, 0, Na - N), value=_pad_poison())
             r_update = self._step(n_raw, r_input.float())
             if Na > N:
                 r_update = r_update[:, :N, :]

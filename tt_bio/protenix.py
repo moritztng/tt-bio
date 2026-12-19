@@ -2141,7 +2141,7 @@ class DiffusionModule(_KeyedWeights):
         N = cond["c_l"].shape[0]; NT = s_inputs.shape[0]
         N_real = int(x_noisy.shape[1])
         if N > N_real:
-            x_noisy = F.pad(x_noisy, (0, 0, 0, N - N_real))
+            x_noisy = F.pad(x_noisy, (0, 0, 0, N - N_real), value=_pad_poison())
         T = self._up
         E = "atom_attention_encoder."
         mt = cond["mask_trunked"].float()
@@ -2351,13 +2351,13 @@ class DiffusionModule(_KeyedWeights):
         def inputs(k):
             R, tr, eps, t_hat, sigma_t, eta = draw(k)
             if pad:
-                eps = F.pad(eps, (0, 0, 0, pad))
+                eps = F.pad(eps, (0, 0, 0, pad), value=_pad_poison())
             sc = edm_step_scalars(t_hat, sigma_t, self.SIGMA_DATA, float(eta))
             fou = self._fourier(torch.tensor([t_hat], dtype=torch.float32))
             return ([host(torch.tensor(v, dtype=torch.float64).reshape(1, 1, 1)) for v in sc],
                     host(fou, self.dtype), host(R), host(tr), host(eps))
 
-        x_dev = up(F.pad(x, (0, 0, 0, pad)) if pad else x)
+        x_dev = up(F.pad(x, (0, 0, 0, pad), value=_pad_poison()) if pad else x)
         mrow_h = torch.zeros(M, 1, N)
         mrow_h[:, :, :N_real] = 1.0 / N_real
         mrow = up(mrow_h)
@@ -3057,7 +3057,7 @@ class ConfidenceHead:
         N = s_trunk.shape[0]
         Np = int(z_base_dev.shape[1])
         s_t_h = F.layer_norm(torch.clamp(s_trunk, -512, 512), (self._c_s,)) * self._g("input_strunk_ln.weight") + self._bias("input_strunk_ln.bias")
-        s_t_in = F.pad(s_t_h, (0, 0, 0, Np - N)) if Np > N else s_t_h
+        s_t_in = F.pad(s_t_h, (0, 0, 0, Np - N), value=_pad_poison()) if Np > N else s_t_h
         s_t = ttnn.from_torch(s_t_in.unsqueeze(0).float(), layout=ttnn.TILE_LAYOUT, device=self.dev,
                               dtype=ttnn.float32)                         # (1,Np,c_s), fp32 like the head's track
         # Distance bins in fp32, so the bin of every pair is the host path's (the edges are bf16-exact).
@@ -3093,7 +3093,7 @@ class ConfidenceHead:
         N = int(z_trunk.shape[0])
         Np = bucketed_width(N)
         if Np > N:
-            z_base = F.pad(z_base, (0, 0, 0, Np - N, 0, Np - N))
+            z_base = F.pad(z_base, (0, 0, 0, Np - N, 0, Np - N), value=_pad_poison())
         return z_base.float().to(torch.bfloat16).contiguous()
 
     def z_base_upload(self, z_base):
@@ -3233,7 +3233,7 @@ class ConfidenceHead:
         xr = coords.float().reshape(-1, 3)[feats["distogram_rep_atom_mask"].bool()]
         dist = torch.cdist(xr, xr).reshape(1, N, N)
         if Np > N:
-            dist = torch.nn.functional.pad(dist, (0, Np - N, 0, Np - N))
+            dist = torch.nn.functional.pad(dist, (0, Np - N, 0, Np - N), value=_pad_poison())
         if isinstance(rc["z_base"], torch.Tensor):                           # held on the host
             z = _T.upload(rc["z_base"], ttnn.bfloat16, self.dev)
             self._pair_embed_rows(z, rc, dist)
@@ -4052,7 +4052,7 @@ class Protenix:
         z_trunk = hostlane.to_torch(ttnn.from_device(z_tt),
                                     lambda z: z.float().reshape(Np, Np, C_Z)[:NT, :NT])
         F = torch.nn.functional
-        relp_p = F.pad(relp, (0, 0, 0, Np - NT, 0, Np - NT)) if Np > NT else relp
+        relp_p = F.pad(relp, (0, 0, 0, Np - NT, 0, Np - NT), value=_pad_poison()) if Np > NT else relp
         # diffusion pair conditioning (once, t-independent): conditioned pair_z
         pz = self._diffusion_pair_cond(z_tt, relp_p, device=self._pz_device())
         # diffusion p_lm cache also carries the (conditioned) pair-z broadcast to atom pairs; the DiT
@@ -4060,7 +4060,7 @@ class Protenix:
         z_term, pz_cond = self._pair_z_seam(pz, Np, fi["a2t"], nb, nq, nk)
         p_lm = p_lm + z_term
         if Np > NT:
-            s_inputs_c = F.pad(s_inputs, (0, 0, 0, Np - NT))
+            s_inputs_c = F.pad(s_inputs, (0, 0, 0, Np - NT), value=_pad_poison())
             S_c = F.pad(S, (0, Np - NT))
             tok_pad_bias = torch.zeros(Np, Np)
             tok_pad_bias[:, NT:] = _T._SDPA32_PAD_MASK / (self.diffusion.DIT_HEAD_DIM ** 0.5)
