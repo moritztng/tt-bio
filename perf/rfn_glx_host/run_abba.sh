@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
 # rfn-glx-host: ABBA of the served RFD4 path on a whole, otherwise empty Galaxy.
 #   busy = every chip in CHIPS serving 336-token b4 jobs at once; quiet = chip $Q alone on the same box.
-#   trace = busy with the trunk replayed from a capture (+trunk_trace), the leading fix.
 # Usage (on the lent box, from this tree):  bash perf/rfn_glx_host/run_abba.sh <out_root> [chips] [quiet_chip]
 # Refuses to start while anything else holds a Tenstorrent device: the busy arm is the whole box or nothing.
 set -u
@@ -25,12 +24,10 @@ arm() {  # name chips pyspy-workers [TT_BIO_LEVERS]
   TT_BIO_LEVERS="${4:-}" python3 "$TREE/perf/rfn_glx_host/served_box.py" --out "$OUT" --arm "$1" --chips "$2" --pyspy "$3"
   echo "=== $(date -u +%FT%TZ) END $1 rc=$?"
 }
-# B Q T T Q B: busy vs quiet names the per-call host cost, and the traced busy arms (bracketed by both) test the
-# leading fix on the same box: a replayed trunk enqueues no per-op Python, which is the cost a busy host grows.
+# B Q Q B. No +trunk_trace arm: on WH at 336 b4 the served trunk kept a b4 and a b2 capture live, ran DRAM out
+# (TT_FATAL OOM, then a device timeout) and hung all 32 chips of .103 (12-19 15:44Z).
 arm busy_a "$CHIPS" 2
 arm quiet_a "$Q" 1
-arm trace_a "$CHIPS" 2 +trunk_trace
-arm trace_b "$CHIPS" 2 +trunk_trace
 arm quiet_b "$Q" 1
 arm busy_b "$CHIPS" 2
 echo "=== $(date -u +%FT%TZ) ABBA done"

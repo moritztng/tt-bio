@@ -137,6 +137,10 @@ def main() -> int:
             (d / "arm.json").write_text(json.dumps(result, indent=1) + "\n")
             print(d.name, json.dumps(result["summary"]), result["aiclk_busy_median"], result["load1_median"])
         return 0
+    # An arm started in the background by a non-interactive shell inherits SIGINT ignored, and so would the workers
+    # it spawns, so the stop below could not reach them. Take INT back and turn TERM into the same clean stop.
+    signal.signal(signal.SIGINT, signal.default_int_handler)
+    signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(KeyboardInterrupt()))
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", required=True, type=Path)
     ap.add_argument("--arm", required=True)

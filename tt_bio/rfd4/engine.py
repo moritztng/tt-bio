@@ -172,16 +172,12 @@ class DesignEngine:
         from tt_bio.rfd4 import sampler as _sampler
         from tt_bio.rfd4.autoencoder import RFD4AutoEncoder
         from tt_bio.rfd4.trunk import mode_levers
-        from tt_bio.tenstorrent import cleanup, get_device, trace_region_bytes, trace_region_size
+        from tt_bio.tenstorrent import get_device
 
         if "trunk_trace" in mode_levers():
-            # The trunk replays its calls, which needs a trace region reserved at open, and only the
-            # process's first open takes effect. A served worker opens its chip at startup, before it
-            # knows the model, so a chip already open without the region is closed and reopened with
-            # it, as the worker does for Protenix and OpenFold3. Without this the lever stayed eager on
-            # every served RFD4 design and only reached harnesses that built the engine first.
-            if trace_region_size() < trace_region_bytes("rfd4"):
-                cleanup()
+            # The trunk replays its calls, which needs a trace region reserved at open, and the
+            # device is opened by whoever asks first -- here the autoencoder below. Only the
+            # process's first open takes effect, so the capture has to be named before it.
             get_device(trace="rfd4")
         path = _resolve_weights(weights)
         state, config = _network.load_checkpoint(path, adapter=adapter)

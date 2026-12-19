@@ -26,8 +26,10 @@ done
 chips=$(echo "${chips#,}" | tr ',' '\n' | sort -n | paste -sd,)
 quiet=${chips%%,*}
 log "ABBA start chips=$chips quiet=$quiet"
-# Own process group, so the 100 min cap SIGINTs the harness and its workers (they close their chips on SIGINT).
+# Own process group, so the 100 min cap reaches the harness and its workers.
 setsid bash "$HERE/run_abba.sh" "$OUT" "$chips" "$quiet" & A=$!
-( sleep 6000; kill -INT -- -"$A" 2>/dev/null && log "100 min cap: SIGINT to the ABBA" ) & W=$!
+# TERM, not INT: the ABBA is a background job of this non-interactive shell, so it and its arms start with SIGINT
+# ignored (12-19: an INT reached nothing). served_box turns TERM into a clean stop that closes its workers' chips.
+( sleep 6000; kill -TERM -- -"$A" 2>/dev/null && log "100 min cap: SIGTERM to the ABBA" ) & W=$!
 wait "$A"; rc=$?; kill "$W" 2>/dev/null
 log "ABBA end rc=$rc"
