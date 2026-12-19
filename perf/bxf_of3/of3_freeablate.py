@@ -115,13 +115,27 @@ def main():
            "size": a.size, "target": a.target, "blocks": len(blocks), "arms": {}}
     run_timed("cold")
 
-    # control first and LAST: a drift check that costs one fold and makes every delta auditable
-    for arm in ("control", "all4", "trimul", "triatt", "control2"):
-        n_free = set_arm("control" if arm == "control2" else arm)
-        runs = [run_timed(f"{arm}.{i}") for i in range(a.reps)]
-        med = statistics.median(r["fold_s"] for r in runs)
-        res["arms"][arm] = {"n_free_sites": n_free, "median_fold_s": round(med, 4), "runs": runs}
-        print(f"=== {arm}: median fold {med:.4f}s over {a.reps} ({n_free} sites freed)", flush=True)
+    # ARMS ARE INTERLEAVED, NOT BLOCKED. The first version of this ran each arm as a block of
+    # `reps` folds, and on a box whose load fell 35 -> 28 during the run that produced an
+    # IMPOSSIBLE ordering: freeing trimul alone (5.362 s) beat freeing all four (5.581 s). Freeing
+    # more work cannot cost more, so the drift was larger than the effect, and every blocked delta
+    # was unreadable. Round-robin instead: within one rep each arm sees the same box, so drift hits
+    # all arms equally and cancels in the difference. `control` and `control2` sit first and last
+    # inside each rep, so their gap measures the residual drift ACROSS one rep rather than across
+    # the whole run. Re-stubbing per fold is just attribute assignment and costs nothing.
+    ORDER = ("control", "all4", "trimul", "triatt", "control2")
+    runs = {k: [] for k in ORDER}
+    sites = {}
+    for i in range(a.reps):
+        for arm in ORDER:
+            sites[arm] = set_arm("control" if arm == "control2" else arm)
+            runs[arm].append(run_timed(f"rep{i}.{arm}"))
+    for arm in ORDER:
+        med = statistics.median(r["fold_s"] for r in runs[arm])
+        res["arms"][arm] = {"n_free_sites": sites[arm], "median_fold_s": round(med, 4),
+                            "runs": runs[arm]}
+        print(f"=== {arm}: median fold {med:.4f}s over {a.reps} ({sites[arm]} sites freed)",
+              flush=True)
 
     c1 = res["arms"]["control"]["median_fold_s"]
     c2 = res["arms"]["control2"]["median_fold_s"]
@@ -135,11 +149,21 @@ def main():
     a.out.parent.mkdir(parents=True, exist_ok=True)
     a.out.write_text(json.dumps(res, indent=2))
 
-    print(f"\ncontrol {base:.4f}s (drift {res['control_drift_s']:+.4f}s over the run)")
+    a4 = res["arms"]["all4"]["cost_s"]
+    tm, ta = res["arms"]["trimul"]["cost_s"], res["arms"]["triatt"]["cost_s"]
+    bad = [n for n, v in (("trimul", tm), ("triatt", ta)) if v > a4 + 1e-9]
+    res["additivity_ok"] = not bad
+    res["superadditive_gap_s"] = round(a4 - (tm + ta), 4)
+
+    print(f"\ncontrol {base:.4f}s (drift {res['control_drift_s']:+.4f}s within a rep)")
     for arm in ("all4", "trimul", "triatt"):
         r = res["arms"][arm]
         print(f"  {arm:8s} free -> {r['median_fold_s']:.4f}s  COSTS {r['cost_s']:+.4f}s "
               f"= {r['pct_of_fold']:.2f}% of the fold")
+    print(f"  all4 - (trimul + triatt) = {res['superadditive_gap_s']:+.4f}s")
+    if bad:
+        print(f"  NOT READABLE: {', '.join(bad)} alone 'costs' more than all four freed, which is "
+              f"impossible for additive work -- noise still exceeds the effect.")
     print(f"\nwrote {a.out}")
 
 
