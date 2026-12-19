@@ -74,10 +74,22 @@ READ_ROT = True
 FORCE_SPLIT = "auto_l1"
 #: A/B switch for the a-resident, b-column-streamed kernel under `auto_l1` (bit-exact, overlaps b DRAM with FPU).
 RES_A = True
+def _parse_whole_ch(v: str) -> bool | int | tuple[int, int]:
+    v = v.strip().lower()
+    if not v or v in ("0", "false", "no", "off"):
+        return False
+    if v in ("1", "true", "yes", "on"):
+        return True
+    if "," in v:
+        a, b = v.split(",", 1)
+        return (int(a), int(b))
+    return int(v)
+
+
 #: Whole-channel multi-channel batched kernel for small shapes (<= WHOLE_CH_MAX_TILES per channel, e.g. 128/256 tokens).
 #: Bit-exact: loads K channels behind one read barrier, hoists TA transpose across all K channels, drains K_WR channels per flush.
 #: False = off, True = auto K (up to 4), int = K cap, (k_cap, k_wr) tuple = explicit caps.
-WHOLE_CH: bool | int | tuple[int, int] = False
+WHOLE_CH: bool | int | tuple[int, int] = _parse_whole_ch(os.environ.get("TT_BIO_BRES_WC", ""))
 WHOLE_CH_MAX_TILES = 64
 #: L1 a core may spend on CBs: b depth * kt * nt + a A_DEPTH * kt (+ kt bf16 staged for transpose_a) + out 2 * nt tiles.
 L1_BUDGET = 1200 * 1024

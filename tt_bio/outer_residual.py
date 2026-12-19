@@ -28,6 +28,7 @@ import ttnn
 
 from . import core_split
 from . import ops as _ops
+from .envflags import env_flag
 
 KERNEL_DIR = Path(__file__).resolve().parent / "kernels" / "outer_residual"
 Z_CB, I_CB, J_CB, OUT_CB, LO_CB = 0, 1, 2, 16, 17
@@ -41,7 +42,7 @@ DM = 0
 DEPTH = 2
 # The writer releases a group when its writes have left the core, not when DRAM has acknowledged them (writer.cpp
 # OR_WFL). Bit-identical. Off until measured.
-WRITE_FLUSH = False
+WRITE_FLUSH = env_flag("TT_BIO_OR_WFL", False)
 # pj as [B, n, C] tiles, read a block of 32 rows at a time and row i copied in L1 (kernels/outer_residual/reader.cpp
 # OR_PJT), instead of pj4 [B, n, 1, C] and two 64 B DRAM reads a work tile. Bit-identical. False: the pj4 reads (bench
 # base arm).
