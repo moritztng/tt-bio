@@ -17,10 +17,10 @@
 # cell anywhere says which seed that draw actually is. An all-large matrix says the draws are not
 # any of these seeds and the defect is real.
 set -u
-CHIP=$1 MODE=$2 TREE=$3
+CHIP=$1 MODE=$2 TREE=$3; SPEC=${4:-}
 WT=/home/ttuser/bxf/bxf-of3
 PY=/home/ttuser/bzg/env/bin/python3
-O=$WT/artifacts/bxf-of3/seedmatch/$MODE-c$CHIP; mkdir -p "$O"; L=$O/lane.log
+O=$WT/artifacts/bxf-of3/seedmatch/$MODE-c$CHIP${SPEC:+-}${SPEC//[^a-zA-Z0-9]/_}; mkdir -p "$O"; L=$O/lane.log
 LK=/tmp/bxf-of3-chip$CHIP.lock
 exec 9>"$LK"
 flock -n 9 || { echo "$(date -u +%FT%TZ) REFUSED: chip $CHIP already has a lane" >> "$L"; exit 7; }
@@ -28,10 +28,16 @@ export TT_VISIBLE_DEVICES=$CHIP TT_BIO_LEASE_CARDS=$CHIP TT_BIO_LEASE_HOLDER=wor
 export TT_BIO_CACHE=/home/ttuser/bzg/cache BOLTZ_CACHE=/home/ttuser/bzg/cache
 export TT_METAL_CACHE=$WT/.metal-cache-c$CHIP OMP_NUM_THREADS=8 MKL_NUM_THREADS=8
 unset OF3_ATOM_PAD_NP OF3_ATOM_BUCKET OF3_MSA_ROW_BUCKET OF3_DIFFUSION_TRACE
-export TT_BIO_LEVERS=""
+export TT_BIO_LEVERS="$SPEC"
+if [ -n "$SPEC" ]; then
+  cd "$TREE" || exit 3
+  PYTHONPATH=$TREE $PY "$WT/perf/bxf_of3/lever_resolve.py" openfold3 "$MODE" "$SPEC" >> "$L" 2>&1
+  rc=$?   # before any command substitution (rc_lint 1219n)
+  [ $rc -ne 0 ] && { echo "$(date -u +%FT%TZ) STOP spec is not an ablation rc=$rc" >> "$L"; exit 5; }
+fi
 [ "$MODE" = fast ] && F=--fast || F=
 aiclk() { for n in $(seq 0 31); do printf "%s=%s " "$n" "$(cat /sys/class/tenstorrent/tenstorrent\!$n/tt_aiclk 2>/dev/null || echo ?)"; done; }
-echo "$(date -u +%FT%TZ) chip $CHIP (UMD) stock $MODE aiclk_start $(aiclk)" >> "$L"
+echo "$(date -u +%FT%TZ) chip $CHIP (UMD) spec=${SPEC:-stock} $MODE aiclk_start $(aiclk)" >> "$L"
 run() { # <tag> <seed> <samples>
   echo "$(date -u +%FT%TZ) start $1 seed=$2 samples=$3" >> "$L"
   ( cd "$TREE" && PYTHONPATH=$TREE timeout 3600 $PY $WT/perf/bxf_of3/of3_solo_fold.py --tree "$TREE" $F \
@@ -67,6 +73,28 @@ for i, d in enumerate(draws):
         mx = float((xs - xd).norm(dim=-1).max())
         row += "%12s" % ("BIT-EXACT" if mx == 0.0 else "%.4f" % kabsch_rmsd(xs, xd))
     print(row)
+best = {}
+for i, d in enumerate(draws):
+    xd, _ = read_cif_atoms(d)
+    cand = []
+    for s_, files in solo.items():
+        if files:
+            xs, _ = read_cif_atoms(files[0])
+            if xs.shape == xd.shape:
+                cand.append((float(kabsch_rmsd(xs, xd)), s_))
+    if cand:
+        best[i] = min(cand)
+print("")
+print("MATCHED SET -- each draw against the solo seed it actually is:")
+for i in sorted(best):
+    v, s_ = best[i]
+    print("  draw%d -> seed%d  %.4f A" % (i, s_, v))
+vals = [v for v, _ in best.values()]
+seeds = [s_ for _, s_ in best.values()]
+if vals:
+    print("  n=%d  mean %.4f A  max %.4f A  spread %.4f A  seeds %s%s"
+          % (len(vals), sum(vals) / len(vals), max(vals), max(vals) - min(vals), sorted(seeds),
+             "" if len(set(seeds)) == len(seeds) else "  WARNING two draws matched one seed"))
 print("\nsolo-vs-solo (how far apart different seeds are, the scale of 'a different draw'):")
 for a, b in itertools.combinations(solo, 2):
     if solo[a] and solo[b]:
