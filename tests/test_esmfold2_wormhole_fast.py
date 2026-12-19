@@ -90,7 +90,9 @@ def test_mode_sets_per_arch(monkeypatch, wormhole):
     # The fused token-DiT attention passed the fast bar on both archs (dsg, bqkg) and the normal bar on both (bqng,
     # wqng); its hoisted conditioning (dsq2) on Wormhole only.
     assert "dit_qkvf" in fast_set and "dit_qkvf" in normal_set
-    assert "dit_shoist" in fast_set and "dit_shoist" not in normal_set
+    # dit_shoist is Wormhole-only: on Blackhole its static CBs clash with the dit_act_l1 placement and
+    # throw inside the sampler on a 512-residue fold (artifacts/bxf-esmf/land/bisect.log).
+    assert ("dit_shoist" in fast_set) is wormhole and "dit_shoist" not in normal_set
     assert ("trunk_hifi2" in fast_set) is wormhole and "trunk_hifi2" not in normal_set
     # ef2_atom_rope is an exact permutation matmul and atom_l1 is placement only, so both ride every set on
     # both archs (_WH_EXTRA, _BH_EXTRA).
@@ -100,9 +102,8 @@ def test_mode_sets_per_arch(monkeypatch, wormhole):
     # the normal bar on both (512 pose median 2.487 A against 1.859 A; full pLDDT -0.0089, CI [-0.0130,
     # -0.0049], bar 0.005), with two repair subsets failing four more legs. So it is fast-only, and Blackhole
     # --normal keeps the string main folds today.
-    bh_fast_only = ("ef2_dev_pair_state", "ef2_dev_lm_dropout", "ws_lut2", "trimul_bres_hifi2",
-                    "trimul_t1b8", "trimul_t1b8_il16", "ef2_conf_flat", "trimul_t2_psig", "trimul_sig_lut2",
-                    "dit_w8", "dit_hifi2", "adaln_at", "dit_gres", "dit_gres_n3", "dit_gres_m2", "dit_shoist_mm")
+    bh_fast_only = ("ef2_dev_pair_state", "ef2_dev_lm_dropout", "ef2_conf_flat", "trimul_t2_psig",
+                    "trimul_sig_lut2")
     assert all((n in fast_set) is not wormhole for n in bh_fast_only)
     assert all(n not in normal_set for n in bh_fast_only)
     # trimul_t2m lost to plain T2 once trimul_bres fed the tail (wtm) and rides no set.

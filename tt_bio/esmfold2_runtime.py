@@ -2071,19 +2071,20 @@ _BH_EXTRA = "+ef2_atom_rope+atom_l1+ef2_keep_mul+ef2_conf_rm"
 #     (its g0 leg took a SIGBUS at 52 of 55 reps, so one complex pairs 2 seeds instead of 5; 11 complexes stand.)
 # In-fold screen on the graded stack: 5.712 -> 5.543 s (-0.169 s) at 1350 MHz, inside that loaded box's
 # leg-to-leg drift, so the benchlocked A-B-B-A rate cell is what confirms the second.
-# The trunk/diffusion group below had nowhere to live before this split and so never reached either mode on
-# Blackhole. adaln_at is the one that pays in the real fold: the wave-12 ablation priced the 6-lever DiT group
-# on an UNTRACED draw and read every one of them a winner, but the fold runs the draw traced and the group as a
-# group LOSES 0.265 s there, while adaln_at alone wins 0.70 s (dit_mmgate is worth nothing in-fold).
-# dit_gres (with dit_gres_n3, dit_gres_m2) and dit_shoist_mm pay on top of adaln_at; dit_mmgate does not and
-# is left out. Galaxy .33 chip 18, ESMFold2-Fast --fast 512 aa, warm median of 4, AICLK 1318-1350 in-fold:
-# against a 5.672/5.394 s base bracket the group reads 4.707 s with adaln_at alone, 4.391 s with the gres
-# three, and against a 7.054 s base arm in the next (more loaded) session 4.993 s and 4.662 s with
-# dit_shoist_mm on top. Same ordering in --normal, so both modes take the same five.
+# The DiT group that `wk/bxf-esmf` graded is NOT here, and that is measured, not an oversight. `dit_shoist`
+# hoists the diffusion transformer's conditioning, and on this tree its static circular buffers clash with
+# the `dit_act_l1` placement the pair-bias attention makes today: "Statically allocated circular buffers in
+# program 241 clash with L1 buffers", thrown inside the sampler on a 512-residue fold. A one-out bisect
+# (qb2 card 1, artifacts/bxf-esmf/land/bisect.log) found it is the only name that does this: dropping
+# `dit_shoist` folds, dropping any other single name still throws. The graded branch hid the clash behind
+# `ef2_bh_knobs`, a block of module globals that only exists with its kernel work.
+# Without the hoist the other seven (`adaln_at`, `dit_gres`, `dit_gres_n3`, `dit_gres_m2`, `dit_shoist_mm`,
+# `dit_w8`, `dit_hifi2`) do nothing: A-B-C-C-B-A on qb2 card 1, warm median of 4, AICLK 1325-1350 in-fold,
+# reads 4.614 / 4.654 s with them and 4.588 / 4.597 s without, on the same fold digest `aba4550494980265`.
+# Same bits at the same clock is not a lever, so the set does not name them.
 _BH_FAST_EXTRA = ("+ef2_dev_pair_state+ef2_dev_lm_dropout"
                   "+ws_lut2+ws_psilu+trimul_bres_hifi2+trimul_t1b8+trimul_t1b8_il16"
-                  "+ef2_conf_flat+trimul_t2_psig+trimul_sig_lut2+dit_shoist+dit_w8+dit_hifi2"
-                  "+adaln_at+dit_gres+dit_gres_n3+dit_gres_m2+dit_shoist_mm")
+                  "+ef2_conf_flat+trimul_t2_psig+trimul_sig_lut2")
 # Blackhole NORMAL takes none of these, and that is a measured verdict, not an omission. The same group was
 # armed in normal mode and graded on both accuracy sets, 11 complexes x 5 seeds x 5 samples a leg: the
 # 512-token set failed on pose (median same-seed deviation 2.487 A against a 1.859 A bar) and the full set on
