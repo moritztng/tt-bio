@@ -358,7 +358,7 @@ _TOK_MIN_MM_BH = {
     (8, 24): (4, 4, 4, 2, 2, True),     # scale (256 -> 768) fallback
     (8, 48): (4, 4, 6, 2, 2, True),     # adaln_pk (256 -> 1536) fallback
 }
-_TOK_MIN_MM_USE_BH = False
+_TOK_MIN_MM_USE_BH = env_flag("TT_BIO_TOK_MIN_MM_BH", False)
 
 
 def _tok_min_mm_linear(mod, x, w, bias=None, dtype=None, **kw):
