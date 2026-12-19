@@ -7,6 +7,7 @@ B=/home/ttuser/bxf; T=$B/bxf-hostlap; PY=/home/ttuser/bzg/env/bin/python3
 O=$T/artifacts/bxf-hostlap/census; mkdir -p $O; L=$O/lane-c$CHIP.log
 export TT_VISIBLE_DEVICES=$CHIP TT_BIO_LEASE_CARDS=$CHIP TT_BIO_LEASE_HOLDER=worker:bxf-hostlap
 export TT_BIO_CACHE=/home/ttuser/bzg/cache BOLTZ_CACHE=/home/ttuser/bzg/cache
+export TT_BIO_OPENDDE_V2=${TT_BIO_OPENDDE_V2:-/home/ttuser/bxf/drop/opendde_v2_rc_bf16.pt}  # weights not public, staged by bxf-ddev2
 export TT_METAL_CACHE=$T/.metal-cache-c$CHIP PYTHONPATH=$T
 export OMP_NUM_THREADS=8 MKL_NUM_THREADS=8 OPENBLAS_NUM_THREADS=8 NUMEXPR_NUM_THREADS=8
 IN=${IN:-28VJ_512,9DBP_512,9HL2_512}
