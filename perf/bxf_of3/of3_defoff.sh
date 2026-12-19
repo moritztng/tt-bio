@@ -8,6 +8,7 @@ set -u
 CHIP=$1 MODE=$2 MAIN=$3 LAND=$4; shift 4
 WT=/home/ttuser/bxf/bxf-of3
 PY=/home/ttuser/bzg/env/bin/python3
+[ -f "$WT/perf/bxf_of3/of3_solo_fold.py" ] || { echo "REFUSED: $WT/perf/bxf_of3/of3_solo_fold.py is not on this host"; exit 2; }
 O=$WT/artifacts/bxf-of3/defoff/$MODE-c$CHIP
 mkdir -p "$O"
 export TT_VISIBLE_DEVICES=$CHIP TT_BIO_LEASE_CARDS=$CHIP TT_BIO_LEASE_HOLDER=worker:bxf-of3
@@ -22,7 +23,9 @@ for leg in m1 l1 l2 m2; do
   echo "$(date -u +%FT%TZ) start $leg tree=$T" >> "$L"
   ( cd "$T" && PYTHONPATH=$T timeout 3600 $PY $WT/perf/bxf_of3/of3_solo_fold.py --tree "$T" $F --seed 101 --data "${DATA:-/home/ttuser/bxf/spd-data}" \
       --targets "$@" --outdir "$O/$leg" ) > "$O/$leg.log" 2>&1
-  echo "$(date -u +%FT%TZ) end $leg rc=$?" >> "$L"
+  rc=$?   # captured BEFORE any command substitution: $(date) resets $? (rc_lint law 1219n)
+  echo "$(date -u +%FT%TZ) end $leg rc=$rc" >> "$L"
+  [ $rc -ne 0 ] && { echo "$(date -u +%FT%TZ) STOP $leg failed, see $O/$leg.log" >> "$L"; exit 6; }
 done
 # coordinate digest per leg per target: sha256 over the ATOM/HETATM records with the column layout kept
 for leg in m1 l1 l2 m2; do for t in "$@"; do
