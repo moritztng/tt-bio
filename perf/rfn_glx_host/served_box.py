@@ -80,17 +80,20 @@ def timeline(db: Path, run_id: str) -> list[dict]:
     rows = con.execute("SELECT worker_id, event_json, created_at FROM events WHERE run_id=? ORDER BY seq",
                        (run_id,)).fetchall()
     con.close()
-    jobs: dict[str, dict] = {}
+    # A `start` names the shard's first design and a `done` names the example, so pair them by worker: a chip
+    # worker runs one job at a time, and its `done` closes the job its last `start` opened.
+    jobs: list[dict] = []
+    open_: dict[str, dict] = {}
     for wid, ej, at in rows:
         ev = json.loads(ej)
-        name = ev.get("name") or ""
         if ev.get("event") == "start":
-            jobs[name] = {"worker": wid, "chip": ev.get("dev"), "start": at}
-        elif ev.get("event") == "done" and name in jobs:
+            open_[wid] = {"worker": wid, "chip": ev.get("dev"), "start": at}
+            jobs.append(open_[wid])
+        elif ev.get("event") == "done" and wid in open_:
             r = ev.get("row") or {}
-            jobs[name].update(done=at, status=r.get("status"), runtime_s=r.get("runtime_s"),
-                              load_s=r.get("load_s"), n=len(r.get("names") or []))
-    return sorted(jobs.values(), key=lambda j: j["start"])
+            open_.pop(wid).update(done=at, status=r.get("status"), runtime_s=r.get("runtime_s"),
+                                  load_s=r.get("load_s"), n=len(r.get("names") or []))
+    return sorted(jobs, key=lambda j: j["start"])
 
 
 def summarise(jobs: list[dict]) -> dict:
@@ -115,7 +118,25 @@ def summarise(jobs: list[dict]) -> dict:
             "gap_between_jobs_s_max": round(max(gaps), 2) if gaps else None}
 
 
+def grade(out: Path, result: dict) -> None:
+    """Fill `jobs`, `summary` and the clock/load readings of an arm from its controller DB and sampler log."""
+    result["jobs"] = jobs = timeline(out / "ctl" / "controller.sqlite3", f"{result['arm']}-timed")
+    result["summary"] = summarise(jobs)
+    clk = [r.split("\t") for r in (out / "aiclk_load.tsv").read_text().splitlines()[1:]]
+    busy = [int(v) for r in clk for v in r[2:] if v.isdigit() and int(v) > 600]
+    result["aiclk_busy_median"] = statistics.median(busy) if busy else None
+    result["aiclk_busy_min"] = min(busy) if busy else None
+    result["load1_median"] = statistics.median(float(r[1]) for r in clk) if clk else None
+
+
 def main() -> int:
+    if sys.argv[1:2] == ["--regrade"]:  # re-grade finished arms in place: --regrade <out>/<arm> ...
+        for d in map(Path, sys.argv[2:]):
+            result = json.loads((d / "arm.json").read_text())
+            grade(d, result)
+            (d / "arm.json").write_text(json.dumps(result, indent=1) + "\n")
+            print(d.name, json.dumps(result["summary"]), result["aiclk_busy_median"], result["load1_median"])
+        return 0
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", required=True, type=Path)
     ap.add_argument("--arm", required=True)
@@ -192,14 +213,7 @@ def main() -> int:
         stop.set()
         for s in spies:
             s.wait(timeout=60)
-        jobs = timeline(out / "ctl" / "controller.sqlite3", run_id)
-        result["jobs"] = jobs
-        result["summary"] = summarise(jobs)
-        clk = [r.split("\t") for r in (out / "aiclk_load.tsv").read_text().splitlines()[1:]]
-        busy = [int(v) for r in clk for v in r[2:] if v.isdigit() and int(v) > 600]
-        result["aiclk_busy_median"] = statistics.median(busy) if busy else None
-        result["aiclk_busy_min"] = min(busy) if busy else None
-        result["load1_median"] = statistics.median(float(r[1]) for r in clk) if clk else None
+        grade(out, result)
     finally:
         for p in reversed(procs):
             try:
