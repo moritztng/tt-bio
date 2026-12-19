@@ -28,9 +28,16 @@ CELL
 sweep c1_sweep336b4 900 "336 b4 standalone sweep of fc_xg / trans_dn / qkvg / out" \
   "--batch 4 --n 352 --reps 15"
 
-# c2: the same landscape at batch 1 (mt 11), where the grid is much harder to fill. Only run once
-# c1 has named the winners; the lever has to hold at both batches or it ships per-shape forks.
-sweep c2_sweep336b1 900 "336 b1 standalone sweep" \
-  "--batch 1 --n 352 --reps 20"
+# c2: c1 said grid fill is not what binds (trans_dn and out ship a 0.50-fill block that beat every
+# 0.917-fill block; fc_xg and qkvg paid for a bigger N_block). Both are the DRAM traffic term
+# blocks * kt * (mb * in0_tile + nb * in1_tile), so this sweep ranks blocks by that instead, down to
+# fill 0.25, and adds subblock, K-block and bfp8 activation/output arms on the lowest-traffic block.
+sweep c2_wide336b4 900 "336 b4 traffic-ranked wide block sweep" \
+  "--batch 4 --n 352 --reps 15 --wide"
+
+# c3: the winning configs at batch 1 (mt 11), where the grid is much harder to fill. The lever has to
+# hold at both batches or it ships a per-batch fork.
+sweep c3_sweep336b1 900 "336 b1 narrow + wide sweep" \
+  "--batch 1 --n 352 --reps 20 --wide"
 
 chmod +x 1-rfn-wh-tokmm-*.sh
