@@ -10,8 +10,8 @@ export PYTHONPATH="$WT" TT_VISIBLE_DEVICES=2 TT_BIO_LEASE_CARDS=2 TT_BIO_LEASE_H
 echo "=== SMOKE d262 $(date -u +%FT%TZ) head=$(git rev-parse --short HEAD) load=$(cut -d" " -f1 /proc/loadavg) ==="
 timeout 1200 "$PY" perf/of3_4xpd/xmodel_ab.py --model boltz2 --tree "$WT" --size 512 --trace --repeat 2 \
   --ab-attr "tt_bio.tenstorrent:_B2_PERSISTENT_DIFF_TRACE,tt_bio.boltz2:_B2_FAST_DIFF_HOST" \
-  --label smoke_d262 --out "$OUT/smoke_d262.json"
-echo "$(date -u +%TZ) ab rc=$?"
-timeout 3000 "$PY" "$OUT/smoke_verify.py"
-echo "$(date -u +%TZ) verify rc=$?"
+  --label smoke_d262 --out "$OUT/smoke_d262.json"; rc=$?
+echo "$(date -u +%TZ) ab rc=$rc"
+timeout 3000 "$PY" "$OUT/smoke_verify.py"; rc=$?
+echo "$(date -u +%TZ) verify rc=$rc"
 date -u +%FT%TZ > "$OUT/SMOKE_D262_DONE"
