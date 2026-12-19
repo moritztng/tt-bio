@@ -30,9 +30,15 @@ export TT_METAL_CACHE=$O/.cache
 
 f=""; [ "$MODE" = fast ] && f=--fast
 leg() {  # <tag A|B> <pass>
-  local arm=$1 n=$2 d=$O/$arm$n
+  # One name per `local`: bash does not guarantee an earlier assignment in the same `local` is
+  # visible to a later one, and under `set -u` that reads as an unbound variable rather than as
+  # an empty string -- which is how the 06:22Z launch died one line into its first leg.
+  local arm=$1
+  local n=$2
+  local d=$O/$arm$n
   [ -f "$d/solo.json" ] && return 0
-  local res=0; [ "$arm" = B ] && res=1
+  local res=0
+  [ "$arm" = B ] && res=1
   echo "$(date -u +%FT%TZ) start $arm$n resident=$res load=$(cut -d' ' -f1-3 /proc/loadavg)" >> "$L"
   OF3_MSA_RESIDENT=$res timeout 3600 "$PY" "$WT/perf/bxf_of3/of3_solo_fold.py" \
     --tree "$WT" --data /home/ttuser/spd-data --targets "$TARGET" $f --outdir "$d" \
