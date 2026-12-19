@@ -217,6 +217,10 @@ for B in batches:
                 ("abl_wr",     {**bc, "T1_ABL": 64}),
                 ("abl_alldm",  {**bc, "T1_ABL": 112}),
                 ("abl_allcmp", {**bc, "T1_ABL": 15}),
+                # write-pattern probes (gather.hpp, wrong bytes, timing only): a / b as one 512 B write a tile a
+                # face pair, or one whole 1088 B tile a face pair, instead of two 128 B writes an item
+                ("abl_wpair",  {**bc, "T1_ABL": 16384}),
+                ("abl_wtile",  {**bc, "T1_ABL": 32768}),
             ]
 
         if A.arms:
