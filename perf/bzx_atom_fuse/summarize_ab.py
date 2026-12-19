@@ -23,6 +23,7 @@ error -- which is the number that decides a 0.03 s lever, not the per-pair sprea
 folds inflate to over a second.
 """
 import json
+import math
 import statistics
 import sys
 from pathlib import Path
@@ -33,6 +34,10 @@ MIN_QUADS = 4
 ABS_BAR_S = 0.03          # campaign bar: under this is closed, not re-run
 SE_MULT = 3.0             # |balanced delta| must beat this many standard errors, and the control
                           # leg by this many COMBINED standard errors
+SIGN_P = 0.01             # two-sided binomial sign test on the quads. The first rule here ("n-1 of
+                          # n quads same sign") is unreachable at this box's noise: with a quad SD
+                          # near 0.2 s a real 0.12 s lever lands ~73 % of quads on its side, so it
+                          # vetoed every lever under ~0.3 s regardless of n.
 
 
 def balanced(kept):
@@ -131,8 +136,10 @@ def verdict(r, ctrl):
         comb = (se ** 2 + se0 ** 2) ** 0.5
         if abs(b - b0) < SE_MULT * comb:
             return "FAIL(|%s - ctrl %s| < %sx combined SE %s)" % (b, b0, SE_MULT, round(comb, 4))
-    if r["quads_same_sign"] < nq - 1:
-        return "FAIL(sign %d/%d quads)" % (r["quads_same_sign"], nq)
+    k = r["quads_same_sign"]
+    sign_p = min(1.0, 2 * sum(math.comb(nq, i) for i in range(k, nq + 1)) / 2 ** nq)
+    if sign_p >= SIGN_P:
+        return "FAIL(sign %d/%d quads, p=%.2g)" % (k, nq, sign_p)
     return "WIN" if b < 0 else "SLOWER"
 
 
