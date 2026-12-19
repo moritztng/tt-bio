@@ -1285,9 +1285,10 @@ pass) stays opt-in. Blackhole and RFD4 training are unchanged.
 On Wormhole, RFD4's triangle multiplication runs its three input projections at LoFi while keeping the LayerNorm at
 HiFi4 (`trimul_t1_lofi`), folds that LayerNorm's gamma into the projection weights in float64 on the host so the
 kernel drops two circular buffers, their DRAM reads and the per-row multiply and add (`t1_ln_nogb`), and holds the
-gathered input in block-fp8 (`trimul_t1_xn8`), all three RFD4's Wormhole normal set only. At 336 tokens in the 352
-bucket on one Galaxy chip at 1000 MHz, four designs drop from 16.48 to 16.12 s each (1.022x, counterbalanced over
-four parts and eight chips, 32 designs an arm). The designed chain moves 5.03 A median against a 27.19 A
+gathered input in block-fp8 (`trimul_t1_xn8`), all three RFD4's Wormhole set only, normal and `--fast`. At 336
+tokens in the 352 bucket on one Galaxy chip at 1000 MHz, four designs drop from 16.48 to 16.12 s each (1.022x,
+counterbalanced over four parts and eight chips, 32 designs an arm), and under `--fast` from 17.49 to 16.90 s
+(1.035x, paired on one chip). The designed chain moves 5.03 A median against a 27.19 A
 seed-to-seed spread (32/32 under), radius of gyration KS p is 0.999, clashes and bond outliers are unchanged at
 zero, and the binder grade passes. `t1_ln_nogb` only applies to a checkpoint whose T1 LayerNorm bias is zero
 (`nvidia/RFD4-Proteina`'s is); one with a bias keeps the previous kernel. Blackhole and RFD4 training are unchanged.

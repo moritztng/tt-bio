@@ -1688,8 +1688,13 @@ WH_T1_LEVERS = frozenset({"trimul_t1_lofi", "t1_ln_nogb", "trimul_t1_xn8"})
 #: `pair_block_lofi` runs here on the bfp8 pair stream (`WS_Z8 + WS_RES_X + WS_ACT8`, LoFi fc1/fc3, HiFi4 LN):
 #: 352 tokens batch 4 on one Galaxy chip at 1000 MHz, 19.471 -> 17.944 s a design (-1.527 s, 1.0851x), finite CIFs
 #: (state/rfn/WH-TRANSITION.md).
+#: `WH_T1_LEVERS` runs here on the bfp8 pair stream too: 336 tokens in the 352 bucket at batch 4, AICLK median
+#: 1000 MHz, ABBA on one chip, 17.493 -> 16.895 s a design (-0.598 s, 1.0354x), both parts within 0.038 s and no
+#: discarded batch. The structural grade is the normal-mode n=32 above: the levers are the same code at both, only
+#: the pair stream differs (state/rfn/WH-T1.md, state/rfn/wht1/fast4_timing.json).
 WH_FAST_LEVERS = ((NORMAL_LEVERS - {"pair_bias_fuse"})
-                  | {"mask_at_mix_z8", "pair_block_lofi", "trimul_t2pk", "trimul_ln_fused"} | WH_TOKEN_LEVERS)
+                  | {"mask_at_mix_z8", "pair_block_lofi", "trimul_t2pk", "trimul_ln_fused"}
+                  | WH_TOKEN_LEVERS | WH_T1_LEVERS)
 #: Wormhole normal adds `trimul_t1_stats`: outer_residual writes the LayerNorm row mean and
 #: rstd of the z it emits, so the outgoing triangle multiplication's T1 skips its own reduction. `pair_bias_fuse`
 #: (also in `NORMAL_LEVERS` for Blackhole, 64 B rows via `WS_PB_PAIR`): the pair transition also computes the next

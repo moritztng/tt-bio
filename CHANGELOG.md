@@ -10,7 +10,8 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
   fidelity with the LayerNorm held at the highest, its LayerNorm scale is folded into those projection weights in
   float64 on the host (so the kernel drops two buffers, their reads and a per-row multiply and add), and the
   gathered input it reads is block-fp8 (`trimul_t1_lofi`, `t1_ln_nogb`, `trimul_t1_xn8`). Four 336-token designs
-  take 16.12 s each instead of 16.48 at 1000 MHz (1.022x, counterbalanced over four parts and eight chips). On 32
+  take 16.12 s each instead of 16.48 at 1000 MHz (1.022x, counterbalanced over four parts and eight chips), and
+  16.90 s instead of 17.49 under `--fast`. On 32
   binder designs the designed chain moves 5.03 A median against a 27.19 A seed-to-seed spread (32/32 under),
   radius of gyration KS p is 0.999, clashes and bond outliers stay at zero, and the binder grade passes. The scale
   fold applies only to a checkpoint whose triangle LayerNorm bias is zero, as `nvidia/RFD4-Proteina`'s is.
