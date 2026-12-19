@@ -42,6 +42,9 @@ def main():
     ap.add_argument("--clear-cache", action="store_true",
                     help="leave the shipped per-target program-cache clear armed; the default holds "
                          "it, because a compile charged to an op is not that op's roofline")
+    ap.add_argument("--families", default="",
+                    help="comma list of family labels to print; default every family that "
+                         "charged an op, largest first")
     ap.add_argument("--out", type=Path, required=True)
     a = ap.parse_args()
     tree = a.tree.resolve()
@@ -205,6 +208,15 @@ def main():
             if getattr(trunk, attr, None) is not None:
                 setattr(trunk, attr, fam_wrap(label, getattr(trunk, attr)))
                 patched.append((trunk, attr, getattr(trunk, attr)._fn))
+        # The sampler and the confidence head are the other two halves of the fold: on the page
+        # cell the trunk is only ~45 % of device time, so an MSA-only report cannot name the
+        # next lever there. Charging them costs nothing when they are absent.
+        for attr, label in (("sampler", "model.sampler"), ("confidence_head", "model.confidence"),
+                            ("input_glue", "model.input_glue")):
+            fn = getattr(state.model, attr, None)
+            if fn is not None and callable(fn):
+                setattr(state.model, attr, fam_wrap(label, fn))
+                patched.append((state.model, attr, fn))
 
     def disarm():
         for obj, attr, fn in reversed(patched):
@@ -293,15 +305,25 @@ def main():
     run_pass("p1", False)      # bare warm wall, to size the instrumentation's own cost
     run_pass("p2", True)       # charged pass
     last = out["passes"][-1]["folds"]
-    print("\n=== MSA module on the roofline (p150a nominal: "
+    want = [w.strip() for w in a.families.split(",") if w.strip()]
+    print("\n=== On the roofline (p150a nominal: "
           f"{PEAK_TFLOPS_BF16:.0f} bf16 TFLOP/s, {PEAK_GB_S:.0f} GB/s) ===")
     for f in last:
         print(f"\n-- {f['job']} rows={f['shape'].get('msa_rows')} wall={f['wall_s']:.3f}s "
               f"msa_ops={f.get('msa_op_s')}s {f.get('msa_tflop')} TFLOP {f.get('msa_gb')} GB")
-        for o in [x for x in f.get("ops", []) if x["family"] == "trunk.msa_module"][:14]:
-            mm = f"{o['tflops']:6.1f} TF/s ({o['pct_peak_mm']:4.1f}% pk)" if o["tflops"] else " " * 24
-            print(f"   {o['op']:<34} {o['total_s']:6.3f}s n={o['calls']:5d} "
-                  f"{o['gb_s'] or 0:7.1f} GB/s ({o['pct_peak_bw'] or 0:4.1f}% pk) {mm}")
+        fams = want or [x["family"] for x in f.get("families", [])]
+        for fname in fams:
+            ops = [x for x in f.get("ops", []) if x["family"] == fname]
+            if not ops:
+                continue
+            tot = sum(o["total_s"] for o in ops)
+            gb = sum(o["gb"] for o in ops)
+            tf = sum(o["tflop"] for o in ops)
+            print(f"\n   [{fname}] ops {tot:.3f}s  {tf:.3f} TFLOP  {gb:.2f} GB")
+            for o in ops[:14]:
+                mm = f"{o['tflops']:6.1f} TF/s ({o['pct_peak_mm']:4.1f}% pk)" if o["tflops"] else " " * 24
+                print(f"     {o['op']:<34} {o['total_s']:6.3f}s n={o['calls']:5d} "
+                      f"{o['gb_s'] or 0:7.1f} GB/s ({o['pct_peak_bw'] or 0:4.1f}% pk) {mm}")
     print(f"\nWROTE {a.out}\nMSA ROOFLINE DONE", flush=True)
 
 
