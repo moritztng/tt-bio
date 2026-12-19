@@ -1830,9 +1830,13 @@ def _load_esmc_parity_harness():
     return mod
 
 
-def _results_cifs(results_dir: Path) -> list[Path]:
+def _results_cifs(results_dir: Path, name: str = None) -> list[Path]:
+    #: The arm's own target name, not the shared NAME: the opendde-v2-dsdna arm folded 1a3q
+    #: cleanly and still read "predict wrote no CIF output" because this glob was pinned to
+    #: the default fixture (rel 29500a19b, fanout5). A per-target arm must glob its own name.
     d = results_dir / "structures"
-    return sorted(d.glob(f"{NAME}*.cif")) if d.exists() else []
+    name = name or NAME
+    return sorted(d.glob(f"{name}*.cif")) if d.exists() else []
 
 
 def _parse_gate(cifs: list[Path], name: str = NAME) -> None:
@@ -1955,9 +1959,9 @@ def run_model(model: str, harness, keep: bool, data: Path = None, name: str = No
         row["error"] = f"predict exited {rc}"
         return row
 
-    cifs = _results_cifs(out)
+    cifs = _results_cifs(out, name)
     try:
-        _parse_gate(cifs)
+        _parse_gate(cifs, name)
         row["parse"] = True
     except Exception as e:
         row["error"] = f"CIF parse failed: {e}"
