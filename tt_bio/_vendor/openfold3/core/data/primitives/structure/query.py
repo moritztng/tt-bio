@@ -17,6 +17,7 @@ Contains code related to parsing Query objects into AtomArrays and processed ref
 molecules.
 """
 
+import contextlib
 import dataclasses
 import logging
 import os
@@ -239,6 +240,28 @@ _CONFORMER_POOL = None
 _CONFORMER_PROCS_POOL = None   # set once every worker process runs
 _PROCS_STARTER = None          # the thread that starts them, once per process
 
+# A build running BESIDE another job's fold (the serving path's one-slot prefetch) has that whole
+# fold to finish in, so it must not take cores from the thread dispatching the fold. 24 conformer
+# threads beside a fold cost that fold 0.7-1.6 s on a 64-thread Galaxy host, which is more than
+# featurizing ahead saves. Thread-local, so only the prefetching thread is capped and a foreground
+# build is untouched. Every conformer is still computed from its own seed in residue order: this
+# changes WHERE the work runs, not what it produces.
+_BACKGROUND = threading.local()
+
+
+def building_in_background() -> bool:
+    return getattr(_BACKGROUND, "on", False)
+
+
+@contextlib.contextmanager
+def background_build():
+    """Build this thread's reference conformers on one core, for work hidden behind a fold."""
+    _BACKGROUND.on = True
+    try:
+        yield
+    finally:
+        _BACKGROUND.on = False
+
 
 def _drop_conformer_pool():
     # A forked child inherits the pools' objects but none of their threads or processes.
@@ -368,7 +391,8 @@ class _PooledReferenceMolecules:
 
     def __init__(self):
         self.jobs, self.seeds, self.futures, self.pending = [], [], [], []
-        self.procs = CONFORMER_PROCS > 1 and start_conformer_processes()
+        self.procs = (not building_in_background()
+                      and CONFORMER_PROCS > 1 and start_conformer_processes())
 
     def add(self, arr, leaving, key):
         seed = random.randint(0, 10**9)
@@ -412,6 +436,8 @@ class _PooledReferenceMolecules:
                     _reference_mol_template(arr, key), arr, leaving)
             return processed_reference_molecule_from_atom_array(arr, atoms_to_mask=leaving)
 
+        if building_in_background():
+            return [one(i) for i in range(len(self.jobs))]
         if _CONFORMER_POOL is None:
             _CONFORMER_POOL = ThreadPoolExecutor(max_workers=CONFORMER_THREADS,
                                                  thread_name_prefix="of3-conformer")

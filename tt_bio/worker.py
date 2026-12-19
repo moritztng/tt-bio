@@ -1031,8 +1031,8 @@ class OpenFold3HostInputs:
 
 
 def openfold3_host_inputs(path: Path, cfg: dict[str, Any], *, model_name: str = "openfold3",
-                          levers: tuple = (),
-                          block_bucket: int | None = None) -> "OpenFold3HostInputs":
+                          levers: tuple = (), block_bucket: int | None = None,
+                          quiet: bool = False) -> "OpenFold3HostInputs":
     """Query -> MSA -> features -> block aux, template slots and relpos.
 
     Lifted verbatim out of `_WorkerState._predict_openfold3_one`, which now calls it, so the
@@ -1153,7 +1153,7 @@ def openfold3_host_inputs(path: Path, cfg: dict[str, Any], *, model_name: str = 
     # IndexError. Relink it under the canonical name first; bytes unchanged.
     of3_query = normalize_openfold3_msa_paths(
         of3_query, msa_dir, openbind=(model == "openbind"))
-    if want_msa:
+    if want_msa and not quiet:   # a prefetch runs beside ANOTHER job's fold: its stages are not that job's
         report_progress("msa")
     of3_query = resolve_openfold3_msas(
         of3_query, msa_dir, target_id=path.stem,
@@ -1194,7 +1194,8 @@ def openfold3_host_inputs(path: Path, cfg: dict[str, Any], *, model_name: str = 
     if not any(c.main_msa_file_paths for c in of3_query.chains):
         of3_query.use_msas = False
         of3_query.use_main_msas = False
-    report_progress("prep")
+    if not quiet:
+        report_progress("prep")
     if tmpl_map:
         _prefetch_template_structures(
             tmpl_map, Path(cfg["template_structures"]))
@@ -1230,7 +1231,7 @@ def openfold3_host_inputs(path: Path, cfg: dict[str, Any], *, model_name: str = 
 
 def openfold3_device_fold(model, host: "OpenFold3HostInputs", *, sampling_steps: int,
                           diffusion_samples: int = 1, distogram: bool = False,
-                          progress_fn=None, max_parallel_samples=None):
+                          progress_fn=None, max_parallel_samples=None, after_draws=None):
     """The device half: input atom encoder, ref-atom embedding, then the fold.
 
     Lifted out of `_WorkerState._predict_openfold3_one` alongside `openfold3_host_inputs`, so
@@ -1248,7 +1249,7 @@ def openfold3_device_fold(model, host: "OpenFold3HostInputs", *, sampling_steps:
         no_rollout_steps=int(sampling_steps), seed=int(host.seed),
         no_samples=int(diffusion_samples), progress_fn=progress_fn,
         max_parallel_samples=max_parallel_samples, distogram=bool(distogram),
-        **_openfold3_fold_kwargs(model, host))
+        after_draws=after_draws, **_openfold3_fold_kwargs(model, host))
 
 
 def openfold3_device_fold_many(model, hosts, *, sampling_steps: int, distogram: bool = False,
@@ -1365,6 +1366,12 @@ class _WorkerState:
         self.pfn = None  # progress callback (rebound per run)
         self._ccd = self._tokenizer = self._featurizer = self._mol_dir = None  # Boltz-2, cached
         self._heads: tuple[tuple, dict] = ((), {})  # --head specs and their loaded callables
+        # OpenFold3's one-slot host prefetch: the lease's next job (set by the job loop) and the
+        # featurization already started for it, keyed by JOB id and never by input content, so a
+        # repeated fold of one input is featurized every time, as a user's distinct targets are.
+        self.upcoming: dict | None = None
+        self._of3_ready: dict[str, Any] = {}
+        self._of3_pool = None
         if accelerator == "gpu" and torch.cuda.is_available():
             self.torch_device = torch.device("cuda:0")
         else:
@@ -1378,6 +1385,7 @@ class _WorkerState:
         return self.model is not None and self.config_hash == run_config_hash(cfg)
 
     def reset(self) -> None:
+        self.upcoming, self._of3_ready = None, {}
         self.model = None
         self.aff_model = None
         self.prepare = None
@@ -2494,6 +2502,34 @@ class _WorkerState:
         }
         return metrics, None, {"record": types.SimpleNamespace(affinity=False)}
 
+    def _prefetch_openfold3(self, cfg: dict[str, Any], block_bucket=None) -> None:
+        """Featurize the lease's next job on one host thread while the chip folds this one.
+
+        Called by the fold after its last global-RNG draw: featurization seeds torch, numpy and
+        python's `random`, so it may only start once this fold draws nothing more, and the next
+        fold draws only after it has consumed the result. The featurizer runs in
+        `query.background_build()`, on one core, because it is hidden behind a whole fold and the
+        24-thread form takes more from the folding thread than featurizing ahead saves.
+        """
+        job, self.upcoming = self.upcoming, None
+        if job is None or job.get("id") in self._of3_ready:
+            return
+        if self._of3_pool is None:
+            self._of3_pool = ThreadPoolExecutor(1, thread_name_prefix="of3-prefetch")
+        d = Path(tempfile.mkdtemp(prefix=f"tt-bio-pre-{job['id']}-"))
+        try:
+            path = stage_input(job, d / (job.get("name") or f"{job['id']}.yaml"))
+        except Exception:
+            return                      # the job's own staging reports it when its turn comes
+        self._of3_ready[job["id"]] = self._of3_pool.submit(
+            self._openfold3_inputs_quiet, path, dict(cfg, job_id=job["id"]), block_bucket)
+
+    def _openfold3_inputs_quiet(self, path: Path, cfg: dict[str, Any], block_bucket):
+        from tt_bio._vendor.openfold3.core.data.primitives.structure import query
+
+        with query.background_build():
+            return self._openfold3_inputs(path, cfg, block_bucket=block_bucket)
+
     def _predict_openfold3_one(self, path: Path, cfg: dict[str, Any]):
         """OpenFold3 fold: sequence(s) -> per-chain MSA -> fixture-free on-device fold
         (host featurization + device glue/trunk/diffusion/confidence) -> structure.
@@ -2506,12 +2542,21 @@ class _WorkerState:
 
         from tt_bio.esmfold2 import report_progress
 
-        host = self._openfold3_inputs(path, cfg)
+        ready = self._of3_ready.pop(cfg.get("job_id"), None)
+        host = None
+        if ready is not None:
+            try:
+                host = ready.result()
+            except Exception:
+                traceback.print_exc()   # featurize again below, where the error is this job's own
+        if host is None:
+            host = self._openfold3_inputs(path, cfg)
         result = openfold3_device_fold(
             self.model, host, sampling_steps=int(cfg["sampling_steps"]),
             diffusion_samples=int(cfg["diffusion_samples"]),
             distogram=bool(cfg.get("write_pae")), progress_fn=report_progress,
-            max_parallel_samples=cfg.get("max_parallel_samples"))
+            max_parallel_samples=cfg.get("max_parallel_samples"),
+            after_draws=lambda: self._prefetch_openfold3(cfg))
         return self._openfold3_emit(path, cfg, host, result)
 
     def _openfold3_inputs(self, path: Path, cfg: dict[str, Any], *, block_bucket=None):
@@ -3048,7 +3093,9 @@ def run_worker_loop(
                 continue
 
             host_finish = _finishes_on_host(cfg)
-            for job in jobs:
+            for k, job in enumerate(jobs):
+                # OpenFold3's fold featurizes this one while the chip folds the job before it.
+                state.upcoming = jobs[k + 1] if k + 1 < len(jobs) else None
                 # Cleared only on the way OUT of a finished job, deliberately not in a
                 # finally: a finally runs before the exception reaches the handler
                 # below, which would hide the very case this exists to catch.
