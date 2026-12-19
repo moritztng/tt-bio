@@ -32,6 +32,9 @@ def main():
     ap.add_argument("--levers", default=None)
     ap.add_argument("--steps", type=int, default=None)
     ap.add_argument("--seed", type=int, default=101)
+    ap.add_argument("--samples", type=int, default=1,
+                    help="diffusion samples; sample k draws seed+k, so sample 0 of an S-sample "
+                         "fold must match a 1-sample fold at the same seed unless samples interfere")
     ap.add_argument("--outdir", type=Path, required=True)
     a = ap.parse_args()
     if a.levers:
@@ -54,7 +57,7 @@ def main():
     out = a.outdir.resolve()
     out.mkdir(parents=True, exist_ok=True)
     cfg = dict(model="openfold3", fast=a.fast, output_format="cif", recycling_steps=None,
-               sampling_steps=steps, diffusion_samples=1, seed=a.seed, trace=False,
+               sampling_steps=steps, diffusion_samples=a.samples, seed=a.seed, trace=False,
                msa_dir=str(a.data / "msa"), msa_cache_only=True, struct_dir=str(out),
                use_msa_server=True, msa_db_path=None, use_envdb=False, msa_endpoint=None,
                single_sequence=False, msa_server_url="https://api.colabfold.com",
@@ -70,7 +73,7 @@ def main():
     rec = {"tree": str(tree), "fast": a.fast, "steps": steps, "seed": a.seed,
            "interpreter": sys.version.split()[0], "ttnn_file": None,
            "host": os.uname().nodename, "card": os.environ.get("TT_VISIBLE_DEVICES"),
-           "levers_spec": a.levers, "folds": []}
+           "levers_spec": a.levers, "samples": a.samples, "folds": []}
     try:
         import ttnn
         rec["ttnn_file"] = ttnn.__file__

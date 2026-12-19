@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+# bxf-of3 on Galaxy .33: are DIFFUSION SAMPLES independent of each other?
+# The member axis failed this test badly (a B=6 batched fold was 5.44 A from the solo fold), and the
+# 4-sample serving lever rides the OTHER axis, so it owes the same proof before anyone arms it.
+# Sample k draws seed+k (openfold3_fold.py `seed + k`), so sample 0 of an S-sample fold must be
+# BIT-IDENTICAL to a 1-sample fold at the same seed. Compared as a SET of coordinate digests, so a
+# confidence-ranked output order cannot fake a pass or a fail.
+# Legs a1/b1/b2/a2 with a=S1, b=S<S>; same chip, same tree, same box, nothing armed.
+# Usage: of3_sampindep.sh <chip> <fast|normal> <S> <tree> <targets...>
+set -u
+CHIP=$1 MODE=$2 S=$3 TREE=$4; shift 4
+WT=/home/ttuser/bxf/bxf-of3
+PY=/home/ttuser/bzg/env/bin/python3
+[ -f "$WT/perf/bxf_of3/of3_solo_fold.py" ] || { echo "REFUSED: harness not on this host"; exit 2; }
+O=$WT/artifacts/bxf-of3/sampindep/$MODE-c$CHIP
+mkdir -p "$O"
+export TT_VISIBLE_DEVICES=$CHIP TT_BIO_LEASE_CARDS=$CHIP TT_BIO_LEASE_HOLDER=worker:bxf-of3
+export TT_BIO_CACHE=/home/ttuser/bzg/cache BOLTZ_CACHE=/home/ttuser/bzg/cache
+export TT_METAL_CACHE=$WT/.metal-cache-c$CHIP OMP_NUM_THREADS=8 MKL_NUM_THREADS=8
+unset TT_BIO_LEVERS OF3_ATOM_PAD_NP OF3_ATOM_BUCKET OF3_MSA_ROW_BUCKET OF3_DIFFUSION_TRACE
+[ "$MODE" = fast ] && F=--fast || F=
+L=$O/lane.log
+echo "$(date -u +%FT%TZ) chip $CHIP $MODE S=1 vs $S tree=$(git -C $TREE rev-parse --short HEAD) targets=$*" >> "$L"
+for leg in a1 b1 b2 a2; do
+  case $leg in a*) N=1;; *) N=$S;; esac
+  echo "$(date -u +%FT%TZ) start $leg samples=$N" >> "$L"
+  ( cd "$TREE" && PYTHONPATH=$TREE timeout 3600 $PY $WT/perf/bxf_of3/of3_solo_fold.py --tree "$TREE" $F \
+      --seed 101 --samples $N --data "${DATA:-/home/ttuser/bxf/spd-data}" \
+      --targets "$@" --outdir "$O/$leg" ) > "$O/$leg.log" 2>&1
+  rc=$?   # before any command substitution (rc_lint 1219n)
+  echo "$(date -u +%FT%TZ) end $leg rc=$rc samples=$N" >> "$L"
+  [ $rc -ne 0 ] && { echo "$(date -u +%FT%TZ) STOP $leg failed" >> "$L"; exit 6; }
+done
+for leg in a1 b1 b2 a2; do for t in "$@"; do
+  for c in $(ls $O/$leg/$t/out/*/*.cif $O/$leg/$t/out/*.cif 2>/dev/null); do
+    echo "DIGEST $leg $t $(grep -E "^(ATOM|HETATM)" "$c" | sha256sum | cut -c1-16) $(basename $c)" >> "$L"
+  done
+done; done
+echo "$(date -u +%FT%TZ) LANE DONE" >> "$L"
