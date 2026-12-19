@@ -10,6 +10,8 @@
 # shipped defaults, cold + 4 warm, AICLK sampled during each fold), the admission re-time of the cell.
 # Orchestrator 15:38Z: then the owed p150a boltz2 size-ladder fragment re-record on d262c83c2 (card 1, 8 host
 # threads, --size-ladder-fragment, record only: ~76 min last time), then the ABBA legs. Booking 3 h.
+# 20:20Z 12-19: qb1 rebooted at 20:00Z and every chip came back dirty; the start also waits for chip_recover.py
+# to clear cardblock-qb1-2 and -3 (cardblock files are node-numbered: book card 1 = node 2, card 2 = node 3).
 # Both main legs run in a pristine git worktree of d262c83c2 (release_gate stamps `git rev-parse`).
 set -uo pipefail
 WT=/home/ttuser/.coworker/wt/bzx-trunk-trace
@@ -35,6 +37,7 @@ while :; do
   now=$(date +%s)
   if [ -n "${start:-}" ] && [ "$now" -ge "$start" ] \
      && ! python3 "$BOOK" active 2 --except fleet-bzx-trunk-trace >/dev/null \
+     && [ ! -e /home/ttuser/.coworker/state/cardblock-qb1-2 ] && [ ! -e /home/ttuser/.coworker/state/cardblock-qb1-3 ] \
      && "$PY" -c "import sys; sys.path.insert(0, '/home/ttuser/spd/feed'); import book; sys.exit(2 in book.busy_now())"; then break; fi
   sleep 60
 done
