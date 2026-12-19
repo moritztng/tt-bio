@@ -374,6 +374,24 @@ _TOK_MIN_MM_USE_BH = env_flag("TT_BIO_TOK_MIN_MM_BH", False)
 _TOK_MIN_MM_BH_KEEPACC_ON = env_flag("TT_BIO_TOK_MIN_MM_BH_KEEPACC", False)
 
 
+def _dest_subblock(h_tiles: int, w_tiles: int, cap: int) -> tuple[int, int]:
+    """Largest sub-block that divides `(h_tiles, w_tiles)` and fits `cap` tiles of DEST.
+
+    DEST holds half as many tiles when the destination accumulates in fp32, so a block pair
+    measured under f16 accumulation is illegal the moment the same shape keeps fp32
+    (`TT_FATAL: subblock_h * subblock_w must be <= max_dest_volume`). Ties go to the taller
+    sub-block, which is what the 1D multicast planner below already picks.
+    """
+    best = (1, 1)
+    for sh in range(min(h_tiles, cap), 0, -1):
+        if h_tiles % sh:
+            continue
+        for sw in range(min(w_tiles, cap // sh), 0, -1):
+            if w_tiles % sw == 0 and sh * sw > best[0] * best[1]:
+                best = (sh, sw)
+    return best
+
+
 def _tok_min_mm_linear(mod, x, w, bias=None, dtype=None, **kw):
     """Run an untaped token-track linear on `minimal_matmul` for measured shapes, or return None."""
     use_f16 = lever("tok_min_mm_f16")
@@ -421,14 +439,6 @@ def _tok_min_mm_linear(mod, x, w, bias=None, dtype=None, **kw):
         sh = mb
     if nb < sw:
         sw = nb
-    key = (mb, kb, nb, sh, sw, gx, gy)
-    cfg = _TOK_MIN_MM_CFG_CACHE.get(key)
-    if cfg is None:
-        cfg = _TOK_MIN_MM_CFG_CACHE[key] = ttnn.MinimalMatmulConfig(
-            M_block_size=mb, K_block_size=kb, N_block_size=nb,
-            subblock_h=sh, subblock_w=sw,
-            compute_with_storage_grid_size=ttnn.CoreCoord(gx, gy),
-        )
     ckc = kw.get("compute_kernel_config", mod.compute_kernel_config)
     if use_f16 and allow_f16 and getattr(ckc, "fp32_dest_acc_en", True):
         ckc = type(ckc)(
@@ -436,6 +446,19 @@ def _tok_min_mm_linear(mod, x, w, bias=None, dtype=None, **kw):
             math_approx_mode=ckc.math_approx_mode,
             fp32_dest_acc_en=False,
             packer_l1_acc=ckc.packer_l1_acc,
+        )
+    # The block table is measured per shape; DEST capacity is a property of the accumulation
+    # precision this call ends up with, so the sub-block is clamped after that is decided.
+    cap = 4 if getattr(ckc, "fp32_dest_acc_en", True) else 8
+    if sh * sw > cap:
+        sh, sw = _dest_subblock(min(sh, mb), min(sw, nb), cap)
+    key = (mb, kb, nb, sh, sw, gx, gy)
+    cfg = _TOK_MIN_MM_CFG_CACHE.get(key)
+    if cfg is None:
+        cfg = _TOK_MIN_MM_CFG_CACHE[key] = ttnn.MinimalMatmulConfig(
+            M_block_size=mb, K_block_size=kb, N_block_size=nb,
+            subblock_h=sh, subblock_w=sw,
+            compute_with_storage_grid_size=ttnn.CoreCoord(gx, gy),
         )
     own_b = bias is not None and len(bias.shape) < 2
     b2d = ttnn.reshape(bias, (1, int(bias.shape[-1]))) if own_b else bias
@@ -1943,13 +1966,7 @@ class Trunk(_TokLinMixin, Module):
         ckc = self.mm_ckc
         if l1_est <= 780_000:
             cap = 4 if getattr(ckc, "fp32_dest_acc_en", True) else 8
-            sh, sw = 1, 1
-            for h_ in range(min(pm, cap), 0, -1):
-                if pm % h_:
-                    continue
-                for w_ in range(min(pn, cap // h_), 0, -1):
-                    if pn % w_ == 0 and h_ * w_ > sh * sw:
-                        sh, sw = h_, w_
+            sh, sw = _dest_subblock(pm, pn, cap)
             if activation == "sigmoid":
                 sig = mm_sigmoid(ckc)
                 fused_act = sig if isinstance(sig, ttnn.UnaryWithParam) else ttnn.UnaryWithParam(ttnn.UnaryOpType.SIGMOID)
