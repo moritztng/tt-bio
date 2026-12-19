@@ -1,0 +1,5 @@
+2026-12-19T14:07:03Z start U1 c93b9e781
+2026-12-19T14:09:18Z end U1 rc=0 [served] c93b9e781 normal RATE 16.538 s/fold ok=True aiclk 1350 load 7.5
+2026-12-19T14:09:18Z start P1 53c145250
+2026-12-19T14:11:00Z end P1 rc=0 [served] 53c145250 normal RATE 12.120 s/fold ok=True aiclk 1350 load 8.0
+2026-12-19T14:11:00Z SERVED LANE DONE

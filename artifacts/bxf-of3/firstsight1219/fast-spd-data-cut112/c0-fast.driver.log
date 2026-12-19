@@ -1,0 +1,5 @@
+2026-12-19T14:10:50Z start P2 53c145250
+2026-12-19T14:12:47Z end P2 rc=0 [served] 53c145250 fast RATE 14.157 s/fold ok=True aiclk 1350 load 9.1
+2026-12-19T14:12:47Z start U2 c93b9e781
+2026-12-19T14:14:34Z end U2 rc=0 [served] c93b9e781 fast RATE 12.752 s/fold ok=True aiclk 1350 load 9.0
+2026-12-19T14:14:34Z SERVED LANE DONE
