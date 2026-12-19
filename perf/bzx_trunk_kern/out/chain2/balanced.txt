@@ -1,0 +1,4 @@
+chain1 t1_b8b {"n_pairs": 8, "median_delta": 0.005, "quad_delta": [-0.052, 0.026, -0.0915], "balanced_delta_s": -0.0392, "balanced_se_s": 0.0345, "quads_all_same_sign": false, "post_toggle_cost_s": 0.1063}
+chain1 triatt_edge {"n_pairs": 8, "median_delta": -0.0485, "quad_delta": [-0.0305, -0.071, -0.2235], "balanced_delta_s": -0.1083, "balanced_se_s": 0.0588, "quads_all_same_sign": true, "post_toggle_cost_s": -0.0521}
+chain2 t1_b8b {"n_pairs": 12, "median_delta": 0.002, "quad_delta": [-0.02, -0.028, -0.028, -0.017, -0.037], "balanced_delta_s": -0.026, "balanced_se_s": 0.0035, "quads_all_same_sign": true, "post_toggle_cost_s": 0.0691}
+chain2 triatt_edge {"n_pairs": 12, "median_delta": -0.043, "quad_delta": [-0.1305, -0.0705, 0.0085, -0.124, 0.1225], "balanced_delta_s": -0.0388, "balanced_se_s": 0.0474, "quads_all_same_sign": false, "post_toggle_cost_s": 0.0182}
