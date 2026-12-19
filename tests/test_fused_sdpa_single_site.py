@@ -150,13 +150,16 @@ def test_the_wrapper_moves_l1_mask_to_dram(monkeypatch):
 
 def test_cleanup_empties_the_zero_mask_cache(monkeypatch):
     ten = pytest.importorskip("tt_bio.tenstorrent")
-    cache = {("dev", 128, 128): ("dev", "zeros")}
+    mask = ("dev", "zeros")
+    cache = {("dev", 128, 128): mask}
     monkeypatch.setattr(ten, "_ZERO_MASKS", cache)
     monkeypatch.setattr(ten, "_device", object())
     monkeypatch.setattr(ten, "_device_lease", None)
     monkeypatch.setattr(ten.ttnn, "synchronize_device", lambda d: None)
     closed = []
     monkeypatch.setattr(ten, "_close_device_locked", lambda d: closed.append(dict(cache)))
+    # cleanup() sweeps every cache entry holding a device tensor; the fake mask stands in for one.
+    monkeypatch.setattr(ten, "_holds_device_tensor", lambda v, depth=0: v is mask)  # identity: other caches hold arrays
     ten.cleanup()
     assert closed == [{}] and cache == {}  # freed before the device closes, not after
 
