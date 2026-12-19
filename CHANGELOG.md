@@ -5,6 +5,8 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
 
 ## [Unreleased]
 
+## [0.60.0] - 2026-12-19
+
 ### Changed
 - **Boltz-2 folds 16 or more structures at a time faster on Blackhole.** A batch of 16 or more now runs its
   diffusion as two half-batches in lockstep, so one half computes on the chip while the other half's sampler
