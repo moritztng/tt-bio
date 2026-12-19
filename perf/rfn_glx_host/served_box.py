@@ -30,6 +30,14 @@ TREE = Path(__file__).resolve().parents[2]
 SPEC = TREE / "perf/dsfix/fixtures/rfd4_S336.yaml"
 
 
+def tree_sha() -> str:
+    """HEAD of this tree; a shipped `git archive` copy carries it in TREE_SHA instead."""
+    f = TREE / "TREE_SHA"
+    if f.exists():
+        return f.read_text().strip()
+    return subprocess.run(["git", "-C", str(TREE), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+
+
 def chips_of(text: str) -> list[int]:
     out: list[int] = []
     for part in text.split(","):
@@ -114,12 +122,19 @@ def main() -> int:
     ap.add_argument("--port", type=int, default=8791)
     ap.add_argument("--pyspy", type=int, default=0, help="workers to record with py-spy during the timed run")
     ap.add_argument("--pyspy-s", type=int, default=90)
+    ap.add_argument("--share", type=int, default=32,
+                    help="host thread share a worker gets, as JapanFold's `chipworker serve --share 32`; the same in "
+                         "both arms, so quiet vs busy measures contention and not a thread-cap change")
     a = ap.parse_args()
     chips = chips_of(a.chips)
     out = (a.out / a.arm).expanduser()
     out.mkdir(parents=True, exist_ok=True)
     url = f"http://127.0.0.1:{a.port}"
-    env = dict(os.environ, PYTHONPATH=f"{TREE}:{os.environ.get('PYTHONPATH', '')}")
+    sys.path.insert(0, str(TREE))
+    from tt_bio import runtime
+    # Preset, so the supervisor's own cap (which only fills unset vars) leaves the served share in place.
+    env = dict(os.environ, **runtime.host_thread_cap_env(a.share, None),
+               PYTHONPATH=f"{TREE}:{os.environ.get('PYTHONPATH', '')}")
     logs = [open(out / "controller.log", "w"), open(out / "workers.log", "w")]
     procs = [subprocess.Popen(cli("controller", "--port", str(a.port), "--no-local-workers",
                                   "--state-dir", str(out / "ctl")), env=env, stdout=logs[0],
@@ -128,12 +143,10 @@ def main() -> int:
     procs.append(subprocess.Popen(cli("worker", "--connect", url, "--device_ids", ",".join(map(str, chips))),
                                   env=env, stdout=logs[1], stderr=subprocess.STDOUT, start_new_session=True))
     result: dict = {"arm": a.arm, "chips": chips, "count": a.count, "jobs_per_chip": a.jobs,
-                    "tree": subprocess.run(["git", "-C", str(TREE), "rev-parse", "HEAD"], capture_output=True,
-                                           text=True).stdout.strip(),
+                    "tree": tree_sha(), "share": a.share,
                     "levers": os.environ.get("TT_BIO_LEVERS", ""), "host": os.uname().nodename,
-                    "omp": os.environ.get("OMP_NUM_THREADS")}
+                    "omp": env.get("OMP_NUM_THREADS"), "omp_wait": env.get("OMP_WAIT_POLICY")}
     try:
-        sys.path.insert(0, str(TREE))
         from tt_bio.host_controller import connect_controller
         from tt_bio.rfd4.fleet import design_via_controller
         deadline = time.time() + 900

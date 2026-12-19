@@ -9,9 +9,12 @@ TREE="$(cd "$(dirname "$0")/../.." && pwd)"
 mkdir -p "$OUT"; exec >> "$OUT/abba.log" 2>&1
 echo $$ > "$OUT/abba.pid"
 [ -f "$HOME/japanfold/env.sh" ] && . "$HOME/japanfold/env.sh"
-export TT_METAL_CACHE_PATH="$OUT/.metal-cache" PYTHONUNBUFFERED=1 TT_METAL_WATCHER_DISABLE=1
-command -v py-spy >/dev/null || python3 -m pip install -q --user py-spy
-PY=$(command -v py-spy || echo "$HOME/.local/bin/py-spy")
+# own chip leases, as every lend-pool job (rfn-land run_cell.sh): never JapanFold's lease dir
+export TT_BIO_LEASE_DIR="$OUT/leases" TT_BIO_LEASE_HOLDER=rfn-glx-host PYTHONUNBUFFERED=1 TT_METAL_WATCHER_DISABLE=1
+mkdir -p "$TT_BIO_LEASE_DIR"
+# py-spy into a private dir: the box's python is JapanFold's venv, which a --user install cannot reach and we never touch
+PY=$(command -v py-spy || echo "$OUT/pyspy/bin/py-spy")
+[ -x "$PY" ] || python3 -m pip install -q --target "$OUT/pyspy" py-spy
 # ptrace of a sibling needs root where yama ptrace_scope is 1
 if [ "$(cat /proc/sys/kernel/yama/ptrace_scope 2>/dev/null || echo 0)" != 0 ]; then export PYSPY="sudo -n $PY"; else export PYSPY="$PY"; fi
 holders=$(sudo -n fuser /dev/tenstorrent/* 2>/dev/null | tr -s ' ')
