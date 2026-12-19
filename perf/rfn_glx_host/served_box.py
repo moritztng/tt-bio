@@ -50,15 +50,18 @@ def cli(*args: str) -> list[str]:
     return [sys.executable, "-c", "import sys; from tt_bio.main import cli; sys.exit(cli())", *args]
 
 
-def sample(stop: threading.Event, chips: list[int], path: Path) -> None:
-    """AICLK of every chip in the arm and the 1-minute load, once a second, until stopped."""
+def sample(stop: threading.Event, path: Path) -> None:
+    """AICLK of every TT node on the box and the 1-minute load, once a second, until stopped. Every node, not
+    the arm's chips: a Galaxy's sysfs node number is not always its chip id, and an idle Wormhole chip sits far
+    below a busy one's clock, so the busy readings pick themselves out."""
+    nodes = sorted(Path("/sys/class/tenstorrent").glob("tenstorrent!*"), key=lambda n: int(n.name.split("!")[1]))
     with path.open("w") as f:
-        f.write("t\tload1\t" + "\t".join(f"c{c}" for c in chips) + "\n")
+        f.write("t\tload1\t" + "\t".join(f"n{n.name.split('!')[1]}" for n in nodes) + "\n")
         while not stop.wait(1.0):
             clk = []
-            for c in chips:
+            for n in nodes:
                 try:
-                    clk.append(Path(f"/sys/class/tenstorrent/tenstorrent!{c}/tt_aiclk").read_text().strip())
+                    clk.append((n / "tt_aiclk").read_text().strip())
                 except OSError:
                     clk.append("NA")
             f.write(f"{time.time():.1f}\t{os.getloadavg()[0]:.2f}\t" + "\t".join(clk) + "\n")
@@ -166,7 +169,7 @@ def main() -> int:
                               seed=7, run_id=f"{a.arm}-warm", verbose=False)
         result["warm_s"] = round(time.time() - t, 1)
         stop = threading.Event()
-        th = threading.Thread(target=sample, args=(stop, chips, out / "aiclk_load.tsv"), daemon=True)
+        th = threading.Thread(target=sample, args=(stop, out / "aiclk_load.tsv"), daemon=True)
         th.start()
         spies = []
 
