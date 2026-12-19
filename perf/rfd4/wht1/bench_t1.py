@@ -22,6 +22,7 @@ ap.add_argument("--leg", choices=("both", "in", "out"), default="both",
 ap.add_argument("--reps", type=int, default=10)
 ap.add_argument("--rounds", type=int, default=3)
 ap.add_argument("--base-cfg", default="{}", help="JSON overrides for dataflow/abl base arm")
+ap.add_argument("--arms", help="comma-separated arm names or name prefixes to keep (default: all of the stage)")
 ap.add_argument("--out")
 A = ap.parse_args()
 
@@ -183,6 +184,10 @@ for B in batches:
                 ("abl_allcmp", {**bc, "T1_ABL": 15}),
             ]
 
+        if A.arms:
+            keep = tuple(a for a in A.arms.split(",") if a)
+            ARMS = [(nm, cfg) for nm, cfg in ARMS if nm.startswith(keep)]
+            assert ARMS, f"--arms {A.arms} selected no arm of stage {A.stage}"
         rec = {"kind": "t1", "stage": A.stage, "n": n, "batch": B, "stats": use_stats, "parity": {}, "ms": {}}
         with T.lever_scope(T1_LEVERS):
             TT.set_t1(True)
