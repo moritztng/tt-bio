@@ -344,6 +344,22 @@ _TOK_MIN_MM_WH = {
     (8, 48): (4, 4, 6, 2, 2, True),     # adaln_pk (256 -> 1536) fallback when tok_cond_bcast off
 }
 
+# Measured fastest BH (11x10 / 10x10) minimal_matmul blocks from Run 9 micro (mt=256 = 128 b64 / 256 b32).
+# (kt, nt) -> (M_block, K_block, N_block, subblock_h, subblock_w, allow_f16_acc)
+_TOK_MIN_MM_BH = {
+    (24, 12): (8, 12, 2, 4, 2, True),   # PairUpdate pi/pj (768 -> 384): 81-83 us vs 312 us ops.linear
+    (24, 24): (8, 12, 4, 2, 4, True),   # attn_768 (o_proj / g_proj / s_proj): 103 us vs 112 us WH cfg
+    (24, 72): (8, 8, 6, 2, 4, True),    # qkv_2304
+    (24, 96): (8, 8, 8, 2, 4, True),    # qkvg_3072: 295 us vs 339 us WH cfg
+    (24, 128): (8, 8, 8, 2, 4, True),   # trans_up (768 -> 4096)
+    (24, 192): (8, 8, 8, 2, 4, True),   # trans_up (768 -> 6144): 558-578 us vs 660 us WH cfg
+    (64, 24): (4, 16, 4, 2, 4, True),   # trans_dn (2048 -> 768)
+    (96, 24): (4, 16, 4, 2, 4, True),   # trans_dn (3072 -> 768): 247 us vs 274 us WH cfg
+    (8, 24): (4, 4, 4, 2, 2, True),     # scale (256 -> 768) fallback
+    (8, 48): (4, 4, 6, 2, 2, True),     # adaln_pk (256 -> 1536) fallback
+}
+_TOK_MIN_MM_USE_BH = False
+
 
 def _tok_min_mm_linear(mod, x, w, bias=None, dtype=None, **kw):
     """Run an untaped token-track linear on `minimal_matmul` for measured shapes, or return None."""
@@ -377,13 +393,18 @@ def _tok_min_mm_linear(mod, x, w, bias=None, dtype=None, **kw):
     dev = x.device()
     g = dev.compute_with_storage_grid_size()
     gx, gy = int(g.x), int(g.y)
-    spec = _TOK_MIN_MM_WH.get((kt, nt))
+    tbl = _TOK_MIN_MM_BH if (_TOK_MIN_MM_USE_BH and gx * gy > 80) else _TOK_MIN_MM_WH
+    spec = tbl.get((kt, nt))
     if spec is None:
         return None
     mb, kb, nb, sh, sw, allow_f16 = spec
     if mt < mb:
         mb = 4 if mt >= 4 else 2
         sh = min(sh, mb)
+    if mb < sh:
+        sh = mb
+    if nb < sw:
+        sw = nb
     key = (mb, kb, nb, sh, sw, gx, gy)
     cfg = _TOK_MIN_MM_CFG_CACHE.get(key)
     if cfg is None:
@@ -1181,7 +1202,7 @@ def _per_design(tri, z, pair_mask):
         ttnn.deallocate(t)
     return out
 
-class PairUpdate(Module):
+class PairUpdate(_TokLinMixin, Module):
     """`PairReprUpdate` with the release settings: a Hadamard single-to-pair write, both triangle
     multiplications (tt-bio's `TriangleMultiplication`, the one Boltz-2, OpenFold3 and AF2 run) and
     the ReLU pair transition, each a masked residual.
