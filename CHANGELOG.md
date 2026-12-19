@@ -5,6 +5,8 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
 
 ## [Unreleased]
 
+## [0.61.0] - 2026-12-19
+
 ### Changed
 - **RFD4 designs are faster on Wormhole.** The triangle multiplication's output kernel now restores channel-last
   order itself instead of running a separate move program when several designs share a batch, and its LayerNorms
