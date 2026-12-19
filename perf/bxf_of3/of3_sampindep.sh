@@ -34,33 +34,13 @@ export TT_BIO_LEVERS="${LEVERS:-}"
 L=$O/lane.log
 
 # A LEVER SPEC THAT DOES NOT RESOLVE IS NOT A NULL, IT IS A DIFFERENT EXPERIMENT (law 1219y).
-# `fast-dit_b8` reads as a NAMED SET, not as "the fast set minus dit_b8": it drops 29 levers and
-# adds 38. Three lanes launched with that spelling came back bit-identical to 16 digits because
-# they were one run wearing three names. Removal is `-dit_b8`. This refuses anything whose
-# resolved set does not differ from the base in exactly the way the spec claims.
+# The check itself lives in lever_resolve.py so there is exactly ONE copy of it rather than one
+# per lane -- a second copy is how the wrong `fast-$lv` spelling would come back.
 if [ -n "${LEVERS:-}" ]; then
   cd "$TREE" || exit 3
-  PYTHONPATH=$TREE $PY - "$MODE" "$LEVERS" >> "$L" 2>&1 <<"PYEOF"
-import os, sys
-os.environ.pop("TT_BIO_LEVERS", None)
-import tt_bio.openfold3_fold as O, tt_bio.tenstorrent as T
-mode, spec = sys.argv[1], sys.argv[2]
-normal, fast = O.BH_MODEL_LEVERS["openfold3"]
-T._FAST_MODE = (mode == "fast")
-base = set(T.model_levers(normal, fast, spec=None))
-armed = set(T.model_levers(normal, fast, spec=spec))
-gone, added = sorted(base - armed), sorted(armed - base)
-want = [p.lstrip("-") for p in spec.split(",") if p.startswith("-")]
-print("RESOLVED base=%d armed=%d removed=%s added=%s" % (len(base), len(armed), gone, added))
-if not want:
-    sys.exit("STOP: %r removes nothing; an ablation spec is -lever" % spec)
-if added:
-    sys.exit("STOP: %r ADDS %s -- that is a different set, not an ablation" % (spec, added))
-if sorted(want) != gone:
-    sys.exit("STOP: %r asked to drop %s but dropped %s" % (spec, sorted(want), gone))
-PYEOF
-  rc=$?
-  [ $rc -ne 0 ] && { echo "$(date -u +%FT%TZ) STOP spec does not resolve as an ablation rc=$rc" >> "$L"; exit 5; }
+  PYTHONPATH=$TREE $PY "$WT/perf/bxf_of3/lever_resolve.py" openfold3 "$MODE" "$LEVERS" >> "$L" 2>&1
+  rc=$?   # before any command substitution (rc_lint 1219n)
+  [ $rc -ne 0 ] && { echo "$(date -u +%FT%TZ) STOP spec is not an ablation rc=$rc" >> "$L"; exit 5; }
 fi
 echo "$(date -u +%FT%TZ) chip $CHIP $MODE S=1 vs $S tree=$(git -C $TREE rev-parse --short HEAD) targets=$*" >> "$L"
 for leg in a1 b1 b2 a2; do
