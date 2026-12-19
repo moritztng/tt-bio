@@ -1,19 +1,31 @@
 #!/usr/bin/env python3
 """THE one copy of the lever-spec ablation check. Exits non-zero unless the spec is a pure removal.
 
-`fast-dit_b8` reads as a NAMED SET, not as "the fast set minus dit_b8": for openfold3 it drops 29
-levers and adds 38 against a 54-lever base. On 2026-12-19 three bisect lanes launched with that
-spelling came back bit-identical to 16 digits -- one run wearing three names -- and the whole pass
-had to be thrown out. Removal is `-dit_b8`, and `-a,-b` removes both.
+LAW 1219C (bxf-orchestrator, 2026-12-19): a single-lever ablation is spelled with a LEADING SIGN
+(`-x`, `+x`), never `fast-x`. `parse_levers` really does implement the subtraction -- the minus is
+an operation -- but the BASE term is the problem: a bare `fast` expands to the SHARED
+`_T.FAST_LEVERS`, while every model defines its own set (`openfold3_fold.py:111`,
+`opendde.py:746`, `protenix.py:89`, plus the WH_*/BH_* variants). So `fast-edm_device` means "the
+shared fast set minus edm_device", not "OpenFold3's fast set minus edm_device" -- on OpenFold3
+that is 29 levers out and 38 in. Only a sign-leading spec edits the model's OWN set.
 
-Two scripts needed this check, so it lives in one file rather than in each (law 1219z: when a safe
-configuration is known, make it the only configuration). A caller that cannot run this cannot run
-an ablation.
+On 2026-12-19 three bisect lanes launched with that spelling came back bit-identical to 16 digits
+-- one run wearing three names -- and the whole pass was thrown out. The blast radius is wider
+than this row: any `fast-<x>` or `normal-<x>` arm on any model with its own lever set measured a
+stack swap rather than an ablation.
 
-Prints `RESOLVED base=N armed=M removed=[...] added=[...]` and exits 0 only when the spec removes
-exactly the levers it names and adds nothing. A lever that is not in this mode's set at all is
-reported as such: that is not a bug, it is a different experiment (dit_mask8 does not exist in the
-normal set, base=42).
+So this refuses TWO things, not one: a spec whose first term is a bare set name (the 1219C check,
+which catches the mistake at its source and names it), and a spec whose resolved effect is not
+exactly the removal it claims (the backstop, which catches anything the first check misses).
+
+Two scripts needed this, so it lives in one file rather than one copy each -- a second copy is how
+the wrong spelling comes back (law 1219z: when a safe configuration is known, make it the only
+configuration).
+
+Prints `RESOLVED mode=.. base=N armed=M removed=[...] added=[...]` and exits 0 only when the spec
+removes exactly the levers it names and adds nothing. A lever that is not in this mode's set at
+all is reported as such: that is not a bug, it is a different experiment (`dit_mask8` does not
+exist in the normal set, base=42).
 
 Usage: lever_resolve.py <model> <fast|normal> <spec>
 """
@@ -22,11 +34,27 @@ import sys
 
 os.environ.pop("TT_BIO_LEVERS", None)
 
+# A spec's FIRST term decides which set it edits. These name a set; anything else is a lever.
+SET_TERMS = {"fast", "normal", "wh", "bh", "wh_fast", "bh_fast", "wh_normal", "bh_normal"}
+
 
 def main():
     if len(sys.argv) != 4:
         sys.exit("usage: lever_resolve.py <model> <fast|normal> <spec>")
     model, mode, spec = sys.argv[1], sys.argv[2], sys.argv[3]
+
+    # LAW 1219C, checked BEFORE the model is even imported: the mistake is in the spelling, and a
+    # message that names the rule is worth more than one that reports a mismatched set downstream.
+    head = spec.split(",")[0].strip()
+    if head and head[0] not in "+-":
+        if head.lower() in SET_TERMS:
+            sys.exit(
+                "STOP (law 1219C): %r starts with the set name %r, so it edits the SHARED %s set, "
+                "not %s's own. Spell an ablation with a leading sign: '-%s'."
+                % (spec, head, head, model, spec.split(",")[0].split("-")[-1]))
+        sys.exit("STOP (law 1219C): %r must start with a sign: '-%s' removes, '+%s' adds."
+                 % (spec, head, head))
+
     import tt_bio.openfold3_fold as O
     import tt_bio.tenstorrent as T
     normal, fast = O.BH_MODEL_LEVERS[model]
