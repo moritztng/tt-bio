@@ -1481,6 +1481,8 @@ def _preflight_msa_cache(models: list) -> None:
         targets.append(DATA)
     if "opendde-abag" in models:
         targets.append(OPENDDE_ABAG_DATA)
+    if "opendde-v2-dsdna" in models:
+        targets.append(OPENDDE_V2_DSDNA_DATA)
 
     from tt_bio.cache import cached, seq_hash
 
