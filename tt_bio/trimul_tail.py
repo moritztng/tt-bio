@@ -901,8 +901,8 @@ def gin_ragged(x, wpT, wgT, bias, ckc, grid, S, mask=None, memory_config=None):
 T2 = False
 T2_STATS = [0, 0]       # served, declined
 # T2's stage ablation: compute_ln.cpp's bits 1 LN, 2 p GEMM, 4 gate GEMM + sigmoid, 8 epilogue, 16 the plain form's
-# sigmoid alone (the reader and writer still move every byte); 64 the reader skips its per-block DRAM reads, 32 the
-# writer its writes (non-moved T2 only). Diagnostic only, 0 in every model path.
+# sigmoid alone (the reader and writer still move every byte), 64 the p GEMM twice, 128 the re-tile; 256 the reader
+# skips its per-block DRAM reads, 32 the writer its writes (non-moved T2 only). Diagnostic only, 0 in every model path.
 T2_ABL = 0
 # T2m / T2CM data-movement ablation (bench only, 0 in every model path): reader_moved.cpp bits 1 skip the gather's
 # L1 reads, 2 skip the stage's DRAM reads; writer_moved.cpp 4 skips the g / z reads, 8 the writes.

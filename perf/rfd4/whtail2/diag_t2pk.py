@@ -109,11 +109,16 @@ def run_cfg(z, cfg):
 # 1. Stage ablations (bf16 z, shipped WH_NORMAL_LEVERS)
 ABL_ARMS = [
     ("pk_base", {}),
-    ("abl_comp_only", {"T2_ABL": 96}),
-    ("abl_noread", {"T2_ABL": 64}),
+    ("abl_comp_only", {"T2_ABL": 256 | 32}),
+    ("abl_noread", {"T2_ABL": 256}),
+    ("abl_gemm2x", {"T2_ABL": 64}),
+    ("abl_comp_gemm2x", {"T2_ABL": 256 | 32 | 64}),
     ("abl_nowrite", {"T2_ABL": 32}),
     ("abl_noretile", {"T2_ABL": 128}),
-    ("abl_comp_noretile", {"T2_ABL": 224}),
+    ("abl_comp_noretile", {"T2_ABL": 256 | 32 | 128}),
+    ("abl_comp_nogemm", {"T2_ABL": 256 | 32 | 2}),
+    ("abl_comp_noln", {"T2_ABL": 256 | 32 | 1}),
+    ("abl_comp_noepi", {"T2_ABL": 256 | 32 | 8}),
     ("abl_io_only", {"T2_ABL": 155}),
     ("abl_nogemm", {"T2_ABL": 2}),
 ]
