@@ -51,6 +51,26 @@ def _res(rnd):
     return getattr(rnd, "residual", rnd)
 
 
+def bfp8(t):
+    """The value a bfloat8_b tile holds, back in float64. `ttnn` is imported here, not at the top, so a
+    host-only user of this reference needs none."""
+    import ttnn
+    return ttnn.to_torch(ttnn.from_torch(t.to(torch.float32).contiguous(), dtype=ttnn.bfloat8_b,
+                                         layout=ttnn.TILE_LAYOUT)).double()
+
+
+def with_bfp8_z(rnd):
+    """`rnd`, with the pair stream stored as bfp8 between blocks: the recipe the card runs when a lever puts z
+    on bfloat8_b (`pair_bfp8z`, and on a padded call `mask_at_mix_z8`). A floor that keeps z in bf16 there reads
+    the storage format as an arithmetic error, which is why `test_rfd4_trunk_golden._floor_weights` does the same
+    for bfp8 weights."""
+    def stored(t):
+        return rnd(t)
+    stored.residual = _res(rnd)
+    stored.z = bfp8
+    return stored
+
+
 def rms_norm(x, weight, eps=EPS):
     out = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + eps)
     return out if weight is None else out * weight
