@@ -2225,7 +2225,9 @@ def seq_linear(
     if not _seq_mm.SEQ_MM_ENABLED:
         return None
 
-    from .. import autograd as ag
+    # autograd is already imported here (ops.taping() is on above); reach it through sys.modules
+    # like every other taped site in this file, so the inference path keeps no static import of it.
+    import sys as _sys; ag = _sys.modules["tt_bio.autograd"]
     from .. import tenstorrent as TT
 
     tx, tw = ag._wrap(x), ag._wrap(w)
