@@ -51,6 +51,6 @@ for leg in a1 b1 b2 a2; do
   echo "$(date -u +%FT%TZ) start $tag TT_BIO_LEVERS='$LV'" >> "$L"
   TT_BIO_LEVERS="$LV" timeout 2400 $PY perf/bxf_of3/hostprof.py --tree "$WT" --repeat 4 $F \
       --label "$tag" --out "$O/$tag.json" > "$O/$tag.log" 2>&1
-  echo "$(date -u +%FT%TZ) end $tag rc=$?" >> "$L"
+  rc=$?; echo "$(date -u +%FT%TZ) end $tag rc=$rc" >> "$L"
 done
 echo "$(date -u +%FT%TZ) LANE DONE" >> "$L"

@@ -24,6 +24,6 @@ for leg in a1:1 b1:6 b2:6 a2:1; do
   cd $T
   timeout 2700 $PY $T/perf/bxf_of3/rate.py --tree $T --data $B/spd-data $F --width $w --passes 2 \
     --samples 1 --inputs $IN --out $O/$MODE-$tag.json > $O/$MODE-$tag.out 2>&1
-  echo "$(date -u +%FT%TZ) end $tag rc=$? $(grep -h 'RATE' $O/$MODE-$tag.out | tail -1)" >> $L
+  rc=$?; echo "$(date -u +%FT%TZ) end $tag rc=$rc $(grep -h 'RATE' $O/$MODE-$tag.out | tail -1)" >> $L
 done
 echo "$(date -u +%FT%TZ) ABBA LANE DONE" >> $L

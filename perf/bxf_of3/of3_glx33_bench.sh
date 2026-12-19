@@ -15,4 +15,4 @@ g=$(bash $GUARD 2>&1 | grep FOREIGN | grep -v "user=ttuser cwd=/home/ttuser/bxf/
 echo "$(date -u +%FT%TZ) chip $CHIP $MODE $SCRIPT $TAG tree $(git rev-parse --short HEAD) start" >> $L
 timeout 2400 $PY perf/bxf_of3/$SCRIPT $F --tree $WT --out $O/${MODE}-$TAG.json "$@" \
     > $O/${MODE}-$TAG.log 2>&1
-echo "$(date -u +%FT%TZ) BENCH DONE rc=$? $(tail -3 $O/${MODE}-$TAG.log | tr '\n' ' ' | cut -c1-300)" >> $L
+rc=$?; echo "$(date -u +%FT%TZ) BENCH DONE rc=$rc $(tail -3 $O/${MODE}-$TAG.log | tr '\n' ' ' | cut -c1-300)" >> $L

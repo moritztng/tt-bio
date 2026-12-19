@@ -24,6 +24,6 @@ for leg in a1 b1 b2 a2; do
   echo "$(date -u +%FT%TZ) chip $CHIP $MODE leg $leg hold=${H:-no} load=$(cut -d' ' -f1-3 /proc/loadavg)" >> "$L"
   timeout 3600 $PY "$T/perf/bxf_of3/served_timeline.py" --tree "$T" --data "$B/spd-data" $F $H \
     --samples 1 --inputs "$IN" --out "$O/$MODE-$leg.json" > "$O/$MODE-$leg.out" 2>&1
-  echo "$(date -u +%FT%TZ) leg $leg rc=$?" >> "$L"
+  rc=$?; echo "$(date -u +%FT%TZ) leg $leg rc=$rc" >> "$L"
 done
 echo "$(date -u +%FT%TZ) TRUNKSTAGE LANE DONE" >> "$L"

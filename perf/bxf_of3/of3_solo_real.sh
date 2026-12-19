@@ -16,4 +16,4 @@ echo "$(date -u +%FT%TZ) chip $CHIP $MODE solo $TGT start load=$(cut -d' ' -f1-3
 cd $T
 timeout 1800 $PY $T/perf/bxf_of3/served_timeline.py --tree $T --data $B/spd-data $F --samples 1 \
   --inputs $TGT --out $O/$MODE-$TGT.json > $O/$MODE-$TGT.out 2>&1
-echo "$(date -u +%FT%TZ) end $TGT rc=$?" >> $L
+rc=$?; echo "$(date -u +%FT%TZ) end $TGT rc=$rc" >> $L

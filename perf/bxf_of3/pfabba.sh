@@ -9,6 +9,6 @@ for S in 1 5; do
     /home/ttuser/tt-bio-dev/env/bin/python3 perf/bxf_of3/rate.py --tree /home/ttuser/.coworker/wt/bxf-of3-pf \
     --inputs 9TH6_512,9W89_512,9W8A_512,9TY2_512,9W3L_512,9LV4_512 --fast --samples $S --abba \
     --out $O/s$S.json > $O/s$S.log 2>&1
-  echo "$(date -u +%FT%TZ) end samples=$S rc=$? $(grep ABBA $O/s$S.log)" >> $O/run.log
+  rc=$?; echo "$(date -u +%FT%TZ) end samples=$S rc=$rc $(grep ABBA $O/s$S.log)" >> $O/run.log
 done
 echo "$(date -u +%FT%TZ) PFABBA DONE" >> $O/run.log

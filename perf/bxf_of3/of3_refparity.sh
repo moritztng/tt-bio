@@ -19,6 +19,6 @@ for leg in pre:$PRE post:$WT; do
       timeout 1800 /home/ttuser/tt-bio-dev/env/bin/python3 perf/bxf_of3/unshared_cond.py --tree $tree --fast \
       --samples 4 --mps 4 --member-cond --stack cl_pad,plm,zij --reps 2 \
       --out $O/$tag.json ) > $O/$tag.log 2>&1
-  echo "$(date -u +%FT%TZ) end $tag rc=$? plddt=$(python3 -c "import json,sys;print(json.load(open('$O/$tag.json'))['plddt'])" 2>/dev/null)" >> $O/lane.log
+  rc=$?; echo "$(date -u +%FT%TZ) end $tag rc=$rc plddt=$(python3 -c "import json,sys;print(json.load(open('$O/$tag.json'))['plddt'])" 2>/dev/null)" >> $O/lane.log
 done
 touch $O/DONE

@@ -35,7 +35,7 @@ for leg in w4b_1:4: w2b:2: w6b:6: w8b:8: w4l:4:--atom-loop w4b_2:4:; do
   timeout 2400 $PY perf/bxf_of3/unshared_cond.py --tree $WT $FASTARG \
       --samples $S --mps $S --member-cond --stack $stack $extra --reps 3 \
       --out $O/$MODE-$tag.json > $O/$MODE-$tag.log 2>&1
-  echo "$(date -u +%FT%TZ) end $tag rc=$? $(cat $O/$MODE-$tag.json 2>/dev/null | tr -d '\n' | head -c 400)" >> $L
+  rc=$?; echo "$(date -u +%FT%TZ) end $tag rc=$rc $(cat $O/$MODE-$tag.json 2>/dev/null | tr -d '\n' | head -c 400)" >> $L
 done
 touch $O/DONE-$MODE
 echo "$(date -u +%FT%TZ) LANE DONE" >> $L

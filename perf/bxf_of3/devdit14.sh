@@ -8,7 +8,7 @@ run () { tag=$1; L=$2; m=$3
   TT_VISIBLE_DEVICES=3 TT_BIO_LEASE_CARDS=3 TT_BIO_LEASE_HOLDER=worker:bxf-of3 TT_BIO_LEVERS="+of3_trunk_trace$L" TT_BIO_TRACE_REGION_MB=192 \
     timeout 600 /home/ttuser/tt-bio-dev/env/bin/python3 perf/bxf_of3/trunk_devtime.py $m --n 3 --diffusion \
     --out $O/$tag.json > $O/$tag.log 2>&1
-  echo "$(date -u +%FT%TZ) end $tag rc=$?" >> $O/run.log; }
+  rc=$?; echo "$(date -u +%FT%TZ) end $tag rc=$rc" >> $O/run.log; }
 run f_base "" --fast
 run f_adaln ",+adaln_mod" --fast
 run f_atomsdpa ",+atom_sdpa" --fast

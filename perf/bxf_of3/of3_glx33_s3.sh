@@ -17,4 +17,4 @@ for i in $(seq 240); do
 done
 echo "$(date -u +%FT%TZ) screen2 done (i=$i), starting S3 ABBA" >> $L
 bash $WT/perf/bxf_of3/of3_glx33_stk.sh $CHIP fast "$S3" s3
-echo "$(date -u +%FT%TZ) S3 CHAIN DONE rc=$?" >> $L
+rc=$?; echo "$(date -u +%FT%TZ) S3 CHAIN DONE rc=$rc" >> $L

@@ -25,7 +25,7 @@ guard_or_stop() {
 guard_or_stop
 TT_BIO_LEVERS="+dit_shoist" timeout 900 $PY perf/bxf_of3/shoist_reach.py --tree $WT $F \
     --out $O/${MODE:0:1}_reach_c$CHIP.json > $O/${MODE:0:1}_reach_c$CHIP.log 2>&1
-echo "$(date -u +%FT%TZ) reach rc=$? $(grep -h REACH $O/${MODE:0:1}_reach_c$CHIP.log | cut -c1-300)" >> $L
+rc=$?; echo "$(date -u +%FT%TZ) reach rc=$rc $(grep -h REACH $O/${MODE:0:1}_reach_c$CHIP.log | cut -c1-300)" >> $L
 
 for leg in base1 sh1 sh2 base2; do
   guard_or_stop
@@ -34,6 +34,6 @@ for leg in base1 sh1 sh2 base2; do
   echo "$(date -u +%FT%TZ) start $tag" >> $L
   TT_BIO_LEVERS="$LV" timeout 1500 $PY perf/bxf_of3/hostprof.py --tree $WT --repeat 4 $F --label $tag \
       --out $O/$tag.json > $O/$tag.log 2>&1
-  echo "$(date -u +%FT%TZ) end $tag rc=$? $(grep -h MEDIAN $O/$tag.log | cut -c1-160)" >> $L
+  rc=$?; echo "$(date -u +%FT%TZ) end $tag rc=$rc $(grep -h MEDIAN $O/$tag.log | cut -c1-160)" >> $L
 done
 echo "$(date -u +%FT%TZ) SH LANE DONE" >> $L

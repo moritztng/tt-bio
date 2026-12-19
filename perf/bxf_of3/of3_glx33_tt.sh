@@ -22,6 +22,6 @@ for leg in base1 tt1 tt2 base2; do
   echo "$(date -u +%FT%TZ) start $tag" >> $L
   TT_BIO_LEVERS="$LV" timeout 1500 $PY perf/bxf_of3/hostprof.py --tree $WT --repeat 4 $F --label $tag \
       --out $O/$tag.json > $O/$tag.log 2>&1
-  echo "$(date -u +%FT%TZ) end $tag rc=$? $(grep -h MEDIAN $O/$tag.log | cut -c1-160) $(grep -ch 'captured\|capture refused' $O/$tag.log)" >> $L
+  rc=$?; echo "$(date -u +%FT%TZ) end $tag rc=$rc $(grep -h MEDIAN $O/$tag.log | cut -c1-160) $(grep -ch 'captured\|capture refused' $O/$tag.log)" >> $L
 done
 echo "$(date -u +%FT%TZ) TT LANE DONE" >> $L

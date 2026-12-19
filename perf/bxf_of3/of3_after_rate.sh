@@ -16,6 +16,6 @@ for mode in fast normal; do
   of3_gate_wait 0 $O/lane.log 480 || exit 4
   timeout 2400 /home/ttuser/tt-bio-dev/env/bin/python3 perf/bxf_of3/foldmany_smoke.py \
       --tree $WT $f --out $O/$mode.json > $O/$mode.log 2>&1
-  echo "$(date -u +%FT%TZ) $mode rc=$? $(tr -d '\n' < $O/$mode.json 2>/dev/null | head -c 400)" >> $O/lane.log
+  rc=$?; echo "$(date -u +%FT%TZ) $mode rc=$rc $(tr -d '\n' < $O/$mode.json 2>/dev/null | head -c 400)" >> $O/lane.log
 done
 touch $O/DONE

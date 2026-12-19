@@ -15,5 +15,5 @@ echo "$(date -u +%FT%TZ) chip $CHIP $MODE shallow start load=$(cut -d' ' -f1-3 /
 cd $T
 timeout 3000 $PY $T/perf/bxf_of3/served_timeline.py --tree $T --data $O/data $F --samples 1 \
   --inputs 28VJ_512,9HL2_512 --out $O/$MODE.json > $O/$MODE.out 2>&1
-echo "$(date -u +%FT%TZ) end rc=$?" >> $L
+rc=$?; echo "$(date -u +%FT%TZ) end rc=$rc" >> $L
 echo "$(date -u +%FT%TZ) SHALLOW LANE DONE" >> $L

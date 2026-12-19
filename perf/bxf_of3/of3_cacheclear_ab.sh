@@ -18,6 +18,6 @@ for leg in a1: b1:--no-cache-clear b2:--no-cache-clear a2:; do
   echo "$(date -u +%FT%TZ) start $tag [$flag] load=$(cut -d' ' -f1-3 /proc/loadavg)" >> $L
   timeout 1800 $PY $T/perf/bxf_of3/served_timeline.py --tree $T --data $B/spd-data $F --samples 1 \
     $flag --inputs $IN --out $O/$MODE-$tag.json > $O/$MODE-$tag.out 2>&1
-  echo "$(date -u +%FT%TZ) end $tag rc=$? $(grep -h '^\[stl\] p2' $O/$MODE-$tag.out | tr '\n' ' ')" >> $L
+  rc=$?; echo "$(date -u +%FT%TZ) end $tag rc=$rc $(grep -h '^\[stl\] p2' $O/$MODE-$tag.out | tr '\n' ' ')" >> $L
 done
 echo "$(date -u +%FT%TZ) CACHEAB LANE DONE" >> $L

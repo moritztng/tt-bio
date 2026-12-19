@@ -36,7 +36,7 @@ for arm in base test; do
   timeout 10800 $PY perf/spd/bench.py --model openfold3 --out $d/c$CHIP --chip $CHIP \
       --arm "${P}${arm}${M}" --inputs "$IN" --seed 101 --warm 3 \
       --data /home/ttuser/bxf/spd-data > $d.log 2>&1
-  echo "$(date -u +%FT%TZ) end $arm rc=$?" >> $L
+  rc=$?; echo "$(date -u +%FT%TZ) end $arm rc=$rc" >> $L
 done
 touch $O/DONE-$SET-$MODE
 echo "$(date -u +%FT%TZ) LANE DONE (score on pc with perf/spd/grade.py)" >> $L

@@ -14,5 +14,5 @@ echo "$(date -u +%FT%TZ) chip $CHIP $MODE tree $(git -C $T rev-parse --short HEA
 cd $T
 timeout 3000 $PY $T/perf/bxf_of3/served_timeline.py --tree $T --data $B/spd-data $F \
   --samples 1 --inputs $IN --out $O/$MODE.json > $O/$MODE.out 2>&1
-echo "$(date -u +%FT%TZ) end rc=$? $(grep -c '^\[stl\]' $O/$MODE.out) folds" >> $L
+rc=$?; echo "$(date -u +%FT%TZ) end rc=$rc $(grep -c '^\[stl\]' $O/$MODE.out) folds" >> $L
 echo "$(date -u +%FT%TZ) STL LANE DONE" >> $L

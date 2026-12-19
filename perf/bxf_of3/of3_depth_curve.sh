@@ -32,4 +32,4 @@ echo "$(date -u +%FT%TZ) chip $CHIP $MODE rows=$ROWS $TGT start load=$(cut -d' '
 cd $T
 timeout 1800 $PY $T/perf/bxf_of3/served_timeline.py --tree $T --data $D $F --samples 1 \
   --inputs $TGT --out $O/$MODE-$TGT-$ROWS.json > $O/$MODE-$TGT-$ROWS.out 2>&1
-echo "$(date -u +%FT%TZ) end rows=$ROWS rc=$?" >> $L
+rc=$?; echo "$(date -u +%FT%TZ) end rows=$ROWS rc=$rc" >> $L

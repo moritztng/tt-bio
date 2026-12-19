@@ -13,5 +13,5 @@ echo "$(date -u +%FT%TZ) chip $CHIP $MODE max_msa=$NM start load=$(cut -d' ' -f1
 cd $T
 timeout 3000 $PY $T/perf/bxf_of3/served_timeline.py --tree $T --data $B/spd-data $F --samples 1 \
   --max-msa $NM --inputs 28VJ_512,9DBP_512,9HL2_512 --out $O/$MODE-$NM.json > $O/$MODE-$NM.out 2>&1
-echo "$(date -u +%FT%TZ) end rc=$?" >> $L
+rc=$?; echo "$(date -u +%FT%TZ) end rc=$rc" >> $L
 echo "$(date -u +%FT%TZ) MSADEPTH LANE DONE" >> $L

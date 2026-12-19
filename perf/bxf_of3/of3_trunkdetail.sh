@@ -15,5 +15,5 @@ echo "$(date -u +%FT%TZ) chip $CHIP $MODE $DEPTH start load=$(cut -d' ' -f1-3 /p
 cd $T
 timeout 3000 $PY $T/perf/bxf_of3/served_timeline.py --tree $T --data $D $F --samples 1 \
   --inputs $IN --out $O/$MODE-$DEPTH-c$CHIP.json > $O/$MODE-$DEPTH-c$CHIP.out 2>&1
-echo "$(date -u +%FT%TZ) end rc=$?" >> $L
+rc=$?; echo "$(date -u +%FT%TZ) end rc=$rc" >> $L
 echo "$(date -u +%FT%TZ) TRUNKDETAIL LANE DONE" >> $L

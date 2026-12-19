@@ -6,6 +6,6 @@ for m in fast normal; do F=""; [ $m = fast ] && F=--fast
   echo "$(date -u +%FT%TZ) start $m" >> $O/run.log
   TT_VISIBLE_DEVICES=3 TT_BIO_LEASE_CARDS=3 TT_BIO_LEASE_HOLDER=worker:bxf-of3 timeout 900 \
     /home/ttuser/tt-bio-dev/env/bin/python3 perf/bxf_of3/fold_timeline.py $F --out $O/$m.json > $O/$m.log 2>&1
-  echo "$(date -u +%FT%TZ) end $m rc=$?" >> $O/run.log
+  rc=$?; echo "$(date -u +%FT%TZ) end $m rc=$rc" >> $O/run.log
 done
 echo "$(date -u +%FT%TZ) TL14 DONE" >> $O/run.log

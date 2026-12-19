@@ -18,4 +18,4 @@ g=$(bash $GUARD 2>&1 | grep FOREIGN | grep -v "user=ttuser cwd=/home/ttuser/bxf/
 [ -n "$g" ] && { echo "$(date -u +%FT%TZ) STOP foreign: $g" >> $L; exit 4; }
 echo "$(date -u +%FT%TZ) chip $CHIP $MODE $TAG tree $(git rev-parse --short HEAD) start" >> $L
 timeout 1800 $PY perf/bxf_of3/fold_timeline.py $F --reps 3 --out $O/${MODE}-$TAG.json "$@" > $O/${MODE}-$TAG.log 2>&1
-echo "$(date -u +%FT%TZ) TL DONE rc=$? $(tail -c 600 $O/${MODE}-$TAG.log | tr -d "\n" | tail -c 400)" >> $L
+rc=$?; echo "$(date -u +%FT%TZ) TL DONE rc=$rc $(tail -c 600 $O/${MODE}-$TAG.log | tr -d "\n" | tail -c 400)" >> $L

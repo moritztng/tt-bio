@@ -23,6 +23,6 @@ for arm in base test; do
   echo "$(date -u +%FT%TZ) start $d arm=$spec" >> $L
   timeout 5400 $PY perf/spd/bench.py --model openfold3 --out $d/c$CHIP --chip $CHIP --arm "$spec" \
       --inputs "$IN" --seed 101 --warm 3 --data /home/ttuser/bxf/spd-data > $d.log 2>&1
-  echo "$(date -u +%FT%TZ) end $d rc=$?" >> $L
+  rc=$?; echo "$(date -u +%FT%TZ) end $d rc=$rc" >> $L
 done
 echo "$(date -u +%FT%TZ) GRADE2 LANE DONE" >> $L

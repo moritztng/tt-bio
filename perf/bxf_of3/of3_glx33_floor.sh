@@ -24,4 +24,4 @@ echo "$(date -u +%FT%TZ) chip $CHIP $MODE floor start tree $(git rev-parse --sho
 g=$(bash $GUARD 2>&1 | grep FOREIGN | grep -v "user=ttuser cwd=/home/ttuser/bxf/")
 [ -n "$g" ] && { echo "$(date -u +%FT%TZ) STOP foreign: $g" >> $L; exit 4; }
 timeout 3600 $PY perf/bxf_of3/trunk_devtime.py $F --diffusion --out $O/c$CHIP-$MODE.json > $O/c$CHIP-$MODE.log 2>&1
-echo "$(date -u +%FT%TZ) FLOOR DONE rc=$? $(tail -n 3 $O/c$CHIP-$MODE.log | tr '\n' ' ' | cut -c1-200)" >> $L
+rc=$?; echo "$(date -u +%FT%TZ) FLOOR DONE rc=$rc $(tail -n 3 $O/c$CHIP-$MODE.log | tr '\n' ' ' | cut -c1-200)" >> $L

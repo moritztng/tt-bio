@@ -21,6 +21,6 @@ for arm in base lev lev base; do
   echo "$(date -u +%FT%TZ) start $arm" >> $L
   TT_BIO_LEVERS="+of3_trunk_trace$X" timeout 900 $PY perf/bxf_of3/trunk_devtime.py $F --n 3 --diffusion \
      --out $O/c$CHIP-$arm-$n.json > $O/c$CHIP-$arm-$n.log 2>&1
-  echo "$(date -u +%FT%TZ) end $arm rc=$? $(tail -n 2 $O/c$CHIP-$arm-$n.log | tr '\n' ' ' | cut -c1-200)" >> $L
+  rc=$?; echo "$(date -u +%FT%TZ) end $arm rc=$rc $(tail -n 2 $O/c$CHIP-$arm-$n.log | tr '\n' ' ' | cut -c1-200)" >> $L
 done
 echo "$(date -u +%FT%TZ) DIT LANE DONE" >> $L
