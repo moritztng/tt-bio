@@ -50,6 +50,19 @@ def _dev(t, dev, dtype=ttnn.bfloat16):
 _bf16 = REF.bf16
 
 
+def _pad_mask(mask, n):
+    """The token mask a bucketed call runs with: the real tokens, then zeros out to the bucket."""
+    return torch.nn.functional.pad(mask.to(torch.float32), (0, n - mask.shape[1]))
+
+
+def _floor_mode(mod, masks, rnd=None):
+    """The floor's rounding for a call this module makes with these masks: the release recipe, plus bfp8 storage
+    on the pair stream whenever the module's own `pair_dtype` says the card stores z that way. Asking the module
+    keeps the test honest when a lever set changes: nothing here names a lever."""
+    rnd = rnd or REF.bf16_mixed
+    return REF.with_bfp8_z(rnd) if mod.pair_dtype(masks) == ttnn.bfloat8_b else rnd
+
+
 def _rel_rms(a, b):
     return ((a - b).pow(2).mean().sqrt() / b.pow(2).mean().sqrt()).item()
 
@@ -246,10 +259,10 @@ def test_trunk_stack(nlayers, cycles, mode):
     g = torch.Generator().manual_seed(13)
     conds = [torch.randn(1, 128, DIM_COND, generator=g, dtype=torch.float64) for _ in range(cycles)]
     ref_s, ref_z = REF.trunk(w, s0, z0, conds, mask, nlayers, n_heads=HEADS)
-    fl_s, fl_z = REF.trunk(wb, _bf16(s0), _bf16(z0), [_bf16(c) for c in conds], mask, nlayers,
-                           n_heads=HEADS, rnd=rnd)
     mod = TR.Trunk(_scope(w), TR.compute_kernel_config(), nlayers, HEADS, residual_dtype=res_dtype)
     masks = TR.trunk_masks(mask, dev, residual_dtype=res_dtype)
+    fl_s, fl_z = REF.trunk(wb, _bf16(s0), _bf16(z0), [_bf16(c) for c in conds], mask, nlayers,
+                           n_heads=HEADS, rnd=_floor_mode(mod, masks, rnd))
     s, z = mod(_dev(s0, dev), _dev(z0, dev), [_dev(c, dev) for c in conds], masks)
     pair = mask[:, :, None] * mask[:, None, :]
     got_s, got_z = ttnn.to_torch(s).double(), ttnn.to_torch(z).double()
@@ -312,8 +325,10 @@ def test_mask_at_mix_ragged_length(monkeypatch):
     g = torch.Generator().manual_seed(23)
     conds = [torch.randn(1, 100, DIM_COND, generator=g, dtype=torch.float64) for _ in range(cycles)]
     ref_s, ref_z = REF.trunk(w, s0, z0, conds, mask, nlayers, n_heads=HEADS)
-    fl_s, fl_z = REF.trunk(wb, s0, z0, conds, mask, nlayers, n_heads=HEADS, rnd=REF.bf16_mixed)
     mod = TR.Trunk(_scope(w), TR.compute_kernel_config(), nlayers, HEADS, residual_dtype=ttnn.float32)
+    # `run_bucketed` pads 100 to 128 itself; the floor reads the padded call's pair dtype from the module.
+    fl_s, fl_z = REF.trunk(wb, s0, z0, conds, mask, nlayers, n_heads=HEADS,
+                           rnd=_floor_mode(mod, mod.masks_for(_pad_mask(mask, 128), dev)))
     s, z = mod.run_bucketed(s0, z0, conds, mask, dev)
     assert tuple(s.shape) == (1, 100, DIM) and tuple(z.shape) == (1, 100, 100, DIM_PAIR)
     pair = mask[:, :, None] * mask[:, None, :]
@@ -353,8 +368,10 @@ def test_trunk_run_bucketed_ragged_length():
     g = torch.Generator().manual_seed(23)
     conds = [torch.randn(1, 100, DIM_COND, generator=g, dtype=torch.float64) for _ in range(cycles)]
     ref_s, ref_z = REF.trunk(w, s0, z0, conds, mask, nlayers, n_heads=HEADS)
-    fl_s, fl_z = REF.trunk(wb, s0, z0, conds, mask, nlayers, n_heads=HEADS, rnd=REF.bf16_mixed)
     mod = TR.Trunk(_scope(w), TR.compute_kernel_config(), nlayers, HEADS, residual_dtype=ttnn.float32)
+    # `run_bucketed` pads 100 to 128 itself; the floor reads the padded call's pair dtype from the module.
+    fl_s, fl_z = REF.trunk(wb, s0, z0, conds, mask, nlayers, n_heads=HEADS,
+                           rnd=_floor_mode(mod, mod.masks_for(_pad_mask(mask, 128), dev)))
     s, z = mod.run_bucketed(s0, z0, conds, mask, dev)
     assert tuple(s.shape) == (1, 100, DIM) and tuple(z.shape) == (1, 100, 100, DIM_PAIR)
     pair = mask[:, :, None] * mask[:, None, :]

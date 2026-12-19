@@ -143,6 +143,31 @@ def sample_aiclk(stop, out, *, period=2.0, load=None, power=None, stamps=None):
         stop.wait(period)
 
 
+_SPOT_PATHS = None
+
+
+def spot():
+    """One (AICLK MHz, watts) reading per visible chip, taken on the CALLING thread.
+
+    `during` samples on a background thread, which a tight ttnn loop can starve: ttnn's device
+    synchronize holds the GIL, so a bench whose timed region is one synchronize_device after
+    another collects zero samples and reports no clock at all (RFD4 T1 screen on .108,
+    2026-12-19, which read `"aiclk": {}` beside perfectly good timings). Call this between
+    timed arms, where the GIL is yours, and the numbers carry a clock again.
+    """
+    global _SPOT_PATHS
+    if _SPOT_PATHS is None:
+        try:
+            _SPOT_PATHS = _sysfs_paths()
+        except Exception:
+            _SPOT_PATHS = []
+    try:
+        rd = _sysfs_reading(_SPOT_PATHS) if _SPOT_PATHS else _tt_smi_reading()
+        return [(None if c is None else aiclk_reading(int(c)), w) for c, w in rd]
+    except Exception:
+        return []
+
+
 class during:
     """Context manager: sample the clock for the duration, then report it.
 
