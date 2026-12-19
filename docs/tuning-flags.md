@@ -1293,6 +1293,16 @@ from 19.47 to 17.94 s (1.085x). On 32 binder designs the designed chain moves 5.
 seed-to-seed spread (32/32 under), radius of gyration KS p is 0.967, clashes and bond outliers are unchanged, and
 cross-chip digests match 4/4. The HiFi2 bf16 variant (`pair_block_fast`, 18.45 s at 336 batch 4, 1.061x, n=32
 pass) stays opt-in. Blackhole and RFD4 training are unchanged.
+Opt-in on Wormhole, four designs a batch: RFD4's two widest token-track matmuls take a wider matmul block
+(`tok_mm_wide`, off by default). A block reads its own rows and columns from DRAM, so fewer and wider blocks move
+less data even when they leave cores idle, and the combined projection and the first feed-forward matmul move
+55 MB a call instead of 93 MB. Four 336-token designs in the 352 bucket go from 16.31 to 16.22 s each on one chip
+at 1000 MHz (1.0055x), measured as alternating runs on one chip. The block sums its inputs in the same order, so a
+single trunk call returns the same bits, but a whole design does not: over 60 steps and 180 trunk passes the
+designed chain moves 1.59 A median against a 28.04 A seed-to-seed spread (32/32 under), radius of gyration KS p is
+0.999, and clashes and bond outliers are unchanged, so the binder grade passes on 32 designs. The block is chosen
+for a batch of four and is not used at other batch sizes, and Blackhole, every other model and RFD4 training are
+unchanged.
 On Wormhole, RFD4's triangle multiplication runs its three input projections at LoFi while keeping the LayerNorm at
 HiFi4 (`trimul_t1_lofi`), folds that LayerNorm's gamma into the projection weights in float64 on the host so the
 kernel drops two circular buffers, their DRAM reads and the per-row multiply and add (`t1_ln_nogb`), and holds the
