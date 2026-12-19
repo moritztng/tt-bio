@@ -193,6 +193,17 @@ def main() -> None:
     res["best_wc_256"] = list(best_wc_256)
     print(f"[pick] best_wc_128={best_wc_128} ({bt128} ms)  best_wc_256={best_wc_256} ({bt256} ms)", flush=True)
 
+    # Land everything Part B needs NOW: the trunk A/B below is the long tail of this probe and a
+    # timeout there used to throw away the measured wc picks and the OR_WFL verdict with it.
+    out_p = Path(args.out)
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+
+    def dump(tag):
+        out_p.write_text(json.dumps(res, indent=2) + "\n")
+        print(f"[probe] wrote {out_p} ({tag})", flush=True)
+
+    dump("pre-trunk checkpoint")
+
     # 4. Full depth=3 Trunk.__call__ traced + eager A/B on 128 b64 and 256 b16
     if not args.skip_trunk and Path(args.weights).exists():
         state, config = N.load_checkpoint(args.weights)
@@ -309,12 +320,10 @@ def main() -> None:
             P9._free_tensors([s, z, c_tt, cond_packed, masks])
             ttnn.synchronize_device(dev)
             trunk_ab[f"{n}_b{b}"] = rows
-        res["trunk_ab"] = trunk_ab
+            res["trunk_ab"] = trunk_ab
+            dump(f"trunk {n}_b{b}")
 
-    out_p = Path(args.out)
-    out_p.parent.mkdir(parents=True, exist_ok=True)
-    out_p.write_text(json.dumps(res, indent=2) + "\n")
-    print(f"[probe] wrote {out_p}", flush=True)
+    dump("final")
 
 
 if __name__ == "__main__":

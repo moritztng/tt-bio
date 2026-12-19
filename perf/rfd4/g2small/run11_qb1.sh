@@ -4,14 +4,12 @@
 #                  + abl attribution + outer_residual WRITE_FLUSH + depth=3 Trunk A/B
 #                  (V6 -> +bmm_wc -> +OR_WFL -> +BH_minmm_HiFi2 -> +BH_minmm_LoFi -> V6_end).
 # Part B (~35 min): paired whole-design fair/run.py A/B using the measured best bmm_wc from Part A:
-#   - 128 b32 base (anchor)
-#   - 128 b64 V6 (ref)
-#   - 128 b64 V6 + bmm_wc + OR_WFL (100% bit-exact vs V6)
-#   - 128 b64 V6 + bmm_wc + OR_WFL + BH_minmm_HiFi2 (incl. PairUpdate._factors)
+# Arms run decisive-first, so a short window still answers "does 128 clear 3.00x":
+#   - 128 b32 base (anchor, fixes the G2 denominator in-window)
 #   - 128 b128 l64 V6 + bmm_wc + OR_WFL (100% bit-exact vs V6)
 #   - 128 b128 l64 V6 + bmm_wc + OR_WFL + BH_minmm_HiFi2
-#   - 128 b192 l64 V6 + bmm_wc + OR_WFL + BH_minmm_HiFi2
-#   - 256 b32 l16 V6 + bmm_wc + OR_WFL + BH_minmm_HiFi2
+#   - 128 b64 V6 (ref) / + bmm_wc + OR_WFL / + BH_minmm_HiFi2 (per-lever attribution ladder)
+#   - 128 b192 l64 and 256 b32 l16 with the full stack, window permitting
 set -euo pipefail
 CARD="${1:-2}"
 OUT="${2:-/home/ttuser/scratch/rfn-bh-small/out11}"
@@ -42,7 +40,7 @@ echo "$(stamp) === Run 11 start host=$(hostname) card=$CARD load=$(cut -d' ' -f1
 # Part A: bit-exactness + micro + depth=3 Trunk A/B
 if [ ! -f "$OUT/probe_bmm_wc.json" ]; then
   echo "$(stamp) [Part A] probe_bmm_wc.py"
-  timeout -s INT -k 60 900 "$PY" "$ROOT/perf/rfd4/g2small/probe_bmm_wc.py" \
+  timeout -s INT -k 60 780 "$PY" "$ROOT/perf/rfd4/g2small/probe_bmm_wc.py" \
     --weights "$W" --out "$OUT/probe_bmm_wc.json" || echo "$(stamp) [Part A] WARN rc=$?, Part B uses fallback configs"
 fi
 
@@ -82,6 +80,12 @@ run_fair() {
 run_fair "128_b32_base" 200 \
   -- "${FAIR128[@]}" --batch 32 --lane-width 32 --out "$OUT/fair_128_b32_base"
 
+run_fair "128_b128_l64_v6_wc" 460 TT_BIO_LEVERS="$V6" TT_BIO_BRES_WC="$WC128" TT_BIO_OR_WFL="$WFL" \
+  -- "${FAIR128[@]}" --batch 128 --lane-width 64 --heads-on-card --out "$OUT/fair_128_b128_l64_v6_wc"
+
+run_fair "128_b128_l64_v7_hifi2" 460 TT_BIO_LEVERS="$V6" TT_BIO_BRES_WC="$WC128" TT_BIO_OR_WFL="$WFL" TT_BIO_TOK_MIN_MM_BH=1 \
+  -- "${FAIR128[@]}" --batch 128 --lane-width 64 --heads-on-card --out "$OUT/fair_128_b128_l64_v7_hifi2"
+
 run_fair "128_b64_v6" 260 TT_BIO_LEVERS="$V6" \
   -- "${FAIR128[@]}" --batch 64 --lane-width 64 --heads-on-card --out "$OUT/fair_128_b64_v6"
 
@@ -90,12 +94,6 @@ run_fair "128_b64_v6_wc" 260 TT_BIO_LEVERS="$V6" TT_BIO_BRES_WC="$WC128" TT_BIO_
 
 run_fair "128_b64_v7_hifi2" 260 TT_BIO_LEVERS="$V6" TT_BIO_BRES_WC="$WC128" TT_BIO_OR_WFL="$WFL" TT_BIO_TOK_MIN_MM_BH=1 \
   -- "${FAIR128[@]}" --batch 64 --lane-width 64 --heads-on-card --out "$OUT/fair_128_b64_v7_hifi2"
-
-run_fair "128_b128_l64_v6_wc" 460 TT_BIO_LEVERS="$V6" TT_BIO_BRES_WC="$WC128" TT_BIO_OR_WFL="$WFL" \
-  -- "${FAIR128[@]}" --batch 128 --lane-width 64 --heads-on-card --out "$OUT/fair_128_b128_l64_v6_wc"
-
-run_fair "128_b128_l64_v7_hifi2" 460 TT_BIO_LEVERS="$V6" TT_BIO_BRES_WC="$WC128" TT_BIO_OR_WFL="$WFL" TT_BIO_TOK_MIN_MM_BH=1 \
-  -- "${FAIR128[@]}" --batch 128 --lane-width 64 --heads-on-card --out "$OUT/fair_128_b128_l64_v7_hifi2"
 
 run_fair "128_b192_l64_v7_hifi2" 640 TT_BIO_LEVERS="$V6" TT_BIO_BRES_WC="$WC128" TT_BIO_OR_WFL="$WFL" TT_BIO_TOK_MIN_MM_BH=1 \
   -- "${FAIR128[@]}" --batch 192 --lane-width 64 --heads-on-card --out "$OUT/fair_128_b192_l64_v7_hifi2"
