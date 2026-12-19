@@ -1601,7 +1601,8 @@ SDPA_FILL = True
 #: PopVax's shape (9TH6-A + 120-mer, 620 tokens, thinking_medium): -1.26 s a design, WH paired A/B on one Galaxy
 #: chip at 1000 MHz. 35 paired seeds, binder grade PASS on all five oracle-free columns, designed-chain CA RMSD
 #: median 2.73 A against a two-seed floor of 27.28 A, ratio 0.100 against a 0.5 kill line (state/rfd4-3x.md).
-#: `mask_at_mix_z8` is in Wormhole `--fast` only (WH_FAST_LEVERS below), and the reason it is not in normal is worth keeping. With `mask_at_mix` it lets a padded call
+#: `mask_at_mix_z8` is in both Wormhole sets: `--fast` has carried it since the 620-token grade below, and normal
+#: takes it on the 336 b4 structural grade (state/rfn/WH-TAIL2.md). With `mask_at_mix` it lets a padded call
 #: carry the bfloat8_b pair stream that `pair_bfp8z` otherwise gives an unpadded call only. 620 real tokens in the
 #: 640 bucket:
 #: whole design 82.923 -> 78.404 s (-4.52 s, 5.45 %), WH paired A/B back to back on one Galaxy chip
@@ -1609,7 +1610,7 @@ SDPA_FILL = True
 #: gyration KS p 0.693 with a median delta of 0.222 A inside the 0.354 A two-seed floor, designed-chain CA RMSD
 #: median 5.92 A against a 27.83 A floor, ratio 0.213 against a 0.5 kill line (state/rfd4-3x.md). An earlier grade
 #: read this lever's RoG at p 0.040 before the two-seed floor existed; the regrade at 35 paired seeds is what stands.
-#: It stays opt-in anyway, because the trunk parity suite rejects it: at 100 real tokens in a 128 bucket the z
+#: What kept it out of normal until 2026-12-19 is that the trunk parity suite rejects it: at 100 real tokens in a 128 bucket the z
 #: stream lands 4.632e-02 from the float64 reference against a bf16-mixed floor of 8.066e-03, 5.7x its floor, and
 #: five more cases breach by 3.7-5.7x. The absolute bar passes in every one; it is the floor that is left behind,
 #: which is the signal that the stream is no longer running the precision recipe the floor models.
@@ -1717,7 +1718,8 @@ WH_FAST_LEVERS = ((NORMAL_LEVERS - {"pair_bias_fuse"})
 #: p=0.967, CA RMSD median 5.13 A against a 28.38 A seed floor, 32/32 under; state/rfn/WH-TRANSITION.md). `pair_block_fast`
 #: (HiFi2 bf16, -1.116 s at b4, n=32 PASS) remains opt-in. Blackhole is graded separately.
 WH_NORMAL_LEVERS = (NORMAL_LEVERS | {"trimul_t1_stats", "trimul_t1_fgmask", "trimul_t2_psig", "trimul_t1b8_near",
-                                     "pair_block_lofi", "trimul_t2pk", "trimul_ln_fused"} | WH_TOKEN_LEVERS)
+                                     "pair_block_lofi", "trimul_t2pk", "trimul_ln_fused",
+                                     "mask_at_mix_z8"} | WH_TOKEN_LEVERS)
 
 
 #: Levers training leaves out (D43, state/r4t/rows/perf.md): every lever that serves at crop 256. With all on, the
