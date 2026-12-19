@@ -78,6 +78,9 @@
 #ifndef T1WSTREAM
 #define T1WSTREAM 0
 #endif
+#ifndef T1_WPAIR
+#define T1_WPAIR 0
+#endif
 // The streamed launch multicasts gamma/beta as its first row message; trimul_tail never pairs it with T1_LN_NO_GB.
 static_assert(!(T1WSTREAM && T1_LN_NO_GB), "T1WSTREAM sends gamma/beta, T1_LN_NO_GB has none");
 #include "api/dataflow/dataflow_api.h"
@@ -157,7 +160,7 @@ void kernel_main() {
     constexpr auto b_args = TensorAccessorArgs<a_args.next_compile_time_args_offset()>();
     const auto oa = TensorAccessor(a_args, get_common_arg_val<uint32_t>(7));
     const auto ob = TensorAccessor(b_args, get_common_arg_val<uint32_t>(8));
-    t1_gather::Gather<NB, IL, ABL, T1B8, T1GMASK> gather;
+    t1_gather::Gather<NB, IL, ABL, T1B8, T1GMASK, T1_WPAIR, (QN + 1) / 2> gather;
 #endif
 #if T1STATS
 #if T1SPLIT

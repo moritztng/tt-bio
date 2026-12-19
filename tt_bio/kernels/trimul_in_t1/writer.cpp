@@ -43,6 +43,9 @@
 #ifndef T1WSTREAM
 #define T1WSTREAM 0
 #endif
+#ifndef T1_WPAIR
+#define T1_WPAIR 0
+#endif
 #include "api/dataflow/dataflow_api.h"
 #include "gather.hpp"
 #include "unit.hpp"
@@ -115,7 +118,7 @@ void kernel_main() {
     constexpr uint32_t TB = t1_gather::TB;
     constexpr bool WR_GM = T1GMASK && !(T1SPLIT && QORD == 1);
     constexpr bool WR_B8 = T1B8 || T1B8_B;
-    t1_gather::Gather<NB, IL, ABL, WR_B8, WR_GM> gather;
+    t1_gather::Gather<NB, IL, ABL, WR_B8, WR_GM, T1_WPAIR, (QN + T1SPLIT) / (1 + T1SPLIT)> gather;
     gather.init(stage_cb, tt::CBIndex::c_26);
     [[maybe_unused]] uint32_t last_mk_page = ~0u;
 

@@ -116,7 +116,7 @@ T1_LEVERS = frozenset({
 KNOBS = (
     "T1_LN_BLK", "T1_PSIG_NOSTALL", "T1_LN_BATCH", "T1_LN_FUSED", "T1_LN_HIFI4", "T1_LN_NO_GB",
     "T1_XN8", "T1_RR", "T1_H_OUTER", "T1_GATH_WR", "T1_WFL", "T1_Q_ORDER", "T1_ZIL", "T1_ZPRE",
-    "T1_FGD", "T1_NB", "T1_ROWS", "T1_B8_IL16", "T1_ABL",
+    "T1_FGD", "T1_NB", "T1_ROWS", "T1_B8_IL16", "T1_ABL", "T1_WPAIR",
 )
 DEF = {k: getattr(TT, k) for k in KNOBS}
 
@@ -219,8 +219,13 @@ for B in batches:
                 ("abl_allcmp", {**bc, "T1_ABL": 15}),
                 # write-pattern probes (gather.hpp, wrong bytes, timing only): a / b as one 512 B write a tile a
                 # face pair, or one whole 1088 B tile a face pair, instead of two 128 B writes an item
-                ("abl_wpair",  {**bc, "T1_ABL": 16384}),
-                ("abl_wtile",  {**bc, "T1_ABL": 32768}),
+                ("abl_wpair",       {**bc, "T1_ABL": 16384}),
+                ("abl_wtile",       {**bc, "T1_ABL": 32768}),
+                ("abl_wpair_noexp", {**bc, "T1_WPAIR": 1, "T1_ABL": 65536}),
+                ("abl_wquad",       {**bc, "T1_ABL": 131072}),
+                # real, bit-exact pair-combined mantissa hold (gather.hpp T1_WPAIR)
+                ("wpair1",          {**bc, "T1_WPAIR": 1}),
+                ("wpair2",          {**bc, "T1_WPAIR": 2}),
             ]
 
         if A.arms:

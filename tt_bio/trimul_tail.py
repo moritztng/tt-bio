@@ -2211,6 +2211,9 @@ T1_ABL = 0                        # bench-only stage-skip bits (kernels/trimul_i
 # Bench-only: a uint32 ROW_MAJOR [512, 16] DRAM tensor turns on the reader's and writer's per-stage cycle counters
 # (kernels/trimul_in_t1/gather.hpp T1PROF); each dumps its 16 counters to row (noc0 y * 16 + x) * 2 + risc. None = off.
 T1_PROF = None
+# Pair-combined mantissa hold (gather.hpp T1_WPAIR, bit-exact at bfp8 IL 8 split): 0 off, 1 batched 512+32 B + per-tile
+# barrier/flush, 2 interleaved 512+32 B per tile + deferred flush at the next pair's hl == 0.
+T1_WPAIR = 0
 # L1 operand placement for Boltz-2 512-token c_z=128 on BH ("auto" places a + bfp8 x/y in L1 when free L1 fits; "" = DRAM).
 T1_L1_OUTPUT = "auto"             # "auto", "", or explicit a, b, g, ab
 T1_L1_BACK = "auto"               # "auto", "", or explicit x, y, xy
@@ -2348,7 +2351,7 @@ def _t1_ln_batch_mb(opt_lnb, il, pre, stats, multi_ln1, no_gb=0):
 
 def t1_cb_plan(kt, ct2, ntg, mask, rb=None, nb=None, il=None, w8=False, split=False, b8=False, fg=False, plan=None,
                ng=None, qn=None, pre=False, stats=False, skip_rd_stage=False, dbl_out=None,
-               ln_batch=None, fgd=None, zpre=None, no_gb=0, t1_lnf=0, b8b=False, wstream=False):
+               ln_batch=None, fgd=None, zpre=None, no_gb=0, t1_lnf=0, b8b=False, wstream=False, wpair=0):
     """T1's circular buffers per core for one launch of the (kt, ct2, ntg) plan,
     ([(index, tiles)], [(index, fp32 tiles)]); tiles are bf16 but in T1_W_CBS under `w8` and T1_B8_CBS under `b8`.
     Independent of N: N only sets how many units each core runs. `split` (T1_SPLIT): c_2's two channel tiles become
@@ -2395,6 +2398,9 @@ def t1_cb_plan(kt, ct2, ntg, mask, rb=None, nb=None, il=None, w8=False, split=Fa
     if (b8 or b8b) and il == 8:
         slots = qn // (2 if split else 1)
         bf += [(26, -(-slots // 2))] + ([(27, -(-slots // 2))] if (split and b8) else [])
+    if wpair and b8 and il == 8 and split and not skip_rd_stage:
+        wslots = -(-qn // 2)
+        bf = [(i, wslots * 8 if i in (24, 25) else t) for i, t in bf]
     if ng:
         gsbw = 4 if ng % 4 == 0 else (2 if ng % 2 == 0 else 1)
         bf += [(18, 2 * kt * gsbw if wstream else kt * ng),  # Wg_out: 2-slot streamed or resident
@@ -2475,11 +2481,12 @@ def t1_cb_b8(i, w8, b8, b8b=False):
 
 def t1_cb_bytes(kt, ct2, ntg, mask, rb=None, nb=None, w8=False, split=False, b8=False, il=None, plan=None, ng=None,
                 qn=None, pre=False, fg=False, skip_rd_stage=False, dbl_out=None, ln_batch=None, fgd=None, zpre=None,
-                no_gb=0, t1_lnf=0, xn8=False, b8b=False, wstream=False):
+                no_gb=0, t1_lnf=0, xn8=False, b8b=False, wstream=False, wpair=0):
+    use_wpair = bool(wpair and b8 and il == 8 and split and not skip_rd_stage)
     bf, f32 = t1_cb_plan(kt, ct2, ntg, mask, rb, nb, il=il, w8=w8, split=split, b8=b8, plan=plan, ng=ng, qn=qn, pre=pre, fg=fg,
                          skip_rd_stage=skip_rd_stage, dbl_out=dbl_out, ln_batch=ln_batch, fgd=fgd, zpre=zpre,
-                         no_gb=no_gb, t1_lnf=t1_lnf, b8b=b8b, wstream=wstream)
-    return (sum(t * (MG.tile_bytes(ttnn.bfloat8_b) if (t1_cb_b8(i, w8, b8, b8b) or (xn8 and i == 1)) else BF16_TILE)
+                         no_gb=no_gb, t1_lnf=t1_lnf, b8b=b8b, wstream=wstream, wpair=wpair)
+    return (sum(t * (MG.tile_bytes(ttnn.bfloat8_b) if ((t1_cb_b8(i, w8, b8, b8b) and not (use_wpair and i in (24, 25))) or (xn8 and i == 1)) else BF16_TILE)
                 for i, t in bf)
             + sum(t for _, t in f32) * FP32_TILE)
 
@@ -2776,6 +2783,9 @@ def _build_t1(x, ln_w, ln_b, wpT, wgT, wgo, outs, grid, ckc, mask, eps, il, nb, 
         abl.append(("T1_GATH_WR", "1"))
     if opt_wfl:
         abl.append(("T1WFL", "1"))
+    wpair = int(T1_WPAIR) if (T1_WPAIR and b8 and il == 8 and split and not skip_rd_stage) else 0
+    if wpair:
+        abl.append(("T1_WPAIR", str(wpair)))
     sp_sig = _sigpoly(True, allow_lut2z=True)
     if _t1_psig() or (fg and sp_sig and not RNE & 2):
         abl.append(("T1_PSIG", "1"))
@@ -2827,11 +2837,11 @@ def _build_t1(x, ln_w, ln_b, wpT, wgT, wgo, outs, grid, ckc, mask, eps, il, nb, 
     bf, f32 = t1_cb_plan(kt, ct2, ntg, "gather" if gm else mask is not None, nb=nb, il=il, w8=w8, split=split, b8=b8, fg=fg, ng=ng, qn=qn,
                          pre=ln1 == 2, stats=bool(st), skip_rd_stage=skip_rd_stage,
                          dbl_out=opt_dbl, ln_batch=ln_mb if ln_mb else False, fgd=opt_fgd, zpre=opt_zpre,
-                         no_gb=no_gb, t1_lnf=t1_lnf, b8b=b8b, plan=(1, il) if wstream else None, wstream=wstream)
+                         no_gb=no_gb, t1_lnf=t1_lnf, b8b=b8b, plan=(1, il) if wstream else None, wstream=wstream, wpair=wpair)
     g8 = outs[2].dtype == ttnn.bfloat8_b
     use_xn8 = bool(xn8 and ln1 == 0)
     cbs = ([_cb_fmt(i, core_grid, t, ttnn.bfloat8_b)
-            if t1_cb_b8(i, w8, b8, b8b) or (g8 and i == 19) or (i == 7 and x.dtype == ttnn.bfloat8_b)
+            if (t1_cb_b8(i, w8, b8, b8b) and not (wpair and i in (24, 25))) or (g8 and i == 19) or (i == 7 and x.dtype == ttnn.bfloat8_b)
             or (use_xn8 and i == 1)
             else _cb(i, core_grid, t) for i, t in bf]
            + [_cb_fmt(i, core_grid, t, ttnn.float32) for i, t in f32])
@@ -3039,7 +3049,7 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
            T1_RB, T1_SBW, T1_ABL, _t1_psig(), bool(T1_PSIG_FIRST), t1_opts,
            b8, b8b, il, w8, split, mcast, g8, gm, fg,
            _t1_ln_blk(), _t1_ln_fused(B, stats, 0), bool(T1_LN_HIFI4), no_gb, xn8,
-           pair, stats is not None, T1_STATS_RND, wstream, T1_PROF is not None)
+           pair, stats is not None, T1_STATS_RND, wstream, int(T1_WPAIR), T1_PROF is not None)
     lay = [(0, pkey[1], 0, pkey[2])] if wstream else t1_layout(
         pkey, w8, not pair and (T1_LNPASS or _lever("trimul_t1_lnpass")), il, mask is not None, nb,
         None if pair else t1_regroup(pkey, w8, il, mask is not None, nb))
@@ -3087,8 +3097,8 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
             [xn.buffer_address()] if ln1 == 1 else [mask.buffer_address()] if gm else [])
         prof = [] if T1_PROF is None else [T1_PROF]
         if prof:
-            reader.common_runtime_args = reader.common_runtime_args + [T1_PROF.buffer_address()]
-            writer.common_runtime_args = writer.common_runtime_args + [T1_PROF.buffer_address()]
+            reader.common_runtime_args = list(reader.common_runtime_args) + [T1_PROF.buffer_address()]
+            writer.common_runtime_args = list(writer.common_runtime_args) + [T1_PROF.buffer_address()]
         pd = ttnn.ProgramDescriptor(kernels=entry["kernels"], semaphores=entry["sems"], cbs=entry["cbs"])
         ttnn.generic_op([src, wpT, wgT, wgo, ln_w, ln_b] + ([mask] if mask is not None else []) + outs
                         + ([xn] if ln1 == 1 else []) + ([stats] if stats is not None and ln1 != 2 else []) + prof, pd)
