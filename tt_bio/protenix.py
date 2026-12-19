@@ -455,6 +455,15 @@ MOL1_DIT_BH = frozenset({"dit_shoist", "atom_mm16", "adaln_mod"})
 # docking set reads DockQ +0.0148 [+0.0013, +0.0362], CA-lDDT +0.0030, TM +0.0028, pLDDT +0.0007, ipTM +0.0097, with the
 # same-seed top pose at 0.454 A against that panel own 0.850 A re-seed floor and 0.221 A on the complexes that reproduce
 # inside 2x the 0.60 A bar. The 512-aa set reads DockQ +0.0094, CA-lDDT +0.0029, TM +0.0014, pose 0.214 A.
+# Plus trimul_t1b8_near, T1 reading its near pair operand in bfp8, priced on its own after the stack landed.
+# Within-chip ABBA on three .33 Galaxy chips against a clean main tree, one target each, warm folds, AICLK sampled
+# in-fold: 9TH6_512 59.47 -> 55.45 s/fold (1.0724x, 1334 MHz both arms), 9LLG_512 55.63 -> 52.94 s (1.0507x at
+# 1337), 9W89_512 57.91 -> 56.53 s (1.0255x clock-adjusted, 1332 / 1331). Output is card-independent: chip 7
+# reproduces chip 13's three per-seed digests exactly, and each arm repeats its own digest across both of its legs.
+# Accuracy over the same 11-complex docking set, 44 paired folds, scored by perf/spd/grade.py: PASS on both sets.
+# DockQ +0.0047, CA-lDDT +0.0021 [+0.0001, +0.0049], TM +0.0009, pLDDT -0.0005, ipTM -0.0061, docking equal at
+# 32/44, same-seed top pose 0.501 A against that panel's own 0.844 A re-seed floor and 0.223 A (worst 0.547) on
+# the complexes that reproduce inside the 0.60 A bar.
 # Evidence: state/bxf/MOL1.md and state/bxf/VERDICT-mol1.md.
 MOL1_BH_L3 = frozenset({
     "triatt_sdpa_tail", "triatt_tail_zt", "triatt_pack_grid", "triatt_tail_t_pipe", "pair_x8t", "ws_lut2",
@@ -463,7 +472,7 @@ MOL1_BH_L3 = frozenset({
     "trimul_t1b8", "trimul_t2_psig", "trimul_bres_bh", "dit_mask_mcast", "dit_kv_res", "dit_q128", "dit_rec_k",
     "dit_step_mm", "dit_gres", "dit_mmgate", "dit_lean", "dit_hifi2", "dit_adaln_m5", "dit_mask_bf16", "adaln32",
     "atom_frame", "atom_adaln32", "atom_ws", "atom_kvcat", "atom_gres", "small_mm", "pz_rows_dev", "dit_shoist_mm",
-    "dit_ew_f32"})
+    "dit_ew_f32", "trimul_t1b8_near"})
 # trimul_t2cm leaves normal mode with this stack: the T2 tail levers supersede it.
 MOL1_BH_L3_DROP = frozenset({"trimul_t2cm"})
 MOL1_BH = MOL1_T1 | MOL1_DIT_BH | T1_PSIG | {"trimul_t2", "trimul_t2w", "trimul_bres", "trunk_hifi2",
