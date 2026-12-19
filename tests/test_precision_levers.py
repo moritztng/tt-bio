@@ -237,7 +237,7 @@ def test_boltz2_mode_sets_name_only_known_levers():
                                                     "pair_trans_pb", "diff_lanes", "dit_qsplit", "dit_sdpa_rd",
                                                     "dit_sig_cons", "dit_sig_bf16", "dit_hifi2", "dit_w8",
                                                     "dit_qkvf_h2", "triatt_lofi_sn", "dit_gres_m2", "dit_gres_96", "dit_fc12g_b2a_96",
-                                                    "dit_act_l1_tok", "dit_cond_l1_b1"}
+                                                    "dit_act_l1_tok", "dit_cond_l1_b1", "opm_fused", "atom_dit_fuse"}
     assert B.WH_LEVERS_NORMAL <= B.WH_LEVERS_FAST
     assert B.BH_LEVERS_NORMAL <= B.BH_LEVERS_FAST
     assert B.BH_LEVERS_FAST - B.BH_LEVERS_NORMAL == {"acc_off", "trimul_bres_bh", "opm_b8", "trimul_gin", "triatt_lofi",
@@ -660,3 +660,27 @@ def test_triatt_lofi_sn_lever(monkeypatch):
             TST.sdpa_tail(t, t, t, t, t, wo, t, t, 1.0, ending=ending)
     TST._CACHE.clear()
     assert seen == [T.ttnn.MathFidelity.LoFi, T.ttnn.MathFidelity.HiFi2, T.ttnn.MathFidelity.HiFi2]
+
+
+def test_atom_fuse_and_opm_fused_levers(monkeypatch):
+    """`opm_fused`, `atom_dit_fuse`, and `atom_sdpa_frame` are registered Blackhole-only levers, absent from
+    shared and Wormhole sets; the graded pair is in Boltz-2's Blackhole normal (and so fast) set while
+    `atom_sdpa_frame` stays opt-in, and `opm_fused.eligible` rejects Wormhole and non-tile-aligned sizes."""
+    from tt_bio import boltz2, opm_fused as OF
+
+    new_levers = {"opm_fused", "atom_dit_fuse", "atom_sdpa_frame"}
+    assert new_levers <= frozenset(T.LEVERS)
+    assert new_levers <= T.UNGRADED_LEVERS
+    assert not new_levers & (T.NORMAL_LEVERS | T.FAST_LEVERS)
+    assert not new_levers & (boltz2.WH_LEVERS_NORMAL | boltz2.WH_LEVERS_FAST)
+    assert new_levers & boltz2.BH_LEVERS_NORMAL == {"opm_fused", "atom_dit_fuse"}
+    assert "atom_sdpa_frame" not in boltz2.BH_LEVERS_FAST
+
+    monkeypatch.setattr(T, "is_wormhole", lambda: True)
+    assert OF.eligible(None, None, None, None, None, 512, 512, 128) == "wormhole"
+    monkeypatch.setattr(T, "is_wormhole", lambda: False)
+    assert OF.eligible(None, None, None, None, None, 512, 512, 128) == "nodev"
+    class _Dummy:
+        def device(self):
+            return object()
+    assert OF.eligible(_Dummy(), None, None, None, None, 507, 507, 128) == "align"

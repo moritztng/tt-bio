@@ -1063,6 +1063,12 @@ four per-layer activations and the gated-residual output stay in L1 (`dit_gres_m
 and the three AdaLN conditioning streams are projected straight into L1 eight layers at a time (`dit_cond_l1_b1`).
 Same bits (one CIF digest across 16 folds, and across both arms at 256, 768 and 1024 tokens), taking 0.14 s off a
 512-token fold (4.72 to 4.55 s median over 8 interleaved pairs, AICLK 1294-1328 MHz sampled during the folds).
+The MSA module's outer product mean sums its per-sequence outer products on chip instead of writing a
+512 x 512 x 1024 intermediate to DRAM (`opm_fused`, MSAs up to 288 sequences; deeper ones take the old path), and
+each atom transformer layer runs as 3 programs instead of 19 (`atom_dit_fuse`). Not bit-exact: graded together on
+the normal bar, 11 complexes x 4 seeds, CA-lDDT -0.0006 [-0.0016, +0.0003], DockQ +0.0065 [-0.0000, +0.0133],
+docking 24 of 44 both ways. A 512-token fold on a p150a takes 0.18 s less (4.79 to 4.63 s, 79 interleaved quads,
+AICLK 1343-1350 MHz sampled during the folds).
 Between two traced diffusion steps the device waits on the sampler's host math, about 4 ms a step at B=8. The
 sampler rotates its points as `bmm(R^T, x^T)^T` (`boltz2.rotate_points`): the same products in the same order as
 `bmm(x, R)`, which the host's BLAS handles 2-3x faster than a 3-wide output. The fold is bit-identical and an 8-fold

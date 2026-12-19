@@ -6,6 +6,12 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
 ## [Unreleased]
 
 ### Changed
+- **Boltz-2 is faster on Blackhole.** The MSA module's outer product mean no longer writes its full pair-sized
+  intermediate to DRAM, and the atom transformer runs each layer as 3 programs instead of 19 (`opm_fused`,
+  `atom_dit_fuse`, normal and `--fast`). A 512-token fold on a p150a takes 4.63 s instead of 4.79 at 1350 MHz.
+  Accuracy holds on the normal grade (CA-lDDT -0.0006, docking 24 of 44 both ways); results are not bit-identical
+  to the previous release. `TT_BIO_LEVERS=-opm_fused,-atom_dit_fuse` turns them off
+  ([details](docs/tuning-flags.md#tt_bio_levers)).
 - **RFD4 designs are faster on Wormhole whenever the token count is padded to its bucket.** A padded call now
   carries the same block-fp8 pair stream an unpadded one already had (`mask_at_mix_z8`, which `--fast` already
   carried and normal now takes too). Four 336-token designs in the 352 bucket take 15.68 s each instead of 16.47
