@@ -388,10 +388,15 @@ class OF3DiffusionModule(Module):
         ql_pad = self.npe.ql_at_np(cl_pad, rl_noisy)               # [1, NP, 128]
         plm_postpu = ttnn.clone(plm) if _return_intermediates else None
 
-        # --- Encoder atom_transformer (gated OF3AtomTransformer) -> ql [1, n_atom, 128]. ---
+        atom_padded = (hasattr(atom_to_token_mean_tt, "shape")
+                       and int(atom_to_token_mean_tt.shape[2]) == NP
+                       and hasattr(atom_mask_col_na, "shape")
+                       and int(atom_mask_col_na.shape[1]) == NP)
+        # --- Encoder atom_transformer (gated OF3AtomTransformer) -> ql [1, NP|n_atom, 128]. ---
         ql_enc = self.enc_at(ql_pad, cl_pad, plm, atom_mask_col,
                              enc_key_block_idxs_tt, enc_valid_mask, enc_mask_bias,
-                             n_atom, NP, nb, cache=cache)          # [1, n_atom, 128]
+                             n_atom, NP, nb, cache=cache,
+                             **({"keep_pad": True} if atom_padded else {}))  # [1, NP|n_atom, 128]
         ttnn.deallocate(ql_pad)
         ql_enc_cp = ttnn.clone(ql_enc) if _return_intermediates else None
         return self._post_encoder(
@@ -434,8 +439,14 @@ class OF3DiffusionModule(Module):
         ql_pad = self.npe.ql_at_np(cl_pad, rl)                     # [S, NP, 128]
         if S > 1:
             ttnn.deallocate(rl)
+        atom_padded = (hasattr(atom_to_token_mean_tt, "shape")
+                       and int(atom_to_token_mean_tt.shape[2]) == NP
+                       and hasattr(atom_mask_col_na, "shape")
+                       and int(atom_mask_col_na.shape[1]) == NP)
+        out_padded = atom_padded and (not edm or int(samples[0][2].shape[1]) == NP)
         ql = self.enc_at(ql_pad, cl_pad, plm, atom_mask_col, enc_key_block_idxs_tt,
-                         enc_valid_mask, enc_mask_bias, n_atom, NP, nb, cache=cache)
+                         enc_valid_mask, enc_mask_bias, n_atom, NP, nb, cache=cache,
+                         **({"keep_pad": True} if atom_padded else {}))
         ttnn.deallocate(ql_pad)
         # The samples of one step share their noise level, so the sampler hands every one the
         # same ``si``. Its glue term and the DiT's conditioning are then computed once and
@@ -469,7 +480,8 @@ class OF3DiffusionModule(Module):
 
         rl_update = self._decode(a_b, ql, cl_pad, plm, atom_mask_col, atom_to_token_idx_tt,
                                  enc_key_block_idxs_tt, enc_valid_mask, enc_mask_bias,
-                                 n_atom, NP, nb, cache)            # [S, n_atom, 3]
+                                 n_atom, NP, nb, cache,
+                                 **({"keep_pad": True} if out_padded else {}))  # [S, NP|n_atom, 3]
         if not edm:
             if S == 1:
                 return [rl_update]
@@ -561,9 +573,12 @@ class OF3DiffusionModule(Module):
                   n_atom, NP, nb, t, sigma_data, _return_intermediates, cache):
         """DiT output -> ``xl_out`` [1, n_atom, 3], one sample. The other half of the split."""
         ai_postdit = ttnn.clone(ai_pad) if _return_intermediates else None
+        out_padded = (hasattr(ql_enc, "shape") and int(ql_enc.shape[1]) == NP
+                      and (xl_noisy is None or int(xl_noisy.shape[1]) == NP))
         rl_update = self._decode(ai_pad, ql_enc, cl_pad, plm, atom_mask_col,
                                  atom_to_token_idx_tt, enc_key_block_idxs_tt, enc_valid_mask,
-                                 enc_mask_bias, n_atom, NP, nb, cache)
+                                 enc_mask_bias, n_atom, NP, nb, cache,
+                                 **({"keep_pad": True} if out_padded else {}))
         rl_update_cp = ttnn.clone(rl_update) if _return_intermediates else None
         xl_out = self._edm(xl_noisy, rl_update, atom_mask_col_na, t, sigma_data)
         if _return_intermediates:
@@ -571,24 +586,26 @@ class OF3DiffusionModule(Module):
         return xl_out
 
     def _decode(self, ai_pad, ql_enc, cl_pad, plm, atom_mask_col, atom_to_token_idx_tt,
-                enc_key_block_idxs_tt, enc_valid_mask, enc_mask_bias, n_atom, NP, nb, cache):
-        """DiT output [S, n_tok_pad, 768] + encoder ql [S, n_atom, 128] -> ``rl_update``
-        [S, n_atom, 3]. Consumes both inputs."""
+                enc_key_block_idxs_tt, enc_valid_mask, enc_mask_bias, n_atom, NP, nb, cache,
+                keep_pad=False):
+        """DiT output [S, n_tok_pad, 768] + encoder ql [S, NP|n_atom, 128] -> ``rl_update``
+        [S, NP|n_atom, 3]. Consumes both inputs."""
         # --- layer_norm_a (fresh glue), keep padded for the decoder. ---
         ai_ln = ttnn.layer_norm(ai_pad, weight=self.ln_a_w, epsilon=1e-5,
                                 compute_kernel_config=self.compute_kernel_config)
         ttnn.deallocate(ai_pad)
 
-        # --- AtomAttentionDecoder (gated) -> rl_update [S, n_atom, 3]. ---
+        # --- AtomAttentionDecoder (gated) -> rl_update [S, NP|n_atom, 3]. ---
         # Decoder reuses the encoder's ql (atom_transformer output), cl, and the
         # post-pair-update plm -- the same (ql, cl, plm) the reference decoder consumes.
-        ql_dec = pad_dim(ql_enc, self._act_dtype, n_atom, NP)  # [S, NP, 128]
+        ql_dec = (ql_enc if hasattr(ql_enc, "shape") and int(ql_enc.shape[1]) == NP
+                  else pad_dim(ql_enc, self._act_dtype, n_atom, NP))  # [S, NP, 128]
         if ql_dec is not ql_enc:
             ttnn.deallocate(ql_enc)
         rl_update = self.dec(ai_ln, ql_dec, cl_pad, plm, atom_mask_col,
                              atom_to_token_idx_tt, enc_key_block_idxs_tt,
                              enc_valid_mask, enc_mask_bias, n_atom, NP, nb,
-                             cache=cache)
+                             cache=cache, keep_pad=keep_pad)
         ttnn.deallocate(ai_ln); ttnn.deallocate(ql_dec)
         return rl_update
 
@@ -603,4 +620,14 @@ class OF3DiffusionModule(Module):
         xl_out = ttnn.add(ttnn.multiply(xl_noisy, c_skip),
                           ttnn.multiply(rl_update, c_out))
         ttnn.deallocate(rl_update)
-        return ttnn.multiply(xl_out, atom_mask_col_na)
+        mask = atom_mask_col_na
+        if int(mask.shape[1]) != int(xl_out.shape[1]):
+            rm = ttnn.to_layout(mask, ttnn.ROW_MAJOR_LAYOUT)
+            sl = ttnn.slice(rm, [0, 0, 0], [1, int(xl_out.shape[1]), 1])
+            ttnn.deallocate(rm)
+            mask = ttnn.to_layout(sl, ttnn.TILE_LAYOUT)
+            ttnn.deallocate(sl)
+            out = ttnn.multiply(xl_out, mask)
+            ttnn.deallocate(mask)
+            return out
+        return ttnn.multiply(xl_out, mask)

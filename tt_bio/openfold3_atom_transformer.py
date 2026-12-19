@@ -268,7 +268,7 @@ class OF3AtomTransformer(Module):
     #: and 4 otherwise (`_superset` sizes it), and the frame carries lead zero rows in front and
     #: W - lead - N_QUERY behind. `_attend_superset` reads W off the bias.
 
-    def _superset(self, z_bias, mask_bias, key_block_idxs_tt, s, nb):
+    def _superset(self, z_bias, mask_bias, key_block_idxs_tt, s, nb, min_lead=0):
         """Per block ``(bias, q_terms, k_terms)`` for the superset attention, or ``()`` when a
         key window is not a contiguous run of atoms inside the superset (then the gathered path
         runs). Built once per rollout (`_superset_host`, or `_superset_device` on the card): the bias of key ``j`` of
@@ -282,7 +282,7 @@ class OF3AtomTransformer(Module):
         off = ws - torch.arange(nb) * nq                 # window start relative to the block
         if not torch.equal(idx, ws[:, None] + torch.arange(nk)) or int(off.max()) > 0:
             return ()
-        lead = -(int(off.min()) // nq) * nq              # whole tiles holding the furthest start
+        lead = max(min_lead, -(int(off.min()) // nq) * nq)  # whole tiles holding the furthest start
         W = lead + nk
         off = off + lead
         out = []
@@ -382,7 +382,7 @@ class OF3AtomTransformer(Module):
         return ttnn.reshape(o, (S, NP, H * dh))
 
     def __call__(self, a, s, z, atom_mask_col, key_block_idxs_tt, valid_mask,
-                 mask_bias, n_atom, NP, nb, cache=None):
+                 mask_bias, n_atom, NP, nb, cache=None, keep_pad=False):
         """a: [S, NP, 128] device, S noised samples at once (padded to a multiple of N_QUERY;
         a_init = cl when rl=None); s: [1, NP, 128]; z: [1, nb, N_QUERY, N_KEY, 16] device
         (blocked pair = plm);
@@ -405,7 +405,8 @@ class OF3AtomTransformer(Module):
         # The superset bias is built on the host, so a taped (training) forward keeps the
         # gathered path, whose pair bias stays on the tape.
         sup = (_cached(cache, (id(self), "superset"),
-                       lambda: self._superset(z_bias, mask_bias, key_block_idxs_tt, s, nb))
+                       lambda: self._superset(z_bias, mask_bias, key_block_idxs_tt, s, nb,
+                                              min_lead=nk if keep_pad else 0))
                if self._sdpa32 and not _taping() else ())
         kidx = key_block_idxs_tt if S == 1 or sup else _cached(
             cache, (id(self), "key_idx", S),
@@ -485,6 +486,14 @@ class OF3AtomTransformer(Module):
             x, x_l1 = ttnn.to_memory_config(x, ttnn.DRAM_MEMORY_CONFIG), x
             if x_l1 is not x:
                 ttnn.deallocate(x_l1)
+        if keep_pad:
+            # Zero padded rows [n_atom:NP] in TILE layout: _gate_add added a biased
+            # attention residual there and _transition's mask_add only masked the
+            # transition update. Keeping [S, NP, 128] avoids the RM slice here and
+            # the matching RM pad downstream.
+            y = ttnn.multiply(x, atom_mask_col)
+            ttnn.deallocate(x)
+            return y
         x = ttnn.to_layout(x, ttnn.ROW_MAJOR_LAYOUT)
         x = ttnn.slice(x, [0, 0, 0], [S, n_atom, 128])
         return ttnn.to_layout(x, ttnn.TILE_LAYOUT)
