@@ -42,6 +42,7 @@ import argparse
 import hashlib
 import json
 import os
+import shutil
 import statistics
 import subprocess
 import sys
@@ -158,6 +159,11 @@ def main():
         nonlocal size
         engine.max_parallel_samples = lane = min(width, a.lane_width or width)
         d = out / (f"b{width}" if lane == width else f"b{width}l{lane}") / f"{phase}-s{seed}"
+        # This batch owns this directory: a re-run of the same (width, phase, seed) supersedes whatever the last
+        # attempt left there. Without the wipe `write_cif` os.links its staged file onto a surviving CIF and dies
+        # with FileExistsError, which is how a cut --resume cell fails on its second attempt, in the compile batch
+        # it always re-runs. A banked measure seed never reaches here, so resumed designs are never touched.
+        shutil.rmtree(d, ignore_errors=True)
         waited, loud, wait_con = Contention.wait_quiet(a.max_foreign_cores, timeout=a.quiet_timeout)
         with clocksample.during(period=1.0) as clk, Contention() as con:
             t0 = time.perf_counter()
