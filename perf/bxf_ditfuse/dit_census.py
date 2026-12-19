@@ -35,6 +35,9 @@ TTNN_OPS = ("linear", "matmul", "layer_norm", "addcmul", "multiply", "add", "res
             "to_memory_config", "pad", "typecast", "sigmoid", "silu", "slice", "to_layout", "permute", "clone")
 
 
+VIEW_OPS = ("reshape", "unsqueeze")
+
+
 class Grabbed(Exception):
     pass
 
@@ -74,9 +77,11 @@ def main() -> int:
 
     def clocked(fn, reps):
         fn(); ttnn.synchronize_device(dev)
+        # A 6 ms replay x 20 ends before the sampler thread has resolved its sysfs paths, so the
+        # window is held open for >= 2 s: a timing without its clock is not a reading.
         with clocksample.during(period=0.2) as clk:
-            ts = []
-            for _ in range(reps):
+            ts, t_end = [], time.perf_counter() + 2.0
+            while len(ts) < reps or time.perf_counter() < t_end:
                 t0 = time.perf_counter(); fn(); ttnn.synchronize_device(dev)
                 ts.append(time.perf_counter() - t0)
         sm = clk.summary()
@@ -139,7 +144,9 @@ def main() -> int:
             finally:
                 blk[0] = None
         D._DiTBlock.__call__ = blk_call
-        ttnn.deallocate = lambda t, *r, **k: held.append(t) if blk[0] == 0 else real_dealloc(t, *r, **k)
+        # Every free is held through the record pass, not only block 0's: block 0's s-path linears
+        # read the stack's shared LN(s) and conditioning, which the stack frees after block 23.
+        ttnn.deallocate = lambda t, *r, **k: held.append(t)
         try:
             real_dealloc(real_call(self, a_, s_, z_, tm_, tmc_, cache=cache))
             ttnn.synchronize_device(dev)
@@ -156,11 +163,14 @@ def main() -> int:
 
         ops = []
         for i, (label, fn, ar, kw) in enumerate(rec):
+            if label in VIEW_OPS:   # no program; captured in a trace it corrupts the next captures
+                ops.append({"i": i, "op": label, "view": True})
+                continue
             def body(fn=fn, ar=ar, kw=kw, label=label):
                 for _ in range(24):
                     o = fn(*ar, **kw)
-                    if o is not None and not isinstance(o, tuple) and label not in ("reshape", "unsqueeze"):
-                        real_dealloc(o)   # a view op's output shares its input's buffer: never free it
+                    if o is not None and not isinstance(o, tuple):
+                        real_dealloc(o)
             try:
                 ms, clk = traced(body, a.reps)
             except Exception as e:  # noqa: BLE001 - a view op (reshape) or a refusal: record and go on
