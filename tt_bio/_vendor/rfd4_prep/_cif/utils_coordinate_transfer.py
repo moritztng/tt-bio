@@ -193,6 +193,10 @@ def _template_key(generated_res_name: str, missing_atoms: np.ndarray, residue_an
     return tuple(key)
 
 
+_TEMPLATE_CACHE: dict[tuple, AtomArray] = {}
+_TEMPLATE_CACHE_MAX = 512
+
+
 def _build_template(
     input_atom_array: AtomArray, generated_res_name: str, missing_atoms: np.ndarray, residue_annots: dict
 ) -> AtomArray:
@@ -266,7 +270,7 @@ def copy_generated_coordinates_to_input(
 
     extra_atoms_mask = np.zeros(len(input_atom_array), dtype=bool)
     missing_atoms_and_indices = []
-    templates = {}
+    input_annot_cats = frozenset(get_annotation_categories(input_atom_array, n_body="all"))
 
     # Each token's atom indices, ascending, as `token_id == t` would select them, built once rather
     # than one full-length mask per token.
@@ -341,9 +345,14 @@ def copy_generated_coordinates_to_input(
             if key is None:
                 template = _build_template(input_atom_array, generated_res_name, missing_atoms, residue_annots)
             else:
-                if key not in templates:
-                    templates[key] = _build_template(input_atom_array, generated_res_name, missing_atoms, residue_annots)
-                template = templates[key].copy()
+                cache_key = (input_annot_cats, key)
+                cached = _TEMPLATE_CACHE.get(cache_key)
+                if cached is None:
+                    cached = _build_template(input_atom_array, generated_res_name, missing_atoms, residue_annots)
+                    if len(_TEMPLATE_CACHE) >= _TEMPLATE_CACHE_MAX:
+                        _TEMPLATE_CACHE.clear()
+                    _TEMPLATE_CACHE[cache_key] = cached
+                template = cached.copy()
                 for k, v in residue_annots.items():
                     if k in POSITION_ANNOTATIONS and v is not None:
                         template.set_annotation(k, np.full(len(template), v))
