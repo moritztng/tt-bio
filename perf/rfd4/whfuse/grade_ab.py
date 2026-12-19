@@ -139,8 +139,12 @@ def main():
     ap.add_argument("--out", type=pathlib.Path)
     a = ap.parse_args()
 
+    # Parts are whatever cand-<part>/base-<part> pairs exist on disk, so a second counterbalanced round
+    # (c, d) extends both the ABBA timing and the graded population without renaming anything.
+    parts = sorted({d.name.split("-", 1)[1] for d in a.dir.glob("cand-*") if d.is_dir()}
+                   & {d.name.split("-", 1)[1] for d in a.dir.glob("base-*") if d.is_dir()})
     legs = {}
-    for name in ("cand-a", "base-a", "bitexact-a", "base-b", "cand-b"):
+    for name in [n for p in parts for n in (f"cand-{p}", f"base-{p}")] + ["bitexact-a"]:
         info = load_leg(a.dir / name)
         if info is not None:
             legs[name] = info
@@ -178,7 +182,7 @@ def main():
 
     # Counterbalanced ABBA timing summary
     pairs = []
-    for part in ("a", "b"):
+    for part in parts:
         c, b = legs.get(f"cand-{part}"), legs.get(f"base-{part}")
         if c and b and c["design_s_mean"] and b["design_s_mean"]:
             pairs.append({
@@ -221,7 +225,7 @@ def main():
     if a.grade and pairs:
         tt_cifs, ref_cifs, rows = [], [], []
         designed = targets = None
-        for part in ("a", "b"):
+        for part in parts:
             c, b = legs.get(f"cand-{part}"), legs.get(f"base-{part}")
             if not (c and b):
                 continue
