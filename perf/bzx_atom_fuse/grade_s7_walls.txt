@@ -1,0 +1,2 @@
+af vs n0: n=33 median delta -0.330 s/fold (5 samples), mean -0.444, median speedup 1.0108x, AICLK median 1350 (min of medians 1350)
+n0 AICLK medians during the fold: min 1350, median 1350.0, max 1350
