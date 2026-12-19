@@ -20257,9 +20257,27 @@ class PairWeightedAveraging(Module):
         return o
 
     def _heads_unpadded(self, mc, ws):
-        """`_heads_fused` without the head padding (see `_PWA_UNPADDED`)."""
+        """`_heads_fused` without the head padding (see `_PWA_UNPADDED`).
+
+        The rows go up in whole tiles: `(H * hd, rows, T) -> (H, hd * rows, T)` is a view only when
+        `rows % 32 == 0`, and otherwise ttnn builds a data-movement program for that exact shape,
+        2.26 s of host time per reshape for a 3,388-row OpenFold3 alignment, paid on every fold
+        because each alignment depth is a new shape. Every op here is per row, so zero rows
+        appended and cut off again leave the real rows' values alone."""
+        rows = int(mc.shape[0])
+        pad = -rows % 32
+        if pad:
+            z = ttnn.zeros((pad, *mc.shape[1:]), dtype=mc.dtype, layout=ttnn.TILE_LAYOUT,
+                           device=mc.device())
+            mp = ttnn.concat([mc, z], dim=0)
+            ttnn.deallocate(z)
+            out = self._heads_unpadded(mp, ws)
+            ttnn.deallocate(mp)
+            res = ttnn.slice(out, (0, 0, 0), (rows, *out.shape[1:]))
+            ttnn.deallocate(out)
+            return res
         H, hd = self.n_heads, self.head_dim
-        rows, T = int(mc.shape[0]), int(mc.shape[1])
+        T = int(mc.shape[1])
         lin = dict(compute_kernel_config=self.compute_kernel_config, core_grid=CORE_GRID_MAIN)
         proj = functools.partial(self._proj, lin=lin)
         v = proj(mc, self.m_weight)                              # [rows, T, H*hd]
