@@ -1,0 +1,37 @@
+[served] b59551868 normal RATE 9.127 s/fold ok=True aiclk 1350 load 4.6
+----------------------------------------
+Exception occurred during processing of request from ('127.0.0.1', 34290)
+Traceback (most recent call last):
+  File "/home/ttuser/bxf/of3-trees/b59551868/tt_bio/host_controller.py", line 738, in do_POST
+    _json_response(self, 200, store.lease(payload))
+  File "/home/ttuser/bxf/of3-trees/b59551868/tt_bio/host_controller.py", line 111, in _json_response
+    handler.wfile.write(data)
+  File "/home/ttuser/.local/share/uv/python/cpython-3.10-linux-x86_64-gnu/lib/python3.10/socketserver.py", line 826, in write
+    self._sock.sendall(b)
+BrokenPipeError: [Errno 32] Broken pipe
+
+During handling of the above exception, another exception occurred:
+
+Traceback (most recent call last):
+  File "/home/ttuser/.local/share/uv/python/cpython-3.10-linux-x86_64-gnu/lib/python3.10/socketserver.py", line 683, in process_request_thread
+    self.finish_request(request, client_address)
+  File "/home/ttuser/.local/share/uv/python/cpython-3.10-linux-x86_64-gnu/lib/python3.10/socketserver.py", line 360, in finish_request
+    self.RequestHandlerClass(request, client_address, self)
+  File "/home/ttuser/.local/share/uv/python/cpython-3.10-linux-x86_64-gnu/lib/python3.10/socketserver.py", line 747, in __init__
+    self.handle()
+  File "/home/ttuser/.local/share/uv/python/cpython-3.10-linux-x86_64-gnu/lib/python3.10/http/server.py", line 433, in handle
+    self.handle_one_request()
+  File "/home/ttuser/.local/share/uv/python/cpython-3.10-linux-x86_64-gnu/lib/python3.10/http/server.py", line 421, in handle_one_request
+    method()
+  File "/home/ttuser/bxf/of3-trees/b59551868/tt_bio/host_controller.py", line 750, in do_POST
+    _json_response(self, 500, {"error": str(exc)})
+  File "/home/ttuser/bxf/of3-trees/b59551868/tt_bio/host_controller.py", line 110, in _json_response
+    handler.end_headers()
+  File "/home/ttuser/.local/share/uv/python/cpython-3.10-linux-x86_64-gnu/lib/python3.10/http/server.py", line 535, in end_headers
+    self.flush_headers()
+  File "/home/ttuser/.local/share/uv/python/cpython-3.10-linux-x86_64-gnu/lib/python3.10/http/server.py", line 539, in flush_headers
+    self.wfile.write(b"".join(self._headers_buffer))
+  File "/home/ttuser/.local/share/uv/python/cpython-3.10-linux-x86_64-gnu/lib/python3.10/socketserver.py", line 826, in write
+    self._sock.sendall(b)
+BrokenPipeError: [Errno 32] Broken pipe
+----------------------------------------
