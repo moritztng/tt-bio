@@ -1,0 +1,26 @@
+"""Run perf/rfd4/fair/run.py in this process and print how many token programs the fused path took.
+
+`MM_GRES [runs, declines]` counts mm_gres epilogue programs, `GATE_RES` the gate_res_packed calls it
+replaces. An arm with the lever on and zero runs did not measure the lever."""
+import atexit
+import runpy
+import sys
+from pathlib import Path
+
+from tt_bio import mm_gres
+from tt_bio.rfd4 import gate_res_fused as gr
+
+calls = [0]
+_orig = gr.gate_res_packed
+
+
+def _counted(*a, **k):
+    calls[0] += 1
+    return _orig(*a, **k)
+
+
+gr.gate_res_packed = _counted
+atexit.register(lambda: print(f"TOKBLOCK_COUNTS MM_GRES={mm_gres.STATS} GATE_RES={calls[0]}", flush=True))
+run = Path(__file__).resolve().parents[1] / "fair" / "run.py"
+sys.argv = [str(run), *sys.argv[1:]]
+runpy.run_path(str(run), run_name="__main__")
