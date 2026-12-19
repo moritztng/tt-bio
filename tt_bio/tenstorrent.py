@@ -19284,6 +19284,27 @@ class DiffusionTransformerLayer(Module):
                 account_state.free(t)
             self._adf_memo = self._adf_memo_src = None
 
+    def _adf_sigmoids(self, s, large_seq_len):
+        """`atom_dit_fuse`'s conditioning memo, kept while `s` is: sigmoid of both AdaLN scales and of the
+        transition output gate. `DiffusionModule._prime_memos` builds it ahead of a persistent trace replay."""
+        if self._adf_memo is None or self._adf_memo_src is not s:
+            if self._adf_memo is not None:
+                for t in self._adf_memo:
+                    ttnn.deallocate(t)
+            sc1_raw, _ = self.adaln.s_terms(s, large_seq_len)
+            sc2_raw, _ = self.transition.adaln.s_terms(s, large_seq_len)
+            sc1_sig = ttnn.sigmoid(sc1_raw, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+            sc2_sig = ttnn.sigmoid(sc2_raw, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+            tso_lin = ttnn.linear(
+                s, self.transition.output_projection_weight, bias=self.transition.output_projection_bias,
+                compute_kernel_config=self.transition.compute_kernel_config, core_grid=CORE_GRID_MAIN,
+            )
+            tso_sig = ttnn.sigmoid(tso_lin, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+            ttnn.deallocate(tso_lin)
+            self._adf_memo = (sc1_sig, sc2_sig, tso_sig)
+            self._adf_memo_src = s
+        return self._adf_memo
+
     def _atom_dit_fused(self, a, s, z, keys_indexing, large_seq_len):
         """`atom_dit_fuse`: collapse the 19-program atom DiT layer into 3 programs
         (`adaln_qkvg` -> `sdpa_generic` atom_frame -> `post_sdpa_trans`)."""
@@ -19324,23 +19345,9 @@ class DiffusionTransformerLayer(Module):
                 activation=mm_sigmoid(self.compute_kernel_config),
             )
             self._s_o_src = s
-        sc1_raw, sh1 = self.adaln.s_terms(s, large_seq_len)
-        sc2_raw, sh2 = self.transition.adaln.s_terms(s, large_seq_len)
-        if self._adf_memo is None or self._adf_memo_src is not s:
-            if self._adf_memo is not None:
-                for t in self._adf_memo:
-                    ttnn.deallocate(t)
-            sc1_sig = ttnn.sigmoid(sc1_raw, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-            sc2_sig = ttnn.sigmoid(sc2_raw, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-            tso_lin = ttnn.linear(
-                s, self.transition.output_projection_weight, bias=self.transition.output_projection_bias,
-                compute_kernel_config=self.transition.compute_kernel_config, core_grid=CORE_GRID_MAIN,
-            )
-            tso_sig = ttnn.sigmoid(tso_lin, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-            ttnn.deallocate(tso_lin)
-            self._adf_memo = (sc1_sig, sc2_sig, tso_sig)
-            self._adf_memo_src = s
-        sc1_sig, sc2_sig, tso_sig = self._adf_memo
+        _, sh1 = self.adaln.s_terms(s, large_seq_len)
+        _, sh2 = self.transition.adaln.s_terms(s, large_seq_len)
+        sc1_sig, sc2_sig, tso_sig = self._adf_sigmoids(s, large_seq_len)
         H, dh, L, Wk = apb.n_heads, apb.head_dim, ATOM_KVW_LEAD, ATOM_KVW_KEYS
         _, _, bias_kvw, _ = apb._prepare_atom_kvw(B, K, W, D, a.dtype, z, dev)
         F = 2 * L + K * W
@@ -22917,6 +22924,8 @@ class DiffusionModule(TorchWrapper):
                     tr._s_o = so_lin
                 tr._s_o_src = c_r
                 tr._s_o_sig = want_sig
+            if "w_qkvg" in layer._adf_w:   # the layer runs fused: its sigmoid memo is conditioning too
+                layer._adf_sigmoids(c_r, large_seq_len)
         return kvw_primed
 
     def _host_tt_time(self, times: torch.Tensor) -> ttnn.Tensor:
@@ -23040,6 +23049,7 @@ class DiffusionModule(TorchWrapper):
                     "tr_adaln_sig": (layer.transition.adaln._sig_memo[0]
                                      if layer.transition.adaln._sig_memo is not None else None),
                     "kvw": kvw_hit[1] if kvw_hit is not None else None,
+                    "adf_memo": layer._adf_memo,
                 })
             return out
 
@@ -23121,6 +23131,9 @@ class DiffusionModule(TorchWrapper):
                         new_sig = adaln._sig_memo[0] if adaln._sig_memo is not None else None
                         slot_sig = _copy_slot(new_sig, ls[sig_key])
                         adaln._sig_memo = (slot_sig, adaln._s_memo)
+                if ls["adf_memo"] is not None:
+                    layer._adf_memo = _copy_slot(layer._adf_memo, ls["adf_memo"])
+                    layer._adf_memo_src = c_r_slot
                 if ls["kvw"] is not None:
                     kb = layer.attn_pair_bias._kvw_bias
                     _, new_kvw = kb[B]
@@ -23411,6 +23424,8 @@ class DiffusionModule(TorchWrapper):
                             ttnn.deallocate(t)
                         setattr(self.module, attr, None)
                 for layer in self.module.encoder.layers + self.module.decoder.layers:
+                    if layer._adf_memo is not None and any(id(x) in owned for x in layer._adf_memo):
+                        layer._adf_memo = layer._adf_memo_src = None   # a trace slot: detach, never free
                     if layer.s_o is not None and id(layer.s_o) in owned:
                         layer.s_o = None
                         layer._s_o_src = None
