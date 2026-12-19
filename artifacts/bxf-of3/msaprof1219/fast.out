@@ -1,0 +1,85 @@
+2026-12-19 13:47:41.605 +00:00 | DEBUG    | ttnn:<module>:77 - Initial ttnn.CONFIG:
+Config{cache_path=/home/ttuser/.cache/ttnn,model_cache_path=/home/ttuser/.cache/ttnn/models,tmp_dir=/tmp/ttnn,enable_model_cache=false,enable_fast_runtime_mode=true,throw_exception_on_fallback=false,enable_logging=false,enable_graph_report=false,enable_detailed_buffer_report=false,enable_detailed_tensor_report=false,enable_comparison_mode=false,comparison_mode_should_raise_exception=false,comparison_mode_pcc=0.9999,root_report_path=generated/ttnn/reports,report_name=std::nullopt,std::nullopt}
+  [fold] sample 0: xl_final std=14.9221 range=[-42.06,42.25]
+[stl] p0 28VJ_512 wall 17.845 s plddt 0.595006
+  [fold] sample 0: xl_final std=17.0540 range=[-47.07,50.09]
+[stl] p0 9TH6_512 wall 11.451 s plddt 0.816737
+  [fold] sample 0: xl_final std=14.9221 range=[-42.06,42.25]
+[stl] p1 28VJ_512 wall 11.856 s plddt 0.595006
+  [fold] sample 0: xl_final std=17.0540 range=[-47.07,50.09]
+[stl] p1 9TH6_512 wall 10.269 s plddt 0.816737
+[stl-prof] msa.b0.pwa first call 4.520 s
+         2009 function calls (1992 primitive calls) in 4.521 seconds
+
+   Ordered by: internal time
+   List reduced from 285 to 25 due to restriction <25>
+
+   ncalls  tottime  percall  cumtime  percall filename:lineno(function)
+    58/50    4.518    0.078    4.518    0.090 /home/ttuser/bzg/env/lib/python3.10/site-packages/ttnn/decorators.py:455(__call__)
+      9/1    0.000    0.000    0.001    0.001 {built-in method builtins.exec}
+        1    0.000    0.000    0.000    0.000 {built-in method marshal.loads}
+        8    0.000    0.000    0.006    0.001 /home/ttuser/bzg/env/lib/python3.10/site-packages/ttnn/operations/core.py:36(__getitem__)
+        6    0.000    0.000    0.000    0.000 {built-in method posix.stat}
+        3    0.000    0.000    0.001    0.000 /home/ttuser/bxf/of3-trees/c93b9e781/tt_bio/tenstorrent.py:8376(_narrow_proj_linear)
+        2    0.000    0.000    0.001    0.000 /home/ttuser/.local/share/uv/python/cpython-3.10-linux-x86_64-gnu/lib/python3.10/dataclasses.py:881(_process_class)
+        1    0.000    0.000    0.000    0.000 /home/ttuser/.local/share/uv/python/cpython-3.10-linux-x86_64-gnu/lib/python3.10/enum.py:180(__new__)
+        1    0.000    0.000    4.510    4.510 /home/ttuser/bxf/of3-trees/c93b9e781/tt_bio/tenstorrent.py:20271(_heads_unpadded)
+        1    0.000    0.000    0.001    0.001 /home/ttuser/bxf/of3-trees/c93b9e781/tt_bio/triatt_ln.py:454(_launch)
+        3    0.000    0.000    0.000    0.000 /home/ttuser/bxf/of3-trees/c93b9e781/tt_bio/tenstorrent.py:7993(_pair_proj_config)
+      357    0.000    0.000    0.000    0.000 {built-in method builtins.isinstance}
+        1    0.000    0.000    0.001    0.001 /home/ttuser/bxf/of3-trees/c93b9e781/tt_bio/tenstorrent.py:9434(_concat_rank4)
+        1    0.000    0.000    0.001    0.001 /home/ttuser/bxf/of3-trees/c93b9e781/tt_bio/tenstorrent.py:215(permute_120)
+        5    0.000    0.000    0.000    0.000 {built-in method builtins.__build_class__}
+        1    0.000    0.000    4.519    4.519 /home/ttuser/bxf/of3-trees/c93b9e781/tt_bio/tenstorrent.py:20316(__call__)
+        4    0.000    0.000    0.000    0.000 <frozen importlib._bootstrap_external>:1536(find_spec)
+       74    0.000    0.000    0.000    0.000 {built-in method builtins.getattr}
+        1    0.000    0.000    0.001    0.001 /home/ttuser/.local/share/uv/python/cpython-3.10-linux-x86_64-gnu/lib/python3.10/pstats.py:1(<module>)
+        1    0.000    0.000    0.000    0.000 {built-in method io.open_code}
+       14    0.000    0.000    0.000    0.000 /home/ttuser/.local/share/uv/python/cpython-3.10-linux-x86_64-gnu/lib/python3.10/enum.py:89(__setitem__)
+        9    0.000    0.000    0.000    0.000 /home/ttuser/.local/share/uv/python/cpython-3.10-linux-x86_64-gnu/lib/python3.10/dataclasses.py:722(_get_field)
+        8    0.000    0.000    0.000    0.000 /home/ttuser/.local/share/uv/python/cpython-3.10-linux-x86_64-gnu/lib/python3.10/dataclasses.py:412(_create_fn)
+        1    0.000    0.000    0.008    0.008 /home/ttuser/bxf/of3-trees/c93b9e781/tt_bio/tenstorrent.py:20031(token_weights)
+       10    0.000    0.000    0.000    0.000 {built-in method __new__ of type object at 0x6425bff46b80}
+
+
+
+  [fold] sample 0: xl_final std=14.9221 range=[-42.06,42.25]
+[stl] p2 28VJ_512 wall 11.965 s plddt 0.595006 residual 0.071
+[stl-prof] msa.b0.pwa first call 0.996 s
+         1386 function calls (1358 primitive calls) in 0.996 seconds
+
+   Ordered by: internal time
+   List reduced from 75 to 25 due to restriction <25>
+
+   ncalls  tottime  percall  cumtime  percall filename:lineno(function)
+  262/244    0.992    0.004    0.992    0.004 /home/ttuser/bzg/env/lib/python3.10/site-packages/ttnn/decorators.py:455(__call__)
+       30    0.001    0.000    0.006    0.000 /home/ttuser/bxf/of3-trees/c93b9e781/tt_bio/tenstorrent.py:8376(_narrow_proj_linear)
+       30    0.001    0.000    0.001    0.000 /home/ttuser/bxf/of3-trees/c93b9e781/tt_bio/tenstorrent.py:7993(_pair_proj_config)
+       18    0.001    0.000    0.019    0.001 /home/ttuser/bzg/env/lib/python3.10/site-packages/ttnn/operations/core.py:36(__getitem__)
+       10    0.000    0.000    0.971    0.097 /home/ttuser/bxf/of3-trees/c93b9e781/tt_bio/tenstorrent.py:20271(_heads_unpadded)
+       10    0.000    0.000    0.004    0.000 /home/ttuser/bxf/of3-trees/c93b9e781/tt_bio/tenstorrent.py:215(permute_120)
+     11/1    0.000    0.000    0.984    0.984 /home/ttuser/bxf/of3-trees/c93b9e781/tt_bio/tenstorrent.py:20107(_heads_fused)
+       30    0.000    0.000    0.006    0.000 /home/ttuser/bxf/of3-trees/c93b9e781/tt_bio/tenstorrent.py:20246(_proj)
+       33    0.000    0.000    0.000    0.000 /home/ttuser/.local/share/uv/python/cpython-3.10-linux-x86_64-gnu/lib/python3.10/enum.py:749(__str__)
+       37    0.000    0.000    0.000    0.000 {built-in method builtins.max}
+        1    0.000    0.000    0.983    0.983 /home/ttuser/bxf/of3-trees/c93b9e781/tt_bio/tenstorrent.py:20143(<listcomp>)
+       10    0.000    0.000    0.003    0.000 /home/ttuser/bxf/of3-trees/c93b9e781/tt_bio/tenstorrent.py:20251(_head_contract)
+       18    0.000    0.000    0.019    0.001 /home/ttuser/bzg/env/lib/python3.10/site-packages/ttnn/__init__.py:402(<lambda>)
+        2    0.000    0.000    0.002    0.001 /home/ttuser/bxf/of3-trees/c93b9e781/tt_bio/tenstorrent.py:9434(_concat_rank4)
+        1    0.000    0.000    0.001    0.001 /home/ttuser/bxf/of3-trees/c93b9e781/tt_bio/triatt_ln.py:454(_launch)
+       60    0.000    0.000    0.000    0.000 /home/ttuser/bxf/of3-trees/c93b9e781/tt_bio/tenstorrent.py:8019(<genexpr>)
+        1    0.000    0.000    0.996    0.996 /home/ttuser/bxf/of3-trees/c93b9e781/tt_bio/tenstorrent.py:20316(__call__)
+      155    0.000    0.000    0.000    0.000 {built-in method builtins.len}
+      139    0.000    0.000    0.000    0.000 {built-in method builtins.isinstance}
+      271    0.000    0.000    0.000    0.000 {method 'append' of 'list' objects}
+       18    0.000    0.000    0.000    0.000 {built-in method builtins.sorted}
+       18    0.000    0.000    0.019    0.001 /home/ttuser/bzg/env/lib/python3.10/site-packages/ttnn/decorators.py:981(method_call)
+       44    0.000    0.000    0.000    0.000 /home/ttuser/bxf/of3-trees/c93b9e781/tt_bio/tenstorrent.py:11099(compute_kernel_config)
+       53    0.000    0.000    0.000    0.000 /home/ttuser/bxf/of3-trees/c93b9e781/tt_bio/tenstorrent.py:1403(lever)
+        1    0.000    0.000    0.000    0.000 /home/ttuser/bxf/of3-trees/c93b9e781/tt_bio/triatt_ln.py:144(_check)
+
+
+
+  [fold] sample 0: xl_final std=17.0540 range=[-47.07,50.09]
+[stl] p2 9TH6_512 wall 10.560 s plddt 0.816737 residual 0.125
+SERVED TIMELINE DONE

@@ -1,0 +1,925 @@
+{
+ "tree": "/home/ttuser/bxf/of3-trees/c93b9e781",
+ "no_cache_clear": false,
+ "fast": true,
+ "samples": 1,
+ "inputs": [
+  "9TH6_512",
+  "9TY2_512",
+  "28VJ_512"
+ ],
+ "host": "DC16-2-BG-0103-u13-33",
+ "card": "0",
+ "levers": "",
+ "bucket": "",
+ "max_msa_seqs": 8192,
+ "started": "2026-12-19T13:44:17Z",
+ "passes": [
+  {
+   "tag": "p0",
+   "armed": false,
+   "folds": [
+    {
+     "job": "9TH6_512",
+     "wall_s": 16.389,
+     "stage_input_s": 0.001,
+     "shape": {
+      "n_token": 512,
+      "n_atom": 4042,
+      "msa_rows": 9940,
+      "n_chain": 2
+     },
+     "conf": {
+      "complex_plddt": 0.816737,
+      "ptm": 0.621365,
+      "iptm": 0.230845
+     },
+     "stages": {}
+    },
+    {
+     "job": "9TY2_512",
+     "wall_s": 11.166,
+     "stage_input_s": 0.0,
+     "shape": {
+      "n_token": 512,
+      "n_atom": 3958,
+      "msa_rows": 10626,
+      "n_chain": 2
+     },
+     "conf": {
+      "complex_plddt": 0.89618,
+      "ptm": 0.772978,
+      "iptm": 0.825675
+     },
+     "stages": {}
+    },
+    {
+     "job": "28VJ_512",
+     "wall_s": 11.949,
+     "stage_input_s": 0.0,
+     "shape": {
+      "n_token": 512,
+      "n_atom": 3952,
+      "msa_rows": 3388,
+      "n_chain": 2
+     },
+     "conf": {
+      "complex_plddt": 0.595006,
+      "ptm": 0.449168,
+      "iptm": 0.084018
+     },
+     "stages": {}
+    }
+   ],
+   "loadavg": 3.00390625,
+   "aiclk": {
+    "median": 1350,
+    "min": 1300,
+    "max": 1350,
+    "n": 31
+   }
+  },
+  {
+   "tag": "p1",
+   "armed": false,
+   "folds": [
+    {
+     "job": "9TH6_512",
+     "wall_s": 10.214,
+     "stage_input_s": 0.0,
+     "shape": {
+      "n_token": 512,
+      "n_atom": 4042,
+      "msa_rows": 9940,
+      "n_chain": 2
+     },
+     "conf": {
+      "complex_plddt": 0.816737,
+      "ptm": 0.621365,
+      "iptm": 0.230845
+     },
+     "stages": {}
+    },
+    {
+     "job": "9TY2_512",
+     "wall_s": 10.128,
+     "stage_input_s": 0.0,
+     "shape": {
+      "n_token": 512,
+      "n_atom": 3958,
+      "msa_rows": 10626,
+      "n_chain": 2
+     },
+     "conf": {
+      "complex_plddt": 0.89618,
+      "ptm": 0.772978,
+      "iptm": 0.825675
+     },
+     "stages": {}
+    },
+    {
+     "job": "28VJ_512",
+     "wall_s": 11.693,
+     "stage_input_s": 0.0,
+     "shape": {
+      "n_token": 512,
+      "n_atom": 3952,
+      "msa_rows": 3388,
+      "n_chain": 2
+     },
+     "conf": {
+      "complex_plddt": 0.595006,
+      "ptm": 0.449168,
+      "iptm": 0.084018
+     },
+     "stages": {}
+    }
+   ],
+   "loadavg": 3.33984375,
+   "aiclk": {
+    "median": 1350,
+    "min": 1237,
+    "max": 1350,
+    "n": 22
+   }
+  },
+  {
+   "tag": "p2",
+   "armed": true,
+   "folds": [
+    {
+     "job": "9TH6_512",
+     "wall_s": 10.527,
+     "stage_input_s": 0.0,
+     "shape": {
+      "n_token": 512,
+      "n_atom": 4042,
+      "msa_rows": 9940,
+      "n_chain": 2
+     },
+     "conf": {
+      "complex_plddt": 0.816737,
+      "ptm": 0.621365,
+      "iptm": 0.230845
+     },
+     "stages": {
+      "openfold3_host_inputs": {
+       "n": 1,
+       "host_s": 1.4352,
+       "synced_s": 1.4353
+      },
+      "program_cache_for": {
+       "n": 1,
+       "host_s": 0.0222,
+       "synced_s": 0.0222
+      },
+      "ref_atom_embed": {
+       "n": 2,
+       "host_s": 0.0205,
+       "synced_s": 0.0206
+      },
+      "run_input_atom_encoder": {
+       "n": 1,
+       "host_s": 0.1098,
+       "synced_s": 0.1098
+      },
+      "input_glue": {
+       "n": 1,
+       "host_s": 0.014,
+       "synced_s": 0.0298
+      },
+      "msa_embed": {
+       "n": 1,
+       "host_s": 0.3597,
+       "synced_s": 0.3953
+      },
+      "trunk.template": {
+       "n": 4,
+       "host_s": 0.3691,
+       "synced_s": 0.4928
+      },
+      "msa.b0.opm": {
+       "n": 4,
+       "host_s": 0.0085,
+       "synced_s": 0.2929,
+       "calls": [
+        0.0739,
+        0.0729,
+        0.073,
+        0.0731
+       ]
+      },
+      "msa.b0.pwa": {
+       "n": 4,
+       "host_s": 0.9734,
+       "synced_s": 1.264,
+       "calls": [
+        0.9773,
+        0.0958,
+        0.0953,
+        0.0956
+       ]
+      },
+      "msa.b0.msa_transition": {
+       "n": 4,
+       "host_s": 0.003,
+       "synced_s": 0.0322,
+       "calls": [
+        0.0079,
+        0.0081,
+        0.0081,
+        0.0081
+       ]
+      },
+      "msa.b0.pair_stack": {
+       "n": 4,
+       "host_s": 0.0307,
+       "synced_s": 0.0375,
+       "calls": [
+        0.0122,
+        0.0084,
+        0.0084,
+        0.0084
+       ]
+      },
+      "msa.b1.opm": {
+       "n": 4,
+       "host_s": 0.0039,
+       "synced_s": 0.2924,
+       "calls": [
+        0.0728,
+        0.0734,
+        0.0733,
+        0.0729
+       ]
+      },
+      "msa.b1.pwa": {
+       "n": 4,
+       "host_s": 0.0242,
+       "synced_s": 0.3827,
+       "calls": [
+        0.0957,
+        0.0957,
+        0.0956,
+        0.0957
+       ]
+      },
+      "msa.b1.msa_transition": {
+       "n": 4,
+       "host_s": 0.0024,
+       "synced_s": 0.0321,
+       "calls": [
+        0.0079,
+        0.0081,
+        0.0081,
+        0.0081
+       ]
+      },
+      "msa.b1.pair_stack": {
+       "n": 4,
+       "host_s": 0.0232,
+       "synced_s": 0.0329,
+       "calls": [
+        0.0075,
+        0.0086,
+        0.0084,
+        0.0085
+       ]
+      },
+      "msa.b2.opm": {
+       "n": 4,
+       "host_s": 0.0039,
+       "synced_s": 0.2929,
+       "calls": [
+        0.0732,
+        0.0734,
+        0.0732,
+        0.0731
+       ]
+      },
+      "msa.b2.pwa": {
+       "n": 4,
+       "host_s": 0.0244,
+       "synced_s": 0.3836,
+       "calls": [
+        0.0956,
+        0.096,
+        0.0962,
+        0.0958
+       ]
+      },
+      "msa.b2.msa_transition": {
+       "n": 4,
+       "host_s": 0.0023,
+       "synced_s": 0.0322,
+       "calls": [
+        0.0079,
+        0.0081,
+        0.0082,
+        0.0081
+       ]
+      },
+      "msa.b2.pair_stack": {
+       "n": 4,
+       "host_s": 0.023,
+       "synced_s": 0.0329,
+       "calls": [
+        0.0076,
+        0.0084,
+        0.0085,
+        0.0084
+       ]
+      },
+      "msa.b3.opm": {
+       "n": 4,
+       "host_s": 0.0039,
+       "synced_s": 0.292,
+       "calls": [
+        0.0729,
+        0.0729,
+        0.073,
+        0.0732
+       ]
+      },
+      "msa.b3.pair_stack": {
+       "n": 4,
+       "host_s": 0.0251,
+       "synced_s": 0.0339,
+       "calls": [
+        0.0079,
+        0.0086,
+        0.0087,
+        0.0087
+       ]
+      },
+      "trunk.msa_module": {
+       "n": 4,
+       "host_s": 3.5607,
+       "synced_s": 3.5608,
+       "calls": [
+        1.5513,
+        0.6701,
+        0.6699,
+        0.6694
+       ]
+      },
+      "trunk": {
+       "n": 1,
+       "host_s": 5.8227,
+       "synced_s": 6.0551
+      },
+      "_gen_rollout": {
+       "n": 1,
+       "host_s": 0.0263,
+       "synced_s": 0.0264
+      },
+      "sampler": {
+       "n": 1,
+       "host_s": 2.2783,
+       "synced_s": 2.2783
+      },
+      "_confidence": {
+       "n": 1,
+       "host_s": 0.3819,
+       "synced_s": 0.3821
+      },
+      "model.fold": {
+       "n": 1,
+       "host_s": 8.8286,
+       "synced_s": 8.8286
+      },
+      "openfold3_device_fold": {
+       "n": 1,
+       "host_s": 8.9716,
+       "synced_s": 8.9716
+      }
+     },
+     "msa_m_kind": [
+      "Tensor"
+     ],
+     "top_named_s": 10.407,
+     "residual_s": 0.121,
+     "device_fold_residual_s": 0.121,
+     "fold_glue_s": 0.057
+    },
+    {
+     "job": "9TY2_512",
+     "wall_s": 10.809,
+     "stage_input_s": 0.0,
+     "shape": {
+      "n_token": 512,
+      "n_atom": 3958,
+      "msa_rows": 10626,
+      "n_chain": 2
+     },
+     "conf": {
+      "complex_plddt": 0.89618,
+      "ptm": 0.772978,
+      "iptm": 0.825675
+     },
+     "stages": {
+      "openfold3_host_inputs": {
+       "n": 1,
+       "host_s": 1.8317,
+       "synced_s": 1.8318
+      },
+      "program_cache_for": {
+       "n": 1,
+       "host_s": 0.0239,
+       "synced_s": 0.024
+      },
+      "ref_atom_embed": {
+       "n": 2,
+       "host_s": 0.0209,
+       "synced_s": 0.021
+      },
+      "run_input_atom_encoder": {
+       "n": 1,
+       "host_s": 0.2254,
+       "synced_s": 0.2254
+      },
+      "input_glue": {
+       "n": 1,
+       "host_s": 0.0162,
+       "synced_s": 0.0317
+      },
+      "msa_embed": {
+       "n": 1,
+       "host_s": 0.3988,
+       "synced_s": 0.4319
+      },
+      "trunk.template": {
+       "n": 4,
+       "host_s": 0.3696,
+       "synced_s": 0.493
+      },
+      "msa.b0.opm": {
+       "n": 4,
+       "host_s": 0.0083,
+       "synced_s": 0.3127,
+       "calls": [
+        0.079,
+        0.078,
+        0.0779,
+        0.0778
+       ]
+      },
+      "msa.b0.pwa": {
+       "n": 4,
+       "host_s": 0.5571,
+       "synced_s": 0.8517,
+       "calls": [
+        0.5515,
+        0.1,
+        0.1001,
+        0.1001
+       ]
+      },
+      "msa.b0.msa_transition": {
+       "n": 4,
+       "host_s": 0.0028,
+       "synced_s": 0.0358,
+       "calls": [
+        0.0086,
+        0.0089,
+        0.0093,
+        0.0091
+       ]
+      },
+      "msa.b0.pair_stack": {
+       "n": 4,
+       "host_s": 0.0309,
+       "synced_s": 0.0375,
+       "calls": [
+        0.0123,
+        0.0081,
+        0.0091,
+        0.0081
+       ]
+      },
+      "msa.b1.opm": {
+       "n": 4,
+       "host_s": 0.0037,
+       "synced_s": 0.3122,
+       "calls": [
+        0.0781,
+        0.078,
+        0.078,
+        0.0782
+       ]
+      },
+      "msa.b1.pwa": {
+       "n": 4,
+       "host_s": 0.0257,
+       "synced_s": 0.4001,
+       "calls": [
+        0.0999,
+        0.1,
+        0.1002,
+        0.0999
+       ]
+      },
+      "msa.b1.msa_transition": {
+       "n": 4,
+       "host_s": 0.0023,
+       "synced_s": 0.0352,
+       "calls": [
+        0.0088,
+        0.0087,
+        0.0089,
+        0.0088
+       ]
+      },
+      "msa.b1.pair_stack": {
+       "n": 4,
+       "host_s": 0.0264,
+       "synced_s": 0.0335,
+       "calls": [
+        0.0085,
+        0.0082,
+        0.0088,
+        0.008
+       ]
+      },
+      "msa.b2.opm": {
+       "n": 4,
+       "host_s": 0.0043,
+       "synced_s": 0.3121,
+       "calls": [
+        0.0781,
+        0.0779,
+        0.0781,
+        0.078
+       ]
+      },
+      "msa.b2.pwa": {
+       "n": 4,
+       "host_s": 0.0312,
+       "synced_s": 0.4005,
+       "calls": [
+        0.1,
+        0.1001,
+        0.1003,
+        0.1001
+       ]
+      },
+      "msa.b2.msa_transition": {
+       "n": 4,
+       "host_s": 0.0026,
+       "synced_s": 0.0361,
+       "calls": [
+        0.009,
+        0.0088,
+        0.0092,
+        0.0091
+       ]
+      },
+      "msa.b2.pair_stack": {
+       "n": 4,
+       "host_s": 0.0277,
+       "synced_s": 0.0345,
+       "calls": [
+        0.0084,
+        0.0089,
+        0.009,
+        0.0082
+       ]
+      },
+      "msa.b3.opm": {
+       "n": 4,
+       "host_s": 0.0045,
+       "synced_s": 0.3123,
+       "calls": [
+        0.0781,
+        0.0781,
+        0.0779,
+        0.0782
+       ]
+      },
+      "msa.b3.pair_stack": {
+       "n": 4,
+       "host_s": 0.0276,
+       "synced_s": 0.0349,
+       "calls": [
+        0.0084,
+        0.0091,
+        0.009,
+        0.0083
+       ]
+      },
+      "trunk.msa_module": {
+       "n": 4,
+       "host_s": 3.2833,
+       "synced_s": 3.2835,
+       "calls": [
+        1.1623,
+        0.7063,
+        0.7096,
+        0.7052
+       ]
+      },
+      "trunk": {
+       "n": 1,
+       "host_s": 5.6084,
+       "synced_s": 5.8124
+      },
+      "_gen_rollout": {
+       "n": 1,
+       "host_s": 0.0258,
+       "synced_s": 0.0259
+      },
+      "sampler": {
+       "n": 1,
+       "host_s": 2.252,
+       "synced_s": 2.2521
+      },
+      "_confidence": {
+       "n": 1,
+       "host_s": 0.4071,
+       "synced_s": 0.4073
+      },
+      "model.fold": {
+       "n": 1,
+       "host_s": 8.5861,
+       "synced_s": 8.5862
+      },
+      "openfold3_device_fold": {
+       "n": 1,
+       "host_s": 8.8467,
+       "synced_s": 8.8467
+      }
+     },
+     "msa_m_kind": [
+      "Tensor"
+     ],
+     "top_named_s": 10.678,
+     "residual_s": 0.13,
+     "device_fold_residual_s": 0.237,
+     "fold_glue_s": 0.057
+    },
+    {
+     "job": "28VJ_512",
+     "wall_s": 12.085,
+     "stage_input_s": 0.0,
+     "shape": {
+      "n_token": 512,
+      "n_atom": 3952,
+      "msa_rows": 3388,
+      "n_chain": 2
+     },
+     "conf": {
+      "complex_plddt": 0.595006,
+      "ptm": 0.449168,
+      "iptm": 0.084018
+     },
+     "stages": {
+      "openfold3_host_inputs": {
+       "n": 1,
+       "host_s": 1.0181,
+       "synced_s": 1.0182
+      },
+      "program_cache_for": {
+       "n": 1,
+       "host_s": 0.0248,
+       "synced_s": 0.0249
+      },
+      "ref_atom_embed": {
+       "n": 2,
+       "host_s": 0.0197,
+       "synced_s": 0.0199
+      },
+      "run_input_atom_encoder": {
+       "n": 1,
+       "host_s": 0.1011,
+       "synced_s": 0.1012
+      },
+      "input_glue": {
+       "n": 1,
+       "host_s": 0.0138,
+       "synced_s": 0.03
+      },
+      "msa_embed": {
+       "n": 1,
+       "host_s": 0.1147,
+       "synced_s": 0.1346
+      },
+      "trunk.template": {
+       "n": 4,
+       "host_s": 0.3702,
+       "synced_s": 0.4932
+      },
+      "msa.b0.opm": {
+       "n": 4,
+       "host_s": 0.0087,
+       "synced_s": 0.1222,
+       "calls": [
+        0.0313,
+        0.0301,
+        0.0302,
+        0.0306
+       ]
+      },
+      "msa.b0.pwa": {
+       "n": 4,
+       "host_s": 4.5601,
+       "synced_s": 4.7662,
+       "calls": [
+        4.6237,
+        0.0472,
+        0.0476,
+        0.0477
+       ]
+      },
+      "msa.b0.msa_transition": {
+       "n": 4,
+       "host_s": 0.0032,
+       "synced_s": 0.0119,
+       "calls": [
+        0.0029,
+        0.003,
+        0.003,
+        0.003
+       ]
+      },
+      "msa.b0.pair_stack": {
+       "n": 4,
+       "host_s": 0.0411,
+       "synced_s": 0.047,
+       "calls": [
+        0.0219,
+        0.0085,
+        0.0083,
+        0.0083
+       ]
+      },
+      "msa.b1.opm": {
+       "n": 4,
+       "host_s": 0.0047,
+       "synced_s": 0.1221,
+       "calls": [
+        0.0303,
+        0.0308,
+        0.0305,
+        0.0305
+       ]
+      },
+      "msa.b1.pwa": {
+       "n": 4,
+       "host_s": 0.0082,
+       "synced_s": 0.1915,
+       "calls": [
+        0.0483,
+        0.0476,
+        0.0478,
+        0.0478
+       ]
+      },
+      "msa.b1.msa_transition": {
+       "n": 4,
+       "host_s": 0.0023,
+       "synced_s": 0.012,
+       "calls": [
+        0.003,
+        0.003,
+        0.003,
+        0.003
+       ]
+      },
+      "msa.b1.pair_stack": {
+       "n": 4,
+       "host_s": 0.0262,
+       "synced_s": 0.0334,
+       "calls": [
+        0.0084,
+        0.0084,
+        0.0083,
+        0.0083
+       ]
+      },
+      "msa.b2.opm": {
+       "n": 4,
+       "host_s": 0.0043,
+       "synced_s": 0.1218,
+       "calls": [
+        0.0304,
+        0.0304,
+        0.0305,
+        0.0305
+       ]
+      },
+      "msa.b2.pwa": {
+       "n": 4,
+       "host_s": 0.0081,
+       "synced_s": 0.1899,
+       "calls": [
+        0.0479,
+        0.0473,
+        0.0475,
+        0.0472
+       ]
+      },
+      "msa.b2.msa_transition": {
+       "n": 4,
+       "host_s": 0.0023,
+       "synced_s": 0.012,
+       "calls": [
+        0.003,
+        0.0031,
+        0.003,
+        0.003
+       ]
+      },
+      "msa.b2.pair_stack": {
+       "n": 4,
+       "host_s": 0.0262,
+       "synced_s": 0.0334,
+       "calls": [
+        0.0084,
+        0.0084,
+        0.0083,
+        0.0083
+       ]
+      },
+      "msa.b3.opm": {
+       "n": 4,
+       "host_s": 0.0043,
+       "synced_s": 0.1221,
+       "calls": [
+        0.0305,
+        0.0306,
+        0.0305,
+        0.0305
+       ]
+      },
+      "msa.b3.pair_stack": {
+       "n": 4,
+       "host_s": 0.0257,
+       "synced_s": 0.033,
+       "calls": [
+        0.0083,
+        0.0083,
+        0.0082,
+        0.0082
+       ]
+      },
+      "trunk.msa_module": {
+       "n": 4,
+       "host_s": 5.8763,
+       "synced_s": 5.8764,
+       "calls": [
+        4.9128,
+        0.3209,
+        0.3212,
+        0.3216
+       ]
+      },
+      "trunk": {
+       "n": 1,
+       "host_s": 7.9003,
+       "synced_s": 8.1047
+      },
+      "_gen_rollout": {
+       "n": 1,
+       "host_s": 0.0257,
+       "synced_s": 0.0258
+      },
+      "sampler": {
+       "n": 1,
+       "host_s": 2.2464,
+       "synced_s": 2.2464
+      },
+      "_confidence": {
+       "n": 1,
+       "host_s": 0.3954,
+       "synced_s": 0.3955
+      },
+      "model.fold": {
+       "n": 1,
+       "host_s": 10.8592,
+       "synced_s": 10.8592
+      },
+      "openfold3_device_fold": {
+       "n": 1,
+       "host_s": 10.9965,
+       "synced_s": 10.9966
+      }
+     },
+     "msa_m_kind": [
+      "Tensor"
+     ],
+     "top_named_s": 12.015,
+     "residual_s": 0.07,
+     "device_fold_residual_s": 0.113,
+     "fold_glue_s": 0.057
+    }
+   ],
+   "loadavg": 2.81103515625,
+   "aiclk": {
+    "median": 1350,
+    "min": 1218,
+    "max": 1350,
+    "n": 23
+   }
+  }
+ ]
+}
