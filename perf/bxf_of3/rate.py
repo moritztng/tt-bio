@@ -1,11 +1,15 @@
 """Width-1 steady-state rate cell for OpenFold3 through the serving path.
 
-N distinct targets run as ONE lease's job list, the way the worker's job loop runs them: `state.upcoming` is the
+N distinct targets run as ONE lease's job list: `state.upcoming` is the
 next job, each job's input is staged from its bytes into its own temp dir, `state.fold_one` folds it. So the
 one-slot host prefetch (`_WorkerState._prefetch_openfold3`, side branch wk/bxf-of3-prefetch) shows up when the
 tree has it, and a tree without it measures the same loop serially. Every target is distinct, so no cache keyed
 on content can read as a win. The rate is the wall of jobs 2..N over N-1 (job 1 pays the compiles and has no
 prefetch in front of it); `--passes 2` runs the list twice and reads only the second pass.
+
+NOT the served path. `run_worker_loop` leases `batch_size=1`, so a served lease holds one job and
+`state.upcoming` is always None there: a prefetch this cell prices never fires in serving until the loop
+leases its next job ahead (state/bxf/OF3.md pass 54).
 
 `--abba` (prefetch tree only): ONE process runs a warm pass, then serial / prefetch / prefetch / serial passes, so the
 A/B carries no process-to-process variance, and hashes every job's ATOM/HETATM records. A fold repeats bit-identically
