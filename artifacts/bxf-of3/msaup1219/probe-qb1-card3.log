@@ -1,0 +1,5 @@
+f32 host tilize (main): 2.993 3.002 2.915 s
+host .to(bf16) + device tilize: 1.984 0.532 0.536 s
+  of which host cast: 0.052 s
+shape (1, 9940, 512, 34) bit-identical: True max|diff| 0.0
+host bf16 == device-read bf16 of f32 path: True

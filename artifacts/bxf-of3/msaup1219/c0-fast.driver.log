@@ -1,0 +1,11 @@
+2026-12-19T13:13:16Z start W a2df28bb2
+2026-12-19T13:15:05Z end W rc=0 [served] a2df28bb2 fast RATE 12.966 s/fold ok=True aiclk 1350 load 2.3
+2026-12-19T13:15:05Z start B1 a2df28bb2
+2026-12-19T13:16:54Z end B1 rc=0 [served] a2df28bb2 fast RATE 12.852 s/fold ok=True aiclk 1350 load 3.6
+2026-12-19T13:16:54Z start M1 c93b9e781
+2026-12-19T13:18:54Z end M1 rc=0 [served] c93b9e781 fast RATE 11.471 s/fold ok=True aiclk 1350 load 4.4
+2026-12-19T13:18:54Z start M2 c93b9e781
+2026-12-19T13:20:30Z end M2 rc=0 [served] c93b9e781 fast RATE 11.040 s/fold ok=True aiclk 1350 load 5.3
+2026-12-19T13:20:30Z start B2 a2df28bb2
+2026-12-19T13:22:20Z end B2 rc=0 [served] a2df28bb2 fast RATE 12.973 s/fold ok=True aiclk 1350 load 3.7
+2026-12-19T13:22:20Z SERVED LANE DONE
