@@ -574,17 +574,21 @@ def _lowest_priority() -> None:
 _SEARCH_MAX_THREADS = 8
 
 
-def _search_threads() -> int:
-    """Threads for one search: the worker's share, plus cores the host leaves idle.
+def _search_threads(queries: int = 1) -> int:
+    """Threads for one search of ``queries`` sequences: the worker's share, plus cores the host
+    leaves idle.
 
     _spawn_worker_processes sets OMP_NUM_THREADS = cores // workers, 2 on a Galaxy, so
     concurrent searches never oversubscribe a host. The search is niced, so an idle core it
-    borrows costs no fold anything. A plain CLI run leaves the env unset and gets every core.
+    borrows costs no fold anything. A run without a share (the CLI, and ``tt-bio predict``'s
+    prefetch before any worker exists) gets _SEARCH_MAX_THREADS per query, up to every core:
+    MMseqs2 threads over queries, so more stop paying, and three served searches side by side
+    took 5.9 s at 64 threads each against 3.8 s at 16, a3m byte-identical (state/jwc/MSA.md).
     """
     cores = os.cpu_count() or 1
     share = int(os.environ.get("OMP_NUM_THREADS") or 0)
     if not share:
-        return cores
+        return min(cores, _SEARCH_MAX_THREADS * max(queries, 1))
     idle = cores - math.ceil(os.getloadavg()[0])
     return max(share, min(idle, _SEARCH_MAX_THREADS))
 
@@ -631,7 +635,7 @@ def compute_msa_offline(seqs: dict[str, str], target_id: str, msa_dir: Path,
                     f.write(f">{name}\n{seq}\n")
         a3m_out = tmp / "a3m"
         a3m_out.mkdir(exist_ok=True)
-        threads = _search_threads()
+        threads = _search_threads(len(seqs))
         if paired and chain_cache is not None:
             msa = _paired_by_chain(list(seqs.values()), Path(db_path), mmseqs_bin, colabfold_bin,
                                    tmp, Path(chain_cache), threads, strategy_val)

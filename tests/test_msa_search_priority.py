@@ -52,4 +52,5 @@ def test_a_search_borrows_idle_cores_above_its_share(monkeypatch):
         monkeypatch.setattr(m.os, "getloadavg", lambda load=load: (load, 0.0, 0.0))
         assert m._search_threads() == want, load
     monkeypatch.delenv("OMP_NUM_THREADS")
-    assert m._search_threads() == 64      # a plain CLI run gets every core
+    # Without a share: 8 threads per query, up to every core.
+    assert [m._search_threads(q) for q in (1, 3, 8, 100)] == [8, 24, 64, 64]
