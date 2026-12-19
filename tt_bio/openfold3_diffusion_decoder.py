@@ -64,7 +64,8 @@ class OF3AtomAttentionDecoder(Module):
                                      compute_kernel_config)
 
     def __call__(self, ai, ql, cl, plm, atom_mask_col, atom_to_token_index_tt,
-                 key_block_idxs_tt, valid_mask, mask_bias, n_atom, NP, nb, cache=None):
+                 key_block_idxs_tt, valid_mask, mask_bias, n_atom, NP, nb, cache=None,
+                 keep_pad=False):
         # token -> atom broadcast: linear_q_in(ai) then gather by atom_to_token_index.
         q_in_tok = ttnn.linear(ai, self.w_q_in,
                                compute_kernel_config=self.compute_kernel_config,
@@ -96,12 +97,13 @@ class OF3AtomAttentionDecoder(Module):
         # 3-block windowed cross-attention (reuses the gated OF3AtomTransformer).
         ql_out = self.at(ql_aug, cl, plm, atom_mask_col, key_block_idxs_tt,
                          valid_mask, mask_bias, n_atom, NP, nb,
-                         cache=cache)  # [1, n_atom, 128]
+                         cache=cache, keep_pad=keep_pad)  # [S, NP|n_atom, 128]
         ttnn.deallocate(ql_aug)
 
         # weight-only layer_norm + linear_q_out (c_atom -> 3); pad to NP for tiling,
-        # slice back to n_atom. LN is per-row so padded (zero) rows do not affect reals.
-        ql_out_pad = pad_dim(ql_out, self._act_dtype, n_atom, NP)
+        # slice back to n_atom unless keep_pad leaves the output at NP. LN is per-row
+        # so padded (zero) rows do not affect reals.
+        ql_out_pad = ql_out if keep_pad else pad_dim(ql_out, self._act_dtype, n_atom, NP)
         if ql_out_pad is not ql_out:
             ttnn.deallocate(ql_out)
         ln = ttnn.layer_norm(ql_out_pad, weight=self.ln_w, epsilon=1e-5,
@@ -109,8 +111,10 @@ class OF3AtomAttentionDecoder(Module):
         ttnn.deallocate(ql_out_pad)
         rl = ttnn.linear(ln, self.w_q_out,
                          compute_kernel_config=self.compute_kernel_config,
-                         core_grid=CORE_GRID_MAIN)  # [1, NP, 3]
+                         core_grid=CORE_GRID_MAIN)  # [S, NP, 3]
         ttnn.deallocate(ln)
+        if keep_pad:
+            return rl
         rl = ttnn.to_layout(rl, ttnn.ROW_MAJOR_LAYOUT)
         rl = ttnn.slice(rl, [0, 0, 0], [S, n_atom, 3])
         return ttnn.to_layout(rl, ttnn.TILE_LAYOUT)

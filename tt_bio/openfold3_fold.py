@@ -414,7 +414,7 @@ def build_dm_device_aux(dev, ft, *, cl0, plm0, atom_mask, atom_to_token_index,
                         npe_q_indices, npe_k_indices, zij_mask, key_block_idxs,
                         invalid_mask, mask_trunked, atom_to_token_mean,
                         token_mask, n_atom, n_token, nb, NP, n_tok_pad,
-                        cl0_d=None, plm0_d=None):
+                        cl0_d=None, plm0_d=None, pad_atom_np=False):
     """Mirror the device DiffusionModule aux setup validated in
     tests/test_openfold3_sample_diffusion.py (the exact tensor shapes/dtypes the
     gated OF3DiffusionModule consumes), so fold() feeds the sampler identically.
@@ -430,7 +430,13 @@ def build_dm_device_aux(dev, ft, *, cl0, plm0, atom_mask, atom_to_token_index,
     if plm0_d is None:
         plm0_d = ft(plm0.unsqueeze(0))
     amc = torch.zeros(1, NP, 1); amc[0, :n_atom, 0] = atom_mask.float()
-    amc_na = torch.zeros(1, n_atom, 1); amc_na[0, :, 0] = atom_mask.float()
+    if pad_atom_np:
+        amc_na = amc
+        mean_t = (torch.nn.functional.pad(atom_to_token_mean, (0, NP - n_atom))
+                  if NP > n_atom else atom_to_token_mean)
+    else:
+        amc_na = torch.zeros(1, n_atom, 1); amc_na[0, :, 0] = atom_mask.float()
+        mean_t = atom_to_token_mean
     idx = torch.zeros(NP, dtype=torch.long); idx[:n_atom] = atom_to_token_index.long()
     idx_tt = ttnn.from_torch(idx.unsqueeze(0), layout=ttnn.ROW_MAJOR_LAYOUT,
                              device=dev, dtype=ttnn.uint32)
@@ -455,7 +461,7 @@ def build_dm_device_aux(dev, ft, *, cl0, plm0, atom_mask, atom_to_token_index,
         idx_tt=idx_tt, flat_tt=flat_tt,
         zij_mask_d=ft_col(zij_mask.unsqueeze(0).unsqueeze(-1)),
         kidx_tt=kidx_tt, valid_d=ft_col(valid), mb_d=ft(mask_bias), pm_d=ft_col(pair_mask_m),
-        mean_d=ft(atom_to_token_mean.unsqueeze(0)),
+        mean_d=ft(mean_t.unsqueeze(0)),
         tok_pad_tt=ft(tok_pad.reshape(1, n_tok_pad)),
         tok_col_pad_tt=ft(tok_pad.reshape(1, n_tok_pad, 1)),
     )
@@ -775,7 +781,8 @@ class OpenFold3(Module):
             atom_to_token_mean=dm_aux_host["atom_to_token_mean"],
             token_mask=token_mask, n_atom=n_atom, n_token=n_token, nb=nb, NP=NP,
             n_tok_pad=n_tok_pad,
-            cl0_d=dm_aux_host.get("cl0_d"), plm0_d=dm_aux_host.get("plm0_d"))
+            cl0_d=dm_aux_host.get("cl0_d"), plm0_d=dm_aux_host.get("plm0_d"),
+            pad_atom_np=env_flag("OF3_ATOM_PAD_NP", False))
 
         return {"si_trunk_d": si_trunk_d, "si_input_dev": si_input_dev,
                 "zij_trunk_d": zij_trunk_d, "relpos_dev": relpos_dev,
