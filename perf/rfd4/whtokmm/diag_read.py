@@ -29,7 +29,7 @@ def ca_coords(p):
     for line in Path(p).read_text().splitlines():
         if line.startswith("ATOM"):
             f = line.split()
-            if len(f) > 6 and f[6] == "CA":
+            if len(f) > 6 and f[2] == "CA":
                 out.append((float(f[-5]), float(f[-4]), float(f[-3])))
     return out
 
@@ -58,7 +58,8 @@ def main():
         print(f"{k:28s} {base.get(k, 0):9d} {wide.get(k, 0):9d}")
 
     fired = sum(wide.get(f"{s} exact", 0) for s in WIDE_SHAPES)
-    seen = sum(v for k, v in wide.items() if k.split()[0] in WIDE_SHAPES)
+    seen = sum(v for k, v in wide.items()
+               if k.split()[0] in WIDE_SHAPES and k.split()[1] in ("exact", "table", "no_spec"))
     print(f"\ntok_mm_wide served {fired} of the {seen} linears at {' / '.join(WIDE_SHAPES)} in the wide arm")
     if seen == 0:
         print("  -> the design never runs these shapes: the lever is inert and the trunk-call ABBA "
