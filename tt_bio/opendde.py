@@ -795,8 +795,31 @@ BH_FAST_NK = ({"triatt_sdpa_tail", "triatt_tail_wmc", "triatt_tail_t_pipe", "tri
                "ws_hsplit_mmred", "ws_hsplit_wmc", "ws_b8_plain", "ws_l1acc", "trimul_t1_big", "trimul_t1_c256",
                "trimul_t1_il4", "trimul_t2_wmc", "dit_adaln_m5", "dit_mask_mcast", "dit_hifi2", "dit_kv_res",
                "pz_rows_dev", "small_mm", "atom_frame", "trimul_bres_hifi2", "trimul_gin_hifi2"})
+# Blackhole fast takes a 17-lever DiT + atom block (BH_FAST_DIT17). It is a PAGE-CELL lever and nothing more:
+# the saving sits in the fold's fixed part, not in the per-sample marginal cost, so it does not move a rate cell.
+# In-lane ABBA on .33 galaxy-blackhole, 9TH6_512, 2 timed warm folds per leg, base = this set without the block,
+# AICLK 1318-1350 MHz sampled during every fold (bxf-ddev2 dit17_abba/abba, 2026-12-18):
+#   --samples 5 (the shipped cap), 4 legs per arm on chips 14/3: 52.47 -> 50.67 s (1.0355x)
+#   --samples 8,  mps 8,  2 legs per arm on chips 26/31:          61.90 -> 61.56 s (1.006x)
+#   --samples 16, mps 16, 4 legs per arm on chips 13/24:          87.02 -> 87.33 s (0.996x)
+# Latches and `refused` are identical at all three widths, so the block is fully engaged everywhere; base marginal
+# cost is ~3.1 s per extra sample and the fixed part ~37 s.
+# Graded against the same set without the block, both verdict sets, 44 paired folds each, seeds 101-104, --samples 5
+# (grade_dit17, 88 reps per set, 0 non-finite, 2026-12-18): BOTH PASS.
+#   11-set:  pLDDT -0.0001 [-0.0002, +0.0000], CA-lDDT -0.0011, DockQ -0.0011, docking 28/44 -> 28/44, same-seed top
+#            pose median 0.481 A against a 1.237 A A/A floor, 0 of 11 complexes move more than their own A/A floor.
+#   512-set: pLDDT -0.0001 [-0.0004, +0.0001], docking 33/44 -> 33/44, pose median 0.784 A against a 1.340 A floor,
+#            most-reproducible 5-complex subset 0.278 A. Per-complex pLDDT is +-0.001 on both sets.
+# dit_act_l1 needs the attention-output L1 chain budget (tenstorrent.py, same branch): without it the three-link
+# qkv -> attention-output -> out-projection chain clashes in L1 exactly at the shipped --max-parallel-samples 5.
+# apb_* is deliberately NOT here: DIT17 + APB buys a further 0.4 % at the page width and costs -0.017 pLDDT, though
+# each of the two is accuracy-neutral alone (bxf-ddev2 abba/ditapb_*, 2026-12-18).
+BH_FAST_DIT17 = frozenset({"dit_w8", "dit_act_l1", "dit_act_l1_tok", "dit_bias8", "dit_cond_l1", "dit_cond_l1_b1",
+                           "dit_cond_sh8", "dit_cond_hifi2", "dit_qkvf_h2", "dit_sdpa_rd", "dit_qsplit",
+                           "dit_sig_bf16", "dit_sig_cons", "atom_adaln32", "atom_kvw", "atom_mod",
+                           "atom_trans_gres"})
 BH_FAST_LEVERS = (((WH_FAST_LEVERS - WH_X8 - WH_FAST_S2 - WH_PVD_F) | WS_FAST | {"ws_lofi", "trimul_bres_bh", "trimul_t1_c512"}
-                  | BH_DIT | BH_TRUNK | BH_X8_F | BH_FAST_NK) - {"ws_chain", "ws_ln"})
+                  | BH_DIT | BH_TRUNK | BH_X8_F | BH_FAST_NK | BH_FAST_DIT17) - {"ws_chain", "ws_ln"})
 # Wormhole fast writes triangle attention's q, k, v and gate bfp8 out of the fused LayerNorm (protenix.TRIATT_LN_B8_FAST),
 # now that the kernel does it on OpenDDE's two column groups. At fast's HiFi2 trunk the bf16 write was the cost: 640 x
 # c384 15.76 -> 11.05 ms per call (1000 MHz, spd-m-opendde lbg). Galaxy chip, separate-process ABBA, 2 warm folds per

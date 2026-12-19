@@ -23,6 +23,9 @@
 #ifndef T1B8
 #define T1B8 0
 #endif
+#ifndef T1B8_B
+#define T1B8_B 0
+#endif
 // T1XOUT (trimul_tail.T1_LN1): this launch also stores xn, which compute sends first in each unit, row tile
 // by row tile in z's own layout, for the later channel-group launches to read instead of renormalising z.
 #ifndef T1XOUT
@@ -35,6 +38,9 @@
 // unit's mask tile, read into c_28.
 #ifndef T1GMASK
 #define T1GMASK 0
+#endif
+#ifndef T1WSTREAM
+#define T1WSTREAM 0
 #endif
 #include "api/dataflow/dataflow_api.h"
 #include "gather.hpp"
@@ -104,13 +110,14 @@ void kernel_main() {
     constexpr uint32_t S = St * 32;
     constexpr uint32_t TB = t1_gather::TB;
     constexpr bool WR_GM = T1GMASK && !(T1SPLIT && QORD == 1);
-    t1_gather::Gather<NB, IL, ABL, T1B8, WR_GM> gather;
+    constexpr bool WR_B8 = T1B8 || T1B8_B;
+    t1_gather::Gather<NB, IL, ABL, WR_B8, WR_GM> gather;
     gather.init(stage_cb, tt::CBIndex::c_26);
     [[maybe_unused]] uint32_t last_mk_page = ~0u;
 
     for (uint32_t ui = 0; ui < nunits; ++ui) {
         const uint32_t u = u0 + ui * USTRIDE;
-        const auto [b, xt, h, yt] = t1_unit::decode<St, H, T1B8 && IL == 8>(u);
+        const auto [b, xt, h, yt] = t1_unit::decode<St, H, WR_B8 && IL == 8>(u);
         const uint32_t cube = xt * St + yt;
 #if T1XOUT
         {
@@ -126,8 +133,23 @@ void kernel_main() {
 #endif
         if constexpr (NG) {
             // trimul_tail.t1_g_page: row tile (b, xt*32 + il, yt), channel tile n.
-            uint32_t page = ((b * S + xt * 32 + h * IL) * St + yt) * NTGT + N0;
+            const uint32_t page0 = ((b * S + xt * 32 + h * IL) * St + yt) * NTGT + N0;
             const uint32_t tg = get_tile_size(go_cb);    // bf16, or bfp8 under trimul_t1g8
+#if T1WSTREAM
+            constexpr uint32_t GSBW = NG % 4 == 0 ? 4 : (NG % 2 == 0 ? 2 : 1);
+            for (uint32_t n0 = 0; n0 < NG; n0 += GSBW) {
+                uint32_t page = page0 + n0;
+                for (uint32_t il = 0; il < IL; ++il, page += St * NTGT) {
+                    cb_wait_front(go_cb, GSBW);
+                    uint32_t r = get_read_ptr(go_cb);
+                    for (uint32_t n = 0; n < GSBW; ++n, r += tg)
+                        if constexpr (!(ABL & 64) && !(ABL & 8192)) noc_async_write_page(page + n, og, r);
+                    noc_async_writes_flushed();
+                    cb_pop_front(go_cb, GSBW);
+                }
+            }
+#else
+            uint32_t page = page0;
             for (uint32_t il = 0; il < IL; ++il, page += St * NTGT) {
                 cb_wait_front(go_cb, NG);
                 uint32_t r = get_read_ptr(go_cb);
@@ -136,6 +158,7 @@ void kernel_main() {
                 noc_async_writes_flushed();
                 cb_pop_front(go_cb, NG);
             }
+#endif
         }
 #if T1GMASK
 #if !(T1SPLIT && defined(T1_Q_ORDER) && T1_Q_ORDER == 1)
