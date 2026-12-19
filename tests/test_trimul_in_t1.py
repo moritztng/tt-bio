@@ -169,7 +169,7 @@ def test_kernel_page_expressions_match_the_python_mirror():
     assert "return ((b * S + xt * 32 + h * IL) * St + yt) * Kt;" in reader
     assert "page += St * Kt" in reader
     assert "noc_async_read_page(k * NTGT + n, wo, w)" in reader
-    assert "uint32_t page = ((b * S + xt * 32 + h * IL) * St + yt) * NTGT + N0;" in writer
+    assert "page0 = ((b * S + xt * 32 + h * IL) * St + yt) * NTGT + N0;" in writer   # page or page0: T1WSTREAM hoists it
     assert "page += St * NTGT" in writer
     assert "const uint32_t off0 = IL == 32 ? 0 : (r0 >> 4) * 2 * FB + (r0 & 15) * RB;" in gather
     assert "get_noc_addr(page, off0)" in gather
