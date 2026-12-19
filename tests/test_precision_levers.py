@@ -363,7 +363,7 @@ def test_protenix_wormhole_fast_set_drops_t1_c256():
 
 
 def test_opendde_fast_set_names_only_known_levers():
-    from tt_bio.opendde import BH_DIT, BH_FAST_LEVERS, BH_TRUNK, BH_X8_F, FAST_LEVERS, WH_DIT, WH_FAST_LEVERS, WH_FAST_S2, WH_PVD_F, WH_X8
+    from tt_bio.opendde import BH_DIT, BH_FAST_DIT17, BH_FAST_LEVERS, BH_FAST_NK, BH_TRUNK, BH_X8_F, FAST_LEVERS, WH_DIT, WH_FAST_LEVERS, WH_FAST_S2, WH_PVD_F, WH_X8
     from tt_bio.protenix import WS_CHAIN, WS_FAST
 
     assert FAST_LEVERS <= set(T.LEVERS) and {"trimul_b8in", "trimul_t2w"} | WS_CHAIN <= FAST_LEVERS and "dit_b8" not in FAST_LEVERS
@@ -371,7 +371,8 @@ def test_opendde_fast_set_names_only_known_levers():
                                                 "triatt_ln_b8", "triatt_ln_b8g", "ws_psilu", "trimul_t1_psig"} | WH_DIT | WH_X8 | WH_FAST_S2 | WH_PVD_F
     assert WH_DIT < BH_DIT
     assert WH_X8 == {"trimul_x8", "pair_x8t"} <= set(T.LEVERS)
-    assert BH_FAST_LEVERS == (WH_FAST_LEVERS - WH_X8 - WH_FAST_S2 - WH_PVD_F) | WS_FAST | {"ws_lofi", "trimul_bres_bh", "trimul_t1_c512"} | BH_DIT | BH_TRUNK | BH_X8_F
+    assert BH_FAST_LEVERS == (((WH_FAST_LEVERS - WH_X8 - WH_FAST_S2 - WH_PVD_F) | WS_FAST | {"ws_lofi", "trimul_bres_bh", "trimul_t1_c512"}
+                               | BH_DIT | BH_TRUNK | BH_X8_F | BH_FAST_NK | BH_FAST_DIT17) - {"ws_chain", "ws_ln"})
     assert BH_FAST_LEVERS <= set(T.LEVERS) | T.UNGRADED_LEVERS
 
 
@@ -425,7 +426,8 @@ def test_mode_levers_keys_the_transition_stack_on_pair_width(monkeypatch):
     those widths and the triangle attention and DiT levers it shares with Protenix-v2, plus its per-chip trimul set; its --fast is that set plus MOL1_WH_FAST / MOL1_BH_FAST, and the one-width checkpoints keep
     their sets."""
     import torch
-    from tt_bio.protenix import MOL1_BH, MOL1_BH_FAST, MOL1_WH, MOL1_WH_FAST, NORMAL_LEVERS, WIDE_NORMAL, WS_NORMAL, Trunk, mode_levers
+    from tt_bio.protenix import (MOL1_BH, MOL1_BH_FAST, MOL1_BH_L3, MOL1_BH_L3_DROP, MOL1_WH, MOL1_WH_FAST,
+                                 NORMAL_LEVERS, WIDE_NORMAL, WS_NORMAL, Trunk, mode_levers)
 
     tr = "pairformer_stack.blocks.{}.pair_transition.layernorm1.weight"
     mol1 = {"layernorm_z_cycle.weight": torch.zeros(448), "confidence_head." + tr.format(0): torch.zeros(448),
@@ -436,11 +438,12 @@ def test_mode_levers_keys_the_transition_stack_on_pair_width(monkeypatch):
     for wh in (False, True):
         monkeypatch.setattr(T, "is_wormhole", lambda wh=wh: wh)
         monkeypatch.setattr(T, "_FAST_MODE", False)
-        normal = NORMAL_LEVERS | WIDE_NORMAL | (MOL1_WH if wh else MOL1_BH)
+        base = NORMAL_LEVERS | WIDE_NORMAL | (MOL1_WH if wh else MOL1_BH)
+        normal = base if wh else (base | MOL1_BH_L3) - MOL1_BH_L3_DROP
         assert mode_levers(mol1) == normal and WIDE_NORMAL >= WS_NORMAL
         assert mode_levers({tr.format(0): torch.zeros(128)}) == NORMAL_LEVERS
         monkeypatch.setattr(T, "_FAST_MODE", True)
-        assert mode_levers(mol1) == normal | (MOL1_WH_FAST if wh else MOL1_BH_FAST)
+        assert mode_levers(mol1) == base | (MOL1_WH_FAST if wh else MOL1_BH_FAST)
 
 
 def test_signed_spec_edits_the_models_own_set(monkeypatch):
