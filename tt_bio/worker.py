@@ -1015,6 +1015,16 @@ def _rng_state_preserved():
         torch.random.set_rng_state(states[2])
 
 
+def of3_prefetch_threads() -> int:
+    """Cores the prefetch child may take. It is hidden behind a whole fold, so it needs few, and
+    every core it takes is one the folding process is not dispatching on."""
+    try:
+        n = int(os.environ.get("TT_BIO_OF3_PREFETCH_THREADS", "4"))
+    except ValueError:
+        n = 4
+    return max(1, n)
+
+
 @dataclass
 class OpenFold3HostInputs:
     """Everything `OpenFold3.fold` needs that is computed on the host, plus what reading the
@@ -1372,8 +1382,7 @@ class _WorkerState:
         # featurization already started for it, keyed by JOB id and never by input content, so a
         # repeated fold of one input is featurized every time, as a user's distinct targets are.
         self.upcoming: dict | None = None
-        self._of3_ready: dict[str, Any] = {}
-        self._of3_pool = None
+        self._of3_pool = None          # tt_bio.of3_prefetch.HostPrefetch, built on first use
         if accelerator == "gpu" and torch.cuda.is_available():
             self.torch_device = torch.device("cuda:0")
         else:
@@ -1387,7 +1396,9 @@ class _WorkerState:
         return self.model is not None and self.config_hash == run_config_hash(cfg)
 
     def reset(self) -> None:
-        self.upcoming, self._of3_ready = None, {}
+        if self._of3_pool is not None:
+            self._of3_pool.close()
+        self.upcoming, self._of3_pool = None, None
         self.model = None
         self.aff_model = None
         self.prepare = None
@@ -2516,23 +2527,20 @@ class _WorkerState:
         24-thread form takes more from the folding thread than featurizing ahead saves.
         """
         job, self.upcoming = self.upcoming, None
-        if job is None or job.get("id") in self._of3_ready:
+        if job is None:
             return
         if self._of3_pool is None:
-            self._of3_pool = ThreadPoolExecutor(1, thread_name_prefix="of3-prefetch")
+            from tt_bio.of3_prefetch import HostPrefetch
+
+            self._of3_pool = HostPrefetch(threads=of3_prefetch_threads())
         d = Path(tempfile.mkdtemp(prefix=f"tt-bio-pre-{job['id']}-"))
         try:
             path = stage_input(job, d / (job.get("name") or f"{job['id']}.yaml"))
         except Exception:
             return                      # the job's own staging reports it when its turn comes
-        self._of3_ready[job["id"]] = self._of3_pool.submit(
-            self._openfold3_inputs_quiet, path, dict(cfg, job_id=job["id"]), block_bucket)
-
-    def _openfold3_inputs_quiet(self, path: Path, cfg: dict[str, Any], block_bucket):
-        from tt_bio._vendor.openfold3.core.data.primitives.structure import query
-
-        with query.background_build():
-            return self._openfold3_inputs(path, cfg, block_bucket=block_bucket)
+        self._of3_pool.submit(job["id"], path, dict(cfg, job_id=job["id"]),
+                              levers=tuple(getattr(self.model, "_levers", ())),
+                              block_bucket=block_bucket)
 
     def _fold_openfold3(self, path: Path, cfg: dict[str, Any]):
         """OpenFold3's fold, returning its ``finish``. The fold ends with every sample's
@@ -2560,13 +2568,9 @@ class _WorkerState:
         """
         from tt_bio.esmfold2 import report_progress
 
-        ready = self._of3_ready.pop(cfg.get("job_id"), None)
         host = None
-        if ready is not None:
-            try:
-                host = ready.result()
-            except Exception:
-                traceback.print_exc()   # featurize again below, where the error is this job's own
+        if self._of3_pool is not None and cfg.get("job_id"):
+            host = self._of3_pool.take(cfg["job_id"])
         if host is None:
             host = self._openfold3_inputs(path, cfg)
         result = openfold3_device_fold(
