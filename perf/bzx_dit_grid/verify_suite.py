@@ -211,6 +211,9 @@ def run_smokes(args):
         ("768_normal", 768, False),
         ("1024_normal", 1024, False),
     ]
+    if args.cases:
+        keep = set(args.cases.split(","))
+        cases = [c for c in cases if c[0] in keep]
     res = {}
     for name, sz, fast in cases:
         r_off = _call_worker(f"{name}_off", size=sz, fast=fast, drop="dit_gres_96,dit_fc12g_b2a_96", warm=1)
@@ -329,6 +332,7 @@ def main():
 
     s = sub.add_parser("smokes")
     s.add_argument("--out", required=True)
+    s.add_argument("--cases", default="", help="comma list of case names, default all")
 
     g = sub.add_parser("gated")
     g.add_argument("--out", required=True)
