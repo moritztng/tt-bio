@@ -1,0 +1,2 @@
+af vs n0 [truth set] n=44: CA RMSD median 1.222 A, all-atom median 1.597 A (max 32.48 A)
+af vs n0 [no-truth control] n=4: CA RMSD median 5.828 A, all-atom median 6.067 A (max 18.66 A)
