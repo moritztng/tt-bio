@@ -26,6 +26,7 @@ move against the accuracy bar and the seed-to-seed spread.
 | [`TT_BIO_AF2_COL_DEPTH2`](#bindcraft-2-round-kernels) | on | AF2-IG, BindCraft 2 | within 0.30 A for AF2-IG; BindCraft 2 design metrics not worse |
 | [`TT_BIO_AF2_T2CM`](#bindcraft-2-round-kernels) | on in a BindCraft 2 round on Blackhole | BindCraft 2 on Blackhole | moves, design metrics not worse |
 | [`TT_BIO_COL_MIX`](#bindcraft-2-round-kernels) | on in a BindCraft 2 round, Blackhole only | BindCraft 2 | moves, inside the design-outcome bar |
+| [`TT_BIO_TOK_MIN_MM_BH`](#tt_bio_tok_min_mm_bh) | on, Blackhole only | RFD4-Proteina on Blackhole | moves, inside the binder grade and under the seed spread |
 | [`TT_BIO_TRIMUL_GIN_BIASED`](#bindcraft-2-round-kernels) | on in a BindCraft 2 round on Blackhole | BindCraft 2 on Blackhole | moves, design metrics not worse |
 | [`TT_BIO_ATOM_AXIS_BUCKET`](#tt_bio_atom_axis_bucket) | on | | identical at 298 residues, not guaranteed at 512 |
 | [`TT_BIO_ATOM_SHIFT_GATHER`](#tt_bio_atom_shift_gather) | on | | identical |
@@ -2246,6 +2247,28 @@ pair rel_l2 against a float64 reference improves 0.021702 to 0.018661.
 
 `TT_BIO_TRIATT_DIVIDING_K=0` is the way back, read live rather than at import so one process can
 A/B both arms.
+
+## `TT_BIO_TOK_MIN_MM_BH`
+
+Default: on, Blackhole only.
+
+RFD4's token-track linears run on a per-shape block table (`tok_min_mm`). The table shipped with
+blocks measured on a Wormhole grid; Blackhole has a wider one, so it takes its own measured table
+instead. The largest single entry is the pair-factor projection, which Wormhole never routed
+through this kernel at all: 312 us on the generic linear against 108 us blocked for Blackhole.
+
+Across a whole design it is worth 1.90 % at 128 tokens, batch 128 in two lanes of 64, measured as
+an A/B/B/A on one Blackhole chip inside one window at 1318-1331 MHz. The designed chain moves, and
+the binder grade passes against the same stack without it: 64 designs an arm over four seeds, every
+metric inside its bar, radius of gyration KS `d=0.156 p=0.413` and a median shift of 0.01 A, which
+is below this arm's own seed-to-seed spread (0.006-0.020 A). The model does the same 60 steps and
+180 trunk passes.
+
+`TT_BIO_TOK_MIN_MM_BH=0` puts Blackhole back on the Wormhole blocks.
+
+An earlier version of the table also let these matmuls accumulate in half precision. That version
+failed the binder grade (radius of gyration KS `p=0.0038`) and is not what ships;
+`TT_BIO_TOK_MIN_MM_BH_KEEPACC=0` is the way to ask for it, and it is for measurement only.
 
 ## `TT_BIO_TRIATT_FUSED_QKVG`
 
