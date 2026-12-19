@@ -1,0 +1,109 @@
+2026-12-19 13:49:49.966 +00:00 | DEBUG    | ttnn:<module>:77 - Initial ttnn.CONFIG:
+Config{cache_path=/home/ttuser/.cache/ttnn,model_cache_path=/home/ttuser/.cache/ttnn/models,tmp_dir=/tmp/ttnn,enable_model_cache=false,enable_fast_runtime_mode=true,throw_exception_on_fallback=false,enable_logging=false,enable_graph_report=false,enable_detailed_buffer_report=false,enable_detailed_tensor_report=false,enable_comparison_mode=false,comparison_mode_should_raise_exception=false,comparison_mode_pcc=0.9999,root_report_path=generated/ttnn/reports,report_name=std::nullopt,std::nullopt}
+  [fold] sample 0: xl_final std=14.9221 range=[-42.06,42.25]
+[stl] p0 28VJ_512 wall 18.046 s plddt 0.595006
+  [fold] sample 0: xl_final std=16.1313 range=[-44.80,45.36]
+[stl] p0 9TY2_512 wall 10.680 s plddt 0.89618
+  [fold] sample 0: xl_final std=14.9221 range=[-42.06,42.25]
+[stl] p1 28VJ_512 wall 11.762 s plddt 0.595006
+  [fold] sample 0: xl_final std=16.1313 range=[-44.80,45.36]
+[stl] p1 9TY2_512 wall 10.292 s plddt 0.89618
+[stl-prof] msa.b0.pwa first call 4.659 s
+         2213 function calls (2195 primitive calls) in 4.661 seconds
+
+   Ordered by: internal time
+   List reduced from 288 to 25 due to restriction <25>
+
+   ncalls  tottime  percall  cumtime  percall filename:lineno(function)
+    58/50    4.531    0.078    4.531    0.091 /home/ttuser/bzg/env/lib/python3.10/site-packages/ttnn/decorators.py:455(__call__)
+    17/16    0.126    0.007    4.651    0.291 /home/ttuser/bxf/of3-trees/ea2118224/perf/bxf_of3/served_timeline.py:104(tw)
+      9/1    0.001    0.000    0.002    0.002 {built-in method builtins.exec}
+       17    0.000    0.000    0.000    0.000 /home/ttuser/bxf/of3-trees/ea2118224/perf/bxf_of3/served_timeline.py:108(<listcomp>)
+        1    0.000    0.000    0.000    0.000 {built-in method marshal.loads}
+        8    0.000    0.000    0.006    0.001 /home/ttuser/bzg/env/lib/python3.10/site-packages/ttnn/operations/core.py:36(__getitem__)
+        6    0.000    0.000    0.000    0.000 {built-in method posix.stat}
+        1    0.000    0.000    0.000    0.000 {built-in method io.open_code}
+        2    0.000    0.000    0.001    0.001 /home/ttuser/.local/share/uv/python/cpython-3.10-linux-x86_64-gnu/lib/python3.10/dataclasses.py:881(_process_class)
+        1    0.000    0.000    0.000    0.000 /home/ttuser/.local/share/uv/python/cpython-3.10-linux-x86_64-gnu/lib/python3.10/enum.py:180(__new__)
+        3    0.000    0.000    0.007    0.002 /home/ttuser/bxf/of3-trees/c93b9e781/tt_bio/tenstorrent.py:8376(_narrow_proj_linear)
+        1    0.000    0.000    0.001    0.001 /home/ttuser/bxf/of3-trees/c93b9e781/tt_bio/triatt_ln.py:454(_launch)
+       34    0.000    0.000    0.000    0.000 {built-in method builtins.round}
+       79    0.000    0.000    0.000    0.000 {built-in method builtins.hasattr}
+        1    0.000    0.000    4.648    4.648 /home/ttuser/bxf/of3-trees/c93b9e781/tt_bio/tenstorrent.py:20271(_heads_unpadded)
+        5    0.000    0.000    0.001    0.000 {built-in method builtins.__build_class__}
+       86    0.000    0.000    0.000    0.000 {built-in method builtins.getattr}
+      357    0.000    0.000    0.000    0.000 {built-in method builtins.isinstance}
+        8    0.000    0.000    0.001    0.000 /home/ttuser/.local/share/uv/python/cpython-3.10-linux-x86_64-gnu/lib/python3.10/dataclasses.py:412(_create_fn)
+        3    0.000    0.000    0.000    0.000 /home/ttuser/bxf/of3-trees/c93b9e781/tt_bio/tenstorrent.py:7993(_pair_proj_config)
+        4    0.000    0.000    0.000    0.000 <frozen importlib._bootstrap_external>:1536(find_spec)
+        1    0.000    0.000    4.658    4.658 /home/ttuser/bxf/of3-trees/c93b9e781/tt_bio/tenstorrent.py:20316(__call__)
+       14    0.000    0.000    0.000    0.000 /home/ttuser/.local/share/uv/python/cpython-3.10-linux-x86_64-gnu/lib/python3.10/enum.py:89(__setitem__)
+        9    0.000    0.000    0.000    0.000 /home/ttuser/.local/share/uv/python/cpython-3.10-linux-x86_64-gnu/lib/python3.10/dataclasses.py:722(_get_field)
+        1    0.000    0.000    0.002    0.002 /home/ttuser/.local/share/uv/python/cpython-3.10-linux-x86_64-gnu/lib/python3.10/pstats.py:1(<module>)
+
+
+
+[stl-op] msa.b0.pwa ('reshape', 2.2607, 2.3041, [(64, 3388, 512)])
+[stl-op] msa.b0.pwa ('reshape', 2.257, 2.301, [(8, 27104, 512)])
+[stl-op] msa.b0.pwa ('permute', 0.0011, 0.0223, [(64, 3388, 512)])
+[stl-op] msa.b0.pwa ('permute', 0.0011, 0.0065, [(3388, 512, 64)])
+[stl-op] msa.b0.pwa ('matmul', 0.001, 0.0036, [(8, 27104, 512), (8, 512, 512)])
+[stl-op] msa.b0.pwa ('linear', 0.0011, 0.0029, [(3388, 512, 64), (64, 64)])
+[stl-op] msa.b0.pwa ('linear', 0.0, 0.0019, [(3388, 512, 64), (64, 64)])
+[stl-op] msa.b0.pwa ('linear', 0.0001, 0.0018, [(3388, 512, 64), (64, 64)])
+[stl-op] msa.b0.pwa ('multiply_', 0.0001, 0.0017, [(3388, 512, 64), (3388, 512, 64)])
+[stl-op] msa.b0.pwa ('layer_norm', 0.0, 0.0013, [(3388, 512, 64)])
+[stl-op] msa.b0.pwa ('softmax', 0.0008, 0.0009, [(8, 512, 512)])
+[stl-op] msa.b0.pwa ('concat', 0.0009, 0.0009, [])
+  [fold] sample 0: xl_final std=14.9221 range=[-42.06,42.25]
+[stl] p2 28VJ_512 wall 12.105 s plddt 0.595006 residual 0.068
+[stl-prof] msa.b0.pwa first call 0.672 s
+         2905 function calls (2873 primitive calls) in 0.672 seconds
+
+   Ordered by: internal time
+   List reduced from 81 to 25 due to restriction <25>
+
+   ncalls  tottime  percall  cumtime  percall filename:lineno(function)
+  284/265    0.554    0.002    0.554    0.002 /home/ttuser/bzg/env/lib/python3.10/site-packages/ttnn/decorators.py:455(__call__)
+  139/137    0.114    0.001    0.656    0.005 /home/ttuser/bxf/of3-trees/ea2118224/perf/bxf_of3/served_timeline.py:104(tw)
+      139    0.001    0.000    0.001    0.000 /home/ttuser/bxf/of3-trees/ea2118224/perf/bxf_of3/served_timeline.py:108(<listcomp>)
+       33    0.001    0.000    0.028    0.001 /home/ttuser/bxf/of3-trees/c93b9e781/tt_bio/tenstorrent.py:8376(_narrow_proj_linear)
+       33    0.000    0.000    0.001    0.000 /home/ttuser/bxf/of3-trees/c93b9e781/tt_bio/tenstorrent.py:7993(_pair_proj_config)
+      278    0.000    0.000    0.000    0.000 {built-in method builtins.round}
+       19    0.000    0.000    0.012    0.001 /home/ttuser/bzg/env/lib/python3.10/site-packages/ttnn/operations/core.py:36(__getitem__)
+       11    0.000    0.000    0.647    0.059 /home/ttuser/bxf/of3-trees/c93b9e781/tt_bio/tenstorrent.py:20271(_heads_unpadded)
+      274    0.000    0.000    0.000    0.000 {built-in method builtins.hasattr}
+     12/1    0.000    0.000    0.660    0.660 /home/ttuser/bxf/of3-trees/c93b9e781/tt_bio/tenstorrent.py:20107(_heads_fused)
+       11    0.000    0.000    0.029    0.003 /home/ttuser/bxf/of3-trees/c93b9e781/tt_bio/tenstorrent.py:215(permute_120)
+       36    0.000    0.000    0.000    0.000 /home/ttuser/.local/share/uv/python/cpython-3.10-linux-x86_64-gnu/lib/python3.10/enum.py:749(__str__)
+       40    0.000    0.000    0.000    0.000 {built-in method builtins.max}
+       33    0.000    0.000    0.028    0.001 /home/ttuser/bxf/of3-trees/c93b9e781/tt_bio/tenstorrent.py:20246(_proj)
+        2    0.000    0.000    0.005    0.002 /home/ttuser/bxf/of3-trees/c93b9e781/tt_bio/tenstorrent.py:9434(_concat_rank4)
+        1    0.000    0.000    0.655    0.655 /home/ttuser/bxf/of3-trees/c93b9e781/tt_bio/tenstorrent.py:20143(<listcomp>)
+      418    0.000    0.000    0.000    0.000 {built-in method time.perf_counter}
+        1    0.000    0.000    0.001    0.001 /home/ttuser/bxf/of3-trees/c93b9e781/tt_bio/triatt_ln.py:454(_launch)
+       11    0.000    0.000    0.012    0.001 /home/ttuser/bxf/of3-trees/c93b9e781/tt_bio/tenstorrent.py:20251(_head_contract)
+      425    0.000    0.000    0.000    0.000 {method 'append' of 'list' objects}
+        1    0.000    0.000    0.672    0.672 /home/ttuser/bxf/of3-trees/c93b9e781/tt_bio/tenstorrent.py:20316(__call__)
+       19    0.000    0.000    0.013    0.001 /home/ttuser/bzg/env/lib/python3.10/site-packages/ttnn/__init__.py:402(<lambda>)
+       66    0.000    0.000    0.000    0.000 /home/ttuser/bxf/of3-trees/c93b9e781/tt_bio/tenstorrent.py:8019(<genexpr>)
+        1    0.000    0.000    0.001    0.001 /home/ttuser/bxf/of3-trees/c93b9e781/tt_bio/triatt_ln.py:507(ln_proj)
+        1    0.000    0.000    0.000    0.000 /home/ttuser/bxf/of3-trees/c93b9e781/tt_bio/triatt_ln.py:144(_check)
+
+
+
+[stl-op] msa.b0.pwa ('reshape', 0.28, 0.2893, [(64, 386, 512)])
+[stl-op] msa.b0.pwa ('reshape', 0.2457, 0.2474, [(8, 3088, 512)])
+[stl-op] msa.b0.pwa ('concat', 0.0042, 0.0042, [])
+[stl-op] msa.b0.pwa ('layer_norm', 0.0, 0.0041, [(10626, 512, 64)])
+[stl-op] msa.b0.pwa ('permute', 0.0008, 0.0037, [(1024, 512, 64)])
+[stl-op] msa.b0.pwa ('permute', 0.0001, 0.0032, [(1024, 512, 64)])
+[stl-op] msa.b0.pwa ('permute', 0.0, 0.0031, [(1024, 512, 64)])
+[stl-op] msa.b0.pwa ('permute', 0.0, 0.0031, [(1024, 512, 64)])
+[stl-op] msa.b0.pwa ('permute', 0.0008, 0.0031, [(64, 386, 512)])
+[stl-op] msa.b0.pwa ('permute', 0.0, 0.003, [(1024, 512, 64)])
+[stl-op] msa.b0.pwa ('permute', 0.0, 0.003, [(1024, 512, 64)])
+[stl-op] msa.b0.pwa ('permute', 0.0, 0.003, [(1024, 512, 64)])
+  [fold] sample 0: xl_final std=16.1313 range=[-44.80,45.36]
+[stl] p2 9TY2_512 wall 10.738 s plddt 0.89618 residual 0.135
+SERVED TIMELINE DONE

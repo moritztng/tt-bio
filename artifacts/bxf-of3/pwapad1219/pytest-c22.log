@@ -1,0 +1,343 @@
+FFF..FF.........F....Fss........s                                        [100%]
+=================================== FAILURES ===================================
+_____________________ test_head_weights_are_the_calls_own ______________________
+
+dev = MeshDevice(1x1 grid, 1 devices)
+
+    def test_head_weights_are_the_calls_own(dev):
+        pwa, _, ft, mask = _setup(dev)
+        m, z = ft(torch.randn(1, 40, N, C_M)), ft(torch.randn(1, N, N, C_Z))
+        ws = pwa.head_weights(z, mask)
+        assert len(ws) == NH
+>       assert torch.equal(ttnn.to_torch(pwa(m, None, weights=ws)), ttnn.to_torch(pwa(m, z, mask)))
+
+tests/test_msa_update_chunks.py:49: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+tt_bio/tenstorrent.py:20454: in __call__
+    o_out = _with_dram_narrowing(
+tt_bio/tenstorrent.py:5867: in _with_dram_narrowing
+    return run(blk)
+tt_bio/tenstorrent.py:20425: in run
+    return heads_over(m_norm())
+tt_bio/tenstorrent.py:20386: in heads_over
+    return self._heads_fused(mc, ws, packed)
+tt_bio/tenstorrent.py:20101: in _heads_fused
+    return self._heads_unpadded(mc, ws)
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+self = <tt_bio.tenstorrent.PairWeightedAveraging object at 0x72f3eeba72b0>
+mc = ttnn.Tensor([[[-7.2266e-02, -1.1484e+00,  ..., -6.2891e-01, -9.8877e-03],
+              [-1.4453e+00, -8.2520e-02,  ......1094e-01,  ..., -1.1016e+00, -1.8047e+00]]], shape=Shape([40, 64, 64]), dtype=DataType::BFLOAT16, layout=Layout::TILE)
+ws = [ttnn.Tensor([[[ 9.0332e-03,  6.6833e-03,  ...,  0.0000e+00,  0.0000e+00],
+              [ 5.1025e-02,  1.0437e-02,  ....026,  0.0693,  ...,  0.0000,  0.0000]]], shape=Shape([1, 64, 64]), dtype=DataType::BFLOAT16, layout=Layout::TILE), ...]
+
+    def _heads_unpadded(self, mc, ws):
+        """`_heads_fused` without the head padding (see `_PWA_UNPADDED`).
+    
+        The rows go up in whole tiles: `(H * hd, rows, T) -> (H, hd * rows, T)` is a view only when
+        `rows % 32 == 0`, and otherwise ttnn builds a data-movement program for that exact shape,
+        2.26 s of host time per reshape for a 3,388-row OpenFold3 alignment, paid on every fold
+        because each alignment depth is a new shape. Every op here is per row, so zero rows
+        appended and cut off again leave the real rows' values alone."""
+        rows = int(mc.shape[0])
+        pad = -rows % 32
+        if pad:
+>           z = ttnn.zeros((pad, *mc.shape[1:]), dtype=mc.dtype, layout=ttnn.TILE_LAYOUT,
+                           device=mc.device())
+E           TypeError: __getitem__(): incompatible function arguments. The following argument types are supported:
+E               1. __getitem__(self, arg: int, /) -> int
+E           
+E           Invoked with types: ttnn._ttnn.types.Shape, slice
+
+tt_bio/tenstorrent.py:20261: TypeError
+_________________ test_chunked_update_is_the_whole_update[32] __________________
+
+dev = MeshDevice(1x1 grid, 1 devices), rows = 32
+
+    @pytest.mark.parametrize("rows", [32, 48])
+    def test_chunked_update_is_the_whole_update(dev, rows):
+        pwa, transition, ft, mask = _setup(dev)
+        mh, zh = torch.randn(1, 80, N, C_M), torch.randn(1, N, N, C_Z)   # 80 rows: ragged tail
+        m, z = ft(mh), ft(zh)
+>       t1 = ttnn.add(m, ttnn.reshape(pwa(m, z, mask), tuple(m.shape)))
+
+tests/test_msa_update_chunks.py:58: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+tt_bio/tenstorrent.py:20454: in __call__
+    o_out = _with_dram_narrowing(
+tt_bio/tenstorrent.py:5867: in _with_dram_narrowing
+    return run(blk)
+tt_bio/tenstorrent.py:20425: in run
+    return heads_over(m_norm())
+tt_bio/tenstorrent.py:20390: in heads_over
+    return self._heads_fused(mc, own, packed)
+tt_bio/tenstorrent.py:20101: in _heads_fused
+    return self._heads_unpadded(mc, ws)
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+self = <tt_bio.tenstorrent.PairWeightedAveraging object at 0x72f33c707dc0>
+mc = ttnn.Tensor([[[-7.2266e-02, -1.1484e+00,  ..., -6.2891e-01, -9.8877e-03],
+              [-1.4453e+00, -8.2520e-02,  ......3164e-01,  ...,  1.8125e+00,  3.9648e-01]]], shape=Shape([80, 64, 64]), dtype=DataType::BFLOAT16, layout=Layout::TILE)
+ws = [ttnn.Tensor(<buffer is not allocated>, shape=Shape([1, 64, 64]), dtype=DataType::BFLOAT16, layout=Layout::TILE), ttnn..., ttnn.Tensor(<buffer is not allocated>, shape=Shape([1, 64, 64]), dtype=DataType::BFLOAT16, layout=Layout::TILE), ...]
+
+    def _heads_unpadded(self, mc, ws):
+        """`_heads_fused` without the head padding (see `_PWA_UNPADDED`).
+    
+        The rows go up in whole tiles: `(H * hd, rows, T) -> (H, hd * rows, T)` is a view only when
+        `rows % 32 == 0`, and otherwise ttnn builds a data-movement program for that exact shape,
+        2.26 s of host time per reshape for a 3,388-row OpenFold3 alignment, paid on every fold
+        because each alignment depth is a new shape. Every op here is per row, so zero rows
+        appended and cut off again leave the real rows' values alone."""
+        rows = int(mc.shape[0])
+        pad = -rows % 32
+        if pad:
+>           z = ttnn.zeros((pad, *mc.shape[1:]), dtype=mc.dtype, layout=ttnn.TILE_LAYOUT,
+                           device=mc.device())
+E           TypeError: __getitem__(): incompatible function arguments. The following argument types are supported:
+E               1. __getitem__(self, arg: int, /) -> int
+E           
+E           Invoked with types: ttnn._ttnn.types.Shape, slice
+
+tt_bio/tenstorrent.py:20261: TypeError
+_________________ test_chunked_update_is_the_whole_update[48] __________________
+
+dev = MeshDevice(1x1 grid, 1 devices), rows = 48
+
+    @pytest.mark.parametrize("rows", [32, 48])
+    def test_chunked_update_is_the_whole_update(dev, rows):
+        pwa, transition, ft, mask = _setup(dev)
+        mh, zh = torch.randn(1, 80, N, C_M), torch.randn(1, N, N, C_Z)   # 80 rows: ragged tail
+        m, z = ft(mh), ft(zh)
+>       t1 = ttnn.add(m, ttnn.reshape(pwa(m, z, mask), tuple(m.shape)))
+
+tests/test_msa_update_chunks.py:58: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+tt_bio/tenstorrent.py:20454: in __call__
+    o_out = _with_dram_narrowing(
+tt_bio/tenstorrent.py:5867: in _with_dram_narrowing
+    return run(blk)
+tt_bio/tenstorrent.py:20425: in run
+    return heads_over(m_norm())
+tt_bio/tenstorrent.py:20390: in heads_over
+    return self._heads_fused(mc, own, packed)
+tt_bio/tenstorrent.py:20101: in _heads_fused
+    return self._heads_unpadded(mc, ws)
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+self = <tt_bio.tenstorrent.PairWeightedAveraging object at 0x72f531b0d990>
+mc = ttnn.Tensor([[[-7.2266e-02, -1.1484e+00,  ..., -6.2891e-01, -9.8877e-03],
+              [-1.4453e+00, -8.2520e-02,  ......3164e-01,  ...,  1.8125e+00,  3.9648e-01]]], shape=Shape([80, 64, 64]), dtype=DataType::BFLOAT16, layout=Layout::TILE)
+ws = [ttnn.Tensor(<buffer is not allocated>, shape=Shape([1, 64, 64]), dtype=DataType::BFLOAT16, layout=Layout::TILE), ttnn..., ttnn.Tensor(<buffer is not allocated>, shape=Shape([1, 64, 64]), dtype=DataType::BFLOAT16, layout=Layout::TILE), ...]
+
+    def _heads_unpadded(self, mc, ws):
+        """`_heads_fused` without the head padding (see `_PWA_UNPADDED`).
+    
+        The rows go up in whole tiles: `(H * hd, rows, T) -> (H, hd * rows, T)` is a view only when
+        `rows % 32 == 0`, and otherwise ttnn builds a data-movement program for that exact shape,
+        2.26 s of host time per reshape for a 3,388-row OpenFold3 alignment, paid on every fold
+        because each alignment depth is a new shape. Every op here is per row, so zero rows
+        appended and cut off again leave the real rows' values alone."""
+        rows = int(mc.shape[0])
+        pad = -rows % 32
+        if pad:
+>           z = ttnn.zeros((pad, *mc.shape[1:]), dtype=mc.dtype, layout=ttnn.TILE_LAYOUT,
+                           device=mc.device())
+E           TypeError: __getitem__(): incompatible function arguments. The following argument types are supported:
+E               1. __getitem__(self, arg: int, /) -> int
+E           
+E           Invoked with types: ttnn._ttnn.types.Shape, slice
+
+tt_bio/tenstorrent.py:20261: TypeError
+___________________ test_parked_update_is_the_device_update ____________________
+
+dev = MeshDevice(1x1 grid, 1 devices)
+
+    def test_parked_update_is_the_device_update(dev):
+        """With `park`, the updated chunks wait on the host and a parked chunk is read back for the
+        next update: the same bytes as the device list, two updates deep."""
+        pwa, transition, ft, mask = _setup(dev)
+        mh, z = torch.randn(1, 80, N, C_M), ft(torch.randn(1, N, N, C_Z))
+>       on_dev = T.msa_update_chunks(T.msa_depth_chunks(mh, 32), z, pwa, transition, mask)
+
+tests/test_msa_update_chunks.py:85: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+tt_bio/tenstorrent.py:9286: in msa_update_chunks
+    t1 = ttnn.add(md, ttnn.reshape(pwa(md, None, weights=ws), tuple(md.shape)))
+tt_bio/tenstorrent.py:20454: in __call__
+    o_out = _with_dram_narrowing(
+tt_bio/tenstorrent.py:5867: in _with_dram_narrowing
+    return run(blk)
+tt_bio/tenstorrent.py:20425: in run
+    return heads_over(m_norm())
+tt_bio/tenstorrent.py:20386: in heads_over
+    return self._heads_fused(mc, ws, packed)
+tt_bio/tenstorrent.py:20101: in _heads_fused
+    return self._heads_unpadded(mc, ws)
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+self = <tt_bio.tenstorrent.PairWeightedAveraging object at 0x72f33c72f580>
+mc = ttnn.Tensor([[[ 6.5625e-01,  2.6367e-01,  ..., -6.6406e-01,  4.6387e-02],
+              [ 1.8203e+00, -2.5312e+00,  ......3164e-01,  ...,  1.8125e+00,  3.9648e-01]]], shape=Shape([16, 64, 64]), dtype=DataType::BFLOAT16, layout=Layout::TILE)
+ws = [ttnn.Tensor([[[ 1.1963e-02,  4.2725e-03,  ...,  0.0000e+00,  0.0000e+00],
+              [ 8.0566e-03,  2.0142e-02,  ....030,  0.0057,  ...,  0.0000,  0.0000]]], shape=Shape([1, 64, 64]), dtype=DataType::BFLOAT16, layout=Layout::TILE), ...]
+
+    def _heads_unpadded(self, mc, ws):
+        """`_heads_fused` without the head padding (see `_PWA_UNPADDED`).
+    
+        The rows go up in whole tiles: `(H * hd, rows, T) -> (H, hd * rows, T)` is a view only when
+        `rows % 32 == 0`, and otherwise ttnn builds a data-movement program for that exact shape,
+        2.26 s of host time per reshape for a 3,388-row OpenFold3 alignment, paid on every fold
+        because each alignment depth is a new shape. Every op here is per row, so zero rows
+        appended and cut off again leave the real rows' values alone."""
+        rows = int(mc.shape[0])
+        pad = -rows % 32
+        if pad:
+>           z = ttnn.zeros((pad, *mc.shape[1:]), dtype=mc.dtype, layout=ttnn.TILE_LAYOUT,
+                           device=mc.device())
+E           TypeError: __getitem__(): incompatible function arguments. The following argument types are supported:
+E               1. __getitem__(self, arg: int, /) -> int
+E           
+E           Invoked with types: ttnn._ttnn.types.Shape, slice
+
+tt_bio/tenstorrent.py:20261: TypeError
+_______________ test_host_tilized_chunks_are_the_uploaded_chunks _______________
+
+dev = MeshDevice(1x1 grid, 1 devices)
+
+    def test_host_tilized_chunks_are_the_uploaded_chunks(dev):
+        """`msa_depth_chunks(park=True)` tilizes a host `m` on the host and leaves it there; read by
+        the update, those chunks give the same bytes as chunks uploaded straight from torch."""
+        pwa, transition, ft, mask = _setup(dev)
+        mh, z = torch.randn(1, 80, N, C_M), ft(torch.randn(1, N, N, C_Z))
+>       on_dev = T.msa_update_chunks(T.msa_depth_chunks(mh, 32), z, pwa, transition, mask)
+
+tests/test_msa_update_chunks.py:99: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+tt_bio/tenstorrent.py:9286: in msa_update_chunks
+    t1 = ttnn.add(md, ttnn.reshape(pwa(md, None, weights=ws), tuple(md.shape)))
+tt_bio/tenstorrent.py:20454: in __call__
+    o_out = _with_dram_narrowing(
+tt_bio/tenstorrent.py:5867: in _with_dram_narrowing
+    return run(blk)
+tt_bio/tenstorrent.py:20425: in run
+    return heads_over(m_norm())
+tt_bio/tenstorrent.py:20386: in heads_over
+    return self._heads_fused(mc, ws, packed)
+tt_bio/tenstorrent.py:20101: in _heads_fused
+    return self._heads_unpadded(mc, ws)
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+self = <tt_bio.tenstorrent.PairWeightedAveraging object at 0x72f3eebd3c40>
+mc = ttnn.Tensor([[[ 6.5625e-01,  2.6367e-01,  ..., -6.6406e-01,  4.6387e-02],
+              [ 1.8203e+00, -2.5312e+00,  ......3164e-01,  ...,  1.8125e+00,  3.9648e-01]]], shape=Shape([16, 64, 64]), dtype=DataType::BFLOAT16, layout=Layout::TILE)
+ws = [ttnn.Tensor([[[ 1.1963e-02,  4.2725e-03,  ...,  0.0000e+00,  0.0000e+00],
+              [ 8.0566e-03,  2.0142e-02,  ....030,  0.0057,  ...,  0.0000,  0.0000]]], shape=Shape([1, 64, 64]), dtype=DataType::BFLOAT16, layout=Layout::TILE), ...]
+
+    def _heads_unpadded(self, mc, ws):
+        """`_heads_fused` without the head padding (see `_PWA_UNPADDED`).
+    
+        The rows go up in whole tiles: `(H * hd, rows, T) -> (H, hd * rows, T)` is a view only when
+        `rows % 32 == 0`, and otherwise ttnn builds a data-movement program for that exact shape,
+        2.26 s of host time per reshape for a 3,388-row OpenFold3 alignment, paid on every fold
+        because each alignment depth is a new shape. Every op here is per row, so zero rows
+        appended and cut off again leave the real rows' values alone."""
+        rows = int(mc.shape[0])
+        pad = -rows % 32
+        if pad:
+>           z = ttnn.zeros((pad, *mc.shape[1:]), dtype=mc.dtype, layout=ttnn.TILE_LAYOUT,
+                           device=mc.device())
+E           TypeError: __getitem__(): incompatible function arguments. The following argument types are supported:
+E               1. __getitem__(self, arg: int, /) -> int
+E           
+E           Invoked with types: ttnn._ttnn.types.Shape, slice
+
+tt_bio/tenstorrent.py:20261: TypeError
+______ test_fused_heads_at_least_as_close_to_float64_as_the_loop[1-8-128] ______
+
+rows = 1, hd = 8, c_m = 128
+
+    @pytest.mark.device
+    @pytest.mark.parametrize("hd,c_m", [(8, 128), (32, 64)])
+    @pytest.mark.parametrize("rows", [1, 64])
+    def test_fused_heads_at_least_as_close_to_float64_as_the_loop(rows, hd, c_m):
+        mod, mc, ws, ref, (wv, wg, wo), up = _setup(rows, hd, c_m)
+        if hd == 32:    # head width is a whole tile: the packed weights are the checkpoint's own
+            got = T.PairWeightedAveraging._heads_fused(mod, mc, ws, (up(wv), up(wg), up(wo)))
+        else:
+>           got = T.PairWeightedAveraging._heads_unpadded(mod, mc, ws)
+
+tests/test_pwa_fused_heads_accuracy.py:72: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+self = <tt_bio.tenstorrent.PairWeightedAveraging object at 0x72f33c840040>
+mc = ttnn.Tensor([[[-1.1875e+00,  1.3906e+00,  ..., -6.9922e-01, -1.8281e+00],
+              [-6.8359e-01, -5.6250e-01,  ......4062e+00,  ...,  1.4219e+00,  5.7422e-01]]], shape=Shape([1, 64, 128]), dtype=DataType::BFLOAT16, layout=Layout::TILE)
+ws = [ttnn.Tensor([[[ 1.6846e-02,  1.4221e-02,  ...,  5.4688e-02,  1.4343e-02],
+              [ 9.0332e-03,  1.5869e-02,  ....e-02,  ...,  9.8877e-03,  2.4414e-02]]], shape=Shape([1, 64, 64]), dtype=DataType::BFLOAT16, layout=Layout::TILE), ...]
+
+    def _heads_unpadded(self, mc, ws):
+        """`_heads_fused` without the head padding (see `_PWA_UNPADDED`).
+    
+        The rows go up in whole tiles: `(H * hd, rows, T) -> (H, hd * rows, T)` is a view only when
+        `rows % 32 == 0`, and otherwise ttnn builds a data-movement program for that exact shape,
+        2.26 s of host time per reshape for a 3,388-row OpenFold3 alignment, paid on every fold
+        because each alignment depth is a new shape. Every op here is per row, so zero rows
+        appended and cut off again leave the real rows' values alone."""
+        rows = int(mc.shape[0])
+        pad = -rows % 32
+        if pad:
+>           z = ttnn.zeros((pad, *mc.shape[1:]), dtype=mc.dtype, layout=ttnn.TILE_LAYOUT,
+                           device=mc.device())
+E           TypeError: __getitem__(): incompatible function arguments. The following argument types are supported:
+E               1. __getitem__(self, arg: int, /) -> int
+E           
+E           Invoked with types: ttnn._ttnn.types.Shape, slice
+
+tt_bio/tenstorrent.py:20261: TypeError
+_____________ test_head_transpose_matches_permute_and_float64[48] ______________
+
+rows = 48
+
+    @pytest.mark.device
+    @pytest.mark.parametrize("rows", [64, 48])
+    def test_head_transpose_matches_permute_and_float64(rows):
+        mod, mc, ws, ref = _setup(rows)
+>       got = ttnn.to_torch(T.PairWeightedAveraging._heads_unpadded(mod, mc, ws)).reshape(rows, TOK, C_M)
+
+tests/test_pwa_head_transpose.py:59: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+self = <tt_bio.tenstorrent.PairWeightedAveraging object at 0x72f33c80c820>
+mc = ttnn.Tensor([[[ 7.7148e-02, -4.7852e-01,  ...,  3.0156e+00, -2.4121e-01],
+              [-1.2734e+00,  1.6250e+00,  .....4844e+00,  ..., -6.3477e-03,  1.4531e+00]]], shape=Shape([48, 64, 128]), dtype=DataType::BFLOAT16, layout=Layout::TILE)
+ws = [ttnn.Tensor([[[ 8.1787e-03,  2.3560e-02,  ...,  7.8125e-02,  3.2715e-02],
+              [ 3.1982e-02,  1.5335e-03,  ....140,  0.0508,  ...,  0.0057,  0.0287]]], shape=Shape([1, 64, 64]), dtype=DataType::BFLOAT16, layout=Layout::TILE), ...]
+
+    def _heads_unpadded(self, mc, ws):
+        """`_heads_fused` without the head padding (see `_PWA_UNPADDED`).
+    
+        The rows go up in whole tiles: `(H * hd, rows, T) -> (H, hd * rows, T)` is a view only when
+        `rows % 32 == 0`, and otherwise ttnn builds a data-movement program for that exact shape,
+        2.26 s of host time per reshape for a 3,388-row OpenFold3 alignment, paid on every fold
+        because each alignment depth is a new shape. Every op here is per row, so zero rows
+        appended and cut off again leave the real rows' values alone."""
+        rows = int(mc.shape[0])
+        pad = -rows % 32
+        if pad:
+>           z = ttnn.zeros((pad, *mc.shape[1:]), dtype=mc.dtype, layout=ttnn.TILE_LAYOUT,
+                           device=mc.device())
+E           TypeError: __getitem__(): incompatible function arguments. The following argument types are supported:
+E               1. __getitem__(self, arg: int, /) -> int
+E           
+E           Invoked with types: ttnn._ttnn.types.Shape, slice
+
+tt_bio/tenstorrent.py:20261: TypeError
+=========================== short test summary info ============================
+FAILED tests/test_msa_update_chunks.py::test_head_weights_are_the_calls_own
+FAILED tests/test_msa_update_chunks.py::test_chunked_update_is_the_whole_update[32]
+FAILED tests/test_msa_update_chunks.py::test_chunked_update_is_the_whole_update[48]
+FAILED tests/test_msa_update_chunks.py::test_parked_update_is_the_device_update
+FAILED tests/test_msa_update_chunks.py::test_host_tilized_chunks_are_the_uploaded_chunks
+FAILED tests/test_pwa_fused_heads_accuracy.py::test_fused_heads_at_least_as_close_to_float64_as_the_loop[1-8-128]
+FAILED tests/test_pwa_head_transpose.py::test_head_transpose_matches_permute_and_float64[48]
+7 failed, 23 passed, 3 skipped in 60.73s (0:01:00)
