@@ -70,6 +70,11 @@
 #ifndef T1FGATE
 #define T1FGATE 0
 #endif
+// T1_LN_NO_GB (lever t1_ln_nogb, bench knob trimul_tail.T1_LN_NO_GB): gamma is folded into the three projection
+// weights on host (zero-bias LayerNorm), so the kernel runs layer_norm without gamma/beta and has no c_8/c_9.
+#ifndef T1_LN_NO_GB
+#define T1_LN_NO_GB 0
+#endif
 #ifndef T1WSTREAM
 #define T1WSTREAM 0
 #endif
@@ -127,13 +132,63 @@ ALWI void layer_norm_row(uint32_t il) {
     if constexpr (ABL & 1) {
         cb_wait_front(cb_x, Kt);
         cb_pop_front(cb_x, Kt);
+#if defined(T1STATS) && T1STATS
+        cb_wait_front(cb_mean, 1);
+        cb_pop_front(cb_mean, 1);
+        cb_wait_front(cb_rstd, 1);
+        cb_pop_front(cb_rstd, 1);
+#endif
         if constexpr (T1XOUT) {
             cb_reserve_back(xo_cb, Kt);
             cb_push_back(xo_cb, Kt);
         }
         return;
     }
-#if defined(T1_LN_FUSED) && (T1_LN_FUSED & 2) && defined(T1STATS) && T1STATS
+#if T1_LN_NO_GB && defined(T1STATS) && T1STATS
+    // Two-pass LayerNorm with forwarded mean & rstd and host-folded gamma (skips * gamma, + beta, and per-block reconfigs).
+    cb_wait_front(cb_x, Kt);
+    cb_wait_front(cb_mean, 1);
+    reconfig_data_format(cb_x, cb_mean);
+    pack_reconfig_data_format(cb_xc);
+    sub_bcast_cols_init_short(cb_x, cb_mean);
+    cb_reserve_back(cb_xc, Kt);
+    for (uint32_t i0 = 0; i0 < Kt; i0 += 4) {
+        const uint32_t n = Kt - i0 < 4 ? Kt - i0 : 4;
+        tile_regs_acquire();
+        for (uint32_t j = 0; j < n; ++j) sub_tiles_bcast_cols(cb_x, cb_mean, i0 + j, 0, j);
+        tile_regs_commit();
+        tile_regs_wait();
+        for (uint32_t j = 0; j < n; ++j) pack_tile(j, cb_xc);
+        tile_regs_release();
+    }
+    cb_push_back(cb_xc, Kt);
+    cb_pop_front(cb_x, Kt);
+    cb_pop_front(cb_mean, 1);
+
+    cb_wait_front(cb_xc, Kt);
+    cb_wait_front(cb_rstd, 1);
+    reconfig_data_format(cb_xc, cb_rstd);
+    pack_reconfig_data_format(xn_cb);
+    mul_bcast_cols_init_short(cb_xc, cb_rstd);
+    ln_prologue::mul_math_init<BroadcastType::COL, LN_CFID>(cb_xc, cb_rstd);
+    if constexpr (T1XOUT) cb_reserve_back(xo_cb, Kt);
+    for (uint32_t i0 = 0; i0 < Kt; i0 += 4) {
+        const uint32_t n = Kt - i0 < 4 ? Kt - i0 : 4;
+        tile_regs_acquire();
+        for (uint32_t j = 0; j < n; ++j)
+            ln_prologue::mul<BroadcastType::COL, LN_CFID>(cb_xc, cb_rstd, i0 + j, 0, j);
+        tile_regs_commit();
+        tile_regs_wait();
+        for (uint32_t j = 0; j < n; ++j) {
+            pack_tile<true>(j, xn_cb, (i0 + j) * IL + il);
+            if constexpr (T1XOUT) pack_tile<true>(j, xo_cb, i0 + j);
+        }
+        tile_regs_release();
+    }
+    if constexpr (T1XOUT) cb_push_back(xo_cb, Kt);
+    cb_pop_front(cb_xc, Kt);
+    cb_pop_front(cb_rstd, 1);
+#elif defined(T1_LN_FUSED) && (T1_LN_FUSED & 2) && defined(T1STATS) && T1STATS
     // Two-pass in-DEST LayerNorm when mean and rstd are forwarded (eliminates cb_tmp + second cb_xc round-trips).
     cb_wait_front(cb_x, Kt);
     cb_wait_front(cb_mean, 1);
@@ -216,7 +271,76 @@ ALWI void layer_norm_row(uint32_t il) {
 #endif
 }
 
-#if defined(T1_LN_BATCH) || (defined(T1_LN_FUSED) && !(defined(T1STATS) && T1STATS))
+#if defined(T1_LN_BATCH) && T1_LN_NO_GB && defined(T1STATS) && T1STATS
+// Batched forwarded-stats LayerNorm for Mb rows b0..b0+Mb-1 with host-folded gamma (no gamma/beta).
+ALWI void layer_norm_stats_batch(uint32_t b0) {
+    constexpr uint32_t Mb = T1_LN_BATCH;
+    constexpr uint32_t MK = Mb * Kt;
+    if constexpr (ABL & 1) {
+        cb_wait_front(cb_x, MK);
+        cb_pop_front(cb_x, MK);
+        cb_wait_front(cb_mean, Mb);
+        cb_pop_front(cb_mean, Mb);
+        cb_wait_front(cb_rstd, Mb);
+        cb_pop_front(cb_rstd, Mb);
+        if constexpr (T1XOUT) {
+            for (uint32_t mi = 0; mi < Mb; ++mi) {
+                cb_reserve_back(xo_cb, Kt);
+                cb_push_back(xo_cb, Kt);
+            }
+        }
+        return;
+    }
+    cb_wait_front(cb_x, MK);
+    cb_wait_front(cb_mean, Mb);
+    reconfig_data_format(cb_x, cb_mean);
+    pack_reconfig_data_format(cb_xc);
+    sub_bcast_cols_init_short(cb_x, cb_mean);
+    cb_reserve_back(cb_xc, MK);
+    for (uint32_t mi = 0; mi < Mb; ++mi) {
+        for (uint32_t i0 = 0; i0 < Kt; i0 += 4) {
+            const uint32_t n = Kt - i0 < 4 ? Kt - i0 : 4;
+            tile_regs_acquire();
+            for (uint32_t j = 0; j < n; ++j) sub_tiles_bcast_cols(cb_x, cb_mean, mi * Kt + i0 + j, mi, j);
+            tile_regs_commit();
+            tile_regs_wait();
+            for (uint32_t j = 0; j < n; ++j) pack_tile(j, cb_xc);
+            tile_regs_release();
+        }
+    }
+    cb_push_back(cb_xc, MK);
+    cb_pop_front(cb_x, MK);
+    cb_pop_front(cb_mean, Mb);
+
+    cb_wait_front(cb_xc, MK);
+    cb_wait_front(cb_rstd, Mb);
+    reconfig_data_format(cb_xc, cb_rstd);
+    pack_reconfig_data_format(xn_cb);
+    mul_bcast_cols_init_short(cb_xc, cb_rstd);
+    ln_prologue::mul_math_init<BroadcastType::COL, LN_CFID>(cb_xc, cb_rstd);
+    for (uint32_t mi = 0; mi < Mb; ++mi) {
+        if constexpr (T1XOUT) cb_reserve_back(xo_cb, Kt);
+        for (uint32_t i0 = 0; i0 < Kt; i0 += 4) {
+            const uint32_t n = Kt - i0 < 4 ? Kt - i0 : 4;
+            tile_regs_acquire();
+            for (uint32_t j = 0; j < n; ++j)
+                ln_prologue::mul<BroadcastType::COL, LN_CFID>(cb_xc, cb_rstd, mi * Kt + i0 + j, mi, j);
+            tile_regs_commit();
+            tile_regs_wait();
+            for (uint32_t j = 0; j < n; ++j) {
+                pack_tile<true>(j, xn_cb, (i0 + j) * IL + b0 + mi);
+                if constexpr (T1XOUT) pack_tile<true>(j, xo_cb, i0 + j);
+            }
+            tile_regs_release();
+        }
+        if constexpr (T1XOUT) cb_push_back(xo_cb, Kt);
+    }
+    cb_pop_front(cb_xc, MK);
+    cb_pop_front(cb_rstd, Mb);
+}
+#endif
+
+#if (defined(T1_LN_BATCH) || defined(T1_LN_FUSED) || T1_LN_NO_GB) && !(defined(T1STATS) && T1STATS)
 // Batched LayerNorm for Mb rows b0..b0+Mb-1 of the unit (Mb = 1, 2 or 4; 4-tile DST acquires; supports T1XOUT).
 // When T1_LN_FUSED is defined, Stage 4+5 (var + eps -> rsqrt) and Phase 4 ((xc*rstd)*gamma + beta) run in DEST.
 ALWI void layer_norm_batch(uint32_t b0) {
@@ -429,8 +553,32 @@ ALWI void layer_norm_batch(uint32_t b0) {
     cb_wait_front(cb_rstd, Mb);
 #endif
 
-    // Phase 4: xn_cb[(i0+j)*IL + b0+mi] = ((xc * rstd) * gamma + beta).
-#if defined(T1_LN_FUSED) && (T1_LN_FUSED & 2)
+    // Phase 4: xn_cb[(i0+j)*IL + b0+mi] = (xc * rstd) [* gamma + beta].
+#if T1_LN_NO_GB
+    reconfig_data_format(cb_xc, cb_rstd);
+    pack_reconfig_data_format(xn_cb);
+    mul_bcast_cols_init_short(cb_xc, cb_rstd);
+    ln_prologue::mul_math_init<BroadcastType::COL, LN_CFID>(cb_xc, cb_rstd);
+    for (uint32_t mi = 0; mi < Mb; ++mi) {
+        if constexpr (T1XOUT) cb_reserve_back(xo_cb, Kt);
+        for (uint32_t i0 = 0; i0 < Kt; i0 += 4) {
+            const uint32_t n = Kt - i0 < 4 ? Kt - i0 : 4;
+            tile_regs_acquire();
+            for (uint32_t j = 0; j < n; ++j)
+                ln_prologue::mul<BroadcastType::COL, LN_CFID>(cb_xc, cb_rstd, mi * Kt + i0 + j, mi, j);
+            tile_regs_commit();
+            tile_regs_wait();
+            for (uint32_t j = 0; j < n; ++j) {
+                pack_tile<true>(j, xn_cb, (i0 + j) * IL + b0 + mi);
+                if constexpr (T1XOUT) pack_tile<true>(j, xo_cb, i0 + j);
+            }
+            tile_regs_release();
+        }
+        if constexpr (T1XOUT) cb_push_back(xo_cb, Kt);
+    }
+    cb_pop_front(cb_xc, MK);
+    cb_pop_front(cb_rstd, Mb);
+#elif defined(T1_LN_FUSED) && (T1_LN_FUSED & 2)
     pack_reconfig_data_format(xn_cb);
     for (uint32_t mi = 0; mi < Mb; ++mi) {
         if constexpr (T1XOUT) cb_reserve_back(xo_cb, Kt);
@@ -557,8 +705,10 @@ void kernel_main() {
 #if !T1WSTREAM
     cb_wait_front(w_cb, 2 * QN * Kt);
 #endif
+#if !T1_LN_NO_GB
     cb_wait_front(cb_gamma, Kt);
     cb_wait_front(cb_beta, Kt);
+#endif
     cb_wait_front(cb_scaler, 1);
     cb_wait_front(cb_eps, 1);
 #if !T1WSTREAM
@@ -569,9 +719,11 @@ void kernel_main() {
         // 1. layer_norm of the unit's IL row tiles (T1PRE: the reader fills xn_cb with them).
         if constexpr (!T1PRE) {
             cb_reserve_back(xn_cb, IL * Kt);
-#if defined(T1_LN_BATCH)
+#if defined(T1_LN_BATCH) && T1_LN_NO_GB && defined(T1STATS) && T1STATS
+            for (uint32_t b0 = 0; b0 < IL; b0 += T1_LN_BATCH) layer_norm_stats_batch(b0);
+#elif defined(T1_LN_BATCH) && !(defined(T1STATS) && T1STATS)
             for (uint32_t b0 = 0; b0 < IL; b0 += T1_LN_BATCH) layer_norm_batch(b0);
-#elif defined(T1_LN_FUSED) && !(defined(T1STATS) && T1STATS)
+#elif (defined(T1_LN_FUSED) || T1_LN_NO_GB) && !(defined(T1STATS) && T1STATS)
             for (uint32_t b0 = 0; b0 < IL; ++b0) layer_norm_batch(b0);
 #else
             for (uint32_t il = 0; il < IL; ++il) layer_norm_row(il);

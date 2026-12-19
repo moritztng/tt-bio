@@ -150,13 +150,16 @@ def test_the_wrapper_moves_l1_mask_to_dram(monkeypatch):
 
 def test_cleanup_empties_the_zero_mask_cache(monkeypatch):
     ten = pytest.importorskip("tt_bio.tenstorrent")
-    cache = {("dev", 128, 128): ("dev", "zeros")}
+    mask = ("dev", "zeros")
+    cache = {("dev", 128, 128): mask}
     monkeypatch.setattr(ten, "_ZERO_MASKS", cache)
     monkeypatch.setattr(ten, "_device", object())
     monkeypatch.setattr(ten, "_device_lease", None)
     monkeypatch.setattr(ten.ttnn, "synchronize_device", lambda d: None)
     closed = []
     monkeypatch.setattr(ten, "_close_device_locked", lambda d: closed.append(dict(cache)))
+    # cleanup() sweeps every cache entry holding a device tensor; the fake mask stands in for one.
+    monkeypatch.setattr(ten, "_holds_device_tensor", lambda v, depth=0: v is mask)  # identity: other caches hold arrays
     ten.cleanup()
     assert closed == [{}] and cache == {}  # freed before the device closes, not after
 
@@ -228,9 +231,15 @@ def test_the_generic_op_route_is_only_reached_masked(monkeypatch):
         assert "mask.shape" in ast.unparse(fn.body[:6])
     kvw = next(n for n in ast.walk(tt) if isinstance(n, ast.FunctionDef) and n.name == "_atom_kvw")
     kcall = next(c for c in tcalls if c in list(ast.walk(kvw)))
-    assert ast.unparse(kcall.args[4]) == "hit[1]"
-    assert "z is not None" in ast.unparse(kvw.body[:3]) and "if not ok:\n    return None" in ast.unparse(kvw.body[:4])
-    assert "self._kvw_bias[B] = hit = (z, x)" in ast.unparse(kvw)
+    # the mask comes from `_prepare_atom_kvw` (its `hit[1]`, built from `z`) after `_atom_kvw_eligible` declines a None `z`
+    fn = {n.name: n for n in ast.walk(tt) if isinstance(n, ast.FunctionDef)
+          and n.name in ("_atom_kvw_eligible", "_prepare_atom_kvw")}
+    assert ast.unparse(kcall.args[4]) == "bias_kvw"
+    assert "bias_kvw" in ast.unparse(kvw).split("self._prepare_atom_kvw(")[0]
+    assert "if not ok:\n        return None" in ast.unparse(kvw).split("self._prepare_atom_kvw(")[0]
+    assert "z is not None" in ast.unparse(fn["_atom_kvw_eligible"])
+    prep = ast.unparse(fn["_prepare_atom_kvw"])
+    assert "self._kvw_bias[B] = hit = (z, x)" in prep and "hit[1]" in prep.splitlines()[-1]
     calls = [n for n in ast.walk(ast.parse((PKG / "protenix.py").read_text()))
              if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == "sdpa"
              and isinstance(n.func.value, ast.Name) and n.func.value.id == "SG"]
