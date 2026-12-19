@@ -14,6 +14,13 @@ rather than assumed. A lever counts only if it clears that floor with a consiste
 
 Hard gate that stays: AICLK >= 1300 MHz sampled DURING both folds of a pair. On Blackhole the
 clock sets the fold time, so a pair clocked below that is an artifact, not a measurement.
+
+Why the balanced quad estimator (bzx-trunk-kern, 2026-12-19). Toggling a lever costs the NEXT fold
+about +0.069 s of host rebuild, and in an ABBA run the toggled arm alternates, so a plain median of
+per-pair deltas carries half that bias. Averaging two ADJACENT pairs, whose toggle order is
+opposite, cancels it. The quads are also near-independent, so their mean has an honest standard
+error -- which is the number that decides a 0.03 s lever, not the per-pair spread that co-tenant
+folds inflate to over a second.
 """
 import json
 import statistics
@@ -22,8 +29,28 @@ from pathlib import Path
 
 MIN_CLK = 1300
 MIN_PAIRS = 6
+MIN_QUADS = 4
 ABS_BAR_S = 0.03          # campaign bar: under this is closed, not re-run
-FLOOR_MULT = 2.0          # |median delta| must beat this many times the A/A pair noise
+SE_MULT = 3.0             # |balanced delta| must beat this many standard errors, and the control
+                          # leg by this many COMBINED standard errors
+
+
+def balanced(kept):
+    """Mean of adjacent-pair averages: cancels the post-toggle rebuild cost, gives a real SE.
+
+    Pair 0 is already dropped upstream (its `on` arm follows the cold fold). A quad needs BOTH of
+    its pairs to have survived the clock gate, otherwise the toggle orders no longer cancel.
+    """
+    d = {k["pair"]: k["delta"] for k in kept}
+    quads = [round((d[i] + d[i + 1]) / 2, 4) for i in range(1, max(d, default=0), 2)
+             if i in d and i + 1 in d]
+    if len(quads) < 2:
+        return {"n_quads": len(quads), "quads_s": quads}
+    return {"n_quads": len(quads), "quads_s": quads,
+            "balanced_delta_s": round(statistics.fmean(quads), 4),
+            "balanced_se_s": round(statistics.stdev(quads) / len(quads) ** 0.5, 4),
+            "quads_same_sign": max(sum(1 for q in quads if q < 0),
+                                   sum(1 for q in quads if q > 0))}
 
 
 def grade_file(path: Path):
@@ -77,39 +104,65 @@ def grade_file(path: Path):
             "load_max": round(max(k["load"] for k in kept), 2),
             "load_median": round(statistics.median([k["load"] for k in kept]), 2),
         })
+        out.update(balanced(kept))
     return out
 
 
-def verdict(r, floor_s):
-    """WIN / FAIL (inside the floor or the bar) / NEED_MORE, against a measured A/A floor."""
-    if r["n_kept"] < MIN_PAIRS:
-        return "NEED_MORE(%d/%d)" % (r["n_kept"], MIN_PAIRS)
-    n, md = r["n_kept"], r["median_delta_s"]
-    same_sign = max(r["n_neg"], n - r["n_neg"])
-    bar = max(ABS_BAR_S, FLOOR_MULT * floor_s)
-    if abs(md) < bar:
-        return "FAIL(|%s| < bar %s)" % (md, round(bar, 4))
-    if same_sign < n - 1:
-        return "FAIL(sign %d/%d)" % (same_sign, n)
-    return "WIN" if md < 0 else "SLOWER"
+def verdict(r, ctrl):
+    """WIN / FAIL / NEED_MORE against the A/A control leg.
+
+    The control is a measurement, not a constant: it carries its own balanced delta b0 and SE. A
+    lever has to clear the campaign bar, be separated from zero by its own SE, and be separated
+    from the control by the COMBINED SE. Grading against |b0| alone (the first version here) let an
+    underpowered control -- 4 quads at load 12, b0 = -0.35 +- 0.47 s, which is just noise -- set a
+    0.70 s bar that no real lever could ever clear.
+    """
+    if r["n_kept"] < MIN_PAIRS or r.get("n_quads", 0) < MIN_QUADS:
+        return "NEED_MORE(%d pairs/%d quads)" % (r["n_kept"], r.get("n_quads", 0))
+    b, se, nq = r["balanced_delta_s"], r["balanced_se_s"], r["n_quads"]
+    if abs(b) < ABS_BAR_S:
+        return "FAIL(|%s| < campaign bar %s)" % (b, ABS_BAR_S)
+    if abs(b) < SE_MULT * se:
+        return "FAIL(|%s| < %sx own SE %s)" % (b, SE_MULT, se)
+    if ctrl:
+        b0, se0, n0 = ctrl["balanced_delta_s"], ctrl["balanced_se_s"], ctrl["n_quads"]
+        if n0 < MIN_QUADS:
+            return "NEED_MORE(control %d quads)" % n0
+        comb = (se ** 2 + se0 ** 2) ** 0.5
+        if abs(b - b0) < SE_MULT * comb:
+            return "FAIL(|%s - ctrl %s| < %sx combined SE %s)" % (b, b0, SE_MULT, round(comb, 4))
+    if r["quads_same_sign"] < nq - 1:
+        return "FAIL(sign %d/%d quads)" % (r["quads_same_sign"], nq)
+    return "WIN" if b < 0 else "SLOWER"
 
 
 def main():
     args = list(sys.argv[1:])
-    floor_path = None
-    if "--floor" in args:
+    floor_paths = []
+    while "--floor" in args:
         i = args.index("--floor")
-        floor_path = Path(args[i + 1])
+        floor_paths.append(Path(args[i + 1]))
         del args[i:i + 2]
 
-    floor_s = 0.0
-    if floor_path and floor_path.exists():
-        fr = grade_file(floor_path)
-        if fr["n_kept"] >= MIN_PAIRS:
-            floor_s = fr["abs_pair_noise_s"]
-        print("[A/A floor %-26s] n=%s pair_noise=%ss median_delta=%ss deltas=%s clk=%s..%s load_med=%s"
-              % (floor_path.name, fr["n_kept"], fr.get("abs_pair_noise_s"), fr.get("median_delta_s"),
-                 fr.get("deltas_s"), fr.get("clk_min"), fr.get("clk_median"), fr.get("load_median")))
+    # Several control legs pool into one control: same box, same cell, both arms identical, so
+    # their quads are draws from the same null. More controls = a tighter null, not a looser one.
+    ctrl, ctrl_quads = None, []
+    for fp in floor_paths:
+        if not fp.exists():
+            continue
+        fr = grade_file(fp)
+        ctrl_quads += fr.get("quads_s", [])
+        print("[A/A control %-20s] n=%s/%sq balanced=%ss+-%ss median=%ss pair_noise=%ss "
+              "clk=%s..%s load_med=%s"
+              % (fp.name, fr["n_kept"], fr.get("n_quads"), fr.get("balanced_delta_s"),
+                 fr.get("balanced_se_s"), fr.get("median_delta_s"), fr.get("abs_pair_noise_s"),
+                 fr.get("clk_min"), fr.get("clk_median"), fr.get("load_median")))
+    if len(ctrl_quads) >= 2:
+        ctrl = {"n_quads": len(ctrl_quads),
+                "balanced_delta_s": round(statistics.fmean(ctrl_quads), 4),
+                "balanced_se_s": round(statistics.stdev(ctrl_quads) / len(ctrl_quads) ** 0.5, 4)}
+        print("[A/A control POOLED        ] %s quads, balanced=%ss +-%ss"
+              % (ctrl["n_quads"], ctrl["balanced_delta_s"], ctrl["balanced_se_s"]))
 
     for a in args:
         p = Path(a)
@@ -117,13 +170,13 @@ def main():
             print("[%-30s] MISSING" % p.name)
             continue
         r = grade_file(p)
-        v = verdict(r, floor_s)
-        print("[%-30s] %-28s n=%s delta=%ss (off=%s -> on=%s, neg=%s/%s, noise=%s, clk=%s..%s, "
-              "load_med=%s, exact=%s) deltas=%s rej=%s"
-              % (p.name, v, r["n_kept"], r.get("median_delta_s"), r.get("off_median_s"),
-                 r.get("on_median_s"), r.get("n_neg"), r["n_kept"], r.get("abs_pair_noise_s"),
-                 r.get("clk_min"), r.get("clk_median"), r.get("load_median"), r["bit_exact"],
-                 r.get("deltas_s"), r["rejected"]))
+        v = verdict(r, ctrl)
+        print("[%-26s] %-30s balanced=%ss +-%ss (%s quads, same-sign %s) median=%ss "
+              "(off=%s -> on=%s, n=%s pairs, clk=%s..%s, load_med=%s, exact=%s) quads=%s rej=%s"
+              % (p.name, v, r.get("balanced_delta_s"), r.get("balanced_se_s"), r.get("n_quads"),
+                 r.get("quads_same_sign"), r.get("median_delta_s"), r.get("off_median_s"),
+                 r.get("on_median_s"), r["n_kept"], r.get("clk_min"), r.get("clk_median"),
+                 r.get("load_median"), r["bit_exact"], r.get("quads_s"), r["rejected"]))
 
 
 if __name__ == "__main__":
