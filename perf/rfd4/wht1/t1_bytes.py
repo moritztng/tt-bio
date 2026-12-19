@@ -2,11 +2,11 @@
 
 Card-free. `python3 -I t1_bytes.py` prints the table and writes `t1_bytes.json` beside it.
 
-Why this exists: `ceiling.py::wh_floor` prices `t1`'s dataflow side as one read of `z` and one write of
-`[a|b] + g_out`. The shipped kernel runs the RFD4 pair key `(12, 16, 12)` in TWO channel groups (`t1_plan`
-under `trimul_t1w8`), and with `T1_LN1` the LayerNorm output `xn` crosses DRAM between them: group 0 writes
-it, group 1 reads it back as its source. That round trip is 190 MB a call, 47% of T1's compulsory bytes, and
-it was missing from the floor. See state/rfn/WH-T1.md.
+Why this exists: it checks `ceiling.py::wh_floor`'s `t1` dataflow term against the shipped kernel's own
+tensors. The answer is that the term is right. RFD4's pair key `(12, 16, 12)` plans ONE channel group under
+`trimul_t1w8` (`T1_PLANS_W8`, and `trimul_t1w8` is in the Wormhole normal set), so `z` is read once and no
+`xn` crosses DRAM. Read `T1_PLANS_W8`, not `T1_PLANS`: the shipped plan is the one the lever set selects.
+The `groups=2` rows below are what it would cost if a size ever ran the two-group plan. See state/rfn/WH-T1.md.
 
 The gather is NOT added on top of the bytes here. `abl4` measured the writer gather as net negative to remove
 (9.51 / 9.60 / 9.39 ms without it against 8.58 with): it is how the writes are issued, not extra time.
@@ -55,11 +55,11 @@ def s_design(ms_call):
 
 if __name__ == "__main__":
     rows = {
-        "main 2107e2d994 (bf16 xn in DRAM)": t1_dataflow_s(),
-        "xn packed bfp8 in DRAM (t1_xn_dram8)": t1_dataflow_s(xn_bytes=BFP8),
-        "no xn tensor, LN re-applied per group": t1_dataflow_s(xn_dram=False),
-        "one group (no group boundary at all)": t1_dataflow_s(groups=1),
-        "b1, main": t1_dataflow_s(batch=1),
+        "main 2107e2d994 (one group, trimul_t1w8)": t1_dataflow_s(groups=1),
+        "b1, main": t1_dataflow_s(groups=1, batch=1),
+        "two groups, xn parked in DRAM as bf16": t1_dataflow_s(),
+        "two groups, xn as bfp8": t1_dataflow_s(xn_bytes=BFP8),
+        "two groups, no xn (LN re-applied)": t1_dataflow_s(xn_dram=False),
     }
     out = {"rates": {"read_b_s": READ_BS, "write_b_s": WRITE_BS, "launch_s": LAUNCH_S},
            "shape": {"n": N, "c_z": P, "hidden": CT, "g_out": NG, "calls_pass": CALLS_PASS, "passes": PASSES},
