@@ -8,9 +8,13 @@ import runpy
 import sys
 from pathlib import Path
 
-from tt_bio import mm_gres
-from tt_bio import rms_adaln as ra
-from tt_bio.rfd4 import gate_res_fused as gr
+from tt_bio.main import ensure_p300_mesh_descriptor
+
+ensure_p300_mesh_descriptor()
+
+from tt_bio import mm_gres  # noqa: E402
+from tt_bio import rms_adaln as ra  # noqa: E402
+from tt_bio.rfd4 import gate_res_fused as gr  # noqa: E402
 
 calls = [0]
 _orig = gr.gate_res_packed
