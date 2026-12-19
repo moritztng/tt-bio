@@ -38,14 +38,20 @@
 #   is falsy in `model_levers`, which then uses the tree's own set) and the base arm signs them off.
 # BLEV=<lever string> gives the base arm a TT_BIO_LEVERS of its own; unset, the base arm runs the tree's defaults.
 # ONLY=L or ONLY=B runs one arm in the cell (no pair, so no timing claim).
+# SUF=<tag> appends to the out-dir name (<arm>-b<tag>), for the same part run on a second box: the cell
+# names stay distinct, grade_wh.py's CELL_BOX/CELL_REMOTE say where each one lives.
 # CHIPS="<n ...>" pins the cell to those chips (the pool's `# chips:` line); unset, it takes the next lent chip.
+# R=<dir under ~ on the box> overrides the out root (default spd/$ROW). PENDING=<local dir> writes the cells there
+# instead of queueing them, for a row whose own promoter feeds a one-slot lend:
+#   tmw / tmwb  rfn/rfn-wh-tokmm/trees/t9c5cbb596f "--batch 4" +tok_mm_wide ROW=rfn-wh-tokmm R=rfn/rfn-wh-tokmm/grade
+#   QNAME=16-1-rfn-wh-tokmm-grade PENDING=~/.coworker/artifacts/rfn-wh-tokmm/pending (rfn-wh-tokmm, D-rfn-252 item 3)
 # A sub-run is idempotent as in submit_wh.sh: it is skipped on `done`, else starts from an empty dir.
 set -eu
 larm=$1 barm=$2 tree=$3 width=$4 lev=$5
 BOX=${BOX:-ubuntu@172.16.102.108}
 ROW=${ROW:-rfn-grade2}
 QNAME=${QNAME:-1-rfn-a-grade2}
-R=spd/$ROW
+R=${R:-spd/$ROW}
 CACHE=${CACHE:-/home/ubuntu/spd/bat-lever/cache}
 SPEC=${SPEC:-/home/ubuntu/spd/rfn-grade/trees/t00d10f67a9/perf/dsfix/fixtures/rfd4_S336.yaml}
 REF=$SPEC
@@ -55,6 +61,12 @@ if [ -n "${SIZE:-}" ]; then
     sed -e 's|\"221-221, |\"$((SIZE-115))-$((SIZE-115)), |' -e 's|input: \.\./\.\./|input: $(dirname $(dirname $(dirname $REF)))/|' $REF > $SPEC"
 fi
 BATCHES=${BATCHES:-4}
+# A sub-run normally starts from an empty dir. RESUME=1 keeps it and passes --resume, so a cell the lender
+# recalls mid-arm keeps the measure batches it already finished and the next attempt runs only the missing
+# seeds: on a box whose chips go back to serving every few minutes, that is the difference between an arm
+# that lands and one that restarts forever.
+RM="rm -rf \$O"; RES=""
+if [ "${RESUME:-}" = 1 ]; then RM=": keep \$O, --resume continues it"; RES=" --resume"; fi
 PY=python
 [ "${FAST:-}" = 1 ] && PY="python -c 'import os, runpy, sys; from tt_bio.tenstorrent import set_fast_mode; set_fast_mode(True); sys.argv = sys.argv[1:]; sys.path.insert(0, os.path.dirname(sys.argv[0])); runpy.run_path(sys.argv[0], run_name=\"__main__\")'"
 
@@ -65,22 +77,24 @@ ssh -o BatchMode=yes $BOX "mkdir -p ~/$R/out ~/$R/leases
 for part in a:1000:L:B b:1100:B:L; do
   IFS=: read -r p seed first second <<< "$part"
   case "${PARTS:-a b}" in *$p*) ;; *) continue ;; esac
-  name=ab-$larm-$p
+  name=ab-$larm-$p${SUF:-}
+  what="lever/base pair on one chip, order $first$second"
+  [ -n "${ONLY:-}" ] && what="arm $ONLY alone, no pair, so no timing claim"
   cat > /tmp/$ROW-$name.sh <<CELL
-# $ROW: RFD4 ${SIZE:-336} lever/base pair on one chip ($width, $lev), seed base $seed, order $first$second
+# $ROW: RFD4 ${SIZE:-336} $what, $width, $lev, seed base $seed
 # mem: 24
 # cap: 2700
 ${CHIPS:+# chips: $CHIPS}
 [ -f ~/japanfold/env.sh ] && . ~/japanfold/env.sh > /dev/null 2>&1
 T=$tree
 one() {  # one <L|B>
-  if [ \$1 = L ]; then O=\$HOME/$R/out/$larm-$p; LEV="TT_BIO_LEVERS=$lev"; else O=\$HOME/$R/out/$barm-$p; LEV="${BLEV:+TT_BIO_LEVERS=$BLEV }TT_BIO_ROW=$ROW"; fi
+  if [ \$1 = L ]; then O=\$HOME/$R/out/$larm-$p${SUF:-}; LEV="TT_BIO_LEVERS=$lev"; else O=\$HOME/$R/out/$barm-$p${SUF:-}; LEV="${BLEV:+TT_BIO_LEVERS=$BLEV }TT_BIO_ROW=$ROW"; fi
   [ -f \$O/done ] && return 0
-  rm -rf \$O
+  $RM
   TREE=\$T bash \$HOME/$R/run_cell.sh \$CHIP \$O/cell 1300 -- \\
     env TT_BIO_CACHE=$CACHE BOLTZ_CACHE=$CACHE HF_HOME=$CACHE/huggingface \$LEV \\
     $PY \$T/perf/rfd4/fair/run.py --spec $SPEC --weights nvidia/RFD4-Proteina \\
-      --out \$O --part wh --shared-box --max-foreign-cores 60 $width \\
+      --out \$O --part wh --shared-box --max-foreign-cores 60 $width$RES \\
       --batches $BATCHES --max-attempts $BATCHES --seed $seed || exit \$?
   echo \$CHIP > \$O/chip
   touch \$O/done
@@ -89,6 +103,9 @@ ${ONLY:+: }one $first
 ${ONLY:+: }one $second
 ${ONLY:+one $ONLY}
 CELL
+  if [ -n "${PENDING:-}" ]; then
+    mv /tmp/$ROW-$name.sh "$PENDING/$QNAME-$name.sh"; echo "pending $PENDING/$QNAME-$name.sh"; continue
+  fi
   scp -q /tmp/$ROW-$name.sh $BOX:/tmp/
   ssh -o BatchMode=yes $BOX "mv /tmp/$ROW-$name.sh ~/spd/pool/queue/$QNAME-$name.sh"
   echo "queued $QNAME-$name.sh"
