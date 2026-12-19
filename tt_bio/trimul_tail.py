@@ -1471,7 +1471,6 @@ def _build_t2(x, ln_w, ln_b, wp, g, resid, grid, ckc, block, eps, wg=None, moved
     f32 = ttnn.float32
     ln_s = Mb if ln_batch else 1
     ln_k = Mb * kt if ln_batch else (max(kt, nt) if stats is not None else kt)
-    c13_tiles = 1 if (ln_fused & 1) else ln_s
     c17_tiles = Mb if ln_fused == 3 else ln_k
     x_tiles = kt if moved is not None else (TILE * kt if retile is not None else 2 * Mb * kt)
     cbs = [_cb_fmt(0, core_grid, x_tiles, ttnn.bfloat16 if moved is not None else x.dtype),
@@ -1481,10 +1480,12 @@ def _build_t2(x, ln_w, ln_b, wp, g, resid, grid, ckc, block, eps, wg=None, moved
            _cb_fmt(5, core_grid, (2 - gate) * blk, ttnn.bfloat16 if gate and moved is not None else g.dtype),
            _cb_fmt(7, core_grid, 2 * blk, f32 if res32 else resid.dtype),
            _cb(8, core_grid, kt), _cb(9, core_grid, kt), _cb(10, core_grid, 1),
-           _cb_fmt(11, core_grid, 1, f32), _cb_fmt(12, core_grid, ln_s, f32),
-           _cb_fmt(13, core_grid, c13_tiles, f32), _cb_fmt(14, core_grid, Mb if (fold or ln_batch) else 1, f32),
-           _cb_fmt(16, core_grid, ln_k, f32),
-           _cb_fmt(17, core_grid, c17_tiles, f32)]
+           _cb_fmt(11, core_grid, 1, f32), _cb_fmt(12, core_grid, ln_s, f32)]
+    if not (ln_fused & 1):
+        cbs.append(_cb_fmt(13, core_grid, ln_s, f32))
+    cbs += [_cb_fmt(14, core_grid, Mb if (fold or ln_batch) else 1, f32),
+            _cb_fmt(16, core_grid, ln_k, f32),
+            _cb_fmt(17, core_grid, c17_tiles, f32)]
     if psig:
         cbs.append(_cb_fmt(26, core_grid, blk, ttnn.bfloat16 if psig == 2 else f32))
     if stats is not None:
@@ -1759,7 +1760,7 @@ def _t2pk_cb_bytes(kt, nt, Mb, xdt, gdt, zdt, psig=0, ln_batch=False, stats=Fals
     blk = Mb * nt
     ln_s = Mb if ln_batch else 1
     ln_k = Mb * kt if ln_batch else (max(kt, nt) if stats else kt)
-    c13_tiles = 1 if (ln_fused & 1) else ln_s
+    c13_tiles = 0 if (ln_fused & 1) else ln_s
     c17_tiles = Mb if ln_fused == 3 else ln_k
     tz_tiles = 16 if (rovl & 64) else TILE
     tot = (TILE * kt * xb + kt * nt * b16 + 2 * blk * zb + Mb * kt * b16 + blk * b16
