@@ -19219,6 +19219,9 @@ class ConditionedTransitionBlock(Module):
 
 
 class DiffusionTransformerLayer(Module):
+    # atom_dit_fuse memo; class defaults so a bare-built layer (RF3) still drops cleanly
+    _adf_memo = _adf_memo_src = None
+
     def __init__(
         self,
         dim: int,
@@ -19272,8 +19275,6 @@ class DiffusionTransformerLayer(Module):
             a_to_b_gate=a_to_b_gate,
         )
         self._adf_w = LazyWeights()
-        self._adf_memo = None
-        self._adf_memo_src = None
 
     def drop(self):
         """Free the kept output gate, a projection of the last input's conditioning (`tt_bio.account_state`)."""
