@@ -6,6 +6,11 @@ fails once it holds a chip: `rfn-wh-tokffn`'s first cell burned a booking on
 `tt_bio.rfd4.weights.load_state_dict`, `T.init()` and `T.device()`, none of which exist. This reads
 the module an alias refers to and checks every `alias.name` against its top-level definitions.
 
+It also binds every `alias.func(...)` call's arguments against the def it names (AST only, no import):
+c5's diag passed `real_n=` to `pair_bias_attn` and `do_sigmoid=` to `merge_heads_gate`, names that
+exist on no signature, and symbol existence passed both. A forgotten defaulted argument (the same cell
+also dropped `packed_chunks=4`) binds fine and stays invisible to this.
+
 Deliberately shallow: it only knows the module aliases listed below and only sees top-level names,
 so it warns, it does not gate. A name it misses is a name it cannot see, never a name it invented.
 """
@@ -48,6 +53,33 @@ def top_level(path: Path) -> set[str]:
     return names
 
 
+def defs(path: Path) -> dict[str, ast.arguments]:
+    return {n.name: n.args for n in ast.parse(path.read_text()).body
+            if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
+
+
+def bind_errors(call: ast.Call, a: ast.arguments) -> list[str]:
+    """Why this call cannot bind to the signature `a`; empty if it can (or cannot be judged)."""
+    pos = [x.arg for x in a.posonlyargs + a.args]
+    if pos[:1] in (["self"], ["cls"]):
+        pos = pos[1:]
+    kwonly = [x.arg for x in a.kwonlyargs]
+    star = any(isinstance(x, ast.Starred) for x in call.args)
+    dstar = any(k.arg is None for k in call.keywords)
+    errs = []
+    if not star and a.vararg is None and len(call.args) > len(pos):
+        errs.append(f"{len(call.args)} positional args, signature takes {len(pos)}")
+    names = [k.arg for k in call.keywords if k.arg is not None]
+    if a.kwarg is None:
+        errs += [f"no parameter {n}=" for n in names if n not in pos + kwonly]
+    if not (star or dstar):
+        filled = set(pos[:len(call.args)]) | set(names)
+        n_def = len(a.defaults)
+        req = pos[:len(pos) - n_def] + [x.arg for x, d in zip(a.kwonlyargs, a.kw_defaults) if d is None]
+        errs += [f"missing required {r}" for r in req if r not in filled]
+    return errs
+
+
 def ttnn_missing(files: list[str]) -> list[str]:
     """`--ttnn`: resolve every `ttnn.a.b` chain the harnesses name against the installed ttnn.
     Run on the box (importing ttnn opens no device); a grep of tt_bio cannot do this, because
@@ -86,6 +118,16 @@ def main() -> int:
                 continue
             defined = top_level(ROOT / rel)
             bad += [f"{f}: {alias}.{n} is not top-level in {rel}" for n in sorted(used - defined)]
+        tree, sigs = ast.parse(src), {}
+        for node in ast.walk(tree):
+            fn = getattr(node, "func", None)
+            if not (isinstance(node, ast.Call) and isinstance(fn, ast.Attribute)
+                    and isinstance(fn.value, ast.Name) and fn.value.id in ALIASES):
+                continue
+            rel = ALIASES[fn.value.id]
+            sig = sigs.setdefault(rel, defs(ROOT / rel)).get(fn.attr)
+            if sig is not None:
+                bad += [f"{f}:{node.lineno}: {fn.value.id}.{fn.attr}: {e}" for e in bind_errors(node, sig)]
     print("\n".join(bad) if bad else f"check_api: {len(sys.argv) - 1} file(s) clean")
     return 1 if bad else 0
 

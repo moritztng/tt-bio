@@ -255,24 +255,37 @@ def run_micro(dev, batch: int = 4, n: int = 352, real: int = 336):
     qkvg = up(torch.randn(batch, n, 4 * D, generator=g) * 0.5, ttnn.bfloat16)
     gq = up(torch.ones(1, D), ttnn.bfloat16)
     gk = up(torch.ones(1, D), ttnn.bfloat16)
-    qkv_heads_us = _time_op(
-        dev, lambda: rope_qkv_fused.qkv_qk_rms_heads_packed(qkvg, gq, gk, n_heads=NH, eps=1e-5)
-    )
-    q, k_t, v = rope_qkv_fused.qkv_qk_rms_heads_packed(qkvg, gq, gk, n_heads=NH, eps=1e-5)
+    # Mirrors trunk.py's packed qkvg path (packed_chunks=4, gate read in place from qkvg columns 3*kt..).
+    qkv = lambda: rope_qkv_fused.qkv_qk_rms_heads_packed(qkvg, gq, gk, NH, 1e-5, packed_chunks=4)
+    heads = qkv()
+    if heads is None:
+        raise RuntimeError("qkv_qk_rms_heads_packed declined at this shape")
+    q, k_t, v = heads
+    qkv_heads_us = _time_op(dev, qkv)
     bias = up(torch.randn(batch, NH, n, n, generator=g) * 0.1, ttnn.bfloat16)
-    attn_us = _time_op(
-        dev, lambda: attn_fused.pair_bias_attn(q, k_t, v, bias, scale=HD ** -0.5, real_n=real)
+    attn_kw = dict(n_heads=NH, scale=HD ** -0.5, out_dtype=ttnn.bfloat16)
+    attn_res = {}
+    for label, kw in [("base", {}), ("stream", {"stream_v2": True}), ("stream_hifi2", {"stream_v2": True, "hifi2": True})]:
+        o = attn_fused.pair_bias_attn(q, k_t, v, bias, **attn_kw, **kw)
+        if o is None:
+            attn_res[label] = {"declined": True}
+            continue
+        _free(o)
+        attn_res[label] = {"us": _time_op(dev, lambda kw=kw: attn_fused.pair_bias_attn(q, k_t, v, bias, **attn_kw, **kw))}
+    attn_us = attn_res["base"].get("us")
+    attn_out = attn_fused.pair_bias_attn(q, k_t, v, bias, **attn_kw)
+    kt = D // 32
+    merge = lambda: rope_qkv_fused.merge_heads_gate(
+        attn_out, qkvg, gate_sigmoid=True, out_dtype=ttnn.bfloat16, g_row_stride=4 * kt, g_col_off=3 * kt,
     )
-    attn_out = attn_fused.pair_bias_attn(q, k_t, v, bias, scale=HD ** -0.5, real_n=real)
-    merge_us = _time_op(
-        dev, lambda: rope_qkv_fused.merge_heads_gate(attn_out, qkvg, gate_col_off=3 * D, do_sigmoid=True)
-    )
+    merge_us = _time_op(dev, merge) if merge() is not None else None
 
     out["other_token_ops_us"] = {
         "rms_adaln_bcast_sep": adaln_sep_us,
         "ttnn_rms_norm": rms_norm_us,
         "qkv_qk_rms_heads_packed": qkv_heads_us,
         "rfd4_attn_pair_bias": attn_us,
+        "rfd4_attn_variants": attn_res,
         "merge_heads_gate": merge_us,
     }
 
@@ -469,20 +482,27 @@ def main():
 
     from tt_bio import tenstorrent as T
     dev = T.get_device(trace="rfd4")
+    out = Path(args.out)
+    res = {}
+    # site_cost first: it decides the row. Each section is isolated and saved as it finishes, so one
+    # harness defect costs one section, not the booking.
+    sections = [
+        ("site_cost_336_b4", lambda: run_site_cost(dev, args.weights)),
+        ("micro_336_b4", lambda: run_micro(dev, batch=4, n=352, real=336)),
+        ("micro_336_b1", lambda: run_micro(dev, batch=1, n=352, real=336)),
+    ]
     try:
-        res = {}
-        print("[1/3] micro 336 b4...", flush=True)
-        res["micro_336_b4"] = run_micro(dev, batch=4, n=352, real=336)
-        print(json.dumps(res["micro_336_b4"], indent=2), flush=True)
-
-        print("[2/3] micro 336 b1...", flush=True)
-        res["micro_336_b1"] = run_micro(dev, batch=1, n=352, real=336)
-
-        print("[3/3] site_cost 336 b4 (main default WH_NORMAL_LEVERS)...", flush=True)
-        res["site_cost_336_b4"] = run_site_cost(dev, args.weights)
-        print(json.dumps(res["site_cost_336_b4"], indent=2), flush=True)
-
-        Path(args.out).write_text(json.dumps(res, indent=2) + "\n")
+        for i, (name, fn) in enumerate(sections, 1):
+            print(f"[{i}/{len(sections)}] {name}...", flush=True)
+            try:
+                res[name] = fn()
+            except Exception as exc:
+                import traceback
+                traceback.print_exc()
+                res[name] = {"error": repr(exc)[:400]}
+            print(json.dumps(res[name], indent=2), flush=True)
+            out.write_text(json.dumps(res, indent=2) + "\n")
+            gc.collect()
     finally:
         T.cleanup()
 
