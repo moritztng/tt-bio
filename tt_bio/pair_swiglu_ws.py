@@ -101,14 +101,29 @@ def weights(w1: torch.Tensor, w2: torch.Tensor, w3: torch.Tensor, device, dtype=
 def hidden_chunks(kt, nh, ct, dtype) -> list[int]:
     """Hidden tiles per chunk: the fewest chunks whose largest fits `_L1_BUDGET`, each a multiple of `_SW` and the
     larger ones first. Ragged where `_SW` units do not divide evenly: Mol-1's c_z 448 in bfp8 takes 16, 16, 12, 12
-    tiles where equal chunks need seven of 8, and every chunk re-reads x and the running partial."""
+    tiles where equal chunks need seven of 8, and every chunk re-reads x and the running partial.
+
+    `ws_hsplit_equal` prefers the fewest EQUAL split that fits instead, which is what makes a ragged
+    width reach `pair_swiglu_hsplit` at all. Not bit-exact: the chunked path rounds each partial into
+    the residual at z's magnitude where the hsplit ring carries fp32 partials."""
+    from .tenstorrent import lever
     units = nh // _SW
+    ragged = None
     for p in range(1, units + 1):
         q, r = divmod(units, p)
         sizes = [(q + (n < r)) * _SW for n in range(p)]
         if _l1_bytes(kt, sizes[0], ct, dtype) <= _L1_BUDGET:
-            return sizes
-    return [nh]
+            if not r:
+                return sizes
+            if not lever("ws_hsplit_equal"):
+                return sizes
+            # ws_hsplit_equal: keep looking for the FEWEST EQUAL split that fits, because
+            # hsplit_eligible refuses unequal chunks and the hsplit kernel is worth more than the
+            # extra chunk. Mol-1 c_z 448 bfp8 goes [16,16,12,12] -> [8]*7, and the production entry
+            # reads 10.08 ms against the ragged path 13.80 at ns=512 (4 .33 chips, 1350 MHz,
+            # 1.360-1.373x). Past the equal split the relay takes over: [4]*14 reads 15.9 ms, a loss.
+            ragged = ragged if ragged is not None else sizes
+    return ragged if ragged is not None else [nh]
 
 
 def ln_bytes(kt) -> int:
