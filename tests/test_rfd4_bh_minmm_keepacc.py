@@ -1,12 +1,15 @@
 """The Blackhole `minimal_matmul` table has two halves, and only one of them moves numerics.
 
 Re-blocking is the half that buys the time (`(24, 12)` goes 312 -> 82 us). Destination
-accumulation in f16 is the other half, and exactly two shapes newly take it: `(24, 12)`, which
-Wormhole never routed through `minimal_matmul`, and `(24, 24)`, where the Wormhole table measured
-f32 accumulation as the faster choice. Grading the two halves together failed the binder grade on
-`Rg` at 128, so `TT_BIO_TOK_MIN_MM_BH_KEEPACC` keeps every shape on the accumulation precision the
-current default already uses. These pin that the variant is derived, not hand-copied: a new BH
-entry inherits the rule instead of quietly shipping f16 accumulation.
+accumulation in f16 is the other half, and grading the two together failed the binder grade on
+`Rg` at 128. `TT_BIO_TOK_MIN_MM_BH_KEEPACC` keeps every shape on the accumulation precision the
+current default already uses.
+
+That variant is not the BH table with one field flipped. DEST holds 8 tiles under f16
+accumulation and 4 under fp32, so the BH blocks are not even legal when the precision is kept
+(Run 11 died on `TT_FATAL: subblock_h * subblock_w <= max_dest_volume`), and a legal re-block is
+not automatically a faster one. These pin the measured answer from Run 9's micro: two shapes beat
+the default under fp32 accumulation, every other shape keeps the Wormhole blocks.
 """
 import pytest
 
@@ -17,28 +20,29 @@ from tt_bio.rfd4 import trunk  # noqa: E402
 BH = trunk._TOK_MIN_MM_BH
 WH = trunk._TOK_MIN_MM_WH
 KEEP = trunk._TOK_MIN_MM_BH_KEEPACC
+TBL = trunk._TOK_MIN_MM_BH_KEEPACC_TBL
 
 
-def test_keepacc_covers_exactly_the_bh_shapes():
-    assert KEEP.keys() == BH.keys()
+def test_keepacc_overrides_only_the_two_shapes_that_measured_faster_in_fp32():
+    assert KEEP.keys() == {(24, 12), (24, 96)}
 
 
-def test_keepacc_keeps_every_blocking_choice_of_the_bh_table():
-    """Only the accumulation field may differ, or the variant would measure something else."""
-    for key in BH:
-        assert KEEP[key][:5] == BH[key][:5], key
-
-
-def test_keepacc_takes_its_accumulation_from_todays_default():
-    """WH's choice where WH has one, fp32 for a shape WH never ran."""
+def test_keepacc_never_accumulates_in_f16():
+    """The whole point of the variant: no shape changes accumulation precision."""
     for key, spec in KEEP.items():
-        expected = bool(WH[key][5]) if key in WH else False
-        assert spec[5] is expected, key
+        assert spec[5] is False, key
 
 
-def test_the_two_shapes_that_newly_move_accumulation_are_the_ones_we_think():
-    moved = {k for k in BH if bool(BH[k][5]) is not bool(KEEP[k][5])}
-    assert moved == {(24, 12), (24, 24)}
+def test_keepacc_falls_back_to_the_wormhole_blocks_everywhere_else():
+    for key, spec in WH.items():
+        assert TBL[key] == KEEP.get(key, spec), key
+    assert TBL.keys() == WH.keys() | KEEP.keys()
+
+
+def test_the_shape_wormhole_never_routed_is_the_one_that_carries_the_win():
+    """`(24, 12)` has no WH entry at all, so its alternative is `ops.linear` at 312 us."""
+    assert (24, 12) not in WH
+    assert (24, 12) in BH and (24, 12) in KEEP
 
 
 def test_both_env_gates_default_off():
@@ -65,10 +69,18 @@ def test_wh_table_fits_dest_either_way():
         assert spec[3] * spec[4] <= 4, key
 
 
-def test_keepacc_entries_that_drop_f16_no_longer_fit_dest_unclamped():
-    """Without a clamp these are exactly the configs that TT_FATAL."""
-    offenders = {k for k, s in KEEP.items() if not s[5] and s[3] * s[4] > 4}
-    assert offenders == {k for k in BH if BH[k][3] * BH[k][4] > 4}
+def test_the_measured_keepacc_blocks_fit_fp32_dest_without_a_clamp():
+    """A measured entry is one that ran, so none of them needs the guard below."""
+    for key, spec in KEEP.items():
+        assert spec[3] * spec[4] <= 4, key
+
+
+def test_flipping_the_bh_table_instead_of_measuring_it_would_have_been_illegal():
+    """This is the Run 11 crash, kept as the reason the variant is a measured table."""
+    flipped = {k: v[:5] + (False,) for k, v in BH.items()}
+    illegal = {k for k, v in flipped.items() if v[3] * v[4] > 4}
+    assert illegal == {k for k in BH if BH[k][3] * BH[k][4] > 4}
+    assert (24, 12) in illegal
 
 
 def test_dest_subblock_fits_the_cap_and_divides_the_block():
@@ -87,10 +99,12 @@ def test_dest_subblock_is_maximal():
         assert sh * sw == want_area, (h, w, cap, sh, sw)
 
 
-def test_every_keepacc_entry_clamps_to_a_legal_sub_block():
-    for key, spec in KEEP.items():
-        mb, _, nb, sh, sw, f16 = spec
-        cap = 8 if f16 else 4
-        if sh * sw > cap:
-            sh, sw = trunk._dest_subblock(min(sh, mb), min(sw, nb), cap)
-        assert sh * sw <= cap and mb % sh == 0 and nb % sw == 0, key
+def test_every_dispatched_entry_ends_on_a_legal_sub_block():
+    """Guard for a future table entry, applied the way `_tok_min_mm_linear` applies it."""
+    for tbl in (BH, TBL):
+        for key, spec in tbl.items():
+            mb, _, nb, sh, sw, f16 = spec
+            cap = 8 if f16 else 4
+            if sh * sw > cap:
+                sh, sw = trunk._dest_subblock(min(sh, mb), min(sw, nb), cap)
+            assert sh * sw <= cap and mb % sh == 0 and nb % sw == 0, key
