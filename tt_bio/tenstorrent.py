@@ -53,7 +53,16 @@ TRIANGLE_MULT_CHUNK_SIZE = 32
 TRIANGLE_ATT_CHUNK_SIZE_FAST = 1024
 TRIANGLE_ATT_CHUNK_SIZE = 512
 OPM_CHUNK_SIZE = 256
-MSA_CHUNK_SIZE = 512
+# The MSA depth axis is processed in chunks of this many rows. The chunk count sets how many
+# relayout ops the OPM runs: at 10269 rows the served msa_module spends 1.17 s of its 2.66 s
+# moving data, `transpose` at 124 GB/s and `permute` at 45 GB/s against the p150a's 512 GB/s,
+# while an elementwise add in the same fold reaches 432 GB/s (bxf-of3 roofline census,
+# 2026-12-19). Fewer, larger chunks move the same bytes in fewer calls. Overridable so that
+# can be priced at real depth without a rebuild; the default is unchanged, and a larger value
+# raises the per-chunk working set, which is why chunking exists at all (see
+# OPM_ROW_CHUNK_BUDGET_BYTES below). It also regroups a float accumulation, so a win here is
+# graded, not assumed bit-exact.
+MSA_CHUNK_SIZE = int(os.environ.get("TT_BIO_MSA_CHUNK_SIZE", "512"))
 # Chunk OuterProductMean's norm+projection stage once the MSA representation exceeds this.
 # Same threshold and the same bit-exactness argument as protenix's MSA row chunking, so a
 # target small enough to fit keeps the exact unchunked path. See OuterProductMean.__call__.
