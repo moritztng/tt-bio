@@ -1063,6 +1063,12 @@ four per-layer activations and the gated-residual output stay in L1 (`dit_gres_m
 and the three AdaLN conditioning streams are projected straight into L1 eight layers at a time (`dit_cond_l1_b1`).
 Same bits (one CIF digest across 16 folds, and across both arms at 256, 768 and 1024 tokens), taking 0.14 s off a
 512-token fold (4.72 to 4.55 s median over 8 interleaved pairs, AICLK 1294-1328 MHz sampled during the folds).
+The MSA module's outer product mean sums its per-sequence outer products on chip instead of writing a
+512 x 512 x 1024 intermediate to DRAM (`opm_fused`, MSAs up to 288 sequences; deeper ones take the old path), and
+each atom transformer layer runs as 3 programs instead of 19 (`atom_dit_fuse`). Not bit-exact: graded together on
+the normal bar, 11 complexes x 4 seeds, CA-lDDT -0.0006 [-0.0016, +0.0003], DockQ +0.0065 [-0.0000, +0.0133],
+docking 24 of 44 both ways. A 512-token fold on a p150a takes 0.18 s less (4.79 to 4.63 s, 79 interleaved quads,
+AICLK 1343-1350 MHz sampled during the folds).
 Between two traced diffusion steps the device waits on the sampler's host math, about 4 ms a step at B=8. The
 sampler rotates its points as `bmm(R^T, x^T)^T` (`boltz2.rotate_points`): the same products in the same order as
 `bmm(x, R)`, which the host's BLAS handles 2-3x faster than a 3-wide output. The fold is bit-identical and an 8-fold
@@ -1252,6 +1258,10 @@ inside the attention kernel instead of 21 separate programs a call; the 252 per-
 32 designs a side), and 128-token designs at batch 8 save 0.13 s each. The model does the same 60 steps and 180 trunk
 passes; the designed chain moves and the binder grade passes. Tracing the step was measured and does not help: host
 dispatch is already hidden behind device work, so a captured trace only adds its input copy.
+On Wormhole, in both modes, a design whose token count is padded up to its bucket keeps the pair stream in
+block-fp8, as a design that fills its bucket exactly already did (`mask_at_mix_z8`). Four 336-token designs in the
+352 bucket go from 16.47 to 15.68 s each on one chip at 1000 MHz (1.050x, counterbalanced same-chip ABBA, 32 designs
+a side); the designed chain moves 5.5 A median against a 28.0 A seed-to-seed spread and the binder grade passes.
 On Wormhole, when several designs run as one batch, the triangle multiplication's output kernel reads the
 contraction in its channel-major order and puts it back in channel-last order itself, so the separate move program
 is gone (`trimul_t2pk`, both modes). It applies when the batch's pair rows spread evenly over the cores and fit in
@@ -1282,6 +1292,16 @@ from 19.47 to 17.94 s (1.085x). On 32 binder designs the designed chain moves 5.
 seed-to-seed spread (32/32 under), radius of gyration KS p is 0.967, clashes and bond outliers are unchanged, and
 cross-chip digests match 4/4. The HiFi2 bf16 variant (`pair_block_fast`, 18.45 s at 336 batch 4, 1.061x, n=32
 pass) stays opt-in. Blackhole and RFD4 training are unchanged.
+On Wormhole, RFD4's triangle multiplication runs its three input projections at LoFi while keeping the LayerNorm at
+HiFi4 (`trimul_t1_lofi`), folds that LayerNorm's gamma into the projection weights in float64 on the host so the
+kernel drops two circular buffers, their DRAM reads and the per-row multiply and add (`t1_ln_nogb`), and holds the
+gathered input in block-fp8 (`trimul_t1_xn8`), all three RFD4's Wormhole set only, normal and `--fast`. At 336
+tokens in the 352 bucket on one Galaxy chip at 1000 MHz, four designs drop from 16.48 to 16.12 s each (1.022x,
+counterbalanced over four parts and eight chips, 32 designs an arm), and under `--fast` from 17.49 to 16.90 s
+(1.035x, paired on one chip). The designed chain moves 5.03 A median against a 27.19 A
+seed-to-seed spread (32/32 under), radius of gyration KS p is 0.999, clashes and bond outliers are unchanged at
+zero, and the binder grade passes. `t1_ln_nogb` only applies to a checkpoint whose T1 LayerNorm bias is zero
+(`nvidia/RFD4-Proteina`'s is); one with a bias keeps the previous kernel. Blackhole and RFD4 training are unchanged.
 The triangle multiplication's input kernel writes its gate in block-fp8 for the output kernel to read
 (`trimul_t1g8`), and the output kernel's projection runs at HiFi2 (`trimul_tail_hifi2`), both RFD4's set only. The
 512-token trunk goes from 23.84 to 23.17 s a design (1.029x, 1350 MHz, paired), 384 1.024x and 256 1.032x; the
