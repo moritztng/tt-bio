@@ -244,17 +244,21 @@ class _DiTBlock(Module):
 
     def _fuse_adaln(self, a, s_hat, i, hoist=()):
         """adaLN under dit_fuse: `s_hat W_sb + LN(a) * sigmoid(s_hat W_sc + b)`, one addcmul.
-        `hoist` (dit_shoist): the stack's wide (sc, sb, gates); this block's columns are read in place."""
+        `hoist` (dit_shoist): the stack's wide (sc, sb, gates); this block's columns are read in place.
+
+        addcmul_at allocates its result in DRAM unless it is told otherwise, while every other op here
+        writes where its first input lives, so under dit_l1 the hoist path has to pass the placement or
+        the block silently leaves L1."""
+        l1 = self.l1(a)
         if hoist:
             an = ttnn.layer_norm(a, epsilon=1e-5, compute_kernel_config=self.compute_kernel_config)
             off = (2 * self.idx + i) * C_A
-            out = addcmul_at(hoist[1], an, hoist[0], C_A, x_off=off, z_off=off)
+            out = addcmul_at(hoist[1], an, hoist[0], C_A, x_off=off, z_off=off, **l1)
             if out is not None:
                 ttnn.deallocate(an)
                 return out
             ttnn.deallocate(an)
         w_sc, b_sc, w_sb = self.fuse[i]
-        l1 = self.l1(a)
         sc = self._lin(s_hat, w_sc, bias=b_sc, activation="sigmoid", **l1)
         sb = self._lin(s_hat, w_sb, **l1)
         an = ttnn.layer_norm(a, epsilon=1e-5, compute_kernel_config=self.compute_kernel_config)
@@ -290,7 +294,7 @@ class _DiTBlock(Module):
         ttnn.deallocate(g); ttnn.deallocate(o)
         o = lin(o2, self.w_o)
         ttnn.deallocate(o2)
-        a2 = addcmul_at(a, o, hoist[2], C_A, z_off=2 * self.idx * C_A) if hoist else None
+        a2 = addcmul_at(a, o, hoist[2], C_A, z_off=2 * self.idx * C_A, **l1) if hoist else None
         if a2 is None:
             og = lin(s, self.w_ada_out, bias=self.b_ada_out, activation="sigmoid")
             a2 = ttnn.addcmul(a, o, og, value=1.0)
@@ -307,7 +311,7 @@ class _DiTBlock(Module):
         out = lin(bb, self.w_lout)
         ttnn.deallocate(bb)
         if hoist and tok_ones:
-            a2 = addcmul_at(a, out, hoist[2], C_A, z_off=(2 * self.idx + 1) * C_A)
+            a2 = addcmul_at(a, out, hoist[2], C_A, z_off=(2 * self.idx + 1) * C_A, **l1)
             if a2 is not None:
                 ttnn.deallocate(out)
                 return a2
@@ -600,9 +604,15 @@ class OF3DiffusionTransformer(Module):
         # 2b + 1), the adaLN shifts, and the two sigmoid gates (APB output at 2b, transition at
         # 2b + 1). The blocks read their columns in place (`addcmul_at`): 144 [N,384]x[384,768]
         # linears a step become 3, 0.48 s of a 512-token p150a fold's device time (cen68).
+        # The wide terms are stored at the stack's own activation dtype, not a hardcoded bfloat16.
+        # OpenFold3's DiT runs float32 activations, and bfloat16 wide terms there would hand
+        # `addcmul_at` a bfloat16 x (the adaLN shift) against a float32 y (the LayerNorm output),
+        # which it declines, so the blocks would fall back to exactly the 144 small linears this
+        # exists to remove. Same arithmetic at either dtype: one wide linear over the concatenated
+        # weights, each block reading its own 768 columns in place.
         self.hoist = None
-        if self.blocks[0].fuse and self._act_dtype == ttnn.bfloat16 and _T.lever("dit_shoist"):
-            bf = lambda w: ttnn.from_torch(w.float().contiguous(), dtype=ttnn.bfloat16,  # noqa: E731
+        if self.blocks[0].fuse and _T.lever("dit_shoist"):
+            bf = lambda w: ttnn.from_torch(w.float().contiguous(), dtype=self._act_dtype,  # noqa: E731
                                            layout=ttnn.TILE_LAYOUT, device=self.device)
             sc_w, sc_b, sb_w, g_w, g_b = [], [], [], [], []
             for blk in self.blocks:
@@ -710,8 +720,11 @@ class OF3DiffusionTransformer(Module):
             ttnn.deallocate(s_d)
             if x is not a_d:
                 ttnn.deallocate(a_d)
+            # to_memory_config is a no-op that returns its input when the tensor already sits where
+            # it is asked to go, and then x_l1 IS x: freeing it hands _decode a dead buffer.
             x, x_l1 = ttnn.to_memory_config(x, ttnn.DRAM_MEMORY_CONFIG), x
-            ttnn.deallocate(x_l1)
+            if x_l1 is not x:
+                ttnn.deallocate(x_l1)
         return x
 
     def __call__(self, a, s, z, token_mask, tok_mask_col, cache=None):
