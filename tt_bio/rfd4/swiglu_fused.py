@@ -18,6 +18,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import torch
 import ttnn
 
 from .. import genq, ops
@@ -511,8 +512,24 @@ def _unfused_packed(xg):
     return out
 
 
-def init_transition_weights(mod, inner: int, wd) -> None:
-    """Attach either packed `fc_xg` (`[D, 2*H]`) or split `(fc_x, fc_g)` to `Transition`."""
+def init_transition_weights(mod, inner: int, wd, *, use_mm_gate: bool = False) -> None:
+    """Attach `fc_mm_gate` (interleaved for `mm_gate.gated`), packed `fc_xg`, or split `(fc_x, fc_g)`."""
+    mod.fc_mm_gate = None
+    mod.fc_mm_gate_nb = 0
+    if use_mm_gate and not ops.taping() and mod.dtype == ttnn.bfloat16 and inner % 128 == 0:
+        from .. import mm_gate as _MG
+        w = mod.weights["swish_linear.0.weight"].to(torch.float32)
+        # Transition computes a * silu(g) where a = x @ w[:inner]^T, g = x @ w[inner:]^T.
+        # mm_gate computes silu(x @ W1) * (x @ W2), so W1 = w[inner:]^T, W2 = w[:inner]^T.
+        nb = 8
+        group = (nb // 2) * TILE
+        w12 = _MG.interleave(w[inner:].t().contiguous(), w[:inner].t().contiguous(), group)
+        mod.fc_mm_gate = ttnn.from_torch(w12, dtype=wd, layout=ttnn.TILE_LAYOUT, device=mod.device)
+        mod.fc_mm_gate_nb = nb
+        mod.fc_xg = None
+        mod.fc_x = None
+        mod.fc_g = None
+        return
     if packed_w12_eligible(mod.dtype, inner):
         mod.fc_xg = mod.torch_to_tt("swish_linear.0.weight", transform=lambda w: w.t(), dtype=wd)
         mod.fc_x = None
@@ -523,9 +540,48 @@ def init_transition_weights(mod, inner: int, wd) -> None:
         mod.fc_g = mod.torch_to_tt("swish_linear.0.weight", transform=lambda w: w[inner:].t(), dtype=wd)
 
 
+def _mm_gate_cfg(x, n2: int, kt: int, nb: int, grid, bf16_acc: bool):
+    from .. import mm_gate as _MG
+    rows = x.volume() // int(x.shape[-1])
+    lay = _MG.layout(rows, n2, nb, grid)
+    if lay is None:
+        return None
+    per_core = lay[2]
+    dmax = 8 if bf16_acc else 4
+    mb = min(8, 1 << (per_core.bit_length() - 1)) if per_core > 0 else 1
+    kb = 4 if kt % 4 == 0 and (bf16_acc or mb <= 4) else 2
+    sw = max(w for w in range(1, dmax + 1) if nb % w == 0)
+    sh = max(h for h in (1, 2, 4, 8) if h * sw <= dmax and mb % h == 0)
+    return (mb, kb, nb, sh, sw)
+
+
 def transition_hidden(mod, x, gate_fuse_taped: bool, mul_silu_fn):
-    """Compute SwiGLU hidden activation `h` for `Transition` (packed W12 or split fallback)."""
+    """Compute SwiGLU hidden activation `h` for `Transition` (mm_gate, packed W12, or split fallback)."""
     c = mod.wckc
+    if getattr(mod, "fc_mm_gate", None) is not None and not ops.taping():
+        from .. import mm_gate as _MG
+        from ..tenstorrent import lever as _lever
+        dev = x.device()
+        gs = dev.compute_with_storage_grid_size()
+        grid = (int(gs.x), int(gs.y))
+        n2 = int(mod.fc_mm_gate.shape[-1])
+        kt = int(mod.fc_mm_gate.shape[0]) // TILE
+        use_f16 = _lever("tok_min_mm_f16")
+        ckc = c
+        if use_f16 and getattr(ckc, "fp32_dest_acc_en", True):
+            ckc = type(ckc)(
+                math_fidelity=ckc.math_fidelity,
+                math_approx_mode=ckc.math_approx_mode,
+                fp32_dest_acc_en=False,
+                packer_l1_acc=ckc.packer_l1_acc,
+            )
+        bf16_acc = not getattr(ckc, "fp32_dest_acc_en", True)
+        cfg = _mm_gate_cfg(x, n2, kt, mod.fc_mm_gate_nb, grid, bf16_acc)
+        if cfg is not None:
+            pack_sfpu = bool(_lever("tok_ffn_pack_sfpu") and _MG.overlay_ok())
+            out = _MG.gated(x, mod.fc_mm_gate, cfg, ckc, grid, out_dtype=mod.dtype, pack_sfpu=pack_sfpu)
+            if out is not None:
+                return out
     if getattr(mod, "fc_xg", None) is not None:
         xg = mod._lin(x, mod.fc_xg, dtype=mod.dtype, compute_kernel_config=c)
         h = swiglu_packed(xg)

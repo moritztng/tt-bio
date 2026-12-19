@@ -75,61 +75,120 @@ def gate_window(gate, m_tiles: int):
 
 
 def matmul_gate_add(x, w, b, gate, resid, cfg, grid, ckc, memory_config=ttnn.DRAM_MEMORY_CONFIG, out_dtype=None,
-                    transpose=True, sig_gate=False):
+                    transpose=True, sig_gate=False, low_dtype=None, bcast_packed=None):
     """resid + gate * (x @ w + b), [.., N] at `out_dtype` (default the residual's), for block config `cfg` (M, K, N, subblock_h, subblock_w) on `grid`, or
     None where the residual's tile grid is not the output's or the gate's rows neither match nor divide it (the
     caller keeps the projection and the addcmul). `b` may be None; `gate` a tensor or a `(t, off, width, row)` window
     of one, with the output's rows or one sample's rows shared by every sample. When `sig_gate=True` (bfloat16 gate),
-    applies exact fp32-DST sigmoid with RNE bf16 rounding to the gate in-kernel (`dit_ew_f32` exact)."""
+    applies exact fp32-DST sigmoid with RNE bf16 rounding to the gate in-kernel (`dit_ew_f32` exact).
+    When `low_dtype` is given (e.g. `bfloat16`), returns `(out, out_lo)` packed from the same fp32 DEST (`MM_GRES_DUAL`).
+    When `bcast_packed=(all_g, row_base, row_stride, col_off, nt_rows)` is given (`col_off` in tiles, `all_g` `[..., total_D]`),
+    reads one broadcast gate tile-row per batch (`MM_GRES_GATE_1ROW` when `row_stride == 0`, else `MM_GRES_GATE_STRIDE`)."""
     n = int(w.padded_shape[-1])
     m_tiles = 1
     for d in list(x.padded_shape)[:-1]:
         m_tiles *= d
     m_tiles //= 32
-    win = gate_window(gate, m_tiles)
     ck = MG.ckc_args(ckc)
-    if (win is None or list(resid.padded_shape)[:-1] != list(x.padded_shape)[:-1] or int(resid.padded_shape[-1]) != n
-            or resid.layout != ttnn.TILE_LAYOUT or (gate[2] if isinstance(gate, tuple) else int(gate.shape[-1])) != n
-            or (sig_gate and (win[0].dtype != ttnn.bfloat16 or not bool(ck[2])))):
+    gate_1row = False
+    gate_stride = 0
+    nt_rows = 0
+    if bcast_packed is not None:
+        g, row_base, row_stride, col_off, nt_rows = bcast_packed
+        g_ps = list(g.padded_shape)
+        if (g.layout != ttnn.TILE_LAYOUT or g_ps[-1] % 32 or n % 32
+                or col_off < 0 or col_off + n // 32 > g_ps[-1] // 32
+                or (sig_gate and (g.dtype != ttnn.bfloat16 or not bool(ck[2])))):
+            STATS[1] += 1
+            return None
+        wt = g_ps[-1] // 32
+        page0 = int(row_base) * wt + int(col_off)
+        gmt = 0
+        if int(row_stride) == 0:
+            gate_1row = True
+        else:
+            gate_stride = int(row_stride)
+            nt_rows = int(nt_rows)
+            if nt_rows <= 0:
+                STATS[1] += 1
+                return None
+    else:
+        win = gate_window(gate, m_tiles)
+        if (win is None or (gate[2] if isinstance(gate, tuple) else int(gate.shape[-1])) != n
+                or (sig_gate and (win[0].dtype != ttnn.bfloat16 or not bool(ck[2])))):
+            STATS[1] += 1
+            return None
+        g, page0, wt, gmt = win
+    if (list(resid.padded_shape)[:-1] != list(x.padded_shape)[:-1] or int(resid.padded_shape[-1]) != n
+            or resid.layout != ttnn.TILE_LAYOUT):
         STATS[1] += 1
         return None
-    g, page0, wt, gmt = win
     dev = x.device()
-    # fp32 accumulation into an fp32 stream with no bias: the epilogue runs on the SFPU at fp32 (compute.cpp,
-    # MM_GRES_FP32); the FPU path would round the residual to tf32
-    fp32 = bool(ck[2]) and resid.dtype == ttnn.float32 and b is None
+    has_bias = b is not None
+    # fp32 accumulation into an fp32 stream: the epilogue runs on the SFPU at fp32 (compute.cpp, MM_GRES_FP32)
+    # so the fp32 residual is unpacked straight to DEST at full 23-bit precision instead of rounding through tf32.
+    # When a bf16 bias is present (`MM_GRES_FP32_BIAS`), `x @ w + bias` uses FPU row-bcast (10-bit tf32 -> fp32 DEST,
+    # strictly more accurate than bf16 matmul output) before SFPU gate mul + fp32 residual add.
+    fp32 = bool(ck[2]) and resid.dtype == ttnn.float32
+    fp32_bias = fp32 and has_bias
+    dual = low_dtype is not None
+    own_b = False
     if b is None:
         b = _zero_row(dev, n)
+    elif len(b.shape) < 2:
+        b = ttnn.reshape(b, (1, int(b.shape[-1])))
+        own_b = True
     shape = [int(d) for d in x.shape][:-1] + [int(w.shape[-1])]
     out = ttnn.allocate_tensor_on_device(ttnn.Shape(shape), out_dtype or resid.dtype, ttnn.TILE_LAYOUT, dev,
                                          memory_config)
+    out_lo = (
+        ttnn.allocate_tensor_on_device(ttnn.Shape(shape), low_dtype, ttnn.TILE_LAYOUT, dev, memory_config)
+        if dual else None
+    )
     spec = lambda t: (tuple(t.padded_shape), t.dtype, t.memory_config().buffer_type, t.memory_config().memory_layout)
-    key = (spec(x), spec(w), spec(b), spec(resid), spec(g), wt, spec(out), tuple(cfg), tuple(grid),
-           tuple(str(c) for c in ck), fp32, gmt, bool(transpose), bool(sig_gate))
+    key = (spec(x), spec(w), spec(b), spec(resid), spec(g), wt, spec(out),
+           spec(out_lo) if dual else None, tuple(cfg), tuple(grid),
+           tuple(str(c) for c in ck), fp32, fp32_bias, gmt, gate_1row, gate_stride, nt_rows,
+           bool(transpose), bool(sig_gate))
     entry = _CACHE.get(key)
     defs = {"MM_RESID": 1, "MM_GRES": 1, "MM_GRES_GATE_WT": wt, "MM_GRES_GATE_MT": gmt}
+    if gate_1row:
+        defs["MM_GRES_GATE_1ROW"] = 1
+    elif gate_stride > 0:
+        defs["MM_GRES_GATE_STRIDE"] = gate_stride
+        defs["MM_GRES_NT_ROWS"] = nt_rows
+    if dual:
+        defs["MM_GRES_DUAL"] = 1
     if entry is None:
+        extra_tensors = (resid, g, out_lo) if dual else (resid, g)
         entry = MG.build(dev, x, w, [out], (tuple(cfg), tuple(grid)), ck, defines=defs, kernel_dir=KERNEL_DIR,
-                         bias=b, extra=(resid, g), transpose=bool(transpose))
+                         bias=b, extra=extra_tensors, transpose=bool(transpose))
         core_grid = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid[0] - 1, grid[1] - 1))])
         entry["cbs"].append(MG._cb(5, core_grid, MG.tile_bytes(resid.dtype), cfg[0] * cfg[2], resid.dtype))
-        entry["cbs"].append(MG._cb(6, core_grid, MG.tile_bytes(g.dtype), cfg[0] * cfg[2], g.dtype))
+        g_tiles = cfg[2] if gate_1row else (cfg[0] * cfg[2])
+        entry["cbs"].append(MG._cb(6, core_grid, MG.tile_bytes(g.dtype), g_tiles, g.dtype))
         if sig_gate:
             entry["cbs"].append(MG._cb(7, core_grid, MG.tile_bytes(g.dtype), 4, g.dtype))
+        if dual:
+            entry["cbs"].append(MG._cb(8, core_grid, MG.tile_bytes(out_lo.dtype), cfg[0] * cfg[2] * 2, out_lo.dtype))
         compute = entry["kernels"][4]
         compute.kernel_source = str(KERNEL_DIR / "compute.cpp")
         compute.defines = ([("FUSE_BIAS", "1"), ("MM_RESID", "1"), ("MM_GRES", "1")]
                            + ([("MM_GRES_FP32", "1")] if fp32 else [])
-                           + ([("MM_GRES_SIG", "1")] if sig_gate else []))
+                           + ([("MM_GRES_FP32_BIAS", "1")] if fp32_bias else [])
+                           + ([("MM_GRES_SIG", "1")] if sig_gate else [])
+                           + ([("MM_GRES_GATE_1ROW", "1")] if gate_1row else [])
+                           + ([("MM_GRES_DUAL", "1")] if dual else []))
         if fp32:
             cfg_c = ttnn.ComputeConfigDescriptor(math_fidelity=ck[0], math_approx_mode=ck[1], fp32_dest_acc_en=True,
                                                  dst_full_sync_en=ck[3])
             modes = [ttnn.UnpackToDestMode.Default] * _NUM_CBS
-            modes[3] = modes[5] = ttnn.UnpackToDestMode.UnpackToDestFp32   # x W (the intermediate) and the residual
+            if not fp32_bias:
+                modes[3] = ttnn.UnpackToDestMode.UnpackToDestFp32   # x W (the intermediate) when no bias
+            modes[5] = ttnn.UnpackToDestMode.UnpackToDestFp32       # fp32 residual stream
             cfg_c.unpack_to_dest_mode = modes
             compute.config = cfg_c
-        # the DM kernels read [.., resid, gate, page0, outs]: build placed the two accessors' addresses, page0 goes
-        # between them and the outputs, where rebind's extra_addrs slice (three long from here on) rewrites it
+        # the DM kernels read [.., resid, gate, (out_lo,) page0, outs]: insert page0 right before outs
         nc = entry["n_chunks"]
         for name in ("in0_sender", "in0_recv", "in1_sender", "in1_recv"):
             for _, a in entry["rt"][name]:
@@ -137,10 +196,16 @@ def matmul_gate_add(x, w, b, gate, resid, cfg, grid, ckc, memory_config=ttnn.DRA
         for k, name in zip(entry["kernels"][:4], ("in0_sender", "in0_recv", "in1_sender", "in1_recv")):
             k.runtime_args = entry["rt"][name]
         entry["pd"] = ttnn.ProgramDescriptor(kernels=entry["kernels"], semaphores=entry["semaphores"], cbs=entry["cbs"])
-        entry["extra"] = (resid.buffer_address(), g.buffer_address(), page0)
+        entry["extra"] = (
+            (resid.buffer_address(), g.buffer_address(), out_lo.buffer_address(), page0)
+            if dual else (resid.buffer_address(), g.buffer_address(), page0)
+        )
         _CACHE[key] = entry
     addrs = (x.buffer_address(), w.buffer_address(), (out.buffer_address(),), b.buffer_address())
-    extra = (resid.buffer_address(), g.buffer_address(), page0)
+    extra = (
+        (resid.buffer_address(), g.buffer_address(), out_lo.buffer_address(), page0)
+        if dual else (resid.buffer_address(), g.buffer_address(), page0)
+    )
     if addrs != entry["addrs"] or extra != entry["extra"]:
         full = (addrs, extra)
         pd = MG.bound_descriptor(entry, full)
@@ -151,6 +216,11 @@ def matmul_gate_add(x, w, b, gate, resid, cfg, grid, ckc, memory_config=ttnn.DRA
             MG.remember_bound(entry, full, entry["pd"])
         else:
             entry["pd"], entry["addrs"], entry["extra"] = pd, addrs, extra
-    ttnn.generic_op([x, w, resid, g, out], entry["pd"])
+    tensors = [x, w, b, resid, g, out, out_lo] if dual else [x, w, b, resid, g, out]
+    try:
+        ttnn.generic_op(tensors, entry["pd"])
+    finally:
+        if own_b:
+            ttnn.deallocate(b)
     STATS[0] += 1
-    return out
+    return (out, out_lo) if dual else out

@@ -246,7 +246,35 @@ def _core_plan(dev, total_units: int, nt: int = 8):
     return grid, rd, cp, wr
 
 
-def _fwd_core_plan(dev, bh: int, nt: int, qt: int):
+def _fwd_stream_cb_bytes(nt: int, dt: int, qkv_tb: int, bias_tb: int, out_tb: int,
+                         mask_tb: int = 0, tail_mask: bool = False) -> int:
+    f32 = 4096
+    mask_bytes = (2048 if tail_mask else 2 * nt * mask_tb)
+    return (
+        2 * dt * qkv_tb         # cb_q (double-buffered single row)
+        + nt * dt * qkv_tb      # cb_k
+        + nt * dt * qkv_tb      # cb_v
+        + 2 * nt * bias_tb      # cb_bias (double-buffered rows)
+        + mask_bytes            # cb_mask
+        + 2048                  # cb_scaler
+        + nt * f32              # cb_row
+        + nt * f32              # cb_exp
+        + 2 * f32               # cb_max, cb_sum
+        + 2 * dt * out_tb       # cb_o (double-buffered single row)
+    )
+
+
+def choose_fwd_stream_qt(B: int, H: int, nt: int, ncores: int) -> int:
+    """Pick `Qt` for row-streamed forward (L1 is independent of `Qt`): full head (`Qt=nt`) when
+    `B*H` already saturates most of the grid, else split into up to `ncores // (B*H)` KV-shared chunks."""
+    bh = B * H
+    if bh <= 0:
+        return nt
+    p = min(nt, max(1, ncores // bh))
+    return (nt + p - 1) // p
+
+
+def _fwd_core_plan(dev, bh: int, nt: int, qt: int, *, compute_u_start: bool = False):
     gs = dev.compute_with_storage_grid_size()
     gx, gy = gs.x, gs.y
     nq_chunks = (nt + qt - 1) // qt
@@ -270,7 +298,7 @@ def _fwd_core_plan(dev, bh: int, nt: int, qt: int):
             nu = base + (i < extra)
             bshift = (i & 7) % nt
             rd[c.x][c.y] = [u0, nu, bshift]
-            cp[c.x][c.y] = [nu]
+            cp[c.x][c.y] = [u0, nu] if compute_u_start else [nu]
             wr[c.x][c.y] = [u0, nu]
             u0 += nu
         return grid, rd, cp, wr, 0
@@ -288,7 +316,7 @@ def _fwd_core_plan(dev, bh: int, nt: int, qt: int):
             c = cores[i]
             bshift = (i & 7) % nt
             rd[c.x][c.y] = [i, 1, bshift] + (peers if qc == 0 else pad_zeros)
-            cp[c.x][c.y] = [1]
+            cp[c.x][c.y] = [i, 1] if compute_u_start else [1]
             wr[c.x][c.y] = [i, 1]
     return grid, rd, cp, wr, 1
 
@@ -399,7 +427,7 @@ def _exact_fp32_active() -> bool:
     return getattr(fn, "__module__", "").startswith("tt_bio.train.exact_fp32")
 
 
-def eligible_fwd(q, k, v, bias, *, n_heads: int, out_dtype=None, attn_mask=None) -> bool:
+def eligible_fwd(q, k, v, bias, *, n_heads: int, out_dtype=None, attn_mask=None, stream_v2: bool = False) -> bool:
     if not ATTN_FUSED or _exact_fp32_active():
         return False
     parsed = _parse_shape(q, k, v, bias, n_heads)
@@ -425,6 +453,11 @@ def eligible_fwd(q, k, v, bias, *, n_heads: int, out_dtype=None, attn_mask=None)
             return False
         mask_tb = _tile_bytes(attn_mask.dtype)
     dev = q.device()
+    if stream_v2:
+        return _fwd_stream_cb_bytes(
+            N // TILE, D // TILE, _tile_bytes(q.dtype), _tile_bytes(bias.dtype), _tile_bytes(od),
+            mask_tb=mask_tb, tail_mask=(has_mask == 2),
+        ) <= _cb_budget(dev)
     gs = dev.compute_with_storage_grid_size()
     qt = choose_fwd_qt(
         B, H, N // TILE, D // TILE, gs.x * gs.y, _cb_budget(dev),
@@ -657,9 +690,89 @@ def _build_bw(q, k, v, do, bias, dq, dk, dv, dbias, B: int, H: int, nt: int, dt:
     return {"pd": pd, "kernels": [reader, writer, compute], "cbs": cbs, "sems": sems}
 
 
-def pair_bias_attn_fwd(q, k, v, bias, *, n_heads: int, scale: float, out_dtype=None, attn_mask=None):
+def _build_fwd_stream(q, k, v, bias, out, B: int, H: int, nt: int, dt: int, qt: int,
+                      layout_bnhd: int, scale: float, attn_mask=None, *, hifi2: bool = False):
+    dev = q.device()
+    grid, rd, cp, wr, kv_share = _fwd_core_plan(dev, B * H, nt, qt, compute_u_start=True)
+    has_mask, tail_valid = _mask_mode(attn_mask)
+    mask_val_bf16 = _bf16_bits(-1e4 / scale) if has_mask == 2 else 0
+    blk_nt = min(nt, DST_TILES_FP32_ACC)
+
+    reader_ct = (
+        [H, nt, dt, qt, layout_bnhd, kv_share, has_mask, tail_valid, mask_val_bf16]
+        + _acc(q) + _acc(k) + _acc(v) + _acc(bias) + _acc(attn_mask if has_mask == 1 else bias)
+    )
+    writer_ct = [H, nt, dt, qt, layout_bnhd] + _acc(out)
+    compute_ct = [nt, dt, qt, _f32_bits(scale), blk_nt, has_mask]
+
+    n_common_r = 5 if has_mask == 1 else 4
+    reader = ttnn.KernelDescriptor(
+        kernel_source=str(KERNEL_DIR / "reader_fwd_stream.cpp"),
+        source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+        core_ranges=grid,
+        compile_time_args=reader_ct,
+        runtime_args=rd,
+        common_runtime_args=[0] * n_common_r,
+        config=ttnn.ReaderConfigDescriptor(),
+    )
+    writer = ttnn.KernelDescriptor(
+        kernel_source=str(KERNEL_DIR / "writer_fwd_stream.cpp"),
+        source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+        core_ranges=grid,
+        compile_time_args=writer_ct,
+        runtime_args=wr,
+        common_runtime_args=[0],
+        config=ttnn.WriterConfigDescriptor(),
+    )
+    compute = ttnn.KernelDescriptor(
+        kernel_source=str(KERNEL_DIR / "compute_fwd_stream.cpp"),
+        source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+        core_ranges=grid,
+        compile_time_args=compute_ct,
+        runtime_args=cp,
+        config=ttnn.ComputeConfigDescriptor(
+            math_fidelity=ttnn.MathFidelity.HiFi2 if hifi2 else ttnn.MathFidelity.HiFi4,
+            math_approx_mode=False,
+            fp32_dest_acc_en=True,
+            dst_full_sync_en=False,
+        ),
+    )
+
+    f32 = ttnn.float32
+    bf16 = ttnn.bfloat16
+    cbs = [
+        _cb(0, grid, 2 * dt, q.dtype),      # cb_q (double-buffered single row)
+        _cb(1, grid, nt * dt, k.dtype),     # cb_k
+        _cb(2, grid, nt * dt, v.dtype),     # cb_v
+        _cb(3, grid, 2 * nt, bias.dtype),   # cb_bias (double-buffered single row)
+        _cb(4, grid, 1, bf16),              # cb_scaler
+        _cb(7, grid, nt, f32),              # cb_row
+        _cb(8, grid, nt, f32),              # cb_exp
+        _cb(9, grid, 1, f32),               # cb_max
+        _cb(10, grid, 1, f32),              # cb_sum
+        _cb(16, grid, 2 * dt, out.dtype),   # cb_o (double-buffered single row)
+    ]
+    if has_mask == 1:
+        cbs.append(_cb(11, grid, 2 * nt, attn_mask.dtype))
+    elif has_mask == 2:
+        cbs.append(_cb(11, grid, 1, bf16))
+    sems = (
+        [
+            ttnn.SemaphoreDescriptor(id=0, core_ranges=grid, initial_value=0),
+            ttnn.SemaphoreDescriptor(id=1, core_ranges=grid, initial_value=0),
+        ]
+        if kv_share else []
+    )
+    pd = ttnn.ProgramDescriptor(kernels=[reader, writer, compute], semaphores=sems, cbs=cbs)
+    _set_addr_mode(pd, n_common_r)
+    return {"pd": pd, "kernels": [reader, writer, compute], "cbs": cbs, "sems": sems}
+
+
+def pair_bias_attn_fwd(q, k, v, bias, *, n_heads: int, scale: float, out_dtype=None, attn_mask=None,
+                       stream_v2: bool = False, hifi2: bool = False):
     """Raw fused forward: `O = softmax((Q @ K^T + bias) * scale [+ attn_mask]) @ V`, or `None` on decline."""
-    if not eligible_fwd(q, k, v, bias, n_heads=n_heads, out_dtype=out_dtype, attn_mask=attn_mask):
+    if not eligible_fwd(q, k, v, bias, n_heads=n_heads, out_dtype=out_dtype, attn_mask=attn_mask,
+                        stream_v2=stream_v2):
         STATS[1] += 1
         return None
     B, H, N, D, layout_bnhd = _parse_shape(q, k, v, bias, n_heads)
@@ -669,11 +782,14 @@ def pair_bias_attn_fwd(q, k, v, bias, *, n_heads: int, scale: float, out_dtype=N
     gs = dev.compute_with_storage_grid_size()
     has_mask, tail_valid = _mask_mode(attn_mask)
     mask_tb = _tile_bytes(attn_mask.dtype) if has_mask == 1 else 0
-    qt = choose_fwd_qt(
-        B, H, nt, dt, gs.x * gs.y, _cb_budget(dev),
-        _tile_bytes(q.dtype), _tile_bytes(bias.dtype), _tile_bytes(od),
-        mask_tb=mask_tb, tail_mask=(has_mask == 2),
-    )
+    if stream_v2:
+        qt = choose_fwd_stream_qt(B, H, nt, gs.x * gs.y)
+    else:
+        qt = choose_fwd_qt(
+            B, H, nt, dt, gs.x * gs.y, _cb_budget(dev),
+            _tile_bytes(q.dtype), _tile_bytes(bias.dtype), _tile_bytes(od),
+            mask_tb=mask_tb, tail_mask=(has_mask == 2),
+        )
     out = ttnn.allocate_tensor_on_device(q.shape, od, ttnn.TILE_LAYOUT, dev, ttnn.DRAM_MEMORY_CONFIG)
     key = (
         _dev_key(dev), B, H, nt, dt, qt, layout_bnhd,
@@ -683,10 +799,15 @@ def pair_bias_attn_fwd(q, k, v, bias, *, n_heads: int, scale: float, out_dtype=N
         has_mask, tail_valid,
         attn_mask.dtype if has_mask == 1 else None,
         attn_mask.memory_config().buffer_type if has_mask == 1 else None,
+        bool(stream_v2), bool(hifi2),
     )
     entry = _FWD_CACHE.get(key)
     if entry is None:
-        entry = _build_fwd(q, k, v, bias, out, B, H, nt, dt, qt, layout_bnhd, scale, attn_mask=attn_mask)
+        if stream_v2:
+            entry = _build_fwd_stream(q, k, v, bias, out, B, H, nt, dt, qt, layout_bnhd, scale,
+                                      attn_mask=attn_mask, hifi2=hifi2)
+        else:
+            entry = _build_fwd(q, k, v, bias, out, B, H, nt, dt, qt, layout_bnhd, scale, attn_mask=attn_mask)
         _FWD_CACHE[key] = entry
     common_r = [q.buffer_address(), k.buffer_address(), v.buffer_address(), bias.buffer_address()]
     if has_mask == 1:
@@ -749,7 +870,8 @@ def pair_bias_attn_bw(q, k, v, bias, do, *, n_heads: int, scale: float):
     return dq, dk, dv, dbias
 
 
-def pair_bias_attn(q, k, v, bias, *, n_heads: int, scale: float, out_dtype=None, attn_mask=None):
+def pair_bias_attn(q, k, v, bias, *, n_heads: int, scale: float, out_dtype=None, attn_mask=None,
+                   stream_v2: bool = False, hifi2: bool = False):
     """Taped-or-untaped fused PairBiasAttention; returns `None` if ineligible so caller falls back."""
     if not ATTN_FUSED or ttnn is None:
         return None
@@ -757,6 +879,7 @@ def pair_bias_attn(q, k, v, bias, *, n_heads: int, scale: float, out_dtype=None,
     if ag is None:
         return pair_bias_attn_fwd(
             q, k, v, bias, n_heads=n_heads, scale=scale, out_dtype=out_dtype, attn_mask=attn_mask,
+            stream_v2=stream_v2, hifi2=hifi2,
         )
     taped = ag._on_tape((q, k, v, bias), {})
     if not taped:
@@ -764,6 +887,7 @@ def pair_bias_attn(q, k, v, bias, *, n_heads: int, scale: float, out_dtype=None,
             ag._unwrap(q), ag._unwrap(k), ag._unwrap(v), ag._unwrap(bias),
             n_heads=n_heads, scale=scale, out_dtype=out_dtype,
             attn_mask=None if attn_mask is None else ag._unwrap(attn_mask),
+            stream_v2=stream_v2, hifi2=hifi2,
         )
     if attn_mask is not None:
         return None

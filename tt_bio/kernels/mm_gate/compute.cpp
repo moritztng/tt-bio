@@ -294,16 +294,30 @@ void add_bias_gate_resid_block(
             const uint32_t g_off = 0;
 #else
             const uint32_t g_cb = gate_cb;
+#ifdef MM_GRES_GATE_1ROW
+            const uint32_t g_off = n0;
+#else
             const uint32_t g_off = t0;
+#endif
 #endif
             tile_regs_acquire();
 #ifdef MM_GRES_FP32
+#ifdef MM_GRES_FP32_BIAS
+            add_bcast_rows_init_short(in_cb, bias_cb);
+            reconfig_data_format(in_cb, bias_cb);
+            for (uint32_t j = 0; j < dg; j++) {
+                add_tiles_bcast<BroadcastType::ROW>(in_cb, bias_cb, t0 + j, n0 + j, j);
+            }
+            reconfig_data_format_srca(g_cb);
+            copy_tile_to_dst_init_short(g_cb);
+#else
             reconfig_data_format_srca(in_cb);
             copy_tile_to_dst_init_short(in_cb);
             for (uint32_t j = 0; j < dg; j++) {
                 copy_tile(in_cb, t0 + j, j);
             }
             copy_tile_to_dst_init_short_with_dt(in_cb, g_cb);
+#endif
             for (uint32_t j = 0; j < dg; j++) {
                 copy_tile(g_cb, g_off + j, dg + j);
             }
@@ -343,12 +357,22 @@ void add_bias_gate_resid_block(
             for (uint32_t j = 0; j < dg; j++) {
                 pack_tile(j, out_cb);
             }
+#ifdef MM_GRES_DUAL
+            pack_reconfig_data_format(tt::CBIndex::c_8);
+            for (uint32_t j = 0; j < dg; j++) {
+                pack_tile(j, tt::CBIndex::c_8);
+            }
+            pack_reconfig_data_format(out_cb);
+#endif
             tile_regs_release();
 #ifdef MM_GRES_SIG
             cb_pop_front(sig_cb, dg);
 #endif
         }
         cb_push_back(out_cb, N_block_tiles);
+#ifdef MM_GRES_DUAL
+        cb_push_back(tt::CBIndex::c_8, N_block_tiles);
+#endif
     }
 }
 #endif
@@ -699,11 +723,22 @@ void kernel_main() {
             cb_pop_front(tt::CBIndex::c_7, M_block_tiles);
             cb_pop_front(tt::CBIndex::c_8, M_block_tiles);
 #elif defined(MM_GRES)
+#ifdef MM_GRES_DUAL
+            cb_reserve_back(tt::CBIndex::c_8, out_block_num_tiles);
+#endif
             cb_wait_front(tt::CBIndex::c_5, out_block_num_tiles);
+#ifdef MM_GRES_GATE_1ROW
+            cb_wait_front(tt::CBIndex::c_6, N_block_tiles);
+#else
             cb_wait_front(tt::CBIndex::c_6, out_block_num_tiles);
+#endif
             add_bias_gate_resid_block(
                 intermediate_cb, in2_cb, tt::CBIndex::c_6, tt::CBIndex::c_5, out_cb, M_block_tiles, N_block_tiles);
+#ifdef MM_GRES_GATE_1ROW
+            cb_pop_front(tt::CBIndex::c_6, N_block_tiles);
+#else
             cb_pop_front(tt::CBIndex::c_6, out_block_num_tiles);
+#endif
             cb_pop_front(tt::CBIndex::c_5, out_block_num_tiles);
 #elif defined(MM_RESID)
             cb_wait_front(tt::CBIndex::c_5, out_block_num_tiles);

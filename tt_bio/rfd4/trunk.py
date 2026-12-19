@@ -339,6 +339,50 @@ _TOK_MIN_MM_WH = {
 }
 
 
+def _tok_fuse(name: str) -> bool:
+    """True when `name` is active directly or via the `tok_ffn_attn_fuse` bundle (untaped only)."""
+    return (not ops.taping()) and (lever(name) or lever("tok_ffn_attn_fuse"))
+
+
+def _tok_out_mm_gres(x, w, bias, residual, res_dtype, low_dtype, packed_g, ckc, mask):
+    """Fused `residual + gate * (x @ w + bias)` (+ optional dual bf16 carry) via `mm_gres`, or None."""
+    if (not _tok_fuse("tok_out_mm_gres") or packed_g is None or mask is not None or residual is None
+            or x.dtype != ttnn.bfloat16 or w.dtype not in (ttnn.bfloat16, ttnn.bfloat8_b)
+            or res_dtype != residual.dtype or x.layout != ttnn.TILE_LAYOUT or w.layout != ttnn.TILE_LAYOUT
+            or x.is_sharded() or w.is_sharded() or len(w.shape) != 2):
+        return None
+    x_ps = [int(d) for d in x.padded_shape]
+    w_ps = [int(d) for d in w.padded_shape]
+    if [int(d) for d in x.shape] != x_ps or [int(d) for d in w.shape] != w_ps:
+        return None
+    m, k, n = math.prod(x_ps[:-1]), x_ps[-1], w_ps[-1]
+    if m % 32 or k % 32 or n % 32:
+        return None
+    mt, kt, nt = m // 32, k // 32, n // 32
+    if mt < 8:
+        return None
+    dev = x.device()
+    gs = dev.compute_with_storage_grid_size()
+    gx, gy = int(gs.x), int(gs.y)
+    if gx > 8:
+        return None
+    spec = _TOK_MIN_MM_WH.get((kt, nt))
+    if spec is None:
+        return None
+    mb, kb, nb, sh, sw, _ = spec
+    if mt < mb:
+        mb = 4 if mt >= 4 else 2
+        sh = min(sh, mb)
+    all_g, row_base, row_stride, col_off = packed_g
+    nt_rows = x_ps[-2] // 32
+    from .. import mm_gres as _MGR
+    return _MGR.matmul_gate_add(
+        x, w, bias, None, residual, (mb, kb, nb, sh, sw), (gx, gy), ckc,
+        out_dtype=res_dtype, transpose=True, low_dtype=low_dtype,
+        bcast_packed=(all_g, row_base, row_stride, col_off, nt_rows),
+    )
+
+
 def _tok_min_mm_linear(mod, x, w, bias=None, dtype=None, **kw):
     """Run an untaped WH token-track linear on `minimal_matmul` for measured shapes, or return None."""
     use_f16 = lever("tok_min_mm_f16")
@@ -503,14 +547,14 @@ class AdaptiveNorm(_TokLinMixin, Module):
                                             dtype=wd)
             self.beta_w = self.torch_to_tt("to_beta.weight", transform=lambda m: (m.float() * w).t(), dtype=wd)
 
-    def __call__(self, x, cond, mask, cn=None, *, packed_gb=None):
+    def __call__(self, x, cond, mask, cn=None, *, packed_gb=None, post_rms: bool = False):
         """`cn` is rms0(cond) when the caller already has it."""
         if packed_gb is not None:
             from .. import rms_adaln as _RA
             all_ad_g, all_ad_b, row_base, row_stride, col_off = packed_gb
             out = _RA.rms_adaln_bcast_sep(
                 x, all_ad_g, all_ad_b, EPS, row_base=row_base, row_stride=row_stride, col_off=col_off,
-                pre_sigmoid=True,
+                pre_sigmoid=True, post_rms=(post_rms and mask is None),
             )
             if out is not None:
                 return _mul_mask(out, mask)
@@ -727,12 +771,15 @@ class Transition(_SeqLinMixin, Module):
             wd, wckc = _token_weights(self)
             self.wckc = mm_ckc if (mm_ckc is not None and not lever("tok_w8")) else wckc
         from . import swiglu_fused as _SW
-        _SW.init_transition_weights(self, inner, wd)
+        _SW.init_transition_weights(self, inner, wd, use_mm_gate=_tok_fuse("tok_ffn_mm_gate"))
         self.out_w = self.torch_to_tt("linear_out.weight", dtype=wd)
 
-    def __call__(self, x):
+    def hidden(self, x):
         from . import swiglu_fused as _SW
-        h = _SW.transition_hidden(self, x, GATE_FUSE_TAPED, _mul_silu)
+        return _SW.transition_hidden(self, x, GATE_FUSE_TAPED, _mul_silu)
+
+    def __call__(self, x):
+        h = self.hidden(x)
         out = self._lin(h, self.out_w, dtype=self.dtype, compute_kernel_config=self.wckc)
         ttnn.deallocate(h)
         return out
@@ -752,8 +799,22 @@ class TransitionADALN(Module):
     def __call__(self, x, cond, mask, cn=None, *, residual=None, res_dtype=None, low_dtype=None,
                  packed_gb=None, packed_g=None):
         h = self.adaln(x, cond, mask, cn, packed_gb=packed_gb)
-        t = self.transition(h)
-        ttnn.deallocate(h)
+        if _tok_fuse("tok_out_mm_gres") and packed_g is not None and mask is None and residual is not None:
+            hid = self.transition.hidden(h)
+            ttnn.deallocate(h)
+            fused = _tok_out_mm_gres(
+                hid, self.transition.out_w, None, residual, res_dtype, low_dtype,
+                packed_g, self.transition.wckc, mask,
+            )
+            if fused is not None:
+                ttnn.deallocate(hid)
+                return fused
+            t = self.transition._lin(hid, self.transition.out_w, dtype=self.transition.dtype,
+                                     compute_kernel_config=self.transition.wckc)
+            ttnn.deallocate(hid)
+        else:
+            t = self.transition(h)
+            ttnn.deallocate(h)
         out = self.scale_output(t, cond, mask, residual=residual, res_dtype=res_dtype, low_dtype=low_dtype,
                                 packed_g=packed_g)
         ttnn.deallocate(t)
@@ -819,11 +880,16 @@ class PairBiasAttention(_TokLinMixin, Module):
         self.qkv_ckc = ckc if ad == ttnn.float32 else self.wckc
         qd = wd if ad == self.dtype else ad
         self.qkvg_w = self.qkvg_b = None
+        self._node_norm_folded = False
         if lever("tok_qkvg_packed") and not ops.taping() and ad == self.dtype:
             qkvg_w = torch.cat([
                 self.weights["to_qkv.weight"].to(torch.float32),
                 self.weights["to_g.weight"].to(torch.float32),
             ], dim=0).t().contiguous()
+            if _tok_fuse("tok_adaln_node_norm"):
+                nw = self.weights["node_norm.weight"].to(torch.float64)
+                qkvg_w = (qkvg_w.to(torch.float64) * nw[:, None]).to(torch.float32).contiguous()
+                self._node_norm_folded = True
             qkvg_b = torch.cat([
                 self.weights["to_qkv.bias"].to(torch.float32),
                 self.weights["to_g.bias"].to(torch.float32),
@@ -878,12 +944,18 @@ class PairBiasAttention(_TokLinMixin, Module):
             ttnn.deallocate(ms)
         return out
 
-    def __call__(self, x, z, pair_bias_mask, bias=None, *, attn_mask=None):
+    def __call__(self, x, z, pair_bias_mask, bias=None, *, attn_mask=None,
+                 skip_node_norm: bool = False, return_gated: bool = False):
         """`bias` is this block's pre-scaled pair bias when the caller has it (it is then neither
         recomputed nor freed); otherwise it is built from `z` and `pair_bias_mask`. `attn_mask`,
         when given, is the unscaled [b, 1, n, n] additive mask fused directly into `pair_bias_attn`."""
         ckc = self.compute_kernel_config
-        a = _rms(x, self.node_norm_w, ckc)
+        if skip_node_norm:
+            a = x
+        elif self._node_norm_folded:
+            a = _rms(x, None, ckc)
+        else:
+            a = _rms(x, self.node_norm_w, ckc)
         c, cq = self.wckc, self.qkv_ckc
         untaped_bf16 = (not ops.taping()) and getattr(self, "_untaped_bf16_attn", False) and self.attn_dtype == ttnn.float32
         ad = self.dtype if untaped_bf16 else self.attn_dtype
@@ -896,7 +968,8 @@ class PairBiasAttention(_TokLinMixin, Module):
             qkvg = self._lin(aq, self.qkvg_w, bias=self.qkvg_b, dtype=ad, compute_kernel_config=cq)
             if aq is not a:
                 ttnn.deallocate(aq)
-            ttnn.deallocate(a)
+            if a is not x:
+                ttnn.deallocate(a)
             qkv_heads = _rope_qkv.qkv_qk_rms_heads_packed(
                 qkvg, self.q_norm_w if self.qk_norm else None,
                 self.k_norm_w if self.qk_norm else None, self.n_heads, EPS, packed_chunks=4,
@@ -976,7 +1049,9 @@ class PairBiasAttention(_TokLinMixin, Module):
             bias = self.pair_bias(z, pair_bias_mask)
         o = _attn_fused.pair_bias_attn(q, k, v, bias, n_heads=self.n_heads,
                                        scale=self.head_dim ** -0.5, out_dtype=self.dtype,
-                                       attn_mask=attn_mask)
+                                       attn_mask=attn_mask,
+                                       stream_v2=_tok_fuse("tok_attn_stream"),
+                                       hifi2=(not ops.taping()) and lever("tok_attn_hifi2"))
         if o is not None:
             for t in (q, k, v) + ((bias,) if own else ()):
                 ttnn.deallocate(t)
@@ -1042,6 +1117,8 @@ class PairBiasAttention(_TokLinMixin, Module):
                 gated = _mul_sigmoid(om, g) if fuse_g else ttnn.multiply(om, g)
                 ttnn.deallocate(om)
                 ttnn.deallocate(g)
+        if return_gated:
+            return gated
         out = self._lin(gated, self.out_w, bias=self.out_b, dtype=self.dtype, compute_kernel_config=self.wckc)
         ttnn.deallocate(gated)
         return out
@@ -1063,9 +1140,25 @@ class AttnADALN(Module):
                  *, residual=None, res_dtype=None, low_dtype=None, attn_mask=None,
                  packed_gb=None, packed_g=None):
         """`cn` and `bias` are the trunk's per-pass shares (see `TrunkBlock`)."""
-        h = self.adaln(x, cond, mask, cn, packed_gb=packed_gb)
-        a = self.mha(h, z, pair_bias_mask, bias, attn_mask=attn_mask)
-        ttnn.deallocate(h)
+        fuse_nn = bool(getattr(self.mha, "_node_norm_folded", False) and packed_gb is not None and mask is None)
+        h = self.adaln(x, cond, mask, cn, packed_gb=packed_gb, post_rms=fuse_nn)
+        if _tok_fuse("tok_out_mm_gres") and packed_g is not None and mask is None and residual is not None:
+            gated = self.mha(h, z, pair_bias_mask, bias, attn_mask=attn_mask,
+                             skip_node_norm=fuse_nn, return_gated=True)
+            ttnn.deallocate(h)
+            fused = _tok_out_mm_gres(
+                gated, self.mha.out_w, self.mha.out_b, residual, res_dtype, low_dtype,
+                packed_g, self.mha.wckc, mask,
+            )
+            if fused is not None:
+                ttnn.deallocate(gated)
+                return fused
+            a = self.mha._lin(gated, self.mha.out_w, bias=self.mha.out_b, dtype=self.mha.dtype,
+                              compute_kernel_config=self.mha.wckc)
+            ttnn.deallocate(gated)
+        else:
+            a = self.mha(h, z, pair_bias_mask, bias, attn_mask=attn_mask, skip_node_norm=fuse_nn)
+            ttnn.deallocate(h)
         out = self.scale_output(a, cond, mask, residual=residual, res_dtype=res_dtype, low_dtype=low_dtype,
                                 packed_g=packed_g)
         ttnn.deallocate(a)

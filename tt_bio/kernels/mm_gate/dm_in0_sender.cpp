@@ -59,6 +59,9 @@ void kernel_main() {
 #ifdef MM_GRES
     // tt-bio mm_gres: the gate's address and the page of its window's first tile, before the outputs'
     const uint32_t gate_addr = get_arg_val<uint32_t>(argidx++);
+#ifdef MM_GRES_DUAL
+    const uint32_t out_lo_addr = get_arg_val<uint32_t>(argidx++);
+#endif
     const uint32_t gate_page0 = get_arg_val<uint32_t>(argidx++);
 #endif
 
@@ -101,6 +104,12 @@ void kernel_main() {
     constexpr uint32_t gate_tile_size = get_tile_size(tt::CBIndex::c_6);
     constexpr auto gate_args = TensorAccessorArgs<resid_args.next_compile_time_args_offset()>();
     const auto gate_reader = TensorAccessor(gate_args, gate_addr, gate_tile_size);
+#ifdef MM_GRES_DUAL
+    constexpr uint32_t cb_id_out_lo = tt::CBIndex::c_8;
+    constexpr uint32_t out_lo_tile_size = get_tile_size(cb_id_out_lo);
+    constexpr auto out_lo_args = TensorAccessorArgs<gate_args.next_compile_time_args_offset()>();
+    const auto out_lo_writer = TensorAccessor(out_lo_args, out_lo_addr, out_lo_tile_size);
+#endif
 #endif
 
 #ifdef FUSE_TERNARY
@@ -276,6 +285,19 @@ void kernel_main() {
                                 defer_write_n_tile_end >> G);
                         }
                         cb_pop_front(cb_id_out, out_cb_block_tiles);
+#ifdef MM_GRES_DUAL
+                        cb_wait_front(cb_id_out_lo, out_cb_block_tiles);
+                        write_block_sync<M_block_tiles, OUT_NB>(
+                            out_lo_writer,
+                            out_shape,
+                            get_read_ptr(cb_id_out_lo),
+                            out_lo_tile_size,
+                            defer_write_m_tile,
+                            defer_write_m_tile_end,
+                            defer_write_n_tile >> G,
+                            defer_write_n_tile_end >> G);
+                        cb_pop_front(cb_id_out_lo, out_cb_block_tiles);
+#endif
                     }
                 }
 
@@ -407,6 +429,20 @@ void kernel_main() {
                     // write_block_sync_granular_split is more generic (support multiple output tensors)
                     // But for N_chunks == 1 (non-split minimal_matmul), write_block_sync_granular should be faster
                     if constexpr (N_chunks == 1) {
+#ifdef MM_GRES_DUAL
+                        write_block_sync_granular_dual<M_block_tiles, OUT_NB>(
+                            std::get<0>(outputs_tuple),
+                            out_lo_writer,
+                            out_shape,
+                            cb_id_out,
+                            cb_id_out_lo,
+                            out_tile_size,
+                            out_lo_tile_size,
+                            m_tile,
+                            m_tile_end,
+                            n_tile >> G,
+                            n_tile_end >> G);
+#else
                         write_block_sync_granular<M_block_tiles, OUT_NB>(
                             std::get<0>(outputs_tuple),
                             out_shape,
@@ -416,6 +452,7 @@ void kernel_main() {
                             m_tile_end,
                             n_tile >> G,
                             n_tile_end >> G);
+#endif
                     } else {
                         write_block_sync_granular_split<M_block_tiles, OUT_NB, N_chunks, N_tiles_per_chunk>(
                             outputs_tuple,
