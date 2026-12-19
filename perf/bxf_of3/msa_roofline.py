@@ -310,6 +310,18 @@ def main():
         a.out.parent.mkdir(parents=True, exist_ok=True)
         a.out.write_text(json.dumps(out, indent=1) + "\n")
 
+    # HARD GUARD. The charged pass synchronises the device around EVERY wrapped op, and the
+    # diffusion sampler captures a trace: any op charged between begin_trace_capture and
+    # end_trace_capture syncs inside an open capture region and hangs the chip with
+    # "TT_FATAL: Terminate cannot be used with tracing". Removing the trace calls from TTNN_OPS
+    # was not enough -- the ordinary ops inside the captured step do it too. Six chips died this
+    # way at 07:33Z after one four-chip run happened to survive, so this is not a risk to take on
+    # a shared box. The sampler's ops are chargeable only with the capture region gone.
+    if os.environ.get("OF3_DIFFUSION_TRACE", "1") not in ("0", "false", "False"):
+        sys.exit("REFUSED: the charged pass needs OF3_DIFFUSION_TRACE=0; charging an op inside an "
+                 "open trace capture hangs the chip. Re-run with OF3_DIFFUSION_TRACE=0, or read "
+                 "the sampler as its family total minus its charged ops.")
+
     run_pass("p0", False)      # compile + warm the cache
     run_pass("p1", False)      # bare warm wall, to size the instrumentation's own cost
     run_pass("p2", True)       # charged pass
