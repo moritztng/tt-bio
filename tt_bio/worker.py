@@ -3088,12 +3088,13 @@ def run_worker_loop(
                 inflight = job
                 # The host prefetch leases this chip's next job during this fold (`_prefetch_next`),
                 # naming this job and any still finishing so the controller does not take them
-                # back. Only this run's jobs, and `idle_warm` already leaves a job to an idle chip
-                # holding its weights. Never while this lease still holds jobs: they are not named.
-                state.lease_ahead = partial(
-                    client.lease, dict(worker_info), batch_size=1,
-                    finishing=[job["id"], *([pending[0]] if pending else [])],
-                    run_id=run_id) if k + 1 == len(jobs) else None
+                # back. Only this run's jobs, never one an idle chip holding its weights could
+                # start now, and never while this lease still holds jobs: they are not named. It
+                # reports the weights loaded when it fires, not those of the last lease.
+                state.lease_ahead = (lambda fin=[job["id"], *([pending[0]] if pending else [])]:
+                    client.lease(dict(worker_info, model=state.model_id, warm=state.config_hash),
+                                 batch_size=1, finishing=fin, run_id=run_id)
+                ) if k + 1 == len(jobs) else None
                 settle = _execute_job(state, job, cfg, run_id, client, worker_id, meta, leased_at)
                 drain()                        # at most one finish in flight
                 if host_finish:
