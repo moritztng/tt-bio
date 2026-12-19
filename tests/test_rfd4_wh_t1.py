@@ -1,4 +1,6 @@
 """Card-free unit tests for Wormhole T1 levers (trimul_t1_lofi, t1_ln_nogb, trimul_t1_xn8)."""
+import pathlib
+
 import torch
 
 from tt_bio import tenstorrent as T, trimul_tail as TT
@@ -60,3 +62,79 @@ def test_t1_cb_plan_nogb_xn8_ln_batch_fits_wh_l1():
     assert dict(f32_s)[17] == 1
     assert TT._t1_ln_batch_mb(2, 8, False, True, False, no_gb=1) == 2
     assert TT._t1_ln_batch_mb(2, 8, False, True, False, no_gb=0) == 0
+
+
+def test_cell_resume_clears_the_compile_dir_at_every_width(tmp_path):
+    """A killed cell compiles at width 1 and at the measured width; a retry must find both dirs gone.
+
+    Two whole-design ABBA cells died with `FileExistsError` on `b1/compile-s1000` after a JapanFold recall,
+    because the resume helper only cleared `b{batch}/compile-s<seed>`.
+    """
+    import importlib.util
+    import json
+
+    spec = importlib.util.spec_from_file_location(
+        "cell_resume", pathlib.Path(__file__).resolve().parents[1] / "perf/rfd4/whfuse/cell_resume.py")
+    cr = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(cr)
+
+    out = tmp_path / "cand-a"
+    for d in ("b1/compile-s1000", "b4/compile-s1000", "b4/measure-s1010"):
+        (out / d).mkdir(parents=True)
+        (out / d / "x.cif").write_text("x")
+    (out / "runs.jsonl").write_text(json.dumps({"kind": "cold", "phase": "compile", "seed": 1000}) + "\n")
+
+    seed, left = cr.resume(out, 1000, 2, 4)
+    assert (seed, left) == (1000, 2)  # nothing banked: the measure seed has one CIF of four
+    assert not (out / "b1/compile-s1000").exists()
+    assert not (out / "b4/compile-s1000").exists()
+    assert not (out / "b4/measure-s1010").exists()
+
+
+def test_cell_resume_keeps_banked_seeds_and_only_clears_the_new_compile(tmp_path):
+    import importlib.util
+    import json
+
+    spec = importlib.util.spec_from_file_location(
+        "cell_resume", pathlib.Path(__file__).resolve().parents[1] / "perf/rfd4/whfuse/cell_resume.py")
+    cr = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(cr)
+
+    out = tmp_path / "base-a"
+    banked = out / "b4/measure-s1010"
+    banked.mkdir(parents=True)
+    for i in range(4):
+        (banked / f"d{i}.cif").write_text("x")
+    (out / "b1/compile-s1000").mkdir(parents=True)
+    (out / "b1/compile-s1001").mkdir(parents=True)
+    (out / "runs.jsonl").write_text(
+        json.dumps({"kind": "warm", "phase": "measure", "seed": 1010, "designs": 4}) + "\n")
+
+    seed, left = cr.resume(out, 1000, 2, 4)
+    assert (seed, left) == (1001, 1)
+    assert banked.is_dir() and len(list(banked.glob("*.cif"))) == 4
+    assert not (out / "b1/compile-s1001").exists()  # the width-1 compile this attempt will redo
+    assert (out / "b1/compile-s1000").is_dir()  # an older attempt's, out of this attempt's way
+
+
+def test_cell_resume_redoes_a_discarded_batch(tmp_path):
+    """A contended batch writes CIFs and a timing record, but it is not data; the retry must redo that seed."""
+    import importlib.util
+    import json
+
+    spec = importlib.util.spec_from_file_location(
+        "cell_resume", pathlib.Path(__file__).resolve().parents[1] / "perf/rfd4/whfuse/cell_resume.py")
+    cr = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(cr)
+
+    out = tmp_path / "cand-b"
+    d = out / "b4/measure-s1010"
+    d.mkdir(parents=True)
+    for i in range(4):
+        (d / f"d{i}.cif").write_text("x")
+    (out / "runs.jsonl").write_text(json.dumps(
+        {"kind": "warm", "phase": "measure", "seed": 1010, "designs": 4,
+         "discard": "contended: 71.2 foreign cores > 60"}) + "\n")
+
+    assert cr.resume(out, 1000, 2, 4) == (1000, 2)
+    assert not d.exists()
