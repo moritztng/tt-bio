@@ -629,8 +629,12 @@ class OpenFold3(Module):
     def fold(self, *, template_feat, msa_feat, s_input, relpos, token_bonds,
              token_mask, dm_aux_host, n_atom, n_token, no_rollout_steps, seed,
              no_samples=1, confidence_aux_host=None, progress_fn=None,
-             template_slots=None, max_parallel_samples=None, distogram=True):
+             template_slots=None, max_parallel_samples=None, distogram=True,
+             after_draws=None):
         """Run the device input glue + trunk and confidence-rank fresh rollouts.
+
+        ``after_draws`` is called once every sample's noise is drawn. The serving path leases
+        and starts preparing its next job there, so that work runs beside the diffusion.
 
         ``msa_feat`` is the searched, post-subsample 34-channel MSA input. The returned
         result keeps every sample and identifies ``coordinates`` / ``best_index`` using
@@ -749,6 +753,8 @@ class OpenFold3(Module):
         # depend on how many run beside it; then all of them step together (the sampler's list
         # form), max_parallel_samples per diffusion-module call.
         rollouts = [self._gen_rollout(noise_schedule, n_atom, seed + k) for k in range(no_samples)]
+        if after_draws is not None:
+            after_draws()
         _, _, _, _, t_l, c_tau_l = rollouts[0]
         xl_init_devs = [ft(r[0].unsqueeze(0)) for r in rollouts]
         if max_parallel_samples is None:
