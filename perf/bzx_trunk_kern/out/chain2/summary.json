@@ -1,0 +1,208 @@
+{
+  "triatt_edge": {
+    "lever": "tt_bio.triatt_sdpa_tail:PACK_ODD_EDGE=1/0",
+    "n_pairs_total": 11,
+    "n_pairs_kept": 0,
+    "kept": [],
+    "rejected": [
+      {
+        "pair": 1,
+        "delta": 0.046,
+        "on_s": 4.376,
+        "off_s": 4.33,
+        "load1": 2.0,
+        "aiclk_med": 1293
+      },
+      {
+        "pair": 2,
+        "delta": -0.307,
+        "on_s": 4.305,
+        "off_s": 4.612,
+        "load1": 1.86,
+        "aiclk_med": 1275
+      },
+      {
+        "pair": 3,
+        "delta": -0.051,
+        "on_s": 4.53,
+        "off_s": 4.581,
+        "load1": 2.35,
+        "aiclk_med": 1275
+      },
+      {
+        "pair": 4,
+        "delta": -0.09,
+        "on_s": 4.349,
+        "off_s": 4.439,
+        "load1": 2.41,
+        "aiclk_med": 1237
+      },
+      {
+        "pair": 5,
+        "delta": 0.008,
+        "on_s": 4.365,
+        "off_s": 4.357,
+        "load1": 2.77,
+        "aiclk_med": 1293
+      },
+      {
+        "pair": 6,
+        "delta": 0.009,
+        "on_s": 4.324,
+        "off_s": 4.315,
+        "load1": 2.5,
+        "aiclk_med": 1318
+      },
+      {
+        "pair": 7,
+        "delta": -0.1,
+        "on_s": 4.385,
+        "off_s": 4.485,
+        "load1": 2.48,
+        "aiclk_med": 1256
+      },
+      {
+        "pair": 8,
+        "delta": -0.148,
+        "on_s": 4.551,
+        "off_s": 4.699,
+        "load1": 3.08,
+        "aiclk_med": 1275
+      },
+      {
+        "pair": 9,
+        "delta": -0.035,
+        "on_s": 4.324,
+        "off_s": 4.359,
+        "load1": 3.07,
+        "aiclk_med": 1293
+      },
+      {
+        "pair": 10,
+        "delta": 0.28,
+        "on_s": 4.642,
+        "off_s": 4.362,
+        "load1": 2.99,
+        "aiclk_med": 1325
+      },
+      {
+        "pair": 11,
+        "delta": 0.118,
+        "on_s": 4.46,
+        "off_s": 4.342,
+        "load1": 2.92,
+        "aiclk_med": 1300
+      }
+    ],
+    "identical_cifs": true
+  },
+  "t1_b8b": {
+    "lever": "trimul_t1_b8b",
+    "n_pairs_total": 11,
+    "n_pairs_kept": 1,
+    "kept": [
+      {
+        "pair": 4,
+        "delta": -0.1,
+        "on_s": 4.314,
+        "off_s": 4.414,
+        "load1": 1.65,
+        "aiclk_med": 1306
+      }
+    ],
+    "rejected": [
+      {
+        "pair": 1,
+        "delta": 0.056,
+        "on_s": 4.382,
+        "off_s": 4.326,
+        "load1": 1.55,
+        "aiclk_med": 1281
+      },
+      {
+        "pair": 2,
+        "delta": -0.096,
+        "on_s": 4.295,
+        "off_s": 4.391,
+        "load1": 1.74,
+        "aiclk_med": 1256
+      },
+      {
+        "pair": 3,
+        "delta": 0.044,
+        "on_s": 4.396,
+        "off_s": 4.352,
+        "load1": 1.68,
+        "aiclk_med": 1250
+      },
+      {
+        "pair": 5,
+        "delta": 0.05,
+        "on_s": 4.393,
+        "off_s": 4.343,
+        "load1": 1.63,
+        "aiclk_med": 1293
+      },
+      {
+        "pair": 6,
+        "delta": -0.106,
+        "on_s": 4.32,
+        "off_s": 4.426,
+        "load1": 1.66,
+        "aiclk_med": 1287
+      },
+      {
+        "pair": 7,
+        "delta": 0.086,
+        "on_s": 4.411,
+        "off_s": 4.325,
+        "load1": 1.64,
+        "aiclk_med": 1250
+      },
+      {
+        "pair": 8,
+        "delta": -0.12,
+        "on_s": 4.314,
+        "off_s": 4.434,
+        "load1": 1.62,
+        "aiclk_med": 1281
+      },
+      {
+        "pair": 9,
+        "delta": 0.01,
+        "on_s": 4.372,
+        "off_s": 4.362,
+        "load1": 1.61,
+        "aiclk_med": 1275
+      },
+      {
+        "pair": 10,
+        "delta": -0.084,
+        "on_s": 4.326,
+        "off_s": 4.41,
+        "load1": 1.64,
+        "aiclk_med": 1262
+      },
+      {
+        "pair": 11,
+        "delta": 0.012,
+        "on_s": 4.39,
+        "off_s": 4.378,
+        "load1": 1.7,
+        "aiclk_med": 1281
+      }
+    ],
+    "identical_cifs": false,
+    "median_delta_s": -0.1,
+    "all_same_sign": true,
+    "on_med_s": 4.314,
+    "off_med_s": 4.414,
+    "aiclk_med_kept": 1306,
+    "load1_max_kept": 1.65,
+    "structure": {
+      "ca_rmsd_all": 0.5625,
+      "ca_rmsd_copy1": 0.1292,
+      "ca_rmsd_copy2": 0.5838
+    }
+  }
+}
