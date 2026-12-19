@@ -38,6 +38,10 @@ ap.add_argument("--no-time", action="store_true")
 ap.add_argument("--ln", action="store_true", help="LayerNorm breakdown arms instead of --attr's")
 ap.add_argument("--lnfid", action="store_true", help="per-stage LayerNorm fidelity arms, each graded for equality")
 ap.add_argument("--mmred", action="store_true", help="LayerNorm row reductions as matmuls (LN_MMRED), graded vs f64")
+ap.add_argument("--wdtype", default="bfloat16", choices=["bfloat16", "bfloat8_b"],
+                help="weight dtype the Transition uploads. At c_z 320 bf16 splits the hidden width into "
+                     "4 chunks and bfp8 into 2, with the same x and z traffic, so it is the axis that "
+                     "separates a per-row-tile relay cost from a bandwidth-bound one")
 ap.add_argument("--out")
 A = ap.parse_args()
 
@@ -56,7 +60,7 @@ sd = {"norm.weight": 1 + 0.1 * torch.randn(C, generator=g), "norm.bias": 0.1 * t
       "fc1.weight": torch.randn(H, C, generator=g) / C ** 0.5, "fc2.weight": torch.randn(H, C, generator=g) / C ** 0.5,
       "fc3.weight": torch.randn(C, H, generator=g) / H ** 0.5}
 sd = {k: v.to(torch.bfloat16).float() for k, v in sd.items()}
-mod = T.Transition(sd, kcfg)
+mod = T.Transition(sd, kcfg, dtype=getattr(ttnn, A.wdtype))
 
 
 def aiclk():
