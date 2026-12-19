@@ -25,13 +25,16 @@ PEAK_GB_S = 512.0                 # p150a GDDR6
 TTNN_OPS = ("matmul", "linear", "layer_norm", "add", "add_", "mul", "mul_", "sigmoid", "permute",
             "transpose", "reshape", "to_memory_config", "sharded_to_interleaved",
             "interleaved_to_sharded", "concat", "slice", "pad", "repeat", "typecast", "clone",
-            "copy", "softmax", "sum", "mean", "experimental",
-            # The diffusion sampler captures one step and replays it 199 times, so without these
-            # its whole cost sits OUTSIDE every op the instrument knows and reads as unexplained.
-            # Charging them is what separates "the step is expensive" from "dispatch is".
-            # They carry no tensor arguments, so they contribute time and calls but no GB/s.
-            "execute_trace", "begin_trace_capture", "end_trace_capture",
-            "copy_host_to_device_tensor")
+            "copy", "softmax", "sum", "mean", "experimental")
+# DO NOT add the trace calls to TTNN_OPS. Charging an op means syncing the device around it, and
+# `sub_wrap` syncs in its `finally`, so wrapping `begin_trace_capture` synchronises while a capture
+# region is OPEN. On .33 at 06:43Z that hung four chips at once:
+#   TT_THROW: TIMEOUT: device timeout, potential hang detected, the device is unrecoverable
+#   TT_FATAL: Terminate cannot be used with tracing
+# and left the box unable to enumerate ("Read 0xffffffff over PCIe ID 8"). The sampler's replay
+# therefore CANNOT be charged by this instrument at all; its cost is read as the family total
+# minus the charged ops, which is what pass 52 does. An op-level split of a captured step needs
+# the tt-metal device profiler, not a python wrapper.
 TT_BIO_MODULES = ("tt_bio.pair_mm", "tt_bio.col_mix", "tt_bio.outer_residual", "tt_bio.pair_ln",
                   "tt_bio.back_ln", "tt_bio.pair_swiglu_ws", "tt_bio.bmm_res")
 ELEM = {"BFLOAT16": 2.0, "FLOAT32": 4.0, "UINT32": 4.0, "INT32": 4.0, "UINT16": 2.0,
