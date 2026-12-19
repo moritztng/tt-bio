@@ -89,8 +89,17 @@ def main():
             if sync:
                 ttnn.synchronize_device(dev)
             t0 = time.perf_counter()
+            prof = None
+            if name == os.environ.get("STL_PROFILE_FIRST") and name not in rec:
+                import cProfile
+                prof = cProfile.Profile(); prof.enable()
             r = fn(*args, **kw)
             th = time.perf_counter() - t0
+            if prof is not None:
+                import io, pstats
+                prof.disable(); buf = io.StringIO()
+                pstats.Stats(prof, stream=buf).sort_stats("tottime").print_stats(25)
+                print(f"[stl-prof] {name} first call {th:.3f} s\n{buf.getvalue()}", flush=True)
             if sync:
                 ttnn.synchronize_device(dev)
             ts = time.perf_counter() - t0
