@@ -809,6 +809,23 @@ model: ESMFold2 CA-lDDT -0.0009 [-0.0051, +0.0019], ESMFold2-Fast -0.0014 [-0.00
 0.54 A and 0.58 A against 1.85 A and 1.64 A between seeds. At 512 residues on p150a it takes 1.68 s off ESMFold2 and
 0.96 s off ESMFold2-Fast, 2.3 s off ESMFold2-Fast at 1024.
 
+Blackhole `--fast` adds a further ten-lever group (`_BH_FAST_EXTRA`) that normal mode does not take: the
+pair SwiGLU sigmoid from a 3-segment lookup and its silu on the packer thread (`ws_lut2`, `ws_psilu`),
+the HiFi2 triangle-multiplication einsum and bfp8 T1 gather (`trimul_bres_hifi2`, `trimul_t1b8`,
+`trimul_t1b8_il16`), T2 packer-thread sigmoid and LUT2 gate sigmoid (`trimul_t2_psig`, `trimul_sig_lut2`),
+a flat confidence read (`ef2_conf_flat`), and on-device draws for the initial pair state and per-loop LM
+dropout (`ef2_dev_pair_state`, `ef2_dev_lm_dropout`). On p150a at 512 residues (1350 MHz in-fold, A-B-B-A
+warm median of 4), the five newest additions (`ef2_dev_pair_state`, `ef2_dev_lm_dropout`, `ef2_conf_flat`,
+`trimul_t2_psig`, `trimul_sig_lut2`) take ESMFold2-Fast `--fast` from 5.45 to 4.76 s (1.145x) and
+ESMFold2 `--fast` from 8.30 to 7.63 s (1.088x). Graded as a stack on the fast bar, 11 complexes x 5 seeds
+x 5 samples on each of two accuracy sets: 512-token set pLDDT +0.0012 [-0.0030, +0.0057] (bar 0.03),
+same-seed pose median 1.970 A against a 3.057 A seed floor; full set pLDDT -0.0043 [-0.0082, -0.0001],
+pose median 1.317 A against a 1.516 A floor, DockQ +0.0020, CA-lDDT +0.0013, docking 30/55 in both arms.
+Normal mode does not take this group: the Blackhole fast group failed the normal bar on both sets
+(512-token pose median 2.487 A against 1.859 A; full-set pLDDT -0.0089, CI [-0.0130, -0.0049], bar 0.005),
+and two repair subsets failed four more legs. The fast bar is a flat 0.03 on pLDDT while the normal bar is
+0.005 with a CI test, so the same perturbation clears one and not the other.
+
 **Accuracy: moves, inside the fast bar.** On 11 complexes x 4 seeds on Blackhole, ESMFold2-Fast
 `--fast` against the same mode without the stack: CA-lDDT -0.0000 [-0.0003, +0.0002], TM-score
 +0.0013, docking success 24/44 in both arms. ESMFold2 with the stack in normal mode clears the fast
@@ -1042,7 +1059,7 @@ AICLK median 1262-1293 MHz sampled during the folds).
 `dit_sparse_a2t` is no longer on by default: on some cropped 512-token inputs it collapses the fold (pLDDT 0.90 to
 0.41), so Blackhole runs the dense atom-to-token projections until it is fixed. It stays available by name.
 A single fold (one diffusion sample at a time) keeps more of the token transformer on chip between programs: the
-four per-layer activations and the gated-residual output stay in L1 on an 8x8 grid (`dit_gres_m2`, `dit_act_l1_tok`),
+four per-layer activations and the gated-residual output stay in L1 (`dit_gres_m2`, `dit_act_l1_tok`), the attention output projection and fused SwiGLU transition (`fc12g` + `b_to_a` + gated residual) run L1-resident on 96 cores (`dit_gres_96`, `dit_fc12g_b2a_96`),
 and the three AdaLN conditioning streams are projected straight into L1 eight layers at a time (`dit_cond_l1_b1`).
 Same bits (one CIF digest across 16 folds, and across both arms at 256, 768 and 1024 tokens), taking 0.14 s off a
 512-token fold (4.72 to 4.55 s median over 8 interleaved pairs, AICLK 1294-1328 MHz sampled during the folds).

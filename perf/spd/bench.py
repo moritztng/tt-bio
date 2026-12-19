@@ -81,6 +81,13 @@ ap.add_argument("--share", type=int, default=None,
                 help="host thread share (runtime.host_thread_cap_env). Default: one share per TT chip on the host, "
                      "the way serving runs a worker per chip, so concurrent rows on one box do not contend. 0 = all")
 ap.add_argument("--samples", type=int, default=5)
+ap.add_argument("--max-parallel-samples", dest="mps", type=int, default=None,
+                help="cap on how many diffusion samples share one device denoise call (the engine "
+                     "CLI's --max_parallel_samples; unset = the shipped default 5). A rate cell on "
+                     "the sample axis has to set it or the batch it names is not the batch that ran: "
+                     "at --samples 16 the shipped cap folds 4 chunks of 4, and the device-resident "
+                     "EDM rollout (lever edm_device, which needs the whole multiplicity in one chunk) "
+                     "never fires.")
 ap.add_argument("--recycles", type=int, default=None,
                 help="Protenix-v2: 10. Other models: the engine's own default unless given")
 ap.add_argument("--bc2", type=Path, default=Path("~/bcx_shipped/bc2").expanduser(),
@@ -119,6 +126,7 @@ def _reach():
     if t1 is not None and any(t1.T1_STATS):
         out["trimul_t1"] = list(t1.T1_STATS)
         out["trimul_t1_why"] = dict(t1.T1_WHY)
+        out["trimul_t1_ws"] = list(t1.T1_WS_STATS)
     return out
 
 
@@ -419,6 +427,7 @@ M._dispatch_run = _grab; M._dispatch_to_controller = _grab
 AF2IG = a.model == "af2ig"
 argv = ["predict", str(INPUTS[0][1]), "--model", a.model,
         *([] if AF2IG else ["--diffusion_samples", str(a.samples)]),
+        *(["--max_parallel_samples", str(a.mps)] if (a.mps is not None and not AF2IG) else []),
         *(["--recycling_steps", str(a.recycles)] if a.recycles is not None else []),
         "--accelerator", "tenstorrent", "--output_format", "cif",
         *([] if AF2IG else ["--msa_dir", str(a.data / "msa"), "--msa_cache_only"]), "--out_dir", str(a.out / "cli")]

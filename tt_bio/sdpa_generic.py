@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import os
 import re
+from functools import lru_cache
 from pathlib import Path
 
 import ttnn
@@ -591,6 +592,7 @@ def qkv_fused_kernel_dir(frame=False) -> Path:
     return d
 
 
+@lru_cache(maxsize=None)
 def box_split(B: int, H: int, Q: int, cores: int):
     """(q chunks on the busiest core, per-core boxes) spreading B x H x Q (batch, head, q chunk) units over `cores`.
 
@@ -601,6 +603,9 @@ def box_split(B: int, H: int, Q: int, cores: int):
     Wormhole's 72 cores the runs above cannot split q (t starts at 9 > 8) and fall back to whole heads, 16 units a
     core, where 5-sample x 1-head x 2-chunk cuboids give 10. A box is `(b, b_end, h, h_end, q, q_end)`, the kernels'
     own runtime ranges, so each row's arithmetic is unchanged."""
+    # Memoised: a pure function of four small ints returning an immutable tuple, and every caller only
+    # reads it. On the shipped traced path this runs ~0.03 s/fold (91,728 calls, cProfile on .33 chip
+    # 14), so this is cleanup with no perf claim; untraced folds walk the search on every SDPA enqueue.
     best = None
     for t in range(max(1, -(-B * H * Q // cores)), H * Q + 1):
         if t >= Q:
