@@ -4,6 +4,12 @@
 # bucket is NOT (28VJ pLDDT 0.602762 -> 0.595695) and it pads real compute. So price them apart on the
 # SHIPPED path (cache clear left on), six served targets, A/B/B/A, one lock hold, one process a leg.
 set -u
+# One copy only: the fleet tick relaunches this lane whenever it cannot see a process carrying
+# it, and an ssh that fails (a rebooting box) looks exactly like that, so a second copy is a
+# question of when, not if. flock makes the duplicate exit instead of interleaving legs into
+# one abba.log.
+exec 9>/tmp/bxf-of3-atomvsmsa.lock
+flock -n 9 || { echo "another copy holds the lane lock $(date -u +%FT%TZ)" >&2; exit 0; }
 WT=/home/ttuser/.coworker/wt/bxf-of3
 PY=/home/ttuser/tt-bio-dev/env/bin/python3
 cd "$WT" || exit 3
