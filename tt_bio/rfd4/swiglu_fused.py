@@ -511,8 +511,69 @@ def _unfused_packed(xg):
     return out
 
 
+def _fc_mm_gate_plan(x, w12, ckc):
+    """`(cfg, grid, ckc, rfd4_sfpu, gate_group)` for pairwise-interleaved `mm_gate.gated` on `Transition`, or None.
+
+    Uses fp32 DEST + single-pass `rfd4_swiglu_fwd_f32_tile` (RNE bf16) so numerics match `swiglu_packed`
+    unless `tok_min_mm_f16` opts into bf16 accumulation (`gate_group=4`, 8 DEST slots). Block sizes are chosen
+    for minimal padding under `n_align=2` (`layout_pair`)."""
+    from .. import mm_gate as _MG
+    from ..tenstorrent import lever as _lever
+    if (x.layout != ttnn.TILE_LAYOUT or w12.layout != ttnn.TILE_LAYOUT
+            or x.is_sharded() or w12.is_sharded() or len(w12.shape) != 2):
+        return None
+    if x.dtype != ttnn.bfloat16 or w12.dtype not in (ttnn.bfloat16, ttnn.bfloat8_b):
+        return None
+    x_ps = [int(d) for d in x.padded_shape]
+    w_ps = [int(d) for d in w12.padded_shape]
+    if [int(d) for d in x.shape] != x_ps or [int(d) for d in w12.shape] != w_ps:
+        return None
+    rows = x.volume() // x_ps[-1]
+    n2 = w_ps[-1]
+    kt = w_ps[0] // TILE
+    if rows % TILE or kt <= 0 or n2 % (2 * TILE):
+        return None
+    gs = x.device().compute_with_storage_grid_size()
+    grid = (int(gs.x), int(gs.y))
+    lay = _MG.layout_pair(rows, n2, grid)
+    if lay is None:
+        return None
+    _, nt_core, mt_core = lay
+    # Default: fp32 DEST + exact single-pass RFD4 SwiGLU SFPU (parity-preserving).
+    # `tok_min_mm_f16` stays opt-in only via explicit probe; keep fp32 acc here so Rg does not drift.
+    fp32_acc = bool(getattr(ckc, "fp32_dest_acc_en", True))
+    dmax = 4 if fp32_acc else 8
+    mb = 8 if mt_core >= 8 else (4 if mt_core >= 4 else max(1, mt_core))
+    # Largest even N_block <= 10 dividing nt_core (or 8) so partial N-block waste is minimal.
+    nb = next((b for b in (10, 8, 6, 4, 2) if nt_core % b == 0), 8 if nt_core >= 8 else 4)
+    kb = 8 if (gx := grid[0] * grid[1]) > 80 and kt % 8 == 0 else (4 if kt % 4 == 0 else 2)
+    # Legal sub-block tiling (mb, nb) within DEST capacity.
+    sh, sw = 1, 1
+    for h in range(min(mb, dmax), 0, -1):
+        if mb % h:
+            continue
+        for w in range(min(nb, dmax // h), 0, -1):
+            if nb % w == 0 and h * w > sh * sw:
+                sh, sw = h, w
+    rfd4_sfpu = fp32_acc
+    gate_group = 2 if fp32_acc else 4
+    return (mb, kb, nb, sh, sw), grid, ckc, rfd4_sfpu, gate_group
+
+
 def init_transition_weights(mod, inner: int, wd) -> None:
-    """Attach either packed `fc_xg` (`[D, 2*H]`) or split `(fc_x, fc_g)` to `Transition`."""
+    """Attach pairwise `fc_mm_gate`, packed `fc_xg` (`[D, 2*H]`), or split `(fc_x, fc_g)` to `Transition`."""
+    from ..tenstorrent import lever as _lever
+    if _lever("tok_fc_mm_gate") and not ops.taping() and packed_w12_eligible(mod.dtype, inner):
+        from .. import mm_gate as _MG
+        # mm_gate computes silu(x @ W1) * (x @ W2); Transition computes a * silu(g) where a = w[:inner], g = w[inner:].
+        def _interleave(w):
+            return _MG.interleave(w[inner:].t().contiguous(), w[:inner].t().contiguous(), TILE)
+        mod.fc_mm_gate = mod.torch_to_tt("swish_linear.0.weight", transform=_interleave, dtype=wd)
+        mod.fc_xg = None
+        mod.fc_x = None
+        mod.fc_g = None
+        return
+    mod.fc_mm_gate = None
     if packed_w12_eligible(mod.dtype, inner):
         mod.fc_xg = mod.torch_to_tt("swish_linear.0.weight", transform=lambda w: w.t(), dtype=wd)
         mod.fc_x = None
@@ -524,8 +585,20 @@ def init_transition_weights(mod, inner: int, wd) -> None:
 
 
 def transition_hidden(mod, x, gate_fuse_taped: bool, mul_silu_fn):
-    """Compute SwiGLU hidden activation `h` for `Transition` (packed W12 or split fallback)."""
+    """Compute SwiGLU hidden activation `h` for `Transition` (mm_gate, packed W12, or split fallback)."""
     c = mod.wckc
+    if getattr(mod, "fc_mm_gate", None) is not None and not ops.taping():
+        plan = _fc_mm_gate_plan(x, mod.fc_mm_gate, c)
+        if plan is not None:
+            from .. import mm_gate as _MG
+            cfg, grid, ckc, rfd4_sfpu, gate_group = plan
+            out = _MG.gated(
+                x, mod.fc_mm_gate, cfg, ckc, grid, out_dtype=mod.dtype,
+                pair_interleave=True, rfd4_sfpu=rfd4_sfpu, gate_group=gate_group,
+            )
+            if out is not None:
+                return out
+        raise RuntimeError("tok_fc_mm_gate: mm_gate.gated declined a Transition call with pairwise weight")
     if getattr(mod, "fc_xg", None) is not None:
         xg = mod._lin(x, mod.fc_xg, dtype=mod.dtype, compute_kernel_config=c)
         h = swiglu_packed(xg)
