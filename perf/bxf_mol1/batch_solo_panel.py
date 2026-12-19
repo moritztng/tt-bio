@@ -116,6 +116,12 @@ def main() -> int:
         return p
 
     def fold(tag: str, names: list[str], want: str):
+        """Fold this set and return {label: coords} for the target asked for.
+
+        A run at --samples S writes `<want>.cif` (the ranked top, what a user gets) beside one
+        `<want>_sample_k.cif` per diffusion sample. Comparing sample k of one arm against sample k
+        of the other is the apples-to-apples read, because ranking can reorder between arms.
+        """
         d = work / tag
         (d / "out").mkdir(parents=True, exist_ok=True)
         paths = [stage(n, d / "in") for n in names]
@@ -123,10 +129,15 @@ def main() -> int:
         state.predict_many(paths, dict(cfg0, struct_dir=str(d / "out"), job_id=tag))
         wall = round(time.perf_counter() - t0, 3)
         outs = sorted((d / "out").rglob("*.cif"))
-        hit = [f for f in outs if want.lower() in f.name.lower()]
-        if len(hit) != 1:
-            raise RuntimeError(f"cannot tell which of {[f.name for f in outs]} is {want}")
-        return read_cif_atoms(hit[0])[0], wall, [f.name for f in outs]
+        by_name = {f.name: f for f in outs}
+        got = {}
+        for label, fname in [("top", f"{want}.cif"),
+                             *[(f"s{k}", f"{want}_sample_{k}.cif") for k in range(a.samples)]]:
+            if fname in by_name:
+                got[label] = read_cif_atoms(by_name[fname])[0]
+        if "top" not in got:
+            raise RuntimeError(f"no {want}.cif among {sorted(by_name)}")
+        return got, wall, sorted(by_name)
 
     rec = {"tree": str(tree), "model": a.model, "fast": a.fast, "levers_spec": a.levers,
            "width": a.width, "samples": a.samples, "seed": a.seed, "kill_bar_A": 0.60,
@@ -139,21 +150,28 @@ def main() -> int:
         mates = [m for m in a.pool if m != name][:a.width - 1]
         r = {"target": name, "mates": mates}
         try:
-            xs, r["solo_wall_s"], _ = fold(f"solo_{name}", [name], name)
-            xb, r["batch_wall_s"], r["batch_files"] = fold(f"batch_{name}", [name] + mates, name)
-            r["n_atom"] = [int(xs.shape[0]), int(xb.shape[0])]
-            r["digest"] = [hashlib.sha256(xs.numpy().tobytes()).hexdigest()[:16],
-                           hashlib.sha256(xb.numpy().tobytes()).hexdigest()[:16]]
-            if xs.shape != xb.shape:
-                r["verdict"], r["why"] = "FAIL", "atom counts differ between the two arms"
-            else:
+            solo, r["solo_wall_s"], _ = fold(f"solo_{name}", [name], name)
+            batch, r["batch_wall_s"], r["batch_files"] = fold(f"batch_{name}", [name] + mates, name)
+            r["per_structure"] = {}
+            for label in solo:
+                xs, xb = solo[label], batch.get(label)
+                if xb is None or xs.shape != xb.shape:
+                    r["per_structure"][label] = {"verdict": "FAIL", "why": "missing or different atom count"}
+                    continue
                 d = (xs - xb).norm(dim=-1)
-                r["max_dev_A"] = float(d.max())
-                r["mean_dev_A"] = float(d.mean())
-                r["aligned_rmsd_A"] = float(kabsch_rmsd(xs.float(), xb.float()))
-                r["bit_exact"] = r["digest"][0] == r["digest"][1]
-                r["verdict"] = "PASS" if r["aligned_rmsd_A"] <= 0.60 else "OVER-BAR"
-                r["finite"] = bool(torch.isfinite(xs).all() and torch.isfinite(xb).all())
+                r["per_structure"][label] = {
+                    "aligned_rmsd_A": float(kabsch_rmsd(xs.float(), xb.float())),
+                    "max_dev_A": float(d.max()), "mean_dev_A": float(d.mean()),
+                    "n_atom": int(xs.shape[0]),
+                    "digest": [hashlib.sha256(x.numpy().tobytes()).hexdigest()[:16] for x in (xs, xb)],
+                    "finite": bool(torch.isfinite(xs).all() and torch.isfinite(xb).all())}
+            per = [v for v in r["per_structure"].values() if "aligned_rmsd_A" in v]
+            r["worst_aligned_rmsd_A"] = max(v["aligned_rmsd_A"] for v in per) if per else None
+            r["bit_exact"] = all(v["digest"][0] == v["digest"][1] for v in per) if per else False
+            if len(per) != len(r["per_structure"]):
+                r["verdict"] = "FAIL"
+            else:
+                r["verdict"] = "PASS" if r["worst_aligned_rmsd_A"] <= 0.60 else "OVER-BAR"
         except Exception as e:  # a target that crashes is a result, not the end of the run
             import traceback
             r["verdict"] = "ERROR"
