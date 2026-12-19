@@ -1,0 +1,67 @@
+"""tt_bio.host_prefetch: the one host-prefetch mechanism and its per-model hook table.
+
+No card. The hook table is pinned (LAW 1219u): adding or dropping a model from the prefetch is a
+decision the bxf-hostlap census made per model, not a side effect of an edit."""
+from pathlib import Path
+
+import pytest
+import torch
+
+from tt_bio import host_prefetch
+from tt_bio.worker import _prefetch_hook
+
+
+def test_hook_table_is_the_census_verdict():
+    for m in ("mol1", "protenix-v1", "protenix-v2"):
+        assert _prefetch_hook(m) == "tt_bio.worker:protenix_host_inputs"
+    for m in ("opendde", "opendde-abag", "opendde-v2"):
+        assert _prefetch_hook(m) == "tt_bio.worker:opendde_host_inputs"
+    # measured too small to pay (state/bxf/HOSTLAP.md): 0.026 s and 0.09 s/design
+    for m in ("esmfold2-fast", "esmfold2", "rfd4-proteina", "boltz2", None):
+        assert _prefetch_hook(m) is None
+
+
+def test_hooks_resolve_to_the_inline_functions():
+    from tt_bio import worker
+    assert host_prefetch.resolve("tt_bio.worker:protenix_host_inputs") is worker.protenix_host_inputs
+    assert host_prefetch.resolve("tt_bio.worker:opendde_host_inputs") is worker.opendde_host_inputs
+
+
+def echo_hook(path: Path, cfg: dict, **kw):
+    if cfg.get("boom"):
+        raise RuntimeError("boom")
+    g = torch.Generator().manual_seed(int(cfg["seed"]))
+    return {"name": path.name, "x": torch.randn(64, 32, generator=g)}, [cfg["seed"]]
+
+
+HOOK = f"{__name__}:echo_hook"
+
+
+@pytest.fixture
+def pool():
+    p = host_prefetch.HostPrefetch(threads=1)
+    yield p
+    p.close()
+
+
+def test_round_trip_is_the_inline_result(pool, tmp_path):
+    pool.submit("j1", HOOK, tmp_path / "a.yaml", {"seed": 7})
+    out = pool.take("j1", HOOK, timeout=120)
+    ref = echo_hook(tmp_path / "a.yaml", {"seed": 7})
+    assert out[0]["name"] == "a.yaml" and out[1] == [7]
+    assert torch.equal(out[0]["x"], ref[0]["x"])
+
+
+def test_miss_failure_and_wrong_hook_fall_back(pool, tmp_path):
+    assert pool.take("never", HOOK) is None                  # not submitted
+    pool.submit("bad", HOOK, tmp_path / "b.yaml", {"seed": 1, "boom": True})
+    assert pool.take("bad", HOOK, timeout=120) is None        # raised in the child
+    pool.submit("j2", HOOK, tmp_path / "c.yaml", {"seed": 2})
+    assert pool.take("j2", "tt_bio.worker:opendde_host_inputs") is None   # built by another hook
+
+
+def test_disabled_by_env(monkeypatch):
+    monkeypatch.setenv("TT_BIO_PREFETCH", "0")
+    assert not host_prefetch.enabled()
+    monkeypatch.delenv("TT_BIO_PREFETCH")
+    assert host_prefetch.enabled()

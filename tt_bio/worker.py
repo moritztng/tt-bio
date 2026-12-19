@@ -1305,6 +1305,154 @@ def openfold3_device_fold(model, host: "OpenFold3HostInputs", *, sampling_steps:
         distogram=bool(distogram))
 
 
+def protenix_host_inputs(path: Path, cfg: dict[str, Any]):
+    """Sequences -> (optional per-chain MSA) -> model-ready features for one target.
+    Shared by the single and batched protenix entry points, and the host-prefetch hook for the
+    whole family (Mol-1, Protenix-v1/v2): module level and touching no worker state, so the prefetch
+    child runs exactly this code for the lease's next job (tt_bio.host_prefetch)."""
+    from tt_bio.esmfold2 import report_progress
+    from tt_bio.main import _read_bio_bonds, _read_bio_chains, _read_mol1_constraints
+    from tt_bio.protenix_data import build_complex_features
+
+    model = cfg.get("model", "protenix-v2")
+    conditions = _read_mol1_constraints(path)
+    if conditions and model != "mol1":
+        raise RuntimeError(f"site / contact / exclusion constraints are Mol-1-constraint's; {model} has no "
+                           "conditioner. Use --model mol1.")
+    chains = _read_bio_chains(path)
+    if not chains:
+        raise RuntimeError("no protein/nucleic-acid sequences")
+    check_capabilities(path, chains, model,
+                       output_format=cfg.get("output_format"))
+    bonds = _read_bio_bonds(path, chains)   # covalent bonds + ring closures -> token_bonds
+    msa_dir = Path(cfg["msa_dir"])
+    # An input staged from upstream Protenix/Mol-1 JSON carries its paired and unpaired alignments in a
+    # sidecar. A chain that has them is not searched, as upstream does not; the rest are, as upstream does.
+    from tt_bio.protenix_json import sidecar
+    side = sidecar(path)
+    left = _left_to_search(path, chains)
+
+    search_msas(path, left, cfg, report_progress)
+    chain_specs = _build_chain_specs(chains, msa_dir, cfg, protein_only=True)
+    paired_a3ms = _paired_a3ms(path, chains, msa_dir, cfg) if _protein(left) else None
+
+    report_progress("prep")
+    # `templates:` -> real template features. The template embedder is always on for
+    # protenix-v2 and opendde (a 2-block pairformer stack), and until now it only ever
+    # saw dummy_template_features, so a template in the input reached the validator and
+    # then nothing.
+    tmpl_map = _template_map(path, model, chains, cfg["template_structures"])
+    tmpl_dir = cfg.get("template_structures")
+    if tmpl_map:
+        _prefetch_template_structures(tmpl_map, Path(tmpl_dir))
+    feats = build_complex_features(chain_specs, mol_dir=cfg.get("mol_dir"),
+                                   chain_ids=[cid for cid, _s, _sp, _mt, _mods in chains], bonds=bonds,
+                                   paired_a3ms=paired_a3ms,
+                                   modifications=[mods for *_x, mods in chains],
+                                   templates=[tmpl_map.get(cid) for cid, *_r in chains],
+                                   template_dir=tmpl_dir,
+                                   conformer_table=_conformer_table(cfg.get("conformer_table")),
+                                   constraints=conditions)
+    # A JSON input's MSA features are built exactly as upstream builds them, from the sidecar alignments
+    # plus the searched ones for chains it left out. Ordinary YAML/FASTA inputs have no sidecar.
+    feats.update(_sidecar_msa_features(side, feats, chains, chain_specs, paired_a3ms, cfg))
+    if side:
+        # its templates too: templatesPath hits under --use_template, upstream's empty set otherwise
+        from tt_bio import protenix_templates_json as ptj
+        feats.update(ptj.features_from_sidecar(feats, chains, side, bool(cfg.get("use_template"))))
+    return feats, chains, chain_specs
+
+
+def opendde_host_inputs(path: Path, cfg: dict[str, Any]):
+    """One OpenDDE-family target's host inputs: chains -> MSA -> features (+ OpenDDE v2's reduced
+    identities and distance constraint), as (feats, chains, chain_specs, bonds). Lifted verbatim out
+    of `_fold_opendde`; module level and touching no worker state, so it is also the host-prefetch
+    hook (tt_bio.host_prefetch) and a prefetched job runs exactly this code."""
+    from tt_bio.esmfold2 import report_progress
+    from tt_bio.main import _read_bio_bonds, _read_bio_chains
+    from tt_bio.protenix_data import build_complex_features
+
+    model = cfg.get("model", "opendde")
+    chains = _read_bio_chains(path)
+    if not chains:
+        raise RuntimeError("no protein sequences")
+    check_capabilities(path, chains, model,
+                       output_format=cfg.get("output_format"))
+    bonds = _read_bio_bonds(path, chains)   # covalent bonds + ring closures -> token_bonds
+    msa_dir = Path(cfg["msa_dir"])
+    # An upstream JSON input's own alignments (its sidecar) are used and never searched, as in Protenix-v2.
+    from tt_bio.protenix_json import sidecar
+    side = sidecar(path)
+    left = _left_to_search(path, chains)
+
+    search_msas(path, left, cfg, report_progress)
+    chain_specs = _build_chain_specs(chains, msa_dir, cfg, protein_only=False)
+
+    # --msa_cache_only: the cache is the only source, so a miss is an error. Without this
+    # _resolve_a3m_text returns None for an uncached chain and the fold quietly proceeds
+    # single-sequence for it -- a large, invisible accuracy loss in a benchmark run.
+    if cfg.get("msa_cache_only"):
+        todo = {c[0] for c in left}
+        uncached = [cid for (cid, _s, _sp, mt, _mo), (_q, a3m, _m)
+                    in zip(chains, chain_specs) if mt == "protein" and not a3m and cid in todo]
+        if uncached:
+            raise RuntimeError(
+                f"--msa_cache_only: no cached a3m in {msa_dir} for protein chain(s) "
+                f"{uncached}. Folding them single-sequence would silently change MSA "
+                "depth; search them first, or drop --msa_cache_only.")
+
+    paired_a3ms = _paired_a3ms(path, chains, msa_dir, cfg) if _protein(left) else None
+
+    report_progress("prep")
+    # `templates:` -> real template features. The template embedder is always on for
+    # protenix-v2 and opendde (a 2-block pairformer stack), and until now it only ever
+    # saw dummy_template_features, so a template in the input reached the validator and
+    # then nothing.
+    tmpl_map = _template_map(path, model, chains, cfg["template_structures"])
+    tmpl_dir = cfg.get("template_structures")
+    if tmpl_map:
+        _prefetch_template_structures(tmpl_map, Path(tmpl_dir))
+    feats = build_complex_features(chain_specs, mol_dir=cfg.get("mol_dir"),
+                                   chain_ids=[cid for cid, _s, _sp, _mt, _mods in chains],
+                                   bonds=bonds, paired_a3ms=paired_a3ms,
+                                   modifications=[mods for *_x, mods in chains],
+                                   templates=[tmpl_map.get(cid) for cid, *_r in chains],
+                                   template_dir=tmpl_dir, template_all_gap=(model == "opendde-v2"),
+                                   conformer_table=_conformer_table(cfg.get("conformer_table")))
+    feats.update(_sidecar_msa_features(side, feats, chains, chain_specs, paired_a3ms, cfg))
+    if side and side.get("templates") and cfg.get("use_template"):
+        # the job's templatesPath hits under --use_template; without it upstream OpenDDE keeps its all-gap slots
+        from tt_bio import protenix_templates_json as ptj
+        feats.update(ptj.features_from_sidecar(feats, chains, side, True))
+    if model == "opendde-v2":                      # X / N / DN reduced to backbone, identity hidden
+        from tt_bio.opendde_v2.io import opendde_v2_features
+        opendde_v2_features(feats)
+    # OpenDDE v2's trunk input (tt_bio.opendde_v2.constraint); the earlier checkpoints have no embedder for it.
+    from tt_bio.opendde_v2.io import read_distance_constraint
+    spec = read_distance_constraint(path)
+    if spec is not None:
+        if model != "opendde-v2":
+            raise RuntimeError(f"distance_constraint needs a checkpoint with a constraint embedder (--model opendde-v2); "
+                               f"{model} has none")
+        from tt_bio.opendde_v2.constraint import distance_constraint_feature
+        from tt_bio.tfg.features import entity_groups
+        feats["constraint_feature.distance"] = distance_constraint_feature(spec, feats, chains, entity_groups(path))
+    return feats, chains, chain_specs, bonds
+
+
+def _prefetch_hook(model) -> str | None:
+    """The host-prefetch hook (tt_bio.host_prefetch) for a --model, or None where it has none.
+
+    One mechanism, one table. Mol-1 and OpenDDE v2 are here because the bxf-hostlap census measured
+    their featurisation at 0.5-1.6 s of a ~45 s served fold; ESMFold2-Fast (0.026 s) and
+    RFD4-Proteina (0.09 s per design) measured too small to pay and are deliberately absent."""
+    if model in _protenix_family():
+        return "tt_bio.worker:protenix_host_inputs"
+    if model in ("opendde", "opendde-abag", "opendde-v2"):
+        return "tt_bio.worker:opendde_host_inputs"
+    return None
+
+
 class _WorkerState:
     """Holds the loaded model and per-run helpers."""
 
@@ -1321,6 +1469,12 @@ class _WorkerState:
         self.pfn = None  # progress callback (rebound per run)
         self._ccd = self._tokenizer = self._featurizer = self._mol_dir = None  # Boltz-2, cached
         self._heads: tuple[tuple, dict] = ((), {})  # --head specs and their loaded callables
+        # The one-slot host prefetch: the lease's next job (set by the job loop) and the child
+        # featurising it, keyed by JOB id and never by input content, so a repeated fold of one
+        # input is featurised every time, as a user's distinct targets are.
+        self.upcoming: dict | None = None
+        self._prefetch = None          # tt_bio.host_prefetch.HostPrefetch, built on first use
+        self._prefetch_dirs: dict[str, Path] = {}
         if accelerator == "gpu" and torch.cuda.is_available():
             self.torch_device = torch.device("cuda:0")
         else:
@@ -1334,6 +1488,11 @@ class _WorkerState:
         return self.model is not None and self.config_hash == run_config_hash(cfg)
 
     def reset(self) -> None:
+        if self._prefetch is not None:
+            self._prefetch.close()
+        for d in self._prefetch_dirs.values():
+            shutil.rmtree(d, ignore_errors=True)
+        self.upcoming, self._prefetch, self._prefetch_dirs = None, None, {}
         self.model = None
         self.aff_model = None
         self.prepare = None
@@ -1854,6 +2013,43 @@ class _WorkerState:
         feats = {"record": types.SimpleNamespace(affinity=False)}
         return metrics, None, feats
 
+    def _host_inputs(self, path: Path, cfg: dict[str, Any], build):
+        """This job's host inputs, from the prefetch when it built them and from `build` (the SAME
+        hook function) when it did not or failed; then start featurising the lease's next job.
+
+        The next job starts here, before the fold, because the child seeds a private interpreter
+        and cannot perturb this process's RNG: there is no draw it has to wait behind."""
+        hook = _prefetch_hook(cfg.get("model"))
+        out, job_id = None, cfg.get("job_id")
+        if self._prefetch is not None and hook and job_id:
+            out = self._prefetch.take(job_id, hook)
+        d = self._prefetch_dirs.pop(job_id, None) if job_id else None
+        if d is not None:
+            shutil.rmtree(d, ignore_errors=True)
+        if out is None:
+            out = build(path, cfg)
+        self._prefetch_next(cfg, hook)
+        return out
+
+    def _prefetch_next(self, cfg: dict[str, Any], hook: str | None) -> None:
+        """Hand the lease's next job (`self.upcoming`) to the prefetch child. A job that will not
+        stage here is left alone: its own staging reports the error when its turn comes."""
+        from tt_bio import host_prefetch
+
+        job, self.upcoming = self.upcoming, None
+        if job is None or hook is None or not host_prefetch.enabled():
+            return
+        if self._prefetch is None:
+            self._prefetch = host_prefetch.HostPrefetch()
+        d = Path(tempfile.mkdtemp(prefix=f"tt-bio-pre-{job['id']}-"))
+        try:
+            path = stage_input(job, d / (job.get("name") or f"{job['id']}.yaml"))
+        except Exception:
+            shutil.rmtree(d, ignore_errors=True)
+            return
+        self._prefetch_dirs[job["id"]] = d
+        self._prefetch.submit(job["id"], hook, path, dict(cfg, job_id=job["id"]))
+
     def _fold_opendde(self, path: Path, cfg: dict[str, Any]):
         """OpenDDE protein co-fold: sequence(s) -> (optional per-chain MSA) -> on-device
         structural-token fold -> structure. Rides the SAME MSA stage as Protenix-v2 /
@@ -1867,74 +2063,8 @@ class _WorkerState:
         CIF writing reuse Protenix-v2's machinery verbatim (OpenDDE.fold rides the same
         ConfidenceHead / build_complex_features / _write_protenix_structure)."""
         from tt_bio.esmfold2 import report_progress
-        from tt_bio.main import _read_bio_bonds, _read_bio_chains
-        from tt_bio.protenix_data import build_complex_features
 
-        model = cfg.get("model", "opendde")
-        chains = _read_bio_chains(path)
-        if not chains:
-            raise RuntimeError("no protein sequences")
-        check_capabilities(path, chains, model,
-                           output_format=cfg.get("output_format"))
-        bonds = _read_bio_bonds(path, chains)   # covalent bonds + ring closures -> token_bonds
-        msa_dir = Path(cfg["msa_dir"])
-        # An upstream JSON input's own alignments (its sidecar) are used and never searched, as in Protenix-v2.
-        from tt_bio.protenix_json import sidecar
-        side = sidecar(path)
-        left = _left_to_search(path, chains)
-
-        search_msas(path, left, cfg, report_progress)
-        chain_specs = _build_chain_specs(chains, msa_dir, cfg, protein_only=False)
-
-        # --msa_cache_only: the cache is the only source, so a miss is an error. Without this
-        # _resolve_a3m_text returns None for an uncached chain and the fold quietly proceeds
-        # single-sequence for it -- a large, invisible accuracy loss in a benchmark run.
-        if cfg.get("msa_cache_only"):
-            todo = {c[0] for c in left}
-            uncached = [cid for (cid, _s, _sp, mt, _mo), (_q, a3m, _m)
-                        in zip(chains, chain_specs) if mt == "protein" and not a3m and cid in todo]
-            if uncached:
-                raise RuntimeError(
-                    f"--msa_cache_only: no cached a3m in {msa_dir} for protein chain(s) "
-                    f"{uncached}. Folding them single-sequence would silently change MSA "
-                    "depth; search them first, or drop --msa_cache_only.")
-
-        paired_a3ms = _paired_a3ms(path, chains, msa_dir, cfg) if _protein(left) else None
-
-        report_progress("prep")
-        # `templates:` -> real template features. The template embedder is always on for
-        # protenix-v2 and opendde (a 2-block pairformer stack), and until now it only ever
-        # saw dummy_template_features, so a template in the input reached the validator and
-        # then nothing.
-        tmpl_map = _template_map(path, model, chains, cfg["template_structures"])
-        tmpl_dir = cfg.get("template_structures")
-        if tmpl_map:
-            _prefetch_template_structures(tmpl_map, Path(tmpl_dir))
-        feats = build_complex_features(chain_specs, mol_dir=cfg.get("mol_dir"),
-                                       chain_ids=[cid for cid, _s, _sp, _mt, _mods in chains],
-                                       bonds=bonds, paired_a3ms=paired_a3ms,
-                                       modifications=[mods for *_x, mods in chains],
-                                       templates=[tmpl_map.get(cid) for cid, *_r in chains],
-                                       template_dir=tmpl_dir, template_all_gap=(model == "opendde-v2"),
-                                       conformer_table=_conformer_table(cfg.get("conformer_table")))
-        feats.update(_sidecar_msa_features(side, feats, chains, chain_specs, paired_a3ms, cfg))
-        if side and side.get("templates") and cfg.get("use_template"):
-            # the job's templatesPath hits under --use_template; without it upstream OpenDDE keeps its all-gap slots
-            from tt_bio import protenix_templates_json as ptj
-            feats.update(ptj.features_from_sidecar(feats, chains, side, True))
-        if model == "opendde-v2":                      # X / N / DN reduced to backbone, identity hidden
-            from tt_bio.opendde_v2.io import opendde_v2_features
-            opendde_v2_features(feats)
-        # OpenDDE v2's trunk input (tt_bio.opendde_v2.constraint); the earlier checkpoints have no embedder for it.
-        from tt_bio.opendde_v2.io import read_distance_constraint
-        spec = read_distance_constraint(path)
-        if spec is not None:
-            if model != "opendde-v2":
-                raise RuntimeError(f"distance_constraint needs a checkpoint with a constraint embedder (--model opendde-v2); "
-                                   f"{model} has none")
-            from tt_bio.opendde_v2.constraint import distance_constraint_feature
-            from tt_bio.tfg.features import entity_groups
-            feats["constraint_feature.distance"] = distance_constraint_feature(spec, feats, chains, entity_groups(path))
+        feats, chains, chain_specs, bonds = self._host_inputs(path, cfg, opendde_host_inputs)
 
         # OpenDDE.fold rides the Protenix-v2 trunk + EDM sampler, so the same
         # progress_fn path reports trunk iterations and diffusion steps — no
@@ -1963,59 +2093,8 @@ class _WorkerState:
         return lambda: self._protenix_emit(path, cfg, feats, chains, chain_specs, coords, _conf_list(conf))
 
     def _protenix_inputs(self, path: Path, cfg: dict[str, Any]):
-        """Sequences -> (optional per-chain MSA) -> model-ready features for one target.
-        Shared by the single and batched protenix entry points."""
-        from tt_bio.esmfold2 import report_progress
-        from tt_bio.main import _read_bio_bonds, _read_bio_chains, _read_mol1_constraints
-        from tt_bio.protenix_data import build_complex_features
-
-        model = cfg.get("model", "protenix-v2")
-        conditions = _read_mol1_constraints(path)
-        if conditions and model != "mol1":
-            raise RuntimeError(f"site / contact / exclusion constraints are Mol-1-constraint's; {model} has no "
-                               "conditioner. Use --model mol1.")
-        chains = _read_bio_chains(path)
-        if not chains:
-            raise RuntimeError("no protein/nucleic-acid sequences")
-        check_capabilities(path, chains, model,
-                           output_format=cfg.get("output_format"))
-        bonds = _read_bio_bonds(path, chains)   # covalent bonds + ring closures -> token_bonds
-        msa_dir = Path(cfg["msa_dir"])
-        # An input staged from upstream Protenix/Mol-1 JSON carries its paired and unpaired alignments in a
-        # sidecar. A chain that has them is not searched, as upstream does not; the rest are, as upstream does.
-        from tt_bio.protenix_json import sidecar
-        side = sidecar(path)
-        left = _left_to_search(path, chains)
-
-        search_msas(path, left, cfg, report_progress)
-        chain_specs = _build_chain_specs(chains, msa_dir, cfg, protein_only=True)
-        paired_a3ms = _paired_a3ms(path, chains, msa_dir, cfg) if _protein(left) else None
-
-        report_progress("prep")
-        # `templates:` -> real template features. The template embedder is always on for
-        # protenix-v2 and opendde (a 2-block pairformer stack), and until now it only ever
-        # saw dummy_template_features, so a template in the input reached the validator and
-        # then nothing.
-        tmpl_map = _template_map(path, model, chains, cfg["template_structures"])
-        tmpl_dir = cfg.get("template_structures")
-        if tmpl_map:
-            _prefetch_template_structures(tmpl_map, Path(tmpl_dir))
-        feats = build_complex_features(chain_specs, mol_dir=cfg.get("mol_dir"),
-                                       chain_ids=[cid for cid, _s, _sp, _mt, _mods in chains], bonds=bonds,
-                                       paired_a3ms=paired_a3ms,
-                                       modifications=[mods for *_x, mods in chains],
-                                       templates=[tmpl_map.get(cid) for cid, *_r in chains],
-                                       template_dir=tmpl_dir,
-                                       conformer_table=_conformer_table(cfg.get("conformer_table")),
-                                       constraints=conditions)
-        # A JSON input's MSA features are built exactly as upstream builds them, from the sidecar alignments
-        # plus the searched ones for chains it left out. Ordinary YAML/FASTA inputs have no sidecar.
-        feats.update(_sidecar_msa_features(side, feats, chains, chain_specs, paired_a3ms, cfg))
-        if side:
-            # its templates too: templatesPath hits under --use_template, upstream's empty set otherwise
-            from tt_bio import protenix_templates_json as ptj
-            feats.update(ptj.features_from_sidecar(feats, chains, side, bool(cfg.get("use_template"))))
-        return feats, chains, chain_specs
+        """One target's Protenix-family host inputs (`protenix_host_inputs`). Batched entry point."""
+        return protenix_host_inputs(path, cfg)
 
     def _protenix_emit(self, path: Path, cfg: dict[str, Any], feats, chains, chain_specs,
                        coords, confs):
@@ -2095,7 +2174,7 @@ class _WorkerState:
         block-diagonal MSA via build_complex_features)."""
         from tt_bio.esmfold2 import report_progress
 
-        feats, chains, chain_specs = self._protenix_inputs(path, cfg)
+        feats, chains, chain_specs = self._host_inputs(path, cfg, protenix_host_inputs)
 
         # One shared progress path: report_progress has exactly the progress_fn
         # signature, so hand it straight to the model -- trunk iterations report
@@ -2953,7 +3032,9 @@ def run_worker_loop(
                 continue
 
             host_finish = _finishes_on_host(cfg)
-            for job in jobs:
+            for k, job in enumerate(jobs):
+                # The host prefetch featurises this one while the chip folds the job before it.
+                state.upcoming = jobs[k + 1] if k + 1 < len(jobs) else None
                 # Cleared only on the way OUT of a finished job, deliberately not in a
                 # finally: a finally runs before the exception reaches the handler
                 # below, which would hide the very case this exists to catch.
