@@ -60,7 +60,7 @@ def wrap_rollout(self, x, cond, n_step, draw, progress_fn=None):
     taps["roll_x_in"] = _sha(x[:, :N_real])
     taps["roll_c_l_real"] = _sha(cond["c_l"][:N_real])
     taps["roll_p_lm_real"] = _sha(cond["p_lm"][:nb_real])
-    if cond.get("dit_z") is not None:
+    if cond.get("dit_z") is not None and cond["dit_z"].is_allocated():
         dz = torch.Tensor(ttnn.to_torch(cond["dit_z"])).float()
         Np = int(cond["dit_z"].shape[1])
         NT_r = taps["N_NT_NA_Np"][1] if {model!r} == "mol1" else None
