@@ -154,7 +154,7 @@ def main():
               if getattr(m, s, None) is not None]
     saved_stage = {s: getattr(m, s) for s in stages}
     saved_fold = m.fold
-    saved_emit = state._openfold3_emit
+    saved_emit = getattr(state, "_openfold3_emit", None)   # gone from main by a2df28bb2
 
     def arm():
         for mod, attr, orig in patched:
@@ -162,7 +162,8 @@ def main():
         for s in stages:
             setattr(m, s, bracket(s, saved_stage[s]))
         m.fold = bracket("model.fold", saved_fold)
-        state._openfold3_emit = bracket("_openfold3_emit", saved_emit)
+        if saved_emit is not None:
+            state._openfold3_emit = bracket("_openfold3_emit", saved_emit)
         for x in trunk_parts:
             cls = _Kind if x == "msa_module" else _Timed
             setattr(trunk_obj, x, cls(f"trunk.{x}", saved_part[x]))
@@ -175,7 +176,8 @@ def main():
         for s in stages:
             setattr(m, s, saved_stage[s])
         m.fold = saved_fold
-        state._openfold3_emit = saved_emit
+        if saved_emit is not None:
+            state._openfold3_emit = saved_emit
         for x in trunk_parts:
             setattr(trunk_obj, x, saved_part[x])
         for i, blk, x, orig in blk_parts:
