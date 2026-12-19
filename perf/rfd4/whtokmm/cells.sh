@@ -40,4 +40,21 @@ sweep c2_wide336b4 900 "336 b4 traffic-ranked wide block sweep" \
 sweep c3_sweep336b1 900 "336 b1 narrow + wide sweep" \
   "--batch 1 --n 352 --reps 20 --wide"
 
+# c4: trunk-call ABBA of `tok_mm_wide` (fc_xg + qkvg on the c2 winner (11, 4, 12, 1, 4)) at 336 b4, then the
+# b1 smoke. b1 is mt 11, where no exact entry exists, so its arms must read identical: the smoke shows the
+# lever is inert off its shape and that the trunk still runs there. One cell, two runs, each result written per
+# arm. Asks the question c1/c2 could not: does the standalone -5.67 ms survive a pipelined trunk call?
+cat > "1-rfn-wh-tokmm-c4_ab336.sh" <<CELL
+# rfn-wh-tokmm: G3 tok_mm_wide trunk-call ABBA on wk/rfn-wh-tokmm $SHA, 336 b4 + b1 smoke
+# mem: 40
+# cap: 1500
+[ -f ~/japanfold/env.sh ] && . ~/japanfold/env.sh > /dev/null 2>&1
+R=\$HOME/rfn/rfn-wh-tokmm; T=\$R/trees/t$SHA; P=\$HOME/spd/bat-lever; o=\$R/out/c4_ab336
+[ -f \$o/ok ] && exit 0
+[ -e \$o ] && mv \$o \$o.partial-\$(date +%s); mkdir -p \$o
+E="TT_BIO_CACHE=\$P/cache BOLTZ_CACHE=\$P/cache HF_HOME=\$P/cache/huggingface PYTHONPATH=\$T:\$T/perf python \$T/perf/rfd4/whtokmm/ab.py --weights nvidia/RFD4-Proteina --n 352 --real 336 --depth 3"
+TREE=\$T bash \$R/run_cell.sh \$CHIP \$o/cell 1500 -- bash -c "cd \$o && env \$E --batch 4 --reps 4 --out \$o/b4.json && env \$E --batch 1 --reps 6 --out \$o/b1.json"
+r=\$?; [ \$r = 0 ] && touch \$o/ok; exit \$r
+CELL
+
 chmod +x 1-rfn-wh-tokmm-*.sh
