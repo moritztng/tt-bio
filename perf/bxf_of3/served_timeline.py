@@ -8,7 +8,13 @@ is drained after it), so the stage times add up to the fold wall and the residua
 rather than inferred.
 
   python3 perf/bxf_of3/served_timeline.py --tree $WT --data ~/spd-data \
-      --inputs 28VJ_512,9DBP_512,9HL2_512 [--fast] --out x.json
+      --inputs 28VJ_512,9DBP_512,9HL2_512 [--fast] [--msa-census] --out x.json
+
+`--msa-census` also brackets the MSA module's insides in the bracketed pass: each block's
+outer product mean, pair-weighted averaging, MSA transition and pair stack (`msa.b<i>.<part>`),
+plus the depth-chunk helpers (`msa.depth_chunks`, `msa.update_chunks`), and records whether `m`
+reached the module on the chip or the host (`msa_m_kind`). Nested names overlap their parents;
+read the block parts as a share of `trunk.msa_module`, never as a sum with it.
 """
 import argparse, base64, json, os, sys, tempfile, time
 from pathlib import Path
@@ -31,6 +37,8 @@ def main():
                          "MEASUREMENT of what that clear costs: ttnn 0.68.0's cache hash collides "
                          "with no equality check (tt-metal #45821), so a fold under this flag may "
                          "be wrong, which is why every fold prints its pLDDT.")
+    ap.add_argument("--msa-census", action="store_true",
+                    help="Bracket each MSA module block's parts in the bracketed pass.")
     ap.add_argument("--out", type=Path, required=True)
     a = ap.parse_args()
     tree = a.tree.resolve()
@@ -41,6 +49,7 @@ def main():
     import ttnn
     import tt_bio.tenstorrent as T
     import tt_bio.openfold3_trunk as TR
+    import tt_bio.openfold3_msa_embedder as ME
     import tt_bio.worker as W
     from tt_bio import esmfold2 as _E
     from tt_bio import openfold3_host_prep as HP
@@ -119,11 +128,28 @@ def main():
             continue          # bracketing it would re-arm the clear inside the measured pass
         patched.append((mod, attr, getattr(mod, attr)))
     patched.append((TR, "msa_embed", TR.msa_embed))
+    if a.msa_census:
+        patched += [(ME, "msa_depth_chunks", ME.msa_depth_chunks),
+                    (ME, "msa_update_chunks", ME.msa_update_chunks)]
     m = state.model
     trunk_obj = getattr(m, "trunk", None)
     trunk_parts = [x for x in ("template", "msa_module", "pf_trace", "glue")
                    if getattr(trunk_obj, x, None) is not None] if trunk_obj is not None else []
     saved_part = {x: getattr(trunk_obj, x) for x in trunk_parts}
+    blk_parts = []          # (block, attr, original) for --msa-census
+    if a.msa_census and "msa_module" in saved_part:
+        for i, blk in enumerate(saved_part["msa_module"].blocks):
+            for x in ("opm", "pwa", "msa_transition", "pair_stack"):
+                if getattr(blk, x, None) is not None:
+                    blk_parts.append((i, blk, x, getattr(blk, x)))
+    m_kind = []
+
+    class _Kind(_Timed):
+        """`trunk.msa_module`, timed, noting whether `m` arrived as a host tensor or on the chip."""
+
+        def __call__(self, *a, **kw):
+            m_kind.append(type(a[0]).__name__ if a else "?")
+            return self._call(*a, **kw)
     stages = [s for s in ("input_glue", "trunk", "_gen_rollout", "sampler", "_confidence")
               if getattr(m, s, None) is not None]
     saved_stage = {s: getattr(m, s) for s in stages}
@@ -138,7 +164,10 @@ def main():
         m.fold = bracket("model.fold", saved_fold)
         state._openfold3_emit = bracket("_openfold3_emit", saved_emit)
         for x in trunk_parts:
-            setattr(trunk_obj, x, _Timed(f"trunk.{x}", saved_part[x]))
+            cls = _Kind if x == "msa_module" else _Timed
+            setattr(trunk_obj, x, cls(f"trunk.{x}", saved_part[x]))
+        for i, blk, x, orig in blk_parts:
+            setattr(blk, x, _Timed(f"msa.b{i}.{x}", orig))
 
     def disarm():
         for mod, attr, orig in patched:
@@ -149,6 +178,8 @@ def main():
         state._openfold3_emit = saved_emit
         for x in trunk_parts:
             setattr(trunk_obj, x, saved_part[x])
+        for i, blk, x, orig in blk_parts:
+            setattr(blk, x, orig)
 
     out = {"tree": str(tree), "no_cache_clear": bool(a.no_cache_clear), "fast": a.fast, "samples": a.samples, "inputs": names,
            "host": os.uname().nodename, "card": os.environ.get("TT_VISIBLE_DEVICES"),
@@ -159,7 +190,7 @@ def main():
         folds = []
         with clocksample.during(period=1.0) as clk:
             for n in names:
-                rec.clear()
+                rec.clear(); m_kind.clear()
                 job = {"id": f"{tag}-{n}", "name": f"{n}.yaml",
                        "input_b64": base64.b64encode((a.data / "inputs" / f"{n}.yaml").read_bytes()).decode()}
                 d = Path(tempfile.mkdtemp(prefix=f"of3-stl-{job['id']}-", dir=work)); (d / "out").mkdir()
@@ -198,6 +229,8 @@ def main():
                     conf = {}
                 row = {"job": n, "wall_s": round(wall, 3), "stage_input_s": round(stage_s, 3),
                        "shape": shapes.get(n, {}), "conf": conf, "stages": st}
+                if m_kind:
+                    row["msa_m_kind"] = sorted(set(m_kind))
                 if armed:
                     top = ("openfold3_host_inputs", "openfold3_device_fold", "_openfold3_emit")
                     named = sum(st[k]["synced_s"] for k in top if k in st)
