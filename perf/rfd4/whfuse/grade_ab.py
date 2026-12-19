@@ -46,15 +46,21 @@ def load_leg(d: pathlib.Path) -> dict | None:
     by_seed = {int(r["seed"]): r for r in warm}
     # One record per seed: a restarted cell can log a seed twice, and the second reading is the one on disk.
     warm = [by_seed[s] for s in sorted(by_seed)]
-    des_pd = [r["design_s"] / r["designs"] for r in warm]
-    wall_pd = [r["wall_s"] / r["designs"] for r in warm]
-    clks = [r["aiclk_mhz"] for r in warm if r.get("aiclk_mhz") is not None]
-    cmins = [r["aiclk_min_mhz"] for r in warm if r.get("aiclk_min_mhz") is not None]
+    # A batch run.py marked `discard` (host contention, chunked DRAM, work mismatch) is a structure but not a
+    # timing: it stays in by_seed for the digest and CIF checks and is kept out of every mean below.
+    discards = {int(r["seed"]): r["discard"] for r in warm if r.get("discard")}
+    timed = [r for r in warm if not r.get("discard")]
+    des_pd = [r["design_s"] / r["designs"] for r in timed]
+    wall_pd = [r["wall_s"] / r["designs"] for r in timed]
+    clks = [r["aiclk_mhz"] for r in timed if r.get("aiclk_mhz") is not None]
+    cmins = [r["aiclk_min_mhz"] for r in timed if r.get("aiclk_min_mhz") is not None]
     return {
         "done": (d / "done").exists(),
         "chip": str(chip) if chip is not None else None,
-        "n_batches": len(warm),
-        "n_designs": sum(int(r["designs"]) for r in warm),
+        "n_batches": len(timed),
+        "n_discarded": len(discards),
+        "discards": discards,
+        "n_designs": sum(int(r["designs"]) for r in timed),
         "seeds": sorted(by_seed),
         "design_s_per_design": [round(x, 4) for x in des_pd],
         "wall_s_per_design": [round(x, 4) for x in wall_pd],
@@ -133,8 +139,12 @@ def main():
     ap.add_argument("--out", type=pathlib.Path)
     a = ap.parse_args()
 
+    # Parts are whatever cand-<part>/base-<part> pairs exist on disk, so a second counterbalanced round
+    # (c, d) extends both the ABBA timing and the graded population without renaming anything.
+    parts = sorted({d.name.split("-", 1)[1] for d in a.dir.glob("cand-*") if d.is_dir()}
+                   & {d.name.split("-", 1)[1] for d in a.dir.glob("base-*") if d.is_dir()})
     legs = {}
-    for name in ("cand-a", "base-a", "bitexact-a", "base-b", "cand-b"):
+    for name in [n for p in parts for n in (f"cand-{p}", f"base-{p}")] + ["bitexact-a"]:
         info = load_leg(a.dir / name)
         if info is not None:
             legs[name] = info
@@ -172,7 +182,7 @@ def main():
 
     # Counterbalanced ABBA timing summary
     pairs = []
-    for part in ("a", "b"):
+    for part in parts:
         c, b = legs.get(f"cand-{part}"), legs.get(f"base-{part}")
         if c and b and c["design_s_mean"] and b["design_s_mean"]:
             pairs.append({
@@ -215,7 +225,7 @@ def main():
     if a.grade and pairs:
         tt_cifs, ref_cifs, rows = [], [], []
         designed = targets = None
-        for part in ("a", "b"):
+        for part in parts:
             c, b = legs.get(f"cand-{part}"), legs.get(f"base-{part}")
             if not (c and b):
                 continue

@@ -29,7 +29,9 @@ def resume(out: pathlib.Path, seed: int, batches: int, batch: int) -> tuple[int,
             except ValueError:  # a line half written when the cell was killed
                 continue
             if rec.get("kind") == "warm" and rec.get("phase") == "measure" and rec.get("designs") == batch:
-                logged.add(int(rec["seed"]))
+                # A discarded batch (contention, clock, chunked DRAM) is not data: the next attempt redoes that seed.
+                if not rec.get("discard"):
+                    logged.add(int(rec["seed"]))
 
     # A seed counts as banked only with both halves on disk: every CIF of the batch, and the timing record.
     k = 0
@@ -42,7 +44,10 @@ def resume(out: pathlib.Path, seed: int, batches: int, batch: int) -> tuple[int,
 
     for s in range(seed + 10 + k, seed + 10 + batches):
         shutil.rmtree(b / f"measure-s{s}", ignore_errors=True)
-    shutil.rmtree(b / f"compile-s{seed + k}", ignore_errors=True)
+    # run.py compiles at width 1 AND at the measured width, both on the bare seed, so the compile output of a killed
+    # attempt sits under every b*/ it touched, not just b{batch}: clear them all or the retry dies on b1's leftover.
+    for d in out.glob(f"b*/compile-s{seed + k}"):
+        shutil.rmtree(d, ignore_errors=True)
     return seed + k, batches - k
 
 
