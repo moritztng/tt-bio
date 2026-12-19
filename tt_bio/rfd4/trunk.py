@@ -1602,7 +1602,13 @@ SDPA_FILL = True
 #: chip at 1000 MHz. 35 paired seeds, binder grade PASS on all five oracle-free columns, designed-chain CA RMSD
 #: median 2.73 A against a two-seed floor of 27.28 A, ratio 0.100 against a 0.5 kill line (state/rfd4-3x.md).
 #: `mask_at_mix_z8` is in both Wormhole sets: `--fast` has carried it since the 620-token grade below, and normal
-#: takes it on the 336 b4 structural grade (state/rfn/WH-TAIL2.md). With `mask_at_mix` it lets a padded call
+#: takes it on the 336 b4 structural grade (state/rfn/WH-TAIL2.md, state/rfn/whtail2/abz_grade.json): 336 real
+#: tokens in the 352 bucket at batch 4, counterbalanced ABBA on .108 at AICLK median 1000 MHz, 16.465 -> 15.679 s
+#: a design (-0.786 s, 1.0501x, every cand cell 15.64-15.70 against every base cell 16.43-16.50), official
+#: quality.py n=32 binder grade PASS (Rg KS d=0.125 p=0.9669 with a median delta of 0.148 A inside the 0.617 A
+#: seed floor, ca_bond_outlier p=0.609, ca_clash p=1.0, 0 nonfinite, 32/32 unique both arms), designed-chain CA
+#: RMSD median 5.498 A against a 28.035 A seed floor, ratio 0.196 against the 0.5 kill line, 32/32 under.
+#: With `mask_at_mix` it lets a padded call
 #: carry the bfloat8_b pair stream that `pair_bfp8z` otherwise gives an unpadded call only. 620 real tokens in the
 #: 640 bucket:
 #: whole design 82.923 -> 78.404 s (-4.52 s, 5.45 %), WH paired A/B back to back on one Galaxy chip
