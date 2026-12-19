@@ -13010,6 +13010,9 @@ class TriangleMultiplication(Module):
                         # `a` is transposed iff it was not left for the matmul to transpose.
                         a_chunk = ttnn.multiply_(
                             a_chunk, mask_moved(perm_a == (0, 3, 2, 1) and not defer_a))
+                        if x8(out_mc):
+                            b_chunk = ttnn.multiply_(
+                                b_chunk, mask_moved(perm_b == (0, 3, 2, 1) and not defer_b))
                     _st = (branch, "defer" if (defer_a or defer_b) else "keep")
                     TRIMUL_MM_TRANSPOSE_STATS[_st] = TRIMUL_MM_TRANSPOSE_STATS.get(_st, 0) + 1
                     # `trimul_bres`: b[c] resident in L1, every operand read from DRAM once (bmm_res),

@@ -1490,6 +1490,21 @@ class RelPosEncoding(TorchWrapper):
         return self._to_torch(out)
 
 
+def _pad_atom_inputs(atom_feats, ref_pos, ref_space_uid, atom_mask, tok_idx):
+    """Pad atom-axis inputs to `_bounded_rows(N)` so InputsEmbedder and StructureHead share one shape."""
+    N = int(ref_pos.shape[1])
+    Na = _bounded_rows(N)
+    if Na > N:
+        p = Na - N
+        pv = _pad_poison()
+        atom_feats = F.pad(atom_feats, (0, 0, 0, p), value=pv)
+        ref_pos = F.pad(ref_pos, (0, 0, 0, p), value=pv)
+        ref_space_uid = F.pad(ref_space_uid, (0, p))
+        atom_mask = F.pad(atom_mask, (0, p), value=False)
+        tok_idx = F.pad(tok_idx, (0, p), value=0)
+    return Na, atom_feats, ref_pos, ref_space_uid, atom_mask, tok_idx
+
+
 class InputsEmbedder(TorchWrapper):
     """Atom encoder (no coords) -> concat [a, aatype, profile, deletion_mean] = s_inputs [B,L,451]."""
 
@@ -1508,9 +1523,11 @@ class InputsEmbedder(TorchWrapper):
             ref_pos, ref_charge.unsqueeze(-1), atom_mask.unsqueeze(-1).float(),
             ref_element, ref_atom_name_chars.reshape(B, N, -1),
         ], dim=-1)
+        Na, atom_feats, ref_pos, ref_space_uid, atom_mask, atom_to_token = _pad_atom_inputs(
+            atom_feats, ref_pos, ref_space_uid, atom_mask, atom_to_token)
         cos, sin = build_3d_rope_tables(ref_pos, ref_space_uid, 32, **ATOM_ROPE)
         band = swa_band(atom_mask, 64, self._from_torch, self.tt_device)
-        valid = atom_mask.reshape(1, N, 1).float()
+        valid = atom_mask.reshape(1, Na, 1).float()
         # The atom-to-token mean runs at the token bucket: the extra tokens own no atom and are cut on the host.
         oh = F.one_hot(atom_to_token[0].long(), L + pad_amount(L, PAD_MULTIPLE)).float() * atom_mask[0].float()[:, None]
         scatter_m = (oh / oh.sum(0).clamp(min=1)).t().unsqueeze(0)
@@ -2202,21 +2219,14 @@ class StructureHead(TorchWrapper):
         # maps to a pad token, so the atom side never reads one; the token DiT must not attend to them (key_mask).
         dmm = self.module
         B, N, L = ref_pos.shape[0], ref_pos.shape[1], s_inputs.shape[1]
-        Na = _bounded_rows(N)
         ref_mask_orig = ref_mask
         ft = self._from_torch
         atom_feats = torch.cat([
             ref_pos, ref_charge.unsqueeze(-1), ref_mask.unsqueeze(-1).float(),
             ref_element, ref_atom_name_chars.reshape(B, N, -1),
         ], dim=-1)
-        if Na > N:
-            p = Na - N
-            pv = _pad_poison()
-            atom_feats = F.pad(atom_feats, (0, 0, 0, p), value=pv)
-            ref_pos = F.pad(ref_pos, (0, 0, 0, p), value=pv)
-            ref_space_uid = F.pad(ref_space_uid, (0, p))
-            ref_mask = F.pad(ref_mask, (0, p), value=False)
-            tok_idx = F.pad(tok_idx, (0, p), value=0)
+        Na, atom_feats, ref_pos, ref_space_uid, ref_mask, tok_idx = _pad_atom_inputs(
+            atom_feats, ref_pos, ref_space_uid, ref_mask, tok_idx)
         cos, sin = build_3d_rope_tables(ref_pos, ref_space_uid, 32, **ATOM_ROPE)
         band = swa_band(ref_mask, 64, ft, self.tt_device)
         valid = ref_mask.reshape(1, Na, 1).float()
