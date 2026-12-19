@@ -93,13 +93,36 @@ def main():
             if name == os.environ.get("STL_PROFILE_FIRST") and name not in rec:
                 import cProfile
                 prof = cProfile.Profile(); prof.enable()
-            r = fn(*args, **kw)
+                ops_t, saved_ops = [], {}
+                for op in ("reshape", "permute", "matmul", "linear", "multiply_", "concat", "transpose",
+                           "layer_norm", "softmax", "add_", "typecast", "to_layout"):
+                    f0 = getattr(ttnn, op, None)
+                    if f0 is None:
+                        continue
+                    saved_ops[op] = f0
+
+                    def tw(*aa, _f=f0, _op=op, **kk):
+                        ttnn.synchronize_device(dev); t1 = time.perf_counter()
+                        rr = _f(*aa, **kk); th1 = time.perf_counter() - t1
+                        ttnn.synchronize_device(dev)
+                        shp = [tuple(x.shape) for x in aa[:2] if hasattr(x, "shape")]
+                        ops_t.append((_op, round(th1, 4), round(time.perf_counter() - t1, 4), shp))
+                        return rr
+                    setattr(ttnn, op, tw)
+            try:
+                r = fn(*args, **kw)
+            finally:
+                if prof is not None:
+                    for op, f0 in saved_ops.items():
+                        setattr(ttnn, op, f0)
             th = time.perf_counter() - t0
             if prof is not None:
                 import io, pstats
                 prof.disable(); buf = io.StringIO()
                 pstats.Stats(prof, stream=buf).sort_stats("tottime").print_stats(25)
                 print(f"[stl-prof] {name} first call {th:.3f} s\n{buf.getvalue()}", flush=True)
+                for row_ in sorted(ops_t, key=lambda x: -x[2])[:12]:
+                    print(f"[stl-op] {name} {row_}", flush=True)
             if sync:
                 ttnn.synchronize_device(dev)
             ts = time.perf_counter() - t0
