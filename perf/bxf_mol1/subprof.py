@@ -44,7 +44,8 @@ def main():
     ap.add_argument("--fast", action="store_true")
     ap.add_argument("--levers", default="")
     ap.add_argument("--families", default="pairformer_320,pairmixer_448",
-                    help="comma list of block families to charge sub-ops for (others stay family-level)")
+                    help="comma list of block families to charge sub-ops for (others stay family-level); "
+                         "known: pairformer_320, pairmixer_448, msa, tpl, conf_448")
     a = ap.parse_args()
 
     tree = Path(__file__).resolve().parents[2]
@@ -216,9 +217,26 @@ def main():
             pl.triangle_attention_start = fam_wrap(f"{prefix}.triatt_start", pl.triangle_attention_start)
             pl.triangle_attention_end = fam_wrap(f"{prefix}.triatt_end", pl.triangle_attention_end)
         pl.transition_z = fam_wrap(f"{prefix}.trans_z", pl.transition_z)
+        if pl.transform_s:
+            pl.attention_pair_bias = fam_wrap(f"{prefix}.apb", pl.attention_pair_bias)
+            pl.transition_s = fam_wrap(f"{prefix}.trans_s", pl.transition_s)
 
+    # Every family census.py can charge, so --families reaches all of them. Charging only the two
+    # trunk groups left 6.69 s of a 39.9 s Mol-1 fold (msa, tpl, conf_448, apb, trans_s: 16.8 %)
+    # with no sub-op split and therefore no roof, and a run asking for those families came back
+    # with n_subops 0 and looked like a result (state/bxf/MOL1.md 4x, 5f).
+    for pl in m.trunk.TPL:
+        wrap_pl("tpl", pl)
+    for i, (opm, pwa, tm, pl) in enumerate(m.trunk.MSA):
+        opm_w = fam_wrap("msa.opm", opm)
+        pwa_w = fam_wrap("msa.pwa", pwa) if pwa is not None else None
+        tm_w = fam_wrap("msa.trans_m", tm) if tm is not None else None
+        wrap_pl("msa", pl)
+        m.trunk.MSA[i] = (opm_w, pwa_w, tm_w, pl)
     for pl in m.trunk.PF.blocks:
         wrap_pl("pairmixer_448" if pl.triangle_attention_start is None else "pairformer_320", pl)
+    for pl in m.confidence_head.pf.blocks:
+        wrap_pl("conf_448", pl)
 
     sub_run = run_timed("subop_warm")
 

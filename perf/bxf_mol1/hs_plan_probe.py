@@ -26,11 +26,12 @@ for c_z in (320, 448):
     kt = ct = c_z // 32
     nh = 4 * c_z // 32
     for dt, name in ((ttnn.bfloat16, "bf16"), (ttnn.bfloat8_b, "bfp8")):
-        sizes = W.hidden_chunks(nh) if hasattr(W, "hidden_chunks") else None
+        sizes = W.hidden_chunks(kt, nh, ct, dt)
         print(f"\nc_z={c_z} kt={kt} hidden_tiles={nh} weights={name}")
         if sizes:
             print("  chunk sizes:", sizes)
-        for h in (nh, nh // 2, nh // 4, nh // 8):
+        cands = sorted({nh, nh // 2, nh // 4, nh // 8, *sizes})
+        for h in cands:
             if h <= 0:
                 continue
             plan = W._hs_plan(kt, h, ct, dt)
