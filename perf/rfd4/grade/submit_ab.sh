@@ -39,13 +39,17 @@
 # BLEV=<lever string> gives the base arm a TT_BIO_LEVERS of its own; unset, the base arm runs the tree's defaults.
 # ONLY=L or ONLY=B runs one arm in the cell (no pair, so no timing claim).
 # CHIPS="<n ...>" pins the cell to those chips (the pool's `# chips:` line); unset, it takes the next lent chip.
+# R=<dir under ~ on the box> overrides the out root (default spd/$ROW). PENDING=<local dir> writes the cells there
+# instead of queueing them, for a row whose own promoter feeds a one-slot lend:
+#   tmw / tmwb  rfn/rfn-wh-tokmm/trees/t9c5cbb596f "--batch 4" +tok_mm_wide ROW=rfn-wh-tokmm R=rfn/rfn-wh-tokmm/grade
+#   QNAME=16-1-rfn-wh-tokmm-grade PENDING=~/.coworker/artifacts/rfn-wh-tokmm/pending (rfn-wh-tokmm, D-rfn-252 item 3)
 # A sub-run is idempotent as in submit_wh.sh: it is skipped on `done`, else starts from an empty dir.
 set -eu
 larm=$1 barm=$2 tree=$3 width=$4 lev=$5
 BOX=${BOX:-ubuntu@172.16.102.108}
 ROW=${ROW:-rfn-grade2}
 QNAME=${QNAME:-1-rfn-a-grade2}
-R=spd/$ROW
+R=${R:-spd/$ROW}
 CACHE=${CACHE:-/home/ubuntu/spd/bat-lever/cache}
 SPEC=${SPEC:-/home/ubuntu/spd/rfn-grade/trees/t00d10f67a9/perf/dsfix/fixtures/rfd4_S336.yaml}
 REF=$SPEC
@@ -89,6 +93,9 @@ ${ONLY:+: }one $first
 ${ONLY:+: }one $second
 ${ONLY:+one $ONLY}
 CELL
+  if [ -n "${PENDING:-}" ]; then
+    mv /tmp/$ROW-$name.sh "$PENDING/$QNAME-$name.sh"; echo "pending $PENDING/$QNAME-$name.sh"; continue
+  fi
   scp -q /tmp/$ROW-$name.sh $BOX:/tmp/
   ssh -o BatchMode=yes $BOX "mv /tmp/$ROW-$name.sh ~/spd/pool/queue/$QNAME-$name.sh"
   echo "queued $QNAME-$name.sh"
