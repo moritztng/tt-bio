@@ -25,7 +25,13 @@ PEAK_GB_S = 512.0                 # p150a GDDR6
 TTNN_OPS = ("matmul", "linear", "layer_norm", "add", "add_", "mul", "mul_", "sigmoid", "permute",
             "transpose", "reshape", "to_memory_config", "sharded_to_interleaved",
             "interleaved_to_sharded", "concat", "slice", "pad", "repeat", "typecast", "clone",
-            "copy", "softmax", "sum", "mean", "experimental")
+            "copy", "softmax", "sum", "mean", "experimental",
+            # The diffusion sampler captures one step and replays it 199 times, so without these
+            # its whole cost sits OUTSIDE every op the instrument knows and reads as unexplained.
+            # Charging them is what separates "the step is expensive" from "dispatch is".
+            # They carry no tensor arguments, so they contribute time and calls but no GB/s.
+            "execute_trace", "begin_trace_capture", "end_trace_capture",
+            "copy_host_to_device_tensor")
 TT_BIO_MODULES = ("tt_bio.pair_mm", "tt_bio.col_mix", "tt_bio.outer_residual", "tt_bio.pair_ln",
                   "tt_bio.back_ln", "tt_bio.pair_swiglu_ws", "tt_bio.bmm_res")
 ELEM = {"BFLOAT16": 2.0, "FLOAT32": 4.0, "UINT32": 4.0, "INT32": 4.0, "UINT16": 2.0,

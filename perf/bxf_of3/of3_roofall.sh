@@ -30,7 +30,7 @@ g=$(bash $GUARD 2>&1 | grep FOREIGN | grep -v "user=ttuser cwd=/home/ttuser/bxf/
 [ -n "$g" ] && { echo "$(date -u +%FT%TZ) STOP foreign: $g" >> "$L"; exit 4; }
 # Law 1219v: a number is only readable beside the wheel it ran on.
 echo "$(date -u +%FT%TZ) chip $CHIP $MODE in=$IN tree $(git rev-parse --short HEAD) py=$PY" >> "$L"
-$PY -c "import ttnn,hashlib,os;p=os.path.join(os.path.dirname(ttnn.__file__),'_ttnn.so');print('ttnn',ttnn.__version__,hashlib.md5(open(p,'rb').read()).hexdigest()[:8])" >> "$L" 2>&1
+$PY -c "import ttnn,hashlib,os;p=os.path.join(os.path.dirname(ttnn.__file__),'_ttnn.so');print('ttnn',getattr(ttnn,'__version__','?'),hashlib.md5(open(p,'rb').read()).hexdigest()[:8])" >> "$L" 2>&1
 timeout 3600 $PY perf/bxf_of3/msa_roofline.py --tree "$WT" --data /home/ttuser/bxf/spd-data \
   $F --inputs "$IN" --out "$O/$MODE-c$CHIP.json" > "$O/$MODE-c$CHIP.out" 2>&1
 rc=$?
