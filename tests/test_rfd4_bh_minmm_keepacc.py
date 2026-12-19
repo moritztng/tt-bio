@@ -45,10 +45,15 @@ def test_the_shape_wormhole_never_routed_is_the_one_that_carries_the_win():
     assert (24, 12) in BH and (24, 12) in KEEP
 
 
-def test_both_env_gates_default_off():
-    """Blackhole defaults must not carry either half until a grade says so."""
-    assert trunk._TOK_MIN_MM_USE_BH is False
-    assert trunk._TOK_MIN_MM_BH_KEEPACC_ON is False
+def test_the_blackhole_default_is_the_graded_half_not_the_failed_one():
+    """Grade 2 failed the f16-accumulation table, Grade 4 passed keepacc, so keepacc is what ships.
+
+    Both gates default on: a Blackhole grid takes a Blackhole table (`TT_BIO_TOK_MIN_MM_BH=0`
+    returns to the Wormhole blocks) and that table is the keepacc one, so the graded-NO f16 half
+    is reachable only by asking for it with `TT_BIO_TOK_MIN_MM_BH_KEEPACC=0`.
+    """
+    assert trunk._TOK_MIN_MM_USE_BH is True
+    assert trunk._TOK_MIN_MM_BH_KEEPACC_ON is True
 
 
 # --- DEST capacity: the half of the table that is not free to keep ------------------------------
@@ -100,11 +105,21 @@ def test_dest_subblock_is_maximal():
 
 
 def test_every_dispatched_entry_ends_on_a_legal_sub_block():
-    """Guard for a future table entry, applied the way `_tok_min_mm_linear` applies it."""
+    """Guard for a future table entry, applied the way `_tok_min_mm_linear` applies it.
+
+    A sub-block is legal when it tiles the block and fits DEST. `(24, 72)` on the f16 table is
+    why the repair cannot be `sh * sw > cap` alone: it is blocked `N_block=6, subblock_w=4`,
+    which fits DEST at area 8 and still does not tile the block. RFD4 never dispatches that
+    shape (it packs qkvg, `(24, 96)`), so it only ever cost a test.
+    """
     for tbl in (BH, TBL):
         for key, spec in tbl.items():
             mb, _, nb, sh, sw, f16 = spec
-            cap = 8 if f16 else 4
-            if sh * sw > cap:
-                sh, sw = trunk._dest_subblock(min(sh, mb), min(sw, nb), cap)
-            assert sh * sw <= cap and mb % sh == 0 and nb % sw == 0, key
+            for mb_eff in (mb, 4, 2):  # `mt < mb` takes the short-M fallback
+                if mb_eff > mb:
+                    continue
+                cap = 8 if f16 else 4
+                h, w = sh, sw
+                if h * w > cap or mb_eff % h or nb % w:
+                    h, w = trunk._dest_subblock(mb_eff, nb, cap)
+                assert h * w <= cap and mb_eff % h == 0 and nb % w == 0, (key, mb_eff)

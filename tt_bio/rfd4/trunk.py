@@ -378,9 +378,14 @@ _TOK_MIN_MM_BH_KEEPACC = {
 #: fp32-accumulation overrides above.
 _TOK_MIN_MM_BH_KEEPACC_TBL = {**_TOK_MIN_MM_WH, **_TOK_MIN_MM_BH_KEEPACC}
 
-_TOK_MIN_MM_USE_BH = env_flag("TT_BIO_TOK_MIN_MM_BH", False)
-#: Use the BH blocks without the f16-accumulation half (see `_TOK_MIN_MM_BH_KEEPACC`).
-_TOK_MIN_MM_BH_KEEPACC_ON = env_flag("TT_BIO_TOK_MIN_MM_BH_KEEPACC", False)
+#: Take a Blackhole-specific block table at all. On by default since Grade 4; `TT_BIO_TOK_MIN_MM_BH=0`
+#: puts Blackhole back on the Wormhole blocks.
+_TOK_MIN_MM_USE_BH = env_flag("TT_BIO_TOK_MIN_MM_BH", True)
+#: Which Blackhole table: the measured fp32-accumulation overrides (default) or the f16-accumulation
+#: one, which is a graded NO (Grade 2, `Rg` KS p=0.0038 at 128) and stays for measurement only.
+#: keepacc is worth +1.90 % at 128 b128 l64 (Run 12, one-cell ABBA) and passed Grade 4 against the
+#: shippable arm (n=64, 5 metrics, `Rg` d=0.156 p=0.413, inside the arm's own seed-split envelope).
+_TOK_MIN_MM_BH_KEEPACC_ON = env_flag("TT_BIO_TOK_MIN_MM_BH_KEEPACC", True)
 
 
 def _dest_subblock(h_tiles: int, w_tiles: int, cap: int) -> tuple[int, int]:
@@ -444,11 +449,6 @@ def _tok_min_mm_linear(mod, x, w, bias=None, dtype=None, **kw):
     mb, kb, nb, sh, sw, allow_f16 = spec
     if mt < mb:
         mb = 4 if mt >= 4 else 2
-        sh = min(sh, mb)
-    if mb < sh:
-        sh = mb
-    if nb < sw:
-        sw = nb
     ckc = kw.get("compute_kernel_config", mod.compute_kernel_config)
     if use_f16 and allow_f16 and getattr(ckc, "fp32_dest_acc_en", True):
         ckc = type(ckc)(
@@ -457,11 +457,13 @@ def _tok_min_mm_linear(mod, x, w, bias=None, dtype=None, **kw):
             fp32_dest_acc_en=False,
             packer_l1_acc=ckc.packer_l1_acc,
         )
-    # The block table is measured per shape; DEST capacity is a property of the accumulation
-    # precision this call ends up with, so the sub-block is clamped after that is decided.
+    # The block table is measured per shape, but a sub-block is only legal if it tiles the block
+    # and fits DEST, and DEST capacity is a property of the accumulation precision this call ends
+    # up with. So the one repair runs here, after that precision is decided and after `mb` has
+    # taken the short-`M` fallback above.
     cap = 4 if getattr(ckc, "fp32_dest_acc_en", True) else 8
-    if sh * sw > cap:
-        sh, sw = _dest_subblock(min(sh, mb), min(sw, nb), cap)
+    if sh * sw > cap or mb % sh or nb % sw:
+        sh, sw = _dest_subblock(mb, nb, cap)
     key = (mb, kb, nb, sh, sw, gx, gy)
     cfg = _TOK_MIN_MM_CFG_CACHE.get(key)
     if cfg is None:
