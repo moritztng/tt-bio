@@ -287,11 +287,12 @@ def run_micro(dev, batch: int = 4, n: int = 352, real: int = 336):
 def run_site_cost(dev, weights: str, n: int = 352, real: int = 336, batch: int = 4, depth: int = 3, reps: int = 2):
     from tt_bio import tenstorrent as T
     from tt_bio.rfd4 import attn_fused, rope_qkv_fused, swiglu_fused, trunk as TR
-    from tt_bio.rfd4.weights import load_state_dict
+    from tt_bio.rfd4 import engine as E, network as N
     from perf.rfd4.e2e.site_cost import Doubler, install
 
-    state, cfg = load_state_dict(weights)
-    state_nn = {k[3:]: v for k, v in state.items() if k.startswith("nn.")}
+    state, config = N.load_checkpoint(E._resolve_weights(weights))
+    cfg = config["nn"]
+    state_nn = {k: v.float() for k, v in N._sub(state, "nn.").items()}
     del state
 
     os.environ.pop("TT_BIO_LEVERS", None)
@@ -468,8 +469,7 @@ def main():
     args = p.parse_args()
 
     from tt_bio import tenstorrent as T
-    T.init()
-    dev = T.device()
+    dev = T.get_device(trace="rfd4")
     try:
         res = {}
         print("[1/3] micro 336 b4...", flush=True)

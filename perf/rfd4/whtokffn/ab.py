@@ -86,11 +86,14 @@ def main():
     args = p.parse_args()
 
     from tt_bio import tenstorrent as T
+    from tt_bio.rfd4 import engine as E
+    from tt_bio.rfd4 import network as N
     from tt_bio.rfd4 import trunk as TR
-    from tt_bio.rfd4.weights import load_state_dict
 
-    state, cfg = load_state_dict(args.weights)
-    state_nn = {k[3:]: v for k, v in state.items() if k.startswith("nn.")}
+    dev = T.get_device(trace="rfd4")
+    state, config = N.load_checkpoint(E._resolve_weights(args.weights))
+    cfg = config["nn"]
+    state_nn = {k: v.float() for k, v in N._sub(state, "nn.").items()}
     del state
 
     g = torch.Generator().manual_seed(0)
@@ -105,8 +108,6 @@ def main():
     z0 = z0 * (mc[:, :, None] * mc[:, None, :])
     c0 = [c * mc for c in c0]
 
-    T.init()
-    dev = T.device()
     results = {"shape": {"n": args.n, "real": args.real, "batch": args.batch, "depth": args.depth}, "arms": {}}
     base_s = None
     base_ms = None
@@ -182,7 +183,9 @@ def main():
                     if hasattr(t, "is_allocated") and t.is_allocated():
                         ttnn.deallocate(t)
                 _free_trunk(trunk, dev)
-        Path(args.out).write_text(json.dumps(results, indent=2) + "\n")
+                # Written per arm, not once at the end: a cell killed at its cap (kernel JIT on a new
+                # arm can be minutes) otherwise loses every arm that already measured cleanly.
+                Path(args.out).write_text(json.dumps(results, indent=2) + "\n")
     finally:
         os.environ.pop("TT_BIO_LEVERS", None)
         T.cleanup()
