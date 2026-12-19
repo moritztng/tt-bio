@@ -338,6 +338,16 @@ _TOK_MIN_MM_WH = {
     (8, 48): (4, 4, 6, 2, 2, True),     # adaln_pk (256 -> 1536) fallback when tok_cond_bcast off
 }
 
+# `tok_mm_wide`: exact-shape (mt, kt, nt) blocks, consulted before `_TOK_MIN_MM_WH`. A minimal_matmul block reads
+# its full-K in0 rows and in1 columns from DRAM, so fewer, larger blocks move less data even at a lower core fill:
+# fc_xg's (4, 4, 8) moves 93 MB a call and (11, 4, 12) 55 MB. K_block is unchanged, so every output tile sums K
+# in the same order and the result is bit-identical. Standalone at 336 b4 on one WH chip, AICLK 1000 MHz
+# (state/rfn/WH-TOKMM.md): fc_xg 382.5 -> 307.1 us, qkvg 229.0 -> 169.4 us. trans_dn and out keep their blocks.
+_TOK_MIN_MM_WH_EXACT = {
+    (44, 24, 192): (11, 4, 12, 1, 4, True),   # fc_xg 1408 x 768 x 6144 (336 b4)
+    (44, 24, 96): (11, 4, 12, 1, 4, True),    # qkvg 1408 x 768 x 3072 (336 b4)
+}
+
 
 def _tok_min_mm_linear(mod, x, w, bias=None, dtype=None, **kw):
     """Run an untaped WH token-track linear on `minimal_matmul` for measured shapes, or return None."""
@@ -373,7 +383,8 @@ def _tok_min_mm_linear(mod, x, w, bias=None, dtype=None, **kw):
     gx, gy = int(g.x), int(g.y)
     if gx > 8:
         return None
-    spec = _TOK_MIN_MM_WH.get((kt, nt))
+    spec = _TOK_MIN_MM_WH_EXACT.get((mt, kt, nt)) if lever("tok_mm_wide") else None
+    spec = spec or _TOK_MIN_MM_WH.get((kt, nt))
     if spec is None:
         return None
     mb, kb, nb, sh, sw, allow_f16 = spec
