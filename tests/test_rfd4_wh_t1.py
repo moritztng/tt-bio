@@ -53,10 +53,10 @@ def test_t1_cb_plan_nogb_xn8_ln_batch_fits_wh_l1():
                           plan=(1, 8), ln_batch=4, no_gb=1, t1_lnf=1, xn8=True)
     assert b_in < 0.85 * wh_l1
 
-    # tri_out (stats=True): no_gb=2 shrinks both c_16 and c_17 to 1 tile
+    # tri_out (stats=True): folded gamma drops the gamma/beta CBs (c_8, c_9) and shrinks tmp (c_17) to 1 tile
     bf_s, f32_s = TT.t1_cb_plan(12, 16, 12, "gather", nb=8, il=8, w8=True, split=True, b8=True, fg=True,
-                                plan=(1, 8), stats=True, ln_batch=2, no_gb=2, t1_lnf=2)
+                                plan=(1, 8), stats=True, ln_batch=2, no_gb=1, t1_lnf=2)
     assert 8 not in {i for i, _ in bf_s} and 9 not in {i for i, _ in bf_s}
-    assert dict(f32_s)[16] == 1 and dict(f32_s)[17] == 1
+    assert dict(f32_s)[17] == 1
     assert TT._t1_ln_batch_mb(2, 8, False, True, False, no_gb=1) == 2
     assert TT._t1_ln_batch_mb(2, 8, False, True, False, no_gb=0) == 0

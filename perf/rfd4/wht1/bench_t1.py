@@ -1,7 +1,7 @@
 """Screen T1 compute & LN levers on Wormhole (exact WH_NORMAL_LEVERS HiFi2 baseline).
 
 Tests 352 b4 and 352 b1, both tri_in (stats=False) and tri_out (stats=True):
-  --stage compute   : trimul_t1_lofi, t1_ln_nogb (1=2-pass, 2=1-pass in-DEST stats), T1_XN8, T1_LN_BATCH, T1_PSIG_NOSTALL
+  --stage compute   : trimul_t1_lofi, t1_ln_nogb, T1_XN8, T1_LN_BATCH, T1_PSIG_NOSTALL
   --stage dataflow  : WFL, Q_ORDER, ZIL, ZPRE, FGD, NB, GATH_WR, B8_IL16, plus ABL stage breakdown on the winner.
 
 Usage:
@@ -17,6 +17,8 @@ ap = argparse.ArgumentParser()
 ap.add_argument("--n", type=int, default=352)
 ap.add_argument("--batches", default="4,1")
 ap.add_argument("--stage", choices=("compute", "dataflow"), default="compute")
+ap.add_argument("--leg", choices=("both", "in", "out"), default="both",
+                help="in = tri_in (computes its own LN stats), out = tri_out (mean/rstd forwarded)")
 ap.add_argument("--reps", type=int, default=10)
 ap.add_argument("--rounds", type=int, default=3)
 ap.add_argument("--base-cfg", default="{}", help="JSON overrides for dataflow/abl base arm")
@@ -127,7 +129,8 @@ for B in batches:
     stats_t = up(torch.cat([mu_f.view(B, n, n // 32, 32), rstd_f.view(B, n, n // 32, 32)], dim=-1),
                  ttnn.float32, ttnn.ROW_MAJOR_LAYOUT)
 
-    for use_stats in (False, True):
+    legs = {"both": (False, True), "in": (False,), "out": (True,)}[A.leg]
+    for use_stats in legs:
         st = stats_t if use_stats else None
         if A.stage == "compute":
             if not use_stats:
@@ -138,24 +141,21 @@ for B in batches:
                     ("lofi_nogb",          {"lofi": True,  "no_gb": 1}),
                     ("lofi_nogb_ns",       {"lofi": True,  "no_gb": 1, "T1_PSIG_NOSTALL": True}),
                     ("lofi_nogb_xn8",      {"lofi": True,  "no_gb": 1, "xn8": True}),
-                    ("lofi_nogb_mb2",      {"lofi": True,  "no_gb": 1, "T1_LN_BATCH": 2}),
-                    ("lofi_nogb_xn8_mb2",  {"lofi": True,  "no_gb": 1, "xn8": True, "T1_LN_BATCH": 2}),
-                    ("lofi_nogb_xn8_mb4",  {"lofi": True,  "no_gb": 1, "xn8": True, "T1_LN_BATCH": 4}),
-                    ("lofi_nogb_xn8_mb4_ns", {"lofi": True, "no_gb": 1, "xn8": True, "T1_LN_BATCH": 4, "T1_PSIG_NOSTALL": True}),
                 ]
+                if B == 1:   # batched LN only fits inside L1 at b1 (b4 352 declines on t1:l1)
+                    ARMS += [
+                        ("lofi_nogb_xn8_mb2", {"lofi": True, "no_gb": 1, "xn8": True, "T1_LN_BATCH": 2}),
+                        ("lofi_nogb_xn8_mb4", {"lofi": True, "no_gb": 1, "xn8": True, "T1_LN_BATCH": 4}),
+                    ]
             else:
                 ARMS = [
                     ("base_h2",            {"lofi": False}),
                     ("lofi",               {"lofi": True}),
-                    ("nogb1",              {"lofi": False, "no_gb": 1}),
-                    ("nogb2",              {"lofi": False, "no_gb": 2}),
-                    ("lofi_nogb1",         {"lofi": True,  "no_gb": 1}),
-                    ("lofi_nogb2",         {"lofi": True,  "no_gb": 2}),
-                    ("lofi_nogb1_xn8",     {"lofi": True,  "no_gb": 1, "xn8": True}),
-                    ("lofi_nogb2_xn8",     {"lofi": True,  "no_gb": 2, "xn8": True}),
-                    ("lofi_nogb1_xn8_mb2", {"lofi": True,  "no_gb": 1, "xn8": True, "T1_LN_BATCH": 2}),
-                    ("lofi_nogb2_xn8_mb2", {"lofi": True,  "no_gb": 2, "xn8": True, "T1_LN_BATCH": 2}),
-                    ("lofi_nogb2_xn8_ns",  {"lofi": True,  "no_gb": 2, "xn8": True, "T1_PSIG_NOSTALL": True}),
+                    ("nogb",               {"lofi": False, "no_gb": 1}),
+                    ("lofi_nogb",          {"lofi": True,  "no_gb": 1}),
+                    ("lofi_nogb_ns",       {"lofi": True,  "no_gb": 1, "T1_PSIG_NOSTALL": True}),
+                    ("lofi_nogb_xn8",      {"lofi": True,  "no_gb": 1, "xn8": True}),
+                    ("lofi_nogb_xn8_mb2",  {"lofi": True,  "no_gb": 1, "xn8": True, "T1_LN_BATCH": 2}),
                 ]
         else:
             bc = json.loads(A.base_cfg)
@@ -230,15 +230,21 @@ for B in batches:
                     rec["parity"][name] = {"error": str(exc)[:200]}
 
             ms = {name: [] for name, _ in ok_arms}
-            with clocksample.during(period=0.5) as clk:
-                for r in range(A.rounds):
-                    order = ok_arms if r % 2 == 0 else list(reversed(ok_arms))
-                    for name, cfg in order:
-                        ms[name].append(timed_t1(make_call(cfg)))
+            clks = []
+            for r in range(A.rounds):
+                order = ok_arms if r % 2 == 0 else list(reversed(ok_arms))
+                for name, cfg in order:
+                    ms[name].append(timed_t1(make_call(cfg)))
+                    rd = clocksample.spot()      # between arms, so the GIL is ours (see clocksample.spot)
+                    if rd and rd[0][0] is not None:
+                        clks.append(rd[0][0])
             med = {name: round(statistics.median(v), 4) for name, v in ms.items()}
             rec["ms"] = med
             rec["ms_rounds"] = ms
-            rec["aiclk"] = clk.summary()
+            srt = sorted(clks)
+            rec["aiclk"] = ({"min": srt[0], "median": srt[len(srt) // 2], "max": srt[-1], "n": len(srt)}
+                            if srt else {})
+            rec["clock_artifact"] = bool(srt) and clocksample.is_clock_artifact(srt[len(srt) // 2])
             base_k = ok_arms[0][0]
             cpd = 7 * 180 / B
             rec["saved_s_per_design"] = {k: round((med[base_k] - med[k]) * cpd / 1e3, 3) for k in med}
