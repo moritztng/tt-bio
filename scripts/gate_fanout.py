@@ -298,6 +298,8 @@ QUIET = ("awk -F'\\t' -v n=$(date +%s) -v k=$(ls /dev/tenstorrent 2>/dev/null | 
 NONE_LENT_S = 1800
 REQUEUED = "requeued"     # run_in_pool's note for an attempt the pool put back after a chip recall
 REQUEUE_GRACE_S = 3       # the pool requeues right after the job exits; give it that long before reading rc
+#: A leg whose card was marked bad while it waited in the card's flock: it ran nothing, and goes back on the queue.
+CARD_BLOCKED, CARD_BLOCKED_RC = "##CARD-BLOCKED", 75
 WITHDRAWN = -1           # run_in_pool's code for "taken back from the queue before it started"
 #: glx_elastic gives a lent Galaxy back to JapanFold by SIGINTing every pool job and touching the pool's
 #: RETURNED. .107 went back at 07:34Z on 2026-10-16, 35 min into the WH legs of gate 5e250928a, and 14 of
@@ -1280,7 +1282,16 @@ class Host:
         # six Galaxies). A link writes its ELF in seconds, so one empty for 10 min is dead: drop its kernel.
         purge = ('[ -d "$TT_METAL_CACHE" ] && timeout 120 find "$TT_METAL_CACHE" -name "*.elf" -size 0 -mmin +10 '
                  '-printf "%h\\n" 2>/dev/null | xargs -r -n1 dirname | sort -u | xargs -r rm -rf; ')
-        body = (f"{purge}echo \"##LEG-START $(date +%s)\"; echo $$ > {legpid}; exec timeout -s INT -k 600 {leg.budget} "
+        # The worker reads the marks before it dispatches, but a leg can sit in the card's flock for an hour behind
+        # another holder, and a chip blocked meanwhile is not read again: rel-87c21ded8's bh/pytest_device_0-4 queued
+        # on qb1 node 0 at 03:30Z, the block landed at 03:49Z, and the leg exec'd on the dirty chip at 04:31Z
+        # (12-19), which also kept chip_recover off it. So the leg reads them once more after the flock.
+        recheck = ""
+        if card is not None and card != POOL_CARD:
+            node, scan = self.mark_scan(card)
+            recheck = (f"{node}; bad=$({scan}); if [ -n \"$bad\" ]; then echo \"{CARD_BLOCKED} $bad\"; "
+                       f"exit {CARD_BLOCKED_RC}; fi; ")
+        body = (f"{recheck}{purge}echo \"##LEG-START $(date +%s)\"; echo $$ > {legpid}; exec timeout -s INT -k 600 {leg.budget} "
                 "nice -n 10 " + " ".join(shlex.quote(a) for a in argv))
         envs = " ".join(f"{k}={shlex.quote(v)}" for k, v in env.items())
         run = f"env {envs} bash -c {shlex.quote(body)}"
@@ -1308,18 +1319,23 @@ class Host:
                 f"while :; do wait $a; rc=$?; kill -0 $a 2>/dev/null || break; done; (exit $rc); }}")
                 # no exec: a pool job writes rc after it
 
+    def mark_scan(self, card) -> tuple[str, str]:
+        """Shell that sets $n to `card`'s /dev/tenstorrent node, and shell that prints each BAD_MARKS file set for it."""
+        node = (f"n=$(for d in {TT_CLASS}/tenstorrent!*; do [ -e \"$d\" ] && echo \"$(basename \"$(readlink -f "
+                f"\"$d/device\")\") ${{d##*!}}\"; done | sort | awk 'NR == {int(card) + 1} {{print $2}}'); "
+                f"n=${{n:-{card}}}")
+        scan = (f"for f in {BAD_MARKS[0].format(card=card)} {BAD_MARKS[1].format(host=self.name, card='$n')}; "
+                f"do [ -e \"$f\" ] && echo \"$f\"; done")
+        return node, scan
+
     def marked_bad(self, card) -> str | None:
         """The mark that takes `card` out of service (BAD_MARKS), or None. A host that does not
         answer reads as unmarked: the leg then meets the same lost connection and is retried."""
         # `card` is the UMD / PCI-order index (TT_VISIBLE_DEVICES, chipN.BAD); a cardblock names the
         # /dev/tenstorrent node, which differs on qb1 (UMD 1 is node 2). Checking the UMD index there ran
         # release legs on dirty qb1 node 2 for hours on 12-17 and starved chip_recover of the lock.
-        node = (f"n=$(for d in {TT_CLASS}/tenstorrent!*; do [ -e \"$d\" ] && echo \"$(basename \"$(readlink -f "
-                f"\"$d/device\")\") ${{d##*!}}\"; done | sort | awk 'NR == {int(card) + 1} {{print $2}}'); "
-                f"n=${{n:-{card}}}")
-        r = self.ssh(f"{node}; echo node=$n; for f in {BAD_MARKS[0].format(card=card)} "
-                     f"{BAD_MARKS[1].format(host=self.name, card='$n')}; do [ -e \"$f\" ] && echo \"$f\"; done; true",
-                     capture_output=True, timeout=120)
+        node, scan = self.mark_scan(card)
+        r = self.ssh(f"{node}; echo node=$n; {scan}; true", capture_output=True, timeout=120)
         out = (r.stdout or "").split() if r.returncode == 0 else []
         n = next((w[5:] for w in out if w.startswith("node=")), str(card))
         local = LOCAL_BLOCKS / f"cardblock-{self.name}-{n}"
@@ -2089,8 +2105,8 @@ def make_executor(sha: str, out: Path, ledger: Ledger, keys: dict, remote_out: s
                 f.write(f"# {leg.name} on {host.name}:{card} ({host.cfg['card_type']}) tree {sha}\n")
                 f.flush()
                 rc = run(host, card, leg, rdir, f)
-            if rc == WITHDRAWN:
-                return None     # the worker puts it back on the queue for another host
+            if rc == WITHDRAWN or (rc == CARD_BLOCKED_RC and CARD_BLOCKED in log.read_text(errors="replace")):
+                return None     # the worker puts it back on the queue for another host (or card)
             text = log.read_text(errors="replace")
             # The gate scripts refuse to start on an overloaded host (gate_guard's load ceiling).
             # That is not a verdict: wait for the load to drop and start the leg again.
