@@ -2,10 +2,11 @@
 folds this one, its tensors handed back over shared memory.
 
 One mechanism, per-model hooks. A hook is a module-level function `hook(path, cfg, **kw)` named as
-"module:attr" (`PREFETCH_HOOKS` in tt_bio.worker), and it must be the SAME function the in-line path
+"module:attr" (`_prefetch_hook` in tt_bio.worker), and it must be the SAME function the in-line path
 calls, so a prefetched job and a job that featurises itself run identical code. Carried over from
-OpenFold3's `of3_prefetch.py` (wk/bxf-of3 f6b0e5029, 1.093-1.095x on the served rate cell), which is
-this module with its hook hard-wired.
+OpenFold3's `of3_prefetch.py` (wk/bxf-of3 f6b0e5029, 1.093-1.095x on a rate cell), which was
+this module with its hook hard-wired. The next job reaches the worker through the lookahead lease
+(`_WorkerState._prefetch_next`): the serve loop leases one job at a time, so without it there is none.
 
 Why a process. ttnn op dispatch holds the GIL, so a featuriser THREAD and the fold's dispatch are
 strictly serialised: OpenFold3's thread form measured 1.0-1.2 s a fold SLOWER. A child owns its GIL.

@@ -1,7 +1,7 @@
 """Served RATE cell for the shared host prefetch (tt_bio.host_prefetch), any model with a hook.
 
 Carried from perf/bxf_of3/rate.py (wk/bxf-of3). N distinct targets run as ONE lease's job list, the way
-`run_worker_loop` runs them: `state.upcoming` is the next job, each input is staged from its bytes into its own
+`run_worker_loop` runs them: the fold's lookahead lease (`state.lease_ahead`) returns the next job, each input is staged from its bytes into its own
 temp dir, `state.fold_one` folds it, and its `finish` runs on a one-thread finisher beside the next fold (drained
 before the next finish is queued), as the loop does for `_finishes_on_host` models. Every target is distinct,
 so no cache keyed on content can read as a win. A pass's rate is the wall from job 2's start to the last
@@ -75,7 +75,10 @@ def main():
         with clocksample.during(period=1.0) as clk:
             t_start = None
             for k, job in enumerate(jobs):
-                state.upcoming = jobs[k + 1] if k + 1 < len(jobs) else None
+                # The loop's lookahead lease, answered from this pass's list: what the controller
+                # would hand this chip next (tt_bio.worker._WorkerState._prefetch_next).
+                nxt = jobs[k + 1] if k + 1 < len(jobs) else None
+                state.lease_ahead = (lambda j=nxt: {"run_id": state.run_id, "jobs": [j]}) if nxt else None
                 d = Path(tempfile.mkdtemp(prefix=f"{job['id']}-", dir=work)); (d / "out").mkdir()
                 path = W.stage_input(job, d / job["name"])
                 t0 = time.perf_counter()
@@ -83,6 +86,7 @@ def main():
                     t_start = t0
                 fin = state.fold_one(path, dict(cfg, struct_dir=str(d / "out"), job_id=job["id"]))
                 t_fold = time.perf_counter() - t0
+                state.collect_ahead()          # the loop joins the lookahead before it leases again
                 if pending is not None:
                     pending[0].result(); folds.append(pending[1])
                 row = {"job": job["id"], "fold_s": round(t_fold, 3), "out": d / "out"}

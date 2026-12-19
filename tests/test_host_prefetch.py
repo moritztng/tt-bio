@@ -16,6 +16,8 @@ def test_hook_table_is_the_census_verdict():
         assert _prefetch_hook(m) == "tt_bio.worker:protenix_host_inputs"
     for m in ("opendde", "opendde-abag", "opendde-v2"):
         assert _prefetch_hook(m) == "tt_bio.worker:opendde_host_inputs"
+    for m in ("openfold3", "openbind"):         # the lane the mechanism was first measured on
+        assert _prefetch_hook(m) == "tt_bio.worker:openfold3_host_inputs"
     # measured too small to pay (state/bxf/HOSTLAP.md): 0.026 s and 0.09 s/design
     for m in ("esmfold2-fast", "esmfold2", "rfd4-proteina", "boltz2", None):
         assert _prefetch_hook(m) is None
@@ -25,6 +27,7 @@ def test_hooks_resolve_to_the_inline_functions():
     from tt_bio import worker
     assert host_prefetch.resolve("tt_bio.worker:protenix_host_inputs") is worker.protenix_host_inputs
     assert host_prefetch.resolve("tt_bio.worker:opendde_host_inputs") is worker.opendde_host_inputs
+    assert host_prefetch.resolve("tt_bio.worker:openfold3_host_inputs") is worker.openfold3_host_inputs
 
 
 def echo_hook(path: Path, cfg: dict, **kw):
