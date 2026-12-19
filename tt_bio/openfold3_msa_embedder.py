@@ -23,7 +23,8 @@ import ttnn
 from . import ops
 from .tenstorrent import (
     Module, OuterProductMean, PairWeightedAveraging, Transition, PairformerLayer,
-    accurate_softmax_site, msa_depth_chunks, msa_update_chunks, pwa_single_shot_bytes,
+    accurate_softmax_site, msa_chunks_parked, msa_depth_chunks, msa_park_needed,
+    msa_update_chunks, pwa_single_shot_bytes,
     triatt_sdpa_hifi_site, _z_residual,
 )
 from .openfold3_weights import remap_msa_module
@@ -127,15 +128,24 @@ class MSAModuleBlock:
         # each upload a chunk for their read, so the whole [depth, tokens, c_m] tensor never
         # exists on the device and the pair stack runs without it. Held there as a chunk list it
         # was 2.79 GB at 1536 tokens x 14191 rows, and triangle attention was refused beside it.
+        #
+        # Parking is pure movement, not model work, and at the served sizes it is the biggest
+        # term in the module: three crossings of the whole `m` per block, four blocks, every
+        # recycle, at 45-124 GB/s. `msa_park_needed` keeps the list on the device when the part
+        # has the room for it to live there all the way through the trunk, and the sizes that
+        # forced parking in the first place are over the budget and still park. Default off.
         if torch.is_tensor(m):
-            m = list(msa_depth_chunks(m, park=True))
+            park = msa_park_needed(m.shape[1], m.shape[2], m.shape[3])
+            m = list(msa_depth_chunks(m, park=park))
+        else:
+            park = isinstance(m, list) and msa_chunks_parked(m)
         upd = self.opm(m, *(msa_rows if msa_rows else (None, None)))
         # Training only (PairformerLayer's z_fp32_residual): the pair residual held in fp32.
         wide = self.z_fp32_residual and ops.taping()
         z = _z_residual(z, z, upd, True) if wide else ttnn.add_(upd, z)
         if self.has_msa_update and isinstance(m, list):
             zb = ttnn.typecast(z, ttnn.bfloat16) if z.dtype == ttnn.float32 else z
-            m = msa_update_chunks(m, zb, self.pwa, self.msa_transition, attn_mask, park=True)
+            m = msa_update_chunks(m, zb, self.pwa, self.msa_transition, attn_mask, park=park)
             if zb is not z:
                 ttnn.deallocate(zb)
         elif self.has_msa_update:

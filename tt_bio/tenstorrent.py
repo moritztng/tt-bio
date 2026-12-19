@@ -339,6 +339,13 @@ OPM_ROW_STATS = {"whole": 0, "blocked": 0, "dram_narrowed": 0, "join_split": 0}
 # single lever can drift away from the others. 3/32 is 1 207 959 552 B on the 12 GiB Galaxy chip
 # PWA_SINGLE_SHOT_BYTES_BASE was measured on.
 SINGLE_SHOT_DRAM_NUM, SINGLE_SHOT_DRAM_DEN = 3, 32
+# The MSA depth-chunk list is held across the WHOLE trunk, not for one call, so it gets a
+# tighter fraction than the single-buffer budgets: 1/16 is 2 GiB on a 32 GiB Blackhole part and
+# 768 MiB on a 12 GiB Galaxy chip. A 512-token alignment 10269 rows deep is 673 MB at c_m=64 and
+# stays resident; the 1536-token x 14191-row case that forced parking in the first place is
+# 2.79 GB and still parks.
+MSA_RESIDENT_DRAM_NUM, MSA_RESIDENT_DRAM_DEN = 1, 16
+_MSA_RESIDENT_BYTES = None
 
 # Fold `proj_o` into the outer product's own projection instead of materialising the
 # [I, J, C, D] product in order to project it. Same algebra --
@@ -10319,6 +10326,62 @@ def _single_shot_budget(base: int, dram_total: int) -> int:
 
 def _pwa_single_shot_budget(dram_total: int) -> int:
     return _single_shot_budget(PWA_SINGLE_SHOT_BYTES_BASE, dram_total)
+
+
+def _msa_resident_budget(dram_total: int) -> int:
+    """Largest MSA depth-chunk list this part should be asked to HOLD on the device.
+
+    Not the same question as a single-shot budget. The chunk list outlives the MSA module: the
+    trunk hands the same ``m`` back on every recycle, so whatever this allows is held across the
+    pair stack, the template stack and the diffusion module too. It therefore takes a smaller
+    fraction of DRAM than the single-buffer budgets do.
+    """
+    return dram_total * MSA_RESIDENT_DRAM_NUM // MSA_RESIDENT_DRAM_DEN
+
+
+def msa_resident_bytes() -> int:
+    """Byte size up to which the MSA depth-chunk list stays on the DEVICE instead of being
+    parked on the host.
+
+    0 by default, which parks every alignment: that is what every OpenFold3 fold has done, and
+    the sizes that forced it are real (2.79 GB of chunks at 1536 tokens x 14191 rows left
+    OuterProductMean's projections no room, and triangle attention was refused beside it).
+    ``OF3_MSA_RESIDENT=1`` arms the part's budget; ``OF3_MSA_RESIDENT_BYTES`` sets it directly,
+    including to 0 to force parking back on.
+    """
+    global _MSA_RESIDENT_BYTES
+    if _MSA_RESIDENT_BYTES is None:
+        env = os.environ.get("OF3_MSA_RESIDENT_BYTES")
+        if env is not None:
+            _MSA_RESIDENT_BYTES = int(env)
+        elif env_flag("OF3_MSA_RESIDENT", False):
+            _MSA_RESIDENT_BYTES = _msa_resident_budget(_dram_total_bytes())
+        else:
+            _MSA_RESIDENT_BYTES = 0
+    return _MSA_RESIDENT_BYTES
+
+
+def msa_park_needed(depth: int, tokens: int, c_m: int, budget: int | None = None) -> bool:
+    """Does this alignment have to be parked on the host, chunk by chunk?
+
+    Parking is pure data movement and the model is identical either way, but it is the whole
+    MSA module's movement: with the list parked, OuterProductMean uploads every chunk for its
+    read, the update uploads each one again and writes it back down, so a block moves the whole
+    of ``m`` across the host link three times, four blocks deep, on every recycle. At real
+    alignment depth that movement runs at 45-124 GB/s where an add in the same fold reaches 432.
+
+    ``budget`` defaults to this part's, so a test can ask what a part with different DRAM would
+    decide without the lazily-cached global deciding for it.
+    """
+    if budget is None:
+        budget = msa_resident_bytes()
+    return depth * tokens * c_m * 2 > budget
+
+
+def msa_chunks_parked(m) -> bool:
+    """Are these depth chunks living on the host? Follows where they already are, so a block
+    never moves a list the previous block decided to keep resident, or vice versa."""
+    return bool(m) and m[0].storage_type() != ttnn.StorageType.DEVICE
 
 
 def pwa_single_shot_bytes() -> int:
