@@ -228,9 +228,15 @@ def test_the_generic_op_route_is_only_reached_masked(monkeypatch):
         assert "mask.shape" in ast.unparse(fn.body[:6])
     kvw = next(n for n in ast.walk(tt) if isinstance(n, ast.FunctionDef) and n.name == "_atom_kvw")
     kcall = next(c for c in tcalls if c in list(ast.walk(kvw)))
-    assert ast.unparse(kcall.args[4]) == "hit[1]"
-    assert "z is not None" in ast.unparse(kvw.body[:3]) and "if not ok:\n    return None" in ast.unparse(kvw.body[:4])
-    assert "self._kvw_bias[B] = hit = (z, x)" in ast.unparse(kvw)
+    # the mask comes from `_prepare_atom_kvw` (its `hit[1]`, built from `z`) after `_atom_kvw_eligible` declines a None `z`
+    fn = {n.name: n for n in ast.walk(tt) if isinstance(n, ast.FunctionDef)
+          and n.name in ("_atom_kvw_eligible", "_prepare_atom_kvw")}
+    assert ast.unparse(kcall.args[4]) == "bias_kvw"
+    assert "bias_kvw" in ast.unparse(kvw).split("self._prepare_atom_kvw(")[0]
+    assert "if not ok:\n        return None" in ast.unparse(kvw).split("self._prepare_atom_kvw(")[0]
+    assert "z is not None" in ast.unparse(fn["_atom_kvw_eligible"])
+    prep = ast.unparse(fn["_prepare_atom_kvw"])
+    assert "self._kvw_bias[B] = hit = (z, x)" in prep and "hit[1]" in prep.splitlines()[-1]
     calls = [n for n in ast.walk(ast.parse((PKG / "protenix.py").read_text()))
              if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == "sdpa"
              and isinstance(n.func.value, ast.Name) and n.func.value.id == "SG"]
