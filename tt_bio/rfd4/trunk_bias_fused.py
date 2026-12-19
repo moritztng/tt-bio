@@ -26,6 +26,7 @@ MRES_FUSED = env_flag("TT_BIO_RFD4_MRES_FUSED", True)
 OPM_FUSED = env_flag("TT_BIO_RFD4_OPM_FUSED", False)
 GB_FUSED = env_flag("TT_BIO_RFD4_GB_FUSED", True)
 SEQ_MM_FUSED = env_flag("TT_BIO_RFD4_SEQ_MM_FUSED", True)
+SEQ_MM_UNTAPED = False  # bench switch: allow seq_linear outside ops.taping()
 ADALN_PACKED_FUSED = env_flag("TT_BIO_RFD4_ADALN_PACKED_FUSED", False)
 
 _KDIR = Path(__file__).resolve().parent.parent / "kernels" / "rfd4_trunk_bias"
@@ -2217,14 +2218,14 @@ def seq_linear(
         return None
 
     from .. import ops
-    if not ops.taping():
+    if not ops.taping() and not SEQ_MM_UNTAPED:
         return None
 
     from . import seq_mm as _seq_mm
     if not _seq_mm.SEQ_MM_ENABLED:
         return None
 
-    import sys as _sys; ag = _sys.modules["tt_bio.autograd"]
+    from .. import autograd as ag
     from .. import tenstorrent as TT
 
     tx, tw = ag._wrap(x), ag._wrap(w)
