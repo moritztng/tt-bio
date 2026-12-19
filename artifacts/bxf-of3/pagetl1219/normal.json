@@ -1,0 +1,97 @@
+{
+  "fast": false,
+  "samples": 1,
+  "levers": "",
+  "plain_wall_s": [
+    5.8503,
+    5.7613
+  ],
+  "synced_runs": [
+    {
+      "wall_s": 5.8473,
+      "stages": {
+        "input_glue": {
+          "n": 1,
+          "host_s": 0.0425,
+          "synced_s": 0.0585
+        },
+        "trunk": {
+          "n": 1,
+          "host_s": 1.987,
+          "synced_s": 2.3696
+        },
+        "build_dm_device_aux": {
+          "n": 1,
+          "host_s": 0.0171,
+          "synced_s": 0.027
+        },
+        "_gen_rollout": {
+          "n": 1,
+          "host_s": 0.0382,
+          "synced_s": 0.0383
+        },
+        "sampler": {
+          "n": 1,
+          "host_s": 2.4592,
+          "synced_s": 2.4593
+        },
+        "_confidence": {
+          "n": 1,
+          "host_s": 0.3895,
+          "synced_s": 0.3897
+        },
+        "model.fold": {
+          "n": 1,
+          "host_s": 5.3703,
+          "synced_s": 5.3704
+        }
+      }
+    },
+    {
+      "wall_s": 5.9449,
+      "stages": {
+        "input_glue": {
+          "n": 1,
+          "host_s": 0.0448,
+          "synced_s": 0.0606
+        },
+        "trunk": {
+          "n": 1,
+          "host_s": 1.9894,
+          "synced_s": 2.3709
+        },
+        "build_dm_device_aux": {
+          "n": 1,
+          "host_s": 0.0166,
+          "synced_s": 0.027
+        },
+        "_gen_rollout": {
+          "n": 1,
+          "host_s": 0.0371,
+          "synced_s": 0.0371
+        },
+        "sampler": {
+          "n": 1,
+          "host_s": 2.4728,
+          "synced_s": 2.4728
+        },
+        "_confidence": {
+          "n": 1,
+          "host_s": 0.3674,
+          "synced_s": 0.3675
+        },
+        "model.fold": {
+          "n": 1,
+          "host_s": 5.3637,
+          "synced_s": 5.3637
+        }
+      }
+    }
+  ],
+  "fold_glue_s": 0.0278,
+  "outside_fold_s": 0.5812,
+  "sync_cost_s": 0.1836,
+  "aiclk_median": 1350,
+  "aiclk_min": 1281,
+  "loadavg": 2.806640625
+}
