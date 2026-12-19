@@ -66,8 +66,8 @@ def main():
     elif fired == 0:
         print("  -> the shapes are there but the exact table never served them: a key or route mismatch.")
     else:
-        print("  -> the lever fires in the design path, so a device saving on these matmuls does not "
-              "reach the design's wall.")
+        print("  -> the lever fires in the design path: whether its device saving reaches the design's "
+              "wall is a question for a paired whole-design ABBA (pair_run.sh), not for this census.")
 
     if a.cif_a and a.cif_b:
         fa = sorted(Path(a.cif_a).glob("*.cif"))

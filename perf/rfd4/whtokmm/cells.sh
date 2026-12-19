@@ -58,3 +58,20 @@ r=\$?; [ \$r = 0 ] && touch \$o/ok; exit \$r
 CELL
 
 chmod +x 1-rfn-wh-tokmm-*.sh
+
+# c7: the whole-design ABBA done PAIRED. The first attempt ran each arm as its own cell; two base cells on
+# different chips 2.5 h apart differed by 0.40 s a batch where the lever is worth 0.34, so the arm-level
+# comparison carried more drift than signal. This cell alternates base/wide eight times on ONE chip at one
+# seed, so each neighbouring pair is a same-load difference and four pairs cancel the drift.
+cat > "1-rfn-wh-tokmm-c7_pair336.sh" <<INNER
+# rfn-wh-tokmm: paired whole-design 336 b4 ABBA, 8 alternating runs on one chip, tree $SHA
+# mem: 24
+# cap: 1900
+[ -f ~/japanfold/env.sh ] && . ~/japanfold/env.sh > /dev/null 2>&1
+R=\$HOME/rfn/rfn-wh-tokmm; T=\$R/trees/t$SHA; C=\$HOME/japanfold/cache
+o=\$R/out/c7pair; cell=\$R/out/c7_pair336
+[ -f \$cell/ok ] && exit 0
+mkdir -p \$o \$cell
+TREE=\$T bash \$R/run_cell.sh \$CHIP \$cell/cell 1860 -- bash \$T/perf/rfd4/whtokmm/pair_run.sh \$o \$C
+r=\$?; [ \$r = 0 ] && touch \$cell/ok; exit \$r
+INNER
