@@ -423,10 +423,12 @@ def test_dit_pad_short_takes_the_first_length_a_wide_chunk_divides():
 
 def test_mode_levers_keys_the_transition_stack_on_pair_width(monkeypatch):
     """Mol-1's trunk runs at 448 (PairMixer blocks) and 320: it takes the normal-mode transition stack graded at
-    those widths and the triangle attention and DiT levers it shares with Protenix-v2, plus its per-chip trimul set; its --fast is that set plus MOL1_WH_FAST / MOL1_BH_FAST, and the one-width checkpoints keep
+    those widths and the triangle attention and DiT levers it shares with Protenix-v2, plus its per-chip trimul set; its --fast is that set plus MOL1_WH_FAST / MOL1_BH_FAST, and on Blackhole the
+    L3 set it now carries a --fast grade for, and the one-width checkpoints keep
     their sets."""
     import torch
-    from tt_bio.protenix import (MOL1_BH, MOL1_BH_FAST, MOL1_BH_L3, MOL1_BH_L3_DROP, MOL1_WH, MOL1_WH_FAST,
+    from tt_bio.protenix import (MOL1_BH, MOL1_BH_FAST, MOL1_BH_FAST_UNGRADED, MOL1_BH_L3, MOL1_BH_L3_DROP,
+                                MOL1_WH, MOL1_WH_FAST,
                                  NORMAL_LEVERS, WIDE_NORMAL, WS_NORMAL, Trunk, mode_levers)
 
     tr = "pairformer_stack.blocks.{}.pair_transition.layernorm1.weight"
@@ -443,7 +445,10 @@ def test_mode_levers_keys_the_transition_stack_on_pair_width(monkeypatch):
         assert mode_levers(mol1) == normal and WIDE_NORMAL >= WS_NORMAL
         assert mode_levers({tr.format(0): torch.zeros(128)}) == NORMAL_LEVERS
         monkeypatch.setattr(T, "_FAST_MODE", True)
-        assert mode_levers(mol1) == base | (MOL1_WH_FAST if wh else MOL1_BH_FAST)
+        assert mode_levers(mol1) == (base | MOL1_WH_FAST if wh else
+                                    (base | MOL1_BH_L3 | MOL1_BH_FAST) - (MOL1_BH_L3_DROP | MOL1_BH_FAST_UNGRADED))
+        if not wh:   # a lever graded in normal mode only is in the normal set and out of the fast one
+            assert MOL1_BH_FAST_UNGRADED <= normal and not MOL1_BH_FAST_UNGRADED & mode_levers(mol1)
 
 
 def test_signed_spec_edits_the_models_own_set(monkeypatch):

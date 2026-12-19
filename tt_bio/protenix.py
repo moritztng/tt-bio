@@ -475,6 +475,10 @@ MOL1_BH_L3 = frozenset({
     "dit_ew_f32", "trimul_t1b8_near"})
 # trimul_t2cm leaves normal mode with this stack: the T2 tail levers supersede it.
 MOL1_BH_L3_DROP = frozenset({"trimul_t2cm"})
+# Graded in NORMAL mode only, so they come off --fast until they carry a --fast grade of their own.
+# trimul_t1b8_near joined MOL1_BH_L3 after the --fast grade of that stack had already folded, so a
+# --fast arm that took the whole stack would ship a lever no fast-mode accuracy set has ever seen.
+MOL1_BH_FAST_UNGRADED = frozenset({"trimul_t1b8_near"})
 MOL1_BH = MOL1_T1 | MOL1_DIT_BH | T1_PSIG | {"trimul_t2", "trimul_t2w", "trimul_bres", "trunk_hifi2",
                                             "ws_l1dest", "edm_device", "atom_l1", "inproj_split", "trimul_t2cm",
                                             "dit_qkvf", "trimul_t1split", "dit_qbox", "dit_mask_chain"}
@@ -589,13 +593,21 @@ def mode_levers(state_dict):
     # graded at: Mol-1 (448 and 320) takes WIDE_NORMAL in normal mode, and the trimul set graded on each chip.
     ws = WIDE_NORMAL if widths and widths <= WS_NORMAL_WIDTHS and not v2 else frozenset()
     m1 = (MOL1_WH if wh else MOL1_BH) if ws and 448 in widths else frozenset()
-    # MOL1_BH_L3 is graded in normal mode only, so --fast keeps the set it already ships until it has its own grade.
+    # MOL1_BH_L3 now carries its own --fast grade on Blackhole, so both modes take it. 44 paired folds per arm on
+    # each accuracy set, Galaxy chips at AICLK 1318-1331: s512 dockq -0.0112, same-seed top pose 0.640 A against a
+    # 1.470 A A/A seed floor; s11 dockq +0.0012 [-0.0079, +0.0097], iptm -0.0010, docking equal at 32/44, pose
+    # 0.473 A against a 0.986 A floor, reproducible subset 0.172 A against the 0.60 A bar. The fast arm reads
+    # 48.2985 -> 39.7762 s/fold at B=4 (1.2143x raw, 1.2198x clock-adjusted at 1331/1325 MHz) and folds to one
+    # digest on two chips from B=4 up. trimul_t2cm comes off the fast union too, because FAST_LEVERS carries it
+    # and the graded arm did not; the set this builds equals that arm's live lever list exactly, which is
+    # why MOL1_BH_FAST_UNGRADED comes off it: MOL1_BH_L3 has grown since that grade folded.
     m1n = (m1 | MOL1_BH_L3) - MOL1_BH_L3_DROP if m1 and not wh else m1
     wh_both = TRIATT_LN | DIT_MM_WH | TRIATT_Q10_WH | X8_WH | APB_SDPA_WH | PWA_HEADS_WH if v2 and wh else frozenset()
     wh_v2 = WS_FAST | TRIATT_LN_B8_FAST | GIN_W8_FAST | T1W8_FAST | OPM_B8CFG_FAST | WH_PAIR_FAST | WH_V2_FAST
     fast = WH_FAST_LEVERS | wh_both | (wh_v2 if v2 else frozenset()) if wh else FAST_LEVERS | (BH_V2_FAST | APB_BH_FAST if v2 else frozenset())
     if m1:
-        fast = NORMAL_LEVERS | ws | m1 | (MOL1_WH_FAST if wh else MOL1_BH_FAST)
+        fast = (NORMAL_LEVERS | ws | m1n | (MOL1_WH_FAST if wh else MOL1_BH_FAST)) - (
+            frozenset() if wh else MOL1_BH_L3_DROP | MOL1_BH_FAST_UNGRADED)
     return _T.model_levers((NORMAL_LEVERS | T2_TAIL | WS_CHAIN | QSPLIT_NORMAL | BRES_NORMAL | TRIATT_LN | WS_RESID_NORMAL | T1_PSIG | TRIATT_K1
                             | (WH_V2_NORMAL | WH_PAIR_NORMAL if wh else BH_V2_NORMAL | BH_PAIR_NORMAL) if v2 else NORMAL_LEVERS | ws)
                            - (BH_NORMAL_DROP if v2 and not wh else frozenset()) | wh_both | m1n,
