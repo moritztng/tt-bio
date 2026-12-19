@@ -21,6 +21,9 @@
 #ifdef MM_GRES_SIG
 #include "../dit_ew_f32/dit_ew_sfpu.hpp"
 #endif
+#ifdef MM_GATE_RFD4_SFPU
+#include "../rfd4_swiglu/swiglu_sfpu.hpp"
+#endif
 
 void copy_block(uint32_t in_cb, uint32_t out_cb, uint32_t M_block_tiles, uint32_t N_block_tiles) {
     copy_tile_to_dst_init_short(in_cb);
@@ -121,15 +124,45 @@ void gate_block(uint32_t in_cb, uint32_t out_cb, uint32_t M_block_tiles, uint32_
     const uint32_t half = N_block_tiles / 2;
     reconfig_data_format_srca(in_cb);
     pack_reconfig_data_format(out_cb);
+#ifdef MM_GATE_RFD4_SFPU
+    rfd4_swiglu_sfpu_init();
+    copy_tile_to_dst_init_short(in_cb);
+#endif
     for (uint32_t m = 0; m < M_block_tiles; m++) {
         const uint32_t row = m * N_block_tiles;
         for (uint32_t n0 = 0; n0 < half; n0 += g) {
             const uint32_t c = half - n0 < g ? half - n0 : g;
             tile_regs_acquire();
+#ifdef MM_GATE_RFD4_SFPU
+            for (uint32_t i = 0; i < c; i++) {
+#ifdef MM_GATE_PAIR
+                const uint32_t w1_t = row + 2 * (n0 + i);
+                const uint32_t w2_t = w1_t + 1;
+#else
+                const uint32_t w1_t = row + n0 + i;
+                const uint32_t w2_t = row + half + n0 + i;
+#endif
+                // rfd4_swiglu_fwd_f32_tile<g, true>(i) computes dst[i] = dst[i] * silu(dst[i + g]) = W2 * silu(W1).
+                copy_tile(in_cb, w2_t, i);
+                copy_tile(in_cb, w1_t, g + i);
+            }
+            for (uint32_t i = 0; i < c; i++) {
+                rfd4_swiglu_fwd_f32_tile<g, true>(i);
+            }
+            tile_regs_commit();
+            tile_regs_wait();
+#else
             copy_tile_to_dst_init_short(in_cb);
             for (uint32_t i = 0; i < c; i++) {
-                copy_tile(in_cb, row + n0 + i, i);
-                copy_tile(in_cb, row + half + n0 + i, g + i);
+#ifdef MM_GATE_PAIR
+                const uint32_t w1_t = row + 2 * (n0 + i);
+                const uint32_t w2_t = w1_t + 1;
+#else
+                const uint32_t w1_t = row + n0 + i;
+                const uint32_t w2_t = row + half + n0 + i;
+#endif
+                copy_tile(in_cb, w1_t, i);
+                copy_tile(in_cb, w2_t, g + i);
             }
 #ifdef MM_GATE_PACK_SFPU
             // MATH only copies; PACK runs the silu and multiply on its own dest half (the fc12g / silu_f32 handoff:
@@ -167,6 +200,7 @@ void gate_block(uint32_t in_cb, uint32_t out_cb, uint32_t M_block_tiles, uint32_
 #endif
             tile_regs_commit();
             tile_regs_wait();
+#endif
 #endif
             for (uint32_t i = 0; i < c; i++) {
                 pack_tile(i, out_cb);
