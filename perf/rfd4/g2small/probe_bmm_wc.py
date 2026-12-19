@@ -104,7 +104,7 @@ def main() -> None:
         return round(statistics.median(ts), 4), round(min(ts), 4)
 
     micro = {}
-    with clocksample.ClockSampler() as clk_m:
+    with clocksample.during(period=0.2) as clk_m:
         for label, B, C, L, wc_list in [
             ("128_b64", 64, 128, 128, [False, "res_a", (1, 1), (2, 1), (2, 2), (4, 1), (4, 2), (4, 4), (8, 2), (8, 4)]),
             ("256_b32", 32, 128, 256, [False, "res_a", (1, 1), (2, 1), (2, 2)]),
@@ -271,7 +271,7 @@ def main() -> None:
                         ttnn.end_trace_capture(dev, tid, cq_id=0)
                         ttnn.execute_trace(dev, tid, cq_id=0, blocking=True)
                         t_ms = []
-                        with clocksample.ClockSampler() as clk:
+                        with clocksample.during(period=0.2) as clk:
                             for _ in range(6):
                                 t0 = time.perf_counter()
                                 ttnn.execute_trace(dev, tid, cq_id=0, blocking=True)
