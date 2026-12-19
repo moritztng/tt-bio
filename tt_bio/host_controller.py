@@ -392,8 +392,11 @@ class ControllerStore:
             # A lookahead lease (a worker asking for its NEXT job while its chip folds this one)
             # names the run whose model it holds: a job of another run could not be prepared
             # with that model's config, and would wait on a reload behind this fold for nothing.
+            # Nor does it take a job an idle chip holding the same weights could start NOW: the
+            # filter above only spares those from COLD askers, and a lookahead asker is warm.
             if payload.get("run_id"):
-                rows = [r for r in rows if r["run_id"] == payload["run_id"]]
+                rows = [r for r in rows if r["run_id"] == payload["run_id"]
+                        and not cold(r) and hashes[r["run_id"]] not in idle_warm]
             if not rows:
                 return {"jobs": [], "lease_s": self.lease_s}
             # Pick by, in order: (1) fairness — the owner using the fewest devices

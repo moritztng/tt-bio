@@ -3039,8 +3039,9 @@ def run_worker_loop(
                 # OpenFold3 leases its next job during this fold (after the draws), naming this job
                 # and any still finishing so the controller does not take them back. Only this
                 # run's jobs, and `idle_warm` already leaves a job to an idle chip holding its weights.
-                state.lease_ahead = partial(
-                    client.lease, dict(worker_info), batch_size=1,
+                state.lease_ahead = partial(   # reports the weights loaded NOW, not at the last lease
+                    client.lease, dict(worker_info, model=state.model_id, warm=state.config_hash),
+                    batch_size=1,
                     finishing=[job["id"], *([pending[0]] if pending else [])], run_id=run_id)
                 settle = _execute_job(state, job, cfg, run_id, client, worker_id, meta, leased_at)
                 drain()                        # at most one finish in flight

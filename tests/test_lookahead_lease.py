@@ -5,8 +5,13 @@ fold is over, and the prefetch child has nothing to featurise. The lookahead lea
 in ``finishing`` (else the controller would take it back as abandoned) and the run whose model the chip holds.
 """
 
+import time
+
 from tt_bio import host_controller as H
 from tt_bio import worker as W
+
+CFG = {"model": "openfold3"}
+WARM = H.run_config_hash(CFG)
 
 
 def _worker(i, warm=None):
@@ -16,7 +21,7 @@ def _worker(i, warm=None):
 
 def _run(store, run_id, n, model="openfold3", owner="o"):
     store.create_run({"run_id": run_id, "data": "d", "out_dir": "o", "result_dir": "r", "owner": owner,
-                      "config": {"model": model},
+                      "config": CFG if model == "openfold3" else {"model": model},
                       "jobs": [{"id": f"{run_id}-{k}", "name": f"t{k}.yaml"} for k in range(n)]})
 
 
@@ -29,8 +34,8 @@ def _row(store, job_id):
 def test_a_lookahead_lease_keeps_the_folding_job_and_takes_the_next(tmp_path):
     store = H.ControllerStore(tmp_path / "c.sqlite3")
     _run(store, "r", 2)
-    first = store.lease({"worker": _worker("a")})["jobs"][0]["id"]
-    nxt = store.lease({"worker": _worker("a"), "finishing": [first], "run_id": "r"})["jobs"][0]["id"]
+    first = store.lease({"worker": _worker("a", WARM)})["jobs"][0]["id"]
+    nxt = store.lease({"worker": _worker("a", WARM), "finishing": [first], "run_id": "r"})["jobs"][0]["id"]
     assert nxt != first
     assert _row(store, first)["lease_until"] > 0 and _row(store, nxt)["worker_id"] == "a"
     assert store.lease({"worker": _worker("b")})["jobs"] == []
@@ -39,9 +44,9 @@ def test_a_lookahead_lease_keeps_the_folding_job_and_takes_the_next(tmp_path):
 def test_a_lookahead_lease_takes_only_its_own_run(tmp_path):
     store = H.ControllerStore(tmp_path / "c.sqlite3")
     _run(store, "r", 1)
-    first = store.lease({"worker": _worker("a")})["jobs"][0]["id"]
+    first = store.lease({"worker": _worker("a", WARM)})["jobs"][0]["id"]
     _run(store, "other", 1, model="boltz2", owner="p")
-    got = store.lease({"worker": _worker("a"), "finishing": [first], "run_id": "r"})
+    got = store.lease({"worker": _worker("a", WARM), "finishing": [first], "run_id": "r"})
     assert got["jobs"] == []
     assert _row(store, "other-0")["status"] == "pending"       # left for a chip that can start it
 
@@ -76,3 +81,39 @@ def test_a_failed_lookahead_lease_costs_nothing():
     state.lease_ahead = boom
     state._lease_and_prefetch_openfold3({"model": "openfold3"})
     assert state.collect_ahead() is None
+
+
+def test_a_cold_asker_gets_no_lookahead(tmp_path):
+    """A lookahead only takes what the asker's loaded weights can prepare."""
+    store = H.ControllerStore(tmp_path / "c.sqlite3")
+    _run(store, "r", 2)
+    first = store.lease({"worker": _worker("a")})["jobs"][0]["id"]
+    assert store.lease({"worker": _worker("a"), "finishing": [first], "run_id": "r"})["jobs"] == []
+
+
+def test_a_lookahead_never_takes_a_job_a_warm_idle_chip_can_start_now(tmp_path):
+    store = H.ControllerStore(tmp_path / "c.sqlite3")
+    _run(store, "r", 2)
+    first = store.lease({"worker": _worker("a", WARM)})["jobs"][0]["id"]
+    with store._write() as conn:                       # chip b: same weights, nothing running
+        store._upsert_worker(conn, _worker("b", WARM), time.time())
+    ahead = store.lease({"worker": _worker("a", WARM), "finishing": [first], "run_id": "r"})
+    assert ahead["jobs"] == []
+    assert store.lease({"worker": _worker("b", WARM)})["jobs"][0]["id"] != first
+
+
+def test_a_held_job_survives_its_worker_being_killed(tmp_path):
+    """SIGKILL mid-fold: no heartbeat, no completion. Both the folding job and the job held for
+    after it come back to the queue once the lease lapses, and another chip folds them. The held
+    job spent one of its MAX_LEASES attempts without running, so the default of two still leaves it
+    a whole worker."""
+    store = H.ControllerStore(tmp_path / "c.sqlite3", lease_s=0.2)
+    _run(store, "r", 2)
+    first = store.lease({"worker": _worker("a", WARM)})["jobs"][0]["id"]
+    held = store.lease({"worker": _worker("a", WARM), "finishing": [first], "run_id": "r"})["jobs"][0]["id"]
+    time.sleep(0.4)                                    # worker a is gone: its leases lapse
+    got = [store.lease({"worker": _worker("b", WARM)})["jobs"][0]["id"]]
+    got.append(store.lease({"worker": _worker("b", WARM), "finishing": got})["jobs"][0]["id"])
+    assert sorted(got) == sorted([first, held])
+    for j in (first, held):
+        assert _row(store, j)["status"] == "running" and _row(store, j)["worker_id"] == "b"
