@@ -91,6 +91,9 @@ static_assert(!(T1WSTREAM && T1_LN_NO_GB), "T1WSTREAM sends gamma/beta, T1_LN_NO
 #include "ttnn/kernel/dataflow/generate_reduce_scaler.hpp"
 
 void kernel_main() {
+#ifdef T1PROF
+    t1_prof::begin();
+#endif
     constexpr uint32_t Kt = get_compile_time_arg_val(0);
     constexpr uint32_t QN = get_compile_time_arg_val(1);       // [a | b] channel tiles of this launch
     constexpr uint32_t St = get_compile_time_arg_val(2);
@@ -312,17 +315,23 @@ void kernel_main() {
     auto read_rows = [&](uint32_t page, uint32_t i0, uint32_t i1) {
         page += i0 * St * Kt;
         for (uint32_t il0 = i0; il0 < i1; il0 += RB) {
+            T1P_T(tr);
             cb_reserve_back(x_cb, RB * Kt);
+            T1P_ADD(Z_RESV, tr);
+            T1P_T(ti);
             uint32_t dst = get_write_ptr(x_cb);
             for (uint32_t r = 0; r < RB; ++r, page += St * Kt)
                 for (uint32_t dt = 0; dt < Kt; ++dt, dst += tb)
                     if constexpr (!(ABL & 16)) noc_async_read_page(page + dt, x, dst);
+            T1P_ADD(Z_ISSUE, ti);
 #if T1STATS
             const uint32_t sc = get_write_ptr(st_cb);
             for (uint32_t r = 0; r < RB; ++r)
                 noc_async_read_page((page - (RB - r) * St * Kt) / Kt, sts, sc + r * 256);
 #endif
+            T1P_T(tzb);
             noc_async_read_barrier();
+            T1P_ADD(Z_BAR, tzb);
             cb_push_back(x_cb, RB * Kt);
 #if T1STATS
             // column 0 of a 32 x 32 fp32 tile: rows 0-15 at face 0, 16 floats a row, rows 16-31 at face 2 (+512)
@@ -499,8 +508,10 @@ void kernel_main() {
             }
             cb_push_back(m_cb, IL);
         }
+        T1P_INC(UNITS);
 #if T1SPLIT
         if constexpr (T1GMASK) {
+            T1P_T(tk);
             const uint32_t scratch = get_write_ptr(mscratch_cb);
             const uint32_t mk_pg = (b * St + xt) * St + yt;
             if (mk_pg != last_mk_page) {
@@ -509,6 +520,7 @@ void kernel_main() {
                 last_mk_page = mk_pg;
             }
             gather.mask(scratch, h * IL);
+            T1P_ADD(MASK, tk);
         }
         const bool next = ui + 1 < nunits;
         const uint32_t u_next = u + USTRIDE;
@@ -533,6 +545,12 @@ void kernel_main() {
 #endif
 #if T1SPLIT
     gather.fini();
+    T1P_T(tf);
     noc_async_write_barrier();
+    T1P_ADD(FIN, tf);
+#ifdef T1PROF
+    constexpr auto p_args = TensorAccessorArgs<T1PROF>();
+    t1_prof::dump(TensorAccessor(p_args, get_common_arg_val<uint32_t>(T1PROF_CA), 64), 0, gather.stage0);
+#endif
 #endif
 }

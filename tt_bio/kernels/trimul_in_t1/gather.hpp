@@ -28,6 +28,38 @@
 #define T1WFL 0
 #endif
 
+// T1PROF (bench-only, trimul_tail.T1_PROF): T1's reader and writer add up wall-clock cycles per stage (t1_prof::K)
+// and each dumps its 16 counters as one 64 B page of a uint32 [512, 16] DRAM tensor, row (noc0 y * 16 + x) * 2 + risc.
+// Off, every macro below is empty and the kernels compile as before.
+#ifdef T1PROF
+namespace t1_prof {
+enum K : uint32_t { TOTAL, WAIT_SRC, GATH, GATH_BAR, WR_FLUSH, WR_ISSUE, WR_BAR, GOUT_WAIT, GOUT_WR, Z_RESV, Z_ISSUE,
+                    Z_BAR, MASK, FIN, TILES, UNITS };
+inline uint32_t acc[16];
+inline uint32_t now() { return *reinterpret_cast<volatile uint32_t*>(RISCV_DEBUG_REG_WALL_CLOCK_L); }
+inline void begin() {
+    for (uint32_t k = 0; k < 16; ++k) acc[k] = 0;
+    acc[TOTAL] = now();
+}
+// `scratch`: 64 B of this core's L1 that nothing else touches any more.
+template <class Acc>
+inline void dump(const Acc& out, uint32_t risc, uint32_t scratch) {
+    acc[TOTAL] = now() - acc[TOTAL];
+    volatile tt_l1_ptr uint32_t* p = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scratch);
+    for (uint32_t k = 0; k < 16; ++k) p[k] = acc[k];
+    noc_async_write(scratch, out.get_noc_addr((my_y[0] * 16 + my_x[0]) * 2 + risc), 64);
+    noc_async_write_barrier();
+}
+}  // namespace t1_prof
+#define T1P_T(v) const uint32_t v = t1_prof::now()
+#define T1P_ADD(k, v) (t1_prof::acc[t1_prof::k] += t1_prof::now() - (v))
+#define T1P_INC(k) (++t1_prof::acc[t1_prof::k])
+#else
+#define T1P_T(v)
+#define T1P_ADD(k, v)
+#define T1P_INC(k)
+#endif
+
 namespace t1_gather {
 
 constexpr uint32_t TB = 2048, FB = 512, RB = 32;
@@ -129,7 +161,10 @@ struct Gather {
         // face pair column (IL = 8 or 4) moves them.
         [[maybe_unused]] const uint32_t off0 = IL == 32 ? 0 : (r0 >> 4) * 2 * FB + (r0 & 15) * RB;
         [[maybe_unused]] const uint32_t wlen = IL == 32 ? TB : (IL == 16 ? 2 * FB : IL * RB);
+        T1P_INC(TILES);
+        T1P_T(tw);
         cb_wait_front(src_cb, IL);
+        T1P_ADD(WAIT_SRC, tw);
         const uint32_t src = get_read_ptr(src_cb);
 #ifdef T1_DIRECT_L1
         // Both destinations are interleaved L1. Route each face row directly from
@@ -213,6 +248,7 @@ struct Gather {
         [[maybe_unused]] const uint32_t page0 = page;
         [[maybe_unused]] const uint32_t hold = hold0 + slot * 32 * HB;
         [[maybe_unused]] const uint32_t hl = (r0 >> 3) & 1u;   // first or second item of the face pair
+        T1P_T(th);
         if constexpr (B8 && IL == 8 && !(SKIP & 32)) {
             // Exponent byte of source tile il, row c, face side: ((c / 16) * 2 + side) * 16 + c % 16. Held at
             // hold[c][side * 16 + hl * 8 + il], the face row (r0 + il) % 16 of output tile c.
@@ -230,6 +266,7 @@ struct Gather {
                     }
                 }
         }
+        T1P_ADD(GATH, th);
         // Per tile: any other read on this core's NOC (reader.cpp's z pages) reprograms the read command buffer.
 #ifdef T1_GATH_WR
         [[maybe_unused]] const uint64_t local_stage = get_noc_addr(stage0);
@@ -244,7 +281,10 @@ struct Gather {
         for (uint32_t c0 = 0; c0 < 32; c0 += NB) {
             const uint32_t grp = (c0 / NB) & 1u;
             const uint32_t gbase = stage0 + grp * NB * SB;
+            T1P_T(tf);
             if (dirty[grp]) noc_async_writes_flushed();
+            T1P_ADD(WR_FLUSH, tf);
+            T1P_T(tg);
 #ifdef T1_GATH_WR
             if constexpr (!(SKIP & 32)) {
                 ncrisc_noc_write_set_state<false, true>(noc_index, write_cmd_buf, local_stage, B8 ? RB8 : RB);
@@ -354,6 +394,8 @@ struct Gather {
                     }
                 }
             }
+            T1P_ADD(GATH, tg);
+            T1P_T(tb);
 #ifdef T1_GATH_WR
             if constexpr (!(SKIP & 32)) {
                 static_assert(noc_mode == DM_DEDICATED_NOC, "T1_GATH_WR requires DM_DEDICATED_NOC");
@@ -366,6 +408,8 @@ struct Gather {
 #else
             noc_async_read_barrier();
 #endif
+            T1P_ADD(GATH_BAR, tb);
+            T1P_T(tm);
             if constexpr (GM && !(SKIP & 32)) {
                 auto m32 = [](uint32_t mw) -> uint32_t {
                     return ((mw & 0x7FFFu) ? 0xFFFFu : 0u) | (((mw >> 16) & 0x7FFFu) ? 0xFFFF0000u : 0u);
@@ -405,6 +449,8 @@ struct Gather {
                     }
                 asm volatile("" ::: "memory");
             }
+            T1P_ADD(GATH, tm);
+            T1P_T(tw2);
             const bool do_out = !(SKIP & 64) && !(masked && (SKIP & 2048)) && !(!masked && (SKIP & 4096));
             if (do_out) {
                 for (uint32_t j = 0; j < NB; ++j, page += SS) {
@@ -449,14 +495,19 @@ struct Gather {
                 page += NB * SS;
             }
             dirty[grp] = true;
+            T1P_ADD(WR_ISSUE, tw2);
         }
+        T1P_T(te);
         if constexpr (B8 && IL == 8 && !(SKIP & 64)) {
             if (hl)   // the pair's second item: both items' exponents, 32 B a tile
                 for (uint32_t c = 0; c < 32; ++c)
                     noc_async_write(hold + c * HB, out.get_noc_addr(page0 + c * SS, (r0 >> 4) * HB), HB);
         }
+        T1P_ADD(WR_ISSUE, te);
+        T1P_T(tz);
         if constexpr (T1WFL) noc_async_writes_flushed();
         else noc_async_write_barrier();
+        T1P_ADD(WR_BAR, tz);
         dirty[0] = dirty[1] = false;
         cb_pop_front(src_cb, IL);
 #endif
