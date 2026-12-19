@@ -14,6 +14,14 @@ PY=/home/ttuser/bzg/env/bin/python3
 [ -f "$WT/perf/bxf_of3/of3_solo_fold.py" ] || { echo "REFUSED: harness not on this host"; exit 2; }
 O=$WT/artifacts/bxf-of3/sampindep/$MODE-c$CHIP
 mkdir -p "$O"
+# THE LOCK BELONGS TO THE CHIP, not to whatever launched this. A guard that probes "is it already
+# running?" over a network round trip and then launches is racing by construction, and on 2026-12-19
+# it started two copies per chip twice in a row -- both folding on one card and appending to one
+# lane.log. Locking the resource is immune to that whatever double-invokes it.
+# Durable: serialise on the thing that cannot be shared (the card), never on the launcher.
+LK=/tmp/bxf-of3-chip$CHIP.lock
+exec 9>"$LK"
+flock -n 9 || { echo "$(date -u +%FT%TZ) REFUSED: chip $CHIP already has a lane (lock $LK)" >> "$O/lane.log"; exit 7; }
 export TT_VISIBLE_DEVICES=$CHIP TT_BIO_LEASE_CARDS=$CHIP TT_BIO_LEASE_HOLDER=worker:bxf-of3
 export TT_BIO_CACHE=/home/ttuser/bzg/cache BOLTZ_CACHE=/home/ttuser/bzg/cache
 export TT_METAL_CACHE=$WT/.metal-cache-c$CHIP OMP_NUM_THREADS=8 MKL_NUM_THREADS=8
