@@ -13,6 +13,9 @@
 #ifndef T2STATS
 #define T2STATS 0
 #endif
+#ifndef T2_ROVL
+#define T2_ROVL 0
+#endif
 
 void kernel_main() {
     constexpr uint32_t Nt = get_compile_time_arg_val(0);
@@ -55,15 +58,32 @@ void kernel_main() {
     // not block b's, so the read never sees a written row.
     constexpr uint32_t z_cb = tt::CBIndex::c_7;
     const uint32_t tz = get_tile_size(z_cb);
+    const uint32_t rot_z = ((T2_ROVL & 1) != 0) ? (m0 % Nt) : 0;
     auto read_z = [&](uint32_t m) {
         cb_reserve_back(z_cb, Mb * Nt);
         uint32_t w = get_write_ptr(z_cb);
-        constexpr uint32_t MN = Mb * Nt;
-        for (uint32_t t = 0; t < MN; ++t, w += tz) {
-            noc_async_read_page((m + t / Nt * RS) * Nt + t % Nt, o0, w);
+        if constexpr ((T2_ROVL & 1) != 0) {
+            for (uint32_t i = 0; i < Mb; ++i) {
+                const uint32_t row_base = (m + i * RS) * Nt;
+                const uint32_t dst_row = w + i * Nt * tz;
+                for (uint32_t cc = 0; cc < Nt; ++cc) {
+                    uint32_t c = cc + rot_z;
+                    if (c >= Nt) c -= Nt;
+                    noc_async_read_page(row_base + c, o0, dst_row + c * tz);
 #if defined(T2_GPACE) && T2_GPACE > 0
-            if (((t + 1) % T2_GPACE) == 0 && (t + 1) < MN) noc_async_read_barrier();
+                    const uint32_t idx = i * Nt + cc + 1;
+                    if ((idx % T2_GPACE) == 0 && idx < Mb * Nt) noc_async_read_barrier();
 #endif
+                }
+            }
+        } else {
+            constexpr uint32_t MN = Mb * Nt;
+            for (uint32_t t = 0; t < MN; ++t, w += tz) {
+                noc_async_read_page((m + t / Nt * RS) * Nt + t % Nt, o0, w);
+#if defined(T2_GPACE) && T2_GPACE > 0
+                if (((t + 1) % T2_GPACE) == 0 && (t + 1) < MN) noc_async_read_barrier();
+#endif
+            }
         }
     };
     if (nblocks) {
@@ -72,6 +92,7 @@ void kernel_main() {
         cb_push_back(z_cb, Mb * Nt);
     }
 #endif
+    const uint32_t rot_w = ((T2_ROVL & 1) != 0) ? (m0 % Ns) : 0;
     for (uint32_t b = 0; b < nblocks; ++b) {
         const uint32_t m = first_row(b);
 #ifdef T2_ZW
@@ -79,21 +100,42 @@ void kernel_main() {
         if (more) read_z(first_row(b + 1));
 #endif
         cb_wait_front(out_cb, Mb * Nt);
+#ifdef T2_ZW
+        if constexpr ((T2_ROVL & 32) != 0) {
+            if (more) {
+                noc_async_read_barrier();
+                cb_push_back(z_cb, Mb * Nt);
+            }
+        }
+#endif
         uint32_t r = get_read_ptr(out_cb);
         for (uint32_t i = 0; i < Mb; ++i) {
             const uint32_t row = (m + i * RS) * Ns;
             if constexpr (NOWRITE) continue;
-            for (uint32_t c = 0; c < Ns; ++c, r += tb) {
-                noc_async_write_page(row + c, o0, r);
+            if constexpr ((T2_ROVL & 1) != 0 && SPLIT == 1) {
+                const uint32_t src_row = r + i * Ns * tb;
+                for (uint32_t cc = 0; cc < Ns; ++cc) {
+                    uint32_t c = cc + rot_w;
+                    if (c >= Ns) c -= Ns;
+                    noc_async_write_page(row + c, o0, src_row + c * tb);
 #if defined(T2_WPACE) && T2_WPACE > 0
-                if constexpr (SPLIT == 1) {
-                    const uint32_t n = i * Ns + c + 1;
+                    const uint32_t n = i * Ns + cc + 1;
                     if ((n % T2_WPACE) == 0 && n < Mb * Ns) noc_async_writes_flushed();
-                }
 #endif
-            }
-            if constexpr (SPLIT == 2) {
-                for (uint32_t c = 0; c < Ns; ++c, r += tb) noc_async_write_page(row + c, o1, r);
+                }
+            } else {
+                for (uint32_t c = 0; c < Ns; ++c, r += tb) {
+                    noc_async_write_page(row + c, o0, r);
+#if defined(T2_WPACE) && T2_WPACE > 0
+                    if constexpr (SPLIT == 1) {
+                        const uint32_t n = i * Ns + c + 1;
+                        if ((n % T2_WPACE) == 0 && n < Mb * Ns) noc_async_writes_flushed();
+                    }
+#endif
+                }
+                if constexpr (SPLIT == 2) {
+                    for (uint32_t c = 0; c < Ns; ++c, r += tb) noc_async_write_page(row + c, o1, r);
+                }
             }
         }
 #ifdef T2_RES32
@@ -104,9 +146,11 @@ void kernel_main() {
         for (uint32_t t = 0; t < (NOWRITE ? 0 : Mb * Nt); ++t, rc += tc) noc_async_write_page((m + t / Nt * RS) * Nt + t % Nt, o1, rc);
 #endif
 #ifdef T2_ZW
-        if (more) {
-            noc_async_read_barrier();
-            cb_push_back(z_cb, Mb * Nt);
+        if constexpr ((T2_ROVL & 32) == 0) {
+            if (more) {
+                noc_async_read_barrier();
+                cb_push_back(z_cb, Mb * Nt);
+            }
         }
 #endif
         noc_async_writes_flushed();

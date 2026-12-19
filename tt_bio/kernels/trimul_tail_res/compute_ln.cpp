@@ -30,6 +30,9 @@
 #include "api/compute/pack_untilize.h"
 #include "api/compute/tilize.h"
 #endif
+#ifndef T2_ROVL
+#define T2_ROVL 0
+#endif
 #include "../trimul_gin_moved/sigmoid_poly.hpp"
 #include "../trimul_gin_moved/sigmoid_lut2.hpp"
 #if defined(T2_PSIG) && defined(TRISC_PACK)
@@ -220,6 +223,16 @@ ALWI void retile_unit() {
     // bf16 and bfp8 values pass a float32 DEST unchanged.
     constexpr uint32_t RT = 4;
     cb_reserve_back(cb_x, 32 * Kt);
+    if constexpr ((ABL & 128) != 0) {
+        for (uint32_t ct = 0; ct < Kt; ++ct) {
+            for (uint32_t g = 0; g < 32 / RT; ++g) {
+                cb_wait_front(cb_in, RT);
+                cb_pop_front(cb_in, RT);
+            }
+        }
+        cb_push_back(cb_x, 32 * Kt);
+        return;
+    }
     for (uint32_t ct = 0; ct < Kt; ++ct) {
         reconfig_data_format_srca(cb_in);
         copy_tile_to_dst_init_short(cb_in);
@@ -239,30 +252,33 @@ ALWI void retile_unit() {
         pack_untilize_uninit(cb_rm);
         cb_push_back(cb_rm, 32);
 
-        reconfig_data_format_srca(cb_rm);
-        pack_reconfig_data_format(cb_tz);
-        tilize_init(cb_rm, 1, cb_tz);
-        for (uint32_t i = 0; i < 32; ++i) {
-            cb_wait_front(cb_rm, 1);
-            cb_reserve_back(cb_tz, 1);
-            tilize_block(cb_rm, 1, cb_tz);
-            cb_push_back(cb_tz, 1);
-            cb_pop_front(cb_rm, 1);
-        }
-        tilize_uninit(cb_rm, cb_tz);
+        constexpr uint32_t TZ_CHUNK = ((T2_ROVL & 64) != 0) ? 16 : 32;
+        for (uint32_t h0 = 0; h0 < 32; h0 += TZ_CHUNK) {
+            reconfig_data_format_srca(cb_rm);
+            pack_reconfig_data_format(cb_tz);
+            tilize_init(cb_rm, 1, cb_tz);
+            for (uint32_t i = 0; i < TZ_CHUNK; ++i) {
+                cb_wait_front(cb_rm, 1);
+                cb_reserve_back(cb_tz, 1);
+                tilize_block(cb_rm, 1, cb_tz);
+                cb_push_back(cb_tz, 1);
+                cb_pop_front(cb_rm, 1);
+            }
+            tilize_uninit(cb_rm, cb_tz);
 
-        reconfig_data_format_srca(cb_tz);
-        pack_reconfig_data_format(cb_x);
-        transpose_wh_init_short(cb_tz);
-        for (uint32_t i0 = 0; i0 < 32; i0 += RT) {
-            cb_wait_front(cb_tz, RT);
-            tile_regs_acquire();
-            for (uint32_t k = 0; k < RT; ++k) transpose_wh_tile(cb_tz, k, k);
-            tile_regs_commit();
-            tile_regs_wait();
-            for (uint32_t k = 0; k < RT; ++k) pack_tile<true>(k, cb_x, (i0 + k) * Kt + ct);
-            tile_regs_release();
-            cb_pop_front(cb_tz, RT);
+            reconfig_data_format_srca(cb_tz);
+            pack_reconfig_data_format(cb_x);
+            transpose_wh_init_short(cb_tz);
+            for (uint32_t i0 = h0; i0 < h0 + TZ_CHUNK; i0 += RT) {
+                cb_wait_front(cb_tz, RT);
+                tile_regs_acquire();
+                for (uint32_t k = 0; k < RT; ++k) transpose_wh_tile(cb_tz, k, k);
+                tile_regs_commit();
+                tile_regs_wait();
+                for (uint32_t k = 0; k < RT; ++k) pack_tile<true>(k, cb_x, (i0 + k) * Kt + ct);
+                tile_regs_release();
+                cb_pop_front(cb_tz, RT);
+            }
         }
     }
     cb_push_back(cb_x, 32 * Kt);
@@ -833,6 +849,7 @@ void kernel_main() {
         cb_push_back(cb_p, blk);
 #ifdef T2_PSIG
         cb_wait_front(cb_sg, blk);
+        if constexpr ((T2_ROVL & 16) != 0) cb_pop_front(cb_g, blk);
 #endif
         cb_pop_front(cb_a, Mb * Kt);
 
@@ -1010,11 +1027,13 @@ void kernel_main() {
         cb_push_back(cb_copy, blk);
 #endif
         cb_pop_front(cb_p, blk);
-        cb_pop_front(cb_g, blk);
-        cb_pop_front(cb_z, blk);
 #ifdef T2_PSIG
+        if constexpr ((T2_ROVL & 16) == 0) cb_pop_front(cb_g, blk);
         cb_pop_front(cb_sg, blk);
+#else
+        cb_pop_front(cb_g, blk);
 #endif
+        cb_pop_front(cb_z, blk);
         if constexpr (EXTRA & 4) cb_pop_front(cb_mask, Nt);
         if constexpr (FOLD) cb_pop_front(cb_rstd, Mb);
 #if T2STATS
