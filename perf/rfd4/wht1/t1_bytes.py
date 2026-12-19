@@ -1,6 +1,6 @@
 """Compulsory DRAM bytes of one T1 call on Wormhole, counted from the shipped kernel's own tensors.
 
-Card-free. `python3 -I t1_bytes.py` prints the table and writes `t1_bytes.json` beside it.
+Card-free. `python3 -I t1_bytes.py` prints the table; `--out PATH` also writes it as JSON.
 
 Why this exists: it checks `ceiling.py::wh_floor`'s `t1` dataflow term against the shipped kernel's own
 tensors. The answer is that the term is right. RFD4's pair key `(12, 16, 12)` plans ONE channel group under
@@ -11,6 +11,7 @@ The `groups=2` rows below are what it would cost if a size ever ran the two-grou
 The gather is NOT added on top of the bytes here. `abl4` measured the writer gather as net negative to remove
 (9.51 / 9.60 / 9.39 ms without it against 8.58 with): it is how the writes are issued, not extra time.
 """
+import argparse
 import json
 import pathlib
 
@@ -67,4 +68,7 @@ if __name__ == "__main__":
     for k, v in out["rows"].items():
         print(f'{k:40s} {v["read_mb"]:7.1f} MB r  {v["write_mb"]:7.1f} MB w  {v["ms_call"]:.3f} ms/call  '
               f'{v["s_design"]:.2f} s/design')
-    json.dump(out, open(pathlib.Path(__file__).with_name("t1_bytes.json"), "w"), indent=1)
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--out", type=pathlib.Path, help="write the table as JSON here (default: print only)")
+    if (dst := ap.parse_args().out):
+        dst.write_text(json.dumps(out, indent=1) + "\n")
