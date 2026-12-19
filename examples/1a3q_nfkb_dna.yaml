@@ -1,0 +1,16 @@
+version: 1
+# NF-kappa-B p52 homodimer bound to a kappaB DNA site (PDB 1A3Q, X-ray 2.1 A).
+# 592 tokens: 2 x 285 aa protein + an 11 bp DNA duplex. Deposited structure in
+# examples/ground_truth_structures/1a3q.cif; the biological assembly is the ASU, so the
+# fold and the experiment carry the same chains.
+#
+# This is the release gate's protein + nucleic-acid accuracy target. It sits in the
+# 513-768 token band where production opendde-v2 jobs run out of device memory on
+# nucleic-acid inputs while every all-protein leg passes, so the leg grades accuracy and
+# reproduces that failure at once.
+sequences:
+  - protein:
+      id: [A, B]
+      sequence: GPYLVIVEQPKQRGFRFRYGCEGPSHGGLPGASSEKGRKTYPTVKICNYEGPAKIEVDLVTHSDPPRAHAHSLVGKQCSELGICAVSVGPKDMTAQFNNLGVLHVTKKNMMGTMIQKLQRQRLRSRPQGLTEAEQRELEQEAKELKKVMDLSIVRLRFSAFLRSLPLKPVISQPIHDSKSPGASNLKISRMDKTAGSVRGGDEVYLLCDKVQKDDIEVRFYEDDENGWQAFGDFSPTDVHKQYAIVFRTPPYHKMKIERPVTVFLQLKRKRGGDVSDSKQFTYYP
+  - dna: {id: C, sequence: GGGGAATCCCC}
+  - dna: {id: D, sequence: GGGGATTCCCC}
