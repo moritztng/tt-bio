@@ -96,6 +96,8 @@ def main():
             ts = time.perf_counter() - t0
             row = rec.setdefault(name, {"n": 0, "host_s": 0.0, "synced_s": 0.0})
             row["n"] += 1; row["host_s"] += th; row["synced_s"] += ts
+            if a.msa_census and name.startswith(("msa.", "trunk.msa")):
+                row.setdefault("calls", []).append(round(ts, 4))   # per recycle, in call order
             return r
         return w
 
