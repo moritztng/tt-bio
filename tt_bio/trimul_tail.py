@@ -2192,7 +2192,7 @@ T1_DIRECT_L1_A = False            # A/B knob: bypass local gather for L1-residen
 T1_LN_BATCH = False               # A/B knob: stage-major batched LayerNorm in T1 (False/0, True, or 2/4 rows)
 T1_LN_FUSED = None                # tri-state: None = auto under lever trimul_ln_fused, int/False = force
 T1_LN_HIFI4 = False               # bench knob: keep LN at HiFi4 even under non-LoFi fidelity (LoFi forces HiFi4)
-T1_LN_NO_GB = 0                   # bench knob (lever t1_ln_nogb): 1 = 2-pass folded gamma, 2 = 1-pass in-DEST stats
+T1_LN_NO_GB = 0                   # bench knob (lever t1_ln_nogb): 1 = fold LN gamma into the projection weights
 T1_XN8 = False                    # bench knob (lever trimul_t1_xn8): pack single-group xn_cb (c_1) as bfp8
 T1_H_OUTER = False                # A/B knob: decode unit h outer (u -> b, h, xt, yt) for collision-free rr
 T1_GATH_WR = False                # A/B knob: dual-cmd-buf non-posted TRID=1 local L1 write gather
@@ -2374,7 +2374,7 @@ def t1_cb_plan(kt, ct2, ntg, mask, rb=None, nb=None, il=None, w8=False, split=Fa
     tmp_t = (1 if (stats and no_gb)
              else ln_s if ((t1_lnf & 1) and not stats and (no_gb or (t1_lnf & 2)))
              else ln_s * kt)
-    xc_t = 1 if (stats and int(no_gb) == 2) else ln_s * kt
+    xc_t = ln_s * kt
     var_t = 1 if (stats or (t1_lnf & 1)) else ln_s
     f32 = [(11, 1), (12, ln_s), (13, var_t), (14, ln_s), (16, xc_t), (17, tmp_t)]   # eps, mean, var, rstd, xc, tmp
     if stats:
@@ -2664,7 +2664,7 @@ def _build_t1(x, ln_w, ln_b, wpT, wgT, wgo, outs, grid, ckc, mask, eps, il, nb, 
         opts = tuple(opts) + (bool(T1_H_OUTER), bool(T1_GATH_WR), int(T1_FGD), int(T1_ZPRE))
     (opt_lnb, opt_rr, opt_dl1a, opt_qo, opt_dbl, opt_wfl, opt_nostall, opt_zil,
      opt_ho, opt_gwr, opt_fgd, opt_zpre) = opts
-    no_gb = int(no_gb) if no_gb else 0
+    no_gb = 1 if no_gb else 0
     ln_mb = _t1_ln_batch_mb(opt_lnb, il, ln1 == 2, stats is not None, bool(T1_LN1 and groups > 1), no_gb=no_gb)
     ln_batch = bool(ln_mb)
     rb = ln_mb if ln_mb else min(T1_RB, il // 4)
@@ -2944,7 +2944,7 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
         return
     yield gout
     outs = (whole or a_b()) + [gout]
-    no_gb = int(T1_LN_NO_GB) if T1_LN_NO_GB else (int(no_gb) if no_gb else 0)
+    no_gb = 1 if (T1_LN_NO_GB or no_gb) else 0
     xn8 = bool(xn8 or T1_XN8)
     key = ("t1", l1_out, str(x.padded_shape), str(x.dtype), str(wpT.padded_shape), str(wgo.padded_shape), tuple(grid),
            tuple(str(c) for c in ckc), mask is not None, float(eps), sp_sig, RNE, nb,

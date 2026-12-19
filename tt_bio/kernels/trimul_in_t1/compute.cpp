@@ -142,42 +142,6 @@ ALWI void layer_norm_row(uint32_t il) {
         return;
     }
 #if T1_LN_NO_GB && defined(T1STATS) && T1STATS
-#if T1_LN_NO_GB == 2
-    // Single-pass in-DEST LayerNorm when mean & rstd are forwarded and gamma is folded (no cb_xc round-trip).
-    cb_wait_front(cb_x, Kt);
-    cb_wait_front(cb_mean, 1);
-    cb_wait_front(cb_rstd, 1);
-    reconfig_data_format(cb_x, cb_mean);
-    pack_reconfig_data_format(xn_cb);
-    if constexpr (T1XOUT) cb_reserve_back(xo_cb, Kt);
-    for (uint32_t i0 = 0; i0 < Kt; i0 += 4) {
-        const uint32_t n = Kt - i0 < 4 ? Kt - i0 : 4;
-        tile_regs_acquire();
-        sub_bcast_cols_init_short(cb_x, cb_mean);
-        for (uint32_t j = 0; j < n; ++j) sub_tiles_bcast_cols(cb_x, cb_mean, i0 + j, 0, j);
-
-        UNPACK((llk_unpack_A_init<BroadcastType::COL, true, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(
-            false, false, cb_rstd)));
-        MATH((llk_math_eltwise_binary_init<ELWMUL, BroadcastType::COL, LN_CFID,
-                                           EltwiseBinaryReuseDestType::DEST_TO_SRCA>(false)));
-        for (uint32_t j = 0; j < n; ++j) {
-            UNPACK((llk_unpack_A<BroadcastType::COL, true, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_rstd, 0)));
-            MATH((llk_math_eltwise_binary<ELWMUL, BroadcastType::COL, DST_ACCUM_MODE, LN_CFID,
-                                          EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_rstd, cb_rstd, j, true)));
-        }
-        tile_regs_commit();
-        tile_regs_wait();
-        for (uint32_t j = 0; j < n; ++j) {
-            pack_tile<true>(j, xn_cb, (i0 + j) * IL + il);
-            if constexpr (T1XOUT) pack_tile<true>(j, xo_cb, i0 + j);
-        }
-        tile_regs_release();
-    }
-    if constexpr (T1XOUT) cb_push_back(xo_cb, Kt);
-    cb_pop_front(cb_x, Kt);
-    cb_pop_front(cb_mean, 1);
-    cb_pop_front(cb_rstd, 1);
-#else
     // Two-pass LayerNorm with forwarded mean & rstd and host-folded gamma (skips * gamma, + beta, and per-block reconfigs).
     cb_wait_front(cb_x, Kt);
     cb_wait_front(cb_mean, 1);
@@ -221,7 +185,6 @@ ALWI void layer_norm_row(uint32_t il) {
     if constexpr (T1XOUT) cb_push_back(xo_cb, Kt);
     cb_pop_front(cb_xc, Kt);
     cb_pop_front(cb_rstd, 1);
-#endif
 #elif defined(T1_LN_FUSED) && (T1_LN_FUSED & 2) && defined(T1STATS) && T1STATS
     // Two-pass in-DEST LayerNorm when mean and rstd are forwarded (eliminates cb_tmp + second cb_xc round-trips).
     cb_wait_front(cb_x, Kt);
@@ -325,43 +288,6 @@ ALWI void layer_norm_stats_batch(uint32_t b0) {
         }
         return;
     }
-#if T1_LN_NO_GB == 2
-    cb_wait_front(cb_x, MK);
-    cb_wait_front(cb_mean, Mb);
-    cb_wait_front(cb_rstd, Mb);
-    reconfig_data_format(cb_x, cb_mean);
-    pack_reconfig_data_format(xn_cb);
-    for (uint32_t mi = 0; mi < Mb; ++mi) {
-        if constexpr (T1XOUT) cb_reserve_back(xo_cb, Kt);
-        for (uint32_t i0 = 0; i0 < Kt; i0 += 4) {
-            const uint32_t n = Kt - i0 < 4 ? Kt - i0 : 4;
-            tile_regs_acquire();
-            sub_bcast_cols_init_short(cb_x, cb_mean);
-            for (uint32_t j = 0; j < n; ++j) sub_tiles_bcast_cols(cb_x, cb_mean, mi * Kt + i0 + j, mi, j);
-
-            UNPACK((llk_unpack_A_init<BroadcastType::COL, true, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(
-                false, false, cb_rstd)));
-            MATH((llk_math_eltwise_binary_init<ELWMUL, BroadcastType::COL, LN_CFID,
-                                               EltwiseBinaryReuseDestType::DEST_TO_SRCA>(false)));
-            for (uint32_t j = 0; j < n; ++j) {
-                UNPACK((llk_unpack_A<BroadcastType::COL, true, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_rstd, mi)));
-                MATH((llk_math_eltwise_binary<ELWMUL, BroadcastType::COL, DST_ACCUM_MODE, LN_CFID,
-                                              EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_rstd, cb_rstd, j, true)));
-            }
-            tile_regs_commit();
-            tile_regs_wait();
-            for (uint32_t j = 0; j < n; ++j) {
-                pack_tile<true>(j, xn_cb, (i0 + j) * IL + b0 + mi);
-                if constexpr (T1XOUT) pack_tile<true>(j, xo_cb, i0 + j);
-            }
-            tile_regs_release();
-        }
-        if constexpr (T1XOUT) cb_push_back(xo_cb, Kt);
-    }
-    cb_pop_front(cb_x, MK);
-    cb_pop_front(cb_mean, Mb);
-    cb_pop_front(cb_rstd, Mb);
-#else
     cb_wait_front(cb_x, MK);
     cb_wait_front(cb_mean, Mb);
     reconfig_data_format(cb_x, cb_mean);
@@ -408,7 +334,6 @@ ALWI void layer_norm_stats_batch(uint32_t b0) {
     }
     cb_pop_front(cb_xc, MK);
     cb_pop_front(cb_rstd, Mb);
-#endif
 }
 #endif
 
