@@ -318,13 +318,18 @@ BH_LEVERS_NORMAL = LEVERS_NORMAL | {"triatt_tail", "adaln_mod", "transition_ws",
                                    "dit_cond_l1", "dit_act_l1", "pair_ln", "pair_ln_hm", "apb_qkvf_bf16", "ie_dev",
                                    "dit_ew_f32", "dit_cond_sh8", "atom_trans_gres", "dit_bias8", "pair_trans_pb",
                                    "diff_lanes", "dit_qsplit", "dit_sdpa_rd", "dit_sig_cons", "dit_sig_bf16",
-                                   "dit_hifi2", "dit_w8", "dit_qkvf_h2", "triatt_lofi_sn", "dit_gres_m2",
+                                   "dit_hifi2", "dit_w8", "dit_qkvf_h2", "triatt_lofi_sn", "dit_gres_m2", "dit_gres_96", "dit_fc12g_b2a_96",
                                    "dit_act_l1_tok", "dit_cond_l1_b1"}
 # dit_gres_m2 + dit_act_l1_tok + dit_cond_l1_b1 (bit-exact, 2026-12-18): single-fold token DiT keeps its four [512, 768]
 # layer activations and its three conditioning streams in L1 between programs (8x8 mm_gres, LN_FAST AdaLN, 1D-mcast
 # G=8 conditioning chunks). qb2 card 1, cdk2x2 512, traced, 8 interleaved pairs: -0.136 s/fold median (off 4.724 s
 # @ 1294 MHz -> on 4.552 s @ 1328 MHz, 7/8 pairs faster), one CIF digest across all 16 folds; 256/768/1024 smokes
 # bit-exact (state/bzx/DITFUSE.md).
+# dit_gres_96 + dit_fc12g_b2a_96 (bit-exact, 2026-12-19): token-DiT o_proj on a 96-core multicast grid and the
+# fc12g -> b_to_a transition fused L1-resident on the same 96 cores (tt_bio/dit_mcast.py), both summing K-blocks in
+# mm_gres order so the CIF does not move. Act only when the token axis pads to 512. qb2 card 2, cdk2x2 512, traced,
+# 8 ABBA pairs: -0.133 s/fold balanced (SE 0.016, AICLK medians 1256-1343 MHz), one CIF digest across all 18 folds
+# (state/bzx/DITGRID.md).
 # triatt_lofi is fast-only (2026-12-17): it is the whole of the drift that the 88-fold cropped-512 normal grade saw
 # between PR #53 and PR #74. Bisected by PR on 88 paired folds per arm (state/bzg/MAINGRADE.md): #65 TM -0.0032
 # [-0.0080, +0.0015] passes, #70 (the PR that put triatt_lofi in Blackhole normal) TM -0.0076 [-0.0148, -0.0013]

@@ -1184,16 +1184,17 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
           "trimul_t2m", "trimul_t2cm", "dit_fuse", "pair_mm", "ref_memo", "edm_device", "ws_l1acc", "ws_resid", "pib_where", "relp_host",
           "trimul_t2w", "narrow_bw16", "ws_l1dest", "opm_jd", "trimul_gin_hifi2", "trimul_gin_b8",
           "ef2_bit_draw", "ef2_pair_init", "ef2_lm_combine", "ef2_relpos_lookup",
-          "ef2_atom_ffn_split", "ef2_zt_bg", "ef2_conf_flat", "ef2_keep_mul", "ef2_conf_rm", "dit_hifi2", "dit_qsplit", "dit_sdpa_rd", "dit_qbox", "dit_mask_bf16", "dit_mask_chain", "dit_mask_mcast", "dit_kv_res", "dit_mask_dest", "dit_bias8", "dit_adaln_m5", "trimul_t1b8", "trimul_t1b8_il16", "trimul_t1_c256", "trimul_t1_c384", "trimul_t1_c320", "trimul_t1_c448", "trimul_t1_c512",
+          "ef2_atom_ffn_split", "ef2_zt_bg", "ef2_conf_flat", "ef2_keep_mul", "ef2_conf_rm", "dit_hifi2", "dit_qsplit", "dit_sdpa_rd", "dit_qbox", "dit_mask_bf16", "dit_mask_chain", "dit_mask_mcast", "dit_kv_res", "dit_mask_dest", "dit_bias8", "dit_adaln_m5", "trimul_t1b8", "trimul_t1b8_il16", "trimul_t1_wstream", "trimul_t1_c256", "trimul_t1_c384", "trimul_t1_c320", "trimul_t1_c448", "trimul_t1_c512",
           "dit_shoist", "triatt_ln", "apb_ln", "ws_lofi", "ws_lut2", "ws_chain", "ws_resid2", "ws_hsplit", "dit_kc", "dit_mask16", "trimul_sig6", "trimul_sig_lut2", "trimul_t1_lut2z", "trimul_gin_fuse",
           "dit_cond_jit", "relp_gather", "apb_cat", "dit_qkvf", "trimul_bres", "atomp_dev", "ie_dev", "lm_qk_chain",
           "lm_gate_ng", "lm_sdpa_stock", "lm_ln_stock", "lm_k64", "lm_linear", "triatt_hifi2", "dit_cond_jcat", "triatt_lofi", "triatt_lofi_sn", "triatt_k1", "ef2_atom_rope", "trunk_hifi2", "dit_sigf32",
           "triatt_ln_b8", "triatt_ln_b8g", "trimul_t1w8", "atom_l1", "trimul_gin_w8", "dit_l1", "opm_b8cfg", "trimul_bres_bh", "ws_psilu",
+          "trimul_t1_c448g2",
             "trimul_t2fold", "dit_mask8", "trimul_bres_b8", "ws_b8_plain", "dit_shard", "dit_shoist_mm", "dit_step_mm", "dit_fc123g", "dit_tl1", "dit_cond_grid", "dit_cond_l1", "dit_act_l1", "trimul_t1_psig", "trimul_t2_psig", "pz_device", "dit_mod16", "pair_mm_tr", "triatt_q10", "bres_ta_hifi3", "pair_block", "pair_tail",
            "pair_bias_rms", "pair_write_res", "dit_cond_steps", "trimul_bres_hifi2", "pair_tail_small", "pair_bf16z",
            "pair_tail_cm", "pair_batch", "pair_block_hifi2", "pair_block_fast", "pair_block_lofi", "trimul_t1g8", "trimul_tail_hifi2", "pair_bfp8z",
            "trimul_t1_fgate", "trimul_t1_fgmask", "trimul_t1b8_near", "pair_x8", "pair_x8t", "triatt_sdpa_f32s", "tok_recycle_mm", "tok_w8", "trimul_x8", "ws_ln_resid", "dit_pad_short", "bg_featproc", "ef2_msa_ffn", "ef2_opm_proj",
-           "trimul_t1_gx", "trimul_t1_big", "trimul_t1_lnpass", "trimul_t1split", "trimul_t1_hrr", "adaln_at", "adaln32", "dit_kl1", "mask_at_mix", "mask_at_mix_z8", "trunk_trace", "dit_z16",
+           "trimul_t1_gx", "trimul_t1_big", "trimul_t1_lnpass", "trimul_t1split", "trimul_t1_hrr", "trimul_t1_b8b", "adaln_at", "adaln32", "dit_kl1", "mask_at_mix", "mask_at_mix_z8", "trunk_trace", "dit_z16",
            "dit_qkvf_h4", "dit_rec_at", "dit_rec_k", "dit_rec_g",
            "ws_ln_t1l1", "dit_gres", "dit_lean", "dit_gres_n3", "atom_kvw", "trimul_t1_stats", "trimul_t1_stats2", "pair_bias_fuse",
            "triatt_head_groups", "triatt_tail_free", "small_mm",
@@ -1201,9 +1202,9 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
            "dit_mmgate", "triatt_tail_t_pipe", "apb_sdpa", "apb_qkvf", "triatt_stream", "triatt_pack_grid", "triatt_tail_pg",
            "pwa_heads", "pwa_mm_hifi3", "pair_recycle", "triatt_sdpa_tail",
            "pair_ln", "pair_ln_hm", "apb_qkvf_bf16", "dit_w8", "dit_qkvf_h2",
-           "dit_ew_f32", "dit_sparse_a2t", "dit_cond_sh8", "atom_trans_gres", "pair_trans_pb", "pair_trans_pb_lofi", "diff_lanes", "dit_sig_bf16", "dit_sig_cons", "dit_gres_m2", "dit_act_l1_tok", "dit_cond_l1_b1",
+           "dit_ew_f32", "dit_sparse_a2t", "dit_cond_sh8", "atom_trans_gres", "pair_trans_pb", "pair_trans_pb_lofi", "diff_lanes", "dit_sig_bf16", "dit_sig_cons", "dit_gres_m2", "dit_gres_96", "dit_fc12g_b2a_96", "dit_fc12g_f32", "dit_fc12g_fpu", "dit_lofi", "dit_act_l1_tok", "dit_cond_l1_b1",
            "tok_exact_clean", "tok_adaln_packed", "tok_qkv_packed", "tok_qkvg_packed", "tok_adaln_w8", "tok_mm2d", "tok_min_mm", "tok_min_mm_f16", "tok_attn_mask_fused", "tok_rms_adaln", "tok_rms_adaln_packed", "tok_cond_bcast",
-           "trimul_t2pk", "trimul_ln_fused")
+           "trimul_t2pk", "trimul_ln_fused", "ef2_dev_pair_state", "ef2_dev_lm_dropout")
 # Named but in no shared mode set until their fold grade puts them in one. ESMFold2's own --fast set
 # (esmfold2_runtime.LEVERS_FAST) names trimul_b8in and the ef2_* switches, graded on ESMFold2's fold. AF2 names
 # triatt_tail_bias and pair_mm in its own set: graded on AF2-IG only, and each would reach any other
@@ -1223,16 +1224,17 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
 # trunk_trace changes no arithmetic -- a replay is the captured program on new input-buffer contents --
 # so it owes a digest comparison rather than a fold grade. It is named here so that it stays out of
 # every shared --fast set until RFD4's own set asks for it.
-UNGRADED_LEVERS = frozenset({"trimul_t2pk", "trimul_ln_fused", "atom_mod", "triatt_tail_pg", "trimul_t1b8_near", "pwa_mm_hifi3", "atom_ws", "atom_gres", "trunk_trace", "triatt_tail_zt", "triatt_sdpa_tail", "triatt_head_groups", "triatt_tail_free", "dit_z16", "dit_bf16", "atom_kvcat", "bres_ta_hifi3", "pz_device", "trimul_b8in", "inproj_k6", "inproj_split", "dit_bpad", "atom_mm16", "triatt_tail_bias", "dit_cond_hifi2", "ws_ln", "dit_fuse",
+UNGRADED_LEVERS = frozenset({"trimul_t2pk", "trimul_ln_fused", "trimul_t1_b8b", "ef2_dev_pair_state", "ef2_dev_lm_dropout", "atom_mod", "triatt_tail_pg", "trimul_t1b8_near", "pwa_mm_hifi3", "atom_ws", "atom_gres", "trunk_trace", "triatt_tail_zt", "triatt_sdpa_tail", "triatt_head_groups", "triatt_tail_free", "dit_z16", "dit_bf16", "atom_kvcat", "bres_ta_hifi3", "pz_device", "trimul_b8in", "inproj_k6", "inproj_split", "dit_bpad", "atom_mm16", "triatt_tail_bias", "dit_cond_hifi2", "ws_ln", "dit_fuse",
                              "pair_mm", "ref_memo", "trimul_t2m", "edm_device", "ws_l1acc", "pib_where", "relp_host", "trimul_t2w",
                              "narrow_bw16", "ws_l1dest", "trimul_gin_hifi2", "trimul_gin_b8",
                              "ef2_bit_draw", "ef2_pair_init", "ef2_lm_combine",
                              "ef2_relpos_lookup", "ef2_atom_ffn_split", "ef2_zt_bg", "ef2_conf_flat", "ef2_keep_mul", "ef2_conf_rm", "dit_hifi2", "dit_qsplit", "dit_sdpa_rd", "dit_qbox", "dit_mask_bf16", "dit_mask_chain", "dit_mask_mcast", "dit_mask_dest", "dit_bias8", "dit_adaln_m5",
-                             "trimul_t1b8", "trimul_t1b8_il16", "trimul_t1_c256", "trimul_t1_c384", "trimul_t1_c320", "trimul_t1_c448", "trimul_t1_c512",
+                             "trimul_t1b8", "trimul_t1b8_il16", "trimul_t1_wstream", "trimul_t1_c256", "trimul_t1_c384", "trimul_t1_c320", "trimul_t1_c448", "trimul_t1_c512",
                              "dit_shoist", "triatt_ln", "apb_ln", "ws_lofi", "ws_lut2", "ws_chain", "ws_resid2", "ws_hsplit", "dit_kc", "dit_mask16", "trimul_sig6", "trimul_sig_lut2", "trimul_t1_lut2z", "trimul_gin_fuse",
                              "dit_cond_jit", "relp_gather", "apb_cat", "dit_qkvf", "triatt_hifi2", "dit_cond_jcat",
                              "triatt_lofi", "triatt_lofi_sn", "triatt_k1", "ef2_atom_rope", "trunk_hifi2", "dit_sigf32", "triatt_ln_b8",
                              "triatt_ln_b8g", "trimul_t1w8", "trimul_gin_w8", "opm_b8cfg", "trimul_bres_bh", "ws_psilu",
+                             "trimul_t1_c448g2",
                              "trimul_t2fold", "dit_mask8", "trimul_bres_b8", "ws_b8_plain", "dit_shoist_mm", "dit_step_mm", "dit_fc123g",
                              "trimul_t1_psig", "dit_mod16", "pair_mm_tr", "triatt_q10", "pair_block", "pair_tail",
                              "pair_bias_rms", "pair_write_res", "trimul_bres_hifi2", "pair_tail_small", "pair_bf16z",
@@ -1245,7 +1247,7 @@ UNGRADED_LEVERS = frozenset({"trimul_t2pk", "trimul_ln_fused", "atom_mod", "tria
                              "dit_mmgate", "triatt_tail_t_pipe", "apb_sdpa", "apb_qkvf", "triatt_stream", "triatt_pack_grid", "pair_recycle",
                              "dit_cond_l1", "dit_act_l1", "pair_ln", "pair_ln_hm", "apb_qkvf_bf16", "dit_w8", "dit_qkvf_h2",
                              "dit_ew_f32", "dit_sparse_a2t", "dit_cond_sh8", "atom_trans_gres", "pair_trans_pb", "pair_trans_pb_lofi",
-                             "diff_lanes", "dit_sig_bf16", "dit_sig_cons", "dit_gres_m2", "dit_act_l1_tok", "dit_cond_l1_b1",
+                             "diff_lanes", "dit_sig_bf16", "dit_sig_cons", "dit_gres_m2", "dit_gres_96", "dit_fc12g_b2a_96", "dit_fc12g_f32", "dit_fc12g_fpu", "dit_lofi", "dit_act_l1_tok", "dit_cond_l1_b1",
                              "tok_exact_clean", "tok_adaln_packed", "tok_qkv_packed", "tok_qkvg_packed", "tok_adaln_w8", "tok_mm2d", "tok_min_mm", "tok_min_mm_f16", "tok_attn_mask_fused", "tok_rms_adaln", "tok_rms_adaln_packed", "tok_cond_bcast"})
 # trimul_gin is fast-only. Fast grade (fast vs fast+trimul_gin, Wormhole, 9DBP/9W89/9W8A, 21 paired folds)
 # PASS: docking 5/21 -> 9/21, every CI covers 0 or sits on the better side. Normal grade against stack6
@@ -3606,6 +3608,20 @@ def dit_gres_mm(x, w, gate, resid, ckc, k1, memory_config=None):
     # cores in 1 M-block with identical K-reduction order (bit-exact, -8% to -11%).
     bh_120 = (not is_wormhole() and k1 and lever("dit_gres_n3") and not lever("dit_lean")
               and (kt, nt) in ((32, 24), (48, 24)) and COMPUTE_GRID_MAIN == (12, 10) and 100 <= mt <= 130)
+    # 96-core (8x12) zero-RTA multicast gated-residual linear: 12 N-cols (N_block=2) x 8 M-rows (M_block=2),
+    # bit-exact with mm_gres (same K_block=4, fp32-DST, exact bf16 SFPU sigmoid when sig_gate=True).
+    if (not is_wormhole() and k1 and lever("dit_gres_96") and lever("dit_gres_n3") and not lever("dit_lean")
+            and (kt, nt) in ((32, 24), (48, 24)) and mt == 16 and resid.dtype == ttnn.bfloat16
+            and COMPUTE_GRID_MAIN[0] >= 11 and COMPUTE_GRID_MAIN[1] >= 9):
+        from tt_bio import dit_mcast
+        out = dit_mcast.matmul_gate_add_8x12v3(
+            x, w, tuple(gate) if isinstance(gate, _ColWin) else gate, resid, ckc,
+            memory_config=memory_config or ttnn.DRAM_MEMORY_CONFIG, kb=4,
+            sig_gate=isinstance(gate, _SigColWin),
+        )
+        if out is not None:
+            DIT_GRES_STATS[0] += 1
+            return out
     # At B=1 512aa (mt=16, nt=24), (4,4,3,1,3) on (11,10) pads every active core to M_block=4 for only 2 real
     # row tiles (50% wasted work + 46 idle cores). (2,4,3,1,3) on (8,8) keeps K_block=4 and subblock=1x3 (bit-exact).
     bh_m2 = (not is_wormhole() and k1 and lever("dit_gres_m2") and lever("dit_gres_n3") and not lever("dit_lean")
@@ -3986,8 +4002,19 @@ def fused_sdpa(q, k, v, attn_mask=None, *, scale: float, is_causal: bool = False
         attn_mask = hit[1]
     if q.dtype == ttnn.float32:
         return _sdpa_fp32(q, k, v, attn_mask, scale)
-    return ttnn.transformer.scaled_dot_product_attention(
-        q, k, v, attn_mask=attn_mask, is_causal=is_causal, scale=scale, **kw)
+    mask_dram = None
+    if (attn_mask is not None and hasattr(attn_mask, "memory_config")
+            and attn_mask.memory_config().buffer_type != ttnn.BufferType.DRAM):
+        # Stock SDPA hard-fatals on an L1 mask (e.g. triatt_ln l1_outs under triatt_ln_b8
+        # when a narrow site like Mol-1 template embedder c_z=64 falls through to stock SDPA).
+        mask_dram = ttnn.to_memory_config(attn_mask, ttnn.DRAM_MEMORY_CONFIG)
+        attn_mask = mask_dram
+    try:
+        return ttnn.transformer.scaled_dot_product_attention(
+            q, k, v, attn_mask=attn_mask, is_causal=is_causal, scale=scale, **kw)
+    finally:
+        if mask_dram is not None:
+            ttnn.deallocate(mask_dram)
 
 
 def _sdpa_fp32(q, k, v, mask, scale):
@@ -10764,14 +10791,48 @@ def device_generation():
     return _device_generation
 
 
+def _holds_device_tensor(v, depth: int = 0) -> bool:
+    if isinstance(v, ttnn.Tensor):
+        return v.storage_type() == ttnn.StorageType.DEVICE
+    if depth < 2 and isinstance(v, (tuple, list)):
+        return any(_holds_device_tensor(x, depth + 1) for x in v)
+    if depth < 2 and isinstance(v, dict):
+        return any(_holds_device_tensor(x, depth + 1) for x in v.values())
+    return False
+
+
+def drop_device_caches() -> int:
+    """Drop every entry of a tt_bio module-level dict whose value holds a device tensor.
+
+    Run by cleanup() while the device is still open. A worker closes and reopens its chip
+    on a model switch, and a module-level cache survives that: keyed on ``device.id()``,
+    which the reopened chip shares, or on ``id(device)``, which a new device object can
+    reuse, it hands a later fold a tensor whose buffer points at the closed device's freed
+    allocator. A custom program built on it dies in ``TensorAccessorArgs`` ->
+    ``AllocatorImpl::get_alignment`` (SIGSEGV at 0x2c): 191 prod worker deaths
+    2026-12-16..19, in bursts when an account's mol1 sweep landed on chips serving
+    opendde-v2. One sweep here instead of a device_generation() key in each of the ~200
+    caches, so a cache added later is covered too. Returns the entries dropped."""
+    dropped = 0
+    for name, mod in list(sys.modules.items()):
+        if mod is None or not (name == "tt_bio" or name.startswith("tt_bio.")):
+            continue
+        for obj in list(vars(mod).values()):
+            if type(obj) is dict:
+                stale = [k for k, v in list(obj.items()) if _holds_device_tensor(v)]
+                for k in stale:
+                    obj.pop(k, None)
+                dropped += len(stale)
+    return dropped
+
+
 def cleanup():
     global _device, _trace_region_size, _device_lease, _device_generation
     if _device is not None:
         # Drain queued work before closing so teardown is deterministic; a hung chip raises
         # here, once, instead of timing out again inside _close_device_locked.
         _drain_or_raise(_device)
-        _ZERO_MASKS.clear()  # device tensors, freed while the device is still open
-        _ZERO_MASKS_SETTLED.clear()
+        drop_device_caches()  # device tensors, freed while the device is still open
         _close_device_locked(_device)
         _device = None
         _trace_region_size = 0
@@ -11006,6 +11067,18 @@ def _hifi2_ckc(c):
     return h[1]
 
 
+_LOFI_CKCS: dict = {}
+
+
+def _lofi_ckc(c):
+    """`c` at LoFi, everything else kept; gated precision knob for token-DiT screening."""
+    h = _LOFI_CKCS.get(id(c))
+    if h is None:
+        h = _LOFI_CKCS[id(c)] = (c, type(c)(math_fidelity=ttnn.MathFidelity.LoFi, math_approx_mode=c.math_approx_mode,
+                                             fp32_dest_acc_en=c.fp32_dest_acc_en, packer_l1_acc=c.packer_l1_acc))
+    return h[1]
+
+
 class Module:
     # Set on the bf16 token DiT's modules (`DiffusionTransformer.mark_hifi2_site`): under dit_hifi2 their
     # compute config reads at HiFi2, decided per access so a lever set chosen after construction applies.
@@ -11023,8 +11096,11 @@ class Module:
     @property
     def compute_kernel_config(self):
         c = self._ckc
-        if self._hifi2_site and c is not None and lever("dit_hifi2"):
-            return _hifi2_ckc(c)
+        if self._hifi2_site and c is not None:
+            if lever("dit_lofi"):
+                return _lofi_ckc(c)
+            if lever("dit_hifi2"):
+                return _hifi2_ckc(c)
         return c
 
     @compute_kernel_config.setter
@@ -12990,8 +13066,12 @@ class TriangleMultiplication(Module):
                             # Fallback when res_a declines or is disabled:
                             # Outgoing (TA=0): depth=2, a_depth=1 fits 565 KB <= 602 KB.
                             # Incoming (TA=1): depth=1, a_depth=2, ag=4 pipelines reader + transpose_wh.
-                            sp, dep, ad, ag, bud = ((2, 1, 2, 4, min(580 * 1024, live_free)) if defer_a
-                                                    else (2, 2, 1, 0, min(602000, live_free)))
+                            if b_chunk.dtype == ttnn.bfloat8_b:
+                                sp, dep, ad, ag, bud = ((1, 1, 2, 4, live_free) if defer_a
+                                                        else (1, 1, 2, 0, live_free))
+                            else:
+                                sp, dep, ad, ag, bud = ((2, 1, 2, 4, min(580 * 1024, live_free)) if defer_a
+                                                        else (2, 2, 1, 0, min(602000, live_free)))
                         else:
                             sp = bres_split
                             dep = getattr(_bmm_res, "FORCE_DEPTH", None)
@@ -16106,8 +16186,29 @@ class AttentionPairBias(Module):
                     ttnn.deallocate(u)
         else:
             # The fp32 program stays at HiFi4 even recentred: HiFi2 here tilts the BH bond error radial again (diffcost.md s8).
+            # The L1 chain this starts needs ONE budget that covers the whole of it. `qkv` is
+            # already in L1 on a budget of its own (`tok_qkv_l1`, headroom 1.5) that priced `qkv`
+            # alone; `o` lands beside it keyed on `qkv.memory_config()`, and `_out_proj`'s `l1_o`
+            # then keeps the gate and the gated product there keyed on `o.memory_config()`. Four
+            # tensors on a one-tensor budget.
+            #
+            # It bites in the device-resident EDM rollout, which runs the whole multiplicity as
+            # one chunk, so the footprint scales with the sample chunk width: a 512-token
+            # OpenDDE v2 fold folded at 2, 3 and 4 samples and died at 5 with `Statically
+            # allocated circular buffers in program 654 clash with L1 buffers` (L1 buffer at
+            # 960512, CB region to 1018368). Ten and sixteen samples folded only because the
+            # chunker splits them and `edm_device` stands down, so the leading dim never reached
+            # five there: a static placement that fails at one width is a latent crash for any
+            # input that lands on it. Priced whole, five samples refuses 62.9 MB and `o` goes to
+            # DRAM, which self-disables the rest of the chain behind it.
+            #
+            # A per-site bisect (BH .33, 2026-12-18) showed breaking any single link clears the
+            # clash and costs nothing measurable: 50.07 / 50.14 / 50.37 s for the three candidate
+            # sites against 51.71 s with every `dit_act_l1` placement in DRAM, AICLK 1325-1343.
+            o_l1 = _l1_fits(_padded_bytes(tuple(qkv.shape), 2)
+                            + 3 * _padded_bytes((int(qkv.shape[0]), n, hp), 2), 1.0, _DIT_L1_RESERVE)
             o_mc = (ttnn.L1_MEMORY_CONFIG if not fp32 and (lever("dit_act_l1") or apb_bf16) and not self.recentre
-                    and n == seq and qkv.memory_config() == ttnn.L1_MEMORY_CONFIG else None)
+                    and n == seq and qkv.memory_config() == ttnn.L1_MEMORY_CONFIG and o_l1 else None)
             o = (_sdpa32_fused(ttnn.unsqueeze(qkv, 1), z, self.head_dim ** -0.5, self.n_heads, out_w=hp) if fp32 else
                  _sdpa32_fused(ttnn.unsqueeze(qkv, 1), z, self.head_dim ** -0.5, self.n_heads,
                                out_dtype=ttnn.bfloat16,
@@ -17424,21 +17525,25 @@ class Transition(Module):
             return x
         chunks = ttnn.chunk(x, -(-H // transition_h_chunk_size), dim=1)
         dram_peak(f"transition4d chunked (eager, h={transition_h_chunk_size}) [z={'x'.join(str(d) for d in x.shape)}]")
+        # The row blocks join through `_acc_concat`, whose refused device join assembles the same bytes on the
+        # host. `_concat_to` here was the one pair-transition join without that fallback, so `host_acc_after_refusal`'s
+        # "re-running it with them joined on the host" re-ran the same device concat: OpenDDE v2's refiner at
+        # Nw 1472 on a Wormhole chip with 1.1 GB more resident was refused 150 MiB twice and the fold died, the
+        # 150 MiB class of JapanFold's 12-13 OpenDDE v2 OOMs (state/jwc/FAIL.md).
         if add_rows:
             # w-chunked: no shipped shape lands here (see the W gate above); keep the old join + add_.
             TRANSITION_ADD_ROWS_STATS[1] += 1
-            out = _concat_to([
+            out = _acc_concat([
                 ttnn.concat([swiglu(c[:, :, w:min(w + w_chunk, W), :]) for w in range(0, W, w_chunk)], dim=2)
                 for c in chunks
-            ], 1, None)
+            ], 1, False)
             return _add_input(x, out)
         if not w_chunked:
-            return _concat_to(
-                [swiglu(c) for c in chunks], 1, memory_config)
-        return _concat_to([
+            return _acc_concat([swiglu(c) for c in chunks], 1, False, memory_config)
+        return _acc_concat([
             ttnn.concat([swiglu(c[:, :, w:min(w + w_chunk, W), :]) for w in range(0, W, w_chunk)], dim=2)
             for c in chunks
-        ], 1, memory_config)
+        ], 1, False, memory_config)
 
 
 def _z_compute(z: ttnn.Tensor, wide: bool) -> ttnn.Tensor:
@@ -18884,6 +18989,27 @@ class ConditionedTransitionBlock(Module):
                 layout=ttnn.TILE_LAYOUT, device=self.device, dtype=self.a_to_b_weight.dtype)
         return self._w3
 
+    def _w123_12(self):
+        """gates | swish | a_to_b interleaved across 12 N-cols for 96-core `fc12g_b2a_8x12`."""
+        if not (lever("dit_fc123g") and lever("silu_f32")):
+            return None
+        from tt_bio import dit_mcast
+        if self._dit_w8_on():
+            if "w3_12" not in self._w8:
+                if CAPTURING[0]:
+                    return getattr(self, "_w3_12", None)
+                swish, gates = torch.chunk(self.weights["swish_gate.0.weight"], chunks=2, dim=0)
+                self._w8["w3_12"] = ttnn.from_torch(
+                    dit_mcast.interleave_w3_8x12(gates.t(), swish.t(), self.weights["a_to_b.weight"].t()),
+                    layout=ttnn.TILE_LAYOUT, device=self.device, dtype=ttnn.bfloat8_b)
+            return self._w8["w3_12"]
+        if getattr(self, "_w3_12", None) is None:
+            swish, gates = torch.chunk(self.weights["swish_gate.0.weight"], chunks=2, dim=0)
+            self._w3_12 = ttnn.from_torch(
+                dit_mcast.interleave_w3_8x12(gates.t(), swish.t(), self.weights["a_to_b.weight"].t()),
+                layout=ttnn.TILE_LAYOUT, device=self.device, dtype=self.a_to_b_weight.dtype)
+        return self._w3_12
+
     def __call__(
         self, a: ttnn.Tensor, s: ttnn.Tensor, large_seq_len: bool = False, cond=None, residual=None,
         free_after_adaln=None, out_mc=None,
@@ -18899,6 +19025,27 @@ class ConditionedTransitionBlock(Module):
         if callable(s_out):
             s_out = s_out()
         b_to_a_w = self._w_b8("b2a", self.b_to_a_weight)
+        if (lever("dit_fc12g_b2a_96") and lever("dit_shard") and lever("dit_fc123g") and lever("silu_f32")
+                and lever("dit_gres") and not is_wormhole() and not self.atom_level and self.a_to_b_gate
+                and residual is not None and isinstance(s_out, _ColWin)
+                and COMPUTE_GRID_MAIN[0] >= 11 and COMPUTE_GRID_MAIN[1] >= 9
+                and a.dtype == ttnn.bfloat16 and residual.dtype == ttnn.bfloat16
+                and prod(int(d) for d in tuple(a.padded_shape)[:-1]) == 512
+                and int(a.padded_shape[-1]) == 768 and int(self.swish_weight.shape[-1]) == 1536
+                and int(b_to_a_w.shape[-1]) == 768):
+            w3_12 = self._w123_12()
+            if w3_12 is not None:
+                from tt_bio import dit_mcast
+                fused_out = dit_mcast.fc12g_b2a_8x12(
+                    a, w3_12, b_to_a_w, tuple(s_out), residual, self.compute_kernel_config,
+                    memory_config=out_mc or ttnn.DRAM_MEMORY_CONFIG,
+                    exact_partials=not lever("dit_fc12g_f32"),
+                    sig_gate=isinstance(s_out, _SigColWin),
+                    mul_fpu=lever("dit_fc12g_fpu"),
+                )
+                if fused_out is not None:
+                    ttnn.deallocate(a)
+                    return fused_out
         gres = self._gres_fn(s_out, residual, b_to_a_w, out_mc=out_mc)
         b_a = (_dit_transition_sharded(a, self.swish_weight, self.gates_weight, self.a_to_b_weight,
                                        b_to_a_w, self.compute_kernel_config, self._w123(), out_fn=gres)

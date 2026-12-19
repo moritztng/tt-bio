@@ -1,26 +1,26 @@
 {
   "cards": {
     "tt-galaxy-wh-l": {
-      "recorded": "2026-12-16",
-      "host": "UF-EV-A4-GWH01",
-      "commit": "bc388f8f9",
+      "recorded": "2026-12-19",
+      "host": "UF-EV-A4-GWH02",
+      "commit": "def92c2ca",
       "host_threads": 2,
       "models": {
         "boltz2": {
           "grid": "8x9",
-          "recorded": "2026-12-16",
-          "host": "UF-EV-A4-GWH01",
-          "commit": "bc388f8f9",
+          "recorded": "2026-12-19",
+          "host": "UF-EV-A4-GWH02",
+          "commit": "def92c2ca",
           "host_threads": 2,
           "runtime_s": {
-            "256": 7.4,
-            "512": 13.9,
-            "640": 19.4,
-            "768": 28.7,
-            "896": 35.8,
-            "1024": 48.1,
-            "1280": 81.6,
-            "1536": 121.9
+            "256": 7.3,
+            "512": 13.7,
+            "640": 16.8,
+            "768": 25.5,
+            "896": 32.7,
+            "1024": 44.0,
+            "1280": 74.9,
+            "1536": 116.0
           },
           "levers": {
             "256": {
@@ -2424,36 +2424,48 @@
           },
           "runtime_reps_s": {
             "256": [
-              7.8,
-              6.8,
-              7.0,
-              7.4,
-              8.2
+              8.8,
+              8.8,
+              6.7,
+              7.3,
+              6.8
             ],
             "512": [
-              13.8,
-              14.0,
-              13.9,
-              13.8,
-              14.6
+              12.4,
+              12.5,
+              13.7,
+              14.1,
+              14.2
             ],
             "640": [
-              19.4
+              18.6,
+              16.8,
+              16.8
             ],
             "768": [
-              28.7
+              28.0,
+              25.4,
+              25.5
             ],
             "896": [
-              35.8
+              34.1,
+              32.7,
+              32.7
             ],
             "1024": [
-              48.1
+              44.6,
+              44.0,
+              44.0
             ],
             "1280": [
-              81.6
+              74.7,
+              75.0,
+              74.9
             ],
             "1536": [
-              121.9
+              114.7,
+              116.0,
+              116.3
             ]
           },
           "aiclk": {
@@ -2463,12 +2475,12 @@
               "max": 1000,
               "rep_median": [
                 1000,
-                500,
                 1000,
                 1000,
-                1000
+                1000,
+                500
               ],
-              "n": 23
+              "n": 38
             },
             "512": {
               "card": "23",
@@ -2481,118 +2493,142 @@
                 1000,
                 1000
               ],
-              "n": 30
+              "n": 47
             },
             "640": {
               "card": "23",
               "min": 500,
               "max": 1000,
               "rep_median": [
+                500,
+                1000,
                 1000
               ],
-              "n": 7
+              "n": 48
             },
             "768": {
               "card": "23",
               "min": 500,
               "max": 1000,
               "rep_median": [
+                1000,
+                1000,
                 1000
               ],
-              "n": 9
+              "n": 28
             },
             "896": {
               "card": "23",
               "min": 500,
               "max": 1000,
               "rep_median": [
+                1000,
+                1000,
                 1000
               ],
-              "n": 10
+              "n": 31
             },
             "1024": {
               "card": "23",
               "min": 500,
               "max": 1000,
               "rep_median": [
+                1000,
+                1000,
                 1000
               ],
-              "n": 13
+              "n": 36
             },
             "1280": {
               "card": "23",
               "min": 500,
               "max": 1000,
               "rep_median": [
+                1000,
+                1000,
                 1000
               ],
-              "n": 19
+              "n": 59
             },
             "1536": {
               "card": "23",
               "min": 500,
               "max": 1000,
               "rep_median": [
+                500,
+                1000,
                 1000
               ],
-              "n": 27
+              "n": 105
             }
           },
           "load": {
             "256": {
-              "max": 0.09,
+              "max": 0.31,
               "rep_median": [
-                0.08,
-                0.08,
-                0.07,
-                0.08,
-                0.08
+                0.1,
+                0.09,
+                0.11,
+                0.14,
+                0.31
               ]
             },
             "512": {
-              "max": 0.08,
+              "max": 0.49,
               "rep_median": [
-                0.08,
-                0.07,
-                0.06,
-                0.06,
-                0.06
+                0.25,
+                0.47,
+                0.47,
+                0.34,
+                0.25
               ]
             },
             "640": {
-              "max": 0.06,
+              "max": 0.35,
               "rep_median": [
-                0.06
+                0.1,
+                0.33,
+                0.29
               ]
             },
             "768": {
-              "max": 0.06,
+              "max": 0.3,
               "rep_median": [
-                0.06
+                0.11,
+                0.29,
+                0.29
               ]
             },
             "896": {
-              "max": 3.18,
+              "max": 0.31,
               "rep_median": [
-                2.4
+                0.1,
+                0.29,
+                0.31
               ]
             },
             "1024": {
-              "max": 2.44,
+              "max": 0.31,
               "rep_median": [
-                1.63
+                0.06,
+                0.29,
+                0.3
               ]
             },
             "1280": {
-              "max": 1.47,
+              "max": 2.35,
               "rep_median": [
-                0.78
+                0.1,
+                0.28,
+                1.43
               ]
             },
             "1536": {
-              "max": 0.09,
+              "max": 1.46,
               "rep_median": [
-                0.06
+                0.53,
+                0.58,
+                0.24
               ]
             }
           },
@@ -2603,46 +2639,46 @@
               "n_ca": 256,
               "clash_frac": 0.0,
               "chain_break_frac": 1.0,
-              "ca_ca_median_A": 134.5268,
-              "radius_of_gyration_A": 111.299,
-              "plddt_mean": 0.533931,
+              "ca_ca_median_A": 134.9858,
+              "radius_of_gyration_A": 107.973,
+              "plddt_mean": 0.533035,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 134.527 A outside [3.6, 4.0]",
+                "median CA-CA 134.986 A outside [3.6, 4.0]",
                 "100.0% of consecutive CA pairs exceed 5.0 A",
-                "radius of gyration 111.3 A outside [9.0, 45.2]"
+                "radius of gyration 108.0 A outside [9.0, 45.2]"
               ]
             },
             "512": {
               "file": "cdk2x2_512.cif",
               "steps": 6,
               "n_ca": 512,
-              "clash_frac": 0.0195,
+              "clash_frac": 0.0176,
               "chain_break_frac": 1.0,
-              "ca_ca_median_A": 133.9361,
-              "radius_of_gyration_A": 105.828,
-              "plddt_mean": 0.506597,
+              "ca_ca_median_A": 131.308,
+              "radius_of_gyration_A": 103.805,
+              "plddt_mean": 0.5035,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 133.936 A outside [3.6, 4.0]",
+                "median CA-CA 131.308 A outside [3.6, 4.0]",
                 "100.0% of consecutive CA pairs exceed 5.0 A",
-                "radius of gyration 105.8 A outside [11.8, 58.9]"
+                "radius of gyration 103.8 A outside [11.8, 58.9]"
               ]
             },
             "640": {
               "file": "cdk2x2_640.cif",
               "steps": 6,
               "n_ca": 640,
-              "clash_frac": 0.0156,
+              "clash_frac": 0.0063,
               "chain_break_frac": 1.0,
-              "ca_ca_median_A": 128.3242,
-              "radius_of_gyration_A": 107.184,
-              "plddt_mean": 0.498101,
+              "ca_ca_median_A": 130.5301,
+              "radius_of_gyration_A": 107.258,
+              "plddt_mean": 0.492566,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 128.324 A outside [3.6, 4.0]",
+                "median CA-CA 130.530 A outside [3.6, 4.0]",
                 "100.0% of consecutive CA pairs exceed 5.0 A",
-                "radius of gyration 107.2 A outside [12.8, 64.1]"
+                "radius of gyration 107.3 A outside [12.8, 64.1]"
               ]
             },
             "768": {
@@ -2651,134 +2687,134 @@
               "n_ca": 768,
               "clash_frac": 0.013,
               "chain_break_frac": 1.0,
-              "ca_ca_median_A": 128.2802,
-              "radius_of_gyration_A": 103.324,
-              "plddt_mean": 0.491866,
+              "ca_ca_median_A": 132.9879,
+              "radius_of_gyration_A": 106.758,
+              "plddt_mean": 0.491759,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 128.280 A outside [3.6, 4.0]",
+                "median CA-CA 132.988 A outside [3.6, 4.0]",
                 "100.0% of consecutive CA pairs exceed 5.0 A",
-                "radius of gyration 103.3 A outside [13.7, 68.7]"
+                "radius of gyration 106.8 A outside [13.7, 68.7]"
               ]
             },
             "896": {
               "file": "cdk2x2_896.cif",
               "steps": 6,
               "n_ca": 896,
-              "clash_frac": 0.0134,
+              "clash_frac": 0.0179,
               "chain_break_frac": 1.0,
-              "ca_ca_median_A": 135.6155,
-              "radius_of_gyration_A": 107.071,
-              "plddt_mean": 0.499874,
+              "ca_ca_median_A": 127.0747,
+              "radius_of_gyration_A": 104.075,
+              "plddt_mean": 0.505321,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 135.616 A outside [3.6, 4.0]",
+                "median CA-CA 127.075 A outside [3.6, 4.0]",
                 "100.0% of consecutive CA pairs exceed 5.0 A",
-                "radius of gyration 107.1 A outside [14.6, 72.8]"
+                "radius of gyration 104.1 A outside [14.6, 72.8]"
               ]
             },
             "1024": {
               "file": "cdk2x2_1024.cif",
               "steps": 6,
               "n_ca": 1024,
-              "clash_frac": 0.0283,
+              "clash_frac": 0.0098,
               "chain_break_frac": 1.0,
-              "ca_ca_median_A": 134.0114,
-              "radius_of_gyration_A": 104.334,
-              "plddt_mean": 0.498717,
+              "ca_ca_median_A": 140.1486,
+              "radius_of_gyration_A": 109.625,
+              "plddt_mean": 0.4967,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 134.011 A outside [3.6, 4.0]",
+                "median CA-CA 140.149 A outside [3.6, 4.0]",
                 "100.0% of consecutive CA pairs exceed 5.0 A",
-                "2.8% of CA atoms sit under 3.5 A from a non-bonded CA",
-                "radius of gyration 104.3 A outside [15.3, 76.6]"
+                "radius of gyration 109.6 A outside [15.3, 76.6]"
               ]
             },
             "1280": {
               "file": "cdk2x2_1280.cif",
               "steps": 6,
               "n_ca": 1280,
-              "clash_frac": 0.0211,
+              "clash_frac": 0.0219,
               "chain_break_frac": 1.0,
-              "ca_ca_median_A": 134.4392,
-              "radius_of_gyration_A": 107.799,
-              "plddt_mean": 0.490169,
+              "ca_ca_median_A": 128.4302,
+              "radius_of_gyration_A": 105.041,
+              "plddt_mean": 0.495664,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 134.439 A outside [3.6, 4.0]",
+                "median CA-CA 128.430 A outside [3.6, 4.0]",
                 "100.0% of consecutive CA pairs exceed 5.0 A",
-                "2.1% of CA atoms sit under 3.5 A from a non-bonded CA",
-                "radius of gyration 107.8 A outside [16.7, 83.4]"
+                "2.2% of CA atoms sit under 3.5 A from a non-bonded CA",
+                "radius of gyration 105.0 A outside [16.7, 83.4]"
               ]
             },
             "1536": {
               "file": "cdk2x2_1536.cif",
               "steps": 6,
               "n_ca": 1536,
-              "clash_frac": 0.0195,
-              "chain_break_frac": 0.9987,
-              "ca_ca_median_A": 128.0493,
-              "radius_of_gyration_A": 105.067,
-              "plddt_mean": 0.500631,
+              "clash_frac": 0.0299,
+              "chain_break_frac": 1.0,
+              "ca_ca_median_A": 131.9681,
+              "radius_of_gyration_A": 103.91,
+              "plddt_mean": 0.500104,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 128.049 A outside [3.6, 4.0]",
-                "99.9% of consecutive CA pairs exceed 5.0 A",
-                "radius of gyration 105.1 A outside [17.9, 89.4]"
+                "median CA-CA 131.968 A outside [3.6, 4.0]",
+                "100.0% of consecutive CA pairs exceed 5.0 A",
+                "3.0% of CA atoms sit under 3.5 A from a non-bonded CA",
+                "radius of gyration 103.9 A outside [17.9, 89.4]"
               ]
             }
           },
-          "reps": 1,
-          "sigma_runtime_512": 0.0239,
+          "reps": 3,
+          "sigma_runtime_512": 0.065,
           "exponents": {
             "256->512": {
-              "k": 0.909,
+              "k": 0.908,
               "tol": 0.5
             },
             "512->768": {
-              "k": 1.788,
+              "k": 1.532,
               "tol": 0.5
             }
           },
           "sigma_runtime": {
-            "256": 0.077,
-            "512": 0.0239
+            "256": 0.1364,
+            "512": 0.065
           },
           "exponents_measured": {
-            "256->512": 0.909,
-            "512->640": 1.494,
-            "640->768": 2.148,
-            "768->896": 1.434,
-            "896->1024": 2.212,
-            "1024->1280": 2.369,
-            "1280->1536": 2.201
+            "256->512": 0.908,
+            "512->640": 0.914,
+            "640->768": 2.289,
+            "768->896": 1.613,
+            "896->1024": 2.223,
+            "1024->1280": 2.384,
+            "1280->1536": 2.399
           }
         }
       }
     },
     "p150a": {
-      "recorded": "2026-12-16",
+      "recorded": "2026-12-19",
       "host": "tt-quietbox",
-      "commit": "bc388f8f9",
+      "commit": "def92c2ca",
       "host_threads": 8,
       "models": {
         "boltz2": {
           "grid": "11x10",
-          "recorded": "2026-12-16",
+          "recorded": "2026-12-19",
           "host": "tt-quietbox",
-          "commit": "bc388f8f9",
+          "commit": "def92c2ca",
           "host_threads": 8,
           "runtime_s": {
-            "256": 7.7,
-            "512": 11.0,
-            "640": 17.4,
-            "768": 24.4,
-            "896": 32.0,
-            "1024": 35.8,
-            "1152": 37.9,
-            "1280": 43.0,
-            "1408": 59.7,
-            "1536": 63.2
+            "256": 9.6,
+            "512": 28.5,
+            "640": 13.4,
+            "768": 15.8,
+            "896": 19.7,
+            "1024": 31.6,
+            "1152": 28.8,
+            "1280": 35.8,
+            "1408": 41.5,
+            "1536": 48.3
           },
           "levers": {
             "256": {
@@ -2844,7 +2880,7 @@
               },
               "ADALN_S_HOIST": {
                 "resolved": "True",
-                "served": 36,
+                "served": 42,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "wrap"
@@ -2942,10 +2978,11 @@
               },
               "TRIATT_PERSISTENT_MASK": {
                 "resolved": "True",
-                "served": 560,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "stats"
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "never offered, 0 served and 0 declined: on Blackhole at 512 tokens and below triangle attention runs in the fused triatt_sdpa_tail kernel (triatt_sdpa_tail.max_s() is 512), so triatt_sdpa.sdpa, which carries this mask, is not called at all. SDPA_WIDE_K reads 0/0 here for the same reason, and both serve again from 640 up"
               },
               "SDPA_WIDE_K": {
                 "resolved": "True",
@@ -3018,7 +3055,7 @@
               },
               "B2_ADALN_S_MEMO": {
                 "resolved": "True",
-                "served": 36,
+                "served": 42,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "wrap"
@@ -3033,9 +3070,9 @@
               },
               "APB_CONCAT_HEADS": {
                 "resolved": "False",
-                "served": 264,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
+                "frac": 0.0,
                 "how": "stats"
               },
               "ATOM_AXIS_BUCKET": {
@@ -3149,7 +3186,7 @@
               },
               "ADALN_S_HOIST": {
                 "resolved": "True",
-                "served": 36,
+                "served": 42,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "wrap"
@@ -3242,17 +3279,19 @@
               },
               "TRIATT_PERSISTENT_MASK": {
                 "resolved": "True",
-                "served": 560,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "stats"
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "never offered, 0 served and 0 declined: on Blackhole at 512 tokens and below triangle attention runs in the fused triatt_sdpa_tail kernel (triatt_sdpa_tail.max_s() is 512), so triatt_sdpa.sdpa, which carries this mask, is not called at all. SDPA_WIDE_K reads 0/0 here for the same reason, and both serve again from 640 up"
               },
               "SDPA_WIDE_K": {
                 "resolved": "True",
-                "served": 560,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "stats"
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "structural, not size-specific: both SDPA_K_CHUNK_STATS sites are inside `_tri_att_sdpa_at`'s `len(k_chunks) > 1` block, and served 0 declined 0 means no call entered it: the shipped k_chunk divides the padded length at this rung, so there is no wider dividing pick to offer [carried from tt-galaxy-wh-l] [carried from p300c] [carried from rung 256]"
               },
               "SDPA_FUSED_LARGE_S": {
                 "resolved": "True",
@@ -3317,7 +3356,7 @@
               },
               "B2_ADALN_S_MEMO": {
                 "resolved": "True",
-                "served": 36,
+                "served": 42,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "wrap"
@@ -3332,9 +3371,9 @@
               },
               "APB_CONCAT_HEADS": {
                 "resolved": "False",
-                "served": 264,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
+                "frac": 0.0,
                 "how": "stats"
               },
               "ATOM_AXIS_BUCKET": {
@@ -3448,7 +3487,7 @@
               },
               "ADALN_S_HOIST": {
                 "resolved": "True",
-                "served": 36,
+                "served": 42,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "wrap"
@@ -3620,7 +3659,7 @@
               },
               "B2_ADALN_S_MEMO": {
                 "resolved": "True",
-                "served": 36,
+                "served": 42,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "wrap"
@@ -3635,9 +3674,9 @@
               },
               "APB_CONCAT_HEADS": {
                 "resolved": "False",
-                "served": 264,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
+                "frac": 0.0,
                 "how": "stats"
               },
               "ATOM_AXIS_BUCKET": {
@@ -3751,7 +3790,7 @@
               },
               "ADALN_S_HOIST": {
                 "resolved": "True",
-                "served": 36,
+                "served": 42,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "wrap"
@@ -3845,12 +3884,12 @@
               "TRIATT_PERSISTENT_MASK": {
                 "resolved": "True",
                 "served": 560,
-                "declined": 1120,
-                "frac": 0.3333333333333333,
+                "declined": 560,
+                "frac": 0.5,
                 "how": "stats",
                 "rejects": {
-                  "l1_budget": 2,
-                  "pm_over_l1": 1118
+                  "l1_budget": 1,
+                  "pm_over_l1": 559
                 }
               },
               "SDPA_WIDE_K": {
@@ -3923,7 +3962,7 @@
               },
               "B2_ADALN_S_MEMO": {
                 "resolved": "True",
-                "served": 36,
+                "served": 42,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "wrap"
@@ -3938,9 +3977,9 @@
               },
               "APB_CONCAT_HEADS": {
                 "resolved": "False",
-                "served": 264,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
+                "frac": 0.0,
                 "how": "stats"
               },
               "ATOM_AXIS_BUCKET": {
@@ -4054,7 +4093,7 @@
               },
               "ADALN_S_HOIST": {
                 "resolved": "True",
-                "served": 36,
+                "served": 42,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "wrap"
@@ -4148,13 +4187,9 @@
               "TRIATT_PERSISTENT_MASK": {
                 "resolved": "True",
                 "served": 560,
-                "declined": 1120,
-                "frac": 0.3333333333333333,
-                "how": "stats",
-                "rejects": {
-                  "l1_budget": 2,
-                  "pm_over_l1": 1118
-                }
+                "declined": 0,
+                "frac": 1.0,
+                "how": "stats"
               },
               "SDPA_WIDE_K": {
                 "resolved": "True",
@@ -4226,7 +4261,7 @@
               },
               "B2_ADALN_S_MEMO": {
                 "resolved": "True",
-                "served": 36,
+                "served": 42,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "wrap"
@@ -4241,9 +4276,9 @@
               },
               "APB_CONCAT_HEADS": {
                 "resolved": "False",
-                "served": 264,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
+                "frac": 0.0,
                 "how": "stats"
               },
               "ATOM_AXIS_BUCKET": {
@@ -4357,7 +4392,7 @@
               },
               "ADALN_S_HOIST": {
                 "resolved": "True",
-                "served": 36,
+                "served": 42,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "wrap"
@@ -4451,13 +4486,9 @@
               "TRIATT_PERSISTENT_MASK": {
                 "resolved": "True",
                 "served": 560,
-                "declined": 1120,
-                "frac": 0.3333333333333333,
-                "how": "stats",
-                "rejects": {
-                  "l1_budget": 2,
-                  "pm_over_l1": 1118
-                }
+                "declined": 0,
+                "frac": 1.0,
+                "how": "stats"
               },
               "SDPA_WIDE_K": {
                 "resolved": "True",
@@ -4529,7 +4560,7 @@
               },
               "B2_ADALN_S_MEMO": {
                 "resolved": "True",
-                "served": 36,
+                "served": 42,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "wrap"
@@ -4544,9 +4575,9 @@
               },
               "APB_CONCAT_HEADS": {
                 "resolved": "False",
-                "served": 264,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
+                "frac": 0.0,
                 "how": "stats"
               },
               "ATOM_AXIS_BUCKET": {
@@ -4660,7 +4691,7 @@
               },
               "ADALN_S_HOIST": {
                 "resolved": "True",
-                "served": 36,
+                "served": 42,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "wrap"
@@ -4827,7 +4858,7 @@
               },
               "B2_ADALN_S_MEMO": {
                 "resolved": "True",
-                "served": 36,
+                "served": 42,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "wrap"
@@ -4842,9 +4873,9 @@
               },
               "APB_CONCAT_HEADS": {
                 "resolved": "False",
-                "served": 264,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
+                "frac": 0.0,
                 "how": "stats"
               },
               "ATOM_AXIS_BUCKET": {
@@ -4958,7 +4989,7 @@
               },
               "ADALN_S_HOIST": {
                 "resolved": "True",
-                "served": 36,
+                "served": 42,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "wrap"
@@ -5125,7 +5156,7 @@
               },
               "B2_ADALN_S_MEMO": {
                 "resolved": "True",
-                "served": 36,
+                "served": 42,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "wrap"
@@ -5140,9 +5171,9 @@
               },
               "APB_CONCAT_HEADS": {
                 "resolved": "False",
-                "served": 264,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
+                "frac": 0.0,
                 "how": "stats"
               },
               "ATOM_AXIS_BUCKET": {
@@ -5256,7 +5287,7 @@
               },
               "ADALN_S_HOIST": {
                 "resolved": "True",
-                "served": 36,
+                "served": 42,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "wrap"
@@ -5423,7 +5454,7 @@
               },
               "B2_ADALN_S_MEMO": {
                 "resolved": "True",
-                "served": 36,
+                "served": 42,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "wrap"
@@ -5438,9 +5469,9 @@
               },
               "APB_CONCAT_HEADS": {
                 "resolved": "False",
-                "served": 264,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
+                "frac": 0.0,
                 "how": "stats"
               },
               "ATOM_AXIS_BUCKET": {
@@ -5554,7 +5585,7 @@
               },
               "ADALN_S_HOIST": {
                 "resolved": "True",
-                "served": 36,
+                "served": 42,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "wrap"
@@ -5721,7 +5752,7 @@
               },
               "B2_ADALN_S_MEMO": {
                 "resolved": "True",
-                "served": 36,
+                "served": 42,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "wrap"
@@ -5736,9 +5767,9 @@
               },
               "APB_CONCAT_HEADS": {
                 "resolved": "False",
-                "served": 264,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
+                "frac": 0.0,
                 "how": "stats"
               },
               "ATOM_AXIS_BUCKET": {
@@ -5796,42 +5827,42 @@
           },
           "runtime_reps_s": {
             "256": [
-              7.7,
-              7.7,
-              7.7,
-              7.7,
-              7.7
+              9.6,
+              8.7,
+              9.3,
+              11.3,
+              20.9
             ],
             "512": [
-              11.0,
-              11.1,
-              11.0,
-              11.0,
-              10.7
+              32.4,
+              37.6,
+              14.9,
+              22.1,
+              28.5
             ],
             "640": [
-              17.4
+              13.4
             ],
             "768": [
-              24.4
+              15.8
             ],
             "896": [
-              32.0
+              19.7
             ],
             "1024": [
-              35.8
+              31.6
             ],
             "1152": [
-              37.9
+              28.8
             ],
             "1280": [
-              43.0
+              35.8
             ],
             "1408": [
-              59.7
+              41.5
             ],
             "1536": [
-              63.2
+              48.3
             ]
           },
           "aiclk": {
@@ -5846,7 +5877,7 @@
                 1350,
                 1350
               ],
-              "n": 25
+              "n": 33
             },
             "512": {
               "card": "1",
@@ -5855,13 +5886,31 @@
               "rep_median": [
                 1350,
                 1350,
-                1350,
+                800,
                 1350,
                 1350
               ],
-              "n": 30
+              "n": 55
             },
             "640": {
+              "card": "1",
+              "min": 800,
+              "max": 1350,
+              "rep_median": [
+                1350
+              ],
+              "n": 7
+            },
+            "768": {
+              "card": "1",
+              "min": 800,
+              "max": 1350,
+              "rep_median": [
+                1350
+              ],
+              "n": 7
+            },
+            "896": {
               "card": "1",
               "min": 800,
               "max": 1350,
@@ -5870,24 +5919,6 @@
               ],
               "n": 8
             },
-            "768": {
-              "card": "1",
-              "min": 800,
-              "max": 1350,
-              "rep_median": [
-                1350
-              ],
-              "n": 9
-            },
-            "896": {
-              "card": "1",
-              "min": 800,
-              "max": 1350,
-              "rep_median": [
-                1350
-              ],
-              "n": 11
-            },
             "1024": {
               "card": "1",
               "min": 800,
@@ -5895,7 +5926,7 @@
               "rep_median": [
                 1350
               ],
-              "n": 12
+              "n": 11
             },
             "1152": {
               "card": "1",
@@ -5904,7 +5935,7 @@
               "rep_median": [
                 1350
               ],
-              "n": 11
+              "n": 10
             },
             "1280": {
               "card": "1",
@@ -5913,7 +5944,7 @@
               "rep_median": [
                 1350
               ],
-              "n": 12
+              "n": 11
             },
             "1408": {
               "card": "1",
@@ -5922,7 +5953,7 @@
               "rep_median": [
                 1350
               ],
-              "n": 16
+              "n": 12
             },
             "1536": {
               "card": "1",
@@ -5931,76 +5962,76 @@
               "rep_median": [
                 1350
               ],
-              "n": 16
+              "n": 14
             }
           },
           "load": {
             "256": {
-              "max": 0.31,
+              "max": 0.3,
               "rep_median": [
-                0.31,
-                0.28,
-                0.24,
-                0.24,
-                0.21
-              ]
-            },
-            "512": {
-              "max": 0.26,
-              "rep_median": [
-                0.2,
-                0.19,
+                0.29,
+                0.27,
+                0.26,
                 0.25,
-                0.23,
-                0.23
-              ]
-            },
-            "640": {
-              "max": 0.29,
-              "rep_median": [
                 0.27
               ]
             },
+            "512": {
+              "max": 0.55,
+              "rep_median": [
+                0.49,
+                0.36,
+                0.35,
+                0.31,
+                0.34
+              ]
+            },
+            "640": {
+              "max": 0.38,
+              "rep_median": [
+                0.34
+              ]
+            },
             "768": {
-              "max": 0.32,
-              "rep_median": [
-                0.28
-              ]
-            },
-            "896": {
-              "max": 0.42,
-              "rep_median": [
-                0.39
-              ]
-            },
-            "1024": {
-              "max": 0.41,
+              "max": 0.44,
               "rep_median": [
                 0.4
               ]
             },
-            "1152": {
-              "max": 0.32,
+            "896": {
+              "max": 0.3,
+              "rep_median": [
+                0.27
+              ]
+            },
+            "1024": {
+              "max": 0.29,
               "rep_median": [
                 0.28
               ]
             },
-            "1280": {
-              "max": 0.22,
+            "1152": {
+              "max": 0.29,
               "rep_median": [
-                0.22
+                0.26
+              ]
+            },
+            "1280": {
+              "max": 0.3,
+              "rep_median": [
+                0.28
               ]
             },
             "1408": {
-              "max": 0.35,
+              "max": 0.29,
               "rep_median": [
-                0.3
+                0.25
               ]
             },
             "1536": {
-              "max": 0.3,
+              "max": 0.23,
               "rep_median": [
-                0.25
+                0.21
               ]
             }
           },
@@ -6011,46 +6042,46 @@
               "n_ca": 256,
               "clash_frac": 0.0078,
               "chain_break_frac": 1.0,
-              "ca_ca_median_A": 137.7487,
-              "radius_of_gyration_A": 111.196,
-              "plddt_mean": 0.538512,
+              "ca_ca_median_A": 137.2672,
+              "radius_of_gyration_A": 107.555,
+              "plddt_mean": 0.533447,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 137.749 A outside [3.6, 4.0]",
+                "median CA-CA 137.267 A outside [3.6, 4.0]",
                 "100.0% of consecutive CA pairs exceed 5.0 A",
-                "radius of gyration 111.2 A outside [9.0, 45.2]"
+                "radius of gyration 107.6 A outside [9.0, 45.2]"
               ]
             },
             "512": {
               "file": "cdk2x2_512.cif",
               "steps": 6,
               "n_ca": 512,
-              "clash_frac": 0.0078,
+              "clash_frac": 0.0117,
               "chain_break_frac": 1.0,
-              "ca_ca_median_A": 133.2033,
-              "radius_of_gyration_A": 105.929,
-              "plddt_mean": 0.504347,
+              "ca_ca_median_A": 132.0724,
+              "radius_of_gyration_A": 103.498,
+              "plddt_mean": 0.507169,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 133.203 A outside [3.6, 4.0]",
+                "median CA-CA 132.072 A outside [3.6, 4.0]",
                 "100.0% of consecutive CA pairs exceed 5.0 A",
-                "radius of gyration 105.9 A outside [11.8, 58.9]"
+                "radius of gyration 103.5 A outside [11.8, 58.9]"
               ]
             },
             "640": {
               "file": "cdk2x2_640.cif",
               "steps": 6,
               "n_ca": 640,
-              "clash_frac": 0.0125,
+              "clash_frac": 0.0,
               "chain_break_frac": 1.0,
-              "ca_ca_median_A": 126.8259,
-              "radius_of_gyration_A": 105.229,
-              "plddt_mean": 0.497386,
+              "ca_ca_median_A": 133.5098,
+              "radius_of_gyration_A": 108.43,
+              "plddt_mean": 0.502992,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 126.826 A outside [3.6, 4.0]",
+                "median CA-CA 133.510 A outside [3.6, 4.0]",
                 "100.0% of consecutive CA pairs exceed 5.0 A",
-                "radius of gyration 105.2 A outside [12.8, 64.1]"
+                "radius of gyration 108.4 A outside [12.8, 64.1]"
               ]
             },
             "768": {
@@ -6059,47 +6090,46 @@
               "n_ca": 768,
               "clash_frac": 0.013,
               "chain_break_frac": 1.0,
-              "ca_ca_median_A": 128.6318,
-              "radius_of_gyration_A": 103.292,
-              "plddt_mean": 0.496564,
+              "ca_ca_median_A": 130.4162,
+              "radius_of_gyration_A": 105.108,
+              "plddt_mean": 0.491234,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 128.632 A outside [3.6, 4.0]",
+                "median CA-CA 130.416 A outside [3.6, 4.0]",
                 "100.0% of consecutive CA pairs exceed 5.0 A",
-                "radius of gyration 103.3 A outside [13.7, 68.7]"
+                "radius of gyration 105.1 A outside [13.7, 68.7]"
               ]
             },
             "896": {
               "file": "cdk2x2_896.cif",
               "steps": 6,
               "n_ca": 896,
-              "clash_frac": 0.0112,
-              "chain_break_frac": 1.0,
-              "ca_ca_median_A": 136.9929,
-              "radius_of_gyration_A": 107.537,
-              "plddt_mean": 0.503663,
+              "clash_frac": 0.0089,
+              "chain_break_frac": 0.9989,
+              "ca_ca_median_A": 127.9351,
+              "radius_of_gyration_A": 104.165,
+              "plddt_mean": 0.506425,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 136.993 A outside [3.6, 4.0]",
-                "100.0% of consecutive CA pairs exceed 5.0 A",
-                "radius of gyration 107.5 A outside [14.6, 72.8]"
+                "median CA-CA 127.935 A outside [3.6, 4.0]",
+                "99.9% of consecutive CA pairs exceed 5.0 A",
+                "radius of gyration 104.2 A outside [14.6, 72.8]"
               ]
             },
             "1024": {
               "file": "cdk2x2_1024.cif",
               "steps": 6,
               "n_ca": 1024,
-              "clash_frac": 0.0215,
-              "chain_break_frac": 0.999,
-              "ca_ca_median_A": 132.6971,
-              "radius_of_gyration_A": 104.453,
-              "plddt_mean": 0.501813,
+              "clash_frac": 0.0156,
+              "chain_break_frac": 1.0,
+              "ca_ca_median_A": 138.8635,
+              "radius_of_gyration_A": 109.313,
+              "plddt_mean": 0.494503,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 132.697 A outside [3.6, 4.0]",
-                "99.9% of consecutive CA pairs exceed 5.0 A",
-                "2.1% of CA atoms sit under 3.5 A from a non-bonded CA",
-                "radius of gyration 104.5 A outside [15.3, 76.6]"
+                "median CA-CA 138.863 A outside [3.6, 4.0]",
+                "100.0% of consecutive CA pairs exceed 5.0 A",
+                "radius of gyration 109.3 A outside [15.3, 76.6]"
               ]
             },
             "1152": {
@@ -6107,118 +6137,102 @@
               "steps": 6,
               "n_ca": 1152,
               "clash_frac": 0.02,
-              "chain_break_frac": 0.9991,
-              "ca_ca_median_A": 131.8732,
-              "radius_of_gyration_A": 107.933,
-              "plddt_mean": 0.495927,
+              "chain_break_frac": 1.0,
+              "ca_ca_median_A": 131.1995,
+              "radius_of_gyration_A": 105.301,
+              "plddt_mean": 0.50253,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 131.873 A outside [3.6, 4.0]",
-                "99.9% of consecutive CA pairs exceed 5.0 A",
-                "radius of gyration 107.9 A outside [16.0, 80.1]"
+                "median CA-CA 131.200 A outside [3.6, 4.0]",
+                "100.0% of consecutive CA pairs exceed 5.0 A",
+                "radius of gyration 105.3 A outside [16.0, 80.1]"
               ]
             },
             "1280": {
               "file": "cdk2x2_1280.cif",
               "steps": 6,
               "n_ca": 1280,
-              "clash_frac": 0.0219,
+              "clash_frac": 0.0312,
               "chain_break_frac": 1.0,
-              "ca_ca_median_A": 133.508,
-              "radius_of_gyration_A": 106.979,
-              "plddt_mean": 0.491929,
+              "ca_ca_median_A": 127.9254,
+              "radius_of_gyration_A": 104.522,
+              "plddt_mean": 0.499746,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 133.508 A outside [3.6, 4.0]",
+                "median CA-CA 127.925 A outside [3.6, 4.0]",
                 "100.0% of consecutive CA pairs exceed 5.0 A",
-                "2.2% of CA atoms sit under 3.5 A from a non-bonded CA",
-                "radius of gyration 107.0 A outside [16.7, 83.4]"
+                "3.1% of CA atoms sit under 3.5 A from a non-bonded CA",
+                "radius of gyration 104.5 A outside [16.7, 83.4]"
               ]
             },
             "1408": {
               "file": "cdk2x2_1408.cif",
               "steps": 6,
               "n_ca": 1408,
-              "clash_frac": 0.022,
+              "clash_frac": 0.0135,
               "chain_break_frac": 1.0,
-              "ca_ca_median_A": 134.439,
-              "radius_of_gyration_A": 107.276,
-              "plddt_mean": 0.491203,
+              "ca_ca_median_A": 134.3616,
+              "radius_of_gyration_A": 108.208,
+              "plddt_mean": 0.491183,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 134.439 A outside [3.6, 4.0]",
+                "median CA-CA 134.362 A outside [3.6, 4.0]",
                 "100.0% of consecutive CA pairs exceed 5.0 A",
-                "2.2% of CA atoms sit under 3.5 A from a non-bonded CA",
-                "radius of gyration 107.3 A outside [17.3, 86.5]"
+                "radius of gyration 108.2 A outside [17.3, 86.5]"
               ]
             },
             "1536": {
               "file": "cdk2x2_1536.cif",
               "steps": 6,
               "n_ca": 1536,
-              "clash_frac": 0.0293,
+              "clash_frac": 0.0312,
               "chain_break_frac": 1.0,
-              "ca_ca_median_A": 128.2587,
-              "radius_of_gyration_A": 105.249,
-              "plddt_mean": 0.496702,
+              "ca_ca_median_A": 131.2832,
+              "radius_of_gyration_A": 103.69,
+              "plddt_mean": 0.499966,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 128.259 A outside [3.6, 4.0]",
+                "median CA-CA 131.283 A outside [3.6, 4.0]",
                 "100.0% of consecutive CA pairs exceed 5.0 A",
-                "2.9% of CA atoms sit under 3.5 A from a non-bonded CA",
-                "radius of gyration 105.2 A outside [17.9, 89.4]"
+                "3.1% of CA atoms sit under 3.5 A from a non-bonded CA",
+                "radius of gyration 103.7 A outside [17.9, 89.4]"
               ]
             }
           },
-          "reps": 1,
-          "sigma_runtime_512": 0.0138,
-          "exponents": {
-            "256->512": {
-              "k": 0.515,
-              "tol": 0.5
-            },
-            "512->768": {
-              "k": 1.965,
-              "tol": 0.5
-            }
-          },
-          "sigma_runtime": {
-            "256": 0.0,
-            "512": 0.0138
-          },
+          "exponents_skipped": "512->768 needs a \u00b11.98 band from its own rung noise (512 aa 18.9%, 768 aa 18.9%), wider than the ~1.4 cliff signal \u2014 an exponent gate would be a coin flip for this model",
           "exponents_measured": {
-            "256->512": 0.515,
-            "512->640": 2.055,
-            "640->768": 1.854,
-            "768->896": 1.759,
-            "896->1024": 0.84,
-            "1024->1152": 0.484,
-            "1152->1280": 1.198,
-            "1280->1408": 3.443,
-            "1408->1536": 0.655
+            "256->512": 1.57,
+            "512->640": -3.382,
+            "640->768": 0.904,
+            "768->896": 1.431,
+            "896->1024": 3.539,
+            "1024->1152": -0.788,
+            "1152->1280": 2.065,
+            "1280->1408": 1.55,
+            "1408->1536": 1.744
           }
         }
       }
     },
     "p300c": {
-      "recorded": "2026-12-16",
+      "recorded": "2026-12-19",
       "host": "tt-quietbox2",
-      "commit": "2f7a76c61",
+      "commit": "def92c2ca",
       "host_threads": 5,
       "models": {
         "boltz2": {
           "grid": "11x10",
-          "recorded": "2026-12-16",
+          "recorded": "2026-12-19",
           "host": "tt-quietbox2",
-          "commit": "2f7a76c61",
+          "commit": "def92c2ca",
           "host_threads": 5,
           "runtime_s": {
-            "256": 3.9,
-            "512": 6.8,
-            "640": 10.2,
-            "768": 13.6,
-            "896": 18.7,
-            "1024": 24.0
+            "256": 4.7,
+            "512": 5.8,
+            "640": 8.9,
+            "768": 11.1,
+            "896": 15.2,
+            "1024": 18.6
           },
           "levers": {
             "256": {
@@ -6284,7 +6298,7 @@
               },
               "ADALN_S_HOIST": {
                 "resolved": "True",
-                "served": 36,
+                "served": 42,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "wrap"
@@ -6382,10 +6396,11 @@
               },
               "TRIATT_PERSISTENT_MASK": {
                 "resolved": "True",
-                "served": 560,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "stats"
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "never offered, 0 served and 0 declined: on Blackhole at 512 tokens and below triangle attention runs in the fused triatt_sdpa_tail kernel (triatt_sdpa_tail.max_s() is 512), so triatt_sdpa.sdpa, which carries this mask, is not called at all. SDPA_WIDE_K reads 0/0 here for the same reason, and both serve again from 640 up"
               },
               "SDPA_WIDE_K": {
                 "resolved": "True",
@@ -6458,7 +6473,7 @@
               },
               "B2_ADALN_S_MEMO": {
                 "resolved": "True",
-                "served": 36,
+                "served": 42,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "wrap"
@@ -6473,9 +6488,9 @@
               },
               "APB_CONCAT_HEADS": {
                 "resolved": "False",
-                "served": 264,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
+                "frac": 0.0,
                 "how": "stats"
               },
               "ATOM_AXIS_BUCKET": {
@@ -6589,7 +6604,7 @@
               },
               "ADALN_S_HOIST": {
                 "resolved": "True",
-                "served": 36,
+                "served": 42,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "wrap"
@@ -6682,17 +6697,19 @@
               },
               "TRIATT_PERSISTENT_MASK": {
                 "resolved": "True",
-                "served": 560,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "stats"
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "never offered, 0 served and 0 declined: on Blackhole at 512 tokens and below triangle attention runs in the fused triatt_sdpa_tail kernel (triatt_sdpa_tail.max_s() is 512), so triatt_sdpa.sdpa, which carries this mask, is not called at all. SDPA_WIDE_K reads 0/0 here for the same reason, and both serve again from 640 up"
               },
               "SDPA_WIDE_K": {
                 "resolved": "True",
-                "served": 560,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "stats"
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "structural, not size-specific: both SDPA_K_CHUNK_STATS sites are inside `_tri_att_sdpa_at`'s `len(k_chunks) > 1` block, and served 0 declined 0 means no call entered it: the shipped k_chunk divides the padded length at this rung, so there is no wider dividing pick to offer [carried from tt-galaxy-wh-l] [carried from rung 256]"
               },
               "SDPA_FUSED_LARGE_S": {
                 "resolved": "True",
@@ -6757,7 +6774,7 @@
               },
               "B2_ADALN_S_MEMO": {
                 "resolved": "True",
-                "served": 36,
+                "served": 42,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "wrap"
@@ -6772,9 +6789,9 @@
               },
               "APB_CONCAT_HEADS": {
                 "resolved": "False",
-                "served": 264,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
+                "frac": 0.0,
                 "how": "stats"
               },
               "ATOM_AXIS_BUCKET": {
@@ -6888,7 +6905,7 @@
               },
               "ADALN_S_HOIST": {
                 "resolved": "True",
-                "served": 36,
+                "served": 42,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "wrap"
@@ -7060,7 +7077,7 @@
               },
               "B2_ADALN_S_MEMO": {
                 "resolved": "True",
-                "served": 36,
+                "served": 42,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "wrap"
@@ -7075,9 +7092,9 @@
               },
               "APB_CONCAT_HEADS": {
                 "resolved": "False",
-                "served": 264,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
+                "frac": 0.0,
                 "how": "stats"
               },
               "ATOM_AXIS_BUCKET": {
@@ -7191,7 +7208,7 @@
               },
               "ADALN_S_HOIST": {
                 "resolved": "True",
-                "served": 36,
+                "served": 42,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "wrap"
@@ -7285,12 +7302,12 @@
               "TRIATT_PERSISTENT_MASK": {
                 "resolved": "True",
                 "served": 560,
-                "declined": 1120,
-                "frac": 0.3333333333333333,
+                "declined": 560,
+                "frac": 0.5,
                 "how": "stats",
                 "rejects": {
-                  "l1_budget": 2,
-                  "pm_over_l1": 1118
+                  "l1_budget": 1,
+                  "pm_over_l1": 559
                 }
               },
               "SDPA_WIDE_K": {
@@ -7363,7 +7380,7 @@
               },
               "B2_ADALN_S_MEMO": {
                 "resolved": "True",
-                "served": 36,
+                "served": 42,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "wrap"
@@ -7378,9 +7395,9 @@
               },
               "APB_CONCAT_HEADS": {
                 "resolved": "False",
-                "served": 264,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
+                "frac": 0.0,
                 "how": "stats"
               },
               "ATOM_AXIS_BUCKET": {
@@ -7494,7 +7511,7 @@
               },
               "ADALN_S_HOIST": {
                 "resolved": "True",
-                "served": 36,
+                "served": 42,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "wrap"
@@ -7588,13 +7605,9 @@
               "TRIATT_PERSISTENT_MASK": {
                 "resolved": "True",
                 "served": 560,
-                "declined": 1120,
-                "frac": 0.3333333333333333,
-                "how": "stats",
-                "rejects": {
-                  "l1_budget": 2,
-                  "pm_over_l1": 1118
-                }
+                "declined": 0,
+                "frac": 1.0,
+                "how": "stats"
               },
               "SDPA_WIDE_K": {
                 "resolved": "True",
@@ -7666,7 +7679,7 @@
               },
               "B2_ADALN_S_MEMO": {
                 "resolved": "True",
-                "served": 36,
+                "served": 42,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "wrap"
@@ -7681,9 +7694,9 @@
               },
               "APB_CONCAT_HEADS": {
                 "resolved": "False",
-                "served": 264,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
+                "frac": 0.0,
                 "how": "stats"
               },
               "ATOM_AXIS_BUCKET": {
@@ -7797,7 +7810,7 @@
               },
               "ADALN_S_HOIST": {
                 "resolved": "True",
-                "served": 36,
+                "served": 42,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "wrap"
@@ -7891,13 +7904,9 @@
               "TRIATT_PERSISTENT_MASK": {
                 "resolved": "True",
                 "served": 560,
-                "declined": 1120,
-                "frac": 0.3333333333333333,
-                "how": "stats",
-                "rejects": {
-                  "l1_budget": 2,
-                  "pm_over_l1": 1118
-                }
+                "declined": 0,
+                "frac": 1.0,
+                "how": "stats"
               },
               "SDPA_WIDE_K": {
                 "resolved": "True",
@@ -7969,7 +7978,7 @@
               },
               "B2_ADALN_S_MEMO": {
                 "resolved": "True",
-                "served": 36,
+                "served": 42,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "wrap"
@@ -7984,9 +7993,9 @@
               },
               "APB_CONCAT_HEADS": {
                 "resolved": "False",
-                "served": 264,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
+                "frac": 0.0,
                 "how": "stats"
               },
               "ATOM_AXIS_BUCKET": {
@@ -8044,139 +8053,139 @@
           },
           "runtime_reps_s": {
             "256": [
-              3.9,
-              4.0,
-              4.0,
-              3.9,
-              3.9
+              4.7,
+              5.8,
+              5.5,
+              4.7,
+              4.6
             ],
             "512": [
-              6.8,
-              6.8,
-              6.8,
-              6.8,
-              6.8
+              5.6,
+              6.2,
+              5.6,
+              5.8,
+              6.0
             ],
             "640": [
-              10.2
+              8.9
             ],
             "768": [
-              13.6
+              11.1
             ],
             "896": [
-              18.7
+              15.2
             ],
             "1024": [
-              24.0
+              18.6
             ]
           },
           "aiclk": {
             "256": {
-              "card": "0",
+              "card": "1",
               "min": 800,
               "max": 1350,
               "rep_median": [
+                800,
                 800,
                 1350,
                 800,
-                1343,
                 800
               ],
-              "n": 15
+              "n": 20
             },
             "512": {
-              "card": "0",
+              "card": "1",
               "min": 800,
               "max": 1350,
               "rep_median": [
-                1331,
                 800,
                 800,
                 800,
-                1331
+                800,
+                800
               ],
               "n": 20
             },
             "640": {
-              "card": "0",
+              "card": "1",
               "min": 800,
-              "max": 1350,
+              "max": 1325,
               "rep_median": [
-                1350
+                800
               ],
-              "n": 4
+              "n": 5
             },
             "768": {
-              "card": "0",
+              "card": "1",
               "min": 800,
-              "max": 1350,
+              "max": 1300,
               "rep_median": [
-                1343
+                800
               ],
               "n": 5
             },
             "896": {
-              "card": "0",
+              "card": "1",
               "min": 800,
-              "max": 1350,
+              "max": 1256,
               "rep_median": [
-                1331
+                1168
               ],
               "n": 6
             },
             "1024": {
-              "card": "0",
+              "card": "1",
               "min": 800,
-              "max": 1350,
+              "max": 1281,
               "rep_median": [
-                1331
+                1250
               ],
-              "n": 7
+              "n": 6
             }
           },
           "load": {
             "256": {
-              "max": 0.15,
+              "max": 0.83,
               "rep_median": [
-                0.15,
-                0.14,
-                0.14,
-                0.14,
-                0.14
+                0.8,
+                0.64,
+                0.68,
+                0.63,
+                0.56
               ]
             },
             "512": {
-              "max": 0.22,
+              "max": 0.46,
               "rep_median": [
-                0.18,
-                0.18,
-                0.19,
-                0.2,
-                0.21
+                0.44,
+                0.39,
+                0.33,
+                0.32,
+                0.31
               ]
             },
             "640": {
-              "max": 0.19,
+              "max": 0.39,
               "rep_median": [
-                0.18
+                0.37
               ]
             },
             "768": {
-              "max": 0.15,
+              "max": 0.35,
               "rep_median": [
-                0.14
+                0.34
               ]
             },
             "896": {
-              "max": 0.14,
+              "max": 0.37,
               "rep_median": [
-                0.12
+                0.34
               ]
             },
             "1024": {
-              "max": 0.14,
+              "max": 0.39,
               "rep_median": [
-                0.12
+                0.37
               ]
             }
           },
@@ -8187,46 +8196,46 @@
               "n_ca": 256,
               "clash_frac": 0.0078,
               "chain_break_frac": 1.0,
-              "ca_ca_median_A": 137.7487,
-              "radius_of_gyration_A": 111.196,
-              "plddt_mean": 0.538512,
+              "ca_ca_median_A": 137.2672,
+              "radius_of_gyration_A": 107.555,
+              "plddt_mean": 0.533447,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 137.749 A outside [3.6, 4.0]",
+                "median CA-CA 137.267 A outside [3.6, 4.0]",
                 "100.0% of consecutive CA pairs exceed 5.0 A",
-                "radius of gyration 111.2 A outside [9.0, 45.2]"
+                "radius of gyration 107.6 A outside [9.0, 45.2]"
               ]
             },
             "512": {
               "file": "cdk2x2_512.cif",
               "steps": 6,
               "n_ca": 512,
-              "clash_frac": 0.0078,
+              "clash_frac": 0.0117,
               "chain_break_frac": 1.0,
-              "ca_ca_median_A": 133.2033,
-              "radius_of_gyration_A": 105.929,
-              "plddt_mean": 0.504347,
+              "ca_ca_median_A": 132.0724,
+              "radius_of_gyration_A": 103.498,
+              "plddt_mean": 0.507169,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 133.203 A outside [3.6, 4.0]",
+                "median CA-CA 132.072 A outside [3.6, 4.0]",
                 "100.0% of consecutive CA pairs exceed 5.0 A",
-                "radius of gyration 105.9 A outside [11.8, 58.9]"
+                "radius of gyration 103.5 A outside [11.8, 58.9]"
               ]
             },
             "640": {
               "file": "cdk2x2_640.cif",
               "steps": 6,
               "n_ca": 640,
-              "clash_frac": 0.0125,
+              "clash_frac": 0.0,
               "chain_break_frac": 1.0,
-              "ca_ca_median_A": 126.8259,
-              "radius_of_gyration_A": 105.229,
-              "plddt_mean": 0.497386,
+              "ca_ca_median_A": 133.5098,
+              "radius_of_gyration_A": 108.43,
+              "plddt_mean": 0.502992,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 126.826 A outside [3.6, 4.0]",
+                "median CA-CA 133.510 A outside [3.6, 4.0]",
                 "100.0% of consecutive CA pairs exceed 5.0 A",
-                "radius of gyration 105.2 A outside [12.8, 64.1]"
+                "radius of gyration 108.4 A outside [12.8, 64.1]"
               ]
             },
             "768": {
@@ -8235,72 +8244,71 @@
               "n_ca": 768,
               "clash_frac": 0.013,
               "chain_break_frac": 1.0,
-              "ca_ca_median_A": 128.6318,
-              "radius_of_gyration_A": 103.292,
-              "plddt_mean": 0.496594,
+              "ca_ca_median_A": 130.4162,
+              "radius_of_gyration_A": 105.108,
+              "plddt_mean": 0.491234,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 128.632 A outside [3.6, 4.0]",
+                "median CA-CA 130.416 A outside [3.6, 4.0]",
                 "100.0% of consecutive CA pairs exceed 5.0 A",
-                "radius of gyration 103.3 A outside [13.7, 68.7]"
+                "radius of gyration 105.1 A outside [13.7, 68.7]"
               ]
             },
             "896": {
               "file": "cdk2x2_896.cif",
               "steps": 6,
               "n_ca": 896,
-              "clash_frac": 0.0134,
-              "chain_break_frac": 1.0,
-              "ca_ca_median_A": 134.5823,
-              "radius_of_gyration_A": 106.949,
-              "plddt_mean": 0.498938,
+              "clash_frac": 0.0089,
+              "chain_break_frac": 0.9989,
+              "ca_ca_median_A": 127.9351,
+              "radius_of_gyration_A": 104.165,
+              "plddt_mean": 0.506425,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 134.582 A outside [3.6, 4.0]",
-                "100.0% of consecutive CA pairs exceed 5.0 A",
-                "radius of gyration 106.9 A outside [14.6, 72.8]"
+                "median CA-CA 127.935 A outside [3.6, 4.0]",
+                "99.9% of consecutive CA pairs exceed 5.0 A",
+                "radius of gyration 104.2 A outside [14.6, 72.8]"
               ]
             },
             "1024": {
               "file": "cdk2x2_1024.cif",
               "steps": 6,
               "n_ca": 1024,
-              "clash_frac": 0.0215,
-              "chain_break_frac": 0.999,
-              "ca_ca_median_A": 132.6971,
-              "radius_of_gyration_A": 104.453,
-              "plddt_mean": 0.501813,
+              "clash_frac": 0.0156,
+              "chain_break_frac": 1.0,
+              "ca_ca_median_A": 138.8635,
+              "radius_of_gyration_A": 109.313,
+              "plddt_mean": 0.494503,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 132.697 A outside [3.6, 4.0]",
-                "99.9% of consecutive CA pairs exceed 5.0 A",
-                "2.1% of CA atoms sit under 3.5 A from a non-bonded CA",
-                "radius of gyration 104.5 A outside [15.3, 76.6]"
+                "median CA-CA 138.863 A outside [3.6, 4.0]",
+                "100.0% of consecutive CA pairs exceed 5.0 A",
+                "radius of gyration 109.3 A outside [15.3, 76.6]"
               ]
             }
           },
           "reps": 1,
-          "sigma_runtime_512": 0.0,
+          "sigma_runtime_512": 0.0447,
           "exponents": {
             "256->512": {
-              "k": 0.802,
-              "tol": 0.5
+              "k": 0.303,
+              "tol": 0.509
             },
             "512->768": {
-              "k": 1.71,
+              "k": 1.601,
               "tol": 0.5
             }
           },
           "sigma_runtime": {
-            "256": 0.0139,
-            "512": 0.0
+            "256": 0.1088,
+            "512": 0.0447
           },
           "exponents_measured": {
-            "256->512": 0.802,
-            "512->640": 1.817,
-            "640->768": 1.578,
-            "768->896": 2.066,
-            "896->1024": 1.869
+            "256->512": 0.303,
+            "512->640": 1.919,
+            "640->768": 1.212,
+            "768->896": 2.039,
+            "896->1024": 1.512
           }
         }
       }
