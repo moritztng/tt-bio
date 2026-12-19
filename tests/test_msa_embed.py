@@ -111,14 +111,17 @@ def test_a_refused_join_streams_the_same_rows(dev, monkeypatch):
     assert torch.is_tensor(out) and torch.equal(out, streamed)
 
 
-def test_a_bf16_feature_tilized_on_the_chip_is_the_host_tilized_one(dev):
+def test_a_feature_tilized_on_the_chip_is_the_host_tilized_one(dev, monkeypatch):
     # 34 channels pad to 64 inside the tile, as the alignment feature does; the projection reads the padding.
+    # OpenFold3 hands msa_embed float32, which `upload` casts to bf16 on the host: the chip must hold
+    # the bits ttnn's own host conversion and tilize make.
+    monkeypatch.setattr(T, "DEVICE_TILIZE_MIN", 0)
     n, c, project = _project(dev)
-    feat = torch.randn(1, 96, n, c).to(torch.bfloat16)
-    host = ttnn.from_torch(feat, layout=ttnn.TILE_LAYOUT, device=dev, dtype=ttnn.bfloat16)
-    chip = T._up_tilize_on_device(feat)
-    assert torch.equal(ttnn.to_torch(chip), ttnn.to_torch(host))
-    assert torch.equal(ttnn.to_torch(project(chip)), ttnn.to_torch(project(host)))
+    for feat in (torch.randn(1, 96, n, c), torch.randn(1, 96, n, c).to(torch.bfloat16)):
+        host = ttnn.from_torch(feat, layout=ttnn.TILE_LAYOUT, device=dev, dtype=ttnn.bfloat16)
+        chip = T.upload(feat)
+        assert torch.equal(ttnn.to_torch(chip), ttnn.to_torch(host))
+        assert torch.equal(ttnn.to_torch(project(chip)), ttnn.to_torch(project(host)))
 
 
 def test_rows_picked_on_the_chip_are_the_host_cut(dev):
