@@ -3,7 +3,8 @@
 # were lower bounds (A/A floor 0.073 s at load ~9). This waits for the bzx-trunk-trace booking on every
 # usable qb1 card (book.py, re-added each minute so the start only moves earlier), then runs A/A floor,
 # (15:30Z 12-19: books cards 0,1 only; card 2 is this row's own fleet booking, which pushed a 0,1,2 window
-# behind it. At the start it waits until nobody but this row holds card 2.)
+# behind it. At the start it waits until nobody but this row holds card 2 and no process has its node open;
+# card N is book.nodes()[N], sysfs order by PCI address, so card 2 is /dev/tenstorrent/3 on qb1.)
 # both, L5 and L1b back to back on card 2 with 12 ABBA pairs each (11 graded after the cold pair).
 # Orchestrator 06:08Z 12-19 (retargeted 15:16Z to d262c83c2): first one page-protocol timing of main on chip 1 (xmodel_ab, 512 aa,
 # shipped defaults, cold + 4 warm, AICLK sampled during each fold), the admission re-time of the cell.
@@ -30,7 +31,7 @@ while :; do
   now=$(date +%s)
   if [ -n "${start:-}" ] && [ "$now" -ge "$start" ] \
      && ! python3 "$BOOK" active 2 --except fleet-bzx-trunk-trace >/dev/null \
-     && ! fuser -s /dev/tenstorrent/2; then break; fi
+     && "$PY" -c "import sys; sys.path.insert(0, '/home/ttuser/spd/feed'); import book; sys.exit(2 in book.busy_now())"; then break; fi
   sleep 60
 done
 echo "=== QUIET START $(date -u +%FT%TZ) window=$(date -u -d @"$start" +%TZ)-$(date -u -d @"$end" +%TZ) load=$(cut -d' ' -f1-3 /proc/loadavg) ==="
