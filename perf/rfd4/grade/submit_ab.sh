@@ -38,6 +38,8 @@
 #   is falsy in `model_levers`, which then uses the tree's own set) and the base arm signs them off.
 # BLEV=<lever string> gives the base arm a TT_BIO_LEVERS of its own; unset, the base arm runs the tree's defaults.
 # ONLY=L or ONLY=B runs one arm in the cell (no pair, so no timing claim).
+# SUF=<tag> appends to the out-dir name (<arm>-b<tag>), for the same part run on a second box: the cell
+# names stay distinct, grade_wh.py's CELL_BOX/CELL_REMOTE say where each one lives.
 # CHIPS="<n ...>" pins the cell to those chips (the pool's `# chips:` line); unset, it takes the next lent chip.
 # R=<dir under ~ on the box> overrides the out root (default spd/$ROW). PENDING=<local dir> writes the cells there
 # instead of queueing them, for a row whose own promoter feeds a one-slot lend:
@@ -75,7 +77,7 @@ ssh -o BatchMode=yes $BOX "mkdir -p ~/$R/out ~/$R/leases
 for part in a:1000:L:B b:1100:B:L; do
   IFS=: read -r p seed first second <<< "$part"
   case "${PARTS:-a b}" in *$p*) ;; *) continue ;; esac
-  name=ab-$larm-$p
+  name=ab-$larm-$p${SUF:-}
   what="lever/base pair on one chip, order $first$second"
   [ -n "${ONLY:-}" ] && what="arm $ONLY alone, no pair, so no timing claim"
   cat > /tmp/$ROW-$name.sh <<CELL
@@ -86,7 +88,7 @@ ${CHIPS:+# chips: $CHIPS}
 [ -f ~/japanfold/env.sh ] && . ~/japanfold/env.sh > /dev/null 2>&1
 T=$tree
 one() {  # one <L|B>
-  if [ \$1 = L ]; then O=\$HOME/$R/out/$larm-$p; LEV="TT_BIO_LEVERS=$lev"; else O=\$HOME/$R/out/$barm-$p; LEV="${BLEV:+TT_BIO_LEVERS=$BLEV }TT_BIO_ROW=$ROW"; fi
+  if [ \$1 = L ]; then O=\$HOME/$R/out/$larm-$p${SUF:-}; LEV="TT_BIO_LEVERS=$lev"; else O=\$HOME/$R/out/$barm-$p${SUF:-}; LEV="${BLEV:+TT_BIO_LEVERS=$BLEV }TT_BIO_ROW=$ROW"; fi
   [ -f \$O/done ] && return 0
   $RM
   TREE=\$T bash \$HOME/$R/run_cell.sh \$CHIP \$O/cell 1300 -- \\
