@@ -243,7 +243,55 @@ void kernel_main() {
     pack_reconfig_data_format(cb_out);
 #endif
 
-    // ================= STAGE 2: b_to_a (12 steps x 2 sub-steps of kt=2) =================
+    // ================= STAGE 2: b_to_a (12 steps x 4 K-tiles) =================
+#ifdef MM_GRES_SIG
+    constexpr uint32_t g2_cb = cb_sig2;
+#else
+    constexpr uint32_t g2_cb = cb_gate2;
+#endif
+#ifdef FC12G_EXACT_PARTIALS
+    reconfig_data_format(cb_w2, cb_b_mcast);
+    pack_reconfig_data_format(cb_f32);
+    mm_block_init_short(cb_b_mcast, cb_w2, false, 2, 2, 2);
+    cb_reserve_back(cb_f32, 4);
+    for (uint32_t half = 0; half < 2; ++half) {
+        cb_wait_front(cb_w2, 48);
+        for (uint32_t step = 0; step < 6; ++step) {
+            cb_wait_front(cb_b_mcast, 8);
+            const uint32_t w_off = step * 8;
+            tile_regs_acquire();
+            matmul_block(cb_b_mcast, cb_w2, 0, w_off + 0, 0, false, 2, 2, 2);
+            matmul_block(cb_b_mcast, cb_w2, 1, w_off + 2, 0, false, 2, 2, 2);
+            matmul_block(cb_b_mcast, cb_w2, 4, w_off + 4, 0, false, 2, 2, 2);
+            matmul_block(cb_b_mcast, cb_w2, 5, w_off + 6, 0, false, 2, 2, 2);
+            tile_regs_commit();
+            tile_regs_wait();
+            for (uint32_t i = 0; i < 4; ++i) {
+                pack_tile<true>(i, cb_f32, i);
+            }
+            tile_regs_release();
+            cb_pop_front(cb_b_mcast, 8);
+            if (half == 0 && step == 0) {
+                PACK((llk_pack_reconfig_l1_acc(1)));
+            }
+        }
+        cb_pop_front(cb_w2, 48);
+    }
+    cb_push_back(cb_f32, 4);
+    PACK((llk_pack_reconfig_l1_acc(0)));
+
+    cb_wait_front(cb_f32, 4);
+    cb_wait_front(g2_cb, 4);
+    pack_reconfig_data_format(cb_out);
+    reconfig_data_format(cb_f32, g2_cb);
+    mul_tiles_init(cb_f32, g2_cb);
+    tile_regs_acquire();
+    for (uint32_t i = 0; i < 4; ++i) {
+        mul_tiles(cb_f32, g2_cb, i, i, i);
+    }
+    cb_pop_front(cb_f32, 4);
+    cb_pop_front(g2_cb, 4);
+#else
     reconfig_data_format(cb_w2, cb_b_mcast);
     mm_block_init_short(cb_b_mcast, cb_w2, false, 2, 2, 2);
     tile_regs_acquire();
@@ -260,13 +308,6 @@ void kernel_main() {
         }
         cb_pop_front(cb_w2, 48);
     }
-
-    // Fused gated residual epilogue (exact cb_f32 srcA match to mm_gres)
-#ifdef MM_GRES_SIG
-    constexpr uint32_t g2_cb = cb_sig2;
-#else
-    constexpr uint32_t g2_cb = cb_gate2;
-#endif
     cb_wait_front(g2_cb, 4);
     reconfig_data_format(cb_f32, g2_cb);
     binary_dest_reuse_tiles_init<EltwiseBinaryType::ELWMUL, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(g2_cb);
@@ -274,6 +315,7 @@ void kernel_main() {
         binary_dest_reuse_tiles<EltwiseBinaryType::ELWMUL, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(g2_cb, i, i);
     }
     cb_pop_front(g2_cb, 4);
+#endif
 
     cb_wait_front(cb_resid, 4);
     binary_dest_reuse_tiles_init<EltwiseBinaryType::ELWADD, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_resid);

@@ -142,7 +142,7 @@ def matmul_gate_add_8x12v3(x, w, gate, resid, ckc, *, memory_config=None, kb=Non
             _cb(2, all_crs, gate_t.dtype, g_ts, 4 * g_ts),
             _cb(3, all_crs, resid.dtype, r_ts, 4 * r_ts),
             _cb(4, all_crs, out.dtype, o_ts, 4 * o_ts),
-            _cb(5, all_crs, ttnn.float32, f32_ts, f32_ts),
+            _cb(5, all_crs, ttnn.float32, f32_ts, 4 * f32_ts),
         ]
         if sig_gate:
             cbs.append(_cb(6, all_crs, gate_t.dtype, g_ts, 4 * g_ts))
