@@ -33,6 +33,8 @@ ARMS = {
     "adaln_nn": "+tok_adaln_node_norm",
     "attn_s4": "+tok_attn_stream",
     "attn_s2": "+tok_attn_stream,+tok_attn_hifi2",
+    "pair_win": "+tok_out_mm_gres,+tok_adaln_node_norm",
+    "pair_attn2": "+tok_out_mm_gres,+tok_adaln_node_norm,+tok_attn_stream,+tok_attn_hifi2",
     "stack_h4": "+tok_ffn_attn_fuse",
     "stack_h2": "+tok_ffn_attn_fuse,+tok_attn_hifi2",
     "stack_h2_f16": "+tok_ffn_attn_fuse,+tok_attn_hifi2,+tok_min_mm_f16",

@@ -22,9 +22,11 @@ CELL
 # streamed attn / mm_gate / rms_adaln programs on top of 7 arms x (build + 2 warm + 3 timed) at ~1.26 s/call.
 mk c2_ab336b4 1500 "336 b4 paired A/B: per-lever + tok_ffn_attn_fuse bundle" \
   "--n 352 --real 336 --batch 4 --depth 3 --reps 3 --arms base_start,mm_gate,mm_gres,adaln_nn,attn_s4,stack_h4,base_end"
-# c3: the hifi2 / f16 precision variants and the 336 b1 shape, queued only once c2 shows a win.
-mk c3_ab336b4_prec 1200 "336 b4 paired A/B: hifi2 + f16 variants of the bundle" \
-  "--n 352 --real 336 --batch 4 --depth 3 --reps 3 --arms base_start,attn_s2,stack_h2,stack_h2_f16,base_end"
+# c3: c2 showed mm_gate (+6.7 ms) and attn_s4 (+1.7 ms) losing and only mm_gres (-4.0) + adaln_nn (-2.5)
+# paying, so this cell measures the two winners as a pair and asks whether hifi2 turns the streamed
+# attention into a win. reps=4: the arms under test are now 2-7 ms apart on a ~1 ms base drift.
+mk c3_ab336b4_pair 1500 "336 b4 paired A/B: mm_gres+adaln_nn pair, hifi2 attention variants" \
+  "--n 352 --real 336 --batch 4 --depth 3 --reps 4 --arms base_start,pair_win,attn_s2,pair_attn2,stack_h2,base_end"
 mk c4_ab336b1 1200 "336 b1 paired A/B: bundle at batch 1" \
   "--n 352 --real 336 --batch 1 --depth 3 --reps 4 --arms base_start,stack_h4,stack_h2,base_end"
 chmod +x 1-rfn-wh-tokffn-*.sh
