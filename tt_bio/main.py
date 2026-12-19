@@ -574,19 +574,37 @@ def _lowest_priority() -> None:
 _SEARCH_MAX_THREADS = 8
 
 
-def _search_threads() -> int:
-    """Threads for one search: the worker's share, plus cores the host leaves idle.
+def _search_threads(queries: int = 1) -> int:
+    """Threads for one search of ``queries`` sequences: the worker's share, plus cores the host
+    leaves idle.
 
     _spawn_worker_processes sets OMP_NUM_THREADS = cores // workers, 2 on a Galaxy, so
     concurrent searches never oversubscribe a host. The search is niced, so an idle core it
-    borrows costs no fold anything. A plain CLI run leaves the env unset and gets every core.
+    borrows costs no fold anything. A run without a share (the CLI, and ``tt-bio predict``'s
+    prefetch before any worker exists) gets _SEARCH_MAX_THREADS per query, up to every core:
+    MMseqs2 threads over queries, so more stop paying, and three served searches side by side
+    took 5.9 s at 64 threads each against 3.8 s at 16, a3m byte-identical (state/jwc/MSA.md).
     """
     cores = os.cpu_count() or 1
     share = int(os.environ.get("OMP_NUM_THREADS") or 0)
     if not share:
-        return cores
+        return min(cores, _SEARCH_MAX_THREADS * max(queries, 1))
     idle = cores - math.ceil(os.getloadavg()[0])
     return max(share, min(idle, _SEARCH_MAX_THREADS))
+
+
+def _search_one_by_one(queries: int) -> bool:
+    """Whether an unpaired search of ``queries`` sequences runs one search per sequence, side
+    by side, instead of one batched call.
+
+    Only without a worker share and only when every query gets its _SEARCH_MAX_THREADS: then
+    nothing is oversubscribed, and most MMseqs2 steps thread over queries, so a batch of a few
+    leaves most of its threads idle. On a prod Galaxy 3 chains took 7.1 s batched at 24
+    threads and 3.9 s as 3 searches at 8, 2 chains 5.8 -> 3.9 s, every a3m byte-identical
+    (state/jwc/MSA.md). Bigger batches keep the one pass over the database.
+    """
+    return (not os.environ.get("OMP_NUM_THREADS")
+            and 1 < queries <= (os.cpu_count() or 1) // _SEARCH_MAX_THREADS)
 
 
 def compute_msa_offline(seqs: dict[str, str], target_id: str, msa_dir: Path,
@@ -596,7 +614,8 @@ def compute_msa_offline(seqs: dict[str, str], target_id: str, msa_dir: Path,
     """Generate MSAs locally via colabfold_search against a local database.
 
     By default every sequence is searched on its own in one batched call: one unpaired
-    ``{name}.a3m`` each. ``pair=True`` treats the sequences as one complex's chains and
+    ``{name}.a3m`` each. A few sequences search one by one, side by side
+    (:func:`_search_one_by_one`), with the same bytes out. ``pair=True`` treats the sequences as one complex's chains and
     writes each chain's species-paired rows instead, row j of every ``{name}.a3m`` from the
     same genome, the shape the ColabFold server's pair endpoint returns.
 
@@ -609,6 +628,14 @@ def compute_msa_offline(seqs: dict[str, str], target_id: str, msa_dir: Path,
     ``chain_cache`` lets a paired search reuse each chain's own search from an earlier complex
     (:func:`_paired_by_chain`); the output is the same bytes either way.
     """
+    if not pair and _search_one_by_one(len(seqs)):
+        from concurrent.futures import ThreadPoolExecutor
+
+        with ThreadPoolExecutor(len(seqs)) as pool:
+            for job in [pool.submit(compute_msa_offline, {name: seq}, name, msa_dir, db_path,
+                                    use_env=use_env) for name, seq in seqs.items()]:
+                job.result()
+        return
     click.echo(f"MSA for {target_id} ({len(seqs)} sequences, offline, "
                f"pairing={pairing_strategy if pair else 'none'})")
     colabfold_bin = _find_colabfold_search()
@@ -631,7 +658,7 @@ def compute_msa_offline(seqs: dict[str, str], target_id: str, msa_dir: Path,
                     f.write(f">{name}\n{seq}\n")
         a3m_out = tmp / "a3m"
         a3m_out.mkdir(exist_ok=True)
-        threads = _search_threads()
+        threads = _search_threads(len(seqs))
         if paired and chain_cache is not None:
             msa = _paired_by_chain(list(seqs.values()), Path(db_path), mmseqs_bin, colabfold_bin,
                                    tmp, Path(chain_cache), threads, strategy_val)
