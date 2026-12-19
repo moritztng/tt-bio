@@ -76,8 +76,10 @@ for part in a:1000:L:B b:1100:B:L; do
   IFS=: read -r p seed first second <<< "$part"
   case "${PARTS:-a b}" in *$p*) ;; *) continue ;; esac
   name=ab-$larm-$p
+  what="lever/base pair on one chip, order $first$second"
+  [ -n "${ONLY:-}" ] && what="arm $ONLY alone, no pair, so no timing claim"
   cat > /tmp/$ROW-$name.sh <<CELL
-# $ROW: RFD4 ${SIZE:-336} lever/base pair on one chip ($width, $lev), seed base $seed, order $first$second
+# $ROW: RFD4 ${SIZE:-336} $what, $width, $lev, seed base $seed
 # mem: 24
 # cap: 2700
 ${CHIPS:+# chips: $CHIPS}
