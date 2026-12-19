@@ -9531,6 +9531,7 @@ def settle_shape_keyed() -> int:
 
 
 _LAZY_WEIGHTS: list = []   # weakrefs to every live LazyWeights
+_LAZY_BORN = [0]   # LazyWeights ever built; a module rebuilt by a weight swap starts with empty caches
 _KVW_MODULES: weakref.WeakSet = weakref.WeakSet()  # AttentionPairBias instances with _kvw_bias caches
 
 
@@ -9547,6 +9548,7 @@ class LazyWeights(dict):
         super().__init__()
         self._settled: dict = {}   # key -> the tensor `settle` put there
         _LAZY_WEIGHTS.append(weakref.ref(self))
+        _LAZY_BORN[0] += 1
 
     def settle(self) -> int:
         fresh = [k for k, v in self.items() if self._settled.get(k) is not v]
@@ -22800,9 +22802,10 @@ class DiffusionModule(TorchWrapper):
             shapes = getattr(self, "_traced_shapes", None)
             if shapes is None:
                 shapes = self._traced_shapes = set()
-            tkey = (B, N_padded, large_seq_len, frozenset(_LEVERS), _PROGRAM_CACHE_GEN[0])
+            tkey = (B, N_padded, large_seq_len, frozenset(_LEVERS), _PROGRAM_CACHE_GEN[0], _LAZY_BORN[0])
             if (not primed_all) or (tkey not in shapes):
                 _ = _step()   # first batch for this lane/shape: compile programs + lazy weight caches
+                # (_LAZY_BORN: BoltzGen's checkpoint swap rebuilds modules, and an upload inside capture is fatal)
                 if primed_all:
                     shapes.add(tkey)
         self._diff_trace = tr
