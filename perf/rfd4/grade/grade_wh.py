@@ -36,7 +36,7 @@ BOX = os.environ.get("BOX", "ubuntu@172.16.102.108")
 REMOTE = dict.fromkeys(("fx", "fxb4", "mfx", "mainb4", "wstack", "wstackb4", "main2", "main2b4", "t1b8", "t1b8b4", "wb", "wbb4", "prc", "prcb4", "prb", "prbb4", "prf", "prfb4", "pfb", "pfbb4", "prt", "prtb4", "stk", "stkb4", "stkb", "stkbb4", "stf", "stfb4", "stfb", "stfbb4", "stk4t", "stkb4t"), "spd/rfn-grade2/out")  # arm -> out dir on the box, where it is not rfn-grade's
 ARM_BOX = {}  # arm -> box, for an arm run on another box than BOX
 PY = os.environ.get("PY", "/home/moritz/rfd4-cpu-venv/bin/python")
-CELLS = {a: (f"{a}-a", f"{a}-b") for a in ("ref", "l1", "psig", "fx", "fxb4", "mfx", "mainb4", "wstack", "wstackb4", "main2", "main2b4", "t1b8", "t1b8b4", "wb", "wbb4", "prc", "prcb4", "prb", "prbb4", "prf", "prfb4", "pfb", "pfbb4", "prt", "prtb4", "stk", "stkb4", "stkb", "stkbb4", "stf", "stfb4", "stfb", "stfbb4", "stk4t", "stkb4t", "cand", "base")}
+CELLS = {a: (f"{a}-a", f"{a}-b") for a in ("ref", "l1", "psig", "fx", "fxb4", "mfx", "mainb4", "wstack", "wstackb4", "main2", "main2b4", "t1b8", "t1b8b4", "wb", "wbb4", "prc", "prcb4", "prb", "prbb4", "prf", "prfb4", "pfb", "pfbb4", "prt", "prtb4", "stk", "stkb4", "stkb", "stkbb4", "stf", "stfb4", "stfb", "stfbb4", "stk4t", "stkb4t", "cand", "base", "tmw", "tmwb")}
 CAMPAIGN_QUALITY = pathlib.Path("/home/moritz/.coworker/state/rfd4/QUALITY.json")
 
 
@@ -151,7 +151,10 @@ ARM_SHA = {"ref": "00d10f67a9", "l1": "0391dd574a", "psig": "5fa5509e63", "fx": 
            # token levers on, base = main 3dac3bb187, same tree pair on the same chip in a
            # counterbalanced ABBA (cand-a/base-a seeds 1010-1013, base-b/cand-b seeds 1110-1113).
            "cand": "d9b5bbc5d3+tok_exact_clean+tok_qkvg_packed+tok_attn_mask_fused+tok_cond_bcast+tok_min_mm",
-           "base": "3dac3bb187"}
+           "base": "3dac3bb187",
+           # rfn-wh-tokmm: tmw = wk/rfn-wh-tokmm 9c5cbb596f with +tok_mm_wide, tmwb = the same tree lever off,
+           # one chip a cell (submit_ab.sh, tmw-a/tmwb-a seeds 1010-1013, tmwb-b/tmw-b 1110-1113), read --no-pull.
+           "tmw": "9c5cbb596f+tok_mm_wide", "tmwb": "9c5cbb596f"}
 
 
 def on_main(sha):
