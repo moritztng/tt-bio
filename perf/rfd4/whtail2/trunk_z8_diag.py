@@ -20,6 +20,9 @@ sys.path.insert(0, str(ROOT / "tests"))
 ap = argparse.ArgumentParser()
 ap.add_argument("--out")
 ap.add_argument("--rounds", type=int, default=2)
+ap.add_argument("--part", choices=("all", "parity", "timing"), default="all",
+                help="parity: section 1 only; timing: section 2 only (each fits one <=280 s pool cell)")
+ap.add_argument("--first-round", type=int, default=0, help="round index of the first timing round (odd = reversed order)")
 A = ap.parse_args()
 
 from tt_bio.main import ensure_p300_mesh_descriptor
@@ -64,7 +67,7 @@ emit({"start": True, "arch": T.arch_name(), "grid": tuple(T.COMPUTE_GRID_MAIN)})
 w4 = REF.trunk_weights(4, DIM, DIM_PAIR, DIM_COND, HEADS, seed=21)
 wb4 = {k: REF.bf16(v) for k, v in w4.items()}
 
-for real_n, buck_n in ((128, 128), (100, 128)):
+for real_n, buck_n in ((128, 128), (100, 128)) if A.part != "timing" else ():
     s0, z0, _, mask = REF.block_inputs(1, real_n, DIM, DIM_PAIR, DIM_COND, seed=22)
     g = torch.Generator().manual_seed(23)
     conds = [torch.randn(1, real_n, DIM_COND, generator=g, dtype=torch.float64) for _ in range(2)]
@@ -95,6 +98,10 @@ for real_n, buck_n in ((128, 128), (100, 128)):
             })
             del mod
 
+if A.part == "parity":
+    emit({"done": True, "part": "parity"})
+    sys.exit(0)
+
 # 2. Full 14-block, 3-cycle trunk call timing at 336->352 b4 (need_pair=False, exact serving path)
 w14 = REF.trunk_weights(14, DIM, DIM_PAIR, DIM_COND, HEADS, seed=77)
 gen = torch.Generator().manual_seed(78)
@@ -112,7 +119,7 @@ TIMING_ARMS = [
 ]
 
 times = {name: [] for name, _ in TIMING_ARMS}
-for rd in range(A.rounds):
+for rd in range(A.first_round, A.first_round + A.rounds):
     order = TIMING_ARMS if rd % 2 == 0 else list(reversed(TIMING_ARMS))
     for name, levs in order:
         with T.lever_scope(levs):
