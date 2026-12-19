@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
+# --check: only report admissibility (0 quiet, 75 busy); otherwise exec the command when quiet.
+check=0; [ "${1:-}" = "--check" ] && { check=1; shift; }
 # Refuse to run if benchlock.sh timed out LOADWAIT and proceeded under load.
 load1=$(cut -d" " -f1 /proc/loadavg)
 if ! awk -v a="$load1" -v b="2.0" "BEGIN{exit !(a+0 <= b+0)}"; then
@@ -21,4 +23,5 @@ for d in /proc/[0-9]*/fd; do
     fi
   fi
 done
+[ "$check" = 1 ] && exit 0
 exec "$@"

@@ -44,21 +44,27 @@ run_leg() {
   local deadline=$(( $(date +%s) + 21600 ))
   local attempt=0
   while [ "$(date +%s)" -lt "$deadline" ]; do
+    # Become admissible BEFORE taking the host-wide benchlock, so a loud qb1 never makes this driver
+    # sit inside the lock and starve the other benchlock waiters.
+    if ! "$OUT/clean_ab_leg.sh" --check 2>/dev/null; then
+      sleep 60
+      continue
+    fi
     attempt=$((attempt + 1))
     echo "=== ABBA LEG: $name ($attr) attempt=$attempt at $(date -Is) load=$(cat /proc/loadavg) ==="
     set +e
-    BENCHLOCK_LOAD_WAIT_S=1200 BENCHLOCK_WAIT_S=3600 BENCHLOCK_MAXLOAD=2.0 \
+    BENCHLOCK_LOAD_WAIT_S=120 BENCHLOCK_WAIT_S=3600 BENCHLOCK_MAXLOAD=2.0 \
       /home/ttuser/.coworker/scripts/benchlock.sh "bzx-trunk-trace-$name" -- \
       "$OUT/clean_ab_leg.sh" \
       "$PY" "$WT/perf/of3_4xpd/xmodel_ab.py" \
-        --model boltz2 --tree "$WT" --size 512 --trace --repeat 6 \
+        --model boltz2 --tree "$WT" --size 512 --trace --repeat 8 \
         --ab-attr "$attr" --label "$name" --out "$json" \
       2> >(tee "$blog" >&2)
     rc=$?
     set -e
     if [ "$rc" -eq 75 ]; then
-      echo "=== $name attempt=$attempt deferred (rc=75, box busy), sleeping 90s at $(date -Is) ==="
-      sleep 90
+      echo "=== $name attempt=$attempt deferred (rc=75, box busy), sleeping 30s at $(date -Is) ==="
+      sleep 30
       continue
     fi
     if [ "$rc" -ne 0 ]; then
@@ -97,13 +103,16 @@ for name in ("abba_both", "abba_l5", "abba_l1b"):
     ab = d.get("ab_attr_s", {})
     on_s, off_s = ab.get("on", []), ab.get("off", [])
     deltas = [a - b for a, b in zip(on_s, off_s)]
+    q = [(deltas[i] + deltas[i + 1]) / 2 for i in range(1, len(deltas) - 1, 2)]
+    bal = statistics.fmean(q) if q else float("nan")
+    bse = statistics.stdev(q) / len(q) ** 0.5 if len(q) > 1 else float("nan")
     clks = [f["aiclk"]["median"] for f in d["folds"] if f.get("aiclk", {}).get("median")]
     cmins = [f["aiclk"]["min"] for f in d["folds"] if f.get("aiclk", {}).get("min")]
     loads = [float(f["loadavg"][0]) for f in d["folds"]]
     cifs = {tuple(f["cif_sha256"].values()) for f in d["folds"]}
     print(f"{name}: on_med={statistics.median(on_s):.3f}s off_med={statistics.median(off_s):.3f}s "
           f"paired_delta_med={statistics.median(deltas):+.3f}s "
-          f"deltas={[round(x,3) for x in deltas]} "
+          f"balanced_delta={bal:+.3f}s se={bse:.3f}s deltas={[round(x,3) for x in deltas]} "
           f"clk_med_min={min(clks) if clks else None} clk_abs_min={min(cmins) if cmins else None} "
           f"clk_med={statistics.median(clks) if clks else None} "
           f"max_load={max(loads):.2f} unique_cifs={len(cifs)} cifs={cifs}")
