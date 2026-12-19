@@ -363,7 +363,7 @@ def test_protenix_wormhole_fast_set_drops_t1_c256():
 
 
 def test_opendde_fast_set_names_only_known_levers():
-    from tt_bio.opendde import BH_DIT, BH_FAST_LEVERS, BH_TRUNK, BH_X8_F, FAST_LEVERS, WH_DIT, WH_FAST_LEVERS, WH_FAST_S2, WH_PVD_F, WH_X8
+    from tt_bio.opendde import BH_DIT, BH_FAST_DIT17, BH_FAST_LEVERS, BH_FAST_NK, BH_TRUNK, BH_X8_F, FAST_LEVERS, WH_DIT, WH_FAST_LEVERS, WH_FAST_S2, WH_PVD_F, WH_X8
     from tt_bio.protenix import WS_CHAIN, WS_FAST
 
     assert FAST_LEVERS <= set(T.LEVERS) and {"trimul_b8in", "trimul_t2w"} | WS_CHAIN <= FAST_LEVERS and "dit_b8" not in FAST_LEVERS
@@ -371,7 +371,8 @@ def test_opendde_fast_set_names_only_known_levers():
                                                 "triatt_ln_b8", "triatt_ln_b8g", "ws_psilu", "trimul_t1_psig"} | WH_DIT | WH_X8 | WH_FAST_S2 | WH_PVD_F
     assert WH_DIT < BH_DIT
     assert WH_X8 == {"trimul_x8", "pair_x8t"} <= set(T.LEVERS)
-    assert BH_FAST_LEVERS == (WH_FAST_LEVERS - WH_X8 - WH_FAST_S2 - WH_PVD_F) | WS_FAST | {"ws_lofi", "trimul_bres_bh", "trimul_t1_c512"} | BH_DIT | BH_TRUNK | BH_X8_F
+    assert BH_FAST_LEVERS == (((WH_FAST_LEVERS - WH_X8 - WH_FAST_S2 - WH_PVD_F) | WS_FAST | {"ws_lofi", "trimul_bres_bh", "trimul_t1_c512"}
+                               | BH_DIT | BH_TRUNK | BH_X8_F | BH_FAST_NK | BH_FAST_DIT17) - {"ws_chain", "ws_ln"})
     assert BH_FAST_LEVERS <= set(T.LEVERS) | T.UNGRADED_LEVERS
 
 

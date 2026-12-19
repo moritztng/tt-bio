@@ -218,6 +218,12 @@ else:
         else:
             out["jobs"][n] = {"state": "queued", "age": int(now - os.path.getmtime(sh))}; queued += 1
             if n[0].isdigit(): out["qprio"][int(n[0])] += 1
+    if os.path.exists(W):
+        for o in sorted({l.split("\t")[2] for l in open(W) if l.count("\t") >= 3 and l.split("\t")[2].startswith("feed:")}):
+            sh = J + "/" + o[5:] + ".sh"
+            pid = open(sh + ".pid").read().strip() if os.path.exists(sh + ".pid") else ""
+            if os.path.exists(sh + ".end") or not pid or not os.path.exists("/proc/" + pid):
+                subprocess.run(["python3", bk, "rm", o], capture_output=True); out.setdefault("unbooked", []).append(o)
     import fcntl, subprocess
     def lock_free(c):
         try:
@@ -261,7 +267,7 @@ NODE = ('node() { for s in "${TT_SYSFS:-/sys/class/tenstorrent}"/*; do echo "$(b
         'held() { local n=$(node $1); [ -n "$n" ] && fuser -s "${TT_DEV:-/dev/tenstorrent}/$n" 2>/dev/null; }; '
         'gate() { local p n=$(($(date +%s) + $1 + 600)) b; for p in $(pgrep -f "$G"); do '
         '[ "$(cat /proc/$p/comm 2>/dev/null)" = sleep ] && [ "$(ps -o etimes= -p $p | tr -d " ")" -ge "${SENT_S:-600}" ] 2>/dev/null && continue; '
-        'return 0; done; b=$(python3 "${SPD_BOOK:-$HOME/spd/feed/book.py}" next $c --pull 2>/dev/null) || b=; '
+        'return 0; done; b=$(python3 "${SPD_BOOK:-$HOME/spd/feed/book.py}" next $c --pull ${2:+--except "$2"} 2>/dev/null) || b=; '
         '[ $n -le "${b:-9999999999}" ] && return 1; W="$W $c"; return 0; }; ')
 
 
@@ -310,7 +316,9 @@ for j in A["jobs"]:
         open(sh, "w").write(j["body"]); open(sh + ".card", "w").write("-1")
         open(sh + ".outs", "w").write("".join(os.path.expanduser(d) + "\n" for d in j.get("outs", [])))
         # Take the box's dispatch flock in turn, then the first card that is not BAD or dead-ARC, runs no release-gate leg, has
-        # no booking before the job's worst-case end (checked again once its flock is held) and whose flock is free.
+        # no booking before the job's worst-case end, and whose flock is free. Before launching, claim a real book.py window
+        # (feed:<job>, removed on EXIT and swept by PROBE if the waiter dies) so every runner on the box sees the feed job in
+        # windows.tsv rather than only as an unbooked gap (12-18 qb2: flx4-referee stopped an unbooked feed job on chip 1).
         # 10-15: waiters bound to one card queued on busy cards 2 and 3 while qb1 card 0 sat free 15+ min.
         # A card goes to the lowest prio digit waiting for it, as pool.sh does on a Galaxy: a waiter leaves a card to a live,
         # unstarted waiter of lower digit that wants it ($1.want) and is not held off by a booking ($1.w), and hands the
@@ -325,15 +333,21 @@ for j in A["jobs"]:
              '[ $(($(date +%s) - $(stat -c %Y "$f.w" 2>/dev/null || echo 0))) -lt "${WFRESH_S:-120}" ] && grep -qw "$2" "$f.w" && continue; '
              'grep -qw "$2" "$f.want" 2>/dev/null || continue; '
              'kill -0 "$(cat "$f.pid" 2>/dev/null)" 2>/dev/null && return 0; done; return 1; }; '
+             'B="feed:${1##*/}"; B="${B%.sh}"; '
              'echo "$2" > "$1.want"; exec 8>"$(dirname "$1")/.dispatch"; flock -w 86400 8 || { echo flockbusy > "$1.end"; exit 3; }; '
              'J="$(dirname "$1")"; D=$((SECONDS + 86400)); while :; do W=; Y=; for c in $2; do [ -e ~/spd/locks/chip$c.BAD ] && continue; dead $c && continue; held $c && continue; '
              'hi "$1" $c && { Y=1; continue; }; G="' + GATE_LEG % "$c" + '"; '
-             'gate "$5" && continue; exec 9>"${3//@/$c}"; '
-             'flock -n 9 && ! gate "$5" && break 2; exec 9>&-; done; '
+             'gate "$5" && continue; (exec 9>"${3//@/$c}"; flock -n 9) || continue; '
+             'bs=$(python3 "${SPD_BOOK:-$HOME/spd/feed/book.py}" add "$B" "$c" $(($5 + 600)) --note "spd-feed" 2>/dev/null | cut -d" " -f1); '
+             'if [ -z "$bs" ] || [ "$bs" -gt $(($(date +%s) + 2)) ]; then '
+             '[ -n "$bs" ] && python3 "${SPD_BOOK:-$HOME/spd/feed/book.py}" rm "$B" 2>/dev/null; continue; fi; '
+             'exec 9>"${3//@/$c}"; if flock -n 9 && ! gate "$5" "$B"; then break 2; fi; '
+             'exec 9>&-; python3 "${SPD_BOOK:-$HOME/spd/feed/book.py}" rm "$B" 2>/dev/null; done; '
              '[ $SECONDS -lt $D ] || { echo flockbusy > "$1.end"; exit 3; }; '
              'if [ -n "$W" ]; then echo $W > "$1.w"; else rm -f "$1.w"; fi; '
              'if [ -n "$W$Y" ]; then flock -u 8; sleep "${POLL:-20}"; flock -w 86400 8 || { echo flockbusy > "$1.end"; exit 3; }; '
              'else sleep "${POLL:-20}"; fi; done; '
+             'trap \'python3 "${SPD_BOOK:-$HOME/spd/feed/book.py}" rm "$B" 2>/dev/null\' EXIT; '
              'exec 8>&-; rm -f "$1.w"; echo $c > "$1.card"; touch "$1.start"; echo $(($(date +%s) + $5 + 600)) > "$1.until"; set -- "$1" $c "$3" "$(dirname "$1")/nolock.$c" "$5" "$6"; '
              'cd "$(dirname "$1")"; ' + RUN)
         p = subprocess.Popen(["setsid", "nohup", "bash", "-c", w, "_", sh, " ".join(map(str, j["cards"])),
