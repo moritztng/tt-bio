@@ -1292,7 +1292,12 @@ def _msa_args(model: str) -> list:
     from tt_bio.main import MSA_DEFAULT_MODELS
     if model not in MSA_DEFAULT_MODELS:
         return []
-    return ["--msa_dir", MSA_DIR] if MSA_DIR else ["--use_msa_server"]
+    if not MSA_DIR:
+        return ["--use_msa_server"]
+    # The gate hosts have no route to api.colabfold.com, so a cache miss must fail with the
+    # missing hash printed, not retry a dead endpoint five times per chain and then die deep
+    # in the fold with a verdict that reads like a missed accuracy floor.
+    return ["--msa_dir", MSA_DIR, "--msa_cache_only"]
 
 
 #: Third-party scorers that only the GATE needs, keyed by the arm that needs one. These are
