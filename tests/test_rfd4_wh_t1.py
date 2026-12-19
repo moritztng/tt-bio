@@ -265,6 +265,22 @@ def test_land_check_reports_a_missing_cell_as_pending_not_pass(tmp_path):
                                                  "aiclk_median": 1000}
 
 
+def test_t1_wpair_cb_plan_fits_wh_l1():
+    wh_l1 = 1_499_136
+    bf0, _ = TT.t1_cb_plan(12, 16, 12, "gather", nb=8, il=8, w8=True, split=True, b8=True, fg=True,
+                           plan=(1, 8), no_gb=1, wpair=0)
+    bf1, _ = TT.t1_cb_plan(12, 16, 12, "gather", nb=8, il=8, w8=True, split=True, b8=True, fg=True,
+                           plan=(1, 8), no_gb=1, wpair=1)
+    assert dict(bf0)[24] == 16 and dict(bf0)[25] == 16
+    assert dict(bf1)[24] == 64 and dict(bf1)[25] == 64
+    b0 = TT.t1_cb_bytes(12, 16, 12, "gather", nb=8, il=8, w8=True, split=True, b8=True, fg=True,
+                        plan=(1, 8), no_gb=1, xn8=True, wpair=0)
+    b1 = TT.t1_cb_bytes(12, 16, 12, "gather", nb=8, il=8, w8=True, split=True, b8=True, fg=True,
+                        plan=(1, 8), no_gb=1, xn8=True, wpair=1)
+    assert b1 > b0
+    assert b1 <= 0.85 * wh_l1
+
+
 def test_land_check_pair_is_cand_minus_base_per_part(tmp_path):
     import importlib.util
     spec = importlib.util.spec_from_file_location(
