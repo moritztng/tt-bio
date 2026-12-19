@@ -1,0 +1,66 @@
+== fast aiclk p1 {'median': 1350, 'min': 1225, 'max': 1350, 'n': 55} p2 {'median': 1350, 'min': 1218, 'max': 1350, 'n': 57} m arrives as {'Tensor'}
+  9TH6_512  rows  9940 p1 wall 10.309 | p2 wall 10.420 trunk 6.0405 msa_module 3.5523
+  9W89_512  rows  9930 p1 wall 10.372 | p2 wall 10.386 trunk 6.0314 msa_module 3.5449
+  9W8A_512  rows  9579 p1 wall  9.624 | p2 wall 10.035 trunk 5.6161 msa_module 3.1424
+  9TY2_512  rows 10626 p1 wall 10.163 | p2 wall 10.741 trunk 5.9017 msa_module 3.2693
+  9W3L_512  rows  9678 p1 wall  9.739 | p2 wall 10.670 trunk 6.2987 msa_module 3.8164
+  9LV4_512  rows  8083 p1 wall 10.309 | p2 wall 11.168 trunk 6.5612 msa_module 4.07
+  28VJ_512  rows  3388 p1 wall 11.730 | p2 wall 12.413 trunk 8.195 msa_module 5.9613
+  mean p1 wall 10.321  p2 wall 10.833
+  openfold3_device_fold        mean 9.268 s/fold  (n folds 7)
+  model.fold                   mean 9.127 s/fold  (n folds 7)
+  trunk                        mean 6.378 s/fold  (n folds 7)
+  trunk.msa_module             mean 3.908 s/fold  (n folds 7)
+  sampler                      mean 2.243 s/fold  (n folds 7)
+  msa.b0.pwa                   mean 1.707 s/fold  (n folds 7)
+  openfold3_host_inputs        mean 1.409 s/fold  (n folds 7)
+  trunk.template               mean 0.505 s/fold  (n folds 7)
+  _confidence                  mean 0.392 s/fold  (n folds 7)
+  msa_embed                    mean 0.362 s/fold  (n folds 7)
+  msa.b2.pwa                   mean 0.344 s/fold  (n folds 7)
+  msa.b1.pwa                   mean 0.344 s/fold  (n folds 7)
+  msa.b0.opm                   mean 0.283 s/fold  (n folds 7)
+  msa.b3.opm                   mean 0.271 s/fold  (n folds 7)
+  msa.b1.opm                   mean 0.270 s/fold  (n folds 7)
+  msa.b2.opm                   mean 0.270 s/fold  (n folds 7)
+  msa.b0.pair_stack            mean 0.120 s/fold  (n folds 7)
+  msa.b3.pair_stack            mean 0.034 s/fold  (n folds 7)
+  msa.b2.pair_stack            mean 0.033 s/fold  (n folds 7)
+  msa.b1.pair_stack            mean 0.033 s/fold  (n folds 7)
+  input_glue                   mean 0.030 s/fold  (n folds 7)
+  msa.b2.msa_transition        mean 0.029 s/fold  (n folds 7)
+  msa.b1.msa_transition        mean 0.029 s/fold  (n folds 7)
+  msa.b0.msa_transition        mean 0.029 s/fold  (n folds 7)
+== normal aiclk p1 {'median': 1350, 'min': 1225, 'max': 1350, 'n': 56} p2 {'median': 1350, 'min': 1262, 'max': 1350, 'n': 59} m arrives as {'Tensor'}
+  9TH6_512  rows  9940 p1 wall 10.917 | p2 wall 11.262 trunk 6.5847 msa_module 3.7219
+  9W89_512  rows  9930 p1 wall 10.772 | p2 wall 11.155 trunk 6.4817 msa_module 3.6589
+  9W8A_512  rows  9579 p1 wall 10.320 | p2 wall 10.736 trunk 6.0653 msa_module 3.254
+  9TY2_512  rows 10626 p1 wall 10.932 | p2 wall 11.422 trunk 6.5354 msa_module 3.3814
+  9W3L_512  rows  9678 p1 wall 10.424 | p2 wall 11.334 trunk 6.1644 msa_module 3.3364
+  9LV4_512  rows  8083 p1 wall 11.037 | p2 wall 11.353 trunk 6.3557 msa_module 3.5842
+  28VJ_512  rows  3388 p1 wall 12.610 | p2 wall 14.045 trunk 8.4881 msa_module 5.9149
+  mean p1 wall 11.002  p2 wall 11.615
+  openfold3_device_fold        mean 10.111 s/fold  (n folds 7)
+  model.fold                   mean 9.877 s/fold  (n folds 7)
+  trunk                        mean 6.668 s/fold  (n folds 7)
+  trunk.msa_module             mean 3.836 s/fold  (n folds 7)
+  sampler                      mean 2.468 s/fold  (n folds 7)
+  msa.b0.pwa                   mean 1.636 s/fold  (n folds 7)
+  openfold3_host_inputs        mean 1.382 s/fold  (n folds 7)
+  trunk.template               mean 0.499 s/fold  (n folds 7)
+  _confidence                  mean 0.412 s/fold  (n folds 7)
+  msa_embed                    mean 0.393 s/fold  (n folds 7)
+  msa.b2.pwa                   mean 0.343 s/fold  (n folds 7)
+  msa.b1.pwa                   mean 0.343 s/fold  (n folds 7)
+  msa.b0.opm                   mean 0.270 s/fold  (n folds 7)
+  msa.b3.opm                   mean 0.270 s/fold  (n folds 7)
+  msa.b2.opm                   mean 0.270 s/fold  (n folds 7)
+  msa.b1.opm                   mean 0.270 s/fold  (n folds 7)
+  input_glue                   mean 0.054 s/fold  (n folds 7)
+  msa.b0.msa_transition        mean 0.053 s/fold  (n folds 7)
+  msa.b1.msa_transition        mean 0.052 s/fold  (n folds 7)
+  msa.b2.msa_transition        mean 0.052 s/fold  (n folds 7)
+  msa.b0.pair_stack            mean 0.042 s/fold  (n folds 7)
+  msa.b3.pair_stack            mean 0.041 s/fold  (n folds 7)
+  msa.b2.pair_stack            mean 0.040 s/fold  (n folds 7)
+  msa.b1.pair_stack            mean 0.040 s/fold  (n folds 7)

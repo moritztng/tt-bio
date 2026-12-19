@@ -1,0 +1,1455 @@
+{
+ "tree": "/home/ttuser/bxf/of3-trees/c93b9e781",
+ "no_cache_clear": false,
+ "fast": false,
+ "samples": 1,
+ "inputs": [
+  "9TH6_512",
+  "9W89_512",
+  "9W8A_512",
+  "9TY2_512",
+  "9W3L_512",
+  "9LV4_512",
+  "28VJ_512"
+ ],
+ "host": "DC16-2-BG-0103-u13-33",
+ "card": "19",
+ "levers": "",
+ "bucket": "",
+ "max_msa_seqs": 8192,
+ "started": "2026-12-19T13:38:39Z",
+ "passes": [
+  {
+   "tag": "p0",
+   "armed": false,
+   "folds": [
+    {
+     "job": "9TH6_512",
+     "wall_s": 17.651,
+     "stage_input_s": 0.001,
+     "shape": {
+      "n_token": 512,
+      "n_atom": 4042,
+      "msa_rows": 9940,
+      "n_chain": 2
+     },
+     "conf": {
+      "complex_plddt": 0.800489,
+      "ptm": 0.565702,
+      "iptm": 0.095509
+     },
+     "stages": {}
+    },
+    {
+     "job": "9W89_512",
+     "wall_s": 11.643,
+     "stage_input_s": 0.0,
+     "shape": {
+      "n_token": 512,
+      "n_atom": 3945,
+      "msa_rows": 9930,
+      "n_chain": 2
+     },
+     "conf": {
+      "complex_plddt": 0.769028,
+      "ptm": 0.542,
+      "iptm": 0.105524
+     },
+     "stages": {}
+    },
+    {
+     "job": "9W8A_512",
+     "wall_s": 10.575,
+     "stage_input_s": 0.0,
+     "shape": {
+      "n_token": 512,
+      "n_atom": 3942,
+      "msa_rows": 9579,
+      "n_chain": 2
+     },
+     "conf": {
+      "complex_plddt": 0.703188,
+      "ptm": 0.372279,
+      "iptm": 0.084489
+     },
+     "stages": {}
+    },
+    {
+     "job": "9TY2_512",
+     "wall_s": 11.054,
+     "stage_input_s": 0.0,
+     "shape": {
+      "n_token": 512,
+      "n_atom": 3958,
+      "msa_rows": 10626,
+      "n_chain": 2
+     },
+     "conf": {
+      "complex_plddt": 0.898008,
+      "ptm": 0.768515,
+      "iptm": 0.814062
+     },
+     "stages": {}
+    },
+    {
+     "job": "9W3L_512",
+     "wall_s": 11.229,
+     "stage_input_s": 0.0,
+     "shape": {
+      "n_token": 512,
+      "n_atom": 4032,
+      "msa_rows": 9678,
+      "n_chain": 2
+     },
+     "conf": {
+      "complex_plddt": 0.689539,
+      "ptm": 0.517749,
+      "iptm": 0.199032
+     },
+     "stages": {}
+    },
+    {
+     "job": "9LV4_512",
+     "wall_s": 11.895,
+     "stage_input_s": 0.0,
+     "shape": {
+      "n_token": 512,
+      "n_atom": 3992,
+      "msa_rows": 8083,
+      "n_chain": 2
+     },
+     "conf": {
+      "complex_plddt": 0.868996,
+      "ptm": 0.832489,
+      "iptm": 0.906504
+     },
+     "stages": {}
+    },
+    {
+     "job": "28VJ_512",
+     "wall_s": 12.596,
+     "stage_input_s": 0.0,
+     "shape": {
+      "n_token": 512,
+      "n_atom": 3952,
+      "msa_rows": 3388,
+      "n_chain": 2
+     },
+     "conf": {
+      "complex_plddt": 0.620776,
+      "ptm": 0.451246,
+      "iptm": 0.388487
+     },
+     "stages": {}
+    }
+   ],
+   "loadavg": 2.12451171875,
+   "aiclk": {
+    "median": 1350,
+    "min": 1231,
+    "max": 1350,
+    "n": 67
+   }
+  },
+  {
+   "tag": "p1",
+   "armed": false,
+   "folds": [
+    {
+     "job": "9TH6_512",
+     "wall_s": 10.917,
+     "stage_input_s": 0.0,
+     "shape": {
+      "n_token": 512,
+      "n_atom": 4042,
+      "msa_rows": 9940,
+      "n_chain": 2
+     },
+     "conf": {
+      "complex_plddt": 0.800489,
+      "ptm": 0.565702,
+      "iptm": 0.095509
+     },
+     "stages": {}
+    },
+    {
+     "job": "9W89_512",
+     "wall_s": 10.772,
+     "stage_input_s": 0.0,
+     "shape": {
+      "n_token": 512,
+      "n_atom": 3945,
+      "msa_rows": 9930,
+      "n_chain": 2
+     },
+     "conf": {
+      "complex_plddt": 0.769028,
+      "ptm": 0.542,
+      "iptm": 0.105524
+     },
+     "stages": {}
+    },
+    {
+     "job": "9W8A_512",
+     "wall_s": 10.32,
+     "stage_input_s": 0.0,
+     "shape": {
+      "n_token": 512,
+      "n_atom": 3942,
+      "msa_rows": 9579,
+      "n_chain": 2
+     },
+     "conf": {
+      "complex_plddt": 0.703188,
+      "ptm": 0.372279,
+      "iptm": 0.084489
+     },
+     "stages": {}
+    },
+    {
+     "job": "9TY2_512",
+     "wall_s": 10.932,
+     "stage_input_s": 0.0,
+     "shape": {
+      "n_token": 512,
+      "n_atom": 3958,
+      "msa_rows": 10626,
+      "n_chain": 2
+     },
+     "conf": {
+      "complex_plddt": 0.898008,
+      "ptm": 0.768515,
+      "iptm": 0.814062
+     },
+     "stages": {}
+    },
+    {
+     "job": "9W3L_512",
+     "wall_s": 10.424,
+     "stage_input_s": 0.0,
+     "shape": {
+      "n_token": 512,
+      "n_atom": 4032,
+      "msa_rows": 9678,
+      "n_chain": 2
+     },
+     "conf": {
+      "complex_plddt": 0.689539,
+      "ptm": 0.517749,
+      "iptm": 0.199032
+     },
+     "stages": {}
+    },
+    {
+     "job": "9LV4_512",
+     "wall_s": 11.037,
+     "stage_input_s": 0.0,
+     "shape": {
+      "n_token": 512,
+      "n_atom": 3992,
+      "msa_rows": 8083,
+      "n_chain": 2
+     },
+     "conf": {
+      "complex_plddt": 0.868996,
+      "ptm": 0.832489,
+      "iptm": 0.906504
+     },
+     "stages": {}
+    },
+    {
+     "job": "28VJ_512",
+     "wall_s": 12.61,
+     "stage_input_s": 0.0,
+     "shape": {
+      "n_token": 512,
+      "n_atom": 3952,
+      "msa_rows": 3388,
+      "n_chain": 2
+     },
+     "conf": {
+      "complex_plddt": 0.620776,
+      "ptm": 0.451246,
+      "iptm": 0.388487
+     },
+     "stages": {}
+    }
+   ],
+   "loadavg": 4.2509765625,
+   "aiclk": {
+    "median": 1350,
+    "min": 1225,
+    "max": 1350,
+    "n": 56
+   }
+  },
+  {
+   "tag": "p2",
+   "armed": true,
+   "folds": [
+    {
+     "job": "9TH6_512",
+     "wall_s": 11.262,
+     "stage_input_s": 0.0,
+     "shape": {
+      "n_token": 512,
+      "n_atom": 4042,
+      "msa_rows": 9940,
+      "n_chain": 2
+     },
+     "conf": {
+      "complex_plddt": 0.800489,
+      "ptm": 0.565702,
+      "iptm": 0.095509
+     },
+     "stages": {
+      "openfold3_host_inputs": {
+       "n": 1,
+       "host_s": 1.3122,
+       "synced_s": 1.3123
+      },
+      "program_cache_for": {
+       "n": 1,
+       "host_s": 0.0245,
+       "synced_s": 0.0245
+      },
+      "ref_atom_embed": {
+       "n": 2,
+       "host_s": 0.0226,
+       "synced_s": 0.0228
+      },
+      "run_input_atom_encoder": {
+       "n": 1,
+       "host_s": 0.1085,
+       "synced_s": 0.1086
+      },
+      "input_glue": {
+       "n": 1,
+       "host_s": 0.0443,
+       "synced_s": 0.0564
+      },
+      "msa_embed": {
+       "n": 1,
+       "host_s": 0.3988,
+       "synced_s": 0.4068
+      },
+      "trunk.template": {
+       "n": 4,
+       "host_s": 0.3762,
+       "synced_s": 0.4988
+      },
+      "msa.b0.opm": {
+       "n": 4,
+       "host_s": 0.0085,
+       "synced_s": 0.2921
+      },
+      "msa.b0.pwa": {
+       "n": 4,
+       "host_s": 1.0356,
+       "synced_s": 1.3225
+      },
+      "msa.b0.msa_transition": {
+       "n": 4,
+       "host_s": 0.0046,
+       "synced_s": 0.0599
+      },
+      "msa.b0.pair_stack": {
+       "n": 4,
+       "host_s": 0.0276,
+       "synced_s": 0.0427
+      },
+      "msa.b1.opm": {
+       "n": 4,
+       "host_s": 0.0043,
+       "synced_s": 0.2923
+      },
+      "msa.b1.pwa": {
+       "n": 4,
+       "host_s": 0.0257,
+       "synced_s": 0.3814
+      },
+      "msa.b1.msa_transition": {
+       "n": 4,
+       "host_s": 0.0037,
+       "synced_s": 0.0594
+      },
+      "msa.b1.pair_stack": {
+       "n": 4,
+       "host_s": 0.0244,
+       "synced_s": 0.04
+      },
+      "msa.b2.opm": {
+       "n": 4,
+       "host_s": 0.0048,
+       "synced_s": 0.292
+      },
+      "msa.b2.pwa": {
+       "n": 4,
+       "host_s": 0.0269,
+       "synced_s": 0.3817
+      },
+      "msa.b2.msa_transition": {
+       "n": 4,
+       "host_s": 0.0034,
+       "synced_s": 0.059
+      },
+      "msa.b2.pair_stack": {
+       "n": 4,
+       "host_s": 0.0242,
+       "synced_s": 0.0401
+      },
+      "msa.b3.opm": {
+       "n": 4,
+       "host_s": 0.0045,
+       "synced_s": 0.2917
+      },
+      "msa.b3.pair_stack": {
+       "n": 4,
+       "host_s": 0.0249,
+       "synced_s": 0.0409
+      },
+      "trunk.msa_module": {
+       "n": 4,
+       "host_s": 3.7218,
+       "synced_s": 3.7219
+      },
+      "trunk": {
+       "n": 1,
+       "host_s": 6.2863,
+       "synced_s": 6.5847
+      },
+      "_gen_rollout": {
+       "n": 1,
+       "host_s": 0.0263,
+       "synced_s": 0.0264
+      },
+      "sampler": {
+       "n": 1,
+       "host_s": 2.5068,
+       "synced_s": 2.5068
+      },
+      "_confidence": {
+       "n": 1,
+       "host_s": 0.4432,
+       "synced_s": 0.4434
+      },
+      "model.fold": {
+       "n": 1,
+       "host_s": 9.6757,
+       "synced_s": 9.6758
+      },
+      "openfold3_device_fold": {
+       "n": 1,
+       "host_s": 9.8201,
+       "synced_s": 9.8202
+      }
+     },
+     "msa_m_kind": [
+      "Tensor"
+     ],
+     "top_named_s": 11.133,
+     "residual_s": 0.13,
+     "device_fold_residual_s": 0.12,
+     "fold_glue_s": 0.058
+    },
+    {
+     "job": "9W89_512",
+     "wall_s": 11.155,
+     "stage_input_s": 0.0,
+     "shape": {
+      "n_token": 512,
+      "n_atom": 3945,
+      "msa_rows": 9930,
+      "n_chain": 2
+     },
+     "conf": {
+      "complex_plddt": 0.769028,
+      "ptm": 0.542,
+      "iptm": 0.105524
+     },
+     "stages": {
+      "openfold3_host_inputs": {
+       "n": 1,
+       "host_s": 1.4197,
+       "synced_s": 1.4198
+      },
+      "program_cache_for": {
+       "n": 1,
+       "host_s": 0.026,
+       "synced_s": 0.0261
+      },
+      "ref_atom_embed": {
+       "n": 2,
+       "host_s": 0.0227,
+       "synced_s": 0.0228
+      },
+      "run_input_atom_encoder": {
+       "n": 1,
+       "host_s": 0.1072,
+       "synced_s": 0.1072
+      },
+      "input_glue": {
+       "n": 1,
+       "host_s": 0.0458,
+       "synced_s": 0.0573
+      },
+      "msa_embed": {
+       "n": 1,
+       "host_s": 0.3556,
+       "synced_s": 0.3934
+      },
+      "trunk.template": {
+       "n": 4,
+       "host_s": 0.3722,
+       "synced_s": 0.497
+      },
+      "msa.b0.opm": {
+       "n": 4,
+       "host_s": 0.009,
+       "synced_s": 0.2945
+      },
+      "msa.b0.pwa": {
+       "n": 4,
+       "host_s": 0.9595,
+       "synced_s": 1.2535
+      },
+      "msa.b0.msa_transition": {
+       "n": 4,
+       "host_s": 0.0042,
+       "synced_s": 0.0595
+      },
+      "msa.b0.pair_stack": {
+       "n": 4,
+       "host_s": 0.0275,
+       "synced_s": 0.0422
+      },
+      "msa.b1.opm": {
+       "n": 4,
+       "host_s": 0.0044,
+       "synced_s": 0.294
+      },
+      "msa.b1.pwa": {
+       "n": 4,
+       "host_s": 0.0249,
+       "synced_s": 0.3815
+      },
+      "msa.b1.msa_transition": {
+       "n": 4,
+       "host_s": 0.0037,
+       "synced_s": 0.059
+      },
+      "msa.b1.pair_stack": {
+       "n": 4,
+       "host_s": 0.0254,
+       "synced_s": 0.0406
+      },
+      "msa.b2.opm": {
+       "n": 4,
+       "host_s": 0.0047,
+       "synced_s": 0.2938
+      },
+      "msa.b2.pwa": {
+       "n": 4,
+       "host_s": 0.0229,
+       "synced_s": 0.3816
+      },
+      "msa.b2.msa_transition": {
+       "n": 4,
+       "host_s": 0.003,
+       "synced_s": 0.0585
+      },
+      "msa.b2.pair_stack": {
+       "n": 4,
+       "host_s": 0.0238,
+       "synced_s": 0.0398
+      },
+      "msa.b3.opm": {
+       "n": 4,
+       "host_s": 0.0046,
+       "synced_s": 0.2937
+      },
+      "msa.b3.pair_stack": {
+       "n": 4,
+       "host_s": 0.0212,
+       "synced_s": 0.0404
+      },
+      "trunk.msa_module": {
+       "n": 4,
+       "host_s": 3.6587,
+       "synced_s": 3.6589
+      },
+      "trunk": {
+       "n": 1,
+       "host_s": 6.1819,
+       "synced_s": 6.4817
+      },
+      "_gen_rollout": {
+       "n": 1,
+       "host_s": 0.026,
+       "synced_s": 0.0261
+      },
+      "sampler": {
+       "n": 1,
+       "host_s": 2.4525,
+       "synced_s": 2.4525
+      },
+      "_confidence": {
+       "n": 1,
+       "host_s": 0.3828,
+       "synced_s": 0.3829
+      },
+      "model.fold": {
+       "n": 1,
+       "host_s": 9.4582,
+       "synced_s": 9.4583
+      },
+      "openfold3_device_fold": {
+       "n": 1,
+       "host_s": 9.6031,
+       "synced_s": 9.6031
+      }
+     },
+     "msa_m_kind": [
+      "Tensor"
+     ],
+     "top_named_s": 11.023,
+     "residual_s": 0.132,
+     "device_fold_residual_s": 0.119,
+     "fold_glue_s": 0.058
+    },
+    {
+     "job": "9W8A_512",
+     "wall_s": 10.736,
+     "stage_input_s": 0.0,
+     "shape": {
+      "n_token": 512,
+      "n_atom": 3942,
+      "msa_rows": 9579,
+      "n_chain": 2
+     },
+     "conf": {
+      "complex_plddt": 0.703188,
+      "ptm": 0.372279,
+      "iptm": 0.084489
+     },
+     "stages": {
+      "openfold3_host_inputs": {
+       "n": 1,
+       "host_s": 1.3701,
+       "synced_s": 1.3702
+      },
+      "program_cache_for": {
+       "n": 1,
+       "host_s": 0.0271,
+       "synced_s": 0.0272
+      },
+      "ref_atom_embed": {
+       "n": 2,
+       "host_s": 0.0195,
+       "synced_s": 0.0197
+      },
+      "run_input_atom_encoder": {
+       "n": 1,
+       "host_s": 0.1054,
+       "synced_s": 0.1054
+      },
+      "input_glue": {
+       "n": 1,
+       "host_s": 0.0435,
+       "synced_s": 0.056
+      },
+      "msa_embed": {
+       "n": 1,
+       "host_s": 0.3398,
+       "synced_s": 0.3755
+      },
+      "trunk.template": {
+       "n": 4,
+       "host_s": 0.3724,
+       "synced_s": 0.4965
+      },
+      "msa.b0.opm": {
+       "n": 4,
+       "host_s": 0.0086,
+       "synced_s": 0.3198
+      },
+      "msa.b0.pwa": {
+       "n": 4,
+       "host_s": 0.5262,
+       "synced_s": 0.7941
+      },
+      "msa.b0.msa_transition": {
+       "n": 4,
+       "host_s": 0.0047,
+       "synced_s": 0.0579
+      },
+      "msa.b0.pair_stack": {
+       "n": 4,
+       "host_s": 0.0275,
+       "synced_s": 0.042
+      },
+      "msa.b1.opm": {
+       "n": 4,
+       "host_s": 0.0042,
+       "synced_s": 0.3195
+      },
+      "msa.b1.pwa": {
+       "n": 4,
+       "host_s": 0.0262,
+       "synced_s": 0.3609
+      },
+      "msa.b1.msa_transition": {
+       "n": 4,
+       "host_s": 0.0037,
+       "synced_s": 0.0575
+      },
+      "msa.b1.pair_stack": {
+       "n": 4,
+       "host_s": 0.0254,
+       "synced_s": 0.0407
+      },
+      "msa.b2.opm": {
+       "n": 4,
+       "host_s": 0.005,
+       "synced_s": 0.3195
+      },
+      "msa.b2.pwa": {
+       "n": 4,
+       "host_s": 0.0277,
+       "synced_s": 0.3608
+      },
+      "msa.b2.msa_transition": {
+       "n": 4,
+       "host_s": 0.0035,
+       "synced_s": 0.0572
+      },
+      "msa.b2.pair_stack": {
+       "n": 4,
+       "host_s": 0.0247,
+       "synced_s": 0.0405
+      },
+      "msa.b3.opm": {
+       "n": 4,
+       "host_s": 0.0048,
+       "synced_s": 0.3194
+      },
+      "msa.b3.pair_stack": {
+       "n": 4,
+       "host_s": 0.025,
+       "synced_s": 0.0409
+      },
+      "trunk.msa_module": {
+       "n": 4,
+       "host_s": 3.2537,
+       "synced_s": 3.254
+      },
+      "trunk": {
+       "n": 1,
+       "host_s": 5.7672,
+       "synced_s": 6.0653
+      },
+      "_gen_rollout": {
+       "n": 1,
+       "host_s": 0.0267,
+       "synced_s": 0.0267
+      },
+      "sampler": {
+       "n": 1,
+       "host_s": 2.4628,
+       "synced_s": 2.4629
+      },
+      "_confidence": {
+       "n": 1,
+       "host_s": 0.3939,
+       "synced_s": 0.394
+      },
+      "model.fold": {
+       "n": 1,
+       "host_s": 9.0618,
+       "synced_s": 9.0619
+      },
+      "openfold3_device_fold": {
+       "n": 1,
+       "host_s": 9.2045,
+       "synced_s": 9.2045
+      }
+     },
+     "msa_m_kind": [
+      "Tensor"
+     ],
+     "top_named_s": 10.575,
+     "residual_s": 0.161,
+     "device_fold_residual_s": 0.115,
+     "fold_glue_s": 0.057
+    },
+    {
+     "job": "9TY2_512",
+     "wall_s": 11.422,
+     "stage_input_s": 0.0,
+     "shape": {
+      "n_token": 512,
+      "n_atom": 3958,
+      "msa_rows": 10626,
+      "n_chain": 2
+     },
+     "conf": {
+      "complex_plddt": 0.898008,
+      "ptm": 0.768515,
+      "iptm": 0.814062
+     },
+     "stages": {
+      "openfold3_host_inputs": {
+       "n": 1,
+       "host_s": 1.6373,
+       "synced_s": 1.6374
+      },
+      "program_cache_for": {
+       "n": 1,
+       "host_s": 0.0257,
+       "synced_s": 0.0258
+      },
+      "ref_atom_embed": {
+       "n": 2,
+       "host_s": 0.0196,
+       "synced_s": 0.0197
+      },
+      "run_input_atom_encoder": {
+       "n": 1,
+       "host_s": 0.1042,
+       "synced_s": 0.1042
+      },
+      "input_glue": {
+       "n": 1,
+       "host_s": 0.0143,
+       "synced_s": 0.0308
+      },
+      "msa_embed": {
+       "n": 1,
+       "host_s": 0.7135,
+       "synced_s": 0.727
+      },
+      "trunk.template": {
+       "n": 4,
+       "host_s": 0.3852,
+       "synced_s": 0.5101
+      },
+      "msa.b0.opm": {
+       "n": 4,
+       "host_s": 0.0088,
+       "synced_s": 0.3123
+      },
+      "msa.b0.pwa": {
+       "n": 4,
+       "host_s": 0.5538,
+       "synced_s": 0.849
+      },
+      "msa.b0.msa_transition": {
+       "n": 4,
+       "host_s": 0.0042,
+       "synced_s": 0.0638
+      },
+      "msa.b0.pair_stack": {
+       "n": 4,
+       "host_s": 0.0268,
+       "synced_s": 0.0419
+      },
+      "msa.b1.opm": {
+       "n": 4,
+       "host_s": 0.0042,
+       "synced_s": 0.3118
+      },
+      "msa.b1.pwa": {
+       "n": 4,
+       "host_s": 0.0277,
+       "synced_s": 0.3992
+      },
+      "msa.b1.msa_transition": {
+       "n": 4,
+       "host_s": 0.0035,
+       "synced_s": 0.0634
+      },
+      "msa.b1.pair_stack": {
+       "n": 4,
+       "host_s": 0.0219,
+       "synced_s": 0.0397
+      },
+      "msa.b2.opm": {
+       "n": 4,
+       "host_s": 0.0047,
+       "synced_s": 0.3112
+      },
+      "msa.b2.pwa": {
+       "n": 4,
+       "host_s": 0.0294,
+       "synced_s": 0.3991
+      },
+      "msa.b2.msa_transition": {
+       "n": 4,
+       "host_s": 0.0035,
+       "synced_s": 0.0629
+      },
+      "msa.b2.pair_stack": {
+       "n": 4,
+       "host_s": 0.0245,
+       "synced_s": 0.0403
+      },
+      "msa.b3.opm": {
+       "n": 4,
+       "host_s": 0.0048,
+       "synced_s": 0.3118
+      },
+      "msa.b3.pair_stack": {
+       "n": 4,
+       "host_s": 0.0246,
+       "synced_s": 0.0411
+      },
+      "trunk.msa_module": {
+       "n": 4,
+       "host_s": 3.3812,
+       "synced_s": 3.3814
+      },
+      "trunk": {
+       "n": 1,
+       "host_s": 6.2363,
+       "synced_s": 6.5354
+      },
+      "_gen_rollout": {
+       "n": 1,
+       "host_s": 0.026,
+       "synced_s": 0.0261
+      },
+      "sampler": {
+       "n": 1,
+       "host_s": 2.465,
+       "synced_s": 2.4651
+      },
+      "_confidence": {
+       "n": 1,
+       "host_s": 0.4018,
+       "synced_s": 0.4019
+      },
+      "model.fold": {
+       "n": 1,
+       "host_s": 9.5164,
+       "synced_s": 9.5165
+      },
+      "openfold3_device_fold": {
+       "n": 1,
+       "host_s": 9.656,
+       "synced_s": 9.6561
+      }
+     },
+     "msa_m_kind": [
+      "Tensor"
+     ],
+     "top_named_s": 11.293,
+     "residual_s": 0.128,
+     "device_fold_residual_s": 0.114,
+     "fold_glue_s": 0.057
+    },
+    {
+     "job": "9W3L_512",
+     "wall_s": 11.334,
+     "stage_input_s": 0.0,
+     "shape": {
+      "n_token": 512,
+      "n_atom": 4032,
+      "msa_rows": 9678,
+      "n_chain": 2
+     },
+     "conf": {
+      "complex_plddt": 0.689539,
+      "ptm": 0.517749,
+      "iptm": 0.199032
+     },
+     "stages": {
+      "openfold3_host_inputs": {
+       "n": 1,
+       "host_s": 1.3499,
+       "synced_s": 1.35
+      },
+      "program_cache_for": {
+       "n": 1,
+       "host_s": 0.0263,
+       "synced_s": 0.0264
+      },
+      "ref_atom_embed": {
+       "n": 2,
+       "host_s": 0.0227,
+       "synced_s": 0.023
+      },
+      "run_input_atom_encoder": {
+       "n": 1,
+       "host_s": 0.7295,
+       "synced_s": 0.7296
+      },
+      "input_glue": {
+       "n": 1,
+       "host_s": 0.0492,
+       "synced_s": 0.0613
+      },
+      "msa_embed": {
+       "n": 1,
+       "host_s": 0.3492,
+       "synced_s": 0.3897
+      },
+      "trunk.template": {
+       "n": 4,
+       "host_s": 0.3727,
+       "synced_s": 0.4972
+      },
+      "msa.b0.opm": {
+       "n": 4,
+       "host_s": 0.0087,
+       "synced_s": 0.3071
+      },
+      "msa.b0.pwa": {
+       "n": 4,
+       "host_s": 0.6456,
+       "synced_s": 0.9214
+      },
+      "msa.b0.msa_transition": {
+       "n": 4,
+       "host_s": 0.0036,
+       "synced_s": 0.0577
+      },
+      "msa.b0.pair_stack": {
+       "n": 4,
+       "host_s": 0.0198,
+       "synced_s": 0.0407
+      },
+      "msa.b1.opm": {
+       "n": 4,
+       "host_s": 0.0023,
+       "synced_s": 0.3069
+      },
+      "msa.b1.pwa": {
+       "n": 4,
+       "host_s": 0.0137,
+       "synced_s": 0.3654
+      },
+      "msa.b1.msa_transition": {
+       "n": 4,
+       "host_s": 0.0023,
+       "synced_s": 0.0573
+      },
+      "msa.b1.pair_stack": {
+       "n": 4,
+       "host_s": 0.0165,
+       "synced_s": 0.0388
+      },
+      "msa.b2.opm": {
+       "n": 4,
+       "host_s": 0.0033,
+       "synced_s": 0.3072
+      },
+      "msa.b2.pwa": {
+       "n": 4,
+       "host_s": 0.0212,
+       "synced_s": 0.3668
+      },
+      "msa.b2.msa_transition": {
+       "n": 4,
+       "host_s": 0.0032,
+       "synced_s": 0.0578
+      },
+      "msa.b2.pair_stack": {
+       "n": 4,
+       "host_s": 0.0194,
+       "synced_s": 0.0398
+      },
+      "msa.b3.opm": {
+       "n": 4,
+       "host_s": 0.0039,
+       "synced_s": 0.3075
+      },
+      "msa.b3.pair_stack": {
+       "n": 4,
+       "host_s": 0.0196,
+       "synced_s": 0.0403
+      },
+      "trunk.msa_module": {
+       "n": 4,
+       "host_s": 3.3363,
+       "synced_s": 3.3364
+      },
+      "trunk": {
+       "n": 1,
+       "host_s": 5.8349,
+       "synced_s": 6.1644
+      },
+      "_gen_rollout": {
+       "n": 1,
+       "host_s": 0.0261,
+       "synced_s": 0.0262
+      },
+      "sampler": {
+       "n": 1,
+       "host_s": 2.3921,
+       "synced_s": 2.3922
+      },
+      "_confidence": {
+       "n": 1,
+       "host_s": 0.3895,
+       "synced_s": 0.3896
+      },
+      "model.fold": {
+       "n": 1,
+       "host_s": 9.0926,
+       "synced_s": 9.0927
+      },
+      "openfold3_device_fold": {
+       "n": 1,
+       "host_s": 9.8615,
+       "synced_s": 9.8616
+      }
+     },
+     "msa_m_kind": [
+      "Tensor"
+     ],
+     "top_named_s": 11.212,
+     "residual_s": 0.122,
+     "device_fold_residual_s": 0.742,
+     "fold_glue_s": 0.059
+    },
+    {
+     "job": "9LV4_512",
+     "wall_s": 11.353,
+     "stage_input_s": 0.0,
+     "shape": {
+      "n_token": 512,
+      "n_atom": 3992,
+      "msa_rows": 8083,
+      "n_chain": 2
+     },
+     "conf": {
+      "complex_plddt": 0.868996,
+      "ptm": 0.832489,
+      "iptm": 0.906504
+     },
+     "stages": {
+      "openfold3_host_inputs": {
+       "n": 1,
+       "host_s": 1.6512,
+       "synced_s": 1.6513
+      },
+      "program_cache_for": {
+       "n": 1,
+       "host_s": 0.0257,
+       "synced_s": 0.0257
+      },
+      "ref_atom_embed": {
+       "n": 2,
+       "host_s": 0.0197,
+       "synced_s": 0.0198
+      },
+      "run_input_atom_encoder": {
+       "n": 1,
+       "host_s": 0.1054,
+       "synced_s": 0.1054
+      },
+      "input_glue": {
+       "n": 1,
+       "host_s": 0.0457,
+       "synced_s": 0.0573
+      },
+      "msa_embed": {
+       "n": 1,
+       "host_s": 0.2815,
+       "synced_s": 0.3204
+      },
+      "trunk.template": {
+       "n": 4,
+       "host_s": 0.3735,
+       "synced_s": 0.4967
+      },
+      "msa.b0.opm": {
+       "n": 4,
+       "host_s": 0.0091,
+       "synced_s": 0.2434
+      },
+      "msa.b0.pwa": {
+       "n": 4,
+       "host_s": 1.3103,
+       "synced_s": 1.5614
+      },
+      "msa.b0.msa_transition": {
+       "n": 4,
+       "host_s": 0.0044,
+       "synced_s": 0.0488
+      },
+      "msa.b0.pair_stack": {
+       "n": 4,
+       "host_s": 0.0259,
+       "synced_s": 0.0415
+      },
+      "msa.b1.opm": {
+       "n": 4,
+       "host_s": 0.004,
+       "synced_s": 0.2425
+      },
+      "msa.b1.pwa": {
+       "n": 4,
+       "host_s": 0.0202,
+       "synced_s": 0.3186
+      },
+      "msa.b1.msa_transition": {
+       "n": 4,
+       "host_s": 0.0032,
+       "synced_s": 0.048
+      },
+      "msa.b1.pair_stack": {
+       "n": 4,
+       "host_s": 0.0232,
+       "synced_s": 0.0399
+      },
+      "msa.b2.opm": {
+       "n": 4,
+       "host_s": 0.0045,
+       "synced_s": 0.2427
+      },
+      "msa.b2.pwa": {
+       "n": 4,
+       "host_s": 0.022,
+       "synced_s": 0.3194
+      },
+      "msa.b2.msa_transition": {
+       "n": 4,
+       "host_s": 0.0032,
+       "synced_s": 0.0483
+      },
+      "msa.b2.pair_stack": {
+       "n": 4,
+       "host_s": 0.0233,
+       "synced_s": 0.0397
+      },
+      "msa.b3.opm": {
+       "n": 4,
+       "host_s": 0.0044,
+       "synced_s": 0.2438
+      },
+      "msa.b3.pair_stack": {
+       "n": 4,
+       "host_s": 0.0236,
+       "synced_s": 0.0406
+      },
+      "trunk.msa_module": {
+       "n": 4,
+       "host_s": 3.5841,
+       "synced_s": 3.5842
+      },
+      "trunk": {
+       "n": 1,
+       "host_s": 6.0614,
+       "synced_s": 6.3557
+      },
+      "_gen_rollout": {
+       "n": 1,
+       "host_s": 0.0261,
+       "synced_s": 0.0261
+      },
+      "sampler": {
+       "n": 1,
+       "host_s": 2.5043,
+       "synced_s": 2.5044
+      },
+      "_confidence": {
+       "n": 1,
+       "host_s": 0.4473,
+       "synced_s": 0.4474
+      },
+      "model.fold": {
+       "n": 1,
+       "host_s": 9.4477,
+       "synced_s": 9.4478
+      },
+      "openfold3_device_fold": {
+       "n": 1,
+       "host_s": 9.5887,
+       "synced_s": 9.5887
+      }
+     },
+     "msa_m_kind": [
+      "Tensor"
+     ],
+     "top_named_s": 11.24,
+     "residual_s": 0.113,
+     "device_fold_residual_s": 0.115,
+     "fold_glue_s": 0.057
+    },
+    {
+     "job": "28VJ_512",
+     "wall_s": 14.045,
+     "stage_input_s": 0.0,
+     "shape": {
+      "n_token": 512,
+      "n_atom": 3952,
+      "msa_rows": 3388,
+      "n_chain": 2
+     },
+     "conf": {
+      "complex_plddt": 0.620776,
+      "ptm": 0.451246,
+      "iptm": 0.388487
+     },
+     "stages": {
+      "openfold3_host_inputs": {
+       "n": 1,
+       "host_s": 0.9344,
+       "synced_s": 0.9346
+      },
+      "program_cache_for": {
+       "n": 1,
+       "host_s": 0.0348,
+       "synced_s": 0.0349
+      },
+      "ref_atom_embed": {
+       "n": 2,
+       "host_s": 0.0221,
+       "synced_s": 0.0223
+      },
+      "run_input_atom_encoder": {
+       "n": 1,
+       "host_s": 0.1052,
+       "synced_s": 0.1052
+      },
+      "input_glue": {
+       "n": 1,
+       "host_s": 0.0446,
+       "synced_s": 0.0561
+      },
+      "msa_embed": {
+       "n": 1,
+       "host_s": 0.1168,
+       "synced_s": 0.136
+      },
+      "trunk.template": {
+       "n": 4,
+       "host_s": 0.3725,
+       "synced_s": 0.497
+      },
+      "msa.b0.opm": {
+       "n": 4,
+       "host_s": 0.0086,
+       "synced_s": 0.1217
+      },
+      "msa.b0.pwa": {
+       "n": 4,
+       "host_s": 4.5457,
+       "synced_s": 4.7536
+      },
+      "msa.b0.msa_transition": {
+       "n": 4,
+       "host_s": 0.0043,
+       "synced_s": 0.0223
+      },
+      "msa.b0.pair_stack": {
+       "n": 4,
+       "host_s": 0.0269,
+       "synced_s": 0.0444
+      },
+      "msa.b1.opm": {
+       "n": 4,
+       "host_s": 0.0036,
+       "synced_s": 0.1209
+      },
+      "msa.b1.pwa": {
+       "n": 4,
+       "host_s": 0.0063,
+       "synced_s": 0.1941
+      },
+      "msa.b1.msa_transition": {
+       "n": 4,
+       "host_s": 0.0028,
+       "synced_s": 0.0216
+      },
+      "msa.b1.pair_stack": {
+       "n": 4,
+       "host_s": 0.0204,
+       "synced_s": 0.0396
+      },
+      "msa.b2.opm": {
+       "n": 4,
+       "host_s": 0.004,
+       "synced_s": 0.122
+      },
+      "msa.b2.pwa": {
+       "n": 4,
+       "host_s": 0.0073,
+       "synced_s": 0.1949
+      },
+      "msa.b2.msa_transition": {
+       "n": 4,
+       "host_s": 0.0032,
+       "synced_s": 0.0218
+      },
+      "msa.b2.pair_stack": {
+       "n": 4,
+       "host_s": 0.0241,
+       "synced_s": 0.0403
+      },
+      "msa.b3.opm": {
+       "n": 4,
+       "host_s": 0.0046,
+       "synced_s": 0.1216
+      },
+      "msa.b3.pair_stack": {
+       "n": 4,
+       "host_s": 0.0233,
+       "synced_s": 0.0396
+      },
+      "trunk.msa_module": {
+       "n": 4,
+       "host_s": 5.9147,
+       "synced_s": 5.9149
+      },
+      "trunk": {
+       "n": 1,
+       "host_s": 8.1878,
+       "synced_s": 8.4881
+      },
+      "_gen_rollout": {
+       "n": 1,
+       "host_s": 0.0397,
+       "synced_s": 0.0398
+      },
+      "sampler": {
+       "n": 1,
+       "host_s": 2.492,
+       "synced_s": 2.4921
+      },
+      "_confidence": {
+       "n": 1,
+       "host_s": 0.4271,
+       "synced_s": 0.4273
+      },
+      "model.fold": {
+       "n": 1,
+       "host_s": 12.8894,
+       "synced_s": 12.8895
+      },
+      "openfold3_device_fold": {
+       "n": 1,
+       "host_s": 13.0409,
+       "synced_s": 13.0409
+      }
+     },
+     "msa_m_kind": [
+      "Tensor"
+     ],
+     "top_named_s": 13.976,
+     "residual_s": 0.07,
+     "device_fold_residual_s": 0.117,
+     "fold_glue_s": 1.386
+    }
+   ],
+   "loadavg": 4.2744140625,
+   "aiclk": {
+    "median": 1350,
+    "min": 1262,
+    "max": 1350,
+    "n": 59
+   }
+  }
+ ]
+}
