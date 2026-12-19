@@ -36,8 +36,8 @@ if [ -n "$SPEC" ]; then
   [ $rc -ne 0 ] && { echo "$(date -u +%FT%TZ) STOP spec is not an ablation rc=$rc" >> "$L"; exit 5; }
 fi
 [ "$MODE" = fast ] && F=--fast || F=
-aiclk() { for n in $(seq 0 31); do printf "%s=%s " "$n" "$(cat /sys/class/tenstorrent/tenstorrent\!$n/tt_aiclk 2>/dev/null || echo ?)"; done; }
-echo "$(date -u +%FT%TZ) chip $CHIP (UMD) spec=${SPEC:-stock} $MODE aiclk_start $(aiclk)" >> "$L"
+. "$WT/perf/bxf_of3/chipcap.sh"
+echo "$(date -u +%FT%TZ) chip $CHIP (UMD) spec=${SPEC:-stock} $MODE $(of3_chip_label "$CHIP")" >> "$L"
 run() { # <tag> <seed> <samples>
   echo "$(date -u +%FT%TZ) start $1 seed=$2 samples=$3" >> "$L"
   ( cd "$TREE" && PYTHONPATH=$TREE timeout 3600 $PY $WT/perf/bxf_of3/of3_solo_fold.py --tree "$TREE" $F \

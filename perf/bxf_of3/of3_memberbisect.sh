@@ -33,17 +33,10 @@ export TT_BIO_LEVERS="$SPEC"
 # Law 1219A: a power cap in firmware RAM dies with its host, so read this chip's own tdp_limit
 # rather than assuming the campaign's. A cell labelled 160 W that ran at 130 W is a fabricated
 # number. Accuracy legs are not priced on it, but the label has to be true.
-# `tdp_limit` is NOT in sysfs -- it comes from bzg/bzg-powercap-160w/tdpbuild/build/tdp <node>
-# telem, and that tool takes /dev/tenstorrent NODE numbers while this lane takes a UMD id. The only
-# map on the box is a comment covering UMD 16-27. So this logs the cap as UNREAD rather than
-# labelling the cell 160 W off an inferred map: a cell labelled 160 W that ran at 130 W is a
-# fabricated number, and so is one labelled off a guess.
-# What it CAN record honestly is every node's AICLK at lane start and lane end. Whichever node
-# moved is this lane's node, which both satisfies the brief ("sample AICLK during each fold and
-# record it beside every number") and lets the UMD->node map be derived from the record afterwards
-# instead of assumed now.
-aiclk() { for n in $(seq 0 31); do printf "%s=%s " "$n" "$(cat /sys/class/tenstorrent/tenstorrent\!$n/tt_aiclk 2>/dev/null || echo ?)"; done; }
-echo "$(date -u +%FT%TZ) chip $CHIP (UMD) tdp_limit=unread-no-verified-node-map aiclk_start $(aiclk)" >> "$L"
+# Law 1219A: read this chip's OWN cap and clock rather than assuming the campaign's. The cap is
+# firmware RAM read by NODE, and the measured UMD->node map lives in chipcap.sh.
+. "$WT/perf/bxf_of3/chipcap.sh"
+echo "$(date -u +%FT%TZ) chip $CHIP (UMD) $(of3_chip_label "$CHIP")" >> "$L"
 if [ -n "$SPEC" ]; then
   cd "$TREE" || exit 3
   PYTHONPATH=$TREE $PY "$WT/perf/bxf_of3/lever_resolve.py" openfold3 "$MODE" "$SPEC" >> "$L" 2>&1
@@ -57,7 +50,7 @@ echo "$(date -u +%FT%TZ) start $MODE spec='${SPEC:-stock}' tree=$(git -C $TREE r
     --mates2 9TH6_512,9TY2_512,9W3L_512,9W89_512,28VJ_512 \
     --unbucketed 9HL2_256 $F --out "$O/arms.json" ) > "$O/run.log" 2>&1
 rc=$?
-echo "$(date -u +%FT%TZ) end rc=$rc aiclk_end $(aiclk)" >> "$L"
+echo "$(date -u +%FT%TZ) end rc=$rc $(of3_chip_label "$CHIP")" >> "$L"
 [ $rc -ne 0 ] && { echo "$(date -u +%FT%TZ) STOP lane failed" >> "$L"; exit 6; }
 $PY - "$O/arms.json" >> "$L" 2>&1 <<'PYEOF'
 import json, sys
