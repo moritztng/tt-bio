@@ -186,16 +186,27 @@ ARMS = {"hsplit": arm(), "seed": arm(extra=("ws_hsplit_seed",))}
 GRADED = ("hsplit", "seed")
 
 
-def ws_arm(m):
-    """The production call. It takes hsplit itself where `hsplit_eligible` says yes (equal chunks) and
-    the chunked `pair_swiglu` path where it does not, so a ship-vs-forced pair prices the decline."""
+def ws_arm(m, hsplit=True):
+    """The production call: `Transition.__call__(x, add_to_input=True)`, exactly what the fold runs.
+
+    Not `ws_swiglu` directly. `ws_swiglu` returns None wherever the kernel does not take the shape
+    (at c_z 448 the shipped chunking is ragged and the resid chunk count declines), and the fold then
+    runs the row-blocked fallback inside `_transition_fit`. An arm that stops at the None prices
+    nothing and crashes the harness on the deallocate; an arm that calls the module prices the real
+    alternative, which is the whole point of a ship-vs-forced or an hsplit-vs-fallback pair.
+
+    `hsplit=False` drops the `ws_hsplit` lever and leaves everything else alone: the direct price of
+    the hsplit kernel against the path the same weights would otherwise take.
+    """
     def run(xd):
-        return T.ws_swiglu(xd, m.norm_weight, m.norm_bias, kcfg, m._ws, resid=xd)
+        with T.levers(sorted(T._LEVERS if hsplit else T._LEVERS - {"ws_hsplit"})):
+            return m(xd, add_to_input=True)
     return run
 
 
 if A.wsarm:
     ARMS["ws_ship"] = ws_arm(mod_ship)
+    ARMS["ws_nohs"] = ws_arm(mod_ship, hsplit=False)
     if A.chunks:
         ARMS["ws_forced"] = ws_arm(mod)
 if A.attr:
@@ -272,6 +283,8 @@ for n in [int(s) for s in A.ns.split(",")]:
                     ttnn.synchronize_device(dev)
                     if rep:
                         ms[name].append(1e3 * (time.perf_counter() - t0))
+                    if o is None:   # a production arm whose kernel declined the shape: price nothing, say so
+                        raise SystemExit(f"arm {name} returned None at n={n}: it priced no work")
                     ttnn.deallocate(o)
         rec["ms"] = {k: round(statistics.median(v), 3) for k, v in ms.items()}
         rec["ms_all"] = {k: [round(t, 3) for t in v] for k, v in ms.items()}
