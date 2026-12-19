@@ -20,7 +20,12 @@ ap.add_argument("--b", type=int, default=4)
 ap.add_argument("--reps", type=int, default=8)
 ap.add_argument("--rounds", type=int, default=2)
 ap.add_argument("--out")
+ap.add_argument("--part", default="all", choices=("all", "parity", "abl", "rovl", "z8"),
+                help="run one section so each pool cell stays under its 280 s cap")
+ap.add_argument("--arms", default="", help="comma list: restrict the section to these arms (pk_base always kept)")
 A = ap.parse_args()
+PART = lambda p: A.part in ("all", p)
+SEL = lambda arms: [a for a in arms if not A.arms or a[0] in A.arms.split(",") or a[0] in ("pk_base", "z8_base")]
 
 from tt_bio.main import ensure_p300_mesh_descriptor
 ensure_p300_mesh_descriptor()
@@ -67,12 +72,15 @@ wh = (torch.randn(K, N, generator=gen) / K ** 0.5).to(torch.bfloat16)
 gamh = (1 + 0.1 * torch.randn(1, K, generator=gen)).to(torch.bfloat16)
 beth = (0.1 * torch.randn(1, K, generator=gen)).to(torch.bfloat16)
 
-x64 = x.to(torch.float64)
-mu64 = x64.mean(dim=-1, keepdim=True)
-var64 = ((x64 - mu64) ** 2).mean(dim=-1, keepdim=True)
-xn64 = (x64 - mu64) * torch.rsqrt(var64 + 1e-5) * gamh.to(torch.float64) + beth.to(torch.float64)
-ref64 = zh.to(torch.float64) + (xn64 @ wh.to(torch.float64)) * torch.sigmoid(gh.to(torch.float64))
-ref_norm = float(ref64.norm())
+if PART("parity") or PART("z8"):
+    x64 = x.to(torch.float64)
+    mu64 = x64.mean(dim=-1, keepdim=True)
+    var64 = ((x64 - mu64) ** 2).mean(dim=-1, keepdim=True)
+    xn64 = (x64 - mu64) * torch.rsqrt(var64 + 1e-5) * gamh.to(torch.float64) + beth.to(torch.float64)
+    del x64, mu64, var64
+    ref64 = zh.to(torch.float64) + (xn64 @ wh.to(torch.float64)) * torch.sigmoid(gh.to(torch.float64))
+    del xn64
+    ref_norm = float(ref64.norm())
 
 xdt = ttnn.bfloat8_b if B > 1 else ttnn.bfloat16
 xcm = up(x.permute(0, 3, 1, 2), xdt)
@@ -135,93 +143,81 @@ Z8_ARMS = [
     ("z8_mb4", {"T2PK_MB": 4, "T2PK_IN": 2, "T2_ROVL": 1 | 2 | 16}),
 ]
 
-with T.lever_scope(WH_NORMAL_LEVERS):
-    # First: parity + bit-exactness check on ROVL arms (bf16 z)
-    ref_out = None
-    z_chk = up(zh, ttnn.bfloat16)
-    run_cfg(z_chk, {})
-    ttnn.synchronize_device(dev)
-    ref_out = ttnn.to_torch(z_chk)
-    ttnn.deallocate(z_chk)
-    base_rel = float((ref_out.double() - ref64).norm()) / ref_norm
-    emit({"section": "parity_bf16", "arm": "pk_base", "exact": True, "rel64": round(base_rel, 6)})
+ABL_ARMS, ROVL_ARMS, Z8_ARMS = SEL(ABL_ARMS), SEL(ROVL_ARMS), SEL(Z8_ARMS)
 
-    valid_rovl = []
-    for name, cfg in ROVL_ARMS:
-        if name == "pk_base":
-            valid_rovl.append((name, cfg))
-            continue
-        z_chk = up(zh, ttnn.bfloat16)
+
+def parity(zdtype, arms, section, base_out=None):
+    """Run each arm once on a fresh z, compare bit-for-bit against base_out (first arm if None) and vs fp64."""
+    valid = []
+    for name, cfg in arms:
+        z_chk = up(zh, zdtype)
         r = run_cfg(z_chk, cfg)
         if r is None:
-            emit({"section": "parity_bf16", "arm": name, "declined": dict(TT.T2PK_WHY)})
+            emit({"section": section, "arm": name, "declined": dict(TT.T2PK_WHY)})
             ttnn.deallocate(z_chk)
             continue
         ttnn.synchronize_device(dev)
         got = ttnn.to_torch(z_chk)
         ttnn.deallocate(z_chk)
-        exact = bool(torch.equal(got, ref_out))
-        max_diff = float((got.float() - ref_out.float()).abs().max())
-        rel = float((got.double() - ref64).norm()) / ref_norm
-        emit({"section": "parity_bf16", "arm": name, "exact": exact, "max_diff": max_diff, "rel64": round(rel, 6)})
-        valid_rovl.append((name, cfg))
+        if base_out is None:
+            base_out = got
+        emit({"section": section, "arm": name, "exact": bool(torch.equal(got, base_out)),
+              "max_diff": float((got.float() - base_out.float()).abs().max()),
+              "rel64": round(float((got.double() - ref64).norm()) / ref_norm, 6)})
+        valid.append((name, cfg))
+    return valid
 
-    # Stage ablations timing
-    z_time = up(zh, ttnn.bfloat16)
-    for name, cfg in ABL_ARMS:
-        r = run_cfg(z_time, cfg)
-        if r is None:
-            emit({"section": "abl", "arm": name, "declined": dict(TT.T2PK_WHY)})
-            continue
-        med, mn = timed(lambda c=cfg: run_cfg(z_time, c))
-        emit({"section": "abl", "arm": name, "ms": med, "min_ms": mn, "s_design": round(med * 630 / 1000.0, 3)})
 
-    # Interleaved timing rounds on bf16 ROVL arms
-    times = {name: [] for name, _ in valid_rovl}
+def abba(z, arms, section):
+    """Interleaved timing rounds (order reversed every round); returns per-arm median of round medians."""
+    times = {name: [] for name, _ in arms}
+    for _, cfg in arms:  # compile/warm every arm before any timed round
+        run_cfg(z, cfg)
     for rd in range(A.rounds):
-        order = valid_rovl if rd % 2 == 0 else list(reversed(valid_rovl))
-        for name, cfg in order:
-            med, mn = timed(lambda c=cfg: run_cfg(z_time, c))
+        for name, cfg in (arms if rd % 2 == 0 else arms[::-1]):
+            med, mn = timed(lambda c=cfg: run_cfg(z, c))
             times[name].append(med)
-            emit({"section": "rovl_round", "round": rd, "arm": name, "ms": med, "min_ms": mn})
-    for name, _ in valid_rovl:
-        med = round(statistics.median(times[name]), 4)
-        emit({"section": "rovl_summary", "arm": name, "ms": med, "s_design": round(med * 630 / 1000.0, 3),
-              "delta_s": round((med - statistics.median(times["pk_base"])) * 630 / 1000.0, 3)})
-    ttnn.deallocate(z_time)
+            emit({"section": section + "_round", "round": rd, "arm": name, "ms": med, "min_ms": mn})
+    out = {name: statistics.median(v) for name, v in times.items()}
+    b = out[arms[0][0]]
+    for name, med in out.items():
+        emit({"section": section + "_summary", "arm": name, "ms": round(med, 4), "s_design": round(med * 0.63, 3),
+              "delta_s": round((med - b) * 0.63, 3)})
+    return out
 
-    # z=bfp8 parity + timing
-    z8_base_out = None
-    z8_valid = []
-    for name, cfg in Z8_ARMS:
-        z_chk = up(zh, ttnn.bfloat8_b)
-        r = run_cfg(z_chk, cfg)
-        if r is None:
-            emit({"section": "z8_parity", "arm": name, "declined": dict(TT.T2PK_WHY)})
-            ttnn.deallocate(z_chk)
-            continue
-        ttnn.synchronize_device(dev)
-        got = ttnn.to_torch(z_chk)
-        ttnn.deallocate(z_chk)
-        if z8_base_out is None:
-            z8_base_out = got
-        exact = bool(torch.equal(got, z8_base_out))
-        rel = float((got.double() - ref64).norm()) / ref_norm
-        emit({"section": "z8_parity", "arm": name, "exact_vs_z8base": exact, "rel64": round(rel, 6)})
-        z8_valid.append((name, cfg))
 
-    z8_time = up(zh, ttnn.bfloat8_b)
-    z8_times = {name: [] for name, _ in z8_valid}
-    for rd in range(A.rounds):
-        order = z8_valid if rd % 2 == 0 else list(reversed(z8_valid))
-        for name, cfg in order:
-            med, mn = timed(lambda c=cfg: run_cfg(z8_time, c))
-            z8_times[name].append(med)
-            emit({"section": "z8_round", "round": rd, "arm": name, "ms": med, "min_ms": mn})
-    for name, _ in z8_valid:
-        med = round(statistics.median(z8_times[name]), 4)
-        emit({"section": "z8_summary", "arm": name, "ms": med, "s_design": round(med * 630 / 1000.0, 3),
-              "delta_vs_bf16_s": round((med - statistics.median(times["pk_base"])) * 630 / 1000.0, 3)})
-    ttnn.deallocate(z8_time)
+with T.lever_scope(WH_NORMAL_LEVERS):
+    if PART("parity"):
+        parity(ttnn.bfloat16, ROVL_ARMS, "parity_bf16")
+    if PART("abl") or PART("rovl"):
+        z_time = up(zh, ttnn.bfloat16)
+        if PART("abl"):
+            for name, cfg in ABL_ARMS:
+                if run_cfg(z_time, cfg) is None:
+                    emit({"section": "abl", "arm": name, "declined": dict(TT.T2PK_WHY)})
+                    continue
+                med, mn = timed(lambda c=cfg: run_cfg(z_time, c))
+                emit({"section": "abl", "arm": name, "ms": med, "min_ms": mn, "s_design": round(med * 0.63, 3)})
+        if PART("rovl"):
+            abba(z_time, [a for a in ROVL_ARMS if run_cfg(z_time, a[1]) is not None], "rovl")
+        ttnn.deallocate(z_time)
+    if PART("z8"):
+        # z8 arms timed against bf16 pk_base in the same rounds, so delta_s is the z8 saving per design
+        valid = parity(ttnn.bfloat8_b, Z8_ARMS, "z8_parity")
+        z16, z8 = up(zh, ttnn.bfloat16), up(zh, ttnn.bfloat8_b)
+        arms = [("pk_base_bf16", {"_z": z16})] + [(n, dict(c, _z=z8)) for n, c in valid]
+        times = {n: [] for n, _ in arms}
+        for _, c in arms:
+            run_cfg(c["_z"], c)
+        for rd in range(A.rounds):
+            for n, c in (arms if rd % 2 == 0 else arms[::-1]):
+                med, mn = timed(lambda c=c: run_cfg(c["_z"], c))
+                times[n].append(med)
+                emit({"section": "z8_round", "round": rd, "arm": n, "ms": med, "min_ms": mn})
+        b = statistics.median(times["pk_base_bf16"])
+        for n, v in times.items():
+            med = statistics.median(v)
+            emit({"section": "z8_summary", "arm": n, "ms": round(med, 4), "s_design": round(med * 0.63, 3),
+                  "delta_s": round((med - b) * 0.63, 3)})
 
-emit({"done": True})
+emit({"done": True, "part": A.part})

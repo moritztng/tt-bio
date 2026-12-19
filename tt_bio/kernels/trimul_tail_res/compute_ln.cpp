@@ -902,7 +902,9 @@ void kernel_main() {
         // 3 + 4. out = z + p * sigmoid(g). The sigmoid is re-initialised every block: the
         // prologue's rsqrt init reprograms the SFPU.
         cb_wait_front(cb_p, blk);
-        cb_wait_front(cb_g, blk);
+        // Under T2_PSIG the epilogue reads sigmoid(g) from cb_sg, never cb_g. With T2_ROVL bit 16 cb_g is already
+        // popped, so a wait here would wait on the NEXT block's g: a deadlock on every core's last block.
+        if constexpr (!(PSIG && (T2_ROVL & 16) != 0)) cb_wait_front(cb_g, blk);
         cb_wait_front(cb_z, blk);
         if constexpr (EXTRA & 4) cb_wait_front(cb_mask, Nt);
         cb_reserve_back(cb_out, blk);
