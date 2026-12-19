@@ -9,8 +9,10 @@
 #   - 128 b128 l64 V6 + bmm_wc + OR_WFL (100% bit-exact vs V6)
 #   - 128 b192 l64 V6 + bmm_wc + OR_WFL (the shippable high-water arm)
 #   - 128 b64 V6 (ref) / + bmm_wc + OR_WFL (per-lever attribution ladder)
+#   - 128 b128 l64 keepacc ABBA (D-rfn-249): A = the arm above, B, B = + TT_BIO_TOK_MIN_MM_BH=1
+#     TT_BIO_TOK_MIN_MM_BH_KEEPACC=1, A again. Win < 0.5 % kills the BH matmul block family.
 #   - 256 b32 l16 V6 + bmm_wc + OR_WFL
-#   - the two BH_minmm_HiFi2 arms last: Grade 2 failed that block set, so they are informational only
+#   The BH_minmm_HiFi2 arms are gone: Grade 2 failed that block set and keepacc decides the family.
 set -euo pipefail
 CARD="${1:-2}"
 OUT="${2:-/home/ttuser/scratch/rfn-bh-small/out11}"
@@ -84,22 +86,24 @@ run_fair "128_b32_base" 200 \
 run_fair "128_b128_l64_v6_wc" 460 TT_BIO_LEVERS="$V6" TT_BIO_BRES_WC="$WC128" TT_BIO_OR_WFL="$WFL" \
   -- "${FAIR128[@]}" --batch 128 --lane-width 64 --heads-on-card --out "$OUT/fair_128_b128_l64_v6_wc"
 
+KA=(TT_BIO_LEVERS="$V6" TT_BIO_BRES_WC="$WC128" TT_BIO_OR_WFL="$WFL" TT_BIO_TOK_MIN_MM_BH=1 TT_BIO_TOK_MIN_MM_BH_KEEPACC=1)
+for leg in b1 b2; do
+  run_fair "128_b128_l64_keepacc_$leg" 460 "${KA[@]}" \
+    -- "${FAIR128[@]}" --batch 128 --lane-width 64 --heads-on-card --out "$OUT/fair_128_b128_l64_keepacc_$leg"
+done
+run_fair "128_b128_l64_v6_wc_a2" 460 TT_BIO_LEVERS="$V6" TT_BIO_BRES_WC="$WC128" TT_BIO_OR_WFL="$WFL" \
+  -- "${FAIR128[@]}" --batch 128 --lane-width 64 --heads-on-card --out "$OUT/fair_128_b128_l64_v6_wc_a2"
+
 run_fair "128_b192_l64_v6_wc" 640 TT_BIO_LEVERS="$V6" TT_BIO_BRES_WC="$WC128" TT_BIO_OR_WFL="$WFL" \
   -- "${FAIR128[@]}" --batch 192 --lane-width 64 --heads-on-card --out "$OUT/fair_128_b192_l64_v6_wc"
+
+run_fair "256_b32_l16_v6_wc" 440 TT_BIO_LEVERS="$V6" TT_BIO_BRES_WC="$WC256" TT_BIO_OR_WFL="$WFL" \
+  -- "${FAIR256[@]}" --batch 32 --lane-width 16 --heads-on-card --out "$OUT/fair_256_b32_l16_v6_wc"
 
 run_fair "128_b64_v6" 260 TT_BIO_LEVERS="$V6" \
   -- "${FAIR128[@]}" --batch 64 --lane-width 64 --heads-on-card --out "$OUT/fair_128_b64_v6"
 
 run_fair "128_b64_v6_wc" 260 TT_BIO_LEVERS="$V6" TT_BIO_BRES_WC="$WC128" TT_BIO_OR_WFL="$WFL" \
   -- "${FAIR128[@]}" --batch 64 --lane-width 64 --heads-on-card --out "$OUT/fair_128_b64_v6_wc"
-
-run_fair "256_b32_l16_v6_wc" 440 TT_BIO_LEVERS="$V6" TT_BIO_BRES_WC="$WC256" TT_BIO_OR_WFL="$WFL" \
-  -- "${FAIR256[@]}" --batch 32 --lane-width 16 --heads-on-card --out "$OUT/fair_256_b32_l16_v6_wc"
-
-run_fair "128_b128_l64_v7_hifi2" 460 TT_BIO_LEVERS="$V6" TT_BIO_BRES_WC="$WC128" TT_BIO_OR_WFL="$WFL" TT_BIO_TOK_MIN_MM_BH=1 \
-  -- "${FAIR128[@]}" --batch 128 --lane-width 64 --heads-on-card --out "$OUT/fair_128_b128_l64_v7_hifi2"
-
-run_fair "128_b64_v7_hifi2" 260 TT_BIO_LEVERS="$V6" TT_BIO_BRES_WC="$WC128" TT_BIO_OR_WFL="$WFL" TT_BIO_TOK_MIN_MM_BH=1 \
-  -- "${FAIR128[@]}" --batch 64 --lane-width 64 --heads-on-card --out "$OUT/fair_128_b64_v7_hifi2"
 
 echo "$(stamp) === Run 11 ALLDONE ==="
