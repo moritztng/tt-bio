@@ -1115,7 +1115,7 @@ def _t2_ln_fused(ln_batch, retile, gate, fold, moved, extra, stats):
 # trimul_t2_wmc: the plain-form T2 also multicasts at these keys, up to the given row count. OpenDDE v2's c_z 512 (16, 16)
 # at 256 tokens: 1.30 -> 1.08 ms a call, torch.equal (tail_t2.py --mcast, qb2 p300c c0, 11-21); at 512 it loses
 # (3.64 -> 3.87 ms), so the gate stops at 256 x 256 rows.
-T2_WMC_MAX_ROWS = {(16, 16): 256 * 256}
+T2_WMC_MAX_ROWS = {(16, 16): 256 * 256, (10, 10): 512 * 512, (14, 14): 512 * 512}
 
 
 def _t2_mcast(kt, nt, gate, extra, grid, rows):
@@ -1127,7 +1127,7 @@ def _t2_mcast(kt, nt, gate, extra, grid, rows):
 # (16, 16); the LayerNorm and epilogue multiplies keep the caller's fidelity (compute_ln.cpp T2_MM_FID). T2_HIFI2 forces
 # it on for the benches.
 T2_HIFI2 = False
-T2_HIFI2_KEYS = {(8, 12), (16, 16)}
+T2_HIFI2_KEYS = {(8, 12), (10, 10), (14, 14), (16, 16)}
 
 
 def t2_mm_fid(kt, nt, gate):
@@ -2067,6 +2067,32 @@ T1_KEYS = set(T1_PLANS)
 # RFD4's c_z 384 / hidden 256 fits one launch of 8-row units, so xn is never written and read back: 512 tokens on
 # a p300c chip at 1350 MHz, 11.1 -> 10.6 ms a call (16-row units: 13.9 ms; state/rfd4/bets/tri4.md).
 T1_PLANS_W8 = {(8, 16, 8): (1, 16), (12, 24, 12): (2, 8), (12, 16, 12): (1, 8)}
+# trimul_t1_c448g2: Mol-1's c_z 448 at bfp8 weights plans (4, 8), four channel groups, so the fold reads the pair
+# tensor four times for one T1 call (measured in-fold, perf/bxf_mol1/t1_groups_infold.py: LAUNCHES=4, 732 calls a
+# fold at 512 aa). Two groups needs 1254016 B of circular buffers against t1_fit's 0.85 x L1 = 1242496 B budget: it
+# misses by 11520 B, 0.93 %, while fitting real L1 (1461760 B) with 207 KB to spare. t1_fit will not take that on its
+# own and should not -- the margin is there for every other caller. This table lets Mol-1's one shape take it behind
+# a lever. Splitting channels moves no arithmetic (see t1_fit), so the output is bit-identical and the lever owes a
+# rate reading, not a grade. trimul_t1_il4g cannot reach it: t1_rows never cuts this shape to 4 rows (balance_split
+# does not split the units), so the regroup that fits at (2, 4) never fires.
+T1_PLANS_W8_TIGHT = {(14, 28, 14): (2, 8)}
+
+
+@lru_cache(maxsize=None)
+def _t1_tight_here(key):
+    """The tight plan for `key`, but only where it fits THIS part's real L1 bank.
+
+    The bytes behind the table were measured on Blackhole (1461760 B a bank), and `MOL1_BH_512` is folded into
+    `MOL1_WH_FAST`, so the table can reach a part it was never measured on. The whole point of the entry is that
+    it exceeds `t1_fit`'s 0.85 budget, so it cannot be checked against that; it is checked against the real bank
+    instead. A part whose bank is smaller falls through to `t1_fit`'s own search rather than planning circular
+    buffers that do not fit."""
+    tight = T1_PLANS_W8_TIGHT.get(key)
+    if not tight:
+        return None
+    from .tenstorrent import _l1_bank_bytes
+    fits = t1_cb_bytes(*key, True, nb=GIN_MOVE_NB, w8=True, plan=tight) <= _l1_bank_bytes()
+    return tight if fits else None
 
 
 def _t1_psig():
@@ -2080,6 +2106,10 @@ def _t1_psig():
 def t1_plan(key, w8=False):
     """(channel groups, row tiles per unit) for a (kt, ct2, ntg) key; `w8`: the weights are bfp8. A key outside the
     measured tables takes `t1_fit`'s plan where one fits, else (1, 32)."""
+    if w8 and _lever("trimul_t1_c448g2"):
+        tight = _t1_tight_here(key)
+        if tight:
+            return tight
     return (w8 and T1_PLANS_W8.get(key)) or T1_PLANS.get(key) or _t1_fit_here(key, w8) or (1, 32)
 
 
@@ -2399,7 +2429,7 @@ T1_G8_KEYS = {(12, 16, 12), (10, 20, 10), (14, 28, 14), (8, 16, 8), (12, 24, 12)
 T1_FG = False
 T1_GMASK_STATS = [0]             # calls that actually moved a mask to the gather
 T1_GMASK = False                 # probe gather masking independently of the gate multiply
-T1_FG_KEYS = {(12, 16, 12), (4, 8, 4)}
+T1_FG_KEYS = {(12, 16, 12), (4, 8, 4), (10, 20, 10), (14, 28, 14)}
 T1_FGD = 2                        # channel tiles in each a / b CB under t1_fgate
 # Bench knobs for T1's reader under T1_SPLIT (kernels/trimul_in_t1/reader.cpp): T1_ZPRE barriers of the next item read
 # ahead of the gathers (c_7 holds max(2, T1_ZPRE)), T1_ZIL the rest read between gather tiles. Bit-identical.
