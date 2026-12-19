@@ -373,7 +373,8 @@ class OF3Trunk(Module):
                           layout=ttnn.TILE_LAYOUT)
 
     def __call__(self, s_init, z_init, template_feat, msa_feat, s_input,
-                 progress_fn=None, template_slots=None, pair_mask=None, attn_mask=None):
+                 progress_fn=None, template_slots=None, pair_mask=None, attn_mask=None,
+                 msa_rows=None):
         """Fully-device assembled trunk forward.
 
         s_init, z_init: device bf16 [1,N,384] / [1,N,N,128] (InputEmbedder constants).
@@ -388,6 +389,8 @@ class OF3Trunk(Module):
             multiplied into every TriangleMultiplication contraction.
         attn_mask: device bf16 [1,1,1,N] or None -- the additive -1e9 companion, added to every
             TriangleAttention and PairWeightedAveraging softmax over the token axis.
+        msa_rows: (mask [N_seq_padded,1,1] device bf16, real row count) or None -- set when the
+            DEPTH axis is bucket-padded so two alignments present one shape to the MSA module.
 
         Returns (s_trunk, z_trunk): device bf16 [1,N,384] / [1,N,N,128].
         """
@@ -412,7 +415,7 @@ class OF3Trunk(Module):
                                    pair_mask, attn_mask)
             z = ttnn.add(z, z_tmpl)
             ttnn.deallocate(z_tmpl)
-            z = self.msa_module(m, z, pair_mask, attn_mask)[1]   # device 4-block MSA module (degraded z); m reused next cycle
+            z = self.msa_module(m, z, pair_mask, attn_mask, msa_rows)[1]   # device 4-block MSA module (degraded z); m reused next cycle
             s = self.glue.glue_s(s, s_init)              # device s-glue
             # device 48-block Pairformer, replayed from a capture under `of3_trunk_trace`
             s, z = self.pf_trace(self.device, s, z, pair_mask, attn_mask)

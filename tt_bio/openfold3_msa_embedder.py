@@ -95,8 +95,13 @@ class MSAModuleBlock:
             tri_att_sdpa_hifi=triatt_sdpa_hifi_site("openfold3.msa", True),
             z_fp32_residual=z_fp32_residual)
 
-    def __call__(self, m, z, pair_mask=None, attn_mask=None):
-        # OuterProductMean is deliberately left unmasked: it reduces over MSA DEPTH, so a padded
+    def __call__(self, m, z, pair_mask=None, attn_mask=None, msa_rows=None):
+        # msa_rows is (mask, n_real_rows) when the depth axis is bucket-padded
+        # (OF3_MSA_ROW_BUCKET): the pad rows are zero, so every per-row op below leaves
+        # the real rows alone, and OuterProductMean -- the one reduction ACROSS depth -- takes
+        # the mask and divides by the real row count, not the padded one. Unbucketed it is
+        # None and nothing changes.
+        # OuterProductMean is otherwise deliberately left unmasked: it reduces over MSA DEPTH, so a padded
         # token can only reach a padded pair through it. PairWeightedAveraging is not -- its
         # softmax runs over the token axis, so a padded key would take real weight without the
         # additive -1e9 (protenix.py Trunk.update_msa passes the same tensor for the same reason).
@@ -124,7 +129,7 @@ class MSAModuleBlock:
         # was 2.79 GB at 1536 tokens x 14191 rows, and triangle attention was refused beside it.
         if torch.is_tensor(m):
             m = list(msa_depth_chunks(m, park=True))
-        upd = self.opm(m, None, None)
+        upd = self.opm(m, *(msa_rows if msa_rows else (None, None)))
         # Training only (PairformerLayer's z_fp32_residual): the pair residual held in fp32.
         wide = self.z_fp32_residual and ops.taping()
         z = _z_residual(z, z, upd, True) if wide else ttnn.add_(upd, z)
@@ -176,7 +181,7 @@ class MSAModule:
             for b in remap_msa_module(state_dict, prefix="msa_module")
         ]
 
-    def __call__(self, m, z, pair_mask=None, attn_mask=None):
+    def __call__(self, m, z, pair_mask=None, attn_mask=None, msa_rows=None):
         # Through the seam, for the same reason the 48-block pairformer goes through it: under
         # a tape these four blocks retain every intermediate they produce, and four MSA blocks
         # at crop 384 exhaust all 34.217 GB of a p300c on their own, before the template stack
@@ -184,5 +189,5 @@ class MSAModule:
         # test per block.
         for block in self.blocks:
             m, z = ops.checkpoint_segment(
-                lambda m_, z_, b=block: b(m_, z_, pair_mask, attn_mask), m, z)
+                lambda m_, z_, b=block: b(m_, z_, pair_mask, attn_mask, msa_rows), m, z)
         return m, z

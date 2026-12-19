@@ -17,7 +17,7 @@ from .openfold3_sample_diffusion import OF3SampleDiffusion
 from .protenix import DEFAULT_MAX_PARALLEL_SAMPLES, ConfidenceHead
 from .tenstorrent import pair_lookup_device
 from .openfold3_weights import _sub
-from .envflags import env_flag
+from .envflags import env_flag, env_int
 
 # OpenFold3's `--fast` set is its normal set plus dit_s16 and diffusion_bf16 (the bf16 DiT stack). The stack's
 # Blackhole 11-set fast grade against the normal arm, 44 paired folds per model, seeds 101-104: OpenFold3 top pose
@@ -735,13 +735,34 @@ class OpenFold3(Module):
             s_input_t, relpos_t, token_bonds_t = s_input_d, relpos_dev, token_bonds_dev
             tmpl_h = template_feat
             msa_d = msa_feat.unsqueeze(0)
+        # The DEPTH axis, bucketed the way the token axis above already is. Two served targets
+        # differ in alignment depth, so the MSA module presents a new shape and the ttnn program
+        # cache is cleared on every fold; rounding the rows up to a multiple of
+        # OF3_MSA_ROW_BUCKET collapses that to one shape per bucket. tenstorrent.msa_row_bucket is the
+        # protenix draw-per-cycle form and clamps to the alignment, which is a no-op here: OF3
+        # folds the WHOLE alignment, so there is no draw to clamp to and the round-up is the point.
+        # The pad rows are ZERO, never poison. They flow through PairWeightedAveraging and the
+        # MSA transition, both strictly per row, so they touch no real row, and they are masked
+        # out of the one reduction ACROSS depth, OuterProductMean, which also divides by the real
+        # row count rather than the padded one. Padding rows is MORE of the model's own work, not
+        # less: every real row is still folded.
+        msa_rows = None
+        row_step = env_int("OF3_MSA_ROW_BUCKET", 0)
+        if row_step and torch.is_tensor(msa_d):
+            n_rows = msa_d.shape[1]
+            bucket = -(-n_rows // row_step) * row_step
+            if bucket > n_rows:
+                msa_d = F.pad(msa_d, (0, 0, 0, 0, 0, bucket - n_rows))
+            msa_rows = (ttnn.from_torch(_T.msa_rows_mask(n_rows, bucket), layout=ttnn.TILE_LAYOUT,
+                                        device=self.device, dtype=ttnn.bfloat16), n_rows)
         s_init_d, z_init_d = self.input_glue(s_input_t, relpos_t, token_bonds_t)
         # The template features stay on the host like msa_d: the trunk uploads each one, folds
         # it into its projection and frees it (TemplatePairFeatureEmbedder.features).
         s_trunk_d, z_trunk_d = self.trunk(s_init_d, z_init_d, tmpl_h, msa_d, s_input_t,
                                           progress_fn=progress_fn,
                                           template_slots=template_slots,
-                                          pair_mask=pair_mask_pad, attn_mask=attn_mask_pad)
+                                          pair_mask=pair_mask_pad, attn_mask=attn_mask_pad,
+                                          msa_rows=msa_rows)
         if tok_pad:
             # The sampler's single branch wants s at the real n_token. The pair goes on at the
             # bucket (`pair_bucketed`) with the padded relpos, or is sliced back like s.
