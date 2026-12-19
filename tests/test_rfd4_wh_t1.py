@@ -206,3 +206,78 @@ def test_grade_ab_pairs_every_counterbalanced_round_on_disk(tmp_path):
     assert [p["part"] for p in rep["pairs"]] == ["a", "b", "c", "d"]
     assert rep["abba"]["n_parts"] == 4
     assert rep["abba"]["delta_design_s"] == -0.5
+
+
+def _runs(path, recs):
+    import json
+    path.mkdir(parents=True, exist_ok=True)
+    (path / "runs.jsonl").write_text("".join(json.dumps(r) + "\n" for r in recs))
+
+
+def _measure(seed, digests, card, design_s=64.0, designs=4):
+    return {"kind": "warm", "phase": "measure", "seed": seed, "designs": designs, "design_s": design_s,
+            "design_digests": digests, "card": card, "aiclk_mhz": 1000}
+
+
+def test_land_check_flip_needs_a_different_chip_and_equal_design_digests(tmp_path):
+    """The flip cell proves two things at once, so both have to hold for a pass."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(
+        "land_check", pathlib.Path(__file__).resolve().parents[1] / "perf/rfd4/wht1/land_check.py")
+    lc = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(lc)
+
+    digs = ["a", "b", "c", "d"]
+    _runs(tmp_path / "ab4/cand-a", [_measure(1010, digs, "26")])
+    _runs(tmp_path / "flipx", [_measure(1010, digs, "11")])
+    rep = lc.flip_check(tmp_path)
+    assert rep["state"] == "pass" and rep["n_designs"] == 4 and rep["equal"] == {1010: True}
+
+    _runs(tmp_path / "flipx", [_measure(1010, digs, "26")])  # same chip proves only determinism on one chip
+    assert lc.flip_check(tmp_path)["state"] == "fail"
+
+    _runs(tmp_path / "flipx", [_measure(1010, ["a", "b", "c", "X"], "11")])  # one design moved
+    assert lc.flip_check(tmp_path)["state"] == "fail"
+
+    _runs(tmp_path / "flipx", [_measure(9999, digs, "11")])  # a seed the graded arm never ran proves nothing
+    assert lc.flip_check(tmp_path)["state"] == "fail"
+
+
+def test_land_check_reports_a_missing_cell_as_pending_not_pass(tmp_path):
+    """An absent file is not evidence: no cell on disk has to read as owed."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(
+        "land_check", pathlib.Path(__file__).resolve().parents[1] / "perf/rfd4/wht1/land_check.py")
+    lc = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(lc)
+
+    assert lc.flip_check(tmp_path)["state"] == "pending"
+    assert {v["state"] for v in lc.smoke_check(tmp_path).values()} == {"pending"}
+    assert lc.pair_check(tmp_path, "ab1")["state"] == "pending"
+
+    (tmp_path / "sm-128b8").mkdir()
+    (tmp_path / "sm-128b8/rc").write_text("1\n")
+    assert lc.smoke_check(tmp_path)["128b8"]["state"] == "fail"
+    _runs(tmp_path / "sm-128b8", [_measure(1200, ["a"] * 8, "3", design_s=24.0, designs=8)])
+    (tmp_path / "sm-128b8/rc").write_text("0\n")
+    assert lc.smoke_check(tmp_path)["128b8"] == {"state": "pass", "rc": "0", "s_per_design": 3.0,
+                                                 "aiclk_median": 1000}
+
+
+def test_land_check_pair_is_cand_minus_base_per_part(tmp_path):
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(
+        "land_check", pathlib.Path(__file__).resolve().parents[1] / "perf/rfd4/wht1/land_check.py")
+    lc = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(lc)
+
+    for part, (c, b) in {"a": (96.0, 100.0), "b": (97.0, 100.0)}.items():
+        _runs(tmp_path / f"ab1/cand-{part}", [_measure(5000, ["x"], "7", design_s=c, designs=4)])
+        _runs(tmp_path / f"ab1/base-{part}", [_measure(5000, ["y"], "7", design_s=b, designs=4)])
+    rep = lc.pair_check(tmp_path, "ab1")
+    assert rep["state"] == "complete"
+    assert [p["delta_design_s"] for p in rep["pairs"]] == [-1.0, -0.75]
+    assert rep["delta_design_s"] == -0.875
+
+    _runs(tmp_path / "ab1/cand-b", [dict(_measure(5000, ["x"], "7", design_s=96.0), discard="host contention")])
+    assert lc.pair_check(tmp_path, "ab1")["state"] == "partial"  # a discarded batch is not a timing
