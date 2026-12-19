@@ -14,8 +14,10 @@ worker in another container or mount namespace too."""
 from __future__ import annotations
 
 import base64
+import collections
 import hashlib
 import json
+import math
 import sqlite3
 import threading
 import time
@@ -51,6 +53,9 @@ IDLE_WARM_S = 5.0
 #: ``wait`` on a run's events). Half of ``IDLE_WARM_S``, so a worker waiting for work is
 #: always seen as live by the rule above.
 LONG_POLL_S = IDLE_WARM_S / 2
+#: A job whose lease spent longer than this before it started loaded its weights (``load_s``);
+#: shorter is the between-jobs bookkeeping of a worker that already held them.
+COLD_LOAD_S = 2.0
 
 
 class _Bell:
@@ -156,6 +161,12 @@ class ControllerStore:
         # What a held request sleeps on: a run was created, a run ended.
         self._work, self._ended = _Bell(), _Bell()
         self._rung: set[_Bell] = set()
+        # Per run_config_hash, measured from completed jobs: seconds a warm worker spends on
+        # one job, seconds a cold one spends loading before it starts, and when a warm worker
+        # last took one (_load_pays). In memory: a restarted controller measures again and,
+        # until it has, leases as it always did.
+        self._costs: dict[str, dict[str, float]] = {}
+        self._hash_of: dict[str, str] = {}
         self._init_db()
 
     def _connect(self) -> sqlite3.Connection:
@@ -389,6 +400,16 @@ class ControllerStore:
                 "j.worker_id = w.worker_id AND j.status = 'running' AND j.lease_until >= ?)",
                 (worker_id, now - IDLE_WARM_S, now))}
             rows = [r for r in rows if not (cold(r) and hashes[r["run_id"]] in idle_warm)]
+            # And leave it to the busy ones when they clear it sooner than a load (_load_pays).
+            if any(cold(r) for r in rows):
+                busy = dict(conn.execute(
+                    "SELECT w.warm, COUNT(*) FROM workers w WHERE w.warm IS NOT NULL AND w.worker_id != ? "
+                    "AND EXISTS (SELECT 1 FROM jobs j WHERE j.worker_id = w.worker_id AND "
+                    "j.status = 'running' AND j.lease_until >= ?) GROUP BY w.warm",
+                    (worker_id, now)).fetchall())
+                pending = collections.Counter(hashes[r["run_id"]] for r in rows if cold(r))
+                pays = {h: self._load_pays(h, n, busy.get(h, 0), now) for h, n in pending.items()}
+                rows = [r for r in rows if not cold(r) or pays[hashes[r["run_id"]]]]
             if not rows:
                 return {"jobs": [], "lease_s": self.lease_s}
             # Pick by, in order: (1) fairness — the owner using the fewest devices
@@ -409,6 +430,8 @@ class ControllerStore:
                         -len(row["input_b64"]), row["job_id"])
             chosen = min(rows, key=rank)
             run_id = chosen["run_id"]
+            if not cold(chosen):
+                self._costs.setdefault(hashes[run_id], {})["warm_at"] = now
             config_json = chosen["config_json"]
             picked = sorted((row for row in rows if row["run_id"] == run_id), key=rank)[:batch_size]
             jobs = []
@@ -550,11 +573,53 @@ class ControllerStore:
             ).rowcount
             if not changed:
                 return {"ok": True}
+            self._note_cost(conn, run_id, row)
             event = payload.get("event")
             if event:
                 self.add_event(conn, run_id, worker_id, event)
             self._finish_run(conn, run_id, now)
         return {"ok": True}
+
+    def _run_hash(self, conn: sqlite3.Connection, run_id: str) -> str | None:
+        if run_id not in self._hash_of:
+            got = conn.execute("SELECT config_json FROM runs WHERE run_id=?", (run_id,)).fetchone()
+            if got is None:
+                return None
+            if len(self._hash_of) > 4096:
+                self._hash_of.clear()
+            self._hash_of[run_id] = run_config_hash(json.loads(got["config_json"]))
+        return self._hash_of[run_id]
+
+    def _note_cost(self, conn: sqlite3.Connection, run_id: str, row: dict[str, Any]) -> None:
+        """Fold a finished job's ``load_s`` and ``runtime_s`` into its hash's costs: a job that
+        loaded gives the load time, one that did not gives a warm job's time on its chip."""
+        try:
+            load, run = float(row.get("load_s")), float(row.get("runtime_s"))
+        except (TypeError, ValueError):
+            return
+        h = self._run_hash(conn, run_id)
+        if h is None or row.get("status") != "ok":
+            return
+        cost = self._costs.setdefault(h, {})
+        key, value = ("load_s", load) if load > COLD_LOAD_S else ("job_s", load + run)
+        cost[key] = value if key not in cost else 0.7 * cost[key] + 0.3 * value
+
+    def _load_pays(self, h: str, pending: int, busy: int, now: float) -> bool:
+        """Whether a cold worker should load ``h``'s weights for one of its ``pending`` jobs
+        while ``busy`` workers that hold them run other jobs. The API's rule across tasks
+        (japanfold jobqueue._wait_for_warm), applied inside a run: load when those workers
+        would take longer than one load to clear the jobs (pending x job time > busy x load
+        time), or when none of them has started one for a load's time (stuck in long jobs,
+        or not taking these). Without that, a run of short jobs spread over every chip that
+        polled: on 2026-12-19 a 20-shard ESMC embed on a JapanFold Galaxy ran 5 shards on its
+        5 warm chips in 1.6 s while 15 cold chips each loaded for 7-12 s to run the other 15.
+        Before both costs are measured, a load always pays."""
+        cost = self._costs.get(h) or {}
+        if not busy or "job_s" not in cost or "load_s" not in cost:
+            return True
+        load = cost["load_s"]
+        return (now - cost.get("warm_at", -math.inf) >= load
+                or pending * cost["job_s"] > busy * load)
 
     def _fail_spent_leases(self, conn: sqlite3.Connection, now: float) -> None:
         """Fail each job whose lease lapsed on its last allowed worker, instead of handing
