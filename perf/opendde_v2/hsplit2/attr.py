@@ -21,6 +21,17 @@ Timing: interleaved warm synchronized calls, arm order reversed every rep, each 
 timed region), AICLK of every node sampled every 0.2 s during the loop (read the leased chip's). `roof1350` = the
 matmul flops over the busy cores' HiFi2 peak (2048 flop a cycle a core) at 1350 MHz. One JSON line per N.
 
+`--chunks P` forces P equal hidden chunks instead of the shipped plan. P is the hsplit group size, so
+it changes the relay hops a row tile takes while the x and z traffic stays put: the axis that tells a
+per-row-tile relay cost apart from a bandwidth-bound one. `--wsarm` adds the production `ws_swiglu`
+entry over the shipped chunking and over `--chunks`, which is the only pair that prices a decline:
+`hsplit_eligible` refuses UNEQUAL chunks, and `hidden_chunks` returns the FEWEST chunks that fit, so a
+width whose plan comes out ragged (Mol-1's c_z 448 in bfp8: 16, 16, 12, 12) never reaches hsplit at all.
+
+The ws weight dtype is not an argument here: `Transition._weight_stationary` uploads bfp8 wherever
+`transition_b8` is on, bf16 otherwise. Every record carries `chunk_tiles`, `ship_tiles` and `ws_dtype`,
+so a run says which kernel configuration it measured instead of leaving it to be inferred.
+
 usage: TT_VISIBLE_DEVICES=<chip> timeout 1500 python perf/opendde_v2/hsplit2/attr.py --ns 256,512,1024 --attr --out x.jsonl
 """
 import argparse, glob, json, os, statistics, sys, threading, time
@@ -38,6 +49,14 @@ ap.add_argument("--no-time", action="store_true")
 ap.add_argument("--ln", action="store_true", help="LayerNorm breakdown arms instead of --attr's")
 ap.add_argument("--lnfid", action="store_true", help="per-stage LayerNorm fidelity arms, each graded for equality")
 ap.add_argument("--mmred", action="store_true", help="LayerNorm row reductions as matmuls (LN_MMRED), graded vs f64")
+ap.add_argument("--chunks", type=int, default=0,
+                help="force this many EQUAL hidden chunks in the ws weights (0 = the shipped plan). The chunk "
+                     "count IS the hsplit group size, so at a fixed n it changes the relay hops a row tile "
+                     "takes and leaves the x and z traffic alone: the axis that separates a per-row-tile "
+                     "relay cost from a bandwidth-bound one")
+ap.add_argument("--wsarm", action="store_true",
+                help="add the two production arms: ws_swiglu over the SHIPPED chunking (what the fold runs, "
+                     "hsplit only where hidden_chunks happens to come out equal) and over --chunks")
 ap.add_argument("--out")
 A = ap.parse_args()
 
@@ -56,7 +75,6 @@ sd = {"norm.weight": 1 + 0.1 * torch.randn(C, generator=g), "norm.bias": 0.1 * t
       "fc1.weight": torch.randn(H, C, generator=g) / C ** 0.5, "fc2.weight": torch.randn(H, C, generator=g) / C ** 0.5,
       "fc3.weight": torch.randn(C, H, generator=g) / H ** 0.5}
 sd = {k: v.to(torch.bfloat16).float() for k, v in sd.items()}
-mod = T.Transition(sd, kcfg)
 
 
 def aiclk():
@@ -111,6 +129,47 @@ def up(t):
                            memory_config=ttnn.DRAM_MEMORY_CONFIG)
 
 
+def _prime(m):
+    """`_ws` is lazy: one small call through the production entry builds it, and tells us whether the
+    weight-stationary path takes this shape at all."""
+    o = m._weight_stationary(up(torch.zeros(1, 32, 32, C, dtype=torch.bfloat16)), None)
+    assert getattr(m, "_ws", None) is not None, "transition_ws declined"
+    o is not None and ttnn.deallocate(o)
+    return m
+
+
+def build(chunks=0):
+    """A Transition whose ws weights take `chunks` equal hidden chunks, or the shipped plan at 0.
+
+    The ws weight dtype is NOT this harness's to pick: `Transition._weight_stationary` uploads bfp8
+    wherever `transition_b8` is on and bf16 otherwise, so passing `dtype=` to the constructor only
+    changes the stage dtype and makes the whole ws path decline. Chunk count is the honest axis.
+    """
+    if not chunks:
+        return _prime(T.Transition(sd, kcfg))
+    orig = W.hidden_chunks
+
+    def forced(kt, nh, ct, dtype, _p=chunks):
+        q, r = divmod(nh, _p)
+        if r or q % W._SW:
+            raise SystemExit(f"--chunks {_p}: {nh} hidden tiles do not split into {_p} equal "
+                             f"multiples of {W._SW} tiles")
+        return [q] * _p
+
+    W.hidden_chunks = forced
+    try:
+        return _prime(T.Transition(sd, kcfg))
+    finally:
+        W.hidden_chunks = orig
+
+
+mod = build(A.chunks)
+mod_ship = build() if A.chunks else mod
+CHUNK_TILES = [int(w3.shape[0]) // 32 for _, w3 in mod._ws]
+SHIP_TILES = [int(w3.shape[0]) // 32 for _, w3 in mod_ship._ws]
+WS_DTYPE = str(mod._ws[0][0].dtype)
+
+
 HIFI2 = ttnn.MathFidelity.HiFi2
 
 
@@ -125,6 +184,20 @@ def arm(fid=HIFI2, defines=(), extra=(), rings=None):
 NO = lambda *p: tuple(("WS_NO_" + s, "1") for s in p)  # noqa: E731
 ARMS = {"hsplit": arm(), "seed": arm(extra=("ws_hsplit_seed",))}
 GRADED = ("hsplit", "seed")
+
+
+def ws_arm(m):
+    """The production call. It takes hsplit itself where `hsplit_eligible` says yes (equal chunks) and
+    the chunked `pair_swiglu` path where it does not, so a ship-vs-forced pair prices the decline."""
+    def run(xd):
+        return T.ws_swiglu(xd, m.norm_weight, m.norm_bias, kcfg, m._ws, resid=xd)
+    return run
+
+
+if A.wsarm:
+    ARMS["ws_ship"] = ws_arm(mod_ship)
+    if A.chunks:
+        ARMS["ws_forced"] = ws_arm(mod)
 if A.attr:
     ARMS.update({"lofi": arm(ttnn.MathFidelity.LoFi), "hifi4": arm(ttnn.MathFidelity.HiFi4),
                  "no_silu": arm(defines=NO("SILU")), "no_gate": arm(defines=NO("GATE")),
@@ -153,7 +226,8 @@ if A.mmred:   # ln_prologue.hpp LN_MMRED: the two row means as x @ (1/K tile), n
     GRADED = GRADED + ("ln_mm", "ln_mm_r2", "ln_mm_b4", "mmred")
 print(json.dumps({"arch": str(dev.arch()), "c": C, "arms": list(ARMS), "visible": os.environ.get("TT_VISIBLE_DEVICES"),
                   "grid": str(dev.compute_with_storage_grid_size()), "aiclk": aiclk(),
-                  "levers_has": {k: T.lever(k) for k in ("ws_hsplit", "ws_hsplit_wmc", "ws_psilu", "transition_b8")}}),
+                  "levers_has": {k: T.lever(k) for k in ("ws_hsplit", "ws_hsplit_wmc", "ws_psilu", "transition_b8")},
+                  "chunk_tiles": CHUNK_TILES, "ship_tiles": SHIP_TILES, "ws_dtype": WS_DTYPE}),
       flush=True)
 fo = open(A.out, "a") if A.out else None
 for n in [int(s) for s in A.ns.split(",")]:
@@ -162,11 +236,10 @@ for n in [int(s) for s in A.ns.split(",")]:
     rows = torch.randperm(n * n, generator=g)[:A.rows]
     xr = xh.reshape(-1, C)[rows].float()
     ref = ref64(xr)
-    if getattr(mod, "_ws", None) is None:
-        o = mod._weight_stationary(up(xh[:, :32, :32]), None)
-        assert getattr(mod, "_ws", None) is not None, "transition_ws declined"
-        o is not None and ttnn.deallocate(o)
+    rec["chunk_tiles"], rec["ship_tiles"], rec["ws_dtype"] = CHUNK_TILES, SHIP_TILES, WS_DTYPE
     rec["eligible"] = W.hsplit_eligible(up(xh[:, :32, :32]), mod._ws, (mod.norm_weight, mod.norm_bias, 1e-5))
+    rec["ship_eligible"] = W.hsplit_eligible(up(xh[:, :32, :32]), mod_ship._ws,
+                                             (mod_ship.norm_weight, mod_ship.norm_bias, 1e-5))
     if not rec["eligible"]:
         print(json.dumps(rec), flush=True)
         fo and fo.write(json.dumps(rec) + "\n")

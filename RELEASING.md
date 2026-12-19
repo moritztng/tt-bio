@@ -585,6 +585,23 @@ the reference's own crystal distance are reported alongside as evidence. One see
 rollout, about 5 minutes. It needs the RF3 checkpoint (`tt-bio weights fetch rf3`), which
 `--check` verifies card-free.
 
+The **opendde-v2-dsdna** leg is OpenDDE v2's accuracy floor, and the only one it has. The
+checkpoint is not public, so every other harness exempts the model and nothing graded the 5665
+predict jobs a month it serves. The galaxies that serve it do carry the weights, so on that
+hardware the leg folds PDB 1A3Q, the NF-kappa-B p52 homodimer on its kappaB site (2 x 285 aa plus
+an 11 bp DNA duplex, 592 tokens), and gates CA-RMSD/TM to the deposited structure with the same
+harness and the same floor the other fold legs use. It is also the only leg that folds protein
+plus nucleic acid at the size users run: production jobs between 513 and 768 tokens were running
+out of device memory on nucleic-acid inputs while every all-protein leg passed, so the chip is
+opened with the trace region a serving worker leaves behind and a fold that cannot allocate is a
+FAIL. On a tree without the checkpoint the leg SKIPs and says so; set `TT_BIO_OPENDDE_V2` and
+`TT_BIO_OPENDDE_V2_CONFORMERS` (or stage both under `<cache>/opendde-v2/`) to run it:
+
+```bash
+TT_VISIBLE_DEVICES=0 PYTHONPATH="$PWD" \
+  python3 scripts/release_gate.py --model opendde-v2-dsdna
+```
+
 The **rfd3-fusion** arm gates two size-conditioned RFD3 diffusion levers by their decline
 predicate rather than by a number. Both are bit-exact where they serve and both decline
 silently: the atom attention's fused softmax needs the kernel to engage at the gathered key

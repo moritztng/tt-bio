@@ -6,6 +6,34 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
 ## [Unreleased]
 
 ### Changed
+- **Boltz-2 is faster on Blackhole.** The MSA module's outer product mean no longer writes its full pair-sized
+  intermediate to DRAM, and the atom transformer runs each layer as 3 programs instead of 19 (`opm_fused`,
+  `atom_dit_fuse`, normal and `--fast`). A 512-token fold on a p150a takes 4.63 s instead of 4.79 at 1350 MHz.
+  Accuracy holds on the normal grade (CA-lDDT -0.0006, docking 24 of 44 both ways); results are not bit-identical
+  to the previous release. `TT_BIO_LEVERS=-opm_fused,-atom_dit_fuse` turns them off
+  ([details](docs/tuning-flags.md#tt_bio_levers)).
+- **RFD4 designs are faster on Wormhole whenever the token count is padded to its bucket.** A padded call now
+  carries the same block-fp8 pair stream an unpadded one already had (`mask_at_mix_z8`, which `--fast` already
+  carried and normal now takes too). Four 336-token designs in the 352 bucket take 15.68 s each instead of 16.47
+  on one Wormhole Galaxy chip at 1000 MHz (-4.8 %, 1.050x, counterbalanced ABBA, 32 designs a side). On those
+  32 binder designs the designed chain moves 5.50 A median against a 28.04 A seed-to-seed spread (32/32 under),
+  radius of gyration KS p is 0.967, and clashes, bond outliers and diversity are unchanged.
+  `TT_BIO_LEVERS=-mask_at_mix_z8` puts a padded call back on the bf16 pair stream. Blackhole and RFD4 training are
+  unchanged.
+- **RFD4 designs are faster on Wormhole.** The triangle multiplication's input projections run at lower matmul
+  fidelity with the LayerNorm held at the highest, its LayerNorm scale is folded into those projection weights in
+  float64 on the host (so the kernel drops two buffers, their reads and a per-row multiply and add), and the
+  gathered input it reads is block-fp8 (`trimul_t1_lofi`, `t1_ln_nogb`, `trimul_t1_xn8`). Four 336-token designs
+  take 16.12 s each instead of 16.48 at 1000 MHz (1.022x, counterbalanced over four parts and eight chips), and
+  16.90 s instead of 17.49 under `--fast`. On 32
+  binder designs the designed chain moves 5.03 A median against a 27.19 A seed-to-seed spread (32/32 under),
+  radius of gyration KS p is 0.999, clashes and bond outliers stay at zero, and the binder grade passes. The scale
+  fold applies only to a checkpoint whose triangle LayerNorm bias is zero, as `nvidia/RFD4-Proteina`'s is.
+  Blackhole and RFD4 training are unchanged ([details](docs/tuning-flags.md#tt_bio_levers)).
+
+## [0.61.0] - 2026-12-19
+
+### Changed
 - **RFD4 designs are faster on Wormhole.** The triangle multiplication's output kernel now restores channel-last
   order itself instead of running a separate move program when several designs share a batch, and its LayerNorms
   run in the math unit's accumulator (`trimul_t2pk`, `trimul_ln_fused`). On their own, against the release before

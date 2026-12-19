@@ -294,6 +294,8 @@ LEGS = [
         note="deterministic encoder; in-process HF reference, fast"),
     Leg("saprot-650m", "saprot-650m", "saprot", "", committed_json="",
         note="deterministic encoder; in-process HF reference, fast"),
+    Leg("saprot-1.3b", "saprot-1.3b", "saprot", "", committed_json="",
+        note="deterministic encoder; in-process HF reference, the size users embed with"),
 
     # --- ESMFold2 (in-process vendored torch ref + device, shared hidden states) ---
     Leg("esmfold2-trpcage", "esmfold2", "esmfold2", "examples/trpcage.yaml",

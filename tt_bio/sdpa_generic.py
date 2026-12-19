@@ -564,9 +564,9 @@ def qkv_fused_kernel_dir(frame=False) -> Path:
         reader = reader.replace(orig, alt, 1)
     if frame:
         q_id = rows.format(r="AF_LEAD_T + nq % AF_NB + read_offset + q_row_start_tile") + " + (nq / AF_NB) * DHt;"
-        k_id = kv_rows.format(r="k_head % AF_NB + kv_row_start_tile") + " + (k_head / AF_NB) * DHt;"
+        k_id = kv_rows.format(r="k_head % AF_NB + kv_row_start_tile") + " + AF_K_OFF_T + (k_head / AF_NB) * DHt;"
         v_id = kv_rows.format(r="v_head % AF_NB + kv_row_start_tile") + " + AF_V_OFF_T + (v_head / AF_NB) * DHt;"
-        o_id = ("(nb * QKV_ROWS_T + AF_LEAD_T + nq % AF_NB + write_offset + out_row_start_tile) * OUT_FUSED_W"
+        o_id = ("(nb * AF_OUT_ROWS_T + AF_OUT_LEAD_T + nq % AF_NB + write_offset + out_row_start_tile) * OUT_FUSED_W"
                 " + (nq / AF_NB) * vDHt;")
     else:
         q_id = rows.format(r="read_offset + q_row_start_tile") + " + nq * DHt;"
@@ -903,13 +903,18 @@ def build(device, q, k, v, mask, out, q_chunk_size, k_chunk_size, grid, ckc, sca
     if atom_frame is not None:
         assert not (kv_window or qkv_fused or fuse_qkv or gate or merged_out or css or keypad or rows)
         nbw, W, lead, NH = atom_frame
-        B_, one, F_, C_ = (int(d) for d in q.padded_shape)
+        B_, one, F_, QW_ = (int(d) for d in q.padded_shape)
+        C_ = int(out.padded_shape[-1])
         DH_ = C_ // NH
-        assert one == 1 and C_ == NH * DH_ and DH_ % TILE == 0 and F_ % TILE == 0 and W % TILE == 0, (q.shape, atom_frame)
-        # k and v are two frames, or the same [K | V] frame twice (`atom_kvcat`).
-        kvcat = k is v and int(k.padded_shape[-1]) == 2 * C_
-        kv_shape = [B_, 1, F_, 2 * C_ if kvcat else C_]
-        assert all([int(d) for d in t.padded_shape] == [B_, 1, F_, C_] for t in (q, out)), (q.shape, out.shape)
+        assert one == 1 and C_ == NH * DH_ and DH_ % TILE == 0 and F_ % TILE == 0 and W % TILE == 0, (q.shape, out.shape, atom_frame)
+        # q, k, v may be one [Q | K | V] frame (`qkvcat`), or separate q with [K | V] (`kvcat`), or three frames.
+        qkvcat = q is k and k is v and QW_ == 3 * C_
+        kvcat = (not qkvcat) and k is v and int(k.padded_shape[-1]) == 2 * C_
+        assert QW_ == (3 * C_ if qkvcat else C_), (q.shape, out.shape)
+        kv_shape = [B_, 1, F_, 3 * C_ if qkvcat else (2 * C_ if kvcat else C_)]
+        out_rows = int(out.padded_shape[2])
+        af_out_compact = out_rows == nbw * TILE
+        assert [int(d) for d in out.padded_shape] == [B_, 1, nbw * TILE if af_out_compact else F_, C_], (out.shape, atom_frame)
         assert all([int(d) for d in t.padded_shape] == kv_shape for t in (k, v)), (k.shape, v.shape)
         assert lead % TILE == 0 and lead + nbw * TILE <= F_ and (nbw - 1) * TILE + W <= F_, (q.shape, atom_frame)
         af_real = (q, k, v, out)
@@ -1135,7 +1140,10 @@ def build(device, q, k, v, mask, out, q_chunk_size, k_chunk_size, grid, ckc, sca
                        QKV_ROWS_T=str(int(q.padded_shape[2]) // TILE),
                        AF_NB=str(atom_frame[0]), AF_LEAD_T=str(atom_frame[2] // TILE),
                        AF_KV_W=str(int(kp.padded_shape[-1]) // TILE),
-                       AF_V_OFF_T=str(C_ // TILE if kvcat else 0))
+                       AF_K_OFF_T=str(C_ // TILE if qkvcat else 0),
+                       AF_V_OFF_T=str(2 * C_ // TILE if qkvcat else (C_ // TILE if kvcat else 0)),
+                       AF_OUT_ROWS_T=str(int(out.padded_shape[2]) // TILE),
+                       AF_OUT_LEAD_T=str(0 if af_out_compact else atom_frame[2] // TILE))
     w_extra = {}
     if out_merged is not None:
         # Only the writer takes the fused-width layout; keeping QKV_FUSED_W off the reader lets

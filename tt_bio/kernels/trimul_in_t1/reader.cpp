@@ -61,6 +61,11 @@
 #ifndef T1STATS_RND
 #define T1STATS_RND 0
 #endif
+// T1_LN_NO_GB (lever t1_ln_nogb, bench knob trimul_tail.T1_LN_NO_GB): gamma is folded into the three projection
+// weights on host (zero-bias LayerNorm), so the reader skips gamma / beta CBs, DRAM reads, row0 broadcast, and mcast.
+#ifndef T1_LN_NO_GB
+#define T1_LN_NO_GB 0
+#endif
 #ifndef T1MCAST
 #define T1MCAST 0
 #endif
@@ -73,6 +78,8 @@
 #ifndef T1WSTREAM
 #define T1WSTREAM 0
 #endif
+// The streamed launch multicasts gamma/beta as its first row message; trimul_tail never pairs it with T1_LN_NO_GB.
+static_assert(!(T1WSTREAM && T1_LN_NO_GB), "T1WSTREAM sends gamma/beta, T1_LN_NO_GB has none");
 #include "api/dataflow/dataflow_api.h"
 #include "unit.hpp"
 #if T1MCAST
@@ -170,7 +177,12 @@ void kernel_main() {
     constexpr uint32_t wo_cb = tt::CBIndex::c_18;
     constexpr uint32_t S = St * 32;
     const uint32_t tb = get_tile_size(x_cb);       // z's tile: bf16, or bfp8 under pair_bfp8z
+#if !T1_LN_NO_GB
     const uint32_t gtb = get_tile_size(gamma_cb);  // bf16
+#else
+    (void)gm;
+    (void)bt;
+#endif
     const uint32_t wtb = get_tile_size(w_cb);    // bfp8 under trimul_t1w8, else tb
     const uint32_t otb = get_tile_size(wo_cb);
 
@@ -184,8 +196,10 @@ void kernel_main() {
 #if !T1WSTREAM
     cb_reserve_back(w_cb, 2 * QN * Kt);
 #endif
+#if !T1_LN_NO_GB
     cb_reserve_back(gamma_cb, Kt);
     cb_reserve_back(beta_cb, Kt);
+#endif
 #if !T1WSTREAM
     if constexpr (NG) cb_reserve_back(wo_cb, Kt * NG);
 #endif
@@ -203,10 +217,12 @@ void kernel_main() {
     for (uint32_t t = Q0 * Kt; t < (Q0 + QN) * Kt; ++t, w += wtb) noc_async_read_page(t, wp, w);
     for (uint32_t t = Q0 * Kt; t < (Q0 + QN) * Kt; ++t, w += wtb) noc_async_read_page(t, wg, w);
 #endif
+#if !T1_LN_NO_GB
     w = get_write_ptr(gamma_cb);
     for (uint32_t t = 0; t < Kt; ++t, w += gtb) noc_async_read_page(t, gm, w);
     w = get_write_ptr(beta_cb);
     for (uint32_t t = 0; t < Kt; ++t, w += gtb) noc_async_read_page(t, bt, w);
+#endif
 #if !T1WSTREAM
     if constexpr (NG) {
         w = get_write_ptr(wo_cb);
@@ -215,7 +231,7 @@ void kernel_main() {
     }
 #endif
     noc_async_read_barrier();
-#if defined(T1_LN_FUSED) && (T1_LN_FUSED & 2)
+#if !T1_LN_NO_GB && defined(T1_LN_FUSED) && (T1_LN_FUSED & 2)
     // Replicate row 0 of each bf16 gamma / beta tile across all 32 rows once on sender (before
     // multicast) so compute's fused in-DEST affine uses BroadcastType::NONE (DEST_TO_SRCB).
     {
@@ -247,6 +263,10 @@ void kernel_main() {
         const uint32_t addr[] = {get_write_ptr(gamma_cb), get_write_ptr(beta_cb)};
         const uint32_t bytes[] = {Kt * gtb, Kt * gtb};
         weight_mcast::send_row<MC>(addr, bytes, 2, row_py, 1);
+#elif T1_LN_NO_GB
+        const uint32_t addr[] = {get_write_ptr(w_cb), NG ? get_write_ptr(wo_cb) : 0};
+        const uint32_t bytes[] = {2 * QN * Kt * wtb, Kt * NG * otb};
+        weight_mcast::send<MC>(addr, bytes, NG ? 2 : 1);
 #else
         const uint32_t addr[] = {get_write_ptr(w_cb), get_write_ptr(gamma_cb), get_write_ptr(beta_cb),
                                  NG ? get_write_ptr(wo_cb) : 0};
@@ -264,8 +284,10 @@ void kernel_main() {
 #if !T1WSTREAM
     cb_push_back(w_cb, 2 * QN * Kt);
 #endif
+#if !T1_LN_NO_GB
     cb_push_back(gamma_cb, Kt);
     cb_push_back(beta_cb, Kt);
+#endif
 #if !T1WSTREAM
     if constexpr (NG) cb_push_back(wo_cb, Kt * NG);
 #endif
@@ -466,7 +488,8 @@ void kernel_main() {
             volatile tt_l1_ptr uint32_t* src = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scratch);
             // Row il of a bf16 tile: 16 elements in face (il / 16) * 2 and 16 in the face after it,
             // row il % 16 of each; row 0 of the destination is the first row of faces 0 and 1.
-            for (uint32_t il = h * IL; il < h * IL + IL; ++il, d += gtb) {   // m_cb is bf16, as gamma
+            const uint32_t mtb = get_tile_size(m_cb);   // bf16
+            for (uint32_t il = h * IL; il < h * IL + IL; ++il, d += mtb) {
                 volatile tt_l1_ptr uint32_t* dst = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(d);
                 const uint32_t s0 = (((il >> 4) * 2) * 256 + (il & 15) * 16) / 2;
                 for (uint32_t k = 0; k < 8; ++k) {
