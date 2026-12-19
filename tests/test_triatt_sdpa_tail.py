@@ -113,3 +113,24 @@ def test_core_groups_h4_odd_edge():
                 assert (x, y) not in seen
                 seen.add((x, y))
         assert len(seen) == 4 * n_exp
+
+
+def test_core_groups_mol1_h10_h14():
+    for H, expected in ((10, {(11, 10): 10, (12, 10): 12, (10, 10): 10, (8, 9): 6}),
+                        (14, {(11, 10): 6, (12, 10): 7, (10, 10): 6, (8, 9): 5})):
+        ring = H // 2
+        for grid, n_exp in expected.items():
+            groups = ST.core_groups(grid, H)
+            assert len(groups) == n_exp, (H, grid, len(groups))
+            seen = set()
+            for coords in groups:
+                assert len(coords) == H
+                xs = [x for x, _ in coords]
+                ys = [y for _, y in coords]
+                span = (max(xs) - min(xs) + 1, max(ys) - min(ys) + 1)
+                assert span in ((2, ring), (ring, 2))
+                for x, y in coords:
+                    assert 0 <= x < grid[0] and 0 <= y < grid[1]
+                    assert (x, y) not in seen
+                    seen.add((x, y))
+        assert ST.plan_chunks(512, 512, len(ST.core_groups((11, 10), H))) is not None

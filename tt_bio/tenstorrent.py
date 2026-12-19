@@ -1189,6 +1189,7 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
           "dit_cond_jit", "relp_gather", "apb_cat", "dit_qkvf", "trimul_bres", "atomp_dev", "ie_dev", "lm_qk_chain",
           "lm_gate_ng", "lm_sdpa_stock", "lm_ln_stock", "lm_k64", "lm_linear", "triatt_hifi2", "dit_cond_jcat", "triatt_lofi", "triatt_lofi_sn", "triatt_k1", "ef2_atom_rope", "trunk_hifi2", "dit_sigf32",
           "triatt_ln_b8", "triatt_ln_b8g", "trimul_t1w8", "atom_l1", "trimul_gin_w8", "dit_l1", "opm_b8cfg", "trimul_bres_bh", "ws_psilu",
+          "trimul_t1_c448g2",
             "trimul_t2fold", "dit_mask8", "trimul_bres_b8", "ws_b8_plain", "dit_shard", "dit_shoist_mm", "dit_step_mm", "dit_fc123g", "dit_tl1", "dit_cond_grid", "dit_cond_l1", "dit_act_l1", "trimul_t1_psig", "trimul_t2_psig", "pz_device", "dit_mod16", "pair_mm_tr", "triatt_q10", "bres_ta_hifi3", "pair_block", "pair_tail",
            "pair_bias_rms", "pair_write_res", "dit_cond_steps", "trimul_bres_hifi2", "pair_tail_small", "pair_bf16z",
            "pair_tail_cm", "pair_batch", "pair_block_hifi2", "pair_block_fast", "pair_block_lofi", "trimul_t1g8", "trimul_tail_hifi2", "pair_bfp8z",
@@ -1203,7 +1204,7 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
            "pair_ln", "pair_ln_hm", "apb_qkvf_bf16", "dit_w8", "dit_qkvf_h2",
            "dit_ew_f32", "dit_sparse_a2t", "dit_cond_sh8", "atom_trans_gres", "pair_trans_pb", "pair_trans_pb_lofi", "diff_lanes", "dit_sig_bf16", "dit_sig_cons", "dit_gres_m2", "dit_act_l1_tok", "dit_cond_l1_b1",
            "tok_exact_clean", "tok_adaln_packed", "tok_qkv_packed", "tok_qkvg_packed", "tok_adaln_w8", "tok_mm2d", "tok_min_mm", "tok_min_mm_f16", "tok_attn_mask_fused", "tok_rms_adaln", "tok_rms_adaln_packed", "tok_cond_bcast",
-           "trimul_t2pk", "trimul_ln_fused")
+           "trimul_t2pk", "trimul_ln_fused", "ef2_dev_pair_state", "ef2_dev_lm_dropout")
 # Named but in no shared mode set until their fold grade puts them in one. ESMFold2's own --fast set
 # (esmfold2_runtime.LEVERS_FAST) names trimul_b8in and the ef2_* switches, graded on ESMFold2's fold. AF2 names
 # triatt_tail_bias and pair_mm in its own set: graded on AF2-IG only, and each would reach any other
@@ -1223,7 +1224,7 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
 # trunk_trace changes no arithmetic -- a replay is the captured program on new input-buffer contents --
 # so it owes a digest comparison rather than a fold grade. It is named here so that it stays out of
 # every shared --fast set until RFD4's own set asks for it.
-UNGRADED_LEVERS = frozenset({"trimul_t2pk", "trimul_ln_fused", "trimul_t1_b8b", "atom_mod", "triatt_tail_pg", "trimul_t1b8_near", "pwa_mm_hifi3", "atom_ws", "atom_gres", "trunk_trace", "triatt_tail_zt", "triatt_sdpa_tail", "triatt_head_groups", "triatt_tail_free", "dit_z16", "dit_bf16", "atom_kvcat", "bres_ta_hifi3", "pz_device", "trimul_b8in", "inproj_k6", "inproj_split", "dit_bpad", "atom_mm16", "triatt_tail_bias", "dit_cond_hifi2", "ws_ln", "dit_fuse",
+UNGRADED_LEVERS = frozenset({"trimul_t2pk", "trimul_ln_fused", "trimul_t1_b8b", "ef2_dev_pair_state", "ef2_dev_lm_dropout", "atom_mod", "triatt_tail_pg", "trimul_t1b8_near", "pwa_mm_hifi3", "atom_ws", "atom_gres", "trunk_trace", "triatt_tail_zt", "triatt_sdpa_tail", "triatt_head_groups", "triatt_tail_free", "dit_z16", "dit_bf16", "atom_kvcat", "bres_ta_hifi3", "pz_device", "trimul_b8in", "inproj_k6", "inproj_split", "dit_bpad", "atom_mm16", "triatt_tail_bias", "dit_cond_hifi2", "ws_ln", "dit_fuse",
                              "pair_mm", "ref_memo", "trimul_t2m", "edm_device", "ws_l1acc", "pib_where", "relp_host", "trimul_t2w",
                              "narrow_bw16", "ws_l1dest", "trimul_gin_hifi2", "trimul_gin_b8",
                              "ef2_bit_draw", "ef2_pair_init", "ef2_lm_combine",
@@ -1233,6 +1234,7 @@ UNGRADED_LEVERS = frozenset({"trimul_t2pk", "trimul_ln_fused", "trimul_t1_b8b", 
                              "dit_cond_jit", "relp_gather", "apb_cat", "dit_qkvf", "triatt_hifi2", "dit_cond_jcat",
                              "triatt_lofi", "triatt_lofi_sn", "triatt_k1", "ef2_atom_rope", "trunk_hifi2", "dit_sigf32", "triatt_ln_b8",
                              "triatt_ln_b8g", "trimul_t1w8", "trimul_gin_w8", "opm_b8cfg", "trimul_bres_bh", "ws_psilu",
+                             "trimul_t1_c448g2",
                              "trimul_t2fold", "dit_mask8", "trimul_bres_b8", "ws_b8_plain", "dit_shoist_mm", "dit_step_mm", "dit_fc123g",
                              "trimul_t1_psig", "dit_mod16", "pair_mm_tr", "triatt_q10", "pair_block", "pair_tail",
                              "pair_bias_rms", "pair_write_res", "trimul_bres_hifi2", "pair_tail_small", "pair_bf16z",
@@ -3986,8 +3988,19 @@ def fused_sdpa(q, k, v, attn_mask=None, *, scale: float, is_causal: bool = False
         attn_mask = hit[1]
     if q.dtype == ttnn.float32:
         return _sdpa_fp32(q, k, v, attn_mask, scale)
-    return ttnn.transformer.scaled_dot_product_attention(
-        q, k, v, attn_mask=attn_mask, is_causal=is_causal, scale=scale, **kw)
+    mask_dram = None
+    if (attn_mask is not None and hasattr(attn_mask, "memory_config")
+            and attn_mask.memory_config().buffer_type != ttnn.BufferType.DRAM):
+        # Stock SDPA hard-fatals on an L1 mask (e.g. triatt_ln l1_outs under triatt_ln_b8
+        # when a narrow site like Mol-1 template embedder c_z=64 falls through to stock SDPA).
+        mask_dram = ttnn.to_memory_config(attn_mask, ttnn.DRAM_MEMORY_CONFIG)
+        attn_mask = mask_dram
+    try:
+        return ttnn.transformer.scaled_dot_product_attention(
+            q, k, v, attn_mask=attn_mask, is_causal=is_causal, scale=scale, **kw)
+    finally:
+        if mask_dram is not None:
+            ttnn.deallocate(mask_dram)
 
 
 def _sdpa_fp32(q, k, v, mask, scale):
@@ -12365,7 +12378,7 @@ class TriangleMultiplication(Module):
             # free in 42.7 MiB pieces and refused its 512 MiB pair (flow-release-2026112701). A wrong guess
             # only costs that reallocation, as before.
             pre_dt = (ttnn.bfloat8_b if batch == 1 and fused_residual is None and not lever("trimul_t2cm")
-                      and not lever("pair_tail_cm") and self._x8t_out(add_to_input)
+                      and not lever("pair_tail_cm") and self._x8t_out(add_to_input, stream32)
                       and _reblock.back_x8_ok(memory_config, 1) else _dtype())
             while x_out_pre is None and not keep_chunks:
                 try:
@@ -12955,14 +12968,14 @@ class TriangleMultiplication(Module):
                     if auto_back:
                         back_l1 = ("xy" if (not is_wormhole() and branch == "t1"
                                             and tuple(a_chunk.shape) == (1, 128, 512, 512)
-                                            and a_in_l1 and x8(out_mc) and self._x8t_out(add_to_input))
+                                            and a_in_l1 and x8(out_mc) and self._x8t_out(add_to_input, stream32))
                                    else "")
                     else:
                         back_l1 = raw_back
                         if back_l1 and (branch != "t1" or back_l1 not in ("x", "y", "xy")
                                         or tuple(a_chunk.shape) != (1, 128, 512, 512)
                                         or _trimul_tail.T1_L1_OUTPUT not in ("", "a", "b")
-                                        or not x8(out_mc) or not self._x8t_out(add_to_input)):
+                                        or not x8(out_mc) or not self._x8t_out(add_to_input, stream32)):
                             raise ValueError("unsupported triangle back placement experiment")
                     bres_split = getattr(_bmm_res, "FORCE_SPLIT", 0)
                     use_bres = bool(bres_split and branch == "t1" and (
@@ -13087,7 +13100,7 @@ class TriangleMultiplication(Module):
                         # form reads the output projection's key. Nothing else reads a bfp8 x: Protenix-v2's template
                         # trimul (c 64, key 2x2) took the unfused tail on it and clashed in L1 (spd-fix-bhpair).
                         out_dt = x_chunk.dtype
-                        if x_chunk.dtype == ttnn.bfloat8_b and not self._x8t_out(add_to_input):
+                        if x_chunk.dtype == ttnn.bfloat8_b and not self._x8t_out(add_to_input, stream32):
                             out_dt = ttnn.bfloat16
                         if x_out is None and x_out_pre is not None:
                             if x_out_pre.dtype == out_dt:
@@ -13638,11 +13651,13 @@ class TriangleMultiplication(Module):
             _trimul_tail.REJECTS[k] = _trimul_tail.REJECTS.get(k, 0) + 1
         return ok
 
-    def _x8t_out(self, add_to_input):
+    def _x8t_out(self, add_to_input, stream32=None):
         """Whether a bfp8 moved x lands in a bfp8 output (`pair_x8t`): only where a T2 form reads the output
-        projection's key. T2 needs `add_to_input` (`_t2_serves`), so a caller that adds the update itself
-        (OpenFold3's confidence head) gets bf16, not a bfp8 x the unfused tail would cast straight back."""
-        return add_to_input and lever("pair_x8t") and _trimul_tail.t2_key(
+        projection's key. T2 needs `add_to_input` (`_t2_serves`) or `stream32` (RFD4's pair stream, untaped
+        and bias-free), so a caller that adds the update itself (OpenFold3's confidence head) gets bf16, not
+        a bfp8 x the unfused tail would cast straight back."""
+        t2_in = add_to_input or (stream32 is not None and self.p_out_bias is None and not ops.taping())
+        return t2_in and lever("pair_x8t") and _trimul_tail.t2_key(
             *(_trimul_tail._tiles(int(self.out_p_weight.shape[i])) for i in (-2, -1)), True)
 
     def _t2_serves(self, g_out_fused, x_norm_in, H, add_to_input):
@@ -16108,8 +16123,29 @@ class AttentionPairBias(Module):
                     ttnn.deallocate(u)
         else:
             # The fp32 program stays at HiFi4 even recentred: HiFi2 here tilts the BH bond error radial again (diffcost.md s8).
+            # The L1 chain this starts needs ONE budget that covers the whole of it. `qkv` is
+            # already in L1 on a budget of its own (`tok_qkv_l1`, headroom 1.5) that priced `qkv`
+            # alone; `o` lands beside it keyed on `qkv.memory_config()`, and `_out_proj`'s `l1_o`
+            # then keeps the gate and the gated product there keyed on `o.memory_config()`. Four
+            # tensors on a one-tensor budget.
+            #
+            # It bites in the device-resident EDM rollout, which runs the whole multiplicity as
+            # one chunk, so the footprint scales with the sample chunk width: a 512-token
+            # OpenDDE v2 fold folded at 2, 3 and 4 samples and died at 5 with `Statically
+            # allocated circular buffers in program 654 clash with L1 buffers` (L1 buffer at
+            # 960512, CB region to 1018368). Ten and sixteen samples folded only because the
+            # chunker splits them and `edm_device` stands down, so the leading dim never reached
+            # five there: a static placement that fails at one width is a latent crash for any
+            # input that lands on it. Priced whole, five samples refuses 62.9 MB and `o` goes to
+            # DRAM, which self-disables the rest of the chain behind it.
+            #
+            # A per-site bisect (BH .33, 2026-12-18) showed breaking any single link clears the
+            # clash and costs nothing measurable: 50.07 / 50.14 / 50.37 s for the three candidate
+            # sites against 51.71 s with every `dit_act_l1` placement in DRAM, AICLK 1325-1343.
+            o_l1 = _l1_fits(_padded_bytes(tuple(qkv.shape), 2)
+                            + 3 * _padded_bytes((int(qkv.shape[0]), n, hp), 2), 1.0, _DIT_L1_RESERVE)
             o_mc = (ttnn.L1_MEMORY_CONFIG if not fp32 and (lever("dit_act_l1") or apb_bf16) and not self.recentre
-                    and n == seq and qkv.memory_config() == ttnn.L1_MEMORY_CONFIG else None)
+                    and n == seq and qkv.memory_config() == ttnn.L1_MEMORY_CONFIG and o_l1 else None)
             o = (_sdpa32_fused(ttnn.unsqueeze(qkv, 1), z, self.head_dim ** -0.5, self.n_heads, out_w=hp) if fp32 else
                  _sdpa32_fused(ttnn.unsqueeze(qkv, 1), z, self.head_dim ** -0.5, self.n_heads,
                                out_dtype=ttnn.bfloat16,
@@ -17426,21 +17462,25 @@ class Transition(Module):
             return x
         chunks = ttnn.chunk(x, -(-H // transition_h_chunk_size), dim=1)
         dram_peak(f"transition4d chunked (eager, h={transition_h_chunk_size}) [z={'x'.join(str(d) for d in x.shape)}]")
+        # The row blocks join through `_acc_concat`, whose refused device join assembles the same bytes on the
+        # host. `_concat_to` here was the one pair-transition join without that fallback, so `host_acc_after_refusal`'s
+        # "re-running it with them joined on the host" re-ran the same device concat: OpenDDE v2's refiner at
+        # Nw 1472 on a Wormhole chip with 1.1 GB more resident was refused 150 MiB twice and the fold died, the
+        # 150 MiB class of JapanFold's 12-13 OpenDDE v2 OOMs (state/jwc/FAIL.md).
         if add_rows:
             # w-chunked: no shipped shape lands here (see the W gate above); keep the old join + add_.
             TRANSITION_ADD_ROWS_STATS[1] += 1
-            out = _concat_to([
+            out = _acc_concat([
                 ttnn.concat([swiglu(c[:, :, w:min(w + w_chunk, W), :]) for w in range(0, W, w_chunk)], dim=2)
                 for c in chunks
-            ], 1, None)
+            ], 1, False)
             return _add_input(x, out)
         if not w_chunked:
-            return _concat_to(
-                [swiglu(c) for c in chunks], 1, memory_config)
-        return _concat_to([
+            return _acc_concat([swiglu(c) for c in chunks], 1, False, memory_config)
+        return _acc_concat([
             ttnn.concat([swiglu(c[:, :, w:min(w + w_chunk, W), :]) for w in range(0, W, w_chunk)], dim=2)
             for c in chunks
-        ], 1, memory_config)
+        ], 1, False, memory_config)
 
 
 def _z_compute(z: ttnn.Tensor, wide: bool) -> ttnn.Tensor:
