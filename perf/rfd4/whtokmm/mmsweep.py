@@ -48,7 +48,8 @@ SHAPES = {
 
 #: The shipped `_TOK_MIN_MM_WH` entry for each shape (M_block, K_block, N_block, sub_h, sub_w).
 SHIPPED = {
-    "fc_xg": (4, 4, 6, 2, 2),
+    # `_TOK_MIN_MM_WH` is keyed by (kt, nt): fc_xg is (24, 192) -> (4, 4, 8), NOT the (24, 96) entry.
+    "fc_xg": (4, 4, 8, 2, 2),
     "trans_dn": (8, 4, 4, 2, 2),
     "qkvg": (4, 4, 6, 2, 2),
     "out": (8, 4, 4, 2, 2),
