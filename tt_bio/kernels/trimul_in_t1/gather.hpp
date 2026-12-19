@@ -6,7 +6,9 @@
 // by face row into the [B, C, S, S] tiles of a or b, NB output tiles per read barrier through a 2 * NB tile staging
 // CB, then written to DRAM. writer.cpp runs it for every channel tile, or under T1SPLIT for the odd ones while
 // reader.cpp runs it for the even ones from its own CBs: the tiles land in the same bytes either way.
-// SKIP: the ABL bits 32 (gather) and 64 (writes) of writer.cpp (ABL itself is a macro there). B8: bfp8 a / b, at IL 32
+// SKIP: the ABL bits 32 (gather) and 64 (writes) of writer.cpp (ABL itself is a macro there), and two bench-only
+// write-pattern probes at bfp8 IL 8 that write wrong bytes on purpose: 16384 one 512 B write a tile a pair, 32768 one
+// whole 1088 B tile a pair. B8: bfp8 a / b, at IL 32
 // (whole tiles), IL 16 or IL 8. A bfp8 tile keeps one exponent byte per face row, so an 8-row item owns 8 of a face's 16
 // exponent bytes, which DRAM cannot take alone (16 B write alignment). At IL 8 the item order pairs the two items of a
 // face pair (T1PAIR, unit.hpp), the first leaves its exponent bytes in a hold CB, and the second writes them for both:
@@ -455,7 +457,16 @@ struct Gather {
             if (do_out) {
                 for (uint32_t j = 0; j < NB; ++j, page += SS) {
                     const uint32_t st = gbase + j * SB;
-                    if constexpr (B8 && IL == 8) {
+                    if constexpr (B8 && IL == 8 && (SKIP & 16384)) {
+                        // Write-pattern probe (bench-only, wrong bytes): the pair's second item writes both faces'
+                        // 16 rows as one 512 B write and the first writes nothing; times pair-combined writes.
+                        const uint32_t mo = EB + (r0 >> 4) * 2 * FB8;
+                        if (hl) noc_async_write(st + mo, out.get_noc_addr(page, mo), 2 * FB8);
+                    } else if constexpr (B8 && IL == 8 && (SKIP & 32768)) {
+                        // Write-pattern probe (bench-only, wrong bytes): the pair's second item writes the whole
+                        // 1088 B tile, exponents included, and the first nothing; times whole-tile writes.
+                        if (hl) noc_async_write(st, out.get_noc_addr(page), TB8);
+                    } else if constexpr (B8 && IL == 8) {
                         const uint32_t off = EB + (r0 >> 4) * 2 * FB8 + (r0 & 15) * RB8;
                         const uint64_t dst = out.get_noc_addr(page, off);
                         noc_async_write(st + off, dst, 8 * RB8);
@@ -498,7 +509,7 @@ struct Gather {
             T1P_ADD(WR_ISSUE, tw2);
         }
         T1P_T(te);
-        if constexpr (B8 && IL == 8 && !(SKIP & 64)) {
+        if constexpr (B8 && IL == 8 && !(SKIP & 64) && !(SKIP & 32768)) {
             if (hl)   // the pair's second item: both items' exponents, 32 B a tile
                 for (uint32_t c = 0; c < 32; ++c)
                     noc_async_write(hold + c * HB, out.get_noc_addr(page0 + c * SS, (r0 >> 4) * HB), HB);
