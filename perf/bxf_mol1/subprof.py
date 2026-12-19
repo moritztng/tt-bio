@@ -126,7 +126,9 @@ def main():
 
     def sub_wrap(name, fn):
         def w(*args, **kw):
-            if depth[0] or cur[0] is None or cur[0].split(".")[0] not in charged:
+            # --families takes a group (`pairformer_320`) or one family (`pairformer_320.apb`). Matching
+            # only the group made a dotted name charge nothing (n_subops 0, state/bxf/MOL1.md 6b).
+            if depth[0] or cur[0] is None or (cur[0] not in charged and cur[0].split(".")[0] not in charged):
                 return fn(*args, **kw)
             depth[0] += 1
             ttnn.synchronize_device(dev)
