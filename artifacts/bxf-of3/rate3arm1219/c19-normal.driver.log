@@ -1,0 +1,15 @@
+2026-12-19T12:04:40Z start W 62587fc6c
+2026-12-19T12:10:32Z end W rc=0 [served] 62587fc6c normal RATE 30.144 s/fold ok=True aiclk 1350 load 7.0
+2026-12-19T12:10:32Z start A1 62587fc6c
+2026-12-19T12:12:35Z end A1 rc=0 [served] 62587fc6c normal RATE 15.136 s/fold ok=True aiclk 1350 load 6.5
+2026-12-19T12:12:35Z start B1 a2df28bb2
+2026-12-19T12:14:27Z end B1 rc=0 [served] a2df28bb2 normal RATE 13.640 s/fold ok=True aiclk 1350 load 6.0
+2026-12-19T12:14:27Z start C1 b03ba5845
+2026-12-19T12:16:22Z end C1 rc=0 [served] b03ba5845 normal RATE 12.403 s/fold ok=True aiclk 1350 load 6.9
+2026-12-19T12:16:22Z start C2 b03ba5845
+2026-12-19T12:18:16Z end C2 rc=0 [served] b03ba5845 normal RATE 12.434 s/fold ok=True aiclk 1350 load 8.4
+2026-12-19T12:18:16Z start B2 a2df28bb2
+2026-12-19T12:20:08Z end B2 rc=0 [served] a2df28bb2 normal RATE 13.568 s/fold ok=True aiclk 1350 load 8.1
+2026-12-19T12:20:08Z start A2 62587fc6c
+2026-12-19T12:22:10Z end A2 rc=0 [served] 62587fc6c normal RATE 15.063 s/fold ok=True aiclk 1350 load 6.6
+2026-12-19T12:22:10Z SERVED LANE DONE
