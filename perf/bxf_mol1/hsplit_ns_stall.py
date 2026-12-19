@@ -21,7 +21,7 @@ def main():
     a = ap.parse_args()
 
     print(f"{'file':14} {'n':>5} {'hsplit':>8} {'skel':>8} {'matmul':>8} {'silu':>8} "
-          f"{'named':>8} {'stall':>8} {'stall%':>7} {'clk':>5} {'spread':>7}")
+          f"{'named':>8} {'stall':>8} {'stall%':>7} {'clk':>5} {'spread':>7}")  # clk = the leased chip
     for path in a.jsonl:
         tag = path.split("/")[-2][-3:]
         for line in open(path):
@@ -39,9 +39,13 @@ def main():
             stall = h - named
             reps = ms["hsplit"]
             spread = max(reps) / min(reps)
-            clk = d.get("aiclk", {})
-            med = sorted(v.get("med", 0) for v in clk.values() if v.get("med", 0) < 2000)
-            clkmed = med[len(med) // 2] if med else 0
+            # CLOCK DISCIPLINE: the LEASED chip's AICLK, never a median over the box. Most of a
+            # Galaxy idles at 800 MHz, so the all-node median reports 800 for a leg that ran at 1350.
+            chip = path.split("/")[-2].rsplit("_c", 1)[-1]
+            node = d.get("aiclk", {}).get(f"tenstorrent!{chip}")
+            if node is None:
+                raise SystemExit(f"{path}: no aiclk for the leased chip tenstorrent!{chip}")
+            clkmed = node.get("med", 0)
             print(f"{tag:14} {d['n']:>5} {h:8.3f} {skel:8.3f} {mm:8.3f} {silu:8.3f} "
                   f"{named:8.3f} {stall:8.3f} {100 * stall / h:6.1f}% {clkmed:>5} {spread:6.1f}x")
 
