@@ -1132,13 +1132,14 @@ class OpenDDE:
         pz = P._diffusion_pair_cond(z_st, relp_struct, device=P._pz_device())
         dram_peak("structural pair conditioned")
         a2s = ifd["atom_to_structural_token_idx"]
-        S_struct = torch.zeros(N, Nw); S_struct[torch.arange(N), a2s] = 1.0
+        NA = int(c_l.shape[0])
+        S_struct = torch.zeros(NA, Nw); S_struct[torch.arange(N), a2s] = 1.0
         z_term, pz_cond = P._pair_z_seam(pz, Nw, a2s, nb, nq, nk)
         p_lm = p_lm + z_term
 
         z_base = P._confidence_upload_early(z_base)  # if the lane had not finished it above
         cond = {"s_trunk": s_struct, "s_inputs": s_inputs_struct, "c_l": c_l,
-                "p_lm": p_lm, "S": S_struct, "mask_trunked": mt.float(),
+                "p_lm": p_lm, "S": S_struct, "mask_trunked": mt.float(), "n_real_atoms": N,
                 "structural_pair_attn_bias": structural_attn_bias, **pz_cond}
         # Multiplicity batching (see Protenix.fold): one batched trajectory when
         # P.diffusion.supports_multiplicity is on; else the per-sample loop (bit-exact).

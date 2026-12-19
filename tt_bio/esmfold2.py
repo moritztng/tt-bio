@@ -182,7 +182,7 @@ def _sdpa_bf16(q, k, v, attn_mask, scale):
     return ctx
 
 C_Z = 256  # pair channels
-from .token_axis import bucket_multiple as _bucket_multiple, pad_amount
+from .token_axis import bounded_rows as _bounded_rows, bucket_multiple as _bucket_multiple, pad_amount
 
 # token-dim tile bucket for the folding trunk (pads + masks + slices), from the fleet value.
 PAD_MULTIPLE = _bucket_multiple("esmfold2")
@@ -2201,14 +2201,23 @@ class StructureHead(TorchWrapper):
         # maps to a pad token, so the atom side never reads one; the token DiT must not attend to them (key_mask).
         dmm = self.module
         B, N, L = ref_pos.shape[0], ref_pos.shape[1], s_inputs.shape[1]
+        Na = _bounded_rows(N)
+        ref_mask_orig = ref_mask
         ft = self._from_torch
         atom_feats = torch.cat([
             ref_pos, ref_charge.unsqueeze(-1), ref_mask.unsqueeze(-1).float(),
             ref_element, ref_atom_name_chars.reshape(B, N, -1),
         ], dim=-1)
+        if Na > N:
+            p = Na - N
+            atom_feats = F.pad(atom_feats, (0, 0, 0, p))
+            ref_pos = F.pad(ref_pos, (0, 0, 0, p))
+            ref_space_uid = F.pad(ref_space_uid, (0, p))
+            ref_mask = F.pad(ref_mask, (0, p), value=False)
+            tok_idx = F.pad(tok_idx, (0, p), value=0)
         cos, sin = build_3d_rope_tables(ref_pos, ref_space_uid, 32, **ATOM_ROPE)
         band = swa_band(ref_mask, 64, ft, self.tt_device)
-        valid = ref_mask.reshape(1, N, 1).float()
+        valid = ref_mask.reshape(1, Na, 1).float()
         oh = F.one_hot(tok_idx[0].long(), L).float() * ref_mask[0].float()[:, None]
         gather_g = oh.unsqueeze(0)
         scatter_m = (oh / oh.sum(0).clamp(min=1)).t().unsqueeze(0)
@@ -2221,12 +2230,12 @@ class StructureHead(TorchWrapper):
         dmm.prepare(ft(s_inputs), z_trunk if isinstance(z_trunk, ttnn.Tensor) else ft(z_trunk), relpos, ft(atom_feats.float()),
                     ft(cos.float()), ft(sin.float()), band,
                     ft(scatter_m.float()), ft(gather_g.float()), ft(valid), key_mask)
-        self._base, self._ref_mask, self._n_atoms = dmm._ctx, ref_mask, N
+        self._base, self._ref_mask, self._n_atoms, self._n_atoms_pad = dmm._ctx, ref_mask_orig, N, Na
 
     def draw(self, steps=14, seed=0, multiplicity=1):
         """One trajectory of `multiplicity` samples on the tensors prepare() left resident."""
         dmm, sigma, ft = self.module, self.sigma_data, self._from_torch
-        ref_mask, N = self._ref_mask, self._n_atoms
+        ref_mask, N, Na = self._ref_mask, self._n_atoms, self._n_atoms_pad
 
         # Best-of-N batching: the conditioning is molecule-only (identical
         # across diffusion samples), so replicate the resident tensors to
@@ -2252,7 +2261,11 @@ class StructureHead(TorchWrapper):
             denom = torch.sqrt(t * t + sigma * sigma)
             r_noisy = x_noisy / denom[:, None, None]
             r_input = torch.cat([r_noisy, torch.zeros_like(r_noisy)], dim=-1)  # [B,N,6]
+            if Na > N:
+                r_input = F.pad(r_input, (0, 0, 0, Na - N))
             r_update = self._step(n_raw, r_input.float())
+            if Na > N:
+                r_update = r_update[:, :N, :]
             sigma2, t2 = sigma * sigma, t * t
             out = (sigma2 / (sigma2 + t2))[:, None, None] * x_noisy
             return out + ((sigma * t) / torch.sqrt(sigma2 + t2))[:, None, None] * r_update
