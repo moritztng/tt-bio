@@ -30,6 +30,7 @@ exist in the normal set, base=42).
 Usage: lever_resolve.py <model> <fast|normal> <spec>
 """
 import os
+import re
 import sys
 
 os.environ.pop("TT_BIO_LEVERS", None)
@@ -47,11 +48,17 @@ def main():
     # message that names the rule is worth more than one that reports a mismatched set downstream.
     head = spec.split(",")[0].strip()
     if head and head[0] not in "+-":
-        if head.lower() in SET_TERMS:
+        # The BASE TERM is what precedes the first sign, not the whole first comma field:
+        # in `fast-dit_b8` the base is `fast`. Splitting on commas alone misses that and hands
+        # back a generic "must start with a sign" where the useful message is "that is the
+        # shared set".
+        base_term = re.split(r"[-+]", head)[0].strip()
+        rest = head[len(base_term):].lstrip("-+").strip() or "<lever>"
+        if base_term.lower() in SET_TERMS:
             sys.exit(
                 "STOP (law 1219C): %r starts with the set name %r, so it edits the SHARED %s set, "
-                "not %s's own. Spell an ablation with a leading sign: '-%s'."
-                % (spec, head, head, model, spec.split(",")[0].split("-")[-1]))
+                "not %s's own -- a stack swap, not an ablation. Spell it '-%s'."
+                % (spec, base_term, base_term, model, rest))
         sys.exit("STOP (law 1219C): %r must start with a sign: '-%s' removes, '+%s' adds."
                  % (spec, head, head))
 
