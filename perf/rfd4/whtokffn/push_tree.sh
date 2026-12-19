@@ -5,7 +5,7 @@
 set -eu
 BOX=${BOX:-ubuntu@172.16.102.108}
 WT=$(git rev-parse --show-toplevel)
-# Warn (never gate) on a harness calling a tt_bio symbol that does not exist: a card-free host cannot
+# Warn (never gate) on a harness calling a tt_bio or ttnn symbol that does not exist: a card-free host cannot
 # import ttnn, so that mistake otherwise surfaces only once the cell holds a chip.
 python3 -I "$WT/perf/rfd4/whtokffn/check_api.py" "$WT"/perf/rfd4/whtokffn/*.py || true
 for sha in "$@"; do
@@ -16,5 +16,8 @@ for sha in "$@"; do
   echo "$s" > "$d/TREE_SHA"
   rsync -a --delete -e "ssh -o BatchMode=yes -o ConnectTimeout=10" "$d" "$BOX:rfn/rfn-wh-tokffn/trees/"
   rm -rf "$tmp"
+  # ttnn half of the same check, on the box itself: importing ttnn there opens no device.
+  ssh -o BatchMode=yes -o ConnectTimeout=10 "$BOX" "[ -f ~/japanfold/env.sh ] && . ~/japanfold/env.sh >/dev/null 2>&1; \
+    cd ~/rfn/rfn-wh-tokffn/trees/t$s && timeout 120 python perf/rfd4/whtokffn/check_api.py --ttnn perf/rfd4/whtokffn/*.py" || true
   echo "$(date -u +%FT%TZ) pushed t$s ($(echo $paths)) to $BOX"
 done

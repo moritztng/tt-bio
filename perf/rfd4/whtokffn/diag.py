@@ -70,8 +70,7 @@ def _time_op(dev, fn, warm: int = 3, reps: int = 20):
 
 
 def _ckc(fid, fp32_acc: bool):
-    return ttnn.init_device_compute_kernel_config(
-        ttnn.ARCH.WORMHOLE_B0,
+    return ttnn.WormholeComputeKernelConfig(
         math_fidelity=fid,
         math_approx_mode=False,
         fp32_dest_acc_en=fp32_acc,

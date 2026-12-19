@@ -48,7 +48,29 @@ def top_level(path: Path) -> set[str]:
     return names
 
 
+def ttnn_missing(files: list[str]) -> list[str]:
+    """`--ttnn`: resolve every `ttnn.a.b` chain the harnesses name against the installed ttnn.
+    Run on the box (importing ttnn opens no device); a grep of tt_bio cannot do this, because
+    `ttnn.ARCH` appears there once, inside a fallback branch that never runs."""
+    import ttnn  # noqa: PLC0415
+
+    bad = []
+    for f in files:
+        for chain in sorted(set(re.findall(r"\bttnn((?:\.[A-Za-z_]\w*)+)", Path(f).read_text()))):
+            obj = ttnn
+            for part in chain.lstrip(".").split("."):
+                if not hasattr(obj, part):
+                    bad.append(f"{f}: ttnn{chain} does not resolve (no .{part})")
+                    break
+                obj = getattr(obj, part)
+    return bad
+
+
 def main() -> int:
+    if sys.argv[1:2] == ["--ttnn"]:
+        bad = ttnn_missing(sys.argv[2:])
+        print("\n".join(bad) if bad else f"check_api --ttnn: {len(sys.argv) - 2} file(s) clean")
+        return 1 if bad else 0
     bad = []
     for f in sys.argv[1:]:
         src = Path(f).read_text()
