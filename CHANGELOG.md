@@ -30,6 +30,11 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
   radius of gyration KS p is 0.999, clashes and bond outliers stay at zero, and the binder grade passes. The scale
   fold applies only to a checkpoint whose triangle LayerNorm bias is zero, as `nvidia/RFD4-Proteina`'s is.
   Blackhole and RFD4 training are unchanged ([details](docs/tuning-flags.md#tt_bio_levers)).
+- **RFD4 designs are faster on Blackhole.** The token-track linears take a block table measured on Blackhole's own
+  grid instead of Wormhole's (`TT_BIO_TOK_MIN_MM_BH`), which is worth 1.90 % over a whole design at 128 tokens and
+  batch 128 (A/B/B/A on one chip at 1318-1331 MHz). Designs move and the binder grade passes against the same stack
+  without it, 64 designs an arm over four seeds, with a 0.01 A median shift in radius of gyration against a
+  0.006-0.020 A seed-to-seed spread ([details](docs/tuning-flags.md#tt_bio_tok_min_mm_bh)).
 - **RFD4 designs are faster on Wormhole.** The triangle multiplication's output kernel now restores channel-last
   order itself instead of running a separate move program when several designs share a batch, and its LayerNorms
   run in the math unit's accumulator (`trimul_t2pk`, `trimul_ln_fused`). On their own, against the release before
