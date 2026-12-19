@@ -1203,7 +1203,7 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
            "pair_ln", "pair_ln_hm", "apb_qkvf_bf16", "dit_w8", "dit_qkvf_h2",
            "dit_ew_f32", "dit_sparse_a2t", "dit_cond_sh8", "atom_trans_gres", "pair_trans_pb", "pair_trans_pb_lofi", "diff_lanes", "dit_sig_bf16", "dit_sig_cons", "dit_gres_m2", "dit_act_l1_tok", "dit_cond_l1_b1",
            "tok_exact_clean", "tok_adaln_packed", "tok_qkv_packed", "tok_qkvg_packed", "tok_adaln_w8", "tok_mm2d", "tok_min_mm", "tok_min_mm_f16", "tok_attn_mask_fused", "tok_rms_adaln", "tok_rms_adaln_packed", "tok_cond_bcast",
-           "trimul_t2pk", "trimul_ln_fused")
+           "trimul_t2pk", "trimul_ln_fused", "trimul_t1_lofi", "t1_ln_nogb", "trimul_t1_xn8")
 # Named but in no shared mode set until their fold grade puts them in one. ESMFold2's own --fast set
 # (esmfold2_runtime.LEVERS_FAST) names trimul_b8in and the ef2_* switches, graded on ESMFold2's fold. AF2 names
 # triatt_tail_bias and pair_mm in its own set: graded on AF2-IG only, and each would reach any other
@@ -1223,7 +1223,7 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
 # trunk_trace changes no arithmetic -- a replay is the captured program on new input-buffer contents --
 # so it owes a digest comparison rather than a fold grade. It is named here so that it stays out of
 # every shared --fast set until RFD4's own set asks for it.
-UNGRADED_LEVERS = frozenset({"trimul_t2pk", "trimul_ln_fused", "atom_mod", "triatt_tail_pg", "trimul_t1b8_near", "pwa_mm_hifi3", "atom_ws", "atom_gres", "trunk_trace", "triatt_tail_zt", "triatt_sdpa_tail", "triatt_head_groups", "triatt_tail_free", "dit_z16", "dit_bf16", "atom_kvcat", "bres_ta_hifi3", "pz_device", "trimul_b8in", "inproj_k6", "inproj_split", "dit_bpad", "atom_mm16", "triatt_tail_bias", "dit_cond_hifi2", "ws_ln", "dit_fuse",
+UNGRADED_LEVERS = frozenset({"trimul_t2pk", "trimul_ln_fused", "trimul_t1_lofi", "t1_ln_nogb", "trimul_t1_xn8", "atom_mod", "triatt_tail_pg", "trimul_t1b8_near", "pwa_mm_hifi3", "atom_ws", "atom_gres", "trunk_trace", "triatt_tail_zt", "triatt_sdpa_tail", "triatt_head_groups", "triatt_tail_free", "dit_z16", "dit_bf16", "atom_kvcat", "bres_ta_hifi3", "pz_device", "trimul_b8in", "inproj_k6", "inproj_split", "dit_bpad", "atom_mm16", "triatt_tail_bias", "dit_cond_hifi2", "ws_ln", "dit_fuse",
                              "pair_mm", "ref_memo", "trimul_t2m", "edm_device", "ws_l1acc", "pib_where", "relp_host", "trimul_t2w",
                              "narrow_bw16", "ws_l1dest", "trimul_gin_hifi2", "trimul_gin_b8",
                              "ef2_bit_draw", "ef2_pair_init", "ef2_lm_combine",
@@ -11633,7 +11633,8 @@ class TriangleMultiplication(Module):
         self._gp_gout_cache: dict[tuple[int, int], ttnn.Tensor] = {}
         self._gp_gated_cache: dict = {}
         self.mask01 = False   # the owner's word that every mask it passes holds only 0 and 1 (trimul_tail.t1_fgate)
-        self._t1_w = {}       # (trimul_t1w8, trimul_t1_gx groups or 0) -> T1's (wpT, wgT, bfp8 g_out or None), built on first use
+        self._t1_zero_ln_b = bool(torch.count_nonzero(self.weights["norm_in.bias"]) == 0)
+        self._t1_w = {}       # (trimul_t1w8, trimul_t1_gx groups or 0, t1_ln_nogb) -> T1's (wpT, wgT, g_out or None)
         self._settled: set = set()   # (cache, key) of the copies `settle_width_variants` has moved
         _TRIMULS.add(self)
         # The in-projection as device leaves, set only by `train_in_proj`. Inference never
@@ -11825,21 +11826,27 @@ class TriangleMultiplication(Module):
             TT1.T1_STATS[1] += 1
             TT1.T1_WHY["route"] = TT1.T1_WHY.get("route", 0) + 1
             return None
-        if (w8, gx) not in self._t1_w:
-            wpT, wgT, wgo = TT1.t1_host_weights(self._g_in_t.detach(), self._p_in_t.detach(),
-                                                self.weights["g_out.weight"].detach().t())
+        nogb = bool(self._t1_zero_ln_b and lever("t1_ln_nogb"))
+        wkey = (w8, gx, True) if nogb else (w8, gx)
+        if wkey not in self._t1_w:
+            wpT, wgT, wgo = TT1.t1_host_weights(
+                self._g_in_t.detach(), self._p_in_t.detach(),
+                self.weights["g_out.weight"].detach().t(),
+                ln_w=self.weights["norm_in.weight"] if nogb else None)
             if gx:
                 wpT, wgT = TT1.t1_pair_rows(wpT, gx), TT1.t1_pair_rows(wgT, gx)
             up = lambda t: ttnn.from_torch(  # noqa: E731
                 t, layout=ttnn.TILE_LAYOUT, device=self.device,
                 dtype=ttnn.bfloat8_b if w8 else ttnn.bfloat16)
-            self._t1_w[(w8, gx)] = (up(wpT), up(wgT), up(wgo) if w8 else None)
-        wts = self._t1_w[(w8, gx)]
+            self._t1_w[wkey] = (up(wpT), up(wgT), up(wgo) if (w8 or nogb) else None)
+        wts = self._t1_w[wkey]
         fold = mask is not None and TT1.t1_mask_ok(mask, x)
         if T1_MASK01_AUDIT and fold and self.mask01:
             TT1.t1_mask01_audit(mask)
         ckc = _mm_generic.ckc_args(self.compute_kernel_config)
-        if lever("trimul_gin_hifi2"):
+        if lever("trimul_t1_lofi"):
+            ckc = (ttnn.MathFidelity.LoFi,) + ckc[1:]
+        elif lever("trimul_gin_hifi2") and ckc[0] != ttnn.MathFidelity.LoFi:
             ckc = (ttnn.MathFidelity.HiFi2,) + ckc[1:]
         run = TT1.fused_in_ln_pairs if gx else TT1.fused_in_ln
         outs = run(
@@ -11848,7 +11855,7 @@ class TriangleMultiplication(Module):
             mask=mask if fold else None, b8=lever("trimul_t1b8") and (mask is None or fold), g8=lever("trimul_t1g8"),
             fg=lever("trimul_t1_fgate"), sp=lever("trimul_t1split"), stats=stats,
             mask01=self.mask01 and lever("trimul_t1_fgmask"), b8_near=lever("trimul_t1b8_near"),
-            b8_il16=lever("trimul_t1b8_il16"))
+            b8_il16=lever("trimul_t1b8_il16"), no_gb=int(nogb), xn8=lever("trimul_t1_xn8"))
         if outs is None:
             return None
         if gx:   # (None, None, g_out, fold, groups, the generator yielding each group's (a, b))
