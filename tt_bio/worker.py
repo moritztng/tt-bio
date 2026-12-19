@@ -1244,11 +1244,14 @@ def openfold3_device_fold(model, host: "OpenFold3HostInputs", *, sampling_steps:
     from tt_bio.tenstorrent import input_shapes, program_cache_for
     program_cache_for(
         (input_shapes(host.features), int(diffusion_samples), int(sampling_steps)), model.device)
+    # The input work runs before the model call, not inside its argument list: a caller that
+    # stubs the encoder expects the host half to go first, and the ordering is the readable one.
+    fold_kwargs = _openfold3_fold_kwargs(model, host)
     return model.fold(
         no_rollout_steps=int(sampling_steps), seed=int(host.seed),
         no_samples=int(diffusion_samples), progress_fn=progress_fn,
         max_parallel_samples=max_parallel_samples, distogram=bool(distogram),
-        **_openfold3_fold_kwargs(model, host))
+        **fold_kwargs)
 
 
 def openfold3_device_fold_many(model, hosts, *, sampling_steps: int, distogram: bool = False,
@@ -1266,8 +1269,9 @@ def openfold3_device_fold_many(model, hosts, *, sampling_steps: int, distogram: 
     program_cache_for(
         (tuple(input_shapes(h.features) for h in hosts), len(hosts), int(sampling_steps)),
         model.device)
+    per_target = [_openfold3_fold_kwargs(model, h) for h in hosts]
     return model.fold_many(
-        [_openfold3_fold_kwargs(model, h) for h in hosts],
+        per_target,
         no_rollout_steps=int(sampling_steps), seed=int(hosts[0].seed),
         seeds=[int(h.seed) for h in hosts], progress_fn=progress_fn,
         distogram=bool(distogram))

@@ -59,6 +59,19 @@ def test_it_carries_everything_the_device_half_is_handed(host_inputs):
         assert key in host_inputs.features, key
 
 
+def _serving_src(state_cls):
+    """The one-target serving path's source: the method plus the two halves it delegates to.
+
+    `_predict_openfold3_one` hands its host half to `_openfold3_inputs` and its emit half to
+    `_openfold3_emit` so the batched entry point can reuse both; the checks below are about the
+    path, not about which of the three methods holds a given line.
+    """
+    import inspect
+
+    return "".join(inspect.getsource(getattr(state_cls, n)) for n in
+                   ("_predict_openfold3_one", "_openfold3_inputs", "_openfold3_emit"))
+
+
 def test_the_full_pae_never_needed_a_file(host_inputs):
     """The oracle reads confidence off the fold result in memory. `write_pae` only mirrors it to
     disk, so an oracle does not need a per-candidate file round trip."""
@@ -66,7 +79,7 @@ def test_the_full_pae_never_needed_a_file(host_inputs):
 
     from tt_bio.worker import _WorkerState
 
-    src = inspect.getsource(_WorkerState._predict_openfold3_one)
+    src = _serving_src(_WorkerState)
     assert "result.confidence" in src
     assert 'confs[order[0]]' in src
 
@@ -78,7 +91,7 @@ def test_the_serving_path_goes_through_both_extracted_callables():
 
     from tt_bio.worker import _WorkerState
 
-    src = inspect.getsource(_WorkerState._predict_openfold3_one)
+    src = _serving_src(_WorkerState)
     assert "openfold3_host_inputs(" in src
     assert "openfold3_device_fold(" in src
     assert "build_openfold3_features(" not in src      # the host half left the method
