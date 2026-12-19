@@ -9074,30 +9074,10 @@ def place_by_reserve(t, reserve):
     return h
 
 
-def _up_tilize_on_device(t):
-    """A bf16 host tensor on the chip in TILE layout, tilized by the chip rather than the host.
-
-    ttnn's host tilize holds the GIL and runs on one core: an MSA feature of 9,216 rows x 736 tokens
-    (msa_sample's per-cycle upload at c730) sat the chip idle for over a second each recycling cycle,
-    longer on a loaded host. Uploaded row-major the host only copies the bytes, and the chip's tilize
-    places the same bf16 values and zero-pads the channels as the host does, so the tensor is the same."""
-    r = ttnn.from_torch(t.contiguous(), layout=ttnn.ROW_MAJOR_LAYOUT, device=get_device(), dtype=ttnn.bfloat16)
-    x = ttnn.to_layout(r, ttnn.TILE_LAYOUT)
-    ttnn.deallocate(r)
-    return x
-
-
 def msa_upload_whole(depth, tokens, channels):
     """Whether `msa_embed` uploads an MSA feature of this size in one piece rather than in depth chunks."""
     v = os.environ.get("TT_BIO_MSA_HOST_OFFLOAD_MIN_BYTES")
     return depth * tokens * (-(-channels // 32) * 32) * 2 <= (int(v) if v else MSA_HOST_OFFLOAD_MIN_BYTES)
-
-
-def _msa_feat_up(t):
-    """A host MSA feature slice on the chip in bf16 TILE layout."""
-    return (_up_tilize_on_device(t) if t.dtype == torch.bfloat16 else
-            ttnn.from_torch(t.float().contiguous(), layout=ttnn.TILE_LAYOUT, device=get_device(),
-                            dtype=ttnn.bfloat16))
 
 
 def msa_embed_chunks(feats, project, park=False):
@@ -9112,7 +9092,7 @@ def msa_embed_chunks(feats, project, park=False):
     holes a later, deeper draw could not use."""
     out = []
     for f in feats:
-        x = _msa_feat_up(f) if torch.is_tensor(f) else f
+        x = upload(f) if torch.is_tensor(f) else f
         mc = project(x)
         ttnn.deallocate(x)
         if park:
@@ -9136,7 +9116,9 @@ def msa_embed(feat, project, rows=MSA_CHUNK_SIZE, keep=None, park=False):
     the host. Every op in the projection is per alignment row, so the chunks hold the rows the
     whole pass does. `park` sends a host feature up in depth chunks and every projected chunk back
     to the host, whatever its size: the fallback for a cycle DRAM refused."""
-    up = _msa_feat_up
+    # `upload` casts a float feature to bf16 and tilizes it on the chip: ttnn's host tilize is one
+    # core under the GIL, and OpenFold3's float32 served feature spent 2.95 s a fold in it.
+    up = upload
     v = os.environ.get("TT_BIO_MSA_HOST_OFFLOAD_MIN_BYTES")
     host = torch.is_tensor(feat)
     if not host or (msa_upload_whole(*feat.shape[1:]) and not park):
