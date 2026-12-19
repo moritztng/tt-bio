@@ -224,13 +224,17 @@ def test_the_generic_op_route_is_only_reached_masked(monkeypatch):
     tcalls = [n for n in ast.walk(tt) if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
               and n.func.attr == "sdpa" and isinstance(n.func.value, ast.Name) and n.func.value.id == "SG"]
     fns = [n for n in ast.walk(tt) if isinstance(n, ast.FunctionDef) and n.name in ("_sdpa32", "_sdpa32_fused")]
-    assert len(fns) == 2 and len(tcalls) == 3
+    assert len(fns) == 2 and len(tcalls) == 4
     for fn in fns:
         call = next(c for c in tcalls if c in list(ast.walk(fn)))
         assert isinstance(call.args[4], ast.Name) and call.args[4].id == "mask"
         assert "mask.shape" in ast.unparse(fn.body[:6])
     kvw = next(n for n in ast.walk(tt) if isinstance(n, ast.FunctionDef) and n.name == "_atom_kvw")
-    kcall = next(c for c in tcalls if c in list(ast.walk(kvw)))
+    kcalls = [c for c in tcalls if c in list(ast.walk(kvw))]
+    # the atom_sdpa_frame branch passes `b4`, `bias_kvw` itself or its per-batch reshape
+    assert len(kcalls) == 2 and "b4 = ttnn.reshape(bias_kvw," in ast.unparse(kvw)
+    assert sorted(ast.unparse(c.args[4]) for c in kcalls) == ["b4", "bias_kvw"]
+    kcall = next(c for c in kcalls if ast.unparse(c.args[4]) == "bias_kvw")
     # the mask comes from `_prepare_atom_kvw` (its `hit[1]`, built from `z`) after `_atom_kvw_eligible` declines a None `z`
     fn = {n.name: n for n in ast.walk(tt) if isinstance(n, ast.FunctionDef)
           and n.name in ("_atom_kvw_eligible", "_prepare_atom_kvw")}

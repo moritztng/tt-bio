@@ -5,6 +5,16 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
 
 ## [Unreleased]
 
+### Added
+- **An opt-in wider matmul block for RFD4's token track on Wormhole** (`TT_BIO_LEVERS=+tok_mm_wide`, off by
+  default). The combined q/k/v/gate projection and the first feed-forward matmul read their rows and columns
+  from DRAM per block, so a wider block moves 55 MB a call instead of 93 MB even though it leaves cores idle.
+  Four 336-token designs in the 352 bucket take 16.22 s each instead of 16.31 on one chip at 1000 MHz
+  (1.0055x). A single trunk call returns the same bits, a whole design does not: over 32 designs the designed
+  chain moves 1.59 A median against a 28.04 A seed-to-seed spread and the binder grade passes
+  ([details](docs/tuning-flags.md#tt_bio_levers)). Only a batch of four on Wormhole takes the block; Blackhole,
+  every other model and RFD4 training are unchanged.
+
 ### Changed
 - **Boltz-2 is faster on Blackhole.** The MSA module's outer product mean no longer writes its full pair-sized
   intermediate to DRAM, and the atom transformer runs each layer as 3 programs instead of 19 (`opm_fused`,
@@ -35,6 +45,10 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
   batch 128 (A/B/B/A on one chip at 1318-1331 MHz). Designs move and the binder grade passes against the same stack
   without it, 64 designs an arm over four seeds, with a 0.01 A median shift in radius of gyration against a
   0.006-0.020 A seed-to-seed spread ([details](docs/tuning-flags.md#tt_bio_tok_min_mm_bh)).
+
+## [0.61.0] - 2026-12-19
+
+### Changed
 - **RFD4 designs are faster on Wormhole.** The triangle multiplication's output kernel now restores channel-last
   order itself instead of running a separate move program when several designs share a batch, and its LayerNorms
   run in the math unit's accumulator (`trimul_t2pk`, `trimul_ln_fused`). On their own, against the release before

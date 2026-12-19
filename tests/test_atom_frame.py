@@ -28,7 +28,7 @@ def test_the_frame_kernels_only_move_addresses(tmp_path, monkeypatch):
             "(cb_id == 0 ? QKV_FUSED_W : AF_KV_W)", "QKV_FUSED_W")
         assert strip(a) == strip(b), name                                   # same code off the twins
     assert "AF_LEAD_T" in (f / "dataflow/reader_interleaved.cpp").read_text()
-    assert "AF_LEAD_T" in (f / "dataflow/writer_interleaved.cpp").read_text()
+    assert "AF_OUT_LEAD_T" in (f / "dataflow/writer_interleaved.cpp").read_text()     # output may be compact
     assert "AF_V_OFF_T" in (f / "dataflow/reader_interleaved.cpp").read_text()
     assert "AF_KV_W" in (f / "dataflow/dataflow_common.hpp").read_text()
 
