@@ -17,8 +17,8 @@ set -u
 CARD=${CARD:-1}
 WT=/home/ttuser/.coworker/wt/bxf-of3
 LAND=/home/ttuser/.coworker/wt/bxf-of3-land
-O=$WT/artifacts/bxf-of3/buildcut1219
-TARGETS="28VJ_512 9DBP_512 9LLG_512"
+O=$WT/artifacts/bxf-of3/${BUILDCUT_TAG:-buildcut1219}
+TARGETS=${TARGETS:-"28VJ_512 9DBP_512 9LLG_512"}
 P312=/home/ttuser/tt-bio-dev/env/bin/python3
 P310=/home/ttuser/spd-bheth/venv/bin/python3
 mkdir -p "$O"
