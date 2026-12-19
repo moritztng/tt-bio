@@ -13,7 +13,7 @@ G2=/home/moritz/.coworker/artifacts/rfn-bh-small/grade2
 WT=/home/moritz/.coworker/wt/rfn-bh-small
 R=/home/ttuser/scratch/rfn-bh-small/grade3
 [ -f "$G/SUMMARY.txt" ] && exit 0
-timeout 20 ssh -o BatchMode=yes qb2 "grep -qE 'Grade 3 ALLDONE|run_booked. exiting rc=' $R/grade3.log 2>/dev/null" || exit 0
+timeout 20 ssh -o BatchMode=yes qb2 "tail -1 $R/grade3.log 2>/dev/null | grep -qE 'run_booked. exiting rc='" || exit 0
 mkdir -p "$G"
 timeout 600 rsync -a qb2:"$R/" "$G/" || exit 0
 
@@ -62,7 +62,7 @@ for s in seeds:
     bits.append((s, a == b, a, b))
 for s, eq, a, b in bits:
     print(f"  seed {s}: {'IDENTICAL' if eq else 'MOVED'}  {a}  vs  {b}")
-print(f"bit-exact on {sum(1 for _, eq, *_ in bits)}/{len(bits)} seeds")
+print(f"bit-exact on {sum(1 for _, eq, *_ in bits if eq)}/{len(bits)} seeds")
 
 out = g / "grade3-bitexact-vs-base.json"
 shutil.copy2("/home/moritz/.coworker/state/rfd4/QUALITY.json", out)
@@ -75,9 +75,11 @@ print(r.stdout.strip() or r.stderr.strip()[-800:])
 d = json.load(out.open())["features"]["binder"]
 print(f"verdict {d['verdict']}, failed {d['failed']}")
 for k, v in d["metrics"].items():
-    if v.get("n_tt"):
+    if v.get("n_tt") and "d" in v:
         print(f"  {k}: d={v['d']} p={v['p']} med {v['median_tt']} vs {v['median_ref']} "
               f"(delta {v['delta_median']}), inside_floor={v['inside_seed_floor']}, pass={v['pass']}")
+    elif v.get("n_tt"):
+        print(f"  {k}: {json.dumps({x: v[x] for x in v if not isinstance(v[x], (list, dict))})}")
 
 subprocess.run([sys.executable, str(wt / "perf/rfd4/g2small/seedsplit_floor.py"),
                 "--label", "Grade 3 bit-exact arm, pdl1-128, qb2 card 2", "--json",
