@@ -10,7 +10,7 @@ Measures:
 
 usage: TT_VISIBLE_DEVICES=<chip> timeout 260 python perf/rfd4/whtail2/trunk_z8_diag.py --out f.jsonl
 """
-import argparse, json, statistics, sys, time
+import argparse, json, os, statistics, sys, time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -56,10 +56,24 @@ def scope(w):
     return T.WeightScope({k: v.to(torch.float32) for k, v in w.items()})
 
 
+def build(w, nlayers, spec):
+    """A Trunk built on `spec` edited onto this card's normal set. `Trunk` reads its levers from `mode_levers()`
+    at build (TT_BIO_LEVERS or the mode set), NOT from an enclosing `lever_scope`: the 12-19 run wrapped the build
+    in `lever_scope` and every z8 arm silently ran WH normal (z_dtype bfloat16 in all three)."""
+    os.environ["TT_BIO_LEVERS"] = spec
+    try:
+        return TR.Trunk(scope(w), TR.compute_kernel_config(), nlayers, HEADS, residual_dtype=ttnn.float32)
+    finally:
+        os.environ.pop("TT_BIO_LEVERS", None)
+
+
 def up(t, dt=ttnn.bfloat16):
     return ttnn.from_torch(t.to(torch.float32).contiguous(), dtype=dt, layout=ttnn.TILE_LAYOUT,
                            device=dev, memory_config=ttnn.DRAM_MEMORY_CONFIG)
 
+
+#: (name, TT_BIO_LEVERS spec edited onto the card's normal set)
+ARMS = [("wh_normal", ""), ("wh_normal_z8_pb", "+mask_at_mix_z8"), ("wh_normal_z8_nopb", "-pair_bias_fuse+mask_at_mix_z8")]
 
 emit({"start": True, "arch": T.arch_name(), "grid": tuple(T.COMPUTE_GRID_MAIN)})
 
@@ -78,25 +92,24 @@ for real_n, buck_n in ((128, 128), (100, 128)) if A.part != "timing" else ():
     fl_s_err = rel_rms(fl_s[m], ref_s[m])
     fl_z_err = rel_rms(fl_z[pair], ref_z[pair])
 
-    arms = [("wh_normal", TR.WH_NORMAL_LEVERS)]
-    if real_n < buck_n:
-        arms.append(("wh_normal_z8_pb", TR.WH_NORMAL_LEVERS | {"mask_at_mix_z8"}))
-        arms.append(("wh_normal_z8_nopb", (TR.WH_NORMAL_LEVERS - {"pair_bias_fuse"}) | {"mask_at_mix_z8"}))
+    arms = [("wh_normal", "")] + (ARMS[1:] if real_n < buck_n else [])
+    pad_mask = torch.zeros(1, buck_n)
+    pad_mask[:, :real_n] = 1.0
 
-    for name, levs in arms:
-        with T.lever_scope(levs):
-            mod = TR.Trunk(scope(w4), TR.compute_kernel_config(), 4, HEADS, residual_dtype=ttnn.float32)
-            s_out, z_out = mod.run_bucketed(s0, z0, conds, mask, dev)
-            s_err = rel_rms(s_out.double()[m], ref_s[m])
-            z_err = rel_rms(z_out.double()[pair], ref_z[pair])
-            emit({
-                "section": "parity_4x2", "real_n": real_n, "buck_n": buck_n, "arm": name,
-                "s_rel64": round(s_err, 5), "s_floor": round(fl_s_err, 5), "s_ratio": round(s_err / max(fl_s_err, 1e-4), 3),
-                "s_pcc": round(pcc(s_out.double()[m], ref_s[m]), 6),
-                "z_rel64": round(z_err, 5), "z_floor": round(fl_z_err, 5), "z_ratio": round(z_err / max(fl_z_err, 1e-4), 3),
-                "z_pcc": round(pcc(z_out.double()[pair], ref_z[pair]), 6),
-            })
-            del mod
+    for name, spec in arms:
+        mod = build(w4, 4, spec)
+        s_out, z_out = mod.run_bucketed(s0, z0, conds, mask, dev)
+        s_err = rel_rms(s_out.double()[m], ref_s[m])
+        z_err = rel_rms(z_out.double()[pair], ref_z[pair])
+        emit({
+            "section": "parity_4x2", "real_n": real_n, "buck_n": buck_n, "arm": name,
+            "s_rel64": round(s_err, 5), "s_floor": round(fl_s_err, 5), "s_ratio": round(s_err / max(fl_s_err, 1e-4), 3),
+            "s_pcc": round(pcc(s_out.double()[m], ref_s[m]), 6),
+            "z_rel64": round(z_err, 5), "z_floor": round(fl_z_err, 5), "z_ratio": round(z_err / max(fl_z_err, 1e-4), 3),
+            "z_pcc": round(pcc(z_out.double()[pair], ref_z[pair]), 6),
+            "z_dtype": str(mod.pair_dtype(mod.masks_for(pad_mask, dev))),
+        })
+        del mod
 
 if A.part == "parity":
     emit({"done": True, "part": "parity"})
@@ -112,40 +125,37 @@ c_h = [torch.randn(B, buck_n, DIM_COND, generator=gen, dtype=torch.float32) for 
 m_h = torch.zeros(B, buck_n, dtype=torch.float32)
 m_h[:, :real_n] = 1.0
 
-TIMING_ARMS = [
-    ("wh_normal_bf16", TR.WH_NORMAL_LEVERS),
-    ("wh_normal_z8_pb", TR.WH_NORMAL_LEVERS | {"mask_at_mix_z8"}),
-    ("wh_normal_z8_nopb", (TR.WH_NORMAL_LEVERS - {"pair_bias_fuse"}) | {"mask_at_mix_z8"}),
-]
+TIMING_ARMS = [("wh_normal_bf16", "")] + ARMS[1:]
 
 times = {name: [] for name, _ in TIMING_ARMS}
 for rd in range(A.first_round, A.first_round + A.rounds):
     order = TIMING_ARMS if rd % 2 == 0 else list(reversed(TIMING_ARMS))
-    for name, levs in order:
-        with T.lever_scope(levs):
-            mod = TR.Trunk(scope(w14), TR.compute_kernel_config(), 14, HEADS, residual_dtype=ttnn.float32)
-            masks = mod.masks_for(m_h, dev)
-            s_d = up(s_h, ttnn.float32)
-            z_d = up(z_h, ttnn.float32)
-            c_d = [up(c, ttnn.bfloat16) for c in c_h]
-            # Warmup (compile)
+    for name, spec in order:
+        mod = build(w14, 14, spec)
+        masks = mod.masks_for(m_h, dev)
+        zdt = mod.pair_dtype(masks)
+        assert (zdt == ttnn.bfloat8_b) == ("z8" in name), f"{name}: pair stream {zdt}, the arm did not take"
+        s_d = up(s_h, ttnn.float32)
+        z_d = up(z_h, ttnn.float32)
+        c_d = [up(c, ttnn.bfloat16) for c in c_h]
+        # Warmup (compile)
+        so, zo = mod(s_d, z_d, c_d, masks, need_pair=False)
+        ttnn.synchronize_device(dev)
+        ttnn.deallocate(so); ttnn.deallocate(zo)
+        # Timed reps (2 calls of 3 cycles = 6 passes)
+        ms = []
+        for _ in range(2):
+            t0 = time.perf_counter()
             so, zo = mod(s_d, z_d, c_d, masks, need_pair=False)
             ttnn.synchronize_device(dev)
+            ms.append((time.perf_counter() - t0) * 1e3)
             ttnn.deallocate(so); ttnn.deallocate(zo)
-            # Timed reps (2 calls of 3 cycles = 6 passes)
-            ms = []
-            for _ in range(2):
-                t0 = time.perf_counter()
-                so, zo = mod(s_d, z_d, c_d, masks, need_pair=False)
-                ttnn.synchronize_device(dev)
-                ms.append((time.perf_counter() - t0) * 1e3)
-                ttnn.deallocate(so); ttnn.deallocate(zo)
-            med = round(statistics.median(ms), 2)
-            times[name].append(med)
-            emit({"section": "trunk_352_b4", "round": rd, "arm": name, "ms_3cyc": med, "z_dtype": str(mod.pair_dtype(masks))})
-            for t in (s_d, z_d, *c_d):
-                ttnn.deallocate(t)
-            del mod
+        med = round(statistics.median(ms), 2)
+        times[name].append(med)
+        emit({"section": "trunk_352_b4", "round": rd, "arm": name, "ms_3cyc": med, "z_dtype": str(zdt)})
+        for t in (s_d, z_d, *c_d):
+            ttnn.deallocate(t)
+        del mod
 
 base_ms = statistics.median(times["wh_normal_bf16"])
 for name, _ in TIMING_ARMS:
