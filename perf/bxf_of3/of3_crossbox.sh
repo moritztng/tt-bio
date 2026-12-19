@@ -8,9 +8,9 @@
 # (card, cache) so the two can be told apart: a fresh cache on the same card prices the cache, a
 # second card on the same box prices the chip.
 #
-# Usage: of3_crossbox.sh <card> <fresh|reuse> <tag>
+# Usage: of3_crossbox.sh <card> <fresh|reuse> <tag> [force_grid, e.g. 10,10]
 set -u
-CARD=$1; CACHE=$2; TAG=$3
+CARD=$1; CACHE=$2; TAG=$3; GRID=${4:-native}
 LAND=/home/ttuser/.coworker/wt/bxf-of3-land
 WT=/home/ttuser/.coworker/wt/bxf-of3
 PY=/home/ttuser/tt-bio-dev/env/bin/python3
@@ -29,8 +29,9 @@ export TT_VISIBLE_DEVICES=$CARD TT_BIO_LEASE_CARDS=1,$CARD TT_BIO_LEASE_HOLDER=w
 export TT_METAL_CACHE=$MC PYTHONPATH=
 export OMP_NUM_THREADS=8 MKL_NUM_THREADS=8
 export OF3_ATOM_PAD_NP=1 OF3_ATOM_BUCKET=8
+if [ "$GRID" != native ]; then export TT_BIO_FORCE_GRID="$GRID"; fi
 cd "$LAND" || exit 3
-echo "$(date -u +%FT%TZ) start $TAG card=$CARD cache=$CACHE($MC) tree=$(git rev-parse --short HEAD) load=$(cut -d' ' -f1-3 /proc/loadavg)" >> "$L"
+echo "$(date -u +%FT%TZ) start $TAG card=$CARD grid=$GRID cache=$CACHE($MC) tree=$(git rev-parse --short HEAD) load=$(cut -d' ' -f1-3 /proc/loadavg)" >> "$L"
 timeout 3600 "$PY" "$O/of3_batch6_lever.py" --tree "$LAND" --data /home/ttuser/spd-data \
   --a 28VJ_512 --b 9DBP_512 9HL2_512 9LLG_512 9LV4_512 9PCQ_512 \
   --fast --out "$O/$TAG.json" >> "$L" 2>&1
