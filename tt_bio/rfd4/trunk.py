@@ -620,14 +620,25 @@ class AdaptiveNorm(_TokLinMixin, Module):
                                             dtype=wd)
             self.beta_w = self.torch_to_tt("to_beta.weight", transform=lambda m: (m.float() * w).t(), dtype=wd)
 
-    def __call__(self, x, cond, mask, cn=None, *, packed_gb=None):
-        """`cn` is rms0(cond) when the caller already has it."""
+    def will_post_rms(self, x, mask, packed_gb) -> bool:
+        """True when a call with these arguments runs the fused adaln program, the only path that can
+        apply the second RMSNorm (`post_rms`). The attention folds `node_norm.weight` into `qkvg_w` and
+        skips its own norm on exactly this predicate, so a declined shape keeps the norm."""
+        if packed_gb is None or mask is not None:
+            return False
+        from .. import rms_adaln as _RA
+        all_ad_g, all_ad_b, _, _, col_off = packed_gb
+        return _RA.eligible_fwd_bcast_sep(x, all_ad_g, all_ad_b, col_off=col_off)
+
+    def __call__(self, x, cond, mask, cn=None, *, packed_gb=None, post_rms: bool = False):
+        """`cn` is rms0(cond) when the caller already has it. `post_rms` (only where `will_post_rms`)
+        returns `rms_norm(adaln(x))`, unweighted, from the same program."""
         if packed_gb is not None:
             from .. import rms_adaln as _RA
             all_ad_g, all_ad_b, row_base, row_stride, col_off = packed_gb
             out = _RA.rms_adaln_bcast_sep(
                 x, all_ad_g, all_ad_b, EPS, row_base=row_base, row_stride=row_stride, col_off=col_off,
-                pre_sigmoid=True,
+                pre_sigmoid=True, post_rms=post_rms,
             )
             if out is not None:
                 return _mul_mask(out, mask)
@@ -959,11 +970,18 @@ class PairBiasAttention(_TokLinMixin, Module):
         self.qkv_ckc = ckc if ad == ttnn.float32 else self.wckc
         qd = wd if ad == self.dtype else ad
         self.qkvg_w = self.qkvg_b = None
+        #: `node_norm.weight` lives in `qkvg_w` (`tok_adaln_node_norm`), so the norm here is unweighted.
+        self.node_norm_folded = False
         if lever("tok_qkvg_packed") and not ops.taping() and ad == self.dtype:
             qkvg_w = torch.cat([
                 self.weights["to_qkv.weight"].to(torch.float32),
                 self.weights["to_g.weight"].to(torch.float32),
             ], dim=0).t().contiguous()
+            if lever("tok_adaln_node_norm"):
+                # rms(a) * w @ W == rms(a) @ (diag(w) W): the fold happens once, in float64.
+                nw = self.weights["node_norm.weight"].to(torch.float64)
+                qkvg_w = (qkvg_w.to(torch.float64) * nw[:, None]).to(torch.float32).contiguous()
+                self.node_norm_folded = True
             qkvg_b = torch.cat([
                 self.weights["to_qkv.bias"].to(torch.float32),
                 self.weights["to_g.bias"].to(torch.float32),
@@ -1028,13 +1046,19 @@ class PairBiasAttention(_TokLinMixin, Module):
         """The output projection `to_out_node`, on what `gated` returns."""
         return self._lin(gated, self.out_w, bias=self.out_b, dtype=self.dtype, compute_kernel_config=self.wckc)
 
-    def gated(self, x, z, pair_bias_mask, bias=None, *, attn_mask=None):
+    def gated(self, x, z, pair_bias_mask, bias=None, *, attn_mask=None, normed: bool = False):
         """The attention up to its output projection: heads merged and gated, [b, n, inner].
         `bias` is this block's pre-scaled pair bias when the caller has it (it is then neither
         recomputed nor freed); otherwise it is built from `z` and `pair_bias_mask`. `attn_mask`,
-        when given, is the unscaled [b, 1, n, n] additive mask fused directly into `pair_bias_attn`."""
+        when given, is the unscaled [b, 1, n, n] additive mask fused directly into `pair_bias_attn`.
+        `normed=True` means `x` is already `rms_norm(x)` (unweighted, `node_norm_folded` only): the call
+        then takes ownership of `x` and frees it."""
         ckc = self.compute_kernel_config
-        a = _rms(x, self.node_norm_w, ckc)
+        if normed:
+            assert self.node_norm_folded
+            a = x
+        else:
+            a = _rms(x, None if self.node_norm_folded else self.node_norm_w, ckc)
         c, cq = self.wckc, self.qkv_ckc
         untaped_bf16 = (not ops.taping()) and getattr(self, "_untaped_bf16_attn", False) and self.attn_dtype == ttnn.float32
         ad = self.dtype if untaped_bf16 else self.attn_dtype
@@ -1212,10 +1236,12 @@ class AttnADALN(Module):
                  *, residual=None, res_dtype=None, low_dtype=None, attn_mask=None,
                  packed_gb=None, packed_g=None):
         """`cn` and `bias` are the trunk's per-pass shares (see `TrunkBlock`)."""
-        h = self.adaln(x, cond, mask, cn, packed_gb=packed_gb)
-        a = self.mha.gated(h, z, pair_bias_mask, bias, attn_mask=attn_mask)
-        ttnn.deallocate(h)
         m = self.mha
+        normed = m.node_norm_folded and self.adaln.will_post_rms(x, mask, packed_gb)
+        h = self.adaln(x, cond, mask, cn, packed_gb=packed_gb, post_rms=normed)
+        a = m.gated(h, z, pair_bias_mask, bias, attn_mask=attn_mask, normed=normed)
+        if not normed:
+            ttnn.deallocate(h)
         out = self.scale_output(a, cond, mask, residual=residual, res_dtype=res_dtype, low_dtype=low_dtype,
                                 packed_g=packed_g, proj=(m.out_w, m.out_b, m.wckc, m.project))
         ttnn.deallocate(a)

@@ -9,6 +9,8 @@
 //      + optional P-way cross-core sum on leader -> rstd
 //   3. Single-pass fused epilogue in 8-reg fp32 DEST using rms_adaln_fwd_sfpu_tile (2 tiles/acquire,
 //      32-instr minimax-exp sigmoid + FMA + RNE bf16, zero cb_s/cb_prod L1 spills).
+//   4. With RMS_ADALN_POST_RMS: a second, unweighted rms_norm of that output in L1 (cb_mid), so a
+//      following weighted rms_norm folds into the next matmul's weight (RFD4 `tok_adaln_node_norm`).
 #include <cstdint>
 
 #include "api/compute/compute_kernel_api.h"
@@ -38,6 +40,7 @@ constexpr uint32_t cb_rstd = tt::CBIndex::c_5;
 constexpr uint32_t cb_partial = tt::CBIndex::c_6;
 constexpr uint32_t cb_peer_in = tt::CBIndex::c_7;
 constexpr uint32_t cb_bcast_out = tt::CBIndex::c_8;
+constexpr uint32_t cb_mid = tt::CBIndex::c_9;  // RMS_ADALN_POST_RMS only
 constexpr uint32_t cb_out = tt::CBIndex::c_16;
 
 ALWI void mm_row_reduce(uint32_t in_cb) {
@@ -48,41 +51,75 @@ ALWI void mm_row_reduce(uint32_t in_cb) {
     }
 }
 
-void kernel_main() {
-    const uint32_t nr = get_arg_val<uint32_t>(0);
-    const uint32_t p_idx = get_arg_val<uint32_t>(1);
-
-    binary_op_init_common(cb_scaler, cb_x, cb_rstd);
-    cb_wait_front(cb_scaler, 1);
-
-    for (uint32_t r = 0; r < nr; ++r) {
-        // 1. x^2 -> cb_sq (fp32)
-        cb_wait_front(cb_x, KT_LOCAL);
-        reconfig_data_format(cb_x, cb_x);
-        pack_reconfig_data_format(cb_sq);
-        mul_tiles_init(cb_x, cb_x);
-        cb_reserve_back(cb_sq, KT_LOCAL);
-        for (uint32_t k0 = 0; k0 < KT_LOCAL; k0 += BLK) {
-            const uint32_t n = (KT_LOCAL - k0 < BLK) ? (KT_LOCAL - k0) : BLK;
-            tile_regs_acquire();
-            for (uint32_t j = 0; j < n; ++j) {
-                mul_tiles(cb_x, cb_x, k0 + j, k0 + j, j);
-            }
-            tile_regs_commit();
-            tile_regs_wait();
-            for (uint32_t j = 0; j < n; ++j) {
-                pack_tile(j, cb_sq);
-            }
-            tile_regs_release();
+// x^2 -> cb_sq, systolic row reduction (+ optional P-way cross-core reduce) -> rstd in cb_rstd.
+// `in_cb` must already hold KT_LOCAL tiles; it is not popped.
+ALWI void compute_rstd(uint32_t in_cb, uint32_t p_idx) {
+    // 1. x^2 -> cb_sq (fp32)
+    reconfig_data_format(in_cb, in_cb);
+    pack_reconfig_data_format(cb_sq);
+    mul_tiles_init(in_cb, in_cb);
+    cb_reserve_back(cb_sq, KT_LOCAL);
+    for (uint32_t k0 = 0; k0 < KT_LOCAL; k0 += BLK) {
+        const uint32_t n = (KT_LOCAL - k0 < BLK) ? (KT_LOCAL - k0) : BLK;
+        tile_regs_acquire();
+        for (uint32_t j = 0; j < n; ++j) {
+            mul_tiles(in_cb, in_cb, k0 + j, k0 + j, j);
         }
-        cb_push_back(cb_sq, KT_LOCAL);
+        tile_regs_commit();
+        tile_regs_wait();
+        for (uint32_t j = 0; j < n; ++j) {
+            pack_tile(j, cb_sq);
+        }
+        tile_regs_release();
+    }
+    cb_push_back(cb_sq, KT_LOCAL);
 
-        // 2. Systolic row reduction -> rstd (with optional P-way cross-core reduce)
-        cb_wait_front(cb_sq, KT_LOCAL);
-        if constexpr (P_WAYS == 1) {
+    // 2. Systolic row reduction -> rstd (with optional P-way cross-core reduce)
+    cb_wait_front(cb_sq, KT_LOCAL);
+    if constexpr (P_WAYS == 1) {
+        cb_reserve_back(cb_rstd, 1);
+        tile_regs_acquire();
+        mm_row_reduce(cb_sq);
+        binop_with_scalar_tile_init();
+        if constexpr (MEAN_FIX != 0) {
+            mul_unary_tile(0, MEAN_FIX);
+        }
+        add_unary_tile(0, EPS_BITS);
+        rsqrt_tile_init();
+        rsqrt_tile(0);
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_reconfig_data_format(cb_rstd);
+        pack_tile(0, cb_rstd);
+        tile_regs_release();
+        cb_push_back(cb_rstd, 1);
+        cb_pop_front(cb_sq, KT_LOCAL);
+    } else {
+        cb_reserve_back(cb_partial, 1);
+        tile_regs_acquire();
+        mm_row_reduce(cb_sq);
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_reconfig_data_format(cb_partial);
+        pack_tile(0, cb_partial);
+        tile_regs_release();
+        cb_push_back(cb_partial, 1);
+        cb_pop_front(cb_sq, KT_LOCAL);
+
+        if (p_idx == 0) {
+            cb_wait_front(cb_partial, 1);
+            cb_wait_front(cb_peer_in, P_WAYS - 1);
             cb_reserve_back(cb_rstd, 1);
+            cb_reserve_back(cb_bcast_out, 1);
             tile_regs_acquire();
-            mm_row_reduce(cb_sq);
+            reconfig_data_format_srca(cb_partial);
+            copy_tile_to_dst_init_short(cb_partial);
+            copy_tile(cb_partial, 0, 0);
+            add_binary_tile_init();
+            for (uint32_t q = 0; q < P_WAYS - 1; ++q) {
+                copy_tile(cb_peer_in, q, 1);
+                add_binary_tile(0, 1, 0);
+            }
             binop_with_scalar_tile_init();
             if constexpr (MEAN_FIX != 0) {
                 mul_unary_tile(0, MEAN_FIX);
@@ -94,60 +131,39 @@ void kernel_main() {
             tile_regs_wait();
             pack_reconfig_data_format(cb_rstd);
             pack_tile(0, cb_rstd);
+            pack_tile(0, cb_bcast_out);
             tile_regs_release();
+            cb_pop_front(cb_partial, 1);
+            cb_pop_front(cb_peer_in, P_WAYS - 1);
             cb_push_back(cb_rstd, 1);
-            cb_pop_front(cb_sq, KT_LOCAL);
-        } else {
-            cb_reserve_back(cb_partial, 1);
-            tile_regs_acquire();
-            mm_row_reduce(cb_sq);
-            tile_regs_commit();
-            tile_regs_wait();
-            pack_reconfig_data_format(cb_partial);
-            pack_tile(0, cb_partial);
-            tile_regs_release();
-            cb_push_back(cb_partial, 1);
-            cb_pop_front(cb_sq, KT_LOCAL);
-
-            if (p_idx == 0) {
-                cb_wait_front(cb_partial, 1);
-                cb_wait_front(cb_peer_in, P_WAYS - 1);
-                cb_reserve_back(cb_rstd, 1);
-                cb_reserve_back(cb_bcast_out, 1);
-                tile_regs_acquire();
-                reconfig_data_format_srca(cb_partial);
-                copy_tile_to_dst_init_short(cb_partial);
-                copy_tile(cb_partial, 0, 0);
-                add_binary_tile_init();
-                for (uint32_t q = 0; q < P_WAYS - 1; ++q) {
-                    copy_tile(cb_peer_in, q, 1);
-                    add_binary_tile(0, 1, 0);
-                }
-                binop_with_scalar_tile_init();
-                if constexpr (MEAN_FIX != 0) {
-                    mul_unary_tile(0, MEAN_FIX);
-                }
-                add_unary_tile(0, EPS_BITS);
-                rsqrt_tile_init();
-                rsqrt_tile(0);
-                tile_regs_commit();
-                tile_regs_wait();
-                pack_reconfig_data_format(cb_rstd);
-                pack_tile(0, cb_rstd);
-                pack_tile(0, cb_bcast_out);
-                tile_regs_release();
-                cb_pop_front(cb_partial, 1);
-                cb_pop_front(cb_peer_in, P_WAYS - 1);
-                cb_push_back(cb_rstd, 1);
-                cb_push_back(cb_bcast_out, 1);
-            }
+            cb_push_back(cb_bcast_out, 1);
         }
+    }
+}
+
+void kernel_main() {
+    const uint32_t nr = get_arg_val<uint32_t>(0);
+    const uint32_t p_idx = get_arg_val<uint32_t>(1);
+
+    binary_op_init_common(cb_scaler, cb_x, cb_rstd);
+    cb_wait_front(cb_scaler, 1);
+
+    for (uint32_t r = 0; r < nr; ++r) {
+        // 1-2. rstd of x
+        cb_wait_front(cb_x, KT_LOCAL);
+        compute_rstd(cb_x, p_idx);
 
         // 3. Single-pass fused epilogue: out = (x * rstd) * phi(g) + beta -> cb_out (bf16)
         cb_wait_front(cb_rstd, 1);
         cb_wait_front(cb_g, KT_LOCAL);
         cb_wait_front(cb_b, KT_LOCAL);
-        pack_reconfig_data_format(cb_out);
+#ifdef RMS_ADALN_POST_RMS
+        constexpr uint32_t cb_dest = cb_mid;
+        cb_reserve_back(cb_mid, KT_LOCAL);
+#else
+        constexpr uint32_t cb_dest = cb_out;
+#endif
+        pack_reconfig_data_format(cb_dest);
 #ifdef RMS_ADALN_PRE_SIGMOID
         constexpr bool kPreSigmoid = true;
 #else
@@ -156,7 +172,9 @@ void kernel_main() {
 #endif
         for (uint32_t k0 = 0; k0 < KT_LOCAL; k0 += BLK2) {
             const uint32_t m = (KT_LOCAL - k0 < BLK2) ? (KT_LOCAL - k0) : BLK2;
+#ifndef RMS_ADALN_POST_RMS
             cb_reserve_back(cb_out, m);
+#endif
             tile_regs_acquire();
             reconfig_data_format(cb_x, cb_rstd);
             mul_tiles_init(cb_x, cb_rstd);
@@ -175,14 +193,45 @@ void kernel_main() {
             tile_regs_commit();
             tile_regs_wait();
             for (uint32_t j = 0; j < m; ++j) {
-                pack_tile(3 * j, cb_out);
+                pack_tile(3 * j, cb_dest);
             }
             tile_regs_release();
+#ifndef RMS_ADALN_POST_RMS
             cb_push_back(cb_out, m);
+#endif
         }
         cb_pop_front(cb_x, KT_LOCAL);
         cb_pop_front(cb_rstd, 1);
         cb_pop_front(cb_g, KT_LOCAL);
         cb_pop_front(cb_b, KT_LOCAL);
+
+#ifdef RMS_ADALN_POST_RMS
+        // 4. Second, unweighted RMSNorm of the bf16 adaln output, in L1: out = a * rstd(a) -> cb_out.
+        //    Replaces the attention's `node_norm` program; its weight is folded into `qkvg_w`.
+        cb_push_back(cb_mid, KT_LOCAL);
+        cb_wait_front(cb_mid, KT_LOCAL);
+        compute_rstd(cb_mid, p_idx);
+        cb_wait_front(cb_rstd, 1);
+        reconfig_data_format(cb_mid, cb_rstd);
+        pack_reconfig_data_format(cb_out);
+        mul_tiles_init(cb_mid, cb_rstd);
+        for (uint32_t k0 = 0; k0 < KT_LOCAL; k0 += BLK) {
+            const uint32_t m = (KT_LOCAL - k0 < BLK) ? (KT_LOCAL - k0) : BLK;
+            cb_reserve_back(cb_out, m);
+            tile_regs_acquire();
+            for (uint32_t j = 0; j < m; ++j) {
+                mul_tiles(cb_mid, cb_rstd, k0 + j, 0, j);
+            }
+            tile_regs_commit();
+            tile_regs_wait();
+            for (uint32_t j = 0; j < m; ++j) {
+                pack_tile(j, cb_out);
+            }
+            tile_regs_release();
+            cb_push_back(cb_out, m);
+        }
+        cb_pop_front(cb_mid, KT_LOCAL);
+        cb_pop_front(cb_rstd, 1);
+#endif
     }
 }
