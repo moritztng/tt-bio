@@ -3,7 +3,7 @@
 # were lower bounds (A/A floor 0.073 s at load ~9). This waits for the bzx-trunk-trace booking on every
 # usable qb1 card (book.py, re-added each minute so the start only moves earlier), then runs A/A floor,
 # both, L5 and L1b back to back on card 2 with 12 ABBA pairs each (11 graded after the cold pair).
-# Orchestrator 06:08Z 12-19: first one page-protocol timing of main 517c983f2 on chip 1 (xmodel_ab, 512 aa,
+# Orchestrator 06:08Z 12-19 (retargeted 15:16Z to d262c83c2): first one page-protocol timing of main on chip 1 (xmodel_ab, 512 aa,
 # shipped defaults, cold + 4 warm, AICLK sampled during each fold), the admission re-time of the cell.
 set -uo pipefail
 WT=/home/ttuser/.coworker/wt/bzx-trunk-trace
@@ -14,7 +14,7 @@ SUM="$OUT/summarize_ab.py"
 FLOOR="$OUT/quiet_aa_floor.json"
 CARDS=0,1,2
 REPEAT="${REPEAT:-12}"
-MAIN="$WT/.main_517c983f2"
+MAIN="$WT/.main_d262c83c2"
 cd "$WT" || exit 1
 export PYTHONPATH="$WT"
 export TT_VISIBLE_DEVICES=2
