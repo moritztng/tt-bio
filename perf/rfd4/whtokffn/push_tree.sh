@@ -5,6 +5,9 @@
 set -eu
 BOX=${BOX:-ubuntu@172.16.102.108}
 WT=$(git rev-parse --show-toplevel)
+# Warn (never gate) on a harness calling a tt_bio symbol that does not exist: a card-free host cannot
+# import ttnn, so that mistake otherwise surfaces only once the cell holds a chip.
+python3 -I "$WT/perf/rfd4/whtokffn/check_api.py" "$WT"/perf/rfd4/whtokffn/*.py || true
 for sha in "$@"; do
   s=$(git -C "$WT" rev-parse --short=10 "$sha")
   tmp=$(mktemp -d /tmp/whtokffn-tree-XXXXXX); d=$tmp/t$s; mkdir -p "$d"

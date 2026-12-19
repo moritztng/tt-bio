@@ -27,6 +27,19 @@ mk c2_ab336b4 1500 "336 b4 paired A/B: per-lever + tok_ffn_attn_fuse bundle" \
 # attention into a win. reps=4: the arms under test are now 2-7 ms apart on a ~1 ms base drift.
 mk c3_ab336b4_pair 1500 "336 b4 paired A/B: mm_gres+adaln_nn pair, hifi2 attention variants" \
   "--n 352 --real 336 --batch 4 --depth 3 --reps 4 --arms base_start,pair_win,attn_s2,pair_attn2,stack_h2,base_end"
+# c5: op-level attribution for the two levers that lost in c2/c3 (fc_xg+swiglu vs mm_gate, and the
+# streamed attention), plus site_cost on main's defaults. Runs no A/B: it asks where the loss is.
+cat > "1-rfn-wh-tokffn-c5_diag.sh" <<CELL
+# rfn-wh-tokffn: G3 op-level attribution on wk/rfn-wh-tokffn $SHA (336 b4 + 336 b1 micro, site_cost)
+# mem: 40
+# cap: 1500
+[ -f ~/japanfold/env.sh ] && . ~/japanfold/env.sh > /dev/null 2>&1
+R=\$HOME/rfn/rfn-wh-tokffn; T=\$R/trees/t$SHA; P=\$HOME/spd/bat-lever; o=\$R/out/c5_diag
+[ -f \$o/ok ] && exit 0
+[ -e \$o ] && mv \$o \$o.partial-\$(date +%s); mkdir -p \$o
+TREE=\$T bash \$R/run_cell.sh \$CHIP \$o/cell 1500 -- bash -c "cd \$o && TT_BIO_CACHE=\$P/cache BOLTZ_CACHE=\$P/cache HF_HOME=\$P/cache/huggingface PYTHONPATH=\$T:\$T/perf python \$T/perf/rfd4/whtokffn/diag.py --weights nvidia/RFD4-Proteina --out \$o/result.json"
+r=\$?; [ \$r = 0 ] && touch \$o/ok; exit \$r
+CELL
 mk c4_ab336b1 1200 "336 b1 paired A/B: bundle at batch 1" \
   "--n 352 --real 336 --batch 1 --depth 3 --reps 4 --arms base_start,stack_h4,stack_h2,base_end"
 chmod +x 1-rfn-wh-tokffn-*.sh
