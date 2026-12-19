@@ -154,6 +154,8 @@ ARM_SHA = {"ref": "00d10f67a9", "l1": "0391dd574a", "psig": "5fa5509e63", "fx": 
            "base": "3dac3bb187",
            # rfn-wh-tokmm: tmw = wk/rfn-wh-tokmm 9c5cbb596f with +tok_mm_wide, tmwb = the same tree lever off,
            # one chip a cell (submit_ab.sh, tmw-a/tmwb-a seeds 1010-1013, tmwb-b/tmw-b 1110-1113), read --no-pull.
+           # The -b cells may run tree 6c10d6c28d instead, which adds only run.py's --resume bookkeeping:
+           # `git diff 9c5cbb596f 6c10d6c28d -- tt_bio` is empty, so the designs are the same model code.
            "tmw": "9c5cbb596f+tok_mm_wide", "tmwb": "9c5cbb596f"}
 
 
