@@ -2208,6 +2208,9 @@ T1_WIDE_LEVERS = ("trimul_t1_c256", "trimul_t1_c320", "trimul_t1_c384", "trimul_
 T1_RB = 8                         # z row tiles per reader barrier
 T1_SBW = 4                        # DST tiles per matmul block (half-sync fp32 DST holds 4)
 T1_ABL = 0                        # bench-only stage-skip bits (kernels/trimul_in_t1 ABL); 0 = the real T1
+# Bench-only: a uint32 ROW_MAJOR [512, 16] DRAM tensor turns on the reader's and writer's per-stage cycle counters
+# (kernels/trimul_in_t1/gather.hpp T1PROF); each dumps its 16 counters to row (noc0 y * 16 + x) * 2 + risc. None = off.
+T1_PROF = None
 # L1 operand placement for Boltz-2 512-token c_z=128 on BH ("auto" places a + bfp8 x/y in L1 when free L1 fits; "" = DRAM).
 T1_L1_OUTPUT = "auto"             # "auto", "", or explicit a, b, g, ab
 T1_L1_BACK = "auto"               # "auto", "", or explicit x, y, xy
@@ -2787,22 +2790,30 @@ def _build_t1(x, ln_w, ln_b, wpT, wgT, wgo, outs, grid, ckc, mask, eps, il, nb, 
         abl.append(("T1WSTREAM", "1"))
     sp = [("T1SPLIT", "1"), ("T1ZPRE", str(int(opt_zpre))), ("T1ZIL", str(opt_zil))] if split else []
     st = [("T1STATS", "1"), ("T1STATS_RND", str(T1_STATS_RND))] if stats is not None else []
+    rd_cta = ([kt, qn, St, cmask, ng, rb, (inv << 16) | inv, eps_bits, q0, n0, ntg, il]
+              + acc(xn if ln1 == 2 else x) + acc(wpT) + acc(wgT) + acc(wgo) + acc(ln_w) + acc(ln_b) + acc(m)
+              + ([ct2, nb] + acc(outs[0]) + acc(outs[1]) if split else [])
+              + (acc(stats) if st else []))
+    rd_def = (abl + pre + sp + st + gmd + ([("T1B8", "1")] if b8 else []) + ([("T1B8_B", "1")] if b8b else [])
+              + ([("T1MCAST", "1")] if mcast else []))
+    rd_ca = (9 if split else 7) + bool(st) + len(mc)
+    wr_cta = ([ct2, St, nb, ng, q0, qn, n0, ntg, il] + acc(outs[0]) + acc(outs[1]) + acc(outs[2])
+              + ([kt] + acc(xn) if ln1 == 1 else []) + (acc(mask) if gm else []))
+    wr_def = abl + xout + sp + gmd + ([("T1B8", "1")] if b8 else []) + ([("T1B8_B", "1")] if b8b else [])
+    wr_ca = 4 if ln1 == 1 or gm else 3
+    if T1_PROF is not None:   # the counters' accessor and address go last, so every other offset is unchanged
+        pa = acc(T1_PROF)
+        rd_def = rd_def + [("T1PROF", str(len(rd_cta))), ("T1PROF_CA", str(rd_ca))]
+        wr_def = wr_def + [("T1PROF", str(len(wr_cta))), ("T1PROF_CA", str(wr_ca))]
+        rd_cta, wr_cta, rd_ca, wr_ca = rd_cta + pa, wr_cta + pa, rd_ca + 1, wr_ca + 1
     reader = ttnn.KernelDescriptor(
         kernel_source=str(d / "reader.cpp"), source_type=src, core_ranges=core_grid,
-        compile_time_args=[kt, qn, St, cmask, ng, rb, (inv << 16) | inv,
-                           eps_bits, q0, n0, ntg, il]
-        + acc(xn if ln1 == 2 else x) + acc(wpT) + acc(wgT) + acc(wgo) + acc(ln_w) + acc(ln_b) + acc(m)
-        + ([ct2, nb] + acc(outs[0]) + acc(outs[1]) if split else [])
-        + (acc(stats) if st else []),
-        defines=abl + pre + sp + st + gmd + ([("T1B8", "1")] if b8 else []) + ([("T1B8_B", "1")] if b8b else []) + ([("T1MCAST", "1")] if mcast else []),
-        runtime_args=rd, common_runtime_args=[0] * ((9 if split else 7) + bool(st) + len(mc)),
-        config=ttnn.ReaderConfigDescriptor())
+        compile_time_args=rd_cta, defines=rd_def,
+        runtime_args=rd, common_runtime_args=[0] * rd_ca, config=ttnn.ReaderConfigDescriptor())
     writer = ttnn.KernelDescriptor(
         kernel_source=str(d / "writer.cpp"), source_type=src, core_ranges=core_grid,
-        compile_time_args=[ct2, St, nb, ng, q0, qn, n0, ntg, il] + acc(outs[0]) + acc(outs[1]) + acc(outs[2])
-        + ([kt] + acc(xn) if ln1 == 1 else []) + (acc(mask) if gm else []),
-        defines=abl + xout + sp + gmd + ([("T1B8", "1")] if b8 else []) + ([("T1B8_B", "1")] if b8b else []), runtime_args=wr,
-        common_runtime_args=[0] * (4 if ln1 == 1 or gm else 3), config=ttnn.WriterConfigDescriptor())
+        compile_time_args=wr_cta, defines=wr_def, runtime_args=wr,
+        common_runtime_args=[0] * wr_ca, config=ttnn.WriterConfigDescriptor())
     compute = ttnn.KernelDescriptor(
         kernel_source=str(d / "compute.cpp"), source_type=src, core_ranges=core_grid,
         compile_time_args=[kt, qn, T1_SBW, cmask, sp_sig, RNE, ng, q0, ct2, il],
@@ -3028,7 +3039,7 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
            T1_RB, T1_SBW, T1_ABL, _t1_psig(), bool(T1_PSIG_FIRST), t1_opts,
            b8, b8b, il, w8, split, mcast, g8, gm, fg,
            _t1_ln_blk(), _t1_ln_fused(B, stats, 0), bool(T1_LN_HIFI4), no_gb, xn8,
-           pair, stats is not None, T1_STATS_RND, wstream)
+           pair, stats is not None, T1_STATS_RND, wstream, T1_PROF is not None)
     lay = [(0, pkey[1], 0, pkey[2])] if wstream else t1_layout(
         pkey, w8, not pair and (T1_LNPASS or _lever("trimul_t1_lnpass")), il, mask is not None, nb,
         None if pair else t1_regroup(pkey, w8, il, mask is not None, nb))
@@ -3074,9 +3085,13 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
                                      [stats.buffer_address()] if stats is not None and ln1 != 2 else []) + entry["mc"]
         writer.common_runtime_args = [o.buffer_address() for o in outs] + (
             [xn.buffer_address()] if ln1 == 1 else [mask.buffer_address()] if gm else [])
+        prof = [] if T1_PROF is None else [T1_PROF]
+        if prof:
+            reader.common_runtime_args = reader.common_runtime_args + [T1_PROF.buffer_address()]
+            writer.common_runtime_args = writer.common_runtime_args + [T1_PROF.buffer_address()]
         pd = ttnn.ProgramDescriptor(kernels=entry["kernels"], semaphores=entry["sems"], cbs=entry["cbs"])
         ttnn.generic_op([src, wpT, wgT, wgo, ln_w, ln_b] + ([mask] if mask is not None else []) + outs
-                        + ([xn] if ln1 == 1 else []) + ([stats] if stats is not None and ln1 != 2 else []), pd)
+                        + ([xn] if ln1 == 1 else []) + ([stats] if stats is not None and ln1 != 2 else []) + prof, pd)
         if xn is not None and g == groups - 1:
             ttnn.deallocate(xn)
         if pair or g == groups - 1:

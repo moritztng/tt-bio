@@ -23,6 +23,8 @@ ap.add_argument("--reps", type=int, default=10)
 ap.add_argument("--rounds", type=int, default=3)
 ap.add_argument("--base-cfg", default="{}", help="JSON overrides for dataflow/abl base arm")
 ap.add_argument("--arms", help="comma-separated arm names or name prefixes to keep (default: all of the stage)")
+ap.add_argument("--prof", action="store_true",
+                help="after timing, run each arm once more with T1_PROF on and record per-RISC stage cycles")
 ap.add_argument("--out")
 A = ap.parse_args()
 
@@ -51,6 +53,39 @@ def emit(rec):
         Path(A.out).parent.mkdir(parents=True, exist_ok=True)
         with open(A.out, "a") as f:
             f.write(line + "\n")
+
+
+PROF_K = ("total", "wait_src", "gath", "gath_bar", "wr_flush", "wr_issue", "wr_bar", "gout_wait", "gout_wr",
+          "z_resv", "z_issue", "z_bar", "mask", "fin", "tiles", "units")
+
+
+def prof_arm(call):
+    """One warm call with the T1PROF counters on (gather.hpp): per RISC (reader, writer) the median and max over the
+    active cores of each counter, wall-clock cycles, plus each stage's share of the median core's total."""
+    pt = ttnn.from_torch(torch.zeros(512, 16, dtype=torch.int32), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT,
+                         device=dev, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    TT.T1_PROF = pt
+    try:
+        for _ in range(2):   # the first call compiles the counted program
+            for t in call():
+                ttnn.deallocate(t)
+            ttnn.synchronize_device(dev)
+        h = ttnn.to_torch(pt).to(torch.int64) & 0xFFFFFFFF
+    finally:
+        TT.T1_PROF = None
+        ttnn.deallocate(pt)
+    out = {}
+    for risc, nm in ((0, "reader"), (1, "writer")):
+        rows = h[risc::2]
+        rows = rows[rows[:, 0] > 0]
+        if not len(rows):
+            continue
+        med = rows.median(dim=0).values
+        out[nm] = {"cores": len(rows),
+                   "median": {k: int(med[i]) for i, k in enumerate(PROF_K)},
+                   "max": {k: int(rows[:, i].max()) for i, k in enumerate(PROF_K)},
+                   "share": {k: round(float(med[i]) / float(med[0]), 4) for i, k in enumerate(PROF_K[1:14], 1)}}
+    return out
 
 
 def rel_rms(a, ref64):
@@ -253,6 +288,13 @@ for B in batches:
             base_k = ok_arms[0][0]
             cpd = 7 * 180 / B
             rec["saved_s_per_design"] = {k: round((med[base_k] - med[k]) * cpd / 1e3, 3) for k in med}
+            if A.prof:
+                rec["prof"] = {}
+                for name, cfg in ok_arms:
+                    try:
+                        rec["prof"][name] = prof_arm(make_call(cfg))
+                    except Exception as exc:
+                        rec["prof"][name] = {"error": str(exc)[:300]}
             rec["total_s_per_design"] = {k: round(med[k] * cpd / 1e3, 3) for k in med}
         emit(rec)
 
