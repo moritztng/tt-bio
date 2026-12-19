@@ -841,6 +841,11 @@ _FAST_MODE = False
 #   opm_jd          the OPM contracts against b in (j d) row order, so z's tile (i, j) is pair (i, j)'s [c, d]
 #                   block and one data-movement kernel (opm_relayout) lays it out for the projection in place of
 #                   the 4-op chain. Moves bytes only: bit-exact. C = D = 32 and J a whole number of tiles.
+#   opm_grid1       the OPM's single-tile contraction (a @ proj_o folded, K = C = 32) takes ttnn's own program
+#                   config instead of the hand-set CORE_GRID_MAIN. With K one tile no grid can split the
+#                   reduction, so the bits cannot move: bit-equal on four shapes (perf/bxf_mol1/
+#                   opm_grid_bitexact.py). Blackhole [2560,32]x[32,14336]: 0.490 -> 0.328 ms
+#                   (perf/bxf_mol1/opm_expand_probe.py). K > 32 keeps the hand-set grid.
 #   dit_hifi2       a bf16 token DiT's linears (OpenFold3's `--fast` stack), and an fp32 DiT's bf16-operand
 #                   linears under `dit_mm16` (`dit_lowp`), at HiFi2 instead of the model's fidelity, fp32
 #                   accumulation kept. Boltz-2 / BoltzGen's token DiT takes it through
@@ -1204,7 +1209,7 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
            "pair_ln", "pair_ln_hm", "apb_qkvf_bf16", "dit_w8", "dit_qkvf_h2",
            "dit_ew_f32", "dit_sparse_a2t", "dit_cond_sh8", "atom_trans_gres", "pair_trans_pb", "pair_trans_pb_lofi", "diff_lanes", "dit_sig_bf16", "dit_sig_cons", "dit_gres_m2", "dit_act_l1_tok", "dit_cond_l1_b1",
            "tok_exact_clean", "tok_adaln_packed", "tok_qkv_packed", "tok_qkvg_packed", "tok_adaln_w8", "tok_mm2d", "tok_min_mm", "tok_min_mm_f16", "tok_attn_mask_fused", "tok_rms_adaln", "tok_rms_adaln_packed", "tok_cond_bcast",
-           "trimul_t2pk", "trimul_ln_fused")
+           "trimul_t2pk", "trimul_ln_fused", "opm_grid1")
 # Named but in no shared mode set until their fold grade puts them in one. ESMFold2's own --fast set
 # (esmfold2_runtime.LEVERS_FAST) names trimul_b8in and the ef2_* switches, graded on ESMFold2's fold. AF2 names
 # triatt_tail_bias and pair_mm in its own set: graded on AF2-IG only, and each would reach any other
@@ -1224,7 +1229,7 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
 # trunk_trace changes no arithmetic -- a replay is the captured program on new input-buffer contents --
 # so it owes a digest comparison rather than a fold grade. It is named here so that it stays out of
 # every shared --fast set until RFD4's own set asks for it.
-UNGRADED_LEVERS = frozenset({"trimul_t2pk", "trimul_ln_fused", "atom_mod", "triatt_tail_pg", "trimul_t1b8_near", "pwa_mm_hifi3", "atom_ws", "atom_gres", "trunk_trace", "triatt_tail_zt", "triatt_sdpa_tail", "triatt_head_groups", "triatt_tail_free", "dit_z16", "dit_bf16", "atom_kvcat", "bres_ta_hifi3", "pz_device", "trimul_b8in", "inproj_k6", "inproj_split", "dit_bpad", "atom_mm16", "triatt_tail_bias", "dit_cond_hifi2", "ws_ln", "dit_fuse",
+UNGRADED_LEVERS = frozenset({"opm_grid1", "trimul_t2pk", "trimul_ln_fused", "atom_mod", "triatt_tail_pg", "trimul_t1b8_near", "pwa_mm_hifi3", "atom_ws", "atom_gres", "trunk_trace", "triatt_tail_zt", "triatt_sdpa_tail", "triatt_head_groups", "triatt_tail_free", "dit_z16", "dit_bf16", "atom_kvcat", "bres_ta_hifi3", "pz_device", "trimul_b8in", "inproj_k6", "inproj_split", "dit_bpad", "atom_mm16", "triatt_tail_bias", "dit_cond_hifi2", "ws_ln", "dit_fuse",
                              "pair_mm", "ref_memo", "trimul_t2m", "edm_device", "ws_l1acc", "pib_where", "relp_host", "trimul_t2w",
                              "narrow_bw16", "ws_l1dest", "trimul_gin_hifi2", "trimul_gin_b8",
                              "ef2_bit_draw", "ef2_pair_init", "ef2_lm_combine",
@@ -20405,6 +20410,17 @@ def _opm_depth_join_takes(I: int, J: int, S: int, D: int) -> bool:
     OPM_DEPTH_JOIN_STATS[0 if taken else 1] += 1
     return taken
 
+def _opm_grid(k: int) -> dict:
+    """`core_grid=` for an OPM matmul contracting over `k` (lever opm_grid1).
+
+    A hand-set grid overrides ttnn's program config. When the contraction is ONE tile there is
+    nothing to split along K, so ttnn's own choice gives the same bits and is shaped by the output
+    instead; above one tile the hand-set grid stays."""
+    if k <= 32 and lever("opm_grid1"):
+        return {}
+    return {"core_grid": CORE_GRID_MAIN}
+
+
 class OuterProductMean(Module):
     def __init__(
         self,
@@ -20470,7 +20486,7 @@ class OuterProductMean(Module):
         br = self._bias_rep(c_z)
         bias_t = ttnn.multiply(br, scale) if self.scale_bias else br
         a2 = ttnn.multiply(ttnn.reshape(a, (S * I, C)), scale)
-        A = ttnn.matmul(a2, w, compute_kernel_config=self.compute_kernel_config, core_grid=CORE_GRID_MAIN)
+        A = ttnn.matmul(a2, w, compute_kernel_config=self.compute_kernel_config, **_opm_grid(C))
         ttnn.deallocate(a2)
         A = ttnn.to_layout(A, ttnn.ROW_MAJOR_LAYOUT)
         A = ttnn.reshape(A, (S, I, D, c_z))
@@ -20504,7 +20520,7 @@ class OuterProductMean(Module):
         sum_c a_sic W_cdk and b_cat[j, s*D + d] = b_sjd, so out[i] = b_cat @ A_cat[i]."""
         a2 = ttnn.multiply(ttnn.reshape(a, (S * I, C)), scale)
         A = ttnn.matmul(a2, w, compute_kernel_config=self.compute_kernel_config,
-                        core_grid=CORE_GRID_MAIN)
+                        **_opm_grid(C))
         ttnn.deallocate(a2)
         A = ttnn.to_layout(A, ttnn.ROW_MAJOR_LAYOUT)
         # [S, I, D, c_z] -> [I, S, D, c_z]: row s*I + i of A holds a_s's row i.
@@ -20547,7 +20563,7 @@ class OuterProductMean(Module):
             # The scale is linear and folds into the smallest tensor in the chain.
             a_s = ttnn.multiply(a_s, scale)
             A = ttnn.matmul(a_s, w, compute_kernel_config=self.compute_kernel_config,
-                            core_grid=CORE_GRID_MAIN)
+                            **_opm_grid(C))
             ttnn.deallocate(a_s)
             A = ttnn.to_layout(A, ttnn.ROW_MAJOR_LAYOUT)
             A = ttnn.reshape(A, (I, D, c_z))
