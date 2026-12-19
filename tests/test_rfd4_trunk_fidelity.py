@@ -49,14 +49,16 @@ def test_trunk_hifi3_is_not_in_rfd4s_graded_set():
 
 
 @pytest.mark.parametrize("wormhole", [True, False])
-def test_mask_at_mix_z8_is_wormhole_fast_only(monkeypatch, wormhole):
+def test_mask_at_mix_z8_is_wormhole_only(monkeypatch, wormhole):
+    """A padded call's bfloat8_b pair stream is graded for RFD4 on Wormhole in both modes
+    (336 b4, n=32 binder grade, state/rfn/WH-TAIL2.md); Blackhole runs without it."""
     from tt_bio.rfd4 import trunk as TR
     monkeypatch.delenv("TT_BIO_LEVERS", raising=False)
     monkeypatch.setattr(T, "is_wormhole", lambda: wormhole)
-    monkeypatch.setattr(T, "_FAST_MODE", False)
-    assert "mask_at_mix_z8" not in TR.mode_levers()
+    for fast in (False, True):
+        monkeypatch.setattr(T, "_FAST_MODE", fast)
+        assert ("mask_at_mix_z8" in TR.mode_levers()) == wormhole
     monkeypatch.setattr(T, "_FAST_MODE", True)
-    assert ("mask_at_mix_z8" in TR.mode_levers()) == wormhole
     expected = ((TR.NORMAL_LEVERS - {"pair_bias_fuse"}) | {"pair_block_lofi", "trimul_t2pk", "trimul_ln_fused"}
                 | TR.WH_TOKEN_LEVERS | TR.WH_T1_LEVERS if wormhole else TR.NORMAL_LEVERS)
     assert TR.mode_levers() - {"mask_at_mix_z8"} == expected
@@ -66,13 +68,14 @@ def test_mask_at_mix_z8_is_wormhole_fast_only(monkeypatch, wormhole):
 def test_pair_stream_fusions_are_wormhole_normal_only(monkeypatch, wormhole):
     """Wormhole normal's own levers (the T1 stats forward, the masked T1 gate, the tail's packer sigmoid, the
     near-balanced bfp8 T1 pairing) are graded there; Blackhole and Wormhole --fast run without them.
-    `trimul_t2pk`, `trimul_ln_fused` and the T1 stack are in both Wormhole normal and --fast, not Blackhole."""
+    `trimul_t2pk`, `trimul_ln_fused`, `mask_at_mix_z8` and the T1 stack are in both Wormhole normal and --fast, not
+    Blackhole."""
     from tt_bio.rfd4 import trunk as TR
     monkeypatch.delenv("TT_BIO_LEVERS", raising=False)
     monkeypatch.setattr(T, "is_wormhole", lambda: wormhole)
     monkeypatch.setattr(T, "_FAST_MODE", False)
     wh_normal_only = {"trimul_t1_stats", "trimul_t1_fgmask", "trimul_t2_psig", "trimul_t1b8_near"}
-    wh_both = {"trimul_t2pk", "trimul_ln_fused"}
+    wh_both = {"trimul_t2pk", "trimul_ln_fused", "mask_at_mix_z8"}
     assert (wh_normal_only <= TR.mode_levers()) == wormhole
     assert (wh_both <= TR.mode_levers()) == wormhole
     expected = TR.NORMAL_LEVERS | {"pair_block_lofi"} if wormhole else TR.NORMAL_LEVERS

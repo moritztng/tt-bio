@@ -216,8 +216,11 @@ def test_released_trunk_14x6_recycles(weights):
     mod = TR.Trunk(T.WeightScope({kk: v.float() for kk, v in weights.items()}), TR.compute_kernel_config(), 14,
                    HEADS, residual_dtype=ttnn.float32)
     wb = _floor_weights(weights, mod._levers)
-    fl_s, fl_z = REF.trunk(wb, x, z, [cond] * cycles, mask, 14, n_heads=HEADS, rnd=REF.bf16_mixed)
     masks = TR.trunk_masks(_pad(mask, n, [1]), dev, residual_dtype=ttnn.float32)
+    # The floor runs the recipe the card runs: bfp8 weights where a lever stores them so, and a bfp8 pair stream
+    # where the module's own `pair_dtype` says this (padded) call keeps z in bfloat8_b.
+    fl_rnd = REF.with_bfp8_z(REF.bf16_mixed) if mod.pair_dtype(masks) == ttnn.bfloat8_b else REF.bf16_mixed
+    fl_s, fl_z = REF.trunk(wb, x, z, [cond] * cycles, mask, 14, n_heads=HEADS, rnd=fl_rnd)
     ct = _dev(_pad(cond, n, [1]), dev)
     s, zt = mod(_dev(_pad(x, n, [1]), dev, ttnn.float32), _dev(_pad(z, n, [1, 2]), dev, ttnn.float32),
                 [ct] * cycles, masks)
