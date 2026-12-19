@@ -3,7 +3,12 @@
 # end to end, in one served cell with one protocol?
 #
 #   Arm A = the pre-BXF tree (main 287dc05c5, the SPD gapboard baseline), width 1, stock defaults.
-#   Arm B = today's main (e7e289f5f), width 6, stock defaults.
+#   Arm B = today's main (e7e289f5f), width $BWIDTH, stock defaults.
+#
+# 2026-12-19 06:0xZ: the orchestrator withdrew batched OpenFold3 in BOTH modes (per-target structure
+# deviation up to 2.20 A normal / 4.39 A fast against the 0.60 A bar), so a width-6 arm B measures a
+# configuration that cannot ship. BWIDTH defaults to 6 for the archived run; the live cell sets
+# BWIDTH=1 and COMPOSITE_TAG to its own directory.
 #
 # Same six served targets, same chip, same process shape, A/B/B/A, two passes a leg and only pass 2
 # (fully warm) is read. Both arms are read over the SAME six folds: rate.py's own rate_s drops job 1
@@ -18,7 +23,8 @@ PY=/home/ttuser/tt-bio-dev/env/bin/python3
 TREES=/home/ttuser/bxf-of3-trees
 A_SHA=287dc05c5 B_SHA=e7e289f5f
 CARD=${CARD:-0}
-OUT=$WT/artifacts/bxf-of3/composite1219
+OUT=$WT/artifacts/bxf-of3/${COMPOSITE_TAG:-composite1219}
+BWIDTH=${BWIDTH:-6}
 T=28VJ_512,9DBP_512,9HL2_512,9LLG_512,9LV4_512,9PCQ_512
 mkdir -p "$OUT"
 cd "$WT" || exit 3
@@ -69,8 +75,8 @@ echo "$(date -u +%FT%TZ) booked card $CARD" >> "$L"
 
 for mode in fast normal; do
   leg "$mode" a1 A 1
-  leg "$mode" b1 B 6
-  leg "$mode" b2 B 6
+  leg "$mode" b1 B "$BWIDTH"
+  leg "$mode" b2 B "$BWIDTH"
   leg "$mode" a2 A 1
 done
 echo "$(date -u +%FT%TZ) COMPOSITE LANE DONE" >> "$L"
