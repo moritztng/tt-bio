@@ -3,7 +3,8 @@
 Measures:
   1. Full 14-block, 3-cycle trunk call at 336->352 b4 under EXACT WH_NORMAL_LEVERS vs
      WH_NORMAL_LEVERS | {"mask_at_mix_z8"} (pair_bias_fuse KEPT ON) vs WH_FAST_LEVERS-style (pair_bias_fuse off).
-  2. Float64 parity (rel_rms, bf16-mixed floor, ratio vs floor, PCC) for both s and z across:
+  2. Float64 parity (rel_rms, bf16-mixed floor, the bfp8-z floor the parity suite grades against once the floor
+     stores z the way the card does, ratio vs each, PCC) for both s and z across:
      - 0% pad (128->128) with WH_NORMAL_LEVERS (shipped pair_bfp8z already bfp8)
      - 21.9% pad (100->128) with WH_NORMAL_LEVERS vs +mask_at_mix_z8
      - 4.5% pad (336->352) with WH_NORMAL_LEVERS vs +mask_at_mix_z8
@@ -91,6 +92,11 @@ for real_n, buck_n in ((128, 128), (100, 128)) if A.part != "timing" else ():
     m = mask.bool()
     fl_s_err = rel_rms(fl_s[m], ref_s[m])
     fl_z_err = rel_rms(fl_z[pair], ref_z[pair])
+    # The floor the parity suite grades against once it stores z the way the card does (REF.with_bfp8_z): the
+    # same bf16-mixed recipe, with the pair stream kept in bfloat8_b between blocks.
+    f8_s, f8_z = REF.trunk(wb4, s0, z0, conds, mask, 4, n_heads=HEADS, rnd=REF.with_bfp8_z(REF.bf16_mixed))
+    f8_s_err = rel_rms(f8_s[m], ref_s[m])
+    f8_z_err = rel_rms(f8_z[pair], ref_z[pair])
 
     arms = [("wh_normal", "")] + (ARMS[1:] if real_n < buck_n else [])
     pad_mask = torch.zeros(1, buck_n)
@@ -99,6 +105,8 @@ for real_n, buck_n in ((128, 128), (100, 128)) if A.part != "timing" else ():
     for name, spec in arms:
         mod = build(w4, 4, spec)
         s_out, z_out = mod.run_bucketed(s0, z0, conds, mask, dev)
+        zd = mod.pair_dtype(mod.masks_for(pad_mask, dev))
+        z8 = zd == ttnn.bfloat8_b
         s_err = rel_rms(s_out.double()[m], ref_s[m])
         z_err = rel_rms(z_out.double()[pair], ref_z[pair])
         emit({
@@ -107,7 +115,13 @@ for real_n, buck_n in ((128, 128), (100, 128)) if A.part != "timing" else ():
             "s_pcc": round(pcc(s_out.double()[m], ref_s[m]), 6),
             "z_rel64": round(z_err, 5), "z_floor": round(fl_z_err, 5), "z_ratio": round(z_err / max(fl_z_err, 1e-4), 3),
             "z_pcc": round(pcc(z_out.double()[pair], ref_z[pair]), 6),
-            "z_dtype": str(mod.pair_dtype(mod.masks_for(pad_mask, dev))),
+            "z_dtype": str(zd),
+            # what tests/test_rfd4_trunk_parity.py grades after the floor fix: a bfp8 z stream against a bfp8 floor
+            "z_floor_matched": round(f8_z_err if z8 else fl_z_err, 5),
+            "z_ratio_matched": round(z_err / max(f8_z_err if z8 else fl_z_err, 1e-4), 3),
+            "s_floor_matched": round(f8_s_err if z8 else fl_s_err, 5),
+            "s_ratio_matched": round(s_err / max(f8_s_err if z8 else fl_s_err, 1e-4), 3),
+            "floor_factor": 3.0,
         })
         del mod
 
