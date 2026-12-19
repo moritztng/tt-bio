@@ -7,7 +7,9 @@ device execution with host dispatch gone. This prices the step's own parts: each
 with the block's real weights, warm, synchronised, and reported in ms, GB/s (weights + activations) and
 TFLOP/s beside a straight `clone` copy line measured on the same card.
 
-Read it as: SUM(per-op isolated) x 24 blocks against the measured 9.43 ms step. A sum near the step
+Read it as: SUM(per-op isolated) x 24 blocks against a step measured in the SAME pass -- never a
+constant pasted from an older one. The 9.43 ms this line used to name was pass 21's; on 12-19 the
+traced sampler is 4.284 s / 200 = 21.4 ms a step. A sum near the step
 means the ops are the step and the only lever is fewer/cheaper ops; a sum well under it means the gap
 is per-op overhead inside the rollout, which a different program config or a wider batch can reach.
 
@@ -171,7 +173,8 @@ def main():
     a.out.parent.mkdir(parents=True, exist_ok=True)
     a.out.write_text(json.dumps(out_json, indent=1))
     print(f"\nper block linears {lin_ms:.4f} ms; x{out_json['n_blocks']} blocks = "
-          f"{out_json['per_step_linear_ms']:.3f} ms a step, against a measured 9.43 ms step (fast)")
+          f"{out_json['per_step_linear_ms']:.3f} ms a step, against the step measured by the "
+          f"CALLER (roofall1219 12-19: sampler 4.284 s / 200 = 21.4 ms a step, fast, 512 tok, 1350 MHz)")
     print(f"WROTE {a.out}")
 
 
