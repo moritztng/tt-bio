@@ -624,7 +624,7 @@ class AdaptiveNorm(_TokLinMixin, Module):
         """True when a call with these arguments runs the fused adaln program, the only path that can
         apply the second RMSNorm (`post_rms`). The attention folds `node_norm.weight` into `qkvg_w` and
         skips its own norm on exactly this predicate, so a declined shape keeps the norm."""
-        if packed_gb is None or mask is not None:
+        if packed_gb is None or mask is not None or ops.taping():
             return False
         from .. import rms_adaln as _RA
         all_ad_g, all_ad_b, _, _, col_off = packed_gb
@@ -642,6 +642,8 @@ class AdaptiveNorm(_TokLinMixin, Module):
             )
             if out is not None:
                 return _mul_mask(out, mask)
+        if post_rms:
+            raise RuntimeError("rms_adaln_bcast_sep declined a post_rms call will_post_rms accepted")
         ckc = self.compute_kernel_config
         own = cn is None
         if own:
