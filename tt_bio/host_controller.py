@@ -389,6 +389,11 @@ class ControllerStore:
                 "j.worker_id = w.worker_id AND j.status = 'running' AND j.lease_until >= ?)",
                 (worker_id, now - IDLE_WARM_S, now))}
             rows = [r for r in rows if not (cold(r) and hashes[r["run_id"]] in idle_warm)]
+            # A lookahead lease (a worker asking for its NEXT job while its chip folds this one)
+            # names the run whose model it holds: a job of another run could not be prepared
+            # with that model's config, and would wait on a reload behind this fold for nothing.
+            if payload.get("run_id"):
+                rows = [r for r in rows if r["run_id"] == payload["run_id"]]
             if not rows:
                 return {"jobs": [], "lease_s": self.lease_s}
             # Pick by, in order: (1) fairness — the owner using the fewest devices
@@ -848,12 +853,14 @@ class ControllerClient:
         return self._request("POST", "/runs", payload)
 
     def lease(self, worker: dict[str, Any], batch_size: int, wait: float = 0.0,
-              finishing=()) -> dict[str, Any]:
+              finishing=(), run_id: str | None = None) -> dict[str, Any]:
         """Lease work. With ``wait`` the controller holds an empty answer that long, or
-        until a run is created."""
+        until a run is created. ``run_id`` takes only that run's jobs."""
         payload = {"worker": worker, "batch_size": batch_size, **({"wait_s": wait} if wait else {})}
         if finishing:
             payload["finishing"] = list(finishing)
+        if run_id:
+            payload["run_id"] = run_id
         return self._request("POST", "/lease", payload)
 
     def event(self, run_id: str, worker_id: str, event: dict[str, Any]) -> None:

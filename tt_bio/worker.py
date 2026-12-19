@@ -1013,6 +1013,16 @@ def _rng_state_preserved():
         torch.random.set_rng_state(states[2])
 
 
+def of3_prefetch_threads() -> int:
+    """Cores the prefetch child may take. It is hidden behind a whole fold, so it needs few, and
+    every core it takes is one the folding process is not dispatching on."""
+    try:
+        n = int(os.environ.get("TT_BIO_OF3_PREFETCH_THREADS", "4"))
+    except ValueError:
+        n = 4
+    return max(1, n)
+
+
 @dataclass
 class OpenFold3HostInputs:
     """Everything `OpenFold3.fold` needs that is computed on the host, plus what reading the
@@ -1031,7 +1041,7 @@ class OpenFold3HostInputs:
 
 
 def openfold3_host_inputs(path: Path, cfg: dict[str, Any], *, model_name: str = "openfold3",
-                          levers: tuple = ()) -> "OpenFold3HostInputs":
+                          levers: tuple = (), quiet: bool = False) -> "OpenFold3HostInputs":
     """Query -> MSA -> features -> block aux, template slots and relpos.
 
     Lifted verbatim out of `_WorkerState._predict_openfold3_one`, which now calls it, so the
@@ -1147,7 +1157,7 @@ def openfold3_host_inputs(path: Path, cfg: dict[str, Any], *, model_name: str = 
     # IndexError. Relink it under the canonical name first; bytes unchanged.
     of3_query = normalize_openfold3_msa_paths(
         of3_query, msa_dir, openbind=(model == "openbind"))
-    if want_msa:
+    if want_msa and not quiet:   # a prefetch runs beside ANOTHER job's fold: its stages are not that job's
         report_progress("msa")
     of3_query = resolve_openfold3_msas(
         of3_query, msa_dir, target_id=path.stem,
@@ -1188,7 +1198,8 @@ def openfold3_host_inputs(path: Path, cfg: dict[str, Any], *, model_name: str = 
     if not any(c.main_msa_file_paths for c in of3_query.chains):
         of3_query.use_msas = False
         of3_query.use_main_msas = False
-    report_progress("prep")
+    if not quiet:
+        report_progress("prep")
     if tmpl_map:
         _prefetch_template_structures(
             tmpl_map, Path(cfg["template_structures"]))
@@ -1218,7 +1229,7 @@ def openfold3_host_inputs(path: Path, cfg: dict[str, Any], *, model_name: str = 
 
 def openfold3_device_fold(model, host: "OpenFold3HostInputs", *, sampling_steps: int,
                           diffusion_samples: int = 1, distogram: bool = False,
-                          progress_fn=None, max_parallel_samples=None):
+                          progress_fn=None, max_parallel_samples=None, after_draws=None):
     """The device half: input atom encoder, ref-atom embedding, then the fold.
 
     Lifted out of `_WorkerState._predict_openfold3_one` alongside `openfold3_host_inputs`, so
@@ -1299,6 +1310,7 @@ def openfold3_device_fold(model, host: "OpenFold3HostInputs", *, sampling_steps:
         relpos=host.relpos, token_bonds=host.features["token_bonds"],
         token_mask=host.features["token_mask"], dm_aux_host=dm_aux_host,
         n_atom=host.aux["n_atom"], n_token=host.aux["n_token"],
+        after_draws=after_draws,
         no_rollout_steps=int(sampling_steps), seed=int(host.seed),
         no_samples=int(diffusion_samples), confidence_aux_host=confidence_aux,
         progress_fn=progress_fn, max_parallel_samples=max_parallel_samples,
@@ -1321,6 +1333,11 @@ class _WorkerState:
         self.pfn = None  # progress callback (rebound per run)
         self._ccd = self._tokenizer = self._featurizer = self._mol_dir = None  # Boltz-2, cached
         self._heads: tuple[tuple, dict] = ((), {})  # --head specs and their loaded callables
+        # OpenFold3's lookahead: the job loop sets `lease_ahead` before each job; the fold calls
+        # it after its draws, on a thread, and hands any job it gets to the prefetch child.
+        self.lease_ahead = None
+        self._ahead: tuple | None = None   # (thread, [lease]) of the lookahead in flight
+        self._of3_pool = None              # tt_bio.of3_prefetch.HostPrefetch, built on first use
         if accelerator == "gpu" and torch.cuda.is_available():
             self.torch_device = torch.device("cuda:0")
         else:
@@ -1334,6 +1351,9 @@ class _WorkerState:
         return self.model is not None and self.config_hash == run_config_hash(cfg)
 
     def reset(self) -> None:
+        if self._of3_pool is not None:
+            self._of3_pool.close()
+        self._of3_pool = None
         self.model = None
         self.aff_model = None
         self.prepare = None
@@ -2444,6 +2464,57 @@ class _WorkerState:
         }
         return metrics, None, {"record": types.SimpleNamespace(affinity=False)}
 
+    def _lease_and_prefetch_openfold3(self, cfg: dict[str, Any]) -> None:
+        """Lease this chip's next job while it folds this one, and featurise it in the child.
+
+        Called by the fold after its draws. The lease and the staging run on a thread, so the fold's
+        dispatch never waits on the controller; `collect_ahead` joins it before the loop leases again.
+        The child (`tt_bio.of3_prefetch`) owns its own GIL and interpreter, so its featurisation
+        neither serialises with the fold's op dispatch nor touches this process's RNG.
+        """
+        lease_ahead, self.lease_ahead = self.lease_ahead, None
+        if lease_ahead is None or self._ahead is not None:
+            return
+        import threading
+
+        box: list = []
+
+        def run():
+            try:
+                lease = lease_ahead()
+            except Exception:
+                return
+            box.append(lease)
+            jobs = lease.get("jobs") or []
+            if not jobs or lease.get("run_id") != getattr(self, "run_id", None):
+                return                      # held and run next, but another run's model prepares it
+            job = jobs[0]
+            if self._of3_pool is None:
+                from tt_bio.of3_prefetch import HostPrefetch
+
+                self._of3_pool = HostPrefetch(threads=of3_prefetch_threads())
+            try:
+                # Staged under the name the job's own staging uses: the MSA stage keys on the stem.
+                d = Path(tempfile.mkdtemp(prefix=f"tt-bio-pre-{job['id']}-"))
+                path = stage_input(job, d / (job.get("name") or f"{job['id']}.yaml"))
+                self._of3_pool.submit(job["id"], path, dict(cfg, job_id=job["id"]),
+                                      levers=tuple(getattr(self.model, "_levers", ())))
+            except Exception:
+                traceback.print_exc()       # the job featurises itself when its turn comes
+
+        t = threading.Thread(target=run, name="of3-lookahead", daemon=True)
+        self._ahead = (t, box)
+        t.start()
+
+    def collect_ahead(self) -> dict | None:
+        """The lease the lookahead got, if one ran; waits for it to return."""
+        if self._ahead is None:
+            return None
+        t, box = self._ahead
+        self._ahead = None
+        t.join()
+        return box[0] if box and box[0].get("jobs") else None
+
     def _predict_openfold3_one(self, path: Path, cfg: dict[str, Any]):
         """OpenFold3 fold: sequence(s) -> per-chain MSA -> fixture-free on-device fold
         (host featurization + device glue/trunk/diffusion/confidence) -> structure.
@@ -2456,8 +2527,12 @@ class _WorkerState:
 
         from tt_bio.esmfold2 import report_progress
 
-        host = openfold3_host_inputs(path, cfg, model_name=cfg.get("model", "openfold3"),
-                                     levers=tuple(getattr(self.model, "_levers", ())))
+        host = None
+        if self._of3_pool is not None and cfg.get("job_id"):
+            host = self._of3_pool.take(cfg["job_id"])
+        if host is None:
+            host = openfold3_host_inputs(path, cfg, model_name=cfg.get("model", "openfold3"),
+                                         levers=tuple(getattr(self.model, "_levers", ())))
         chains, of3_query, features = host.chains, host.of3_query, host.features
         msa_feat = host.msa_feat
 
@@ -2466,7 +2541,8 @@ class _WorkerState:
             self.model, host, sampling_steps=int(cfg["sampling_steps"]),
             diffusion_samples=n_sample, distogram=bool(cfg.get("write_pae")),
             progress_fn=report_progress,
-            max_parallel_samples=cfg.get("max_parallel_samples"))
+            max_parallel_samples=cfg.get("max_parallel_samples"),
+            after_draws=lambda: self._lease_and_prefetch_openfold3(cfg))
 
         confs = result.confidence
         order = sorted(range(len(confs)),
@@ -2851,6 +2927,7 @@ def run_worker_loop(
             # fleet self-healing — a worker reconnects on its own when the
             # controller comes back, with no manual restart.
             asked = time.monotonic()
+            lease = state.collect_ahead()   # leased during the last fold (OpenFold3's lookahead)
             try:
                 # Tell the scheduler which model we already have resident so it
                 # can keep us on it (affinity) and avoid a reload.
@@ -2861,8 +2938,9 @@ def run_worker_loop(
                 worker_info["warm"] = state.config_hash or _RFD4_ENGINE[0]
                 # The controller holds an empty answer until work arrives, so a job
                 # starts when it is submitted, not at this loop's next turn.
-                lease = client.lease(worker_info, batch_size=1, wait=LONG_POLL_S,
-                                     finishing=[pending[0]] if pending else ())
+                if lease is None:
+                    lease = client.lease(worker_info, batch_size=1, wait=LONG_POLL_S,
+                                         finishing=[pending[0]] if pending else ())
             except Exception:
                 lease = {}
             jobs = lease.get("jobs") or []
@@ -2958,6 +3036,12 @@ def run_worker_loop(
                 # finally: a finally runs before the exception reaches the handler
                 # below, which would hide the very case this exists to catch.
                 inflight = job
+                # OpenFold3 leases its next job during this fold (after the draws), naming this job
+                # and any still finishing so the controller does not take them back. Only this
+                # run's jobs, and `idle_warm` already leaves a job to an idle chip holding its weights.
+                state.lease_ahead = partial(
+                    client.lease, dict(worker_info), batch_size=1,
+                    finishing=[job["id"], *([pending[0]] if pending else [])], run_id=run_id)
                 settle = _execute_job(state, job, cfg, run_id, client, worker_id, meta, leased_at)
                 drain()                        # at most one finish in flight
                 if host_finish:
