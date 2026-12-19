@@ -358,16 +358,25 @@ _TOK_MIN_MM_BH = {
     (8, 24): (4, 4, 4, 2, 2, True),     # scale (256 -> 768) fallback
     (8, 48): (4, 4, 6, 2, 2, True),     # adaln_pk (256 -> 1536) fallback
 }
-# The BH table buys two separable things. Re-blocking is the big half (`(24, 12)` 312 -> 82 us) and
-# does not touch the arithmetic. Destination accumulation in f16 is the other half, and only two
-# entries newly take it: `(24, 12)`, which WH never ran through `minimal_matmul` at all, and
-# `(24, 24)`, where WH measured f32 accumulation as the FASTER choice anyway. Grade 2 graded the two
-# halves together at 128 and failed on `Rg`, so this variant keeps each shape on the accumulation
-# precision today's default already uses, and runs fp32 for a shape WH never ran.
+# Grade 2 failed `Rg` at 128 with the BH table on, so the question became what survives when every
+# shape keeps the accumulation precision today's default already uses. That is not the BH table with
+# one field flipped: DEST holds half as many tiles under fp32 accumulation, so the f16 blocks are
+# not even legal there, and Run 9's micro measured the fp32 candidates separately. Only two shapes
+# are faster than the default under fp32 accumulation, and the rest fall back to the WH table:
+#   (24, 12)  108.3 us vs 312 us `ops.linear` -- WH never routed this shape through minimal_matmul
+#   (24, 96)  320.2 us vs 339.2 us WH blocks
+#   (96, 24)  382.1 us vs 273.6 us WH blocks -> WH wins, no entry
+#   (24, 24)  the WH blocks ARE the fastest fp32 config (112.3 us) -> no entry
+#   (24, 192) every fp32 candidate failed to build at nb=16 -> no entry, WH keeps it
+# Worth about `-9.6 ms/step` at 128 (`~1.1 %`), all of it from `(24, 12)`.
 _TOK_MIN_MM_BH_KEEPACC = {
-    k: v[:5] + (bool(_TOK_MIN_MM_WH.get(k, (0, 0, 0, 0, 0, False))[5]),)
-    for k, v in _TOK_MIN_MM_BH.items()
+    (24, 12): (8, 12, 1, 4, 1, False),   # PairUpdate pi/pj (768 -> 384): 108.3 us vs 312 us
+    (24, 96): (8, 12, 8, 2, 2, False),   # qkvg_3072: 320.2 us vs 339.2 us
 }
+
+#: What `TT_BIO_TOK_MIN_MM_BH_KEEPACC` actually dispatches on: WH blocks plus the measured
+#: fp32-accumulation overrides above.
+_TOK_MIN_MM_BH_KEEPACC_TBL = {**_TOK_MIN_MM_WH, **_TOK_MIN_MM_BH_KEEPACC}
 
 _TOK_MIN_MM_USE_BH = env_flag("TT_BIO_TOK_MIN_MM_BH", False)
 #: Use the BH blocks without the f16-accumulation half (see `_TOK_MIN_MM_BH_KEEPACC`).
@@ -425,7 +434,8 @@ def _tok_min_mm_linear(mod, x, w, bias=None, dtype=None, **kw):
     g = dev.compute_with_storage_grid_size()
     gx, gy = int(g.x), int(g.y)
     if _TOK_MIN_MM_USE_BH and gx * gy > 80:
-        tbl = _TOK_MIN_MM_BH_KEEPACC if _TOK_MIN_MM_BH_KEEPACC_ON else _TOK_MIN_MM_BH
+        # keepacc overrides only the shapes it measured faster; the rest keep the WH blocks.
+        tbl = _TOK_MIN_MM_BH_KEEPACC_TBL if _TOK_MIN_MM_BH_KEEPACC_ON else _TOK_MIN_MM_BH
     else:
         tbl = _TOK_MIN_MM_WH
     spec = tbl.get((kt, nt))
