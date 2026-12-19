@@ -43,13 +43,14 @@ echo "$(stamp) === Run 11 start host=$(hostname) card=$CARD load=$(cut -d' ' -f1
 if [ ! -f "$OUT/probe_bmm_wc.json" ]; then
   echo "$(stamp) [Part A] probe_bmm_wc.py"
   timeout -s INT -k 60 900 "$PY" "$ROOT/perf/rfd4/g2small/probe_bmm_wc.py" \
-    --weights "$W" --out "$OUT/probe_bmm_wc.json"
+    --weights "$W" --out "$OUT/probe_bmm_wc.json" || echo "$(stamp) [Part A] WARN rc=$?, Part B uses fallback configs"
 fi
 
 # Extract winning wc configs (fallback 4,2 and 2,2) and whether OR_WFL helped
 read -r WC128 WC256 WFL < <("$PY" -c "
-import json
-d = json.load(open('$OUT/probe_bmm_wc.json'))
+import json, os
+p = '$OUT/probe_bmm_wc.json'
+d = json.load(open(p)) if os.path.exists(p) else {}
 w128 = d.get('best_wc_128', [4, 2])
 w256 = d.get('best_wc_256', [2, 2])
 orr = d.get('outer_residual_128_b64', {})
