@@ -9,6 +9,7 @@
 # (fully warm) is read. Both arms are read over the SAME six folds: rate.py's own rate_s drops job 1
 # at width 1 but keeps all six at width 6, so the scorer sums pass-2 folds instead.
 # Nothing from wk/bxf-of3 is armed: this measures what a user gets, not what is proposed.
+# Each leg takes benchlock itself, so the lane never holds the box-wide lock while it waits for its booking.
 set -u
 exec 9>/tmp/bxf-of3-composite.lock
 flock -n 9 || { echo "another copy holds the composite lane"; exit 0; }
@@ -33,10 +34,14 @@ leg() {  # <mode fast|normal> <tag> <arm A|B> <width>
   name=$mode-$tag
   mkdir -p "$cache"
   echo "$(date -u +%FT%TZ) start $name arm=$arm sha=$sha width=$w load=$(cut -d' ' -f1-3 /proc/loadavg)" >> "$L"
-  TT_METAL_CACHE=$cache timeout 3000 "$PY" "$WT/perf/bxf_of3/rate.py" --tree "$TREES/$sha" \
-    --data /home/ttuser/spd-data $f --width "$w" --passes 2 --samples 1 --inputs "$T" \
-    --out "$OUT/$name.json" > "$OUT/$name.out" 2>&1
-  rc=$?
+  for try in 1 2 3; do  # a foreign device open is waited out, never scored as a leg
+    TT_METAL_CACHE=$cache /home/ttuser/.coworker/scripts/benchlock.sh bxf-of3-composite -- timeout 3000 "$PY" "$WT/perf/bxf_of3/rate.py" --tree "$TREES/$sha" \
+      --data /home/ttuser/spd-data $f --width "$w" --passes 2 --samples 1 --inputs "$T" \
+      --out "$OUT/$name.json" > "$OUT/$name.out" 2>&1
+    rc=$?
+    grep -q DeviceInUseError "$OUT/$name.out" || break
+    echo "$(date -u +%FT%TZ) $name try $try: card busy, $(grep -o 'in use by [^ ]*' "$OUT/$name.out" | head -1)" >> "$L"
+  done
   n=$("$PY" - "$OUT/$name.json" <<'PYEOF'
 import json,sys
 try:
@@ -48,6 +53,19 @@ PYEOF
 )
   echo "$(date -u +%FT%TZ) end $name rc=$rc records=$n" >> "$L"
 }
+
+# Book the card through the box arbiter first. The 12-19 02:42Z run skipped this, so the SPD feed took
+# card 0 between two legs (02:54Z) and every later arm-A leg died on DeviceInUseError. Re-running `add`
+# each minute only moves the start earlier, and the feed starts nothing that would cross the window.
+BOOK="python3 /home/ttuser/spd/feed/book.py"
+while :; do
+  start=$($BOOK add bxf-of3-composite "$CARD" 4800 --note "of3 composite A/B/B/A" | cut -d' ' -f1)
+  [ -n "$start" ] && [ "$start" -le "$(date +%s)" ] && break
+  echo "$(date -u +%FT%TZ) waiting for the card $CARD booking, starts $(date -u -d @"${start:-0}" +%TZ)" >> "$L"
+  sleep 60
+done
+trap '$BOOK rm bxf-of3-composite >/dev/null 2>&1' EXIT
+echo "$(date -u +%FT%TZ) booked card $CARD" >> "$L"
 
 for mode in fast normal; do
   leg "$mode" a1 A 1
