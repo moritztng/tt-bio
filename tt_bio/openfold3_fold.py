@@ -901,6 +901,7 @@ class OpenFold3(Module):
         # form), max_parallel_samples per diffusion-module call.
         rollouts = [self._gen_rollout(noise_schedule, n_atom, seed + k) for k in range(no_samples)]
         _, _, _, _, t_l, c_tau_l = rollouts[0]
+        ft = self._ft          # the trunk carve took the binding with it; fold() still uploads here
         xl_init_devs = [ft(r[0].unsqueeze(0)) for r in rollouts]
         if max_parallel_samples is None:
             max_parallel_samples = DEFAULT_MAX_PARALLEL_SAMPLES
