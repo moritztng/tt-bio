@@ -917,10 +917,12 @@ def _conf_list(conf):
 
 
 def _finishes_on_host(cfg: dict[str, Any]) -> bool:
-    """Whether ``fold_one``'s ``finish`` for this run is host work only (OpenDDE, OpenDDE v2, Protenix), so the
-    worker loop may write job N's outputs on its finisher thread while the chip folds job N+1. Boltz-2's
-    affinity leg runs on the chip after the structure, so it and every other model finish in line."""
-    return cfg.get("model") in ("opendde", "opendde-abag", "opendde-v2", *_protenix_family())
+    """Whether ``fold_one``'s ``finish`` for this run is host work only (OpenDDE, OpenDDE v2, Protenix,
+    OpenFold3), so the worker loop may write job N's outputs on its finisher thread while the chip folds
+    job N+1. Boltz-2's affinity leg runs on the chip after the structure, so it and every other model
+    finish in line."""
+    return cfg.get("model") in ("opendde", "opendde-abag", "opendde-v2",
+                                *_protenix_family(), *_of3_family())
 
 
 def _trace_default(flag) -> bool:
@@ -1678,6 +1680,8 @@ class _WorkerState:
             return self._fold_opendde(path, cfg)
         if cfg.get("model") in _protenix_family():
             return self._fold_protenix(path, cfg)
+        if cfg.get("model") in _of3_family():
+            return self._fold_openfold3(path, cfg)
         result = self._predict_other_one(path, cfg)
         return lambda: result
 
@@ -2530,6 +2534,13 @@ class _WorkerState:
         with query.background_build():
             return self._openfold3_inputs(path, cfg, block_bucket=block_bucket)
 
+    def _fold_openfold3(self, path: Path, cfg: dict[str, Any]):
+        """OpenFold3's fold, returning its ``finish``. The fold ends with every sample's
+        coordinates and confidence on the host, so writing the structures, the metrics and any
+        PAE export touches no device and the worker loop runs it beside the next job's fold."""
+        host, result = self._fold_openfold3_device(path, cfg)
+        return lambda: self._openfold3_emit(path, cfg, host, result)
+
     def _predict_openfold3_one(self, path: Path, cfg: dict[str, Any]):
         """OpenFold3 fold: sequence(s) -> per-chain MSA -> fixture-free on-device fold
         (host featurization + device glue/trunk/diffusion/confidence) -> structure.
@@ -2538,8 +2549,15 @@ class _WorkerState:
         Polymer chains only (protein/RNA/DNA). Templates are opt-in per protein chain
         via the YAML `templates:` key (precomputed alignment npz, the format the
         upstream benchmark cache ships); there is no template SEARCH."""
-        import types
+        return self._openfold3_emit(path, cfg, *self._fold_openfold3_device(path, cfg))
 
+    def _fold_openfold3_device(self, path: Path, cfg: dict[str, Any]):
+        """One target's host inputs and its fold, as (host, result).
+
+        The inputs come from the job loop's prefetch when it started one for this job id, and
+        are built here when it did not or when the prefetch raised -- so a failed prefetch costs
+        this job its featurization time and never its correctness.
+        """
         from tt_bio.esmfold2 import report_progress
 
         ready = self._of3_ready.pop(cfg.get("job_id"), None)
@@ -2557,7 +2575,7 @@ class _WorkerState:
             distogram=bool(cfg.get("write_pae")), progress_fn=report_progress,
             max_parallel_samples=cfg.get("max_parallel_samples"),
             after_draws=lambda: self._prefetch_openfold3(cfg))
-        return self._openfold3_emit(path, cfg, host, result)
+        return host, result
 
     def _openfold3_inputs(self, path: Path, cfg: dict[str, Any], *, block_bucket=None):
         """One target's host half: MSA stage, featurisation, templates. No card."""

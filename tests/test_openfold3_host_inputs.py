@@ -59,27 +59,38 @@ def test_it_carries_everything_the_device_half_is_handed(host_inputs):
         assert key in host_inputs.features, key
 
 
-def test_the_full_pae_never_needed_a_file(host_inputs):
-    """The oracle reads confidence off the fold result in memory. `write_pae` only mirrors it to
-    disk, so an oracle does not need a per-candidate file round trip."""
+def _serving_path_source() -> str:
+    """The OpenFold3 serving path as source text.
+
+    It is several methods, not one: the host half, the device half and the emit half are
+    separate so the oracle and the service can share them, and the fold/finish split lets the
+    worker loop write one job's outputs while the chip folds the next. These guards are about
+    what the path as a whole does, so they read all of it -- naming one method made them fail
+    on the split itself rather than on the behaviour they exist to protect.
+    """
     import inspect
 
     from tt_bio.worker import _WorkerState
 
-    src = inspect.getsource(_WorkerState._predict_openfold3_one)
+    return "".join(inspect.getsource(f) for f in (
+        _WorkerState._fold_openfold3, _WorkerState._predict_openfold3_one,
+        _WorkerState._fold_openfold3_device, _WorkerState._openfold3_inputs,
+        _WorkerState._openfold3_emit))
+
+
+def test_the_full_pae_never_needed_a_file(host_inputs):
+    """The oracle reads confidence off the fold result in memory. `write_pae` only mirrors it to
+    disk, so an oracle does not need a per-candidate file round trip."""
+    src = _serving_path_source()
     assert "result.confidence" in src
     assert 'confs[order[0]]' in src
 
 
 def test_the_serving_path_goes_through_both_extracted_callables():
-    """If a future edit inlines either half back into the method, the oracle and the service
+    """If a future edit inlines either half back into the path, the oracle and the service
     start drifting silently. Cheaper to fail here."""
-    import inspect
-
-    from tt_bio.worker import _WorkerState
-
-    src = inspect.getsource(_WorkerState._predict_openfold3_one)
+    src = _serving_path_source()
     assert "openfold3_host_inputs(" in src
     assert "openfold3_device_fold(" in src
-    assert "build_openfold3_features(" not in src      # the host half left the method
+    assert "build_openfold3_features(" not in src      # the host half left the path
     assert "run_input_atom_encoder(" not in src        # so did the device half
