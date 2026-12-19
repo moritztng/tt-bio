@@ -1252,6 +1252,10 @@ inside the attention kernel instead of 21 separate programs a call; the 252 per-
 32 designs a side), and 128-token designs at batch 8 save 0.13 s each. The model does the same 60 steps and 180 trunk
 passes; the designed chain moves and the binder grade passes. Tracing the step was measured and does not help: host
 dispatch is already hidden behind device work, so a captured trace only adds its input copy.
+On Wormhole, in both modes, a design whose token count is padded up to its bucket keeps the pair stream in
+block-fp8, as a design that fills its bucket exactly already did (`mask_at_mix_z8`). Four 336-token designs in the
+352 bucket go from 16.47 to 15.68 s each on one chip at 1000 MHz (1.050x, counterbalanced same-chip ABBA, 32 designs
+a side); the designed chain moves 5.5 A median against a 28.0 A seed-to-seed spread and the binder grade passes.
 On Wormhole, when several designs run as one batch, the triangle multiplication's output kernel reads the
 contraction in its channel-major order and puts it back in channel-last order itself, so the separate move program
 is gone (`trimul_t2pk`, both modes). It applies when the batch's pair rows spread evenly over the cores and fit in

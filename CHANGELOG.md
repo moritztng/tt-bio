@@ -6,6 +6,14 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
 ## [Unreleased]
 
 ### Changed
+- **RFD4 designs are faster on Wormhole whenever the token count is padded to its bucket.** A padded call now
+  carries the same block-fp8 pair stream an unpadded one already had (`mask_at_mix_z8`, which `--fast` already
+  carried and normal now takes too). Four 336-token designs in the 352 bucket take 15.68 s each instead of 16.47
+  on one Wormhole Galaxy chip at 1000 MHz (-4.8 %, 1.050x, counterbalanced ABBA, 32 designs a side). On those
+  32 binder designs the designed chain moves 5.50 A median against a 28.04 A seed-to-seed spread (32/32 under),
+  radius of gyration KS p is 0.967, and clashes, bond outliers and diversity are unchanged.
+  `TT_BIO_LEVERS=-mask_at_mix_z8` puts a padded call back on the bf16 pair stream. Blackhole and RFD4 training are
+  unchanged.
 - **RFD4 designs are faster on Wormhole.** The triangle multiplication's input projections run at lower matmul
   fidelity with the LayerNorm held at the highest, its LayerNorm scale is folded into those projection weights in
   float64 on the host (so the kernel drops two buffers, their reads and a per-row multiply and add), and the
