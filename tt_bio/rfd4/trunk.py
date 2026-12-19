@@ -547,6 +547,19 @@ class AdaptiveNorm(_TokLinMixin, Module):
                                             dtype=wd)
             self.beta_w = self.torch_to_tt("to_beta.weight", transform=lambda m: (m.float() * w).t(), dtype=wd)
 
+    def will_post_rms(self, x, mask, packed_gb) -> bool:
+        """True when this call's fused adaln program will really run its second RMSNorm.
+
+        The caller folds `node_norm.weight` into `qkvg_w` and then skips the norm in the attention
+        block, so the two decisions must come from one predicate: every other path here leaves `x`
+        un-normalised, and deciding on `packed_gb is not None` alone drops the norm outright on any
+        shape or dtype the fused program declines."""
+        if packed_gb is None or mask is not None:
+            return False
+        from .. import rms_adaln as _RA
+        all_ad_g, all_ad_b, _, _, col_off = packed_gb
+        return _RA.eligible_fwd_bcast_sep(x, all_ad_g, all_ad_b, col_off=col_off)
+
     def __call__(self, x, cond, mask, cn=None, *, packed_gb=None, post_rms: bool = False):
         """`cn` is rms0(cond) when the caller already has it."""
         if packed_gb is not None:
@@ -1140,7 +1153,8 @@ class AttnADALN(Module):
                  *, residual=None, res_dtype=None, low_dtype=None, attn_mask=None,
                  packed_gb=None, packed_g=None):
         """`cn` and `bias` are the trunk's per-pass shares (see `TrunkBlock`)."""
-        fuse_nn = bool(getattr(self.mha, "_node_norm_folded", False) and packed_gb is not None and mask is None)
+        fuse_nn = bool(getattr(self.mha, "_node_norm_folded", False)
+                       and self.adaln.will_post_rms(x, mask, packed_gb))
         h = self.adaln(x, cond, mask, cn, packed_gb=packed_gb, post_rms=fuse_nn)
         if _tok_fuse("tok_out_mm_gres") and packed_g is not None and mask is None and residual is not None:
             gated = self.mha(h, z, pair_bias_mask, bias, attn_mask=attn_mask,
