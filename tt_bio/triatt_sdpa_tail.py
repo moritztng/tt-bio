@@ -47,6 +47,7 @@ K_BUF_OVERRIDE = 0
 Q_CHUNK_OVERRIDE = 0
 # Bit-exact Blackhole switches for sdpa_tail (0/False reverts to legacy sdpa_standard / unsplit writer)
 ALIGN1_PLAIN = True
+PACK_ODD_EDGE = True
 QK_SEED_SRCB = 4
 SUBEXP_SPLIT = 0
 SUBEXP_XSGATE = True
@@ -126,10 +127,20 @@ def core_groups(grid: tuple[int, int], H: int = 16) -> list[list[tuple[int, int]
     if H == 4:
         if gx < 2 or gy < 2:
             return []
-        return [
+        groups = [
             [(2 * g + lane, 2 * ry + r) for r in range(2) for lane in range(2)]
             for ry in range(gy // 2) for g in range(gx // 2)
         ]
+        # Pack leftover odd column / row as 1x4 / 4x1 groups (1-hop pair, 2-hop ring):
+        # 11x10: 25->27 groups (batch_pf 12->13), 13x10: 30->32 (batch_pf 15->16, 512/16=32 exact), 8x9: 16->18 (72/72).
+        if PACK_ODD_EDGE:
+            if gx % 2 == 1 and gy >= 4:
+                for ry in range(gy // 4):
+                    groups.append([(gx - 1, 4 * ry + r * 2 + lane) for r in range(2) for lane in range(2)])
+            if gy % 2 == 1 and gx >= 4:
+                for rx in range(gx // 4):
+                    groups.append([(4 * rx + r * 2 + lane, gy - 1) for r in range(2) for lane in range(2)])
+        return groups
     if H in (10, 14):
         ring = H // 2
         if gx < 2 or gy < ring:
@@ -597,7 +608,7 @@ def sdpa_tail(q, k, v, mask, g, wo, z_in, z_out, scale: float,
            int(TAIL_STREAMING), int(SUBEXP_MATH_TILES),
            int(ZT_NCRISC_TILES), bool(ZIN_PREFETCH), int(READ_PACE),
            bool(ZT_VAR_BLK), bool(ZIN_EARLY), bool(KV_TRID),
-           bool(EXP_CONT), int(FAST_RECIP), struct.pack("f", float(scale)))
+           bool(EXP_CONT), int(FAST_RECIP), bool(PACK_ODD_EDGE), struct.pack("f", float(scale)))
     if key not in _CACHE:
         _CACHE[key] = _build(q.device(), q, k, v, mask, g, wo, z_in, z_out, scale, rows, out_t, ckc, grid)
     e = _CACHE[key]

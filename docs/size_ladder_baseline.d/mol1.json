@@ -15,28 +15,28 @@
   ],
   "cards": {
     "p150a": {
-      "recorded": "2026-12-11",
+      "recorded": "2026-12-19",
       "host": "tt-quietbox",
-      "commit": "f50e00260",
+      "commit": "def92c2ca",
       "host_threads": 8,
       "models": {
         "mol1": {
           "grid": "11x10",
-          "recorded": "2026-12-11",
+          "recorded": "2026-12-19",
           "host": "tt-quietbox",
-          "commit": "f50e00260",
+          "commit": "def92c2ca",
           "host_threads": 8,
           "runtime_s": {
-            "256": 25.1,
-            "512": 55.3,
-            "640": 81.1,
-            "768": 114.6,
-            "896": 161.2,
-            "1024": 200.7,
-            "1152": 293.6,
-            "1280": 328.6,
-            "1408": 421.0,
-            "1536": 519.5
+            "256": 23.7,
+            "512": 54.0,
+            "640": 79.7,
+            "768": 110.5,
+            "896": 200.7,
+            "1024": 196.7,
+            "1152": 273.9,
+            "1280": 365.6,
+            "1408": 410.3,
+            "1536": 511.4
           },
           "levers": {
             "256": {
@@ -3203,47 +3203,47 @@
           },
           "runtime_reps_s": {
             "256": [
-              25.0,
-              24.6,
-              25.1,
-              25.1,
-              25.4
+              24.3,
+              23.7,
+              23.7,
+              24.5,
+              23.5
             ],
             "512": [
-              55.6,
-              54.9,
-              55.2,
-              55.4,
-              55.3
+              53.8,
+              53.9,
+              54.2,
+              54.2,
+              54.0
             ],
             "640": [
-              81.1
+              79.7
             ],
             "768": [
-              114.6
+              110.5
             ],
             "896": [
-              161.2
-            ],
-            "1024": [
               200.7
             ],
+            "1024": [
+              196.7
+            ],
             "1152": [
-              293.6
+              273.9
             ],
             "1280": [
-              328.6
+              365.6
             ],
             "1408": [
-              421.0
+              410.3
             ],
             "1536": [
-              519.5
+              511.4
             ]
           },
           "aiclk": {
             "256": {
-              "card": "0",
+              "card": "2",
               "min": 800,
               "max": 1350,
               "rep_median": [
@@ -3253,10 +3253,10 @@
                 1350,
                 1350
               ],
-              "n": 43
+              "n": 40
             },
             "512": {
-              "card": "0",
+              "card": "2",
               "min": 800,
               "max": 1350,
               "rep_median": [
@@ -3266,19 +3266,19 @@
                 1350,
                 1350
               ],
-              "n": 72
+              "n": 70
             },
             "640": {
-              "card": "0",
+              "card": "2",
               "min": 800,
               "max": 1350,
               "rep_median": [
                 1350
               ],
-              "n": 20
+              "n": 19
             },
             "768": {
-              "card": "0",
+              "card": "2",
               "min": 800,
               "max": 1350,
               "rep_median": [
@@ -3287,25 +3287,25 @@
               "n": 26
             },
             "896": {
-              "card": "0",
+              "card": "2",
               "min": 800,
               "max": 1350,
               "rep_median": [
                 1350
               ],
-              "n": 36
+              "n": 48
             },
             "1024": {
-              "card": "0",
+              "card": "2",
               "min": 800,
               "max": 1350,
               "rep_median": [
-                1350
+                1343
               ],
               "n": 43
             },
             "1152": {
-              "card": "0",
+              "card": "2",
               "min": 800,
               "max": 1350,
               "rep_median": [
@@ -3314,100 +3314,100 @@
               "n": 62
             },
             "1280": {
-              "card": "0",
+              "card": "2",
               "min": 800,
-              "max": 1350,
-              "rep_median": [
-                1350
-              ],
-              "n": 73
-            },
-            "1408": {
-              "card": "0",
-              "min": 1300,
               "max": 1350,
               "rep_median": [
                 1343
               ],
-              "n": 99
+              "n": 80
+            },
+            "1408": {
+              "card": "2",
+              "min": 800,
+              "max": 1350,
+              "rep_median": [
+                1343
+              ],
+              "n": 86
             },
             "1536": {
-              "card": "0",
+              "card": "2",
               "min": 800,
               "max": 1350,
               "rep_median": [
                 1350
               ],
-              "n": 107
+              "n": 106
             }
           },
           "load": {
             "256": {
               "max": 0.35,
               "rep_median": [
-                0.35,
-                0.32,
-                0.32,
+                0.33,
+                0.31,
                 0.3,
-                0.28
+                0.26,
+                0.24
               ]
             },
             "512": {
-              "max": 0.4,
+              "max": 0.36,
               "rep_median": [
-                0.3,
-                0.36,
-                0.32,
                 0.24,
-                0.26
+                0.25,
+                0.33,
+                0.27,
+                0.28
               ]
             },
             "640": {
-              "max": 0.31,
+              "max": 0.33,
               "rep_median": [
-                0.28
+                0.23
               ]
             },
             "768": {
-              "max": 0.42,
-              "rep_median": [
-                0.34
-              ]
-            },
-            "896": {
-              "max": 0.35,
-              "rep_median": [
-                0.3
-              ]
-            },
-            "1024": {
-              "max": 0.34,
-              "rep_median": [
-                0.28
-              ]
-            },
-            "1152": {
-              "max": 0.45,
+              "max": 0.36,
               "rep_median": [
                 0.32
               ]
             },
-            "1280": {
-              "max": 0.5,
+            "896": {
+              "max": 0.6,
               "rep_median": [
-                0.28
+                0.55
+              ]
+            },
+            "1024": {
+              "max": 0.44,
+              "rep_median": [
+                0.37
+              ]
+            },
+            "1152": {
+              "max": 0.36,
+              "rep_median": [
+                0.3
+              ]
+            },
+            "1280": {
+              "max": 0.78,
+              "rep_median": [
+                0.54
               ]
             },
             "1408": {
-              "max": 0.34,
+              "max": 0.29,
               "rep_median": [
-                0.24
+                0.22
               ]
             },
             "1536": {
-              "max": 0.33,
+              "max": 0.27,
               "rep_median": [
-                0.24
+                0.18
               ]
             }
           },
@@ -3418,14 +3418,14 @@
               "n_ca": 256,
               "clash_frac": 0.0,
               "chain_break_frac": 1.0,
-              "ca_ca_median_A": 103.366,
-              "radius_of_gyration_A": 93.06,
-              "plddt_mean": 0.78275,
+              "ca_ca_median_A": 103.6537,
+              "radius_of_gyration_A": 94.25,
+              "plddt_mean": 0.780892,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 103.366 A outside [3.6, 4.0]",
+                "median CA-CA 103.654 A outside [3.6, 4.0]",
                 "100.0% of consecutive CA pairs exceed 5.0 A",
-                "radius of gyration 93.1 A outside [9.0, 45.2]"
+                "radius of gyration 94.2 A outside [9.0, 45.2]"
               ]
             },
             "512": {
@@ -3434,12 +3434,12 @@
               "n_ca": 512,
               "clash_frac": 0.0078,
               "chain_break_frac": 1.0,
-              "ca_ca_median_A": 101.6622,
-              "radius_of_gyration_A": 100.919,
-              "plddt_mean": 0.863413,
+              "ca_ca_median_A": 101.445,
+              "radius_of_gyration_A": 100.888,
+              "plddt_mean": 0.864644,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 101.662 A outside [3.6, 4.0]",
+                "median CA-CA 101.445 A outside [3.6, 4.0]",
                 "100.0% of consecutive CA pairs exceed 5.0 A",
                 "radius of gyration 100.9 A outside [11.8, 58.9]"
               ]
@@ -3448,181 +3448,183 @@
               "file": "cdk2x2_640_sample_0.cif",
               "steps": 6,
               "n_ca": 640,
-              "clash_frac": 0.0094,
+              "clash_frac": 0.0125,
               "chain_break_frac": 1.0,
-              "ca_ca_median_A": 111.1863,
-              "radius_of_gyration_A": 107.657,
-              "plddt_mean": 0.8659,
+              "ca_ca_median_A": 110.6639,
+              "radius_of_gyration_A": 108.811,
+              "plddt_mean": 0.866606,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 111.186 A outside [3.6, 4.0]",
+                "median CA-CA 110.664 A outside [3.6, 4.0]",
                 "100.0% of consecutive CA pairs exceed 5.0 A",
-                "radius of gyration 107.7 A outside [12.8, 64.1]"
+                "radius of gyration 108.8 A outside [12.8, 64.1]"
               ]
             },
             "768": {
               "file": "cdk2x2_768_sample_0.cif",
               "steps": 6,
               "n_ca": 768,
-              "clash_frac": 0.0299,
+              "clash_frac": 0.0234,
               "chain_break_frac": 1.0,
-              "ca_ca_median_A": 111.5282,
-              "radius_of_gyration_A": 104.386,
-              "plddt_mean": 0.864139,
+              "ca_ca_median_A": 112.4534,
+              "radius_of_gyration_A": 100.061,
+              "plddt_mean": 0.861876,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 111.528 A outside [3.6, 4.0]",
+                "median CA-CA 112.453 A outside [3.6, 4.0]",
                 "100.0% of consecutive CA pairs exceed 5.0 A",
-                "3.0% of CA atoms sit under 3.5 A from a non-bonded CA",
-                "radius of gyration 104.4 A outside [13.7, 68.7]"
+                "2.3% of CA atoms sit under 3.5 A from a non-bonded CA",
+                "radius of gyration 100.1 A outside [13.7, 68.7]"
               ]
             },
             "896": {
               "file": "cdk2x2_896_sample_0.cif",
               "steps": 6,
               "n_ca": 896,
-              "clash_frac": 0.0112,
+              "clash_frac": 0.0145,
               "chain_break_frac": 1.0,
-              "ca_ca_median_A": 104.5278,
-              "radius_of_gyration_A": 109.848,
-              "plddt_mean": 0.846992,
+              "ca_ca_median_A": 104.819,
+              "radius_of_gyration_A": 109.165,
+              "plddt_mean": 0.84811,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 104.528 A outside [3.6, 4.0]",
+                "median CA-CA 104.819 A outside [3.6, 4.0]",
                 "100.0% of consecutive CA pairs exceed 5.0 A",
-                "radius of gyration 109.8 A outside [14.6, 72.8]"
+                "radius of gyration 109.2 A outside [14.6, 72.8]"
               ]
             },
             "1024": {
               "file": "cdk2x2_1024_sample_0.cif",
               "steps": 6,
               "n_ca": 1024,
-              "clash_frac": 0.0195,
+              "clash_frac": 0.0098,
               "chain_break_frac": 1.0,
-              "ca_ca_median_A": 104.2469,
-              "radius_of_gyration_A": 110.512,
-              "plddt_mean": 0.84526,
+              "ca_ca_median_A": 104.517,
+              "radius_of_gyration_A": 112.761,
+              "plddt_mean": 0.84793,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 104.247 A outside [3.6, 4.0]",
+                "median CA-CA 104.517 A outside [3.6, 4.0]",
                 "100.0% of consecutive CA pairs exceed 5.0 A",
-                "radius of gyration 110.5 A outside [15.3, 76.6]"
+                "radius of gyration 112.8 A outside [15.3, 76.6]"
               ]
             },
             "1152": {
               "file": "cdk2x2_1152_sample_0.cif",
               "steps": 6,
               "n_ca": 1152,
-              "clash_frac": 0.0174,
+              "clash_frac": 0.0286,
               "chain_break_frac": 1.0,
-              "ca_ca_median_A": 104.1574,
-              "radius_of_gyration_A": 112.402,
-              "plddt_mean": 0.865255,
+              "ca_ca_median_A": 104.4988,
+              "radius_of_gyration_A": 110.1,
+              "plddt_mean": 0.864443,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 104.157 A outside [3.6, 4.0]",
+                "median CA-CA 104.499 A outside [3.6, 4.0]",
                 "100.0% of consecutive CA pairs exceed 5.0 A",
-                "radius of gyration 112.4 A outside [16.0, 80.1]"
+                "2.9% of CA atoms sit under 3.5 A from a non-bonded CA",
+                "radius of gyration 110.1 A outside [16.0, 80.1]"
               ]
             },
             "1280": {
               "file": "cdk2x2_1280_sample_0.cif",
               "steps": 6,
               "n_ca": 1280,
-              "clash_frac": 0.0156,
-              "chain_break_frac": 0.9992,
-              "ca_ca_median_A": 103.3927,
-              "radius_of_gyration_A": 110.334,
-              "plddt_mean": 0.861049,
+              "clash_frac": 0.018,
+              "chain_break_frac": 1.0,
+              "ca_ca_median_A": 102.449,
+              "radius_of_gyration_A": 109.11,
+              "plddt_mean": 0.861829,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 103.393 A outside [3.6, 4.0]",
-                "99.9% of consecutive CA pairs exceed 5.0 A",
-                "radius of gyration 110.3 A outside [16.7, 83.4]"
+                "median CA-CA 102.449 A outside [3.6, 4.0]",
+                "100.0% of consecutive CA pairs exceed 5.0 A",
+                "radius of gyration 109.1 A outside [16.7, 83.4]"
               ]
             },
             "1408": {
               "file": "cdk2x2_1408_sample_0.cif",
               "steps": 6,
               "n_ca": 1408,
-              "clash_frac": 0.0128,
+              "clash_frac": 0.0156,
               "chain_break_frac": 1.0,
-              "ca_ca_median_A": 102.4144,
-              "radius_of_gyration_A": 112.472,
-              "plddt_mean": 0.86241,
+              "ca_ca_median_A": 102.4288,
+              "radius_of_gyration_A": 111.881,
+              "plddt_mean": 0.861905,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 102.414 A outside [3.6, 4.0]",
+                "median CA-CA 102.429 A outside [3.6, 4.0]",
                 "100.0% of consecutive CA pairs exceed 5.0 A",
-                "radius of gyration 112.5 A outside [17.3, 86.5]"
+                "radius of gyration 111.9 A outside [17.3, 86.5]"
               ]
             },
             "1536": {
               "file": "cdk2x2_1536_sample_0.cif",
               "steps": 6,
               "n_ca": 1536,
-              "clash_frac": 0.0195,
-              "chain_break_frac": 0.9993,
-              "ca_ca_median_A": 107.356,
-              "radius_of_gyration_A": 110.716,
-              "plddt_mean": 0.863946,
+              "clash_frac": 0.0215,
+              "chain_break_frac": 1.0,
+              "ca_ca_median_A": 107.7895,
+              "radius_of_gyration_A": 109.962,
+              "plddt_mean": 0.862561,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 107.356 A outside [3.6, 4.0]",
-                "99.9% of consecutive CA pairs exceed 5.0 A",
-                "radius of gyration 110.7 A outside [17.9, 89.4]"
+                "median CA-CA 107.789 A outside [3.6, 4.0]",
+                "100.0% of consecutive CA pairs exceed 5.0 A",
+                "2.1% of CA atoms sit under 3.5 A from a non-bonded CA",
+                "radius of gyration 110.0 A outside [17.9, 89.4]"
               ]
             }
           },
           "reps": 1,
-          "sigma_runtime_512": 0.0047,
+          "sigma_runtime_512": 0.0033,
           "exponents": {
             "256->512": {
-              "k": 1.14,
+              "k": 1.188,
               "tol": 0.5
             },
             "512->768": {
-              "k": 1.797,
+              "k": 1.766,
               "tol": 0.5
             }
           },
           "sigma_runtime": {
-            "256": 0.0115,
-            "512": 0.0047
+            "256": 0.0181,
+            "512": 0.0033
           },
           "exponents_measured": {
-            "256->512": 1.14,
-            "512->640": 1.716,
-            "640->768": 1.896,
-            "768->896": 2.213,
-            "896->1024": 1.641,
-            "1024->1152": 3.23,
-            "1152->1280": 1.069,
-            "1280->1408": 2.6,
-            "1408->1536": 2.416
+            "256->512": 1.188,
+            "512->640": 1.745,
+            "640->768": 1.792,
+            "768->896": 3.872,
+            "896->1024": -0.151,
+            "1024->1152": 2.811,
+            "1152->1280": 2.741,
+            "1280->1408": 1.21,
+            "1408->1536": 2.531
           }
         }
       }
     },
     "p300c": {
-      "recorded": "2026-12-11",
+      "recorded": "2026-12-19",
       "host": "tt-quietbox2",
-      "commit": "f50e00260",
+      "commit": "def92c2ca",
       "host_threads": 5,
       "models": {
         "mol1": {
           "grid": "11x10",
-          "recorded": "2026-12-11",
+          "recorded": "2026-12-19",
           "host": "tt-quietbox2",
-          "commit": "f50e00260",
+          "commit": "def92c2ca",
           "host_threads": 5,
           "runtime_s": {
-            "256": 19.0,
-            "512": 50.1,
-            "640": 78.2,
-            "768": 112.6,
-            "896": 162.7,
-            "1024": 206.5
+            "256": 17.3,
+            "512": 46.4,
+            "640": 73.6,
+            "768": 223.9,
+            "896": 152.6,
+            "1024": 195.9
           },
           "levers": {
             "256": {
@@ -5529,30 +5531,30 @@
           },
           "runtime_reps_s": {
             "256": [
-              19.0,
-              18.9,
-              19.0,
-              19.0,
-              18.9
+              17.6,
+              17.4,
+              17.1,
+              17.2,
+              17.3
             ],
             "512": [
-              50.3,
-              50.1,
-              50.1,
-              50.0,
-              49.9
+              46.5,
+              46.5,
+              46.4,
+              46.4,
+              46.1
             ],
             "640": [
-              78.2
+              73.6
             ],
             "768": [
-              112.6
+              223.9
             ],
             "896": [
-              162.7
+              152.6
             ],
             "1024": [
-              206.5
+              195.9
             ]
           },
           "aiclk": {
@@ -5561,11 +5563,11 @@
               "min": 800,
               "max": 1350,
               "rep_median": [
-                1325,
-                1337,
-                1331,
                 1343,
-                1306
+                1343,
+                1337,
+                1306,
+                1318
               ],
               "n": 30
             },
@@ -5574,94 +5576,94 @@
               "min": 800,
               "max": 1350,
               "rep_median": [
-                1256,
-                1268,
-                1256,
-                1256,
-                1268
+                1306,
+                1293,
+                1300,
+                1300,
+                1293
               ],
-              "n": 60
+              "n": 59
             },
             "640": {
               "card": "2",
               "min": 800,
               "max": 1350,
               "rep_median": [
-                1250
+                1325
               ],
-              "n": 18
+              "n": 17
             },
             "768": {
               "card": "2",
               "min": 800,
               "max": 1350,
               "rep_median": [
-                1243
+                1350
               ],
-              "n": 25
+              "n": 51
             },
             "896": {
               "card": "2",
               "min": 800,
               "max": 1350,
               "rep_median": [
-                1250
+                1300
               ],
-              "n": 35
+              "n": 34
             },
             "1024": {
               "card": "2",
               "min": 800,
               "max": 1350,
               "rep_median": [
-                1218
+                1262
               ],
-              "n": 44
+              "n": 42
             }
           },
           "load": {
             "256": {
-              "max": 0.29,
+              "max": 0.14,
               "rep_median": [
-                0.27,
-                0.25,
-                0.24,
-                0.25,
-                0.26
+                0.12,
+                0.13,
+                0.12,
+                0.11,
+                0.1
               ]
             },
             "512": {
-              "max": 0.32,
+              "max": 0.2,
               "rep_median": [
-                0.31,
-                0.3,
-                0.31,
-                0.27,
-                0.24
+                0.18,
+                0.18,
+                0.17,
+                0.16,
+                0.16
               ]
             },
             "640": {
-              "max": 0.32,
+              "max": 0.25,
               "rep_median": [
-                0.29
+                0.21
               ]
             },
             "768": {
-              "max": 0.43,
+              "max": 1.02,
               "rep_median": [
-                0.31
+                0.74
               ]
             },
             "896": {
-              "max": 0.39,
+              "max": 0.69,
               "rep_median": [
-                0.33
+                0.4
               ]
             },
             "1024": {
-              "max": 0.38,
+              "max": 0.39,
               "rep_median": [
-                0.27
+                0.33
               ]
             }
           },
@@ -5672,14 +5674,14 @@
               "n_ca": 256,
               "clash_frac": 0.0,
               "chain_break_frac": 1.0,
-              "ca_ca_median_A": 103.366,
-              "radius_of_gyration_A": 93.06,
-              "plddt_mean": 0.78275,
+              "ca_ca_median_A": 103.6537,
+              "radius_of_gyration_A": 94.25,
+              "plddt_mean": 0.780892,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 103.366 A outside [3.6, 4.0]",
+                "median CA-CA 103.654 A outside [3.6, 4.0]",
                 "100.0% of consecutive CA pairs exceed 5.0 A",
-                "radius of gyration 93.1 A outside [9.0, 45.2]"
+                "radius of gyration 94.2 A outside [9.0, 45.2]"
               ]
             },
             "512": {
@@ -5688,12 +5690,12 @@
               "n_ca": 512,
               "clash_frac": 0.0078,
               "chain_break_frac": 1.0,
-              "ca_ca_median_A": 101.6622,
-              "radius_of_gyration_A": 100.919,
-              "plddt_mean": 0.863413,
+              "ca_ca_median_A": 101.445,
+              "radius_of_gyration_A": 100.888,
+              "plddt_mean": 0.864644,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 101.662 A outside [3.6, 4.0]",
+                "median CA-CA 101.445 A outside [3.6, 4.0]",
                 "100.0% of consecutive CA pairs exceed 5.0 A",
                 "radius of gyration 100.9 A outside [11.8, 58.9]"
               ]
@@ -5702,113 +5704,113 @@
               "file": "cdk2x2_640_sample_0.cif",
               "steps": 6,
               "n_ca": 640,
-              "clash_frac": 0.0094,
+              "clash_frac": 0.0125,
               "chain_break_frac": 1.0,
-              "ca_ca_median_A": 111.1863,
-              "radius_of_gyration_A": 107.657,
-              "plddt_mean": 0.8659,
+              "ca_ca_median_A": 110.6639,
+              "radius_of_gyration_A": 108.811,
+              "plddt_mean": 0.866606,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 111.186 A outside [3.6, 4.0]",
+                "median CA-CA 110.664 A outside [3.6, 4.0]",
                 "100.0% of consecutive CA pairs exceed 5.0 A",
-                "radius of gyration 107.7 A outside [12.8, 64.1]"
+                "radius of gyration 108.8 A outside [12.8, 64.1]"
               ]
             },
             "768": {
               "file": "cdk2x2_768_sample_0.cif",
               "steps": 6,
               "n_ca": 768,
-              "clash_frac": 0.0299,
+              "clash_frac": 0.0234,
               "chain_break_frac": 1.0,
-              "ca_ca_median_A": 111.5282,
-              "radius_of_gyration_A": 104.386,
-              "plddt_mean": 0.864139,
+              "ca_ca_median_A": 112.4534,
+              "radius_of_gyration_A": 100.061,
+              "plddt_mean": 0.861876,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 111.528 A outside [3.6, 4.0]",
+                "median CA-CA 112.453 A outside [3.6, 4.0]",
                 "100.0% of consecutive CA pairs exceed 5.0 A",
-                "3.0% of CA atoms sit under 3.5 A from a non-bonded CA",
-                "radius of gyration 104.4 A outside [13.7, 68.7]"
+                "2.3% of CA atoms sit under 3.5 A from a non-bonded CA",
+                "radius of gyration 100.1 A outside [13.7, 68.7]"
               ]
             },
             "896": {
               "file": "cdk2x2_896_sample_0.cif",
               "steps": 6,
               "n_ca": 896,
-              "clash_frac": 0.0112,
+              "clash_frac": 0.0145,
               "chain_break_frac": 1.0,
-              "ca_ca_median_A": 104.5278,
-              "radius_of_gyration_A": 109.848,
-              "plddt_mean": 0.846992,
+              "ca_ca_median_A": 104.819,
+              "radius_of_gyration_A": 109.165,
+              "plddt_mean": 0.84811,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 104.528 A outside [3.6, 4.0]",
+                "median CA-CA 104.819 A outside [3.6, 4.0]",
                 "100.0% of consecutive CA pairs exceed 5.0 A",
-                "radius of gyration 109.8 A outside [14.6, 72.8]"
+                "radius of gyration 109.2 A outside [14.6, 72.8]"
               ]
             },
             "1024": {
               "file": "cdk2x2_1024_sample_0.cif",
               "steps": 6,
               "n_ca": 1024,
-              "clash_frac": 0.0195,
+              "clash_frac": 0.0098,
               "chain_break_frac": 1.0,
-              "ca_ca_median_A": 104.2469,
-              "radius_of_gyration_A": 110.512,
-              "plddt_mean": 0.84526,
+              "ca_ca_median_A": 104.517,
+              "radius_of_gyration_A": 112.761,
+              "plddt_mean": 0.84793,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 104.247 A outside [3.6, 4.0]",
+                "median CA-CA 104.517 A outside [3.6, 4.0]",
                 "100.0% of consecutive CA pairs exceed 5.0 A",
-                "radius of gyration 110.5 A outside [15.3, 76.6]"
+                "radius of gyration 112.8 A outside [15.3, 76.6]"
               ]
             }
           },
           "reps": 1,
-          "sigma_runtime_512": 0.003,
+          "sigma_runtime_512": 0.0035,
           "exponents": {
             "256->512": {
-              "k": 1.399,
+              "k": 1.423,
               "tol": 0.5
             },
             "512->768": {
-              "k": 1.997,
+              "k": 3.882,
               "tol": 0.5
             }
           },
           "sigma_runtime": {
-            "256": 0.0029,
-            "512": 0.003
+            "256": 0.0111,
+            "512": 0.0035
           },
           "exponents_measured": {
-            "256->512": 1.399,
-            "512->640": 1.995,
-            "640->768": 2.0,
-            "768->896": 2.388,
-            "896->1024": 1.785
+            "256->512": 1.423,
+            "512->640": 2.067,
+            "640->768": 6.102,
+            "768->896": -2.487,
+            "896->1024": 1.871
           }
         }
       }
     },
     "tt-galaxy-wh-l": {
-      "recorded": "2026-12-11",
-      "host": "UF-EV-A6-GWH02",
-      "commit": "f50e00260",
+      "recorded": "2026-12-19",
+      "host": "UF-EV-A4-GWH02",
+      "commit": "def92c2ca",
       "host_threads": 2,
       "models": {
         "mol1": {
           "grid": "8x9",
-          "recorded": "2026-12-11",
-          "host": "UF-EV-A6-GWH02",
-          "commit": "f50e00260",
+          "recorded": "2026-12-19",
+          "host": "UF-EV-A4-GWH02",
+          "commit": "def92c2ca",
           "host_threads": 2,
           "runtime_s": {
-            "256": 47.5,
-            "512": 142.4,
-            "640": 253.9,
-            "768": 354.1,
-            "896": 482.6,
-            "1024": 682.4
+            "256": 48.9,
+            "512": 142.8,
+            "640": 259.7,
+            "768": 348.2,
+            "896": 476.2,
+            "1024": 672.2
           },
           "levers": {
             "256": {
@@ -7396,13 +7398,13 @@
               "TRANSITION_H_CHUNK": {
                 "resolved": "16",
                 "served": 0,
-                "declined": 2,
+                "declined": 6,
                 "frac": 0.0,
                 "how": "stats",
                 "rejects": {
-                  "ratio-shrunk": 2
+                  "ratio-shrunk": 6
                 },
-                "reason": "declines all 2 calls on ratio-shrunk x2: only the 4-D Transition calls outside Mol-1's pair transition (that runs pair_swiglu_ws, WS_NORMAL, tt_bio/protenix.py) reach this guard, and their width puts the L1 row budget at or under the base height of 16, so the raise does not apply. The base height is the shipped default; the raise was verified only for W <= 384 (TRANSITION_H_CHUNK_BIG_MAX_W)"
+                "reason": "declines all 6 calls on ratio-shrunk x6: only the 4-D Transition calls outside Mol-1's pair transition (that runs pair_swiglu_ws, WS_NORMAL, tt_bio/protenix.py) reach this guard, and their width puts the L1 row budget at or under the base height of 16, so the raise does not apply. The base height is the shipped default; the raise was verified only for W <= 384 (TRANSITION_H_CHUNK_BIG_MAX_W)"
               },
               "TRIATT_SDPA_HIFI": {
                 "resolved": "none",
@@ -7737,35 +7739,35 @@
           },
           "runtime_reps_s": {
             "256": [
-              47.1,
-              47.5,
-              47.7,
-              47.1,
-              47.6
+              49.8,
+              48.9,
+              49.4,
+              48.9,
+              48.5
             ],
             "512": [
-              141.4,
-              142.2,
+              142.8,
+              141.3,
+              143.0,
               142.4,
-              143.9,
-              142.7
+              144.0
             ],
             "640": [
-              253.9
+              259.7
             ],
             "768": [
-              354.1
+              348.2
             ],
             "896": [
-              482.6
+              476.2
             ],
             "1024": [
-              682.4
+              672.2
             ]
           },
           "aiclk": {
             "256": {
-              "card": "23",
+              "card": "30",
               "min": 500,
               "max": 1000,
               "rep_median": [
@@ -7775,10 +7777,10 @@
                 1000,
                 1000
               ],
-              "n": 66
+              "n": 65
             },
             "512": {
-              "card": "23",
+              "card": "30",
               "min": 500,
               "max": 1000,
               "rep_median": [
@@ -7788,88 +7790,88 @@
                 1000,
                 1000
               ],
-              "n": 160
+              "n": 178
             },
             "640": {
-              "card": "23",
+              "card": "30",
               "min": 500,
               "max": 1000,
               "rep_median": [
                 1000
               ],
-              "n": 55
+              "n": 56
             },
             "768": {
-              "card": "23",
+              "card": "30",
               "min": 500,
               "max": 1000,
               "rep_median": [
                 1000
               ],
-              "n": 74
+              "n": 73
             },
             "896": {
-              "card": "23",
+              "card": "30",
               "min": 500,
               "max": 1000,
               "rep_median": [
                 1000
               ],
-              "n": 100
+              "n": 102
             },
             "1024": {
-              "card": "23",
+              "card": "30",
               "min": 500,
               "max": 1000,
               "rep_median": [
                 1000
               ],
-              "n": 140
+              "n": 138
             }
           },
           "load": {
             "256": {
-              "max": 0.56,
+              "max": 0.18,
               "rep_median": [
-                0.5,
-                0.5,
-                0.52,
-                0.5,
-                0.47
+                0.14,
+                0.1,
+                0.08,
+                0.1,
+                0.09
               ]
             },
             "512": {
-              "max": 0.73,
+              "max": 0.49,
               "rep_median": [
-                0.46,
-                0.53,
-                0.61,
-                0.66,
-                0.68
+                0.11,
+                0.28,
+                0.37,
+                0.17,
+                0.11
               ]
             },
             "640": {
-              "max": 0.72,
+              "max": 0.45,
               "rep_median": [
-                0.63
+                0.13
               ]
             },
             "768": {
-              "max": 0.75,
+              "max": 0.31,
               "rep_median": [
-                0.67
+                0.29
               ]
             },
             "896": {
-              "max": 0.78,
+              "max": 0.2,
               "rep_median": [
-                0.66
+                0.09
               ]
             },
             "1024": {
-              "max": 0.77,
+              "max": 0.87,
               "rep_median": [
-                0.63
+                0.22
               ]
             }
           },
@@ -7880,28 +7882,28 @@
               "n_ca": 256,
               "clash_frac": 0.0078,
               "chain_break_frac": 0.9961,
-              "ca_ca_median_A": 102.5018,
-              "radius_of_gyration_A": 90.562,
-              "plddt_mean": 0.769375,
+              "ca_ca_median_A": 102.0076,
+              "radius_of_gyration_A": 90.326,
+              "plddt_mean": 0.766799,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 102.502 A outside [3.6, 4.0]",
+                "median CA-CA 102.008 A outside [3.6, 4.0]",
                 "99.6% of consecutive CA pairs exceed 5.0 A",
-                "radius of gyration 90.6 A outside [9.0, 45.2]"
+                "radius of gyration 90.3 A outside [9.0, 45.2]"
               ]
             },
             "512": {
               "file": "cdk2x2_512_sample_0.cif",
               "steps": 6,
               "n_ca": 512,
-              "clash_frac": 0.0117,
+              "clash_frac": 0.0039,
               "chain_break_frac": 1.0,
-              "ca_ca_median_A": 102.2463,
-              "radius_of_gyration_A": 100.016,
-              "plddt_mean": 0.79117,
+              "ca_ca_median_A": 102.2515,
+              "radius_of_gyration_A": 99.953,
+              "plddt_mean": 0.78794,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 102.246 A outside [3.6, 4.0]",
+                "median CA-CA 102.251 A outside [3.6, 4.0]",
                 "100.0% of consecutive CA pairs exceed 5.0 A",
                 "radius of gyration 100.0 A outside [11.8, 58.9]"
               ]
@@ -7910,94 +7912,93 @@
               "file": "cdk2x2_640_sample_0.cif",
               "steps": 6,
               "n_ca": 640,
-              "clash_frac": 0.0,
-              "chain_break_frac": 0.9984,
-              "ca_ca_median_A": 112.5195,
-              "radius_of_gyration_A": 109.267,
-              "plddt_mean": 0.79682,
+              "clash_frac": 0.0031,
+              "chain_break_frac": 1.0,
+              "ca_ca_median_A": 113.0149,
+              "radius_of_gyration_A": 109.22,
+              "plddt_mean": 0.79707,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 112.519 A outside [3.6, 4.0]",
-                "99.8% of consecutive CA pairs exceed 5.0 A",
-                "radius of gyration 109.3 A outside [12.8, 64.1]"
+                "median CA-CA 113.015 A outside [3.6, 4.0]",
+                "100.0% of consecutive CA pairs exceed 5.0 A",
+                "radius of gyration 109.2 A outside [12.8, 64.1]"
               ]
             },
             "768": {
               "file": "cdk2x2_768_sample_0.cif",
               "steps": 6,
               "n_ca": 768,
-              "clash_frac": 0.0208,
-              "chain_break_frac": 0.9987,
-              "ca_ca_median_A": 113.0413,
-              "radius_of_gyration_A": 100.095,
-              "plddt_mean": 0.776325,
+              "clash_frac": 0.0182,
+              "chain_break_frac": 1.0,
+              "ca_ca_median_A": 110.9364,
+              "radius_of_gyration_A": 104.879,
+              "plddt_mean": 0.783098,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 113.041 A outside [3.6, 4.0]",
-                "99.9% of consecutive CA pairs exceed 5.0 A",
-                "2.1% of CA atoms sit under 3.5 A from a non-bonded CA",
-                "radius of gyration 100.1 A outside [13.7, 68.7]"
+                "median CA-CA 110.936 A outside [3.6, 4.0]",
+                "100.0% of consecutive CA pairs exceed 5.0 A",
+                "radius of gyration 104.9 A outside [13.7, 68.7]"
               ]
             },
             "896": {
               "file": "cdk2x2_896_sample_0.cif",
               "steps": 6,
               "n_ca": 896,
-              "clash_frac": 0.0179,
+              "clash_frac": 0.0134,
               "chain_break_frac": 1.0,
-              "ca_ca_median_A": 104.7232,
-              "radius_of_gyration_A": 109.464,
-              "plddt_mean": 0.749826,
+              "ca_ca_median_A": 104.7333,
+              "radius_of_gyration_A": 109.165,
+              "plddt_mean": 0.75028,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 104.723 A outside [3.6, 4.0]",
+                "median CA-CA 104.733 A outside [3.6, 4.0]",
                 "100.0% of consecutive CA pairs exceed 5.0 A",
-                "radius of gyration 109.5 A outside [14.6, 72.8]"
+                "radius of gyration 109.2 A outside [14.6, 72.8]"
               ]
             },
             "1024": {
               "file": "cdk2x2_1024_sample_0.cif",
               "steps": 6,
               "n_ca": 1024,
-              "clash_frac": 0.0137,
+              "clash_frac": 0.0176,
               "chain_break_frac": 1.0,
-              "ca_ca_median_A": 103.6901,
-              "radius_of_gyration_A": 111.673,
-              "plddt_mean": 0.741507,
+              "ca_ca_median_A": 104.1017,
+              "radius_of_gyration_A": 111.815,
+              "plddt_mean": 0.751161,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 103.690 A outside [3.6, 4.0]",
+                "median CA-CA 104.102 A outside [3.6, 4.0]",
                 "100.0% of consecutive CA pairs exceed 5.0 A",
-                "radius of gyration 111.7 A outside [15.3, 76.6]"
+                "radius of gyration 111.8 A outside [15.3, 76.6]"
               ]
             }
           },
           "refused": {
-            "1280": "'cdk2x2_1280.yaml' has 1280 residues, and mol1 is measured to handle at most 1024 residues on wormhole_b0 (measured with alignments up to 16384 rows) -- the largest size below the first measured failure. Models with a measured ceiling above 1280 on this hardware: boltz2, esmc-300m, esmc-600m, esmc-6b, esmfold2, esmfold2-fast, openbind, opendde, opendde-abag, opendde-v2, openfold3, protenix-v1, pro",
-            "1536": "'cdk2x2_1536.yaml' has 1536 residues, and mol1 is measured to handle at most 1024 residues on wormhole_b0 (measured with alignments up to 16384 rows) -- the largest size below the first measured failure. Models with a measured ceiling above 1536 on this hardware: boltz2, esmc-300m, esmc-600m, esmc-6b, esmfold2, esmfold2-fast, openbind, opendde, opendde-abag, openfold3, protenix-v1, protenix-v2, px"
+            "1280": "'cdk2x2_1280.yaml' has 1280 residues, and mol1 is measured to handle at most 1024 residues on wormhole_b0 (measured with alignments up to 16384 rows) -- the largest size below the first measured failure. Models with a measured ceiling above 1280 on this hardware: boltz2, esmc-300m, esmc-600m, esmc-6b, esmfold2, esmfold2-fast, esmfold2.1, esmfold2.1-fast, openbind, opendde, opendde-abag, opendde-v2",
+            "1536": "'cdk2x2_1536.yaml' has 1536 residues, and mol1 is measured to handle at most 1024 residues on wormhole_b0 (measured with alignments up to 16384 rows) -- the largest size below the first measured failure. Models with a measured ceiling above 1536 on this hardware: boltz2, esmc-300m, esmc-600m, esmc-6b, esmfold2, esmfold2-fast, esmfold2.1, esmfold2.1-fast, openbind, opendde, opendde-abag, openfold3,"
           },
           "reps": 1,
-          "sigma_runtime_512": 0.0064,
+          "sigma_runtime_512": 0.0069,
           "exponents": {
             "256->512": {
-              "k": 1.584,
+              "k": 1.546,
               "tol": 0.5
             },
             "512->768": {
-              "k": 2.247,
+              "k": 2.198,
               "tol": 0.5
             }
           },
           "sigma_runtime": {
-            "256": 0.006,
-            "512": 0.0064
+            "256": 0.0103,
+            "512": 0.0069
           },
           "exponents_measured": {
-            "256->512": 1.584,
-            "512->640": 2.592,
-            "640->768": 1.824,
-            "768->896": 2.008,
-            "896->1024": 2.594
+            "256->512": 1.546,
+            "512->640": 2.68,
+            "640->768": 1.608,
+            "768->896": 2.031,
+            "896->1024": 2.582
           }
         }
       }
