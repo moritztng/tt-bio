@@ -293,8 +293,25 @@ def main():
                       f"cif={list(rec['cif_sha256'].values())}", flush=True)
                 flush()
         d = [round(x - y, 3) for x, y in zip(arm[True], arm[False])]
+        # The fold right after an arm toggle pays a host-side rebuild: on this ABBA sequence
+        # (on,off | off,on | on,off ...) every second fold follows a toggle, and on
+        # `trimul_t1_b8b` those folds cost +0.069 s wall and +0.10 s host CPU (chain2, 24 folds).
+        # The bias enters each pair delta with the sign of that pair's order, so the deltas come
+        # out bimodal and their median is off by half the toggle cost. Averaging two CONSECUTIVE
+        # pairs cancels it exactly, because ABBA gives those two pairs opposite orders. Pair 0 is
+        # still warming, so the balanced estimator starts at pair 1.
+        q = [round((d[i] + d[i + 1]) / 2, 4) for i in range(1, len(d) - 1, 2)]
+        warm = [r["fold_s"] for r in res["folds"] if r["tag"].startswith("warm")]
+        toggled, settled = warm[1::2], warm[2::2]
         res[key] = {on: arm[True], off: arm[False], "delta": d,
                     "median_delta": round(statistics.median(d), 3),
+                    "quad_delta": q, "n_quads": len(q),
+                    **({"balanced_delta_s": round(statistics.fmean(q), 4),
+                        "balanced_se_s": round(statistics.stdev(q) / len(q) ** 0.5, 4),
+                        "quads_all_same_sign": all(x < 0 for x in q) or all(x > 0 for x in q)}
+                       if len(q) >= 2 else {}),
+                    **({"post_toggle_cost_s": round(statistics.fmean(toggled) - statistics.fmean(settled), 4)}
+                       if settled else {}),
                     **({"attr": a.ab_attr} if a.ab_attr else {}),
                     **({"lever": a.ab_lever} if a.ab_lever else {})}
         res["median_s"] = round(statistics.median(arm[True]), 3)
