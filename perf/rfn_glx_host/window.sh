@@ -26,5 +26,8 @@ done
 chips=$(echo "${chips#,}" | tr ',' '\n' | sort -n | paste -sd,)
 quiet=${chips%%,*}
 log "ABBA start chips=$chips quiet=$quiet"
-bash "$HERE/run_abba.sh" "$OUT" "$chips" "$quiet"
-log "ABBA end rc=$?"
+# Own process group, so the 100 min cap SIGINTs the harness and its workers (they close their chips on SIGINT).
+setsid bash "$HERE/run_abba.sh" "$OUT" "$chips" "$quiet" & A=$!
+( sleep 6000; kill -INT -- -"$A" 2>/dev/null && log "100 min cap: SIGINT to the ABBA" ) & W=$!
+wait "$A"; rc=$?; kill "$W" 2>/dev/null
+log "ABBA end rc=$rc"

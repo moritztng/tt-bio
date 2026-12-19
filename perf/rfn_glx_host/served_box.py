@@ -140,7 +140,8 @@ def main() -> int:
                                   "--state-dir", str(out / "ctl")), env=env, stdout=logs[0],
                               stderr=subprocess.STDOUT, start_new_session=True)]
     time.sleep(5)
-    procs.append(subprocess.Popen(cli("worker", "--connect", url, "--device_ids", ",".join(map(str, chips))),
+    # --debug keeps the workers' own prints (the trunk's `[trace] ... captured` line names a traced arm as traced)
+    procs.append(subprocess.Popen(cli("worker", "--connect", url, "--device_ids", ",".join(map(str, chips)), "--debug"),
                                   env=env, stdout=logs[1], stderr=subprocess.STDOUT, start_new_session=True))
     result: dict = {"arm": a.arm, "chips": chips, "count": a.count, "jobs_per_chip": a.jobs,
                     "tree": tree_sha(), "share": a.share,
@@ -168,16 +169,20 @@ def main() -> int:
         th = threading.Thread(target=sample, args=(stop, chips, out / "aiclk_load.tsv"), daemon=True)
         th.start()
         spies = []
-        if a.pyspy:
-            def spy():
-                time.sleep(30)  # into the steady state
+
+        def spy():
+            time.sleep(30)  # into the steady state: host CPU by process and by thread, then py-spy
+            for name, cmd in (("top.txt", "top -b -n 1 -w 220 | head -70"),
+                              ("threads.txt", "ps -eLo pid,tid,pcpu,stat,comm --sort=-pcpu | head -150")):
+                (out / name).write_text(subprocess.run(cmd, shell=True, capture_output=True, text=True).stdout)
+            if a.pyspy:
                 for i, pid in enumerate(worker_pids(procs[1].pid)[:a.pyspy]):
                     for tag, extra in (("wall", ["--idle"]), ("gil", ["--gil"])):
                         spies.append(subprocess.Popen(
-                            [*os.environ.get("PYSPY", "py-spy").split(), "record", "-p", str(pid), "-d", str(a.pyspy_s), "-r", "50",
-                             "--format", "raw", "-o", str(out / f"pyspy_{tag}_{i}.txt"), "--nonblocking", *extra],
-                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
-            threading.Thread(target=spy, daemon=True).start()
+                            [*os.environ.get("PYSPY", "py-spy").split(), "record", "-p", str(pid), "-d", str(a.pyspy_s),
+                             "-r", "50", "--format", "raw", "-o", str(out / f"pyspy_{tag}_{i}.txt"), "--nonblocking",
+                             *extra], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+        threading.Thread(target=spy, daemon=True).start()
         run_id = f"{a.arm}-timed"
         design_via_controller(SPEC, out / "timed", controller_url=url, num_designs=a.count * n * a.jobs,
                               shards=n * a.jobs, seed=11, run_id=run_id, verbose=False)
