@@ -68,7 +68,7 @@ def main() -> int:
     built = B.build_fold("openfold3", ROOT / f".msa_xmodel_openfold3_{a.size}",
                          fx / f"{a.target}_{a.size}.yaml", fx / f"{a.target}_{a.size}.a3m", fast=a.fast)
     one_fold, state = built[0], built[2]
-    dev = state.model.sampler.dm.dev
+    dev = None  # read off the grabbed tensor
     OUT: dict = {"mode": "fast" if a.fast else "normal", "size": a.size,
                  "levers": sorted(n for n in T._LEVERS_ACTIVE) if hasattr(T, "_LEVERS_ACTIVE") else None}
 
@@ -97,9 +97,11 @@ def main() -> int:
     seen = [0]
 
     def grab(self, a_, s_, z_, tm_, tmc_, cache=None):
+        nonlocal dev
         seen[0] += 1
         if seen[0] < a.grab_call:
             return real_call(self, a_, s_, z_, tm_, tmc_, cache=cache)
+        dev = a_.device()
         OUT["a_shape"] = list(a_.shape)
         run = lambda: ttnn.deallocate(real_call(self, a_, s_, z_, tm_, tmc_, cache=cache))  # noqa: E731
         OUT["stack_eager_ms"], _ = clocked(run, 5)
