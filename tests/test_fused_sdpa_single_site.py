@@ -157,6 +157,8 @@ def test_cleanup_empties_the_zero_mask_cache(monkeypatch):
     monkeypatch.setattr(ten.ttnn, "synchronize_device", lambda d: None)
     closed = []
     monkeypatch.setattr(ten, "_close_device_locked", lambda d: closed.append(dict(cache)))
+    # cleanup() sweeps every cache entry holding a device tensor; the fake mask stands in for one.
+    monkeypatch.setattr(ten, "_holds_device_tensor", lambda v, depth=0: v == ("dev", "zeros"))
     ten.cleanup()
     assert closed == [{}] and cache == {}  # freed before the device closes, not after
 
