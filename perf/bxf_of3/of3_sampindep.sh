@@ -12,7 +12,7 @@ CHIP=$1 MODE=$2 S=$3 TREE=$4; shift 4
 WT=/home/ttuser/bxf/bxf-of3
 PY=/home/ttuser/bzg/env/bin/python3
 [ -f "$WT/perf/bxf_of3/of3_solo_fold.py" ] || { echo "REFUSED: harness not on this host"; exit 2; }
-O=$WT/artifacts/bxf-of3/sampindep/$MODE-c$CHIP
+O=$WT/artifacts/bxf-of3/sampindep/$MODE-c$CHIP${LEVERS:+-}${LEVERS//[^a-zA-Z0-9]/_}
 mkdir -p "$O"
 # THE LOCK BELONGS TO THE CHIP, not to whatever launched this. A guard that probes "is it already
 # running?" over a network round trip and then launches is racing by construction, and on 2026-12-19
@@ -25,7 +25,11 @@ flock -n 9 || { echo "$(date -u +%FT%TZ) REFUSED: chip $CHIP already has a lane 
 export TT_VISIBLE_DEVICES=$CHIP TT_BIO_LEASE_CARDS=$CHIP TT_BIO_LEASE_HOLDER=worker:bxf-of3
 export TT_BIO_CACHE=/home/ttuser/bzg/cache BOLTZ_CACHE=/home/ttuser/bzg/cache
 export TT_METAL_CACHE=$WT/.metal-cache-c$CHIP OMP_NUM_THREADS=8 MKL_NUM_THREADS=8
-unset TT_BIO_LEVERS OF3_ATOM_PAD_NP OF3_ATOM_BUCKET OF3_MSA_ROW_BUCKET OF3_DIFFUSION_TRACE
+unset OF3_ATOM_PAD_NP OF3_ATOM_BUCKET OF3_MSA_ROW_BUCKET OF3_DIFFUSION_TRACE
+# LEVERS="" is the stock set. LEVERS="fast-dit_b8" ABLATES one lever, which is how this lane
+# bisects the fast set: if dropping lever X collapses the S=1 vs S=4 gap, X is the one that
+# cannot take a width > 1 in the rollout.
+export TT_BIO_LEVERS="${LEVERS:-}"
 [ "$MODE" = fast ] && F=--fast || F=
 L=$O/lane.log
 echo "$(date -u +%FT%TZ) chip $CHIP $MODE S=1 vs $S tree=$(git -C $TREE rev-parse --short HEAD) targets=$*" >> "$L"
