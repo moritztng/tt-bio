@@ -213,7 +213,17 @@ def derive_block_aux(features: dict, *, block_bucket: int | None = None) -> dict
         atom_to_token_index.unsqueeze(0).expand(nb_real, n_atom), 1, key_block_idxs.long())
     if nb > nb_real:
         extra = nb - nb_real
-        key_block_idxs = F.pad(key_block_idxs, (0, 0, 0, extra), value=0)
+        # Keep pad blocks' key windows contiguous inside [0, NP) with the same offset
+        # range as real blocks (ws = b * N_QUERY - (N_KEY - N_QUERY)), so
+        # OF3AtomTransformer._superset stays eligible (atom_sdpa + atom_l1 stay on)
+        # instead of falling back to the gathered path whenever nb > nb_real. Every pad
+        # block has invalid_mask=True and mask_trunked=0, so its keys are masked out.
+        pad_ws = (torch.arange(nb_real, nb, dtype=key_block_idxs.dtype) * N_QUERY
+                  - (N_KEY - N_QUERY)).clamp_min(0)
+        pad_kidx = (pad_ws[:, None]
+                    + torch.arange(N_KEY, dtype=key_block_idxs.dtype)[None, :]
+                    ).clamp_max(max(NP - 1, 0))
+        key_block_idxs = torch.cat([key_block_idxs, pad_kidx], dim=0)
         invalid_mask = F.pad(invalid_mask, (0, 0, 0, extra), value=True)
         mask_trunked = F.pad(mask_trunked, (0, 0, 0, 0, 0, extra), value=0.0)
         npe_q_indices = F.pad(npe_q_indices, (0, 0, 0, extra), value=0)
@@ -466,10 +476,12 @@ def run_input_atom_encoder(dev, compute_kernel_config, sd: dict, features: dict,
                               dtype=ttnn.uint32)
     # One upload of a_pad, copied on the card; the channel-1 masks go up without their unit
     # dim (a trailing 1 tile-pads 32x in the host tilize) and get it back on the card.
+    pad_np = env_flag("OF3_ATOM_PAD_NP", False)
     a_d = ft(a_pad)
     ql_d = at(a_d, ttnn.clone(a_d), ft(plm.unsqueeze(0)),
               ttnn.unsqueeze(ft(atom_mask_col.squeeze(-1)), -1),
-              kidx_tt, ttnn.unsqueeze(ft(valid.squeeze(-1)), -1), ft(mask_bias), n_atom, NP, nb)
+              kidx_tt, ttnn.unsqueeze(ft(valid.squeeze(-1)), -1), ft(mask_bias),
+              n_atom, NP, nb, keep_pad=pad_np)
     if env_flag(DEVICE_REF_ATOM, False):
         # The aggregation head on the card. `linear_q.0.weight` is 0.74055 % of the model's
         # squared gradient norm on its own -- the single heaviest of the seventeen tensors
@@ -480,15 +492,21 @@ def run_input_atom_encoder(dev, compute_kernel_config, sd: dict, features: dict,
 
         n_token = aux["atom_to_token_mean"].shape[0]
         head = AtomEncoderTokenHead(_sub(enc, "linear_q"), compute_kernel_config)
-        amc_na = torch.zeros(1, n_atom, 1)
-        amc_na[0, :, 0] = atom_mask
-        ai_d = head(ql_d, ft(amc_na), ft(aux["atom_to_token_mean"].unsqueeze(0)))
+        if pad_np:
+            amc_na = atom_mask_col
+            mean_t = (F.pad(aux["atom_to_token_mean"], (0, NP - n_atom))
+                      if NP > n_atom else aux["atom_to_token_mean"])
+        else:
+            amc_na = torch.zeros(1, n_atom, 1)
+            amc_na[0, :, 0] = atom_mask
+            mean_t = aux["atom_to_token_mean"]
+        ai_d = head(ql_d, ft(amc_na), ft(mean_t.unsqueeze(0)))
         ai = ttnn.to_torch(ai_d).float().reshape(n_token, 384)
         ttnn.deallocate(ai_d)
         ttnn.deallocate(ql_d)
         return ai
 
-    ql = ttnn.to_torch(ql_d).float().reshape(n_atom, 128)
+    ql = ttnn.to_torch(ql_d).float().reshape(-1, 128)[:n_atom]
     ttnn.deallocate(ql_d)
 
     lq_w = _sub(enc, "linear_q")["0.weight"]

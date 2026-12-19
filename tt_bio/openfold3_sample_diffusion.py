@@ -243,7 +243,7 @@ class OF3SampleDiffusion:
             token_mask_pad_tt = self.to_act_dtype(token_mask_pad_tt)
             tok_mask_col_pad_tt = self.to_act_dtype(tok_mask_col_pad_tt)
 
-        atom_mask_host = ttnn.to_torch(atom_mask_col_na_dev).float().reshape(n_atom)  # [n_atom]
+        atom_mask_host = ttnn.to_torch(atom_mask_col_na_dev).float().reshape(-1)[:n_atom]  # [n_atom]
         xl_host = torch.stack([ttnn.to_torch(x).float().reshape(n_atom, 3)
                                for x in xl_init_dev])                            # [S, n_atom, 3]
 
@@ -286,7 +286,7 @@ class OF3SampleDiffusion:
                                n_atom, NP)) for x in chunk]
                     outs = self.dm(*dm_args, None, self.sigma_data, cache=inv_cache, edm=False,
                                    samples=[(si_pad, rl, None, None) for rl in rls])
-                    ru = torch.stack([ttnn.to_torch(o).float().reshape(n_atom, 3) for o in outs])
+                    ru = torch.stack([ttnn.to_torch(o).float().reshape(-1, 3)[:n_atom] for o in outs])
                     for y in (*outs, *rls):
                         ttnn.deallocate(y)
                     return self._edm_host(chunk, ru, atom_mask_host, t, self.sigma_data)
@@ -402,7 +402,7 @@ class OF3SampleDiffusion:
                                            tok_mask_col_pad_tt, na, NP, nb, n_token,
                                            n_tok_pad, sd, dm_cache, edm=False)
             ru = torch.stack([self._pad_rows(
-                ttnn.to_torch(o).float().reshape(na[k], 3), NP) for k, o in enumerate(outs)])
+                ttnn.to_torch(o).float().reshape(-1, 3)[:na[k]], NP) for k, o in enumerate(outs)])
             for y in (*outs, *rls, *si_pads):
                 ttnn.deallocate(y)
             ttnn.deallocate(n_emb_dev)
@@ -537,7 +537,7 @@ class OF3SampleDiffusion:
                         ttnn.release_trace(dev, tid)
                         tid = outs = None
                         traced = False
-                rl_update = torch.stack([ttnn.to_torch(o).float().reshape(n_atom, 3)
+                rl_update = torch.stack([ttnn.to_torch(o).float().reshape(-1, 3)[:n_atom]
                                          for o in res])
                 if res is not outs:
                     for o in res:
@@ -652,7 +652,7 @@ class OF3SampleDiffusion:
                 ru = ttnn.typecast(o, f32) if o.dtype != f32 else o
                 if ru is not o:
                     ttnn.deallocate(o)
-                if NP > n_atom:
+                if int(ru.shape[1]) < NP:
                     # Row-major pad: a TILE-layout ttnn.pad of a computed [1, n_atom, 3] at an
                     # unaligned n_atom diverged the rollout on p300c (probe edm_probe2.py).
                     rr = ttnn.to_layout(ru, ttnn.ROW_MAJOR_LAYOUT)
