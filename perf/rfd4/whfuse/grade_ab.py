@@ -46,15 +46,21 @@ def load_leg(d: pathlib.Path) -> dict | None:
     by_seed = {int(r["seed"]): r for r in warm}
     # One record per seed: a restarted cell can log a seed twice, and the second reading is the one on disk.
     warm = [by_seed[s] for s in sorted(by_seed)]
-    des_pd = [r["design_s"] / r["designs"] for r in warm]
-    wall_pd = [r["wall_s"] / r["designs"] for r in warm]
-    clks = [r["aiclk_mhz"] for r in warm if r.get("aiclk_mhz") is not None]
-    cmins = [r["aiclk_min_mhz"] for r in warm if r.get("aiclk_min_mhz") is not None]
+    # A batch run.py marked `discard` (host contention, chunked DRAM, work mismatch) is a structure but not a
+    # timing: it stays in by_seed for the digest and CIF checks and is kept out of every mean below.
+    discards = {int(r["seed"]): r["discard"] for r in warm if r.get("discard")}
+    timed = [r for r in warm if not r.get("discard")]
+    des_pd = [r["design_s"] / r["designs"] for r in timed]
+    wall_pd = [r["wall_s"] / r["designs"] for r in timed]
+    clks = [r["aiclk_mhz"] for r in timed if r.get("aiclk_mhz") is not None]
+    cmins = [r["aiclk_min_mhz"] for r in timed if r.get("aiclk_min_mhz") is not None]
     return {
         "done": (d / "done").exists(),
         "chip": str(chip) if chip is not None else None,
-        "n_batches": len(warm),
-        "n_designs": sum(int(r["designs"]) for r in warm),
+        "n_batches": len(timed),
+        "n_discarded": len(discards),
+        "discards": discards,
+        "n_designs": sum(int(r["designs"]) for r in timed),
         "seeds": sorted(by_seed),
         "design_s_per_design": [round(x, 4) for x in des_pd],
         "wall_s_per_design": [round(x, 4) for x in wall_pd],

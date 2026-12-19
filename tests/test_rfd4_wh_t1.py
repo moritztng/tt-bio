@@ -138,3 +138,34 @@ def test_cell_resume_redoes_a_discarded_batch(tmp_path):
 
     assert cr.resume(out, 1000, 2, 4) == (1000, 2)
     assert not d.exists()
+
+
+def _load_module(rel):
+    import importlib.util
+    p = pathlib.Path(__file__).resolve().parents[1] / rel
+    spec = importlib.util.spec_from_file_location(pathlib.Path(rel).stem, p)
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    return m
+
+
+def test_grade_ab_keeps_a_discarded_batch_out_of_the_timing_mean(tmp_path):
+    """A contended batch is a structure, not a timing: it must not move a leg's mean s/design."""
+    import json
+
+    ga = _load_module("perf/rfd4/whfuse/grade_ab.py")
+    leg = tmp_path / "cand-a"
+    leg.mkdir()
+    recs = [
+        {"kind": "warm", "phase": "measure", "seed": 1010, "designs": 4, "design_s": 64.0, "wall_s": 65.0,
+         "aiclk_mhz": 1000, "aiclk_min_mhz": 960, "card": "9"},
+        {"kind": "warm", "phase": "measure", "seed": 1011, "designs": 4, "design_s": 96.0, "wall_s": 97.0,
+         "aiclk_mhz": 760, "aiclk_min_mhz": 700, "card": "9", "discard": "contended: 81.0 foreign cores > 60"},
+    ]
+    (leg / "runs.jsonl").write_text("".join(json.dumps(r) + "\n" for r in recs))
+
+    info = ga.load_leg(leg)
+    assert info["n_batches"] == 1 and info["n_discarded"] == 1
+    assert info["design_s_mean"] == 16.0  # the 24.0 s/design contended batch is out
+    assert info["aiclk_median"] == 1000.0  # and so is its depressed clock
+    assert 1011 in info["discards"] and 1011 in info["by_seed"]  # still available to the structural grade
