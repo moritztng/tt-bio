@@ -40,6 +40,8 @@ def main():
     ap.add_argument("--fast", action="store_true")
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--target", default="cdk2x2")
+    ap.add_argument("--size", type=int, default=512, help="token count: the sampler's shapes are "
+                    "set by tokens and atoms, so this is the axis its pieces scale on")
     a = ap.parse_args()
     assert os.environ.get("OF3_DIFFUSION_TRACE") == "0", "run with OF3_DIFFUSION_TRACE=0"
     for p in (TREE, TREE / "scripts" / "gpu_vs_tt", TREE / "perf"):
@@ -55,8 +57,8 @@ def main():
             os.environ["TT_MESH_GRAPH_DESC_PATH"] = mgd
     B.SAMPLING_STEPS = _resolve_sampling_steps(None, "openfold3")
     fx = TREE / "perf" / "size512" / "fixtures"
-    one_fold = B.build_fold("openfold3", TREE / ".msa_xmodel_openfold3_512",
-                            fx / f"{a.target}_512.yaml", fx / f"{a.target}_512.a3m",
+    one_fold = B.build_fold("openfold3", TREE / f".msa_xmodel_openfold3_{a.size}",
+                            fx / f"{a.target}_{a.size}.yaml", fx / f"{a.target}_{a.size}.a3m",
                             samples=1, fast=a.fast)[0]
     one_fold()                                        # cold: compiles, and warms the eager path
     models = [o for o in gc.get_objects() if isinstance(o, F.OpenFold3)]
@@ -120,7 +122,7 @@ def main():
     top_names = {k for k, v in rec.items()
                  if v.get("top_s") and k not in ("null", "_invariants")}
     piece_sum = sum(rec[k]["top_s"] for k in top_names)
-    res = {"fast": a.fast, "target": a.target, "steps": steps, "wall_s": round(wall, 4),
+    res = {"fast": a.fast, "target": a.target, "size": a.size, "steps": steps, "wall_s": round(wall, 4),
            "levers": os.environ.get("TT_BIO_LEVERS", ""),
            "null_bracket_s": round(rec.get("null", {}).get("synced_s", 0.0), 4),
            "pieces": {k: {"n": v["n"], "host_s": round(v["host_s"], 4),
