@@ -306,6 +306,7 @@ class _DevPair:
 
     __slots__ = ("t", "seq_len", "host", "keep", "_tmp")
     dtype = torch.float32
+    device = torch.device("cpu")
 
     def __init__(self, t, seq_len, tmp=False):
         self.t, self.seq_len, self.host, self.keep, self._tmp = t, int(seq_len), None, None, tmp
@@ -597,7 +598,7 @@ class _ReadoutAdapter(torch.nn.Module):
         import ttnn
         if self.w is None:
             self.w = self.ftw._from_torch(self.lin.weight.detach().t().contiguous().float())
-        out = ttnn.linear(z.t, self.w, compute_kernel_config=self.ftw.compute_kernel_config)
+        out = _pair_mm(z.t, self.w, self.ftw.compute_kernel_config)
         ttnn.deallocate(z.t)
         return _DevPair(out, z.seq_len)
 
@@ -955,6 +956,10 @@ def set_device_injection(on: bool) -> None:
 # The resident trunk's pair-sized transfers (z, the injection, its base, the trunk output) tilize on the chip
 # (tenstorrent.upload / download, bit for bit the host permutation). Off = host tilize in ttnn.from_torch.
 DEVICE_UPLOAD = True
+_DEV_PAIR_STATE = env_flag("TT_BIO_ESMFOLD2_DEV_PAIR_STATE", None)
+DEV_PAIR_STATE_STATS = [0, 0]  # [on-device rand+erfinv, host draw+upload]
+_DEV_LM_DROPOUT = env_flag("TT_BIO_ESMFOLD2_DEV_LM_DROPOUT", None)
+DEV_LM_DROPOUT_STATS = [0, 0]  # [on-device dropout, host keep mask]
 
 #: Cast the fold's resident pair to bf16 on a host thread instead of the main one. Nothing reads `zt` until
 #: the trunk's first step has built its injection, so the cast (268 MB at 512 aa, 9 % of the fold's
@@ -1084,9 +1089,10 @@ def _add_pair(z, t, ftw, n=None):
 
 
 def _install_pair_state_draw(model):
-    """Start `_PairStateDraw` at forward entry; `_init_pair_state` takes the result."""
+    """Start `_PairStateDraw` at forward entry; `_init_pair_state` takes the result (or draws on device)."""
     import functools
     import inspect
+    import math
     import types
 
     draw = _PairStateDraw()
@@ -1094,15 +1100,38 @@ def _install_pair_state_draw(model):
     sig = inspect.signature(fwd)
     c_z = model.config.d_pair
 
+    def _use_dev(b):
+        return (b == 1 and not model.training
+                and E.gate(_DEV_PAIR_STATE, "ef2_dev_pair_state"))
+
     @functools.wraps(fwd)
     def forward(*args, **kwargs):
         mask = sig.bind(*args, **kwargs).arguments["token_attention_mask"]
-        if PAIR_STATE_THREAD:
+        if PAIR_STATE_THREAD and not _use_dev(int(mask.shape[0])):
             draw.start((mask.shape[0], mask.shape[1], mask.shape[1], c_z))
         return fwd(*args, **kwargs)
 
+    def _init_pair_state(self, ref):
+        if _use_dev(int(ref.shape[0])):
+            import ttnn
+            L, cz = int(ref.shape[1]), int(ref.shape[-1])
+            n = _bucket_len(L)
+            std = math.sqrt(2.0 / (5.0 * cz))
+            seed = int(torch.randint(0, 2**31 - 1, (1,)).item())
+            u = ttnn.rand((1, n, n, cz), device=self.folding_trunk.m.tt_device,
+                          dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT,
+                          low=-0.9973002, high=0.9973002, seed=seed)
+            e = ttnn.erfinv(u)
+            ttnn.deallocate(u)
+            zt = ttnn.multiply(e, std * math.sqrt(2.0))
+            ttnn.deallocate(e)
+            DEV_PAIR_STATE_STATS[0] += 1
+            return _DevPair(zt, L)
+        DEV_PAIR_STATE_STATS[1] += 1
+        return draw.take(ref)
+
     model.forward = forward
-    model._init_pair_state = types.MethodType(lambda self, ref: draw.take(ref), model)
+    model._init_pair_state = types.MethodType(_init_pair_state, model)
 
 
 def _install_resident_trunk_loop(model):
@@ -1212,9 +1241,19 @@ def _install_resident_trunk_loop(model):
         msa_dev = msa_loops is not None and msa_fixed is None
         on_dev = (_DEVICE_INJECTION and per_loop and isinstance(lm_z, _DevPair)
                   and (not msa_dev or overwrite))
+        dev_drop = on_dev and lm_p > 0.0 and E.gate(_DEV_LM_DROPOUT, "ef2_dev_lm_dropout")
         # The first keep mask draws on its thread while the uploads below run (no RNG use in between).
-        draws = _KeepDraws(lm_z.shape, lm_p, total_steps) if on_dev else None
-        if E.gate(_ZT_BG, "ef2_zt_bg"):
+        draws = _KeepDraws(lm_z.shape, lm_p, total_steps) if (on_dev and not dev_drop) else None
+        if isinstance(z, _DevPair):
+            zt_pool = zt_cast = None
+            zt = z.t
+            if pad and int(zt.shape[1]) != Lp + pad:
+                src = zt
+                zt = ttnn.pad(src, [(0, 0), (0, pad), (0, pad), (0, 0)], value=0.0)
+                ttnn.deallocate(src)
+            elif pad:
+                zt = ttnn.multiply_(zt, real4)
+        elif E.gate(_ZT_BG, "ef2_zt_bg"):
             from concurrent.futures import ThreadPoolExecutor
 
             zt_dt = torch.bfloat16 if DEVICE_UPLOAD else torch.float32
@@ -1264,11 +1303,22 @@ def _install_resident_trunk_loop(model):
                 out = ttnn.multiply_(out, real4)
             return out
 
+        def _draw_lm_x():
+            if dev_drop:
+                seed = int(torch.randint(0, 2**31 - 1, (1,)).item())
+                DEV_LM_DROPOUT_STATS[0] += 1
+                return _DevPair(
+                    ttnn.experimental.dropout(lm_z.t, probability=lm_p, scale=1.0 / (1.0 - lm_p), seed=seed),
+                    lm_z.seq_len,
+                )
+            DEV_LM_DROPOUT_STATS[1] += 1
+            return _lm_dropout(lm_z, lm_p, draws.take())
+
         def inject_dev(step):
             # A per-loop MSA pair is encoded before the LM pair is refined: the MSA encoder is the tighter of the two
             # on a 12 GiB chip, and in the other order it runs with the refined pair held beside it.
             b = base if base is not None else msa_base(msa_loops[min(step, len(msa_loops) - 1)])
-            x = _lm_dropout(lm_z, lm_p, draws.take())
+            x = _draw_lm_x()
             refined = _trunk_on_device(self.lm_encoder.m, x, to_host=False)
             if not _aliases(refined, x.t):
                 ttnn.deallocate(x.t)
@@ -1278,7 +1328,7 @@ def _install_resident_trunk_loop(model):
                 ttnn.deallocate(b)
             n = ttnn.layer_norm(s, weight=ln_w, bias=ln_b, epsilon=norm.eps, compute_kernel_config=ck)
             ttnn.deallocate(s)
-            out = ttnn.linear(n, b_t, compute_kernel_config=ck)
+            out = _pair_mm(n, b_t, ck)
             ttnn.deallocate(n)
             # The host path pads the projection with zeros and LN(0) @ b is not zero. One multiply at the bucket
             # zeroes it; the slice and pad it replaces compiled for every length.
@@ -1985,6 +2035,15 @@ _BH_LM_KEEP = "+lm_qk_chain+lm_gate_ng+lm_k64+lm_linear"
 # (perf/bxf_esmf/conf_rm_check.py, 51 -> 12 ms a fp32 read), same digest. In-fold A-B-B-A, qb1 p150a card 1, -Fast
 # --fast 512 aa, AICLK 1350 every leg, digest 156f1d824a97d3ce on all four, 78 of 78 reads served
 # (artifacts/bxf-esmf/confrm_ab), medians 5.5276 / 5.4276 / 5.4268 / 5.5679 s/fold: -0.121 s (-2.2 %).
+# ef2_dev_pair_state and ef2_dev_lm_dropout are FAST ONLY (they sit at the head of _BH_FAST_EXTRA): both move the
+# random draw, and normal mode is graded on a pLDDT CI test that the Blackhole group did not clear.
+# They draw on the device instead of on the host. The pair state was
+# 184.3 ms of host RNG plus a 117.7 ms upload a fold; ttnn.rand -> erfinv -> multiply reproduces it in 4.44 ms
+# (mean 0.00008, std 0.03870 against 0.03900, range +-0.1133, all finite). The 11 per-loop LM dropout masks were
+# 74.8 ms; ttnn.experimental.dropout runs them in 0.69 ms a call (zero fraction 0.2452, mean 1.0024). Both change
+# the random draw, so they move the structure and are graded, not asserted bit-exact. Galaxy .33 chip 18,
+# ESMFold2-Fast --fast 512 aa, warm median of 4, AICLK 1325-1350 in-fold: 4.800 -> 4.528 s on top of the knob
+# block (-0.272 s, 1.175x against the 5.311/5.324 s base bracket).
 _BH_EXTRA = "+ef2_atom_rope+atom_l1+ef2_keep_mul+ef2_conf_rm"
 # Blackhole --fast takes three more on top of _BH_EXTRA. ws_lut2 runs the pair SwiGLU sigmoid from the 3-segment
 # LUT instead of the degree-2 polynomial, ws_psilu moves that silu onto the packer thread, and trimul_bres_hifi2 runs
@@ -2012,7 +2071,33 @@ _BH_EXTRA = "+ef2_atom_rope+atom_l1+ef2_keep_mul+ef2_conf_rm"
 #     (its g0 leg took a SIGBUS at 52 of 55 reps, so one complex pairs 2 seeds instead of 5; 11 complexes stand.)
 # In-fold screen on the graded stack: 5.712 -> 5.543 s (-0.169 s) at 1350 MHz, inside that loaded box's
 # leg-to-leg drift, so the benchlocked A-B-B-A rate cell is what confirms the second.
-_BH_FAST_EXTRA = "+ws_lut2+ws_psilu+trimul_bres_hifi2+trimul_t1b8+trimul_t1b8_il16"
+# The trunk/diffusion group below had nowhere to live before this split and so never reached either mode on
+# Blackhole. adaln_at is the one that pays in the real fold: the wave-12 ablation priced the 6-lever DiT group
+# on an UNTRACED draw and read every one of them a winner, but the fold runs the draw traced and the group as a
+# group LOSES 0.265 s there, while adaln_at alone wins 0.70 s (dit_mmgate is worth nothing in-fold).
+# dit_gres (with dit_gres_n3, dit_gres_m2) and dit_shoist_mm pay on top of adaln_at; dit_mmgate does not and
+# is left out. Galaxy .33 chip 18, ESMFold2-Fast --fast 512 aa, warm median of 4, AICLK 1318-1350 in-fold:
+# against a 5.672/5.394 s base bracket the group reads 4.707 s with adaln_at alone, 4.391 s with the gres
+# three, and against a 7.054 s base arm in the next (more loaded) session 4.993 s and 4.662 s with
+# dit_shoist_mm on top. Same ordering in --normal, so both modes take the same five.
+_BH_FAST_EXTRA = ("+ef2_dev_pair_state+ef2_dev_lm_dropout"
+                  "+ws_lut2+ws_psilu+trimul_bres_hifi2+trimul_t1b8+trimul_t1b8_il16"
+                  "+ef2_conf_flat+trimul_t2_psig+trimul_sig_lut2+dit_shoist+dit_w8+dit_hifi2"
+                  "+adaln_at+dit_gres+dit_gres_n3+dit_gres_m2+dit_shoist_mm")
+# Blackhole NORMAL takes none of these, and that is a measured verdict, not an omission. The same group was
+# armed in normal mode and graded on both accuracy sets, 11 complexes x 5 seeds x 5 samples a leg: the
+# 512-token set failed on pose (median same-seed deviation 2.487 A against a 1.859 A bar) and the full set on
+# confidence (pLDDT -0.0089, CI [-0.0130, -0.0049], bar 0.005). It is a MODE split, not a set split: the fast
+# bar is a flat 0.03 on pLDDT and the normal bar is 0.005 with a CI test, so the same perturbation clears one
+# and not the other. Two repairs were graded on four more legs and both failed. A leave-one-out screen on the
+# three complexes that dropped most ranked trimul_sig_lut2 as +0.0114 of the group's -0.0178 pLDDT, and cutting
+# it (g2b) did fix confidence (-0.0031 on the panel) while the 512 set still failed on POSE at 2.359 A, which
+# the screen never measured; cutting trimul_t1g8 as well (g3b) passed the full set and made 512 worse at
+# 3.211 A. So the screen ranked the wrong quantity and the normal group has no subset that clears both sets.
+# Speed cost of staying out: the group reads 1.16x in normal mode on p150a (10.62 -> 9.15 s, ESMFold2 --normal,
+# 512 aa cdk2x2, AICLK 1350 in-fold, A-B-B-A in one lane). That ratio is not available at the normal accuracy
+# bar. ws_lofi is a separate, older exclusion: it is the whole normal-mode pLDDT move on its own (0.9172 ->
+# 0.8865 for -0.27 s) and stays fast-only for the same reason.
 
 
 def fold_levers(fast: bool) -> str:
