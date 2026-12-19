@@ -16,14 +16,28 @@ T=${TREE:?TREE unset}
 ARMS=${*:-"base wide base wide base wide base wide"}
 A="--spec $T/perf/dsfix/fixtures/rfd4_S336.yaml --weights nvidia/RFD4-Proteina --part wh --shared-box
    --max-foreign-cores 60 --batch 4 --batches 1 --max-attempts 1 --seed 1000"
-i=0
-for arm in $ARMS; do
-  i=$((i + 1)); d=$O/r$i-$arm
-  [ -f "$d/done" ] && continue          # a cell cut at its cap resumes at the first unfinished run
-  rm -rf "$d"; mkdir -p "$d"
-  if [ "$arm" = wide ]; then export TT_BIO_LEVERS=+tok_mm_wide; else unset TT_BIO_LEVERS; fi
-  echo "$(date -u +%FT%TZ) run $i $arm levers='${TT_BIO_LEVERS:-}'" >> "$O/pair.log"
+# A pair is the unit that survives a cut, not a run. The pool recalls chips under running cells (the whole .108
+# pool was recalled at 12:34Z on 2026-12-19), and a resumed cell lands on whatever chip is free; resuming at the
+# first unfinished run would put a pair's two halves on two chips, which is the confound this script exists to
+# remove. So a pair is skipped only when both halves are done ON ONE CHIP, otherwise both are re-run here.
+one() {  # one ARM DIR: a single whole-design run of one arm, tagged "<chip> <device node>" so the reader can
+         # check a pair shares a chip and sample that node's clock (the pool's UMD -> node map, read at run time)
+  rm -rf "$2"; mkdir -p "$2"
+  python3 -c 'import json, os, sys; c = sys.argv[1]
+print(c, json.load(open(os.path.expanduser("~/spd/galaxy/umd2node.json"))).get(c, "?"))' \
+    "${TT_VISIBLE_DEVICES:?TT_VISIBLE_DEVICES unset}" > "$2/chip" 2>/dev/null || echo "$TT_VISIBLE_DEVICES ?" > "$2/chip"
+  if [ "$1" = wide ]; then export TT_BIO_LEVERS=+tok_mm_wide; else unset TT_BIO_LEVERS; fi
+  echo "$(date -u +%FT%TZ) run ${2##*/} chip $TT_VISIBLE_DEVICES levers='${TT_BIO_LEVERS:-}'" >> "$O/pair.log"
   env TT_BIO_CACHE="$C" BOLTZ_CACHE="$C" HF_HOME="$C/huggingface" \
-    python "$T/perf/rfd4/fair/run.py" $A --out "$d" || exit $?
-  touch "$d/done"
+    python "$T/perf/rfd4/fair/run.py" $A --out "$2" || exit $?
+  touch "$2/done"
+}
+set -- $ARMS
+i=0
+while [ $# -ge 2 ]; do
+  d1=$O/r$((i + 1))-$1; d2=$O/r$((i + 2))-$2; i=$((i + 2))
+  if ! { [ -f "$d1/done" ] && [ -f "$d2/done" ] && cmp -s "$d1/chip" "$d2/chip"; }; then
+    one "$1" "$d1"; one "$2" "$d2"
+  fi
+  shift 2
 done
