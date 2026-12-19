@@ -98,7 +98,7 @@ def test_mode_sets_per_arch(monkeypatch, wormhole):
     # both archs (_WH_EXTRA, _BH_EXTRA).
     assert all(n in fast_set and n in normal_set for n in ("ef2_atom_rope", "atom_l1"))
     # Blackhole's --fast group (_BH_FAST_EXTRA). It passed the fast bar on both accuracy sets, 11 complexes x
-    # 5 seeds x 5 samples (pLDDT -0.0016 on the 512-token set, -0.0077 on the full set, bar 0.03), and FAILED
+    # 5 seeds x 5 samples (pLDDT +0.0012 [-0.0030, +0.0057] on the 512-token set, -0.0043 [-0.0082, -0.0001] on the full set, bar 0.03), and FAILED
     # the normal bar on both (512 pose median 2.487 A against 1.859 A; full pLDDT -0.0089, CI [-0.0130,
     # -0.0049], bar 0.005), with two repair subsets failing four more legs. So it is fast-only, and Blackhole
     # --normal keeps the string main folds today.
