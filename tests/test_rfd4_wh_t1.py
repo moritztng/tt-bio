@@ -14,6 +14,16 @@ def test_t1_levers_registered_and_dropped_in_training():
         assert name in R.TRAIN_DROPS
 
 
+def test_t1_stack_is_wormhole_normal_only():
+    """The graded stack is on by default for RFD4 on Wormhole, and reaches nothing else."""
+    assert R.WH_T1_LEVERS == {"trimul_t1_lofi", "t1_ln_nogb", "trimul_t1_xn8"}
+    assert R.WH_T1_LEVERS <= R.WH_NORMAL_LEVERS
+    # Blackhole's sets, RFD4 training and every other model's set are untouched.
+    assert not (R.WH_T1_LEVERS & (R.NORMAL_LEVERS | R.FAST_LEVERS))
+    assert R.WH_T1_LEVERS <= R.TRAIN_DROPS
+    assert not (R.WH_T1_LEVERS & T.FAST_LEVERS)
+
+
 def test_t1_host_weights_fold_gamma_exact_fp64():
     gen = torch.Generator().manual_seed(42)
     K, H, C = 384, 256, 384

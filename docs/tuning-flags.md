@@ -1282,6 +1282,15 @@ from 19.47 to 17.94 s (1.085x). On 32 binder designs the designed chain moves 5.
 seed-to-seed spread (32/32 under), radius of gyration KS p is 0.967, clashes and bond outliers are unchanged, and
 cross-chip digests match 4/4. The HiFi2 bf16 variant (`pair_block_fast`, 18.45 s at 336 batch 4, 1.061x, n=32
 pass) stays opt-in. Blackhole and RFD4 training are unchanged.
+On Wormhole, RFD4's triangle multiplication runs its three input projections at LoFi while keeping the LayerNorm at
+HiFi4 (`trimul_t1_lofi`), folds that LayerNorm's gamma into the projection weights in float64 on the host so the
+kernel drops two circular buffers, their DRAM reads and the per-row multiply and add (`t1_ln_nogb`), and holds the
+gathered input in block-fp8 (`trimul_t1_xn8`), all three RFD4's Wormhole normal set only. At 336 tokens in the 352
+bucket on one Galaxy chip at 1000 MHz, four designs drop from 16.48 to 16.12 s each (1.022x, counterbalanced over
+four parts and eight chips, 32 designs an arm). The designed chain moves 5.03 A median against a 27.19 A
+seed-to-seed spread (32/32 under), radius of gyration KS p is 0.999, clashes and bond outliers are unchanged at
+zero, and the binder grade passes. `t1_ln_nogb` only applies to a checkpoint whose T1 LayerNorm bias is zero
+(`nvidia/RFD4-Proteina`'s is); one with a bias keeps the previous kernel. Blackhole and RFD4 training are unchanged.
 The triangle multiplication's input kernel writes its gate in block-fp8 for the output kernel to read
 (`trimul_t1g8`), and the output kernel's projection runs at HiFi2 (`trimul_tail_hifi2`), both RFD4's set only. The
 512-token trunk goes from 23.84 to 23.17 s a design (1.029x, 1350 MHz, paired), 384 1.024x and 256 1.032x; the

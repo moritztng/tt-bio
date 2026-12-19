@@ -1663,6 +1663,20 @@ FAST_LEVERS = NORMAL_LEVERS
 #: numerics do not move and none of them belongs in TRAIN_DROPS.
 WH_TOKEN_LEVERS = frozenset({"tok_exact_clean", "tok_qkvg_packed", "tok_attn_mask_fused",
                              "tok_cond_bcast", "tok_min_mm"})
+#: The T1 stack, graded and timed as one stack (state/rfn/WH-T1.md). `trimul_t1_lofi`: T1's projection matmuls at
+#: LoFi, LayerNorm held at HiFi4. `t1_ln_nogb`: T1's LayerNorm gamma is folded in float64 into the three projection
+#: weights on host, so the kernel drops the gamma and beta circular buffers (48 KB of L1), their DRAM reads, the
+#: row-0 broadcast and multicast, and the `* gamma` / `+ beta` in both halves of the triangle multiplication. It
+#: applies only where the checkpoint's T1 LayerNorm bias is zero (`_t1_zero_ln_b`), which `nvidia/RFD4-Proteina`'s
+#: is; a checkpoint with a bias keeps the old path. `trimul_t1_xn8`: the single-group `xn` circular buffer is
+#: block-fp8 (192 -> 102 KB), halving its pack and unpack traffic across the 17 matmuls of a unit.
+#: 336 tokens in the 352 bucket at AICLK 1000 MHz on `.108`, counterbalanced ABBA over 4 parts and 8 chips,
+#: 32 designs an arm, no discarded batch: 16.477 -> 16.115 s a design (-0.362 s, 1.0224x). Official binder grade
+#: PASS at n=32 (Rg KS d 0.094 p 0.999, CA bond outliers and clashes identical at 0, no non-finite coordinate,
+#: CA RMSD median 5.03 A against a 27.19 A seed floor, 32/32 under). T1 itself goes 5.44 -> 5.08 s a design.
+#: Against float64 the stack is 0.0228 rel RMS on T1's own outputs where HiFi2 base is 0.0156; `t1_ln_nogb` alone
+#: is better than base (0.0130) because the fold happens in float64.
+WH_T1_LEVERS = frozenset({"trimul_t1_lofi", "t1_ln_nogb", "trimul_t1_xn8"})
 #: Wormhole `--fast` adds `mask_at_mix_z8` and leaves `pair_bias_fuse` out (ungraded under Wormhole `--fast`). At the gapboard shape (336 tokens in the 352 bucket, thinking_medium, b1)
 #: it is -1.31 / -1.46 s on a 28.56 s design (-4.9 %), WH paired A/B on one Galaxy chip at AICLK 1000, two rounds of
 #: 6 per arm. Grade at that shape, 12 paired seeds: designed-chain CA RMSD median 6.73 A against a 28.51 A seed floor,
@@ -1716,8 +1730,10 @@ WH_FAST_LEVERS = ((NORMAL_LEVERS - {"pair_bias_fuse"})
 #: determinism 4/4 bit-identical, 128 b8 / 256 b4 / 512 b1 smokes finite. Official n=32 binder grade PASS (Rg KS d=0.125
 #: p=0.967, CA RMSD median 5.13 A against a 28.38 A seed floor, 32/32 under; state/rfn/WH-TRANSITION.md). `pair_block_fast`
 #: (HiFi2 bf16, -1.116 s at b4, n=32 PASS) remains opt-in. Blackhole is graded separately.
-WH_NORMAL_LEVERS = (NORMAL_LEVERS | {"trimul_t1_stats", "trimul_t1_fgmask", "trimul_t2_psig", "trimul_t1b8_near",
-                                     "pair_block_lofi", "trimul_t2pk", "trimul_ln_fused"} | WH_TOKEN_LEVERS)
+#: `WH_T1_LEVERS` is the T1 stack above (-0.362 s a design at 336 b4, n=32 grade PASS, state/rfn/WH-T1.md).
+WH_NORMAL_LEVERS =(NORMAL_LEVERS | {"trimul_t1_stats", "trimul_t1_fgmask", "trimul_t2_psig", "trimul_t1b8_near",
+                                     "pair_block_lofi", "trimul_t2pk", "trimul_ln_fused"}
+                    | WH_TOKEN_LEVERS | WH_T1_LEVERS)
 
 
 #: Levers training leaves out (D43, state/r4t/rows/perf.md): every lever that serves at crop 256. With all on, the

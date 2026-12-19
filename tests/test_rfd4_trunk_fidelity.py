@@ -76,9 +76,11 @@ def test_pair_stream_fusions_are_wormhole_normal_only(monkeypatch, wormhole):
     assert (wh_normal_only <= TR.mode_levers()) == wormhole
     assert (wh_both <= TR.mode_levers()) == wormhole
     expected = TR.NORMAL_LEVERS | {"pair_block_lofi"} if wormhole else TR.NORMAL_LEVERS
-    assert TR.mode_levers() - wh_normal_only - wh_both - TR.WH_TOKEN_LEVERS == expected
+    assert TR.mode_levers() - wh_normal_only - wh_both - TR.WH_TOKEN_LEVERS - TR.WH_T1_LEVERS == expected
+    assert (TR.WH_T1_LEVERS <= TR.mode_levers()) == wormhole
     monkeypatch.setattr(T, "_FAST_MODE", True)
     assert not wh_normal_only & TR.mode_levers()
+    assert not TR.WH_T1_LEVERS & TR.mode_levers()
     assert (wh_both <= TR.mode_levers()) == wormhole
 
 
