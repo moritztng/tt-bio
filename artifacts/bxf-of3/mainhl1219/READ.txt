@@ -1,0 +1,26 @@
+fast A1 74ede7350 rate 14.273 aiclk {'median': 1350, 'min': 800, 'max': 1350, 'n': 113} ok True attempts [1] load 5.1
+fast A2 74ede7350 rate 14.371 aiclk {'median': 1350, 'min': 800, 'max': 1350, 'n': 113} ok True attempts [1] load 7.4
+fast M1 b72e248c1 rate 9.541 aiclk {'median': 1350, 'min': 800, 'max': 1350, 'n': 103} ok True attempts [1] load 7.5
+fast M2 b72e248c1 rate 9.636 aiclk {'median': 1350, 'min': 800, 'max': 1350, 'n': 83} ok True attempts [1] load 5.3
+fast W 74ede7350 rate 14.324 aiclk {'median': 1350, 'min': 800, 'max': 1350, 'n': 113} ok True attempts [1] load 5.4
+fast X1 2ea828f46 rate 8.27 aiclk {'median': 1350, 'min': 800, 'max': 1350, 'n': 96} ok True attempts [1] load 9.4
+fast X2 2ea828f46 rate 8.491 aiclk {'median': 1350, 'min': 800, 'max': 1350, 'n': 76} ok True attempts [1] load 9.6
+fast: A 14.322 M 9.588 X 8.380 s/fold  A/M 1.494x  A/X 1.709x  M/X 1.144x  bar(A/1.5) 9.548
+  A digests equal across replicates: True
+  M digests equal across replicates: True
+  X digests equal across replicates: True
+  M == X per target: True  A == M per target: False
+  A vs M differing targets: ['9LV4_512', '9TH6_512', '9TY2_512', '9W3L_512', '9W8A_512', '28VJ_512', '9W89_512']
+normal A1 74ede7350 rate 15.038 aiclk {'median': 1350, 'min': 800, 'max': 1350, 'n': 116} ok True attempts [1] load 6.4
+normal A2 74ede7350 rate 15.288 aiclk {'median': 1350, 'min': 800, 'max': 1350, 'n': 117} ok True attempts [1] load 4.8
+normal M1 b72e248c1 rate 10.272 aiclk {'median': 1350, 'min': 800, 'max': 1350, 'n': 108} ok True attempts [1] load 8.0
+normal M2 b72e248c1 rate 10.25 aiclk {'median': 1350, 'min': 800, 'max': 1350, 'n': 85} ok True attempts [1] load 6.3
+normal W 74ede7350 rate 15.141 aiclk {'median': 1350, 'min': 800, 'max': 1350, 'n': 138} ok True attempts [1] load 4.8
+normal X1 2ea828f46 rate 8.913 aiclk {'median': 1350, 'min': 800, 'max': 1350, 'n': 99} ok True attempts [1] load 8.9
+normal X2 2ea828f46 rate 9.225 aiclk {'median': 1350, 'min': 800, 'max': 1350, 'n': 79} ok True attempts [1] load 8.3
+normal: A 15.163 M 10.261 X 9.069 s/fold  A/M 1.478x  A/X 1.672x  M/X 1.131x  bar(A/1.5) 10.109
+  A digests equal across replicates: True
+  M digests equal across replicates: True
+  X digests equal across replicates: True
+  M == X per target: True  A == M per target: False
+  A vs M differing targets: ['9LV4_512', '9TH6_512', '9TY2_512', '9W3L_512', '9W8A_512', '28VJ_512', '9W89_512']

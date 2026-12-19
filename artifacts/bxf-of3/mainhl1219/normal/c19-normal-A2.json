@@ -1,0 +1,85 @@
+{
+ "tree": "/home/ttuser/bxf/of3-trees/74ede7350",
+ "sha": "74ede7350",
+ "fast": false,
+ "samples": 1,
+ "inputs": [
+  "9TH6_512",
+  "9W89_512",
+  "9W8A_512",
+  "9TY2_512",
+  "9W3L_512",
+  "9LV4_512",
+  "28VJ_512"
+ ],
+ "card": 19,
+ "host": "DC16-2-BG-0103-u13-33",
+ "started": "2026-12-19T15:07:17Z",
+ "folds": [
+  {
+   "job": "9LV4_512",
+   "status": "ok",
+   "attempts": 1,
+   "end_s": 26.75,
+   "runtime_s": 20.3,
+   "atoms": "a8801c73e5026ae7"
+  },
+  {
+   "job": "9TH6_512",
+   "status": "ok",
+   "attempts": 1,
+   "end_s": 42.929,
+   "runtime_s": 16.2,
+   "atoms": "64cdae72370de183"
+  },
+  {
+   "job": "9TY2_512",
+   "status": "ok",
+   "attempts": 1,
+   "end_s": 58.697,
+   "runtime_s": 15.8,
+   "atoms": "6d6c4ee978560410"
+  },
+  {
+   "job": "9W3L_512",
+   "status": "ok",
+   "attempts": 1,
+   "end_s": 73.85,
+   "runtime_s": 15.1,
+   "atoms": "def398fa1d2ee370"
+  },
+  {
+   "job": "9W8A_512",
+   "status": "ok",
+   "attempts": 1,
+   "end_s": 88.553,
+   "runtime_s": 14.7,
+   "atoms": "609c39feba3a4741"
+  },
+  {
+   "job": "28VJ_512",
+   "status": "ok",
+   "attempts": 1,
+   "end_s": 103.413,
+   "runtime_s": 14.8,
+   "atoms": "fcc3329434036aaf"
+  },
+  {
+   "job": "9W89_512",
+   "status": "ok",
+   "attempts": 1,
+   "end_s": 118.478,
+   "runtime_s": 15.1,
+   "atoms": "a056872261f04f3c"
+  }
+ ],
+ "ok": true,
+ "rate_s": 15.288,
+ "loadavg": 4.82080078125,
+ "aiclk": {
+  "median": 1350,
+  "min": 800,
+  "max": 1350,
+  "n": 117
+ }
+}
