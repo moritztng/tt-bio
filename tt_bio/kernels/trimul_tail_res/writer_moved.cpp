@@ -10,7 +10,7 @@
 // row is always read before this same core writes it, and no other core touches the row.
 #include "api/dataflow/dataflow_api.h"
 
-// Bench-only (trimul_tail.T2_DMABL, 0 in every model path): 4 skips the g / z reads, 8 the writes.
+// Bench-only (trimul_tail.T2_DMABL, 0 in every model path): 4 skips the g / z reads, 8 the writes. 16 skips the g reads alone.
 #ifndef T2_DMABL
 #define T2_DMABL 0
 #endif
@@ -66,7 +66,7 @@ void kernel_main() {
             for (uint32_t t = 0; t < Nt; ++t, wm += tm) noc_async_read_page(jt * Nt + t, mk, wm);
         }
         for (uint32_t r = 0; r < ((T2_DMABL & 4) ? 0 : Mb); ++r, m += St) {
-            for (uint32_t t = 0; t < gt; ++t, wg += tg) noc_async_read_page(m * gt + t, g, wg);
+            if constexpr (!(T2_DMABL & 16)) for (uint32_t t = 0; t < gt; ++t, wg += tg) noc_async_read_page(m * gt + t, g, wg);
             for (uint32_t t = 0; t < Nt; ++t, wz += tb) noc_async_read_page(m * Nt + t, z, wz);
         }
         noc_async_read_barrier();
