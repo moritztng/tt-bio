@@ -59,6 +59,12 @@ if [ -n "${SIZE:-}" ]; then
     sed -e 's|\"221-221, |\"$((SIZE-115))-$((SIZE-115)), |' -e 's|input: \.\./\.\./|input: $(dirname $(dirname $(dirname $REF)))/|' $REF > $SPEC"
 fi
 BATCHES=${BATCHES:-4}
+# A sub-run normally starts from an empty dir. RESUME=1 keeps it and passes --resume, so a cell the lender
+# recalls mid-arm keeps the measure batches it already finished and the next attempt runs only the missing
+# seeds: on a box whose chips go back to serving every few minutes, that is the difference between an arm
+# that lands and one that restarts forever.
+RM="rm -rf \$O"; RES=""
+if [ "${RESUME:-}" = 1 ]; then RM=": keep \$O, --resume continues it"; RES=" --resume"; fi
 PY=python
 [ "${FAST:-}" = 1 ] && PY="python -c 'import os, runpy, sys; from tt_bio.tenstorrent import set_fast_mode; set_fast_mode(True); sys.argv = sys.argv[1:]; sys.path.insert(0, os.path.dirname(sys.argv[0])); runpy.run_path(sys.argv[0], run_name=\"__main__\")'"
 
@@ -80,11 +86,11 @@ T=$tree
 one() {  # one <L|B>
   if [ \$1 = L ]; then O=\$HOME/$R/out/$larm-$p; LEV="TT_BIO_LEVERS=$lev"; else O=\$HOME/$R/out/$barm-$p; LEV="${BLEV:+TT_BIO_LEVERS=$BLEV }TT_BIO_ROW=$ROW"; fi
   [ -f \$O/done ] && return 0
-  rm -rf \$O
+  $RM
   TREE=\$T bash \$HOME/$R/run_cell.sh \$CHIP \$O/cell 1300 -- \\
     env TT_BIO_CACHE=$CACHE BOLTZ_CACHE=$CACHE HF_HOME=$CACHE/huggingface \$LEV \\
     $PY \$T/perf/rfd4/fair/run.py --spec $SPEC --weights nvidia/RFD4-Proteina \\
-      --out \$O --part wh --shared-box --max-foreign-cores 60 $width \\
+      --out \$O --part wh --shared-box --max-foreign-cores 60 $width$RES \\
       --batches $BATCHES --max-attempts $BATCHES --seed $seed || exit \$?
   echo \$CHIP > \$O/chip
   touch \$O/done
