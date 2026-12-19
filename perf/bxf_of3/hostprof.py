@@ -42,6 +42,8 @@ def main():
     ap.add_argument("--target", default="cdk2x2")
     ap.add_argument("--repeat", type=int, default=4)
     ap.add_argument("--fast", action="store_true")
+    ap.add_argument("--samples", type=int, default=1,
+                    help="diffusion samples per fold; the served path, trace on, one fold carries all")
     ap.add_argument("--label", default="hostprof")
     ap.add_argument("--spy", default="", help="py-spy binary; omit to skip the frame profile")
     ap.add_argument("--out", type=Path, required=True)
@@ -85,10 +87,10 @@ def main():
     fixdir = tree / "perf" / "size512" / "fixtures"
     tgt, a3m = fixdir / f"{a.target}_{a.size}.yaml", fixdir / f"{a.target}_{a.size}.a3m"
     msa_dir = tree / f".msa_xmodel_{a.model}_{a.size}"
-    one_fold, meta = B.build_fold(a.model, msa_dir, tgt, a3m, fast=a.fast)[:2]
+    one_fold, meta = B.build_fold(a.model, msa_dir, tgt, a3m, samples=a.samples, fast=a.fast)[:2]
 
     rec = {"label": a.label, "model": a.model, "tree": str(tree), "fast": a.fast,
-           "size": a.size, "target": a.target, "pid": os.getpid(),
+           "size": a.size, "target": a.target, "samples": a.samples, "pid": os.getpid(),
            "card": os.environ.get("TT_VISIBLE_DEVICES"), "host": os.uname().nodename,
            "torch_threads": torch.get_num_threads(), "ncpu": os.cpu_count(),
            "omp": os.environ.get("OMP_NUM_THREADS"),
