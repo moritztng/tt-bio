@@ -98,6 +98,18 @@ def _split2_mm(a, b, dtype, ckc, *, transpose_b: bool = False):
     return out
 
 
+def _split2_mm_pre(a_hi, a_lo, b_hi, b_lo, dtype, ckc, *, transpose_b: bool = False):
+    """Exact fp32 matmul from pre-split bf16 (hi, lo) pairs (untaped inference fast path)."""
+    m0 = ttnn.matmul(a_hi, b_hi, transpose_b=transpose_b, dtype=dtype, compute_kernel_config=ckc)
+    m1 = ttnn.matmul(a_hi, b_lo, transpose_b=transpose_b, dtype=dtype, compute_kernel_config=ckc)
+    m2 = ttnn.matmul(a_lo, b_hi, transpose_b=transpose_b, dtype=dtype, compute_kernel_config=ckc)
+    m01 = ttnn.add(m0, m1)
+    out = ttnn.add(m01, m2)
+    for t in (m0, m1, m2, m01):
+        ttnn.deallocate(t)
+    return out
+
+
 class DeviceHeads:
     """On-card FlowGlue heads in float32.
 
@@ -149,10 +161,36 @@ class DeviceHeads:
         self.ins_q_w = up_lin(get_w("insertion_q_proj.weight", glue.insertion_q_proj.weight))
         self.ins_k_w = up_lin(get_w("insertion_k_proj.weight", glue.insertion_k_proj.weight))
 
+        # Static inference fast path: fold RMSNorm weights into the linear weights and pre-split
+        # fp32 weights into bf16 (hi, lo) pairs so untaped inference steps run one RMSNorm, one
+        # packed [bb_ca | local_latents] matmul, and one PCIe download instead of three.
+        self._ll_dim = int(glue.local_latents_linear[1].weight.shape[0])
+        self._ca_ll_hi = self._ca_ll_lo = None
+        self._seq_hi = self._seq_lo = None
+        if state is None and self.dtype == ttnn.float32:
+            def up_split(w_f32: torch.Tensor):
+                w_c = w_f32.detach().float().contiguous()
+                hi = w_c.to(torch.bfloat16)
+                lo = (w_c - hi.float()).to(torch.bfloat16)
+                return (
+                    ttnn.from_torch(hi, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device),
+                    ttnn.from_torch(lo, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device),
+                )
+
+            ca_f = (glue.ca_linear[1].weight.float() * glue.ca_linear[0].weight.float()[None, :]).t()
+            ll_f = (glue.local_latents_linear[1].weight.float()
+                    * glue.local_latents_linear[0].weight.float()[None, :]).t()
+            self._ca_ll_hi, self._ca_ll_lo = up_split(torch.cat([ca_f, ll_f], dim=1))
+            if self.sequence_readout_enabled:
+                seq_f = (glue.sequence_readout[1].weight.float()
+                         * glue.sequence_readout[0].weight.float()[None, :]).t()
+                self._seq_hi, self._seq_lo = up_split(seq_f)
+
     def deallocate(self) -> None:
         """Free all device weight tensors held by this module."""
         for attr in ("ca_norm_w", "ca_w", "ll_norm_w", "ll_w",
-                     "seq_norm_w", "seq_w", "ins_q_w", "ins_k_w"):
+                     "seq_norm_w", "seq_w", "ins_q_w", "ins_k_w",
+                     "_ca_ll_hi", "_ca_ll_lo", "_seq_hi", "_seq_lo"):
             t = getattr(self, attr, None)
             if t is not None:
                 ttnn.deallocate(t)
@@ -286,3 +324,58 @@ class DeviceHeads:
                 ttnn.deallocate(s32)
 
         return out
+
+    def call_host(self, s, n: int, emit_ca: torch.Tensor, emit_ll: torch.Tensor,
+                  pad_m: torch.Tensor | None, *, insertion: bool = True,
+                  sequence: bool = True) -> dict[str, dict[str, torch.Tensor]]:
+        """Untaped inference fast path returning masked host fp32 tensors directly.
+
+        Folds the RMSNorm weights into pre-split bf16 (hi, lo) weight pairs so non-final steps
+        execute one RMSNorm, one packed [bb_ca | local_latents] matmul, and one PCIe download.
+        """
+        from ..tenstorrent import download
+
+        run_seq = bool(sequence and self.sequence_readout_enabled and self._seq_hi is not None)
+        s32 = s if s.dtype == self.dtype else ttnn.typecast(s, self.dtype)
+        s_rms = ttnn.rms_norm(s32, epsilon=EPS, compute_kernel_config=self.ckc)
+        a_hi = ttnn.typecast(s_rms, ttnn.bfloat16)
+        a_hi32 = ttnn.typecast(a_hi, ttnn.float32)
+        a_lo32 = ttnn.subtract(s_rms, a_hi32)
+        ttnn.deallocate(a_hi32)
+        a_lo = ttnn.typecast(a_lo32, ttnn.bfloat16)
+        ttnn.deallocate(a_lo32)
+        ttnn.deallocate(s_rms)
+
+        ca_ll_dev = _split2_mm_pre(a_hi, a_lo, self._ca_ll_hi, self._ca_ll_lo, self.dtype, self.ckc)
+        seq_dev = (_split2_mm_pre(a_hi, a_lo, self._seq_hi, self._seq_lo, self.dtype, self.ckc)
+                   if run_seq else None)
+        ttnn.deallocate(a_hi)
+        ttnn.deallocate(a_lo)
+
+        ins_dev = None
+        if insertion:
+            q = _split2_mm(s32, self.ins_q_w, self.dtype, self.ckc)
+            k = _split2_mm(s32, self.ins_k_w, self.dtype, self.ckc)
+            ins_dev = _split2_mm(q, k, self.dtype, self.ckc, transpose_b=True)
+            ttnn.deallocate(q)
+            ttnn.deallocate(k)
+
+        if s32 is not s:
+            ttnn.deallocate(s32)
+
+        param = self.cfg["output_parameterization"]
+        ca_ll = download(ca_ll_dev)
+        ttnn.deallocate(ca_ll_dev)
+        host: dict[str, dict[str, torch.Tensor]] = {
+            "bb_ca": {param["bb_ca"]: ca_ll[:, :n, :3] * emit_ca},
+            "local_latents": {param["local_latents"]: ca_ll[:, :n, 3:3 + self._ll_dim] * emit_ll},
+        }
+        if seq_dev is not None:
+            seq = download(seq_dev)
+            ttnn.deallocate(seq_dev)
+            host["sequence"] = {"logits": seq[:, :n] * pad_m}
+        if ins_dev is not None:
+            ins = download(ins_dev)
+            ttnn.deallocate(ins_dev)
+            host["insertion"] = {"logits": ins[:, :n, :n] * self._insertion_head_scale}
+        return host

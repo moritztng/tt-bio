@@ -26,6 +26,7 @@ move against the accuracy bar and the seed-to-seed spread.
 | [`TT_BIO_AF2_COL_DEPTH2`](#bindcraft-2-round-kernels) | on | AF2-IG, BindCraft 2 | within 0.30 A for AF2-IG; BindCraft 2 design metrics not worse |
 | [`TT_BIO_AF2_T2CM`](#bindcraft-2-round-kernels) | on in a BindCraft 2 round on Blackhole | BindCraft 2 on Blackhole | moves, design metrics not worse |
 | [`TT_BIO_COL_MIX`](#bindcraft-2-round-kernels) | on in a BindCraft 2 round, Blackhole only | BindCraft 2 | moves, inside the design-outcome bar |
+| [`TT_BIO_TOK_MIN_MM_BH`](#tt_bio_tok_min_mm_bh) | off, opt-in (Blackhole only) | RFD4-Proteina on Blackhole | moves, inside the binder grade and under the seed spread |
 | [`TT_BIO_TRIMUL_GIN_BIASED`](#bindcraft-2-round-kernels) | on in a BindCraft 2 round on Blackhole | BindCraft 2 on Blackhole | moves, design metrics not worse |
 | [`TT_BIO_ATOM_AXIS_BUCKET`](#tt_bio_atom_axis_bucket) | on | | identical at 298 residues, not guaranteed at 512 |
 | [`TT_BIO_ATOM_SHIFT_GATHER`](#tt_bio_atom_shift_gather) | on | | identical |
@@ -2300,6 +2301,27 @@ pair rel_l2 against a float64 reference improves 0.021702 to 0.018661.
 
 `TT_BIO_TRIATT_DIVIDING_K=0` is the way back, read live rather than at import so one process can
 A/B both arms.
+
+## `TT_BIO_TOK_MIN_MM_BH`
+
+Default: off, opt-in (Blackhole only).
+
+RFD4's token-track linears run on a per-shape block table (`tok_min_mm`). When enabled with
+`TT_BIO_TOK_MIN_MM_BH=1`, Blackhole takes its own measured fp32-accumulation override table
+(`keepacc`) instead of the Wormhole blocks.
+
+It stays off by default because both `p150a` (`qb1`) and `p300c` (`qb2`) report a `(11, 10)` grid,
+and on the merged landing tree `keepacc` lost to the Wormhole block table at 256 tokens `b32 l16`
+on both boards (`-0.46%` on `qb2` at 1275-1281 MHz, `-0.70%` clock-scaled / `-1.07%` dps on `qb1`
+at 1325-1343 MHz) and tied or lost at 128 tokens `b64` (`-1.12%` on `qb2`, `-0.02%` device time
+on `qb1`). The binder grade passed on the landing tree against the Wormhole block table (n=64 an
+arm, `qb2` card 2, `Rg` KS `d=0.109 p=0.838`, median shift `-0.003 A`).
+
+`TT_BIO_TOK_MIN_MM_BH=1` opts in for measurement.
+
+An earlier version of the table also let these matmuls accumulate in half precision. That version
+failed the binder grade (radius of gyration KS `p=0.0038`) and is not what ships;
+`TT_BIO_TOK_MIN_MM_BH_KEEPACC=0` is the way to ask for it, and it is for measurement only.
 
 ## `TT_BIO_TRIATT_FUSED_QKVG`
 
