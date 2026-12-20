@@ -136,11 +136,13 @@ def _res_depth(base, ct, n_res) -> int:
 # WS_RES_X on; False runs `x + f(LN(x))` with the residual re-read into c_20 (perf/spd_m_protenix6/resx_parity.py's
 # bit-identity reference only).
 RES_X = True
+RES_X_Z8 = True
 
 
 def _res_x(x, ln, resid, resid2) -> bool:
     """The prologue's raw x row is the residual (`x + f(LN(x))`): fc3 seeds from it in c_5 (WS_RES_X), no c_20."""
-    return RES_X and bool(ln) and resid is x and resid2 is None and x.dtype == ttnn.bfloat16
+    return (RES_X and bool(ln) and resid is x and resid2 is None
+            and (x.dtype == ttnn.bfloat16 or (RES_X_Z8 and x.dtype == ttnn.bfloat8_b)))
 
 
 def gres_eligible(x, w12, w3, resid, gate, l1acc=False) -> bool:
@@ -248,7 +250,8 @@ def _build(x, w12, w3, out, device, mt, kt, nh, ct, fidelity, defines, silu_poly
         no_zb_pack = ("WS_PB_NO_ZB_PACK", "1") in defines
         cbs = ([cb(X_CB, kt, x.dtype), cb(W3_CB, nh * ct, w3.dtype), cb(HID_CB, nh, act_dt),
                 cb(OUT_CB, 2 * ct if no_zb_pack else ct, rd)]
-               + ([] if nocopy or gres is not None else [cb(OUTB_CB, ct)]) + [cb(RES_CB, ct, rd)]
+               + ([] if nocopy or gres is not None else [cb(OUTB_CB, ct)])
+               + ([] if ("WS_RES_X", "1") in defines else [cb(RES_CB, ct, rd)])
                + ([] if gres is None else [cb(GRES_CB, ct, ttnn.float32)]) + cbs[4:])
     elif ("WS_RESID", "1") in defines and ("WS_RES_X", "1") not in defines:
         base = (_l1_bytes(kt, nh, ct, w12.dtype, x.dtype) + (ln_bytes(kt) if ln is not None else 0)
@@ -447,6 +450,8 @@ def pair_swiglu(x, w12, w3, fidelity=ttnn.MathFidelity.HiFi4, defines=(), silu_p
         defines = tuple(defines) + (("WS_RES32", "1"), ("WS_GRES", "1"), ("WS_GRES_ROWS", str(rows_g)))
     elif resid_src is None and resid is x and x.dtype == ttnn.bfloat8_b and ln is not None:
         defines = tuple(defines) + (("WS_RES32", "1"), ("WS_RES_NOCOPY", "1"), ("WS_Z8", "1"))
+        if _res_x(x, ln, resid, resid2):
+            defines = defines + (("WS_RES_X", "1"),)
     elif resid_src is None and _res_x(x, ln, resid, resid2):
         defines = tuple(defines) + (("WS_RES_X", "1"),)
     if ln is not None:
