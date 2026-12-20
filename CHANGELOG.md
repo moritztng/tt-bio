@@ -40,6 +40,11 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
   radius of gyration KS p is 0.999, clashes and bond outliers stay at zero, and the binder grade passes. The scale
   fold applies only to a checkpoint whose triangle LayerNorm bias is zero, as `nvidia/RFD4-Proteina`'s is.
   Blackhole and RFD4 training are unchanged ([details](docs/tuning-flags.md#tt_bio_levers)).
+- **Opt-in Wormhole T1 pair-combined writer (`trimul_t1_wpair`).** Off by default (`TT_BIO_LEVERS=+trimul_t1_wpair`).
+  Stages each face pair's mantissas in DRAM layout and issues 512 B mantissa + 32 B exponent writes once per pair
+  with a deferred flush, gated by the L1 budget (`bfp8` enabled, `bf16` falls back). At 336 tokens batch 4 on `.108`
+  (1000 MHz, same-chip ABBA) it saves 0.440 s a design (1.030x) with bit-identical digests across all 28 completed
+  designs ([details](docs/tuning-flags.md#tt_bio_levers)).
 
 ## [0.61.0] - 2026-12-19
 
