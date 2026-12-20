@@ -218,14 +218,16 @@ def main():
 
     def make_arms(is_b8: bool):
         pb_rc = minrecfg_b8 if is_b8 else norecfg_bf16
-        tvr_base = d_base + h2 + tvr + pb_rc + pb_pair
+        tvr_base = d_base + h2 + tvr + (norecfg_bf16 if not is_b8 else ()) + pb_pair
         return [
             ("lofi_cur", lambda z: run_cfg(z, w_fold, ln, wt, lofi, d_base + h4 + pb_pair, True), True),
             ("c_xc_tvr", lambda z: run_cfg(z, w_fold, ln, wt, lofi, tvr_base, True), True),
+            ("c_minrc", lambda z: run_cfg(z, w_fold, ln, wt, lofi, d_base + h2 + tvr + pb_rc + pb_pair, True), True),
             ("c_frstd", lambda z: run_cfg(z, w_fold, ln, wt, lofi, tvr_base + frstd, True), True),
             ("c_nozb", lambda z: run_cfg(z, w_fold, ln, wt, lofi, tvr_base + nozb, True), True),
             ("c_fc1sa", lambda z: run_cfg(z, w_fold, ln, wt, lofi, tvr_base + fc1sa, True), True),
-            ("c_all", lambda z: run_cfg(z, w_fold, ln, wt, lofi, tvr_base + frstd + nozb + fc1sa, True), True),
+            ("c_all", lambda z: run_cfg(z, w_fold, ln, wt, lofi,
+                                        d_base + h2 + tvr + pb_rc + pb_pair + frstd + nozb + fc1sa, True), True),
             ("c_all_lofi", lambda z: run_cfg(z, w_fold, ln, wt, lofi,
                                              d_base + lo + tvr + pb_rc + pb_pair + frstd + nozb + fc1sa, True), True),
             ("c_no_pb", lambda z: run_cfg(z, w_fold, ln, wt, lofi, d_base + h2 + tvr + frstd + fc1sa, False), False),
