@@ -40,11 +40,11 @@ for arm in $ARMS; do
   fi
   echo "$(date -u +%FT%TZ) [abba] r${i}-${arm} levers='$LV'" | tee -a "$OUT/abba.log"
   if [ -n "$LV" ]; then
-    env TT_BIO_LEVERS="$LV" timeout 900 "$PY" "$ROOT/perf/fair/run.py" \
+    env TT_BIO_LEVERS="$LV" timeout 900 "$PY" "$ROOT/perf/rfd4/fair/run.py" \
       --spec "$SPEC512" --weights "$W" --part "$PART" --shared-box --max-foreign-cores 64 \
       --batch 16 --batches 1 --max-attempts 1 --seed 1000 --quiet-timeout 0 --out "$d" 2>&1 | tee "$d/run.log"
   else
-    env -u TT_BIO_LEVERS timeout 900 "$PY" "$ROOT/perf/fair/run.py" \
+    env -u TT_BIO_LEVERS timeout 900 "$PY" "$ROOT/perf/rfd4/fair/run.py" \
       --spec "$SPEC512" --weights "$W" --part "$PART" --shared-box --max-foreign-cores 64 \
       --batch 16 --batches 1 --max-attempts 1 --seed 1000 --quiet-timeout 0 --out "$d" 2>&1 | tee "$d/run.log"
   fi
