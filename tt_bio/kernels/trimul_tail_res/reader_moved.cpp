@@ -51,6 +51,9 @@
 #ifndef T2_RD_GZ
 #define T2_RD_GZ 0
 #endif
+#ifndef T2STATS
+#define T2STATS 0
+#endif
 
 void kernel_main() {
     constexpr uint32_t Kt = get_compile_time_arg_val(0);
@@ -98,6 +101,9 @@ void kernel_main() {
     constexpr uint32_t STAGE_TILE = 2 * PART_ROW_BYTES;
 
     generate_reduce_scaler(cb_scaler, SCALER);
+#if T2STATS
+    generate_reduce_scaler(tt::CBIndex::c_23, get_compile_time_arg_val(z_args.next_compile_time_args_offset()));
+#endif
     {
         cb_reserve_back(cb_eps, 1);
         volatile tt_l1_ptr uint32_t* p = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_eps));

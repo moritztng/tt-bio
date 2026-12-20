@@ -17,6 +17,9 @@
 #ifndef T2_RD_GZ
 #define T2_RD_GZ 0
 #endif
+#ifndef T2STATS
+#define T2STATS 0
+#endif
 
 void kernel_main() {
     constexpr uint32_t Kt = get_compile_time_arg_val(0);
@@ -43,6 +46,13 @@ void kernel_main() {
     const auto z = TensorAccessor(z_args, get_common_arg_val<uint32_t>(1));
     const auto mk = TensorAccessor(m_args, get_common_arg_val<uint32_t>(2));
     const auto o = TensorAccessor(o_args, get_common_arg_val<uint32_t>(3));
+#if T2STATS
+    constexpr auto st_args = TensorAccessorArgs<o_args.next_compile_time_args_offset()>();
+    const auto st = TensorAccessor(st_args, get_common_arg_val<uint32_t>(4));
+    constexpr uint32_t cb_st = tt::CBIndex::c_28, cb_sp = tt::CBIndex::c_29;
+    cb_reserve_back(cb_sp, 1);
+    volatile tt_l1_ptr uint32_t* page = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_sp));
+#endif
     constexpr uint32_t mask_cb = tt::CBIndex::c_20;
     const uint32_t first_unit = get_arg_val<uint32_t>(0);
     const uint32_t num_units = get_arg_val<uint32_t>(1);
@@ -77,7 +87,27 @@ void kernel_main() {
         cb_push_back(z_cb, Mb * Nt);
         if constexpr (EXTRA & 4) cb_push_back(mask_cb, Nt);
     };
+#if T2STATS
+    auto flush_stats = [&](uint32_t m0) {
+        for (uint32_t i = 0; i < Mb; ++i) {
+            cb_wait_front(cb_st, 2);
+            volatile tt_l1_ptr uint32_t* mn = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(cb_st));
+            volatile tt_l1_ptr uint32_t* rs = mn + 1024;
+            for (uint32_t row = 0; row < 32; ++row) {
+                const uint32_t at = (row >> 4) * 512 + (row & 15) * 16;
+                page[row] = mn[at];
+                page[32 + row] = rs[at];
+            }
+            if constexpr (!(T2_DMABL & 8)) {
+                noc_async_write_page(m0 + i * St, st, reinterpret_cast<uint32_t>(page));
+                noc_async_write_barrier();
+            }
+            cb_pop_front(cb_st, 2);
+        }
+    };
+#endif
     auto write_block = [&](uint32_t m) {
+        const uint32_t m0 = m;
         cb_wait_front(out_cb, Mb * Nt);
         uint32_t r = get_read_ptr(out_cb);
         for (uint32_t k = 0; k < ((T2_DMABL & 8) ? 0 : Mb); ++k, m += St) {
@@ -88,6 +118,9 @@ void kernel_main() {
         }
         noc_async_writes_flushed();
         cb_pop_front(out_cb, Mb * Nt);
+#if T2STATS
+        flush_stats(m0);
+#endif
     };
 
     constexpr bool WR_G = !(T2_RD_GZ & 1);
@@ -98,6 +131,7 @@ void kernel_main() {
         for (uint32_t b = 0; b < nblocks; ++b) {
             cb_wait_front(out_cb, Mb * Nt);
             uint32_t m = block_m(b);
+            const uint32_t m0 = m;
             uint32_t r = get_read_ptr(out_cb);
             for (uint32_t k = 0; k < ((T2_DMABL & 8) ? 0 : Mb); ++k, m += St) {
                 for (uint32_t t = 0; t < Nt; ++t, r += tb) {
@@ -107,6 +141,9 @@ void kernel_main() {
             }
             noc_async_writes_flushed();
             cb_pop_front(out_cb, Mb * Nt);
+#if T2STATS
+            flush_stats(m0);
+#endif
         }
         noc_async_write_barrier();
     } else {
@@ -154,6 +191,7 @@ void kernel_main() {
             }
             cb_wait_front(out_cb, Mb * Nt);
             uint32_t m = block_m(b);
+            const uint32_t m0 = m;
             uint32_t r = get_read_ptr(out_cb);
             for (uint32_t k = 0; k < ((T2_DMABL & 8) ? 0 : Mb); ++k, m += St) {
                 for (uint32_t t = 0; t < Nt; ++t, r += tb) {
@@ -163,6 +201,9 @@ void kernel_main() {
             }
             noc_async_writes_flushed();
             cb_pop_front(out_cb, Mb * Nt);
+#if T2STATS
+            flush_stats(m0);
+#endif
         }
         noc_async_write_barrier();
 #else

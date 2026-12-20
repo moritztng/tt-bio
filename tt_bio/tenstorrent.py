@@ -13520,15 +13520,19 @@ class TriangleMultiplication(Module):
                         ttnn.deallocate(t)
                     return fused
             else:
+                cm_stats = (stats_out if (stats_out is not None and int(x_cm.shape[0]) == 1
+                                           and stats_out.layout == ttnn.ROW_MAJOR_LAYOUT
+                                           and stats_out.dtype == ttnn.float32) else None)
                 fused = None if rows_tail else _trimul_tail.fused_tail_ln_cm(
                     x_cm, self.out_norm_weight, self.out_norm_bias, self.out_p_weight, g_out_fused,
                     x_in, _mm_generic.ckc_args(self.compute_kernel_config), tuple(COMPUTE_GRID_MAIN),
-                    stream16=cm16, rot=x_cm_rot)
+                    stream16=cm16, rot=x_cm_rot, stats=cm_stats)
             # `cm_rot` rotates only an x this call serves: nothing below reads the rotated order.
             assert fused is not None or not x_cm_rot, "trimul: a page-rotated x reached the move back"
             if fused is not None:
                 TRIMUL_GOUT_STATS[0] += 1
                 self.took_residual = cm16
+                self.stats_written = cm_stats is not None
                 ttnn.deallocate(x_cm)
                 if x_norm_in is not None:      # None under T1
                     ttnn.deallocate(x_norm_in)

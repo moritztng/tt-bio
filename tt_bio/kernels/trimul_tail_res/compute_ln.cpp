@@ -163,7 +163,8 @@ struct StCbs {
         mean = tt::CBIndex::c_12, var = tt::CBIndex::c_13, rstd = tt::CBIndex::c_14, xc = tt::CBIndex::c_16,
         tmp = tt::CBIndex::c_17;
 };
-constexpr uint32_t cb_st = tt::CBIndex::c_24;
+// MOVED uses c_24 for its gather stage, so T2STATS uses c_28 (writer_moved.cpp).
+constexpr uint32_t cb_st = MOVED ? tt::CBIndex::c_28 : tt::CBIndex::c_24;
 
 // The row tile at the front of c_22: its statistics into c_24 (mean tile, then rstd tile, column 0), copied through
 // srcA as outer_residual's forward_stats copies them.
