@@ -140,7 +140,7 @@ _t1_build_counts = collections.Counter()
 
 if a.mode == "wpair":
     _orig_build_t1 = T1._build_t1
-    _orig_generic_op = ttnn.generic_op
+    _orig_pd = ttnn.ProgramDescriptor
 
     def _wrap_build_t1(x, ln_w, ln_b, wpT, wgT, wgo, outs, grid, ckc, mask, eps, il, nb, b8, g, ln1, xn,
                        split, mcast, fg, pair, lay_g, row_stats, gm, opts=None, no_gb=0, xn8=False, b8b=False,
@@ -150,18 +150,19 @@ if a.mode == "wpair":
                                b8b=b8b, wstream=wstream, wpair=wpair)
         meta = (int(x.shape[-1]), int(wpT.shape[-2]) // 2, int(il), bool(b8), bool(split), bool(wstream), int(wpair))
         _t1_build_counts[str(meta)] += 1
-        _t1_kernel_meta[id(entry["kernels"][0])] = str(meta)
+        _t1_kernel_meta[id(entry["kernels"])] = str(meta)
         return entry
 
-    def _wrap_generic_op(tensors, pd):
-        if pd.kernels:
-            m = _t1_kernel_meta.get(id(pd.kernels[0]))
+    def _wrap_pd(*args, **kw):
+        k = kw.get("kernels") if "kernels" in kw else (args[0] if args else None)
+        if k is not None:
+            m = _t1_kernel_meta.get(id(k))
             if m is not None:
                 _t1_launch_counts[m] += 1
-        return _orig_generic_op(tensors, pd)
+        return _orig_pd(*args, **kw)
 
     T1._build_t1 = _wrap_build_t1
-    ttnn.generic_op = _wrap_generic_op
+    ttnn.ProgramDescriptor = _wrap_pd
 
 # Instrument OuterProductMean for opm mode (activated only on warm fold 1)
 _opm_active = False
