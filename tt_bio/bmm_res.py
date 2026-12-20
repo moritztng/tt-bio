@@ -749,12 +749,6 @@ def _matmul(a, b, compute_kernel_config, transpose_a, transpose_b, budget, max_c
                 + od * nt * ob)
         if need > budget:
             return None
-        dev = a.device()
-        am, bn = (-1 if transpose_a else -2), (-2 if transpose_b else -1)
-        shape = [int(d) for d in a.shape][:-2] + [int(a.shape[am]), int(b.shape[bn])]
-        out_mc = out_memory_config if out_memory_config is not None else ttnn.DRAM_MEMORY_CONFIG
-        out = ttnn.allocate_tensor_on_device(ttnn.Shape(shape), out_dtype, ttnn.TILE_LAYOUT, dev, out_mc)
-        rot = bool(rot(out) if callable(rot) else rot)
         use_a_bulk = bool(a_bulk) and a_depth >= mt and a_depth % mt == 0
         # Guard against classic reader/compute deadlock: a_first loads all MT rows of a before b0,
         # which stalls cb_reserve_back(cb_a) against compute's wait_b() unless a_bulk fits all MT rows.
@@ -765,6 +759,12 @@ def _matmul(a, b, compute_kernel_config, transpose_a, transpose_b, budget, max_c
         use_out_batch = bool(out_batch) and use_m2n2 and od >= 4 and od % 2 == 0 and nt % 2 == 0 and mt % 2 == 0
         if bool(out_batch) and not use_out_batch:
             return None
+        dev = a.device()
+        am, bn = (-1 if transpose_a else -2), (-2 if transpose_b else -1)
+        shape = [int(d) for d in a.shape][:-2] + [int(a.shape[am]), int(b.shape[bn])]
+        out_mc = out_memory_config if out_memory_config is not None else ttnn.DRAM_MEMORY_CONFIG
+        out = ttnn.allocate_tensor_on_device(ttnn.Shape(shape), out_dtype, ttnn.TILE_LAYOUT, dev, out_mc)
+        rot = bool(rot(out) if callable(rot) else rot)
         bp = int(b_pace or DRAM_B_PACE)
         ap = int(a_pace) if (a_pace and a_pace != 4) else 0
         bs_ac = int(bs_a_chunk) if (bs_a_chunk and int(bs_a_chunk) > 1 and a_depth >= int(bs_a_chunk)) else 1
