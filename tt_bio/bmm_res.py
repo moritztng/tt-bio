@@ -70,6 +70,10 @@ BRES_B8 = env_flag("TT_BIO_BRES_B8", False)
 ROT = True
 #: A/B switch for reader DRAM bank-conflict avoidance on TB=1 + channel rotation on b reads (bit-exact).
 READ_ROT = True
+#: Opt-in A/B switches for b-resident reader/writer TA=1 bank rotation & multi-row batching (bit-exact).
+A_ROT = False
+A_KROT = False
+A_RB = 1
 #: Default split policy for T1 L1-operand 512-token contractions ("auto_l1" = 120-core bmm_res; 0 = off).
 FORCE_SPLIT = "auto_l1"
 #: A/B switch for the a-resident, b-column-streamed kernel under `auto_l1` (bit-exact, overlaps b DRAM with FPU).
@@ -200,7 +204,7 @@ def rot_pays(device, n) -> bool:
 
 
 def _build(a, b, out, C, mt, kt, nt, ta, tb, ns, depth, fidelity, max_cores, abl=0, b8=False, rot=False,
-           tail_split=1, a_depth=A_DEPTH, ta_ag=0):
+           tail_split=1, a_depth=A_DEPTH, ta_ag=0, a_rot=False, a_krot=False, a_rb=1):
     g = a.device().compute_with_storage_grid_size()
     total_units = C * ns
     nb = _nb(nt, ns)
@@ -237,31 +241,39 @@ def _build(a, b, out, C, mt, kt, nt, ta, tb, ns, depth, fidelity, max_cores, abl
                     trc = slice_rows
                 else:
                     tu = tr0 = trc = 0
-                rd[cx][cy] = cp[cx][cy] = wr[cx][cy] = [first, base, tu, tr0, trc]
+                rd[cx][cy] = cp[cx][cy] = wr[cx][cy] = [first, base, tu, tr0, trc, idx]
                 idx += 1
     else:
         first = 0
+        idx = 0
         for group, per in ((cg1, work1), (cg2, work2)):
             for cr in group.ranges():
                 for cx in range(cr.start.x, cr.end.x + 1):
                     for cy in range(cr.start.y, cr.end.y + 1):
-                        rd[cx][cy] = cp[cx][cy] = wr[cx][cy] = [first, per, 0, 0, 0]
+                        rd[cx][cy] = cp[cx][cy] = wr[cx][cy] = [first, per, 0, 0, 0, idx]
                         first += per
+                        idx += 1
         assert first == total_units, (first, C, ns)
     bg = _bg(kt, nb) if b8 else 0
+    rb_eff = a_rb if (ns == 1 and ag == kt and a_rb > 1 and a_depth >= a_rb) else 1
     rct = [mt, kt, nt, int(ta), int(tb), nb, ag, bg]
     for t in (a, b):
         rct.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
     wct = [mt, nt, nb, w] + list(ttnn.TensorAccessorArgs(out).get_compile_time_args())
     path = ttnn.KernelDescriptor.SourceType.FILE_PATH
+    r_defs = ([("BRES_NO_A", "1")] * bool(abl & 4) + [("BRES_NO_B", "1")] * bool(abl & 8)
+              + [("BRES_READ_ROT", "1")] * bool(READ_ROT)
+              + [("BRES_A_ROT", "1")] * bool(a_rot and ta)
+              + [("BRES_A_KROT", "1")] * bool(a_krot and ta and ns == 1 and ag == kt)
+              + ([("BRES_A_RB", str(rb_eff))] if rb_eff > 1 else []))
     reader = ttnn.KernelDescriptor(kernel_source=str(KERNEL_DIR / "reader.cpp"), source_type=path, core_ranges=grid,
                                    compile_time_args=rct, runtime_args=rd, common_runtime_args=[0] * 2,
-                                   defines=[("BRES_NO_A", "1")] * bool(abl & 4) + [("BRES_NO_B", "1")] * bool(abl & 8)
-                                   + [("BRES_READ_ROT", "1")] * bool(READ_ROT),
+                                   defines=r_defs,
                                    config=ttnn.ReaderConfigDescriptor())
+    w_defs = ([("BRES_NO_WRITE", "1")] if abl & 2 else []) + ([("BRES_ROT", "1")] if rot else []) + ([("BRES_A_ROT", "1")] if (a_rot and ta) else [])
     writer = ttnn.KernelDescriptor(kernel_source=str(KERNEL_DIR / "writer.cpp"), source_type=path, core_ranges=grid,
                                    compile_time_args=wct, runtime_args=wr, common_runtime_args=[0],
-                                   defines=([("BRES_NO_WRITE", "1")] if abl & 2 else []) + ([("BRES_ROT", "1")] if rot else []),
+                                   defines=w_defs,
                                    config=ttnn.WriterConfigDescriptor())
     slot = ag if (ns > 1 or b8) and ag < kt else 0
     same_ab = int((ttnn.bfloat8_b if b8 else b.dtype) == a.dtype)
@@ -495,7 +507,7 @@ WHOLE_CH_STATS = [0, 0]   # whole_ch calls served, declined
 
 def matmul(a, b, compute_kernel_config=None, transpose_a=False, transpose_b=False, budget=L1_BUDGET, max_cores=0,
            depth=None, abl=0, split=None, b8=None, rot=False, out_dtype=ttnn.bfloat16,
-           out_memory_config=None, tail_split=1, a_depth=A_DEPTH, ta_ag=0,
+           out_memory_config=None, tail_split=1, a_depth=None, ta_ag=0,
            res_a=False, tail_n_split=1, l1_rot=True, a_chunk_rows=4, out_depth=None,
            ag_raw=None, a_raw_tiles=None, a_pace=4, b_pace=0, whole_ch=None):
     """``a @ b`` over the channel axis as a new bf16 DRAM tensor, or None if the call is outside what the kernel does.
@@ -526,9 +538,11 @@ def matmul(a, b, compute_kernel_config=None, transpose_a=False, transpose_b=Fals
 
 
 def _matmul(a, b, compute_kernel_config, transpose_a, transpose_b, budget, max_cores, depth, abl, split, b8, rot,
-            out_dtype=ttnn.bfloat16, out_memory_config=None, tail_split=1, a_depth=A_DEPTH, ta_ag=0,
+            out_dtype=ttnn.bfloat16, out_memory_config=None, tail_split=1, a_depth=None, ta_ag=0,
             res_a=False, tail_n_split=1, l1_rot=True, a_chunk_rows=4, out_depth=None,
             ag_raw=None, a_raw_tiles=None, a_pace=4, b_pace=0, whole_ch=False):
+    if a_depth is None:
+        a_depth = A_DEPTH
     if _ops().declines_under_tape("bmm_res", a, b):
         return None
     if compute_kernel_config is not None and not compute_kernel_config.fp32_dest_acc_en:
@@ -652,11 +666,12 @@ def _matmul(a, b, compute_kernel_config, transpose_a, transpose_b, budget, max_c
     rot = bool(rot(out) if callable(rot) else rot)
     key = (dev.id(), tuple(sa), tuple(sb), a.dtype, b.dtype, bt_a, bt_b, out_mc.buffer_type,
            transpose_a, transpose_b, ns, depth, fidelity, max_cores, abl, b8, rot, out_dtype,
-           tail_split, a_depth, ta_ag, bool(READ_ROT))
+           tail_split, a_depth, ta_ag, bool(READ_ROT), bool(A_ROT), bool(A_KROT), int(A_RB))
     entry = _CACHE.get(key)
     if entry is None:
         kernels, cbs = _build(a, b, out, C, mt, kt, nt, transpose_a, transpose_b, ns, depth, fidelity, max_cores, abl, b8,
-                              rot, tail_split=tail_split, a_depth=a_depth, ta_ag=ta_ag)
+                              rot, tail_split=tail_split, a_depth=a_depth, ta_ag=ta_ag,
+                              a_rot=A_ROT, a_krot=A_KROT, a_rb=A_RB)
         pd = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
         entry = _CACHE[key] = {"pd": pd, "pks": list(pd.kernels)}
     elif isinstance(entry, tuple):
