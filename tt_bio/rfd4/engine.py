@@ -207,8 +207,12 @@ class DesignEngine:
         self._device = self.autoencoder.dev["decoder"].device
         from tt_bio.rfd4.pair import PairOnCard
 
+        use_rfd4_pair_init = "rfd4_pair_init" in getattr(self.trunk, "_levers", ())
+        if self.glue.pair_split is not None:
+            self.glue.pair_split.use_rfd4_pair_init = use_rfd4_pair_init
         self.pair = (None if self.glue.pair_split is None
-                     else PairOnCard(self.glue.pair_split, self._device))
+                     else PairOnCard(self.glue.pair_split, self._device,
+                                     use_rfd4_pair_init=use_rfd4_pair_init))
         self._weights = path
         self._encoder = None
         #: The heads on the card where they would sit between trunk calls (`FlowNetwork.device_heads`).
