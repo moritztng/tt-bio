@@ -1205,7 +1205,7 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
            "dit_mmgate", "triatt_tail_t_pipe", "apb_sdpa", "apb_qkvf", "triatt_stream", "triatt_pack_grid", "triatt_tail_pg",
            "pwa_heads", "pwa_mm_hifi3", "pair_recycle", "triatt_sdpa_tail",
            "pair_ln", "pair_ln_hm", "apb_qkvf_bf16", "dit_w8", "dit_qkvf_h2",
-           "dit_ew_f32", "dit_sparse_a2t", "dit_cond_sh8", "atom_trans_gres", "pair_trans_pb", "pair_trans_pb_lofi", "diff_lanes", "dit_sig_bf16", "dit_sig_cons", "dit_gres_m2", "dit_gres_96", "dit_fc12g_b2a_96", "dit_fc12g_f32", "dit_fc12g_fpu", "dit_lofi", "dit_act_l1_tok", "dit_cond_l1_b1", "dit_cond_b8_lofi", "dit_qkvg_104",
+           "dit_ew_f32", "dit_sparse_a2t", "dit_cond_sh8", "atom_trans_gres", "pair_trans_pb", "pair_trans_pb_lofi", "diff_lanes", "dit_sig_bf16", "dit_sig_cons", "dit_gres_m2", "dit_gres_96", "dit_fc12g_b2a_96", "dit_fc12g_f32", "dit_fc12g_fpu", "dit_lofi", "dit_act_l1_tok", "dit_cond_l1_b1", "dit_cond_b8_lofi", "dit_qkvg_104", "dit_lp_w8",
            "tok_exact_clean", "tok_adaln_packed", "tok_qkv_packed", "tok_qkvg_packed", "tok_adaln_w8", "tok_mm2d", "tok_min_mm", "tok_min_mm_f16", "tok_mm_wide", "tok_attn_mask_fused", "tok_rms_adaln", "tok_rms_adaln_packed", "tok_cond_bcast", "tok_out_mm_gres", "tok_adaln_node_norm", "tok_fc_mm_gate",
            "trimul_t2pk", "trimul_ln_fused", "ef2_dev_pair_state", "ef2_dev_lm_dropout", "ef2_diff_fuse", "ef2_atom_rms_adaln", "ef2_fast_edm",
            "ef2_bh_knobs", "ef2_rope_lofi", "ef2_atom_gather_emb", "ef2_swa_mmgate", "ef2_step_rm", "ef2_atom_sparse_bmm", "ef2_atom_a2t_relu",
@@ -1257,7 +1257,7 @@ UNGRADED_LEVERS = frozenset({"trimul_t2pk", "trimul_ln_fused", "trimul_t1_b8b", 
                              "dit_mmgate", "triatt_tail_t_pipe", "apb_sdpa", "apb_qkvf", "triatt_stream", "triatt_pack_grid", "pair_recycle",
                              "dit_cond_l1", "dit_act_l1", "pair_ln", "pair_ln_hm", "apb_qkvf_bf16", "dit_w8", "dit_qkvf_h2",
                              "dit_ew_f32", "dit_sparse_a2t", "dit_cond_sh8", "atom_trans_gres", "pair_trans_pb", "pair_trans_pb_lofi",
-                             "diff_lanes", "dit_sig_bf16", "dit_sig_cons", "dit_gres_m2", "dit_gres_96", "dit_fc12g_b2a_96", "dit_fc12g_f32", "dit_fc12g_fpu", "dit_lofi", "dit_act_l1_tok", "dit_cond_l1_b1", "dit_cond_b8_lofi", "dit_qkvg_104",
+                             "diff_lanes", "dit_sig_bf16", "dit_sig_cons", "dit_gres_m2", "dit_gres_96", "dit_fc12g_b2a_96", "dit_fc12g_f32", "dit_fc12g_fpu", "dit_lofi", "dit_act_l1_tok", "dit_cond_l1_b1", "dit_cond_b8_lofi", "dit_qkvg_104", "dit_lp_w8",
                              "tok_exact_clean", "tok_adaln_packed", "tok_qkv_packed", "tok_qkvg_packed", "tok_adaln_w8", "tok_mm2d", "tok_min_mm", "tok_min_mm_f16", "tok_mm_wide", "tok_attn_mask_fused", "tok_rms_adaln", "tok_rms_adaln_packed", "tok_cond_bcast", "tok_out_mm_gres", "tok_adaln_node_norm", "tok_fc_mm_gate", "opm_fused", "opm_fused_chunked", "opm_prologue", "atom_dit_fuse", "atom_sdpa_frame"})
 # trimul_gin is fast-only. Fast grade (fast vs fast+trimul_gin, Wormhole, 9DBP/9W89/9W8A, 21 paired folds)
 # PASS: docking 5/21 -> 9/21, every CI covers 0 or sits on the better side. Normal grade against stack6
@@ -3627,9 +3627,17 @@ def dit_gres_mm(x, w, gate, resid, ckc, k1, memory_config=None):
              and (kt, nt) in ((32, 24), (48, 24)) and COMPUTE_GRID_MAIN == (12, 10) and 56 <= mt <= 72)
     # 96-core (8x12) zero-RTA multicast gated-residual linear: 12 N-cols (N_block=2) x 8 M-rows (M_block=2),
     # bit-exact with mm_gres (same K_block=4, fp32-DST, exact bf16 SFPU sigmoid when sig_gate=True).
-    if (not is_wormhole() and k1 and lever("dit_gres_96") and lever("dit_gres_n3") and not lever("dit_lean")
-            and (kt, nt) in ((32, 24), (48, 24)) and mt == 16 and resid.dtype == ttnn.bfloat16
-            and COMPUTE_GRID_MAIN[0] >= 11 and COMPUTE_GRID_MAIN[1] >= 9):
+    _gres96_ok = (
+        not is_wormhole() and k1 and lever("dit_gres_96")
+        and COMPUTE_GRID_MAIN[0] >= 11 and COMPUTE_GRID_MAIN[1] >= 9
+        and (
+            (lever("dit_gres_n3") and not lever("dit_lean")
+             and (kt, nt) in ((32, 24), (48, 24)) and mt == 16 and resid.dtype == ttnn.bfloat16)
+            or (not lever("dit_gres_n3") and (kt, nt) in ((24, 24), (32, 24), (48, 24))
+                and mt > 0 and mt % 16 == 0 and resid.dtype in (ttnn.bfloat16, ttnn.float32))
+        )
+    )
+    if _gres96_ok:
         from tt_bio import dit_mcast
         out = dit_mcast.matmul_gate_add_8x12v3(
             x, w, tuple(gate) if isinstance(gate, _ColWin) else gate, resid, ckc,
@@ -3747,9 +3755,17 @@ def small_mm(site, x, w, bias, ckc, dtype):
 def dit_lowp(dit_dtype, ckc):
     """The token DiT's low-precision linears for this DiT dtype under the active levers, or None.
 
-    `dit_mm16`: bf16 operands, fp32 accumulation (op probe, Wormhole: qkv 1180 -> 1175 us at K
-    block 1, the transition b 556 -> 464). `dit_b8`: bfp8 operands at HiFi2 without fp32
-    accumulation (qkv 609 -> 481 us, gate/out 180 -> 135, a1/a2 289 -> 230, b 273 -> 187)."""
+    `dit_lp_w8`: bf16 activations, bfp8 weights, fp32 accumulation on Blackhole for BOTH fp32 and
+    bf16 token DiTs (keeps dit_mmgate, dit_gres, dit_qkvf, and apb_qkvg active while halving weight
+    DRAM bandwidth). `dit_mm16`: bf16 operands, fp32 accumulation. `dit_b8`: bfp8 operands at HiFi2."""
+    if dit_dtype in (ttnn.bfloat16, ttnn.float32) and lever("dit_lp_w8") and not is_wormhole():
+        fid = (ttnn.MathFidelity.LoFi if lever("dit_lofi") else
+               (ttnn.MathFidelity.HiFi2 if lever("dit_hifi2") else ckc.math_fidelity))
+        lp_ckc = ttnn.WormholeComputeKernelConfig(
+            math_fidelity=fid, math_approx_mode=bool(getattr(ckc, "math_approx_mode", False)),
+            fp32_dest_acc_en=True, packer_l1_acc=True)
+        qkv_dt = ttnn.bfloat16 if (dit_dtype == ttnn.bfloat16 or lever("dit_qkv16")) else ttnn.float32
+        return DitLowp(ttnn.bfloat8_b, ttnn.bfloat16, ttnn.bfloat16, dit_dtype, lp_ckc, True, qkv_dt)
     if dit_dtype == ttnn.float32 and lever("dit_mm16"):
         # dit_hifi2: those bf16-operand linears at HiFi2, fp32 accumulation kept (the fp32 DiT's k1_linear
         # family, math-bound at HiFi4 on Blackhole 512: state/opendde-v2/WC/SOL.md).
@@ -15305,17 +15321,25 @@ class AttentionPairBias(Module):
         w8 = self._dit_w8_on()
         ck = "w_b8" if w8 else "w"
         if ck not in self._cat_w:
+            lp_w8 = bool(self._lp and self._lp[0].w == ttnn.bfloat8_b and self._lp[0].act == ttnn.bfloat16
+                         and getattr(self, "_lp_host", None) is not None)
             g_w, o_w = (self._lp[1]["g_weight"], self._lp[1]["o_weight"]) if self._lp else (self.g_weight, self.o_weight)
             if (self.atom_level or self._concat_heads
                     or not (lever("apb_cat") or lever("dit_qkvf") or lever("apb_qkvf") or lever("apb_qkvf_bf16"))
                     or getattr(self, "padded_head_dim", self.head_dim) == self.head_dim
-                    or {g_w.dtype, o_w.dtype} not in ({ttnn.bfloat16}, {ttnn.float32}) or CAPTURING[0]):
+                    or (not lp_w8 and {g_w.dtype, o_w.dtype} not in ({ttnn.bfloat16}, {ttnn.float32})) or CAPTURING[0]):
                 return None
-            out_dt = ttnn.bfloat8_b if w8 else g_w.dtype
-            wide = lambda w, ax: ttnn.from_torch(  # noqa: E731
-                _pad_head_lanes(ttnn.to_torch(w), self.n_heads, self.head_dim, self.padded_head_dim, ax),
-                dtype=out_dt, layout=ttnn.TILE_LAYOUT, device=self.device)
-            self._cat_w[ck] = (wide(g_w, -1), wide(o_w, 0))
+            if lp_w8:
+                wide_h = lambda h, ax: ttnn.from_torch(  # noqa: E731
+                    _pad_head_lanes(h, self.n_heads, self.head_dim, self.padded_head_dim, ax),
+                    dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, device=self.device)
+                self._cat_w[ck] = (wide_h(self._lp_host["g_weight"], -1), wide_h(self._lp_host["o_weight"], 0))
+            else:
+                out_dt = ttnn.bfloat8_b if w8 else g_w.dtype
+                wide = lambda w, ax: ttnn.from_torch(  # noqa: E731
+                    _pad_head_lanes(ttnn.to_torch(w), self.n_heads, self.head_dim, self.padded_head_dim, ax),
+                    dtype=out_dt, layout=ttnn.TILE_LAYOUT, device=self.device)
+                self._cat_w[ck] = (wide(g_w, -1), wide(o_w, 0))
         return (self._cat_w[ck] if (lever("apb_cat") or lever("dit_qkvf") or lever("apb_qkvf")
                                     or lever("apb_qkvf_bf16")) else None)
 
@@ -15331,9 +15355,14 @@ class AttentionPairBias(Module):
             if (cat_w is None or not self.recentre or not self.sdpa32 or self.kq_norm
                     or _FAST_MODE or CAPTURING[0] or not (lever("dit_qkvf") and lever("dit_rec_k"))):
                 return None
-            host = lambda t: ttnn.to_torch(t).reshape(-1, int(t.shape[-1])).squeeze(0)  # noqa: E731
-            w = torch.cat([host(lw["qkv_weight"]), host(cat_w[0])], dim=-1)
-            b = host(lw["qkv_bias"])
+            if getattr(self, "_lp_host", None) is not None and lp.w == ttnn.bfloat8_b and lp.act == ttnn.bfloat16:
+                g_pad = _pad_head_lanes(self._lp_host["g_weight"], self.n_heads, self.head_dim, self.padded_head_dim, -1)
+                w = torch.cat([self._lp_host["qkv_weight"], g_pad], dim=-1)
+                b = self._lp_host["qkv_bias"].reshape(-1)
+            else:
+                host = lambda t: ttnn.to_torch(t).reshape(-1, int(t.shape[-1])).squeeze(0)  # noqa: E731
+                w = torch.cat([host(lw["qkv_weight"]), host(cat_w[0])], dim=-1)
+                b = host(lw["qkv_bias"])
             b = torch.cat([b, torch.zeros(self.n_heads * self.padded_head_dim, dtype=b.dtype)])
             up = lambda t, dt: ttnn.from_torch(t, dtype=dt, layout=ttnn.TILE_LAYOUT, device=self.device)  # noqa: E731
             self._cat_w["qkvg"] = (up(w, lw["qkv_weight"].dtype), up(b, lw["qkv_bias"].dtype))
@@ -15455,6 +15484,7 @@ class AttentionPairBias(Module):
         for k in keys:
             ttnn.deallocate(getattr(self, k))
             setattr(self, k, None)
+        self._lp_host = host if (lp.w == ttnn.bfloat8_b and lp.act == ttnn.bfloat16) else None
         self._lp = (lp, {k: ttnn.from_torch(host[k], dtype=ttnn.bfloat16 if k == "qkv_bias" else lp.w,
                                             layout=ttnn.TILE_LAYOUT, device=self.device) for k in keys})
 

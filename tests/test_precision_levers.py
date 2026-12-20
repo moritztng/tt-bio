@@ -294,12 +294,12 @@ def test_boltzgen_mode_sets_name_only_known_levers():
 
 
 def test_protenix_family_normal_set():
-    from tt_bio.opendde import BH_ATOM, BH_DIT, BH_NORMAL_LEVERS, BH_S15, BH_S15B, BH_S16, BH_S3, BH_S5, BH_S6, BH_S7, BH_S8, BH_S8P, BH_S9, BH_TRUNK, BH_X8_N, NORMAL_LEVERS as DDE, WH_APB, WH_DIT_N, WH_PVD_N, WH_S2, WH_X8_N
+    from tt_bio.opendde import BH_ATOM, BH_DIT, BH_NORMAL_BXF2X, BH_NORMAL_LEVERS, BH_S15, BH_S15B, BH_S16, BH_S3, BH_S5, BH_S6, BH_S7, BH_S8, BH_S8P, BH_S9, BH_TRUNK, BH_X8_N, NORMAL_LEVERS as DDE, WH_APB, WH_DIT_N, WH_PVD_N, WH_S2, WH_X8_N
     from tt_bio.protenix import BRES_NORMAL, NORMAL_LEVERS, T2_TAIL, TRIATT_LN, WS_CHAIN
 
     assert DDE == NORMAL_LEVERS | WS_CHAIN | T2_TAIL | TRIATT_LN | BRES_NORMAL | {"ws_resid", "ws_resid2", "trimul_t1w8", "dit_bpad", "inproj_split", "trimul_t1_dram", "transition_b8", "ws_b8_plain", "pz_device", "dit_mod16", "triatt_q10", "triatt_k1", "ws_psilu", "trimul_t1_psig", "trimul_t1_c512", "apb_cat", "dit_z16", "dit_mask16", "dit_qbox", "dit_qkvf", "dit_rec_k"} | WH_S2 | WH_DIT_N | WH_X8_N | WH_PVD_N and DDE <= set(T.LEVERS) | T.UNGRADED_LEVERS
     assert WH_S2 == {"dit_shoist", "atom_mm16", "dit_mask_chain", "dit_kc"} and WH_S2 - {"dit_kc"} <= BH_DIT
-    assert BH_NORMAL_LEVERS == (DDE - WS_CHAIN - WH_APB - {"dit_z16", "dit_mask16", "dit_kc"} - WH_X8_N - WH_PVD_N) | {"trimul_bres_bh", "trimul_t1_il4", "trimul_t1_wstream", "trimul_t2_wmc", "ws_hsplit_wmc", "triatt_tail_wmc", "triatt_tail_t_pipe", "dit_mask_mcast"} | BH_S15 | BH_S15B | BH_S16 | BH_DIT | BH_TRUNK | BH_S9 | BH_ATOM | BH_X8_N
+    assert BH_NORMAL_LEVERS == (DDE - WS_CHAIN - WH_APB - {"dit_z16", "dit_mask16", "dit_kc"} - WH_X8_N - WH_PVD_N) | {"trimul_bres_bh", "trimul_t1_il4", "trimul_t1_wstream", "trimul_t2_wmc", "ws_hsplit_wmc", "triatt_tail_wmc", "triatt_tail_t_pipe", "dit_mask_mcast"} | BH_S15 | BH_S15B | BH_S16 | BH_DIT | BH_TRUNK | BH_S9 | BH_ATOM | BH_X8_N | BH_NORMAL_BXF2X
     assert BH_S15B == {"dit_kv_res"}
     assert BH_S16 == {"dit_lean", "triatt_sdpa_tail"}
     assert BH_S15 == {"triatt_pack_grid", "triatt_stream", "trimul_t1_big", "triatt_tail_pg", "dit_mask_bf16", "dit_adaln_m5"}
@@ -366,7 +366,7 @@ def test_protenix_wormhole_fast_set_drops_t1_c256():
 
 
 def test_opendde_fast_set_names_only_known_levers():
-    from tt_bio.opendde import BH_DIT, BH_FAST_DIT17, BH_FAST_LEVERS, BH_FAST_NK, BH_TRUNK, BH_X8_F, FAST_LEVERS, WH_DIT, WH_FAST_LEVERS, WH_FAST_S2, WH_PVD_F, WH_X8
+    from tt_bio.opendde import BH_DIT, BH_FAST_BXF2X, BH_FAST_DIT17, BH_FAST_LEVERS, BH_FAST_NK, BH_TRUNK, BH_X8_F, FAST_LEVERS, WH_DIT, WH_FAST_LEVERS, WH_FAST_S2, WH_PVD_F, WH_X8
     from tt_bio.protenix import WS_CHAIN, WS_FAST
 
     assert FAST_LEVERS <= set(T.LEVERS) and {"trimul_b8in", "trimul_t2w"} | WS_CHAIN <= FAST_LEVERS and "dit_b8" not in FAST_LEVERS
@@ -375,7 +375,8 @@ def test_opendde_fast_set_names_only_known_levers():
     assert WH_DIT < BH_DIT
     assert WH_X8 == {"trimul_x8", "pair_x8t"} <= set(T.LEVERS)
     assert BH_FAST_LEVERS == (((WH_FAST_LEVERS - WH_X8 - WH_FAST_S2 - WH_PVD_F) | WS_FAST | {"ws_lofi", "trimul_bres_bh", "trimul_t1_c512", "trimul_t1_wstream"}
-                               | BH_DIT | BH_TRUNK | BH_X8_F | BH_FAST_NK | BH_FAST_DIT17) - {"ws_chain", "ws_ln"})
+                               | BH_DIT | BH_TRUNK | BH_X8_F | BH_FAST_NK | BH_FAST_DIT17 | BH_FAST_BXF2X)
+                              - {"ws_chain", "ws_ln", "triatt_ln_b8", "triatt_ln_b8g"})
     assert BH_FAST_LEVERS <= set(T.LEVERS) | T.UNGRADED_LEVERS
 
 
@@ -688,3 +689,53 @@ def test_atom_fuse_and_opm_fused_levers(monkeypatch):
         def device(self):
             return object()
     assert OF.eligible(_Dummy(), None, None, None, None, 507, 507, 128) == "align"
+
+
+def test_dit_lp_w8_selects_bfp8_weights_with_bf16_acts_and_fp32_acc_on_blackhole(monkeypatch):
+    import ttnn
+    ckc = ttnn.WormholeComputeKernelConfig(
+        math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False,
+        fp32_dest_acc_en=True, packer_l1_acc=True)
+    monkeypatch.setattr(T, "is_wormhole", lambda: False)
+    for dt in (ttnn.float32, ttnn.bfloat16):
+        monkeypatch.setattr(T, "lever", lambda n: n in {"dit_lp_w8", "dit_hifi2", "dit_qkv16"})
+        lp = T.dit_lowp(dt, ckc)
+        assert lp is not None
+        assert lp.w == ttnn.bfloat8_b and lp.act == ttnn.bfloat16 and lp.out == dt
+        assert lp.ckc.math_fidelity == ttnn.MathFidelity.HiFi2 and lp.ckc.fp32_dest_acc_en is True
+        assert lp.k1 is True and lp.qkv == ttnn.bfloat16
+        monkeypatch.setattr(T, "lever", lambda n: n in {"dit_lp_w8", "dit_lofi"})
+        lp_lo = T.dit_lowp(dt, ckc)
+        assert lp_lo.ckc.math_fidelity == ttnn.MathFidelity.LoFi and lp_lo.ckc.fp32_dest_acc_en is True
+    monkeypatch.setattr(T, "is_wormhole", lambda: True)
+    monkeypatch.setattr(T, "lever", lambda n: n == "dit_lp_w8")
+    assert T.dit_lowp(ttnn.bfloat16, ckc) is None
+
+
+def test_paircond_relp_from_feats_matches_one_hot_linear_for_bf16_and_fp32():
+    import types, torch, ttnn
+    import tt_bio.protenix as P
+    torch.manual_seed(7)
+    Ns, Nw, cz = 19, 32, 64
+    feats = {
+        "asym_id": torch.tensor([0]*7 + [1]*6 + [2]*6),
+        "residue_index": torch.tensor([0,1,2,3,4,5,6, 0,1,2,2,3,4, 0,1,2,3,4,5]),
+        "entity_id": torch.tensor([0]*7 + [0]*6 + [1]*6),
+        "sym_id": torch.tensor([0]*7 + [1]*6 + [0]*6),
+        "token_index": torch.arange(Ns),
+    }
+    w = torch.randn(cz, 139) * 0.25
+    stub = types.SimpleNamespace(
+        _w={"diffusion_module.diffusion_conditioning.relpe.linear_no_bias.weight": w},
+        _paircond_relp_pack_codes=lambda code, pdt: P.Protenix._paircond_relp_pack_codes(stub, code, pdt),
+    )
+    oh = torch.nn.functional.pad(P.Protenix._generate_relp(feats), (0, 0, 0, Nw - Ns, 0, Nw - Ns))
+
+    idx_b, tab_b = P.Protenix._paircond_relp_from_feats(stub, feats, Nw, ttnn.bfloat16)
+    ref_b = (oh @ w.to(torch.bfloat16).float().t()).to(torch.bfloat16)
+    assert torch.equal(tab_b[idx_b.long()], ref_b)
+
+    idx_f, hi, lo = P.Protenix._paircond_relp_from_feats(stub, feats, Nw, ttnn.float32)
+    ref_f = oh @ w.float().t()
+    got_f = hi[idx_f.long()].float() + lo[idx_f.long()].float()
+    assert float((got_f - ref_f).abs().max()) < 2e-5
