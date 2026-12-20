@@ -180,7 +180,8 @@ def test_kernel_page_expressions_match_the_python_mirror():
     assert "static constexpr uint32_t CT = T1PAIR ? QN / 2 : CT2 / 2;" in unit
     assert "return T1PAIR ? q - Q0 < QN / 2 : q < CT2 / 2;" in unit
     assert "return T1PAIR ? (q - Q0) % (QN / 2) : (q < CT ? q : q - CT);" in unit
-    assert "t1_q::Route<CT2, Q0, QN>::is_a(Q0 + q)" in (KDIR / "compute.cpp").read_text()
+    # Compute masks both a and b when MASK is set (bfp8 exponent-block pad leak in b).
+    assert "const bool masked = MASK;" in (KDIR / "compute.cpp").read_text()
     # T1_SPLIT: compute's even channel indices (from the launch's first) go to the reader, the odd ones to the writer.
     assert "for (uint32_t qi = T1SPLIT; qi < QN; qi += 1 + T1SPLIT)" in writer
     assert "for (uint32_t qi = 0; qi < QN; qi += 2)" in reader

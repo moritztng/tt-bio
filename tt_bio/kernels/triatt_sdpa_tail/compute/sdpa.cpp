@@ -355,12 +355,16 @@ void sdpa_tail_v4_step(
         for (uint32_t j = 0; j < G; ++j) {
             mul_tiles_bcast_cols(cb_out_im_B, cb_sum_prev, j, j, j);
         }
-        reconfig_data_format_srca(cb_out_im_B, cb_gate_in);
+        if constexpr (!uniform_dataformat) {
+            reconfig_data_format_srca(cb_out_im_B, cb_gate_in);
+        }
         copy_tile_to_dst_init_short(cb_gate_in);
         for (uint32_t j = 0; j < G; ++j) {
             copy_tile(cb_gate_in, j, G + j);
         }
-        reconfig_data_format_srca(cb_gate_in, cb_out_im_B);
+        if constexpr (!uniform_dataformat) {
+            reconfig_data_format_srca(cb_gate_in, cb_out_im_B);
+        }
         tile_regs_commit();
 
         PACK(TTI_SEMWAIT(
@@ -368,9 +372,7 @@ void sdpa_tail_v4_step(
             semaphore::t6_sem(semaphore::MATH_PACK),
             p_stall::STALL_ON_ZERO));
         PACK(TT_SETC16(DEST_TARGET_REG_CFG_MATH_Offset_ADDR32, ckernel::packer::get_packer_dest_offset()));
-        for (uint32_t j = 0; j < G; ++j) {
-            gate_poly_tile_pack_nostall<GATE_POLY, G>(j);
-        }
+        gate_poly_tiles_pack_nostall<GATE_POLY, G, G, true>(0);
         PACK(TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU));
         for (uint32_t j = 0; j < G; ++j) {
             pack_tile<true>(j, cb_normalized_out, j);
@@ -508,12 +510,16 @@ void sdpa_tail_v4_step(
         for (uint32_t j = 0; j < G; ++j) {
             mul_tiles_bcast_cols(cb_out_im_B, cb_sum_prev, G + j, G + j, j);
         }
-        reconfig_data_format_srca(cb_out_im_B, cb_gate_in);
+        if constexpr (!uniform_dataformat) {
+            reconfig_data_format_srca(cb_out_im_B, cb_gate_in);
+        }
         copy_tile_to_dst_init_short(cb_gate_in);
         for (uint32_t j = 0; j < G; ++j) {
             copy_tile(cb_gate_in, G + j, G + j);
         }
-        reconfig_data_format_srca(cb_gate_in, cb_out_im_B);
+        if constexpr (!uniform_dataformat) {
+            reconfig_data_format_srca(cb_gate_in, cb_out_im_B);
+        }
         cb_pop_front(cb_out_im_B, Sq_chunk_t);
         cb_pop_front(cb_sum_prev, Sq_chunk_t);
         cb_pop_front(cb_gate_in, Sq_chunk_t);
@@ -524,9 +530,7 @@ void sdpa_tail_v4_step(
             semaphore::t6_sem(semaphore::MATH_PACK),
             p_stall::STALL_ON_ZERO));
         PACK(TT_SETC16(DEST_TARGET_REG_CFG_MATH_Offset_ADDR32, ckernel::packer::get_packer_dest_offset()));
-        for (uint32_t j = 0; j < G; ++j) {
-            gate_poly_tile_pack_nostall<GATE_POLY, G>(j);
-        }
+        gate_poly_tiles_pack_nostall<GATE_POLY, G, G, true>(0);
         PACK(TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU));
         for (uint32_t j = 0; j < G; ++j) {
             pack_tile<true>(j, cb_normalized_out, G + j);
@@ -600,21 +604,23 @@ void sdpa_tail_v4_gate_epilogue(const uint32_t cb_out_im_B, const uint32_t cb_su
         for (uint32_t j = 0; j < G; ++j) {
             mul_tiles_bcast_cols(cb_out_im_B, cb_sum_prev, i + j, i + j, j);
         }
-        reconfig_data_format_srca(cb_out_im_B, cb_gate_in);
+        if constexpr (!uniform_dataformat) {
+            reconfig_data_format_srca(cb_out_im_B, cb_gate_in);
+        }
         copy_tile_to_dst_init_short(cb_gate_in);
         for (uint32_t j = 0; j < G; ++j) {
             copy_tile(cb_gate_in, i + j, G + j);
         }
-        reconfig_data_format_srca(cb_gate_in, cb_out_im_B);
+        if constexpr (!uniform_dataformat) {
+            reconfig_data_format_srca(cb_gate_in, cb_out_im_B);
+        }
         tile_regs_commit();
         PACK(TTI_SEMWAIT(
             p_stall::STALL_TDMA | p_stall::STALL_CFG | p_stall::STALL_SFPU,
             semaphore::t6_sem(semaphore::MATH_PACK),
             p_stall::STALL_ON_ZERO));
         PACK(TT_SETC16(DEST_TARGET_REG_CFG_MATH_Offset_ADDR32, ckernel::packer::get_packer_dest_offset()));
-        for (uint32_t j = 0; j < G; ++j) {
-            gate_poly_tile_pack_nostall<GATE_POLY, G>(j);
-        }
+        gate_poly_tiles_pack_nostall<GATE_POLY, G, G, true>(0);
         PACK(TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU));
         for (uint32_t j = 0; j < G; ++j) {
             pack_tile<true>(j, cb_normalized_out, i + j);

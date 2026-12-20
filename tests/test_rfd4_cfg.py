@@ -70,13 +70,14 @@ class _StubGlue:
             beta=torch.zeros(b, self._z0.shape[-1], dtype=torch.float32),
         )
 
-    def heads(self, s, batch, *, insertion: bool = True, device_heads=None):
+    def heads(self, s, batch, *, insertion: bool = True, sequence: bool = True, device_heads=None):
         m = batch["padding_mask"][..., None].float()
         out = {
             "bb_ca": {"x_1": (s @ self._w_ca) * m},
             "local_latents": {"x_1": (s @ self._w_lat) * m},
-            "sequence": {"logits": (s @ self._w_seq) * m},
         }
+        if sequence:
+            out["sequence"] = {"logits": (s @ self._w_seq) * m}
         if insertion:
             out["insertion"] = {"logits": torch.bmm(s, s.transpose(1, 2)) * 0.1}
         return out
