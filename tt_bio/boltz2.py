@@ -5448,7 +5448,7 @@ class AtomDiffusion(Module):
         device trace replay. Reductions (sum, 3x3 cov bmm, 3x3 SVD, det, rot) stay in PyTorch
         for bit-for-bit identity with ``sample()``.
         """
-        import ttnn
+        ttnn = tenstorrent.ttnn
 
         n_steps = len(step_scalars)
         if n_steps == 0:
