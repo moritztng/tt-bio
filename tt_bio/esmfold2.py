@@ -760,12 +760,22 @@ class DiffusionTransformerModel(Module):
         g_act = None if g_cons else "sigmoid"
         if lever("dit_shoist_mm"):
             gx, gy = COMPUTE_GRID_MAIN[0], COMPUTE_GRID_MAIN[1]
-            cfg = ttnn.MinimalMatmulConfig(
-                M_block_size=2, K_block_size=1, N_block_size=16, subblock_h=1, subblock_w=4,
-                compute_with_storage_grid_size=ttnn.CoreCoord(gx, gy))
+            if (lever("ef2_shoist_fast") and lofi_allowed()
+                    and int(s.padded_shape[-2]) % 4 == 0 and int(s.padded_shape[-1]) % (24 * 32) == 0):
+                cfg = ttnn.MinimalMatmulConfig(
+                    M_block_size=4, K_block_size=24, N_block_size=8, subblock_h=2, subblock_w=4,
+                    compute_with_storage_grid_size=ttnn.CoreCoord(gx, gy))
+                ck_sh = ttnn.init_device_compute_kernel_config(
+                    s.device().arch(), math_fidelity=ttnn.MathFidelity.LoFi,
+                    fp32_dest_acc_en=False, packer_l1_acc=True)
+            else:
+                cfg = ttnn.MinimalMatmulConfig(
+                    M_block_size=2, K_block_size=1, N_block_size=16, subblock_h=1, subblock_w=4,
+                    compute_with_storage_grid_size=ttnn.CoreCoord(gx, gy))
+                ck_sh = self.compute_kernel_config
             def _slin(x, w, b=None, act=None):
                 return ttnn.experimental.minimal_matmul(
-                    x, w, bias_tensor=b, compute_kernel_config=self.compute_kernel_config,
+                    x, w, bias_tensor=b, compute_kernel_config=ck_sh,
                     dtype=_DTYPE, memory_config=dram, config=cfg,
                     fused_activation=ttnn.UnaryWithParam(ttnn.UnaryOpType.SIGMOID) if act else None)
             out = (_slin(s_hat, w_sc, b_sc, sc_act), _slin(s_hat, w_sh), _slin(s, w_g, b_g, g_act))
@@ -1191,6 +1201,24 @@ class SWAWindow:
                                            device=self.zero.device()))
         return self._batched[B]
 
+    def attend_framed(self, q, kf, vf, scale):
+        """Pre-framed variant: kf, vf already carry `self.lead` zero rows at top and bottom."""
+        import tt_bio.tenstorrent as _T
+        from tt_bio import sdpa_generic as SG
+        B, dh, nb, nq, N = q.shape[0], q.shape[3], self.nb, self.NQ, self.n
+        H, NP = B * q.shape[1], nb * nq
+        bias, _ = self._frame(B)
+        if B > 1:
+            kf = ttnn.reshape(kf, (1, H, NP + 2 * self.lead, dh))
+            vf = ttnn.reshape(vf, (1, H, NP + 2 * self.lead, dh))
+        qb = ttnn.reshape(q, (1, H * nb, nq, dh))
+        o = ttnn.allocate_tensor_on_device(ttnn.Shape([1, H * nb, nq, dh]), q.dtype, ttnn.TILE_LAYOUT,
+                                           q.device(), ttnn.DRAM_MEMORY_CONFIG)
+        SG.sdpa(q.device(), qb, kf, vf, bias, o, nq, self.W, tuple(_T.COMPUTE_GRID_MAIN),
+                (ttnn.MathFidelity.HiFi2, True, False, False), scale, kv_window=(nb, self.W))
+        o = ttnn.reshape(o, (B, H // B, NP, dh))
+        return ttnn.slice(o, [0, 0, 0, 0], [B, H // B, N, dh]) if NP != N else o
+
     def attend(self, q, k, v, scale):
         """q, k, v [B, H, N, dh] -> ctx [B, H, N, dh]."""
         import tt_bio.tenstorrent as _T
@@ -1329,7 +1357,28 @@ class SWAAttention(Module):
             else:
                 q, k, v = self._split_heads(lin(x, self.qkv_w), self.n_heads)
         else:
-            q, k, v = self._split_heads(lin(x, self.qkv_w), self.n_heads)
+            qkv = lin(x, self.qkv_w)
+            fused_qkr = None
+            if (lever("ef2_atom_qknorm_rope") and not is_wormhole()
+                    and head_dim == 32 and isinstance(attn_mask, SWAWindow)
+                    and attn_mask.nb * attn_mask.NQ == int(qkv.shape[1])):
+                from . import atom_rope as _ar
+                fused_qkr = _ar.atom_qknorm_rope(qkv, cos, sin, self.n_heads, lead_rows=attn_mask.lead)
+            if fused_qkr is not None:
+                ttnn.deallocate(qkv)
+                q, kf, vf = fused_qkr
+                ctx = attn_mask.attend_framed(q, kf, vf, head_dim**-0.5)
+                ttnn.deallocate(q); ttnn.deallocate(kf); ttnn.deallocate(vf)
+                ctx = self._merge_heads(ctx)
+                if valid is not None:
+                    ctx = ttnn.multiply(ctx, valid)
+                gate = lin(x, self.gate_w, activation="sigmoid") if _diff_fuse() else ttnn.sigmoid(lin(x, self.gate_w))
+                ctx = ttnn.multiply(ctx, gate)
+                ttnn.deallocate(gate)
+                out = lin(ctx, self.out_w)
+                ttnn.deallocate(ctx)
+                return out
+            q, k, v = self._split_heads(qkv, self.n_heads)
         q, k = _rms_norm(q, ck), _rms_norm(k, ck)
         if lever("ef2_atom_rope"):
             q, k = _rope_mm(q, cos, sin), _rope_mm(k, cos, sin)
