@@ -22,8 +22,11 @@ passed as None and every multiply by it is skipped: x * 1 is x, bit for bit (`tr
 
 from __future__ import annotations
 
+import atexit
+import json
 import logging
 import math
+import os
 
 import ttnn
 
@@ -324,6 +327,32 @@ def _tok_mm2d_linear(mod, x, w, bias=None, dtype=None, **kw):
 TOK_MIN_MM_STATS = [0, 0]
 _TOK_MIN_MM_CFG_CACHE: dict = {}
 
+#: Token-linear shape census, for asking a real design run which shapes it actually matmuls and which
+#: config table served them. `TT_BIO_TOKMM_DIAG=<path>` turns it on and dumps `{"<mt>x<kt>x<nt> <tag>":
+#: count, "trunk_calls": n}` at exit. Off by default: one env read at import, one dict bump per linear.
+TOK_LIN_DIAG_PATH = os.environ.get("TT_BIO_TOKMM_DIAG") or None
+TOK_LIN_DIAG: dict = {"trunk_calls": 0}
+
+
+def _diag_bump(mt, kt, nt, tag):
+    k = f"{mt}x{kt}x{nt} {tag}"
+    TOK_LIN_DIAG[k] = TOK_LIN_DIAG.get(k, 0) + 1
+
+
+def _diag_shape(x, w, tag):
+    try:
+        xs = [int(d) for d in x.padded_shape]
+        ws = [int(d) for d in w.padded_shape]
+        _diag_bump(math.prod(xs[:-1]) // 32, xs[-1] // 32, ws[-1] // 32, tag)
+    except Exception:
+        _diag_bump("?", "?", "?", tag)
+
+
+if TOK_LIN_DIAG_PATH:
+    atexit.register(
+        lambda: open(TOK_LIN_DIAG_PATH, "w").write(json.dumps(TOK_LIN_DIAG, indent=2, sort_keys=True) + "\n")
+    )
+
 # Measured fastest WH (8x9, 72 cores) minimal_matmul blocks from c9_micro (336 b4 + 128 b8):
 # (kt, nt) -> (M_block, K_block, N_block, subblock_h, subblock_w, allow_f16_acc)
 _TOK_MIN_MM_WH = {
@@ -336,6 +365,16 @@ _TOK_MIN_MM_WH = {
     (96, 24): (8, 4, 4, 2, 2, True),    # trans_dn (3072 -> 768, RFD4 exp=4)
     (8, 24): (4, 4, 4, 2, 2, True),     # scale (256 -> 768) fallback when tok_cond_bcast off
     (8, 48): (4, 4, 6, 2, 2, True),     # adaln_pk (256 -> 1536) fallback when tok_cond_bcast off
+}
+
+# `tok_mm_wide`: exact-shape (mt, kt, nt) blocks, consulted before `_TOK_MIN_MM_WH`. A minimal_matmul block reads
+# its full-K in0 rows and in1 columns from DRAM, so fewer, larger blocks move less data even at a lower core fill:
+# fc_xg's (4, 4, 8) moves 93 MB a call and (11, 4, 12) 55 MB. K_block is unchanged, so every output tile sums K
+# in the same order and the result is bit-identical. Standalone at 336 b4 on one WH chip, AICLK 1000 MHz
+# (state/rfn/WH-TOKMM.md): fc_xg 382.5 -> 307.1 us, qkvg 229.0 -> 169.4 us. trans_dn and out keep their blocks.
+_TOK_MIN_MM_WH_EXACT = {
+    (44, 24, 192): (11, 4, 12, 1, 4, True),   # fc_xg 1408 x 768 x 6144 (336 b4)
+    (44, 24, 96): (11, 4, 12, 1, 4, True),    # qkvg 1408 x 768 x 3072 (336 b4)
 }
 
 
@@ -373,7 +412,10 @@ def _tok_min_mm_linear(mod, x, w, bias=None, dtype=None, **kw):
     gx, gy = int(g.x), int(g.y)
     if gx > 8:
         return None
-    spec = _TOK_MIN_MM_WH.get((kt, nt))
+    exact = _TOK_MIN_MM_WH_EXACT.get((mt, kt, nt)) if lever("tok_mm_wide") else None
+    spec = exact or _TOK_MIN_MM_WH.get((kt, nt))
+    if TOK_LIN_DIAG_PATH:
+        _diag_bump(mt, kt, nt, "exact" if exact else ("table" if spec else "no_spec"))
     if spec is None:
         return None
     mb, kb, nb, sh, sw, allow_f16 = spec
@@ -414,12 +456,16 @@ class _TokLinMixin:
 
     def _lin(self, x, w, bias=None, dtype=None, **kw):
         out = _tok_min_mm_linear(self, x, w, bias=bias, dtype=dtype, **kw)
-        if out is not None:
-            return out
-        out = _tok_mm2d_linear(self, x, w, bias=bias, dtype=dtype, **kw)
-        if out is not None:
-            return out
-        return super()._lin(x, w, bias=bias, dtype=dtype, **kw)
+        route = "min_mm"
+        if out is None:
+            out = _tok_mm2d_linear(self, x, w, bias=bias, dtype=dtype, **kw)
+            route = "mm2d"
+        if out is None:
+            out = super()._lin(x, w, bias=bias, dtype=dtype, **kw)
+            route = "linear"
+        if TOK_LIN_DIAG_PATH:
+            _diag_shape(x, w, route)
+        return out
 
 
 class _SeqLinMixin(_TokLinMixin):
@@ -2348,6 +2394,8 @@ class Trunk(_TokLinMixin, Module):
         `prev=(s_prev, z_prev)`: detached state entering `conds[0]` (caller retains ownership).
         `return_penultimate=True`: returns `(s, z, (s_prev, z_prev))` with the state entering the
         final cycle (`(None, None)` when `len(conds) == 1`). Both default off so inference is untouched."""
+        if TOK_LIN_DIAG_PATH:
+            TOK_LIN_DIAG["trunk_calls"] += 1
         res_mask = masks[4]
         zd = self.pair_dtype(masks)
         res_pair_mask_c = masks[5] if zd == self.residual_dtype else masks[3]

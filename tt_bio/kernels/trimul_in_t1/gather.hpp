@@ -485,22 +485,37 @@ struct Gather {
                     }
                 }
             }
-            // IL 16 / IL 32 bfp8 exponents: word-level 4x4 transpose overlapped with in-flight mantissa writes.
+            // IL 16 / IL 32 bfp8 exponents: overlapped with in-flight mantissa writes.
             if constexpr (B8 && IL >= 16 && !(SKIP & 32)) {
-                static_assert((NB & 3u) == 0u, "B8 IL>=16 exponent transpose requires NB multiple of 4");
-                for (uint32_t j = 0; j < NB; j += 4) {
-                    const uint32_t c = c0 + j;
-                    for (uint32_t side = 0; side < 2; ++side) {
-                        const uint32_t so = ((c >> 4) * 2 + side) * 16 + (c & 15);
-                        for (uint32_t i0 = 0; i0 < IL; i0 += 4) {
-                            uint32_t w[4], o[4];
-                            for (uint32_t k = 0; k < 4; ++k)
-                                w[k] = *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(src + (i0 + k) * TB8 + so);
-                            transpose4(w, o);
-                            const uint32_t r = r0 + i0;
-                            const uint32_t eo = ((r >> 4) * 2 + side) * 16 + (r & 15);
-                            for (uint32_t m = 0; m < 4; ++m)
-                                *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(gbase + (j + m) * SB + eo) = o[m];
+                if constexpr ((NB & 3u) == 0u) {
+                    for (uint32_t j = 0; j < NB; j += 4) {
+                        const uint32_t c = c0 + j;
+                        for (uint32_t side = 0; side < 2; ++side) {
+                            const uint32_t so = ((c >> 4) * 2 + side) * 16 + (c & 15);
+                            for (uint32_t i0 = 0; i0 < IL; i0 += 4) {
+                                uint32_t w[4], o[4];
+                                for (uint32_t k = 0; k < 4; ++k)
+                                    w[k] = *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(src + (i0 + k) * TB8 + so);
+                                transpose4(w, o);
+                                const uint32_t r = r0 + i0;
+                                const uint32_t eo = ((r >> 4) * 2 + side) * 16 + (r & 15);
+                                for (uint32_t m = 0; m < 4; ++m)
+                                    *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(gbase + (j + m) * SB + eo) = o[m];
+                            }
+                        }
+                    }
+                } else {
+                    // NB < 4 (e.g. GIN_MOVE_NB == 2 on ESMFold2 c_z 256): byte-wise copy as pre-6d1e8cb905.
+                    volatile tt_l1_ptr uint8_t* se = reinterpret_cast<volatile tt_l1_ptr uint8_t*>(src);
+                    for (uint32_t j = 0; j < NB; ++j) {
+                        const uint32_t c = c0 + j;
+                        const uint32_t sf = (c >> 4) * 2, sr = c & 15;
+                        volatile tt_l1_ptr uint8_t* de = reinterpret_cast<volatile tt_l1_ptr uint8_t*>(gbase + j * SB);
+                        for (uint32_t il = 0; il < IL; ++il) {
+                            const uint32_t r = r0 + il;
+                            const uint32_t df = (r >> 4) * 2, dr = r & 15;
+                            de[df * 16 + dr] = se[il * TB8 + sf * 16 + sr];
+                            de[(df + 1) * 16 + dr] = se[il * TB8 + (sf + 1) * 16 + sr];
                         }
                     }
                 }
