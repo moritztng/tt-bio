@@ -260,3 +260,23 @@ def test_fits_l1_guards_palette_fallback():
         mod.fits_l1 = orig
     assert const.proj is not None and const.scales is not None and const.palette is None
 
+
+def test_rfd4_pair_init_disabled_under_ops_taping(monkeypatch):
+    import sys
+    import types
+
+    builder = _make_fake_builder()
+    split = PairSplit(builder)
+    split.step_creator.min_dist = 0.1
+    split.step_creator.max_dist = 3.0
+    split.step_creator.dim = 30
+    split.use_rfd4_pair_init = True
+    fake_ops = types.SimpleNamespace(taping=lambda: True)
+    monkeypatch.setitem(sys.modules, "tt_bio.ops", fake_ops)
+    const = split.constant(_make_batch(1, 32))
+    assert const.proj is not None and const.scales is not None and const.palette is None
+    fake_ops.taping = lambda: False
+    const_live = split.constant(_make_batch(1, 32))
+    assert const_live.palette is not None and const_live.proj is None
+
+
