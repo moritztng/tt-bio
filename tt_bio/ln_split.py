@@ -90,8 +90,7 @@ def _build(x, out, w, b, g, eps, aff=None, sig_w=False, fast=False):
         grid = ttnn.CoreRangeSet(ranges)
     rd, wr = ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
     for r, grp in enumerate(groups):
-        gnoc = [dev.worker_core_from_logical_core(c) for c in grp]
-        peers = sum(([n.x, n.y] for n in gnoc), [])
+        peers = [] if g == 1 else sum(([n.x, n.y] for n in (dev.worker_core_from_logical_core(c) for c in grp)), [])
         for j, lc in enumerate(grp):
             rd[lc.x][lc.y] = [r, j * kc]
             wr[lc.x][lc.y] = [r, j * kc, j] + peers
@@ -118,11 +117,13 @@ def _build(x, out, w, b, g, eps, aff=None, sig_w=False, fast=False):
     bf, f32 = ttnn.bfloat16, ttnn.float32
     cbs = [_cb(2, grid, kc, bf), _cb(7, grid, kc, bf), _cb(10, grid, 1, bf)]
     cbs += [_cb(i, grid, kc, bf) for i, v in ((8, w), (9, b)) if v is not None]
-    cbs += [_cb(i, grid, t, f32) for i, t in ((11, 1), (12, 1), (13, g), (14, 1), (15, 1), (18, g), (19, 1), (20, 1))]
+    f32_cbs = ((11, 1), (12, 1), (15, 1), (20, 1)) if g == 1 else (
+        (11, 1), (12, 1), (13, g), (14, 1), (15, 1), (18, g), (19, 1), (20, 1))
+    cbs += [_cb(i, grid, t, f32) for i, t in f32_cbs]
     cbs += [_cb(i, grid, kc, IM_DTYPE) for i in (16, 17)]
     if sig_w and w is not None:
         cbs.append(_cb(21, grid, kc, bf))
-    sems = [ttnn.SemaphoreDescriptor(id=i, core_ranges=grid, initial_value=0) for i in (0, 1)]
+    sems = [] if g == 1 else [ttnn.SemaphoreDescriptor(id=i, core_ranges=grid, initial_value=0) for i in (0, 1)]
     return {"kernels": [reader, writer, compute], "cbs": cbs, "sems": sems}
 
 
@@ -191,11 +192,11 @@ def can_adaln(a):
     return any(kt % d == 0 and mt * d <= gs.x * gs.y for d in range(2, kt + 1))
 
 
-def adaln(a, scale, shift, epsilon=1e-5, sig_w=False, memory_config=None, fast=False):
+def adaln(a, scale, shift, epsilon=1e-5, sig_w=False, memory_config=None, fast=False,
+          allow_g1=False, win_rows=None):
     """`shift + layer_norm(a) * scale` (no affine), scale and shift `(t, off, width, row)` windows every sample of
     `a` reads; bf16 out in `memory_config` (default DRAM, or L1 interleaved). None (nothing allocated) where it
-    declines: as `layer_norm`, plus the window rules (`_win`) and a grid that cannot split each row tile over at least
-    two cores."""
+    declines: as `layer_norm`, plus the window rules (`_win`) and a grid that cannot fit each row tile."""
     pad = [int(d) for d in a.padded_shape]
     k = pad[-1]
     mc = memory_config or ttnn.DRAM_MEMORY_CONFIG
@@ -205,11 +206,15 @@ def adaln(a, scale, shift, epsilon=1e-5, sig_w=False, memory_config=None, fast=F
             or list(a.shape) != pad or k % TILE or _ops.declines_under_tape("adaln")):
         STATS[1] += 1
         return None
-    ws, wb = _win(scale, pad[-2], k), _win(shift, pad[-2], k)
+    rw = pad[-2] if win_rows is None else int(win_rows)
+    ws, wb = _win(scale, rw, k), _win(shift, rw, k)
     dev = a.device()
     gs = dev.compute_with_storage_grid_size()
     kt, mt = k // TILE, int(a.volume()) // k // TILE
-    g = max((d for d in range(2, kt + 1) if kt % d == 0 and mt * d <= gs.x * gs.y), default=None)
+    if allow_g1 and mt >= 56 and kt <= 32 and mt <= gs.x * gs.y:
+        g = 1
+    else:
+        g = max((d for d in range(1 if allow_g1 else 2, kt + 1) if kt % d == 0 and mt * d <= gs.x * gs.y), default=None)
     if ws is None or wb is None or g is None:
         STATS[1] += 1
         return None
