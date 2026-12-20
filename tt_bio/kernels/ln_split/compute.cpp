@@ -197,6 +197,41 @@ void kernel_main() {
     cb_wait_front(cb_eps, 1);
 #endif
     ln_prologue::rstd<LnCbs>();
+#if defined(LN_FAST) && LN_FAST
+    if constexpr (HAS_W && HAS_B && FULL) {
+        constexpr uint32_t cb_w = SIG_W ? cb_sig : cb_gamma;
+        cb_wait_front(cb_w, KC);
+        cb_wait_front(cb_beta, KC);
+        pack_reconfig_data_format(cb_out);
+        cb_reserve_back(cb_out, KC);
+        for (uint32_t i0 = 0; i0 < KC; i0 += 4) {
+            const uint32_t n = KC - i0 < 4 ? KC - i0 : 4;
+            reconfig_data_format(cb_xc, cb_rstd);
+            mul_bcast_cols_init_short(cb_xc, cb_rstd);
+            tile_regs_acquire();
+            for (uint32_t j = 0; j < n; ++j) mul_tiles_bcast_cols(cb_xc, cb_rstd, i0 + j, 0, j);
+            reconfig_data_format_srcb(cb_w);
+            binary_dest_reuse_tiles_init<EltwiseBinaryType::ELWMUL, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_w);
+            for (uint32_t j = 0; j < n; ++j)
+                binary_dest_reuse_tiles<EltwiseBinaryType::ELWMUL, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_w, i0 + j, j);
+            reconfig_data_format_srcb(cb_beta);
+            binary_dest_reuse_tiles_init<EltwiseBinaryType::ELWADD, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_beta);
+            for (uint32_t j = 0; j < n; ++j) {
+                binary_dest_reuse_tiles<EltwiseBinaryType::ELWADD, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_beta, i0 + j, j);
+                round_bf16_rne_tile(j);
+            }
+            tile_regs_commit();
+            tile_regs_wait();
+            pack_tile_block(0, cb_out, n);
+            tile_regs_release();
+        }
+        cb_push_back(cb_out, KC);
+        cb_pop_front(cb_xc, KC);
+        cb_pop_front(cb_rstd, 1);
+        if constexpr (SIG_W) cb_pop_front(cb_sig, KC);
+        return;
+    }
+#endif
     ln_prologue::stage<LnCbs, ln_prologue::MUL_COL, 4>(cb_xc, cb_rstd, cb_tmp);
     cb_pop_front(cb_xc, KC);
     cb_pop_front(cb_rstd, 1);

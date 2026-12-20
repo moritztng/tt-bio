@@ -22,6 +22,12 @@ card=$(basename "$lock" | sed -nE 's/.*_(card|chip)([0-9]+)\.lock$/\2/p')
 owner=release:$(basename "$lock" .lock):$$
 [ -n "$card" ] || book=
 grace=${FLOCK_FIRST_GRACE:-180}
+endf= lead= renew_span=
+if [ -n "$book" ]; then
+    endf=$(mktemp "${TMPDIR:-/tmp}/flock_first_end.XXXXXX")
+    lead=${FLOCK_FIRST_RENEW_LEAD:-$(( span < 360 ? (span > 2 ? span / 2 : 1) : 120 ))}
+    renew_span=${FLOCK_FIRST_RENEW_SPAN:-600}
+fi
 
 stop_waiters() {
     local ino p
@@ -36,13 +42,26 @@ stop_waiters() {
     done
 }
 
+# One background process both renews a live --book entry before it expires (so a leg running past its
+# initial span never falls back to held:unbooked) and removes it as soon as this script exits.
 setsid bash -c '
-    while kill -0 "$4" 2>/dev/null; do sleep 2; done
+    while kill -0 "$4" 2>/dev/null; do
+        if [ -n "$5" ] && [ -s "$7" ]; then
+            read -r end < "$7" || end=
+            now=$(date +%s)
+            if [ -n "$end" ] && [ "$((end - now))" -le "$9" ]; then
+                read -r _ new_end < <(python3 "$5" take "$6" "$8" "${10}" --note "release leg (flock_first)" 2>/dev/null)
+                [ -n "${new_end:-}" ] && echo "$new_end" > "$7"
+            fi
+        fi
+        sleep 2
+    done
     [ -n "$5" ] && python3 "$5" rm "$6"
+    [ -n "$7" ] && rm -f "$7"
     sleep "$1"
     pgrep -f "flock_first.sh (--book [^ ]+ [0-9]+ )?$2 " >/dev/null && exit 0
     [ -s "$3" ] && xargs -r kill -CONT < "$3" 2>/dev/null
-    : > "$3"' reap "$grace" "$lock" "$reg" $$ "$book" "$owner" </dev/null >/dev/null 2>&1 &
+    : > "$3"' reap "$grace" "$lock" "$reg" $$ "$book" "$owner" "$endf" "$card" "$lead" "$renew_span" </dev/null >/dev/null 2>&1 &
 
 # Runners that hold a card across many jobs (qb1's row chains, mp_heavy.sh, gapboard_chain.sh) hand
 # it over between jobs only to a process whose argv names the lock and a gate ("<lock> ... gate_fanout").
@@ -55,5 +74,8 @@ exec 9>>"$lock"
 # The wait is named gate_fanout-wait so a host-wide release-priority watcher (qb1's relprio.sh
 # matches "gate_fanout") never stops the gate's own waiter.
 until flock -n 9; do stop_waiters; ( exec -a gate_fanout-wait flock -w 2 9 ) && break; done
-[ -n "$book" ] && python3 "$book" take "$owner" "$card" "$span" --note "release leg (flock_first)" >/dev/null 9>&-
+if [ -n "$book" ]; then
+    read -r _ end < <(python3 "$book" take "$owner" "$card" "$span" --note "release leg (flock_first)" 9>&-)
+    [ -n "${end:-}" ] && echo "$end" > "$endf"
+fi
 "$@" 9>&-

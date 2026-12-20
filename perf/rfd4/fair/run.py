@@ -42,6 +42,7 @@ import argparse
 import hashlib
 import json
 import os
+import shutil
 import statistics
 import subprocess
 import sys
@@ -98,6 +99,9 @@ def main():
     ap.add_argument("--batches", type=int, default=5, help="warm batches at the best width (protocol: >= 5)")
     ap.add_argument("--seed", type=int, default=1000, help="batch i runs on seed + i")
     ap.add_argument("--max-foreign-cores", type=float, default=1.0)
+    ap.add_argument("--resume", action="store_true",
+                    help="keep the clean warm measure batches already in <out>/runs.jsonl and run only the seeds "
+                         "still missing; for a cell on a borrowed chip that a recall can cut at any minute")
     ap.add_argument("--quiet-timeout", type=float, default=1800,
                     help="before each batch, wait up to this many s for the box to fall under --max-foreign-cores")
     ap.add_argument("--max-attempts", type=int,
@@ -155,6 +159,11 @@ def main():
         nonlocal size
         engine.max_parallel_samples = lane = min(width, a.lane_width or width)
         d = out / (f"b{width}" if lane == width else f"b{width}l{lane}") / f"{phase}-s{seed}"
+        # This batch owns this directory: a re-run of the same (width, phase, seed) supersedes whatever the last
+        # attempt left there. Without the wipe `write_cif` os.links its staged file onto a surviving CIF and dies
+        # with FileExistsError, which is how a cut --resume cell fails on its second attempt, in the compile batch
+        # it always re-runs. A banked measure seed never reaches here, so resumed designs are never touched.
+        shutil.rmtree(d, ignore_errors=True)
         waited, loud, wait_con = Contention.wait_quiet(a.max_foreign_cores, timeout=a.quiet_timeout)
         with clocksample.during(period=1.0) as clk, Contention() as con:
             t0 = time.perf_counter()
@@ -243,9 +252,29 @@ def main():
               "rungs": [{k: r.get(k) for k in ("batch", "width_achieved", "designs_per_s", "aiclk_mhz",
                                                "foreign_cores_median", "discard")} for r in rungs]})
 
+    # A cell on a borrowed chip is cut whenever the lender takes the chip back, so --resume keeps the measure
+    # batches that already finished cleanly in this out dir and runs only the seeds still missing. A banked line
+    # counts only with its designs written: a batch killed mid-write leaves the line unwritten anyway, and the
+    # grade reads the CIFs, not the line.
+    lane = min(best, a.lane_width or best)
+    bdir = out / (f"b{best}" if lane == best else f"b{best}l{lane}")
+    banked = {}
+    if a.resume and (out / "runs.jsonl").exists():
+        for ln in (out / "runs.jsonl").read_text().splitlines():
+            r = json.loads(ln)
+            if (r.get("kind"), r.get("phase")) == ("warm", "measure") and "discard" not in r \
+                    and r.get("batch") == best and list((bdir / f"measure-s{r['seed']}").glob("*.cif")):
+                banked[r["seed"]] = r
+
     lines, good = [], []
     while len(good) < a.batches and len(lines) < (a.max_attempts or 3 * a.batches):
-        r = batch(best, a.seed + 10 + len(lines), "warm", "measure")
+        seed = a.seed + 10 + len(lines)
+        r = banked.get(seed)
+        if r is None:
+            r = batch(best, seed, "warm", "measure")
+        else:
+            emit({"kind": "resumed", "phase": "measure", "batch": best, "seed": seed, "size": size,
+                  "designs_per_s": r["designs_per_s"], "aiclk_mhz": r.get("aiclk_mhz"), "banked_t": r.get("t")})
         lines.append(r)
         if "discard" not in r:
             good.append(r["designs_per_s"])

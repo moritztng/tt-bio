@@ -1,4 +1,4 @@
-"""Card-free unit tests for Wormhole T1 levers (trimul_t1_lofi, t1_ln_nogb, trimul_t1_xn8)."""
+"""Card-free unit tests for Wormhole T1 levers (trimul_t1_lofi, t1_ln_nogb, trimul_t1_xn8, trimul_t1_wpair)."""
 import pathlib
 
 import torch
@@ -8,7 +8,7 @@ from tt_bio.rfd4 import trunk as R
 
 
 def test_t1_levers_registered_and_dropped_in_training():
-    for name in ("trimul_t1_lofi", "t1_ln_nogb", "trimul_t1_xn8"):
+    for name in ("trimul_t1_lofi", "t1_ln_nogb", "trimul_t1_xn8", "trimul_t1_wpair"):
         assert name in T.LEVERS
         assert name in T.UNGRADED_LEVERS
         assert name in R.TRAIN_DROPS
@@ -16,7 +16,7 @@ def test_t1_levers_registered_and_dropped_in_training():
 
 def test_t1_stack_is_wormhole_only():
     """The graded stack is on by default for RFD4 on Wormhole, normal and --fast, and reaches nothing else."""
-    assert R.WH_T1_LEVERS == {"trimul_t1_lofi", "t1_ln_nogb", "trimul_t1_xn8"}
+    assert R.WH_T1_LEVERS == {"trimul_t1_lofi", "t1_ln_nogb", "trimul_t1_xn8", "trimul_t1_wpair"}
     assert R.WH_T1_LEVERS <= R.WH_NORMAL_LEVERS
     assert R.WH_T1_LEVERS <= R.WH_FAST_LEVERS
     # Blackhole's sets, RFD4 training and every other model's set are untouched.
@@ -263,6 +263,29 @@ def test_land_check_reports_a_missing_cell_as_pending_not_pass(tmp_path):
     (tmp_path / "sm-128b8/rc").write_text("0\n")
     assert lc.smoke_check(tmp_path)["128b8"] == {"state": "pass", "rc": "0", "s_per_design": 3.0,
                                                  "aiclk_median": 1000}
+
+
+def test_t1_wpair_cb_plan_fits_wh_l1():
+    # Actual Wormhole allocator bank bytes reported by get_memory_view(L1).total_bytes_per_bank on .108.
+    wh_bank = 1_395_424
+    gate = 0.85 * wh_bank
+    bf0, _ = TT.t1_cb_plan(12, 16, 12, "gather", nb=8, il=8, w8=True, split=True, b8=True, fg=True,
+                           plan=(1, 8), no_gb=1, wpair=0)
+    bf1, _ = TT.t1_cb_plan(12, 16, 12, "gather", nb=8, il=8, w8=True, split=True, b8=True, fg=True,
+                           plan=(1, 8), no_gb=1, wpair=1)
+    assert dict(bf0)[24] == 16 and dict(bf0)[25] == 16
+    assert dict(bf1)[24] == 64 and dict(bf1)[25] == 64
+    kw = dict(nb=8, il=8, w8=True, split=True, b8=True, fg=True, plan=(1, 8), no_gb=1, xn8=True)
+    # RFD4 WH_NORMAL_LEVERS runs x=bfp8 and g_out=bfp8: fits both without and with forwarded stats.
+    b0 = TT.t1_cb_bytes(12, 16, 12, "gather", wpair=0, t1_lnf=3, stats=False, g8=True, x8=True, **kw)
+    b2 = TT.t1_cb_bytes(12, 16, 12, "gather", wpair=2, t1_lnf=3, stats=False, g8=True, x8=True, **kw)
+    b2_st = TT.t1_cb_bytes(12, 16, 12, "gather", wpair=2, t1_lnf=2, stats=True, g8=True, x8=True, **kw)
+    assert b0 == 919_040
+    assert b2 == 1_146_368 and b2 <= gate
+    assert b2_st == 1_172_992 and b2_st <= gate
+    # Omitting g8/x8 (the old bug) or running bf16 x exceeds the 0.85 gate on Wormhole.
+    assert TT.t1_cb_bytes(12, 16, 12, "gather", wpair=2, t1_lnf=3, **kw) > gate
+    assert TT.t1_cb_bytes(12, 16, 12, "gather", wpair=2, t1_lnf=3, g8=True, x8=False, **kw) > gate
 
 
 def test_land_check_pair_is_cand_minus_base_per_part(tmp_path):

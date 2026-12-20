@@ -74,9 +74,20 @@ MAX_S = 512
 MAX_S_WH = 512
 
 
+_TT = None
+_CORE_GROUPS_CACHE: dict = {}
+
+
+def _tt():
+    global _TT
+    if _TT is None:
+        from . import tenstorrent as tt
+        _TT = tt
+    return _TT
+
+
 def max_s() -> int:
-    from .tenstorrent import is_wormhole
-    return MAX_S_WH if is_wormhole() else MAX_S
+    return MAX_S_WH if _tt().is_wormhole() else MAX_S
 # Overlap GATE_EPILOGUE sigmoid*mul on TRISC_PACK with FPU run_wo_resid (enabled automatically under bf16 DST)
 GATE_PACK_THREAD_EN = True
 _UNUSED_ONE_K_CBS = frozenset({4, 25, 27, 29, 31})
@@ -88,6 +99,16 @@ def core_groups(grid: tuple[int, int], H: int = 16) -> list[list[tuple[int, int]
     In every rectangle, ring_pos -> (ring_pos - 1) % (H // 2) is a 1-hop -Y (or -X) step on
     NOC_1 with zero inter-cluster sharing along the ring axis.
     """
+    ckey = (grid, H, bool(PACK_ODD_EDGE))
+    cached = _CORE_GROUPS_CACHE.get(ckey)
+    if cached is not None:
+        return cached
+    res = _build_core_groups(grid, H)
+    _CORE_GROUPS_CACHE[ckey] = res
+    return res
+
+
+def _build_core_groups(grid: tuple[int, int], H: int = 16) -> list[list[tuple[int, int]]]:
     gx, gy = grid
     if H == 16:
         if gx >= 12 and gy >= 8:
@@ -573,8 +594,8 @@ def sdpa_tail(q, k, v, mask, g, wo, z_in, z_out, scale: float,
               rows: int | None = None, out_t: bool = False, ckc: tuple | None = None,
               ending: bool | None = None):
     """Run fused SDPA + gated out-projection + residual, returning z_out (or None if declined)."""
-    from .tenstorrent import COMPUTE_GRID_MAIN, triatt_lofi_on
-    grid = tuple(COMPUTE_GRID_MAIN)
+    tt = _tt()
+    grid = tuple(tt.COMPUTE_GRID_MAIN)
     if (any(not _dram_tile(t, (ttnn.bfloat16, ttnn.bfloat8_b), allow_l1=True) for t in (q, k, v, g, mask))
             or not _dram_tile(wo, (ttnn.bfloat16, ttnn.bfloat8_b))
             or any(not _dram_tile(t) for t in (z_in, z_out))):
@@ -597,12 +618,12 @@ def sdpa_tail(q, k, v, mask, g, wo, z_in, z_out, scale: float,
     # active on Blackhole), math_approx=True, fp32_dest_acc=False. `ending` is the caller's variant,
     # which only the node-scoped lever reads.
     if ckc is None:
-        ckc = (ttnn.MathFidelity.LoFi if triatt_lofi_on(ending) else ttnn.MathFidelity.HiFi2,
+        ckc = (ttnn.MathFidelity.LoFi if tt.triatt_lofi_on(ending) else ttnn.MathFidelity.HiFi2,
                True, False, False)
     buf_key = tuple(t.memory_config().buffer_type for t in (q, k, v, g, mask))
     key = (B, H, S_raw, S, q.dtype, k.dtype, v.dtype, g.dtype, mask.dtype, wo.dtype, buf_key,
            int(g.padded_shape[2]), int(mask.padded_shape[2]), int(mask.padded_shape[3]),
-           bool(out_t), grid, tuple(str(x) for x in ckc), TAIL_ABL, ZT_R_OVERRIDE, K_BUF_OVERRIDE,
+           bool(out_t), grid, ckc, TAIL_ABL, ZT_R_OVERRIDE, K_BUF_OVERRIDE,
            Q_CHUNK_OVERRIDE, bool(GATE_PACK_THREAD_EN), bool(ALIGN1_PLAIN), int(QK_SEED_SRCB),
            int(SUBEXP_SPLIT), bool(SUBEXP_XSGATE), bool(QK_TILEWISE_MAX),
            int(TAIL_STREAMING), int(SUBEXP_MATH_TILES),
@@ -615,12 +636,12 @@ def sdpa_tail(q, k, v, mask, g, wo, z_in, z_out, scale: float,
     if e is None:
         STATS[1] += 1
         return None
+    dev = q.device()
     addrs = (q.buffer_address(), k.buffer_address(), v.buffer_address(), mask.buffer_address(),
              wo.buffer_address(), g.buffer_address(), z_in.buffer_address(), z_out.buffer_address())
-    if addrs != e["addrs"]:
-        pd = MG.bound_descriptor(e, addrs)
-        if pd is None:
-            MG.remember_bound(e, e["addrs"], e["pd"])
+    mpd = MG.bound_mpd(e, dev, addrs)
+    if mpd is None:
+        if addrs != e["addrs"]:
             rr, wr = e["rt"]
             q_a, k_a, v_a, m_a, wo_a, g_a, zin_a, zout_a = addrs
             zt_split = e.get("zt_split", False)
@@ -634,11 +655,9 @@ def sdpa_tail(q, k, v, mask, g, wo, z_in, z_out, scale: float,
             e["kernels"][1].runtime_args = wr
             e["pd"] = ttnn.ProgramDescriptor(kernels=e["kernels"], semaphores=e["semaphores"],
                                              cbs=e["cbs"])
-            MG.remember_bound(e, addrs, e["pd"])
-        else:
-            e["pd"] = pd
-        e["addrs"] = addrs
+            e["addrs"] = addrs
+        mpd = MG.remember_bound_mpd(e, dev, addrs, e["pd"])
 
-    ttnn.generic_op([q, k, v, mask, g, wo, z_in, z_out], e["pd"])
+    ttnn.generic_op([q, k, v, mask, g, wo, z_in, z_out], mpd)
     STATS[0] += 1
     return z_out

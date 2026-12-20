@@ -61,7 +61,7 @@ def _grid_96(dev, gx: int):
     return w_band, phys_x, phys_y, all_crs
 
 
-def matmul_gate_add_8x12v3(x, w, gate, resid, ckc, *, memory_config=None, kb=None, sig_gate=False):
+def matmul_gate_add_8x12v3(x, w, gate, resid, ckc, *, memory_config=None, kb=None, sig_gate=False, sig_bf16=False):
     """Zero-RTA 3-kernel 96-core 8x12 hardware-multicast `resid + gate * (x @ w)`.
     Returns None if the shape/grid/window/dtype is not eligible.
     """
@@ -116,7 +116,7 @@ def matmul_gate_add_8x12v3(x, w, gate, resid, ckc, *, memory_config=None, kb=Non
     from tt_bio.tenstorrent import device_generation
     gen = device_generation()
     key = (
-        gen, id(dev), gx, gy, Mt, Kt, Nt, kb, g_stride, bool(sig_gate),
+        gen, id(dev), gx, gy, Mt, Kt, Nt, kb, g_stride, bool(sig_gate), bool(sig_bf16),
         x.dtype, w.dtype, gate_t.dtype, resid.dtype, out.dtype,
         x.memory_config().buffer_type, w.memory_config().buffer_type,
         gate_t.memory_config().buffer_type, resid.memory_config().buffer_type,
@@ -158,6 +158,7 @@ def matmul_gate_add_8x12v3(x, w, gate, resid, ckc, *, memory_config=None, kb=Non
         in1_ct = [Kt, kb, nb, Nt, m_chunks, w_band] + phys_x + phys_y + ta_w + ta_o
         cmp_ct = [kb, nb, m_chunks]
         sig_defs = [("MM_GRES_SIG", "1")] if sig_gate else []
+        cmp_defs = sig_defs + ([("MM_GRES_SIG_BF16", "1")] if (sig_gate and sig_bf16) else [])
 
         k_in0 = ttnn.KernelDescriptor(
             kernel_source=K_IN0_8X12V3, core_ranges=all_crs, compile_time_args=in0_ct,
@@ -171,7 +172,7 @@ def matmul_gate_add_8x12v3(x, w, gate, resid, ckc, *, memory_config=None, kb=Non
             config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_0),
         )
         k_cmp = ttnn.KernelDescriptor(
-            kernel_source=K_CMP_8X12V2, core_ranges=all_crs, compile_time_args=cmp_ct, defines=sig_defs,
+            kernel_source=K_CMP_8X12V2, core_ranges=all_crs, compile_time_args=cmp_ct, defines=cmp_defs,
             config=ttnn.ComputeConfigDescriptor(
                 math_fidelity=fid, fp32_dest_acc_en=fp32, math_approx_mode=approx, dst_full_sync_en=dst_full,
             ),
@@ -202,7 +203,7 @@ def interleave_w3_8x12(w_gt, w_sw, w_ab):
 
 
 def fc12g_b2a_8x12(a, w3_12, w_ba, gate, resid, ckc, *, memory_config=None,
-                   exact_partials=True, sig_gate=False, mul_fpu=False):
+                   exact_partials=True, sig_gate=False, mul_fpu=False, sig_bf16=False):
     """Zero-RTA 96-core 8x12 fused L1-resident transition (1-hop Ring All-Gather + pipelined blk=0):
     `out = resid + gate * ((silu(a @ w_gt) * (a @ w_sw) * (a @ w_ab)) @ w_ba)`.
     Returns None if the shape/grid/window/dtype is not eligible.
@@ -250,7 +251,7 @@ def fc12g_b2a_8x12(a, w3_12, w_ba, gate, resid, ckc, *, memory_config=None,
     from tt_bio.tenstorrent import device_generation
     gen = device_generation()
     key = (
-        gen, id(dev), gx, gy, g_stride, bool(exact_partials), bool(sig_gate), bool(mul_fpu),
+        gen, id(dev), gx, gy, g_stride, bool(exact_partials), bool(sig_gate), bool(mul_fpu), bool(sig_bf16),
         a.dtype, w3_12.dtype, w_ba.dtype, gate_t.dtype, resid.dtype, out.dtype,
         a.memory_config().buffer_type, w3_12.memory_config().buffer_type, w_ba.memory_config().buffer_type,
         gate_t.memory_config().buffer_type, resid.memory_config().buffer_type, out.memory_config().buffer_type,
@@ -301,6 +302,8 @@ def fc12g_b2a_8x12(a, w3_12, w_ba, gate, resid, ckc, *, memory_config=None,
             c_defs.append(("FC12G_EXACT_PARTIALS", "1"))
         if sig_gate:
             c_defs.append(("MM_GRES_SIG", "1"))
+            if sig_bf16:
+                c_defs.append(("MM_GRES_SIG_BF16", "1"))
         if mul_fpu:
             c_defs.append(("FC12G_MUL_FPU", "1"))
 

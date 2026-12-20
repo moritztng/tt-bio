@@ -1203,9 +1203,9 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
            "pwa_heads", "pwa_mm_hifi3", "pair_recycle", "triatt_sdpa_tail",
            "pair_ln", "pair_ln_hm", "apb_qkvf_bf16", "dit_w8", "dit_qkvf_h2",
            "dit_ew_f32", "dit_sparse_a2t", "dit_cond_sh8", "atom_trans_gres", "pair_trans_pb", "pair_trans_pb_lofi", "diff_lanes", "dit_sig_bf16", "dit_sig_cons", "dit_gres_m2", "dit_gres_96", "dit_fc12g_b2a_96", "dit_fc12g_f32", "dit_fc12g_fpu", "dit_lofi", "dit_act_l1_tok", "dit_cond_l1_b1",
-           "tok_exact_clean", "tok_adaln_packed", "tok_qkv_packed", "tok_qkvg_packed", "tok_adaln_w8", "tok_mm2d", "tok_min_mm", "tok_min_mm_f16", "tok_attn_mask_fused", "tok_rms_adaln", "tok_rms_adaln_packed", "tok_cond_bcast",
+           "tok_exact_clean", "tok_adaln_packed", "tok_qkv_packed", "tok_qkvg_packed", "tok_adaln_w8", "tok_mm2d", "tok_min_mm", "tok_min_mm_f16", "tok_mm_wide", "tok_attn_mask_fused", "tok_rms_adaln", "tok_rms_adaln_packed", "tok_cond_bcast", "tok_out_mm_gres", "tok_adaln_node_norm", "tok_fc_mm_gate",
            "trimul_t2pk", "trimul_ln_fused", "ef2_dev_pair_state", "ef2_dev_lm_dropout",
-           "trimul_t1_lofi", "t1_ln_nogb", "trimul_t1_xn8", "opm_fused", "atom_dit_fuse", "atom_sdpa_frame")
+           "trimul_t1_lofi", "t1_ln_nogb", "trimul_t1_xn8", "trimul_t1_wpair", "opm_fused", "atom_dit_fuse", "atom_sdpa_frame")
 # Named but in no shared mode set until their fold grade puts them in one. ESMFold2's own --fast set
 # (esmfold2_runtime.LEVERS_FAST) names trimul_b8in and the ef2_* switches, graded on ESMFold2's fold. AF2 names
 # triatt_tail_bias and pair_mm in its own set: graded on AF2-IG only, and each would reach any other
@@ -1226,7 +1226,7 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
 # trunk_trace changes no arithmetic -- a replay is the captured program on new input-buffer contents --
 # so it owes a digest comparison rather than a fold grade. It is named here so that it stays out of
 # every shared --fast set until RFD4's own set asks for it.
-UNGRADED_LEVERS = frozenset({"trimul_t2pk", "trimul_ln_fused", "trimul_t1_b8b", "ef2_dev_pair_state", "ef2_dev_lm_dropout", "trimul_t1_lofi", "t1_ln_nogb", "trimul_t1_xn8", "atom_mod", "triatt_tail_pg", "trimul_t1b8_near", "pwa_mm_hifi3", "atom_ws", "atom_gres", "trunk_trace", "triatt_tail_zt", "triatt_sdpa_tail", "triatt_head_groups", "triatt_tail_free", "dit_z16", "dit_bf16", "atom_kvcat", "bres_ta_hifi3", "pz_device", "trimul_b8in", "inproj_k6", "inproj_split", "dit_bpad", "atom_mm16", "triatt_tail_bias", "dit_cond_hifi2", "ws_ln", "dit_fuse",
+UNGRADED_LEVERS = frozenset({"trimul_t2pk", "trimul_ln_fused", "trimul_t1_b8b", "ef2_dev_pair_state", "ef2_dev_lm_dropout", "trimul_t1_lofi", "t1_ln_nogb", "trimul_t1_xn8", "trimul_t1_wpair", "atom_mod", "triatt_tail_pg", "trimul_t1b8_near", "pwa_mm_hifi3", "atom_ws", "atom_gres", "trunk_trace", "triatt_tail_zt", "triatt_sdpa_tail", "triatt_head_groups", "triatt_tail_free", "dit_z16", "dit_bf16", "atom_kvcat", "bres_ta_hifi3", "pz_device", "trimul_b8in", "inproj_k6", "inproj_split", "dit_bpad", "atom_mm16", "triatt_tail_bias", "dit_cond_hifi2", "ws_ln", "dit_fuse",
                              "pair_mm", "ref_memo", "trimul_t2m", "edm_device", "ws_l1acc", "pib_where", "relp_host", "trimul_t2w",
                              "narrow_bw16", "ws_l1dest", "trimul_gin_hifi2", "trimul_gin_b8",
                              "ef2_bit_draw", "ef2_pair_init", "ef2_lm_combine",
@@ -1250,7 +1250,7 @@ UNGRADED_LEVERS = frozenset({"trimul_t2pk", "trimul_ln_fused", "trimul_t1_b8b", 
                              "dit_cond_l1", "dit_act_l1", "pair_ln", "pair_ln_hm", "apb_qkvf_bf16", "dit_w8", "dit_qkvf_h2",
                              "dit_ew_f32", "dit_sparse_a2t", "dit_cond_sh8", "atom_trans_gres", "pair_trans_pb", "pair_trans_pb_lofi",
                              "diff_lanes", "dit_sig_bf16", "dit_sig_cons", "dit_gres_m2", "dit_gres_96", "dit_fc12g_b2a_96", "dit_fc12g_f32", "dit_fc12g_fpu", "dit_lofi", "dit_act_l1_tok", "dit_cond_l1_b1",
-                             "tok_exact_clean", "tok_adaln_packed", "tok_qkv_packed", "tok_qkvg_packed", "tok_adaln_w8", "tok_mm2d", "tok_min_mm", "tok_min_mm_f16", "tok_attn_mask_fused", "tok_rms_adaln", "tok_rms_adaln_packed", "tok_cond_bcast", "opm_fused", "atom_dit_fuse", "atom_sdpa_frame"})
+                             "tok_exact_clean", "tok_adaln_packed", "tok_qkv_packed", "tok_qkvg_packed", "tok_adaln_w8", "tok_mm2d", "tok_min_mm", "tok_min_mm_f16", "tok_mm_wide", "tok_attn_mask_fused", "tok_rms_adaln", "tok_rms_adaln_packed", "tok_cond_bcast", "tok_out_mm_gres", "tok_adaln_node_norm", "tok_fc_mm_gate", "opm_fused", "atom_dit_fuse", "atom_sdpa_frame"})
 # trimul_gin is fast-only. Fast grade (fast vs fast+trimul_gin, Wormhole, 9DBP/9W89/9W8A, 21 paired folds)
 # PASS: docking 5/21 -> 9/21, every CI covers 0 or sits on the better side. Normal grade against stack6
 # (23 paired folds) FAIL on dockq, lddt_ca and irmsd. The loss is two 9W8A cold folds, where stack6 lands
@@ -2633,7 +2633,6 @@ def _triangle_mul_memory_config(seq_len: int) -> ttnn.MemoryConfig:
     # and the next program cannot lay out its circular buffers. Measured on openfold3's MSA
     # module at 76 tokens, 214 MB of L1 held across six sites in this module, and the
     # fourth block's attention QKV projection then refuses.
-    from . import ops
     if seq_len in _TRIMUL_DRAM_SHAPES or ops.taping():
         return ttnn.DRAM_MEMORY_CONFIG
     # t1_any, not trimul_t1 alone: OpenDDE and Protenix turn T1 on per plan (trimul_t1_c384 / _c256),
@@ -3154,6 +3153,10 @@ class _SigColWin(_ColWin):
     """_ColWin whose consumer applies exact bf16 sigmoid in-kernel (dit_sig_cons)."""
 
 
+class _SigBf16ColWin(_SigColWin):
+    """_SigColWin whose consumer applies ttnn.sigmoid-exact bf16 LLK sigmoid (matches sig_bf16 bit-for-bit)."""
+
+
 def _win_addcmul(x, y, win):
     """`x + y * win` with `win` read in place, or None where `addcmul_at` declines."""
     t, off, width, row = win
@@ -3620,6 +3623,7 @@ def dit_gres_mm(x, w, gate, resid, ckc, k1, memory_config=None):
             x, w, tuple(gate) if isinstance(gate, _ColWin) else gate, resid, ckc,
             memory_config=memory_config or ttnn.DRAM_MEMORY_CONFIG, kb=4,
             sig_gate=isinstance(gate, _SigColWin),
+            sig_bf16=isinstance(gate, _SigBf16ColWin),
         )
         if out is not None:
             DIT_GRES_STATS[0] += 1
@@ -6604,7 +6608,6 @@ def host_softmax_or_none(host_f64: bool, tail: bool = False):
     """
     HOST_F64_SOFTMAX_STATS["tail"] += tail
     if host_f64:
-        from . import ops
         host = ops.host_softmax_hook()
         if host is not None:
             return host
@@ -7445,7 +7448,6 @@ def _l1_fits(nbytes: int, headroom: float, reserve_per_core: int = 0) -> bool:
     # answering `recording()` here instead of `taping()` passed at 288 tokens and crashed a
     # BindCraft 2 round at 576 and 864 with the same clash, inside the checkpointed forward's
     # trimul in-projection (perf/bcp_evo/out/seqlen.log); with `taping()` both run.
-    from . import ops
     if ops.taping():
         return False
     # The allocator's bank, not get_max_worker_l1_unreserved_size(), which reads 70656 B more on
@@ -8295,9 +8297,8 @@ def _pair_proj_linear(x, w, ckc, dtype, l1_out: bool = False,
     # `l1_out` hands the result to its consumer in L1, and under a tape there is no such
     # handoff: the tape holds the projection as well, so the place is never released. Third
     # of the three L1 gates, with `_l1_fits` and `_triangle_mul_memory_config`.
-    from . import ops as _ops_l1
-    if l1_out and _PAIR_PROJ_L1_OUT and not _ops_l1.taping():
-        key = (tuple(x.padded_shape), tuple(w.shape), str(dtype), l1_bw, l1_block_w)
+    if l1_out and _PAIR_PROJ_L1_OUT and not ops.taping():
+        key = (tuple(x.padded_shape), tuple(w.shape), dtype, l1_bw, l1_block_w)
         # The ladder narrows the drain block THIS GATE chose. A caller that names its own block
         # instead -- the row-blocked pair FFN fc1 is the only one, at _PAIR_FFN_FC1_BLOCK_W --
         # brings a swept, measured geometry, and there the ladder is not merely unmeasured, it is
@@ -11917,7 +11918,8 @@ class TriangleMultiplication(Module):
             mask=mask if fold else None, b8=lever("trimul_t1b8") and (mask is None or fold), g8=lever("trimul_t1g8"),
             fg=lever("trimul_t1_fgate"), sp=lever("trimul_t1split"), stats=stats,
             mask01=self.mask01 and lever("trimul_t1_fgmask"), b8_near=lever("trimul_t1b8_near"),
-            b8_il16=lever("trimul_t1b8_il16"), no_gb=int(nogb), xn8=lever("trimul_t1_xn8"))
+            b8_il16=lever("trimul_t1b8_il16"), no_gb=int(nogb), xn8=lever("trimul_t1_xn8"),
+            wpair=lever("trimul_t1_wpair"))
         if outs is None:
             return None
         if gx:   # (None, None, g_out, fold, groups, the generator yielding each group's (a, b))
@@ -13010,6 +13012,9 @@ class TriangleMultiplication(Module):
                         # `a` is transposed iff it was not left for the matmul to transpose.
                         a_chunk = ttnn.multiply_(
                             a_chunk, mask_moved(perm_a == (0, 3, 2, 1) and not defer_a))
+                        if x8(out_mc):
+                            b_chunk = ttnn.multiply_(
+                                b_chunk, mask_moved(perm_b == (0, 3, 2, 1) and not defer_b))
                     _st = (branch, "defer" if (defer_a or defer_b) else "keep")
                     TRIMUL_MM_TRANSPOSE_STATS[_st] = TRIMUL_MM_TRANSPOSE_STATS.get(_st, 0) + 1
                     # `trimul_bres`: b[c] resident in L1, every operand read from DRAM once (bmm_res),
@@ -13086,7 +13091,8 @@ class TriangleMultiplication(Module):
                             a_chunk, b_chunk,
                             compute_kernel_config=_trimul_bres_ckc(self.compute_kernel_config),
                             transpose_a=defer_a, transpose_b=defer_b, b8=lever("trimul_bres_b8"),
-                            rot=cm_rot, out_dtype=ttnn.bfloat8_b if x8(out_mc) else ttnn.bfloat16)
+                            rot=cm_rot, out_dtype=ttnn.bfloat8_b if x8(out_mc) else ttnn.bfloat16,
+                            res_a=bool(getattr(_bmm_res, "FORCE_RES_A", False)))
                     x_rot = x_chunk is not None and cm_rot(x_chunk)
                     if x_chunk is None:
                         # `program_config` is priced against an empty bank. An operand or the result
@@ -19043,6 +19049,7 @@ class ConditionedTransitionBlock(Module):
                     memory_config=out_mc or ttnn.DRAM_MEMORY_CONFIG,
                     exact_partials=not lever("dit_fc12g_f32"),
                     sig_gate=isinstance(s_out, _SigColWin),
+                    sig_bf16=isinstance(s_out, _SigBf16ColWin),
                     mul_fpu=lever("dit_fc12g_fpu"),
                 )
                 if fused_out is not None:
@@ -19219,6 +19226,9 @@ class ConditionedTransitionBlock(Module):
 
 
 class DiffusionTransformerLayer(Module):
+    # atom_dit_fuse memo; class defaults so a bare-built layer (RF3) still drops cleanly
+    _adf_memo = _adf_memo_src = None
+
     def __init__(
         self,
         dim: int,
@@ -19272,8 +19282,6 @@ class DiffusionTransformerLayer(Module):
             a_to_b_gate=a_to_b_gate,
         )
         self._adf_w = LazyWeights()
-        self._adf_memo = None
-        self._adf_memo_src = None
 
     def drop(self):
         """Free the kept output gate, a projection of the last input's conditioning (`tt_bio.account_state`)."""
@@ -19808,11 +19816,20 @@ class DiffusionTransformer(Module):
             pass  # the terms arrive computed, as row blocks of several steps
         elif ch_cfg is not None:
             ch_g, ch_pc = ch_cfg
+            sig_cons_o = (
+                lever("dit_sig_cons") and lever("dit_gres_96") and lever("dit_gres_n3")
+                and not lever("dit_lean") and lever("dit_fc12g_b2a_96") and lever("dit_shard")
+                and lever("dit_fc123g") and lever("silu_f32") and lever("dit_gres")
+                and not is_wormhole() and not ops.taping() and not self.atom_level
+                and COMPUTE_GRID_MAIN[0] >= 11 and COMPUTE_GRID_MAIN[1] >= 9
+                and s.dtype == ttnn.bfloat16 and a.dtype == ttnn.bfloat16
+                and prod(int(x) for x in tuple(a.padded_shape)[:-1]) == 512 and self.dim == 768
+            )
             cond_ch = (
                 ch_g, ch_pc, self._cond_weights_chunks(ch_g), self._cond_ckc(),
                 ttnn.layer_norm(s, epsilon=1e-5, compute_kernel_config=self.compute_kernel_config,
                                 memory_config=ttnn.L1_MEMORY_CONFIG),
-                [None, None, None], [-1],
+                [None, None, None], [-1], sig_cons_o,
             )
         elif l1_cfg is not None:
             # dit_cond_l1: wide batched token DiT (M > 64 tiles) projects each layer's [D, 2D] scale/shift/gate
@@ -19881,7 +19898,7 @@ class DiffusionTransformer(Module):
                 return (_SigTerms((w(sc, 0), w(sh, 0))), w(so, 0),
                         _SigTerms((w(sc, 1), w(sh, 1))), w(so, 1)), ()
             if cond_ch is not None:
-                ch_g, ch_pc, wch, ckc, s_hat_l1, ch_live, ch_idx = cond_ch
+                ch_g, ch_pc, wch, ckc, s_hat_l1, ch_live, ch_idx, sig_cons_o = cond_ch
                 ci, loc = divmod(i, ch_g)
                 if ci != ch_idx[0]:
                     for k in range(3):
@@ -19893,17 +19910,21 @@ class DiffusionTransformer(Module):
                     sc_c = ttnn.linear(s_hat_l1, sw, bias=sb, compute_kernel_config=ckc, program_config=ch_pc, memory_config=mc)
                     sh_c = ttnn.linear(s_hat_l1, bw, compute_kernel_config=ckc, program_config=ch_pc, memory_config=mc)
                     so_c = ttnn.linear(s, ow, bias=ob, compute_kernel_config=ckc, program_config=ch_pc, memory_config=mc)
-                    so_s = _sig_bf16.sigmoid(so_c, in_place=True, depth=8)
-                    if so_s is None:
-                        so_s = ttnn.sigmoid(so_c, memory_config=mc)
-                        ttnn.deallocate(so_c)
+                    if sig_cons_o:
+                        so_s = so_c
+                    else:
+                        so_s = _sig_bf16.sigmoid(so_c, in_place=True, depth=8)
+                        if so_s is None:
+                            so_s = ttnn.sigmoid(so_c, memory_config=mc)
+                            ttnn.deallocate(so_c)
                     ch_live[:] = [sc_c, sh_c, so_s]
                     ch_idx[0] = ci
                 sc_c, sh_c, so_s = ch_live
                 w = lambda t, j: _ColWin(t, (2 * loc + j) * d, d)  # noqa: E731
                 ws = lambda t, j: _SigColWin(t, (2 * loc + j) * d, d)  # noqa: E731
-                return (_SigTerms((ws(sc_c, 0), w(sh_c, 0))), w(so_s, 0),
-                        _SigTerms((ws(sc_c, 1), w(sh_c, 1))), w(so_s, 1)), ()
+                wo = (lambda t, j: _SigBf16ColWin(t, (2 * loc + j) * d, d)) if sig_cons_o else w  # noqa: E731
+                return (_SigTerms((ws(sc_c, 0), w(sh_c, 0))), wo(so_s, 0),
+                        _SigTerms((ws(sc_c, 1), w(sh_c, 1))), wo(so_s, 1)), ()
             if cond_l1 is not None:
                 s_hat, wp, ckc, cfg, sh_cfg = cond_l1
                 sw, sb, bw, ow, ob = wp[i]

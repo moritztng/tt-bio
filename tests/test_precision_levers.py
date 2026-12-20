@@ -237,7 +237,8 @@ def test_boltz2_mode_sets_name_only_known_levers():
                                                     "pair_trans_pb", "diff_lanes", "dit_qsplit", "dit_sdpa_rd",
                                                     "dit_sig_cons", "dit_sig_bf16", "dit_hifi2", "dit_w8",
                                                     "dit_qkvf_h2", "triatt_lofi_sn", "dit_gres_m2", "dit_gres_96", "dit_fc12g_b2a_96",
-                                                    "dit_act_l1_tok", "dit_cond_l1_b1", "opm_fused", "atom_dit_fuse"}
+                                                    "dit_act_l1_tok", "dit_cond_l1_b1", "opm_fused", "atom_dit_fuse",
+                                                    "dit_fc12g_fpu"}
     assert B.WH_LEVERS_NORMAL <= B.WH_LEVERS_FAST
     assert B.BH_LEVERS_NORMAL <= B.BH_LEVERS_FAST
     assert B.BH_LEVERS_FAST - B.BH_LEVERS_NORMAL == {"acc_off", "trimul_bres_bh", "opm_b8", "trimul_gin", "triatt_lofi",
@@ -296,7 +297,7 @@ def test_protenix_family_normal_set():
 
     assert DDE == NORMAL_LEVERS | WS_CHAIN | T2_TAIL | TRIATT_LN | BRES_NORMAL | {"ws_resid", "ws_resid2", "trimul_t1w8", "dit_bpad", "inproj_split", "trimul_t1_dram", "transition_b8", "ws_b8_plain", "pz_device", "dit_mod16", "triatt_q10", "triatt_k1", "ws_psilu", "trimul_t1_psig", "trimul_t1_c512", "apb_cat", "dit_z16", "dit_mask16", "dit_qbox", "dit_qkvf", "dit_rec_k"} | WH_S2 | WH_DIT_N | WH_X8_N | WH_PVD_N and DDE <= set(T.LEVERS) | T.UNGRADED_LEVERS
     assert WH_S2 == {"dit_shoist", "atom_mm16", "dit_mask_chain", "dit_kc"} and WH_S2 - {"dit_kc"} <= BH_DIT
-    assert BH_NORMAL_LEVERS == (DDE - WS_CHAIN - WH_APB - {"dit_z16", "dit_mask16", "dit_kc"} - WH_X8_N - WH_PVD_N) | {"trimul_bres_bh", "trimul_t1_il4", "trimul_t2_wmc", "ws_hsplit_wmc", "triatt_tail_wmc", "triatt_tail_t_pipe", "dit_mask_mcast"} | BH_S15 | BH_S15B | BH_S16 | BH_DIT | BH_TRUNK | BH_S9 | BH_ATOM | BH_X8_N
+    assert BH_NORMAL_LEVERS == (DDE - WS_CHAIN - WH_APB - {"dit_z16", "dit_mask16", "dit_kc"} - WH_X8_N - WH_PVD_N) | {"trimul_bres_bh", "trimul_t1_il4", "trimul_t1_wstream", "trimul_t2_wmc", "ws_hsplit_wmc", "triatt_tail_wmc", "triatt_tail_t_pipe", "dit_mask_mcast"} | BH_S15 | BH_S15B | BH_S16 | BH_DIT | BH_TRUNK | BH_S9 | BH_ATOM | BH_X8_N
     assert BH_S15B == {"dit_kv_res"}
     assert BH_S16 == {"dit_lean", "triatt_sdpa_tail"}
     assert BH_S15 == {"triatt_pack_grid", "triatt_stream", "trimul_t1_big", "triatt_tail_pg", "dit_mask_bf16", "dit_adaln_m5"}
@@ -371,7 +372,7 @@ def test_opendde_fast_set_names_only_known_levers():
                                                 "triatt_ln_b8", "triatt_ln_b8g", "ws_psilu", "trimul_t1_psig"} | WH_DIT | WH_X8 | WH_FAST_S2 | WH_PVD_F
     assert WH_DIT < BH_DIT
     assert WH_X8 == {"trimul_x8", "pair_x8t"} <= set(T.LEVERS)
-    assert BH_FAST_LEVERS == (((WH_FAST_LEVERS - WH_X8 - WH_FAST_S2 - WH_PVD_F) | WS_FAST | {"ws_lofi", "trimul_bres_bh", "trimul_t1_c512"}
+    assert BH_FAST_LEVERS == (((WH_FAST_LEVERS - WH_X8 - WH_FAST_S2 - WH_PVD_F) | WS_FAST | {"ws_lofi", "trimul_bres_bh", "trimul_t1_c512", "trimul_t1_wstream"}
                                | BH_DIT | BH_TRUNK | BH_X8_F | BH_FAST_NK | BH_FAST_DIT17) - {"ws_chain", "ws_ln"})
     assert BH_FAST_LEVERS <= set(T.LEVERS) | T.UNGRADED_LEVERS
 

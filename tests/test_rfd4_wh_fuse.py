@@ -57,10 +57,12 @@ def test_t2_ln_fused_and_batch_auto_dispatch(monkeypatch):
         assert TT._t2_ln_batch_on(8, 12, 2, False, False, None, 0, None, room, psig=2, batch=1) is False
     with T.lever_scope(frozenset({"trimul_ln_fused"})):
         assert TT._t2_ln_batch_on(8, 12, 2, False, False, None, 0, None, room, psig=2, batch=1) is True
-    # Blackhole stays gated at kt <= 4 (untouched for RFD4 (8, 12)).
+    # Blackhole stays gated at kt <= 4 by default, and enables (8, 12) under trimul_ln_fused (Run 8 noenv PASS).
     monkeypatch.setattr(T, "is_wormhole", lambda: False)
-    with T.lever_scope(frozenset({"trimul_ln_fused"})):
+    with T.lever_scope(frozenset()):
         assert TT._t2_ln_batch_on(8, 12, 2, False, False, None, 0, None, room, psig=2, batch=4) is False
+    with T.lever_scope(frozenset({"trimul_ln_fused"})):
+        assert TT._t2_ln_batch_on(8, 12, 2, False, False, None, 0, None, room, psig=2, batch=4) is True
 
     with T.lever_scope(frozenset()):
         assert TT._t2_ln_fused(True, 11, False, False, None, 0, None) == 0

@@ -810,20 +810,24 @@ void kernel_main() {
         };
 #if T1FGATE
         static_assert(!MASK && !(RNE & 1) && IL % 2 == 0, "T1FGATE: unmasked, no output RNE, even IL");
-        mm_block_init_short(w_cb, xn_cb, true, 2, 2, QN * Kt);
+        constexpr uint32_t W_STRIDE = T1WSTREAM ? Kt : QN * Kt;
+        mm_block_init_short(w_cb, xn_cb, true, 2, 2, W_STRIDE);
         reconfig_data_format(xn_cb, w_cb);
         pack_reconfig_data_format(out_cb);
         for (uint32_t qi = 0; qi < QN; ++qi) {
             const uint32_t q = map_q(qi);
+#if T1WSTREAM
+            cb_wait_front(w_cb, 2 * Kt);
+#endif
             const uint32_t ocb = T1SPLIT && !(qi & 1) ? out_rd_cb : out_cb;
             cb_reserve_back(ocb, IL);
             for (uint32_t il0 = 0; il0 < IL; il0 += 2) {
                 tile_regs_acquire();
                 if constexpr (!(ABL & 4)) {
-                    uint32_t i0 = T1WSTREAM ? 0 : q * Kt;   // the block's second w row is QN * Kt further: g of the same channel tile
+                    uint32_t i0 = T1WSTREAM ? 0 : q * Kt;   // the block's second w row is W_STRIDE further: g of the same channel tile
                     uint32_t i1 = il0;
                     for (uint32_t k = 0; k < Kt; ++k, ++i0, i1 += IL)
-                        matmul_block(w_cb, xn_cb, i0, i1, 0, true, 2, 2, QN * Kt);
+                        matmul_block(w_cb, xn_cb, i0, i1, 0, true, 2, 2, W_STRIDE);
                 }
                 tile_regs_commit();
 #ifdef T1_PSIG_NOSTALL
@@ -854,6 +858,9 @@ void kernel_main() {
                 pack_tile<true>(1, ocb, il0 + 1);
                 tile_regs_release();
             }
+#if T1WSTREAM
+            cb_pop_front(w_cb, 2 * Kt);
+#endif
             cb_push_back(ocb, IL);
         }
 #else
@@ -944,7 +951,10 @@ void kernel_main() {
             cb_reserve_back(ocb, IL);
             reconfig_data_format(p_cb, g_cb);
             if constexpr (!(ABL & 8)) {
-                const bool masked = MASK && t1_q::Route<CT2, Q0, QN>::is_a(Q0 + q);
+                // Mask both `a` and `b` before packing: when `b` (T1B8) or the contraction output
+                // `x = a @ b^T` (trimul_x8 / pair_x8t) is bfp8, unmasked pad elements in `b` share
+                // a 16-element exponent block with real tokens and leak pad values into real outputs.
+                const bool masked = MASK;
                 if (masked) {
 #ifdef T1_LN_BATCH
                     // Hoist init/reconfig across GM_BLK tiles (IL when IL <= 16, else 4 to keep IL=32 L1 budget).

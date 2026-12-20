@@ -3,7 +3,7 @@
 The resident split (`fused_tail(split=2)`) plus two channel moves gives a and b as [B, C, S, S]; gin_moved
 writes the same tensors from one kernel. Both are one bf16 rounding of the same fp32 sums, so they must
 sit equally close to float64 and differ from each other by at most a bf16 ULP or two, with and without
-the pair mask folded into a.
+the pair mask folded into a and b.
 
 Run: TT_VISIBLE_DEVICES=<card> python3 -m pytest tests/test_trimul_gin_moved.py
 """
@@ -49,7 +49,9 @@ def test_gin_moved_matches_split_route_and_float64(n, masked, monkeypatch):
     ab = ((x64 @ wp.to(d)) * torch.sigmoid(x64 @ wg.to(d))).reshape(1, n, n, 2 * C)
     ref = [ab[..., :C], ab[..., C:]]
     if m is not None:
-        ref[0] = ref[0] * m.to(d)[..., None]
+        # gin_moved masks both a and b (bfp8 exponent-block pad leak in b); fused_tail only emits bf16 so it stays a-only.
+        m64 = m.to(d)[..., None]
+        ref = [ref[0] * m64, ref[1] * m64]
     ref = [r.permute(0, 3, 1, 2) for r in ref]
 
     dx, dwp, dwg, dwpT, dwgT = (_dev(t, dev) for t in (x, wp, wg, wp.t(), wg.t()))
@@ -64,8 +66,10 @@ def test_gin_moved_matches_split_route_and_float64(n, masked, monkeypatch):
     assert split is not None, TTL.REJECTS
     split_moved = [T._channel_move(o, ttnn.DRAM_MEMORY_CONFIG) for o in split]
 
-    for mv, sp, r in zip(moved, split_moved, ref):
+    for idx, (mv, sp, r) in enumerate(zip(moved, split_moved, ref)):
         mv, sp = ttnn.to_torch(mv).to(d), ttnn.to_torch(sp).to(d)
+        if idx == 1 and m is not None:
+            sp = sp * m.to(d)[:, None]
         assert mv.shape == r.shape
         e_mv, e_sp = _rel_rms(mv, r), _rel_rms(sp, r)
         assert e_sp < 1e-2, e_sp
@@ -108,7 +112,8 @@ def test_gin_moved_channel_slices_equal_one_launch(masked, monkeypatch):
     ab = ((x64 @ wp.to(d)) * torch.sigmoid(x64 @ wg.to(d))).reshape(1, n, n, 2 * c)
     ref = [ab[..., :c], ab[..., c:]]
     if m is not None:
-        ref[0] = ref[0] * m.to(d)[..., None]
+        m64 = m.to(d)[..., None]
+        ref = [ref[0] * m64, ref[1] * m64]
     for s_, w_, r in zip(sliced, whole, ref):
         s_, w_ = ttnn.to_torch(s_).to(d), ttnn.to_torch(w_).to(d)
         assert torch.isfinite(s_).all()
