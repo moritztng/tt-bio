@@ -66,16 +66,22 @@ def derive_template_feat(features: dict) -> dict:
     n_tok = restype.shape[-2]
     uv = features["template_unit_vector"].float()            # [N_t, N, N, 3]
     ux, uy, uz = uv.unbind(dim=-1)
+    def _z0(t):
+        return torch.zeros(1, dtype=t.dtype).expand(t.shape) if not t.any() else t
+    pbm_pair = (torch.zeros(1, dtype=pbm.dtype).expand(*pbm.shape[:-1], n_tok, n_tok, 1)
+                if not pbm.any() else (pbm[..., None] * pbm[..., None, :])[..., None] * mcm[..., None])
+    bbfm_pair = (torch.zeros(1, dtype=bbfm.dtype).expand(*bbfm.shape[:-1], n_tok, n_tok, 1)
+                 if not bbfm.any() else (bbfm[..., None] * bbfm[..., None, :])[..., None] * mcm[..., None])
     return {
-        "distogram": features["template_distogram"].float(),
-        "pseudo_beta_pair_mask": (pbm[..., None] * pbm[..., None, :])[..., None] * mcm[..., None],
+        "distogram": _z0(features["template_distogram"].float()),
+        "pseudo_beta_pair_mask": pbm_pair,
         # Stride-0 views: the template embedder projects the row they broadcast (_unbroadcast).
         "restype_ti": restype[..., None, :].expand(*restype.shape[:-2], -1, n_tok, -1),
         "restype_tj": restype[..., None, :, :].expand(*restype.shape[:-2], n_tok, -1, -1),
-        "unit_vec_x": ux[..., None],
-        "unit_vec_y": uy[..., None],
-        "unit_vec_z": uz[..., None],
-        "backbone_frame_pair_mask": (bbfm[..., None] * bbfm[..., None, :])[..., None] * mcm[..., None],
+        "unit_vec_x": _z0(ux[..., None]),
+        "unit_vec_y": _z0(uy[..., None]),
+        "unit_vec_z": _z0(uz[..., None]),
+        "backbone_frame_pair_mask": bbfm_pair,
     }
 
 
@@ -383,29 +389,13 @@ def atom_pair_completion(enc: dict, cl: torch.Tensor, plm: torch.Tensor,
     return plm
 
 
-def run_input_atom_encoder(dev, compute_kernel_config, sd: dict, features: dict,
-                           aux: dict, at=None) -> torch.Tensor:
-    """Input-embedder atom-encoder leg -> ``ai`` [n_token, 384].
-
-    Host: ref-atom embedding + pair-rep completion. Device: the PCC-gated
-    ``OF3AtomTransformer`` (P7), ``at`` from ``input_atom_transformer`` (built here when
-    None). Host: ``relu(linear_q(...))`` + mean aggregation to tokens via
-    ``atom_to_token_mean``.
-    """
+def prep_input_atom_encoder(sd: dict, features: dict, aux: dict) -> dict:
+    """Pure-host half of ``run_input_atom_encoder`` (thread-safe, no device calls)."""
     enc = _sub(sd, "input_embedder.atom_attn_enc")
     atom_mask = aux["atom_mask"]
     n_atom, nb, NP = aux["n_atom"], aux["nb"], aux["NP"]
-
     cl, plm = ref_atom_embed(_sub(enc, "ref_atom_feature_embedder"), features)
     plm = atom_pair_completion(enc, cl, plm, atom_mask)
-
-    at = at or input_atom_transformer(compute_kernel_config, sd)
-
-    from .tenstorrent import upload
-
-    def ft(x):
-        return upload(x.float(), ttnn.bfloat16, dev)
-
     a_pad = torch.zeros(1, NP, 128)
     a_pad[0, :n_atom] = cl
     atom_mask_col = torch.zeros(1, NP, 1)
@@ -413,14 +403,30 @@ def run_input_atom_encoder(dev, compute_kernel_config, sd: dict, features: dict,
     valid = (~aux["invalid_mask"]).float().reshape(1, nb, N_KEY, 1)
     mask_bias = (1e9 * (aux["mask_trunked"] - 1)).reshape(1, nb, 1, N_QUERY, N_KEY)
     kidx = aux["key_block_idxs"].reshape(1, nb * N_KEY).to(torch.int32)
-    kidx_tt = ttnn.from_torch(kidx, layout=ttnn.ROW_MAJOR_LAYOUT, device=dev,
+    return dict(a_pad=a_pad, plm=plm, atom_mask_col=atom_mask_col,
+                valid=valid, mask_bias=mask_bias, kidx=kidx)
+
+
+def exec_input_atom_encoder(dev, compute_kernel_config, sd: dict, prepped: dict,
+                            aux: dict, at=None) -> torch.Tensor:
+    """Device + final token-aggregation half of ``run_input_atom_encoder``."""
+    enc = _sub(sd, "input_embedder.atom_attn_enc")
+    atom_mask = aux["atom_mask"]
+    n_atom, nb, NP = aux["n_atom"], aux["nb"], aux["NP"]
+    at = at or input_atom_transformer(compute_kernel_config, sd)
+
+    from .tenstorrent import upload
+
+    def ft(x):
+        return upload(x if x.dtype == torch.bfloat16 else x.float(), ttnn.bfloat16, dev)
+
+    kidx_tt = ttnn.from_torch(prepped["kidx"], layout=ttnn.ROW_MAJOR_LAYOUT, device=dev,
                               dtype=ttnn.uint32)
-    # One upload of a_pad, copied on the card; the channel-1 masks go up without their unit
-    # dim (a trailing 1 tile-pads 32x in the host tilize) and get it back on the card.
-    a_d = ft(a_pad)
-    ql_d = at(a_d, ttnn.clone(a_d), ft(plm.unsqueeze(0)),
-              ttnn.unsqueeze(ft(atom_mask_col.squeeze(-1)), -1),
-              kidx_tt, ttnn.unsqueeze(ft(valid.squeeze(-1)), -1), ft(mask_bias), n_atom, NP, nb)
+    a_d = ft(prepped["a_pad"])
+    ql_d = at(a_d, ttnn.clone(a_d), ft(prepped["plm"].unsqueeze(0)),
+              ttnn.unsqueeze(ft(prepped["atom_mask_col"].squeeze(-1)), -1),
+              kidx_tt, ttnn.unsqueeze(ft(prepped["valid"].squeeze(-1)), -1),
+              ft(prepped["mask_bias"]), n_atom, NP, nb, kidx_host=prepped["kidx"])
     if env_flag(DEVICE_REF_ATOM, False):
         # The aggregation head on the card. `linear_q.0.weight` is 0.74055 % of the model's
         # squared gradient norm on its own -- the single heaviest of the seventeen tensors
@@ -446,3 +452,51 @@ def run_input_atom_encoder(dev, compute_kernel_config, sd: dict, features: dict,
     q = F.linear(ql * atom_mask[:, None], lq_w.float()).relu()
     ai = aux["atom_to_token_mean"] @ q
     return ai
+
+
+def exec_input_atom_encoder_many(dev, compute_kernel_config, sd: dict, preppeds: list,
+                                 auxs: list, at=None) -> list:
+    """Batched ``exec_input_atom_encoder`` across B folds sharing ``(NP, nb)``.
+    Runs one ``[B, NP, 128]`` ``input_atom_transformer`` forward + one host readback
+    instead of B sequential calls + B syncs. Falls back per-fold if shapes differ."""
+    B = len(preppeds)
+    if B <= 1 or env_flag(DEVICE_REF_ATOM, False):
+        return [exec_input_atom_encoder(dev, compute_kernel_config, sd, p, a, at=at)
+                for p, a in zip(preppeds, auxs)]
+    NP, nb = auxs[0]["NP"], auxs[0]["nb"]
+    if any(a["NP"] != NP or a["nb"] != nb for a in auxs[1:]):
+        return [exec_input_atom_encoder(dev, compute_kernel_config, sd, p, a, at=at)
+                for p, a in zip(preppeds, auxs)]
+    enc = _sub(sd, "input_embedder.atom_attn_enc")
+    at = at or input_atom_transformer(compute_kernel_config, sd)
+    from .tenstorrent import upload
+
+    def ft(x):
+        return upload(x if x.dtype == torch.bfloat16 else x.float(), ttnn.bfloat16, dev)
+
+    a_pad_B = ft(torch.cat([p["a_pad"] for p in preppeds], dim=0))
+    plm_B = ft(torch.stack([p["plm"] for p in preppeds], dim=0))
+    amc_B = ttnn.unsqueeze(ft(torch.cat([p["atom_mask_col"].squeeze(-1) for p in preppeds], dim=0)), -1)
+    valid_B = ttnn.unsqueeze(ft(torch.cat([p["valid"].squeeze(-1) for p in preppeds], dim=0)), -1)
+    mb_B = ft(torch.cat([p["mask_bias"] for p in preppeds], dim=0))
+    kidx_host = [p["kidx"] for p in preppeds]
+    s_pad_B = ttnn.clone(a_pad_B)
+    ql_d = at(a_pad_B, s_pad_B, plm_B, amc_B, kidx_host, valid_B,
+              mb_B, NP, NP, nb, kidx_host=kidx_host)
+    ql_B = ttnn.to_torch(ql_d).float().reshape(B, NP, 128)
+    for t in (ql_d, a_pad_B, s_pad_B, plm_B, amc_B, valid_B, mb_B):
+        ttnn.deallocate(t)
+    lq_w = _sub(enc, "linear_q")["0.weight"].float()
+    ais = []
+    for k, aux in enumerate(auxs):
+        n_atom = aux["n_atom"]
+        q = F.linear(ql_B[k, :n_atom] * aux["atom_mask"][:, None], lq_w).relu()
+        ais.append(aux["atom_to_token_mean"] @ q)
+    return ais
+
+
+def run_input_atom_encoder(dev, compute_kernel_config, sd: dict, features: dict,
+                           aux: dict, at=None) -> torch.Tensor:
+    """Input-embedder atom-encoder leg -> ``ai`` [n_token, 384]."""
+    prepped = prep_input_atom_encoder(sd, features, aux)
+    return exec_input_atom_encoder(dev, compute_kernel_config, sd, prepped, aux, at=at)

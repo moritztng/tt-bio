@@ -57,6 +57,9 @@
 #ifndef LN_FAST_VAR
 #define LN_FAST_VAR 0
 #endif
+#ifndef LN_TMP1
+#define LN_TMP1 0
+#endif
 // LN_ONEPASS (opt-in, requires LN_NO_GB=1 and LN_MMRED=1 and even Kt >= 2): single-pass stats via
 // Var(x) = max(E[x^2] - E[x]^2, 0) + eps, eliminating C::xc, SUB_COL, and 2x fp32 reads of xc.
 // Default 0 leaves every other caller bit-identical.
@@ -482,6 +485,53 @@ ALWI void layer_norm_row(uint32_t out, Pack pack) {
         tile_regs_wait();
         for (uint32_t j = 0; j < n; ++j) pack_tile(j, out);
         tile_regs_release();
+    }
+    cb_pop_front(C::xc, C::Kt);
+    cb_pop_front(C::rstd, 1);
+    return;
+#endif
+#if LN_TMP1
+    static_assert(LN_FAST_MEAN && LN_FAST_VAR, "LN_TMP1 requires LN_FAST_MEAN and LN_FAST_VAR");
+    for (uint32_t i = 0; i < C::Kt; ++i) {
+        reconfig_data_format(C::xc, C::rstd);
+        pack_reconfig_data_format(C::tmp);
+        mul_bcast_cols_init_short(C::xc, C::rstd);
+        mul_math_init<BroadcastType::COL, LN_CFID>(C::xc, C::rstd);
+        cb_reserve_back(C::tmp, 1);
+        tile_regs_acquire();
+        mul<BroadcastType::COL, LN_CFID>(C::xc, C::rstd, i, 0, 0);
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_tile(0, C::tmp);
+        tile_regs_release();
+        cb_push_back(C::tmp, 1);
+
+        cb_wait_front(C::tmp, 1);
+        reconfig_data_format(C::tmp, C::gamma);
+        pack_reconfig_data_format(C::var);
+        mul_bcast_rows_init_short(C::tmp, C::gamma);
+        mul_math_init<BroadcastType::ROW, LN_GFID>(C::tmp, C::gamma);
+        cb_reserve_back(C::var, 1);
+        tile_regs_acquire();
+        mul<BroadcastType::ROW, LN_GFID>(C::tmp, C::gamma, 0, i, 0);
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_tile(0, C::var);
+        tile_regs_release();
+        cb_push_back(C::var, 1);
+        cb_pop_front(C::tmp, 1);
+
+        cb_wait_front(C::var, 1);
+        reconfig_data_format(C::var, C::beta);
+        pack_reconfig_data_format(out);
+        add_bcast_rows_init_short(C::var, C::beta);
+        tile_regs_acquire();
+        add_tiles_bcast_rows(C::var, C::beta, 0, i, 0);
+        tile_regs_commit();
+        tile_regs_wait();
+        pack(i);
+        tile_regs_release();
+        cb_pop_front(C::var, 1);
     }
     cb_pop_front(C::xc, C::Kt);
     cb_pop_front(C::rstd, 1);

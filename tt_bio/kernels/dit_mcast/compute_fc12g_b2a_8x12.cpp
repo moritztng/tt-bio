@@ -39,8 +39,21 @@ void kernel_main() {
     constexpr uint32_t cb_f32     = tt::CBIndex::c_9;  // 4 tiles fp32
     constexpr uint32_t cb_sig2    = tt::CBIndex::c_11; // 4 tiles bf16 (MM_GRES_SIG)
 
+#ifndef FC12G_M_CHUNKS
+#define FC12G_M_CHUNKS 1
+#endif
     mm_block_init(cb_a, cb_w1, cb_gate1, false, 2, 2, KB1);
     PACK((llk_math_eltwise_unary_sfpu_silu_init<true>()));
+
+    for (uint32_t mc = 0; mc < FC12G_M_CHUNKS; ++mc) {
+    if (mc > 0) {
+        reconfig_data_format(cb_w1, cb_a);
+        pack_reconfig_data_format(cb_gate1);
+        mm_block_init_short(cb_a, cb_w1, false, 2, 2, KB1);
+#ifdef MM_GRES_SIG
+        PACK((llk_math_eltwise_unary_sfpu_silu_init<true>()));
+#endif
+    }
 
     // ================= STAGE 1: fc12g (2 sub-cols x 3 products) =================
     for (uint32_t sc = 0; sc < 2; ++sc) {
@@ -52,14 +65,22 @@ void kernel_main() {
 #else
             mm_block_init_short_with_dt(cb_a, cb_w1, cb_gate1, false, 2, 2, KB1);
 #endif
+#if FC12G_M_CHUNKS > 1
+            if (mc == 0) cb_wait_front(cb_w1, 144);
+#else
             cb_wait_front(cb_w1, 48);
+#endif
         }
 #ifdef FC12G_EXACT_PARTIALS
         PACK((pack_reconfig_data_format(cb_f32)));
         for (uint32_t kb = 0; kb < NB1; ++kb) {
             if (sc == 0) {
                 cb_wait_front(cb_a, (kb + 1) * 16);
+#if FC12G_M_CHUNKS > 1
+                if (mc == 0) cb_wait_front(cb_w1, (kb + 1) * 16);
+#else
                 cb_wait_front(cb_w1, (kb + 1) * 16);
+#endif
             }
             tile_regs_acquire();
             if (kb > 0) {
@@ -70,7 +91,11 @@ void kernel_main() {
                 mm_block_init_short_with_dt(cb_a, cb_w1, cb_f32, false, 2, 2, KB1);
             }
             const uint32_t a_off = kb * 16;
+#if FC12G_M_CHUNKS > 1
+            const uint32_t w_off = sc * 96 + kb * 16;
+#else
             const uint32_t w_off = kb * 16;
+#endif
             for (uint32_t k = 0; k < KB1; ++k) {
                 matmul_block(cb_a, cb_w1, a_off + k, w_off + k * 2, 0, false, 2, 2, KB1);
             }
@@ -101,10 +126,18 @@ void kernel_main() {
         for (uint32_t kb = 0; kb < NB1; ++kb) {
             if (sc == 0) {
                 cb_wait_front(cb_a, (kb + 1) * 16);
+#if FC12G_M_CHUNKS > 1
+                if (mc == 0) cb_wait_front(cb_w1, (kb + 1) * 16);
+#else
                 cb_wait_front(cb_w1, (kb + 1) * 16);
+#endif
             }
             const uint32_t a_off = kb * 16;
+#if FC12G_M_CHUNKS > 1
+            const uint32_t w_off = sc * 96 + kb * 16;
+#else
             const uint32_t w_off = kb * 16;
+#endif
             for (uint32_t k = 0; k < KB1; ++k) {
                 matmul_block(cb_a, cb_w1, a_off + k, w_off + k * 2, 0, false, 2, 2, KB1);
             }
@@ -122,19 +155,34 @@ void kernel_main() {
         tile_regs_release();
         cb_push_back(cb_gate1, 4);
 #endif
+#if FC12G_M_CHUNKS == 1
         cb_pop_front(cb_w1, 48);
+#endif
 
-        // --- p = 1 (w_sw -> cb_gate1) and p = 2 (w_ab -> cb_b_local) ---
+        // --- p = 1 (w_sw -> cb_gate1) and p = 2 (w_ab -> cb_b_local); under FC12G_TWO_PROD only p = 1 -> cb_b_local ---
+#ifdef FC12G_TWO_PROD
+        for (uint32_t p = 1; p < 2; ++p) {
+            const uint32_t dst_cb = cb_b_local;
+#else
         for (uint32_t p = 1; p < 3; ++p) {
             const uint32_t dst_cb = (p == 1) ? cb_gate1 : cb_b_local;
+#endif
+#if FC12G_M_CHUNKS > 1
+            if (mc == 0) cb_wait_front(cb_w1, (sc * 2 + 2) * 48);
+#else
             cb_wait_front(cb_w1, 48);
+#endif
 #ifdef FC12G_MUL_FPU
             reconfig_data_format(cb_w1, cb_a);
             mm_block_init_short(cb_a, cb_w1, false, 2, 2, KB1);
             tile_regs_acquire();
             for (uint32_t kb = 0; kb < NB1; ++kb) {
                 const uint32_t a_off = kb * 16;
+#if FC12G_M_CHUNKS > 1
+                const uint32_t w_off = (sc * 2 + 1) * 48 + kb * 16;
+#else
                 const uint32_t w_off = kb * 16;
+#endif
                 for (uint32_t k = 0; k < KB1; ++k) {
                     matmul_block(cb_a, cb_w1, a_off + k, w_off + k * 2, 0, false, 2, 2, KB1);
                 }
@@ -167,7 +215,11 @@ void kernel_main() {
                         mm_block_init_short_with_dt(cb_a, cb_w1, cb_f32, false, 2, 1, KB1);
                     }
                     const uint32_t a_off = kb * 16 + h * 8;
+#if FC12G_M_CHUNKS > 1
+                    const uint32_t w_off = (sc * 2 + 1) * 48 + kb * 16;
+#else
                     const uint32_t w_off = kb * 16;
+#endif
                     for (uint32_t k = 0; k < KB1; ++k) {
                         matmul_block(cb_a, cb_w1, a_off + k, w_off + k * 2, 0, false, 2, 1, KB1);
                     }
@@ -200,7 +252,11 @@ void kernel_main() {
                 tile_regs_acquire();
                 for (uint32_t kb = 0; kb < NB1; ++kb) {
                     const uint32_t a_off = kb * 16 + h * 8;
+#if FC12G_M_CHUNKS > 1
+                    const uint32_t w_off = (sc * 2 + 1) * 48 + kb * 16;
+#else
                     const uint32_t w_off = kb * 16;
+#endif
                     for (uint32_t k = 0; k < KB1; ++k) {
                         matmul_block(cb_a, cb_w1, a_off + k, w_off + k * 2, 0, false, 2, 1, KB1);
                     }
@@ -222,7 +278,9 @@ void kernel_main() {
 #endif
             }
 #endif
+#if FC12G_M_CHUNKS == 1
             cb_pop_front(cb_w1, 48);
+#endif
         }
     }
     cb_pop_front(cb_a, 48);
@@ -268,10 +326,16 @@ void kernel_main() {
     mm_block_init_short(cb_b_mcast, cb_w2, false, 2, 2, 2);
     cb_reserve_back(cb_f32, 4);
     for (uint32_t half = 0; half < 2; ++half) {
+#if FC12G_M_CHUNKS > 1
+        if (mc == 0) cb_wait_front(cb_w2, (half + 1) * 48);
+        const uint32_t w2_base = half * 48;
+#else
         cb_wait_front(cb_w2, 48);
+        const uint32_t w2_base = 0;
+#endif
         for (uint32_t step = 0; step < 6; ++step) {
             cb_wait_front(cb_b_mcast, 8);
-            const uint32_t w_off = step * 8;
+            const uint32_t w_off = w2_base + step * 8;
             tile_regs_acquire();
             matmul_block(cb_b_mcast, cb_w2, 0, w_off + 0, 0, false, 2, 2, 2);
             matmul_block(cb_b_mcast, cb_w2, 1, w_off + 2, 0, false, 2, 2, 2);
@@ -288,7 +352,9 @@ void kernel_main() {
                 PACK((llk_pack_reconfig_l1_acc(1)));
             }
         }
+#if FC12G_M_CHUNKS == 1
         cb_pop_front(cb_w2, 48);
+#endif
     }
     cb_push_back(cb_f32, 4);
     PACK((llk_pack_reconfig_l1_acc(0)));
@@ -309,17 +375,25 @@ void kernel_main() {
     mm_block_init_short(cb_b_mcast, cb_w2, false, 2, 2, 2);
     tile_regs_acquire();
     for (uint32_t half = 0; half < 2; ++half) {
+#if FC12G_M_CHUNKS > 1
+        if (mc == 0) cb_wait_front(cb_w2, (half + 1) * 48);
+        const uint32_t w2_base = half * 48;
+#else
         cb_wait_front(cb_w2, 48);
+        const uint32_t w2_base = 0;
+#endif
         for (uint32_t step = 0; step < 6; ++step) {
             cb_wait_front(cb_b_mcast, 8);
-            const uint32_t w_off = step * 8;
+            const uint32_t w_off = w2_base + step * 8;
             matmul_block(cb_b_mcast, cb_w2, 0, w_off + 0, 0, false, 2, 2, 2);
             matmul_block(cb_b_mcast, cb_w2, 1, w_off + 2, 0, false, 2, 2, 2);
             matmul_block(cb_b_mcast, cb_w2, 4, w_off + 4, 0, false, 2, 2, 2);
             matmul_block(cb_b_mcast, cb_w2, 5, w_off + 6, 0, false, 2, 2, 2);
             cb_pop_front(cb_b_mcast, 8);
         }
+#if FC12G_M_CHUNKS == 1
         cb_pop_front(cb_w2, 48);
+#endif
     }
     cb_wait_front(g2_cb, 4);
     reconfig_data_format(cb_f32, g2_cb);
@@ -344,4 +418,9 @@ void kernel_main() {
     pack_tile_block(0, cb_out, 4);
     tile_regs_release();
     cb_push_back(cb_out, 4);
+    }
+#if FC12G_M_CHUNKS > 1
+    cb_pop_front(cb_w1, 192);
+    cb_pop_front(cb_w2, 96);
+#endif
 }
