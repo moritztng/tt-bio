@@ -28,7 +28,8 @@ MEAN_CB, VAR_CB, RSTD_CB, XC_CB, TMP_CB, XN_CB = 6, 7, 8, 9, 10, 11
 A_PRE_CB, A_RAW_CB, B_RAW_CB, A_STAGE_CB, OUT_CB, B_STAGE_CB = 12, 13, 14, 15, 16, 24
 
 W_MCAST = True
-BG_CPU = True
+BG_CPU = False
+READ_BATCH = 4
 _CACHE: dict = {}
 STATS = [0, 0]  # [hits, fallbacks]
 
@@ -142,7 +143,7 @@ def _build(x, mask, w_ab, bias_ab, a_out, b_out, It: int, Kt: int, st_chunk: int
         cb(BIAS_CB, 2),
         cb(SCALER_CB, 1),
         cb(EPS_CB, 1, dtype=ttnn.float32, tile_bytes=FP32_TILE_BYTES),
-        cb(X_CB, 2 * Kt),
+        cb(X_CB, 2 * READ_BATCH * Kt),
         cb(MEAN_CB, 1, dtype=ttnn.float32, tile_bytes=FP32_TILE_BYTES),
         cb(VAR_CB, 1, dtype=ttnn.float32, tile_bytes=FP32_TILE_BYTES),
         cb(RSTD_CB, 1, dtype=ttnn.float32, tile_bytes=FP32_TILE_BYTES),
@@ -153,10 +154,10 @@ def _build(x, mask, w_ab, bias_ab, a_out, b_out, It: int, Kt: int, st_chunk: int
         cb(B_RAW_CB, 2),
         cb(A_STAGE_CB, 32),
         cb(B_STAGE_CB, 32),
-        cb(OUT_CB, 8),
+        cb(OUT_CB, 16),
     ]
     if mask_mode > 0:
-        cbs.append(cb(MASK_CB, 2))
+        cbs.append(cb(MASK_CB, 2 * READ_BATCH))
         cbs.append(cb(A_PRE_CB, 1))
 
     total_u = st_chunk * It

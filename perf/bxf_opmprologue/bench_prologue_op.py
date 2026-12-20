@@ -94,8 +94,8 @@ def main():
         def run_fused():
             return OP.run_all(list(zip(chunks, masks)), S, I, w_ab, bias_ab, scale=scale, compute_kernel_config=ckc)
 
-        # Warm + ABBA
-        OP.BG_CPU = True
+        # Warm + ABBA (BG_CPU=False default)
+        OP.BG_CPU = False
         OP._CACHE.clear()
         a1 = _time_fn(dev, run_base)
         b1 = _time_fn(dev, run_fused)
@@ -103,17 +103,10 @@ def main():
         a2 = _time_fn(dev, run_base)
         am, bm = 0.5 * (a1 + a2), 0.5 * (b1 + b2)
 
-        # Also check BG_CPU=False (local NOC scatter)
-        OP.BG_CPU = False
-        OP._CACHE.clear()
-        n1 = _time_fn(dev, run_fused)
-        OP.BG_CPU = True
-        OP._CACHE.clear()
-
         bytes_min = S * I * (c_m + 64) * 2
         bw = (bytes_min / 1e9) / (bm / 1e3)
         print(f"S={S:4d} (chunks={len(chunks):2d}): base={am:6.2f} ms (A1={a1:.2f} A2={a2:.2f}) | "
-              f"fused_cpu={bm:5.2f} ms (B1={b1:.2f} B2={b2:.2f}) | fused_noc={n1:5.2f} ms | "
+              f"fused={bm:5.2f} ms (B1={b1:.2f} B2={b2:.2f}) | "
               f"speedup={am / bm:5.2f}x (-{am - bm:5.2f} ms) | eff_DRAM={bw:5.1f} GB/s")
 
         for t in chunks + masks:
