@@ -3620,6 +3620,10 @@ def dit_gres_mm(x, w, gate, resid, ckc, k1, memory_config=None):
     # cores in 1 M-block with identical K-reduction order (bit-exact, -8% to -11%).
     bh_120 = (not is_wormhole() and k1 and lever("dit_gres_n3") and not lever("dit_lean")
               and (kt, nt) in ((32, 24), (48, 24)) and COMPUTE_GRID_MAIN == (12, 10) and 100 <= mt <= 130)
+    # For mt in [56, 72] (e.g. B=4 S=512 -> mt=64), (4,4,3,1,3) needs 16*8=128 blocks (2 waves on 120 cores).
+    # (4,4,4,1,4) uses 16*6=96 blocks (1 wave, K_block=4 fp32 DST, bit-exact; -70 ms/fold MED at B=4).
+    bh_b4 = (not is_wormhole() and k1 and lever("dit_gres_n3") and not lever("dit_lean")
+             and (kt, nt) in ((32, 24), (48, 24)) and COMPUTE_GRID_MAIN == (12, 10) and 56 <= mt <= 72)
     # 96-core (8x12) zero-RTA multicast gated-residual linear: 12 N-cols (N_block=2) x 8 M-rows (M_block=2),
     # bit-exact with mm_gres (same K_block=4, fp32-DST, exact bf16 SFPU sigmoid when sig_gate=True).
     if (not is_wormhole() and k1 and lever("dit_gres_96") and lever("dit_gres_n3") and not lever("dit_lean")
@@ -3641,6 +3645,7 @@ def dit_gres_mm(x, w, gate, resid, ckc, k1, memory_config=None):
              and (kt, nt) in ((32, 24), (48, 24)) and mt == 16
              and COMPUTE_GRID_MAIN[0] >= 8 and COMPUTE_GRID_MAIN[1] >= 8)
     blk = ((13, 4, 2, 1, 2) if bh_120 else
+           (4, 4, 4, 1, 4) if bh_b4 else
            (2, 4, 3, 1, 3) if bh_m2 else
            (_DIT_GRES_MM.get((bool(k1), kt, nt)) if is_wormhole() else (
                ((lever("dit_lean") and _DIT_LEAN_BH.get((kt, nt)))

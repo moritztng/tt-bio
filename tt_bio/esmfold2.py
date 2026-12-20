@@ -2735,6 +2735,10 @@ class StructureHead(TorchWrapper):
                 orm = ttnn.to_layout(ot, ttnn.ROW_MAJOR_LAYOUT)
                 ttnn.deallocate(ot)
                 return orm
+            # Compile to_layout binaries before trace capture (trace forbids load_binaries).
+            _warm = _fn()
+            ttnn.deallocate(_warm)
+            ttnn.synchronize_device(dev)
         else:
             n_t, r_t = self._from_torch(n_raw), self._from_torch(r_input)
             _fn = lambda: self.module.step(n_t, r_t)
