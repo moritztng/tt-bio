@@ -339,7 +339,7 @@ class _DiTBlock(Module):
 
         use_gres96 = not self._wormhole and _T.lever("dit_gres_96")
         sig_cons = bool(hoist) and len(hoist) > 3 and bool(hoist[3])
-        idx_rel = self.idx - (hoist[4][0] if hoist and len(hoist) > 4 else 0)
+        idx_rel = (self.idx - hoist[4][0]) if (hoist and len(hoist) > 4) else (getattr(self, "idx", 0) if hoist else 0)
         a2 = None
         if use_gres96:
             og_win = (hoist[2], 2 * idx_rel * C_A, C_A, None) if hoist else None

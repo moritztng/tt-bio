@@ -228,10 +228,23 @@ WH_FAST_LEVERS = FAST_LEVERS - {"ws_lofi", "trimul_t2cm", "trimul_bres_hifi2"} |
 _OF3_BH_TRUNK = frozenset({"ref_memo", "triatt_sdpa_tail", "triatt_sdpa_f32s", "triatt_k1", "triatt_tail_t_pipe",
                            "pair_x8t", "trimul_x8", "trimul_t1_psig", "trimul_t2_psig", "trimul_t1_hrr",
                            "trimul_bres_bh", "opm_b8"})
+# Blackhole --fast stack (bxf-of3-2x Wave 16, paired 44+44 folds vs previous BH --fast, 0 failed/non-finite):
+# S11 PASS (CA-lDDT -0.0009 [-0.0027, +0.0013], pLDDT +0.0011, ipTM +0.0068, DockQ -0.0115 [-0.0287, +0.0011],
+# docking 23 -> 22/44, top pose median 1.260 A vs floor 1.354 A, reproducible 9TY2 median 0.218 A);
+# S512 PASS (CA-lDDT +0.0011 [-0.0006, +0.0032], pLDDT +0.0083, ipTM -0.0044, DockQ -0.0323 [-0.0653, -0.0069],
+# docking 25 -> 24/44, top pose median 1.608 A vs floor 1.777 A). opm_prologue/fused/b8cfg excluded (collapses
+# deep-MSA 9HL2), pair_trans_pb/pair_ln/transition_b8 excluded from --fast, dit_lofi excluded (canary lDDT -0.028).
+_OF3_BH_FAST_2X = frozenset({
+    "dit_shoist", "dit_gres_96", "dit_fc12g_b2a_96", "dit_qkvg_104", "dit_fc12g_fpu",
+    "dit_sdpa_rd", "dit_qkvf_h2", "dit_sig_cons", "dit_sig_bf16", "dit_qbox", "dit_q128",
+    "dit_cond_l1", "conf_bins", "conf_dev_s", "pair_ln_hm", "apb_qkvf_bf16",
+    "trimul_t1_fgate", "trimul_t1_fgmask", "trimul_ln_fused", "trimul_t1_gwrp4",
+    "trimul_t1_xn8", "trimul_t1_lut2z", "triatt_lofi", "ws_resid",
+})
 BH_MODEL_LEVERS = {"openfold3": (
     NORMAL_LEVERS - {"trimul_t2cm"} | NORMAL_MODEL_LEVERS["openfold3"] | _OF3_BH_TRUNK
     | {"pair_trans_pb", "ws_resid", "transition_b8", "pair_ln"},
-    FAST_LEVERS - {"trimul_t2cm"} | _OF3_BH_TRUNK | {"ws_lut2", "dit_hifi2"})}
+    FAST_LEVERS - {"trimul_t2cm"} | _OF3_BH_TRUNK | {"ws_lut2", "dit_hifi2"} | _OF3_BH_FAST_2X)}
 
 def kabsch_rmsd(pred_ca, gt_ca):
     """Optimal-superposition Cα-RMSD (Kabsch). pred_ca, gt_ca: [N, 3].
