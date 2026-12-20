@@ -8,6 +8,7 @@
 // Optional defines (all off by default):
 //   BRES_BS_OVLP  interleave b1[u+1] non-blocking reads across rows of drain_out(u) instead of stalling before row 0
 //   BRES_BS_M2N2  drain 2x2 output subblocks ((r,n),(r,n+1),(r+1,n),(r+1,n+1)) matching compute_bs BRES_BS_M2N2
+//   BRES_BS_OUT_BATCH  with BRES_BS_M2N2 and even out_depth >= 4, flush+pop cb_out once per 2*NT tiles (2 rows)
 #include "api/dataflow/dataflow_api.h"
 
 void kernel_main() {
@@ -95,6 +96,45 @@ void kernel_main() {
         const uint32_t r_rot = (c & 7) % rc;
 #endif
 #ifdef BRES_BS_M2N2
+#ifdef BRES_BS_OUT_BATCH
+        const uint32_t batch_tiles = 2 * NT;
+        for (uint32_t ri = 0; ri < rc; ri += 2) {
+#ifdef BRES_ROW_ROT
+            const uint32_t off0 = ri + r_rot < rc ? ri + r_rot : ri + r_rot - rc;
+            const uint32_t off1 = ri + 1 + r_rot < rc ? ri + 1 + r_rot : ri + 1 + r_rot - rc;
+            const uint32_t ra = r0 + off0, rb = r0 + off1;
+#else
+            const uint32_t ra = r0 + ri, rb = r0 + ri + 1;
+#endif
+            const uint32_t rd_base = get_read_ptr(cb_out);
+            uint32_t off_t = 0;
+            for (uint32_t n = 0; n < NT; n += 2, off_t += 4) {
+                cb_wait_front(cb_out, off_t + 4);
+                const uint32_t rd = rd_base + off_t * to;
+#ifndef BRES_NO_WRITE
+#ifdef BRES_ROT
+                const uint32_t q00 = ra * NT + n + rot;
+                const uint32_t q01 = ra * NT + n + 1 + rot;
+                const uint32_t q10 = rb * NT + n + rot;
+                const uint32_t q11 = rb * NT + n + 1 + rot;
+                noc_async_write_page(row0 * NT + (q00 < CH ? q00 : q00 - CH), so, rd);
+                noc_async_write_page(row0 * NT + (q01 < CH ? q01 : q01 - CH), so, rd + to);
+                noc_async_write_page(row0 * NT + (q10 < CH ? q10 : q10 - CH), so, rd + 2 * to);
+                noc_async_write_page(row0 * NT + (q11 < CH ? q11 : q11 - CH), so, rd + 3 * to);
+#else
+                noc_async_write_page((row0 + ra) * NT + n, so, rd);
+                noc_async_write_page((row0 + ra) * NT + n + 1, so, rd + to);
+                noc_async_write_page((row0 + rb) * NT + n, so, rd + 2 * to);
+                noc_async_write_page((row0 + rb) * NT + n + 1, so, rd + 3 * to);
+#endif
+#endif
+            }
+#ifndef BRES_NO_WRITE
+            noc_async_writes_flushed();
+#endif
+            cb_pop_front(cb_out, batch_tiles);
+        }
+#else
         for (uint32_t ri = 0; ri < rc; ri += 2) {
 #ifdef BRES_ROW_ROT
             const uint32_t off0 = ri + r_rot < rc ? ri + r_rot : ri + r_rot - rc;
@@ -127,6 +167,7 @@ void kernel_main() {
                 cb_pop_front(cb_out, 4);
             }
         }
+#endif
 #else
         for (uint32_t ri = 0; ri < rc; ++ri) {
 #ifdef BRES_ROW_ROT
@@ -225,6 +266,46 @@ void kernel_main() {
         const uint32_t r_rot = (c & 7) % rc;
 #endif
 #ifdef BRES_BS_M2N2
+#ifdef BRES_BS_OUT_BATCH
+        const uint32_t batch_tiles = 2 * NT;
+        for (uint32_t ri = 0; ri < rc; ri += 2) {
+            issue_b1(2 * b_per_step);
+#ifdef BRES_ROW_ROT
+            const uint32_t off0 = ri + r_rot < rc ? ri + r_rot : ri + r_rot - rc;
+            const uint32_t off1 = ri + 1 + r_rot < rc ? ri + 1 + r_rot : ri + 1 + r_rot - rc;
+            const uint32_t ra = r0 + off0, rb = r0 + off1;
+#else
+            const uint32_t ra = r0 + ri, rb = r0 + ri + 1;
+#endif
+            const uint32_t rd_base = get_read_ptr(cb_out);
+            uint32_t off_t = 0;
+            for (uint32_t n = 0; n < NT; n += 2, off_t += 4) {
+                cb_wait_front(cb_out, off_t + 4);
+                const uint32_t rd = rd_base + off_t * to;
+#ifndef BRES_NO_WRITE
+#ifdef BRES_ROT
+                const uint32_t q00 = ra * NT + n + rot;
+                const uint32_t q01 = ra * NT + n + 1 + rot;
+                const uint32_t q10 = rb * NT + n + rot;
+                const uint32_t q11 = rb * NT + n + 1 + rot;
+                noc_async_write_page(row0 * NT + (q00 < CH ? q00 : q00 - CH), so, rd);
+                noc_async_write_page(row0 * NT + (q01 < CH ? q01 : q01 - CH), so, rd + to);
+                noc_async_write_page(row0 * NT + (q10 < CH ? q10 : q10 - CH), so, rd + 2 * to);
+                noc_async_write_page(row0 * NT + (q11 < CH ? q11 : q11 - CH), so, rd + 3 * to);
+#else
+                noc_async_write_page((row0 + ra) * NT + n, so, rd);
+                noc_async_write_page((row0 + ra) * NT + n + 1, so, rd + to);
+                noc_async_write_page((row0 + rb) * NT + n, so, rd + 2 * to);
+                noc_async_write_page((row0 + rb) * NT + n + 1, so, rd + 3 * to);
+#endif
+#endif
+            }
+#ifndef BRES_NO_WRITE
+            noc_async_writes_flushed();
+#endif
+            cb_pop_front(cb_out, batch_tiles);
+        }
+#else
         for (uint32_t ri = 0; ri < rc; ri += 2) {
             issue_b1(2 * b_per_step);
 #ifdef BRES_ROW_ROT
@@ -258,6 +339,7 @@ void kernel_main() {
                 cb_pop_front(cb_out, 4);
             }
         }
+#endif
 #else
         for (uint32_t ri = 0; ri < rc; ++ri) {
             issue_b1(b_per_step);

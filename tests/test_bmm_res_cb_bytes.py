@@ -159,4 +159,36 @@ def test_b_split_v2_l1_plans_fit_1200kb():
         assert need <= bmm_res.L1_BUDGET, (nb0, ad, tr, ta, need)
 
 
+def test_b_split_v3_out_batch_and_a_first_guard(monkeypatch):
+    from types import SimpleNamespace
+
+    b8 = bmm_res.MG.tile_bytes(ttnn.bfloat8_b)
+    b16 = bmm_res.MG.tile_bytes(ttnn.bfloat16)
+    # v3 double-buffered cb_a + out_depth=4 (out_batch) L1 fit for 512 b4.
+    for ad, od, tr, ta in (
+        (4, 4, 2, False),
+        (8, 4, 2, False),
+        (16, 4, 8, True),
+    ):
+        need = 2 * 16 * 16 * b8 + ad * 16 * b8 + (tr * 16 * b16 if ta else 0) + od * 16 * b8
+        assert need <= bmm_res.L1_BUDGET, (ad, od, tr, ta, need)
+
+    mc = SimpleNamespace(memory_layout=ttnn.TensorMemoryLayout.INTERLEAVED, buffer_type=ttnn.BufferType.DRAM)
+    mk_t = lambda: SimpleNamespace(
+        dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, shape=(4, 256, 512, 512),
+        padded_shape=(4, 256, 512, 512), memory_config=lambda: mc,
+    )
+    a, b = mk_t(), mk_t()
+    monkeypatch.setattr(bmm_res._ops(), "declines_under_tape", lambda *args, **kw: False)
+    # a_first without a_bulk deadlocks reader_bs vs compute_bs: must decline cleanly.
+    assert bmm_res.matmul(a, b, b_split_cols=6, a_depth=2, a_first=True, defer_bwait=True,
+                          b_ovlp=True, m2n2=True, out_dtype=ttnn.bfloat8_b) is None
+    # out_batch without out_depth >= 4 (or without m2n2) must decline cleanly.
+    assert bmm_res.matmul(a, b, b_split_cols=6, a_depth=4, out_depth=2, out_batch=True,
+                          m2n2=True, out_dtype=ttnn.bfloat8_b) is None
+    assert bmm_res.matmul(a, b, b_split_cols=6, a_depth=4, out_depth=4, out_batch=True,
+                          m2n2=False, out_dtype=ttnn.bfloat8_b) is None
+
+
+
 
