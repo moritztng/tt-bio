@@ -41,7 +41,10 @@ void kernel_main() {
 
     const uint32_t r_idx = (ly < 8) ? ly : lx;
     const uint32_t c_idx = (ly < 8) ? lx : 11;
-    const uint32_t row0 = r_idx * 2, row1 = row0 + 1, n_start = c_idx * 2;
+#ifndef FC12G_M_CHUNKS
+#define FC12G_M_CHUNKS 1
+#endif
+    const uint32_t row0_base = r_idx * 2, n_start = c_idx * 2;
 
     const auto a_acc = TensorAccessor(a_args, a_addr);
     const auto g_acc = TensorAccessor(g_args, g_addr);
@@ -66,14 +69,8 @@ void kernel_main() {
     const uint32_t const_one_addr = get_semaphore(4);
     *const_one = 1;
 
-    // Reserve all 96 tiles of cb_b_mcast & zero 24 ring flags BEFORE Stage 1 b=0 barrier!
-    cb_reserve_back(cb_b_mcast, 96);
-    const uint32_t b_mcast_base = get_write_ptr(cb_b_mcast);
     const uint32_t flags_base   = get_write_ptr(cb_flags);
     volatile tt_l1_ptr uint32_t* flags = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(flags_base);
-    for (uint32_t i = 0; i < 24; ++i) {
-        flags[i * 4] = 0;
-    }
 
     const uint32_t s1_role = (c_idx == W_BAND - 1) ? 1u : ((W_BAND == 11 && c_idx == 11) ? 2u : 0u);
     constexpr uint32_t S1_ND = W_BAND - 1;
@@ -93,6 +90,16 @@ void kernel_main() {
 
     constexpr uint32_t s1_blk_tiles = 2 * KB1;
     const uint32_t s1_blk_bytes = s1_blk_tiles * tb_a;
+
+    for (uint32_t mc = 0; mc < FC12G_M_CHUNKS; ++mc) {
+    const uint32_t row0 = mc * 16 + row0_base, row1 = row0 + 1;
+
+    // Reserve all 96 tiles of cb_b_mcast & zero 24 ring flags BEFORE Stage 1 b=0 barrier!
+    cb_reserve_back(cb_b_mcast, 96);
+    const uint32_t b_mcast_base = get_write_ptr(cb_b_mcast);
+    for (uint32_t i = 0; i < 24; ++i) {
+        flags[i * 4] = 0;
+    }
 
     if (s1_role == 2) {
         noc_semaphore_set(s1_valid, 0);
@@ -206,4 +213,5 @@ void kernel_main() {
     }
     noc_async_write_barrier();
     cb_pop_front(cb_b_local, 8);
+    }
 }
