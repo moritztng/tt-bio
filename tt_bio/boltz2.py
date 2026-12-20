@@ -320,7 +320,7 @@ BH_LEVERS_NORMAL = LEVERS_NORMAL | {"triatt_tail", "adaln_mod", "transition_ws",
                                    "diff_lanes", "dit_qsplit", "dit_sdpa_rd", "dit_sig_cons", "dit_sig_bf16",
                                    "dit_hifi2", "dit_w8", "dit_qkvf_h2", "triatt_lofi_sn", "dit_gres_m2", "dit_gres_96", "dit_fc12g_b2a_96",
                                    "dit_act_l1_tok", "dit_cond_l1_b1", "opm_fused", "atom_dit_fuse", "dit_fc12g_fpu", "dit_qkvg_104",
-                                   "trimul_t1_fgate", "trimul_t1_fgmask", "trimul_ln_fused"}
+                                   "trimul_t1_fgate", "trimul_t1_fgmask", "trimul_ln_fused", "trimul_skip_ones_mask"}
 # trimul_t1_fgate, trimul_t1_fgmask, trimul_ln_fused (S9 bisect fallback fgate_poly6_lnf, graded 2026-12-20):
 # runs Blackhole bh_fg path on pkey=(4,8,4) (il=16, nb=4; l1_out="a" at (1,512) and dram_il at all other S) with
 # poly6 sigmoid and fused norm_in on T1/T2. Not bit-exact. trimul_t1_lut2z stays off (S9 FAILED set512 on tm
