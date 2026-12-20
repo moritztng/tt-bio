@@ -32,6 +32,7 @@ loaded from its own sharded safetensors instead.
 
 from __future__ import annotations
 
+import contextlib
 import os
 import types
 
