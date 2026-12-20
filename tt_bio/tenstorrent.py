@@ -19308,6 +19308,27 @@ class DiffusionTransformerLayer(Module):
                 account_state.free(t)
             self._adf_memo = self._adf_memo_src = None
 
+    def _adf_sigmoids(self, s, large_seq_len):
+        """`atom_dit_fuse`'s conditioning memo, kept while `s` is: sigmoid of both AdaLN scales and of the
+        transition output gate. `DiffusionModule._prime_memos` builds it ahead of a persistent trace replay."""
+        if self._adf_memo is None or self._adf_memo_src is not s:
+            if self._adf_memo is not None:
+                for t in self._adf_memo:
+                    ttnn.deallocate(t)
+            sc1_raw, _ = self.adaln.s_terms(s, large_seq_len)
+            sc2_raw, _ = self.transition.adaln.s_terms(s, large_seq_len)
+            sc1_sig = ttnn.sigmoid(sc1_raw, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+            sc2_sig = ttnn.sigmoid(sc2_raw, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+            tso_lin = ttnn.linear(
+                s, self.transition.output_projection_weight, bias=self.transition.output_projection_bias,
+                compute_kernel_config=self.transition.compute_kernel_config, core_grid=CORE_GRID_MAIN,
+            )
+            tso_sig = ttnn.sigmoid(tso_lin, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+            ttnn.deallocate(tso_lin)
+            self._adf_memo = (sc1_sig, sc2_sig, tso_sig)
+            self._adf_memo_src = s
+        return self._adf_memo
+
     def _atom_dit_fused(self, a, s, z, keys_indexing, large_seq_len):
         """`atom_dit_fuse`: collapse the 19-program atom DiT layer into 3 programs
         (`adaln_qkvg` -> `sdpa_generic` atom_frame -> `post_sdpa_trans`)."""
@@ -19348,23 +19369,9 @@ class DiffusionTransformerLayer(Module):
                 activation=mm_sigmoid(self.compute_kernel_config),
             )
             self._s_o_src = s
-        sc1_raw, sh1 = self.adaln.s_terms(s, large_seq_len)
-        sc2_raw, sh2 = self.transition.adaln.s_terms(s, large_seq_len)
-        if self._adf_memo is None or self._adf_memo_src is not s:
-            if self._adf_memo is not None:
-                for t in self._adf_memo:
-                    ttnn.deallocate(t)
-            sc1_sig = ttnn.sigmoid(sc1_raw, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-            sc2_sig = ttnn.sigmoid(sc2_raw, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-            tso_lin = ttnn.linear(
-                s, self.transition.output_projection_weight, bias=self.transition.output_projection_bias,
-                compute_kernel_config=self.transition.compute_kernel_config, core_grid=CORE_GRID_MAIN,
-            )
-            tso_sig = ttnn.sigmoid(tso_lin, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-            ttnn.deallocate(tso_lin)
-            self._adf_memo = (sc1_sig, sc2_sig, tso_sig)
-            self._adf_memo_src = s
-        sc1_sig, sc2_sig, tso_sig = self._adf_memo
+        _, sh1 = self.adaln.s_terms(s, large_seq_len)
+        _, sh2 = self.transition.adaln.s_terms(s, large_seq_len)
+        sc1_sig, sc2_sig, tso_sig = self._adf_sigmoids(s, large_seq_len)
         H, dh, L, Wk = apb.n_heads, apb.head_dim, ATOM_KVW_LEAD, ATOM_KVW_KEYS
         _, _, bias_kvw, _ = apb._prepare_atom_kvw(B, K, W, D, a.dtype, z, dev)
         F = 2 * L + K * W
@@ -22541,9 +22548,65 @@ def _share_leaves(obj, memo):
     return out
 
 
+_B2_PERSISTENT_DIFF_TRACE = True
+
+
+def _dealloc_except(v, keep_ids: set[int]) -> None:
+    if isinstance(v, ttnn.Tensor):
+        if id(v) not in keep_ids and v.is_allocated():
+            ttnn.deallocate(v)
+    elif isinstance(v, (list, tuple)):
+        for x in v:
+            _dealloc_except(x, keep_ids)
+
+
+def _copy_slot(src, dst):
+    if isinstance(src, ttnn.Tensor):
+        if src is not dst:
+            ttnn.copy(src, dst)
+            ttnn.deallocate(src)
+        return dst
+    if isinstance(src, list):
+        return [_copy_slot(s, d) for s, d in zip(src, dst)]
+    if isinstance(src, tuple):
+        return tuple(_copy_slot(s, d) for s, d in zip(src, dst))
+    return src
+
+
+def _collect_tensor_ids(v, out: set[int]) -> None:
+    if isinstance(v, ttnn.Tensor):
+        out.add(id(v))
+    elif isinstance(v, (list, tuple)):
+        for x in v:
+            _collect_tensor_ids(x, out)
+    elif isinstance(v, dict):
+        for x in v.values():
+            _collect_tensor_ids(x, out)
+
+
+def _free_unique_tensors(v, seen_addr: set[int]) -> None:
+    if isinstance(v, ttnn.Tensor):
+        if v.is_allocated():
+            addr = v.buffer_address()
+            if addr not in seen_addr:
+                seen_addr.add(addr)
+                ttnn.deallocate(v)
+    elif isinstance(v, (list, tuple)):
+        for x in v:
+            _free_unique_tensors(x, seen_addr)
+    elif isinstance(v, dict):
+        for x in v.values():
+            _free_unique_tensors(x, seen_addr)
+
+
 class DiffusionModule(TorchWrapper):
     def __init__(self):
         super().__init__()
+        self._persistent_trace = None
+        self._times_host_cache: dict[float, ttnn.Tensor] = {}
+        self._diff_dram_rise: dict = {}
+        self._is_lane_clone = False
+        account_state.register(self._release_persistent_trace)
 
     def _create_module(self, weights: WeightScope):
         return Diffusion(weights, self.compute_kernel_config)
@@ -22959,45 +23022,284 @@ class DiffusionModule(TorchWrapper):
                     tr._s_o = so_lin
                 tr._s_o_src = c_r
                 tr._s_o_sig = want_sig
+            if "w_qkvg" in layer._adf_w:   # the layer runs fused: its sigmoid memo is conditioning too
+                layer._adf_sigmoids(c_r, large_seq_len)
         return kvw_primed
+
+    def _host_tt_time(self, times: torch.Tensor) -> ttnn.Tensor:
+        """Cached host-resident tiled bf16 tensor for a scalar diffusion time."""
+        if times.numel() == 1 and times.ndim == 1:
+            k = float(times.item())
+            cache = getattr(self, "_times_host_cache", None)
+            if cache is None:
+                cache = self._times_host_cache = {}
+            ht = cache.get(k)
+            if ht is None:
+                if len(cache) >= 1024:
+                    cache.clear()
+                ht = self._host_tt(times)
+                cache[k] = ht
+            return ht
+        return self._host_tt(times)
 
     def _release_trace(self):
         tr = getattr(self, "_diff_trace", None)
+        pt = getattr(self, "_persistent_trace", None)
         if tr is not None:
+            if pt is not None and tr is pt["tr"]:
+                self._diff_trace = None
+                return
             try:
-                ttnn.release_trace(self.tt_device, tr["tid"])
+                if tr.get("tid") is not None:
+                    ttnn.release_trace(self.tt_device, tr["tid"])
             except Exception:
                 pass
             self._diff_trace = None
+
+    def _release_persistent_trace(self):
+        """Release the cross-fold persistent diffusion trace, its fenced TraceScratch hole, and its slot buffers."""
+        pt = getattr(self, "_persistent_trace", None)
+        if pt is None:
+            return
+        self._persistent_trace = None
+        if getattr(self, "_diff_trace", None) is pt["tr"]:
+            self._diff_trace = None
+        if pt["dev_gen"] != device_generation():
+            return
+        tr = pt["tr"]
+        try:
+            if tr.get("tid") is not None:
+                ttnn.release_trace(self.tt_device, tr["tid"])
+        except Exception:
+            pass
+        seen: set[int] = set()
+        _free_unique_tensors(tr.get("out"), seen)
+        try:
+            pt["scratch"].release()
+        except Exception:
+            pass
+        _free_unique_tensors(tr.get("in_r"), seen)
+        _free_unique_tensors(tr.get("in_times"), seen)
+        _free_unique_tensors(pt["slots"], seen)
+
+    def _persistent_trace_key(
+        self, B: int, N_padded: int, large_seq_len: bool, rm_in: bool,
+        pack_shape: tuple | None, kvw_primed: bool,
+    ) -> tuple:
+        bt = self._cache_get("bias_token")
+        bt_spec = (
+            (len(bt), tuple(int(d) for d in bt[0].shape), bt[0].dtype)
+            if isinstance(bt, list) and bt
+            else (0, tuple(int(d) for d in bt.shape), bt.dtype)
+        )
+        be = self._cache_get("bias_encoder")
+        be_spec = (
+            (len(be), tuple(int(d) for d in be[0].shape), be[0].dtype)
+            if isinstance(be, list) and be
+            else (0, tuple(int(d) for d in be.shape), be.dtype)
+        )
+        bd = self._cache_get("bias_decoder")
+        bd_spec = (
+            (len(bd), tuple(int(d) for d in bd[0].shape), bd[0].dtype)
+            if isinstance(bd, list) and bd
+            else (0, tuple(int(d) for d in bd.shape), bd.dtype)
+        )
+        a2t_sp = self._cache_get("a2t_sparse")
+        t2a_sp = self._cache_get("t2a_sparse")
+        a2t_key = (int(a2t_sp[2]), tuple(int(d) for d in a2t_sp[1].shape)) if a2t_sp is not None else None
+        t2a_key = (int(t2a_sp[1]), tuple(int(d) for d in t2a_sp[0].shape)) if t2a_sp is not None else None
+        ki = self._cache_get("keys_indexing")
+        ki_key = ("shift",) if isinstance(ki, _AtomShiftGather) else ("tensor", tuple(int(d) for d in ki.shape), ki.dtype)
+        s_cond = self.module._s_conditioned
+        padded_seq = int(s_cond.shape[-2])
+        return (
+            device_generation(),
+            _PROGRAM_CACHE_GEN[0],
+            B, N_padded, padded_seq, large_seq_len, rm_in, pack_shape,
+            frozenset(_LEVERS),
+            bt_spec, be_spec, bd_spec, a2t_key, t2a_key, ki_key, kvw_primed,
+            bool(_B2_ADALN_S_MEMO),
+            bool(lever("atom_mod")),
+            bool(lever("atom_trans_gres") and lever("adaln_mod")),
+        )
+
+    def _snapshot_persistent_slots(self, B: int) -> dict:
+        m = self.module
+        c = self._cache_get("c")
+        c_r = m._c_reshaped
+        c_alias = c_r.buffer_address() == c.buffer_address()
+        ki = self._cache_get("keys_indexing")
+        a2t_sp = self._cache_get("a2t_sparse")
+        t2a_sp = self._cache_get("t2a_sparse")
+
+        def _snap_layers(layers):
+            out = []
+            for layer in layers:
+                kb = getattr(layer.attn_pair_bias, "_kvw_bias", None)
+                kvw_hit = kb.get(B) if kb else None
+                out.append({
+                    "s_o": layer.s_o,
+                    "tr_s_o": layer.transition._s_o,
+                    "tr_s_o_sig": layer.transition._s_o_sig,
+                    "adaln_s": layer.adaln._s_memo,
+                    "adaln_sig": layer.adaln._sig_memo[0] if layer.adaln._sig_memo is not None else None,
+                    "tr_adaln_s": layer.transition.adaln._s_memo,
+                    "tr_adaln_sig": (layer.transition.adaln._sig_memo[0]
+                                     if layer.transition.adaln._sig_memo is not None else None),
+                    "kvw": kvw_hit[1] if kvw_hit is not None else None,
+                    "adf_memo": layer._adf_memo,
+                })
+            return out
+
+        return {
+            "q": self._cache_get("q"),
+            "c": c,
+            "c_reshaped": c_r,
+            "c_alias": c_alias,
+            "s_conditioned": m._s_conditioned,
+            "bias_encoder": self._cache_get("bias_encoder"),
+            "bias_decoder": self._cache_get("bias_decoder"),
+            "bias_token": self._cache_get("bias_token"),
+            "keys_indexing": ki if isinstance(ki, ttnn.Tensor) else None,
+            "atom_to_token": self._cache_get("atom_to_token"),
+            "atom_to_token_normed": self._cache_get("atom_to_token_normed"),
+            "a2t_sparse": (a2t_sp[0], a2t_sp[1]) if a2t_sp is not None else None,
+            "t2a_sparse": t2a_sp[0] if t2a_sp is not None else None,
+            "enc_layers": _snap_layers(m.encoder.layers),
+            "dec_layers": _snap_layers(m.decoder.layers),
+        }
+
+    def _refresh_persistent_slots(self, pt: dict, B: int) -> None:
+        """Copy the current fold's staged conditioning and memos into the persistent trace's exact DRAM slots."""
+        slots = pt["slots"]
+        m = self.module
+        for k in ("q", "bias_encoder", "bias_decoder", "bias_token", "atom_to_token", "atom_to_token_normed"):
+            self._cache_set(k, _copy_slot(self._cache_get(k), slots[k]))
+        # c and _c_reshaped
+        new_c = self._cache_get("c")
+        new_cr = m._c_reshaped
+        new_c_alias = new_cr.buffer_address() == new_c.buffer_address()
+        _copy_slot(new_c, slots["c"])
+        if slots["c_alias"]:
+            if not new_c_alias and new_cr is not slots["c_reshaped"]:
+                ttnn.deallocate(new_cr)
+        else:
+            if new_c_alias:
+                ttnn.copy(slots["c"], slots["c_reshaped"])
+            else:
+                _copy_slot(new_cr, slots["c_reshaped"])
+        self._cache_set("c", slots["c"])
+        m._c_reshaped = slots["c_reshaped"]
+        # _s_conditioned
+        m._s_conditioned = _copy_slot(m._s_conditioned, slots["s_conditioned"])
+        # keys_indexing (only if tensor)
+        if slots["keys_indexing"] is not None:
+            self._cache_set("keys_indexing", _copy_slot(self._cache_get("keys_indexing"), slots["keys_indexing"]))
+        # sparse a2t / t2a
+        a2t_sp = self._cache_get("a2t_sparse")
+        if a2t_sp is not None:
+            sa0, sa1 = slots["a2t_sparse"]
+            self._cache_set("a2t_sparse", (_copy_slot(a2t_sp[0], sa0), _copy_slot(a2t_sp[1], sa1), a2t_sp[2]))
+        t2a_sp = self._cache_get("t2a_sparse")
+        if t2a_sp is not None:
+            self._cache_set("t2a_sparse", (_copy_slot(t2a_sp[0], slots["t2a_sparse"]), t2a_sp[1]))
+        # Encoder + decoder layer memos
+        c_r_slot = slots["c_reshaped"]
+        for layers, layer_slots, bias_slot in (
+            (m.encoder.layers, slots["enc_layers"], slots["bias_encoder"]),
+            (m.decoder.layers, slots["dec_layers"], slots["bias_decoder"]),
+        ):
+            for i, (layer, ls) in enumerate(zip(layers, layer_slots)):
+                if ls["s_o"] is not None:
+                    layer.s_o = _copy_slot(layer.s_o, ls["s_o"])
+                    layer._s_o_src = c_r_slot
+                tr_b = layer.transition
+                if ls["tr_s_o"] is not None:
+                    tr_b._s_o = _copy_slot(tr_b._s_o, ls["tr_s_o"])
+                    tr_b._s_o_src = c_r_slot
+                    tr_b._s_o_sig = ls["tr_s_o_sig"]
+                for adaln, s_key, sig_key in (
+                    (layer.adaln, "adaln_s", "adaln_sig"),
+                    (tr_b.adaln, "tr_adaln_s", "tr_adaln_sig"),
+                ):
+                    if ls[s_key] is not None:
+                        adaln._s_memo = _copy_slot(adaln._s_memo, ls[s_key])
+                        adaln._s_memo_src = c_r_slot
+                    if ls[sig_key] is not None:
+                        new_sig = adaln._sig_memo[0] if adaln._sig_memo is not None else None
+                        slot_sig = _copy_slot(new_sig, ls[sig_key])
+                        adaln._sig_memo = (slot_sig, adaln._s_memo)
+                if ls["adf_memo"] is not None:
+                    layer._adf_memo = _copy_slot(layer._adf_memo, ls["adf_memo"])
+                    layer._adf_memo_src = c_r_slot
+                if ls["kvw"] is not None:
+                    kb = layer.attn_pair_bias._kvw_bias
+                    _, new_kvw = kb[B]
+                    slot_kvw = _copy_slot(new_kvw, ls["kvw"])
+                    z_ref = bias_slot[i] if isinstance(bias_slot, list) else bias_slot
+                    kb[B] = (z_ref, slot_kvw)
 
     def _capture_diff_trace(
         self, r_padded: torch.Tensor, times: torch.Tensor,
         large_seq_len: bool, B: int, N_padded: int, capture: bool = True,
     ) -> dict:
         """Stage the persistent input buffers, populate rollout memos (and run one compile warmup the first time
-        this lane sees (B, N_padded)), then capture the trace. ``capture=False`` stops before capture (`prime_traced`):
-        a lane primed that way owns every persistent buffer it will ever need before any other lane's capture borrows
-        free DRAM as trace scratch."""
+        this lane sees (B, N_padded)), then capture the trace (or refresh the cross-fold persistent trace on BH).
+        ``capture=False`` stops before capture (`prime_traced`): a lane primed that way owns every persistent buffer
+        it will ever need before any other lane's capture borrows free DRAM as trace scratch."""
         primed = getattr(self, "_diff_trace", None)
+        rm_in = r_padded.ndim == 3 and int(r_padded.shape[-1]) == 3 and int(r_padded.shape[-2]) % 32 == 0
+        if rm_in:
+            pack_k = 128 if N_padded % 128 == 0 else 32
+            pack_shape = (B, N_padded // pack_k, 3 * pack_k)
+        else:
+            pack_shape = None
+
+        want_persistent = (
+            _B2_PERSISTENT_DIFF_TRACE
+            and capture
+            and primed is None
+            and not is_wormhole()
+            and not getattr(self, "_is_lane_clone", False)
+            and not self.module.token_transformer_fp32
+        )
+
+        did_prime = False
+        if want_persistent:
+            primed_all = self._prime_memos(large_seq_len)
+            did_prime = True
+            if not primed_all:
+                want_persistent = False
+                if getattr(self, "_persistent_trace", None) is not None:
+                    self._release_persistent_trace()
+            else:
+                pkey = self._persistent_trace_key(B, N_padded, large_seq_len, rm_in, pack_shape, primed_all)
+                pt = getattr(self, "_persistent_trace", None)
+                if pt is not None and pt["key"] == pkey:
+                    self._refresh_persistent_slots(pt, B)
+                    self._diff_trace = pt["tr"]
+                    return pt["tr"]
+                if pt is not None:
+                    self._release_persistent_trace()
+
         if primed is not None and primed.get("tid") is None and (primed["B"], primed["N_padded"]) == (B, N_padded):
             tr = primed
+            primed_all = True
         else:
             # Coords are [B, N, 3]: host-tilizing pads width 3 -> 32 (10.7x blowup) and bare RM [B, N, 3]
             # sends 35,840 tiny 6-byte pages over PCIe. Pack into wide RM rows (B, N//pack_k, 3*pack_k) for
             # both H2D and D2H and reshape/tilize/untilize on-device inside the captured trace (bit-exact).
-            rm_in = r_padded.ndim == 3 and int(r_padded.shape[-1]) == 3 and int(r_padded.shape[-2]) % 32 == 0
             if rm_in:
-                pack_k = 128 if N_padded % 128 == 0 else 32
-                pack_shape = (B, N_padded // pack_k, 3 * pack_k)
                 in_r = ttnn.from_torch(
                     r_padded.float().to(torch.bfloat16).contiguous().reshape(pack_shape),
                     layout=ttnn.ROW_MAJOR_LAYOUT, dtype=ttnn.bfloat16, device=self.tt_device,
                 )
             else:
-                pack_shape = None
                 in_r = self._from_torch(r_padded)        # persistent input buffer
             tr = {"tid": None, "in_r": in_r, "in_times": self._from_torch(times), "rm_in": rm_in,
                   "pack_shape": pack_shape, "out": None, "B": B, "N_padded": N_padded, "large": large_seq_len}
+            if not did_prime:
+                primed_all = self._prime_memos(large_seq_len)
         in_r, in_times, rm_in, pack_shape = tr["in_r"], tr["in_times"], tr["rm_in"], tr["pack_shape"]
 
         def _step():
@@ -23017,21 +23319,89 @@ class DiffusionModule(TorchWrapper):
             return self._run_diffusion_device(in_r, in_times, large_seq_len)
 
         if tr is not primed:
-            primed_all = self._prime_memos(large_seq_len)
             shapes = getattr(self, "_traced_shapes", None)
             if shapes is None:
                 shapes = self._traced_shapes = set()
             tkey = (B, N_padded, large_seq_len, frozenset(_LEVERS), _PROGRAM_CACHE_GEN[0], _LAZY_BORN[0])
-            if (not primed_all) or (tkey not in shapes):
-                _ = _step()   # first batch for this lane/shape: compile programs + lazy weight caches
-                # (_LAZY_BORN: BoltzGen's checkpoint swap rebuilds modules, and an upload inside capture is fatal)
+            rise_key = (B, N_padded, large_seq_len, frozenset(_LEVERS))
+            if (not primed_all) or (tkey not in shapes) or (want_persistent and rise_key not in self._diff_dram_rise):
+                if want_persistent:
+                    out_w, need = dram_rise(self.tt_device, _step)
+                    ttnn.deallocate(out_w)
+                    self._diff_dram_rise[rise_key] = need
+                else:
+                    out_w = _step()   # first batch for this lane/shape: compile programs + lazy weight caches
+                    # (_LAZY_BORN: BoltzGen's checkpoint swap rebuilds modules, and an upload inside capture is fatal)
+                    ttnn.deallocate(out_w)
                 if primed_all:
                     shapes.add(tkey)
         self._diff_trace = tr
         if capture:
             ttnn.synchronize_device(self.tt_device)
+            if want_persistent:
+                mv = ttnn.get_memory_view(self.tt_device, ttnn.BufferType.DRAM)
+                chunk = 32 << 20
+                rise = self._diff_dram_rise.get(rise_key, 64 << 20)
+                need = rise + rise // 4 + chunk
+                hole_size = max(need, 64 << 20)
+                if int(mv.largest_contiguous_bytes_free_per_bank) >= hole_size + (256 << 20):
+                    scratch = TraceScratch(self.tt_device, chunk=chunk)
+                    out_box = [None]
+
+                    def _cap_run():
+                        out_box[0] = _step()
+                        return out_box[0]
+
+                    try:
+                        tids = scratch.capture(need, hole_size, [_cap_run])
+                    except RuntimeError:
+                        tids = None
+                    if tids is not None:
+                        tr["tid"], tr["out"] = tids[0], out_box[0]
+                        slots = self._snapshot_persistent_slots(B)
+                        owned_ids: set[int] = set()
+                        _collect_tensor_ids(slots, owned_ids)
+                        _collect_tensor_ids(tr["in_r"], owned_ids)
+                        _collect_tensor_ids(tr["in_times"], owned_ids)
+                        _collect_tensor_ids(tr["out"], owned_ids)
+                        self._persistent_trace = {
+                            "key": pkey,
+                            "dev_gen": device_generation(),
+                            "pc_gen": _PROGRAM_CACHE_GEN[0],
+                            "tr": tr,
+                            "scratch": scratch,
+                            "slots": slots,
+                            "owned_ids": owned_ids,
+                        }
+                        return tr
+                    scratch.release()
             tr["tid"], tr["out"] = capture_trace(self.tt_device, _step)
         return tr
+
+    def prepare_traced_fast(self, r_padded: torch.Tensor, times: torch.Tensor,
+                            s_inputs, s_trunk, q, c, bias_encoder, bias_token, bias_decoder,
+                            keys_indexing, mask, atom_to_token) -> tuple[dict, int] | None:
+        """Stage conditioning and capture/refresh the diffusion trace once before a fast B=1 loop.
+        Returns ``(tr, N)`` when packed RM trace is active, else ``None`` to fall back."""
+        require_trace_region("the diffusion trace")
+        seq_len, N, N_padded = self._populate_diffusion_cache(
+            r_padded.shape[0], s_inputs, s_trunk, q, c,
+            bias_encoder, bias_token, bias_decoder,
+            keys_indexing, mask, atom_to_token)
+        if r_padded.ndim != 3 or int(r_padded.shape[-1]) != 3 or N_padded % 32 != 0:
+            return None
+        if int(r_padded.shape[-2]) != N_padded:
+            r_padded = torch.nn.functional.pad(r_padded, (0, 0, 0, N_padded - int(r_padded.shape[-2])))
+        large = seq_len > SEQ_LEN_MORE_CHUNKING
+        B = int(r_padded.shape[0])
+        tr = getattr(self, "_diff_trace", None)
+        if tr is None or tr["tid"] is None or tr["B"] != B or tr["N_padded"] != N_padded:
+            if tr is not None and (tr["B"], tr["N_padded"]) != (B, N_padded):
+                self._release_trace()
+            tr = self._capture_diff_trace(r_padded, times, large, B, N_padded, capture=True)
+        if not tr.get("rm_in") or tr.get("pack_shape") is None:
+            return None
+        return tr, N
 
     def _execute_traced(self, r, times, s_inputs, s_trunk, q, c, bias_encoder, bias_token, bias_decoder,
                         keys_indexing, mask, atom_to_token, capture=True):
@@ -23057,7 +23427,7 @@ class DiffusionModule(TorchWrapper):
         ttnn.copy_host_to_device_tensor(
             self._host_tt_rm(r, tr["pack_shape"]) if tr["rm_in"] else self._host_tt(r), tr["in_r"]
         )
-        ttnn.copy_host_to_device_tensor(self._host_tt(times), tr["in_times"])
+        ttnn.copy_host_to_device_tensor(self._host_tt_time(times), tr["in_times"])
         ttnn.execute_trace(self.tt_device, tr["tid"], cq_id=0, blocking=False)
         return tr, N
 
@@ -23103,8 +23473,10 @@ class DiffusionModule(TorchWrapper):
         """A second adapter over the SAME device weights with its own per-batch state and trace. The module
         tree is cloned as Python objects with every leaf (device weight, config) shared, so the clone costs
         no weight bytes; it is taken from a reset module, so no per-batch tensor is shared either."""
+        self._release_persistent_trace()
         self.reset_static_cache()
         other = type(self)()
+        other._is_lane_clone = True
         other.compute_kernel_config = self.compute_kernel_config
         other.module = _share_leaves(self.module, {})
         return other
@@ -23113,12 +23485,73 @@ class DiffusionModule(TorchWrapper):
         """Drop what is staged per sample batch so a narrower chunk re-stages it, but keep the
         token bias: it does not depend on the width, and its device source was freed when it
         was staged. ``cond_ref`` stays so a new fold still resets everything."""
+        pt = getattr(self, "_persistent_trace", None)
+        if pt is not None:
+            bt = self._runtime_cache.get("bias_token")
+            if bt is not None:
+                bt_ids: set[int] = set()
+                _collect_tensor_ids(bt, bt_ids)
+                if bt_ids & pt["owned_ids"]:
+                    pt["slots"]["bias_token"] = None
+                    pt["owned_ids"] -= bt_ids
+            self._release_persistent_trace()
         kept = {k: self._runtime_cache.pop(k) for k in ("bias_token", "cond_ref")
                 if k in self._runtime_cache}
         self.reset_static_cache()
         self._runtime_cache.update(kept)
 
     def reset_static_cache(self):
+        pt = getattr(self, "_persistent_trace", None)
+        if pt is not None and (pt["dev_gen"] != device_generation() or pt["pc_gen"] != _PROGRAM_CACHE_GEN[0]):
+            self._release_persistent_trace()
+            pt = None
+        if pt is not None:
+            owned = pt["owned_ids"]
+            self._release_trace()
+            for v in list(self._runtime_cache.values()):
+                _dealloc_except(v, owned)
+            self._runtime_cache.clear()
+            self._first_forward_pass = True
+            self._steps_k0 = None
+            if self.module is not None:
+                self.module.release_steps()
+                for attr in ("_s_conditioned", "_c_reshaped"):
+                    t = getattr(self.module, attr, None)
+                    if t is not None:
+                        if id(t) not in owned and t.is_allocated():
+                            ttnn.deallocate(t)
+                        setattr(self.module, attr, None)
+                for layer in self.module.encoder.layers + self.module.decoder.layers:
+                    if layer._adf_memo is not None and any(id(x) in owned for x in layer._adf_memo):
+                        layer._adf_memo = layer._adf_memo_src = None   # a trace slot: detach, never free
+                    if layer.s_o is not None and id(layer.s_o) in owned:
+                        layer.s_o = None
+                        layer._s_o_src = None
+                    else:
+                        layer.drop()
+                    tr_b = layer.transition
+                    if tr_b._s_o is not None and id(tr_b._s_o) in owned:
+                        tr_b._s_o = None
+                        tr_b._s_o_src = None
+                    else:
+                        tr_b.drop()
+                    for adaln in (layer.adaln, tr_b.adaln):
+                        if adaln._s_memo is not None and any(id(x) in owned for x in adaln._s_memo):
+                            adaln._s_memo = None
+                            adaln._s_memo_src = None
+                            if adaln._sig_memo is not None:
+                                if id(adaln._sig_memo[0]) not in owned and adaln._sig_memo[0].is_allocated():
+                                    ttnn.deallocate(adaln._sig_memo[0])
+                                adaln._sig_memo = None
+                        else:
+                            adaln.drop()
+                    kb = getattr(layer.attn_pair_bias, "_kvw_bias", None)
+                    if kb:
+                        for _, x in kb.values():
+                            if id(x) not in owned and x.is_allocated():
+                                ttnn.deallocate(x)
+                        kb.clear()
+            return
         super().reset_static_cache()
         self._release_trace()
         self._steps_k0 = None
