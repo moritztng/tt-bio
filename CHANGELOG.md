@@ -29,6 +29,19 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
   every other model and RFD4 training are unchanged.
 
 ### Changed
+- **RFD4-Proteina on Wormhole promotes `pair_block_lofi_h2` into default normal and `--fast` modes**
+  (`rfd4.trunk.WH_NORMAL_LEVERS`, `WH_FAST_LEVERS`, 57 -> 58 levers). Runs the pair transition's fused LayerNorm and
+  pair-bias path at HiFi2 with bf16 temporaries (fp32 `mean`), fused `var+rstd`, in-place `cb_out` aliasing, and
+  minimal srcA/srcB reconfigs by default on Wormhole, while leaving Blackhole defaults (`BH_NORMAL_LEVERS`,
+  `BH_FAST_LEVERS`, `NORMAL_LEVERS`, `FAST_LEVERS`) untouched and keeping `pair_block_lofi_h2` in `TRAIN_DROPS`. On
+  `.108` at 336 tokens batch 4 (1000 MHz median, min 964-981 MHz, three alternating single-chip ABBA pairs on chip
+  20), `design_s` drops from 51.9457 to 50.9110 s/batch (12.9864 to 12.7278 s/design, -0.2587 s/design, 1.0203x; wall
+  1.0193x; base digest matches `rfn-wh-pair-init` across chips 12 and 20). Multi-shape smokes fire with
+  `lofi_h2 == called` and `other=0` (128 b8, 256 b4, 512 b1, 352 b4 normal and `--fast` bit-exact across compile
+  b1/b4 and measure b4); 204/204 generated CIFs are finite (515,095 atoms). Official `n=32` binder grade passes for
+  whole complex (Rg KS d=0.1250 p=0.9693, paired CA RMSD 1.912 A vs 19.572 A floor, 32/32 under) and binder chain B
+  (Rg KS d=0.1250 p=0.9686, paired CA RMSD 2.127 A vs 17.651 A floor, 32/32 under).
+  ([details](docs/tuning-flags.md#tt_bio_levers)).
 - **RFD4-Proteina on Wormhole promotes `rfd4_pair_init` into default normal and `--fast` modes**
   (`rfd4.trunk.WH_NORMAL_LEVERS`, `WH_FAST_LEVERS`). Uses the single-pass on-card initial pair kernel and static
   `PairPalette` table by default on Wormhole, while leaving Blackhole defaults (`BH_NORMAL_LEVERS`,

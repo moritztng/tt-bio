@@ -1325,6 +1325,21 @@ passes (n=64 per arm, Rg KS d=0.2344 p=0.0600, delta +0.0162 A vs 0.6172 A seed 
 and 512 b4 CIFs pass parity (`rg_delta` -0.1609 A, zero outliers or non-finite coords). All promoted levers
 either live in `TRAIN_DROPS` or are gated by `not ops.taping()`, so training numerics do not move.
 
+Default on for RFD4 on Wormhole (normal and `--fast`, `WH_NORMAL_LEVERS` / `WH_FAST_LEVERS`): `pair_block_lofi_h2` runs
+the pair transition's fused LayerNorm and pair-bias path at HiFi2 with bf16 temporaries (keeping `mean` in fp32),
+fused `var+rstd`, in-place `cb_out` aliasing, and minimal srcA/srcB reconfigs on top of `pair_block_lofi`. It stays
+opt-in on Blackhole (`BH_NORMAL_LEVERS`, `BH_FAST_LEVERS`, `NORMAL_LEVERS`, `FAST_LEVERS` untouched) and stays in
+`TRAIN_DROPS` so R4T training is unchanged. On `.108` at 336 tokens batch 4 (1000 MHz median, min 964-981 MHz, three
+alternating single-chip ABBA pairs on chip 20), `design_s` drops from 51.9457 to 50.9110 s/batch (12.9864 to 12.7278
+s/design, -0.2587 s/design, 1.0203x; wall 1.0193x; base digest matches `rfn-wh-pair-init` across chips 12 and 20).
+Multi-shape smokes fire with `lofi_h2 == called` and `other=0` at 128 b8 (2.1501 s/design), 256 b4 (7.8548 s/design),
+512 b1 (33.5390 s/design), and 352 b4 normal/`--fast` (12.6412 / 12.6385 s/design, bit-exact digests across compile
+b1/b4 and measure b4); 204/204 generated CIFs are finite (515,095 atoms). Official `n=32` binder grade passes: whole
+complex Rg KS d=0.1250 p=0.9693 (21.3357 vs 20.9758 A, delta +0.3599 A inside 0.6172 A seed floor, paired CA RMSD
+median 1.912 A vs 19.572 A floor, 32/32 under), binder chain B Rg KS d=0.1250 p=0.9686 (17.2765 vs 17.1207 A, delta
++0.1558 A inside 0.6172 A seed floor, paired CA RMSD median 2.127 A vs 17.651 A floor, 32/32 under), zero clash or
+bond outliers, zero non-finite coords, and 32/32 unique sequences per arm.
+
 Default on for RFD4 on Wormhole (normal and `--fast`, `WH_NORMAL_LEVERS` / `WH_FAST_LEVERS`): `rfd4_pair_init` runs
 the single-pass on-card initial pair kernel with a static `PairPalette` table (eliminating the per-step host bin
 build, `z_init` fp32 write, and trunk-entry `_masked_copy` cast). It stays opt-in on Blackhole (-0.52% at 512 b16 l2)
