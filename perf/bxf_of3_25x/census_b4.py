@@ -31,6 +31,10 @@ def load_of3_and_host(fixture_yaml: Path, seed: int = 101):
         "write_pae": False,
         "seed": seed,
     }
+    from tt_bio import weights
+    cfg["of3_ckpt"] = str(weights.fetch("openfold3"))
+    cfg["msa_dir"] = os.path.join(os.environ.get("TT_BIO_CACHE", "/home/ttuser/bzg/cache"), "msa")
+    cfg["of3_max_msa_seqs"] = None
     state = _WorkerState("tenstorrent")
     state.load_model(cfg)
     model = state.model
