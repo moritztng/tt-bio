@@ -50,6 +50,9 @@ void kernel_main() {
         reconfig_data_format(cb_w1, cb_a);
         pack_reconfig_data_format(cb_gate1);
         mm_block_init_short(cb_a, cb_w1, false, 2, 2, KB1);
+#ifdef MM_GRES_SIG
+        PACK((llk_math_eltwise_unary_sfpu_silu_init<true>()));
+#endif
     }
 
     // ================= STAGE 1: fc12g (2 sub-cols x 3 products) =================
