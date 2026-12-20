@@ -383,29 +383,13 @@ def atom_pair_completion(enc: dict, cl: torch.Tensor, plm: torch.Tensor,
     return plm
 
 
-def run_input_atom_encoder(dev, compute_kernel_config, sd: dict, features: dict,
-                           aux: dict, at=None) -> torch.Tensor:
-    """Input-embedder atom-encoder leg -> ``ai`` [n_token, 384].
-
-    Host: ref-atom embedding + pair-rep completion. Device: the PCC-gated
-    ``OF3AtomTransformer`` (P7), ``at`` from ``input_atom_transformer`` (built here when
-    None). Host: ``relu(linear_q(...))`` + mean aggregation to tokens via
-    ``atom_to_token_mean``.
-    """
+def prep_input_atom_encoder(sd: dict, features: dict, aux: dict) -> dict:
+    """Pure-host half of ``run_input_atom_encoder`` (thread-safe, no device calls)."""
     enc = _sub(sd, "input_embedder.atom_attn_enc")
     atom_mask = aux["atom_mask"]
     n_atom, nb, NP = aux["n_atom"], aux["nb"], aux["NP"]
-
     cl, plm = ref_atom_embed(_sub(enc, "ref_atom_feature_embedder"), features)
     plm = atom_pair_completion(enc, cl, plm, atom_mask)
-
-    at = at or input_atom_transformer(compute_kernel_config, sd)
-
-    from .tenstorrent import upload
-
-    def ft(x):
-        return upload(x.float(), ttnn.bfloat16, dev)
-
     a_pad = torch.zeros(1, NP, 128)
     a_pad[0, :n_atom] = cl
     atom_mask_col = torch.zeros(1, NP, 1)
@@ -413,14 +397,30 @@ def run_input_atom_encoder(dev, compute_kernel_config, sd: dict, features: dict,
     valid = (~aux["invalid_mask"]).float().reshape(1, nb, N_KEY, 1)
     mask_bias = (1e9 * (aux["mask_trunked"] - 1)).reshape(1, nb, 1, N_QUERY, N_KEY)
     kidx = aux["key_block_idxs"].reshape(1, nb * N_KEY).to(torch.int32)
-    kidx_tt = ttnn.from_torch(kidx, layout=ttnn.ROW_MAJOR_LAYOUT, device=dev,
+    return dict(a_pad=a_pad, plm=plm, atom_mask_col=atom_mask_col,
+                valid=valid, mask_bias=mask_bias, kidx=kidx)
+
+
+def exec_input_atom_encoder(dev, compute_kernel_config, sd: dict, prepped: dict,
+                            aux: dict, at=None) -> torch.Tensor:
+    """Device + final token-aggregation half of ``run_input_atom_encoder``."""
+    enc = _sub(sd, "input_embedder.atom_attn_enc")
+    atom_mask = aux["atom_mask"]
+    n_atom, nb, NP = aux["n_atom"], aux["nb"], aux["NP"]
+    at = at or input_atom_transformer(compute_kernel_config, sd)
+
+    from .tenstorrent import upload
+
+    def ft(x):
+        return upload(x.float(), ttnn.bfloat16, dev)
+
+    kidx_tt = ttnn.from_torch(prepped["kidx"], layout=ttnn.ROW_MAJOR_LAYOUT, device=dev,
                               dtype=ttnn.uint32)
-    # One upload of a_pad, copied on the card; the channel-1 masks go up without their unit
-    # dim (a trailing 1 tile-pads 32x in the host tilize) and get it back on the card.
-    a_d = ft(a_pad)
-    ql_d = at(a_d, ttnn.clone(a_d), ft(plm.unsqueeze(0)),
-              ttnn.unsqueeze(ft(atom_mask_col.squeeze(-1)), -1),
-              kidx_tt, ttnn.unsqueeze(ft(valid.squeeze(-1)), -1), ft(mask_bias), n_atom, NP, nb)
+    a_d = ft(prepped["a_pad"])
+    ql_d = at(a_d, ttnn.clone(a_d), ft(prepped["plm"].unsqueeze(0)),
+              ttnn.unsqueeze(ft(prepped["atom_mask_col"].squeeze(-1)), -1),
+              kidx_tt, ttnn.unsqueeze(ft(prepped["valid"].squeeze(-1)), -1),
+              ft(prepped["mask_bias"]), n_atom, NP, nb)
     if env_flag(DEVICE_REF_ATOM, False):
         # The aggregation head on the card. `linear_q.0.weight` is 0.74055 % of the model's
         # squared gradient norm on its own -- the single heaviest of the seventeen tensors
@@ -446,3 +446,10 @@ def run_input_atom_encoder(dev, compute_kernel_config, sd: dict, features: dict,
     q = F.linear(ql * atom_mask[:, None], lq_w.float()).relu()
     ai = aux["atom_to_token_mean"] @ q
     return ai
+
+
+def run_input_atom_encoder(dev, compute_kernel_config, sd: dict, features: dict,
+                           aux: dict, at=None) -> torch.Tensor:
+    """Input-embedder atom-encoder leg -> ``ai`` [n_token, 384]."""
+    prepped = prep_input_atom_encoder(sd, features, aux)
+    return exec_input_atom_encoder(dev, compute_kernel_config, sd, prepped, aux, at=at)

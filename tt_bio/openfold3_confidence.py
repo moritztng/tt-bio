@@ -481,8 +481,21 @@ class OF3ConfidenceHead:
         if z_tr_d is None or int(z_tr_d.shape[1]) != N:
             z_tr_d = to_bf16(zij_trunk.unsqueeze(0)); own.append(z_tr_d)
 
-        oh_d = self.distance_onehot(repr_x_pred)
         pe = "pairformer_embedding."
+        table_d = self.__dict__.get("_dist_table_bf16_d")
+        if table_d is None:
+            table = torch.cat([self._g(pe + "linear_distance.weight").t().float(),
+                               torch.zeros(1, _C_Z)])
+            table_d = ttnn.from_torch(table.contiguous(), dtype=ttnn.bfloat16,
+                                      device=self.dev, layout=ttnn.ROW_MAJOR_LAYOUT)
+            self._dist_table_bf16_d = table_d
+        k_idx = self._distance_bins(repr_x_pred).reshape(1, N * N).to(torch.int32)
+        k_d = ttnn.from_torch(k_idx, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.dev)
+        e_d = ttnn.embedding(k_d, table_d, layout=ttnn.ROW_MAJOR_LAYOUT,
+                             memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        ttnn.deallocate(k_d)
+        ld = ttnn.to_layout(ttnn.reshape(e_d, (1, N, N, _C_Z)), ttnn.TILE_LAYOUT)
+        ttnn.deallocate(e_d)
         z0 = z_tr_d if use_zij_trunk_embedding else ttnn.multiply(z_tr_d, 0.0)
         li = ttnn.reshape(self._lin(si_in_d, pe + "linear_i.weight"), (1, N, 1, _C_Z))
         z = ttnn.add(z0, li); ttnn.deallocate(li)
@@ -490,7 +503,6 @@ class OF3ConfidenceHead:
             ttnn.deallocate(z0)
         lj = ttnn.reshape(self._lin(si_in_d, pe + "linear_j.weight"), (1, 1, N, _C_Z))
         z = ttnn.add_(z, lj); ttnn.deallocate(lj)
-        ld = self._lin(oh_d, pe + "linear_distance.weight"); ttnn.deallocate(oh_d)
         z = ttnn.add_(z, ld); ttnn.deallocate(ld)
 
         pm_d = attn_d = None
@@ -524,14 +536,14 @@ class OF3ConfidenceHead:
         plddt_logits = plddt_h.reshape(N * _MAX_ATOMS_PER_TOKEN, 50)[m]
         resolved_logits = res_h.reshape(N * _MAX_ATOMS_PER_TOKEN, 2)[m]
 
-        # Pair heads (pae / pde, reduced on device when bin_vectors provided)
+        # Pair heads (pae / pde, reduced on device in bf16 when bin_vectors provided;
+        # see `_ln` docstring: pair heads have absmax ~1.1e3 and do not need fp32 LN/softmax)
         if bin_vectors is not None:
-            z32 = ttnn.typecast(z, ttnn.float32)
             w_d = ttnn.from_torch(bin_vectors.float().reshape(1, 1, *bin_vectors.shape),
-                                  layout=ttnn.TILE_LAYOUT, device=self.dev, dtype=ttnn.float32)
+                                  layout=ttnn.TILE_LAYOUT, device=self.dev, dtype=ttnn.bfloat16)
             proj = {}
             for h in ("pae", "pde"):
-                zn = self._ln(z32, h, fp32=True)
+                zn = self._ln(z, h, fp32=False)
                 lg = self._lin(zn, h + ".linear.weight"); ttnn.deallocate(zn)
                 if h == "pde":
                     lt = ttnn.permute(lg, (0, 2, 1, 3))
@@ -543,7 +555,7 @@ class OF3ConfidenceHead:
                 ttnn.deallocate(pr)
                 proj[h] = torch.Tensor(ttnn.to_torch(pj)).float().reshape(N, N, -1)
                 ttnn.deallocate(pj)
-            ttnn.deallocate(w_d); ttnn.deallocate(z32)
+            ttnn.deallocate(w_d)
             zij_conf = (torch.Tensor(ttnn.to_torch(z)).float().reshape(N, N, _C_Z)
                         if return_pair else None)
             ttnn.deallocate(z)

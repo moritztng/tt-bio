@@ -531,7 +531,7 @@ class OpenFold3(Module):
             t_l.append(t); c_tau_l.append(c_tau)
         return xl_init, rots_l, trans_l, noise_l, t_l, c_tau_l
 
-    def _confidence(self, sample, si_input, si_trunk, zij_trunk, aux, shared=None, disorder_fut=None):
+    def _confidence(self, sample, si_input, si_trunk, zij_trunk, aux, shared=None, disorder_fut=None, defer_disorder=False):
         if self.confidence_head is None:
             self.confidence_head = OF3ConfidenceHead(
                 self._confidence_sd, self.device, self.ckc)
@@ -607,15 +607,19 @@ class OpenFold3(Module):
             pae_probs = torch.softmax(out["pae_logits"].float(), -1)
         ptm, iptm = ConfidenceHead._ptm_iptm(
             out["pae_logits"], aux.get("asym_id"), has_frame=has_frame, probs=pae_probs)
-        disorder = disorder_fut.result() if disorder_fut is not None else 0.0
         has_clash = 0.0
         if all(k in aux for k in ("asym_id", "atom_to_token_index", "atom_mask", "polymer_mask")):
             has_clash = _has_clash(
                 sample, aux["atom_to_token_index"], aux["asym_id"],
                 aux["atom_mask"], aux["polymer_mask"])
-        ranking_score = rank.ranking_score(
-            iptm=iptm, ptm=ptm, plddt=float(plddt_atom.mean()),
-            disorder=disorder, has_clash=has_clash)
+        if defer_disorder and disorder_fut is not None:
+            disorder = None
+            ranking_score = None
+        else:
+            disorder = disorder_fut.result() if disorder_fut is not None else 0.0
+            ranking_score = rank.ranking_score(
+                iptm=iptm, ptm=ptm, plddt=float(plddt_atom.mean()),
+                disorder=disorder, has_clash=has_clash)
         # Full matrices as upstream's aggregate_confidence_ranking computes them: the expectation
         # over 64 bins on 0-32 Å. The distogram is the trunk's, the same for every sample.
         centers = (torch.arange(64, dtype=torch.float32) + 0.5) * 0.5
@@ -857,6 +861,9 @@ class OpenFold3(Module):
         _to_act = (lambda t: self.sampler.to_act_dtype(t)) if self.sampler._act_dtype != ttnn.bfloat16 else (lambda t: t)
 
         for k, tk in enumerate(targets):
+            prep_fn = tk.get("prepare")
+            if prep_fn is not None:
+                prep_fn(tk)
             s_input = tk["s_input"]
             relpos = tk["relpos"]
             token_bonds = tk["token_bonds"]
@@ -1011,6 +1018,7 @@ class OpenFold3(Module):
 
         dev_s = _T.lever("conf_dev_s")
         results = []
+        pending_dis = []
         for k, tk in enumerate(targets):
             caux = tk.get("confidence_aux_host")
             conf = []
@@ -1019,8 +1027,12 @@ class OpenFold3(Module):
                 shared = {"zij_trunk_d": zij_trunks[k], "si_trunk_d": si_trunks[k], "si_input_d": si_inputs[k]}
                 if not distogram:
                     shared["distogram"] = None
-                conf = [self._confidence(xl_finals[k], tk["s_input"], si_trunk_h, None,
-                                         caux, shared, disorder_fut=disorder_futs[k])]
+                cdict = self._confidence(xl_finals[k], tk["s_input"], si_trunk_h, None,
+                                         caux, shared, disorder_fut=disorder_futs[k],
+                                         defer_disorder=True)
+                if disorder_futs[k] is not None and cdict["disorder"] is None:
+                    pending_dis.append((cdict, disorder_futs[k]))
+                conf = [cdict]
                 if "z_ij_d" in shared:
                     li_d, lj_d, tables_d = shared["z_ij_d"]
                     for t in (li_d, lj_d, *tables_d):
@@ -1028,4 +1040,10 @@ class OpenFold3(Module):
             for t in (si_trunks[k], si_inputs[k], zij_trunks[k]):
                 ttnn.deallocate(t)
             results.append(OpenFold3FoldResult([xl_finals[k]], conf, 0))
+        for cdict, dfut in pending_dis:
+            dis = dfut.result()
+            cdict["disorder"] = dis
+            cdict["ranking_score"] = rank.ranking_score(
+                iptm=cdict["iptm"], ptm=cdict["ptm"], plddt=cdict["plddt"],
+                disorder=dis, has_clash=cdict["has_clash"])
         return results
