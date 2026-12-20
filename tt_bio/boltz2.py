@@ -319,7 +319,16 @@ BH_LEVERS_NORMAL = LEVERS_NORMAL | {"triatt_tail", "adaln_mod", "transition_ws",
                                    "dit_ew_f32", "dit_cond_sh8", "atom_trans_gres", "dit_bias8", "pair_trans_pb",
                                    "diff_lanes", "dit_qsplit", "dit_sdpa_rd", "dit_sig_cons", "dit_sig_bf16",
                                    "dit_hifi2", "dit_w8", "dit_qkvf_h2", "triatt_lofi_sn", "dit_gres_m2", "dit_gres_96", "dit_fc12g_b2a_96",
-                                   "dit_act_l1_tok", "dit_cond_l1_b1", "opm_fused", "atom_dit_fuse", "dit_fc12g_fpu"}
+                                   "dit_act_l1_tok", "dit_cond_l1_b1", "opm_fused", "atom_dit_fuse", "dit_fc12g_fpu", "dit_qkvg_104"}
+# dit_qkvg_104 (bisected from S10 and graded alone, 2026-12-20): fuses token-DiT qkv + gate_proj on
+# 8x13=104 cores (11x10) / 8x16=128 cores (13x10) with continuous fp32 accumulation (kb_acc=24) and bias
+# fused inside fp32 DST via cb_ones @ cb_bias_b8 (24 fewer programs/step). Not bit-exact.
+# S10 (dit_qkvg_104,dit_cond_b8_lofi) FAILED set512 on tm (-0.0082 [-0.0176, -0.0004]). Bisected alone on
+# set512 (11 cropped 512-token complexes x seeds 101-104 + l512, 5 samples, --max-parallel-samples 1, qb2 c1,
+# 0 failed/non-finite) PASS: same-seed pose 0.738 A median (vs 2.132 A A/A floor, 0/11 over own A/A), most
+# reproducible subset 0.203 A median, DockQ +0.0053 [+0.0016, +0.0100], lrmsd -0.7205 [-1.2815, -0.2529],
+# CA-lDDT +0.0002 [-0.0001, +0.0006], TM -0.0046 [-0.0112, +0.0014], pLDDT -0.0006, docking 24/44 both arms.
+# Ragged 507 smoke clean (0.1051 A prior, deterministic CIF 6ccd454e8eeb5db5). dit_cond_b8_lofi stays off.
 # dit_fc12g_fpu (graded alone as S8, 2026-12-20): runs fc12g_b2a_8x12 with FC12G_MUL_FPU=1 instead of
 # FC12G_EXACT_PARTIALS=1 (dit_mcast.py:303; overrides dit_fc12g_f32). Acts only on 481..512 tokens. Not bit-exact.
 # 44-fold BH normal grade on set512 (11 cropped 512-token complexes x seeds 101-104 + l512, 5 samples,
