@@ -1212,7 +1212,7 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
            "trimul_t2pk", "trimul_ln_fused", "ef2_dev_pair_state", "ef2_dev_lm_dropout", "ef2_diff_fuse", "ef2_atom_rms_adaln", "ef2_fast_edm",
            "ef2_bh_knobs", "ef2_rope_lofi", "ef2_atom_gather_emb", "ef2_swa_mmgate", "ef2_step_rm", "ef2_atom_sparse_bmm", "ef2_atom_a2t_relu",
            "ef2_dit_trans_lofi", "ef2_dit_attn_lofi", "ef2_atom_lofi",
-           "trimul_bres_lofi", "trimul_t2_lofi", "t2_lofi", "t2_ln_nogb", "t2_retile_batch", "t2_sbw4",
+           "trimul_bres_lofi", "trimul_t2_lofi", "t2_lofi", "t2_ln_nogb", "t2_retile_batch", "t2_sbw4", "trimul_t2_xcm8",
            "trimul_t1_lofi", "t1_ln_nogb", "trimul_t1_xn8", "trimul_t1_wpair", "trimul_t1_gwrp4", "rfd4_pair_init", "opm_fused", "opm_fused_chunked", "opm_prologue", "atom_dit_fuse", "atom_sdpa_frame")
 # Named but in no shared mode set until their fold grade puts them in one. ESMFold2's own --fast set
 # (esmfold2_runtime.LEVERS_FAST) names trimul_b8in and the ef2_* switches, graded on ESMFold2's fold. AF2 names
@@ -1260,7 +1260,7 @@ UNGRADED_LEVERS = frozenset({"trimul_t2pk", "trimul_ln_fused", "trimul_skip_ones
                              "dit_cond_l1", "dit_act_l1", "pair_ln", "pair_ln_hm", "apb_qkvf_bf16", "dit_w8", "dit_qkvf_h2",
                              "dit_ew_f32", "dit_sparse_a2t", "dit_cond_sh8", "atom_trans_gres", "pair_trans_pb", "pair_trans_pb_lofi",
                              "diff_lanes", "dit_sig_bf16", "dit_sig_cons", "dit_gres_m2", "dit_gres_96", "dit_fc12g_b2a_96", "dit_fc12g_f32", "dit_fc12g_fpu", "dit_lofi", "dit_act_l1_tok", "dit_cond_l1_b1", "dit_cond_b8_lofi", "dit_qkvg_104", "dit_lp_w8",
-                             "tok_exact_clean", "tok_adaln_packed", "tok_qkv_packed", "tok_qkvg_packed", "tok_adaln_w8", "tok_mm2d", "tok_min_mm", "tok_min_mm_f16", "tok_mm_wide", "tok_attn_mask_fused", "tok_rms_adaln", "tok_rms_adaln_packed", "tok_cond_bcast", "tok_out_mm_gres", "tok_adaln_node_norm", "tok_fc_mm_gate", "opm_fused", "opm_fused_chunked", "opm_prologue", "atom_dit_fuse", "atom_sdpa_frame"})
+                             "tok_exact_clean", "tok_adaln_packed", "tok_qkv_packed", "tok_qkvg_packed", "tok_adaln_w8", "tok_mm2d", "tok_min_mm", "tok_min_mm_f16", "tok_mm_wide", "tok_attn_mask_fused", "tok_rms_adaln", "tok_rms_adaln_packed", "tok_cond_bcast", "tok_out_mm_gres", "tok_adaln_node_norm", "tok_fc_mm_gate", "opm_fused", "opm_fused_chunked", "opm_prologue", "atom_dit_fuse", "atom_sdpa_frame", "trimul_t2_xcm8"})
 # trimul_gin is fast-only. Fast grade (fast vs fast+trimul_gin, Wormhole, 9DBP/9W89/9W8A, 21 paired folds)
 # PASS: docking 5/21 -> 9/21, every CI covers 0 or sits on the better side. Normal grade against stack6
 # (23 paired folds) FAIL on dockq, lddt_ca and irmsd. The loss is two 9W8A cold folds, where stack6 lands
@@ -12680,8 +12680,13 @@ class TriangleMultiplication(Module):
             return back_mc, one_pass, into
 
         def x8(out_mc):
-            # Whether the contraction writes x as bfp8: RFD4's batch under `pair_x8`, or one fold under `trimul_x8`
-            # where the one-pass move back takes x into a bf16 pair (never T2CM, which reads bf16 only).
+            # Whether the contraction writes x as bfp8: RFD4's batch under `pair_x8`, one fold under `trimul_x8`
+            # where the one-pass move back takes x into a bf16 pair, or directly into T2CM under `trimul_t2_xcm8`.
+            if (cm_on and batch == 1 and not af2 and not cm16 and lever("trimul_t2_xcm8")
+                    and not host_acc and not keep_chunks and out_mc == ttnn.DRAM_MEMORY_CONFIG
+                    and not ops.taping() and int(self._hidden) % 32 == 0 and g_out_fused is not None
+                    and _trimul_tail.t2cm_fit(self.out_p_weight, False, 0, 0, xcm8=True) is None):
+                return True
             return _reblock.back_x8_ok(out_mc, batch) and (batch > 1 or (
                 not cm_on and large_seq and _TRIMUL_BACK_INTO and not _TRIMUL_RAW_CHANNEL_MOVES and not host_acc
                 and not keep_chunks))
@@ -13133,6 +13138,7 @@ class TriangleMultiplication(Module):
                             a_chunk, b_chunk,
                             compute_kernel_config=_trimul_bres_ckc(self.compute_kernel_config),
                             transpose_a=defer_a, transpose_b=defer_b, b8=lever("trimul_bres_b8"),
+                            abl=getattr(_bmm_res, "FORCE_ABL", 0),
                             tail_split=getattr(_bmm_res, "DRAM_TAIL_SPLIT", 1),
                             rot=cm_rot, out_dtype=ttnn.bfloat8_b if x8(out_mc) else ttnn.bfloat16,
                             res_a=bool(getattr(_bmm_res, "FORCE_RES_A", False)))

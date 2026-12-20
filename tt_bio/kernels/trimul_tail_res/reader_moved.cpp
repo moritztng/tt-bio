@@ -51,6 +51,9 @@
 #ifndef T2_RD_GZ
 #define T2_RD_GZ 0
 #endif
+#ifndef T2_XCM8
+#define T2_XCM8 0
+#endif
 
 void kernel_main() {
     constexpr uint32_t Kt = get_compile_time_arg_val(0);
@@ -95,7 +98,13 @@ void kernel_main() {
     constexpr uint32_t NBIAS = (EXTRA & 1) + ((EXTRA >> 1) & 1);
     constexpr uint32_t TILE_BYTES = 2048, FACE_BYTES = 512, FACE_ROW_BYTES = 32;
     constexpr uint32_t PART_ROW_BYTES = R * FACE_ROW_BYTES;
+#if T2_XCM8
+    static_assert((P == 1 || P == 2) && Cp == 0, "T2_XCM8 requires P in {1, 2} and Cp == 0");
+    constexpr uint32_t TB8 = 1088, EB8 = 64, FB8 = 256, RB8 = 16;
+    constexpr uint32_t STAGE_TILE = (P == 1) ? TB8 : (TB8 / 2);
+#else
     constexpr uint32_t STAGE_TILE = 2 * PART_ROW_BYTES;
+#endif
 
     generate_reduce_scaler(cb_scaler, SCALER);
     {
@@ -164,7 +173,18 @@ void kernel_main() {
         uint32_t slot = (it * St + jt + c0) % StSt;
         uint32_t dst = dst_base + c0 * STAGE_TILE;
         for (uint32_t c = c0; c < c1; ++c) {
-            const uint64_t a = sx.get_noc_addr(T2_ROT ? c * StSt + slot : page, off);
+            const uint32_t pg = T2_ROT ? c * StSt + slot : page;
+#if T2_XCM8
+            if constexpr (T2_DMABL & 2) {
+                (void)pg;
+            } else if constexpr (P == 1) {
+                noc_async_read(sx.get_noc_addr(pg, 0), dst, TB8);
+            } else {
+                noc_async_read(sx.get_noc_addr(pg, part * 32), dst, 32);
+                noc_async_read(sx.get_noc_addr(pg, EB8 + part * 2 * FB8), dst + 32, 2 * FB8);
+            }
+#else
+            const uint64_t a = sx.get_noc_addr(pg, off);
             if constexpr (T2_DMABL & 2) {
                 (void)a;
             } else if constexpr (P == 1) {
@@ -175,6 +195,7 @@ void kernel_main() {
                 noc_async_read(a, dst, PART_ROW_BYTES);
                 noc_async_read(a + FACE_BYTES, dst + PART_ROW_BYTES, PART_ROW_BYTES);
             }
+#endif
             page = T2_SSTR ? (page + T2_SSTR) % (Clt * 32 * StSt) : page + StSt;
             slot = slot + 1 == StSt ? 0 : slot + 1;
             dst += STAGE_TILE;
@@ -229,6 +250,35 @@ void kernel_main() {
                 noc_async_read_barrier();
                 cb_push_back(cb_prev, Cp);
             }
+#if T2_XCM8
+            noc_async_read_one_packet_set_state(stage_noc, RB8);
+            if constexpr (T2_GROW) cb_reserve_back(cb_in, Clt);
+            const uint32_t row0 = get_write_ptr(cb_in);
+            const uint32_t src_r = (P == 1) ? (il % 16) : il;
+            const uint32_t e_off = (P == 1) ? ((il / 16) * 32 + src_r) : src_r;
+            const uint32_t m_off = (P == 1) ? (EB8 + (il / 16) * 2 * FB8 + src_r * RB8) : (32 + src_r * RB8);
+            for (uint32_t ct = 0; ct < Clt; ++ct) {
+                if constexpr (!T2_GROW) cb_reserve_back(cb_in, 1);
+                const uint32_t d = T2_GROW ? row0 + ct * TB8 : get_write_ptr(cb_in);
+                volatile tt_l1_ptr uint8_t* de = reinterpret_cast<volatile tt_l1_ptr uint8_t*>(d);
+                uint32_t s = stage + ct * 32 * STAGE_TILE;
+                for (uint32_t c = 0; c < ((T2_DMABL & 1) ? 0 : 32); ++c) {
+                    const uint32_t fL = (c / 16) * 2;
+                    const uint32_t r_out = c % 16;
+                    const volatile tt_l1_ptr uint8_t* se = reinterpret_cast<const volatile tt_l1_ptr uint8_t*>(s + e_off);
+                    de[fL * 16 + r_out] = se[0];
+                    de[(fL + 1) * 16 + r_out] = se[16];
+                    const uint32_t dm = d + EB8 + fL * FB8 + r_out * RB8;
+                    noc_async_read_one_packet_with_state(s + m_off, dm);
+                    noc_async_read_one_packet_with_state(s + m_off + FB8, dm + FB8);
+                    s += STAGE_TILE;
+                }
+                if constexpr (!T2_GROW) {
+                    noc_async_read_barrier();
+                    cb_push_back(cb_in, 1);
+                }
+            }
+#else
             noc_async_read_one_packet_set_state(stage_noc, FACE_ROW_BYTES);
             if constexpr (T2_GROW) cb_reserve_back(cb_in, Clt);
             const uint32_t row0 = get_write_ptr(cb_in);
@@ -250,6 +300,7 @@ void kernel_main() {
                     cb_push_back(cb_in, 1);
                 }
             }
+#endif
             if constexpr (T2_GROW) {
                 noc_async_read_barrier();
                 cb_push_back(cb_in, Clt);
@@ -285,7 +336,18 @@ void kernel_main() {
                 }
             }
             for (uint32_t c = 0; c < (T2_SBIG ? 0 : Clt * 32); ++c) {
-                const uint64_t a = sx.get_noc_addr(T2_ROT ? c * StSt + slot : page, off);
+                const uint32_t pg = T2_ROT ? c * StSt + slot : page;
+#if T2_XCM8
+                if constexpr (T2_DMABL & 2) {
+                    (void)pg;
+                } else if constexpr (P == 1) {
+                    noc_async_read(sx.get_noc_addr(pg, 0), dst, TB8);
+                } else {
+                    noc_async_read(sx.get_noc_addr(pg, part * 32), dst, 32);
+                    noc_async_read(sx.get_noc_addr(pg, EB8 + part * 2 * FB8), dst + 32, 2 * FB8);
+                }
+#else
+                const uint64_t a = sx.get_noc_addr(pg, off);
                 if constexpr (T2_DMABL & 2) {
                     (void)a;
                 } else if constexpr (P == 1) {
@@ -296,6 +358,7 @@ void kernel_main() {
                     noc_async_read(a, dst, PART_ROW_BYTES);
                     noc_async_read(a + FACE_BYTES, dst + PART_ROW_BYTES, PART_ROW_BYTES);
                 }
+#endif
                 page = T2_SSTR ? (page + T2_SSTR) % (Clt * 32 * StSt) : page + StSt;
                 slot = slot + 1 == StSt ? 0 : slot + 1;
                 dst += STAGE_TILE;
@@ -312,6 +375,35 @@ void kernel_main() {
                 noc_async_read_barrier();
                 cb_push_back(cb_prev, Cp);
             }
+#if T2_XCM8
+            noc_async_read_one_packet_set_state(stage_noc, RB8);
+            if constexpr (T2_GROW) cb_reserve_back(cb_in, Clt);
+            const uint32_t row0 = get_write_ptr(cb_in);
+            const uint32_t src_r = (P == 1) ? (il % 16) : il;
+            const uint32_t e_off = (P == 1) ? ((il / 16) * 32 + src_r) : src_r;
+            const uint32_t m_off = (P == 1) ? (EB8 + (il / 16) * 2 * FB8 + src_r * RB8) : (32 + src_r * RB8);
+            for (uint32_t ct = 0; ct < Clt; ++ct) {
+                if constexpr (!T2_GROW) cb_reserve_back(cb_in, 1);
+                const uint32_t d = T2_GROW ? row0 + ct * TB8 : get_write_ptr(cb_in);
+                volatile tt_l1_ptr uint8_t* de = reinterpret_cast<volatile tt_l1_ptr uint8_t*>(d);
+                uint32_t s = stage + ct * 32 * STAGE_TILE;
+                for (uint32_t c = 0; c < ((T2_DMABL & 1) ? 0 : 32); ++c) {
+                    const uint32_t fL = (c / 16) * 2;
+                    const uint32_t r_out = c % 16;
+                    const volatile tt_l1_ptr uint8_t* se = reinterpret_cast<const volatile tt_l1_ptr uint8_t*>(s + e_off);
+                    de[fL * 16 + r_out] = se[0];
+                    de[(fL + 1) * 16 + r_out] = se[16];
+                    const uint32_t dm = d + EB8 + fL * FB8 + r_out * RB8;
+                    noc_async_read_one_packet_with_state(s + m_off, dm);
+                    noc_async_read_one_packet_with_state(s + m_off + FB8, dm + FB8);
+                    s += STAGE_TILE;
+                }
+                if constexpr (!T2_GROW) {
+                    noc_async_read_barrier();
+                    cb_push_back(cb_in, 1);
+                }
+            }
+#else
             noc_async_read_one_packet_set_state(stage_noc, FACE_ROW_BYTES);
             if constexpr (T2_GROW) cb_reserve_back(cb_in, Clt);
             const uint32_t row0 = get_write_ptr(cb_in);
@@ -335,6 +427,7 @@ void kernel_main() {
                     cb_push_back(cb_in, 1);
                 }
             }
+#endif
             if constexpr (T2_GROW) {
                 noc_async_read_barrier();
                 cb_push_back(cb_in, Clt);
