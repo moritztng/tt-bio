@@ -63,11 +63,18 @@
 #ifndef LN_ONEPASS
 #define LN_ONEPASS 0
 #endif
+// LN_FUSE_RSTD (opt-in, requires LN_MMRED=1 and LN_EPS_BITS): fuse var reduction and rstd = rsqrt(var + eps)
+// into one tile_regs acquire, skipping C::var pack/wait/reconfig. Safe for shifted means. Default 0.
+#ifndef LN_FUSE_RSTD
+#define LN_FUSE_RSTD 0
+#endif
 #if LN_ONEPASS
 #include "api/compute/copy_dest_values.h"
 #include "api/compute/eltwise_binary_sfpu.h"
-#include "api/compute/eltwise_unary/binop_with_scalar.h"
 #include "api/compute/eltwise_unary/relu.h"
+#endif
+#if LN_ONEPASS || LN_FUSE_RSTD
+#include "api/compute/eltwise_unary/binop_with_scalar.h"
 #endif
 
 // LN_FIDELITY: the math fidelity of the prologue's multiplies and row reductions (default the kernel's own, so every
@@ -302,12 +309,40 @@ ALWI void row_stats() {
         pack_tile(0, C::tmp);
         tile_regs_release();
         cb_push_back(C::tmp, 1);
+#if LN_FUSE_RSTD && LN_MMRED
+        reconfig_data_format(C::scaler, C::tmp);
+        pack_reconfig_data_format(C::rstd);
+        cb_wait_front(C::tmp, 1);
+        cb_reserve_back(C::rstd, 1);
+        tile_regs_acquire();
+        UNPACK((llk_unpack_AB_matmul_init(C::tmp, C::scaler, 0)));
+        MATH((llk_math_matmul_init<LN_RFID, MM_THROTTLE>(C::tmp, C::scaler, 0)));
+        UNPACK((llk_unpack_AB_matmul(C::tmp, C::scaler, 0, 0)));
+        MATH((llk_math_matmul<LN_RFID, MM_THROTTLE>(0)));
+        binop_with_scalar_tile_init();
+        add_unary_tile(0, LN_EPS_BITS);
+        rsqrt_tile_init();
+        rsqrt_tile(0);
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_tile(0, C::rstd);
+        tile_regs_release();
+        cb_push_back(C::rstd, 1);
+        cb_pop_front(C::tmp, 1);
+        cb_wait_front(C::rstd, 1);
+    } else {
+        stage<C, MUL, LN_BLK>(C::xc, C::xc, C::tmp);              // xc^2
+        row_mean<C>(C::tmp, C::var, true);                // var (biased, as layer_norm)
+        rstd<C>();                                        // rstd = rsqrt(var + eps)
+    }
+#else
         row_mean_1<C>(C::tmp, C::var);
     } else {
         stage<C, MUL, LN_BLK>(C::xc, C::xc, C::tmp);              // xc^2
         row_mean<C>(C::tmp, C::var, true);                // var (biased, as layer_norm)
     }
     rstd<C>();                                            // rstd = rsqrt(var + eps)
+#endif
 }
 
 // Kt tiles at the front of C::x (popped unless KEEP_X: the caller reads the raw row again and pops it) -> pack(i)
