@@ -669,6 +669,7 @@ def test_opendde_bh_arms_trimul_t1_wstream_and_reaches_c512(monkeypatch):
     monkeypatch.setattr(_Fake, "device", lambda self: None, raising=False)
     monkeypatch.setattr(_Fake, "buffer_address", lambda self: id(self), raising=False)
     monkeypatch.setattr(ttnn, "allocate_tensor_on_device", lambda shape, *a: _Fake(shape))
+    monkeypatch.setattr(ttnn, "deallocate", lambda *a, **kw: None)
     monkeypatch.setattr(ttnn, "ProgramDescriptor", SimpleNamespace)
     launches = []
     monkeypatch.setattr(ttnn, "generic_op", lambda tensors, program: launches.append(program))
