@@ -145,6 +145,8 @@ ALL_ARMS = [
     ("gwr_p4_qo2",      {"T1_GATH_WR": 1, "T1_PAIR4": 1, "T1_Q_ORDER": 2}),
     ("gwr_p4_qo4",      {"T1_GATH_WR": 1, "T1_PAIR4": 1, "T1_Q_ORDER": 4}),
     ("gwr2_wt_pp5_z1",  {"T1_GATH_WR": 2, "T1_PAIR4": 1, "T1_WPAIR_TRID": 1, "T1_GOUT_FL": 5, "T1_ZIL": 1}),
+    ("gwr3_p4",         {"T1_GATH_WR": 3, "T1_PAIR4": 1}),
+    ("gwr3_p4_wt_pp5",  {"T1_GATH_WR": 3, "T1_PAIR4": 1, "T1_WPAIR_TRID": 1, "T1_GOUT_FL": 5}),
     ("gwr_p4_wop",      {"T1_GATH_WR": 1, "T1_PAIR4": 1, "T1_WPAIR_TRID": 1, "T1_WPAIR_OP": 1}),
     ("gwr_p4_abl_wr",   {"T1_GATH_WR": 1, "T1_PAIR4": 1, "T1_ABL": 64}),
     ("gwr_p4_abl_zrd",  {"T1_GATH_WR": 1, "T1_PAIR4": 1, "T1_ABL": 16}),

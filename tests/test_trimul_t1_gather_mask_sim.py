@@ -222,11 +222,13 @@ int main() {
     ["-DT1_PAIR4=1", "-DT1_WPAIR_OP=2"],
     ["-DT1_GATH_WR=1"],
     ["-DT1_GATH_WR=2"],
+    ["-DT1_GATH_WR=3"],
     ["-DT1_WPAIR_TRID=1"],
     ["-DT1_GATH_WR=1", "-DT1_PAIR4=1", "-DT1_GOUT_FL=1"],
     ["-DT1_GATH_WR=1", "-DT1_PAIR4=1", "-DT1_GOUT_FL=4"],
     ["-DT1_GATH_WR=2", "-DT1_PAIR4=1", "-DT1_WPAIR_TRID=1", "-DT1_GOUT_FL=5"],
     ["-DT1_GATH_WR=2", "-DT1_PAIR4=1", "-DT1_WPAIR_TRID=1", "-DT1_WPAIR_OP=1", "-DT1_GOUT_FL=5"],
+    ["-DT1_GATH_WR=3", "-DT1_PAIR4=1", "-DT1_WPAIR_TRID=1", "-DT1_GOUT_FL=5"],
 ])
 @pytest.mark.skipif(shutil.which("g++") is None, reason="needs a host g++")
 def test_masked_gather_is_the_plain_gather_with_the_masks_zeros(tmp_path, extra_defs):
