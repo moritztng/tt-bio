@@ -208,8 +208,17 @@ def interleave_w3_8x12(w_gt, w_sw, w_ab):
     return torch.stack([g, s, a], dim=3).reshape(K, 3 * N).contiguous()
 
 
+def interleave_w2_8x12(w_la: torch.Tensor, w_lb: torch.Tensor) -> torch.Tensor:
+    """Interleave 2-branch SwiGLU [K, 1536] weights across 12 N-cols x 2 sub-cols x 64 cols for FC12G_TWO_PROD."""
+    K, N = w_la.shape
+    a = w_la.reshape(K, 12, 2, 64)
+    b = w_lb.reshape(K, 12, 2, 64)
+    return torch.stack([a, b], dim=3).reshape(K, 2 * N).contiguous()
+
+
 def fc12g_b2a_8x12(a, w3_12, w_ba, gate, resid, ckc, *, memory_config=None,
-                   exact_partials=True, sig_gate=False, mul_fpu=False, sig_bf16=False):
+                   exact_partials=True, sig_gate=False, mul_fpu=False, sig_bf16=False,
+                   two_prod=False):
     """Zero-RTA 96-core 8x12 fused L1-resident transition (1-hop Ring All-Gather + pipelined blk=0):
     `out = resid + gate * ((silu(a @ w_gt) * (a @ w_sw) * (a @ w_ab)) @ w_ba)`.
     Returns None if the shape/grid/window/dtype is not eligible.
@@ -229,12 +238,15 @@ def fc12g_b2a_8x12(a, w3_12, w_ba, gate, resid, ckc, *, memory_config=None,
     Kt1 = a_sh[-1] // TILE_HW
     Nt1_tot = int(w3_12.padded_shape[-1]) // TILE_HW
     Nt2 = int(w_ba.padded_shape[-1]) // TILE_HW
-    if (Mt != 16 or Kt1 != 24 or Nt1_tot != 144 or Nt2 != 24
+    nt1_expect = 96 if two_prod else 144
+    m_ok = (Mt >= 16 and Mt % 16 == 0) if two_prod else (Mt == 16)
+    if (not m_ok or Kt1 != 24 or Nt1_tot != nt1_expect or Nt2 != 24
             or a.layout != ttnn.TILE_LAYOUT or resid.layout != ttnn.TILE_LAYOUT
             or a.dtype != ttnn.bfloat16 or resid.dtype != ttnn.bfloat16
             or list(resid.padded_shape)[:-1] != a_sh[:-1] or int(resid.padded_shape[-1]) != 768):
         STATS_FUSED[1] += 1
         return None
+    m_chunks = Mt // 16
 
     win = mm_gres.gate_window(gate, Mt)
     fid, approx, fp32, dst_full = ckc_args(ckc)
@@ -257,7 +269,7 @@ def fc12g_b2a_8x12(a, w3_12, w_ba, gate, resid, ckc, *, memory_config=None,
     from tt_bio.tenstorrent import device_generation
     gen = device_generation()
     key = (
-        gen, id(dev), gx, gy, g_stride, bool(exact_partials), bool(sig_gate), bool(mul_fpu), bool(sig_bf16),
+        gen, id(dev), gx, gy, m_chunks, g_stride, bool(exact_partials), bool(sig_gate), bool(mul_fpu), bool(sig_bf16), bool(two_prod),
         a.dtype, w3_12.dtype, w_ba.dtype, gate_t.dtype, resid.dtype, out.dtype,
         a.memory_config().buffer_type, w3_12.memory_config().buffer_type, w_ba.memory_config().buffer_type,
         gate_t.memory_config().buffer_type, resid.memory_config().buffer_type, out.memory_config().buffer_type,
@@ -278,7 +290,7 @@ def fc12g_b2a_8x12(a, w3_12, w_ba, gate, resid, ckc, *, memory_config=None,
 
         cbs = [
             _cb(0, all_crs, a.dtype, a_ts, 48 * a_ts),          # cb_a (96 KB)
-            _cb(1, all_crs, w3_12.dtype, w1_ts, 96 * w1_ts),    # cb_w1 (db=2 x 48t = 104 KB)
+            _cb(1, all_crs, w3_12.dtype, w1_ts, (192 if m_chunks > 1 else 96) * w1_ts),  # cb_w1 (resident 192t for m_chunks>1)
             _cb(2, all_crs, a.dtype, a_ts, 8 * a_ts),           # cb_gate1 (16 KB)
             _cb(3, all_crs, a.dtype, a_ts, 8 * a_ts),           # cb_b_local (16 KB)
             _cb(4, all_crs, a.dtype, a_ts, 96 * a_ts),          # cb_b_mcast (12 x 8t = 192 KB)
@@ -301,9 +313,19 @@ def fc12g_b2a_8x12(a, w3_12, w_ba, gate, resid, ckc, *, memory_config=None,
         ta_o = list(ttnn.TensorAccessorArgs(out).get_compile_time_args())
 
         r_ct = [24, 8, 3, 24, g_stride, w_band] + phys_x + phys_y + ta_a + ta_g + ta_r
-        w_ct = [24, 8, 3, 144, 24, w_band] + phys_x + phys_y + ta_w1 + ta_w2 + ta_o
+        w_ct = [24, 8, 3, nt1_expect, 24, w_band] + phys_x + phys_y + ta_w1 + ta_w2 + ta_o
         c_ct = [8, 3]
+        r_defs = []
         c_defs = []
+        w_defs = []
+        if m_chunks > 1:
+            mc_def = ("FC12G_M_CHUNKS", str(m_chunks))
+            r_defs.append(mc_def)
+            w_defs.append(mc_def)
+            c_defs.append(mc_def)
+        if two_prod:
+            c_defs.append(("FC12G_TWO_PROD", "1"))
+            w_defs.append(("FC12G_TWO_PROD", "1"))
         if exact_partials and not mul_fpu:
             c_defs.append(("FC12G_EXACT_PARTIALS", "1"))
         if sig_gate:
@@ -314,12 +336,12 @@ def fc12g_b2a_8x12(a, w3_12, w_ba, gate, resid, ckc, *, memory_config=None,
             c_defs.append(("FC12G_MUL_FPU", "1"))
 
         k_r = ttnn.KernelDescriptor(
-            kernel_source=K_FC12G_B2A_R, core_ranges=all_crs, compile_time_args=r_ct,
+            kernel_source=K_FC12G_B2A_R, core_ranges=all_crs, compile_time_args=r_ct, defines=r_defs,
             common_runtime_args=[a.buffer_address(), gate_t.buffer_address(), resid.buffer_address(), g_page0],
             config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.NOC_1),
         )
         k_w = ttnn.KernelDescriptor(
-            kernel_source=K_FC12G_B2A_W, core_ranges=all_crs, compile_time_args=w_ct,
+            kernel_source=K_FC12G_B2A_W, core_ranges=all_crs, compile_time_args=w_ct, defines=w_defs,
             common_runtime_args=[w3_12.buffer_address(), w_ba.buffer_address(), out.buffer_address()],
             config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_0),
         )
@@ -350,6 +372,7 @@ def qkvg_104(
     *,
     kb_acc: int = 24,
     ovlp_out: bool = True,
+    memory_config=None,
 ):
     """Zero-RTA fused `qkv + gate_proj` on 8x13=104 cores (11x10) or 8x16=128 cores (13x10).
 
@@ -361,9 +384,17 @@ def qkvg_104(
     dev = x.device()
     gs = dev.compute_with_storage_grid_size()
     gx, gy = int(gs.x), int(gs.y)
+    x_sh = tuple(int(d) for d in x.shape)
+    x_pad = tuple(int(d) for d in x.padded_shape)
+    m_tot = 1
+    for d in x_pad[:-1]:
+        m_tot *= d
+    Mt = m_tot // TILE_HW
+    m_chunks = Mt // 16 if (Mt >= 16 and Mt % 16 == 0) else 0
     if (
         gx < 11 or gy < 10
-        or tuple(int(d) for d in x.shape) != (1, 512, 768)
+        or m_chunks < 1 or m_chunks > 8
+        or x_pad[-1] != 768
         or tuple(int(d) for d in wq.shape) != (768, 3072)
         or tuple(int(d) for d in wg.shape) != (768, 1024)
         or int(bq.shape[-1]) != 3072
@@ -381,9 +412,12 @@ def qkvg_104(
         STATS_QKVG[1] += 1
         return None
 
-    L1 = ttnn.L1_MEMORY_CONFIG
-    oq = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 512, 3072]), ttnn.bfloat16, ttnn.TILE_LAYOUT, dev, L1)
-    og = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 512, 1024]), ttnn.bfloat16, ttnn.TILE_LAYOUT, dev, L1)
+    mc_out = (ttnn.L1_MEMORY_CONFIG if m_chunks == 1 else ttnn.DRAM_MEMORY_CONFIG) if memory_config is None else memory_config
+    if mc_out.memory_layout != ttnn.TensorMemoryLayout.INTERLEAVED:
+        STATS_QKVG[1] += 1
+        return None
+    oq = ttnn.allocate_tensor_on_device(ttnn.Shape(list(x_sh[:-1]) + [3072]), ttnn.bfloat16, ttnn.TILE_LAYOUT, dev, mc_out)
+    og = ttnn.allocate_tensor_on_device(ttnn.Shape(list(x_sh[:-1]) + [1024]), ttnn.bfloat16, ttnn.TILE_LAYOUT, dev, mc_out)
 
     from tt_bio.tenstorrent import device_generation, CAPTURING
     gen = device_generation()
@@ -401,9 +435,10 @@ def qkvg_104(
             _QKVG_BQ_B8_CACHE[bk] = bq_b8
         bq = bq_b8
     key = (
-        gen, id(dev), gx, gy, bool(ovlp_out),
+        gen, id(dev), gx, gy, m_chunks, bool(ovlp_out),
         x.memory_config().buffer_type, bq.memory_config().buffer_type,
         wq.memory_config().buffer_type, wg.memory_config().buffer_type,
+        mc_out.buffer_type,
         fid, approx, fp32, dst_full,
     )
     prog = _QKVG_104_CACHE.get(key)
@@ -448,12 +483,13 @@ def qkvg_104(
         o_ts = tile_bytes(oq.dtype)
         n_sub_max = n_stride // 2
 
+        out_slots = max(n_sub_max, 2 * m_chunks) if m_chunks > 1 else n_sub_max
         cbs = [
-            _cb(0, all_crs, x.dtype, a_ts, 48 * a_ts),
+            _cb(0, all_crs, x.dtype, a_ts, 48 * m_chunks * a_ts),
             _cb(1, all_crs, wq.dtype, w_ts, 48 * w_ts),
             _cb(2, all_crs, bq.dtype, b_ts, n_stride * b_ts),
             _cb(3, all_crs, wq.dtype, w_ts, 48 * w_ts),
-            _cb(4, all_crs, oq.dtype, o_ts, n_sub_max * 4 * o_ts),
+            _cb(4, all_crs, oq.dtype, o_ts, out_slots * 4 * o_ts),
             _cb(5, all_crs, ttnn.bfloat16, a_ts, 2 * a_ts),
         ]
         sems = [ttnn.SemaphoreDescriptor(id=i, core_ranges=all_crs, initial_value=0) for i in range(7)]
@@ -468,13 +504,14 @@ def qkvg_104(
         r_ct = [24, 8, 3, 96, n_stride, w_band, c_grid, 128] + phys_x + phys_y + ta_a + ta_b
         w_ct = [24, 8, 3, 96, 32, n_stride, w_band, c_grid, 128, 1 if ovlp_out else 0] + phys_x + phys_y + ta_wq + ta_wg + ta_oq + ta_og
 
+        q_defs = [("QKVG_M_CHUNKS", str(m_chunks))] if m_chunks > 1 else []
         k_r = ttnn.KernelDescriptor(
-            kernel_source=K_QKVG_104_R, core_ranges=all_crs, compile_time_args=r_ct,
+            kernel_source=K_QKVG_104_R, core_ranges=all_crs, compile_time_args=r_ct, defines=q_defs,
             common_runtime_args=[x.buffer_address(), bq.buffer_address()],
             config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.NOC_1),
         )
         k_w = ttnn.KernelDescriptor(
-            kernel_source=K_QKVG_104_W, core_ranges=all_crs, compile_time_args=w_ct,
+            kernel_source=K_QKVG_104_W, core_ranges=all_crs, compile_time_args=w_ct, defines=q_defs,
             common_runtime_args=[wq.buffer_address(), wg.buffer_address(), oq.buffer_address(), og.buffer_address()],
             config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_0),
         )
@@ -484,7 +521,7 @@ def qkvg_104(
         k_cs = [
             ttnn.KernelDescriptor(
                 kernel_source=K_QKVG_104_C, core_ranges=crs,
-                compile_time_args=[24, 8, 3, 96, ns0, nsub, nq],
+                compile_time_args=[24, 8, 3, 96, ns0, nsub, nq], defines=q_defs,
                 config=c_cfg,
             )
             for crs, ns0, nsub, nq in c_groups

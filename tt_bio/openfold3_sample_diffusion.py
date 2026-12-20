@@ -429,13 +429,21 @@ class OF3SampleDiffusion:
         # columns to 32.
         host = lambda x, dt=f32: ttnn.from_torch(x.float().contiguous(), layout=ttnn.TILE_LAYOUT,
                                                  dtype=dt)
-        sc = [edm_step_scalars(float(t_list[i]), float(c_tau_list[i]), sd, step_scale)
-              for i in range(T)]
-        pre_sc = [[host(torch.tensor(v, dtype=torch.float64).reshape(1, 1, 1)) for v in row]
-                  for row in sc]
-        pre_emb = [host(fourier_noise_emb(float(t_list[i]), sd, self.fourier_w,
-                                          self.fourier_b).reshape(1, 1, 256), act)
-                   for i in range(T)]
+        sched_key = (T, float(sd), float(step_scale), act,
+                     tuple(float(x) for x in t_list), tuple(float(x) for x in c_tau_list))
+        sched_cache = self.__dict__.setdefault("_edm_sched_cache", {})
+        cached_sched = sched_cache.get(sched_key)
+        if cached_sched is None:
+            sc = [edm_step_scalars(float(t_list[i]), float(c_tau_list[i]), sd, step_scale)
+                  for i in range(T)]
+            pre_sc = [[host(torch.tensor(v, dtype=torch.float64).reshape(1, 1, 1)) for v in row]
+                      for row in sc]
+            pre_emb = [host(fourier_noise_emb(float(t_list[i]), sd, self.fourier_w,
+                                              self.fourier_b).reshape(1, 1, 256), act)
+                       for i in range(T)]
+            sched_cache[sched_key] = (pre_sc, pre_emb)
+        else:
+            pre_sc, pre_emb = cached_sched
         pre_smp = [[(host(rots_list[k][i].float().t().reshape(1, 3, 3)),
                      host(trans_list[k][i].float().reshape(1, 1, 3)),
                      ttnn.from_torch(self._pad_atoms_host(noise_list[k][i].float(), n_atom, NP)
@@ -545,6 +553,206 @@ class OF3SampleDiffusion:
             for y in [m_dev, mrow_dev, st_emb, *xl_bufs, *st_sc,
                       *(x for st in st_smp for x in st)]:
                 ttnn.deallocate(y)
+        return out
+
+    def pack_rollout_many_steps(self, rots_list, trans_list, noise_list, n_atoms, NP):
+        B = len(rots_list)
+        T = len(rots_list[0])
+        f32 = ttnn.float32
+        host = lambda x: ttnn.from_torch(x.float().contiguous(), layout=ttnn.TILE_LAYOUT, dtype=f32)
+        pre_smp = []
+        for i in range(T):
+            rt_B = torch.stack([rots_list[k][i].float().t() for k in range(B)], dim=0)
+            tr_B = torch.stack([trans_list[k][i].float().reshape(1, 3) for k in range(B)], dim=0)
+            nz_B = torch.cat([self._pad_atoms_host(noise_list[k][i].float(), n_atoms[k], NP)
+                              for k in range(B)], dim=0).reshape(B, NP // 32, 96).contiguous()
+            pre_smp.append((host(rt_B), host(tr_B),
+                            ttnn.from_torch(nz_B, layout=ttnn.ROW_MAJOR_LAYOUT, dtype=f32)))
+        return pre_smp
+
+    def rollout_many(self, xl_inits, atom_masks_host, si_trunks, si_inputs, zij_pads,
+                     cl_pads, plms, amcs, idxs_host, kidx_list, valid_list, mb_list,
+                     means_host, tok_masks, tok_pads, tok_col_pads,
+                     n_atoms, NP, nb, n_token, n_tok_pad,
+                     rots_list, trans_list, noise_list, t_list, c_tau_list,
+                     step_scale, progress_fn=None, pre_smp=None, kidx_host=None):
+        """Batched cross-fold rollout: B distinct folds in ONE traced [B, NP, 3] edm_device loop.
+
+        All B folds share `(n_token, n_tok_pad, NP, nb)` and step schedule, while each fold keeps
+        its own `n_atom`, masks, trunk conditioning, atom-to-token maps, and RNG draws. Returns a
+        list of B host fp32 [n_atoms[k], 3] coordinate tensors."""
+        B = len(xl_inits)
+        T = len(t_list)
+        dev, f32, act = self.device, ttnn.float32, self._act_dtype
+        sd = self.sigma_data
+        up = lambda x, dt=f32: ttnn.from_torch(x.float().contiguous(), layout=ttnn.TILE_LAYOUT,
+                                               device=dev, dtype=dt)
+        host = lambda x, dt=f32: ttnn.from_torch(x.float().contiguous(), layout=ttnn.TILE_LAYOUT,
+                                                 dtype=dt)
+        ckc = ttnn.init_device_compute_kernel_config(
+            dev.arch(), math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True,
+            packer_l1_acc=False)
+
+        _c = (lambda t: self.to_act_dtype(t)) if act != ttnn.bfloat16 else (lambda t: t)
+        cat0 = lambda xs: ttnn.concat(xs, dim=0) if len(xs) > 1 else xs[0]
+        si_trunk_B = cat0([_c(x) for x in si_trunks])
+        si_input_B = cat0([_c(x) for x in si_inputs])
+        zij_B = cat0([_c(x) for x in zij_pads])
+        cl_pad_B = cat0([_c(x) for x in cl_pads])
+        plm_B = cat0([_c(x) for x in plms])
+        amc_B = cat0([_c(x) for x in amcs])
+        valid_B = cat0([_c(x) for x in valid_list])
+        mb_c = [_c(x) for x in mb_list]
+        tok_mask_B = cat0([_c(x) for x in tok_masks])
+        tok_pad_B = cat0([_c(x) for x in tok_pads])
+        tok_col_pad_B = cat0([_c(x) for x in tok_col_pads])
+
+        # Per-fold decoder gather index [1, B*NP] with + k*n_tok_pad offsets
+        idx_parts = []
+        for k in range(B):
+            ik = idxs_host[k].long().reshape(-1)
+            if NP > ik.shape[0]:
+                ik = torch.nn.functional.pad(ik, (0, NP - ik.shape[0]), value=0)
+            idx_parts.append((ik + k * n_tok_pad).to(torch.int32))
+        idx_B = ttnn.from_torch(torch.cat(idx_parts, dim=0).reshape(1, B * NP).contiguous(),
+                                dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=dev)
+
+        # Per-fold atom->token mean matrix padded to [B, n_token, NP]
+        mean_parts = []
+        for k in range(B):
+            mk = means_host[k].float()  # [n_token, n_atoms[k]]
+            if NP > n_atoms[k]:
+                mk = torch.nn.functional.pad(mk, (0, NP - n_atoms[k]), value=0.0)
+            mean_parts.append(mk)
+        mean_B = _T.upload(torch.stack(mean_parts, dim=0), act, dev)  # [B, n_token, NP]
+
+        # Stacked masks and initial coords [B, NP, ...]
+        m_np = torch.cat([self._pad_atoms_host(atom_masks_host[k][:, None], n_atoms[k], NP)
+                          for k in range(B)], dim=0)  # [B, NP, 1]
+        m_dev = up(m_np)
+        mrow_parts = [(self._pad_atoms_host(atom_masks_host[k][:, None], n_atoms[k], NP)
+                       / atom_masks_host[k].sum().clamp_min(1.0)).transpose(1, 2)
+                      for k in range(B)]
+        mrow_dev = up(torch.cat(mrow_parts, dim=0))  # [B, 1, NP]
+        xl0 = torch.cat([self._pad_atoms_host(xl_inits[k].float(), n_atoms[k], NP)
+                         for k in range(B)], dim=0)  # [B, NP, 3]
+        xl_buf = up(xl0)
+
+        # Cached schedule scalars + fourier embeddings
+        sched_key = (T, float(sd), float(step_scale), act,
+                     tuple(float(x) for x in t_list), tuple(float(x) for x in c_tau_list))
+        sched_cache = self.__dict__.setdefault("_edm_sched_cache", {})
+        cached_sched = sched_cache.get(sched_key)
+        if cached_sched is None:
+            sc = [edm_step_scalars(float(t_list[i]), float(c_tau_list[i]), sd, step_scale)
+                  for i in range(T)]
+            pre_sc = [[host(torch.tensor(v, dtype=torch.float64).reshape(1, 1, 1)) for v in row]
+                      for row in sc]
+            pre_emb = [host(fourier_noise_emb(float(t_list[i]), sd, self.fourier_w,
+                                              self.fourier_b).reshape(1, 1, 256), act)
+                       for i in range(T)]
+            sched_cache[sched_key] = (pre_sc, pre_emb)
+        else:
+            pre_sc, pre_emb = cached_sched
+
+        # Stack per-step RNG draws across B folds (already built in background if pre_smp passed)
+        if pre_smp is None:
+            pre_smp = self.pack_rollout_many_steps(rots_list, trans_list, noise_list, n_atoms, NP)
+
+        st_sc = [ttnn.to_device(x, dev) for x in pre_sc[0]]
+        st_emb = ttnn.to_device(pre_emb[0], dev)
+        st_rt, st_tr, st_nz = (ttnn.to_device(x, dev) for x in pre_smp[0])
+        inv_cache: dict = {}
+
+        def stage(i):
+            for src, dst in zip(pre_sc[i], st_sc):
+                ttnn.copy_host_to_device_tensor(src, dst)
+            ttnn.copy_host_to_device_tensor(pre_emb[i], st_emb)
+            ttnn.copy_host_to_device_tensor(pre_smp[i][0], st_rt)
+            ttnn.copy_host_to_device_tensor(pre_smp[i][1], st_tr)
+            ttnn.copy_host_to_device_tensor(pre_smp[i][2], st_nz)
+
+        def step():
+            inv_s, c_skip, c_out, inv_t, h = st_sc
+            nz = ttnn.to_layout(ttnn.reshape(st_nz, (B, NP, 3)), ttnn.TILE_LAYOUT)
+            mean = _matmul_f32(mrow_dev, xl_buf, ckc)                   # [B, 1, 3]
+            xc = ttnn.subtract(xl_buf, mean)
+            xr = _matmul_f32(xc, st_rt, ckc)                            # [B, NP, 3]
+            xa = ttnn.add(xr, st_tr)
+            xam = ttnn.multiply(xa, m_dev)
+            xn = ttnn.add(xam, nz)
+            xnm = ttnn.multiply(xn, m_dev)
+            rl = ttnn.multiply(xnm, inv_s)
+            rl_a = ttnn.typecast(rl, act) if act != f32 else rl
+            for y in (mean, xc, xr, xa, xam, nz):
+                ttnn.deallocate(y)
+            if rl_a is not rl:
+                ttnn.deallocate(rl)
+
+            si = self.dc.single(si_trunk_B, si_input_B, st_emb, tok_mask_B, cache=inv_cache)
+            si_pad = pad_dim(si, act, n_token, n_tok_pad)
+            if si_pad is not si:
+                ttnn.deallocate(si)
+            o = self.dm.denoise_cross_fold(
+                rl_a, si_pad, cl_pad_B, plm_B, zij_B, amc_B,
+                idx_B, kidx_list, valid_B, mb_c, mean_B,
+                tok_pad_B, tok_col_pad_B, NP, nb, n_token, n_tok_pad, inv_cache,
+                kidx_host=kidx_host)
+            ttnn.deallocate(si_pad); ttnn.deallocate(rl_a)
+
+            ru = ttnn.typecast(o, f32) if o.dtype != f32 else o
+            if ru is not o:
+                ttnn.deallocate(o)
+            a = ttnn.multiply(xnm, c_skip)
+            b = ttnn.multiply(ru, c_out)
+            xd0 = ttnn.add(a, b)
+            xd = ttnn.multiply(xd0, m_dev)
+            d0 = ttnn.subtract(xn, xd)
+            d = ttnn.multiply(d0, inv_t)
+            hd = ttnn.multiply(d, h)
+            xnew = ttnn.add(xn, hd)
+            ttnn.copy(xnew, xl_buf)
+            for y in (ru, a, b, xd0, xd, d0, d, hd, xnew, xn, xnm):
+                ttnn.deallocate(y)
+
+        tid = None
+        traced = TRACE and trace_region_size() > 0
+        try:
+            for tau in range(T):
+                if progress_fn:
+                    progress_fn("diffusion", step=tau, total=T)
+                stage(tau)
+                if tid is not None:
+                    ttnn.execute_trace(dev, tid, cq_id=0, blocking=False)
+                else:
+                    step()
+                if tid is None and traced and tau + 1 < T:
+                    tid = ttnn.begin_trace_capture(dev, cq_id=0)
+                    try:
+                        step()
+                        ttnn.end_trace_capture(dev, tid, cq_id=0)
+                    except Exception as e:
+                        print(f"  [of3 diffusion] rollout_many trace capture failed, eager: {e}")
+                        try:
+                            ttnn.end_trace_capture(dev, tid, cq_id=0)
+                        except Exception:
+                            pass
+                        ttnn.release_trace(dev, tid)
+                        tid = None
+                        traced = False
+            xl_all = torch.Tensor(ttnn.to_torch(xl_buf)).float().reshape(B, NP, 3)
+            out = [xl_all[k, :n_atoms[k]].clone() for k in range(B)]
+        finally:
+            if tid is not None:
+                ttnn.release_trace(dev, tid)
+            _free_cached(inv_cache.values())
+            for y in [m_dev, mrow_dev, xl_buf, st_emb, st_rt, st_tr, st_nz, *st_sc,
+                      idx_B, mean_B]:
+                ttnn.deallocate(y)
+            if B > 1:
+                for y in (si_trunk_B, si_input_B, zij_B, cl_pad_B, plm_B, amc_B,
+                          valid_B, tok_mask_B, tok_pad_B, tok_col_pad_B):
+                    ttnn.deallocate(y)
         return out
 
     @staticmethod
