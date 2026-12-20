@@ -1182,6 +1182,20 @@ T1_HIFI2 = False
 T1_LOFI = False
 
 
+def t2_nogb_enabled(resid) -> bool:
+    """Whether `t2_ln_nogb` activates for residual `resid`.
+
+    Explicit `T2_LN_NO_GB` bench forcing bypasses the guard. On Wormhole, the lever stays
+    scoped to `bfloat8_b` residual `z` because `bf16 z` regressed +0.5688 ms in screen v2
+    (5.9099 -> 6.4787 ms, state/rfn/WH-T2.md).
+    """
+    if T2_LN_NO_GB:
+        return True
+    if not _lever("t2_ln_nogb"):
+        return False
+    return not _tt().is_wormhole() or resid.dtype == ttnn.bfloat8_b
+
+
 def t2_host_weights(wp, ln_w):
     """Fold LayerNorm gamma into T2's [K, N] projection weight Wp in float64 (zero-bias norm_out.bias)."""
     g = ln_w.detach().double().reshape(-1, 1)
