@@ -127,6 +127,10 @@ def _reach():
         out["trimul_t1"] = list(t1.T1_STATS)
         out["trimul_t1_why"] = dict(t1.T1_WHY)
         out["trimul_t1_ws"] = list(t1.T1_WS_STATS)
+    opmf = sys.modules.get("tt_bio.opm_fused")
+    if opmf is not None and (any(opmf.STATS) or any(opmf.CHUNKED_STATS)):
+        out["opm_fused"] = list(opmf.STATS)
+        out["opm_fused_chunked"] = list(opmf.CHUNKED_STATS)
     return out
 
 
