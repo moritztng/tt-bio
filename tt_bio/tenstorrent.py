@@ -1202,7 +1202,7 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
            "dit_mmgate", "triatt_tail_t_pipe", "apb_sdpa", "apb_qkvf", "triatt_stream", "triatt_pack_grid", "triatt_tail_pg",
            "pwa_heads", "pwa_mm_hifi3", "pair_recycle", "triatt_sdpa_tail",
            "pair_ln", "pair_ln_hm", "apb_qkvf_bf16", "dit_w8", "dit_qkvf_h2",
-           "dit_ew_f32", "dit_sparse_a2t", "dit_cond_sh8", "atom_trans_gres", "pair_trans_pb", "pair_trans_pb_lofi", "diff_lanes", "dit_sig_bf16", "dit_sig_cons", "dit_gres_m2", "dit_gres_96", "dit_fc12g_b2a_96", "dit_fc12g_f32", "dit_fc12g_fpu", "dit_lofi", "dit_act_l1_tok", "dit_cond_l1_b1",
+           "dit_ew_f32", "dit_sparse_a2t", "dit_cond_sh8", "atom_trans_gres", "pair_trans_pb", "pair_trans_pb_lofi", "diff_lanes", "dit_sig_bf16", "dit_sig_cons", "dit_gres_m2", "dit_gres_96", "dit_fc12g_b2a_96", "dit_fc12g_f32", "dit_fc12g_fpu", "dit_lofi", "dit_act_l1_tok", "dit_cond_l1_b1", "dit_cond_b8_lofi", "dit_qkvg_104",
            "tok_exact_clean", "tok_adaln_packed", "tok_qkv_packed", "tok_qkvg_packed", "tok_adaln_w8", "tok_mm2d", "tok_min_mm", "tok_min_mm_f16", "tok_mm_wide", "tok_attn_mask_fused", "tok_rms_adaln", "tok_rms_adaln_packed", "tok_cond_bcast", "tok_out_mm_gres", "tok_adaln_node_norm", "tok_fc_mm_gate",
            "trimul_t2pk", "trimul_ln_fused", "ef2_dev_pair_state", "ef2_dev_lm_dropout",
            "trimul_t1_lofi", "t1_ln_nogb", "trimul_t1_xn8", "trimul_t1_wpair", "trimul_t1_gwrp4", "opm_fused", "opm_fused_chunked", "opm_prologue", "atom_dit_fuse", "atom_sdpa_frame")
@@ -1249,7 +1249,7 @@ UNGRADED_LEVERS = frozenset({"trimul_t2pk", "trimul_ln_fused", "trimul_t1_b8b", 
                              "dit_mmgate", "triatt_tail_t_pipe", "apb_sdpa", "apb_qkvf", "triatt_stream", "triatt_pack_grid", "pair_recycle",
                              "dit_cond_l1", "dit_act_l1", "pair_ln", "pair_ln_hm", "apb_qkvf_bf16", "dit_w8", "dit_qkvf_h2",
                              "dit_ew_f32", "dit_sparse_a2t", "dit_cond_sh8", "atom_trans_gres", "pair_trans_pb", "pair_trans_pb_lofi",
-                             "diff_lanes", "dit_sig_bf16", "dit_sig_cons", "dit_gres_m2", "dit_gres_96", "dit_fc12g_b2a_96", "dit_fc12g_f32", "dit_fc12g_fpu", "dit_lofi", "dit_act_l1_tok", "dit_cond_l1_b1",
+                             "diff_lanes", "dit_sig_bf16", "dit_sig_cons", "dit_gres_m2", "dit_gres_96", "dit_fc12g_b2a_96", "dit_fc12g_f32", "dit_fc12g_fpu", "dit_lofi", "dit_act_l1_tok", "dit_cond_l1_b1", "dit_cond_b8_lofi", "dit_qkvg_104",
                              "tok_exact_clean", "tok_adaln_packed", "tok_qkv_packed", "tok_qkvg_packed", "tok_adaln_w8", "tok_mm2d", "tok_min_mm", "tok_min_mm_f16", "tok_mm_wide", "tok_attn_mask_fused", "tok_rms_adaln", "tok_rms_adaln_packed", "tok_cond_bcast", "tok_out_mm_gres", "tok_adaln_node_norm", "tok_fc_mm_gate", "opm_fused", "opm_fused_chunked", "opm_prologue", "atom_dit_fuse", "atom_sdpa_frame"})
 # trimul_gin is fast-only. Fast grade (fast vs fast+trimul_gin, Wormhole, 9DBP/9W89/9W8A, 21 paired folds)
 # PASS: docking 5/21 -> 9/21, every CI covers 0 or sits on the better side. Normal grade against stack6
@@ -15741,17 +15741,27 @@ class AttentionPairBias(Module):
                                or apb_bf16)
                           and _l1_fits(_padded_bytes(tuple(s.shape)[:-1] + (int(self.qkv_weight.shape[-1]),), 2),
                                        1.5, _DIT_L1_RESERVE))
-            qkv = (lp.linear(s, lw["qkv_weight"], lw["qkv_bias"],
-                             dtype=lp.qkv if self.sdpa32 and not self.kq_norm else lp.out)
-                   if lp is not None else
-                   _linear_l1out(
-                s,
-                self._qkv_w(),
-                bias=self.qkv_bias,
-                compute_kernel_config=self.compute_kernel_config,
-                core_grid=CORE_GRID_MAIN,
-                **({"memory_config": ttnn.L1_MEMORY_CONFIG} if tok_qkv_l1 else {}),
-            ))
+            g_pre = None
+            if (tok_qkv_l1 and lever("dit_qkvg_104") and not is_wormhole() and not self.recentre
+                    and lp is None and not _FAST_MODE and self.dtype == ttnn.bfloat16
+                    and _l1_fits(_padded_bytes(tuple(s.shape)[:-1] + (int(self.qkv_weight.shape[-1]) + int(cat_w[0].shape[-1]),), 2),
+                                 1.5, _DIT_L1_RESERVE)):
+                from tt_bio import dit_mcast
+                _res_qg = dit_mcast.qkvg_104(s, self._qkv_w(), self.qkv_bias, cat_w[0], self.compute_kernel_config)
+                if _res_qg is not None:
+                    qkv, g_pre = _res_qg
+            if g_pre is None:
+                qkv = (lp.linear(s, lw["qkv_weight"], lw["qkv_bias"],
+                                 dtype=lp.qkv if self.sdpa32 and not self.kq_norm else lp.out)
+                       if lp is not None else
+                       _linear_l1out(
+                    s,
+                    self._qkv_w(),
+                    bias=self.qkv_bias,
+                    compute_kernel_config=self.compute_kernel_config,
+                    core_grid=CORE_GRID_MAIN,
+                    **({"memory_config": ttnn.L1_MEMORY_CONFIG} if tok_qkv_l1 else {}),
+                ))
             if self.kq_norm:
                 qkv = self._apply_kq_norm(qkv)
             seq = int(qkv.shape[-2])
@@ -15780,8 +15790,10 @@ class AttentionPairBias(Module):
                         owned_zm = True
                     sm_in = None
                 # dit_rec_g: the gate projection first, so the recentre program applies sigmoid(g) in its last pass.
-                g = (self._gate_proj(s, cat_w[0]) if lever("dit_rec_g") and lever("dit_rec_k") and self.recentre
-                     and lp is None and not _FAST_MODE and self.dtype == ttnn.float32 else None)
+                g = (g_pre if g_pre is not None else
+                     (self._gate_proj(s, cat_w[0]) if lever("dit_rec_g") and lever("dit_rec_k") and self.recentre
+                      and lp is None and not _FAST_MODE and self.dtype == ttnn.float32 else None))
+                g_pre = None
                 o = self._qkvf(qkv, z_in, seq, bias_precomputed, sm_in, gate=g, apb_bf16=apb_bf16)
                 if owned_zm:
                     ttnn.deallocate(z_in)
@@ -15792,6 +15804,9 @@ class AttentionPairBias(Module):
                     return self._gate_out(s, o, cat_w, gres, g=g, gated=gated)
                 if g is not None:
                     ttnn.deallocate(g)
+            if g_pre is not None:
+                ttnn.deallocate(g_pre)
+                g_pre = None
             qkv = ttnn.unsqueeze(qkv, 1)
             q, k, v = ttnn.experimental.nlp_create_qkv_heads(
                 qkv,
@@ -19568,6 +19583,9 @@ class DiffusionTransformer(Module):
         """The conditioning projections' kernel config: HiFi2 under `dit_cond_hifi2`, in the hoisted block and in
         `cond_steps` alike, else the module's own."""
         ckc = self.compute_kernel_config
+        if lever("dit_cond_b8_lofi") and not is_wormhole() and not self.atom_level and lever("dit_cond_l1_b1") and ckc is not None:
+            return type(ckc)(math_fidelity=ttnn.MathFidelity.LoFi, math_approx_mode=False,
+                             fp32_dest_acc_en=True, packer_l1_acc=True)
         if (_B2_DIT_COND_HIFI2 or lever("dit_cond_hifi2")) and ckc is not None:
             ckc = type(ckc)(math_fidelity=ttnn.MathFidelity.HiFi2, math_approx_mode=ckc.math_approx_mode,
                             fp32_dest_acc_en=ckc.fp32_dest_acc_en, packer_l1_acc=ckc.packer_l1_acc)
@@ -19707,10 +19725,13 @@ class DiffusionTransformer(Module):
 
     def _cond_weights_chunks(self, g: int):
         """`dit_cond_l1_b1`: per-chunk `(scale w, b, shift w, gate w, b)` concatenated over `g` consecutive layers."""
-        key = ("wch", g)
+        b8 = lever("dit_cond_b8_lofi") and not is_wormhole()
+        key = ("wch_b8" if b8 else "wch", g)
         if key not in self._cond_cache:
             dt = _dtype(ttnn.bfloat16)
+            dt_w = _dtype(ttnn.bfloat8_b) if b8 else dt
             up = lambda t: ttnn.from_torch(t, layout=ttnn.TILE_LAYOUT, device=self.device, dtype=dt)
+            up_w = lambda t: ttnn.from_torch(t, layout=ttnn.TILE_LAYOUT, device=self.device, dtype=dt_w)
             chunks = []
             for i0 in range(0, len(self.layers), g):
                 sw, sb, bw, ow, ob = [], [], [], [], []
@@ -19724,8 +19745,8 @@ class DiffusionTransformer(Module):
                     ob.append(layer.weights["output_projection_linear.bias"])
                     ow.append(layer.transition.weights["output_projection.0.weight"].t())
                     ob.append(layer.transition.weights["output_projection.0.bias"])
-                chunks.append((up(torch.cat(sw, -1)), up(torch.cat(sb, -1)), up(torch.cat(bw, -1)),
-                               up(torch.cat(ow, -1)), up(torch.cat(ob, -1))))
+                chunks.append((up_w(torch.cat(sw, -1)), up(torch.cat(sb, -1)), up_w(torch.cat(bw, -1)),
+                               up_w(torch.cat(ow, -1)), up(torch.cat(ob, -1))))
             self._cond_cache[key] = chunks
         return self._cond_cache[key]
 
@@ -19761,9 +19782,12 @@ class DiffusionTransformer(Module):
             sb_1d = next(((sh, sw) for sh, sw in ((1, 4), (2, 2), (1, 3), (4, 1), (1, 2), (2, 1), (1, 1))
                           if mt % sh == 0 and pn_1d % sw == 0), None)
             if sb_1d is not None and mt * pn_1d * 4096 + (mt + pn_1d) * 2 * 2 * 2048 <= 512 * 1024:
+                in0_w = 2
+                if lever("dit_cond_b8_lofi"):
+                    in0_w = 6 if kt % 6 == 0 else (4 if kt % 4 == 0 else 2)
                 cfg = ttnn.MatmulMultiCoreReuseMultiCast1DProgramConfig(
                     compute_with_storage_grid_size=ttnn.CoreCoord(gx, gy_full),
-                    in0_block_w=2, out_subblock_h=sb_1d[0], out_subblock_w=sb_1d[1],
+                    in0_block_w=in0_w, out_subblock_h=sb_1d[0], out_subblock_w=sb_1d[1],
                     per_core_M=mt, per_core_N=pn_1d, fuse_batch=True, mcast_in0=True,
                 )
                 return g, cfg
