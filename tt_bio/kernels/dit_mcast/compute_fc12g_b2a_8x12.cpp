@@ -124,9 +124,14 @@ void kernel_main() {
 #endif
         cb_pop_front(cb_w1, 48);
 
-        // --- p = 1 (w_sw -> cb_gate1) and p = 2 (w_ab -> cb_b_local) ---
+        // --- p = 1 (w_sw -> cb_gate1) and p = 2 (w_ab -> cb_b_local); under FC12G_TWO_PROD only p = 1 -> cb_b_local ---
+#ifdef FC12G_TWO_PROD
+        for (uint32_t p = 1; p < 2; ++p) {
+            const uint32_t dst_cb = cb_b_local;
+#else
         for (uint32_t p = 1; p < 3; ++p) {
             const uint32_t dst_cb = (p == 1) ? cb_gate1 : cb_b_local;
+#endif
             cb_wait_front(cb_w1, 48);
 #ifdef FC12G_MUL_FPU
             reconfig_data_format(cb_w1, cb_a);

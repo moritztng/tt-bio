@@ -429,13 +429,21 @@ class OF3SampleDiffusion:
         # columns to 32.
         host = lambda x, dt=f32: ttnn.from_torch(x.float().contiguous(), layout=ttnn.TILE_LAYOUT,
                                                  dtype=dt)
-        sc = [edm_step_scalars(float(t_list[i]), float(c_tau_list[i]), sd, step_scale)
-              for i in range(T)]
-        pre_sc = [[host(torch.tensor(v, dtype=torch.float64).reshape(1, 1, 1)) for v in row]
-                  for row in sc]
-        pre_emb = [host(fourier_noise_emb(float(t_list[i]), sd, self.fourier_w,
-                                          self.fourier_b).reshape(1, 1, 256), act)
-                   for i in range(T)]
+        sched_key = (T, float(sd), float(step_scale), act,
+                     tuple(float(x) for x in t_list), tuple(float(x) for x in c_tau_list))
+        sched_cache = self.__dict__.setdefault("_edm_sched_cache", {})
+        cached_sched = sched_cache.get(sched_key)
+        if cached_sched is None:
+            sc = [edm_step_scalars(float(t_list[i]), float(c_tau_list[i]), sd, step_scale)
+                  for i in range(T)]
+            pre_sc = [[host(torch.tensor(v, dtype=torch.float64).reshape(1, 1, 1)) for v in row]
+                      for row in sc]
+            pre_emb = [host(fourier_noise_emb(float(t_list[i]), sd, self.fourier_w,
+                                              self.fourier_b).reshape(1, 1, 256), act)
+                       for i in range(T)]
+            sched_cache[sched_key] = (pre_sc, pre_emb)
+        else:
+            pre_sc, pre_emb = cached_sched
         pre_smp = [[(host(rots_list[k][i].float().t().reshape(1, 3, 3)),
                      host(trans_list[k][i].float().reshape(1, 1, 3)),
                      ttnn.from_torch(self._pad_atoms_host(noise_list[k][i].float(), n_atom, NP)
