@@ -111,6 +111,8 @@ void kernel_main() {
     constexpr uint32_t Kt_or = get_compile_time_arg_val(T1OR_WR_OFF);
     constexpr auto zo_args = TensorAccessorArgs<T1OR_WR_OFF + 1>();
     const auto ozo = TensorAccessor(zo_args, get_common_arg_val<uint32_t>(T1OR_ZO_CA));
+#else
+    constexpr uint32_t Kt_or = 0;
 #endif
     const uint32_t u0 = get_arg_val<uint32_t>(0);
     const uint32_t nunits = get_arg_val<uint32_t>(1);
@@ -151,7 +153,7 @@ void kernel_main() {
     t1_gather::Gather<NB, IL, ABL, WR_B8, WR_GM, T1_WPAIR, (QN + T1SPLIT) / (1 + T1SPLIT)> gather;
     gather.init(stage_cb, tt::CBIndex::c_26);
     [[maybe_unused]] uint32_t last_mk_page = ~0u;
-    [[maybe_unused]] const uint32_t go_base = NG ? get_read_ptr(go_cb) : 0u;
+    [[maybe_unused]] const uint32_t go_base = (NG || T1OR) ? get_read_ptr(go_cb) : 0u;
     [[maybe_unused]] uint32_t go_slot = 0u;
     [[maybe_unused]] uint32_t go_inflight_tr = 0u;
     [[maybe_unused]] uint32_t go_next_tr = 2u;

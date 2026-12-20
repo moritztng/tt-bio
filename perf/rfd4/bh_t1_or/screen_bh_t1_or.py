@@ -259,6 +259,9 @@ def main():
                             if c_r > max(b_r * 1.5, b_r + 0.015):
                                 pinfo["ok"] = False
                                 pinfo["fail_reason"] = f"{case}.{k} rel_rms {c_r} > base {b_r}"
+                if name == "base" and not pinfo["ok"]:
+                    report["parity"][name] = pinfo
+                    raise RuntimeError(f"base parity failed: {pinfo}")
                 report["parity"][name] = pinfo
                 print(json.dumps({"parity": name, "ok": pinfo["ok"],
                                   "z_r": pinfo["zero_mean"]["rel_rms"],
@@ -316,6 +319,9 @@ def main():
             for ten in t.values():
                 ttnn.deallocate(ten)
 
+            if "base" not in times or not times["base"]:
+                print(json.dumps({"shape": stag, "error": "base arm missing"}), flush=True)
+                continue
             base_med = statistics.median(times["base"])
             cpd = CALLS_PER_DESIGN[stag]
             ref_sd = BH_PAIR_WS_SD[stag]
