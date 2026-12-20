@@ -111,6 +111,7 @@ void kernel_main() {
 #endif
                 }
             };
+#ifndef WS_NO_PB_WRITE  // time attribution only
             if constexpr (PB_NOUT == 1) {
                 emit_out(sp0, 0);
             } else if constexpr (PB_NOUT == 2) {
@@ -121,6 +122,7 @@ void kernel_main() {
                     emit_out(TensorAccessor(pb_args, get_common_arg_val<uint32_t>(2 + o)), o);
                 }
             }
+#endif
 #ifdef WS_WFL
             noc_async_writes_flushed();
 #else
