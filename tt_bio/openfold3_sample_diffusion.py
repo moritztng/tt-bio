@@ -674,10 +674,12 @@ class OF3SampleDiffusion:
         list of B host fp32 [n_atoms[k], 3] coordinate tensors.
 
         Supports:
-          - Persistent cross-call trace reuse (`OF3_DIFFUSION_PERSIST_TRACE=1`, default on).
+          - Opt-in persistent cross-call trace reuse (`OF3_DIFFUSION_PERSIST_TRACE=1`, default `0`;
+            kept off because `_refresh_entry` is slower than step-0+capture and triggers pLDDT/slot-0
+            corruption on CALL 1+/2+ at B=4/B=6).
           - Block-sparse atom->token aggregation (`dit_sparse_a2t` via `tt_bio.sparse_bmm`).
-          - Device-resident schedule scalars + precomputed `n_proj[0..T-1]` + bulk-uploaded RNG
-            draws (`TT_BIO_OF3_STAGE_MODE=dev|dev_sc|h2d`, default `dev`)."""
+          - Opt-in device-resident schedule scalars + precomputed `n_proj[0..T-1]` + bulk-uploaded RNG
+            draws (`TT_BIO_OF3_STAGE_MODE=dev|dev_sc|h2d`, default `h2d`)."""
         B = len(xl_inits)
         T = len(t_list)
         dev, f32, act = self.device, ttnn.float32, self._act_dtype
