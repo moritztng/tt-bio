@@ -211,3 +211,28 @@ def test_real_pdl1_palette_exact():
     full = split.constant(batch)
     recon = pal.table[pal.sid.long()]
     assert float((recon - full.proj).abs().max()) == 0.0
+
+
+def test_rfd4_pair_init_registered_in_levers():
+    try:
+        from tt_bio import tenstorrent
+
+        assert "rfd4_pair_init" in tenstorrent.LEVERS
+        assert "rfd4_pair_init" in tenstorrent.UNGRADED_LEVERS
+        assert "rfd4_pair_init" in tenstorrent.parse_levers("+rfd4_pair_init", ())
+    except ModuleNotFoundError:
+        import ast
+
+        src = Path(__file__).resolve().parents[1] / "tt_bio" / "tenstorrent.py"
+        tree = ast.parse(src.read_text())
+        vals = {}
+        for node in tree.body:
+            if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+                name = node.targets[0].id
+                if name == "LEVERS":
+                    vals[name] = ast.literal_eval(node.value)
+                elif name == "UNGRADED_LEVERS" and isinstance(node.value, ast.Call):
+                    vals[name] = ast.literal_eval(node.value.args[0])
+        assert "rfd4_pair_init" in vals["LEVERS"]
+        assert "rfd4_pair_init" in vals["UNGRADED_LEVERS"]
+

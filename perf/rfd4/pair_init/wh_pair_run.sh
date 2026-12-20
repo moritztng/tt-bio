@@ -21,7 +21,7 @@ print(c, json.load(open(os.path.expanduser("~/spd/galaxy/umd2node.json"))).get(c
   fi
   echo "$(date -u +%FT%TZ) run ${dir##*/} chip $TT_VISIBLE_DEVICES levers='${TT_BIO_LEVERS:-}'" >> "$O/pair.log"
   env TT_BIO_CACHE="$C" BOLTZ_CACHE="$C" HF_HOME="$C/huggingface" PYTHONPATH="$T:$T/perf" \
-    python "$T/perf/rfd4/tokblock/fair_counted.py" $A --out "$dir" || exit $?
+    python "$T/perf/rfd4/fair/run.py" $A --quiet-timeout 0 --out "$dir" || exit $?
   touch "$dir/done"
 }
 
