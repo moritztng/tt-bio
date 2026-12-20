@@ -323,10 +323,15 @@ class StructuralTokenExpander(_KeyedWeights):
         # (chunk,Ns,c_z) fp32 host gather + ~118 MB of per-chunk uploads.
         # Bit-exact: the gathers are pure movement and the fp32->bf16 cast is
         # elementwise, so it commutes with them.
-        Nr = z_res.shape[0]
-        z_flat = ttnn.from_torch(
-            z_res.reshape(Nr * Nr, self.c_z), layout=ttnn.ROW_MAJOR_LAYOUT,
-            device=get_device(), dtype=getattr(self, "dtype", ttnn.bfloat16))
+        if isinstance(z_res, ttnn.Tensor):
+            Nr = int(z_res.shape[-2])
+            z_flat = ttnn.to_layout(ttnn.reshape(z_res, (Nr * Nr, self.c_z)),
+                                    ttnn.ROW_MAJOR_LAYOUT)
+        else:
+            Nr = z_res.shape[0]
+            z_flat = ttnn.from_torch(
+                z_res.reshape(Nr * Nr, self.c_z), layout=ttnn.ROW_MAJOR_LAYOUT,
+                device=get_device(), dtype=getattr(self, "dtype", ttnn.bfloat16))
         # Assemble z_struct on the host once it is large, and upload it as ONE allocation
         # after the row loop's transients are gone.
         #
@@ -1006,9 +1011,12 @@ class OpenDDE:
             return (*result, attn_bias)
         return result
 
-    def _residue_trunk(self, feats, n_cycles, seed, progress_fn):
+    def _residue_trunk(self, feats, n_cycles, seed, progress_fn, *, keep_z_device=False):
         """Protenix's trunk stage on the residue axis (input embedder, atom cache, trunk). Returns
-        fi and host (s_inputs, s_trunk, z_trunk, c_l, p_lm), and frees the device copies."""
+        fi and (s_inputs, s_trunk, z_trunk, c_l, p_lm). When `keep_z_device` is True and the trunk
+        pair fits comfortably in device DRAM (`z_bytes * 8 <= concat_host_bytes()`), `z_trunk` stays
+        resident on device to skip the triple PCIe bounce (download, expander upload, confidence
+        upload); the caller owns deallocating it."""
         P = self._protenix
         # Each recycling cycle reads its own MSA_DEPTH random alignment rows, drawn from the seed
         # as upstream's MSAModule does.
@@ -1020,18 +1028,22 @@ class OpenDDE:
         s_trunk_tt, z_tt = st["s_trunk_tt"], st["z_tt"]
         NT = fi["NT"]
         s_trunk = P._to_host(s_trunk_tt, (NT, s_trunk_tt.shape[-1]))
-        # The z_trunk host copy stays bf16 when `_SEAM_BF16` is on. Its two consumers both
-        # accept it: the expander re-uploads it as bf16 (`ttnn.from_torch(..., dtype=bfloat16)`,
-        # a no-op cast), and the confidence head only ever adds it to fp32 tensors, where torch
-        # promotes bf16 -> fp32 exactly. Deletes 402 MB of host fp32 writes per fold.
-        z_trunk = P._to_host(z_tt, (NT, NT, P.trunk.C_Z), fp32=not _SEAM_BF16)
-        # The residue-axis device tensors are never read from device again -- the
-        # expander, diffusion conditioning and confidence all consume the host copies
-        # above. Free them before the expander allocates the structural-scale pair
-        # tensor (~1.9x the residue axis): on 12 GiB Wormhole parts their holes are
-        # what the refiner's full-size concats squeeze into.
-        for _t in (s_trunk_tt, z_tt):
-            ttnn.deallocate(_t)
+        ttnn.deallocate(s_trunk_tt)
+        keep = (keep_z_device and _SEAM_BF16 and NT >= 128
+                and z_tt.dtype == ttnn.bfloat16
+                and z_tt.volume() * 2 * 8 <= _T.concat_host_bytes())
+        if keep:
+            z_trunk = z_tt
+        else:
+            # The z_trunk host copy stays bf16 when `_SEAM_BF16` is on. Its two consumers both
+            # accept it: the expander re-uploads it as bf16 (`ttnn.from_torch(..., dtype=bfloat16)`,
+            # a no-op cast), and the confidence head only ever adds it to fp32 tensors, where torch
+            # promotes bf16 -> fp32 exactly. Deletes 402 MB of host fp32 writes per fold.
+            z_trunk = P._to_host(z_tt, (NT, NT, P.trunk.C_Z), fp32=not _SEAM_BF16)
+            # Free the residue-axis device pair before the expander allocates the structural-scale
+            # pair tensor (~1.9x the residue axis): on 12 GiB Wormhole parts its hole is what the
+            # refiner's full-size concats squeeze into.
+            ttnn.deallocate(z_tt)
         # Settle any trimul width variants or lazy weights built mid-trunk (above z/tpl/m) down
         # beside the eager weights before the expander uploads z_struct (6.9 GB at 1536 tokens).
         # No-op when nothing new was built; skipped when a trace region is active.
@@ -1103,8 +1115,11 @@ class OpenDDE:
             # give a fast and a normal fold of one input the same entry.
             key = trunk_cache.key(feats, "opendde", n_cycles, seed, self._weights_tag, sorted(self._levers))
             hit = trunk_cache.load(key)
+        want_dev_z = (key is None and return_confidence
+                      and P.confidence_head.device_confidence_enabled())
         if hit is None:
-            fi, s_inputs, s_trunk, z_trunk, c_l, p_lm = self._residue_trunk(feats, n_cycles, seed, progress_fn)
+            fi, s_inputs, s_trunk, z_trunk, c_l, p_lm = self._residue_trunk(
+                feats, n_cycles, seed, progress_fn, keep_z_device=want_dev_z)
             if key is not None:
                 trunk_cache.save(key, dict(s_inputs=s_inputs, s_trunk=s_trunk, z_trunk=z_trunk,
                                            c_l=c_l, p_lm=p_lm))
@@ -1113,8 +1128,13 @@ class OpenDDE:
             s_inputs, s_trunk, z_trunk, c_l, p_lm = (
                 hit[k] for k in ("s_inputs", "s_trunk", "z_trunk", "c_l", "p_lm"))
         N, NT, nb, nq, nk, mt = (fi[k] for k in ("N", "NT", "nb", "nq", "nk", "mt"))
-        z_base = (P._confidence_start(s_inputs, hostlane.done(z_trunk), NT)
-                  if return_confidence else None)
+        z_is_dev = not isinstance(z_trunk, torch.Tensor)
+        pre_dist = None
+        if z_is_dev:
+            z_base = hostlane.done(P.confidence_head.z_base_from_device(s_inputs, z_trunk, NT))
+        else:
+            z_base = (P._confidence_start(s_inputs, hostlane.done(z_trunk), NT)
+                      if return_confidence else None)
 
         # The diffusion's structural relative-position one-hot reads only the features, so the lane
         # builds it while the chip runs the refiner below (on the main thread the chip idled through
@@ -1135,8 +1155,18 @@ class OpenDDE:
         # 512 tokens), and every distinct length compiled its own pair-conditioning and DiT kernels
         # on the serving host (state/spd-fix-ddefirst.md). Padded tokens are keys nobody reads (-1e9
         # in the structural bias), map to no atom (zero S columns) and carry zero inputs.
-        s_inputs_st, s_st, z_st, structural_attn_bias = self.expand_and_refine(
-            ifd, s_inputs, s_trunk, z_trunk, return_attn_bias=True, keep_padded=True)
+        if z_is_dev:
+            try:
+                if return_logits or distogram:
+                    pre_dist = hostlane.done(P.distogram_logits_device(z_trunk, NT))
+                s_inputs_st, s_st, z_st, structural_attn_bias = self.expand_and_refine(
+                    ifd, s_inputs, s_trunk, z_trunk, return_attn_bias=True, keep_padded=True)
+            finally:
+                ttnn.deallocate(z_trunk)
+            z_trunk = None
+        else:
+            s_inputs_st, s_st, z_st, structural_attn_bias = self.expand_and_refine(
+                ifd, s_inputs, s_trunk, z_trunk, return_attn_bias=True, keep_padded=True)
         # The chip is still running the refiner: the confidence head's z_base goes up behind it.
         z_base = P._confidence_upload_early(z_base)
         Nw = int(s_st.shape[0])
@@ -1205,6 +1235,6 @@ class OpenDDE:
             # the trunk and writes nothing back, so no coordinate depends on whether it ran.
             confs = P._confidences(s_inputs, s_trunk, hostlane.done(z_trunk), z_base, list(coords), feats,
                                    keep_logits=return_logits,  # upstream's output layout reads these
-                                   distogram=distogram, later=confidence_later)
+                                   distogram=distogram, later=confidence_later, pre_dist=pre_dist)
             return coords, _conf_shape(confs, n_sample)
         return coords
