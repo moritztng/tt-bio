@@ -1785,7 +1785,8 @@ def fused_tail_ln(x, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None, mov
                 ln_batch = False
     else:
         ln_batch = _t2_ln_batch_on(kt, nt, block[0], wg is not None, fold, moved, 0, stats, room, psig=psig, batch=batch)
-    ln_fused = _t2_ln_fused(ln_batch, retile, wg is not None, fold, moved, 0, stats)
+    ln_fused = 0 if (retile is not None and not ln_batch) else _t2_ln_fused(
+        ln_batch, retile, wg is not None, fold, moved, 0, stats)
     if no_gb:
         ln_fused &= ~2
     sbw = (int(T2_SBW) if T2_SBW is not None
