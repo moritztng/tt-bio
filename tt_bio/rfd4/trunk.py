@@ -1893,7 +1893,11 @@ BH_PROMOTE_LEVERS = frozenset({
     "pair_block_lofi", "trimul_t2pk", "trimul_t2_psig", "trimul_ln_fused",
     "trimul_t1b8_near", "trimul_t1_lofi",
 }) | BH_TOKEN_LEVERS
-BH_NORMAL_LEVERS = NORMAL_LEVERS | BH_PROMOTE_LEVERS
+#: Blackhole `pair_swiglu_ws` promotion (rfn-bh-pair-ws, state/rfn/BH-PAIR-WS.md): `pair_block_lofi_h2` (HiFi2
+#: LN/PB, bf16 LN/PB temporaries with mean kept in fp32, fused var+rstd, baked 1/C tile, in-place cb_out aliasing,
+#: and minimal srcA/srcB reconfigs). Overrides `pair_block_lofi` when both are present and stays in `TRAIN_DROPS`.
+BH_PAIR_WS_LEVERS = frozenset({"pair_block_lofi_h2"})
+BH_NORMAL_LEVERS = NORMAL_LEVERS | BH_PROMOTE_LEVERS | BH_PAIR_WS_LEVERS
 BH_FAST_LEVERS = BH_NORMAL_LEVERS
 #: The Wormhole token track (rfn-wh-token, state/rfn/WH-TOKEN2.md). Five levers that leave every step, recycle and
 #: trunk pass the model does alone and cut what the token track spends around them. Tracing the step is not one of
