@@ -62,7 +62,8 @@ cd "$WT"
 mkdir -p "$RUN"
 
 run_arm() {
-  local arm="$1" spec="$2" out="$RUN/$arm/c$CARD"
+  local arm="$1" spec="$2"
+  local out="$RUN/$arm/c$CARD"
   if [ -s "$out/done" ]; then
     echo "$(date -u +%FT%TZ) skip $MODE/$arm (done)"
     return 0
