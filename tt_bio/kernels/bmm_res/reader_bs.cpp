@@ -8,6 +8,7 @@
 // Optional defines (all off by default):
 //   BRES_BS_A_CHUNK=<R>  stream R rows per barrier/push in non-bulk mode (or per-R-row push in !TA bulk mode)
 //   BRES_BS_A_FIRST      load a[u] before b0[u] so compute can transpose a[u] while b0/b1 arrive
+//   BRES_BS_B0_OVLP      preload b0[first] and overlap b0[u+1] with compute/drain after load_a(u) (cb_b0 depth >= 2)
 #include "api/dataflow/dataflow_api.h"
 
 void kernel_main() {
@@ -191,6 +192,25 @@ void kernel_main() {
 #endif
     };
 
+#ifdef BRES_BS_B0_OVLP
+    if (count > 0) {
+        load_b0(first);
+        for (uint32_t u = first; u < first + count; ++u) {
+            load_a(u, 0, MT);
+            if (u + 1 < first + count) {
+                load_b0(u + 1);
+            } else if (tail_rc > 0) {
+                load_b0(tail_u);
+            }
+        }
+        if (tail_rc > 0) {
+            load_a(tail_u, tail_r0, tail_rc);
+        }
+    } else if (tail_rc > 0) {
+        load_b0(tail_u);
+        load_a(tail_u, tail_r0, tail_rc);
+    }
+#else
     for (uint32_t u = first; u < first + count; ++u) {
 #ifdef BRES_BS_A_FIRST
         load_a(u, 0, MT);
@@ -209,4 +229,5 @@ void kernel_main() {
         load_a(tail_u, tail_r0, tail_rc);
 #endif
     }
+#endif
 }

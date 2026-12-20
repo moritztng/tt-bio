@@ -557,16 +557,17 @@ def _build_whole_ch(a, b, out, C, mt, kt, nt, ta, tb, k_max, k_wr, fidelity, max
 def _build_b_split(a, b, out, C, mt, kt, nt, ta, tb, nb0, depth, fidelity, max_cores, abl=0, rot=False,
                    tail_split=1, a_depth=A_DEPTH, row_rot=False, a_bulk=False, b_pace=0, out_depth=2,
                    a_pace=0, b_ovlp=False, m2n2=False, ta_rows=1, a_chunk_rows=1, a_first=False,
-                   defer_bwait=False):
+                   defer_bwait=False, b0_ovlp=False, out_batch=False):
     g = a.device().compute_with_storage_grid_size()
     nb1 = nt - nb0
     avail = min(max_cores, g.x * g.y) if max_cores else g.x * g.y
     rem = C % avail
     ts = tail_split
     if avail == g.x * g.y and C >= avail and rem > 0:
-        while ts > 1 and (mt % ts != 0 or rem * ts > avail):
+        while ts > 1 and (mt % ts != 0 or rem * ts > avail or (m2n2 and (mt // ts) % 2 != 0)):
             ts //= 2
-    use_ts = (ts > 1 and avail == g.x * g.y and C >= avail and rem > 0 and mt % ts == 0 and rem * ts <= avail)
+    use_ts = (ts > 1 and avail == g.x * g.y and C >= avail and rem > 0
+              and mt % ts == 0 and rem * ts <= avail and (not m2n2 or (mt // ts) % 2 == 0))
     if use_ts:
         grid = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(g.x - 1, g.y - 1))])
     else:
@@ -617,13 +618,15 @@ def _build_b_split(a, b, out, C, mt, kt, nt, ta, tb, nb0, depth, fidelity, max_c
               + [("BRES_ROW_ROT", "1")] * bool(row_rot)
               + [("BRES_A_BULK", "1")] * use_a_bulk
               + ([("BRES_BS_A_CHUNK", str(use_a_chunk))] if use_a_chunk else [])
-              + [("BRES_BS_A_FIRST", "1")] * bool(a_first)
+              + [("BRES_BS_B0_OVLP", "1")] * bool(b0_ovlp)
+              + [("BRES_BS_A_FIRST", "1")] * (bool(a_first) and not bool(b0_ovlp))
               + ([("BRES_B_PACE", str(int(b_pace)))] if b_pace else [])
               + ([("BRES_A_PACE", str(int(a_pace)))] if a_pace else []))
     w_defs = ([("BRES_NO_WRITE", "1")] * bool(abl & 2) + [("BRES_NO_B", "1")] * bool(abl & 8)
               + [("BRES_ROT", "1")] * bool(rot) + [("BRES_ROW_ROT", "1")] * bool(row_rot)
               + [("BRES_BS_OVLP", "1")] * bool(b_ovlp)
               + [("BRES_BS_M2N2", "1")] * bool(m2n2)
+              + [("BRES_BS_OUT_BATCH", "1")] * (bool(out_batch) and bool(m2n2) and out_depth >= 4 and out_depth % 2 == 0)
               + ([("BRES_B_PACE", str(int(b_pace)))] if b_pace else []))
     c_defs = ([("BRES_NO_MM", "1")] * bool(abl & 1)
               + [("BRES_BS_M2N2", "1")] * bool(m2n2)
@@ -663,7 +666,8 @@ def matmul(a, b, compute_kernel_config=None, transpose_a=False, transpose_b=Fals
            res_a=False, tail_n_split=1, l1_rot=True, a_chunk_rows=4, out_depth=None,
            ag_raw=None, a_raw_tiles=None, a_pace=4, b_pace=0, whole_ch=None,
            read_rot=None, row_rot=None, a_bulk=None, b_split_cols=None,
-           b_ovlp=False, m2n2=False, ta_rows=1, a_first=False, defer_bwait=False, bs_a_chunk=1):
+           b_ovlp=False, m2n2=False, ta_rows=1, a_first=False, defer_bwait=False, bs_a_chunk=1,
+           b0_ovlp=False, out_batch=False):
     """``a @ b`` over the channel axis as a new bf16 DRAM tensor, or None if the call is outside what the kernel does.
 
     It sums K in an fp32 dest at the caller's fidelity (HiFi4 without a config); a bf16-dest config declines.
@@ -689,7 +693,7 @@ def matmul(a, b, compute_kernel_config=None, transpose_a=False, transpose_b=Fals
                   a_bulk=A_BULK if a_bulk is None else a_bulk,
                   b_split_cols=b_split_cols,
                   b_ovlp=b_ovlp, m2n2=m2n2, ta_rows=ta_rows, a_first=a_first, defer_bwait=defer_bwait,
-                  bs_a_chunk=bs_a_chunk)
+                  bs_a_chunk=bs_a_chunk, b0_ovlp=b0_ovlp, out_batch=out_batch)
     STATS[out is None] += 1
     if res_a:
         RES_A_STATS[out is None] += 1
@@ -701,7 +705,8 @@ def _matmul(a, b, compute_kernel_config, transpose_a, transpose_b, budget, max_c
             res_a=False, tail_n_split=1, l1_rot=True, a_chunk_rows=4, out_depth=None,
             ag_raw=None, a_raw_tiles=None, a_pace=4, b_pace=0, whole_ch=False,
             read_rot=True, row_rot=False, a_bulk=False, b_split_cols=None,
-            b_ovlp=False, m2n2=False, ta_rows=1, a_first=False, defer_bwait=False, bs_a_chunk=1):
+            b_ovlp=False, m2n2=False, ta_rows=1, a_first=False, defer_bwait=False, bs_a_chunk=1,
+            b0_ovlp=False, out_batch=False):
     if _ops().declines_under_tape("bmm_res", a, b):
         return None
     if compute_kernel_config is not None and not compute_kernel_config.fp32_dest_acc_en:
@@ -751,21 +756,31 @@ def _matmul(a, b, compute_kernel_config, transpose_a, transpose_b, budget, max_c
         out = ttnn.allocate_tensor_on_device(ttnn.Shape(shape), out_dtype, ttnn.TILE_LAYOUT, dev, out_mc)
         rot = bool(rot(out) if callable(rot) else rot)
         use_a_bulk = bool(a_bulk) and a_depth >= mt and a_depth % mt == 0
+        # Guard against classic reader/compute deadlock: a_first loads all MT rows of a before b0,
+        # which stalls cb_reserve_back(cb_a) against compute's wait_b() unless a_bulk fits all MT rows.
+        use_b0_ovlp = bool(b0_ovlp)
+        use_a_first = bool(a_first) and not use_b0_ovlp
+        if use_a_first and not use_a_bulk:
+            return None
+        use_out_batch = bool(out_batch) and use_m2n2 and od >= 4 and od % 2 == 0 and nt % 2 == 0 and mt % 2 == 0
+        if bool(out_batch) and not use_out_batch:
+            return None
         bp = int(b_pace or DRAM_B_PACE)
         ap = int(a_pace) if (a_pace and a_pace != 4) else 0
         bs_ac = int(bs_a_chunk) if (bs_a_chunk and int(bs_a_chunk) > 1 and a_depth >= int(bs_a_chunk)) else 1
         key = ("bs", dev.id(), tuple(sa), tuple(sb), a.dtype, b.dtype, bt_a, bt_b, out_mc.buffer_type,
                transpose_a, transpose_b, nb0, bd, od, a_depth, fidelity, max_cores, abl, rot, out_dtype,
                tail_split, bool(row_rot), use_a_bulk, bp, ap, bool(b_ovlp), use_m2n2, eff_tr, bs_ac,
-               bool(a_first), bool(defer_bwait))
+               use_a_first, bool(defer_bwait), use_b0_ovlp, use_out_batch)
         entry = _CACHE.get(key)
         if entry is None:
             kernels, cbs = _build_b_split(a, b, out, C, mt, kt, nt, transpose_a, transpose_b, nb0, bd,
                                           fidelity, max_cores, abl=abl, rot=rot, tail_split=tail_split,
                                           a_depth=a_depth, row_rot=row_rot, a_bulk=use_a_bulk, b_pace=bp,
                                           out_depth=od, a_pace=ap, b_ovlp=b_ovlp, m2n2=use_m2n2,
-                                          ta_rows=eff_tr, a_chunk_rows=bs_ac, a_first=a_first,
-                                          defer_bwait=defer_bwait)
+                                          ta_rows=eff_tr, a_chunk_rows=bs_ac, a_first=use_a_first,
+                                          defer_bwait=defer_bwait, b0_ovlp=use_b0_ovlp,
+                                          out_batch=use_out_batch)
             pd = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
             entry = _CACHE[key] = {"pd": pd, "pks": list(pd.kernels)}
         elif isinstance(entry, tuple):
