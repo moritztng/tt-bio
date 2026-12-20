@@ -309,7 +309,9 @@ ALWI void pb_row() {
 #endif
 #endif
     binop_with_scalar_tile_init();
+#ifndef WS_PB_INVC_TILE
     mul_unary_tile(1, WS_PB_INVC);
+#endif
     add_unary_tile(1, WS_PB_EPS);
     rsqrt_tile_init();
     rsqrt_tile(1);

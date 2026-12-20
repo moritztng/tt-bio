@@ -215,8 +215,14 @@ void kernel_main() {
         const uint32_t tw = get_tile_size(cb_pw);
         cb_reserve_back(cb_one, 1);
         volatile tt_l1_ptr uint32_t* one = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_one));
+#ifdef WS_PB_INVC_TILE
+        const uint32_t h = ((static_cast<uint32_t>(WS_PB_INVC) + 0x8000u) >> 16) & 0xffffu;
+        const uint32_t fill = (h << 16) | h;
+#else
+        const uint32_t fill = 0x3F803F80u;   // two bf16 1.0
+#endif
         for (uint32_t i = 0; i < tw / 4; ++i) {
-            one[i] = 0x3F803F80u;   // two bf16 1.0
+            one[i] = fill;
         }
         cb_push_back(cb_one, 1);
         cb_reserve_back(cb_pw, KT);
