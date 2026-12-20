@@ -32,6 +32,12 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
   Accuracy holds on the normal grade (CA-lDDT -0.0006, docking 24 of 44 both ways); results are not bit-identical
   to the previous release. `TT_BIO_LEVERS=-opm_fused,-atom_dit_fuse` turns them off
   ([details](docs/tuning-flags.md#tt_bio_levers)).
+- **Boltz-2 token-DiT FFN transition uses FPU multiply on Blackhole at 481-512 tokens** (`dit_fc12g_fpu`,
+  normal and `--fast`). Replaces exact-partials emulation in `fc12g_b2a_8x12` (24x/step), cutting 0.10-0.11 s
+  per 512-token fold (8/8 quads negative, AICLK 1296.5-1309 MHz; 0.265 s warm median across the 512-crop grade).
+  Accuracy passes on the 44-fold cropped-512 normal grade (pose 0.509 A median vs 0.60 A bar and 2.144 A floor,
+  CA-lDDT -0.0007, DockQ +0.0000, docking 24/44 both ways); non-512 shapes are unchanged.
+  `TT_BIO_LEVERS=-dit_fc12g_fpu` turns it off ([details](docs/tuning-flags.md#tt_bio_levers)).
 - **RFD4 designs are faster on Wormhole whenever the token count is padded to its bucket.** A padded call now
   carries the same block-fp8 pair stream an unpadded one already had (`mask_at_mix_z8`, which `--fast` already
   carried and normal now takes too). Four 336-token designs in the 352 bucket take 15.68 s each instead of 16.47

@@ -94,6 +94,15 @@ WHOLE_CH_MAX_TILES = 64
 #: L1 a core may spend on CBs: b depth * kt * nt + a A_DEPTH * kt (+ kt bf16 staged for transpose_a) + out 2 * nt tiles.
 L1_BUDGET = 1200 * 1024
 _CACHE: dict = {}
+_TT = None
+
+
+def _tt():
+    global _TT
+    if _TT is None:
+        from . import tenstorrent as tt
+        _TT = tt
+    return _TT
 
 
 def _groups(kt, nb, ns, transpose_a, small=False, ta_ag=0):
@@ -506,8 +515,8 @@ def _matmul(a, b, compute_kernel_config, transpose_a, transpose_b, budget, max_c
         return None
     fidelity = ttnn.MathFidelity.HiFi4 if compute_kernel_config is None else compute_kernel_config.math_fidelity
     if transpose_a and fidelity == ttnn.MathFidelity.HiFi2:
-        from .tenstorrent import arch_name, lever
-        if lever("bres_ta_hifi3") and arch_name() == "wormhole_b0":
+        tt = _tt()
+        if tt.lever("bres_ta_hifi3") and tt.arch_name() == "wormhole_b0":
             fidelity = ttnn.MathFidelity.HiFi3
     for t in (a, b):
         mc = t.memory_config()
@@ -541,15 +550,18 @@ def _matmul(a, b, compute_kernel_config, transpose_a, transpose_b, budget, max_c
                b.memory_config().buffer_type, out.memory_config().buffer_type,
                transpose_a, transpose_b, bd, od, a_chunk_rows, ag_r, rt_r, fidelity, max_cores, abl, rot,
                out_dtype, tail_split, tail_n_split, bool(l1_rot), a_pace, b_pace)
-        if key not in _CACHE:
-            _CACHE[key] = _build_res_a(a, b, out, C, mt, kt, nt, transpose_a, transpose_b, fidelity, max_cores,
-                                       abl=abl, rot=rot, tail_split=tail_split, tail_n_split=tail_n_split,
-                                       l1_rot=l1_rot, b_depth=bd, out_depth=od, a_chunk_rows=a_chunk_rows,
-                                       ag_raw=ag_r, a_raw_tiles=rt_r, a_pace=a_pace, b_pace=b_pace)
-        kernels, cbs = _CACHE[key]
-        kernels[0].common_runtime_args = [b.buffer_address()]
-        kernels[1].common_runtime_args = [out.buffer_address(), a.buffer_address()]
-        return ttnn.generic_op([a, b, out], ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs))
+        entry = _CACHE.get(key)
+        if entry is None:
+            kernels, cbs = _build_res_a(a, b, out, C, mt, kt, nt, transpose_a, transpose_b, fidelity, max_cores,
+                                        abl=abl, rot=rot, tail_split=tail_split, tail_n_split=tail_n_split,
+                                        l1_rot=l1_rot, b_depth=bd, out_depth=od, a_chunk_rows=a_chunk_rows,
+                                        ag_raw=ag_r, a_raw_tiles=rt_r, a_pace=a_pace, b_pace=b_pace)
+            pd = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
+            entry = _CACHE[key] = (pd, list(pd.kernels))
+        pd, pks = entry
+        pks[0].common_runtime_args = [b.buffer_address()]
+        pks[1].common_runtime_args = [out.buffer_address(), a.buffer_address()]
+        return ttnn.generic_op([a, b, out], pd)
     if whole_ch and not b8 and split in (None, False, 1) and tail_split == 1 and depth is None:
         if isinstance(whole_ch, tuple):
             k_cap, kw_cap = int(whole_ch[0]), int(whole_ch[1])
@@ -570,14 +582,17 @@ def _matmul(a, b, compute_kernel_config, transpose_a, transpose_b, budget, max_c
             key = ("wc", dev.id(), tuple(sa), tuple(sb), a.dtype, b.dtype, a.memory_config().buffer_type,
                    b.memory_config().buffer_type, out.memory_config().buffer_type,
                    transpose_a, transpose_b, k_max, k_wr, fidelity, max_cores, abl, rot, out_dtype)
-            if key not in _CACHE:
-                _CACHE[key] = _build_whole_ch(a, b, out, C, mt, kt, nt, transpose_a, transpose_b,
-                                              k_max, k_wr, fidelity, max_cores, abl=abl, rot=rot)
-            kernels, cbs = _CACHE[key]
-            kernels[0].common_runtime_args = [a.buffer_address(), b.buffer_address()]
-            kernels[1].common_runtime_args = [out.buffer_address()]
+            entry = _CACHE.get(key)
+            if entry is None:
+                kernels, cbs = _build_whole_ch(a, b, out, C, mt, kt, nt, transpose_a, transpose_b,
+                                               k_max, k_wr, fidelity, max_cores, abl=abl, rot=rot)
+                pd = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
+                entry = _CACHE[key] = (pd, list(pd.kernels))
+            pd, pks = entry
+            pks[0].common_runtime_args = [a.buffer_address(), b.buffer_address()]
+            pks[1].common_runtime_args = [out.buffer_address()]
             WHOLE_CH_STATS[0] += 1
-            return ttnn.generic_op([a, b, out], ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs))
+            return ttnn.generic_op([a, b, out], pd)
         WHOLE_CH_STATS[1] += 1
     ns, fit = _plan(kt, nt, MG.tile_bytes(a.dtype), MG.tile_bytes(b.dtype), budget, transpose_a, split,
                     out_bytes=ob, a_depth=a_depth, ta_ag=ta_ag)
@@ -608,10 +623,13 @@ def _matmul(a, b, compute_kernel_config, transpose_a, transpose_b, budget, max_c
            b.memory_config().buffer_type, out.memory_config().buffer_type,
            transpose_a, transpose_b, ns, depth, fidelity, max_cores, abl, b8, rot, out_dtype,
            tail_split, a_depth, ta_ag, bool(READ_ROT))
-    if key not in _CACHE:
-        _CACHE[key] = _build(a, b, out, C, mt, kt, nt, transpose_a, transpose_b, ns, depth, fidelity, max_cores, abl, b8,
-                             rot, tail_split=tail_split, a_depth=a_depth, ta_ag=ta_ag)
-    kernels, cbs = _CACHE[key]
-    kernels[0].common_runtime_args = [a.buffer_address(), b.buffer_address()]
-    kernels[1].common_runtime_args = [out.buffer_address()]
-    return ttnn.generic_op([a, b, out], ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs))
+    entry = _CACHE.get(key)
+    if entry is None:
+        kernels, cbs = _build(a, b, out, C, mt, kt, nt, transpose_a, transpose_b, ns, depth, fidelity, max_cores, abl, b8,
+                              rot, tail_split=tail_split, a_depth=a_depth, ta_ag=ta_ag)
+        pd = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
+        entry = _CACHE[key] = (pd, list(pd.kernels))
+    pd, pks = entry
+    pks[0].common_runtime_args = [a.buffer_address(), b.buffer_address()]
+    pks[1].common_runtime_args = [out.buffer_address()]
+    return ttnn.generic_op([a, b, out], pd)
