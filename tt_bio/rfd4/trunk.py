@@ -1429,7 +1429,7 @@ class PairUpdate(_TokLinMixin, Module):
         if lever("pair_block"):
             from .. import pair_swiglu_ws
             g = lambda k: self.weights[f"transition_out.{k}"].float()  # noqa: E731
-            if lever("pair_block_fast") or lever("pair_block_lofi"):
+            if lever("pair_block_fast") or lever("pair_block_lofi") or lever("pair_block_lofi_h2"):
                 self.tr_ws = pair_swiglu_ws.relu_weights_folded(
                     g("linear_1.weight").t(), g("linear_1.bias"),
                     g("linear_2.weight").t(), g("linear_2.bias"),
@@ -1545,18 +1545,21 @@ class PairUpdate(_TokLinMixin, Module):
         ln = (self.tr_ln_w, self.tr_ln_b)
         if not pair_swiglu_ws.relu_eligible(z, w1, w2, ln, resid=resid):
             return None
-        fast = lever("pair_block_fast") or lever("pair_block_lofi")
-        lofi = lever("pair_block_lofi")
+        lofi_h2 = lever("pair_block_lofi_h2")
+        lofi = lever("pair_block_lofi") or lofi_h2
+        fast = lever("pair_block_fast") or lofi
         ufid = None if ops.taping() else getattr(self, "_untaped_relu_fid", None)
         if ufid is not None:
-            fid, aux_fid, act8 = ufid, None, False
+            fid, aux_fid, act8, ln_pb_fast = ufid, None, False, False
+        elif lofi_h2:
+            fid, aux_fid, act8, ln_pb_fast = ttnn.MathFidelity.LoFi, ttnn.MathFidelity.HiFi2, True, True
         elif lofi:
-            fid, aux_fid, act8 = ttnn.MathFidelity.LoFi, ttnn.MathFidelity.HiFi4, True
+            fid, aux_fid, act8, ln_pb_fast = ttnn.MathFidelity.LoFi, ttnn.MathFidelity.HiFi4, True, False
         else:
             fid = ttnn.MathFidelity.HiFi2 if lever("pair_block_hifi2") else self.compute_kernel_config.math_fidelity
-            aux_fid, act8 = None, False
+            aux_fid, act8, ln_pb_fast = None, False, False
         kw = dict(fidelity=fid, ln=ln + (EPS,), resid=resid,
-                  fast=fast, folded=self.tr_ws_folded, act8=act8, aux_fidelity=aux_fid)
+                  fast=fast, folded=self.tr_ws_folded, act8=act8, aux_fidelity=aux_fid, ln_pb_fast=ln_pb_fast)
         if pb is not None and resid is z and pair_swiglu_ws.pb_eligible(z):
             z, zb, self.biases = pair_swiglu_ws.pair_relu(z, w1, b1, w2, b2, pb=pb, **kw)
             return z, zb
@@ -1949,6 +1952,10 @@ WH_TOKBLOCK_LEVERS = frozenset({"tok_out_mm_gres", "tok_adaln_node_norm", "tok_f
 #: `trimul_t2_psig`, `trimul_t1b8_near`, and `pair_bias_fuse`, leaving `--fast` +4.25 s/d slower than normal at
 #: 352 b4 (`17.3655` vs `13.1173 s/d`, `state/rfn/WH-PROMOTE.md`). All five are graded in `WH_NORMAL_LEVERS`
 #: alongside `mask_at_mix_z8` (n=32 binder grade PASS, `state/rfn/WH-TAIL2.md`, `state/rfn/WH-PROMOTE.md`).
+#: `rfd4_pair_init` (rfn-pair-init / rfn-wh-pair-init, state/rfn/WH-PAIR-INIT.md): single-pass on-card initial pair
+#: kernel + static `PairPalette`, 336 b4 13.4307 -> 13.0065 s/d (-0.4242 s/d, 1.0326x, AICLK 1000 MHz, n=32 binder
+#: grade PASS). Kept off Blackhole default (-0.52% at 512 b16 l2) and isolated from training via `TRAIN_DROPS` and
+#: `not ops.taping()`.
 #: `WH_NORMAL_LEVERS` adds `trimul_t1_stats`: outer_residual writes the LayerNorm row mean and
 #: rstd of the z it emits, so the outgoing triangle multiplication's T1 skips its own reduction. `pair_bias_fuse`
 #: (also in `NORMAL_LEVERS` for Blackhole, 64 B rows via `WS_PB_PAIR`): the pair transition also computes the next
@@ -1991,7 +1998,8 @@ WH_TOKBLOCK_LEVERS = frozenset({"tok_out_mm_gres", "tok_adaln_node_norm", "tok_f
 #: (HiFi2 bf16, -1.116 s at b4, n=32 PASS) remains opt-in. Blackhole is graded separately.
 #: `WH_T1_LEVERS` is the T1 stack above (-0.362 s a design at 336 b4, n=32 grade PASS, state/rfn/WH-T1.md).
 WH_NORMAL_LEVERS = (NORMAL_LEVERS | {"trimul_t1_stats", "trimul_t1_fgmask", "trimul_t2_psig", "trimul_t1b8_near",
-                                     "pair_block_lofi", "trimul_t2pk", "trimul_ln_fused", "mask_at_mix_z8"}
+                                     "pair_block_lofi", "trimul_t2pk", "trimul_ln_fused", "mask_at_mix_z8",
+                                     "rfd4_pair_init"}
                     | WH_TOKEN_LEVERS | WH_T1_LEVERS | WH_TOKBLOCK_LEVERS)
 WH_FAST_LEVERS = WH_NORMAL_LEVERS
 
@@ -2005,8 +2013,9 @@ WH_FAST_LEVERS = WH_NORMAL_LEVERS
 RECYCLE_SERVE = ""
 
 TRAIN_DROPS = frozenset({"dit_sigf32", "pair_bf16z", "tok_recycle_mm", "tok_w8", "transition_b8",
-                         "pair_block_fast", "pair_block_lofi", "trimul_t1_lofi", "t1_ln_nogb", "trimul_t1_xn8",
-                         "trimul_t1_wpair", "trimul_t1_gwrp4",
+                         "pair_block_fast", "pair_block_lofi", "pair_block_lofi_h2",
+                         "trimul_t1_lofi", "t1_ln_nogb", "trimul_t1_xn8",
+                         "trimul_t1_wpair", "trimul_t1_gwrp4", "rfd4_pair_init",
                          "trimul_t2pk", "trimul_t2_psig", "trimul_ln_fused", "trimul_t1b8_near",
                          "tok_rms_adaln_packed", "tok_min_mm_f16", "tok_mm2d",
                          "tok_out_mm_gres", "tok_adaln_node_norm", "tok_fc_mm_gate"})

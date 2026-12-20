@@ -20,7 +20,7 @@ def _fake_tensor(shape=(4, 352, 352, 384), dtype=ttnn.bfloat16):
 
 
 def test_pair_block_fast_and_lofi_lever_sets(monkeypatch):
-    for name in ("pair_block_fast", "pair_block_lofi"):
+    for name in ("pair_block_fast", "pair_block_lofi", "pair_block_lofi_h2"):
         assert name in T.LEVERS
         assert name in T.UNGRADED_LEVERS
         assert name in TR.TRAIN_DROPS
@@ -28,8 +28,9 @@ def test_pair_block_fast_and_lofi_lever_sets(monkeypatch):
         assert name not in T.FAST_LEVERS
         assert name not in TR.NORMAL_LEVERS
         assert name not in TR.FAST_LEVERS
-    assert "pair_block_fast" not in TR.WH_NORMAL_LEVERS
-    assert "pair_block_fast" not in TR.WH_FAST_LEVERS
+    for name in ("pair_block_fast", "pair_block_lofi_h2"):
+        assert name not in TR.WH_NORMAL_LEVERS
+        assert name not in TR.WH_FAST_LEVERS
     assert "pair_block_lofi" in TR.WH_NORMAL_LEVERS
     assert "pair_block_lofi" in TR.WH_FAST_LEVERS
     monkeypatch.delenv("TT_BIO_LEVERS", raising=False)
@@ -103,6 +104,24 @@ def test_pair_relu_fast_and_lofi_defines(monkeypatch):
     assert d["WS_ACT8"] == "1"
     assert d["LN_FIDELITY"] == "MathFidelity::HiFi4"
     assert d["WS_PB_FID"] == "MathFidelity::HiFi4"
+    assert "LN_FUSE_RSTD" not in d and "WS_PB_NO_ZB_PACK" not in d
+
+    # pair_block_lofi_h2 with pb on bf16 and bfp8 pair streams
+    W.pair_relu(x, None, None, None, None, fidelity=ttnn.MathFidelity.LoFi, ln=ln, resid=x, pb=pb,
+                fast=True, folded=True, act8=True, aux_fidelity=ttnn.MathFidelity.HiFi2, ln_pb_fast=True)
+    fid, d = seen[-1]
+    assert fid == ttnn.MathFidelity.LoFi
+    assert d["LN_FIDELITY"] == "MathFidelity::HiFi2" and d["WS_PB_FID"] == "MathFidelity::HiFi2"
+    assert d["LN_FUSE_RSTD"] == "1" and d["WS_FC1_SRCAREG"] == "1"
+    assert d["WS_PB_NO_ZB_PACK"] == "1" and d["WS_PB_NO_RECFG"] == "1"
+    assert "WS_PB_MIN_RECFG" not in d
+
+    x8 = _fake_tensor(dtype=ttnn.bfloat8_b)
+    W.pair_relu(x8, None, None, None, None, fidelity=ttnn.MathFidelity.LoFi, ln=ln, resid=x8, pb=pb,
+                fast=True, folded=True, act8=True, aux_fidelity=ttnn.MathFidelity.HiFi2, ln_pb_fast=True)
+    _, d = seen[-1]
+    assert d["WS_Z8"] == "1" and d["WS_PB_MIN_RECFG"] == "1"
+    assert "WS_PB_NO_RECFG" not in d
 
     # Separate float32 residual stream must NOT use WS_RES_X
     r32 = _fake_tensor(dtype=ttnn.float32)
