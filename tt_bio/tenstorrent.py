@@ -12377,7 +12377,7 @@ class TriangleMultiplication(Module):
         # byte line cannot see fragmentation. OpenDDE's refiner at 1024 residues is bucketed to 2048
         # structural tokens, exactly 3 GiB, and DRAM refused it with 8 GB free but a largest free
         # block 3 MB per bank short of the request.
-        row_norm = prod(shp) * (2 if x.dtype == ttnn.bfloat16 else 4) > TRIMUL_IN_NORM_ROWBLOCK_BYTES
+        row_norm = prod(shp) * (1 if x.dtype == ttnn.bfloat8_b else 2 if x.dtype == ttnn.bfloat16 else 4) > TRIMUL_IN_NORM_ROWBLOCK_BYTES
         x_norm_in = None
         # T1 (the `trimul_t1` lever): the input norm, the
         # gated in-projection with the mask and both channel moves, and the tail's g_out, as one
@@ -16805,7 +16805,8 @@ def _dit_transition_sharded(a, w_sw, w_gt, w_ab, w_ba, ckc, w3=None, out_fn=None
 def _ws_applies(x, ckc) -> bool:
     """`transition_ws` is on and this pair input can take it: 4-D bf16, no tape, and not where the
     Wormhole fp32-dest guard is on (the kernel keeps all of K in dest)."""
-    return (lever("transition_ws") and len(x.shape) == 4 and not ops.taping() and x.dtype == ttnn.bfloat16
+    return (lever("transition_ws") and len(x.shape) == 4 and not ops.taping()
+            and (x.dtype == ttnn.bfloat16 or (x.dtype == ttnn.bfloat8_b and lever("pair_bfp8z")))
             and not _dest_guard.tail_exposed(ckc))
 
 

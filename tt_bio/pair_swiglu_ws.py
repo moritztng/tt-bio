@@ -140,7 +140,7 @@ RES_X = True
 
 def _res_x(x, ln, resid, resid2) -> bool:
     """The prologue's raw x row is the residual (`x + f(LN(x))`): fc3 seeds from it in c_5 (WS_RES_X), no c_20."""
-    return RES_X and bool(ln) and resid is x and resid2 is None
+    return RES_X and bool(ln) and resid is x and resid2 is None and x.dtype == ttnn.bfloat16
 
 
 def gres_eligible(x, w12, w3, resid, gate, l1acc=False) -> bool:
@@ -193,11 +193,13 @@ def _form_ok(x, w12, w3, ln=(), resid=None, resid2=None) -> bool:
     if not (kt == int(w12.shape[0]) // 32 and int(w12.shape[1]) == 2 * int(w3.shape[0])
             and nh % _SW == 0 and (ct <= 4 or ct % 2 == 0)):
         return False
-    if ln and (x.dtype != ttnn.bfloat16 or not all(_ln_vec_ok(v, 32 * kt) for v in ln if v is not None)):
+    if ln and (not (x.dtype == ttnn.bfloat16 or (x.dtype == ttnn.bfloat8_b and resid is x and resid2 is None))
+               or not all(_ln_vec_ok(v, 32 * kt) for v in ln if v is not None)):
         return False
     for r in (resid, resid2):
         if r is not None and not (
-                r.dtype == ttnn.bfloat16 and r.layout == ttnn.TILE_LAYOUT
+                (r.dtype == ttnn.bfloat16 or (r is x and x.dtype == ttnn.bfloat8_b and bool(ln) and resid2 is None))
+                and r.layout == ttnn.TILE_LAYOUT
                 and r.memory_config().memory_layout == ttnn.TensorMemoryLayout.INTERLEAVED
                 and r.memory_config().buffer_type == ttnn.BufferType.DRAM
                 and [int(d) for d in r.padded_shape] == [int(d) for d in x.padded_shape][:-1] + [32 * ct]):
@@ -418,6 +420,8 @@ def pair_swiglu(x, w12, w3, fidelity=ttnn.MathFidelity.HiFi4, defines=(), silu_p
             and rows is None and resid_src is None and not out32
         rows_g = math.prod([int(d) for d in gres.padded_shape][:-1]) // 32
         defines = tuple(defines) + (("WS_RES32", "1"), ("WS_GRES", "1"), ("WS_GRES_ROWS", str(rows_g)))
+    elif resid_src is None and resid is x and x.dtype == ttnn.bfloat8_b and ln is not None:
+        defines = tuple(defines) + (("WS_RES32", "1"), ("WS_RES_NOCOPY", "1"), ("WS_Z8", "1"))
     elif resid_src is None and _res_x(x, ln, resid, resid2):
         defines = tuple(defines) + (("WS_RES_X", "1"),)
     if ln is not None:

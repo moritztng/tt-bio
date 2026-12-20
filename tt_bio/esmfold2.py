@@ -298,8 +298,21 @@ class FoldingTrunkModel(Module):
         ]
 
     def __call__(self, z: ttnn.Tensor, mask: ttnn.Tensor | None = None) -> ttnn.Tensor:
+        from .tenstorrent import is_wormhole
+        z8 = (mask is None and z.dtype == ttnn.bfloat16 and len(z.shape) == 4
+              and int(z.shape[0]) == 1 and int(z.shape[1]) == int(z.shape[2])
+              and int(z.shape[1]) % 32 == 0 and len(self.blocks) >= 4
+              and lever("pair_bfp8z") and not is_wormhole())
+        if z8:
+            z_in = z
+            z = ttnn.typecast(z_in, ttnn.bfloat8_b)
+            ttnn.deallocate(z_in)
         for block in self.blocks:
             z = block(z, mask)
+        if z8 and z.dtype == ttnn.bfloat8_b:
+            z_out = z
+            z = ttnn.typecast(z_out, ttnn.bfloat16)
+            ttnn.deallocate(z_out)
         return z
 
 
