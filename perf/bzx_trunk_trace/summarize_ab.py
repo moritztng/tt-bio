@@ -58,8 +58,12 @@ def grade_file(path: Path):
                      "load": (float(fon["loadavg"][0]) + float(foff["loadavg"][0])) / 2,
                      "clk": min(c_on, c_off)})
 
+    ab_stats = d.get("ab_attr_s") or d.get("ab_lever_s") or {}
     out = {"file": path.name,
-           "lever": (d.get("ab_lever_s") or {}).get("lever") or d.get("ab_lever"),
+           "lever": ab_stats.get("lever") or d.get("ab_attr") or d.get("ab_lever"),
+           "balanced_delta_s": ab_stats.get("balanced_delta_s"),
+           "balanced_se_s": ab_stats.get("balanced_se_s"),
+           "n_quads": ab_stats.get("n_quads"),
            "n_pairs": len(by_pair), "n_kept": len(kept), "rejected": rejected,
            "bit_exact": on_shas == off_shas and len(on_shas) == 1,
            "pairs": kept}
@@ -118,12 +122,12 @@ def main():
             continue
         r = grade_file(p)
         v = verdict(r, floor_s)
-        print("[%-30s] %-28s n=%s delta=%ss (off=%s -> on=%s, neg=%s/%s, noise=%s, clk=%s..%s, "
+        print("[%-30s] %-28s n=%s delta=%ss bal=%s+-%ss (q=%s) (off=%s -> on=%s, neg=%s/%s, noise=%s, clk=%s..%s, "
               "load_med=%s, exact=%s) deltas=%s rej=%s"
-              % (p.name, v, r["n_kept"], r.get("median_delta_s"), r.get("off_median_s"),
-                 r.get("on_median_s"), r.get("n_neg"), r["n_kept"], r.get("abs_pair_noise_s"),
-                 r.get("clk_min"), r.get("clk_median"), r.get("load_median"), r["bit_exact"],
-                 r.get("deltas_s"), r["rejected"]))
+              % (p.name, v, r["n_kept"], r.get("median_delta_s"), r.get("balanced_delta_s"), r.get("balanced_se_s"),
+                 r.get("n_quads"), r.get("off_median_s"), r.get("on_median_s"), r.get("n_neg"), r["n_kept"],
+                 r.get("abs_pair_noise_s"), r.get("clk_min"), r.get("clk_median"), r.get("load_median"),
+                 r["bit_exact"], r.get("deltas_s"), r["rejected"]))
 
 
 if __name__ == "__main__":
