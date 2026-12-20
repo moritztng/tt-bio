@@ -112,7 +112,7 @@ def main():
     )
 
     def run_ship():
-        qkvg = ttnn.experimental.minimal_matmul(tx, tw, bias=tb, dtype=ttnn.bfloat16, compute_kernel_config=ckc_f16, config=mm_cfg)
+        qkvg = ttnn.experimental.minimal_matmul(tx, tw, bias_tensor=tb, dtype=ttnn.bfloat16, compute_kernel_config=ckc_f16, config=mm_cfg)
         qh, kh, vh = RQ.qkv_qk_rms_heads_packed(qkvg, tgq, tgk, H, args.eps, packed_chunks=4)
         return (qh, kh, vh, qkvg)
 
