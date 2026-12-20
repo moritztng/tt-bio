@@ -1312,6 +1312,13 @@ counterbalanced over four parts and eight chips, 32 designs an arm), and under `
 seed-to-seed spread (32/32 under), radius of gyration KS p is 0.999, clashes and bond outliers are unchanged at
 zero, and the binder grade passes. `t1_ln_nogb` only applies to a checkpoint whose T1 LayerNorm bias is zero
 (`nvidia/RFD4-Proteina`'s is); one with a bias keeps the previous kernel. Blackhole and RFD4 training are unchanged.
+Opt-in (in no default set): `trimul_t1_wpair` (`T1_WPAIR=2`) replaces T1's gather staging buffers with a
+pair-combined mantissa hold (`SLOTS * 32 * 512 B` per RISC in DRAM face-pair layout) and issues interleaved 512 B
+mantissa + 32 B exponent writes once per face pair instead of per 8-row item, with a deferred flush at the next pair.
+Gated by the `0.85 * l1_bank_bytes` check so `bfp8` 336/352 calls enable it and `bf16` calls fall back to the
+previous writer. On `.108` at 336 b4 (AICLK 1000 MHz, counterbalanced same-chip ABBA inside one cell) it saves
+0.440 s a design (`14.900 -> 14.421` chip 14, `14.926 -> 14.526` chip 8, 1.030x) and is bit-exact (28/28 design
+digests identical).
 The triangle multiplication's input kernel writes its gate in block-fp8 for the output kernel to read
 (`trimul_t1g8`), and the output kernel's projection runs at HiFi2 (`trimul_tail_hifi2`), both RFD4's set only. The
 512-token trunk goes from 23.84 to 23.17 s a design (1.029x, 1350 MHz, paired), 384 1.024x and 256 1.032x; the
