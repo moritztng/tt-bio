@@ -640,11 +640,11 @@ class OF3AtomTransformer(Module):
             if kidx is not key_block_idxs_tt:
                 ttnn.deallocate(kidx)
 
-        if mc:
-            # to_memory_config returns its input when x already sits in DRAM, and then
-            # x_l1 IS x: freeing it would hand the caller a dead buffer.
+        if mc and x.memory_config().buffer_type != ttnn.BufferType.DRAM:
+            # to_memory_config may wrap the same device buffer in a new handle when x is
+            # already in DRAM, so guard on buffer_type and buffer_address instead of `is`.
             x, x_l1 = ttnn.to_memory_config(x, ttnn.DRAM_MEMORY_CONFIG), x
-            if x_l1 is not x:
+            if x_l1.buffer_address() != x.buffer_address():
                 ttnn.deallocate(x_l1)
         if n_atom == NP:
             return x
