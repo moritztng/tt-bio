@@ -58,6 +58,7 @@ from tt_bio.tenstorrent import (
     _SigBf16ColWin,
     _win_addcmul,
     sdpa32_mask,
+    sdpa32_mask_lowp,
     sdpa32_rows,
     _sdpa32_fused,
     trunk_compute_kernel_config,
@@ -185,17 +186,17 @@ def _attn_fp32(q, k, v, attn_mask, scale, ck, accurate_softmax: bool = False):
 
 
 def _sdpa32_mask(bias, scale):
-    """The cached pair bias as the `_sdpa32` mask under dit_qkvf: fp32, divided by `scale` (the program scales its mask with
-    the scores), padded to `sdpa32_rows`. Built once per block per fold, like the bias it replaces."""
+    """The cached pair bias as the `_sdpa32` mask under dit_qkvf: fp32 (or bf16/bfp8 via `sdpa32_mask_lowp`),
+    divided by `scale` (the program scales its mask with the scores), padded to `sdpa32_rows`."""
     f32 = ttnn.float32
     b = ttnn.typecast(bias, f32)
     m = ttnn.multiply(b, 1.0 / scale)
     ttnn.deallocate(b)
     if sdpa32_rows(int(m.shape[-1])) == int(m.shape[-1]):
-        return m
+        return sdpa32_mask_lowp(m)
     mp = sdpa32_mask(m)
     ttnn.deallocate(m)
-    return mp
+    return sdpa32_mask_lowp(mp)
 
 
 def _sdpa_bf16(q, k, v, attn_mask, scale):
