@@ -69,7 +69,7 @@ On a host without a Tenstorrent card, plain `pip install tt-bio` is enough: the 
 ### From GitHub / source
 Pin to a tagged release, track nightly `main` (may be untested), or work from an editable clone:
 ```bash
-pip install "tt-bio[tenstorrent] @ git+https://github.com/moritztng/tt-bio.git@v0.60.0"   # pinned release, see Releases for the latest
+pip install "tt-bio[tenstorrent] @ git+https://github.com/moritztng/tt-bio.git@v0.61.0"   # pinned release, see Releases for the latest
 pip install "tt-bio[tenstorrent] @ git+https://github.com/moritztng/tt-bio.git@main"     # nightly
 # or
 git clone https://github.com/moritztng/tt-bio.git
@@ -1035,6 +1035,7 @@ moves a structure, next to the seed-to-seed spread.
 | `TT_BIO_SDPA_WIDE_K` | on | Wider SDPA key chunk at twenty padded token lengths (288 to 1504) the shipped chunk does not divide. Not bit-exact there: moves a 686-residue structure 0.060-0.146 Å where a different seed moves it 3.69-7.28 Å. Every other length is unchanged. The fold-level speedup is unquoted because its one arm recorded no clock: [`docs/sdpa-wide-k-parity.md`](docs/sdpa-wide-k-parity.md). |
 | `TT_BIO_SWIGLU_GATE_LEGACY` | on (Blackhole) | ESMFold2 only: the pair transition's SiLU gate on the older binary multiply, about 1 s faster per 512-residue fold. Not bit-exact, inside the accuracy bar. [docs](docs/tuning-flags.md#tt_bio_swiglu_gate_legacy) |
 | `TT_BIO_TRIATT_BW_FUSED` | on inside a BindCraft 2 round, off elsewhere | Triangle attention's backward as one kernel that keeps its scores in L1: 238.88 MB a call against 9172.90. Gradients only. On Blackhole it walks the query axis in chunks above 288 tokens and serves every size to 864; Wormhole keeps the chunked recompute there. |
+| `TT_BIO_TOK_MIN_MM_BH` | off, opt-in (Blackhole only) | Opt-in Blackhole token-track block table for RFD4-Proteina measurement. Default off because it lost to the Wormhole block table at 256 tokens `b32 l16` on both `qb1` and `qb2` ([docs](docs/tuning-flags.md#tt_bio_tok_min_mm_bh)). |
 | `TT_BIO_TOKEN_BUCKET` | on | The one global off switch for token bucketing; `0` folds the exact token count instead of a padded one, slower. The legacy per-model flags are ANDed with it. |
 | `TT_BIO_TRANSITION_L1_ROWS` | on | Blackhole only: sizes each transition's row block from the card's L1 budget (Boltz-2, BoltzGen, OpenFold3). Bit-identical on the reference fixture at 298, 512, 768 and 1024 residues; 0.165 Å on the no-MSA prot leg. |
 | `TT_BIO_TRIATT_FUSED_QKVG` | on | Projects a triangle attention's query, key, value and gate in one pass. Bit for bit. |

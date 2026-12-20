@@ -320,13 +320,24 @@ void read_gate_block(
     const TensorAccessorType& gate, const TensorShape2D& shape, uint32_t tile_size, uint32_t page0, uint32_t d0_start,
     uint32_t d0_end, uint32_t d1_start, uint32_t d1_end) {
     constexpr uint32_t cb = tt::CBIndex::c_6;
+#ifdef MM_GRES_GATE_1ROW
+    cb_reserve_back(cb, N_block_tiles);
+    uint32_t ptr = get_write_ptr(cb);
+    for (uint32_t j = d1_start; j < d1_end && j < shape.logical_d1; j++, ptr += tile_size) {
+        noc_async_read_tile(page0 + j, gate, ptr);
+    }
+    noc_async_read_barrier();
+    cb_push_back(cb, N_block_tiles);
+#else
     uint32_t m_id = 0;
     for (uint32_t i = d0_start; i < d0_end; i++, m_id++) {
         cb_reserve_back(cb, N_block_tiles);
         uint32_t ptr = get_write_ptr(cb);
         for (uint32_t j = d1_start; j < d1_end && j < shape.logical_d1; j++, ptr += tile_size) {
             if (i < shape.logical_d0) {
-#if MM_GRES_GATE_MT > 0
+#if defined(MM_GRES_GATE_STRIDE) && MM_GRES_GATE_STRIDE > 0
+                noc_async_read_tile(page0 + ((i / MM_GRES_NT_ROWS) * MM_GRES_GATE_STRIDE) * GATE_WT + j, gate, ptr);
+#elif MM_GRES_GATE_MT > 0
                 noc_async_read_tile(page0 + (i % MM_GRES_GATE_MT) * GATE_WT + j, gate, ptr);
 #else
                 noc_async_read_tile(page0 + i * GATE_WT + j, gate, ptr);
@@ -340,6 +351,46 @@ void read_gate_block(
         cb_reserve_back(cb, N_block_tiles);
         cb_push_back(cb, N_block_tiles);
     }
+#endif
+}
+#endif
+
+#ifdef MM_GRES_DUAL
+template <uint32_t M_block_tiles, uint32_t N_block_tiles, typename AccHi, typename AccLo>
+void write_block_sync_granular_dual(
+    const AccHi& acc_hi,
+    const AccLo& acc_lo,
+    const TensorShape2D& shape,
+    uint32_t cb_hi,
+    uint32_t cb_lo,
+    uint32_t ts_hi,
+    uint32_t ts_lo,
+    uint32_t d0_start,
+    uint32_t d0_end,
+    uint32_t d1_start,
+    uint32_t d1_end) {
+    for (uint32_t m_id = 0; m_id < M_block_tiles; m_id++) {
+        cb_wait_front(cb_hi, N_block_tiles);
+        cb_wait_front(cb_lo, N_block_tiles);
+        uint32_t m_tile = d0_start + m_id;
+        if (m_tile < d0_end && m_tile < shape.logical_d0) {
+            uint32_t ptr_hi = get_read_ptr(cb_hi);
+            uint32_t ptr_lo = get_read_ptr(cb_lo);
+            for (uint32_t n_tile_id = d1_start; n_tile_id < d1_end; n_tile_id++) {
+                if (n_tile_id >= shape.logical_d1) {
+                    break;
+                }
+                uint32_t tile_id = m_tile * shape.logical_d1 + n_tile_id;
+                noc_async_write_tile(tile_id, acc_hi, ptr_hi);
+                noc_async_write_tile(tile_id, acc_lo, ptr_lo);
+                ptr_hi += ts_hi;
+                ptr_lo += ts_lo;
+            }
+        }
+        cb_pop_front(cb_hi, N_block_tiles);
+        cb_pop_front(cb_lo, N_block_tiles);
+    }
+    noc_async_writes_flushed();
 }
 #endif
 

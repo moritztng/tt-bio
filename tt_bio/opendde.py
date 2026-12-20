@@ -738,8 +738,13 @@ BH_S16 = frozenset({"dit_lean", "triatt_sdpa_tail"})
 # top-pose median 0.175 A (bar 0.60 A, A/A floor 1.305 A), DockQ +0.0012 [-0.0035, +0.0061], CA-lDDT +0.0003
 # [+0.0001, +0.0005], pLDDT -0.0002, ipTM -0.0015, docking 25/44 -> 25/44.
 BH_X8_N = WH_X8 | {"trimul_t1g8", "apb_sdpa", "apb_qkvf"} | TRIMUL_HIFI2
+# Blackhole normal and --fast arm trimul_t1_wstream (single-launch weight-streaming T1 via multicast).
+# In-lane ABBA on .33 galaxy-blackhole (160 W, 16t/lane, bxf-t1next, 2026-12-20), 100% bit-identical across all 4 seeds:
+#   opendde-v2 normal, 9TH6_512 (samples=1, 1331-1350 MHz): 41.2944 -> 40.2866 s (1.0250x, -1.008 s, reach 1056/fold)
+#   opendde-v2 normal, 28VJ_512 (samples=1, 1262-1337 MHz): 42.8141 -> 41.6248 s (1.0286x, -1.189 s)
+#   opendde-v2 --fast, 9TH6_512 (samples=5, 1331-1350 MHz): 48.5378 -> 47.5963 s (1.0198x, -0.942 s, reach 1088/fold)
 BH_NORMAL_LEVERS = ((NORMAL_LEVERS - WS_CHAIN - WH_APB - PAIR16 - {"dit_kc"} - WH_PVD_N)
-                    | {"trimul_bres_bh", "trimul_t1_il4", "trimul_t2_wmc", "ws_hsplit_wmc",
+                    | {"trimul_bres_bh", "trimul_t1_il4", "trimul_t1_wstream", "trimul_t2_wmc", "ws_hsplit_wmc",
                        "triatt_tail_wmc", "triatt_tail_t_pipe", "dit_mask_mcast"}
                     | BH_S15 | BH_S15B | BH_S16
                     | BH_DIT | BH_TRUNK | BH_S9 | BH_ATOM | BH_X8_N)
@@ -818,7 +823,8 @@ BH_FAST_DIT17 = frozenset({"dit_w8", "dit_act_l1", "dit_act_l1_tok", "dit_bias8"
                            "dit_cond_sh8", "dit_cond_hifi2", "dit_qkvf_h2", "dit_sdpa_rd", "dit_qsplit",
                            "dit_sig_bf16", "dit_sig_cons", "atom_adaln32", "atom_kvw", "atom_mod",
                            "atom_trans_gres"})
-BH_FAST_LEVERS = (((WH_FAST_LEVERS - WH_X8 - WH_FAST_S2 - WH_PVD_F) | WS_FAST | {"ws_lofi", "trimul_bres_bh", "trimul_t1_c512"}
+BH_FAST_LEVERS = (((WH_FAST_LEVERS - WH_X8 - WH_FAST_S2 - WH_PVD_F) | WS_FAST
+                  | {"ws_lofi", "trimul_bres_bh", "trimul_t1_c512", "trimul_t1_wstream"}
                   | BH_DIT | BH_TRUNK | BH_X8_F | BH_FAST_NK | BH_FAST_DIT17) - {"ws_chain", "ws_ln"})
 # Wormhole fast writes triangle attention's q, k, v and gate bfp8 out of the fused LayerNorm (protenix.TRIATT_LN_B8_FAST),
 # now that the kernel does it on OpenDDE's two column groups. At fast's HiFi2 trunk the bf16 write was the cost: 640 x
@@ -1132,13 +1138,14 @@ class OpenDDE:
         pz = P._diffusion_pair_cond(z_st, relp_struct, device=P._pz_device())
         dram_peak("structural pair conditioned")
         a2s = ifd["atom_to_structural_token_idx"]
-        S_struct = torch.zeros(N, Nw); S_struct[torch.arange(N), a2s] = 1.0
+        NA = int(c_l.shape[0])
+        S_struct = torch.zeros(NA, Nw); S_struct[torch.arange(N), a2s] = 1.0
         z_term, pz_cond = P._pair_z_seam(pz, Nw, a2s, nb, nq, nk)
         p_lm = p_lm + z_term
 
         z_base = P._confidence_upload_early(z_base)  # if the lane had not finished it above
         cond = {"s_trunk": s_struct, "s_inputs": s_inputs_struct, "c_l": c_l,
-                "p_lm": p_lm, "S": S_struct, "mask_trunked": mt.float(),
+                "p_lm": p_lm, "S": S_struct, "mask_trunked": mt.float(), "n_real_atoms": N,
                 "structural_pair_attn_bias": structural_attn_bias, **pz_cond}
         # Multiplicity batching (see Protenix.fold): one batched trajectory when
         # P.diffusion.supports_multiplicity is on; else the per-sample loop (bit-exact).

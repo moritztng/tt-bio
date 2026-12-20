@@ -26,6 +26,7 @@ move against the accuracy bar and the seed-to-seed spread.
 | [`TT_BIO_AF2_COL_DEPTH2`](#bindcraft-2-round-kernels) | on | AF2-IG, BindCraft 2 | within 0.30 A for AF2-IG; BindCraft 2 design metrics not worse |
 | [`TT_BIO_AF2_T2CM`](#bindcraft-2-round-kernels) | on in a BindCraft 2 round on Blackhole | BindCraft 2 on Blackhole | moves, design metrics not worse |
 | [`TT_BIO_COL_MIX`](#bindcraft-2-round-kernels) | on in a BindCraft 2 round, Blackhole only | BindCraft 2 | moves, inside the design-outcome bar |
+| [`TT_BIO_TOK_MIN_MM_BH`](#tt_bio_tok_min_mm_bh) | off, opt-in (Blackhole only) | RFD4-Proteina on Blackhole | moves, inside the binder grade and under the seed spread |
 | [`TT_BIO_TRIMUL_GIN_BIASED`](#bindcraft-2-round-kernels) | on in a BindCraft 2 round on Blackhole | BindCraft 2 on Blackhole | moves, design metrics not worse |
 | [`TT_BIO_ATOM_AXIS_BUCKET`](#tt_bio_atom_axis_bucket) | on | | identical at 298 residues, not guaranteed at 512 |
 | [`TT_BIO_ATOM_SHIFT_GATHER`](#tt_bio_atom_shift_gather) | on | | identical |
@@ -1069,6 +1070,12 @@ each atom transformer layer runs as 3 programs instead of 19 (`atom_dit_fuse`). 
 the normal bar, 11 complexes x 4 seeds, CA-lDDT -0.0006 [-0.0016, +0.0003], DockQ +0.0065 [-0.0000, +0.0133],
 docking 24 of 44 both ways. A 512-token fold on a p150a takes 0.18 s less (4.79 to 4.63 s, 79 interleaved quads,
 AICLK 1343-1350 MHz sampled during the folds).
+At 481 to 512 tokens, the fused token-DiT SwiGLU transition (`fc12g_b2a_8x12`) runs with FPU multiplication instead
+of exact-partials emulation (`dit_fc12g_fpu`). Not bit-exact: on the 44-fold cropped-512 normal grade (11 complexes
+x 4 seeds, 5 samples, AICLK median 1318 MHz), same-seed pose deviation is 0.509 A median (under the 0.60 A bar and
+2.144 A A/A floor), CA-lDDT -0.0007 [-0.0021, +0.0004], DockQ +0.0000 [-0.0105, +0.0074], pLDDT +0.0005, docking
+24 of 44 both ways; non-512 shapes do not take this kernel. It saves 0.10 to 0.11 s on a 512-token fold (8/8 quads
+negative, AICLK 1296.5-1309 MHz).
 Between two traced diffusion steps the device waits on the sampler's host math, about 4 ms a step at B=8. The
 sampler rotates its points as `bmm(R^T, x^T)^T` (`boltz2.rotate_points`): the same products in the same order as
 `bmm(x, R)`, which the host's BLAS handles 2-3x faster than a 3-wide output. The fold is bit-identical and an 8-fold
@@ -1292,6 +1299,32 @@ from 19.47 to 17.94 s (1.085x). On 32 binder designs the designed chain moves 5.
 seed-to-seed spread (32/32 under), radius of gyration KS p is 0.967, clashes and bond outliers are unchanged, and
 cross-chip digests match 4/4. The HiFi2 bf16 variant (`pair_block_fast`, 18.45 s at 336 batch 4, 1.061x, n=32
 pass) stays opt-in. Blackhole and RFD4 training are unchanged.
+Opt-in (in no default set): RFD4's token track can merge its attention/transition gated-residual epilogues into the
+output matmuls (`tok_out_mm_gres`), fold the attention's `node_norm` into the preceding adaLN program
+(`tok_adaln_node_norm`), and run the transition's first matmul and SwiGLU gate in one pairwise `mm_gate` program
+(`tok_fc_mm_gate`). Together those drop 56 launches per trunk pass (10,080 per 180-pass call). On `qb1` at
+128 tokens batch 128 (`l64`, same-card ABBA against `TT_BIO_TOK_MIN_MM_BH=1`), wall throughput rises from
+1.07309 to 1.10229 designs/s (+2.72%, clock-scaled `design_s` at 1350 MHz 115.246 to 111.892 s, 1.0300x,
+AICLK 1325-1337 MHz median, 1300-1318 min). On `qb2` card 2 against `ship` (same-card ABBA, 128 batch 128
+`l64`, AICLK 1243-1250 MHz median, 1200-1206 min), `design_s` drops from 119.850 to 117.499 s (-2.351 s,
+1.0200x raw; clock-scaled at 1350 MHz 110.957 to 108.374 s, 1.0238x; unspiked wall throughput 1.05671 to
+1.07851 designs/s, +2.06%). All three official binder grades pass: BH 128 batch 16 n=64 against `ship`
+(Rg KS d=0.1406 p=0.5518, delta +0.0050 A), BH 128 batch 16 n=64 against `keepacc` (d=0.1406 p=0.5462,
+delta +0.0095 A), and WH 336 batch 4 n=32 against `tok_mm_wide` (d=0.1250 p=0.9679, delta -0.1599 A), with
+zero non-finite coords or missing chains on all three. On Wormhole (`.108`, 336 tokens batch 4, AICLK 1000 MHz,
+two-pair ABBA on top of `tok_mm_wide`), `design_s` drops from 14.7955 to 14.6456 s/design (-0.1499 s/design,
+1.0102x, cross-chip digests identical across chips 8 and 14). All three stay opt-in until `rfn-land` runs the
+multi-shape smoke and promotes them with the joint stack.
+Opt-in on Wormhole, four designs a batch: RFD4's two widest token-track matmuls take a wider matmul block
+(`tok_mm_wide`, off by default). A block reads its own rows and columns from DRAM, so fewer and wider blocks move
+less data even when they leave cores idle, and the combined projection and the first feed-forward matmul move
+55 MB a call instead of 93 MB. Four 336-token designs in the 352 bucket go from 16.31 to 16.22 s each on one chip
+at 1000 MHz (1.0055x), measured as alternating runs on one chip. The block sums its inputs in the same order, so a
+single trunk call returns the same bits, but a whole design does not: over 60 steps and 180 trunk passes the
+designed chain moves 1.59 A median against a 28.04 A seed-to-seed spread (32/32 under), radius of gyration KS p is
+0.999, and clashes and bond outliers are unchanged, so the binder grade passes on 32 designs. The block is chosen
+for a batch of four and is not used at other batch sizes, and Blackhole, every other model and RFD4 training are
+unchanged.
 On Wormhole, RFD4's triangle multiplication runs its three input projections at LoFi while keeping the LayerNorm at
 HiFi4 (`trimul_t1_lofi`), folds that LayerNorm's gamma into the projection weights in float64 on the host so the
 kernel drops two circular buffers, their DRAM reads and the per-row multiply and add (`t1_ln_nogb`), and holds the
@@ -1302,6 +1335,14 @@ counterbalanced over four parts and eight chips, 32 designs an arm), and under `
 seed-to-seed spread (32/32 under), radius of gyration KS p is 0.999, clashes and bond outliers are unchanged at
 zero, and the binder grade passes. `t1_ln_nogb` only applies to a checkpoint whose T1 LayerNorm bias is zero
 (`nvidia/RFD4-Proteina`'s is); one with a bias keeps the previous kernel. Blackhole and RFD4 training are unchanged.
+Default on for RFD4 on Wormhole (normal and `--fast`, `WH_T1_LEVERS`): `trimul_t1_wpair` (`T1_WPAIR=2`) replaces T1's gather staging buffers with a
+pair-combined mantissa hold (`SLOTS * 32 * 512 B` per RISC in DRAM face-pair layout) and issues interleaved 512 B
+mantissa + 32 B exponent writes once per face pair instead of per 8-row item, with a deferred flush at the next pair.
+Gated by the `0.85 * l1_bank_bytes` check so `bfp8` 336/352 calls enable it and `bf16` calls fall back to the
+previous writer. On `.108` at 336 b4 (AICLK 1000 MHz, counterbalanced same-chip ABBA inside one cell) it saves
+0.440 s a design (`14.900 -> 14.421` chip 14, `14.926 -> 14.526` chip 8, 1.030x) and is bit-exact (28/28 design
+digests identical). Smoke verified on `34f8c5ea49` across `128 b8`, `256 b4`, `512 b1` normal (`wpair2` active) and
+`336 b4 --fast` (`T1SPLIT=0` fallback). Blackhole and RFD4 training are unchanged.
 The triangle multiplication's input kernel writes its gate in block-fp8 for the output kernel to read
 (`trimul_t1g8`), and the output kernel's projection runs at HiFi2 (`trimul_tail_hifi2`), both RFD4's set only. The
 512-token trunk goes from 23.84 to 23.17 s a design (1.029x, 1350 MHz, paired), 384 1.024x and 256 1.032x; the
@@ -2283,6 +2324,27 @@ pair rel_l2 against a float64 reference improves 0.021702 to 0.018661.
 
 `TT_BIO_TRIATT_DIVIDING_K=0` is the way back, read live rather than at import so one process can
 A/B both arms.
+
+## `TT_BIO_TOK_MIN_MM_BH`
+
+Default: off, opt-in (Blackhole only).
+
+RFD4's token-track linears run on a per-shape block table (`tok_min_mm`). When enabled with
+`TT_BIO_TOK_MIN_MM_BH=1`, Blackhole takes its own measured fp32-accumulation override table
+(`keepacc`) instead of the Wormhole blocks.
+
+It stays off by default because both `p150a` (`qb1`) and `p300c` (`qb2`) report a `(11, 10)` grid,
+and on the merged landing tree `keepacc` lost to the Wormhole block table at 256 tokens `b32 l16`
+on both boards (`-0.46%` on `qb2` at 1275-1281 MHz, `-0.70%` clock-scaled / `-1.07%` dps on `qb1`
+at 1325-1343 MHz) and tied or lost at 128 tokens `b64` (`-1.12%` on `qb2`, `-0.02%` device time
+on `qb1`). The binder grade passed on the landing tree against the Wormhole block table (n=64 an
+arm, `qb2` card 2, `Rg` KS `d=0.109 p=0.838`, median shift `-0.003 A`).
+
+`TT_BIO_TOK_MIN_MM_BH=1` opts in for measurement.
+
+An earlier version of the table also let these matmuls accumulate in half precision. That version
+failed the binder grade (radius of gyration KS `p=0.0038`) and is not what ships;
+`TT_BIO_TOK_MIN_MM_BH_KEEPACC=0` is the way to ask for it, and it is for measurement only.
 
 ## `TT_BIO_TRIATT_FUSED_QKVG`
 

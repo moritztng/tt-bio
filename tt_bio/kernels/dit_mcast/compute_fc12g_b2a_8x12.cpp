@@ -16,7 +16,11 @@
 #include "llk_math_eltwise_unary_sfpu_silu.h"
 #endif
 #ifdef MM_GRES_SIG
+#ifdef MM_GRES_SIG_BF16
+#include "../trimul_gin_moved/sigmoid_poly.hpp"
+#else
 #include "../dit_ew_f32/dit_ew_sfpu.hpp"
+#endif
 #endif
 
 void kernel_main() {
@@ -230,10 +234,19 @@ void kernel_main() {
     reconfig_data_format_srca(cb_gate2);
     pack_reconfig_data_format(cb_sig2);
     copy_tile_to_dst_init_short(cb_gate2);
+#ifdef MM_GRES_SIG_BF16
+    MATH((llk_math_eltwise_unary_sfpu_sigmoid_init<false>()));
+#else
     MATH((ckernel::sfpu::_dit_ew_sfpu_init_()));
+#endif
     tile_regs_acquire();
     for (uint32_t i = 0; i < 4; ++i) copy_tile(cb_gate2, i, i);
+#ifdef MM_GRES_SIG_BF16
+    for (uint32_t i = 0; i < 4; ++i)
+        MATH((llk_math_eltwise_unary_sfpu_sigmoid<false, false>(i, VectorMode::RC)));
+#else
     for (uint32_t i = 0; i < 4; ++i) dit_ew_f32_tile<0, 0, 2>(i);
+#endif
     tile_regs_commit();
     tile_regs_wait();
     pack_tile_block(0, cb_sig2, 4);

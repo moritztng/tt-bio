@@ -76,3 +76,24 @@ def test_tail_split_res_a_steps_down_across_bh_grids():
     assert tm * tn == 4 and 18 * tm * tn <= 110
     # p150a 130 cores: C < avail -> no tail wave
     assert bmm_res._tail_split_res_a(128, 130, 16, 16, 4, 2, 4) == (1, 1)
+
+
+def test_plan_whole_ch_fits_small_shapes_and_declines_512():
+    b8 = bmm_res.MG.tile_bytes(ttnn.bfloat8_b)
+    b16 = bmm_res.MG.tile_bytes(ttnn.bfloat16)
+    # 128 tokens (4x4, 16 tiles/ch): K=4 fits easily for both TA=0 and TA=1
+    k, kw, tot = bmm_res._plan_whole_ch(4, 4, 4, b8, b8, b8, False, k_cap=4)
+    assert (k, kw) == (4, 4) and tot <= bmm_res.L1_BUDGET
+    k, kw, tot = bmm_res._plan_whole_ch(4, 4, 4, b8, b8, b8, True, k_cap=4)
+    assert (k, kw) == (4, 4) and tot <= bmm_res.L1_BUDGET
+    # 256 tokens (8x8, 64 tiles/ch): K=2 fits for both TA=0 and TA=1 in 1200 KB
+    k, kw, tot = bmm_res._plan_whole_ch(8, 8, 8, b8, b8, b8, False, k_cap=4)
+    assert (k, kw) == (2, 2) and tot <= bmm_res.L1_BUDGET
+    k, kw, tot = bmm_res._plan_whole_ch(8, 8, 8, b8, b8, b8, True, k_cap=4)
+    assert (k, kw) == (2, 2) and tot <= bmm_res.L1_BUDGET
+    # 256 tokens bf16: steps down to K=1 cleanly
+    k, kw, tot = bmm_res._plan_whole_ch(8, 8, 8, b16, b16, b16, True, k_cap=4)
+    assert (k, kw) == (1, 1) and tot <= bmm_res.L1_BUDGET
+    # 512 tokens (16x16, 256 tiles/ch > 64): declines cleanly so standard / res_a serves
+    assert bmm_res._plan_whole_ch(16, 16, 16, b8, b8, b8, False) is None
+

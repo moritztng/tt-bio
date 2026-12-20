@@ -20,6 +20,7 @@ import torch
 import ttnn
 
 from . import mm_generic as MG
+from .rne_add import _NUM_CBS
 
 KERNEL_DIR = Path(__file__).resolve().parent / "kernels" / "mm_gate"
 TILE = 32
@@ -94,31 +95,79 @@ def overlay_ok() -> bool:
     return "silu_f32" in os.environ.get("TT_BIO_METAL_OVERLAY", "").split(",")
 
 
-def gated(x, w12, cfg, ckc, grid, out_dtype=ttnn.bfloat16, probe=0, pack_sfpu=False):
+def layout_pair(rows: int, n2: int, grid):
+    """(transpose, N tiles a core, M tiles a core) for 1-tile pairwise-interleaved `[W1_0, W2_0, ...]`, or None.
+    Each core's N range only needs to be even (`n_align = 2`), so any even `N_block` works with the same weight
+    tensor and non-dividing grids (Blackhole 11x10 / 13x10) waste at most one pair instead of a whole N block."""
+    if n2 % (2 * TILE):
+        return None
+    nt, mt = n2 // TILE, rows // TILE
+    best = None
+    natural = rows > n2
+    for transpose in (natural, not natural):
+        n_cores, m_cores = (grid[1], grid[0]) if transpose else (grid[0], grid[1])
+        lay = (transpose, -(-nt // (n_cores * 2)) * 2, -(-mt // m_cores))
+        if best is None or lay[1] * lay[2] < best[1] * best[2]:
+            best = lay
+    return best
+
+
+def gated(x, w12, cfg, ckc, grid, out_dtype=ttnn.bfloat16, probe=0, pack_sfpu=False, *,
+          pair_interleave: bool = False, rfd4_sfpu: bool = False, gate_group: int | None = None):
     """silu(x @ W1) * (x @ W2) for the interleaved `w12`, [.., N] in DRAM, or None when `plan` declines.
     `cfg` is minimal_matmul's (M_block, K_block, N_block, subblock_h, subblock_w) in tiles; the interleave
-    group must be N_block / 2 tiles. `probe` (benchmarks only, wrong output) drops the epilogue's silu (1) or silu
-    and multiply (2), to time its parts. `pack_sfpu` runs the epilogue's silu and multiply on the PACK thread (the
-    silu is calculate_silu_f32 there only under the silu_f32 metal overlay)."""
+    group must be N_block / 2 tiles unless `pair_interleave=True` (1-tile pairwise `[W1_0, W2_0, ...]`,
+    `n_align=2`). `rfd4_sfpu=True` runs the single-pass fp32 minimax-exp SwiGLU SFPU with RNE bf16 rounding
+    (requires fp32_dest_acc_en and bf16 output). `probe` (benchmarks only, wrong output) drops the epilogue's
+    silu (1) or silu and multiply (2), to time its parts. `pack_sfpu` runs the epilogue's silu and multiply
+    on the PACK thread (the silu is calculate_silu_f32 there only under the silu_f32 metal overlay)."""
     n2 = int(w12.shape[-1])
-    lay = layout(x.volume() // int(x.shape[-1]), n2, cfg[2], grid)
+    rows = x.volume() // int(x.shape[-1])
+    if cfg[2] % 2:
+        STATS[1] += 1
+        return None
+    lay = layout_pair(rows, n2, grid) if pair_interleave else layout(rows, n2, cfg[2], grid)
     if lay is None:
         STATS[1] += 1
         return None
+    ck = MG.ckc_args(ckc)
+    if rfd4_sfpu and (not bool(ck[2]) or out_dtype != ttnn.bfloat16 or pack_sfpu):
+        STATS[1] += 1
+        return None
+    grp = 2 if rfd4_sfpu else gate_group
+    if grp is not None:
+        dmax = 4 if bool(ck[2]) else 8
+        if grp <= 0 or 2 * grp > dmax:
+            STATS[1] += 1
+            return None
     dev = x.device()
     shape = [int(d) for d in x.shape][:-1] + [n2 // 2]
     out = ttnn.allocate_tensor_on_device(ttnn.Shape(shape), out_dtype, ttnn.TILE_LAYOUT, dev, ttnn.DRAM_MEMORY_CONFIG)
     spec = lambda t: (tuple(t.padded_shape), t.dtype, t.memory_config().buffer_type, t.memory_config().memory_layout)
-    ck = MG.ckc_args(ckc)
-    key = (spec(x), spec(w12), spec(out), tuple(cfg), tuple(grid), tuple(str(c) for c in ck), probe, pack_sfpu)
+    key = (spec(x), spec(w12), spec(out), tuple(cfg), tuple(grid), tuple(str(c) for c in ck),
+           probe, pack_sfpu, bool(pair_interleave), bool(rfd4_sfpu), grp)
     entry = _CACHE.get(key)
     if entry is None:
+        n_align = 2 if pair_interleave else cfg[2]
         entry = MG.build(dev, x, w12, [out], (tuple(cfg), tuple(grid)), ck, defines={"MM_GATED": 1},
-                         kernel_dir=KERNEL_DIR, transpose=lay[0], n_align=cfg[2])
+                         kernel_dir=KERNEL_DIR, transpose=lay[0], n_align=n_align)
+        # MM_GATED produces half the N tiles per output block, so c_2 only needs half of mm_generic's size.
+        entry["cbs"][2].total_size //= 2
         compute = entry["kernels"][4]
         compute.kernel_source = str(KERNEL_DIR / "compute.cpp")
-        compute.defines = ([("MM_GATED", "1")] + ([("MM_GATE_PROBE", str(probe))] if probe else [])
+        compute.defines = ([("MM_GATED", "1")]
+                           + ([("MM_GATE_PAIR", "1")] if pair_interleave else [])
+                           + ([("MM_GATE_RFD4_SFPU", "1")] if rfd4_sfpu else [])
+                           + ([("MM_GATE_GROUP", str(grp))] if grp is not None else [])
+                           + ([("MM_GATE_PROBE", str(probe))] if probe else [])
                            + ([("MM_GATE_PACK_SFPU", "1")] if pack_sfpu else []))
+        if rfd4_sfpu:
+            cfg_c = ttnn.ComputeConfigDescriptor(math_fidelity=ck[0], math_approx_mode=ck[1], fp32_dest_acc_en=True,
+                                                 dst_full_sync_en=ck[3])
+            modes = [ttnn.UnpackToDestMode.Default] * _NUM_CBS
+            modes[3] = ttnn.UnpackToDestMode.UnpackToDestFp32
+            cfg_c.unpack_to_dest_mode = modes
+            compute.config = cfg_c
         entry["pd"] = ttnn.ProgramDescriptor(kernels=entry["kernels"], semaphores=entry["semaphores"],
                                              cbs=entry["cbs"])
         _CACHE[key] = entry
