@@ -4035,7 +4035,7 @@ class Protenix:
             for s in range(0, N, rb):
                 e = min(s + rb, N)
                 zt = z_trunk_tt if e - s == N else z_trunk_tt[s:e]
-                pb = _chain(zt, (relp[0][s:e], relp[1]) if relp_pre is not None else relp[s:e])
+                pb = _chain(zt, (relp[0][s:e], *relp[1:]) if relp_pre is not None else relp[s:e])
                 if zt is not z_trunk_tt:
                     ttnn.deallocate(zt)
                 if keep:
