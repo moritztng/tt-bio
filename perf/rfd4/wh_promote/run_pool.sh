@@ -100,7 +100,13 @@ pair_abba() {  # pair_name a1 a2
     say "SKIP abba_$p (done same chip)"
     return 0
   fi
-  run_one "abba_${p}_${a1}" "$S336" 4 1 1000 "$a1" normal 600 || exit $?
+  local cur_chip
+  cur_chip="$(chip_tag)"
+  if [ -f "$d1/done" ] && [ "$(cat "$d1/chip" 2>/dev/null)" = "$cur_chip" ]; then
+    say "SKIP abba_${p}_${a1} (done same chip $CHIP)"
+  else
+    run_one "abba_${p}_${a1}" "$S336" 4 1 1000 "$a1" normal 600 || exit $?
+  fi
   run_one "abba_${p}_${a2}" "$S336" 4 1 1000 "$a2" normal 600 || exit $?
 }
 pair_abba p1 base cand
@@ -108,15 +114,21 @@ pair_abba p2 cand base
 pair_abba p3 base cand
 
 # 3. Official n=32 binder grade legs at 336 b4 (16 designs per half-arm x 4 = 32 designs/arm)
+# Checkpoint each half-arm independently so short lend windows do not wipe finished grade legs;
+# WH digests are cross-chip deterministic (verified in ABBA).
 pair_grade() {  # part a1 a2 seed
   local p=$1 a1=$2 a2=$3 seed=$4
   local d1="$OUT/grade_${a1}_${p}" d2="$OUT/grade_${a2}_${p}"
-  if [ -f "$d1/done" ] && [ -f "$d2/done" ] && cmp -s "$d1/chip" "$d2/chip"; then
-    say "SKIP grade_$p (done same chip)"
-    return 0
+  if [ -f "$d1/done" ]; then
+    say "SKIP grade_${a1}_${p} (done)"
+  else
+    run_one "grade_${a1}_${p}" "$S336" 4 4 "$seed" "$a1" normal 1200 || exit $?
   fi
-  run_one "grade_${a1}_${p}" "$S336" 4 4 "$seed" "$a1" normal 1200 || exit $?
-  run_one "grade_${a2}_${p}" "$S336" 4 4 "$seed" "$a2" normal 1200 || exit $?
+  if [ -f "$d2/done" ]; then
+    say "SKIP grade_${a2}_${p} (done)"
+  else
+    run_one "grade_${a2}_${p}" "$S336" 4 4 "$seed" "$a2" normal 1200 || exit $?
+  fi
 }
 pair_grade a base cand 1010
 pair_grade b cand base 1110
