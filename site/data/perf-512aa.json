@@ -1857,13 +1857,13 @@
             "versions": "tt-bio main 81c07474e, ttnn None, qb1 p150a card 0",
             "when": "2026-12-15T00:40:20Z",
             "fast": {
-              "s_per_batch": 0.1095,
+              "s_per_batch": 0.1118,
               "n": 7,
-              "spread_pct": 19.74,
+              "spread_pct": 11.47,
               "batch": 7,
               "aiclk_mhz": 1350,
-              "versions": "tt-bio main 4e68067a3, ttnn 0.68.0, qb1 p150a card 1",
-              "when": "2026-12-19T00:14:47Z"
+              "versions": "tt-bio main b5302c5a8, ttnn 0.68.0, qb1 p150a card 0",
+              "when": "2026-12-20T11:48:57Z"
             }
           },
           "h200": {
