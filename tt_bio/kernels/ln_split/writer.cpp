@@ -20,8 +20,23 @@ void exchange(uint32_t part_cb, uint32_t parts_cb, uint32_t g, volatile tt_l1_pt
     const uint32_t slot = get_write_ptr(parts_cb) + g * ftb;
     cb_wait_front(part_cb, 1);
     const uint32_t src = get_read_ptr(part_cb);
+#if defined(LN_FAST) && LN_FAST
+    // REDUCE_ROW writes only column 0 (faces 0 and 2, 1024 B each); faces 1 and 3 are never read.
+    if (ftb == 4096) {
+        for (uint32_t j = 0; j < G; ++j) {
+            const uint32_t nx = get_arg_val<uint32_t>(3 + 2 * j);
+            const uint32_t ny = get_arg_val<uint32_t>(4 + 2 * j);
+            noc_async_write(src, get_noc_addr(nx, ny, slot), 1024);
+            noc_async_write(src + 2048, get_noc_addr(nx, ny, slot + 2048), 1024);
+        }
+    } else {
+        for (uint32_t j = 0; j < G; ++j)
+            noc_async_write(src, get_noc_addr(get_arg_val<uint32_t>(3 + 2 * j), get_arg_val<uint32_t>(4 + 2 * j), slot), ftb);
+    }
+#else
     for (uint32_t j = 0; j < G; ++j)
         noc_async_write(src, get_noc_addr(get_arg_val<uint32_t>(3 + 2 * j), get_arg_val<uint32_t>(4 + 2 * j), slot), ftb);
+#endif
     noc_async_write_barrier();
     for (uint32_t j = 0; j < G; ++j)
         if (j != g)
