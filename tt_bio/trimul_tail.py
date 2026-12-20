@@ -2911,7 +2911,7 @@ def _build_t1(x, ln_w, ln_b, wpT, wgT, wgo, outs, grid, ckc, mask, eps, il, nb, 
             abl.append(("T1_WPAIR_TRID", str(int(T1_WPAIR_TRID))))
         if use_pair4:
             abl.append(("T1_PAIR4", "1"))
-    if T1_ZPIPE and opt_gwr and split and not (ln1 == 2):
+    if T1_ZPIPE and opt_gwr and split and not (ln1 == 2) and (int(T1_ZPIPE) != 2 or qn >= 4):
         abl.append(("T1_ZPIPE", str(int(T1_ZPIPE))))
     if T1_GOUT_FL:
         abl.append(("T1_GOUT_FL", str(int(T1_GOUT_FL))))
