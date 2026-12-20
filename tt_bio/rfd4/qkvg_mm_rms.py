@@ -141,7 +141,12 @@ def _plan_roles(dev, rows: int):
     return grid, rd_rt, cp_rt, wr_rt, counts
 
 
-def eligible(x, w, b, q_gamma=None, k_gamma=None, *, n_heads: int) -> bool:
+def _x_bufs(kt: int, mb: int) -> int:
+    base = (kt * kt) * _BFP8 + ((4 + mb) * kt + 10) * _B16
+    return 2 if base + 2 * mb * kt * _B16 <= _L1_BUDGET else 1
+
+
+def eligible(x, w, b, q_gamma=None, k_gamma=None, *, n_heads: int, mb: int = 2) -> bool:
     if (x.dtype != ttnn.bfloat16 or w.dtype != ttnn.bfloat8_b or b.dtype != ttnn.bfloat16
             or any(t.layout != ttnn.TILE_LAYOUT
                    or t.memory_config().memory_layout != ttnn.TensorMemoryLayout.INTERLEAVED
@@ -175,15 +180,22 @@ def eligible(x, w, b, q_gamma=None, k_gamma=None, *, n_heads: int) -> bool:
     kt = C // TILE
     if kt % 4 != 0:
         return False
-    # cb_x(2*kt) + cb_w(kt^2 bfp8) + cb_b(kt) + cb_gamma(kt) + cb_scaler(1)
-    # + cb_mm(kt) + cb_sq(kt) + cb_rstd(1) + cb_raw(kt) + cb_out(2*4)
-    l1 = (kt * kt) * _BFP8 + (7 * kt + 10) * _B16
-    return l1 <= _L1_BUDGET
+    # cb_x(x_buf*mb*kt) + cb_w(kt^2 bfp8) + cb_b(kt) + cb_gamma(kt) + cb_scaler(1)
+    # + cb_mm(mb*kt) + cb_sq(kt) + cb_rstd(1) + cb_raw(kt) + cb_out(2*4)
+    # Require at least single-buffered cb_x (x_buf=1).
+    l1_min = (kt * kt) * _BFP8 + ((4 + 2 * mb) * kt + 10) * _B16
+    l1_single = (kt * kt) * _BFP8 + ((4 + mb) * kt + 10) * _B16 + mb * kt * _B16
+    return min(l1_min, l1_single) <= _L1_BUDGET
 
 
-def qkvg_mm_rms_fwd(x, w, b, q_gamma=None, k_gamma=None, *, n_heads: int, eps: float = 1e-5, nb: int = 4):
+def qkvg_mm_rms_fwd(
+    x, w, b, q_gamma=None, k_gamma=None, *, n_heads: int, eps: float = 1e-5,
+    nb: int = 2, mb: int = 2, fp32_acc: bool = True,
+):
     """Return (q, k, v, g) where q/k/v are [B, H, N, D] bf16 and g is compact [B, N, C] bf16, or None."""
-    if not eligible(x, w, b, q_gamma, k_gamma, n_heads=n_heads) or nb not in (1, 2, 4):
+    dst_cap = 4 if fp32_acc else 8
+    if (mb not in (1, 2, 4) or nb not in (1, 2, 4) or mb * nb > dst_cap
+            or not eligible(x, w, b, q_gamma, k_gamma, n_heads=n_heads, mb=mb)):
         STATS[1] += 1
         return None
     B, N, C = (int(d) for d in x.shape)
@@ -197,6 +209,7 @@ def qkvg_mm_rms_fwd(x, w, b, q_gamma=None, k_gamma=None, *, n_heads: int, eps: f
         STATS[1] += 1
         return None
     out_chunk = 4 if kt % 4 == 0 else (2 if kt % 2 == 0 else 1)
+    x_bufs = _x_bufs(kt, mb)
 
     dev = x.device()
     q = ttnn.allocate_tensor_on_device(ttnn.Shape([B, n_heads, N, D]), ttnn.bfloat16, ttnn.TILE_LAYOUT, dev, ttnn.DRAM_MEMORY_CONFIG)
@@ -207,7 +220,7 @@ def qkvg_mm_rms_fwd(x, w, b, q_gamma=None, k_gamma=None, *, n_heads: int, eps: f
     gq = q_gamma if do_rms else b
     gk = k_gamma if do_rms else b
     gs = dev.compute_with_storage_grid_size()
-    key = (_dev_key(dev), B, N, C, n_heads, do_rms, _bits(eps), nb, out_chunk, int(gs.x), int(gs.y))
+    key = (_dev_key(dev), B, N, C, n_heads, do_rms, _bits(eps), nb, mb, int(fp32_acc), out_chunk, int(gs.x), int(gs.y))
     entry = _CACHE.get(key)
     cr = [x.buffer_address(), w.buffer_address(), b.buffer_address(), gq.buffer_address(), gk.buffer_address()]
     cw = [q.buffer_address(), k.buffer_address(), v.buffer_address(), g.buffer_address()]
@@ -215,24 +228,24 @@ def qkvg_mm_rms_fwd(x, w, b, q_gamma=None, k_gamma=None, *, n_heads: int, eps: f
         grid, rd_rt, cp_rt, wr_rt, _counts = _plan_roles(dev, rows)
         scaler, mean_fix = _scaler_and_fix(C)
         cbs = [
-            _cb(0, grid, 2 * kt, ttnn.bfloat16),      # cb_x (double-buffered)
-            _cb(1, grid, kt * kt, ttnn.bfloat8_b),    # cb_w (pinned chunk)
-            _cb(2, grid, kt, ttnn.bfloat16),          # cb_b (pinned chunk)
-            _cb(3, grid, kt, ttnn.bfloat16),          # cb_gamma (pinned Q/K)
-            _cb(4, grid, 1, ttnn.bfloat16),           # cb_scaler
-            _cb(7, grid, kt, ttnn.bfloat16),          # cb_mm
-            _cb(8, grid, kt, ttnn.bfloat16),          # cb_sq
-            _cb(9, grid, 1, ttnn.bfloat16),           # cb_rstd
-            _cb(10, grid, kt, ttnn.bfloat16),         # cb_raw
-            _cb(16, grid, 2 * out_chunk, ttnn.bfloat16),  # cb_out
+            _cb(0, grid, x_bufs * mb * kt, ttnn.bfloat16),  # cb_x (double-buffered when L1 permits)
+            _cb(1, grid, kt * kt, ttnn.bfloat8_b),          # cb_w (pinned chunk)
+            _cb(2, grid, kt, ttnn.bfloat16),                # cb_b (pinned chunk)
+            _cb(3, grid, kt, ttnn.bfloat16),                # cb_gamma (pinned Q/K)
+            _cb(4, grid, 1, ttnn.bfloat16),                 # cb_scaler
+            _cb(7, grid, mb * kt, ttnn.bfloat16),           # cb_mm
+            _cb(8, grid, kt, ttnn.bfloat16),                # cb_sq
+            _cb(9, grid, 1, ttnn.bfloat16),                 # cb_rstd
+            _cb(10, grid, kt, ttnn.bfloat16),               # cb_raw
+            _cb(16, grid, 2 * out_chunk, ttnn.bfloat16),    # cb_out
         ]
-        rd_ct = [kt, 4 * kt, do_rms, scaler]
+        rd_ct = [kt, 4 * kt, do_rms, scaler, mb]
         for t in (x, w, b, gq, gk):
             rd_ct += list(ttnn.TensorAccessorArgs(t).get_compile_time_args())
         wr_ct = [kt, lt, dt, out_chunk]
         for t in (q, k, v, g):
             wr_ct += list(ttnn.TensorAccessorArgs(t).get_compile_time_args())
-        cp_ct = [kt, do_rms, mean_fix, _bits(eps), out_chunk, nb]
+        cp_ct = [kt, do_rms, mean_fix, _bits(eps), out_chunk, nb, mb]
         reader = ttnn.KernelDescriptor(
             kernel_source=str(KERNEL_DIR / "reader_qkvg_mm_rms.cpp"),
             core_ranges=grid,
@@ -257,7 +270,7 @@ def qkvg_mm_rms_fwd(x, w, b, q_gamma=None, k_gamma=None, *, n_heads: int, eps: f
             config=ttnn.ComputeConfigDescriptor(
                 math_fidelity=ttnn.MathFidelity.HiFi2,
                 math_approx_mode=False,
-                fp32_dest_acc_en=True,
+                fp32_dest_acc_en=bool(fp32_acc),
                 dst_full_sync_en=False,
             ),
         )
