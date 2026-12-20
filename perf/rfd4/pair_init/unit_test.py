@@ -168,7 +168,8 @@ def run_tests(args):
                 ttnn.deallocate(z1)
             ttnn.synchronize_device(dev)
             ms_old = (time.perf_counter() - t0) * 100.0
-            print(f"[BENCH] {name:21s} rfd4_pair_init={ms_new:.3f} ms  pair_build+tc{'+mask' if has_mask else ''}={ms_old:.3f} ms  delta={ms_old - ms_new:.3f} ms/step  ({15 * (ms_old - ms_new) / 1000.0:.3f} s/d @15 steps)")
+            cpd = 60 // b
+            print(f"[BENCH] {name:21s} rfd4_pair_init={ms_new:.3f} ms  pair_build+tc{'+mask' if has_mask else ''}={ms_old:.3f} ms  delta={ms_old - ms_new:.3f} ms/step  ({cpd * (ms_old - ms_new) / 1000.0:.3f} s/d @{cpd} steps/d)")
             for t in (const_tt, bins_tt, sc_tt):
                 ttnn.deallocate(t)
             if mp_tt is not None:
