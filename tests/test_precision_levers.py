@@ -451,7 +451,7 @@ def test_mode_levers_keys_the_transition_stack_on_pair_width(monkeypatch):
                                     (base | MOL1_BH_L3 | MOL1_BH_FAST) - (MOL1_BH_L3_DROP | MOL1_BH_FAST_UNGRADED))
         if not wh:   # a lever graded in normal mode only is in the normal set and out of the fast one
             assert MOL1_BH_FAST_UNGRADED <= normal and not MOL1_BH_FAST_UNGRADED & mode_levers(mol1)
-            assert "trimul_t1b8_near" in mode_levers(mol1)
+            assert {"trimul_t1b8_near", "opm_prologue"} <= mode_levers(mol1)
 
 
 def test_signed_spec_edits_the_models_own_set(monkeypatch):

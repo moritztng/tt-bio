@@ -473,9 +473,11 @@ MOL1_DIT_BH = frozenset({"dit_shoist", "atom_mm16", "adaln_mod"})
 # CA-lDDT -0.0004 [-0.0024, +0.0014], TM +0.0029, LRMSD -0.8140, pLDDT +0.0013, ipTM +0.0110, docking 32 -> 32/44,
 # same-seed top pose 0.553 A vs 1.187 A A/A floor and 0.60 A bar (reproducible subset 2/11: 0.205 A, max 0.596 A).
 # Full-fold normal ABBA (.33, 160 W, AICLK 1325-1350 MHz): 9TH6_512 55.242 -> 52.528 s (1.0517x, +2.714 s),
-# 28VJ_512 49.320 -> 48.024 s (1.0270x, +1.296 s). Both stay off --fast via MOL1_BH_FAST_UNGRADED until graded there,
-# and Boltz-2's resident opm_fused remains untouched.
-# Evidence: state/bxf/MOL1.md, state/bxf/VERDICT-mol1.md, state/bxf/OPMPROLOGUE.md, state/bxf/OPMGRADE.md.
+# 28VJ_512 49.320 -> 48.024 s (1.0270x, +1.296 s). opm_prologue also passed its standalone --fast grade and is armed
+# on --fast; opm_fused_chunked stays off --fast via MOL1_BH_FAST_UNGRADED, and Boltz-2's resident opm_fused remains
+# untouched.
+# Evidence: state/bxf/MOL1.md, state/bxf/VERDICT-mol1.md, state/bxf/OPMPROLOGUE.md, state/bxf/OPMGRADE.md,
+# state/bxf/OPMGRADE-FAST.md.
 MOL1_BH_L3 = frozenset({
     "triatt_sdpa_tail", "triatt_tail_zt", "triatt_pack_grid", "triatt_tail_t_pipe", "pair_x8t", "ws_lut2",
     "ws_hsplit", "ws_ln", "ws_ln_resid", "pair_ln", "pair_ln_hm", "apb_qkvg", "apb_sdpa", "apb_qkvf", "apb_cat",
@@ -494,9 +496,16 @@ MOL1_BH_L3_DROP = frozenset({"trimul_t2cm"})
 # S512 PASS (DockQ -0.0202 [-0.0597, +0.0047], CA-lDDT -0.0024, TM -0.0086, pLDDT -0.0011, ipTM -0.0321,
 # docking 31/44 vs 32/44, pose 0.703 A vs 1.621 A A/A floor, 0/11 above own A/A, reproducible 9TY2_512 0.353 A).
 # Evidence: state/bxf/MOL1-FAST-NEAR.md.
-# opm_prologue and opm_fused_chunked joined MOL1_BH_L3 after the --fast grade of that stack folded, so they stay
-# off --fast until they carry a --fast grade of their own.
-MOL1_BH_FAST_UNGRADED = frozenset({"opm_prologue", "opm_fused_chunked"})
+# opm_prologue left this set on 2026-12-20 after passing its standalone two-set --fast grade on Galaxy .33
+# (ttnn 0.68.0, _ttnn.so md5 1038d032, kernel_ierisc.ld:88 24*1024; 44 paired folds/set, seed 101 + 3 warm, 160 W):
+# S11 PASS (AICLK 1193-1350 med 1346/1350 MHz; DockQ -0.0016 [-0.0044, +0.0008], CA-lDDT +0.0000, TM -0.0012,
+# pLDDT +0.0003, ipTM +0.0030, docking 32/44 vs 32/44, pose 0.422 A vs 1.083 A A/A floor, 0/11 above own A/A,
+# reproducible 9LV4 0.095 A max 0.508 A);
+# S512 PASS (AICLK 1193-1350 med 1337 MHz; DockQ +0.0027 [-0.0056, +0.0123], CA-lDDT +0.0012, TM +0.0003,
+# pLDDT +0.0007, ipTM -0.0006, docking 31/44 vs 31/44, pose 0.673 A vs 1.483 A A/A floor, 0/11 above own A/A,
+# most reproducible <=1.2 A 3/11 0.188 A). Evidence: state/bxf/OPMGRADE-FAST.md.
+# opm_fused_chunked joined MOL1_BH_L3 after the --fast grade of that stack folded and stays off --fast until graded.
+MOL1_BH_FAST_UNGRADED = frozenset({"opm_fused_chunked"})
 MOL1_BH = MOL1_T1 | MOL1_DIT_BH | T1_PSIG | {"trimul_t2", "trimul_t2w", "trimul_bres", "trunk_hifi2",
                                             "ws_l1dest", "edm_device", "atom_l1", "inproj_split", "trimul_t2cm",
                                             "dit_qkvf", "trimul_t1split", "dit_qbox", "dit_mask_chain"}
