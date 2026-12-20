@@ -126,12 +126,12 @@ def main():
     print(f"BASE ship_qkvg+qkv_rms us={s_us:6.1f} rel_f64=({s_err[0]:.4e}, {s_err[1]:.4e}, {s_err[2]:.4e}, {s_err[3]:.4e})")
 
     ok_any = False
-    for nb in (4, 2):
-        def run_cand():
-            return QR.qkvg_mm_rms_fwd(tx, tw, tb, tgq, tgk, n_heads=H, eps=args.eps, nb=nb)
+    for mb, nb, fp32_acc in ((1, 2, True), (2, 2, True), (1, 4, False), (2, 4, False), (4, 2, False)):
+        def run_cand(mb=mb, nb=nb, fp32_acc=fp32_acc):
+            return QR.qkvg_mm_rms_fwd(tx, tw, tb, tgq, tgk, n_heads=H, eps=args.eps, nb=nb, mb=mb, fp32_acc=fp32_acc)
         outs = run_cand()
         if outs is None:
-            print(f"CAND nb={nb} DECLINED")
+            print(f"CAND mb={mb} nb={nb} fp32={fp32_acc} DECLINED")
             continue
         cq, ck, cv, cg = [ttnn.to_torch(t).float() for t in outs]
         for t in outs:
@@ -143,7 +143,7 @@ def main():
         d_ms = d_us * 42 / 1000.0
         ok = finite and all(ce <= 1.5 * se + 1e-3 for ce, se in zip(c_err, s_err))
         ok_any = ok_any or ok
-        print(f"CAND nb={nb} us={us:6.1f} delta_us={d_us:+7.1f} step_ms={d_ms:+6.2f} "
+        print(f"CAND mb={mb} nb={nb} fp32={int(fp32_acc)} us={us:6.1f} delta_us={d_us:+7.1f} step_ms={d_ms:+6.2f} "
               f"rel_f64=({c_err[0]:.4e}, {c_err[1]:.4e}, {c_err[2]:.4e}, {c_err[3]:.4e}) "
               f"finite={finite} {'PASS' if ok else 'FAIL'}")
 

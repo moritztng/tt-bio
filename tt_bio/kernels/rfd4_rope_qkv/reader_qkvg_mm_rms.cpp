@@ -34,10 +34,11 @@ void kernel_main() {
     constexpr uint32_t NT_TOT = get_compile_time_arg_val(1); // 4 * Kt (96 for RFD4)
     constexpr uint32_t DO_RMS = get_compile_time_arg_val(2);
     constexpr uint32_t SCALER = get_compile_time_arg_val(3);
+    constexpr uint32_t M_BLK = get_compile_time_arg_val(4);
 
     constexpr uint32_t cb_x = 0, cb_w = 1, cb_b = 2, cb_gamma = 3, cb_scaler = 4;
 
-    constexpr auto x_args = TensorAccessorArgs<4>();
+    constexpr auto x_args = TensorAccessorArgs<5>();
     constexpr auto w_args = TensorAccessorArgs<x_args.next_compile_time_args_offset()>();
     constexpr auto b_args = TensorAccessorArgs<w_args.next_compile_time_args_offset()>();
     constexpr auto gq_args = TensorAccessorArgs<b_args.next_compile_time_args_offset()>();
@@ -96,25 +97,33 @@ void kernel_main() {
             weight_mcast::send_rects<0, 1>(addrs, bytes, do_qk_rms ? 3 : 2, 5);
         }
 
-        // Start row 0's x read after multicast is queued.
-        cb_reserve_back(cb_x, Kt);
+        // Start first M_BLK rows' x read after multicast is queued.
+        const uint32_t mb0 = (M_BLK < num_rows) ? M_BLK : num_rows;
+        cb_reserve_back(cb_x, mb0 * Kt);
         const uint32_t wx0 = get_write_ptr(cb_x);
-        const uint32_t r0_base = first_row * Kt;
-        for (uint32_t j = 0; j < Kt; ++j) {
-            uint32_t c = j + kt_shift;
-            if (c >= Kt) c -= Kt;
-            noc_async_read_page(r0_base + c, sx, wx0 + c * tx);
+        for (uint32_t m = 0; m < mb0; ++m) {
+            const uint32_t r_base = (first_row + m) * Kt;
+            const uint32_t dst_m = wx0 + m * Kt * tx;
+            for (uint32_t j = 0; j < Kt; ++j) {
+                uint32_t c = j + kt_shift;
+                if (c >= Kt) c -= Kt;
+                noc_async_read_page(r_base + c, sx, dst_m + c * tx);
+            }
         }
         noc_async_read_barrier();
     } else {
-        // Overlap row 0's x read and scaler fill with the sender's weight DRAM read.
-        cb_reserve_back(cb_x, Kt);
+        // Overlap first M_BLK rows' x read and scaler fill with the sender's weight DRAM read.
+        const uint32_t mb0 = (M_BLK < num_rows) ? M_BLK : num_rows;
+        cb_reserve_back(cb_x, mb0 * Kt);
         const uint32_t wx0 = get_write_ptr(cb_x);
-        const uint32_t r0_base = first_row * Kt;
-        for (uint32_t j = 0; j < Kt; ++j) {
-            uint32_t c = j + kt_shift;
-            if (c >= Kt) c -= Kt;
-            noc_async_read_page(r0_base + c, sx, wx0 + c * tx);
+        for (uint32_t m = 0; m < mb0; ++m) {
+            const uint32_t r_base = (first_row + m) * Kt;
+            const uint32_t dst_m = wx0 + m * Kt * tx;
+            for (uint32_t j = 0; j < Kt; ++j) {
+                uint32_t c = j + kt_shift;
+                if (c >= Kt) c -= Kt;
+                noc_async_read_page(r_base + c, sx, dst_m + c * tx);
+            }
         }
         if (do_qk_rms) {
             fill_tile_bf16(cb_scaler, SCALER);
@@ -123,24 +132,29 @@ void kernel_main() {
         noc_async_read_barrier();
     }
 
+    const uint32_t mb0 = (M_BLK < num_rows) ? M_BLK : num_rows;
     cb_push_back(cb_w, Kt * Kt);
     cb_push_back(cb_b, Kt);
     if (do_qk_rms) {
         cb_push_back(cb_gamma, Kt);
     }
-    cb_push_back(cb_x, Kt);
+    cb_push_back(cb_x, mb0 * Kt);
 
-    // Stream remaining rows (double-buffered cb_x overlaps DRAM with compute).
-    for (uint32_t i = 1; i < num_rows; ++i) {
-        const uint32_t r_base = (first_row + i) * Kt;
-        cb_reserve_back(cb_x, Kt);
+    // Stream remaining rows in M_BLK chunks (double-buffered cb_x overlaps DRAM with compute).
+    for (uint32_t i = mb0; i < num_rows; i += M_BLK) {
+        const uint32_t mb = (i + M_BLK <= num_rows) ? M_BLK : (num_rows - i);
+        cb_reserve_back(cb_x, mb * Kt);
         const uint32_t wx = get_write_ptr(cb_x);
-        for (uint32_t j = 0; j < Kt; ++j) {
-            uint32_t c = j + kt_shift;
-            if (c >= Kt) c -= Kt;
-            noc_async_read_page(r_base + c, sx, wx + c * tx);
+        for (uint32_t m = 0; m < mb; ++m) {
+            const uint32_t r_base = (first_row + i + m) * Kt;
+            const uint32_t dst_m = wx + m * Kt * tx;
+            for (uint32_t j = 0; j < Kt; ++j) {
+                uint32_t c = j + kt_shift;
+                if (c >= Kt) c -= Kt;
+                noc_async_read_page(r_base + c, sx, dst_m + c * tx);
+            }
         }
         noc_async_read_barrier();
-        cb_push_back(cb_x, Kt);
+        cb_push_back(cb_x, mb * Kt);
     }
 }
