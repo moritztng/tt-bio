@@ -144,15 +144,12 @@ def run_synced_census(model, host, B: int):
     if pf is not None and hasattr(pf, "blocks"):
         for blk in pf.blocks:
             for attr, key in (
-                ("tri_mul_out", "pf_tri_mul_out"),
-                ("tri_mul_in", "pf_tri_mul_in"),
-                ("tri_att_start", "pf_tri_att_start"),
-                ("tri_att_end", "pf_tri_att_end"),
-                ("pair_transition", "pf_tz"),
+                ("triangle_multiplication_start", "pf_tri_mul_start"),
+                ("triangle_multiplication_end", "pf_tri_mul_end"),
+                ("triangle_attention_start", "pf_tri_att_start"),
+                ("triangle_attention_end", "pf_tri_att_end"),
                 ("transition_z", "pf_tz"),
-                ("single_attn", "pf_apb"),
-                ("apb", "pf_apb"),
-                ("single_transition", "pf_ts"),
+                ("attention_pair_bias", "pf_apb"),
                 ("transition_s", "pf_ts"),
             ):
                 if hasattr(blk, attr):
@@ -373,7 +370,7 @@ def main():
     if pf is not None and getattr(pf, "blocks", None):
         print(f"[INFO] pf.blocks={len(pf.blocks)} attrs={[a for a in dir(pf.blocks[0]) if not a.startswith('__')]}", flush=True)
     dm = model.sampler.dm
-    print(f"[INFO] dm.dit.blocks={len(getattr(dm.dit, blocks, []))} "
+    print(f"[INFO] dm.dit.blocks={len(getattr(dm.dit, 'blocks', []))} "
           f"dit_blk_attrs={[a for a in dir(dm.dit.blocks[0]) if not a.startswith('__')] if getattr(dm.dit, blocks, None) else []}",
           flush=True)
 
