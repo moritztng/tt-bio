@@ -160,7 +160,7 @@ void kernel_main() {
         cb_reserve_back(cb_g, HT);
         for (uint32_t nb = 0; nb < HT; nb += 4) {
             // u1 = silu(h @ w1[:, nb:nb+4]) -> cb_u1 (fp32)
-            reconfig_data_format(cb_h, cb_w1);
+            reconfig_data_format(cb_w1, cb_h);
             pack_reconfig_data_format(cb_u1);
             mm_init_short(cb_h, cb_w1, 0);
             cb_reserve_back(cb_u1, 4);
@@ -184,7 +184,7 @@ void kernel_main() {
             cb_push_back(cb_u1, 4);
 
             // u2 = h @ w2[:, nb:nb+4] -> cb_x2 (fp32)
-            reconfig_data_format(cb_h, cb_w2);
+            reconfig_data_format(cb_w2, cb_h);
             pack_reconfig_data_format(cb_x2);
             mm_init_short(cb_h, cb_w2, 0);
             cb_reserve_back(cb_x2, 4);
@@ -227,7 +227,7 @@ void kernel_main() {
 
         // 6. y[0..3] = g[0..7] @ w_down[0..7, 0..3] -> cb_y (bf16)
         cb_wait_front(cb_g, HT);
-        reconfig_data_format(cb_g, cb_wd);
+        reconfig_data_format(cb_wd, cb_g);
         pack_reconfig_data_format(cb_y);
         mm_init_short(cb_g, cb_wd, 0);
         cb_reserve_back(cb_y, DT);
