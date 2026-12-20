@@ -76,6 +76,12 @@ def main():
     ckc_f32 = ttnn.WormholeComputeKernelConfig(
         math_fidelity=ttnn.MathFidelity.HiFi2, math_approx_mode=False, fp32_dest_acc_en=True, packer_l1_acc=True,
     )
+    ckc_f32_lofi = ttnn.WormholeComputeKernelConfig(
+        math_fidelity=ttnn.MathFidelity.LoFi, math_approx_mode=False, fp32_dest_acc_en=True, packer_l1_acc=True,
+    )
+    ckc_f16_lofi = ttnn.WormholeComputeKernelConfig(
+        math_fidelity=ttnn.MathFidelity.LoFi, math_approx_mode=False, fp32_dest_acc_en=False, packer_l1_acc=True,
+    )
 
     # Shipped baseline: minimal_matmul (4, 4, 8, 2, 2, f16) + swiglu_packed
     mm_cfg = ttnn.MinimalMatmulConfig(
@@ -102,12 +108,25 @@ def main():
         ("f32_rfd4_8x12x6",   (8, 12, 6, 2, 2), ckc_f32, True,  2),
         ("f32_rfd4_8x8x10",   (8, 8, 10, 2, 2), ckc_f32, True,  2),
         ("f32_rfd4_8x12x10",  (8, 12, 10, 2, 2), ckc_f32, True, 2),
+        ("f32_rfd4_8x4x10",   (8, 4, 10, 2, 2), ckc_f32, True,  2),
+        ("f32_rfd4_12x4x10",  (12, 4, 10, 2, 2), ckc_f32, True, 2),
+        ("f32_rfd4_10x4x10",  (10, 4, 10, 2, 2), ckc_f32, True, 2),
+        ("f32_rfd4_5x8x10",   (5, 8, 10, 1, 2), ckc_f32, True,  2),
+        ("f32_rfd4_4x8x10",   (4, 8, 10, 2, 2), ckc_f32, True,  2),
+        ("f32_rfd4_4x12x10",  (4, 12, 10, 2, 2), ckc_f32, True, 2),
+        ("f32_rfd4_8x8x10lo", (8, 8, 10, 2, 2), ckc_f32_lofi, True, 2),
+        ("f32_rfd4_4x8x10lo", (4, 8, 10, 2, 2), ckc_f32_lofi, True, 2),
         ("f32_rfd4_8x8x8",    (8, 8, 8, 2, 2),  ckc_f32, True,  2),
         ("f32_rfd4_8x4x6",    (8, 4, 6, 2, 2),  ckc_f32, True,  2),
         ("f32_rfd4_4x8x6",    (4, 8, 6, 2, 2),  ckc_f32, True,  2),
         ("f16_g4_8x8x6",      (8, 8, 6, 4, 2),  ckc_f16, False, 4),
         ("f16_g4_8x12x6",     (8, 12, 6, 4, 2), ckc_f16, False, 4),
         ("f16_g4_8x8x10",     (8, 8, 10, 4, 2), ckc_f16, False, 4),
+        ("f16_g4_8x12x10",    (8, 12, 10, 4, 2), ckc_f16, False, 4),
+        ("f16_g4_8x4x10",     (8, 4, 10, 4, 2), ckc_f16, False, 4),
+        ("f16_g4_10x4x10",    (10, 4, 10, 2, 2), ckc_f16, False, 4),
+        ("f16_g4_4x12x10",    (4, 12, 10, 4, 2), ckc_f16, False, 4),
+        ("f16_g4_8x8x10lo",   (8, 8, 10, 4, 2), ckc_f16_lofi, False, 4),
         ("f16_g4_8x8x8",      (8, 8, 8, 2, 4),  ckc_f16, False, 4),
     ]
     ok_any = False
