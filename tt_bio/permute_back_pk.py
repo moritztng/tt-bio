@@ -56,14 +56,22 @@ def ok(x, out, c_off=0):
 def permute_back_pk(x, out, grid, c_off=0):
     """out[b, i, j, c_off + c] = x[b, c, i, j]. x may be bfp8 (RFD4's `pair_x8`): the unpacker widens it. out may be bfp8
     too (`pair_x8t`): the packer narrows the transposed tile, blocks now running along channels."""
-    assert ok(x, out, c_off)
-    B, C, N, H = int(x.shape[0]), int(x.shape[1]), int(x.shape[2]), int(out.shape[3])
+    xs, os_ = [int(d) for d in x.shape], [int(d) for d in out.shape]
+    assert (len(xs) == 4 and len(os_) == 4 and xs[0] == os_[0] >= 1 and xs[2] == xs[3] == os_[1] == os_[2]
+            and xs[2] % TILE == 0 and xs[1] % TILE == 0 and c_off % TILE == 0 and c_off + xs[1] <= os_[3]
+            and os_[3] % TILE == 0 and out.dtype in (ttnn.bfloat16, ttnn.bfloat8_b) and x.dtype in (ttnn.bfloat16, ttnn.bfloat8_b)
+            and x.layout == out.layout == ttnn.TILE_LAYOUT)
+    return _launch_pk(x, out, grid, c_off, xs, os_, x.memory_config(), out.memory_config())
+
+
+def _launch_pk(x, out, grid, c_off, xs, os_, x_mc, out_mc):
+    B, C, N, H = xs[0], xs[1], xs[2], os_[3]
     St, CT, Ht = N // TILE, C // TILE, H // TILE
-    l1_out = out.memory_config().buffer_type == ttnn.BufferType.L1
+    l1_out = out_mc.buffer_type == ttnn.BufferType.L1
     wg = WG if WG is not None else (1 if l1_out else 4)
     rr = 1 if (not RR and WG is None and not is_wormhole() and l1_out) else RR
     # The accessor args differ by buffer type (DRAM / L1) and bank layout, so the memory configs are part of the key.
-    key = (B, C, N, H, c_off, tuple(grid), x.dtype, out.dtype, x.memory_config(), out.memory_config(), ABL, OUT_TILES,
+    key = (B, C, N, H, c_off, tuple(grid), x.dtype, out.dtype, x_mc, out_mc, ABL, OUT_TILES,
            WB, ORD, rr, wg)
     entry = _CACHE.get(key)
     if entry is None:
@@ -95,11 +103,16 @@ def permute_back_pk(x, out, grid, c_off=0):
         cbs = [_cb(0, core_grid, 16, x.dtype), _cb(1, core_grid, 32), _cb(2, core_grid, 32),
                _cb(16, core_grid, OUT_TILES if wg == 1 else 2 * 32 * wg, out.dtype)]
         pd = ttnn.ProgramDescriptor(kernels=[reader, writer, compute], semaphores=[], cbs=cbs)
-        entry = _CACHE[key] = (pd, list(pd.kernels))
-    pd, pks = entry
-    pks[0].common_runtime_args = [x.buffer_address()]
-    pks[1].common_runtime_args = [out.buffer_address()]
-    ttnn.generic_op([x, out], pd)
+        entry = _CACHE[key] = {"pd": pd, "pks": list(pd.kernels)}
+    dev = x.device()
+    addrs = (x.buffer_address(), out.buffer_address())
+    mpd = MG.bound_mpd(entry, dev, addrs)
+    if mpd is None:
+        pks = entry["pks"]
+        pks[0].common_runtime_args = [addrs[0]]
+        pks[1].common_runtime_args = [addrs[1]]
+        mpd = MG.remember_bound_mpd(entry, dev, addrs, entry["pd"])
+    ttnn.generic_op([x, out], mpd)
     return out
 
 
@@ -116,7 +129,7 @@ def tile_rows(x, out, grid):
     """out[0, i, j, p*32 + q] = x[0, i*32 + p, j*32 + q]: every 32x32 tile of x becomes one row of 1024."""
     assert tile_rows_ok(x, out)
     R, L = int(out.shape[1]), int(out.shape[2])
-    key = ("rows", R, L, tuple(grid), str(x.memory_config()), str(out.memory_config()), OUT_TILES, WB)
+    key = ("rows", R, L, tuple(grid), x.memory_config(), out.memory_config(), OUT_TILES, WB)
     entry = _CACHE.get(key)
     if entry is None:
         gx, gy = grid
@@ -146,9 +159,14 @@ def tile_rows(x, out, grid):
             config=ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=False))
         cbs = [_cb(0, core_grid, 16), _cb(1, core_grid, 32), _cb(16, core_grid, OUT_TILES)]
         pd = ttnn.ProgramDescriptor(kernels=[reader, writer, compute], semaphores=[], cbs=cbs)
-        entry = _CACHE[key] = (pd, list(pd.kernels))
-    pd, pks = entry
-    pks[0].common_runtime_args = [x.buffer_address()]
-    pks[1].common_runtime_args = [out.buffer_address()]
-    ttnn.generic_op([x, out], pd)
+        entry = _CACHE[key] = {"pd": pd, "pks": list(pd.kernels)}
+    dev = x.device()
+    addrs = (x.buffer_address(), out.buffer_address())
+    mpd = MG.bound_mpd(entry, dev, addrs)
+    if mpd is None:
+        pks = entry["pks"]
+        pks[0].common_runtime_args = [addrs[0]]
+        pks[1].common_runtime_args = [addrs[1]]
+        mpd = MG.remember_bound_mpd(entry, dev, addrs, entry["pd"])
+    ttnn.generic_op([x, out], mpd)
     return out
