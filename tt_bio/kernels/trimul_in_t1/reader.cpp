@@ -81,6 +81,15 @@
 #ifndef T1_WPAIR
 #define T1_WPAIR 0
 #endif
+#ifndef T1_PAIR4
+#define T1_PAIR4 0
+#endif
+#ifndef T1_ZPIPE
+#define T1_ZPIPE 0
+#endif
+#ifndef T1_GOUT_FL
+#define T1_GOUT_FL 0
+#endif
 // The streamed launch multicasts gamma/beta as its first row message; trimul_tail never pairs it with T1_LN_NO_GB.
 static_assert(!(T1WSTREAM && T1_LN_NO_GB), "T1WSTREAM sends gamma/beta, T1_LN_NO_GB has none");
 #include "api/dataflow/dataflow_api.h"
@@ -309,50 +318,56 @@ void kernel_main() {
     // first row tile.
     constexpr bool PAIR = (T1B8 || T1B8_B) && IL == 8;
     auto z_page = [](uint32_t u) -> uint32_t {
-        const auto [b, xt, h, yt] = t1_unit::decode<St, H, PAIR>(u);
+        const auto [b, xt, h, yt] = t1_unit::decode<St, H, PAIR, T1_PAIR4>(u);
         return ((b * S + xt * 32 + h * IL) * St + yt) * Kt;
+    };
+    auto issue_rows = [&](uint32_t page, uint32_t i0, uint32_t nrows) {
+        page += i0 * St * Kt;
+        T1P_T(tr);
+        cb_reserve_back(x_cb, nrows * Kt);
+        T1P_ADD(Z_RESV, tr);
+        T1P_T(ti);
+        uint32_t dst = get_write_ptr(x_cb);
+        for (uint32_t r = 0; r < nrows; ++r, page += St * Kt)
+            for (uint32_t dt = 0; dt < Kt; ++dt, dst += tb)
+                if constexpr (!(ABL & 16)) noc_async_read_page(page + dt, x, dst);
+        T1P_ADD(Z_ISSUE, ti);
+#if T1STATS
+        const uint32_t sc = get_write_ptr(st_cb);
+        for (uint32_t r = 0; r < nrows; ++r)
+            noc_async_read_page((page - (nrows - r) * St * Kt) / Kt, sts, sc + r * 256);
+#endif
+    };
+    auto finish_rows = [&](uint32_t nrows) {
+        T1P_T(tzb);
+        noc_async_read_barrier();
+        T1P_ADD(Z_BAR, tzb);
+        cb_push_back(x_cb, nrows * Kt);
+#if T1STATS
+        // column 0 of a 32 x 32 fp32 tile: rows 0-15 at face 0, 16 floats a row, rows 16-31 at face 2 (+512)
+        cb_reserve_back(mean_cb, nrows);
+        cb_reserve_back(rstd_cb, nrows);
+        volatile tt_l1_ptr uint32_t* src = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(st_cb));
+        volatile tt_l1_ptr uint32_t* mt = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(mean_cb));
+        volatile tt_l1_ptr uint32_t* rt = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(rstd_cb));
+        for (uint32_t r = 0; r < nrows; ++r, src += 64, mt += 1024, rt += 1024)
+            for (uint32_t i = 0; i < 32; ++i) {
+                const uint32_t o = i < 16 ? i * 16 : 512 + (i - 16) * 16;
+                mt[o] = src[i];
+                const uint32_t v = src[32 + i];   // rstd > 0
+                if constexpr (T1STATS_RND == 1) rt[o] = (v + 0x7FFF + ((v >> 16) & 1)) & 0xFFFF0000u;
+                else if constexpr (T1STATS_RND == 2) rt[o] = (v + 0xFFFF) & 0xFFFF0000u;
+                else rt[o] = v;
+            }
+        cb_push_back(mean_cb, nrows);
+        cb_push_back(rstd_cb, nrows);
+#endif
     };
     // Rows i0 .. i1 - 1 of the unit at `page`, RB per barrier, into x_cb.
     auto read_rows = [&](uint32_t page, uint32_t i0, uint32_t i1) {
-        page += i0 * St * Kt;
         for (uint32_t il0 = i0; il0 < i1; il0 += RB) {
-            T1P_T(tr);
-            cb_reserve_back(x_cb, RB * Kt);
-            T1P_ADD(Z_RESV, tr);
-            T1P_T(ti);
-            uint32_t dst = get_write_ptr(x_cb);
-            for (uint32_t r = 0; r < RB; ++r, page += St * Kt)
-                for (uint32_t dt = 0; dt < Kt; ++dt, dst += tb)
-                    if constexpr (!(ABL & 16)) noc_async_read_page(page + dt, x, dst);
-            T1P_ADD(Z_ISSUE, ti);
-#if T1STATS
-            const uint32_t sc = get_write_ptr(st_cb);
-            for (uint32_t r = 0; r < RB; ++r)
-                noc_async_read_page((page - (RB - r) * St * Kt) / Kt, sts, sc + r * 256);
-#endif
-            T1P_T(tzb);
-            noc_async_read_barrier();
-            T1P_ADD(Z_BAR, tzb);
-            cb_push_back(x_cb, RB * Kt);
-#if T1STATS
-            // column 0 of a 32 x 32 fp32 tile: rows 0-15 at face 0, 16 floats a row, rows 16-31 at face 2 (+512)
-            cb_reserve_back(mean_cb, RB);
-            cb_reserve_back(rstd_cb, RB);
-            volatile tt_l1_ptr uint32_t* src = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sc);
-            volatile tt_l1_ptr uint32_t* mt = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(mean_cb));
-            volatile tt_l1_ptr uint32_t* rt = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(rstd_cb));
-            for (uint32_t r = 0; r < RB; ++r, src += 64, mt += 1024, rt += 1024)
-                for (uint32_t i = 0; i < 32; ++i) {
-                    const uint32_t o = i < 16 ? i * 16 : 512 + (i - 16) * 16;
-                    mt[o] = src[i];
-                    const uint32_t v = src[32 + i];   // rstd > 0
-                    if constexpr (T1STATS_RND == 1) rt[o] = (v + 0x7FFF + ((v >> 16) & 1)) & 0xFFFF0000u;
-                    else if constexpr (T1STATS_RND == 2) rt[o] = (v + 0xFFFF) & 0xFFFF0000u;
-                    else rt[o] = v;
-                }
-            cb_push_back(mean_cb, RB);
-            cb_push_back(rstd_cb, RB);
-#endif
+            issue_rows(page, il0, RB);
+            finish_rows(RB);
         }
     };
     // Barriers of the next unit read ahead of this unit's gathers: x_cb holds T1ZPRE (T1SPLIT), none otherwise.
@@ -477,7 +492,7 @@ void kernel_main() {
 #else
     for (uint32_t ui = 0; ui < nunits; ++ui) {
         const uint32_t u = u0 + ui * USTRIDE;
-        [[maybe_unused]] const auto [b, xt, h, yt] = t1_unit::decode<St, H, PAIR>(u);   // the mask's and the gather's
+        [[maybe_unused]] const auto [b, xt, h, yt] = t1_unit::decode<St, H, PAIR, T1_PAIR4>(u);   // the mask's and the gather's
         uint32_t page = z_page(u);
         if constexpr (T1PRE) {
             constexpr uint32_t xn_cb = tt::CBIndex::c_1;
@@ -525,8 +540,24 @@ void kernel_main() {
         }
         const bool next = ui + 1 < nunits;
         const uint32_t u_next = u + USTRIDE;
-        pre = next ? PRE : 0;
+        pre = next ? (T1_ZPIPE == 2 ? (PRE < 2 ? PRE : 2) : PRE) : 0;
+#if T1_ZPIPE && defined(T1_GATH_WR) && !T1PRE
+        static_assert(PRE * RB * 256 <= 2048 || T1_ZPIPE == 2, "T1_ZPIPE==1 requires st_cb to hold PRE*RB rows");
+        uint32_t zpipe_pending = 0;
+        if constexpr (T1_ZPIPE == 1) {
+            if (next && pre > 0) {
+                issue_rows(z_page(u_next), 0, pre * RB);
+                zpipe_pending = pre * RB;
+            }
+        } else if constexpr (T1_ZPIPE == 2) {
+            if (next && pre > 0) {
+                issue_rows(z_page(u_next), 0, RB);
+                zpipe_pending = RB;
+            }
+        }
+#else
         if (next) read_rows(z_page(u_next), 0, PRE * RB);
+#endif
         const uint32_t cube = xt * St + yt;
         for (uint32_t qi = 0; qi < QN; qi += 2) {
             const uint32_t q = Q0 + map_q(qi);
@@ -534,13 +565,26 @@ void kernel_main() {
             const uint32_t pg = (b * R::CT + R::ch(q)) * 32 * St * St + cube;
             if (R::is_a(q)) gather.tile(tt::CBIndex::c_21, oa, pg, h * IL, St * St, qi / 2, true);
             else gather.tile(tt::CBIndex::c_21, ob, pg, h * IL, St * St, qi / 2);
-            if constexpr (T1ZIL && !T1PRE) {
+#if T1_ZPIPE == 2 && defined(T1_GATH_WR) && !T1PRE
+            if (next && qi == 2 && zpipe_pending) {
+                finish_rows(zpipe_pending);
+                zpipe_pending = 0;
+                if (pre > 1) {
+                    issue_rows(z_page(u_next), RB, RB);
+                    zpipe_pending = RB;
+                }
+            }
+#endif
+            if constexpr (T1ZIL && !T1PRE && !T1_ZPIPE) {
                 if (next && pre < NBAR && cb_pages_reservable_at_back(x_cb, RB * Kt)) {
                     read_rows(z_page(u_next), pre * RB, pre * RB + RB);
                     ++pre;
                 }
             }
         }
+#if T1_ZPIPE && defined(T1_GATH_WR) && !T1PRE
+        if (zpipe_pending) finish_rows(zpipe_pending);
+#endif
 #endif
     }
 #endif
