@@ -114,44 +114,51 @@ void kernel_main() {
         // 3. P-way cross-core L1 reduction of partial sum(x^2) and broadcast of rstd.
         if constexpr (P_WAYS > 1) {
             constexpr uint32_t F32_TB = 4096;
-            if (p_idx > 0) {
-                const uint32_t lx = get_arg_val<uint32_t>(5);
-                const uint32_t ly = get_arg_val<uint32_t>(6);
-                cb_wait_front(cb_partial, 1);
-                noc_async_write(
-                    get_read_ptr(cb_partial),
-                    get_noc_addr(lx, ly, peer_base + (p_idx - 1) * F32_TB),
-                    F32_TB);
-                noc_async_write_barrier();
-                cb_pop_front(cb_partial, 1);
-                noc_semaphore_inc(get_noc_addr(lx, ly, sem_red_addr), 1);
+#ifdef RMS_ADALN_POST_RMS
+            constexpr uint32_t N_REDUCE = 2;
+#else
+            constexpr uint32_t N_REDUCE = 1;
+#endif
+            for (uint32_t pass = 0; pass < N_REDUCE; ++pass) {
+                if (p_idx > 0) {
+                    const uint32_t lx = get_arg_val<uint32_t>(5);
+                    const uint32_t ly = get_arg_val<uint32_t>(6);
+                    cb_wait_front(cb_partial, 1);
+                    noc_async_write(
+                        get_read_ptr(cb_partial),
+                        get_noc_addr(lx, ly, peer_base + (p_idx - 1) * F32_TB),
+                        F32_TB);
+                    noc_async_write_barrier();
+                    cb_pop_front(cb_partial, 1);
+                    noc_semaphore_inc(get_noc_addr(lx, ly, sem_red_addr), 1);
 
-                cb_reserve_back(cb_rstd, 1);
-                auto* sb = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem_bcast_addr);
-                noc_semaphore_wait(sb, 1);
-                noc_semaphore_set(sb, 0);
-                cb_push_back(cb_rstd, 1);
-            } else {
-                cb_reserve_back(cb_peer_in, P_WAYS - 1);
-                auto* sr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem_red_addr);
-                noc_semaphore_wait(sr, P_WAYS - 1);
-                noc_semaphore_set(sr, 0);
-                cb_push_back(cb_peer_in, P_WAYS - 1);
+                    cb_reserve_back(cb_rstd, 1);
+                    auto* sb = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem_bcast_addr);
+                    noc_semaphore_wait(sb, 1);
+                    noc_semaphore_set(sb, 0);
+                    cb_push_back(cb_rstd, 1);
+                } else {
+                    cb_reserve_back(cb_peer_in, P_WAYS - 1);
+                    auto* sr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem_red_addr);
+                    noc_semaphore_wait(sr, P_WAYS - 1);
+                    noc_semaphore_set(sr, 0);
+                    cb_push_back(cb_peer_in, P_WAYS - 1);
 
-                cb_wait_front(cb_bcast_out, 1);
-                const uint32_t src_rstd = get_read_ptr(cb_bcast_out);
-                for (uint32_t q = 0; q < P_WAYS - 1; ++q) {
-                    const uint32_t wx_q = get_arg_val<uint32_t>(5 + 2 * q);
-                    const uint32_t wy_q = get_arg_val<uint32_t>(6 + 2 * q);
-                    noc_async_write(src_rstd, get_noc_addr(wx_q, wy_q, rstd_base), F32_TB);
+                    cb_wait_front(cb_bcast_out, 1);
+                    const uint32_t src_rstd = get_read_ptr(cb_bcast_out);
+                    for (uint32_t q = 0; q < P_WAYS - 1; ++q) {
+                        const uint32_t wx_q = get_arg_val<uint32_t>(5 + 2 * q);
+                        const uint32_t wy_q = get_arg_val<uint32_t>(6 + 2 * q);
+                        noc_async_write(src_rstd, get_noc_addr(wx_q, wy_q, rstd_base), F32_TB);
+                    }
+                    noc_async_write_barrier();
+                    for (uint32_t q = 0; q < P_WAYS - 1; ++q) {
+                        const uint32_t wx_q = get_arg_val<uint32_t>(5 + 2 * q);
+                        const uint32_t wy_q = get_arg_val<uint32_t>(6 + 2 * q);
+                        noc_semaphore_inc(get_noc_addr(wx_q, wy_q, sem_bcast_addr), 1);
+                    }
+                    cb_pop_front(cb_bcast_out, 1);
                 }
-                noc_async_write_barrier();
-                for (uint32_t q = 0; q < P_WAYS - 1; ++q) {
-                    const uint32_t wx_q = get_arg_val<uint32_t>(5 + 2 * q);
-                    const uint32_t wy_q = get_arg_val<uint32_t>(6 + 2 * q);
-                    noc_semaphore_inc(get_noc_addr(wx_q, wy_q, sem_bcast_addr), 1);
-                }
-                cb_pop_front(cb_bcast_out, 1);
             }
         }
     }

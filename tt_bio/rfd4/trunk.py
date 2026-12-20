@@ -402,6 +402,15 @@ _TOK_MIN_MM_BH_KEEPACC = {
     (24, 12): (8, 12, 1, 4, 1, False),   # PairUpdate pi/pj (768 -> 384): 108.3 us vs 312 us
     (24, 96): (8, 12, 8, 2, 2, False),   # qkvg_3072: 320.2 us vs 339.2 us
 }
+# `tok_mm_wide`: exact-shape (mt, kt, nt) blocks, consulted before `_TOK_MIN_MM_WH`. A minimal_matmul block reads
+# its full-K in0 rows and in1 columns from DRAM, so fewer, larger blocks move less data even at a lower core fill:
+# fc_xg's (4, 4, 8) moves 93 MB a call and (11, 4, 12) 55 MB. K_block is unchanged, so every output tile sums K
+# in the same order and the result is bit-identical. Standalone at 336 b4 on one WH chip, AICLK 1000 MHz
+# (state/rfn/WH-TOKMM.md): fc_xg 382.5 -> 307.1 us, qkvg 229.0 -> 169.4 us. trans_dn and out keep their blocks.
+_TOK_MIN_MM_WH_EXACT = {
+    (44, 24, 192): (11, 4, 12, 1, 4, True),   # fc_xg 1408 x 768 x 6144 (336 b4)
+    (44, 24, 96): (11, 4, 12, 1, 4, True),    # qkvg 1408 x 768 x 3072 (336 b4)
+}
 
 #: What `TT_BIO_TOK_MIN_MM_BH_KEEPACC` actually dispatches on: WH blocks plus the measured
 #: fp32-accumulation overrides above.
@@ -437,33 +446,16 @@ def _dest_subblock(h_tiles: int, w_tiles: int, cap: int) -> tuple[int, int]:
                 best = (sh, sw)
     return best
 
-# `tok_mm_wide`: exact-shape (mt, kt, nt) blocks, consulted before `_TOK_MIN_MM_WH`. A minimal_matmul block reads
-# its full-K in0 rows and in1 columns from DRAM, so fewer, larger blocks move less data even at a lower core fill:
-# fc_xg's (4, 4, 8) moves 93 MB a call and (11, 4, 12) 55 MB. K_block is unchanged, so every output tile sums K
-# in the same order and the result is bit-identical. Standalone at 336 b4 on one WH chip, AICLK 1000 MHz
-# (state/rfn/WH-TOKMM.md): fc_xg 382.5 -> 307.1 us, qkvg 229.0 -> 169.4 us. trans_dn and out keep their blocks.
-_TOK_MIN_MM_WH_EXACT = {
-    (44, 24, 192): (11, 4, 12, 1, 4, True),   # fc_xg 1408 x 768 x 6144 (336 b4)
-    (44, 24, 96): (11, 4, 12, 1, 4, True),    # qkvg 1408 x 768 x 3072 (336 b4)
-}
+def _tok_min_mm_plan(x, w, ckc, *, use_f16: bool = False):
+    """`((M, K, N, subblock_h, subblock_w), (gx, gy), ckc)` for a token-track matmul `x @ w` from the
+    measured block table of this grid, or None for a shape or layout the table does not cover.
 
-
-def _tok_min_mm_linear(mod, x, w, bias=None, dtype=None, **kw):
-    """Run an untaped token-track linear on `minimal_matmul` for measured shapes, or return None."""
-    use_f16 = lever("tok_min_mm_f16")
-    if not (use_f16 or lever("tok_min_mm")) or ops.taping():
-        return None
-    if kw.get("activation") is not None or kw.get("memory_config") is not None:
-        return None
+    `_tok_min_mm_linear` and the fused gated-residual projection (`_tok_out_mm_gres`) both read it,
+    so a table entry, the Blackhole switch and the DEST repair reach every token matmul at once."""
     if (x.layout != ttnn.TILE_LAYOUT or w.layout != ttnn.TILE_LAYOUT
             or x.is_sharded() or w.is_sharded() or len(w.shape) != 2):
-        TOK_MIN_MM_STATS[1] += 1
         return None
-    dt = ttnn.bfloat16 if dtype is None else dtype
-    if x.dtype != ttnn.bfloat16 or dt != ttnn.bfloat16 or w.dtype not in (ttnn.bfloat16, ttnn.bfloat8_b):
-        return None
-    if bias is not None and (bias.layout != ttnn.TILE_LAYOUT or bias.is_sharded()
-                             or bias.dtype not in (ttnn.bfloat16, ttnn.bfloat8_b)):
+    if x.dtype != ttnn.bfloat16 or w.dtype not in (ttnn.bfloat16, ttnn.bfloat8_b):
         return None
     x_ps = [int(d) for d in x.padded_shape]
     w_ps = [int(d) for d in w.padded_shape]
@@ -477,8 +469,7 @@ def _tok_min_mm_linear(mod, x, w, bias=None, dtype=None, **kw):
     mt, kt, nt = m // 32, k // 32, n // 32
     if mt < 8:
         return None
-    dev = x.device()
-    g = dev.compute_with_storage_grid_size()
+    g = x.device().compute_with_storage_grid_size()
     gx, gy = int(g.x), int(g.y)
     if gx * gy > 80:
         if _TOK_MIN_MM_USE_BH:
@@ -498,7 +489,6 @@ def _tok_min_mm_linear(mod, x, w, bias=None, dtype=None, **kw):
     mb, kb, nb, sh, sw, allow_f16 = spec
     if mt < mb:
         mb = 4 if mt >= 4 else 2
-    ckc = kw.get("compute_kernel_config", mod.compute_kernel_config)
     if use_f16 and allow_f16 and getattr(ckc, "fp32_dest_acc_en", True):
         ckc = type(ckc)(
             math_fidelity=ckc.math_fidelity,
@@ -513,6 +503,27 @@ def _tok_min_mm_linear(mod, x, w, bias=None, dtype=None, **kw):
     cap = 4 if getattr(ckc, "fp32_dest_acc_en", True) else 8
     if sh * sw > cap or mb % sh or nb % sw:
         sh, sw = _dest_subblock(mb, nb, cap)
+    return (mb, kb, nb, sh, sw), (gx, gy), ckc
+
+
+def _tok_min_mm_linear(mod, x, w, bias=None, dtype=None, **kw):
+    """Run an untaped token-track linear on `minimal_matmul` for measured shapes, or return None."""
+    use_f16 = lever("tok_min_mm_f16")
+    if not (use_f16 or lever("tok_min_mm")) or ops.taping():
+        return None
+    if kw.get("activation") is not None or kw.get("memory_config") is not None:
+        return None
+    dt = ttnn.bfloat16 if dtype is None else dtype
+    if dt != ttnn.bfloat16:
+        return None
+    if bias is not None and (bias.layout != ttnn.TILE_LAYOUT or bias.is_sharded()
+                             or bias.dtype not in (ttnn.bfloat16, ttnn.bfloat8_b)):
+        return None
+    plan = _tok_min_mm_plan(x, w, kw.get("compute_kernel_config", mod.compute_kernel_config), use_f16=use_f16)
+    if plan is None:
+        TOK_MIN_MM_STATS[1] += 1
+        return None
+    (mb, kb, nb, sh, sw), (gx, gy), ckc = plan
     key = (mb, kb, nb, sh, sw, gx, gy)
     cfg = _TOK_MIN_MM_CFG_CACHE.get(key)
     if cfg is None:
@@ -532,6 +543,34 @@ def _tok_min_mm_linear(mod, x, w, bias=None, dtype=None, **kw):
             ttnn.deallocate(b2d)
     TOK_MIN_MM_STATS[0] += 1
     return out
+
+
+def _tok_out_mm_gres(x, w, bias, ckc, residual, res_dtype, low_dtype, packed_g):
+    """`residual + gate * (x @ w + bias)` as ONE program (`mm_gres`), the gate read per design from the
+    pass's packed adaLN-zero gates: the output projection and `gate_res_packed` of an untaped token block
+    without the [b, n, c] round trip between them. Same tuple contract as `gate_res_packed`. None when
+    the lever is off or the shape, dtypes or gate layout are outside what the epilogue takes."""
+    if (not lever("tok_out_mm_gres") or ops.taping() or packed_g is None or residual is None
+            or (res_dtype is not None and residual.dtype != res_dtype) or residual.layout != ttnn.TILE_LAYOUT
+            or len(x.shape) < 2):
+        return None
+    dual = residual.dtype == ttnn.float32 and low_dtype == ttnn.bfloat16
+    if not dual and low_dtype is not None and low_dtype != residual.dtype:
+        return None
+    plan = _tok_min_mm_plan(x, w, ckc)
+    if plan is None:
+        return None
+    cfg, grid, ckc = plan
+    all_g, row_base, row_stride, col_off = packed_g
+    from .. import mm_gres as _MGR
+    out = _MGR.matmul_gate_add(
+        x, w, bias, None, residual, cfg, grid, ckc, out_dtype=residual.dtype, transpose=True,
+        low_dtype=ttnn.bfloat16 if dual else None,
+        bcast_packed=(all_g, row_base, row_stride, col_off, int(x.padded_shape[-2]) // 32),
+    )
+    if out is None or dual:
+        return out
+    return (out, out) if low_dtype is not None else out
 
 
 class _TokLinMixin:
@@ -632,17 +671,30 @@ class AdaptiveNorm(_TokLinMixin, Module):
                                             dtype=wd)
             self.beta_w = self.torch_to_tt("to_beta.weight", transform=lambda m: (m.float() * w).t(), dtype=wd)
 
-    def __call__(self, x, cond, mask, cn=None, *, packed_gb=None):
-        """`cn` is rms0(cond) when the caller already has it."""
+    def will_post_rms(self, x, mask, packed_gb) -> bool:
+        """True when a call with these arguments runs the fused adaln program, the only path that can
+        apply the second RMSNorm (`post_rms`). The attention folds `node_norm.weight` into `qkvg_w` and
+        skips its own norm on exactly this predicate, so a declined shape keeps the norm."""
+        if packed_gb is None or mask is not None or ops.taping():
+            return False
+        from .. import rms_adaln as _RA
+        all_ad_g, all_ad_b, _, _, col_off = packed_gb
+        return _RA.eligible_fwd_bcast_sep(x, all_ad_g, all_ad_b, col_off=col_off)
+
+    def __call__(self, x, cond, mask, cn=None, *, packed_gb=None, post_rms: bool = False):
+        """`cn` is rms0(cond) when the caller already has it. `post_rms` (only where `will_post_rms`)
+        returns `rms_norm(adaln(x))`, unweighted, from the same program."""
         if packed_gb is not None:
             from .. import rms_adaln as _RA
             all_ad_g, all_ad_b, row_base, row_stride, col_off = packed_gb
             out = _RA.rms_adaln_bcast_sep(
                 x, all_ad_g, all_ad_b, EPS, row_base=row_base, row_stride=row_stride, col_off=col_off,
-                pre_sigmoid=True,
+                pre_sigmoid=True, post_rms=post_rms,
             )
             if out is not None:
                 return _mul_mask(out, mask)
+        if post_rms:
+            raise RuntimeError("rms_adaln_bcast_sep declined a post_rms call will_post_rms accepted")
         ckc = self.compute_kernel_config
         own = cn is None
         if own:
@@ -794,7 +846,21 @@ class AdaptiveScale(_TokLinMixin, Module):
         self.w = self.torch_to_tt("to_adaln_zero_gamma.0.weight", dtype=wd)
         self.b = self.torch_to_tt("to_adaln_zero_gamma.0.bias", transform=lambda x: x, dtype=self.dtype)
 
-    def __call__(self, x, cond, mask, *, residual=None, res_dtype=None, low_dtype=None, packed_g=None):
+    def __call__(self, x, cond, mask, *, residual=None, res_dtype=None, low_dtype=None, packed_g=None,
+                 proj=None):
+        """`proj=(w, bias, ckc, project)` makes `x` the INPUT of the projection whose output this gates. The gated
+        residual then runs in that projection's epilogue when `_tok_out_mm_gres` takes the call (`tok_out_mm_gres`),
+        else `project(x)` runs first and the scale follows as before."""
+        if proj is not None:
+            w, b, pckc, project = proj
+            if mask is None:
+                fused = _tok_out_mm_gres(x, w, b, pckc, residual, res_dtype, low_dtype, packed_g)
+                if fused is not None:
+                    return fused
+            y = project(x)
+            out = self(y, cond, mask, residual=residual, res_dtype=res_dtype, low_dtype=low_dtype, packed_g=packed_g)
+            ttnn.deallocate(y)
+            return out
         from . import gate_res_fused as _GR
         if packed_g is not None and mask is None:
             all_g, row_base, row_stride, col_off = packed_g
@@ -860,11 +926,19 @@ class Transition(_SeqLinMixin, Module):
         self.out_w = self.torch_to_tt("linear_out.weight", dtype=wd)
 
     def __call__(self, x):
-        from . import swiglu_fused as _SW
-        h = _SW.transition_hidden(self, x, GATE_FUSE_TAPED, _mul_silu)
-        out = self._lin(h, self.out_w, dtype=self.dtype, compute_kernel_config=self.wckc)
+        h = self.hidden(x)
+        out = self.project(h)
         ttnn.deallocate(h)
         return out
+
+    def hidden(self, x):
+        """silu(gates) * x, [b, n, dim_inner]: everything before `linear_out`."""
+        from . import swiglu_fused as _SW
+        return _SW.transition_hidden(self, x, GATE_FUSE_TAPED, _mul_silu)
+
+    def project(self, h):
+        """`linear_out` on what `hidden` returns."""
+        return self._lin(h, self.out_w, dtype=self.dtype, compute_kernel_config=self.wckc)
 
 
 class TransitionADALN(Module):
@@ -881,10 +955,11 @@ class TransitionADALN(Module):
     def __call__(self, x, cond, mask, cn=None, *, residual=None, res_dtype=None, low_dtype=None,
                  packed_gb=None, packed_g=None):
         h = self.adaln(x, cond, mask, cn, packed_gb=packed_gb)
-        t = self.transition(h)
+        t = self.transition.hidden(h)
         ttnn.deallocate(h)
+        tr = self.transition
         out = self.scale_output(t, cond, mask, residual=residual, res_dtype=res_dtype, low_dtype=low_dtype,
-                                packed_g=packed_g)
+                                packed_g=packed_g, proj=(tr.out_w, None, tr.wckc, tr.project))
         ttnn.deallocate(t)
         return out
 
@@ -948,11 +1023,18 @@ class PairBiasAttention(_TokLinMixin, Module):
         self.qkv_ckc = ckc if ad == ttnn.float32 else self.wckc
         qd = wd if ad == self.dtype else ad
         self.qkvg_w = self.qkvg_b = None
+        #: `node_norm.weight` lives in `qkvg_w` (`tok_adaln_node_norm`), so the norm here is unweighted.
+        self.node_norm_folded = False
         if lever("tok_qkvg_packed") and not ops.taping() and ad == self.dtype:
             qkvg_w = torch.cat([
                 self.weights["to_qkv.weight"].to(torch.float32),
                 self.weights["to_g.weight"].to(torch.float32),
             ], dim=0).t().contiguous()
+            if lever("tok_adaln_node_norm"):
+                # rms(a) * w @ W == rms(a) @ (diag(w) W): the fold happens once, in float64.
+                nw = self.weights["node_norm.weight"].to(torch.float64)
+                qkvg_w = (qkvg_w.to(torch.float64) * nw[:, None]).to(torch.float32).contiguous()
+                self.node_norm_folded = True
             qkvg_b = torch.cat([
                 self.weights["to_qkv.bias"].to(torch.float32),
                 self.weights["to_g.bias"].to(torch.float32),
@@ -1008,11 +1090,28 @@ class PairBiasAttention(_TokLinMixin, Module):
         return out
 
     def __call__(self, x, z, pair_bias_mask, bias=None, *, attn_mask=None):
-        """`bias` is this block's pre-scaled pair bias when the caller has it (it is then neither
+        gated = self.gated(x, z, pair_bias_mask, bias, attn_mask=attn_mask)
+        out = self.project(gated)
+        ttnn.deallocate(gated)
+        return out
+
+    def project(self, gated):
+        """The output projection `to_out_node`, on what `gated` returns."""
+        return self._lin(gated, self.out_w, bias=self.out_b, dtype=self.dtype, compute_kernel_config=self.wckc)
+
+    def gated(self, x, z, pair_bias_mask, bias=None, *, attn_mask=None, normed: bool = False):
+        """The attention up to its output projection: heads merged and gated, [b, n, inner].
+        `bias` is this block's pre-scaled pair bias when the caller has it (it is then neither
         recomputed nor freed); otherwise it is built from `z` and `pair_bias_mask`. `attn_mask`,
-        when given, is the unscaled [b, 1, n, n] additive mask fused directly into `pair_bias_attn`."""
+        when given, is the unscaled [b, 1, n, n] additive mask fused directly into `pair_bias_attn`.
+        `normed=True` means `x` is already `rms_norm(x)` (unweighted, `node_norm_folded` only): the call
+        then takes ownership of `x` and frees it."""
         ckc = self.compute_kernel_config
-        a = _rms(x, self.node_norm_w, ckc)
+        if normed:
+            assert self.node_norm_folded
+            a = x
+        else:
+            a = _rms(x, None if self.node_norm_folded else self.node_norm_w, ckc)
         c, cq = self.wckc, self.qkv_ckc
         untaped_bf16 = (not ops.taping()) and getattr(self, "_untaped_bf16_attn", False) and self.attn_dtype == ttnn.float32
         ad = self.dtype if untaped_bf16 else self.attn_dtype
@@ -1171,9 +1270,7 @@ class PairBiasAttention(_TokLinMixin, Module):
                 gated = _mul_sigmoid(om, g) if fuse_g else ttnn.multiply(om, g)
                 ttnn.deallocate(om)
                 ttnn.deallocate(g)
-        out = self._lin(gated, self.out_w, bias=self.out_b, dtype=self.dtype, compute_kernel_config=self.wckc)
-        ttnn.deallocate(gated)
-        return out
+        return gated
 
 
 class AttnADALN(Module):
@@ -1192,11 +1289,14 @@ class AttnADALN(Module):
                  *, residual=None, res_dtype=None, low_dtype=None, attn_mask=None,
                  packed_gb=None, packed_g=None):
         """`cn` and `bias` are the trunk's per-pass shares (see `TrunkBlock`)."""
-        h = self.adaln(x, cond, mask, cn, packed_gb=packed_gb)
-        a = self.mha(h, z, pair_bias_mask, bias, attn_mask=attn_mask)
-        ttnn.deallocate(h)
+        m = self.mha
+        normed = m.node_norm_folded and self.adaln.will_post_rms(x, mask, packed_gb)
+        h = self.adaln(x, cond, mask, cn, packed_gb=packed_gb, post_rms=normed)
+        a = m.gated(h, z, pair_bias_mask, bias, attn_mask=attn_mask, normed=normed)
+        if not normed:
+            ttnn.deallocate(h)
         out = self.scale_output(a, cond, mask, residual=residual, res_dtype=res_dtype, low_dtype=low_dtype,
-                                packed_g=packed_g)
+                                packed_g=packed_g, proj=(m.out_w, m.out_b, m.wckc, m.project))
         ttnn.deallocate(a)
         return out
 
