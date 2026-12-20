@@ -2218,7 +2218,8 @@ T1_WPAIR = 0
 T1_WPAIR_OP = 0                   # 1: one_packet(+trid=0 w/ T1_GOUT_FL>=2); 2: separate 512 B then exp write loops
 T1_PAIR4 = 0                      # 1: 4-item tile order (h=0..3 contiguous), 64 B coalesced exp write at h==3
 T1_ZPIPE = 0                      # 1: overlap u_next PRE*RB z reads behind gathers; 2: overlap RB then RB (needs T1_GATH_WR)
-T1_GOUT_FL = 0                    # 1: double-buffered 4x g_out flush; 2: trid=2 one_packet flush; 3: both
+T1_GOUT_FL = 0                    # 1: double-buffered 4x g_out flush; 2: trid=2 one_packet; 4: ping-pong trid=2/3; 5: deferred last row
+T1_WPAIR_TRID = 0                 # 1: per-slot trid=4..11 for wpair=2 DRAM writes (no all-slot flush at hl==0)
 T1_ALLOW_PAIR4_L1 = 0             # bench-only: allow PAIR4's +16 KB hold CB on stats=True (1,189 KB vs 1,186 KB 0.85 gate)
 # L1 operand placement for Boltz-2 512-token c_z=128 on BH ("auto" places a + bfp8 x/y in L1 when free L1 fits; "" = DRAM).
 T1_L1_OUTPUT = "auto"             # "auto", "", or explicit a, b, g, ab
@@ -2720,9 +2721,9 @@ def _build_t1(x, ln_w, ln_b, wpT, wgT, wgo, outs, grid, ckc, mask, eps, il, nb, 
     if opts is None:
         opts = (T1_LN_BATCH, bool(T1_RR), bool(T1_DIRECT_L1_A), int(T1_Q_ORDER),
                 bool(T1_DBL_OUT), int(T1_WFL), _t1_psig_nostall(), int(T1_ZIL),
-                bool(T1_H_OUTER), bool(T1_GATH_WR), int(T1_FGD), int(T1_ZPRE))
+                bool(T1_H_OUTER), int(T1_GATH_WR), int(T1_FGD), int(T1_ZPRE))
     elif len(opts) == 8:
-        opts = tuple(opts) + (bool(T1_H_OUTER), bool(T1_GATH_WR), int(T1_FGD), int(T1_ZPRE))
+        opts = tuple(opts) + (bool(T1_H_OUTER), int(T1_GATH_WR), int(T1_FGD), int(T1_ZPRE))
     (opt_lnb, opt_rr, opt_dl1a, opt_qo, opt_dbl, opt_wfl, opt_nostall, opt_zil,
      opt_ho, opt_gwr, opt_fgd, opt_zpre) = opts
     no_gb = 1 if no_gb else 0
@@ -2795,7 +2796,7 @@ def _build_t1(x, ln_w, ln_b, wpT, wgT, wgo, outs, grid, ckc, mask, eps, il, nb, 
     if opt_ho:
         abl.append(("T1_H_OUTER", "1"))
     if opt_gwr:
-        abl.append(("T1_GATH_WR", "1"))
+        abl.append(("T1_GATH_WR", str(int(opt_gwr))))
     if opt_wfl:
         abl.append(("T1WFL", "1"))
     wpair = int(wpair) if (wpair and b8 and il == 8 and split and not skip_rd_stage) else 0
@@ -2803,6 +2804,8 @@ def _build_t1(x, ln_w, ln_b, wpT, wgT, wgo, outs, grid, ckc, mask, eps, il, nb, 
         abl.append(("T1_WPAIR", str(wpair)))
         if T1_WPAIR_OP:
             abl.append(("T1_WPAIR_OP", str(int(T1_WPAIR_OP))))
+        if T1_WPAIR_TRID:
+            abl.append(("T1_WPAIR_TRID", str(int(T1_WPAIR_TRID))))
         if use_pair4:
             abl.append(("T1_PAIR4", "1"))
     if T1_ZPIPE and opt_gwr and split and not (ln1 == 2):
@@ -2924,7 +2927,7 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
     l1_out = ""
     t1_opts = (T1_LN_BATCH, bool(T1_RR), bool(T1_DIRECT_L1_A), int(T1_Q_ORDER),
                bool(T1_DBL_OUT), int(T1_WFL), _t1_psig_nostall(), int(T1_ZIL),
-               bool(T1_H_OUTER), bool(T1_GATH_WR), int(T1_FGD), int(T1_ZPRE))
+               bool(T1_H_OUTER), int(T1_GATH_WR), int(T1_FGD), int(T1_ZPRE))
     planned = False
     b8b = False
     if bh_fg:
@@ -3074,7 +3077,7 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
            b8, b8b, il, w8, split, mcast, g8, gm, fg,
            _t1_ln_blk(), _t1_ln_fused(B, stats, 0), bool(T1_LN_HIFI4), no_gb, xn8,
            pair, stats is not None, T1_STATS_RND, wstream, want_wpair,
-           int(T1_WPAIR_OP), int(T1_PAIR4), int(T1_ZPIPE), int(T1_GOUT_FL), T1_PROF is not None)
+           int(T1_WPAIR_OP), int(T1_PAIR4), int(T1_ZPIPE), int(T1_GOUT_FL), int(T1_WPAIR_TRID), T1_PROF is not None)
     lay = [(0, pkey[1], 0, pkey[2])] if wstream else t1_layout(
         pkey, w8, not pair and (T1_LNPASS or _lever("trimul_t1_lnpass")), il, mask is not None, nb,
         None if pair else t1_regroup(pkey, w8, il, mask is not None, nb))

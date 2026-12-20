@@ -24,6 +24,7 @@ void noc_async_read_barrier(); void noc_async_writes_flushed(); void noc_async_w
 void noc_async_write(uint32_t, uint64_t, uint32_t);
 void noc_async_write_one_packet(uint32_t, uint64_t, uint32_t);
 void noc_async_write_one_packet_with_trid(uint32_t, uint64_t, uint32_t, uint32_t);
+void noc_async_write_set_trid(uint32_t);
 void noc_async_write_flushed_with_trid(uint32_t);
 void noc_async_write_barrier_with_trid(uint32_t);
 #ifdef T1_GATH_WR
@@ -65,6 +66,8 @@ void noc_async_write_barrier() {}
 void noc_async_write(uint32_t s, uint64_t d, uint32_t n) { memcpy(dram + d, (void*)(uintptr_t)s, n); }
 void noc_async_write_one_packet(uint32_t s, uint64_t d, uint32_t n) { memcpy(dram + d, (void*)(uintptr_t)s, n); }
 void noc_async_write_one_packet_with_trid(uint32_t s, uint64_t d, uint32_t n, uint32_t) { memcpy(dram + d, (void*)(uintptr_t)s, n); }
+static uint32_t cur_wr_trid = 0;
+void noc_async_write_set_trid(uint32_t tr) { cur_wr_trid = tr; }
 void noc_async_write_flushed_with_trid(uint32_t) {}
 void noc_async_write_barrier_with_trid(uint32_t) {}
 #ifdef T1_GATH_WR
@@ -75,7 +78,7 @@ template <bool posted, bool one_packet>
 void ncrisc_noc_write_set_state(uint32_t, uint32_t cb, uint64_t, uint32_t len) { wr_state_len[cb] = len; }
 template <bool posted>
 void noc_async_write_one_packet_set_state(uint64_t dst, uint32_t len) { wr_state_dst = dst; wr_state_len[0] = len; }
-void ncrisc_noc_set_transaction_id(uint32_t, uint32_t cb, uint32_t tr) { wr_trid[cb] = tr; }
+void ncrisc_noc_set_transaction_id(uint32_t, uint32_t cb, uint32_t tr) { wr_trid[cb] = tr; if (cb == 0) cur_wr_trid = tr; }
 template <uint8_t mode, bool posted, bool upd, bool one_packet>
 void ncrisc_noc_write_with_state(uint32_t, uint32_t cb, uint32_t s, uint32_t d, uint32_t len) {
     if (d >= STAGE && d < HOLD) {
@@ -130,6 +133,7 @@ template <bool GM> int check_wpair(const char* name) {
     memcpy(ref, dram, sizeof dram);
     run<4, 8, true, GM, 1>(wp1);
     run<4, 8, true, GM, 2>(wp2);
+    if (cur_wr_trid != 0) abort();
     const bool e1 = memcmp(ref, wp1, sizeof dram) == 0;
     const bool e2 = memcmp(ref, wp2, sizeof dram) == 0;
     printf("%-28s wp1=%d wp2=%d\n", name, e1, e2);
@@ -217,8 +221,12 @@ int main() {
     ["-DT1_PAIR4=1", "-DT1_GOUT_FL=4"],
     ["-DT1_PAIR4=1", "-DT1_WPAIR_OP=2"],
     ["-DT1_GATH_WR=1"],
+    ["-DT1_GATH_WR=2"],
+    ["-DT1_WPAIR_TRID=1"],
     ["-DT1_GATH_WR=1", "-DT1_PAIR4=1", "-DT1_GOUT_FL=1"],
     ["-DT1_GATH_WR=1", "-DT1_PAIR4=1", "-DT1_GOUT_FL=4"],
+    ["-DT1_GATH_WR=2", "-DT1_PAIR4=1", "-DT1_WPAIR_TRID=1", "-DT1_GOUT_FL=5"],
+    ["-DT1_GATH_WR=2", "-DT1_PAIR4=1", "-DT1_WPAIR_TRID=1", "-DT1_WPAIR_OP=1", "-DT1_GOUT_FL=5"],
 ])
 @pytest.mark.skipif(shutil.which("g++") is None, reason="needs a host g++")
 def test_masked_gather_is_the_plain_gather_with_the_masks_zeros(tmp_path, extra_defs):

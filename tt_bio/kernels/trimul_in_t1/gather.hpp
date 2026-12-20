@@ -38,6 +38,9 @@
 #ifndef T1_GOUT_FL
 #define T1_GOUT_FL 0
 #endif
+#ifndef T1_WPAIR_TRID
+#define T1_WPAIR_TRID 0
+#endif
 
 // T1PROF (bench-only, trimul_tail.T1_PROF): T1's reader and writer add up wall-clock cycles per stage (t1_prof::K)
 // and each dumps its 16 counters as one 64 B page of a uint32 [512, 16] DRAM tensor, row (noc0 y * 16 + x) * 2 + risc.
@@ -95,6 +98,7 @@ struct Gather {
     uint32_t stage0, hold0;
     bool dirty[2];
     bool any_dirty;
+    uint8_t slot_dirty;
     uint32_t mk0, mzero[2], mmix[2];   // GM: the mask tile; per face side, bit il: row r0 + il all zero / zero in part
 
     // The left face row of row r in a bf16 tile at `t`; the right one is FB further.
@@ -150,14 +154,18 @@ struct Gather {
         }
         dirty[0] = dirty[1] = false;
         any_dirty = false;
+        slot_dirty = 0;
         mk0 = 0;
     }
 
     void fini() {
 #if !defined(T1_DIRECT_L1) && defined(T1_GATH_WR)
         if (stage0) {
+            ncrisc_noc_set_transaction_id(noc_index, write_cmd_buf, 0);
             ncrisc_noc_set_transaction_id(noc_index, write_reg_cmd_buf, 0);
         }
+#elif !defined(T1_DIRECT_L1) && T1_WPAIR_TRID
+        noc_async_write_set_trid(0);
 #endif
     }
 
@@ -274,9 +282,17 @@ struct Gather {
             const uint32_t hold_p4 = T1_PAIR4 ? (hold0 + slot * 32 * EHB) : hold;
             const uint32_t hq = (r0 >> 4) & 1u;
             const bool has_z_gath = GM && masked && ((zl | zr) != 0);
-            if (!hl && any_dirty) {
+            if constexpr (T1_WPAIR_TRID) {
+                static_assert(SLOTS <= 8, "T1_WPAIR_TRID uses trids 4..11 (max 8 slots)");
+                if (!hl && ((slot_dirty >> (slot & 7u)) & 1u)) {
+                    T1P_T(tf);
+                    noc_async_write_flushed_with_trid(4u + (slot & 7u));
+                    slot_dirty &= static_cast<uint8_t>(~(1u << (slot & 7u)));
+                    T1P_ADD(WR_FLUSH, tf);
+                }
+            } else if (!hl && any_dirty) {
                 T1P_T(tf);
-#if T1_GOUT_FL == 2 || T1_GOUT_FL == 4
+#if T1_GOUT_FL == 2 || T1_GOUT_FL == 4 || T1_GOUT_FL == 5
                 noc_async_write_flushed_with_trid(0);
 #else
                 noc_async_writes_flushed();
@@ -355,7 +371,12 @@ struct Gather {
                 constexpr uint32_t nw = 2u * 32u * 8u;
                 noc_nonposted_writes_num_issued[noc_index] += nw;
                 noc_nonposted_writes_acked[noc_index] += nw;
-                noc_async_write_barrier_with_trid(1);
+                if constexpr (T1_GATH_WR == 2) {
+                    if (!hl && !(GM && (xl | xr))) noc_async_write_flushed_with_trid(1);
+                    else noc_async_write_barrier_with_trid(1);
+                } else {
+                    noc_async_write_barrier_with_trid(1);
+                }
                 ncrisc_noc_set_transaction_id(noc_index, write_cmd_buf, 0);
                 ncrisc_noc_set_transaction_id(noc_index, write_reg_cmd_buf, 0);
             }
@@ -389,9 +410,10 @@ struct Gather {
                     const uint32_t mo = EB + hq * (2 * FB8);
                     const uint32_t eo = T1_PAIR4 ? 0u : hq * HB;
                     const bool do_exp = !(SKIP & 65536) && (!T1_PAIR4 || hq == 1);
+                    if constexpr (T1_WPAIR_TRID) noc_async_write_set_trid(4u + (slot & 7u));
                     auto wr_pkt = [](uint32_t s, uint64_t d, uint32_t len) {
 #if T1_WPAIR_OP >= 1
-#if T1_GOUT_FL == 2 || T1_GOUT_FL == 4
+#if (T1_GOUT_FL == 2 || T1_GOUT_FL == 4 || T1_GOUT_FL == 5) && !T1_WPAIR_TRID
                         noc_async_write_one_packet_with_trid(s, d, len, 0);
 #else
                         noc_async_write_one_packet(s, d, len);
@@ -412,6 +434,10 @@ struct Gather {
                         if (do_exp)
                             for (uint32_t c = 0; c < 32; ++c)
                                 wr_pkt(hold_p4 + c * EHB, out.get_noc_addr(page0 + c * SS, eo), EHB);
+                    }
+                    if constexpr (T1_WPAIR_TRID) {
+                        noc_async_write_set_trid(0);
+                        slot_dirty |= static_cast<uint8_t>(1u << (slot & 7u));
                     }
                     any_dirty = true;
                 }
