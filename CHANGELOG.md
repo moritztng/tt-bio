@@ -11,10 +11,13 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
   attention `node_norm` into the preceding adaLN program, and runs the transition's first matmul and SwiGLU gate
   in one pairwise `mm_gate` program (10,080 fewer launches per 180-pass call). On `qb1` at 128 tokens batch 128
   (`l64`, same-card ABBA against `TT_BIO_TOK_MIN_MM_BH=1`), wall throughput rises from 1.07309 to 1.10229
-  designs/s (+2.72%, clock-scaled `design_s` at 1350 MHz +2.97%, AICLK 1325-1337 MHz median), and both 64-design
-  binder grades at 128 batch 16 pass (against `ship`: Rg KS p=0.5518, delta +0.0050 A; against `keepacc`:
-  p=0.5462, delta +0.0095 A; zero non-finite coords). On Wormhole at 336 tokens batch 4 (1000 MHz, two-pair ABBA
-  on top of `tok_mm_wide`), designs drop from 14.7955 to 14.6456 s/design (-0.1499 s/design, 1.0102x).
+  designs/s (+2.72%, clock-scaled `design_s` at 1350 MHz 115.246 to 111.892 s, 1.0300x, AICLK 1325-1337 MHz
+  median). On `qb2` card 2 against `ship` (same-card ABBA, AICLK 1243-1250 MHz median), `design_s` drops from
+  119.850 to 117.499 s (-2.351 s, 1.0200x raw; at 1350 MHz 110.957 to 108.374 s, 1.0238x; unspiked wall
+  throughput +2.06%). All three official binder grades pass (BH 128 n=64 vs `ship`: Rg KS p=0.5518, +0.0050 A;
+  BH 128 n=64 vs `keepacc`: p=0.5462, +0.0095 A; WH 336 n=32 vs `tok_mm_wide`: p=0.9679, -0.1599 A; zero
+  non-finite coords). On Wormhole at 336 tokens batch 4 (1000 MHz, two-pair ABBA on top of `tok_mm_wide`),
+  designs drop from 14.7955 to 14.6456 s/design (-0.1499 s/design, 1.0102x).
   ([details](docs/tuning-flags.md#tt_bio_levers)).
 - **An opt-in wider matmul block for RFD4's token track on Wormhole** (`TT_BIO_LEVERS=+tok_mm_wide`, off by
   default). The combined q/k/v/gate projection and the first feed-forward matmul read their rows and columns
