@@ -331,18 +331,27 @@ class _DiTBlock(Module):
             g = None
         qkv = ttnn.unsqueeze(qkv, 1)
         sdpa_ckc = _T._DIT_QKVF_CKC if (self._act_dtype == ttnn.bfloat16 and _T.lever("dit_qkvf_h2")) else None
+        use_sgate = (g is not None and not self._wormhole and self._act_dtype == ttnn.bfloat16
+                     and _T.lever("dit_sdpa_gate"))
+        g4 = ttnn.unsqueeze(g, 1) if use_sgate else None
         o = _T._sdpa32_fused(qkv, bias, HEAD_DIM ** -0.5, N_HEADS, out_dtype=self._act_dtype,
-                             memory_config=out_mc, ckc=sdpa_ckc)
+                             memory_config=out_mc, ckc=sdpa_ckc, gate=g4)
         ttnn.deallocate(qkv)
         if cache is None:
             ttnn.deallocate(bias)
         S, n = o.shape[0], o.shape[2]
         o = ttnn.reshape(o, (S, n, N_HEADS * PADDED_HEAD_DIM))
-        if g is None:
-            g = lin(a_ln, self.w_g)
-            ttnn.deallocate(a_ln)
-        o2 = ttnn.multiply(o, g, input_tensor_b_activations=[ttnn.UnaryOpType.SIGMOID])
-        ttnn.deallocate(g); ttnn.deallocate(o)
+        if use_sgate:
+            if g4.buffer_address() != g.buffer_address():
+                ttnn.deallocate(g4)
+            ttnn.deallocate(g)
+            o2 = o
+        else:
+            if g is None:
+                g = lin(a_ln, self.w_g)
+                ttnn.deallocate(a_ln)
+            o2 = ttnn.multiply(o, g, input_tensor_b_activations=[ttnn.UnaryOpType.SIGMOID])
+            ttnn.deallocate(g); ttnn.deallocate(o)
 
         use_gres96 = not self._wormhole and _T.lever("dit_gres_96")
         sig_cons = bool(hoist) and len(hoist) > 3 and bool(hoist[3])
