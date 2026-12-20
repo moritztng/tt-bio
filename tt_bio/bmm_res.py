@@ -74,7 +74,37 @@ READ_ROT = True
 FORCE_SPLIT = "auto_l1"
 #: A/B switch for the a-resident, b-column-streamed kernel under `auto_l1` (bit-exact, overlaps b DRAM with FPU).
 RES_A = True
+#: Opt-in DRAM path switches (all default off so zero default lever sets change).
+FORCE_RES_A = False
 DRAM_TAIL_SPLIT = 1
+ROW_ROT = False
+A_BULK = False
+DRAM_B_PACE = 0
+#: Per-shape overrides used only when the opt-in `trimul_bres_bh_dram` lever is enabled on Blackhole.
+#: Default candidate for RFD4 512 b4 (`[4, 256, 512, 512]` bfloat8_b): tail_split=2 (68/110 cores split the
+#: 34 remainder channels), a_depth=16 + a_bulk (hides b[c+1] behind all 16 rows and makes TA=1 reads contiguous),
+#: row_rot (bit-exact bank stagger across cores for TA=1). Phase 2 tunes/replaces from live qb2 sweeps.
+BH_DRAM_CFG: dict = {
+    (4, 256, 512, 512): {
+        "tail_split": 2,
+        "a_depth": 16,
+        "a_bulk": True,
+        "row_rot": True,
+    },
+}
+
+
+def dram_kwargs(a, b, transpose_a=False, transpose_b=False) -> dict:
+    """Return `bmm_res.matmul` kwargs for the opt-in `trimul_bres_bh_dram` lever on Blackhole."""
+    base = {"tail_split": DRAM_TAIL_SPLIT, "res_a": bool(FORCE_RES_A)}
+    if a.dtype != ttnn.bfloat8_b or b.dtype != ttnn.bfloat8_b:
+        return base
+    cfg = BH_DRAM_CFG.get(tuple(int(d) for d in a.shape))
+    if not cfg:
+        return base
+    if callable(cfg):
+        return {**base, **cfg(transpose_a, transpose_b)}
+    return {**base, **cfg}
 def _parse_whole_ch(v: str) -> bool | int | tuple[int, int]:
     v = v.strip().lower()
     if not v or v in ("0", "false", "no", "off"):
@@ -200,7 +230,7 @@ def rot_pays(device, n) -> bool:
 
 
 def _build(a, b, out, C, mt, kt, nt, ta, tb, ns, depth, fidelity, max_cores, abl=0, b8=False, rot=False,
-           tail_split=1, a_depth=A_DEPTH, ta_ag=0):
+           tail_split=1, a_depth=A_DEPTH, ta_ag=0, read_rot=None, row_rot=False, a_bulk=False, b_pace=0):
     g = a.device().compute_with_storage_grid_size()
     total_units = C * ns
     nb = _nb(nt, ns)
@@ -254,15 +284,22 @@ def _build(a, b, out, C, mt, kt, nt, ta, tb, ns, depth, fidelity, max_cores, abl
         rct.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
     wct = [mt, nt, nb, w] + list(ttnn.TensorAccessorArgs(out).get_compile_time_args())
     path = ttnn.KernelDescriptor.SourceType.FILE_PATH
+    rr = READ_ROT if read_rot is None else read_rot
+    use_a_bulk = bool(a_bulk) and ns == 1 and not b8 and a_depth == mt and ag == kt
+    r_defs = ([("BRES_NO_A", "1")] * bool(abl & 4) + [("BRES_NO_B", "1")] * bool(abl & 8)
+              + [("BRES_READ_ROT", "1")] * bool(rr)
+              + [("BRES_ROW_ROT", "1")] * bool(row_rot)
+              + [("BRES_A_BULK", "1")] * use_a_bulk
+              + ([("BRES_B_PACE", str(int(b_pace)))] if b_pace else []))
+    w_defs = (([("BRES_NO_WRITE", "1")] if abl & 2 else [])
+              + ([("BRES_ROT", "1")] if rot else [])
+              + ([("BRES_ROW_ROT", "1")] if row_rot else []))
     reader = ttnn.KernelDescriptor(kernel_source=str(KERNEL_DIR / "reader.cpp"), source_type=path, core_ranges=grid,
                                    compile_time_args=rct, runtime_args=rd, common_runtime_args=[0] * 2,
-                                   defines=[("BRES_NO_A", "1")] * bool(abl & 4) + [("BRES_NO_B", "1")] * bool(abl & 8)
-                                   + [("BRES_READ_ROT", "1")] * bool(READ_ROT),
-                                   config=ttnn.ReaderConfigDescriptor())
+                                   defines=r_defs, config=ttnn.ReaderConfigDescriptor())
     writer = ttnn.KernelDescriptor(kernel_source=str(KERNEL_DIR / "writer.cpp"), source_type=path, core_ranges=grid,
                                    compile_time_args=wct, runtime_args=wr, common_runtime_args=[0],
-                                   defines=([("BRES_NO_WRITE", "1")] if abl & 2 else []) + ([("BRES_ROT", "1")] if rot else []),
-                                   config=ttnn.WriterConfigDescriptor())
+                                   defines=w_defs, config=ttnn.WriterConfigDescriptor())
     slot = ag if (ns > 1 or b8) and ag < kt else 0
     same_ab = int((ttnn.bfloat8_b if b8 else b.dtype) == a.dtype)
     compute = ttnn.KernelDescriptor(
@@ -497,7 +534,8 @@ def matmul(a, b, compute_kernel_config=None, transpose_a=False, transpose_b=Fals
            depth=None, abl=0, split=None, b8=None, rot=False, out_dtype=ttnn.bfloat16,
            out_memory_config=None, tail_split=1, a_depth=A_DEPTH, ta_ag=0,
            res_a=False, tail_n_split=1, l1_rot=True, a_chunk_rows=4, out_depth=None,
-           ag_raw=None, a_raw_tiles=None, a_pace=4, b_pace=0, whole_ch=None):
+           ag_raw=None, a_raw_tiles=None, a_pace=4, b_pace=0, whole_ch=None,
+           read_rot=None, row_rot=None, a_bulk=None):
     """``a @ b`` over the channel axis as a new bf16 DRAM tensor, or None if the call is outside what the kernel does.
 
     It sums K in an fp32 dest at the caller's fidelity (HiFi4 without a config); a bf16-dest config declines.
@@ -518,7 +556,9 @@ def matmul(a, b, compute_kernel_config=None, transpose_a=False, transpose_b=Fals
                   BRES_B8 if b8 is None else b8, rot, out_dtype, out_memory_config, tail_split, a_depth, ta_ag,
                   res_a=res_a, tail_n_split=tail_n_split, l1_rot=l1_rot, a_chunk_rows=a_chunk_rows,
                   out_depth=out_depth, ag_raw=ag_raw, a_raw_tiles=a_raw_tiles, a_pace=a_pace, b_pace=b_pace,
-                  whole_ch=wc)
+                  whole_ch=wc, read_rot=READ_ROT if read_rot is None else read_rot,
+                  row_rot=ROW_ROT if row_rot is None else row_rot,
+                  a_bulk=A_BULK if a_bulk is None else a_bulk)
     STATS[out is None] += 1
     if res_a:
         RES_A_STATS[out is None] += 1
@@ -528,7 +568,8 @@ def matmul(a, b, compute_kernel_config=None, transpose_a=False, transpose_b=Fals
 def _matmul(a, b, compute_kernel_config, transpose_a, transpose_b, budget, max_cores, depth, abl, split, b8, rot,
             out_dtype=ttnn.bfloat16, out_memory_config=None, tail_split=1, a_depth=A_DEPTH, ta_ag=0,
             res_a=False, tail_n_split=1, l1_rot=True, a_chunk_rows=4, out_depth=None,
-            ag_raw=None, a_raw_tiles=None, a_pace=4, b_pace=0, whole_ch=False):
+            ag_raw=None, a_raw_tiles=None, a_pace=4, b_pace=0, whole_ch=False,
+            read_rot=True, row_rot=False, a_bulk=False):
     if _ops().declines_under_tape("bmm_res", a, b):
         return None
     if compute_kernel_config is not None and not compute_kernel_config.fp32_dest_acc_en:
@@ -650,13 +691,18 @@ def _matmul(a, b, compute_kernel_config, transpose_a, transpose_b, budget, max_c
     out = ttnn.allocate_tensor_on_device(ttnn.Shape(shape),
                                          out_dtype, ttnn.TILE_LAYOUT, dev, out_mc)
     rot = bool(rot(out) if callable(rot) else rot)
+    nb_eff = _nb(nt, ns)
+    ag_eff, _ = _groups(kt, nb_eff, ns, transpose_a, b8, ta_ag)
+    use_a_bulk = bool(a_bulk) and ns == 1 and not b8 and a_depth == mt and ag_eff == kt
+    bp = int(b_pace or DRAM_B_PACE)
     key = (dev.id(), tuple(sa), tuple(sb), a.dtype, b.dtype, bt_a, bt_b, out_mc.buffer_type,
            transpose_a, transpose_b, ns, depth, fidelity, max_cores, abl, b8, rot, out_dtype,
-           tail_split, a_depth, ta_ag, bool(READ_ROT))
+           tail_split, a_depth, ta_ag, bool(read_rot), bool(row_rot), use_a_bulk, bp)
     entry = _CACHE.get(key)
     if entry is None:
         kernels, cbs = _build(a, b, out, C, mt, kt, nt, transpose_a, transpose_b, ns, depth, fidelity, max_cores, abl, b8,
-                              rot, tail_split=tail_split, a_depth=a_depth, ta_ag=ta_ag)
+                              rot, tail_split=tail_split, a_depth=a_depth, ta_ag=ta_ag,
+                              read_rot=read_rot, row_rot=row_rot, a_bulk=use_a_bulk, b_pace=bp)
         pd = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
         entry = _CACHE[key] = {"pd": pd, "pks": list(pd.kernels)}
     elif isinstance(entry, tuple):
