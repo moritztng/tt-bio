@@ -1989,7 +1989,7 @@ RECYCLE_SERVE = ""
 
 TRAIN_DROPS = frozenset({"dit_sigf32", "pair_bf16z", "tok_recycle_mm", "tok_w8", "transition_b8",
                          "pair_block_fast", "pair_block_lofi", "trimul_t1_lofi", "t1_ln_nogb", "trimul_t1_xn8",
-                         "trimul_t1_wpair"})
+                         "trimul_t1_wpair", "trimul_t1_gwrp4"})
 
 
 def mode_levers(training: bool = False) -> frozenset:

@@ -66,13 +66,41 @@ def test_t1_cb_plan_nogb_xn8_ln_batch_fits_wh_l1():
                           plan=(1, 8), ln_batch=4, no_gb=1, t1_lnf=1, xn8=True)
     assert b_in < 0.85 * wh_l1
 
-    # tri_out (stats=True): folded gamma drops the gamma/beta CBs (c_8, c_9) and shrinks tmp (c_17) to 1 tile
+    # tri_out (stats=True): folded gamma drops the gamma/beta CBs (c_8, c_9) and unused var/tmp (c_13, c_17) under lnf=2
     bf_s, f32_s = TT.t1_cb_plan(12, 16, 12, "gather", nb=8, il=8, w8=True, split=True, b8=True, fg=True,
                                 plan=(1, 8), stats=True, ln_batch=2, no_gb=1, t1_lnf=2)
     assert 8 not in {i for i, _ in bf_s} and 9 not in {i for i, _ in bf_s}
-    assert dict(f32_s)[17] == 1
+    assert 13 not in dict(f32_s) and 17 not in dict(f32_s)
     assert TT._t1_ln_batch_mb(2, 8, False, True, False, no_gb=1) == 2
     assert TT._t1_ln_batch_mb(2, 8, False, True, False, no_gb=0) == 0
+
+
+def test_t1_gwrp4_opt_in_and_l1_gate():
+    name = "trimul_t1_gwrp4"
+    assert name in T.LEVERS
+    assert name in T.UNGRADED_LEVERS
+    assert name in R.TRAIN_DROPS
+    assert name not in R.WH_NORMAL_LEVERS
+    assert name not in R.WH_FAST_LEVERS
+    assert name not in R.NORMAL_LEVERS
+    assert name not in R.FAST_LEVERS
+    wh_gate = 0.85 * 1_395_424
+    # tri_in (stats=False) and tri_out (stats=True, t1_lnf=2) both fit real 0.85 WH L1 gate under pair4=True.
+    b_in = TT.t1_cb_bytes(12, 16, 12, "gather", nb=8, il=8, w8=True, split=True, b8=True, fg=True,
+                          plan=(1, 8), stats=False, no_gb=1, t1_lnf=3, xn8=True,
+                          wpair=2, g8=True, x8=True, pair4=True)
+    b_out = TT.t1_cb_bytes(12, 16, 12, "gather", nb=8, il=8, w8=True, split=True, b8=True, fg=True,
+                           plan=(1, 8), stats=True, no_gb=1, t1_lnf=2, xn8=True,
+                           wpair=2, g8=True, x8=True, pair4=True)
+    assert b_in == 1_162_752 and b_in <= wh_gate
+    assert b_out == 1_181_184 and b_out <= wh_gate
+    # cb_var (13) and cb_tmp (17) are only dropped when no_gb and (t1_lnf & 2).
+    _, f32_lnf2 = TT.t1_cb_plan(12, 16, 12, "gather", nb=8, il=8, w8=True, split=True, b8=True, fg=True,
+                                plan=(1, 8), stats=True, no_gb=1, t1_lnf=2, wpair=2, pair4=True)
+    _, f32_lnf0 = TT.t1_cb_plan(12, 16, 12, "gather", nb=8, il=8, w8=True, split=True, b8=True, fg=True,
+                                plan=(1, 8), stats=True, no_gb=1, t1_lnf=0, wpair=2, pair4=True)
+    assert 13 not in dict(f32_lnf2) and 17 not in dict(f32_lnf2)
+    assert 13 in dict(f32_lnf0) and 17 in dict(f32_lnf0)
 
 
 def test_cell_resume_clears_the_compile_dir_at_every_width(tmp_path):
@@ -282,7 +310,7 @@ def test_t1_wpair_cb_plan_fits_wh_l1():
     b2_st = TT.t1_cb_bytes(12, 16, 12, "gather", wpair=2, t1_lnf=2, stats=True, g8=True, x8=True, **kw)
     assert b0 == 919_040
     assert b2 == 1_146_368 and b2 <= gate
-    assert b2_st == 1_172_992 and b2_st <= gate
+    assert b2_st == 1_164_800 and b2_st <= gate
     # Omitting g8/x8 (the old bug) or running bf16 x exceeds the 0.85 gate on Wormhole.
     assert TT.t1_cb_bytes(12, 16, 12, "gather", wpair=2, t1_lnf=3, **kw) > gate
     assert TT.t1_cb_bytes(12, 16, 12, "gather", wpair=2, t1_lnf=3, g8=True, x8=False, **kw) > gate
