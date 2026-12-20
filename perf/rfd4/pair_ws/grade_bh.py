@@ -49,10 +49,11 @@ def warm_row(cell: pathlib.Path) -> dict | None:
     return None
 
 
-def cif_map(cell: pathlib.Path, seed: int) -> dict[int, pathlib.Path]:
+def cif_map(cell: pathlib.Path, seed: int | None = None) -> dict[int, pathlib.Path]:
     hits = {}
-    for d in sorted(cell.glob(f"b16*/measure-s{seed}")):
-        for f in sorted(d.glob(f"*_s{seed}_d*.cif")):
+    pat = f"b16*/measure-s{seed}" if seed is not None else "b16*/measure-s*"
+    for d in sorted(cell.glob(pat)):
+        for f in sorted(d.glob("*_d*.cif")):
             hits[int(f.stem.rsplit("_d", 1)[1])] = f
     return hits
 
@@ -99,8 +100,8 @@ def main() -> None:
             "base_aiclk": br.get("aiclk_mhz"),
             "lofi_h2_aiclk": cr.get("aiclk_mhz"),
         })
-        rc = cif_map(work / f"base-{s}", s)
-        ac = cif_map(work / f"lofi_h2-{s}", s)
+        rc = cif_map(work / f"base-{s}", int(br["seed"]))
+        ac = cif_map(work / f"lofi_h2-{s}", int(cr["seed"]))
         for k in sorted(set(rc) & set(ac)):
             fl = rc.get((k + 1) % len(rc))
             if fl is None:
