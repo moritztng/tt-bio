@@ -65,10 +65,11 @@ def atom_out_res(x, attn_in, ga, valid, ctx, w_g, w_o, ckc=None):
     for idx in range(n_cores):
         cnt = base_rows + (1 if idx < rem else 0)
         cx, cy = idx % gx, idx // gx
-        cr = ttnn.CoreRange(ttnn.CoreCoord(cx, cy), ttnn.CoreCoord(cx, cy))
+        cc = ttnn.CoreCoord(cx, cy)
+        cr = ttnn.CoreRange(cc, cc)
         ranges.append(cr)
-        r_args.append((cr, [cur, cnt]))
-        w_args.append((cr, [cur, cnt]))
+        r_args.append((cc, [cur, cnt]))
+        w_args.append((cc, [cur, cnt]))
         cur += cnt
     grid = ttnn.CoreRangeSet(ranges)
 
