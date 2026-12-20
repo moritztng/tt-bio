@@ -293,7 +293,13 @@ def ref_atom_block_inputs(features: dict, atom_mask: torch.Tensor):
     return dlm, vlm, inv_sq_dists
 
 
-def ref_atom_embed(w: dict, features: dict) -> tuple[torch.Tensor, torch.Tensor]:
+def ref_atom_inputs(features: dict):
+    """Precompute ``(single_inputs, block_inputs)`` once for both input and DM ref-atom embedders."""
+    return (ref_atom_single_inputs(features),
+            ref_atom_block_inputs(features, features["atom_mask"].float()))
+
+
+def ref_atom_embed(w: dict, features: dict, precomputed=None) -> tuple[torch.Tensor, torch.Tensor]:
     """Host replica of OF3 ``RefAtomFeatureEmbedder`` (Algorithm 5, line 1-7).
 
     ``w`` is the encoder's ``ref_atom_feature_embedder`` sub-state-dict (all eight
@@ -302,9 +308,11 @@ def ref_atom_embed(w: dict, features: dict) -> tuple[torch.Tensor, torch.Tensor]
     """
     names = ("linear_ref_pos", "linear_ref_charge", "linear_ref_mask",
              "linear_ref_element", "linear_ref_atom_chars")
-    cl = sum(_lin(x, w, n) for x, n in zip(ref_atom_single_inputs(features), names))
-    dlm, vlm, inv_sq_dists = ref_atom_block_inputs(
-        features, features["atom_mask"].float())
+    if precomputed is None:
+        singles, (dlm, vlm, inv_sq_dists) = ref_atom_inputs(features)
+    else:
+        singles, (dlm, vlm, inv_sq_dists) = precomputed
+    cl = sum(_lin(x, w, n) for x, n in zip(singles, names))
     pair = ("linear_ref_offset", "linear_inv_sq_dists", "linear_valid_mask")
     if any(f"{n}.bias" in w for n in pair):
         plm = (
@@ -389,12 +397,12 @@ def atom_pair_completion(enc: dict, cl: torch.Tensor, plm: torch.Tensor,
     return plm
 
 
-def prep_input_atom_encoder(sd: dict, features: dict, aux: dict) -> dict:
+def prep_input_atom_encoder(sd: dict, features: dict, aux: dict, precomputed=None) -> dict:
     """Pure-host half of ``run_input_atom_encoder`` (thread-safe, no device calls)."""
     enc = _sub(sd, "input_embedder.atom_attn_enc")
     atom_mask = aux["atom_mask"]
     n_atom, nb, NP = aux["n_atom"], aux["nb"], aux["NP"]
-    cl, plm = ref_atom_embed(_sub(enc, "ref_atom_feature_embedder"), features)
+    cl, plm = ref_atom_embed(_sub(enc, "ref_atom_feature_embedder"), features, precomputed=precomputed)
     plm = atom_pair_completion(enc, cl, plm, atom_mask)
     a_pad = torch.zeros(1, NP, 128)
     a_pad[0, :n_atom] = cl

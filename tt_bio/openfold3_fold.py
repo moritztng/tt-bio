@@ -1122,6 +1122,9 @@ class OpenFold3(Module):
             if zij_pad is not zij_cond:
                 ttnn.deallocate(zij_cond)
 
+            prep_dm_fn = tk.get("prepare_dm")
+            if prep_dm_fn is not None:
+                prep_dm_fn(tk)
             aux = build_dm_device_aux(
                 self.device, ft,
                 cl0=dm_aux_host["cl0"], plm0=dm_aux_host["plm0"],

@@ -1322,7 +1322,8 @@ def openfold3_device_fold_many(model, hosts: list["OpenFold3HostInputs"], *,
     from tt_bio.envflags import env_flag
     from tt_bio.openfold3_host_prep import (
         DEVICE_REF_ATOM, ref_atom_embed, ref_atom_embed_device,
-        input_atom_transformer, prep_input_atom_encoder, exec_input_atom_encoder_many)
+        input_atom_transformer, prep_input_atom_encoder, exec_input_atom_encoder_many,
+        ref_atom_inputs)
     from tt_bio.openfold3_weights import _sub
     from tt_bio.tenstorrent import input_shapes, program_cache_for
 
@@ -1340,41 +1341,46 @@ def openfold3_device_fold_many(model, hosts: list["OpenFold3HostInputs"], *,
         pool = ThreadPoolExecutor(max_workers=min(4, max(1, B)), thread_name_prefix="of3-prep")
         model._rafe_pool = pool
 
-    def _cpu_prep(h):
-        iae_p = prep_input_atom_encoder(model.sd, h.features, h.aux)
-        iae_p["plm"] = iae_p["plm"].to(_torch.bfloat16)
-        if use_dev_rafe:
-            dm_rp = None
-        else:
-            cl0, plm0 = ref_atom_embed(rafe_sd, h.features)
-            dm_rp = (cl0, plm0.to(_torch.bfloat16))
-        return iae_p, dm_rp
+    def _dm_rafe_prep(h, pre):
+        cl0, plm0 = ref_atom_embed(rafe_sd, h.features, precomputed=pre)
+        return cl0, plm0.to(_torch.bfloat16)
 
-    prep_futs = [pool.submit(_cpu_prep, h) for h in hosts]
+    dm_prep_futs = [None] * B
+
+    def _cpu_prep(k, h):
+        pre = ref_atom_inputs(h.features)
+        iae_p = prep_input_atom_encoder(model.sd, h.features, h.aux, precomputed=pre)
+        iae_p["plm"] = iae_p["plm"].to(_torch.bfloat16)
+        if not use_dev_rafe:
+            dm_prep_futs[k] = pool.submit(_dm_rafe_prep, h, pre)
+        return iae_p
+
+    prep_futs = [pool.submit(_cpu_prep, k, h) for k, h in enumerate(hosts)]
     _batch_ais = [None]
 
     targets = []
     for k, host in enumerate(hosts):
         def _finish(tk, _k=k, _host=host):
             if _batch_ais[0] is None:
-                res_all = [f.result() for f in prep_futs]
+                iae_all = [f.result() for f in prep_futs]
                 ais = exec_input_atom_encoder_many(
                     dev, model.ckc, model.sd,
-                    [r[0] for r in res_all], [h.aux for h in hosts],
+                    iae_all, [h.aux for h in hosts],
                     model.input_atom_transformer)
-                _batch_ais[0] = (ais, [r[1] for r in res_all])
-            ais, dm_rps = _batch_ais[0]
-            ai = ais[_k]
+                _batch_ais[0] = ais
+            ai = _batch_ais[0][_k]
             tk["s_input"] = _torch.cat(
                 [ai, _host.features["restype"], _host.features["profile"],
                  _host.features["deletion_mean"].unsqueeze(-1)], dim=-1)
+
+        def _finish_dm(tk, _k=k, _host=host):
             if use_dev_rafe:
                 cl0_d, plm0_d = ref_atom_embed_device(
                     model.ckc, rafe_sd, _host.features, _host.aux["atom_mask"], n_pad=_host.aux["NP"])
                 tk["dm_aux_host"]["cl0_d"] = cl0_d
                 tk["dm_aux_host"]["plm0_d"] = plm0_d
             else:
-                tk["dm_aux_host"]["cl0"], tk["dm_aux_host"]["plm0"] = dm_rps[_k]
+                tk["dm_aux_host"]["cl0"], tk["dm_aux_host"]["plm0"] = dm_prep_futs[_k].result()
 
         dm_aux_host = dict(
             cl0=None, plm0=None, cl0_d=None, plm0_d=None, atom_mask=host.aux["atom_mask"],
@@ -1403,6 +1409,7 @@ def openfold3_device_fold_many(model, hosts: list["OpenFold3HostInputs"], *,
                 "num_atoms_per_token", "asym_id")})
         targets.append(dict(
             prepare=_finish,
+            prepare_dm=_finish_dm,
             template_feat=host.template_feat, template_slots=host.template_slots,
             msa_feat=host.msa_feat, s_input=None,
             relpos=host.relpos, token_bonds=host.features["token_bonds"],
