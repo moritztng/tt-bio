@@ -3,10 +3,10 @@
 # (run2: tok_out_mm_gres + tok_adaln_node_norm, gated on probe_post_rms.py) at 128 b128 l64 (D-rfn-252).
 # Clock is sampled during every fold by fair/run.py.
 #
-# Usage (on qb2, from the staged tree): run_qb2.sh <run1|run2|probe3|run3> <card> [outdir]
+# Usage (on qb2/qb1, from the staged tree): run_qb2.sh <run1|run2|probe3|run3|run4|grade128> <card> [outdir]
 set -euo pipefail
-MODE="${1:?usage: run_qb2.sh <run1|run2|probe3|run3> <card> [outdir]}"
-CARD="${2:?usage: run_qb2.sh <run1|run2> <card> [outdir]}"
+MODE="${1:?usage: run_qb2.sh <run1|run2|probe3|run3|run4|grade128> <card> [outdir]}"
+CARD="${2:?usage: run_qb2.sh <run1|run2|probe3|run3|run4|grade128> <card> [outdir]}"
 OUT="${3:-/home/ttuser/scratch/rfn-tokblock/${MODE}_qb2_c${CARD}}"
 ROOT="$(cd "$(dirname "$0")/../../.." && pwd)"
 PY="${PY:-/home/ttuser/tt-bio-dev/env/bin/python}"
@@ -42,8 +42,13 @@ run_fair() {
   if [ -f "$OUT/$label.done" ]; then echo "$(stamp) [skip done] $label"; return 0; fi
   if ! room "$need_s"; then echo "$(stamp) [skip window] $label, $(( DEADLINE - $(date +%s) ))s left"; return 0; fi
   echo "$(stamp) [fair] $label"
-  timeout -s INT -k 60 1800 env "${envs[@]}" "$PY" "$ROOT/perf/rfd4/tokblock/fair_counted.py" "$@" \
-    && touch "$OUT/$label.done" || echo "$(stamp) [fair] $label WARN rc=$?"
+  local rc=0
+  timeout -s INT -k 60 1800 env "${envs[@]}" "$PY" "$ROOT/perf/rfd4/tokblock/fair_counted.py" "$@" || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    echo "$(stamp) [fair] $label FAILED rc=$rc" >&2
+    return "$rc"
+  fi
+  touch "$OUT/$label.done"
 }
 
 KA=(TT_BIO_LEVERS="$V6" TT_BIO_BRES_WC=1,1 TT_BIO_OR_WFL=1 TT_BIO_TOK_MIN_MM_BH=1 TT_BIO_TOK_MIN_MM_BH_KEEPACC=1)
@@ -102,6 +107,34 @@ elif [ "$MODE" = "run3" ]; then
   run_fair s2 500 "${STACK3[@]}" -- "${FAIR128[@]}" "${CELL[@]}" --out "$OUT/fair_s2"
   run_fair a2 500 "${KA[@]}"     -- "${FAIR128[@]}" "${CELL[@]}" --out "$OUT/fair_a2"
   run_fair base_b32 240 -- "${FAIR128[@]}" --batch 32 --lane-width 32 --out "$OUT/fair_base_b32"
+elif [ "$MODE" = "run4" ]; then
+  if [ ! -f "$OUT/probe_mm_gate.done" ]; then
+    echo "$(stamp) [probe] mm_gate on $ROOT"
+    if ! timeout -s INT -k 30 600 "$PY" "$ROOT/perf/rfd4/tokblock/probe_mm_gate.py" > "$OUT/probe_mm_gate.log" 2>&1; then
+      echo "$(stamp) [abort] mm_gate probe FAILED"
+      cat "$OUT/probe_mm_gate.log"
+      exit 3
+    fi
+    cat "$OUT/probe_mm_gate.log"
+    touch "$OUT/probe_mm_gate.done"
+  fi
+  STACK3=("${KA[@]}")
+  STACK3[0]="TT_BIO_LEVERS=${V6},+tok_out_mm_gres,+tok_adaln_node_norm,+tok_fc_mm_gate"
+  run_fair a1 500 "${KA[@]}"     -- "${FAIR128[@]}" "${CELL[@]}" --out "$OUT/fair_a1"
+  run_fair s1 500 "${STACK3[@]}" -- "${FAIR128[@]}" "${CELL[@]}" --out "$OUT/fair_s1"
+  run_fair s2 500 "${STACK3[@]}" -- "${FAIR128[@]}" "${CELL[@]}" --out "$OUT/fair_s2"
+  run_fair a2 500 "${KA[@]}"     -- "${FAIR128[@]}" "${CELL[@]}" --out "$OUT/fair_a2"
+  run_fair base_b32 240 -- "${FAIR128[@]}" --batch 32 --lane-width 32 --out "$OUT/fair_base_b32"
+elif [ "$MODE" = "grade128" ]; then
+  # Official n=64 grade legs on one card: keepacc (a-*) vs S3 (s3-*), 128 b16, seeds 1000/1010/1100/1110.
+  STACK3=("${KA[@]}")
+  STACK3[0]="TT_BIO_LEVERS=${V6},+tok_out_mm_gres,+tok_adaln_node_norm,+tok_fc_mm_gate"
+  GF=(--spec "$SPEC128" --weights "$W" --part "$PART" --shared-box --max-foreign-cores 64 --quiet-timeout 0
+      --batch 16 --lane-width 16 --batches 1 --max-attempts 2 --heads-on-card)
+  for s in 1000 1010 1100 1110; do
+    run_fair "a-$s"  300 "${KA[@]}"     -- "${GF[@]}" --seed "$s" --out "$OUT/a-$s"
+    run_fair "s3-$s" 300 "${STACK3[@]}" -- "${GF[@]}" --seed "$s" --out "$OUT/s3-$s"
+  done
 else
   echo "unknown mode: $MODE" >&2
   exit 2
