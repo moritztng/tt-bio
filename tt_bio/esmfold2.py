@@ -1488,7 +1488,8 @@ class SWAAtomBlock(Module):
         attn_out = self.attn(attn_in, cos, sin, attn_mask, valid, res_x=x, res_gate=ga)
         ttnn.deallocate(attn_in)
         if isinstance(attn_out, tuple):
-            ttnn.deallocate(x)
+            if x is not c_l:
+                ttnn.deallocate(x)
             x = attn_out[0]
         else:
             x = ttnn.addcmul(x, ga, attn_out, value=1.0) if df else ttnn.add(x, ttnn.multiply(ga, attn_out))
@@ -1500,7 +1501,8 @@ class SWAAtomBlock(Module):
                 x, cf, sf, gf, self.ffn_up_ab[0], self.ffn_up_ab[1], self.ffn_down, ckc=ck,
             )
             if x_new is not None:
-                ttnn.deallocate(x)
+                if x is not c_l:
+                    ttnn.deallocate(x)
                 return x_new
 
         ffn_in = self._modulate(x, cf, sf, pre1=want_pre1)
@@ -1660,8 +1662,11 @@ class AtomDecoder(Module):
         lin = self._lin
         a_to_q = lin(a, self.t2a_w)  # [B,L,d_atom]
         B_t, L_t, D_a = int(a_to_q.shape[0]), int(a_to_q.shape[1]), int(a_to_q.shape[2])
-        Na_g = int(gather_g.shape[1])
-        if (lever("ef2_atom_gather_emb") and tok_idx_u32 is not None
+        use_gather_emb = bool(lever("ef2_atom_gather_emb") and tok_idx_u32 is not None)
+        Na_g = (int(tok_idx_u32.shape[1]) // B_t
+                if (gather_g is None and use_gather_emb and B_t > 0)
+                else int(gather_g.shape[1]))
+        if (use_gather_emb
                 and (B_t == 1 or (int(tok_idx_u32.shape[0]) == 1 and int(tok_idx_u32.shape[1]) == B_t * Na_g))):
             w_rm = ttnn.reshape(ttnn.to_layout(a_to_q, ttnn.ROW_MAJOR_LAYOUT), (B_t * L_t, D_a))
             ttnn.deallocate(a_to_q)
@@ -1675,6 +1680,8 @@ class AtomDecoder(Module):
             if valid is not None:
                 ttnn.deallocate(emb)
         else:
+            if gather_g is None:
+                raise RuntimeError("AtomDecoderModel requires gather_g when ef2_atom_gather_emb is ineligible")
             a_to_q = ttnn.matmul(gather_g, a_to_q, compute_kernel_config=ck, dtype=_DTYPE, core_grid=CORE_GRID_MAIN)  # [B,N,d_atom]
         q = ttnn.add(q_skip, a_to_q)
         q = self.transformer(q, c_skip, cos, sin, band, valid)
@@ -3253,9 +3260,16 @@ class StructureHead(TorchWrapper):
             raise ValueError(f"draw_many expects identical token bucket L across items, got {[it['L'] for it in items]}")
         dev = self.tt_device
         # Pad atom tensors to shared Na and build per-item SWAWindow + attention tables.
-        s_in_l, af_l, cos_l, sin_l, sc_l, ga_l, val_l, rm_l, km_l, bands, ti_l = (
+        use_gather_emb = bool(lever("ef2_atom_gather_emb"))
+        use_sparse_bmm = bool(lever("ef2_atom_sparse_bmm"))
+        s_in_l, af_l, cos_l, sin_l, ga_l, val_l, rm_l, km_l, bands, unique_bands, ti_l = (
             [], [], [], [], [], [], [], [], [], [], []
         )
+        ti_raw_l, rm_pad_l = [], []
+        band_by_mask = {}
+        sc_dtype = torch.bfloat16 if _DTYPE == ttnn.bfloat16 else torch.float32
+        sc_b = torch.zeros((B, L, Na), dtype=sc_dtype)
+        atom_idx = torch.arange(Na, dtype=torch.int64)
         need_km = any(it["n_real"] != L for it in items)
         for b, it in enumerate(items):
             pad_a = Na - it["Na"]
@@ -3265,30 +3279,48 @@ class StructureHead(TorchWrapper):
             rm = F.pad(it["ref_mask"], (0, pad_a)) if pad_a else it["ref_mask"]
             ti = F.pad(it["tok_idx"], (0, pad_a)) if pad_a else it["tok_idx"]
             cos, sin = build_3d_rope_tables(rp, ru, 32, **ATOM_ROPE)
-            band = swa_band(rm, 64, ft, dev)
-            if not isinstance(band, SWAWindow):
-                for prev in bands:
-                    prev.deallocate()
-                if isinstance(band, ttnn.Tensor):
-                    ttnn.deallocate(band)
-                raise RuntimeError(f"draw_many requires SWAWindow (got {type(band).__name__})")
+            rm_key = (tuple(rm.shape), rm.dtype, rm.detach().cpu().contiguous().numpy().tobytes())
+            band = band_by_mask.get(rm_key)
+            if band is None:
+                band = swa_band(rm, 64, ft, dev)
+                if not isinstance(band, SWAWindow):
+                    for prev in unique_bands:
+                        prev.deallocate()
+                    if isinstance(band, ttnn.Tensor):
+                        ttnn.deallocate(band)
+                    raise RuntimeError(f"draw_many requires SWAWindow (got {type(band).__name__})")
+                band_by_mask[rm_key] = band
+                unique_bands.append(band)
             bands.append(band)
             valid = rm.reshape(1, Na, 1).float()
-            oh = F.one_hot(ti[0].long(), L).float() * rm[0].float()[:, None]
-            ga_l.append(oh.unsqueeze(0))
-            sc_l.append((oh / oh.sum(0).clamp(min=1)).t().unsqueeze(0))
+            ti_row = ti[0].long()
+            rm_row = rm[0].float()
+            if use_gather_emb:
+                nz = rm_row != 0
+                if bool(nz.any().item()):
+                    ti_v = ti_row[nz]
+                    a_v = atom_idx[nz]
+                    counts = torch.bincount(ti_v, minlength=L).clamp(min=1)
+                    sc_b[b, ti_v, a_v] = (rm_row[nz] / counts[ti_v].float()).to(sc_dtype)
+            else:
+                oh = F.one_hot(ti_row, L).float() * rm_row[:, None]
+                ga_l.append(oh.unsqueeze(0))
+                sc_b[b] = (oh / oh.sum(0).clamp(min=1)).t().to(sc_dtype)
             s_in_l.append(it["s_inputs"])
             af_l.append(af)
             cos_l.append(cos.float())
             sin_l.append(sin.float())
             val_l.append(valid)
             rm_l.append(F.pad(it["ref_mask_orig"], (0, Na - it["N"])))
+            if use_sparse_bmm:
+                ti_raw_l.append(ti_row.unsqueeze(0))
+                rm_pad_l.append(rm_row.unsqueeze(0))
             if need_km:
                 km = torch.zeros(1, 1, 1, L)
                 if it["n_real"] < L:
                     km[..., it["n_real"]:] = _SDPA32_PAD_MASK
                 km_l.append(km)
-            if lever("ef2_atom_gather_emb"):
+            if use_gather_emb:
                 ti_l.append(ti[0].to(torch.int32) + b * L)
         z_list = [it["z"] for it in items]
         z_b = z_list[0] if B == 1 else ttnn.concat(z_list, dim=0)
@@ -3297,15 +3329,15 @@ class StructureHead(TorchWrapper):
                 ttnn.deallocate(zt)
         for it in items:
             it["z"] = None
-        sc_b = torch.cat(sc_l, dim=0)
         sp_buf, scatter_kspan = None, 0
-        if lever("ef2_atom_sparse_bmm"):
+        if use_sparse_bmm:
             from . import sparse_bmm as _sbmm
-            sp_buf, scatter_kspan = _sbmm.window_starts(sc_b.float())
+            sp_buf, scatter_kspan = _sbmm.window_starts_from_tok_idx(
+                torch.cat(ti_raw_l, dim=0), torch.cat(rm_pad_l, dim=0), L, Na)
         use_edm_dev = bool(lever("ef2_edm_device") and not is_wormhole() and _DUMP is None and trace_region_size() > 0)
         use_persist = bool(lever("ef2_persist_trace") and not is_wormhole() and B * L * L <= 8 * 512 * 512 and trace_region_size() > 0)
         slot_key = (B, L, Na, need_km, bool(lever("ef2_step_rm")), int(scatter_kspan),
-                    bool(lever("ef2_atom_gather_emb")), bool(lever("ef2_atom_sparse_bmm")), use_edm_dev)
+                    use_gather_emb, use_sparse_bmm, use_edm_dev)
         pers = getattr(self, "_persist", None)
         persist_hit = bool(use_persist and pers is not None and pers["key"] == slot_key)
         if not persist_hit and pers is not None:
@@ -3313,13 +3345,15 @@ class StructureHead(TorchWrapper):
             pers = None
         if persist_hit:
             slot_ctx = pers["ctx"]
-            ht_bf = lambda t: ttnn.from_torch(t.float().contiguous(), layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16)
+            ht_bf = lambda t: ttnn.from_torch((t if t.dtype == torch.bfloat16 else t.float()).contiguous(),
+                                              layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16)
             ttnn.copy_host_to_device_tensor(ht_bf(torch.cat(s_in_l, dim=0)), slot_ctx["s_inputs"])
             ttnn.copy_host_to_device_tensor(ht_bf(torch.cat(af_l, dim=0)), slot_ctx["atom_feats"])
             ttnn.copy_host_to_device_tensor(ht_bf(torch.cat(cos_l, dim=0)), slot_ctx["cos"])
             ttnn.copy_host_to_device_tensor(ht_bf(torch.cat(sin_l, dim=0)), slot_ctx["sin"])
             ttnn.copy_host_to_device_tensor(ht_bf(sc_b), slot_ctx["scatter_m"])
-            ttnn.copy_host_to_device_tensor(ht_bf(torch.cat(ga_l, dim=0)), slot_ctx["gather_g"])
+            if not use_gather_emb:
+                ttnn.copy_host_to_device_tensor(ht_bf(torch.cat(ga_l, dim=0)), slot_ctx["gather_g"])
             ttnn.copy_host_to_device_tensor(ht_bf(torch.cat(val_l, dim=0)), slot_ctx["valid"])
             if need_km:
                 ttnn.copy_host_to_device_tensor(ht_bf(torch.cat(km_l, dim=0)), slot_ctx["key_mask"])
@@ -3336,7 +3370,7 @@ class StructureHead(TorchWrapper):
             ttnn.copy(bias_all, slot_ctx["band"].bias)
             if B > 1:
                 ttnn.deallocate(bias_all)
-            for bd in bands:
+            for bd in unique_bands:
                 bd.deallocate()
             ttnn.copy(z_b, slot_ctx["z"])
             ttnn.deallocate(z_b)
@@ -3346,7 +3380,7 @@ class StructureHead(TorchWrapper):
         else:
             band_b = concat_swa_windows(bands)
             if B > 1:
-                for bd in bands:
+                for bd in unique_bands:
                     bd.deallocate()
             tok_idx_u32 = (ttnn.from_torch(torch.cat(ti_l, dim=0).unsqueeze(0).contiguous(),
                                            layout=ttnn.ROW_MAJOR_LAYOUT, device=dev, dtype=ttnn.uint32)
@@ -3363,7 +3397,7 @@ class StructureHead(TorchWrapper):
                 sin=ft(torch.cat(sin_l, dim=0)),
                 band=band_b,
                 scatter_m=ft(sc_b),
-                gather_g=ft(torch.cat(ga_l, dim=0)),
+                gather_g=None if use_gather_emb else ft(torch.cat(ga_l, dim=0)),
                 valid=ft(torch.cat(val_l, dim=0)),
                 key_mask=ft(torch.cat(km_l, dim=0)) if need_km else None,
                 tok_idx_u32=tok_idx_u32,
