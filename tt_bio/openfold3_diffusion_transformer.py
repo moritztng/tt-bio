@@ -241,14 +241,41 @@ class _DiTBlock(Module):
         self.ckc_hifi2 = ttnn.WormholeComputeKernelConfig(
             math_fidelity=ttnn.MathFidelity.HiFi2, math_approx_mode=getattr(c, "math_approx_mode", True),
             fp32_dest_acc_en=getattr(c, "fp32_dest_acc_en", True), packer_l1_acc=getattr(c, "packer_l1_acc", True))
+        self.ckc_lofi = ttnn.WormholeComputeKernelConfig(
+            math_fidelity=ttnn.MathFidelity.LoFi, math_approx_mode=getattr(c, "math_approx_mode", True),
+            fp32_dest_acc_en=getattr(c, "fp32_dest_acc_en", True), packer_l1_acc=getattr(c, "packer_l1_acc", True))
+        self._w_fc12_2p = None
+
+    def _w_ab_fc12(self):
+        if self._w_fc12_2p is None:
+            if _T.CAPTURING[0]:
+                return None
+            from . import dit_mcast
+            w_la = self._w["conditioned_transition.swiglu.linear_a.weight"].t().float()
+            w_lb = self._w["conditioned_transition.swiglu.linear_b.weight"].t().float()
+            dt = self.w_la.dtype
+            packed = dit_mcast.interleave_w2_8x12(w_la, w_lb)
+            self._w_fc12_2p = ttnn.from_torch(
+                packed.to(torch.bfloat16) if dt != ttnn.float32 else packed,
+                layout=ttnn.TILE_LAYOUT, device=self.device, dtype=dt)
+        return self._w_fc12_2p
+
+    def _lin_ckc(self):
+        if self._act_dtype == ttnn.bfloat16:
+            if _T.lever("dit_lofi"):
+                return self.ckc_lofi
+            if _T.lever("dit_hifi2"):
+                return self.ckc_hifi2
+        return self.compute_kernel_config
 
     def _fuse_adaln(self, a, s_hat, i, hoist=()):
         """adaLN under dit_fuse: `s_hat W_sb + LN(a) * sigmoid(s_hat W_sc + b)`, one addcmul.
         `hoist` (dit_shoist): the stack's wide (sc, sb, gates); this block's columns are read in place."""
         if hoist:
+            l1 = self.l1(a)
             an = ttnn.layer_norm(a, epsilon=1e-5, compute_kernel_config=self.compute_kernel_config)
             off = (2 * self.idx + i) * C_A
-            out = addcmul_at(hoist[1], an, hoist[0], C_A, x_off=off, z_off=off)
+            out = addcmul_at(hoist[1], an, hoist[0], C_A, x_off=off, z_off=off, **l1)
             if out is not None:
                 ttnn.deallocate(an)
                 return out
@@ -270,44 +297,98 @@ class _DiTBlock(Module):
         return _T.sdpa32_mask_lowp(self._sdpa32_mask(z, mask_bias))
 
     def _call_fused(self, a, s, z, mask_bias, tok_mask_col, cache, s_hat, tok_ones, hoist=()):
-        """`__call__` under dit_fuse (`_sdpa32`): the same block in 23 ttnn calls, 17 with `hoist`."""
+        """`__call__` under dit_fuse (`_sdpa32`): the same block in 23 ttnn calls, 17 with `hoist`,
+        or down to 6 calls with `dit_qkvg_104` + `dit_gres_96` + `dit_fc12g_b2a_96`."""
+        from . import dit_mcast
         l1 = self.l1(a)
+        out_mc = l1.get("memory_config")
+        lin_ckc = self._lin_ckc()
         lin = lambda *a, **k: self._lin(*a, **l1, **k)  # noqa: E731
         a_ln = self._fuse_adaln(a, s_hat, 0, hoist)
         bias = _cached(cache, (id(self), "pair_bias32"), lambda: self._fused_mask(z, mask_bias))
-        qkv = lin(a_ln, self.qkv_w, bias=self.qkv_b)
+        qkvg = (dit_mcast.qkvg_104(a_ln, self.qkv_w, self.qkv_b, self.w_g, lin_ckc)
+                if (not self._wormhole and _T.lever("dit_qkvg_104")) else None)
+        if qkvg is not None:
+            qkv, g = qkvg
+            ttnn.deallocate(a_ln)
+        else:
+            qkv = lin(a_ln, self.qkv_w, bias=self.qkv_b)
+            g = None
         qkv = ttnn.unsqueeze(qkv, 1)
         o = _T._sdpa32_fused(qkv, bias, HEAD_DIM ** -0.5, N_HEADS, out_dtype=self._act_dtype,
-                             memory_config=l1.get("memory_config"))
+                             memory_config=out_mc)
         ttnn.deallocate(qkv)
         if cache is None:
             ttnn.deallocate(bias)
         S, n = o.shape[0], o.shape[2]
         o = ttnn.reshape(o, (S, n, N_HEADS * PADDED_HEAD_DIM))
-        g = lin(a_ln, self.w_g)
-        ttnn.deallocate(a_ln)
+        if g is None:
+            g = lin(a_ln, self.w_g)
+            ttnn.deallocate(a_ln)
         o2 = ttnn.multiply(o, g, input_tensor_b_activations=[ttnn.UnaryOpType.SIGMOID])
         ttnn.deallocate(g); ttnn.deallocate(o)
-        o = lin(o2, self.w_o)
-        ttnn.deallocate(o2)
-        a2 = addcmul_at(a, o, hoist[2], C_A, z_off=2 * self.idx * C_A) if hoist else None
-        if a2 is None:
-            og = lin(s, self.w_ada_out, bias=self.b_ada_out, activation="sigmoid")
-            a2 = ttnn.addcmul(a, o, og, value=1.0)
-            ttnn.deallocate(og)
-        ttnn.deallocate(o)
-        a = a2
+
+        use_gres96 = not self._wormhole and _T.lever("dit_gres_96")
+        a2 = None
+        if use_gres96:
+            og_win = (hoist[2], 2 * self.idx * C_A, C_A, None) if hoist else None
+            og_tmp = None if og_win is not None else lin(s, self.w_ada_out, bias=self.b_ada_out, activation="sigmoid")
+            a2 = dit_mcast.matmul_gate_add_8x12v3(
+                o2, self.w_o, og_win if og_win is not None else og_tmp, a, lin_ckc,
+                memory_config=out_mc)
+            if og_tmp is not None:
+                ttnn.deallocate(og_tmp)
+        if a2 is not None:
+            ttnn.deallocate(o2)
+            a = a2
+        else:
+            o = lin(o2, self.w_o)
+            ttnn.deallocate(o2)
+            a2 = addcmul_at(a, o, hoist[2], C_A, z_off=2 * self.idx * C_A, **l1) if hoist else None
+            if a2 is None:
+                og = lin(s, self.w_ada_out, bias=self.b_ada_out, activation="sigmoid")
+                a2 = ttnn.addcmul(a, o, og, value=1.0)
+                ttnn.deallocate(og)
+            ttnn.deallocate(o)
+            a = a2
 
         a_t = self._fuse_adaln(a, s_hat, 1, hoist)
+        if not self._wormhole and tok_ones and _T.lever("dit_fc12g_b2a_96"):
+            w2 = self._w_ab_fc12()
+            if w2 is not None:
+                lg_win = (hoist[2], (2 * self.idx + 1) * C_A, C_A, None) if hoist else None
+                lg_tmp = None if lg_win is not None else lin(s, self.w_lg, bias=self.b_lg, activation="sigmoid")
+                a2 = dit_mcast.fc12g_b2a_8x12(
+                    a_t, w2, self.w_lout, lg_win if lg_win is not None else lg_tmp, a, lin_ckc,
+                    memory_config=out_mc,
+                    exact_partials=not _T.lever("dit_fc12g_f32"),
+                    mul_fpu=_T.lever("dit_fc12g_fpu"),
+                    two_prod=True)
+                if lg_tmp is not None:
+                    ttnn.deallocate(lg_tmp)
+                if a2 is not None:
+                    ttnn.deallocate(a_t)
+                    return a2
         b1 = lin(a_t, self.w_la, activation="silu")
         b2 = lin(a_t, self.w_lb)
         ttnn.deallocate(a_t)
         bb = ttnn.multiply(b1, b2)
         ttnn.deallocate(b1); ttnn.deallocate(b2)
+        if use_gres96 and tok_ones:
+            lg_win = (hoist[2], (2 * self.idx + 1) * C_A, C_A, None) if hoist else None
+            lg_tmp = None if lg_win is not None else lin(s, self.w_lg, bias=self.b_lg, activation="sigmoid")
+            a2 = dit_mcast.matmul_gate_add_8x12v3(
+                bb, self.w_lout, lg_win if lg_win is not None else lg_tmp, a, lin_ckc,
+                memory_config=out_mc)
+            if lg_tmp is not None:
+                ttnn.deallocate(lg_tmp)
+            if a2 is not None:
+                ttnn.deallocate(bb)
+                return a2
         out = lin(bb, self.w_lout)
         ttnn.deallocate(bb)
         if hoist and tok_ones:
-            a2 = addcmul_at(a, out, hoist[2], C_A, z_off=(2 * self.idx + 1) * C_A)
+            a2 = addcmul_at(a, out, hoist[2], C_A, z_off=(2 * self.idx + 1) * C_A, **l1)
             if a2 is not None:
                 ttnn.deallocate(out)
                 return a2
@@ -375,8 +456,7 @@ class _DiTBlock(Module):
         return {"memory_config": ttnn.L1_MEMORY_CONFIG} if fits else {}
 
     def _lin(self, x, w, bias=None, activation=None, **kw):
-        hifi2 = self._wormhole and self._act_dtype == ttnn.bfloat16 and _T.lever("dit_hifi2")
-        ckc = self.ckc_hifi2 if hifi2 else self.compute_kernel_config
+        ckc = self._lin_ckc()
         if activation == "sigmoid":
             activation = _T.mm_sigmoid(ckc, f32=self._act_dtype == ttnn.float32)
         return ops.linear(x, w, bias=bias, activation=activation, compute_kernel_config=ckc, core_grid=CORE_GRID_MAIN,
@@ -711,7 +791,8 @@ class OF3DiffusionTransformer(Module):
             if x is not a_d:
                 ttnn.deallocate(a_d)
             x, x_l1 = ttnn.to_memory_config(x, ttnn.DRAM_MEMORY_CONFIG), x
-            ttnn.deallocate(x_l1)
+            if x_l1 is not x:
+                ttnn.deallocate(x_l1)
         return x
 
     def __call__(self, a, s, z, token_mask, tok_mask_col, cache=None):

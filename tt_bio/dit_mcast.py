@@ -208,8 +208,17 @@ def interleave_w3_8x12(w_gt, w_sw, w_ab):
     return torch.stack([g, s, a], dim=3).reshape(K, 3 * N).contiguous()
 
 
+def interleave_w2_8x12(w_la: torch.Tensor, w_lb: torch.Tensor) -> torch.Tensor:
+    """Interleave 2-branch SwiGLU [K, 1536] weights across 12 N-cols x 2 sub-cols x 64 cols for FC12G_TWO_PROD."""
+    K, N = w_la.shape
+    a = w_la.reshape(K, 12, 2, 64)
+    b = w_lb.reshape(K, 12, 2, 64)
+    return torch.stack([a, b], dim=3).reshape(K, 2 * N).contiguous()
+
+
 def fc12g_b2a_8x12(a, w3_12, w_ba, gate, resid, ckc, *, memory_config=None,
-                   exact_partials=True, sig_gate=False, mul_fpu=False, sig_bf16=False):
+                   exact_partials=True, sig_gate=False, mul_fpu=False, sig_bf16=False,
+                   two_prod=False):
     """Zero-RTA 96-core 8x12 fused L1-resident transition (1-hop Ring All-Gather + pipelined blk=0):
     `out = resid + gate * ((silu(a @ w_gt) * (a @ w_sw) * (a @ w_ab)) @ w_ba)`.
     Returns None if the shape/grid/window/dtype is not eligible.
@@ -229,7 +238,8 @@ def fc12g_b2a_8x12(a, w3_12, w_ba, gate, resid, ckc, *, memory_config=None,
     Kt1 = a_sh[-1] // TILE_HW
     Nt1_tot = int(w3_12.padded_shape[-1]) // TILE_HW
     Nt2 = int(w_ba.padded_shape[-1]) // TILE_HW
-    if (Mt != 16 or Kt1 != 24 or Nt1_tot != 144 or Nt2 != 24
+    nt1_expect = 96 if two_prod else 144
+    if (Mt != 16 or Kt1 != 24 or Nt1_tot != nt1_expect or Nt2 != 24
             or a.layout != ttnn.TILE_LAYOUT or resid.layout != ttnn.TILE_LAYOUT
             or a.dtype != ttnn.bfloat16 or resid.dtype != ttnn.bfloat16
             or list(resid.padded_shape)[:-1] != a_sh[:-1] or int(resid.padded_shape[-1]) != 768):
@@ -257,7 +267,7 @@ def fc12g_b2a_8x12(a, w3_12, w_ba, gate, resid, ckc, *, memory_config=None,
     from tt_bio.tenstorrent import device_generation
     gen = device_generation()
     key = (
-        gen, id(dev), gx, gy, g_stride, bool(exact_partials), bool(sig_gate), bool(mul_fpu), bool(sig_bf16),
+        gen, id(dev), gx, gy, g_stride, bool(exact_partials), bool(sig_gate), bool(mul_fpu), bool(sig_bf16), bool(two_prod),
         a.dtype, w3_12.dtype, w_ba.dtype, gate_t.dtype, resid.dtype, out.dtype,
         a.memory_config().buffer_type, w3_12.memory_config().buffer_type, w_ba.memory_config().buffer_type,
         gate_t.memory_config().buffer_type, resid.memory_config().buffer_type, out.memory_config().buffer_type,
@@ -301,9 +311,13 @@ def fc12g_b2a_8x12(a, w3_12, w_ba, gate, resid, ckc, *, memory_config=None,
         ta_o = list(ttnn.TensorAccessorArgs(out).get_compile_time_args())
 
         r_ct = [24, 8, 3, 24, g_stride, w_band] + phys_x + phys_y + ta_a + ta_g + ta_r
-        w_ct = [24, 8, 3, 144, 24, w_band] + phys_x + phys_y + ta_w1 + ta_w2 + ta_o
+        w_ct = [24, 8, 3, nt1_expect, 24, w_band] + phys_x + phys_y + ta_w1 + ta_w2 + ta_o
         c_ct = [8, 3]
         c_defs = []
+        w_defs = []
+        if two_prod:
+            c_defs.append(("FC12G_TWO_PROD", "1"))
+            w_defs.append(("FC12G_TWO_PROD", "1"))
         if exact_partials and not mul_fpu:
             c_defs.append(("FC12G_EXACT_PARTIALS", "1"))
         if sig_gate:
@@ -319,7 +333,7 @@ def fc12g_b2a_8x12(a, w3_12, w_ba, gate, resid, ckc, *, memory_config=None,
             config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.NOC_1),
         )
         k_w = ttnn.KernelDescriptor(
-            kernel_source=K_FC12G_B2A_W, core_ranges=all_crs, compile_time_args=w_ct,
+            kernel_source=K_FC12G_B2A_W, core_ranges=all_crs, compile_time_args=w_ct, defines=w_defs,
             common_runtime_args=[w3_12.buffer_address(), w_ba.buffer_address(), out.buffer_address()],
             config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_0),
         )

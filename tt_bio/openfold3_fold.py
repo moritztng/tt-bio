@@ -555,6 +555,14 @@ class OpenFold3(Module):
         z_d = None if shared is None else shared.get("zij_trunk_d")
         pad = 0 if z_d is None else int(z_d.shape[1]) - n_tok
         rows = lambda t, k=1: torch.nn.functional.pad(t.float(), (0, 0) * (t.dim() - 1) + (0, pad * k))
+        disorder_fut = None
+        if aux.get("atom_array") is not None:
+            from concurrent.futures import ThreadPoolExecutor
+            pool = self.__dict__.get("_host_pool")
+            if pool is None:
+                pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="of3-host")
+                self._host_pool = pool
+            disorder_fut = pool.submit(_disorder_score, aux["atom_array"], sample)
         atom_slots = aux["max_atom_per_token_mask"].float()
         out = self.confidence_head.forward(
             si_input=rows(si_input), si_trunk=rows(si_trunk),
@@ -599,7 +607,7 @@ class OpenFold3(Module):
             pae_probs = torch.softmax(out["pae_logits"].float(), -1)
         ptm, iptm = ConfidenceHead._ptm_iptm(
             out["pae_logits"], aux.get("asym_id"), has_frame=has_frame, probs=pae_probs)
-        disorder = _disorder_score(aux["atom_array"], sample) if aux.get("atom_array") is not None else 0.0
+        disorder = disorder_fut.result() if disorder_fut is not None else 0.0
         has_clash = 0.0
         if all(k in aux for k in ("asym_id", "atom_to_token_index", "atom_mask", "polymer_mask")):
             has_clash = _has_clash(

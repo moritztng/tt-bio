@@ -77,7 +77,12 @@ void kernel_main() {
         cb_reserve_back(cb_w1, w1_sub_tiles);
         if (is_sender) {
             const uint32_t ptr = get_write_ptr(cb_w1);
-            uint32_t p = ptr, tile_id = (kb * KB1) * NT1_TOT + c_idx * 12;
+#ifdef FC12G_TWO_PROD
+            constexpr uint32_t W1_CORE_STRIDE = 8;
+#else
+            constexpr uint32_t W1_CORE_STRIDE = 12;
+#endif
+            uint32_t p = ptr, tile_id = (kb * KB1) * NT1_TOT + c_idx * W1_CORE_STRIDE;
             for (uint32_t k = 0; k < KB1; ++k) {
                 noc_async_read_page(tile_id,     w1_acc, p);
                 noc_async_read_page(tile_id + 1, w1_acc, p + tb_w1);
@@ -98,11 +103,18 @@ void kernel_main() {
 
     // ---- STAGE 1, blk = 1..5: bulk 48t chunks into db=2 cb_w1 ----
     const uint32_t w1_blk_bytes = 48 * tb_w1;
-    for (uint32_t blk = 1; blk < 6; ++blk) {
+#ifdef FC12G_TWO_PROD
+    constexpr uint32_t W1_NBLKS = 4;
+    constexpr uint32_t W1_CORE_STRIDE2 = 8;
+#else
+    constexpr uint32_t W1_NBLKS = 6;
+    constexpr uint32_t W1_CORE_STRIDE2 = 12;
+#endif
+    for (uint32_t blk = 1; blk < W1_NBLKS; ++blk) {
         cb_reserve_back(cb_w1, 48);
         if (is_sender) {
             const uint32_t ptr = get_write_ptr(cb_w1);
-            uint32_t p = ptr, tile_id = c_idx * 12 + blk * 2;
+            uint32_t p = ptr, tile_id = c_idx * W1_CORE_STRIDE2 + blk * 2;
             for (uint32_t k = 0; k < KT1; ++k) {
                 noc_async_read_page(tile_id,     w1_acc, p);
                 noc_async_read_page(tile_id + 1, w1_acc, p + tb_w1);
