@@ -2678,10 +2678,13 @@ class DiffusionModule(_KeyedWeights):
         linears off this step's `s_t`, two 768-column windows a block in order (attention, transition).
         The adaLN terms take the s-norm's gamma folded into their weights (`AdaLN.folded_weights`),
         as Boltz-2's hoisted conditioning does."""
-        w_sc, b_sc, w_sb, w_g, b_g = self._dit_shoist_weights(s_t.dtype)
         dt = s_t.dtype
-        ckc = self._dit_ckc
+        w8 = bool(_T.lever("dit_lp_w8") and not _T.is_wormhole() and self._dit_lp is not None)
+        w_sc, b_sc, w_sb, w_g, b_g = self._dit_shoist_weights(dt)
+        ckc = self._dit_lp.ckc if w8 else self._dit_ckc
         s_hat = ttnn.layer_norm(s_t, epsilon=1e-5, compute_kernel_config=ckc)
+        s_in_hat = ttnn.typecast(s_hat, ttnn.bfloat16) if (w8 and s_hat.dtype != ttnn.bfloat16) else s_hat
+        s_in_t = ttnn.typecast(s_t, ttnn.bfloat16) if (w8 and s_t.dtype != ttnn.bfloat16) else s_t
         lin = lambda x, w, b=None, act=None, dt=None: ttnn.linear(  # noqa: E731
             x, w, bias=b, activation=act, compute_kernel_config=ckc, core_grid=CORE_GRID_MAIN, dtype=dt)
         sig = _T.mm_sigmoid(ckc)
@@ -2701,14 +2704,20 @@ class DiffusionModule(_KeyedWeights):
                 fused_activation=ttnn.UnaryWithParam(ttnn.UnaryOpType.SIGMOID) if act else None)
             if _T.lever("dit_lean") and _T.lever("dit_gres") and not _T.is_wormhole():
                 gate_dt = ttnn.bfloat16   # the gates' only readers are then mm_gres's two epilogues
-        out = (lin(s_hat, w_sc, b_sc, sig), lin(s_hat, w_sb), lin(s_t, w_g, b_g, sig, gate_dt))
+        out = (lin(s_in_hat, w_sc, b_sc, sig), lin(s_in_hat, w_sb), lin(s_in_t, w_g, b_g, sig, gate_dt))
+        if s_in_hat is not s_hat:
+            ttnn.deallocate(s_in_hat)
+        if s_in_t is not s_t:
+            ttnn.deallocate(s_in_t)
         ttnn.deallocate(s_hat)
         return out
 
     def _dit_shoist_weights(self, dt):
-        """`_dit_shoist`'s five device weights at `dt`, uploaded once (with the module, `_upload_dit_weights`)."""
+        """`_dit_shoist`'s five device weights at `dt` (bfp8 matrices under `dit_lp_w8`), uploaded once."""
+        w8 = bool(_T.lever("dit_lp_w8") and not _T.is_wormhole() and self._dit_lp is not None)
+        ck = (dt, w8)
         ws = self.__dict__.setdefault("_dit_shoist_w", _T.LazyWeights())
-        if dt not in ws:
+        if ck not in ws:
             sw, sb, bw, gw, gb = [], [], [], [], []
             for adaln_a, _apb, ctb_adaln, A, Cc in self._dit:
                 for ad in (adaln_a, ctb_adaln):
@@ -2716,11 +2725,15 @@ class DiffusionModule(_KeyedWeights):
                     sw.append(w_sc); sb.append(b_sc); bw.append(w_sb)
                 for pre in (A + "linear_a_last.", Cc + "linear_s."):
                     gw.append(self._w[pre + "weight"].t()); gb.append(self._w[pre + "bias"])
-            up = lambda t: ttnn.from_torch(t.float().contiguous(), dtype=dt, layout=ttnn.TILE_LAYOUT,  # noqa: E731
-                                           device=self.dev)
-            ws[dt] = (up(torch.cat(sw, 1)), up(torch.cat(sb, 0).reshape(1, -1)), up(torch.cat(bw, 1)),
-                      up(torch.cat(gw, 1)), up(torch.cat(gb, 0).reshape(1, -1)))
-        return ws[dt]
+            w_dt = ttnn.bfloat8_b if w8 else dt
+            b_dt = ttnn.bfloat16 if (w8 and dt == ttnn.float32) else dt
+            up_w = lambda t: ttnn.from_torch(t.float().contiguous(), dtype=w_dt, layout=ttnn.TILE_LAYOUT,  # noqa: E731
+                                             device=self.dev)
+            up_b = lambda t: ttnn.from_torch(t.float().contiguous(), dtype=b_dt, layout=ttnn.TILE_LAYOUT,  # noqa: E731
+                                             device=self.dev)
+            ws[ck] = (up_w(torch.cat(sw, 1)), up_b(torch.cat(sb, 0).reshape(1, -1)), up_w(torch.cat(bw, 1)),
+                      up_w(torch.cat(gw, 1)), up_b(torch.cat(gb, 0).reshape(1, -1)))
+        return ws[ck]
 
 
     def _denoise_multiplicity(self, x_noisy, t_hat, cond):
@@ -3767,8 +3780,64 @@ class Protenix:
         return dict(N=N, NT=NT, nb=nb, nq=nq, nk=nk, f_in=f_in, d=d, v=v, invd=invd,
                     mt=mt.float(), a2t=a2t, S=S, ref_charge_asinh=torch.arcsinh(feats["ref_charge"]).reshape(N, 1))
 
-    def _paircond_relp_index(self, relp):
-        """Host half of `relp_gather` for diffusion pair conditioning: `(index [N, W] int32, table [U, c_z] bf16)`."""
+    def _paircond_relp_pack_codes(self, code, pdt):
+        """Build `(idx_int32 [N, W], table_bf16)` (bf16) or `(idx_int32, hi_bf16, lo_bf16)` (fp32)
+        from packed 139-channel AF3 relative-position codes (`52272` = all-zero pad)."""
+        w_key = "diffusion_module.diffusion_conditioning.relpe.linear_no_bias.weight"
+        w = self._w.get(w_key)
+        if w is None or int(w.shape[1]) != 139 or _pad_poison() != 0.0:
+            return None
+        uniq, inv = torch.unique(code.reshape(-1), return_inverse=True)
+        U = int(uniq.shape[0])
+        oh = torch.zeros(U, 139, dtype=torch.float32)
+        valid = uniq < 52272
+        if valid.any():
+            u = uniq[valid]
+            d_u = u % 6; u = u // 6
+            c_u = u % 2; u = u // 2
+            b_u = u % 66
+            a_u = u // 66
+            rows = torch.nonzero(valid, as_tuple=False).squeeze(-1)
+            oh[rows, a_u] = 1.0
+            oh[rows, 66 + b_u] = 1.0
+            oh[rows, 132] = c_u.float()
+            oh[rows, 133 + d_u] = 1.0
+        idx = inv.reshape(code.shape[0], code.shape[1]).to(torch.int32).contiguous()
+        if pdt == ttnn.bfloat16:
+            table = (oh @ w.to(torch.bfloat16).float().t()).to(torch.bfloat16).contiguous()
+            return (idx, table)
+        t32 = oh @ w.float().t()
+        hi = t32.to(torch.bfloat16).contiguous()
+        lo = (t32 - hi.float()).to(torch.bfloat16).contiguous()
+        return (idx, hi, lo)
+
+    def _paircond_relp_from_feats(self, feats, Nw, pdt):
+        """Build `relp_gather` tables directly from the 5 1D integer feature vectors without ever
+        allocating the `[Nw, Nw, 139]` one-hot tensor (583 MB at Nw=1024)."""
+        if _pad_poison() != 0.0:
+            return None
+        ai = feats["asym_id"].to(torch.int64)
+        ri = feats["residue_index"].to(torch.int64)
+        ei = feats["entity_id"].to(torch.int64)
+        si = feats["sym_id"].to(torch.int64)
+        ti = feats["token_index"].to(torch.int64)
+        Ns = int(ai.shape[0])
+        rmax = 32; smax = 2
+        bc = (ai[:, None] == ai[None, :])
+        br = (ri[:, None] == ri[None, :])
+        be = (ei[:, None] == ei[None, :])
+        d_res = torch.where(bc, torch.clamp(ri[:, None] - ri[None, :] + rmax, 0, 2 * rmax), 2 * rmax + 1)
+        d_tok = torch.where(bc & br, torch.clamp(ti[:, None] - ti[None, :] + rmax, 0, 2 * rmax), 2 * rmax + 1)
+        d_ch = torch.where(be, torch.clamp(si[:, None] - si[None, :] + smax, 0, 2 * smax), 2 * smax + 1)
+        code = ((d_res * 66 + d_tok) * 2 + be.to(torch.int64)) * 6 + d_ch
+        if Nw > Ns:
+            padded = torch.full((Nw, Nw), 52272, dtype=torch.int64)
+            padded[:Ns, :Ns] = code
+            code = padded
+        return self._paircond_relp_pack_codes(code, pdt)
+
+    def _paircond_relp_index(self, relp, pdt=None):
+        """Host half of `relp_gather` for diffusion pair conditioning from an already-built one-hot."""
         flat = relp.reshape(-1, relp.shape[-1]).float()
         if flat.shape[-1] != TrunkInput._RELP_CODE.numel() or _pad_poison() != 0.0:
             return None
@@ -3776,9 +3845,16 @@ class Protenix:
         uniq, first = torch.unique(ids, return_inverse=True)
         rep = torch.zeros(uniq.numel(), dtype=torch.long).scatter_(
             0, first, torch.arange(first.numel()))
-        w = self._w["diffusion_module.diffusion_conditioning.relpe.linear_no_bias.weight"].to(torch.bfloat16).float()
-        table = (flat[rep] @ w.t()).to(torch.bfloat16)
-        return first.reshape(relp.shape[:-1]).to(torch.int32), table
+        idx = first.reshape(relp.shape[:-1]).to(torch.int32).contiguous()
+        dt = ttnn.bfloat16 if pdt is None else pdt
+        w_key = "diffusion_module.diffusion_conditioning.relpe.linear_no_bias.weight"
+        if dt == ttnn.bfloat16:
+            w = self._w[w_key].to(torch.bfloat16).float()
+            return idx, (flat[rep] @ w.t()).to(torch.bfloat16).contiguous()
+        t32 = flat[rep] @ self._w[w_key].float().t()
+        hi = t32.to(torch.bfloat16).contiguous()
+        lo = (t32 - hi.float()).to(torch.bfloat16).contiguous()
+        return idx, hi, lo
 
     def _diffusion_pair_cond(self, z_trunk_tt, relp, device=False):
         """DiffusionConditioning pair branch (computed once; t-independent):
@@ -3849,37 +3925,44 @@ class Protenix:
         w_relpe = pc["w_relpe"]
         transitions = pc["transitions"]
 
-        def _relpe_gather(idx_h, tab_h):
+        def _relpe_gather(idx_h, tab_h, lo_h=None):
             rN, rW = int(idx_h.shape[0]), int(idx_h.shape[1])
-            tab = ttnn.from_torch(tab_h, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.dev, dtype=ttnn.bfloat16)
+            C_out = int(tab_h.shape[-1])
             idx = ttnn.from_torch(idx_h.reshape(1, -1).contiguous(), layout=ttnn.ROW_MAJOR_LAYOUT,
                                   device=self.dev, dtype=ttnn.uint32)
+            tab = ttnn.from_torch(tab_h.contiguous(), layout=ttnn.ROW_MAJOR_LAYOUT, device=self.dev,
+                                  dtype=ttnn.bfloat16)
             g = ttnn.embedding(idx, tab, layout=ttnn.ROW_MAJOR_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-            ttnn.deallocate(idx)
             ttnn.deallocate(tab)
-            out = ttnn.to_layout(ttnn.reshape(g, (rN, rW, int(tab_h.shape[-1]))), ttnn.TILE_LAYOUT)
+            hi = ttnn.to_layout(ttnn.reshape(g, (rN, rW, C_out)), ttnn.TILE_LAYOUT)
             ttnn.deallocate(g)
+            if lo_h is None:
+                ttnn.deallocate(idx)
+                out = ttnn.typecast(hi, pdt) if hi.dtype != pdt else hi
+                if out is not hi:
+                    ttnn.deallocate(hi)
+            else:
+                tab_lo = ttnn.from_torch(lo_h.contiguous(), layout=ttnn.ROW_MAJOR_LAYOUT, device=self.dev,
+                                         dtype=ttnn.bfloat16)
+                g_lo = ttnn.embedding(idx, tab_lo, layout=ttnn.ROW_MAJOR_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+                ttnn.deallocate(idx); ttnn.deallocate(tab_lo)
+                lo = ttnn.to_layout(ttnn.reshape(g_lo, (rN, rW, C_out)), ttnn.TILE_LAYOUT)
+                ttnn.deallocate(g_lo)
+                hi_f = ttnn.typecast(hi, pdt); ttnn.deallocate(hi)
+                lo_f = ttnn.typecast(lo, pdt); ttnn.deallocate(lo)
+                out = ttnn.add(hi_f, lo_f)
+                ttnn.deallocate(hi_f); ttnn.deallocate(lo_f)
             _sync("relpe gather")
             return out
 
         def _relpe(rp):
             if isinstance(rp, tuple):
-                return _relpe_gather(rp[0], rp[1])
-            if (pdt == ttnn.bfloat16 and _T.lever("relp_gather")
+                return _relpe_gather(rp[0], rp[1], rp[2] if len(rp) > 2 else None)
+            if (_T.lever("relp_gather")
                     and int(rp.shape[-1]) == TrunkInput._RELP_CODE.numel() and _pad_poison() == 0.0):
-                rg = self._paircond_relp_index(rp)
+                rg = self._paircond_relp_index(rp, pdt=pdt)
                 if rg is not None:
-                    return _relpe_gather(rg[0], rg[1])
-            if (pdt == ttnn.float32 and rp.dtype == torch.float32
-                    and int(rp.shape[-1]) == TrunkInput._RELP_CODE.numel() and _pad_poison() == 0.0):
-                # 0/1 one-hot is exact in bf16; halve PCIe upload then widen on device (bit-exact).
-                rp_b = ttnn.from_torch(rp, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self.dev)
-                rp_d = ttnn.typecast(rp_b, ttnn.float32)
-                ttnn.deallocate(rp_b)
-                out = ttnn.linear(rp_d, w_relpe, **paircond_mm_kw(self.compute_kernel_config, pdt))
-                ttnn.deallocate(rp_d)
-                _sync("relpe linear")
-                return out
+                    return _relpe_gather(rg[0], rg[1], rg[2] if len(rg) > 2 else None)
             out = ttnn.linear(T(rp), w_relpe,
                               **paircond_mm_kw(self.compute_kernel_config, pdt))
             _sync("relpe linear")
