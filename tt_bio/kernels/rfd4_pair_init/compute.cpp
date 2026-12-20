@@ -4,7 +4,8 @@
 
 // rfd4_pair_init compute: single-pass fused pair init with exact IEEE fp32 RMSNorm + AdaLN and direct pack to
 // bfloat8_b / bfloat16 / float32. No TF32 reduction: sum(x^2) and sum(x^2 * w^2) accumulate in 32-bit DEST tiles
-// and reduce horizontally via SFPU SFPADD + SFPSHFT2 (no replay slots, identical math on Wormhole B0 and Blackhole).
+// and reduce horizontally via SFPU SFPADD + SFPSHFT2 rotate (mod1=3, never shift mod1=4: on Wormhole B0, mod1=4
+// shifts in stale subvec state into lane 0 instead of zero). Rotate leaves the full sum in all 8 lanes.
 #include <cstdint>
 
 #include "api/compute/common.h"
@@ -56,40 +57,40 @@ inline void row_sum_fp32_tile(uint32_t idst) {
             TTI_SFPADD(p_sfpu::LREG4, p_sfpu::LCONST_1, p_sfpu::LREG5, p_sfpu::LREG4, 0);
             TTI_SFPNOP;
 
-            // Phase 1: shift right by 4 and add (cols 0..7 -> cols 4..7)
+            // Butterfly horizontal reduction using stateless rotate-right (SFPSHFT2 mod1=3).
+            // All 8 SFPU lanes end up with the exact row sum (no zero-fill shift mod1=4, which shifts
+            // stale subvec state into lane 0 on Wormhole B0).
+            // Phase 1: rotate right by 4 and add
             TTI_SFPMOV(0, p_sfpu::LREG0, p_sfpu::LREG1, 0);
             TTI_SFPMOV(0, p_sfpu::LREG4, p_sfpu::LREG5, 0);
             for (uint32_t s = 0; s < 4; ++s) {
-                TTI_SFPSHFT2(0, p_sfpu::LREG1, p_sfpu::LREG1, 4);
-                TTI_SFPSHFT2(0, p_sfpu::LREG5, p_sfpu::LREG5, 4);
+                TTI_SFPSHFT2(0, p_sfpu::LREG1, p_sfpu::LREG1, 3);
+                TTI_SFPSHFT2(0, p_sfpu::LREG5, p_sfpu::LREG5, 3);
             }
             TTI_SFPADD(p_sfpu::LREG0, p_sfpu::LCONST_1, p_sfpu::LREG1, p_sfpu::LREG0, 0);
             TTI_SFPADD(p_sfpu::LREG4, p_sfpu::LCONST_1, p_sfpu::LREG5, p_sfpu::LREG4, 0);
             TTI_SFPNOP;
 
-            // Phase 2: shift right by 2 and add (cols 4..7 -> cols 6..7)
+            // Phase 2: rotate right by 2 and add
             TTI_SFPMOV(0, p_sfpu::LREG0, p_sfpu::LREG1, 0);
             TTI_SFPMOV(0, p_sfpu::LREG4, p_sfpu::LREG5, 0);
             for (uint32_t s = 0; s < 2; ++s) {
-                TTI_SFPSHFT2(0, p_sfpu::LREG1, p_sfpu::LREG1, 4);
-                TTI_SFPSHFT2(0, p_sfpu::LREG5, p_sfpu::LREG5, 4);
+                TTI_SFPSHFT2(0, p_sfpu::LREG1, p_sfpu::LREG1, 3);
+                TTI_SFPSHFT2(0, p_sfpu::LREG5, p_sfpu::LREG5, 3);
             }
             TTI_SFPADD(p_sfpu::LREG0, p_sfpu::LCONST_1, p_sfpu::LREG1, p_sfpu::LREG0, 0);
             TTI_SFPADD(p_sfpu::LREG4, p_sfpu::LCONST_1, p_sfpu::LREG5, p_sfpu::LREG4, 0);
             TTI_SFPNOP;
 
-            // Phase 3: shift right by 1 and add (cols 6..7 -> col 7)
+            // Phase 3: rotate right by 1 and add -> all 8 lanes contain the total row sum
             TTI_SFPMOV(0, p_sfpu::LREG0, p_sfpu::LREG1, 0);
             TTI_SFPMOV(0, p_sfpu::LREG4, p_sfpu::LREG5, 0);
-            TTI_SFPSHFT2(0, p_sfpu::LREG1, p_sfpu::LREG1, 4);
-            TTI_SFPSHFT2(0, p_sfpu::LREG5, p_sfpu::LREG5, 4);
+            TTI_SFPSHFT2(0, p_sfpu::LREG1, p_sfpu::LREG1, 3);
+            TTI_SFPSHFT2(0, p_sfpu::LREG5, p_sfpu::LREG5, 3);
             TTI_SFPADD(p_sfpu::LREG0, p_sfpu::LCONST_1, p_sfpu::LREG1, p_sfpu::LREG0, 0);
             TTI_SFPADD(p_sfpu::LREG4, p_sfpu::LCONST_1, p_sfpu::LREG5, p_sfpu::LREG4, 0);
             TTI_SFPNOP;
 
-            // Phase 4: rotate right by 1 -> col 7 moves to col 0
-            TTI_SFPSHFT2(0, p_sfpu::LREG0, p_sfpu::LREG0, 3);
-            TTI_SFPSHFT2(0, p_sfpu::LREG4, p_sfpu::LREG4, 3);
             TT_SFPSTORE(p_sfpu::LREG0, InstrModLoadStore::DEFAULT, PAIR_INIT_SFPU_AMOD, r0);
             TT_SFPSTORE(p_sfpu::LREG4, InstrModLoadStore::DEFAULT, PAIR_INIT_SFPU_AMOD, r1);
         }
@@ -98,6 +99,8 @@ inline void row_sum_fp32_tile(uint32_t idst) {
 }
 
 inline void bcast_col0_fp32_tile(uint32_t idst) {
+    // All 8 lanes of each row's r0/r1 slice already hold the reduced scale after row_sum_fp32_tile (rotate mod1=3);
+    // replicate that slice across the other 3 column slices (odd, right-face even, right-face odd).
     llk_math_eltwise_unary_sfpu_init<SfpuType::bitwise_and, false>();
     _llk_math_eltwise_unary_sfpu_start_<DST_SYNC_MODE>(idst);
     addr_mod_t{.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 0}}.set(ADDR_MOD_7);
@@ -108,45 +111,10 @@ inline void bcast_col0_fp32_tile(uint32_t idst) {
             const uint32_t r1 = r0 + 4;
             TT_SFPLOAD(p_sfpu::LREG0, InstrModLoadStore::DEFAULT, PAIR_INIT_SFPU_AMOD, r0);
             TT_SFPLOAD(p_sfpu::LREG4, InstrModLoadStore::DEFAULT, PAIR_INIT_SFPU_AMOD, r1);
-            // Right-shift 7 (zero-fill) isolates col 0 into col 7; rotate right 1 moves it back to col 0.
-            for (uint32_t s = 0; s < 7; ++s) {
-                TTI_SFPSHFT2(0, p_sfpu::LREG0, p_sfpu::LREG0, 4);
-                TTI_SFPSHFT2(0, p_sfpu::LREG4, p_sfpu::LREG4, 4);
-            }
-            TTI_SFPSHFT2(0, p_sfpu::LREG0, p_sfpu::LREG0, 3);
-            TTI_SFPSHFT2(0, p_sfpu::LREG4, p_sfpu::LREG4, 3);
-            // Double by 4, 2, 1 across all 8 columns (col 0 -> cols 0..7).
-            TTI_SFPMOV(0, p_sfpu::LREG0, p_sfpu::LREG1, 0);
-            TTI_SFPMOV(0, p_sfpu::LREG4, p_sfpu::LREG5, 0);
-            for (uint32_t s = 0; s < 4; ++s) {
-                TTI_SFPSHFT2(0, p_sfpu::LREG1, p_sfpu::LREG1, 4);
-                TTI_SFPSHFT2(0, p_sfpu::LREG5, p_sfpu::LREG5, 4);
-            }
-            TTI_SFPADD(p_sfpu::LREG0, p_sfpu::LCONST_1, p_sfpu::LREG1, p_sfpu::LREG0, 0);
-            TTI_SFPADD(p_sfpu::LREG4, p_sfpu::LCONST_1, p_sfpu::LREG5, p_sfpu::LREG4, 0);
             TTI_SFPNOP;
-            TTI_SFPMOV(0, p_sfpu::LREG0, p_sfpu::LREG1, 0);
-            TTI_SFPMOV(0, p_sfpu::LREG4, p_sfpu::LREG5, 0);
-            for (uint32_t s = 0; s < 2; ++s) {
-                TTI_SFPSHFT2(0, p_sfpu::LREG1, p_sfpu::LREG1, 4);
-                TTI_SFPSHFT2(0, p_sfpu::LREG5, p_sfpu::LREG5, 4);
-            }
-            TTI_SFPADD(p_sfpu::LREG0, p_sfpu::LCONST_1, p_sfpu::LREG1, p_sfpu::LREG0, 0);
-            TTI_SFPADD(p_sfpu::LREG4, p_sfpu::LCONST_1, p_sfpu::LREG5, p_sfpu::LREG4, 0);
-            TTI_SFPNOP;
-            TTI_SFPMOV(0, p_sfpu::LREG0, p_sfpu::LREG1, 0);
-            TTI_SFPMOV(0, p_sfpu::LREG4, p_sfpu::LREG5, 0);
-            TTI_SFPSHFT2(0, p_sfpu::LREG1, p_sfpu::LREG1, 4);
-            TTI_SFPSHFT2(0, p_sfpu::LREG5, p_sfpu::LREG5, 4);
-            TTI_SFPADD(p_sfpu::LREG0, p_sfpu::LCONST_1, p_sfpu::LREG1, p_sfpu::LREG0, 0);
-            TTI_SFPADD(p_sfpu::LREG4, p_sfpu::LCONST_1, p_sfpu::LREG5, p_sfpu::LREG4, 0);
-            TTI_SFPNOP;
-            // Write all 4 column-slices (even/odd, left/right face).
-            TT_SFPSTORE(p_sfpu::LREG0, InstrModLoadStore::DEFAULT, PAIR_INIT_SFPU_AMOD, r0);
             TT_SFPSTORE(p_sfpu::LREG0, InstrModLoadStore::DEFAULT, PAIR_INIT_SFPU_AMOD, r0 + 2);
             TT_SFPSTORE(p_sfpu::LREG0, InstrModLoadStore::DEFAULT, PAIR_INIT_SFPU_AMOD, r0 + 16);
             TT_SFPSTORE(p_sfpu::LREG0, InstrModLoadStore::DEFAULT, PAIR_INIT_SFPU_AMOD, r0 + 18);
-            TT_SFPSTORE(p_sfpu::LREG4, InstrModLoadStore::DEFAULT, PAIR_INIT_SFPU_AMOD, r1);
             TT_SFPSTORE(p_sfpu::LREG4, InstrModLoadStore::DEFAULT, PAIR_INIT_SFPU_AMOD, r1 + 2);
             TT_SFPSTORE(p_sfpu::LREG4, InstrModLoadStore::DEFAULT, PAIR_INIT_SFPU_AMOD, r1 + 16);
             TT_SFPSTORE(p_sfpu::LREG4, InstrModLoadStore::DEFAULT, PAIR_INIT_SFPU_AMOD, r1 + 18);
