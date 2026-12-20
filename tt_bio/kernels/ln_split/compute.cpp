@@ -47,9 +47,12 @@ constexpr uint32_t cb_var = tt::CBIndex::c_19;
 constexpr uint32_t cb_rstd = tt::CBIndex::c_20;
 constexpr uint32_t cb_sig = tt::CBIndex::c_21;
 
+constexpr uint32_t cb_m = (G == 1) ? cb_p1 : cb_mean;
+constexpr uint32_t cb_v = (G == 1) ? cb_p2 : cb_var;
+
 struct LnCbs {
     static constexpr uint32_t Kt = KC, x = cb_x, gamma = cb_gamma, beta = cb_beta, scaler = cb_scaler, eps = cb_eps,
-        mean = cb_mean, var = cb_var, rstd = cb_rstd, xc = cb_xc, tmp = cb_tmp;
+        mean = cb_m, var = cb_v, rstd = cb_rstd, xc = cb_xc, tmp = cb_tmp;
 };
 
 // out = sum of the G tiles of `in` (popped), in fp32 DEST.
@@ -78,17 +81,17 @@ ALWI void sum_parts(uint32_t in, uint32_t out) {
 // xc = x - mean and tmp = xc^2, KC tiles each, two tiles a DEST acquire (four fp32 slots of a half-sync dest). The
 // subtraction runs twice per tile rather than an SFPU dest copy, which not every tt-metal here has.
 ALWI void center_and_square() {
-    reconfig_data_format(cb_x, cb_mean);
+    reconfig_data_format(cb_x, cb_m);
     pack_reconfig_data_format(cb_xc);
     cb_reserve_back(cb_xc, KC);
     cb_reserve_back(cb_tmp, KC);
     for (uint32_t i0 = 0; i0 < KC; i0 += 2) {
         const uint32_t n = KC - i0 < 2 ? KC - i0 : 2;
         tile_regs_acquire();
-        sub_bcast_cols_init_short(cb_x, cb_mean);
+        sub_bcast_cols_init_short(cb_x, cb_m);
         for (uint32_t j = 0; j < n; ++j) {
-            sub_tiles_bcast_cols(cb_x, cb_mean, i0 + j, 0, j);
-            sub_tiles_bcast_cols(cb_x, cb_mean, i0 + j, 0, 2 + j);
+            sub_tiles_bcast_cols(cb_x, cb_m, i0 + j, 0, j);
+            sub_tiles_bcast_cols(cb_x, cb_m, i0 + j, 0, 2 + j);
         }
         square_tile_init();
         for (uint32_t j = 0; j < n; ++j) square_tile(2 + j);
@@ -183,16 +186,16 @@ void kernel_main() {
     cb_wait_front(cb_eps, 1);
 #endif
 
-    ln_prologue::row_mean<LnCbs>(cb_x, cb_p1, false);         // partial sum / K
-    sum_parts(cb_parts1, cb_mean);                        // mean
-    cb_wait_front(cb_mean, 1);
+    ln_prologue::row_mean<LnCbs>(cb_x, cb_p1, false);         // partial sum / K (full mean if G == 1)
+    if constexpr (G > 1) sum_parts(cb_parts1, cb_mean);       // mean
+    cb_wait_front(cb_m, 1);
     center_and_square();
     cb_pop_front(cb_x, KC);
-    cb_pop_front(cb_mean, 1);
+    cb_pop_front(cb_m, 1);
     cb_wait_front(cb_xc, KC);
-    ln_prologue::row_mean<LnCbs>(cb_tmp, cb_p2, true);        // partial sum (x - mean)^2 / K
+    ln_prologue::row_mean<LnCbs>(cb_tmp, cb_p2, true);        // partial sum (x - mean)^2 / K (full var if G == 1)
     if constexpr (SIG_W && HAS_W) sigmoid_bf16_gamma();       // overlaps writer all-gather of cb_parts2
-    sum_parts(cb_parts2, cb_var);                         // biased variance
+    if constexpr (G > 1) sum_parts(cb_parts2, cb_var);        // biased variance
 #if defined(LN_FAST) && LN_FAST
     cb_wait_front(cb_eps, 1);
 #endif

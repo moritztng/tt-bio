@@ -56,12 +56,14 @@ void kernel_main() {
     const uint32_t s1 = get_semaphore(0), s2 = get_semaphore(1);
     auto* p1 = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(s1);
     auto* p2 = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(s2);
-    exchange(tt::CBIndex::c_12, tt::CBIndex::c_13, g, p1, s1, G - 1);
-    exchange(tt::CBIndex::c_15, tt::CBIndex::c_18, g, p2, s2, G - 1);
-    // Nothing reaches either semaphore after round 2, and the next launch of this cached program starts after every
-    // core of this one has finished, so both may be cleared here.
-    noc_semaphore_set(p1, 0);
-    noc_semaphore_set(p2, 0);
+    if constexpr (G > 1) {
+        exchange(tt::CBIndex::c_12, tt::CBIndex::c_13, g, p1, s1, G - 1);
+        exchange(tt::CBIndex::c_15, tt::CBIndex::c_18, g, p2, s2, G - 1);
+        // Nothing reaches either semaphore after round 2, and the next launch of this cached program starts after every
+        // core of this one has finished, so both may be cleared here.
+        noc_semaphore_set(p1, 0);
+        noc_semaphore_set(p2, 0);
+    }
 
     constexpr uint32_t out_cb = tt::CBIndex::c_2;
 #if defined(LN_FAST) && LN_FAST

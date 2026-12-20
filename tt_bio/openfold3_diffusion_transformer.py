@@ -275,7 +275,6 @@ class _DiTBlock(Module):
         `hoist` (dit_shoist): the stack's wide (sc, sb, gates); this block's columns are read in place."""
         if hoist:
             l1 = self.l1(a)
-            an = ttnn.layer_norm(a, epsilon=1e-5, compute_kernel_config=self.compute_kernel_config)
             if len(hoist) > 4:
                 idx_base, sb_base = hoist[4]
                 rel = (2 * (self.idx - idx_base) + i) * C_A
@@ -283,6 +282,14 @@ class _DiTBlock(Module):
             else:
                 x_off = z_off = (2 * self.idx + i) * C_A
             sig_cons = len(hoist) > 3 and bool(hoist[3])
+            if _T.lever("adaln_at") and not self._wormhole and self._act_dtype == ttnn.bfloat16:
+                from . import ln_split
+                out = ln_split.adaln(a, (hoist[0], z_off, C_A, None), (hoist[1], x_off, C_A, None),
+                                     epsilon=1e-5, sig_w=sig_cons, fast=True,
+                                     allow_g1=True, win_rows=int(hoist[0].shape[-2]), **l1)
+                if out is not None:
+                    return out
+            an = ttnn.layer_norm(a, epsilon=1e-5, compute_kernel_config=self.compute_kernel_config)
             out = addcmul_at(hoist[1], an, hoist[0], C_A, x_off=x_off, z_off=z_off, sig_z=sig_cons, **l1)
             if out is not None:
                 ttnn.deallocate(an)
