@@ -496,6 +496,21 @@ CONF_RM_STATS = [0]
 def _expectations_proj_dev(lg, vecs, ck):
     """[1,L,L,64] logits on the device -> unnormalized [1,L,L,K+1] projection on the device."""
     import ttnn
+    if os.environ.get("TT_BIO_ESMFOLD2_CONF_EXP_BF16", "0") == "1":
+        x = lg if lg.dtype == ttnn.bfloat16 else ttnn.typecast(lg, ttnn.bfloat16)
+        m = ttnn.max(x, dim=-1, keepdim=True)
+        d = ttnn.subtract(x, m)
+        ttnn.deallocate(m)
+        if x is not lg:
+            ttnn.deallocate(x)
+        e = ttnn.exp(d)
+        ttnn.deallocate(d)
+        vb = vecs if vecs.dtype == ttnn.bfloat16 else ttnn.typecast(vecs, ttnn.bfloat16)
+        pj = _pair_mm(e, vb, ck)
+        if vb is not vecs:
+            ttnn.deallocate(vb)
+        ttnn.deallocate(e)
+        return pj
     x = ttnn.typecast(lg, ttnn.float32)
     m = ttnn.max(x, dim=-1, keepdim=True)
     d = ttnn.subtract(x, m)
@@ -2470,25 +2485,30 @@ def _run_trunk_stage(model, features, *, num_loops=3, seed=0):
                 res_type.shape[0], res_type.shape[1], device=res_type.device
             )
 
-        ref_element_oh = F.one_hot(ref_element.long(), num_classes=MAX_ATOMIC_NUMBER).float()
-        ref_atom_name_chars_oh = F.one_hot(ref_atom_name_chars.long(), num_classes=CHAR_VOCAB_SIZE).float()
-        atm_mask_f = atm_mask.float()
-        ref_element_oh = ref_element_oh * atm_mask_f.unsqueeze(-1)
-        ref_atom_name_chars_oh = ref_atom_name_chars_oh * atm_mask_f.unsqueeze(-1).unsqueeze(-1)
+        ref_element_oh = features.get("_ref_element_oh")
+        ref_atom_name_chars_oh = features.get("_ref_atom_name_chars_oh")
+        if ref_element_oh is None or ref_atom_name_chars_oh is None:
+            ref_element_oh = F.one_hot(ref_element.long(), num_classes=MAX_ATOMIC_NUMBER).float()
+            ref_atom_name_chars_oh = F.one_hot(ref_atom_name_chars.long(), num_classes=CHAR_VOCAB_SIZE).float()
+            atm_mask_f = atm_mask.float()
+            ref_element_oh = ref_element_oh * atm_mask_f.unsqueeze(-1)
+            ref_atom_name_chars_oh = ref_atom_name_chars_oh * atm_mask_f.unsqueeze(-1).unsqueeze(-1)
         atom_to_token = atom_to_token * atm_mask.long()
 
-        x_inputs = model.inputs_embedder(
-            aatype=res_type_oh,
-            profile=profile.float(),
-            deletion_mean=deletion_mean.float(),
-            ref_pos=ref_pos,
-            atom_attention_mask=atm_mask,
-            ref_space_uid=ref_space_uid,
-            ref_charge=ref_charge,
-            ref_element=ref_element_oh,
-            ref_atom_name_chars=ref_atom_name_chars_oh,
-            atom_to_token=atom_to_token,
-        )
+        x_inputs = features.get("_x_inputs")
+        if x_inputs is None:
+            x_inputs = model.inputs_embedder(
+                aatype=res_type_oh,
+                profile=profile.float(),
+                deletion_mean=deletion_mean.float(),
+                ref_pos=ref_pos,
+                atom_attention_mask=atm_mask,
+                ref_space_uid=ref_space_uid,
+                ref_charge=ref_charge,
+                ref_element=ref_element_oh,
+                ref_atom_name_chars=ref_atom_name_chars_oh,
+                atom_to_token=atom_to_token,
+            )
         z_init, relative_position_encoding, token_bonds_encoding = model._pair_init(
             x_inputs, residue_index, asym_id, sym_id, entity_id, token_index, token_bonds
         )
@@ -2672,15 +2692,94 @@ def fold_many(model, items_spec, *, num_loops=3, num_sampling_steps=200, seeds=N
     dec_pool = ThreadPoolExecutor(n_w) if n_w > 1 else None
     try:
         with fold_scope(getattr(model, "_tt_fast", False)):
+            def _batch_inp_emb():
+                if os.environ.get("TT_BIO_ESMFOLD2_BATCH_INP_EMB", "1") == "0":
+                    return None
+                from tt_bio._vendor.esmfold2_hf.modeling_esmfold2 import (
+                    CHAR_VOCAB_SIZE, MAX_ATOMIC_NUMBER, NUM_RES_TYPES,
+                )
+                emb_items = []
+                for f, _ci in prepped:
+                    tok_m = f["token_attention_mask"]
+                    atm_m = f["atom_attention_mask"]
+                    rt = f["res_type"]
+                    if rt.dim() == 2:
+                        rt_oh = F.one_hot(rt.long(), num_classes=NUM_RES_TYPES).float() * tok_m.unsqueeze(-1).float()
+                    else:
+                        rt_oh = rt.float()
+                    msa = f.get("msa")
+                    if msa is not None:
+                        mp = F.one_hot(msa.long(), num_classes=NUM_RES_TYPES).float()
+                        mm = f.get("msa_attention_mask")
+                        if mm is not None:
+                            mf = mm.float().unsqueeze(-1)
+                            prof = (mp * mf).sum(dim=1) / mm.float().sum(dim=1).clamp(min=1).unsqueeze(-1)
+                        else:
+                            prof = mp.mean(dim=1)
+                    else:
+                        prof = rt_oh
+                    dm = f.get("deletion_mean")
+                    if dm is None:
+                        dm = torch.zeros(rt.shape[0], rt.shape[1], device=rt.device)
+                    amf = atm_m.float()
+                    re_oh = F.one_hot(f["ref_element"].long(), num_classes=MAX_ATOMIC_NUMBER).float() * amf.unsqueeze(-1)
+                    ra_oh = F.one_hot(f["ref_atom_name_chars"].long(), num_classes=CHAR_VOCAB_SIZE).float() * amf.unsqueeze(-1).unsqueeze(-1)
+                    a2t = f["atom_to_token"] * atm_m.long()
+                    emb_items.append((rt_oh, prof.float(), dm.float(), f["ref_pos"], atm_m,
+                                      f["ref_space_uid"], f["ref_charge"], re_oh, ra_oh, a2t))
+                lens_t = [int(it[0].shape[1]) for it in emb_items]
+                lens_a = [int(it[3].shape[1]) for it in emb_items]
+                max_lt, max_la = max(lens_t), max(lens_a)
+                if len(set(lens_t)) > 1:
+                    return None
+
+                def _cat_d1(idx, val=0):
+                    parts = []
+                    for it in emb_items:
+                        t = it[idx]
+                        pad_n = max_la - int(t.shape[1]) if idx >= 3 else max_lt - int(t.shape[1])
+                        if pad_n > 0:
+                            pads = [0] * (2 * (t.dim() - 1))
+                            pads[-1] = pad_n
+                            t = F.pad(t, tuple(pads), value=val)
+                        parts.append(t)
+                    return torch.cat(parts, dim=0)
+
+                with torch.no_grad():
+                    xs = model.inputs_embedder(
+                        aatype=_cat_d1(0),
+                        profile=_cat_d1(1),
+                        deletion_mean=_cat_d1(2),
+                        ref_pos=_cat_d1(3),
+                        atom_attention_mask=_cat_d1(4),
+                        ref_space_uid=_cat_d1(5),
+                        ref_charge=_cat_d1(6),
+                        ref_element=_cat_d1(7),
+                        ref_atom_name_chars=_cat_d1(8),
+                        atom_to_token=_cat_d1(9),
+                    )
+                return [
+                    {"_x_inputs": xs[i:i + 1, :lens_t[i]],
+                     "_ref_element_oh": emb_items[i][7],
+                     "_ref_atom_name_chars_oh": emb_items[i][8]}
+                    for i in range(B)
+                ]
+
             def _run_all():
                 trunks.clear()
                 hs_list = _batch_lm()
+                emb_list = _batch_inp_emb()
                 for i in range(B):
                     feats, _ci = prepped[i]
+                    upd = {}
                     if hs_list is not None:
-                        feats = dict(feats, lm_hidden_states=hs_list[i])
+                        upd["lm_hidden_states"] = hs_list[i]
+                    if emb_list is not None:
+                        upd.update(emb_list[i])
+                    if upd:
+                        feats = dict(feats, **upd)
                     trunks.append(_run_trunk_stage(model, feats, num_loops=num_loops, seed=seeds[i]))
-                del hs_list
+                del hs_list, emb_list
                 coords_list = model.structure_head.m.draw_many(
                     [t["item"] for t in trunks],
                     steps=int(num_sampling_steps),
