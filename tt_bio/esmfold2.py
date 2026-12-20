@@ -1184,7 +1184,11 @@ class SWAWindow:
         # finite, so a fully masked padding row stays finite; pre-scaled because the kernel scales the
         # mask with the scores (OpenFold3 _superset does the same)
         bias = win.clamp(min=-1e4) * head_dim ** 0.5
-        self.bias = upload(bias.unsqueeze(0).expand(heads, nb, nq, W).reshape(1, heads * nb, nq, W).contiguous())
+        _bt = bias.unsqueeze(0).expand(heads, nb, nq, W).reshape(1, heads * nb, nq, W).contiguous()
+        if lever("ef2_swa_bias_b8") and not is_wormhole():
+            self.bias = ttnn.from_torch(_bt.float(), dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, device=device)
+        else:
+            self.bias = upload(_bt)
         self.zero = ttnn.zeros((1, heads, self.lead, head_dim), dtype=_DTYPE, layout=ttnn.TILE_LAYOUT, device=device)
         self._batched = {}  # B -> (bias, zero) for B diffusion samples folded into the heads
         self._prebuilt = False
@@ -1339,7 +1343,7 @@ class SWAAttention(Module):
                 layout=ttnn.TILE_LAYOUT, device=self.device, dtype=self._wd)
         return self._qkvg_w
 
-    def __call__(self, x, cos, sin, attn_mask, valid=None):
+    def __call__(self, x, cos, sin, attn_mask, valid=None, res_x=None, res_gate=None):
         ck = self.compute_kernel_config
         lin = self._lin
         d = int(x.shape[-1])
@@ -1369,6 +1373,13 @@ class SWAAttention(Module):
                 q, kf, vf = fused_qkr
                 ctx = attn_mask.attend_framed(q, kf, vf, head_dim**-0.5)
                 ttnn.deallocate(q); ttnn.deallocate(kf); ttnn.deallocate(vf)
+                if (res_x is not None and res_gate is not None and valid is not None
+                        and lever("ef2_atom_out_res") and not is_wormhole()):
+                    from . import atom_out as _ao
+                    fused_out = _ao.atom_out_res(res_x, x, res_gate, valid, ctx, self.gate_w, self.out_w, ckc=ck)
+                    if fused_out is not None:
+                        ttnn.deallocate(ctx)
+                        return (fused_out, True)
                 ctx = self._merge_heads(ctx)
                 if valid is not None:
                     ctx = ttnn.multiply(ctx, valid)
@@ -1474,10 +1485,14 @@ class SWAAtomBlock(Module):
             self._mod_pre1 = want_pre1
 
         attn_in = self._modulate(x, ca, sa, pre1=want_pre1)
-        attn_out = self.attn(attn_in, cos, sin, attn_mask, valid)
+        attn_out = self.attn(attn_in, cos, sin, attn_mask, valid, res_x=x, res_gate=ga)
         ttnn.deallocate(attn_in)
-        x = ttnn.addcmul(x, ga, attn_out, value=1.0) if df else ttnn.add(x, ttnn.multiply(ga, attn_out))
-        ttnn.deallocate(attn_out)
+        if isinstance(attn_out, tuple):
+            ttnn.deallocate(x)
+            x = attn_out[0]
+        else:
+            x = ttnn.addcmul(x, ga, attn_out, value=1.0) if df else ttnn.add(x, ttnn.multiply(ga, attn_out))
+            ttnn.deallocate(attn_out)
 
         if want_pre1 and lever("ef2_atom_ffn_fused") and not is_wormhole():
             from . import atom_ffn as _affn
