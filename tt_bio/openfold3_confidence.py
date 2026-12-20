@@ -458,7 +458,8 @@ class OF3ConfidenceHead:
 
     def _forward_device_infer(self, si_input, si_trunk, zij_trunk, repr_x_pred,
                               max_atom_per_token_mask, use_zij_trunk_embedding=True,
-                              token_mask=None, shared=None, return_pair=False, bin_vectors=None):
+                              token_mask=None, shared=None, return_pair=False, bin_vectors=None,
+                              need_resolved=True):
         """Fast device-s inference path (lever `conf_dev_s`): runs all 4 confidence Pairformer
         blocks and heads on device (~145 ms at 512 tokens vs ~380 ms for host s-path), reuses
         resident trunk device tensors when provided in `shared`, projects pae/pde on device via
@@ -529,19 +530,15 @@ class OF3ConfidenceHead:
         # Atom heads (fp32 LN + fp32 linear, exact match to forward_device)
         s_ln_p = self._ln(s, "plddt", fp32=True)
         plddt_d = self._lin(s_ln_p, "plddt.linear.weight"); ttnn.deallocate(s_ln_p)
-        s_ln_r = self._ln(s, "experimentally_resolved", fp32=True)
-        res_d = self._lin(s_ln_r, "experimentally_resolved.linear.weight"); ttnn.deallocate(s_ln_r)
-        plddt_h = torch.Tensor(ttnn.to_torch(plddt_d)).float(); ttnn.deallocate(plddt_d)
-        res_h = torch.Tensor(ttnn.to_torch(res_d)).float(); ttnn.deallocate(res_d)
+        res_d = None
+        if need_resolved:
+            s_ln_r = self._ln(s, "experimentally_resolved", fp32=True)
+            res_d = self._lin(s_ln_r, "experimentally_resolved.linear.weight"); ttnn.deallocate(s_ln_r)
         if s.is_allocated() and s.buffer_address() != si_tr_d.buffer_address():
             ttnn.deallocate(s)
 
-        m = max_atom_per_token_mask.bool()
-        plddt_logits = plddt_h.reshape(N * _MAX_ATOMS_PER_TOKEN, 50)[m]
-        resolved_logits = res_h.reshape(N * _MAX_ATOMS_PER_TOKEN, 2)[m]
-
         # Pair heads (pae / pde, reduced on device in bf16 when bin_vectors provided;
-        # see `_ln` docstring: pair heads have absmax ~1.1e3 and do not need fp32 LN/softmax)
+        # enqueue all device projections before downloading so device runs without mid-head stalls)
         if bin_vectors is not None:
             bv_f = bin_vectors.float().contiguous()
             bv_key = (tuple(bv_f.shape), bv_f.numpy().tobytes())
@@ -556,7 +553,7 @@ class OF3ConfidenceHead:
                             ttnn.deallocate(old_t)
                     bv_cache.clear()
                 bv_cache[bv_key] = w_d
-            proj = {}
+            proj_d = {}
             for h in ("pae", "pde"):
                 zn = self._ln(z, h, fp32=False)
                 lg = self._lin(zn, h + ".linear.weight"); ttnn.deallocate(zn)
@@ -566,10 +563,20 @@ class OF3ConfidenceHead:
                 pr = ttnn.softmax(lg, dim=-1, numeric_stable=True,
                                    compute_kernel_config=self.compute_kernel_config)
                 ttnn.deallocate(lg)
-                pj = ttnn.matmul(pr, w_d, compute_kernel_config=self.compute_kernel_config)
+                proj_d[h] = ttnn.matmul(pr, w_d, compute_kernel_config=self.compute_kernel_config)
                 ttnn.deallocate(pr)
-                proj[h] = torch.Tensor(ttnn.to_torch(pj)).float().reshape(N, N, -1)
-                ttnn.deallocate(pj)
+            plddt_h = torch.Tensor(ttnn.to_torch(plddt_d)).float(); ttnn.deallocate(plddt_d)
+            res_h = (torch.Tensor(ttnn.to_torch(res_d)).float() if res_d is not None else None)
+            if res_d is not None:
+                ttnn.deallocate(res_d)
+            m = max_atom_per_token_mask.bool()
+            plddt_logits = plddt_h.reshape(N * _MAX_ATOMS_PER_TOKEN, 50)[m]
+            resolved_logits = (res_h.reshape(N * _MAX_ATOMS_PER_TOKEN, 2)[m]
+                               if res_h is not None else None)
+            proj = {}
+            for h in ("pae", "pde"):
+                proj[h] = torch.Tensor(ttnn.to_torch(proj_d[h])).float().reshape(N, N, -1)
+                ttnn.deallocate(proj_d[h])
             zij_conf = (torch.Tensor(ttnn.to_torch(z)).float().reshape(N, N, _C_Z)
                         if return_pair else None)
             ttnn.deallocate(z)
@@ -583,6 +590,15 @@ class OF3ConfidenceHead:
                 "distogram_logits": distogram_logits,
                 "si_conf": None, "zij_conf": zij_conf,
             }
+
+        plddt_h = torch.Tensor(ttnn.to_torch(plddt_d)).float(); ttnn.deallocate(plddt_d)
+        res_h = (torch.Tensor(ttnn.to_torch(res_d)).float() if res_d is not None else None)
+        if res_d is not None:
+            ttnn.deallocate(res_d)
+        m = max_atom_per_token_mask.bool()
+        plddt_logits = plddt_h.reshape(N * _MAX_ATOMS_PER_TOKEN, 50)[m]
+        resolved_logits = (res_h.reshape(N * _MAX_ATOMS_PER_TOKEN, 2)[m]
+                           if res_h is not None else None)
 
         z32 = ttnn.typecast(z, ttnn.float32)
         ln_pae = self._ln(z32, "pae", fp32=True)
@@ -610,7 +626,7 @@ class OF3ConfidenceHead:
     def forward(self, si_input, si_trunk, zij_trunk, repr_x_pred,
                 max_atom_per_token_mask, use_zij_trunk_embedding=True,
                 s_path=None, dtype=None, token_mask=None, single_mask=None, shared=None,
-                return_pair=False, bin_vectors=None):
+                return_pair=False, bin_vectors=None, need_resolved=True):
         """Confidence forward -> dict of head logits (host fp32) + the confidence
         Pairformer (si_conf, zij_conf).
 
@@ -651,7 +667,8 @@ class OF3ConfidenceHead:
             return self._forward_device_infer(
                 si_input, si_trunk, zij_trunk, repr_x_pred, max_atom_per_token_mask,
                 use_zij_trunk_embedding=use_zij_trunk_embedding, token_mask=token_mask,
-                shared=shared, return_pair=return_pair, bin_vectors=bin_vectors)
+                shared=shared, return_pair=return_pair, bin_vectors=bin_vectors,
+                need_resolved=need_resolved)
         if (s_path or _S_PATH_DEFAULT) == "device":
             to_dev = lambda x, dt=ttnn.bfloat16: ttnn.from_torch(
                 x.float().unsqueeze(0), layout=ttnn.TILE_LAYOUT, device=self.dev, dtype=dt)
