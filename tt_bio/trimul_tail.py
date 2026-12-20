@@ -2972,11 +2972,11 @@ def _build_t1(x, ln_w, ln_b, wpT, wgT, wgo, outs, grid, ckc, mask, eps, il, nb, 
         defines=abl + xout + pre + sp + st + ([("T1FGATE", "1")] if fg else [])
         + ([("LN_BLK", str(t1_lnb))] if t1_lnb != 1 else [])
         + ([("LN_FAST_MEAN", "1"), ("LN_FAST_VAR", "1")] if (T1_LN_FAST and not t1_lnf) else [])
-        + ([("LN_FIDELITY", "MathFidelity::HiFi4")] if (T1_LOFI or T1_HIFI2) else []), runtime_args=cp,
+        + ([("LN_FIDELITY", "MathFidelity::HiFi4")] if (T1_LOFI or T1_HIFI2 or fid == ttnn.MathFidelity.LoFi) else []), runtime_args=cp,
         # fp32 DEST always, as T2: the LayerNorm statistics live in fp32 CBs. The fidelity stays
         # the caller's, so the projections run as the incumbent in-projection runs them.
         config=ttnn.ComputeConfigDescriptor(
-            math_fidelity=(ttnn.MathFidelity.LoFi if T1_LOFI else ttnn.MathFidelity.HiFi2 if T1_HIFI2 else fid),
+            math_fidelity=(ttnn.MathFidelity.LoFi if (T1_LOFI or fid == ttnn.MathFidelity.LoFi) else ttnn.MathFidelity.HiFi2 if T1_HIFI2 else fid),
             math_approx_mode=approx, fp32_dest_acc_en=True,
             dst_full_sync_en=full))
     bf, f32 = t1_cb_plan(kt, ct2, ntg, "gather" if gm else mask is not None, nb=nb, il=il, w8=w8, split=split, b8=b8, fg=fg, ng=ng, qn=qn,
