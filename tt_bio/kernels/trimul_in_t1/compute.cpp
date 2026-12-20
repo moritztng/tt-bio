@@ -204,8 +204,11 @@ ALWI void or_layer_norm_row(uint32_t il) {
         for (uint32_t j = 0; j < n; ++j) copy_tile(cb_x, i0 + j, j);
         reconfig_data_format(cb_pi, cb_pj);
         mul_bcast_rows_init_short(cb_pi, cb_pj);
+        MATH((llk_math_eltwise_binary_init_with_operands<ELWMUL, BroadcastType::ROW, MathFidelity::HiFi4>(
+            cb_pi, cb_pj, 1)));
         t1or_elwmul_bcast_row_acc_init<MathFidelity::HiFi4>();
-        for (uint32_t j = 0; j < n; ++j) mul_tiles_bcast_rows(cb_pi, cb_pj, i0 + j, i0 + j, j);
+        for (uint32_t j = 0; j < n; ++j)
+            ln_prologue::mul<BroadcastType::ROW, MathFidelity::HiFi4>(cb_pi, cb_pj, i0 + j, i0 + j, j);
 #if !T1OR_BFP8
         MATH((llk_math_eltwise_unary_sfpu_init<SfpuType::bitwise_and, false>()));
         for (uint32_t j = 0; j < n; ++j) {
