@@ -474,7 +474,7 @@ class AttentionPairBias(Module):
             qkv_w, qkv_b, g_w = self._folded()
             qkv_raw = g_pre = None
             _m_tot = 1
-            for _d in x.padded_shape[:-1]:
+            for _d in list(x.padded_shape)[:-1]:
                 _m_tot *= int(_d)
             # qkvg_104 writes DRAM when m_chunks > 1 (B >= 2 at L=512); only gate on output L1 at m_chunks == 1.
             _qkvg_ok = (_m_tot > 512) or _l1_fits(
