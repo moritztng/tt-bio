@@ -97,3 +97,38 @@ def test_plan_whole_ch_fits_small_shapes_and_declines_512():
     # 512 tokens (16x16, 256 tiles/ch > 64): declines cleanly so standard / res_a serves
     assert bmm_res._plan_whole_ch(16, 16, 16, b8, b8, b8, False) is None
 
+
+def test_bh_dram_lever_is_opt_in_and_plans_fit():
+    from types import SimpleNamespace
+    from tt_bio.rfd4 import trunk as R
+
+    assert "trimul_bres_bh_dram" in tenstorrent.LEVERS
+    assert "trimul_bres_bh_dram" in tenstorrent.UNGRADED_LEVERS
+    assert "trimul_bres_bh_dram" in R.TRAIN_DROPS
+    for s in (tenstorrent.NORMAL_LEVERS, tenstorrent.FAST_LEVERS,
+              R.NORMAL_LEVERS, R.FAST_LEVERS,
+              R.BH_NORMAL_LEVERS, R.BH_FAST_LEVERS,
+              R.WH_NORMAL_LEVERS, R.WH_FAST_LEVERS):
+        assert "trimul_bres_bh_dram" not in s
+
+    # Module-level DRAM switches default off / neutral.
+    assert bmm_res.FORCE_RES_A is False
+    assert bmm_res.DRAM_TAIL_SPLIT == 1
+    assert bmm_res.ROW_ROT is False
+    assert bmm_res.A_BULK is False
+    assert bmm_res.DRAM_B_PACE == 0
+
+    b8 = bmm_res.MG.tile_bytes(ttnn.bfloat8_b)
+    for ta in (False, True):
+        assert bmm_res._plan(16, 16, b8, b8, out_bytes=b8, transpose_a=ta, a_depth=16, split=False) == (1, 2)
+        for bd in (2, 4, 8, 16):
+            plan = bmm_res._plan_res_a(16, 16, b8, b8, b8, ta, bmm_res.L1_BUDGET, b_depth=bd)
+            assert plan is not None and plan[3] <= bmm_res.L1_BUDGET
+
+    mk = lambda shape, dt=ttnn.bfloat8_b: SimpleNamespace(shape=shape, dtype=dt)
+    kw512 = bmm_res.dram_kwargs(mk((4, 256, 512, 512)), mk((4, 256, 512, 512)))
+    assert kw512["tail_split"] == 2 and kw512["a_depth"] == 16 and kw512["a_bulk"] is True and kw512["row_rot"] is True
+    for other in (mk((32, 256, 256, 256)), mk((128, 256, 128, 128)), mk((4, 256, 512, 512), ttnn.bfloat16)):
+        assert bmm_res.dram_kwargs(other, other) == {"tail_split": 1, "res_a": False}
+
+
