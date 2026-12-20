@@ -6,6 +6,22 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
 ## [Unreleased]
 
 ### Added
+- **Opt-in Wormhole `trimul_t2pk` levers for RFD4** (`TT_BIO_LEVERS=+t2_ln_nogb,+t2_retile_batch,+t2_sbw4`, plus
+  `+t2_lofi`; all four off by default and listed in `TRAIN_DROPS`). `t2_ln_nogb` folds zero-bias `norm_out.weight`
+  into `p_out.weight` in float64 on the host and drops `cb_gamma`/`cb_beta` (`32,768 B/core`) and Phase 4
+  multiply/add while preserving `c_17` size when `T2STATS=1`. `t2_retile_batch` batches `retile_unit()` CB
+  handshakes per 32-tile `ct` with 4-tile DST tilize acquires and preserves packer SiLU init for
+  `trimul_t2_psig`. `t2_sbw4` enables `SBW=4` for `(kt, nt) == (8, 12)` when `ln_fused != 0`. `t2_lofi` switches
+  the T2 projection GEMM to `LoFi` but is kept opt-in only because it loses to `HiFi4` once `t2_ln_nogb` is on
+  (`4.8395` vs `4.8266 ms`, `rel_rms_fp64 0.017206` vs `0.011961`). On `.108` (`352 b4 bfp8`, `AICLK 1000 MHz`),
+  `trimul_t2pk` drops from `5.5628` to `4.8266 ms` (`-0.7362 ms`, `rel_rms_fp64 0.011961` vs `0.012036`); on
+  `bf16 z`, `t2_ln_nogb` regressed `+0.5688 ms` (`5.9099 -> 6.4787 ms`), so keep it off non-`mask_at_mix_z8` shapes
+  until investigated. On `.108` chip 9 (`336 b4`, `AICLK 1000 MHz` median), 3-pair alternating ABBA drops
+  `design_s` from `12.9693` to `12.5312 s/design` (`-0.4380 s/design`, `1.0350x`; digests identical per arm across
+  all 3 pairs). Official `n=32` binder grade passes for whole complex (Rg KS `p=0.9696`, `+0.3644 A`, CA RMSD
+  `2.184 A` vs `19.572 A` floor, `32/32` under) and chain B (Rg KS `p=0.8381`, `+0.0288 A`, CA RMSD `2.520 A` vs
+  `17.651 A` floor, `32/32` under; `158/158` CIFs finite, `32/32` unique/arm; grade-arm `13.0006 -> 12.5548 s/d`).
+  ([details](docs/tuning-flags.md#tt_bio_levers)).
 - **Opt-in fused token-track block levers for RFD4** (`TT_BIO_LEVERS=+tok_out_mm_gres,+tok_adaln_node_norm,+tok_fc_mm_gate`,
   off by default). Merges gated-residual epilogues into the attention and transition output matmuls, folds the
   attention `node_norm` into the preceding adaLN program, and runs the transition's first matmul and SwiGLU gate
