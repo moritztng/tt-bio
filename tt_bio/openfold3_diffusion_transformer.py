@@ -355,7 +355,7 @@ class _DiTBlock(Module):
         else:
             o = lin(o2, self.w_o)
             ttnn.deallocate(o2)
-            a2 = addcmul_at(a, o, hoist[2], C_A, z_off=2 * idx_rel * C_A, **l1) if hoist else None
+            a2 = addcmul_at(a, o, hoist[2], C_A, z_off=2 * idx_rel * C_A, sig_z=sig_cons, **l1) if hoist else None
             if a2 is None:
                 og = lin(s, self.w_ada_out, bias=self.b_ada_out, activation="sigmoid")
                 a2 = ttnn.addcmul(a, o, og, value=1.0)
@@ -400,7 +400,7 @@ class _DiTBlock(Module):
         out = lin(bb, self.w_lout)
         ttnn.deallocate(bb)
         if hoist and tok_ones:
-            a2 = addcmul_at(a, out, hoist[2], C_A, z_off=(2 * idx_rel + 1) * C_A, **l1)
+            a2 = addcmul_at(a, out, hoist[2], C_A, z_off=(2 * idx_rel + 1) * C_A, sig_z=sig_cons, **l1)
             if a2 is not None:
                 ttnn.deallocate(out)
                 return a2
@@ -929,7 +929,7 @@ class OF3DiffusionTransformer(Module):
         if kb <= 0 or kt % kb != 0:
             kb = next((k for k in (4, 6, 2, 1) if kt % k == 0), 1)
         g_env = int(os.environ.get("TT_BIO_OF3_COND_G", "0"))
-        cands = (g_env,) if g_env > 0 else ((2, 1) if mt >= 64 else (4, 2, 1))
+        cands = (g_env,) if g_env > 0 else ((1,) if mt >= 64 else (2, 1))
         pm = mt // gy_use
         for g in cands:
             if g <= 0 or self.n_blocks % g != 0:
