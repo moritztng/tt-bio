@@ -126,8 +126,16 @@ def test_bh_dram_lever_is_opt_in_and_plans_fit():
             assert plan is not None and plan[3] <= bmm_res.L1_BUDGET
 
     mk = lambda shape, dt=ttnn.bfloat8_b: SimpleNamespace(shape=shape, dtype=dt)
-    kw512 = bmm_res.dram_kwargs(mk((4, 256, 512, 512)), mk((4, 256, 512, 512)))
-    assert kw512["tail_split"] == 2 and kw512["a_depth"] == 16 and kw512["a_bulk"] is True and kw512["row_rot"] is True
+    kw_out = bmm_res.dram_kwargs(mk((4, 256, 512, 512)), mk((4, 256, 512, 512)), False, True)
+    kw_in = bmm_res.dram_kwargs(mk((4, 256, 512, 512)), mk((4, 256, 512, 512)), True, False)
+    assert kw_out["b_split_cols"] == 4 and kw_out["tail_split"] == 2 and kw_out["b_pace"] == 96
+    assert kw_in["b_split_cols"] == 8 and kw_in["tail_split"] == 2 and kw_in["a_depth"] == 32 and kw_in["a_bulk"] is True
+    assert kw_in["b_pace"] == 32 and kw_in["a_pace"] == 64
+    b16 = bmm_res.MG.tile_bytes(ttnn.bfloat16)
+    for ta, kw in ((False, kw_out), (True, kw_in)):
+        need = (2 * 16 * 16 * b8 + kw["a_depth"] * 16 * b8
+                + (16 * b16 if ta else 0) + 2 * 16 * b8)
+        assert need <= bmm_res.L1_BUDGET
     for other in (mk((32, 256, 256, 256)), mk((128, 256, 128, 128)), mk((4, 256, 512, 512), ttnn.bfloat16)):
         assert bmm_res.dram_kwargs(other, other) == {"tail_split": 1, "res_a": False}
 

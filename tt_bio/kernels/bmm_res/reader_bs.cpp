@@ -1,0 +1,156 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+//
+// SPDX-License-Identifier: Apache-2.0
+
+// bmm_res balanced-NOC split-B reader (BRISC/NOC 0): loads columns [0, NB0) of b[c] into cb_b0 (c_1)
+// and streams a[c] into cb_a (c_0) / cb_a_raw (c_2 when TA). Writer (NCRISC/NOC 1) loads columns [NB0, NT)
+// of b[c] into cb_b1 (c_3) while draining out[c], balancing DRAM traffic across both NOCs.
+#include "api/dataflow/dataflow_api.h"
+
+void kernel_main() {
+    const uint32_t a_addr = get_common_arg_val<uint32_t>(0);
+    const uint32_t b_addr = get_common_arg_val<uint32_t>(1);
+    const uint32_t first = get_arg_val<uint32_t>(0);
+    const uint32_t count = get_arg_val<uint32_t>(1);
+    const uint32_t tail_u = get_arg_val<uint32_t>(2);
+    const uint32_t tail_r0 = get_arg_val<uint32_t>(3);
+    const uint32_t tail_rc = get_arg_val<uint32_t>(4);
+    constexpr uint32_t MT = get_compile_time_arg_val(0);
+    constexpr uint32_t KT = get_compile_time_arg_val(1);
+    constexpr uint32_t NT = get_compile_time_arg_val(2);
+    constexpr bool TA = get_compile_time_arg_val(3);
+    constexpr bool TB = get_compile_time_arg_val(4);
+    constexpr uint32_t NB0 = get_compile_time_arg_val(5);
+    constexpr uint32_t cb_a = TA ? 2 : 0, cb_b0 = 1;
+    constexpr auto a_args = TensorAccessorArgs<6>();
+    constexpr auto b_args = TensorAccessorArgs<a_args.next_compile_time_args_offset()>();
+    const auto sa = TensorAccessor(a_args, a_addr);
+    const auto sb = TensorAccessor(b_args, b_addr);
+    const uint32_t ta = get_tile_size(cb_a), tb = get_tile_size(cb_b0);
+    constexpr uint32_t B0_TILES = KT * NB0;
+
+    auto load_b0 = [&](uint32_t u) {
+        if constexpr (NB0 > 0) {
+            const uint32_t c = u;
+            const uint32_t rot = c & 7;
+            cb_reserve_back(cb_b0, B0_TILES);
+            const uint32_t w0 = get_write_ptr(cb_b0);
+#ifndef BRES_NO_B
+#if defined(BRES_B_PACE) && BRES_B_PACE > 0
+            uint32_t issued = 0;
+#endif
+            if constexpr (TB) {
+                const uint32_t rn = rot % NB0;
+                for (uint32_t ni = 0; ni < NB0; ++ni) {
+                    const uint32_t n = ni + rn < NB0 ? ni + rn : ni + rn - NB0;
+                    for (uint32_t k = 0; k < KT; ++k) {
+                        noc_async_read_page(c * KT * NT + n * KT + k, sb, w0 + (k * NB0 + n) * tb);
+#if defined(BRES_B_PACE) && BRES_B_PACE > 0
+                        if (++issued == BRES_B_PACE) {
+                            noc_async_read_barrier();
+                            issued = 0;
+                        }
+#endif
+                    }
+                }
+            } else {
+                const uint32_t rk = rot % KT;
+                for (uint32_t ki = 0; ki < KT; ++ki) {
+                    const uint32_t k = ki + rk < KT ? ki + rk : ki + rk - KT;
+                    for (uint32_t n = 0; n < NB0; ++n) {
+                        noc_async_read_page(c * KT * NT + k * NT + n, sb, w0 + (k * NB0 + n) * tb);
+#if defined(BRES_B_PACE) && BRES_B_PACE > 0
+                        if (++issued == BRES_B_PACE) {
+                            noc_async_read_barrier();
+                            issued = 0;
+                        }
+#endif
+                    }
+                }
+            }
+#endif
+            noc_async_read_barrier();
+            cb_push_back(cb_b0, B0_TILES);
+        }
+    };
+
+    auto load_a = [&](uint32_t u, uint32_t r0, uint32_t rc) {
+        const uint32_t c = u;
+        const uint32_t rot = c & 7;
+#ifdef BRES_ROW_ROT
+        const uint32_t r_rot = rot % rc;
+#endif
+        auto row_at = [&](uint32_t ri) -> uint32_t {
+#ifdef BRES_ROW_ROT
+            const uint32_t off = ri + r_rot < rc ? ri + r_rot : ri + r_rot - rc;
+            return r0 + off;
+#else
+            return r0 + ri;
+#endif
+        };
+#ifdef BRES_A_BULK
+        const uint32_t a_tiles = rc * KT;
+        cb_reserve_back(cb_a, a_tiles);
+        const uint32_t w0 = get_write_ptr(cb_a);
+#ifndef BRES_NO_A
+#if defined(BRES_A_PACE) && BRES_A_PACE > 0
+        uint32_t a_issued = 0;
+#endif
+        const uint32_t rk = rot % KT;
+        if constexpr (TA) {
+            for (uint32_t ki = 0; ki < KT; ++ki) {
+                const uint32_t k = ki + rk < KT ? ki + rk : ki + rk - KT;
+                for (uint32_t ri = 0; ri < rc; ++ri) {
+                    const uint32_t r = row_at(ri);
+                    noc_async_read_page(c * MT * KT + k * MT + r, sa, w0 + (ri * KT + k) * ta);
+#if defined(BRES_A_PACE) && BRES_A_PACE > 0
+                    if (++a_issued == BRES_A_PACE) {
+                        noc_async_read_barrier();
+                        a_issued = 0;
+                    }
+#endif
+                }
+            }
+        } else {
+            for (uint32_t ri = 0; ri < rc; ++ri) {
+                const uint32_t r = row_at(ri);
+                for (uint32_t ki = 0; ki < KT; ++ki) {
+                    const uint32_t k = ki + rk < KT ? ki + rk : ki + rk - KT;
+                    noc_async_read_page(c * MT * KT + r * KT + k, sa, w0 + (ri * KT + k) * ta);
+#if defined(BRES_A_PACE) && BRES_A_PACE > 0
+                    if (++a_issued == BRES_A_PACE) {
+                        noc_async_read_barrier();
+                        a_issued = 0;
+                    }
+#endif
+                }
+            }
+        }
+#endif
+        noc_async_read_barrier();
+        cb_push_back(cb_a, a_tiles);
+#else
+        for (uint32_t ri = 0; ri < rc; ++ri) {
+            const uint32_t r = row_at(ri);
+            cb_reserve_back(cb_a, KT);
+            uint32_t w = get_write_ptr(cb_a);
+#ifndef BRES_NO_A
+            for (uint32_t k = 0; k < KT; ++k, w += ta) {
+                noc_async_read_page(c * MT * KT + (TA ? k * MT + r : r * KT + k), sa, w);
+            }
+#endif
+            noc_async_read_barrier();
+            cb_push_back(cb_a, KT);
+        }
+#endif
+    };
+
+    for (uint32_t u = first; u < first + count; ++u) {
+        load_b0(u);
+        load_a(u, 0, MT);
+    }
+    if (tail_rc > 0) {
+        load_b0(tail_u);
+        load_a(tail_u, tail_r0, tail_rc);
+    }
+}
