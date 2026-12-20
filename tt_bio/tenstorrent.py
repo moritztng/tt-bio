@@ -3618,12 +3618,18 @@ def dit_gres_mm(x, w, gate, resid, ckc, k1, memory_config=None):
     # On Blackhole 12x10, transpose=True (4,4,3,1,3) leaves 24 of 120 cores idle on N=24 (8 of 10 along N).
     # For mt in [100, 130] (e.g. B=8 S=512 -> mt=128), transpose=False (13,4,2,1,2) activates all 120/120
     # cores in 1 M-block with identical K-reduction order (bit-exact, -8% to -11%).
-    bh_120 = (not is_wormhole() and k1 and lever("dit_gres_n3") and not lever("dit_lean")
-              and (kt, nt) in ((32, 24), (48, 24)) and COMPUTE_GRID_MAIN == (12, 10) and 100 <= mt <= 130)
+    bh_120_ok = (not is_wormhole() and k1 and lever("dit_gres_n3") and not lever("dit_lean")
+                 and (kt, nt) in ((32, 24), (48, 24)) and COMPUTE_GRID_MAIN == (12, 10))
+    bh_120 = bh_120_ok and 101 <= mt <= 130
+    # For mt in [90, 100] (e.g. B=6 S=512 -> mt=96), transpose=False maps N=24 across 12 cols (2 tiles/core, 0% pad)
+    # and M=96 across 10 rows (10 tiles/core), activating all 120/120 cores in 1 wave (20 tiles/core vs 24 in 2 waves).
+    bh_b6 = bh_120_ok and 90 <= mt <= 100
+    # For mt in [150, 165] (B=10 S=512 -> mt=160) and [180, 200] (B=12 -> mt=192), 120/120 cores in 2 M-blocks.
+    bh_b10 = bh_120_ok and 150 <= mt <= 165
+    bh_b12 = bh_120_ok and 180 <= mt <= 200
     # For mt in [56, 72] (e.g. B=4 S=512 -> mt=64), (4,4,3,1,3) needs 16*8=128 blocks (2 waves on 120 cores).
     # (4,4,4,1,4) uses 16*6=96 blocks (1 wave, K_block=4 fp32 DST, bit-exact; -70 ms/fold MED at B=4).
-    bh_b4 = (not is_wormhole() and k1 and lever("dit_gres_n3") and not lever("dit_lean")
-             and (kt, nt) in ((32, 24), (48, 24)) and COMPUTE_GRID_MAIN == (12, 10) and 56 <= mt <= 72)
+    bh_b4 = bh_120_ok and 56 <= mt <= 72
     # 96-core (8x12) zero-RTA multicast gated-residual linear: 12 N-cols (N_block=2) x 8 M-rows (M_block=2),
     # bit-exact with mm_gres (same K_block=4, fp32-DST, exact bf16 SFPU sigmoid when sig_gate=True).
     if (not is_wormhole() and k1 and lever("dit_gres_96") and lever("dit_gres_n3") and not lever("dit_lean")
@@ -3645,6 +3651,8 @@ def dit_gres_mm(x, w, gate, resid, ckc, k1, memory_config=None):
              and (kt, nt) in ((32, 24), (48, 24)) and mt == 16
              and COMPUTE_GRID_MAIN[0] >= 8 and COMPUTE_GRID_MAIN[1] >= 8)
     blk = ((13, 4, 2, 1, 2) if bh_120 else
+           (10, 4, 2, 1, 2) if (bh_b6 or bh_b12) else
+           (8, 4, 2, 1, 2) if bh_b10 else
            (4, 4, 4, 1, 4) if bh_b4 else
            (2, 4, 3, 1, 3) if bh_m2 else
            (_DIT_GRES_MM.get((bool(k1), kt, nt)) if is_wormhole() else (
@@ -3658,7 +3666,7 @@ def dit_gres_mm(x, w, gate, resid, ckc, k1, memory_config=None):
     try:
         out = mm_gres.matmul_gate_add(x, w, None, tuple(gate) if isinstance(gate, _ColWin) else gate, resid, blk,
                                       grid, ckc, memory_config=memory_config or ttnn.DRAM_MEMORY_CONFIG,
-                                      transpose=not bh_120, sig_gate=isinstance(gate, _SigColWin))
+                                      transpose=not (bh_120 or bh_b6 or bh_b10 or bh_b12), sig_gate=isinstance(gate, _SigColWin))
     except RuntimeError:   # a block the program cannot place at this shape: today's path serves it
         out = None
     DIT_GRES_STATS[0 if out is not None else 1] += 1
