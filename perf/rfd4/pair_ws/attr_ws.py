@@ -180,9 +180,10 @@ def make_w_mixed(w, dev, w1_dt, w2_dt, folded=True):
         w1_64 = w1.double()
         w1 = (ln_w.reshape(-1, 1) * w1_64).float()
         b1 = (ln_b @ w1_64 + b1.double()).float()
-    if w2_dt == ttnn.float16:
+    if w2_dt == ttnn.bfloat16:
         max_w2 = float(w2.abs().max())
-        assert max_w2 <= 32752.0, f"W2 exceeds fp16 guard: {max_w2}"
+        # Record max |W2| vs fp16 guard (32752.0); ttnn has no IEEE float16 DataType.
+        print(f"W2 dtype={w2_dt} max_abs={max_w2:.4f} (<=32752 fp16 guard: {max_w2 <= 32752.0})", flush=True)
     up = lambda t, d=ttnn.bfloat16: ttnn.from_torch(t.contiguous(), dtype=d, layout=ttnn.TILE_LAYOUT, device=dev)  # noqa: E731
     return up(w1, w1_dt), up(b1.reshape(1, -1).expand(32, -1)), up(w2, w2_dt), up(b2.reshape(1, -1).expand(32, -1))
 
@@ -265,14 +266,11 @@ def main():
                 ("lofi_loboth", lambda z: run_cfg(z, w_fold, ln, wt, lofi, d_lofi_loboth, use_pb=True, use_res32=False), True),
             ], a.rounds, a.inner)
         else:
-            w_f16 = make_w_mixed(w, dev, ttnn.bfloat8_b, ttnn.float16, folded=True)
             w_bf16 = make_w_mixed(w, dev, ttnn.bfloat8_b, ttnn.bfloat16, folded=True)
             d_nopb = tuple(kv for kv in d_lofi if kv[0] not in ("WS_PB_SQ1", "WS_PB_FID"))
             w2_arms = [
                 ("nopb_b8_b8_lofi", lambda z: run_cfg(z, w_fold, ln, wt, lofi, d_nopb, use_pb=False, use_res32=False), False),
                 ("nopb_b8_b8_hifi2", lambda z: run_cfg(z, w_fold, ln, wt, h2, d_nopb, use_pb=False, use_res32=False), False),
-                ("nopb_b8_f16_lofi", lambda z: run_cfg(z, w_f16, ln, wt, lofi, d_nopb, use_pb=False, use_res32=False), False),
-                ("nopb_b8_f16_hifi2", lambda z: run_cfg(z, w_f16, ln, wt, h2, d_nopb, use_pb=False, use_res32=False), False),
                 ("nopb_b8_bf16_lofi", lambda z: run_cfg(z, w_bf16, ln, wt, lofi, d_nopb, use_pb=False, use_res32=False), False),
                 ("nopb_b8_bf16_hifi2", lambda z: run_cfg(z, w_bf16, ln, wt, h2, d_nopb, use_pb=False, use_res32=False), False),
             ]
