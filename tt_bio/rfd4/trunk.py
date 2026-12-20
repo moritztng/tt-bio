@@ -2017,7 +2017,7 @@ TRAIN_DROPS = frozenset({"dit_sigf32", "pair_bf16z", "tok_recycle_mm", "tok_w8",
                          "trimul_t1_lofi", "t1_ln_nogb", "trimul_t1_xn8",
                          "trimul_t1_wpair", "trimul_t1_gwrp4", "rfd4_pair_init",
                          "trimul_t2pk", "trimul_t2_psig", "trimul_ln_fused", "trimul_t1b8_near",
-                         "t2_ln_nogb", "t2_lofi", "t2_retile_batch",
+                         "t2_ln_nogb", "t2_lofi", "t2_retile_batch", "t2_sbw4",
                          "tok_rms_adaln_packed", "tok_min_mm_f16", "tok_mm2d",
                          "tok_out_mm_gres", "tok_adaln_node_norm", "tok_fc_mm_gate"})
 
