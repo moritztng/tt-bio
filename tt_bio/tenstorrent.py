@@ -17886,7 +17886,12 @@ class PairformerLayer(Module):
                 z = self.triangle_attention_start(z, attn_mask_start, add_to_input=True, zt=zt)
                 _layer_tap("tatt_start", z)
                 if z.dtype == ttnn.bfloat8_b:
-                    z16 = ttnn.typecast(z, ttnn.bfloat16)
+                    if zt and len(zt) > 1 and zt[1] == "zt_only" and zt[0].dtype == ttnn.bfloat16:
+                        z16 = ttnn.allocate_tensor_on_device(
+                            ttnn.Shape(list(z.shape)), ttnn.bfloat16, ttnn.TILE_LAYOUT,
+                            z.device(), ttnn.DRAM_MEMORY_CONFIG)
+                    else:
+                        z16 = ttnn.typecast(z, ttnn.bfloat16)
                     ttnn.deallocate(z)
                     z16 = self.triangle_attention_end(z16, attn_mask_end, add_to_input=True, zt=zt)
                     z = ttnn.typecast(z16, ttnn.bfloat8_b)
