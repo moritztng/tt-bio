@@ -1,0 +1,113 @@
+"""Card-free unit tests for rfn-wh-t2 levers (`t2_ln_nogb`, `t2_lofi`, `t2_retile_batch`)."""
+import pathlib
+
+import pytest
+import torch
+
+from tt_bio import tenstorrent as T, trimul_tail as TT
+from tt_bio.rfd4 import trunk as R
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+NEW_LEVERS = ("t2_ln_nogb", "t2_lofi", "t2_retile_batch", "t2_sbw4")
+
+
+def test_wh_t2_levers_opt_in_and_isolated():
+    for name in NEW_LEVERS:
+        assert name in T.LEVERS
+        assert name in T.UNGRADED_LEVERS
+        assert name in R.TRAIN_DROPS
+        assert name not in T.NORMAL_LEVERS
+        assert name not in T.FAST_LEVERS
+        assert name not in R.NORMAL_LEVERS
+        assert name not in R.FAST_LEVERS
+        assert name not in R.WH_NORMAL_LEVERS
+        assert name not in R.WH_FAST_LEVERS
+
+
+def test_t2_host_weights_fold_gamma_exact_fp64():
+    gen = torch.Generator().manual_seed(7)
+    K, N = 256, 384
+    wp = torch.randn(K, N, generator=gen, dtype=torch.bfloat16)
+    gamma = (1.1 + 0.5 * torch.randn(K, generator=gen)).to(torch.bfloat16)
+    xn = torch.randn(2, 16, K, generator=gen, dtype=torch.bfloat16)
+
+    wf = TT.t2_host_weights(wp, gamma)
+    assert tuple(wf.shape) == (K, N)
+    assert wf.dtype == torch.float32
+
+    ref = (xn.double() * gamma.double().view(1, 1, K)) @ wp.double()
+    got = xn.double() @ wf.double()
+    rel = float((got - ref).pow(2).mean().sqrt() / ref.pow(2).mean().sqrt())
+    assert rel < 1e-6
+
+
+def test_t2_lofi_wh_opt_in_does_not_weaken_lofi_allowed(monkeypatch):
+    ttnn = pytest.importorskip("ttnn")
+    monkeypatch.setattr(T, "is_wormhole", lambda: True)
+    monkeypatch.setattr(TT, "T2_LOFI", False)
+    monkeypatch.setattr(TT, "T2_LOFI_WH", False)
+    monkeypatch.setattr(TT, "T2_HIFI2", False)
+    assert T.lofi_allowed() is False
+    with T.lever_scope(frozenset({"trimul_t2_lofi"})):
+        assert TT.t2_mm_fid(8, 12, False) is None
+    with T.lever_scope(frozenset({"t2_lofi"})):
+        assert TT.t2_mm_fid(8, 12, False) == ttnn.MathFidelity.LoFi
+        assert TT.t2_mm_fid(8, 12, True) is None
+    monkeypatch.setattr(TT, "T2_LOFI_WH", True)
+    with T.lever_scope(frozenset()):
+        assert TT.t2_mm_fid(8, 12, False) == ttnn.MathFidelity.LoFi
+        assert TT.t2_mm_fid(8, 12, True) is None
+
+
+def test_t2pk_cb_bytes_nogb_and_t2stats_compat():
+    ttnn = pytest.importorskip("ttnn")
+    base = TT._t2pk_cb_bytes(
+        kt=8, nt=12, Mb=2, xdt=ttnn.bfloat8_b, gdt=ttnn.bfloat8_b, zdt=ttnn.bfloat16,
+        psig=2, ln_batch=True, stats=False, pk_in=2,
+    )
+    nogb_no_fuse = TT._t2pk_cb_bytes(
+        kt=8, nt=12, Mb=2, xdt=ttnn.bfloat8_b, gdt=ttnn.bfloat8_b, zdt=ttnn.bfloat16,
+        psig=2, ln_batch=True, stats=False, pk_in=2, no_gb=True, ln_fused=0,
+    )
+    nogb_fused1 = TT._t2pk_cb_bytes(
+        kt=8, nt=12, Mb=2, xdt=ttnn.bfloat8_b, gdt=ttnn.bfloat8_b, zdt=ttnn.bfloat16,
+        psig=2, ln_batch=True, stats=False, pk_in=2, no_gb=True, ln_fused=1,
+    )
+    assert base - nogb_no_fuse == 2 * 8 * 2048            # c_8 + c_9 dropped (32,768 B)
+    assert nogb_no_fuse - nogb_fused1 == (16 - 2) * 4096  # c_17 shrunk Mb*kt -> Mb (57,344 B)
+    assert base - nogb_fused1 == 90_112
+    assert nogb_fused1 <= int(0.85 * 1_499_136)
+
+    # T2STATS compatibility: stats=True keeps c_17 at max(kt, nt) while still dropping c_8/c_9.
+    st_base = TT._t2pk_cb_bytes(
+        kt=8, nt=12, Mb=2, xdt=ttnn.bfloat8_b, gdt=ttnn.bfloat8_b, zdt=ttnn.bfloat16,
+        psig=2, ln_batch=False, stats=True, pk_in=2,
+    )
+    st_nogb = TT._t2pk_cb_bytes(
+        kt=8, nt=12, Mb=2, xdt=ttnn.bfloat8_b, gdt=ttnn.bfloat8_b, zdt=ttnn.bfloat16,
+        psig=2, ln_batch=False, stats=True, pk_in=2, no_gb=True, ln_fused=1,
+    )
+    assert st_base - st_nogb == 2 * 8 * 2048
+
+    # Non-retile _t2_tiles drops 2*kt bf16 tiles under no_gb.
+    assert TT._t2_tiles(8, 12, 2) - TT._t2_tiles(8, 12, 2, no_gb=True) == 16
+
+
+def test_compute_and_reader_kernel_invariants():
+    compute = (ROOT / "tt_bio/kernels/trimul_tail_res/compute_ln.cpp").read_text()
+    reader = (ROOT / "tt_bio/kernels/trimul_tail_res/reader_ln.cpp").read_text()
+
+    # T2_PSIG packer SFPU re-init stays right after retile_unit.
+    idx_retile = compute.index("ALWI void retile_unit()")
+    idx_end = compute.index("ALWI void layer_norm_row()")
+    assert "llk_math_eltwise_unary_sfpu_silu_init<true>()" in compute[idx_retile:idx_end]
+    assert "T2_RETILE_BATCH" in compute[idx_retile:idx_end]
+    assert "llk_unpack_tilize(cb_rm, (i0 + k) * 32, 1)" in compute[idx_retile:idx_end]
+    assert "tilize_block(cb_rm, 32" not in compute[idx_retile:idx_end]
+
+    # T2_LN_NO_GB defines LN_NO_GB before ln_prologue.hpp and preserves gm_args/bt_args/wg_args slots.
+    assert compute.index("#define LN_NO_GB 1") < compute.index('#include "../common/ln_prologue.hpp"')
+    assert reader.index("gm_args") < reader.index("bt_args") < reader.index("wg_args")
+    assert "noc_async_read_barrier();" in reader
+    assert "#if !T2_LN_NO_GB" in reader
+    assert "weight_mcast::send<7>(addr, bytes, 1);" in reader
