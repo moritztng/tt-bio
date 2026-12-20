@@ -685,7 +685,7 @@ def test_t1_fgate_under_wstream_waits_pops_and_uses_stream_stride():
     """Guard against T1FGATE+T1WSTREAM hang (Mol-1 c_z=448): compute must wait/pop 2*Kt per qi and stride by Kt."""
     from pathlib import Path
     src = (Path(__file__).resolve().parents[1] / "tt_bio" / "kernels" / "trimul_in_t1" / "compute.cpp").read_text()
-    fg_block = src.split("#if T1FGATE", 1)[1].split("#else", 1)[0]
+    fg_block = src.split("#if T1FGATE", 1)[1].split("auto emit_g =", 1)[0]
     assert "constexpr uint32_t W_STRIDE = T1WSTREAM ? Kt : QN * Kt;" in fg_block
     assert "mm_block_init_short(w_cb, xn_cb, true, 2, 2, W_STRIDE);" in fg_block
     assert "matmul_block(w_cb, xn_cb, i0, i1, 0, true, 2, 2, W_STRIDE);" in fg_block
