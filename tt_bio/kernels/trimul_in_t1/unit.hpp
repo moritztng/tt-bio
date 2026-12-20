@@ -19,6 +19,7 @@ template <uint32_t St, uint32_t H, bool PAIR, bool PAIR4 = false>
 inline Unit decode(uint32_t u) {
     const uint32_t b = u / (St * St * H);
     if constexpr (PAIR4) {
+        static_assert(H == 4, "PAIR4 requires H == 4 (IL == 8)");
         const uint32_t xt = (u / (St * H)) % St;
         return {b, xt, u & 3u, (u / 4) % St};
     }

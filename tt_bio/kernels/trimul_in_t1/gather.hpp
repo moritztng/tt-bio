@@ -330,15 +330,6 @@ struct Gather {
                             noc_index, write_cmd_buf, sl, d0);
                         ncrisc_noc_write_with_state<noc_mode, false, false, true>(
                             noc_index, write_reg_cmd_buf, sr, d0 + FB8);
-#elif T1_GATH_WR == 3
-                        const volatile tt_l1_ptr uint32_t* lp = reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(sl);
-                        const volatile tt_l1_ptr uint32_t* rp = reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(sr);
-                        volatile tt_l1_ptr uint32_t* dl = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(d0);
-                        volatile tt_l1_ptr uint32_t* dr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(d0 + FB8);
-                        const uint32_t l0 = lp[0], l1 = lp[1], l2 = lp[2], l3 = lp[3];
-                        const uint32_t r0w = rp[0], r1w = rp[1], r2w = rp[2], r3w = rp[3];
-                        dl[0] = l0; dl[1] = l1; dl[2] = l2; dl[3] = l3;
-                        dr[0] = r0w; dr[1] = r1w; dr[2] = r2w; dr[3] = r3w;
 #else
                         noc_async_read_one_packet_with_state(sl, d0);
                         noc_async_read_one_packet_with_state(sr, d0 + FB8);
@@ -351,15 +342,6 @@ struct Gather {
                             noc_index, write_cmd_buf, s0, d0);
                         ncrisc_noc_write_with_state<noc_mode, false, false, true>(
                             noc_index, write_reg_cmd_buf, s0 + FB8, d0 + FB8);
-#elif T1_GATH_WR == 3
-                        const volatile tt_l1_ptr uint32_t* lp = reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(s0);
-                        const volatile tt_l1_ptr uint32_t* rp = reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(s0 + FB8);
-                        volatile tt_l1_ptr uint32_t* dl = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(d0);
-                        volatile tt_l1_ptr uint32_t* dr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(d0 + FB8);
-                        const uint32_t l0 = lp[0], l1 = lp[1], l2 = lp[2], l3 = lp[3];
-                        const uint32_t r0w = rp[0], r1w = rp[1], r2w = rp[2], r3w = rp[3];
-                        dl[0] = l0; dl[1] = l1; dl[2] = l2; dl[3] = l3;
-                        dr[0] = r0w; dr[1] = r1w; dr[2] = r2w; dr[3] = r3w;
 #else
                         noc_async_read_one_packet_with_state(s0, d0);
                         noc_async_read_one_packet_with_state(s0 + FB8, d0 + FB8);
@@ -401,8 +383,6 @@ struct Gather {
                 ncrisc_noc_set_transaction_id(noc_index, write_cmd_buf, 0);
                 ncrisc_noc_set_transaction_id(noc_index, write_reg_cmd_buf, 0);
             }
-#elif T1_GATH_WR == 3
-            asm volatile("" ::: "memory");
 #else
             noc_async_read_barrier();
 #endif
