@@ -109,24 +109,30 @@ def main():
         "attention_pair_bias",
         "transition_s",
     )
+    class _PfSubProxy:
+        def __init__(self, target, attr_name):
+            object.__setattr__(self, "_target", target)
+            object.__setattr__(self, "_attr_name", attr_name)
+        def __getattr__(self, k):
+            return getattr(object.__getattribute__(self, "_target"), k)
+        def __call__(self, *a, **k):
+            target = object.__getattribute__(self, "_target")
+            attr_name = object.__getattribute__(self, "_attr_name")
+            if not active[0] or pf_call_idx[0] != 1:
+                return target(*a, **k)
+            ttnn.synchronize_device(dev)
+            t0 = time.perf_counter()
+            out = target(*a, **k)
+            ttnn.synchronize_device(dev)
+            pf_sub[attr_name] += (time.perf_counter() - t0) * 1000.0
+            pf_cnt[attr_name] += 1
+            return out
+
     for b in pf_mod.blocks:
         for attr in pf_attrs:
             sub = getattr(b, attr, None)
-            if sub is None:
-                continue
-            def make_fn(orig, attr_name):
-                def fn(*a, **k):
-                    if not active[0] or pf_call_idx[0] != 1:
-                        return orig(*a, **k)
-                    ttnn.synchronize_device(dev)
-                    t0 = time.perf_counter()
-                    out = orig(*a, **k)
-                    ttnn.synchronize_device(dev)
-                    pf_sub[attr_name] += (time.perf_counter() - t0) * 1000.0
-                    pf_cnt[attr_name] += 1
-                    return out
-                return fn
-            setattr(b, attr, make_fn(sub, attr))
+            if sub is not None:
+                setattr(b, attr, _PfSubProxy(sub, attr))
 
     # Wrap trunk sub-stages
     wrap(model.trunk, "msa_embedder", "trunk_msa_embed")
@@ -250,19 +256,27 @@ def main():
     dcnt = defaultdict(int)
     dact = [False]
 
-    def dwrap(obj, attr, name):
-        orig = getattr(obj, attr)
-        def fn(*a, **k):
+    class _DProxy:
+        def __init__(self, target, name):
+            object.__setattr__(self, "_target", target)
+            object.__setattr__(self, "_name", name)
+        def __getattr__(self, k):
+            return getattr(object.__getattribute__(self, "_target"), k)
+        def __call__(self, *a, **k):
+            target = object.__getattribute__(self, "_target")
+            name = object.__getattribute__(self, "_name")
             if not dact[0]:
-                return orig(*a, **k)
+                return target(*a, **k)
             ttnn.synchronize_device(dev)
             t0 = time.perf_counter()
-            out = orig(*a, **k)
+            out = target(*a, **k)
             ttnn.synchronize_device(dev)
             dsub[name] += (time.perf_counter() - t0) * 1000.0
             dcnt[name] += 1
             return out
-        setattr(obj, attr, fn)
+
+    def dwrap(obj, attr, name):
+        setattr(obj, attr, _DProxy(getattr(obj, attr), name))
 
     dwrap(model.sampler.dc, "single", "dc_single")
     dwrap(model.sampler.dm.npe, "ql_at_np", "npe_ql")
