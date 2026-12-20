@@ -32,7 +32,7 @@ def main():
     import clocksample
     import tt_bio.tenstorrent as T
     from tt_bio import addcmul_at, dit_mcast
-    from tt_bio.worker import _WorkerState, openfold3_host_inputs, openfold3_device_fold_many
+    from tt_bio.worker import _WorkerState, _ensure_local_artifacts, openfold3_host_inputs, openfold3_device_fold_many
 
     cfg = {
         "model": "openfold3",
@@ -43,10 +43,7 @@ def main():
         "write_pae": False,
         "seed": args.seed,
     }
-    from tt_bio import weights
-    cfg["of3_ckpt"] = str(weights.fetch("openfold3"))
-    cfg["msa_dir"] = os.path.join(os.environ.get("TT_BIO_CACHE", "/home/ttuser/bzg/cache"), "msa")
-    cfg["of3_max_msa_seqs"] = None
+    _ensure_local_artifacts(cfg)
     state = _WorkerState("tenstorrent")
     state.load_model(cfg)
     model = state.model
