@@ -47,12 +47,22 @@ def bench(dev, fn, warm=3, iters=15):
     return statistics.median(ts)
 
 
+def _read_aiclk_mhz():
+    import re, subprocess
+    try:
+        out = subprocess.check_output(["tt-smi", "-s"], text=True, timeout=5, stderr=subprocess.DEVNULL)
+        m = re.search(r'"aiclk"\s*:\s*"?(\d+)', out)
+        return int(m.group(1)) if m else None
+    except Exception:
+        return None
+
+
 def main():
     dev = T.get_device()
     gs = dev.compute_with_storage_grid_size()
     grid = (int(gs.x), int(gs.y))
     m, k, h = 8192, 768, 3072
-    print(f"PROBE_MM_GATE grid={grid} shape=({m},{k},{2*h})->{h}")
+    print(f"PROBE_MM_GATE grid={grid} shape=({m},{k},{2*h})->{h} aiclk_start={_read_aiclk_mhz()}")
 
     g = torch.Generator().manual_seed(42)
     x_h = torch.randn(m, k, generator=g, dtype=torch.bfloat16) * 0.5
@@ -119,6 +129,23 @@ def main():
         ("f32_rfd4_8x8x8",    (8, 8, 8, 2, 2),  ckc_f32, True,  2),
         ("f32_rfd4_8x4x6",    (8, 4, 6, 2, 2),  ckc_f32, True,  2),
         ("f32_rfd4_4x8x6",    (4, 8, 6, 2, 2),  ckc_f32, True,  2),
+        ("f32_rfd4_4x12x6",   (4, 12, 6, 2, 2), ckc_f32, True,  2),
+        ("f32_rfd4_4x6x6",    (4, 6, 6, 2, 2),  ckc_f32, True,  2),
+        ("f32_rfd4_4x4x6",    (4, 4, 6, 2, 2),  ckc_f32, True,  2),
+        ("f32_rfd4_2x8x6",    (2, 8, 6, 2, 2),  ckc_f32, True,  2),
+        ("f32_rfd4_2x12x6",   (2, 12, 6, 2, 2), ckc_f32, True,  2),
+        ("f32_rfd4_6x8x6",    (6, 8, 6, 2, 2),  ckc_f32, True,  2),
+        ("f32_rfd4_4x8x18",   (4, 8, 18, 2, 2), ckc_f32, True,  2),
+        ("f32_rfd4_4x4x18",   (4, 4, 18, 2, 2), ckc_f32, True,  2),
+        ("f32_rfd4_4x12x18",  (4, 12, 18, 2, 2), ckc_f32, True, 2),
+        ("f32_rfd4_2x8x18",   (2, 8, 18, 2, 2), ckc_f32, True,  2),
+        ("f32_rfd4_2x12x18",  (2, 12, 18, 2, 2), ckc_f32, True, 2),
+        ("f32_rfd4_2x4x18",   (2, 4, 18, 2, 2), ckc_f32, True,  2),
+        ("f32_rfd4_2x8x10",   (2, 8, 10, 2, 2), ckc_f32, True,  2),
+        ("f32_rfd4_4x4x10",   (4, 4, 10, 2, 2), ckc_f32, True,  2),
+        ("f32_rfd4_6x8x10",   (6, 8, 10, 2, 2), ckc_f32, True,  2),
+        ("f32_rfd4_2x8x18_g1", (2, 8, 18, 2, 2), ckc_f32, True, 1),
+        ("f32_rfd4_4x8x18_s1", (4, 8, 18, 1, 2), ckc_f32, True, 2),
         ("f16_g4_8x8x6",      (8, 8, 6, 4, 2),  ckc_f16, False, 4),
         ("f16_g4_8x12x6",     (8, 12, 6, 4, 2), ckc_f16, False, 4),
         ("f16_g4_8x8x10",     (8, 8, 10, 4, 2), ckc_f16, False, 4),
@@ -157,7 +184,7 @@ def main():
 
     for t in (tx, tw_pk, tw_pr):
         ttnn.deallocate(t)
-    print("PROBE_MM_GATE_DONE", "PASS" if ok_any else "FAIL")
+    print(f"PROBE_MM_GATE_DONE {'PASS' if ok_any else 'FAIL'} aiclk_end={_read_aiclk_mhz()}")
     sys.exit(0 if ok_any else 1)
 
 
