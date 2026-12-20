@@ -286,7 +286,9 @@ ALWI void pb_row() {
 #endif
     tile_regs_acquire();
 #ifndef WS_NO_PB_P
+#ifndef WS_PB_NO_RECFG
     reconfig_data_format(cb_zb, cb_pw);   // srcA takes in1 (z'), srcB in0 (W^T)
+#endif
     UNPACK((llk_unpack_AB_matmul_init(cb_pw, cb_zb, 1)));
     MATH((llk_math_matmul_init<WS_PB_FID, MM_THROTTLE>(cb_pw, cb_zb, 1)));
     for (uint32_t c = 0; c < KT; ++c) {
@@ -295,7 +297,9 @@ ALWI void pb_row() {
     }
 #endif
 #ifndef WS_NO_PB_S
+#ifndef WS_PB_NO_RECFG
     reconfig_data_format(cb_sq, cb_one);
+#endif
     UNPACK((llk_unpack_AB_matmul_init(cb_one, cb_sq, 1)));
     MATH((llk_math_matmul_init<WS_PB_FID, MM_THROTTLE>(cb_one, cb_sq, 1)));
 #ifdef WS_PB_SQ1
@@ -319,7 +323,9 @@ ALWI void pb_row() {
     mul_binary_tile(0, 1, 0);
     tile_regs_commit();
     tile_regs_wait();
+#ifndef WS_PB_NO_RECFG
     pack_reconfig_data_format(cb_pb);
+#endif
     cb_reserve_back(cb_pb, 1);
     pack_tile(0, cb_pb);
     tile_regs_release();

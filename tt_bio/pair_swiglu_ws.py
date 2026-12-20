@@ -258,12 +258,20 @@ def _build(x, w12, w3, out, device, mt, kt, nh, ct, fidelity, defines, silu_poly
         fast_var = ("LN_FAST_VAR", "1") in defines
         onepass = ("LN_ONEPASS", "1") in defines
         xc_bf16 = ("LN_XC_BF16", "1") in defines
+        tmp_bf16 = ("LN_TMP_BF16", "1") in defines
+        var_bf16 = ("LN_VAR_BF16", "1") in defines
+        rstd_bf16 = ("LN_RSTD_BF16", "1") in defines
+        mean_bf16 = ("LN_MEAN_BF16", "1") in defines
         cbs += [cb(XRAW_CB, 2 * kt, x.dtype)] + ([] if no_gb else [cb(GAMMA_CB, kt), cb(BETA_CB, kt)]) + [cb(SCALER_CB, 1)]
         for i, n in LN_F32_CBS:
             if onepass and i == 17:
                 continue
             d = 2 if (onepass and i == 18) else (1 if (i == 18 and no_gb and fast_var) else (kt if n is None else n))
-            dt = ttnn.bfloat16 if (xc_bf16 and i == 17) else ttnn.float32
+            is_bf16 = (
+                (mean_bf16 and i == 12) or (var_bf16 and i == 13) or (rstd_bf16 and i == 14)
+                or (xc_bf16 and i == 17) or (tmp_bf16 and i == 18)
+            )
+            dt = ttnn.bfloat16 if is_bf16 else ttnn.float32
             cbs.append(cb(i, d, dt))
         inv = struct.unpack("<I", struct.pack("<f", 1.0 / (32 * kt)))[0] >> 16
         scaler = (inv << 16) | inv          # 1/K as a packed bf16 pair, exact for K a power of two
