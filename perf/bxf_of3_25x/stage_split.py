@@ -67,19 +67,32 @@ def main():
     cnt = defaultdict(int)
     active = [False]
 
-    def wrap(obj, attr, name):
-        orig = getattr(obj, attr)
-        def fn(*a, **k):
+    class _CallProxy:
+        def __init__(self, target, name, on_call=None):
+            object.__setattr__(self, "_target", target)
+            object.__setattr__(self, "_name", name)
+            object.__setattr__(self, "_on_call", on_call)
+        def __getattr__(self, k):
+            return getattr(object.__getattribute__(self, "_target"), k)
+        def __call__(self, *a, **k):
+            target = object.__getattribute__(self, "_target")
+            name = object.__getattribute__(self, "_name")
+            on_call = object.__getattribute__(self, "_on_call")
             if not active[0]:
-                return orig(*a, **k)
+                return target(*a, **k)
+            if on_call is not None:
+                on_call()
             ttnn.synchronize_device(dev)
             t0 = time.perf_counter()
-            out = orig(*a, **k)
+            out = target(*a, **k)
             ttnn.synchronize_device(dev)
             acc[name] += (time.perf_counter() - t0) * 1000.0
             cnt[name] += 1
             return out
-        setattr(obj, attr, fn)
+
+    def wrap(obj, attr, name, on_call=None):
+        orig = getattr(obj, attr)
+        setattr(obj, attr, _CallProxy(orig, name, on_call=on_call))
         return orig
 
     # Wrap Pairformer block sub-ops ONLY on the first pairformer invocation (recycle 0 of fold 0)
@@ -121,18 +134,9 @@ def main():
     wrap(model.trunk, "template", "trunk_tmpl")
 
     orig_pf = pf_mod
-    def pf_wrap(*a, **k):
-        if not active[0]:
-            return orig_pf(*a, **k)
+    def _inc_pf():
         pf_call_idx[0] += 1
-        ttnn.synchronize_device(dev)
-        t0 = time.perf_counter()
-        out = orig_pf(*a, **k)
-        ttnn.synchronize_device(dev)
-        acc["trunk_pairformer"] += (time.perf_counter() - t0) * 1000.0
-        cnt["trunk_pairformer"] += 1
-        return out
-    model.trunk.pairformer = pf_wrap
+    model.trunk.pairformer = _CallProxy(orig_pf, "trunk_pairformer", on_call=_inc_pf)
 
     wrap(model.trunk.glue, "glue_z", "trunk_glue_z")
     wrap(model.trunk.glue, "glue_s", "trunk_glue_s")
