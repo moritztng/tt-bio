@@ -62,6 +62,7 @@ from __future__ import annotations
 
 
 import math
+import os
 import torch
 import ttnn
 
@@ -275,9 +276,14 @@ class _DiTBlock(Module):
         if hoist:
             l1 = self.l1(a)
             an = ttnn.layer_norm(a, epsilon=1e-5, compute_kernel_config=self.compute_kernel_config)
-            off = (2 * self.idx + i) * C_A
+            if len(hoist) > 4:
+                idx_base, sb_base = hoist[4]
+                rel = (2 * (self.idx - idx_base) + i) * C_A
+                x_off, z_off = sb_base + rel, rel
+            else:
+                x_off = z_off = (2 * self.idx + i) * C_A
             sig_cons = len(hoist) > 3 and bool(hoist[3])
-            out = addcmul_at(hoist[1], an, hoist[0], C_A, x_off=off, z_off=off, sig_z=sig_cons, **l1)
+            out = addcmul_at(hoist[1], an, hoist[0], C_A, x_off=x_off, z_off=z_off, sig_z=sig_cons, **l1)
             if out is not None:
                 ttnn.deallocate(an)
                 return out
@@ -333,9 +339,10 @@ class _DiTBlock(Module):
 
         use_gres96 = not self._wormhole and _T.lever("dit_gres_96")
         sig_cons = bool(hoist) and len(hoist) > 3 and bool(hoist[3])
+        idx_rel = self.idx - (hoist[4][0] if hoist and len(hoist) > 4 else 0)
         a2 = None
         if use_gres96:
-            og_win = (hoist[2], 2 * self.idx * C_A, C_A, None) if hoist else None
+            og_win = (hoist[2], 2 * idx_rel * C_A, C_A, None) if hoist else None
             og_tmp = None if og_win is not None else lin(s, self.w_ada_out, bias=self.b_ada_out, activation="sigmoid")
             a2 = dit_mcast.matmul_gate_add_8x12v3(
                 o2, self.w_o, og_win if og_win is not None else og_tmp, a, lin_ckc,
@@ -348,7 +355,7 @@ class _DiTBlock(Module):
         else:
             o = lin(o2, self.w_o)
             ttnn.deallocate(o2)
-            a2 = addcmul_at(a, o, hoist[2], C_A, z_off=2 * self.idx * C_A, **l1) if hoist else None
+            a2 = addcmul_at(a, o, hoist[2], C_A, z_off=2 * idx_rel * C_A, **l1) if hoist else None
             if a2 is None:
                 og = lin(s, self.w_ada_out, bias=self.b_ada_out, activation="sigmoid")
                 a2 = ttnn.addcmul(a, o, og, value=1.0)
@@ -360,7 +367,7 @@ class _DiTBlock(Module):
         if not self._wormhole and tok_ones and _T.lever("dit_fc12g_b2a_96"):
             w2 = self._w_ab_fc12()
             if w2 is not None:
-                lg_win = (hoist[2], (2 * self.idx + 1) * C_A, C_A, None) if hoist else None
+                lg_win = (hoist[2], (2 * idx_rel + 1) * C_A, C_A, None) if hoist else None
                 lg_tmp = None if lg_win is not None else lin(s, self.w_lg, bias=self.b_lg, activation="sigmoid")
                 a2 = dit_mcast.fc12g_b2a_8x12(
                     a_t, w2, self.w_lout, lg_win if lg_win is not None else lg_tmp, a, lin_ckc,
@@ -380,7 +387,7 @@ class _DiTBlock(Module):
         bb = ttnn.multiply(b1, b2)
         ttnn.deallocate(b1); ttnn.deallocate(b2)
         if use_gres96 and tok_ones:
-            lg_win = (hoist[2], (2 * self.idx + 1) * C_A, C_A, None) if hoist else None
+            lg_win = (hoist[2], (2 * idx_rel + 1) * C_A, C_A, None) if hoist else None
             lg_tmp = None if lg_win is not None else lin(s, self.w_lg, bias=self.b_lg, activation="sigmoid")
             a2 = dit_mcast.matmul_gate_add_8x12v3(
                 bb, self.w_lout, lg_win if lg_win is not None else lg_tmp, a, lin_ckc,
@@ -393,7 +400,7 @@ class _DiTBlock(Module):
         out = lin(bb, self.w_lout)
         ttnn.deallocate(bb)
         if hoist and tok_ones:
-            a2 = addcmul_at(a, out, hoist[2], C_A, z_off=(2 * self.idx + 1) * C_A, **l1)
+            a2 = addcmul_at(a, out, hoist[2], C_A, z_off=(2 * idx_rel + 1) * C_A, **l1)
             if a2 is not None:
                 ttnn.deallocate(out)
                 return a2
@@ -727,6 +734,10 @@ class OF3DiffusionTransformer(Module):
             cat = lambda xs: torch.cat([x.float() for x in xs], dim=-1)  # noqa: E731
             self.hoist = (bw(cat(sc_w)), bf(cat(sc_b).reshape(1, -1)), bw(cat(sb_w)),
                           bw(cat(g_w)), bf(cat(g_b).reshape(1, -1)))
+            self._hoist_raw = (sc_w, sc_b, sb_w, g_w, g_b, hoist_w_dt)
+        else:
+            self._hoist_raw = None
+        self._cond_chunks_cache: dict = {}
 
     def _masks(self, token_mask, N, padded_N, rows):
         """``(mask_bias [1,1,1,padded_N], tok_mask_col at rows or ())``: -1e9 on padded and masked
@@ -871,6 +882,89 @@ class OF3DiffusionTransformer(Module):
             if mb_s is not None:
                 ttnn.deallocate(mb_s)
 
+    def _cond_chunks(self, g: int):
+        """Per-chunk `(i0, scb_w, scb_b, g_w, g_b)` weights for `dit_cond_l1` chunked L1 conditioning."""
+        chunks = self._cond_chunks_cache.get(g)
+        if chunks is None:
+            sc_w, sc_b, sb_w, g_w, g_b, w_dt = self._hoist_raw
+            bf = lambda w: ttnn.from_torch(w.float().contiguous(), dtype=ttnn.bfloat16,  # noqa: E731
+                                           layout=ttnn.TILE_LAYOUT, device=self.device)
+            bw = lambda w: ttnn.from_torch(w.float().contiguous(), dtype=w_dt,  # noqa: E731
+                                           layout=ttnn.TILE_LAYOUT, device=self.device)
+            cat = lambda xs: torch.cat([x.float() for x in xs], dim=-1)  # noqa: E731
+            chunks = []
+            for i0 in range(0, self.n_blocks, g):
+                s0, s1 = 2 * i0, 2 * (i0 + g)
+                scb_w = bw(torch.cat([cat(sc_w[s0:s1]), cat(sb_w[s0:s1])], dim=-1))
+                scb_b = bf(torch.cat([cat(sc_b[s0:s1]), torch.zeros(g * 2 * C_A)], dim=-1).reshape(1, -1))
+                gw = bw(cat(g_w[s0:s1]))
+                gb = bf(cat(g_b[s0:s1]).reshape(1, -1))
+                chunks.append((i0, scb_w, scb_b, gw, gb))
+            self._cond_chunks_cache[g] = chunks
+        return chunks
+
+    def _cond_l1_plan(self, s_d, l1):
+        """Chunked L1 conditioning plan `(g, pc_scb, pc_g, mt)` for Blackhole `dit_cond_l1`,
+        avoiding the 3x151 MB DRAM hoist round-trips per step (bit-exact to DRAM hoist)."""
+        blk0 = self.blocks[0]
+        if (self._hoist_raw is None or not l1 or blk0._wormhole or blk0._act_dtype != ttnn.bfloat16
+                or not (_T.lever("dit_cond_l1") and _T.lever("dit_sig_cons")
+                        and _T.lever("dit_gres_96") and _T.lever("dit_fc12g_b2a_96"))):
+            return None
+        ps = [int(d) for d in s_d.padded_shape]
+        mt = 1
+        for d in ps[:-1]:
+            mt *= d
+        mt //= TILE
+        kt = ps[-1] // TILE
+        if mt == 0 or kt == 0:
+            return None
+        gs = self.device.compute_with_storage_grid_size()
+        gx, gy = int(gs.x), int(gs.y)
+        gx_use = next((c for c in (12, 8, 6, 4) if c <= gx and 48 % c == 0), 0)
+        gy_use = next((r for r in (10, 8, 6, 4, 2, 1) if r <= gy and mt % r == 0), 0)
+        if not gx_use or not gy_use:
+            return None
+        kb = int(os.environ.get("TT_BIO_OF3_COND_KB", "4"))
+        if kb <= 0 or kt % kb != 0:
+            kb = next((k for k in (4, 6, 2, 1) if kt % k == 0), 1)
+        g_env = int(os.environ.get("TT_BIO_OF3_COND_G", "0"))
+        cands = (g_env,) if g_env > 0 else ((2, 1) if mt >= 64 else (4, 2, 1))
+        pm = mt // gy_use
+        for g in cands:
+            if g <= 0 or self.n_blocks % g != 0:
+                continue
+            if g not in self._cond_chunks_cache and _T.CAPTURING[0]:
+                continue
+            nt_scb = (g * 4 * C_A) // TILE
+            nt_g = (g * 2 * C_A) // TILE
+            if nt_scb % gx_use != 0 or nt_g % gx_use != 0:
+                continue
+            cond_bytes = 3 * g * mt * (2 * C_A // TILE) * 2048
+            if not _T._l1_fits(cond_bytes, 1.35, _T._DIT_L1_RESERVE):
+                continue
+            pn_scb, pn_g = nt_scb // gx_use, nt_g // gx_use
+            sb_scb = next(((sh, sw) for sh, sw in ((2, 2), (1, 4), (4, 1), (1, 2), (2, 1), (1, 1))
+                           if pm % sh == 0 and pn_scb % sw == 0), None)
+            sb_g = next(((sh, sw) for sh, sw in ((2, 2), (1, 4), (4, 1), (1, 2), (2, 1), (1, 1))
+                         if pm % sh == 0 and pn_g % sw == 0), None)
+            if sb_scb is None or sb_g is None:
+                continue
+            obw_scb = next((d for d in (8, 6, 4, 2, 1) if d <= pn_scb and pn_scb % d == 0 and d % sb_scb[1] == 0), sb_scb[1])
+            obw_g = next((d for d in (8, 6, 4, 2, 1) if d <= pn_g and pn_g % d == 0 and d % sb_g[1] == 0), sb_g[1])
+            pc_scb = ttnn.MatmulMultiCoreReuseMultiCastProgramConfig(
+                compute_with_storage_grid_size=ttnn.CoreCoord(gx_use, gy_use),
+                in0_block_w=kb, out_subblock_h=sb_scb[0], out_subblock_w=sb_scb[1],
+                out_block_h=pm, out_block_w=obw_scb,
+                per_core_M=pm, per_core_N=pn_scb, transpose_mcast=False, fuse_batch=True)
+            pc_g = ttnn.MatmulMultiCoreReuseMultiCastProgramConfig(
+                compute_with_storage_grid_size=ttnn.CoreCoord(gx_use, gy_use),
+                in0_block_w=kb, out_subblock_h=sb_g[0], out_subblock_w=sb_g[1],
+                out_block_h=pm, out_block_w=obw_g,
+                per_core_M=pm, per_core_N=pn_g, transpose_mcast=False, fuse_batch=True)
+            return g, pc_scb, pc_g, mt
+        return None
+
     def _blocks_on(self, a_d, s_d, z_d, mask_bias, tmc_d, cache, rows, l1):
         if l1:
             # dit_l1: copies, so the caller's tensors are untouched; ours are freed below.
@@ -881,13 +975,37 @@ class OF3DiffusionTransformer(Module):
         if (cache is not None and self.blocks[0].fuse and fuse and self._w_z_chunks is not None
                 and (id(self.blocks[0]), "pair_bias32") not in cache):
             self._populate_pair_bias32(z_d, mask_bias, cache, tok_ones)
-        s16 = self.shared_s(s_d, fuse)
-        for blk in self.blocks:
-            x = blk(x, s_d, z_d, mask_bias, tmc_d, cache=cache, s16=s16,
-                    tok_ones=tok_ones, fuse=fuse)
-        for t in s16 or ():
-            if isinstance(t, ttnn.Tensor):
-                ttnn.deallocate(t)
+        cond_plan = self._cond_l1_plan(s_d, l1) if fuse else None
+        if cond_plan is not None:
+            g_ch, pc_scb, pc_g, mt_tot = cond_plan
+            chunks = self._cond_chunks(g_ch)
+            ckc = self.blocks[0]._lin_ckc()
+            s_hat = ttnn.layer_norm(s_d, epsilon=1e-5, compute_kernel_config=self.compute_kernel_config,
+                                    memory_config=ttnn.L1_MEMORY_CONFIG)
+            flat = int(s_d.shape[0]) > 1 and int(s_d.padded_shape[-2]) % TILE == 0
+            s_hat_m = ttnn.reshape(s_hat, (1, mt_tot * TILE, C_S)) if flat else s_hat
+            s_d_m = ttnn.reshape(s_d, (1, mt_tot * TILE, C_S)) if flat else s_d
+            sb_base = g_ch * 2 * C_A
+            for i0, scb_w, scb_b, gw, gb in chunks:
+                scb_c = ttnn.linear(s_hat_m, scb_w, bias=scb_b, program_config=pc_scb,
+                                    compute_kernel_config=ckc, memory_config=ttnn.L1_MEMORY_CONFIG)
+                g_c = ttnn.linear(s_d_m, gw, bias=gb, program_config=pc_g,
+                                  compute_kernel_config=ckc, memory_config=ttnn.L1_MEMORY_CONFIG)
+                s16_c = (s_hat, scb_c, scb_c, g_c, True, (i0, sb_base))
+                for blk in self.blocks[i0:i0 + g_ch]:
+                    x = blk(x, s_d, z_d, mask_bias, tmc_d, cache=cache, s16=s16_c,
+                            tok_ones=tok_ones, fuse=fuse)
+                ttnn.deallocate(scb_c)
+                ttnn.deallocate(g_c)
+            ttnn.deallocate(s_hat)
+        else:
+            s16 = self.shared_s(s_d, fuse)
+            for blk in self.blocks:
+                x = blk(x, s_d, z_d, mask_bias, tmc_d, cache=cache, s16=s16,
+                        tok_ones=tok_ones, fuse=fuse)
+            for t in s16 or ():
+                if isinstance(t, ttnn.Tensor):
+                    ttnn.deallocate(t)
         if l1:
             _T._latch("dit_l1", "served")
             ttnn.deallocate(s_d)
