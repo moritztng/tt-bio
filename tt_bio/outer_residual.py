@@ -46,7 +46,8 @@ DEPTH = 2
 WRITE_FLUSH = env_flag("TT_BIO_OR_WFL", False)
 # Opt-in fast OR_STATS path (0 = original two-pass ln_prologue::row_stats; 1 = two-pass with
 # LN_FAST_MEAN + LN_FAST_VAR + LN_BLK=4; 2 = one-pass fp32 E[x^2] - E[x]^2 with relu clamp;
-# 3 = same as 2 with LoFi for the x*x square on bfp8). Out tensor is bit-identical in all modes.
+# 3 = same as 2 with LoFi for the x*x square on bfp8; 4 = two-pass fused mean/rstd directly into
+# ST_CB with HiFi4 xc^2; 5 = same as 4 with LoFi xc^2). Out tensor is bit-identical in all modes.
 STATS_FAST = int(os.environ.get("TT_BIO_OR_STATS_FAST", "0") or "0")
 # Opt-in 2-tile DEST batching for the Hadamard + residual loop under OR_BF16/OR_BFP8 (bit-identical).
 DST2 = env_flag("TT_BIO_OR_DST2", False)
@@ -124,7 +125,7 @@ def _build(z, pi, pj4, out, lo, device, stats=None, eps=None):
     sf = int(STATS_FAST) if stats is not None else 0
     if sf == 1:
         defines += [("OR_STATS_FAST", "1"), ("LN_FAST_MEAN", "1"), ("LN_FAST_VAR", "1"), ("LN_BLK", "4")]
-    elif sf in (2, 3):
+    elif sf in (2, 3, 4, 5):
         defines += [("OR_STATS_FAST", str(sf))]
     st_args = []
     eps_bits = 0
