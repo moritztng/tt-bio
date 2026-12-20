@@ -319,7 +319,20 @@ BH_LEVERS_NORMAL = LEVERS_NORMAL | {"triatt_tail", "adaln_mod", "transition_ws",
                                    "dit_ew_f32", "dit_cond_sh8", "atom_trans_gres", "dit_bias8", "pair_trans_pb",
                                    "diff_lanes", "dit_qsplit", "dit_sdpa_rd", "dit_sig_cons", "dit_sig_bf16",
                                    "dit_hifi2", "dit_w8", "dit_qkvf_h2", "triatt_lofi_sn", "dit_gres_m2", "dit_gres_96", "dit_fc12g_b2a_96",
-                                   "dit_act_l1_tok", "dit_cond_l1_b1", "opm_fused", "atom_dit_fuse", "dit_fc12g_fpu", "dit_qkvg_104"}
+                                   "dit_act_l1_tok", "dit_cond_l1_b1", "opm_fused", "atom_dit_fuse", "dit_fc12g_fpu", "dit_qkvg_104",
+                                   "trimul_t1_fgate", "trimul_t1_fgmask", "trimul_ln_fused"}
+# trimul_t1_fgate, trimul_t1_fgmask, trimul_ln_fused (S9 bisect fallback fgate_poly6_lnf, graded 2026-12-20):
+# runs Blackhole bh_fg path on pkey=(4,8,4) (il=16, nb=4; l1_out="a" at (1,512) and dram_il at all other S) with
+# poly6 sigmoid and fused norm_in on T1/T2. Not bit-exact. trimul_t1_lut2z stays off (S9 FAILED set512 on tm
+# -0.0092 [-0.0209, -0.0005] and iptm -0.0162 [-0.0326, -0.0039]). Graded on BOTH panels (qb2 c0, 0 failed):
+#   - set512 (11 cropped 512-token complexes x seeds 101-104 + l512, 5 samples) PASS: DockQ +0.0003 [-0.0059, +0.0067],
+#     CA-lDDT -0.0003 [-0.0014, +0.0006], TM -0.0021 [-0.0092, +0.0055], lrmsd -0.3990, irmsd -0.4262, pLDDT -0.0006,
+#     ipTM +0.0001, docking 24/44 both arms, reproducible subset 0.333 A med / 1.977 A max (bar 0.6 A).
+#   - 11-set uncropped (covers dram_il > 512, AICLK med 1337 MHz, min 1318) PASS: TM +0.0020 [+0.0000, +0.0038],
+#     CA-lDDT +0.0002 [-0.0006, +0.0013], DockQ -0.0014 [-0.0100, +0.0065], lrmsd -0.8975, irmsd -0.4811, pLDDT -0.0007,
+#     ipTM +0.0155, docking 24/44 both arms, reproducible subset 9LV4 0.368 A med / 0.697 A max.
+# Confirmatory ABBA on top of origin/main f2c68fa0d (cdk2x2_512 normal, traced, qb2 c0, 4 quads / 8 pairs):
+# balanced -0.0975 +- 0.0220 s/fold (4/4 quads, 8/8 pairs neg; clk_A/B=1265/1271.5 MHz, load 4.78), CA 0.1602 A.
 # dit_qkvg_104 (bisected from S10 and graded alone, 2026-12-20): fuses token-DiT qkv + gate_proj on
 # 8x13=104 cores (11x10) / 8x16=128 cores (13x10) with continuous fp32 accumulation (kb_acc=24) and bias
 # fused inside fp32 DST via cb_ones @ cb_bias_b8 (24 fewer programs/step). Not bit-exact.
