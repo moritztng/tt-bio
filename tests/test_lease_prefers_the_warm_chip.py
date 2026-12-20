@@ -264,3 +264,42 @@ def test_bind_run_rebinds_boltz2_predict_and_steering_args():
     })
     assert aff_model.predict_args == {"sampling_steps": 50, "diffusion_samples": 3}
     assert aff_model.steering_args == {"fk_steering": False}
+
+
+def test_a_cold_load_takes_an_empty_or_redundant_worker_before_a_last_copy(tmp_path, clock):
+    """On prod 12-20, 36 of 40 last-copy evictions had an idle None or duplicate chip beside them."""
+    store = H.ControllerStore(tmp_path / "c.sqlite3")
+    of3 = {"model": "openfold3", "fast": False}
+    odde = {"model": "opendde-v2", "fast": False}
+    h_of3, h_odde = H.run_config_hash(of3), H.run_config_hash(odde)
+    # Idle singleton (openfold3) vs idle empty chip: empty takes the Boltz-2 load.
+    store.heartbeat({"worker": _worker("empty", warm=None)})
+    store.heartbeat({"worker": _worker("of3", warm=h_of3)})
+    _run(store, "boltz", BOLTZ2)
+    clock[0] += 0.5
+    assert _next(store, _worker("of3", warm=h_of3)) is None
+    assert _next(store, _worker("empty", warm=None)) == "boltz"
+
+    # No empty chip left: singleton yields to a duplicated model (opendde-v2 x2).
+    store.heartbeat({"worker": _worker("o1", warm=h_odde)})
+    store.heartbeat({"worker": _worker("o2", warm=h_odde)})
+    _run(store, "protenix", PROTENIX)
+    clock[0] += 0.5
+    assert _next(store, _worker("of3", warm=h_of3)) is None
+    assert _next(store, _worker("o1", warm=h_odde)) == "protenix"
+    # Once opendde-v2 is down to 1 copy, equal singletons do not wait on each other.
+    _run(store, "rfd4", RFD4)
+    clock[0] += 0.5
+    assert _next(store, _worker("of3", warm=h_of3)) == "rfd4"
+
+
+def test_a_singleton_never_yields_its_own_warm_work(tmp_path, clock):
+    store = H.ControllerStore(tmp_path / "c.sqlite3")
+    of3 = {"model": "openfold3", "fast": False}
+    h_of3 = H.run_config_hash(of3)
+    store.heartbeat({"worker": _worker("empty", warm=None)})
+    _run(store, "boltz", BOLTZ2)
+    _run(store, "openfold", of3)
+    clock[0] += 0.5
+    assert _next(store, _worker("of3", warm=h_of3)) == "openfold"
+
