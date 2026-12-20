@@ -47,12 +47,15 @@ WRITE_FLUSH = env_flag("TT_BIO_OR_WFL", False)
 # Opt-in fast OR_STATS path (0 = original two-pass ln_prologue::row_stats; 1 = two-pass with
 # LN_FAST_MEAN + LN_FAST_VAR + LN_BLK=4; 2 = one-pass fp32 E[x^2] - E[x]^2 with relu clamp;
 # 3 = same as 2 with LoFi for the x*x square on bfp8; 4 = two-pass fused mean/rstd directly into
-# ST_CB with HiFi4 xc^2; 5 = same as 4 with LoFi xc^2). Out tensor is bit-identical in all modes.
+# ST_CB with HiFi4 xc^2; 5 = same as 4 with LoFi xc^2; 6 = one-pass exact fp32 1/C + hi/lo TF32-split
+# reduce (HiFi4 x*x); 7 = same as 6 with LoFi x*x). Out tensor is bit-identical in all modes.
 STATS_FAST = int(os.environ.get("TT_BIO_OR_STATS_FAST", "0") or "0")
 # Opt-in 2-tile DEST batching for the Hadamard + residual loop under OR_BF16/OR_BFP8 (bit-identical).
 DST2 = env_flag("TT_BIO_OR_DST2", False)
 # Opt-in 4-tile fused ELWMUL(acc_to_dest=1) into z in DEST under OR_BF16/OR_BFP8 (bit-identical, drops add_binary_tile).
 ACC4 = env_flag("TT_BIO_OR_ACC4", False)
+# Opt-in 32-byte __builtin_memcpy for OR_PJT's local L1 row copy instead of volatile uint32_t loop (bit-identical).
+FAST_PJ = env_flag("TT_BIO_OR_FAST_PJ", False)
 # pj as [B, n, C] tiles, read a block of 32 rows at a time and row i copied in L1 (kernels/outer_residual/reader.cpp
 # OR_PJT), instead of pj4 [B, n, 1, C] and two 64 B DRAM reads a work tile. Bit-identical. False: the pj4 reads (bench
 # base arm).
@@ -121,17 +124,23 @@ def _build(z, pi, pj4, out, lo, device, stats=None, eps=None):
     defines = ([("OR_BF16", "1")] if b16z else []) + ([("OR_BFP8", "1")] if b8z else []) + ([("OR_DM", str(DM))] if DM else []) \
         + ([("OR_PJT", "1")] if pjt else []) + ([("OR_WFL", "1")] if WRITE_FLUSH else []) + ([("OR_STATS", "1")] if stats is not None else []) \
         + ([("OR_DST2", "1")] if DST2 and (b16z or b8z) else []) \
-        + ([("OR_ACC4", "1")] if ACC4 and (b16z or b8z) else [])
+        + ([("OR_ACC4", "1")] if ACC4 and (b16z or b8z) else []) \
+        + ([("OR_FAST_PJ", "1")] if FAST_PJ else [])
     sf = int(STATS_FAST) if stats is not None else 0
     if sf == 1:
         defines += [("OR_STATS_FAST", "1"), ("LN_FAST_MEAN", "1"), ("LN_FAST_VAR", "1"), ("LN_BLK", "4")]
-    elif sf in (2, 3, 4, 5):
+    elif sf in (2, 3, 4, 5, 6, 7):
         defines += [("OR_STATS_FAST", str(sf))]
     st_args = []
     eps_bits = 0
+    inv_c_bits = 0
     if stats is not None:
-        inv = struct.unpack("<I", struct.pack("<f", 1.0 / c))[0] >> 16   # as trimul_tail.fused_in_ln's scaler
+        if sf in (6, 7):
+            inv = 0x3F80   # exact 1.0f in bf16; compute scales by exact fp32 1/C
+        else:
+            inv = struct.unpack("<I", struct.pack("<f", 1.0 / c))[0] >> 16   # as trimul_tail.fused_in_ln's scaler
         eps_bits = struct.unpack("<I", struct.pack("<f", float(eps)))[0]
+        inv_c_bits = struct.unpack("<I", struct.pack("<f", 1.0 / c))[0]
         st_args = [(inv << 16) | inv, eps_bits]
     rd, cp, wr = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
     first = 0
@@ -159,8 +168,8 @@ def _build(z, pi, pj4, out, lo, device, stats=None, eps=None):
         modes[Z_CB] = ttnn.UnpackToDestMode.UnpackToDestFp32
     cfg.unpack_to_dest_mode = modes
     compute = ttnn.KernelDescriptor(kernel_source=str(KERNEL_DIR / "compute.cpp"), source_type=path,
-                                    core_ranges=grid, compile_time_args=[GRAN, n * kt, kt, eps_bits], runtime_args=cp,
-                                    defines=defines, config=cfg)
+                                    core_ranges=grid, compile_time_args=[GRAN, n * kt, kt, eps_bits, inv_c_bits],
+                                    runtime_args=cp, defines=defines, config=cfg)
     return [reader, writer, compute], cbs
 
 
@@ -187,7 +196,7 @@ def outer_residual(z, pi, pj, stats_eps=None):
         stats = ttnn.allocate_tensor_on_device(ttnn.Shape([B, n, n // 32, 64]), ttnn.float32, ttnn.ROW_MAJOR_LAYOUT,
                                                device, ttnn.DRAM_MEMORY_CONFIG)
     key = (device.id(), tuple(int(d) for d in z.shape), str(z.dtype), GRAN, DM, DEPTH, WRITE_FLUSH,
-           int(STATS_FAST), bool(DST2), bool(ACC4), len(pj4.shape), stats_eps)
+           int(STATS_FAST), bool(DST2), bool(ACC4), bool(FAST_PJ), len(pj4.shape), stats_eps)
     if key not in _CACHE:
         _CACHE[key] = _build(z, pi, pj4, out, lo, device, stats, stats_eps)
     kernels, cbs = _CACHE[key]

@@ -10,6 +10,8 @@
 #   sf1w   - GRAN=12, ACC4=1, WFL=1, STATS_FAST=1 (two-pass accurate + write flush)
 #   sf4w   - GRAN=12, ACC4=1, WFL=1, STATS_FAST=4 (fused two-pass HiFi4 xc^2 + write flush)
 #   sf5w   - GRAN=12, ACC4=1, WFL=1, STATS_FAST=5 (fused two-pass LoFi xc^2 + write flush)
+#   sf6w   - GRAN=12, ACC4=1, WFL=1, STATS_FAST=6, FAST_PJ=1 (one-pass exact fp32 1/C + hi/lo TF32 split)
+#   sf7w   - GRAN=12, ACC4=1, WFL=1, STATS_FAST=7, FAST_PJ=1 (same as sf6w with LoFi x*x)
 #   nostat - TT_BIO_LEVERS=-trimul_t1_stats, GRAN=12, ACC4=1, WFL=1
 set -u
 O=${1:?outdir}; C=${2:?cache}; shift 2
@@ -20,7 +22,7 @@ A="--spec $SPEC --weights nvidia/RFD4-Proteina --part wh --shared-box
    --max-foreign-cores 60 --batch 4 --batches 1 --max-attempts 1 --seed 1000"
 
 set_arm_env() {
-  unset TT_BIO_OR_GRAN TT_BIO_OR_WFL TT_BIO_OR_DST2 TT_BIO_OR_ACC4 TT_BIO_OR_STATS_FAST TT_BIO_LEVERS
+  unset TT_BIO_OR_GRAN TT_BIO_OR_WFL TT_BIO_OR_DST2 TT_BIO_OR_ACC4 TT_BIO_OR_STATS_FAST TT_BIO_OR_FAST_PJ TT_BIO_LEVERS
   case "$1" in
     base)   ;;
     acc4w)  export TT_BIO_OR_GRAN=12 TT_BIO_OR_ACC4=1 TT_BIO_OR_WFL=1 ;;
@@ -28,6 +30,8 @@ set_arm_env() {
     sf1w)   export TT_BIO_OR_GRAN=12 TT_BIO_OR_ACC4=1 TT_BIO_OR_WFL=1 TT_BIO_OR_STATS_FAST=1 ;;
     sf4w)   export TT_BIO_OR_GRAN=12 TT_BIO_OR_ACC4=1 TT_BIO_OR_WFL=1 TT_BIO_OR_STATS_FAST=4 ;;
     sf5w)   export TT_BIO_OR_GRAN=12 TT_BIO_OR_ACC4=1 TT_BIO_OR_WFL=1 TT_BIO_OR_STATS_FAST=5 ;;
+    sf6w)   export TT_BIO_OR_GRAN=12 TT_BIO_OR_ACC4=1 TT_BIO_OR_WFL=1 TT_BIO_OR_STATS_FAST=6 TT_BIO_OR_FAST_PJ=1 ;;
+    sf7w)   export TT_BIO_OR_GRAN=12 TT_BIO_OR_ACC4=1 TT_BIO_OR_WFL=1 TT_BIO_OR_STATS_FAST=7 TT_BIO_OR_FAST_PJ=1 ;;
     nostat) export TT_BIO_LEVERS=-trimul_t1_stats TT_BIO_OR_GRAN=12 TT_BIO_OR_ACC4=1 TT_BIO_OR_WFL=1 ;;
     *) echo "unknown arm: $1" >&2; return 2 ;;
   esac
