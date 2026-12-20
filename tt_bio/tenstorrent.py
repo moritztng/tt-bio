@@ -1197,7 +1197,7 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
           "trimul_t1_c448g2",
             "trimul_t2fold", "dit_mask8", "trimul_bres_b8", "ws_b8_plain", "dit_shard", "dit_shoist_mm", "dit_step_mm", "dit_fc123g", "dit_tl1", "dit_cond_grid", "dit_cond_l1", "dit_act_l1", "trimul_t1_psig", "trimul_t2_psig", "pz_device", "dit_mod16", "pair_mm_tr", "triatt_q10", "bres_ta_hifi3", "pair_block", "pair_tail",
            "pair_bias_rms", "pair_write_res", "dit_cond_steps", "trimul_bres_hifi2", "pair_tail_small", "pair_bf16z",
-           "pair_tail_cm", "pair_batch", "pair_block_hifi2", "pair_block_fast", "pair_block_lofi", "pair_block_lofi_h2", "trimul_t1g8", "trimul_tail_hifi2", "pair_bfp8z",
+           "pair_tail_cm", "pair_batch", "pair_block_hifi2", "pair_block_fast", "pair_block_lofi", "pair_block_lofi_h2", "trimul_t1g8", "trimul_tail_hifi2", "pair_bfp8z", "of3_pair_bfp8z",
            "trimul_t1_fgate", "trimul_t1_fgmask", "trimul_skip_ones_mask", "trimul_t1b8_near", "pair_x8", "pair_x8t", "triatt_sdpa_f32s", "tok_recycle_mm", "tok_w8", "trimul_x8", "ws_ln_resid", "dit_pad_short", "bg_featproc", "ef2_msa_ffn", "ef2_opm_proj",
            "trimul_t1_gx", "trimul_t1_big", "trimul_t1_lnpass", "trimul_t1split", "trimul_t1_hrr", "trimul_t1_b8b", "adaln_at", "adaln32", "dit_kl1", "mask_at_mix", "mask_at_mix_z8", "trunk_trace", "dit_z16",
            "dit_qkvf_h4", "dit_rec_at", "dit_rec_k", "dit_rec_g",
@@ -17882,7 +17882,14 @@ class PairformerLayer(Module):
                 zt = []   # z^T from the starting tail to the ending block (`triatt_tail_zt`), else unused
                 z = self.triangle_attention_start(z, attn_mask_start, add_to_input=True, zt=zt)
                 _layer_tap("tatt_start", z)
-                z = self.triangle_attention_end(z, attn_mask_end, add_to_input=True, zt=zt)
+                if z.dtype == ttnn.bfloat8_b:
+                    z16 = ttnn.typecast(z, ttnn.bfloat16)
+                    ttnn.deallocate(z)
+                    z16 = self.triangle_attention_end(z16, attn_mask_end, add_to_input=True, zt=zt)
+                    z = ttnn.typecast(z16, ttnn.bfloat8_b)
+                    ttnn.deallocate(z16)
+                else:
+                    z = self.triangle_attention_end(z, attn_mask_end, add_to_input=True, zt=zt)
                 _layer_tap("tatt_end", z)
             # Same lever as the starting triangle attention: the residual reads this update back
             # immediately, so assembling the row blocks into L1 removes the write and the read.
@@ -18096,6 +18103,12 @@ class Pairformer(Module):
                 MASK_TRANS_STATS["ones"] += 1
             MASK_TRANS_STATS["stacks"] += 1
             MASK_TRANS_STATS["blocks"] += len(self.blocks)
+        _cast_z8 = (lever("of3_pair_bfp8z") and lever("pair_bfp8z") and not ops.taping()
+                    and z.dtype == ttnn.bfloat16 and int(z.shape[-1]) == 128 and int(z.shape[-2]) % 32 == 0)
+        if _cast_z8:
+            z8 = ttnn.typecast(z, ttnn.bfloat8_b)
+            ttnn.deallocate(z)
+            z = z8
         for i, block in enumerate(self.blocks):
             if i in self.adapters:
                 z = self._adapt(z, i)
@@ -18113,6 +18126,10 @@ class Pairformer(Module):
             # masks after this call returns, so only the inference path may free them.
             ttnn.deallocate(trans_mask_z)
             ttnn.deallocate(trans_mask_s)
+        if _cast_z8 and z.dtype == ttnn.bfloat8_b:
+            z16 = ttnn.typecast(z, ttnn.bfloat16)
+            ttnn.deallocate(z)
+            z = z16
         if len(self.blocks) in self.adapters:
             z = self._adapt(z, len(self.blocks))
         return s, z
