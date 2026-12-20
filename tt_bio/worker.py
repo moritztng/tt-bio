@@ -1305,6 +1305,96 @@ def openfold3_device_fold(model, host: "OpenFold3HostInputs", *, sampling_steps:
         distogram=bool(distogram))
 
 
+def openfold3_device_fold_many(model, hosts: list["OpenFold3HostInputs"], *,
+                               sampling_steps: int, distogram: bool = False,
+                               progress_fn=None):
+    """Batched cross-fold OpenFold3 device path (`OpenFold3.fold_many`): runs B targets sharing
+    `(n_token, NP, nb)` through one batched `[B, NP, 3]` diffusion rollout."""
+    if len(hosts) == 1:
+        return [openfold3_device_fold(
+            model, hosts[0], sampling_steps=sampling_steps,
+            diffusion_samples=1, distogram=distogram, progress_fn=progress_fn)]
+
+    import numpy as np
+    import torch as _torch
+    from concurrent.futures import ThreadPoolExecutor
+
+    from tt_bio.envflags import env_flag
+    from tt_bio.openfold3_host_prep import (
+        DEVICE_REF_ATOM, ref_atom_embed, ref_atom_embed_device,
+        input_atom_transformer, run_input_atom_encoder)
+    from tt_bio.openfold3_weights import _sub
+    from tt_bio.tenstorrent import input_shapes, program_cache_for
+
+    dev = model.device
+    B = len(hosts)
+    program_cache_for(
+        (input_shapes(hosts[0].features), B, int(sampling_steps), "of3_many"), dev)
+    if getattr(model, "input_atom_transformer", None) is None:
+        model.input_atom_transformer = input_atom_transformer(model.ckc, model.sd)
+
+    rafe_sd = _sub(model.sd, "diffusion_module.atom_attn_enc.ref_atom_feature_embedder")
+    use_dev_rafe = env_flag(DEVICE_REF_ATOM, False)
+    rafe_futs = None
+    if not use_dev_rafe:
+        pool = getattr(model, "_rafe_pool", None)
+        if pool is None:
+            pool = ThreadPoolExecutor(max_workers=min(4, B), thread_name_prefix="of3-rafe")
+            model._rafe_pool = pool
+        rafe_futs = [pool.submit(ref_atom_embed, rafe_sd, h.features) for h in hosts]
+
+    targets = []
+    for k, host in enumerate(hosts):
+        ai = run_input_atom_encoder(dev, model.ckc, model.sd, host.features, host.aux,
+                                    model.input_atom_transformer)
+        s_input = _torch.cat(
+            [ai, host.features["restype"], host.features["profile"],
+             host.features["deletion_mean"].unsqueeze(-1)], dim=-1)
+        if use_dev_rafe:
+            cl0, plm0 = None, None
+            cl0_d, plm0_d = ref_atom_embed_device(
+                model.ckc, rafe_sd, host.features, host.aux["atom_mask"], n_pad=host.aux["NP"])
+        else:
+            cl0_d, plm0_d = None, None
+            cl0, plm0 = rafe_futs[k].result()
+        dm_aux_host = dict(
+            cl0=cl0, plm0=plm0, cl0_d=cl0_d, plm0_d=plm0_d, atom_mask=host.aux["atom_mask"],
+            atom_to_token_index=host.aux["atom_to_token_index"],
+            npe_q_indices=host.aux["npe_q_indices"], npe_k_indices=host.aux["npe_k_indices"],
+            zij_mask=host.aux["zij_mask"], key_block_idxs=host.aux["key_block_idxs"],
+            invalid_mask=host.aux["invalid_mask"], mask_trunked=host.aux["mask_trunked"],
+            atom_to_token_mean=host.aux["atom_to_token_mean"], nb=host.aux["nb"], NP=host.aux["NP"])
+        ca_mask = host.aux["ca_mask"]
+        atom_to_token = host.aux["atom_to_token_index"].long()
+        polymer_token = (host.features["is_protein"] | host.features["is_rna"]
+                         | host.features["is_dna"]).bool()
+        confidence_aux = dict(
+            representative_atom_indices=_torch.from_numpy(
+                np.flatnonzero(ca_mask.numpy())).long(),
+            max_atom_per_token_mask=host.aux["max_atom_per_token_mask"],
+            atom_array=host.features["atom_array"], asym_id=host.features["asym_id"],
+            atom_to_token_index=atom_to_token, atom_mask=host.features["atom_mask"].bool(),
+            polymer_mask=polymer_token[atom_to_token],
+            repr_batch={key: host.features[key] for key in (
+                "is_protein", "is_dna", "is_rna", "is_atomized", "restype",
+                "start_atom_index", "atom_mask", "token_mask")},
+            frame_batch={key: host.features[key] for key in (
+                "is_protein", "is_dna", "is_rna", "is_atomized", "restype",
+                "start_atom_index", "atom_mask", "token_mask",
+                "num_atoms_per_token", "asym_id")})
+        targets.append(dict(
+            template_feat=host.template_feat, template_slots=host.template_slots,
+            msa_feat=host.msa_feat, s_input=s_input,
+            relpos=host.relpos, token_bonds=host.features["token_bonds"],
+            token_mask=host.features["token_mask"], dm_aux_host=dm_aux_host,
+            n_atom=host.aux["n_atom"], n_token=host.aux["n_token"],
+            seed=int(host.seed), confidence_aux_host=confidence_aux))
+
+    return model.fold_many(
+        targets, no_rollout_steps=int(sampling_steps),
+        progress_fn=progress_fn, distogram=bool(distogram))
+
+
 def _rebind_boltz_runtime_args(model: Any, kwargs: dict[str, Any] | None) -> None:
     """Refresh Boltz-2's per-run dicts on a resident model so run_config_hash can
     ignore them without leaking the previous run's sampling or steering options."""
@@ -2144,6 +2234,9 @@ class _WorkerState:
         predict_one, so callers can always use this entry point. Targets must share their
         atom and token counts (bucket first) -- a mismatch raises.
         """
+        if (cfg.get("model") in ("openfold3", "openbind") and len(paths) > 1
+                and int(cfg["diffusion_samples"]) == 1):
+            return self._predict_openfold3_many(paths, cfg)
         if (cfg.get("model") not in _protenix_family() or len(paths) == 1
                 or int(cfg["diffusion_samples"]) != 1
                 or any(_target_seed(p, cfg) != (cfg.get("seed") or 0) for p in paths)):
@@ -2455,6 +2548,54 @@ class _WorkerState:
             "samples": num_samples,
         }
         return metrics, None, {"record": types.SimpleNamespace(affinity=False)}
+
+    def _predict_openfold3_many(self, paths: list[Path], cfg: dict[str, Any]):
+        """Batched OpenFold3 fold via `openfold3_device_fold_many` (`OpenFold3.fold_many`)."""
+        import types
+        from concurrent.futures import ThreadPoolExecutor
+        from tt_bio.esmfold2 import report_progress
+
+        model_name = cfg.get("model", "openfold3")
+        levers = tuple(getattr(self.model, "_levers", ()))
+        with ThreadPoolExecutor(max_workers=min(4, len(paths)), thread_name_prefix="of3-prep") as ex:
+            hosts = list(ex.map(
+                lambda p: openfold3_host_inputs(p, cfg, model_name=model_name, levers=levers),
+                paths))
+        key0 = (hosts[0].aux["n_token"], hosts[0].aux["NP"], hosts[0].aux["nb"])
+        if any((h.aux["n_token"], h.aux["NP"], h.aux["nb"]) != key0 for h in hosts[1:]):
+            return [self.predict_one(p, cfg) for p in paths]
+
+        results = openfold3_device_fold_many(
+            self.model, hosts, sampling_steps=int(cfg["sampling_steps"]),
+            distogram=bool(cfg.get("write_pae")), progress_fn=report_progress)
+
+        struct_dir = Path(cfg["struct_dir"])
+        fmt = cfg["output_format"]
+        outputs = []
+        for path, host, result in zip(paths, hosts, results):
+            chains, of3_query, features, msa_feat = host.chains, host.of3_query, host.features, host.msa_feat
+            confs = result.confidence
+            best = confs[0]
+            _write_atom_array_structure(
+                features["atom_array"], result.samples[0], struct_dir / f"{path.stem}.{fmt}", fmt,
+                b_factors=best["plddt_atom"] * 100.0)
+            metrics = {
+                "complex_plddt": round(best["plddt"], 6), "plddt": round(best["plddt"], 6),
+                "ptm": round(best.get("ptm", 0.0), 6), "iptm": round(best.get("iptm", 0.0), 6),
+                "confidence_score": round(best["ranking_score"], 6), **_chain_rows(best),
+                "n_residues": sum(len(cseq) for _c, cseq, _s, _mt, _mods in chains),
+                "n_chains": len(chains), "n_tokens": int(features["restype"].shape[0]),
+                "msa": any(c.main_msa_file_paths for c in of3_query.chains),
+                "msa_depth": int(msa_feat.shape[0]),
+                "n_atoms": int(result.samples[0].shape[0]), "samples": 1,
+            }
+            if cfg.get("write_pae"):
+                from tt_bio import confidence_export
+                confidence_export.write(struct_dir, path.stem, model_name,
+                                        pae=best["pae"], pde=best["pde"], distogram=best["distogram"],
+                                        cutoff=cfg.get("contact_cutoff", 8.0))
+            outputs.append((metrics, None, {"record": types.SimpleNamespace(affinity=False)}))
+        return outputs
 
     def _predict_openfold3_one(self, path: Path, cfg: dict[str, Any]):
         """OpenFold3 fold: sequence(s) -> per-chain MSA -> fixture-free on-device fold

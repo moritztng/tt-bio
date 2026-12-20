@@ -181,7 +181,7 @@ class OF3AtomTransformer(Module):
             xk = ttnn.typecast(xk, self._act_dtype)
         return ttnn.multiply(xk, valid_mask)
 
-    def _invariants(self, s, z, key_block_idxs_tt, valid_mask, nb):
+    def _invariants(self, s, z, key_block_idxs_tt, valid_mask, nb, sup_only=False):
         """Everything in a block that is a pure function of (s, z).
 
         In the sampler rollout ``s`` is the atom conditioning ``cl`` and ``z`` the blocked
@@ -189,32 +189,36 @@ class OF3AtomTransformer(Module):
         rollout instead of once per step. The sampler owns the cache, so a cached tensor
         must never be deallocated by a consumer."""
         nq, nk, H = self.N_QUERY, self.N_KEY, self.N_HEADS
+        B = int(s.shape[0])
         z_ln = ttnn.layer_norm(z, weight=self.ln_z_w, epsilon=1e-5,
                                compute_kernel_config=self.compute_kernel_config)
         z_bias = []
         for b in range(3):
             zb = self._lin(z_ln, f"blocks.{b}.attention_pair_bias.linear_z.weight")
             zb = ttnn.to_layout(zb, ttnn.ROW_MAJOR_LAYOUT)
-            zb = ttnn.permute(ttnn.reshape(zb, (1, nb, nq, nk, H)), (0, 1, 4, 2, 3))
+            zb = ttnn.permute(ttnn.reshape(zb, (B, nb, nq, nk, H)), (0, 1, 4, 2, 3))
             z_bias.append(ttnn.to_layout(zb, ttnn.TILE_LAYOUT))
         ttnn.deallocate(z_ln)
-        # s blocks are fixed across blocks (s = cl does not evolve).
-        s_q = ttnn.to_layout(s, ttnn.ROW_MAJOR_LAYOUT)
-        s_q = ttnn.reshape(s_q, (1, nb, nq, 128))
-        s_q = ttnn.to_layout(s_q, ttnn.TILE_LAYOUT)
-        s_k = self._gather_keys(s, key_block_idxs_tt, valid_mask, nb)
+        if sup_only:
+            s_q, s_k = (), ()
+        else:
+            s_q = ttnn.to_layout(s, ttnn.ROW_MAJOR_LAYOUT)
+            s_q = ttnn.reshape(s_q, (B, nb, nq, 128))
+            s_q = ttnn.to_layout(s_q, ttnn.TILE_LAYOUT)
+            s_k = self._gather_keys(s, key_block_idxs_tt, valid_mask, nb)
         ada_raw = [self._lin(s, f"blocks.{b}.attention_pair_bias.linear_ada_out.weight",
                              f"blocks.{b}.attention_pair_bias.linear_ada_out.bias")
                    for b in range(3)]
         cg_raw = [self._lin(s, f"blocks.{b}.conditioned_transition.linear_g.weight",
                             f"blocks.{b}.conditioned_transition.linear_g.bias")
                   for b in range(3)]
-        # The AdaLN conditioning half reads s_q / s_k / s, all three invariant, so the nine
-        # layer_norm + 2-linear groups are nine tensor pairs per rollout, not per call.
         ada_s = ()          # a cached None would break the sampler free walk
         if _T.ADALN_S_HOIST:
-            ada_s = [(self._sig(self.adaln_q[b].s_terms(s_q)), self._sig(self.adaln_k[b].s_terms(s_k)),
-                      self._sig(self.adaln_t[b].s_terms(s))) for b in range(3)]
+            if sup_only:
+                ada_s = [((), (), self._sig(self.adaln_t[b].s_terms(s))) for b in range(3)]
+            else:
+                ada_s = [(self._sig(self.adaln_q[b].s_terms(s_q)), self._sig(self.adaln_k[b].s_terms(s_k)),
+                          self._sig(self.adaln_t[b].s_terms(s))) for b in range(3)]
         if self._sig_gates():
             ada_raw = [ttnn.sigmoid(g) for g in ada_raw]
             cg_raw = [ttnn.sigmoid(g) for g in cg_raw]
@@ -277,6 +281,36 @@ class OF3AtomTransformer(Module):
         mask with the scores. The AdaLN conditioning terms are taken on the per-atom ``s``: the
         query and key rows are now per atom, not per window copy."""
         nq, nk, H, dh = self.N_QUERY, self.N_KEY, self.N_HEADS, self.HEAD_DIM
+        if isinstance(key_block_idxs_tt, (list, tuple)):
+            B = len(key_block_idxs_tt)
+            offs, leads = [], []
+            for k in range(B):
+                idx = ttnn.to_torch(key_block_idxs_tt[k]).reshape(nb, nk).long()
+                ws = idx[:, 0]
+                off_k = ws - torch.arange(nb) * nq
+                if not torch.equal(idx, ws[:, None] + torch.arange(nk)) or int(off_k.max()) > 0:
+                    return ()
+                offs.append(off_k)
+                leads.append(-(int(off_k.min()) // nq) * nq)
+            lead = max(leads)
+            W = lead + nk
+            out = []
+            for b in range(3):
+                parts = []
+                for k in range(B):
+                    zb_k = ttnn.slice(z_bias[b], [k, 0, 0, 0, 0], [k + 1, nb, H, nq, nk])
+                    bk = (self._superset_host(zb_k, mask_bias[k], offs[k] + lead, W, nb) if _SUPERSET_HOST
+                          else self._superset_device(zb_k, mask_bias[k], offs[k] + lead, W, nb))
+                    ttnn.deallocate(zb_k)
+                    parts.append(bk)
+                bias = ttnn.concat(parts, dim=0) if B > 1 else parts[0]
+                if B > 1:
+                    for bk in parts:
+                        ttnn.deallocate(bk)
+                terms = ((self._sig(self.adaln_q[b].s_terms(s)), self._sig(self.adaln_k[b].s_terms(s)))
+                         if _T.ADALN_S_HOIST else ((), ()))
+                out.append((bias, *terms))
+            return out
         idx = ttnn.to_torch(key_block_idxs_tt).reshape(nb, nk).long()
         ws = idx[:, 0]
         off = ws - torch.arange(nb) * nq                 # window start relative to the block
@@ -397,9 +431,10 @@ class OF3AtomTransformer(Module):
         scale = self.HEAD_DIM ** -0.5
         nq, nk, H, dh = self.N_QUERY, self.N_KEY, self.N_HEADS, self.HEAD_DIM
 
+        _sup_only = isinstance(key_block_idxs_tt, (list, tuple))
         z_bias, s_q, s_k, ada_raw, cg_raw, ada_s = _cached(
             cache, (id(self), "block_invariants"),
-            lambda: self._invariants(s, z, key_block_idxs_tt, valid_mask, nb))
+            lambda: self._invariants(s, z, key_block_idxs_tt, valid_mask, nb, sup_only=_sup_only))
 
         S = a.shape[0]
         # The superset bias is built on the host, so a taped (training) forward keeps the
@@ -485,6 +520,8 @@ class OF3AtomTransformer(Module):
             x, x_l1 = ttnn.to_memory_config(x, ttnn.DRAM_MEMORY_CONFIG), x
             if x_l1 is not x:
                 ttnn.deallocate(x_l1)
+        if n_atom == NP:
+            return x
         x = ttnn.to_layout(x, ttnn.ROW_MAJOR_LAYOUT)
         x = ttnn.slice(x, [0, 0, 0], [S, n_atom, 128])
         return ttnn.to_layout(x, ttnn.TILE_LAYOUT)

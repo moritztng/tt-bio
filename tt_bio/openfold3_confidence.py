@@ -452,6 +452,129 @@ class OF3ConfidenceHead:
             "zij_conf": z,
         }
 
+    def _forward_device_infer(self, si_input, si_trunk, zij_trunk, repr_x_pred,
+                              max_atom_per_token_mask, use_zij_trunk_embedding=True,
+                              token_mask=None, shared=None, return_pair=False, bin_vectors=None):
+        """Fast device-s inference path (lever `conf_dev_s`): runs all 4 confidence Pairformer
+        blocks and heads on device (~145 ms at 512 tokens vs ~380 ms for host s-path), reuses
+        resident trunk device tensors when provided in `shared`, projects pae/pde on device via
+        `bin_vectors`, and skips distogram when `shared` already carries it (including None)."""
+        if shared is None:
+            shared = {}
+        N = int(repr_x_pred.shape[0])
+        to_bf16 = lambda x: ttnn.from_torch(
+            x.float().contiguous(), layout=ttnn.TILE_LAYOUT, device=self.dev, dtype=ttnn.bfloat16)
+        own = []
+        si_in_d = shared.get("si_input_d")
+        if si_in_d is None or int(si_in_d.shape[1]) != N:
+            si_in_d = to_bf16(si_input.unsqueeze(0)); own.append(si_in_d)
+        si_tr_d = shared.get("si_trunk_d")
+        if si_tr_d is None or int(si_tr_d.shape[1]) != N:
+            si_tr_d = to_bf16(si_trunk.unsqueeze(0)); own.append(si_tr_d)
+        z_tr_d = shared.get("zij_trunk_d")
+        if z_tr_d is None or int(z_tr_d.shape[1]) != N:
+            z_tr_d = to_bf16(zij_trunk.unsqueeze(0)); own.append(z_tr_d)
+
+        oh_d = self.distance_onehot(repr_x_pred)
+        pe = "pairformer_embedding."
+        z0 = z_tr_d if use_zij_trunk_embedding else ttnn.multiply(z_tr_d, 0.0)
+        li = ttnn.reshape(self._lin(si_in_d, pe + "linear_i.weight"), (1, N, 1, _C_Z))
+        z = ttnn.add(z0, li); ttnn.deallocate(li)
+        if z0 is not z_tr_d:
+            ttnn.deallocate(z0)
+        lj = ttnn.reshape(self._lin(si_in_d, pe + "linear_j.weight"), (1, 1, N, _C_Z))
+        z = ttnn.add_(z, lj); ttnn.deallocate(lj)
+        ld = self._lin(oh_d, pe + "linear_distance.weight"); ttnn.deallocate(oh_d)
+        z = ttnn.add_(z, ld); ttnn.deallocate(ld)
+
+        pm_d = attn_d = None
+        if token_mask is not None:
+            tm = torch.as_tensor(token_mask).reshape(-1).float()
+            pm_d = to_bf16((tm[:, None] * tm[None, :]).reshape(1, N, N))
+            attn_d = to_bf16(((1.0 - tm) * -1e9).reshape(1, 1, 1, N))
+
+        s, z_out = self.pf(si_tr_d, z, pm_d, attn_d, attn_d)
+        if z_out is not z:
+            ttnn.deallocate(z)
+        z = z_out
+        if pm_d is not None:
+            ttnn.deallocate(pm_d); ttnn.deallocate(attn_d)
+
+        if "distogram" not in shared:
+            shared["distogram"] = self.distogram_device(z_tr_d)
+        distogram_logits = shared["distogram"]
+
+        # Atom heads (fp32 LN + fp32 linear, exact match to forward_device)
+        s_ln_p = self._ln(s, "plddt", fp32=True)
+        plddt_d = self._lin(s_ln_p, "plddt.linear.weight"); ttnn.deallocate(s_ln_p)
+        s_ln_r = self._ln(s, "experimentally_resolved", fp32=True)
+        res_d = self._lin(s_ln_r, "experimentally_resolved.linear.weight"); ttnn.deallocate(s_ln_r)
+        plddt_h = torch.Tensor(ttnn.to_torch(plddt_d)).float(); ttnn.deallocate(plddt_d)
+        res_h = torch.Tensor(ttnn.to_torch(res_d)).float(); ttnn.deallocate(res_d)
+        if s is not si_tr_d:
+            ttnn.deallocate(s)
+
+        m = max_atom_per_token_mask.bool()
+        plddt_logits = plddt_h.reshape(N * _MAX_ATOMS_PER_TOKEN, 50)[m]
+        resolved_logits = res_h.reshape(N * _MAX_ATOMS_PER_TOKEN, 2)[m]
+
+        # Pair heads (pae / pde, reduced on device when bin_vectors provided)
+        if bin_vectors is not None:
+            z32 = ttnn.typecast(z, ttnn.float32)
+            w_d = ttnn.from_torch(bin_vectors.float().reshape(1, 1, *bin_vectors.shape),
+                                  layout=ttnn.TILE_LAYOUT, device=self.dev, dtype=ttnn.float32)
+            proj = {}
+            for h in ("pae", "pde"):
+                zn = self._ln(z32, h, fp32=True)
+                lg = self._lin(zn, h + ".linear.weight"); ttnn.deallocate(zn)
+                if h == "pde":
+                    lt = ttnn.permute(lg, (0, 2, 1, 3))
+                    sym = ttnn.add(lg, lt); ttnn.deallocate(lt); ttnn.deallocate(lg); lg = sym
+                pr = ttnn.softmax(lg, dim=-1, numeric_stable=True,
+                                   compute_kernel_config=self.compute_kernel_config)
+                ttnn.deallocate(lg)
+                pj = ttnn.matmul(pr, w_d, compute_kernel_config=self.compute_kernel_config)
+                ttnn.deallocate(pr)
+                proj[h] = torch.Tensor(ttnn.to_torch(pj)).float().reshape(N, N, -1)
+                ttnn.deallocate(pj)
+            ttnn.deallocate(w_d); ttnn.deallocate(z32)
+            zij_conf = (torch.Tensor(ttnn.to_torch(z)).float().reshape(N, N, _C_Z)
+                        if return_pair else None)
+            ttnn.deallocate(z)
+            for t in own:
+                ttnn.deallocate(t)
+            return {
+                "plddt_logits": plddt_logits,
+                "experimentally_resolved_logits": resolved_logits,
+                "pae_logits": None, "pde_logits": None,
+                "pae_proj": proj["pae"], "pde_proj": proj["pde"][..., 0],
+                "distogram_logits": distogram_logits,
+                "si_conf": None, "zij_conf": zij_conf,
+            }
+
+        z32 = ttnn.typecast(z, ttnn.float32)
+        ln_pae = self._ln(z32, "pae", fp32=True)
+        pae_d = self._lin(ln_pae, "pae.linear.weight"); ttnn.deallocate(ln_pae)
+        pae_logits = torch.Tensor(ttnn.to_torch(pae_d)).float().reshape(N, N, -1); ttnn.deallocate(pae_d)
+        ln_pde = self._ln(z32, "pde", fp32=True)
+        plog_d = self._lin(ln_pde, "pde.linear.weight"); ttnn.deallocate(ln_pde)
+        lt = ttnn.permute(plog_d, (0, 2, 1, 3))
+        pde_d = ttnn.add(plog_d, lt); ttnn.deallocate(lt); ttnn.deallocate(plog_d)
+        pde_logits = torch.Tensor(ttnn.to_torch(pde_d)).float().reshape(N, N, -1); ttnn.deallocate(pde_d)
+        ttnn.deallocate(z32)
+        zij_conf = (torch.Tensor(ttnn.to_torch(z)).float().reshape(N, N, _C_Z)
+                    if return_pair else None)
+        ttnn.deallocate(z)
+        for t in own:
+            ttnn.deallocate(t)
+        return {
+            "plddt_logits": plddt_logits,
+            "experimentally_resolved_logits": resolved_logits,
+            "pae_logits": pae_logits, "pde_logits": pde_logits,
+            "distogram_logits": distogram_logits,
+            "si_conf": None, "zij_conf": zij_conf,
+        }
+
     def forward(self, si_input, si_trunk, zij_trunk, repr_x_pred,
                 max_atom_per_token_mask, use_zij_trunk_embedding=True,
                 s_path=None, dtype=None, token_mask=None, single_mask=None, shared=None,
@@ -489,8 +612,14 @@ class OF3ConfidenceHead:
             zij_conf:        [N_tok, N_tok, 128] (device z-path output); in fp32 inference
                              None unless ``return_pair`` (it is not otherwise pulled)
         """
-        N = si_trunk.shape[0]
+        N = int(si_trunk.shape[0]) if si_trunk is not None else int(shared["si_trunk_d"].shape[1])
         self._dtype = dtype or torch.float32
+        from . import tenstorrent as _T
+        if (s_path is None and self._dtype == torch.float32 and _T.lever("conf_dev_s")):
+            return self._forward_device_infer(
+                si_input, si_trunk, zij_trunk, repr_x_pred, max_atom_per_token_mask,
+                use_zij_trunk_embedding=use_zij_trunk_embedding, token_mask=token_mask,
+                shared=shared, return_pair=return_pair, bin_vectors=bin_vectors)
         if (s_path or _S_PATH_DEFAULT) == "device":
             to_dev = lambda x, dt=ttnn.bfloat16: ttnn.from_torch(
                 x.float().unsqueeze(0), layout=ttnn.TILE_LAYOUT, device=self.dev, dtype=dt)

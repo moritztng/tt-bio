@@ -64,7 +64,8 @@ class OF3AtomAttentionDecoder(Module):
                                      compute_kernel_config)
 
     def __call__(self, ai, ql, cl, plm, atom_mask_col, atom_to_token_index_tt,
-                 key_block_idxs_tt, valid_mask, mask_bias, n_atom, NP, nb, cache=None):
+                 key_block_idxs_tt, valid_mask, mask_bias, n_atom, NP, nb, cache=None,
+                 return_padded=False):
         # token -> atom broadcast: linear_q_in(ai) then gather by atom_to_token_index.
         q_in_tok = ttnn.linear(ai, self.w_q_in,
                                compute_kernel_config=self.compute_kernel_config,
@@ -74,9 +75,10 @@ class OF3AtomAttentionDecoder(Module):
             ttnn.deallocate(q_in_tok)
             q_in_tok = _bf
         S, n_tok_pad = q_in_tok.shape[0], q_in_tok.shape[1]
-        tok_idx = atom_to_token_index_tt if S == 1 else _cached(
+        tok_idx = (atom_to_token_index_tt
+                   if S == 1 or int(atom_to_token_index_tt.shape[-1]) == S * NP else _cached(
             cache, (id(self), "tok_idx", S),
-            lambda: sample_offset_index(atom_to_token_index_tt, S, n_tok_pad))
+            lambda: sample_offset_index(atom_to_token_index_tt, S, n_tok_pad)))
         q_in_2d = ttnn.reshape(ttnn.to_layout(q_in_tok, ttnn.ROW_MAJOR_LAYOUT),
                                (S * n_tok_pad, 128))
         bcast = ttnn.embedding(tok_idx, q_in_2d,
@@ -94,14 +96,15 @@ class OF3AtomAttentionDecoder(Module):
         ttnn.deallocate(bcast)
 
         # 3-block windowed cross-attention (reuses the gated OF3AtomTransformer).
+        at_n = NP if return_padded else n_atom
         ql_out = self.at(ql_aug, cl, plm, atom_mask_col, key_block_idxs_tt,
-                         valid_mask, mask_bias, n_atom, NP, nb,
-                         cache=cache)  # [1, n_atom, 128]
+                         valid_mask, mask_bias, at_n, NP, nb,
+                         cache=cache)  # [S, at_n, 128]
         ttnn.deallocate(ql_aug)
 
         # weight-only layer_norm + linear_q_out (c_atom -> 3); pad to NP for tiling,
-        # slice back to n_atom. LN is per-row so padded (zero) rows do not affect reals.
-        ql_out_pad = pad_dim(ql_out, self._act_dtype, n_atom, NP)
+        # slice back to n_atom unless return_padded=True (edm_device masks with m_dev).
+        ql_out_pad = ql_out if at_n == NP else pad_dim(ql_out, self._act_dtype, n_atom, NP)
         if ql_out_pad is not ql_out:
             ttnn.deallocate(ql_out)
         ln = ttnn.layer_norm(ql_out_pad, weight=self.ln_w, epsilon=1e-5,
@@ -109,8 +112,10 @@ class OF3AtomAttentionDecoder(Module):
         ttnn.deallocate(ql_out_pad)
         rl = ttnn.linear(ln, self.w_q_out,
                          compute_kernel_config=self.compute_kernel_config,
-                         core_grid=CORE_GRID_MAIN)  # [1, NP, 3]
+                         core_grid=CORE_GRID_MAIN)  # [S, NP, 3]
         ttnn.deallocate(ln)
+        if return_padded:
+            return rl
         rl = ttnn.to_layout(rl, ttnn.ROW_MAJOR_LAYOUT)
         rl = ttnn.slice(rl, [0, 0, 0], [S, n_atom, 3])
         return ttnn.to_layout(rl, ttnn.TILE_LAYOUT)
