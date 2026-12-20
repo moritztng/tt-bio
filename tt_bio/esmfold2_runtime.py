@@ -381,6 +381,28 @@ def _unpad(t, seq_len):
     return out
 
 
+def _disto_from_dev(dh_wrap, z):
+    """Compute W(z + z^T) + b as h = W z; h = h + h^T + b (4x less DRAM on permute+add) and download bf16."""
+    import ttnn
+    from tt_bio import tenstorrent as T
+    dm = dh_wrap.module
+    nb = int(z.t.shape[1])
+    c = int(z.t.shape[-1])
+    n_bins = int(dm.w.shape[-1])
+    if E.gate(_CONF_FLAT, "ef2_conf_flat") and nb > 1:
+        h = dm._lin(ttnn.reshape(z.t, (1, 1, nb * nb, c)), dm.w)
+        h = ttnn.reshape(h, (1, nb, nb, n_bins))
+    else:
+        h = dm._lin(z.t, dm.w)
+    ht = ttnn.permute(h, (0, 2, 1, 3))
+    ttnn.add_(h, ht)
+    ttnn.deallocate(ht)
+    ttnn.add_(h, dm.b)
+    out = torch.Tensor(T.download(h))[:, :z.seq_len, :z.seq_len]
+    ttnn.deallocate(h)
+    return out
+
+
 def _dev_forward(m, x):
     """An _Adapter's wrapped module on a device-resident pair: the trunk returns one, the distogram host logits."""
     import ttnn
@@ -471,8 +493,8 @@ def _read_narrow(t, ftw=None):
 CONF_RM_STATS = [0]
 
 
-def _expectations_dev(lg, vecs, ck):
-    """[1,L,L,64] logits on the device -> [1,L,L,K] host: E[vecs[:, k]] under softmax(logits) per pair."""
+def _expectations_proj_dev(lg, vecs, ck):
+    """[1,L,L,64] logits on the device -> unnormalized [1,L,L,K+1] projection on the device."""
     import ttnn
     x = ttnn.typecast(lg, ttnn.float32)
     m = ttnn.max(x, dim=-1, keepdim=True)
@@ -483,6 +505,13 @@ def _expectations_dev(lg, vecs, ck):
     ttnn.deallocate(d)
     pj = _pair_mm(e, vecs, ck)
     ttnn.deallocate(e)
+    return pj
+
+
+def _expectations_dev(lg, vecs, ck):
+    """[1,L,L,64] logits on the device -> [1,L,L,K] host: E[vecs[:, k]] under softmax(logits) per pair."""
+    import ttnn
+    pj = _expectations_proj_dev(lg, vecs, ck)
     out = _read_narrow(pj).float()
     ttnn.deallocate(pj)
     return out[..., :-1] / out[..., -1:]
@@ -563,21 +592,52 @@ def _conf_pair_dev(head, ftw, z, s_n, relpos, bonds, bins, mask, n, tm_per_bin):
             if t.is_allocated():
                 ttnn.deallocate(t)
         sc = lin(pair, w["ap"])
-        scores = _read_narrow(sc, ftw)[:, :L, :L, 0].float()
-        ttnn.deallocate(sc)
-        mk = mask[k:k + 1]
-        scores = scores + torch.where(mk[:, None, :].bool(), torch.zeros_like(scores), torch.full_like(scores, -1e9))
-        wt = ftw._from_torch(pad(torch.softmax(scores, dim=-1).reshape(1, L, 1, L), 1, 3))
+        if os.environ.get("TT_BIO_ESMFOLD2_CONF_DEV_POOL", "1") != "0":
+            sc_rm = ttnn.to_layout(sc, ttnn.ROW_MAJOR_LAYOUT)
+            ttnn.deallocate(sc)
+            sc_sl = ttnn.slice(sc_rm, [0, 0, 0, 0], [1, nb, nb, 1])
+            ttnn.deallocate(sc_rm)
+            sc_r = ttnn.reshape(sc_sl, (1, nb, 1, nb))
+            ttnn.deallocate(sc_sl)
+            sc_t = ttnn.to_layout(sc_r, ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16)
+            ttnn.deallocate(sc_r)
+            mk_pad = pad(mask[k].bool().cpu(), 0)
+            mt = ftw._from_torch(torch.where(mk_pad, 0.0, -1e9).reshape(1, 1, 1, nb))
+            ttnn.add_(sc_t, mt)
+            ttnn.deallocate(mt)
+            wt = ttnn.softmax(sc_t, dim=-1, numeric_stable=True)
+            ttnn.deallocate(sc_t)
+        else:
+            scores = _read_narrow(sc, ftw)[:, :L, :L, 0].float()
+            ttnn.deallocate(sc)
+            mk = mask[k:k + 1]
+            scores = scores + torch.where(mk[:, None, :].bool(), torch.zeros_like(scores), torch.full_like(scores, -1e9))
+            wt = ftw._from_torch(pad(torch.softmax(scores, dim=-1).reshape(1, L, 1, L), 1, 3))
         pooled = ttnn.matmul(wt, pair, compute_kernel_config=ck)  # per row i: weights[i] @ pair[i]
         ttnn.deallocate(wt)
         singles.append(head.row_attention_pooling.out_proj(ftw._to_torch(pooled)[:, :L, 0, :].float()))
         ttnn.deallocate(pooled)
         v_pae = up(centres, tm_per_bin[k].float().cpu(), one)
-        for norm, key, out, v in ((head.pae_ln, "pae", pae, v_pae), (head.pde_ln, "pde", pde, v_pde)):
-            xn = ln(pair, w[key + "_ln"], norm)
-            lg = swap(xn, lin(xn, w[key]))
-            out.append(_expectations_dev(lg, v, ck)[:, :L, :L, :])
-            ttnn.deallocate(lg)
+        if os.environ.get("TT_BIO_ESMFOLD2_CONF_CAT_EXP", "1") != "0":
+            xn_a = ln(pair, w["pae_ln"], head.pae_ln)
+            lg_a = swap(xn_a, lin(xn_a, w["pae"]))
+            pj_a = swap(lg_a, _expectations_proj_dev(lg_a, v_pae, ck))
+            xn_d = ln(pair, w["pde_ln"], head.pde_ln)
+            lg_d = swap(xn_d, lin(xn_d, w["pde"]))
+            pj_d = swap(lg_d, _expectations_proj_dev(lg_d, v_pde, ck))
+            pj_cat = ttnn.concat([pj_a, pj_d], dim=-1)
+            ttnn.deallocate(pj_a)
+            ttnn.deallocate(pj_d)
+            cat_h = _read_narrow(pj_cat).float()[:, :L, :L, :]
+            ttnn.deallocate(pj_cat)
+            pae.append(cat_h[..., :2] / cat_h[..., 2:3])
+            pde.append(cat_h[..., 3:4] / cat_h[..., 4:5])
+        else:
+            for norm, key, out, v in ((head.pae_ln, "pae", pae, v_pae), (head.pde_ln, "pde", pde, v_pde)):
+                xn = ln(pair, w[key + "_ln"], norm)
+                lg = swap(xn, lin(xn, w[key]))
+                out.append(_expectations_dev(lg, v, ck)[:, :L, :L, :])
+                ttnn.deallocate(lg)
         for t in (v_pae, pair):
             ttnn.deallocate(t)
     for t in (p0, v_pde):
@@ -2467,7 +2527,13 @@ def _run_trunk_stage(model, features, *, num_loops=3, seed=0):
         z = model.parcae_readout(z)
         z = model.parcae_coda(z, pair_attention_mask=pair_mask)
         z = z.float()
-        distogram_logits = model.distogram_head(z + z.transpose(-2, -3))
+        if (os.environ.get("TT_BIO_ESMFOLD2_FAST_DISTO", "1") != "0"
+                and isinstance(z, _DevPair)
+                and isinstance(model.distogram_head, _Adapter)
+                and isinstance(model.distogram_head.m, E.DistogramHeadModel)):
+            distogram_logits = _disto_from_dev(model.distogram_head.m, z)
+        else:
+            distogram_logits = model.distogram_head(z + z.transpose(-2, -3))
 
         sh = model.structure_head.m
         L = nb = int(x_inputs.shape[1])
@@ -2590,6 +2656,9 @@ def fold_many(model, items_spec, *, num_loops=3, num_sampling_steps=200, seeds=N
         return [hs[i:i + 1, :lens[i]] for i in range(B)]
 
     def _dec_one(i, o):
+        dl = o.get("distogram_logits")
+        if dl is not None and dl.dtype != torch.float32:
+            o = dict(o, distogram_logits=dl.float())
         feats, ci = prepped[i]
         return builder.decode(o, feats, ci,
                               num_diffusion_samples=1, complex_id=complex_ids[i])
