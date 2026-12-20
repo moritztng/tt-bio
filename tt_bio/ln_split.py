@@ -59,6 +59,15 @@ def _vec_ok(v, k):
                          and math.prod(int(d) for d in v.shape) == k and not v.is_sharded())
 
 
+def _pick_g_adaln(mt, kt, ncores):
+    """Pick column split factor G >= 2 for AdaLN, or G=1 (single-core-per-row-tile, zero barrier)
+    when G >= 2 does not fit on the grid and kt <= 32."""
+    g = max((d for d in range(2, kt + 1) if kt % d == 0 and mt * d <= ncores), default=None)
+    if g is None and kt <= 32 and mt >= 1:
+        return 1
+    return g
+
+
 def _build(x, out, w, b, g, eps, aff=None, sig_w=False, fast=False):
     """`aff`: None for gamma / beta vectors, else the AdaLN windows' (tile width, row tiles) of scale then shift."""
     dev = x.device()
@@ -79,6 +88,14 @@ def _build(x, out, w, b, g, eps, aff=None, sig_w=False, fast=False):
             ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(5, 9)),
             ttnn.CoreRange(ttnn.CoreCoord(6, 0), ttnn.CoreCoord(9, 8)),
         ])
+    elif g == 1:
+        ncores = min(mt, gx * gy)
+        ranges = [ttnn.CoreRange(ttnn.CoreCoord(0, y), ttnn.CoreCoord(gx - 1, y)) for y in range(ncores // gx)]
+        if ncores % gx:
+            y = ncores // gx
+            ranges.append(ttnn.CoreRange(ttnn.CoreCoord(0, y), ttnn.CoreCoord(ncores % gx - 1, y)))
+        grid = ttnn.CoreRangeSet(ranges)
+        groups = None
     else:
         ncores = mt * g
         cores = [ttnn.CoreCoord(c % gx, c // gx) for c in range(ncores)]
@@ -89,12 +106,22 @@ def _build(x, out, w, b, g, eps, aff=None, sig_w=False, fast=False):
             ranges.append(ttnn.CoreRange(ttnn.CoreCoord(0, y), ttnn.CoreCoord(ncores % gx - 1, y)))
         grid = ttnn.CoreRangeSet(ranges)
     rd, wr = ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
-    for r, grp in enumerate(groups):
-        gnoc = [dev.worker_core_from_logical_core(c) for c in grp]
-        peers = sum(([n.x, n.y] for n in gnoc), [])
-        for j, lc in enumerate(grp):
-            rd[lc.x][lc.y] = [r, j * kc]
-            wr[lc.x][lc.y] = [r, j * kc, j] + peers
+    if g == 1:
+        base, rem = divmod(mt, ncores)
+        pos = 0
+        for c in range(ncores):
+            nr = base + (1 if c < rem else 0)
+            cx, cy = c % gx, c // gx
+            rd[cx][cy] = [pos, nr]
+            wr[cx][cy] = [pos, nr]
+            pos += nr
+    else:
+        for r, grp in enumerate(groups):
+            gnoc = [dev.worker_core_from_logical_core(c) for c in grp]
+            peers = sum(([n.x, n.y] for n in gnoc), [])
+            for j, lc in enumerate(grp):
+                rd[lc.x][lc.y] = [r, j * kc]
+                wr[lc.x][lc.y] = [r, j * kc, j] + peers
     inv = struct.unpack("<I", struct.pack("<f", 1.0 / int(x.shape[-1])))[0] >> 16
     eps_bits = struct.unpack("<I", struct.pack("<f", float(eps)))[0]
     acc = lambda t: list(ttnn.TensorAccessorArgs(t).get_compile_time_args())  # noqa: E731
@@ -109,20 +136,31 @@ def _build(x, out, w, b, g, eps, aff=None, sig_w=False, fast=False):
         kernel_source=str(KERNEL_DIR / "writer.cpp"), source_type=src, core_ranges=grid,
         compile_time_args=[g, kt, kc] + acc(out), runtime_args=wr, common_runtime_args=[0],
         defines=defs, config=ttnn.WriterConfigDescriptor())
+    cp = None
+    if g == 1:
+        cp = ttnn.RuntimeArgs()
+        base, rem = divmod(mt, min(mt, gx * gy))
+        for c in range(min(mt, gx * gy)):
+            cp[c % gx][c // gx] = [base + (1 if c < rem else 0)]
     compute = ttnn.KernelDescriptor(
         kernel_source=str(KERNEL_DIR / "compute.cpp"), source_type=src, core_ranges=grid,
         compile_time_args=[kc, g, int(w is not None), int(b is not None), int(aff is not None), int(sig_w)],
+        runtime_args=cp,
         defines=defs,
         config=ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False,
                                             fp32_dest_acc_en=True))
     bf, f32 = ttnn.bfloat16, ttnn.float32
     cbs = [_cb(2, grid, kc, bf), _cb(7, grid, kc, bf), _cb(10, grid, 1, bf)]
     cbs += [_cb(i, grid, kc, bf) for i, v in ((8, w), (9, b)) if v is not None]
-    cbs += [_cb(i, grid, t, f32) for i, t in ((11, 1), (12, 1), (13, g), (14, 1), (15, 1), (18, g), (19, 1), (20, 1))]
+    if g == 1:
+        cbs += [_cb(i, grid, 1, f32) for i in (11, 14, 19, 20)]
+        sems = []
+    else:
+        cbs += [_cb(i, grid, t, f32) for i, t in ((11, 1), (12, 1), (13, g), (14, 1), (15, 1), (18, g), (19, 1), (20, 1))]
+        sems = [ttnn.SemaphoreDescriptor(id=i, core_ranges=grid, initial_value=0) for i in (0, 1)]
     cbs += [_cb(i, grid, kc, IM_DTYPE) for i in (16, 17)]
     if sig_w and w is not None:
         cbs.append(_cb(21, grid, kc, bf))
-    sems = [ttnn.SemaphoreDescriptor(id=i, core_ranges=grid, initial_value=0) for i in (0, 1)]
     return {"kernels": [reader, writer, compute], "cbs": cbs, "sems": sems}
 
 
@@ -162,18 +200,20 @@ def layer_norm(x, weight=None, bias=None, epsilon=1e-5, memory_config=None):
     return out
 
 
-def _win(win, rows, k):
+def _win(win, rows, k, mt=None):
     """An AdaLN window `(t, off, width, row)` (`tenstorrent._ColWin`) as (tile width, row tiles, page offset), or
-    None: bf16 TILE interleaved, `k` columns at a tile-aligned offset, one sample's `rows` a block, and either one
-    block or block `row` of several."""
+    None: bf16 TILE interleaved, `k` columns at a tile-aligned offset, one sample's `rows` a block (or a flattened
+    `[1, mt * 32, ...]` conditioning buffer when `mt` is passed), and either one block or block `row` of several."""
     t, off, width, row = win
     shape = [int(d) for d in t.shape]
     lead = math.prod(shape[:-2])
+    flat_ok = mt is not None and lead == 1 and row is None and shape[-2] == mt * TILE
     if (t.dtype != ttnn.bfloat16 or t.layout != ttnn.TILE_LAYOUT or t.is_sharded() or width != k or off % TILE
-            or off + width > shape[-1] or shape[-1] % TILE or shape[-2] != rows
+            or off + width > shape[-1] or shape[-1] % TILE or (shape[-2] != rows and not flat_ok)
             or not (lead == 1 if row is None else 0 <= row < lead)):
         return None
-    s, rh = shape[-1] // TILE, -(-rows // TILE)
+    s = shape[-1] // TILE
+    rh = mt if flat_ok else -(-rows // TILE)
     return s, rh, off // TILE + (row or 0) * rh * s
 
 
@@ -188,7 +228,7 @@ def can_adaln(a):
         return False
     gs = a.device().compute_with_storage_grid_size()
     kt, mt = k // TILE, int(a.volume()) // k // TILE
-    return any(kt % d == 0 and mt * d <= gs.x * gs.y for d in range(2, kt + 1))
+    return _pick_g_adaln(mt, kt, gs.x * gs.y) is not None
 
 
 def adaln(a, scale, shift, epsilon=1e-5, sig_w=False, memory_config=None, fast=False):
@@ -205,17 +245,18 @@ def adaln(a, scale, shift, epsilon=1e-5, sig_w=False, memory_config=None, fast=F
             or list(a.shape) != pad or k % TILE or _ops.declines_under_tape("adaln")):
         STATS[1] += 1
         return None
-    ws, wb = _win(scale, pad[-2], k), _win(shift, pad[-2], k)
     dev = a.device()
     gs = dev.compute_with_storage_grid_size()
     kt, mt = k // TILE, int(a.volume()) // k // TILE
-    g = max((d for d in range(2, kt + 1) if kt % d == 0 and mt * d <= gs.x * gs.y), default=None)
+    ws, wb = _win(scale, pad[-2], k, mt=mt), _win(shift, pad[-2], k, mt=mt)
+    g = _pick_g_adaln(mt, kt, gs.x * gs.y)
     if ws is None or wb is None or g is None:
         STATS[1] += 1
         return None
     out = ttnn.allocate_tensor_on_device(a.shape, ttnn.bfloat16, ttnn.TILE_LAYOUT, dev, mc)
     aff = (ws[0], ws[1], wb[0], wb[1])
-    key = (dev.id(), tuple(pad), "adaln", aff, float(epsilon), g, IM_DTYPE,
+    from .tenstorrent import device_generation
+    key = (device_generation(), dev.id(), tuple(pad), "adaln", aff, float(epsilon), g, IM_DTYPE,
            a.memory_config().buffer_type, mc.buffer_type,
            scale[0].memory_config().buffer_type, shift[0].memory_config().buffer_type,
            bool(sig_w), bool(fast))

@@ -7,12 +7,11 @@
 #include "api/compute/tile_move_copy.h"
 #include "api/compute/pack.h"
 #include "api/compute/compute_kernel_api.h"
-#ifdef MM_GRES_SIG
-#ifdef MM_GRES_SIG_BF16
+#if defined(MM_GRES_SIG) && defined(MM_GRES_SIG_BF16)
 #include "../trimul_gin_moved/sigmoid_poly.hpp"
-#else
-#include "../dit_ew_f32/dit_ew_sfpu.hpp"
 #endif
+#if (defined(MM_GRES_SIG) && !defined(MM_GRES_SIG_BF16)) || defined(MM_GRES_IN_GATE)
+#include "../dit_ew_f32/dit_ew_sfpu.hpp"
 #endif
 
 void kernel_main() {
@@ -27,6 +26,11 @@ void kernel_main() {
     constexpr uint32_t cb_out = tt::CBIndex::c_4;
     constexpr uint32_t cb_f32 = tt::CBIndex::c_5;
     constexpr uint32_t cb_sig = tt::CBIndex::c_6;
+#ifdef MM_GRES_IN_GATE
+    constexpr uint32_t cb_o_raw = tt::CBIndex::c_7;
+    constexpr uint32_t cb_g_raw = tt::CBIndex::c_8;
+    constexpr uint32_t cb_xg = tt::CBIndex::c_9;
+#endif
     constexpr uint32_t blk_tiles = 2 * KB;
 
     mm_block_init(cb_in0, cb_in1, cb_f32, false, 2, 2, KB);
@@ -49,6 +53,9 @@ void kernel_main() {
         tile_regs_acquire();
         for (uint32_t i = 0; i < 4; ++i) copy_tile(cb_gate, i, i);
 #ifdef MM_GRES_SIG_BF16
+#ifdef MM_GRES_IN_GATE
+        MATH((llk_math_eltwise_unary_sfpu_sigmoid_init<false>()));
+#endif
         for (uint32_t i = 0; i < 4; ++i)
             MATH((llk_math_eltwise_unary_sfpu_sigmoid<false, false>(i, VectorMode::RC)));
 #else
@@ -67,6 +74,41 @@ void kernel_main() {
 
         cb_reserve_back(cb_f32, 4);
         for (uint32_t b = 0; b < NB; ++b) {
+#ifdef MM_GRES_IN_GATE
+            cb_wait_front(cb_o_raw, blk_tiles);
+            cb_wait_front(cb_g_raw, blk_tiles);
+            cb_reserve_back(cb_xg, blk_tiles);
+            if (b > 0) {
+                PACK((llk_pack_reconfig_l1_acc(0)));
+            }
+            reconfig_data_format_srca(cb_o_raw);
+            pack_reconfig_data_format(cb_xg);
+            copy_tile_to_dst_init_short(cb_o_raw);
+            MATH((ckernel::sfpu::_dit_ew_sfpu_init_()));
+            for (uint32_t j = 0; j < blk_tiles; j += 2) {
+                tile_regs_acquire();
+                copy_tile(cb_o_raw, j, 0);
+                copy_tile(cb_o_raw, j + 1, 1);
+                copy_tile(cb_g_raw, j, 2);
+                copy_tile(cb_g_raw, j + 1, 3);
+                dit_ew_f32_tile<1, 2, 1>(0);
+                dit_ew_f32_tile<1, 2, 1>(1);
+                tile_regs_commit();
+                tile_regs_wait();
+                pack_tile(0, cb_xg);
+                pack_tile(1, cb_xg);
+                tile_regs_release();
+            }
+            cb_pop_front(cb_o_raw, blk_tiles);
+            cb_pop_front(cb_g_raw, blk_tiles);
+            cb_push_back(cb_xg, blk_tiles);
+            reconfig_data_format(cb_in1, cb_in0);
+            pack_reconfig_data_format(cb_f32);
+            mm_block_init_short(cb_in0, cb_in1, false, 2, 2, KB);
+            if (b > 0) {
+                PACK((llk_pack_reconfig_l1_acc(1)));
+            }
+#endif
             cb_wait_front(cb_in0, blk_tiles);
             cb_wait_front(cb_in1, blk_tiles);
             tile_regs_acquire();

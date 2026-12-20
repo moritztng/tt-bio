@@ -275,7 +275,6 @@ class _DiTBlock(Module):
         `hoist` (dit_shoist): the stack's wide (sc, sb, gates); this block's columns are read in place."""
         if hoist:
             l1 = self.l1(a)
-            an = ttnn.layer_norm(a, epsilon=1e-5, compute_kernel_config=self.compute_kernel_config)
             if len(hoist) > 4:
                 idx_base, sb_base = hoist[4]
                 rel = (2 * (self.idx - idx_base) + i) * C_A
@@ -283,6 +282,14 @@ class _DiTBlock(Module):
             else:
                 x_off = z_off = (2 * self.idx + i) * C_A
             sig_cons = len(hoist) > 3 and bool(hoist[3])
+            if not self._wormhole and self._act_dtype == ttnn.bfloat16 and _T.lever("adaln_at"):
+                from . import ln_split as _ln_split
+                out = _ln_split.adaln(
+                    a, (hoist[0], z_off, C_A, None), (hoist[1], x_off, C_A, None),
+                    epsilon=1e-5, sig_w=sig_cons, memory_config=l1.get("memory_config"), fast=True)
+                if out is not None:
+                    return out
+            an = ttnn.layer_norm(a, epsilon=1e-5, compute_kernel_config=self.compute_kernel_config)
             out = addcmul_at(hoist[1], an, hoist[0], C_A, x_off=x_off, z_off=z_off, sig_z=sig_cons, **l1)
             if out is not None:
                 ttnn.deallocate(an)
@@ -334,9 +341,6 @@ class _DiTBlock(Module):
         if g is None:
             g = lin(a_ln, self.w_g)
             ttnn.deallocate(a_ln)
-        o2 = ttnn.multiply(o, g, input_tensor_b_activations=[ttnn.UnaryOpType.SIGMOID])
-        ttnn.deallocate(g); ttnn.deallocate(o)
-
         use_gres96 = not self._wormhole and _T.lever("dit_gres_96")
         sig_cons = bool(hoist) and len(hoist) > 3 and bool(hoist[3])
         idx_rel = (self.idx - hoist[4][0]) if (hoist and len(hoist) > 4) else (getattr(self, "idx", 0) if hoist else 0)
@@ -345,14 +349,16 @@ class _DiTBlock(Module):
             og_win = (hoist[2], 2 * idx_rel * C_A, C_A, None) if hoist else None
             og_tmp = None if og_win is not None else lin(s, self.w_ada_out, bias=self.b_ada_out, activation="sigmoid")
             a2 = dit_mcast.matmul_gate_add_8x12v3(
-                o2, self.w_o, og_win if og_win is not None else og_tmp, a, lin_ckc,
-                memory_config=out_mc, sig_gate=sig_cons, sig_bf16=sig_cons)
+                o, self.w_o, og_win if og_win is not None else og_tmp, a, lin_ckc,
+                memory_config=out_mc, sig_gate=sig_cons, sig_bf16=sig_cons, in_gate=g)
             if og_tmp is not None:
                 ttnn.deallocate(og_tmp)
         if a2 is not None:
-            ttnn.deallocate(o2)
+            ttnn.deallocate(g); ttnn.deallocate(o)
             a = a2
         else:
+            o2 = ttnn.multiply(o, g, input_tensor_b_activations=[ttnn.UnaryOpType.SIGMOID])
+            ttnn.deallocate(g); ttnn.deallocate(o)
             o = lin(o2, self.w_o)
             ttnn.deallocate(o2)
             a2 = addcmul_at(a, o, hoist[2], C_A, z_off=2 * idx_rel * C_A, sig_z=sig_cons, **l1) if hoist else None
