@@ -22,6 +22,11 @@
 #ifndef OR_PJT
 #define OR_PJT 0
 #endif
+// OR_FAST_PJ (outer_residual.FAST_PJ): use 32-byte __builtin_memcpy instead of volatile uint32_t loop for the
+// local L1 row copy inside OR_PJT.
+#ifndef OR_FAST_PJ
+#define OR_FAST_PJ 0
+#endif
 // OR_STATS (outer_residual `stats_eps`): compute also forms each output row tile's LayerNorm statistics; the reader
 // fills its 1/K reduce scaler (c_5) and eps tile (c_6) once, as trimul_in_t1's reader does.
 #ifndef OR_STATS
@@ -106,12 +111,17 @@ void kernel_main() {
             if constexpr (!(OR_DM & 8)) {
                 const uint32_t r = bi % 32;
                 const uint32_t src = pt + ct * bs + (r >> 4) * 2 * FACE + (r & 15) * PROW;
+#if OR_FAST_PJ
+                __builtin_memcpy(reinterpret_cast<void*>(wj), reinterpret_cast<const void*>(src), PROW);
+                __builtin_memcpy(reinterpret_cast<void*>(wj + FACE), reinterpret_cast<const void*>(src + FACE), PROW);
+#else
                 volatile tt_l1_ptr uint32_t* s0 = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(src);
                 volatile tt_l1_ptr uint32_t* d0 = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(wj);
                 for (uint32_t q = 0; q < PROW / 4; ++q) {
                     d0[q] = s0[q];
                     d0[FACE / 4 + q] = s0[FACE / 4 + q];
                 }
+#endif
             }
 #else
             if constexpr (!(OR_DM & 2)) {
