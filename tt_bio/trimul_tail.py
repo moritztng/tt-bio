@@ -1329,24 +1329,19 @@ def _t2_shape_why(xs, xps, ln_w, ln_b, wp, g, resid, wg=None, res32=False):
     return None
 
 
-def _t2_tiles(kt, nt, Mb, gate=False, moved=None, extra=0, res32=False, grow=False, xcm8=False):
+def _t2_tiles(kt, nt, Mb, gate=False, moved=None, extra=0, res32=False, grow=False):
     """bf16-tile equivalents of T2's circular buffers per core (an fp32 tile counts 2). The GATE
     form adds Wg and the double-buffered xb rows, and computes g single-buffered. `moved` = (Cp, P):
     T2m assembles one x row at a time (Kt tiles instead of 2 Mb Kt), plus the gather's two-tile
     input (two rows of Kt - Cp tiles with `grow`), the Cp prev tiles and the stage, (Kt - Cp) * 32 channel
-    parts of 2048 / P bytes (or 1088 / 544 bytes when `xcm8` holds bfloat8_b tiles)."""
+    parts of 2048 / P bytes."""
     blk = Mb * nt
     bf16 = 2 * Mb * kt + kt * nt + 2 * blk + Mb * kt + blk + 2 * blk + 2 * blk + 2 * kt + 1
     if gate:
         bf16 += kt * nt + 2 * Mb * kt - blk
     if moved is not None:
         cp, P = moved
-        if xcm8:
-            st_bytes = (kt - cp) * TILE * (1088 if P == 1 else 544)
-            in_bytes = (2 * (kt - cp) if grow else 2) * 1088
-            bf16 += kt - 2 * Mb * kt + 2 * cp + -(-(st_bytes + in_bytes) // 2048)
-        else:
-            bf16 += kt - 2 * Mb * kt + (2 * (kt - cp) if grow else 2) + 2 * cp + -(-(kt - cp) * 32 // P)
+        bf16 += kt - 2 * Mb * kt + (2 * (kt - cp) if grow else 2) + 2 * cp + -(-(kt - cp) * 32 // P)
     bf16 += ((extra & 1) + (extra >> 1 & 1)) * nt + (2 * nt if extra & 4 else 0)
     if res32:   # c_2 and c_7 float32, plus c_21 the bf16 copy
         bf16 += 6 * blk
@@ -1394,10 +1389,9 @@ def _build_t2(x, ln_w, ln_b, wp, g, resid, grid, ckc, block, eps, wg=None, moved
     mcast = _t2_mcast(kt, nt, gate, EXTRA, grid, _rows(x) if moved is None else int(x.padded_shape[-1]) ** 2)
     mc, sems = _mcast_args(x.device(), gx, gy) if mcast else ([], [])
     me = lambda c: [int(c == 0)] if mcast else []  # noqa: E731
-    xcm8 = moved is not None and moved[0].dtype == ttnn.bfloat8_b
-    grow = moved is not None and T2_GROW and _t2_grow_fits(kt, nt, Mb, gate, moved[1] // TILE, moved[2], EXTRA, xcm8=xcm8)
+    grow = moved is not None and T2_GROW and _t2_grow_fits(kt, nt, Mb, gate, moved[1] // TILE, moved[2], EXTRA)
     stage_dbl = (moved is not None and T2_STAGE_DBL and not T2_SBIG
-                 and _t2_stage_dbl_fits(kt, nt, Mb, gate, moved[1] // TILE, moved[2], EXTRA, grow, xcm8=xcm8))
+                 and _t2_stage_dbl_fits(kt, nt, Mb, gate, moved[1] // TILE, moved[2], EXTRA, grow))
     core_grid = ttnn.CoreRangeSet(
         [ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(gx - 1, gy - 1))])
     rd, wr, cp = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
@@ -1488,7 +1482,7 @@ def _build_t2(x, ln_w, ln_b, wp, g, resid, grid, ckc, block, eps, wg=None, moved
             + acc(wp) + acc(wg if gate else wp) + acc(ln_w) + acc(ln_b)
             + acc(ex[0] if EXTRA & 1 else wp) + acc(ex[1] if EXTRA & 2 else wp) + acc(g) + acc(resid),
             runtime_args=rd, common_runtime_args=[0] * (10 + len(mc)),
-            defines=([("T2MCAST", "1")] if mcast else []) + ([("T2_ROT", "1")] if rot else []) + ([("T2_XCM8", "1")] if xcm8 else []) + _t2m_dm_defines(grow, stage_dbl, rd_gz),
+            defines=([("T2MCAST", "1")] if mcast else []) + ([("T2_ROT", "1")] if rot else []) + _t2m_dm_defines(grow, stage_dbl, rd_gz),
             config=ttnn.ReaderConfigDescriptor())
         writer = ttnn.KernelDescriptor(
             kernel_source=str(d / "writer_moved.cpp"), source_type=src, core_ranges=core_grid,
@@ -1553,10 +1547,10 @@ def _build_t2(x, ln_w, ln_b, wp, g, resid, grid, ckc, block, eps, wg=None, moved
     if res32:
         cbs.append(_cb(21, core_grid, 2 * blk))
     if moved is not None:
-        cbs.append(_cb_fmt(15, core_grid, 2 * (kt - Cp) if grow else 2, ttnn.bfloat8_b if xcm8 else ttnn.bfloat16))
+        cbs.append(_cb(15, core_grid, 2 * (kt - Cp) if grow else 2))
         if Cp:
             cbs.append(_cb(18, core_grid, 2 * Cp))
-        stage = (kt - Cp) * TILE * ((1088 if P == 1 else 544) if xcm8 else 2 * (TILE // P) * TILE)
+        stage = (kt - Cp) * TILE * 2 * (TILE // P) * TILE     # each channel's part: two faces' rows
         fmt = ttnn.CBFormatDescriptor(buffer_index=24, data_format=ttnn.bfloat16, page_size=stage)
         cbs.append(ttnn.CBDescriptor(total_size=(2 if stage_dbl else 1) * stage, core_ranges=core_grid, format_descriptors=[fmt]))
     if retile is not None:
@@ -1577,29 +1571,25 @@ def _t2m_dm_defines(grow, stage_dbl=False, rd_gz=0):
                                           ("T2_SBIG", T2_SBIG), ("T2_SSTR", T2_SSTR)) if v]
 
 
-def _t2_stage_dbl_fits(kt, nt, Mb, gate, cp, P, extra, grow, xcm8=False):
+def _t2_stage_dbl_fits(kt, nt, Mb, gate, cp, P, extra, grow):
     TT = _tt()
-    if xcm8:
-        extra_bytes = (kt - cp) * TILE * (1088 if P == 1 else 544)
-    else:
-        extra_bytes = -(-(kt - cp) * 32 // P) * MG.tile_bytes(ttnn.bfloat16)
-    return (_t2_tiles(kt, nt, Mb, gate, (cp, P), extra, grow=grow, xcm8=xcm8) * MG.tile_bytes(ttnn.bfloat16) + extra_bytes
+    extra_stage = -(-(kt - cp) * 32 // P)
+    return ((_t2_tiles(kt, nt, Mb, gate, (cp, P), extra, grow=grow) + extra_stage) * MG.tile_bytes(ttnn.bfloat16)
             <= 0.85 * TT._l1_bank_bytes())
 
 
-def _t2_grow_fits(kt, nt, Mb, gate, cp, P, extra, xcm8=False):
+def _t2_grow_fits(kt, nt, Mb, gate, cp, P, extra):
     TT = _tt()
-    return (_t2_tiles(kt, nt, Mb, gate, (cp, P), extra, grow=True, xcm8=xcm8) * MG.tile_bytes(ttnn.bfloat16)
+    return (_t2_tiles(kt, nt, Mb, gate, (cp, P), extra, grow=True) * MG.tile_bytes(ttnn.bfloat16)
             <= 0.85 * TT._l1_bank_bytes())
 
 
-def t2m_parts(kt, nt, Mb, gate, cp, min_parts=1, extra=0, xcm8=False):
+def t2m_parts(kt, nt, Mb, gate, cp, min_parts=1, extra=0):
     """Row parts per (it, jt) block for T2m: the fewest (>= min_parts) whose stage fits beside T2's
     buffers, or None. Fewer parts read each channel tile in fewer, longer pieces."""
     TT = _tt()
-    ps = (1, 2) if xcm8 else (1, 2, 4)
-    for P in (p for p in ps if p >= min_parts):
-        if ((TILE // P) % Mb == 0 and _t2_tiles(kt, nt, Mb, gate, (cp, P), extra, xcm8=xcm8) * MG.tile_bytes(ttnn.bfloat16)
+    for P in (p for p in (1, 2, 4) if p >= min_parts):
+        if ((TILE // P) % Mb == 0 and _t2_tiles(kt, nt, Mb, gate, (cp, P), extra) * MG.tile_bytes(ttnn.bfloat16)
                 <= 0.85 * TT._l1_bank_bytes()):
             return P
     return None
@@ -1955,12 +1945,10 @@ def t2cm_eligible(xcm, ln_w, ln_b, wp, g, resid, ckc=None, wg=None, ex=None, pre
     for t in (xcm, wp, g, resid) + ((wg,) if wg is not None else ()) + tuple(t for t in ex if t is not None):
         if t is None or t.layout != ttnn.TILE_LAYOUT:
             return "dtype"
-        # a plain-form g may be bfp8 (trimul_t1g8), as in fused_tail_ln; so may the stream16 z (pair_bfp8z),
-        # and xcm under trimul_t2_xcm8 (plain form, Cp == 0, P in {1, 2}).
+        # a plain-form g may be bfp8 (trimul_t1g8), as in fused_tail_ln; so may the stream16 z (pair_bfp8z)
         b8 = t.dtype == ttnn.bfloat8_b and (
             t is g and wg is None
-            or t is resid and (stream16 or (wg is None and prev is None and lever("pair_bfp8z")))
-            or (t is xcm and wg is None and prev is None and not stream16 and lever("trimul_t2_xcm8")))
+            or t is resid and (stream16 or (wg is None and prev is None and lever("pair_bfp8z"))))
         if t.dtype != ttnn.bfloat16 and not b8:
             return "dtype"
         if t.memory_config() != ttnn.DRAM_MEMORY_CONFIG:
@@ -1991,7 +1979,7 @@ def t2cm_eligible(xcm, ln_w, ln_b, wp, g, resid, ckc=None, wg=None, ex=None, pre
     if ex[3] is not None and (tuple(ex[3].padded_shape) != tuple(resid.padded_shape)
                               or ex[3].buffer_address() == resid.buffer_address()):
         return "out_shape"
-    return t2cm_fit(wp, wg is not None, _extra_bits(ex), c_off // TILE, xcm8=(xcm.dtype == ttnn.bfloat8_b))
+    return t2cm_fit(wp, wg is not None, _extra_bits(ex), c_off // TILE)
 
 
 # The most row parts T2CM's stage may take. Above it each channel tile is read in 256-byte pieces and the
@@ -2005,21 +1993,21 @@ def t2cm_eligible(xcm, ln_w, ln_b, wp, g, resid, ckc=None, wg=None, ex=None, pre
 T2CM_MAX_P = {"wormhole_b0": 1, "blackhole": 2}
 
 
-def t2cm_fit(wp, gate=False, extra=0, cp=0, xcm8=False):
+def t2cm_fit(wp, gate=False, extra=0, cp=0):
     """None when T2CM's stage fits L1 in at most T2CM_MAX_P parts for the [K, K] weight `wp`, else the reason."""
     arch_name = _tt().arch_name
-    P = _t2cm_parts(wp, 1, gate, extra, cp, xcm8=xcm8)
+    P = _t2cm_parts(wp, 1, gate, extra, cp)
     if P is None:
         return "l1"
     return "parts" if P > T2CM_MAX_P.get(arch_name(), 1) else None
 
 
-def _t2cm_parts(wp, min_parts=1, gate=False, extra=0, cp=0, xcm8=False):
+def _t2cm_parts(wp, min_parts=1, gate=False, extra=0, cp=0):
     """T2CM's row parts for the [K, K] weight `wp`, or None where T2 has no block or the stage fits beside it in no part
     count (c_z 512: T2 runs at (1, 16, 1, 1, 1), T2CM declines)."""
     kt, nt = _tiles(wp.shape[-2]), _tiles(wp.shape[-1])
     block = _t2_block(kt, nt)
-    return None if block is None else t2m_parts(kt, nt, block[0], gate, cp, min_parts, extra, xcm8=xcm8)
+    return None if block is None else t2m_parts(kt, nt, block[0], gate, cp, min_parts, extra)
 
 
 def bias_rows(b):
@@ -2116,8 +2104,7 @@ def fused_tail_ln_cm(xcm, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None
     block = _t2_block(kt, nt)
     gate, extra = wg is not None, _extra_bits(ex)
     c_off = 0 if prev is None else int(prev[1])
-    xcm8 = xcm.dtype == ttnn.bfloat8_b
-    parts = lambda m: _t2cm_parts(wp, m, gate, extra, c_off // TILE, xcm8=xcm8)  # noqa: E731
+    parts = lambda m: _t2cm_parts(wp, m, gate, extra, c_off // TILE)  # noqa: E731
     P = parts(T2CM_MIN_P or balance_split(_tiles(xcm.shape[2]) ** 2, grid[0] * grid[1])) or parts(1)
     spec = lambda t: (str(t.padded_shape), t.dtype, t.memory_config())
     key = ("t2cm", spec(xcm), spec(wp), spec(g), resid.dtype, spec(ln_w), spec(ln_b), tuple(grid),
