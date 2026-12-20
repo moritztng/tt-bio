@@ -1726,8 +1726,8 @@ def fused_tail_ln(x, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None, mov
     retile = None
     retile_in = T2PK_IN
     retile_batch = bool(T2_RETILE_BATCH or _lever("t2_retile_batch"))
-    rt_alias = bool(T2_RT_ALIAS)
-    drop_var = bool(T2_DROP_VAR)
+    rt_alias = bool(T2_RT_ALIAS or _lever("t2_rt_alias"))
+    drop_var = bool(T2_DROP_VAR or _lever("t2_rt_alias"))
     no_gb = bool(no_gb) and wg is None and moved is None and copy is None
     psig = _t2_psig(wg is not None, False, copy is not None, 0)
     if xcm is not None:
@@ -1756,7 +1756,7 @@ def fused_tail_ln(x, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None, mov
             mbs = (4, block[0]) if block[0] >= 2 else (4,)
         else:
             mbs = (block[0],) if block[0] >= 2 else ()
-        ins = (T2PK_IN,) if T2PK_IN == 1 else (T2PK_IN, 1)
+        ins = (1,) if (T2PK_IN == 1 or _lever("t2_pk_in1")) else (T2PK_IN, 1)
         picked = None
         for mb in mbs:
             if TILE % mb or (mb * nt) % 4:
@@ -1961,14 +1961,14 @@ def t2pk_preflight(xcm, x, kt, nt, grid, g, resid, wg=None, moved=None, copy=Non
             mbs = (4, block[0]) if block[0] >= 2 else (4,)
         else:
             mbs = (block[0],) if (block is not None and block[0] >= 2) else ()
-        ins = (T2PK_IN,) if T2PK_IN == 1 else (T2PK_IN, 1)
+        ins = (1,) if (T2PK_IN == 1 or _lever("t2_pk_in1")) else (T2PK_IN, 1)
         psig = _t2_psig(wg is not None, False, copy is not None, 0)
         all_dram = (g.memory_config() == ttnn.DRAM_MEMORY_CONFIG and resid.memory_config() == ttnn.DRAM_MEMORY_CONFIG)
         cap = int((0.91 if all_dram else 0.85) * TT._l1_bank_bytes())
         if not any(TILE % mb == 0 and (mb * nt) % 4 == 0
                    and _t2pk_cb_bytes(kt, nt, mb, x.dtype, g.dtype, resid.dtype,
                                       psig=psig, ln_batch=False, stats=False, pk_in=rin, no_gb=no_gb,
-                                      rt_alias=bool(T2_RT_ALIAS)) <= cap
+                                      rt_alias=bool(T2_RT_ALIAS or _lever("t2_rt_alias"))) <= cap
                    for mb in mbs for rin in ins):
             why = "l1"
     if why is not None and record:
