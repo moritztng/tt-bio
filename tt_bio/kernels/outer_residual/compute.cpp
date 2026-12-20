@@ -22,7 +22,8 @@
 #endif
 // OR_STATS_FAST: 0 = original two-pass ln_prologue::row_stats; 1 = two-pass with LN_FAST_MEAN + LN_FAST_VAR + LN_BLK=4
 // (defines set by host); 2 = one-pass fp32 E[x^2] - E[x]^2 with relu clamp; 3 = same as 2 with LoFi for x*x;
-// 4 = two-pass fused mean->cb_st and var+eps->rsqrt->cb_st (HiFi4 xc^2); 5 = same as 4 with LoFi for xc^2.
+// 4 = two-pass fused mean->cb_st and var+eps->rsqrt->cb_st (HiFi4 xc^2); 5 = same as 4 with LoFi for xc^2;
+// 6 = one-pass exact fp32 1/C + hi/lo TF32-split reduce (HiFi4 x*x); 7 = same as 6 with LoFi for x*x.
 #ifndef OR_STATS_FAST
 #define OR_STATS_FAST 0
 #endif
@@ -45,7 +46,11 @@
 #if OR_STATS_FAST >= 2 && OR_STATS_FAST <= 3
 #include "api/compute/copy_dest_values.h"
 #include "api/compute/eltwise_unary/relu.h"
-#elif OR_STATS_FAST >= 4
+#elif OR_STATS_FAST >= 4 && OR_STATS_FAST <= 5
+#include "api/compute/eltwise_unary/binop_with_scalar.h"
+#elif OR_STATS_FAST >= 6
+#include "api/compute/copy_dest_values.h"
+#include "api/compute/eltwise_unary/relu.h"
 #include "api/compute/eltwise_unary/binop_with_scalar.h"
 #endif
 #endif
@@ -68,6 +73,17 @@ inline void orz_rne_bf16_in_place() {
         sfpi::vInt lsb = (v >> 16) & 1;
         v = v + 0x7fff + lsb;
         sfpi::dst_reg[0] = v & static_cast<int>(0xFFFF0000);
+        sfpi::dst_reg++;
+    }
+}
+
+// Truncate float32 DEST tile to TF32 (top 10 mantissa bits exact in srcA unpack).
+template <bool APPROXIMATION_MODE, int ITERATIONS = 8>
+inline void orz_trunc_tf32_in_place() {
+#pragma GCC unroll 0
+    for (int d = 0; d < ITERATIONS; d++) {
+        sfpi::vInt v = sfpi::dst_reg[0];
+        sfpi::dst_reg[0] = v & static_cast<int>(0xFFFFE000);
         sfpi::dst_reg++;
     }
 }
@@ -107,7 +123,111 @@ struct StCbs {
 // truncation trimul T1 applies when it reads them as srcB.
 ALWI void forward_stats(uint32_t cb_i, uint32_t cb_j, uint32_t cb_out) {
     constexpr uint32_t cb_st = 29;
-#if OR_STATS_FAST >= 4
+#if OR_STATS_FAST >= 6
+    if constexpr (StCbs::Kt >= 2 && (StCbs::Kt % 2 == 0)) {
+        constexpr uint32_t EPS_BITS = get_compile_time_arg_val(3);
+        constexpr uint32_t INV_C_BITS = get_compile_time_arg_val(4);
+#if OR_STATS_FAST == 7
+        constexpr MathFidelity OR_QFID = MathFidelity::LoFi;
+#else
+        constexpr MathFidelity OR_QFID = MathFidelity::HiFi4;
+#endif
+        // 1. One-pass sum(x) -> DEST 0, sum(x^2) -> DEST 1, then hi/lo split into TF32-exact halves.
+        cb_wait_front(StCbs::x, StCbs::Kt);
+        reconfig_data_format(StCbs::x, StCbs::x);
+        pack_reconfig_data_format(StCbs::xc);
+        cb_reserve_back(StCbs::xc, 2);
+        cb_reserve_back(StCbs::tmp, 2);
+        tile_regs_acquire();
+        add_tiles_init(StCbs::x, StCbs::x, false);
+        add_tiles(StCbs::x, StCbs::x, 0, 1, 0);
+        if constexpr (StCbs::Kt >= 4) {
+            add_tiles_init(StCbs::x, StCbs::x, true);
+            for (uint32_t i = 2; i < StCbs::Kt; i += 2) {
+                add_tiles(StCbs::x, StCbs::x, i, i + 1, 0);
+            }
+        }
+        mul_tiles_init(StCbs::x, StCbs::x);
+        MATH((llk_math_eltwise_binary_init_with_operands<ELWMUL, NONE, OR_QFID>(StCbs::x, StCbs::x, false)));
+        ln_prologue::mul<BroadcastType::NONE, OR_QFID>(StCbs::x, StCbs::x, 0, 0, 1);
+        if constexpr (StCbs::Kt > 1) {
+            MATH((llk_math_eltwise_binary_init_with_operands<ELWMUL, NONE, OR_QFID>(StCbs::x, StCbs::x, true)));
+            for (uint32_t i = 1; i < StCbs::Kt; ++i) {
+                ln_prologue::mul<BroadcastType::NONE, OR_QFID>(StCbs::x, StCbs::x, i, i, 1);
+            }
+        }
+        copy_dest_values_init();
+        copy_dest_values<DataFormat::Float32>(0, 2);
+        copy_dest_values<DataFormat::Float32>(1, 3);
+        MATH((llk_math_eltwise_unary_sfpu_init<SfpuType::bitwise_and, false>()));
+        MATH((_llk_math_eltwise_unary_sfpu_params_<false>(ckernel::sfpu::orz_trunc_tf32_in_place<false>, 0,
+                                                         static_cast<int>(VectorMode::RC))));
+        MATH((_llk_math_eltwise_unary_sfpu_params_<false>(ckernel::sfpu::orz_trunc_tf32_in_place<false>, 1,
+                                                         static_cast<int>(VectorMode::RC))));
+        sub_binary_tile_init();
+        sub_binary_tile(2, 0, 2);
+        sub_binary_tile(3, 1, 3);
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_tile(0, StCbs::xc);
+        pack_tile(2, StCbs::xc);
+        pack_tile(1, StCbs::tmp);
+        pack_tile(3, StCbs::tmp);
+        tile_regs_release();
+        cb_push_back(StCbs::xc, 2);
+        cb_push_back(StCbs::tmp, 2);
+        cb_pop_front(StCbs::x, StCbs::Kt);
+
+        // 2. Accumulate hi + lo row sums with scaler=1.0, scale by exact fp32 1/C, compute rstd -> cb_st.
+        cb_wait_front(StCbs::xc, 2);
+        cb_wait_front(StCbs::tmp, 2);
+        reconfig_data_format(StCbs::xc, StCbs::scaler);
+        pack_reconfig_data_format(cb_st);
+        cb_reserve_back(cb_st, 2);
+        tile_regs_acquire();
+        reduce_init<REDUCE_OP, REDUCE_DIM, true>(StCbs::xc, StCbs::scaler, cb_st);
+        MATH((llk_math_reduce_init<REDUCE_OP, REDUCE_DIM, DST_ACCUM_MODE, LN_RFID, true>()));
+        MATH((llk_math_reduce<REDUCE_OP, REDUCE_DIM, DST_ACCUM_MODE, LN_RFID, false, true>(
+            StCbs::xc, StCbs::scaler, 0)));
+        UNPACK((llk_unpack_AB_reduce<REDUCE_OP, REDUCE_DIM>(StCbs::xc, StCbs::scaler, 0, 0)));
+        MATH((llk_math_reduce<REDUCE_OP, REDUCE_DIM, DST_ACCUM_MODE, LN_RFID, false, true>(
+            StCbs::xc, StCbs::scaler, 0)));
+        UNPACK((llk_unpack_AB_reduce<REDUCE_OP, REDUCE_DIM>(StCbs::xc, StCbs::scaler, 1, 0)));
+        MATH((llk_math_reduce<REDUCE_OP, REDUCE_DIM, DST_ACCUM_MODE, LN_RFID, false, true>(
+            StCbs::tmp, StCbs::scaler, 1)));
+        UNPACK((llk_unpack_AB_reduce<REDUCE_OP, REDUCE_DIM>(StCbs::tmp, StCbs::scaler, 0, 0)));
+        MATH((llk_math_reduce<REDUCE_OP, REDUCE_DIM, DST_ACCUM_MODE, LN_RFID, false, true>(
+            StCbs::tmp, StCbs::scaler, 1)));
+        UNPACK((llk_unpack_AB_reduce<REDUCE_OP, REDUCE_DIM>(StCbs::tmp, StCbs::scaler, 1, 0)));
+        reduce_uninit<true>();
+        binop_with_scalar_tile_init();
+        mul_unary_tile(0, INV_C_BITS);
+        mul_unary_tile(1, INV_C_BITS);
+        copy_dest_values_init();
+        copy_dest_values<DataFormat::Float32>(0, 2);
+        mul_binary_tile_init();
+        mul_binary_tile(2, 2, 2);
+        sub_binary_tile_init();
+        sub_binary_tile(1, 2, 1);
+        relu_tile_init();
+        relu_tile(1);
+        binop_with_scalar_tile_init();
+        add_unary_tile(1, EPS_BITS);
+        rsqrt_tile_init();
+        rsqrt_tile(1);
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_tile(0, cb_st);
+        pack_tile(1, cb_st);
+        tile_regs_release();
+        cb_push_back(cb_st, 2);
+        cb_pop_front(StCbs::xc, 2);
+        cb_pop_front(StCbs::tmp, 2);
+        reconfig_data_format(cb_i, cb_j);
+        pack_reconfig_data_format(cb_out);
+        return;
+    }
+#elif OR_STATS_FAST >= 4
     if constexpr (StCbs::Kt >= 2 && (StCbs::Kt % 2 == 0)) {
         constexpr uint32_t EPS_BITS = get_compile_time_arg_val(3);
 #if OR_STATS_FAST == 5
