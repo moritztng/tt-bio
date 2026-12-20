@@ -1211,7 +1211,7 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
            "ef2_bh_knobs", "ef2_rope_lofi", "ef2_atom_gather_emb", "ef2_swa_mmgate", "ef2_step_rm", "ef2_atom_sparse_bmm", "ef2_atom_a2t_relu",
            "ef2_dit_trans_lofi", "ef2_dit_attn_lofi", "ef2_atom_lofi",
            "trimul_bres_lofi", "trimul_t2_lofi",
-           "trimul_t1_lofi", "t1_ln_nogb", "trimul_t1_xn8", "trimul_t1_wpair", "trimul_t1_gwrp4", "rfd4_pair_init", "opm_fused", "opm_fused_chunked", "opm_prologue", "atom_dit_fuse", "atom_sdpa_frame")
+           "trimul_t1_lofi", "t1_ln_nogb", "trimul_t1_xn8", "trimul_t1_wpair", "trimul_t1_gwrp4", "trimul_t1_or", "rfd4_pair_init", "opm_fused", "opm_fused_chunked", "opm_prologue", "atom_dit_fuse", "atom_sdpa_frame")
 # Named but in no shared mode set until their fold grade puts them in one. ESMFold2's own --fast set
 # (esmfold2_runtime.LEVERS_FAST) names trimul_b8in and the ef2_* switches, graded on ESMFold2's fold. AF2 names
 # triatt_tail_bias and pair_mm in its own set: graded on AF2-IG only, and each would reach any other
@@ -1258,7 +1258,7 @@ UNGRADED_LEVERS = frozenset({"trimul_t2pk", "trimul_ln_fused", "trimul_t1_b8b", 
                              "dit_cond_l1", "dit_act_l1", "pair_ln", "pair_ln_hm", "apb_qkvf_bf16", "dit_w8", "dit_qkvf_h2",
                              "dit_ew_f32", "dit_sparse_a2t", "dit_cond_sh8", "atom_trans_gres", "pair_trans_pb", "pair_trans_pb_lofi",
                              "diff_lanes", "dit_sig_bf16", "dit_sig_cons", "dit_gres_m2", "dit_gres_96", "dit_fc12g_b2a_96", "dit_fc12g_f32", "dit_fc12g_fpu", "dit_lofi", "dit_act_l1_tok", "dit_cond_l1_b1", "dit_cond_b8_lofi", "dit_qkvg_104", "dit_lp_w8",
-                             "tok_exact_clean", "tok_adaln_packed", "tok_qkv_packed", "tok_qkvg_packed", "tok_adaln_w8", "tok_mm2d", "tok_min_mm", "tok_min_mm_f16", "tok_mm_wide", "tok_attn_mask_fused", "tok_rms_adaln", "tok_rms_adaln_packed", "tok_cond_bcast", "tok_out_mm_gres", "tok_adaln_node_norm", "tok_fc_mm_gate", "opm_fused", "opm_fused_chunked", "opm_prologue", "atom_dit_fuse", "atom_sdpa_frame"})
+                             "tok_exact_clean", "tok_adaln_packed", "tok_qkv_packed", "tok_qkvg_packed", "tok_adaln_w8", "tok_mm2d", "tok_min_mm", "tok_min_mm_f16", "tok_mm_wide", "tok_attn_mask_fused", "tok_rms_adaln", "tok_rms_adaln_packed", "tok_cond_bcast", "tok_out_mm_gres", "tok_adaln_node_norm", "tok_fc_mm_gate", "trimul_t1_or", "opm_fused", "opm_fused_chunked", "opm_prologue", "atom_dit_fuse", "atom_sdpa_frame"})
 # trimul_gin is fast-only. Fast grade (fast vs fast+trimul_gin, Wormhole, 9DBP/9W89/9W8A, 21 paired folds)
 # PASS: docking 5/21 -> 9/21, every CI covers 0 or sits on the better side. Normal grade against stack6
 # (23 paired folds) FAIL on dockq, lddt_ca and irmsd. The loss is two 9W8A cold folds, where stack6 lands
@@ -11865,7 +11865,7 @@ class TriangleMultiplication(Module):
             self._gp_gout_cache[key] = cached
         return cached
 
-    def _t1_in(self, x, mask, H, shp, stats=None, big=False):
+    def _t1_in(self, x, mask, H, shp, stats=None, big=False, outer_res=None):
         """T1's `(a, b, g_out, a_masked, groups, pairs)` for this call, or None, in which case nothing ran.
         Under trimul_t1_gx a and b are None and `pairs` yields each of the `groups` channel groups' (a, b).
 
@@ -11942,6 +11942,23 @@ class TriangleMultiplication(Module):
             ckc = (ttnn.MathFidelity.LoFi,) + ckc[1:]
         elif lever("trimul_gin_hifi2") and ckc[0] != ttnn.MathFidelity.LoFi:
             ckc = (ttnn.MathFidelity.HiFi2,) + ckc[1:]
+        if outer_res is not None and not gx:
+            outs = TT1.fused_in_ln_or(
+                x, self.in_norm_weight, self.in_norm_bias, *wts[:2], wts[2] or self.g_out_weight,
+                ckc, tuple(COMPUTE_GRID_MAIN), outer_res[0], outer_res[1],
+                mask=mask if fold else None, b8=lever("trimul_t1b8") and (mask is None or fold), g8=lever("trimul_t1g8"),
+                fg=lever("trimul_t1_fgate"), sp=lever("trimul_t1split"),
+                mask01=self.mask01 and lever("trimul_t1_fgmask"), b8_near=lever("trimul_t1b8_near"),
+                b8_il16=lever("trimul_t1b8_il16"), no_gb=int(nogb), xn8=lever("trimul_t1_xn8"),
+                wpair=lever("trimul_t1_wpair"), gwrp4=lever("trimul_t1_gwrp4"))
+            if outs is not None:
+                self.took_outer_res = True
+                self.outer_res_z = outs[3]
+                return (outs[0], outs[1], outs[2], fold, 1, None)
+            if not lever("trimul_t1_or"):
+                return None
+            # Declined on outer_res fusion: caller falls back to standalone outer_residual before calling tri_out again.
+            return None
         run = TT1.fused_in_ln_pairs if gx else TT1.fused_in_ln
         outs = run(
             x, self.in_norm_weight, self.in_norm_bias, *wts[:2], wts[2] or self.g_out_weight,
@@ -12337,7 +12354,7 @@ class TriangleMultiplication(Module):
 
     def __call__(self, x: ttnn.Tensor, mask: ttnn.Tensor | None = None,
                  add_to_input: bool = False, fused_residual=None, stream32=None, stats=None,
-                 stats_out=None) -> ttnn.Tensor:
+                 stats_out=None, outer_res=None) -> ttnn.Tensor:
         """The update, or `x + update` consuming `x` with `add_to_input` (see `_add_input`).
 
         `fused_residual` = (dropout mask or None,) is AF2's offer: where T2CM serves the tail it
@@ -12358,6 +12375,8 @@ class TriangleMultiplication(Module):
         the tail filled it (T2's stream16 form); where it did not, the tensor is untouched and must not be read."""
         self.took_residual = False
         self.stats_written = False
+        self.took_outer_res = False
+        self.outer_res_z = None
         prev_entries = None
         if ops.taping() and _trimul_fused.FUSED:
             _TT = sys.modules["tt_bio.taped_ttnn"]
@@ -12373,7 +12392,7 @@ class TriangleMultiplication(Module):
             u = host_acc_after_refusal(
                 ("trimul", tuple(x.padded_shape), self.ending), x, lambda: _inplace_guarded(
                     "triangle multiplication", lambda: self._multiply(x, mask, add_to_input, fused_residual,
-                                                                      stream32, stats, stats_out)))
+                                                                      stream32, stats, stats_out, outer_res)))
         finally:
             if prev_entries is not None:
                 ops.set_kernel_entries(prev_entries)
@@ -12381,7 +12400,7 @@ class TriangleMultiplication(Module):
 
     def _multiply(self, x: ttnn.Tensor, mask: ttnn.Tensor | None,
                   add_to_input: bool = False, fused_residual=None, stream32=None, stats=None,
-                  stats_out=None) -> ttnn.Tensor:
+                  stats_out=None, outer_res=None) -> ttnn.Tensor:
         x_in = x  # keep the pair tensor reachable for the row-blocked tail below
         shp = [int(d) for d in x.shape]
         H = shp[1]
@@ -12411,7 +12430,13 @@ class TriangleMultiplication(Module):
         # refusal retry and the tail).
         t1_big = ((row_norm or H > SEQ_LEN_MORE_CHUNKING) and lever("trimul_t1_big")
                   and tuple(shp) not in _TRIMUL_T1_BIG_REFUSED)
-        t1 = None if row_norm and not t1_big else self._t1_in(x, mask, H, shp, stats, big=t1_big)
+        t1 = None if row_norm and not t1_big else self._t1_in(x, mask, H, shp, stats, big=t1_big, outer_res=outer_res)
+        if self.took_outer_res and self.outer_res_z is not None:
+            x_in = stream32 = self.outer_res_z
+        elif outer_res is not None:
+            # Declined before touching DRAM: return None sentinel by raising? No, caller checks took_outer_res.
+            # Return early without running redundant compute on stale `z`!
+            return x_in
         t1_big = t1_big and t1 is not None
         if t1_big:
             TRIMUL_T1_BIG_STATS[0] += 1
