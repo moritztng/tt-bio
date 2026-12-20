@@ -1299,7 +1299,20 @@ from 19.47 to 17.94 s (1.085x). On 32 binder designs the designed chain moves 5.
 seed-to-seed spread (32/32 under), radius of gyration KS p is 0.967, clashes and bond outliers are unchanged, and
 cross-chip digests match 4/4. The HiFi2 bf16 variant (`pair_block_fast`, 18.45 s at 336 batch 4, 1.061x, n=32
 pass) stays opt-in. Blackhole and RFD4 training are unchanged.
-Opt-in (in no default set): RFD4's token track can merge its attention/transition gated-residual epilogues into the
+On Blackhole, both normal and `--fast` modes now enable those 16 already-graded levers by default
+(`rfd4.trunk.BH_NORMAL_LEVERS`, `BH_FAST_LEVERS`): `pair_block_lofi`, `trimul_t2pk`, `trimul_t2_psig`,
+`trimul_ln_fused`, `trimul_t1b8_near`, `trimul_t1_lofi`, `tok_exact_clean`, `tok_cond_bcast`,
+`tok_qkvg_packed`, `tok_attn_mask_fused`, `tok_rms_adaln_packed`, `tok_min_mm_f16`, `tok_mm2d`,
+`tok_out_mm_gres`, `tok_adaln_node_norm`, and `tok_fc_mm_gate`. `tok_min_mm` stays off on Blackhole
+(D-rfn-263), and `trimul_t1_stats`, `trimul_t1_fgmask`, and `mask_at_mix_z8` stay Wormhole-only. On `qb2`
+(`p300c-dev`), alternating ABBA runs raise default throughput by 1.3513x at 128 b128 (0.77563 to 1.04809
+designs/s, AICLK 1206-1225 MHz), 1.3055x at 256 b32 (0.22207 to 0.28990 designs/s, AICLK 1231-1256 MHz), and
+1.2843x at 512 b4 (0.05633 to 0.07234 designs/s, AICLK 1212-1243 MHz). The combined 128 b16 binder grade
+passes (n=64 per arm, Rg KS d=0.2344 p=0.0600, delta +0.0162 A vs 0.6172 A seed floor, zero non-finite coords),
+and 512 b4 CIFs pass parity (`rg_delta` -0.1609 A, zero outliers or non-finite coords). All promoted levers
+either live in `TRAIN_DROPS` or are gated by `not ops.taping()`, so training numerics do not move.
+
+Opt-in on Wormhole (default on Blackhole): RFD4's token track can merge its attention/transition gated-residual epilogues into the
 output matmuls (`tok_out_mm_gres`), fold the attention's `node_norm` into the preceding adaLN program
 (`tok_adaln_node_norm`), and run the transition's first matmul and SwiGLU gate in one pairwise `mm_gate` program
 (`tok_fc_mm_gate`). Together those drop 56 launches per trunk pass (10,080 per 180-pass call). On `qb1` at
