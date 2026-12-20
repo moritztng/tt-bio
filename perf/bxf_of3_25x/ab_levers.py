@@ -43,8 +43,7 @@ def main():
         "write_pae": False,
         "seed": args.seed,
     }
-    state = _WorkerState()
-    state.accelerator = "tenstorrent"
+    state = _WorkerState("tenstorrent")
     state.load_model(cfg)
     model = state.model
     host = openfold3_host_inputs(args.fixture, cfg, model_name="openfold3")

@@ -31,8 +31,7 @@ def load_of3_and_host(fixture_yaml: Path, seed: int = 101):
         "write_pae": False,
         "seed": seed,
     }
-    state = _WorkerState()
-    state.accelerator = "tenstorrent"
+    state = _WorkerState("tenstorrent")
     state.load_model(cfg)
     model = state.model
     host = openfold3_host_inputs(fixture_yaml, cfg, model_name="openfold3")
