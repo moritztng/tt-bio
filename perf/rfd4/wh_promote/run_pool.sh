@@ -93,6 +93,7 @@ smoke_one smoke_352_b4_normal "$R/specs/rfd4_S352.yaml" 4 1 1000 normal 600 || e
 smoke_one smoke_352_b4_fast   "$R/specs/rfd4_S352.yaml" 4 1 1000 fast   600 || exit $?
 
 # 2. Whole-design D-rfn-252 single-chip alternating ABBA at 336 b4 (3 pairs, 6 legs)
+# Keep per-chip dirs under abba_by_chip/ so a different chip never wipes finished legs.
 pair_abba() {  # pair_name a1 a2
   local p=$1 a1=$2 a2=$3
   local d1="$OUT/abba_${p}_${a1}" d2="$OUT/abba_${p}_${a2}"
@@ -100,38 +101,50 @@ pair_abba() {  # pair_name a1 a2
     say "SKIP abba_$p (done same chip)"
     return 0
   fi
-  local cur_chip
-  cur_chip="$(chip_tag)"
-  if [ -f "$d1/done" ] && [ "$(cat "$d1/chip" 2>/dev/null)" = "$cur_chip" ]; then
-    say "SKIP abba_${p}_${a1} (done same chip $CHIP)"
+  local cdir="$OUT/abba_by_chip/${p}_c${CHIP}"
+  mkdir -p "$cdir"
+  local c1="$cdir/${a1}" c2="$cdir/${a2}"
+  if [ -f "$c1/done" ]; then
+    say "SKIP abba_${p}_${a1} (done chip=$CHIP)"
   else
-    run_one "abba_${p}_${a1}" "$S336" 4 1 1000 "$a1" normal 600 || exit $?
+    run_one "abba_by_chip/${p}_c${CHIP}/${a1}" "$S336" 4 1 1000 "$a1" normal 600 || exit $?
   fi
-  run_one "abba_${p}_${a2}" "$S336" 4 1 1000 "$a2" normal 600 || exit $?
+  if [ -f "$c2/done" ]; then
+    say "SKIP abba_${p}_${a2} (done chip=$CHIP)"
+  else
+    run_one "abba_by_chip/${p}_c${CHIP}/${a2}" "$S336" 4 1 1000 "$a2" normal 600 || exit $?
+  fi
+  if [ -f "$c1/done" ] && [ -f "$c2/done" ]; then
+    rm -rf "$d1" "$d2"
+    cp -a "$c1" "$d1"
+    cp -a "$c2" "$d2"
+    say "DONE abba_$p (chip=$CHIP)"
+  fi
 }
 pair_abba p1 base cand
 pair_abba p2 cand base
 pair_abba p3 base cand
 
-# 3. Official n=32 binder grade legs at 336 b4 (16 designs per half-arm x 4 = 32 designs/arm)
-# Checkpoint each half-arm independently so short lend windows do not wipe finished grade legs;
-# WH digests are cross-chip deterministic (verified in ABBA).
-pair_grade() {  # part a1 a2 seed
-  local p=$1 a1=$2 a2=$3 seed=$4
-  local d1="$OUT/grade_${a1}_${p}" d2="$OUT/grade_${a2}_${p}"
-  if [ -f "$d1/done" ]; then
-    say "SKIP grade_${a1}_${p} (done)"
+# 3. Official n=32 binder grade legs at 336 b4 (8 designs per chunk x 4 = 32 designs/arm)
+# Split each half-arm into two batches=2 chunks (~3.4 min warm) so 4-8 min lend windows finish
+# cleanly without losing progress; WH digests are cross-chip deterministic (verified in ABBA).
+grade_chunk() {  # tag arm seed
+  local tag=$1 arm=$2 seed=$3
+  local d="$OUT/$tag"
+  if [ -f "$d/done" ]; then
+    say "SKIP $tag (done)"
   else
-    run_one "grade_${a1}_${p}" "$S336" 4 4 "$seed" "$a1" normal 1200 || exit $?
-  fi
-  if [ -f "$d2/done" ]; then
-    say "SKIP grade_${a2}_${p} (done)"
-  else
-    run_one "grade_${a2}_${p}" "$S336" 4 4 "$seed" "$a2" normal 1200 || exit $?
+    run_one "$tag" "$S336" 4 2 "$seed" "$arm" normal 900 || exit $?
   fi
 }
-pair_grade a base cand 1010
-pair_grade b cand base 1110
+grade_chunk grade_base_a0 base 1010
+grade_chunk grade_cand_a0 cand 1010
+grade_chunk grade_base_a1 base 1012
+grade_chunk grade_cand_a1 cand 1012
+grade_chunk grade_cand_b0 cand 1110
+grade_chunk grade_base_b0 base 1110
+grade_chunk grade_cand_b1 cand 1112
+grade_chunk grade_base_b1 base 1112
 
 touch "$OUT/ALL_DONE"
 say "ALL_DONE"
