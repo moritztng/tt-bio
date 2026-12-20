@@ -6,7 +6,9 @@
 // by face row into the [B, C, S, S] tiles of a or b, NB output tiles per read barrier through a 2 * NB tile staging
 // CB, then written to DRAM. writer.cpp runs it for every channel tile, or under T1SPLIT for the odd ones while
 // reader.cpp runs it for the even ones from its own CBs: the tiles land in the same bytes either way.
-// SKIP: the ABL bits 32 (gather) and 64 (writes) of writer.cpp (ABL itself is a macro there). B8: bfp8 a / b, at IL 32
+// SKIP: the ABL bits 32 (gather) and 64 (writes) of writer.cpp (ABL itself is a macro there), and two bench-only
+// write-pattern probes at bfp8 IL 8 that write wrong bytes on purpose: 16384 one 512 B write a tile a pair, 32768 one
+// whole 1088 B tile a pair, 65536 skip 32 B exponent writes under T1_WPAIR, 131072 one 1088 B tile per 4 items (h==3). B8: bfp8 a / b, at IL 32
 // (whole tiles), IL 16 or IL 8. A bfp8 tile keeps one exponent byte per face row, so an 8-row item owns 8 of a face's 16
 // exponent bytes, which DRAM cannot take alone (16 B write alignment). At IL 8 the item order pairs the two items of a
 // face pair (T1PAIR, unit.hpp), the first leaves its exponent bytes in a hold CB, and the second writes them for both:
@@ -28,6 +30,38 @@
 #define T1WFL 0
 #endif
 
+// T1PROF (bench-only, trimul_tail.T1_PROF): T1's reader and writer add up wall-clock cycles per stage (t1_prof::K)
+// and each dumps its 16 counters as one 64 B page of a uint32 [512, 16] DRAM tensor, row (noc0 y * 16 + x) * 2 + risc.
+// Off, every macro below is empty and the kernels compile as before.
+#ifdef T1PROF
+namespace t1_prof {
+enum K : uint32_t { TOTAL, WAIT_SRC, GATH, GATH_BAR, WR_FLUSH, WR_ISSUE, WR_BAR, GOUT_WAIT, GOUT_WR, Z_RESV, Z_ISSUE,
+                    Z_BAR, MASK, FIN, TILES, UNITS };
+inline uint32_t acc[16];
+inline uint32_t now() { return *reinterpret_cast<volatile uint32_t*>(RISCV_DEBUG_REG_WALL_CLOCK_L); }
+inline void begin() {
+    for (uint32_t k = 0; k < 16; ++k) acc[k] = 0;
+    acc[TOTAL] = now();
+}
+// `scratch`: 64 B of this core's L1 that nothing else touches any more.
+template <class Acc>
+inline void dump(const Acc& out, uint32_t risc, uint32_t scratch) {
+    acc[TOTAL] = now() - acc[TOTAL];
+    volatile tt_l1_ptr uint32_t* p = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scratch);
+    for (uint32_t k = 0; k < 16; ++k) p[k] = acc[k];
+    noc_async_write(scratch, out.get_noc_addr((my_y[0] * 16 + my_x[0]) * 2 + risc), 64);
+    noc_async_write_barrier();
+}
+}  // namespace t1_prof
+#define T1P_T(v) const uint32_t v = t1_prof::now()
+#define T1P_ADD(k, v) (t1_prof::acc[t1_prof::k] += t1_prof::now() - (v))
+#define T1P_INC(k) (++t1_prof::acc[t1_prof::k])
+#else
+#define T1P_T(v)
+#define T1P_ADD(k, v)
+#define T1P_INC(k)
+#endif
+
 namespace t1_gather {
 
 constexpr uint32_t TB = 2048, FB = 512, RB = 32;
@@ -44,13 +78,14 @@ inline void transpose4(const uint32_t* w, uint32_t* out) {
     }
 }
 
-template <uint32_t NB, uint32_t IL, uint32_t SKIP, bool B8, bool GM = false>
+template <uint32_t NB, uint32_t IL, uint32_t SKIP, bool B8, bool GM = false, uint32_t WPAIR = 0, uint32_t SLOTS = 0>
 struct Gather {
     static_assert(!B8 || IL == 32 || IL == 16 || IL == 8,
                   "bfp8 gathers whole tiles, 16-row face halves, or paired 8-row items");
     static constexpr uint32_t SB = B8 ? TB8 : TB;   // staged tile stride
     uint32_t stage0, hold0;
     bool dirty[2];
+    bool any_dirty;
     uint32_t mk0, mzero[2], mmix[2];   // GM: the mask tile; per face side, bit il: row r0 + il all zero / zero in part
 
     // The left face row of row r in a bf16 tile at `t`; the right one is FB further.
@@ -88,7 +123,7 @@ struct Gather {
     void init(uint32_t stage_cb, uint32_t hold_cb = 0, bool skip_stage = false) {
 #ifndef T1_DIRECT_L1
         if (!skip_stage) {
-            constexpr uint32_t SN = NB == 32 ? 32 : 2 * NB;
+            constexpr uint32_t SN = (B8 && IL == 8 && WPAIR > 0) ? (SLOTS * 8) : (NB == 32 ? 32 : 2 * NB);
             cb_reserve_back(stage_cb, SN);
             stage0 = get_write_ptr(stage_cb);
 #ifdef T1_GATH_WR
@@ -105,6 +140,7 @@ struct Gather {
             hold0 = get_write_ptr(hold_cb);
         }
         dirty[0] = dirty[1] = false;
+        any_dirty = false;
         mk0 = 0;
     }
 
@@ -129,7 +165,10 @@ struct Gather {
         // face pair column (IL = 8 or 4) moves them.
         [[maybe_unused]] const uint32_t off0 = IL == 32 ? 0 : (r0 >> 4) * 2 * FB + (r0 & 15) * RB;
         [[maybe_unused]] const uint32_t wlen = IL == 32 ? TB : (IL == 16 ? 2 * FB : IL * RB);
+        T1P_INC(TILES);
+        T1P_T(tw);
         cb_wait_front(src_cb, IL);
+        T1P_ADD(WAIT_SRC, tw);
         const uint32_t src = get_read_ptr(src_cb);
 #ifdef T1_DIRECT_L1
         // Both destinations are interleaved L1. Route each face row directly from
@@ -213,6 +252,114 @@ struct Gather {
         [[maybe_unused]] const uint32_t page0 = page;
         [[maybe_unused]] const uint32_t hold = hold0 + slot * 32 * HB;
         [[maybe_unused]] const uint32_t hl = (r0 >> 3) & 1u;   // first or second item of the face pair
+        if constexpr (B8 && IL == 8 && WPAIR > 0) {
+            // Pair-combined mantissa hold (exact, bit-identical to base): stage_cb holds SLOTS * 32 * 512 B in
+            // DRAM face-pair layout (face 0 rows 0..15 at +0, face 1 rows 0..15 at +256). hl == 0 gathers rows 0..7
+            // and writes nothing; hl == 1 gathers rows 8..15 and writes 512 B mantissa + 32 B exponents per tile.
+            // WPAIR == 1: batched writes + per-tile barrier/flush.
+            // WPAIR == 2: interleaved mant+exp per tile + deferred flush at the next pair's hl == 0.
+            static_assert(SLOTS > 0, "T1_WPAIR requires SLOTS > 0");
+            const bool has_z_gath = GM && masked && ((zl | zr) != 0);
+            if (!hl && any_dirty) {
+                T1P_T(tf);
+                noc_async_writes_flushed();
+                any_dirty = false;
+                T1P_ADD(WR_FLUSH, tf);
+            }
+            T1P_T(tg);
+            const uint32_t mslot = stage0 + slot * 32 * (2 * FB8);
+            noc_async_read_one_packet_set_state(get_noc_addr(stage0), RB8);
+            for (uint32_t c = 0; c < 32 && !(SKIP & 32); ++c) {
+                const uint32_t st = mslot + c * (2 * FB8);
+                uint32_t s0 = src + EB + (c >> 4) * 2 * FB8 + (c & 15) * RB8;
+                uint32_t d0 = st + hl * 8 * RB8;
+                if (has_z_gath) {
+                    for (uint32_t il = 0; il < 8; ++il, s0 += TB8, d0 += RB8) {
+                        const uint32_t mr = face_row(mk0, r0 + il);
+                        noc_async_read_one_packet_with_state((zl >> il & 1u) ? mr : s0, d0);
+                        noc_async_read_one_packet_with_state((zr >> il & 1u) ? mr + FB : s0 + FB8, d0 + FB8);
+                    }
+                } else {
+                    for (uint32_t il = 0; il < 8; ++il, s0 += TB8, d0 += RB8) {
+                        noc_async_read_one_packet_with_state(s0, d0);
+                        noc_async_read_one_packet_with_state(s0 + FB8, d0 + FB8);
+                    }
+                }
+            }
+            // Exponent 4x4 transpose overlapped with the in-flight local mantissa reads.
+            if constexpr (!(SKIP & 32)) {
+                for (uint32_t side = 0; side < 2; ++side)
+                    for (uint32_t c = 0; c < 32; c += 4) {
+                        const uint32_t so = ((c >> 4) * 2 + side) * 16 + (c & 15);
+                        for (uint32_t i0 = 0; i0 < 8; i0 += 4) {
+                            uint32_t w[4], o[4];
+                            for (uint32_t k = 0; k < 4; ++k)
+                                w[k] = *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(src + (i0 + k) * TB8 + so);
+                            transpose4(w, o);
+                            for (uint32_t j = 0; j < 4; ++j)
+                                *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
+                                    hold + (c + j) * HB + side * 16 + hl * 8 + i0) = o[j];
+                        }
+                    }
+            }
+            T1P_ADD(GATH, tg);
+            T1P_T(tb);
+            noc_async_read_barrier();
+            T1P_ADD(GATH_BAR, tb);
+            T1P_T(tm);
+            if constexpr (GM && !(SKIP & 32)) {
+                for (uint32_t side = 0; side < 2 && (xl | xr); ++side)
+                    for (uint32_t il = 0; il < 8; ++il) {
+                        if (!((side ? xr : xl) >> il & 1u)) continue;
+                        const uint32_t r = r0 + il;
+                        volatile tt_l1_ptr uint16_t* m =
+                            reinterpret_cast<volatile tt_l1_ptr uint16_t*>(face_row(mk0, r) + side * FB);
+                        for (uint32_t c = 0; c < 32; ++c) {
+                            const uint32_t st = mslot + c * (2 * FB8);
+                            volatile tt_l1_ptr uint8_t* d = reinterpret_cast<volatile tt_l1_ptr uint8_t*>(
+                                st + side * FB8 + (r & 15) * RB8);
+                            for (uint32_t k = 0; k < 16; ++k)
+                                if (!m[k]) d[k] = 0;
+                        }
+                    }
+                asm volatile("" ::: "memory");
+            }
+            T1P_ADD(GATH, tm);
+            if (hl) {
+                T1P_T(tw2);
+                const bool do_out = !(SKIP & 64) && !(masked && (SKIP & 2048)) && !(!masked && (SKIP & 4096));
+                if (do_out) {
+                    const uint32_t mo = EB + (r0 >> 4) * 2 * FB8;
+                    const uint32_t eo = (r0 >> 4) * HB;
+                    if constexpr (WPAIR == 2) {
+                        for (uint32_t c = 0; c < 32; ++c, page += SS) {
+                            const uint64_t dst = out.get_noc_addr(page);
+                            noc_async_write(mslot + c * (2 * FB8), dst + mo, 2 * FB8);
+                            if constexpr (!(SKIP & 65536))
+                                noc_async_write(hold + c * HB, dst + eo, HB);
+                        }
+                    } else {
+                        for (uint32_t c = 0; c < 32; ++c, page += SS)
+                            noc_async_write(mslot + c * (2 * FB8), out.get_noc_addr(page, mo), 2 * FB8);
+                        if constexpr (!(SKIP & 65536))
+                            for (uint32_t c = 0; c < 32; ++c)
+                                noc_async_write(hold + c * HB, out.get_noc_addr(page0 + c * SS, eo), HB);
+                    }
+                    any_dirty = true;
+                }
+                T1P_ADD(WR_ISSUE, tw2);
+                if constexpr (WPAIR == 1) {
+                    T1P_T(tz);
+                    if constexpr (T1WFL) noc_async_writes_flushed();
+                    else noc_async_write_barrier();
+                    T1P_ADD(WR_BAR, tz);
+                    any_dirty = false;
+                }
+            }
+            cb_pop_front(src_cb, IL);
+            return;
+        }
+        T1P_T(th);
         if constexpr (B8 && IL == 8 && !(SKIP & 32)) {
             // Exponent byte of source tile il, row c, face side: ((c / 16) * 2 + side) * 16 + c % 16. Held at
             // hold[c][side * 16 + hl * 8 + il], the face row (r0 + il) % 16 of output tile c.
@@ -230,6 +377,7 @@ struct Gather {
                     }
                 }
         }
+        T1P_ADD(GATH, th);
         // Per tile: any other read on this core's NOC (reader.cpp's z pages) reprograms the read command buffer.
 #ifdef T1_GATH_WR
         [[maybe_unused]] const uint64_t local_stage = get_noc_addr(stage0);
@@ -244,7 +392,10 @@ struct Gather {
         for (uint32_t c0 = 0; c0 < 32; c0 += NB) {
             const uint32_t grp = (c0 / NB) & 1u;
             const uint32_t gbase = stage0 + grp * NB * SB;
+            T1P_T(tf);
             if (dirty[grp]) noc_async_writes_flushed();
+            T1P_ADD(WR_FLUSH, tf);
+            T1P_T(tg);
 #ifdef T1_GATH_WR
             if constexpr (!(SKIP & 32)) {
                 ncrisc_noc_write_set_state<false, true>(noc_index, write_cmd_buf, local_stage, B8 ? RB8 : RB);
@@ -334,26 +485,43 @@ struct Gather {
                     }
                 }
             }
-            // IL 16 / IL 32 bfp8 exponents: word-level 4x4 transpose overlapped with in-flight mantissa writes.
+            // IL 16 / IL 32 bfp8 exponents: overlapped with in-flight mantissa writes.
             if constexpr (B8 && IL >= 16 && !(SKIP & 32)) {
-                static_assert((NB & 3u) == 0u, "B8 IL>=16 exponent transpose requires NB multiple of 4");
-                for (uint32_t j = 0; j < NB; j += 4) {
-                    const uint32_t c = c0 + j;
-                    for (uint32_t side = 0; side < 2; ++side) {
-                        const uint32_t so = ((c >> 4) * 2 + side) * 16 + (c & 15);
-                        for (uint32_t i0 = 0; i0 < IL; i0 += 4) {
-                            uint32_t w[4], o[4];
-                            for (uint32_t k = 0; k < 4; ++k)
-                                w[k] = *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(src + (i0 + k) * TB8 + so);
-                            transpose4(w, o);
-                            const uint32_t r = r0 + i0;
-                            const uint32_t eo = ((r >> 4) * 2 + side) * 16 + (r & 15);
-                            for (uint32_t m = 0; m < 4; ++m)
-                                *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(gbase + (j + m) * SB + eo) = o[m];
+                if constexpr ((NB & 3u) == 0u) {
+                    for (uint32_t j = 0; j < NB; j += 4) {
+                        const uint32_t c = c0 + j;
+                        for (uint32_t side = 0; side < 2; ++side) {
+                            const uint32_t so = ((c >> 4) * 2 + side) * 16 + (c & 15);
+                            for (uint32_t i0 = 0; i0 < IL; i0 += 4) {
+                                uint32_t w[4], o[4];
+                                for (uint32_t k = 0; k < 4; ++k)
+                                    w[k] = *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(src + (i0 + k) * TB8 + so);
+                                transpose4(w, o);
+                                const uint32_t r = r0 + i0;
+                                const uint32_t eo = ((r >> 4) * 2 + side) * 16 + (r & 15);
+                                for (uint32_t m = 0; m < 4; ++m)
+                                    *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(gbase + (j + m) * SB + eo) = o[m];
+                            }
+                        }
+                    }
+                } else {
+                    // NB < 4 (e.g. GIN_MOVE_NB == 2 on ESMFold2 c_z 256): byte-wise copy as pre-6d1e8cb905.
+                    volatile tt_l1_ptr uint8_t* se = reinterpret_cast<volatile tt_l1_ptr uint8_t*>(src);
+                    for (uint32_t j = 0; j < NB; ++j) {
+                        const uint32_t c = c0 + j;
+                        const uint32_t sf = (c >> 4) * 2, sr = c & 15;
+                        volatile tt_l1_ptr uint8_t* de = reinterpret_cast<volatile tt_l1_ptr uint8_t*>(gbase + j * SB);
+                        for (uint32_t il = 0; il < IL; ++il) {
+                            const uint32_t r = r0 + il;
+                            const uint32_t df = (r >> 4) * 2, dr = r & 15;
+                            de[df * 16 + dr] = se[il * TB8 + sf * 16 + sr];
+                            de[(df + 1) * 16 + dr] = se[il * TB8 + (sf + 1) * 16 + sr];
                         }
                     }
                 }
             }
+            T1P_ADD(GATH, tg);
+            T1P_T(tb);
 #ifdef T1_GATH_WR
             if constexpr (!(SKIP & 32)) {
                 static_assert(noc_mode == DM_DEDICATED_NOC, "T1_GATH_WR requires DM_DEDICATED_NOC");
@@ -366,6 +534,8 @@ struct Gather {
 #else
             noc_async_read_barrier();
 #endif
+            T1P_ADD(GATH_BAR, tb);
+            T1P_T(tm);
             if constexpr (GM && !(SKIP & 32)) {
                 auto m32 = [](uint32_t mw) -> uint32_t {
                     return ((mw & 0x7FFFu) ? 0xFFFFu : 0u) | (((mw >> 16) & 0x7FFFu) ? 0xFFFF0000u : 0u);
@@ -405,11 +575,26 @@ struct Gather {
                     }
                 asm volatile("" ::: "memory");
             }
+            T1P_ADD(GATH, tm);
+            T1P_T(tw2);
             const bool do_out = !(SKIP & 64) && !(masked && (SKIP & 2048)) && !(!masked && (SKIP & 4096));
             if (do_out) {
                 for (uint32_t j = 0; j < NB; ++j, page += SS) {
                     const uint32_t st = gbase + j * SB;
-                    if constexpr (B8 && IL == 8) {
+                    if constexpr (B8 && IL == 8 && (SKIP & 16384)) {
+                        // Write-pattern probe (bench-only, wrong bytes): the pair's second item writes both faces'
+                        // 16 rows as one 512 B write and the first writes nothing; times pair-combined writes.
+                        const uint32_t mo = EB + (r0 >> 4) * 2 * FB8;
+                        if (hl) noc_async_write(st + mo, out.get_noc_addr(page, mo), 2 * FB8);
+                    } else if constexpr (B8 && IL == 8 && (SKIP & 32768)) {
+                        // Write-pattern probe (bench-only, wrong bytes): the pair's second item writes the whole
+                        // 1088 B tile, exponents included, and the first nothing; times whole-tile writes.
+                        if (hl) noc_async_write(st, out.get_noc_addr(page), TB8);
+                    } else if constexpr (B8 && IL == 8 && (SKIP & 131072)) {
+                        // Write-pattern probe (bench-only, wrong bytes): one 1088 B whole-tile write per 4 items
+                        // (h == 3), matching real DRAM bytes of whole-tile writes.
+                        if (r0 == 24) noc_async_write(st, out.get_noc_addr(page), TB8);
+                    } else if constexpr (B8 && IL == 8) {
                         const uint32_t off = EB + (r0 >> 4) * 2 * FB8 + (r0 & 15) * RB8;
                         const uint64_t dst = out.get_noc_addr(page, off);
                         noc_async_write(st + off, dst, 8 * RB8);
@@ -449,14 +634,19 @@ struct Gather {
                 page += NB * SS;
             }
             dirty[grp] = true;
+            T1P_ADD(WR_ISSUE, tw2);
         }
-        if constexpr (B8 && IL == 8 && !(SKIP & 64)) {
+        T1P_T(te);
+        if constexpr (B8 && IL == 8 && !(SKIP & 64) && !(SKIP & 32768) && !(SKIP & 131072)) {
             if (hl)   // the pair's second item: both items' exponents, 32 B a tile
                 for (uint32_t c = 0; c < 32; ++c)
                     noc_async_write(hold + c * HB, out.get_noc_addr(page0 + c * SS, (r0 >> 4) * HB), HB);
         }
+        T1P_ADD(WR_ISSUE, te);
+        T1P_T(tz);
         if constexpr (T1WFL) noc_async_writes_flushed();
         else noc_async_write_barrier();
+        T1P_ADD(WR_BAR, tz);
         dirty[0] = dirty[1] = false;
         cb_pop_front(src_cb, IL);
 #endif

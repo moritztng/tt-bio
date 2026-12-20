@@ -417,9 +417,12 @@ _TOK_MIN_MM_WH_EXACT = {
 #: fp32-accumulation overrides above.
 _TOK_MIN_MM_BH_KEEPACC_TBL = {**_TOK_MIN_MM_WH, **_TOK_MIN_MM_BH_KEEPACC}
 
-#: Take a Blackhole-specific block table at all. On by default since Grade 4; `TT_BIO_TOK_MIN_MM_BH=0`
-#: puts Blackhole back on the Wormhole blocks.
-_TOK_MIN_MM_USE_BH = env_flag("TT_BIO_TOK_MIN_MM_BH", True)
+#: Take a Blackhole-specific block table at all. Off by default (D-rfn-263): both p150a (qb1)
+#: and p300c (qb2) report grid (11, 10), and keepacc lost to the Wormhole block table at
+#: 256 b32 l16 on both (-0.46% on qb2, -0.70% clock-scaled / -1.07% dps on qb1) and tied/lost
+#: at 128 b64 (-1.12% on qb2, -0.02% design_s on qb1). Set `TT_BIO_TOK_MIN_MM_BH=1` to opt in
+#: for measurement.
+_TOK_MIN_MM_USE_BH = env_flag("TT_BIO_TOK_MIN_MM_BH", False)
 #: Which Blackhole table: the measured fp32-accumulation overrides (default) or the f16-accumulation
 #: one, which is a graded NO (Grade 2, `Rg` KS p=0.0038 at 128) and stays for measurement only.
 #: keepacc is worth +1.90 % at 128 b128 l64 (Run 12, one-cell ABBA) and passed Grade 4 against the
@@ -443,7 +446,6 @@ def _dest_subblock(h_tiles: int, w_tiles: int, cap: int) -> tuple[int, int]:
             if w_tiles % sw == 0 and sh * sw > best[0] * best[1]:
                 best = (sh, sw)
     return best
-
 
 def _tok_min_mm_plan(x, w, ckc, *, use_f16: bool = False):
     """`((M, K, N, subblock_h, subblock_w), (gx, gy), ckc)` for a token-track matmul `x @ w` from the
@@ -470,15 +472,17 @@ def _tok_min_mm_plan(x, w, ckc, *, use_f16: bool = False):
         return None
     g = x.device().compute_with_storage_grid_size()
     gx, gy = int(g.x), int(g.y)
-    if _TOK_MIN_MM_USE_BH and gx * gy > 80:
-        # keepacc overrides only the shapes it measured faster; the rest keep the WH blocks.
-        tbl = _TOK_MIN_MM_BH_KEEPACC_TBL if _TOK_MIN_MM_BH_KEEPACC_ON else _TOK_MIN_MM_BH
+    if gx * gy > 80:
+        if _TOK_MIN_MM_USE_BH:
+            # keepacc overrides only the shapes it measured faster; the rest keep the WH blocks.
+            tbl = _TOK_MIN_MM_BH_KEEPACC_TBL if _TOK_MIN_MM_BH_KEEPACC_ON else _TOK_MIN_MM_BH
+        else:
+            tbl = _TOK_MIN_MM_WH
         exact = None
+        spec = tbl.get((kt, nt))
     else:
-        tbl = _TOK_MIN_MM_WH
-        # `tok_mm_wide` was measured on the Wormhole grid only.
         exact = _TOK_MIN_MM_WH_EXACT.get((mt, kt, nt)) if lever("tok_mm_wide") else None
-    spec = exact or tbl.get((kt, nt))
+        spec = exact or _TOK_MIN_MM_WH.get((kt, nt))
     if TOK_LIN_DIAG_PATH:
         _diag_bump(mt, kt, nt, "exact" if exact else ("table" if spec else "no_spec"))
     if spec is None:

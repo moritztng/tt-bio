@@ -47,22 +47,51 @@ void noc_async_write_barrier() {}
 void noc_async_write(uint32_t s, uint64_t d, uint32_t n) { memcpy(dram + d, (void*)(uintptr_t)s, n); }
 template <uint32_t SB> struct Acc { uint64_t get_noc_addr(uint32_t page, uint32_t off = 0) const { return (uint64_t)page * SB + off; } };
 
-template <uint32_t NB, uint32_t IL, bool B8, bool GM> void run(uint8_t* out) {
+template <uint32_t NB, uint32_t IL, bool B8, bool GM, uint32_t WPAIR = 0> void run(uint8_t* out) {
     constexpr uint32_t SB = B8 ? 1088 : 2048;
     memset(dram, 0, sizeof dram);
     memset((void*)(uintptr_t)STAGE, 0xAB, 0x100000);
-    t1_gather::Gather<NB, IL, 0, B8, GM> g;
+    t1_gather::Gather<NB, IL, 0, B8, GM, WPAIR, 2> g;
     g.init(1, 2);
     Acc<SB> a;
     for (uint32_t h = 0; h < 32 / IL; ++h) {
-        // compute's IL tiles of item h: fresh pseudo-random bytes, never zero
-        uint8_t* s = (uint8_t*)(uintptr_t)SRC;
-        srand(100 + h);
-        for (uint32_t i = 0; i < IL * SB; ++i) s[i] = 1 + rand() % 255;
-        if constexpr (GM) g.mask(MK, h * IL);
-        g.tile(0, a, 0, h * IL, 1, 0, true);
+        for (uint32_t slot = 0; slot < (WPAIR ? 2u : 1u); ++slot) {
+            // compute's IL tiles of item h: fresh pseudo-random bytes, never zero
+            uint8_t* s = (uint8_t*)(uintptr_t)SRC;
+            srand(100 + h + slot * 1000);
+            for (uint32_t i = 0; i < IL * SB; ++i) s[i] = 1 + rand() % 255;
+            if constexpr (GM) g.mask(MK, h * IL);
+            g.tile(0, a, slot * 32, h * IL, 1, slot, true);
+        }
     }
     memcpy(out, dram, sizeof dram);
+}
+
+template <bool GM> int check_wpair(const char* name) {
+    static uint8_t ref[sizeof dram], wp1[sizeof dram], wp2[sizeof dram];
+    memset(ref, 0, sizeof dram);
+    memset((void*)(uintptr_t)STAGE, 0xAB, 0x100000);
+    {
+        t1_gather::Gather<4, 8, 0, true, GM, 0, 2> g;
+        g.init(1, 2);
+        Acc<1088> a;
+        for (uint32_t h = 0; h < 4; ++h) {
+            for (uint32_t slot = 0; slot < 2; ++slot) {
+                uint8_t* s = (uint8_t*)(uintptr_t)SRC;
+                srand(100 + h + slot * 1000);
+                for (uint32_t i = 0; i < 8 * 1088; ++i) s[i] = 1 + rand() % 255;
+                if constexpr (GM) g.mask(MK, h * 8);
+                g.tile(0, a, slot * 32, h * 8, 1, slot, true);
+            }
+        }
+    }
+    memcpy(ref, dram, sizeof dram);
+    run<4, 8, true, GM, 1>(wp1);
+    run<4, 8, true, GM, 2>(wp2);
+    const bool e1 = memcmp(ref, wp1, sizeof dram) == 0;
+    const bool e2 = memcmp(ref, wp2, sizeof dram) == 0;
+    printf("%-28s wp1=%d wp2=%d\n", name, e1, e2);
+    return (!e1) + (!e2);
 }
 
 template <uint32_t NB, uint32_t IL, bool B8> int check(const char* name) {
@@ -113,8 +142,24 @@ int main() {
         fail += check<2, 8, false>("bf16 NB 2 IL 8");
         fail += check<16, 4, false>("bf16 NB 16 IL 4");
         fail += check<8, 32, true>("bfp8 NB 8 IL 32");
+        fail += check<2, 32, true>("bfp8 NB 2 IL 32");
+        fail += check<4, 16, true>("bfp8 NB 4 IL 16");
+        fail += check<2, 16, true>("bfp8 NB 2 IL 16");
         fail += check<4, 8, true>("bfp8 NB 4 IL 8");
+        fail += check_wpair<false>("bfp8 IL 8 wpair plain");
+        fail += check_wpair<true>("bfp8 IL 8 wpair masked");
     }
+    static uint8_t nb2[sizeof dram], nb4[sizeof dram];
+    run<2, 16, true, false>(nb2);
+    run<4, 16, true, false>(nb4);
+    const bool eq16 = memcmp(nb2, nb4, sizeof dram) == 0;
+    printf("%-28s bytes equal %d\n", "bfp8 IL 16 NB 2 vs NB 4", eq16);
+    fail += !eq16;
+    run<2, 32, true, false>(nb2);
+    run<4, 32, true, false>(nb4);
+    const bool eq32 = memcmp(nb2, nb4, sizeof dram) == 0;
+    printf("%-28s bytes equal %d\n", "bfp8 IL 32 NB 2 vs NB 4", eq32);
+    fail += !eq32;
     printf(fail ? "FAIL %d\n" : "PASS\n", fail);
     return fail != 0;
 }

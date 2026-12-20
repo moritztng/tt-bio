@@ -10,7 +10,8 @@
 // IL = 8 the unit's 8 rows of two faces (two 256 B writes).
 // ABL (bench-only define, trimul_tail.T1_ABL; 0 in every model path): bits that skip one stage's
 // work while keeping its circular-buffer traffic, to time each stage by difference (perf/spd_trimul/in_t1.py --abl).
-//   1 layer_norm, 2 g_out matmul, 4 [a | b] matmuls, 8 gate multiply, 16 z reads, 32 writer gather, 64 writer writes.
+//   1 layer_norm, 2 g_out matmul, 4 [a | b] matmuls, 8 gate multiply, 16 z reads, 32 writer gather, 64 writer writes,
+//   16384 / 32768 the gather's write-pattern probes (gather.hpp: a / b written as 512 B or whole tiles a pair, wrong bytes).
 // T1B8 (lever trimul_t1b8): a and b leave compute as bfp8 tiles. bfp8 keeps one exponent per 16-value face row,
 // the unit this gather moves, so the re-tiling is lossless: 16 mantissa bytes per face row by NOC as before, and
 // the face row's exponent byte by a core store (the NOC cannot move a single unaligned byte). At IL 8 the items
@@ -42,11 +43,17 @@
 #ifndef T1WSTREAM
 #define T1WSTREAM 0
 #endif
+#ifndef T1_WPAIR
+#define T1_WPAIR 0
+#endif
 #include "api/dataflow/dataflow_api.h"
 #include "gather.hpp"
 #include "unit.hpp"
 
 void kernel_main() {
+#ifdef T1PROF
+    t1_prof::begin();
+#endif
     constexpr uint32_t CT2 = get_compile_time_arg_val(0);
     constexpr uint32_t St = get_compile_time_arg_val(1);
     constexpr uint32_t NB = get_compile_time_arg_val(2);    // output tiles gathered per read barrier
@@ -111,7 +118,7 @@ void kernel_main() {
     constexpr uint32_t TB = t1_gather::TB;
     constexpr bool WR_GM = T1GMASK && !(T1SPLIT && QORD == 1);
     constexpr bool WR_B8 = T1B8 || T1B8_B;
-    t1_gather::Gather<NB, IL, ABL, WR_B8, WR_GM> gather;
+    t1_gather::Gather<NB, IL, ABL, WR_B8, WR_GM, T1_WPAIR, (QN + T1SPLIT) / (1 + T1SPLIT)> gather;
     gather.init(stage_cb, tt::CBIndex::c_26);
     [[maybe_unused]] uint32_t last_mk_page = ~0u;
 
@@ -119,6 +126,7 @@ void kernel_main() {
         const uint32_t u = u0 + ui * USTRIDE;
         const auto [b, xt, h, yt] = t1_unit::decode<St, H, WR_B8 && IL == 8>(u);
         const uint32_t cube = xt * St + yt;
+        T1P_INC(UNITS);
 #if T1XOUT
         {
             uint32_t page = ((b * S + xt * 32 + h * IL) * St + yt) * Kt;   // z's row tile pages
@@ -151,11 +159,15 @@ void kernel_main() {
 #else
             uint32_t page = page0;
             for (uint32_t il = 0; il < IL; ++il, page += St * NTGT) {
+                T1P_T(tw);
                 cb_wait_front(go_cb, NG);
+                T1P_ADD(GOUT_WAIT, tw);
+                T1P_T(tgw);
                 uint32_t r = get_read_ptr(go_cb);
                 for (uint32_t n = 0; n < NG; ++n, r += tg)
                     if constexpr (!(ABL & 64) && !(ABL & 8192)) noc_async_write_page(page + n, og, r);
                 noc_async_writes_flushed();
+                T1P_ADD(GOUT_WR, tgw);
                 cb_pop_front(go_cb, NG);
             }
 #endif
@@ -163,6 +175,7 @@ void kernel_main() {
 #if T1GMASK
 #if !(T1SPLIT && defined(T1_Q_ORDER) && T1_Q_ORDER == 1)
         {
+            T1P_T(tk);
             const uint32_t mk_pg = (b * St + xt) * St + yt;
             if (mk_pg != last_mk_page) {
                 noc_async_read_page(mk_pg, mk, mscratch);
@@ -170,6 +183,7 @@ void kernel_main() {
                 last_mk_page = mk_pg;
             }
             gather.mask(mscratch, h * IL);
+            T1P_ADD(MASK, tk);
         }
 #endif
 #endif
@@ -183,5 +197,11 @@ void kernel_main() {
         }
     }
     gather.fini();
+    T1P_T(tf);
     noc_async_write_barrier();
+    T1P_ADD(FIN, tf);
+#ifdef T1PROF
+    constexpr auto p_args = TensorAccessorArgs<T1PROF>();
+    t1_prof::dump(TensorAccessor(p_args, get_common_arg_val<uint32_t>(T1PROF_CA), 64), 1, gather.stage0);
+#endif
 }

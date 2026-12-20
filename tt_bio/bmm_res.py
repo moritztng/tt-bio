@@ -176,9 +176,13 @@ def _build(a, b, out, C, mt, kt, nt, ta, tb, ns, depth, fidelity, max_cores, abl
     nb = _nb(nt, ns)
     ag, w = _groups(kt, nb, ns, ta, b8, ta_ag)
     avail = min(max_cores, g.x * g.y) if max_cores else g.x * g.y
-    use_ts = (tail_split > 1 and avail == g.x * g.y and total_units >= avail
-              and (total_units % avail) > 0 and mt % tail_split == 0
-              and (total_units % avail) * tail_split <= avail)
+    rem = total_units % avail
+    ts = tail_split
+    if avail == g.x * g.y and total_units >= avail and rem > 0:
+        while ts > 1 and (mt % ts != 0 or rem * ts > avail):
+            ts //= 2
+    use_ts = (ts > 1 and avail == g.x * g.y and total_units >= avail
+              and rem > 0 and mt % ts == 0 and rem * ts <= avail)
     if use_ts:
         grid = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(g.x - 1, g.y - 1))])
     else:
@@ -192,15 +196,14 @@ def _build(a, b, out, C, mt, kt, nt, ta, tb, ns, depth, fidelity, max_cores, abl
     rd, cp, wr = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
     if use_ts:
         base = total_units // avail
-        rem = total_units % avail
-        slice_rows = mt // tail_split
+        slice_rows = mt // ts
         idx = 0
         for cx in range(g.x):
             for cy in range(g.y):
                 first = idx * base
-                if idx < rem * tail_split:
-                    tu = avail * base + (idx // tail_split)
-                    tr0 = (idx % tail_split) * slice_rows
+                if idx < rem * ts:
+                    tu = avail * base + (idx // ts)
+                    tr0 = (idx % ts) * slice_rows
                     trc = slice_rows
                 else:
                     tu = tr0 = trc = 0
