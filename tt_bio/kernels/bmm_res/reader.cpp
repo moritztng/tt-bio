@@ -30,6 +30,7 @@ void kernel_main() {
     const uint32_t tail_u = get_arg_val<uint32_t>(2);
     const uint32_t tail_r0 = get_arg_val<uint32_t>(3);
     const uint32_t tail_rc = get_arg_val<uint32_t>(4);
+    const uint32_t core_idx = get_arg_val<uint32_t>(5);
     constexpr uint32_t MT = get_compile_time_arg_val(0);
     constexpr uint32_t KT = get_compile_time_arg_val(1);
     constexpr uint32_t NT = get_compile_time_arg_val(2);
@@ -101,20 +102,68 @@ void kernel_main() {
                 }
             }
         }
-        for (uint32_t r = r0; r < r0 + rc; ++r) {
+#ifdef BRES_A_ROT
+        const uint32_t r_rot = (c + core_idx) % rc;
+#endif
+#if defined(BRES_A_RB) && BRES_A_RB > 1
+        for (uint32_t ri = 0; ri < rc; ri += BRES_A_RB) {
+            const uint32_t rb = rc - ri < BRES_A_RB ? rc - ri : BRES_A_RB;
+            cb_reserve_back(cb_a, rb * AG);
+            uint32_t w = get_write_ptr(cb_a);
+#ifndef BRES_NO_A  // time attribution only (af2_trimul_bmm_sweep --abl)
+            for (uint32_t bi = 0; bi < rb; ++bi) {
+                const uint32_t rj = ri + bi;
+#ifdef BRES_A_ROT
+                const uint32_t r = r0 + (rj + r_rot < rc ? rj + r_rot : rj + r_rot - rc);
+#else
+                const uint32_t r = r0 + rj;
+#endif
+#ifdef BRES_A_KROT
+                const uint32_t krot = (c + core_idx + bi) % KT;
+                for (uint32_t ki = 0; ki < KT; ++ki) {
+                    const uint32_t k = ki + krot < KT ? ki + krot : ki + krot - KT;
+                    noc_async_read_page(c * MT * KT + k * MT + r, sa, w + k * ta);
+                }
+                w += KT * ta;
+#else
+                for (uint32_t k = 0; k < KT; ++k, w += ta) {
+                    noc_async_read_page(c * MT * KT + (TA ? k * MT + r : r * KT + k), sa, w);
+                }
+#endif
+            }
+#endif
+            noc_async_read_barrier();
+            cb_push_back(cb_a, rb * AG);
+        }
+#else
+        for (uint32_t ri = 0; ri < rc; ++ri) {
+#ifdef BRES_A_ROT
+            const uint32_t r = r0 + (ri + r_rot < rc ? ri + r_rot : ri + r_rot - rc);
+#else
+            const uint32_t r = r0 + ri;
+#endif
             for (uint32_t k0 = 0; k0 < KT; k0 += AG) {
                 const uint32_t g = KT - k0 < AG ? KT - k0 : AG;
                 cb_reserve_back(cb_a, AG);
                 uint32_t w = get_write_ptr(cb_a);
 #ifndef BRES_NO_A  // time attribution only (af2_trimul_bmm_sweep --abl)
+#ifdef BRES_A_KROT
+                const uint32_t krot = (c + core_idx + ri) % KT;
+                for (uint32_t ki = 0; ki < KT; ++ki) {
+                    const uint32_t k = ki + krot < KT ? ki + krot : ki + krot - KT;
+                    noc_async_read_page(c * MT * KT + k * MT + r, sa, w + k * ta);
+                }
+#else
                 for (uint32_t k = k0; k < k0 + g; ++k, w += ta) {
                     noc_async_read_page(c * MT * KT + (TA ? k * MT + r : r * KT + k), sa, w);
                 }
+#endif
 #endif
                 noc_async_read_barrier();
                 cb_push_back(cb_a, AG);  // a whole slot even when g < AG (compute's SLOT)
             }
         }
+#endif
     };
 
     for (uint32_t u = first; u < first + count; ++u) {

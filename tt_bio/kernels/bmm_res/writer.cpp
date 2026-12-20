@@ -20,6 +20,7 @@ void kernel_main() {
     const uint32_t tail_u = get_arg_val<uint32_t>(2);
     const uint32_t tail_r0 = get_arg_val<uint32_t>(3);
     const uint32_t tail_rc = get_arg_val<uint32_t>(4);
+    const uint32_t core_idx = get_arg_val<uint32_t>(5);
     constexpr uint32_t MT = get_compile_time_arg_val(0);
     constexpr uint32_t NT = get_compile_time_arg_val(1);
     constexpr uint32_t NB = get_compile_time_arg_val(2);
@@ -35,7 +36,15 @@ void kernel_main() {
 #ifdef BRES_ROT
         const uint32_t rot = (u / NS) % CH;
 #endif
-        for (uint32_t r = r0; r < r0 + rc; ++r) {
+#ifdef BRES_A_ROT
+        const uint32_t r_rot = (u / NS + core_idx) % rc;
+#endif
+        for (uint32_t ri = 0; ri < rc; ++ri) {
+#ifdef BRES_A_ROT
+            const uint32_t r = r0 + (ri + r_rot < rc ? ri + r_rot : ri + r_rot - rc);
+#else
+            const uint32_t r = r0 + ri;
+#endif
             for (uint32_t n = 0; n < NB; n += W) {
                 cb_wait_front(cb_out, W);
                 uint32_t rd = get_read_ptr(cb_out);
