@@ -759,7 +759,7 @@ class OF3SampleDiffusion:
         else:
             pre_sc, pre_emb = cached_sched
 
-        stage_mode = os.environ.get("TT_BIO_OF3_STAGE_MODE", "dev")
+        stage_mode = os.environ.get("TT_BIO_OF3_STAGE_MODE", "h2d")
         if stage_mode not in ("dev", "dev_sc", "h2d"):
             stage_mode = "dev"
         pre_sc_dev = pre_nproj_dev = None
@@ -781,7 +781,7 @@ class OF3SampleDiffusion:
         traced = TRACE and trace_region_size() > 0
         persist_on = (
             traced
-            and os.environ.get("OF3_DIFFUSION_PERSIST_TRACE", "1") == "1"
+            and os.environ.get("OF3_DIFFUSION_PERSIST_TRACE", "0") == "1"
             and kidx_host is not None
             and self.dm.enc_at._sdpa32
             and self.dm.dec.at._sdpa32
