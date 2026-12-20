@@ -27,7 +27,8 @@ ROSTER = {"parity": ["esmc-300m", "boltzgen", "capacity"],
 
 @pytest.fixture(autouse=True)
 def _no_real_bad_marks(tmp_path, monkeypatch):
-    """Keep the bad-chip check off this machine's real ~/spd/locks and ~/.coworker/state."""
+    """Keep the bad-chip, feed-booking and lend checks off this machine's real ~/spd and ~/.coworker."""
+    monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setattr(gf, "LOCAL_BLOCKS", tmp_path / "pc-state")
     monkeypatch.setattr(gf, "BAD_MARKS", (f"{tmp_path}/locks/chip{{card}}.BAD",
                                           f"{tmp_path}/host-state/cardblock-{{host}}-{{card}}"))
