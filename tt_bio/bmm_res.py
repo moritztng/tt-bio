@@ -81,29 +81,40 @@ ROW_ROT = False
 A_BULK = False
 DRAM_B_PACE = 0
 #: Per-shape overrides used only when the opt-in `trimul_bres_bh_dram` lever is enabled on Blackhole.
-#: Tuned from live qb2 p300c-dev interleaved sweeps (1300-1350 MHz, 100% bit-equal to default):
-#: splits b columns across NOC 0 (reader) and NOC 1 (writer) to balance DRAM traffic, with tail_split=2.
+#: Tuned from live qb2 p300c-dev interleaved sweeps (100% bit-equal to default):
+#: splits b columns across NOC 0 (reader) and NOC 1 (writer) to balance DRAM traffic, with tail_split=2,
+#: b1 read/out-write overlap, and 2x2 output subblocks.
 #: On 512 b4 (`[4, 256, 512, 512]` bfloat8_b):
-#: - tri_out (ta=False, tb=True): b_split_cols=4, b_pace=96 (2.5089 -> 2.2695 ms, 341 -> 377 GB/s, +0.0754 s/d)
-#: - tri_in (ta=True, tb=False):  b_split_cols=8, a_depth=32, a_bulk=True, b_pace=32, a_pace=64
-#:                                (2.8414 -> 2.5236 ms, 301 -> 339 GB/s, +0.1001 s/d)
+#: - tri_out (ta=False, tb=True): b_split_cols=6, b_ovlp=True, m2n2=True, b_pace=0
+#:                                (2.5368 -> 2.2723 ms, 337 -> 377 GB/s, +0.0833 s/d, aiclk 1187 med)
+#: - tri_in (ta=True, tb=False):  b_split_cols=8, a_depth=16, a_bulk=True, ta_rows=8,
+#:                                b_ovlp=True, m2n2=True, a_first=True, defer_bwait=True,
+#:                                b_pace=32, a_pace=64
+#:                                (2.8379 -> 2.5033 ms, 302 -> 342 GB/s, +0.1054 s/d, aiclk 1212 med)
 def _bh_dram_512_b4(transpose_a: bool, transpose_b: bool) -> dict:
     if transpose_a and not transpose_b:
         return {
             "b_split_cols": 8,
             "tail_split": 2,
-            "a_depth": 32,
+            "a_depth": 16,
             "a_bulk": True,
             "row_rot": False,
+            "ta_rows": 8,
             "b_pace": 32,
             "a_pace": 64,
+            "b_ovlp": True,
+            "m2n2": True,
+            "a_first": True,
+            "defer_bwait": True,
         }
     return {
-        "b_split_cols": 4,
+        "b_split_cols": 6,
         "tail_split": 2,
         "a_depth": 2,
         "row_rot": False,
-        "b_pace": 96,
+        "b_pace": 0,
+        "b_ovlp": True,
+        "m2n2": True,
     }
 
 

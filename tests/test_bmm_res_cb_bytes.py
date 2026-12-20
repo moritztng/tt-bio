@@ -128,13 +128,15 @@ def test_bh_dram_lever_is_opt_in_and_plans_fit():
     mk = lambda shape, dt=ttnn.bfloat8_b: SimpleNamespace(shape=shape, dtype=dt)
     kw_out = bmm_res.dram_kwargs(mk((4, 256, 512, 512)), mk((4, 256, 512, 512)), False, True)
     kw_in = bmm_res.dram_kwargs(mk((4, 256, 512, 512)), mk((4, 256, 512, 512)), True, False)
-    assert kw_out["b_split_cols"] == 4 and kw_out["tail_split"] == 2 and kw_out["b_pace"] == 96
-    assert kw_in["b_split_cols"] == 8 and kw_in["tail_split"] == 2 and kw_in["a_depth"] == 32 and kw_in["a_bulk"] is True
-    assert kw_in["b_pace"] == 32 and kw_in["a_pace"] == 64
+    assert kw_out["b_split_cols"] == 6 and kw_out["tail_split"] == 2 and kw_out["b_pace"] == 0
+    assert kw_out["b_ovlp"] is True and kw_out["m2n2"] is True
+    assert kw_in["b_split_cols"] == 8 and kw_in["tail_split"] == 2 and kw_in["a_depth"] == 16 and kw_in["a_bulk"] is True
+    assert kw_in["ta_rows"] == 8 and kw_in["b_pace"] == 32 and kw_in["a_pace"] == 64
+    assert kw_in["b_ovlp"] is True and kw_in["m2n2"] is True and kw_in["a_first"] is True and kw_in["defer_bwait"] is True
     b16 = bmm_res.MG.tile_bytes(ttnn.bfloat16)
     for ta, kw in ((False, kw_out), (True, kw_in)):
-        need = (2 * 16 * 16 * b8 + kw["a_depth"] * 16 * b8
-                + (16 * b16 if ta else 0) + 2 * 16 * b8)
+        tr = kw.get("ta_rows", 2 if kw.get("m2n2") else 1) if ta else 0
+        need = (2 * 16 * 16 * b8 + kw["a_depth"] * 16 * b8 + tr * 16 * b16 + 2 * 16 * b8)
         assert need <= bmm_res.L1_BUDGET
     for other in (mk((32, 256, 256, 256)), mk((128, 256, 128, 128)), mk((4, 256, 512, 512), ttnn.bfloat16)):
         assert bmm_res.dram_kwargs(other, other) == {"tail_split": 1, "res_a": False}
