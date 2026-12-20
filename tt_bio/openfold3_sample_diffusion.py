@@ -829,6 +829,7 @@ class OF3SampleDiffusion:
                 ("amc_B", amc_B),
                 ("tok_pad_B", tok_pad_B),
                 ("tok_col_pad_B", tok_col_pad_B),
+                ("tok_mask_B", tok_mask_B),
             ):
                 if not _copy_tree(src_t, bufs[name]):
                     return False
@@ -908,15 +909,17 @@ class OF3SampleDiffusion:
                 s_amc = ttnn.clone(amc_B)
                 s_tpad = ttnn.clone(tok_pad_B)
                 s_tcpad = ttnn.clone(tok_col_pad_B)
+                s_tmask = ttnn.clone(tok_mask_B)
             else:
-                s_cl, s_plm, s_amc, s_tpad, s_tcpad = cl_pad_B, plm_B, amc_B, tok_pad_B, tok_col_pad_B
+                s_cl, s_plm, s_amc, s_tpad, s_tcpad, s_tmask = (
+                    cl_pad_B, plm_B, amc_B, tok_pad_B, tok_col_pad_B, tok_mask_B)
             bufs = {
                 "m_dev": m_dev_d, "mrow_dev": mrow_dev_d, "xl_buf": xl_buf_d,
                 "idx_B": idx_B_d, "mean_B": mean_B_d, "sp_starts_B": sp_starts_d,
                 "st_sc": st_sc_d, "st_emb": st_emb_d, "st_nproj": st_nproj_d,
                 "st_rt": st_rt_d, "st_tr": st_tr_d, "st_nz": st_nz_d,
                 "cl_pad_B": s_cl, "plm_B": s_plm, "amc_B": s_amc,
-                "tok_pad_B": s_tpad, "tok_col_pad_B": s_tcpad,
+                "tok_pad_B": s_tpad, "tok_col_pad_B": s_tcpad, "tok_mask_B": s_tmask,
             }
             inv_cache = {}
             tid = None
@@ -938,6 +941,7 @@ class OF3SampleDiffusion:
         s_amc = bufs["amc_B"]
         s_tpad = bufs["tok_pad_B"]
         s_tcpad = bufs["tok_col_pad_B"]
+        s_tmask = bufs["tok_mask_B"]
 
         def stage(i):
             if pre_sc_dev is not None:
@@ -974,7 +978,7 @@ class OF3SampleDiffusion:
             if rl_a is not rl:
                 ttnn.deallocate(rl)
 
-            si = self.dc.single(si_trunk_B, si_input_B, st_emb, tok_mask_B,
+            si = self.dc.single(si_trunk_B, si_input_B, st_emb, s_tmask,
                                 cache=inv_cache, n_proj=st_nproj)
             si_pad = pad_dim(si, act, n_token, n_tok_pad)
             if si_pad is not si:
@@ -1042,7 +1046,7 @@ class OF3SampleDiffusion:
                 for name, y in bufs.items():
                     if y is None:
                         continue
-                    if not persist_on and name in ("cl_pad_B", "plm_B", "amc_B", "tok_pad_B", "tok_col_pad_B"):
+                    if not persist_on and name in ("cl_pad_B", "plm_B", "amc_B", "tok_pad_B", "tok_col_pad_B", "tok_mask_B"):
                         continue
                     if isinstance(y, ttnn.Tensor):
                         ttnn.deallocate(y)
