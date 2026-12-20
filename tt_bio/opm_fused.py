@@ -66,9 +66,9 @@ def _chunked_l1_bytes(ib: int, sb: int, kb: int, kt: int, has_resid: bool) -> in
 def _pick_chunked_cfg(kt: int, has_resid: bool) -> tuple[int, int, int] | None:
     """Pick `(ib, sb, kb)` fitting `_L1_BUDGET` for the chunked-S + chunked-K kernel."""
     cands = (
-        ((4, 1, kt), (3, 2, kt), (2, 2, kt), (2, 1, kt))
+        ((3, 2, kt), (4, 1, kt), (2, 2, kt), (2, 1, kt))
         if kt <= 4
-        else ((4, 1, 2), (3, 2, 2), (2, 4, 2), (2, 2, 2), (2, 1, 2), (1, 1, 2), (1, 1, 1))
+        else ((3, 2, 2), (4, 1, 2), (2, 4, 2), (2, 2, 2), (2, 1, 2), (1, 1, 2), (1, 1, 1))
     )
     for ib, sb, kb in cands:
         if _chunked_l1_bytes(ib, sb, kb, kt, has_resid) <= _L1_BUDGET:
