@@ -2359,8 +2359,8 @@ T1_OR_PJ_DBL = -1      # -1 = auto (0 preferred; saves 24 KB L1 and beat pj_dbl=
 T1_OR_XC_BFP8 = 0      # 0 = fp32 cb_xc (12 tiles, Mb=1), 1 = bfp8 cb_xc (rb*12 tiles, Mb=rb batched LN)
 T1_OR_WR_MODE = 0      # 0 = sync (cleanest on BH v2_rb2), 1 = ping-pong z_out + flush, 2 = ping-pong carried into g_out
 T1_OR_ZO_OP = 0        # 1 = one_packet_with_trid for z_out / g_out writes when T1_OR_WR_MODE >= 1
-T1_OR_PFID = 4         # pi * pj math fidelity: 4 (HiFi4), 2 (HiFi2), 0 (LoFi)
-T1_OR_QFID = 4         # xc^2 math fidelity: 4 (HiFi4), 2 (HiFi2), 0 (LoFi)
+T1_OR_PFID = 0         # pi * pj math fidelity: 4 (HiFi4), 2 (HiFi2), 0 (LoFi)
+T1_OR_QFID = 0         # xc^2 math fidelity: 4 (HiFi4), 2 (HiFi2), 0 (LoFi)
 T1_OR_NO_PRE = 0       # 1 = disable cross-unit pi/pj prefetch
 # Opt-in reader/writer diag knobs for wpair (bit-exact, 0 = off):
 T1_WPAIR_OP = 0                   # 1: one_packet(+trid=0 w/ T1_GOUT_FL>=2); 2: separate 512 B then exp write loops
@@ -2882,8 +2882,8 @@ def _t1_or_select_cfg(pkey, mask_tag, nb, w8, split, b8, il, fg, dbl_out, fgd, z
 
 def _build_t1(x, ln_w, ln_b, wpT, wgT, wgo, outs, grid, ckc, mask, eps, il, nb, b8=False, group=0, ln1=0, xn=None,
               split=False, mcast=False, fg=False, pair=False, launch=None, stats=None, gm=False, opts=None,
-              no_gb=0, xn8=False, b8b=False, wstream=False, wpair=0, pair4=None, outer_res=None, z_out=None,
-              t1_or_cfg=None):
+              no_gb=0, xn8=False, b8b=False, wstream=False, wpair=0, pair4=None,
+              zpipe=None, gout_fl=None, outer_res=None, z_out=None, t1_or_cfg=None):
     """The program of channel group `group` of the T1_PLANS entry for this call, `il` row tiles per item.
     `ln1` (T1_LN1): 1 the launch also writes xn into `xn`, 2 it reads xn as `x` and runs no layer_norm.
     `launch`: this launch's (Q0, QN, N0, NG) from t1_layout, else t1_group's for `group`.
@@ -2995,10 +2995,12 @@ def _build_t1(x, ln_w, ln_b, wpT, wgT, wgo, outs, grid, ckc, mask, eps, il, nb, 
             abl.append(("T1_WPAIR_TRID", str(int(T1_WPAIR_TRID))))
         if use_pair4:
             abl.append(("T1_PAIR4", "1"))
-    if T1_ZPIPE and opt_gwr and split and not (ln1 == 2) and (int(T1_ZPIPE) != 2 or qn >= 4):
-        abl.append(("T1_ZPIPE", str(int(T1_ZPIPE))))
-    if T1_GOUT_FL:
-        abl.append(("T1_GOUT_FL", str(int(T1_GOUT_FL))))
+    eff_zpipe = int(T1_ZPIPE) if zpipe is None else int(zpipe)
+    eff_gout_fl = int(T1_GOUT_FL) if gout_fl is None else int(gout_fl)
+    if eff_zpipe and opt_gwr and split and not (ln1 == 2) and (eff_zpipe != 2 or qn >= 4):
+        abl.append(("T1_ZPIPE", str(eff_zpipe)))
+    if eff_gout_fl:
+        abl.append(("T1_GOUT_FL", str(eff_gout_fl)))
     sp_sig = _sigpoly(True, allow_lut2z=True)
     if _t1_psig() or (fg and sp_sig and not RNE & 2):
         abl.append(("T1_PSIG", "1"))
@@ -3136,16 +3138,22 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
                bool(T1_H_OUTER), int(T1_GATH_WR), int(T1_FGD), int(T1_ZPRE))
     planned = False
     b8b = False
+    eff_zpipe, eff_gout_fl = int(T1_ZPIPE), int(T1_GOUT_FL)
     if bh_fg:
         cand_sp = bool(sp or _t1_knob(T1_SPLIT, pkey, 0))
         if sp_sig == 4:
             fg_cands = [(min(il, T1_ROWS) if T1_ROWS else 16, 4, 2, 1, 1),
                         (min(il, T1_ROWS) if T1_ROWS else 8, 4, 2, 2, 0)]
             dram_il, dram_fgd, dram_zpre, dram_zil = (min(il, T1_ROWS) if T1_ROWS else (8 if S <= 256 else 16), 2, 1, 1)
+            fg_lnb = True
         else:
+            # Bit-exact pipeline schedule for poly6 bh_fg (bzx-last-25ms): overlap z-reads behind write gathers
+            # (T1_ZPIPE=2), double-buffer g_out trid=2 one_packet writes (T1_GOUT_FL=3), and use ln_batch=2
+            # (saves 127 KB L1/core at zero perf cost).
             fg_cands = [(min(il, T1_ROWS) if T1_ROWS else 8, 4, 4, 2, 0),
                         (min(il, T1_ROWS) if T1_ROWS else 8, 4, 2, 2, 0)]
             dram_il, dram_fgd, dram_zpre, dram_zil = (min(il, T1_ROWS) if T1_ROWS else 8, 4, 2, 0)
+            fg_lnb = 2
         cb_mask = "gather" if mask is not None else False
         if T1_L1_OUTPUT == "auto" and (B, S) == (1, 512) and cand_sp:
             _free_l1 = _tq()._free_l1
@@ -3153,20 +3161,25 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
             for cand_il, cand_nb, cand_fgd, cand_zpre, cand_zil in fg_cands:
                 cand_grid = t1_grid(base_grid, B * (S // TILE) ** 2 * (32 // cand_il))
                 cb = t1_cb_bytes(*pkey, cb_mask, nb=cand_nb, split=True, il=cand_il, fg=True,
-                                 ln_batch=True, fgd=cand_fgd, zpre=cand_zpre)
+                                 ln_batch=fg_lnb, fgd=cand_fgd, zpre=cand_zpre)
                 share = -(-(C * S * S // 1024) // (cand_grid[0] * cand_grid[1])) * BF16_TILE
                 if cb + share <= free:
                     l1_out, il, grid, nb, split = "a", cand_il, cand_grid, cand_nb, True
                     b8, fg, gm = False, True, (mask is not None)
-                    t1_opts = (True, True, False, 4, False, 1, True, cand_zil, True, True, cand_fgd, cand_zpre)
+                    t1_opts = (fg_lnb, True, False, 4, False, 1, True, cand_zil, True, True, cand_fgd, cand_zpre)
                     planned = True
                     break
         if not planned and cand_sp:
             il = dram_il
             grid = t1_grid(base_grid, B * (S // TILE) ** 2 * (32 // il))
             l1_out, nb, split, b8, fg, gm = "", 4, True, False, True, (mask is not None)
-            t1_opts = (True, True, False, 4, False, 1, True, dram_zil, True, True, dram_fgd, dram_zpre)
+            t1_opts = (fg_lnb, True, False, 4, False, 1, True, dram_zil, True, True, dram_fgd, dram_zpre)
             planned = True
+        if planned and sp_sig == 2:
+            if not eff_zpipe and il >= 8:
+                eff_zpipe = 2
+            if not eff_gout_fl and il % 2 == 0:
+                eff_gout_fl = 3
     if not planned and auto_l1:
         _free_l1 = _tq()._free_l1
         cand_sp = bool(sp or _t1_knob(T1_SPLIT, pkey, 0))
@@ -3323,7 +3336,7 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
            b8, b8b, il, w8, split, mcast, g8, gm, fg,
            _t1_ln_blk(), 0 if use_or else _t1_ln_fused(B, stats, 0), bool(T1_LN_HIFI4), bool(T1_LN_FAST), bool(T1_HIFI2), bool(T1_LOFI), no_gb, xn8,
            pair, stats is not None, T1_STATS_RND, wstream, want_wpair,
-           int(T1_WPAIR_OP), int(want_pair4), int(want_gwrp4), int(T1_ZPIPE), int(T1_GOUT_FL),
+           int(T1_WPAIR_OP), int(want_pair4), int(want_gwrp4), eff_zpipe, eff_gout_fl,
            int(T1_WPAIR_TRID), T1_PROF is not None, use_or,
            or_cfg if use_or else None,
            (int(T1_OR_WR_MODE), int(bool(T1_OR_ZO_OP)), int(T1_OR_PFID), int(T1_OR_QFID), int(bool(T1_OR_NO_PRE))) if use_or else None)
@@ -3383,7 +3396,7 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
             entry = _CACHE[launch_key] = _build_t1(
                 x, ln_w, ln_b, wpT, wgT, wgo, outs, grid, ckc, mask, eps, il, nb, b8, g, ln1, xn,
                 split, mcast, fg, pair, lay[g], row_stats, gm, opts=opts_g, no_gb=no_gb, xn8=xn8, b8b=b8b,
-                wstream=wstream, wpair=wp_g, pair4=p4_g,
+                wstream=wstream, wpair=wp_g, pair4=p4_g, zpipe=eff_zpipe, gout_fl=eff_gout_fl,
                 outer_res=outer_res if use_or else None, z_out=z_out if use_or else None,
                 t1_or_cfg=or_cfg if use_or else None)
         src = xn if ln1 == 2 else x

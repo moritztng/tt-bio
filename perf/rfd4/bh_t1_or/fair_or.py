@@ -19,8 +19,8 @@ if "--or-cfg" in sys.argv:
         TT.T1_OR_XC_BFP8 = int(c.get("xc_bfp8", 0))
         TT.T1_OR_WR_MODE = int(c.get("wr_mode", 0))
         TT.T1_OR_ZO_OP = int(c.get("zo_op", 0))
-        TT.T1_OR_PFID = int(c.get("pfid", 4))
-        TT.T1_OR_QFID = int(c.get("qfid", 4))
+        TT.T1_OR_PFID = int(c.get("pfid", 0))
+        TT.T1_OR_QFID = int(c.get("qfid", 0))
         TT.T1_OR_NO_PRE = int(c.get("no_pre", 0))
     elif kind == "stats":
         OR._STATS_FAST_ENV = str(int(c.get("stats_fast", 4)))
