@@ -38,10 +38,17 @@ at 512 against 5.4 ms (`perf/rfd4/glue/build_bench.py`); `ttnn.embedding` only m
 from __future__ import annotations
 
 from dataclasses import dataclass
+import sys
 
 import torch
 
 from .. import account_state
+
+
+def _ops_taping() -> bool:
+    """True when `tt_bio.ops` is loaded and autograd taping is active (never imports `ttnn`)."""
+    ops = sys.modules.get("tt_bio.ops")
+    return bool(ops is not None and ops.taping())
 
 #: The pair features a sampler step changes. Everything else in `feats_pair_repr` is read off the
 #: featurized input, which is the same on every step of a design.
@@ -291,14 +298,15 @@ class PairSplit:
                                "builder itself and `train.bridge.Bridge.up`, never through a split.")
         parts = self._constant_features(batch)
         key = [batch["padding_mask"].shape[-1], parts]  # per-example features carry no pair width of their own
-        if self._kept is not None and self._kept[2] == bool(self.use_rfd4_pair_init) and _same(self._kept[0], key):
+        active = bool(self.use_rfd4_pair_init) and not _ops_taping()
+        if self._kept is not None and self._kept[2] == active and _same(self._kept[0], key):
             return self._kept[1]  # the constant is a function of the key and the weights checked above
         self._kept = None
         const = self._build_constant(batch, parts)
         nbytes = (const.proj.untyped_storage().nbytes() if const.proj is not None
                   else const.palette.table.untyped_storage().nbytes())
         if nbytes <= self.KEEP_BYTES:
-            self._kept = (_snapshot(key), const, bool(self.use_rfd4_pair_init))
+            self._kept = (_snapshot(key), const, active)
         return const
 
     def _constant_features(self, batch: dict) -> list:
@@ -308,7 +316,7 @@ class PairSplit:
     def _build_constant(self, batch: dict, parts: list | None = None) -> PairConstant:
         n = batch["padding_mask"].shape[-1]
         parts = self._constant_features(batch) if parts is None else parts
-        if self.use_rfd4_pair_init:
+        if self.use_rfd4_pair_init and not _ops_taping():
             pal = self.palette(batch, parts=parts)
             if pal is not None:
                 from ..rfd4_pair_init import fits_l1
@@ -530,7 +538,7 @@ class PairOnCard:
         from ..tenstorrent import upload
 
         self.last_masked = False
-        if self.use_rfd4_pair_init and p.constant.palette is not None and p.coords is not None:
+        if self.use_rfd4_pair_init and not _ops_taping() and p.constant.palette is not None and p.coords is not None:
             z = self._rfd4_pair_init(p, npad, out_dtype=out_dtype or ttnn.float32, mask=mask)
             if z is not None:
                 self.last_masked = (p.delta is None)

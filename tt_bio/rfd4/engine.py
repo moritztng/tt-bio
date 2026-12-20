@@ -207,7 +207,12 @@ class DesignEngine:
         self._device = self.autoencoder.dev["decoder"].device
         from tt_bio.rfd4.pair import PairOnCard
 
-        use_rfd4_pair_init = "rfd4_pair_init" in getattr(self.trunk, "_levers", ())
+        import sys
+        _ops = sys.modules.get("tt_bio.ops")
+        use_rfd4_pair_init = (
+            "rfd4_pair_init" in getattr(self.trunk, "_levers", ())
+            and not (_ops is not None and _ops.taping())
+        )
         if self.glue.pair_split is not None:
             self.glue.pair_split.use_rfd4_pair_init = use_rfd4_pair_init
         self.pair = (None if self.glue.pair_split is None
