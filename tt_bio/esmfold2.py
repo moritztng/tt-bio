@@ -1479,6 +1479,15 @@ class SWAAtomBlock(Module):
         x = ttnn.addcmul(x, ga, attn_out, value=1.0) if df else ttnn.add(x, ttnn.multiply(ga, attn_out))
         ttnn.deallocate(attn_out)
 
+        if want_pre1 and lever("ef2_atom_ffn_fused") and not is_wormhole():
+            from . import atom_ffn as _affn
+            x_new = _affn.atom_ffn_blk(
+                x, cf, sf, gf, self.ffn_up_ab[0], self.ffn_up_ab[1], self.ffn_down, ckc=ck,
+            )
+            if x_new is not None:
+                ttnn.deallocate(x)
+                return x_new
+
         ffn_in = self._modulate(x, cf, sf, pre1=want_pre1)
         gated = None
         if lever("ef2_swa_mmgate"):
