@@ -15,7 +15,8 @@ set -u
 O=${1:?outdir}; C=${2:?cache}; shift 2
 T=${TREE:?TREE unset}
 ARMS=${*:-"base sf1 sf1 base base sf1 sf1 base"}
-A="--spec $T/perf/dsfix/fixtures/rfd4_S336.yaml --weights nvidia/RFD4-Proteina --part wh --shared-box
+SPEC=${SPEC:-$T/perf/dsfix/fixtures/rfd4_S336.yaml}
+A="--spec $SPEC --weights nvidia/RFD4-Proteina --part wh --shared-box
    --max-foreign-cores 60 --batch 4 --batches 1 --max-attempts 1 --seed 1000"
 
 set_arm_env() {
