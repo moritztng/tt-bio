@@ -1070,6 +1070,19 @@ each atom transformer layer runs as 3 programs instead of 19 (`atom_dit_fuse`). 
 the normal bar, 11 complexes x 4 seeds, CA-lDDT -0.0006 [-0.0016, +0.0003], DockQ +0.0065 [-0.0000, +0.0133],
 docking 24 of 44 both ways. A 512-token fold on a p150a takes 0.18 s less (4.79 to 4.63 s, 79 interleaved quads,
 AICLK 1343-1350 MHz sampled during the folds).
+In TriMul, the input LayerNorm (`trimul_ln_fused`) and T1 masked output gate (`trimul_t1_fgate`,
+`trimul_t1_fgmask`, poly6 sigmoid) fuse on Blackhole, cutting 0.098 s per 512-token fold (balanced -0.0975 +-
+0.0220 s, 4/4 quads and 8/8 pairs negative at AICLK 1265/1271.5 MHz). Not bit-exact: both 44-fold normal grades
+pass with 0 failures and 24/44 docking both ways (cropped-512: DockQ +0.0003, CA-lDDT -0.0003, TM -0.0021,
+reproducible subset 0.333 A; uncropped 11-set at 1337 MHz median: TM +0.0020 [+0.0000, +0.0038], CA-lDDT +0.0002,
+DockQ -0.0014, reproducible subset 9LV4 0.368 A). `trimul_t1_lut2z` stays off (failed set512 on TM -0.0092 and
+ipTM -0.0162).
+The token-DiT `qkv` and `gate_proj` projections fuse into one zero-RTA 104-core kernel (`dit_qkvg_104`) with
+bias added inside fp32 DST via `cb_ones @ cb_bias_b8` (24 fewer programs per step, -6.35 us/call at 1350 MHz).
+Not bit-exact: on the 44-fold cropped-512 normal grade (11 complexes x 4 seeds, 5 samples, 0 failures),
+DockQ is +0.0053 [+0.0016, +0.0100], lrmsd -0.7205 [-1.2815, -0.2529], CA-lDDT +0.0002 [-0.0001, +0.0006],
+TM -0.0046 [-0.0112, +0.0014], same-seed pose deviation 0.738 A median (reproducible subset 0.203 A, 0/11 over
+own A/A floor), docking 24 of 44 both ways. `dit_cond_b8_lofi` stays off (S10 failed TM -0.0082 [-0.0176, -0.0004]).
 At 481 to 512 tokens, the fused token-DiT SwiGLU transition (`fc12g_b2a_8x12`) runs with FPU multiplication instead
 of exact-partials emulation (`dit_fc12g_fpu`). Not bit-exact: on the 44-fold cropped-512 normal grade (11 complexes
 x 4 seeds, 5 samples, AICLK median 1318 MHz), same-seed pose deviation is 0.509 A median (under the 0.60 A bar and

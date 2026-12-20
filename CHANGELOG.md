@@ -35,6 +35,19 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
   Accuracy holds on the normal grade (CA-lDDT -0.0006, docking 24 of 44 both ways); results are not bit-identical
   to the previous release. `TT_BIO_LEVERS=-opm_fused,-atom_dit_fuse` turns them off
   ([details](docs/tuning-flags.md#tt_bio_levers)).
+- **Boltz-2 TriMul fuses `norm_in` and the T1 output gate on Blackhole** (`trimul_t1_fgate`, `trimul_t1_fgmask`,
+  `trimul_ln_fused`, normal and `--fast`). Cuts 0.098 s per 512-token fold (4/4 quads, 8/8 pairs negative,
+  balanced -0.0975 +- 0.0220 s at AICLK 1265/1271.5 MHz; module -157 ms/fold). Accuracy passes both 44-fold
+  normal grades: cropped-512 (DockQ +0.0003, CA-lDDT -0.0003, TM -0.0021, docking 24/44 both ways) and uncropped
+  11-set (TM +0.0020 [+0.0000, +0.0038], CA-lDDT +0.0002, DockQ -0.0014, docking 24/44 both ways, reproducible
+  subset 0.368 A); `trimul_t1_lut2z` stays off. `TT_BIO_LEVERS=-trimul_t1_fgate,-trimul_t1_fgmask,-trimul_ln_fused`
+  turns them off ([details](docs/tuning-flags.md#tt_bio_levers)).
+- **Boltz-2 token-DiT fuses `qkv` and `gate_proj` on Blackhole** (`dit_qkvg_104`, normal and `--fast`).
+  Replaces two separate matmuls with one zero-RTA 104-core kernel (`cb_ones @ cb_bias_b8` bias inside fp32 DST,
+  24 fewer programs/step, -6.35 us/call at 1350 MHz). Accuracy passes the 44-fold cropped-512 normal grade
+  (DockQ +0.0053, lrmsd -0.7205, CA-lDDT +0.0002, TM -0.0046 [-0.0112, +0.0014], pose 0.738 A median vs
+  2.132 A floor, reproducible subset 0.203 A, docking 24/44 both ways); `dit_cond_b8_lofi` stays off.
+  `TT_BIO_LEVERS=-dit_qkvg_104` turns it off ([details](docs/tuning-flags.md#tt_bio_levers)).
 - **Boltz-2 token-DiT FFN transition uses FPU multiply on Blackhole at 481-512 tokens** (`dit_fc12g_fpu`,
   normal and `--fast`). Replaces exact-partials emulation in `fc12g_b2a_8x12` (24x/step), cutting 0.10-0.11 s
   per 512-token fold (8/8 quads negative, AICLK 1296.5-1309 MHz; 0.265 s warm median across the 512-crop grade).
