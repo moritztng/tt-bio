@@ -66,8 +66,30 @@ def _apply_addrs(entry: dict, cr: list[int], cw: list[int]):
     reader, writer, compute = entry["kernels"]
     reader.common_runtime_args = cr
     writer.common_runtime_args = cw
-    pd = entry["pd"] = ttnn.ProgramDescriptor(kernels=[reader, writer, compute], semaphores=[], cbs=entry["cbs"])
+    pd = entry["pd"] = ttnn.ProgramDescriptor(kernels=[reader, writer, compute], semaphores=entry["sems"], cbs=entry["cbs"])
     return pd
+
+
+def _row_rects(noc_coords: list[tuple[int, int]]) -> list[int]:
+    """Pack non-sender (noc_x, noc_y) coords into maximal contiguous same-y runs: [nrect, x0,y,x1,y,nd, ...]."""
+    by_y: dict[int, list[int]] = {}
+    for x, y in noc_coords:
+        by_y.setdefault(y, []).append(x)
+    rects: list[tuple[int, int, int, int, int]] = []
+    for y in sorted(by_y):
+        xs = sorted(by_y[y])
+        x0 = x1 = xs[0]
+        for x in xs[1:]:
+            if x == x1 + 1:
+                x1 = x
+            else:
+                rects.append((x0, y, x1, y, x1 - x0 + 1))
+                x0 = x1 = x
+        rects.append((x0, y, x1, y, x1 - x0 + 1))
+    out = [len(rects)]
+    for r in rects:
+        out.extend(r)
+    return out
 
 
 def _plan_roles(dev, rows: int):
@@ -91,16 +113,23 @@ def _plan_roles(dev, rows: int):
     rd_rt, cp_rt, wr_rt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
     idx = 0
     for role, nc in enumerate(counts):
+        role_cores = cores[idx:idx + nc]
+        idx += nc
+        sender_noc = dev.worker_core_from_logical_core(role_cores[0])
+        sender_xy = (int(sender_noc.x) << 16) | int(sender_noc.y)
+        peer_nocs = []
+        for pc in role_cores[1:]:
+            pn = dev.worker_core_from_logical_core(pc)
+            peer_nocs.append((int(pn.x), int(pn.y)))
+        rect_args = _row_rects(peer_nocs)
         base, extra = divmod(rows, nc)
         r0 = 0
-        for local in range(nc):
+        for local, c in enumerate(role_cores):
             nr = base + (1 if local < extra else 0)
-            c = cores[idx]
-            idx += 1
-            args = [role, r0, nr, local]
-            rd_rt[c.x][c.y] = args
-            cp_rt[c.x][c.y] = args
-            wr_rt[c.x][c.y] = args
+            cw_args = [role, r0, nr, local]
+            rd_rt[c.x][c.y] = (cw_args + [sender_xy] + rect_args) if local == 0 else (cw_args + [sender_xy, 0])
+            cp_rt[c.x][c.y] = cw_args
+            wr_rt[c.x][c.y] = cw_args
             r0 += nr
         assert r0 == rows
     return grid, rd_rt, cp_rt, wr_rt, counts
@@ -226,8 +255,12 @@ def qkvg_mm_rms_fwd(x, w, b, q_gamma=None, k_gamma=None, *, n_heads: int, eps: f
                 dst_full_sync_en=False,
             ),
         )
-        pd = ttnn.ProgramDescriptor(kernels=[reader, writer, compute], semaphores=[], cbs=cbs)
-        entry = {"pd": pd, "kernels": [reader, writer, compute], "cbs": cbs}
+        sems = [
+            ttnn.SemaphoreDescriptor(id=0, core_ranges=grid, initial_value=0),
+            ttnn.SemaphoreDescriptor(id=1, core_ranges=grid, initial_value=0),
+        ]
+        pd = ttnn.ProgramDescriptor(kernels=[reader, writer, compute], semaphores=sems, cbs=cbs)
+        entry = {"pd": pd, "kernels": [reader, writer, compute], "cbs": cbs, "sems": sems}
         _CACHE[key] = entry
     else:
         pd = _apply_addrs(entry, cr, cw)
