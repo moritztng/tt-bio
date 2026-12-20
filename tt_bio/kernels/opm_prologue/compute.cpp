@@ -132,7 +132,9 @@ void kernel_main() {
             copy_tile(cb_bias, 0, 0);
             copy_tile(cb_bias, 1, 1);
             mm_block_init_short(cb_xn, cb_w, false, 2, 1, Kt);
-            matmul_block(cb_xn, cb_w, 0, 0, 0, false, 2, 1, Kt);
+            for (uint32_t k = 0; k < Kt; ++k) {
+                matmul_block(cb_xn, cb_w, k, k * 2, 0, false, 2, 1, Kt);
+            }
 
             if constexpr (MASK_MODE == 0) {
                 if (do_scale) {
