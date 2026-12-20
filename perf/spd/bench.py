@@ -131,6 +131,9 @@ def _reach():
     if opmf is not None and (any(opmf.STATS) or any(opmf.CHUNKED_STATS)):
         out["opm_fused"] = list(opmf.STATS)
         out["opm_fused_chunked"] = list(opmf.CHUNKED_STATS)
+    opmp = sys.modules.get("tt_bio.opm_prologue")
+    if opmp is not None and any(opmp.STATS):
+        out["opm_prologue"] = list(opmp.STATS)
     return out
 
 
