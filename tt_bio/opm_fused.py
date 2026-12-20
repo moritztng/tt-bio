@@ -66,9 +66,9 @@ def _chunked_l1_bytes(ib: int, sb: int, kb: int, kt: int, has_resid: bool) -> in
 def _pick_chunked_cfg(kt: int, has_resid: bool) -> tuple[int, int, int] | None:
     """Pick `(ib, sb, kb)` fitting `_L1_BUDGET` for the chunked-S + chunked-K kernel."""
     cands = (
-        ((3, 2, kt), (2, 2, kt), (2, 1, kt))
+        ((4, 1, kt), (3, 2, kt), (2, 2, kt), (2, 1, kt))
         if kt <= 4
-        else ((3, 2, 2), (2, 4, 2), (2, 2, 2), (2, 1, 2), (1, 1, 2), (1, 1, 1))
+        else ((4, 1, 2), (3, 2, 2), (2, 4, 2), (2, 2, 2), (2, 1, 2), (1, 1, 2), (1, 1, 1))
     )
     for ib, sb, kb in cands:
         if _chunked_l1_bytes(ib, sb, kb, kt, has_resid) <= _L1_BUDGET:
@@ -337,6 +337,7 @@ def run(a, b, w, bias_rep, z_in, I: int, J: int, c_z: int, compute_kernel_config
     from .tenstorrent import device_generation
     g = dev.compute_with_storage_grid_size()
     if use_chunked:
+        rp = 0 if r_pace is None else int(r_pace)
         cfg = chunked_cfg if chunked_cfg is not None else _pick_chunked_cfg(c_z // TILE, z_in is not None)
         key = ("chunked", device_generation(), st, I, J, c_z, z_in is not None, str(fid), rp, cfg, g.x, g.y)
         e = _CACHE.get(key)
