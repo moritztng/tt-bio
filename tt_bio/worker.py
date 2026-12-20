@@ -1322,7 +1322,7 @@ def openfold3_device_fold_many(model, hosts: list["OpenFold3HostInputs"], *,
     from tt_bio.envflags import env_flag
     from tt_bio.openfold3_host_prep import (
         DEVICE_REF_ATOM, ref_atom_embed, ref_atom_embed_device,
-        input_atom_transformer, prep_input_atom_encoder, exec_input_atom_encoder)
+        input_atom_transformer, prep_input_atom_encoder, exec_input_atom_encoder_many)
     from tt_bio.openfold3_weights import _sub
     from tt_bio.tenstorrent import input_shapes, program_cache_for
 
@@ -1342,17 +1342,29 @@ def openfold3_device_fold_many(model, hosts: list["OpenFold3HostInputs"], *,
 
     def _cpu_prep(h):
         iae_p = prep_input_atom_encoder(model.sd, h.features, h.aux)
-        dm_rp = None if use_dev_rafe else ref_atom_embed(rafe_sd, h.features)
+        iae_p["plm"] = iae_p["plm"].to(_torch.bfloat16)
+        if use_dev_rafe:
+            dm_rp = None
+        else:
+            cl0, plm0 = ref_atom_embed(rafe_sd, h.features)
+            dm_rp = (cl0, plm0.to(_torch.bfloat16))
         return iae_p, dm_rp
 
     prep_futs = [pool.submit(_cpu_prep, h) for h in hosts]
+    _batch_ais = [None]
 
     targets = []
     for k, host in enumerate(hosts):
         def _finish(tk, _k=k, _host=host):
-            iae_p, dm_rp = prep_futs[_k].result()
-            ai = exec_input_atom_encoder(dev, model.ckc, model.sd, iae_p, _host.aux,
-                                         model.input_atom_transformer)
+            if _batch_ais[0] is None:
+                res_all = [f.result() for f in prep_futs]
+                ais = exec_input_atom_encoder_many(
+                    dev, model.ckc, model.sd,
+                    [r[0] for r in res_all], [h.aux for h in hosts],
+                    model.input_atom_transformer)
+                _batch_ais[0] = (ais, [r[1] for r in res_all])
+            ais, dm_rps = _batch_ais[0]
+            ai = ais[_k]
             tk["s_input"] = _torch.cat(
                 [ai, _host.features["restype"], _host.features["profile"],
                  _host.features["deletion_mean"].unsqueeze(-1)], dim=-1)
@@ -1362,7 +1374,7 @@ def openfold3_device_fold_many(model, hosts: list["OpenFold3HostInputs"], *,
                 tk["dm_aux_host"]["cl0_d"] = cl0_d
                 tk["dm_aux_host"]["plm0_d"] = plm0_d
             else:
-                tk["dm_aux_host"]["cl0"], tk["dm_aux_host"]["plm0"] = dm_rp
+                tk["dm_aux_host"]["cl0"], tk["dm_aux_host"]["plm0"] = dm_rps[_k]
 
         dm_aux_host = dict(
             cl0=None, plm0=None, cl0_d=None, plm0_d=None, atom_mask=host.aux["atom_mask"],

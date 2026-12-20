@@ -418,7 +418,7 @@ def exec_input_atom_encoder(dev, compute_kernel_config, sd: dict, prepped: dict,
     from .tenstorrent import upload
 
     def ft(x):
-        return upload(x.float(), ttnn.bfloat16, dev)
+        return upload(x if x.dtype == torch.bfloat16 else x.float(), ttnn.bfloat16, dev)
 
     kidx_tt = ttnn.from_torch(prepped["kidx"], layout=ttnn.ROW_MAJOR_LAYOUT, device=dev,
                               dtype=ttnn.uint32)
@@ -426,7 +426,7 @@ def exec_input_atom_encoder(dev, compute_kernel_config, sd: dict, prepped: dict,
     ql_d = at(a_d, ttnn.clone(a_d), ft(prepped["plm"].unsqueeze(0)),
               ttnn.unsqueeze(ft(prepped["atom_mask_col"].squeeze(-1)), -1),
               kidx_tt, ttnn.unsqueeze(ft(prepped["valid"].squeeze(-1)), -1),
-              ft(prepped["mask_bias"]), n_atom, NP, nb)
+              ft(prepped["mask_bias"]), n_atom, NP, nb, kidx_host=prepped["kidx"])
     if env_flag(DEVICE_REF_ATOM, False):
         # The aggregation head on the card. `linear_q.0.weight` is 0.74055 % of the model's
         # squared gradient norm on its own -- the single heaviest of the seventeen tensors
@@ -452,6 +452,47 @@ def exec_input_atom_encoder(dev, compute_kernel_config, sd: dict, prepped: dict,
     q = F.linear(ql * atom_mask[:, None], lq_w.float()).relu()
     ai = aux["atom_to_token_mean"] @ q
     return ai
+
+
+def exec_input_atom_encoder_many(dev, compute_kernel_config, sd: dict, preppeds: list,
+                                 auxs: list, at=None) -> list:
+    """Batched ``exec_input_atom_encoder`` across B folds sharing ``(NP, nb)``.
+    Runs one ``[B, NP, 128]`` ``input_atom_transformer`` forward + one host readback
+    instead of B sequential calls + B syncs. Falls back per-fold if shapes differ."""
+    B = len(preppeds)
+    if B <= 1 or env_flag(DEVICE_REF_ATOM, False):
+        return [exec_input_atom_encoder(dev, compute_kernel_config, sd, p, a, at=at)
+                for p, a in zip(preppeds, auxs)]
+    NP, nb = auxs[0]["NP"], auxs[0]["nb"]
+    if any(a["NP"] != NP or a["nb"] != nb for a in auxs[1:]):
+        return [exec_input_atom_encoder(dev, compute_kernel_config, sd, p, a, at=at)
+                for p, a in zip(preppeds, auxs)]
+    enc = _sub(sd, "input_embedder.atom_attn_enc")
+    at = at or input_atom_transformer(compute_kernel_config, sd)
+    from .tenstorrent import upload
+
+    def ft(x):
+        return upload(x if x.dtype == torch.bfloat16 else x.float(), ttnn.bfloat16, dev)
+
+    a_pad_B = ft(torch.cat([p["a_pad"] for p in preppeds], dim=0))
+    plm_B = ft(torch.stack([p["plm"] for p in preppeds], dim=0))
+    amc_B = ttnn.unsqueeze(ft(torch.cat([p["atom_mask_col"].squeeze(-1) for p in preppeds], dim=0)), -1)
+    valid_B = ttnn.unsqueeze(ft(torch.cat([p["valid"].squeeze(-1) for p in preppeds], dim=0)), -1)
+    mb_B = ft(torch.cat([p["mask_bias"] for p in preppeds], dim=0))
+    kidx_host = [p["kidx"] for p in preppeds]
+    s_pad_B = ttnn.clone(a_pad_B)
+    ql_d = at(a_pad_B, s_pad_B, plm_B, amc_B, kidx_host, valid_B,
+              mb_B, NP, NP, nb, kidx_host=kidx_host)
+    ql_B = ttnn.to_torch(ql_d).float().reshape(B, NP, 128)
+    for t in (ql_d, a_pad_B, s_pad_B, plm_B, amc_B, valid_B, mb_B):
+        ttnn.deallocate(t)
+    lq_w = _sub(enc, "linear_q")["0.weight"].float()
+    ais = []
+    for k, aux in enumerate(auxs):
+        n_atom = aux["n_atom"]
+        q = F.linear(ql_B[k, :n_atom] * aux["atom_mask"][:, None], lq_w).relu()
+        ais.append(aux["atom_to_token_mean"] @ q)
+    return ais
 
 
 def run_input_atom_encoder(dev, compute_kernel_config, sd: dict, features: dict,
