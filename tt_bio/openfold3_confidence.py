@@ -469,24 +469,34 @@ class OF3ConfidenceHead:
         N = int(repr_x_pred.shape[0])
         to_bf16 = lambda x: ttnn.from_torch(
             x.float().contiguous(), layout=ttnn.TILE_LAYOUT, device=self.dev, dtype=ttnn.bfloat16)
+        si_in_src = shared.get("si_input_d")
+        si_tr_src = shared.get("si_trunk_d")
+        z_tr_src = shared.get("zij_trunk_d")
+        shared_addrs = {t.buffer_address() for t in (si_in_src, si_tr_src, z_tr_src)
+                        if t is not None and t.is_allocated()}
         own = []
-        si_in_d = shared.get("si_input_d")
-        if si_in_d is None:
+        if si_in_src is not None and int(si_in_src.shape[1]) == N:
+            si_in_d = si_in_src
+        else:
+            # Upload host-padded si_input when N != shape[1]: ttnn.pad on TILE_LAYOUT within
+            # existing padded_shape aliases the shared buffer and leaves ragged tails unzeroed.
             si_in_d = to_bf16(si_input.unsqueeze(0)); own.append(si_in_d)
-        elif int(si_in_d.shape[1]) != N:
-            si_in_d = ttnn.pad(si_in_d, [(0, 0), (0, N - int(si_in_d.shape[1])), (0, 0)], value=0.0)
-            own.append(si_in_d)
-        si_tr_d = shared.get("si_trunk_d")
-        if si_tr_d is None:
+        if si_tr_src is None:
             si_tr_d = to_bf16(si_trunk.unsqueeze(0)); own.append(si_tr_d)
-        elif int(si_tr_d.shape[1]) != N:
-            si_tr_d = ttnn.pad(si_tr_d, [(0, 0), (0, N - int(si_tr_d.shape[1])), (0, 0)], value=0.0)
+        elif int(si_tr_src.shape[1]) != N:
+            # Pad in ROW_MAJOR so padded rows [n_tok:N] are strictly zeroed and the resulting
+            # TILE buffer never aliases shared["si_trunk_d"] across S>1 samples.
+            rm = ttnn.to_layout(si_tr_src, ttnn.ROW_MAJOR_LAYOUT)
+            pad_rm = ttnn.pad(rm, [(0, 0), (0, N - int(si_tr_src.shape[1])), (0, 0)], value=0.0)
+            ttnn.deallocate(rm)
+            si_tr_d = ttnn.to_layout(pad_rm, ttnn.TILE_LAYOUT)
+            ttnn.deallocate(pad_rm)
             own.append(si_tr_d)
         else:
             # PairformerStack can deallocate its input `s` on masked/padded paths; keep
             # the caller-shared resident trunk tensor alive across multi-sample calls (S>1).
-            si_tr_d = ttnn.clone(si_tr_d); own.append(si_tr_d)
-        z_tr_d = shared.get("zij_trunk_d")
+            si_tr_d = ttnn.clone(si_tr_src); own.append(si_tr_d)
+        z_tr_d = z_tr_src
         if z_tr_d is None or int(z_tr_d.shape[1]) != N:
             z_tr_d = to_bf16(zij_trunk.unsqueeze(0)); own.append(z_tr_d)
 
@@ -538,7 +548,8 @@ class OF3ConfidenceHead:
         if need_resolved:
             s_ln_r = self._ln(s, "experimentally_resolved", fp32=True)
             res_d = self._lin(s_ln_r, "experimentally_resolved.linear.weight"); ttnn.deallocate(s_ln_r)
-        if s.is_allocated() and (not si_tr_d.is_allocated() or s.buffer_address() != si_tr_d.buffer_address()):
+        if (s.is_allocated() and s.buffer_address() not in shared_addrs
+                and (not si_tr_d.is_allocated() or s.buffer_address() != si_tr_d.buffer_address())):
             ttnn.deallocate(s)
 
         # Pair heads (pae / pde, reduced on device in bf16 when bin_vectors provided;
@@ -585,7 +596,7 @@ class OF3ConfidenceHead:
                         if return_pair else None)
             ttnn.deallocate(z)
             for t in own:
-                if t.is_allocated():
+                if t.is_allocated() and t.buffer_address() not in shared_addrs:
                     ttnn.deallocate(t)
             return {
                 "plddt_logits": plddt_logits,
@@ -619,7 +630,7 @@ class OF3ConfidenceHead:
                     if return_pair else None)
         ttnn.deallocate(z)
         for t in own:
-            if t.is_allocated():
+            if t.is_allocated() and t.buffer_address() not in shared_addrs:
                 ttnn.deallocate(t)
         return {
             "plddt_logits": plddt_logits,
