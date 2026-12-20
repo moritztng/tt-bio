@@ -84,7 +84,9 @@ ALLOWED = {
     # imports without the wheel, and reads only `ttnn.float32` from it. `pair.py` holds the
     # host-side `PairSplit` that `network.py` imports beside the card's `PairOnCard`, and
     # `network.py` defers the import in `_card_heads` / `release` for the same reason.
-    "rfd4/engine.py", "rfd4/pair.py", "rfd4/network.py",
+    # `rfd4_pair_init.py` defers the import so card-free callers and unit tests can import
+    # `edges_sq_thresholds` and `fits_l1` without loading the wheel.
+    "rfd4/engine.py", "rfd4/pair.py", "rfd4/network.py", "rfd4_pair_init.py",
     # DiffDock-L is inference only and nothing tapes it either. `device.py`, `capture.py` and
     # `edge_tile.py` (whose plan the CPU tests build) defer the import so `tt-bio dock` and the
     # CPU reference path import without the wheel. `device_loop.py` is the resident rollout:
