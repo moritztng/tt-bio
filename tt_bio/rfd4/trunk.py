@@ -1930,7 +1930,15 @@ WH_TOKEN_LEVERS = frozenset({"tok_exact_clean", "tok_qkvg_packed", "tok_attn_mas
 #: is better than base (0.0130) because the fold happens in float64. `trimul_t1_wpair` (`T1_WPAIR=2`) replaces T1's
 #: gather staging buffers with a pair-combined mantissa hold (gated by the L1 budget so `bfp8` 336/352 runs it and
 #: `bf16` falls back): 336 b4 -0.440 s a design (1.030x, same-chip ABBA, 28/28 design digests bit-identical).
-WH_T1_LEVERS = frozenset({"trimul_t1_lofi", "t1_ln_nogb", "trimul_t1_xn8", "trimul_t1_wpair"})
+#: `trimul_t1_gwrp4` (`T1_GATH_WR=2` + `T1_PAIR4=1`, rfn-wh-t1rw, state/rfn/WH-T1RW.md): 336 b4 -0.2767 s a design
+#: (1.0196x, AICLK 1000 MHz, 4/4 same-chip pairs, 36/36 design digests bit-identical).
+WH_T1_LEVERS = frozenset({"trimul_t1_lofi", "t1_ln_nogb", "trimul_t1_xn8", "trimul_t1_wpair", "trimul_t1_gwrp4"})
+#: Token-block fusion stack (S3, rfn-tokblock, state/rfn/TOKBLOCK.md): merges gated-residual epilogues into the
+#: attention/transition output matmuls (`tok_out_mm_gres`), folds `node_norm` into the preceding adaLN program
+#: (`tok_adaln_node_norm`), and fuses the transition's first matmul with the SwiGLU gate (`tok_fc_mm_gate`).
+#: WH 336 b4 -0.1499 s a design (1.0102x, AICLK 1000 MHz, cross-chip digests identical, n=32 binder grade PASS).
+#: Dropped in R4T training via `TRAIN_DROPS`.
+WH_TOKBLOCK_LEVERS = frozenset({"tok_out_mm_gres", "tok_adaln_node_norm", "tok_fc_mm_gate"})
 #: Wormhole `--fast` adds `mask_at_mix_z8` and leaves `pair_bias_fuse` out (ungraded under Wormhole `--fast`). At the gapboard shape (336 tokens in the 352 bucket, thinking_medium, b1)
 #: it is -1.31 / -1.46 s on a 28.56 s design (-4.9 %), WH paired A/B on one Galaxy chip at AICLK 1000, two rounds of
 #: 6 per arm. Grade at that shape, 12 paired seeds: designed-chain CA RMSD median 6.73 A against a 28.51 A seed floor,
@@ -1948,7 +1956,7 @@ WH_T1_LEVERS = frozenset({"trimul_t1_lofi", "t1_ln_nogb", "trimul_t1_xn8", "trim
 #: the pair stream differs (state/rfn/WH-T1.md, state/rfn/wht1/fast4_timing.json).
 WH_FAST_LEVERS = ((NORMAL_LEVERS - {"pair_bias_fuse"})
                   | {"mask_at_mix_z8", "pair_block_lofi", "trimul_t2pk", "trimul_ln_fused"}
-                  | WH_TOKEN_LEVERS | WH_T1_LEVERS)
+                  | WH_TOKEN_LEVERS | WH_T1_LEVERS | WH_TOKBLOCK_LEVERS)
 #: Wormhole normal adds `trimul_t1_stats`: outer_residual writes the LayerNorm row mean and
 #: rstd of the z it emits, so the outgoing triangle multiplication's T1 skips its own reduction. `pair_bias_fuse`
 #: (also in `NORMAL_LEVERS` for Blackhole, 64 B rows via `WS_PB_PAIR`): the pair transition also computes the next
@@ -1992,7 +2000,7 @@ WH_FAST_LEVERS = ((NORMAL_LEVERS - {"pair_bias_fuse"})
 #: `WH_T1_LEVERS` is the T1 stack above (-0.362 s a design at 336 b4, n=32 grade PASS, state/rfn/WH-T1.md).
 WH_NORMAL_LEVERS = (NORMAL_LEVERS | {"trimul_t1_stats", "trimul_t1_fgmask", "trimul_t2_psig", "trimul_t1b8_near",
                                      "pair_block_lofi", "trimul_t2pk", "trimul_ln_fused", "mask_at_mix_z8"}
-                    | WH_TOKEN_LEVERS | WH_T1_LEVERS)
+                    | WH_TOKEN_LEVERS | WH_T1_LEVERS | WH_TOKBLOCK_LEVERS)
 
 
 #: Levers training leaves out (D43, state/r4t/rows/perf.md): every lever that serves at crop 256. With all on, the
