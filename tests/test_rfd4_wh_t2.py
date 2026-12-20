@@ -8,7 +8,7 @@ from tt_bio import tenstorrent as T, trimul_tail as TT
 from tt_bio.rfd4 import trunk as R
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-NEW_LEVERS = ("t2_ln_nogb", "t2_lofi", "t2_retile_batch")
+NEW_LEVERS = ("t2_ln_nogb", "t2_lofi", "t2_retile_batch", "t2_sbw4")
 
 
 def test_wh_t2_levers_opt_in_and_isolated():
