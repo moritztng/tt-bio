@@ -20,7 +20,7 @@ def main() -> int:
                     key = f"wh={int(wh)}_fast={int(fast)}_train={int(train)}"
                     has = "pair_block_lofi_h2" in s
                     checks[key] = has
-                    expected = bool(wh and not train)
+                    expected = not train
                     assert has == expected, f"{key}: pair_block_lofi_h2={has}, expected {expected}"
         assert "pair_block_lofi_h2" in TR.WH_NORMAL_LEVERS
         assert "pair_block_lofi_h2" in TR.WH_FAST_LEVERS
@@ -29,8 +29,8 @@ def main() -> int:
         assert TR.WH_FAST_LEVERS == TR.WH_NORMAL_LEVERS
         assert "pair_block_lofi_h2" not in TR.NORMAL_LEVERS
         assert "pair_block_lofi_h2" not in TR.FAST_LEVERS
-        assert "pair_block_lofi_h2" not in TR.BH_NORMAL_LEVERS
-        assert "pair_block_lofi_h2" not in TR.BH_FAST_LEVERS
+        assert "pair_block_lofi_h2" in TR.BH_NORMAL_LEVERS
+        assert "pair_block_lofi_h2" in TR.BH_FAST_LEVERS
         assert "pair_block_lofi_h2" in TR.TRAIN_DROPS
     finally:
         T.is_wormhole = orig_wh
