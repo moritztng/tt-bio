@@ -238,6 +238,7 @@ ALWI void forward_stats(uint32_t cb_i, uint32_t cb_j, uint32_t cb_out) {
 #elif OR_STATS_FAST >= 4
     if constexpr (StCbs::Kt >= 2 && (StCbs::Kt % 2 == 0)) {
         constexpr uint32_t EPS_BITS = get_compile_time_arg_val(3);
+        constexpr uint32_t INV_C_BITS = get_compile_time_arg_val(4);
 #if OR_STATS_FAST == 5
         constexpr MathFidelity OR_QFID = MathFidelity::LoFi;
 #else
@@ -263,7 +264,7 @@ ALWI void forward_stats(uint32_t cb_i, uint32_t cb_j, uint32_t cb_out) {
         tile_regs_release();
         cb_push_back(StCbs::tmp, 1);
 
-        // 2. mean = row_sum(tmp) * (1/K) -> mean CB and cb_st slot 0 (packer already fp32)
+        // 2. mean = row_sum(tmp) * (1/C) -> mean CB and cb_st slot 0 (exact fp32 1/C, packer already fp32)
         cb_wait_front(StCbs::tmp, 1);
         reconfig_data_format(StCbs::tmp, StCbs::scaler);
         cb_reserve_back(StCbs::mean, 1);
@@ -275,6 +276,8 @@ ALWI void forward_stats(uint32_t cb_i, uint32_t cb_j, uint32_t cb_out) {
             StCbs::tmp, StCbs::scaler, 0)));
         UNPACK((llk_unpack_AB_reduce<REDUCE_OP, REDUCE_DIM>(StCbs::tmp, StCbs::scaler, 0, 0)));
         reduce_uninit<true>();
+        binop_with_scalar_tile_init();
+        mul_unary_tile(0, INV_C_BITS);
         tile_regs_commit();
         tile_regs_wait();
         pack_tile(0, StCbs::mean);
@@ -310,7 +313,7 @@ ALWI void forward_stats(uint32_t cb_i, uint32_t cb_j, uint32_t cb_out) {
         cb_push_back(StCbs::tmp, 1);
         cb_pop_front(StCbs::xc, StCbs::Kt);
 
-        // 5. rstd = rsqrt(row_sum(tmp) * (1/K) + eps) -> cb_st slot 1 (no VAR/RSTD/copy round-trips)
+        // 5. rstd = rsqrt(row_sum(tmp) * (1/C) + eps) -> cb_st slot 1 (exact fp32 1/C, no VAR/RSTD/copy round-trips)
         cb_wait_front(StCbs::tmp, 1);
         reconfig_data_format(StCbs::tmp, StCbs::scaler);
         tile_regs_acquire();
@@ -321,6 +324,7 @@ ALWI void forward_stats(uint32_t cb_i, uint32_t cb_j, uint32_t cb_out) {
         UNPACK((llk_unpack_AB_reduce<REDUCE_OP, REDUCE_DIM>(StCbs::tmp, StCbs::scaler, 0, 0)));
         reduce_uninit<true>();
         binop_with_scalar_tile_init();
+        mul_unary_tile(0, INV_C_BITS);
         add_unary_tile(0, EPS_BITS);
         rsqrt_tile_init();
         rsqrt_tile(0);

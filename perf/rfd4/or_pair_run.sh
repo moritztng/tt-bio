@@ -6,9 +6,11 @@
 # Supported arm names:
 #   base   - default outer_residual (GRAN=4, WFL=0, ACC4=0, STATS_FAST=0)
 #   acc4w  - GRAN=12, ACC4=1, WFL=1, STATS_FAST=0 (bit-exact)
+#   acc4wp - GRAN=12, ACC4=1, WFL=1, FAST_PJ=1 (bit-exact)
 #   sf1    - GRAN=12, ACC4=1, WFL=0, STATS_FAST=1 (two-pass accurate)
 #   sf1w   - GRAN=12, ACC4=1, WFL=1, STATS_FAST=1 (two-pass accurate + write flush)
 #   sf4w   - GRAN=12, ACC4=1, WFL=1, STATS_FAST=4 (fused two-pass HiFi4 xc^2 + write flush)
+#   sf4wp  - GRAN=12, ACC4=1, WFL=1, FAST_PJ=1, STATS_FAST=4 (fused two-pass exact 1/C + fast pj + write flush)
 #   sf5w   - GRAN=12, ACC4=1, WFL=1, STATS_FAST=5 (fused two-pass LoFi xc^2 + write flush)
 #   sf6w   - GRAN=12, ACC4=1, WFL=1, STATS_FAST=6, FAST_PJ=1 (one-pass exact fp32 1/C + hi/lo TF32 split)
 #   sf7w   - GRAN=12, ACC4=1, WFL=1, STATS_FAST=7, FAST_PJ=1 (same as sf6w with LoFi x*x)
@@ -26,9 +28,11 @@ set_arm_env() {
   case "$1" in
     base)   ;;
     acc4w)  export TT_BIO_OR_GRAN=12 TT_BIO_OR_ACC4=1 TT_BIO_OR_WFL=1 ;;
+    acc4wp) export TT_BIO_OR_GRAN=12 TT_BIO_OR_ACC4=1 TT_BIO_OR_WFL=1 TT_BIO_OR_FAST_PJ=1 ;;
     sf1)    export TT_BIO_OR_GRAN=12 TT_BIO_OR_ACC4=1 TT_BIO_OR_STATS_FAST=1 ;;
     sf1w)   export TT_BIO_OR_GRAN=12 TT_BIO_OR_ACC4=1 TT_BIO_OR_WFL=1 TT_BIO_OR_STATS_FAST=1 ;;
     sf4w)   export TT_BIO_OR_GRAN=12 TT_BIO_OR_ACC4=1 TT_BIO_OR_WFL=1 TT_BIO_OR_STATS_FAST=4 ;;
+    sf4wp)  export TT_BIO_OR_GRAN=12 TT_BIO_OR_ACC4=1 TT_BIO_OR_WFL=1 TT_BIO_OR_FAST_PJ=1 TT_BIO_OR_STATS_FAST=4 ;;
     sf5w)   export TT_BIO_OR_GRAN=12 TT_BIO_OR_ACC4=1 TT_BIO_OR_WFL=1 TT_BIO_OR_STATS_FAST=5 ;;
     sf6w)   export TT_BIO_OR_GRAN=12 TT_BIO_OR_ACC4=1 TT_BIO_OR_WFL=1 TT_BIO_OR_STATS_FAST=6 TT_BIO_OR_FAST_PJ=1 ;;
     sf7w)   export TT_BIO_OR_GRAN=12 TT_BIO_OR_ACC4=1 TT_BIO_OR_WFL=1 TT_BIO_OR_STATS_FAST=7 TT_BIO_OR_FAST_PJ=1 ;;

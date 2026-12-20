@@ -47,7 +47,7 @@ WRITE_FLUSH = env_flag("TT_BIO_OR_WFL", False)
 # Opt-in fast OR_STATS path (0 = original two-pass ln_prologue::row_stats; 1 = two-pass with
 # LN_FAST_MEAN + LN_FAST_VAR + LN_BLK=4; 2 = one-pass fp32 E[x^2] - E[x]^2 with relu clamp;
 # 3 = same as 2 with LoFi for the x*x square on bfp8; 4 = two-pass fused mean/rstd directly into
-# ST_CB with HiFi4 xc^2; 5 = same as 4 with LoFi xc^2; 6 = one-pass exact fp32 1/C + hi/lo TF32-split
+# ST_CB with exact fp32 1/C and HiFi4 xc^2; 5 = same as 4 with LoFi xc^2; 6 = one-pass exact fp32 1/C + hi/lo TF32-split
 # reduce (HiFi4 x*x); 7 = same as 6 with LoFi x*x). Out tensor is bit-identical in all modes.
 STATS_FAST = int(os.environ.get("TT_BIO_OR_STATS_FAST", "0") or "0")
 # Opt-in 2-tile DEST batching for the Hadamard + residual loop under OR_BF16/OR_BFP8 (bit-identical).
@@ -135,7 +135,7 @@ def _build(z, pi, pj4, out, lo, device, stats=None, eps=None):
     eps_bits = 0
     inv_c_bits = 0
     if stats is not None:
-        if sf in (6, 7):
+        if sf in (4, 5, 6, 7):
             inv = 0x3F80   # exact 1.0f in bf16; compute scales by exact fp32 1/C
         else:
             inv = struct.unpack("<I", struct.pack("<f", 1.0 / c))[0] >> 16   # as trimul_tail.fused_in_ln's scaler
