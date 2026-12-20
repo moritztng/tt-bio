@@ -212,8 +212,19 @@ WH_NORMAL_MODEL_LEVERS = {**NORMAL_MODEL_LEVERS,
 # median 0.871 A (floor 1.716 A), CA-lDDT +0.0009 [-0.0005, +0.0032], docking 21 -> 23/44; OpenBind-0 0.438 A (floor
 # 1.275 A), CA-lDDT +0.0005 [-0.0002, +0.0014], docking 25 -> 25/44. 512-token page fold on .103 at 998-1000 MHz
 # (wh_f_ab2, warm1-3 medians): OpenFold3 14.043 -> 13.625 s (-2.98 %), OpenBind-0 14.160 -> 13.662 s (-3.52 %).
+# conf_dev_s, triatt_k1, ref_memo join Wormhole fast on the 11-set fast grade (wh_f_g2, .103, 44 paired folds per
+# model, 0 failed/non-finite, 2026-12-20, AICLK median 1000 MHz), PASS on both: OpenFold3 CA-lDDT +0.0000
+# [-0.0008, +0.0009], pLDDT -0.0005 [-0.0015, +0.0006], DockQ +0.0054 [-0.0125, +0.0252], docking 23 -> 23/44,
+# top pose median 1.331 A (floor 1.549 A; reproducible 9TY2 median 0.166 A); OpenBind-0 CA-lDDT -0.0006
+# [-0.0014, +0.0002], pLDDT -0.0005 [-0.0023, +0.0008], DockQ +0.0033 [-0.0076, +0.0137], docking 25 -> 24/44,
+# top pose median 0.617 A (floor 1.122 A; reproducible 9LLG median 0.064 A). Warm 5-sample medians on those 11
+# complexes: OpenFold3 -6.49% (-4.24% to -7.97%), OpenBind-0 -5.94% (-3.85% to -7.77%). 512-token page fold on
+# .103 at 1000 MHz (wh_f_ab4, warm medians): OpenFold3 13.503 -> 13.020 s (-3.58%, proc_cpu_s 19.89 -> 13.06),
+# OpenBind-0 13.564 -> 12.900 s (-4.90%, proc_cpu_s 20.66 -> 13.14). ws_resid stays out: it failed OpenFold3 in
+# both wh_f_g1 and wh_f_g2 (docking 23 -> 20/44, -6.8 points).
 WH_FAST_LEVERS = FAST_LEVERS - {"ws_lofi", "trimul_t2cm", "trimul_bres_hifi2"} | {
-    "trimul_t1_psig", "trimul_t2_psig", "trimul_t2fold", "triatt_tail_t_pipe", "dit_kv_res", "dit_kl1"}
+    "trimul_t1_psig", "trimul_t2_psig", "trimul_t2fold", "triatt_tail_t_pipe", "dit_kv_res", "dit_kl1",
+    "conf_dev_s", "triatt_k1", "ref_memo"}
 # OpenFold3 on Blackhole serves its own sets on top of the shared ones (OpenBind-0 keeps the shared ones): the
 # Boltz-2 Blackhole trunk levers (tri-attention tail, trimul x8, opm_b8) with trimul_x8 replacing trimul_t2cm, plus
 # ref_memo (one reference conformer per residue type). Normal adds the pair-transition group too; --fast leaves that
