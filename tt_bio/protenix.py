@@ -3776,7 +3776,7 @@ class Protenix:
         uniq, first = torch.unique(ids, return_inverse=True)
         rep = torch.zeros(uniq.numel(), dtype=torch.long).scatter_(
             0, first, torch.arange(first.numel()))
-        w = self._w["diffusion_conditioning.relpe.linear_no_bias.weight"].to(torch.bfloat16).float()
+        w = self._w["diffusion_module.diffusion_conditioning.relpe.linear_no_bias.weight"].to(torch.bfloat16).float()
         table = (flat[rep] @ w.t()).to(torch.bfloat16)
         return first.reshape(relp.shape[:-1]).to(torch.int32), table
 
@@ -3836,13 +3836,14 @@ class Protenix:
                 sub = {k[len(C + nm + "."):]: v for k, v in self._w.items() if k.startswith(C + nm + ".")}
                 transitions.append((nm, Transition(PW.remap_transition(sub), self.compute_kernel_config,
                                                    dtype=pdt)))
+            Tp = (lambda t: _T.upload(t.to(torch.bfloat16) if pdt == ttnn.bfloat16 else t, pdt, self.dev))
             pc = {
-                "w_relpe": T(self._w[C + "relpe.linear_no_bias.weight"].t().contiguous()),
+                "w_relpe": Tp(self._w[C + "relpe.linear_no_bias.weight"].t().contiguous()),
                 "transitions": transitions,
-                "ln_zt_w": T(self._w[C + "layernorm_z_trunk.weight"]) if compress else None,
-                "w_zt": T(self._w[C + "linear_no_bias_z_trunk.weight"].t().contiguous()) if compress else None,
-                "ln_z_w": T(self._w[C + "layernorm_z.weight"]),
-                "w_z": T(self._w[C + "linear_no_bias_z.weight"].t().contiguous()),
+                "ln_zt_w": Tp(self._w[C + "layernorm_z_trunk.weight"]) if compress else None,
+                "w_zt": Tp(self._w[C + "linear_no_bias_z_trunk.weight"].t().contiguous()) if compress else None,
+                "ln_z_w": Tp(self._w[C + "layernorm_z.weight"]),
+                "w_z": Tp(self._w[C + "linear_no_bias_z.weight"].t().contiguous()),
             }
             pcc[pck] = pc
         w_relpe = pc["w_relpe"]
@@ -3850,9 +3851,9 @@ class Protenix:
 
         def _relpe_gather(idx_h, tab_h):
             rN, rW = int(idx_h.shape[0]), int(idx_h.shape[1])
-            tab = ttnn.from_torch(tab_h, layout=ttnn.ROW_MAJOR_LAYOUT, device=dev, dtype=ttnn.bfloat16)
+            tab = ttnn.from_torch(tab_h, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.dev, dtype=ttnn.bfloat16)
             idx = ttnn.from_torch(idx_h.reshape(1, -1).contiguous(), layout=ttnn.ROW_MAJOR_LAYOUT,
-                                  device=dev, dtype=ttnn.uint32)
+                                  device=self.dev, dtype=ttnn.uint32)
             g = ttnn.embedding(idx, tab, layout=ttnn.ROW_MAJOR_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
             ttnn.deallocate(idx)
             ttnn.deallocate(tab)
@@ -3872,7 +3873,7 @@ class Protenix:
             if (pdt == ttnn.float32 and rp.dtype == torch.float32
                     and int(rp.shape[-1]) == TrunkInput._RELP_CODE.numel() and _pad_poison() == 0.0):
                 # 0/1 one-hot is exact in bf16; halve PCIe upload then widen on device (bit-exact).
-                rp_b = ttnn.from_torch(rp, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev)
+                rp_b = ttnn.from_torch(rp, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self.dev)
                 rp_d = ttnn.typecast(rp_b, ttnn.float32)
                 ttnn.deallocate(rp_b)
                 out = ttnn.linear(rp_d, w_relpe, **paircond_mm_kw(self.compute_kernel_config, pdt))
