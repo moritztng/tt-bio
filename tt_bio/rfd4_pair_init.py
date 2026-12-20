@@ -185,20 +185,20 @@ def _build(w_dist, palette, sid, coords, edges, ln_w2, wg, beta, mask, out,
         kernel_source=src("reader.cpp"),
         source_type=path,
         core_ranges=grid,
-        compile_time_args=[n, nt, kt, nb, up, su, hm]
-        + acc(w_dist) + acc(palette) + acc(sid) + acc(coords) + acc(edges)
+        compile_time_args=[n, nt, kt, nb, hm]
+        + acc(w_dist) + acc(coords) + acc(edges)
         + acc(ln_w2) + acc(wg) + acc(beta) + acc(mask),
         runtime_args=rt,
-        common_runtime_args=[0] * 9,
+        common_runtime_args=[0] * 7,
         config=ttnn.ReaderConfigDescriptor(),
     )
     writer = ttnn.KernelDescriptor(
         kernel_source=src("writer.cpp"),
         source_type=path,
         core_ranges=grid,
-        compile_time_args=[kt] + acc(out),
+        compile_time_args=[n, nt, kt, up, su] + acc(out) + acc(palette) + acc(sid),
         runtime_args=rt,
-        common_runtime_args=[0],
+        common_runtime_args=[0] * 3,
         config=ttnn.WriterConfigDescriptor(),
     )
     cfg = ttnn.ComputeConfigDescriptor(
@@ -263,9 +263,11 @@ def rfd4_pair_init(
         )
     kernels, cbs = _CACHE[key]
     kernels[0].common_runtime_args = [
-        t.buffer_address() for t in (w_dist, palette, sid, coords, edges, ln_w2, wg, beta, mask)
+        t.buffer_address() for t in (w_dist, coords, edges, ln_w2, wg, beta, mask)
     ]
-    kernels[1].common_runtime_args = [out.buffer_address()]
+    kernels[1].common_runtime_args = [
+        t.buffer_address() for t in (out, palette, sid)
+    ]
     ttnn.generic_op(
         [w_dist, palette, sid, coords, edges, ln_w2, wg, beta, mask, out],
         ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs),
