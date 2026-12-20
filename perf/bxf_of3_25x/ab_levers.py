@@ -12,6 +12,7 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO))
+sys.path.insert(0, str(REPO / "perf"))
 sys.path.insert(0, str(REPO / "scripts" / "gpu_vs_tt"))
 
 A100_S = 1.4983
@@ -64,7 +65,7 @@ def main():
             res = openfold3_device_fold_many(model, hosts, sampling_steps=200, distogram=False)
             dt = time.perf_counter() - t0
         times.append(dt / args.batch)
-        clks.extend(clk)
+        clks.extend(clk.clocks.get(0, []))
         last_res = res
 
     med = statistics.median(times)
