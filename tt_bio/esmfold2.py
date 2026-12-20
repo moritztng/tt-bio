@@ -1474,6 +1474,16 @@ class SWAAtomBlock(Module):
         self.ffn_up_ab = tuple(self.torch_to_tt("ffn.w_up.weight", lambda w, s=s: w[s].t(), dtype=wd)
                                for s in (slice(0, h), slice(h, None)))
         self.ffn_down = self.torch_to_tt("ffn.w_down.weight", dtype=wd)
+        self._ffn_bf16 = (
+            (self.ffn_up_ab[0], self.ffn_up_ab[1], self.ffn_down)
+            if wd == ttnn.bfloat16
+            else (
+                tuple(self.torch_to_tt("ffn.w_up.weight", lambda w, s=s: w[s].t(), dtype=ttnn.bfloat16)
+                      for s in (slice(0, h), slice(h, None)))
+                + (self.torch_to_tt("ffn.w_down.weight", dtype=ttnn.bfloat16),)
+                if (lever("ef2_atom_ffn_fused") and not is_wormhole()) else None
+            )
+        )
         self._mod = None       # cached adaLN modulation chunks (see __call__)
         self._mod_src = None   # identity of the conditioning c_l they were built from
         self._mod_pre1 = False
@@ -1540,9 +1550,8 @@ class SWAAtomBlock(Module):
 
         if want_pre1 and lever("ef2_atom_ffn_fused") and not is_wormhole():
             from . import atom_ffn as _affn
-            x_new = _affn.atom_ffn_blk(
-                x, cf, sf, gf, self.ffn_up_ab[0], self.ffn_up_ab[1], self.ffn_down, ckc=ck,
-            )
+            _fw = self._ffn_bf16 or (self.ffn_up_ab[0], self.ffn_up_ab[1], self.ffn_down)
+            x_new = _affn.atom_ffn_blk(x, cf, sf, gf, _fw[0], _fw[1], _fw[2], ckc=ck)
             if x_new is not None:
                 ttnn.deallocate(x)
                 return x_new
