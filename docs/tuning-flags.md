@@ -1069,6 +1069,12 @@ each atom transformer layer runs as 3 programs instead of 19 (`atom_dit_fuse`). 
 the normal bar, 11 complexes x 4 seeds, CA-lDDT -0.0006 [-0.0016, +0.0003], DockQ +0.0065 [-0.0000, +0.0133],
 docking 24 of 44 both ways. A 512-token fold on a p150a takes 0.18 s less (4.79 to 4.63 s, 79 interleaved quads,
 AICLK 1343-1350 MHz sampled during the folds).
+At 481 to 512 tokens, the fused token-DiT SwiGLU transition (`fc12g_b2a_8x12`) runs with FPU multiplication instead
+of exact-partials emulation (`dit_fc12g_fpu`). Not bit-exact: on the 44-fold cropped-512 normal grade (11 complexes
+x 4 seeds, 5 samples, AICLK median 1318 MHz), same-seed pose deviation is 0.509 A median (under the 0.60 A bar and
+2.144 A A/A floor), CA-lDDT -0.0007 [-0.0021, +0.0004], DockQ +0.0000 [-0.0105, +0.0074], pLDDT +0.0005, docking
+24 of 44 both ways; non-512 shapes do not take this kernel. It saves 0.10 to 0.11 s on a 512-token fold (8/8 quads
+negative, AICLK 1296.5-1309 MHz).
 Between two traced diffusion steps the device waits on the sampler's host math, about 4 ms a step at B=8. The
 sampler rotates its points as `bmm(R^T, x^T)^T` (`boltz2.rotate_points`): the same products in the same order as
 `bmm(x, R)`, which the host's BLAS handles 2-3x faster than a 3-wide output. The fold is bit-identical and an 8-fold
