@@ -227,7 +227,7 @@ class Leg:
     stage: str = ""              # AF2-IG only: which captured stage the leg scores
                                  # ("complex" or "monomer"). Deliberately NOT `fixture`, which
                                  # the preflight resolves to a ref-fixture directory.
-    opt_in: bool = False         # slow / network legs (esmc-6b, MSA-server legs) — not default
+    opt_in: bool = False         # slow / network legs (MSA-server legs) — not default
     legacy_rdx: bool = False     # ttnn-only model with NO tt-bio torch path (openfold3): score
                                  # vs the harvested external reference (legacy R/D/X), never the
                                  # shared-draws envelope — ref_fp32/ref_bf16 would be device-on-CPU
@@ -288,8 +288,8 @@ LEGS = [
         note="deterministic encoder; in-process esm reference, fast"),
     Leg("esmc-600m", "esmc-600m", "esmc", "", committed_json="esmc-600m.json",
         note="deterministic encoder; in-process esm reference, fast"),
-    Leg("esmc-6b", "esmc-6b", "esmc", "", committed_json="esmc-6b.json", opt_in=True,
-        note="deterministic encoder; ~13 GB load dominates wall-clock — opt-in"),
+    Leg("esmc-6b", "esmc-6b", "esmc", "", committed_json="esmc-6b.json",
+        note="deterministic encoder; in-process esm reference (~24 GB fp32 host RAM)"),
     Leg("saprot-35m", "saprot-35m", "saprot", "", committed_json="",
         note="deterministic encoder; in-process HF reference, fast"),
     Leg("saprot-650m", "saprot-650m", "saprot", "", committed_json="",
@@ -2515,7 +2515,7 @@ def main() -> int:
     ap.add_argument("--leg", action="append", help="run only this leg id (repeatable). "
                    "Default: every non-opt-in leg.")
     ap.add_argument("--include-opt-in", action="store_true",
-                   help="also run opt-in legs (esmc-6b, MSA-server legs).")
+                   help="also run opt-in legs (MSA-server legs).")
     ap.add_argument("--seeds", default="",
                    help="override the seed list for fixture legs, comma-separated (e.g. 0,1). "
                    "A bare count like 5 means seed index 5, not five seeds; indices with no "

@@ -60,56 +60,96 @@ def test_mask_at_mix_z8_is_wormhole_only(monkeypatch, wormhole):
         assert ("mask_at_mix_z8" in TR.mode_levers()) == wormhole
     monkeypatch.setattr(T, "_FAST_MODE", True)
     expected = ((TR.NORMAL_LEVERS - {"pair_bias_fuse"}) | {"pair_block_lofi", "trimul_t2pk", "trimul_ln_fused"}
-                | TR.WH_TOKEN_LEVERS | TR.WH_T1_LEVERS if wormhole else TR.NORMAL_LEVERS)
+                | TR.WH_TOKEN_LEVERS | TR.WH_T1_LEVERS if wormhole else TR.BH_NORMAL_LEVERS)
     assert TR.mode_levers() - {"mask_at_mix_z8"} == expected
 
 
 @pytest.mark.parametrize("wormhole", [True, False])
 def test_pair_stream_fusions_are_wormhole_normal_only(monkeypatch, wormhole):
-    """Wormhole normal's own levers (the T1 stats forward, the masked T1 gate, the tail's packer sigmoid, the
-    near-balanced bfp8 T1 pairing) are graded there; Blackhole and Wormhole --fast run without them.
-    `trimul_t2pk`, `trimul_ln_fused`, `mask_at_mix_z8` and the T1 stack are in both Wormhole normal and --fast, not
-    Blackhole."""
+    """`trimul_t1_stats`, `trimul_t1_fgmask` and `mask_at_mix_z8` stay Wormhole-only (the first two
+    regressed on Blackhole). `trimul_t2_psig`, `trimul_t1b8_near`, `trimul_t2pk` and `trimul_ln_fused`
+    are also promoted into Blackhole normal/--fast (`BH_NORMAL_LEVERS`, `BH_FAST_LEVERS`)."""
     from tt_bio.rfd4 import trunk as TR
     monkeypatch.delenv("TT_BIO_LEVERS", raising=False)
     monkeypatch.setattr(T, "is_wormhole", lambda: wormhole)
     monkeypatch.setattr(T, "_FAST_MODE", False)
-    wh_normal_only = {"trimul_t1_stats", "trimul_t1_fgmask", "trimul_t2_psig", "trimul_t1b8_near"}
-    wh_both = {"trimul_t2pk", "trimul_ln_fused", "mask_at_mix_z8"}
+    wh_normal_only = {"trimul_t1_stats", "trimul_t1_fgmask"}
+    wh_psig_near = {"trimul_t2_psig", "trimul_t1b8_near"}
+    wh_both = {"trimul_t2pk", "trimul_ln_fused"}
     assert (wh_normal_only <= TR.mode_levers()) == wormhole
-    assert (wh_both <= TR.mode_levers()) == wormhole
-    expected = TR.NORMAL_LEVERS | {"pair_block_lofi"} if wormhole else TR.NORMAL_LEVERS
-    assert TR.mode_levers() - wh_normal_only - wh_both - TR.WH_TOKEN_LEVERS - TR.WH_T1_LEVERS == expected
-    assert (TR.WH_T1_LEVERS <= TR.mode_levers()) == wormhole
+    assert wh_psig_near <= TR.mode_levers()
+    assert wh_both <= TR.mode_levers()
+    assert ("mask_at_mix_z8" in TR.mode_levers()) == wormhole
+    if wormhole:
+        expected = TR.NORMAL_LEVERS | {"pair_block_lofi"}
+        assert TR.mode_levers() - wh_normal_only - wh_psig_near - wh_both - {"mask_at_mix_z8"} - TR.WH_TOKEN_LEVERS - TR.WH_T1_LEVERS == expected
+        assert TR.WH_T1_LEVERS <= TR.mode_levers()
+    else:
+        assert TR.mode_levers() == TR.BH_NORMAL_LEVERS
+        assert not (TR.WH_T1_LEVERS - {"trimul_t1_lofi"}) & TR.mode_levers()
     monkeypatch.setattr(T, "_FAST_MODE", True)
     assert not wh_normal_only & TR.mode_levers()
     assert (TR.WH_T1_LEVERS <= TR.mode_levers()) == wormhole
-    assert (wh_both <= TR.mode_levers()) == wormhole
+    assert wh_both <= TR.mode_levers()
+    if wormhole:
+        assert not wh_psig_near & TR.mode_levers()
+    else:
+        assert TR.mode_levers() == TR.BH_FAST_LEVERS
 
 
 @pytest.mark.parametrize("fast", [True, False])
 @pytest.mark.parametrize("wormhole", [True, False])
 def test_pair_block_lofi_is_wormhole_only(monkeypatch, wormhole, fast):
-    """pair_block_lofi is graded for RFD4 on Wormhole (normal and --fast) and stays off on Blackhole and in training."""
+    """pair_block_lofi is enabled on both Wormhole and Blackhole inference (normal and --fast) and stays off in training."""
     from tt_bio.rfd4 import trunk as TR
     monkeypatch.delenv("TT_BIO_LEVERS", raising=False)
     monkeypatch.setattr(T, "is_wormhole", lambda: wormhole)
     monkeypatch.setattr(T, "_FAST_MODE", fast)
-    assert ("pair_block_lofi" in TR.mode_levers()) == wormhole
+    assert "pair_block_lofi" in TR.mode_levers()
     assert "pair_block_lofi" not in TR.mode_levers(training=True)
 
 
 @pytest.mark.parametrize("fast", [True, False])
 @pytest.mark.parametrize("wormhole", [True, False])
 def test_token_track_levers_are_wormhole_only(monkeypatch, wormhole, fast):
-    """The five token-track levers are graded on Wormhole in both modes and unmeasured on Blackhole
-    (state/rfn/WH-TOKEN2.md). They are inert while the tape is on, so training keeps its numerics."""
+    """Four of the five WH token-track levers are also promoted on Blackhole (`BH_NORMAL_LEVERS`);
+    `tok_min_mm` stays Wormhole-only per D-rfn-263. None belongs in TRAIN_DROPS."""
     from tt_bio.rfd4 import trunk as TR
     monkeypatch.delenv("TT_BIO_LEVERS", raising=False)
     monkeypatch.setattr(T, "is_wormhole", lambda: wormhole)
     monkeypatch.setattr(T, "_FAST_MODE", fast)
-    assert (TR.WH_TOKEN_LEVERS <= TR.mode_levers()) == wormhole
+    shared = TR.WH_TOKEN_LEVERS - {"tok_min_mm"}
+    assert shared <= TR.mode_levers()
+    assert ("tok_min_mm" in TR.mode_levers()) == wormhole
     assert not TR.WH_TOKEN_LEVERS & TR.TRAIN_DROPS
+
+
+def test_bh_promote_levers_and_train_drops(monkeypatch):
+    """Pin the exact 16 promoted Blackhole levers, exclusions, and training isolation."""
+    from tt_bio.rfd4 import trunk as TR
+    expected_16 = frozenset({
+        "pair_block_lofi", "trimul_t2pk", "trimul_t2_psig", "trimul_ln_fused",
+        "trimul_t1b8_near", "trimul_t1_lofi",
+        "tok_exact_clean", "tok_cond_bcast", "tok_qkvg_packed", "tok_attn_mask_fused",
+        "tok_rms_adaln_packed", "tok_min_mm_f16", "tok_mm2d",
+        "tok_out_mm_gres", "tok_adaln_node_norm", "tok_fc_mm_gate",
+    })
+    assert TR.BH_PROMOTE_LEVERS == expected_16
+    assert TR.BH_NORMAL_LEVERS == TR.NORMAL_LEVERS | expected_16
+    assert TR.BH_FAST_LEVERS == TR.BH_NORMAL_LEVERS
+    assert not (TR.BH_PROMOTE_LEVERS & TR.NORMAL_LEVERS)
+    assert not ({"tok_min_mm", "trimul_t1_stats", "trimul_t1_fgmask", "mask_at_mix_z8"} & TR.BH_NORMAL_LEVERS)
+    assert not ({"t1_ln_nogb", "trimul_t1_xn8", "trimul_t1_wpair", "trimul_t1_gwrp4"} & TR.BH_NORMAL_LEVERS)
+    monkeypatch.delenv("TT_BIO_LEVERS", raising=False)
+    monkeypatch.setattr(T, "is_wormhole", lambda: False)
+    for fast in (False, True):
+        monkeypatch.setattr(T, "_FAST_MODE", fast)
+        assert TR.mode_levers(training=False) == TR.BH_NORMAL_LEVERS
+        assert not ((expected_16 - TR.WH_TOKEN_LEVERS) & TR.mode_levers(training=True))
+    # Wormhole sets are untouched.
+    assert not ({"tok_rms_adaln_packed", "tok_min_mm_f16", "tok_mm2d",
+                 "tok_out_mm_gres", "tok_adaln_node_norm", "tok_fc_mm_gate"} & TR.WH_NORMAL_LEVERS)
+    assert not ({"trimul_t2_psig", "trimul_t1b8_near"} & TR.WH_FAST_LEVERS)
 
 
 @pytest.mark.parametrize("fast", [True, False])
