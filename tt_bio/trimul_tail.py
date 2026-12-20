@@ -2520,7 +2520,7 @@ T1_B8B_CBS = (2, 24)              # b only (writer output + gather staging), bfp
 # c_z 256 (whichever model turns the lever on); T1_G8 forces it on for the benches.
 T1_G8 = False
 T1_GRID_OVERRIDE = None   # a probe sets a (rows, cols) grid here to replace the planned one
-T1_G8_KEYS = {(12, 16, 12), (10, 20, 10), (14, 28, 14), (8, 16, 8), (12, 24, 12)}
+T1_G8_KEYS = {(12, 16, 12), (10, 20, 10), (14, 28, 14), (8, 16, 8), (12, 24, 12), (16, 32, 16)}
 # Boltz-2's trunk key (4, 8, 4) (c_z 128, hidden 128, g_out 128) is deliberately NOT here. Priced on the S1 + S4
 # normal stack at 512 tokens on a p300c chip, 11 x 10 grid, AICLK 1331-1343: 8.650 s a warm fold with the lever on
 # and 8.542 s with trimul_t1b8 beside it, against 8.467 s with the gate bf16, so it COSTS 0.08-0.18 s, and it moves
@@ -2535,7 +2535,7 @@ T1_G8_KEYS = {(12, 16, 12), (10, 20, 10), (14, 28, 14), (8, 16, 8), (12, 24, 12)
 T1_FG = False
 T1_GMASK_STATS = [0]             # calls that actually moved a mask to the gather
 T1_GMASK = False                 # probe gather masking independently of the gate multiply
-T1_FG_KEYS = {(12, 16, 12), (4, 8, 4), (10, 20, 10), (14, 28, 14)}
+T1_FG_KEYS = {(12, 16, 12), (4, 8, 4), (10, 20, 10), (14, 28, 14), (16, 32, 16)}
 T1_FGD = 2                        # channel tiles in each a / b CB under t1_fgate
 # Bench knobs for T1's reader under T1_SPLIT (kernels/trimul_in_t1/reader.cpp): T1_ZPRE barriers of the next item read
 # ahead of the gathers (c_7 holds max(2, T1_ZPRE)), T1_ZIL the rest read between gather tiles. Bit-identical.

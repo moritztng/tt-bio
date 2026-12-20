@@ -1126,7 +1126,15 @@ class OpenDDE:
         pad = Nw - Ns
         dram_peak(f"refiner done [Ns={Ns}, Nw={Nw}]")
         F = torch.nn.functional
-        relp_struct = hostlane.submit(lambda r: F.pad(r.result(), (0, 0, 0, pad, 0, pad)), relp_struct)
+        def _pad_relp_struct(r):
+            rp = F.pad(r.result(), (0, 0, 0, pad, 0, pad))
+            pdt = ttnn.bfloat16 if _T.lever("dit_z16") else P.diffusion.dtype
+            if pdt == ttnn.bfloat16 and _T.lever("relp_gather"):
+                rg = P._paircond_relp_index(rp)
+                if rg is not None:
+                    return rg
+            return rp
+        relp_struct = hostlane.submit(_pad_relp_struct, relp_struct)
         s_inputs_struct = F.pad(P._to_host(s_inputs_st, (Ns, self.expander.c_s_inputs)), (0, 0, 0, pad))
         s_struct = P._to_host(s_st, (Nw, self.expander.c_s))
         structural_attn_bias = F.pad(P._to_host(structural_attn_bias, (Ns, Ns)), (0, pad, 0, pad), value=-1e9)

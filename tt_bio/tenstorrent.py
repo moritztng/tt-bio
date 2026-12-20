@@ -3615,9 +3615,17 @@ def dit_gres_mm(x, w, gate, resid, ckc, k1, memory_config=None):
               and (kt, nt) in ((32, 24), (48, 24)) and COMPUTE_GRID_MAIN == (12, 10) and 100 <= mt <= 130)
     # 96-core (8x12) zero-RTA multicast gated-residual linear: 12 N-cols (N_block=2) x 8 M-rows (M_block=2),
     # bit-exact with mm_gres (same K_block=4, fp32-DST, exact bf16 SFPU sigmoid when sig_gate=True).
-    if (not is_wormhole() and k1 and lever("dit_gres_96") and lever("dit_gres_n3") and not lever("dit_lean")
-            and (kt, nt) in ((32, 24), (48, 24)) and mt == 16 and resid.dtype == ttnn.bfloat16
-            and COMPUTE_GRID_MAIN[0] >= 11 and COMPUTE_GRID_MAIN[1] >= 9):
+    _gres96_ok = (
+        not is_wormhole() and k1 and lever("dit_gres_96")
+        and COMPUTE_GRID_MAIN[0] >= 11 and COMPUTE_GRID_MAIN[1] >= 9
+        and (
+            (lever("dit_gres_n3") and not lever("dit_lean")
+             and (kt, nt) in ((32, 24), (48, 24)) and mt == 16 and resid.dtype == ttnn.bfloat16)
+            or (not lever("dit_gres_n3") and (kt, nt) in ((24, 24), (32, 24), (48, 24))
+                and mt > 0 and mt % 16 == 0 and resid.dtype in (ttnn.bfloat16, ttnn.float32))
+        )
+    )
+    if _gres96_ok:
         from tt_bio import dit_mcast
         out = dit_mcast.matmul_gate_add_8x12v3(
             x, w, tuple(gate) if isinstance(gate, _ColWin) else gate, resid, ckc,

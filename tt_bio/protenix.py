@@ -3767,6 +3767,19 @@ class Protenix:
         return dict(N=N, NT=NT, nb=nb, nq=nq, nk=nk, f_in=f_in, d=d, v=v, invd=invd,
                     mt=mt.float(), a2t=a2t, S=S, ref_charge_asinh=torch.arcsinh(feats["ref_charge"]).reshape(N, 1))
 
+    def _paircond_relp_index(self, relp):
+        """Host half of `relp_gather` for diffusion pair conditioning: `(index [N, W] int32, table [U, c_z] bf16)`."""
+        flat = relp.reshape(-1, relp.shape[-1]).float()
+        if flat.shape[-1] != TrunkInput._RELP_CODE.numel() or _pad_poison() != 0.0:
+            return None
+        ids = flat @ TrunkInput._RELP_CODE + (flat.sum(-1) == 0).float() * 52272
+        uniq, first = torch.unique(ids, return_inverse=True)
+        rep = torch.zeros(uniq.numel(), dtype=torch.long).scatter_(
+            0, first, torch.arange(first.numel()))
+        w = self._w["diffusion_conditioning.relpe.linear_no_bias.weight"].to(torch.bfloat16).float()
+        table = (flat[rep] @ w.t()).to(torch.bfloat16)
+        return first.reshape(relp.shape[:-1]).to(torch.int32), table
+
     def _diffusion_pair_cond(self, z_trunk_tt, relp, device=False):
         """DiffusionConditioning pair branch (computed once; t-independent):
         zc = LN(concat[z_trunk, relpe(relp)]); pz = linear_z(zc); pz += transition_z1 +
@@ -3805,22 +3818,67 @@ class Protenix:
                                        "pcdbg_markers.log"), "a") as _f:
                     _f.write(f"{tag} done\n")
 
-        _w_relpe = self._w[C + "relpe.linear_no_bias.weight"]
-        w_relpe = T(_w_relpe.t().contiguous())
-        N, W = int(relp.shape[0]), int(relp.shape[1])
+        relp_pre = relp if isinstance(relp, tuple) else None
+        N, W = (int(relp_pre[0].shape[0]), int(relp_pre[0].shape[1])) if relp_pre is not None else (int(relp.shape[0]), int(relp.shape[1]))
         z_in = z_trunk_tt
         z_trunk_tt = ttnn.reshape(z_trunk_tt, (N, W, -1))
         cz = int(z_trunk_tt.shape[-1])
         compress = C + "linear_no_bias_z_trunk.weight" in self._w
         # `dit_z16`: an fp32 diffusion's conditioned pair is stored bf16 (fp32 accumulation, ckc).
         pdt = ttnn.bfloat16 if _T.lever("dit_z16") else self.diffusion.dtype
-        transitions = []
-        for nm in ("transition_z1", "transition_z2"):
-            sub = {k[len(C + nm + "."):]: v for k, v in self._w.items() if k.startswith(C + nm + ".")}
-            transitions.append((nm, Transition(PW.remap_transition(sub), self.compute_kernel_config,
-                                               dtype=pdt)))
+        pcc = self.__dict__.setdefault("_paircond_cache", {})
+        pck = (_T.device_generation(), pdt)
+        pc = pcc.get(pck)
+        if pc is None:
+            pcc.clear()
+            transitions = []
+            for nm in ("transition_z1", "transition_z2"):
+                sub = {k[len(C + nm + "."):]: v for k, v in self._w.items() if k.startswith(C + nm + ".")}
+                transitions.append((nm, Transition(PW.remap_transition(sub), self.compute_kernel_config,
+                                                   dtype=pdt)))
+            pc = {
+                "w_relpe": T(self._w[C + "relpe.linear_no_bias.weight"].t().contiguous()),
+                "transitions": transitions,
+                "ln_zt_w": T(self._w[C + "layernorm_z_trunk.weight"]) if compress else None,
+                "w_zt": T(self._w[C + "linear_no_bias_z_trunk.weight"].t().contiguous()) if compress else None,
+                "ln_z_w": T(self._w[C + "layernorm_z.weight"]),
+                "w_z": T(self._w[C + "linear_no_bias_z.weight"].t().contiguous()),
+            }
+            pcc[pck] = pc
+        w_relpe = pc["w_relpe"]
+        transitions = pc["transitions"]
+
+        def _relpe_gather(idx_h, tab_h):
+            rN, rW = int(idx_h.shape[0]), int(idx_h.shape[1])
+            tab = ttnn.from_torch(tab_h, layout=ttnn.ROW_MAJOR_LAYOUT, device=dev, dtype=ttnn.bfloat16)
+            idx = ttnn.from_torch(idx_h.reshape(1, -1).contiguous(), layout=ttnn.ROW_MAJOR_LAYOUT,
+                                  device=dev, dtype=ttnn.uint32)
+            g = ttnn.embedding(idx, tab, layout=ttnn.ROW_MAJOR_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+            ttnn.deallocate(idx)
+            ttnn.deallocate(tab)
+            out = ttnn.to_layout(ttnn.reshape(g, (rN, rW, int(tab_h.shape[-1]))), ttnn.TILE_LAYOUT)
+            ttnn.deallocate(g)
+            _sync("relpe gather")
+            return out
 
         def _relpe(rp):
+            if isinstance(rp, tuple):
+                return _relpe_gather(rp[0], rp[1])
+            if (pdt == ttnn.bfloat16 and _T.lever("relp_gather")
+                    and int(rp.shape[-1]) == TrunkInput._RELP_CODE.numel() and _pad_poison() == 0.0):
+                rg = self._paircond_relp_index(rp)
+                if rg is not None:
+                    return _relpe_gather(rg[0], rg[1])
+            if (pdt == ttnn.float32 and rp.dtype == torch.float32
+                    and int(rp.shape[-1]) == TrunkInput._RELP_CODE.numel() and _pad_poison() == 0.0):
+                # 0/1 one-hot is exact in bf16; halve PCIe upload then widen on device (bit-exact).
+                rp_b = ttnn.from_torch(rp, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev)
+                rp_d = ttnn.typecast(rp_b, ttnn.float32)
+                ttnn.deallocate(rp_b)
+                out = ttnn.linear(rp_d, w_relpe, **paircond_mm_kw(self.compute_kernel_config, pdt))
+                ttnn.deallocate(rp_d)
+                _sync("relpe linear")
+                return out
             out = ttnn.linear(T(rp), w_relpe,
                               **paircond_mm_kw(self.compute_kernel_config, pdt))
             _sync("relpe linear")
@@ -3835,10 +3893,9 @@ class Protenix:
 
         def _z_proj(zt):
             # OpenDDE's compression of z_trunk to c_z_pair_diffusion (see the docstring).
-            zn = ttnn.layer_norm(zt, weight=T(self._w[C + "layernorm_z_trunk.weight"]),
+            zn = ttnn.layer_norm(zt, weight=pc["ln_zt_w"],
                                  epsilon=1e-5, compute_kernel_config=self.compute_kernel_config)
-            _w_zt = self._w[C + "linear_no_bias_z_trunk.weight"]
-            out = ttnn.linear(zn, T(_w_zt.t().contiguous()),
+            out = ttnn.linear(zn, pc["w_zt"],
                               **paircond_mm_kw(self.compute_kernel_config, pdt))
             ttnn.deallocate(zn)
             return out
@@ -3846,12 +3903,11 @@ class Protenix:
         def _cond(zt, rp):
             zc = ttnn.concat([zt, rp], dim=-1)
             _sync("concat")
-            zc = ttnn.layer_norm(zc, weight=T(self._w[C + "layernorm_z.weight"]), epsilon=1e-5,
+            zc = ttnn.layer_norm(zc, weight=pc["ln_z_w"], epsilon=1e-5,
                                  compute_kernel_config=self.compute_kernel_config)
             _sync("layernorm_z")
             # No forced core grid: see paircond_mm_kw for the multicast deadlock this avoids.
-            _w_z = self._w[C + "linear_no_bias_z.weight"]
-            pb = ttnn.linear(zc, T(_w_z.t().contiguous()),
+            pb = ttnn.linear(zc, pc["w_z"],
                              **paircond_mm_kw(self.compute_kernel_config, pdt))
             ttnn.deallocate(zc)
             _sync("linear_z")
@@ -3895,7 +3951,7 @@ class Protenix:
             for s in range(0, N, rb):
                 e = min(s + rb, N)
                 zt = z_trunk_tt if e - s == N else z_trunk_tt[s:e]
-                pb = _chain(zt, relp[s:e])
+                pb = _chain(zt, (relp[0][s:e], relp[1]) if relp_pre is not None else relp[s:e])
                 if zt is not z_trunk_tt:
                     ttnn.deallocate(zt)
                 if keep:
