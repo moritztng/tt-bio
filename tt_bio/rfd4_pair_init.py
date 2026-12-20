@@ -120,9 +120,11 @@ def eligible(w_dist, palette, sid, coords, edges, ln_w2, wg, beta, mask, out_dty
             or [int(d) for d in beta.shape] != [B, 32, c]
             or [int(d) for d in mask.shape] != [B, n]):
         return False
-    # Check L1 budget (keep headroom for firmware + stack).
+    # Check L1 budget against the arch's usable CB region (already excludes program reserve).
+    from .sdpa_generic import cb_budget
+
     l1 = _l1_bytes(n, c, nb, up, out_dtype, True)
-    return l1 <= int(0.85 * w_dist.device().worker_l1_size())
+    return l1 <= cb_budget(w_dist.device().arch() == ttnn.Arch.WORMHOLE_B0)
 
 
 def _build(w_dist, palette, sid, coords, edges, ln_w2, wg, beta, mask, out,

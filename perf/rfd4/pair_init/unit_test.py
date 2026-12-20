@@ -57,7 +57,8 @@ def run_tests(args):
     from tt_bio.tenstorrent import get_device
 
     dev = get_device()
-    print(f"device={dev.id()} arch={dev.arch()} grid={dev.compute_with_storage_grid_size()} l1={dev.worker_l1_size()}")
+    from tt_bio.sdpa_generic import cb_budget
+    print(f"device={dev.id()} arch={dev.arch()} grid={dev.compute_with_storage_grid_size()} cb_budget={cb_budget(dev.arch() == ttnn.Arch.WORMHOLE_B0)}")
     print(f"aiclk_start: {_sample_aiclk()}")
 
     g = torch.Generator().manual_seed(123)
