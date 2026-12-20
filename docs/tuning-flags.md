@@ -26,7 +26,7 @@ move against the accuracy bar and the seed-to-seed spread.
 | [`TT_BIO_AF2_COL_DEPTH2`](#bindcraft-2-round-kernels) | on | AF2-IG, BindCraft 2 | within 0.30 A for AF2-IG; BindCraft 2 design metrics not worse |
 | [`TT_BIO_AF2_T2CM`](#bindcraft-2-round-kernels) | on in a BindCraft 2 round on Blackhole | BindCraft 2 on Blackhole | moves, design metrics not worse |
 | [`TT_BIO_COL_MIX`](#bindcraft-2-round-kernels) | on in a BindCraft 2 round, Blackhole only | BindCraft 2 | moves, inside the design-outcome bar |
-| [`TT_BIO_TOK_MIN_MM_BH`](#tt_bio_tok_min_mm_bh) | on, Blackhole only | RFD4-Proteina on Blackhole | moves, inside the binder grade and under the seed spread |
+| [`TT_BIO_TOK_MIN_MM_BH`](#tt_bio_tok_min_mm_bh) | off, opt-in (Blackhole only) | RFD4-Proteina on Blackhole | moves, inside the binder grade and under the seed spread |
 | [`TT_BIO_TRIMUL_GIN_BIASED`](#bindcraft-2-round-kernels) | on in a BindCraft 2 round on Blackhole | BindCraft 2 on Blackhole | moves, design metrics not worse |
 | [`TT_BIO_ATOM_AXIS_BUCKET`](#tt_bio_atom_axis_bucket) | on | | identical at 298 residues, not guaranteed at 512 |
 | [`TT_BIO_ATOM_SHIFT_GATHER`](#tt_bio_atom_shift_gather) | on | | identical |
@@ -2297,21 +2297,20 @@ A/B both arms.
 
 ## `TT_BIO_TOK_MIN_MM_BH`
 
-Default: on, Blackhole only.
+Default: off, opt-in (Blackhole only).
 
-RFD4's token-track linears run on a per-shape block table (`tok_min_mm`). The table shipped with
-blocks measured on a Wormhole grid; Blackhole has a wider one, so it takes its own measured table
-instead. The largest single entry is the pair-factor projection, which Wormhole never routed
-through this kernel at all: 312 us on the generic linear against 108 us blocked for Blackhole.
+RFD4's token-track linears run on a per-shape block table (`tok_min_mm`). When enabled with
+`TT_BIO_TOK_MIN_MM_BH=1`, Blackhole takes its own measured fp32-accumulation override table
+(`keepacc`) instead of the Wormhole blocks.
 
-Across a whole design it is worth 1.90 % at 128 tokens, batch 128 in two lanes of 64, measured as
-an A/B/B/A on one Blackhole chip inside one window at 1318-1331 MHz. The designed chain moves, and
-the binder grade passes against the same stack without it: 64 designs an arm over four seeds, every
-metric inside its bar, radius of gyration KS `d=0.156 p=0.413` and a median shift of 0.01 A, which
-is below this arm's own seed-to-seed spread (0.006-0.020 A). The model does the same 60 steps and
-180 trunk passes.
+It stays off by default because both `p150a` (`qb1`) and `p300c` (`qb2`) report a `(11, 10)` grid,
+and on the merged landing tree `keepacc` lost to the Wormhole block table at 256 tokens `b32 l16`
+on both boards (`-0.46%` on `qb2` at 1275-1281 MHz, `-0.70%` clock-scaled / `-1.07%` dps on `qb1`
+at 1325-1343 MHz) and tied or lost at 128 tokens `b64` (`-1.12%` on `qb2`, `-0.02%` device time
+on `qb1`). The binder grade passed on the landing tree against the Wormhole block table (n=64 an
+arm, `qb2` card 2, `Rg` KS `d=0.109 p=0.838`, median shift `-0.003 A`).
 
-`TT_BIO_TOK_MIN_MM_BH=0` puts Blackhole back on the Wormhole blocks.
+`TT_BIO_TOK_MIN_MM_BH=1` opts in for measurement.
 
 An earlier version of the table also let these matmuls accumulate in half precision. That version
 failed the binder grade (radius of gyration KS `p=0.0038`) and is not what ships;

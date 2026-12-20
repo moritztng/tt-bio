@@ -407,9 +407,12 @@ _TOK_MIN_MM_BH_KEEPACC = {
 #: fp32-accumulation overrides above.
 _TOK_MIN_MM_BH_KEEPACC_TBL = {**_TOK_MIN_MM_WH, **_TOK_MIN_MM_BH_KEEPACC}
 
-#: Take a Blackhole-specific block table at all. On by default since Grade 4; `TT_BIO_TOK_MIN_MM_BH=0`
-#: puts Blackhole back on the Wormhole blocks.
-_TOK_MIN_MM_USE_BH = env_flag("TT_BIO_TOK_MIN_MM_BH", True)
+#: Take a Blackhole-specific block table at all. Off by default (D-rfn-263): both p150a (qb1)
+#: and p300c (qb2) report grid (11, 10), and keepacc lost to the Wormhole block table at
+#: 256 b32 l16 on both (-0.46% on qb2, -0.70% clock-scaled / -1.07% dps on qb1) and tied/lost
+#: at 128 b64 (-1.12% on qb2, -0.02% design_s on qb1). Set `TT_BIO_TOK_MIN_MM_BH=1` to opt in
+#: for measurement.
+_TOK_MIN_MM_USE_BH = env_flag("TT_BIO_TOK_MIN_MM_BH", False)
 #: Which Blackhole table: the measured fp32-accumulation overrides (default) or the f16-accumulation
 #: one, which is a graded NO (Grade 2, `Rg` KS p=0.0038 at 128) and stays for measurement only.
 #: keepacc is worth +1.90 % at 128 b128 l64 (Run 12, one-cell ABBA) and passed Grade 4 against the
