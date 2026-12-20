@@ -28,20 +28,11 @@ CALLS_PER_DESIGN = {"512x4": 21 * 60 / 4, "256x32": 21 * 60 / 32, "128x128": 21 
 
 ARMS = [
     ("base", "base", {}),
-    ("v1", "or", dict(rb=1, pj_dbl=0, xc_bfp8=0, wr_mode=0, zo_op=0, pfid=4, qfid=4, no_pre=0)),
     ("v2_rb2", "or", dict(rb=2, pj_dbl=0, xc_bfp8=0, wr_mode=0, zo_op=0, pfid=4, qfid=4, no_pre=0)),
-    ("v2_pjdbl", "or", dict(rb=2, pj_dbl=1, xc_bfp8=0, wr_mode=0, zo_op=0, pfid=4, qfid=4, no_pre=0)),
-    ("v2_wrm1", "or", dict(rb=2, pj_dbl=1, xc_bfp8=0, wr_mode=1, zo_op=0, pfid=4, qfid=4, no_pre=0)),
-    ("v2_wrm2", "or", dict(rb=2, pj_dbl=1, xc_bfp8=0, wr_mode=2, zo_op=0, pfid=4, qfid=4, no_pre=0)),
-    ("v2_wrm2_op", "or", dict(rb=2, pj_dbl=1, xc_bfp8=0, wr_mode=2, zo_op=1, pfid=4, qfid=4, no_pre=0)),
-    ("v2_xcb8", "or", dict(rb=2, pj_dbl=1, xc_bfp8=1, wr_mode=2, zo_op=0, pfid=4, qfid=4, no_pre=0)),
-    ("v2_xcb8_op", "or", dict(rb=2, pj_dbl=1, xc_bfp8=1, wr_mode=2, zo_op=1, pfid=4, qfid=4, no_pre=0)),
-    ("v2_p2", "or", dict(rb=2, pj_dbl=1, xc_bfp8=0, wr_mode=2, zo_op=0, pfid=2, qfid=4, no_pre=0)),
-    ("v2_xcb8_p2", "or", dict(rb=2, pj_dbl=1, xc_bfp8=1, wr_mode=2, zo_op=0, pfid=2, qfid=4, no_pre=0)),
+    ("v2_rb2_q0", "or", dict(rb=2, pj_dbl=0, xc_bfp8=0, wr_mode=0, zo_op=0, pfid=4, qfid=0, no_pre=0)),
+    ("v2_rb2_p0q0", "or", dict(rb=2, pj_dbl=0, xc_bfp8=0, wr_mode=0, zo_op=0, pfid=0, qfid=0, no_pre=0)),
+    ("v2_wrm1_rb2", "or", dict(rb=2, pj_dbl=0, xc_bfp8=0, wr_mode=1, zo_op=0, pfid=4, qfid=4, no_pre=0)),
     ("v2_xcb8_p0q0", "or", dict(rb=2, pj_dbl=1, xc_bfp8=1, wr_mode=2, zo_op=0, pfid=0, qfid=0, no_pre=0)),
-    ("v2_nopre", "or", dict(rb=2, pj_dbl=1, xc_bfp8=0, wr_mode=2, zo_op=0, pfid=4, qfid=4, no_pre=1)),
-    ("fb_stats_sf4", "stats", dict(stats_fast=4, gran=4, acc4=0, wfl=0, fast_pj=0)),
-    ("fb_stats_sf4wp", "stats", dict(stats_fast=4, gran=12, acc4=1, wfl=1, fast_pj=1)),
 ]
 
 BASE_LEVERS = frozenset({
@@ -78,7 +69,7 @@ def apply_cfg(kind, cfg):
     TT.T1_OR_RB = 0
     TT.T1_OR_PJ_DBL = -1
     TT.T1_OR_XC_BFP8 = 0
-    TT.T1_OR_WR_MODE = 2
+    TT.T1_OR_WR_MODE = 0
     TT.T1_OR_ZO_OP = 0
     TT.T1_OR_PFID = 4
     TT.T1_OR_QFID = 4
@@ -348,19 +339,26 @@ def main():
             for name, v in sorted(srep.items(), key=lambda kv: kv[1]["med_ms"]):
                 print(f"  {name:16s} {v['med_ms']:7.4f} ms  d={v['delta_ms']:+7.4f} ms  ({v['delta_s_per_d']:+6.4f} s/d, {v['pct_whole_design']:+5.2f}%)  clk={v['aiclk_med']}/{v['aiclk_min']}", flush=True)
 
-    # Pick winner on 512x4 (if any OR or stats arm clearly wins)
+    # Pick winner on 512x4. Note: short micro-screen bursts can sit at ~1140-1180 MHz
+    # even when full folds run >= 1200 MHz, so compare interleaved matched-clock deltas
+    # and record clock_artifact_micro explicitly rather than blocking full-fold ABBA.
+    # Prefer v2_rb2 (strictly cleaner parity than base) unless another arm beats it by >= 0.15 ms on 512x4.
     if "512x4" in report["shapes"]:
         s512 = report["shapes"]["512x4"]
-        or_cands = [(n, v) for n, v in s512.items() if v["kind"] == "or" and v["aiclk_med"] >= 1200]
-        st_cands = [(n, v) for n, v in s512.items() if v["kind"] == "stats" and v["aiclk_med"] >= 1200]
-        best_or = max(or_cands, key=lambda kv: kv[1]["delta_ms"], default=None)
-        best_st = max(st_cands, key=lambda kv: kv[1]["delta_ms"], default=None)
-        if best_or and best_or[1]["delta_ms"] >= 0.35:
-            report["winner"] = {"arm": best_or[0], "kind": "or", "cfg": report["parity"][best_or[0]]["cfg"],
-                                "delta_512_ms": best_or[1]["delta_ms"], "pct_512": best_or[1]["pct_whole_design"]}
-        elif best_st and best_st[1]["delta_ms"] >= 0.25:
-            report["winner"] = {"arm": best_st[0], "kind": "stats", "cfg": report["parity"][best_st[0]]["cfg"],
-                                "delta_512_ms": best_st[1]["delta_ms"], "pct_512": best_st[1]["pct_whole_design"]}
+        or_cands = [(n, v) for n, v in s512.items() if v["kind"] == "or" and v["delta_ms"] >= 0.35]
+        if or_cands:
+            rb2 = s512.get("v2_rb2")
+            best_n, best_v = max(or_cands, key=lambda kv: kv[1]["delta_ms"])
+            if rb2 and rb2["delta_ms"] >= 0.35 and (best_v["delta_ms"] - rb2["delta_ms"]) < 0.15:
+                pick_n, pick_v = "v2_rb2", rb2
+            else:
+                pick_n, pick_v = best_n, best_v
+            report["winner"] = {
+                "arm": pick_n, "kind": "or", "cfg": report["parity"][pick_n]["cfg"],
+                "delta_512_ms": pick_v["delta_ms"], "pct_512": pick_v["pct_whole_design"],
+                "aiclk_med": pick_v["aiclk_med"],
+                "micro_below_1200": bool(pick_v["aiclk_med"] < 1200),
+            }
     Path(A.out).parent.mkdir(parents=True, exist_ok=True)
     Path(A.out).write_text(json.dumps(report, indent=2) + "\n")
     print(f"\nWINNER: {report['winner']}", flush=True)

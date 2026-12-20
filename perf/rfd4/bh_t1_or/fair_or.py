@@ -17,7 +17,7 @@ if "--or-cfg" in sys.argv:
         TT.T1_OR_RB = int(c.get("rb", 0))
         TT.T1_OR_PJ_DBL = int(c.get("pj_dbl", -1))
         TT.T1_OR_XC_BFP8 = int(c.get("xc_bfp8", 0))
-        TT.T1_OR_WR_MODE = int(c.get("wr_mode", 2))
+        TT.T1_OR_WR_MODE = int(c.get("wr_mode", 0))
         TT.T1_OR_ZO_OP = int(c.get("zo_op", 0))
         TT.T1_OR_PFID = int(c.get("pfid", 4))
         TT.T1_OR_QFID = int(c.get("qfid", 4))
