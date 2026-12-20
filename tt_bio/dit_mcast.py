@@ -89,7 +89,7 @@ def matmul_gate_add_8x12v3(x, w, gate, resid, ckc, *, memory_config=None, kb=Non
     if (Nt != 24 or Mt == 0 or Mt % 16 != 0
             or x.layout != ttnn.TILE_LAYOUT or resid.layout != ttnn.TILE_LAYOUT
             or list(resid.padded_shape)[:-1] != a_sh[:-1] or int(resid.padded_shape[-1]) != 768
-            or resid.dtype != ttnn.bfloat16):
+            or resid.dtype not in (ttnn.bfloat16, ttnn.float32)):
         STATS_GRES[1] += 1
         return None
 
@@ -97,7 +97,7 @@ def matmul_gate_add_8x12v3(x, w, gate, resid, ckc, *, memory_config=None, kb=Non
     fid, approx, fp32, dst_full = ckc_args(ckc)
     if (win is None or win[3] != 0
             or (gate[2] if isinstance(gate, tuple) else int(gate.shape[-1])) != 768
-            or not bool(fp32) or (sig_gate and win[0].dtype != ttnn.bfloat16)):
+            or not bool(fp32) or (sig_gate and win[0].dtype not in (ttnn.bfloat16, ttnn.float32))):
         STATS_GRES[1] += 1
         return None
     gate_t, g_page0, g_stride, _ = win
