@@ -366,7 +366,7 @@ def main():
     import tt_bio.tenstorrent as T
     print(f"[INFO] tt_bio={T.__file__}", flush=True)
     model, host = load_of3_and_host(args.fixture)
-    print(f"[INFO] n_levers={len(T.active_levers())} levers={sorted(T.active_levers())}", flush=True)
+    print(f"[INFO] n_levers={len(T._LEVERS)} levers={sorted(T._LEVERS)}", flush=True)
 
     # Print Pairformer block attrs once for debugging
     pf = getattr(model.trunk, "pairformer", None)
