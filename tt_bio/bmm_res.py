@@ -183,9 +183,19 @@ def cb_bytes(kt, nt, a_dtype, b_dtype, transpose_a=False, compute_kernel_config=
     return depth and depth * kt * nb * b_bytes + _rest_bytes(kt, nb, ns, a_bytes, transpose_a)
 
 
+_DRAM_BANKS: dict = {}
+
+
 def rot_pays(device, n) -> bool:
     """Whether `rot` spreads an [.., n, n] output's channel reads: a channel's page count is a multiple of the banks."""
-    return ROT and (n // 32) ** 2 % int(ttnn.get_memory_view(device, ttnn.BufferType.DRAM).num_banks) == 0
+    if not ROT:
+        return False
+    # `get_memory_view` drains the whole pipeline on every call (~1.7 ms CPU); num_banks is a chip constant.
+    k = (device.id(), str(device.arch())) if hasattr(device, "id") and hasattr(device, "arch") else id(device)
+    nb = _DRAM_BANKS.get(k)
+    if nb is None:
+        nb = _DRAM_BANKS[k] = int(ttnn.get_memory_view(device, ttnn.BufferType.DRAM).num_banks)
+    return (n // 32) ** 2 % nb == 0
 
 
 def _build(a, b, out, C, mt, kt, nt, ta, tb, ns, depth, fidelity, max_cores, abl=0, b8=False, rot=False,
