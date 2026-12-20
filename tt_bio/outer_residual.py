@@ -135,7 +135,7 @@ def _build(z, pi, pj4, out, lo, device, stats=None, eps=None):
     eps_bits = 0
     inv_c_bits = 0
     if stats is not None:
-        if sf in (4, 5, 6, 7):
+        if sf in (4, 5, 6, 7) and kt >= 2 and kt % 2 == 0:
             inv = 0x3F80   # exact 1.0f in bf16; compute scales by exact fp32 1/C
         else:
             inv = struct.unpack("<I", struct.pack("<f", 1.0 / c))[0] >> 16   # as trimul_tail.fused_in_ln's scaler
