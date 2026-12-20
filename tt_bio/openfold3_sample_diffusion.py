@@ -575,7 +575,7 @@ class OF3SampleDiffusion:
                      means_host, tok_masks, tok_pads, tok_col_pads,
                      n_atoms, NP, nb, n_token, n_tok_pad,
                      rots_list, trans_list, noise_list, t_list, c_tau_list,
-                     step_scale, progress_fn=None, pre_smp=None):
+                     step_scale, progress_fn=None, pre_smp=None, kidx_host=None):
         """Batched cross-fold rollout: B distinct folds in ONE traced [B, NP, 3] edm_device loop.
 
         All B folds share `(n_token, n_tok_pad, NP, nb)` and step schedule, while each fold keeps
@@ -624,7 +624,7 @@ class OF3SampleDiffusion:
             if NP > n_atoms[k]:
                 mk = torch.nn.functional.pad(mk, (0, NP - n_atoms[k]), value=0.0)
             mean_parts.append(mk)
-        mean_B = up(torch.stack(mean_parts, dim=0), act)  # [B, n_token, NP]
+        mean_B = _T.upload(torch.stack(mean_parts, dim=0), act, dev)  # [B, n_token, NP]
 
         # Stacked masks and initial coords [B, NP, ...]
         m_np = torch.cat([self._pad_atoms_host(atom_masks_host[k][:, None], n_atoms[k], NP)
@@ -696,7 +696,8 @@ class OF3SampleDiffusion:
             o = self.dm.denoise_cross_fold(
                 rl_a, si_pad, cl_pad_B, plm_B, zij_B, amc_B,
                 idx_B, kidx_list, valid_B, mb_c, mean_B,
-                tok_pad_B, tok_col_pad_B, NP, nb, n_token, n_tok_pad, inv_cache)
+                tok_pad_B, tok_col_pad_B, NP, nb, n_token, n_tok_pad, inv_cache,
+                kidx_host=kidx_host)
             ttnn.deallocate(si_pad); ttnn.deallocate(rl_a)
 
             ru = ttnn.typecast(o, f32) if o.dtype != f32 else o

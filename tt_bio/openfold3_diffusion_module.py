@@ -572,7 +572,8 @@ class OF3DiffusionModule(Module):
 
     def denoise_cross_fold(self, rl_B, si_B, cl_pad_B, plm_B, zij_B, amc_B,
                            idx_B, kidx_list, valid_B, mb_list, mean_B,
-                           tok_pad_B, tok_col_pad_B, NP, nb, n_token, n_tok_pad, cache):
+                           tok_pad_B, tok_col_pad_B, NP, nb, n_token, n_tok_pad, cache,
+                           kidx_host=None):
         """One denoising step for B distinct folds stacked on dim 0 (returns [B, NP, 3] TILE).
 
         Every fold keeps its own conditioning (`cl_pad_B`, `plm_B`, `zij_B`, `si_B`), its own
@@ -580,7 +581,7 @@ class OF3DiffusionModule(Module):
         indices (`idx_B`). Zero per-fold Python loops and zero ROW_MAJOR slice round-trips."""
         ql_pad = self.npe.ql_at_np(cl_pad_B, rl_B)                     # [B, NP, 128]
         ql = self.enc_at(ql_pad, cl_pad_B, plm_B, amc_B, kidx_list,
-                         valid_B, mb_list, NP, NP, nb, cache=cache)    # [B, NP, 128]
+                         valid_B, mb_list, NP, NP, nb, cache=cache, kidx_host=kidx_host)    # [B, NP, 128]
         ttnn.deallocate(ql_pad)
         qproj = self._lin(ql, self.w_lq, activation="relu")            # [B, NP, 768]
         ai = ttnn.matmul(mean_B, qproj,
@@ -600,7 +601,7 @@ class OF3DiffusionModule(Module):
         ttnn.deallocate(a_b)
         rl_upd = self.dec(ai_ln, ql, cl_pad_B, plm_B, amc_B, idx_B,
                           kidx_list, valid_B, mb_list, NP, NP, nb,
-                          cache=cache, return_padded=True)             # [B, NP, 3]
+                          cache=cache, return_padded=True, kidx_host=kidx_host)             # [B, NP, 3]
         ttnn.deallocate(ai_ln); ttnn.deallocate(ql)
         return rl_upd
 

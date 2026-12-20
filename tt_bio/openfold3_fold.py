@@ -669,7 +669,8 @@ class OpenFold3(Module):
         self.ns_cfg = dict(sigma_data=sigma_data, s_max=160.0, s_min=4e-4, p=7)
 
     def _ft(self, x, dtype=ttnn.bfloat16):
-        return _T.upload(x.float(), dtype, self.device)
+        return _T.upload(x if (dtype == ttnn.bfloat16 and x.dtype == torch.bfloat16) else x.float(),
+                         dtype, self.device)
 
     def _gen_rollout(self, noise_schedule, n_atom, seed):
         """Fresh per-step (rots, trans, noise, t, c_tau) + xl_init for one sample,
@@ -1153,6 +1154,7 @@ class OpenFold3(Module):
         # 2. Batched cross-fold diffusion rollout (ONE traced [B, NP, 3] edm_device loop)
         rollouts, pre_smp_packed = pack_fut.result()
         _, _, _, _, t_l, c_tau_l = rollouts[0]
+        kidx_host_list = [t["dm_aux_host"]["key_block_idxs"] for t in targets]
         xl_finals = self.sampler.rollout_many(
             [r[0] for r in rollouts], atom_masks_host,
             si_trunks, si_inputs, zij_pads, cl_pads, plms, amcs,
@@ -1160,7 +1162,8 @@ class OpenFold3(Module):
             tok_masks, tok_pads, tok_col_pads,
             n_atoms, NP, nb, n_token, n_tok_pad,
             [r[1] for r in rollouts], [r[2] for r in rollouts], [r[3] for r in rollouts],
-            t_l, c_tau_l, self.step_scale, progress_fn=progress_fn, pre_smp=pre_smp_packed)
+            t_l, c_tau_l, self.step_scale, progress_fn=progress_fn, pre_smp=pre_smp_packed,
+            kidx_host=kidx_host_list)
         del rollouts
 
         # Free diffusion-only device tensors before confidence heads

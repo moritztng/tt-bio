@@ -65,7 +65,7 @@ class OF3AtomAttentionDecoder(Module):
 
     def __call__(self, ai, ql, cl, plm, atom_mask_col, atom_to_token_index_tt,
                  key_block_idxs_tt, valid_mask, mask_bias, n_atom, NP, nb, cache=None,
-                 return_padded=False):
+                 return_padded=False, kidx_host=None):
         # token -> atom broadcast: linear_q_in(ai) then gather by atom_to_token_index.
         q_in_tok = ttnn.linear(ai, self.w_q_in,
                                compute_kernel_config=self.compute_kernel_config,
@@ -99,7 +99,7 @@ class OF3AtomAttentionDecoder(Module):
         at_n = NP if return_padded else n_atom
         ql_out = self.at(ql_aug, cl, plm, atom_mask_col, key_block_idxs_tt,
                          valid_mask, mask_bias, at_n, NP, nb,
-                         cache=cache)  # [S, at_n, 128]
+                         cache=cache, kidx_host=kidx_host)  # [S, at_n, 128]
         ttnn.deallocate(ql_aug)
 
         # weight-only layer_norm + linear_q_out (c_atom -> 3); pad to NP for tiling,

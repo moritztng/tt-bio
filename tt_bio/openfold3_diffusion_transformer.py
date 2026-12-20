@@ -61,6 +61,7 @@ from the atom-encoder/conditioning host math.
 from __future__ import annotations
 
 
+import math
 import torch
 import ttnn
 
@@ -275,7 +276,8 @@ class _DiTBlock(Module):
             l1 = self.l1(a)
             an = ttnn.layer_norm(a, epsilon=1e-5, compute_kernel_config=self.compute_kernel_config)
             off = (2 * self.idx + i) * C_A
-            out = addcmul_at(hoist[1], an, hoist[0], C_A, x_off=off, z_off=off, **l1)
+            sig_cons = len(hoist) > 3 and bool(hoist[3])
+            out = addcmul_at(hoist[1], an, hoist[0], C_A, x_off=off, z_off=off, sig_z=sig_cons, **l1)
             if out is not None:
                 ttnn.deallocate(an)
                 return out
@@ -673,6 +675,7 @@ class OF3DiffusionTransformer(Module):
         shared_ln = self._w.get("layer_norm_z.weight")
         ln_z_w = None if shared_ln is None else ttnn.from_torch(
             shared_ln, layout=ttnn.TILE_LAYOUT, device=self.device, dtype=self._act_dtype)
+        self._shared_ln_z = ln_z_w
         self.blocks = [_DiTBlock(_sub(self._w, f"blocks.{b}"), compute_kernel_config,
                                  ln_z_w=ln_z_w)
                        for b in range(n_blocks)]
@@ -680,6 +683,27 @@ class OF3DiffusionTransformer(Module):
         self._tok_ones: dict = {}
         for b, blk in enumerate(self.blocks):
             blk.idx = b
+        # Pre-packed chunked pair-bias weights (4 blocks = 64 heads/chunk) with sqrt(HEAD_DIM)
+        # (and per-block ln_z_w when no shared layer_norm_z exists) folded in float64 so step-0
+        # runs ONE layer_norm(z) + 6 wide matmuls instead of 24 layer_norms + 24 matmuls.
+        self._w_z_chunks = None
+        if self.blocks[0].fuse and self._act_dtype == ttnn.bfloat16:
+            scale_z = math.sqrt(HEAD_DIM)
+            ws_z = []
+            for blk in self.blocks:
+                wz = blk._w["attention_pair_bias.linear_z.weight"].double().t() * scale_z
+                if shared_ln is None:
+                    lz = blk._w["attention_pair_bias.layer_norm_z.weight"].double().reshape(-1, 1)
+                    wz = lz * wz
+                ws_z.append(wz)
+            chunk = 4
+            self._w_z_chunks = []
+            for i0 in range(0, n_blocks, chunk):
+                w_cat = torch.cat(ws_z[i0:i0 + chunk], dim=-1).float().contiguous()
+                self._w_z_chunks.append((
+                    i0, min(i0 + chunk, n_blocks),
+                    ttnn.from_torch(w_cat, layout=ttnn.TILE_LAYOUT, device=self.device, dtype=ttnn.bfloat16),
+                ))
         # dit_shoist (on dit_fuse): every block's s-path linears read the same `s` / `s_hat` within a
         # call, so the stack runs them as three wide linears, 48 x 768 columns each: the adaLN
         # sigmoid scales (block b's attention adaLN at column 2b x 768, its transition adaLN at
@@ -688,7 +712,10 @@ class OF3DiffusionTransformer(Module):
         # linears a step become 3, 0.48 s of a 512-token p150a fold's device time (cen68).
         self.hoist = None
         if self.blocks[0].fuse and self._act_dtype == ttnn.bfloat16 and _T.lever("dit_shoist"):
+            hoist_w_dt = ttnn.bfloat8_b if _T.lever("dit_b8") else ttnn.bfloat16
             bf = lambda w: ttnn.from_torch(w.float().contiguous(), dtype=ttnn.bfloat16,  # noqa: E731
+                                           layout=ttnn.TILE_LAYOUT, device=self.device)
+            bw = lambda w: ttnn.from_torch(w.float().contiguous(), dtype=hoist_w_dt,  # noqa: E731
                                            layout=ttnn.TILE_LAYOUT, device=self.device)
             sc_w, sc_b, sb_w, g_w, g_b = [], [], [], [], []
             for blk in self.blocks:
@@ -698,8 +725,8 @@ class OF3DiffusionTransformer(Module):
                 for k in ("attention_pair_bias.linear_ada_out", "conditioned_transition.linear_g"):
                     g_w.append(blk._w[k + ".weight"].t()); g_b.append(blk._w[k + ".bias"].reshape(-1))
             cat = lambda xs: torch.cat([x.float() for x in xs], dim=-1)  # noqa: E731
-            self.hoist = (bf(cat(sc_w)), bf(cat(sc_b).reshape(1, -1)), bf(cat(sb_w)),
-                          bf(cat(g_w)), bf(cat(g_b).reshape(1, -1)))
+            self.hoist = (bw(cat(sc_w)), bf(cat(sc_b).reshape(1, -1)), bw(cat(sb_w)),
+                          bw(cat(g_w)), bf(cat(g_b).reshape(1, -1)))
 
     def _masks(self, token_mask, N, padded_N, rows):
         """``(mask_bias [1,1,1,padded_N], tok_mask_col at rows or ())``: -1e9 on padded and masked
@@ -762,11 +789,12 @@ class OF3DiffusionTransformer(Module):
                         and _T.lever("dit_gres_96") and _T.lever("dit_fc12g_b2a_96"))
             if not blk._wormhole and _T.lever("dit_sig_bf16"):
                 from . import sig_bf16 as _sig_bf16
-                sc_out = _sig_bf16.sigmoid(lin(s_hat, sc_w, sc_b), in_place=True, depth=8)
+                sc_out = (lin(s_hat, sc_w, sc_b) if sig_cons
+                          else _sig_bf16.sigmoid(lin(s_hat, sc_w, sc_b), in_place=True, depth=8))
                 g_out = (lin(s_d, g_w, g_b) if sig_cons
                          else _sig_bf16.sigmoid(lin(s_d, g_w, g_b), in_place=True, depth=8))
             else:
-                sc_out = lin(s_hat, sc_w, sc_b, "sigmoid")
+                sc_out = lin(s_hat, sc_w, sc_b) if sig_cons else lin(s_hat, sc_w, sc_b, "sigmoid")
                 g_out = lin(s_d, g_w, g_b) if sig_cons else lin(s_d, g_w, g_b, "sigmoid")
             return (s_hat, sc_out, lin(s_hat, sb_w), g_out, sig_cons)
         if self.blocks[0].s16:
@@ -790,16 +818,73 @@ class OF3DiffusionTransformer(Module):
                 _T._latch("dit_l1", "refused", e)
         return self._blocks_on(a_d, s_d, z_d, mask_bias, tmc_d, cache, rows, False)
 
+    def _populate_pair_bias32(self, z_d, mask_bias, cache, tok_ones):
+        """Populate all 24 blocks' cached `pair_bias32` masks in one shared `layer_norm(z)` +
+        6 chunked matmuls (4 blocks = 64 heads/chunk), writing directly to `dit_mask8` /
+        `dit_mask_bf16` without 24 fp32 intermediates. Falls back cleanly on refusal."""
+        if self._w_z_chunks is None:
+            return
+        blk0 = self.blocks[0]
+        try:
+            z_hat = ttnn.layer_norm(z_d, weight=self._shared_ln_z, epsilon=1e-5,
+                                    compute_kernel_config=self.compute_kernel_config)
+        except RuntimeError:
+            return
+        B, N = int(z_d.shape[0]), int(z_d.shape[1])
+        need_pad = _T.sdpa32_rows(N) != N
+        mask_dt = (ttnn.bfloat8_b if _T.lever("dit_mask8") else
+                   ttnn.bfloat16 if (_T.lever("dit_mask_bf16") or (blk0._wormhole and _T.lever("dit_mask16")))
+                   else ttnn.float32)
+        mb_s = None if tok_ones else ttnn.multiply(mask_bias, HEAD_DIM ** 0.5)
+        try:
+            for i0, i1, w_chunk in self._w_z_chunks:
+                zb_c = blk0._lin(z_hat, w_chunk)                        # [B, N, N, 16*(i1-i0)]
+                zb_c = ttnn.to_layout(zb_c, ttnn.ROW_MAJOR_LAYOUT)
+                zb_c = ttnn.permute(zb_c, (0, 3, 1, 2))                 # [B, 16*(i1-i0), N, N]
+                for j, b_idx in enumerate(range(i0, i1)):
+                    zb = ttnn.slice(zb_c, [0, j * N_HEADS, 0, 0], [B, (j + 1) * N_HEADS, N, N])
+                    zb = ttnn.to_layout(zb, ttnn.TILE_LAYOUT)
+                    if mb_s is not None:
+                        zb = ttnn.add_(zb, mb_s)
+                    if need_pad:
+                        if zb.dtype != ttnn.float32:
+                            zb_f = ttnn.typecast(zb, ttnn.float32)
+                            ttnn.deallocate(zb)
+                            zb = zb_f
+                        m = _T.sdpa32_mask(zb)
+                        ttnn.deallocate(zb)
+                        zb = _T.sdpa32_mask_lowp(m)
+                    elif zb.dtype != mask_dt:
+                        zb_t = ttnn.typecast(zb, mask_dt)
+                        ttnn.deallocate(zb)
+                        zb = zb_t
+                    cache[(id(self.blocks[b_idx]), "pair_bias32")] = zb
+                ttnn.deallocate(zb_c)
+        except RuntimeError:
+            for blk in self.blocks:
+                k = (id(blk), "pair_bias32")
+                t = cache.pop(k, None)
+                if t is not None:
+                    ttnn.deallocate(t)
+        finally:
+            ttnn.deallocate(z_hat)
+            if mb_s is not None:
+                ttnn.deallocate(mb_s)
+
     def _blocks_on(self, a_d, s_d, z_d, mask_bias, tmc_d, cache, rows, l1):
         if l1:
             # dit_l1: copies, so the caller's tensors are untouched; ours are freed below.
             a_d, s_d = (ttnn.to_memory_config(x, ttnn.L1_MEMORY_CONFIG) for x in (a_d, s_d))
         x = a_d
         fuse = self.fused(l1)
+        tok_ones = self._tok_ones.get(rows, False)
+        if (cache is not None and self.blocks[0].fuse and fuse and self._w_z_chunks is not None
+                and (id(self.blocks[0]), "pair_bias32") not in cache):
+            self._populate_pair_bias32(z_d, mask_bias, cache, tok_ones)
         s16 = self.shared_s(s_d, fuse)
         for blk in self.blocks:
             x = blk(x, s_d, z_d, mask_bias, tmc_d, cache=cache, s16=s16,
-                    tok_ones=self._tok_ones.get(rows, False), fuse=fuse)
+                    tok_ones=tok_ones, fuse=fuse)
         for t in s16 or ():
             if isinstance(t, ttnn.Tensor):
                 ttnn.deallocate(t)
