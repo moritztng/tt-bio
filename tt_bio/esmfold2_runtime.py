@@ -2103,9 +2103,19 @@ _BH_EXTRA = "+ef2_atom_rope+atom_l1+ef2_keep_mul+ef2_conf_rm"
 # `dit_w8`, `dit_hifi2`) do nothing: A-B-C-C-B-A on qb2 card 1, warm median of 4, AICLK 1325-1350 in-fold,
 # reads 4.614 / 4.654 s with them and 4.588 / 4.597 s without, on the same fold digest `aba4550494980265`.
 # Same bits at the same clock is not a lever, so the set does not name them.
+# Blackhole --fast also enables the BXF-ESMF-2X stack (measured 3.3855 s/fold/chip, 2.055x vs
+# 8x A100 ColabFold-CUDA at 160 W, in-fold AICLK 1300-1350 MHz on cfcb_512 B=6 fold_many;
+# state/bxf/ESMF-2X.md) and drops _BH_LM_KEEP so ESMC-6B takes the fast LM kernels.
 _BH_FAST_EXTRA = ("+ef2_dev_pair_state+ef2_dev_lm_dropout"
                   "+ws_lut2+ws_psilu+trimul_bres_hifi2+trimul_t1b8+trimul_t1b8_il16"
-                  "+ef2_conf_flat+trimul_t2_psig+trimul_sig_lut2")
+                  "+ef2_conf_flat+trimul_t2_psig+trimul_sig_lut2"
+                  "+t1_ln_nogb+trimul_t1_hrr+trimul_t1b8_near+ws_ln_t1l1+trimul_t2_wmc"
+                  "+dit_shoist+dit_shoist_mm+adaln_at+dit_gres+dit_gres_n3+dit_gres_96"
+                  "+dit_w8+dit_hifi2+dit_qkvg_104+dit_qkvf_h2+dit_act_l1_tok+dit_sig_cons"
+                  "+dit_qsplit+dit_sdpa_rd+dit_mmgate+ef2_diff_fuse+ef2_atom_rms_adaln"
+                  "+ef2_fast_edm+ef2_swa_mmgate+ef2_atom_gather_emb+ef2_rope_lofi"
+                  "+trimul_bres_lofi+trimul_t2_lofi+trimul_x8+pair_x8+pair_x8t+ef2_bh_knobs"
+                  "+trimul_t1_lofi+trimul_t1_fgate+ef2_step_rm")
 # Blackhole NORMAL takes none of these, and that is a measured verdict, not an omission. The same group was
 # armed in normal mode and graded on both accuracy sets, 11 complexes x 5 seeds x 5 samples a leg: the
 # 512-token set failed on pose (median same-seed deviation 2.487 A against a 1.859 A bar) and the full set on
@@ -2135,7 +2145,7 @@ def fold_levers(fast: bool) -> str:
         levers = "+".join(n for n in levers.split("+") if n not in drop)
         levers += (_WH_FAST_EXTRA if fast else _WH_NORMAL_EXTRA) + _WH_EXTRA
     else:
-        levers += _BH_LM_KEEP + _BH_EXTRA + (_BH_FAST_EXTRA if fast else "")
+        levers += _BH_EXTRA + (_BH_FAST_EXTRA if fast else _BH_LM_KEEP)
     return levers + _LM_STOCK + spec
 
 
