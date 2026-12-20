@@ -12651,7 +12651,7 @@ class TriangleMultiplication(Module):
             # where the one-pass move back takes x into a bf16 pair, or directly into T2CM under `trimul_t2_xcm8`.
             if (cm_on and batch == 1 and not af2 and not cm16 and lever("trimul_t2_xcm8")
                     and not host_acc and not keep_chunks and out_mc == ttnn.DRAM_MEMORY_CONFIG
-                    and not _ops.taping() and int(self._hidden) % 32 == 0 and g_out_fused is not None
+                    and not ops.taping() and int(self._hidden) % 32 == 0 and g_out_fused is not None
                     and _trimul_tail.t2cm_fit(self.out_p_weight, False, 0, 0, xcm8=True) is None):
                 return True
             return _reblock.back_x8_ok(out_mc, batch) and (batch > 1 or (
