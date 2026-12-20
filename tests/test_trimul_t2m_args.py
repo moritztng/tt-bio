@@ -1,10 +1,10 @@
 """CPU regression test: `fused_tail_ln(..., moved=...)` common runtime arg alignment with T2MCAST.
 
-`reader_moved.cpp` declares 8 buffer common args (bp, bg at 6, 7) and calls
-`weight_mcast::send<8>` / `receive<8>` (mc at 8..13). When `T2_MCAST` gained `(4, 4)`
+`reader_moved.cpp` declares 10 buffer common args (bp, bg at 6, 7; sg, sz at 8, 9) and calls
+`weight_mcast::send<10>` / `receive<10>` (mc at 10..15). When `T2_MCAST` gained `(4, 4)`
 in `f94def1290`, `fused_tail_ln`'s moved branch passed only 6 buffer args before `entry["mc"]`,
 shifting the multicast coordinates two words early and hanging BH and WH chips inside
-`tests/test_trimul_t2m.py`.
+`tests/test_trimul_t2m.py`. `55077f70c7` added `sg` and `sz` at 8, 9 and bumped the offset to 10.
 """
 
 import re
@@ -41,7 +41,7 @@ def test_reader_moved_mcast_offset_matches_fused_tail_ln_r_addrs(monkeypatch):
     src = (Path(__file__).resolve().parents[1] / "tt_bio" / "kernels" / "trimul_tail_res" / "reader_moved.cpp").read_text()
     send_offs = [int(m) for m in re.findall(r"weight_mcast::send<(\d+)>", src)]
     recv_offs = [int(m) for m in re.findall(r"weight_mcast::receive<(\d+)>", src)]
-    assert send_offs == [8] and recv_offs == [8], (send_offs, recv_offs)
+    assert send_offs == [10] and recv_offs == [10], (send_offs, recv_offs)
 
     mc = [10, 20, 30, 40, 120, (10 << 16) | 20]
     pks = [SimpleNamespace(common_runtime_args=[]), SimpleNamespace(common_runtime_args=[])]
@@ -54,6 +54,7 @@ def test_reader_moved_mcast_offset_matches_fused_tail_ln_r_addrs(monkeypatch):
     fake_tt = SimpleNamespace(
         is_wormhole=lambda: False,
         hifi2_allowed=lambda: False,
+        lofi_allowed=lambda: False,
         lever=lambda name: False,
         _l1_bank_bytes=lambda: 1 << 20,
         _MM_BLOCK={(4, 4): (2, 4, 1, 2, 1)},
@@ -80,9 +81,10 @@ def test_reader_moved_mcast_offset_matches_fused_tail_ln_r_addrs(monkeypatch):
     assert out is resid
     r_args = pks[0].common_runtime_args
     w_args = pks[1].common_runtime_args
-    assert len(r_args) == 8 + len(mc), r_args
+    assert len(r_args) == 10 + len(mc), r_args
     assert r_args[:6] == [1002, 1001, 1003, 1003, 1006, 1007], r_args
     assert r_args[6:8] == [1003, 1003], r_args
-    assert r_args[8:] == mc, r_args
+    assert r_args[8:10] == [1004, 1005], r_args
+    assert r_args[10:] == mc, r_args
     assert len(w_args) == 4, w_args
     assert w_args == [1004, 1005, 1005, 1005], w_args

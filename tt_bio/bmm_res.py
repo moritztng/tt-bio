@@ -74,6 +74,7 @@ READ_ROT = True
 FORCE_SPLIT = "auto_l1"
 #: A/B switch for the a-resident, b-column-streamed kernel under `auto_l1` (bit-exact, overlaps b DRAM with FPU).
 RES_A = True
+DRAM_TAIL_SPLIT = 1
 def _parse_whole_ch(v: str) -> bool | int | tuple[int, int]:
     v = v.strip().lower()
     if not v or v in ("0", "false", "no", "off"):

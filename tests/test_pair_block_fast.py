@@ -28,17 +28,21 @@ def test_pair_block_fast_and_lofi_lever_sets(monkeypatch):
         assert name not in T.FAST_LEVERS
         assert name not in TR.NORMAL_LEVERS
         assert name not in TR.FAST_LEVERS
-    for name in ("pair_block_fast", "pair_block_lofi_h2"):
-        assert name not in TR.WH_NORMAL_LEVERS
-        assert name not in TR.WH_FAST_LEVERS
-    assert "pair_block_lofi" in TR.WH_NORMAL_LEVERS
-    assert "pair_block_lofi" in TR.WH_FAST_LEVERS
+    assert "pair_block_fast" not in TR.WH_NORMAL_LEVERS
+    assert "pair_block_fast" not in TR.WH_FAST_LEVERS
+    for name in ("pair_block_lofi", "pair_block_lofi_h2"):
+        assert name in TR.WH_NORMAL_LEVERS
+        assert name in TR.WH_FAST_LEVERS
+        assert name in TR.BH_NORMAL_LEVERS
+        assert name in TR.BH_FAST_LEVERS
     monkeypatch.delenv("TT_BIO_LEVERS", raising=False)
-    monkeypatch.setattr(T, "is_wormhole", lambda: True)
-    for fast in (False, True):
-        monkeypatch.setattr(T, "_FAST_MODE", fast)
-        assert "pair_block_lofi" in TR.mode_levers(training=False)
-        assert "pair_block_lofi" not in TR.mode_levers(training=True)
+    for wh in (True, False):
+        monkeypatch.setattr(T, "is_wormhole", lambda w=wh: w)
+        for fast in (False, True):
+            monkeypatch.setattr(T, "_FAST_MODE", fast)
+            for name in ("pair_block_lofi", "pair_block_lofi_h2"):
+                assert name in TR.mode_levers(training=False)
+                assert name not in TR.mode_levers(training=True)
 
 
 def test_pair_relu_default_defines_unchanged(monkeypatch):

@@ -293,6 +293,20 @@ ALWI void layer_norm_row() {
         }
         reconfig_data_format_srca(cb_in);
         transpose_wh_init_short(cb_in);
+#if defined(T2_XPOSE4)
+        const uint32_t rem = Kt - CP;
+        cb_wait_front(cb_in, rem);
+        for (uint32_t t0 = 0; t0 < rem; t0 += 4) {
+            const uint32_t n = rem - t0 < 4 ? rem - t0 : 4;
+            tile_regs_acquire();
+            for (uint32_t j = 0; j < n; ++j) transpose_wh_tile(cb_in, t0 + j, j);
+            tile_regs_commit();
+            tile_regs_wait();
+            for (uint32_t j = 0; j < n; ++j) pack_tile(j, cb_x);
+            tile_regs_release();
+        }
+        cb_pop_front(cb_in, rem);
+#else
         for (uint32_t t = CP; t < Kt; ++t) {
             cb_wait_front(cb_in, 1);
             tile_regs_acquire();
@@ -303,6 +317,7 @@ ALWI void layer_norm_row() {
             tile_regs_release();
             cb_pop_front(cb_in, 1);
         }
+#endif
         cb_push_back(cb_x, Kt);
     }
     cb_reserve_back(cb_ln, Kt);

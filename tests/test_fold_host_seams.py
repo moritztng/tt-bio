@@ -73,3 +73,19 @@ def test_z_base_upload_passes_a_device_tensor_through(monkeypatch):
     head = object.__new__(ConfidenceHead)
     resident = object()
     assert head.z_base_upload(resident) is resident
+
+
+def test_confidences_uses_pre_dist(monkeypatch):
+    from tt_bio.protenix import Protenix
+    calls = []
+    class _ConfHead:
+        def z_base_upload(self, z): return z
+        def confidence_device_reads(self, s_inputs, s_trunk, z_base_dev, coords, feats, keep_logits):
+            return [hostlane.done({"plddt": 0.5})]
+        def drop_device_resident(self): pass
+    p = _protenix(_ConfHead())
+    monkeypatch.setattr(p, "distogram_logits", lambda z: calls.append(z))
+    pre = torch.ones(4, 4, 2)
+    confs = p._confidences(None, None, hostlane.done(None), hostlane.done("dev"), [None], {},
+                           distogram=True, pre_dist=hostlane.done(pre))
+    assert not calls and torch.equal(confs[0]["distogram"], pre)

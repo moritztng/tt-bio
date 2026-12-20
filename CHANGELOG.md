@@ -29,6 +29,47 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
   every other model and RFD4 training are unchanged.
 
 ### Changed
+- **RFD4-Proteina on Wormhole promotes `pair_block_lofi_h2` into default normal and `--fast` modes**
+  (`rfd4.trunk.WH_NORMAL_LEVERS`, `WH_FAST_LEVERS`, 57 -> 58 levers). Runs the pair transition's fused LayerNorm and
+  pair-bias path at HiFi2 with bf16 temporaries (fp32 `mean`), fused `var+rstd`, in-place `cb_out` aliasing, and
+  minimal srcA/srcB reconfigs by default on Wormhole, while leaving `NORMAL_LEVERS` and `FAST_LEVERS` untouched and
+  keeping `pair_block_lofi_h2` in `TRAIN_DROPS` (Blackhole promotion landed separately in `rfn-bh-pair-ws`). On
+  `.108` at 336 tokens batch 4 (1000 MHz median, min 964-981 MHz, three alternating single-chip ABBA pairs on chip
+  20), `design_s` drops from 51.9457 to 50.9110 s/batch (12.9864 to 12.7278 s/design, -0.2587 s/design, 1.0203x; wall
+  1.0193x; base digest matches `rfn-wh-pair-init` across chips 12 and 20). Multi-shape smokes fire with
+  `lofi_h2 == called` and `other=0` (128 b8, 256 b4, 512 b1, 352 b4 normal and `--fast` bit-exact across compile
+  b1/b4 and measure b4); 204/204 generated CIFs are finite (515,095 atoms). Official `n=32` binder grade passes for
+  whole complex (Rg KS d=0.1250 p=0.9693, paired CA RMSD 1.912 A vs 19.572 A floor, 32/32 under) and binder chain B
+  (Rg KS d=0.1250 p=0.9686, paired CA RMSD 2.127 A vs 17.651 A floor, 32/32 under).
+  ([details](docs/tuning-flags.md#tt_bio_levers)).
+- **RFD4-Proteina on Blackhole promotes `pair_block_lofi_h2` (`BH_PAIR_WS_LEVERS`) into default normal and `--fast`
+  modes** (`rfd4.trunk.BH_NORMAL_LEVERS`, `BH_FAST_LEVERS`, 56 levers total). Runs LayerNorm and pair-bias inside
+  `pair_swiglu_ws` in HiFi2 with bf16 temporaries (mean kept in fp32), fused `var+rstd`, baked `1/C`, in-place
+  `cb_out` aliasing, and minimal srcA/srcB reconfigs. On `qb2` card 2 (`p300c-dev`), alternating ABBA runs vs the
+  55-lever Blackhole base cut `design_s` by +2.61% raw (+2.82% @1350) at 512 b4 (50.931 to 49.638 s, 1.0296x dps,
+  AICLK 1202.5/1200.0 MHz, G2 2.464x @1350 vs B200 `0.3.0` b4 and 2.433x vs b8 est), +1.13% raw (+1.64% @1350) at
+  256 b32 (101.792 to 100.650 s, 1.0431x dps, AICLK 1215.0/1209.0 MHz, G2 2.347x @1350), and +2.17% raw (+1.38%
+  @1350) at 128 b128 (108.912 to 106.601 s, AICLK 1227.5/1237.0 MHz, G2 2.249x @1350; raw `dps` 1.08960 to 1.03839
+  hit host `featurize_s`/`write_s` spikes on `a1`/`b1`/`b2`). At 352 b4 normal and `--fast` match digests
+  (`0588c71ed565`), 512 b16 l2 runs at 0.07639 designs/s (207.896 s, AICLK 1231/1206 MHz), and the 128 b16 binder
+  grade passes (n=64 per arm, Rg KS d=0.0938 p=0.9450, delta +0.0004 A inside 0.6172 A seed floor, 0 non-finite,
+  63/64 vs 64/64 unique). `pair_block_lofi_h2` lives in `TRAIN_DROPS`; Wormhole defaults and R4T training are
+  unchanged.
+  ([details](docs/tuning-flags.md#tt_bio_levers)).
+- **RFD4-Proteina on Blackhole promotes `BH_T1_LEVERS` (`t1_ln_nogb`, `trimul_t1_xn8`, `trimul_t1_wpair`,
+  `trimul_t1_gwrp4`) into default normal and `--fast` modes** (`rfd4.trunk.BH_NORMAL_LEVERS`, `BH_FAST_LEVERS`,
+  55 levers total). `t1_ln_nogb` and `trimul_t1_xn8` free 141,312 B of L1 on Blackhole, unlocking bit-exact
+  `trimul_t1_wpair` and `trimul_t1_gwrp4` inside the 0.85 L1 gate (masked 352 falls back cleanly to `pair4=0`).
+  On `qb2` card 2 (`p300c-dev`), alternating ABBA runs vs the 51-lever Blackhole base cut `design_s` by +9.16% raw
+  (+10.58% @1350) at 512 b4 (55.579 to 50.914 s, AICLK 1209/1194 MHz, G2 2.416x @1350 vs B200 `0.3.0` b4;
+  `nx == nxw == nxwg` bit-exact), +8.67% raw (+9.26% @1350) at 256 b32 (111.672 to 102.760 s, 1.0712x dps,
+  AICLK 1209/1202 MHz, G2 2.312x @1350), and +6.54% raw (+8.79% @1350) at 128 b128 (120.256 to 112.873 s,
+  1.0675x dps, AICLK 1212/1187 MHz, G2 2.214x @1350). At 352 b4 normal and `--fast` match digests
+  (`59dfe289aff4`), 512 b16 l2 runs at 0.07281 designs/s (211.847 s, AICLK 1231/1193 MHz), and the 128 b16 binder
+  grade passes (n=64 per arm, Rg KS d=0.25 p=0.0392, delta -0.0178 A inside 0.6172 A seed floor, 0 non-finite,
+  64/64 unique; 1.0636x dps at AICLK 1273/1281 MHz). All four levers live in `TRAIN_DROPS`; Wormhole defaults and
+  R4T training are unchanged.
+  ([details](docs/tuning-flags.md#tt_bio_levers)).
 - **RFD4-Proteina on Wormhole promotes `rfd4_pair_init` into default normal and `--fast` modes**
   (`rfd4.trunk.WH_NORMAL_LEVERS`, `WH_FAST_LEVERS`). Uses the single-pass on-card initial pair kernel and static
   `PairPalette` table by default on Wormhole, while leaving Blackhole defaults (`BH_NORMAL_LEVERS`,

@@ -24,6 +24,8 @@ with ``a != s``. See ``scripts/of3_atom_transformer_golden.py`` for the golden a
 """
 from __future__ import annotations
 
+import os
+
 import torch
 import ttnn
 
@@ -37,7 +39,13 @@ from .envflags import env_flag
 # Where the superset bias is built. Host by default: the card path builds a bit-exact bias (superset_check.py) yet
 # moves the Wormhole fold digest, unexplained so far (perf/spd_gap_of3/superset_fold_check.py);
 # TT_BIO_OF3_SUPERSET_HOST=0 runs it.
-_SUPERSET_HOST = env_flag("TT_BIO_OF3_SUPERSET_HOST", True)
+_SUPERSET_HOST_ENV = os.environ.get("TT_BIO_OF3_SUPERSET_HOST")
+
+
+def _use_superset_host() -> bool:
+    if _SUPERSET_HOST_ENV is not None:
+        return env_flag("TT_BIO_OF3_SUPERSET_HOST", True)
+    return _T.is_wormhole()
 
 
 def remap_of3_adaln(sd: dict) -> dict:
@@ -112,6 +120,9 @@ class OF3AtomTransformer(Module):
         # atom_k1 (Protenix's lever, same switch): the fp32 linears on k1_linear's program, one K
         # tile per dest pass on Wormhole, same formats.
         self._k1 = _T.lever("atom_k1") and self._act_dtype == ttnn.float32
+        self._ckc_hifi2 = ttnn.WormholeComputeKernelConfig(
+            math_fidelity=ttnn.MathFidelity.HiFi2, math_approx_mode=False,
+            fp32_dest_acc_en=True, packer_l1_acc=True)
 
     #: Key fragments of the three AdaLNs per block, which upload their own weights.
     _ADALN = (".layer_norm_a_q.", ".layer_norm_a_k.", ".conditioned_transition.layer_norm.")
@@ -145,16 +156,22 @@ class OF3AtomTransformer(Module):
             self._wc[(key, transpose)] = v
         return v
 
+    def _lin_ckc(self):
+        if self._act_dtype == ttnn.bfloat16 and (_T.lever("dit_hifi2") or _T.lever("dit_lofi")):
+            return self._ckc_hifi2
+        return self.compute_kernel_config
+
     def _lin(self, x, wkey, bkey=None, activation=None, memory_config=None):
         w = self._w_tt(wkey)
         bias = self._w_tt(bkey, False) if bkey else None
+        ckc = self._lin_ckc()
         # One K tile leaves the program no K blocking to choose: those keep the shared path, and a
         # tape takes ops.linear.
         if self._k1 and int(w.padded_shape[0]) > 32 and not _taping():
             return _T.k1_linear(x, w, bias, dtype=x.dtype, activation=activation,
-                                compute_kernel_config=self.compute_kernel_config)
+                                compute_kernel_config=ckc)
         return ops.linear(x, w, bias=bias, activation=activation, memory_config=memory_config,
-                          compute_kernel_config=self.compute_kernel_config, core_grid=CORE_GRID_MAIN)
+                          compute_kernel_config=ckc, core_grid=CORE_GRID_MAIN)
 
     def _heads(self, x, n_blk, n_seq):
         # x: [S, n_blk, n_seq, 128] -> [S, n_blk, H, n_seq, dh]
@@ -181,7 +198,7 @@ class OF3AtomTransformer(Module):
             xk = ttnn.typecast(xk, self._act_dtype)
         return ttnn.multiply(xk, valid_mask)
 
-    def _invariants(self, s, z, key_block_idxs_tt, valid_mask, nb):
+    def _invariants(self, s, z, key_block_idxs_tt, valid_mask, nb, sup_only=False):
         """Everything in a block that is a pure function of (s, z).
 
         In the sampler rollout ``s`` is the atom conditioning ``cl`` and ``z`` the blocked
@@ -189,48 +206,59 @@ class OF3AtomTransformer(Module):
         rollout instead of once per step. The sampler owns the cache, so a cached tensor
         must never be deallocated by a consumer."""
         nq, nk, H = self.N_QUERY, self.N_KEY, self.N_HEADS
+        B = int(s.shape[0])
         z_ln = ttnn.layer_norm(z, weight=self.ln_z_w, epsilon=1e-5,
                                compute_kernel_config=self.compute_kernel_config)
         z_bias = []
         for b in range(3):
             zb = self._lin(z_ln, f"blocks.{b}.attention_pair_bias.linear_z.weight")
             zb = ttnn.to_layout(zb, ttnn.ROW_MAJOR_LAYOUT)
-            zb = ttnn.permute(ttnn.reshape(zb, (1, nb, nq, nk, H)), (0, 1, 4, 2, 3))
+            zb = ttnn.permute(ttnn.reshape(zb, (B, nb, nq, nk, H)), (0, 1, 4, 2, 3))
             z_bias.append(ttnn.to_layout(zb, ttnn.TILE_LAYOUT))
         ttnn.deallocate(z_ln)
-        # s blocks are fixed across blocks (s = cl does not evolve).
-        s_q = ttnn.to_layout(s, ttnn.ROW_MAJOR_LAYOUT)
-        s_q = ttnn.reshape(s_q, (1, nb, nq, 128))
-        s_q = ttnn.to_layout(s_q, ttnn.TILE_LAYOUT)
-        s_k = self._gather_keys(s, key_block_idxs_tt, valid_mask, nb)
+        if sup_only:
+            s_q, s_k = (), ()
+        else:
+            s_q = ttnn.to_layout(s, ttnn.ROW_MAJOR_LAYOUT)
+            s_q = ttnn.reshape(s_q, (B, nb, nq, 128))
+            s_q = ttnn.to_layout(s_q, ttnn.TILE_LAYOUT)
+            s_k = self._gather_keys(s, key_block_idxs_tt, valid_mask, nb)
         ada_raw = [self._lin(s, f"blocks.{b}.attention_pair_bias.linear_ada_out.weight",
                              f"blocks.{b}.attention_pair_bias.linear_ada_out.bias")
                    for b in range(3)]
         cg_raw = [self._lin(s, f"blocks.{b}.conditioned_transition.linear_g.weight",
                             f"blocks.{b}.conditioned_transition.linear_g.bias")
                   for b in range(3)]
-        # The AdaLN conditioning half reads s_q / s_k / s, all three invariant, so the nine
-        # layer_norm + 2-linear groups are nine tensor pairs per rollout, not per call.
         ada_s = ()          # a cached None would break the sampler free walk
         if _T.ADALN_S_HOIST:
-            ada_s = [(self._sig(self.adaln_q[b].s_terms(s_q)), self._sig(self.adaln_k[b].s_terms(s_k)),
-                      self._sig(self.adaln_t[b].s_terms(s))) for b in range(3)]
+            if sup_only:
+                ada_s = [((), (), self._sig(self.adaln_t[b].s_terms(s))) for b in range(3)]
+            else:
+                ada_s = [(self._sig(self.adaln_q[b].s_terms(s_q)), self._sig(self.adaln_k[b].s_terms(s_k)),
+                          self._sig(self.adaln_t[b].s_terms(s))) for b in range(3)]
         if self._sig_gates():
-            ada_raw = [ttnn.sigmoid(g) for g in ada_raw]
-            cg_raw = [ttnn.sigmoid(g) for g in cg_raw]
+            def _sig_free(t):
+                s_t = ttnn.sigmoid(t)
+                ttnn.deallocate(t)
+                return s_t
+            ada_raw = [_sig_free(g) for g in ada_raw]
+            cg_raw = [_sig_free(g) for g in cg_raw]
         return z_bias, s_q, s_k, ada_raw, cg_raw, ada_s
 
     def _sig_gates(self):
-        """adaln_mod on an fp32 stack: every rollout-invariant gate and AdaLN scale is stored past
-        its sigmoid, so each AdaLN is LN + one addcmul (`_SigTerms`), the attention residual one
-        addcmul and the transition gate a plain multiply: 12 fewer ops and no per-call sigmoid in
-        each of the rollout's 400 atom-transformer calls."""
-        return self._act_dtype == ttnn.float32 and _T.lever("adaln_mod")
+        """adaln_mod: every rollout-invariant gate and AdaLN scale is stored past its sigmoid,
+        so each AdaLN is LN + one addcmul (`_SigTerms`), the attention residual one addcmul and
+        the transition gate a plain multiply: 12 fewer ops and no per-call sigmoid in each of the
+        rollout's 400 atom-transformer calls."""
+        return _T.lever("adaln_mod")
 
     def _gate_add(self, x, o, g):
         """``x + o * sigmoid(g)``, with `g` already past its sigmoid under `_sig_gates`. Frees `o`."""
         if self._sig_gates():
-            out = gated_add(x, o, g)
+            if x.dtype == ttnn.bfloat16 and _T.lever("dit_fuse") and not _taping():
+                out = ttnn.addcmul(x, o, g, value=1.0)
+            else:
+                out = gated_add(x, o, g)
         else:
             o2 = ttnn.multiply(o, g, input_tensor_b_activations=[ttnn.UnaryOpType.SIGMOID])
             out = ttnn.add(x, o2)
@@ -241,7 +269,9 @@ class OF3AtomTransformer(Module):
     def _sig(self, terms):
         if not self._sig_gates():
             return terms
-        return _T._SigTerms((ttnn.sigmoid(terms[0]), terms[1]))
+        s_t = ttnn.sigmoid(terms[0])
+        ttnn.deallocate(terms[0])
+        return _T._SigTerms((s_t, terms[1]))
 
     def _transition(self, x, s, b, ada_s, cg_raw, atom_mask_col, mc=None):
         """AdaLN-conditioned SwiGLU transition with the sigmoid(linear_g(s)) zero gate, residual.
@@ -268,7 +298,7 @@ class OF3AtomTransformer(Module):
     #: and 4 otherwise (`_superset` sizes it), and the frame carries lead zero rows in front and
     #: W - lead - N_QUERY behind. `_attend_superset` reads W off the bias.
 
-    def _superset(self, z_bias, mask_bias, key_block_idxs_tt, s, nb):
+    def _superset(self, z_bias, mask_bias, key_block_idxs_tt, s, nb, kidx_host=None):
         """Per block ``(bias, q_terms, k_terms)`` for the superset attention, or ``()`` when a
         key window is not a contiguous run of atoms inside the superset (then the gathered path
         runs). Built once per rollout (`_superset_host`, or `_superset_device` on the card): the bias of key ``j`` of
@@ -277,7 +307,54 @@ class OF3AtomTransformer(Module):
         mask with the scores. The AdaLN conditioning terms are taken on the per-atom ``s``: the
         query and key rows are now per atom, not per window copy."""
         nq, nk, H, dh = self.N_QUERY, self.N_KEY, self.N_HEADS, self.HEAD_DIM
-        idx = ttnn.to_torch(key_block_idxs_tt).reshape(nb, nk).long()
+        if isinstance(key_block_idxs_tt, (list, tuple)):
+            B = len(key_block_idxs_tt)
+            offs, leads = [], []
+            for k in range(B):
+                src_k = kidx_host[k] if kidx_host is not None else key_block_idxs_tt[k]
+                idx = (src_k if isinstance(src_k, torch.Tensor) else ttnn.to_torch(src_k)).reshape(nb, nk).long()
+                ws = idx[:, 0]
+                off_k = ws - torch.arange(nb) * nq
+                if not torch.equal(idx, ws[:, None] + torch.arange(nk)) or int(off_k.max()) > 0:
+                    return ()
+                offs.append(off_k)
+                leads.append(-(int(off_k.min()) // nq) * nq)
+            lead = max(leads)
+            W = lead + nk
+            same_off = B > 1 and all(torch.equal(o, offs[0]) for o in offs[1:])
+            use_host = _use_superset_host()
+            mb_all = None
+            if same_off and not use_host:
+                mb_all = (mask_bias if isinstance(mask_bias, ttnn.Tensor)
+                          else ttnn.concat(list(mask_bias), dim=0))
+            out = []
+            for b in range(3):
+                if same_off and not use_host:
+                    bias = self._superset_device_batch(z_bias[b], mb_all, offs[0] + lead, W, nb, B)
+                else:
+                    parts = []
+                    for k in range(B):
+                        zb_k = ttnn.slice(z_bias[b], [k, 0, 0, 0, 0], [k + 1, nb, H, nq, nk])
+                        mb_k = mask_bias[k] if isinstance(mask_bias, (list, tuple)) else ttnn.slice(
+                            mask_bias, [k, 0, 0, 0, 0], [k + 1, nb, 1, nq, nk])
+                        bk = (self._superset_host(zb_k, mb_k, offs[k] + lead, W, nb) if use_host
+                              else self._superset_device(zb_k, mb_k, offs[k] + lead, W, nb))
+                        ttnn.deallocate(zb_k)
+                        if not isinstance(mask_bias, (list, tuple)):
+                            ttnn.deallocate(mb_k)
+                        parts.append(bk)
+                    bias = ttnn.concat(parts, dim=0) if B > 1 else parts[0]
+                    if B > 1:
+                        for bk in parts:
+                            ttnn.deallocate(bk)
+                terms = ((self._sig(self.adaln_q[b].s_terms(s)), self._sig(self.adaln_k[b].s_terms(s)))
+                         if _T.ADALN_S_HOIST else ((), ()))
+                out.append((bias, *terms))
+            if mb_all is not None and mb_all is not mask_bias:
+                ttnn.deallocate(mb_all)
+            return out
+        src = kidx_host if kidx_host is not None else key_block_idxs_tt
+        idx = (src if isinstance(src, torch.Tensor) else ttnn.to_torch(src)).reshape(nb, nk).long()
         ws = idx[:, 0]
         off = ws - torch.arange(nb) * nq                 # window start relative to the block
         if not torch.equal(idx, ws[:, None] + torch.arange(nk)) or int(off.max()) > 0:
@@ -287,7 +364,7 @@ class OF3AtomTransformer(Module):
         off = off + lead
         out = []
         for b in range(3):
-            bias = (self._superset_host(z_bias[b], mask_bias, off, W, nb) if _SUPERSET_HOST
+            bias = (self._superset_host(z_bias[b], mask_bias, off, W, nb) if _use_superset_host()
                     else self._superset_device(z_bias[b], mask_bias, off, W, nb))
             terms = ((self._sig(self.adaln_q[b].s_terms(s)), self._sig(self.adaln_k[b].s_terms(s)))
                      if _T.ADALN_S_HOIST else ((), ()))   # () not None: the cache free walks it
@@ -340,6 +417,36 @@ class OF3AtomTransformer(Module):
         full = ttnn.to_layout(ttnn.reshape(full, (1, H * nb, nq, W)), ttnn.TILE_LAYOUT)
         return ttnn.typecast(full, self._act_dtype) if self._act_dtype != f32 else full
 
+    def _superset_device_batch(self, zb, mb_all, off, W, nb, B):
+        """Batched `_superset_device` for B folds sharing window offsets `off`: one device pass
+        on `[B, nb, H, nq, nk] -> [B, H * nb, nq, W]` (bit-exact to looping k=0..B-1)."""
+        nq, nk, H, dh = self.N_QUERY, self.N_KEY, self.N_HEADS, self.HEAD_DIM
+        dev, f32, RM = self.device, ttnn.float32, ttnn.ROW_MAJOR_LAYOUT
+        fill = float(torch.tensor(-1e4, dtype=torch.float32) * dh ** 0.5)
+        x = ttnn.multiply(ttnn.clamp(ttnn.typecast(ttnn.reshape(zb, (B, nb, H, nq, nk)), f32),
+                                     min=-1e4, max=3e38), dh ** 0.5)
+        m = ttnn.repeat(ttnn.typecast(ttnn.reshape(mb_all, (B, nb, 1, nq, nk)), f32), (1, 1, H, 1, 1))
+        x = ttnn.where(m, fill, x)
+        ttnn.deallocate(m)
+        x = ttnn.reshape(ttnn.permute(ttnn.to_layout(x, RM), (0, 2, 1, 3, 4)), (B * H, nb, nq, nk))
+        offs = off.tolist()
+        runs, i0 = [], 0
+        for i in range(1, nb + 1):
+            if i == nb or offs[i] != offs[i0]:
+                runs.append((i0, i, offs[i0])); i0 = i
+        parts = []
+        for i0, i1, o in runs:
+            seg = [ttnn.slice(x, (0, i0, 0, 0), (B * H, i1, nq, nk))]
+            if o:
+                seg.insert(0, ttnn.full((B * H, i1 - i0, nq, o), fill, dtype=f32, layout=RM, device=dev))
+            if W - o - nk:
+                seg.append(ttnn.full((B * H, i1 - i0, nq, W - o - nk), fill, dtype=f32, layout=RM, device=dev))
+            parts.append(ttnn.concat(seg, dim=3) if len(seg) > 1 else seg[0])
+        ttnn.deallocate(x)
+        full = ttnn.concat(parts, dim=1) if len(parts) > 1 else parts[0]
+        full = ttnn.to_layout(ttnn.reshape(full, (B, H * nb, nq, W)), ttnn.TILE_LAYOUT)
+        return ttnn.typecast(full, self._act_dtype) if self._act_dtype != f32 else full
+
     def _attend_superset(self, a_qn, a_kn, apb, sup_b, NP, nb, mc=None):
         """softmax(q k^T * scale + bias) v over the superset window, one SDPA program.
 
@@ -382,7 +489,7 @@ class OF3AtomTransformer(Module):
         return ttnn.reshape(o, (S, NP, H * dh))
 
     def __call__(self, a, s, z, atom_mask_col, key_block_idxs_tt, valid_mask,
-                 mask_bias, n_atom, NP, nb, cache=None):
+                 mask_bias, n_atom, NP, nb, cache=None, kidx_host=None):
         """a: [S, NP, 128] device, S noised samples at once (padded to a multiple of N_QUERY;
         a_init = cl when rl=None); s: [1, NP, 128]; z: [1, nb, N_QUERY, N_KEY, 16] device
         (blocked pair = plm);
@@ -397,15 +504,16 @@ class OF3AtomTransformer(Module):
         scale = self.HEAD_DIM ** -0.5
         nq, nk, H, dh = self.N_QUERY, self.N_KEY, self.N_HEADS, self.HEAD_DIM
 
+        _sup_only = isinstance(key_block_idxs_tt, (list, tuple))
         z_bias, s_q, s_k, ada_raw, cg_raw, ada_s = _cached(
             cache, (id(self), "block_invariants"),
-            lambda: self._invariants(s, z, key_block_idxs_tt, valid_mask, nb))
+            lambda: self._invariants(s, z, key_block_idxs_tt, valid_mask, nb, sup_only=_sup_only))
 
         S = a.shape[0]
         # The superset bias is built on the host, so a taped (training) forward keeps the
         # gathered path, whose pair bias stays on the tape.
         sup = (_cached(cache, (id(self), "superset"),
-                       lambda: self._superset(z_bias, mask_bias, key_block_idxs_tt, s, nb))
+                       lambda: self._superset(z_bias, mask_bias, key_block_idxs_tt, s, nb, kidx_host=kidx_host))
                if self._sdpa32 and not _taping() else ())
         kidx = key_block_idxs_tt if S == 1 or sup else _cached(
             cache, (id(self), "key_idx", S),
@@ -475,7 +583,8 @@ class OF3AtomTransformer(Module):
             _free_cached(sup)
             for t in (*z_bias, s_q, s_k, *ada_raw, *cg_raw,
                       *(v for g in ada_s for pair in g for v in pair)):
-                ttnn.deallocate(t)
+                if isinstance(t, ttnn.Tensor):
+                    ttnn.deallocate(t)
             if kidx is not key_block_idxs_tt:
                 ttnn.deallocate(kidx)
 
@@ -485,6 +594,8 @@ class OF3AtomTransformer(Module):
             x, x_l1 = ttnn.to_memory_config(x, ttnn.DRAM_MEMORY_CONFIG), x
             if x_l1 is not x:
                 ttnn.deallocate(x_l1)
+        if n_atom == NP:
+            return x
         x = ttnn.to_layout(x, ttnn.ROW_MAJOR_LAYOUT)
         x = ttnn.slice(x, [0, 0, 0], [S, n_atom, 128])
         return ttnn.to_layout(x, ttnn.TILE_LAYOUT)

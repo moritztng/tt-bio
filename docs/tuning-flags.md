@@ -810,7 +810,7 @@ model: ESMFold2 CA-lDDT -0.0009 [-0.0051, +0.0019], ESMFold2-Fast -0.0014 [-0.00
 0.54 A and 0.58 A against 1.85 A and 1.64 A between seeds. At 512 residues on p150a it takes 1.68 s off ESMFold2 and
 0.96 s off ESMFold2-Fast, 2.3 s off ESMFold2-Fast at 1024.
 
-Blackhole `--fast` adds a further ten-lever group (`_BH_FAST_EXTRA`) that normal mode does not take: the
+Blackhole `--fast` starts with a ten-lever group (`_BH_FAST_EXTRA`) that normal mode does not take: the
 pair SwiGLU sigmoid from a 3-segment lookup and its silu on the packer thread (`ws_lut2`, `ws_psilu`),
 the HiFi2 triangle-multiplication einsum and bfp8 T1 gather (`trimul_bres_hifi2`, `trimul_t1b8`,
 `trimul_t1b8_il16`), T2 packer-thread sigmoid and LUT2 gate sigmoid (`trimul_t2_psig`, `trimul_sig_lut2`),
@@ -826,6 +826,23 @@ Normal mode does not take this group: the Blackhole fast group failed the normal
 (512-token pose median 2.487 A against 1.859 A; full-set pLDDT -0.0089, CI [-0.0130, -0.0049], bar 0.005),
 and two repair subsets failed four more legs. The fast bar is a flat 0.03 on pLDDT while the normal bar is
 0.005 with a CI test, so the same perturbation clears one and not the other.
+
+On top of those ten levers, Blackhole `--fast` enables the `BXF-ESMF-2X` stack in `_BH_FAST_EXTRA`
+(dropping `_BH_LM_KEEP` only in `--fast`, leaving Blackhole normal mode unchanged): trimul L1/bfp8/lofi
+and `t1_ln_nogb`/`trimul_t1_fgate`/`ws_ln_t1l1`, DiT fused kernels (`dit_shoist`, `dit_gres_96`,
+`dit_qkvg_104`, `dit_sdpa_rd`, `dit_mmgate`, `adaln_at`), and the ESMFold2 device fast stack
+(`ef2_bh_knobs`, `ef2_diff_fuse`, `ef2_atom_rms_adaln`, `ef2_fast_edm`, `ef2_swa_mmgate`,
+`ef2_atom_gather_emb`, `ef2_rope_lofi`, `ef2_step_rm`, `pair_x8`, `pair_x8t`, `trimul_x8`).
+On Blackhole Galaxy (160 W, in-fold AICLK 1350 MHz median / 1306 MHz min, `cfcb_512`, 3 recycles,
+200 steps, 1 sample, default `TT_BIO_LEVERS` unset, `origin/main` `23d2d7eb3`), `fold_many` at
+`B=6, workers=2` runs in `3.4614 s/fold/chip` (`2.01x` vs 8x A100 ColabFold-CUDA at `1.7396 s`,
+`33,280` vs `16,560 folds/h`), and `B=1` runs in `3.6790 s/fold` (`1.89x`). Graded against the
+previous Blackhole `--fast` default on 55 paired folds per set (`0` failed/non-finite), both sets pass
+the fast bar: 512-token set pLDDT `-0.0006 [-0.0033, +0.0020]`, DockQ `-0.0207 [-0.0628, +0.0199]`,
+CA-lDDT `-0.0050 [-0.0102, -0.0014]`, pose median `2.135 A` vs `2.957 A` floor, reproducible subset
+`0.287 A`; full-length set pLDDT `+0.0014 [-0.0028, +0.0065]`, DockQ `-0.0134 [-0.0331, +0.0038]`,
+CA-lDDT `-0.0004 [-0.0061, +0.0052]`, pose median `1.254 A` vs `1.301 A` floor, reproducible subset
+`0.303 A`. An 8-leg size sweep passes `--fast` and `--normal` at 256, 768, 1088 and 1536 tokens.
 
 **Accuracy: moves, inside the fast bar.** On 11 complexes x 4 seeds on Blackhole, ESMFold2-Fast
 `--fast` against the same mode without the stack: CA-lDDT -0.0000 [-0.0003, +0.0002], TM-score
@@ -1324,6 +1341,54 @@ designs/s, AICLK 1206-1225 MHz), 1.3055x at 256 b32 (0.22207 to 0.28990 designs/
 passes (n=64 per arm, Rg KS d=0.2344 p=0.0600, delta +0.0162 A vs 0.6172 A seed floor, zero non-finite coords),
 and 512 b4 CIFs pass parity (`rg_delta` -0.1609 A, zero outliers or non-finite coords). All promoted levers
 either live in `TRAIN_DROPS` or are gated by `not ops.taping()`, so training numerics do not move.
+
+On Blackhole, both normal and `--fast` modes also enable the four T1 levers (`rfd4.trunk.BH_T1_LEVERS`):
+`t1_ln_nogb`, `trimul_t1_xn8`, `trimul_t1_wpair`, and `trimul_t1_gwrp4` (55 levers total in `BH_NORMAL_LEVERS`
+and `BH_FAST_LEVERS`). `t1_ln_nogb` and `trimul_t1_xn8` free 141,312 B of L1 on Blackhole, letting `trimul_t1_wpair`
+(`T1_WPAIR=2`, bit-exact) and `trimul_t1_gwrp4` (`T1_GATH_WR=2` + `T1_PAIR4=1`, bit-exact) fit inside the 0.85 L1
+gate (`1204736 <= 1242496 B` unmasked; masked 352 falls back cleanly to `wpair=2, pair4=0` at `1230336 B`). On `qb2`
+card 2 (`p300c-dev`), alternating ABBA runs vs the 51-lever Blackhole base cut `design_s` from 55.579 to 50.914 s at
+512 b4 (+9.16% raw, +10.58% @1350, AICLK 1209/1194 MHz; `nx == nxw == nxwg` bit-exact), 111.672 to 102.760 s at
+256 b32 (+8.67% raw, +9.26% @1350, dps 0.27997 to 0.29990, 1.0712x, AICLK 1209/1202 MHz), and 120.256 to 112.873 s
+at 128 b128 (+6.54% raw, +8.79% @1350, dps 1.03497 to 1.10481, 1.0675x, AICLK 1212/1187 MHz; brief `b` dips to
+1006/800 MHz). At 352 b4, normal (25.165 s @1225 MHz) and `--fast` (24.969 s @1237 MHz) share one digest
+(`59dfe289aff4`), and 512 b16 l2 runs at 0.07281 designs/s (211.847 s, AICLK 1231/1193 MHz). The 128 b16 binder grade
+passes (n=64 per arm, Rg KS d=0.25 p=0.0392, delta -0.0178 A vs 0.6172 A seed floor, inside floor; bond/clash p=1.0,
+zero non-finite coords, 64/64 unique; grade mean 0.94547 to 1.00563 designs/s, 1.0636x at AICLK 1273/1281 MHz).
+512 b4 (`rg_delta` +0.0404 A), 256 b32 (`+0.1041 A`), and 128 b128 (`+0.0004 A`) CIFs pass with zero non-finite coords.
+All four levers live in `TRAIN_DROPS`, so R4T training is unchanged.
+
+On Blackhole, both normal and `--fast` modes also enable `pair_block_lofi_h2` (`rfd4.trunk.BH_PAIR_WS_LEVERS`,
+56 levers total in `BH_NORMAL_LEVERS` and `BH_FAST_LEVERS`). It runs LayerNorm and pair-bias inside `pair_swiglu_ws`
+in HiFi2 with bf16 temporaries (mean kept in fp32), fused `var+rstd`, baked `1/C`, in-place `cb_out` aliasing, and
+minimal srcA/srcB reconfigs. On `qb2` card 2 (`p300c-dev`), alternating ABBA runs vs the 55-lever Blackhole base
+cut `design_s` from 50.931 to 49.638 s at 512 b4 (+2.61% raw, +2.82% @1350, dps 0.07744 to 0.07974, 1.0296x,
+AICLK 1202.5/1200.0 MHz, G2 2.464x @1350 vs B200 `0.3.0` b4 and 2.433x vs b8 est), 101.792 to 100.650 s at
+256 b32 (+1.13% raw, +1.64% @1350, dps 0.30105 to 0.31402, 1.0431x, AICLK 1215.0/1209.0 MHz, G2 2.347x @1350),
+and 108.912 to 106.601 s at 128 b128 (+2.17% raw, +1.38% @1350, AICLK 1227.5/1237.0 MHz, G2 2.061x design /
+2.249x @1350; raw `dps` 1.08960 to 1.03839 was hit by host `featurize_s`/`write_s` spikes of 6.5-14.0 s and
+7.3-10.2 s on `a1`/`b1`/`b2`). At 352 b4, normal (24.527 s @1237 MHz) and `--fast` (24.552 s @1225 MHz) share
+digest `0588c71ed565`, and 512 b16 l2 runs at 0.07639 designs/s (207.896 s, AICLK 1231/1206 MHz, G2 2.077x wall /
+2.294x @1350). The 128 b16 binder grade passes (n=64 per arm, Rg KS d=0.0938 p=0.9450, delta +0.0004 A inside
+0.6172 A seed floor, bond/clash p=1.0, zero non-finite coords, 63/64 vs 64/64 unique; clean seeds 1000/1100 run
+15.415 to 15.142 s, +1.80%; seed 1110b took 13.23 foreign cores). All 6 checked CIF directories pass finiteness
+and bond checks (`512 b4` `rg_delta` -0.0719 A). `pair_block_lofi_h2` lives in `TRAIN_DROPS`, so R4T training is
+unchanged.
+
+Default on for RFD4 on Wormhole (normal and `--fast`, `WH_NORMAL_LEVERS` / `WH_FAST_LEVERS`): `pair_block_lofi_h2` runs
+the pair transition's fused LayerNorm and pair-bias path at HiFi2 with bf16 temporaries (keeping `mean` in fp32),
+fused `var+rstd`, in-place `cb_out` aliasing, and minimal srcA/srcB reconfigs on top of `pair_block_lofi`. `NORMAL_LEVERS`
+and `FAST_LEVERS` remain untouched, and `pair_block_lofi_h2` stays in `TRAIN_DROPS` so R4T training is unchanged.
+On `.108` at 336 tokens batch 4 (1000 MHz median, min 964-981 MHz, three alternating single-chip ABBA pairs on chip
+20), `design_s` drops from 51.9457 to 50.9110 s/batch (12.9864 to 12.7278 s/design, -0.2587 s/design, 1.0203x; wall
+1.0193x; base digest matches `rfn-wh-pair-init` across chips 12 and 20). Multi-shape smokes fire with
+`lofi_h2 == called` and `other=0` at 128 b8 (2.1501 s/design), 256 b4 (7.8548 s/design), 512 b1 (33.5390 s/design),
+and 352 b4 normal/`--fast` (12.6412 / 12.6385 s/design, bit-exact digests across compile b1/b4 and measure b4);
+204/204 generated CIFs are finite (515,095 atoms). Official `n=32` binder grade passes: whole complex Rg KS d=0.1250
+p=0.9693 (21.3357 vs 20.9758 A, delta +0.3599 A inside 0.6172 A seed floor, paired CA RMSD median 1.912 A vs 19.572 A
+floor, 32/32 under), binder chain B Rg KS d=0.1250 p=0.9686 (17.2765 vs 17.1207 A, delta +0.1558 A inside 0.6172 A
+seed floor, paired CA RMSD median 2.127 A vs 17.651 A floor, 32/32 under), zero clash or bond outliers, zero non-finite
+coords, and 32/32 unique sequences per arm.
 
 Default on for RFD4 on Wormhole (normal and `--fast`, `WH_NORMAL_LEVERS` / `WH_FAST_LEVERS`): `rfd4_pair_init` runs
 the single-pass on-card initial pair kernel with a static `PairPalette` table (eliminating the per-step host bin
