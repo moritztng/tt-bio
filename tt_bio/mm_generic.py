@@ -156,6 +156,22 @@ def remember_bound(entry, addrs, pd):
         _BOUND.popitem(last=False)
 
 
+def descriptor(entry):
+    """Return `entry`'s cached `(pd, pd_kernels)` tuple, constructing the `ProgramDescriptor` once."""
+    pk = entry.get("pd_k")
+    if pk is None:
+        pd = ttnn.ProgramDescriptor(
+            kernels=entry["kernels"],
+            semaphores=entry.get("sems", []),
+            cbs=entry["cbs"],
+        )
+        ks = getattr(pd, "kernels", None)
+        if ks is None:
+            return pd, entry["kernels"]
+        pk = entry["pd_k"] = (pd, list(ks))
+    return pk
+
+
 def ttnn_cpp_root():
     """The directory holding ttnn's C++ ``cpp/`` tree, whichever way ttnn was installed.
 
