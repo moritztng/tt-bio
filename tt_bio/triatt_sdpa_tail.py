@@ -636,12 +636,12 @@ def sdpa_tail(q, k, v, mask, g, wo, z_in, z_out, scale: float,
     if e is None:
         STATS[1] += 1
         return None
+    dev = q.device()
     addrs = (q.buffer_address(), k.buffer_address(), v.buffer_address(), mask.buffer_address(),
              wo.buffer_address(), g.buffer_address(), z_in.buffer_address(), z_out.buffer_address())
-    if addrs != e["addrs"]:
-        pd = MG.bound_descriptor(e, addrs)
-        if pd is None:
-            MG.remember_bound(e, e["addrs"], e["pd"])
+    mpd = MG.bound_mpd(e, dev, addrs)
+    if mpd is None:
+        if addrs != e["addrs"]:
             rr, wr = e["rt"]
             q_a, k_a, v_a, m_a, wo_a, g_a, zin_a, zout_a = addrs
             zt_split = e.get("zt_split", False)
@@ -655,11 +655,9 @@ def sdpa_tail(q, k, v, mask, g, wo, z_in, z_out, scale: float,
             e["kernels"][1].runtime_args = wr
             e["pd"] = ttnn.ProgramDescriptor(kernels=e["kernels"], semaphores=e["semaphores"],
                                              cbs=e["cbs"])
-            MG.remember_bound(e, addrs, e["pd"])
-        else:
-            e["pd"] = pd
-        e["addrs"] = addrs
+            e["addrs"] = addrs
+        mpd = MG.remember_bound_mpd(e, dev, addrs, e["pd"])
 
-    ttnn.generic_op([q, k, v, mask, g, wo, z_in, z_out], e["pd"])
+    ttnn.generic_op([q, k, v, mask, g, wo, z_in, z_out], mpd)
     STATS[0] += 1
     return z_out

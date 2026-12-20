@@ -1357,14 +1357,21 @@ class Host:
 
     def probe_card(self, card) -> str | None:
         """Why `card` cannot open and dispatch a program, or None when it can. A probe that never
-        got the card's flock, or never started, says nothing about the card and reads as None."""
+        got the card's flock, never started, or skipped a booked/busy card says nothing about the
+        card and reads as None."""
         env = {"PYTHONPATH": self.tree, "TT_VISIBLE_DEVICES": str(card), **self.cfg.get("env", {})}
-        body = (f"echo CARD_PROBE_START; env {' '.join(f'{k}={shlex.quote(v)}' for k, v in env.items())} "
+        book = self.cfg.get("book")
+        pre = (f"h=$(python3 {shlex.quote(book)} active {card} 2>/dev/null) && [ -n \"$h\" ] && exit 0; "
+               if book else "")
+        in_lock = (f"h=$(python3 {shlex.quote(book)} active {card} 2>/dev/null || true); "
+                   f"[ -n \"$h\" ] && [ \"$h\" != held:unbooked ] && exit 0; "
+                   if book else "")
+        body = (f"{in_lock}echo CARD_PROBE_START; env {' '.join(f'{k}={shlex.quote(v)}' for k, v in env.items())} "
                 f"timeout -s KILL {CARD_PROBE_S} {self.python('parity')} -c {shlex.quote(CARD_PROBE)} 2>&1 "
                 f"| grep -v -e '| DEBUG' -e '^Config{{' | tail -n 12")
         lock = self.cfg.get("lock")
         lock = f"flock -w {CARD_PROBE_LOCK_S} {shlex.quote(lock.format(card=card))} " if lock else ""
-        r = self.ssh(f"cd {self.tree} && {lock}bash -c {shlex.quote(body)}",
+        r = self.ssh(f"cd {self.tree} && {pre}{lock}bash -c {shlex.quote(body)}",
                      capture_output=True, timeout=CARD_PROBE_LOCK_S + CARD_PROBE_S + 120)
         out = r.stdout or ""
         if "CARD_PROBE_START" not in out or "CARD_HEALTHY" in out:

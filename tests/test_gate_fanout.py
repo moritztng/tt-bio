@@ -1650,6 +1650,18 @@ def test_the_card_probe_reads_dead_only_when_it_ran_and_did_not_dispatch(tmp_pat
     host.ssh = lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, next(outs), "")
     assert host.card_dead(1) is None              # a failed leg's workers let go: not dead
 
+    # With a booker configured, probe_card checks `book.py active <card>` both before flock and inside it
+    # (ignoring bare held:unbooked inside flock, because the probe itself holds the flock by then).
+    booked = gf.Host("qb1", {"arch": "bh", "card_type": "p150a", "root": str(tmp_path),
+                              "lock": "/tmp/card{card}.lock", "book": "perf/spd/book.py"}, "f" * 40)
+    bseen = []
+    booked.ssh = lambda cmd, **kw: (bseen.append(cmd), subprocess.CompletedProcess(cmd, 0, "", ""))[1]
+    assert booked.card_dead(1) is None
+    assert len(bseen) == 1
+    assert "python3 perf/spd/book.py active 1" in bseen[0]
+    assert '!= held:unbooked' in bseen[0]
+    assert bseen[0].index("active 1") < bseen[0].index("flock -w") < bseen[0].index("CARD_PROBE_START")
+
 
 SHARED = [256, 512, 640, 768, 896, 1024]
 RUNGS = {"p150a": {"boltz2": SHARED + [1152, 1280, 1408, 1536], "rf3": SHARED + [1088, 1152, 1280, 1408, 1536]},

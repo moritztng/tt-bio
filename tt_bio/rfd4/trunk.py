@@ -1911,8 +1911,10 @@ WH_TOKEN_LEVERS = frozenset({"tok_exact_clean", "tok_qkvg_packed", "tok_attn_mas
 #: PASS at n=32 (Rg KS d 0.094 p 0.999, CA bond outliers and clashes identical at 0, no non-finite coordinate,
 #: CA RMSD median 5.03 A against a 27.19 A seed floor, 32/32 under). T1 itself goes 5.44 -> 5.08 s a design.
 #: Against float64 the stack is 0.0228 rel RMS on T1's own outputs where HiFi2 base is 0.0156; `t1_ln_nogb` alone
-#: is better than base (0.0130) because the fold happens in float64.
-WH_T1_LEVERS = frozenset({"trimul_t1_lofi", "t1_ln_nogb", "trimul_t1_xn8"})
+#: is better than base (0.0130) because the fold happens in float64. `trimul_t1_wpair` (`T1_WPAIR=2`) replaces T1's
+#: gather staging buffers with a pair-combined mantissa hold (gated by the L1 budget so `bfp8` 336/352 runs it and
+#: `bf16` falls back): 336 b4 -0.440 s a design (1.030x, same-chip ABBA, 28/28 design digests bit-identical).
+WH_T1_LEVERS = frozenset({"trimul_t1_lofi", "t1_ln_nogb", "trimul_t1_xn8", "trimul_t1_wpair"})
 #: Wormhole `--fast` adds `mask_at_mix_z8` and leaves `pair_bias_fuse` out (ungraded under Wormhole `--fast`). At the gapboard shape (336 tokens in the 352 bucket, thinking_medium, b1)
 #: it is -1.31 / -1.46 s on a 28.56 s design (-4.9 %), WH paired A/B on one Galaxy chip at AICLK 1000, two rounds of
 #: 6 per arm. Grade at that shape, 12 paired seeds: designed-chain CA RMSD median 6.73 A against a 28.51 A seed floor,
@@ -1986,7 +1988,8 @@ WH_NORMAL_LEVERS = (NORMAL_LEVERS | {"trimul_t1_stats", "trimul_t1_fgmask", "tri
 RECYCLE_SERVE = ""
 
 TRAIN_DROPS = frozenset({"dit_sigf32", "pair_bf16z", "tok_recycle_mm", "tok_w8", "transition_b8",
-                         "pair_block_fast", "pair_block_lofi", "trimul_t1_lofi", "t1_ln_nogb", "trimul_t1_xn8"})
+                         "pair_block_fast", "pair_block_lofi", "trimul_t1_lofi", "t1_ln_nogb", "trimul_t1_xn8",
+                         "trimul_t1_wpair"})
 
 
 def mode_levers(training: bool = False) -> frozenset:

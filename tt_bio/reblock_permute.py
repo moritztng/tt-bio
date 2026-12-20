@@ -486,8 +486,7 @@ def eligible(x, memory_config, taped_ok: bool = False) -> bool:
     The channel count is deliberately not part of the window: the kernel handles any ``C`` that is a
     multiple of 32, because the trunk's own chunk width depends on the compute grid.
     """
-    from . import ops
-    if ops.declines_under_tape("reblock_permute", x) and not (taped_ok and TAPED_MOVE):
+    if _ops.declines_under_tape("reblock_permute", x) and not (taped_ok and TAPED_MOVE):
         # A DIRECT caller under a tape gets no node for this `generic_op`, so it has to keep
         # the stock permute the tape can follow. `taped_ok` is the tape itself asking, and for
         # these two moves the tape can follow the kernel: the move is a pure index reordering
@@ -750,24 +749,34 @@ def reblock_permute_back(x, memory_config=None, device=None, out=None, c_off=0):
     sample batch) is served by `permute_back_pk` only; `eligible_back` admits it only where that runs.
     """
     device = device or x.device()
-    mc = memory_config or x.memory_config()
-    B, C, N = int(x.shape[0]), int(x.shape[1]), int(x.shape[2])
+    x_mc = x.memory_config()
+    mc = memory_config or x_mc
+    xs = [int(d) for d in x.shape]
+    B, C, N = xs[0], xs[1], xs[2]
     if out is None:
         out = ttnn.allocate_tensor_on_device(
             ttnn.Shape([B, N, N, C]), _DTYPE, ttnn.TILE_LAYOUT, device, mc
         )
-    c_out = int(out.shape[-1])
-    assert c_off % TILE_W == 0 and c_off + C <= c_out and [int(out.shape[i]) for i in range(3)] == [B, N, N], (
+        out_mc = mc
+        os_ = [B, N, N, C]
+    else:
+        out_mc = out.memory_config()
+        os_ = [int(d) for d in out.shape]
+    c_out = os_[-1]
+    assert c_off % TILE_W == 0 and c_off + C <= c_out and os_[:3] == [B, N, N], (
         "reblock_permute_back: the channel slice must be tile-aligned and inside `out`",
-        C, c_off, [int(d) for d in out.shape])
-    if _pbpk() and (x.memory_config().memory_layout == out.memory_config().memory_layout
-                    == ttnn.TensorMemoryLayout.INTERLEAVED):
+        C, c_off, os_)
+    if _pbpk() and (x_mc.memory_layout == out_mc.memory_layout == ttnn.TensorMemoryLayout.INTERLEAVED):
         _pk = _pk_mod()
-        if _pk.ok(x, out, c_off):
+        if (len(xs) == 4 and len(os_) == 4 and xs[0] == os_[0] >= 1 and xs[2] == xs[3] == os_[1] == os_[2]
+                and xs[2] % TILE_W == 0 and xs[1] % TILE_W == 0 and c_off % TILE_W == 0 and c_off + xs[1] <= os_[3]
+                and os_[3] % TILE_W == 0 and out.dtype in (ttnn.bfloat16, ttnn.bfloat8_b)
+                and x.dtype in (ttnn.bfloat16, ttnn.bfloat8_b)
+                and x.layout == out.layout == ttnn.TILE_LAYOUT):
             STATS_BACK[0] += 1
             STATS_PBPK[0] += 1
-            return _pk.permute_back_pk(x, out, tuple(_tt_mod().COMPUTE_GRID_MAIN), c_off=c_off)
-    assert B == 1, ("reblock_permute_back: a batch needs permute_back_pk", [int(d) for d in x.shape])
+            return _pk._launch_pk(x, out, tuple(_tt_mod().COMPUTE_GRID_MAIN), c_off, xs, os_, x_mc, out_mc)
+    assert B == 1, ("reblock_permute_back: a batch needs permute_back_pk", xs)
     entry = _prepare_back(x, out, device)
     src, dst = x.buffer_address(), out.buffer_address()
     wargs = [dst, c_out // TILE_W, c_off // TILE_W, src]
@@ -846,8 +855,7 @@ def eligible_back(x, memory_config, taped_ok: bool = False, into: bool = False) 
         # A sample batch, under RFD4's `pair_batch` only. permute_back_pk is the one kernel that takes it, and the
         # alternative is the two transposes over the whole batch, not a stock permute, so the batch-1 window below does not
         # apply. b16 at 128: 3.69 + 0.69 ms a move for the transposes (state/rfd4/bets/b128.md).
-        from .tenstorrent import lever
-        if not (lever("pair_batch") and _pbpk() and memory_config.buffer_type == ttnn.BufferType.DRAM
+        if not (_tt_mod().lever("pair_batch") and _pbpk() and memory_config.buffer_type == ttnn.BufferType.DRAM
                 and (x.dtype == _DTYPE or x.dtype == ttnn.bfloat8_b and back_x8_ok(memory_config))
                 and x.layout == ttnn.TILE_LAYOUT
                 and x.memory_config().memory_layout == memory_config.memory_layout
@@ -1153,8 +1161,7 @@ def eligible_gated(xw, slice_c, memory_config) -> bool:
     split. On top of it the wide input must actually be the four-way fused projection, and the
     slice width must be a whole number of tiles, because the reader addresses slices in tile units.
     """
-    from . import ops
-    if ops.declines_under_tape("reblock_permute_gated"):
+    if _ops.declines_under_tape("reblock_permute_gated"):
         # No tape entry installed. This one is not just a permutation -- it slices a four-way
         # fused projection and folds `p * sigmoid(g)` into the move -- so its VJP is the gate's
         # as well as the permutation's: `taped_ttnn._k_reblock_permute_gated`, with the fused

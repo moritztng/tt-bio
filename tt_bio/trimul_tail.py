@@ -65,10 +65,47 @@ def set_epi(v: int) -> int:
     return prev
 
 
+_TT_MOD = None
+_OPS_MOD = None
+_TQ_MOD = None
+_ALLOC_REFUSAL = None
+
+
+def _tt():
+    global _TT_MOD
+    if _TT_MOD is None:
+        from . import tenstorrent as _m
+        _TT_MOD = _m
+    return _TT_MOD
+
+
+def _ops():
+    global _OPS_MOD
+    if _OPS_MOD is None:
+        from . import ops as _m
+        _OPS_MOD = _m
+    return _OPS_MOD
+
+
+def _tq():
+    global _TQ_MOD
+    if _TQ_MOD is None:
+        from . import triatt_qkv as _m
+        _TQ_MOD = _m
+    return _TQ_MOD
+
+
+def _is_alloc_refusal(exc):
+    global _ALLOC_REFUSAL
+    if _ALLOC_REFUSAL is None:
+        from .size_limits import is_alloc_refusal as _f
+        _ALLOC_REFUSAL = _f
+    return _ALLOC_REFUSAL(exc)
+
+
 def _epi() -> int:
     """EPI, or 2 under Protenix's `trimul_tail` precision lever."""
-    from .tenstorrent import lever
-    return EPI or (2 if lever("trimul_tail") else 0)
+    return EPI or (2 if _tt().lever("trimul_tail") else 0)
 
 # The swept block config each pass runs, resolved per call from the weight's (kt, nt) key through
 # the same `tenstorrent._MM_BLOCK` table production's own projections read, so a served call folds
@@ -128,7 +165,7 @@ def _tiles(n):
 
 @lru_cache(maxsize=None)
 def _block_for(kt, nt):
-    from . import tenstorrent as TT    # late: `tenstorrent` imports this module at its own import
+    TT = _tt()    # late: `tenstorrent` imports this module at its own import
     return TT._MM_BLOCK[(kt, nt)] if (kt, nt) in F1_BLOCK_KEYS else None
 
 
@@ -282,7 +319,7 @@ if env_flag("TT_BIO_TRIMUL_STATS", False):
     import atexit, json, sys
 
     def _print_stats():
-        from . import tenstorrent as _T
+        _T = _tt()
         print("TRIMUL_STATS " + json.dumps({
             "tail": STATS, "res": RES_STATS, "mask_fold": MASK_STATS, "resid": RESID_STATS, "t1": T1_STATS, "t1_why": T1_WHY, "t2": T2_STATS,
             "rejects": {f"{k[0]}:{k[1]}": v for k, v in REJECTS.items()},
@@ -315,7 +352,7 @@ def _sigpoly(allow_lut2=False, allow_lut2z=False):
     if not SIGPOLY:
         return 0
     if allow_lut2 or allow_lut2z:
-        from .tenstorrent import is_wormhole
+        is_wormhole = _tt().is_wormhole
         if not is_wormhole():
             if allow_lut2z and _lever("trimul_t1_lut2z"):
                 return 4
@@ -452,7 +489,7 @@ def f1_folds_resid(xa, xb, wa, wb, resid, ckc_args, mem):
     call with the residual folded in (EPI 2, product in DRAM). T2's GATE form computes exactly those bits
     (`perf/spd_trifuse/t2probe.py`: `torch.equal` at 512 and 1024 under ESMFold2's sets), and different ones
     where F1 lands its product in L1 and adds it separately, so `trimul_t2g` takes only these calls."""
-    from . import ops
+    ops = _ops()
     return (not ops.taping() and not dest_guard.exposed_args(ckc_args) and eligible(xa, xb, wa, wb) is None
             and _epi() == 2 and _resid_ok(resid, xa, wa, mem or ttnn.DRAM_MEMORY_CONFIG))
 
@@ -496,7 +533,7 @@ def fused_tail(xa, xb, wa, wb, ckc, grid, out_memory_config=None, resid=None, sp
     entry, which is why the memory config is part of the key. Falls back to DRAM if the
     allocator refuses, which is the only test that knows what the block is already holding.
     """
-    from . import ops
+    ops = _ops()
     if ops.taping():
         return None   # no backward for `generic_op`; the three composed ops run instead
     if dest_guard.exposed_args(ckc):
@@ -507,7 +544,7 @@ def fused_tail(xa, xb, wa, wb, ckc, grid, out_memory_config=None, resid=None, sp
         return _reject(why, "x".join(str(int(d)) for d in xa.padded_shape)
                        + "@" + "x".join(str(int(d)) for d in wa.shape))
     device = xa.device()
-    spec = lambda t: (str(t.padded_shape), str(t.dtype), str(t.memory_config()))
+    spec = lambda t: (str(t.padded_shape), t.dtype, t.memory_config())
     mem = out_memory_config or ttnn.DRAM_MEMORY_CONFIG
     nt = _tiles(wa.shape[-1])
     if split > 1 and (nt % split or (nt // split) % _block(wa)[2]):
@@ -597,7 +634,7 @@ def _gin_out_tiles(kt, ct2, masked):
     the fused gate gets the call into a single launch only that way (ESMFold2's c_z 256 on Wormhole)."""
     if not _gin_fuse(masked):
         return 64
-    from .tenstorrent import _l1_bank_bytes
+    _l1_bank_bytes = _tt()._l1_bank_bytes
     full = (2 * ct2 * kt + 32 * kt + 64 + 2 * GIN_MOVE_NB) * MG.tile_bytes(ttnn.bfloat16)
     return 64 if full <= 0.85 * _l1_bank_bytes() else 32
 
@@ -625,7 +662,7 @@ def gin_move_split(x, c, mask=None, wdt=ttnn.bfloat16):
     shp = [int(d) for d in x.shape]
     if c % TILE or shp[-1] % TILE:
         return None
-    from .tenstorrent import _l1_bank_bytes
+    _l1_bank_bytes = _tt()._l1_bank_bytes
     ct, kt = c // TILE, shp[-1] // TILE
     for n in (1, 2, 4):
         if ct % n == 0 and (_gin_move_bytes(kt, 2 * ct // n, mask is not None, wdt)
@@ -653,7 +690,7 @@ def gin_moved_ok(x, wpT, mask=None):
         if not (tuple(int(d) for d in mask.padded_shape) == (B, S, S) and mask.dtype == ttnn.bfloat16
                 and mask.layout == ttnn.TILE_LAYOUT and mask.memory_config() == ttnn.DRAM_MEMORY_CONFIG):
             return False
-    from .tenstorrent import _l1_bank_bytes
+    _l1_bank_bytes = _tt()._l1_bank_bytes
     return (_gin_move_bytes(shp[-1] // TILE, int(wpT.shape[-2]) // TILE, mask is not None, wpT.dtype)
             <= 0.85 * _l1_bank_bytes())
 
@@ -719,7 +756,7 @@ def gin_moved(x, wpT, wgT, ckc, grid, mask=None):
     `wpT` and `wgT` may also be equal-length sequences of channel slices (`gin_move_split`): slice
     s holds rows s of `[p_a | p_b]`'s n equal parts of each half, and writes channels
     [s * C/n, (s+1) * C/n) of `a` and of `b`."""
-    from . import ops
+    ops = _ops()
     wps = list(wpT) if isinstance(wpT, (list, tuple)) else [wpT]
     wgs = list(wgT) if isinstance(wgT, (list, tuple)) else [wgT]
     if ops.taping() or dest_guard.exposed_args(ckc) or not all(gin_moved_ok(x, w, mask) for w in wps):
@@ -778,7 +815,7 @@ def gin_ragged_ok(x, wpT, S, mask=None):
                 and mask.dtype == ttnn.bfloat16 and mask.layout == ttnn.TILE_LAYOUT
                 and mask.memory_config() == ttnn.DRAM_MEMORY_CONFIG):
             return False
-    from .tenstorrent import _l1_bank_bytes
+    _l1_bank_bytes = _tt()._l1_bank_bytes
     tiles = _gin_move_tiles(shp[-1] // TILE, int(wpT.shape[-2]) // TILE, mask is not None) \
         + int(wpT.shape[-2]) // TILE * 2 + 2
     return tiles * MG.tile_bytes(ttnn.bfloat16) <= 0.85 * _l1_bank_bytes()
@@ -859,7 +896,7 @@ def gin_ragged(x, wpT, wgT, bias, ckc, grid, S, mask=None, memory_config=None):
     """`a, b` of the biased gated in-projection, channel-moved, for a pair grid of S rows that need
     not be whole tiles: [B, C, S, S] each with zero padding, for `[a | b] = (x @ Wp + bp) *
     sigmoid(x @ Wg + bg)` [* m on a]. `bias` from `gin_ragged_bias` at the same S. None where it declines."""
-    from . import ops
+    ops = _ops()
     if ops.taping() or dest_guard.exposed_args(ckc) or not gin_ragged_ok(x, wpT, S, mask):
         GIN_RAGGED_STATS[1] += 1
         return None
@@ -949,14 +986,14 @@ def _t2_psig_first(psig, retile=None):
         return False
     if T2_PSIG_FIRST is not None:
         return bool(T2_PSIG_FIRST)
-    from .tenstorrent import is_wormhole
+    is_wormhole = _tt().is_wormhole
     return (retile is not None) if is_wormhole() else True
 
 
 def _t2_ln_blk():
     if T2_LN_BLK is not None:
         return int(T2_LN_BLK)
-    from .tenstorrent import is_wormhole
+    is_wormhole = _tt().is_wormhole
     return 4 if is_wormhole() else 1
 
 
@@ -1003,7 +1040,7 @@ def t2_wide(kt, nt):
 
 @lru_cache(maxsize=None)
 def _t2_fit_here(kt, nt):
-    from .tenstorrent import _l1_bank_bytes
+    _l1_bank_bytes = _tt()._l1_bank_bytes
     return t2_fit_block(kt, nt, _l1_bank_bytes())
 
 
@@ -1051,7 +1088,7 @@ def _rows(x):
 def _t2_zw(kt, nt, x):
     if T2_ZW:
         return True
-    from .tenstorrent import is_wormhole
+    is_wormhole = _tt().is_wormhole
     if not is_wormhole() and (kt, nt) == (4, 4):
         # On 120-core BH c_z 128 with batched LN and NOC credit pacing, reader-side z avoids writer
         # read/write bank collisions and beats T2_ZW across poly8, poly6+psig, and LUT2.
@@ -1065,7 +1102,7 @@ def _t2_pace(kt, nt, x, g, moved, psig=0):
     """Per-stream NOC credit pacing (xpace, gpace, wpace) for plain T2 on Blackhole. Bit-identical."""
     if moved is not None:
         return (0, 0, 0)
-    from .tenstorrent import is_wormhole
+    is_wormhole = _tt().is_wormhole
     if is_wormhole():
         ax = ag = aw = 0
     elif (kt, nt) == (4, 4):
@@ -1093,7 +1130,7 @@ def _t2_ln_batch_on(kt, nt, Mb, gate, fold, moved, extra, stats, room, psig=0, b
         return False
     if T2_LN_BATCH is not None:
         return bool(T2_LN_BATCH)
-    from .tenstorrent import is_wormhole
+    is_wormhole = _tt().is_wormhole
     if is_wormhole():
         if (kt, nt) != (8, 12) or (batch < 2 and not (T2_LN_FUSED is not False and _lever("trimul_ln_fused"))):
             return False
@@ -1134,7 +1171,7 @@ T2_HIFI2_KEYS = {(8, 12), (10, 10), (14, 14), (16, 16)}
 
 def t2_mm_fid(kt, nt, gate):
     """The p GEMM's own fidelity when it is not the caller's, else None."""
-    from .tenstorrent import hifi2_allowed
+    hifi2_allowed = _tt().hifi2_allowed
     if T2_HIFI2 and not gate:
         return ttnn.MathFidelity.HiFi2
     on = _lever("trimul_tail_hifi2") and hifi2_allowed()  # HiFi2 here hangs Wormhole chips
@@ -1151,7 +1188,7 @@ def _mcast_args(device, gx, gy):
 
 
 def _t2_block(kt, nt):
-    from . import tenstorrent as TT
+    TT = _tt()
     return T2_BLOCK.get((kt, nt)) or (_t2_fit_here(kt, nt) if t2_wide(kt, nt) else TT._MM_BLOCK.get((kt, nt)))
 
 
@@ -1206,11 +1243,11 @@ def t2_eligible(x, ln_w, ln_b, wp, g, resid, wg=None, copy=None, stream16=False)
     input norm and T2 computes sigmoid(g @ wg) itself (the GATE form). With `copy` (bf16, resid's shape) `resid`
     is a float32 stream and `copy` its bf16 copy, both written (T2_RES32). `stream16`: `resid` is RFD4's bf16 pair
     stream (`pair_bf16z`), written in place; its caller gates it, at the same keys as T2_RES32."""
-    from .tenstorrent import lever
+    lever = _tt().lever
     if copy is None and not (stream16 or T2 or lever("trimul_t2" if wg is None else "trimul_t2g")):
         return "off"
     if copy is not None:
-        from .tenstorrent import unpack_to_dest_fp32_ok
+        unpack_to_dest_fp32_ok = _tt().unpack_to_dest_fp32_ok
         if not unpack_to_dest_fp32_ok():
             return "res32_arch"
         if (resid is None or resid.dtype != ttnn.float32 or resid.layout != ttnn.TILE_LAYOUT
@@ -1239,7 +1276,7 @@ def t2_eligible(x, ln_w, ln_b, wp, g, resid, wg=None, copy=None, stream16=False)
 
 def t2_key(kt, nt, res32=False):
     """Whether some T2 form serves the (kt, nt) key; `res32` admits the float32-stream form's keys."""
-    from .tenstorrent import lever
+    lever = _tt().lever
     return ((kt, nt) in T2_KEYS or (t2_wide(kt, nt) and lever("trimul_t2w"))
             or ((kt, nt) in T2_RES32_KEYS and res32))
 
@@ -1266,7 +1303,7 @@ def _t2_shape_why(xs, xps, ln_w, ln_b, wp, g, resid, wg=None, res32=False):
     if (tuple(g.padded_shape) != g_pad
             or tuple(resid.padded_shape) != tuple(xps[:-1]) + (N,)):
         return "padded_shape"
-    from . import tenstorrent as TT    # late: `tenstorrent` imports this module at its own import
+    TT = _tt()    # late: `tenstorrent` imports this module at its own import
     block = _t2_block(kt, nt)
     if block is None:
         return "block"
@@ -1326,7 +1363,7 @@ def _build_t2(x, ln_w, ln_b, wp, g, resid, grid, ckc, block, eps, wg=None, moved
     res32 = copy is not None
     assert not (res32 and (moved is not None or fold)), "T2_RES32 is the plain or GATE form"
     defines = ([("T2_RES32", "1")] if res32 else []) + ([("T2STATS", "1")] if stats is not None else [])
-    from .tenstorrent import is_wormhole
+    is_wormhole = _tt().is_wormhole
     if RES_RNE and not is_wormhole() and not (gate or res32 or fold or EXTRA) and resid.dtype == ttnn.bfloat16:
         defines.append(("T2_RNE", "1"))
     if _t2_zw(kt, nt, x) and moved is None:
@@ -1513,7 +1550,7 @@ def _t2m_dm_defines(grow):
 
 
 def _t2_grow_fits(kt, nt, Mb, gate, cp, P, extra):
-    from . import tenstorrent as TT
+    TT = _tt()
     return (_t2_tiles(kt, nt, Mb, gate, (cp, P), extra, grow=True) * MG.tile_bytes(ttnn.bfloat16)
             <= 0.85 * TT._l1_bank_bytes())
 
@@ -1521,7 +1558,7 @@ def _t2_grow_fits(kt, nt, Mb, gate, cp, P, extra):
 def t2m_parts(kt, nt, Mb, gate, cp, min_parts=1, extra=0):
     """Row parts per (it, jt) block for T2m: the fewest (>= min_parts) whose stage fits beside T2's
     buffers, or None. Fewer parts read each channel tile in fewer, longer pieces."""
-    from . import tenstorrent as TT
+    TT = _tt()
     for P in (p for p in (1, 2, 4) if p >= min_parts):
         if ((TILE // P) % Mb == 0 and _t2_tiles(kt, nt, Mb, gate, (cp, P), extra) * MG.tile_bytes(ttnn.bfloat16)
                 <= 0.85 * TT._l1_bank_bytes()):
@@ -1552,7 +1589,7 @@ _TT_MOD = None
 def _tt_mod():
     global _TT_MOD
     if _TT_MOD is None:
-        from . import tenstorrent as tt
+        tt = _tt()
         _TT_MOD = tt
     return _TT_MOD
 
@@ -1587,7 +1624,7 @@ def fused_tail_ln(x, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None, mov
     `xcm` (T2PK, the `trimul_t2pk` lever): x is still the einsum's channel-major [B, K, S, S] `xcm` and the program
     re-tiles it as `permute_back_pk` would (`t2pk_eligible`); `x` is the move's unwritten destination, read for its
     shape and format only. None where T2PK declines; the caller moves x then."""
-    from . import ops
+    ops = _ops()
     if ops.taping() or dest_guard.exposed_args(ckc):
         T2_STATS[1] += 1
         return None
@@ -1599,7 +1636,7 @@ def fused_tail_ln(x, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None, mov
             REJECTS[("t2:" + why, "x".join(str(int(d)) for d in x.padded_shape))] = \
                 REJECTS.get(("t2:" + why, "x".join(str(int(d)) for d in x.padded_shape)), 0) + 1
         return None
-    from . import tenstorrent as TT
+    TT = _tt()
     kt, nt = _tiles(wp.shape[-2]), _tiles(wp.shape[-1])
     block = _t2_block(kt, nt)
     P = None
@@ -1698,7 +1735,7 @@ def fused_tail_ln(x, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None, mov
         block = (*block[:4], sbw)
     ln_blk = _t2_ln_blk()
     pace = _t2_pace(kt, nt, x, g, moved, psig=psig)
-    spec = lambda t: (tuple(t.padded_shape), t.dtype, t.memory_config())
+    spec = lambda t: (str(t.padded_shape), t.dtype, t.memory_config())
     key = ("t2", spec(x), spec(wp), spec(g), resid.dtype, spec(ln_w), spec(ln_b), wg is not None, tuple(grid),
            ckc, float(eps), _sigpoly(True),
            RNE, RES_RNE, T2_ABL, psig, _t2_psig_first(psig, xcm), ln_batch, ln_fused, ln_blk, pace,
@@ -1712,21 +1749,32 @@ def fused_tail_ln(x, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None, mov
                                         None if moved is None else (moved[0], moved[1], P), fold=fold, copy=copy,
                                         stats=stats, ln_batch=ln_batch, pace=pace, retile=xcm, retile_in=retile_in,
                                         ln_fused=ln_fused, ln_blk=ln_blk)
-    pd, pks = MG.descriptor(entry)
     wg_ = wg if wg is not None else wp
+    dev = x.device()
     if moved is None:
-        pks[0].common_runtime_args = [(x if xcm is None else xcm).buffer_address(), wp.buffer_address(), g.buffer_address(),
-                                      resid.buffer_address(), ln_w.buffer_address(),
-                                      ln_b.buffer_address(), wg_.buffer_address()] + entry["mc"]
-        pks[1].common_runtime_args = [resid.buffer_address(), (resid if copy is None else copy).buffer_address(),
-                                      stats.buffer_address() if stats is not None else 0]
+        r_addrs = ((x if xcm is None else xcm).buffer_address(), wp.buffer_address(), g.buffer_address(),
+                   resid.buffer_address(), ln_w.buffer_address(), ln_b.buffer_address(), wg_.buffer_address())
+        w_addrs = (resid.buffer_address(), (resid if copy is None else copy).buffer_address(),
+                   stats.buffer_address() if stats is not None else 0)
     else:
-        pks[0].common_runtime_args = [moved[0].buffer_address(), x.buffer_address(), wp.buffer_address(),
-                                      wg_.buffer_address(), ln_w.buffer_address(), ln_b.buffer_address()] + entry["mc"]
-        pks[1].common_runtime_args = [g.buffer_address(), resid.buffer_address()]
+        # reader_moved.cpp takes 8 buffer args (bp, bg at 6, 7) and weight_mcast::send<8>/receive<8>
+        # reads mc at 8..13; omitting the two unused slots shifted mc two words early and hung T2MCAST.
+        wp_addr = wp.buffer_address()
+        res_addr = resid.buffer_address()
+        r_addrs = (moved[0].buffer_address(), x.buffer_address(), wp_addr,
+                   wg_.buffer_address(), ln_w.buffer_address(), ln_b.buffer_address(),
+                   wp_addr, wp_addr)
+        w_addrs = (g.buffer_address(), res_addr, res_addr, res_addr)
+    addrs = (r_addrs, w_addrs)
+    mpd = MG.bound_mpd(entry, dev, addrs)
+    if mpd is None:
+        pd, pks = MG.descriptor(entry)
+        pks[0].common_runtime_args = list(r_addrs) + entry["mc"]
+        pks[1].common_runtime_args = list(w_addrs)
+        mpd = MG.remember_bound_mpd(entry, dev, addrs, pd)
     ttnn.generic_op([x, wp, g, ln_w, ln_b] + ([] if copy is None else [copy]) + [resid] + ([wg] if wg is not None else [])
                     + ([moved[0]] if moved is not None else []) + ([stats] if stats is not None else [])
-                    + ([xcm] if xcm is not None else []), pd)
+                    + ([xcm] if xcm is not None else []), mpd)
     T2_STATS[0] += 1
     if moved is not None:
         T2M_STATS[0] += 1
@@ -1806,7 +1854,7 @@ def t2pk_preflight(xcm, x, kt, nt, grid, g, resid, wg=None, moved=None, copy=Non
             if nu / (((nu + ncores - 1) // ncores) * ncores) < 0.85:
                 why = "balance"
     if why is None:
-        from . import tenstorrent as TT
+        TT = _tt()
         block = _t2_block(kt, nt)
         mbs = (T2PK_MB,) if T2PK_MB is not None else ((block[0],) if (block is not None and block[0] >= 2) else ())
         ins = (T2PK_IN,) if T2PK_IN == 1 else (T2PK_IN, 1)
@@ -1850,8 +1898,8 @@ def t2cm_eligible(xcm, ln_w, ln_b, wp, g, resid, ckc=None, wg=None, ex=None, pre
     """None when T2CM serves `resid += T2(xcm permuted to [1, S, S, K])`, else the reason it does not.
     `wg`, `ex`, `prev`, `stream16`: see `fused_tail_ln_cm`; `own_switch`: the caller is switched on by its own flag
     (AF2's TT_BIO_AF2_T2CM), not the levers. Pure host checks; nothing is touched."""
-    from .tenstorrent import lever
-    from . import ops
+    lever = _tt().lever
+    ops = _ops()
     ex = ex or (None,) * 4
     if stream16:
         if not (T2CM or lever("pair_tail_cm")):
@@ -1915,7 +1963,7 @@ T2CM_MAX_P = {"wormhole_b0": 1, "blackhole": 2}
 
 def t2cm_fit(wp, gate=False, extra=0, cp=0):
     """None when T2CM's stage fits L1 in at most T2CM_MAX_P parts for the [K, K] weight `wp`, else the reason."""
-    from .tenstorrent import arch_name
+    arch_name = _tt().arch_name
     P = _t2cm_parts(wp, 1, gate, extra, cp)
     if P is None:
         return "l1"
@@ -2019,32 +2067,37 @@ def fused_tail_ln_cm(xcm, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None
             k = ("t2cm:" + why, "x".join(str(int(d)) for d in xcm.padded_shape))
             REJECTS[k] = REJECTS.get(k, 0) + 1
         return None
-    from . import tenstorrent as TT
+    TT = _tt()
     kt, nt = _tiles(wp.shape[-2]), _tiles(wp.shape[-1])
     block = _t2_block(kt, nt)
     gate, extra = wg is not None, _extra_bits(ex)
     c_off = 0 if prev is None else int(prev[1])
     parts = lambda m: _t2cm_parts(wp, m, gate, extra, c_off // TILE)  # noqa: E731
     P = parts(T2CM_MIN_P or balance_split(_tiles(xcm.shape[2]) ** 2, grid[0] * grid[1])) or parts(1)
-    spec = lambda t: (str(t.padded_shape), str(t.dtype), str(t.memory_config()))
-    key = ("t2cm", spec(xcm), spec(wp), spec(g), str(resid.dtype), spec(ln_w), spec(ln_b), tuple(grid),
-           tuple(str(c) for c in ckc), float(eps), _sigpoly(True), RNE, RES_RNE, T2_ABL, _t2_psig(), T2_DMABL, T2_GROW, T2_S1K, T2_SBIG, T2_SSTR, T2_ZW, tuple(block), P, gate,
+    spec = lambda t: (str(t.padded_shape), t.dtype, t.memory_config())
+    key = ("t2cm", spec(xcm), spec(wp), spec(g), resid.dtype, spec(ln_w), spec(ln_b), tuple(grid),
+           ckc, float(eps), _sigpoly(True), RNE, RES_RNE, T2_ABL, _t2_psig(), T2_DMABL, T2_GROW, T2_S1K, T2_SBIG, T2_SSTR, T2_ZW, tuple(block), P, gate,
            tuple(None if t is None else spec(t) for t in ex), c_off, _t2_mcast(kt, nt, gate, extra, grid, int(xcm.padded_shape[-1]) ** 2),
-           str(t2_mm_fid(kt, nt, gate)), bool(rot))
+           t2_mm_fid(kt, nt, gate), bool(rot))
     entry = _CACHE.get(key)
     if entry is None:
         # x is only read for the channels before c_off, so with c_off 0 xcm stands in for it.
         entry = _CACHE[key] = _build_t2(xcm, ln_w, ln_b, wp, g, resid, grid, ckc, block,
                                         eps, wg=wg, moved=(xcm, c_off, P), ex=ex, rot=bool(rot))
-    reader, writer, _ = entry["kernels"]
+    dev = xcm.device()
     a, addr = xcm.buffer_address(), lambda t, d: (t if t is not None else d).buffer_address()  # noqa: E731
-    reader.common_runtime_args = [a, a if prev is None else prev[0].buffer_address(), wp.buffer_address(), addr(wg, wp), ln_w.buffer_address(),
-                                  ln_b.buffer_address(), addr(bp, wp), addr(bg, wp)] + entry["mc"]
-    writer.common_runtime_args = [g.buffer_address(), resid.buffer_address(), addr(mask, resid),
-                                  addr(out, resid)]
-    pd = ttnn.ProgramDescriptor(kernels=entry["kernels"], semaphores=entry["sems"], cbs=entry["cbs"])
+    r_addrs = (a, a if prev is None else prev[0].buffer_address(), wp.buffer_address(), addr(wg, wp),
+               ln_w.buffer_address(), ln_b.buffer_address(), addr(bp, wp), addr(bg, wp))
+    w_addrs = (g.buffer_address(), resid.buffer_address(), addr(mask, resid), addr(out, resid))
+    addrs = (r_addrs, w_addrs)
+    mpd = MG.bound_mpd(entry, dev, addrs)
+    if mpd is None:
+        pd, pks = MG.descriptor(entry)
+        pks[0].common_runtime_args = list(r_addrs) + entry["mc"]
+        pks[1].common_runtime_args = list(w_addrs)
+        mpd = MG.remember_bound_mpd(entry, dev, addrs, pd)
     ttnn.generic_op([xcm, wp, g, ln_w, ln_b, resid] + [t for t in (wg,) + ex if t is not None]
-                    + ([prev[0]] if prev is not None else []), pd)
+                    + ([prev[0]] if prev is not None else []), mpd)
     T2CM_STATS[0] += 1
     return resid if out is None else out
 
@@ -2104,7 +2157,7 @@ def _t1_tight_here(key):
     tight = T1_PLANS_W8_TIGHT.get(key)
     if not tight:
         return None
-    from .tenstorrent import _l1_bank_bytes
+    _l1_bank_bytes = _tt()._l1_bank_bytes
     fits = t1_cb_bytes(*key, True, nb=GIN_MOVE_NB, w8=True, plan=tight) <= _l1_bank_bytes()
     return tight if fits else None
 
@@ -2129,7 +2182,7 @@ def t1_plan(key, w8=False):
 
 @lru_cache(maxsize=None)
 def _t1_fit_here(key, w8):
-    from .tenstorrent import _l1_bank_bytes
+    _l1_bank_bytes = _tt()._l1_bank_bytes
     return t1_fit(key, w8, _l1_bank_bytes())
 
 
@@ -2174,7 +2227,7 @@ def t1_regroup(key, w8, il, mask=True, nb=None):
     groups, plan_il = t1_plan(key, w8)
     if il >= plan_il or not (T1_REGROUP or _lever("trimul_t1_il4g")):
         return groups
-    from .tenstorrent import _l1_bank_bytes
+    _l1_bank_bytes = _tt()._l1_bank_bytes
     nb = GIN_MOVE_NB if nb is None else nb
     return next(g for g in range(1, groups + 1) if groups % g == 0 and (
         g == groups or t1_cb_bytes(*key, mask, nb=nb, w8=w8, il=il, plan=(g, il)) <= 0.85 * _l1_bank_bytes()))
@@ -2192,7 +2245,7 @@ def t1_layout(key, w8=False, lnpass=False, il=None, mask=True, nb=None, groups=N
     q1 = ct2 // groups
     if not (lnpass and T1_LN1 and groups > 2) or (ntg * q1) % ct2:
         return even
-    from .tenstorrent import _l1_bank_bytes
+    _l1_bank_bytes = _tt()._l1_bank_bytes
     il = plan_il if il is None else il
     nb = GIN_MOVE_NB if nb is None else nb
     fits = lambda qn: t1_cb_bytes(kt, ct2, ntg, mask, nb=nb, w8=w8, il=il, plan=(groups, il), qn=qn,  # noqa: E731
@@ -2331,7 +2384,7 @@ def t1_dm(key, mask, w8, b8=False, split=False, wstream=False, il=None):
     """(NB, split) of T1's writer for the (kt, ct2, ntg) plan: the preferred NB and split (T1_SPLIT or `split`) where
     the staging fits the L1 gate t1_eligible applies, the split with a halved NB next, else GIN_MOVE_NB on the writer
     alone."""
-    from .tenstorrent import _l1_bank_bytes
+    _l1_bank_bytes = _tt()._l1_bank_bytes
     plan = (1, il) if wstream and il else None
     fits = lambda nb, sp: t1_cb_bytes(*key, mask, nb=nb, w8=w8, split=sp, b8=b8, il=il, plan=plan, wstream=wstream) <= 0.85 * _l1_bank_bytes()  # noqa: E731
     nb = _t1_nb_pref(key)
@@ -2679,7 +2732,7 @@ def t1_w8(wpT, wgT, wgo):
 def _t1_ln_blk():
     if T1_LN_BLK is not None:
         return int(T1_LN_BLK)
-    from .tenstorrent import is_wormhole
+    is_wormhole = _tt().is_wormhole
     return 4 if is_wormhole() else 1
 
 
@@ -2869,7 +2922,7 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
     launch's (a, b): the whole hidden's two tensors once, after the last group, or with `pair` (T1PAIR) the
     group's own [B, hidden / groups, S, S] a and b, so the caller can consume and free them before the next.
     `stats`: fused_in_ln's."""
-    from . import ops
+    ops = _ops()
     fid, approx, _, full = ckc
     if ops.taping() or dest_guard.exposed_args((fid, approx, True, full)):
         T1_STATS[1] += 1
@@ -2893,7 +2946,7 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
     # The streamed launch multicasts gamma/beta, so it does not take a gamma-folded (t1_ln_nogb) call.
     ws_req = (T1_WSTREAM or _lever("trimul_t1_wstream")) and not (T1_LN_NO_GB or no_gb)
     if ws_req and not pair and stats is None and (groups > 1 or int(T1_WSTREAM) == 2):
-        from .tenstorrent import _l1_bank_bytes
+        _l1_bank_bytes = _tt()._l1_bank_bytes
         l1_gate = 0.85 * _l1_bank_bytes()
         for ws_il in (32, 16, 8):
             if t1_cb_bytes(*pkey, True, nb=GIN_MOVE_NB, w8=w8, split=bool(sp or _t1_knob(T1_SPLIT, pkey, 0)),
@@ -2901,7 +2954,7 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
                 wstream, groups, il = True, 1, ws_il
                 break
     base_grid = tuple(T1_GRID_OVERRIDE) if T1_GRID_OVERRIDE else grid
-    from .tenstorrent import is_wormhole
+    is_wormhole = _tt().is_wormhole
     g8 = bool(g8 or T1_G8) and pkey in T1_G8_KEYS
     sp_sig = _sigpoly(True, allow_lut2z=True)
     bh_fg = (device is not None and not is_wormhole() and pkey == (4, 8, 4)
@@ -2930,7 +2983,7 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
             dram_il, dram_fgd, dram_zpre, dram_zil = (min(il, T1_ROWS) if T1_ROWS else 8, 4, 2, 0)
         cb_mask = "gather" if mask is not None else False
         if T1_L1_OUTPUT == "auto" and (B, S) == (1, 512) and cand_sp:
-            from .triatt_qkv import _free_l1
+            _free_l1 = _tq()._free_l1
             free = _free_l1(device)
             for cand_il, cand_nb, cand_fgd, cand_zpre, cand_zil in fg_cands:
                 cand_grid = t1_grid(base_grid, B * (S // TILE) ** 2 * (32 // cand_il))
@@ -2950,7 +3003,7 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
             t1_opts = (True, True, False, 4, False, 1, True, dram_zil, True, True, dram_fgd, dram_zpre)
             planned = True
     if not planned and auto_l1:
-        from .triatt_qkv import _free_l1
+        _free_l1 = _tq()._free_l1
         cand_sp = bool(sp or _t1_knob(T1_SPLIT, pkey, 0))
         # trimul_t1_hrr: the bit-exact half of T1's second pass, on the plan Boltz-2 already ships. Decoding a
         # core's unit with h outer makes the round-robin assignment collision free, so IL=8 at channel-tile
@@ -3015,7 +3068,7 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
         gm = mask is not None and (fg or T1_GMASK)
         nb, split = t1_dm(pkey, mask is not None and not gm, w8, b8, sp, wstream=wstream, il=il)
         if l1_out:
-            from .triatt_qkv import _free_l1
+            _free_l1 = _tq()._free_l1
             if (pkey != (4, 8, 4) or (B, S) != (1, 512) or groups != 1 or pair or stats is not None
                     or b8 or w8 or (fg and l1_out not in ("a", "b")) or T1_ABL or l1_out not in ("a", "b", "g", "ab")
                     or (l1_out == "ab" and (split or il != 4))):
@@ -3040,7 +3093,7 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
     ab_b = ttnn.bfloat8_b if (b8 or b8b) else ttnn.bfloat16
     cg = C // groups if pair else C
     a_b = lambda: [alloc([B, cg, S, S], ab_a if role == "a" else ab_b, role) for role in "ab"]  # noqa: E731
-    from .size_limits import is_alloc_refusal
+    is_alloc_refusal = _is_alloc_refusal
     whole, gout = None, None
     try:
         whole = None if pair else a_b()   # the incumbent's allocation order: a, b, then g_out
@@ -3090,7 +3143,7 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
         # Never retain a live statistics tensor in the descriptor cache.
         row_stats = stats if ln1 != 2 else None
         launch_key = key + (g, ln1, lay[g], ln_w.memory_config().buffer_type, ln_b.memory_config().buffer_type,
-                            str(row_stats.memory_config()) if row_stats is not None else None,
+                            row_stats.memory_config() if row_stats is not None else None,
                             device.id() if (mcast and device is not None) else None)
         entry = _CACHE.get(launch_key)
         if pair and g:
@@ -3098,7 +3151,7 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
         if entry is None:
             wp_g = 0
             if want_wpair and b8 and il == 8 and split and not wstream:
-                from .tenstorrent import _l1_bank_bytes
+                _l1_bank_bytes = _tt()._l1_bank_bytes
                 t1_lnf_g = _t1_ln_fused(B, row_stats, ln1)
                 q_g, ng_g = lay[g][1], lay[g][3]
                 if t1_cb_bytes(*pkey, "gather" if gm else mask is not None, nb=nb, w8=w8, split=split, b8=b8,
@@ -3112,24 +3165,28 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
                 x, ln_w, ln_b, wpT, wgT, wgo, outs, grid, ckc, mask, eps, il, nb, b8, g, ln1, xn,
                 split, mcast, fg, pair, lay[g], row_stats, gm, opts=t1_opts, no_gb=no_gb, xn8=xn8, b8b=b8b,
                 wstream=wstream, wpair=wp_g)
-        pd, pks = MG.descriptor(entry)
         src = xn if ln1 == 2 else x
-        r_args = [src.buffer_address(), wpT.buffer_address(), wgT.buffer_address(),
-                  wgo.buffer_address(), ln_w.buffer_address(),
-                  ln_b.buffer_address(),
-                  (mask if mask is not None else x).buffer_address()] + (
-                 [outs[0].buffer_address(), outs[1].buffer_address()] if split else []) + (
-                 [stats.buffer_address()] if stats is not None and ln1 != 2 else []) + entry["mc"]
-        w_args = [o.buffer_address() for o in outs] + (
-            [xn.buffer_address()] if ln1 == 1 else [mask.buffer_address()] if gm else [])
+        r_addrs = (src.buffer_address(), wpT.buffer_address(), wgT.buffer_address(),
+                   wgo.buffer_address(), ln_w.buffer_address(), ln_b.buffer_address(),
+                   (mask if mask is not None else x).buffer_address()) + (
+                   (outs[0].buffer_address(), outs[1].buffer_address()) if split else ()) + (
+                   (stats.buffer_address(),) if stats is not None and ln1 != 2 else ())
+        w_addrs = tuple(o.buffer_address() for o in outs) + (
+            (xn.buffer_address(),) if ln1 == 1 else (mask.buffer_address(),) if gm else ())
         prof = [] if T1_PROF is None else [T1_PROF]
         if prof:
-            r_args.append(T1_PROF.buffer_address())
-            w_args.append(T1_PROF.buffer_address())
-        pks[0].common_runtime_args = r_args
-        pks[1].common_runtime_args = w_args
+            pa = T1_PROF.buffer_address()
+            r_addrs = r_addrs + (pa,)
+            w_addrs = w_addrs + (pa,)
+        addrs = (r_addrs, w_addrs)
+        mpd = MG.bound_mpd(entry, device, addrs)
+        if mpd is None:
+            pd, pks = MG.descriptor(entry)
+            pks[0].common_runtime_args = list(r_addrs) + entry["mc"]
+            pks[1].common_runtime_args = list(w_addrs)
+            mpd = MG.remember_bound_mpd(entry, device, addrs, pd)
         ttnn.generic_op([src, wpT, wgT, wgo, ln_w, ln_b] + ([mask] if mask is not None else []) + outs
-                        + ([xn] if ln1 == 1 else []) + ([stats] if stats is not None and ln1 != 2 else []) + prof, pd)
+                        + ([xn] if ln1 == 1 else []) + ([stats] if stats is not None and ln1 != 2 else []) + prof, mpd)
         if xn is not None and g == groups - 1:
             ttnn.deallocate(xn)
         if pair or g == groups - 1:
