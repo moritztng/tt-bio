@@ -733,14 +733,16 @@ def bucketed_width(N: int, mult: int | None = None) -> int:
     return _w(N, mult or _token_pad_multiple()) if _token_bucket() else N
 
 
-def bucketed_pairformer(pf, s, z, dev, mult: int | None = None, extra_attn_bias=None, keep_padded=False):
+def bucketed_pairformer(pf, s, z, dev, mult: int | None = None, extra_attn_bias=None, keep_padded=False,
+                        n_real: int | None = None):
     """`token_axis.bucketed_pairformer` under this family's flag and multiple.
 
     The mechanism lives in token_axis.py next to the census; this is the two lines that decide
     whether protenix-v2 / opendde / opendde-abag use it and how wide.
     """
     from .token_axis import bucketed_pairformer as _bp
-    return _bp(pf, s, z, dev, bucketed_width(int(z.shape[1]), mult), extra_attn_bias, keep_padded)
+    return _bp(pf, s, z, dev, bucketed_width(int(z.shape[1]), mult), extra_attn_bias, keep_padded,
+               n_real=n_real)
 
 
 def _msa_take_whole_path(nbytes):
@@ -2137,6 +2139,9 @@ class DiffusionModule(_KeyedWeights):
         s_inputs = cond["s_inputs"]
         sd = self.SIGMA_DATA
         N = cond["c_l"].shape[0]; NT = s_inputs.shape[0]
+        N_real = int(x_noisy.shape[1])
+        if N > N_real:
+            x_noisy = F.pad(x_noisy, (0, 0, 0, N - N_real), value=_pad_poison())
         T = self._up
         E = "atom_attention_encoder."
         mt = cond["mask_trunked"].float()
@@ -2209,7 +2214,8 @@ class DiffusionModule(_KeyedWeights):
 
         # EDM preconditioning
         sr = (t_hat / sd).reshape(-1, 1, 1)
-        return (1.0 / (1.0 + sr ** 2)) * x_noisy[:, :N] + (t_hat.reshape(-1, 1, 1) / torch.sqrt(1.0 + sr ** 2)) * r_update
+        out = (1.0 / (1.0 + sr ** 2)) * x_noisy[:, :N] + (t_hat.reshape(-1, 1, 1) / torch.sqrt(1.0 + sr ** 2)) * r_update
+        return out[:, :N_real]
 
     # ---------------------------------------------------------------------------
     # ttnn TRACE of the denoise device stream (opt-in via fold(trace=True)).
@@ -2331,8 +2337,11 @@ class DiffusionModule(_KeyedWeights):
         the device runs the steps back to back instead of idling 6-10 ms on each host round trip
         (state/mol1/evidence/bh/opgap.md). `x` (M, N, 3) host; returns the final coordinates."""
         from .edm_device import edm_step_scalars, matmul_f32
+        import torch.nn.functional as F
         dev, f32 = self.dev, ttnn.float32
-        M, N = x.shape[0], x.shape[1]
+        M, N_real = x.shape[0], x.shape[1]
+        N = cond["c_l"].shape[0]
+        pad = N - N_real
         self._release_trace()                    # this path does not use the denoise-only trace
         ckc = ttnn.init_device_compute_kernel_config(
             dev.arch(), math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, packer_l1_acc=False)
@@ -2341,13 +2350,17 @@ class DiffusionModule(_KeyedWeights):
 
         def inputs(k):
             R, tr, eps, t_hat, sigma_t, eta = draw(k)
+            if pad:
+                eps = F.pad(eps, (0, 0, 0, pad), value=_pad_poison())
             sc = edm_step_scalars(t_hat, sigma_t, self.SIGMA_DATA, float(eta))
             fou = self._fourier(torch.tensor([t_hat], dtype=torch.float32))
             return ([host(torch.tensor(v, dtype=torch.float64).reshape(1, 1, 1)) for v in sc],
                     host(fou, self.dtype), host(R), host(tr), host(eps))
 
-        x_dev = up(x)
-        mrow = up(torch.full((M, 1, N), 1.0 / N))
+        x_dev = up(F.pad(x, (0, 0, 0, pad), value=_pad_poison()) if pad else x)
+        mrow_h = torch.zeros(M, 1, N)
+        mrow_h[:, :, :N_real] = 1.0 / N_real
+        mrow = up(mrow_h)
         first = inputs(0)
         st_sc = [ttnn.to_device(v, dev) for v in first[0]]
         st = [ttnn.to_device(v, dev) for v in first[1:]]     # fou, R, tr, eps
@@ -2417,7 +2430,7 @@ class DiffusionModule(_KeyedWeights):
                             pass
                         ttnn.release_trace(dev, tid)
                         tid = None
-            return torch.Tensor(ttnn.to_torch(x_dev)).float().reshape(M, N, 3)
+            return torch.Tensor(ttnn.to_torch(x_dev)).float().reshape(M, N, 3)[:, :N_real]
         finally:
             if tid is not None:
                 ttnn.release_trace(dev, tid)
@@ -2438,8 +2451,9 @@ class DiffusionModule(_KeyedWeights):
         if any(b.storage_type() != ttnn.StorageType.DEVICE for b in cond["dit_block_biases"]):
             # A trace cannot hold the upload of a parked bias.
             return self.denoise(x_noisy, t_hat, cond)
-        N = cond["c_l"].shape[0]; M = x_noisy.shape[0]
-        fou, r_noisy = self._step_inputs(x_noisy, t_hat)
+        N = cond["c_l"].shape[0]; M = x_noisy.shape[0]; N_real = int(x_noisy.shape[1])
+        x_in = torch.nn.functional.pad(x_noisy, (0, 0, 0, N - N_real)) if N > N_real else x_noisy
+        fou, r_noisy = self._step_inputs(x_in, t_hat)
         fou = fou.contiguous()
         r_noisy = (r_noisy[0] if M == 1 else r_noisy).contiguous()   # M=1 captures at (N,3)
         tr = getattr(self, "_trace", None)
@@ -2452,7 +2466,7 @@ class DiffusionModule(_KeyedWeights):
         ttnn.copy_host_to_device_tensor(self._host_tt(fou), tr["in_fou"])
         ttnn.copy_host_to_device_tensor(self._host_tt(r_noisy), tr["in_r"])
         ttnn.execute_trace(self.dev, tr["tid"], cq_id=0, blocking=False)
-        return self._precondition(x_noisy, t_hat, torch.Tensor(ttnn.to_torch(tr["out"])).float(), M, N)
+        return self._precondition(x_in, t_hat, torch.Tensor(ttnn.to_torch(tr["out"])).float(), M, N)[:, :N_real]
 
     # --- windowing helpers (atom encoder p augmentation) ---
     def _winq(self, x, N, NP):
@@ -2701,9 +2715,11 @@ class DiffusionModule(_KeyedWeights):
         self._atom_cond(cond)
         M = x_noisy.shape[0]
         N = cond["c_l"].shape[0]
-        fou, r_noisy = self._step_inputs(x_noisy, t_hat)
+        N_real = int(x_noisy.shape[1])
+        x_in = torch.nn.functional.pad(x_noisy, (0, 0, 0, N - N_real)) if N > N_real else x_noisy
+        fou, r_noisy = self._step_inputs(x_in, t_hat)
         r_dev = self._denoise_device_m(self._up(r_noisy), self._up(fou), cond, M)
-        return self._precondition(x_noisy, t_hat, torch.Tensor(ttnn.to_torch(r_dev)).float(), M, N)
+        return self._precondition(x_in, t_hat, torch.Tensor(ttnn.to_torch(r_dev)).float(), M, N)[:, :N_real]
 
     def _step_inputs(self, x_noisy, t_hat):
         """The two per-step host inputs of the device denoise: fourier(t_hat) (1,fdim) and
@@ -3039,14 +3055,16 @@ class ConfidenceHead:
             return cache
         T = lambda x: ttnn.from_torch(x.float(), layout=ttnn.TILE_LAYOUT, device=self.dev, dtype=ttnn.bfloat16)
         N = s_trunk.shape[0]
+        Np = int(z_base_dev.shape[1])
         s_t_h = F.layer_norm(torch.clamp(s_trunk, -512, 512), (self._c_s,)) * self._g("input_strunk_ln.weight") + self._bias("input_strunk_ln.bias")
-        s_t = ttnn.from_torch(s_t_h.unsqueeze(0).float(), layout=ttnn.TILE_LAYOUT, device=self.dev,
-                              dtype=ttnn.float32)                         # (1,N,c_s), fp32 like the head's track
+        s_t_in = F.pad(s_t_h, (0, 0, 0, Np - N), value=_pad_poison()) if Np > N else s_t_h
+        s_t = ttnn.from_torch(s_t_in.unsqueeze(0).float(), layout=ttnn.TILE_LAYOUT, device=self.dev,
+                              dtype=ttnn.float32)                         # (1,Np,c_s), fp32 like the head's track
         # Distance bins in fp32, so the bin of every pair is the host path's (the edges are bf16-exact).
         F32 = lambda k: ttnn.from_torch(self._g(k).reshape(1, 1, 1, -1), layout=ttnn.TILE_LAYOUT,
                                         device=self.dev, dtype=ttnn.float32)
         lb4, ub4 = F32("lower_bins"), F32("upper_bins")
-        cache.update(tag=tag, s_t=s_t, s_t_h=s_t_h.float(), z_base=z_base_dev, lb4=lb4, ub4=ub4, N=N)
+        cache.update(tag=tag, s_t=s_t, s_t_h=s_t_h.float(), z_base=z_base_dev, lb4=lb4, ub4=ub4, N=N, Np=Np)
         return cache
 
     def drop_device_resident(self):
@@ -3072,6 +3090,10 @@ class ConfidenceHead:
         import torch, torch.nn.functional as F
         z_base = (z_trunk + F.linear(s_inputs, self._g("linear_no_bias_s1.weight")).unsqueeze(1)
                   + F.linear(s_inputs, self._g("linear_no_bias_s2.weight")).unsqueeze(0)).unsqueeze(0)
+        N = int(z_trunk.shape[0])
+        Np = bucketed_width(N)
+        if Np > N:
+            z_base = F.pad(z_base, (0, 0, 0, Np - N, 0, Np - N), value=_pad_poison())
         return z_base.float().to(torch.bfloat16).contiguous()
 
     def z_base_upload(self, z_base):
@@ -3185,7 +3207,9 @@ class ConfidenceHead:
         track runs here (`_s_path`) from the head's input s_t."""
         pae, pde, *biases = (torch.Tensor(h.to_torch()) for h in reads)
         N = s_t.shape[0]
-        return self._postprocess(pae.float().reshape(N, N, -1), pde.float().reshape(N, N, -1),
+        Np = int(pae.shape[1]) if pae.ndim == 4 else int(pae.shape[0])
+        return self._postprocess(pae.float().reshape(Np, Np, -1)[:N, :N],
+                                 pde.float().reshape(Np, Np, -1)[:N, :N],
                                  self._plddt_logits(self._s_path(s_t, biases), feats), feats, keep_logits)
 
     def _confidence_device_logits(self, s_inputs, s_trunk, z_base_dev, coords, feats):
@@ -3200,7 +3224,7 @@ class ConfidenceHead:
         # step, which cannot distinguish "died in confidence" from "died after it".
         dram_peak("confidence: enter")
         rc = self._device_resident(s_inputs, s_trunk, z_base_dev, feats)
-        N = rc["N"]
+        N, Np = rc["N"], rc["Np"]
         dram_peak(f"confidence: resident built [N={N}]")
         # ---- per-sample distance-embed on device ----
         # The distances are the host path's own fp32 cdist. In bf16 on the device, |x|^2 + |y|^2 -
@@ -3208,17 +3232,20 @@ class ConfidenceHead:
         # neighbour pair (14.4 A^2) came out anywhere from 0 to ~5 A and pLDDT fell 0.046 at c730.
         xr = coords.float().reshape(-1, 3)[feats["distogram_rep_atom_mask"].bool()]
         dist = torch.cdist(xr, xr).reshape(1, N, N)
+        if Np > N:
+            dist = torch.nn.functional.pad(dist, (0, Np - N, 0, Np - N), value=_pad_poison())
         if isinstance(rc["z_base"], torch.Tensor):                           # held on the host
             z = _T.upload(rc["z_base"], ttnn.bfloat16, self.dev)
             self._pair_embed_rows(z, rc, dist)
         else:
             z = self._pair_embed(rc["z_base"], rc, dist)
         # ---- confidence Pairformer: the pair track on the device, its blocks' pair biases for `_s_path` ----
-        so, zo = bucketed_pairformer(self.pf, ttnn.clone(rc["s_t"]), z, self.dev)  # (1,N,384),(1,N,N,c_z)
+        so, zo = bucketed_pairformer(self.pf, ttnn.clone(rc["s_t"]), z, self.dev,
+                                     keep_padded=True, n_real=N)             # (1,Np,384),(1,Np,Np,c_z)
         ttnn.deallocate(so)
         biases = self._take_biases()
         # ---- heads on device ----
-        zof = ttnn.reshape(zo, (1, N, N, zo.shape[-1]))                      # c_z: 256 v2, 128 v1
+        zof = ttnn.reshape(zo, (1, Np, Np, zo.shape[-1]))                    # c_z: 256 v2, 128 v1
         pae_ln = ttnn.layer_norm(zof, weight=self._wtt("pae_ln.weight", False),
                                  bias=(self._wtt("pae_ln.bias", False) if "pae_ln.bias" in self._w else None),
                                  epsilon=1e-5, compute_kernel_config=self.compute_kernel_config)
@@ -4010,28 +4037,43 @@ class Protenix:
             _d = _pl.Path(os.environ.get("TT_PROTENIX_PAIRCOND_DEBUG_DIR", "/tmp/issue9"))
             _d.mkdir(parents=True, exist_ok=True)
             torch.save(feats, _d / "feats_dump.pt")
-        st = self._trunk_stage(feats, progress_fn=progress_fn, n_cycles=n_cycles, seed=seed)
+        st = self._trunk_stage(feats, progress_fn=progress_fn, n_cycles=n_cycles, seed=seed,
+                               keep_padded=True)
         fi, s_inputs, c_l, p_lm, relp = st["fi"], st["s_inputs"], st["c_l"], st["p_lm"], st["relp"]
         N, NT, nb, nq, nk = fi["N"], fi["NT"], fi["nb"], fi["nq"], fi["nk"]
-        mt = fi["mt"]; S = fi["S"]
+        mt = fi["mt"]; S = fi["S_pad"]
         s_trunk_tt, z_tt = st["s_trunk_tt"], st["z_tt"]
-        s_trunk = self._to_host(s_trunk_tt, (NT, s_trunk_tt.shape[-1]))
+        Np = int(z_tt.shape[1])
+        s_trunk_pad = self._to_host(s_trunk_tt, (Np, s_trunk_tt.shape[-1]))
+        s_trunk = s_trunk_pad[:NT]
         # Raw trunk z, for the confidence head only. Read now, while z_tt exists, but untilized on
         # the host lane: the chip goes straight on to the pair conditioning. aux carries a Future.
         C_Z = self.trunk.C_Z
-        z_trunk = hostlane.to_torch(ttnn.from_device(z_tt), lambda z: z.float().reshape(NT, NT, C_Z))
+        z_trunk = hostlane.to_torch(ttnn.from_device(z_tt),
+                                    lambda z: z.float().reshape(Np, Np, C_Z)[:NT, :NT])
+        F = torch.nn.functional
+        relp_p = F.pad(relp, (0, 0, 0, Np - NT, 0, Np - NT), value=_pad_poison()) if Np > NT else relp
         # diffusion pair conditioning (once, t-independent): conditioned pair_z
-        pz = self._diffusion_pair_cond(z_tt, relp, device=self._pz_device())
+        pz = self._diffusion_pair_cond(z_tt, relp_p, device=self._pz_device())
         # diffusion p_lm cache also carries the (conditioned) pair-z broadcast to atom pairs; the DiT
         # pair input is t-independent, so LN(pair_z) is made once (or the host biases of the fp32 fallback)
-        z_term, pz_cond = self._pair_z_seam(pz, NT, fi["a2t"], nb, nq, nk)
+        z_term, pz_cond = self._pair_z_seam(pz, Np, fi["a2t"], nb, nq, nk)
         p_lm = p_lm + z_term
+        if Np > NT:
+            s_inputs_c = F.pad(s_inputs, (0, 0, 0, Np - NT), value=_pad_poison())
+            S_c = F.pad(S, (0, Np - NT))
+            tok_pad_bias = torch.zeros(Np, Np)
+            tok_pad_bias[:, NT:] = _T._SDPA32_PAD_MASK / (self.diffusion.DIT_HEAD_DIM ** 0.5)
+            pz_cond["structural_pair_attn_bias"] = tok_pad_bias
+        else:
+            s_inputs_c, S_c = s_inputs, S
         # 4) EDM sampler
-        cond = {"s_trunk": s_trunk, "s_inputs": s_inputs, "c_l": c_l,
-                "p_lm": p_lm, "S": S, "mask_trunked": mt.float(), **pz_cond}
+        cond = {"s_trunk": s_trunk_pad, "s_inputs": s_inputs_c, "c_l": c_l,
+                "p_lm": p_lm, "S": S_c, "mask_trunked": mt.float(), "n_real_atoms": N, **pz_cond}
         return cond, dict(N=N, NT=NT, s_inputs=s_inputs, s_trunk=s_trunk, z_trunk=z_trunk)
 
-    def _trunk_stage(self, feats, *, progress_fn=None, n_cycles=None, seed=None, msa_sample=None):
+    def _trunk_stage(self, feats, *, progress_fn=None, n_cycles=None, seed=None, msa_sample=None,
+                     keep_padded=False):
         """Input embedder, the diffusion's atom cache (c_l, p_lm) and the trunk, with the trunk's
         host inputs on the host lane: everything before the trunk is read back. Protenix and
         OpenDDE (which diffuses on its own token axis) both start here. Returns a dict with fi,
@@ -4045,7 +4087,6 @@ class Protenix:
                                      int(feats["atom_to_token_idx"].max()) + 1)
         fi = self._atom_feat_inputs(feats)
         N, NT, nb, nq, nk = fi["N"], fi["NT"], fi["nb"], fi["nq"], fi["nk"]
-        mt = fi["mt"]
         tt = self._tt
         # 1) s_inputs (input embedder atom encoder)
         atoms, emb_mt, Mmat = self._embedder_atoms(feats, fi)
@@ -4053,15 +4094,22 @@ class Protenix:
         s_inputs_tt = self.input_aae(*map(tt, atoms), emb_mt, tt(Mmat),
                                      tt(feats["restype"]), tt(feats["profile"]), tt(dm))
         s_inputs = self._to_host(s_inputs_tt)[:NT]
-        # 2) diffusion atom cache (c_l, p_lm) -- t-independent and gate-controlled
+        # 2) diffusion atom cache (c_l, p_lm) -- t-independent and gate-controlled, padded to
+        # bounded_rows(N) like input_aae so every atom-side kernel shares one bounded shape set.
+        NA = int(atoms[0].shape[0])
+        nb_d = int(emb_mt.shape[0])
+        fi["NA"] = NA
+        fi["nb"] = nb_d
+        fi["mt"] = emb_mt
+        fi["S_pad"] = torch.nn.functional.pad(fi["S"], (0, 0, 0, NA - N)) if NA > N else fi["S"]
         dtt = self.diffusion._up
-        mt_dev = dtt(mt.reshape(-1, 1).float())
+        mt_dev = dtt(emb_mt.reshape(-1, 1).float())
         # Only the sampler reads c_l and p_lm, so they are untilized on the lane while the trunk runs
         # (`_lane_host`); the main thread goes straight on to dispatch it.
-        c_l = self._lane_host(self.diff_feat.c_l(dtt(feats["ref_pos"]), dtt(fi["ref_charge_asinh"]),
-                                                 dtt(feats["ref_mask"].reshape(N, 1)), dtt(fi["f_in"])), (N, 128))
-        p_lm = self._lane_host(self.diff_feat.p_lm(dtt(fi["d"]), dtt(fi["v"]), dtt(fi["invd"]), mt_dev),
-                               (nb, nq, nk, 16))
+        c_l = self._lane_host(self.diff_feat.c_l(dtt(atoms[0]), dtt(atoms[1]),
+                                                 dtt(atoms[2]), dtt(atoms[3])), (NA, 128))
+        p_lm = self._lane_host(self.diff_feat.p_lm(dtt(atoms[4]), dtt(atoms[5]), dtt(atoms[6]), mt_dev),
+                               (nb_d, nq, nk, 16))
         # 3) trunk
         import tt_bio.tenstorrent as _TT
         relp, host = trunk_host.result()
@@ -4075,7 +4123,7 @@ class Protenix:
             msa_sample = (None, gen.manual_seed(seed) if seed is not None else gen)
         s_trunk_tt, z_tt = self.trunk(feats, s_inputs, relp, feats["token_bonds"],
                                       progress_fn=progress_fn, n_cycles=n_cycles, host=host,
-                                      msa_sample=msa_sample)
+                                      msa_sample=msa_sample, keep_padded=keep_padded)
         return dict(fi=fi, s_inputs=s_inputs, c_l=c_l.result(), p_lm=p_lm.result(), relp=relp,
                     s_trunk_tt=s_trunk_tt, z_tt=z_tt)
 
@@ -4787,7 +4835,7 @@ class Trunk(_KeyedWeights):
                     te_at=[self._host_cast(t.unsqueeze(0)) for t in te_at], ms=ms)
 
     def __call__(self, feat, s_inputs, relp, token_bonds, progress_fn=None, n_cycles=None, host=None,
-                 msa_sample=None):
+                 msa_sample=None, keep_padded=False):
         """feat: dict with template_* / msa / has_deletion / deletion_value / asym_id (host
         tensors). s_inputs (N,449), relp (N,N,139), token_bonds (N,N) host. n_cycles is the
         number of recycling iterations (default: the checkpoint's own, via trunk_recycles --
@@ -5077,7 +5125,7 @@ class Trunk(_KeyedWeights):
         # The trunk's final conditioning. If cycle 0's blocks matched but this differs, the
         # divergence is born in a later cycle; if this matches too, the trunk is fully exonerated
         # and only the diffusion path (and the allocator state it inherits) can explain the fold.
-        if pad:
+        if pad and not keep_padded:
             s = ttnn.slice(s, (0, 0), (n_real, s.shape[1]))
             z3 = ttnn.slice(z3, (0, 0, 0, 0), (1, n_real, n_real, z3.shape[3]))
         trunk_tap("trunk_exit:s_trunk", s, always=True)

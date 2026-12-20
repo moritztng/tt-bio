@@ -123,7 +123,7 @@ void kernel_main() {
             for (uint32_t t0 = 0; t0 < 32; t0 += 4) {
                 tile_regs_acquire();
                 if constexpr (ABL & 2) {
-                } else if (MASK && q < CT2 / 2) {
+                } else if (MASK) {
                     mul_bcast_rows_init_short(g_cb, m_cb);
                     for (uint32_t i = 0; i < 4; ++i) mul_tiles_bcast_rows(g_cb, m_cb, t0 + i, t0 + i, i);
                     binary_dest_reuse_tiles_init<EltwiseBinaryType::ELWMUL, EltwiseBinaryReuseDestType::DEST_TO_SRCB>(

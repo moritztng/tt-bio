@@ -46,13 +46,14 @@ def test_the_shape_wormhole_never_routed_is_the_one_that_carries_the_win():
 
 
 def test_the_blackhole_default_is_the_graded_half_not_the_failed_one():
-    """Grade 2 failed the f16-accumulation table, Grade 4 passed keepacc, so keepacc is what ships.
+    """The Blackhole table is opt-in (D-rfn-263); when enabled it defaults to keepacc.
 
-    Both gates default on: a Blackhole grid takes a Blackhole table (`TT_BIO_TOK_MIN_MM_BH=0`
-    returns to the Wormhole blocks) and that table is the keepacc one, so the graded-NO f16 half
-    is reachable only by asking for it with `TT_BIO_TOK_MIN_MM_BH_KEEPACC=0`.
+    On the merged landing tree, keepacc lost to the Wormhole block table at 256 b32 l16 on both
+    qb2 (-0.46%) and qb1 (-0.70% clock-scaled) and tied/lost at 128 b64. `TT_BIO_TOK_MIN_MM_BH=1`
+    opts in for measurement, and `TT_BIO_TOK_MIN_MM_BH_KEEPACC` stays True so the graded-NO f16
+    half is reachable only with `TT_BIO_TOK_MIN_MM_BH_KEEPACC=0`.
     """
-    assert trunk._TOK_MIN_MM_USE_BH is True
+    assert trunk._TOK_MIN_MM_USE_BH is False
     assert trunk._TOK_MIN_MM_BH_KEEPACC_ON is True
 
 

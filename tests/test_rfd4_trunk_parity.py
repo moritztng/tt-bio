@@ -241,7 +241,7 @@ _MODES = {"bf16": (None, REF.bf16), "mixed": (ttnn.float32, REF.bf16_mixed)}
 @pytest.mark.device
 @pytest.mark.parametrize("nlayers,cycles,mode", [(4, 2, "bf16"), (4, 2, "mixed"), (14, 6, "mixed")],
                          ids=["4x2-bf16", "4x2-mixed", "14x6-mixed"])
-def test_trunk_stack(nlayers, cycles, mode):
+def test_trunk_stack(nlayers, cycles, mode, monkeypatch):
     """The stack with its recycles: `nlayers` blocks (pair update after every second but the last)
     run `cycles` times, each cycle with its own conditioning. 14 x 6 is the release model at the
     first band of the thinking_medium schedule (6 recycles).
@@ -250,7 +250,12 @@ def test_trunk_stack(nlayers, cycles, mode):
     (`precision: bf16-mixed`) runs on a GPU. On these random weights its z is graded on the floor
     alone (see below); `test_rfd4_trunk_golden.py::test_released_trunk_14x6_recycles` is the same
     stack on the released weights, graded on the bar.
+
+    Pinned to `NORMAL_LEVERS` so this test grades the recipe `REF.trunk` models; the arch-specific
+    precision levers in `WH_NORMAL_LEVERS` (such as `pair_block_lofi` and `mask_at_mix_z8`) are
+    gated by `test_rfd4_trunk_golden.py` and the n=32 binder grade.
     """
+    monkeypatch.setenv("TT_BIO_LEVERS", ",".join(sorted(TR.NORMAL_LEVERS)))
     res_dtype, rnd = _MODES[mode]
     dev = T.get_device()
     w = REF.trunk_weights(nlayers, DIM, DIM_PAIR, DIM_COND, HEADS, seed=11)
@@ -357,9 +362,13 @@ def test_mask_at_mix_zeroes_the_padded_tokens(monkeypatch):
 
 
 @pytest.mark.device
-def test_trunk_run_bucketed_ragged_length():
+def test_trunk_run_bucketed_ragged_length(monkeypatch):
     """`Trunk.run_bucketed` on a ragged 100-token input: it pads to the 32 bucket (128) itself, and the
-    answer is graded against float64 run at 100 tokens with no padding at all."""
+    answer is graded against float64 run at 100 tokens with no padding at all.
+
+    Pinned to `NORMAL_LEVERS` so this test grades the recipe `REF.trunk` models; `WH_NORMAL_LEVERS`
+    precision levers are gated by `test_rfd4_trunk_golden.py` and the n=32 binder grade."""
+    monkeypatch.setenv("TT_BIO_LEVERS", ",".join(sorted(TR.NORMAL_LEVERS)))
     dev = T.get_device()
     nlayers, cycles = 4, 2
     w = REF.trunk_weights(nlayers, DIM, DIM_PAIR, DIM_COND, HEADS, seed=21)
