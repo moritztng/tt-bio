@@ -1322,7 +1322,7 @@ def openfold3_device_fold_many(model, hosts: list["OpenFold3HostInputs"], *,
     from tt_bio.envflags import env_flag
     from tt_bio.openfold3_host_prep import (
         DEVICE_REF_ATOM, ref_atom_embed, ref_atom_embed_device,
-        input_atom_transformer, run_input_atom_encoder)
+        input_atom_transformer, prep_input_atom_encoder, exec_input_atom_encoder)
     from tt_bio.openfold3_weights import _sub
     from tt_bio.tenstorrent import input_shapes, program_cache_for
 
@@ -1335,30 +1335,37 @@ def openfold3_device_fold_many(model, hosts: list["OpenFold3HostInputs"], *,
 
     rafe_sd = _sub(model.sd, "diffusion_module.atom_attn_enc.ref_atom_feature_embedder")
     use_dev_rafe = env_flag(DEVICE_REF_ATOM, False)
-    rafe_futs = None
-    if not use_dev_rafe:
-        pool = getattr(model, "_rafe_pool", None)
-        if pool is None:
-            pool = ThreadPoolExecutor(max_workers=min(4, B), thread_name_prefix="of3-rafe")
-            model._rafe_pool = pool
-        rafe_futs = [pool.submit(ref_atom_embed, rafe_sd, h.features) for h in hosts]
+    pool = getattr(model, "_rafe_pool", None)
+    if pool is None:
+        pool = ThreadPoolExecutor(max_workers=min(4, max(1, B)), thread_name_prefix="of3-prep")
+        model._rafe_pool = pool
+
+    def _cpu_prep(h):
+        iae_p = prep_input_atom_encoder(model.sd, h.features, h.aux)
+        dm_rp = None if use_dev_rafe else ref_atom_embed(rafe_sd, h.features)
+        return iae_p, dm_rp
+
+    prep_futs = [pool.submit(_cpu_prep, h) for h in hosts]
 
     targets = []
     for k, host in enumerate(hosts):
-        ai = run_input_atom_encoder(dev, model.ckc, model.sd, host.features, host.aux,
-                                    model.input_atom_transformer)
-        s_input = _torch.cat(
-            [ai, host.features["restype"], host.features["profile"],
-             host.features["deletion_mean"].unsqueeze(-1)], dim=-1)
-        if use_dev_rafe:
-            cl0, plm0 = None, None
-            cl0_d, plm0_d = ref_atom_embed_device(
-                model.ckc, rafe_sd, host.features, host.aux["atom_mask"], n_pad=host.aux["NP"])
-        else:
-            cl0_d, plm0_d = None, None
-            cl0, plm0 = rafe_futs[k].result()
+        def _finish(tk, _k=k, _host=host):
+            iae_p, dm_rp = prep_futs[_k].result()
+            ai = exec_input_atom_encoder(dev, model.ckc, model.sd, iae_p, _host.aux,
+                                         model.input_atom_transformer)
+            tk["s_input"] = _torch.cat(
+                [ai, _host.features["restype"], _host.features["profile"],
+                 _host.features["deletion_mean"].unsqueeze(-1)], dim=-1)
+            if use_dev_rafe:
+                cl0_d, plm0_d = ref_atom_embed_device(
+                    model.ckc, rafe_sd, _host.features, _host.aux["atom_mask"], n_pad=_host.aux["NP"])
+                tk["dm_aux_host"]["cl0_d"] = cl0_d
+                tk["dm_aux_host"]["plm0_d"] = plm0_d
+            else:
+                tk["dm_aux_host"]["cl0"], tk["dm_aux_host"]["plm0"] = dm_rp
+
         dm_aux_host = dict(
-            cl0=cl0, plm0=plm0, cl0_d=cl0_d, plm0_d=plm0_d, atom_mask=host.aux["atom_mask"],
+            cl0=None, plm0=None, cl0_d=None, plm0_d=None, atom_mask=host.aux["atom_mask"],
             atom_to_token_index=host.aux["atom_to_token_index"],
             npe_q_indices=host.aux["npe_q_indices"], npe_k_indices=host.aux["npe_k_indices"],
             zij_mask=host.aux["zij_mask"], key_block_idxs=host.aux["key_block_idxs"],
@@ -1383,8 +1390,9 @@ def openfold3_device_fold_many(model, hosts: list["OpenFold3HostInputs"], *,
                 "start_atom_index", "atom_mask", "token_mask",
                 "num_atoms_per_token", "asym_id")})
         targets.append(dict(
+            prepare=_finish,
             template_feat=host.template_feat, template_slots=host.template_slots,
-            msa_feat=host.msa_feat, s_input=s_input,
+            msa_feat=host.msa_feat, s_input=None,
             relpos=host.relpos, token_bonds=host.features["token_bonds"],
             token_mask=host.features["token_mask"], dm_aux_host=dm_aux_host,
             n_atom=host.aux["n_atom"], n_token=host.aux["n_token"],
