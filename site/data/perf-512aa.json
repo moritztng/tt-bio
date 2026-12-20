@@ -372,12 +372,12 @@
           "when": "2026-12-19T01:11:15Z",
           "parity": "Passes its release-gate accuracy check against the reference implementation on Blackhole, with an MSA (tt-bio 469ed1356)",
           "fast": {
-            "s_per_fold": 26.611,
+            "s_per_fold": 25.805,
             "n": 4,
-            "spread_pct": 1.1,
+            "spread_pct": 2.91,
             "aiclk_mhz": 1350,
-            "versions": "tt-bio main 760ca41e9, ttnn 0.68.0, qb1 p150a card 0",
-            "when": "2026-12-19T16:58:14Z"
+            "versions": "tt-bio main b6f901fec, ttnn 0.68.0, qb1 p150a card 0",
+            "when": "2026-12-20T12:58:03Z"
           }
         },
         "h200": {
@@ -662,12 +662,12 @@
           "when": "2026-12-19T01:32:48Z",
           "parity": "Passes both release-gate accuracy checks against the reference implementation on Blackhole (tt-bio 469ed1356)",
           "fast": {
-            "s_per_fold": 8.316,
+            "s_per_fold": 7.761,
             "n": 4,
-            "spread_pct": 0.64,
+            "spread_pct": 0.85,
             "aiclk_mhz": 1350,
-            "versions": "tt-bio main 4e68067a3, ttnn 0.68.0, qb1 p150a card 1",
-            "when": "2026-12-19T01:36:08Z"
+            "versions": "tt-bio main b6f901fec, ttnn 0.68.0, qb1 p150a card 0",
+            "when": "2026-12-20T12:59:06Z"
           }
         },
         "h200": {
@@ -1461,13 +1461,13 @@
         "cells": {
           "p150a": {
             "status": "measured",
-            "s_per_batch": 0.05283,
+            "s_per_batch": 0.05626,
             "n": 7,
-            "spread_pct": 27.24,
+            "spread_pct": 68.4,
             "batch": 7,
             "aiclk_mhz": 1350,
-            "versions": "tt-bio main 760ca41e9, ttnn 0.68.0, qb1 p150a card 0",
-            "when": "2026-12-19T17:20:25Z",
+            "versions": "tt-bio main b6f901fec, ttnn 0.68.0, qb1 p150a card 0",
+            "when": "2026-12-20T13:23:58Z",
             "parity": "Passes its release-gate accuracy check against the reference implementation on Blackhole (tt-bio 469ed1356)",
             "fast": {
               "s_per_batch": 0.05603,
