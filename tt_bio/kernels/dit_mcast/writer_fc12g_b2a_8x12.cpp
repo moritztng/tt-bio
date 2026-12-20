@@ -38,7 +38,10 @@ void kernel_main() {
 
     const uint32_t r_idx = (ly < 8) ? ly : lx;
     const uint32_t c_idx = (ly < 8) ? lx : 11;
-    const uint32_t row0 = r_idx * 2, row1 = row0 + 1, n2_start = c_idx * 2;
+#ifndef FC12G_M_CHUNKS
+#define FC12G_M_CHUNKS 1
+#endif
+    const uint32_t row0_base = r_idx * 2, n2_start = c_idx * 2;
     const bool is_sender = (r_idx == 0);
 
     const auto w1_acc = TensorAccessor(w1_args, w1_addr);
@@ -158,13 +161,16 @@ void kernel_main() {
         cb_push_back(cb_w2, 48);
     }
 
-    // ---- Output write (2x2 tiles) ----
-    cb_wait_front(cb_out, 4);
-    const uint32_t ro = get_read_ptr(cb_out);
-    noc_async_write_page(row0 * NT2 + n2_start,     o_acc, ro);
-    noc_async_write_page(row0 * NT2 + n2_start + 1, o_acc, ro + tb_o);
-    noc_async_write_page(row1 * NT2 + n2_start,     o_acc, ro + 2 * tb_o);
-    noc_async_write_page(row1 * NT2 + n2_start + 1, o_acc, ro + 3 * tb_o);
-    noc_async_write_barrier();
-    cb_pop_front(cb_out, 4);
+    // ---- Output write (2x2 tiles per chunk) ----
+    for (uint32_t mc = 0; mc < FC12G_M_CHUNKS; ++mc) {
+        const uint32_t row0 = mc * 16 + row0_base, row1 = row0 + 1;
+        cb_wait_front(cb_out, 4);
+        const uint32_t ro = get_read_ptr(cb_out);
+        noc_async_write_page(row0 * NT2 + n2_start,     o_acc, ro);
+        noc_async_write_page(row0 * NT2 + n2_start + 1, o_acc, ro + tb_o);
+        noc_async_write_page(row1 * NT2 + n2_start,     o_acc, ro + 2 * tb_o);
+        noc_async_write_page(row1 * NT2 + n2_start + 1, o_acc, ro + 3 * tb_o);
+        noc_async_write_barrier();
+        cb_pop_front(cb_out, 4);
+    }
 }
