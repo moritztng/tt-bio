@@ -30,7 +30,8 @@ def main() -> int:
                         assert not (wh_only_promoted & s), f"{key} unexpectedly has {wh_only_promoted & s}"
                     else:
                         assert not (promoted & s), f"{key} unexpectedly has {promoted & s}"
-        assert ("trimul_t1_stats" in TR.WH_NORMAL_LEVERS) and ("trimul_t1_stats" not in TR.WH_FAST_LEVERS)
+        assert ("trimul_t1_stats" in TR.WH_NORMAL_LEVERS) and ("trimul_t1_stats" in TR.WH_FAST_LEVERS)
+        assert "trimul_t1_stats" not in (TR.NORMAL_LEVERS | TR.FAST_LEVERS | TR.BH_NORMAL_LEVERS | TR.BH_FAST_LEVERS)
         assert promoted <= TR.TRAIN_DROPS
         assert OR._resolve_params(False) == {
             "gran": 4, "wfl": False, "dst2": False, "acc4": False, "fast_pj": False, "stats_fast": 0,
