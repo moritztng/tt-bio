@@ -738,14 +738,15 @@ BH_X8_N = WH_X8 | {"trimul_t1g8", "apb_sdpa", "apb_qkvf"} | TRIMUL_HIFI2
 #   opendde-v2 normal, 28VJ_512 (samples=1, 1262-1337 MHz): 42.8141 -> 41.6248 s (1.0286x, -1.189 s)
 #   opendde-v2 --fast, 9TH6_512 (samples=5, 1331-1350 MHz): 48.5378 -> 47.5963 s (1.0198x, -0.942 s, reach 1088/fold)
 # Blackhole normal BXF-DDEV2-2X stack: fused OPM prologue+chunked core, bfp8 near-rounded IL16 T1 with
-# fused gate + 4-warp gather, HiFi2 T2 tail, LUT2 SiLU transition, direct relp_gather, and bf16 paircond +
+# fused gate + 4-warp gather, HiFi2 T2 tail, LUT2 SiLU transition, direct relp_gather, and
 # bfp8-weight fp32-acc DiT (`dit_lp_w8`) + 96-core multicast gated residual (`dit_gres_96`).
+# `dit_z16` is omitted: it failed inter-bond RMS on 7zj4 (above) and pushed S512 dockq/tm CIs past 0.
 BH_NORMAL_BXF2X = frozenset({
     "opm_prologue", "opm_fused_chunked",
     "trimul_t1b8", "trimul_t1b8_near", "trimul_t1b8_il16",
     "trimul_tail_hifi2", "trimul_t1_fgate", "trimul_t1_gwrp4",
     "ws_lut2", "relp_gather",
-    "dit_z16", "dit_lp_w8", "dit_gres_96",
+    "dit_lp_w8", "dit_gres_96",
 })
 BH_NORMAL_LEVERS = ((NORMAL_LEVERS - WS_CHAIN - WH_APB - PAIR16 - {"dit_kc"} - WH_PVD_N)
                     | {"trimul_bres_bh", "trimul_t1_il4", "trimul_t1_wstream", "trimul_t2_wmc", "ws_hsplit_wmc",
@@ -827,14 +828,15 @@ BH_FAST_DIT17 = frozenset({"dit_w8", "dit_act_l1", "dit_act_l1_tok", "dit_bias8"
                            "dit_cond_sh8", "dit_cond_hifi2", "dit_qkvf_h2", "dit_sdpa_rd", "dit_qsplit",
                            "dit_sig_bf16", "dit_sig_cons", "atom_adaln32", "atom_kvw", "atom_mod",
                            "atom_trans_gres"})
-# Blackhole fast BXF-DDEV2-2X stack: same OPM/T1/LUT2/relp/DiT-w8/gres96 block plus LoFi T1/triatt/DiT;
-# drops triatt_ln_b8/triatt_ln_b8g which regress on Blackhole.
+# Blackhole fast BXF-DDEV2-2X stack: same OPM/T1/LUT2/relp/DiT-w8/gres96 block plus LoFi T1/triatt;
+# drops triatt_ln_b8/triatt_ln_b8g (BH regression) and dit_lofi (dit_lp_w8+dit_lofi dropped S512
+# DockQ -0.3434 / CA-lDDT -0.1842 for 0.00 s on cfcb_512; 9TY2_512 s101 ipTM 0.5088 -> 0.8559).
 BH_FAST_BXF2X = frozenset({
     "opm_prologue", "opm_fused_chunked",
     "trimul_t1b8", "trimul_t1b8_near", "trimul_t1b8_il16",
     "trimul_tail_hifi2", "trimul_t1_lofi", "trimul_t1_fgate", "trimul_t1_gwrp4",
     "triatt_lofi", "ws_lut2", "relp_gather",
-    "dit_lp_w8", "dit_lofi", "dit_gres_96",
+    "dit_lp_w8", "dit_gres_96",
 })
 BH_FAST_LEVERS = (((WH_FAST_LEVERS - WH_X8 - WH_FAST_S2 - WH_PVD_F) | WS_FAST
                   | {"ws_lofi", "trimul_bres_bh", "trimul_t1_c512", "trimul_t1_wstream"}
