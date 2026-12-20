@@ -8,7 +8,7 @@ from tt_bio.rfd4 import trunk as R
 
 
 def test_t1_levers_registered_and_dropped_in_training():
-    for name in ("trimul_t1_lofi", "t1_ln_nogb", "trimul_t1_xn8", "trimul_t1_wpair"):
+    for name in ("trimul_t1_lofi", "t1_ln_nogb", "trimul_t1_xn8", "trimul_t1_wpair", "trimul_t1_gwrp4"):
         assert name in T.LEVERS
         assert name in T.UNGRADED_LEVERS
         assert name in R.TRAIN_DROPS
@@ -16,7 +16,7 @@ def test_t1_levers_registered_and_dropped_in_training():
 
 def test_t1_stack_is_wormhole_only():
     """The graded stack is on by default for RFD4 on Wormhole, normal and --fast, and reaches nothing else."""
-    assert R.WH_T1_LEVERS == {"trimul_t1_lofi", "t1_ln_nogb", "trimul_t1_xn8", "trimul_t1_wpair"}
+    assert R.WH_T1_LEVERS == {"trimul_t1_lofi", "t1_ln_nogb", "trimul_t1_xn8", "trimul_t1_wpair", "trimul_t1_gwrp4"}
     assert R.WH_T1_LEVERS <= R.WH_NORMAL_LEVERS
     assert R.WH_T1_LEVERS <= R.WH_FAST_LEVERS
     # Blackhole's sets, RFD4 training and every other model's set are untouched.
@@ -75,13 +75,13 @@ def test_t1_cb_plan_nogb_xn8_ln_batch_fits_wh_l1():
     assert TT._t1_ln_batch_mb(2, 8, False, True, False, no_gb=0) == 0
 
 
-def test_t1_gwrp4_opt_in_and_l1_gate():
+def test_t1_gwrp4_promoted_on_wh_and_l1_gate():
     name = "trimul_t1_gwrp4"
     assert name in T.LEVERS
     assert name in T.UNGRADED_LEVERS
     assert name in R.TRAIN_DROPS
-    assert name not in R.WH_NORMAL_LEVERS
-    assert name not in R.WH_FAST_LEVERS
+    assert name in R.WH_NORMAL_LEVERS
+    assert name in R.WH_FAST_LEVERS
     assert name not in R.NORMAL_LEVERS
     assert name not in R.FAST_LEVERS
     wh_gate = 0.85 * 1_395_424
