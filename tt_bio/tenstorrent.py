@@ -1136,6 +1136,9 @@ _FAST_MODE = False
 #   pair_block_lofi pair_block_fast with LoFi fc1/fc3 matmuls, bfp8 internal activations (WS_ACT8), and HiFi4 kept on
 #                   the LN prologue and pair-bias matmul (LN_FIDELITY/WS_PB_FID). Graded on RFD4 Wormhole sets,
 #                   normal and --fast (rfd4.trunk.WH_NORMAL_LEVERS, WH_FAST_LEVERS, state/rfn/WH-TRANSITION.md)
+#   pair_block_lofi_h2 pair_block_lofi with HiFi2 LN/PB, bf16 LN/PB temporaries (mean kept in fp32), fused var+rstd
+#                   (LN_FUSE_RSTD), baked 1/C tile (WS_PB_INVC_TILE), in-place cb_out aliasing (WS_PB_NO_ZB_PACK),
+#                   and minimal srcA/srcB reconfigs (WS_PB_MIN_RECFG / WS_PB_NO_RECFG, WS_FC1_SRCAREG). Opt-in; ungraded.
 #   pair_x8         with pair_batch, the triangle contraction writes its channel-major output as bfp8 where the batched
 #                   move back (`permute_back_pk`) takes it, which reads it so and writes bf16: the one tensor written and
 #                   read through DRAM between them halves. bfp8 blocks run along j inside one channel, and the tail
@@ -1192,7 +1195,7 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
           "trimul_t1_c448g2",
             "trimul_t2fold", "dit_mask8", "trimul_bres_b8", "ws_b8_plain", "dit_shard", "dit_shoist_mm", "dit_step_mm", "dit_fc123g", "dit_tl1", "dit_cond_grid", "dit_cond_l1", "dit_act_l1", "trimul_t1_psig", "trimul_t2_psig", "pz_device", "dit_mod16", "pair_mm_tr", "triatt_q10", "bres_ta_hifi3", "pair_block", "pair_tail",
            "pair_bias_rms", "pair_write_res", "dit_cond_steps", "trimul_bres_hifi2", "pair_tail_small", "pair_bf16z",
-           "pair_tail_cm", "pair_batch", "pair_block_hifi2", "pair_block_fast", "pair_block_lofi", "trimul_t1g8", "trimul_tail_hifi2", "pair_bfp8z",
+           "pair_tail_cm", "pair_batch", "pair_block_hifi2", "pair_block_fast", "pair_block_lofi", "pair_block_lofi_h2", "trimul_t1g8", "trimul_tail_hifi2", "pair_bfp8z",
            "trimul_t1_fgate", "trimul_t1_fgmask", "trimul_t1b8_near", "pair_x8", "pair_x8t", "triatt_sdpa_f32s", "tok_recycle_mm", "tok_w8", "trimul_x8", "ws_ln_resid", "dit_pad_short", "bg_featproc", "ef2_msa_ffn", "ef2_opm_proj",
            "trimul_t1_gx", "trimul_t1_big", "trimul_t1_lnpass", "trimul_t1split", "trimul_t1_hrr", "trimul_t1_b8b", "adaln_at", "adaln32", "dit_kl1", "mask_at_mix", "mask_at_mix_z8", "trunk_trace", "dit_z16",
            "dit_qkvf_h4", "dit_rec_at", "dit_rec_k", "dit_rec_g",
