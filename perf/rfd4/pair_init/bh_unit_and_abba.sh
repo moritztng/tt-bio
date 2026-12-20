@@ -8,7 +8,7 @@ ROOT="$(cd "$(dirname "$0")/../../.." && pwd)"
 PY="/home/ttuser/tt-bio-dev/env/bin/python"
 W="/home/ttuser/rfd4-bundle"
 SPEC512="/home/ttuser/rfn-census/inputs/pdl1-512.yaml"
-PART="p300c-dev"
+PART="${PART:-p300c-dev}"
 
 mkdir -p "$OUT"
 export PATH="$HOME/.local/bin:/home/ttuser/.tenstorrent-venv/bin:/home/ttuser/tt-bio-dev/env/bin:$PATH"
