@@ -82,15 +82,17 @@ def test_pair_stream_fusions_are_wormhole_only(monkeypatch, wormhole):
     assert ("mask_at_mix_z8" in TR.mode_levers()) == wormhole
     assert TR.WH_TOKBLOCK_LEVERS <= TR.mode_levers()
     if wormhole:
-        expected = TR.NORMAL_LEVERS | {"pair_block_lofi", "rfd4_pair_init"}
+        expected = TR.NORMAL_LEVERS | {"pair_block_lofi", "pair_block_lofi_h2", "rfd4_pair_init"}
         assert (TR.mode_levers() - wh_only - wh_psig_near - wh_both - {"mask_at_mix_z8"}
                 - TR.WH_TOKEN_LEVERS - TR.WH_T1_LEVERS - TR.WH_TOKBLOCK_LEVERS) == expected
         assert TR.WH_T1_LEVERS <= TR.mode_levers()
         assert "rfd4_pair_init" in TR.mode_levers()
+        assert "pair_block_lofi_h2" in TR.mode_levers()
     else:
         assert TR.mode_levers() == TR.BH_NORMAL_LEVERS
         assert not (TR.WH_T1_LEVERS - {"trimul_t1_lofi"}) & TR.mode_levers()
         assert "rfd4_pair_init" not in TR.mode_levers()
+        assert "pair_block_lofi_h2" not in TR.mode_levers()
     monkeypatch.setattr(T, "_FAST_MODE", True)
     assert (wh_only <= TR.mode_levers()) == wormhole
     assert (TR.WH_T1_LEVERS <= TR.mode_levers()) == wormhole
@@ -98,12 +100,15 @@ def test_pair_stream_fusions_are_wormhole_only(monkeypatch, wormhole):
     assert wh_both <= TR.mode_levers()
     assert wh_psig_near <= TR.mode_levers()
     assert ("rfd4_pair_init" in TR.mode_levers()) == wormhole
+    assert ("pair_block_lofi_h2" in TR.mode_levers()) == wormhole
     assert TR.WH_TOKBLOCK_LEVERS <= TR.TRAIN_DROPS
     assert TR.WH_T1_LEVERS <= TR.TRAIN_DROPS
     assert "rfd4_pair_init" in TR.TRAIN_DROPS
+    assert "pair_block_lofi_h2" in TR.TRAIN_DROPS
     assert not (TR.WH_TOKBLOCK_LEVERS & TR.mode_levers(training=True))
     assert not (TR.WH_T1_LEVERS & TR.mode_levers(training=True))
     assert "rfd4_pair_init" not in TR.mode_levers(training=True)
+    assert "pair_block_lofi_h2" not in TR.mode_levers(training=True)
     if wormhole:
         assert TR.mode_levers() == TR.WH_NORMAL_LEVERS == TR.WH_FAST_LEVERS
     else:
