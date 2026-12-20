@@ -235,22 +235,16 @@ class StructuralTokenExpander(_KeyedWeights):
 
     def _attn_bias(self, pf):
         """Scalar-weighted mask sum + role-pair-type bias -> ttnn (clen, Ns).
-        Mask scaling by the (scalar) learned weights is host-side; the additive
-        assembly runs on device."""
+        Assembled in fp32 on host so only one tensor crosses PCIe per chunk."""
         w = self._w
         rpt = pf["role_pair_type"]
-        role_pair_bias = w["attn_bias_role_pair_type"].index_select(0, rpt.reshape(-1)).reshape(rpt.shape)
-        terms = [
-            pf["same_parent_residue"].float() * float(w["attn_bias_same_parent"]),
-            pf["same_residue_twin"].float() * float(w["attn_bias_same_residue_twin"]),
-            pf["prev_bb_chain"].float() * float(w["attn_bias_prev_bb_chain"]),
-            pf["next_bb_chain"].float() * float(w["attn_bias_next_bb_chain"]),
-            role_pair_bias,
-        ]
-        ab = self._up(terms[0])
-        for t in terms[1:]:
-            ab = ttnn.add(ab, self._up(t))
-        return ab
+        ab_h = w["attn_bias_role_pair_type"].index_select(0, rpt.reshape(-1)).reshape(rpt.shape).float()
+        ab_h = (ab_h
+                + pf["same_parent_residue"].float() * float(w["attn_bias_same_parent"])
+                + pf["same_residue_twin"].float() * float(w["attn_bias_same_residue_twin"])
+                + pf["prev_bb_chain"].float() * float(w["attn_bias_prev_bb_chain"])
+                + pf["next_bb_chain"].float() * float(w["attn_bias_next_bb_chain"]))
+        return self._up(ab_h)
 
     def _pair_project_full(self, z_chunk_dev, role, row_index):
         """delta[a,b] = W[role[a]*n+role[b]] @ z[a,b], full 49-projection mode.
@@ -1104,13 +1098,14 @@ class OpenDDE:
         # builds it while the chip runs the refiner below (on the main thread the chip idled through
         # it: 45 ms at 256 tokens, 0.63 s at 1024 on one 8-thread host).
         parent = ifd["parent_residue_idx"]
-        relp_struct = hostlane.submit(P._generate_relp, {
+        relp_feats = {
             "asym_id": feats["asym_id"].index_select(0, parent),
             "residue_index": feats["residue_index"].index_select(0, parent),
             "entity_id": feats["entity_id"].index_select(0, parent),
             "sym_id": feats["sym_id"].index_select(0, parent),
             "token_index": ifd["structural_token_index"],
-        })
+        }
+        relp_struct = None if _T.lever("relp_gather") else hostlane.submit(P._generate_relp, relp_feats)
 
         # 2) the novel seam: residue -> structural-token axis
         # The diffusion stage runs the structural axis at the refiner's bucketed width Nw, not Ns:
@@ -1126,15 +1121,14 @@ class OpenDDE:
         pad = Nw - Ns
         dram_peak(f"refiner done [Ns={Ns}, Nw={Nw}]")
         F = torch.nn.functional
-        def _pad_relp_struct(r):
-            rp = F.pad(r.result(), (0, 0, 0, pad, 0, pad))
-            pdt = ttnn.bfloat16 if _T.lever("dit_z16") else P.diffusion.dtype
-            if pdt == ttnn.bfloat16 and _T.lever("relp_gather"):
-                rg = P._paircond_relp_index(rp)
-                if rg is not None:
-                    return rg
-            return rp
-        relp_struct = hostlane.submit(_pad_relp_struct, relp_struct)
+        pdt = ttnn.bfloat16 if _T.lever("dit_z16") else P.diffusion.dtype
+        if relp_struct is None:
+            def _build_relp_gather():
+                rg = P._paircond_relp_from_feats(relp_feats, Nw, pdt)
+                return rg if rg is not None else F.pad(P._generate_relp(relp_feats), (0, 0, 0, pad, 0, pad))
+            relp_struct = hostlane.submit(_build_relp_gather)
+        else:
+            relp_struct = hostlane.submit(lambda r: F.pad(r.result(), (0, 0, 0, pad, 0, pad)), relp_struct)
         s_inputs_struct = F.pad(P._to_host(s_inputs_st, (Ns, self.expander.c_s_inputs)), (0, 0, 0, pad))
         s_struct = P._to_host(s_st, (Nw, self.expander.c_s))
         structural_attn_bias = F.pad(P._to_host(structural_attn_bias, (Ns, Ns)), (0, pad, 0, pad), value=-1e9)
