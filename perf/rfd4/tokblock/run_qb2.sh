@@ -3,10 +3,10 @@
 # (run2: tok_out_mm_gres + tok_adaln_node_norm, gated on probe_post_rms.py) at 128 b128 l64 (D-rfn-252).
 # Clock is sampled during every fold by fair/run.py.
 #
-# Usage (on qb2/qb1, from the staged tree): run_qb2.sh <run1|run2|probe3|run3|run4|grade128> <card> [outdir]
+# Usage (on qb2/qb1, from the staged tree): run_qb2.sh <run1|run2|probe3|run3|run4|run5_ship|grade128|grade128_ship> <card> [outdir]
 set -euo pipefail
-MODE="${1:?usage: run_qb2.sh <run1|run2|probe3|run3|run4|grade128> <card> [outdir]}"
-CARD="${2:?usage: run_qb2.sh <run1|run2|probe3|run3|run4|grade128> <card> [outdir]}"
+MODE="${1:?usage: run_qb2.sh <run1|run2|probe3|run3|run4|run5_ship|grade128|grade128_ship> <card> [outdir]}"
+CARD="${2:?usage: run_qb2.sh <run1|run2|probe3|run3|run4|run5_ship|grade128|grade128_ship> <card> [outdir]}"
 OUT="${3:-/home/ttuser/scratch/rfn-tokblock/${MODE}_qb2_c${CARD}}"
 ROOT="$(cd "$(dirname "$0")/../../.." && pwd)"
 PY="${PY:-/home/ttuser/tt-bio-dev/env/bin/python}"
@@ -125,6 +125,16 @@ elif [ "$MODE" = "run4" ]; then
   run_fair s2 500 "${STACK3[@]}" -- "${FAIR128[@]}" "${CELL[@]}" --out "$OUT/fair_s2"
   run_fair a2 500 "${KA[@]}"     -- "${FAIR128[@]}" "${CELL[@]}" --out "$OUT/fair_a2"
   run_fair base_b32 240 -- "${FAIR128[@]}" --batch 32 --lane-width 32 --out "$OUT/fair_base_b32"
+elif [ "$MODE" = "run5_ship" ]; then
+  # D-rfn-263: ABBA of S3 vs ship (TT_BIO_TOK_MIN_MM_BH=0, TT_BIO_TOK_MIN_MM_BH_KEEPACC=0) at 128 b128 l64.
+  SH=(TT_BIO_LEVERS="$V6" TT_BIO_BRES_WC=1,1 TT_BIO_OR_WFL=1 TT_BIO_TOK_MIN_MM_BH=0 TT_BIO_TOK_MIN_MM_BH_KEEPACC=0)
+  STACK3=("${SH[@]}")
+  STACK3[0]="TT_BIO_LEVERS=${V6},+tok_out_mm_gres,+tok_adaln_node_norm,+tok_fc_mm_gate"
+  run_fair a1 500 "${SH[@]}"     -- "${FAIR128[@]}" "${CELL[@]}" --out "$OUT/fair_a1"
+  run_fair s1 500 "${STACK3[@]}" -- "${FAIR128[@]}" "${CELL[@]}" --out "$OUT/fair_s1"
+  run_fair s2 500 "${STACK3[@]}" -- "${FAIR128[@]}" "${CELL[@]}" --out "$OUT/fair_s2"
+  run_fair a2 500 "${SH[@]}"     -- "${FAIR128[@]}" "${CELL[@]}" --out "$OUT/fair_a2"
+  run_fair base_b32 240 -- "${FAIR128[@]}" --batch 32 --lane-width 32 --out "$OUT/fair_base_b32"
 elif [ "$MODE" = "grade128" ]; then
   # Official n=64 grade legs on one card: keepacc (a-*) vs S3 (s3-*), 128 b16, seeds 1000/1010/1100/1110.
   STACK3=("${KA[@]}")
@@ -133,6 +143,17 @@ elif [ "$MODE" = "grade128" ]; then
       --batch 16 --lane-width 16 --batches 1 --max-attempts 2 --heads-on-card)
   for s in 1000 1010 1100 1110; do
     run_fair "a-$s"  300 "${KA[@]}"     -- "${GF[@]}" --seed "$s" --out "$OUT/a-$s"
+    run_fair "s3-$s" 300 "${STACK3[@]}" -- "${GF[@]}" --seed "$s" --out "$OUT/s3-$s"
+  done
+elif [ "$MODE" = "grade128_ship" ]; then
+  # Official n=64 grade legs on one card: ship (a-*) vs S3+ship (s3-*), 128 b16, seeds 1000/1010/1100/1110.
+  SH=(TT_BIO_LEVERS="$V6" TT_BIO_BRES_WC=1,1 TT_BIO_OR_WFL=1 TT_BIO_TOK_MIN_MM_BH=0 TT_BIO_TOK_MIN_MM_BH_KEEPACC=0)
+  STACK3=("${SH[@]}")
+  STACK3[0]="TT_BIO_LEVERS=${V6},+tok_out_mm_gres,+tok_adaln_node_norm,+tok_fc_mm_gate"
+  GF=(--spec "$SPEC128" --weights "$W" --part "$PART" --shared-box --max-foreign-cores 64 --quiet-timeout 0
+      --batch 16 --lane-width 16 --batches 1 --max-attempts 2 --heads-on-card)
+  for s in 1000 1010 1100 1110; do
+    run_fair "a-$s"  300 "${SH[@]}"     -- "${GF[@]}" --seed "$s" --out "$OUT/a-$s"
     run_fair "s3-$s" 300 "${STACK3[@]}" -- "${GF[@]}" --seed "$s" --out "$OUT/s3-$s"
   done
 else
