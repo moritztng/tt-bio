@@ -277,6 +277,151 @@ class OpenFold3FoldResult:
         return self.samples[self.best_index]
 
 
+_SASA_WORKER_SCRIPT = r"""
+import pickle, struct, sys
+import numpy as np
+import biotite.structure as struc
+
+stdin = sys.stdin.buffer
+stdout = sys.stdout.buffer
+def _read_exact(n):
+    buf = bytearray(n)
+    mv = memoryview(buf)
+    got = 0
+    while got < n:
+        k = stdin.readinto(mv[got:])
+        if not k:
+            return None
+        got += k
+    return bytes(buf)
+
+while True:
+    hdr = _read_exact(4)
+    if hdr is None:
+        break
+    (n,) = struct.unpack("<I", hdr)
+    payload = _read_exact(n)
+    if payload is None:
+        break
+    chains_meta, coords = pickle.loads(payload)
+    values = []
+    for idxs, res_ids, res_names, vdw, maxima in chains_meta:
+        n_a = len(idxs)
+        arr = struc.AtomArray(n_a)
+        arr.coord = coords[idxs]
+        arr.res_id = res_ids
+        arr.res_name = res_names
+        atom_sasa = struc.sasa(arr, vdw_radii=vdw)
+        residue_sasa = struc.apply_residue_wise(arr, atom_sasa, np.sum)
+        rasa = np.clip(residue_sasa / maxima, 0, 1)
+        half = 12
+        smoothed = np.convolve(
+            np.pad(rasa, (half, half), mode="reflect"), np.ones(25), mode="valid"
+        ) / 25
+        values.extend(smoothed)
+    val = float(np.mean(np.asarray(values) > 0.581)) if values else 0.0
+    stdout.write(struct.pack("<d", val))
+    stdout.flush()
+"""
+
+
+class _SasaWorkerPool:
+    """Lightweight subprocess pool running biotite.structure.sasa outside the main process GIL."""
+    def __init__(self, n_workers: int):
+        import atexit, subprocess, sys, threading
+        self._procs = []
+        self._locks = []
+        self._rr = 0
+        self._rr_lock = threading.Lock()
+        for _ in range(max(1, n_workers)):
+            proc = subprocess.Popen(
+                [sys.executable, "-c", _SASA_WORKER_SCRIPT],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                bufsize=0,
+            )
+            self._procs.append(proc)
+            self._locks.append(threading.Lock())
+        atexit.register(self.close)
+
+    def close(self):
+        for proc in self._procs:
+            try:
+                if proc.poll() is None:
+                    proc.stdin.close()
+                    proc.wait(timeout=1.0)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+        self._procs.clear()
+
+    def run(self, chains_meta, coords_np) -> float:
+        import pickle, struct
+        with self._rr_lock:
+            idx = self._rr % len(self._procs)
+            self._rr += 1
+        proc = self._procs[idx]
+        lock = self._locks[idx]
+        data = pickle.dumps((chains_meta, coords_np), protocol=pickle.HIGHEST_PROTOCOL)
+        with lock:
+            proc.stdin.write(struct.pack("<I", len(data)))
+            proc.stdin.write(data)
+            proc.stdin.flush()
+            out = proc.stdout.read(8)
+            if len(out) != 8:
+                raise RuntimeError("sasa worker EOF")
+            return struct.unpack("<d", out)[0]
+
+
+_SASA_META_CACHE: dict = {}
+
+
+def _sasa_chains_meta(atom_array):
+    key = id(atom_array)
+    cached = _SASA_META_CACHE.get(key)
+    if cached is not None and cached[0] is atom_array:
+        return cached[1]
+    import numpy as np
+    import biotite.structure as struc
+    from ._vendor.openfold3.core.data.resources.residues import (
+        RESIDUE_SASA_SCALES, MoleculeType,
+    )
+    prot_idx = np.flatnonzero(atom_array.molecule_type_id == MoleculeType.PROTEIN)
+    if prot_idx.size == 0:
+        meta = []
+    else:
+        prot = atom_array[prot_idx]
+        scale = RESIDUE_SASA_SCALES["Sander"]
+        meta = []
+        starts = struc.get_chain_starts(prot, add_exclusive_stop=True)
+        for ch_start, ch_end in zip(starts[:-1], starts[1:]):
+            sub_idx = prot_idx[ch_start:ch_end]
+            chain = prot[ch_start:ch_end]
+            vdw = np.array([struc.info.vdw_radius_protor(r, a)
+                            for r, a in zip(chain.res_name, chain.atom_name)], dtype=np.float64)
+            _, names = struc.get_residues(chain)
+            maxima = np.array([scale.get(name, 113.0) for name in names], dtype=np.float64)
+            meta.append((sub_idx, chain.res_id.copy(), chain.res_name.copy(), vdw, maxima))
+    if len(_SASA_META_CACHE) > 64:
+        _SASA_META_CACHE.clear()
+    _SASA_META_CACHE[key] = (atom_array, meta)
+    return meta
+
+
+def _disorder_score_fast(sasa_pool, atom_array, coordinates) -> float:
+    if sasa_pool is not None:
+        try:
+            meta = _sasa_chains_meta(atom_array)
+            if not meta:
+                return 0.0
+            coords_np = coordinates.detach().cpu().numpy().astype("float32", copy=False)
+            return sasa_pool.run(meta, coords_np)
+        except Exception:
+            pass
+    return _disorder_score(atom_array, coordinates)
+
+
 def _disorder_score(atom_array, coordinates) -> float:
     """OF3 sample-ranking disorder term from predicted protein RASA."""
     import numpy as np
@@ -337,10 +482,13 @@ def _quat_to_rot(q):
     ], dim=-1).reshape(*q.shape[:-1], 3, 3)
 
 
-def sample_rotation(dtype=torch.float32):
-    q = torch.randn(4, dtype=dtype)
+def sample_rotation(dtype=torch.float32, generator=None):
+    q = torch.randn(4, dtype=dtype, generator=generator)
     q = q / torch.linalg.norm(q)
     return _quat_to_rot(q)                      # [3, 3]
+
+
+_PAE_VEC_CACHE: dict = {}
 
 
 def _pae_bin_vectors(n_tok, asym_id, nb=64, max_a=32.0):
@@ -348,6 +496,11 @@ def _pae_bin_vectors(n_tok, asym_id, nb=64, max_a=32.0):
     PAE / PDE matrices) and the TM kernel at each token count pTM / ipTM and the chain reductions
     normalise on, built with the same expressions as `ConfidenceHead._ptm_iptm` and
     `_chain_confidence`, so `_BinProj` finds them by equality."""
+    key = (int(n_tok), int(nb), float(max_a),
+           None if asym_id is None else asym_id.detach().cpu().long().reshape(-1).numpy().tobytes())
+    cached = _PAE_VEC_CACHE.get(key)
+    if cached is not None:
+        return cached
     centers = (torch.arange(nb, dtype=torch.float32) + 0.5) * (max_a / nb)
     counts = {max(n_tok, 19)}
     if asym_id is not None:
@@ -362,6 +515,9 @@ def _pae_bin_vectors(n_tok, asym_id, nb=64, max_a=32.0):
     for n in sorted(counts):
         d0 = 1.24 * (n - 15) ** (1.0 / 3.0) - 1.8
         vecs.append(1.0 / (1.0 + (centers / d0) ** 2))
+    if len(_PAE_VEC_CACHE) > 64:
+        _PAE_VEC_CACHE.clear()
+    _PAE_VEC_CACHE[key] = vecs
     return vecs
 
 
@@ -515,18 +671,19 @@ class OpenFold3(Module):
 
     def _gen_rollout(self, noise_schedule, n_atom, seed):
         """Fresh per-step (rots, trans, noise, t, c_tau) + xl_init for one sample,
-        matching AF3 Algorithm 18/19 RNG call order (rots -> trans -> noise)."""
-        torch.manual_seed(seed)
-        xl_init = noise_schedule[0] * torch.randn(n_atom, 3, dtype=torch.float32)
+        matching AF3 Algorithm 18/19 RNG call order (rots -> trans -> noise).
+        Uses a local per-call torch.Generator so concurrent fold_many threads never race."""
+        gen = torch.Generator().manual_seed(int(seed))
+        xl_init = noise_schedule[0] * torch.randn(n_atom, 3, dtype=torch.float32, generator=gen)
         rots_l, trans_l, noise_l, t_l, c_tau_l = [], [], [], [], []
         for tau in range(len(noise_schedule) - 1):
             c_tau = float(noise_schedule[tau + 1])
             gamma = self.gamma_0 if c_tau > self.gamma_min else 0
             t = float(noise_schedule[tau]) * (gamma + 1)
-            rots = sample_rotation()                              # [3, 3]
-            trans = 1.0 * torch.randn(3, dtype=torch.float32)     # [3]
+            rots = sample_rotation(generator=gen)                              # [3, 3]
+            trans = 1.0 * torch.randn(3, dtype=torch.float32, generator=gen)   # [3]
             noise = self.noise_scale * math.sqrt(max(t * t - float(noise_schedule[tau]) ** 2, 0.0)) \
-                * torch.randn(n_atom, 3, dtype=torch.float32)
+                * torch.randn(n_atom, 3, dtype=torch.float32, generator=gen)
             rots_l.append(rots); trans_l.append(trans); noise_l.append(noise)
             t_l.append(t); c_tau_l.append(c_tau)
         return xl_init, rots_l, trans_l, noise_l, t_l, c_tau_l
@@ -571,6 +728,7 @@ class OpenFold3(Module):
             use_zij_trunk_embedding=True, shared=shared,
             token_mask=rows(torch.ones(n_tok)) if pad else None,
             bin_vectors=None if vecs is None else torch.stack(vecs, -1),
+            need_resolved=False,
         )
         def _finish_post():
             nonlocal out
@@ -848,8 +1006,14 @@ class OpenFold3(Module):
             pool = ThreadPoolExecutor(max_workers=min(4, max(1, B)), thread_name_prefix="of3-dis")
             self._host_pool_many = pool
         noise_schedule = create_noise_schedule(no_rollout_steps, **self.ns_cfg)
-        rollout_futs = [pool.submit(self._gen_rollout, noise_schedule, int(tk["n_atom"]), int(tk["seed"]))
-                        for tk in targets]
+        n_atoms_pre = [int(tk["n_atom"]) for tk in targets]
+        rollout_futs = [pool.submit(self._gen_rollout, noise_schedule, n_atoms_pre[k], int(tk["seed"]))
+                        for k, tk in enumerate(targets)]
+        def _build_pre_smp():
+            rls = [f.result() for f in rollout_futs]
+            return rls, self.sampler.pack_rollout_many_steps(
+                [r[1] for r in rls], [r[2] for r in rls], [r[3] for r in rls], n_atoms_pre, NP)
+        pack_fut = pool.submit(_build_pre_smp)
 
         # 1. Per-target trunk + conditioning pair + NPE/pair-update invariants
         si_trunks, si_inputs, zij_trunks, zij_pads = [], [], [], []
@@ -981,7 +1145,7 @@ class OpenFold3(Module):
             atom_masks_host.append(dm_aux_host["atom_mask"].float().reshape(n_atom))
 
         # 2. Batched cross-fold diffusion rollout (ONE traced [B, NP, 3] edm_device loop)
-        rollouts = [f.result() for f in rollout_futs]
+        rollouts, pre_smp_packed = pack_fut.result()
         _, _, _, _, t_l, c_tau_l = rollouts[0]
         xl_finals = self.sampler.rollout_many(
             [r[0] for r in rollouts], atom_masks_host,
@@ -990,7 +1154,7 @@ class OpenFold3(Module):
             tok_masks, tok_pads, tok_col_pads,
             n_atoms, NP, nb, n_token, n_tok_pad,
             [r[1] for r in rollouts], [r[2] for r in rollouts], [r[3] for r in rollouts],
-            t_l, c_tau_l, self.step_scale, progress_fn=progress_fn)
+            t_l, c_tau_l, self.step_scale, progress_fn=progress_fn, pre_smp=pre_smp_packed)
         del rollouts
 
         # Free diffusion-only device tensors before confidence heads
@@ -999,12 +1163,19 @@ class OpenFold3(Module):
             for t in grp:
                 ttnn.deallocate(t)
 
-        # 3. Overlapped host _disorder_score + device confidence heads + deferred host post-processing
+        # 3. Overlapped non-GIL subprocess _disorder_score + device confidence heads + deferred post-processing
+        sasa_pool = self.__dict__.get("_sasa_pool")
+        if sasa_pool is None and B > 1:
+            try:
+                sasa_pool = _SasaWorkerPool(min(4, B))
+                self._sasa_pool = sasa_pool
+            except Exception:
+                sasa_pool = None
         disorder_futs = []
         for k, tk in enumerate(targets):
             caux = tk.get("confidence_aux_host")
             if caux is not None and caux.get("atom_array") is not None:
-                disorder_futs.append(pool.submit(_disorder_score, caux["atom_array"], xl_finals[k]))
+                disorder_futs.append(pool.submit(_disorder_score_fast, sasa_pool, caux["atom_array"], xl_finals[k]))
             else:
                 disorder_futs.append(None)
 

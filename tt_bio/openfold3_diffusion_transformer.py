@@ -315,8 +315,9 @@ class _DiTBlock(Module):
             qkv = lin(a_ln, self.qkv_w, bias=self.qkv_b)
             g = None
         qkv = ttnn.unsqueeze(qkv, 1)
+        sdpa_ckc = _T._DIT_QKVF_CKC if (self._act_dtype == ttnn.bfloat16 and _T.lever("dit_qkvf_h2")) else None
         o = _T._sdpa32_fused(qkv, bias, HEAD_DIM ** -0.5, N_HEADS, out_dtype=self._act_dtype,
-                             memory_config=out_mc)
+                             memory_config=out_mc, ckc=sdpa_ckc)
         ttnn.deallocate(qkv)
         if cache is None:
             ttnn.deallocate(bias)
@@ -329,13 +330,14 @@ class _DiTBlock(Module):
         ttnn.deallocate(g); ttnn.deallocate(o)
 
         use_gres96 = not self._wormhole and _T.lever("dit_gres_96")
+        sig_cons = bool(hoist) and len(hoist) > 3 and bool(hoist[3])
         a2 = None
         if use_gres96:
             og_win = (hoist[2], 2 * self.idx * C_A, C_A, None) if hoist else None
             og_tmp = None if og_win is not None else lin(s, self.w_ada_out, bias=self.b_ada_out, activation="sigmoid")
             a2 = dit_mcast.matmul_gate_add_8x12v3(
                 o2, self.w_o, og_win if og_win is not None else og_tmp, a, lin_ckc,
-                memory_config=out_mc)
+                memory_config=out_mc, sig_gate=sig_cons, sig_bf16=sig_cons)
             if og_tmp is not None:
                 ttnn.deallocate(og_tmp)
         if a2 is not None:
@@ -363,6 +365,7 @@ class _DiTBlock(Module):
                     memory_config=out_mc,
                     exact_partials=not _T.lever("dit_fc12g_f32"),
                     mul_fpu=_T.lever("dit_fc12g_fpu"),
+                    sig_gate=sig_cons, sig_bf16=sig_cons,
                     two_prod=True)
                 if lg_tmp is not None:
                     ttnn.deallocate(lg_tmp)
@@ -379,7 +382,7 @@ class _DiTBlock(Module):
             lg_tmp = None if lg_win is not None else lin(s, self.w_lg, bias=self.b_lg, activation="sigmoid")
             a2 = dit_mcast.matmul_gate_add_8x12v3(
                 bb, self.w_lout, lg_win if lg_win is not None else lg_tmp, a, lin_ckc,
-                memory_config=out_mc)
+                memory_config=out_mc, sig_gate=sig_cons, sig_bf16=sig_cons)
             if lg_tmp is not None:
                 ttnn.deallocate(lg_tmp)
             if a2 is not None:
@@ -754,8 +757,18 @@ class OF3DiffusionTransformer(Module):
                 return (s_hat,)
             sc_w, sc_b, sb_w, g_w, g_b = self.hoist
             lin = self._wide_lin
-            return (s_hat, lin(s_hat, sc_w, sc_b, "sigmoid"), lin(s_hat, sb_w),
-                    lin(s_d, g_w, g_b, "sigmoid"))
+            blk = self.blocks[0]
+            sig_cons = (not blk._wormhole and _T.lever("dit_sig_cons")
+                        and _T.lever("dit_gres_96") and _T.lever("dit_fc12g_b2a_96"))
+            if not blk._wormhole and _T.lever("dit_sig_bf16"):
+                from . import sig_bf16 as _sig_bf16
+                sc_out = _sig_bf16.sigmoid(lin(s_hat, sc_w, sc_b), in_place=True, depth=8)
+                g_out = (lin(s_d, g_w, g_b) if sig_cons
+                         else _sig_bf16.sigmoid(lin(s_d, g_w, g_b), in_place=True, depth=8))
+            else:
+                sc_out = lin(s_hat, sc_w, sc_b, "sigmoid")
+                g_out = lin(s_d, g_w, g_b) if sig_cons else lin(s_d, g_w, g_b, "sigmoid")
+            return (s_hat, sc_out, lin(s_hat, sb_w), g_out, sig_cons)
         if self.blocks[0].s16:
             return (ttnn.typecast(s_d, ttnn.bfloat16),
                     ttnn.typecast(ttnn.layer_norm(s_d, epsilon=1e-5,
@@ -788,7 +801,8 @@ class OF3DiffusionTransformer(Module):
             x = blk(x, s_d, z_d, mask_bias, tmc_d, cache=cache, s16=s16,
                     tok_ones=self._tok_ones.get(rows, False), fuse=fuse)
         for t in s16 or ():
-            ttnn.deallocate(t)
+            if isinstance(t, ttnn.Tensor):
+                ttnn.deallocate(t)
         if l1:
             _T._latch("dit_l1", "served")
             ttnn.deallocate(s_d)

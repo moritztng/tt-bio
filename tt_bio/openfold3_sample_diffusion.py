@@ -555,12 +555,27 @@ class OF3SampleDiffusion:
                 ttnn.deallocate(y)
         return out
 
+    def pack_rollout_many_steps(self, rots_list, trans_list, noise_list, n_atoms, NP):
+        B = len(rots_list)
+        T = len(rots_list[0])
+        f32 = ttnn.float32
+        host = lambda x: ttnn.from_torch(x.float().contiguous(), layout=ttnn.TILE_LAYOUT, dtype=f32)
+        pre_smp = []
+        for i in range(T):
+            rt_B = torch.stack([rots_list[k][i].float().t() for k in range(B)], dim=0)
+            tr_B = torch.stack([trans_list[k][i].float().reshape(1, 3) for k in range(B)], dim=0)
+            nz_B = torch.cat([self._pad_atoms_host(noise_list[k][i].float(), n_atoms[k], NP)
+                              for k in range(B)], dim=0).reshape(B, NP // 32, 96).contiguous()
+            pre_smp.append((host(rt_B), host(tr_B),
+                            ttnn.from_torch(nz_B, layout=ttnn.ROW_MAJOR_LAYOUT, dtype=f32)))
+        return pre_smp
+
     def rollout_many(self, xl_inits, atom_masks_host, si_trunks, si_inputs, zij_pads,
                      cl_pads, plms, amcs, idxs_host, kidx_list, valid_list, mb_list,
                      means_host, tok_masks, tok_pads, tok_col_pads,
                      n_atoms, NP, nb, n_token, n_tok_pad,
                      rots_list, trans_list, noise_list, t_list, c_tau_list,
-                     step_scale, progress_fn=None):
+                     step_scale, progress_fn=None, pre_smp=None):
         """Batched cross-fold rollout: B distinct folds in ONE traced [B, NP, 3] edm_device loop.
 
         All B folds share `(n_token, n_tok_pad, NP, nb)` and step schedule, while each fold keeps
@@ -640,15 +655,9 @@ class OF3SampleDiffusion:
         else:
             pre_sc, pre_emb = cached_sched
 
-        # Stack per-step RNG draws across B folds: 3 staging transfers per step total!
-        pre_smp = []
-        for i in range(T):
-            rt_B = torch.stack([rots_list[k][i].float().t() for k in range(B)], dim=0)   # [B, 3, 3]
-            tr_B = torch.stack([trans_list[k][i].float().reshape(1, 3) for k in range(B)], dim=0)  # [B, 1, 3]
-            nz_B = torch.cat([self._pad_atoms_host(noise_list[k][i].float(), n_atoms[k], NP)
-                              for k in range(B)], dim=0).reshape(B, NP // 32, 96).contiguous()
-            pre_smp.append((host(rt_B), host(tr_B),
-                            ttnn.from_torch(nz_B, layout=ttnn.ROW_MAJOR_LAYOUT, dtype=f32)))
+        # Stack per-step RNG draws across B folds (already built in background if pre_smp passed)
+        if pre_smp is None:
+            pre_smp = self.pack_rollout_many_steps(rots_list, trans_list, noise_list, n_atoms, NP)
 
         st_sc = [ttnn.to_device(x, dev) for x in pre_sc[0]]
         st_emb = ttnn.to_device(pre_emb[0], dev)
