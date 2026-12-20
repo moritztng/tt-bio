@@ -15,13 +15,8 @@ export TT_METAL_WATCHER_DISABLE=1
 export OMP_NUM_THREADS=4 OPENBLAS_NUM_THREADS=4 MKL_NUM_THREADS=4
 export PYTHONPATH="$TREE"
 
-read -r LEV_A LEV_B < <(python3 - <<'PY'
-from tt_bio.rfd4 import trunk as T
-a = sorted(T.WH_NORMAL_LEVERS)
-b = sorted((T.WH_NORMAL_LEVERS - {"pair_block_lofi"}) | {"pair_block_lofi_h2"})
-print(",".join(a), ",".join(b))
-PY
-)
+LEV_A=""
+LEV_B="-pair_block_lofi,+pair_block_lofi_h2"
 
 stamp() { date -u +"%Y-%m-%dT%H:%M:%SZ"; }
 echo "$(stamp) chip=${TT_VISIBLE_DEVICES:-?} tree=$TREE out=$OUT spec=$SPEC batches=$BATCHES"
@@ -32,11 +27,18 @@ run_leg() {
     echo "$(stamp) [skip] $label"
     return 0
   fi
-  echo "$(stamp) [fair] $label start"
-  env TT_BIO_LEVERS="$lev" python "$TREE/perf/rfd4/fair/run.py" \
-    --spec "$SPEC" --weights nvidia/RFD4-Proteina --part wh --shared-box \
-    --max-foreign-cores 60 --quiet-timeout 0 \
-    --batch 4 --batches "$BATCHES" --seed 1000 --out "$OUT/$label"
+  echo "$(stamp) [fair] $label start (lev=${lev:-<WH_NORMAL_LEVERS>})"
+  if [ -n "$lev" ]; then
+    TT_BIO_LEVERS="$lev" python "$TREE/perf/rfd4/fair/run.py" \
+      --spec "$SPEC" --weights nvidia/RFD4-Proteina --part wh --shared-box \
+      --max-foreign-cores 60 --quiet-timeout 0 \
+      --batch 4 --batches "$BATCHES" --seed 1000 --out "$OUT/$label"
+  else
+    python "$TREE/perf/rfd4/fair/run.py" \
+      --spec "$SPEC" --weights nvidia/RFD4-Proteina --part wh --shared-box \
+      --max-foreign-cores 60 --quiet-timeout 0 \
+      --batch 4 --batches "$BATCHES" --seed 1000 --out "$OUT/$label"
+  fi
   local rc=$?
   if [ "$rc" -eq 0 ]; then
     touch "$OUT/$label.done"
