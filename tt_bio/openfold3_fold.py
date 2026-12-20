@@ -539,7 +539,7 @@ def build_dm_device_aux(dev, ft, *, cl0, plm0, atom_mask, atom_to_token_index,
                         npe_q_indices, npe_k_indices, zij_mask, key_block_idxs,
                         invalid_mask, mask_trunked, atom_to_token_mean,
                         token_mask, n_atom, n_token, nb, NP, n_tok_pad,
-                        cl0_d=None, plm0_d=None):
+                        cl0_d=None, plm0_d=None, for_many=False):
     """Mirror the device DiffusionModule aux setup validated in
     tests/test_openfold3_sample_diffusion.py (the exact tensor shapes/dtypes the
     gated OF3DiffusionModule consumes), so fold() feeds the sampler identically.
@@ -555,7 +555,9 @@ def build_dm_device_aux(dev, ft, *, cl0, plm0, atom_mask, atom_to_token_index,
     if plm0_d is None:
         plm0_d = ft(plm0.unsqueeze(0))
     amc = torch.zeros(1, NP, 1); amc[0, :n_atom, 0] = atom_mask.float()
-    amc_na = torch.zeros(1, n_atom, 1); amc_na[0, :, 0] = atom_mask.float()
+    amc_na = None if for_many else torch.zeros(1, n_atom, 1)
+    if amc_na is not None:
+        amc_na[0, :, 0] = atom_mask.float()
     idx = torch.zeros(NP, dtype=torch.long); idx[:n_atom] = atom_to_token_index.long()
     idx_tt = ttnn.from_torch(idx.unsqueeze(0), layout=ttnn.ROW_MAJOR_LAYOUT,
                              device=dev, dtype=ttnn.uint32)
@@ -576,11 +578,11 @@ def build_dm_device_aux(dev, ft, *, cl0, plm0, atom_mask, atom_to_token_index,
 
     return dict(
         cl0_d=cl0_d, plm0_d=plm0_d,
-        amc_d=ft(amc), amc_na_d=ft(amc_na),
+        amc_d=ft(amc), amc_na_d=None if for_many else ft(amc_na),
         idx_tt=idx_tt, flat_tt=flat_tt,
         zij_mask_d=ft_col(zij_mask.unsqueeze(0).unsqueeze(-1)),
         kidx_tt=kidx_tt, valid_d=ft_col(valid), mb_d=ft(mask_bias), pm_d=ft_col(pair_mask_m),
-        mean_d=ft(atom_to_token_mean.unsqueeze(0)),
+        mean_d=None if for_many else ft(atom_to_token_mean.unsqueeze(0)),
         tok_pad_tt=ft(tok_pad.reshape(1, n_tok_pad)),
         tok_col_pad_tt=ft(tok_pad.reshape(1, n_tok_pad, 1)),
     )
@@ -1007,13 +1009,16 @@ class OpenFold3(Module):
             self._host_pool_many = pool
         noise_schedule = create_noise_schedule(no_rollout_steps, **self.ns_cfg)
         n_atoms_pre = [int(tk["n_atom"]) for tk in targets]
-        rollout_futs = [pool.submit(self._gen_rollout, noise_schedule, n_atoms_pre[k], int(tk["seed"]))
-                        for k, tk in enumerate(targets)]
+        rng_pool = self.__dict__.get("_rng_pool_many")
+        if rng_pool is None:
+            rng_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="of3-rng")
+            self._rng_pool_many = rng_pool
+        seeds_pre = [int(tk["seed"]) for tk in targets]
         def _build_pre_smp():
-            rls = [f.result() for f in rollout_futs]
+            rls = [self._gen_rollout(noise_schedule, n_atoms_pre[k], seeds_pre[k]) for k in range(B)]
             return rls, self.sampler.pack_rollout_many_steps(
                 [r[1] for r in rls], [r[2] for r in rls], [r[3] for r in rls], n_atoms_pre, NP)
-        pack_fut = pool.submit(_build_pre_smp)
+        pack_fut = rng_pool.submit(_build_pre_smp)
 
         # 1. Per-target trunk + conditioning pair + NPE/pair-update invariants
         si_trunks, si_inputs, zij_trunks, zij_pads = [], [], [], []
@@ -1117,7 +1122,7 @@ class OpenFold3(Module):
                 atom_to_token_mean=dm_aux_host["atom_to_token_mean"],
                 token_mask=token_mask, n_atom=n_atom, n_token=n_token, nb=nb, NP=NP,
                 n_tok_pad=n_tok_pad,
-                cl0_d=dm_aux_host.get("cl0_d"), plm0_d=dm_aux_host.get("plm0_d"))
+                cl0_d=dm_aux_host.get("cl0_d"), plm0_d=dm_aux_host.get("plm0_d"), for_many=True)
 
             cl_pad_k, plm_k = self.sampler.dm._invariants(
                 _to_act(aux["cl0_d"]), _to_act(aux["plm0_d"]), _to_act(s_trunk_d), zij_pad,
@@ -1125,7 +1130,8 @@ class OpenFold3(Module):
                 _to_act(aux["zij_mask_d"]), aux["kidx_tt"], _to_act(aux["valid_d"]),
                 _to_act(aux["pm_d"]), NP, nb)
             for key in ("cl0_d", "plm0_d", "amc_na_d", "idx_tt", "flat_tt", "zij_mask_d", "pm_d", "mean_d"):
-                ttnn.deallocate(aux[key])
+                if aux[key] is not None:
+                    ttnn.deallocate(aux[key])
 
             si_trunks.append(s_trunk_d)
             si_inputs.append(s_input_d)
