@@ -52,8 +52,13 @@ run_fair() {
   if [ -f "$OUT/$label.done" ]; then echo "$(stamp) [skip done] $label"; return 0; fi
   if ! room "$need_s"; then echo "$(stamp) [skip window] $label, $(( DEADLINE - $(date +%s) ))s left"; return 0; fi
   echo "$(stamp) [fair] $label"
-  timeout -s INT -k 60 1800 env "${envs[@]}" "$PY" "$ROOT/perf/rfd4/fair/run.py" "$@" \
-    && touch "$OUT/$label.done" || echo "$(stamp) [fair] $label WARN rc=$?"
+  local rc=0
+  timeout -s INT -k 60 1800 env "${envs[@]}" "$PY" "$ROOT/perf/rfd4/fair/run.py" "$@" || rc=$?
+  if [ "$rc" -eq 0 ]; then
+    touch "$OUT/$label.done"
+  else
+    echo "$(stamp) [fair] $label WARN rc=$rc"
+  fi
 }
 
 SHIP128=(TT_BIO_LEVERS="$V6" TT_BIO_BRES_WC="$WC128" TT_BIO_OR_WFL="$WFL" TT_BIO_TOK_MIN_MM_BH=0)
