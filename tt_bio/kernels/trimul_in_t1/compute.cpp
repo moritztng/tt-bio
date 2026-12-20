@@ -944,7 +944,10 @@ void kernel_main() {
             cb_reserve_back(ocb, IL);
             reconfig_data_format(p_cb, g_cb);
             if constexpr (!(ABL & 8)) {
-                const bool masked = MASK && t1_q::Route<CT2, Q0, QN>::is_a(Q0 + q);
+                // Mask both `a` and `b` before packing: when `b` (T1B8) or the contraction output
+                // `x = a @ b^T` (trimul_x8 / pair_x8t) is bfp8, unmasked pad elements in `b` share
+                // a 16-element exponent block with real tokens and leak pad values into real outputs.
+                const bool masked = MASK;
                 if (masked) {
 #ifdef T1_LN_BATCH
                     // Hoist init/reconfig across GM_BLK tiles (IL when IL <= 16, else 4 to keep IL=32 L1 budget).
