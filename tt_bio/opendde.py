@@ -742,15 +742,17 @@ BH_X8_N = WH_X8 | {"trimul_t1g8", "apb_sdpa", "apb_qkvf"} | TRIMUL_HIFI2
 #   opendde-v2 normal, 9TH6_512 (samples=1, 1331-1350 MHz): 41.2944 -> 40.2866 s (1.0250x, -1.008 s, reach 1056/fold)
 #   opendde-v2 normal, 28VJ_512 (samples=1, 1262-1337 MHz): 42.8141 -> 41.6248 s (1.0286x, -1.189 s)
 #   opendde-v2 --fast, 9TH6_512 (samples=5, 1331-1350 MHz): 48.5378 -> 47.5963 s (1.0198x, -0.942 s, reach 1088/fold)
-# Blackhole normal BXF-DDEV2-2X stack (v3): fused OPM prologue+chunked core, bfp8 near-rounded IL16 T1
-# with fused gate + 4-warp gather, HiFi2 T2 tail, direct relp_gather, and 96-core multicast gated
-# residual (`dit_gres_96`). Omitted: `dit_z16` (failed inter-bond RMS on 7zj4, pushed S512 dockq/tm CIs
-# past 0), `dit_lp_w8` (S512 9LLG_512 TM drop; bf16 DiT --fast lddt_ca -0.021..-0.026), and `ws_lut2`
-# (0.021 s on cfcb_512, hurt 9W89_512 s103 dockq 0.104 -> 0.007).
+# Blackhole normal BXF-DDEV2-2X stack (nt2): fused OPM prologue+chunked core, bfp8 near-rounded IL16 T1
+# with fused gate + 4-warp gather, direct relp_gather, and 96-core multicast gated residual (`dit_gres_96`).
+# S512 normal grade vs base (44/44 paired folds, report_norm_s512_nt2.md): PASS (dockq +0.0161, iptm +0.0022,
+# docking 30/44 -> 31/44, pose med 0.377 A vs 1.558 A floor, 0/11 over A/A floor).
+# Omitted: `trimul_tail_hifi2` (v3 S512 FAIL iptm -0.0106, driven by 9W8A_512 s103), `dit_z16` (failed
+# inter-bond RMS on 7zj4), `dit_lp_w8` (S512 9LLG_512 TM drop; bf16 DiT --fast lddt_ca -0.021..-0.026),
+# and `ws_lut2` (0.021 s on cfcb_512, hurt 9W89_512 s103 dockq 0.104 -> 0.007).
 BH_NORMAL_BXF2X = frozenset({
     "opm_prologue", "opm_fused_chunked",
     "trimul_t1b8", "trimul_t1b8_near", "trimul_t1b8_il16",
-    "trimul_tail_hifi2", "trimul_t1_fgate", "trimul_t1_gwrp4",
+    "trimul_t1_fgate", "trimul_t1_gwrp4",
     "relp_gather", "dit_gres_96",
 })
 BH_NORMAL_LEVERS = ((NORMAL_LEVERS - WS_CHAIN - WH_APB - PAIR16 - {"dit_kc"} - WH_PVD_N)
@@ -1031,6 +1033,7 @@ class OpenDDE:
         ttnn.deallocate(s_trunk_tt)
         keep = (keep_z_device and _SEAM_BF16 and NT >= 128
                 and z_tt.dtype == ttnn.bfloat16
+                and z_tt.layout == ttnn.TILE_LAYOUT
                 and z_tt.volume() * 2 * 8 <= _T.concat_host_bytes())
         if keep:
             z_trunk = z_tt
