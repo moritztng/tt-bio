@@ -1123,7 +1123,7 @@ def _t2_pace(kt, nt, x, g, moved, psig=0):
             aw if T2_WPACE is None else int(T2_WPACE))
 
 
-def _t2_ln_batch_on(kt, nt, Mb, gate, fold, moved, extra, stats, room, psig=0, batch=1):
+def _t2_ln_batch_on(kt, nt, Mb, gate, fold, moved, extra, stats, room, psig=0, batch=1, check_room=True):
     """Whether plain T2 uses stage-major batched LayerNorm across Mb rows (4-tile DST acquires, bit-exact)."""
     if gate or fold or moved is not None or extra or stats is not None:
         return False
@@ -1139,6 +1139,8 @@ def _t2_ln_batch_on(kt, nt, Mb, gate, fold, moved, extra, stats, room, psig=0, b
             return False
     elif kt > 4 and not ((kt, nt) == (8, 12) and _lever("trimul_ln_fused")):
         return False
+    if not check_room:
+        return True
     extra_tiles = (6 + 4 * kt) * (Mb - 1) + ((2 if psig == 1 else 1) * Mb * nt if psig else 0)
     return (_t2_tiles(kt, nt, Mb, gate, None, extra) + extra_tiles) * MG.tile_bytes(ttnn.bfloat16) <= room
 
@@ -1798,7 +1800,12 @@ def fused_tail_ln(x, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None, mov
     psig = _t2_psig(wg is not None, fold, copy is not None, 0)
     batch = int(x.padded_shape[0]) if len(x.padded_shape) == 4 else 1
     if retile is not None:
-        ln_batch = _t2_ln_batch_on(kt, nt, block[0], wg is not None, fold, moved, 0, stats, pk_limit, psig=psig, batch=batch)
+        # T2PK checks exact CB bytes via _t2pk_cb_bytes below (accounting for bfp8, no_gb, rt_alias, drop_var);
+        # skip _t2_ln_batch_on's conservative bf16 non-retile estimate when those opt-ins are active so Mb=4
+        # does not silently fall back to ln_batch=False.
+        exact_pk_room = bool(no_gb or rt_alias or drop_var)
+        ln_batch = _t2_ln_batch_on(kt, nt, block[0], wg is not None, fold, moved, 0, stats, pk_limit,
+                                   psig=psig, batch=batch, check_room=not exact_pk_room)
         ln_fused_cand = _t2_ln_fused(ln_batch, retile, wg is not None, fold, moved, 0, stats)
         if no_gb:
             ln_fused_cand &= ~2
