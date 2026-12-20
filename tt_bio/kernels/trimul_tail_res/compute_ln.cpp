@@ -35,6 +35,14 @@
 #if defined(T2_PSIG) && defined(TRISC_PACK)
 #include "llk_math_eltwise_unary_sfpu_silu.h"   // the packer-side SFPU init, as trimul_in_t1's T1_PSIG
 #endif
+#ifndef T2_LN_NO_GB
+#define T2_LN_NO_GB 0
+#endif
+#if T2_LN_NO_GB
+#ifndef LN_NO_GB
+#define LN_NO_GB 1
+#endif
+#endif
 #include "../common/ln_prologue.hpp"
 #include "../common/mm_fid.hpp"
 
@@ -214,6 +222,10 @@ static_assert(false, "T2_RETILE is the stream16 form");
 #endif
 static_assert(!MOVED && !FOLD && !GATE && !EXTRA, "T2_RETILE is the plain form");
 static_assert(32 % Mb == 0, "a unit is 32 row tiles, whole blocks");
+static_assert(!T2_LN_NO_GB || (!FOLD && !GATE && !MOVED && !EXTRA), "T2_LN_NO_GB is the plain non-moved form");
+#if T2_LN_NO_GB && defined(T2_LN_FUSED) && (T2_LN_FUSED & 2)
+static_assert(false, "T2_LN_NO_GB skips gamma/beta; clear T2_LN_FUSED bit 2");
+#endif
 
 ALWI void retile_unit() {
     // T2's DEST is float32 (half sync: 4 tiles a round), so the rounds are 4 tiles where permute_back_pk's are 8.
@@ -226,6 +238,18 @@ ALWI void retile_unit() {
         pack_reconfig_data_format(cb_rm);
         pack_untilize_dest_init<RT, 32>(cb_rm);
         cb_reserve_back(cb_rm, 32);
+#if defined(T2_RETILE_BATCH) && T2_RETILE_BATCH
+        cb_wait_front(cb_in, 32);
+        for (uint32_t g = 0; g < 32 / RT; ++g) {
+            tile_regs_acquire();
+            for (uint32_t k = 0; k < RT; ++k) copy_tile(cb_in, g * RT + k, k);
+            tile_regs_commit();
+            tile_regs_wait();
+            pack_untilize_dest<RT, 32>(cb_rm, 1, g);
+            tile_regs_release();
+        }
+        cb_pop_front(cb_in, 32);
+#else
         for (uint32_t g = 0; g < 32 / RT; ++g) {
             cb_wait_front(cb_in, RT);
             tile_regs_acquire();
@@ -236,12 +260,30 @@ ALWI void retile_unit() {
             tile_regs_release();
             cb_pop_front(cb_in, RT);
         }
+#endif
         pack_untilize_uninit(cb_rm);
         cb_push_back(cb_rm, 32);
 
         reconfig_data_format_srca(cb_rm);
         pack_reconfig_data_format(cb_tz);
         tilize_init(cb_rm, 1, cb_tz);
+#if defined(T2_RETILE_BATCH) && T2_RETILE_BATCH
+        cb_wait_front(cb_rm, 32);
+        cb_reserve_back(cb_tz, 32);
+        for (uint32_t i0 = 0; i0 < 32; i0 += RT) {
+            tile_regs_acquire();
+            for (uint32_t k = 0; k < RT; ++k) {
+                UNPACK((llk_unpack_tilize(cb_rm, (i0 + k) * 32, 1)));
+                MATH((llk_math_eltwise_unary_datacopy<A2D, DST_ACCUM_MODE, BroadcastType::NONE, UnpackToDestEn>(k)));
+            }
+            tile_regs_commit();
+            tile_regs_wait();
+            for (uint32_t k = 0; k < RT; ++k) pack_tile<true>(k, cb_tz, i0 + k);
+            tile_regs_release();
+        }
+        cb_push_back(cb_tz, 32);
+        cb_pop_front(cb_rm, 32);
+#else
         for (uint32_t i = 0; i < 32; ++i) {
             cb_wait_front(cb_rm, 1);
             cb_reserve_back(cb_tz, 1);
@@ -249,11 +291,24 @@ ALWI void retile_unit() {
             cb_push_back(cb_tz, 1);
             cb_pop_front(cb_rm, 1);
         }
+#endif
         tilize_uninit(cb_rm, cb_tz);
 
         reconfig_data_format_srca(cb_tz);
         pack_reconfig_data_format(cb_x);
         transpose_wh_init_short(cb_tz);
+#if defined(T2_RETILE_BATCH) && T2_RETILE_BATCH
+        cb_wait_front(cb_tz, 32);
+        for (uint32_t i0 = 0; i0 < 32; i0 += RT) {
+            tile_regs_acquire();
+            for (uint32_t k = 0; k < RT; ++k) transpose_wh_tile(cb_tz, i0 + k, k);
+            tile_regs_commit();
+            tile_regs_wait();
+            for (uint32_t k = 0; k < RT; ++k) pack_tile<true>(k, cb_x, (i0 + k) * Kt + ct);
+            tile_regs_release();
+        }
+        cb_pop_front(cb_tz, 32);
+#else
         for (uint32_t i0 = 0; i0 < 32; i0 += RT) {
             cb_wait_front(cb_tz, RT);
             tile_regs_acquire();
@@ -264,6 +319,7 @@ ALWI void retile_unit() {
             tile_regs_release();
             cb_pop_front(cb_tz, RT);
         }
+#endif
     }
     cb_push_back(cb_x, 32 * Kt);
 #ifdef T2_PSIG
@@ -642,8 +698,28 @@ ALWI void layer_norm_block_batched() {
     cb_wait_front(cb_rstd, Mb);
 #endif
 
-    // Phase 4: cb_ln = ((xc * rstd) * gamma + beta) (T2_LN_FUSED & 2: fused in DEST; else 3 staged passes).
-#if defined(T2_LN_FUSED) && (T2_LN_FUSED & 2)
+    // Phase 4: cb_ln = ((xc * rstd) * gamma + beta) (T2_LN_NO_GB: xc * rstd only; T2_LN_FUSED & 2: fused in DEST; else 3 staged passes).
+#if T2_LN_NO_GB
+    reconfig_data_format(cb_xc, cb_rstd);
+    pack_reconfig_data_format(cb_ln);
+    mul_bcast_cols_init_short(cb_xc, cb_rstd);
+    ln_prologue::mul_math_init<BroadcastType::COL, LN_CFID>(cb_xc, cb_rstd);
+    for (uint32_t mi = 0; mi < Mb; ++mi) {
+        for (uint32_t i0 = 0; i0 < Kt; i0 += 4) {
+            const uint32_t n = Kt - i0 < 4 ? Kt - i0 : 4;
+            tile_regs_acquire();
+            for (uint32_t j = 0; j < n; ++j)
+                ln_prologue::mul<BroadcastType::COL, LN_CFID>(cb_xc, cb_rstd, mi * Kt + i0 + j, mi, j);
+            tile_regs_commit();
+            tile_regs_wait();
+            for (uint32_t j = 0; j < n; ++j) pack_tile(j, cb_ln);
+            tile_regs_release();
+        }
+    }
+    cb_push_back(cb_ln, MK);
+    cb_pop_front(cb_xc, MK);
+    cb_pop_front(cb_rstd, Mb);
+#elif defined(T2_LN_FUSED) && (T2_LN_FUSED & 2)
     pack_reconfig_data_format(cb_ln);
     for (uint32_t mi = 0; mi < Mb; ++mi) {
         for (uint32_t i0 = 0; i0 < Kt; i0 += 4) {
@@ -761,8 +837,10 @@ void kernel_main() {
     PACK((llk_math_eltwise_unary_sfpu_silu_init<true>()));   // the packer thread's SFPU address modes
 #endif
     cb_wait_front(cb_w, (1 + GATE) * Kt * Nt);
+#if !T2_LN_NO_GB
     cb_wait_front(cb_gamma, Kt);
     cb_wait_front(cb_beta, Kt);
+#endif
     cb_wait_front(cb_scaler, 1);
     cb_wait_front(cb_eps, 1);
     if constexpr (NBIAS > 0) cb_wait_front(cb_bias, NBIAS * Nt);
