@@ -4212,7 +4212,10 @@ class Protenix:
             return ([out[0]], [out[1]]) if return_confidence else [out]
         conds, auxs = [], []
         for feats in feats_list:
-            cond, aux = self._trunk_cond(feats, progress_fn=progress_fn, n_cycles=n_cycles, seed=seed)
+            cond, aux = self._trunk_cond(
+                feats, progress_fn=progress_fn, n_cycles=n_cycles, seed=seed,
+                return_confidence=return_confidence, dev_z_budget=B,
+            )
             conds.append(cond)
             auxs.append(aux)
         merged = merge_conds(self.diffusion, conds)
@@ -4236,7 +4239,16 @@ class Protenix:
     def _confidence_for(self, aux, feats, coords):
         """Confidence head for one prediction's coords (N,3). Same device/host split and the
         same NT>=128 gate fold() uses, and like fold() it frees the resident tensors after."""
-        s_inputs, s_trunk, z_trunk = aux["s_inputs"], aux["s_trunk"], aux["z_trunk"].result()
+        s_inputs, s_trunk = aux["s_inputs"], aux["s_trunk"]
+        z_base = aux.get("z_base")
+        if z_base is not None:
+            _T.settle_shape_keyed()
+            z_base_dev = self.confidence_head.z_base_upload(z_base.result())
+            try:
+                return self.confidence_head.confidence_device(s_inputs, s_trunk, z_base_dev, coords, feats)
+            finally:
+                self.confidence_head.drop_device_resident()
+        z_trunk = aux["z_trunk"].result()
         if self.confidence_head.device_confidence_enabled() and aux["NT"] >= 128:
             z_base_dev = self.confidence_head.z_base_device(s_inputs, s_trunk, z_trunk)
             try:
@@ -4250,7 +4262,8 @@ class Protenix:
         relp = feats["relp"] if "relp" in feats else self._generate_relp(feats)
         return relp, self.trunk.host_inputs(feats, relp, feats["token_bonds"], NT)
 
-    def _trunk_cond(self, feats, *, progress_fn=None, n_cycles=None, seed=None):
+    def _trunk_cond(self, feats, *, progress_fn=None, n_cycles=None, seed=None,
+                    return_confidence=True, want_distogram=False, dev_z_budget=1):
         """Trunk plus the t-independent diffusion conditioning for one target: everything
         fold() does before the sampler. Returns (cond, aux); aux carries what the confidence
         head needs. fold() and fold_many() share this so a batched fold runs the same trunk
@@ -4269,18 +4282,41 @@ class Protenix:
         Np = int(z_tt.shape[1])
         s_trunk_pad = self._to_host(s_trunk_tt, (Np, s_trunk_tt.shape[-1]))
         s_trunk = s_trunk_pad[:NT]
-        # Raw trunk z, for the confidence head only. Read now, while z_tt exists, but untilized on
-        # the host lane: the chip goes straight on to the pair conditioning. aux carries a Future.
         C_Z = self.trunk.C_Z
-        z_trunk = hostlane.to_torch(ttnn.from_device(z_tt),
-                                    lambda z: z.float().reshape(Np, Np, C_Z)[:NT, :NT])
+        ch = self.confidence_head
+        z_base = None
+        pre_dist = None
+        if not return_confidence:
+            z_trunk = hostlane.done(None)
+        elif (ch.device_confidence_enabled() and NT >= 128
+              and z_tt.dtype == ttnn.bfloat16
+              and z_tt.volume() * 2 * dev_z_budget
+              <= _T.concat_host_bytes() // (8 if dev_z_budget == 1 else 4)):
+            # Keep trunk z on device across the seam: build resident bf16 z_base (and
+            # distogram logits if requested) directly from z_tt before _diffusion_pair_cond
+            # consumes and deallocates z_tt, avoiding the full (Np, Np, C_Z) PCIe round trip.
+            z_base = hostlane.done(ch.z_base_from_device(s_inputs, z_tt, NT))
+            if want_distogram:
+                pre_dist = hostlane.done(self.distogram_logits_device(z_tt, NT))
+            z_trunk = hostlane.done(None)
+        else:
+            # Raw trunk z, for the confidence head only. Read now, while z_tt exists, but untilized on
+            # the host lane: the chip goes straight on to the pair conditioning. aux carries a Future.
+            z_trunk = hostlane.to_torch(ttnn.from_device(z_tt),
+                                        lambda z: z.float().reshape(Np, Np, C_Z)[:NT, :NT])
         F = torch.nn.functional
         relp_p = F.pad(relp, (0, 0, 0, Np - NT, 0, Np - NT), value=_pad_poison()) if Np > NT else relp
-        # diffusion pair conditioning (once, t-independent): conditioned pair_z
-        pz = self._diffusion_pair_cond(z_tt, relp_p, device=self._pz_device())
-        # diffusion p_lm cache also carries the (conditioned) pair-z broadcast to atom pairs; the DiT
-        # pair input is t-independent, so LN(pair_z) is made once (or the host biases of the fp32 fallback)
-        z_term, pz_cond = self._pair_z_seam(pz, Np, fi["a2t"], nb, nq, nk)
+        try:
+            # diffusion pair conditioning (once, t-independent): conditioned pair_z
+            pz = self._diffusion_pair_cond(z_tt, relp_p, device=self._pz_device())
+            # diffusion p_lm cache also carries the (conditioned) pair-z broadcast to atom pairs; the DiT
+            # pair input is t-independent, so LN(pair_z) is made once (or the host biases of the fp32 fallback)
+            z_term, pz_cond = self._pair_z_seam(pz, Np, fi["a2t"], nb, nq, nk)
+        except Exception:
+            if z_base is not None:
+                from .esmc import _free_ttnn_tensors
+                _free_ttnn_tensors(z_base.result())
+            raise
         p_lm = p_lm + z_term
         if Np > NT:
             s_inputs_c = F.pad(s_inputs, (0, 0, 0, Np - NT), value=_pad_poison())
@@ -4293,7 +4329,8 @@ class Protenix:
         # 4) EDM sampler
         cond = {"s_trunk": s_trunk_pad, "s_inputs": s_inputs_c, "c_l": c_l,
                 "p_lm": p_lm, "S": S_c, "mask_trunked": mt.float(), "n_real_atoms": N, **pz_cond}
-        return cond, dict(N=N, NT=NT, s_inputs=s_inputs, s_trunk=s_trunk, z_trunk=z_trunk)
+        return cond, dict(N=N, NT=NT, s_inputs=s_inputs, s_trunk=s_trunk, z_trunk=z_trunk,
+                          z_base=z_base, pre_dist=pre_dist)
 
     def _trunk_stage(self, feats, *, progress_fn=None, n_cycles=None, seed=None, msa_sample=None,
                      keep_padded=False):
@@ -4478,12 +4515,19 @@ class Protenix:
             import tt_bio.tenstorrent as _TTd
             _TTd.require_trace_region("fold(trace=True)")
         _T.program_cache_for(_T.input_shapes(feats), self.dev)
-        cond, _aux = self._trunk_cond(feats, progress_fn=progress_fn, n_cycles=n_cycles, seed=seed)
+        cond, _aux = self._trunk_cond(
+            feats, progress_fn=progress_fn, n_cycles=n_cycles, seed=seed,
+            return_confidence=return_confidence,
+            want_distogram=bool(return_confidence and return_logits),
+        )
         N, NT = _aux["N"], _aux["NT"]
         s_inputs, s_trunk, z_trunk = _aux["s_inputs"], _aux["s_trunk"], _aux["z_trunk"]
-        # The device confidence head's sample-invariant z_base is built on the host lane while the
-        # diffusion runs; the chip used to wait for it, and for z_trunk's untilize, at its entry.
-        z_base = self._confidence_start(s_inputs, z_trunk, NT) if return_confidence else None
+        z_base = _aux.get("z_base")
+        pre_dist = _aux.get("pre_dist")
+        if z_base is None and return_confidence:
+            # The device confidence head's sample-invariant z_base is built on the host lane while the
+            # diffusion runs; the chip used to wait for it, and for z_trunk's untilize, at its entry.
+            z_base = self._confidence_start(s_inputs, z_trunk, NT)
         import os as _os, time as _time
         if _os.environ.get("TT_PROTENIX_DBG_COND"):
             self._dbg_cond = cond
@@ -4553,7 +4597,8 @@ class Protenix:
             # report pTM/ipTM/pLDDT per sample. n_sample==1 returns a single dict
             # (back-compat); n_sample>1 returns a list aligned with coords.
             confs = self._confidences(s_inputs, s_trunk, z_trunk, z_base, list(coords), feats,
-                                      keep_logits=return_logits, later=confidence_later)
+                                      keep_logits=return_logits, later=confidence_later,
+                                      pre_dist=pre_dist)
             return coords, _conf_shape(confs, n_sample)
         return coords
 
