@@ -274,12 +274,14 @@ class PairUpdateBlock(Module):
             _remap_transition(sd), compute_kernel_config, fuse_swiglu=True
         )
 
-    def __call__(self, z: ttnn.Tensor, mask: ttnn.Tensor | None = None) -> ttnn.Tensor:
+    def __call__(self, z: ttnn.Tensor, mask: ttnn.Tensor | None = None,
+                 stats_buf: ttnn.Tensor | None = None) -> ttnn.Tensor:
         # `z + tri(z)` through the trimul's own residual path, as the Pairformer runs it: the
         # in-place add (`_add_input`), or under the trimul_tail lever the add folded into the
         # tail's epilogue, which saves one pair-tensor pass per trimul.
-        z = self.tri_out(z, mask, add_to_input=True)
-        z = self.tri_in(z, mask, add_to_input=True)
+        z = self.tri_out(z, mask, add_to_input=True, stats_out=stats_buf)
+        st_in = stats_buf if (stats_buf is not None and getattr(self.tri_out, "stats_written", False)) else None
+        z = self.tri_in(z, mask, add_to_input=True, stats=st_in)
         # `z + transition(z)`, but the add belongs to the transition: on the row-blocked path it
         # runs per block so fc2's output never round-trips DRAM (lever F, esmc.PAIR_FFN_FUSED_
         # RESIDUAL). Bit-exact -- the add is elementwise and row-independent.
@@ -309,8 +311,22 @@ class FoldingTrunkModel(Module):
             z_in = z
             z = ttnn.typecast(z_in, ttnn.bfloat8_b)
             ttnn.deallocate(z_in)
-        for block in self.blocks:
-            z = block(z, mask)
+        stats_buf = None
+        if (mask is None and len(z.shape) == 4 and int(z.shape[0]) == 1
+                and int(z.shape[1]) == int(z.shape[2]) and int(z.shape[1]) % 32 == 0
+                and os.environ.get("TT_BIO_ESMFOLD2_T2CM_STATS", "0") == "1"
+                and not is_wormhole()):
+            S = int(z.shape[1])
+            stats_buf = ttnn.allocate_tensor_on_device(
+                ttnn.Shape([1, S, S // 32, 64]), ttnn.float32, ttnn.ROW_MAJOR_LAYOUT,
+                z.device(), ttnn.DRAM_MEMORY_CONFIG,
+            )
+        try:
+            for block in self.blocks:
+                z = block(z, mask, stats_buf=stats_buf)
+        finally:
+            if stats_buf is not None and stats_buf.is_allocated():
+                ttnn.deallocate(stats_buf)
         if z8 and z.dtype == ttnn.bfloat8_b:
             z_out = z
             z = ttnn.typecast(z_out, ttnn.bfloat16)
