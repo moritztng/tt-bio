@@ -56,11 +56,13 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
   radius of gyration KS p is 0.999, clashes and bond outliers stay at zero, and the binder grade passes. The scale
   fold applies only to a checkpoint whose triangle LayerNorm bias is zero, as `nvidia/RFD4-Proteina`'s is.
   Blackhole and RFD4 training are unchanged ([details](docs/tuning-flags.md#tt_bio_levers)).
-- **Opt-in Wormhole T1 pair-combined writer (`trimul_t1_wpair`).** Off by default (`TT_BIO_LEVERS=+trimul_t1_wpair`).
+- **Wormhole T1 pair-combined writer (`trimul_t1_wpair`) on by default for RFD4.** Promoted into `WH_T1_LEVERS`
+  (Wormhole normal and `--fast`; `TRAIN_DROPS` keeps R4T training unchanged).
   Stages each face pair's mantissas in DRAM layout and issues 512 B mantissa + 32 B exponent writes once per pair
   with a deferred flush, gated by the L1 budget (`bfp8` enabled, `bf16` falls back). At 336 tokens batch 4 on `.108`
   (1000 MHz, same-chip ABBA) it saves 0.440 s a design (1.030x) with bit-identical digests across all 28 completed
-  designs ([details](docs/tuning-flags.md#tt_bio_levers)).
+  designs; smoke-verified across `128 b8`, `256 b4`, `512 b1` normal and `336 b4 --fast` (`T1SPLIT=0`).
+  Blackhole and other models are unchanged ([details](docs/tuning-flags.md#tt_bio_levers)).
 - **RFD4 Blackhole landing (`trimul_tail` fused LN, `bmm_res` whole-channel, host-lane/device-heads, batched CIF
   writer).** Restores the Blackhole fused tail LayerNorm arm (`(8, 12)`, `kt = 8`) alongside the `bmm_res`
   whole-channel kernel and host-side batching helpers. On `qb1` (`p150a`, 1325-1343 MHz median, 1312-1331 min),

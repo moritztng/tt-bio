@@ -133,6 +133,84 @@ _BOUND_MAX = 4096
 _SERIAL = itertools.count()
 BOUND_STATS = collections.Counter()
 
+#: Cached `MeshProgramDescriptor` objects keyed by `(entry_serial, device.shape, addrs)`.
+#: Passing a `MeshProgramDescriptor` directly to `ttnn.generic_op` skips both the Python
+#: `common_runtime_args` / `runtime_args` writes and the C++ `ProgramDescriptor -> MeshProgramDescriptor`
+#: deep copy+destroy on every call (`generic_op.cpp:22`; ~15 us/call for a 110-core 3-kernel descriptor
+#: on qb1 EPYC). Immutable once built because nanobind copies on both `mpd[range] = pd` and `mpd[range]`.
+_BOUND_MPD: collections.OrderedDict = collections.OrderedDict()
+_BOUND_MPD_MAX = 4096
+BOUND_MPD_STATS = collections.Counter()
+_MESH_RANGE_CACHE: dict = {}
+_HAS_MPD = None
+
+
+def _mesh_range(device):
+    """Cached `(mesh_shape, MeshCoordinateRange)` for `device`, or None when unsupported."""
+    global _HAS_MPD
+    if _HAS_MPD is None:
+        _HAS_MPD = hasattr(ttnn, "MeshProgramDescriptor") and hasattr(ttnn, "MeshCoordinateRange")
+    if not _HAS_MPD or device is None:
+        return None
+    ms = getattr(device, "shape", None)
+    if ms is None or callable(ms):
+        return None
+    try:
+        cached = _MESH_RANGE_CACHE.get(ms)
+    except TypeError:
+        return None
+    if cached is None:
+        try:
+            r = ttnn.MeshCoordinateRange(ms)
+        except Exception:
+            return None
+        cached = _MESH_RANGE_CACHE[ms] = (ms, r)
+    return cached
+
+
+def bound_mpd(entry, device, addrs):
+    """The cached `MeshProgramDescriptor` for `(entry, device.shape, addrs)`, or None."""
+    mr = _mesh_range(device)
+    if mr is None:
+        return None
+    serial = entry.get("serial")
+    if serial is None:
+        BOUND_MPD_STATS["miss"] += 1
+        return None
+    key = (serial, mr[0], addrs)
+    mpd = _BOUND_MPD.get(key)
+    if mpd is not None:
+        BOUND_MPD_STATS["hit"] += 1
+        _BOUND_MPD.move_to_end(key)
+        return mpd
+    BOUND_MPD_STATS["miss"] += 1
+    return None
+
+
+def remember_bound_mpd(entry, device, addrs, pd):
+    """Copy `pd` into a `MeshProgramDescriptor` cached under `(entry, device.shape, addrs)`.
+
+    Returns the `MeshProgramDescriptor` to pass to `ttnn.generic_op`, or `pd` when unavailable
+    (e.g. unit-test mocks without `MeshProgramDescriptor`).
+    """
+    mr = _mesh_range(device)
+    if mr is None:
+        return pd
+    try:
+        mpd = ttnn.MeshProgramDescriptor()
+        mpd[mr[1]] = pd
+    except Exception:
+        return pd
+    serial = entry.get("serial")
+    if serial is None:
+        serial = entry["serial"] = next(_SERIAL)
+    key = (serial, mr[0], addrs)
+    _BOUND_MPD[key] = mpd
+    _BOUND_MPD.move_to_end(key)
+    if len(_BOUND_MPD) > _BOUND_MPD_MAX:
+        _BOUND_MPD.popitem(last=False)
+    return mpd
+
 
 def bound_descriptor(entry, addrs):
     """The descriptor `entry` was given at `addrs` before, or None.
@@ -508,10 +586,10 @@ def build(device, in0, in1, outs, cfg, ckc, defines=(), kernel_dir=None, m_k=Non
 def _key(in0, in1, outs, cfg, ckc, defines, kernel_dir, m_k=None, noc_mode=None, n_widths=None, bias=None):
     if not isinstance(outs, (list, tuple)):
         outs = [outs]
-    spec = lambda t: (str(t.padded_shape), str(t.dtype), str(t.memory_config()))
+    spec = lambda t: (str(t.padded_shape), t.dtype, mc if isinstance((mc := t.memory_config()), ttnn.MemoryConfig) else str(mc))
     return (spec(in0), spec(in1), tuple(spec(o) for o in outs),
-            cfg, tuple(str(c) for c in ckc),
-            tuple(sorted(dict(defines).items())), str(kernel_dir), m_k, str(noc_mode),
+            cfg, ckc,
+            tuple(sorted(dict(defines).items())), str(kernel_dir), m_k, noc_mode,
             None if n_widths is None else tuple(n_widths), None if bias is None else spec(bias))
 
 

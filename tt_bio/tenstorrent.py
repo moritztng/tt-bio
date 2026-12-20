@@ -2633,7 +2633,6 @@ def _triangle_mul_memory_config(seq_len: int) -> ttnn.MemoryConfig:
     # and the next program cannot lay out its circular buffers. Measured on openfold3's MSA
     # module at 76 tokens, 214 MB of L1 held across six sites in this module, and the
     # fourth block's attention QKV projection then refuses.
-    from . import ops
     if seq_len in _TRIMUL_DRAM_SHAPES or ops.taping():
         return ttnn.DRAM_MEMORY_CONFIG
     # t1_any, not trimul_t1 alone: OpenDDE and Protenix turn T1 on per plan (trimul_t1_c384 / _c256),
@@ -6609,7 +6608,6 @@ def host_softmax_or_none(host_f64: bool, tail: bool = False):
     """
     HOST_F64_SOFTMAX_STATS["tail"] += tail
     if host_f64:
-        from . import ops
         host = ops.host_softmax_hook()
         if host is not None:
             return host
@@ -7450,7 +7448,6 @@ def _l1_fits(nbytes: int, headroom: float, reserve_per_core: int = 0) -> bool:
     # answering `recording()` here instead of `taping()` passed at 288 tokens and crashed a
     # BindCraft 2 round at 576 and 864 with the same clash, inside the checkpointed forward's
     # trimul in-projection (perf/bcp_evo/out/seqlen.log); with `taping()` both run.
-    from . import ops
     if ops.taping():
         return False
     # The allocator's bank, not get_max_worker_l1_unreserved_size(), which reads 70656 B more on
@@ -8300,9 +8297,8 @@ def _pair_proj_linear(x, w, ckc, dtype, l1_out: bool = False,
     # `l1_out` hands the result to its consumer in L1, and under a tape there is no such
     # handoff: the tape holds the projection as well, so the place is never released. Third
     # of the three L1 gates, with `_l1_fits` and `_triangle_mul_memory_config`.
-    from . import ops as _ops_l1
-    if l1_out and _PAIR_PROJ_L1_OUT and not _ops_l1.taping():
-        key = (tuple(x.padded_shape), tuple(w.shape), str(dtype), l1_bw, l1_block_w)
+    if l1_out and _PAIR_PROJ_L1_OUT and not ops.taping():
+        key = (tuple(x.padded_shape), tuple(w.shape), dtype, l1_bw, l1_block_w)
         # The ladder narrows the drain block THIS GATE chose. A caller that names its own block
         # instead -- the row-blocked pair FFN fc1 is the only one, at _PAIR_FFN_FC1_BLOCK_W --
         # brings a swept, measured geometry, and there the ladder is not merely unmeasured, it is
