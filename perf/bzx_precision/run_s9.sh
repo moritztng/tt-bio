@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Parameterized S9 44-fold BH normal grade runner (set512 | 11set | fb512).
-# Usage: run_s9.sh <mode:set512|11set|fb512> <card:0|1|2>
+# Usage: run_s9.sh <mode:set512|11set|fb512|fb11set> <card:0|1|2>
 set -euo pipefail
 
-MODE="${1:?usage: run_s9.sh <set512|11set|fb512> <card>}"
+MODE="${1:?usage: run_s9.sh <set512|11set|fb512|fb11set> <card>}"
 CARD="${2:?usage: run_s9.sh <set512|11set|fb512> <card>}"
 
 WT=/home/ttuser/.coworker/wt/bzx-grade-s9
@@ -39,6 +39,18 @@ case "$MODE" in
     GRADE_LOG="$P/grade_s9_11set.log"
     AA_TXT="$P/grade_s9_11set_aa.txt"
     WALLS_TXT="$P/grade_s9_11set_walls.txt"
+    ;;
+  fb11set)
+    RUN="$P/run_s9_fb_11set"
+    DATA="/home/ttuser/spd-data"
+    IN="9TH6,9W89,9W8A,9TY2,9W3L,9LV4,9LLG,28VJ,9HL2,9DBP,9PCQ,l512"
+    TEST_ARM="fb"
+    TEST_SPEC="fb:L=+trimul_t1_fgate+trimul_t1_fgmask+trimul_ln_fused"
+    BASE_SPEC="n0"
+    GRADE_MD="$P/grade_s9_fb_11set.md"
+    GRADE_LOG="$P/grade_s9_fb_11set.log"
+    AA_TXT="$P/grade_s9_fb_11set_aa.txt"
+    WALLS_TXT="$P/grade_s9_fb_11set_walls.txt"
     ;;
   fb512)
     RUN="$P/run_s9_512"
