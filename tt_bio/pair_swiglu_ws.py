@@ -75,6 +75,7 @@ WS_LN_BLK = 1
 WS_LN_FAST = False
 WS_ACT8 = False
 WS_OPT = True  # BH I/O + scheduling opts (nostall/stagger/merge_rd/rd_pace); False for A/B
+WS_OPT_WH = 0  # opt-in WH bitmask for WS_OPT (1=nostall, 2=stagger, 4=merge_rd, 8=rd_pace)
 
 
 SILU_POLY = 2  # ws5 on WH 1000 MHz: c_z 128 fast 5.64 -> 4.77 ms, c_z 256 13.08 -> 11.28, rel_rms to float64 unchanged
@@ -414,18 +415,20 @@ def pair_swiglu(x, w12, w3, fidelity=ttnn.MathFidelity.HiFi4, defines=(), silu_p
     silu_poly = SILU_POLY if silu_poly is None else silu_poly
     from .tenstorrent import is_wormhole
     wh = is_wormhole()
-    ws_opt = WS_OPT and not wh
+    ws_mask = WS_OPT_WH if wh else (15 if WS_OPT else 0)
     if silu_poly == 3:
         assert not wh, "silu_poly=3 (SFPLUTFP32) is Blackhole-only"
         defines = tuple(defines) + (("WS_SILU_LUT2", "1"),)
     if pack_silu and silu_poly in (1, 2, 3):
         defines = tuple(defines) + (("WS_PACK_SILU", "1"),)
-        if ws_opt:
+        if ws_mask & 1:
             defines = defines + (("WS_PSILU_NOSTALL", "1"),)
-    if ws_opt and rows is None and not any(k == "WS_PB_PAIR" for k, _ in defines):
+    if (ws_mask & 2) and rows is None and not any(k == "WS_PB_PAIR" for k, _ in defines):
         defines = tuple(defines) + (("WS_STAGGER", "1"),)
-    if ws_opt and resid is not None:
-        defines = tuple(defines) + (("WS_MERGE_RD", "1"), ("WS_RD_PACE", "2"))
+    if (ws_mask & 4) and resid is not None:
+        defines = tuple(defines) + (("WS_MERGE_RD", "1"),)
+    if (ws_mask & 8) and resid is not None:
+        defines = tuple(defines) + (("WS_RD_PACE", "2"),)
     if WFL:
         defines = tuple(defines) + (("WS_WFL", "1"),)
     if l1acc:
