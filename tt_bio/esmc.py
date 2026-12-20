@@ -713,8 +713,11 @@ class _MMLin:
             return ck
         fid = ck.math_fidelity
         hifi2 = self.MM_BFP8_HIFI2 if _ESMC_MM_BFP8_HIFI2 is None else _ESMC_MM_BFP8_HIFI2
-        if (hifi2 and w.dtype == ttnn.bfloat8_b and not getattr(self, "lm_large", False)
-                and fid in (ttnn.MathFidelity.HiFi3, ttnn.MathFidelity.HiFi4)):
+        lm6_fid = os.environ.get("TT_BIO_ESMC_6B_BFP8_FID", "").strip().lower()
+        if w.dtype == ttnn.bfloat8_b and getattr(self, "lm_large", False) and lm6_fid in ("hifi2", "lofi"):
+            fid = ttnn.MathFidelity.LoFi if lm6_fid == "lofi" else ttnn.MathFidelity.HiFi2
+        elif (hifi2 and w.dtype == ttnn.bfloat8_b and not getattr(self, "lm_large", False)
+              and fid in (ttnn.MathFidelity.HiFi3, ttnn.MathFidelity.HiFi4)):
             fid = ttnn.MathFidelity.HiFi2
         if getattr(self, "_mm_ck_bf16", None) is None or self._mm_ck_bf16.math_fidelity != fid:
             self._mm_ck_bf16 = type(ck)(math_fidelity=fid, math_approx_mode=ck.math_approx_mode,
@@ -2374,12 +2377,29 @@ class ESMCHiddenStatesModel(Module):
         if combine is not None:
             w, ln_w, ln_b = combine
             acc = [None]
+            w_sum = 0.0
 
             def keep(t, k):
-                y = ttnn.layer_norm(t, weight=ln_w, bias=ln_b, epsilon=1e-5,
+                nonlocal w_sum
+                wk = float(w[k])
+                w_sum += wk
+                if os.environ.get("TT_BIO_ESMC_COMBINE_ORIG", "") == "1":
+                    y = ttnn.layer_norm(t, weight=ln_w, bias=ln_b, epsilon=1e-5,
+                                        compute_kernel_config=self.compute_kernel_config)
+                    y = ttnn.multiply(ttnn.typecast(y, ttnn.float32), wk)
+                    acc[0] = y if acc[0] is None else ttnn.add(acc[0], y)
+                    return
+                y = ttnn.layer_norm(t, epsilon=1e-5,
                                     compute_kernel_config=self.compute_kernel_config)
-                y = ttnn.multiply(ttnn.typecast(y, ttnn.float32), float(w[k]))
-                acc[0] = y if acc[0] is None else ttnn.add(acc[0], y)
+                yf = ttnn.typecast(y, ttnn.float32)
+                ttnn.deallocate(y)
+                yw = ttnn.multiply(yf, wk)
+                ttnn.deallocate(yf)
+                if acc[0] is None:
+                    acc[0] = yw
+                else:
+                    ttnn.add_(acc[0], yw)
+                    ttnn.deallocate(yw)
         else:
             hidden = []
 
@@ -2400,7 +2420,24 @@ class ESMCHiddenStatesModel(Module):
             hidden.append(self._to_host(norm_x))  # hs[n_layers] = post-norm output
             return hidden
         keep(norm_x, self.n_layers)
-        return [self._to_host(acc[0])]
+        ttnn.deallocate(norm_x)
+        if os.environ.get("TT_BIO_ESMC_COMBINE_ORIG", "") == "1":
+            return [self._to_host(acc[0])]
+        ln_wf = ttnn.typecast(ln_w, ttnn.float32)
+        ln_bf = ttnn.typecast(ln_b, ttnn.float32)
+        ttnn.multiply_(acc[0], ln_wf)
+        ttnn.deallocate(ln_wf)
+        if abs(w_sum - 1.0) > 1e-6:
+            ln_bs = ttnn.multiply(ln_bf, w_sum)
+            ttnn.deallocate(ln_bf)
+            ttnn.add_(acc[0], ln_bs)
+            ttnn.deallocate(ln_bs)
+        else:
+            ttnn.add_(acc[0], ln_bf)
+            ttnn.deallocate(ln_bf)
+        out_h = self._to_host(acc[0])
+        ttnn.deallocate(acc[0])
+        return [out_h]
 
     @staticmethod
     def _to_host(t: ttnn.Tensor) -> torch.Tensor:

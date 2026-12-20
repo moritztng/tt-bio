@@ -1551,14 +1551,15 @@ def _build_t2(x, ln_w, ln_b, wp, g, resid, grid, ckc, block, eps, wg=None, moved
            _cb_fmt(2, core_grid, 2 * blk, f32 if res32 else resid.dtype), _cb(3, core_grid, Mb * kt),
            _cb(4, core_grid, blk),
            _cb_fmt(5, core_grid, (2 - gate) * blk, ttnn.bfloat16 if gate and moved is not None else g.dtype),
-           _cb_fmt(7, core_grid, 2 * blk, f32 if res32 else resid.dtype),
-           _cb(10, core_grid, 1),
-           _cb_fmt(11, core_grid, 1, f32), _cb_fmt(12, core_grid, ln_s, f32),
-           _cb_fmt(13, core_grid, ln_s, f32), _cb_fmt(14, core_grid, Mb if (fold or ln_batch) else 1, f32),
-           _cb_fmt(16, core_grid, ln_k, f32),
-           _cb_fmt(17, core_grid, tmp_k, f32)]
+           _cb_fmt(7, core_grid, 2 * blk, f32 if res32 else resid.dtype)]
+    # Keep cb(8)/cb(9) between cb(7) and cb(10): moving them past cb(17) regressed ESMFold2 cfcb_512 pLDDT 0.9557 -> 0.4408.
     if not no_gb:
         cbs += [_cb(8, core_grid, kt), _cb(9, core_grid, kt)]
+    cbs += [_cb(10, core_grid, 1),
+            _cb_fmt(11, core_grid, 1, f32), _cb_fmt(12, core_grid, ln_s, f32),
+            _cb_fmt(13, core_grid, ln_s, f32), _cb_fmt(14, core_grid, Mb if (fold or ln_batch) else 1, f32),
+            _cb_fmt(16, core_grid, ln_k, f32),
+            _cb_fmt(17, core_grid, tmp_k, f32)]
     if psig:
         cbs.append(_cb_fmt(26, core_grid, blk, ttnn.bfloat16 if psig == 2 else f32))
     if stats is not None:
