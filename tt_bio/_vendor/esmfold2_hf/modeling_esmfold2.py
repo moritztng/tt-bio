@@ -252,9 +252,7 @@ class ConfidenceHead(nn.Module):
         rep_distances = torch.cdist(
             rep_coords, rep_coords, compute_mode="donot_use_mm_for_euclid_dist"
         )
-        distogram_bins = (
-            (rep_distances.unsqueeze(-1) > self.boundaries).sum(dim=-1).long()
-        )
+        distogram_bins = torch.bucketize(rep_distances, self.boundaries, right=False)
         tm_per_bin = _tm_per_bin(mask, self.pae_head.out_features)
         single, (pae_logits, pde_logits), (pae, pde, tm_expected) = self._pair_outputs(
             z, s_inputs_normed, relative_position_encoding, token_bonds_encoding,
@@ -266,8 +264,20 @@ class ConfidenceHead(nn.Module):
 
         intra_idx = _compute_intra_token_idx(atom_to_token_m)
         intra_idx = intra_idx.clamp(max=self.plddt_weight.shape[0] - 1)
-        w_plddt = self.plddt_weight[intra_idx]
-        plddt_logits = torch.einsum("...c,...cb->...b", s_at_atoms_ln, w_plddt)
+        s_flat = s_at_atoms_ln.reshape(-1, s_at_atoms_ln.shape[-1])
+        i_flat = intra_idx.reshape(-1)
+        order = torch.argsort(i_flat)
+        s_ord = s_flat.index_select(0, order)
+        counts = torch.bincount(i_flat.index_select(0, order), minlength=self.plddt_weight.shape[0]).tolist()
+        out_ord = torch.empty(s_flat.shape[0], self.plddt_weight.shape[-1], dtype=s_flat.dtype, device=s_flat.device)
+        off = 0
+        for k, cnt in enumerate(counts):
+            if cnt:
+                torch.mm(s_ord[off:off + cnt], self.plddt_weight[k], out=out_ord[off:off + cnt])
+                off += cnt
+        plddt_logits = torch.empty_like(out_ord).index_copy_(0, order, out_ord).reshape(
+            *s_at_atoms_ln.shape[:-1], self.plddt_weight.shape[-1]
+        )
         plddt_per_atom = _categorical_mean(plddt_logits, start=0.0, end=1.0)
 
         L = single.shape[1]

@@ -45,6 +45,12 @@
 #ifndef T2_SSTR
 #define T2_SSTR 0
 #endif
+#ifndef T2_STAGE_DBL
+#define T2_STAGE_DBL 0
+#endif
+#ifndef T2_RD_GZ
+#define T2_RD_GZ 0
+#endif
 
 void kernel_main() {
     constexpr uint32_t Kt = get_compile_time_arg_val(0);
@@ -56,7 +62,8 @@ void kernel_main() {
     constexpr uint32_t EPS = get_compile_time_arg_val(6);
     constexpr uint32_t GATE = get_compile_time_arg_val(7);
     constexpr uint32_t EXTRA = get_compile_time_arg_val(8);  // compute_ln.cpp's; bits 1 / 2 are read here
-    constexpr auto x_args = TensorAccessorArgs<9>();
+    constexpr uint32_t Mb = get_compile_time_arg_val(9);
+    constexpr auto x_args = TensorAccessorArgs<10>();
     constexpr auto p_args = TensorAccessorArgs<x_args.next_compile_time_args_offset()>();
     constexpr auto w_args = TensorAccessorArgs<p_args.next_compile_time_args_offset()>();
     constexpr auto wg_args = TensorAccessorArgs<w_args.next_compile_time_args_offset()>();
@@ -64,6 +71,8 @@ void kernel_main() {
     constexpr auto bt_args = TensorAccessorArgs<gm_args.next_compile_time_args_offset()>();
     constexpr auto bp_args = TensorAccessorArgs<bt_args.next_compile_time_args_offset()>();
     constexpr auto bg_args = TensorAccessorArgs<bp_args.next_compile_time_args_offset()>();
+    constexpr auto g_args = TensorAccessorArgs<bg_args.next_compile_time_args_offset()>();
+    constexpr auto z_args = TensorAccessorArgs<g_args.next_compile_time_args_offset()>();
     constexpr uint32_t Clt = Kt - Cp;
     constexpr uint32_t R = 32 / P;
 
@@ -75,6 +84,8 @@ void kernel_main() {
     const auto bt = TensorAccessor(bt_args, get_common_arg_val<uint32_t>(5));
     const auto bp = TensorAccessor(bp_args, get_common_arg_val<uint32_t>(6));
     const auto bg = TensorAccessor(bg_args, get_common_arg_val<uint32_t>(7));
+    const auto sg = TensorAccessor(g_args, get_common_arg_val<uint32_t>(8));
+    const auto sz = TensorAccessor(z_args, get_common_arg_val<uint32_t>(9));
     const uint32_t first_unit = get_arg_val<uint32_t>(0);
     const uint32_t num_units = get_arg_val<uint32_t>(1);
 
@@ -97,7 +108,7 @@ void kernel_main() {
     cb_reserve_back(cb_gamma, Kt);
     cb_reserve_back(cb_beta, Kt);
     // T2MCAST (trimul_tail.T2_MCAST, not GATE / EXTRA): core 0 reads Wp, gamma, beta and multicasts them
-    // (common/weight_mcast.hpp, common args 8..; per-core arg 2 marks the sender).
+    // (common/weight_mcast.hpp, common args 10..; per-core arg 2 marks the sender).
     static_assert(!T2MCAST || (!GATE && !EXTRA), "T2MCAST multicasts Wp alone");
     const bool sender = !T2MCAST || get_arg_val<uint32_t>(2);
     uint32_t w = get_write_ptr(cb_w);
@@ -127,9 +138,9 @@ void kernel_main() {
         if (sender) {
             const uint32_t addr[] = {get_write_ptr(cb_w), get_write_ptr(cb_gamma), get_write_ptr(cb_beta)};
             const uint32_t bytes[] = {Kt * Nt * TILE_BYTES, Kt * TILE_BYTES, Kt * TILE_BYTES};
-            weight_mcast::send<8>(addr, bytes, 3);
+            weight_mcast::send<10>(addr, bytes, 3);
         } else {
-            weight_mcast::receive<8>();
+            weight_mcast::receive<10>();
         }
     }
     if constexpr (NBIAS > 0) cb_push_back(cb_bias, NBIAS * Nt);
@@ -137,6 +148,124 @@ void kernel_main() {
     cb_push_back(cb_gamma, Kt);
     cb_push_back(cb_beta, Kt);
 
+#if T2_STAGE_DBL
+    cb_reserve_back(cb_stage, 2);
+    const uint32_t stage0 = get_write_ptr(cb_stage);
+    constexpr uint32_t STAGE_BYTES = Clt * 32 * STAGE_TILE;
+    const uint32_t stages[2] = {stage0, stage0 + STAGE_BYTES};
+    const uint64_t stage_nocs[2] = {get_noc_addr(stages[0]), get_noc_addr(stages[1])};
+    constexpr uint32_t StSt = St * St;
+    auto issue_stage = [&](uint32_t unit_u, uint32_t dst_base, uint32_t c0, uint32_t c1) {
+        const uint32_t part = unit_u % P;
+        const uint32_t blk = unit_u / P;
+        const uint32_t it = blk / St, jt = blk - it * St;
+        const uint32_t off = (part * R / 16) * 2 * FACE_BYTES + (part * R % 16) * FACE_ROW_BYTES;
+        uint32_t page = it * St + jt + c0 * StSt;
+        uint32_t slot = (it * St + jt + c0) % StSt;
+        uint32_t dst = dst_base + c0 * STAGE_TILE;
+        for (uint32_t c = c0; c < c1; ++c) {
+            const uint64_t a = sx.get_noc_addr(T2_ROT ? c * StSt + slot : page, off);
+            if constexpr (T2_DMABL & 2) {
+                (void)a;
+            } else if constexpr (P == 1) {
+                noc_async_read(a, dst, TILE_BYTES);
+            } else if constexpr (P == 2 && T2_S1K) {
+                noc_async_read(a, dst, 2 * PART_ROW_BYTES);
+            } else {
+                noc_async_read(a, dst, PART_ROW_BYTES);
+                noc_async_read(a + FACE_BYTES, dst + PART_ROW_BYTES, PART_ROW_BYTES);
+            }
+            page = T2_SSTR ? (page + T2_SSTR) % (Clt * 32 * StSt) : page + StSt;
+            slot = slot + 1 == StSt ? 0 : slot + 1;
+            dst += STAGE_TILE;
+        }
+    };
+    if (num_units > 0) {
+        issue_stage(first_unit, stages[0], 0, Clt * 32);
+        noc_async_read_barrier();
+    }
+    for (uint32_t ui = 0; ui < num_units; ++ui) {
+        if (ui > 0) noc_async_read_barrier();
+        const uint32_t u = first_unit + ui;
+        const uint32_t part = u % P;
+        const uint32_t blk = u / P;
+        const uint32_t it = blk / St, jt = blk - it * St;
+        const uint32_t stage = stages[ui & 1];
+        const uint64_t stage_noc = stage_nocs[ui & 1];
+        const bool has_next = (ui + 1) < num_units;
+        const uint32_t nxt_stage = stages[(ui + 1) & 1];
+        constexpr uint32_t gt = GATE ? Kt : Nt;
+        constexpr uint32_t g_cb = GATE ? tt::CBIndex::c_6 : tt::CBIndex::c_5;
+        constexpr uint32_t z_cb = tt::CBIndex::c_7;
+        const uint32_t tg = get_tile_size(g_cb);
+        const uint32_t tz = get_tile_size(z_cb);
+        for (uint32_t il = 0; il < R; ++il) {
+            const uint32_t i = it * 32 + part * R + il;
+            const bool do_g = (T2_RD_GZ & 1) && ((il % Mb) == 0);
+            const bool do_z = (T2_RD_GZ & 2) && ((il % Mb) == (Mb - 1));
+            if (do_g) {
+                cb_reserve_back(g_cb, Mb * gt);
+                uint32_t wgp = get_write_ptr(g_cb);
+                const uint32_t m0 = i * St + jt;
+                for (uint32_t r = 0; r < ((T2_DMABL & 4) ? 0 : Mb); ++r) {
+                    const uint32_t mr = m0 + r * St;
+                    for (uint32_t t = 0; t < gt; ++t, wgp += tg) noc_async_read_page(mr * gt + t, sg, wgp);
+                }
+            }
+            if (do_z) {
+                cb_reserve_back(z_cb, Mb * Nt);
+                uint32_t wzp = get_write_ptr(z_cb);
+                const uint32_t m0 = (i - (Mb - 1)) * St + jt;
+                for (uint32_t r = 0; r < ((T2_DMABL & 4) ? 0 : Mb); ++r) {
+                    const uint32_t mr = m0 + r * St;
+                    for (uint32_t t = 0; t < Nt; ++t, wzp += tz) noc_async_read_page(mr * Nt + t, sz, wzp);
+                }
+            }
+            if constexpr (Cp > 0) {
+                cb_reserve_back(cb_prev, Cp);
+                uint32_t d = get_write_ptr(cb_prev);
+                const uint32_t page = (i * St + jt) * Kt;
+                for (uint32_t t = 0; t < Cp; ++t, d += TILE_BYTES) noc_async_read_page(page + t, sp, d);
+                noc_async_read_barrier();
+                cb_push_back(cb_prev, Cp);
+            }
+            noc_async_read_one_packet_set_state(stage_noc, FACE_ROW_BYTES);
+            if constexpr (T2_GROW) cb_reserve_back(cb_in, Clt);
+            const uint32_t row0 = get_write_ptr(cb_in);
+            for (uint32_t ct = 0; ct < Clt; ++ct) {
+                if constexpr (!T2_GROW) cb_reserve_back(cb_in, 1);
+                const uint32_t d = T2_GROW ? row0 + ct * TILE_BYTES : get_write_ptr(cb_in);
+                uint32_t s0 = stage + ct * 32 * STAGE_TILE +
+                              (P == 1 ? (il / 16) * 2 * FACE_BYTES + (il % 16) * FACE_ROW_BYTES : il * FACE_ROW_BYTES);
+                uint32_t s1 = s0 + (P == 1 ? FACE_BYTES : PART_ROW_BYTES);
+                for (uint32_t c = 0; c < ((T2_DMABL & 1) ? 0 : 32); ++c) {
+                    const uint32_t row = (c / 16) * 2 * FACE_BYTES + (c % 16) * FACE_ROW_BYTES;
+                    noc_async_read_one_packet_with_state(s0, d + row);
+                    noc_async_read_one_packet_with_state(s1, d + row + FACE_BYTES);
+                    s0 += STAGE_TILE;
+                    s1 += STAGE_TILE;
+                }
+                if constexpr (!T2_GROW) {
+                    noc_async_read_barrier();
+                    cb_push_back(cb_in, 1);
+                }
+            }
+            if constexpr (T2_GROW) {
+                noc_async_read_barrier();
+                cb_push_back(cb_in, Clt);
+            } else if (do_g || do_z) {
+                noc_async_read_barrier();
+            }
+            if (do_g) cb_push_back(g_cb, Mb * gt);
+            if (do_z) cb_push_back(z_cb, Mb * Nt);
+            if (has_next) {
+                const uint32_t c0 = (il * Clt * 32) / R;
+                const uint32_t c1 = ((il + 1) * Clt * 32) / R;
+                issue_stage(u + 1, nxt_stage, c0, c1);
+            }
+        }
+    }
+#else
     cb_reserve_back(cb_stage, 1);
     const uint32_t stage = get_write_ptr(cb_stage);
     const uint64_t stage_noc = get_noc_addr(stage);
@@ -212,4 +341,5 @@ void kernel_main() {
             }
         }
     }
+#endif
 }

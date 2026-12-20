@@ -521,7 +521,7 @@ class OF3DiffusionModule(Module):
         if int(si_proj.shape[1]) == n_token:                  # tile-aligned tokens: nothing to cut
             return si_proj
         si_proj = ttnn.to_layout(si_proj, ttnn.ROW_MAJOR_LAYOUT)
-        si_proj = ttnn.slice(si_proj, [0, 0, 0], [1, n_token, 768])
+        si_proj = ttnn.slice(si_proj, [0, 0, 0], [int(si_proj.shape[0]), n_token, 768])
         return ttnn.to_layout(si_proj, ttnn.TILE_LAYOUT)
 
     def _pre_dit(self, ql_enc, si, atom_to_token_mean_tt, n_token, n_tok_pad,
@@ -569,6 +569,41 @@ class OF3DiffusionModule(Module):
         if _return_intermediates:
             return xl_out, ai_postglue, ai_postdit, rl_update_cp, plm_postpu, ql_enc_cp
         return xl_out
+
+    def denoise_cross_fold(self, rl_B, si_B, cl_pad_B, plm_B, zij_B, amc_B,
+                           idx_B, kidx_list, valid_B, mb_list, mean_B,
+                           tok_pad_B, tok_col_pad_B, NP, nb, n_token, n_tok_pad, cache,
+                           kidx_host=None):
+        """One denoising step for B distinct folds stacked on dim 0 (returns [B, NP, 3] TILE).
+
+        Every fold keeps its own conditioning (`cl_pad_B`, `plm_B`, `zij_B`, `si_B`), its own
+        atom-to-token aggregation (`mean_B`, zero-padded to NP), and its own decoder gather
+        indices (`idx_B`). Zero per-fold Python loops and zero ROW_MAJOR slice round-trips."""
+        ql_pad = self.npe.ql_at_np(cl_pad_B, rl_B)                     # [B, NP, 128]
+        ql = self.enc_at(ql_pad, cl_pad_B, plm_B, amc_B, kidx_list,
+                         valid_B, mb_list, NP, NP, nb, cache=cache, kidx_host=kidx_host)    # [B, NP, 128]
+        ttnn.deallocate(ql_pad)
+        qproj = self._lin(ql, self.w_lq, activation="relu")            # [B, NP, 768]
+        ai = ttnn.matmul(mean_B, qproj,
+                         compute_kernel_config=self.compute_kernel_config)  # [B, n_token, 768]
+        ttnn.deallocate(qproj)
+        si_proj = self._si_glue(si_B, n_token)                         # [B, n_token, 768]
+        ai = ttnn.add(ai, si_proj)
+        ttnn.deallocate(si_proj)
+        ai_pad = pad_dim(ai, self._act_dtype, n_token, n_tok_pad)
+        if ai_pad is not ai:
+            ttnn.deallocate(ai)
+        a_b = self.dit(ai_pad, si_B, zij_B, tok_pad_B, tok_col_pad_B, cache=cache)
+        if a_b is not ai_pad:
+            ttnn.deallocate(ai_pad)
+        ai_ln = ttnn.layer_norm(a_b, weight=self.ln_a_w, epsilon=1e-5,
+                                compute_kernel_config=self.compute_kernel_config)
+        ttnn.deallocate(a_b)
+        rl_upd = self.dec(ai_ln, ql, cl_pad_B, plm_B, amc_B, idx_B,
+                          kidx_list, valid_B, mb_list, NP, NP, nb,
+                          cache=cache, return_padded=True, kidx_host=kidx_host)             # [B, NP, 3]
+        ttnn.deallocate(ai_ln); ttnn.deallocate(ql)
+        return rl_upd
 
     def _decode(self, ai_pad, ql_enc, cl_pad, plm, atom_mask_col, atom_to_token_idx_tt,
                 enc_key_block_idxs_tt, enc_valid_mask, enc_mask_bias, n_atom, NP, nb, cache):
