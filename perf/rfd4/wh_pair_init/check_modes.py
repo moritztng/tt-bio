@@ -1,0 +1,47 @@
+"""Card-free check of Wormhole default promotion for `rfd4_pair_init`."""
+import json
+import sys
+
+import tt_bio.tenstorrent as T
+from tt_bio.rfd4 import trunk as TR
+
+
+def main() -> int:
+    orig_wh = T.is_wormhole
+    orig_fast = T._FAST_MODE
+    try:
+        checks = {}
+        for wh in (True, False):
+            T.is_wormhole = lambda w=wh: w
+            for fast in (False, True):
+                T._FAST_MODE = fast
+                for train in (False, True):
+                    s = TR.mode_levers(training=train)
+                    key = f"wh={int(wh)}_fast={int(fast)}_train={int(train)}"
+                    has = "rfd4_pair_init" in s
+                    checks[key] = has
+                    expected = bool(wh and not train)
+                    assert has == expected, f"{key}: rfd4_pair_init={has}, expected {expected}"
+        assert "rfd4_pair_init" in TR.WH_NORMAL_LEVERS
+        assert "rfd4_pair_init" in TR.WH_FAST_LEVERS
+        assert "rfd4_pair_init" not in TR.NORMAL_LEVERS
+        assert "rfd4_pair_init" not in TR.FAST_LEVERS
+        assert "rfd4_pair_init" not in TR.BH_NORMAL_LEVERS
+        assert "rfd4_pair_init" not in TR.BH_FAST_LEVERS
+        assert "rfd4_pair_init" in TR.TRAIN_DROPS
+    finally:
+        T.is_wormhole = orig_wh
+        T._FAST_MODE = orig_fast
+    print(json.dumps({
+        "ok": True,
+        "wh_normal_count": len(TR.WH_NORMAL_LEVERS),
+        "wh_fast_count": len(TR.WH_FAST_LEVERS),
+        "bh_normal_count": len(TR.BH_NORMAL_LEVERS),
+        "bh_fast_count": len(TR.BH_FAST_LEVERS),
+        "checks": checks,
+    }, indent=2, sort_keys=True))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
