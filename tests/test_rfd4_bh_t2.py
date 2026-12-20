@@ -60,3 +60,13 @@ def test_bh_t2_rt_alias_kernel_invariants():
     fused_start = compute.index("#if defined(T2_LN_FUSED) && (T2_LN_FUSED & 1)", start)
     fused_end = compute.index("#else", fused_start)
     assert "cb_var" not in compute[fused_start:fused_end]
+
+
+def test_bh_t2_ln_batch_on_skip_room(monkeypatch):
+    monkeypatch.setattr(TT, "T2_LN_BATCH", None)
+    monkeypatch.setattr(TT, "T2_LN_FUSED", None)
+    with T.lever_scope(R.BH_NORMAL_LEVERS):
+        # Conservative bf16 non-retile estimate refuses Mb=4 at BH bank size.
+        assert TT._t2_ln_batch_on(8, 12, 4, False, False, None, 0, None, PK_LIMIT, psig=2, batch=4, check_room=True) is False
+        # Skipping that estimate lets exact _t2pk_cb_bytes decide (m4_pk1_lnb1_nogb_rt_alias fits).
+        assert TT._t2_ln_batch_on(8, 12, 4, False, False, None, 0, None, PK_LIMIT, psig=2, batch=4, check_room=False) is True
