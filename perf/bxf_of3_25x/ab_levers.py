@@ -99,7 +99,7 @@ def main():
     print(f"[ARM {args.label}] {med:.4f}s/f ({ratio:.2f}x) all={rec['all']} "
           f"clk=min={clk_info['min']}/med={clk_info['med']}/max={clk_info['max']}(n={clk_info['n']}) "
           f"fin={fin} diff={max_diff:.6f} p0={plddts[0]:.4f} "
-          f"load={rec[loadavg][0]} lev={rec[tt_bio_levers]}", flush=True)
+          f"load={rec['loadavg'][0]} lev={rec['tt_bio_levers']}", flush=True)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(rec, indent=2))
 
