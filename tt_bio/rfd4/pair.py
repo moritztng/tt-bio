@@ -97,12 +97,22 @@ def _same(a, b) -> bool:
 
 
 @dataclass
+class PairPalette:
+    """Deduplicated constant-feature projection rows `[U, pair]` fp32 and per-pair index `[1 or b, n, n]` int32."""
+
+    table: torch.Tensor
+    sid: torch.Tensor
+
+
+@dataclass
 class PairConstant:
     """What a design fixes: the constant features' projection and, per pair and bin, the scale
-    both RMSNorms apply to `proj + W_x[bin]`."""
+    both RMSNorms apply to `proj + W_x[bin]`. When `rfd4_pair_init` is active, `palette` holds
+    the deduplicated rows and `proj`/`scales` may be None."""
 
-    proj: torch.Tensor  # [1 or b, n, n, pair] fp32
-    scales: torch.Tensor  # [1 or b, n, n, nbins] fp32, computed in float64
+    proj: torch.Tensor | None  # [1 or b, n, n, pair] fp32
+    scales: torch.Tensor | None  # [1 or b, n, n, nbins] fp32, computed in float64
+    palette: PairPalette | None = None
 
 
 @dataclass
@@ -112,11 +122,13 @@ class PairInputs:
     its norm scale, and the AdaLN's per-design scale and shift."""
 
     constant: PairConstant
-    bins: torch.Tensor  # [b, n, n] int64, 0..nbins-1
-    scale: torch.Tensor  # [b, n, n] fp32
+    bins: torch.Tensor | None  # [b, n, n] int64, 0..nbins-1 (None when rfd4_pair_init runs on-card)
+    scale: torch.Tensor | None  # [b, n, n] fp32 (None when rfd4_pair_init runs on-card)
     gamma: torch.Tensor  # [b, pair] fp32
     beta: torch.Tensor  # [b, pair] fp32
     delta: torch.Tensor | None = None  # optional [b, n, n, pair] custom pair conditioning
+    coords: torch.Tensor | None = None  # optional [b, n, 3] fp32 CA coords for on-card norm+bucketize
+    mask: torch.Tensor | None = None  # optional [b, n] bool/float padding mask
 
 
 class PairSplit:
@@ -157,8 +169,93 @@ class PairSplit:
         self._cross = torch.cat([w, w * w2]).t().contiguous()  # [pair, 2 nbins]
         self._sq = torch.stack([torch.ones_like(w2), w2], 1)  # [pair, 2]
         self._wsq = torch.stack([(w * w).sum(-1), (w * w * w2).sum(-1)])  # [2, nbins]
-        self._kept = None  # (the pair width and constant features it was built from, its PairConstant)
+        self._kept = None  # (key, PairConstant, built_with_rfd4_pair_init)
+        self.use_rfd4_pair_init = False
+        self._palette_spec = self._build_palette_spec()
         account_state.register(self.drop)
+
+    _PALETTE_BITS = {
+        "TokenBondPathLengthPairFeat": ("onehot", 0, 64),
+        "BondOrderPairFeat": ("onehot", 6, 5),
+        "BondMaskPairFeat": ("bit", 9, 1),
+        "IsAromaticPairFeat": ("bit", 10, 1),
+        "IndexGroupPairFeat": ("bit", 11, 1),
+        "MoleculeIdxPairFeat": ("bit", 12, 1),
+        "MoleculeEntityPairFeat": ("bit", 13, 1),
+        "CanonicalPolymerOrderingPairFeat": ("tri", 14, 1),
+        "NucleicSecondaryStructurePairFeat": ("zero", -1, 2),
+    }
+
+    def _build_palette_spec(self):
+        spec = []
+        col = 0
+        for creator in self.const_creators:
+            name = type(creator).__name__
+            dim = int(creator.get_dim())
+            entry = self._PALETTE_BITS.get(name)
+            if entry is None or entry[2] != dim:
+                return None
+            spec.append((name, entry[0], entry[1], col, dim))
+            col += dim
+        return (spec, col) if col == int(self.w_const.shape[1]) else None
+
+    def palette(self, batch: dict, max_palette: int = 256, parts: list | None = None) -> PairPalette | None:
+        """Build deduplicated constant-feature projection rows via an exact int32 bit-key, or None to fall back.
+
+        Returns None if the builder has unsupported creators, nonzero `NucleicSecondaryStructurePairFeat`,
+        non-discrete values, or more than `max_palette` unique states."""
+        if self._palette_spec is None:
+            return None
+        spec, total_cols = self._palette_spec
+        n = int(batch["padding_mask"].shape[-1])
+        parts = self._constant_features(batch) if parts is None else parts
+        parts = [f.reshape(f.shape[0], 1, 1, -1).expand(-1, n, n, -1) if f.ndim == 2 else f for f in parts]
+        b = int(parts[0].shape[0])
+        if self.DEDUP and b > 1 and all(torch.equal(f, f[:1].expand_as(f)) for f in parts):
+            parts = [f[:1] for f in parts]
+            b0 = 1
+        else:
+            b0 = b
+        key = torch.zeros((b0, n, n), dtype=torch.int32, device=parts[0].device)
+        for (_, kind, shift, _, dim), f in zip(spec, parts):
+            if kind == "zero":
+                if bool((f != 0).any()):
+                    return None
+            elif kind == "onehot":
+                idx = f.argmax(dim=-1)
+                if not bool(torch.equal(f, torch.nn.functional.one_hot(idx, dim).to(f.dtype))):
+                    return None
+                key |= idx.to(torch.int32) << shift
+            elif kind == "bit":
+                v = f[..., 0]
+                if not bool(((v == 0) | (v == 1)).all()):
+                    return None
+                key |= v.to(torch.int32) << shift
+            elif kind == "tri":
+                v = f[..., 0]
+                if not bool(((v == -1) | (v == 0) | (v == 1)).all()):
+                    return None
+                key |= (v.to(torch.int32) + 1) << shift
+        ukeys, inv = torch.unique(key.reshape(-1), sorted=True, return_inverse=True)
+        u = int(ukeys.numel())
+        if u > max_palette or u < 1:
+            return None
+        feats = torch.zeros((u, total_cols), dtype=torch.float32, device=self.w_const.device)
+        uk = ukeys.to(self.w_const.device)
+        for _, kind, shift, col, dim in spec:
+            if kind == "zero":
+                continue
+            elif kind == "onehot":
+                mask = (1 << (dim - 1).bit_length()) - 1
+                idx = ((uk >> shift) & mask).long()
+                feats[:, col:col + dim] = torch.nn.functional.one_hot(idx, dim).float()
+            elif kind == "bit":
+                feats[:, col] = ((uk >> shift) & 1).float()
+            elif kind == "tri":
+                feats[:, col] = (((uk >> shift) & 3).float() - 1.0)
+        table = (feats @ self.w_const.t()).float().contiguous()
+        sid = inv.reshape(b0, n, n).to(torch.int32).contiguous()
+        return PairPalette(table, sid)
 
     def drop(self):
         """Forget the kept design: its input belongs to one account (`tt_bio.account_state`)."""
@@ -194,12 +291,14 @@ class PairSplit:
                                "builder itself and `train.bridge.Bridge.up`, never through a split.")
         parts = self._constant_features(batch)
         key = [batch["padding_mask"].shape[-1], parts]  # per-example features carry no pair width of their own
-        if self._kept is not None and _same(self._kept[0], key):
+        if self._kept is not None and self._kept[2] == bool(self.use_rfd4_pair_init) and _same(self._kept[0], key):
             return self._kept[1]  # the constant is a function of the key and the weights checked above
         self._kept = None
         const = self._build_constant(batch, parts)
-        if const.proj.untyped_storage().nbytes() <= self.KEEP_BYTES:
-            self._kept = (_snapshot(key), const)
+        nbytes = (const.proj.untyped_storage().nbytes() if const.proj is not None
+                  else const.palette.table.untyped_storage().nbytes())
+        if nbytes <= self.KEEP_BYTES:
+            self._kept = (_snapshot(key), const, bool(self.use_rfd4_pair_init))
         return const
 
     def _constant_features(self, batch: dict) -> list:
@@ -208,9 +307,13 @@ class PairSplit:
 
     def _build_constant(self, batch: dict, parts: list | None = None) -> PairConstant:
         n = batch["padding_mask"].shape[-1]
+        parts = self._constant_features(batch) if parts is None else parts
+        if self.use_rfd4_pair_init:
+            pal = self.palette(batch, parts=parts)
+            if pal is not None:
+                return PairConstant(None, None, palette=pal)
         # per-example features broadcast over the pair, as FeatureFactory does
-        parts = [f.reshape(f.shape[0], 1, 1, -1).expand(-1, n, n, -1) if f.ndim == 2 else f
-                 for f in (self._constant_features(batch) if parts is None else parts)]
+        parts = [f.reshape(f.shape[0], 1, 1, -1).expand(-1, n, n, -1) if f.ndim == 2 else f for f in parts]
         b = parts[0].shape[0]
         # Every constant feature is structural, so a batch of one design's samples (the K training
         # candidates, serving's samples) repeats one row b times: project and scale it once.
@@ -264,6 +367,11 @@ class PairSplit:
 
     def inputs(self, batch: dict, constant: PairConstant, modulation=None) -> PairInputs:
         gamma, beta = self.modulation(batch) if modulation is None else modulation
+        if self.use_rfd4_pair_init and constant.palette is not None:
+            return PairInputs(
+                constant, None, None, gamma, beta,
+                coords=batch["x_t"]["bb_ca"], mask=batch.get("padding_mask"),
+            )
         bins = self.bins(batch)
         scale = torch.take_along_dim(constant.scales, bins[..., None], -1).squeeze(-1)
         return PairInputs(constant, bins, scale, gamma, beta)
@@ -271,9 +379,26 @@ class PairSplit:
     def assemble(self, p: PairInputs) -> torch.Tensor:
         """The host form of what the card computes, in float64. Unmasked: the trunk masks its
         pair on entry."""
-        x = p.constant.proj.double() + self.w_step.double()[p.bins]
+        if p.constant.proj is None:
+            assert p.constant.palette is not None
+            proj = p.constant.palette.table[p.constant.palette.sid.long()]
+        else:
+            proj = p.constant.proj
+        bins = p.bins
+        scale = p.scale
+        if bins is None:
+            c = self.step_creator
+            x_ca = p.coords
+            d = torch.norm(x_ca[:, :, None, :] - x_ca[:, None, :, :], dim=-1)
+            bins = torch.bucketize(d, torch.linspace(c.min_dist, c.max_dist, c.dim - 1, device=x_ca.device))
+        x = proj.double() + self.w_step.double()[bins]
+        if scale is None:
+            eps1, eps2 = self.eps, self.builder.adaln.norm.eps
+            r1sq = 1.0 / ((x * x).mean(dim=-1) + eps1)
+            r2sq = 1.0 / ((x * x * (self.ln_weight.double() ** 2)).mean(dim=-1) * r1sq + eps2)
+            scale = (r1sq * r2sq).sqrt()
         wg = self.ln_weight.double() * p.gamma.double()
-        out = x * p.scale.double()[..., None] * wg[:, None, None] + p.beta.double()[:, None, None]
+        out = x * scale.double()[..., None] * wg[:, None, None] + p.beta.double()[:, None, None]
         if p.delta is not None:
             out = out + p.delta.double()
         return out
@@ -285,10 +410,12 @@ class PairOnCard:
     Holds the split weights for as long as the engine lives and one design's constant
     projection for as long as that design runs."""
 
-    def __init__(self, split: PairSplit, device):
+    def __init__(self, split: PairSplit, device, *, use_rfd4_pair_init: bool = False):
         import ttnn
 
         self.split, self.device = split, device
+        self.use_rfd4_pair_init = bool(use_rfd4_pair_init)
+        self.last_masked = False
         # bin i of part j is row 32 j + i of the stacked parts, so a bin's one-hot row picks all three
         nb, k = split.nbins, 32
         assert nb <= k, nb
@@ -300,10 +427,21 @@ class PairOnCard:
                                       dtype=ttnn.bfloat16)
         self.stacked = ttnn.from_torch(stacked.bfloat16(), layout=ttnn.TILE_LAYOUT, device=device,
                                        dtype=ttnn.bfloat16)
-        # W_x itself, float32 row-major, for `tt_bio.pair_build`'s exact gather
+        # W_x itself, float32 row-major, for `tt_bio.pair_build` and `tt_bio.rfd4_pair_init`
         self.table = ttnn.from_torch(split.w_step.float().contiguous(), layout=ttnn.ROW_MAJOR_LAYOUT, device=device,
                                      dtype=ttnn.float32)
         self._const = None  # (host PairConstant, npad, its padded projection on the card)
+        self._pal = None  # (host PairConstant, npad, (table_tt, sid_tt))
+        self.ln_w2 = None
+        self.edges = None
+        if self.use_rfd4_pair_init:
+            from ..rfd4_pair_init import edges_sq_thresholds
+
+            c = split.step_creator
+            w2 = (split.ln_weight.double() ** 2).float()[None, None, :].expand(1, 32, -1).contiguous()
+            self.ln_w2 = ttnn.from_torch(w2, layout=ttnn.TILE_LAYOUT, device=device, dtype=ttnn.float32)
+            ed = edges_sq_thresholds(c.min_dist, c.max_dist, c.dim).reshape(1, 32).contiguous()
+            self.edges = ttnn.from_torch(ed, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, dtype=ttnn.uint32)
         account_state.register(self.release)
 
     def _constant(self, c: PairConstant, npad: int):
@@ -324,10 +462,77 @@ class PairOnCard:
         self._const = (c, npad, upload(padded.float().contiguous(), dtype=ttnn.float32, device=self.device))
         return self._const[2]
 
-    def __call__(self, p: PairInputs, npad: int):
+    def _palette(self, c: PairConstant, npad: int):
+        """The design's static palette table and padded `sid` on the card, uploaded on its first step only."""
+        import ttnn
+
+        if self._pal is not None and self._pal[0] is c and self._pal[1] == npad:
+            return self._pal[2]
+        self.release()
+        pal = c.palette
+        assert pal is not None
+        sid = torch.nn.functional.pad(pal.sid, [0, npad, 0, npad]) if npad else pal.sid
+        b0, n = int(sid.shape[0]), int(sid.shape[1])
+        tab_tt = ttnn.from_torch(pal.table.float().contiguous(), layout=ttnn.ROW_MAJOR_LAYOUT,
+                                 device=self.device, dtype=ttnn.float32)
+        sid_tt = ttnn.from_torch(sid.reshape(b0 * n, n).to(torch.int32).contiguous(),
+                                 layout=ttnn.ROW_MAJOR_LAYOUT, device=self.device, dtype=ttnn.uint32)
+        self._pal = (c, npad, (tab_tt, sid_tt))
+        return self._pal[2]
+
+    def _rfd4_pair_init(self, p: PairInputs, npad: int, out_dtype, mask):
+        import ttnn
+
+        from ..rfd4_pair_init import rfd4_pair_init
+
+        tab_tt, sid_tt = self._palette(p.constant, npad)
+        coords = p.coords.float()
+        if npad:
+            coords = torch.nn.functional.pad(coords, [0, 0, 0, npad])
+        B, n = int(coords.shape[0]), int(coords.shape[1])
+        c4 = torch.nn.functional.pad(coords, [0, 1]).reshape(B, n * 4).contiguous()
+        m_host = mask if mask is not None else p.mask
+        if m_host is None:
+            m_int = torch.ones((B, n), dtype=torch.int32)
+            has_mask = False
+        else:
+            m_int = m_host.to(torch.int32)
+            if m_int.shape[0] == 1 and B > 1:
+                m_int = m_int.expand(B, -1)
+            if m_int.shape[1] < n:
+                m_int = torch.nn.functional.pad(m_int, [0, n - int(m_int.shape[1])])
+            has_mask = bool(npad > 0 or not bool(m_int.all()))
+        m_int = m_int.contiguous()
+        wg = (self.split.ln_weight.double() * p.gamma.double()).float()
+        c_dim = int(self.table.shape[1])
+        rm = dict(layout=ttnn.ROW_MAJOR_LAYOUT, device=self.device)
+        co_tt = ttnn.from_torch(c4, dtype=ttnn.float32, **rm)
+        mk_tt = ttnn.from_torch(m_int, dtype=ttnn.uint32, **rm)
+        wg_tt, bt_tt = (ttnn.from_torch(v.detach().float()[:, None, :].expand(B, 32, c_dim).contiguous(),
+                                        layout=ttnn.TILE_LAYOUT, device=self.device, dtype=ttnn.float32)
+                        for v in (wg, p.beta))
+        z = rfd4_pair_init(
+            self.table, tab_tt, sid_tt, co_tt, self.edges, self.ln_w2, wg_tt, bt_tt, mk_tt,
+            out_dtype=out_dtype, has_mask=has_mask,
+            eps1=float(self.split.eps), eps2=float(self.split.builder.adaln.norm.eps),
+        )
+        for t in (co_tt, mk_tt, wg_tt, bt_tt):
+            ttnn.deallocate(t)
+        return z
+
+    def __call__(self, p: PairInputs, npad: int, *, out_dtype=None, mask=None):
         import ttnn
 
         from ..tenstorrent import upload
+
+        self.last_masked = False
+        if self.use_rfd4_pair_init and p.constant.palette is not None and p.coords is not None:
+            z = self._rfd4_pair_init(p, npad, out_dtype=out_dtype or ttnn.float32, mask=mask)
+            if z is not None:
+                self.last_masked = (p.delta is None)
+                return self._add_delta(z, p.delta, npad)
+            if p.constant.proj is None or p.bins is None or p.scale is None:
+                raise RuntimeError("rfd4_pair_init declined and no fallback proj/bins/scale were built")
 
         const = self._constant(p.constant, npad)
         bins, scale = p.bins, p.scale
@@ -429,10 +634,16 @@ class PairOnCard:
 
     def release(self, keep: PairConstant | None = None):
         """Free the design's constant projection, unless it is `keep`: the one the next design would reuse."""
-        if self._const is not None and self._const[0] is keep:
-            return
-        if self._const is not None and self._const[2].is_allocated():
+        if self._const is not None and self._const[0] is not keep:
+            if self._const[2].is_allocated():
+                import ttnn
+
+                ttnn.deallocate(self._const[2])
+            self._const = None
+        if self._pal is not None and self._pal[0] is not keep:
             import ttnn
 
-            ttnn.deallocate(self._const[2])
-        self._const = None
+            for t in self._pal[2]:
+                if t.is_allocated():
+                    ttnn.deallocate(t)
+            self._pal = None
