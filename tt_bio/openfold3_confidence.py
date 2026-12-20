@@ -466,11 +466,17 @@ class OF3ConfidenceHead:
             x.float().contiguous(), layout=ttnn.TILE_LAYOUT, device=self.dev, dtype=ttnn.bfloat16)
         own = []
         si_in_d = shared.get("si_input_d")
-        if si_in_d is None or int(si_in_d.shape[1]) != N:
+        if si_in_d is None:
             si_in_d = to_bf16(si_input.unsqueeze(0)); own.append(si_in_d)
+        elif int(si_in_d.shape[1]) != N:
+            si_in_d = ttnn.pad(si_in_d, [(0, 0), (0, N - int(si_in_d.shape[1])), (0, 0)], value=0.0)
+            own.append(si_in_d)
         si_tr_d = shared.get("si_trunk_d")
-        if si_tr_d is None or int(si_tr_d.shape[1]) != N:
+        if si_tr_d is None:
             si_tr_d = to_bf16(si_trunk.unsqueeze(0)); own.append(si_tr_d)
+        elif int(si_tr_d.shape[1]) != N:
+            si_tr_d = ttnn.pad(si_tr_d, [(0, 0), (0, N - int(si_tr_d.shape[1])), (0, 0)], value=0.0)
+            own.append(si_tr_d)
         z_tr_d = shared.get("zij_trunk_d")
         if z_tr_d is None or int(z_tr_d.shape[1]) != N:
             z_tr_d = to_bf16(zij_trunk.unsqueeze(0)); own.append(z_tr_d)
@@ -494,7 +500,7 @@ class OF3ConfidenceHead:
             attn_d = to_bf16(((1.0 - tm) * -1e9).reshape(1, 1, 1, N))
 
         s, z_out = self.pf(si_tr_d, z, pm_d, attn_d, attn_d)
-        if z_out is not z:
+        if z.is_allocated() and z_out.buffer_address() != z.buffer_address():
             ttnn.deallocate(z)
         z = z_out
         if pm_d is not None:
@@ -511,7 +517,7 @@ class OF3ConfidenceHead:
         res_d = self._lin(s_ln_r, "experimentally_resolved.linear.weight"); ttnn.deallocate(s_ln_r)
         plddt_h = torch.Tensor(ttnn.to_torch(plddt_d)).float(); ttnn.deallocate(plddt_d)
         res_h = torch.Tensor(ttnn.to_torch(res_d)).float(); ttnn.deallocate(res_d)
-        if s is not si_tr_d:
+        if s.is_allocated() and s.buffer_address() != si_tr_d.buffer_address():
             ttnn.deallocate(s)
 
         m = max_atom_per_token_mask.bool()
