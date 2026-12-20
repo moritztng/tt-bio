@@ -1944,25 +1944,12 @@ WH_T1_LEVERS = frozenset({"trimul_t1_lofi", "t1_ln_nogb", "trimul_t1_xn8", "trim
 #: WH 336 b4 -0.1499 s a design (1.0102x, AICLK 1000 MHz, cross-chip digests identical, n=32 binder grade PASS).
 #: Dropped in R4T training via `TRAIN_DROPS`.
 WH_TOKBLOCK_LEVERS = frozenset({"tok_out_mm_gres", "tok_adaln_node_norm", "tok_fc_mm_gate"})
-#: Wormhole `--fast` adds `mask_at_mix_z8` and leaves `pair_bias_fuse` out (ungraded under Wormhole `--fast`). At the gapboard shape (336 tokens in the 352 bucket, thinking_medium, b1)
-#: it is -1.31 / -1.46 s on a 28.56 s design (-4.9 %), WH paired A/B on one Galaxy chip at AICLK 1000, two rounds of
-#: 6 per arm. Grade at that shape, 12 paired seeds: designed-chain CA RMSD median 6.73 A against a 28.51 A seed floor,
-#: ratio 0.236 against the 0.5 kill line, no oracle-free column failed; with the 35-seed 620-token grade above it
-#: clears the fast bar. It fails the normal trunk parity suite (above), so normal does not take it, and Blackhole
-#: is ungraded (state/spd-m-rfd4.md).
-#: `pair_recycle` runs here on the bfp8 pair stream: 336 tokens on one Galaxy chip at 1000 MHz, 25.37 -> 25.08 s a
-#: design at batch 1 and 22.34 -> 22.06 at batch 4; binder grade PASS, 32 designs a side at both (state/rfn/GRADE2.md 7).
-#: `pair_block_lofi` runs here on the bfp8 pair stream (`WS_Z8 + WS_RES_X + WS_ACT8`, LoFi fc1/fc3, HiFi4 LN):
-#: 352 tokens batch 4 on one Galaxy chip at 1000 MHz, 19.471 -> 17.944 s a design (-1.527 s, 1.0851x), finite CIFs
-#: (state/rfn/WH-TRANSITION.md).
-#: `WH_T1_LEVERS` runs here on the bfp8 pair stream too: 336 tokens in the 352 bucket at batch 4, AICLK median
-#: 1000 MHz, ABBA on one chip, 17.493 -> 16.895 s a design (-0.598 s, 1.0354x), both parts within 0.038 s and no
-#: discarded batch. The structural grade is the normal-mode n=32 above: the levers are the same code at both, only
-#: the pair stream differs (state/rfn/WH-T1.md, state/rfn/wht1/fast4_timing.json).
-WH_FAST_LEVERS = ((NORMAL_LEVERS - {"pair_bias_fuse"})
-                  | {"mask_at_mix_z8", "pair_block_lofi", "trimul_t2pk", "trimul_ln_fused"}
-                  | WH_TOKEN_LEVERS | WH_T1_LEVERS | WH_TOKBLOCK_LEVERS)
-#: Wormhole normal adds `trimul_t1_stats`: outer_residual writes the LayerNorm row mean and
+#: Wormhole `--fast` matches `WH_NORMAL_LEVERS` (mirroring `FAST_LEVERS = NORMAL_LEVERS` and
+#: `BH_FAST_LEVERS = BH_NORMAL_LEVERS`). Previously it omitted `trimul_t1_stats`, `trimul_t1_fgmask`,
+#: `trimul_t2_psig`, `trimul_t1b8_near`, and `pair_bias_fuse`, leaving `--fast` +4.25 s/d slower than normal at
+#: 352 b4 (`17.3655` vs `13.1173 s/d`, `state/rfn/WH-PROMOTE.md`). All five are graded in `WH_NORMAL_LEVERS`
+#: alongside `mask_at_mix_z8` (n=32 binder grade PASS, `state/rfn/WH-TAIL2.md`, `state/rfn/WH-PROMOTE.md`).
+#: `WH_NORMAL_LEVERS` adds `trimul_t1_stats`: outer_residual writes the LayerNorm row mean and
 #: rstd of the z it emits, so the outgoing triangle multiplication's T1 skips its own reduction. `pair_bias_fuse`
 #: (also in `NORMAL_LEVERS` for Blackhole, 64 B rows via `WS_PB_PAIR`): the pair transition also computes the next
 #: group's pair biases from the z it writes (`pair_swiglu_ws.pb_eligible`). At the gapboard shape (336 tokens in the 352 bucket, thinking_medium,
@@ -2006,6 +1993,7 @@ WH_FAST_LEVERS = ((NORMAL_LEVERS - {"pair_bias_fuse"})
 WH_NORMAL_LEVERS = (NORMAL_LEVERS | {"trimul_t1_stats", "trimul_t1_fgmask", "trimul_t2_psig", "trimul_t1b8_near",
                                      "pair_block_lofi", "trimul_t2pk", "trimul_ln_fused", "mask_at_mix_z8"}
                     | WH_TOKEN_LEVERS | WH_T1_LEVERS | WH_TOKBLOCK_LEVERS)
+WH_FAST_LEVERS = WH_NORMAL_LEVERS
 
 
 #: Levers training leaves out (D43, state/r4t/rows/perf.md): every lever that serves at crop 256. With all on, the
