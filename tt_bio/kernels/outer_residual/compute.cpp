@@ -73,6 +73,24 @@ inline void orz_rne_bf16_in_place() {
 }  // namespace ckernel
 #endif
 
+#ifdef OR_ACC4
+// Program the ELWMUL ROW-broadcast MOP with dest_accum_en=1 so pi*pj accumulates directly into z in fp32 DEST
+// (tt_llk's eltwise_binary_configure_mop_standard hardcodes dest_accum_en=0 for ELWMUL).
+template <MathFidelity F>
+ALWI void or_elwmul_bcast_row_acc_init() {
+#ifdef TRISC_MATH
+    constexpr auto bcast = p_elwise::SRCB_BCAST_ROW;
+    constexpr auto clr_src = p_setrwc::CLR_AB;
+    constexpr uint32_t innerloop = 2;  // 16 rows per face / 8 rows per FPU op
+    ckernel_template tmp(to_underlying(F), innerloop,
+                         TT_OP_ELWMUL(0, 1, bcast, ADDR_MOD_0, 0));
+    tmp.set_last_inner_loop_instr(TT_OP_ELWMUL(0, 1, bcast, ADDR_MOD_2, 0));
+    tmp.set_last_outer_loop_instr(TT_OP_ELWMUL(clr_src, 1, bcast, ADDR_MOD_3, 0));
+    tmp.program();
+#endif
+}
+#endif
+
 static_assert(DST_ACCUM_MODE == 1, "outer_residual needs a 32-bit DEST (fp32_dest_acc_en)");
 
 #if OR_STATS
@@ -209,6 +227,62 @@ void kernel_main() {
         cb_reserve_back(cb_lo, GRAN);
 #endif
         uint32_t k = 0;
+#if defined(OR_ACC4) && defined(OR_BF16)
+        for (; k + 3 < n; k += 4) {
+            const uint32_t bj0 = (p + k) / RUN, bj3 = (p + k + 3) / RUN;
+            if (bj0 != bj3) break;
+#if OR_STATS
+            if ((p + k) % KT + 3 >= KT) break;
+#endif
+            if (bj0 != have) {
+                if (have != 0xFFFFFFFF) {
+                    cb_pop_front(cb_i, KT);
+                }
+                cb_wait_front(cb_i, KT);
+                have = bj0;
+            }
+            tile_regs_acquire();
+            copy_tile_to_dst_init_short_with_dt(cb_i, cb_z);
+            copy_tile(cb_z, k, 0);
+            copy_tile(cb_z, k + 1, 1);
+            copy_tile(cb_z, k + 2, 2);
+            copy_tile(cb_z, k + 3, 3);
+            reconfig_data_format(cb_i, cb_j);
+#if !(OR_DM & 32)
+            mul_bcast_rows_init_short(cb_i, cb_j);
+            or_elwmul_bcast_row_acc_init<MathFidelity::HiFi4>();
+            mul_tiles_bcast_rows(cb_i, cb_j, (p + k) % KT, k, 0);
+            mul_tiles_bcast_rows(cb_i, cb_j, (p + k + 1) % KT, k + 1, 1);
+            mul_tiles_bcast_rows(cb_i, cb_j, (p + k + 2) % KT, k + 2, 2);
+            mul_tiles_bcast_rows(cb_i, cb_j, (p + k + 3) % KT, k + 3, 3);
+#ifndef OR_BFP8
+            MATH((llk_math_eltwise_unary_sfpu_init<SfpuType::bitwise_and, false>()));
+            for (uint32_t t = 0; t < 4; ++t) {
+                MATH((_llk_math_eltwise_unary_sfpu_params_<false>(ckernel::sfpu::orz_rne_bf16_in_place<false>, t,
+                                                                 static_cast<int>(VectorMode::RC))));
+            }
+#endif
+#endif
+            tile_regs_commit();
+            tile_regs_wait();
+            pack_tile(0, cb_out);
+            pack_tile(1, cb_out);
+            pack_tile(2, cb_out);
+            pack_tile(3, cb_out);
+#if OR_STATS
+            cb_reserve_back(4, 4);
+            pack_tile(0, 4);
+            pack_tile(1, 4);
+            pack_tile(2, 4);
+            pack_tile(3, 4);
+            cb_push_back(4, 4);
+#endif
+            tile_regs_release();
+#if OR_STATS
+            if ((p + k + 3) % KT == KT - 1) forward_stats(cb_i, cb_j, cb_out);
+#endif
+        }
+#endif
 #if defined(OR_DST2) && defined(OR_BF16)
         for (; k + 1 < n; k += 2) {
             const uint32_t bj0 = (p + k) / RUN, bj1 = (p + k + 1) / RUN;
