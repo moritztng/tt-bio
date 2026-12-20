@@ -684,14 +684,39 @@ class OF3SampleDiffusion:
                     pre_nproj.append(ttnn.from_device(_np))
                     ttnn.deallocate(_ne); ttnn.deallocate(_nl); ttnn.deallocate(_np)
                 np_cache[np_key] = pre_nproj
+        use_alg_upd = _T.lever("of3_alg_update")
+        pre_ab = None
+        if use_alg_upd:
+            ab_cache = self.__dict__.setdefault("_edm_ab_cache", {})
+            pre_ab = ab_cache.get(sched_key)
+            if pre_ab is None:
+                _sc_raw = [edm_step_scalars(float(t_list[i]), float(c_tau_list[i]), sd, step_scale)
+                           for i in range(T)]
+                # Exact fp64->fp32 Euler coefficients: xnew = alpha * xnm + beta * (ru * m_dev)
+                # (Wait: exact when xnm == xn; on padded/masked rows both xnm=0 and xn=0 since nz is padded 0.)
+                pre_ab = [
+                    (host(torch.tensor(1.0 + _h * _it * (1.0 - _cs), dtype=torch.float64).reshape(1, 1, 1)),
+                     host(torch.tensor(-_h * _it * _co, dtype=torch.float64).reshape(1, 1, 1)))
+                    for (_is, _cs, _co, _it, _h) in _sc_raw
+                ]
+                ab_cache[sched_key] = pre_ab
+            st_alpha = ttnn.to_device(pre_ab[0][0], dev)
+            st_beta = ttnn.to_device(pre_ab[0][1], dev)
+        else:
+            st_alpha = st_beta = None
         st_sc = [ttnn.to_device(x, dev) for x in pre_sc[0]]
         st_emb = ttnn.to_device(pre_nproj[0] if pre_nproj is not None else pre_emb[0], dev)
         st_rt, st_tr, st_nz = (ttnn.to_device(x, dev) for x in pre_smp[0])
         inv_cache: dict = {}
 
         def stage(i):
-            for src, dst in zip(pre_sc[i], st_sc):
-                ttnn.copy_host_to_device_tensor(src, dst)
+            if use_alg_upd:
+                ttnn.copy_host_to_device_tensor(pre_sc[i][0], st_sc[0])
+                ttnn.copy_host_to_device_tensor(pre_ab[i][0], st_alpha)
+                ttnn.copy_host_to_device_tensor(pre_ab[i][1], st_beta)
+            else:
+                for src, dst in zip(pre_sc[i], st_sc):
+                    ttnn.copy_host_to_device_tensor(src, dst)
             ttnn.copy_host_to_device_tensor(pre_nproj[i] if pre_nproj is not None else pre_emb[i], st_emb)
             ttnn.copy_host_to_device_tensor(pre_smp[i][0], st_rt)
             ttnn.copy_host_to_device_tensor(pre_smp[i][1], st_tr)
@@ -728,17 +753,26 @@ class OF3SampleDiffusion:
             ru = ttnn.typecast(o, f32) if o.dtype != f32 else o
             if ru is not o:
                 ttnn.deallocate(o)
-            a = ttnn.multiply(xnm, c_skip)
-            b = ttnn.multiply(ru, c_out)
-            xd0 = ttnn.add(a, b)
-            xd = ttnn.multiply(xd0, m_dev)
-            d0 = ttnn.subtract(xn, xd)
-            d = ttnn.multiply(d0, inv_t)
-            hd = ttnn.multiply(d, h)
-            xnew = ttnn.add(xn, hd)
-            ttnn.copy(xnew, xl_buf)
-            for y in (ru, a, b, xd0, xd, d0, d, hd, xnew, xn, xnm):
-                ttnn.deallocate(y)
+            if use_alg_upd:
+                rum = ttnn.multiply(ru, m_dev)
+                axn = ttnn.multiply(xnm, st_alpha)
+                bru = ttnn.multiply(rum, st_beta)
+                xnew = ttnn.add(axn, bru)
+                ttnn.copy(xnew, xl_buf)
+                for y in (ru, rum, axn, bru, xnew, xn, xnm):
+                    ttnn.deallocate(y)
+            else:
+                a = ttnn.multiply(xnm, c_skip)
+                b = ttnn.multiply(ru, c_out)
+                xd0 = ttnn.add(a, b)
+                xd = ttnn.multiply(xd0, m_dev)
+                d0 = ttnn.subtract(xn, xd)
+                d = ttnn.multiply(d0, inv_t)
+                hd = ttnn.multiply(d, h)
+                xnew = ttnn.add(xn, hd)
+                ttnn.copy(xnew, xl_buf)
+                for y in (ru, a, b, xd0, xd, d0, d, hd, xnew, xn, xnm):
+                    ttnn.deallocate(y)
 
         tid = None
         traced = TRACE and trace_region_size() > 0
@@ -772,7 +806,7 @@ class OF3SampleDiffusion:
                 ttnn.release_trace(dev, tid)
             _free_cached(inv_cache.values())
             for y in [m_dev, mrow_dev, xl_buf, st_emb, st_rt, st_tr, st_nz, *st_sc,
-                      idx_B, mean_B]:
+                      idx_B, mean_B, *([st_alpha, st_beta] if use_alg_upd else [])]:
                 ttnn.deallocate(y)
             if a2t_starts is not None:
                 ttnn.deallocate(a2t_starts)
