@@ -94,10 +94,10 @@ def run_unsynced(model, host, B: int, reps: int, clocksample):
         "fused": list(dit_mcast.STATS_FUSED),
         "qkvg": list(dit_mcast.STATS_QKVG),
     }
-    print(f"[UNSYNC B={B}] {med_s:.4f}s/f ({ratio:.2f}x) all={rec[all]} "
-          f"clk=min={clk_info[min]}/med={clk_info[med]}/max={clk_info[max]}(n={clk_info[n]}) "
+    print(f"[UNSYNC B={B}] {med_s:.4f}s/f ({ratio:.2f}x) all={rec['all']} "
+          f"clk=min={clk_info['min']}/med={clk_info['med']}/max={clk_info['max']}(n={clk_info['n']}) "
           f"fin={fin} max_slot_diff={max_diff:.6f} p0={plddts[0]:.4f} "
-          f"addcmul={rec[addcmul]} gres={rec[gres]} fused={rec[fused]} qkvg={rec[qkvg]}",
+          f"addcmul={rec['addcmul']} gres={rec['gres']} fused={rec['fused']} qkvg={rec['qkvg']}",
           flush=True)
     return rec
 
