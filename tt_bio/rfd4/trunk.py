@@ -1993,8 +1993,8 @@ WH_TOKBLOCK_LEVERS = frozenset({"tok_out_mm_gres", "tok_adaln_node_norm", "tok_f
 #: (HiFi2 bf16, -1.116 s at b4, n=32 PASS) remains opt-in. Blackhole is graded separately.
 #: `WH_T1_LEVERS` is the T1 stack above (-0.362 s a design at 336 b4, n=32 grade PASS, state/rfn/WH-T1.md).
 WH_NORMAL_LEVERS = (NORMAL_LEVERS | {"trimul_t1_stats", "trimul_t1_fgmask", "trimul_t2_psig", "trimul_t1b8_near",
-                                     "pair_block_lofi", "trimul_t2pk", "trimul_ln_fused", "mask_at_mix_z8",
-                                     "rfd4_pair_init"}
+                                     "pair_block_lofi", "pair_block_lofi_h2", "trimul_t2pk", "trimul_ln_fused",
+                                     "mask_at_mix_z8", "rfd4_pair_init"}
                     | WH_TOKEN_LEVERS | WH_T1_LEVERS | WH_TOKBLOCK_LEVERS)
 WH_FAST_LEVERS = WH_NORMAL_LEVERS
 
