@@ -311,7 +311,11 @@ class PairSplit:
         if self.use_rfd4_pair_init:
             pal = self.palette(batch, parts=parts)
             if pal is not None:
-                return PairConstant(None, None, palette=pal)
+                from ..rfd4_pair_init import fits_l1
+
+                npad = (-n) % 32
+                if fits_l1(n + npad, int(pal.table.shape[1]), self.nbins, int(pal.table.shape[0])):
+                    return PairConstant(None, None, palette=pal)
         # per-example features broadcast over the pair, as FeatureFactory does
         parts = [f.reshape(f.shape[0], 1, 1, -1).expand(-1, n, n, -1) if f.ndim == 2 else f for f in parts]
         b = parts[0].shape[0]
