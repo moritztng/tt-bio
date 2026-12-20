@@ -103,11 +103,42 @@ def test_mode_sets_per_arch(monkeypatch, wormhole):
     # the normal bar on both (512 pose median 2.487 A against 1.859 A; full pLDDT -0.0089, CI [-0.0130,
     # -0.0049], bar 0.005), with two repair subsets failing four more legs. So it is fast-only, and Blackhole
     # --normal keeps the string main folds today.
-    bh_fast_only = ("ef2_dev_pair_state", "ef2_dev_lm_dropout", "ef2_conf_flat", "trimul_t2_psig",
-                    "trimul_sig_lut2")
-    assert all((n in fast_set) is not wormhole for n in bh_fast_only)
-    assert all(n not in normal_set for n in bh_fast_only)
+    # Shared --fast group (promoted to Wormhole --fast in spd-m-esmfold-8 after passing both 11x4x5 fast-bar sets).
+    # Normal mode stays off on both archs.
+    shared_fast_only = ("ef2_dev_pair_state", "ef2_dev_lm_dropout", "ef2_conf_flat", "trimul_t2_psig",
+                        "trimul_sig_lut2")
+    assert all(n in fast_set for n in shared_fast_only)
+    assert all(n not in normal_set for n in shared_fast_only)
     # trimul_t2m lost to plain T2 once trimul_bres fed the tail (wtm) and rides no set.
     assert all("trimul_t2m" not in rt.fold_levers(f).split("+") for f in (False, True))
     # trimul_bres is bit-exact in ESMFold2 folds on both archs and rides every set.
     assert all("trimul_bres" in rt.fold_levers(f).split("+") for f in (False, True))
+
+
+def test_wh_fast_knob_scope_saves_and_restores(monkeypatch):
+    from tt_bio import esmfold2_runtime as rt, trimul_tail
+    monkeypatch.delenv("TT_BIO_LEVERS", raising=False)
+    monkeypatch.setattr(rt, "is_wormhole", lambda: True)
+    orig_nb = trimul_tail.T1_NB
+    orig_lnf = trimul_tail.T1_LN_FUSED
+    orig_inj = rt.EF2_INJECT_FUSE
+    with rt.fold_scope(True):
+        assert trimul_tail.T1_NB == {(12, 16, 12): 8, (8, 16, 8): 4}
+        assert trimul_tail.T1_LN_FUSED == 1
+        assert trimul_tail.T2_LN_FUSED == 3
+        assert rt.EF2_INJECT_FUSE is True
+    assert trimul_tail.T1_NB == orig_nb
+    assert trimul_tail.T1_LN_FUSED == orig_lnf
+    assert rt.EF2_INJECT_FUSE is orig_inj
+    # Normal mode and explicit full TT_BIO_LEVERS override do not apply _WH_FAST_KNOBS.
+    with rt.fold_scope(False):
+        assert trimul_tail.T1_LN_FUSED == orig_lnf
+    monkeypatch.setenv("TT_BIO_LEVERS", "normal+trimul_b8in")
+    with rt.fold_scope(True):
+        assert trimul_tail.T1_LN_FUSED == orig_lnf
+    # Blackhole never applies _WH_FAST_KNOBS.
+    monkeypatch.delenv("TT_BIO_LEVERS", raising=False)
+    monkeypatch.setattr(rt, "is_wormhole", lambda: False)
+    with rt.fold_scope(True):
+        assert rt.EF2_INJECT_FUSE is True  # via _BH_KNOBS (ef2_bh_knobs)
+    assert rt.EF2_INJECT_FUSE is orig_inj
