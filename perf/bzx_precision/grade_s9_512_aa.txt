@@ -1,0 +1,11 @@
+Traceback (most recent call last):
+  File "/home/ttuser/.coworker/wt/bzx-grade-s9/perf/bzx_precision/aa_rmsd.py", line 40, in <module>
+    keys = ref_keys(data / "ref" / f"{inp}.cif", inp) if inp in SET else None
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/ttuser/.coworker/wt/bzx-grade-s9/perf/spd/grade.py", line 86, in ref_keys
+    return [set(c) for c in chains(ref, SET[pdb])]
+                            ^^^^^^^^^^^^^^^^^^^^^
+  File "/home/ttuser/.coworker/wt/bzx-grade-s9/perf/pfm_accuracy/score.py", line 23, in chains
+    st = gemmi.read_structure(str(path))
+         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+FileNotFoundError: [Errno 2] unable to open() file /home/ttuser/spd-data/ref/28VJ_512.cif for reading: No such file or directory
