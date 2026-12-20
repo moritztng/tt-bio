@@ -180,6 +180,7 @@ with open(out_p, "w") as fout:
                 fout.flush()
     # Also test calling via TriangleMultiplication._t1_in path (wpair=lever("trimul_t1_wpair"), T1_WPAIR=0)
     builds.clear()
+    TT._CACHE.clear()
     with T.lever_scope(LEVS):
         TT.set_t1(True)
         TT.T1_WPAIR = 0

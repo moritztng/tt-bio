@@ -2481,12 +2481,14 @@ def t1_cb_b8(i, w8, b8, b8b=False):
 
 def t1_cb_bytes(kt, ct2, ntg, mask, rb=None, nb=None, w8=False, split=False, b8=False, il=None, plan=None, ng=None,
                 qn=None, pre=False, fg=False, skip_rd_stage=False, dbl_out=None, ln_batch=None, fgd=None, zpre=None,
-                no_gb=0, t1_lnf=0, xn8=False, b8b=False, wstream=False, wpair=0):
+                no_gb=0, t1_lnf=0, xn8=False, b8b=False, wstream=False, wpair=0, stats=False, g8=False, x8=False):
     use_wpair = bool(wpair and b8 and il == 8 and split and not skip_rd_stage)
     bf, f32 = t1_cb_plan(kt, ct2, ntg, mask, rb, nb, il=il, w8=w8, split=split, b8=b8, plan=plan, ng=ng, qn=qn, pre=pre, fg=fg,
-                         skip_rd_stage=skip_rd_stage, dbl_out=dbl_out, ln_batch=ln_batch, fgd=fgd, zpre=zpre,
+                         stats=stats, skip_rd_stage=skip_rd_stage, dbl_out=dbl_out, ln_batch=ln_batch, fgd=fgd, zpre=zpre,
                          no_gb=no_gb, t1_lnf=t1_lnf, b8b=b8b, wstream=wstream, wpair=wpair)
-    return (sum(t * (MG.tile_bytes(ttnn.bfloat8_b) if ((t1_cb_b8(i, w8, b8, b8b) and not (use_wpair and i in (24, 25))) or (xn8 and i == 1)) else BF16_TILE)
+    return (sum(t * (MG.tile_bytes(ttnn.bfloat8_b) if ((t1_cb_b8(i, w8, b8, b8b) and not (use_wpair and i in (24, 25)))
+                                                       or (xn8 and i == 1) or (g8 and i == 19) or (x8 and i == 7))
+                     else BF16_TILE)
                 for i, t in bf)
             + sum(t for _, t in f32) * FP32_TILE)
 
@@ -3090,7 +3092,9 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
                 if t1_cb_bytes(*pkey, "gather" if gm else mask is not None, nb=nb, w8=w8, split=split, b8=b8,
                                il=il, ng=ng_g, qn=q_g, pre=ln1 == 2, fg=fg, dbl_out=t1_opts[4],
                                ln_batch=t1_opts[0], fgd=t1_opts[10], zpre=t1_opts[11], no_gb=no_gb,
-                               t1_lnf=t1_lnf_g, xn8=xn8 and ln1 == 0, b8b=b8b, wpair=want_wpair) <= 0.85 * _l1_bank_bytes():
+                               t1_lnf=t1_lnf_g, xn8=xn8 and ln1 == 0, b8b=b8b, wpair=want_wpair,
+                               stats=row_stats is not None, g8=outs[2].dtype == ttnn.bfloat8_b,
+                               x8=x.dtype == ttnn.bfloat8_b) <= 0.85 * _l1_bank_bytes():
                     wp_g = want_wpair
             entry = _CACHE[launch_key] = _build_t1(
                 x, ln_w, ln_b, wpT, wgT, wgo, outs, grid, ckc, mask, eps, il, nb, b8, g, ln1, xn,
