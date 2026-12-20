@@ -5,7 +5,7 @@
 #include "api/compute/matmul.h"
 #include "api/compute/eltwise_binary.h"
 #include "api/compute/bcast.h"
-#include "api/compute/eltwise_unary/sigmoid.h"
+#include "llk_math_eltwise_unary_sfpu_sigmoid.h"
 #include "api/compute/reconfig_data_format.h"
 #include "api/compute/tile_move_copy.h"
 
@@ -26,7 +26,7 @@ void kernel_main() {
     for (uint32_t i = 0; i < r_count; ++i) {
         cb_wait_front(cb_ai, DT);
         // 1. gate[0..3] = sigmoid(attn_in @ w_g) -> cb_gate (bf16)
-        reconfig_data_format(cb_ai, cb_wg);
+        reconfig_data_format(cb_wg, cb_ai);
         pack_reconfig_data_format(cb_gate);
         mm_init_short(cb_ai, cb_wg, 0);
         cb_reserve_back(cb_gate, DT);
@@ -37,9 +37,9 @@ void kernel_main() {
                 matmul_tiles(cb_ai, cb_wg, k, kb + n, n);
             }
         }
-        sigmoid_tile_init();
+        MATH((llk_math_eltwise_unary_sfpu_sigmoid_init<false>()));
         for (uint32_t n = 0; n < DT; ++n) {
-            sigmoid_tile(n);
+            MATH((llk_math_eltwise_unary_sfpu_sigmoid<false, true>(n)));
         }
         tile_regs_commit();
         tile_regs_wait();
@@ -94,7 +94,7 @@ void kernel_main() {
 
         // 4. y[0..3] = c @ w_o -> cb_y (bf16)
         cb_wait_front(cb_c, DT);
-        reconfig_data_format(cb_c, cb_wo);
+        reconfig_data_format(cb_wo, cb_c);
         pack_reconfig_data_format(cb_y);
         mm_init_short(cb_c, cb_wo, 0);
         cb_reserve_back(cb_y, DT);
