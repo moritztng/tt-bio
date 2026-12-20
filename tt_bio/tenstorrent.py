@@ -1205,10 +1205,10 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
            "dit_mmgate", "triatt_tail_t_pipe", "apb_sdpa", "apb_qkvf", "triatt_stream", "triatt_pack_grid", "triatt_tail_pg",
            "pwa_heads", "pwa_mm_hifi3", "pair_recycle", "triatt_sdpa_tail",
            "pair_ln", "pair_ln_hm", "apb_qkvf_bf16", "dit_w8", "dit_qkvf_h2",
-           "dit_ew_f32", "dit_sparse_a2t", "dit_cond_sh8", "atom_trans_gres", "pair_trans_pb", "pair_trans_pb_lofi", "diff_lanes", "dit_sig_bf16", "dit_sig_cons", "dit_gres_m2", "dit_gres_96", "dit_fc12g_b2a_96", "dit_fc12g_f32", "dit_fc12g_fpu", "dit_lofi", "dit_act_l1_tok", "dit_cond_l1_b1",
+           "dit_ew_f32", "dit_sparse_a2t", "dit_cond_sh8", "atom_trans_gres", "pair_trans_pb", "pair_trans_pb_lofi", "diff_lanes", "dit_sig_bf16", "dit_sig_cons", "dit_gres_m2", "dit_gres_96", "dit_fc12g_b2a_96", "dit_fc12g_f32", "dit_fc12g_fpu", "dit_lofi", "dit_act_l1_tok", "dit_cond_l1_b1", "dit_cond_b8_lofi", "dit_qkvg_104",
            "tok_exact_clean", "tok_adaln_packed", "tok_qkv_packed", "tok_qkvg_packed", "tok_adaln_w8", "tok_mm2d", "tok_min_mm", "tok_min_mm_f16", "tok_mm_wide", "tok_attn_mask_fused", "tok_rms_adaln", "tok_rms_adaln_packed", "tok_cond_bcast", "tok_out_mm_gres", "tok_adaln_node_norm", "tok_fc_mm_gate",
            "trimul_t2pk", "trimul_ln_fused", "ef2_dev_pair_state", "ef2_dev_lm_dropout",
-           "trimul_t1_lofi", "t1_ln_nogb", "trimul_t1_xn8", "trimul_t1_wpair", "trimul_t1_gwrp4", "opm_fused", "atom_dit_fuse", "atom_sdpa_frame")
+           "trimul_t1_lofi", "t1_ln_nogb", "trimul_t1_xn8", "trimul_t1_wpair", "trimul_t1_gwrp4", "rfd4_pair_init", "opm_fused", "opm_fused_chunked", "opm_prologue", "atom_dit_fuse", "atom_sdpa_frame")
 # Named but in no shared mode set until their fold grade puts them in one. ESMFold2's own --fast set
 # (esmfold2_runtime.LEVERS_FAST) names trimul_b8in and the ef2_* switches, graded on ESMFold2's fold. AF2 names
 # triatt_tail_bias and pair_mm in its own set: graded on AF2-IG only, and each would reach any other
@@ -1229,7 +1229,7 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
 # trunk_trace changes no arithmetic -- a replay is the captured program on new input-buffer contents --
 # so it owes a digest comparison rather than a fold grade. It is named here so that it stays out of
 # every shared --fast set until RFD4's own set asks for it.
-UNGRADED_LEVERS = frozenset({"trimul_t2pk", "trimul_ln_fused", "trimul_t1_b8b", "ef2_dev_pair_state", "ef2_dev_lm_dropout", "trimul_t1_lofi", "t1_ln_nogb", "trimul_t1_xn8", "trimul_t1_wpair", "trimul_t1_gwrp4", "atom_mod", "triatt_tail_pg", "trimul_t1b8_near", "pwa_mm_hifi3", "atom_ws", "atom_gres", "trunk_trace", "triatt_tail_zt", "triatt_sdpa_tail", "triatt_head_groups", "triatt_tail_free", "dit_z16", "dit_bf16", "atom_kvcat", "bres_ta_hifi3", "pz_device", "trimul_b8in", "inproj_k6", "inproj_split", "dit_bpad", "atom_mm16", "triatt_tail_bias", "dit_cond_hifi2", "ws_ln", "dit_fuse",
+UNGRADED_LEVERS = frozenset({"trimul_t2pk", "trimul_ln_fused", "trimul_t1_b8b", "ef2_dev_pair_state", "ef2_dev_lm_dropout", "trimul_t1_lofi", "t1_ln_nogb", "trimul_t1_xn8", "trimul_t1_wpair", "trimul_t1_gwrp4", "rfd4_pair_init", "atom_mod", "triatt_tail_pg", "trimul_t1b8_near", "pwa_mm_hifi3", "atom_ws", "atom_gres", "trunk_trace", "triatt_tail_zt", "triatt_sdpa_tail", "triatt_head_groups", "triatt_tail_free", "dit_z16", "dit_bf16", "atom_kvcat", "bres_ta_hifi3", "pz_device", "trimul_b8in", "inproj_k6", "inproj_split", "dit_bpad", "atom_mm16", "triatt_tail_bias", "dit_cond_hifi2", "ws_ln", "dit_fuse",
                              "pair_mm", "ref_memo", "trimul_t2m", "edm_device", "ws_l1acc", "pib_where", "relp_host", "trimul_t2w",
                              "narrow_bw16", "ws_l1dest", "trimul_gin_hifi2", "trimul_gin_b8",
                              "ef2_bit_draw", "ef2_pair_init", "ef2_lm_combine",
@@ -1252,8 +1252,8 @@ UNGRADED_LEVERS = frozenset({"trimul_t2pk", "trimul_ln_fused", "trimul_t1_b8b", 
                              "dit_mmgate", "triatt_tail_t_pipe", "apb_sdpa", "apb_qkvf", "triatt_stream", "triatt_pack_grid", "pair_recycle",
                              "dit_cond_l1", "dit_act_l1", "pair_ln", "pair_ln_hm", "apb_qkvf_bf16", "dit_w8", "dit_qkvf_h2",
                              "dit_ew_f32", "dit_sparse_a2t", "dit_cond_sh8", "atom_trans_gres", "pair_trans_pb", "pair_trans_pb_lofi",
-                             "diff_lanes", "dit_sig_bf16", "dit_sig_cons", "dit_gres_m2", "dit_gres_96", "dit_fc12g_b2a_96", "dit_fc12g_f32", "dit_fc12g_fpu", "dit_lofi", "dit_act_l1_tok", "dit_cond_l1_b1",
-                             "tok_exact_clean", "tok_adaln_packed", "tok_qkv_packed", "tok_qkvg_packed", "tok_adaln_w8", "tok_mm2d", "tok_min_mm", "tok_min_mm_f16", "tok_mm_wide", "tok_attn_mask_fused", "tok_rms_adaln", "tok_rms_adaln_packed", "tok_cond_bcast", "tok_out_mm_gres", "tok_adaln_node_norm", "tok_fc_mm_gate", "opm_fused", "atom_dit_fuse", "atom_sdpa_frame"})
+                             "diff_lanes", "dit_sig_bf16", "dit_sig_cons", "dit_gres_m2", "dit_gres_96", "dit_fc12g_b2a_96", "dit_fc12g_f32", "dit_fc12g_fpu", "dit_lofi", "dit_act_l1_tok", "dit_cond_l1_b1", "dit_cond_b8_lofi", "dit_qkvg_104",
+                             "tok_exact_clean", "tok_adaln_packed", "tok_qkv_packed", "tok_qkvg_packed", "tok_adaln_w8", "tok_mm2d", "tok_min_mm", "tok_min_mm_f16", "tok_mm_wide", "tok_attn_mask_fused", "tok_rms_adaln", "tok_rms_adaln_packed", "tok_cond_bcast", "tok_out_mm_gres", "tok_adaln_node_norm", "tok_fc_mm_gate", "opm_fused", "opm_fused_chunked", "opm_prologue", "atom_dit_fuse", "atom_sdpa_frame"})
 # trimul_gin is fast-only. Fast grade (fast vs fast+trimul_gin, Wormhole, 9DBP/9W89/9W8A, 21 paired folds)
 # PASS: docking 5/21 -> 9/21, every CI covers 0 or sits on the better side. Normal grade against stack6
 # (23 paired folds) FAIL on dockq, lddt_ca and irmsd. The loss is two 9W8A cold folds, where stack6 lands
@@ -15744,17 +15744,27 @@ class AttentionPairBias(Module):
                                or apb_bf16)
                           and _l1_fits(_padded_bytes(tuple(s.shape)[:-1] + (int(self.qkv_weight.shape[-1]),), 2),
                                        1.5, _DIT_L1_RESERVE))
-            qkv = (lp.linear(s, lw["qkv_weight"], lw["qkv_bias"],
-                             dtype=lp.qkv if self.sdpa32 and not self.kq_norm else lp.out)
-                   if lp is not None else
-                   _linear_l1out(
-                s,
-                self._qkv_w(),
-                bias=self.qkv_bias,
-                compute_kernel_config=self.compute_kernel_config,
-                core_grid=CORE_GRID_MAIN,
-                **({"memory_config": ttnn.L1_MEMORY_CONFIG} if tok_qkv_l1 else {}),
-            ))
+            g_pre = None
+            if (tok_qkv_l1 and lever("dit_qkvg_104") and not is_wormhole() and not self.recentre
+                    and lp is None and not _FAST_MODE and self.dtype == ttnn.bfloat16
+                    and _l1_fits(_padded_bytes(tuple(s.shape)[:-1] + (int(self.qkv_weight.shape[-1]) + int(cat_w[0].shape[-1]),), 2),
+                                 1.5, _DIT_L1_RESERVE)):
+                from tt_bio import dit_mcast
+                _res_qg = dit_mcast.qkvg_104(s, self._qkv_w(), self.qkv_bias, cat_w[0], self.compute_kernel_config)
+                if _res_qg is not None:
+                    qkv, g_pre = _res_qg
+            if g_pre is None:
+                qkv = (lp.linear(s, lw["qkv_weight"], lw["qkv_bias"],
+                                 dtype=lp.qkv if self.sdpa32 and not self.kq_norm else lp.out)
+                       if lp is not None else
+                       _linear_l1out(
+                    s,
+                    self._qkv_w(),
+                    bias=self.qkv_bias,
+                    compute_kernel_config=self.compute_kernel_config,
+                    core_grid=CORE_GRID_MAIN,
+                    **({"memory_config": ttnn.L1_MEMORY_CONFIG} if tok_qkv_l1 else {}),
+                ))
             if self.kq_norm:
                 qkv = self._apply_kq_norm(qkv)
             seq = int(qkv.shape[-2])
@@ -15783,8 +15793,10 @@ class AttentionPairBias(Module):
                         owned_zm = True
                     sm_in = None
                 # dit_rec_g: the gate projection first, so the recentre program applies sigmoid(g) in its last pass.
-                g = (self._gate_proj(s, cat_w[0]) if lever("dit_rec_g") and lever("dit_rec_k") and self.recentre
-                     and lp is None and not _FAST_MODE and self.dtype == ttnn.float32 else None)
+                g = (g_pre if g_pre is not None else
+                     (self._gate_proj(s, cat_w[0]) if lever("dit_rec_g") and lever("dit_rec_k") and self.recentre
+                      and lp is None and not _FAST_MODE and self.dtype == ttnn.float32 else None))
+                g_pre = None
                 o = self._qkvf(qkv, z_in, seq, bias_precomputed, sm_in, gate=g, apb_bf16=apb_bf16)
                 if owned_zm:
                     ttnn.deallocate(z_in)
@@ -15795,6 +15807,9 @@ class AttentionPairBias(Module):
                     return self._gate_out(s, o, cat_w, gres, g=g, gated=gated)
                 if g is not None:
                     ttnn.deallocate(g)
+            if g_pre is not None:
+                ttnn.deallocate(g_pre)
+                g_pre = None
             qkv = ttnn.unsqueeze(qkv, 1)
             q, k, v = ttnn.experimental.nlp_create_qkv_heads(
                 qkv,
@@ -19571,6 +19586,9 @@ class DiffusionTransformer(Module):
         """The conditioning projections' kernel config: HiFi2 under `dit_cond_hifi2`, in the hoisted block and in
         `cond_steps` alike, else the module's own."""
         ckc = self.compute_kernel_config
+        if lever("dit_cond_b8_lofi") and not is_wormhole() and not self.atom_level and lever("dit_cond_l1_b1") and ckc is not None:
+            return type(ckc)(math_fidelity=ttnn.MathFidelity.LoFi, math_approx_mode=False,
+                             fp32_dest_acc_en=True, packer_l1_acc=True)
         if (_B2_DIT_COND_HIFI2 or lever("dit_cond_hifi2")) and ckc is not None:
             ckc = type(ckc)(math_fidelity=ttnn.MathFidelity.HiFi2, math_approx_mode=ckc.math_approx_mode,
                             fp32_dest_acc_en=ckc.fp32_dest_acc_en, packer_l1_acc=ckc.packer_l1_acc)
@@ -19710,10 +19728,13 @@ class DiffusionTransformer(Module):
 
     def _cond_weights_chunks(self, g: int):
         """`dit_cond_l1_b1`: per-chunk `(scale w, b, shift w, gate w, b)` concatenated over `g` consecutive layers."""
-        key = ("wch", g)
+        b8 = lever("dit_cond_b8_lofi") and not is_wormhole()
+        key = ("wch_b8" if b8 else "wch", g)
         if key not in self._cond_cache:
             dt = _dtype(ttnn.bfloat16)
+            dt_w = _dtype(ttnn.bfloat8_b) if b8 else dt
             up = lambda t: ttnn.from_torch(t, layout=ttnn.TILE_LAYOUT, device=self.device, dtype=dt)
+            up_w = lambda t: ttnn.from_torch(t, layout=ttnn.TILE_LAYOUT, device=self.device, dtype=dt_w)
             chunks = []
             for i0 in range(0, len(self.layers), g):
                 sw, sb, bw, ow, ob = [], [], [], [], []
@@ -19727,8 +19748,8 @@ class DiffusionTransformer(Module):
                     ob.append(layer.weights["output_projection_linear.bias"])
                     ow.append(layer.transition.weights["output_projection.0.weight"].t())
                     ob.append(layer.transition.weights["output_projection.0.bias"])
-                chunks.append((up(torch.cat(sw, -1)), up(torch.cat(sb, -1)), up(torch.cat(bw, -1)),
-                               up(torch.cat(ow, -1)), up(torch.cat(ob, -1))))
+                chunks.append((up_w(torch.cat(sw, -1)), up(torch.cat(sb, -1)), up_w(torch.cat(bw, -1)),
+                               up_w(torch.cat(ow, -1)), up(torch.cat(ob, -1))))
             self._cond_cache[key] = chunks
         return self._cond_cache[key]
 
@@ -19764,9 +19785,12 @@ class DiffusionTransformer(Module):
             sb_1d = next(((sh, sw) for sh, sw in ((1, 4), (2, 2), (1, 3), (4, 1), (1, 2), (2, 1), (1, 1))
                           if mt % sh == 0 and pn_1d % sw == 0), None)
             if sb_1d is not None and mt * pn_1d * 4096 + (mt + pn_1d) * 2 * 2 * 2048 <= 512 * 1024:
+                in0_w = 2
+                if lever("dit_cond_b8_lofi"):
+                    in0_w = 6 if kt % 6 == 0 else (4 if kt % 4 == 0 else 2)
                 cfg = ttnn.MatmulMultiCoreReuseMultiCast1DProgramConfig(
                     compute_with_storage_grid_size=ttnn.CoreCoord(gx, gy_full),
-                    in0_block_w=2, out_subblock_h=sb_1d[0], out_subblock_w=sb_1d[1],
+                    in0_block_w=in0_w, out_subblock_h=sb_1d[0], out_subblock_w=sb_1d[1],
                     per_core_M=mt, per_core_N=pn_1d, fuse_batch=True, mcast_in0=True,
                 )
                 return g, cfg
@@ -20671,6 +20695,19 @@ class OuterProductMean(Module):
         self.o_bias = self.torch_to_tt("proj_o.bias")
         self._o_folded: dict[tuple[int, int], ttnn.Tensor] = LazyWeights()
         self._o_bias_rep: ttnn.Tensor | None = None
+        self._prologue_wb: tuple[ttnn.Tensor, ttnn.Tensor] | None = None
+
+    def _get_prologue_wb(self) -> tuple[ttnn.Tensor, ttnn.Tensor]:
+        wb = self._prologue_wb
+        if wb is None:
+            from . import opm_prologue as _opm_p
+            wb = _opm_p.prepare_weights(
+                self.norm_weight, self.norm_bias,
+                self.a_weight, self.b_weight,
+                self.a_bias, self.b_bias,
+            )
+            self._prologue_wb = wb
+        return wb
 
     def _bias_rep(self, c_z: int) -> ttnn.Tensor:
         """`proj_o.bias` replicated across 32 tile rows (`[32, c_z]` TILE_LAYOUT) for `opm_small`."""
@@ -20998,7 +21035,55 @@ class OuterProductMean(Module):
                 raise
 
         depth_parts = dims = None
-        if x_chunks is not None:
+        scaled_already = False
+        depth = x.shape[0] if x_chunks is None else sum(c.shape[1] for c in x_chunks)
+        scale = 1 / (n_msa if n_msa is not None else depth)
+        legacy = _opm_legacy_layout()
+        I_in = int(x.shape[1] if x_chunks is None else x_chunks[0].shape[2])
+        cm_in = int(x.shape[2] if x_chunks is None else x_chunks[0].shape[3])
+        C_in, D_in = int(self.a_weight.shape[-1]), int(self.b_weight.shape[-1])
+        use_prologue = (
+            lever("opm_prologue") and not is_wormhole() and not ops.taping()
+            and not legacy and not small_depth(depth) and jd_order(I_in, C_in, D_in)
+            and C_in == 32 and D_in == 32 and I_in % 32 == 0 and cm_in % 32 == 0 and cm_in <= 256
+            and (x_chunks is None or all(int(c.shape[1]) % 32 == 0 for c in x_chunks[:-1]))
+        )
+        if use_prologue:
+            from . import opm_prologue as _opm_p
+            w_ab, bias_ab = self._get_prologue_wb()
+            try:
+                if x_chunks is not None:
+                    def _prologue_chunks():
+                        r = 0
+                        for c in x_chunks:
+                            d = host_unpark(c)
+                            n = int(d.shape[1])
+                            mc = None if msa_mask is None else msa_mask[r:r + n]
+                            yield ttnn.reshape(d, tuple(d.shape)[1:]), mc
+                            r += n
+                            if mc is not None:
+                                ttnn.deallocate(mc)
+                            if d is not c:
+                                ttnn.deallocate(d)
+                    res = _opm_p.run_all(
+                        _prologue_chunks(), depth, I_in, w_ab, bias_ab,
+                        scale=scale, compute_kernel_config=self.compute_kernel_config,
+                    )
+                else:
+                    res = _opm_p.run_all(
+                        [(x, msa_mask)], depth, I_in, w_ab, bias_ab,
+                        scale=scale, compute_kernel_config=self.compute_kernel_config,
+                    )
+                if res is not None:
+                    a, b = res
+                    dims = (depth, I_in, C_in, D_in, I_in)
+                    scaled_already = True
+            except RuntimeError as exc:
+                if not _dram_oom(exc):
+                    raise
+        if scaled_already:
+            pass
+        elif x_chunks is not None:
             def device_chunks():
                 # A chunk parked on the host (msa_update_chunks(park=True)) is uploaded for
                 # its projection and that copy freed once the projection has it. The mask is
@@ -21081,23 +21166,13 @@ class OuterProductMean(Module):
         # wants `eps + norm`, which at an all-ones bfloat16 mask rounds back to the depth, so it
         # passes None; the float is what its A/B arm uses.
         # S counts the zero rows `opm_kpad_rows` appended; the mean is over the real depth.
-        depth = x.shape[0] if x_chunks is None else sum(c.shape[1] for c in x_chunks)
-        scale = 1 / (n_msa if n_msa is not None else depth)
-        legacy = _opm_legacy_layout()
-        # The scale is linear, so it folds into the SMALLEST tensor in the chain, which is the rule
-        # `_small_depth` already states and this path used to break: it multiplied z, the LARGEST
-        # tensor in the chain. At 512 aa that was an in-place pass over 536,870,912 B per call
-        # (3.0227 ms in situ, 0.0484 s over the fold's 16 MSALayer calls) to apply a scalar that
-        # `a` -- 2,097,152 B, 256x smaller -- carries for free. Exact when the scale is a power of
-        # two, which it is whenever the depth is: scaling every partial product by 2^-k scales the
-        # bf16 rounding with it. perf/c14_opm_layout/.
-        if not legacy:
+        if not legacy and not scaled_already:
             if depth_parts is None:
                 a = ttnn.multiply_(a, scale)
             else:
                 depth_parts = [(ttnn.multiply_(acp, scale), bcp, Sc)
                                for acp, bcp, Sc in depth_parts]
-        if (lever("opm_fused") and not is_wormhole() and not ops.taping()
+        if ((lever("opm_fused") or lever("opm_fused_chunked")) and not is_wormhole() and not ops.taping()
                 and depth_parts is None and not legacy and self.o_bias is not None
                 and jd_order(J, C, D)):
             from . import opm_fused as _opm_f
@@ -21108,6 +21183,7 @@ class OuterProductMean(Module):
             out = _opm_f.run(
                 a, b, self.o_weight, b_use, residual, I, J, c_z,
                 compute_kernel_config=self.compute_kernel_config, in_place=ip,
+                allow_chunked=lever("opm_fused_chunked"),
             )
             if self.scale_bias:
                 ttnn.deallocate(b_use)

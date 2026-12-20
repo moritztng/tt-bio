@@ -43,6 +43,8 @@ PY
 }
 
 echo "$(stamp) === $OWNER armed card=$CARD part=$PART tree=$TREE ==="
+WIN_SEC="${WIN_SEC:-2700}"
+WIN_NOTE="${WIN_NOTE:-RFN pair-ws BH 128 b16 n=64 binder grade + 512/128 ABBA}"
 END_EPOCH=0
 while true; do
   read -r START_EPOCH END_EPOCH < <(win_bounds || echo "0 0")
@@ -51,6 +53,12 @@ while true; do
     exit 2
   fi
   now=$(date +%s)
+  if [ "$now" -lt "$START_EPOCH" ]; then
+    # Re-run `book.py add` while waiting so start moves earlier when work ahead ends early.
+    if python3 /home/ttuser/spd/feed/book.py add "$OWNER" "$CARD" "$WIN_SEC" --note "$WIN_NOTE" >/dev/null 2>&1; then
+      read -r START_EPOCH END_EPOCH < <(win_bounds || echo "$START_EPOCH $END_EPOCH")
+    fi
+  fi
   if [ "$now" -ge "$((END_EPOCH - 120))" ]; then
     echo "$(stamp) booking $OWNER nearly over ($now >= $((END_EPOCH - 120))); exiting"
     exit 2

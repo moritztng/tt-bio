@@ -162,3 +162,105 @@ def test_a_chip_holding_the_rfd4_engine_is_not_kept_from_a_fold_job(tmp_path):
     store = H.ControllerStore(tmp_path / "c.sqlite3")
     _run(store, "fold", BOLTZ2)
     assert _next(store, _worker("d", warm=H.run_config_hash(RFD4))) == "fold"
+
+
+def test_boltz2_per_run_predict_and_steering_args_share_one_warm_hash():
+    """Boltz-2 options rebound in bind_run must not force a weight reload."""
+    base = {
+        "conf_kwargs": {
+            "predict_args": {"recycling_steps": 3, "sampling_steps": 200,
+                             "diffusion_samples": 1, "max_parallel_samples": 5},
+            "steering_args": {"fk_steering": False, "physical_guidance_update": False,
+                              "contact_guidance_update": True},
+            "use_tenstorrent": True, "trace": False, "diffusion_trace": None,
+        },
+        "aff_kwargs": {
+            "predict_args": {"recycling_steps": 5, "sampling_steps": 200,
+                             "diffusion_samples": 1, "max_parallel_samples": 1},
+            "steering_args": {"fk_steering": False, "physical_guidance_update": False,
+                              "contact_guidance_update": False},
+            "use_tenstorrent": True, "trace": False, "diffusion_trace": None,
+        },
+        "fast": False,
+    }
+    variant = {
+        "conf_kwargs": {
+            "predict_args": {"recycling_steps": 6, "sampling_steps": 100,
+                             "diffusion_samples": 5, "max_parallel_samples": 2,
+                             "need_z": True, "keys_dict_out": ["pdistogram"]},
+            "steering_args": {"fk_steering": True, "physical_guidance_update": True,
+                              "contact_guidance_update": True},
+            "use_tenstorrent": True, "trace": False, "diffusion_trace": None,
+        },
+        "aff_kwargs": {
+            "predict_args": {"recycling_steps": 5, "sampling_steps": 50,
+                             "diffusion_samples": 3, "max_parallel_samples": 1},
+            "steering_args": {"fk_steering": False, "physical_guidance_update": False,
+                              "contact_guidance_update": False},
+            "use_tenstorrent": True, "trace": False, "diffusion_trace": None,
+        },
+        "fast": False,
+    }
+    assert H.run_config_hash(base) == H.run_config_hash(variant)
+    # Constructor/device config still changes the hash.
+    assert H.run_config_hash(base) != H.run_config_hash({**base, "fast": True})
+    assert H.run_config_hash(base) != H.run_config_hash({
+        **base, "conf_kwargs": {**base["conf_kwargs"], "diffusion_trace": True},
+    })
+    assert H.run_config_hash(base) != H.run_config_hash({
+        **base, "conf_kwargs": {**base["conf_kwargs"], "trace": True},
+    })
+
+
+def test_bind_run_rebinds_boltz2_predict_and_steering_args():
+    """A resident Boltz-2 model refreshes predict_args and steering_args without leaking keys."""
+    from types import SimpleNamespace
+    from tt_bio.worker import _WorkerState, _rebind_boltz_runtime_args
+
+    def _cfg(samples, recycles, steering, write_pae, write_emb):
+        return {
+            "conf_kwargs": {
+                "predict_args": {"recycling_steps": recycles, "sampling_steps": 200,
+                                 "diffusion_samples": samples, "max_parallel_samples": 5},
+                "steering_args": {"fk_steering": steering, "physical_guidance_update": steering,
+                                  "contact_guidance_update": True},
+            },
+            "write_pae": write_pae, "write_embeddings": write_emb, "heads": [],
+            "msa_dir": "/tmp", "use_msa_server": False, "msa_server_url": "",
+            "msa_pairing_strategy": "greedy", "msa_server_username": None,
+            "msa_server_password": None, "api_key_value": None, "max_msa_seqs": 1024,
+            "single_sequence": True, "seed": 0,
+        }
+
+    model = SimpleNamespace(predict_args={}, steering_args={})
+    state = object.__new__(_WorkerState)
+    state.model_id = "boltz2"
+    state.model = model
+    state._ccd = state._tokenizer = state._featurizer = state._mol_dir = None
+
+    cfg_b = _cfg(5, 6, True, True, True)
+    state.bind_run("run-b", cfg_b)
+    assert model.predict_args["diffusion_samples"] == 5
+    assert model.predict_args["recycling_steps"] == 6
+    assert model.predict_args["need_z"] is True
+    assert model.predict_args["keys_dict_out"] == ["pdistogram"]
+    assert model.steering_args["fk_steering"] is True
+    # Input config dict was not mutated in place.
+    assert "keys_dict_out" not in cfg_b["conf_kwargs"]["predict_args"]
+    assert "need_z" not in cfg_b["conf_kwargs"]["predict_args"]
+
+    cfg_a = _cfg(1, 3, False, False, False)
+    state.bind_run("run-a", cfg_a)
+    assert model.predict_args["diffusion_samples"] == 1
+    assert model.predict_args["recycling_steps"] == 3
+    assert model.predict_args["need_z"] is False
+    assert "keys_dict_out" not in model.predict_args
+    assert model.steering_args["fk_steering"] is False
+
+    aff_model = SimpleNamespace(predict_args={"sampling_steps": 200}, steering_args={})
+    _rebind_boltz_runtime_args(aff_model, {
+        "predict_args": {"sampling_steps": 50, "diffusion_samples": 3},
+        "steering_args": {"fk_steering": False},
+    })
+    assert aff_model.predict_args == {"sampling_steps": 50, "diffusion_samples": 3}
+    assert aff_model.steering_args == {"fk_steering": False}

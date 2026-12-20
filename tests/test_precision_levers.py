@@ -238,7 +238,8 @@ def test_boltz2_mode_sets_name_only_known_levers():
                                                     "dit_sig_cons", "dit_sig_bf16", "dit_hifi2", "dit_w8",
                                                     "dit_qkvf_h2", "triatt_lofi_sn", "dit_gres_m2", "dit_gres_96", "dit_fc12g_b2a_96",
                                                     "dit_act_l1_tok", "dit_cond_l1_b1", "opm_fused", "atom_dit_fuse",
-                                                    "dit_fc12g_fpu"}
+                                                    "dit_fc12g_fpu", "dit_qkvg_104",
+                                                    "trimul_t1_fgate", "trimul_t1_fgmask", "trimul_ln_fused"}
     assert B.WH_LEVERS_NORMAL <= B.WH_LEVERS_FAST
     assert B.BH_LEVERS_NORMAL <= B.BH_LEVERS_FAST
     assert B.BH_LEVERS_FAST - B.BH_LEVERS_NORMAL == {"acc_off", "trimul_bres_bh", "opm_b8", "trimul_gin", "triatt_lofi",
@@ -450,6 +451,7 @@ def test_mode_levers_keys_the_transition_stack_on_pair_width(monkeypatch):
                                     (base | MOL1_BH_L3 | MOL1_BH_FAST) - (MOL1_BH_L3_DROP | MOL1_BH_FAST_UNGRADED))
         if not wh:   # a lever graded in normal mode only is in the normal set and out of the fast one
             assert MOL1_BH_FAST_UNGRADED <= normal and not MOL1_BH_FAST_UNGRADED & mode_levers(mol1)
+            assert {"trimul_t1b8_near", "opm_prologue"} <= mode_levers(mol1)
 
 
 def test_signed_spec_edits_the_models_own_set(monkeypatch):
