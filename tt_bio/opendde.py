@@ -840,15 +840,18 @@ BH_FAST_DIT17 = frozenset({"dit_w8", "dit_act_l1", "dit_act_l1_tok", "dit_bias8"
                            "dit_cond_sh8", "dit_cond_hifi2", "dit_qkvf_h2", "dit_sdpa_rd", "dit_qsplit",
                            "dit_sig_bf16", "dit_sig_cons", "atom_adaln32", "atom_kvw", "atom_mod",
                            "atom_trans_gres"})
-# Blackhole fast BXF-DDEV2-2X stack (v3): same OPM/T1/relp/gres96 block as normal (keeps `dit_w8`
-# from BH_FAST_DIT17). Drops triatt_ln_b8/triatt_ln_b8g (BH regression), dit_lofi (S512 collapse),
-# dit_lp_w8 (bisect_fast2: systematic lddt_ca -0.021..-0.026 on 9LLG/9PCQ; removal restores +0.004/+0.002),
-# ws_lut2 (0.02 s gain), and trimul_t1_lofi/triatt_lofi (0.19 s combined on cfcb_512, 9W8A lddt_ca drop).
+# Blackhole fast BXF-DDEV2-2X stack (v3) plus graded BXF-DDEV2-25X stack (cand_bte):
+# keeps `dit_w8` from BH_FAST_DIT17, drops triatt_ln_b8/triatt_ln_b8g (BH regression), dit_lofi (S512 collapse),
+# dit_lp_w8 (systematic lddt_ca -0.021..-0.026 on 9LLG/9PCQ), ws_lut2, and triatt_lofi (9W8A lddt_ca drop).
+# S11 and S512 --fast grades (44/44 paired folds each, 0 failed/non-finite) PASS against both v3 and pre-bxf2x base:
+# S512 vs v3 DockQ +0.0080, lDDT-CA +0.0002, docking 31/44 -> 32/44; vs base DockQ -0.0400, lDDT-CA -0.0031, 33 -> 32/44.
+# S11 vs v3 DockQ +0.0010, lDDT-CA -0.0004, LRMSD -0.3015 A, 28 -> 28/44; vs base DockQ -0.0013, lDDT-CA -0.0004, 28 -> 28/44.
 BH_FAST_BXF2X = frozenset({
     "opm_prologue", "opm_fused_chunked",
     "trimul_t1b8", "trimul_t1b8_near", "trimul_t1b8_il16",
     "trimul_tail_hifi2", "trimul_t1_fgate", "trimul_t1_gwrp4",
     "relp_gather", "dit_gres_96",
+    "trimul_ln_fused", "trimul_bres_lofi", "trimul_t1_lofi", "dit_ew_f32",
 })
 BH_FAST_LEVERS = (((WH_FAST_LEVERS - WH_X8 - WH_FAST_S2 - WH_PVD_F) | WS_FAST
                   | {"ws_lofi", "trimul_bres_bh", "trimul_t1_c512", "trimul_t1_wstream"}
