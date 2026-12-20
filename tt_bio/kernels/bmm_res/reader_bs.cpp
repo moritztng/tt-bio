@@ -5,6 +5,9 @@
 // bmm_res balanced-NOC split-B reader (BRISC/NOC 0): loads columns [0, NB0) of b[c] into cb_b0 (c_1)
 // and streams a[c] into cb_a (c_0) / cb_a_raw (c_2 when TA). Writer (NCRISC/NOC 1) loads columns [NB0, NT)
 // of b[c] into cb_b1 (c_3) while draining out[c], balancing DRAM traffic across both NOCs.
+// Optional defines (all off by default):
+//   BRES_BS_A_CHUNK=<R>  stream R rows per barrier/push in non-bulk mode (or per-R-row push in !TA bulk mode)
+//   BRES_BS_A_FIRST      load a[u] before b0[u] so compute can transpose a[u] while b0/b1 arrive
 #include "api/dataflow/dataflow_api.h"
 
 void kernel_main() {
@@ -112,6 +115,30 @@ void kernel_main() {
                 }
             }
         } else {
+#if defined(BRES_BS_A_CHUNK) && BRES_BS_A_CHUNK > 1
+            for (uint32_t ri0 = 0; ri0 < rc; ri0 += BRES_BS_A_CHUNK) {
+                const uint32_t cr = (rc - ri0 < BRES_BS_A_CHUNK) ? (rc - ri0) : BRES_BS_A_CHUNK;
+                for (uint32_t dr = 0; dr < cr; ++dr) {
+                    const uint32_t r = row_at(ri0 + dr);
+                    for (uint32_t ki = 0; ki < KT; ++ki) {
+                        const uint32_t k = ki + rk < KT ? ki + rk : ki + rk - KT;
+                        noc_async_read_page(c * MT * KT + r * KT + k, sa, w0 + ((ri0 + dr) * KT + k) * ta);
+#if defined(BRES_A_PACE) && BRES_A_PACE > 0
+                        if (++a_issued == BRES_A_PACE) {
+                            noc_async_read_barrier();
+                            a_issued = 0;
+                        }
+#endif
+                    }
+                }
+                noc_async_read_barrier();
+#if defined(BRES_A_PACE) && BRES_A_PACE > 0
+                a_issued = 0;
+#endif
+                cb_push_back(cb_a, cr * KT);
+            }
+            return;
+#else
             for (uint32_t ri = 0; ri < rc; ++ri) {
                 const uint32_t r = row_at(ri);
                 for (uint32_t ki = 0; ki < KT; ++ki) {
@@ -125,10 +152,28 @@ void kernel_main() {
 #endif
                 }
             }
+#endif
         }
 #endif
         noc_async_read_barrier();
         cb_push_back(cb_a, a_tiles);
+#else
+#if defined(BRES_BS_A_CHUNK) && BRES_BS_A_CHUNK > 1
+        for (uint32_t ri0 = 0; ri0 < rc; ri0 += BRES_BS_A_CHUNK) {
+            const uint32_t cr = (rc - ri0 < BRES_BS_A_CHUNK) ? (rc - ri0) : BRES_BS_A_CHUNK;
+            cb_reserve_back(cb_a, cr * KT);
+            uint32_t w = get_write_ptr(cb_a);
+#ifndef BRES_NO_A
+            for (uint32_t dr = 0; dr < cr; ++dr) {
+                const uint32_t r = row_at(ri0 + dr);
+                for (uint32_t k = 0; k < KT; ++k, w += ta) {
+                    noc_async_read_page(c * MT * KT + (TA ? k * MT + r : r * KT + k), sa, w);
+                }
+            }
+#endif
+            noc_async_read_barrier();
+            cb_push_back(cb_a, cr * KT);
+        }
 #else
         for (uint32_t ri = 0; ri < rc; ++ri) {
             const uint32_t r = row_at(ri);
@@ -143,14 +188,25 @@ void kernel_main() {
             cb_push_back(cb_a, KT);
         }
 #endif
+#endif
     };
 
     for (uint32_t u = first; u < first + count; ++u) {
+#ifdef BRES_BS_A_FIRST
+        load_a(u, 0, MT);
+        load_b0(u);
+#else
         load_b0(u);
         load_a(u, 0, MT);
+#endif
     }
     if (tail_rc > 0) {
+#ifdef BRES_BS_A_FIRST
+        load_a(tail_u, tail_r0, tail_rc);
+        load_b0(tail_u);
+#else
         load_b0(tail_u);
         load_a(tail_u, tail_r0, tail_rc);
+#endif
     }
 }

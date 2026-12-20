@@ -140,3 +140,21 @@ def test_bh_dram_lever_is_opt_in_and_plans_fit():
         assert bmm_res.dram_kwargs(other, other) == {"tail_split": 1, "res_a": False}
 
 
+def test_b_split_v2_l1_plans_fit_1200kb():
+    b8 = bmm_res.MG.tile_bytes(ttnn.bfloat8_b)
+    b16 = bmm_res.MG.tile_bytes(ttnn.bfloat16)
+    # Candidate v2 configs for 512 b4: all must fit L1_BUDGET (1200 KiB = 1,228,800 B).
+    for nb0, ad, tr, ta in (
+        (4, 2, 2, False),
+        (4, 8, 2, False),
+        (4, 32, 2, False),
+        (6, 2, 2, False),
+        (8, 32, 2, True),
+        (8, 16, 4, True),
+        (8, 16, 8, True),
+    ):
+        need = 2 * 16 * 16 * b8 + ad * 16 * b8 + (tr * 16 * b16 if ta else 0) + 2 * 16 * b8
+        assert need <= bmm_res.L1_BUDGET, (nb0, ad, tr, ta, need)
+
+
+
