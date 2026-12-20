@@ -87,6 +87,18 @@ def diffusion_precision(cfg: dict[str, Any]) -> str | None:
     return None
 
 
+# Boltz-2 packs per-run sampling, output, and steering dicts inside conf_kwargs and
+# aff_kwargs even though Boltz2.__init__ only stores them on self for forward/predict.
+# worker.py rebinds them per run so they must not force a weight reload.
+_BOLTZ2_PER_RUN_KWARGS = ("predict_args", "steering_args")
+
+
+def _strip_per_run_kwargs(val: Any) -> Any:
+    if not isinstance(val, dict):
+        return val
+    return {k: v for k, v in val.items() if k not in _BOLTZ2_PER_RUN_KWARGS}
+
+
 def run_config_hash(cfg: dict[str, Any]) -> str:
     """The part of a run's config that decides which weights a worker loads, hashed.
 
@@ -95,8 +107,9 @@ def run_config_hash(cfg: dict[str, Any]) -> str:
     carries no ``model`` key, so every Boltz-2 run was stored as model None and a worker with
     Boltz-2 resident never matched its own model's work, and ``--fast`` reloads under the
     same name."""
-    keep = {k: cfg.get(k) for k in ("model", "conf_kwargs", "aff_kwargs", "fast", "method",
-                                    "checkpoint")}
+    keep = {k: cfg.get(k) for k in ("model", "fast", "method", "checkpoint")}
+    keep["conf_kwargs"] = _strip_per_run_kwargs(cfg.get("conf_kwargs"))
+    keep["aff_kwargs"] = _strip_per_run_kwargs(cfg.get("aff_kwargs"))
     # Only when set, so every config that does not choose a diffusion precision keeps the hash
     # it had before the option existed (a controller and its agents may run different versions).
     if prec := diffusion_precision(cfg):
