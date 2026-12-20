@@ -1429,7 +1429,7 @@ class PairUpdate(_TokLinMixin, Module):
         if lever("pair_block"):
             from .. import pair_swiglu_ws
             g = lambda k: self.weights[f"transition_out.{k}"].float()  # noqa: E731
-            if lever("pair_block_fast") or lever("pair_block_lofi"):
+            if lever("pair_block_fast") or lever("pair_block_lofi") or lever("pair_block_lofi_h2"):
                 self.tr_ws = pair_swiglu_ws.relu_weights_folded(
                     g("linear_1.weight").t(), g("linear_1.bias"),
                     g("linear_2.weight").t(), g("linear_2.bias"),
@@ -1545,18 +1545,21 @@ class PairUpdate(_TokLinMixin, Module):
         ln = (self.tr_ln_w, self.tr_ln_b)
         if not pair_swiglu_ws.relu_eligible(z, w1, w2, ln, resid=resid):
             return None
-        fast = lever("pair_block_fast") or lever("pair_block_lofi")
-        lofi = lever("pair_block_lofi")
+        lofi_h2 = lever("pair_block_lofi_h2")
+        lofi = lever("pair_block_lofi") or lofi_h2
+        fast = lever("pair_block_fast") or lofi
         ufid = None if ops.taping() else getattr(self, "_untaped_relu_fid", None)
         if ufid is not None:
-            fid, aux_fid, act8 = ufid, None, False
+            fid, aux_fid, act8, ln_pb_fast = ufid, None, False, False
+        elif lofi_h2:
+            fid, aux_fid, act8, ln_pb_fast = ttnn.MathFidelity.LoFi, ttnn.MathFidelity.HiFi2, True, True
         elif lofi:
-            fid, aux_fid, act8 = ttnn.MathFidelity.LoFi, ttnn.MathFidelity.HiFi4, True
+            fid, aux_fid, act8, ln_pb_fast = ttnn.MathFidelity.LoFi, ttnn.MathFidelity.HiFi4, True, False
         else:
             fid = ttnn.MathFidelity.HiFi2 if lever("pair_block_hifi2") else self.compute_kernel_config.math_fidelity
-            aux_fid, act8 = None, False
+            aux_fid, act8, ln_pb_fast = None, False, False
         kw = dict(fidelity=fid, ln=ln + (EPS,), resid=resid,
-                  fast=fast, folded=self.tr_ws_folded, act8=act8, aux_fidelity=aux_fid)
+                  fast=fast, folded=self.tr_ws_folded, act8=act8, aux_fidelity=aux_fid, ln_pb_fast=ln_pb_fast)
         if pb is not None and resid is z and pair_swiglu_ws.pb_eligible(z):
             z, zb, self.biases = pair_swiglu_ws.pair_relu(z, w1, b1, w2, b2, pb=pb, **kw)
             return z, zb
@@ -2000,7 +2003,8 @@ WH_FAST_LEVERS = WH_NORMAL_LEVERS
 RECYCLE_SERVE = ""
 
 TRAIN_DROPS = frozenset({"dit_sigf32", "pair_bf16z", "tok_recycle_mm", "tok_w8", "transition_b8",
-                         "pair_block_fast", "pair_block_lofi", "trimul_t1_lofi", "t1_ln_nogb", "trimul_t1_xn8",
+                         "pair_block_fast", "pair_block_lofi", "pair_block_lofi_h2",
+                         "trimul_t1_lofi", "t1_ln_nogb", "trimul_t1_xn8",
                          "trimul_t1_wpair", "trimul_t1_gwrp4",
                          "trimul_t2pk", "trimul_t2_psig", "trimul_ln_fused", "trimul_t1b8_near",
                          "tok_rms_adaln_packed", "tok_min_mm_f16", "tok_mm2d",

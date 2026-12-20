@@ -240,7 +240,9 @@ def _build(x, w12, w3, out, device, mt, kt, nh, ct, fidelity, defines, silu_poly
         # which compute alone fills and drains, go single-buffered to pay for them (same L1 as without). NOCOPY: the
         # residual is x and the sum bf16, no copy. `gres`: the float32 gate beside the residual, the sum over z only.
         rd = x.dtype if nocopy else ttnn.float32       # bfloat8_b under pair_bfp8z (WS_Z8)
-        cbs = ([cb(X_CB, kt, x.dtype), cb(W3_CB, nh * ct, w3.dtype), cb(HID_CB, nh, act_dt), cb(OUT_CB, ct, rd)]
+        no_zb_pack = ("WS_PB_NO_ZB_PACK", "1") in defines
+        cbs = ([cb(X_CB, kt, x.dtype), cb(W3_CB, nh * ct, w3.dtype), cb(HID_CB, nh, act_dt),
+                cb(OUT_CB, 2 * ct if no_zb_pack else ct, rd)]
                + ([] if nocopy or gres is not None else [cb(OUTB_CB, ct)]) + [cb(RES_CB, ct, rd)]
                + ([] if gres is None else [cb(GRES_CB, ct, ttnn.float32)]) + cbs[4:])
     elif ("WS_RESID", "1") in defines and ("WS_RES_X", "1") not in defines:
@@ -256,13 +258,29 @@ def _build(x, w12, w3, out, device, mt, kt, nh, ct, fidelity, defines, silu_poly
         cbs[0] = cb(X_CB, kt, act_dt)
         no_gb = ("LN_NO_GB", "1") in defines
         fast_var = ("LN_FAST_VAR", "1") in defines
+        onepass = ("LN_ONEPASS", "1") in defines
+        fuse_rstd = ("LN_FUSE_RSTD", "1") in defines
+        xc_bf16 = ("LN_XC_BF16", "1") in defines
+        tmp_bf16 = ("LN_TMP_BF16", "1") in defines
+        var_bf16 = ("LN_VAR_BF16", "1") in defines
+        rstd_bf16 = ("LN_RSTD_BF16", "1") in defines
+        mean_bf16 = ("LN_MEAN_BF16", "1") in defines
         cbs += [cb(XRAW_CB, 2 * kt, x.dtype)] + ([] if no_gb else [cb(GAMMA_CB, kt), cb(BETA_CB, kt)]) + [cb(SCALER_CB, 1)]
-        cbs += [cb(i, 1 if (i == 18 and no_gb and fast_var) else (kt if n is None else n), ttnn.float32)
-                for i, n in LN_F32_CBS]
+        for i, n in LN_F32_CBS:
+            if (onepass and i == 17) or (fuse_rstd and i == 13):
+                continue
+            d = 2 if (onepass and i == 18) else (1 if (i == 18 and no_gb and fast_var) else (kt if n is None else n))
+            is_bf16 = (
+                (mean_bf16 and i == 12) or (var_bf16 and i == 13) or (rstd_bf16 and i == 14)
+                or (xc_bf16 and i == 17) or (tmp_bf16 and i == 18)
+            )
+            dt = ttnn.bfloat16 if is_bf16 else ttnn.float32
+            cbs.append(cb(i, d, dt))
         inv = struct.unpack("<I", struct.pack("<f", 1.0 / (32 * kt)))[0] >> 16
         scaler = (inv << 16) | inv          # 1/K as a packed bf16 pair, exact for K a power of two
         eps_bits = struct.unpack("<I", struct.pack("<f", float(ln[2])))[0]
-        defines = tuple(defines) + (("WS_LN", "1"),)
+        defines = (tuple(defines) + (("WS_LN", "1"),)
+                   + ((("LN_EPS_BITS", f"0x{eps_bits:08x}"),) if (onepass or fuse_rstd) else ()))
     mcast = WEIGHTS_MCAST and num_cores == g.x * g.y and num_cores > 1
     rd, cp, wr = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
     first = ordinal = 0
@@ -296,8 +314,15 @@ def _build(x, w12, w3, out, device, mt, kt, nh, ct, fidelity, defines, silu_poly
     if pb is not None:
         # WS_PB: z' again in c_16's format, W^T, ones, z'^2, a row tile's [heads, 32] tile for the writer to scatter
         sq1 = ("WS_PB_SQ1", "1") in defines
-        cbs += [cb(ZB_CB, ct, out.dtype), cb(PW_CB, kt), cb(ONE_CB, 1),
-                cb(SQ_CB, 1 if sq1 else kt, ttnn.float32 if sq1 else ttnn.bfloat16), cb(PB_CB, 2)]
+        sq_bf16 = ("WS_PB_SQ_BF16", "1") in defines
+        no_zb_pack = ("WS_PB_NO_ZB_PACK", "1") in defines
+        if no_zb_pack:
+            assert resid2 is None and gres is None
+            cbs += [cb(ZB_CB, 1, out.dtype), cb(RES2_CB, 1, ttnn.bfloat16)]
+        else:
+            cbs += [cb(ZB_CB, ct, out.dtype)]
+        cbs += [cb(PW_CB, kt), cb(ONE_CB, 1),
+                cb(SQ_CB, 1 if sq1 else kt, ttnn.float32 if (sq1 and not sq_bf16) else ttnn.bfloat16), cb(PB_CB, 2)]
         if unit == 2:   # 32 heads x 2 face rows x 64 B, and 64 B to align it
             cbs.append(cb(PB_STAGE_CB, 3))
         dd = dict(defines)
@@ -451,7 +476,7 @@ _FID_CPP = {
 
 @ops.fused_kernel("pair_relu")
 def pair_relu(x, w1, b1, w2, b2, fidelity=ttnn.MathFidelity.HiFi4, ln=None, bw_weights=None, resid=None, pb=None,
-              keep_x=False, *, fast=False, folded=False, act8=False, aux_fidelity=None):
+              keep_x=False, *, fast=False, folded=False, act8=False, aux_fidelity=None, ln_pb_fast=False):
     """AF2's Transition after its norm, `relu(x @ w1 + b1) @ w2 + b2`, for a bf16 TILE `x` [..., C]; a new bf16 DRAM
     tensor [..., C_out]. Weights as `relu_weights` returns them. `ln` = (gamma, beta, eps) runs the LayerNorm in the
     kernel first, as `pair_swiglu`. Same fp32 dest accumulation, the bias summed into it before the products.
@@ -499,6 +524,10 @@ def pair_relu(x, w1, b1, w2, b2, fidelity=ttnn.MathFidelity.HiFi4, ln=None, bw_w
             fast_defs += (("LN_FIDELITY", cname),)
         if pb is not None:
             fast_defs += (("WS_PB_FID", cname),)
+    if ln_pb_fast and ln is not None:
+        fast_defs += (("LN_XC_BF16", "1"), ("LN_TMP_BF16", "1"), ("LN_VAR_BF16", "1"), ("LN_RSTD_BF16", "1"))
+        if fast:
+            fast_defs += (("LN_FUSE_RSTD", "1"), ("WS_FC1_SRCAREG", "1"))
     res_x = fast and resid is x and ln is not None
     if pb is not None:
         assert pb_eligible(x) and resid is x, "pb needs pb_eligible(x) and the in-place pair stream"
@@ -513,6 +542,14 @@ def pair_relu(x, w1, b1, w2, b2, fidelity=ttnn.MathFidelity.HiFi4, ln=None, bw_w
                      ("WS_PB_INVC", bits(1.0 / int(x.padded_shape[-1]))), ("WS_PB_EPS", bits(float(eps))))
         if fast:
             pbd += (("WS_PB_SQ1", "1"),)
+        if ln_pb_fast:
+            pbd += (("WS_PB_INVC_TILE", "1"), ("WS_PB_SQ_BF16", "1"))
+            if fast:
+                pbd += (("WS_PB_NO_ZB_PACK", "1"),)
+            if x.dtype == ttnn.bfloat16:
+                pbd += (("WS_PB_NO_RECFG", "1"),)
+            elif x.dtype == ttnn.bfloat8_b:
+                pbd += (("WS_PB_MIN_RECFG", "1"),)
         from .tenstorrent import is_wormhole
         if not is_wormhole():
             pbd += (("WS_PB_PAIR", "1"),)
@@ -619,7 +656,7 @@ def _run(x, w12, w3, fidelity, defines, silu_poly, ln, resid, bias=None, bw=Fals
         ttnn.Shape([int(d) for d in x.shape][:-1] + [int(w3.shape[-1])]),
         ttnn.float32 if ("WS_HS_OUT32", "1") in defines else ttnn.bfloat16, ttnn.TILE_LAYOUT, device,
         ttnn.DRAM_MEMORY_CONFIG)
-    key = (device.id(), tuple(xs), nh, ct, x.memory_config().buffer_type, fidelity, w12.dtype, x.dtype,
+    key = (device.id(), tuple(xs), nh, ct, x.memory_config().buffer_type, fidelity, w12.dtype, w3.dtype, x.dtype,
            tuple(defines), silu_poly, None if ln is None else float(ln[2]), bias is not None, bw, WEIGHTS_MCAST,
            None if rows is None else tuple(rows[0].shape))
     if key not in _CACHE:
