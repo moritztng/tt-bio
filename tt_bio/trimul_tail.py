@@ -1958,7 +1958,8 @@ def t2cm_eligible(xcm, ln_w, ln_b, wp, g, resid, ckc=None, wg=None, ex=None, pre
         # a plain-form g may be bfp8 (trimul_t1g8), as in fused_tail_ln; so may the stream16 z (pair_bfp8z),
         # and xcm under trimul_t2_xcm8 (plain form, Cp == 0, P in {1, 2}).
         b8 = t.dtype == ttnn.bfloat8_b and (
-            t is g and wg is None or t is resid and stream16
+            t is g and wg is None
+            or t is resid and (stream16 or (wg is None and prev is None and lever("pair_bfp8z")))
             or (t is xcm and wg is None and prev is None and not stream16 and lever("trimul_t2_xcm8")))
         if t.dtype != ttnn.bfloat16 and not b8:
             return "dtype"
