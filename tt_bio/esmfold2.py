@@ -1428,7 +1428,8 @@ class AtomEncoder(Module):
         self._c = None       # cached atom conditioning c (see __call__)
         self._c_src = None   # identity of the atom_feats it was built from
 
-    def __call__(self, atom_feats, cos, sin, band, scatter_m, r_input=None, valid=None):
+    def __call__(self, atom_feats, cos, sin, band, scatter_m, r_input=None, valid=None,
+                 scatter_starts=None, scatter_kspan=0):
         ck = self.compute_kernel_config
         lin = self._lin
         # c = layer_norm(atom_linear(atom_feats)) depends only on the (step-
@@ -1446,8 +1447,17 @@ class AtomEncoder(Module):
             self._c_src = atom_feats
         q = ttnn.add(c, lin(r_input, self.coords_w)) if self.structure_prediction else c
         q = self.transformer(q, c, cos, sin, band, valid)
-        q_to_a = ttnn.relu(lin(q, self.a2t_w))  # [B,N,d_token]
-        a = ttnn.matmul(scatter_m, q_to_a, compute_kernel_config=ck, dtype=_DTYPE, core_grid=CORE_GRID_MAIN)
+        if lever("ef2_atom_a2t_relu"):
+            q_to_a = lin(q, self.a2t_w, activation="relu")  # [B,N,d_token]
+        else:
+            q_to_a = ttnn.relu(lin(q, self.a2t_w))  # [B,N,d_token]
+        a = None
+        if lever("ef2_atom_sparse_bmm") and scatter_starts is not None and scatter_kspan > 0:
+            from . import sparse_bmm as _sbmm
+            a = _sbmm.sparse_bmm(scatter_m, q_to_a, scatter_starts, scatter_kspan,
+                                 compute_kernel_config=ck, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        if a is None:
+            a = ttnn.matmul(scatter_m, q_to_a, compute_kernel_config=ck, dtype=_DTYPE, core_grid=CORE_GRID_MAIN)
         ttnn.deallocate(q_to_a)
         return a, q, c
 
@@ -1509,14 +1519,18 @@ class DiffusionModuleModel(Module):
         self.token_norm_w = self.torch_to_tt("token_norm.weight")
         self.token_norm_b = self.torch_to_tt("token_norm.bias")
 
-    def _denoise(self, s, z, atom_feats, r_input, cos, sin, band, scatter_m, gather_g, valid, key_mask=None, tok_idx_u32=None):
+    def _denoise(self, s, z, atom_feats, r_input, cos, sin, band, scatter_m, gather_g, valid, key_mask=None,
+                 tok_idx_u32=None, scatter_starts=None, scatter_kspan=0):
         with atom_l1_linears():
-            return self._denoise_step(s, z, atom_feats, r_input, cos, sin, band, scatter_m, gather_g, valid, key_mask, tok_idx_u32)
+            return self._denoise_step(s, z, atom_feats, r_input, cos, sin, band, scatter_m, gather_g, valid,
+                                      key_mask, tok_idx_u32, scatter_starts, scatter_kspan)
 
-    def _denoise_step(self, s, z, atom_feats, r_input, cos, sin, band, scatter_m, gather_g, valid, key_mask, tok_idx_u32=None):
+    def _denoise_step(self, s, z, atom_feats, r_input, cos, sin, band, scatter_m, gather_g, valid, key_mask,
+                      tok_idx_u32=None, scatter_starts=None, scatter_kspan=0):
         ck = self.compute_kernel_config
         lin = self._lin
-        a, q_skip, c_skip = self.atom_encoder(atom_feats, cos, sin, band, scatter_m, r_input=r_input, valid=valid)
+        a, q_skip, c_skip = self.atom_encoder(atom_feats, cos, sin, band, scatter_m, r_input=r_input, valid=valid,
+                                              scatter_starts=scatter_starts, scatter_kspan=scatter_kspan)
         s_step = ttnn.layer_norm(s, weight=self.s_step_norm_w, bias=self.s_step_norm_b, epsilon=1e-5, compute_kernel_config=ck)
         a = ttnn.add(a, lin(s_step, self.s_to_token_w))
         a = self.token_transformer(a, s, z, key_mask)
@@ -1535,11 +1549,12 @@ class DiffusionModuleModel(Module):
     # re-transferring z_trunk/relpos (~L²·256) and re-computing the pair
     # conditioning at every one of the ~20 sampling steps. ---
     def prepare(self, s_inputs, z_trunk, relpos, atom_feats, cos, sin, band,
-                scatter_m, gather_g, valid=None, key_mask=None, tok_idx_u32=None):
+                scatter_m, gather_g, valid=None, key_mask=None, tok_idx_u32=None,
+                scatter_starts=None, scatter_kspan=0):
         self._ctx = dict(
             s_inputs=s_inputs, atom_feats=atom_feats, cos=cos, sin=sin, band=band,
             scatter_m=scatter_m, gather_g=gather_g, valid=valid, key_mask=key_mask,
-            tok_idx_u32=tok_idx_u32,
+            tok_idx_u32=tok_idx_u32, scatter_starts=scatter_starts, scatter_kspan=scatter_kspan,
             z=self.conditioning.cond_pair(z_trunk, relpos),  # cached pair conditioning
         )
         ttnn.deallocate(z_trunk); ttnn.deallocate(relpos)
@@ -1548,7 +1563,8 @@ class DiffusionModuleModel(Module):
         c = self._ctx
         s = self.conditioning.cond_single(c["s_inputs"], n_raw)
         out = self._denoise(s, c["z"], c["atom_feats"], r_input, c["cos"], c["sin"],
-                            c["band"], c["scatter_m"], c["gather_g"], c["valid"], c["key_mask"], c.get("tok_idx_u32"))
+                            c["band"], c["scatter_m"], c["gather_g"], c["valid"], c["key_mask"],
+                            c.get("tok_idx_u32"), c.get("scatter_starts"), c.get("scatter_kspan", 0))
         ttnn.deallocate(s)
         return out
 
@@ -2570,9 +2586,14 @@ class StructureHead(TorchWrapper):
         tok_idx_u32 = (ttnn.from_torch(tok_idx[0:1].to(torch.int32).contiguous(),
                                        layout=ttnn.ROW_MAJOR_LAYOUT, device=self.tt_device, dtype=ttnn.uint32)
                        if lever("ef2_atom_gather_emb") else None)
+        scatter_starts, scatter_kspan = None, 0
+        if lever("ef2_atom_sparse_bmm"):
+            from . import sparse_bmm as _sbmm
+            scatter_starts, scatter_kspan = _sbmm.build_window_meta(scatter_m.float(), self.tt_device)
         dmm.prepare(ft(s_inputs), z_trunk if isinstance(z_trunk, ttnn.Tensor) else ft(z_trunk), relpos, ft(atom_feats.float()),
                     ft(cos.float()), ft(sin.float()), band,
-                    ft(scatter_m.float()), ft(gather_g.float()), ft(valid), key_mask, tok_idx_u32)
+                    ft(scatter_m.float()), ft(gather_g.float()), ft(valid), key_mask, tok_idx_u32,
+                    scatter_starts, scatter_kspan)
         self._base, self._ref_mask, self._n_atoms, self._n_atoms_pad = dmm._ctx, ref_mask_orig, N, Na
 
     def draw(self, steps=14, seed=0, multiplicity=1):
@@ -2592,7 +2613,7 @@ class StructureHead(TorchWrapper):
         if multiplicity > 1:
             rep = lambda v: (ttnn.repeat(v, [multiplicity] + [1] * (len(v.shape) - 1))
                              if isinstance(v, ttnn.Tensor) else v)
-            dmm._ctx = {k: rep(v) for k, v in self._base.items()}
+            dmm._ctx = {k: (v if k == "scatter_starts" else rep(v)) for k, v in self._base.items()}
             ref_mask = ref_mask.repeat(multiplicity, 1)
 
         def denoise(x_noisy, t_hat):
@@ -2800,17 +2821,24 @@ class StructureHead(TorchWrapper):
         tok_idx_u32 = (ttnn.from_torch(torch.cat(ti_l, dim=0).unsqueeze(0).contiguous(),
                                        layout=ttnn.ROW_MAJOR_LAYOUT, device=dev, dtype=ttnn.uint32)
                        if ti_l else None)
+        sc_b = torch.cat(sc_l, dim=0)
+        scatter_starts, scatter_kspan = None, 0
+        if lever("ef2_atom_sparse_bmm"):
+            from . import sparse_bmm as _sbmm
+            scatter_starts, scatter_kspan = _sbmm.build_window_meta(sc_b.float(), dev)
         dmm._ctx = dict(
             s_inputs=ft(torch.cat(s_in_l, dim=0)),
             atom_feats=ft(torch.cat(af_l, dim=0)),
             cos=ft(torch.cat(cos_l, dim=0)),
             sin=ft(torch.cat(sin_l, dim=0)),
             band=band_b,
-            scatter_m=ft(torch.cat(sc_l, dim=0)),
+            scatter_m=ft(sc_b),
             gather_g=ft(torch.cat(ga_l, dim=0)),
             valid=ft(torch.cat(val_l, dim=0)),
             key_mask=ft(torch.cat(km_l, dim=0)) if need_km else None,
             tok_idx_u32=tok_idx_u32,
+            scatter_starts=scatter_starts,
+            scatter_kspan=scatter_kspan,
             z=z_b,
         )
         ref_mask_b = torch.cat(rm_l, dim=0)
