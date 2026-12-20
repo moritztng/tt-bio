@@ -282,14 +282,14 @@ class _DiTBlock(Module):
             else:
                 x_off = z_off = (2 * self.idx + i) * C_A
             sig_cons = len(hoist) > 3 and bool(hoist[3])
-            if _T.lever("adaln_at") and not self._wormhole and self._act_dtype == ttnn.bfloat16:
-                from . import ln_split
-                out = ln_split.adaln(a, (hoist[0], z_off, C_A, None), (hoist[1], x_off, C_A, None),
-                                     epsilon=1e-5, sig_w=sig_cons, fast=True,
-                                     allow_g1=True, win_rows=int(hoist[0].shape[-2]), **l1)
+            if not self._wormhole and self._act_dtype == ttnn.bfloat16 and _T.lever("adaln_at"):
+                from . import ln_split as _ln_split
+                out = _ln_split.adaln(
+                    a, (hoist[0], z_off, C_A, None), (hoist[1], x_off, C_A, None),
+                    epsilon=1e-5, sig_w=sig_cons, memory_config=l1.get("memory_config"), fast=True)
                 if out is not None:
                     return out
-            an = ttnn.layer_norm(a, epsilon=1e-5, compute_kernel_config=self.compute_kernel_config)
+            an = ttnn.layer_norm(a, epsilon=1e-5, compute_kernel_config=self.compute_kernel_config, **l1)
             out = addcmul_at(hoist[1], an, hoist[0], C_A, x_off=x_off, z_off=z_off, sig_z=sig_cons, **l1)
             if out is not None:
                 ttnn.deallocate(an)
@@ -915,7 +915,7 @@ class OF3DiffusionTransformer(Module):
         """Chunked L1 conditioning plan `(g, pc_scb, pc_g, mt)` for Blackhole `dit_cond_l1`,
         avoiding the 3x151 MB DRAM hoist round-trips per step (bit-exact to DRAM hoist)."""
         blk0 = self.blocks[0]
-        if (self._hoist_raw is None or (not l1 and not _T.lever("of3_cond_dram")) or blk0._wormhole or blk0._act_dtype != ttnn.bfloat16
+        if (self._hoist_raw is None or not l1 or blk0._wormhole or blk0._act_dtype != ttnn.bfloat16
                 or not (_T.lever("dit_cond_l1") and _T.lever("dit_sig_cons")
                         and _T.lever("dit_gres_96") and _T.lever("dit_fc12g_b2a_96"))):
             return None
