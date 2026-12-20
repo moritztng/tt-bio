@@ -482,6 +482,10 @@ class OF3ConfidenceHead:
         elif int(si_tr_d.shape[1]) != N:
             si_tr_d = ttnn.pad(si_tr_d, [(0, 0), (0, N - int(si_tr_d.shape[1])), (0, 0)], value=0.0)
             own.append(si_tr_d)
+        else:
+            # PairformerStack can deallocate its input `s` on masked/padded paths; keep
+            # the caller-shared resident trunk tensor alive across multi-sample calls (S>1).
+            si_tr_d = ttnn.clone(si_tr_d); own.append(si_tr_d)
         z_tr_d = shared.get("zij_trunk_d")
         if z_tr_d is None or int(z_tr_d.shape[1]) != N:
             z_tr_d = to_bf16(zij_trunk.unsqueeze(0)); own.append(z_tr_d)
@@ -534,7 +538,7 @@ class OF3ConfidenceHead:
         if need_resolved:
             s_ln_r = self._ln(s, "experimentally_resolved", fp32=True)
             res_d = self._lin(s_ln_r, "experimentally_resolved.linear.weight"); ttnn.deallocate(s_ln_r)
-        if s.is_allocated() and s.buffer_address() != si_tr_d.buffer_address():
+        if s.is_allocated() and (not si_tr_d.is_allocated() or s.buffer_address() != si_tr_d.buffer_address()):
             ttnn.deallocate(s)
 
         # Pair heads (pae / pde, reduced on device in bf16 when bin_vectors provided;
@@ -581,7 +585,8 @@ class OF3ConfidenceHead:
                         if return_pair else None)
             ttnn.deallocate(z)
             for t in own:
-                ttnn.deallocate(t)
+                if t.is_allocated():
+                    ttnn.deallocate(t)
             return {
                 "plddt_logits": plddt_logits,
                 "experimentally_resolved_logits": resolved_logits,
@@ -614,7 +619,8 @@ class OF3ConfidenceHead:
                     if return_pair else None)
         ttnn.deallocate(z)
         for t in own:
-            ttnn.deallocate(t)
+            if t.is_allocated():
+                ttnn.deallocate(t)
         return {
             "plddt_logits": plddt_logits,
             "experimentally_resolved_logits": resolved_logits,
