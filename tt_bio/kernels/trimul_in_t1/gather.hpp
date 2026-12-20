@@ -276,7 +276,7 @@ struct Gather {
             const bool has_z_gath = GM && masked && ((zl | zr) != 0);
             if (!hl && any_dirty) {
                 T1P_T(tf);
-#if T1_GOUT_FL == 2
+#if T1_GOUT_FL == 2 || T1_GOUT_FL == 4
                 noc_async_write_flushed_with_trid(0);
 #else
                 noc_async_writes_flushed();
@@ -357,6 +357,7 @@ struct Gather {
                 noc_nonposted_writes_acked[noc_index] += nw;
                 noc_async_write_barrier_with_trid(1);
                 ncrisc_noc_set_transaction_id(noc_index, write_cmd_buf, 0);
+                ncrisc_noc_set_transaction_id(noc_index, write_reg_cmd_buf, 0);
             }
 #else
             noc_async_read_barrier();
@@ -390,7 +391,7 @@ struct Gather {
                     const bool do_exp = !(SKIP & 65536) && (!T1_PAIR4 || hq == 1);
                     auto wr_pkt = [](uint32_t s, uint64_t d, uint32_t len) {
 #if T1_WPAIR_OP >= 1
-#if T1_GOUT_FL == 2
+#if T1_GOUT_FL == 2 || T1_GOUT_FL == 4
                         noc_async_write_one_packet_with_trid(s, d, len, 0);
 #else
                         noc_async_write_one_packet(s, d, len);
@@ -467,6 +468,7 @@ struct Gather {
             if constexpr (!(SKIP & 32)) {
                 ncrisc_noc_write_set_state<false, true>(noc_index, write_cmd_buf, local_stage, B8 ? RB8 : RB);
                 ncrisc_noc_set_transaction_id(noc_index, write_cmd_buf, 1);
+                ncrisc_noc_set_transaction_id(noc_index, write_reg_cmd_buf, 1);
             }
 #endif
             for (uint32_t j = 0; j < NB && !(SKIP & 32); ++j) {
@@ -597,6 +599,7 @@ struct Gather {
                 noc_nonposted_writes_acked[noc_index] += nw;
                 noc_async_write_barrier_with_trid(1);
                 ncrisc_noc_set_transaction_id(noc_index, write_cmd_buf, 0);
+                ncrisc_noc_set_transaction_id(noc_index, write_reg_cmd_buf, 0);
             }
 #else
             noc_async_read_barrier();

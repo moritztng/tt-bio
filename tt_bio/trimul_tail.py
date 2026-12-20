@@ -2432,6 +2432,9 @@ def t1_cb_plan(kt, ct2, ntg, mask, rb=None, nb=None, il=None, w8=False, split=Fa
         assert rb * 256 <= 2048
         f32[1] = (12, max(2, zpre) * rb)
         f32[3] = (14, max(2, zpre) * rb)
+        if no_gb:
+            # compute.cpp's T1_LN_NO_GB && T1STATS path never references cb_var (13) or cb_tmp (17).
+            f32 = [(i, t) for i, t in f32 if i not in (13, 17)]
         bf += [(22, 1)]          # one barrier's stats pages
     if pre:
         bf, f32 = [(i, t) for i, t in bf if i != 7], [(i, t) for i, t in f32 if i not in (16, 17)]
