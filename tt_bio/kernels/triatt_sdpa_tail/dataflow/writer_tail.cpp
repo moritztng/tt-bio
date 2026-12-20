@@ -102,6 +102,8 @@ void kernel_main() {
     const uint32_t STAGE = R * Sq_chunk_t * get_tile_size(cb_t_scratch);
 
     const uint32_t tb = get_tile_size(cb_out);
+    const uint32_t zin_tb = get_tile_size(cb_z_in);
+    const uint32_t zout_tb = get_tile_size(cb_z_out);
     const uint32_t wo_tb = get_tile_size(cb_wo);
     const uint32_t g_tb = get_tile_size(cb_gate_in);
     const uint32_t q0 = local_q_start * Sq_chunk_t;
@@ -361,10 +363,10 @@ void kernel_main() {
 #if !(TAIL_ABL & 8)
             uint32_t op = get_read_ptr(cb_z_out);
             const uint32_t z_row = (nb_out * St + q0) * NQH + nq;
-            for (uint32_t m = 0; m < valid_q_tiles; ++m, op += tb) {
+            for (uint32_t m = 0; m < valid_q_tiles; ++m, op += zout_tb) {
 #ifdef ARCH_BLACKHOLE
                 noc_async_write_one_packet_with_trid(
-                    op, zout_acc.get_noc_addr(z_row + m * NQH), tb, TRID_ZOUT);
+                    op, zout_acc.get_noc_addr(z_row + m * NQH), zout_tb, TRID_ZOUT);
 #else
                 noc_async_write_page(z_row + m * NQH, zout_acc, op);
 #endif
@@ -426,7 +428,7 @@ void kernel_main() {
             uint32_t zp = get_write_ptr(cb_z_in);
             const uint32_t z_row = (nb * St + q0) * NQH + nq;
             uint32_t pace_cnt = 0;
-            for (uint32_t m = 0; m < Sq_chunk_t; ++m, zp += tb) {
+            for (uint32_t m = 0; m < Sq_chunk_t; ++m, zp += zin_tb) {
                 const uint32_t zm = m < valid_q_tiles ? m : 0;
                 noc_async_read_page(z_row + zm * NQH, zin_acc, zp);
                 if constexpr (READ_PACE > 0) {
@@ -598,7 +600,7 @@ void kernel_main() {
         uint32_t zp = get_write_ptr(cb_z_in);
         const uint32_t z_row = (nb * St + q0) * NQH + nq;
         uint32_t z_pace_cnt = 0;
-        for (uint32_t m = 0; m < Sq_chunk_t; ++m, zp += tb) {
+        for (uint32_t m = 0; m < Sq_chunk_t; ++m, zp += zin_tb) {
             const uint32_t zm = m < valid_q_tiles ? m : 0;
             noc_async_read_page(z_row + zm * NQH, zin_acc, zp);
             if constexpr (READ_PACE > 0) {
