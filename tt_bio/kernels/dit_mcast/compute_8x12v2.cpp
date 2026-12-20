@@ -8,7 +8,11 @@
 #include "api/compute/pack.h"
 #include "api/compute/compute_kernel_api.h"
 #ifdef MM_GRES_SIG
+#ifdef MM_GRES_SIG_BF16
+#include "../trimul_gin_moved/sigmoid_poly.hpp"
+#else
 #include "../dit_ew_f32/dit_ew_sfpu.hpp"
+#endif
 #endif
 
 void kernel_main() {
@@ -27,7 +31,11 @@ void kernel_main() {
 
     mm_block_init(cb_in0, cb_in1, cb_f32, false, 2, 2, KB);
 #ifdef MM_GRES_SIG
+#ifdef MM_GRES_SIG_BF16
+    MATH((llk_math_eltwise_unary_sfpu_sigmoid_init<false>()));
+#else
     MATH((ckernel::sfpu::_dit_ew_sfpu_init_()));
+#endif
 #endif
 
     for (uint32_t mc = 0; mc < M_CHUNKS; ++mc) {
@@ -40,7 +48,12 @@ void kernel_main() {
         copy_tile_to_dst_init_short(cb_gate);
         tile_regs_acquire();
         for (uint32_t i = 0; i < 4; ++i) copy_tile(cb_gate, i, i);
+#ifdef MM_GRES_SIG_BF16
+        for (uint32_t i = 0; i < 4; ++i)
+            MATH((llk_math_eltwise_unary_sfpu_sigmoid<false, false>(i, VectorMode::RC)));
+#else
         for (uint32_t i = 0; i < 4; ++i) dit_ew_f32_tile<0, 0, 2>(i);
+#endif
         tile_regs_commit();
         tile_regs_wait();
         pack_tile_block(0, cb_sig, 4);
