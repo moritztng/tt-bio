@@ -217,7 +217,7 @@ class TemplatePairStack(Module):
         super().__init__(state_dict, compute_kernel_config)
         from . import tenstorrent as _T
         remap = remap_template_pair_stack(state_dict, prefix="template_pair_stack")
-        ln_w_raw = self._w["template_pair_stack.layer_norm.weight"]
+        ln_w_raw = state_dict["template_pair_stack.layer_norm.weight"]
         self._mirrored_128 = (not _T.is_wormhole()) and int(ln_w_raw.shape[0]) == 64 and not ops.taping()
         blocks_sd = ([_mirror_template_block_64_to_128(b) for b in remap["blocks"]]
                      if self._mirrored_128 else remap["blocks"])
@@ -232,7 +232,7 @@ class TemplatePairStack(Module):
         ]
         if self._mirrored_128:
             ln_w = torch.cat([ln_w_raw, ln_w_raw], dim=0).float()
-            ln_b_raw = self._w["template_pair_stack.layer_norm.bias"]
+            ln_b_raw = state_dict["template_pair_stack.layer_norm.bias"]
             ln_b = torch.cat([ln_b_raw, ln_b_raw], dim=0).float()
             self.ln_w = ttnn.from_torch(ln_w, layout=ttnn.TILE_LAYOUT, device=self.device, dtype=ttnn.bfloat16)
             self.ln_b = ttnn.from_torch(ln_b, layout=ttnn.TILE_LAYOUT, device=self.device, dtype=ttnn.bfloat16)
@@ -280,7 +280,7 @@ class TemplateEmbedder(Module):
         self.ps = TemplatePairStack(state_dict, compute_kernel_config,
                                     transpose_bias=transpose_bias)
         if self.ps._mirrored_128:
-            w_lt_raw = self._w["linear_t.weight"].t().float()  # [64, 128]
+            w_lt_raw = state_dict["linear_t.weight"].t().float()  # [64, 128]
             w_lt_128 = torch.cat([w_lt_raw, torch.zeros_like(w_lt_raw)], dim=0).contiguous()
             self.w_lt = ttnn.from_torch(w_lt_128, layout=ttnn.TILE_LAYOUT, device=self.device, dtype=ttnn.bfloat16)
         else:
