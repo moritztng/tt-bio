@@ -246,6 +246,7 @@ ALWI void pb_row() {
 #ifdef WS_PB_SQ1
     cb_reserve_back(cb_sq, 1);
     tile_regs_acquire();
+#ifndef WS_NO_PB_SQ
     mul_tiles_init(cb_zb, cb_zb);
     MATH((llk_math_eltwise_binary_init_with_operands<ELWMUL, NONE, WS_PB_FID>(cb_zb, cb_zb, false)));
     UNPACK((llk_unpack_AB(cb_zb, cb_zb, 0, 0)));
@@ -259,6 +260,7 @@ ALWI void pb_row() {
                 cb_zb, cb_zb, 0, true)));
         }
     }
+#endif
     tile_regs_commit();
     tile_regs_wait();
     pack_tile(0, cb_sq);
@@ -507,9 +509,11 @@ void kernel_main() {
             }
             mm_block_init_short(cb_x, cb_w12, false, SW, 1, KT);
             reconfig_data_format(cb_w12, cb_x);
+#ifndef WS_NO_FC12
             for (uint32_t k = 0; k < KT; ++k) {
                 matmul_block(cb_x, cb_w12, k, k * W12 + j, 0, false, SW, 1, KT);
             }
+#endif
 #ifndef WS_PACK_RELU
             relu_tile_init();
             for (uint32_t i = 0; i < SW; ++i) {
