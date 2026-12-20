@@ -2214,6 +2214,12 @@ T1_PROF = None
 # Pair-combined mantissa hold (gather.hpp T1_WPAIR, bit-exact at bfp8 IL 8 split): 0 off, 1 batched 512+32 B + per-tile
 # barrier/flush, 2 interleaved 512+32 B per tile + deferred flush at the next pair's hl == 0.
 T1_WPAIR = 0
+# Opt-in reader/writer diag knobs for wpair (bit-exact, 0 = off):
+T1_WPAIR_OP = 0                   # 1: one_packet(+trid=0 w/ T1_GOUT_FL>=2); 2: separate 512 B then exp write loops
+T1_PAIR4 = 0                      # 1: 4-item tile order (h=0..3 contiguous), 64 B coalesced exp write at h==3
+T1_ZPIPE = 0                      # 1: overlap u_next PRE*RB z reads behind gathers; 2: overlap RB then RB (needs T1_GATH_WR)
+T1_GOUT_FL = 0                    # 1: double-buffered 4x g_out flush; 2: trid=2 one_packet flush; 3: both
+T1_ALLOW_PAIR4_L1 = 0             # bench-only: allow PAIR4's +16 KB hold CB on stats=True (1,189 KB vs 1,186 KB 0.85 gate)
 # L1 operand placement for Boltz-2 512-token c_z=128 on BH ("auto" places a + bfp8 x/y in L1 when free L1 fits; "" = DRAM).
 T1_L1_OUTPUT = "auto"             # "auto", "", or explicit a, b, g, ab
 T1_L1_BACK = "auto"               # "auto", "", or explicit x, y, xy
@@ -2397,7 +2403,8 @@ def t1_cb_plan(kt, ct2, ntg, mask, rb=None, nb=None, il=None, w8=False, split=Fa
         bf = [(i, fgd * t if i in (2, 21) else t) for i, t in bf if i not in (4, 5)]
     if (b8 or b8b) and il == 8:
         slots = qn // (2 if split else 1)
-        bf += [(26, -(-slots // 2))] + ([(27, -(-slots // 2))] if (split and b8) else [])
+        hmult = 2 if (T1_PAIR4 and wpair and b8 and split and not skip_rd_stage) else 1
+        bf += [(26, -(-slots // 2) * hmult)] + ([(27, -(-slots // 2) * hmult)] if (split and b8) else [])
     if wpair and b8 and il == 8 and split and not skip_rd_stage:
         wslots = -(-qn // 2)
         bf = [(i, wslots * 8 if i in (24, 25) else t) for i, t in bf]
@@ -2531,9 +2538,11 @@ def t1_pair_free(nu, ncores, near=False):
     return two == one or (near and two - one <= one // 7)
 
 
-def t1_split(nu, ncores, pair=False):
+def t1_split(nu, ncores, pair=False, pair4=False):
     """Units (b, xt, yt) per core, as gin_moved splits them: [(first unit, count)] per core. `pair`: whole pairs of
-    items (t1_unit), so one core runs both 8-row halves of a face pair."""
+    items (t1_unit), so one core runs both 8-row halves of a face pair. `pair4`: whole 4-item tiles (h=0..3)."""
+    if pair4:
+        return [(4 * u0, 4 * n) for u0, n in t1_split(nu // 4, ncores)]
     if pair:
         return [(2 * u0, 2 * n) for u0, n in t1_split(nu // 2, ncores)]
     out, u0 = [], 0
@@ -2723,11 +2732,12 @@ def _build_t1(x, ln_w, ln_b, wpT, wgT, wgo, outs, grid, ckc, mask, eps, il, nb, 
     rd, wr, cp = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
     nu = B * St * St * (32 // il)
     ncores = gx * gy
+    use_pair4 = bool(T1_PAIR4 and wpair and b8 and il == 8 and split and not wstream and nu % 4 == 0)
     use_rr = bool(opt_rr and not ((b8 or b8b) and il == 8))
     if use_rr:
         splits = [(c, nu // ncores + (c < nu % ncores)) for c in range(ncores)]
     else:
-        splits = t1_split(nu, ncores, pair=(b8 or b8b) and il == 8)
+        splits = t1_split(nu, ncores, pair=(b8 or b8b) and il == 8, pair4=use_pair4)
     if wstream and mcast:
         row_max = [max((splits[cy * gx + cx][1] for cx in range(gx) if cy * gx + cx < len(splits)), default=0)
                    for cy in range(gy)]
@@ -2788,6 +2798,14 @@ def _build_t1(x, ln_w, ln_b, wpT, wgT, wgo, outs, grid, ckc, mask, eps, il, nb, 
     wpair = int(wpair) if (wpair and b8 and il == 8 and split and not skip_rd_stage) else 0
     if wpair:
         abl.append(("T1_WPAIR", str(wpair)))
+        if T1_WPAIR_OP:
+            abl.append(("T1_WPAIR_OP", str(int(T1_WPAIR_OP))))
+        if use_pair4:
+            abl.append(("T1_PAIR4", "1"))
+    if T1_ZPIPE and opt_gwr and split and not (ln1 == 2):
+        abl.append(("T1_ZPIPE", str(int(T1_ZPIPE))))
+    if T1_GOUT_FL:
+        abl.append(("T1_GOUT_FL", str(int(T1_GOUT_FL))))
     sp_sig = _sigpoly(True, allow_lut2z=True)
     if _t1_psig() or (fg and sp_sig and not RNE & 2):
         abl.append(("T1_PSIG", "1"))
@@ -3052,7 +3070,8 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
            T1_RB, T1_SBW, T1_ABL, _t1_psig(), bool(T1_PSIG_FIRST), t1_opts,
            b8, b8b, il, w8, split, mcast, g8, gm, fg,
            _t1_ln_blk(), _t1_ln_fused(B, stats, 0), bool(T1_LN_HIFI4), no_gb, xn8,
-           pair, stats is not None, T1_STATS_RND, wstream, want_wpair, T1_PROF is not None)
+           pair, stats is not None, T1_STATS_RND, wstream, want_wpair,
+           int(T1_WPAIR_OP), int(T1_PAIR4), int(T1_ZPIPE), int(T1_GOUT_FL), T1_PROF is not None)
     lay = [(0, pkey[1], 0, pkey[2])] if wstream else t1_layout(
         pkey, w8, not pair and (T1_LNPASS or _lever("trimul_t1_lnpass")), il, mask is not None, nb,
         None if pair else t1_regroup(pkey, w8, il, mask is not None, nb))
@@ -3089,12 +3108,13 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
                 from .tenstorrent import _l1_bank_bytes
                 t1_lnf_g = _t1_ln_fused(B, row_stats, ln1)
                 q_g, ng_g = lay[g][1], lay[g][3]
+                l1_frac = 0.87 if (T1_PAIR4 and T1_ALLOW_PAIR4_L1) else 0.85
                 if t1_cb_bytes(*pkey, "gather" if gm else mask is not None, nb=nb, w8=w8, split=split, b8=b8,
                                il=il, ng=ng_g, qn=q_g, pre=ln1 == 2, fg=fg, dbl_out=t1_opts[4],
                                ln_batch=t1_opts[0], fgd=t1_opts[10], zpre=t1_opts[11], no_gb=no_gb,
                                t1_lnf=t1_lnf_g, xn8=xn8 and ln1 == 0, b8b=b8b, wpair=want_wpair,
                                stats=row_stats is not None, g8=outs[2].dtype == ttnn.bfloat8_b,
-                               x8=x.dtype == ttnn.bfloat8_b) <= 0.85 * _l1_bank_bytes():
+                               x8=x.dtype == ttnn.bfloat8_b) <= l1_frac * _l1_bank_bytes():
                     wp_g = want_wpair
             entry = _CACHE[launch_key] = _build_t1(
                 x, ln_w, ln_b, wpT, wgT, wgo, outs, grid, ckc, mask, eps, il, nb, b8, g, ln1, xn,

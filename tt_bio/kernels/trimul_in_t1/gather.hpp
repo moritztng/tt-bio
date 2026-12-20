@@ -29,6 +29,15 @@
 #ifndef T1WFL
 #define T1WFL 0
 #endif
+#ifndef T1_WPAIR_OP
+#define T1_WPAIR_OP 0
+#endif
+#ifndef T1_PAIR4
+#define T1_PAIR4 0
+#endif
+#ifndef T1_GOUT_FL
+#define T1_GOUT_FL 0
+#endif
 
 // T1PROF (bench-only, trimul_tail.T1_PROF): T1's reader and writer add up wall-clock cycles per stage (t1_prof::K)
 // and each dumps its 16 counters as one 64 B page of a uint32 [512, 16] DRAM tensor, row (noc0 y * 16 + x) * 2 + risc.
@@ -258,17 +267,36 @@ struct Gather {
             // and writes nothing; hl == 1 gathers rows 8..15 and writes 512 B mantissa + 32 B exponents per tile.
             // WPAIR == 1: batched writes + per-tile barrier/flush.
             // WPAIR == 2: interleaved mant+exp per tile + deferred flush at the next pair's hl == 0.
+            // T1_PAIR4: all 4 items h=0..3 contiguous; hold stores 64 B/tile and writes 64 B exponents once at h==3.
+            // T1_WPAIR_OP: 0 plain noc_async_write, 1 one_packet(+trid=0 when T1_GOUT_FL==2), 2 separate 512B/exp loops.
             static_assert(SLOTS > 0, "T1_WPAIR requires SLOTS > 0");
+            constexpr uint32_t EHB = T1_PAIR4 ? 2 * HB : HB;
+            const uint32_t hold_p4 = T1_PAIR4 ? (hold0 + slot * 32 * EHB) : hold;
+            const uint32_t hq = (r0 >> 4) & 1u;
             const bool has_z_gath = GM && masked && ((zl | zr) != 0);
             if (!hl && any_dirty) {
                 T1P_T(tf);
+#if T1_GOUT_FL == 2
+                noc_async_write_flushed_with_trid(0);
+#else
                 noc_async_writes_flushed();
+#endif
                 any_dirty = false;
                 T1P_ADD(WR_FLUSH, tf);
             }
             T1P_T(tg);
             const uint32_t mslot = stage0 + slot * 32 * (2 * FB8);
+#ifdef T1_GATH_WR
+            const uint64_t local_stage = get_noc_addr(stage0);
+            if constexpr (!(SKIP & 32)) {
+                ncrisc_noc_write_set_state<false, true>(noc_index, write_cmd_buf, local_stage, RB8);
+                ncrisc_noc_set_transaction_id(noc_index, write_cmd_buf, 1);
+                ncrisc_noc_write_set_state<false, true>(noc_index, write_reg_cmd_buf, local_stage, RB8);
+                ncrisc_noc_set_transaction_id(noc_index, write_reg_cmd_buf, 1);
+            }
+#else
             noc_async_read_one_packet_set_state(get_noc_addr(stage0), RB8);
+#endif
             for (uint32_t c = 0; c < 32 && !(SKIP & 32); ++c) {
                 const uint32_t st = mslot + c * (2 * FB8);
                 uint32_t s0 = src + EB + (c >> 4) * 2 * FB8 + (c & 15) * RB8;
@@ -276,18 +304,35 @@ struct Gather {
                 if (has_z_gath) {
                     for (uint32_t il = 0; il < 8; ++il, s0 += TB8, d0 += RB8) {
                         const uint32_t mr = face_row(mk0, r0 + il);
-                        noc_async_read_one_packet_with_state((zl >> il & 1u) ? mr : s0, d0);
-                        noc_async_read_one_packet_with_state((zr >> il & 1u) ? mr + FB : s0 + FB8, d0 + FB8);
+                        const uint32_t sl = (zl >> il & 1u) ? mr : s0;
+                        const uint32_t sr = (zr >> il & 1u) ? mr + FB : s0 + FB8;
+#ifdef T1_GATH_WR
+                        ncrisc_noc_write_with_state<noc_mode, false, false, true>(
+                            noc_index, write_cmd_buf, sl, d0);
+                        ncrisc_noc_write_with_state<noc_mode, false, false, true>(
+                            noc_index, write_reg_cmd_buf, sr, d0 + FB8);
+#else
+                        noc_async_read_one_packet_with_state(sl, d0);
+                        noc_async_read_one_packet_with_state(sr, d0 + FB8);
+#endif
                     }
                 } else {
                     for (uint32_t il = 0; il < 8; ++il, s0 += TB8, d0 += RB8) {
+#ifdef T1_GATH_WR
+                        ncrisc_noc_write_with_state<noc_mode, false, false, true>(
+                            noc_index, write_cmd_buf, s0, d0);
+                        ncrisc_noc_write_with_state<noc_mode, false, false, true>(
+                            noc_index, write_reg_cmd_buf, s0 + FB8, d0 + FB8);
+#else
                         noc_async_read_one_packet_with_state(s0, d0);
                         noc_async_read_one_packet_with_state(s0 + FB8, d0 + FB8);
+#endif
                     }
                 }
             }
-            // Exponent 4x4 transpose overlapped with the in-flight local mantissa reads.
+            // Exponent 4x4 transpose overlapped with the in-flight local mantissa reads/writes.
             if constexpr (!(SKIP & 32)) {
+                const uint32_t hq_off = T1_PAIR4 ? hq * HB : 0u;
                 for (uint32_t side = 0; side < 2; ++side)
                     for (uint32_t c = 0; c < 32; c += 4) {
                         const uint32_t so = ((c >> 4) * 2 + side) * 16 + (c & 15);
@@ -298,13 +343,24 @@ struct Gather {
                             transpose4(w, o);
                             for (uint32_t j = 0; j < 4; ++j)
                                 *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
-                                    hold + (c + j) * HB + side * 16 + hl * 8 + i0) = o[j];
+                                    hold_p4 + (c + j) * EHB + hq_off + side * 16 + hl * 8 + i0) = o[j];
                         }
                     }
             }
             T1P_ADD(GATH, tg);
             T1P_T(tb);
+#ifdef T1_GATH_WR
+            if constexpr (!(SKIP & 32)) {
+                static_assert(noc_mode == DM_DEDICATED_NOC, "T1_GATH_WR requires DM_DEDICATED_NOC");
+                constexpr uint32_t nw = 2u * 32u * 8u;
+                noc_nonposted_writes_num_issued[noc_index] += nw;
+                noc_nonposted_writes_acked[noc_index] += nw;
+                noc_async_write_barrier_with_trid(1);
+                ncrisc_noc_set_transaction_id(noc_index, write_cmd_buf, 0);
+            }
+#else
             noc_async_read_barrier();
+#endif
             T1P_ADD(GATH_BAR, tb);
             T1P_T(tm);
             if constexpr (GM && !(SKIP & 32)) {
@@ -329,21 +385,32 @@ struct Gather {
                 T1P_T(tw2);
                 const bool do_out = !(SKIP & 64) && !(masked && (SKIP & 2048)) && !(!masked && (SKIP & 4096));
                 if (do_out) {
-                    const uint32_t mo = EB + (r0 >> 4) * 2 * FB8;
-                    const uint32_t eo = (r0 >> 4) * HB;
-                    if constexpr (WPAIR == 2) {
+                    const uint32_t mo = EB + hq * (2 * FB8);
+                    const uint32_t eo = T1_PAIR4 ? 0u : hq * HB;
+                    const bool do_exp = !(SKIP & 65536) && (!T1_PAIR4 || hq == 1);
+                    auto wr_pkt = [](uint32_t s, uint64_t d, uint32_t len) {
+#if T1_WPAIR_OP >= 1
+#if T1_GOUT_FL == 2
+                        noc_async_write_one_packet_with_trid(s, d, len, 0);
+#else
+                        noc_async_write_one_packet(s, d, len);
+#endif
+#else
+                        noc_async_write(s, d, len);
+#endif
+                    };
+                    if constexpr (WPAIR == 2 && T1_WPAIR_OP != 2) {
                         for (uint32_t c = 0; c < 32; ++c, page += SS) {
                             const uint64_t dst = out.get_noc_addr(page);
-                            noc_async_write(mslot + c * (2 * FB8), dst + mo, 2 * FB8);
-                            if constexpr (!(SKIP & 65536))
-                                noc_async_write(hold + c * HB, dst + eo, HB);
+                            wr_pkt(mslot + c * (2 * FB8), dst + mo, 2 * FB8);
+                            if (do_exp) wr_pkt(hold_p4 + c * EHB, dst + eo, EHB);
                         }
                     } else {
                         for (uint32_t c = 0; c < 32; ++c, page += SS)
-                            noc_async_write(mslot + c * (2 * FB8), out.get_noc_addr(page, mo), 2 * FB8);
-                        if constexpr (!(SKIP & 65536))
+                            wr_pkt(mslot + c * (2 * FB8), out.get_noc_addr(page, mo), 2 * FB8);
+                        if (do_exp)
                             for (uint32_t c = 0; c < 32; ++c)
-                                noc_async_write(hold + c * HB, out.get_noc_addr(page0 + c * SS, eo), HB);
+                                wr_pkt(hold_p4 + c * EHB, out.get_noc_addr(page0 + c * SS, eo), EHB);
                     }
                     any_dirty = true;
                 }

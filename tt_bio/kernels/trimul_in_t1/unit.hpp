@@ -15,9 +15,13 @@ struct Unit {
     uint32_t b, xt, h, yt;
 };
 
-template <uint32_t St, uint32_t H, bool PAIR>
+template <uint32_t St, uint32_t H, bool PAIR, bool PAIR4 = false>
 inline Unit decode(uint32_t u) {
     const uint32_t b = u / (St * St * H);
+    if constexpr (PAIR4) {
+        const uint32_t xt = (u / (St * H)) % St;
+        return {b, xt, u & 3u, (u / 4) % St};
+    }
     if constexpr (PAIR) {
         const uint32_t xt = (u / (St * H)) % St;
         return {b, xt, 2 * ((u / (2 * St)) % (H / 2)) + (u & 1u), (u / 2) % St};

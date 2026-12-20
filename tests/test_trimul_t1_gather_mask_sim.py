@@ -22,6 +22,10 @@ void noc_async_read_one_packet_set_state(uint64_t, uint32_t);
 void noc_async_read_one_packet_with_state(uint32_t, uint32_t);
 void noc_async_read_barrier(); void noc_async_writes_flushed(); void noc_async_write_barrier();
 void noc_async_write(uint32_t, uint64_t, uint32_t);
+void noc_async_write_one_packet(uint32_t, uint64_t, uint32_t);
+void noc_async_write_one_packet_with_trid(uint32_t, uint64_t, uint32_t, uint32_t);
+void noc_async_write_flushed_with_trid(uint32_t);
+void noc_async_write_barrier_with_trid(uint32_t);
 """
 
 SIM = r"""// Host simulation of t1_gather::Gather: the masked gather (GM) against the unmasked gather with the mask's zeros.
@@ -45,6 +49,10 @@ void noc_async_read_barrier() {}
 void noc_async_writes_flushed() {}
 void noc_async_write_barrier() {}
 void noc_async_write(uint32_t s, uint64_t d, uint32_t n) { memcpy(dram + d, (void*)(uintptr_t)s, n); }
+void noc_async_write_one_packet(uint32_t s, uint64_t d, uint32_t n) { memcpy(dram + d, (void*)(uintptr_t)s, n); }
+void noc_async_write_one_packet_with_trid(uint32_t s, uint64_t d, uint32_t n, uint32_t) { memcpy(dram + d, (void*)(uintptr_t)s, n); }
+void noc_async_write_flushed_with_trid(uint32_t) {}
+void noc_async_write_barrier_with_trid(uint32_t) {}
 template <uint32_t SB> struct Acc { uint64_t get_noc_addr(uint32_t page, uint32_t off = 0) const { return (uint64_t)page * SB + off; } };
 
 template <uint32_t NB, uint32_t IL, bool B8, bool GM, uint32_t WPAIR = 0> void run(uint8_t* out) {
@@ -166,12 +174,20 @@ int main() {
 """
 
 
+@pytest.mark.parametrize("extra_defs", [
+    [],
+    ["-DT1_WPAIR_OP=1"],
+    ["-DT1_WPAIR_OP=2"],
+    ["-DT1_WPAIR_OP=1", "-DT1_GOUT_FL=2"],
+    ["-DT1_PAIR4=1", "-DT1_WPAIR_OP=1", "-DT1_GOUT_FL=2"],
+    ["-DT1_PAIR4=1", "-DT1_WPAIR_OP=2"],
+])
 @pytest.mark.skipif(shutil.which("g++") is None, reason="needs a host g++")
-def test_masked_gather_is_the_plain_gather_with_the_masks_zeros(tmp_path):
+def test_masked_gather_is_the_plain_gather_with_the_masks_zeros(tmp_path, extra_defs):
     (tmp_path / "api" / "dataflow").mkdir(parents=True)
     (tmp_path / "api" / "dataflow" / "dataflow_api.h").write_text(STUB)
     (tmp_path / "sim.cpp").write_text(SIM)
-    subprocess.run(["g++", "-std=c++20", "-O1", "-w", f"-I{tmp_path}", f"-I{KERNEL}", "sim.cpp", "-o", "sim"],
+    subprocess.run(["g++", "-std=c++20", "-O1", "-w", *extra_defs, f"-I{tmp_path}", f"-I{KERNEL}", "sim.cpp", "-o", "sim"],
                    cwd=tmp_path, check=True)
     r = subprocess.run([str(tmp_path / "sim")], capture_output=True, text=True)
     assert r.returncode == 0 and r.stdout.strip().endswith("PASS"), r.stdout[-2000:]
