@@ -2560,19 +2560,60 @@ def fold_many(model, items_spec, *, num_loops=3, num_sampling_steps=200, seeds=N
         return out
 
     import ttnn
+
+    def _batch_lm():
+        if getattr(model, "_esmc", None) is None:
+            return None
+        if not all(f.get("input_ids") is not None and f.get("lm_hidden_states") is None
+                   for f, _c in prepped):
+            return None
+        lens = [int(f["input_ids"].shape[1]) for f, _c in prepped]
+        max_l = max(lens)
+
+        def _cat_pad(key, val):
+            parts = []
+            for f, _c in prepped:
+                x = f[key]
+                if int(x.shape[1]) < max_l:
+                    x = F.pad(x, (0, max_l - int(x.shape[1])), value=val)
+                parts.append(x)
+            return torch.cat(parts, dim=0)
+
+        with torch.no_grad():
+            hs = model._compute_lm_hidden_states(
+                _cat_pad("input_ids", 1),
+                _cat_pad("asym_id", 0),
+                _cat_pad("residue_index", 0),
+                _cat_pad("mol_type", 0),
+                _cat_pad("token_attention_mask", 0),
+            )
+        return [hs[i:i + 1, :lens[i]] for i in range(B)]
+
+    def _dec_one(i, o):
+        feats, ci = prepped[i]
+        return builder.decode(o, feats, ci,
+                              num_diffusion_samples=1, complex_id=complex_ids[i])
+
     trunks = []
+    dec_pool = ThreadPoolExecutor(n_w) if n_w > 1 else None
     try:
         with fold_scope(getattr(model, "_tt_fast", False)):
             def _run_all():
+                trunks.clear()
+                hs_list = _batch_lm()
                 for i in range(B):
                     feats, _ci = prepped[i]
+                    if hs_list is not None:
+                        feats = dict(feats, lm_hidden_states=hs_list[i])
                     trunks.append(_run_trunk_stage(model, feats, num_loops=num_loops, seed=seeds[i]))
+                del hs_list
                 coords_list = model.structure_head.m.draw_many(
                     [t["item"] for t in trunks],
                     steps=int(num_sampling_steps),
                     seeds=seeds,
                 )
-                raw_outputs = []
+                results = [None] * B
+                futs = []
                 for i, t in enumerate(trunks):
                     sc = coords_list[i]
                     z_arg = (_DevPair(t["z_keep"], t["z_seq_len"])
@@ -2602,11 +2643,18 @@ def fold_many(model, items_spec, *, num_loops=3, num_sampling_steps=200, seeds=N
                     o["atom_pad_mask"] = am.unsqueeze(0) if am.dim() == 1 else am
                     o["residue_index"] = t["residue_index"]
                     o["entity_id"] = t["entity_id"]
-                    raw_outputs.append(o)
-                return raw_outputs
+                    if dec_pool is not None:
+                        futs.append((i, dec_pool.submit(_dec_one, i, o)))
+                    else:
+                        results[i] = _dec_one(i, o)
+                for i, fut in futs:
+                    results[i] = fut.result()
+                return results
 
-            raw_outputs = tenstorrent.evicting_programs_on_refusal(_run_all)
+            return tenstorrent.evicting_programs_on_refusal(_run_all)
     finally:
+        if dec_pool is not None:
+            dec_pool.shutdown(wait=True)
         for t in trunks:
             zk = t.get("z_keep")
             if zk is not None:
@@ -2620,13 +2668,3 @@ def fold_many(model, items_spec, *, num_loops=3, num_sampling_steps=200, seeds=N
                     ttnn.deallocate(it["z"])
                 except Exception:
                     pass
-
-    def _dec(i):
-        feats, ci = prepped[i]
-        return builder.decode(raw_outputs[i], feats, ci,
-                              num_diffusion_samples=1, complex_id=complex_ids[i])
-
-    if n_w > 1:
-        with ThreadPoolExecutor(n_w) as pool:
-            return list(pool.map(_dec, range(B)))
-    return [_dec(i) for i in range(B)]

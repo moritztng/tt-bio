@@ -2303,10 +2303,20 @@ def esmc6b_tile_dir(name: str, snapshot) -> str | None:
         return str(tdir)
     root.mkdir(parents=True, exist_ok=True)
     for old in root.glob(f"{name}-*"):
-        done = old / ".done"
-        if old == tdir or _time.time() - (done if done.exists() else old).stat().st_mtime < 6 * 3600:
+        if old == tdir:
             continue
-        with open(old / ".lock", "a") as lockf:
+        done = old / ".done"
+        try:
+            mtime = (done if done.exists() else old).stat().st_mtime
+        except FileNotFoundError:
+            continue
+        if _time.time() - mtime < 6 * 3600:
+            continue
+        try:
+            lockf = open(old / ".lock", "a")
+        except FileNotFoundError:
+            continue
+        with lockf:
             try:
                 fcntl.flock(lockf, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
