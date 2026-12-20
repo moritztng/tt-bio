@@ -262,7 +262,8 @@ def eligible_fwd_bcast_sep(x, all_g, all_b, col_off: int = 0) -> bool:
 
 
 def _build_fwd(x, g_pre, beta, out, rh: int, kt: int, eps: float, *, packed: bool = False,
-               bcast: bool = False, bcast_sep: bool = False, pre_sigmoid: bool = False):
+               bcast: bool = False, bcast_sep: bool = False, pre_sigmoid: bool = False,
+               post_rms: bool = False):
     dev = x.device()
     grid, rd, cp, wr, p_ways, kt_local = _row_split_plan(dev, rh, kt)
     blk = math.gcd(BLK, kt_local)
@@ -281,6 +282,8 @@ def _build_fwd(x, g_pre, beta, out, rh: int, kt: int, eps: float, *, packed: boo
         defines = [("PACKED_GB", "1")]
     else:
         defines = []
+    if post_rms:
+        defines.append(("RMS_ADALN_POST_RMS", "1"))
     reader = ttnn.KernelDescriptor(
         kernel_source=str(KERNEL_DIR / "reader_fwd.cpp"), source_type=src, core_ranges=grid,
         compile_time_args=[kt, kt_local, p_ways, scaler] + acc(x) + acc(g_pre) + acc(beta),
@@ -310,7 +313,8 @@ def _build_fwd(x, g_pre, beta, out, rh: int, kt: int, eps: float, *, packed: boo
         kernel_source=str(KERNEL_DIR / "compute_fwd.cpp"), source_type=src, core_ranges=grid,
         compile_time_args=[kt_local, p_ways, mean_fix, _bits(eps), blk, blk2],
         runtime_args=cp,
-        defines=[("RMS_ADALN_PRE_SIGMOID", "1")] if pre_sigmoid else [],
+        defines=([("RMS_ADALN_PRE_SIGMOID", "1")] if pre_sigmoid else [])
+        + ([("RMS_ADALN_POST_RMS", "1")] if post_rms else []),
         config=cfg,
     )
     bf16, f32 = ttnn.bfloat16, ttnn.float32
@@ -323,6 +327,8 @@ def _build_fwd(x, g_pre, beta, out, rh: int, kt: int, eps: float, *, packed: boo
         _cb(5, grid, 1, f32),           # cb_rstd (all 32 cols filled)
         _cb(16, grid, 2 * blk, bf16),   # cb_out
     ]
+    if post_rms:
+        cbs.append(_cb(9, grid, kt_local, bf16))  # cb_mid: the adaln output, before the second rms
     sems = []
     if p_ways > 1:
         cbs += [
@@ -525,8 +531,10 @@ def rms_adaln_bcast(x, gb, eps: float = 1e-5, *, row_base: int = 0, row_stride: 
 
 @_ops.fused_kernel("rms_adaln_bcast_sep")
 def rms_adaln_bcast_sep(x, all_g, all_b, eps: float = 1e-5, *, row_base: int = 0, row_stride: int = 1,
-                        col_off: int = 0, pre_sigmoid: bool = True):
-    """`rms_norm(x, eps) * (all_g if pre_sigmoid else sigmoid(all_g)) + all_b` with tile-broadcast."""
+                        col_off: int = 0, pre_sigmoid: bool = True, post_rms: bool = False):
+    """`rms_norm(x, eps) * (all_g if pre_sigmoid else sigmoid(all_g)) + all_b` with tile-broadcast.
+    `post_rms=True` applies a second, unweighted `rms_norm(., eps)` to that bf16 result in L1 before
+    writing it, so a following weighted norm can fold its weight into the next matmul."""
     if not eligible_fwd_bcast_sep(x, all_g, all_b, col_off=col_off):
         STATS[1] += 1
         return None
@@ -538,13 +546,14 @@ def rms_adaln_bcast_sep(x, all_g, all_b, eps: float = 1e-5, *, row_base: int = 0
     total_wt = gpad[-1] // TILE
     dev = x.device()
     gs = dev.compute_with_storage_grid_size()
-    key = ("bcast_sep", bool(pre_sigmoid), _dev_key(dev), rh, kt, float(eps), gs.x, gs.y,
+    key = ("bcast_sep", bool(pre_sigmoid), bool(post_rms), _dev_key(dev), rh, kt, float(eps), gs.x, gs.y,
            x.memory_config().buffer_type, all_g.memory_config().buffer_type,
            all_b.memory_config().buffer_type)
     out = ttnn.allocate_tensor_on_device(x.shape, ttnn.bfloat16, ttnn.TILE_LAYOUT, dev, ttnn.DRAM_MEMORY_CONFIG)
     entry = _FWD_CACHE.get(key)
     if entry is None:
-        entry = _build_fwd(x, all_g, all_b, out, rh, kt, eps, bcast_sep=True, pre_sigmoid=pre_sigmoid)
+        entry = _build_fwd(x, all_g, all_b, out, rh, kt, eps, bcast_sep=True, pre_sigmoid=pre_sigmoid,
+                           post_rms=post_rms)
         _FWD_CACHE[key] = entry
     common_r = [
         x.buffer_address(), all_g.buffer_address(), all_b.buffer_address(),

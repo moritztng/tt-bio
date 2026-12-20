@@ -6,6 +6,19 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
 ## [Unreleased]
 
 ### Added
+- **Opt-in fused token-track block levers for RFD4** (`TT_BIO_LEVERS=+tok_out_mm_gres,+tok_adaln_node_norm,+tok_fc_mm_gate`,
+  off by default). Merges gated-residual epilogues into the attention and transition output matmuls, folds the
+  attention `node_norm` into the preceding adaLN program, and runs the transition's first matmul and SwiGLU gate
+  in one pairwise `mm_gate` program (10,080 fewer launches per 180-pass call). On `qb1` at 128 tokens batch 128
+  (`l64`, same-card ABBA against `TT_BIO_TOK_MIN_MM_BH=1`), wall throughput rises from 1.07309 to 1.10229
+  designs/s (+2.72%, clock-scaled `design_s` at 1350 MHz 115.246 to 111.892 s, 1.0300x, AICLK 1325-1337 MHz
+  median). On `qb2` card 2 against `ship` (same-card ABBA, AICLK 1243-1250 MHz median), `design_s` drops from
+  119.850 to 117.499 s (-2.351 s, 1.0200x raw; at 1350 MHz 110.957 to 108.374 s, 1.0238x; unspiked wall
+  throughput +2.06%). All three official binder grades pass (BH 128 n=64 vs `ship`: Rg KS p=0.5518, +0.0050 A;
+  BH 128 n=64 vs `keepacc`: p=0.5462, +0.0095 A; WH 336 n=32 vs `tok_mm_wide`: p=0.9679, -0.1599 A; zero
+  non-finite coords). On Wormhole at 336 tokens batch 4 (1000 MHz, two-pair ABBA on top of `tok_mm_wide`),
+  designs drop from 14.7955 to 14.6456 s/design (-0.1499 s/design, 1.0102x).
+  ([details](docs/tuning-flags.md#tt_bio_levers)).
 - **An opt-in wider matmul block for RFD4's token track on Wormhole** (`TT_BIO_LEVERS=+tok_mm_wide`, off by
   default). The combined q/k/v/gate projection and the first feed-forward matmul read their rows and columns
   from DRAM per block, so a wider block moves 55 MB a call instead of 93 MB even though it leaves cores idle.
@@ -22,6 +35,12 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
   Accuracy holds on the normal grade (CA-lDDT -0.0006, docking 24 of 44 both ways); results are not bit-identical
   to the previous release. `TT_BIO_LEVERS=-opm_fused,-atom_dit_fuse` turns them off
   ([details](docs/tuning-flags.md#tt_bio_levers)).
+- **Boltz-2 token-DiT fuses `qkv` and `gate_proj` on Blackhole** (`dit_qkvg_104`, normal and `--fast`).
+  Replaces two separate matmuls with one zero-RTA 104-core kernel (`cb_ones @ cb_bias_b8` bias inside fp32 DST,
+  24 fewer programs/step, -6.35 us/call at 1350 MHz). Accuracy passes the 44-fold cropped-512 normal grade
+  (DockQ +0.0053, lrmsd -0.7205, CA-lDDT +0.0002, TM -0.0046 [-0.0112, +0.0014], pose 0.738 A median vs
+  2.132 A floor, reproducible subset 0.203 A, docking 24/44 both ways); `dit_cond_b8_lofi` stays off.
+  `TT_BIO_LEVERS=-dit_qkvg_104` turns it off ([details](docs/tuning-flags.md#tt_bio_levers)).
 - **Boltz-2 token-DiT FFN transition uses FPU multiply on Blackhole at 481-512 tokens** (`dit_fc12g_fpu`,
   normal and `--fast`). Replaces exact-partials emulation in `fc12g_b2a_8x12` (24x/step), cutting 0.10-0.11 s
   per 512-token fold (8/8 quads negative, AICLK 1296.5-1309 MHz; 0.265 s warm median across the 512-crop grade).
