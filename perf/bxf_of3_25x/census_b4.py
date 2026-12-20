@@ -14,6 +14,7 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO))
+sys.path.insert(0, str(REPO / "perf"))
 sys.path.insert(0, str(REPO / "scripts" / "gpu_vs_tt"))
 
 A100_S = 1.4983  # OpenBind-0 MPS N=4 on A100-SXM4-40GB
@@ -60,7 +61,7 @@ def run_unsynced(model, host, B: int, reps: int, clocksample):
             res = openfold3_device_fold_many(model, hosts, sampling_steps=200, distogram=False)
             dt = time.perf_counter() - t0
         times.append(dt / B)
-        clks.extend(clk)
+        clks.extend(clk.clocks.get(0, []))
         last_res = res
 
     med_s = statistics.median(times)
