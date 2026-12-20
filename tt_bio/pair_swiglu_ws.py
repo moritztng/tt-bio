@@ -240,7 +240,9 @@ def _build(x, w12, w3, out, device, mt, kt, nh, ct, fidelity, defines, silu_poly
         # which compute alone fills and drains, go single-buffered to pay for them (same L1 as without). NOCOPY: the
         # residual is x and the sum bf16, no copy. `gres`: the float32 gate beside the residual, the sum over z only.
         rd = x.dtype if nocopy else ttnn.float32       # bfloat8_b under pair_bfp8z (WS_Z8)
-        cbs = ([cb(X_CB, kt, x.dtype), cb(W3_CB, nh * ct, w3.dtype), cb(HID_CB, nh, act_dt), cb(OUT_CB, ct, rd)]
+        no_zb_pack = ("WS_PB_NO_ZB_PACK", "1") in defines
+        cbs = ([cb(X_CB, kt, x.dtype), cb(W3_CB, nh * ct, w3.dtype), cb(HID_CB, nh, act_dt),
+                cb(OUT_CB, 2 * ct if no_zb_pack else ct, rd)]
                + ([] if nocopy or gres is not None else [cb(OUTB_CB, ct)]) + [cb(RES_CB, ct, rd)]
                + ([] if gres is None else [cb(GRES_CB, ct, ttnn.float32)]) + cbs[4:])
     elif ("WS_RESID", "1") in defines and ("WS_RES_X", "1") not in defines:
@@ -257,6 +259,7 @@ def _build(x, w12, w3, out, device, mt, kt, nh, ct, fidelity, defines, silu_poly
         no_gb = ("LN_NO_GB", "1") in defines
         fast_var = ("LN_FAST_VAR", "1") in defines
         onepass = ("LN_ONEPASS", "1") in defines
+        fuse_rstd = ("LN_FUSE_RSTD", "1") in defines
         xc_bf16 = ("LN_XC_BF16", "1") in defines
         tmp_bf16 = ("LN_TMP_BF16", "1") in defines
         var_bf16 = ("LN_VAR_BF16", "1") in defines
@@ -264,7 +267,7 @@ def _build(x, w12, w3, out, device, mt, kt, nh, ct, fidelity, defines, silu_poly
         mean_bf16 = ("LN_MEAN_BF16", "1") in defines
         cbs += [cb(XRAW_CB, 2 * kt, x.dtype)] + ([] if no_gb else [cb(GAMMA_CB, kt), cb(BETA_CB, kt)]) + [cb(SCALER_CB, 1)]
         for i, n in LN_F32_CBS:
-            if onepass and i == 17:
+            if (onepass and i == 17) or (fuse_rstd and i == 13):
                 continue
             d = 2 if (onepass and i == 18) else (1 if (i == 18 and no_gb and fast_var) else (kt if n is None else n))
             is_bf16 = (
@@ -276,7 +279,8 @@ def _build(x, w12, w3, out, device, mt, kt, nh, ct, fidelity, defines, silu_poly
         inv = struct.unpack("<I", struct.pack("<f", 1.0 / (32 * kt)))[0] >> 16
         scaler = (inv << 16) | inv          # 1/K as a packed bf16 pair, exact for K a power of two
         eps_bits = struct.unpack("<I", struct.pack("<f", float(ln[2])))[0]
-        defines = tuple(defines) + (("WS_LN", "1"),) + ((("LN_EPS_BITS", f"0x{eps_bits:08x}"),) if onepass else ())
+        defines = (tuple(defines) + (("WS_LN", "1"),)
+                   + ((("LN_EPS_BITS", f"0x{eps_bits:08x}"),) if (onepass or fuse_rstd) else ()))
     mcast = WEIGHTS_MCAST and num_cores == g.x * g.y and num_cores > 1
     rd, cp, wr = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
     first = ordinal = 0
@@ -311,7 +315,13 @@ def _build(x, w12, w3, out, device, mt, kt, nh, ct, fidelity, defines, silu_poly
         # WS_PB: z' again in c_16's format, W^T, ones, z'^2, a row tile's [heads, 32] tile for the writer to scatter
         sq1 = ("WS_PB_SQ1", "1") in defines
         sq_bf16 = ("WS_PB_SQ_BF16", "1") in defines
-        cbs += [cb(ZB_CB, ct, out.dtype), cb(PW_CB, kt), cb(ONE_CB, 1),
+        no_zb_pack = ("WS_PB_NO_ZB_PACK", "1") in defines
+        if no_zb_pack:
+            assert resid2 is None and gres is None
+            cbs += [cb(ZB_CB, 1, out.dtype), cb(RES2_CB, 1, ttnn.bfloat16)]
+        else:
+            cbs += [cb(ZB_CB, ct, out.dtype)]
+        cbs += [cb(PW_CB, kt), cb(ONE_CB, 1),
                 cb(SQ_CB, 1 if sq1 else kt, ttnn.float32 if (sq1 and not sq_bf16) else ttnn.bfloat16), cb(PB_CB, 2)]
         if unit == 2:   # 32 heads x 2 face rows x 64 B, and 64 B to align it
             cbs.append(cb(PB_STAGE_CB, 3))
