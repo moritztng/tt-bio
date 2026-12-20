@@ -436,9 +436,9 @@ void kernel_main() {
 #endif
 
 #ifdef WS_PB_NO_ZB_PACK
-    UNPACK((const uint32_t out_base = get_local_cb_interface(cb_out).fifo_limit - get_local_cb_interface(cb_out).fifo_size));
-    UNPACK((const uint32_t out_slot = CT * get_local_cb_interface(cb_out).fifo_page_size));
-    uint32_t out_zb_rd = 0;
+    uint32_t out_base = 0, out_slot = 0, out_zb_rd = 0;
+    UNPACK((out_base = get_local_cb_interface(cb_out).fifo_limit - get_local_cb_interface(cb_out).fifo_size));
+    UNPACK((out_slot = CT * get_local_cb_interface(cb_out).fifo_page_size));
 #endif
     for (uint32_t r = 0; r < count; ++r) {
 #ifdef WS_PB_NO_ZB_PACK
