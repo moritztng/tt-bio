@@ -87,7 +87,7 @@ def atom_ffn_blk(
             return None
     for w in (w1, w2, w_down):
         if (
-            w.dtype != ttnn.bfloat16
+            w.dtype not in (ttnn.bfloat16, ttnn.bfloat8_b)
             or w.layout != ttnn.TILE_LAYOUT
             or w.memory_config().memory_layout != ttnn.TensorMemoryLayout.INTERLEAVED
         ):
