@@ -1325,6 +1325,19 @@ passes (n=64 per arm, Rg KS d=0.2344 p=0.0600, delta +0.0162 A vs 0.6172 A seed 
 and 512 b4 CIFs pass parity (`rg_delta` -0.1609 A, zero outliers or non-finite coords). All promoted levers
 either live in `TRAIN_DROPS` or are gated by `not ops.taping()`, so training numerics do not move.
 
+Default on for RFD4 on Wormhole (normal and `--fast`, `WH_NORMAL_LEVERS` / `WH_FAST_LEVERS`): `rfd4_pair_init` runs
+the single-pass on-card initial pair kernel with a static `PairPalette` table (eliminating the per-step host bin
+build, `z_init` fp32 write, and trunk-entry `_masked_copy` cast). It stays opt-in on Blackhole (-0.52% at 512 b16 l2)
+and is isolated from training via `TRAIN_DROPS` and `not ops.taping()`. On `.108` at 336 tokens batch 4 (1000 MHz
+median, three alternating single-chip ABBA pairs on chip 12), `design_s` drops from 53.7227 to 52.0260 s/batch
+(13.4307 to 13.0065 s/design, -0.4242 s/design, 1.0326x; wall 1.0310x; digests identical across all pairs). Multi-shape
+smokes pass with `declined=0` and `palette_fallback_to_proj=0` at 128 b8 (2.1848 s/design), 256 b4 (7.9945 s/design),
+512 b1 (34.1140 s/design), and 352 b4 normal (12.9153 s/design); 204/204 generated CIFs are finite (514,952 atoms).
+Official `n=32` binder grade passes: whole complex Rg KS d=0.0938 p=0.9995 (20.9758 vs 21.0567 A, inside seed floor,
+paired CA RMSD median 2.016 A vs 19.537 A floor, 32/32 under), binder chain B Rg KS d=0.1250 p=0.9680 (17.1207 vs
+17.1412 A, inside seed floor, paired CA RMSD median 2.231 A vs 18.012 A floor, 32/32 under), zero clash or bond
+outliers, zero non-finite coords, and 32/32 unique sequences per arm.
+
 Default on for RFD4 on Wormhole (normal and `--fast`, `WH_TOKBLOCK_LEVERS`): RFD4's token track merges its
 attention/transition gated-residual epilogues into the output matmuls (`tok_out_mm_gres`), folds the attention's
 `node_norm` into the preceding adaLN program (`tok_adaln_node_norm`), and runs the transition's first matmul and
