@@ -62,6 +62,17 @@ if [ ! -f "$OUT/opt3_bh.json" ]; then
     --out "$OUT/opt3_bh.json" || echo "$(stamp) [opt3_ws] WARN rc=$?"
 fi
 
+# 1b. Opt4 microbench (~3 min, tests WS_FC3_SRCAREG, WS_MM_DIRECT, WS_PACK_RECFG_OPT, WS_PB_SQ_FID=LoFi, LN_FAST_MEAN=0)
+if [ ! -f "$OUT/opt4_bh.json" ]; then
+  rem=$((END_EPOCH - $(date +%s) - 120))
+  if [ "$rem" -ge 300 ]; then
+    echo "$(stamp) [opt4_ws] start (rem=${rem}s)"
+    timeout -s INT -k 30 420 "$PY" "$TREE/perf/rfd4/pair_ws/opt4_ws.py" \
+      --mode bh --weights "$W" --tree "$TREE" --rounds 3 --inner 6 \
+      --out "$OUT/opt4_bh.json" || echo "$(stamp) [opt4_ws] WARN rc=$?"
+  fi
+fi
+
 V6_TOK="+tok_exact_clean,+tok_cond_bcast,+tok_qkvg_packed,+tok_attn_mask_fused,+tok_rms_adaln_packed,+tok_min_mm_f16,+tok_mm2d"
 V6_REST="+trimul_t2pk,+trimul_t2_psig,+trimul_ln_fused,+trimul_t1b8_near,+trimul_t1_lofi,${V6_TOK}"
 V6_A="+pair_block_lofi,${V6_REST}"

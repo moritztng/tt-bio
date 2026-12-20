@@ -239,6 +239,9 @@ constexpr uint32_t cb_zb_sync = 24;
 #define WS_PB_FID MathFidelity::HiFi4
 #endif
 #endif
+#ifndef WS_PB_SQ_FID
+#define WS_PB_SQ_FID WS_PB_FID
+#endif
 
 // One row tile: its KT tiles of z' wait at c_6's front (or in c_16's active slot under WS_PB_NO_ZB_PACK).
 template <uint32_t KT>
@@ -258,15 +261,15 @@ ALWI void pb_row(uint32_t out_zb_rd = 0) {
     tile_regs_acquire();
 #ifndef WS_NO_PB_SQ
     mul_tiles_init(cb_zb, cb_zb);
-    MATH((llk_math_eltwise_binary_init_with_operands<ELWMUL, NONE, WS_PB_FID>(cb_zb, cb_zb, false)));
+    MATH((llk_math_eltwise_binary_init_with_operands<ELWMUL, NONE, WS_PB_SQ_FID>(cb_zb, cb_zb, false)));
     UNPACK((llk_unpack_AB(cb_zb, cb_zb, 0, 0)));
-    MATH((llk_math_eltwise_binary<ELWMUL, NONE, DST_ACCUM_MODE, WS_PB_FID, EltwiseBinaryReuseDestType::NONE>(
+    MATH((llk_math_eltwise_binary<ELWMUL, NONE, DST_ACCUM_MODE, WS_PB_SQ_FID, EltwiseBinaryReuseDestType::NONE>(
         cb_zb, cb_zb, 0, true)));
     if constexpr (KT > 1) {
-        MATH((llk_math_eltwise_binary_init_with_operands<ELWMUL, NONE, WS_PB_FID>(cb_zb, cb_zb, true)));
+        MATH((llk_math_eltwise_binary_init_with_operands<ELWMUL, NONE, WS_PB_SQ_FID>(cb_zb, cb_zb, true)));
         for (uint32_t k = 1; k < KT; ++k) {
             UNPACK((llk_unpack_AB(cb_zb, cb_zb, k, k)));
-            MATH((llk_math_eltwise_binary<ELWMUL, NONE, DST_ACCUM_MODE, WS_PB_FID, EltwiseBinaryReuseDestType::NONE>(
+            MATH((llk_math_eltwise_binary<ELWMUL, NONE, DST_ACCUM_MODE, WS_PB_SQ_FID, EltwiseBinaryReuseDestType::NONE>(
                 cb_zb, cb_zb, 0, true)));
         }
     }
@@ -527,7 +530,13 @@ void kernel_main() {
         }
 #else
 #ifdef WS_RELU
+#if defined(WS_PACK_RECFG_OPT) && defined(WS_PB)
+        if (r == 0) {
+            pack_reconfig_data_format(cb_hid);
+        }
+#else
         pack_reconfig_data_format(cb_hid);
+#endif
 #ifdef WS_PACK_RELU
         PACK((llk_pack_relu_config(ReluType::ZERO_RELU)));
 #endif
@@ -552,7 +561,12 @@ void kernel_main() {
 #endif
 #ifndef WS_NO_FC12
             for (uint32_t k = 0; k < KT; ++k) {
+#ifdef WS_MM_DIRECT
+                UNPACK((llk_unpack_AB_matmul(cb_x, cb_w12, k, k * W12 + j, SW, 1, KT)));
+                MATH((llk_math_matmul<MATH_FIDELITY, MM_THROTTLE>(0, SW, 1)));
+#else
                 matmul_block(cb_x, cb_w12, k, k * W12 + j, 0, false, SW, 1, KT);
+#endif
             }
 #endif
 #ifndef WS_PACK_RELU
@@ -726,6 +740,15 @@ void kernel_main() {
             reconfig_data_format(cb_w3, cb_hid);
 #endif
 #if defined(WS_RELU) && defined(WS_RESID) && !defined(WS_RES32)
+#if defined(WS_FC3_SRCAREG) && defined(WS_Z8) && defined(WS_ACT8)
+            add_tiles_init(cb_b3, cb_res);
+            reconfig_data_format_srca(cb_w3, cb_b3);
+            for (uint32_t i = 0; i < OG; ++i) {
+                add_tiles(cb_b3, cb_res, c + i, ri + i, i);
+            }
+            mm_block_init_short(cb_hid, cb_w3, false, OG, 1, NH);
+            reconfig_data_format_srca(cb_b3, cb_w3);
+#else
             add_tiles_init(cb_res, cb_b3);
             reconfig_data_format(cb_res, cb_b3);
             for (uint32_t i = 0; i < OG; ++i) {
@@ -733,6 +756,7 @@ void kernel_main() {
             }
             mm_block_init_short(cb_hid, cb_w3, false, OG, 1, NH);
             reconfig_data_format(cb_w3, cb_hid);
+#endif
 #elif defined(WS_RELU)
             copy_tile_to_dst_init_short(cb_b3);
             reconfig_data_format_srca(cb_b3);
@@ -754,7 +778,12 @@ void kernel_main() {
 #endif
 #ifndef WS_NO_FC3
             for (uint32_t k = 0; k < NH; ++k) {
+#ifdef WS_MM_DIRECT
+                UNPACK((llk_unpack_AB_matmul(cb_hid, cb_w3, k, k * CT + c, OG, 1, NH)));
+                MATH((llk_math_matmul<MATH_FIDELITY, MM_THROTTLE>(0, OG, 1)));
+#else
                 matmul_block(cb_hid, cb_w3, k, k * CT + c, 0, false, OG, 1, NH);
+#endif
             }
 #endif
 #endif

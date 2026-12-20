@@ -526,6 +526,8 @@ def pair_relu(x, w1, b1, w2, b2, fidelity=ttnn.MathFidelity.HiFi4, ln=None, bw_w
             fast_defs += (("WS_PB_FID", cname),)
     if ln_pb_fast and ln is not None:
         fast_defs += (("LN_XC_BF16", "1"), ("LN_TMP_BF16", "1"), ("LN_VAR_BF16", "1"), ("LN_RSTD_BF16", "1"))
+        if fast:
+            fast_defs += (("LN_FUSE_RSTD", "1"), ("WS_FC1_SRCAREG", "1"))
     res_x = fast and resid is x and ln is not None
     if pb is not None:
         assert pb_eligible(x) and resid is x, "pb needs pb_eligible(x) and the in-place pair stream"
@@ -542,8 +544,12 @@ def pair_relu(x, w1, b1, w2, b2, fidelity=ttnn.MathFidelity.HiFi4, ln=None, bw_w
             pbd += (("WS_PB_SQ1", "1"),)
         if ln_pb_fast:
             pbd += (("WS_PB_INVC_TILE", "1"), ("WS_PB_SQ_BF16", "1"))
+            if fast:
+                pbd += (("WS_PB_NO_ZB_PACK", "1"),)
             if x.dtype == ttnn.bfloat16:
                 pbd += (("WS_PB_NO_RECFG", "1"),)
+            elif x.dtype == ttnn.bfloat8_b:
+                pbd += (("WS_PB_MIN_RECFG", "1"),)
         from .tenstorrent import is_wormhole
         if not is_wormhole():
             pbd += (("WS_PB_PAIR", "1"),)
