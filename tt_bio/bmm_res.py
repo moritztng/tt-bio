@@ -94,6 +94,26 @@ WHOLE_CH_MAX_TILES = 64
 #: L1 a core may spend on CBs: b depth * kt * nt + a A_DEPTH * kt (+ kt bf16 staged for transpose_a) + out 2 * nt tiles.
 L1_BUDGET = 1200 * 1024
 _CACHE: dict = {}
+_TT = None
+
+
+def _tt():
+    global _TT
+    if _TT is None:
+        from . import tenstorrent as tt
+        _TT = tt
+    return _TT
+
+
+_OPS = None
+
+
+def _ops():
+    global _OPS
+    if _OPS is None:
+        from . import ops
+        _OPS = ops
+    return _OPS
 
 
 def _groups(kt, nb, ns, transpose_a, small=False, ta_ag=0):
@@ -131,8 +151,7 @@ def _plan(kt, nt, a_bytes, b_bytes, budget=L1_BUDGET, transpose_a=False, split=N
     """(column blocks ns, b units in flight 2 or 1) for the fewest blocks that fit, or (0, 0). `split` None takes
     BRES_SPLIT; False allows only ns = 1, an int asks for that many (fewer where the same width covers NT in fewer)."""
     if split is None:
-        from .tenstorrent import arch_name     # ttnn.get_arch_name() would open the card to plan
-        split = BRES_SPLIT if BRES_SPLIT is not None else arch_name() == "wormhole_b0"
+        split = BRES_SPLIT if BRES_SPLIT is not None else _tt().arch_name() == "wormhole_b0"
     if split is False:
         cands = (1,)
     elif split is True:
@@ -499,21 +518,21 @@ def _matmul(a, b, compute_kernel_config, transpose_a, transpose_b, budget, max_c
             out_dtype=ttnn.bfloat16, out_memory_config=None, tail_split=1, a_depth=A_DEPTH, ta_ag=0,
             res_a=False, tail_n_split=1, l1_rot=True, a_chunk_rows=4, out_depth=None,
             ag_raw=None, a_raw_tiles=None, a_pace=4, b_pace=0, whole_ch=False):
-    from . import ops
-    if ops.declines_under_tape("bmm_res", a, b):
+    if _ops().declines_under_tape("bmm_res", a, b):
         return None
     if compute_kernel_config is not None and not compute_kernel_config.fp32_dest_acc_en:
         return None
     fidelity = ttnn.MathFidelity.HiFi4 if compute_kernel_config is None else compute_kernel_config.math_fidelity
     if transpose_a and fidelity == ttnn.MathFidelity.HiFi2:
-        from .tenstorrent import arch_name, lever
-        if lever("bres_ta_hifi3") and arch_name() == "wormhole_b0":
+        tt = _tt()
+        if tt.lever("bres_ta_hifi3") and tt.arch_name() == "wormhole_b0":
             fidelity = ttnn.MathFidelity.HiFi3
-    for t in (a, b):
-        mc = t.memory_config()
+    mc_a, mc_b = a.memory_config(), b.memory_config()
+    for t, mc in ((a, mc_a), (b, mc_b)):
         if (t.dtype not in (ttnn.bfloat16, ttnn.bfloat8_b) or t.layout != ttnn.TILE_LAYOUT
                 or mc.memory_layout != ttnn.TensorMemoryLayout.INTERLEAVED or len(t.shape) != 4):
             return None
+    bt_a, bt_b = mc_a.buffer_type, mc_b.buffer_type
     sa, sb = [int(d) for d in a.padded_shape], [int(d) for d in b.padded_shape]
     if (transpose_a or transpose_b) and (sa != [int(d) for d in a.shape] or sb != [int(d) for d in b.shape]):
         return None
@@ -537,19 +556,27 @@ def _matmul(a, b, compute_kernel_config, transpose_a, transpose_b, budget, max_c
         out_mc = out_memory_config if out_memory_config is not None else ttnn.DRAM_MEMORY_CONFIG
         out = ttnn.allocate_tensor_on_device(ttnn.Shape(shape), out_dtype, ttnn.TILE_LAYOUT, dev, out_mc)
         rot = bool(rot(out) if callable(rot) else rot)
-        key = ("res_a", dev.id(), tuple(sa), tuple(sb), a.dtype, b.dtype, a.memory_config().buffer_type,
-               b.memory_config().buffer_type, out.memory_config().buffer_type,
+        key = ("res_a", dev.id(), tuple(sa), tuple(sb), a.dtype, b.dtype, bt_a, bt_b, out_mc.buffer_type,
                transpose_a, transpose_b, bd, od, a_chunk_rows, ag_r, rt_r, fidelity, max_cores, abl, rot,
                out_dtype, tail_split, tail_n_split, bool(l1_rot), a_pace, b_pace)
-        if key not in _CACHE:
-            _CACHE[key] = _build_res_a(a, b, out, C, mt, kt, nt, transpose_a, transpose_b, fidelity, max_cores,
-                                       abl=abl, rot=rot, tail_split=tail_split, tail_n_split=tail_n_split,
-                                       l1_rot=l1_rot, b_depth=bd, out_depth=od, a_chunk_rows=a_chunk_rows,
-                                       ag_raw=ag_r, a_raw_tiles=rt_r, a_pace=a_pace, b_pace=b_pace)
-        kernels, cbs = _CACHE[key]
-        kernels[0].common_runtime_args = [b.buffer_address()]
-        kernels[1].common_runtime_args = [out.buffer_address(), a.buffer_address()]
-        return ttnn.generic_op([a, b, out], ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs))
+        entry = _CACHE.get(key)
+        if entry is None:
+            kernels, cbs = _build_res_a(a, b, out, C, mt, kt, nt, transpose_a, transpose_b, fidelity, max_cores,
+                                        abl=abl, rot=rot, tail_split=tail_split, tail_n_split=tail_n_split,
+                                        l1_rot=l1_rot, b_depth=bd, out_depth=od, a_chunk_rows=a_chunk_rows,
+                                        ag_raw=ag_r, a_raw_tiles=rt_r, a_pace=a_pace, b_pace=b_pace)
+            pd = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
+            entry = _CACHE[key] = {"pd": pd, "pks": list(pd.kernels)}
+        elif isinstance(entry, tuple):
+            entry = _CACHE[key] = {"pd": entry[0], "pks": entry[1]}
+        addrs = (b.buffer_address(), out.buffer_address(), a.buffer_address())
+        mpd = MG.bound_mpd(entry, dev, addrs)
+        if mpd is None:
+            pks = entry["pks"]
+            pks[0].common_runtime_args = [addrs[0]]
+            pks[1].common_runtime_args = [addrs[1], addrs[2]]
+            mpd = MG.remember_bound_mpd(entry, dev, addrs, entry["pd"])
+        return ttnn.generic_op([a, b, out], mpd)
     if whole_ch and not b8 and split in (None, False, 1) and tail_split == 1 and depth is None:
         if isinstance(whole_ch, tuple):
             k_cap, kw_cap = int(whole_ch[0]), int(whole_ch[1])
@@ -567,17 +594,25 @@ def _matmul(a, b, compute_kernel_config, transpose_a, transpose_b, budget, max_c
             out_mc = out_memory_config if out_memory_config is not None else ttnn.DRAM_MEMORY_CONFIG
             out = ttnn.allocate_tensor_on_device(ttnn.Shape(shape), out_dtype, ttnn.TILE_LAYOUT, dev, out_mc)
             rot = bool(rot(out) if callable(rot) else rot)
-            key = ("wc", dev.id(), tuple(sa), tuple(sb), a.dtype, b.dtype, a.memory_config().buffer_type,
-                   b.memory_config().buffer_type, out.memory_config().buffer_type,
+            key = ("wc", dev.id(), tuple(sa), tuple(sb), a.dtype, b.dtype, bt_a, bt_b, out_mc.buffer_type,
                    transpose_a, transpose_b, k_max, k_wr, fidelity, max_cores, abl, rot, out_dtype)
-            if key not in _CACHE:
-                _CACHE[key] = _build_whole_ch(a, b, out, C, mt, kt, nt, transpose_a, transpose_b,
-                                              k_max, k_wr, fidelity, max_cores, abl=abl, rot=rot)
-            kernels, cbs = _CACHE[key]
-            kernels[0].common_runtime_args = [a.buffer_address(), b.buffer_address()]
-            kernels[1].common_runtime_args = [out.buffer_address()]
+            entry = _CACHE.get(key)
+            if entry is None:
+                kernels, cbs = _build_whole_ch(a, b, out, C, mt, kt, nt, transpose_a, transpose_b,
+                                               k_max, k_wr, fidelity, max_cores, abl=abl, rot=rot)
+                pd = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
+                entry = _CACHE[key] = {"pd": pd, "pks": list(pd.kernels)}
+            elif isinstance(entry, tuple):
+                entry = _CACHE[key] = {"pd": entry[0], "pks": entry[1]}
+            addrs = (a.buffer_address(), b.buffer_address(), out.buffer_address())
+            mpd = MG.bound_mpd(entry, dev, addrs)
+            if mpd is None:
+                pks = entry["pks"]
+                pks[0].common_runtime_args = [addrs[0], addrs[1]]
+                pks[1].common_runtime_args = [addrs[2]]
+                mpd = MG.remember_bound_mpd(entry, dev, addrs, entry["pd"])
             WHOLE_CH_STATS[0] += 1
-            return ttnn.generic_op([a, b, out], ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs))
+            return ttnn.generic_op([a, b, out], mpd)
         WHOLE_CH_STATS[1] += 1
     ns, fit = _plan(kt, nt, MG.tile_bytes(a.dtype), MG.tile_bytes(b.dtype), budget, transpose_a, split,
                     out_bytes=ob, a_depth=a_depth, ta_ag=ta_ag)
@@ -604,14 +639,22 @@ def _matmul(a, b, compute_kernel_config, transpose_a, transpose_b, budget, max_c
     out = ttnn.allocate_tensor_on_device(ttnn.Shape(shape),
                                          out_dtype, ttnn.TILE_LAYOUT, dev, out_mc)
     rot = bool(rot(out) if callable(rot) else rot)
-    key = (dev.id(), tuple(sa), tuple(sb), a.dtype, b.dtype, a.memory_config().buffer_type,
-           b.memory_config().buffer_type, out.memory_config().buffer_type,
+    key = (dev.id(), tuple(sa), tuple(sb), a.dtype, b.dtype, bt_a, bt_b, out_mc.buffer_type,
            transpose_a, transpose_b, ns, depth, fidelity, max_cores, abl, b8, rot, out_dtype,
            tail_split, a_depth, ta_ag, bool(READ_ROT))
-    if key not in _CACHE:
-        _CACHE[key] = _build(a, b, out, C, mt, kt, nt, transpose_a, transpose_b, ns, depth, fidelity, max_cores, abl, b8,
-                             rot, tail_split=tail_split, a_depth=a_depth, ta_ag=ta_ag)
-    kernels, cbs = _CACHE[key]
-    kernels[0].common_runtime_args = [a.buffer_address(), b.buffer_address()]
-    kernels[1].common_runtime_args = [out.buffer_address()]
-    return ttnn.generic_op([a, b, out], ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs))
+    entry = _CACHE.get(key)
+    if entry is None:
+        kernels, cbs = _build(a, b, out, C, mt, kt, nt, transpose_a, transpose_b, ns, depth, fidelity, max_cores, abl, b8,
+                              rot, tail_split=tail_split, a_depth=a_depth, ta_ag=ta_ag)
+        pd = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
+        entry = _CACHE[key] = {"pd": pd, "pks": list(pd.kernels)}
+    elif isinstance(entry, tuple):
+        entry = _CACHE[key] = {"pd": entry[0], "pks": entry[1]}
+    addrs = (a.buffer_address(), b.buffer_address(), out.buffer_address())
+    mpd = MG.bound_mpd(entry, dev, addrs)
+    if mpd is None:
+        pks = entry["pks"]
+        pks[0].common_runtime_args = [addrs[0], addrs[1]]
+        pks[1].common_runtime_args = [addrs[2]]
+        mpd = MG.remember_bound_mpd(entry, dev, addrs, entry["pd"])
+    return ttnn.generic_op([a, b, out], mpd)

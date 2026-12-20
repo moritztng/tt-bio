@@ -54,10 +54,29 @@ def _reject(reason, shape):
     return None
 
 
+_TT_MOD = None
+_TAIL_MOD = None
+
+
+def _tt():
+    global _TT_MOD
+    if _TT_MOD is None:
+        from . import tenstorrent as _m
+        _TT_MOD = _m
+    return _TT_MOD
+
+
+def _trimul_tail():
+    global _TAIL_MOD
+    if _TAIL_MOD is None:
+        from . import trimul_tail as _m
+        _TAIL_MOD = _m
+    return _TAIL_MOD
+
+
 def _taping():
     """Is a tape open? Every entry point here drives `generic_op`, which has no backward, so each
     declines under one and the composed ops the tape can follow run instead (`ops.taping`)."""
-    from . import ops
     return ops.taping()
 
 
@@ -94,7 +113,7 @@ def qkv_heads(x, w, ckc, n_heads, head_dim, dtype, mm_config):
     # The descriptor is a transcription of the factory for the shipped block entry only.
     if mm_config is None:
         return _reject("no_mm_config", shape)
-    from .tenstorrent import _mm_block_for, COMPUTE_GRID_MAIN
+    _mm_block_for, COMPUTE_GRID_MAIN = _tt()._mm_block_for, _tt().COMPUTE_GRID_MAIN
     blk = _mm_block_for(w)
     if blk is None:
         return _reject("no_block_entry", shape)
@@ -197,8 +216,10 @@ def gate_proj(x, w_g, w_o, ckc, n_heads, head_dim, dtype, mm_config):
     if len(w_o.shape) != 2 or int(w_o.shape[-2]) // TILE != int(w_g.shape[-1]) // TILE:
         return _tail_reject("out_weight_shape", shape)
 
-    from .tenstorrent import (_mm_block_for, COMPUTE_GRID_MAIN, _PAIR_PROJ_L1_OUT, _L1_OUT_REFUSED,
-                              _PAIR_PROJ_MM, _MM_DEFAULT)
+    _ttm = _tt()
+    _mm_block_for, COMPUTE_GRID_MAIN, _PAIR_PROJ_L1_OUT, _L1_OUT_REFUSED = (
+        _ttm._mm_block_for, _ttm.COMPUTE_GRID_MAIN, _ttm._PAIR_PROJ_L1_OUT, _ttm._L1_OUT_REFUSED)
+    _PAIR_PROJ_MM, _MM_DEFAULT = _ttm._PAIR_PROJ_MM, _ttm._MM_DEFAULT
     if not _PAIR_PROJ_MM:
         # `out` would take the DRAM `ttnn.linear` leg, which this has never been compared against
         return _tail_reject("pair_proj_mm_off", shape)
@@ -293,8 +314,10 @@ def qkvg_heads(x, w, w_o, ckc, n_heads, head_dim, dtype, mm_config):
     if len(w_o.shape) != 2 or int(w_o.shape[-2]) // TILE != c // TILE:
         return _qkvg_reject("out_weight_shape", shape)
 
-    from .tenstorrent import (_mm_block_for, COMPUTE_GRID_MAIN, _PAIR_PROJ_L1_OUT, _L1_OUT_REFUSED,
-                              _PAIR_PROJ_MM, _MM_DEFAULT)
+    _ttm = _tt()
+    _mm_block_for, COMPUTE_GRID_MAIN, _PAIR_PROJ_L1_OUT, _L1_OUT_REFUSED = (
+        _ttm._mm_block_for, _ttm.COMPUTE_GRID_MAIN, _ttm._PAIR_PROJ_L1_OUT, _ttm._L1_OUT_REFUSED)
+    _PAIR_PROJ_MM, _MM_DEFAULT = _ttm._PAIR_PROJ_MM, _ttm._MM_DEFAULT
     blk = _mm_block_for(w)
     if blk is None or blk is _MM_DEFAULT:
         return _qkvg_reject("no_block_entry", shape)
@@ -328,7 +351,7 @@ def qkvg_heads(x, w, w_o, ckc, n_heads, head_dim, dtype, mm_config):
 
 def out_proj_cb_bytes(gated, w, dtype):
     """Per-core static CB bytes `out_proj` lays out for this activation and weight (0: no block)."""
-    from .tenstorrent import _mm_block_for
+    _mm_block_for = _tt()._mm_block_for
     blk = _mm_block_for(w)
     return 0 if blk is None else G.static_cb_bytes(blk, gated.dtype, w.dtype, dtype)
 
@@ -342,7 +365,7 @@ def out_proj(gated, w, ckc, dtype, memory_config=None):
     """
     if _taping():
         return None   # no backward for `generic_op`; the composed ops run instead
-    from .tenstorrent import _mm_block_for, COMPUTE_GRID_MAIN
+    _mm_block_for, COMPUTE_GRID_MAIN = _tt()._mm_block_for, _tt().COMPUTE_GRID_MAIN
     B, H, S, D = (int(d) for d in gated.shape)
     pad = [int(d) for d in gated.padded_shape]
     dev = gated.device()
@@ -383,7 +406,7 @@ TAIL_RNE |= 4 if _rne_add.PAIR else 0
 def _tail_rne() -> int:
     """TAIL_RNE as built. Under KB1 the exact sum unpacks the float32 projection to DST, which is wrong on Wormhole
     (tenstorrent.UNPACK_TO_DEST_FP32_ARCHS), so there bit 2 drops and the residual takes the FPU add."""
-    from .tenstorrent import unpack_to_dest_fp32_ok
+    unpack_to_dest_fp32_ok = _tt().unpack_to_dest_fp32_ok
     return TAIL_RNE & ~4 if TAIL_KB1 and not unpack_to_dest_fp32_ok() else TAIL_RNE
 # K one tile per DST pass, summed by the packer in fp32 (compute.cpp KB1): the Wormhole fp32-DST erratum
 # lives in accumulation across a multi-tile K block (BOARD 2026-10-09 12:08Z, spd-swiglu). Counted vs
@@ -428,7 +451,7 @@ def tail_on(biased: bool = False) -> bool:
     """The `triatt_tail` lever, or `triatt_tail_bias` for a block with biases (graded apart)."""
     if TAIL_FORCE is not None:
         return TAIL_FORCE == "1"
-    from .tenstorrent import is_wormhole, lever
+    is_wormhole, lever = _tt().is_wormhole, _tt().lever
     if biased:   # graded on Wormhole only (AF2-IG); Blackhole keeps today's fold until its own grade
         return lever("triatt_tail_bias") and is_wormhole()
     return lever("triatt_tail")
@@ -461,7 +484,7 @@ def _gp(o, g):
 
 
 def _tail_ok(o, g, w, resid, bias=None):
-    from .tenstorrent import lever
+    lever = _tt().lever
     po, pg = [int(d) for d in o.padded_shape], [int(d) for d in g.padded_shape]
     if not (len(po) == 4 and (po == pg or _g3d(o, g) or _gp(o, g)) and po[-1] == TILE and _dram_tile_bf16(o)
             and _dram_tile_bf16(g, b8=lever("triatt_ln_b8g")) and _dram_tile_bf16(w) and len(w.shape) == 2
@@ -524,7 +547,7 @@ def _tail_dw(kt, nt):
 
 def _tail_wmc(o, grid) -> bool:
     """The `triatt_tail_wmc` lever, for at most TAIL_WMC_MAX_ROWS output rows on a multi-core grid."""
-    from .tenstorrent import lever
+    lever = _tt().lever
     rows = int(o.padded_shape[0]) * int(o.padded_shape[2])
     return grid[0] * grid[1] > 1 and rows <= TAIL_WMC_MAX_ROWS and lever("triatt_tail_wmc")
 
@@ -534,7 +557,7 @@ def _tail_t_pipe(o, w, z, bias) -> int:
     TAIL_T_PIPE2_MAX_ROWS, and above it wherever depth 2 keeps the unit's b rows. What lost above it at c_z 512 was
     the narrower block depth 2 forced (R 16 -> 8); Boltz-2's c_z 128 at 512 keeps R 32 and the ending tail drops
     1.554 -> 1.344 ms a call against depth 1's 1.485 (perf/bzx_roof/r2a_tailt.py, BH p300c, 1350 MHz, torch.equal)."""
-    from .tenstorrent import lever
+    lever = _tt().lever
     if TAIL_T_PIPE is not None:
         return TAIL_T_PIPE
     if not lever("triatt_tail_t_pipe"):
@@ -555,7 +578,7 @@ def _tail_pg(o, g, w, bias, zt_rows=0) -> bool:
     """The `triatt_tail_pg` lever: the gate on the packer thread's SFPU beside the projection (compute.cpp TAIL_PG).
     Blackhole, bf16 g, no bias, even K and N tiles (and kt <= 2*nt so L1 never exceeds base), gate/projection RNE off,
     and gated off on startzt above TAIL_PG_ZT_MAX_ROWS."""
-    from .tenstorrent import arch_name, lever
+    arch_name, lever = _tt().arch_name, _tt().lever
     kt, nt = int(o.padded_shape[1]), int(w.shape[-1]) // TILE
     rows = int(o.padded_shape[0]) * int(o.padded_shape[2])
     return (bias is None and g.dtype == ttnn.bfloat16 and kt % 2 == 0 and nt % 2 == 0 and kt <= 2 * nt
@@ -578,7 +601,7 @@ TAIL_NBANK = None
 def _build_tail(o, g, w, out, ckc, grid, resid, brows=None, trans=0, wmc=False, zt=None, zt_rows=0, pg=False,
                 nbank=False):
     pipe = _tail_t_pipe(o, w, out, brows) if trans else 0
-    from .trimul_tail import _mcast_args
+    _mcast_args = _trimul_tail()._mcast_args
     B, kt, St = int(o.padded_shape[0]), int(o.padded_shape[1]), int(o.padded_shape[2]) // TILE
     nt = int(w.shape[-1]) // TILE
     nb = int(bool(nbank and trans))
@@ -660,7 +683,8 @@ def _tail_t_rows(o, w, z, bias, ring=None) -> int:
     or with `triatt_tail_free` exactly against the L1 free now (`_free_l1`, as `tail_cb_bytes`): the bank
     rule (1.10 MB) refuses 512 channels at 8 rows (564 tiles, 1.16 MB), so the ending tail falls back to a
     second program and a pair_transpose_add (3P)."""
-    from .tenstorrent import _l1_bank_bytes, arch_name, lever
+    _ttm = _tt()
+    _l1_bank_bytes, arch_name, lever = _ttm._l1_bank_bytes, _ttm.arch_name, _ttm.lever
     if not ((int(TAIL_T) if TAIL_T is not None else arch_name() == "blackhole") and TAIL_KB1 and _dram_tile_bf16(z)):
         return 0
     po, pz = [int(d) for d in o.padded_shape], [int(d) for d in z.padded_shape]
@@ -688,7 +712,7 @@ def _tail_zt_rows(o, w, z, bias) -> int:
     (writer_zt.cpp, lever `triatt_tail_zt`), the widest block whose stage fits the L1 free now; 0 when none does
     or the call is not the square bf16 pair `[1?, B, S, N]` of o's `[B, H, S, 32]` with B == S. The values are
     the plain residual tail's: R moves only which rows a unit owns and where the copy goes."""
-    from .tenstorrent import arch_name, lever
+    arch_name, lever = _tt().arch_name, _tt().lever
     if not (lever("triatt_tail_zt") and arch_name() == "blackhole" and TAIL_KB1 and bias is None
             and _dram_tile_bf16(z)):
         return 0
@@ -728,7 +752,7 @@ def gated_out_proj(o, g, w, ckc, resid=None, bias=None, resid_t=None, out_t=None
             or (out_t is not None and (resid is None or not _tail_zt_rows(o, w, resid, bias)))):
         GOP_STATS[1] += 1
         return None
-    from .tenstorrent import COMPUTE_GRID_MAIN
+    COMPUTE_GRID_MAIN = _tt().COMPUTE_GRID_MAIN
     B, S = int(o.shape[0]), int(o.shape[2])
     trans = _tail_t_rows(o, w, resid_t, bias) if resid_t is not None else 0
     zt_rows = _tail_zt_rows(o, w, resid, bias) if out_t is not None else 0
@@ -877,13 +901,15 @@ def qkvgb_heads(x, w, w_o, ckc, n_heads, head_dim, dtype, mm_config, bias_channe
     if len(w_o.shape) != 2 or int(w_o.shape[-2]) // TILE != c // TILE:
         return _qkvgb_reject("out_weight_shape", shape)
 
-    from .tenstorrent import (_mm_block_for, COMPUTE_GRID_MAIN, _PAIR_PROJ_L1_OUT, _L1_OUT_REFUSED,
-                              _PAIR_PROJ_MM, _MM_DEFAULT)
+    _ttm = _tt()
+    _mm_block_for, COMPUTE_GRID_MAIN, _PAIR_PROJ_L1_OUT, _L1_OUT_REFUSED = (
+        _ttm._mm_block_for, _ttm.COMPUTE_GRID_MAIN, _ttm._PAIR_PROJ_L1_OUT, _ttm._L1_OUT_REFUSED)
+    _PAIR_PROJ_MM, _MM_DEFAULT = _ttm._PAIR_PROJ_MM, _ttm._MM_DEFAULT
     blk = _mm_block_for(w)
     if blk is None or blk is _MM_DEFAULT:
         return _qkvgb_reject("no_block_entry", shape)
     if QKVGB_WH_BLOCK:
-        from .tenstorrent import is_wormhole
+        is_wormhole = _tt().is_wormhole
         if is_wormhole():
             blk = (16, blk[1], 1, 4, 1)
     # `gate_proj`'s guard set, because a fused call that served where the gate refused would move

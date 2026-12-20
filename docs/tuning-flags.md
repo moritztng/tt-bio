@@ -1070,6 +1070,12 @@ each atom transformer layer runs as 3 programs instead of 19 (`atom_dit_fuse`). 
 the normal bar, 11 complexes x 4 seeds, CA-lDDT -0.0006 [-0.0016, +0.0003], DockQ +0.0065 [-0.0000, +0.0133],
 docking 24 of 44 both ways. A 512-token fold on a p150a takes 0.18 s less (4.79 to 4.63 s, 79 interleaved quads,
 AICLK 1343-1350 MHz sampled during the folds).
+At 481 to 512 tokens, the fused token-DiT SwiGLU transition (`fc12g_b2a_8x12`) runs with FPU multiplication instead
+of exact-partials emulation (`dit_fc12g_fpu`). Not bit-exact: on the 44-fold cropped-512 normal grade (11 complexes
+x 4 seeds, 5 samples, AICLK median 1318 MHz), same-seed pose deviation is 0.509 A median (under the 0.60 A bar and
+2.144 A A/A floor), CA-lDDT -0.0007 [-0.0021, +0.0004], DockQ +0.0000 [-0.0105, +0.0074], pLDDT +0.0005, docking
+24 of 44 both ways; non-512 shapes do not take this kernel. It saves 0.10 to 0.11 s on a 512-token fold (8/8 quads
+negative, AICLK 1296.5-1309 MHz).
 Between two traced diffusion steps the device waits on the sampler's host math, about 4 ms a step at B=8. The
 sampler rotates its points as `bmm(R^T, x^T)^T` (`boltz2.rotate_points`): the same products in the same order as
 `bmm(x, R)`, which the host's BLAS handles 2-3x faster than a 3-wide output. The fold is bit-identical and an 8-fold
@@ -1293,6 +1299,22 @@ from 19.47 to 17.94 s (1.085x). On 32 binder designs the designed chain moves 5.
 seed-to-seed spread (32/32 under), radius of gyration KS p is 0.967, clashes and bond outliers are unchanged, and
 cross-chip digests match 4/4. The HiFi2 bf16 variant (`pair_block_fast`, 18.45 s at 336 batch 4, 1.061x, n=32
 pass) stays opt-in. Blackhole and RFD4 training are unchanged.
+Opt-in (in no default set): RFD4's token track can merge its attention/transition gated-residual epilogues into the
+output matmuls (`tok_out_mm_gres`), fold the attention's `node_norm` into the preceding adaLN program
+(`tok_adaln_node_norm`), and run the transition's first matmul and SwiGLU gate in one pairwise `mm_gate` program
+(`tok_fc_mm_gate`). Together those drop 56 launches per trunk pass (10,080 per 180-pass call). On `qb1` at
+128 tokens batch 128 (`l64`, same-card ABBA against `TT_BIO_TOK_MIN_MM_BH=1`), wall throughput rises from
+1.07309 to 1.10229 designs/s (+2.72%, clock-scaled `design_s` at 1350 MHz 115.246 to 111.892 s, 1.0300x,
+AICLK 1325-1337 MHz median, 1300-1318 min). On `qb2` card 2 against `ship` (same-card ABBA, 128 batch 128
+`l64`, AICLK 1243-1250 MHz median, 1200-1206 min), `design_s` drops from 119.850 to 117.499 s (-2.351 s,
+1.0200x raw; clock-scaled at 1350 MHz 110.957 to 108.374 s, 1.0238x; unspiked wall throughput 1.05671 to
+1.07851 designs/s, +2.06%). All three official binder grades pass: BH 128 batch 16 n=64 against `ship`
+(Rg KS d=0.1406 p=0.5518, delta +0.0050 A), BH 128 batch 16 n=64 against `keepacc` (d=0.1406 p=0.5462,
+delta +0.0095 A), and WH 336 batch 4 n=32 against `tok_mm_wide` (d=0.1250 p=0.9679, delta -0.1599 A), with
+zero non-finite coords or missing chains on all three. On Wormhole (`.108`, 336 tokens batch 4, AICLK 1000 MHz,
+two-pair ABBA on top of `tok_mm_wide`), `design_s` drops from 14.7955 to 14.6456 s/design (-0.1499 s/design,
+1.0102x, cross-chip digests identical across chips 8 and 14). All three stay opt-in until `rfn-land` runs the
+multi-shape smoke and promotes them with the joint stack.
 Opt-in on Wormhole, four designs a batch: RFD4's two widest token-track matmuls take a wider matmul block
 (`tok_mm_wide`, off by default). A block reads its own rows and columns from DRAM, so fewer and wider blocks move
 less data even when they leave cores idle, and the combined projection and the first feed-forward matmul move
@@ -1313,13 +1335,14 @@ counterbalanced over four parts and eight chips, 32 designs an arm), and under `
 seed-to-seed spread (32/32 under), radius of gyration KS p is 0.999, clashes and bond outliers are unchanged at
 zero, and the binder grade passes. `t1_ln_nogb` only applies to a checkpoint whose T1 LayerNorm bias is zero
 (`nvidia/RFD4-Proteina`'s is); one with a bias keeps the previous kernel. Blackhole and RFD4 training are unchanged.
-Opt-in (in no default set): `trimul_t1_wpair` (`T1_WPAIR=2`) replaces T1's gather staging buffers with a
+Default on for RFD4 on Wormhole (normal and `--fast`, `WH_T1_LEVERS`): `trimul_t1_wpair` (`T1_WPAIR=2`) replaces T1's gather staging buffers with a
 pair-combined mantissa hold (`SLOTS * 32 * 512 B` per RISC in DRAM face-pair layout) and issues interleaved 512 B
 mantissa + 32 B exponent writes once per face pair instead of per 8-row item, with a deferred flush at the next pair.
 Gated by the `0.85 * l1_bank_bytes` check so `bfp8` 336/352 calls enable it and `bf16` calls fall back to the
 previous writer. On `.108` at 336 b4 (AICLK 1000 MHz, counterbalanced same-chip ABBA inside one cell) it saves
 0.440 s a design (`14.900 -> 14.421` chip 14, `14.926 -> 14.526` chip 8, 1.030x) and is bit-exact (28/28 design
-digests identical).
+digests identical). Smoke verified on `34f8c5ea49` across `128 b8`, `256 b4`, `512 b1` normal (`wpair2` active) and
+`336 b4 --fast` (`T1SPLIT=0` fallback). Blackhole and RFD4 training are unchanged.
 The triangle multiplication's input kernel writes its gate in block-fp8 for the output kernel to read
 (`trimul_t1g8`), and the output kernel's projection runs at HiFi2 (`trimul_tail_hifi2`), both RFD4's set only. The
 512-token trunk goes from 23.84 to 23.17 s a design (1.029x, 1350 MHz, paired), 384 1.024x and 256 1.032x; the
