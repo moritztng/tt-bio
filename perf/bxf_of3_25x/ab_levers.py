@@ -71,10 +71,10 @@ def main():
     med = statistics.median(times)
     ratio = 4.0 * A100_S / med
     fin = all(bool(torch.isfinite(r.samples[0]).all()) for r in last_res)
-    plddts = [float(r.confidence[0]["plddt"]) for r in last_res]
+    plddts = [float(torch.as_tensor(r.confidence[0]["plddt"]).float().mean()) for r in last_res]
     max_diff = 0.0
     if args.batch > 1:
-        c0 = last_res[0].samples[0].coordinates
+        c0 = last_res[0].samples[0]
         max_diff = max(float((r.samples[0] - c0).abs().max()) for r in last_res[1:])
     cs = sorted(clks)
     clk_info = {"n": len(cs), "min": cs[0] if cs else None,
@@ -96,8 +96,8 @@ def main():
         "qkvg": list(dit_mcast.STATS_QKVG),
         "loadavg": [round(x, 2) for x in os.getloadavg()],
     }
-    print(f"[ARM {args.label}] {med:.4f}s/f ({ratio:.2f}x) all={rec[all]} "
-          f"clk=min={clk_info[min]}/med={clk_info[med]}/max={clk_info[max]}(n={clk_info[n]}) "
+    print(f"[ARM {args.label}] {med:.4f}s/f ({ratio:.2f}x) all={rec['all']} "
+          f"clk=min={clk_info['min']}/med={clk_info['med']}/max={clk_info['max']}(n={clk_info['n']}) "
           f"fin={fin} diff={max_diff:.6f} p0={plddts[0]:.4f} "
           f"load={rec[loadavg][0]} lev={rec[tt_bio_levers]}", flush=True)
     args.out.parent.mkdir(parents=True, exist_ok=True)
