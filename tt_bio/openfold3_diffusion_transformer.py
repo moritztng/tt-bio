@@ -698,17 +698,18 @@ class OF3DiffusionTransformer(Module):
     def _masks(self, token_mask, N, padded_N, rows):
         """``(mask_bias [1,1,1,padded_N], tok_mask_col at rows or ())``: -1e9 on padded and masked
         keys; the column mask is ``()`` when the caller's ``tok_mask_col`` already fits."""
-        tok = ttnn.to_torch(token_mask).float().reshape(-1)  # [N]
-        # Whether the transition's mask multiply is an identity on every row the blocks compute.
+        tok2 = ttnn.to_torch(token_mask).float().reshape(-1, N)  # [B, N]
+        B_m = 1 if tok2.shape[0] == 1 or bool((tok2 == tok2[0:1]).all()) else int(tok2.shape[0])
+        tok = tok2[:B_m]
         self._tok_ones[rows] = bool(rows == N and (tok == 1.0).all())
-        mb_t = torch.full((padded_N,), -1e9, dtype=torch.float32)
-        mb_t[:N] = (tok - 1.0) * 1e9
-        mask_bias = ttnn.from_torch(mb_t.reshape(1, 1, 1, padded_N), layout=ttnn.TILE_LAYOUT,
+        mb_t = torch.full((B_m, 1, 1, padded_N), -1e9, dtype=torch.float32)
+        mb_t[:, 0, 0, :N] = (tok - 1.0) * 1e9
+        mask_bias = ttnn.from_torch(mb_t, layout=ttnn.TILE_LAYOUT,
                                     device=self.device, dtype=self._act_dtype)
         if rows == N:
             return mask_bias, ()
-        tmc_p = torch.zeros(1, rows, 1, dtype=torch.float32)
-        tmc_p[0, :N, 0] = tok
+        tmc_p = torch.zeros(B_m, rows, 1, dtype=torch.float32)
+        tmc_p[:, :N, 0] = tok
         return mask_bias, ttnn.from_torch(tmc_p, layout=ttnn.TILE_LAYOUT, device=self.device,
                                           dtype=self._act_dtype)
 
