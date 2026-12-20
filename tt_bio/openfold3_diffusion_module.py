@@ -39,6 +39,7 @@ import math
 import ttnn
 
 from . import ops
+from . import tenstorrent as _T
 from .tenstorrent import (Module, CORE_GRID_MAIN, _dtype, _cached, pad_dim, pair_row_blocks,
                           row_block_after_refusal, stack_samples)
 from .openfold3_atom_transformer import OF3AtomTransformer
