@@ -595,12 +595,12 @@ def _conf_pair_dev(head, ftw, z, s_n, relpos, bonds, bins, mask, n, tm_per_bin):
         if os.environ.get("TT_BIO_ESMFOLD2_CONF_DEV_POOL", "1") != "0":
             sc_rm = ttnn.to_layout(sc, ttnn.ROW_MAJOR_LAYOUT)
             ttnn.deallocate(sc)
-            sc_sl = ttnn.slice(sc_rm, [0, 0, 0, 0], [1, nb, nb, 1])
-            ttnn.deallocate(sc_rm)
+            sc_sl = ttnn.slice(sc_rm, (0, 0, 0, 0), (1, nb, nb, 1))
             sc_r = ttnn.reshape(sc_sl, (1, nb, 1, nb))
-            ttnn.deallocate(sc_sl)
             sc_t = ttnn.to_layout(sc_r, ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16)
-            ttnn.deallocate(sc_r)
+            for _t in (sc_r, sc_sl, sc_rm):
+                if _t.is_allocated():
+                    ttnn.deallocate(_t)
             mk_pad = pad(mask[k].bool().cpu(), 0)
             mt = ftw._from_torch(torch.where(mk_pad, 0.0, -1e9).reshape(1, 1, 1, nb))
             ttnn.add_(sc_t, mt)
