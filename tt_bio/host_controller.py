@@ -425,6 +425,43 @@ class ControllerStore:
                 rows = [r for r in rows if not cold(r) or pays[hashes[r["run_id"]]]]
             if not rows:
                 return {"jobs": [], "lease_s": self.lease_s}
+            # When this worker would have to evict its resident weights, leave the load
+            # to an empty idle worker first, or to an idle worker whose hash more active
+            # workers on this box hold (strictly greater count so equal-count singletons
+            # never wait on each other). A worker with warm work in ``rows`` never yields.
+            if warm is not None and not any(not cold(r) for r in rows):
+                idle_others = [r["warm"] for r in conn.execute(
+                    "SELECT w.warm FROM workers w WHERE w.worker_id != ? "
+                    "AND w.last_seen >= ? AND NOT EXISTS (SELECT 1 FROM jobs j WHERE "
+                    "j.worker_id = w.worker_id AND j.status = 'running' AND j.lease_until >= ?)",
+                    (worker_id, now - IDLE_WARM_S, now))]
+                if idle_others:
+                    if any(h is None for h in idle_others):
+                        return {"jobs": [], "lease_s": self.lease_s}
+                    # Count each active worker under the hash of its running job (if any),
+                    # else its resident warm hash, so a worker already switching away from a
+                    # model does not inflate that model's count during a burst.
+                    busy_hash: dict[str, str] = {}
+                    for rw in conn.execute(
+                        "SELECT j.worker_id, j.run_id, r.config_json FROM jobs j "
+                        "JOIN runs r ON r.run_id = j.run_id "
+                        "WHERE j.status = 'running' AND j.lease_until >= ?", (now,)):
+                        rid = rw["run_id"]
+                        if rid not in hashes:
+                            hashes[rid] = run_config_hash(json.loads(rw["config_json"]))
+                        busy_hash[rw["worker_id"]] = hashes[rid]
+                    counts: collections.Counter[str] = collections.Counter()
+                    for rw in conn.execute(
+                        "SELECT w.worker_id, w.warm FROM workers w "
+                        "WHERE w.last_seen >= ? OR EXISTS (SELECT 1 FROM jobs j WHERE "
+                        "j.worker_id = w.worker_id AND j.status = 'running' AND j.lease_until >= ?)",
+                        (now - IDLE_WARM_S, now)):
+                        h = busy_hash.get(rw["worker_id"], rw["warm"])
+                        if h is not None:
+                            counts[h] += 1
+                    mine = counts[warm]
+                    if any(counts[h] > mine for h in idle_others):
+                        return {"jobs": [], "lease_s": self.lease_s}
             # Pick by, in order: (1) fairness — the owner using the fewest devices
             # right now; (2) model affinity — among equally-underserved owners,
             # prefer a job whose model this worker already has loaded, so it
