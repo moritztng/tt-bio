@@ -60,6 +60,25 @@
 #ifndef LN_TMP1
 #define LN_TMP1 0
 #endif
+// LN_ONEPASS (opt-in, requires LN_NO_GB=1 and LN_MMRED=1 and even Kt >= 2): single-pass stats via
+// Var(x) = max(E[x^2] - E[x]^2, 0) + eps, eliminating C::xc, SUB_COL, and 2x fp32 reads of xc.
+// Default 0 leaves every other caller bit-identical.
+#ifndef LN_ONEPASS
+#define LN_ONEPASS 0
+#endif
+// LN_FUSE_RSTD (opt-in, requires LN_MMRED=1 and LN_EPS_BITS): fuse var reduction and rstd = rsqrt(var + eps)
+// into one tile_regs acquire, skipping C::var pack/wait/reconfig. Safe for shifted means. Default 0.
+#ifndef LN_FUSE_RSTD
+#define LN_FUSE_RSTD 0
+#endif
+#if LN_ONEPASS
+#include "api/compute/copy_dest_values.h"
+#include "api/compute/eltwise_binary_sfpu.h"
+#include "api/compute/eltwise_unary/relu.h"
+#endif
+#if LN_ONEPASS || LN_FUSE_RSTD
+#include "api/compute/eltwise_unary/binop_with_scalar.h"
+#endif
 
 // LN_FIDELITY: the math fidelity of the prologue's multiplies and row reductions (default the kernel's own, so every
 // kernel that does not set it compiles to the same instructions). pair_swiglu_hsplit runs its matmuls at HiFi2 for bfp8
@@ -293,12 +312,40 @@ ALWI void row_stats() {
         pack_tile(0, C::tmp);
         tile_regs_release();
         cb_push_back(C::tmp, 1);
+#if LN_FUSE_RSTD && LN_MMRED
+        reconfig_data_format(C::scaler, C::tmp);
+        pack_reconfig_data_format(C::rstd);
+        cb_wait_front(C::tmp, 1);
+        cb_reserve_back(C::rstd, 1);
+        tile_regs_acquire();
+        UNPACK((llk_unpack_AB_matmul_init(C::tmp, C::scaler, 0)));
+        MATH((llk_math_matmul_init<LN_RFID, MM_THROTTLE>(C::tmp, C::scaler, 0)));
+        UNPACK((llk_unpack_AB_matmul(C::tmp, C::scaler, 0, 0)));
+        MATH((llk_math_matmul<LN_RFID, MM_THROTTLE>(0)));
+        binop_with_scalar_tile_init();
+        add_unary_tile(0, LN_EPS_BITS);
+        rsqrt_tile_init();
+        rsqrt_tile(0);
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_tile(0, C::rstd);
+        tile_regs_release();
+        cb_push_back(C::rstd, 1);
+        cb_pop_front(C::tmp, 1);
+        cb_wait_front(C::rstd, 1);
+    } else {
+        stage<C, MUL, LN_BLK>(C::xc, C::xc, C::tmp);              // xc^2
+        row_mean<C>(C::tmp, C::var, true);                // var (biased, as layer_norm)
+        rstd<C>();                                        // rstd = rsqrt(var + eps)
+    }
+#else
         row_mean_1<C>(C::tmp, C::var);
     } else {
         stage<C, MUL, LN_BLK>(C::xc, C::xc, C::tmp);              // xc^2
         row_mean<C>(C::tmp, C::var, true);                // var (biased, as layer_norm)
     }
     rstd<C>();                                            // rstd = rsqrt(var + eps)
+#endif
 }
 
 // Kt tiles at the front of C::x (popped unless KEEP_X: the caller reads the raw row again and pops it) -> pack(i)
@@ -326,6 +373,97 @@ ALWI void layer_norm_row(uint32_t out, Pack pack) {
         cb_pop_front(C::xc, C::Kt);
         cb_wait_front(C::tmp, C::Kt);
     } else {
+#if LN_ONEPASS && LN_NO_GB && LN_MMRED
+    static_assert(C::Kt >= 2 && (C::Kt % 2 == 0));
+    cb_wait_front(C::x, C::Kt);
+    // Pass 1: accumulate sum(x) into DEST 0 and sum(x^2) into DEST 1 directly from C::x (bf16).
+    reconfig_data_format(C::x, C::x);
+    pack_reconfig_data_format(C::tmp);
+    cb_reserve_back(C::tmp, 2);
+    tile_regs_acquire();
+    add_tiles_init(C::x, C::x, false);
+    add_tiles(C::x, C::x, 0, 1, 0);
+    if constexpr (C::Kt >= 4) {
+        add_tiles_init(C::x, C::x, true);
+        for (uint32_t i = 2; i < C::Kt; i += 2) {
+            add_tiles(C::x, C::x, i, i + 1, 0);
+        }
+    }
+    mul_tiles_init(C::x, C::x);
+    MATH((llk_math_eltwise_binary_init_with_operands<ELWMUL, NONE, LN_QFID>(C::x, C::x, false)));
+    mul<BroadcastType::NONE, LN_QFID>(C::x, C::x, 0, 0, 1);
+    MATH((llk_math_eltwise_binary_init_with_operands<ELWMUL, NONE, LN_QFID>(C::x, C::x, true)));
+    for (uint32_t i = 1; i < C::Kt; ++i) {
+        mul<BroadcastType::NONE, LN_QFID>(C::x, C::x, i, i, 1);
+    }
+    tile_regs_commit();
+    tile_regs_wait();
+    pack_tile(0, C::tmp);
+    pack_tile(1, C::tmp);
+    tile_regs_release();
+    cb_push_back(C::tmp, 2);
+    // Reduce both tiles with C::scaler (1/K) and compute rstd in one dest acquire.
+    cb_wait_front(C::tmp, 2);
+    reconfig_data_format(C::scaler, C::tmp);
+    pack_reconfig_data_format(C::mean);
+    cb_reserve_back(C::mean, 1);
+    cb_reserve_back(C::rstd, 1);
+    tile_regs_acquire();
+    UNPACK((llk_unpack_AB_matmul_init(C::tmp, C::scaler, 0)));
+    MATH((llk_math_matmul_init<LN_RFID, MM_THROTTLE>(C::tmp, C::scaler, 0)));
+    UNPACK((llk_unpack_AB_matmul(C::tmp, C::scaler, 0, 0)));
+    MATH((llk_math_matmul<LN_RFID, MM_THROTTLE>(0)));   // DEST 0 = mean
+    UNPACK((llk_unpack_AB_matmul(C::tmp, C::scaler, 1, 0)));
+    MATH((llk_math_matmul<LN_RFID, MM_THROTTLE>(1)));   // DEST 1 = E[x^2]
+    copy_dest_values_init();
+    copy_dest_values<DataFormat::Float32>(0, 2);        // DEST 2 = mean
+    mul_binary_tile_init();
+    mul_binary_tile(2, 2, 2);                           // DEST 2 = mean^2
+    sub_binary_tile_init();
+    sub_binary_tile(1, 2, 1);                           // DEST 1 = E[x^2] - mean^2
+    relu_tile_init();
+    relu_tile(1);                                       // clamp rounding negatives to 0
+    binop_with_scalar_tile_init();
+    add_unary_tile(1, LN_EPS_BITS);
+    rsqrt_tile_init();
+    rsqrt_tile(1);                                      // DEST 1 = rstd
+    tile_regs_commit();
+    tile_regs_wait();
+    pack_tile(0, C::mean);
+    pack_tile(1, C::rstd);
+    tile_regs_release();
+    cb_push_back(C::mean, 1);
+    cb_push_back(C::rstd, 1);
+    cb_pop_front(C::tmp, 2);
+    // Pass 2: (x - mean) * rstd straight from bf16 C::x into `out` (no C::xc round-trip).
+    cb_wait_front(C::mean, 1);
+    cb_wait_front(C::rstd, 1);
+    pack_reconfig_data_format(out);
+    for (uint32_t i0 = 0; i0 < C::Kt; i0 += 3) {
+        const uint32_t n = C::Kt - i0 < 3 ? C::Kt - i0 : 3;
+        tile_regs_acquire();
+        reconfig_data_format_srca(C::rstd);
+        copy_tile_to_dst_init_short(C::rstd);
+        copy_tile(C::rstd, 0, 3);
+        reconfig_data_format(C::x, C::mean);
+        sub_bcast_cols_init_short(C::x, C::mean);
+        for (uint32_t j = 0; j < n; ++j) {
+            sub_tiles_bcast_cols(C::x, C::mean, i0 + j, 0, j);
+        }
+        mul_binary_tile_init();
+        for (uint32_t j = 0; j < n; ++j) {
+            mul_binary_tile(j, 3, j);
+        }
+        tile_regs_commit();
+        tile_regs_wait();
+        for (uint32_t j = 0; j < n; ++j) pack_tile(j, out);
+        tile_regs_release();
+    }
+    if constexpr (!KEEP_X) cb_pop_front(C::x, C::Kt);
+    cb_pop_front(C::mean, 1);
+    cb_pop_front(C::rstd, 1);
+    return;
+#endif
     if constexpr (KEEP_X) {
         row_stats<C, false>();
         cb_pop_front(C::mean, 1);

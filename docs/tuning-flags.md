@@ -1325,22 +1325,45 @@ passes (n=64 per arm, Rg KS d=0.2344 p=0.0600, delta +0.0162 A vs 0.6172 A seed 
 and 512 b4 CIFs pass parity (`rg_delta` -0.1609 A, zero outliers or non-finite coords). All promoted levers
 either live in `TRAIN_DROPS` or are gated by `not ops.taping()`, so training numerics do not move.
 
-Opt-in on Wormhole (default on Blackhole): RFD4's token track can merge its attention/transition gated-residual epilogues into the
-output matmuls (`tok_out_mm_gres`), fold the attention's `node_norm` into the preceding adaLN program
-(`tok_adaln_node_norm`), and run the transition's first matmul and SwiGLU gate in one pairwise `mm_gate` program
-(`tok_fc_mm_gate`). Together those drop 56 launches per trunk pass (10,080 per 180-pass call). On `qb1` at
+Default on for RFD4 on Wormhole (normal and `--fast`, `WH_NORMAL_LEVERS` / `WH_FAST_LEVERS`): `rfd4_pair_init` runs
+the single-pass on-card initial pair kernel with a static `PairPalette` table (eliminating the per-step host bin
+build, `z_init` fp32 write, and trunk-entry `_masked_copy` cast). It stays opt-in on Blackhole (-0.52% at 512 b16 l2)
+and is isolated from training via `TRAIN_DROPS` and `not ops.taping()`. On `.108` at 336 tokens batch 4 (1000 MHz
+median, three alternating single-chip ABBA pairs on chip 12), `design_s` drops from 53.7227 to 52.0260 s/batch
+(13.4307 to 13.0065 s/design, -0.4242 s/design, 1.0326x; wall 1.0310x; digests identical across all pairs). Multi-shape
+smokes pass with `declined=0` and `palette_fallback_to_proj=0` at 128 b8 (2.1848 s/design), 256 b4 (7.9945 s/design),
+512 b1 (34.1140 s/design), and 352 b4 normal (12.9153 s/design); 204/204 generated CIFs are finite (514,952 atoms).
+Official `n=32` binder grade passes: whole complex Rg KS d=0.0938 p=0.9995 (20.9758 vs 21.0567 A, inside seed floor,
+paired CA RMSD median 2.016 A vs 19.537 A floor, 32/32 under), binder chain B Rg KS d=0.1250 p=0.9680 (17.1207 vs
+17.1412 A, inside seed floor, paired CA RMSD median 2.231 A vs 18.012 A floor, 32/32 under), zero clash or bond
+outliers, zero non-finite coords, and 32/32 unique sequences per arm.
+
+Default on for RFD4 on Wormhole (normal and `--fast`, `WH_TOKBLOCK_LEVERS`): RFD4's token track merges its
+attention/transition gated-residual epilogues into the output matmuls (`tok_out_mm_gres`), folds the attention's
+`node_norm` into the preceding adaLN program (`tok_adaln_node_norm`), and runs the transition's first matmul and
+SwiGLU gate in one pairwise `mm_gate` program (`tok_fc_mm_gate`). Together those drop 56 launches per trunk pass
+(10,080 per 180-pass call). On Wormhole normal, `WH_T1_LEVERS` also enables `trimul_t1_gwrp4` (`T1_GATH_WR=2` +
+`T1_PAIR4=1`, bit-exact 36/36 design digests, -0.2767 s/design solo at 336 batch 4), and `outer_residual` enables
+`_OR_STATS_DEFAULTS` (`gran=12, wfl=True, acc4=True, fast_pj=True, stats_fast=4`) strictly on `OR_STATS=1` calls
+(`trimul_t1_stats`). `OR_STATS=0` calls (Blackhole `NORMAL_LEVERS` / `BH_NORMAL_LEVERS`) keep
+`gran=4, wfl=False, dst2=False, acc4=False, fast_pj=False, stats_fast=0` untouched. Explicit `TT_BIO_OR_*` env vars
+still override every field. On `.108` at 336 tokens batch 4 (1000 MHz median on every leg, three alternating
+single-chip ABBA pairs across chips 25 and 8), the combined Wormhole default flip cuts `design_s` from 57.560 to
+53.686 s/batch (14.3900 to 13.4214 s/design, -0.9686 s/design, 1.0722x; wall 1.0715x), with bit-exact cross-chip
+digests across chips 25 and 8. The combined 336 batch 4 binder grade passes (`n=32` per arm): whole complex Rg KS
+d=0.0938 p=0.9994 (21.0567 vs 21.0622 A, inside seed floor), binder chain B Rg KS d=0.1563 p=0.8351 (17.1412 vs
+17.1693 A, inside seed floor), zero clash or bond outliers, zero non-finite coords across 204 generated CIFs, and
+32/32 unique sequences per arm. Paired CA RMSD median is 2.203 A whole complex (vs 18.796 A seed floor, 32/32
+under) and 2.291 A binder chain B (vs 17.637 A seed floor, 32/32 under). All four promoted levers live in
+`TRAIN_DROPS`, and `trimul_t1_stats` is Wormhole-only, so R4T training is unchanged. On `qb1` at
 128 tokens batch 128 (`l64`, same-card ABBA against `TT_BIO_TOK_MIN_MM_BH=1`), wall throughput rises from
 1.07309 to 1.10229 designs/s (+2.72%, clock-scaled `design_s` at 1350 MHz 115.246 to 111.892 s, 1.0300x,
 AICLK 1325-1337 MHz median, 1300-1318 min). On `qb2` card 2 against `ship` (same-card ABBA, 128 batch 128
 `l64`, AICLK 1243-1250 MHz median, 1200-1206 min), `design_s` drops from 119.850 to 117.499 s (-2.351 s,
 1.0200x raw; clock-scaled at 1350 MHz 110.957 to 108.374 s, 1.0238x; unspiked wall throughput 1.05671 to
-1.07851 designs/s, +2.06%). All three official binder grades pass: BH 128 batch 16 n=64 against `ship`
+1.07851 designs/s, +2.06%). All three solo token-block binder grades also pass: BH 128 batch 16 n=64 against `ship`
 (Rg KS d=0.1406 p=0.5518, delta +0.0050 A), BH 128 batch 16 n=64 against `keepacc` (d=0.1406 p=0.5462,
-delta +0.0095 A), and WH 336 batch 4 n=32 against `tok_mm_wide` (d=0.1250 p=0.9679, delta -0.1599 A), with
-zero non-finite coords or missing chains on all three. On Wormhole (`.108`, 336 tokens batch 4, AICLK 1000 MHz,
-two-pair ABBA on top of `tok_mm_wide`), `design_s` drops from 14.7955 to 14.6456 s/design (-0.1499 s/design,
-1.0102x, cross-chip digests identical across chips 8 and 14). All three stay opt-in until `rfn-land` runs the
-multi-shape smoke and promotes them with the joint stack.
+delta +0.0095 A), and WH 336 batch 4 n=32 against `tok_mm_wide` (d=0.1250 p=0.9679, delta -0.1599 A).
 Opt-in on Wormhole, four designs a batch: RFD4's two widest token-track matmuls take a wider matmul block
 (`tok_mm_wide`, off by default). A block reads its own rows and columns from DRAM, so fewer and wider blocks move
 less data even when they leave cores idle, and the combined projection and the first feed-forward matmul move
