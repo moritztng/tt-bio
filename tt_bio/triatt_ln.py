@@ -63,8 +63,7 @@ HEAD_PITCH = {"wormhole": True, "blackhole": True}
 
 def head_pitch(MT) -> int:
     """Spare row tiles per head (0 or 1) the head-major outputs of an MT-row-tile pair get on this part."""
-    from .tenstorrent import is_wormhole
-    arch = "wormhole" if is_wormhole() else "blackhole"
+    arch = "wormhole" if _tt().is_wormhole() else "blackhole"
     return int(HEAD_PITCH[arch] and MT % DRAM_BANKS[arch] == 0)
 #: parts where the pair bias comes out head-major ([1, bc, S, S], the layout triatt_sdpa reads) instead of [S, S, bc],
 #: so the caller's permute goes. Compute transposes the bias tile (h rows, j columns) and the writer gathers
@@ -218,12 +217,23 @@ def _mcast_args(device, gx, gy):
             [ttnn.SemaphoreDescriptor(id=i, core_ranges=grid, initial_value=0) for i in (0, 1)])
 
 
+_TT = None
+
+
+def _tt():
+    global _TT
+    if _TT is None:
+        from . import tenstorrent as tt
+        _TT = tt
+    return _TT
+
+
 def _lcf(dev):
     lcf = ttnn.get_memory_view(dev, ttnn.BufferType.L1).largest_contiguous_bytes_free_per_bank
     return min(lcf) if isinstance(lcf, (list, tuple)) else lcf
 
 
-def _plan(kt, nw, tr, dev, ncores):
+def _plan(kt, nw, tr, dev, ncores, lcf=None):
     """(G, columns a group, TR units in c_7) for the fewest column groups whose CBs fit, or None.
 
     TR units are 16-row x^T units double-buffered (2) or not (1), 0 without TR. Against the L1
@@ -234,9 +244,9 @@ def _plan(kt, nw, tr, dev, ncores):
     A core's group is c % G and its rows c // G of an even split over the first ncores - ncores % G
     cores; the rest idle. Where `IDLE_CORES` is off G must divide the core count: Blackhole's 130 cores
     then skip 3 and 4, and OpenDDE v2's c_z 512 (w 65 tiles) plans at 5, reading x five times."""
-    from .tenstorrent import is_wormhole
-    lcf = _lcf(dev)
-    idle = IDLE_CORES["wormhole" if is_wormhole() else "blackhole"]
+    if lcf is None:
+        lcf = _lcf(dev)
+    idle = IDLE_CORES["wormhole" if _tt().is_wormhole() else "blackhole"]
     for g in (d for d in range(1, min(ncores, nw) + 1) if idle or ncores % d == 0):
         nwg = -(-nw // g)
         for nb in ((2, 1) if tr else (0,)):
@@ -249,10 +259,9 @@ def _share(g, tr, H, b8=True):
     """LN_SHARE applies: two column groups, plain read, head outputs, bfp8 q|k|v. With bf16 outputs the call is
     bound by its DRAM writes and sharing is slower (512 x c384: HiFi3 7.93 -> 8.72 ms, HiFi2 8.71 -> 9.12), with
     bfp8 it is not (HiFi3 8.02 -> 6.45, HiFi2 7.21 -> 5.66; lnsh3, .103, 1000 MHz)."""
-    from .tenstorrent import is_wormhole
     if tr or H <= 0:
         return False
-    return (LN_SHARE and g == 2 and b8) or (g >= 3 and LN_SHARE_WIDE["wormhole" if is_wormhole() else "blackhole"])
+    return (LN_SHARE and g == 2 and b8) or (g >= 3 and LN_SHARE_WIDE["wormhole" if _tt().is_wormhole() else "blackhole"])
 
 
 def _nq(nq):
@@ -293,8 +302,7 @@ def _build(x, w, ln_w, ln_b, outs, grid, ckc, eps, H, MT, tr, g, nw, cols=None, 
     # TR and HM walk rows in 16-row units (2 per row-tile pair (bt, jt)) and split them every SPLIT rows, the rest
     # splits row tiles. Core c is in column group c % g, and every group splits the same rows.
     units = tr or hm
-    from .tenstorrent import is_wormhole
-    fine = FINE_SPLIT["wormhole" if is_wormhole() else "blackhole"]
+    fine = FINE_SPLIT["wormhole" if _tt().is_wormhole() else "blackhole"]
     l1_bias = bool(hm) and not tr and outs[-1].memory_config().buffer_type == ttnn.BufferType.L1
     split = (unit_split(m, gx * gy // g, fine, l1_bias) if units else split_rows(m, gx * gy // g)) + [(0, 0)] * (g - 1)   # idle
     nq = max(q for _, q, _ in cols) if cols else 0
@@ -376,8 +384,8 @@ def ln_qkvgb_heads(x, ln_w, ln_b, w, ckc, n_heads, head_dim, bias_channels, grid
     `x` is the raw [B, S, K] pair (square and whole tiles with `transposed`), `w` the [K, 4c + 32]
     qkvgb weight of `qkvgb_heads`, `ckc` a (fidelity, approx, fp32_acc, full_sync) tuple as
     `trimul_tail` takes it."""
-    from .tenstorrent import is_wormhole, lever
-    if not lever("triatt_ln"):
+    tt = _tt()
+    if not tt.lever("triatt_ln"):
         return None
     why = _check(x, w, ln_w, ln_b, ckc)
     if why:
@@ -390,30 +398,31 @@ def ln_qkvgb_heads(x, ln_w, ln_b, w, ckc, n_heads, head_dim, bias_channels, grid
     H, MT = c // TILE, pad[-2] // TILE
     if transposed and (not TR or shp[0] != shp[1] or shp[0] % TILE):
         return _reject("tr_shape", x)
-    plan = _plan(K // TILE, int(w.padded_shape[-1]) // TILE, transposed, x.device(), grid[0] * grid[1])
-    if plan is not None and transposed and plan[0] > TR_GROUPS["wormhole" if is_wormhole() else "blackhole"]:
+    dev = x.device()
+    lcf = _lcf(dev)
+    arch = "wormhole" if tt.is_wormhole() else "blackhole"
+    plan = _plan(K // TILE, int(w.padded_shape[-1]) // TILE, transposed, dev, grid[0] * grid[1], lcf=lcf)
+    if plan is not None and transposed and plan[0] > TR_GROUPS[arch]:
         # Each group would gather x^T in 1 KB pieces on its own: 13.99 ms against 13.62 for transpose,
         # norm and project (OpenDDE S512, Wormhole HiFi4, 1000 MHz). The caller transposes and comes
         # back without `transposed`, which beats both.
         return _reject("tr_groups", x)
     if plan is None:
         return _reject(f"l1:kt{K // TILE}:nw{int(w.padded_shape[-1]) // TILE}:tr{int(transposed)}", x)
-    dev = x.device()
     # bfp8 q, k, v: each group's bfp8 run must start its row and end on a DST block (b8_cols)
-    gate = lever("triatt_ln_b8g")   # the gate too: gated_out_proj reads a bfp8 g
-    cols = b8_cols(plan[0], plan[1], H, gate) if lever("triatt_ln_b8") else None
+    gate = tt.lever("triatt_ln_b8g")   # the gate too: gated_out_proj reads a bfp8 g
+    cols = b8_cols(plan[0], plan[1], H, gate) if tt.lever("triatt_ln_b8") else None
     if cols and plan[0] > 1:
         # c_2 and c_4 against the bf16 c_2 that _plan priced
         c2, c4 = _cb_tiles(cols, plan[1])
         extra = (c2 - OUT_ROWS * plan[1]) * MG.tile_bytes(ttnn.bfloat8_b) + c4 * MG.tile_bytes(ttnn.bfloat16)
-        if _cb_bytes(K // TILE, plan[1], plan[2], _share(plan[0], transposed, H)) + extra > _lcf(x.device()):
+        if _cb_bytes(K // TILE, plan[1], plan[2], _share(plan[0], transposed, H)) + extra > lcf:
             cols = None
     nq = (4 if gate else 3) * H if cols else 0
     STATS[2] += bool(nq)
     eff_l1 = l1_outs if L1_OUTS is None else L1_OUTS
     l1_set = set()
     if eff_l1 and shp[0] <= 512 and shp[1] <= 512 and nq >= 3 * H:
-        lcf = _lcf(dev)
         if lcf >= 1_300_000:
             cand = set(eff_l1)
             cores = max(1, grid[0] * grid[1])
@@ -430,30 +439,43 @@ def ln_qkvgb_heads(x, ln_w, ln_b, w, ckc, n_heads, head_dim, bias_channels, grid
     hp = 0 if (L1_NO_HP and (l1_set & {"q", "k", "v", "g"})) else (head_pitch(MT) if pitch and shp[1] == MT * TILE else 0)
     STATS[3] += hp
     names = ("q", "k", "v", "g")
-    hd = lambda dt, nm: ttnn.allocate_tensor_on_device(  # noqa: E731
-        ttnn.Shape([shp[0], n_heads, shp[1] + TILE * hp, head_dim]), dt, ttnn.TILE_LAYOUT, dev,
-        ttnn.L1_MEMORY_CONFIG if nm in l1_set else ttnn.DRAM_MEMORY_CONFIG)
-    outs = [hd(ttnn.bfloat8_b if nq > i * H else ttnn.bfloat16, names[i]) for i in range(4)]   # q, k, v, g
-    hm = bias_channels if (bias_heads and BIAS_HEADS["wormhole" if is_wormhole() else "blackhole"]
+    _l1_bt, _dr_bt = ttnn.BufferType.L1, ttnn.BufferType.DRAM
+    out_bts = []
+    outs = []
+    for i in range(4):
+        in_l1 = names[i] in l1_set
+        out_bts.append(_l1_bt if in_l1 else _dr_bt)
+        outs.append(ttnn.allocate_tensor_on_device(
+            ttnn.Shape([shp[0], n_heads, shp[1] + TILE * hp, head_dim]),
+            ttnn.bfloat8_b if nq > i * H else ttnn.bfloat16, ttnn.TILE_LAYOUT, dev,
+            ttnn.L1_MEMORY_CONFIG if in_l1 else ttnn.DRAM_MEMORY_CONFIG))
+    hm = bias_channels if (bias_heads and BIAS_HEADS[arch]
                            and shp[0] == shp[1] and shp[0] % TILE == 0) else 0
+    lcf_after = _lcf(dev) if l1_set else lcf
     if hm and _cb_bytes(K // TILE, plan[1], plan[2], _share(plan[0], transposed, H, bool(nq))) \
-            + (hm + 1) * MG.tile_bytes(ttnn.bfloat16) > _lcf(dev):
+            + (hm + 1) * MG.tile_bytes(ttnn.bfloat16) > lcf_after:
         hm = 0
     STATS[4] += bool(hm)
+    b_l1 = "b" in l1_set
+    out_bts.append(_l1_bt if b_l1 else _dr_bt)
     bshape = [1, bias_channels, shp[0], shp[1]] if hm else [shp[0], shp[1], bias_channels]
     outs.append(ttnn.allocate_tensor_on_device(
         ttnn.Shape(bshape), ttnn.bfloat16, ttnn.TILE_LAYOUT, dev,
-        ttnn.L1_MEMORY_CONFIG if "b" in l1_set else ttnn.DRAM_MEMORY_CONFIG))
-    return _launch(x, w, ln_w, ln_b, outs, grid, ckc, eps, H, MT, bias_channels, plan, cols, hm)
+        ttnn.L1_MEMORY_CONFIG if b_l1 else ttnn.DRAM_MEMORY_CONFIG))
+    return _launch(x, w, ln_w, ln_b, outs, grid, ckc, eps, H, MT, bias_channels, plan, cols, hm,
+                   dev=dev, arch=arch, lcf=lcf_after, out_bts=tuple(out_bts))
 
 
 def _hp(outs, H, MT):
     return int(bool(H) and int(outs[0].padded_shape[2]) == (MT + 1) * TILE)
 
 
-def _launch(x, w, ln_w, ln_b, outs, grid, ckc, eps, H, MT, tag, plan, cols=None, hm=0):
-    from .tenstorrent import is_wormhole
-    arch = "wormhole" if is_wormhole() else "blackhole"
+def _launch(x, w, ln_w, ln_b, outs, grid, ckc, eps, H, MT, tag, plan, cols=None, hm=0,
+            dev=None, arch=None, lcf=None, out_bts=None):
+    if dev is None:
+        dev = x.device()
+    if arch is None:
+        arch = "wormhole" if _tt().is_wormhole() else "blackhole"
     g, nw, tr = plan
     lns = _share(g, tr, H, bool(cols))
     kt = int(x.shape[-1]) // TILE
@@ -461,10 +483,11 @@ def _launch(x, w, ln_w, ln_b, outs, grid, ckc, eps, H, MT, tag, plan, cols=None,
     mb = req_mb if (req_mb > 1 and not lns and tr != 1) else 1
     if mb > 1:
         extra_hm = (hm + mb) * MG.tile_bytes(ttnn.bfloat16) if hm else 0
-        try:
-            lcf = _lcf(x.device())
-        except TypeError:
-            lcf = None
+        if lcf is None:
+            try:
+                lcf = _lcf(dev)
+            except TypeError:
+                lcf = None
         if lcf is not None and _cb_bytes(kt, nw, tr, lns, mb) + extra_hm > lcf:
             mb = 1
     req_mcast = AUTO_W_MCAST[arch] if W_MCAST is None else bool(W_MCAST)
@@ -473,23 +496,27 @@ def _launch(x, w, ln_w, ln_b, outs, grid, ckc, eps, H, MT, tag, plan, cols=None,
     bg_cpu = AUTO_BG_CPU[arch] if BG_CPU is None else bool(BG_CPU)
     # x's buffer type is in the reader's compile-time args (TensorAccessorArgs): an L1 pair (the ending
     # block's transpose) must not reuse a DRAM pair's program. Same for each output's buffer type.
-    key = (x.device().id(), str(x.memory_config().buffer_type),
-           tuple(str(o.memory_config().buffer_type) for o in outs),
-           tuple(int(d) for d in x.padded_shape), tuple(int(d) for d in w.padded_shape), H, tag,
-           tuple(grid), tuple(str(a) for a in ckc), float(eps), plan, ABL, STAGGER, LN_BLK, OUT_ROWS, SPLIT,
+    if out_bts is None:
+        out_bts = tuple(o.memory_config().buffer_type for o in outs)
+    key = (dev.id(), x.memory_config().buffer_type, out_bts,
+           str(x.padded_shape), str(w.padded_shape), H, tag,
+           tuple(grid), ckc, float(eps), plan, ABL, STAGGER, LN_BLK, OUT_ROWS, SPLIT,
            tuple(FINE_SPLIT.values()), RB, LN_SHARE, tuple(LN_SHARE_WIDE.values()), tuple(cols or ()),
            _hp(outs, H, MT), hm, r_pace, bg_cpu, mb, BBLK if mb > 1 else 0, mcast)
     entry = _CACHE.get(key)
     if entry is None:
         entry = _CACHE[key] = _build(x, w, ln_w, ln_b, outs, grid, ckc, eps, H, MT, tr, g, nw,
                                      cols, hm, mb, mcast, r_pace, bg_cpu)
-    reader, writer, _ = entry["kernels"]
-    reader.common_runtime_args = [x.buffer_address(), w.buffer_address(), ln_w.buffer_address(),
-                                  ln_b.buffer_address()] + entry.get("mc", [])
-    writer.common_runtime_args = [o.buffer_address() for o in outs]
-    pd = ttnn.ProgramDescriptor(kernels=entry["kernels"], semaphores=entry["sems"], cbs=entry["cbs"])
+    addrs = (x.buffer_address(), w.buffer_address(), ln_w.buffer_address(), ln_b.buffer_address(),
+             *(o.buffer_address() for o in outs))
+    mpd = MG.bound_mpd(entry, dev, addrs)
+    if mpd is None:
+        pd, pks = MG.descriptor(entry)
+        pks[0].common_runtime_args = [addrs[0], addrs[1], addrs[2], addrs[3]] + entry.get("mc", [])
+        pks[1].common_runtime_args = list(addrs[4:])
+        mpd = MG.remember_bound_mpd(entry, dev, addrs, pd)
     try:
-        ttnn.generic_op([x, w, ln_w, ln_b] + outs, pd)
+        ttnn.generic_op([x, w, ln_w, ln_b] + outs, mpd)
     except RuntimeError as exc:
         # `_plan` priced the CBs against the largest free L1 block. Where that block is a hole above a live
         # buffer (an L1 pair) rather than the bottom region the CBs take, the launch refuses: decline.
@@ -508,8 +535,7 @@ def ln_proj(x, ln_w, ln_b, w, ckc, grid, eps=1e-5):
     """`layer_norm(x) @ w` in one kernel for a narrow `w` ([K, n], n <= 2 tiles), or None (nothing
     allocated). The pair-bias projections (lever `apb_ln`) read the whole normed pair to write one
     tile of width; here the normed tile never leaves L1. `x` [B, S, K] bf16 TILE DRAM, out [B, S, n]."""
-    from .tenstorrent import lever
-    if not lever("apb_ln"):
+    if not _tt().lever("apb_ln"):
         return None
     why = _check(x, w, ln_w, ln_b, ckc)
     if why:

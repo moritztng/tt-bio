@@ -114,3 +114,34 @@ def test_books_reads_the_gated_trees_flock_first():
     assert gf.books(before) is False
     if added:
         assert gf.books(added[-1]) is True
+
+
+def test_a_long_leg_renews_its_booking_before_expiry_and_frees_it_on_exit(tmp_path):
+    """qb1 12-20: release:spd_qb1_card0 booked 894 s and ran past 40 min, vanishing from book.py list."""
+    lock = tmp_path / "spd_qbX_card0.lock"
+    lock.touch()
+    env = {**_env(tmp_path), "FLOCK_FIRST_RENEW_LEAD": "10", "FLOCK_FIRST_RENEW_SPAN": "30"}
+    leg = subprocess.Popen(["bash", str(FF), "--book", str(BOOK), "3", str(lock),
+                            "sleep", "5"], env=env)
+    initial_end = None
+    for _ in range(25):
+        rows = [r for r in _rows(tmp_path) if r[2].startswith("release:spd_qbX_card0:")]
+        if rows:
+            initial_end = int(rows[0][1])
+            break
+        time.sleep(0.1)
+    assert initial_end is not None
+    renewed_end = None
+    for _ in range(40):
+        rows = [r for r in _rows(tmp_path) if r[2].startswith("release:spd_qbX_card0:")]
+        if rows and int(rows[0][1]) > initial_end:
+            renewed_end = int(rows[0][1])
+            break
+        time.sleep(0.1)
+    assert renewed_end is not None and renewed_end > initial_end
+    assert leg.wait(20) == 0
+    for _ in range(50):
+        if not _rows(tmp_path):
+            break
+        time.sleep(0.2)
+    assert _rows(tmp_path) == []

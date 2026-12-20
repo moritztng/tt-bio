@@ -61,6 +61,26 @@ from .envflags import env_flag, env_int
 # was reachable from nothing and was deleted.
 KERNEL_DIR = Path(__file__).resolve().parent / "kernels" / "triatt_sdpa"
 
+_TT_MOD = None
+_OPS_MOD = None
+
+
+def _tt():
+    global _TT_MOD
+    if _TT_MOD is None:
+        from . import tenstorrent as _m
+        _TT_MOD = _m
+    return _TT_MOD
+
+
+def _ops():
+    global _OPS_MOD
+    if _OPS_MOD is None:
+        from . import ops as _m
+        _OPS_MOD = _m
+    return _OPS_MOD
+
+
 # (calls served, calls declined)
 STATS = [0, 0]
 REJECTS: dict = {}
@@ -234,7 +254,7 @@ _STREAM_PACK_MIN_KT = 10
 
 
 def pack_grid() -> bool:
-    from .tenstorrent import lever
+    lever = _tt().lever
     return bool(_PACK_GRID or lever("triatt_pack_grid"))
 
 
@@ -270,7 +290,7 @@ _CKC_LOFI = (ttnn.MathFidelity.LoFi, True, False, False)
 
 
 def _ckc(ckc_default):
-    from .tenstorrent import triatt_lofi_on
+    triatt_lofi_on = _tt().triatt_lofi_on
     return ckc_default or _CKC_OVERRIDE or (_CKC_LOFI if triatt_lofi_on() else _CKC_DEFAULT)
 
 
@@ -365,7 +385,7 @@ def fused_pairs(seq: int, heads: int, head_dim: int, cores: int, mask_dtype=None
     the Wormhole reference grid's first k chunk lead (see `REF_CORES_WH`), the rest follow in cost order.
     `arch` picks `LARGE_S_COST_WEIGHTS` above the q-split cap; unnamed keeps the unit weights.
     """
-    from .tenstorrent import lever
+    lever = _tt().lever
     w = LARGE_S_COST_WEIGHTS.get(arch, (1, 1)) if seq > _Q_SPLIT_MAX_S else (1, 1)
     return _fused_pairs(seq, heads, head_dim, cores, mask_dtype, padded, batch, padded and lever("triatt_q10"), w)
 
@@ -644,7 +664,7 @@ def _out_dtype(q):
     # out-projection downstream stays on its fused tail (it reads bf16 o and g only). The narrowing
     # it skips is one pack-stage rounding (see `fast_dtypes_ok`'s `dest`); sb8b, chip 4, 1000 MHz,
     # PV2 512: 5.81 ms bf16-destination against 5.86 bfp8 and 6.01 all-bf16.
-    from .tenstorrent import lever
+    lever = _tt().lever
     if q.dtype == ttnn.bfloat8_b and lever("triatt_ln_b8"):
         return ttnn.bfloat16
     return q.dtype
@@ -689,7 +709,7 @@ def sdpa(q, k, v, bias, scale, q_chunk, k_chunk, ckc_default=None, kv_buffer_fac
     more cores than the grid has. Each core still holds one head and one q chunk, as the hoisted fill needs.
     """
     SG.Q_BUFFER_FLOOR = 2 if _Q_BUF2 else 1   # read by SG.plan, for the L1 fit check and the build alike
-    from . import ops
+    ops = _ops()
     if ops.taping():
         return None   # generic_op has no backward; the stock fused SDPA verb is taped
 
@@ -714,7 +734,8 @@ def sdpa(q, k, v, bias, scale, q_chunk, k_chunk, ckc_default=None, kv_buffer_fac
                 or mc.memory_layout != ttnn.TensorMemoryLayout.INTERLEAVED):
             return _reject("memory_config", shape)
 
-    from .tenstorrent import COMPUTE_GRID_MAIN, _SDPA_Q_CHUNK_OVER_L1, is_wormhole
+    _ttm = _tt()
+    COMPUTE_GRID_MAIN, _SDPA_Q_CHUNK_OVER_L1, is_wormhole = _ttm.COMPUTE_GRID_MAIN, _ttm._SDPA_Q_CHUNK_OVER_L1, _ttm.is_wormhole
     grid = tuple(COMPUTE_GRID_MAIN)
     l1_key = (shape[2], shape[2] if rows is not None else int(k.shape[2]), q_chunk, q.dtype)
     # `_PM_OVER_L1` is keyed on the FULL config, not on `l1_key`. This kernel's L1 cost moves with
@@ -817,7 +838,7 @@ def sdpa(q, k, v, bias, scale, q_chunk, k_chunk, ckc_default=None, kv_buffer_fac
         if gate_arg is None:
             drop()
             return _gate_reject("l1_budget", shape)
-    from .tenstorrent import lever
+    lever = _tt().lever
     streaming_mode = int(_STREAMING) or (8 if lever("triatt_stream") else 0)
     use_streaming = (
         bool(streaming_mode)
@@ -901,7 +922,7 @@ def sdpa_fused_qkv(x, w, bias, scale, n_heads, head_dim, q_chunk, k_chunk, ckc_d
     the attention output `[B, n_heads, S, head_dim]`; the caller still owns the gate and the output
     projection.
     """
-    from . import ops
+    ops = _ops()
     if ops.taping():
         return None   # generic_op has no backward; the composed path runs instead
 
@@ -927,7 +948,7 @@ def sdpa_fused_qkv(x, w, bias, scale, n_heads, head_dim, q_chunk, k_chunk, ckc_d
                 or mc.memory_layout != ttnn.TensorMemoryLayout.INTERLEAVED):
             return _fuse_reject("memory_config", shape)
 
-    from .tenstorrent import COMPUTE_GRID_MAIN
+    COMPUTE_GRID_MAIN = _tt().COMPUTE_GRID_MAIN
     grid = tuple(COMPUTE_GRID_MAIN)
     cores = grid[0] * grid[1]
     if cores // n_heads < 1:

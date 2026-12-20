@@ -88,9 +88,7 @@ static_assert(!(T1WSTREAM && T1_LN_NO_GB), "T1WSTREAM sends gamma/beta, T1_LN_NO
 #if T1MCAST
 #include "../common/weight_mcast.hpp"
 #endif
-#if T1SPLIT
 #include "gather.hpp"
-#endif
 #include "ttnn/kernel/dataflow/generate_reduce_scaler.hpp"
 
 void kernel_main() {
