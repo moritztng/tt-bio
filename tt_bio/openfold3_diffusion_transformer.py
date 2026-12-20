@@ -915,7 +915,7 @@ class OF3DiffusionTransformer(Module):
         """Chunked L1 conditioning plan `(g, pc_scb, pc_g, mt)` for Blackhole `dit_cond_l1`,
         avoiding the 3x151 MB DRAM hoist round-trips per step (bit-exact to DRAM hoist)."""
         blk0 = self.blocks[0]
-        if (self._hoist_raw is None or not l1 or blk0._wormhole or blk0._act_dtype != ttnn.bfloat16
+        if (self._hoist_raw is None or (not l1 and not _T.lever("of3_cond_dram")) or blk0._wormhole or blk0._act_dtype != ttnn.bfloat16
                 or not (_T.lever("dit_cond_l1") and _T.lever("dit_sig_cons")
                         and _T.lever("dit_gres_96") and _T.lever("dit_fc12g_b2a_96"))):
             return None
