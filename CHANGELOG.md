@@ -29,12 +29,53 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
   every other model and RFD4 training are unchanged.
 
 ### Changed
+- **RFD4-Proteina on Wormhole promotes `trimul_t1_gwrp4`, S3 token-block levers, and `OR_STATS=1` `outer_residual`
+  defaults** (`rfd4.trunk.WH_T1_LEVERS`, `WH_TOKBLOCK_LEVERS`, `outer_residual._OR_STATS_DEFAULTS`). Enables
+  `trimul_t1_gwrp4`, `tok_out_mm_gres`, `tok_adaln_node_norm`, and `tok_fc_mm_gate` in Wormhole normal and `--fast`
+  modes, and sets `gran=12, wfl=True, acc4=True, fast_pj=True, stats_fast=4` strictly for `OR_STATS=1` calls
+  (`trimul_t1_stats`). `OR_STATS=0` calls (Blackhole and Wormhole `--fast`) stay unchanged, and explicit
+  outer-residual env overrides still take precedence. On `.108` at 336 tokens batch 4 (1000 MHz median, three alternating
+  single-chip ABBA pairs across chips 25 and 8), `design_s` drops from 57.560 to 53.686 s/batch (14.3900 to
+  13.4214 s/design, -0.9686 s/design, 1.0722x; wall 1.0715x; cross-chip digests bit-exact). Combined binder grade
+  passes (`n=32` per arm): whole complex Rg KS d=0.0938 p=0.9994 (21.0567 vs 21.0622 A), binder chain B Rg KS
+  d=0.1563 p=0.8351 (17.1412 vs 17.1693 A), zero clash/bond outliers, zero non-finite coords across 204 generated
+  CIFs, and 32/32 unique sequences per arm. Paired CA RMSD median is 2.203 A whole complex (vs 18.796 A floor,
+  32/32 under) and 2.291 A binder chain B (vs 17.637 A floor, 32/32 under). All four levers live in `TRAIN_DROPS`
+  and `trimul_t1_stats` is Wormhole-only, so R4T training is unchanged.
+  ([details](docs/tuning-flags.md#tt_bio_levers)).
+- **RFD4-Proteina on Blackhole promotes 16 graded levers to default normal and `--fast` modes**
+  (`rfd4.trunk.BH_NORMAL_LEVERS`, `BH_FAST_LEVERS`): `pair_block_lofi`, `trimul_t2pk`, `trimul_t2_psig`,
+  `trimul_ln_fused`, `trimul_t1b8_near`, `trimul_t1_lofi`, `tok_exact_clean`, `tok_cond_bcast`,
+  `tok_qkvg_packed`, `tok_attn_mask_fused`, `tok_rms_adaln_packed`, `tok_min_mm_f16`, `tok_mm2d`,
+  `tok_out_mm_gres`, `tok_adaln_node_norm`, and `tok_fc_mm_gate`. `tok_min_mm` stays off on Blackhole, and
+  `trimul_t1_stats`, `trimul_t1_fgmask`, and `mask_at_mix_z8` stay Wormhole-only. On `qb2` (`p300c-dev`),
+  counterbalanced ABBA runs gain 1.3513x at 128 b128 (0.77563 to 1.04809 designs/s, AICLK 1206-1225 MHz,
+  G2 1.799x raw / 2.013x @1350 vs B200 `bionemo-ir==0.3.0`), 1.3055x at 256 b32 (0.22207 to 0.28990 designs/s,
+  AICLK 1231-1256 MHz, G2 1.917x raw / 2.084x @1350), and 1.2843x at 512 b4 (0.05633 to 0.07234 designs/s,
+  AICLK 1212-1243 MHz, G2 1.966x raw / 2.166x @1350 vs b4). Combined binder grade at 128 b16 (n=64) passes
+  (Rg KS d=0.2344 p=0.0600, +0.0162 A vs 0.6172 A floor, 0 non-finite), 352 normal matches `--fast` digest,
+  and 512 b4 CIFs pass (`rg_delta` -0.1609 A, 0 outliers/non-finite). Training numerics are unchanged
+  (`TRAIN_DROPS` and `not ops.taping()`). Wormhole defaults are unchanged.
+  ([details](docs/tuning-flags.md#tt_bio_levers)).
 - **Boltz-2 is faster on Blackhole.** The MSA module's outer product mean no longer writes its full pair-sized
   intermediate to DRAM, and the atom transformer runs each layer as 3 programs instead of 19 (`opm_fused`,
   `atom_dit_fuse`, normal and `--fast`). A 512-token fold on a p150a takes 4.63 s instead of 4.79 at 1350 MHz.
   Accuracy holds on the normal grade (CA-lDDT -0.0006, docking 24 of 44 both ways); results are not bit-identical
   to the previous release. `TT_BIO_LEVERS=-opm_fused,-atom_dit_fuse` turns them off
   ([details](docs/tuning-flags.md#tt_bio_levers)).
+- **Boltz-2 TriMul fuses `norm_in` and the T1 output gate on Blackhole** (`trimul_t1_fgate`, `trimul_t1_fgmask`,
+  `trimul_ln_fused`, normal and `--fast`). Cuts 0.098 s per 512-token fold (4/4 quads, 8/8 pairs negative,
+  balanced -0.0975 +- 0.0220 s at AICLK 1265/1271.5 MHz; module -157 ms/fold). Accuracy passes both 44-fold
+  normal grades: cropped-512 (DockQ +0.0003, CA-lDDT -0.0003, TM -0.0021, docking 24/44 both ways) and uncropped
+  11-set (TM +0.0020 [+0.0000, +0.0038], CA-lDDT +0.0002, DockQ -0.0014, docking 24/44 both ways, reproducible
+  subset 0.368 A); `trimul_t1_lut2z` stays off. `TT_BIO_LEVERS=-trimul_t1_fgate,-trimul_t1_fgmask,-trimul_ln_fused`
+  turns them off ([details](docs/tuning-flags.md#tt_bio_levers)).
+- **Boltz-2 token-DiT fuses `qkv` and `gate_proj` on Blackhole** (`dit_qkvg_104`, normal and `--fast`).
+  Replaces two separate matmuls with one zero-RTA 104-core kernel (`cb_ones @ cb_bias_b8` bias inside fp32 DST,
+  24 fewer programs/step, -6.35 us/call at 1350 MHz). Accuracy passes the 44-fold cropped-512 normal grade
+  (DockQ +0.0053, lrmsd -0.7205, CA-lDDT +0.0002, TM -0.0046 [-0.0112, +0.0014], pose 0.738 A median vs
+  2.132 A floor, reproducible subset 0.203 A, docking 24/44 both ways); `dit_cond_b8_lofi` stays off.
+  `TT_BIO_LEVERS=-dit_qkvg_104` turns it off ([details](docs/tuning-flags.md#tt_bio_levers)).
 - **Boltz-2 token-DiT FFN transition uses FPU multiply on Blackhole at 481-512 tokens** (`dit_fc12g_fpu`,
   normal and `--fast`). Replaces exact-partials emulation in `fc12g_b2a_8x12` (24x/step), cutting 0.10-0.11 s
   per 512-token fold (8/8 quads negative, AICLK 1296.5-1309 MHz; 0.265 s warm median across the 512-crop grade).

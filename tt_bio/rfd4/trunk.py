@@ -1879,6 +1879,22 @@ NORMAL_LEVERS = frozenset({"trimul_t1", "pair_mm", "pair_mm_tr", "transition_b8"
 #: (state/rfn/GRADE2.md 14).
 #: `--fast` on Blackhole runs the same set: its two extra levers were graded into the default (bet 23).
 FAST_LEVERS = NORMAL_LEVERS
+#: Blackhole default promotion (rfn-bh-promote, state/rfn/BH-PROMOTE.md): the 16 already-landed levers that
+#: passed Blackhole binder grades in `rfn-bh-land` (V6 `ship`: Grade 5 n=64 p=0.8381) and `rfn-tokblock` (S3:
+#: n=64 p=0.5518 vs `ship`). `tok_min_mm` stays OFF on Blackhole per D-rfn-263; `trimul_t1_stats` and
+#: `trimul_t1_fgmask` stay Wormhole-only (regressed on Blackhole). `NORMAL_LEVERS` remains the arch-neutral
+#: base set so Wormhole (`WH_NORMAL_LEVERS`, `WH_FAST_LEVERS`) and `test_rfd4_trunk_parity.py` do not drift.
+BH_TOKEN_LEVERS = frozenset({
+    "tok_exact_clean", "tok_cond_bcast", "tok_qkvg_packed", "tok_attn_mask_fused",
+    "tok_rms_adaln_packed", "tok_min_mm_f16", "tok_mm2d",
+    "tok_out_mm_gres", "tok_adaln_node_norm", "tok_fc_mm_gate",
+})
+BH_PROMOTE_LEVERS = frozenset({
+    "pair_block_lofi", "trimul_t2pk", "trimul_t2_psig", "trimul_ln_fused",
+    "trimul_t1b8_near", "trimul_t1_lofi",
+}) | BH_TOKEN_LEVERS
+BH_NORMAL_LEVERS = NORMAL_LEVERS | BH_PROMOTE_LEVERS
+BH_FAST_LEVERS = BH_NORMAL_LEVERS
 #: The Wormhole token track (rfn-wh-token, state/rfn/WH-TOKEN2.md). Five levers that leave every step, recycle and
 #: trunk pass the model does alone and cut what the token track spends around them. Tracing the step is not one of
 #: them: host dispatch enqueues the ~3,568 ops of a depth-3 trunk call in 77-81 ms behind 381-1259 ms of device
@@ -1917,7 +1933,15 @@ WH_TOKEN_LEVERS = frozenset({"tok_exact_clean", "tok_qkvg_packed", "tok_attn_mas
 #: is better than base (0.0130) because the fold happens in float64. `trimul_t1_wpair` (`T1_WPAIR=2`) replaces T1's
 #: gather staging buffers with a pair-combined mantissa hold (gated by the L1 budget so `bfp8` 336/352 runs it and
 #: `bf16` falls back): 336 b4 -0.440 s a design (1.030x, same-chip ABBA, 28/28 design digests bit-identical).
-WH_T1_LEVERS = frozenset({"trimul_t1_lofi", "t1_ln_nogb", "trimul_t1_xn8", "trimul_t1_wpair"})
+#: `trimul_t1_gwrp4` (`T1_GATH_WR=2` + `T1_PAIR4=1`, rfn-wh-t1rw, state/rfn/WH-T1RW.md): 336 b4 -0.2767 s a design
+#: (1.0196x, AICLK 1000 MHz, 4/4 same-chip pairs, 36/36 design digests bit-identical).
+WH_T1_LEVERS = frozenset({"trimul_t1_lofi", "t1_ln_nogb", "trimul_t1_xn8", "trimul_t1_wpair", "trimul_t1_gwrp4"})
+#: Token-block fusion stack (S3, rfn-tokblock, state/rfn/TOKBLOCK.md): merges gated-residual epilogues into the
+#: attention/transition output matmuls (`tok_out_mm_gres`), folds `node_norm` into the preceding adaLN program
+#: (`tok_adaln_node_norm`), and fuses the transition's first matmul with the SwiGLU gate (`tok_fc_mm_gate`).
+#: WH 336 b4 -0.1499 s a design (1.0102x, AICLK 1000 MHz, cross-chip digests identical, n=32 binder grade PASS).
+#: Dropped in R4T training via `TRAIN_DROPS`.
+WH_TOKBLOCK_LEVERS = frozenset({"tok_out_mm_gres", "tok_adaln_node_norm", "tok_fc_mm_gate"})
 #: Wormhole `--fast` adds `mask_at_mix_z8` and leaves `pair_bias_fuse` out (ungraded under Wormhole `--fast`). At the gapboard shape (336 tokens in the 352 bucket, thinking_medium, b1)
 #: it is -1.31 / -1.46 s on a 28.56 s design (-4.9 %), WH paired A/B on one Galaxy chip at AICLK 1000, two rounds of
 #: 6 per arm. Grade at that shape, 12 paired seeds: designed-chain CA RMSD median 6.73 A against a 28.51 A seed floor,
@@ -1935,7 +1959,7 @@ WH_T1_LEVERS = frozenset({"trimul_t1_lofi", "t1_ln_nogb", "trimul_t1_xn8", "trim
 #: the pair stream differs (state/rfn/WH-T1.md, state/rfn/wht1/fast4_timing.json).
 WH_FAST_LEVERS = ((NORMAL_LEVERS - {"pair_bias_fuse"})
                   | {"mask_at_mix_z8", "pair_block_lofi", "trimul_t2pk", "trimul_ln_fused"}
-                  | WH_TOKEN_LEVERS | WH_T1_LEVERS)
+                  | WH_TOKEN_LEVERS | WH_T1_LEVERS | WH_TOKBLOCK_LEVERS)
 #: Wormhole normal adds `trimul_t1_stats`: outer_residual writes the LayerNorm row mean and
 #: rstd of the z it emits, so the outgoing triangle multiplication's T1 skips its own reduction. `pair_bias_fuse`
 #: (also in `NORMAL_LEVERS` for Blackhole, 64 B rows via `WS_PB_PAIR`): the pair transition also computes the next
@@ -1979,7 +2003,7 @@ WH_FAST_LEVERS = ((NORMAL_LEVERS - {"pair_bias_fuse"})
 #: `WH_T1_LEVERS` is the T1 stack above (-0.362 s a design at 336 b4, n=32 grade PASS, state/rfn/WH-T1.md).
 WH_NORMAL_LEVERS = (NORMAL_LEVERS | {"trimul_t1_stats", "trimul_t1_fgmask", "trimul_t2_psig", "trimul_t1b8_near",
                                      "pair_block_lofi", "trimul_t2pk", "trimul_ln_fused", "mask_at_mix_z8"}
-                    | WH_TOKEN_LEVERS | WH_T1_LEVERS)
+                    | WH_TOKEN_LEVERS | WH_T1_LEVERS | WH_TOKBLOCK_LEVERS)
 
 
 #: Levers training leaves out (D43, state/r4t/rows/perf.md): every lever that serves at crop 256. With all on, the
@@ -1992,7 +2016,11 @@ RECYCLE_SERVE = ""
 
 TRAIN_DROPS = frozenset({"dit_sigf32", "pair_bf16z", "tok_recycle_mm", "tok_w8", "transition_b8",
                          "pair_block_fast", "pair_block_lofi", "pair_block_lofi_h2",
-                         "trimul_t1_lofi", "t1_ln_nogb", "trimul_t1_xn8", "trimul_t1_wpair", "trimul_t1_gwrp4"})
+                         "trimul_t1_lofi", "t1_ln_nogb", "trimul_t1_xn8",
+                         "trimul_t1_wpair", "trimul_t1_gwrp4",
+                         "trimul_t2pk", "trimul_t2_psig", "trimul_ln_fused", "trimul_t1b8_near",
+                         "tok_rms_adaln_packed", "tok_min_mm_f16", "tok_mm2d",
+                         "tok_out_mm_gres", "tok_adaln_node_norm", "tok_fc_mm_gate"})
 
 
 def mode_levers(training: bool = False) -> frozenset:
@@ -2000,7 +2028,7 @@ def mode_levers(training: bool = False) -> frozenset:
     `training`), or TT_BIO_LEVERS."""
     from ..tenstorrent import is_wormhole
     wh = is_wormhole()
-    normal, fast = (WH_NORMAL_LEVERS, WH_FAST_LEVERS) if wh else (NORMAL_LEVERS, FAST_LEVERS)
+    normal, fast = (WH_NORMAL_LEVERS, WH_FAST_LEVERS) if wh else (BH_NORMAL_LEVERS, BH_FAST_LEVERS)
     if training:
         normal, fast = normal - TRAIN_DROPS, fast - TRAIN_DROPS
     return model_levers(normal=normal, fast=fast)
@@ -2569,7 +2597,7 @@ class Trunk(_TokLinMixin, Module):
 
     @under_lever_scope
     def __call__(self, s_init, z_init, conds, masks, *, prev=None, return_penultimate=False, need_pair=True,
-                 cond_packed=None):
+                 cond_packed=None, z_masked=False):
         """`conds[k]` is cycle k's conditioning ([b, n, dim_cond]); upstream recomputes it each cycle
         because it carries the remaining-pass count. `masks` is `trunk_masks(...)` built with this
         trunk's residual dtype. Returns the final (s, z) in the residual dtype; the inputs survive.
@@ -2586,7 +2614,7 @@ class Trunk(_TokLinMixin, Module):
         # and the right dtype the input is read as it is: nothing writes to it, so no copy is needed.
         inputs = s_init, z_init
         s_init = _masked_copy(s_init, res_mask, self.residual_dtype, alias=True)
-        z_init = _masked_copy(z_init, res_pair_mask_c, zd, alias=True)
+        z_init = _masked_copy(z_init, None if z_masked else res_pair_mask_c, zd, alias=True)
         # a float32 pair stream takes its recycle as one dual write, which also gives the next pass its bf16 copy
         low = self.dtype if zd == ttnn.float32 and self.dtype == ttnn.bfloat16 else None
         borrowed = prev if prev is not None else (None, None)
@@ -2786,8 +2814,13 @@ class Trunk(_TokLinMixin, Module):
         masks = self.masks_for(m, device)
         mc = m[..., None]
         s = up(pad(s_init.float(), [1]) * mc, self.residual_dtype)
+        z_masked = False
         if z_builder is not None:
-            z = z_builder(z_init, npad)  # masked on entry to the trunk, like the uploaded one
+            if getattr(z_builder, "use_rfd4_pair_init", False):
+                z = z_builder(z_init, npad, out_dtype=self.pair_dtype(masks), mask=m)
+                z_masked = bool(getattr(z_builder, "last_masked", False))
+            else:
+                z = z_builder(z_init, npad)  # masked on entry to the trunk, like the uploaded one
         else:
             z = up(pad(z_init.float(), [1, 2]) * (mc[:, :, None] * mc[:, None, :]), self.pair_dtype(masks))
         packed = self.pack_conds_host(conds, mask, device, padded=(npad > 0))
@@ -2812,6 +2845,8 @@ class Trunk(_TokLinMixin, Module):
             call_kw["need_pair"] = False
         if cond_packed is not None:
             call_kw["cond_packed"] = cond_packed
+        if z_masked:
+            call_kw["z_masked"] = True
         for _ in range(3):
             learned = refusals_learned()
             s_out, z_out = self(s, z, cs, masks, **call_kw)
@@ -2819,7 +2854,7 @@ class Trunk(_TokLinMixin, Module):
                 break
             ttnn.deallocate(s_out)
             ttnn.deallocate(z_out)
-        self.after_pass(device, s, z, cs, masks, need_pair=pair, cond_packed=cond_packed)
+        self.after_pass(device, s, z, cs, masks, need_pair=pair, cond_packed=cond_packed, z_masked=z_masked)
         return n, pair, (s_out, z_out), (s, z, *cs), tuple(self._ran)
 
     @property
@@ -2867,7 +2902,7 @@ class Trunk(_TokLinMixin, Module):
         self._ran = tr["ran"]
         return tr["out"]
 
-    def after_pass(self, device, s, z, cs, masks, *, need_pair: bool = True, cond_packed=None):
+    def after_pass(self, device, s, z, cs, masks, *, need_pair: bool = True, cond_packed=None, z_masked: bool = False):
         """Capture this shape once the eager calls before it have settled every lazy cache.
 
         Two eager calls first, as esmfold2's diffusion step does: a capture that records a cache
@@ -2892,6 +2927,8 @@ class Trunk(_TokLinMixin, Module):
             call_kw["need_pair"] = False
         if cond_packed is not None:
             call_kw["cond_packed"] = cond_packed
+        if z_masked:
+            call_kw["z_masked"] = True
         rise = self.__dict__.setdefault("_trace_rise", {})
         if key not in rise:
             out, rise[key] = dram_rise(
