@@ -111,6 +111,7 @@ def _plan_roles(dev, rows: int):
     cores = [ttnn.CoreCoord(i % gx, i // gx) for i in range(sum(counts))]
     grid = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in cores])
     rd_rt, cp_rt, wr_rt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+    rd_rows: list[tuple[object, list[int]]] = []
     idx = 0
     for role, nc in enumerate(counts):
         role_cores = cores[idx:idx + nc]
@@ -127,11 +128,16 @@ def _plan_roles(dev, rows: int):
         for local, c in enumerate(role_cores):
             nr = base + (1 if local < extra else 0)
             cw_args = [role, r0, nr, local]
-            rd_rt[c.x][c.y] = (cw_args + [sender_xy] + rect_args) if local == 0 else (cw_args + [sender_xy, 0])
+            rd_args = (cw_args + [sender_xy] + rect_args) if local == 0 else (cw_args + [sender_xy, 0])
+            rd_rows.append((c, rd_args))
             cp_rt[c.x][c.y] = cw_args
             wr_rt[c.x][c.y] = cw_args
             r0 += nr
         assert r0 == rows
+    # GenericOp program cache requires identical runtime-arg lengths across every core in a kernel.
+    max_rd = max(len(a) for _, a in rd_rows)
+    for c, rd_args in rd_rows:
+        rd_rt[c.x][c.y] = rd_args + [0] * (max_rd - len(rd_args))
     return grid, rd_rt, cp_rt, wr_rt, counts
 
 
