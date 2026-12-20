@@ -951,6 +951,28 @@ class TransitionLayer(Module):
                 ttnn.deallocate(p)
         return tenstorrent._acc_concat(parts, 1, host)
 
+    def fused_residual(self, x: ttnn.Tensor):
+        """`x + out_proj(silu(a(LN(x))) * b(LN(x)))` via shared `pair_swiglu_ws`, or None."""
+        from tt_bio import pair_swiglu_ws, tenstorrent as T
+        if not T._ws_applies(x, self.compute_kernel_config):
+            return None
+        ws = getattr(self, "_ws", None)
+        if ws is None:
+            sd = self.weights.as_dict()
+            w1 = sd["a_proj.weight"].float().t()
+            w2 = sd["b_proj.weight"].float().t()
+            w3 = sd["out_proj.weight"].float().t()
+            try:
+                ws = self._ws = pair_swiglu_ws.weights(
+                    w1, w2, w3, x.device(), dtype=ttnn.bfloat8_b
+                )
+            except Exception:
+                self._ws = False
+                return None
+        if not ws:
+            return None
+        return T.ws_swiglu(x, self.norm_w, self.norm_b, self.compute_kernel_config, ws, resid=x)
+
 
 class DiffusionConditioningModel(Module):
     """Builds conditioning single s [B,L,c_s] and pair z [B,L,L,c_z] from inputs + noise."""
@@ -1026,7 +1048,13 @@ class DiffusionConditioningModel(Module):
         # In place: `z` is this function's own tensor, and a fresh sum would be a third
         # [B,L,L,256] beside `z` and the update -- esmfold2-fast's next refusal at 1248, once the
         # two lines above fitted (797442048 B against a 62.1 MiB/bank largest block).
+        use_cp_ws = os.environ.get("TT_BIO_ESMFOLD2_COND_PAIR_WS", "0") == "1"
         for t in self.z_trans:
+            if use_cp_ws:
+                ws_out = t.fused_residual(z)
+                if ws_out is not None:
+                    z = ws_out
+                    continue
             u = t(z)
             ttnn.add_(z, u)
             ttnn.deallocate(u)
