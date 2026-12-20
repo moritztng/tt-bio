@@ -443,7 +443,7 @@ def qkvg_104(
         elif m_chunks <= 4:
             m_blk = m_chunks
         else:
-            m_blk = 4 if m_chunks % 4 == 0 else (2 if m_chunks % 2 == 0 else 1)
+            m_blk = 4 if m_chunks % 4 == 0 else (3 if m_chunks % 3 == 0 else (2 if m_chunks % 2 == 0 else 1))
     if m_blk <= 0 or m_blk > m_chunks or m_chunks % m_blk != 0:
         ttnn.deallocate(oq)
         ttnn.deallocate(og)
