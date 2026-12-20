@@ -1,0 +1,3 @@
+s9: n=33 median delta +0.46 s/fold (5 samples), mean +0.50, median speedup 0.968x, AICLK median 1318 (min of medians 1287)
+   l512 warm deltas [0.33, -0.84, -0.66]
+base AICLK medians 1312 1325.0 1350

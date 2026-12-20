@@ -46,6 +46,12 @@
 #ifndef T1_WPAIR
 #define T1_WPAIR 0
 #endif
+#ifndef T1_PAIR4
+#define T1_PAIR4 0
+#endif
+#ifndef T1_GOUT_FL
+#define T1_GOUT_FL 0
+#endif
 #include "api/dataflow/dataflow_api.h"
 #include "gather.hpp"
 #include "unit.hpp"
@@ -121,10 +127,14 @@ void kernel_main() {
     t1_gather::Gather<NB, IL, ABL, WR_B8, WR_GM, T1_WPAIR, (QN + T1SPLIT) / (1 + T1SPLIT)> gather;
     gather.init(stage_cb, tt::CBIndex::c_26);
     [[maybe_unused]] uint32_t last_mk_page = ~0u;
+    [[maybe_unused]] const uint32_t go_base = NG ? get_read_ptr(go_cb) : 0u;
+    [[maybe_unused]] uint32_t go_slot = 0u;
+    [[maybe_unused]] uint32_t go_inflight_tr = 0u;
+    [[maybe_unused]] uint32_t go_next_tr = 2u;
 
     for (uint32_t ui = 0; ui < nunits; ++ui) {
         const uint32_t u = u0 + ui * USTRIDE;
-        const auto [b, xt, h, yt] = t1_unit::decode<St, H, WR_B8 && IL == 8>(u);
+        const auto [b, xt, h, yt] = t1_unit::decode<St, H, WR_B8 && IL == 8, T1_PAIR4>(u);
         const uint32_t cube = xt * St + yt;
         T1P_INC(UNITS);
 #if T1XOUT
@@ -158,18 +168,100 @@ void kernel_main() {
             }
 #else
             uint32_t page = page0;
-            for (uint32_t il = 0; il < IL; ++il, page += St * NTGT) {
-                T1P_T(tw);
-                cb_wait_front(go_cb, NG);
-                T1P_ADD(GOUT_WAIT, tw);
-                T1P_T(tgw);
-                uint32_t r = get_read_ptr(go_cb);
-                for (uint32_t n = 0; n < NG; ++n, r += tg)
-                    if constexpr (!(ABL & 64) && !(ABL & 8192)) noc_async_write_page(page + n, og, r);
-                noc_async_writes_flushed();
-                T1P_ADD(GOUT_WR, tgw);
-                cb_pop_front(go_cb, NG);
+            constexpr bool GO_TRID = (T1_GOUT_FL == 2) || (T1_GOUT_FL == 3);
+            constexpr bool GO_DBL = (T1_GOUT_FL == 1) || (T1_GOUT_FL == 3);
+            constexpr bool GO_PP = (T1_GOUT_FL == 4) || (T1_GOUT_FL == 5);
+            if constexpr (GO_PP) {
+                for (uint32_t il = 0; il < IL; ++il, page += St * NTGT) {
+                    const uint32_t tr = go_next_tr;
+                    go_next_tr ^= 1u;
+                    const bool have_prev = (go_inflight_tr != 0u);
+                    T1P_T(tw);
+                    cb_wait_front(go_cb, have_prev ? 2 * NG : NG);
+                    T1P_ADD(GOUT_WAIT, tw);
+                    T1P_T(tgw);
+                    const uint32_t r_slot = go_slot ^ (have_prev ? 1u : 0u);
+                    uint32_t r = go_base + r_slot * NG * tg;
+                    noc_async_write_set_trid(tr);
+                    for (uint32_t n = 0; n < NG; ++n, r += tg) {
+                        if constexpr (!(ABL & 64) && !(ABL & 8192))
+                            noc_async_write_page(page + n, og, r);
+                    }
+                    if (have_prev) {
+                        noc_async_write_flushed_with_trid(go_inflight_tr);
+                        cb_pop_front(go_cb, NG);
+                        go_slot ^= 1u;
+                    }
+                    go_inflight_tr = tr;
+                    T1P_ADD(GOUT_WR, tgw);
+                }
+                if constexpr (T1_GOUT_FL == 4) {
+                    T1P_T(tgw_end);
+                    noc_async_write_flushed_with_trid(go_inflight_tr);
+                    cb_pop_front(go_cb, NG);
+                    go_slot ^= 1u;
+                    go_inflight_tr = 0u;
+                    T1P_ADD(GOUT_WR, tgw_end);
+                }
+                noc_async_write_set_trid(0);
+            } else if constexpr (GO_DBL) {
+                static_assert(IL % 2 == 0, "T1_GOUT_FL double-buffer requires even IL");
+                for (uint32_t il = 0; il < IL; il += 2, page += 2 * St * NTGT) {
+                    T1P_T(tw0);
+                    cb_wait_front(go_cb, NG);
+                    T1P_ADD(GOUT_WAIT, tw0);
+                    T1P_T(tgw0);
+                    uint32_t r0 = get_read_ptr(go_cb);
+                    for (uint32_t n = 0; n < NG; ++n, r0 += tg) {
+                        if constexpr (!(ABL & 64) && !(ABL & 8192)) {
+                            if constexpr (GO_TRID)
+                                noc_async_write_one_packet_with_trid(r0, og.get_noc_addr(page + n), tg, 2);
+                            else
+                                noc_async_write_page(page + n, og, r0);
+                        }
+                    }
+                    T1P_ADD(GOUT_WR, tgw0);
+                    T1P_T(tw1);
+                    cb_wait_front(go_cb, 2 * NG);
+                    T1P_ADD(GOUT_WAIT, tw1);
+                    T1P_T(tgw1);
+                    uint32_t r1 = get_read_ptr(go_cb) + NG * tg;
+                    const uint32_t p1 = page + St * NTGT;
+                    for (uint32_t n = 0; n < NG; ++n, r1 += tg) {
+                        if constexpr (!(ABL & 64) && !(ABL & 8192)) {
+                            if constexpr (GO_TRID)
+                                noc_async_write_one_packet_with_trid(r1, og.get_noc_addr(p1 + n), tg, 2);
+                            else
+                                noc_async_write_page(p1 + n, og, r1);
+                        }
+                    }
+                    if constexpr (GO_TRID) noc_async_write_flushed_with_trid(2);
+                    else noc_async_writes_flushed();
+                    T1P_ADD(GOUT_WR, tgw1);
+                    cb_pop_front(go_cb, 2 * NG);
+                }
+            } else {
+                for (uint32_t il = 0; il < IL; ++il, page += St * NTGT) {
+                    T1P_T(tw);
+                    cb_wait_front(go_cb, NG);
+                    T1P_ADD(GOUT_WAIT, tw);
+                    T1P_T(tgw);
+                    uint32_t r = get_read_ptr(go_cb);
+                    for (uint32_t n = 0; n < NG; ++n, r += tg) {
+                        if constexpr (!(ABL & 64) && !(ABL & 8192)) {
+                            if constexpr (GO_TRID)
+                                noc_async_write_one_packet_with_trid(r, og.get_noc_addr(page + n), tg, 2);
+                            else
+                                noc_async_write_page(page + n, og, r);
+                        }
+                    }
+                    if constexpr (GO_TRID) noc_async_write_flushed_with_trid(2);
+                    else noc_async_writes_flushed();
+                    T1P_ADD(GOUT_WR, tgw);
+                    cb_pop_front(go_cb, NG);
+                }
             }
+            if constexpr (GO_TRID) noc_async_write_set_trid(0);
 #endif
         }
 #if T1GMASK
@@ -194,6 +286,12 @@ void kernel_main() {
             const uint32_t slot = qi / (1 + T1SPLIT);
             if (R::is_a(q)) gather.tile(out_cb, oa, page, h * IL, SS, slot, true);
             else gather.tile(out_cb, ob, page, h * IL, SS, slot);
+        }
+    }
+    if constexpr (T1_GOUT_FL == 5 && NG) {
+        if (go_inflight_tr) {
+            noc_async_write_flushed_with_trid(go_inflight_tr);
+            cb_pop_front(go_cb, NG);
         }
     }
     gather.fini();

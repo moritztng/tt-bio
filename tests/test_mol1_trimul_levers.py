@@ -26,6 +26,8 @@ def test_mol1_set_only_at_448(wh, fast, monkeypatch):
     full = base | P.MOL1_WH_FAST if wh else (base | P.MOL1_BH_L3 | P.MOL1_BH_FAST) - (
         P.MOL1_BH_L3_DROP | P.MOL1_BH_FAST_UNGRADED)
     assert got == (full if fast else normal)
+    if not wh and fast:
+        assert "trimul_t1b8_near" in got
     for c_z in (128, 256, 384):           # Protenix-v1, Protenix-v2, OpenDDE: no Mol-1 lever
         assert not _levers(c_z, wh, fast, monkeypatch) & {"trimul_t1_c320", "trimul_t1_c448"}
     assert P.MOL1_BH | P.MOL1_BH_L3 | P.MOL1_WH | P.MOL1_BH_FAST | P.MOL1_WH_FAST <= set(T.LEVERS)
