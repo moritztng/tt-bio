@@ -319,7 +319,16 @@ BH_LEVERS_NORMAL = LEVERS_NORMAL | {"triatt_tail", "adaln_mod", "transition_ws",
                                    "dit_ew_f32", "dit_cond_sh8", "atom_trans_gres", "dit_bias8", "pair_trans_pb",
                                    "diff_lanes", "dit_qsplit", "dit_sdpa_rd", "dit_sig_cons", "dit_sig_bf16",
                                    "dit_hifi2", "dit_w8", "dit_qkvf_h2", "triatt_lofi_sn", "dit_gres_m2", "dit_gres_96", "dit_fc12g_b2a_96",
-                                   "dit_act_l1_tok", "dit_cond_l1_b1", "opm_fused", "atom_dit_fuse"}
+                                   "dit_act_l1_tok", "dit_cond_l1_b1", "opm_fused", "atom_dit_fuse", "dit_fc12g_fpu"}
+# dit_fc12g_fpu (graded alone as S8, 2026-12-20): runs fc12g_b2a_8x12 with FC12G_MUL_FPU=1 instead of
+# FC12G_EXACT_PARTIALS=1 (dit_mcast.py:303; overrides dit_fc12g_f32). Acts only on 481..512 tokens. Not bit-exact.
+# 44-fold BH normal grade on set512 (11 cropped 512-token complexes x seeds 101-104 + l512, 5 samples,
+# --max-parallel-samples 1, qb2 card 1, AICLK median 1318 MHz both arms) PASS, 0 failed/non-finite: same-seed
+# pose 0.509 A median (under 0.60 A bar and 2.144 A A/A floor), 0/11 complexes over own A/A, most reproducible
+# subset 0.254 A median, CA-lDDT -0.0007 [-0.0021, +0.0004], DockQ +0.0000 [-0.0105, +0.0074], TM +0.0051,
+# pLDDT +0.0005 [+0.0001, +0.0010], docking 24/44 both arms. Uncropped 11-set is INVALID (0.000 A, >512 tokens).
+# Traced ABBA on cdk2x2_512 (bzx-dit-next): -0.103..-0.109 s/fold (8/8 quads negative across two runs,
+# AICLK 1296.5-1309 MHz), grade warm folds -0.265 s/fold median.
 # opm_fused + atom_dit_fuse (graded as one stack, 2026-12-19): the MSA OuterProductMean accumulates its [S, N, N]
 # outer products in L1 instead of materialising [N, N, 1024] in DRAM (S <= 288; deeper MSAs keep the old path),
 # and the atom DiT layer runs as 3 programs instead of 19 (AdaLN + QKV, attention, gated residual). Not bit-exact.

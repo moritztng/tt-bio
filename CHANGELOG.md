@@ -22,6 +22,12 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
   Accuracy holds on the normal grade (CA-lDDT -0.0006, docking 24 of 44 both ways); results are not bit-identical
   to the previous release. `TT_BIO_LEVERS=-opm_fused,-atom_dit_fuse` turns them off
   ([details](docs/tuning-flags.md#tt_bio_levers)).
+- **Boltz-2 token-DiT FFN transition uses FPU multiply on Blackhole at 481-512 tokens** (`dit_fc12g_fpu`,
+  normal and `--fast`). Replaces exact-partials emulation in `fc12g_b2a_8x12` (24x/step), cutting 0.10-0.11 s
+  per 512-token fold (8/8 quads negative, AICLK 1296.5-1309 MHz; 0.265 s warm median across the 512-crop grade).
+  Accuracy passes on the 44-fold cropped-512 normal grade (pose 0.509 A median vs 0.60 A bar and 2.144 A floor,
+  CA-lDDT -0.0007, DockQ +0.0000, docking 24/44 both ways); non-512 shapes are unchanged.
+  `TT_BIO_LEVERS=-dit_fc12g_fpu` turns it off ([details](docs/tuning-flags.md#tt_bio_levers)).
 - **RFD4 designs are faster on Wormhole whenever the token count is padded to its bucket.** A padded call now
   carries the same block-fp8 pair stream an unpadded one already had (`mask_at_mix_z8`, which `--fast` already
   carried and normal now takes too). Four 336-token designs in the 352 bucket take 15.68 s each instead of 16.47
@@ -45,6 +51,13 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
   with a deferred flush, gated by the L1 budget (`bfp8` enabled, `bf16` falls back). At 336 tokens batch 4 on `.108`
   (1000 MHz, same-chip ABBA) it saves 0.440 s a design (1.030x) with bit-identical digests across all 28 completed
   designs ([details](docs/tuning-flags.md#tt_bio_levers)).
+- **RFD4 Blackhole landing (`trimul_tail` fused LN, `bmm_res` whole-channel, host-lane/device-heads, batched CIF
+  writer).** Restores the Blackhole fused tail LayerNorm arm (`(8, 12)`, `kt = 8`) alongside the `bmm_res`
+  whole-channel kernel and host-side batching helpers. On `qb1` (`p150a`, 1325-1343 MHz median, 1312-1331 min),
+  256-token `b32 l16` measures 0.29153 / 0.29102 designs/s (mean 0.29128, 2.950x packed B200) and 128-token `b64`
+  measures 1.03341 designs/s (2.708x, max 1.05099). The Blackhole token-track block table (`TT_BIO_TOK_MIN_MM_BH`)
+  stays opt-in (default off) after losing to the Wormhole table on both `qb1` and `qb2` at 256 `b32 l16`
+  ([details](docs/tuning-flags.md#tt_bio_tok_min_mm_bh)).
 
 ## [0.61.0] - 2026-12-19
 

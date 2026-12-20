@@ -217,16 +217,22 @@ def _tok_mm2d_plan(
                 return (gx, gy, pm, pn, kb, sh, sw, oh, ow)
         return None
 
+    oh_cands = [pm]
+    if pm > 16:
+        for d in range(2, pm // 2 + 1):
+            if pm % d == 0 and pm // d >= 4:
+                oh_cands.append(pm // d)
     ow_cands = [pn]
     if not has_bias and pn >= 8:
         for d in (2, 3, 4):
             if pn % d == 0 and pn // d >= 4:
                 ow_cands.append(pn // d)
     best = None
-    for ow in ow_cands:
-        cand = _fit_kb(pm, ow)
-        if cand is not None and (best is None or (cand[4], cand[8], cand[5] * cand[6]) > (best[4], best[8], best[5] * best[6])):
-            best = cand
+    for oh in oh_cands:
+        for ow in ow_cands:
+            cand = _fit_kb(oh, ow)
+            if cand is not None and (best is None or (cand[7] == pm, cand[4], cand[7] * cand[8], cand[5] * cand[6]) > (best[7] == pm, best[4], best[7] * best[8], best[5] * best[6])):
+                best = cand
     return best
 
 
@@ -367,6 +373,70 @@ _TOK_MIN_MM_WH = {
     (8, 48): (4, 4, 6, 2, 2, True),     # adaln_pk (256 -> 1536) fallback when tok_cond_bcast off
 }
 
+# Measured fastest BH (11x10 / 10x10) minimal_matmul blocks from Run 9 micro (mt=256 = 128 b64 / 256 b32).
+# (kt, nt) -> (M_block, K_block, N_block, subblock_h, subblock_w, allow_f16_acc)
+_TOK_MIN_MM_BH = {
+    (24, 12): (8, 12, 2, 4, 2, True),   # PairUpdate pi/pj (768 -> 384): 81-83 us vs 312 us ops.linear
+    (24, 24): (8, 12, 4, 2, 4, True),   # attn_768 (o_proj / g_proj / s_proj): 103 us vs 112 us WH cfg
+    (24, 72): (8, 8, 6, 2, 4, True),    # qkv_2304
+    (24, 96): (8, 8, 8, 2, 4, True),    # qkvg_3072: 295 us vs 339 us WH cfg
+    (24, 128): (8, 8, 8, 2, 4, True),   # trans_up (768 -> 4096)
+    (24, 192): (8, 8, 8, 2, 4, True),   # trans_up (768 -> 6144): 558-578 us vs 660 us WH cfg
+    (64, 24): (4, 16, 4, 2, 4, True),   # trans_dn (2048 -> 768)
+    (96, 24): (4, 16, 4, 2, 4, True),   # trans_dn (3072 -> 768): 247 us vs 274 us WH cfg
+    (8, 24): (4, 4, 4, 2, 2, True),     # scale (256 -> 768) fallback
+    (8, 48): (4, 4, 6, 2, 2, True),     # adaln_pk (256 -> 1536) fallback
+}
+# Grade 2 failed `Rg` at 128 with the BH table on, so the question became what survives when every
+# shape keeps the accumulation precision today's default already uses. That is not the BH table with
+# one field flipped: DEST holds half as many tiles under fp32 accumulation, so the f16 blocks are
+# not even legal there, and Run 9's micro measured the fp32 candidates separately. Only two shapes
+# are faster than the default under fp32 accumulation, and the rest fall back to the WH table:
+#   (24, 12)  108.3 us vs 312 us `ops.linear` -- WH never routed this shape through minimal_matmul
+#   (24, 96)  320.2 us vs 339.2 us WH blocks
+#   (96, 24)  382.1 us vs 273.6 us WH blocks -> WH wins, no entry
+#   (24, 24)  the WH blocks ARE the fastest fp32 config (112.3 us) -> no entry
+#   (24, 192) every fp32 candidate failed to build at nb=16 -> no entry, WH keeps it
+# Worth about `-9.6 ms/step` at 128 (`~1.1 %`), all of it from `(24, 12)`.
+_TOK_MIN_MM_BH_KEEPACC = {
+    (24, 12): (8, 12, 1, 4, 1, False),   # PairUpdate pi/pj (768 -> 384): 108.3 us vs 312 us
+    (24, 96): (8, 12, 8, 2, 2, False),   # qkvg_3072: 320.2 us vs 339.2 us
+}
+
+#: What `TT_BIO_TOK_MIN_MM_BH_KEEPACC` actually dispatches on: WH blocks plus the measured
+#: fp32-accumulation overrides above.
+_TOK_MIN_MM_BH_KEEPACC_TBL = {**_TOK_MIN_MM_WH, **_TOK_MIN_MM_BH_KEEPACC}
+
+#: Take a Blackhole-specific block table at all. Off by default (D-rfn-263): both p150a (qb1)
+#: and p300c (qb2) report grid (11, 10), and keepacc lost to the Wormhole block table at
+#: 256 b32 l16 on both (-0.46% on qb2, -0.70% clock-scaled / -1.07% dps on qb1) and tied/lost
+#: at 128 b64 (-1.12% on qb2, -0.02% design_s on qb1). Set `TT_BIO_TOK_MIN_MM_BH=1` to opt in
+#: for measurement.
+_TOK_MIN_MM_USE_BH = env_flag("TT_BIO_TOK_MIN_MM_BH", False)
+#: Which Blackhole table: the measured fp32-accumulation overrides (default) or the f16-accumulation
+#: one, which is a graded NO (Grade 2, `Rg` KS p=0.0038 at 128) and stays for measurement only.
+#: keepacc is worth +1.90 % at 128 b128 l64 (Run 12, one-cell ABBA) and passed Grade 4 against the
+#: shippable arm (n=64, 5 metrics, `Rg` d=0.156 p=0.413, inside the arm's own seed-split envelope).
+_TOK_MIN_MM_BH_KEEPACC_ON = env_flag("TT_BIO_TOK_MIN_MM_BH_KEEPACC", True)
+
+
+def _dest_subblock(h_tiles: int, w_tiles: int, cap: int) -> tuple[int, int]:
+    """Largest sub-block that divides `(h_tiles, w_tiles)` and fits `cap` tiles of DEST.
+
+    DEST holds half as many tiles when the destination accumulates in fp32, so a block pair
+    measured under f16 accumulation is illegal the moment the same shape keeps fp32
+    (`TT_FATAL: subblock_h * subblock_w must be <= max_dest_volume`). Ties go to the taller
+    sub-block, which is what the 1D multicast planner below already picks.
+    """
+    best = (1, 1)
+    for sh in range(min(h_tiles, cap), 0, -1):
+        if h_tiles % sh:
+            continue
+        for sw in range(min(w_tiles, cap // sh), 0, -1):
+            if w_tiles % sw == 0 and sh * sw > best[0] * best[1]:
+                best = (sh, sw)
+    return best
+
 # `tok_mm_wide`: exact-shape (mt, kt, nt) blocks, consulted before `_TOK_MIN_MM_WH`. A minimal_matmul block reads
 # its full-K in0 rows and in1 columns from DRAM, so fewer, larger blocks move less data even at a lower core fill:
 # fc_xg's (4, 4, 8) moves 93 MB a call and (11, 4, 12) 55 MB. K_block is unchanged, so every output tile sums K
@@ -379,7 +449,7 @@ _TOK_MIN_MM_WH_EXACT = {
 
 
 def _tok_min_mm_linear(mod, x, w, bias=None, dtype=None, **kw):
-    """Run an untaped WH token-track linear on `minimal_matmul` for measured shapes, or return None."""
+    """Run an untaped token-track linear on `minimal_matmul` for measured shapes, or return None."""
     use_f16 = lever("tok_min_mm_f16")
     if not (use_f16 or lever("tok_min_mm")) or ops.taping():
         return None
@@ -410,10 +480,17 @@ def _tok_min_mm_linear(mod, x, w, bias=None, dtype=None, **kw):
     dev = x.device()
     g = dev.compute_with_storage_grid_size()
     gx, gy = int(g.x), int(g.y)
-    if gx > 8:
-        return None
-    exact = _TOK_MIN_MM_WH_EXACT.get((mt, kt, nt)) if lever("tok_mm_wide") else None
-    spec = exact or _TOK_MIN_MM_WH.get((kt, nt))
+    if gx * gy > 80:
+        if _TOK_MIN_MM_USE_BH:
+            # keepacc overrides only the shapes it measured faster; the rest keep the WH blocks.
+            tbl = _TOK_MIN_MM_BH_KEEPACC_TBL if _TOK_MIN_MM_BH_KEEPACC_ON else _TOK_MIN_MM_BH
+        else:
+            tbl = _TOK_MIN_MM_WH
+        exact = None
+        spec = tbl.get((kt, nt))
+    else:
+        exact = _TOK_MIN_MM_WH_EXACT.get((mt, kt, nt)) if lever("tok_mm_wide") else None
+        spec = exact or _TOK_MIN_MM_WH.get((kt, nt))
     if TOK_LIN_DIAG_PATH:
         _diag_bump(mt, kt, nt, "exact" if exact else ("table" if spec else "no_spec"))
     if spec is None:
@@ -421,15 +498,6 @@ def _tok_min_mm_linear(mod, x, w, bias=None, dtype=None, **kw):
     mb, kb, nb, sh, sw, allow_f16 = spec
     if mt < mb:
         mb = 4 if mt >= 4 else 2
-        sh = min(sh, mb)
-    key = (mb, kb, nb, sh, sw, gx, gy)
-    cfg = _TOK_MIN_MM_CFG_CACHE.get(key)
-    if cfg is None:
-        cfg = _TOK_MIN_MM_CFG_CACHE[key] = ttnn.MinimalMatmulConfig(
-            M_block_size=mb, K_block_size=kb, N_block_size=nb,
-            subblock_h=sh, subblock_w=sw,
-            compute_with_storage_grid_size=ttnn.CoreCoord(gx, gy),
-        )
     ckc = kw.get("compute_kernel_config", mod.compute_kernel_config)
     if use_f16 and allow_f16 and getattr(ckc, "fp32_dest_acc_en", True):
         ckc = type(ckc)(
@@ -437,6 +505,21 @@ def _tok_min_mm_linear(mod, x, w, bias=None, dtype=None, **kw):
             math_approx_mode=ckc.math_approx_mode,
             fp32_dest_acc_en=False,
             packer_l1_acc=ckc.packer_l1_acc,
+        )
+    # The block table is measured per shape, but a sub-block is only legal if it tiles the block
+    # and fits DEST, and DEST capacity is a property of the accumulation precision this call ends
+    # up with. So the one repair runs here, after that precision is decided and after `mb` has
+    # taken the short-`M` fallback above.
+    cap = 4 if getattr(ckc, "fp32_dest_acc_en", True) else 8
+    if sh * sw > cap or mb % sh or nb % sw:
+        sh, sw = _dest_subblock(mb, nb, cap)
+    key = (mb, kb, nb, sh, sw, gx, gy)
+    cfg = _TOK_MIN_MM_CFG_CACHE.get(key)
+    if cfg is None:
+        cfg = _TOK_MIN_MM_CFG_CACHE[key] = ttnn.MinimalMatmulConfig(
+            M_block_size=mb, K_block_size=kb, N_block_size=nb,
+            subblock_h=sh, subblock_w=sw,
+            compute_with_storage_grid_size=ttnn.CoreCoord(gx, gy),
         )
     own_b = bias is not None and len(bias.shape) < 2
     b2d = ttnn.reshape(bias, (1, int(bias.shape[-1]))) if own_b else bias
@@ -1223,7 +1306,7 @@ def _per_design(tri, z, pair_mask):
         ttnn.deallocate(t)
     return out
 
-class PairUpdate(Module):
+class PairUpdate(_TokLinMixin, Module):
     """`PairReprUpdate` with the release settings: a Hadamard single-to-pair write, both triangle
     multiplications (tt-bio's `TriangleMultiplication`, the one Boltz-2, OpenFold3 and AF2 run) and
     the ReLU pair transition, each a masked residual.
@@ -1976,13 +2059,7 @@ class Trunk(_TokLinMixin, Module):
         ckc = self.mm_ckc
         if l1_est <= 780_000:
             cap = 4 if getattr(ckc, "fp32_dest_acc_en", True) else 8
-            sh, sw = 1, 1
-            for h_ in range(min(pm, cap), 0, -1):
-                if pm % h_:
-                    continue
-                for w_ in range(min(pn, cap // h_), 0, -1):
-                    if pn % w_ == 0 and h_ * w_ > sh * sw:
-                        sh, sw = h_, w_
+            sh, sw = _dest_subblock(pm, pn, cap)
             if activation == "sigmoid":
                 sig = mm_sigmoid(ckc)
                 fused_act = sig if isinstance(sig, ttnn.UnaryWithParam) else ttnn.UnaryWithParam(ttnn.UnaryOpType.SIGMOID)
