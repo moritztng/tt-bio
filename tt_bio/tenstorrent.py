@@ -1120,6 +1120,8 @@ _FAST_MODE = False
 #   trimul_t1_fgmask a masked call keeps trimul_t1_fgate where the module's owner says its masks are 0/1 (`mask01`,
 #                   RFD4 / Boltz-2): compute runs unmasked and T1's gathers zero `a` where the mask does. A padded call
 #                   then computes what the unpadded one does, so a padded design's digest moves to that recipe.
+#   trimul_skip_ones_mask skip building and applying the pair mask when the host 1-D token_pad_mask is all ones
+#                   (zero-pad, unmasked input). Bit-exact: multiplying by 1.0 is a no-op and T1 compiles MASK=0.
 #   trimul_t1_hrr   Blackhole T1 at 512 tokens on 8-row units (IL=8): the unit decoded h outer so the round-robin core
 #                   assignment is collision free, channel-tile order 4, and the dual-cmd-buf non-posted TRID=1
 #                   write gather. Bit-identical to the IL=4 plan it replaces, 0.7730 ms a call against 0.8487
@@ -1196,7 +1198,7 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
             "trimul_t2fold", "dit_mask8", "trimul_bres_b8", "ws_b8_plain", "dit_shard", "dit_shoist_mm", "dit_step_mm", "dit_fc123g", "dit_tl1", "dit_cond_grid", "dit_cond_l1", "dit_act_l1", "trimul_t1_psig", "trimul_t2_psig", "pz_device", "dit_mod16", "pair_mm_tr", "triatt_q10", "bres_ta_hifi3", "pair_block", "pair_tail",
            "pair_bias_rms", "pair_write_res", "dit_cond_steps", "trimul_bres_hifi2", "pair_tail_small", "pair_bf16z",
            "pair_tail_cm", "pair_batch", "pair_block_hifi2", "pair_block_fast", "pair_block_lofi", "pair_block_lofi_h2", "trimul_t1g8", "trimul_tail_hifi2", "pair_bfp8z",
-           "trimul_t1_fgate", "trimul_t1_fgmask", "trimul_t1b8_near", "pair_x8", "pair_x8t", "triatt_sdpa_f32s", "tok_recycle_mm", "tok_w8", "trimul_x8", "ws_ln_resid", "dit_pad_short", "bg_featproc", "ef2_msa_ffn", "ef2_opm_proj",
+           "trimul_t1_fgate", "trimul_t1_fgmask", "trimul_skip_ones_mask", "trimul_t1b8_near", "pair_x8", "pair_x8t", "triatt_sdpa_f32s", "tok_recycle_mm", "tok_w8", "trimul_x8", "ws_ln_resid", "dit_pad_short", "bg_featproc", "ef2_msa_ffn", "ef2_opm_proj",
            "trimul_t1_gx", "trimul_t1_big", "trimul_t1_lnpass", "trimul_t1split", "trimul_t1_hrr", "trimul_t1_b8b", "adaln_at", "adaln32", "dit_kl1", "mask_at_mix", "mask_at_mix_z8", "trunk_trace", "dit_z16",
            "dit_qkvf_h4", "dit_rec_at", "dit_rec_k", "dit_rec_g",
            "ws_ln_t1l1", "dit_gres", "dit_lean", "dit_gres_n3", "atom_kvw", "trimul_t1_stats", "trimul_t1_stats2", "pair_bias_fuse",
@@ -1230,7 +1232,7 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
 # trunk_trace changes no arithmetic -- a replay is the captured program on new input-buffer contents --
 # so it owes a digest comparison rather than a fold grade. It is named here so that it stays out of
 # every shared --fast set until RFD4's own set asks for it.
-UNGRADED_LEVERS = frozenset({"trimul_t2pk", "trimul_ln_fused", "trimul_t1_b8b", "ef2_dev_pair_state", "ef2_dev_lm_dropout",
+UNGRADED_LEVERS = frozenset({"trimul_t2pk", "trimul_ln_fused", "trimul_skip_ones_mask", "trimul_t1_b8b", "ef2_dev_pair_state", "ef2_dev_lm_dropout",
                              "ef2_bh_knobs", "ef2_diff_fuse", "ef2_atom_rms_adaln", "ef2_fast_edm",
                              "ef2_rope_lofi", "ef2_atom_gather_emb", "ef2_swa_mmgate", "ef2_step_rm",
                              "ef2_dit_trans_lofi", "ef2_dit_attn_lofi", "ef2_atom_lofi",
@@ -22317,10 +22319,12 @@ class PairformerModule(TorchWrapper):
                 # 6.7e-03 with the pair mask, at every pad amount (VERDICT-TRIMULCURE in
                 # state/opendde-pairformer-z-parity-drop.md). Build the outer product, which is
                 # what Fp32PairformerModule already does.
-                if pair_mask is None:
+                pair_mask_from_1d = pair_mask is None
+                if pair_mask_from_1d:
                     pair_mask = mask_1d[:, :, None] * mask_1d[:, None, :]
-                self._cache_set("mask_tt", self._from_torch(pair_mask))
-                attn_mask = None if (SKIP_ZERO_ATTN_MASK and bool((mask_1d == 1).all().item())) else self._from_torch(
+                mask_1d_ones = bool((mask_1d == 1).all().item())
+                self._cache_set("mask_tt", None if (lever("trimul_skip_ones_mask") and mask_1d_ones and pair_mask_from_1d) else self._from_torch(pair_mask))
+                attn_mask = None if (SKIP_ZERO_ATTN_MASK and mask_1d_ones) else self._from_torch(
                     (1 - mask_1d).unsqueeze(1).unsqueeze(1) * -1e9
                 )
                 self._cache_set("attn_mask_start_tt", attn_mask)
@@ -25206,8 +25210,9 @@ class TrunkModule(TorchWrapper):
         if seq_pad:
             mask_1d_pf = pad(mask_1d_pf, (0, seq_pad))
             pair_mask = pad(pair_mask, (0, seq_pad, 0, seq_pad))
-        pf_mask_tt = self._from_torch(pair_mask)
-        pf_attn_tt = None if (SKIP_ZERO_ATTN_MASK and bool((mask_1d_pf == 1).all().item())) else self._from_torch(
+        mask_1d_ones = bool((mask_1d_pf == 1).all().item())
+        pf_mask_tt = None if (lever("trimul_skip_ones_mask") and mask_1d_ones) else self._from_torch(pair_mask)
+        pf_attn_tt = None if (SKIP_ZERO_ATTN_MASK and mask_1d_ones) else self._from_torch(
             (1 - mask_1d_pf).unsqueeze(1).unsqueeze(1) * -1e9
         )
 
