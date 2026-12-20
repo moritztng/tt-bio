@@ -177,6 +177,76 @@ ALWI void sigmoid_bf16_gamma() {
 }
 
 void kernel_main() {
+    if constexpr (G == 1) {
+        const uint32_t nr = get_arg_val<uint32_t>(0);
+        if (nr == 0) return;
+        binary_op_init_common(cb_x, cb_scaler, cb_mean);
+        cb_wait_front(cb_scaler, 1);
+        cb_wait_front(cb_eps, 1);
+        for (uint32_t r = 0; r < nr; ++r) {
+            ln_prologue::row_mean<LnCbs>(cb_x, cb_mean, false);
+            cb_wait_front(cb_mean, 1);
+            center_and_square();
+            cb_pop_front(cb_x, KC);
+            cb_pop_front(cb_mean, 1);
+            cb_wait_front(cb_xc, KC);
+            ln_prologue::row_mean<LnCbs>(cb_tmp, cb_var, true);
+            if constexpr (SIG_W && HAS_W) sigmoid_bf16_gamma();
+            ln_prologue::rstd<LnCbs>();
+            if constexpr (HAS_W && HAS_B && FULL) {
+                constexpr uint32_t cb_w = SIG_W ? cb_sig : cb_gamma;
+                cb_wait_front(cb_w, KC);
+                cb_wait_front(cb_beta, KC);
+                pack_reconfig_data_format(cb_out);
+                cb_reserve_back(cb_out, KC);
+                for (uint32_t i0 = 0; i0 < KC; i0 += 4) {
+                    const uint32_t n = KC - i0 < 4 ? KC - i0 : 4;
+                    reconfig_data_format(cb_xc, cb_rstd);
+                    mul_bcast_cols_init_short(cb_xc, cb_rstd);
+                    tile_regs_acquire();
+                    for (uint32_t j = 0; j < n; ++j) mul_tiles_bcast_cols(cb_xc, cb_rstd, i0 + j, 0, j);
+                    reconfig_data_format_srcb(cb_w);
+                    binary_dest_reuse_tiles_init<EltwiseBinaryType::ELWMUL, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_w);
+                    for (uint32_t j = 0; j < n; ++j)
+                        binary_dest_reuse_tiles<EltwiseBinaryType::ELWMUL, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_w, i0 + j, j);
+                    reconfig_data_format_srcb(cb_beta);
+                    binary_dest_reuse_tiles_init<EltwiseBinaryType::ELWADD, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_beta);
+                    for (uint32_t j = 0; j < n; ++j) {
+                        binary_dest_reuse_tiles<EltwiseBinaryType::ELWADD, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_beta, i0 + j, j);
+                        round_bf16_rne_tile(j);
+                    }
+                    tile_regs_commit();
+                    tile_regs_wait();
+                    pack_tile_block(0, cb_out, n);
+                    tile_regs_release();
+                }
+                cb_push_back(cb_out, KC);
+                cb_pop_front(cb_xc, KC);
+                cb_pop_front(cb_rstd, 1);
+                if constexpr (SIG_W) cb_pop_front(cb_sig, KC);
+                else cb_pop_front(cb_gamma, KC);
+                cb_pop_front(cb_beta, KC);
+            } else {
+                ln_prologue::stage<LnCbs, ln_prologue::MUL_COL, 4>(cb_xc, cb_rstd, cb_tmp);
+                cb_pop_front(cb_xc, KC);
+                cb_pop_front(cb_rstd, 1);
+                if constexpr (HAS_W) {
+                    constexpr uint32_t cb_w = SIG_W ? cb_sig : cb_gamma;
+                    cb_wait_front(cb_w, KC);
+                    cb_wait_front(cb_tmp, KC);
+                    ln_prologue::stage<LnCbs, FULL ? ln_prologue::MUL : ln_prologue::MUL_ROW, 4>(cb_tmp, cb_w, cb_xc);
+                    cb_pop_front(cb_tmp, KC);
+                    if constexpr (SIG_W) cb_pop_front(cb_sig, KC);
+                    else cb_pop_front(cb_gamma, KC);
+                    finish(cb_xc);
+                } else {
+                    finish(cb_tmp);
+                }
+                if constexpr (HAS_B) cb_pop_front(cb_beta, KC);
+            }
+        }
+        return;
+    }
     binary_op_init_common(cb_x, cb_scaler, cb_p1);
     cb_wait_front(cb_scaler, 1);
 #if !defined(LN_FAST) || !LN_FAST
