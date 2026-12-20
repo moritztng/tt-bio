@@ -63,7 +63,7 @@ def prof_arm(call):
         }
     return out
 
-INTEREST = ("WPAIR", "PAIR4", "GOUT_FL", "ZPIPE", "GATH_WR", "LN_FUSED", "NO_GB", "ABL", "ZPRE", "ZIL")
+INTEREST = ("WPAIR", "PAIR4", "GOUT_FL", "ZPIPE", "GATH_WR", "LN_FUSED", "NO_GB", "ABL", "ZPRE", "ZIL", "Q_ORDER")
 builds = []
 orig_build = TT._build_t1
 def spy_build(*args, **kwargs):
@@ -128,28 +128,26 @@ stats_t = up(torch.cat([mu_f.view(B, n, n // 32, 32), rstd_f.view(B, n, n // 32,
 x_bfp8 = up(xh, ttnn.bfloat8_b)
 
 LEVS = WH_NORMAL_LEVERS | {"trimul_t1_wpair"}
-KNOBS = ("T1_WPAIR", "T1_WPAIR_OP", "T1_PAIR4", "T1_ZPIPE", "T1_GOUT_FL", "T1_GATH_WR",
-         "T1_ZPRE", "T1_ZIL", "T1_ALLOW_PAIR4_L1", "T1_ABL")
+KNOBS = ("T1_WPAIR", "T1_WPAIR_OP", "T1_WPAIR_TRID", "T1_PAIR4", "T1_ZPIPE", "T1_GOUT_FL", "T1_GATH_WR",
+         "T1_ZPRE", "T1_ZIL", "T1_Q_ORDER", "T1_ALLOW_PAIR4_L1", "T1_ABL")
 DEF = {k: getattr(TT, k) for k in KNOBS}
 
 ALL_ARMS = [
     ("base",            {}),
-    ("gath_wr",         {"T1_GATH_WR": True}),
-    ("gout_dbl",        {"T1_GOUT_FL": 1}),
-    ("gout_pp",         {"T1_GOUT_FL": 4}),
-    ("pair4",           {"T1_PAIR4": 1}),
-    ("gwr_dbl",         {"T1_GATH_WR": True, "T1_GOUT_FL": 1}),
-    ("gwr_pp",          {"T1_GATH_WR": True, "T1_GOUT_FL": 4}),
-    ("gwr_p4",          {"T1_GATH_WR": True, "T1_PAIR4": 1}),
-    ("gwr_p4_dbl",      {"T1_GATH_WR": True, "T1_PAIR4": 1, "T1_GOUT_FL": 1}),
-    ("gwr_p4_pp",       {"T1_GATH_WR": True, "T1_PAIR4": 1, "T1_GOUT_FL": 4}),
-    ("gwr_p4_zpre1",    {"T1_GATH_WR": True, "T1_PAIR4": 1, "T1_ZPRE": 1}),
-    ("gwr_p4_dbl_z1",   {"T1_GATH_WR": True, "T1_PAIR4": 1, "T1_GOUT_FL": 1, "T1_ZPRE": 1}),
-    ("gwr_p4_abl_zrd",  {"T1_GATH_WR": True, "T1_PAIR4": 1, "T1_ABL": 16}),
-    ("gwr_p4_abl_gath", {"T1_GATH_WR": True, "T1_PAIR4": 1, "T1_ABL": 32}),
-    ("gwr_p4_abl_wr",   {"T1_GATH_WR": True, "T1_PAIR4": 1, "T1_ABL": 64}),
-    ("gwr_p4_abl_exp",  {"T1_GATH_WR": True, "T1_PAIR4": 1, "T1_ABL": 65536}),
-    ("gwr_p4_abl_gout", {"T1_GATH_WR": True, "T1_PAIR4": 1, "T1_ABL": 8192}),
+    ("gwr_p4",          {"T1_GATH_WR": 1, "T1_PAIR4": 1}),
+    ("gwr2_p4",         {"T1_GATH_WR": 2, "T1_PAIR4": 1}),
+    ("gwr_p4_wtrid",    {"T1_GATH_WR": 1, "T1_PAIR4": 1, "T1_WPAIR_TRID": 1}),
+    ("gwr2_p4_wtrid",   {"T1_GATH_WR": 2, "T1_PAIR4": 1, "T1_WPAIR_TRID": 1}),
+    ("gwr_p4_pp4",      {"T1_GATH_WR": 1, "T1_PAIR4": 1, "T1_GOUT_FL": 4}),
+    ("gwr_p4_pp5",      {"T1_GATH_WR": 1, "T1_PAIR4": 1, "T1_GOUT_FL": 5}),
+    ("gwr2_p4_wt_pp5",  {"T1_GATH_WR": 2, "T1_PAIR4": 1, "T1_WPAIR_TRID": 1, "T1_GOUT_FL": 5}),
+    ("gwr_p4_zil1",     {"T1_GATH_WR": 1, "T1_PAIR4": 1, "T1_ZIL": 1}),
+    ("gwr_p4_qo2",      {"T1_GATH_WR": 1, "T1_PAIR4": 1, "T1_Q_ORDER": 2}),
+    ("gwr_p4_qo4",      {"T1_GATH_WR": 1, "T1_PAIR4": 1, "T1_Q_ORDER": 4}),
+    ("gwr2_wt_pp5_z1",  {"T1_GATH_WR": 2, "T1_PAIR4": 1, "T1_WPAIR_TRID": 1, "T1_GOUT_FL": 5, "T1_ZIL": 1}),
+    ("gwr_p4_wop",      {"T1_GATH_WR": 1, "T1_PAIR4": 1, "T1_WPAIR_TRID": 1, "T1_WPAIR_OP": 1}),
+    ("gwr_p4_abl_wr",   {"T1_GATH_WR": 1, "T1_PAIR4": 1, "T1_ABL": 64}),
+    ("gwr_p4_abl_zrd",  {"T1_GATH_WR": 1, "T1_PAIR4": 1, "T1_ABL": 16}),
 ]
 if A.arms:
     keep = set(A.arms.split(","))
