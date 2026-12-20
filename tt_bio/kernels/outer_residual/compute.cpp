@@ -92,7 +92,7 @@ inline void orz_trunc_tf32_in_place() {
 }  // namespace ckernel
 #endif
 
-#ifdef OR_ACC4
+#if defined(OR_ACC4) || OR_STATS_FAST >= 6
 // Program the ELWMUL ROW-broadcast MOP with dest_accum_en=1 so pi*pj accumulates directly into z in fp32 DEST
 // (tt_llk's eltwise_binary_configure_mop_standard hardcodes dest_accum_en=0 for ELWMUL).
 template <MathFidelity F>
@@ -101,11 +101,18 @@ ALWI void or_elwmul_bcast_row_acc_init() {
     constexpr auto bcast = p_elwise::SRCB_BCAST_ROW;
     constexpr auto clr_src = p_setrwc::CLR_AB;
     constexpr uint32_t innerloop = 2;  // 16 rows per face / 8 rows per FPU op
-    ckernel_template tmp(to_underlying(F), innerloop,
-                         TT_OP_ELWMUL(0, 1, bcast, ADDR_MOD_0, 0));
-    tmp.set_last_inner_loop_instr(TT_OP_ELWMUL(0, 1, bcast, ADDR_MOD_2, 0));
-    tmp.set_last_outer_loop_instr(TT_OP_ELWMUL(clr_src, 1, bcast, ADDR_MOD_3, 0));
-    tmp.program();
+    if constexpr (to_underlying(F) > 0) {
+        ckernel_template tmp(to_underlying(F), innerloop,
+                             TT_OP_ELWMUL(0, 1, bcast, ADDR_MOD_0, 0));
+        tmp.set_last_inner_loop_instr(TT_OP_ELWMUL(0, 1, bcast, ADDR_MOD_2, 0));
+        tmp.set_last_outer_loop_instr(TT_OP_ELWMUL(clr_src, 1, bcast, ADDR_MOD_3, 0));
+        tmp.program();
+    } else {
+        ckernel_template tmp(4, innerloop,
+                             TT_OP_ELWMUL(0, 1, bcast, ADDR_MOD_0, 0));
+        tmp.set_end_op(TT_OP_SETRWC(clr_src, p_setrwc::CR_AB, 0, 0, 0, p_setrwc::SET_AB));
+        tmp.program();
+    }
 #endif
 }
 #endif
@@ -132,21 +139,22 @@ ALWI void forward_stats(uint32_t cb_i, uint32_t cb_j, uint32_t cb_out) {
 #else
         constexpr MathFidelity OR_QFID = MathFidelity::HiFi4;
 #endif
-        // 1. One-pass sum(x) -> DEST 0, sum(x^2) -> DEST 1, then hi/lo split into TF32-exact halves.
+        // 1. One-pass sum(x) -> DEST 0 (via x * row0(scaler=1.0) acc_to_dest so pairs never lose bits in FPU add),
+        //    sum(x^2) -> DEST 1, then hi/lo split into TF32-exact halves.
         cb_wait_front(StCbs::x, StCbs::Kt);
-        reconfig_data_format(StCbs::x, StCbs::x);
+        reconfig_data_format(StCbs::x, StCbs::scaler);
         pack_reconfig_data_format(StCbs::xc);
         cb_reserve_back(StCbs::xc, 2);
         cb_reserve_back(StCbs::tmp, 2);
         tile_regs_acquire();
-        add_tiles_init(StCbs::x, StCbs::x, false);
-        add_tiles(StCbs::x, StCbs::x, 0, 1, 0);
-        if constexpr (StCbs::Kt >= 4) {
-            add_tiles_init(StCbs::x, StCbs::x, true);
-            for (uint32_t i = 2; i < StCbs::Kt; i += 2) {
-                add_tiles(StCbs::x, StCbs::x, i, i + 1, 0);
-            }
+        mul_bcast_rows_init_short(StCbs::x, StCbs::scaler);
+        MATH((llk_math_eltwise_binary_init_with_operands<ELWMUL, BroadcastType::ROW, MathFidelity::LoFi>(
+            StCbs::x, StCbs::scaler, true)));
+        or_elwmul_bcast_row_acc_init<MathFidelity::LoFi>();
+        for (uint32_t i = 0; i < StCbs::Kt; ++i) {
+            ln_prologue::mul<BroadcastType::ROW, MathFidelity::LoFi>(StCbs::x, StCbs::scaler, i, 0, 0);
         }
+        reconfig_data_format(StCbs::x, StCbs::x);
         mul_tiles_init(StCbs::x, StCbs::x);
         MATH((llk_math_eltwise_binary_init_with_operands<ELWMUL, NONE, OR_QFID>(StCbs::x, StCbs::x, false)));
         ln_prologue::mul<BroadcastType::NONE, OR_QFID>(StCbs::x, StCbs::x, 0, 0, 1);
