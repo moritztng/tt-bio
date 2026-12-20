@@ -228,10 +228,23 @@ WH_FAST_LEVERS = FAST_LEVERS - {"ws_lofi", "trimul_t2cm", "trimul_bres_hifi2"} |
 _OF3_BH_TRUNK = frozenset({"ref_memo", "triatt_sdpa_tail", "triatt_sdpa_f32s", "triatt_k1", "triatt_tail_t_pipe",
                            "pair_x8t", "trimul_x8", "trimul_t1_psig", "trimul_t2_psig", "trimul_t1_hrr",
                            "trimul_bres_bh", "opm_b8"})
+# Blackhole --fast stack (bxf-of3-2x Wave 16, paired 44+44 folds vs previous BH --fast, 0 failed/non-finite):
+# S11 PASS (CA-lDDT -0.0009 [-0.0027, +0.0013], pLDDT +0.0011, ipTM +0.0068, DockQ -0.0115 [-0.0287, +0.0011],
+# docking 23 -> 22/44, top pose median 1.260 A vs floor 1.354 A, reproducible 9TY2 median 0.218 A);
+# S512 PASS (CA-lDDT +0.0011 [-0.0006, +0.0032], pLDDT +0.0083, ipTM -0.0044, DockQ -0.0323 [-0.0653, -0.0069],
+# docking 25 -> 24/44, top pose median 1.608 A vs floor 1.777 A). opm_prologue/fused/b8cfg excluded (collapses
+# deep-MSA 9HL2), pair_trans_pb/pair_ln/transition_b8 excluded from --fast, dit_lofi excluded (canary lDDT -0.028).
+_OF3_BH_FAST_2X = frozenset({
+    "dit_shoist", "dit_gres_96", "dit_fc12g_b2a_96", "dit_qkvg_104", "dit_fc12g_fpu",
+    "dit_sdpa_rd", "dit_qkvf_h2", "dit_sig_cons", "dit_sig_bf16", "dit_qbox", "dit_q128",
+    "dit_cond_l1", "conf_bins", "conf_dev_s", "pair_ln_hm", "apb_qkvf_bf16",
+    "trimul_t1_fgate", "trimul_t1_fgmask", "trimul_ln_fused", "trimul_t1_gwrp4",
+    "trimul_t1_xn8", "trimul_t1_lut2z", "triatt_lofi", "ws_resid",
+})
 BH_MODEL_LEVERS = {"openfold3": (
     NORMAL_LEVERS - {"trimul_t2cm"} | NORMAL_MODEL_LEVERS["openfold3"] | _OF3_BH_TRUNK
     | {"pair_trans_pb", "ws_resid", "transition_b8", "pair_ln"},
-    FAST_LEVERS - {"trimul_t2cm"} | _OF3_BH_TRUNK | {"ws_lut2", "dit_hifi2"})}
+    FAST_LEVERS - {"trimul_t2cm"} | _OF3_BH_TRUNK | {"ws_lut2", "dit_hifi2"} | _OF3_BH_FAST_2X)}
 
 def kabsch_rmsd(pred_ca, gt_ca):
     """Optimal-superposition Cα-RMSD (Kabsch). pred_ca, gt_ca: [N, 3].
@@ -275,6 +288,151 @@ class OpenFold3FoldResult:
     @property
     def coordinates(self) -> torch.Tensor:
         return self.samples[self.best_index]
+
+
+_SASA_WORKER_SCRIPT = r"""
+import pickle, struct, sys
+import numpy as np
+import biotite.structure as struc
+
+stdin = sys.stdin.buffer
+stdout = sys.stdout.buffer
+def _read_exact(n):
+    buf = bytearray(n)
+    mv = memoryview(buf)
+    got = 0
+    while got < n:
+        k = stdin.readinto(mv[got:])
+        if not k:
+            return None
+        got += k
+    return bytes(buf)
+
+while True:
+    hdr = _read_exact(4)
+    if hdr is None:
+        break
+    (n,) = struct.unpack("<I", hdr)
+    payload = _read_exact(n)
+    if payload is None:
+        break
+    chains_meta, coords = pickle.loads(payload)
+    values = []
+    for idxs, res_ids, res_names, vdw, maxima in chains_meta:
+        n_a = len(idxs)
+        arr = struc.AtomArray(n_a)
+        arr.coord = coords[idxs]
+        arr.res_id = res_ids
+        arr.res_name = res_names
+        atom_sasa = struc.sasa(arr, vdw_radii=vdw)
+        residue_sasa = struc.apply_residue_wise(arr, atom_sasa, np.sum)
+        rasa = np.clip(residue_sasa / maxima, 0, 1)
+        half = 12
+        smoothed = np.convolve(
+            np.pad(rasa, (half, half), mode="reflect"), np.ones(25), mode="valid"
+        ) / 25
+        values.extend(smoothed)
+    val = float(np.mean(np.asarray(values) > 0.581)) if values else 0.0
+    stdout.write(struct.pack("<d", val))
+    stdout.flush()
+"""
+
+
+class _SasaWorkerPool:
+    """Lightweight subprocess pool running biotite.structure.sasa outside the main process GIL."""
+    def __init__(self, n_workers: int):
+        import atexit, subprocess, sys, threading
+        self._procs = []
+        self._locks = []
+        self._rr = 0
+        self._rr_lock = threading.Lock()
+        for _ in range(max(1, n_workers)):
+            proc = subprocess.Popen(
+                [sys.executable, "-c", _SASA_WORKER_SCRIPT],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                bufsize=0,
+            )
+            self._procs.append(proc)
+            self._locks.append(threading.Lock())
+        atexit.register(self.close)
+
+    def close(self):
+        for proc in self._procs:
+            try:
+                if proc.poll() is None:
+                    proc.stdin.close()
+                    proc.wait(timeout=1.0)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+        self._procs.clear()
+
+    def run(self, chains_meta, coords_np) -> float:
+        import pickle, struct
+        with self._rr_lock:
+            idx = self._rr % len(self._procs)
+            self._rr += 1
+        proc = self._procs[idx]
+        lock = self._locks[idx]
+        data = pickle.dumps((chains_meta, coords_np), protocol=pickle.HIGHEST_PROTOCOL)
+        with lock:
+            proc.stdin.write(struct.pack("<I", len(data)))
+            proc.stdin.write(data)
+            proc.stdin.flush()
+            out = proc.stdout.read(8)
+            if len(out) != 8:
+                raise RuntimeError("sasa worker EOF")
+            return struct.unpack("<d", out)[0]
+
+
+_SASA_META_CACHE: dict = {}
+
+
+def _sasa_chains_meta(atom_array):
+    key = id(atom_array)
+    cached = _SASA_META_CACHE.get(key)
+    if cached is not None and cached[0] is atom_array:
+        return cached[1]
+    import numpy as np
+    import biotite.structure as struc
+    from ._vendor.openfold3.core.data.resources.residues import (
+        RESIDUE_SASA_SCALES, MoleculeType,
+    )
+    prot_idx = np.flatnonzero(atom_array.molecule_type_id == MoleculeType.PROTEIN)
+    if prot_idx.size == 0:
+        meta = []
+    else:
+        prot = atom_array[prot_idx]
+        scale = RESIDUE_SASA_SCALES["Sander"]
+        meta = []
+        starts = struc.get_chain_starts(prot, add_exclusive_stop=True)
+        for ch_start, ch_end in zip(starts[:-1], starts[1:]):
+            sub_idx = prot_idx[ch_start:ch_end]
+            chain = prot[ch_start:ch_end]
+            vdw = np.array([struc.info.vdw_radius_protor(r, a)
+                            for r, a in zip(chain.res_name, chain.atom_name)], dtype=np.float64)
+            _, names = struc.get_residues(chain)
+            maxima = np.array([scale.get(name, 113.0) for name in names], dtype=np.float64)
+            meta.append((sub_idx, chain.res_id.copy(), chain.res_name.copy(), vdw, maxima))
+    if len(_SASA_META_CACHE) > 64:
+        _SASA_META_CACHE.clear()
+    _SASA_META_CACHE[key] = (atom_array, meta)
+    return meta
+
+
+def _disorder_score_fast(sasa_pool, atom_array, coordinates) -> float:
+    if sasa_pool is not None:
+        try:
+            meta = _sasa_chains_meta(atom_array)
+            if not meta:
+                return 0.0
+            coords_np = coordinates.detach().cpu().numpy().astype("float32", copy=False)
+            return sasa_pool.run(meta, coords_np)
+        except Exception:
+            pass
+    return _disorder_score(atom_array, coordinates)
 
 
 def _disorder_score(atom_array, coordinates) -> float:
@@ -337,10 +495,13 @@ def _quat_to_rot(q):
     ], dim=-1).reshape(*q.shape[:-1], 3, 3)
 
 
-def sample_rotation(dtype=torch.float32):
-    q = torch.randn(4, dtype=dtype)
+def sample_rotation(dtype=torch.float32, generator=None):
+    q = torch.randn(4, dtype=dtype, generator=generator)
     q = q / torch.linalg.norm(q)
     return _quat_to_rot(q)                      # [3, 3]
+
+
+_PAE_VEC_CACHE: dict = {}
 
 
 def _pae_bin_vectors(n_tok, asym_id, nb=64, max_a=32.0):
@@ -348,6 +509,11 @@ def _pae_bin_vectors(n_tok, asym_id, nb=64, max_a=32.0):
     PAE / PDE matrices) and the TM kernel at each token count pTM / ipTM and the chain reductions
     normalise on, built with the same expressions as `ConfidenceHead._ptm_iptm` and
     `_chain_confidence`, so `_BinProj` finds them by equality."""
+    key = (int(n_tok), int(nb), float(max_a),
+           None if asym_id is None else asym_id.detach().cpu().long().reshape(-1).numpy().tobytes())
+    cached = _PAE_VEC_CACHE.get(key)
+    if cached is not None:
+        return cached
     centers = (torch.arange(nb, dtype=torch.float32) + 0.5) * (max_a / nb)
     counts = {max(n_tok, 19)}
     if asym_id is not None:
@@ -362,6 +528,9 @@ def _pae_bin_vectors(n_tok, asym_id, nb=64, max_a=32.0):
     for n in sorted(counts):
         d0 = 1.24 * (n - 15) ** (1.0 / 3.0) - 1.8
         vecs.append(1.0 / (1.0 + (centers / d0) ** 2))
+    if len(_PAE_VEC_CACHE) > 64:
+        _PAE_VEC_CACHE.clear()
+    _PAE_VEC_CACHE[key] = vecs
     return vecs
 
 
@@ -383,7 +552,7 @@ def build_dm_device_aux(dev, ft, *, cl0, plm0, atom_mask, atom_to_token_index,
                         npe_q_indices, npe_k_indices, zij_mask, key_block_idxs,
                         invalid_mask, mask_trunked, atom_to_token_mean,
                         token_mask, n_atom, n_token, nb, NP, n_tok_pad,
-                        cl0_d=None, plm0_d=None):
+                        cl0_d=None, plm0_d=None, for_many=False):
     """Mirror the device DiffusionModule aux setup validated in
     tests/test_openfold3_sample_diffusion.py (the exact tensor shapes/dtypes the
     gated OF3DiffusionModule consumes), so fold() feeds the sampler identically.
@@ -399,7 +568,9 @@ def build_dm_device_aux(dev, ft, *, cl0, plm0, atom_mask, atom_to_token_index,
     if plm0_d is None:
         plm0_d = ft(plm0.unsqueeze(0))
     amc = torch.zeros(1, NP, 1); amc[0, :n_atom, 0] = atom_mask.float()
-    amc_na = torch.zeros(1, n_atom, 1); amc_na[0, :, 0] = atom_mask.float()
+    amc_na = None if for_many else torch.zeros(1, n_atom, 1)
+    if amc_na is not None:
+        amc_na[0, :, 0] = atom_mask.float()
     idx = torch.zeros(NP, dtype=torch.long); idx[:n_atom] = atom_to_token_index.long()
     idx_tt = ttnn.from_torch(idx.unsqueeze(0), layout=ttnn.ROW_MAJOR_LAYOUT,
                              device=dev, dtype=ttnn.uint32)
@@ -420,11 +591,11 @@ def build_dm_device_aux(dev, ft, *, cl0, plm0, atom_mask, atom_to_token_index,
 
     return dict(
         cl0_d=cl0_d, plm0_d=plm0_d,
-        amc_d=ft(amc), amc_na_d=ft(amc_na),
+        amc_d=ft(amc), amc_na_d=None if for_many else ft(amc_na),
         idx_tt=idx_tt, flat_tt=flat_tt,
         zij_mask_d=ft_col(zij_mask.unsqueeze(0).unsqueeze(-1)),
         kidx_tt=kidx_tt, valid_d=ft_col(valid), mb_d=ft(mask_bias), pm_d=ft_col(pair_mask_m),
-        mean_d=ft(atom_to_token_mean.unsqueeze(0)),
+        mean_d=None if for_many else ft(atom_to_token_mean.unsqueeze(0)),
         tok_pad_tt=ft(tok_pad.reshape(1, n_tok_pad)),
         tok_col_pad_tt=ft(tok_pad.reshape(1, n_tok_pad, 1)),
     )
@@ -511,27 +682,29 @@ class OpenFold3(Module):
         self.ns_cfg = dict(sigma_data=sigma_data, s_max=160.0, s_min=4e-4, p=7)
 
     def _ft(self, x, dtype=ttnn.bfloat16):
-        return _T.upload(x.float(), dtype, self.device)
+        return _T.upload(x if (dtype == ttnn.bfloat16 and x.dtype == torch.bfloat16) else x.float(),
+                         dtype, self.device)
 
     def _gen_rollout(self, noise_schedule, n_atom, seed):
         """Fresh per-step (rots, trans, noise, t, c_tau) + xl_init for one sample,
-        matching AF3 Algorithm 18/19 RNG call order (rots -> trans -> noise)."""
-        torch.manual_seed(seed)
-        xl_init = noise_schedule[0] * torch.randn(n_atom, 3, dtype=torch.float32)
+        matching AF3 Algorithm 18/19 RNG call order (rots -> trans -> noise).
+        Uses a local per-call torch.Generator so concurrent fold_many threads never race."""
+        gen = torch.Generator().manual_seed(int(seed))
+        xl_init = noise_schedule[0] * torch.randn(n_atom, 3, dtype=torch.float32, generator=gen)
         rots_l, trans_l, noise_l, t_l, c_tau_l = [], [], [], [], []
         for tau in range(len(noise_schedule) - 1):
             c_tau = float(noise_schedule[tau + 1])
             gamma = self.gamma_0 if c_tau > self.gamma_min else 0
             t = float(noise_schedule[tau]) * (gamma + 1)
-            rots = sample_rotation()                              # [3, 3]
-            trans = 1.0 * torch.randn(3, dtype=torch.float32)     # [3]
+            rots = sample_rotation(generator=gen)                              # [3, 3]
+            trans = 1.0 * torch.randn(3, dtype=torch.float32, generator=gen)   # [3]
             noise = self.noise_scale * math.sqrt(max(t * t - float(noise_schedule[tau]) ** 2, 0.0)) \
-                * torch.randn(n_atom, 3, dtype=torch.float32)
+                * torch.randn(n_atom, 3, dtype=torch.float32, generator=gen)
             rots_l.append(rots); trans_l.append(trans); noise_l.append(noise)
             t_l.append(t); c_tau_l.append(c_tau)
         return xl_init, rots_l, trans_l, noise_l, t_l, c_tau_l
 
-    def _confidence(self, sample, si_input, si_trunk, zij_trunk, aux, shared=None):
+    def _confidence(self, sample, si_input, si_trunk, zij_trunk, aux, shared=None, disorder_fut=None, defer_disorder=False, defer_post=False):
         if self.confidence_head is None:
             self.confidence_head = OF3ConfidenceHead(
                 self._confidence_sd, self.device, self.ckc)
@@ -548,82 +721,83 @@ class OpenFold3(Module):
                 atom_mask=aux["repr_batch"]["atom_mask"])
         else:
             representative = sample[aux["representative_atom_indices"].long()]
-        n_tok = si_trunk.shape[0]
+        n_tok = int(si_input.shape[0])
         vecs = _pae_bin_vectors(n_tok, aux.get("asym_id")) if _T.lever("conf_bins") else None
         # A device trunk pair wider than the token count is the fold's bucketed pair: the head
         # runs at that width behind its token mask and the readings are cut back below.
         z_d = None if shared is None else shared.get("zij_trunk_d")
         pad = 0 if z_d is None else int(z_d.shape[1]) - n_tok
         rows = lambda t, k=1: torch.nn.functional.pad(t.float(), (0, 0) * (t.dim() - 1) + (0, pad * k))
+        if disorder_fut is None and aux.get("atom_array") is not None:
+            from concurrent.futures import ThreadPoolExecutor
+            pool = self.__dict__.get("_host_pool")
+            if pool is None:
+                pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="of3-host")
+                self._host_pool = pool
+            disorder_fut = pool.submit(_disorder_score, aux["atom_array"], sample)
         atom_slots = aux["max_atom_per_token_mask"].float()
         out = self.confidence_head.forward(
-            si_input=rows(si_input), si_trunk=rows(si_trunk),
+            si_input=rows(si_input),
+            si_trunk=None if si_trunk is None else rows(si_trunk),
             zij_trunk=None if zij_trunk is None else zij_trunk.float(), repr_x_pred=rows(representative),
             max_atom_per_token_mask=rows(atom_slots, atom_slots.shape[0] // n_tok),
             use_zij_trunk_embedding=True, shared=shared,
             token_mask=rows(torch.ones(n_tok)) if pad else None,
             bin_vectors=None if vecs is None else torch.stack(vecs, -1),
+            need_resolved=False,
         )
-        if pad:
-            cut = {"si_conf": 1, "pae_logits": 2, "pde_logits": 2, "distogram_logits": 2,
-                   "zij_conf": 2, "pae_proj": 2, "pde_proj": 2}
-            out = {k: v if v is None or k not in cut else v[:n_tok] if cut[k] == 1
-                   else v[:n_tok, :n_tok] for k, v in out.items()}
-        if "pae_proj" in out:
-            # The pae / pde heads were reduced on the card: every reading below is softmax(pae)
-            # times one bin vector, so the [N, N, 64] logits never cross.
-            out["pae_logits"] = torch.empty(n_tok, n_tok, 64, device="meta")
-            pae_probs = _BinProj(out["pae_proj"], vecs)
-        bins = (torch.arange(50, dtype=torch.float32) + 0.5) / 50
-        plddt_atom = (torch.softmax(out["plddt_logits"].float(), -1) * bins).sum(-1)
-        from .protenix import ConfidenceHead
-        # pTM and ipTM are a max over ALIGNMENT FRAMES, not over tokens, and a token that
-        # has no frame can win that max and set the score a user's structure is ranked by.
-        # Upstream builds the mask from the predicted coordinates and zeroes the row
-        # (`sample_ranking.py:60-70` -> `confidence.py:154`); `get_token_frame_atoms` is
-        # the same vendored function it calls, so this is their rule and not a second one.
-        # Every token of a structure built from standard residues has a frame, so the mask
-        # is all-ones on a protein-only target and the reading does not move there; it is
-        # ligands and modified residues, which arrive ATOMIZED and must clear an angle
-        # constraint, that it is about.
-        has_frame = None
-        if aux.get("frame_batch") is not None:
-            from ._vendor.openfold3.core.utils.atomize_utils import get_token_frame_atoms
-            _, has_frame = get_token_frame_atoms(
-                batch=aux["frame_batch"], x=sample.float(),
-                atom_mask=aux["frame_batch"]["atom_mask"].float())
-            has_frame = has_frame.bool()
-        # One softmax over the [N, N, 64] PAE bins serves pTM/ipTM, the chain reductions and
-        # the PAE matrix; on the host at 730 tokens each one costs ~0.2 s per sample.
-        if "pae_proj" not in out:
-            pae_probs = torch.softmax(out["pae_logits"].float(), -1)
-        ptm, iptm = ConfidenceHead._ptm_iptm(
-            out["pae_logits"], aux.get("asym_id"), has_frame=has_frame, probs=pae_probs)
-        disorder = _disorder_score(aux["atom_array"], sample) if aux.get("atom_array") is not None else 0.0
-        has_clash = 0.0
-        if all(k in aux for k in ("asym_id", "atom_to_token_index", "atom_mask", "polymer_mask")):
-            has_clash = _has_clash(
-                sample, aux["atom_to_token_index"], aux["asym_id"],
-                aux["atom_mask"], aux["polymer_mask"])
-        ranking_score = rank.ranking_score(
-            iptm=iptm, ptm=ptm, plddt=float(plddt_atom.mean()),
-            disorder=disorder, has_clash=has_clash)
-        # Full matrices as upstream's aggregate_confidence_ranking computes them: the expectation
-        # over 64 bins on 0-32 Å. The distogram is the trunk's, the same for every sample.
-        centers = (torch.arange(64, dtype=torch.float32) + 0.5) * 0.5
-        return {
-            # chain_ptm, chain_iptm and pair_chains_iptm, the same reduction Protenix and
-            # OpenDDE report, over this head's logits and frame mask.
-            **ConfidenceHead._chain_confidence(out["pae_logits"], aux.get("asym_id"),
-                                               has_frame=has_frame, probs=pae_probs),
-            "plddt": float(plddt_atom.mean()), "plddt_atom": plddt_atom,
-            "ptm": ptm, "iptm": iptm, "disorder": disorder,
-            "has_clash": has_clash, "ranking_score": ranking_score,
-            "pae": (pae_probs @ centers if "pae_proj" in out else (pae_probs * centers).sum(-1)),
-            "pde": (out["pde_proj"] if "pae_proj" in out
-                    else (torch.softmax(out["pde_logits"].float(), -1) * centers).sum(-1)),
-            "distogram": out["distogram_logits"],
-        }
+        def _finish_post():
+            nonlocal out
+            if pad:
+                cut = {"si_conf": 1, "pae_logits": 2, "pde_logits": 2, "distogram_logits": 2,
+                       "zij_conf": 2, "pae_proj": 2, "pde_proj": 2}
+                out = {k: v if v is None or k not in cut else v[:n_tok] if cut[k] == 1
+                       else v[:n_tok, :n_tok] for k, v in out.items()}
+            if "pae_proj" in out:
+                out["pae_logits"] = torch.empty(n_tok, n_tok, 64, device="meta")
+                pae_probs = _BinProj(out["pae_proj"], vecs)
+            else:
+                pae_probs = torch.softmax(out["pae_logits"].float(), -1)
+            bins = (torch.arange(50, dtype=torch.float32) + 0.5) / 50
+            plddt_atom = (torch.softmax(out["plddt_logits"].float(), -1) * bins).sum(-1)
+            from .protenix import ConfidenceHead
+            has_frame = None
+            if aux.get("frame_batch") is not None:
+                from ._vendor.openfold3.core.utils.atomize_utils import get_token_frame_atoms
+                _, has_frame = get_token_frame_atoms(
+                    batch=aux["frame_batch"], x=sample.float(),
+                    atom_mask=aux["frame_batch"]["atom_mask"].float())
+                has_frame = has_frame.bool()
+            ptm, iptm = ConfidenceHead._ptm_iptm(
+                out["pae_logits"], aux.get("asym_id"), has_frame=has_frame, probs=pae_probs)
+            has_clash = 0.0
+            if all(k in aux for k in ("asym_id", "atom_to_token_index", "atom_mask", "polymer_mask")):
+                has_clash = _has_clash(
+                    sample, aux["atom_to_token_index"], aux["asym_id"],
+                    aux["atom_mask"], aux["polymer_mask"])
+            if defer_disorder and disorder_fut is not None and not defer_post:
+                disorder = None
+                ranking_score = None
+            else:
+                disorder = disorder_fut.result() if disorder_fut is not None else 0.0
+                ranking_score = rank.ranking_score(
+                    iptm=iptm, ptm=ptm, plddt=float(plddt_atom.mean()),
+                    disorder=disorder, has_clash=has_clash)
+            centers = (torch.arange(64, dtype=torch.float32) + 0.5) * 0.5
+            return {
+                **ConfidenceHead._chain_confidence(out["pae_logits"], aux.get("asym_id"),
+                                                   has_frame=has_frame, probs=pae_probs),
+                "plddt": float(plddt_atom.mean()), "plddt_atom": plddt_atom,
+                "ptm": ptm, "iptm": iptm, "disorder": disorder,
+                "has_clash": has_clash, "ranking_score": ranking_score,
+                "pae": (pae_probs @ centers if "pae_proj" in out else (pae_probs * centers).sum(-1)),
+                "pde": (out["pde_proj"] if "pae_proj" in out
+                        else (torch.softmax(out["pde_logits"].float(), -1) * centers).sum(-1)),
+                "distogram": out["distogram_logits"],
+            }
+        if defer_post:
+            return _finish_post
+        return _finish_post()
 
     @_T.under_lever_scope
     def fold(self, *, template_feat, msa_feat, s_input, relpos, token_bonds,
@@ -780,11 +954,9 @@ class OpenFold3(Module):
         if confidence_aux_host is not None:
             if progress_fn is not None:
                 progress_fn("confidence", step=0, total=0)
-            si_trunk = torch.Tensor(ttnn.to_torch(si_trunk_d)).float().reshape(n_token, -1)
-            # Trunk terms, computed with the first sample; the device trunk pair lets the head
-            # build each sample's pair embedding and the distogram on device, so the pair itself
-            # never comes back (OF3ConfidenceHead._z_embed_device).
-            shared = {"zij_trunk_d": zij_trunk_d}
+            dev_s = _T.lever("conf_dev_s")
+            si_trunk = None if dev_s else torch.Tensor(ttnn.to_torch(si_trunk_d)).float().reshape(n_token, -1)
+            shared = {"zij_trunk_d": zij_trunk_d, "si_trunk_d": si_trunk_d, "si_input_d": si_input_dev}
             if not distogram:
                 shared["distogram"] = None
             confidence = [
@@ -801,3 +973,257 @@ class OpenFold3(Module):
         else:
             best_index = 0
         return OpenFold3FoldResult(samples, confidence, best_index)
+
+    @_T.under_lever_scope
+    @_T.under_lever_scope
+    def fold_many(self, targets: list[dict], *, no_rollout_steps: int,
+                  progress_fn=None, distogram: bool = False):
+        """Fold B distinct targets sharing `(n_token, NP, nb)` in ONE batched diffusion rollout.
+
+        Each target runs its own trunk, diffusion conditioning pair, and atom-encoder invariants
+        (zero cross-fold contamination), then all B targets step together through ONE traced
+        `[B, NP, 3]` `edm_device` rollout (`sampler.rollout_many`), followed by overlapped host
+        `_disorder_score` + device confidence heads. Returns `list[OpenFold3FoldResult]`."""
+        if len(targets) == 1:
+            t0 = targets[0]
+            return [self.fold(
+                template_feat=t0["template_feat"], msa_feat=t0["msa_feat"],
+                s_input=t0["s_input"], relpos=t0["relpos"], token_bonds=t0["token_bonds"],
+                token_mask=t0["token_mask"], dm_aux_host=t0["dm_aux_host"],
+                n_atom=t0["n_atom"], n_token=t0["n_token"],
+                no_rollout_steps=no_rollout_steps, seed=t0["seed"], no_samples=1,
+                confidence_aux_host=t0.get("confidence_aux_host"),
+                progress_fn=progress_fn, template_slots=t0.get("template_slots"),
+                distogram=distogram)]
+
+        import torch.nn.functional as F
+        from concurrent.futures import ThreadPoolExecutor
+        from .openfold3_sample_diffusion import pad_dim
+        from .token_axis import (TILE, bucket_enabled, bucket_multiple, bucketed_width,
+                                 pad_amount, pad_poison, token_pad_masks_tt)
+        ft = self._ft
+        B = len(targets)
+        n_token = int(targets[0]["n_token"])
+        nb = int(targets[0]["dm_aux_host"]["nb"])
+        NP = int(targets[0]["dm_aux_host"]["NP"])
+        n_tok_pad = bucketed_width(n_token, TILE)
+        assert bucket_multiple("openbind") == bucket_multiple("openfold3")
+        tok_pad = pad_amount(n_token, bucket_multiple("openfold3")) if bucket_enabled() else 0
+        n_tok_trunk = n_token + tok_pad
+        pair_bucketed = bool(tok_pad) and n_tok_trunk == n_tok_pad
+
+        for k, tk in enumerate(targets):
+            assert int(tk["n_token"]) == n_token and int(tk["dm_aux_host"]["NP"]) == NP and int(tk["dm_aux_host"]["nb"]) == nb, (
+                f"fold_many target {k} bucket mismatch")
+
+        # Launch per-target diffusion RNG draws on CPU while trunks run on device.
+        pool = self.__dict__.get("_host_pool_many")
+        if pool is None:
+            pool = ThreadPoolExecutor(max_workers=min(4, max(1, B)), thread_name_prefix="of3-dis")
+            self._host_pool_many = pool
+        noise_schedule = create_noise_schedule(no_rollout_steps, **self.ns_cfg)
+        n_atoms_pre = [int(tk["n_atom"]) for tk in targets]
+        rng_pool = self.__dict__.get("_rng_pool_many")
+        if rng_pool is None:
+            rng_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="of3-rng")
+            self._rng_pool_many = rng_pool
+        seeds_pre = [int(tk["seed"]) for tk in targets]
+        def _build_pre_smp():
+            rls = [self._gen_rollout(noise_schedule, n_atoms_pre[k], seeds_pre[k]) for k in range(B)]
+            return rls, self.sampler.pack_rollout_many_steps(
+                [r[1] for r in rls], [r[2] for r in rls], [r[3] for r in rls], n_atoms_pre, NP)
+        pack_fut = rng_pool.submit(_build_pre_smp)
+
+        # 1. Per-target trunk + conditioning pair + NPE/pair-update invariants
+        si_trunks, si_inputs, zij_trunks, zij_pads = [], [], [], []
+        cl_pads, plms, amcs, kidx_list, valid_list, mb_list = [], [], [], [], [], []
+        tok_masks, tok_pads, tok_col_pads = [], [], []
+        idxs_host, means_host, atom_masks_host, n_atoms = [], [], [], []
+        _to_act = (lambda t: self.sampler.to_act_dtype(t)) if self.sampler._act_dtype != ttnn.bfloat16 else (lambda t: t)
+
+        for k, tk in enumerate(targets):
+            prep_fn = tk.get("prepare")
+            if prep_fn is not None:
+                prep_fn(tk)
+            s_input = tk["s_input"]
+            relpos = tk["relpos"]
+            token_bonds = tk["token_bonds"]
+            token_mask = tk["token_mask"]
+            template_feat = tk["template_feat"]
+            msa_feat = tk["msa_feat"]
+            dm_aux_host = tk["dm_aux_host"]
+            n_atom = int(tk["n_atom"])
+            n_atoms.append(n_atom)
+
+            s_input_d = ft(s_input.unsqueeze(0))
+            relpos_dev = None
+            if isinstance(relpos, tuple):
+                if not pair_bucketed:
+                    relpos_dev = pair_lookup_device(*relpos, self.device)
+                relpos = relpos[1][relpos[0].long()] if tok_pad else None
+            elif not pair_bucketed:
+                relpos_dev = ft(relpos.unsqueeze(0))
+            token_bonds_dev = ft(token_bonds.unsqueeze(0).unsqueeze(-1))
+            if tok_pad:
+                q = pad_poison()
+                _pad2 = lambda t: F.pad(t, (0, 0, 0, tok_pad, 0, tok_pad), value=q)
+                s_input_t = ft(F.pad(s_input, (0, 0, 0, tok_pad), value=q).unsqueeze(0))
+                relpos_t = ft(_pad2(relpos).unsqueeze(0))
+                token_bonds_t = ft(F.pad(token_bonds, (0, tok_pad, 0, tok_pad), value=q)
+                                   .unsqueeze(0).unsqueeze(-1))
+                tmpl_h = {key: _pad2(v) for key, v in template_feat.items()}
+                msa_d = F.pad(msa_feat, (0, 0, 0, tok_pad), value=q).unsqueeze(0)
+                _, pair_mask_pad, attn_mask_pad = token_pad_masks_tt(n_token, n_tok_trunk, self.device)
+            else:
+                s_input_t, relpos_t, token_bonds_t = s_input_d, relpos_dev, token_bonds_dev
+                tmpl_h = template_feat
+                msa_d = msa_feat.unsqueeze(0)
+                pair_mask_pad = attn_mask_pad = None
+
+            s_init_d, z_init_d = self.input_glue(s_input_t, relpos_t, token_bonds_t)
+            s_trunk_d, z_trunk_d = self.trunk(
+                s_init_d, z_init_d, tmpl_h, msa_d, s_input_t,
+                progress_fn=progress_fn, template_slots=tk.get("template_slots"),
+                pair_mask=pair_mask_pad, attn_mask=attn_mask_pad)
+            if tok_pad:
+                s_trunk_d = ttnn.slice(s_trunk_d, (0, 0, 0), (1, n_token, s_trunk_d.shape[2]))
+                if pair_bucketed:
+                    relpos_dev = relpos_t
+                else:
+                    z_trunk_d = ttnn.slice(z_trunk_d, (0, 0, 0, 0),
+                                           (1, n_token, n_token, z_trunk_d.shape[3]))
+                    ttnn.deallocate(relpos_t)
+                for t in (s_input_t, token_bonds_t, pair_mask_pad, attn_mask_pad):
+                    ttnn.deallocate(t)
+            else:
+                ttnn.deallocate(token_bonds_dev)
+
+            tm_pair = F.pad(token_mask, (0, tok_pad)) if pair_bucketed else token_mask
+            pair_mask_dev = ft((tm_pair[:, None] * tm_pair[None, :]).unsqueeze(-1).unsqueeze(0))
+            tok_mask_dev = ft(token_mask.reshape(1, n_token, 1))
+
+            # Build conditioned pair + atom-encoder invariants now and free transient inputs
+            zij_in = _to_act(z_trunk_d)
+            relp_in = _to_act(relpos_dev)
+            zij_cond = self.sampler.dc.pair(zij_in, relp_in, pair_mask_dev)
+            if zij_in is not z_trunk_d:
+                ttnn.deallocate(zij_in)
+            if relp_in is not relpos_dev:
+                ttnn.deallocate(relp_in)
+            ttnn.deallocate(relpos_dev)
+            n_pair = int(zij_cond.shape[1])
+            if n_pair != n_token:
+                pm_a = pair_mask_dev if self.sampler._act_dtype == ttnn.bfloat16 else _to_act(pair_mask_dev)
+                zij_cond = ttnn.multiply_(zij_cond, pm_a)
+                if pm_a is not pair_mask_dev:
+                    ttnn.deallocate(pm_a)
+            ttnn.deallocate(pair_mask_dev)
+            zij_pad = pad_dim(zij_cond, self.sampler._act_dtype, n_pair, n_tok_pad, dims=2)
+            if zij_pad is not zij_cond:
+                ttnn.deallocate(zij_cond)
+
+            aux = build_dm_device_aux(
+                self.device, ft,
+                cl0=dm_aux_host["cl0"], plm0=dm_aux_host["plm0"],
+                atom_mask=dm_aux_host["atom_mask"],
+                atom_to_token_index=dm_aux_host["atom_to_token_index"],
+                npe_q_indices=dm_aux_host["npe_q_indices"],
+                npe_k_indices=dm_aux_host["npe_k_indices"],
+                zij_mask=dm_aux_host["zij_mask"],
+                key_block_idxs=dm_aux_host["key_block_idxs"],
+                invalid_mask=dm_aux_host["invalid_mask"],
+                mask_trunked=dm_aux_host["mask_trunked"],
+                atom_to_token_mean=dm_aux_host["atom_to_token_mean"],
+                token_mask=token_mask, n_atom=n_atom, n_token=n_token, nb=nb, NP=NP,
+                n_tok_pad=n_tok_pad,
+                cl0_d=dm_aux_host.get("cl0_d"), plm0_d=dm_aux_host.get("plm0_d"), for_many=True)
+
+            cl_pad_k, plm_k = self.sampler.dm._invariants(
+                _to_act(aux["cl0_d"]), _to_act(aux["plm0_d"]), _to_act(s_trunk_d), zij_pad,
+                _to_act(aux["amc_d"]), aux["idx_tt"], aux["flat_tt"],
+                _to_act(aux["zij_mask_d"]), aux["kidx_tt"], _to_act(aux["valid_d"]),
+                _to_act(aux["pm_d"]), NP, nb)
+            for key in ("cl0_d", "plm0_d", "amc_na_d", "idx_tt", "flat_tt", "zij_mask_d", "pm_d", "mean_d"):
+                if aux[key] is not None:
+                    ttnn.deallocate(aux[key])
+
+            si_trunks.append(s_trunk_d)
+            si_inputs.append(s_input_d)
+            zij_trunks.append(z_trunk_d)
+            zij_pads.append(zij_pad)
+            cl_pads.append(cl_pad_k)
+            plms.append(plm_k)
+            amcs.append(aux["amc_d"])
+            kidx_list.append(aux["kidx_tt"])
+            valid_list.append(aux["valid_d"])
+            mb_list.append(aux["mb_d"])
+            tok_masks.append(tok_mask_dev)
+            tok_pads.append(aux["tok_pad_tt"])
+            tok_col_pads.append(aux["tok_col_pad_tt"])
+            idxs_host.append(dm_aux_host["atom_to_token_index"])
+            means_host.append(dm_aux_host["atom_to_token_mean"])
+            atom_masks_host.append(dm_aux_host["atom_mask"].float().reshape(n_atom))
+
+        # 2. Batched cross-fold diffusion rollout (ONE traced [B, NP, 3] edm_device loop)
+        rollouts, pre_smp_packed = pack_fut.result()
+        _, _, _, _, t_l, c_tau_l = rollouts[0]
+        kidx_host_list = [t["dm_aux_host"]["key_block_idxs"] for t in targets]
+        xl_finals = self.sampler.rollout_many(
+            [r[0] for r in rollouts], atom_masks_host,
+            si_trunks, si_inputs, zij_pads, cl_pads, plms, amcs,
+            idxs_host, kidx_list, valid_list, mb_list, means_host,
+            tok_masks, tok_pads, tok_col_pads,
+            n_atoms, NP, nb, n_token, n_tok_pad,
+            [r[1] for r in rollouts], [r[2] for r in rollouts], [r[3] for r in rollouts],
+            t_l, c_tau_l, self.step_scale, progress_fn=progress_fn, pre_smp=pre_smp_packed,
+            kidx_host=kidx_host_list)
+        del rollouts
+
+        # Free diffusion-only device tensors before confidence heads
+        for grp in (zij_pads, cl_pads, plms, amcs, kidx_list, valid_list, mb_list,
+                    tok_masks, tok_pads, tok_col_pads):
+            for t in grp:
+                ttnn.deallocate(t)
+
+        # 3. Overlapped non-GIL subprocess _disorder_score + device confidence heads + deferred post-processing
+        sasa_pool = self.__dict__.get("_sasa_pool")
+        if sasa_pool is None and B > 1:
+            try:
+                sasa_pool = _SasaWorkerPool(min(4, B))
+                self._sasa_pool = sasa_pool
+            except Exception:
+                sasa_pool = None
+        disorder_futs = []
+        for k, tk in enumerate(targets):
+            caux = tk.get("confidence_aux_host")
+            if caux is not None and caux.get("atom_array") is not None:
+                disorder_futs.append(pool.submit(_disorder_score_fast, sasa_pool, caux["atom_array"], xl_finals[k]))
+            else:
+                disorder_futs.append(None)
+
+        dev_s = _T.lever("conf_dev_s")
+        post_futs = []
+        for k, tk in enumerate(targets):
+            caux = tk.get("confidence_aux_host")
+            if caux is not None:
+                si_trunk_h = None if dev_s else torch.Tensor(ttnn.to_torch(si_trunks[k])).float().reshape(n_token, -1)
+                shared = {"zij_trunk_d": zij_trunks[k], "si_trunk_d": si_trunks[k], "si_input_d": si_inputs[k]}
+                if not distogram:
+                    shared["distogram"] = None
+                post_fn = self._confidence(xl_finals[k], tk["s_input"], si_trunk_h, None,
+                                           caux, shared, disorder_fut=disorder_futs[k],
+                                           defer_post=True)
+                post_futs.append(pool.submit(post_fn))
+                if "z_ij_d" in shared:
+                    li_d, lj_d, tables_d = shared["z_ij_d"]
+                    for t in (li_d, lj_d, *tables_d):
+                        ttnn.deallocate(t)
+            else:
+                post_futs.append(None)
+            for t in (si_trunks[k], si_inputs[k], zij_trunks[k]):
+                ttnn.deallocate(t)
+        results = []
+        for k, pf in enumerate(post_futs):
+            conf = [pf.result()] if pf is not None else []
+            results.append(OpenFold3FoldResult([xl_finals[k]], conf, 0))
+        return results

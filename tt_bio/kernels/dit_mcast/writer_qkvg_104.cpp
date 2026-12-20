@@ -47,7 +47,10 @@ void kernel_main() {
     else if (lx < 8) { r_idx = lx; c_idx = W_BAND + (ly - 8); }
     else { r_idx = (ly == 8) ? (lx - 8) : (5 + (lx - 8)); c_idx = 15; }
 
-    const uint32_t row0 = r_idx * 2, row1 = row0 + 1;
+#ifndef QKVG_M_CHUNKS
+#define QKVG_M_CHUNKS 1
+#endif
+    const uint32_t row0_base = r_idx * 2;
     const uint32_t n_start = c_idx * N_STRIDE;
     const uint32_t n_end = (n_start + N_STRIDE < NT_TOT) ? (n_start + N_STRIDE) : NT_TOT;
     const uint32_t n_sub = (n_end - n_start) / 2;
@@ -130,13 +133,13 @@ void kernel_main() {
     };
 
     const uint32_t half_bytes = 24 * tb_w;
-    uint32_t out_done = 0;
+    uint32_t out_ns = 0, out_mc = 0;
     auto drain_one = [&]() {
-        const uint32_t ons = out_done;
-        const uint32_t ont0 = n_start + ons * 2;
+        const uint32_t ont0 = n_start + out_ns * 2;
         const bool ois_g = (ont0 >= NT_Q);
         const uint32_t os = ois_g ? NT_G : NT_Q;
         const uint32_t oc = ois_g ? (ont0 - NT_Q) : ont0;
+        const uint32_t row0 = out_mc * 16 + row0_base, row1 = row0 + 1;
         const uint32_t ro = get_read_ptr(cb_out);
         if (ois_g) {
             noc_async_write_page(row0 * os + oc,     og_acc, ro);
@@ -150,7 +153,10 @@ void kernel_main() {
             noc_async_write_page(row1 * os + oc + 1, oq_acc, ro + 3 * tb_o);
         }
         cb_pop_front(cb_out, 4);
-        ++out_done;
+        if (++out_mc == QKVG_M_CHUNKS) {
+            out_mc = 0;
+            ++out_ns;
+        }
     };
 
     for (uint32_t ns = 0; ns < n_sub; ++ns) {
@@ -221,9 +227,17 @@ void kernel_main() {
         if constexpr (OVLP_OUT) {
             while (cb_pages_available_at_front(cb_out, 4)) drain_one();
         }
+#if QKVG_M_CHUNKS > 1
+        if (ns > 0) {
+            while (out_ns < ns) {
+                cb_wait_front(cb_out, 4);
+                drain_one();
+            }
+        }
+#endif
     }
 
-    for (uint32_t ns = out_done; ns < n_sub; ++ns) {
+    while (out_ns < n_sub) {
         cb_wait_front(cb_out, 4);
         drain_one();
     }
