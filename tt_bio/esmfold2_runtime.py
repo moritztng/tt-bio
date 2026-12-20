@@ -2153,6 +2153,8 @@ _BH_KNOBS = (
     ("trimul_tail", "T2_WOVERLAP", True),
     ("trimul_tail", "T2_RD_GZ", 0),
     ("trimul_tail", "T1_NB", {(12, 16, 12): 8, (8, 16, 8): 4}),
+    ("trimul_tail", "T1_GATH_WR", 2),
+    ("trimul_tail", "T1_ZPIPE", 2),
     ("bmm_res", "DRAM_TAIL_SPLIT", 8),
     ("bmm_res", "WHOLE_CH", True),
     ("pair_swiglu_ws", "WS_LN_BLK", 4),
