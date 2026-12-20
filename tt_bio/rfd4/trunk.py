@@ -2463,7 +2463,7 @@ class Trunk(_TokLinMixin, Module):
 
     @under_lever_scope
     def __call__(self, s_init, z_init, conds, masks, *, prev=None, return_penultimate=False, need_pair=True,
-                 cond_packed=None):
+                 cond_packed=None, z_masked=False):
         """`conds[k]` is cycle k's conditioning ([b, n, dim_cond]); upstream recomputes it each cycle
         because it carries the remaining-pass count. `masks` is `trunk_masks(...)` built with this
         trunk's residual dtype. Returns the final (s, z) in the residual dtype; the inputs survive.
@@ -2480,7 +2480,7 @@ class Trunk(_TokLinMixin, Module):
         # and the right dtype the input is read as it is: nothing writes to it, so no copy is needed.
         inputs = s_init, z_init
         s_init = _masked_copy(s_init, res_mask, self.residual_dtype, alias=True)
-        z_init = _masked_copy(z_init, res_pair_mask_c, zd, alias=True)
+        z_init = _masked_copy(z_init, None if z_masked else res_pair_mask_c, zd, alias=True)
         # a float32 pair stream takes its recycle as one dual write, which also gives the next pass its bf16 copy
         low = self.dtype if zd == ttnn.float32 and self.dtype == ttnn.bfloat16 else None
         borrowed = prev if prev is not None else (None, None)
@@ -2680,8 +2680,13 @@ class Trunk(_TokLinMixin, Module):
         masks = self.masks_for(m, device)
         mc = m[..., None]
         s = up(pad(s_init.float(), [1]) * mc, self.residual_dtype)
+        z_masked = False
         if z_builder is not None:
-            z = z_builder(z_init, npad)  # masked on entry to the trunk, like the uploaded one
+            if getattr(z_builder, "use_rfd4_pair_init", False):
+                z = z_builder(z_init, npad, out_dtype=self.pair_dtype(masks), mask=m)
+                z_masked = bool(getattr(z_builder, "last_masked", False))
+            else:
+                z = z_builder(z_init, npad)  # masked on entry to the trunk, like the uploaded one
         else:
             z = up(pad(z_init.float(), [1, 2]) * (mc[:, :, None] * mc[:, None, :]), self.pair_dtype(masks))
         packed = self.pack_conds_host(conds, mask, device, padded=(npad > 0))
@@ -2706,6 +2711,8 @@ class Trunk(_TokLinMixin, Module):
             call_kw["need_pair"] = False
         if cond_packed is not None:
             call_kw["cond_packed"] = cond_packed
+        if z_masked:
+            call_kw["z_masked"] = True
         for _ in range(3):
             learned = refusals_learned()
             s_out, z_out = self(s, z, cs, masks, **call_kw)
@@ -2713,7 +2720,7 @@ class Trunk(_TokLinMixin, Module):
                 break
             ttnn.deallocate(s_out)
             ttnn.deallocate(z_out)
-        self.after_pass(device, s, z, cs, masks, need_pair=pair, cond_packed=cond_packed)
+        self.after_pass(device, s, z, cs, masks, need_pair=pair, cond_packed=cond_packed, z_masked=z_masked)
         return n, pair, (s_out, z_out), (s, z, *cs), tuple(self._ran)
 
     @property
@@ -2761,7 +2768,7 @@ class Trunk(_TokLinMixin, Module):
         self._ran = tr["ran"]
         return tr["out"]
 
-    def after_pass(self, device, s, z, cs, masks, *, need_pair: bool = True, cond_packed=None):
+    def after_pass(self, device, s, z, cs, masks, *, need_pair: bool = True, cond_packed=None, z_masked: bool = False):
         """Capture this shape once the eager calls before it have settled every lazy cache.
 
         Two eager calls first, as esmfold2's diffusion step does: a capture that records a cache
@@ -2786,6 +2793,8 @@ class Trunk(_TokLinMixin, Module):
             call_kw["need_pair"] = False
         if cond_packed is not None:
             call_kw["cond_packed"] = cond_packed
+        if z_masked:
+            call_kw["z_masked"] = True
         rise = self.__dict__.setdefault("_trace_rise", {})
         if key not in rise:
             out, rise[key] = dram_rise(
