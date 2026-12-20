@@ -1325,6 +1325,22 @@ passes (n=64 per arm, Rg KS d=0.2344 p=0.0600, delta +0.0162 A vs 0.6172 A seed 
 and 512 b4 CIFs pass parity (`rg_delta` -0.1609 A, zero outliers or non-finite coords). All promoted levers
 either live in `TRAIN_DROPS` or are gated by `not ops.taping()`, so training numerics do not move.
 
+On Blackhole, both normal and `--fast` modes also enable the four T1 levers (`rfd4.trunk.BH_T1_LEVERS`):
+`t1_ln_nogb`, `trimul_t1_xn8`, `trimul_t1_wpair`, and `trimul_t1_gwrp4` (55 levers total in `BH_NORMAL_LEVERS`
+and `BH_FAST_LEVERS`). `t1_ln_nogb` and `trimul_t1_xn8` free 141,312 B of L1 on Blackhole, letting `trimul_t1_wpair`
+(`T1_WPAIR=2`, bit-exact) and `trimul_t1_gwrp4` (`T1_GATH_WR=2` + `T1_PAIR4=1`, bit-exact) fit inside the 0.85 L1
+gate (`1204736 <= 1242496 B` unmasked; masked 352 falls back cleanly to `wpair=2, pair4=0` at `1230336 B`). On `qb2`
+card 2 (`p300c-dev`), alternating ABBA runs vs the 51-lever Blackhole base cut `design_s` from 55.579 to 50.914 s at
+512 b4 (+9.16% raw, +10.58% @1350, AICLK 1209/1194 MHz; `nx == nxw == nxwg` bit-exact), 111.672 to 102.760 s at
+256 b32 (+8.67% raw, +9.26% @1350, dps 0.27997 to 0.29990, 1.0712x, AICLK 1209/1202 MHz), and 120.256 to 112.873 s
+at 128 b128 (+6.54% raw, +8.79% @1350, dps 1.03497 to 1.10481, 1.0675x, AICLK 1212/1187 MHz; brief `b` dips to
+1006/800 MHz). At 352 b4, normal (25.165 s @1225 MHz) and `--fast` (24.969 s @1237 MHz) share one digest
+(`59dfe289aff4`), and 512 b16 l2 runs at 0.07281 designs/s (211.847 s, AICLK 1231/1193 MHz). The 128 b16 binder grade
+passes (n=64 per arm, Rg KS d=0.25 p=0.0392, delta -0.0178 A vs 0.6172 A seed floor, inside floor; bond/clash p=1.0,
+zero non-finite coords, 64/64 unique; grade mean 0.94547 to 1.00563 designs/s, 1.0636x at AICLK 1273/1281 MHz).
+512 b4 (`rg_delta` +0.0404 A), 256 b32 (`+0.1041 A`), and 128 b128 (`+0.0004 A`) CIFs pass with zero non-finite coords.
+All four levers live in `TRAIN_DROPS`, so R4T training is unchanged.
+
 Default on for RFD4 on Wormhole (normal and `--fast`, `WH_NORMAL_LEVERS` / `WH_FAST_LEVERS`): `rfd4_pair_init` runs
 the single-pass on-card initial pair kernel with a static `PairPalette` table (eliminating the per-step host bin
 build, `z_init` fp32 write, and trunk-entry `_masked_copy` cast). It stays opt-in on Blackhole (-0.52% at 512 b16 l2)
