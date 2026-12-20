@@ -2267,3 +2267,297 @@ def fold_complex(model, chains, *, num_loops=3, num_sampling_steps=20,
         ranked = sorted(res, key=lambda r: float(r.plddt.mean()), reverse=True)
         return ranked if return_all else ranked[0]
     return [res] if return_all else res
+
+
+def _run_trunk_stage(model, features, *, num_loops=3, seed=0):
+    """Run ESMFold2's per-fold LM + resident trunk + distogram stage up to diffusion conditioning.
+    Mirrors ESMFold2Model.forward() lines 876-1014 without modifying _vendor."""
+    from contextlib import nullcontext
+    from tt_bio._vendor.esm.models.esmfold2.processor import _seed_context
+    from tt_bio._vendor.esmfold2_hf.modeling_esmfold2 import (
+        CHAR_VOCAB_SIZE, MAX_ATOMIC_NUMBER, NUM_RES_TYPES,
+    )
+    import ttnn
+
+    tok_mask = features["token_attention_mask"]
+    atm_mask = features["atom_attention_mask"]
+    disto_idx = features["distogram_atom_idx"]
+    res_type = features["res_type"]
+    msa = features.get("msa")
+    msa_attention_mask = features.get("msa_attention_mask")
+    has_deletion = features.get("has_deletion")
+    deletion_value = features.get("deletion_value")
+    deletion_mean = features.get("deletion_mean")
+    ref_pos = features["ref_pos"]
+    ref_element = features["ref_element"]
+    ref_charge = features["ref_charge"]
+    ref_atom_name_chars = features["ref_atom_name_chars"]
+    ref_space_uid = features["ref_space_uid"]
+    atom_to_token = features["atom_to_token"]
+    residue_index = features["residue_index"]
+    asym_id = features["asym_id"]
+    sym_id = features["sym_id"]
+    entity_id = features["entity_id"]
+    token_index = features["token_index"]
+    token_bonds = features["token_bonds"]
+    mol_type = features["mol_type"]
+    input_ids = features.get("input_ids")
+    lm_hidden_states = features.get("lm_hidden_states")
+
+    total_steps = max(1, int(num_loops) + 1)
+
+    with torch.no_grad(), (_seed_context(seed) if seed is not None else nullcontext()):
+        if PAIR_STATE_THREAD and not (
+            int(tok_mask.shape[0]) == 1 and not model.training
+            and E.gate(_DEV_PAIR_STATE, "ef2_dev_pair_state")
+        ):
+            pass  # _init_pair_state falls back cleanly if thread was not pre-started
+
+        if res_type.dim() == 2:
+            res_type_oh = F.one_hot(res_type.long(), num_classes=NUM_RES_TYPES).float()
+            res_type_oh = res_type_oh * tok_mask.unsqueeze(-1).float()
+        else:
+            res_type_oh = res_type.float()
+
+        if msa is not None:
+            msa_oh_profile = F.one_hot(msa.long(), num_classes=NUM_RES_TYPES).float()
+            if msa_attention_mask is not None:
+                mask_f = msa_attention_mask.float().unsqueeze(-1)
+                msa_oh_profile = msa_oh_profile * mask_f
+                valid_seq_count = msa_attention_mask.float().sum(dim=1).clamp(min=1)
+                profile = msa_oh_profile.sum(dim=1) / valid_seq_count.unsqueeze(-1)
+            else:
+                profile = msa_oh_profile.mean(dim=1)
+        else:
+            profile = res_type_oh
+
+        if deletion_mean is None:
+            deletion_mean = torch.zeros(
+                res_type.shape[0], res_type.shape[1], device=res_type.device
+            )
+
+        ref_element_oh = F.one_hot(ref_element.long(), num_classes=MAX_ATOMIC_NUMBER).float()
+        ref_atom_name_chars_oh = F.one_hot(ref_atom_name_chars.long(), num_classes=CHAR_VOCAB_SIZE).float()
+        atm_mask_f = atm_mask.float()
+        ref_element_oh = ref_element_oh * atm_mask_f.unsqueeze(-1)
+        ref_atom_name_chars_oh = ref_atom_name_chars_oh * atm_mask_f.unsqueeze(-1).unsqueeze(-1)
+        atom_to_token = atom_to_token * atm_mask.long()
+
+        x_inputs = model.inputs_embedder(
+            aatype=res_type_oh,
+            profile=profile.float(),
+            deletion_mean=deletion_mean.float(),
+            ref_pos=ref_pos,
+            atom_attention_mask=atm_mask,
+            ref_space_uid=ref_space_uid,
+            ref_charge=ref_charge,
+            ref_element=ref_element_oh,
+            ref_atom_name_chars=ref_atom_name_chars_oh,
+            atom_to_token=atom_to_token,
+        )
+        z_init, relative_position_encoding, token_bonds_encoding = model._pair_init(
+            x_inputs, residue_index, asym_id, sym_id, entity_id, token_index, token_bonds
+        )
+        if lm_hidden_states is None and input_ids is not None and model._esmc is not None:
+            lm_hidden_states = model._compute_lm_hidden_states(
+                input_ids, asym_id, residue_index, mol_type, tok_mask
+            )
+        lm_z = model.language_model(lm_hidden_states.detach()) if lm_hidden_states is not None else None
+        del lm_hidden_states
+
+        pair_mask = tok_mask[:, :, None].float() * tok_mask[:, None, :].float()
+        z = model._init_pair_state(z_init)
+        a, b = model._discretized_dynamics()
+        a = a.view(1, 1, 1, -1).to(device=z.device, dtype=z.dtype)
+        b_mat = b.to(device=z.device, dtype=z.dtype)
+
+        _msa_kwargs = None
+        if model.msa_encoder is not None and msa is not None:
+            B_msa, M, L_msa = msa.shape
+            msa_oh = F.one_hot(msa.permute(0, 2, 1).long(), num_classes=NUM_RES_TYPES).float()
+            msa_attn = (
+                msa_attention_mask.permute(0, 2, 1).float()
+                if msa_attention_mask is not None
+                else tok_mask[:, :, None].expand(-1, -1, M).float()
+            )
+            msa_oh = msa_oh * msa_attn.unsqueeze(-1)
+            hd = (has_deletion.permute(0, 2, 1).float() if has_deletion is not None
+                  else torch.zeros(B_msa, L_msa, M, device=msa.device))
+            dv = (deletion_value.permute(0, 2, 1).float() if deletion_value is not None
+                  else torch.zeros(B_msa, L_msa, M, device=msa.device))
+            _msa_kwargs = dict(
+                x_inputs=x_inputs, msa_oh=msa_oh, has_deletion=hd,
+                deletion_value=dv, msa_attention_mask=msa_attn,
+            )
+
+        z = model._run_one_loop(
+            z=z, z_init=z_init, lm_z=lm_z, _msa_kwargs=_msa_kwargs,
+            pair_mask=pair_mask, a=a, b_mat=b_mat, total_steps=total_steps,
+        )
+        del z_init, lm_z, _msa_kwargs, a, b_mat
+        z = model.parcae_readout(z)
+        z = model.parcae_coda(z, pair_attention_mask=pair_mask)
+        z = z.float()
+        distogram_logits = model.distogram_head(z + z.transpose(-2, -3))
+
+        sh = model.structure_head.m
+        L = nb = int(x_inputs.shape[1])
+        relpos = relative_position_encoding
+        z_keep = z_host = None
+        if isinstance(z, _DevPair):
+            nb = int(z.t.shape[1])
+            if _device_conf():
+                z_keep = ttnn.clone(z.t)
+            else:
+                z_host = sh._to_torch(z.t)[:, :L, :L].float()
+            z_dev = z.t
+        else:
+            z_host = z.float()
+            z_dev = z_host
+        s_in = x_inputs
+        if nb != L:
+            s_in = _pad_tokens(s_in, (1,), nb)
+            relpos = (E.PairLookup(_pad_tokens(relpos.codes, (1, 2), nb), relpos.rows)
+                      if isinstance(relpos, E.PairLookup) else _pad_tokens(relpos, (1, 2), nb))
+        item = sh.prepare_item(
+            z_dev, s_in.float(), relpos.float(),
+            ref_pos.float(), ref_charge.float(), atm_mask.float(),
+            ref_element_oh.float(), ref_atom_name_chars_oh.float(),
+            ref_space_uid, atom_to_token, n_real=L,
+        )
+    return dict(
+        item=item, distogram_logits=distogram_logits,
+        x_inputs=x_inputs, z_keep=z_keep, z_host=z_host, z_seq_len=L,
+        disto_idx=disto_idx, tok_mask=tok_mask, atom_to_token=atom_to_token,
+        atm_mask=atm_mask, asym_id=asym_id, mol_type=mol_type,
+        relative_position_encoding=relative_position_encoding,
+        token_bonds_encoding=token_bonds_encoding,
+        residue_index=residue_index, entity_id=entity_id,
+    )
+
+
+def fold_many(model, items_spec, *, num_loops=3, num_sampling_steps=200, seeds=None,
+              complex_ids=None, workers=2):
+    """Fold B distinct complexes sharing the same token bucket by running one B-wide traced
+    diffusion trajectory across all B items (`StructureHead.draw_many`), overlapping CPU
+    featurization and CIF decode via a small thread pool.
+
+    Each entry in `items_spec` is a `chains` list accepted by :func:`build_spi` (or a tuple
+    `(chains, bonds)`). Falls back to serial `fold_complex` if B <= 1 or token buckets differ.
+    Returns a list of B `MolecularComplexResult` objects in input order.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+    from tt_bio._vendor.esm.models.esmfold2 import ESMFold2InputBuilder
+    from tt_bio import tenstorrent
+
+    B = len(items_spec)
+    if B == 0:
+        return []
+    if seeds is None:
+        seeds = [0] * B
+    if complex_ids is None:
+        complex_ids = [f"pred_{i}" for i in range(B)]
+    if B == 1:
+        spec = items_spec[0]
+        chains, bonds = spec if isinstance(spec, tuple) else (spec, None)
+        return [fold_complex(model, chains, bonds=bonds, num_loops=num_loops,
+                             num_sampling_steps=num_sampling_steps,
+                             num_diffusion_samples=1, seed=seeds[0])]
+
+    builder = ESMFold2InputBuilder()
+
+    def _prep(i):
+        spec = items_spec[i]
+        chains, bonds = spec if isinstance(spec, tuple) else (spec, None)
+        spi = build_spi(chains, bonds)
+        return builder.prepare_input(spi, seed=seeds[i], device=model.device)
+
+    # Parallel CPU featurization before touching device
+    n_w = min(B, max(1, workers))
+    if n_w > 1:
+        with ThreadPoolExecutor(n_w) as pool:
+            prepped = list(pool.map(_prep, range(B)))
+    else:
+        prepped = [_prep(i) for i in range(B)]
+
+    buckets = {_bucket_len(int(f["token_attention_mask"].shape[1])) for f, _c in prepped}
+    if len(buckets) > 1 or is_wormhole():
+        out = []
+        for i, spec in enumerate(items_spec):
+            chains, bonds = spec if isinstance(spec, tuple) else (spec, None)
+            out.append(fold_complex(model, chains, bonds=bonds, num_loops=num_loops,
+                                    num_sampling_steps=num_sampling_steps,
+                                    num_diffusion_samples=1, seed=seeds[i]))
+        return out
+
+    import ttnn
+    trunks = []
+    try:
+        with fold_scope(getattr(model, "_tt_fast", False)):
+            def _run_all():
+                for i in range(B):
+                    feats, _ci = prepped[i]
+                    trunks.append(_run_trunk_stage(model, feats, num_loops=num_loops, seed=seeds[i]))
+                coords_list = model.structure_head.m.draw_many(
+                    [t["item"] for t in trunks],
+                    steps=int(num_sampling_steps),
+                    seeds=seeds,
+                )
+                raw_outputs = []
+                for i, t in enumerate(trunks):
+                    sc = coords_list[i]
+                    z_arg = (_DevPair(t["z_keep"], t["z_seq_len"])
+                             if t["z_keep"] is not None else t["z_host"])
+                    if t["z_keep"] is not None:
+                        z_arg.keep = t["z_keep"]
+                        t["z_keep"] = None
+                    with torch.no_grad():
+                        conf = model.confidence_head(
+                            s_inputs=t["x_inputs"].detach(),
+                            z=z_arg,
+                            x_pred=sc.detach(),
+                            distogram_atom_idx=t["disto_idx"],
+                            token_attention_mask=t["tok_mask"],
+                            atom_to_token=t["atom_to_token"],
+                            atom_attention_mask=t["atm_mask"],
+                            asym_id=t["asym_id"],
+                            mol_type=t["mol_type"],
+                            num_diffusion_samples=1,
+                            relative_position_encoding=t["relative_position_encoding"].detach(),
+                            token_bonds_encoding=(None if t["token_bonds_encoding"] is None
+                                                  else t["token_bonds_encoding"].detach()),
+                        )
+                    o = {"distogram_logits": t["distogram_logits"], "sample_atom_coords": sc}
+                    o.update(conf)
+                    am = t["atm_mask"]
+                    o["atom_pad_mask"] = am.unsqueeze(0) if am.dim() == 1 else am
+                    o["residue_index"] = t["residue_index"]
+                    o["entity_id"] = t["entity_id"]
+                    raw_outputs.append(o)
+                return raw_outputs
+
+            raw_outputs = tenstorrent.evicting_programs_on_refusal(_run_all)
+    finally:
+        for t in trunks:
+            zk = t.get("z_keep")
+            if zk is not None:
+                try:
+                    ttnn.deallocate(zk)
+                except Exception:
+                    pass
+            it = t.get("item")
+            if it is not None and it.get("z") is not None:
+                try:
+                    ttnn.deallocate(it["z"])
+                except Exception:
+                    pass
+
+    def _dec(i):
+        feats, ci = prepped[i]
+        return builder.decode(raw_outputs[i], feats, ci,
+                              num_diffusion_samples=1, complex_id=complex_ids[i])
+
+    if n_w > 1:
+        with ThreadPoolExecutor(n_w) as pool:
+            return list(pool.map(_dec, range(B)))
+    return [_dec(i) for i in range(B)]
