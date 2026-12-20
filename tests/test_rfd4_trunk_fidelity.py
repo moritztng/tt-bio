@@ -60,15 +60,16 @@ def test_mask_at_mix_z8_is_wormhole_only(monkeypatch, wormhole):
         assert ("mask_at_mix_z8" in TR.mode_levers()) == wormhole
     monkeypatch.setattr(T, "_FAST_MODE", True)
     expected = ((TR.NORMAL_LEVERS - {"pair_bias_fuse"}) | {"pair_block_lofi", "trimul_t2pk", "trimul_ln_fused"}
-                | TR.WH_TOKEN_LEVERS | TR.WH_T1_LEVERS if wormhole else TR.BH_NORMAL_LEVERS)
+                | TR.WH_TOKEN_LEVERS | TR.WH_T1_LEVERS | TR.WH_TOKBLOCK_LEVERS if wormhole else TR.BH_NORMAL_LEVERS)
     assert TR.mode_levers() - {"mask_at_mix_z8"} == expected
 
 
 @pytest.mark.parametrize("wormhole", [True, False])
 def test_pair_stream_fusions_are_wormhole_normal_only(monkeypatch, wormhole):
     """`trimul_t1_stats`, `trimul_t1_fgmask` and `mask_at_mix_z8` stay Wormhole-only (the first two
-    regressed on Blackhole). `trimul_t2_psig`, `trimul_t1b8_near`, `trimul_t2pk` and `trimul_ln_fused`
-    are also promoted into Blackhole normal/--fast (`BH_NORMAL_LEVERS`, `BH_FAST_LEVERS`)."""
+    regressed on Blackhole). `trimul_t2_psig`, `trimul_t1b8_near`, `trimul_t2pk`, `trimul_ln_fused`, and
+    the S3 token-block stack are promoted into both Blackhole (`BH_NORMAL_LEVERS`, `BH_FAST_LEVERS`) and
+    Wormhole (`WH_NORMAL_LEVERS`; `trimul_t2_psig` and `trimul_t1b8_near` stay off Wormhole `--fast`)."""
     from tt_bio.rfd4 import trunk as TR
     monkeypatch.delenv("TT_BIO_LEVERS", raising=False)
     monkeypatch.setattr(T, "is_wormhole", lambda: wormhole)
@@ -80,9 +81,11 @@ def test_pair_stream_fusions_are_wormhole_normal_only(monkeypatch, wormhole):
     assert wh_psig_near <= TR.mode_levers()
     assert wh_both <= TR.mode_levers()
     assert ("mask_at_mix_z8" in TR.mode_levers()) == wormhole
+    assert TR.WH_TOKBLOCK_LEVERS <= TR.mode_levers()
     if wormhole:
         expected = TR.NORMAL_LEVERS | {"pair_block_lofi"}
-        assert TR.mode_levers() - wh_normal_only - wh_psig_near - wh_both - {"mask_at_mix_z8"} - TR.WH_TOKEN_LEVERS - TR.WH_T1_LEVERS == expected
+        assert (TR.mode_levers() - wh_normal_only - wh_psig_near - wh_both - {"mask_at_mix_z8"}
+                - TR.WH_TOKEN_LEVERS - TR.WH_T1_LEVERS - TR.WH_TOKBLOCK_LEVERS) == expected
         assert TR.WH_T1_LEVERS <= TR.mode_levers()
     else:
         assert TR.mode_levers() == TR.BH_NORMAL_LEVERS
@@ -90,7 +93,12 @@ def test_pair_stream_fusions_are_wormhole_normal_only(monkeypatch, wormhole):
     monkeypatch.setattr(T, "_FAST_MODE", True)
     assert not wh_normal_only & TR.mode_levers()
     assert (TR.WH_T1_LEVERS <= TR.mode_levers()) == wormhole
+    assert TR.WH_TOKBLOCK_LEVERS <= TR.mode_levers()
     assert wh_both <= TR.mode_levers()
+    assert TR.WH_TOKBLOCK_LEVERS <= TR.TRAIN_DROPS
+    assert TR.WH_T1_LEVERS <= TR.TRAIN_DROPS
+    assert not (TR.WH_TOKBLOCK_LEVERS & TR.mode_levers(training=True))
+    assert not (TR.WH_T1_LEVERS & TR.mode_levers(training=True))
     if wormhole:
         assert not wh_psig_near & TR.mode_levers()
     else:
@@ -146,9 +154,10 @@ def test_bh_promote_levers_and_train_drops(monkeypatch):
         monkeypatch.setattr(T, "_FAST_MODE", fast)
         assert TR.mode_levers(training=False) == TR.BH_NORMAL_LEVERS
         assert not ((expected_16 - TR.WH_TOKEN_LEVERS) & TR.mode_levers(training=True))
-    # Wormhole sets are untouched.
-    assert not ({"tok_rms_adaln_packed", "tok_min_mm_f16", "tok_mm2d",
-                 "tok_out_mm_gres", "tok_adaln_node_norm", "tok_fc_mm_gate"} & TR.WH_NORMAL_LEVERS)
+    # Non-S3 BH-only levers stay off Wormhole; S3 tokblock levers are promoted on both arches.
+    assert not ({"tok_rms_adaln_packed", "tok_min_mm_f16", "tok_mm2d"} & TR.WH_NORMAL_LEVERS)
+    assert TR.WH_TOKBLOCK_LEVERS <= TR.WH_NORMAL_LEVERS
+    assert TR.WH_TOKBLOCK_LEVERS <= TR.WH_FAST_LEVERS
     assert not ({"trimul_t2_psig", "trimul_t1b8_near"} & TR.WH_FAST_LEVERS)
 
 
