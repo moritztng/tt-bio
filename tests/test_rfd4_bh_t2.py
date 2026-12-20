@@ -12,7 +12,7 @@ PK_LIMIT = int(0.91 * BH_BANK)  # 1,330,201 B
 
 
 def test_bh_t2_levers_opt_in_and_isolated():
-    for name in ("t2_ln_nogb", "t2_retile_batch", "t2_sbw4", "t2_lofi", "t2_pk_mb4"):
+    for name in ("t2_ln_nogb", "t2_retile_batch", "t2_sbw4", "t2_lofi", "t2_pk_mb4", "t2_rt_alias", "t2_pk_in1"):
         assert name in T.LEVERS
         assert name in T.UNGRADED_LEVERS
         assert name in R.TRAIN_DROPS
