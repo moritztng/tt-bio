@@ -624,7 +624,16 @@ class OF3SampleDiffusion:
             if NP > n_atoms[k]:
                 mk = torch.nn.functional.pad(mk, (0, NP - n_atoms[k]), value=0.0)
             mean_parts.append(mk)
-        mean_B = _T.upload(torch.stack(mean_parts, dim=0), act, dev)  # [B, n_token, NP]
+        mean_stack = torch.stack(mean_parts, dim=0)
+        mean_B = _T.upload(mean_stack, act, dev)  # [B, n_token, NP]
+        a2t_starts = None
+        a2t_meta = None
+        if _T.lever("of3_sparse_a2t") and act == ttnn.bfloat16:
+            from . import sparse_bmm as _sbmm
+            _st, _ks = _sbmm.build_window_meta(mean_stack, dev)
+            if _st is not None and _ks > 0:
+                a2t_starts = _st
+                a2t_meta = (_st, _ks)
 
         # Stacked masks and initial coords [B, NP, ...]
         m_np = torch.cat([self._pad_atoms_host(atom_masks_host[k][:, None], n_atoms[k], NP)
@@ -697,7 +706,7 @@ class OF3SampleDiffusion:
                 rl_a, si_pad, cl_pad_B, plm_B, zij_B, amc_B,
                 idx_B, kidx_list, valid_B, mb_c, mean_B,
                 tok_pad_B, tok_col_pad_B, NP, nb, n_token, n_tok_pad, inv_cache,
-                kidx_host=kidx_host)
+                kidx_host=kidx_host, a2t_meta=a2t_meta)
             ttnn.deallocate(si_pad); ttnn.deallocate(rl_a)
 
             ru = ttnn.typecast(o, f32) if o.dtype != f32 else o
@@ -749,6 +758,8 @@ class OF3SampleDiffusion:
             for y in [m_dev, mrow_dev, xl_buf, st_emb, st_rt, st_tr, st_nz, *st_sc,
                       idx_B, mean_B]:
                 ttnn.deallocate(y)
+            if a2t_starts is not None:
+                ttnn.deallocate(a2t_starts)
             if B > 1:
                 for y in (si_trunk_B, si_input_B, zij_B, cl_pad_B, plm_B, amc_B,
                           valid_B, tok_mask_B, tok_pad_B, tok_col_pad_B):
