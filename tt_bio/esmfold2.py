@@ -31,6 +31,7 @@ from tt_bio.tenstorrent import (
     _DIT_L1_RESERVE,
     _DIT_QKVF_CKC,
     _SDPA32_PAD_MASK,
+    CAPTURING,
     COMPUTE_GRID_MAIN,
     CORE_GRID_MAIN,
     Module,
@@ -472,9 +473,14 @@ class AttentionPairBias(Module):
             # re-assembly. The token axis arrives padded to sdpa32_rows (DiffusionTransformerModel).
             qkv_w, qkv_b, g_w = self._folded()
             qkv_raw = g_pre = None
-            if (lever("dit_qkvg_104") and not is_wormhole()
-                    and _l1_fits(_padded_bytes(tuple(x.shape)[:-1] + (int(qkv_w.shape[-1]) + int(g_w.shape[-1]),), 2),
-                                 1.5, _DIT_L1_RESERVE)):
+            _m_tot = 1
+            for _d in x.padded_shape[:-1]:
+                _m_tot *= int(_d)
+            # qkvg_104 writes DRAM when m_chunks > 1 (B >= 2 at L=512); only gate on output L1 at m_chunks == 1.
+            _qkvg_ok = (_m_tot > 512) or _l1_fits(
+                _padded_bytes(tuple(x.shape)[:-1] + (int(qkv_w.shape[-1]) + int(g_w.shape[-1]),), 2),
+                1.5, _DIT_L1_RESERVE)
+            if lever("dit_qkvg_104") and not is_wormhole() and _qkvg_ok:
                 res_qg = _dit_mcast.qkvg_104(x, qkv_w, qkv_b, g_w, ck)
                 if res_qg is not None:
                     qkv_raw, g_pre = res_qg
@@ -606,6 +612,19 @@ class ConditionedTransitionBlock(Module):
         self._wd = wd
         self._w12_cache = {}
         self._swish_ab = None
+        self._w_fc12_2p = None
+
+    def _w_ab_fc12(self):
+        if self._w_fc12_2p is None:
+            if CAPTURING[0]:
+                return None
+            sw = self.weights["lin_swish.weight"].float()
+            h = sw.shape[0] // 2
+            packed = _dit_mcast.interleave_w2_8x12(sw[:h].t(), sw[h:].t())
+            self._w_fc12_2p = ttnn.from_torch(
+                packed.to(torch.bfloat16) if self._wd != ttnn.float32 else packed,
+                layout=ttnn.TILE_LAYOUT, device=self.device, dtype=self._wd)
+        return self._w_fc12_2p
 
     def _mmgate_w(self, group: int):
         w = self._w12_cache.get(group)
@@ -630,6 +649,25 @@ class ConditionedTransitionBlock(Module):
         lin = self._lin
         ck = self.compute_kernel_config
         x = self.adaln(a, s, terms)
+        self.gres_hit = False
+        if (not is_wormhole() and gres is not None and lever("dit_fc12g_b2a_96")
+                and x.dtype == ttnn.bfloat16):
+            w2 = self._w_ab_fc12()
+            if w2 is not None:
+                out_mc = gres[2] if len(gres) > 2 else None
+                g_arg = tuple(gres[1]) if isinstance(gres[1], _ColWin) else gres[1]
+                out = _dit_mcast.fc12g_b2a_8x12(
+                    x, w2, self.out_w, g_arg, gres[0], ck,
+                    memory_config=out_mc,
+                    exact_partials=not lever("dit_fc12g_f32"),
+                    mul_fpu=lever("dit_fc12g_fpu"),
+                    sig_gate=isinstance(gres[1], _SigColWin),
+                    sig_bf16=isinstance(gres[1], _SigBf16ColWin),
+                    two_prod=True)
+                if out is not None:
+                    ttnn.deallocate(x)
+                    self.gres_hit = True
+                    return out
         b = None
         if lever("dit_mmgate"):
             gs = x.device().compute_with_storage_grid_size()
@@ -716,7 +754,7 @@ class DiffusionTransformerModel(Module):
         sc_act = None if sc_cons else "sigmoid"
         g_act = None if g_cons else "sigmoid"
         if lever("dit_shoist_mm"):
-            gx, gy = min(COMPUTE_GRID_MAIN[0], 8), COMPUTE_GRID_MAIN[1]
+            gx, gy = COMPUTE_GRID_MAIN[0], COMPUTE_GRID_MAIN[1]
             cfg = ttnn.MinimalMatmulConfig(
                 M_block_size=2, K_block_size=1, N_block_size=16, subblock_h=1, subblock_w=4,
                 compute_with_storage_grid_size=ttnn.CoreCoord(gx, gy))
@@ -739,7 +777,7 @@ class DiffusionTransformerModel(Module):
         gres = lever("dit_gres")
         sc_cons = lever("dit_sig_cons") and lever("adaln_at")
         g_cons = (lever("dit_sig_cons") and gres and lever("dit_gres_96") and lever("dit_gres_n3")
-                  and not is_wormhole() and int(a.shape[-2]) == 512 and int(a.shape[0]) == 1)
+                  and not is_wormhole() and int(a.shape[-2]) == 512)
         sc, sh, g = self._shoist(s, sc_cons=sc_cons, g_cons=g_cons)
         W = lambda t, j: _ColWin(t, j * 768, 768)  # noqa: E731
         Ws = (lambda t, j: _SigColWin(t, j * 768, 768)) if sc_cons else W  # noqa: E731
@@ -979,14 +1017,25 @@ class DiffusionConditioningModel(Module):
             ttnn.deallocate(u)
         return z
 
-    def cond_single(self, s_inputs, n_raw):
+    def prepare_s_base(self, s_inputs):
+        """Step-invariant single-input projection: s_proj(LN(s_inputs))."""
+        ck = self.compute_kernel_config
+        return self._lin(
+            ttnn.layer_norm(s_inputs, weight=self.s_in_w, bias=self.s_in_b, epsilon=1e-5, compute_kernel_config=ck),
+            self.s_proj_w)
+
+    def cond_single(self, s_inputs, n_raw, s_base=None):
         """Single conditioning s = f(s_inputs, fourier(t)). t-DEPENDENT (cheap,
         [B,L,c]) — recomputed each step."""
         ck = self.compute_kernel_config
         lin = self._lin
-        s = lin(ttnn.layer_norm(s_inputs, weight=self.s_in_w, bias=self.s_in_b, epsilon=1e-5, compute_kernel_config=ck), self.s_proj_w)
+        own_base = s_base is None
+        if own_base:
+            s_base = self.prepare_s_base(s_inputs)
         n = lin(ttnn.layer_norm(n_raw, weight=self.noise_n_w, bias=self.noise_n_b, epsilon=1e-5, compute_kernel_config=ck), self.noise_proj_w)
-        s = ttnn.add(s, ttnn.unsqueeze(n, 1))  # broadcast noise over the L axis
+        s = ttnn.add(s_base, ttnn.unsqueeze(n, 1))  # broadcast noise over the L axis
+        if own_base:
+            ttnn.deallocate(s_base)
         for t in self.s_trans:
             s = ttnn.add(s, t(s))
         return s
@@ -1569,12 +1618,13 @@ class DiffusionModuleModel(Module):
             scatter_m=scatter_m, gather_g=gather_g, valid=valid, key_mask=key_mask,
             tok_idx_u32=tok_idx_u32, scatter_starts=scatter_starts, scatter_kspan=scatter_kspan,
             z=self.conditioning.cond_pair(z_trunk, relpos),  # cached pair conditioning
+            s_base=self.conditioning.prepare_s_base(s_inputs),
         )
         ttnn.deallocate(z_trunk); ttnn.deallocate(relpos)
 
     def step(self, n_raw, r_input):
         c = self._ctx
-        s = self.conditioning.cond_single(c["s_inputs"], n_raw)
+        s = self.conditioning.cond_single(c["s_inputs"], n_raw, s_base=c.get("s_base"))
         out = self._denoise(s, c["z"], c["atom_feats"], r_input, c["cos"], c["sin"],
                             c["band"], c["scatter_m"], c["gather_g"], c["valid"], c["key_mask"],
                             c.get("tok_idx_u32"), c.get("scatter_starts"), c.get("scatter_kspan", 0))
@@ -1811,14 +1861,27 @@ class InputsEmbedder(TorchWrapper):
         Na, atom_feats, ref_pos, ref_space_uid, atom_mask, atom_to_token = _pad_atom_inputs(
             atom_feats, ref_pos, ref_space_uid, atom_mask, atom_to_token)
         cos, sin = build_3d_rope_tables(ref_pos, ref_space_uid, 32, **ATOM_ROPE)
-        band = swa_band(atom_mask, 64, self._from_torch, self.tt_device)
-        valid = atom_mask.reshape(1, Na, 1).float()
+        if B == 1:
+            band = swa_band(atom_mask, 64, self._from_torch, self.tt_device)
+        else:
+            bands = [swa_band(atom_mask[b:b + 1], 64, self._from_torch, self.tt_device) for b in range(B)]
+            if all(isinstance(bd, SWAWindow) for bd in bands):
+                band = concat_swa_windows(bands)
+                for bd in bands:
+                    bd.deallocate()
+            else:
+                for bd in bands:
+                    bd.deallocate() if isinstance(bd, SWAWindow) else ttnn.deallocate(bd)
+                band = self._from_torch(torch.cat([band_mask(atom_mask[b:b + 1], 64) for b in range(B)], dim=0).float())
+        valid = atom_mask.reshape(B, Na, 1).float()
         # The atom-to-token mean runs at the token bucket: the extra tokens own no atom and are cut on the host.
-        oh = F.one_hot(atom_to_token[0].long(), L + pad_amount(L, PAD_MULTIPLE)).float() * atom_mask[0].float()[:, None]
-        scatter_m = (oh / oh.sum(0).clamp(min=1)).t().unsqueeze(0)
+        Lp = L + pad_amount(L, PAD_MULTIPLE)
+        oh = F.one_hot(atom_to_token.long(), Lp).float() * atom_mask.float().unsqueeze(-1)
+        scatter_m = (oh / oh.sum(1, keepdim=True).clamp(min=1)).transpose(1, 2)
         ft = self._from_torch
         a, _q, _c = self.module(ft(atom_feats.float()), ft(cos.float()), ft(sin.float()),
                                 band, ft(scatter_m.float()), valid=ft(valid))
+        band.deallocate() if isinstance(band, SWAWindow) else ttnn.deallocate(band)
         a = self._to_torch(a)[:, :L]  # [B,L,384]
         return torch.cat([a, aatype, profile, deletion_mean.unsqueeze(-1)], dim=-1)
 
@@ -2861,8 +2924,10 @@ class StructureHead(TorchWrapper):
         if lever("ef2_atom_sparse_bmm"):
             from . import sparse_bmm as _sbmm
             scatter_starts, scatter_kspan = _sbmm.build_window_meta(sc_b.float(), dev)
+        s_in_b = ft(torch.cat(s_in_l, dim=0))
         dmm._ctx = dict(
-            s_inputs=ft(torch.cat(s_in_l, dim=0)),
+            s_inputs=s_in_b,
+            s_base=dmm.conditioning.prepare_s_base(s_in_b),
             atom_feats=ft(torch.cat(af_l, dim=0)),
             cos=ft(torch.cat(cos_l, dim=0)),
             sin=ft(torch.cat(sin_l, dim=0)),
