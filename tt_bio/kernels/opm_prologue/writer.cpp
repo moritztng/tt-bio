@@ -92,17 +92,13 @@ void kernel_main() {
         for (uint32_t sl = 0; sl < valid_s; ++sl) {
             const uint32_t dst_row = row_off(sl);
             cb_wait_front(cb_b_raw, 1);
-            scatter_tile(get_read_ptr(cb_b_raw), b_stage, dst_row);
-            if constexpr (!BG_CPU) {
-                noc_async_read_barrier();
-            }
-            cb_pop_front(cb_b_raw, 1);
-
             cb_wait_front(cb_a_raw, 1);
+            scatter_tile(get_read_ptr(cb_b_raw), b_stage, dst_row);
             scatter_tile(get_read_ptr(cb_a_raw), a_stage, dst_row);
             if constexpr (!BG_CPU) {
                 noc_async_read_barrier();
             }
+            cb_pop_front(cb_b_raw, 1);
             cb_pop_front(cb_a_raw, 1);
         }
 

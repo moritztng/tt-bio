@@ -90,26 +90,33 @@ void kernel_main() {
         const uint32_t it = u % It;
         const uint32_t s_start = sb * 32;
         const uint32_t valid_s = (Sc - s_start < 32) ? (Sc - s_start) : 32;
-        for (uint32_t sl = 0; sl < valid_s; ++sl) {
-            const uint32_t s = s_start + sl;
-            const uint32_t page0 = (s * It + it) * Kt;
-            cb_reserve_back(cb_x, Kt);
-            const uint32_t x_dst = get_write_ptr(cb_x);
-            for (uint32_t k = 0; k < Kt; ++k) {
-                noc_async_read_page(page0 + k, x_acc, x_dst + k * tb);
+        constexpr uint32_t RB = 4;
+        for (uint32_t sl0 = 0; sl0 < valid_s; sl0 += RB) {
+            const uint32_t cnt = (valid_s - sl0 < RB) ? (valid_s - sl0) : RB;
+            cb_reserve_back(cb_x, cnt * Kt);
+            const uint32_t x_dst0 = get_write_ptr(cb_x);
+            uint32_t m_dst0 = 0;
+            if constexpr (MASK_MODE > 0) {
+                cb_reserve_back(cb_mask, cnt);
+                m_dst0 = get_write_ptr(cb_mask);
             }
-            if constexpr (MASK_MODE == 1) {
-                cb_reserve_back(cb_mask, 1);
-                // Only element (0, 0) of face 0 is read by BroadcastType::SCALAR.
-                noc_async_read(m_acc.get_noc_addr(s), get_write_ptr(cb_mask), 32);
-            } else if constexpr (MASK_MODE == 2) {
-                cb_reserve_back(cb_mask, 1);
-                noc_async_read_page(s * It + it, m_acc, get_write_ptr(cb_mask));
+            for (uint32_t r = 0; r < cnt; ++r) {
+                const uint32_t s = s_start + sl0 + r;
+                const uint32_t page0 = (s * It + it) * Kt;
+                const uint32_t x_dst = x_dst0 + r * Kt * tb;
+                for (uint32_t k = 0; k < Kt; ++k) {
+                    noc_async_read_page(page0 + k, x_acc, x_dst + k * tb);
+                }
+                if constexpr (MASK_MODE == 1) {
+                    noc_async_read(m_acc.get_noc_addr(s), m_dst0 + r * tb, 32);
+                } else if constexpr (MASK_MODE == 2) {
+                    noc_async_read_page(s * It + it, m_acc, m_dst0 + r * tb);
+                }
             }
             noc_async_read_barrier();
-            cb_push_back(cb_x, Kt);
+            cb_push_back(cb_x, cnt * Kt);
             if constexpr (MASK_MODE > 0) {
-                cb_push_back(cb_mask, 1);
+                cb_push_back(cb_mask, cnt);
             }
         }
     }
