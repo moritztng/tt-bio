@@ -100,31 +100,31 @@ run_fair abba512_b1 200 0 ""        "${C512[@]}"
 run_fair abba512_b2 200 0 ""        "${C512[@]}"
 run_fair abba512_a2 200 0 "$OLD_BH" "${C512[@]}"
 
-# 3. Whole-design ABBA: 256 b32 l16
+# 3. Official binder grade legs: 128 b16 l16, n=64/arm, OLD_BH (a-*) vs default BH_NORMAL_LEVERS (b-*)
+if [ "$RUN_GRADE128" != "0" ]; then
+  G128=(--spec "$INP/pdl1-128.yaml" --batch 16 --lane-width 16 --batches 1 --max-attempts 2 --heads-on-card)
+  for s in 1000 1010 1100 1110; do
+    run_fair "grade128/a-$s" 120 0 "$OLD_BH" "${G128[@]}" --seed "$s"
+    run_fair "grade128/b-$s" 120 0 ""        "${G128[@]}" --seed "$s"
+  done
+fi
+
+# 4. Whole-design ABBA: 256 b32 l16
 C256=(--spec "$INP/pdl1-256.yaml" --batch 32 --lane-width 16 --batches 1 --max-attempts 2 --seed 1000 --heads-on-card)
 run_fair abba256_a1 280 0 "$OLD_BH" "${C256[@]}"
 run_fair abba256_b1 260 0 ""        "${C256[@]}"
 run_fair abba256_b2 260 0 ""        "${C256[@]}"
 run_fair abba256_a2 280 0 "$OLD_BH" "${C256[@]}"
 
-# 4. Whole-design ABBA: 128 b128 l64
+# 5. Whole-design ABBA: 128 b128 l64
 C128=(--spec "$INP/pdl1-128.yaml" --batch 128 --lane-width 64 --batches 1 --max-attempts 2 --seed 1000 --heads-on-card)
 run_fair abba128_a1 300 0 "$OLD_BH" "${C128[@]}"
 run_fair abba128_b1 300 0 ""        "${C128[@]}"
 run_fair abba128_b2 300 0 ""        "${C128[@]}"
 run_fair abba128_a2 300 0 "$OLD_BH" "${C128[@]}"
 
-# 5. High-batch 512 b16 l2 smoke (default env unset)
+# 6. High-batch 512 b16 l2 smoke (default env unset)
 run_fair smoke_512_b16l2 500 0 "" --spec "$INP/pdl1-512.yaml" --batch 16 --lane-width 2 --batches 1 --max-attempts 2 --seed 1000 --heads-on-card
-
-# 6. Official binder grade legs: 128 b16 l16, n=64/arm, OLD_BH (a-*) vs default BH_NORMAL_LEVERS (b-*)
-if [ "$RUN_GRADE128" != "0" ]; then
-  G128=(--spec "$INP/pdl1-128.yaml" --batch 16 --lane-width 16 --batches 1 --max-attempts 2 --heads-on-card)
-  for s in 1000 1010 1100 1110; do
-    run_fair "grade128/a-$s" 140 0 "$OLD_BH" "${G128[@]}" --seed "$s"
-    run_fair "grade128/b-$s" 140 0 ""        "${G128[@]}" --seed "$s"
-  done
-fi
 
 # 7. CIF finiteness + 512 A-vs-B parity + summary
 SMOKE_DIRS=()

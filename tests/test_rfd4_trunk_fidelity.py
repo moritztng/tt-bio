@@ -89,11 +89,11 @@ def test_pair_stream_fusions_are_wormhole_only(monkeypatch, wormhole):
         assert "rfd4_pair_init" in TR.mode_levers()
     else:
         assert TR.mode_levers() == TR.BH_NORMAL_LEVERS
-        assert not (TR.WH_T1_LEVERS - {"trimul_t1_lofi"}) & TR.mode_levers()
+        assert TR.WH_T1_LEVERS <= TR.mode_levers()
         assert "rfd4_pair_init" not in TR.mode_levers()
     monkeypatch.setattr(T, "_FAST_MODE", True)
     assert (wh_only <= TR.mode_levers()) == wormhole
-    assert (TR.WH_T1_LEVERS <= TR.mode_levers()) == wormhole
+    assert TR.WH_T1_LEVERS <= TR.mode_levers()
     assert TR.WH_TOKBLOCK_LEVERS <= TR.mode_levers()
     assert wh_both <= TR.mode_levers()
     assert wh_psig_near <= TR.mode_levers()
@@ -148,22 +148,27 @@ def test_bh_promote_levers_and_train_drops(monkeypatch):
         "tok_out_mm_gres", "tok_adaln_node_norm", "tok_fc_mm_gate",
     })
     assert TR.BH_PROMOTE_LEVERS == expected_16
+    assert TR.BH_T1_LEVERS == frozenset({"t1_ln_nogb", "trimul_t1_xn8", "trimul_t1_wpair", "trimul_t1_gwrp4"})
     assert TR.BH_PAIR_WS_LEVERS == frozenset({"pair_block_lofi_h2"})
-    assert TR.BH_NORMAL_LEVERS == TR.NORMAL_LEVERS | expected_16 | TR.BH_PAIR_WS_LEVERS
+    assert TR.BH_NORMAL_LEVERS == TR.NORMAL_LEVERS | expected_16 | TR.BH_T1_LEVERS | TR.BH_PAIR_WS_LEVERS
     assert TR.BH_FAST_LEVERS == TR.BH_NORMAL_LEVERS
     assert not (TR.BH_PROMOTE_LEVERS & TR.NORMAL_LEVERS)
+    assert not (TR.BH_T1_LEVERS & TR.NORMAL_LEVERS)
     assert not (TR.BH_PAIR_WS_LEVERS & TR.NORMAL_LEVERS)
     assert not (TR.BH_PAIR_WS_LEVERS & TR.WH_NORMAL_LEVERS)
     assert not (TR.BH_PAIR_WS_LEVERS & TR.WH_FAST_LEVERS)
-    assert TR.BH_PAIR_WS_LEVERS <= TR.TRAIN_DROPS
     assert not ({"tok_min_mm", "trimul_t1_stats", "trimul_t1_fgmask", "mask_at_mix_z8"} & TR.BH_NORMAL_LEVERS)
-    assert not ({"t1_ln_nogb", "trimul_t1_xn8", "trimul_t1_wpair", "trimul_t1_gwrp4"} & TR.BH_NORMAL_LEVERS)
+    assert TR.BH_T1_LEVERS <= TR.TRAIN_DROPS
+    assert TR.BH_PAIR_WS_LEVERS <= TR.TRAIN_DROPS
     monkeypatch.delenv("TT_BIO_LEVERS", raising=False)
     monkeypatch.setattr(T, "is_wormhole", lambda: False)
     for fast in (False, True):
         monkeypatch.setattr(T, "_FAST_MODE", fast)
         assert TR.mode_levers(training=False) == TR.BH_NORMAL_LEVERS
-        assert not (((expected_16 | TR.BH_PAIR_WS_LEVERS) - TR.WH_TOKEN_LEVERS) & TR.mode_levers(training=True))
+        assert not (
+            ((expected_16 | TR.BH_T1_LEVERS | TR.BH_PAIR_WS_LEVERS) - TR.WH_TOKEN_LEVERS)
+            & TR.mode_levers(training=True)
+        )
     # Non-S3 BH-only levers stay off Wormhole; S3 tokblock levers are promoted on both arches.
     assert not ({"tok_rms_adaln_packed", "tok_min_mm_f16", "tok_mm2d"} & TR.WH_NORMAL_LEVERS)
     assert TR.WH_TOKBLOCK_LEVERS <= TR.WH_NORMAL_LEVERS
