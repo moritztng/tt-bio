@@ -648,3 +648,46 @@ def test_bh_t1_fast_schedule_and_t2_pacing_leave_wormhole_untouched(monkeypatch)
     assert cb16 + l1_a_108 <= L1_ALLOCATOR_BANK
     cb8 = TTL.t1_cb_bytes(4, 8, 4, "gather", nb=4, split=True, il=8, fg=True, ln_batch=True, fgd=4, zpre=2)
     assert cb8 + l1_a <= L1_ALLOCATOR_BANK
+
+
+def test_opendde_bh_arms_trimul_t1_wstream_and_reaches_c512(monkeypatch):
+    """OpenDDE BH normal and --fast arm bit-exact trimul_t1_wstream, and c_z=512 streams in one launch."""
+    from types import SimpleNamespace
+    from tt_bio import opendde
+
+    assert "trimul_t1_wstream" in opendde.BH_NORMAL_LEVERS
+    assert "trimul_t1_wstream" in opendde.BH_FAST_LEVERS
+    assert "trimul_t1_wstream" not in opendde.NORMAL_LEVERS
+    assert "trimul_t1_wstream" not in opendde.WH_FAST_LEVERS
+
+    monkeypatch.setattr(T, "_l1_bank_bytes", lambda: L1_ALLOCATOR_BANK)
+    monkeypatch.setattr(TTL, "_CACHE", {})
+    monkeypatch.setattr(TTL, "T1_STATS", [0, 0])
+    monkeypatch.setattr(TTL, "T1_WS_STATS", [0])
+    monkeypatch.setattr(TTL, "_build_t1",
+                        lambda *a, **kw: dict(kernels=[SimpleNamespace() for _ in range(3)], mc=[], sems=[], cbs=[]))
+    monkeypatch.setattr(_Fake, "device", lambda self: None, raising=False)
+    monkeypatch.setattr(_Fake, "buffer_address", lambda self: id(self), raising=False)
+    monkeypatch.setattr(ttnn, "allocate_tensor_on_device", lambda shape, *a: _Fake(shape))
+    monkeypatch.setattr(ttnn, "ProgramDescriptor", SimpleNamespace)
+    launches = []
+    monkeypatch.setattr(ttnn, "generic_op", lambda tensors, program: launches.append(program))
+
+    with T.levers("trimul_t1_c512", "trimul_t1_wstream"):
+        TTL.fused_in_ln(**_args(S=512, K=512, h=512, N=512), grid=(12, 10),
+                        ckc=(ttnn.MathFidelity.HiFi3, False, True, False))
+    assert TTL.T1_WS_STATS == [1]
+    assert len(launches) == 1
+
+
+def test_t1_fgate_under_wstream_waits_pops_and_uses_stream_stride():
+    """Guard against T1FGATE+T1WSTREAM hang (Mol-1 c_z=448): compute must wait/pop 2*Kt per qi and stride by Kt."""
+    from pathlib import Path
+    src = (Path(__file__).resolve().parents[1] / "tt_bio" / "kernels" / "trimul_in_t1" / "compute.cpp").read_text()
+    fg_block = src.split("#if T1FGATE", 1)[1].split("#else", 1)[0]
+    assert "constexpr uint32_t W_STRIDE = T1WSTREAM ? Kt : QN * Kt;" in fg_block
+    assert "mm_block_init_short(w_cb, xn_cb, true, 2, 2, W_STRIDE);" in fg_block
+    assert "matmul_block(w_cb, xn_cb, i0, i1, 0, true, 2, 2, W_STRIDE);" in fg_block
+    assert "cb_wait_front(w_cb, 2 * Kt);" in fg_block
+    assert "cb_pop_front(w_cb, 2 * Kt);" in fg_block
+
