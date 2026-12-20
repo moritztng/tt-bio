@@ -5157,6 +5157,19 @@ class AtomDiffusion(Module):
         _n_steps = len(sigmas_and_gammas)
         _steered = any(steering_args[k] for k in (
             "fk_steering", "physical_guidance_update", "contact_guidance_update"))
+        _fast_steered = _steered
+        if (
+            _fast_steered
+            and not steering_args["fk_steering"]
+            and not steering_args["physical_guidance_update"]
+            and steering_args["contact_guidance_update"]
+        ):
+            _f = network_condition_kwargs.get("feats")
+            if _f is not None and "contact_pair_index" in _f and int(_f["contact_pair_index"].shape[-1]) == 0:
+                if "template_mask_cb" not in _f or "template_force" not in _f:
+                    _fast_steered = False
+                elif int(_f["template_mask_cb"][_f["template_force"]].shape[0]) == 0:
+                    _fast_steered = False
         _step_scalars = [(sm.item(), st.item(), g.item()) for sm, st, g in sigmas_and_gammas]
         _precomputed_w = None
         if self.alignment_reverse_diff and not steering_args["fk_steering"]:
@@ -5170,7 +5183,7 @@ class AtomDiffusion(Module):
             and _NUMBA_DIFF_OK
             and self.use_tenstorrent
             and self._diffusion_trace
-            and not _steered
+            and not _fast_steered
             and rows == 1
             and chunk_width == 1
             and self.alignment_reverse_diff
