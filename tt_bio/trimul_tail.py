@@ -1757,9 +1757,14 @@ def fused_tail_ln(x, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None, mov
         w_addrs = (resid.buffer_address(), (resid if copy is None else copy).buffer_address(),
                    stats.buffer_address() if stats is not None else 0)
     else:
-        r_addrs = (moved[0].buffer_address(), x.buffer_address(), wp.buffer_address(),
-                   wg_.buffer_address(), ln_w.buffer_address(), ln_b.buffer_address())
-        w_addrs = (g.buffer_address(), resid.buffer_address())
+        # reader_moved.cpp takes 8 buffer args (bp, bg at 6, 7) and weight_mcast::send<8>/receive<8>
+        # reads mc at 8..13; omitting the two unused slots shifted mc two words early and hung T2MCAST.
+        wp_addr = wp.buffer_address()
+        res_addr = resid.buffer_address()
+        r_addrs = (moved[0].buffer_address(), x.buffer_address(), wp_addr,
+                   wg_.buffer_address(), ln_w.buffer_address(), ln_b.buffer_address(),
+                   wp_addr, wp_addr)
+        w_addrs = (g.buffer_address(), res_addr, res_addr, res_addr)
     addrs = (r_addrs, w_addrs)
     mpd = MG.bound_mpd(entry, dev, addrs)
     if mpd is None:
