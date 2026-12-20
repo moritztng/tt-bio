@@ -155,11 +155,10 @@ def main() -> None:
                 for label, gran, sf, dst2, acc4 in (
                     ("sf0", 4, 0, False, False),
                     ("sf1", 12, 1, False, False),
-                    ("sf2", 12, 2, True, False),
-                    ("sf3", 12, 3, True, False),
                     ("sf0_acc4", 12, 0, False, True),
                     ("sf1_acc4", 12, 1, False, True),
-                    ("sf2_acc4", 12, 2, False, True),
+                    ("sf4_acc4", 12, 4, False, True),
+                    ("sf5_acc4", 12, 5, False, True),
                 ):
                     apply_cfg(0, 2, gran, False, sf, dst2, acc4)
                     res = OR.outer_residual(z_d, pi_d, pj_d, stats_eps=1e-5)
@@ -232,29 +231,20 @@ def main() -> None:
 
         # (name, stats, dm, depth, gran, wfl, sf, dst2, acc4, check_exact)
         ARMS = [
-            ("st_base",          True,  0, 2,  4, False, 0, False, False, True),
-            ("st_g12",           True,  0, 2, 12, False, 0, False, False, True),
-            ("st_sf1_g4",        True,  0, 2,  4, False, 1, False, False, True),
-            ("st_sf1_g12",       True,  0, 2, 12, False, 1, False, False, True),
-            ("st_sf1_g12_acc4",  True,  0, 2, 12, False, 1, False, True,  True),
-            ("st_sf2_g12",       True,  0, 2, 12, False, 2, False, False, True),
-            ("st_sf2_g12_dst2",  True,  0, 2, 12, False, 2, True,  False, True),
-            ("st_sf2_g12_acc4",  True,  0, 2, 12, False, 2, False, True,  True),
-            ("st_sf2_g12_a4_w1", True,  0, 2, 12, True,  2, False, True,  True),
-            ("st_sf3_g12",       True,  0, 2, 12, False, 3, False, False, True),
-            ("st_sf3_g12_acc4",  True,  0, 2, 12, False, 3, False, True,  True),
-            ("st_sf3_g12_a4_w1", True,  0, 2, 12, True,  3, False, True,  True),
-            ("st_sf2_g12_dm7",   True,  7, 2, 12, False, 2, False, True,  False),
-            ("st_sf3_g12_dm7",   True,  7, 2, 12, False, 3, False, True,  False),
-            ("ns_base",          False, 0, 2,  4, False, 0, False, False, True),
-            ("ns_g12",           False, 0, 2, 12, False, 0, False, False, True),
-            ("ns_g12_wfl1",      False, 0, 2, 12, True,  0, False, False, True),
-            ("ns_g12_dst2",      False, 0, 2, 12, False, 0, True,  False, True),
-            ("ns_g12_dst2_wfl1", False, 0, 2, 12, True,  0, True,  False, True),
-            ("ns_g12_acc4",      False, 0, 2, 12, False, 0, False, True,  True),
-            ("ns_g12_acc4_wfl1", False, 0, 2, 12, True,  0, False, True,  True),
-            ("ns_acc4_dm7",      False, 7, 2, 12, False, 0, False, True,  False),
-            ("ns_dst2_dm7",      False, 7, 2, 12, False, 0, True,  False, False),
+            ("st_base",           True,  0, 2,  4, False, 0, False, False, True),
+            ("st_g12_acc4_wfl1",  True,  0, 2, 12, True,  0, False, True,  True),
+            ("st_sf1_g12_acc4",   True,  0, 2, 12, False, 1, False, True,  True),
+            ("st_sf1_g12_a4_w1",  True,  0, 2, 12, True,  1, False, True,  True),
+            ("st_sf4_g12_acc4",   True,  0, 2, 12, False, 4, False, True,  True),
+            ("st_sf4_g12_a4_w1",  True,  0, 2, 12, True,  4, False, True,  True),
+            ("st_sf5_g12_acc4",   True,  0, 2, 12, False, 5, False, True,  True),
+            ("st_sf5_g12_a4_w1",  True,  0, 2, 12, True,  5, False, True,  True),
+            ("st_sf1_g12_dm7",    True,  7, 2, 12, False, 1, False, True,  False),
+            ("st_sf4_g12_dm7",    True,  7, 2, 12, False, 4, False, True,  False),
+            ("st_sf5_g12_dm7",    True,  7, 2, 12, False, 5, False, True,  False),
+            ("ns_base",           False, 0, 2,  4, False, 0, False, False, True),
+            ("ns_g12_acc4_wfl1",  False, 0, 2, 12, True,  0, False, True,  True),
+            ("ns_acc4_dm7",       False, 7, 2, 12, False, 0, False, True,  False),
         ]
 
         # Correctness check vs base (st_base for stats=True, ns_base for stats=False)
