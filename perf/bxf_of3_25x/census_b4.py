@@ -70,7 +70,7 @@ def run_unsynced(model, host, B: int, reps: int, clocksample):
     fin = all(bool(torch.isfinite(r.samples[0]).all()) for r in last_res)
     max_diff = 0.0
     if B > 1:
-        c0 = last_res[0].samples[0].coordinates
+        c0 = last_res[0].samples[0]
         max_diff = max(float((r.samples[0] - c0).abs().max()) for r in last_res[1:])
     clk_sorted = sorted(clks)
     clk_info = {
