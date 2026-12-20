@@ -81,6 +81,8 @@ from tt_bio import worker as W  # noqa: E402
 from tt_bio.host_controller import worker_payload  # noqa: E402
 winfo = worker_payload(runtime.build_local_workers("tenstorrent", [object()], [a.chip])[0])
 W._apply_tt_environment(winfo)
+W._bind_host_threads()
+W._ensure_local_artifacts(cfg)
 
 import ttnn  # noqa: E402
 from tt_bio import tenstorrent as T  # noqa: E402
@@ -194,7 +196,9 @@ def _wrap_opm_call(self, x, msa_mask=None, n_msa=None, residual=None, residual_i
 if a.mode == "opm":
     T.OuterProductMean.__call__ = _wrap_opm_call
 
-model_obj = W.load_model(a.model, cfg, winfo)
+ws = W._WorkerState("tenstorrent")
+ws.load_model(cfg)
+model_obj = ws.model
 nodes = _opened_nodes()
 clk = _ClkSampler(nodes)
 clk.start()
@@ -226,7 +230,7 @@ def _run_one(seed, tag):
     c = dict(cfg)
     c["seed"] = seed
     c["out_dir"] = str(a.out / f"fold_{tag}_s{seed}")
-    W.predict_one(a.model, model_obj, c, winfo)
+    ws.predict_one(inp_yaml, c)
 
 
 result = {
