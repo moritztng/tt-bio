@@ -674,7 +674,7 @@ def test_opendde_bh_arms_trimul_t1_wstream_and_reaches_c512(monkeypatch):
     launches = []
     monkeypatch.setattr(ttnn, "generic_op", lambda tensors, program: launches.append(program))
 
-    with T.levers("trimul_t1_c512", "trimul_t1split", "trimul_t1_wstream"):
+    with T.levers("trimul_t1_c512,trimul_t1split,trimul_t1_wstream"):
         TTL.fused_in_ln(**_args(S=512, K=512, h=512, N=512), grid=(12, 10),
                         ckc=(ttnn.MathFidelity.HiFi3, False, True, False), sp=True)
     assert TTL.T1_WS_STATS == [1]
