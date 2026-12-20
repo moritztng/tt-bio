@@ -1214,11 +1214,9 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
 # RFD4's own set (rfd4.trunk.NORMAL_LEVERS) names pair_block, pair_tail, pair_tail_small, pair_bias_rms, pair_write_res,
 # trimul_bres_hifi2, pair_bf16z, pair_tail_cm, trimul_t1b8, pair_block_hifi2, trimul_t1g8, trimul_tail_hifi2,
 # pair_bfp8z (that pair stream as bfloat8_b), trimul_t1_fgate, pair_recycle and pair_bias_fuse, graded on RFD4's
-# designs; its Wormhole normal set (rfd4.trunk.WH_NORMAL_LEVERS) adds trimul_t1_stats, trimul_t1_fgmask,
-# trimul_t2_psig, trimul_t1b8_near and pair_block_lofi; its Wormhole --fast set (WH_FAST_LEVERS) drops
-# pair_bias_fuse and adds mask_at_mix_z8 and pair_block_lofi. Both Wormhole sets add trimul_t2pk and
-# trimul_ln_fused, and both add the WH_TOKEN_LEVERS. Wormhole normal also adds the WH_T1_LEVERS
-# (trimul_t1_lofi, t1_ln_nogb, trimul_t1_xn8), graded as one stack on RFD4's designs.
+# designs; its Wormhole sets (rfd4.trunk.WH_NORMAL_LEVERS == WH_FAST_LEVERS) add trimul_t1_stats, trimul_t1_fgmask,
+# trimul_t2_psig, trimul_t1b8_near, pair_block_lofi, trimul_t2pk, trimul_ln_fused, mask_at_mix_z8, WH_TOKEN_LEVERS,
+# WH_T1_LEVERS, and WH_TOKBLOCK_LEVERS, all graded on RFD4's designs.
 # OpenFold3's own --fast set names dit_fuse, edm_device, ws_l1dest, and dit_kc, dit_mask16, triatt_hifi2, ws_psilu and dit_mask8 (Wormhole),
 # graded on OpenFold3 / OpenBind-0, and the bit-exact triatt_ln (openfold3_fold.FAST_LEVERS).
 # ref_memo is host featurisation, OpenFold3 / OpenBind-0 only: one reference conformer per residue type
