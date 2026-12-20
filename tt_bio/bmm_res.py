@@ -74,23 +74,6 @@ READ_ROT = True
 FORCE_SPLIT = "auto_l1"
 #: A/B switch for the a-resident, b-column-streamed kernel under `auto_l1` (bit-exact, overlaps b DRAM with FPU).
 RES_A = True
-def _parse_whole_ch(v: str) -> bool | int | tuple[int, int]:
-    v = v.strip().lower()
-    if not v or v in ("0", "false", "no", "off"):
-        return False
-    if v in ("1", "true", "yes", "on"):
-        return True
-    if "," in v:
-        a, b = v.split(",", 1)
-        return (int(a), int(b))
-    return int(v)
-
-
-#: Whole-channel multi-channel batched kernel for small shapes (<= WHOLE_CH_MAX_TILES per channel, e.g. 128/256 tokens).
-#: Bit-exact: loads K channels behind one read barrier, hoists TA transpose across all K channels, drains K_WR channels per flush.
-#: False = off, True = auto K (up to 4), int = K cap, (k_cap, k_wr) tuple = explicit caps.
-WHOLE_CH: bool | int | tuple[int, int] = _parse_whole_ch(os.environ.get("TT_BIO_BRES_WC", ""))
-WHOLE_CH_MAX_TILES = 64
 #: L1 a core may spend on CBs: b depth * kt * nt + a A_DEPTH * kt (+ kt bf16 staged for transpose_a) + out 2 * nt tiles.
 L1_BUDGET = 1200 * 1024
 _CACHE: dict = {}
@@ -176,9 +159,13 @@ def _build(a, b, out, C, mt, kt, nt, ta, tb, ns, depth, fidelity, max_cores, abl
     nb = _nb(nt, ns)
     ag, w = _groups(kt, nb, ns, ta, b8, ta_ag)
     avail = min(max_cores, g.x * g.y) if max_cores else g.x * g.y
-    use_ts = (tail_split > 1 and avail == g.x * g.y and total_units >= avail
-              and (total_units % avail) > 0 and mt % tail_split == 0
-              and (total_units % avail) * tail_split <= avail)
+    rem = total_units % avail
+    ts = tail_split
+    if avail == g.x * g.y and total_units >= avail and rem > 0:
+        while ts > 1 and (mt % ts != 0 or rem * ts > avail):
+            ts //= 2
+    use_ts = (ts > 1 and avail == g.x * g.y and total_units >= avail
+              and rem > 0 and mt % ts == 0 and rem * ts <= avail)
     if use_ts:
         grid = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(g.x - 1, g.y - 1))])
     else:
@@ -192,15 +179,14 @@ def _build(a, b, out, C, mt, kt, nt, ta, tb, ns, depth, fidelity, max_cores, abl
     rd, cp, wr = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
     if use_ts:
         base = total_units // avail
-        rem = total_units % avail
-        slice_rows = mt // tail_split
+        slice_rows = mt // ts
         idx = 0
         for cx in range(g.x):
             for cy in range(g.y):
                 first = idx * base
-                if idx < rem * tail_split:
-                    tu = avail * base + (idx // tail_split)
-                    tr0 = (idx % tail_split) * slice_rows
+                if idx < rem * ts:
+                    tu = avail * base + (idx // ts)
+                    tr0 = (idx % ts) * slice_rows
                     trc = slice_rows
                 else:
                     tu = tr0 = trc = 0
@@ -375,96 +361,15 @@ def _build_res_a(a, b, out, C, mt, kt, nt, ta, tb, fidelity, max_cores, abl=0, r
     return [reader, writer, compute], cbs
 
 
-def _plan_whole_ch(mt, kt, nt, a_bytes, b_bytes, out_bytes, transpose_a, budget=L1_BUDGET,
-                   k_cap=4, k_wr_cap=None, max_ch_tiles=WHOLE_CH_MAX_TILES):
-    """Return (k_max, k_wr, cb_bytes) if whole-channel multi-channel batching fits `budget`, else None."""
-    an, bn, on = mt * kt, kt * nt, mt * nt
-    if max(an, bn, on) > max_ch_tiles:
-        return None
-    bf16 = MG.tile_bytes(ttnn.bfloat16)
-    cands = []
-    for k in (k_cap, 8, 4, 2, 1):
-        if 1 <= k <= k_cap and k not in cands:
-            cands.append(k)
-    for k in cands:
-        kw_init = min(k, k_wr_cap) if k_wr_cap is not None else min(k, 4)
-        kw_cands = []
-        for kw in (kw_init, 4, 2, 1):
-            if 1 <= kw <= kw_init and kw not in kw_cands:
-                kw_cands.append(kw)
-        a_in = 2 * k * an * a_bytes
-        b_in = 2 * k * bn * b_bytes
-        a_st = (k * an * bf16) if transpose_a else 0
-        for kw in kw_cands:
-            tot = a_in + b_in + a_st + 2 * kw * on * out_bytes
-            if tot <= budget:
-                return k, kw, tot
-    return None
-
-
-def _build_whole_ch(a, b, out, C, mt, kt, nt, ta, tb, k_max, k_wr, fidelity, max_cores, abl=0, rot=False):
-    g = a.device().compute_with_storage_grid_size()
-    _, grid, cg1, cg2, work1, work2 = core_split.split_work_to_cores(g, C, max_cores)
-
-    def cb(idx, tiles, dtype):
-        fmt = ttnn.CBFormatDescriptor(buffer_index=idx, data_format=dtype, page_size=MG.tile_bytes(dtype))
-        return ttnn.CBDescriptor(total_size=tiles * MG.tile_bytes(dtype), core_ranges=grid,
-                                 format_descriptors=[fmt])
-
-    rd, cp, wr = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
-    first = 0
-    idx = 0
-    for group, per in ((cg1, work1), (cg2, work2)):
-        for cr in group.ranges():
-            for cx in range(cr.start.x, cr.end.x + 1):
-                for cy in range(cr.start.y, cr.end.y + 1):
-                    rd[cx][cy] = cp[cx][cy] = wr[cx][cy] = [first, per, idx]
-                    first += per
-                    idx += 1
-    assert first == C, (first, C)
-
-    rct = [mt, kt, nt, int(ta), int(tb), k_max]
-    for t in (a, b):
-        rct.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
-    wct = [mt, nt, k_wr] + list(ttnn.TensorAccessorArgs(out).get_compile_time_args())
-    path = ttnn.KernelDescriptor.SourceType.FILE_PATH
-    reader = ttnn.KernelDescriptor(
-        kernel_source=str(KERNEL_DIR / "reader_wc.cpp"), source_type=path, core_ranges=grid,
-        compile_time_args=rct, runtime_args=rd, common_runtime_args=[0, 0],
-        defines=[("BRES_NO_A", "1")] * bool(abl & 4) + [("BRES_NO_B", "1")] * bool(abl & 8),
-        config=ttnn.ReaderConfigDescriptor(),
-    )
-    writer = ttnn.KernelDescriptor(
-        kernel_source=str(KERNEL_DIR / "writer_wc.cpp"), source_type=path, core_ranges=grid,
-        compile_time_args=wct, runtime_args=wr, common_runtime_args=[0],
-        defines=([("BRES_NO_WRITE", "1")] if abl & 2 else []) + ([("BRES_ROT", "1")] if rot else []),
-        config=ttnn.WriterConfigDescriptor(),
-    )
-    same_ab = int(b.dtype == a.dtype)
-    compute = ttnn.KernelDescriptor(
-        kernel_source=str(KERNEL_DIR / "compute_wc.cpp"), source_type=path, core_ranges=grid,
-        compile_time_args=[mt, kt, nt, int(ta), int(tb), k_max, same_ab], runtime_args=cp,
-        defines=[("BRES_NO_MM", "1")] if abl & 1 else [],
-        config=ttnn.ComputeConfigDescriptor(math_fidelity=fidelity, fp32_dest_acc_en=True),
-    )
-    an, bn, on = mt * kt, kt * nt, mt * nt
-    a_cb = cb(A_CB, k_max * an, ttnn.bfloat16) if ta else cb(A_CB, 2 * k_max * an, a.dtype)
-    cbs = [a_cb, cb(B_CB, 2 * k_max * bn, b.dtype), cb(OUT_CB, 2 * k_wr * on, out.dtype)]
-    if ta:
-        cbs.append(cb(A_RAW_CB, 2 * k_max * an, a.dtype))
-    return [reader, writer, compute], cbs
-
-
 STATS = [0, 0]   # calls served, calls declined (None returned)
 RES_A_STATS = [0, 0]   # res_a calls served, declined
-WHOLE_CH_STATS = [0, 0]   # whole_ch calls served, declined
 
 
 def matmul(a, b, compute_kernel_config=None, transpose_a=False, transpose_b=False, budget=L1_BUDGET, max_cores=0,
            depth=None, abl=0, split=None, b8=None, rot=False, out_dtype=ttnn.bfloat16,
            out_memory_config=None, tail_split=1, a_depth=A_DEPTH, ta_ag=0,
            res_a=False, tail_n_split=1, l1_rot=True, a_chunk_rows=4, out_depth=None,
-           ag_raw=None, a_raw_tiles=None, a_pace=4, b_pace=0, whole_ch=None):
+           ag_raw=None, a_raw_tiles=None, a_pace=4, b_pace=0):
     """``a @ b`` over the channel axis as a new bf16 DRAM tensor, or None if the call is outside what the kernel does.
 
     It sums K in an fp32 dest at the caller's fidelity (HiFi4 without a config); a bf16-dest config declines.
@@ -477,15 +382,11 @@ def matmul(a, b, compute_kernel_config=None, transpose_a=False, transpose_b=Fals
     `out_dtype` bfloat8_b packs the fp32 dest straight to bfp8 (`trimul_x8`, `pair_x8`).
     `res_a` holds ``a[c]`` resident in L1 and streams ``b[c]`` one column at a time from DRAM into a double-buffered
     CB, overlapping DRAM reads with FPU work (exact same ``k = 0..KT-1`` fp32 sum, bit-identical).
-    `whole_ch` (None: WHOLE_CH) batches K whole channels behind one read barrier and hoists TA transpose across all K
-    channels (exact same ``k = 0..KT-1`` fp32 sum, bit-identical).
     """
-    wc = WHOLE_CH if whole_ch is None else whole_ch
     out = _matmul(a, b, compute_kernel_config, transpose_a, transpose_b, budget, max_cores, depth, abl, split,
                   BRES_B8 if b8 is None else b8, rot, out_dtype, out_memory_config, tail_split, a_depth, ta_ag,
                   res_a=res_a, tail_n_split=tail_n_split, l1_rot=l1_rot, a_chunk_rows=a_chunk_rows,
-                  out_depth=out_depth, ag_raw=ag_raw, a_raw_tiles=a_raw_tiles, a_pace=a_pace, b_pace=b_pace,
-                  whole_ch=wc)
+                  out_depth=out_depth, ag_raw=ag_raw, a_raw_tiles=a_raw_tiles, a_pace=a_pace, b_pace=b_pace)
     STATS[out is None] += 1
     if res_a:
         RES_A_STATS[out is None] += 1
@@ -495,7 +396,7 @@ def matmul(a, b, compute_kernel_config=None, transpose_a=False, transpose_b=Fals
 def _matmul(a, b, compute_kernel_config, transpose_a, transpose_b, budget, max_cores, depth, abl, split, b8, rot,
             out_dtype=ttnn.bfloat16, out_memory_config=None, tail_split=1, a_depth=A_DEPTH, ta_ag=0,
             res_a=False, tail_n_split=1, l1_rot=True, a_chunk_rows=4, out_depth=None,
-            ag_raw=None, a_raw_tiles=None, a_pace=4, b_pace=0, whole_ch=False):
+            ag_raw=None, a_raw_tiles=None, a_pace=4, b_pace=0):
     from . import ops
     if ops.declines_under_tape("bmm_res", a, b):
         return None
@@ -547,35 +448,6 @@ def _matmul(a, b, compute_kernel_config, transpose_a, transpose_b, budget, max_c
         kernels[0].common_runtime_args = [b.buffer_address()]
         kernels[1].common_runtime_args = [out.buffer_address(), a.buffer_address()]
         return ttnn.generic_op([a, b, out], ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs))
-    if whole_ch and not b8 and split in (None, False, 1) and tail_split == 1 and depth is None:
-        if isinstance(whole_ch, tuple):
-            k_cap, kw_cap = int(whole_ch[0]), int(whole_ch[1])
-        elif isinstance(whole_ch, bool):
-            k_cap, kw_cap = 4, None
-        else:
-            k_cap, kw_cap = int(whole_ch), None
-        plan_wc = _plan_whole_ch(mt, kt, nt, MG.tile_bytes(a.dtype), MG.tile_bytes(b.dtype), ob,
-                                 transpose_a, budget=budget, k_cap=k_cap, k_wr_cap=kw_cap)
-        if plan_wc is not None:
-            k_max, k_wr, _ = plan_wc
-            dev = a.device()
-            am, bn = (-1 if transpose_a else -2), (-2 if transpose_b else -1)
-            shape = [int(d) for d in a.shape][:-2] + [int(a.shape[am]), int(b.shape[bn])]
-            out_mc = out_memory_config if out_memory_config is not None else ttnn.DRAM_MEMORY_CONFIG
-            out = ttnn.allocate_tensor_on_device(ttnn.Shape(shape), out_dtype, ttnn.TILE_LAYOUT, dev, out_mc)
-            rot = bool(rot(out) if callable(rot) else rot)
-            key = ("wc", dev.id(), tuple(sa), tuple(sb), a.dtype, b.dtype, a.memory_config().buffer_type,
-                   b.memory_config().buffer_type, out.memory_config().buffer_type,
-                   transpose_a, transpose_b, k_max, k_wr, fidelity, max_cores, abl, rot, out_dtype)
-            if key not in _CACHE:
-                _CACHE[key] = _build_whole_ch(a, b, out, C, mt, kt, nt, transpose_a, transpose_b,
-                                              k_max, k_wr, fidelity, max_cores, abl=abl, rot=rot)
-            kernels, cbs = _CACHE[key]
-            kernels[0].common_runtime_args = [a.buffer_address(), b.buffer_address()]
-            kernels[1].common_runtime_args = [out.buffer_address()]
-            WHOLE_CH_STATS[0] += 1
-            return ttnn.generic_op([a, b, out], ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs))
-        WHOLE_CH_STATS[1] += 1
     ns, fit = _plan(kt, nt, MG.tile_bytes(a.dtype), MG.tile_bytes(b.dtype), budget, transpose_a, split,
                     out_bytes=ob, a_depth=a_depth, ta_ag=ta_ag)
     b8 = bool(b8) and b.dtype == ttnn.bfloat16 and ns != 1
@@ -585,12 +457,6 @@ def _matmul(a, b, compute_kernel_config, transpose_a, transpose_b, budget, max_c
         b8 = bool(fit8) and (not fit or ns8 < ns)
         if b8:
             ns, fit = ns8, fit8
-    if depth is not None and depth > fit and ns:
-        nb = _nb(nt, ns)
-        bb = MG.tile_bytes(ttnn.bfloat8_b if b8 else b.dtype)
-        rest = _rest_bytes(kt, nb, ns, MG.tile_bytes(a.dtype), transpose_a, b8, out_bytes=ob, a_depth=a_depth, ta_ag=ta_ag)
-        if depth * kt * nb * bb + rest <= budget:
-            fit = depth
     depth = min(depth or fit, fit)
     if not depth:
         return None
