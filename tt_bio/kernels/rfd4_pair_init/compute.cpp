@@ -22,7 +22,7 @@ namespace {
 #ifdef TRISC_MATH
 inline void row_sum_fp32_tile(uint32_t idst) {
     llk_math_eltwise_unary_sfpu_init<SfpuType::bitwise_and, false>();
-    _llk_math_eltwise_unary_sfpu_start_<DST_SYNC>(idst);
+    _llk_math_eltwise_unary_sfpu_start_<DST_SYNC_MODE>(idst);
     addr_mod_t{.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 0}}.set(ADDR_MOD_7);
     for (uint32_t face_pair = 0; face_pair < 2; ++face_pair) {
         const uint32_t base = face_pair * 32;
@@ -91,7 +91,7 @@ inline void row_sum_fp32_tile(uint32_t idst) {
 
 inline void bcast_col0_fp32_tile(uint32_t idst) {
     llk_math_eltwise_unary_sfpu_init<SfpuType::bitwise_and, false>();
-    _llk_math_eltwise_unary_sfpu_start_<DST_SYNC>(idst);
+    _llk_math_eltwise_unary_sfpu_start_<DST_SYNC_MODE>(idst);
     addr_mod_t{.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 0}}.set(ADDR_MOD_7);
     for (uint32_t face_pair = 0; face_pair < 2; ++face_pair) {
         const uint32_t base = face_pair * 32;
