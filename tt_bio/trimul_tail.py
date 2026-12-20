@@ -944,6 +944,9 @@ T2_ABL = 0
 # T2m / T2CM data-movement ablation (bench only, 0 in every model path): reader_moved.cpp bits 1 skip the gather's
 # L1 reads, 2 skip the stage's DRAM reads; writer_moved.cpp 4 skips the g / z reads, 8 the writes.
 T2_DMABL = 0
+T2_WOVERLAP = False
+T2_STAGE_DBL = False
+T2_RD_GZ = 0
 # T2m / T2CM stage read size (bench only, 0 in every model path): reader_moved.cpp reads the stage's bytes as
 # T2_SBIG-byte contiguous reads with wrong values, to price a layout with a unit's stage in large pages.
 T2_SBIG = 0
@@ -1154,7 +1157,7 @@ def _t2_ln_fused(ln_batch, retile, gate, fold, moved, extra, stats):
 # trimul_t2_wmc: the plain-form T2 also multicasts at these keys, up to the given row count. OpenDDE v2's c_z 512 (16, 16)
 # at 256 tokens: 1.30 -> 1.08 ms a call, torch.equal (tail_t2.py --mcast, qb2 p300c c0, 11-21); at 512 it loses
 # (3.64 -> 3.87 ms), so the gate stops at 256 x 256 rows.
-T2_WMC_MAX_ROWS = {(16, 16): 256 * 256, (10, 10): 512 * 512, (14, 14): 512 * 512}
+T2_WMC_MAX_ROWS = {(16, 16): 256 * 256, (10, 10): 512 * 512, (14, 14): 512 * 512, (8, 8): 512 * 512}
 
 
 def _t2_mcast(kt, nt, gate, extra, grid, rows):
@@ -1166,12 +1169,22 @@ def _t2_mcast(kt, nt, gate, extra, grid, rows):
 # (16, 16); the LayerNorm and epilogue multiplies keep the caller's fidelity (compute_ln.cpp T2_MM_FID). T2_HIFI2 forces
 # it on for the benches.
 T2_HIFI2 = False
-T2_HIFI2_KEYS = {(8, 12), (10, 10), (14, 14), (16, 16)}
+T2_HIFI2_KEYS = {(8, 8), (8, 12), (10, 10), (14, 14), (16, 16)}
+T2_ROT_CM = False
+T2_LN_FAST = False
+T2_LOFI = False
+T1_LN_FAST = False
+T1_LN_TMP1 = False
+T1_HIFI2 = False
+T1_LOFI = False
 
 
 def t2_mm_fid(kt, nt, gate):
     """The p GEMM's own fidelity when it is not the caller's, else None."""
     hifi2_allowed = _tt().hifi2_allowed
+    lofi_allowed = _tt().lofi_allowed
+    if (T2_LOFI or _lever("trimul_t2_lofi")) and not gate and lofi_allowed():
+        return ttnn.MathFidelity.LoFi
     if T2_HIFI2 and not gate:
         return ttnn.MathFidelity.HiFi2
     on = _lever("trimul_tail_hifi2") and hifi2_allowed()  # HiFi2 here hangs Wormhole chips
@@ -1377,6 +1390,8 @@ def _build_t2(x, ln_w, ln_b, wp, g, resid, grid, ckc, block, eps, wg=None, moved
     mc, sems = _mcast_args(x.device(), gx, gy) if mcast else ([], [])
     me = lambda c: [int(c == 0)] if mcast else []  # noqa: E731
     grow = moved is not None and T2_GROW and _t2_grow_fits(kt, nt, Mb, gate, moved[1] // TILE, moved[2], EXTRA)
+    stage_dbl = (moved is not None and T2_STAGE_DBL and not T2_SBIG
+                 and _t2_stage_dbl_fits(kt, nt, Mb, gate, moved[1] // TILE, moved[2], EXTRA, grow))
     core_grid = ttnn.CoreRangeSet(
         [ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(gx - 1, gy - 1))])
     rd, wr, cp = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
@@ -1460,19 +1475,20 @@ def _build_t2(x, ln_w, ln_b, wp, g, resid, grid, ckc, block, eps, wg=None, moved
             + (acc(stats) if stats is not None else []),
             runtime_args=wr, common_runtime_args=[0, 0, 0], defines=defines, config=ttnn.WriterConfigDescriptor())
     else:
+        rd_gz = int(T2_RD_GZ) if stage_dbl else 0
         reader = ttnn.KernelDescriptor(
             kernel_source=str(d / "reader_moved.cpp"), source_type=src, core_ranges=core_grid,
-            compile_time_args=[kt, nt, St, Cp, P, scaler, eps_bits, int(gate), EXTRA] + acc(chunk) + acc(x)
+            compile_time_args=[kt, nt, St, Cp, P, scaler, eps_bits, int(gate), EXTRA, Mb] + acc(chunk) + acc(x)
             + acc(wp) + acc(wg if gate else wp) + acc(ln_w) + acc(ln_b)
-            + acc(ex[0] if EXTRA & 1 else wp) + acc(ex[1] if EXTRA & 2 else wp),
-            runtime_args=rd, common_runtime_args=[0] * (8 + len(mc)),
-            defines=([("T2MCAST", "1")] if mcast else []) + ([("T2_ROT", "1")] if rot else []) + _t2m_dm_defines(grow),
+            + acc(ex[0] if EXTRA & 1 else wp) + acc(ex[1] if EXTRA & 2 else wp) + acc(g) + acc(resid),
+            runtime_args=rd, common_runtime_args=[0] * (10 + len(mc)),
+            defines=([("T2MCAST", "1")] if mcast else []) + ([("T2_ROT", "1")] if rot else []) + _t2m_dm_defines(grow, stage_dbl, rd_gz),
             config=ttnn.ReaderConfigDescriptor())
         writer = ttnn.KernelDescriptor(
             kernel_source=str(d / "writer_moved.cpp"), source_type=src, core_ranges=core_grid,
             compile_time_args=[kt, nt, St, Mb, P, int(gate), EXTRA] + acc(g) + acc(resid)
             + acc(ex[2] if EXTRA & 4 else resid) + acc(ex[3] if EXTRA & 8 else resid),
-            runtime_args=wr, common_runtime_args=[0] * 4, defines=_t2m_dm_defines(False),
+            runtime_args=wr, common_runtime_args=[0] * 4, defines=_t2m_dm_defines(False, False, rd_gz),
             config=ttnn.WriterConfigDescriptor())
     fid, approx, _, full = ckc
     ccfg = ttnn.ComputeConfigDescriptor(math_fidelity=fid, math_approx_mode=approx, fp32_dest_acc_en=True,
@@ -1485,6 +1501,10 @@ def _build_t2(x, ln_w, ln_b, wp, g, resid, grid, ckc, block, eps, wg=None, moved
         defines = defines + [("T2_LN_BATCH", "1")]
     elif ln_blk != 1 and kt % int(ln_blk) == 0:
         defines = defines + [("LN_BLK", str(int(ln_blk)))]
+        if moved is not None and grow and int(ln_blk) >= 4:
+            defines = defines + [("T2_XPOSE4", "1")]
+    if T2_LN_FAST and not ln_fused:
+        defines = defines + [("LN_FAST_MEAN", "1"), ("LN_FAST_VAR", "1")]
     if psig:
         defines = defines + [("T2_PSIG", "1")] + ([("T2_PSIG_FIRST", "1")] if _t2_psig_first(psig, retile) else [])
     if res32:   # the float32 z straight to DST: through srcA it would lose 13 mantissa bits
@@ -1532,7 +1552,7 @@ def _build_t2(x, ln_w, ln_b, wp, g, resid, grid, ckc, block, eps, wg=None, moved
             cbs.append(_cb(18, core_grid, 2 * Cp))
         stage = (kt - Cp) * TILE * 2 * (TILE // P) * TILE     # each channel's part: two faces' rows
         fmt = ttnn.CBFormatDescriptor(buffer_index=24, data_format=ttnn.bfloat16, page_size=stage)
-        cbs.append(ttnn.CBDescriptor(total_size=stage, core_ranges=core_grid, format_descriptors=[fmt]))
+        cbs.append(ttnn.CBDescriptor(total_size=(2 if stage_dbl else 1) * stage, core_ranges=core_grid, format_descriptors=[fmt]))
     if retile is not None:
         rin = T2PK_IN if retile_in is None else retile_in
         cbs += [_cb_fmt(15, core_grid, TILE * rin, retile.dtype), _cb(28, core_grid, TILE), _cb(29, core_grid, TILE)]
@@ -1544,9 +1564,18 @@ def _build_t2(x, ln_w, ln_b, wp, g, resid, grid, ckc, block, eps, wg=None, moved
     return {"kernels": [reader, writer, compute], "cbs": cbs, "mc": mc, "sems": sems}
 
 
-def _t2m_dm_defines(grow):
-    return [(k, str(int(v))) for k, v in (("T2_DMABL", T2_DMABL), ("T2_GROW", grow), ("T2_S1K", T2_S1K),
-                                              ("T2_SBIG", T2_SBIG), ("T2_SSTR", T2_SSTR)) if v]
+def _t2m_dm_defines(grow, stage_dbl=False, rd_gz=0):
+    return [(k, str(int(v))) for k, v in (("T2_DMABL", T2_DMABL), ("T2_WOVERLAP", int(T2_WOVERLAP)),
+                                          ("T2_STAGE_DBL", int(stage_dbl)), ("T2_RD_GZ", int(rd_gz)),
+                                          ("T2_GROW", grow), ("T2_S1K", T2_S1K),
+                                          ("T2_SBIG", T2_SBIG), ("T2_SSTR", T2_SSTR)) if v]
+
+
+def _t2_stage_dbl_fits(kt, nt, Mb, gate, cp, P, extra, grow):
+    TT = _tt()
+    extra_stage = -(-(kt - cp) * 32 // P)
+    return ((_t2_tiles(kt, nt, Mb, gate, (cp, P), extra, grow=grow) + extra_stage) * MG.tile_bytes(ttnn.bfloat16)
+            <= 0.85 * TT._l1_bank_bytes())
 
 
 def _t2_grow_fits(kt, nt, Mb, gate, cp, P, extra):
@@ -1742,7 +1771,8 @@ def fused_tail_ln(x, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None, mov
            T2_DMABL, T2_GROW, T2_S1K, T2_SBIG, T2_SSTR, _t2_zw(kt, nt, x), tuple(block),
            None if moved is None else (spec(moved[0]), moved[1], P), fold, copy is not None,
            _t2_mcast(kt, nt, wg is not None, 0, grid, _rows(x)), t2_mm_fid(kt, nt, wg is not None), stats is not None,
-           None if xcm is None else (spec(xcm), retile_in))
+           None if xcm is None else (spec(xcm), retile_in),
+           bool(T2_LN_FAST), bool(T2_WOVERLAP), bool(T2_STAGE_DBL), int(T2_RD_GZ))
     entry = _CACHE.get(key)
     if entry is None:
         entry = _CACHE[key] = _build_t2(x, ln_w, ln_b, wp, g, resid, grid, ckc, block, eps, wg,
@@ -1763,7 +1793,7 @@ def fused_tail_ln(x, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None, mov
         res_addr = resid.buffer_address()
         r_addrs = (moved[0].buffer_address(), x.buffer_address(), wp_addr,
                    wg_.buffer_address(), ln_w.buffer_address(), ln_b.buffer_address(),
-                   wp_addr, wp_addr)
+                   wp_addr, wp_addr, g.buffer_address(), res_addr)
         w_addrs = (g.buffer_address(), res_addr, res_addr, res_addr)
     addrs = (r_addrs, w_addrs)
     mpd = MG.bound_mpd(entry, dev, addrs)
@@ -1916,7 +1946,9 @@ def t2cm_eligible(xcm, ln_w, ln_b, wp, g, resid, ckc=None, wg=None, ex=None, pre
         if t is None or t.layout != ttnn.TILE_LAYOUT:
             return "dtype"
         # a plain-form g may be bfp8 (trimul_t1g8), as in fused_tail_ln; so may the stream16 z (pair_bfp8z)
-        b8 = t.dtype == ttnn.bfloat8_b and (t is g and wg is None or t is resid and stream16)
+        b8 = t.dtype == ttnn.bfloat8_b and (
+            t is g and wg is None
+            or t is resid and (stream16 or (wg is None and prev is None and lever("pair_bfp8z"))))
         if t.dtype != ttnn.bfloat16 and not b8:
             return "dtype"
         if t.memory_config() != ttnn.DRAM_MEMORY_CONFIG:
@@ -2078,16 +2110,18 @@ def fused_tail_ln_cm(xcm, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None
     key = ("t2cm", spec(xcm), spec(wp), spec(g), resid.dtype, spec(ln_w), spec(ln_b), tuple(grid),
            ckc, float(eps), _sigpoly(True), RNE, RES_RNE, T2_ABL, _t2_psig(), T2_DMABL, T2_GROW, T2_S1K, T2_SBIG, T2_SSTR, T2_ZW, tuple(block), P, gate,
            tuple(None if t is None else spec(t) for t in ex), c_off, _t2_mcast(kt, nt, gate, extra, grid, int(xcm.padded_shape[-1]) ** 2),
-           t2_mm_fid(kt, nt, gate), bool(rot))
+           t2_mm_fid(kt, nt, gate), bool(rot), _t2_ln_blk(), bool(T2_LN_FAST), bool(T2_WOVERLAP), bool(T2_STAGE_DBL), int(T2_RD_GZ))
     entry = _CACHE.get(key)
     if entry is None:
         # x is only read for the channels before c_off, so with c_off 0 xcm stands in for it.
         entry = _CACHE[key] = _build_t2(xcm, ln_w, ln_b, wp, g, resid, grid, ckc, block,
-                                        eps, wg=wg, moved=(xcm, c_off, P), ex=ex, rot=bool(rot))
+                                        eps, wg=wg, moved=(xcm, c_off, P), ex=ex, rot=bool(rot),
+                                        ln_blk=_t2_ln_blk())
     dev = xcm.device()
     a, addr = xcm.buffer_address(), lambda t, d: (t if t is not None else d).buffer_address()  # noqa: E731
     r_addrs = (a, a if prev is None else prev[0].buffer_address(), wp.buffer_address(), addr(wg, wp),
-               ln_w.buffer_address(), ln_b.buffer_address(), addr(bp, wp), addr(bg, wp))
+               ln_w.buffer_address(), ln_b.buffer_address(), addr(bp, wp), addr(bg, wp),
+               g.buffer_address(), resid.buffer_address())
     w_addrs = (g.buffer_address(), resid.buffer_address(), addr(mask, resid), addr(out, resid))
     addrs = (r_addrs, w_addrs)
     mpd = MG.bound_mpd(entry, dev, addrs)
@@ -2535,7 +2569,7 @@ T1_G8_KEYS = {(12, 16, 12), (10, 20, 10), (14, 28, 14), (8, 16, 8), (12, 24, 12)
 T1_FG = False
 T1_GMASK_STATS = [0]             # calls that actually moved a mask to the gather
 T1_GMASK = False                 # probe gather masking independently of the gate multiply
-T1_FG_KEYS = {(12, 16, 12), (4, 8, 4), (10, 20, 10), (14, 28, 14)}
+T1_FG_KEYS = {(12, 16, 12), (4, 8, 4), (10, 20, 10), (14, 28, 14), (8, 16, 8)}
 T1_FGD = 2                        # channel tiles in each a / b CB under t1_fgate
 # Bench knobs for T1's reader under T1_SPLIT (kernels/trimul_in_t1/reader.cpp): T1_ZPRE barriers of the next item read
 # ahead of the gathers (c_7 holds max(2, T1_ZPRE)), T1_ZIL the rest read between gather tiles. Bit-identical.
@@ -2877,7 +2911,7 @@ def _build_t1(x, ln_w, ln_b, wpT, wgT, wgo, outs, grid, ckc, mask, eps, il, nb, 
             abl.append(("T1_WPAIR_TRID", str(int(T1_WPAIR_TRID))))
         if use_pair4:
             abl.append(("T1_PAIR4", "1"))
-    if T1_ZPIPE and opt_gwr and split and not (ln1 == 2):
+    if T1_ZPIPE and opt_gwr and split and not (ln1 == 2) and (int(T1_ZPIPE) != 2 or qn >= 4):
         abl.append(("T1_ZPIPE", str(int(T1_ZPIPE))))
     if T1_GOUT_FL:
         abl.append(("T1_GOUT_FL", str(int(T1_GOUT_FL))))
@@ -2923,11 +2957,14 @@ def _build_t1(x, ln_w, ln_b, wpT, wgT, wgo, outs, grid, ckc, mask, eps, il, nb, 
         kernel_source=str(d / "compute.cpp"), source_type=src, core_ranges=core_grid,
         compile_time_args=[kt, qn, T1_SBW, cmask, sp_sig, RNE, ng, q0, ct2, il],
         defines=abl + xout + pre + sp + st + ([("T1FGATE", "1")] if fg else [])
-        + ([("LN_BLK", str(t1_lnb))] if t1_lnb != 1 else []), runtime_args=cp,
+        + ([("LN_BLK", str(t1_lnb))] if t1_lnb != 1 else [])
+        + ([("LN_FAST_MEAN", "1"), ("LN_FAST_VAR", "1")] if (T1_LN_FAST and not t1_lnf) else [])
+        + ([("LN_FIDELITY", "MathFidelity::HiFi4")] if (T1_LOFI or T1_HIFI2 or fid == ttnn.MathFidelity.LoFi) else []), runtime_args=cp,
         # fp32 DEST always, as T2: the LayerNorm statistics live in fp32 CBs. The fidelity stays
         # the caller's, so the projections run as the incumbent in-projection runs them.
         config=ttnn.ComputeConfigDescriptor(
-            math_fidelity=fid, math_approx_mode=approx, fp32_dest_acc_en=True,
+            math_fidelity=(ttnn.MathFidelity.LoFi if (T1_LOFI or fid == ttnn.MathFidelity.LoFi) else ttnn.MathFidelity.HiFi2 if T1_HIFI2 else fid),
+            math_approx_mode=approx, fp32_dest_acc_en=True,
             dst_full_sync_en=full))
     bf, f32 = t1_cb_plan(kt, ct2, ntg, "gather" if gm else mask is not None, nb=nb, il=il, w8=w8, split=split, b8=b8, fg=fg, ng=ng, qn=qn,
                          pre=ln1 == 2, stats=bool(st), skip_rd_stage=skip_rd_stage,
@@ -3147,7 +3184,7 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
            ckc, mask is not None, float(eps), sp_sig, RNE, nb,
            T1_RB, T1_SBW, T1_ABL, _t1_psig(), bool(T1_PSIG_FIRST), t1_opts,
            b8, b8b, il, w8, split, mcast, g8, gm, fg,
-           _t1_ln_blk(), _t1_ln_fused(B, stats, 0), bool(T1_LN_HIFI4), no_gb, xn8,
+           _t1_ln_blk(), _t1_ln_fused(B, stats, 0), bool(T1_LN_HIFI4), bool(T1_LN_FAST), bool(T1_HIFI2), bool(T1_LOFI), no_gb, xn8,
            pair, stats is not None, T1_STATS_RND, wstream, want_wpair,
            int(T1_WPAIR_OP), int(want_pair4), int(want_gwrp4), int(T1_ZPIPE), int(T1_GOUT_FL),
            int(T1_WPAIR_TRID), T1_PROF is not None)

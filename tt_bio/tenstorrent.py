@@ -1207,7 +1207,10 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
            "pair_ln", "pair_ln_hm", "apb_qkvf_bf16", "dit_w8", "dit_qkvf_h2",
            "dit_ew_f32", "dit_sparse_a2t", "dit_cond_sh8", "atom_trans_gres", "pair_trans_pb", "pair_trans_pb_lofi", "diff_lanes", "dit_sig_bf16", "dit_sig_cons", "dit_gres_m2", "dit_gres_96", "dit_fc12g_b2a_96", "dit_fc12g_f32", "dit_fc12g_fpu", "dit_lofi", "dit_act_l1_tok", "dit_cond_l1_b1", "dit_cond_b8_lofi", "dit_qkvg_104",
            "tok_exact_clean", "tok_adaln_packed", "tok_qkv_packed", "tok_qkvg_packed", "tok_adaln_w8", "tok_mm2d", "tok_min_mm", "tok_min_mm_f16", "tok_mm_wide", "tok_attn_mask_fused", "tok_rms_adaln", "tok_rms_adaln_packed", "tok_cond_bcast", "tok_out_mm_gres", "tok_adaln_node_norm", "tok_fc_mm_gate",
-           "trimul_t2pk", "trimul_ln_fused", "ef2_dev_pair_state", "ef2_dev_lm_dropout",
+           "trimul_t2pk", "trimul_ln_fused", "ef2_dev_pair_state", "ef2_dev_lm_dropout", "ef2_diff_fuse", "ef2_atom_rms_adaln", "ef2_fast_edm",
+           "ef2_bh_knobs", "ef2_rope_lofi", "ef2_atom_gather_emb", "ef2_swa_mmgate", "ef2_step_rm", "ef2_atom_sparse_bmm", "ef2_atom_a2t_relu",
+           "ef2_dit_trans_lofi", "ef2_dit_attn_lofi", "ef2_atom_lofi",
+           "trimul_bres_lofi", "trimul_t2_lofi",
            "trimul_t1_lofi", "t1_ln_nogb", "trimul_t1_xn8", "trimul_t1_wpair", "trimul_t1_gwrp4", "rfd4_pair_init", "opm_fused", "opm_fused_chunked", "opm_prologue", "atom_dit_fuse", "atom_sdpa_frame")
 # Named but in no shared mode set until their fold grade puts them in one. ESMFold2's own --fast set
 # (esmfold2_runtime.LEVERS_FAST) names trimul_b8in and the ef2_* switches, graded on ESMFold2's fold. AF2 names
@@ -1227,7 +1230,11 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
 # trunk_trace changes no arithmetic -- a replay is the captured program on new input-buffer contents --
 # so it owes a digest comparison rather than a fold grade. It is named here so that it stays out of
 # every shared --fast set until RFD4's own set asks for it.
-UNGRADED_LEVERS = frozenset({"trimul_t2pk", "trimul_ln_fused", "trimul_t1_b8b", "ef2_dev_pair_state", "ef2_dev_lm_dropout", "trimul_t1_lofi", "t1_ln_nogb", "trimul_t1_xn8", "trimul_t1_wpair", "trimul_t1_gwrp4", "rfd4_pair_init", "atom_mod", "triatt_tail_pg", "trimul_t1b8_near", "pwa_mm_hifi3", "atom_ws", "atom_gres", "trunk_trace", "triatt_tail_zt", "triatt_sdpa_tail", "triatt_head_groups", "triatt_tail_free", "dit_z16", "dit_bf16", "atom_kvcat", "bres_ta_hifi3", "pz_device", "trimul_b8in", "inproj_k6", "inproj_split", "dit_bpad", "atom_mm16", "triatt_tail_bias", "dit_cond_hifi2", "ws_ln", "dit_fuse",
+UNGRADED_LEVERS = frozenset({"trimul_t2pk", "trimul_ln_fused", "trimul_t1_b8b", "ef2_dev_pair_state", "ef2_dev_lm_dropout",
+                             "ef2_bh_knobs", "ef2_diff_fuse", "ef2_atom_rms_adaln", "ef2_fast_edm",
+                             "ef2_rope_lofi", "ef2_atom_gather_emb", "ef2_swa_mmgate", "ef2_step_rm",
+                             "ef2_dit_trans_lofi", "ef2_dit_attn_lofi", "ef2_atom_lofi",
+                             "trimul_bres_lofi", "trimul_t2_lofi", "trimul_t1_lofi", "t1_ln_nogb", "trimul_t1_xn8", "trimul_t1_wpair", "trimul_t1_gwrp4", "rfd4_pair_init", "atom_mod", "triatt_tail_pg", "trimul_t1b8_near", "pwa_mm_hifi3", "atom_ws", "atom_gres", "trunk_trace", "triatt_tail_zt", "triatt_sdpa_tail", "triatt_head_groups", "triatt_tail_free", "dit_z16", "dit_bf16", "atom_kvcat", "bres_ta_hifi3", "pz_device", "trimul_b8in", "inproj_k6", "inproj_split", "dit_bpad", "atom_mm16", "triatt_tail_bias", "dit_cond_hifi2", "ws_ln", "dit_fuse",
                              "pair_mm", "ref_memo", "trimul_t2m", "edm_device", "ws_l1acc", "pib_where", "relp_host", "trimul_t2w",
                              "narrow_bw16", "ws_l1dest", "trimul_gin_hifi2", "trimul_gin_b8",
                              "ef2_bit_draw", "ef2_pair_init", "ef2_lm_combine",
@@ -3614,6 +3621,10 @@ def dit_gres_mm(x, w, gate, resid, ckc, k1, memory_config=None):
     # cores in 1 M-block with identical K-reduction order (bit-exact, -8% to -11%).
     bh_120 = (not is_wormhole() and k1 and lever("dit_gres_n3") and not lever("dit_lean")
               and (kt, nt) in ((32, 24), (48, 24)) and COMPUTE_GRID_MAIN == (12, 10) and 100 <= mt <= 130)
+    # For mt in [56, 72] (e.g. B=4 S=512 -> mt=64), (4,4,3,1,3) needs 16*8=128 blocks (2 waves on 120 cores).
+    # (4,4,4,1,4) uses 16*6=96 blocks (1 wave, K_block=4 fp32 DST, bit-exact; -70 ms/fold MED at B=4).
+    bh_b4 = (not is_wormhole() and k1 and lever("dit_gres_n3") and not lever("dit_lean")
+             and (kt, nt) in ((32, 24), (48, 24)) and COMPUTE_GRID_MAIN == (12, 10) and 56 <= mt <= 72)
     # 96-core (8x12) zero-RTA multicast gated-residual linear: 12 N-cols (N_block=2) x 8 M-rows (M_block=2),
     # bit-exact with mm_gres (same K_block=4, fp32-DST, exact bf16 SFPU sigmoid when sig_gate=True).
     if (not is_wormhole() and k1 and lever("dit_gres_96") and lever("dit_gres_n3") and not lever("dit_lean")
@@ -3635,6 +3646,7 @@ def dit_gres_mm(x, w, gate, resid, ckc, k1, memory_config=None):
              and (kt, nt) in ((32, 24), (48, 24)) and mt == 16
              and COMPUTE_GRID_MAIN[0] >= 8 and COMPUTE_GRID_MAIN[1] >= 8)
     blk = ((13, 4, 2, 1, 2) if bh_120 else
+           (4, 4, 4, 1, 4) if bh_b4 else
            (2, 4, 3, 1, 3) if bh_m2 else
            (_DIT_GRES_MM.get((bool(k1), kt, nt)) if is_wormhole() else (
                ((lever("dit_lean") and _DIT_LEAN_BH.get((kt, nt)))
@@ -7620,7 +7632,9 @@ def _bres_ckc(cfg):
 
 
 def _trimul_bres_ckc(base):
-    """The einsum's config as bmm_res takes it: HiFi2 under `trimul_bres_hifi2` unless the harness pins a fidelity."""
+    """The einsum's config as bmm_res takes it: LoFi/HiFi2 under `trimul_bres_lofi`/`trimul_bres_hifi2` unless the harness pins a fidelity."""
+    if lever("trimul_bres_lofi") and lofi_allowed() and not _TRIMUL_EINSUM_FID:
+        return _bres_ckc(_trimul_einsum_ckc(base, "lofi"))
     hifi2 = lever("trimul_bres_hifi2") and hifi2_allowed() and not _TRIMUL_EINSUM_FID
     return _bres_ckc(_trimul_einsum_ckc(base, "hifi2" if hifi2 else None))
 
@@ -12369,7 +12383,7 @@ class TriangleMultiplication(Module):
         # byte line cannot see fragmentation. OpenDDE's refiner at 1024 residues is bucketed to 2048
         # structural tokens, exactly 3 GiB, and DRAM refused it with 8 GB free but a largest free
         # block 3 MB per bank short of the request.
-        row_norm = prod(shp) * (2 if x.dtype == ttnn.bfloat16 else 4) > TRIMUL_IN_NORM_ROWBLOCK_BYTES
+        row_norm = prod(shp) * (1 if x.dtype == ttnn.bfloat8_b else 2 if x.dtype == ttnn.bfloat16 else 4) > TRIMUL_IN_NORM_ROWBLOCK_BYTES
         x_norm_in = None
         # T1 (the `trimul_t1` lever): the input norm, the
         # gated in-projection with the mask and both channel moves, and the tail's g_out, as one
@@ -12658,10 +12672,10 @@ class TriangleMultiplication(Module):
                         own_switch=af2, stream16=cm16) is None)
 
         def cm_rot(out):
-            # `bmm_res.matmul(rot=)`: rotate x only where RFD4's stream16 T2CM keeps it and then reads it (it
+            # `bmm_res.matmul(rot=)`: rotate x only where T2CM keeps it and then reads it (it
             # reads it unless the row-blocked tail takes over, decided by state fixed before this call).
-            return (cm16 and not af2 and not rows_tail_now() and _bmm_res.rot_pays(out.device(), H)
-                    and keeps_whole(out, moves(out)[2]))
+            return ((cm16 or (_trimul_tail.T2_ROT_CM and cm_on)) and not af2 and not rows_tail_now()
+                    and _bmm_res.rot_pays(out.device(), H) and keeps_whole(out, moves(out)[2]))
         x_cm_rot = False             # x_cm was written page-rotated (`cm_rot`)
         pre_split = None
         taped_gout_xw = None
@@ -13092,6 +13106,7 @@ class TriangleMultiplication(Module):
                             a_chunk, b_chunk,
                             compute_kernel_config=_trimul_bres_ckc(self.compute_kernel_config),
                             transpose_a=defer_a, transpose_b=defer_b, b8=lever("trimul_bres_b8"),
+                            tail_split=getattr(_bmm_res, "DRAM_TAIL_SPLIT", 1),
                             rot=cm_rot, out_dtype=ttnn.bfloat8_b if x8(out_mc) else ttnn.bfloat16,
                             res_a=bool(getattr(_bmm_res, "FORCE_RES_A", False)))
                     x_rot = x_chunk is not None and cm_rot(x_chunk)
@@ -16791,7 +16806,8 @@ def _dit_transition_sharded(a, w_sw, w_gt, w_ab, w_ba, ckc, w3=None, out_fn=None
 def _ws_applies(x, ckc) -> bool:
     """`transition_ws` is on and this pair input can take it: 4-D bf16, no tape, and not where the
     Wormhole fp32-dest guard is on (the kernel keeps all of K in dest)."""
-    return (lever("transition_ws") and len(x.shape) == 4 and not ops.taping() and x.dtype == ttnn.bfloat16
+    return (lever("transition_ws") and len(x.shape) == 4 and not ops.taping()
+            and (x.dtype == ttnn.bfloat16 or (x.dtype == ttnn.bfloat8_b and lever("pair_bfp8z")))
             and not _dest_guard.tail_exposed(ckc))
 
 
