@@ -1056,6 +1056,8 @@ def _t2_zw(kt, nt, x):
         # On 120-core BH c_z 128 with batched LN and NOC credit pacing, reader-side z avoids writer
         # read/write bank collisions and beats T2_ZW across poly8, poly6+psig, and LUT2.
         return False
+    if not is_wormhole() and (kt, nt) == (8, 12) and _lever("trimul_ln_fused"):
+        return True
     return (kt, nt) in T2_ZW_KEYS and _rows(x) <= T2_ZW_MAX_ROWS
 
 
@@ -1095,7 +1097,7 @@ def _t2_ln_batch_on(kt, nt, Mb, gate, fold, moved, extra, stats, room, psig=0, b
     if is_wormhole():
         if (kt, nt) != (8, 12) or (batch < 2 and not (T2_LN_FUSED is not False and _lever("trimul_ln_fused"))):
             return False
-    elif kt > 4:
+    elif kt > 4 and not ((kt, nt) == (8, 12) and _lever("trimul_ln_fused")):
         return False
     extra_tiles = (6 + 4 * kt) * (Mb - 1) + ((2 if psig == 1 else 1) * Mb * nt if psig else 0)
     return (_t2_tiles(kt, nt, Mb, gate, None, extra) + extra_tiles) * MG.tile_bytes(ttnn.bfloat16) <= room
@@ -1679,7 +1681,9 @@ def fused_tail_ln(x, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None, mov
         ln_batch = _t2_ln_batch_on(kt, nt, block[0], wg is not None, fold, moved, 0, stats, room, psig=psig, batch=batch)
     ln_fused = _t2_ln_fused(ln_batch, retile, wg is not None, fold, moved, 0, stats)
     sbw = (int(T2_SBW) if T2_SBW is not None
-           else (4 if TT.is_wormhole() and (kt, nt) == (8, 12) and ln_batch and not ln_fused and nt % 4 == 0 else None))
+           else (4 if (kt, nt) == (8, 12) and nt % 4 == 0
+                 and ((TT.is_wormhole() and ln_batch and not ln_fused)
+                      or (not TT.is_wormhole() and TT.lever("trimul_ln_fused"))) else None))
     if sbw is not None and 1 <= sbw <= 4 and nt % sbw == 0:
         block = (*block[:4], sbw)
     ln_blk = _t2_ln_blk()
