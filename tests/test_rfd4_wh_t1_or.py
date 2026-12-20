@@ -91,10 +91,10 @@ def test_t1_or_kernel_guards():
         src = (kdir / fn).read_text()
         assert "T1OR" in src
     comp = (kdir / "compute.cpp").read_text()
-    assert "or_layer_norm_row" in comp
+    assert "or_layer_norm_batch" in comp
     assert "t1or_elwmul_bcast_row_acc_init" in comp
     assert "cb_pi = tt::CBIndex::c_29" in comp
     assert "cb_pj = tt::CBIndex::c_30" in comp
     rd = (kdir / "reader.cpp").read_text()
     assert "pj_r0_cb = tt::CBIndex::c_31" in rd
-    assert "load_pi" in rd and "load_pj_row" in rd
+    assert "backup_pj_r0" in rd and "patch_pj_row" in rd

@@ -2316,6 +2316,15 @@ T1_PROF = None
 T1_WPAIR = 0
 T1_OR = False
 T1_OR_STATS = [0, 0]   # [served, declined]
+# T1OR v2 knobs (auto-select rb=2 + double-buffered cb_pj when L1 fits; wr_mode=2 ping-pongs z_out into g_out):
+T1_OR_RB = 0           # 0 = auto (2 if L1 fits, else 1), else 1 or 2
+T1_OR_PJ_DBL = -1      # -1 = auto (1 if L1 fits, else 0), else 0 or 1
+T1_OR_XC_BFP8 = 0      # 0 = fp32 cb_xc (12 tiles, Mb=1), 1 = bfp8 cb_xc (rb*12 tiles, Mb=rb batched LN)
+T1_OR_WR_MODE = 2      # 0 = v1 sync, 1 = ping-pong z_out + flush, 2 = ping-pong z_out carried into g_out
+T1_OR_ZO_OP = 0        # 1 = one_packet_with_trid for z_out / g_out writes when T1_OR_WR_MODE >= 1
+T1_OR_PFID = 4         # pi * pj math fidelity: 4 (HiFi4), 2 (HiFi2), 0 (LoFi)
+T1_OR_QFID = 4         # xc^2 math fidelity: 4 (HiFi4), 2 (HiFi2), 0 (LoFi)
+T1_OR_NO_PRE = 0       # 1 = disable cross-unit pi/pj prefetch
 # Opt-in reader/writer diag knobs for wpair (bit-exact, 0 = off):
 T1_WPAIR_OP = 0                   # 1: one_packet(+trid=0 w/ T1_GOUT_FL>=2); 2: separate 512 B then exp write loops
 T1_PAIR4 = 0                      # 1: 4-item tile order (h=0..3 contiguous), 64 B coalesced exp write at h==3
@@ -2461,7 +2470,7 @@ def _t1_ln_batch_mb(opt_lnb, il, pre, stats, multi_ln1, no_gb=0):
 def t1_cb_plan(kt, ct2, ntg, mask, rb=None, nb=None, il=None, w8=False, split=False, b8=False, fg=False, plan=None,
                ng=None, qn=None, pre=False, stats=False, skip_rd_stage=False, dbl_out=None,
                ln_batch=None, fgd=None, zpre=None, no_gb=0, t1_lnf=0, b8b=False, wstream=False, wpair=0,
-               pair4=None, t1_or=False):
+               pair4=None, t1_or=False, t1_or_rb=1, t1_or_pj_dbl=0, t1_or_xc_bfp8=0):
     """T1's circular buffers per core for one launch of the (kt, ct2, ntg) plan,
     ([(index, tiles)], [(index, fp32 tiles)]); tiles are bf16 but in T1_W_CBS under `w8` and T1_B8_CBS under `b8`.
     Independent of N: N only sets how many units each core runs. `split` (T1_SPLIT): c_2's two channel tiles become
@@ -2486,7 +2495,8 @@ def t1_cb_plan(kt, ct2, ntg, mask, rb=None, nb=None, il=None, w8=False, split=Fa
                             bool(T1_LN1 and groups > 1), no_gb=no_gb)
     ln_batch = bool(ln_mb)
     dbl_out = bool(T1_DBL_OUT if dbl_out is None else dbl_out)
-    rb = 1 if t1_or else (ln_mb if ln_mb else min(rb, il // 4))  # 1 under T1OR to fit pi/pj CBs; 8/4/2 otherwise
+    or_rb = int(t1_or_rb) if t1_or else 0
+    rb = or_rb if t1_or else (ln_mb if ln_mb else min(rb, il // 4))  # 1/2 under T1OR; 8/4/2 otherwise
     qn, ng = ct2 // groups if qn is None else qn, -(-ntg // groups) if ng is None else ng
     st_n = 32 if nb == 32 else 2 * nb
     bf = [(0, 4 * kt if wstream else 2 * qn * kt),  # [Wp^T | Wg^T]: 2-slot streamed or resident
@@ -2542,8 +2552,13 @@ def t1_cb_plan(kt, ct2, ntg, mask, rb=None, nb=None, il=None, w8=False, split=Fa
             f32 = [(i, t) for i, t in f32 if i not in (13, 17)]
         bf += [(22, 1)]          # one barrier's stats pages
     if t1_or:
-        f32 = [(11, 1), (12, 1), (14, 1), (16, kt), (17, 1)]   # eps, mean, rstd, xc, tmp (drops c_13 var)
-        bf += [(29, kt), (30, kt), (31, 1)]                    # pi, pj (row 0 broadcast), pj row-0 backup
+        or_mb = or_rb if (t1_or_xc_bfp8 and or_rb >= 2) else 1
+        if t1_or_xc_bfp8:
+            f32 = [(11, 1), (12, or_mb), (14, or_mb), (17, or_mb)]
+            bf += [(16, or_mb * kt)]
+        else:
+            f32 = [(11, 1), (12, 1), (14, 1), (16, kt), (17, 1)]   # eps, mean, rstd, xc, tmp (drops c_13 var)
+        bf += [(29, kt), (30, (2 if t1_or_pj_dbl else 1) * kt), (31, 1)]  # pi, pj (1x or 2x), pj row-0 backup
     elif pre:
         bf, f32 = [(i, t) for i, t in bf if i != 7], [(i, t) for i, t in f32 if i not in (16, 17)]
     if T1_L1_OUTPUT == "ab":
@@ -2600,13 +2615,15 @@ def t1_cb_b8(i, w8, b8, b8b=False):
 def t1_cb_bytes(kt, ct2, ntg, mask, rb=None, nb=None, w8=False, split=False, b8=False, il=None, plan=None, ng=None,
                 qn=None, pre=False, fg=False, skip_rd_stage=False, dbl_out=None, ln_batch=None, fgd=None, zpre=None,
                 no_gb=0, t1_lnf=0, xn8=False, b8b=False, wstream=False, wpair=0, stats=False, g8=False, x8=False,
-                pair4=None, t1_or=False):
+                pair4=None, t1_or=False, t1_or_rb=1, t1_or_pj_dbl=0, t1_or_xc_bfp8=0):
     use_wpair = bool(wpair and b8 and il == 8 and split and not skip_rd_stage)
     bf, f32 = t1_cb_plan(kt, ct2, ntg, mask, rb, nb, il=il, w8=w8, split=split, b8=b8, plan=plan, ng=ng, qn=qn, pre=pre, fg=fg,
                          stats=stats, skip_rd_stage=skip_rd_stage, dbl_out=dbl_out, ln_batch=ln_batch, fgd=fgd, zpre=zpre,
-                         no_gb=no_gb, t1_lnf=t1_lnf, b8b=b8b, wstream=wstream, wpair=wpair, pair4=pair4, t1_or=t1_or)
+                         no_gb=no_gb, t1_lnf=t1_lnf, b8b=b8b, wstream=wstream, wpair=wpair, pair4=pair4,
+                         t1_or=t1_or, t1_or_rb=t1_or_rb, t1_or_pj_dbl=t1_or_pj_dbl, t1_or_xc_bfp8=t1_or_xc_bfp8)
     return (sum(t * (MG.tile_bytes(ttnn.bfloat8_b) if ((t1_cb_b8(i, w8, b8, b8b) and not (use_wpair and i in (24, 25)))
-                                                       or (xn8 and i == 1) or (g8 and i == 19) or (x8 and i == 7))
+                                                       or (xn8 and i == 1) or (g8 and i == 19) or (x8 and i == 7)
+                                                       or (t1_or and t1_or_xc_bfp8 and i == 16))
                      else BF16_TILE)
                 for i, t in bf)
             + sum(t for _, t in f32) * FP32_TILE)
@@ -2807,9 +2824,29 @@ def _t1_ln_fused(B, stats, ln1=0):
     return 3 if B >= 2 else 1
 
 
+def _t1_or_select_cfg(pkey, mask_tag, nb, w8, split, b8, il, fg, dbl_out, fgd, zpre, no_gb, xn8, b8b,
+                      wpair, g8, x8, pair4, l1_gate):
+    """Pick `(rb, pj_dbl, xc_bfp8)` for T1OR that fits `l1_gate`, or None."""
+    xc_b8 = int(bool(T1_OR_XC_BFP8 and x8))
+    rbs = (int(T1_OR_RB),) if int(T1_OR_RB) in (1, 2) else (2, 1)
+    pjs = (int(T1_OR_PJ_DBL),) if int(T1_OR_PJ_DBL) in (0, 1) else (1, 0)
+    for rb in rbs:
+        if il % rb != 0:
+            continue
+        for pj_dbl in pjs:
+            if t1_cb_bytes(*pkey, mask_tag, nb=nb, w8=w8, split=split, b8=b8, il=il, fg=fg,
+                           dbl_out=dbl_out, ln_batch=False, fgd=fgd, zpre=zpre, no_gb=no_gb,
+                           t1_lnf=0, xn8=xn8, b8b=b8b, wpair=wpair, stats=False, g8=g8, x8=x8,
+                           pair4=pair4, t1_or=True, t1_or_rb=rb, t1_or_pj_dbl=pj_dbl,
+                           t1_or_xc_bfp8=xc_b8) <= l1_gate:
+                return (rb, pj_dbl, xc_b8)
+    return None
+
+
 def _build_t1(x, ln_w, ln_b, wpT, wgT, wgo, outs, grid, ckc, mask, eps, il, nb, b8=False, group=0, ln1=0, xn=None,
               split=False, mcast=False, fg=False, pair=False, launch=None, stats=None, gm=False, opts=None,
-              no_gb=0, xn8=False, b8b=False, wstream=False, wpair=0, pair4=None, outer_res=None, z_out=None):
+              no_gb=0, xn8=False, b8b=False, wstream=False, wpair=0, pair4=None, outer_res=None, z_out=None,
+              t1_or_cfg=None):
     """The program of channel group `group` of the T1_PLANS entry for this call, `il` row tiles per item.
     `ln1` (T1_LN1): 1 the launch also writes xn into `xn`, 2 it reads xn as `x` and runs no layer_norm.
     `launch`: this launch's (Q0, QN, N0, NG) from t1_layout, else t1_group's for `group`.
@@ -2835,9 +2872,11 @@ def _build_t1(x, ln_w, ln_b, wpT, wgT, wgo, outs, grid, ckc, mask, eps, il, nb, 
      opt_ho, opt_gwr, opt_fgd, opt_zpre) = opts
     no_gb = 1 if no_gb else 0
     t1_or = outer_res is not None
+    or_rb, or_pj_dbl, or_xc_b8 = (t1_or_cfg if (t1_or and t1_or_cfg is not None) else (1, 0, 0))
+    or_mb = or_rb if (t1_or and or_xc_b8 and or_rb >= 2) else 1
     ln_mb = 0 if t1_or else _t1_ln_batch_mb(opt_lnb, il, ln1 == 2, stats is not None, bool(T1_LN1 and groups > 1), no_gb=no_gb)
     ln_batch = bool(ln_mb)
-    rb = 1 if t1_or else (ln_mb if ln_mb else min(T1_RB, il // 4))
+    rb = or_rb if t1_or else (ln_mb if ln_mb else min(T1_RB, il // 4))
     gx, gy = grid
     core_grid = ttnn.CoreRangeSet(
         [ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(gx - 1, gy - 1))])
@@ -2938,20 +2977,27 @@ def _build_t1(x, ln_w, ln_b, wpT, wgT, wgo, outs, grid, ckc, mask, eps, il, nb, 
     sp = [("T1SPLIT", "1"), ("T1ZPRE", str(int(opt_zpre))), ("T1ZIL", str(opt_zil))] if split else []
     st = [("T1STATS", "1"), ("T1STATS_RND", str(T1_STATS_RND))] if stats is not None else []
     ord_def = [("T1OR", "1")] if t1_or else []
+    rd_or_def = (ord_def + ([("T1OR_NO_PRE", "1")] if T1_OR_NO_PRE else [])) if t1_or else []
+    wr_or_def = (ord_def + [("T1OR_WR_MODE", str(int(T1_OR_WR_MODE))),
+                            ("T1OR_ZO_OP", str(int(bool(T1_OR_ZO_OP))))]) if t1_or else []
     cp_or_def = (ord_def + [("T1OR_BFP8", str(int(x.dtype == ttnn.bfloat8_b))),
-                            ("T1OR_PAIR", str(int((b8 or b8b) and il == 8)))]) if t1_or else []
+                            ("T1OR_PAIR", str(int((b8 or b8b) and il == 8))),
+                            ("T1OR_XC_BFP8", str(int(or_xc_b8))),
+                            ("T1OR_LN_BATCH", str(int(or_mb))),
+                            ("T1OR_PFID", str(int(T1_OR_PFID))),
+                            ("T1OR_QFID", str(int(T1_OR_QFID)))]) if t1_or else []
     rd_cta = ([kt, qn, St, cmask, ng, rb, scaler_bits, eps_bits, q0, n0, ntg, il]
               + acc(xn if ln1 == 2 else x) + acc(wpT) + acc(wgT) + acc(wgo) + acc(ln_w) + acc(ln_b) + acc(m)
               + ([ct2, nb] + acc(outs[0]) + acc(outs[1]) if split else [])
               + (acc(stats) if st else [])
               + (acc(outer_res[0]) + acc(outer_res[1]) if t1_or else []))
-    rd_def = (abl + pre + sp + st + gmd + ord_def + ([("T1B8", "1")] if b8 else []) + ([("T1B8_B", "1")] if b8b else [])
+    rd_def = (abl + pre + sp + st + gmd + rd_or_def + ([("T1B8", "1")] if b8 else []) + ([("T1B8_B", "1")] if b8b else [])
               + ([("T1MCAST", "1")] if mcast else []))
     rd_ca = (9 if split else 7) + bool(st) + (2 if t1_or else 0) + len(mc)
     wr_cta = ([ct2, St, nb, ng, q0, qn, n0, ntg, il] + acc(outs[0]) + acc(outs[1]) + acc(outs[2])
               + ([kt] + acc(xn) if ln1 == 1 else []) + (acc(mask) if gm else [])
               + ([kt] + acc(z_out) if t1_or else []))
-    wr_def = abl + xout + sp + gmd + ord_def + ([("T1B8", "1")] if b8 else []) + ([("T1B8_B", "1")] if b8b else [])
+    wr_def = abl + xout + sp + gmd + wr_or_def + ([("T1B8", "1")] if b8 else []) + ([("T1B8_B", "1")] if b8b else [])
     wr_ca = (4 if ln1 == 1 or gm else 3) + (1 if t1_or else 0)
     if T1_PROF is not None:   # the counters' accessor and address go last, so every other offset is unchanged
         pa = acc(T1_PROF)
@@ -2984,12 +3030,13 @@ def _build_t1(x, ln_w, ln_b, wpT, wgT, wgo, outs, grid, ckc, mask, eps, il, nb, 
                          pre=ln1 == 2, stats=bool(st), skip_rd_stage=skip_rd_stage,
                          dbl_out=opt_dbl, ln_batch=ln_mb if ln_mb else False, fgd=opt_fgd, zpre=opt_zpre,
                          no_gb=no_gb, t1_lnf=t1_lnf, b8b=b8b, plan=(1, il) if wstream else None, wstream=wstream, wpair=wpair,
-                         pair4=use_pair4, t1_or=t1_or)
+                         pair4=use_pair4, t1_or=t1_or, t1_or_rb=or_rb, t1_or_pj_dbl=or_pj_dbl,
+                         t1_or_xc_bfp8=or_xc_b8)
     g8 = outs[2].dtype == ttnn.bfloat8_b
     use_xn8 = bool(xn8 and ln1 == 0)
     cbs = ([_cb_fmt(i, core_grid, t, ttnn.bfloat8_b)
             if (t1_cb_b8(i, w8, b8, b8b) and not (wpair and i in (24, 25))) or (g8 and i == 19) or (i == 7 and x.dtype == ttnn.bfloat8_b)
-            or (use_xn8 and i == 1)
+            or (use_xn8 and i == 1) or (t1_or and or_xc_b8 and i == 16)
             else _cb(i, core_grid, t) for i, t in bf]
            + [_cb_fmt(i, core_grid, t, ttnn.float32) for i, t in f32])
     return {"kernels": [reader, writer, compute], "cbs": cbs, "mc": mc, "sems": sems}
@@ -3172,12 +3219,14 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
     want_gwrp4 = bool(gwrp4)
     want_pair4 = bool(T1_PAIR4 or want_gwrp4)
     use_or = False
+    or_cfg = None
     if outer_res is not None:
         pi, pj = outer_res
         kt_or = int(x.padded_shape[-1]) // TILE
         gout_dt = ttnn.bfloat8_b if g8 else ttnn.bfloat16
         l1_gate_or = (0.87 if (T1_PAIR4 and T1_ALLOW_PAIR4_L1) else 0.85) * _tt()._l1_bank_bytes()
-        ok_or = (
+        mask_tag = "gather" if gm else mask is not None
+        ok_base = (
             stats is None and groups == 1 and not wstream and not pair
             and int(T1_GOUT_FL) < 4 and no_gb_or == 1
             and pkey[2] >= kt_or and kt_or >= 2 and kt_or % 2 == 0 and kt_or * 64 <= 2048
@@ -3185,13 +3234,19 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
             and pi.dtype == ttnn.bfloat16 and pj.dtype == ttnn.bfloat16
             and tuple(pi.padded_shape) == (B, S, int(x.padded_shape[-1]))
             and tuple(pj.padded_shape) == (B, S, int(x.padded_shape[-1]))
-            and t1_cb_bytes(*pkey, "gather" if gm else mask is not None, nb=nb, w8=w8, split=split, b8=b8, il=il,
-                            fg=fg, dbl_out=t1_opts[4], ln_batch=False, fgd=t1_opts[10], zpre=t1_opts[11],
-                            no_gb=no_gb_or, t1_lnf=0, xn8=xn8_or, b8b=b8b, wpair=want_wpair, stats=False,
-                            g8=gout_dt == ttnn.bfloat8_b, x8=x.dtype == ttnn.bfloat8_b, pair4=False,
-                            t1_or=True) <= l1_gate_or
         )
-        if not ok_or:
+        if ok_base:
+            # Prefer keeping pair4=True (gwrp4) if L1 allows, else fall back to pair4=False.
+            or_p4_try = (True, False) if want_pair4 else (False,)
+            for p4_try in or_p4_try:
+                or_cfg = _t1_or_select_cfg(
+                    pkey, mask_tag, nb=nb, w8=w8, split=split, b8=b8, il=il, fg=fg,
+                    dbl_out=t1_opts[4], fgd=t1_opts[10], zpre=t1_opts[11], no_gb=no_gb_or,
+                    xn8=xn8_or, b8b=b8b, wpair=want_wpair, g8=gout_dt == ttnn.bfloat8_b,
+                    x8=x.dtype == ttnn.bfloat8_b, pair4=p4_try, l1_gate=l1_gate_or)
+                if or_cfg is not None:
+                    break
+        if or_cfg is None:
             T1_OR_STATS[1] += 1
             return
         use_or = True
@@ -3232,7 +3287,9 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
            _t1_ln_blk(), 0 if use_or else _t1_ln_fused(B, stats, 0), bool(T1_LN_HIFI4), bool(T1_LN_FAST), bool(T1_HIFI2), bool(T1_LOFI), no_gb, xn8,
            pair, stats is not None, T1_STATS_RND, wstream, want_wpair,
            int(T1_WPAIR_OP), int(want_pair4), int(want_gwrp4), int(T1_ZPIPE), int(T1_GOUT_FL),
-           int(T1_WPAIR_TRID), T1_PROF is not None, use_or)
+           int(T1_WPAIR_TRID), T1_PROF is not None, use_or,
+           or_cfg if use_or else None,
+           (int(T1_OR_WR_MODE), int(bool(T1_OR_ZO_OP)), int(T1_OR_PFID), int(T1_OR_QFID), int(bool(T1_OR_NO_PRE))) if use_or else None)
     lay = [(0, pkey[1], 0, pkey[2])] if wstream else t1_layout(
         pkey, w8, not pair and (T1_LNPASS or _lever("trimul_t1_lnpass")), il, mask is not None, nb,
         None if pair else t1_regroup(pkey, w8, il, mask is not None, nb))
@@ -3276,7 +3333,10 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
                              dbl_out=t1_opts[4], ln_batch=False if use_or else t1_opts[0], fgd=t1_opts[10], zpre=t1_opts[11],
                              no_gb=no_gb, t1_lnf=0 if use_or else t1_lnf_g, xn8=xn8 and ln1 == 0, b8b=b8b, wpair=want_wpair,
                              stats=row_stats is not None, g8=outs[2].dtype == ttnn.bfloat8_b,
-                             x8=x.dtype == ttnn.bfloat8_b, t1_or=use_or)
+                             x8=x.dtype == ttnn.bfloat8_b, t1_or=use_or,
+                             t1_or_rb=or_cfg[0] if use_or else 1,
+                             t1_or_pj_dbl=or_cfg[1] if use_or else 0,
+                             t1_or_xc_bfp8=or_cfg[2] if use_or else 0)
                 if want_pair4 and t1_cb_bytes(*pkey, "gather" if gm else mask is not None, pair4=True, **cb_kw) <= l1_gate:
                     wp_g, p4_g = want_wpair, True
                     if want_gwrp4 and opts_g[9] == 0:
@@ -3287,7 +3347,8 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
                 x, ln_w, ln_b, wpT, wgT, wgo, outs, grid, ckc, mask, eps, il, nb, b8, g, ln1, xn,
                 split, mcast, fg, pair, lay[g], row_stats, gm, opts=opts_g, no_gb=no_gb, xn8=xn8, b8b=b8b,
                 wstream=wstream, wpair=wp_g, pair4=p4_g,
-                outer_res=outer_res if use_or else None, z_out=z_out if use_or else None)
+                outer_res=outer_res if use_or else None, z_out=z_out if use_or else None,
+                t1_or_cfg=or_cfg if use_or else None)
         src = xn if ln1 == 2 else x
         r_addrs = (src.buffer_address(), wpT.buffer_address(), wgT.buffer_address(),
                    wgo.buffer_address(), ln_w.buffer_address(), ln_b.buffer_address(),

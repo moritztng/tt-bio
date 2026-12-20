@@ -95,6 +95,9 @@ static_assert(!(T1WSTREAM && T1_LN_NO_GB), "T1WSTREAM sends gamma/beta, T1_LN_NO
 #ifndef T1OR
 #define T1OR 0
 #endif
+#ifndef T1OR_NO_PRE
+#define T1OR_NO_PRE 0
+#endif
 static_assert(!(T1OR && T1STATS), "T1OR and T1STATS are mutually exclusive");
 static_assert(!(T1OR && T1PRE), "T1OR and T1PRE are mutually exclusive");
 static_assert(!(T1OR && T1WSTREAM), "T1OR and T1WSTREAM are mutually exclusive");
@@ -395,61 +398,42 @@ void kernel_main() {
     uint32_t pre = 0;   // barriers of unit u already read
     [[maybe_unused]] uint32_t last_mk_page = ~0u;
 #if T1OR
-    static_assert(RB == 1, "T1OR requires RB == 1");
+    static_assert(RB >= 1 && (IL % RB == 0), "T1OR requires RB dividing IL");
     const uint32_t ptb = get_tile_size(pi_cb);   // bf16: 2048 B
     cb_reserve_back(pj_r0_cb, 1);                // reader-private row-0 backup: never pushed
     const uint32_t pj_r0_addr = get_write_ptr(pj_r0_cb);
     uint32_t have_pi = 0xFFFFFFFFu, have_pj = 0xFFFFFFFFu;
+    uint32_t have_pj_slot = 0u;
     bool have_pre_pj = false;
-    auto load_pi = [&](uint32_t b, uint32_t yt) {
-        const uint32_t by = b * St + yt;
-        if (by != have_pi) {
-            cb_reserve_back(pi_cb, Kt);
-            uint32_t dst = get_write_ptr(pi_cb);
-            for (uint32_t dt = 0; dt < Kt; ++dt, dst += ptb)
-                noc_async_read_page(by * Kt + dt, pi_acc, dst);
-            noc_async_read_barrier();
-            cb_push_back(pi_cb, Kt);
-            have_pi = by;
+    auto copy_row32 = [](uint32_t dst, uint32_t src) {
+        volatile tt_l1_ptr uint32_t* d = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(dst);
+        volatile tt_l1_ptr uint32_t* s = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(src);
+        #pragma GCC unroll 8
+        for (uint32_t w = 0; w < 8; ++w) d[w] = s[w];
+    };
+    auto backup_pj_r0 = [&](uint32_t slot_addr) {
+        for (uint32_t dt = 0; dt < Kt; ++dt) {
+            const uint32_t tile = slot_addr + dt * ptb;
+            copy_row32(pj_r0_addr + dt * 64, tile);
+            copy_row32(pj_r0_addr + dt * 64 + 32, tile + 512);
         }
     };
-    auto load_pj_row = [&](uint32_t b, uint32_t xt, uint32_t r) {
-        const uint32_t bx = b * St + xt;
-        cb_reserve_back(pj_cb, Kt);
-        const uint32_t dst = get_write_ptr(pj_cb);
-        if (bx != have_pj) {
-            uint32_t d = dst;
-            for (uint32_t dt = 0; dt < Kt; ++dt, d += ptb)
-                noc_async_read_page(bx * Kt + dt, pj_acc, d);
-            noc_async_read_barrier();
-            for (uint32_t dt = 0; dt < Kt; ++dt) {
-                const uint32_t tile = dst + dt * ptb;
-                __builtin_memcpy(reinterpret_cast<void*>(pj_r0_addr + dt * 64),
-                                 reinterpret_cast<const void*>(tile), 32);
-                __builtin_memcpy(reinterpret_cast<void*>(pj_r0_addr + dt * 64 + 32),
-                                 reinterpret_cast<const void*>(tile + 512), 32);
-            }
-            have_pj = bx;
-        }
+    auto patch_pj_row = [&](uint32_t src_slot, uint32_t dst_slot, uint32_t r) {
         if (r == 0) {
             for (uint32_t dt = 0; dt < Kt; ++dt) {
-                const uint32_t tile = dst + dt * ptb;
-                __builtin_memcpy(reinterpret_cast<void*>(tile),
-                                 reinterpret_cast<const void*>(pj_r0_addr + dt * 64), 32);
-                __builtin_memcpy(reinterpret_cast<void*>(tile + 512),
-                                 reinterpret_cast<const void*>(pj_r0_addr + dt * 64 + 32), 32);
+                const uint32_t tile = dst_slot + dt * ptb;
+                copy_row32(tile, pj_r0_addr + dt * 64);
+                copy_row32(tile + 512, pj_r0_addr + dt * 64 + 32);
             }
         } else {
             const uint32_t foff = (r >> 4) * 1024 + (r & 15) * 32;
             for (uint32_t dt = 0; dt < Kt; ++dt) {
-                const uint32_t tile = dst + dt * ptb;
-                __builtin_memcpy(reinterpret_cast<void*>(tile),
-                                 reinterpret_cast<const void*>(tile + foff), 32);
-                __builtin_memcpy(reinterpret_cast<void*>(tile + 512),
-                                 reinterpret_cast<const void*>(tile + foff + 512), 32);
+                const uint32_t stile = src_slot + dt * ptb + foff;
+                const uint32_t dtile = dst_slot + dt * ptb;
+                copy_row32(dtile, stile);
+                copy_row32(dtile + 512, stile + 512);
             }
         }
-        cb_push_back(pj_cb, Kt);
     };
 #endif
 
@@ -582,20 +566,63 @@ void kernel_main() {
         }
         if constexpr (!T1PRE) {
 #if T1OR
-            if (!have_pre_pj) {
-                load_pi(b, yt);
-                load_pj_row(b, xt, h * IL);
-            }
-            have_pre_pj = false;
-            for (uint32_t il = 0; il < IL; ++il) {
-                if (il >= pre * RB) {
-                    issue_rows(page, il, 1);
-                    if (il > 0) load_pj_row(b, xt, h * IL + il);
-                    finish_rows(1);
-                } else if (il > 0) {
-                    load_pj_row(b, xt, h * IL + il);
+            const uint32_t bx = b * St + xt;
+            const uint32_t by = b * St + yt;
+            for (uint32_t il0 = 0; il0 < IL; il0 += RB) {
+                bool did_read = false;
+                const bool need_z = (il0 >= pre * RB);
+                if (need_z) {
+                    issue_rows(page, il0, RB);
+                    did_read = true;
+                }
+                bool pi_miss = false;
+                if (il0 == 0 && !have_pre_pj && by != have_pi) {
+                    cb_reserve_back(pi_cb, Kt);
+                    uint32_t dst_pi = get_write_ptr(pi_cb);
+                    for (uint32_t dt = 0; dt < Kt; ++dt, dst_pi += ptb)
+                        noc_async_read_page(by * Kt + dt, pi_acc, dst_pi);
+                    have_pi = by;
+                    pi_miss = true;
+                    did_read = true;
+                }
+                const bool pj_prefetched = (il0 == 0 && have_pre_pj);
+                uint32_t pj_dst0 = 0u;
+                bool pj_miss = false;
+                if (!pj_prefetched) {
+                    cb_reserve_back(pj_cb, Kt);
+                    pj_dst0 = get_write_ptr(pj_cb);
+                    if (bx != have_pj) {
+                        uint32_t d = pj_dst0;
+                        for (uint32_t dt = 0; dt < Kt; ++dt, d += ptb)
+                            noc_async_read_page(bx * Kt + dt, pj_acc, d);
+                        pj_miss = true;
+                        did_read = true;
+                    }
+                }
+                if (did_read) {
+                    T1P_T(tzb);
+                    noc_async_read_barrier();
+                    T1P_ADD(Z_BAR, tzb);
+                }
+                if (pi_miss) cb_push_back(pi_cb, Kt);
+                if (!pj_prefetched) {
+                    if (pj_miss) {
+                        backup_pj_r0(pj_dst0);
+                        have_pj = bx;
+                        have_pj_slot = pj_dst0;
+                    }
+                    patch_pj_row(have_pj_slot, pj_dst0, h * IL + il0);
+                    cb_push_back(pj_cb, Kt);
+                }
+                if (need_z) cb_push_back(x_cb, RB * Kt);
+                for (uint32_t ri = 1; ri < RB; ++ri) {
+                    cb_reserve_back(pj_cb, Kt);
+                    const uint32_t pj_dstr = get_write_ptr(pj_cb);
+                    patch_pj_row(have_pj_slot, pj_dstr, h * IL + il0 + ri);
+                    cb_push_back(pj_cb, Kt);
                 }
             }
+            have_pre_pj = false;
 #else
             read_rows(page, pre * RB, IL);
 #endif
@@ -637,7 +664,7 @@ void kernel_main() {
         const bool next = ui + 1 < nunits;
         const uint32_t u_next = u + USTRIDE;
         pre = next ? (T1_ZPIPE == 2 ? (PRE < 2 ? PRE : 2) : PRE) : 0;
-#if T1_ZPIPE && defined(T1_GATH_WR) && !T1PRE
+#if T1_ZPIPE && defined(T1_GATH_WR) && !T1PRE && !T1OR
         static_assert(PRE * RB * 256 <= 2048 || T1_ZPIPE == 2, "T1_ZPIPE==1 requires st_cb to hold PRE*RB rows");
         uint32_t zpipe_pending = 0;
         if constexpr (T1_ZPIPE == 1) {
@@ -653,12 +680,52 @@ void kernel_main() {
         }
 #else
 #if T1OR
-        if (next) {
+        if constexpr (T1OR_NO_PRE) {
+            pre = 0;
+        } else if (next) {
             const auto [bn, xtn, hn, ytn] = t1_unit::decode<St, H, PAIR, T1_PAIR4>(u_next);
-            load_pi(bn, ytn);
-            load_pj_row(bn, xtn, hn * IL);
+            const uint32_t byn = bn * St + ytn;
+            const uint32_t bxn = bn * St + xtn;
+            bool did_pre = false;
+            bool pi_miss = false;
+            if (byn != have_pi) {
+                cb_reserve_back(pi_cb, Kt);
+                uint32_t dst_pi = get_write_ptr(pi_cb);
+                for (uint32_t dt = 0; dt < Kt; ++dt, dst_pi += ptb)
+                    noc_async_read_page(byn * Kt + dt, pi_acc, dst_pi);
+                have_pi = byn;
+                pi_miss = true;
+                did_pre = true;
+            }
+            cb_reserve_back(pj_cb, Kt);
+            const uint32_t pj_dst = get_write_ptr(pj_cb);
+            bool pj_miss = false;
+            if (bxn != have_pj) {
+                uint32_t d = pj_dst;
+                for (uint32_t dt = 0; dt < Kt; ++dt, d += ptb)
+                    noc_async_read_page(bxn * Kt + dt, pj_acc, d);
+                pj_miss = true;
+                did_pre = true;
+            }
+            if (pre > 0) {
+                issue_rows(z_page(u_next), 0, pre * RB);
+                did_pre = true;
+            }
+            if (did_pre) {
+                T1P_T(tzb);
+                noc_async_read_barrier();
+                T1P_ADD(Z_BAR, tzb);
+            }
+            if (pi_miss) cb_push_back(pi_cb, Kt);
+            if (pj_miss) {
+                backup_pj_r0(pj_dst);
+                have_pj = bxn;
+                have_pj_slot = pj_dst;
+            }
+            patch_pj_row(have_pj_slot, pj_dst, hn * IL);
+            cb_push_back(pj_cb, Kt);
+            if (pre > 0) cb_push_back(x_cb, pre * RB * Kt);
             have_pre_pj = true;
-            read_rows(z_page(u_next), 0, PRE * RB);
         }
 #else
         if (next) read_rows(z_page(u_next), 0, PRE * RB);
@@ -688,7 +755,7 @@ void kernel_main() {
                 }
             }
         }
-#if T1_ZPIPE && defined(T1_GATH_WR) && !T1PRE
+#if T1_ZPIPE && defined(T1_GATH_WR) && !T1PRE && !T1OR
         if (zpipe_pending) finish_rows(zpipe_pending);
 #endif
 #endif
