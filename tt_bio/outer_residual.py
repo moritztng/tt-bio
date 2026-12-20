@@ -33,7 +33,7 @@ from .envflags import env_flag
 
 KERNEL_DIR = Path(__file__).resolve().parent / "kernels" / "outer_residual"
 Z_CB, I_CB, J_CB, OUT_CB, LO_CB = 0, 1, 2, 16, 17
-GRAN = 4
+GRAN = int(os.environ.get("TT_BIO_OR_GRAN", "4") or "4")
 # Bench knob (0 in every model path): bits that skip DM work, 1 z reads, 2 pj4 row reads, 4 writes.
 # 8 skips the reader's per-tile pj row copy (PJ_TILES), 16 the writer's statistics page build (stats_eps), 32 the
 # arithmetic (compute copies z to the output: the program's plumbing alone), 64 walks z's pages in sequence (wrong
@@ -50,6 +50,8 @@ WRITE_FLUSH = env_flag("TT_BIO_OR_WFL", False)
 STATS_FAST = int(os.environ.get("TT_BIO_OR_STATS_FAST", "0") or "0")
 # Opt-in 2-tile DEST batching for the Hadamard + residual loop under OR_BF16/OR_BFP8 (bit-identical).
 DST2 = env_flag("TT_BIO_OR_DST2", False)
+# Opt-in 4-tile fused ELWMUL(acc_to_dest=1) into z in DEST under OR_BF16/OR_BFP8 (bit-identical, drops add_binary_tile).
+ACC4 = env_flag("TT_BIO_OR_ACC4", False)
 # pj as [B, n, C] tiles, read a block of 32 rows at a time and row i copied in L1 (kernels/outer_residual/reader.cpp
 # OR_PJT), instead of pj4 [B, n, 1, C] and two 64 B DRAM reads a work tile. Bit-identical. False: the pj4 reads (bench
 # base arm).
@@ -117,7 +119,8 @@ def _build(z, pi, pj4, out, lo, device, stats=None, eps=None):
                 cb(ST_CB, ttnn.float32, f32, 2 * (2 * GRAN // kt + 2)), cb(SP_CB, ttnn.float32, 256, 1)]
     defines = ([("OR_BF16", "1")] if b16z else []) + ([("OR_BFP8", "1")] if b8z else []) + ([("OR_DM", str(DM))] if DM else []) \
         + ([("OR_PJT", "1")] if pjt else []) + ([("OR_WFL", "1")] if WRITE_FLUSH else []) + ([("OR_STATS", "1")] if stats is not None else []) \
-        + ([("OR_DST2", "1")] if DST2 and (b16z or b8z) else [])
+        + ([("OR_DST2", "1")] if DST2 and (b16z or b8z) else []) \
+        + ([("OR_ACC4", "1")] if ACC4 and (b16z or b8z) else [])
     sf = int(STATS_FAST) if stats is not None else 0
     if sf == 1:
         defines += [("OR_STATS_FAST", "1"), ("LN_FAST_MEAN", "1"), ("LN_FAST_VAR", "1"), ("LN_BLK", "4")]
@@ -183,7 +186,7 @@ def outer_residual(z, pi, pj, stats_eps=None):
         stats = ttnn.allocate_tensor_on_device(ttnn.Shape([B, n, n // 32, 64]), ttnn.float32, ttnn.ROW_MAJOR_LAYOUT,
                                                device, ttnn.DRAM_MEMORY_CONFIG)
     key = (device.id(), tuple(int(d) for d in z.shape), str(z.dtype), GRAN, DM, DEPTH, WRITE_FLUSH,
-           int(STATS_FAST), bool(DST2), len(pj4.shape), stats_eps)
+           int(STATS_FAST), bool(DST2), bool(ACC4), len(pj4.shape), stats_eps)
     if key not in _CACHE:
         _CACHE[key] = _build(z, pi, pj4, out, lo, device, stats, stats_eps)
     kernels, cbs = _CACHE[key]

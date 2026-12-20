@@ -86,13 +86,14 @@ def stats_error_vs_fp64(out_t: torch.Tensor, st_t: torch.Tensor, eps: float = 1e
     }
 
 
-def apply_cfg(dm: int, depth: int, gran: int, wfl: bool, sf: int, dst2: bool) -> None:
+def apply_cfg(dm: int, depth: int, gran: int, wfl: bool, sf: int, dst2: bool, acc4: bool = False) -> None:
     OR.DM = dm
     OR.DEPTH = depth
     OR.GRAN = gran
     OR.WRITE_FLUSH = wfl
     OR.STATS_FAST = sf
     OR.DST2 = dst2
+    OR.ACC4 = acc4
 
 
 def main() -> None:
@@ -103,6 +104,7 @@ def main() -> None:
     ap.add_argument("--reps", type=int, default=12)
     ap.add_argument("--rounds", type=int, default=3)
     ap.add_argument("--skip-acc", action="store_true")
+    ap.add_argument("--acc-only", action="store_true")
     ap.add_argument("--out", default=None)
     A = ap.parse_args()
 
@@ -130,7 +132,7 @@ def main() -> None:
         device=dev, memory_config=ttnn.DRAM_MEMORY_CONFIG,
     )
 
-    orig = (OR.DM, OR.DEPTH, OR.GRAN, OR.WRITE_FLUSH, OR.STATS_FAST, OR.DST2)
+    orig = (OR.DM, OR.DEPTH, OR.GRAN, OR.WRITE_FLUSH, OR.STATS_FAST, OR.DST2, OR.ACC4)
 
     try:
         # 1. Accuracy sweep across mu = 0, 3, 10, 50 + constant row on (B=1, n=128, C=384)
@@ -150,29 +152,74 @@ def main() -> None:
                 pi_d = put_bf16(pih)
                 pj_d = put_bf16(pjh)
                 ref_out_t = None
-                for sf in (0, 1, 2, 3):
-                    apply_cfg(0, 2, 12 if sf > 0 else 4, False, sf, sf >= 2)
+                for label, gran, sf, dst2, acc4 in (
+                    ("sf0", 4, 0, False, False),
+                    ("sf1", 12, 1, False, False),
+                    ("sf2", 12, 2, True, False),
+                    ("sf3", 12, 3, True, False),
+                    ("sf0_acc4", 12, 0, False, True),
+                    ("sf1_acc4", 12, 1, False, True),
+                    ("sf2_acc4", 12, 2, False, True),
+                ):
+                    apply_cfg(0, 2, gran, False, sf, dst2, acc4)
                     res = OR.outer_residual(z_d, pi_d, pj_d, stats_eps=1e-5)
                     ttnn.synchronize_device(dev)
                     out_dev, _, st_dev = res
                     out_t = ttnn.to_torch(out_dev)
                     st_t = ttnn.to_torch(st_dev)
-                    if sf == 0:
+                    if label == "sf0":
                         ref_out_t = out_t.clone()
                         exact_out = True
+                        max_out_diff = 0.0
                     else:
                         exact_out = bool(torch.equal(out_t, ref_out_t))
+                        max_out_diff = float((out_t.float() - ref_out_t.float()).abs().max())
                     err = stats_error_vs_fp64(out_t, st_t, 1e-5)
                     emit({
                         "phase": "acc_fp64",
                         "mu": mu,
+                        "label": label,
                         "sf": sf,
+                        "acc4": acc4,
                         "exact_out": exact_out,
+                        "max_out_diff": max_out_diff,
                         "st_shape": list(st_t.shape),
                         **err,
                     }, A.out)
                     free_many(res)
+                # Also check stats=False acc4 bit-exactness on bfp8 & bf16 once
+                if mu == 3.0:
+                    for dt_lbl, z_t in (("bfp8", z_d), ("bf16", put_bf16(zh))):
+                        apply_cfg(0, 2, 4, False, 0, False, False)
+                        r0 = OR.outer_residual(z_t, pi_d, pj_d, stats_eps=None)
+                        ttnn.synchronize_device(dev)
+                        t0 = ttnn.to_torch(r0[0]).clone()
+                        free_many(r0)
+                        for cfg_lbl, gran, dst2, acc4 in (
+                            ("dst2", 12, True, False),
+                            ("acc4_g4", 4, False, True),
+                            ("acc4_g12", 12, False, True),
+                            ("acc4_g12_wfl1", 12, False, True),
+                        ):
+                            apply_cfg(0, 2, gran, "wfl1" in cfg_lbl, 0, dst2, acc4)
+                            r1 = OR.outer_residual(z_t, pi_d, pj_d, stats_eps=None)
+                            ttnn.synchronize_device(dev)
+                            t1 = ttnn.to_torch(r1[0])
+                            emit({
+                                "phase": "acc_nostats",
+                                "dtype": dt_lbl,
+                                "arm": cfg_lbl,
+                                "exact_out": bool(torch.equal(t0, t1)),
+                                "max_out_diff": float((t0.float() - t1.float()).abs().max()),
+                            }, A.out)
+                            free_many(r1)
+                        if dt_lbl == "bf16":
+                            free_many(z_t)
                 free_many((z_d, pi_d, pj_d))
+
+        if A.acc_only:
+            emit({"done": True, "acc_only": True}, A.out)
+            return
 
         # 2. Timing screen on (B, n, C) bfp8
         gen = torch.Generator().manual_seed(n * 31 + B * 7 + C)
@@ -183,40 +230,45 @@ def main() -> None:
         pi = put_bf16(pi_host)
         pj = put_bf16(pj_host)
 
-        # (name, stats, dm, depth, gran, wfl, sf, dst2, check_exact)
+        # (name, stats, dm, depth, gran, wfl, sf, dst2, acc4, check_exact)
         ARMS = [
-            ("st_base",          True,  0, 2,  4, False, 0, False, True),
-            ("st_g12",           True,  0, 2, 12, False, 0, False, True),
-            ("st_sf1_g4",        True,  0, 2,  4, False, 1, False, True),
-            ("st_sf1_g12",       True,  0, 2, 12, False, 1, False, True),
-            ("st_sf2_g12",       True,  0, 2, 12, False, 2, False, True),
-            ("st_sf2_g12_dst2",  True,  0, 2, 12, False, 2, True,  True),
-            ("st_sf2_g12_wfl1",  True,  0, 2, 12, True,  2, False, True),
-            ("st_sf3_g12",       True,  0, 2, 12, False, 3, False, True),
-            ("st_sf3_g12_dst2",  True,  0, 2, 12, False, 3, True,  True),
-            ("st_sf3_g12_d2_w1", True,  0, 2, 12, True,  3, True,  True),
-            ("st_sf2_g12_dm7",   True,  7, 2, 12, False, 2, False, False),
-            ("st_sf3_g12_dm7",   True,  7, 2, 12, False, 3, True,  False),
-            ("ns_base",          False, 0, 2,  4, False, 0, False, True),
-            ("ns_g12",           False, 0, 2, 12, False, 0, False, True),
-            ("ns_g12_wfl1",      False, 0, 2, 12, True,  0, False, True),
-            ("ns_g12_dst2",      False, 0, 2, 12, False, 0, True,  True),
-            ("ns_g12_dst2_wfl1", False, 0, 2, 12, True,  0, True,  True),
-            ("ns_dm7",           False, 7, 2, 12, False, 0, True,  False),
+            ("st_base",          True,  0, 2,  4, False, 0, False, False, True),
+            ("st_g12",           True,  0, 2, 12, False, 0, False, False, True),
+            ("st_sf1_g4",        True,  0, 2,  4, False, 1, False, False, True),
+            ("st_sf1_g12",       True,  0, 2, 12, False, 1, False, False, True),
+            ("st_sf1_g12_acc4",  True,  0, 2, 12, False, 1, False, True,  True),
+            ("st_sf2_g12",       True,  0, 2, 12, False, 2, False, False, True),
+            ("st_sf2_g12_dst2",  True,  0, 2, 12, False, 2, True,  False, True),
+            ("st_sf2_g12_acc4",  True,  0, 2, 12, False, 2, False, True,  True),
+            ("st_sf2_g12_a4_w1", True,  0, 2, 12, True,  2, False, True,  True),
+            ("st_sf3_g12",       True,  0, 2, 12, False, 3, False, False, True),
+            ("st_sf3_g12_acc4",  True,  0, 2, 12, False, 3, False, True,  True),
+            ("st_sf3_g12_a4_w1", True,  0, 2, 12, True,  3, False, True,  True),
+            ("st_sf2_g12_dm7",   True,  7, 2, 12, False, 2, False, True,  False),
+            ("st_sf3_g12_dm7",   True,  7, 2, 12, False, 3, False, True,  False),
+            ("ns_base",          False, 0, 2,  4, False, 0, False, False, True),
+            ("ns_g12",           False, 0, 2, 12, False, 0, False, False, True),
+            ("ns_g12_wfl1",      False, 0, 2, 12, True,  0, False, False, True),
+            ("ns_g12_dst2",      False, 0, 2, 12, False, 0, True,  False, True),
+            ("ns_g12_dst2_wfl1", False, 0, 2, 12, True,  0, True,  False, True),
+            ("ns_g12_acc4",      False, 0, 2, 12, False, 0, False, True,  True),
+            ("ns_g12_acc4_wfl1", False, 0, 2, 12, True,  0, False, True,  True),
+            ("ns_acc4_dm7",      False, 7, 2, 12, False, 0, False, True,  False),
+            ("ns_dst2_dm7",      False, 7, 2, 12, False, 0, True,  False, False),
         ]
 
         # Correctness check vs base (st_base for stats=True, ns_base for stats=False)
         refs = {}
         for stats_flag in (True, False):
-            apply_cfg(0, 2, 4, False, 0, False)
+            apply_cfg(0, 2, 4, False, 0, False, False)
             res = OR.outer_residual(z, pi, pj, stats_eps=1e-5 if stats_flag else None)
             ttnn.synchronize_device(dev)
             refs[stats_flag] = ttnn.to_torch(res[0]).clone()
             free_many(res)
 
         exact_map = {}
-        for name, stats_flag, dm, depth, gran, wfl, sf, dst2, chk in ARMS:
-            apply_cfg(dm, depth, gran, wfl, sf, dst2)
+        for name, stats_flag, dm, depth, gran, wfl, sf, dst2, acc4, chk in ARMS:
+            apply_cfg(dm, depth, gran, wfl, sf, dst2, acc4)
             res = OR.outer_residual(z, pi, pj, stats_eps=1e-5 if stats_flag else None)
             ttnn.synchronize_device(dev)
             if chk:
@@ -238,8 +290,8 @@ def main() -> None:
         round_data: dict[str, list[float]] = {a[0]: [] for a in ARMS}
         for r in range(A.rounds):
             order = ARMS if r % 2 == 0 else list(reversed(ARMS))
-            for name, stats_flag, dm, depth, gran, wfl, sf, dst2, _ in order:
-                apply_cfg(dm, depth, gran, wfl, sf, dst2)
+            for name, stats_flag, dm, depth, gran, wfl, sf, dst2, acc4, _ in order:
+                apply_cfg(dm, depth, gran, wfl, sf, dst2, acc4)
                 ms = timed_reps(dev, lambda sf_=stats_flag: OR.outer_residual(z, pi, pj, stats_eps=1e-5 if sf_ else None), A.reps)
                 med = statistics.median(ms)
                 round_data[name].append(med)
@@ -247,14 +299,14 @@ def main() -> None:
 
         base_st = statistics.median(round_data["st_base"])
         base_ns = statistics.median(round_data["ns_base"])
-        for name, stats_flag, dm, depth, gran, wfl, sf, dst2, _ in ARMS:
+        for name, stats_flag, dm, depth, gran, wfl, sf, dst2, acc4, _ in ARMS:
             med = statistics.median(round_data[name])
             ref_b = base_st if stats_flag else base_ns
             emit({
                 "phase": "summary",
                 "arm": name,
                 "stats": stats_flag,
-                "sf": sf, "gran": gran, "dst2": dst2, "wfl": wfl, "dm": dm,
+                "sf": sf, "gran": gran, "dst2": dst2, "acc4": acc4, "wfl": wfl, "dm": dm,
                 "exact": exact_map[name],
                 "ms_med": round(med, 4),
                 "s_per_design": round(med * calls_per_design / 1e3, 4),
