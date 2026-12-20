@@ -780,26 +780,48 @@ def get_token_frame_atoms(
         t = t.expand(*x.shape[:-2], t.shape[-1])
         return torch.gather(t, dim=-1, index=start_atom_index)
 
-    # Create pairwise atom mask, restricted to atoms within the same chain
-    # [*, N_token, N_atom]
-    pair_mask = _rows(atom_mask)[..., None] * atom_mask[..., None, :]
-    atom_asym_id_mask = _rows(atom_asym_id)[..., None] == atom_asym_id[..., None, :]
-    pair_mask = pair_mask * atom_asym_id_mask
+    # tt-bio: a_index/c_index are only read where batch["is_atomized"] != 0. Skip the
+    # [N_token, N_atom] distance matrix completely when no tokens are atomized, and slice
+    # only the atomized rows when ligands/modified residues are present (bit-exact).
+    is_atomized_mask = batch["is_atomized"].bool()
+    if not bool(is_atomized_mask.any()):
+        a_index = torch.zeros_like(start_atom_index)
+        c_index = torch.zeros_like(start_atom_index)
+    elif start_atom_index.dim() == 1:
+        idx_at = torch.nonzero(is_atomized_mask.reshape(-1), as_tuple=False).reshape(-1)
+        sa_at = start_atom_index.index_select(-1, idx_at)
+        pm_at = atom_mask.index_select(-1, sa_at)[..., None] * atom_mask[..., None, :]
+        am_at = atom_asym_id.index_select(-1, sa_at)[..., None] == atom_asym_id[..., None, :]
+        pm_at = pm_at * am_at
+        x_at = x.index_select(-2, sa_at)
+        d_at = torch.sum(eps + (x_at[..., None, :] - x[..., None, :, :]) ** 2, dim=-1) ** 0.5
+        d_at = d_at * pm_at + inf * (1 - pm_at)
+        _, top_at = torch.topk(d_at, k=3, dim=-1, largest=False)
+        a_index = torch.zeros_like(start_atom_index)
+        c_index = torch.zeros_like(start_atom_index)
+        a_index.index_copy_(-1, idx_at, top_at[..., 1])
+        c_index.index_copy_(-1, idx_at, top_at[..., 2])
+    else:
+        # Create pairwise atom mask, restricted to atoms within the same chain
+        # [*, N_token, N_atom]
+        pair_mask = _rows(atom_mask)[..., None] * atom_mask[..., None, :]
+        atom_asym_id_mask = _rows(atom_asym_id)[..., None] == atom_asym_id[..., None, :]
+        pair_mask = pair_mask * atom_asym_id_mask
 
-    # Compute distance rows
-    # [*, N_token, N_atom]
-    x_start = torch.gather(
-        x, dim=-2,
-        index=start_atom_index.unsqueeze(-1).expand(*start_atom_index.shape, 3),
-    )
-    d = torch.sum(eps + (x_start[..., None, :] - x[..., None, :, :]) ** 2, dim=-1) ** 0.5
-    d = d * pair_mask + inf * (1 - pair_mask)
+        # Compute distance rows
+        # [*, N_token, N_atom]
+        x_start = torch.gather(
+            x, dim=-2,
+            index=start_atom_index.unsqueeze(-1).expand(*start_atom_index.shape, 3),
+        )
+        d = torch.sum(eps + (x_start[..., None, :] - x[..., None, :, :]) ** 2, dim=-1) ** 0.5
+        d = d * pair_mask + inf * (1 - pair_mask)
 
-    # Find indices of two closest atoms for start atoms
-    # [*, N_token]
-    _, closest_atom_index = torch.topk(d, k=3, dim=-1, largest=False)
-    a_index = closest_atom_index[..., 1]
-    c_index = closest_atom_index[..., 2]
+        # Find indices of two closest atoms for start atoms
+        # [*, N_token]
+        _, closest_atom_index = torch.topk(d, k=3, dim=-1, largest=False)
+        a_index = closest_atom_index[..., 1]
+        c_index = closest_atom_index[..., 2]
 
     # Construct indices of atoms used for frame construction
     # [*, N_token]

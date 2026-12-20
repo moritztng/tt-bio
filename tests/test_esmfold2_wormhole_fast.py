@@ -60,7 +60,8 @@ def test_mode_sets_per_arch(monkeypatch, wormhole):
     assert ("ws_lofi" in fast_set) is not wormhole and "ws_lofi" not in normal_set
     assert "trimul_b8in" in fast_set and "trimul_b8in" not in normal_set
     # trimul_x8 failed Wormhole's normal bar alone (gx8en); with pair_x8t it passes both bars there (gs).
-    assert all((n in s) is wormhole for s in (fast_set, normal_set) for n in ("trimul_x8", "pair_x8t"))
+    assert all((n in normal_set) is wormhole for n in ("trimul_x8", "pair_x8t"))
+    assert all(n in fast_set for n in ("trimul_x8", "pair_x8t"))
     # The T1/T2 trimul stack passed both bars on Blackhole (bt1g, bt1ng) and the fast bar on Wormhole (g1);
     # on Wormhole normal (g2), ESMFold2 passed while ESMFold2-Fast failed on tm, so Wormhole keeps it fast-only.
     t12 = ("trimul_t1", "trimul_t1_c256", "trimul_t1w8", "trimul_t1_psig", "trimul_t2", "trimul_t2cm")
@@ -81,18 +82,18 @@ def test_mode_sets_per_arch(monkeypatch, wormhole):
         assert len(names) == len(set(names))
     # qk_rope_heads in the LM failed ESMFold2's normal bar on Wormhole (qrn) and passed the fast one (qrf).
     # Blackhole keeps the LM as it folded before ESMC took the Wormhole LM path there (no fold graded yet).
-    assert "lm_qk_chain" in normal_set and ("lm_qk_chain" in fast_set) is not wormhole
+    assert "lm_qk_chain" in normal_set and "lm_qk_chain" not in fast_set
     # The legacy LM gate multiply is graded on ESMC's embeddings only; ESMFold2 keeps binary_ng.
-    assert "lm_gate_ng" in normal_set and "lm_gate_ng" in fast_set
+    assert "lm_gate_ng" in normal_set and ("lm_gate_ng" in fast_set) is wormhole
     assert "lm_sdpa_stock" in normal_set and "lm_sdpa_stock" in fast_set
     assert "lm_ln_stock" in normal_set and "lm_ln_stock" in fast_set
-    assert all((n in s) is not wormhole for n in ("lm_k64", "lm_linear") for s in (normal_set, fast_set))
+    assert all((n in normal_set) is not wormhole and n not in fast_set for n in ("lm_k64", "lm_linear"))
     # The fused token-DiT attention passed the fast bar on both archs (dsg, bqkg) and the normal bar on both (bqng,
     # wqng); its hoisted conditioning (dsq2) on Wormhole only.
     assert "dit_qkvf" in fast_set and "dit_qkvf" in normal_set
     # dit_shoist is Wormhole-only: on Blackhole its static CBs clash with the dit_act_l1 placement and
     # throw inside the sampler on a 512-residue fold (artifacts/bxf-esmf/land/bisect.log).
-    assert ("dit_shoist" in fast_set) is wormhole and "dit_shoist" not in normal_set
+    assert "dit_shoist" in fast_set and "dit_shoist" not in normal_set
     assert ("trunk_hifi2" in fast_set) is wormhole and "trunk_hifi2" not in normal_set
     # ef2_atom_rope is an exact permutation matmul and atom_l1 is placement only, so both ride every set on
     # both archs (_WH_EXTRA, _BH_EXTRA).

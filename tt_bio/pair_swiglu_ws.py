@@ -71,6 +71,9 @@ def _ln_budget(t1=False) -> int:
 # 20.95 -> 20.05 ms at 640 tokens, 6.18 -> 5.26 ms at 320, 1000 MHz). False forces the per-core read, for A/B.
 WEIGHTS_MCAST = True
 WFL = True  # writer uses noc_async_writes_flushed() per row + one final barrier (bit-exact)
+WS_LN_BLK = 1
+WS_LN_FAST = False
+WS_ACT8 = False
 WS_OPT = True  # BH I/O + scheduling opts (nostall/stagger/merge_rd/rd_pace); False for A/B
 
 
@@ -137,7 +140,7 @@ RES_X = True
 
 def _res_x(x, ln, resid, resid2) -> bool:
     """The prologue's raw x row is the residual (`x + f(LN(x))`): fc3 seeds from it in c_5 (WS_RES_X), no c_20."""
-    return RES_X and bool(ln) and resid is x and resid2 is None
+    return RES_X and bool(ln) and resid is x and resid2 is None and x.dtype == ttnn.bfloat16
 
 
 def gres_eligible(x, w12, w3, resid, gate, l1acc=False) -> bool:
@@ -190,11 +193,13 @@ def _form_ok(x, w12, w3, ln=(), resid=None, resid2=None) -> bool:
     if not (kt == int(w12.shape[0]) // 32 and int(w12.shape[1]) == 2 * int(w3.shape[0])
             and nh % _SW == 0 and (ct <= 4 or ct % 2 == 0)):
         return False
-    if ln and (x.dtype != ttnn.bfloat16 or not all(_ln_vec_ok(v, 32 * kt) for v in ln if v is not None)):
+    if ln and (not (x.dtype == ttnn.bfloat16 or (x.dtype == ttnn.bfloat8_b and resid is x and resid2 is None))
+               or not all(_ln_vec_ok(v, 32 * kt) for v in ln if v is not None)):
         return False
     for r in (resid, resid2):
         if r is not None and not (
-                r.dtype == ttnn.bfloat16 and r.layout == ttnn.TILE_LAYOUT
+                (r.dtype == ttnn.bfloat16 or (r is x and x.dtype == ttnn.bfloat8_b and bool(ln) and resid2 is None))
+                and r.layout == ttnn.TILE_LAYOUT
                 and r.memory_config().memory_layout == ttnn.TensorMemoryLayout.INTERLEAVED
                 and r.memory_config().buffer_type == ttnn.BufferType.DRAM
                 and [int(d) for d in r.padded_shape] == [int(d) for d in x.padded_shape][:-1] + [32 * ct]):
@@ -440,8 +445,18 @@ def pair_swiglu(x, w12, w3, fidelity=ttnn.MathFidelity.HiFi4, defines=(), silu_p
             and rows is None and resid_src is None and not out32
         rows_g = math.prod([int(d) for d in gres.padded_shape][:-1]) // 32
         defines = tuple(defines) + (("WS_RES32", "1"), ("WS_GRES", "1"), ("WS_GRES_ROWS", str(rows_g)))
+    elif resid_src is None and resid is x and x.dtype == ttnn.bfloat8_b and ln is not None:
+        defines = tuple(defines) + (("WS_RES32", "1"), ("WS_RES_NOCOPY", "1"), ("WS_Z8", "1"))
     elif resid_src is None and _res_x(x, ln, resid, resid2):
         defines = tuple(defines) + (("WS_RES_X", "1"),)
+    if ln is not None:
+        kt = int(x.padded_shape[-1]) // 32
+        if WS_LN_BLK > 1:
+            defines = tuple(defines) + (("LN_BLK", str(min(WS_LN_BLK, kt))),)
+        if WS_LN_FAST:
+            defines = tuple(defines) + (("LN_FAST_VAR", "1"), ("LN_FAST_MEAN", "1"))
+    if WS_ACT8:
+        defines = tuple(defines) + (("WS_ACT8", "1"),)
     return _run(x, w12, w3, fidelity, defines, silu_poly, ln, resid, resid2=resid2, rows=rows, resid_src=resid_src,
                 gres=gres)
 
