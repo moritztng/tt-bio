@@ -8,7 +8,9 @@ from tt_bio.rfd4 import trunk as TR
 
 
 def main() -> int:
-    promoted = {"trimul_t1_gwrp4", "tok_out_mm_gres", "tok_adaln_node_norm", "tok_fc_mm_gate"}
+    wh_only_promoted = {"trimul_t1_gwrp4"}
+    shared_promoted = {"tok_out_mm_gres", "tok_adaln_node_norm", "tok_fc_mm_gate"}
+    promoted = wh_only_promoted | shared_promoted
     orig_wh = T.is_wormhole
     orig_fast = T._FAST_MODE
     try:
@@ -23,6 +25,9 @@ def main() -> int:
                     results[key] = sorted(s & promoted)
                     if wh and not train:
                         assert promoted <= s, f"{key} missing {promoted - s}"
+                    elif (not wh) and (not train):
+                        assert shared_promoted <= s, f"{key} missing BH {shared_promoted - s}"
+                        assert not (wh_only_promoted & s), f"{key} unexpectedly has {wh_only_promoted & s}"
                     else:
                         assert not (promoted & s), f"{key} unexpectedly has {promoted & s}"
         assert ("trimul_t1_stats" in TR.WH_NORMAL_LEVERS) and ("trimul_t1_stats" not in TR.WH_FAST_LEVERS)

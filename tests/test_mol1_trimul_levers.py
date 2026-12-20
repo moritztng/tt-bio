@@ -29,8 +29,14 @@ def test_mol1_set_only_at_448(wh, fast, monkeypatch):
     if not wh and fast:
         assert "trimul_t1b8_near" in got
     for c_z in (128, 256, 384):           # Protenix-v1, Protenix-v2, OpenDDE: no Mol-1 lever
-        assert not _levers(c_z, wh, fast, monkeypatch) & {"trimul_t1_c320", "trimul_t1_c448"}
+        other = _levers(c_z, wh, fast, monkeypatch)
+        assert not other & {"trimul_t1_c320", "trimul_t1_c448", "opm_prologue", "opm_fused_chunked", "opm_fused"}
     assert P.MOL1_BH | P.MOL1_BH_L3 | P.MOL1_WH | P.MOL1_BH_FAST | P.MOL1_WH_FAST <= set(T.LEVERS)
+    assert "opm_fused" not in got         # Boltz-2's resident opm_fused stays off Protenix / Mol-1
+    if not wh and not fast:
+        assert {"opm_prologue", "opm_fused_chunked"} <= got
+    else:
+        assert not got & {"opm_prologue", "opm_fused_chunked"}
 
 
 def _size(c_z, wh, fast, monkeypatch, env=None):

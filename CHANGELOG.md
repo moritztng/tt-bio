@@ -29,6 +29,20 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
   every other model and RFD4 training are unchanged.
 
 ### Changed
+- **RFD4-Proteina on Blackhole promotes 16 graded levers to default normal and `--fast` modes**
+  (`rfd4.trunk.BH_NORMAL_LEVERS`, `BH_FAST_LEVERS`): `pair_block_lofi`, `trimul_t2pk`, `trimul_t2_psig`,
+  `trimul_ln_fused`, `trimul_t1b8_near`, `trimul_t1_lofi`, `tok_exact_clean`, `tok_cond_bcast`,
+  `tok_qkvg_packed`, `tok_attn_mask_fused`, `tok_rms_adaln_packed`, `tok_min_mm_f16`, `tok_mm2d`,
+  `tok_out_mm_gres`, `tok_adaln_node_norm`, and `tok_fc_mm_gate`. `tok_min_mm` stays off on Blackhole, and
+  `trimul_t1_stats`, `trimul_t1_fgmask`, and `mask_at_mix_z8` stay Wormhole-only. On `qb2` (`p300c-dev`),
+  counterbalanced ABBA runs gain 1.3513x at 128 b128 (0.77563 to 1.04809 designs/s, AICLK 1206-1225 MHz,
+  G2 1.799x raw / 2.013x @1350 vs B200 `bionemo-ir==0.3.0`), 1.3055x at 256 b32 (0.22207 to 0.28990 designs/s,
+  AICLK 1231-1256 MHz, G2 1.917x raw / 2.084x @1350), and 1.2843x at 512 b4 (0.05633 to 0.07234 designs/s,
+  AICLK 1212-1243 MHz, G2 1.966x raw / 2.166x @1350 vs b4). Combined binder grade at 128 b16 (n=64) passes
+  (Rg KS d=0.2344 p=0.0600, +0.0162 A vs 0.6172 A floor, 0 non-finite), 352 normal matches `--fast` digest,
+  and 512 b4 CIFs pass (`rg_delta` -0.1609 A, 0 outliers/non-finite). Training numerics are unchanged
+  (`TRAIN_DROPS` and `not ops.taping()`). Wormhole defaults are unchanged.
+  ([details](docs/tuning-flags.md#tt_bio_levers)).
 - **Boltz-2 is faster on Blackhole.** The MSA module's outer product mean no longer writes its full pair-sized
   intermediate to DRAM, and the atom transformer runs each layer as 3 programs instead of 19 (`opm_fused`,
   `atom_dit_fuse`, normal and `--fast`). A 512-token fold on a p150a takes 4.63 s instead of 4.79 at 1350 MHz.
