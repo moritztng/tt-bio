@@ -1546,9 +1546,19 @@ def t2m_eligible(x_chunk, x, c_off, own_switch=False):
     return None
 
 
+_TT_MOD = None
+
+
+def _tt_mod():
+    global _TT_MOD
+    if _TT_MOD is None:
+        from . import tenstorrent as tt
+        _TT_MOD = tt
+    return _TT_MOD
+
+
 def _lever(name):
-    from .tenstorrent import lever
-    return lever(name)
+    return _tt_mod().lever(name)
 
 
 def _cb_room(TT):
@@ -1688,13 +1698,13 @@ def fused_tail_ln(x, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None, mov
         block = (*block[:4], sbw)
     ln_blk = _t2_ln_blk()
     pace = _t2_pace(kt, nt, x, g, moved, psig=psig)
-    spec = lambda t: (str(t.padded_shape), str(t.dtype), str(t.memory_config()))
-    key = ("t2", spec(x), spec(wp), spec(g), str(resid.dtype), spec(ln_w), spec(ln_b), wg is not None, tuple(grid),
-           tuple(str(c) for c in ckc), float(eps), _sigpoly(True),
+    spec = lambda t: (tuple(t.padded_shape), t.dtype, t.memory_config())
+    key = ("t2", spec(x), spec(wp), spec(g), resid.dtype, spec(ln_w), spec(ln_b), wg is not None, tuple(grid),
+           ckc, float(eps), _sigpoly(True),
            RNE, RES_RNE, T2_ABL, psig, _t2_psig_first(psig, xcm), ln_batch, ln_fused, ln_blk, pace,
            T2_DMABL, T2_GROW, T2_S1K, T2_SBIG, T2_SSTR, _t2_zw(kt, nt, x), tuple(block),
            None if moved is None else (spec(moved[0]), moved[1], P), fold, copy is not None,
-           _t2_mcast(kt, nt, wg is not None, 0, grid, _rows(x)), str(t2_mm_fid(kt, nt, wg is not None)), stats is not None,
+           _t2_mcast(kt, nt, wg is not None, 0, grid, _rows(x)), t2_mm_fid(kt, nt, wg is not None), stats is not None,
            None if xcm is None else (spec(xcm), retile_in))
     entry = _CACHE.get(key)
     if entry is None:
@@ -1702,19 +1712,18 @@ def fused_tail_ln(x, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None, mov
                                         None if moved is None else (moved[0], moved[1], P), fold=fold, copy=copy,
                                         stats=stats, ln_batch=ln_batch, pace=pace, retile=xcm, retile_in=retile_in,
                                         ln_fused=ln_fused, ln_blk=ln_blk)
-    reader, writer, _ = entry["kernels"]
+    pd, pks = MG.descriptor(entry)
     wg_ = wg if wg is not None else wp
     if moved is None:
-        reader.common_runtime_args = [(x if xcm is None else xcm).buffer_address(), wp.buffer_address(), g.buffer_address(),
+        pks[0].common_runtime_args = [(x if xcm is None else xcm).buffer_address(), wp.buffer_address(), g.buffer_address(),
                                       resid.buffer_address(), ln_w.buffer_address(),
                                       ln_b.buffer_address(), wg_.buffer_address()] + entry["mc"]
-        writer.common_runtime_args = [resid.buffer_address(), (resid if copy is None else copy).buffer_address(),
+        pks[1].common_runtime_args = [resid.buffer_address(), (resid if copy is None else copy).buffer_address(),
                                       stats.buffer_address() if stats is not None else 0]
     else:
-        reader.common_runtime_args = [moved[0].buffer_address(), x.buffer_address(), wp.buffer_address(),
+        pks[0].common_runtime_args = [moved[0].buffer_address(), x.buffer_address(), wp.buffer_address(),
                                       wg_.buffer_address(), ln_w.buffer_address(), ln_b.buffer_address()] + entry["mc"]
-        writer.common_runtime_args = [g.buffer_address(), resid.buffer_address()]
-    pd = ttnn.ProgramDescriptor(kernels=entry["kernels"], semaphores=entry["sems"], cbs=entry["cbs"])
+        pks[1].common_runtime_args = [g.buffer_address(), resid.buffer_address()]
     ttnn.generic_op([x, wp, g, ln_w, ln_b] + ([] if copy is None else [copy]) + [resid] + ([wg] if wg is not None else [])
                     + ([moved[0]] if moved is not None else []) + ([stats] if stats is not None else [])
                     + ([xcm] if xcm is not None else []), pd)
@@ -2614,13 +2623,13 @@ def t1_mask01_audit(mask):
 
 def t1_any() -> bool:
     """T1 may serve some plan: the knob, trimul_t1 (every plan's master), or a wide plan's own lever."""
-    from .tenstorrent import lever
+    lever = _tt_mod().lever
     return T1 or lever("trimul_t1") or any(lever(v) for v in T1_WIDE_LEVERS)
 
 
 def t1_eligible(x, ln_w, ln_b, wpT, wgT, wgo, mask=None):
     """None when T1 serves this call, else the reason it does not."""
-    from .tenstorrent import lever
+    lever = _tt_mod().lever
     on = T1 or lever("trimul_t1")
     if not t1_any():
         return "off"
@@ -2656,8 +2665,7 @@ def t1_eligible(x, ln_w, ln_b, wpT, wgT, wgo, mask=None):
         return "ln_params"
     if mask is not None and not t1_mask_ok(mask, x):
         return "mask"
-    from .tenstorrent import _l1_bank_bytes
-    if t1_cb_bytes(*key, mask is not None, nb=GIN_MOVE_NB, w8=w8) > 0.85 * _l1_bank_bytes():
+    if t1_cb_bytes(*key, mask is not None, nb=GIN_MOVE_NB, w8=w8) > 0.85 * _tt_mod()._l1_bank_bytes():
         return "l1"
     return None
 
@@ -3051,8 +3059,8 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
     no_gb = 1 if (T1_LN_NO_GB or no_gb) else 0
     xn8 = bool(xn8 or T1_XN8)
     want_wpair = int(T1_WPAIR) if T1_WPAIR else (2 if wpair else 0)
-    key = ("t1", l1_out, str(x.padded_shape), str(x.dtype), str(wpT.padded_shape), str(wgo.padded_shape), tuple(grid),
-           tuple(str(c) for c in ckc), mask is not None, float(eps), sp_sig, RNE, nb,
+    key = ("t1", l1_out, tuple(x.padded_shape), x.dtype, tuple(wpT.padded_shape), tuple(wgo.padded_shape), tuple(grid),
+           ckc, mask is not None, float(eps), sp_sig, RNE, nb,
            T1_RB, T1_SBW, T1_ABL, _t1_psig(), bool(T1_PSIG_FIRST), t1_opts,
            b8, b8b, il, w8, split, mcast, g8, gm, fg,
            _t1_ln_blk(), _t1_ln_fused(B, stats, 0), bool(T1_LN_HIFI4), no_gb, xn8,
@@ -3104,21 +3112,22 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
                 x, ln_w, ln_b, wpT, wgT, wgo, outs, grid, ckc, mask, eps, il, nb, b8, g, ln1, xn,
                 split, mcast, fg, pair, lay[g], row_stats, gm, opts=t1_opts, no_gb=no_gb, xn8=xn8, b8b=b8b,
                 wstream=wstream, wpair=wp_g)
-        reader, writer, _ = entry["kernels"]
+        pd, pks = MG.descriptor(entry)
         src = xn if ln1 == 2 else x
-        reader.common_runtime_args = [src.buffer_address(), wpT.buffer_address(), wgT.buffer_address(),
-                                      wgo.buffer_address(), ln_w.buffer_address(),
-                                      ln_b.buffer_address(),
-                                      (mask if mask is not None else x).buffer_address()] + (
-                                     [outs[0].buffer_address(), outs[1].buffer_address()] if split else []) + (
-                                     [stats.buffer_address()] if stats is not None and ln1 != 2 else []) + entry["mc"]
-        writer.common_runtime_args = [o.buffer_address() for o in outs] + (
+        r_args = [src.buffer_address(), wpT.buffer_address(), wgT.buffer_address(),
+                  wgo.buffer_address(), ln_w.buffer_address(),
+                  ln_b.buffer_address(),
+                  (mask if mask is not None else x).buffer_address()] + (
+                 [outs[0].buffer_address(), outs[1].buffer_address()] if split else []) + (
+                 [stats.buffer_address()] if stats is not None and ln1 != 2 else []) + entry["mc"]
+        w_args = [o.buffer_address() for o in outs] + (
             [xn.buffer_address()] if ln1 == 1 else [mask.buffer_address()] if gm else [])
         prof = [] if T1_PROF is None else [T1_PROF]
         if prof:
-            reader.common_runtime_args = list(reader.common_runtime_args) + [T1_PROF.buffer_address()]
-            writer.common_runtime_args = list(writer.common_runtime_args) + [T1_PROF.buffer_address()]
-        pd = ttnn.ProgramDescriptor(kernels=entry["kernels"], semaphores=entry["sems"], cbs=entry["cbs"])
+            r_args.append(T1_PROF.buffer_address())
+            w_args.append(T1_PROF.buffer_address())
+        pks[0].common_runtime_args = r_args
+        pks[1].common_runtime_args = w_args
         ttnn.generic_op([src, wpT, wgT, wgo, ln_w, ln_b] + ([mask] if mask is not None else []) + outs
                         + ([xn] if ln1 == 1 else []) + ([stats] if stats is not None and ln1 != 2 else []) + prof, pd)
         if xn is not None and g == groups - 1:
