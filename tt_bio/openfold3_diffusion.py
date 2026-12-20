@@ -120,7 +120,7 @@ class OF3DiffusionConditioning(Module):
             z = ttnn.add(z, tr(z, pair_mask))
         return z
 
-    def single(self, si_trunk, si_input, n_emb, tok_mask, cache=None):
+    def single(self, si_trunk, si_input, n_emb, tok_mask, cache=None, n_proj=None):
         """Single branch: cat([si_trunk, si_input]) -> LN_s -> linear_s, plus the
         Fourier noise embedding. This is the half that depends on the noise level; the
         projection before it does not, so a rollout's ``cache`` holds it (`_cached`)."""
@@ -134,12 +134,15 @@ class OF3DiffusionConditioning(Module):
             return lin(s, self.w_lin_s)                       # [1, N, 384]
         s = _cached(cache, (id(self), "single_proj"), proj)
         # Noise embedding: LN_n(n) -> linear_n, broadcast-added over the token dim.
-        n_ln = ttnn.layer_norm(n_emb, weight=self.ln_n, epsilon=1e-5,
-                               compute_kernel_config=self.compute_kernel_config)
-        n_proj = lin(n_ln, self.w_lin_n)                      # [1, 1, 384]
-        ttnn.deallocate(n_ln)
-        s_t = ttnn.add(s, n_proj)
-        ttnn.deallocate(n_proj)
+        if n_proj is not None:
+            s_t = ttnn.add(s, n_proj)
+        else:
+            n_ln = ttnn.layer_norm(n_emb, weight=self.ln_n, epsilon=1e-5,
+                                   compute_kernel_config=self.compute_kernel_config)
+            _np = lin(n_ln, self.w_lin_n)                     # [1, 1, 384]
+            ttnn.deallocate(n_ln)
+            s_t = ttnn.add(s, _np)
+            ttnn.deallocate(_np)
         if cache is None:
             ttnn.deallocate(s)
         s = s_t

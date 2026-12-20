@@ -668,15 +668,31 @@ class OF3SampleDiffusion:
         if pre_smp is None:
             pre_smp = self.pack_rollout_many_steps(rots_list, trans_list, noise_list, n_atoms, NP)
 
+        use_nproj_pre = _T.lever("of3_nproj_pre")
+        pre_nproj = None
+        if use_nproj_pre:
+            np_cache = self.__dict__.setdefault("_edm_nproj_cache", {})
+            np_key = (sched_key, id(dev), self.dc.w_lin_n.buffer_address(), self.dc.ln_n.buffer_address())
+            pre_nproj = np_cache.get(np_key)
+            if pre_nproj is None and not _T.CAPTURING[0]:
+                pre_nproj = []
+                for _i in range(T):
+                    _ne = ttnn.to_device(pre_emb[_i], dev)
+                    _nl = ttnn.layer_norm(_ne, weight=self.dc.ln_n, epsilon=1e-5,
+                                          compute_kernel_config=self.dc.compute_kernel_config)
+                    _np = self.dc._lin(_nl, self.dc.w_lin_n)
+                    pre_nproj.append(ttnn.from_device(_np))
+                    ttnn.deallocate(_ne); ttnn.deallocate(_nl); ttnn.deallocate(_np)
+                np_cache[np_key] = pre_nproj
         st_sc = [ttnn.to_device(x, dev) for x in pre_sc[0]]
-        st_emb = ttnn.to_device(pre_emb[0], dev)
+        st_emb = ttnn.to_device(pre_nproj[0] if pre_nproj is not None else pre_emb[0], dev)
         st_rt, st_tr, st_nz = (ttnn.to_device(x, dev) for x in pre_smp[0])
         inv_cache: dict = {}
 
         def stage(i):
             for src, dst in zip(pre_sc[i], st_sc):
                 ttnn.copy_host_to_device_tensor(src, dst)
-            ttnn.copy_host_to_device_tensor(pre_emb[i], st_emb)
+            ttnn.copy_host_to_device_tensor(pre_nproj[i] if pre_nproj is not None else pre_emb[i], st_emb)
             ttnn.copy_host_to_device_tensor(pre_smp[i][0], st_rt)
             ttnn.copy_host_to_device_tensor(pre_smp[i][1], st_tr)
             ttnn.copy_host_to_device_tensor(pre_smp[i][2], st_nz)
@@ -698,7 +714,7 @@ class OF3SampleDiffusion:
             if rl_a is not rl:
                 ttnn.deallocate(rl)
 
-            si = self.dc.single(si_trunk_B, si_input_B, st_emb, tok_mask_B, cache=inv_cache)
+            si = self.dc.single(si_trunk_B, si_input_B, st_emb, tok_mask_B, cache=inv_cache, n_proj=st_emb if pre_nproj is not None else None)
             si_pad = pad_dim(si, act, n_token, n_tok_pad)
             if si_pad is not si:
                 ttnn.deallocate(si)
