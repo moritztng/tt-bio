@@ -1305,6 +1305,17 @@ def openfold3_device_fold(model, host: "OpenFold3HostInputs", *, sampling_steps:
         distogram=bool(distogram))
 
 
+def _rebind_boltz_runtime_args(model: Any, kwargs: dict[str, Any] | None) -> None:
+    """Refresh Boltz-2's per-run dicts on a resident model so run_config_hash can
+    ignore them without leaking the previous run's sampling or steering options."""
+    if model is None or not isinstance(kwargs, dict):
+        return
+    if isinstance(kwargs.get("predict_args"), dict):
+        model.predict_args = dict(kwargs["predict_args"])
+    if isinstance(kwargs.get("steering_args"), dict):
+        model.steering_args = dict(kwargs["steering_args"])
+
+
 class _WorkerState:
     """Holds the loaded model and per-run helpers."""
 
@@ -1569,6 +1580,7 @@ class _WorkerState:
         if self.model_id == "boltz2":
             from tt_bio.main import prepare_features
 
+            _rebind_boltz_runtime_args(getattr(self, "model", None), cfg.get("conf_kwargs"))
             if getattr(self, "model", None) is not None and hasattr(self.model, "predict_args"):
                 self.model.predict_args["need_z"] = bool(
                     cfg.get("write_embeddings") or cfg.get("heads")
@@ -2634,6 +2646,7 @@ class _WorkerState:
                     .to(self.torch_device)
                 )
 
+        _rebind_boltz_runtime_args(self.aff_model, cfg.get("aff_kwargs"))
         feats, _ = self.prepare(path, method="other", affinity=True, pred_structure=pred_structure)
         batch = to_batch(feats, self.torch_device)
         with torch.no_grad():
