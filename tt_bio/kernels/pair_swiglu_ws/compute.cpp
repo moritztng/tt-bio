@@ -804,7 +804,7 @@ void kernel_main() {
 #endif
 #ifdef WS_RES32
             for (uint32_t i = 0; i < OG; ++i) {
-                copy_tile(cb_res, i, OG + i);
+                copy_tile(cb_res, ri + i, OG + i);
             }
             add_binary_tile_init();
             for (uint32_t i = 0; i < OG; ++i) {

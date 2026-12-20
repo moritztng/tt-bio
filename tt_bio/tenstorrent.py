@@ -13133,6 +13133,7 @@ class TriangleMultiplication(Module):
                             a_chunk, b_chunk,
                             compute_kernel_config=_trimul_bres_ckc(self.compute_kernel_config),
                             transpose_a=defer_a, transpose_b=defer_b, b8=lever("trimul_bres_b8"),
+                            abl=getattr(_bmm_res, "FORCE_ABL", 0),
                             tail_split=getattr(_bmm_res, "DRAM_TAIL_SPLIT", 1),
                             rot=cm_rot, out_dtype=ttnn.bfloat8_b if x8(out_mc) else ttnn.bfloat16,
                             res_a=bool(getattr(_bmm_res, "FORCE_RES_A", False)))
@@ -16899,15 +16900,17 @@ def ws_swiglu(x, norm_weight, norm_bias, ckc, parts, resid=None):
               and _pair_ws.eligible(x, *parts[-1], l1acc=acc, resid=resid, resid2=x))
     if resid is not None and len(parts) > _WS_RESID_CHUNKS and not resid2:
         return None
-    if not all(_pair_ws.eligible(x, w12, w3, l1acc=acc, resid=None if resid2 else resid)
-               for w12, w3 in parts):
-        return None
+    # Check the fused single-chunk LN path before the unfused eligibility check: pair_bfp8z
+    # (`resid is x` in bfloat8_b) is only legal with the fused LN prologue (`_form_ok` requires `bool(ln)`).
     if (((resid is None and lever("ws_ln")) or (resid is x and lever("ws_ln_resid"))) and len(parts) == 1
             and _pair_ws.eligible(x, *parts[0], ln=(norm_weight, norm_bias), l1acc=acc, resid=resid)):
         out = _pair_ws.pair_swiglu(x, *parts[0], fid, silu_poly=sp, ln=(norm_weight, norm_bias, 1e-5), l1acc=acc, pack_silu=ps,
                                    resid=resid)
         # generic_op hands back a new handle over resid's buffer; the caller owns (and frees) its own
         return out if resid is None else resid
+    if not all(_pair_ws.eligible(x, w12, w3, l1acc=acc, resid=None if resid2 else resid)
+               for w12, w3 in parts):
+        return None
     ln_mc = ttnn.DRAM_MEMORY_CONFIG
     if WS_LN_L1 and not is_wormhole() and len(parts) == 1 and int(x.padded_shape[-1]) <= 128:
         share = _l1_bank_share(x.padded_shape, 2)
