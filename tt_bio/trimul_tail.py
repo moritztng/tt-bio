@@ -1288,7 +1288,8 @@ def t2_eligible(x, ln_w, ln_b, wp, g, resid, wg=None, copy=None, stream16=False)
         # So may the moved x under `pair_x8t`: CB 0 takes x's format, the LN unpacks it. A bfp8 resid is
         # RFD4's stream16 z only (`pair_bfp8z`).
         if t.dtype != ttnn.bfloat16 and not (t is g and wg is None and t.dtype == ttnn.bfloat8_b) and not (
-                (t is x or t is resid and stream16) and copy is None and t.dtype == ttnn.bfloat8_b):
+                (t is x or t is resid and (stream16 or (wg is None and lever("pair_bfp8z"))))
+                and copy is None and t.dtype == ttnn.bfloat8_b):
             return "dtype"
         if t.memory_config() != ttnn.DRAM_MEMORY_CONFIG and not (
                 (t is x or t is g) and t.memory_config() == ttnn.L1_MEMORY_CONFIG
