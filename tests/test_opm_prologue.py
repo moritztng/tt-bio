@@ -7,7 +7,7 @@ import torch
 import ttnn
 
 from tt_bio import opm_prologue as OP
-from tt_bio.tenstorrent import get_device, is_wormhole, msa_rows_mask, OuterProductMean, precision_levers
+from tt_bio.tenstorrent import get_device, is_wormhole, msa_rows_mask, OuterProductMean, levers
 
 
 def _f64_prologue(x, g, be, wa, wb, ba, bb, mask, scale):
@@ -186,11 +186,11 @@ def test_outer_product_mean_with_opm_prologue_and_stack():
     z_b = _to_tt(z0, dev)
     z_c = _to_tt(z0, dev)
 
-    with precision_levers({"opm_jd"}):
+    with levers({"opm_jd"}):
         out_base = opm(chunks, mask_tt, float(n_valid), residual=z_a)
-    with precision_levers({"opm_jd", "opm_prologue"}):
+    with levers({"opm_jd", "opm_prologue"}):
         out_pro = opm(chunks, mask_tt, float(n_valid), residual=z_b)
-    with precision_levers({"opm_jd", "opm_prologue", "opm_fused_chunked"}):
+    with levers({"opm_jd", "opm_prologue", "opm_fused_chunked"}):
         out_stk = opm(chunks, mask_tt, float(n_valid), residual=z_c)
     ttnn.synchronize_device(dev)
 
