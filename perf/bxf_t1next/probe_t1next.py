@@ -165,11 +165,32 @@ if a.mode == "wpair":
 
 # Instrument OuterProductMean for opm mode (activated only on warm fold 1)
 _opm_active = False
+_in_opm = False
+_opm_self = None
 _opm_calls = []
+_opm_sub_s = collections.defaultdict(float)
+_opm_sub_n = collections.Counter()
 _orig_opm_call = T.OuterProductMean.__call__
 
 
+def _wrap_sub_op(orig_fn, bucket_fn):
+    def _wrapped(*args, **kw):
+        if not _in_opm:
+            return orig_fn(*args, **kw)
+        dev = T.get_device()
+        bkt = bucket_fn(args, kw)
+        ttnn.synchronize_device(dev)
+        t0 = time.perf_counter()
+        out = orig_fn(*args, **kw)
+        ttnn.synchronize_device(dev)
+        _opm_sub_s[bkt] += time.perf_counter() - t0
+        _opm_sub_n[bkt] += 1
+        return out
+    return _wrapped
+
+
 def _wrap_opm_call(self, x, msa_mask=None, n_msa=None, residual=None, residual_inplace=False):
+    global _in_opm, _opm_self
     if not _opm_active:
         return _orig_opm_call(self, x, msa_mask=msa_mask, n_msa=n_msa, residual=residual,
                               residual_inplace=residual_inplace)
@@ -185,8 +206,14 @@ def _wrap_opm_call(self, x, msa_mask=None, n_msa=None, residual=None, residual_i
         chunked = 0
     ttnn.synchronize_device(dev)
     t0 = time.perf_counter()
-    out = _orig_opm_call(self, x, msa_mask=msa_mask, n_msa=n_msa, residual=residual,
-                         residual_inplace=residual_inplace)
+    _opm_self = self
+    _in_opm = True
+    try:
+        out = _orig_opm_call(self, x, msa_mask=msa_mask, n_msa=n_msa, residual=residual,
+                             residual_inplace=residual_inplace)
+    finally:
+        _in_opm = False
+        _opm_self = None
     ttnn.synchronize_device(dev)
     dt = time.perf_counter() - t0
     _opm_calls.append({"S": S, "I": I, "c_z": c_z, "chunked": chunked, "n_msa": n_msa, "s": dt})
@@ -195,6 +222,22 @@ def _wrap_opm_call(self, x, msa_mask=None, n_msa=None, residual=None, residual_i
 
 if a.mode == "opm":
     T.OuterProductMean.__call__ = _wrap_opm_call
+    ttnn.layer_norm = _wrap_sub_op(ttnn.layer_norm, lambda a, kw: "prologue_ln")
+    ttnn.linear = _wrap_sub_op(
+        ttnn.linear,
+        lambda a, kw: ("prologue_ab" if (_opm_self is not None and len(a) >= 2
+                                         and (a[1] is _opm_self.a_weight or a[1] is _opm_self.b_weight))
+                       else "core_o_linear"),
+    )
+    ttnn.multiply_ = _wrap_sub_op(ttnn.multiply_, lambda a, kw: "prologue_mask_scale")
+    ttnn.permute = _wrap_sub_op(ttnn.permute, lambda a, kw: "permute")
+    ttnn.concat = _wrap_sub_op(ttnn.concat, lambda a, kw: "concat")
+    ttnn.matmul = _wrap_sub_op(ttnn.matmul, lambda a, kw: "core_ab_matmul")
+    ttnn.add = _wrap_sub_op(ttnn.add, lambda a, kw: "core_resid_add")
+    ttnn.add_ = _wrap_sub_op(ttnn.add_, lambda a, kw: "core_resid_add")
+    from tt_bio import opm_relayout as _opm_rl  # noqa: E402
+    _opm_rl.opm_relayout = _wrap_sub_op(_opm_rl.opm_relayout, lambda a, kw: "core_relayout")
+    T.small_mm = _wrap_sub_op(T.small_mm, lambda a, kw: "core_o_small_mm")
 
 ws = W._WorkerState("tenstorrent")
 ws.load_model(cfg)
@@ -290,6 +333,9 @@ else:
         "opm_synced_s": round(opm_total_s, 4),
         "opm_pct_of_clean_fold": round(100.0 * opm_total_s / w2_s, 2) if w2_s > 0 else 0.0,
         "opm_by_shape": by_shape_out,
+        "opm_sub_ops": {k: {"n": int(_opm_sub_n[k]), "s": round(v, 4),
+                            "pct_of_opm": round(100.0 * v / opm_total_s, 1) if opm_total_s > 0 else 0.0}
+                        for k, v in sorted(_opm_sub_s.items(), key=lambda kv: -kv[1])},
     })
 
 clk.stop()
