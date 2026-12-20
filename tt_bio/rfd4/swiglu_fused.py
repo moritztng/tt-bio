@@ -543,7 +543,9 @@ def _fc_mm_gate_plan(x, w12, ckc):
     # `tok_min_mm_f16` stays opt-in only via explicit probe; keep fp32 acc here so Rg does not drift.
     fp32_acc = bool(getattr(ckc, "fp32_dest_acc_en", True))
     dmax = 4 if fp32_acc else 8
-    mb = 8 if mt_core >= 8 else (4 if mt_core >= 4 else max(1, mt_core))
+    # Pick the largest even block <= 4 dividing mt_core (cuts M-tile tail waste from 23% on 11x10 mt_core=26
+    # where mb=8 wastes 6 tiles down to 0% at mb=2, measured 739.8 -> 672.2 us on qb2).
+    mb = next((b for b in (4, 2) if mt_core % b == 0), 4 if mt_core >= 4 else max(1, mt_core))
     # Largest even N_block <= 10 dividing nt_core (or 8) so partial N-block waste is minimal.
     nb = next((b for b in (10, 8, 6, 4, 2) if nt_core % b == 0), 8 if nt_core >= 8 else 4)
     kb = 8 if (gx := grid[0] * grid[1]) > 80 and kt % 8 == 0 else (4 if kt % 4 == 0 else 2)
