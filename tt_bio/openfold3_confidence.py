@@ -322,7 +322,11 @@ class OF3ConfidenceHead:
         edge, or exactly on an edge, where both strict comparisons fail): the bins tile the line,
         so a one-hot row times a weight is the weight row this index picks."""
         x = repr_x_pred.to(self._dtype)
-        d2 = torch.sum((x[..., None, :] - x[..., None, :, :]) ** 2, dim=-1)        # [N, N]
+        if x.dim() == 2 and x.dtype == torch.float32:
+            d2 = torch.cdist(x.unsqueeze(0), x.unsqueeze(0),
+                             compute_mode="donot_use_mm_for_euclid_dist").squeeze(0).square()
+        else:
+            d2 = torch.sum((x[..., None, :] - x[..., None, :, :]) ** 2, dim=-1)    # [N, N]
         lo, up = self._squared_bins.to(d2.dtype), self._upper.to(d2.dtype)
         if onehot:
             return ((d2[..., None] > lo) & (d2[..., None] < up)).to(self._dtype)
@@ -539,8 +543,19 @@ class OF3ConfidenceHead:
         # Pair heads (pae / pde, reduced on device in bf16 when bin_vectors provided;
         # see `_ln` docstring: pair heads have absmax ~1.1e3 and do not need fp32 LN/softmax)
         if bin_vectors is not None:
-            w_d = ttnn.from_torch(bin_vectors.float().reshape(1, 1, *bin_vectors.shape),
-                                  layout=ttnn.TILE_LAYOUT, device=self.dev, dtype=ttnn.bfloat16)
+            bv_f = bin_vectors.float().contiguous()
+            bv_key = (tuple(bv_f.shape), bv_f.numpy().tobytes())
+            bv_cache = self.__dict__.setdefault("_bin_vec_bf16_cache", {})
+            w_d = bv_cache.get(bv_key)
+            if w_d is None or not w_d.is_allocated():
+                w_d = ttnn.from_torch(bv_f.reshape(1, 1, *bv_f.shape),
+                                      layout=ttnn.TILE_LAYOUT, device=self.dev, dtype=ttnn.bfloat16)
+                if len(bv_cache) > 16:
+                    for old_t in bv_cache.values():
+                        if old_t.is_allocated():
+                            ttnn.deallocate(old_t)
+                    bv_cache.clear()
+                bv_cache[bv_key] = w_d
             proj = {}
             for h in ("pae", "pde"):
                 zn = self._ln(z, h, fp32=False)
@@ -555,7 +570,6 @@ class OF3ConfidenceHead:
                 ttnn.deallocate(pr)
                 proj[h] = torch.Tensor(ttnn.to_torch(pj)).float().reshape(N, N, -1)
                 ttnn.deallocate(pj)
-            ttnn.deallocate(w_d)
             zij_conf = (torch.Tensor(ttnn.to_torch(z)).float().reshape(N, N, _C_Z)
                         if return_pair else None)
             ttnn.deallocate(z)
