@@ -2475,26 +2475,37 @@ def sample_structure(denoise_fn, n_atoms, ref_mask, *, steps=14, sigma_data=16.0
         w_inv = 1.0 / w_u.sum(1, keepdim=True).clamp(min=1e-8)
         sched_l = schedule.tolist()
         gammas_l = gammas.tolist()
+        x_shape = x.shape
+        overlap = bool(getattr(denoise_fn, "_supports_overlap", False))
+        _next = [None]
+        def _draw_step_rng():
+            return (_rot_b(B), _randn_b((B, 1, 3)), _randn_b(x_shape))
         with serial_host():
+            if overlap and n_steps > 0:
+                _next[0] = _draw_step_rng()
             for i in range(n_steps):
                 report_progress("diffusion", i, n_steps)
                 s_tm_v, s_t_v, g_v = sched_l[i], sched_l[i + 1], gammas_l[i + 1]
                 t_hat = s_tm_v * (1.0 + g_v)
                 eps = lam * math.sqrt(max(t_hat * t_hat - s_tm_v * s_tm_v, 0.0))
+                if overlap:
+                    r_raw, t_tr, noise = _next[0]
+                    _next[0] = None
+                    if i + 1 < n_steps:
+                        denoise_fn._after_submit = lambda: _next.__setitem__(0, _draw_step_rng())
+                    else:
+                        denoise_fn._after_submit = None
+                else:
+                    r_raw, t_tr, noise = _draw_step_rng()
                 mean = (x * mask_u).sum(1, keepdim=True) * m_inv
-                x = x - mean
-                if x_prev is not None:
-                    x_prev = x_prev - mean
-                r = _rot_b(B).to(x.dtype)
-                x = torch.bmm(x, r)
-                if x_prev is not None:
-                    x_prev = torch.bmm(x_prev, r)
-                t_tr = _randn_b((B, 1, 3))
-                x = x + t_tr
-                if x_prev is not None:
-                    x_prev = x_prev + t_tr
-                x_noisy = x + eps * _randn_b(x.shape)
-                x_den = denoise_fn(x_noisy, torch.full((B,), t_hat))
+                x = torch.bmm(x - mean, r_raw.to(x.dtype)) + t_tr
+                x_noisy = x + eps * noise
+                if overlap:
+                    x_den = denoise_fn(x_noisy, t_hat)
+                    if _next[0] is None and i + 1 < n_steps:
+                        _next[0] = _draw_step_rng()
+                else:
+                    x_den = denoise_fn(x_noisy, torch.full((B,), t_hat))
                 xn_f = x_noisy.float()
                 xd_f = x_den.float()
                 mu = (xn_f * w_u).sum(1, keepdim=True) * w_inv
@@ -2508,9 +2519,10 @@ def sample_structure(denoise_fn, n_atoms, ref_mask, *, steps=14, sigma_data=16.0
                 R_T = torch.from_numpy(np.ascontiguousarray((U @ Vh).transpose(0, 2, 1)))
                 x_al = torch.bmm(xc, R_T) + mu_gt
                 x = x_al + (eta * (s_t_v - t_hat) / t_hat) * (x_al - xd_f)
-                x_prev = x_den
                 if _DUMP is not None:
                     _DUMP(i, x, x_den)
+        if overlap:
+            denoise_fn._after_submit = None
         return x
     for i, (s_tm, s_t, gamma) in enumerate(zip(schedule[:-1], schedule[1:], gammas[1:])):
         report_progress("diffusion", i, n_steps)
@@ -2658,7 +2670,7 @@ class StructureHead(TorchWrapper):
                 dmm.release_cache()
                 dmm._ctx = self._base
 
-    def _step(self, n_raw, r_input):
+    def _step(self, n_raw, r_input, after_submit=None, n_host=None, r_host=None):
         """One denoiser call. Replayed from a ttnn trace when the device has a region for it.
 
         The step is shape-stable within a trajectory and reads only two small inputs, so the
@@ -2686,16 +2698,22 @@ class StructureHead(TorchWrapper):
                 ttnn.deallocate(out)
                 return res
         if tr.get("rm"):
-            host_rm = lambda x: ttnn.from_torch(x.to(torch.bfloat16).contiguous(), layout=ttnn.ROW_MAJOR_LAYOUT, dtype=ttnn.bfloat16)
-            ttnn.copy_host_to_device_tensor(host_rm(n_raw), tr["n"])
-            ttnn.copy_host_to_device_tensor(host_rm(r_input), tr["r"])
+            hn = n_host if n_host is not None else ttnn.from_torch(n_raw.to(torch.bfloat16).contiguous(), layout=ttnn.ROW_MAJOR_LAYOUT, dtype=ttnn.bfloat16)
+            hr = r_host if r_host is not None else ttnn.from_torch(r_input.to(torch.bfloat16).contiguous(), layout=ttnn.ROW_MAJOR_LAYOUT, dtype=ttnn.bfloat16)
+            ttnn.copy_host_to_device_tensor(hn, tr["n"])
+            ttnn.copy_host_to_device_tensor(hr, tr["r"])
             ttnn.execute_trace(self.tt_device, tr["tid"], cq_id=0, blocking=False)
+            if after_submit is not None:
+                after_submit()
             DIFFUSION_TRACE_STATS[0] += 1
             return ttnn.to_torch(tr["out"]).float()
-        host = lambda x: ttnn.from_torch(x, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16)
-        ttnn.copy_host_to_device_tensor(host(n_raw), tr["n"])
-        ttnn.copy_host_to_device_tensor(host(r_input), tr["r"])
+        hn = n_host if n_host is not None else ttnn.from_torch(n_raw, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16)
+        hr = r_host if r_host is not None else ttnn.from_torch(r_input, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16)
+        ttnn.copy_host_to_device_tensor(hn, tr["n"])
+        ttnn.copy_host_to_device_tensor(hr, tr["r"])
         ttnn.execute_trace(self.tt_device, tr["tid"], cq_id=0, blocking=False)
+        if after_submit is not None:
+            after_submit()
         DIFFUSION_TRACE_STATS[0] += 1
         return self._to_torch(tr["out"])
 
@@ -2855,20 +2873,70 @@ class StructureHead(TorchWrapper):
             z=z_b,
         )
         ref_mask_b = torch.cat(rm_l, dim=0)
+        sigma2 = sigma * sigma
+        r_tmp = torch.empty((B, Na, 3), dtype=torch.float32)
+        r_buf_f32 = torch.zeros((B, Na, 6), dtype=torch.float32)
+        r_buf_bf16 = torch.zeros((B, Na, 6), dtype=torch.bfloat16)
+        n_cache = {}
+        n_host_cache = {}
 
         def denoise(x_noisy, t_hat):
+            after = getattr(denoise, "_after_submit", None)
+            if isinstance(t_hat, (int, float)):
+                t_val = float(t_hat)
+                t2 = t_val * t_val
+                denom = math.sqrt(t2 + sigma2)
+                n_raw = n_cache.get(t_val)
+                if n_raw is None:
+                    tn = 0.25 * math.log(max(t_val / sigma, 1e-20))
+                    row = torch.cos((2.0 * math.pi) * (tn * self._fw + self._fb)).float()
+                    n_raw = row.unsqueeze(0).expand(B, -1).contiguous()
+                    n_cache[t_val] = n_raw
+                tr = getattr(self, "_trace", None)
+                n_host = None
+                r_host = None
+                torch.div(x_noisy, denom, out=r_tmp)
+                if tr is not None:
+                    use_rm = bool(tr.get("rm"))
+                    nk = (t_val, use_rm)
+                    n_host = n_host_cache.get(nk)
+                    if n_host is None:
+                        if use_rm:
+                            n_host = ttnn.from_torch(n_raw.to(torch.bfloat16).contiguous(), layout=ttnn.ROW_MAJOR_LAYOUT, dtype=ttnn.bfloat16)
+                        else:
+                            n_host = ttnn.from_torch(n_raw, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16)
+                        n_host_cache[nk] = n_host
+                    if use_rm:
+                        r_buf_bf16[:, :, :3].copy_(r_tmp)
+                        r_host = ttnn.from_torch(r_buf_bf16, layout=ttnn.ROW_MAJOR_LAYOUT, dtype=ttnn.bfloat16)
+                        r_input = r_buf_f32
+                    else:
+                        r_buf_f32[:, :, :3].copy_(r_tmp)
+                        r_input = r_buf_f32
+                        r_host = ttnn.from_torch(r_buf_f32, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16)
+                else:
+                    r_buf_f32[:, :, :3].copy_(r_tmp)
+                    r_input = r_buf_f32
+                r_update = self._step(n_raw, r_input, after_submit=after, n_host=n_host, r_host=r_host)
+                inv_s2t2 = 1.0 / (sigma2 + t2)
+                c_skip = sigma2 * inv_s2t2
+                c_out = (sigma * t_val) / denom
+                return torch.add(x_noisy * c_skip, r_update, alpha=c_out)
             t = torch.as_tensor(t_hat, dtype=torch.float32).reshape(-1)
             if t.numel() == 1:
                 t = t.expand(x_noisy.shape[0])
             t_noise = 0.25 * torch.log((t / sigma).clamp(min=1e-20))
             n_raw = torch.cos(2.0 * math.pi * (t_noise[:, None] * self._fw[None, :] + self._fb[None, :])).float()
-            denom = torch.sqrt(t * t + sigma * sigma)
+            denom = torch.sqrt(t * t + sigma2)
             r_noisy = x_noisy / denom[:, None, None]
             r_input = torch.cat([r_noisy, torch.zeros_like(r_noisy)], dim=-1)
-            r_update = self._step(n_raw, r_input.float())
-            sigma2, t2 = sigma * sigma, t * t
+            r_update = self._step(n_raw, r_input.float(), after_submit=after)
+            t2 = t * t
             out = (sigma2 / (sigma2 + t2))[:, None, None] * x_noisy
             return out + ((sigma * t) / torch.sqrt(sigma2 + t2))[:, None, None] * r_update
+
+        denoise._supports_overlap = True
+        denoise._after_submit = None
 
         try:
             coords = sample_structure(denoise, Na, ref_mask_b, steps=steps,
