@@ -666,13 +666,17 @@ class DiffusionTransformerModel(Module):
     def __init__(self, num_heads: int, num_blocks: int, state_dict: Weights, compute_kernel_config,
                  accurate_softmax: bool = False):
         super().__init__(state_dict, compute_kernel_config)
+        ck_attn = (_with_fidelity(compute_kernel_config, "lofi")
+                   if (lever("ef2_dit_attn_lofi") and lofi_allowed()) else compute_kernel_config)
+        ck_trans = (_with_fidelity(compute_kernel_config, "lofi")
+                    if (lever("ef2_dit_trans_lofi") and lofi_allowed()) else compute_kernel_config)
         self.attn = [
-            AttentionPairBias(num_heads, self.scope(f"attn_blocks.{i}"), compute_kernel_config,
+            AttentionPairBias(num_heads, self.scope(f"attn_blocks.{i}"), ck_attn,
                               accurate_softmax=accurate_softmax)
             for i in range(num_blocks)
         ]
         self.trans = [
-            ConditionedTransitionBlock(self.scope(f"transition_blocks.{i}"), compute_kernel_config)
+            ConditionedTransitionBlock(self.scope(f"transition_blocks.{i}"), ck_trans)
             for i in range(num_blocks)
         ]
         self._shoist_w = None
@@ -1178,8 +1182,12 @@ def _rope_mm(x, cos, sin):
         r[h:, :h] = -torch.eye(h)
         r[:h, h:] = torch.eye(h)
         _ROT_HALF[key] = ttnn.from_torch(r, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev)
-    ck = ttnn.WormholeComputeKernelConfig(math_fidelity=ttnn.MathFidelity.HiFi3, math_approx_mode=False,
-                                          fp32_dest_acc_en=True, packer_l1_acc=False)
+    if lever("ef2_rope_lofi") and lofi_allowed():
+        ck = ttnn.WormholeComputeKernelConfig(math_fidelity=ttnn.MathFidelity.LoFi, math_approx_mode=False,
+                                              fp32_dest_acc_en=False, packer_l1_acc=False)
+    else:
+        ck = ttnn.WormholeComputeKernelConfig(math_fidelity=ttnn.MathFidelity.HiFi3, math_approx_mode=False,
+                                              fp32_dest_acc_en=True, packer_l1_acc=False)
     rot = ttnn.matmul(x, _ROT_HALF[key], compute_kernel_config=ck)
     out = ttnn.add(ttnn.multiply(x, cos), ttnn.multiply(rot, sin))
     ttnn.deallocate(rot)
@@ -1245,10 +1253,25 @@ class SWAAtomBlock(Module):
         self._mod = None       # cached adaLN modulation chunks (see __call__)
         self._mod_src = None   # identity of the conditioning c_l they were built from
         self._mod_pre1 = False
+        self._w12_cache = {}
+
+    def _mmgate_w(self, group: int):
+        w = self._w12_cache.get(group)
+        if w is None:
+            sw = self.weights["ffn.w_up.weight"].float()
+            h = sw.shape[0] // 2
+            w12 = _mm_gate.interleave(sw[:h].t(), sw[h:].t(), group)
+            wd = ttnn.bfloat8_b if lever("dit_w8") else _DTYPE
+            w = ttnn.from_torch(w12.contiguous(), dtype=wd, layout=ttnn.TILE_LAYOUT, device=self.device)
+            self._w12_cache[group] = w
+        return w
 
     def _modulate(self, x, scale, shift, pre1: bool = False):
         if pre1 and lever("ef2_atom_rms_adaln"):
-            out = _rms_adaln.rms_adaln(x, scale, shift, pre_sigmoid=True)
+            mc = (ttnn.L1_MEMORY_CONFIG if (lever("ef2_swa_mmgate") and not is_wormhole()
+                                            and _l1_fits(_padded_bytes(x.shape, 2), 4.0, _DIT_L1_RESERVE))
+                  else None)
+            out = _rms_adaln.rms_adaln(x, scale, shift, pre_sigmoid=True, memory_config=mc)
             if out is not None:
                 return out
         ck = self.compute_kernel_config
@@ -1284,11 +1307,26 @@ class SWAAtomBlock(Module):
         ttnn.deallocate(attn_out)
 
         ffn_in = self._modulate(x, cf, sf, pre1=want_pre1)
-        if df and gate(ATOM_FFN_SPLIT, "ef2_atom_ffn_split"):
+        gated = None
+        if lever("ef2_swa_mmgate"):
+            gs = ffn_in.device().compute_with_storage_grid_size()
+            grid = (int(gs.x), int(gs.y))
+            cfg = _mm_gate.config(ffn_in, int(self.ffn_up.shape[-1]), int(ffn_in.padded_shape[-1]) // 32, grid, False)
+            if cfg is not None:
+                try:
+                    gated = _mm_gate.gated(ffn_in, self._mmgate_w(cfg[2] // 2 * 32), cfg, ck, grid, out_dtype=_DTYPE)
+                except RuntimeError:
+                    gated = None
+        if gated is not None:
+            ttnn.deallocate(ffn_in)
+            ffn_out = lin(gated, self.ffn_down)
+            ttnn.deallocate(gated)
+        elif df and gate(ATOM_FFN_SPLIT, "ef2_atom_ffn_split"):
             h1 = lin(ffn_in, self.ffn_up_ab[0], activation="silu")
             h2 = lin(ffn_in, self.ffn_up_ab[1])
             ttnn.deallocate(ffn_in)
             ffn_out = lin(ttnn.multiply(h1, h2), self.ffn_down)
+            ttnn.deallocate(h1); ttnn.deallocate(h2)
         else:
             if gate(ATOM_FFN_SPLIT, "ef2_atom_ffn_split"):
                 h1, h2 = (lin(ffn_in, w) for w in self.ffn_up_ab)
@@ -1296,7 +1334,7 @@ class SWAAtomBlock(Module):
                 h1, h2 = ttnn.chunk(lin(ffn_in, self.ffn_up), 2, dim=-1)
             ttnn.deallocate(ffn_in)
             ffn_out = lin(ttnn.multiply(ttnn.silu(h1), h2), self.ffn_down)
-        ttnn.deallocate(h1); ttnn.deallocate(h2)
+            ttnn.deallocate(h1); ttnn.deallocate(h2)
         x = ttnn.addcmul(x, gf, ffn_out, value=1.0) if df else ttnn.add(x, ttnn.multiply(gf, ffn_out))
         ttnn.deallocate(ffn_out)
         return x
@@ -1403,11 +1441,21 @@ class AtomDecoder(Module):
         self.out_w = self.torch_to_tt("output_linear.weight")
         self.transformer = SWAAtomTransformerModel(n_heads, n_blocks, self.scope("atom_transformer"), compute_kernel_config)
 
-    def __call__(self, a, q_skip, c_skip, cos, sin, band, gather_g, valid=None):
+    def __call__(self, a, q_skip, c_skip, cos, sin, band, gather_g, valid=None, tok_idx_u32=None):
         ck = self.compute_kernel_config
         lin = self._lin
         a_to_q = lin(a, self.t2a_w)  # [B,L,d_atom]
-        a_to_q = ttnn.matmul(gather_g, a_to_q, compute_kernel_config=ck, dtype=_DTYPE, core_grid=CORE_GRID_MAIN)  # [B,N,d_atom]
+        if lever("ef2_atom_gather_emb") and tok_idx_u32 is not None and int(a_to_q.shape[0]) == 1:
+            L_t, D_a = int(a_to_q.shape[1]), int(a_to_q.shape[2])
+            w_rm = ttnn.reshape(ttnn.to_layout(a_to_q, ttnn.ROW_MAJOR_LAYOUT), (L_t, D_a))
+            ttnn.deallocate(a_to_q)
+            emb = ttnn.embedding(tok_idx_u32, w_rm, layout=ttnn.TILE_LAYOUT)
+            ttnn.deallocate(w_rm)
+            a_to_q = ttnn.multiply(emb, valid) if valid is not None else emb
+            if valid is not None:
+                ttnn.deallocate(emb)
+        else:
+            a_to_q = ttnn.matmul(gather_g, a_to_q, compute_kernel_config=ck, dtype=_DTYPE, core_grid=CORE_GRID_MAIN)  # [B,N,d_atom]
         q = ttnn.add(q_skip, a_to_q)
         q = self.transformer(q, c_skip, cos, sin, band, valid)
         q = ttnn.layer_norm(q, weight=self.norm_w, bias=self.norm_b, epsilon=1e-5, compute_kernel_config=ck)
@@ -1420,9 +1468,10 @@ class DiffusionModuleModel(Module):
         ck = compute_kernel_config
         ck_dit = (_with_fidelity(ck, "lofi") if (lever("dit_lofi") and lofi_allowed())
                   else (_with_fidelity(ck, "hifi2") if lever("dit_hifi2") else ck))
+        ck_atom = _with_fidelity(ck_dit, "lofi") if (lever("ef2_atom_lofi") and lofi_allowed()) else ck_dit
         self.conditioning = DiffusionConditioningModel(self.scope("conditioning"), ck)
-        self.atom_encoder = AtomEncoder(4, 3, self.scope("atom_encoder"), ck_dit)
-        self.atom_decoder = AtomDecoder(4, 3, self.scope("atom_decoder"), ck_dit)
+        self.atom_encoder = AtomEncoder(4, 3, self.scope("atom_encoder"), ck_atom)
+        self.atom_decoder = AtomDecoder(4, 3, self.scope("atom_decoder"), ck_atom)
         self.token_transformer = DiffusionTransformerModel(
             16, 12, self.scope("token_transformer"), ck_dit,
             accurate_softmax=accurate_softmax_site("esmfold2.token_transformer"))
@@ -1432,15 +1481,11 @@ class DiffusionModuleModel(Module):
         self.token_norm_w = self.torch_to_tt("token_norm.weight")
         self.token_norm_b = self.torch_to_tt("token_norm.bias")
 
-    def _denoise(self, s, z, atom_feats, r_input, cos, sin, band, scatter_m, gather_g, valid, key_mask=None):
-        # atom_l1: the step's linears write L1 where the output fits (placement only, the same bits). The DiT's
-        # short-K and 512-row projections wait on their interleaved DRAM write: on a Galaxy chip at 1000 MHz
-        # [4128, 128] x [128, 256] reads 59.9 us with a DRAM output and 30.5 us with an L1 one, [512, 768] x
-        # [768, 3072] 103.2 vs 70.1 us, rel_l2 vs float64 equal (wdy).
+    def _denoise(self, s, z, atom_feats, r_input, cos, sin, band, scatter_m, gather_g, valid, key_mask=None, tok_idx_u32=None):
         with atom_l1_linears():
-            return self._denoise_step(s, z, atom_feats, r_input, cos, sin, band, scatter_m, gather_g, valid, key_mask)
+            return self._denoise_step(s, z, atom_feats, r_input, cos, sin, band, scatter_m, gather_g, valid, key_mask, tok_idx_u32)
 
-    def _denoise_step(self, s, z, atom_feats, r_input, cos, sin, band, scatter_m, gather_g, valid, key_mask):
+    def _denoise_step(self, s, z, atom_feats, r_input, cos, sin, band, scatter_m, gather_g, valid, key_mask, tok_idx_u32=None):
         ck = self.compute_kernel_config
         lin = self._lin
         a, q_skip, c_skip = self.atom_encoder(atom_feats, cos, sin, band, scatter_m, r_input=r_input, valid=valid)
@@ -1448,7 +1493,7 @@ class DiffusionModuleModel(Module):
         a = ttnn.add(a, lin(s_step, self.s_to_token_w))
         a = self.token_transformer(a, s, z, key_mask)
         a = ttnn.layer_norm(a, weight=self.token_norm_w, bias=self.token_norm_b, epsilon=1e-5, compute_kernel_config=ck)
-        return self.atom_decoder(a, q_skip, c_skip, cos, sin, band, gather_g, valid=valid)
+        return self.atom_decoder(a, q_skip, c_skip, cos, sin, band, gather_g, valid=valid, tok_idx_u32=tok_idx_u32)
 
     def __call__(self, s_inputs, z_trunk, relpos, n_raw, atom_feats, r_input,
                  cos, sin, band, scatter_m, gather_g, valid=None):
@@ -1462,10 +1507,11 @@ class DiffusionModuleModel(Module):
     # re-transferring z_trunk/relpos (~L²·256) and re-computing the pair
     # conditioning at every one of the ~20 sampling steps. ---
     def prepare(self, s_inputs, z_trunk, relpos, atom_feats, cos, sin, band,
-                scatter_m, gather_g, valid=None, key_mask=None):
+                scatter_m, gather_g, valid=None, key_mask=None, tok_idx_u32=None):
         self._ctx = dict(
             s_inputs=s_inputs, atom_feats=atom_feats, cos=cos, sin=sin, band=band,
             scatter_m=scatter_m, gather_g=gather_g, valid=valid, key_mask=key_mask,
+            tok_idx_u32=tok_idx_u32,
             z=self.conditioning.cond_pair(z_trunk, relpos),  # cached pair conditioning
         )
         ttnn.deallocate(z_trunk); ttnn.deallocate(relpos)
@@ -1474,7 +1520,7 @@ class DiffusionModuleModel(Module):
         c = self._ctx
         s = self.conditioning.cond_single(c["s_inputs"], n_raw)
         out = self._denoise(s, c["z"], c["atom_feats"], r_input, c["cos"], c["sin"],
-                            c["band"], c["scatter_m"], c["gather_g"], c["valid"], c["key_mask"])
+                            c["band"], c["scatter_m"], c["gather_g"], c["valid"], c["key_mask"], c.get("tok_idx_u32"))
         ttnn.deallocate(s)
         return out
 
@@ -2466,9 +2512,12 @@ class StructureHead(TorchWrapper):
             key_mask = torch.zeros(1, 1, 1, L)
             key_mask[..., n_real:] = _SDPA32_PAD_MASK
             key_mask = ft(key_mask)
+        tok_idx_u32 = (ttnn.from_torch(tok_idx[0:1].to(torch.int32).contiguous(),
+                                       layout=ttnn.ROW_MAJOR_LAYOUT, device=self.tt_device, dtype=ttnn.uint32)
+                       if lever("ef2_atom_gather_emb") else None)
         dmm.prepare(ft(s_inputs), z_trunk if isinstance(z_trunk, ttnn.Tensor) else ft(z_trunk), relpos, ft(atom_feats.float()),
                     ft(cos.float()), ft(sin.float()), band,
-                    ft(scatter_m.float()), ft(gather_g.float()), ft(valid), key_mask)
+                    ft(scatter_m.float()), ft(gather_g.float()), ft(valid), key_mask, tok_idx_u32)
         self._base, self._ref_mask, self._n_atoms, self._n_atoms_pad = dmm._ctx, ref_mask_orig, N, Na
 
     def draw(self, steps=14, seed=0, multiplicity=1):
@@ -2547,6 +2596,13 @@ class StructureHead(TorchWrapper):
                 res = self._to_torch(out)
                 ttnn.deallocate(out)
                 return res
+        if tr.get("rm"):
+            host_rm = lambda x: ttnn.from_torch(x.to(torch.bfloat16).contiguous(), layout=ttnn.ROW_MAJOR_LAYOUT, dtype=ttnn.bfloat16)
+            ttnn.copy_host_to_device_tensor(host_rm(n_raw), tr["n"])
+            ttnn.copy_host_to_device_tensor(host_rm(r_input), tr["r"])
+            ttnn.execute_trace(self.tt_device, tr["tid"], cq_id=0, blocking=False)
+            DIFFUSION_TRACE_STATS[0] += 1
+            return ttnn.to_torch(tr["out"]).float()
         host = lambda x: ttnn.from_torch(x, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16)
         ttnn.copy_host_to_device_tensor(host(n_raw), tr["n"])
         ttnn.copy_host_to_device_tensor(host(r_input), tr["r"])
@@ -2560,17 +2616,31 @@ class StructureHead(TorchWrapper):
         if getattr(self, "_trace_failed", False):
             return None
         dev = self.tt_device
-        n_t, r_t = self._from_torch(n_raw), self._from_torch(r_input)
+        use_rm = lever("ef2_step_rm")
+        if use_rm:
+            n_t = ttnn.from_torch(n_raw.to(torch.bfloat16).contiguous(), layout=ttnn.ROW_MAJOR_LAYOUT, dtype=ttnn.bfloat16, device=dev)
+            r_t = ttnn.from_torch(r_input.to(torch.bfloat16).contiguous(), layout=ttnn.ROW_MAJOR_LAYOUT, dtype=ttnn.bfloat16, device=dev)
+            def _fn():
+                nt = ttnn.to_layout(n_t, ttnn.TILE_LAYOUT)
+                rt = ttnn.to_layout(r_t, ttnn.TILE_LAYOUT)
+                ot = self.module.step(nt, rt)
+                ttnn.deallocate(nt); ttnn.deallocate(rt)
+                orm = ttnn.to_layout(ot, ttnn.ROW_MAJOR_LAYOUT)
+                ttnn.deallocate(ot)
+                return orm
+        else:
+            n_t, r_t = self._from_torch(n_raw), self._from_torch(r_input)
+            _fn = lambda: self.module.step(n_t, r_t)
         ttnn.synchronize_device(dev)
         try:
-            tid, out = capture_trace(dev, lambda: self.module.step(n_t, r_t))
+            tid, out = capture_trace(dev, _fn)
         except Exception as e:
             print(f"  [esmfold2 diffusion] trace capture failed, steps run eagerly: {e}")
             ttnn.deallocate(n_t)
             ttnn.deallocate(r_t)
             self._trace_failed = True
             return None
-        self._trace = {"tid": tid, "n": n_t, "r": r_t, "out": out, "key": key}
+        self._trace = {"tid": tid, "n": n_t, "r": r_t, "out": out, "key": key, "rm": use_rm}
         return self._trace
 
     def _release_trace(self):

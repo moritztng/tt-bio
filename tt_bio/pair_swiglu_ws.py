@@ -71,6 +71,9 @@ def _ln_budget(t1=False) -> int:
 # 20.95 -> 20.05 ms at 640 tokens, 6.18 -> 5.26 ms at 320, 1000 MHz). False forces the per-core read, for A/B.
 WEIGHTS_MCAST = True
 WFL = True  # writer uses noc_async_writes_flushed() per row + one final barrier (bit-exact)
+WS_LN_BLK = 1
+WS_LN_FAST = False
+WS_ACT8 = False
 WS_OPT = True  # BH I/O + scheduling opts (nostall/stagger/merge_rd/rd_pace); False for A/B
 
 
@@ -417,6 +420,14 @@ def pair_swiglu(x, w12, w3, fidelity=ttnn.MathFidelity.HiFi4, defines=(), silu_p
         defines = tuple(defines) + (("WS_RES32", "1"), ("WS_GRES", "1"), ("WS_GRES_ROWS", str(rows_g)))
     elif resid_src is None and _res_x(x, ln, resid, resid2):
         defines = tuple(defines) + (("WS_RES_X", "1"),)
+    if ln is not None:
+        kt = int(x.padded_shape[-1]) // 32
+        if WS_LN_BLK > 1:
+            defines = tuple(defines) + (("LN_BLK", str(min(WS_LN_BLK, kt))),)
+        if WS_LN_FAST:
+            defines = tuple(defines) + (("LN_FAST_VAR", "1"), ("LN_FAST_MEAN", "1"))
+    if WS_ACT8:
+        defines = tuple(defines) + (("WS_ACT8", "1"),)
     return _run(x, w12, w3, fidelity, defines, silu_poly, ln, resid, resid2=resid2, rows=rows, resid_src=resid_src,
                 gres=gres)
 

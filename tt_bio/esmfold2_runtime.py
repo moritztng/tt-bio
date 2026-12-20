@@ -956,6 +956,7 @@ def set_device_injection(on: bool) -> None:
 # The resident trunk's pair-sized transfers (z, the injection, its base, the trunk output) tilize on the chip
 # (tenstorrent.upload / download, bit for bit the host permutation). Off = host tilize in ttnn.from_torch.
 DEVICE_UPLOAD = True
+EF2_INJECT_FUSE = False
 _DEV_PAIR_STATE = env_flag("TT_BIO_ESMFOLD2_DEV_PAIR_STATE", None)
 DEV_PAIR_STATE_STATS = [0, 0]  # [on-device rand+erfinv, host draw+upload]
 _DEV_LM_DROPOUT = env_flag("TT_BIO_ESMFOLD2_DEV_LM_DROPOUT", None)
@@ -1334,8 +1335,27 @@ def _install_resident_trunk_loop(model):
             # zeroes it; the slice and pad it replaces compiled for every length.
             return ttnn.multiply_(out, real4) if pad else out
 
+        from . import pair_inject as _pair_inject
         for _step in range(total_steps):
             E.report_progress("trunk", _step, total_steps)
+            if on_dev and not pad and EF2_INJECT_FUSE:
+                b = base if base is not None else msa_base(msa_loops[min(_step, len(msa_loops) - 1)])
+                x = _draw_lm_x()
+                refined = _trunk_on_device(self.lm_encoder.m, x, to_host=False)
+                if not _aliases(refined, x.t):
+                    ttnn.deallocate(x.t)
+                if zt is None:
+                    zt = up(zt_cast.result())
+                    zt_pool.shutdown(wait=False)
+                znew = _pair_inject.fused_inject(b, refined, ln_w, ln_b, b_t, at, zt, ck, eps=norm.eps)
+                ttnn.deallocate(refined)
+                if b is not base:
+                    ttnn.deallocate(b)
+                if znew is not None:
+                    INJECTION_STATS[0] += 1
+                    zt = ftw.module(znew, mask)
+                    continue
+                raise RuntimeError("pair_inject.fused_inject declined unexpectedly")
             if on_dev:
                 ipt = inject_dev(_step)
                 INJECTION_STATS[0] += 1
@@ -2118,18 +2138,69 @@ def fold_levers(fast: bool) -> str:
     return levers + _LM_STOCK + spec
 
 
+BH_KNOB_SKIPS: list[str] = []
+_BH_KNOBS = (
+    ("trimul_tail", "T2_ROT_CM", True),
+    ("trimul_tail", "T2_LN_BLK", 4),
+    ("trimul_tail", "T2_LN_FAST", True),
+    ("trimul_tail", "T2_HIFI2", True),
+    ("trimul_tail", "T1_LN_BLK", 4),
+    ("trimul_tail", "T1_LN_FAST", True),
+    ("trimul_tail", "T1_HIFI2", True),
+    ("trimul_tail", "T1_LN_FUSED", 0),
+    ("trimul_tail", "T2_STAGE_DBL", True),
+    ("trimul_tail", "T2_WOVERLAP", True),
+    ("trimul_tail", "T2_RD_GZ", 0),
+    ("bmm_res", "DRAM_TAIL_SPLIT", 4),
+    ("pair_swiglu_ws", "WS_LN_BLK", 4),
+    ("pair_swiglu_ws", "WS_LN_FAST", True),
+    ("esmfold2", "EF2_DIFF_FUSE", True),
+    ("esmfold2_runtime", "EF2_INJECT_FUSE", True),
+)
+
+
+@contextlib.contextmanager
+def _bh_knob_scope():
+    import importlib
+    from tt_bio.tenstorrent import lever
+
+    skip = set() if lever("trimul_t2_psig") else {("trimul_tail", "T2_LN_FAST")}
+    BH_KNOB_SKIPS.clear()
+    saved = []
+    for mod_name, attr, value in _BH_KNOBS:
+        if (mod_name, attr) in skip:
+            continue
+        try:
+            mod = importlib.import_module(f"tt_bio.{mod_name}")
+        except ImportError:
+            BH_KNOB_SKIPS.append(f"{mod_name}.{attr}:no-module")
+            continue
+        if not hasattr(mod, attr):
+            BH_KNOB_SKIPS.append(f"{mod_name}.{attr}:no-attr")
+            continue
+        saved.append((mod, attr, getattr(mod, attr)))
+        setattr(mod, attr, value)
+    try:
+        yield
+    finally:
+        for mod, attr, prev in reversed(saved):
+            setattr(mod, attr, prev)
+
+
 def fold_scope(fast: bool):
-    """The context ESMFold2 builds and folds in: `lever_scope(fold_levers(fast))`, the older bfp8 `_FAST_MODE` off,
-    on both archs. Wormhole used to keep `_FAST_MODE` (LEVERS_NORMAL + transition_ws) after the Blackhole path's
-    --fast threw a circular-buffer clash at 546-559 tokens (program 217); that clash no longer reproduces (552 folds
-    clean, 2026-10-13). On a Wormhole Galaxy chip at 1000 MHz the Blackhole path folds 512 aa in 43.4 s vs 69.6 s
-    (ESMFold2) and 30.5 vs 46.9 s (ESMFold2-Fast). Graded against the old path, 11 complexes x 4 seeds, fast and
-    normal bar: ESMFold2-Fast CA-lDDT +0.0003 [-0.0010, +0.0023], pLDDT -0.002, top-pose median 1.08 A vs 1.36 A
-    seed floor, docking 24/44 both. ESMFold2: CA-lDDT +0.0034 [+0.0004, +0.0078], pLDDT +0.0005, top-pose median
-    0.82 A vs 1.71 A seed floor, docking 30 -> 33 of 44. Both models fold clean at 768, 1088 and 1536 tokens on the
-    Blackhole path, 24-33 % faster than the old one at each size."""
+    """The context ESMFold2 builds and folds in: `lever_scope(fold_levers(fast))` (+ `_bh_knob_scope` when
+    `ef2_bh_knobs` is armed)."""
     from tt_bio import tenstorrent
-    return tenstorrent.lever_scope(fold_levers(fast))
+
+    @contextlib.contextmanager
+    def scope():
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(tenstorrent.lever_scope(fold_levers(fast)))
+            if tenstorrent.lever("ef2_bh_knobs"):
+                stack.enter_context(_bh_knob_scope())
+            yield
+
+    return scope()
 
 
 def fold_complex(model, chains, *, num_loops=3, num_sampling_steps=20,
