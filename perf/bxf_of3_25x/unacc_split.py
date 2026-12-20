@@ -107,7 +107,7 @@ def main():
     model.sampler.rollout_many = _P(model.sampler.rollout_many, "rollout_many")
     model._confidence = _P(model._confidence, "confidence")
     of3f.build_dm_device_aux = _P(of3f.build_dm_device_aux, "build_dm_device_aux")
-    of3sd.pad_dim = _P(of3sd.pad_dim, "pad_dim", sync=True, gap=True)
+    of3sd.pad_dim = _P(of3sd.pad_dim, "pad_dim", sync=False, gap=False)
     ta.token_pad_masks_tt = _P(ta.token_pad_masks_tt, "token_pad_masks_tt", sync=False, gap=False)
     of3f._disorder_score_fast = _P(of3f._disorder_score_fast, "disorder_score_fast", sync=False, gap=False)
     model.sampler.pack_rollout_many_steps = _P(
@@ -150,7 +150,7 @@ def main():
         tot_ms = (time.perf_counter() - t0) * 1000.0
     active[0] = False
 
-    top_keys = ("input_glue", "trunk", "dc_pair", "pad_dim", "build_dm_device_aux",
+    top_keys = ("input_glue", "trunk", "dc_pair", "build_dm_device_aux",
                 "dm_invariants", "rollout_many", "confidence")
     top_sum = sum(acc[k] for k in top_keys)
     print(f"=== UNACC SPLIT B={B} TOTAL: {tot_ms:.1f} ms batch ({tot_ms/B:.1f} ms/fold) clk={clk.summary()} ===", flush=True)
