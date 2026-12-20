@@ -6,6 +6,16 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
 ## [Unreleased]
 
 ### Added
+- **Opt-in fused token-track block levers for RFD4** (`TT_BIO_LEVERS=+tok_out_mm_gres,+tok_adaln_node_norm,+tok_fc_mm_gate`,
+  off by default). Merges gated-residual epilogues into the attention and transition output matmuls, folds the
+  attention `node_norm` into the preceding adaLN program, and runs the transition's first matmul and SwiGLU gate
+  in one pairwise `mm_gate` program (10,080 fewer launches per 180-pass call). On `qb1` at 128 tokens batch 128
+  (`l64`, same-card ABBA against `TT_BIO_TOK_MIN_MM_BH=1`), wall throughput rises from 1.07309 to 1.10229
+  designs/s (+2.72%, clock-scaled `design_s` at 1350 MHz +2.97%, AICLK 1325-1337 MHz median), and both 64-design
+  binder grades at 128 batch 16 pass (against `ship`: Rg KS p=0.5518, delta +0.0050 A; against `keepacc`:
+  p=0.5462, delta +0.0095 A; zero non-finite coords). On Wormhole at 336 tokens batch 4 (1000 MHz, two-pair ABBA
+  on top of `tok_mm_wide`), designs drop from 14.7955 to 14.6456 s/design (-0.1499 s/design, 1.0102x).
+  ([details](docs/tuning-flags.md#tt_bio_levers)).
 - **An opt-in wider matmul block for RFD4's token track on Wormhole** (`TT_BIO_LEVERS=+tok_mm_wide`, off by
   default). The combined q/k/v/gate projection and the first feed-forward matmul read their rows and columns
   from DRAM per block, so a wider block moves 55 MB a call instead of 93 MB even though it leaves cores idle.
