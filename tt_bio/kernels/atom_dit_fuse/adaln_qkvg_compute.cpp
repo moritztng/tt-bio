@@ -32,6 +32,7 @@ constexpr uint32_t cb_sh = tt::CBIndex::c_4;
 constexpr uint32_t cb_sck = tt::CBIndex::c_5;
 constexpr uint32_t cb_shk = tt::CBIndex::c_6;
 constexpr uint32_t cb_bink = tt::CBIndex::c_27;
+constexpr uint32_t cb_xck = tt::CBIndex::c_28;
 #endif
 constexpr uint32_t cb_scaler = tt::CBIndex::c_10;
 constexpr uint32_t cb_eps = tt::CBIndex::c_11;
@@ -78,6 +79,13 @@ void kernel_main() {
 #endif
         cb_pop_front(cb_sc, KT);
 
+#if defined(DUAL_ADALN) && DUAL_ADALN
+        // Run both MUL stages before either add+round_bf16 (avoids SFPU/reconfig state clash on even rows).
+        cb_wait_front(cb_sck, KT);
+        ln_prologue::stage<LnCbs, ln_prologue::MUL, 4>(cb_tmp, cb_sck, cb_xck);
+        cb_pop_front(cb_tmp, KT);
+        cb_pop_front(cb_sck, KT);
+
         cb_wait_front(cb_xc, KT);
         cb_wait_front(cb_sh, KT);
         reconfig_data_format(cb_xc, cb_sh);
@@ -97,22 +105,15 @@ void kernel_main() {
         cb_pop_front(cb_xc, KT);
         cb_pop_front(cb_sh, KT);
 
-#if defined(DUAL_ADALN) && DUAL_ADALN
-        // Build K/V modulated input BEFORE switching FPU/unpack/pack into matmul mode.
-        cb_wait_front(cb_sck, KT);
-        ln_prologue::stage<LnCbs, ln_prologue::MUL, 4>(cb_tmp, cb_sck, cb_xc);
-        cb_pop_front(cb_tmp, KT);
-        cb_pop_front(cb_sck, KT);
-
-        cb_wait_front(cb_xc, KT);
+        cb_wait_front(cb_xck, KT);
         cb_wait_front(cb_shk, KT);
-        reconfig_data_format(cb_xc, cb_shk);
+        reconfig_data_format(cb_xck, cb_shk);
         pack_reconfig_data_format(cb_bink);
-        add_tiles_init(cb_xc, cb_shk);
+        add_tiles_init(cb_xck, cb_shk);
         cb_reserve_back(cb_bink, KT);
         tile_regs_acquire();
         for (uint32_t c = 0; c < KT; ++c) {
-            add_tiles(cb_xc, cb_shk, c, c, c);
+            add_tiles(cb_xck, cb_shk, c, c, c);
             round_bf16_rne_tile(c);
         }
         tile_regs_commit();
@@ -120,8 +121,27 @@ void kernel_main() {
         for (uint32_t c = 0; c < KT; ++c) pack_tile(c, cb_bink);
         tile_regs_release();
         cb_push_back(cb_bink, KT);
-        cb_pop_front(cb_xc, KT);
+        cb_pop_front(cb_xck, KT);
         cb_pop_front(cb_shk, KT);
+#else
+        cb_wait_front(cb_xc, KT);
+        cb_wait_front(cb_sh, KT);
+        reconfig_data_format(cb_xc, cb_sh);
+        pack_reconfig_data_format(cb_bin);
+        add_tiles_init(cb_xc, cb_sh);
+        cb_reserve_back(cb_bin, KT);
+        tile_regs_acquire();
+        for (uint32_t c = 0; c < KT; ++c) {
+            add_tiles(cb_xc, cb_sh, c, c, c);
+            round_bf16_rne_tile(c);
+        }
+        tile_regs_commit();
+        tile_regs_wait();
+        for (uint32_t c = 0; c < KT; ++c) pack_tile(c, cb_bin);
+        tile_regs_release();
+        cb_push_back(cb_bin, KT);
+        cb_pop_front(cb_xc, KT);
+        cb_pop_front(cb_sh, KT);
 #endif
 
         if (r == 0) {

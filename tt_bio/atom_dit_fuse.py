@@ -76,7 +76,7 @@ def _build_qkvg(a, sc, sh, w_qkvg, qb_rep, qkv_out, g_out, B: int, K: int, D: in
         cb(2, 2 * kt),
         cb(3, kt if sc_k is not None else 2 * kt),
         cb(4, kt if sc_k is not None else 2 * kt),
-    ] + ([cb(5, kt), cb(6, kt), cb(27, kt)] if sc_k is not None else []) + [
+    ] + ([cb(5, kt), cb(6, kt), cb(27, kt), cb(28, kt, fp32=True)] if sc_k is not None else []) + [
         cb(10, 1),
         cb(11, 1, fp32=True),
         cb(12, 1, fp32=True),
