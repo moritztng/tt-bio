@@ -40,11 +40,9 @@ void kernel_main() {
 
     const auto oz = TensorAccessor(out_args, out_addr);
 
-    auto do_relayout_half = [&]() {
+    auto do_relayout_half = [&](uint32_t out) {
         cb_wait_front(cb_O, TILES);
         const uint32_t base = get_read_ptr(cb_O);
-        cb_reserve_back(cb_Y, TILES);
-        const uint32_t out = get_write_ptr(cb_Y);
 
         cb_reserve_back(cb_sync, 1);
         volatile tt_l1_ptr uint32_t* msg = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_sync));
@@ -76,7 +74,6 @@ void kernel_main() {
         cb_wait_front(cb_done, 1);
         cb_pop_front(cb_done, 1);
 
-        cb_push_back(cb_Y, TILES);
         cb_pop_front(cb_O, TILES);
     };
 
@@ -89,7 +86,9 @@ void kernel_main() {
 
         if constexpr (W_RESIDENT) {
             for (uint32_t ib = 0; ib < ib_cnt; ++ib) {
-                do_relayout_half();
+                cb_reserve_back(cb_Y, TILES);
+                do_relayout_half(get_write_ptr(cb_Y));
+                cb_push_back(cb_Y, TILES);
                 const uint32_t page_base = ((i_start + ib) * JT + jt) * KT;
                 cb_wait_front(cb_out, KT);
                 uint32_t src = get_read_ptr(cb_out);
@@ -100,8 +99,14 @@ void kernel_main() {
                 cb_pop_front(cb_out, KT);
             }
         } else {
-            for (uint32_t ib = 0; ib < ib_cnt; ++ib) {
-                do_relayout_half();
+            if (ib_cnt > 0) {
+                constexpr uint32_t Y_SLOT = IB * TILES;
+                cb_reserve_back(cb_Y, Y_SLOT);
+                const uint32_t y_base = get_write_ptr(cb_Y);
+                for (uint32_t ib = 0; ib < ib_cnt; ++ib) {
+                    do_relayout_half(y_base + ib * TILES * TILE_BYTES);
+                }
+                cb_push_back(cb_Y, Y_SLOT);
             }
             for (uint32_t k0 = 0; k0 < KT; k0 += KB) {
                 const uint32_t ck = (k0 + KB <= KT) ? KB : (KT - k0);

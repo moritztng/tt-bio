@@ -187,7 +187,7 @@ void kernel_main() {
                     cb_push_back(cb_O, 32);
                 }
                 cb_pop_front(cb_O_acc, O_ACC_SLOT);
-                cb_wait_front(cb_Y, ib_cnt * 32);
+                cb_wait_front(cb_Y, IB * 32);
                 reconfig_data_format(cb_Y, cb_w);
                 pack_reconfig_data_format(cb_out);
             }
@@ -238,7 +238,7 @@ void kernel_main() {
             }
 
             if (ib_cnt > 0) {
-                cb_pop_front(cb_Y, ib_cnt * 32);
+                cb_pop_front(cb_Y, IB * 32);
             }
         }
     }
