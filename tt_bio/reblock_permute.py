@@ -713,6 +713,26 @@ _PBPK = None
 STATS_PBPK = [0]
 
 
+_TT_MOD = None
+_PK_MOD = None
+
+
+def _tt_mod():
+    global _TT_MOD
+    if _TT_MOD is None:
+        from . import tenstorrent as tt
+        _TT_MOD = tt
+    return _TT_MOD
+
+
+def _pk_mod():
+    global _PK_MOD
+    if _PK_MOD is None:
+        from . import permute_back_pk as pk
+        _PK_MOD = pk
+    return _PK_MOD
+
+
 def _pbpk():
     global _PBPK
     if _PBPK is None:
@@ -742,12 +762,11 @@ def reblock_permute_back(x, memory_config=None, device=None, out=None, c_off=0):
         C, c_off, [int(d) for d in out.shape])
     if _pbpk() and (x.memory_config().memory_layout == out.memory_config().memory_layout
                     == ttnn.TensorMemoryLayout.INTERLEAVED):
-        from . import permute_back_pk as _pk
-        from .tenstorrent import COMPUTE_GRID_MAIN
+        _pk = _pk_mod()
         if _pk.ok(x, out, c_off):
             STATS_BACK[0] += 1
             STATS_PBPK[0] += 1
-            return _pk.permute_back_pk(x, out, tuple(COMPUTE_GRID_MAIN), c_off=c_off)
+            return _pk.permute_back_pk(x, out, tuple(_tt_mod().COMPUTE_GRID_MAIN), c_off=c_off)
     assert B == 1, ("reblock_permute_back: a batch needs permute_back_pk", [int(d) for d in x.shape])
     entry = _prepare_back(x, out, device)
     src, dst = x.buffer_address(), out.buffer_address()
@@ -783,10 +802,9 @@ def set_enabled_back(on: bool) -> bool:
 def back_x8_ok(memory_config, batch: int = 2) -> bool:
     """Whether the move back takes a bfp8 x: a batch under `pair_x8` (RFD4), one fold under `trimul_x8`. The kernel,
     DRAM interleaved, no tape."""
-    from . import ops
-    from .tenstorrent import lever
+    lever = _tt_mod().lever
     on = lever("pair_x8") and lever("pair_batch") if batch > 1 else lever("trimul_x8")
-    return bool(on and _pbpk() and _ENABLED_BACK and not ops.taping()
+    return bool(on and _pbpk() and _ENABLED_BACK and not _ops.taping()
                 and memory_config.buffer_type == ttnn.BufferType.DRAM
                 and memory_config.memory_layout == ttnn.TensorMemoryLayout.INTERLEAVED)
 
@@ -801,8 +819,7 @@ def eligible_back(x, memory_config, taped_ok: bool = False, into: bool = False) 
     place the two-transpose pair is expensive, and it is where `_triangle_mul_memory_config` puts the
     chunk from 352 aa up.
     """
-    from . import ops
-    if ops.declines_under_tape("reblock_permute_back", x) and not (taped_ok and TAPED_MOVE):
+    if _ops.declines_under_tape("reblock_permute_back", x) and not (taped_ok and TAPED_MOVE):
         # A DIRECT caller under a tape gets no node for this `generic_op`, so it has to keep
         # the stock permute the tape can follow. `taped_ok` is the tape itself asking, and for
         # these two moves the tape can follow the kernel: the move is a pure index reordering
@@ -810,7 +827,7 @@ def eligible_back(x, memory_config, taped_ok: bool = False, into: bool = False) 
         # node and the reason to refuse is gone. `eligible_gated` keeps the blanket refusal --
         # it fuses a sigmoid and a multiply and its VJP is not an index move.
         return False
-    if into and ops.taping() and ops.grad_hook().on_tape((x,), {}):
+    if into and _ops.taping() and _ops.grad_hook().on_tape((x,), {}):
         # `out=` writes the move into a buffer the caller allocated, and no tape entry can attach
         # a node to that buffer: with `reblock_permute_back`'s entry installed this route used to
         # open, and every trimul in-projection weight upstream of the einsum lost its gradient
