@@ -7,10 +7,14 @@ CARD="${1:-2}"
 OWNER="${2:-rfn-pair-ws-grade-bh128}"
 OUT="${3:-/home/ttuser/scratch/rfn-pair-ws/out/grade_bh128}"
 TREE="${4:-/home/ttuser/scratch/rfn-pair-ws/trees/t00c5e843ee}"
-PART="${5:-p300c-dev}"
+HOST_SHORT="$(hostname -s)"
+DEF_PART="p300c-dev"
+[ "$HOST_SHORT" = "tt-quietbox" ] && DEF_PART="p150a"
+PART="${5:-$DEF_PART}"
 PY="${PY:-/home/ttuser/tt-bio-dev/env/bin/python}"
 W="${W:-/home/ttuser/rfd4-bundle}"
 SPEC128="/home/ttuser/rfn-census/inputs/pdl1-128.yaml"
+SPEC512="/home/ttuser/rfn-census/inputs/pdl1-512.yaml"
 
 mkdir -p "$OUT"
 export PATH="$HOME/.local/bin:/home/ttuser/.tenstorrent-venv/bin:/home/ttuser/tt-bio-dev/env/bin:$PATH"
@@ -95,5 +99,33 @@ for s in 1000 1010 1100 1110; do
   run_leg "base-$s"    "$V6_A" "$s"
   run_leg "lofi_h2-$s" "$V6_B" "$s"
 done
+
+# Optional follow-on whole-design ABBAs inside remaining window time (same card, D-rfn-252).
+run_abba_leg() {
+  local label="$1" lev="$2"; shift 2
+  if [ -f "$OUT/$label.done" ]; then echo "$(stamp) [skip] $label"; return 0; fi
+  read -r _ END_EPOCH < <(win_bounds || echo "0 $END_EPOCH")
+  local rem=$((END_EPOCH - $(date +%s) - 60))
+  if [ "$rem" -lt 180 ]; then
+    echo "$(stamp) [stop] $label skipped: only ${rem}s left"
+    return 0
+  fi
+  echo "$(stamp) [abba] $label (rem=${rem}s)"
+  timeout -s INT -k 30 "$rem" env TT_BIO_LEVERS="$lev" TT_BIO_BRES_WC=1,1 TT_BIO_OR_WFL=1 TT_BIO_TOK_MIN_MM_BH=0 \
+    "$PY" "$TREE/perf/rfd4/fair/run.py" --weights "$W" --part "$PART" --shared-box \
+    --max-foreign-cores 64 --quiet-timeout 0 --seed 1000 "$@" --out "$OUT/$label" \
+    && touch "$OUT/$label.done" || echo "$(stamp) [abba] $label WARN rc=$?"
+}
+
+if [ "${RUN_ABBA:-1}" = "1" ]; then
+  run_abba_leg "abba_512_b4_a1" "$V6_A" --spec "$SPEC512" --batch 4 --lane-width 4 --batches 1 --max-attempts 2
+  run_abba_leg "abba_512_b4_b1" "$V6_B" --spec "$SPEC512" --batch 4 --lane-width 4 --batches 1 --max-attempts 2
+  run_abba_leg "abba_512_b4_b2" "$V6_B" --spec "$SPEC512" --batch 4 --lane-width 4 --batches 1 --max-attempts 2
+  run_abba_leg "abba_512_b4_a2" "$V6_A" --spec "$SPEC512" --batch 4 --lane-width 4 --batches 1 --max-attempts 2
+  run_abba_leg "abba_128_b64_a1" "$V6_A" --spec "$SPEC128" --batch 64 --lane-width 64 --batches 1 --max-attempts 2 --heads-on-card
+  run_abba_leg "abba_128_b64_b1" "$V6_B" --spec "$SPEC128" --batch 64 --lane-width 64 --batches 1 --max-attempts 2 --heads-on-card
+  run_abba_leg "abba_128_b64_b2" "$V6_B" --spec "$SPEC128" --batch 64 --lane-width 64 --batches 1 --max-attempts 2 --heads-on-card
+  run_abba_leg "abba_128_b64_a2" "$V6_A" --spec "$SPEC128" --batch 64 --lane-width 64 --batches 1 --max-attempts 2 --heads-on-card
+fi
 
 echo "$(stamp) === $OWNER ALLDONE ==="
