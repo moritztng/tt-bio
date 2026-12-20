@@ -24,6 +24,7 @@ OUT_CB = 16
 TAB_D_CB, TAB_P_CB, SID_CB, COORDS_CB, EDGES_CB, MASK_CB = 24, 25, 26, 27, 28, 29
 _NUM_CBS = 64
 _TILE_F32 = 32 * 32 * 4
+_DEFAULT_CB_BUDGET = 1395424  # matches sdpa_generic.WH_CB_BUDGET (stricter than BH 1463808)
 _CACHE: dict = {}
 
 
@@ -66,8 +67,11 @@ def edges_sq_thresholds(min_dist: float, max_dist: float, nbins: int) -> torch.T
 
 
 def _l1_bytes(n: int, c: int, nb: int, up: int, out_dtype, has_mask: bool) -> int:
+    return _l1_bytes_for_tile(n, c, nb, up, _tile_bytes(out_dtype), has_mask)
+
+
+def _l1_bytes_for_tile(n: int, c: int, nb: int, up: int, out_tile_bytes: int, has_mask: bool) -> int:
     kt = c // 32
-    ot = _tile_bytes(out_dtype)
     return (
         2 * kt * _TILE_F32     # cb_d
         + 2 * kt * _TILE_F32   # cb_p
@@ -77,7 +81,7 @@ def _l1_bytes(n: int, c: int, nb: int, up: int, out_dtype, has_mask: bool) -> in
         + kt * _TILE_F32       # cb_w2
         + _TILE_F32            # cb_scale
         + (_TILE_F32 if has_mask else 0)  # cb_keep
-        + 2 * kt * ot          # cb_out
+        + 2 * kt * out_tile_bytes  # cb_out
         + nb * c * 4           # cb_tab_d
         + up * c * 4           # cb_tab_p
         + n * 4                # cb_sid
@@ -85,6 +89,15 @@ def _l1_bytes(n: int, c: int, nb: int, up: int, out_dtype, has_mask: bool) -> in
         + 32 * 4               # cb_edges
         + (n * 4 if has_mask else 0)  # cb_mask
     )
+
+
+def fits_l1(n: int, c: int, nb: int, up: int, *, out_tile_bytes: int = _TILE_F32, budget: int | None = None) -> bool:
+    """Card-free shape and L1-budget check matching `eligible`, without importing `ttnn`."""
+    if (n % 32 != 0 or c % 32 != 0 or nb < 2 or nb > 32 or up < 1 or up > 256):
+        return False
+    if budget is None:
+        budget = _DEFAULT_CB_BUDGET
+    return _l1_bytes_for_tile(n, c, nb, up, out_tile_bytes, True) <= budget
 
 
 def eligible(w_dist, palette, sid, coords, edges, ln_w2, wg, beta, mask, out_dtype) -> bool:

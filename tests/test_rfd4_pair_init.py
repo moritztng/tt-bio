@@ -236,3 +236,27 @@ def test_rfd4_pair_init_registered_in_levers():
         assert "rfd4_pair_init" in vals["LEVERS"]
         assert "rfd4_pair_init" in vals["UNGRADED_LEVERS"]
 
+
+def test_fits_l1_guards_palette_fallback():
+    from tt_bio.rfd4_pair_init import fits_l1
+
+    assert fits_l1(512, 384, 30, 256)
+    assert not fits_l1(512, 384, 30, 257)
+    assert not fits_l1(512, 384, 30, 256, budget=500_000)
+    builder = _make_fake_builder()
+    split = PairSplit(builder)
+    split.step_creator.min_dist = 0.1
+    split.step_creator.max_dist = 3.0
+    split.step_creator.dim = 30
+    split.use_rfd4_pair_init = True
+    # Force an out-of-budget width via a monkeypatch on fits_l1 -> falls back to proj/scales cleanly.
+    import tt_bio.rfd4_pair_init as mod
+
+    orig = mod.fits_l1
+    mod.fits_l1 = lambda *a, **kw: False
+    try:
+        const = split.constant(_make_batch(1, 32))
+    finally:
+        mod.fits_l1 = orig
+    assert const.proj is not None and const.scales is not None and const.palette is None
+
