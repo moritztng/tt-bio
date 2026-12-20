@@ -39,7 +39,6 @@ from .. import outer_residual
 from .. import pair_recycle
 from .. import rne_add
 from . import attn_fused as _attn_fused
-from . import qkvg_mm_rms as _qkvg_mm_rms
 from . import rope_qkv_fused as _rope_qkv
 from ..envflags import env_flag
 from ..tenstorrent import (CORE_GRID_MAIN, Module, TriangleMultiplication, WeightScope, _pair_proj_minimal_matmul,
@@ -1122,49 +1121,32 @@ class PairBiasAttention(_TokLinMixin, Module):
         fuse_g = GATE_FUSE_TAPED and ops.taping()
         qkvg_stride = 0
         if self.qkvg_w is not None:
-            fused_qkvg = None
-            if lever("tok_qkvg_mm_rms") and not ops.taping() and ad == ttnn.bfloat16:
-                fused_qkvg = _qkvg_mm_rms.qkvg_mm_rms_fwd(
-                    aq, self.qkvg_w, self.qkvg_b,
-                    self.q_norm_w if self.qk_norm else None,
-                    self.k_norm_w if self.qk_norm else None,
-                    n_heads=self.n_heads, eps=EPS,
-                )
-            if fused_qkvg is not None:
-                if aq is not a:
-                    ttnn.deallocate(aq)
-                ttnn.deallocate(a)
-                q, k, v, g = fused_qkvg
-                qkv_heads = (q, k, v)
-                qkvg_stride = 0
+            qkvg = self._lin(aq, self.qkvg_w, bias=self.qkvg_b, dtype=ad, compute_kernel_config=cq)
+            if aq is not a:
+                ttnn.deallocate(aq)
+            ttnn.deallocate(a)
+            qkv_heads = _rope_qkv.qkv_qk_rms_heads_packed(
+                qkvg, self.q_norm_w if self.qk_norm else None,
+                self.k_norm_w if self.qk_norm else None, self.n_heads, EPS, packed_chunks=4,
+            )
+            if qkv_heads is not None:
+                q, k, v = qkv_heads
+                g = qkvg
+                qkvg_stride = 4 * (self.inner // 32)
                 fuse_g = True
             else:
-                qkvg = self._lin(aq, self.qkvg_w, bias=self.qkvg_b, dtype=ad, compute_kernel_config=cq)
-                if aq is not a:
-                    ttnn.deallocate(aq)
-                ttnn.deallocate(a)
-                qkv_heads = _rope_qkv.qkv_qk_rms_heads_packed(
-                    qkvg, self.q_norm_w if self.qk_norm else None,
-                    self.k_norm_w if self.qk_norm else None, self.n_heads, EPS, packed_chunks=4,
-                )
-                if qkv_heads is not None:
-                    q, k, v = qkv_heads
-                    g = qkvg
-                    qkvg_stride = 4 * (self.inner // 32)
-                    fuse_g = True
-                else:
-                    sx = [int(d) for d in qkvg.shape]
-                    c_dim = sx[-1] // 4
-                    b0, e0 = [0] * len(sx), list(sx); e0[-1] = c_dim
-                    b1, e1 = [0] * len(sx), list(sx); b1[-1] = c_dim; e1[-1] = 2 * c_dim
-                    b2, e2 = [0] * len(sx), list(sx); b2[-1] = 2 * c_dim; e2[-1] = 3 * c_dim
-                    b3, e3 = [0] * len(sx), list(sx); b3[-1] = 3 * c_dim
-                    q = ttnn.slice(qkvg, b0, e0)
-                    k = ttnn.slice(qkvg, b1, e1)
-                    v = ttnn.slice(qkvg, b2, e2)
-                    g = ttnn.slice(qkvg, b3, e3)
-                    ttnn.deallocate(qkvg)
-                    fuse_g = True
+                sx = [int(d) for d in qkvg.shape]
+                c_dim = sx[-1] // 4
+                b0, e0 = [0] * len(sx), list(sx); e0[-1] = c_dim
+                b1, e1 = [0] * len(sx), list(sx); b1[-1] = c_dim; e1[-1] = 2 * c_dim
+                b2, e2 = [0] * len(sx), list(sx); b2[-1] = 2 * c_dim; e2[-1] = 3 * c_dim
+                b3, e3 = [0] * len(sx), list(sx); b3[-1] = 3 * c_dim
+                q = ttnn.slice(qkvg, b0, e0)
+                k = ttnn.slice(qkvg, b1, e1)
+                v = ttnn.slice(qkvg, b2, e2)
+                g = ttnn.slice(qkvg, b3, e3)
+                ttnn.deallocate(qkvg)
+                fuse_g = True
         elif self.qkv_w is not None:
             qkv = self._lin(aq, self.qkv_w, bias=self.qkv_b, dtype=ad, compute_kernel_config=cq)
             g = self._lin(a, self.g_w, bias=self.g_b, dtype=self.dtype,
