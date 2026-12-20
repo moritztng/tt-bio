@@ -66,12 +66,12 @@ def run_unsynced(model, host, B: int, reps: int, clocksample):
 
     med_s = statistics.median(times)
     ratio = 4.0 * A100_S / med_s
-    plddts = [float(r.confidence["plddt"]) for r in last_res]
-    fin = all(bool(torch.isfinite(r.samples[0].coordinates).all()) for r in last_res)
+    plddts = [float(r.confidence[0]["plddt"]) for r in last_res]
+    fin = all(bool(torch.isfinite(r.samples[0]).all()) for r in last_res)
     max_diff = 0.0
     if B > 1:
         c0 = last_res[0].samples[0].coordinates
-        max_diff = max(float((r.samples[0].coordinates - c0).abs().max()) for r in last_res[1:])
+        max_diff = max(float((r.samples[0] - c0).abs().max()) for r in last_res[1:])
     clk_sorted = sorted(clks)
     clk_info = {
         "n": len(clk_sorted),

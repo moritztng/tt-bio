@@ -70,12 +70,12 @@ def main():
 
     med = statistics.median(times)
     ratio = 4.0 * A100_S / med
-    fin = all(bool(torch.isfinite(r.samples[0].coordinates).all()) for r in last_res)
-    plddts = [float(r.confidence["plddt"]) for r in last_res]
+    fin = all(bool(torch.isfinite(r.samples[0]).all()) for r in last_res)
+    plddts = [float(r.confidence[0]["plddt"]) for r in last_res]
     max_diff = 0.0
     if args.batch > 1:
         c0 = last_res[0].samples[0].coordinates
-        max_diff = max(float((r.samples[0].coordinates - c0).abs().max()) for r in last_res[1:])
+        max_diff = max(float((r.samples[0] - c0).abs().max()) for r in last_res[1:])
     cs = sorted(clks)
     clk_info = {"n": len(cs), "min": cs[0] if cs else None,
                 "med": statistics.median(cs) if cs else None, "max": cs[-1] if cs else None}
