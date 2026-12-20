@@ -371,10 +371,10 @@ def main():
     # Print Pairformer block attrs once for debugging
     pf = getattr(model.trunk, "pairformer", None)
     if pf is not None and getattr(pf, "blocks", None):
-        print(f"[INFO] pf.blocks={len(pf.blocks)} attrs={[a for a in dir(pf.blocks[0]) if not a.startswith(__)]}", flush=True)
+        print(f"[INFO] pf.blocks={len(pf.blocks)} attrs={[a for a in dir(pf.blocks[0]) if not a.startswith('__')]}", flush=True)
     dm = model.sampler.dm
     print(f"[INFO] dm.dit.blocks={len(getattr(dm.dit, blocks, []))} "
-          f"dit_blk_attrs={[a for a in dir(dm.dit.blocks[0]) if not a.startswith(__)] if getattr(dm.dit, blocks, None) else []}",
+          f"dit_blk_attrs={[a for a in dir(dm.dit.blocks[0]) if not a.startswith('__')] if getattr(dm.dit, blocks, None) else []}",
           flush=True)
 
     out = {"unsynced": {}, "synced_b4": None}
