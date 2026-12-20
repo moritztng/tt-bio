@@ -24,6 +24,8 @@ with ``a != s``. See ``scripts/of3_atom_transformer_golden.py`` for the golden a
 """
 from __future__ import annotations
 
+import os
+
 import torch
 import ttnn
 
@@ -37,7 +39,13 @@ from .envflags import env_flag
 # Where the superset bias is built. Host by default: the card path builds a bit-exact bias (superset_check.py) yet
 # moves the Wormhole fold digest, unexplained so far (perf/spd_gap_of3/superset_fold_check.py);
 # TT_BIO_OF3_SUPERSET_HOST=0 runs it.
-_SUPERSET_HOST = env_flag("TT_BIO_OF3_SUPERSET_HOST", True)
+_SUPERSET_HOST_ENV = os.environ.get("TT_BIO_OF3_SUPERSET_HOST")
+
+
+def _use_superset_host() -> bool:
+    if _SUPERSET_HOST_ENV is not None:
+        return env_flag("TT_BIO_OF3_SUPERSET_HOST", True)
+    return _T.is_wormhole()
 
 
 def remap_of3_adaln(sd: dict) -> dict:
@@ -299,7 +307,7 @@ class OF3AtomTransformer(Module):
                 parts = []
                 for k in range(B):
                     zb_k = ttnn.slice(z_bias[b], [k, 0, 0, 0, 0], [k + 1, nb, H, nq, nk])
-                    bk = (self._superset_host(zb_k, mask_bias[k], offs[k] + lead, W, nb) if _SUPERSET_HOST
+                    bk = (self._superset_host(zb_k, mask_bias[k], offs[k] + lead, W, nb) if _use_superset_host()
                           else self._superset_device(zb_k, mask_bias[k], offs[k] + lead, W, nb))
                     ttnn.deallocate(zb_k)
                     parts.append(bk)
@@ -321,7 +329,7 @@ class OF3AtomTransformer(Module):
         off = off + lead
         out = []
         for b in range(3):
-            bias = (self._superset_host(z_bias[b], mask_bias, off, W, nb) if _SUPERSET_HOST
+            bias = (self._superset_host(z_bias[b], mask_bias, off, W, nb) if _use_superset_host()
                     else self._superset_device(z_bias[b], mask_bias, off, W, nb))
             terms = ((self._sig(self.adaln_q[b].s_terms(s)), self._sig(self.adaln_k[b].s_terms(s)))
                      if _T.ADALN_S_HOIST else ((), ()))   # () not None: the cache free walks it

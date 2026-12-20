@@ -451,6 +451,9 @@ class _DiTBlock(Module):
         device refuses is latched here and the stack reruns it in DRAM (`_DIT_L1_REFUSED`)."""
         if not (self.fuse and _T.lever("dit_l1")) or _dit_l1_key(a) in _DIT_L1_REFUSED:
             return {}
+        if (not self._wormhole and _T.lever("dit_qkvg_104")
+                and int(a.padded_shape[0]) * int(a.padded_shape[1]) > 2048):
+            return {}
         elem = 4 if self._act_dtype == ttnn.float32 else 2
         fits = _T._l1_fits(_T._padded_bytes(tuple(a.shape), elem), 12.0, _T._PAIR_L1_CONSUMER_RESERVE)
         return {"memory_config": ttnn.L1_MEMORY_CONFIG} if fits else {}

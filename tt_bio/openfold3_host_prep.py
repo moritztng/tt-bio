@@ -66,16 +66,22 @@ def derive_template_feat(features: dict) -> dict:
     n_tok = restype.shape[-2]
     uv = features["template_unit_vector"].float()            # [N_t, N, N, 3]
     ux, uy, uz = uv.unbind(dim=-1)
+    def _z0(t):
+        return torch.zeros(1, dtype=t.dtype).expand(t.shape) if not t.any() else t
+    pbm_pair = (torch.zeros(1, dtype=pbm.dtype).expand(*pbm.shape[:-1], n_tok, n_tok, 1)
+                if not pbm.any() else (pbm[..., None] * pbm[..., None, :])[..., None] * mcm[..., None])
+    bbfm_pair = (torch.zeros(1, dtype=bbfm.dtype).expand(*bbfm.shape[:-1], n_tok, n_tok, 1)
+                 if not bbfm.any() else (bbfm[..., None] * bbfm[..., None, :])[..., None] * mcm[..., None])
     return {
-        "distogram": features["template_distogram"].float(),
-        "pseudo_beta_pair_mask": (pbm[..., None] * pbm[..., None, :])[..., None] * mcm[..., None],
+        "distogram": _z0(features["template_distogram"].float()),
+        "pseudo_beta_pair_mask": pbm_pair,
         # Stride-0 views: the template embedder projects the row they broadcast (_unbroadcast).
         "restype_ti": restype[..., None, :].expand(*restype.shape[:-2], -1, n_tok, -1),
         "restype_tj": restype[..., None, :, :].expand(*restype.shape[:-2], n_tok, -1, -1),
-        "unit_vec_x": ux[..., None],
-        "unit_vec_y": uy[..., None],
-        "unit_vec_z": uz[..., None],
-        "backbone_frame_pair_mask": (bbfm[..., None] * bbfm[..., None, :])[..., None] * mcm[..., None],
+        "unit_vec_x": _z0(ux[..., None]),
+        "unit_vec_y": _z0(uy[..., None]),
+        "unit_vec_z": _z0(uz[..., None]),
+        "backbone_frame_pair_mask": bbfm_pair,
     }
 
 
