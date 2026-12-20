@@ -83,7 +83,7 @@ with torch.no_grad():
     ref_rms = float(ref64.pow(2).mean().sqrt())
 w_nogb_h = TT.t2_host_weights(wph, gamh)
 
-xcm = up(x.permute(0, 3, 1, 2).reshape(B, K, n, n), ttnn.bfloat8_b, ttnn.ROW_MAJOR_LAYOUT)
+xcm = up(x.permute(0, 3, 1, 2).reshape(B, K, n, n), ttnn.bfloat8_b)
 xo = up(x, ttnn.bfloat8_b)
 g = up(gh, ttnn.bfloat8_b)
 w_base = up(wph, ttnn.bfloat16)
