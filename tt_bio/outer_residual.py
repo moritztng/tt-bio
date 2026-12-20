@@ -20,6 +20,7 @@ in place of computing them (`trimul_tail.fused_in_ln(stats=)`): the same two-pas
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import struct
@@ -43,6 +44,12 @@ DEPTH = 2
 # The writer releases a group when its writes have left the core, not when DRAM has acknowledged them (writer.cpp
 # OR_WFL). Bit-identical. Off until measured.
 WRITE_FLUSH = env_flag("TT_BIO_OR_WFL", False)
+# Opt-in fast OR_STATS path (0 = original two-pass ln_prologue::row_stats; 1 = two-pass with
+# LN_FAST_MEAN + LN_FAST_VAR + LN_BLK=4; 2 = one-pass fp32 E[x^2] - E[x]^2 with relu clamp;
+# 3 = same as 2 with LoFi for the x*x square on bfp8). Out tensor is bit-identical in all modes.
+STATS_FAST = int(os.environ.get("TT_BIO_OR_STATS_FAST", "0") or "0")
+# Opt-in 2-tile DEST batching for the Hadamard + residual loop under OR_BF16/OR_BFP8 (bit-identical).
+DST2 = env_flag("TT_BIO_OR_DST2", False)
 # pj as [B, n, C] tiles, read a block of 32 rows at a time and row i copied in L1 (kernels/outer_residual/reader.cpp
 # OR_PJT), instead of pj4 [B, n, 1, C] and two 64 B DRAM reads a work tile. Bit-identical. False: the pj4 reads (bench
 # base arm).
@@ -109,11 +116,19 @@ def _build(z, pi, pj4, out, lo, device, stats=None, eps=None):
                 cb(XC_CB, ttnn.float32, f32, kt), cb(TMP_CB, ttnn.float32, f32, kt),
                 cb(ST_CB, ttnn.float32, f32, 2 * (2 * GRAN // kt + 2)), cb(SP_CB, ttnn.float32, 256, 1)]
     defines = ([("OR_BF16", "1")] if b16z else []) + ([("OR_BFP8", "1")] if b8z else []) + ([("OR_DM", str(DM))] if DM else []) \
-        + ([("OR_PJT", "1")] if pjt else []) + ([("OR_WFL", "1")] if WRITE_FLUSH else []) + ([("OR_STATS", "1")] if stats is not None else [])
+        + ([("OR_PJT", "1")] if pjt else []) + ([("OR_WFL", "1")] if WRITE_FLUSH else []) + ([("OR_STATS", "1")] if stats is not None else []) \
+        + ([("OR_DST2", "1")] if DST2 and (b16z or b8z) else [])
+    sf = int(STATS_FAST) if stats is not None else 0
+    if sf == 1:
+        defines += [("OR_STATS_FAST", "1"), ("LN_FAST_MEAN", "1"), ("LN_FAST_VAR", "1"), ("LN_BLK", "4")]
+    elif sf in (2, 3):
+        defines += [("OR_STATS_FAST", str(sf))]
     st_args = []
+    eps_bits = 0
     if stats is not None:
         inv = struct.unpack("<I", struct.pack("<f", 1.0 / c))[0] >> 16   # as trimul_tail.fused_in_ln's scaler
-        st_args = [(inv << 16) | inv, struct.unpack("<I", struct.pack("<f", float(eps)))[0]]
+        eps_bits = struct.unpack("<I", struct.pack("<f", float(eps)))[0]
+        st_args = [(inv << 16) | inv, eps_bits]
     rd, cp, wr = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
     first = 0
     for group, per in ((cg1, work1), (cg2, work2)):
@@ -140,7 +155,7 @@ def _build(z, pi, pj4, out, lo, device, stats=None, eps=None):
         modes[Z_CB] = ttnn.UnpackToDestMode.UnpackToDestFp32
     cfg.unpack_to_dest_mode = modes
     compute = ttnn.KernelDescriptor(kernel_source=str(KERNEL_DIR / "compute.cpp"), source_type=path,
-                                    core_ranges=grid, compile_time_args=[GRAN, n * kt, kt], runtime_args=cp,
+                                    core_ranges=grid, compile_time_args=[GRAN, n * kt, kt, eps_bits], runtime_args=cp,
                                     defines=defines, config=cfg)
     return [reader, writer, compute], cbs
 
@@ -167,7 +182,8 @@ def outer_residual(z, pi, pj, stats_eps=None):
         B, n = int(z.shape[0]), int(z.shape[1])
         stats = ttnn.allocate_tensor_on_device(ttnn.Shape([B, n, n // 32, 64]), ttnn.float32, ttnn.ROW_MAJOR_LAYOUT,
                                                device, ttnn.DRAM_MEMORY_CONFIG)
-    key = (device.id(), tuple(int(d) for d in z.shape), str(z.dtype), GRAN, DM, DEPTH, WRITE_FLUSH, len(pj4.shape), stats_eps)
+    key = (device.id(), tuple(int(d) for d in z.shape), str(z.dtype), GRAN, DM, DEPTH, WRITE_FLUSH,
+           int(STATS_FAST), bool(DST2), len(pj4.shape), stats_eps)
     if key not in _CACHE:
         _CACHE[key] = _build(z, pi, pj4, out, lo, device, stats, stats_eps)
     kernels, cbs = _CACHE[key]
