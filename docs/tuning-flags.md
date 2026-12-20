@@ -1332,7 +1332,7 @@ SwiGLU gate in one pairwise `mm_gate` program (`tok_fc_mm_gate`). Together those
 (10,080 per 180-pass call). On Wormhole normal, `WH_T1_LEVERS` also enables `trimul_t1_gwrp4` (`T1_GATH_WR=2` +
 `T1_PAIR4=1`, bit-exact 36/36 design digests, -0.2767 s/design solo at 336 batch 4), and `outer_residual` enables
 `_OR_STATS_DEFAULTS` (`gran=12, wfl=True, acc4=True, fast_pj=True, stats_fast=4`) strictly on `OR_STATS=1` calls
-(`trimul_t1_stats`). `OR_STATS=0` calls (Blackhole `NORMAL_LEVERS` / `BH_NORMAL_LEVERS` and Wormhole `--fast`) keep
+(`trimul_t1_stats`). `OR_STATS=0` calls (Blackhole `NORMAL_LEVERS` / `BH_NORMAL_LEVERS`) keep
 `gran=4, wfl=False, dst2=False, acc4=False, fast_pj=False, stats_fast=0` untouched. Explicit `TT_BIO_OR_*` env vars
 still override every field. On `.108` at 336 tokens batch 4 (1000 MHz median on every leg, three alternating
 single-chip ABBA pairs across chips 25 and 8), the combined Wormhole default flip cuts `design_s` from 57.560 to
