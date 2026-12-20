@@ -47,8 +47,8 @@ constexpr uint32_t cb_var = tt::CBIndex::c_19;
 constexpr uint32_t cb_rstd = tt::CBIndex::c_20;
 constexpr uint32_t cb_sig = tt::CBIndex::c_21;
 
-constexpr uint32_t cb_m = (G == 1) ? cb_p1 : cb_mean;
-constexpr uint32_t cb_v = (G == 1) ? cb_p2 : cb_var;
+constexpr uint32_t cb_m = cb_mean;
+constexpr uint32_t cb_v = cb_var;
 
 struct LnCbs {
     static constexpr uint32_t Kt = KC, x = cb_x, gamma = cb_gamma, beta = cb_beta, scaler = cb_scaler, eps = cb_eps,
