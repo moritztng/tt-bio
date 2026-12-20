@@ -91,11 +91,11 @@ def main():
     dev = T.get_device()
     # Mol-1 shapes (c_z=448, trunk_hifi2)
     for S in (1024, 2048, 4096, 9952):
-        bench_shape(dev, 512, 512, S, 448, ttnn.MathFidelity.HiFi2, [(3, 2, 2), (2, 4, 2), (4, 1, 2)], iters=6)
+        bench_shape(dev, 512, 512, S, 448, ttnn.MathFidelity.HiFi2, [(4, 1, 2), (3, 2, 2)], iters=6)
     # OpenFold3 shapes (c_z=128, HiFi4 and HiFi2)
     for S in (3392, 9952):
-        bench_shape(dev, 512, 512, S, 128, ttnn.MathFidelity.HiFi4, [(3, 2, 4), (2, 4, 4)], iters=6)
-        bench_shape(dev, 512, 512, S, 128, ttnn.MathFidelity.HiFi2, [(3, 2, 4), (2, 4, 4)], iters=6)
+        bench_shape(dev, 512, 512, S, 128, ttnn.MathFidelity.HiFi4, [(4, 1, 4), (3, 2, 4)], iters=6)
+        bench_shape(dev, 512, 512, S, 128, ttnn.MathFidelity.HiFi2, [(4, 1, 4), (3, 2, 4)], iters=6)
 
 
 if __name__ == "__main__":

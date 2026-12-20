@@ -175,12 +175,24 @@ void kernel_main() {
 
         // Stage 1: stream b (multicast vertically per column) and a (per core) in SB-tile chunks.
         // Fixed-stride CB reservations (32*SB, IB*SB) guarantee contiguous aligned double-buffer halves.
+        // Issue each core's `a` DRAM reads before the column `b` multicast handshake so `a` fetches
+        // overlap with `cy == 0`'s `b` DRAM reads.
         constexpr uint32_t B_SLOT = 32 * SB;
         constexpr uint32_t A_SLOT = IB * SB;
         const uint32_t b_jt_base = jt * 32 * ST;
         for (uint32_t s0 = 0; s0 < ST; s0 += SB) {
             const uint32_t cs = (s0 + SB <= ST) ? SB : (ST - s0);
             const uint32_t b_tiles = 32 * cs;
+            if (ib_cnt > 0) {
+                cb_reserve_back(cb_a, A_SLOT);
+                uint32_t a_dst = get_write_ptr(cb_a);
+                for (uint32_t ib = 0; ib < ib_cnt; ++ib) {
+                    const uint32_t a_base = (i_start + ib) * ST + s0;
+                    for (uint32_t ds = 0; ds < cs; ++ds, a_dst += TB) {
+                        noc_async_read_page(a_base + ds, aa, a_dst);
+                    }
+                }
+            }
             cb_reserve_back(cb_b, B_SLOT);
             const uint32_t b_ptr = get_write_ptr(cb_b);
             if (cy == 0) {
@@ -198,25 +210,17 @@ void kernel_main() {
                         }
                     }
                 }
-                if (inflight > 0 || R_PACE == 0) noc_async_read_barrier();
+                if (inflight > 0 || R_PACE == 0 || ib_cnt > 0) noc_async_read_barrier();
+                if (ib_cnt > 0) cb_push_back(cb_a, A_SLOT);
                 col_mcast_send(b_ptr, b_tiles * TB, px, y0, y1, GY, ++seq);
             } else {
                 col_mcast_recv(px, y0, GY, ++seq);
+                if (ib_cnt > 0) {
+                    noc_async_read_barrier();
+                    cb_push_back(cb_a, A_SLOT);
+                }
             }
             cb_push_back(cb_b, B_SLOT);
-
-            if (ib_cnt > 0) {
-                cb_reserve_back(cb_a, A_SLOT);
-                uint32_t a_dst = get_write_ptr(cb_a);
-                for (uint32_t ib = 0; ib < ib_cnt; ++ib) {
-                    const uint32_t a_base = (i_start + ib) * ST + s0;
-                    for (uint32_t ds = 0; ds < cs; ++ds, a_dst += TB) {
-                        noc_async_read_page(a_base + ds, aa, a_dst);
-                    }
-                }
-                noc_async_read_barrier();
-                cb_push_back(cb_a, A_SLOT);
-            }
         }
 
         // Stage 2 & Stage 3
