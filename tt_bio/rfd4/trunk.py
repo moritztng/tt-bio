@@ -1893,7 +1893,12 @@ BH_PROMOTE_LEVERS = frozenset({
     "pair_block_lofi", "trimul_t2pk", "trimul_t2_psig", "trimul_ln_fused",
     "trimul_t1b8_near", "trimul_t1_lofi",
 }) | BH_TOKEN_LEVERS
-BH_NORMAL_LEVERS = NORMAL_LEVERS | BH_PROMOTE_LEVERS
+#: Blackhole T1 stack (rfn-bh-t1, state/rfn/BH-T1.md): `t1_ln_nogb` and `trimul_t1_xn8` free 141,312 B of L1
+#: on Blackhole (`1102336 -> 961024 B` unmasked), which unlocks `trimul_t1_wpair` (`T1_WPAIR=2`, bit-exact) and
+#: `trimul_t1_gwrp4` (`T1_GATH_WR=2` + `T1_PAIR4=1`, bit-exact) inside the 0.85 L1 gate (`1204736 <= 1242496 B`
+#: unmasked; masked 352 falls back cleanly to `wpair=2, pair4=0` at `1230336 B`). All four stay in `TRAIN_DROPS`.
+BH_T1_LEVERS = frozenset({"t1_ln_nogb", "trimul_t1_xn8", "trimul_t1_wpair", "trimul_t1_gwrp4"})
+BH_NORMAL_LEVERS = NORMAL_LEVERS | BH_PROMOTE_LEVERS | BH_T1_LEVERS
 BH_FAST_LEVERS = BH_NORMAL_LEVERS
 #: The Wormhole token track (rfn-wh-token, state/rfn/WH-TOKEN2.md). Five levers that leave every step, recycle and
 #: trunk pass the model does alone and cut what the token track spends around them. Tracing the step is not one of
