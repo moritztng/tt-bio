@@ -347,8 +347,13 @@ class StructuralTokenExpander(_KeyedWeights):
         # Bit-exact: to_torch preserves the bf16 bytes, the concat is along the row axis so no
         # tile padding is crossed, and from_torch re-tilizes the same values. bf16 only, for the
         # reason _host_concat gives: a bf8 or fp32 round trip through torch bf16 would not be.
+        pair_bytes = Ns * Ns * self.c_z * 2
         host_z = (z_flat.dtype == ttnn.bfloat16
-                  and Ns * Ns * self.c_z * 2 > concat_host_bytes())
+                  and pair_bytes > concat_host_bytes())
+        # Unchunk when the whole pair fits comfortably in DRAM (avoids the chunk loop and
+        # _acc_concat copy on 32 GiB BH; keeps chunking on 12 GiB WH and larger complexes).
+        if not host_z and z_flat.dtype == ttnn.bfloat16 and pair_bytes * 4 <= concat_host_bytes():
+            chunk = Ns
         dram_peak("expander enter")
         z_chunks, ab_chunks = [], []
         for start in range(0, Ns, chunk):
@@ -915,6 +920,7 @@ class OpenDDE:
         Blackhole), or `WH_FAST_LEVERS` / `BH_FAST_LEVERS` under `--fast`."""
         import tt_bio.tenstorrent as _TT
         wh = _TT.is_wormhole()
+        self._fast = bool(_TT._FAST_MODE)
         self._levers = _TT.model_levers(NORMAL_LEVERS if wh else BH_NORMAL_LEVERS,
                                         WH_FAST_LEVERS if wh else BH_FAST_LEVERS, spec=levers)
         with _TT.levers(self._levers):
@@ -1134,7 +1140,8 @@ class OpenDDE:
         z_is_dev = not isinstance(z_trunk, torch.Tensor)
         pre_dist = None
         if z_is_dev:
-            z_base = hostlane.done(P.confidence_head.z_base_from_device(s_inputs, z_trunk, NT))
+            z_base = hostlane.done(P.confidence_head.z_base_from_device(
+                s_inputs, z_trunk, NT, fp32=not self._fast))
         else:
             z_base = (P._confidence_start(s_inputs, hostlane.done(z_trunk), NT)
                       if return_confidence else None)
