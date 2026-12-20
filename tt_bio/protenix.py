@@ -476,9 +476,14 @@ MOL1_BH_L3 = frozenset({
 # trimul_t2cm leaves normal mode with this stack: the T2 tail levers supersede it.
 MOL1_BH_L3_DROP = frozenset({"trimul_t2cm"})
 # Graded in NORMAL mode only, so they come off --fast until they carry a --fast grade of their own.
-# trimul_t1b8_near joined MOL1_BH_L3 after the --fast grade of that stack had already folded, so a
-# --fast arm that took the whole stack would ship a lever no fast-mode accuracy set has ever seen.
-MOL1_BH_FAST_UNGRADED = frozenset({"trimul_t1b8_near"})
+# Empty since 2026-12-20: trimul_t1b8_near passed its two-set --fast grade on Galaxy .33 (ttnn 0.68.0,
+# _ttnn.so md5 1038d032, kernel_ierisc.ld:88 24*1024; 44 paired folds/set, seed 101 + 3 warm, 160 W):
+# S11 PASS (DockQ +0.0052 [+0.0019, +0.0088], CA-lDDT +0.0001, TM +0.0016, pLDDT +0.0001, ipTM +0.0010,
+# docking 32/44 vs 32/44, pose 0.425 A vs 0.980 A A/A floor, reproducible 9LV4 0.300 A);
+# S512 PASS (DockQ -0.0202 [-0.0597, +0.0047], CA-lDDT -0.0024, TM -0.0086, pLDDT -0.0011, ipTM -0.0321,
+# docking 31/44 vs 32/44, pose 0.703 A vs 1.621 A A/A floor, 0/11 above own A/A, reproducible 9TY2_512 0.353 A).
+# Evidence: state/bxf/MOL1-FAST-NEAR.md.
+MOL1_BH_FAST_UNGRADED = frozenset()
 MOL1_BH = MOL1_T1 | MOL1_DIT_BH | T1_PSIG | {"trimul_t2", "trimul_t2w", "trimul_bres", "trunk_hifi2",
                                             "ws_l1dest", "edm_device", "atom_l1", "inproj_split", "trimul_t2cm",
                                             "dit_qkvf", "trimul_t1split", "dit_qbox", "dit_mask_chain"}
