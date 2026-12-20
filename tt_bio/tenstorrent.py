@@ -1189,7 +1189,7 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
           "trimul_t2m", "trimul_t2cm", "dit_fuse", "pair_mm", "ref_memo", "edm_device", "ws_l1acc", "ws_resid", "pib_where", "relp_host",
           "trimul_t2w", "narrow_bw16", "ws_l1dest", "opm_jd", "trimul_gin_hifi2", "trimul_gin_b8",
           "ef2_bit_draw", "ef2_pair_init", "ef2_lm_combine", "ef2_relpos_lookup",
-          "ef2_atom_ffn_split", "ef2_zt_bg", "ef2_conf_flat", "ef2_keep_mul", "ef2_conf_rm", "dit_hifi2", "dit_qsplit", "dit_sdpa_rd", "dit_qbox", "dit_mask_bf16", "dit_mask_chain", "dit_mask_mcast", "dit_kv_res", "dit_mask_dest", "dit_bias8", "dit_adaln_m5", "trimul_t1b8", "trimul_t1b8_il16", "trimul_t1_wstream", "trimul_t1_c256", "trimul_t1_c384", "trimul_t1_c320", "trimul_t1_c448", "trimul_t1_c512",
+          "ef2_atom_ffn_split", "ef2_zt_bg", "ef2_conf_flat", "ef2_keep_mul", "ef2_conf_rm", "dit_hifi2", "dit_qsplit", "dit_sdpa_rd", "dit_sdpa_gate", "dit_qbox", "dit_mask_bf16", "dit_mask_chain", "dit_mask_mcast", "dit_kv_res", "dit_mask_dest", "dit_bias8", "dit_adaln_m5", "trimul_t1b8", "trimul_t1b8_il16", "trimul_t1_wstream", "trimul_t1_c256", "trimul_t1_c384", "trimul_t1_c320", "trimul_t1_c448", "trimul_t1_c512",
           "dit_shoist", "triatt_ln", "apb_ln", "ws_lofi", "ws_lut2", "ws_chain", "ws_resid2", "ws_hsplit", "dit_kc", "dit_mask16", "trimul_sig6", "trimul_sig_lut2", "trimul_t1_lut2z", "trimul_gin_fuse",
           "dit_cond_jit", "relp_gather", "apb_cat", "dit_qkvf", "trimul_bres", "atomp_dev", "ie_dev", "lm_qk_chain",
           "lm_gate_ng", "lm_sdpa_stock", "lm_ln_stock", "lm_k64", "lm_linear", "triatt_hifi2", "dit_cond_jcat", "triatt_lofi", "triatt_lofi_sn", "triatt_k1", "ef2_atom_rope", "trunk_hifi2", "dit_sigf32",
@@ -1240,7 +1240,7 @@ UNGRADED_LEVERS = frozenset({"trimul_t2pk", "trimul_ln_fused", "trimul_skip_ones
                              "pair_mm", "ref_memo", "trimul_t2m", "edm_device", "ws_l1acc", "pib_where", "relp_host", "trimul_t2w",
                              "narrow_bw16", "ws_l1dest", "trimul_gin_hifi2", "trimul_gin_b8",
                              "ef2_bit_draw", "ef2_pair_init", "ef2_lm_combine",
-                             "ef2_relpos_lookup", "ef2_atom_ffn_split", "ef2_zt_bg", "ef2_conf_flat", "ef2_keep_mul", "ef2_conf_rm", "dit_hifi2", "dit_qsplit", "dit_sdpa_rd", "dit_qbox", "dit_mask_bf16", "dit_mask_chain", "dit_mask_mcast", "dit_mask_dest", "dit_bias8", "dit_adaln_m5",
+                             "ef2_relpos_lookup", "ef2_atom_ffn_split", "ef2_zt_bg", "ef2_conf_flat", "ef2_keep_mul", "ef2_conf_rm", "dit_hifi2", "dit_qsplit", "dit_sdpa_rd", "dit_sdpa_gate", "dit_qbox", "dit_mask_bf16", "dit_mask_chain", "dit_mask_mcast", "dit_mask_dest", "dit_bias8", "dit_adaln_m5",
                              "trimul_t1b8", "trimul_t1b8_il16", "trimul_t1_wstream", "trimul_t1_c256", "trimul_t1_c384", "trimul_t1_c320", "trimul_t1_c448", "trimul_t1_c512",
                              "dit_shoist", "triatt_ln", "apb_ln", "ws_lofi", "ws_lut2", "ws_chain", "ws_resid2", "ws_hsplit", "dit_kc", "dit_mask16", "trimul_sig6", "trimul_sig_lut2", "trimul_t1_lut2z", "trimul_gin_fuse",
                              "dit_cond_jit", "relp_gather", "apb_cat", "dit_qkvf", "triatt_hifi2", "dit_cond_jcat",
@@ -3985,7 +3985,7 @@ _RECENTRE_E: dict = {}
 
 
 def _sdpa32_fused(qkv, mask, scale: float, heads: int, out_dtype=ttnn.float32, ckc=None,
-                  memory_config=None, out_w=None) -> ttnn.Tensor:
+                  memory_config=None, out_w=None, gate=None) -> ttnn.Tensor:
     """`_sdpa32` read straight out of a fused `[S, 1, N, 3 * heads * DH]` qkv projection, written
     `[S, 1, N, heads * DH]`: what nlp_create_qkv_heads, `_sdpa32` and nlp_concat_heads give, as one
     program and the same arithmetic (`sdpa_generic.qkv_fused_kernel_dir`). `memory_config` places the
@@ -3999,14 +3999,17 @@ def _sdpa32_fused(qkv, mask, scale: float, heads: int, out_dtype=ttnn.float32, c
     # `out_w`: heads * DH when the row carries more than q, k, v (apb_qkvg's gate columns after them).
     out = ttnn.allocate_tensor_on_device(ttnn.Shape([S, 1, n, out_w or w // 3]), out_dtype,
                                          ttnn.TILE_LAYOUT, dev, memory_config or ttnn.DRAM_MEMORY_CONFIG)
-    l1acc = _sdpa32_pv_l1acc(dev, k_chunk)
+    l1acc = _sdpa32_pv_l1acc(dev, k_chunk) and gate is None
     dex = ({"NO_Q_SUBBLOCK_PUSH": "1", "READER_BARRIER_T": "8"}
            if lever("dit_sdpa_rd") and qkv.memory_config().buffer_type == ttnn.BufferType.L1 else None)
+    g_arg = (gate, 2) if gate is not None else None
     SG.sdpa(dev, qkv, qkv, qkv, mask, out, chunk, k_chunk, grid, ckc or _SDPA32_CKC, scale,
-            qkv_fused=heads, boxes=boxes, mask_chain=n >= 512 and int(mask.shape[0]) == 1 and lever("dit_mask_chain"),
-            mask_mcast=n >= 512 and int(mask.shape[0]) == 1 and lever("dit_mask_mcast"),
-            pv_l1acc=l1acc, mask_preload=lever("dit_mask_dest") and not l1acc, kv_resident=lever("dit_kv_res"),
-            defines_extra=dex)
+            qkv_fused=heads, boxes=boxes,
+            mask_chain=g_arg is None and n >= 512 and int(mask.shape[0]) == 1 and lever("dit_mask_chain"),
+            mask_mcast=g_arg is None and n >= 512 and int(mask.shape[0]) == 1 and lever("dit_mask_mcast"),
+            pv_l1acc=l1acc, mask_preload=lever("dit_mask_dest") and not l1acc,
+            kv_resident=g_arg is None and lever("dit_kv_res"),
+            gate=g_arg, defines_extra=dex)
     return out
 
 

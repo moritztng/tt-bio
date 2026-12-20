@@ -534,7 +534,7 @@ _KV_READ_RESIDENT = tuple("#ifdef KV_RESIDENT\n"
                           "                        } else\n#endif\n" + o for x, o in zip("kv", _KV_READ_ORIG))
 
 
-def qkv_fused_kernel_dir(frame=False) -> Path:
+def qkv_fused_kernel_dir(frame=False, gated=False) -> Path:
     """The wheel's SDPA reader and writer reading q, k and v straight out of one fused projection.
 
     `qkv_fused`: the tensor is `[B, 1, S, 3 * NH * DH]` (q heads, then k, then v, DH-wide each, the
@@ -549,19 +549,33 @@ def qkv_fused_kernel_dir(frame=False) -> Path:
     `kv_window`'s sliding windows read in place, with the head split and join of `qkv_fused`.
     K and V rows are `AF_KV_W` tiles wide and V starts at column tile `AF_V_OFF_T`, so they may be
     one `[K | V]` projection (`atom_kvcat`)."""
-    common = (_kdir() / "dataflow/dataflow_common.hpp").read_text()
+    base_dir = (Path(__file__).resolve().parent / "kernels/shsdpa") if gated else _kdir()
+    common = (base_dir / "dataflow/dataflow_common.hpp").read_text()
     for orig, alt in _QKV_ROW_SKIPS:
         assert common.count(orig) == 1, ("qkv_fused: the wheel's dataflow_common changed", orig)
         if frame:                                        # K and V rows may be [K | V] (AF_KV_W wide)
             alt = alt.replace("QKV_FUSED_W - DHT_FUSED; }", "(cb_id == 0 ? QKV_FUSED_W : AF_KV_W) - DHT_FUSED; }")
+        elif gated and "cb_id <= 2" in alt:
+            alt = alt.replace(
+                "if (cb_id <= 2) { start_tile_id += QKV_FUSED_W - DHT_FUSED; }",
+                "if (cb_id <= 2) { start_tile_id += QKV_FUSED_W - DHT_FUSED; }"
+                " else if (cb_id == 12) { start_tile_id += OUT_FUSED_W - DHT_FUSED; }")
         common = common.replace(orig, alt, 1)
     rows = "(nb * QKV_ROWS_T + {r}) * QKV_FUSED_W"
     kv_rows = "(nb * QKV_ROWS_T + {r}) * AF_KV_W"
-    reader = (_kdir() / "dataflow/reader_interleaved.cpp").read_text()
-    for orig, alt in ((_BARRIER_ORIG, _BARRIER_ALT), (_NO_Q_SUBBLOCK_ORIG, _NO_Q_SUBBLOCK_ALT), (_MASK_READ_ORIG, _MASK_READ_CHAIN), (_MASK_PUSH_ORIG, _MASK_PUSH_CHAIN),
-                      *zip(_KV_READ_ORIG, _KV_READ_RESIDENT)):
+    reader = (base_dir / "dataflow/reader_interleaved.cpp").read_text()
+    patches = ((_BARRIER_ORIG, _BARRIER_ALT), (_NO_Q_SUBBLOCK_ORIG, _NO_Q_SUBBLOCK_ALT),
+               *zip(_KV_READ_ORIG, _KV_READ_RESIDENT))
+    if not gated:
+        patches = ((_BARRIER_ORIG, _BARRIER_ALT), (_NO_Q_SUBBLOCK_ORIG, _NO_Q_SUBBLOCK_ALT),
+                   (_MASK_READ_ORIG, _MASK_READ_CHAIN), (_MASK_PUSH_ORIG, _MASK_PUSH_CHAIN),
+                   *zip(_KV_READ_ORIG, _KV_READ_RESIDENT))
+    for orig, alt in patches:
         assert reader.count(orig) == 1, ("mask_chain / kv_resident: the wheel's reader changed", orig)
         reader = reader.replace(orig, alt, 1)
+    if gated:
+        reader = _twin(reader, "                        gate_tile_shape.id_of(nb, nq, read_offset + q_row_start_tile, 0),",
+                       "                        (nb * QKV_ROWS_T + read_offset + q_row_start_tile) * OUT_FUSED_W + nq * vDHt,")
     if frame:
         q_id = rows.format(r="AF_LEAD_T + nq % AF_NB + read_offset + q_row_start_tile") + " + (nq / AF_NB) * DHt;"
         k_id = kv_rows.format(r="k_head % AF_NB + kv_row_start_tile") + " + AF_K_OFF_T + (k_head / AF_NB) * DHt;"
@@ -579,9 +593,14 @@ def qkv_fused_kernel_dir(frame=False) -> Path:
     writer = _twin((_kdir() / "dataflow/writer_interleaved.cpp").read_text(), _OUT_ID_ORIG,
                    "                    uint32_t out_tile_id = " + o_id)
     import hashlib
+    comp_files = {}
+    if gated:
+        for name in ("compute_common.hpp", "compute_streaming.hpp", "sdpa.cpp"):
+            comp_files[name] = (base_dir / "compute" / name).read_text()
+    sig = reader + writer + common + "".join(comp_files.values())
+    tag = "sdpa_atom_frame" if frame else ("sdpa_qkv_fused_gated" if gated else "sdpa_qkv_fused")
     d = (Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "tt_bio"
-         / ("sdpa_atom_frame" if frame else "sdpa_qkv_fused")
-         / hashlib.sha1((reader + writer + common).encode()).hexdigest()[:12])
+         / tag / hashlib.sha1(sig.encode()).hexdigest()[:12])
     if not (d / "dataflow/writer_interleaved.cpp").exists():
         (d / "dataflow").mkdir(parents=True, exist_ok=True)
         for name, s in (("dataflow_common.hpp", common), ("reader_interleaved.cpp", reader),
@@ -589,6 +608,12 @@ def qkv_fused_kernel_dir(frame=False) -> Path:
             tmp = d / f"dataflow/.{name}.{os.getpid()}"
             tmp.write_text(s)
             tmp.replace(d / "dataflow" / name)
+        if comp_files:
+            (d / "compute").mkdir(parents=True, exist_ok=True)
+            for name, s in comp_files.items():
+                tmp = d / f"compute/.{name}.{os.getpid()}"
+                tmp.write_text(s)
+                tmp.replace(d / "compute" / name)
     return d
 
 
@@ -889,7 +914,7 @@ def build(device, q, k, v, mask, out, q_chunk_size, k_chunk_size, grid, ckc, sca
         assert qkv_fused is None and [int(d) for d in out.padded_shape] == [B_, 1, S_, NH_ * DH_], (out.shape, q.shape)
         out_merged, out = out, _ShapeOnly([B_, NH_, S_, DH_], out.dtype)
     if qkv_fused is not None:
-        assert kv_window is None and fuse_qkv is None and gate is None
+        assert kv_window is None and fuse_qkv is None and (gate is None or not (mask_chain or kv_resident))
         B_, one, S_, W_ = (int(d) for d in q.padded_shape)
         # DH from the output row: the fused row may carry columns after q|k|v (apb_qkvg's gate); the
         # reader steps rows by the tensor width (QKV_FUSED_W), so only the head width is needed here.
@@ -899,7 +924,7 @@ def build(device, q, k, v, mask, out, q_chunk_size, k_chunk_size, grid, ckc, sca
         q_fused, out_fused = q, out
         q = kp = vp = _ShapeOnly([B_, qkv_fused, S_, DH_], q.dtype)
         out = _ShapeOnly([B_, qkv_fused, S_, DH_], out.dtype)
-        kernel_dir = kernel_dir or qkv_fused_kernel_dir()
+        kernel_dir = kernel_dir or qkv_fused_kernel_dir(gated=gate is not None)
     if atom_frame is not None:
         assert not (kv_window or qkv_fused or fuse_qkv or gate or merged_out or css or keypad or rows)
         nbw, W, lead, NH = atom_frame
@@ -996,9 +1021,13 @@ def build(device, q, k, v, mask, out, q_chunk_size, k_chunk_size, grid, ckc, sca
         # combination rather than guessing an order.
         assert fuse_qkv is None, "the gate epilogue and the qkv fold share the reader's tail args"
         gate_t, gate_buffer_factor = gate
-        assert p["DHt"] == 1 and p["vDHt"] == 1, (p["DHt"], p["vDHt"])
-        assert [int(d) for d in gate_t.padded_shape] == [p["B"], p["NQH"], p["Sq"], p["DH"]], \
-            (gate_t.padded_shape, (p["B"], p["NQH"], p["Sq"], p["DH"]))
+        if qkv_fused is None:
+            assert p["DHt"] == 1 and p["vDHt"] == 1, (p["DHt"], p["vDHt"])
+            assert [int(d) for d in gate_t.padded_shape] == [p["B"], p["NQH"], p["Sq"], p["DH"]], \
+                (gate_t.padded_shape, (p["B"], p["NQH"], p["Sq"], p["DH"]))
+        else:
+            assert [int(d) for d in gate_t.padded_shape] == [p["B"], 1, p["Sq"], p["NQH"] * p["DH"]], \
+                (gate_t.padded_shape, (p["B"], 1, p["Sq"], p["NQH"] * p["DH"]))
         extra_cbs = list(extra_cbs) + gate_cbs(p, gate_buffer_factor, gate_t.dtype)
     if css is not None:
         extra_cbs = list(extra_cbs) + [(CB_CSS, 1, 4 * css_w, ttnn.uint32)]
@@ -1234,7 +1263,7 @@ def build(device, q, k, v, mask, out, q_chunk_size, k_chunk_size, grid, ckc, sca
     if not Path(compute_src).exists():
         compute_src = str(stock / "compute/sdpa.cpp")
     if pv_l1acc:
-        assert css is None, "pv_l1acc and css both patch the compute kernel"
+        assert css is None and gate is None, "pv_l1acc and css/gate both patch the compute kernel"
         compute_src = str(pv_l1acc_kernel_dir() / "compute/sdpa.cpp")
     if mask_preload:
         assert not pv_l1acc, "mask_preload runs tt_bio's own compute kernel"
