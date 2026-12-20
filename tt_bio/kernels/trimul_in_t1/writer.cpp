@@ -52,6 +52,12 @@
 #ifndef T1_GOUT_FL
 #define T1_GOUT_FL 0
 #endif
+#ifndef T1OR
+#define T1OR 0
+#endif
+static_assert(!(T1OR && T1_GOUT_FL >= 4), "T1OR reuses go_cb for z_out row writes");
+static_assert(!(T1OR && T1XOUT), "T1OR and T1XOUT are mutually exclusive");
+static_assert(!(T1OR && T1WSTREAM), "T1OR and T1WSTREAM are mutually exclusive");
 #include "api/dataflow/dataflow_api.h"
 #include "gather.hpp"
 #include "unit.hpp"
@@ -87,6 +93,18 @@ void kernel_main() {
     constexpr auto m_args = TensorAccessorArgs<g_args.next_compile_time_args_offset()>();
     const auto mk = TensorAccessor(m_args, get_common_arg_val<uint32_t>(3));
     const uint32_t mscratch = get_write_ptr(tt::CBIndex::c_28);
+#endif
+#if T1OR
+#if T1GMASK
+    constexpr uint32_t T1OR_WR_OFF = m_args.next_compile_time_args_offset();
+    constexpr uint32_t T1OR_ZO_CA = 4;
+#else
+    constexpr uint32_t T1OR_WR_OFF = g_args.next_compile_time_args_offset();
+    constexpr uint32_t T1OR_ZO_CA = 3;
+#endif
+    constexpr uint32_t Kt_or = get_compile_time_arg_val(T1OR_WR_OFF);
+    constexpr auto zo_args = TensorAccessorArgs<T1OR_WR_OFF + 1>();
+    const auto ozo = TensorAccessor(zo_args, get_common_arg_val<uint32_t>(T1OR_ZO_CA));
 #endif
     const uint32_t u0 = get_arg_val<uint32_t>(0);
     const uint32_t nunits = get_arg_val<uint32_t>(1);
@@ -146,6 +164,22 @@ void kernel_main() {
                 for (uint32_t dt = 0; dt < Kt; ++dt, r += TB) noc_async_write_page(page + dt, oxn, r);
                 noc_async_writes_flushed();
                 cb_pop_front(xo_cb, Kt);
+            }
+        }
+#endif
+#if T1OR
+        {
+            uint32_t zpg = ((b * S + xt * 32 + h * IL) * St + yt) * Kt_or;
+            const uint32_t tzo = get_tile_size(go_cb);
+            for (uint32_t il = 0; il < IL; ++il, zpg += St * Kt_or) {
+                cb_wait_front(go_cb, Kt_or);
+                uint32_t r = get_read_ptr(go_cb);
+                for (uint32_t dt = 0; dt < Kt_or; ++dt, r += tzo) {
+                    if constexpr (!(ABL & 64))
+                        noc_async_write_page(zpg + dt, ozo, r);
+                }
+                noc_async_writes_flushed();
+                cb_pop_front(go_cb, Kt_or);
             }
         }
 #endif
