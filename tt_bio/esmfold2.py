@@ -1110,11 +1110,12 @@ class SWAWindow:
         self.bias = upload(bias.unsqueeze(0).expand(heads, nb, nq, W).reshape(1, heads * nb, nq, W).contiguous())
         self.zero = ttnn.zeros((1, heads, self.lead, head_dim), dtype=_DTYPE, layout=ttnn.TILE_LAYOUT, device=device)
         self._batched = {}  # B -> (bias, zero) for B diffusion samples folded into the heads
+        self._prebuilt = False
 
     def _frame(self, B):
         """Bias and zero rows for a batch of B samples run as B * H heads: query block (b H + h) nb + i
         reads frame head b H + h, which is the row-major [B, H] -> [B H] reshape of q, k and v."""
-        if B == 1:
+        if B == 1 or getattr(self, "_prebuilt", False):
             return self.bias, self.zero
         if B not in self._batched:
             H, lead, dh = self.zero.shape[1], self.zero.shape[2], self.zero.shape[3]
@@ -1153,6 +1154,27 @@ class SWAWindow:
         for t in (self.bias, self.zero, *(t for f in self._batched.values() for t in f)):
             ttnn.deallocate(t)
         self._batched = {}
+
+
+def concat_swa_windows(bands):
+    """Combine B distinct SWAWindows (same nb, nq, W, lead, heads, head_dim) into one B-fold window."""
+    b0 = bands[0]
+    if len(bands) == 1:
+        return b0
+    B = len(bands)
+    for b in bands[1:]:
+        assert (b.nb, b.W, b.lead, b.n) == (b0.nb, b0.W, b0.lead, b0.n), (
+            f"SWAWindow mismatch: {(b.nb, b.W, b.lead, b.n)} vs {(b0.nb, b0.W, b0.lead, b0.n)}"
+        )
+    w = SWAWindow.__new__(SWAWindow)
+    w.n, w.nb, w.W, w.lead = b0.n, b0.nb, b0.W, b0.lead
+    w.bias = ttnn.concat([b.bias for b in bands], dim=1)
+    H, lead, dh = int(b0.zero.shape[1]), int(b0.zero.shape[2]), int(b0.zero.shape[3])
+    w.zero = ttnn.zeros((1, B * H, lead, dh), dtype=_DTYPE, layout=ttnn.TILE_LAYOUT,
+                        device=b0.zero.device())
+    w._batched = {}
+    w._prebuilt = True
+    return w
 
 
 def swa_band(n_or_mask, half_window, upload, device, heads=4, head_dim=32):
@@ -1445,12 +1467,18 @@ class AtomDecoder(Module):
         ck = self.compute_kernel_config
         lin = self._lin
         a_to_q = lin(a, self.t2a_w)  # [B,L,d_atom]
-        if lever("ef2_atom_gather_emb") and tok_idx_u32 is not None and int(a_to_q.shape[0]) == 1:
-            L_t, D_a = int(a_to_q.shape[1]), int(a_to_q.shape[2])
-            w_rm = ttnn.reshape(ttnn.to_layout(a_to_q, ttnn.ROW_MAJOR_LAYOUT), (L_t, D_a))
+        B_t, L_t, D_a = int(a_to_q.shape[0]), int(a_to_q.shape[1]), int(a_to_q.shape[2])
+        Na_g = int(gather_g.shape[1])
+        if (lever("ef2_atom_gather_emb") and tok_idx_u32 is not None
+                and (B_t == 1 or (int(tok_idx_u32.shape[0]) == 1 and int(tok_idx_u32.shape[1]) == B_t * Na_g))):
+            w_rm = ttnn.reshape(ttnn.to_layout(a_to_q, ttnn.ROW_MAJOR_LAYOUT), (B_t * L_t, D_a))
             ttnn.deallocate(a_to_q)
             emb = ttnn.embedding(tok_idx_u32, w_rm, layout=ttnn.TILE_LAYOUT)
             ttnn.deallocate(w_rm)
+            if B_t > 1:
+                emb_b = ttnn.reshape(emb, (B_t, Na_g, D_a))
+                ttnn.deallocate(emb)
+                emb = emb_b
             a_to_q = ttnn.multiply(emb, valid) if valid is not None else emb
             if valid is not None:
                 ttnn.deallocate(emb)
@@ -2360,7 +2388,8 @@ def _weighted_rigid_align(x, x_gt, w, mask):
 
 def sample_structure(denoise_fn, n_atoms, ref_mask, *, steps=14, sigma_data=16.0,
                      s_min=0.0004, s_max=160.0, p=7.0, gamma_0=0.8, gamma_min=1.0,
-                     noise_scale=1.003, step_scale=1.5, max_inference_sigma=256.0, seed=0):
+                     noise_scale=1.003, step_scale=1.5, max_inference_sigma=256.0, seed=0,
+                     seeds=None):
     """Run reverse diffusion (Algorithm 18). denoise_fn(x_noisy[B,N,3], t_hat[B]) -> x_denoised."""
     # By default the sampler draws from a private generator seeded with `seed`
     # so a fold is reproducible independent of global RNG state. The torch
@@ -2389,7 +2418,20 @@ def sample_structure(denoise_fn, n_atoms, ref_mask, *, steps=14, sigma_data=16.0
         schedule = F.pad(schedule, (1, 0), value=float(max_inference_sigma))
     lam, eta = noise_scale, step_scale
     B = ref_mask.shape[0]
-    x = schedule[0] * torch.randn(B, n_atoms, 3, generator=gen)
+    gens = None
+    if seeds is not None:
+        if len(seeds) != B:
+            raise ValueError(f"seeds length {len(seeds)} != batch size {B}")
+        gens = [torch.Generator().manual_seed(int(s)) for s in seeds]
+    def _randn_b(shape):
+        if gens is not None:
+            return torch.cat([torch.randn((1, *shape[1:]), generator=g) for g in gens], dim=0)
+        return torch.randn(shape, generator=gen)
+    def _rot_b(n):
+        if gens is not None:
+            return torch.cat([_random_rotations(1, g) for g in gens], dim=0)
+        return _random_rotations(n, gen)
+    x = schedule[0] * _randn_b((B, n_atoms, 3))
     if _DUMP is not None:
         _DUMP(-1, x, None)
     atom_mask = ref_mask.float()
@@ -2414,15 +2456,15 @@ def sample_structure(denoise_fn, n_atoms, ref_mask, *, steps=14, sigma_data=16.0
                 x = x - mean
                 if x_prev is not None:
                     x_prev = x_prev - mean
-                r = _random_rotations(B, gen).to(x.dtype)
+                r = _rot_b(B).to(x.dtype)
                 x = torch.bmm(x, r)
                 if x_prev is not None:
                     x_prev = torch.bmm(x_prev, r)
-                t_tr = torch.randn((B, 1, 3), generator=gen)
+                t_tr = _randn_b((B, 1, 3))
                 x = x + t_tr
                 if x_prev is not None:
                     x_prev = x_prev + t_tr
-                x_noisy = x + eps * torch.randn(x.shape, generator=gen)
+                x_noisy = x + eps * _randn_b(x.shape)
                 x_den = denoise_fn(x_noisy, torch.full((B,), t_hat))
                 xn_f = x_noisy.float()
                 xd_f = x_den.float()
@@ -2446,8 +2488,21 @@ def sample_structure(denoise_fn, n_atoms, ref_mask, *, steps=14, sigma_data=16.0
         s_tm_v = float(s_tm); t_hat = s_tm_v * (1.0 + float(gamma))
         eps = lam * max(t_hat ** 2 - s_tm_v ** 2, 0.0) ** 0.5
         with serial_host():  # atom-sized host math, cheaper on one thread than fanned out
-            x, x_prev = _center_random_augmentation(x, atom_mask, gen, x_prev)
-            x_noisy = x + eps * torch.randn(x.shape, generator=gen)
+            if gens is not None:
+                xs, xps, xns = [], [], []
+                for b_i, g_i in enumerate(gens):
+                    xb, xpb = _center_random_augmentation(
+                        x[b_i:b_i + 1], atom_mask[b_i:b_i + 1], g_i,
+                        None if x_prev is None else x_prev[b_i:b_i + 1])
+                    xs.append(xb)
+                    xps.append(xpb)
+                    xns.append(xb + eps * torch.randn(xb.shape, generator=g_i))
+                x = torch.cat(xs, dim=0)
+                x_prev = None if x_prev is None else torch.cat(xps, dim=0)
+                x_noisy = torch.cat(xns, dim=0)
+            else:
+                x, x_prev = _center_random_augmentation(x, atom_mask, gen, x_prev)
+                x_noisy = x + eps * torch.randn(x.shape, generator=gen)
         x_den = denoise_fn(x_noisy, torch.full((B,), t_hat))
         with serial_host():
             x_noisy = _weighted_rigid_align(x_noisy.float(), x_den.float(), atom_mask, atom_mask)
@@ -2652,6 +2707,135 @@ class StructureHead(TorchWrapper):
         ttnn.release_trace(self.tt_device, tr["tid"])
         for k in ("n", "r", "out"):
             ttnn.deallocate(tr[k])
+
+    def prepare_item(self, z_trunk, s_inputs, relpos, ref_pos, ref_charge, ref_mask, ref_element,
+                     ref_atom_name_chars, ref_space_uid, tok_idx, n_real=None):
+        """Build one fold's step-invariant pair conditioning on-device immediately (freeing z_trunk/relpos)
+        and keep compact host atom inputs so draw_many() can stack B distinct folds into one traced rollout."""
+        dmm = self.module
+        B, N, L = ref_pos.shape[0], ref_pos.shape[1], s_inputs.shape[1]
+        assert B == 1, f"prepare_item expects B=1, got {B}"
+        ft = self._from_torch
+        atom_feats = torch.cat([
+            ref_pos, ref_charge.unsqueeze(-1), ref_mask.unsqueeze(-1).float(),
+            ref_element, ref_atom_name_chars.reshape(B, N, -1),
+        ], dim=-1)
+        Na, atom_feats, ref_pos, ref_space_uid, ref_mask_p, tok_idx_p = _pad_atom_inputs(
+            atom_feats, ref_pos, ref_space_uid, ref_mask, tok_idx)
+        zt = z_trunk if isinstance(z_trunk, ttnn.Tensor) else ft(z_trunk)
+        rt = relpos.device(self.tt_device) if isinstance(relpos, PairLookup) else ft(relpos)
+        z_cond = dmm.conditioning.cond_pair(zt, rt)
+        ttnn.deallocate(zt)
+        ttnn.deallocate(rt)
+        return dict(
+            z=z_cond, s_inputs=s_inputs.float(), atom_feats=atom_feats.float(),
+            ref_pos=ref_pos, ref_space_uid=ref_space_uid, ref_mask=ref_mask_p,
+            ref_mask_orig=ref_mask.float(), tok_idx=tok_idx_p,
+            n_real=L if n_real is None else int(n_real), L=L, N=N, Na=Na,
+        )
+
+    def draw_many(self, items, steps=14, seeds=None):
+        """Run one B-wide cross-fold traced diffusion trajectory across B distinct prepare_item() dicts.
+        Returns a list of B tensors, each [1, N_b, 3]."""
+        B = len(items)
+        if B == 0:
+            return []
+        if seeds is None:
+            seeds = [0] * B
+        dmm, sigma, ft = self.module, self.sigma_data, self._from_torch
+        L = max(it["L"] for it in items)
+        Na = max(it["Na"] for it in items)
+        if any(it["L"] != L for it in items):
+            raise ValueError(f"draw_many expects identical token bucket L across items, got {[it['L'] for it in items]}")
+        dev = self.tt_device
+        # Pad atom tensors to shared Na and build per-item SWAWindow + attention tables.
+        s_in_l, af_l, cos_l, sin_l, sc_l, ga_l, val_l, rm_l, km_l, bands, ti_l = (
+            [], [], [], [], [], [], [], [], [], [], []
+        )
+        need_km = any(it["n_real"] != L for it in items)
+        for b, it in enumerate(items):
+            pad_a = Na - it["Na"]
+            af = F.pad(it["atom_feats"], (0, 0, 0, pad_a)) if pad_a else it["atom_feats"]
+            rp = F.pad(it["ref_pos"], (0, 0, 0, pad_a)) if pad_a else it["ref_pos"]
+            ru = F.pad(it["ref_space_uid"], (0, pad_a)) if pad_a else it["ref_space_uid"]
+            rm = F.pad(it["ref_mask"], (0, pad_a)) if pad_a else it["ref_mask"]
+            ti = F.pad(it["tok_idx"], (0, pad_a)) if pad_a else it["tok_idx"]
+            cos, sin = build_3d_rope_tables(rp, ru, 32, **ATOM_ROPE)
+            band = swa_band(rm, 64, ft, dev)
+            if not isinstance(band, SWAWindow):
+                for prev in bands:
+                    prev.deallocate()
+                if isinstance(band, ttnn.Tensor):
+                    ttnn.deallocate(band)
+                raise RuntimeError(f"draw_many requires SWAWindow (got {type(band).__name__})")
+            bands.append(band)
+            valid = rm.reshape(1, Na, 1).float()
+            oh = F.one_hot(ti[0].long(), L).float() * rm[0].float()[:, None]
+            ga_l.append(oh.unsqueeze(0))
+            sc_l.append((oh / oh.sum(0).clamp(min=1)).t().unsqueeze(0))
+            s_in_l.append(it["s_inputs"])
+            af_l.append(af)
+            cos_l.append(cos.float())
+            sin_l.append(sin.float())
+            val_l.append(valid)
+            rm_l.append(F.pad(it["ref_mask_orig"], (0, Na - it["N"])))
+            if need_km:
+                km = torch.zeros(1, 1, 1, L)
+                if it["n_real"] < L:
+                    km[..., it["n_real"]:] = _SDPA32_PAD_MASK
+                km_l.append(km)
+            if lever("ef2_atom_gather_emb"):
+                ti_l.append(ti[0].to(torch.int32) + b * L)
+        z_list = [it["z"] for it in items]
+        z_b = z_list[0] if B == 1 else ttnn.concat(z_list, dim=0)
+        if B > 1:
+            for zt in z_list:
+                ttnn.deallocate(zt)
+        for it in items:
+            it["z"] = None
+        band_b = concat_swa_windows(bands)
+        if B > 1:
+            for bd in bands:
+                bd.deallocate()
+        tok_idx_u32 = (ttnn.from_torch(torch.cat(ti_l, dim=0).unsqueeze(0).contiguous(),
+                                       layout=ttnn.ROW_MAJOR_LAYOUT, device=dev, dtype=ttnn.uint32)
+                       if ti_l else None)
+        dmm._ctx = dict(
+            s_inputs=ft(torch.cat(s_in_l, dim=0)),
+            atom_feats=ft(torch.cat(af_l, dim=0)),
+            cos=ft(torch.cat(cos_l, dim=0)),
+            sin=ft(torch.cat(sin_l, dim=0)),
+            band=band_b,
+            scatter_m=ft(torch.cat(sc_l, dim=0)),
+            gather_g=ft(torch.cat(ga_l, dim=0)),
+            valid=ft(torch.cat(val_l, dim=0)),
+            key_mask=ft(torch.cat(km_l, dim=0)) if need_km else None,
+            tok_idx_u32=tok_idx_u32,
+            z=z_b,
+        )
+        ref_mask_b = torch.cat(rm_l, dim=0)
+
+        def denoise(x_noisy, t_hat):
+            t = torch.as_tensor(t_hat, dtype=torch.float32).reshape(-1)
+            if t.numel() == 1:
+                t = t.expand(x_noisy.shape[0])
+            t_noise = 0.25 * torch.log((t / sigma).clamp(min=1e-20))
+            n_raw = torch.cos(2.0 * math.pi * (t_noise[:, None] * self._fw[None, :] + self._fb[None, :])).float()
+            denom = torch.sqrt(t * t + sigma * sigma)
+            r_noisy = x_noisy / denom[:, None, None]
+            r_input = torch.cat([r_noisy, torch.zeros_like(r_noisy)], dim=-1)
+            r_update = self._step(n_raw, r_input.float())
+            sigma2, t2 = sigma * sigma, t * t
+            out = (sigma2 / (sigma2 + t2))[:, None, None] * x_noisy
+            return out + ((sigma * t) / torch.sqrt(sigma2 + t2))[:, None, None] * r_update
+
+        try:
+            coords = sample_structure(denoise, Na, ref_mask_b, steps=steps,
+                                      sigma_data=sigma, seeds=seeds)
+            return [coords[b:b + 1, :items[b]["N"], :] for b in range(B)]
+        finally:
+            self._release_trace()
+            dmm.release_cache()
 
     def release(self):
         self.module._ctx = getattr(self, "_base", {}) or {}
