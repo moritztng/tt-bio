@@ -108,7 +108,7 @@ void kernel_main() {
     cb_reserve_back(cb_gamma, Kt);
     cb_reserve_back(cb_beta, Kt);
     // T2MCAST (trimul_tail.T2_MCAST, not GATE / EXTRA): core 0 reads Wp, gamma, beta and multicasts them
-    // (common/weight_mcast.hpp, common args 8..; per-core arg 2 marks the sender).
+    // (common/weight_mcast.hpp, common args 10..; per-core arg 2 marks the sender).
     static_assert(!T2MCAST || (!GATE && !EXTRA), "T2MCAST multicasts Wp alone");
     const bool sender = !T2MCAST || get_arg_val<uint32_t>(2);
     uint32_t w = get_write_ptr(cb_w);
