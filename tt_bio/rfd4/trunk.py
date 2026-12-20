@@ -1876,6 +1876,22 @@ NORMAL_LEVERS = frozenset({"trimul_t1", "pair_mm", "pair_mm_tr", "transition_b8"
 #: (state/rfn/GRADE2.md 14).
 #: `--fast` on Blackhole runs the same set: its two extra levers were graded into the default (bet 23).
 FAST_LEVERS = NORMAL_LEVERS
+#: Blackhole default promotion (rfn-bh-promote, state/rfn/BH-PROMOTE.md): the 16 already-landed levers that
+#: passed Blackhole binder grades in `rfn-bh-land` (V6 `ship`: Grade 5 n=64 p=0.8381) and `rfn-tokblock` (S3:
+#: n=64 p=0.5518 vs `ship`). `tok_min_mm` stays OFF on Blackhole per D-rfn-263; `trimul_t1_stats` and
+#: `trimul_t1_fgmask` stay Wormhole-only (regressed on Blackhole). `NORMAL_LEVERS` remains the arch-neutral
+#: base set so Wormhole (`WH_NORMAL_LEVERS`, `WH_FAST_LEVERS`) and `test_rfd4_trunk_parity.py` do not drift.
+BH_TOKEN_LEVERS = frozenset({
+    "tok_exact_clean", "tok_cond_bcast", "tok_qkvg_packed", "tok_attn_mask_fused",
+    "tok_rms_adaln_packed", "tok_min_mm_f16", "tok_mm2d",
+    "tok_out_mm_gres", "tok_adaln_node_norm", "tok_fc_mm_gate",
+})
+BH_PROMOTE_LEVERS = frozenset({
+    "pair_block_lofi", "trimul_t2pk", "trimul_t2_psig", "trimul_ln_fused",
+    "trimul_t1b8_near", "trimul_t1_lofi",
+}) | BH_TOKEN_LEVERS
+BH_NORMAL_LEVERS = NORMAL_LEVERS | BH_PROMOTE_LEVERS
+BH_FAST_LEVERS = BH_NORMAL_LEVERS
 #: The Wormhole token track (rfn-wh-token, state/rfn/WH-TOKEN2.md). Five levers that leave every step, recycle and
 #: trunk pass the model does alone and cut what the token track spends around them. Tracing the step is not one of
 #: them: host dispatch enqueues the ~3,568 ops of a depth-3 trunk call in 77-81 ms behind 381-1259 ms of device
@@ -1989,7 +2005,10 @@ RECYCLE_SERVE = ""
 
 TRAIN_DROPS = frozenset({"dit_sigf32", "pair_bf16z", "tok_recycle_mm", "tok_w8", "transition_b8",
                          "pair_block_fast", "pair_block_lofi", "trimul_t1_lofi", "t1_ln_nogb", "trimul_t1_xn8",
-                         "trimul_t1_wpair", "trimul_t1_gwrp4"})
+                         "trimul_t1_wpair", "trimul_t1_gwrp4",
+                         "trimul_t2pk", "trimul_t2_psig", "trimul_ln_fused", "trimul_t1b8_near",
+                         "tok_rms_adaln_packed", "tok_min_mm_f16", "tok_mm2d",
+                         "tok_out_mm_gres", "tok_adaln_node_norm", "tok_fc_mm_gate"})
 
 
 def mode_levers(training: bool = False) -> frozenset:
@@ -1997,7 +2016,7 @@ def mode_levers(training: bool = False) -> frozenset:
     `training`), or TT_BIO_LEVERS."""
     from ..tenstorrent import is_wormhole
     wh = is_wormhole()
-    normal, fast = (WH_NORMAL_LEVERS, WH_FAST_LEVERS) if wh else (NORMAL_LEVERS, FAST_LEVERS)
+    normal, fast = (WH_NORMAL_LEVERS, WH_FAST_LEVERS) if wh else (BH_NORMAL_LEVERS, BH_FAST_LEVERS)
     if training:
         normal, fast = normal - TRAIN_DROPS, fast - TRAIN_DROPS
     return model_levers(normal=normal, fast=fast)
