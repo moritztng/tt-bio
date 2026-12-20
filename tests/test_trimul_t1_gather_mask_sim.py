@@ -113,8 +113,22 @@ int main() {
         fail += check<2, 8, false>("bf16 NB 2 IL 8");
         fail += check<16, 4, false>("bf16 NB 16 IL 4");
         fail += check<8, 32, true>("bfp8 NB 8 IL 32");
+        fail += check<2, 32, true>("bfp8 NB 2 IL 32");
+        fail += check<4, 16, true>("bfp8 NB 4 IL 16");
+        fail += check<2, 16, true>("bfp8 NB 2 IL 16");
         fail += check<4, 8, true>("bfp8 NB 4 IL 8");
     }
+    static uint8_t nb2[sizeof dram], nb4[sizeof dram];
+    run<2, 16, true, false>(nb2);
+    run<4, 16, true, false>(nb4);
+    const bool eq16 = memcmp(nb2, nb4, sizeof dram) == 0;
+    printf("%-28s bytes equal %d\n", "bfp8 IL 16 NB 2 vs NB 4", eq16);
+    fail += !eq16;
+    run<2, 32, true, false>(nb2);
+    run<4, 32, true, false>(nb4);
+    const bool eq32 = memcmp(nb2, nb4, sizeof dram) == 0;
+    printf("%-28s bytes equal %d\n", "bfp8 IL 32 NB 2 vs NB 4", eq32);
+    fail += !eq32;
     printf(fail ? "FAIL %d\n" : "PASS\n", fail);
     return fail != 0;
 }

@@ -66,21 +66,35 @@ def _build(x, out, w, b, g, eps, aff=None, sig_w=False, fast=False):
     k, kt = pad[-1], pad[-1] // TILE
     mt = int(x.volume()) // k // TILE
     kc = kt // g
-    gx = dev.compute_with_storage_grid_size().x
-    ncores = mt * g
-    cores = [ttnn.CoreCoord(c % gx, c // gx) for c in range(ncores)]
-    ranges = [ttnn.CoreRange(ttnn.CoreCoord(0, y), ttnn.CoreCoord(gx - 1, y)) for y in range(ncores // gx)]
-    if ncores % gx:
-        y = ncores // gx
-        ranges.append(ttnn.CoreRange(ttnn.CoreCoord(0, y), ttnn.CoreCoord(ncores % gx - 1, y)))
-    grid = ttnn.CoreRangeSet(ranges)
-    noc = [dev.worker_core_from_logical_core(c) for c in cores]
+    gs = dev.compute_with_storage_grid_size()
+    gx, gy = gs.x, gs.y
+    if fast and mt == 16 and g == 6 and gx >= 10 and gy >= 10:
+        # Pack the 16 groups of 6 cores into contiguous rectangles (10 of 6x1 + 6 of 2x3)
+        # instead of wrapping across rows, cutting NoC hops during partial all-gather.
+        groups = [[ttnn.CoreCoord(x, y) for x in range(6)] for y in range(10)]
+        for bx in (6, 8):
+            for by in (0, 3, 6):
+                groups.append([ttnn.CoreCoord(bx + dx, by + dy) for dy in range(3) for dx in range(2)])
+        grid = ttnn.CoreRangeSet([
+            ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(5, 9)),
+            ttnn.CoreRange(ttnn.CoreCoord(6, 0), ttnn.CoreCoord(9, 8)),
+        ])
+    else:
+        ncores = mt * g
+        cores = [ttnn.CoreCoord(c % gx, c // gx) for c in range(ncores)]
+        groups = [cores[r * g:(r + 1) * g] for r in range(mt)]
+        ranges = [ttnn.CoreRange(ttnn.CoreCoord(0, y), ttnn.CoreCoord(gx - 1, y)) for y in range(ncores // gx)]
+        if ncores % gx:
+            y = ncores // gx
+            ranges.append(ttnn.CoreRange(ttnn.CoreCoord(0, y), ttnn.CoreCoord(ncores % gx - 1, y)))
+        grid = ttnn.CoreRangeSet(ranges)
     rd, wr = ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
-    for c, lc in enumerate(cores):
-        r, j = divmod(c, g)
-        rd[lc.x][lc.y] = [r, j * kc]
-        peers = sum(([noc[r * g + i].x, noc[r * g + i].y] for i in range(g)), [])
-        wr[lc.x][lc.y] = [r, j * kc, j] + peers
+    for r, grp in enumerate(groups):
+        gnoc = [dev.worker_core_from_logical_core(c) for c in grp]
+        peers = sum(([n.x, n.y] for n in gnoc), [])
+        for j, lc in enumerate(grp):
+            rd[lc.x][lc.y] = [r, j * kc]
+            wr[lc.x][lc.y] = [r, j * kc, j] + peers
     inv = struct.unpack("<I", struct.pack("<f", 1.0 / int(x.shape[-1])))[0] >> 16
     eps_bits = struct.unpack("<I", struct.pack("<f", float(eps)))[0]
     acc = lambda t: list(ttnn.TensorAccessorArgs(t).get_compile_time_args())  # noqa: E731

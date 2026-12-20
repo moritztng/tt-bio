@@ -35,20 +35,28 @@ WT = pathlib.Path(__file__).resolve().parents[3]
 BOX = os.environ.get("BOX", "ubuntu@172.16.102.108")
 REMOTE = dict.fromkeys(("fx", "fxb4", "mfx", "mainb4", "wstack", "wstackb4", "main2", "main2b4", "t1b8", "t1b8b4", "wb", "wbb4", "prc", "prcb4", "prb", "prbb4", "prf", "prfb4", "pfb", "pfbb4", "prt", "prtb4", "stk", "stkb4", "stkb", "stkbb4", "stf", "stfb4", "stfb", "stfbb4", "stk4t", "stkb4t"), "spd/rfn-grade2/out")  # arm -> out dir on the box, where it is not rfn-grade's
 ARM_BOX = {}  # arm -> box, for an arm run on another box than BOX
+# One cell of an arm run on another box than the rest of the arm: .108 went to a JapanFold surge that
+# recalled every pool job on it, so part `b` of tmw/tmwb was re-queued on .107 (same ttnn 0.68.0 build,
+# libtt_metal.so md5-equal). Keyed by cell, these win over ARM_BOX/REMOTE.
+CELL_BOX = {"tmw-b107": "ubuntu@172.16.102.107", "tmwb-b107": "ubuntu@172.16.102.107"}
+CELL_REMOTE = {"tmw-b107": "rfn/rfn-wh-tokmm/grade/out", "tmwb-b107": "rfn/rfn-wh-tokmm/grade/out"}
 PY = os.environ.get("PY", "/home/moritz/rfd4-cpu-venv/bin/python")
 CELLS = {a: (f"{a}-a", f"{a}-b") for a in ("ref", "l1", "psig", "fx", "fxb4", "mfx", "mainb4", "wstack", "wstackb4", "main2", "main2b4", "t1b8", "t1b8b4", "wb", "wbb4", "prc", "prcb4", "prb", "prbb4", "prf", "prfb4", "pfb", "pfbb4", "prt", "prtb4", "stk", "stkb4", "stkb", "stkbb4", "stf", "stfb4", "stfb", "stfbb4", "stk4t", "stkb4t", "cand", "base")}
+# tmw/tmwb carry a third cell: part `b` requeued on .107 (CELL_BOX). A seed banked on both boxes
+# collapses to one line and one design set, so the extra cell can only add seeds, never double-count.
+CELLS.update({a: (f"{a}-a", f"{a}-b", f"{a}-b107") for a in ("tmw", "tmwb")})
 CAMPAIGN_QUALITY = pathlib.Path("/home/moritz/.coworker/state/rfd4/QUALITY.json")
 
 
 def pull(work: pathlib.Path, cells):
     for c in cells:
         arm = c.rsplit("-", 1)[0]
-        remote = REMOTE.get(arm, "spd/rfn-grade/out")
+        remote = CELL_REMOTE.get(c, REMOTE.get(arm, "spd/rfn-grade/out"))
         (work / c).mkdir(parents=True, exist_ok=True)
         subprocess.run(["rsync", "-a", "--prune-empty-dirs", "--include=*/", "--include=*.cif",
                         "--include=runs.jsonl", "--include=done", "--include=aiclk.tsv",
                         "--include=nodes.txt", "--include=chip", "--exclude=*",
-                        f"{ARM_BOX.get(arm, BOX)}:{remote}/{c}/", f"{work}/{c}/"], check=True)
+                        f"{CELL_BOX.get(c, ARM_BOX.get(arm, BOX))}:{remote}/{c}/", f"{work}/{c}/"], check=True)
 
 
 def lines(work: pathlib.Path, arm):
@@ -151,7 +159,13 @@ ARM_SHA = {"ref": "00d10f67a9", "l1": "0391dd574a", "psig": "5fa5509e63", "fx": 
            # token levers on, base = main 3dac3bb187, same tree pair on the same chip in a
            # counterbalanced ABBA (cand-a/base-a seeds 1010-1013, base-b/cand-b seeds 1110-1113).
            "cand": "d9b5bbc5d3+tok_exact_clean+tok_qkvg_packed+tok_attn_mask_fused+tok_cond_bcast+tok_min_mm",
-           "base": "3dac3bb187"}
+           "base": "3dac3bb187",
+           # rfn-wh-tokmm: tmw = wk/rfn-wh-tokmm 9c5cbb596f with +tok_mm_wide, tmwb = the same tree lever off,
+           # one chip a cell (submit_ab.sh, tmw-a/tmwb-a seeds 1010-1013, tmwb-b/tmw-b 1110-1113), read --no-pull.
+           # The -b cells run tree 6c10d6c28d or 0a3d7a5c25 instead, which add only run.py's --resume
+           # bookkeeping: `git diff 9c5cbb596f <tree> -- tt_bio` is empty for both, so every cell of an
+           # arm produced its designs from the same model code.
+           "tmw": "9c5cbb596f+tok_mm_wide", "tmwb": "9c5cbb596f"}
 
 
 def on_main(sha):

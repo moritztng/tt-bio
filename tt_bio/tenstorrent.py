@@ -1203,7 +1203,7 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
            "pwa_heads", "pwa_mm_hifi3", "pair_recycle", "triatt_sdpa_tail",
            "pair_ln", "pair_ln_hm", "apb_qkvf_bf16", "dit_w8", "dit_qkvf_h2",
            "dit_ew_f32", "dit_sparse_a2t", "dit_cond_sh8", "atom_trans_gres", "pair_trans_pb", "pair_trans_pb_lofi", "diff_lanes", "dit_sig_bf16", "dit_sig_cons", "dit_gres_m2", "dit_gres_96", "dit_fc12g_b2a_96", "dit_fc12g_f32", "dit_fc12g_fpu", "dit_lofi", "dit_act_l1_tok", "dit_cond_l1_b1",
-           "tok_exact_clean", "tok_adaln_packed", "tok_qkv_packed", "tok_qkvg_packed", "tok_adaln_w8", "tok_mm2d", "tok_min_mm", "tok_min_mm_f16", "tok_attn_mask_fused", "tok_rms_adaln", "tok_rms_adaln_packed", "tok_cond_bcast",
+           "tok_exact_clean", "tok_adaln_packed", "tok_qkv_packed", "tok_qkvg_packed", "tok_adaln_w8", "tok_mm2d", "tok_min_mm", "tok_min_mm_f16", "tok_mm_wide", "tok_attn_mask_fused", "tok_rms_adaln", "tok_rms_adaln_packed", "tok_cond_bcast",
            "trimul_t2pk", "trimul_ln_fused", "ef2_dev_pair_state", "ef2_dev_lm_dropout",
            "trimul_t1_lofi", "t1_ln_nogb", "trimul_t1_xn8", "trimul_t1_wpair", "opm_fused", "atom_dit_fuse", "atom_sdpa_frame")
 # Named but in no shared mode set until their fold grade puts them in one. ESMFold2's own --fast set
@@ -1250,7 +1250,7 @@ UNGRADED_LEVERS = frozenset({"trimul_t2pk", "trimul_ln_fused", "trimul_t1_b8b", 
                              "dit_cond_l1", "dit_act_l1", "pair_ln", "pair_ln_hm", "apb_qkvf_bf16", "dit_w8", "dit_qkvf_h2",
                              "dit_ew_f32", "dit_sparse_a2t", "dit_cond_sh8", "atom_trans_gres", "pair_trans_pb", "pair_trans_pb_lofi",
                              "diff_lanes", "dit_sig_bf16", "dit_sig_cons", "dit_gres_m2", "dit_gres_96", "dit_fc12g_b2a_96", "dit_fc12g_f32", "dit_fc12g_fpu", "dit_lofi", "dit_act_l1_tok", "dit_cond_l1_b1",
-                             "tok_exact_clean", "tok_adaln_packed", "tok_qkv_packed", "tok_qkvg_packed", "tok_adaln_w8", "tok_mm2d", "tok_min_mm", "tok_min_mm_f16", "tok_attn_mask_fused", "tok_rms_adaln", "tok_rms_adaln_packed", "tok_cond_bcast", "opm_fused", "atom_dit_fuse", "atom_sdpa_frame"})
+                             "tok_exact_clean", "tok_adaln_packed", "tok_qkv_packed", "tok_qkvg_packed", "tok_adaln_w8", "tok_mm2d", "tok_min_mm", "tok_min_mm_f16", "tok_mm_wide", "tok_attn_mask_fused", "tok_rms_adaln", "tok_rms_adaln_packed", "tok_cond_bcast", "opm_fused", "atom_dit_fuse", "atom_sdpa_frame"})
 # trimul_gin is fast-only. Fast grade (fast vs fast+trimul_gin, Wormhole, 9DBP/9W89/9W8A, 21 paired folds)
 # PASS: docking 5/21 -> 9/21, every CI covers 0 or sits on the better side. Normal grade against stack6
 # (23 paired folds) FAIL on dockq, lddt_ca and irmsd. The loss is two 9W8A cold folds, where stack6 lands
@@ -3154,6 +3154,10 @@ class _SigColWin(_ColWin):
     """_ColWin whose consumer applies exact bf16 sigmoid in-kernel (dit_sig_cons)."""
 
 
+class _SigBf16ColWin(_SigColWin):
+    """_SigColWin whose consumer applies ttnn.sigmoid-exact bf16 LLK sigmoid (matches sig_bf16 bit-for-bit)."""
+
+
 def _win_addcmul(x, y, win):
     """`x + y * win` with `win` read in place, or None where `addcmul_at` declines."""
     t, off, width, row = win
@@ -3620,6 +3624,7 @@ def dit_gres_mm(x, w, gate, resid, ckc, k1, memory_config=None):
             x, w, tuple(gate) if isinstance(gate, _ColWin) else gate, resid, ckc,
             memory_config=memory_config or ttnn.DRAM_MEMORY_CONFIG, kb=4,
             sig_gate=isinstance(gate, _SigColWin),
+            sig_bf16=isinstance(gate, _SigBf16ColWin),
         )
         if out is not None:
             DIT_GRES_STATS[0] += 1
@@ -19044,6 +19049,7 @@ class ConditionedTransitionBlock(Module):
                     memory_config=out_mc or ttnn.DRAM_MEMORY_CONFIG,
                     exact_partials=not lever("dit_fc12g_f32"),
                     sig_gate=isinstance(s_out, _SigColWin),
+                    sig_bf16=isinstance(s_out, _SigBf16ColWin),
                     mul_fpu=lever("dit_fc12g_fpu"),
                 )
                 if fused_out is not None:
@@ -19803,11 +19809,20 @@ class DiffusionTransformer(Module):
             pass  # the terms arrive computed, as row blocks of several steps
         elif ch_cfg is not None:
             ch_g, ch_pc = ch_cfg
+            sig_cons_o = (
+                lever("dit_sig_cons") and lever("dit_gres_96") and lever("dit_gres_n3")
+                and not lever("dit_lean") and lever("dit_fc12g_b2a_96") and lever("dit_shard")
+                and lever("dit_fc123g") and lever("silu_f32") and lever("dit_gres")
+                and not is_wormhole() and not ops.taping() and not self.atom_level
+                and COMPUTE_GRID_MAIN[0] >= 11 and COMPUTE_GRID_MAIN[1] >= 9
+                and s.dtype == ttnn.bfloat16 and a.dtype == ttnn.bfloat16
+                and prod(int(x) for x in tuple(a.padded_shape)[:-1]) == 512 and self.dim == 768
+            )
             cond_ch = (
                 ch_g, ch_pc, self._cond_weights_chunks(ch_g), self._cond_ckc(),
                 ttnn.layer_norm(s, epsilon=1e-5, compute_kernel_config=self.compute_kernel_config,
                                 memory_config=ttnn.L1_MEMORY_CONFIG),
-                [None, None, None], [-1],
+                [None, None, None], [-1], sig_cons_o,
             )
         elif l1_cfg is not None:
             # dit_cond_l1: wide batched token DiT (M > 64 tiles) projects each layer's [D, 2D] scale/shift/gate
@@ -19876,7 +19891,7 @@ class DiffusionTransformer(Module):
                 return (_SigTerms((w(sc, 0), w(sh, 0))), w(so, 0),
                         _SigTerms((w(sc, 1), w(sh, 1))), w(so, 1)), ()
             if cond_ch is not None:
-                ch_g, ch_pc, wch, ckc, s_hat_l1, ch_live, ch_idx = cond_ch
+                ch_g, ch_pc, wch, ckc, s_hat_l1, ch_live, ch_idx, sig_cons_o = cond_ch
                 ci, loc = divmod(i, ch_g)
                 if ci != ch_idx[0]:
                     for k in range(3):
@@ -19888,17 +19903,21 @@ class DiffusionTransformer(Module):
                     sc_c = ttnn.linear(s_hat_l1, sw, bias=sb, compute_kernel_config=ckc, program_config=ch_pc, memory_config=mc)
                     sh_c = ttnn.linear(s_hat_l1, bw, compute_kernel_config=ckc, program_config=ch_pc, memory_config=mc)
                     so_c = ttnn.linear(s, ow, bias=ob, compute_kernel_config=ckc, program_config=ch_pc, memory_config=mc)
-                    so_s = _sig_bf16.sigmoid(so_c, in_place=True, depth=8)
-                    if so_s is None:
-                        so_s = ttnn.sigmoid(so_c, memory_config=mc)
-                        ttnn.deallocate(so_c)
+                    if sig_cons_o:
+                        so_s = so_c
+                    else:
+                        so_s = _sig_bf16.sigmoid(so_c, in_place=True, depth=8)
+                        if so_s is None:
+                            so_s = ttnn.sigmoid(so_c, memory_config=mc)
+                            ttnn.deallocate(so_c)
                     ch_live[:] = [sc_c, sh_c, so_s]
                     ch_idx[0] = ci
                 sc_c, sh_c, so_s = ch_live
                 w = lambda t, j: _ColWin(t, (2 * loc + j) * d, d)  # noqa: E731
                 ws = lambda t, j: _SigColWin(t, (2 * loc + j) * d, d)  # noqa: E731
-                return (_SigTerms((ws(sc_c, 0), w(sh_c, 0))), w(so_s, 0),
-                        _SigTerms((ws(sc_c, 1), w(sh_c, 1))), w(so_s, 1)), ()
+                wo = (lambda t, j: _SigBf16ColWin(t, (2 * loc + j) * d, d)) if sig_cons_o else w  # noqa: E731
+                return (_SigTerms((ws(sc_c, 0), w(sh_c, 0))), wo(so_s, 0),
+                        _SigTerms((ws(sc_c, 1), w(sh_c, 1))), wo(so_s, 1)), ()
             if cond_l1 is not None:
                 s_hat, wp, ckc, cfg, sh_cfg = cond_l1
                 sw, sb, bw, ow, ob = wp[i]
