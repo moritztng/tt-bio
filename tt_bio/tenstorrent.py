@@ -3634,7 +3634,7 @@ def dit_gres_mm(x, w, gate, resid, ckc, k1, memory_config=None):
         and COMPUTE_GRID_MAIN[0] >= 11 and COMPUTE_GRID_MAIN[1] >= 9
         and (
             (lever("dit_gres_n3") and not lever("dit_lean")
-             and (kt, nt) in ((32, 24), (48, 24)) and mt == 16 and resid.dtype == ttnn.bfloat16)
+             and (kt, nt) in ((32, 24), (48, 24)) and mt > 0 and mt % 16 == 0 and resid.dtype == ttnn.bfloat16)
             or (not lever("dit_gres_n3") and (kt, nt) in ((24, 24), (32, 24), (48, 24))
                 and mt > 0 and mt % 16 == 0 and resid.dtype in (ttnn.bfloat16, ttnn.float32))
         )
