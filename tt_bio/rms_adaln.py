@@ -421,8 +421,8 @@ def _build_bw(x, d, g_pre, dx, dg, rh: int, kt: int, eps: float):
 
 
 @_ops.fused_kernel("rms_adaln")
-def rms_adaln(x, g_pre, beta, eps: float = 1e-5):
-    """`rms_norm(x, eps) * sigmoid(g_pre) + beta` in one Tensix program, or None on decline."""
+def rms_adaln(x, g_pre, beta, eps: float = 1e-5, *, pre_sigmoid: bool = False, memory_config=None):
+    """`rms_norm(x, eps) * (g_pre if pre_sigmoid else sigmoid(g_pre)) + beta` in one Tensix program, or None."""
     if not eligible_fwd(x, g_pre, beta):
         STATS[1] += 1
         return None
@@ -431,13 +431,14 @@ def rms_adaln(x, g_pre, beta, eps: float = 1e-5):
     rh = math.prod(pad[:-1]) // TILE
     dev = x.device()
     gs = dev.compute_with_storage_grid_size()
-    key = (_dev_key(dev), rh, kt, float(eps), gs.x, gs.y,
+    mc = ttnn.DRAM_MEMORY_CONFIG if memory_config is None else memory_config
+    key = (bool(pre_sigmoid), _dev_key(dev), rh, kt, float(eps), gs.x, gs.y,
            x.memory_config().buffer_type, g_pre.memory_config().buffer_type,
-           beta.memory_config().buffer_type)
-    out = ttnn.allocate_tensor_on_device(x.shape, ttnn.bfloat16, ttnn.TILE_LAYOUT, dev, ttnn.DRAM_MEMORY_CONFIG)
+           beta.memory_config().buffer_type, mc.buffer_type)
+    out = ttnn.allocate_tensor_on_device(x.shape, ttnn.bfloat16, ttnn.TILE_LAYOUT, dev, mc)
     entry = _FWD_CACHE.get(key)
     if entry is None:
-        entry = _build_fwd(x, g_pre, beta, out, rh, kt, eps)
+        entry = _build_fwd(x, g_pre, beta, out, rh, kt, eps, pre_sigmoid=pre_sigmoid)
         _FWD_CACHE[key] = entry
     common_r = [x.buffer_address(), g_pre.buffer_address(), beta.buffer_address()]
     common_w = [out.buffer_address()]
