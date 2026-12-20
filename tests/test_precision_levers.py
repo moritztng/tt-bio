@@ -45,9 +45,10 @@ def test_a_model_names_its_own_sets_and_the_harness_switch_still_wins(monkeypatc
     assert all(of3.WH_NORMAL_LEVERS | v <= of3.WH_FAST_LEVERS for v in of3.WH_NORMAL_MODEL_LEVERS.values())
     bh_normal, bh_fast = of3.BH_MODEL_LEVERS["openfold3"]
     assert set(of3.BH_MODEL_LEVERS) == {"openfold3"} and (bh_normal | bh_fast) <= set(T.LEVERS)
-    assert bh_fast - of3.FAST_LEVERS == of3._OF3_BH_TRUNK | {"ws_lut2", "dit_hifi2"}
+    assert bh_fast - of3.FAST_LEVERS == of3._OF3_BH_TRUNK | {"ws_lut2", "dit_hifi2"} | (of3._OF3_BH_FAST_2X - of3.FAST_LEVERS)
     assert of3.FAST_LEVERS - bh_fast == {"trimul_t2cm"} and "trimul_t2cm" not in bh_normal
-    assert bh_normal - bh_fast == {"pair_trans_pb", "ws_resid", "transition_b8", "pair_ln"}   # 9HL2 pose loss in --fast
+    assert bh_normal - bh_fast == {"pair_trans_pb", "transition_b8", "pair_ln"}   # 9HL2 pose loss in --fast
+    assert not ({"opm_prologue", "opm_fused", "opm_b8cfg", "dit_lofi"} & bh_fast)
 
 
 def test_parse_expands_modes_and_rejects_unknown_names():
