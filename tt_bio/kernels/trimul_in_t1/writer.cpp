@@ -166,7 +166,32 @@ void kernel_main() {
             uint32_t page = page0;
             constexpr bool GO_TRID = (T1_GOUT_FL == 2) || (T1_GOUT_FL == 3);
             constexpr bool GO_DBL = (T1_GOUT_FL == 1) || (T1_GOUT_FL == 3);
-            if constexpr (GO_DBL) {
+            constexpr bool GO_PP = (T1_GOUT_FL == 4);
+            if constexpr (GO_PP) {
+                for (uint32_t il = 0; il < IL; ++il, page += St * NTGT) {
+                    const uint32_t tr = 2u + (il & 1u);
+                    T1P_T(tw);
+                    cb_wait_front(go_cb, il ? 2 * NG : NG);
+                    T1P_ADD(GOUT_WAIT, tw);
+                    T1P_T(tgw);
+                    uint32_t r = get_read_ptr(go_cb) + (il ? NG * tg : 0u);
+                    noc_async_write_set_trid(tr);
+                    for (uint32_t n = 0; n < NG; ++n, r += tg) {
+                        if constexpr (!(ABL & 64) && !(ABL & 8192))
+                            noc_async_write_page(page + n, og, r);
+                    }
+                    if (il) {
+                        noc_async_write_flushed_with_trid(2u + ((il - 1u) & 1u));
+                        cb_pop_front(go_cb, NG);
+                    }
+                    T1P_ADD(GOUT_WR, tgw);
+                }
+                T1P_T(tgw_end);
+                noc_async_write_flushed_with_trid(2u + ((IL - 1u) & 1u));
+                cb_pop_front(go_cb, NG);
+                noc_async_write_set_trid(0);
+                T1P_ADD(GOUT_WR, tgw_end);
+            } else if constexpr (GO_DBL) {
                 static_assert(IL % 2 == 0, "T1_GOUT_FL double-buffer requires even IL");
                 for (uint32_t il = 0; il < IL; il += 2, page += 2 * St * NTGT) {
                     T1P_T(tw0);
