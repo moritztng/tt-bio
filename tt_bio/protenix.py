@@ -3139,6 +3139,46 @@ class ConfidenceHead:
             return z_base  # on the chip already (`_confidence_upload_early`), or kept on the host
         return _T.upload(z_base, ttnn.bfloat16, self.dev)
 
+    def z_base_from_device(self, s_inputs, z_tt, NT, fp32=True):
+        """Build resident bf16 `z_base` directly from device `z_tt` without a PCIe round trip.
+        Matches `z_base_host` (s1+s2 broadcast add in fp32 when `fp32=True`, padded to
+        `bucketed_width(NT)` with `_pad_poison()`). Does not consume or mutate `z_tt`."""
+        import torch, torch.nn.functional as F, ttnn
+        s1 = F.linear(s_inputs, self._g("linear_no_bias_s1.weight"))
+        s2 = F.linear(s_inputs, self._g("linear_no_bias_s2.weight"))
+        c_z = int(z_tt.shape[-1])
+        Nr = int(z_tt.shape[-2])
+        z4 = z_tt if len(z_tt.shape) == 4 else ttnn.reshape(z_tt, (1, Nr, Nr, c_z))
+        sliced = False
+        if Nr > NT:
+            z4 = ttnn.slice(z4, [0, 0, 0, 0], [1, NT, NT, c_z])
+            sliced = True
+        dt = ttnn.float32 if fp32 else ttnn.bfloat16
+        tdt = torch.float32 if fp32 else torch.bfloat16
+        s1_t = ttnn.from_torch(s1.to(tdt).reshape(1, NT, 1, c_z).contiguous(),
+                               layout=ttnn.TILE_LAYOUT, device=self.dev, dtype=dt)
+        s2_t = ttnn.from_torch(s2.to(tdt).reshape(1, 1, NT, c_z).contiguous(),
+                               layout=ttnn.TILE_LAYOUT, device=self.dev, dtype=dt)
+        if fp32:
+            zf = ttnn.typecast(z4, ttnn.float32)
+            if sliced:
+                ttnn.deallocate(z4)
+            t1 = ttnn.add(zf, s1_t); ttnn.deallocate(zf); ttnn.deallocate(s1_t)
+            t2 = ttnn.add(t1, s2_t); ttnn.deallocate(t1); ttnn.deallocate(s2_t)
+            out = ttnn.typecast(t2, ttnn.bfloat16); ttnn.deallocate(t2)
+        else:
+            t1 = ttnn.add(z4, s1_t); ttnn.deallocate(s1_t)
+            if sliced:
+                ttnn.deallocate(z4)
+            out = ttnn.add(t1, s2_t); ttnn.deallocate(t1); ttnn.deallocate(s2_t)
+        Np = bucketed_width(NT)
+        if Np > NT:
+            p = ttnn.pad(out, padding=((0, 0), (0, Np - NT), (0, Np - NT), (0, 0)),
+                         value=float(_pad_poison()))
+            ttnn.deallocate(out)
+            out = p
+        return out
+
     def confidence_device(self, s_inputs, s_trunk, z_base_dev, coords, feats):
         """Device-resident confidence forward. z_base_dev is the RESIDENT bf16
         device tensor from z_base_device() (z_trunk + s1 + s2, fp32-computed once
@@ -4309,7 +4349,7 @@ class Protenix:
         return hostlane.done(self.confidence_head.z_base_upload(z))
 
     def _confidences(self, s_inputs, s_trunk, z_trunk, z_base, coords, feats, keep_logits=False, distogram=False,
-                     later=False):
+                     later=False, pre_dist=None):
         """One confidence dict per sample in `coords`: on the device when `_confidence_start` gave
         a z_base, else the host heads. `z_trunk` is a host-lane Future of the trunk pair.
         keep_logits adds each sample's pae/pde/plddt logits and the fold's distogram contact
@@ -4321,7 +4361,7 @@ class Protenix:
         ch = self.confidence_head
         dist = None
         if keep_logits or distogram:
-            dist = hostlane.submit(lambda: self.distogram_logits(z_trunk.result()))
+            dist = pre_dist if pre_dist is not None else hostlane.submit(lambda: self.distogram_logits(z_trunk.result()))
             if keep_logits:
                 from .protenix_output import contact_probs
                 contact = hostlane.submit(lambda: contact_probs(dist.result(), grid=self.distogram_grid))
@@ -4357,6 +4397,31 @@ class Protenix:
         d = F.linear(z_trunk.float(), self._w["distogram_head.linear.weight"].float(),
                      self._w["distogram_head.linear.bias"].float())
         return d + d.transpose(0, 1)
+
+    def distogram_logits_device(self, z_tt, NT):
+        """Device DistogramHead on resident trunk pair `z_tt`: L(z) + L(z)^T downloaded as fp32
+        (NT, NT, n_bins), avoiding the full (NT, NT, c_z) host download. Does not mutate `z_tt`."""
+        import ttnn
+        cache = getattr(self, "_distogram_dev", None)
+        if cache is None:
+            w_d = ttnn.from_torch(
+                self._w["distogram_head.linear.weight"].t().to(torch.bfloat16).contiguous(),
+                layout=ttnn.TILE_LAYOUT, device=self.dev, dtype=ttnn.bfloat16)
+            b_d = ttnn.from_torch(
+                self._w["distogram_head.linear.bias"].reshape(1, 1, 1, -1).to(torch.bfloat16).contiguous(),
+                layout=ttnn.TILE_LAYOUT, device=self.dev, dtype=ttnn.bfloat16)
+            cache = (w_d, b_d)
+            self._distogram_dev = cache
+        w_d, b_d = cache
+        c_z = int(z_tt.shape[-1])
+        Nr = int(z_tt.shape[-2])
+        z4 = z_tt if len(z_tt.shape) == 4 else ttnn.reshape(z_tt, (1, Nr, Nr, c_z))
+        dl = ttnn.linear(z4, w_d, bias=b_d)
+        dlt = ttnn.permute(dl, (0, 2, 1, 3))
+        ds = ttnn.add(dl, dlt)
+        d_host = _T.download(ds)
+        ttnn.deallocate(dl); ttnn.deallocate(dlt); ttnn.deallocate(ds)
+        return torch.Tensor(d_host).float().reshape(Nr, Nr, -1)[:NT, :NT].contiguous()
 
     @_under_size_levers
     def fold(self, feats, *, n_step=200, n_sample=1, seed=None, progress_fn=None,
