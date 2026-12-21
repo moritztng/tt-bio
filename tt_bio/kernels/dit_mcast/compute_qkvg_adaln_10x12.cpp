@@ -55,24 +55,23 @@ void kernel_main() {
     auto sum_parts_2rows = [&]() {
         cb_wait_front(cb_ln_parts, 24);
         cb_reserve_back(cb_ln_stats, 2);
-        reconfig_data_format_srca(cb_ln_parts);
+        reconfig_data_format(cb_ln_parts, cb_ln_parts);
         pack_reconfig_data_format(cb_ln_stats);
+        tile_regs_acquire();
         for (uint32_t r = 0; r < 2; ++r) {
             const uint32_t base = r * 12;
-            tile_regs_acquire();
-            copy_tile_to_dst_init_short(cb_ln_parts);
-            copy_tile(cb_ln_parts, base, 0);
-            for (uint32_t k = 1; k < 12; ++k) {
-                copy_tile_to_dst_init_short(cb_ln_parts);
-                copy_tile(cb_ln_parts, base + k, 1);
-                add_binary_tile_init();
-                add_binary_tile(0, 1, 0);
+            add_tiles_init(cb_ln_parts, cb_ln_parts, false);
+            add_tiles(cb_ln_parts, cb_ln_parts, base + 0, base + 1, r);
+            add_tiles_init(cb_ln_parts, cb_ln_parts, true);
+            for (uint32_t k = 2; k < 12; k += 2) {
+                add_tiles(cb_ln_parts, cb_ln_parts, base + k, base + k + 1, r);
             }
-            tile_regs_commit();
-            tile_regs_wait();
-            pack_tile(0, cb_ln_stats);
-            tile_regs_release();
         }
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_tile(0, cb_ln_stats);
+        pack_tile(1, cb_ln_stats);
+        tile_regs_release();
         cb_push_back(cb_ln_stats, 2);
         cb_pop_front(cb_ln_parts, 24);
     };
