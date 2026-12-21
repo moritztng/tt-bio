@@ -200,14 +200,14 @@ def _split_mult8(total: int, n: int) -> list[tuple[int, int]]:
     return _split_mult(total, n, 8)
 
 
-def plan_chunks(S: int, B: int, n_groups: int = 6) -> tuple[int, int, int, int] | None:
+def plan_chunks(S: int, B: int, n_groups: int = 6, allow_q_loop: bool = True) -> tuple[int, int, int, int] | None:
     """Return (q_chunk, k_chunk, batch_pf, q_pf) for sequence S and batch B on n_groups core groups."""
     if S % (2 * TILE) != 0 or B % TILE != 0 or S > 1024 or S < 64 or B < 64 or n_groups < 1:
         return None
     k_chunk = S
     q_chunk = Q_CHUNK_OVERRIDE if Q_CHUNK_OVERRIDE else (192 if S > 512 else min(256, S))
     q_num_chunks = -(-S // q_chunk)
-    if Q_LOOP_GROUPS and q_num_chunks > 1 and S % q_chunk == 0 and (q_chunk // TILE) >= 2:
+    if allow_q_loop and Q_LOOP_GROUPS and q_num_chunks > 1 and S % q_chunk == 0 and (q_chunk // TILE) >= 2:
         batch_pf = min(n_groups, B // 8)
         if batch_pf < 1:
             return None
@@ -265,7 +265,16 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
     DH = int(q.shape[3])
     assert H in (4, 8, 10, 12, 14, 16) and DH == 32, (H, DH)
     groups = core_groups(grid, H)
-    cfg = plan_chunks(S, B, len(groups))
+    wh = is_wormhole()
+    can_q_loop = (
+        TAIL_STREAMING == 4
+        and not wh
+        and QK_SEED_SRCB > 0
+        and mask.dtype == q.dtype
+        and not (TAIL_ABL & 4)
+        and GATE_PACK_THREAD_EN
+    )
+    cfg = plan_chunks(S, B, len(groups), allow_q_loop=can_q_loop)
     assert cfg is not None, (S, B, len(groups))
     q_chunk, k_chunk, batch_pf, q_pf = cfg
     assert len(groups) >= batch_pf * q_pf
@@ -276,7 +285,7 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
 
     want_streaming = (
         TAIL_STREAMING > 0
-        and not is_wormhole()
+        and not wh
         and QK_SEED_SRCB > 0
         and mask.dtype == q.dtype
         and not (TAIL_ABL & 4)
@@ -309,7 +318,6 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
         and Sq_chunk_t <= p["dst_size"]
     )
     use_streaming = use_v4
-    wh = is_wormhole()
     use_zt_split = bool(out_t) and (ZT_NCRISC_TILES > 0) and (not wh)
     zt_var_blk = bool(ZT_VAR_BLK) and bool(out_t)
     zin_early = bool(ZIN_EARLY) and (not wh)
@@ -317,6 +325,8 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
     read_pace = 0 if wh else int(READ_PACE)
     zin_prefetch = bool(ZIN_PREFETCH) and (not wh)
     q_loop_groups = bool(Q_LOOP_GROUPS) and use_v4 and (q_pf == 1) and (p["q_num_chunks"] > 1) and (S % q_chunk == 0)
+    if (q_pf == 1) and (p["q_num_chunks"] > 1) and not q_loop_groups:
+        return None
     q_loop_mode = (2 if int(Q_LOOP_ORDER) == 1 else 1) if q_loop_groups else 0
     mask_all = bool(MASK_ALL) and (q_loop_mode == 2)
     use_reader_tail = use_zt_split or (read_pace > 0) or kv_trid or q_loop_groups
