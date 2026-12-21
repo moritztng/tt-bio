@@ -84,8 +84,9 @@ DRAM_B_PACE = 0
 TA_RB = 1
 #: With TA_RB > 1, read `k` outer / `dr` inner across DRAM banks behind one barrier (helps MT multiples of 12 / split).
 TA_RINNER = False
-#: Auto-select TA_RB/TA_RINNER/a_depth on Wormhole bfp8 transpose_a when TA_RB == 1 (bit-exact, L1-gated).
-TA_RB_AUTO = True
+#: Auto-select TA_RB/TA_RINNER/a_depth on Wormhole bfp8 transpose_a when TA_RB == 1.
+#: Disabled after confirmed Inf/non-determinism on WH mt=11 (336/352 b4 tri_in) from a8703e610d.
+TA_RB_AUTO = False
 #: Per-shape overrides used only when the opt-in `trimul_bres_bh_dram` lever is enabled on Blackhole.
 #: Tuned from live qb2 p300c-dev interleaved sweeps (100% bit-equal to default):
 #: splits b columns across NOC 0 (reader) and NOC 1 (writer) to balance DRAM traffic, with tail_split=2,
