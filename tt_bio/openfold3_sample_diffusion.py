@@ -632,37 +632,6 @@ class OF3SampleDiffusion:
                             ttnn.from_torch(nz_B, layout=ttnn.ROW_MAJOR_LAYOUT, dtype=nz_dt)))
         return pre_smp
 
-    def pack_rollout_many_edm_fused(self, rots_list, trans_list, noise_list, n_atoms, NP,
-                                    t_list, c_tau_list, m_inv_b, step_scale):
-        B = len(rots_list)
-        T = len(rots_list[0])
-        f32 = ttnn.float32
-        nz_dt = ttnn.bfloat16 if os.environ.get("TT_BIO_OF3_NZ_BF16") == "1" else f32
-        sd = self.sigma_data
-        pre_smp = []
-        pre_meta = []
-        for i in range(T):
-            _is, _cs, _co, _it, _h = edm_step_scalars(float(t_list[i]), float(c_tau_list[i]), sd, step_scale)
-            _al = 1.0 + _h * _it * (1.0 - _cs)
-            _be = -_h * _it * _co
-            _mt = torch.empty((B, 20), dtype=torch.float32)
-            for k in range(B):
-                _mt[k, 0:9] = rots_list[k][i].float().t().reshape(9)
-                _mt[k, 9:12] = trans_list[k][i].float().reshape(3)
-                _mt[k, 12] = float(_is)
-                _mt[k, 13] = m_inv_b[k]
-                _mt[k, 14] = float(_cs)
-                _mt[k, 15] = float(_co)
-                _mt[k, 16] = float(_it)
-                _mt[k, 17] = float(_h)
-                _mt[k, 18] = float(_al)
-                _mt[k, 19] = float(_be)
-            nz_B = torch.cat([self._pad_atoms_host(noise_list[k][i].float(), n_atoms[k], NP)
-                              for k in range(B)], dim=0).reshape(B, NP // 32, 96).contiguous()
-            pre_meta.append(ttnn.from_torch(_mt, layout=ttnn.ROW_MAJOR_LAYOUT, dtype=f32))
-            pre_smp.append((None, None, ttnn.from_torch(nz_B, layout=ttnn.ROW_MAJOR_LAYOUT, dtype=nz_dt)))
-        return pre_smp, pre_meta
-
     def release_many_trace_cache(self):
         """Release all persistent ``rollout_many`` traces and static device buffers."""
         cache = self.__dict__.get("_many_trace_cache")
@@ -723,7 +692,7 @@ class OF3SampleDiffusion:
                      means_host, tok_masks, tok_pads, tok_col_pads,
                      n_atoms, NP, nb, n_token, n_tok_pad,
                      rots_list, trans_list, noise_list, t_list, c_tau_list,
-                     step_scale, progress_fn=None, pre_smp=None, kidx_host=None, tok_masks_host=None, pre_meta=None):
+                     step_scale, progress_fn=None, pre_smp=None, kidx_host=None, tok_masks_host=None):
         """Batched cross-fold rollout: B distinct folds in ONE traced [B, NP, 3] edm_device loop.
 
         All B folds share `(n_token, n_tok_pad, NP, nb)` and step schedule, while each fold keeps
@@ -873,6 +842,7 @@ class OF3SampleDiffusion:
                     for (_is, _cs, _co, _it, _h) in _sc_raw
                 ]
                 ab_cache[sched_key] = pre_ab
+        pre_meta = None
         meta_bulk_dev = nz_bulk_dev = step_idx_dev = None
         if use_edm_bulk:
             _sc_raw_m = [edm_step_scalars(float(t_list[i]), float(c_tau_list[i]), sd, step_scale)
@@ -905,7 +875,7 @@ class OF3SampleDiffusion:
                                           layout=ttnn.ROW_MAJOR_LAYOUT, dtype=_nz_dt, device=dev)
             step_idx_dev = ttnn.from_torch(torch.zeros((1, 32), dtype=torch.int32),
                                            layout=ttnn.ROW_MAJOR_LAYOUT, dtype=ttnn.uint32, device=dev)
-        elif use_edm_fused and pre_meta is None:
+        elif use_edm_fused:
             _sc_raw_m = [edm_step_scalars(float(t_list[i]), float(c_tau_list[i]), sd, step_scale)
                          for i in range(T)]
             _m_inv_b = [1.0 / float(atom_masks_host[k].sum().clamp_min(1.0).item()) for k in range(B)]
