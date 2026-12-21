@@ -611,8 +611,21 @@ def _conf_pair_dev(head, ftw, z, s_n, relpos, bonds, bins, mask, n, tm_per_bin):
         else:
             p = ttnn.add(p0, et)
         ttnn.deallocate(et)
-        x = ttnn.clone(p)  # the trunk consumes its input; the residual needs p
-        delta = _trunk_on_device(ftw, _DevPair(x, L), to_host=False)
+        from .tenstorrent import is_wormhole
+        if (nb == L and p.dtype == ttnn.bfloat16 and len(p.shape) == 4
+                and int(p.shape[0]) == 1 and int(p.shape[1]) == int(p.shape[2])
+                and int(p.shape[1]) % 32 == 0 and len(ftw.module.blocks) >= 4
+                and lever("pair_bfp8z") and not is_wormhole()
+                and os.environ.get("TT_BIO_ESMFOLD2_CONF_TYPECAST", "1") != "0"):
+            x = ttnn.typecast(p, ttnn.bfloat8_b)
+            delta = _trunk_on_device(ftw, _DevPair(x, L), to_host=False)
+            if delta.dtype != p.dtype:
+                d_in = delta
+                delta = ttnn.typecast(d_in, p.dtype)
+                ttnn.deallocate(d_in)
+        else:
+            x = ttnn.clone(p)  # the trunk consumes its input; the residual needs p
+            delta = _trunk_on_device(ftw, _DevPair(x, L), to_host=False)
         if nb == L:  # an unpadded pair: the trunk padded its own copy
             delta = _unpad(delta, L)
         ttnn.add_(p, delta)
