@@ -7947,6 +7947,7 @@ _TRIMUL_MM_TRANSPOSE = env_flag("TT_BIO_TRIMUL_MM_TRANSPOSE", TRIMUL_MM_TRANSPOS
 # `perf/util_op_deletes/why_kept.py`; it is what showed the deferral already reaches every call at
 # 512 aa and, before the split path below asked for it, none at 298 aa.
 TRIMUL_MM_TRANSPOSE_STATS: dict = {}
+BRES_T2_FUSE_STATS: list[int] = [0, 0]  # [hits, declines] for opt-in trimul_bres_t2_fuse
 
 
 def _mm_transpose_deferred(program_config) -> bool:
@@ -13314,6 +13315,33 @@ class TriangleMultiplication(Module):
                                         or not x8(out_mc) or not self._x8t_out(add_to_input, stream32)):
                             raise ValueError("unsupported triangle back placement experiment")
                     bres_split = getattr(_bmm_res, "FORCE_SPLIT", 0)
+                    # `trimul_bres_t2_fuse` (opt-in BH-only): fuse bmm_res -> L1 scatter -> retile -> t2pk.
+                    if (lever("trimul_bres_t2_fuse") and not is_wormhole()
+                            and c_done == 0 and int(a_chunk.shape[1]) == self._hidden and n_pairs // group == 1
+                            and stream32 is x_in and g_out_fused is not None
+                            and not x_normed and not add_to_input
+                            and self.p_out_bias is None and not ops.taping() and stats_out is None
+                            and not back_ln_skip and not rows_tail_now()
+                            and self._t2_zero_ln_b
+                            and a_chunk.dtype == ttnn.bfloat8_b and b_chunk.dtype == ttnn.bfloat8_b
+                            and g_out_fused.dtype == ttnn.bfloat8_b and x_in.dtype == ttnn.bfloat8_b
+                            and self.out_p_weight.dtype == ttnn.bfloat16):
+                        from . import bres_t2_fuse as _bres_t2_fuse
+                        t2_wp = self._t2_weight_nogb()
+                        fused_z = _bres_t2_fuse.fused_bres_t2(
+                            a_chunk, b_chunk, t2_wp, g_out_fused, x_in,
+                            transpose_a=defer_a, transpose_b=defer_b,
+                            eps=1e-5, grid=tuple(COMPUTE_GRID_MAIN),
+                        )
+                        if fused_z is not None:
+                            ttnn.deallocate(a_chunk)
+                            ttnn.deallocate(b_chunk)
+                            ttnn.deallocate(g_out_fused)
+                            BRES_T2_FUSE_STATS[0] += 1
+                            self.took_residual = True
+                            self.stats_written = False
+                            return fused_z
+                        BRES_T2_FUSE_STATS[1] += 1
                     use_bres = bool(bres_split and branch == "t1" and (
                         bres_split != "auto_l1"
                         or (not is_wormhole() and tuple(a_chunk.shape) == (1, 128, 512, 512) and a_in_l1)))
