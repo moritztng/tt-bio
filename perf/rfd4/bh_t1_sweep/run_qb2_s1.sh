@@ -23,10 +23,10 @@ cleanup() {
 trap cleanup EXIT
 stamp() { date -u +"%Y-%m-%dT%H:%M:%SZ"; }
 
-read -r BSTART BEND < <(python3 "$BOOK" add "$OWNER" "$CARD" 900 --note "rfn-bh-t1-sweep stage1 micro-screen+ABL+PROF")
+read -r BSTART BEND < <(python3 "$BOOK" add "$OWNER" "$CARD" 1500 --note "rfn-bh-t1-sweep stage1 micro-screen+ABL+PROF")
 echo "$(stamp) booked card=$CARD window=${BSTART}..${BEND}"
 while true; do
-  ACTIVE="$(python3 "$BOOK" active "$CARD" --except "$OWNER" 2>&1 || true)"
+  ACTIVE="$(python3 "$BOOK" active "$CARD" --except "$OWNER" 2>/dev/null || true)"
   NOW="$(date +%s)"
   BUSY="$(lsof -t "/dev/tenstorrent/${CARD}" 2>/dev/null | wc -l || echo 0)"
   if [ "$NOW" -ge "$BSTART" ] && [ -z "$ACTIVE" ] && [ "$BUSY" -eq 0 ]; then
@@ -34,8 +34,11 @@ while true; do
     break
   fi
   if [ "$NOW" -ge "$BEND" ]; then
-    read -r BSTART BEND < <(python3 "$BOOK" add "$OWNER" "$CARD" 900 --note "rfn-bh-t1-sweep stage1 micro-screen+ABL+PROF")
+    read -r BSTART BEND < <(python3 "$BOOK" add "$OWNER" "$CARD" 1500 --note "rfn-bh-t1-sweep stage1 micro-screen+ABL+PROF")
     echo "$(stamp) renewed booking window=${BSTART}..${BEND}"
+  elif [ "$NOW" -lt "$BSTART" ]; then
+    # Re-run add to pull forward if the ahead job finishes early (never slides later).
+    read -r BSTART BEND < <(python3 "$BOOK" add "$OWNER" "$CARD" 1500 --note "rfn-bh-t1-sweep stage1 micro-screen+ABL+PROF")
   fi
   echo "$(stamp) waiting card=$CARD active=${ACTIVE:-none} busy=$BUSY start=$BSTART now=$NOW"
   sleep 20
@@ -43,7 +46,7 @@ done
 
 mkdir -p "$OUT"
 cd "$ROOT"
-timeout 780 "$PY" "$ROOT/perf/rfd4/bh_t1_sweep/screen_bh_t1.py" \
+timeout 1200 "$PY" "$ROOT/perf/rfd4/bh_t1_sweep/screen_bh_t1.py" \
   --shapes 512x4,256x32,128x128 \
   --abl-shapes 512x4 \
   --rounds 4 --burst 4 \
