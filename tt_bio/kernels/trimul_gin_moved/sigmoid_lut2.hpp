@@ -134,6 +134,9 @@ __attribute__((always_inline)) inline void _gate_lut2z_rows_() {
 template <uint32_t NTILES = 1>
 ALWI void _sig_lut2_tiles_pack_nostall_(uint32_t idst0) {
     math::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(idst0);
+#ifndef ARCH_BLACKHOLE
+    math::set_addr_mod_base();
+#endif
     TTI_STALLWAIT(p_stall::STALL_SFPU, SIG_PACK_STALL);
 #pragma GCC unroll 0
     for (uint32_t f = 0; f < 4 * NTILES; ++f) {
@@ -142,12 +145,18 @@ ALWI void _sig_lut2_tiles_pack_nostall_(uint32_t idst0) {
         math::inc_dst_addr<8>();
     }
     TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::WAIT_SFPU);
+#ifndef ARCH_BLACKHOLE
+    math::clear_addr_mod_base();
+#endif
     math::clear_dst_reg_addr();
 }
 
 template <uint32_t GAP, uint32_t NTILES = 2>
 ALWI void _gate_lut2z_tiles_pack_nostall_(uint32_t ip0) {
     math::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(ip0);
+#ifndef ARCH_BLACKHOLE
+    math::set_addr_mod_base();
+#endif
     TTI_STALLWAIT(p_stall::STALL_SFPU, SIG_PACK_STALL);
 #pragma GCC unroll 0
     for (uint32_t f = 0; f < 4 * NTILES; ++f) {
@@ -156,6 +165,9 @@ ALWI void _gate_lut2z_tiles_pack_nostall_(uint32_t ip0) {
         math::inc_dst_addr<8>();
     }
     TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::WAIT_SFPU);
+#ifndef ARCH_BLACKHOLE
+    math::clear_addr_mod_base();
+#endif
     math::clear_dst_reg_addr();
 }
 #endif
@@ -169,6 +181,8 @@ ALWI void sigmoid_lut2_init() {
 }
 
 ALWI void sigmoid_lut2_tile_noinit(uint32_t idst) {
+    // _llk_math_eltwise_unary_sfpu_params_ calls _llk_math_eltwise_unary_sfpu_start_/_done_,
+    // which already set/clear addr_mod_base on WH B0 so SIG_LUT2_AMOD (ADDR_MOD_3) maps to ADDR_MOD_7.
     MATH((_llk_math_eltwise_unary_sfpu_params_<false>(
         []() __attribute__((always_inline)) { ckernel::sfpu::_sig_lut2_rows_<8>(); }, idst, (int)VectorMode::RC)));
 }

@@ -129,8 +129,52 @@ def _bh_dram_512_b4(transpose_a: bool, transpose_b: bool) -> dict:
     }
 
 
+#: On 512 b1 (`[1, 256, 512, 512]` bfloat8_b, Galaxy .33 chip 23, 1350 MHz, 160 W):
+#: - bfp8 out (Galaxy .33 chips 20/23, 1350 MHz, 160 W):
+#:   - tri_out (ta=False, tb=True): sb6_ts2_ov_ob_od4 = 0.5248 ms (pcc=0.999607 vs bf16 ref 0.7248 ms)
+#:   - tri_in  (ta=True,  tb=False): sb8_ts2_bp4_ap8 = 0.5428 ms (pcc=0.999530 vs bf16 ref 0.7753 ms)
+#: - bf16 out (bit-exact vs tail_split=8):
+#:   - tri_out (ta=False, tb=True): sb10_ts4_abk = 0.6984 ms
+#:   - tri_in  (ta=True,  tb=False): sb10_ts4_abk = 0.7404 ms
+def _bh_dram_512_b1(transpose_a: bool, transpose_b: bool, out_dtype=None) -> dict:
+    if out_dtype == ttnn.bfloat8_b:
+        if transpose_a and not transpose_b:
+            return {
+                "b_split_cols": 8,
+                "tail_split": 2,
+                "a_depth": 16,
+                "a_bulk": True,
+                "b_ovlp": True,
+                "b0_ovlp": True,
+                "m2n2": True,
+                "b_pace": 4,
+                "a_pace": 8,
+            }
+        return {
+            "b_split_cols": 6,
+            "tail_split": 2,
+            "b_ovlp": True,
+            "b0_ovlp": True,
+            "m2n2": True,
+            "out_batch": True,
+            "out_depth": 4,
+        }
+    return {
+        "b_split_cols": 10,
+        "tail_split": 4,
+        "a_depth": 16,
+        "a_bulk": True,
+        "b_ovlp": True,
+        "b0_ovlp": True,
+        "m2n2": True,
+        "out_batch": True,
+        "out_depth": 4,
+    }
+
+
 BH_DRAM_CFG: dict = {
     (4, 256, 512, 512): _bh_dram_512_b4,
+    (1, 256, 512, 512): _bh_dram_512_b1,
 }
 
 #: Wormhole 336 b4 ([4, 256, 352, 352] bfp8, 8x9=72 cores) split-B configs from sweep_v4 (`.103`, AICLK 992-1000 MHz):
@@ -158,22 +202,74 @@ def _wh_dram_352_b4(transpose_a: bool, transpose_b: bool) -> dict:
     }
 
 
+#: Wormhole 512 b1 ([1, 256, 512, 512] bfp8, 8x9=72 cores) split-B configs from w44-bmm-splitb (`.103`, AICLK 1000 MHz):
+#:   tri_out (ta=False, tb=True): 1.3604 -> 1.3016 ms (-4.32%; max_abs=0.0 vs tail_split=8)
+#:   tri_in  (ta=True,  tb=True): 1.6122 -> 1.3612 ms (-15.57%; max_abs=0.0 vs tail_split=8)
+def _wh_dram_512_b1(transpose_a: bool, transpose_b: bool) -> dict:
+    if transpose_a:
+        return {
+            "b_split_cols": 8,
+            "tail_split": 8,
+            "a_depth": 16,
+            "a_bulk": True,
+            "b_ovlp": True,
+            "b0_ovlp": True,
+            "b_pace": 8,
+        }
+    return {
+        "b_split_cols": 8,
+        "tail_split": 8,
+        "a_depth": 16,
+        "a_bulk": True,
+        "b_ovlp": True,
+        "b0_ovlp": True,
+        "b_pace": 4,
+        "a_pace": 16,
+    }
+
+
 #: Per-shape overrides used only when the opt-in `trimul_bres_wh_dram` lever is enabled on Wormhole.
 WH_DRAM_CFG: dict = {
     (4, 256, 352, 352): _wh_dram_352_b4,
+    (1, 256, 512, 512): _wh_dram_512_b1,
 }
 
 
-def dram_kwargs(a, b, transpose_a=False, transpose_b=False) -> dict:
+#: Wormhole 512 b1 ([1, 256, 512, 512] bf16, 8x9=72 cores) split-B config from w44-bmm-splitb (`.103`, AICLK 1000 MHz):
+#:   tri_out (ta=False, tb=True): 2.2831 -> 2.0744 ms (-9.14%; max_abs=0.0 vs tail_split=8)
+#:   tri_in  (ta=True,  tb=True): 2.4905 -> 2.1559 ms (-13.43%; max_abs=0.0 vs tail_split=8)
+def _wh_dram_512_b1_bf16(transpose_a: bool, transpose_b: bool) -> dict:
+    return {
+        "b_split_cols": 8,
+        "tail_split": 8,
+        "a_depth": 2,
+        "m2n2": True,
+        "b_ovlp": True,
+    }
+
+
+WH_DRAM_CFG_BF16: dict = {
+    (1, 256, 512, 512): _wh_dram_512_b1_bf16,
+}
+
+
+def dram_kwargs(a, b, transpose_a=False, transpose_b=False, out_dtype=None) -> dict:
     """Return `bmm_res.matmul` kwargs for the opt-in `trimul_bres_bh_dram` / `trimul_bres_wh_dram` levers."""
     base = {"tail_split": DRAM_TAIL_SPLIT, "res_a": bool(FORCE_RES_A)}
-    if a.dtype != ttnn.bfloat8_b or b.dtype != ttnn.bfloat8_b:
+    is_wh = _tt().arch_name() == "wormhole_b0"
+    if a.dtype == ttnn.bfloat8_b and b.dtype == ttnn.bfloat8_b:
+        table = WH_DRAM_CFG if is_wh else BH_DRAM_CFG
+    elif is_wh and a.dtype == ttnn.bfloat16 and b.dtype == ttnn.bfloat16:
+        table = WH_DRAM_CFG_BF16
+    else:
         return base
-    table = WH_DRAM_CFG if _tt().arch_name() == "wormhole_b0" else BH_DRAM_CFG
     cfg = table.get(tuple(int(d) for d in a.shape))
     if not cfg:
         return base
     if callable(cfg):
+        import inspect
+        if "out_dtype" in inspect.signature(cfg).parameters:
+            return {**base, **cfg(transpose_a, transpose_b, out_dtype=out_dtype)}
         return {**base, **cfg(transpose_a, transpose_b)}
     return {**base, **cfg}
 def _parse_whole_ch(v: str) -> bool | int | tuple[int, int]:
