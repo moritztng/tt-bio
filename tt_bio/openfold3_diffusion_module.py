@@ -205,9 +205,13 @@ class AtomPairUpdate(Module):
         self.w_pm5 = up("pair_mlp.5.weight")
 
     def _lin(self, x, w, activation=None):
+        import os as _os
+        cg = (None if (_os.environ.get("TT_BIO_OF3_AUTO_CG") == "1"
+                       and len(x.shape) == 3 and int(x.shape[1]) > 1024 and int(x.shape[-1]) == 128)
+              else CORE_GRID_MAIN)
         return ops.linear(x, w, activation=activation,
                           compute_kernel_config=self.compute_kernel_config,
-                          core_grid=CORE_GRID_MAIN)
+                          core_grid=cg)
 
     def __call__(self, cl_pad, plm, key_block_idxs_tt, valid_mask, pair_mask, NP, nb):
         """cl_pad [1, NP, 128], plm [1, nb, 32, 128, 16] -> updated plm, same shape."""
@@ -326,9 +330,13 @@ class OF3DiffusionModule(Module):
                                dtype=self._act_dtype)
 
     def _lin(self, x, w, activation=None):
+        import os as _os
+        cg = (None if (_os.environ.get("TT_BIO_OF3_AUTO_CG") == "1"
+                       and len(x.shape) == 3 and int(x.shape[1]) > 1024 and int(x.shape[-1]) == 128)
+              else CORE_GRID_MAIN)
         return ops.linear(x, w, activation=activation,
                           compute_kernel_config=self.compute_kernel_config,
-                          core_grid=CORE_GRID_MAIN)
+                          core_grid=cg)
 
     def __call__(self, si_trunk, si, zij, cl0, plm0, rl_noisy, xl_noisy,
                  atom_mask_col, atom_mask_col_na, atom_to_token_idx_tt,

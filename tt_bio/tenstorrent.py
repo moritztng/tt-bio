@@ -13103,7 +13103,8 @@ class TriangleMultiplication(Module):
                                     tail_split=2, tail_n_split=8, l1_rot=True,
                                     res_a=True, a_chunk_rows=4,
                                     a_pace=0 if defer_a else 4,
-                                    ag_raw=2 if defer_a else None,
+                                    ag_raw=(int(os.environ.get("BR_TA1_AG", "2")) if defer_a else None),
+                                    out_depth=(int(os.environ["BR_TA1_OD"]) if defer_a and "BR_TA1_OD" in os.environ else None),
                                     b_pace=8 if defer_a else 0,
                                     out_dtype=out_dt, out_memory_config=bres_out_mc)
                             # Fallback when res_a declines or is disabled:
@@ -15888,7 +15889,7 @@ class AttentionPairBias(Module):
             ttnn.deallocate(qkv)
             # bias_precomputed: z is ALREADY finish_bias(compute_bias(z)), (1,n_heads,S,S) -> skip recompute
             if self.compute_pair_bias and not bias_precomputed:
-                z, owned_z = self._pair_bias(z, l1_out=lever("pair_ln_hm") and not is_wormhole()), True
+                z, owned_z = self._pair_bias(z, l1_out=(lever("pair_ln_hm") and not is_wormhole() and os.environ.get("TT_BIO_PLN_DRAM") != "1")), True
             # Named once so the census counter below cannot drift from the branch it counts.
             token_dit_sdpa = (self.token_dit and _B2_TOKEN_DIT_SDPA and z is not None
                               and seq_mask is None
