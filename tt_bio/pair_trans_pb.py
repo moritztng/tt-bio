@@ -70,11 +70,13 @@ C256_B8_CFG = dict(
 )
 
 
-# Verified Wormhole S=512 C_Z=256 C_H=1024 bfp8-weights HiFi2 config (1000 MHz: 4.805 ms vs 5.38 ms ws_base, pcc=0.999939).
+# Verified Wormhole S=512 C_Z=256 C_H=1024 bfp8-weights HiFi2 config (ln1p=4 exact row-reduce mean + centered
+# variance, act8=0 bf16 activations, j_chunk=8: fixes ln1p=2 cancellation at non-zero mean, mu=5 max_abs
+# 3435.15 -> 0.0388, and runs faster: 4.916 ms med / 4.675 ms min vs ln2_a1 5.006 / 4.826 ms).
 C256_WH_CFG = dict(
-    cmp_batch=2, j_chunk=4, rb=2, wb=2, r_pace=1, w_mcast=True,
-    b_mode=1, fc3_sep=1, mm2x2_fc3=0, ln1p=2, sq_bf16=1, all_bf16=0, inter_bf16=1,
-    act8=1, bfp8_precise=True,
+    cmp_batch=2, j_chunk=8, rb=2, wb=2, r_pace=1, w_mcast=True,
+    b_mode=1, fc3_sep=1, mm2x2_fc3=0, ln1p=4, sq_bf16=1, all_bf16=0, inter_bf16=1,
+    act8=0, bfp8_precise=True,
     gate_fid="HiFi2", fc1_fid="HiFi2", fc2_fid="HiFi2", fc3_fid="HiFi2", mean_fid="HiFi2",
     ln_fid="HiFi2", ln_rfid="HiFi2", ln_qfid="HiFi2", ln_cfid="HiFi2", ln_gfid="HiFi2",
 )
