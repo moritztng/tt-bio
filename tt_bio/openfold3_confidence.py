@@ -38,6 +38,7 @@ per-head PCC.
 """
 
 import math
+import os
 
 import torch
 import torch.nn.functional as F
@@ -357,10 +358,11 @@ class OF3ConfidenceHead:
         where the host path uploaded the whole 128-channel pair. ``ttnn.embedding`` only takes a
         bf16 table, so the fp32 table goes up as a bf16 head and the bf16 of its remainder, looked
         up separately and summed in fp32: 16 mantissa bits, well under the final bf16 rounding."""
-        f32 = ttnn.float32
+        bf16_fast = os.environ.get("TT_BIO_OF3_CONF_Z_BF16") == "1"
+        acc_dt = ttnn.bfloat16 if bf16_fast else ttnn.float32
         N = int(si_input.shape[0])
         if "z_ij_d" not in shared:
-            up = lambda x, **kw: ttnn.from_torch(x.contiguous(), dtype=f32, device=self.dev, **kw)
+            up = lambda x, **kw: ttnn.from_torch(x.contiguous(), dtype=acc_dt, device=self.dev, **kw)
             pe = "pairformer_embedding."
             li = F.linear(si_input, self._g(pe + "linear_i.weight"))
             lj = F.linear(si_input, self._g(pe + "linear_j.weight"))
@@ -378,18 +380,31 @@ class OF3ConfidenceHead:
                                 up(lj.reshape(1, 1, N, _C_Z), layout=ttnn.TILE_LAYOUT),
                                 tables_d)
         li_d, lj_d, tables_d = shared["z_ij_d"]
-        z = ttnn.typecast(shared["zij_trunk_d"], f32)
+        k = self._distance_bins(repr_x_pred).reshape(1, N * N).to(torch.int32)
+        k_d = ttnn.from_torch(k, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.dev)
+        if bf16_fast:
+            # Stay in bf16 with hi-only table (~4x less DRAM traffic vs fp32 hi+lo path).
+            z = (ttnn.add(shared["zij_trunk_d"], li_d) if use_zij_trunk_embedding
+                 else ttnn.add(ttnn.multiply(shared["zij_trunk_d"], 0.0), li_d))
+            z = ttnn.add_(z, lj_d)
+            e = ttnn.embedding(k_d, tables_d[0], layout=ttnn.ROW_MAJOR_LAYOUT,
+                               memory_config=ttnn.DRAM_MEMORY_CONFIG)
+            ttnn.deallocate(k_d)
+            et = ttnn.to_layout(ttnn.reshape(e, (1, N, N, _C_Z)), ttnn.TILE_LAYOUT)
+            ttnn.deallocate(e)
+            z = ttnn.add_(z, et)
+            ttnn.deallocate(et)
+            return z
+        z = ttnn.typecast(shared["zij_trunk_d"], acc_dt)
         if not use_zij_trunk_embedding:
             z = ttnn.multiply_(z, 0.0)
         z = ttnn.add_(ttnn.add_(z, li_d), lj_d)
-        k = self._distance_bins(repr_x_pred).reshape(1, N * N).to(torch.int32)
-        k_d = ttnn.from_torch(k, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.dev)
         for table_d in tables_d:
             e = ttnn.embedding(k_d, table_d, layout=ttnn.ROW_MAJOR_LAYOUT,
                                memory_config=ttnn.DRAM_MEMORY_CONFIG)             # [1, N*N, c_z]
             et = ttnn.to_layout(ttnn.reshape(e, (1, N, N, _C_Z)), ttnn.TILE_LAYOUT)
             ttnn.deallocate(e)
-            e32 = ttnn.typecast(et, f32)
+            e32 = ttnn.typecast(et, acc_dt)
             ttnn.deallocate(et)
             z = ttnn.add_(z, e32)
             ttnn.deallocate(e32)

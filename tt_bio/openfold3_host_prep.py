@@ -567,16 +567,25 @@ def _exec_compact_dev_plm(dev, compute_kernel_config, sd: dict, preppeds: list,
     m_d = ttnn.to_layout(m_rm3, ttnn.TILE_LAYOUT)
     ttnn.deallocate(m_rm)
 
+    notail = env_flag("TT_BIO_OF3_COMPACT_NOTAIL", False)
     pos_q = ttnn.slice(q_d, [0, 0, 0], [Bn, N_QUERY, 3])
     pos_m = ttnn.slice(m_d, [0, 0, 0], [Bn, N_KEY, 3])
     mq = ttnn.slice(q_d, [0, 0, 3], [Bn, N_QUERY, 4])
     mm = ttnn.slice(m_d, [0, 0, 3], [Bn, N_KEY, 4])
-    pm_4d = ttnn.multiply(ttnn.unsqueeze(mq, 2), ttnn.unsqueeze(mm, 1))
+    pm_3d = None
+    if notail:
+        # Keep scalar masks/distances in [Bn, N_QUERY, N_KEY] (6 MB) instead of [..., 1] (203 MB tile-padded).
+        mm_row = ttnn.transpose(mm, -2, -1)
+        pm_3d = ttnn.matmul(mq, mm_row, compute_kernel_config=compute_kernel_config)
+        ttnn.deallocate(mm_row)
+        pm_4d = ttnn.unsqueeze(pm_3d, -1)
+    else:
+        pm_4d = ttnn.multiply(ttnn.unsqueeze(mq, 2), ttnn.unsqueeze(mm, 1))
     ttnn.deallocate(mq); ttnn.deallocate(mm)
     dlm = ttnn.multiply(ttnn.subtract(ttnn.unsqueeze(pos_q, 2), ttnn.unsqueeze(pos_m, 1)), pm_4d)
     ttnn.deallocate(pos_q); ttnn.deallocate(pos_m)
     dlm_sq = ttnn.square(dlm)
-    dist_sq = ttnn.sum(dlm_sq, dim=-1, keepdim=True)
+    dist_sq = ttnn.sum(dlm_sq, dim=-1, keepdim=not notail)
     ttnn.deallocate(dlm_sq)
     denom = ttnn.add(dist_sq, 1.0)
     ttnn.deallocate(dist_sq)
@@ -588,12 +597,17 @@ def _exec_compact_dev_plm(dev, compute_kernel_config, sd: dict, preppeds: list,
     for ch in (4, 5, 6):
         uq = ttnn.slice(q_d, [0, 0, ch], [Bn, N_QUERY, ch + 1])
         um = ttnn.slice(m_d, [0, 0, ch], [Bn, N_KEY, ch + 1])
-        diff = ttnn.subtract(ttnn.unsqueeze(uq, 2), ttnn.unsqueeze(um, 1))
+        if notail:
+            um_row = ttnn.transpose(um, -2, -1)
+            diff = ttnn.subtract(uq, um_row)
+            ttnn.deallocate(um_row)
+        else:
+            diff = ttnn.subtract(ttnn.unsqueeze(uq, 2), ttnn.unsqueeze(um, 1))
         ttnn.deallocate(uq); ttnn.deallocate(um)
         eq = ttnn.eqz(diff)
         ttnn.deallocate(diff)
         if vlm is None:
-            vlm = ttnn.multiply(eq, pm_4d)
+            vlm = ttnn.multiply(eq, pm_3d if notail else pm_4d)
             ttnn.deallocate(eq)
         else:
             vlm2 = ttnn.multiply(vlm, eq)
@@ -605,8 +619,15 @@ def _exec_compact_dev_plm(dev, compute_kernel_config, sd: dict, preppeds: list,
     ttnn.deallocate(q_d); ttnn.deallocate(m_d)
 
     dlm_2d = ttnn.reshape(dlm, (M2, 3))
-    inv_2d = ttnn.reshape(inv_sq, (M2, 1))
-    vlm_2d = ttnn.reshape(vlm, (M2, 1))
+    if notail:
+        inv_u = ttnn.unsqueeze(inv_sq, -1)
+        vlm_u = ttnn.unsqueeze(vlm, -1)
+        inv_2d = ttnn.reshape(inv_u, (M2, 1))
+        vlm_2d = ttnn.reshape(vlm_u, (M2, 1))
+        ttnn.deallocate(inv_u); ttnn.deallocate(vlm_u)
+    else:
+        inv_2d = ttnn.reshape(inv_sq, (M2, 1))
+        vlm_2d = ttnn.reshape(vlm, (M2, 1))
     pm_2d = ttnn.reshape(pm_4d, (M2, 1))
 
     def _rafe_pair(wd3, wi1, wv1):
@@ -646,6 +667,31 @@ def _exec_compact_dev_plm(dev, compute_kernel_config, sd: dict, preppeds: list,
     plm = ttnn.reshape(_plm2, (B, nb, N_QUERY, N_KEY, 16))
 
     # Derive mask_trunked (pm * valid) and attention mask_bias on device (saves 15.6 MB H2D).
+    if notail:
+        ttnn.deallocate(pm_4d)
+        pm_4d_s = ttnn.reshape(pm_3d, (B, nb, N_QUERY, N_KEY))
+        valid_4d = ttnn.transpose(valid_B, -2, -1)  # [B, nb, 1, N_KEY]
+        pm_tr_4d = ttnn.multiply(pm_4d_s, valid_4d)
+        ttnn.deallocate(pm_3d); ttnn.deallocate(valid_4d)
+        mb_1 = ttnn.subtract(pm_tr_4d, 1.0)
+        mb_2 = ttnn.multiply(mb_1, 1.0e9)
+        ttnn.deallocate(mb_1)
+        mb_B = ttnn.unsqueeze(mb_2, 2)  # [B, nb, 1, N_QUERY, N_KEY]
+        dm_aux_list = None
+        if want_dm_aux:
+            plm0_5d = ttnn.reshape(plm0_2d, (B, nb, N_QUERY, N_KEY, 16))
+            dm_aux_list = []
+            for k in range(B):
+                pm_k = ttnn.slice(pm_tr_4d, [k, 0, 0, 0], [k + 1, nb, N_QUERY, N_KEY])
+                dm_aux_list.append(dict(
+                    plm0_d=ttnn.slice(plm0_5d, [k, 0, 0, 0, 0], [k + 1, nb, N_QUERY, N_KEY, 16]),
+                    pm_d=ttnn.unsqueeze(pm_k, -1),
+                    mb_d=ttnn.slice(mb_B, [k, 0, 0, 0, 0], [k + 1, nb, 1, N_QUERY, N_KEY]),
+                ))
+            ttnn.deallocate(plm0_5d)
+        ttnn.deallocate(pm_tr_4d)
+        return plm, mb_B, dm_aux_list
+
     pm_5d = ttnn.reshape(pm_4d, (B, nb, N_QUERY, N_KEY, 1))
     valid_5d = ttnn.unsqueeze(valid_B, 2)  # [B, nb, 1, N_KEY, 1]
     pm_tr_5d = ttnn.multiply(pm_5d, valid_5d)
