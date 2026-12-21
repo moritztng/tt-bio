@@ -19,8 +19,8 @@ def _fake_opendde():
     class _FakeDiff:
         device_dit = True
 
-        def _atom_cond(self, cond, *, terms=True):
-            calls["atom_cond"].append((cond["tag"], terms))
+        def _atom_cond(self, cond, compute_terms=True):
+            calls["atom_cond"].append((cond["tag"], compute_terms))
             cond["c_la_dev"] = "cla-" + cond["tag"]
 
         def _dit_block_biases(self, dit_z, extra):
@@ -93,7 +93,7 @@ def test_opendde_fold_many_merges_and_runs_per_member_confidence():
 
     assert len(coords) == 2 and coords[0].shape == (1, 64, 3) and coords[1].shape == (1, 64, 3)
     assert calls["trunk"] == [("t0", 10, 101, False), ("t1", 10, 102, False)]
-    assert calls["atom_cond"] == [("t0", True), ("t1", True)]
+    assert calls["atom_cond"] == [("t0", False), ("t1", False)]
     assert calls["dit_biases"] == [("dz-t0", True), ("dz-t1", True)]
     assert calls["merge"] == [["t0", "t1"]]
     assert calls["edm"] == [(64, 2, 2, [101, 102], False, 200)]
@@ -115,6 +115,8 @@ def test_opendde_fold_many_shape_mismatch_fails_fast():
 
 def test_worker_predict_many_routes_opendde_v2_and_guards_guidance():
     from tt_bio.worker import _WorkerState
+    if not hasattr(_WorkerState, "prepare_many"):
+        pytest.skip("worker.py batch routing lives on wk/whx-worker-batch")
     st = _WorkerState.__new__(_WorkerState)
     st.accelerator = "tenstorrent"
     called = {"fold_many": 0, "predict_one": 0, "emit": []}
@@ -157,6 +159,8 @@ def test_worker_prepare_many_and_single_overlap(monkeypatch, tmp_path):
     """prepare_many runs pure host prep and fold_many accepts prepared= for B>=1,
     returning a device-free finish callable."""
     from tt_bio import worker as W
+    if not hasattr(W._WorkerState, "prepare_many"):
+        pytest.skip("worker.py prepare_many lives on wk/whx-worker-batch")
 
     inp_calls = []
     emit_calls = []
@@ -210,6 +214,7 @@ def test_merge_conds_handles_non_sliceable_ttnn_shape(monkeypatch):
         def __init__(self, dims, dtype="bf16", on_dev=True):
             self.shape = StrictShape(dims)
             self.dtype = dtype
+            self.layout = "TILE"
             self._on_dev = on_dev
             self.freed = False
         def storage_type(self):
@@ -217,12 +222,13 @@ def test_merge_conds_handles_non_sliceable_ttnn_shape(monkeypatch):
 
     class FakeDiff:
         device_dit = True
-        def _atom_cond(self, c, *, terms=True):
+        def _atom_cond(self, c, compute_terms=True):
             pass
         def _atom_terms(self, m):
             m["_terms_recomputed"] = True
 
     fake_ttnn = SimpleNamespace(
+        Tensor=FakeTensor,
         float32="fp32", bfloat8_b="bfp8", TILE_LAYOUT="TILE",
         StorageType=SimpleNamespace(DEVICE="DEV"),
         reshape=lambda t, shp: FakeTensor(shp, t.dtype),
@@ -283,10 +289,12 @@ def test_rollout_ok_accepts_merged_cond_with_device_biases(monkeypatch):
 
     merged_dev = {
         "_members": 4,
+        "_same_n_real": True,
         "dit_block_biases": [_FakeBias("DEVICE"), _FakeBias("DEVICE")],
     }
     merged_parked = {
         "_members": 4,
+        "_same_n_real": True,
         "dit_block_biases": [_FakeBias("DEVICE"), _FakeBias("HOST")],
     }
     assert dm.rollout_ok(merged_dev, 4) is True
