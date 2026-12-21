@@ -245,7 +245,7 @@ def test_boltz2_mode_sets_name_only_known_levers():
                  "trimul_t1_il4g", "trimul_t1_wstream", "trimul_t2_wmc", "atom_mod", "atom_trans_gres",
                  "atom_dit_fuse", "opm_fused", "dit_gres", "dit_gres_m2", "dit_gres_n3",
                  "dit_act_l1_tok", "dit_cond_l1_b1", "dit_fc12g_b2a_96", "pair_trans_pb",
-                 "triatt_tail_wh_noc"}
+                 "triatt_tail_wh_noc", "pair_ln", "pair_ln_hm", "apb_qkvf_bf16"}
     assert B.WH_LEVERS_FAST <= set(T.LEVERS) | T.UNGRADED_LEVERS and B.WH_LEVERS_FAST - B.LEVERS_FAST == wh_common | {
         "opm_b8cfg", "trimul_t1b8", "trimul_t1g8", "trimul_t1_fgate", "trimul_t1_fgmask", "trimul_ln_fused",
         "dit_fc123g"}
