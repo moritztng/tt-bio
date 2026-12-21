@@ -3,6 +3,9 @@
 #include "api/compute/matmul.h"
 #include "api/compute/pack.h"
 #include "api/compute/compute_kernel_api.h"
+#ifdef QKVG_SIG_GATE
+#include "../dit_ew_f32/dit_ew_sfpu.hpp"
+#endif
 
 void kernel_main() {
     constexpr uint32_t KT = get_compile_time_arg_val(0);     // 24
@@ -21,6 +24,9 @@ void kernel_main() {
     constexpr uint32_t cb_ones = tt::CBIndex::c_5;
 
     mm_block_init(cb_a, cb_w0, cb_out, false, 2, 2, KB_IN0);
+#ifdef QKVG_SIG_GATE
+    MATH((ckernel::sfpu::_dit_ew_sfpu_init_()));
+#endif
     if constexpr (n_q > 0) {
         cb_wait_front(cb_ones, 2);
     }
@@ -68,6 +74,11 @@ void kernel_main() {
                 if (ns == 0 && mc == 0) cb_wait_front(cb_bias, n_q);
                 matmul_block(cb_ones, cb_bias, 0, ns * 2, 0, false, 2, 2, 1);
             }
+#ifdef QKVG_SIG_GATE
+            else {
+                for (uint32_t d = 0; d < 4; ++d) dit_ew_f32_tile<0, 0, 2>(d);
+            }
+#endif
 
             tile_regs_commit();
             cb_reserve_back(cb_out, 4);

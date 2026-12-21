@@ -20,6 +20,19 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
   unique/arm; grade-arm `12.6550 -> 12.2143 s/design`). ([details](docs/tuning-flags.md#tt_bio_levers)).
 
 ### Added
+- **Opt-in Wormhole DRAM split-B `bmm_res` lever for RFD4 `336 b4`** (`TT_BIO_LEVERS=+trimul_bres_wh_dram`, off by
+  default, in `UNGRADED_LEVERS` and `TRAIN_DROPS`). Reuses the balanced-NOC split-B kernels (`reader_bs.cpp`,
+  `compute_bs.cpp`, `writer_bs.cpp`) for `[4, 256, 352, 352]` `bfloat8_b` with `b_pace` pacing, `b_ovlp`, `b0_ovlp`,
+  and `tail_split=4` (`tri_out`: `b_split_cols=9, a_depth=11, a_bulk, b_pace=10, a_pace=16`, 418,880 B L1; `tri_in`:
+  `b_split_cols=7, a_depth=2, b_pace=4`, 333,696 B L1), plus odd-`mt=11`/`nt=11` CB alignment guards in `writer_bs.cpp`
+  and `compute_bs.cpp` and an `NB1==0` divide-by-zero guard. On `.103` chip 25, standalone `352 b4` calls drop from
+  2.4714 to 1.9489 ms (`tri_out`, 207.51 GB/s, 89.0% of roof, AICLK 1000 MHz) and 2.5644 to 1.9661 ms (`tri_in`,
+  205.70 GB/s, 88.2% of roof, AICLK 992 MHz), both bit-equal (`max_abs=0.0`). On 3-pair alternating single-chip ABBA
+  at `336 b4` (`.103` chip 20, AICLK 1000 MHz median all 6 legs, min 982-990 MHz), warm `design_s` drops from
+  12.2942 to 11.9522 s/design mean (-0.3419 s/design, +2.78%, 1.0286x; median 12.2963 to 11.9512, -0.3450 s/design,
+  +2.81%, 1.0289x; wall mean 12.5565 to 12.2153, -0.3412 s/design, +2.72%, 1.0279x) with identical digests across all
+  6 warm legs (`c9b83ba6ed1df859`). Zero default lever-set diffs; Blackhole, `WHOLE_CH=False`, and R4T training are
+  unchanged ([details](docs/tuning-flags.md#tt_bio_levers)).
 - **Opt-in Blackhole DRAM split-B `bmm_res` lever for RFD4 `512 b4`** (`TT_BIO_LEVERS=+trimul_bres_bh_dram`, off by
   default, in `UNGRADED_LEVERS` and `TRAIN_DROPS`). Adds balanced-NOC split-B kernels (`reader_bs.cpp`,
   `compute_bs.cpp`, `writer_bs.cpp`) for `[4, 256, 512, 512]` `bfloat8_b` with 2x2 output subblocks, read/write

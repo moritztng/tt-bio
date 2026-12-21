@@ -31,6 +31,7 @@ from tt_bio.tenstorrent import (
     _DIT_L1_RESERVE,
     _DIT_QKVF_CKC,
     _SDPA32_PAD_MASK,
+    CAPTURING,
     COMPUTE_GRID_MAIN,
     CORE_GRID_MAIN,
     Module,
@@ -57,6 +58,7 @@ from tt_bio.tenstorrent import (
     _SigBf16ColWin,
     _win_addcmul,
     sdpa32_mask,
+    sdpa32_mask_lowp,
     sdpa32_rows,
     _sdpa32_fused,
     trunk_compute_kernel_config,
@@ -183,18 +185,25 @@ def _attn_fp32(q, k, v, attn_mask, scale, ck, accurate_softmax: bool = False):
     return ttnn.typecast(ctx, _DTYPE)
 
 
-def _sdpa32_mask(bias, scale):
-    """The cached pair bias as the `_sdpa32` mask under dit_qkvf: fp32, divided by `scale` (the program scales its mask with
-    the scores), padded to `sdpa32_rows`. Built once per block per fold, like the bias it replaces."""
+def _sdpa32_mask(bias, scale, key_masked: bool = False):
+    """The cached pair bias as the `_sdpa32` mask under dit_qkvf: fp32 (or bf16/bfp8 via `sdpa32_mask_lowp`),
+    divided by `scale` (the program scales its mask with the scores), padded to `sdpa32_rows`.
+
+    When `key_masked` is True, padded keys share a 16-wide bfp8 exponent block with real pair biases, so
+    `dit_mask8` must keep the mask in bfloat16 (no shared exponent) instead of flushing neighbors to zero."""
     f32 = ttnn.float32
     b = ttnn.typecast(bias, f32)
     m = ttnn.multiply(b, 1.0 / scale)
     ttnn.deallocate(b)
-    if sdpa32_rows(int(m.shape[-1])) == int(m.shape[-1]):
-        return m
-    mp = sdpa32_mask(m)
-    ttnn.deallocate(m)
-    return mp
+    if sdpa32_rows(int(m.shape[-1])) != int(m.shape[-1]):
+        mp = sdpa32_mask(m)
+        ttnn.deallocate(m)
+        m = mp
+    if key_masked and lever("dit_mask8"):
+        mt = ttnn.typecast(m, ttnn.bfloat16)
+        ttnn.deallocate(m)
+        return mt
+    return sdpa32_mask_lowp(m)
 
 
 def _sdpa_bf16(q, k, v, attn_mask, scale):
@@ -272,16 +281,20 @@ class PairUpdateBlock(Module):
             _remap_transition(sd), compute_kernel_config, fuse_swiglu=True
         )
 
-    def __call__(self, z: ttnn.Tensor, mask: ttnn.Tensor | None = None) -> ttnn.Tensor:
+    def __call__(self, z: ttnn.Tensor, mask: ttnn.Tensor | None = None,
+                 stats_buf: ttnn.Tensor | None = None,
+                 tri_out_stats: ttnn.Tensor | None = None,
+                 ws_stats_buf: ttnn.Tensor | None = None) -> ttnn.Tensor:
         # `z + tri(z)` through the trimul's own residual path, as the Pairformer runs it: the
         # in-place add (`_add_input`), or under the trimul_tail lever the add folded into the
         # tail's epilogue, which saves one pair-tensor pass per trimul.
-        z = self.tri_out(z, mask, add_to_input=True)
-        z = self.tri_in(z, mask, add_to_input=True)
+        z = self.tri_out(z, mask, add_to_input=True, stats=tri_out_stats, stats_out=stats_buf)
+        st_in = stats_buf if (stats_buf is not None and getattr(self.tri_out, "stats_written", False)) else None
+        z = self.tri_in(z, mask, add_to_input=True, stats=st_in)
         # `z + transition(z)`, but the add belongs to the transition: on the row-blocked path it
         # runs per block so fc2's output never round-trips DRAM (lever F, esmc.PAIR_FFN_FUSED_
         # RESIDUAL). Bit-exact -- the add is elementwise and row-independent.
-        out = self.transition.residual(z)
+        out = self.transition.residual(z, stats_out=ws_stats_buf)
         if out is not z:  # ws_resid wrote into z
             ttnn.deallocate(z)
         return out
@@ -299,16 +312,36 @@ class FoldingTrunkModel(Module):
 
     def __call__(self, z: ttnn.Tensor, mask: ttnn.Tensor | None = None) -> ttnn.Tensor:
         from .tenstorrent import is_wormhole
+        coda8 = len(self.blocks) == 2 and lever("ef2_coda2_b8")
         z8 = (mask is None and z.dtype == ttnn.bfloat16 and len(z.shape) == 4
               and int(z.shape[0]) == 1 and int(z.shape[1]) == int(z.shape[2])
-              and int(z.shape[1]) % 32 == 0 and len(self.blocks) >= 4
-              and lever("pair_bfp8z") and not is_wormhole())
+              and int(z.shape[1]) % 32 == 0 and (len(self.blocks) >= 4 or coda8)
+              and (lever("pair_bfp8z") or coda8) and not is_wormhole())
         if z8:
             z_in = z
             z = ttnn.typecast(z_in, ttnn.bfloat8_b)
             ttnn.deallocate(z_in)
-        for block in self.blocks:
-            z = block(z, mask)
+        want_t2s = os.environ.get("TT_BIO_ESMFOLD2_T2CM_STATS", "0") == "1"
+        want_wss = os.environ.get("TT_BIO_ESMFOLD2_WS_STATS", "0") == "1"
+        stats_buf = None
+        if (mask is None and len(z.shape) == 4 and int(z.shape[0]) == 1
+                and int(z.shape[1]) == int(z.shape[2]) and int(z.shape[1]) % 32 == 0
+                and (want_t2s or want_wss) and not is_wormhole()):
+            S = int(z.shape[1])
+            stats_buf = ttnn.allocate_tensor_on_device(
+                ttnn.Shape([1, S, S // 32, 64]), ttnn.float32, ttnn.ROW_MAJOR_LAYOUT,
+                z.device(), ttnn.DRAM_MEMORY_CONFIG,
+            )
+        t2s_buf = stats_buf if want_t2s else None
+        wss_buf = stats_buf if want_wss else None
+        prev_ws_st = None
+        try:
+            for block in self.blocks:
+                z = block(z, mask, stats_buf=t2s_buf, tri_out_stats=prev_ws_st, ws_stats_buf=wss_buf)
+                prev_ws_st = wss_buf if (wss_buf is not None and getattr(block.transition, "stats_written", False)) else None
+        finally:
+            if stats_buf is not None and stats_buf.is_allocated():
+                ttnn.deallocate(stats_buf)
         if z8 and z.dtype == ttnn.bfloat8_b:
             z_out = z
             z = ttnn.typecast(z_out, ttnn.bfloat16)
@@ -371,7 +404,11 @@ class AdaLN(Module):
             l1_tok = (lever("dit_act_l1_tok") and not is_wormhole()
                       and _l1_fits(_padded_bytes(a.shape, 2), 8.0, _DIT_L1_RESERVE))
             out = _ln_split.adaln(a, terms[0], terms[1], sig_w=isinstance(terms[0], _SigColWin),
-                                  memory_config=ttnn.L1_MEMORY_CONFIG if l1_tok else None, fast=l1_tok)
+                                  memory_config=ttnn.L1_MEMORY_CONFIG if l1_tok else None,
+                                  fast=l1_tok or (lever("dit_act_l1_tok") and not is_wormhole()),
+                                  g1_fast=lever("ef2_adaln_g1_fast") and not is_wormhole(),
+                                  fast_sig=lever("ef2_adaln_fsig") and not is_wormhole(),
+                                  rfid_lofi=lever("ef2_adaln_lofi") and not is_wormhole())
             if out is not None:
                 return out
         ck = self.compute_kernel_config
@@ -472,17 +509,31 @@ class AttentionPairBias(Module):
             # re-assembly. The token axis arrives padded to sdpa32_rows (DiffusionTransformerModel).
             qkv_w, qkv_b, g_w = self._folded()
             qkv_raw = g_pre = None
-            if (lever("dit_qkvg_104") and not is_wormhole()
-                    and _l1_fits(_padded_bytes(tuple(x.shape)[:-1] + (int(qkv_w.shape[-1]) + int(g_w.shape[-1]),), 2),
-                                 1.5, _DIT_L1_RESERVE)):
-                res_qg = _dit_mcast.qkvg_104(x, qkv_w, qkv_b, g_w, ck)
+            _m_tot = 1
+            for _d in list(x.padded_shape)[:-1]:
+                _m_tot *= int(_d)
+            # qkvg_104 writes DRAM when m_chunks > 1 (B >= 2 at L=512); only gate on output L1 at m_chunks == 1.
+            _qkvg_ok = (_m_tot > 512) or _l1_fits(
+                _padded_bytes(tuple(x.shape)[:-1] + (int(qkv_w.shape[-1]) + int(g_w.shape[-1]),), 2),
+                1.5, _DIT_L1_RESERVE)
+            _qkvg_sig = lever("dit_qkvg_sig")
+            if lever("dit_qkvg_104") and not is_wormhole() and _qkvg_ok:
+                _qg_mc = (ttnn.L1_MEMORY_CONFIG
+                          if (lever("ef2_qkvg_l1") and _m_tot > 512
+                              and _l1_fits(_padded_bytes(tuple(x.shape)[:-1] + (int(qkv_w.shape[-1]) + int(g_w.shape[-1]),), 2),
+                                           1.0, _DIT_L1_RESERVE))
+                          else None)
+                res_qg = _dit_mcast.qkvg_104(x, qkv_w, qkv_b, g_w, ck, sig_gate=_qkvg_sig, memory_config=_qg_mc)
                 if res_qg is not None:
                     qkv_raw, g_pre = res_qg
             if qkv_raw is not None:
                 ttnn.deallocate(x)
                 qkv = ttnn.unsqueeze(qkv_raw, 1)
-                g_pad = ttnn.sigmoid(g_pre, memory_config=g_pre.memory_config())
-                ttnn.deallocate(g_pre)
+                if _qkvg_sig:
+                    g_pad = g_pre
+                else:
+                    g_pad = ttnn.sigmoid(g_pre, memory_config=g_pre.memory_config())
+                    ttnn.deallocate(g_pre)
             else:
                 qkv = ttnn.unsqueeze(lin(x, qkv_w, qkv_b), 1)
                 g_pad = lin(x, g_w, activation="sigmoid") if _diff_fuse() else ttnn.sigmoid(lin(x, g_w))
@@ -544,6 +595,12 @@ class AttentionPairBias(Module):
             return self._pb
         if self._pb is not None:
             ttnn.deallocate(self._pb)
+        pair_bias = self._compute_pair_bias(z, head_dim, ck, key_mask)
+        self._pb = pair_bias
+        self._pb_src = z
+        return pair_bias
+
+    def _compute_pair_bias(self, z, head_dim, ck, key_mask=None):
         z_norm = ttnn.layer_norm(
             z, weight=self.pair_norm_w, bias=self.pair_norm_b, epsilon=1e-5, compute_kernel_config=ck
         )
@@ -556,11 +613,9 @@ class AttentionPairBias(Module):
             ttnn.deallocate(pair_bias)
             pair_bias = masked
         if lever("dit_qkvf"):  # cache the fp32 mask in place of the bf16 bias
-            m = _sdpa32_mask(pair_bias, head_dim**-0.5)
+            m = _sdpa32_mask(pair_bias, head_dim**-0.5, key_masked=(key_mask is not None))
             ttnn.deallocate(pair_bias)
             pair_bias = m
-        self._pb = pair_bias
-        self._pb_src = z
         return pair_bias
 
     def _attend(self, qh, kh, vh, g_pad, s, z, head_dim, ck, key_mask=None):
@@ -606,6 +661,19 @@ class ConditionedTransitionBlock(Module):
         self._wd = wd
         self._w12_cache = {}
         self._swish_ab = None
+        self._w_fc12_2p = None
+
+    def _w_ab_fc12(self):
+        if self._w_fc12_2p is None:
+            if CAPTURING[0]:
+                return None
+            sw = self.weights["lin_swish.weight"].float()
+            h = sw.shape[0] // 2
+            packed = _dit_mcast.interleave_w2_8x12(sw[:h].t(), sw[h:].t())
+            self._w_fc12_2p = ttnn.from_torch(
+                packed.to(torch.bfloat16) if self._wd != ttnn.float32 else packed,
+                layout=ttnn.TILE_LAYOUT, device=self.device, dtype=self._wd)
+        return self._w_fc12_2p
 
     def _mmgate_w(self, group: int):
         w = self._w12_cache.get(group)
@@ -630,6 +698,25 @@ class ConditionedTransitionBlock(Module):
         lin = self._lin
         ck = self.compute_kernel_config
         x = self.adaln(a, s, terms)
+        self.gres_hit = False
+        if (not is_wormhole() and gres is not None and lever("dit_fc12g_b2a_96")
+                and x.dtype == ttnn.bfloat16):
+            w2 = self._w_ab_fc12()
+            if w2 is not None:
+                out_mc = gres[2] if len(gres) > 2 else None
+                g_arg = tuple(gres[1]) if isinstance(gres[1], _ColWin) else gres[1]
+                out = _dit_mcast.fc12g_b2a_8x12(
+                    x, w2, self.out_w, g_arg, gres[0], ck,
+                    memory_config=out_mc,
+                    exact_partials=not lever("dit_fc12g_f32"),
+                    mul_fpu=lever("dit_fc12g_fpu"),
+                    sig_gate=isinstance(gres[1], _SigColWin),
+                    sig_bf16=isinstance(gres[1], _SigBf16ColWin),
+                    two_prod=True)
+                if out is not None:
+                    ttnn.deallocate(x)
+                    self.gres_hit = True
+                    return out
         b = None
         if lever("dit_mmgate"):
             gs = x.device().compute_with_storage_grid_size()
@@ -716,16 +803,29 @@ class DiffusionTransformerModel(Module):
         sc_act = None if sc_cons else "sigmoid"
         g_act = None if g_cons else "sigmoid"
         if lever("dit_shoist_mm"):
-            gx, gy = min(COMPUTE_GRID_MAIN[0], 8), COMPUTE_GRID_MAIN[1]
-            cfg = ttnn.MinimalMatmulConfig(
-                M_block_size=2, K_block_size=1, N_block_size=16, subblock_h=1, subblock_w=4,
-                compute_with_storage_grid_size=ttnn.CoreCoord(gx, gy))
-            def _slin(x, w, b=None, act=None):
+            gx, gy = COMPUTE_GRID_MAIN[0], COMPUTE_GRID_MAIN[1]
+            if (lever("ef2_shoist_fast") and lofi_allowed()
+                    and int(s.padded_shape[-2]) % 4 == 0 and int(s.padded_shape[-1]) % (24 * 32) == 0):
+                cfg = ttnn.MinimalMatmulConfig(
+                    M_block_size=4, K_block_size=24, N_block_size=8, subblock_h=2, subblock_w=4,
+                    compute_with_storage_grid_size=ttnn.CoreCoord(gx, gy))
+                ck_sh = ttnn.init_device_compute_kernel_config(
+                    s.device().arch(), math_fidelity=ttnn.MathFidelity.LoFi,
+                    fp32_dest_acc_en=False, packer_l1_acc=True)
+            else:
+                cfg = ttnn.MinimalMatmulConfig(
+                    M_block_size=2, K_block_size=1, N_block_size=16, subblock_h=1, subblock_w=4,
+                    compute_with_storage_grid_size=ttnn.CoreCoord(gx, gy))
+                ck_sh = self.compute_kernel_config
+            sh_dt = ttnn.bfloat8_b if (lever("ef2_shoist_b8out") and not is_wormhole()) else _DTYPE
+            def _slin(x, w, b=None, act=None, out_dt=_DTYPE):
                 return ttnn.experimental.minimal_matmul(
-                    x, w, bias_tensor=b, compute_kernel_config=self.compute_kernel_config,
-                    dtype=_DTYPE, memory_config=dram, config=cfg,
+                    x, w, bias_tensor=b, compute_kernel_config=ck_sh,
+                    dtype=out_dt, memory_config=dram, config=cfg,
                     fused_activation=ttnn.UnaryWithParam(ttnn.UnaryOpType.SIGMOID) if act else None)
-            out = (_slin(s_hat, w_sc, b_sc, sc_act), _slin(s_hat, w_sh), _slin(s, w_g, b_g, g_act))
+            out = (_slin(s_hat, w_sc, b_sc, sc_act, sh_dt if not sc_cons else _DTYPE),
+                   _slin(s_hat, w_sh, out_dt=sh_dt),
+                   _slin(s, w_g, b_g, g_act, sh_dt if not g_cons else _DTYPE))
         else:
             out = (self._lin(s_hat, w_sc, b_sc, activation=sc_act, memory_config=dram),
                    self._lin(s_hat, w_sh, memory_config=dram),
@@ -737,9 +837,9 @@ class DiffusionTransformerModel(Module):
         """The block loop under dit_shoist: each sub-block reads its adaLN windows and returns ungated; the gate
         window multiplies it into the residual in one op."""
         gres = lever("dit_gres")
-        sc_cons = lever("dit_sig_cons") and lever("adaln_at")
+        sc_cons = lever("dit_sig_cons") and lever("adaln_at") and not lever("ef2_sc_in_hoist")
         g_cons = (lever("dit_sig_cons") and gres and lever("dit_gres_96") and lever("dit_gres_n3")
-                  and not is_wormhole() and int(a.shape[-2]) == 512 and int(a.shape[0]) == 1)
+                  and not lever("ef2_g_in_hoist") and not is_wormhole() and int(a.shape[-2]) == 512)
         sc, sh, g = self._shoist(s, sc_cons=sc_cons, g_cons=g_cons)
         W = lambda t, j: _ColWin(t, j * 768, 768)  # noqa: E731
         Ws = (lambda t, j: _SigColWin(t, j * 768, 768)) if sc_cons else W  # noqa: E731
@@ -898,6 +998,28 @@ class TransitionLayer(Module):
                 ttnn.deallocate(p)
         return tenstorrent._acc_concat(parts, 1, host)
 
+    def fused_residual(self, x: ttnn.Tensor):
+        """`x + out_proj(silu(a(LN(x))) * b(LN(x)))` via shared `pair_swiglu_ws`, or None."""
+        from tt_bio import pair_swiglu_ws, tenstorrent as T
+        if not T._ws_applies(x, self.compute_kernel_config):
+            return None
+        ws = getattr(self, "_ws", None)
+        if ws is None:
+            sd = self.weights.as_dict()
+            w1 = sd["a_proj.weight"].float().t()
+            w2 = sd["b_proj.weight"].float().t()
+            w3 = sd["out_proj.weight"].float().t()
+            try:
+                ws = self._ws = pair_swiglu_ws.weights(
+                    w1, w2, w3, x.device(), dtype=ttnn.bfloat8_b
+                )
+            except Exception:
+                self._ws = False
+                return None
+        if not ws:
+            return None
+        return T.ws_swiglu(x, self.norm_w, self.norm_b, self.compute_kernel_config, ws, resid=x)
+
 
 class DiffusionConditioningModel(Module):
     """Builds conditioning single s [B,L,c_s] and pair z [B,L,L,c_z] from inputs + noise."""
@@ -973,20 +1095,38 @@ class DiffusionConditioningModel(Module):
         # In place: `z` is this function's own tensor, and a fresh sum would be a third
         # [B,L,L,256] beside `z` and the update -- esmfold2-fast's next refusal at 1248, once the
         # two lines above fitted (797442048 B against a 62.1 MiB/bank largest block).
+        use_cp_ws = (os.environ.get("TT_BIO_ESMFOLD2_COND_PAIR_WS", "0") == "1"
+                     or (lever("ef2_cond_pair_ws") and not is_wormhole()))
         for t in self.z_trans:
+            if use_cp_ws:
+                ws_out = t.fused_residual(z)
+                if ws_out is not None:
+                    z = ws_out
+                    continue
             u = t(z)
             ttnn.add_(z, u)
             ttnn.deallocate(u)
         return z
 
-    def cond_single(self, s_inputs, n_raw):
+    def prepare_s_base(self, s_inputs):
+        """Step-invariant single-input projection: s_proj(LN(s_inputs))."""
+        ck = self.compute_kernel_config
+        return self._lin(
+            ttnn.layer_norm(s_inputs, weight=self.s_in_w, bias=self.s_in_b, epsilon=1e-5, compute_kernel_config=ck),
+            self.s_proj_w)
+
+    def cond_single(self, s_inputs, n_raw, s_base=None):
         """Single conditioning s = f(s_inputs, fourier(t)). t-DEPENDENT (cheap,
         [B,L,c]) — recomputed each step."""
         ck = self.compute_kernel_config
         lin = self._lin
-        s = lin(ttnn.layer_norm(s_inputs, weight=self.s_in_w, bias=self.s_in_b, epsilon=1e-5, compute_kernel_config=ck), self.s_proj_w)
+        own_base = s_base is None
+        if own_base:
+            s_base = self.prepare_s_base(s_inputs)
         n = lin(ttnn.layer_norm(n_raw, weight=self.noise_n_w, bias=self.noise_n_b, epsilon=1e-5, compute_kernel_config=ck), self.noise_proj_w)
-        s = ttnn.add(s, ttnn.unsqueeze(n, 1))  # broadcast noise over the L axis
+        s = ttnn.add(s_base, ttnn.unsqueeze(n, 1))  # broadcast noise over the L axis
+        if own_base:
+            ttnn.deallocate(s_base)
         for t in self.s_trans:
             s = ttnn.add(s, t(s))
         return s
@@ -1120,7 +1260,11 @@ class SWAWindow:
         # finite, so a fully masked padding row stays finite; pre-scaled because the kernel scales the
         # mask with the scores (OpenFold3 _superset does the same)
         bias = win.clamp(min=-1e4) * head_dim ** 0.5
-        self.bias = upload(bias.unsqueeze(0).expand(heads, nb, nq, W).reshape(1, heads * nb, nq, W).contiguous())
+        _bt = bias.unsqueeze(0).expand(heads, nb, nq, W).reshape(1, heads * nb, nq, W).contiguous()
+        if lever("ef2_swa_bias_b8") and not is_wormhole():
+            self.bias = ttnn.from_torch(_bt.float(), dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, device=device)
+        else:
+            self.bias = upload(_bt)
         self.zero = ttnn.zeros((1, heads, self.lead, head_dim), dtype=_DTYPE, layout=ttnn.TILE_LAYOUT, device=device)
         self._batched = {}  # B -> (bias, zero) for B diffusion samples folded into the heads
         self._prebuilt = False
@@ -1136,6 +1280,25 @@ class SWAWindow:
                                 ttnn.zeros((1, B * H, lead, dh), dtype=_DTYPE, layout=ttnn.TILE_LAYOUT,
                                            device=self.zero.device()))
         return self._batched[B]
+
+    def attend_framed(self, q, kf, vf, scale, memory_config=None):
+        """Pre-framed variant: kf, vf already carry `self.lead` zero rows at top and bottom."""
+        import tt_bio.tenstorrent as _T
+        from tt_bio import sdpa_generic as SG
+        B, dh, nb, nq, N = q.shape[0], q.shape[3], self.nb, self.NQ, self.n
+        H, NP = B * q.shape[1], nb * nq
+        bias, _ = self._frame(B)
+        if B > 1:
+            kf = ttnn.reshape(kf, (1, H, NP + 2 * self.lead, dh))
+            vf = ttnn.reshape(vf, (1, H, NP + 2 * self.lead, dh))
+        qb = ttnn.reshape(q, (1, H * nb, nq, dh))
+        o = ttnn.allocate_tensor_on_device(ttnn.Shape([1, H * nb, nq, dh]), q.dtype, ttnn.TILE_LAYOUT,
+                                           q.device(), memory_config or ttnn.DRAM_MEMORY_CONFIG)
+        fid = ttnn.MathFidelity.LoFi if (lever("ef2_swa_lofi") and lofi_allowed() and not is_wormhole()) else ttnn.MathFidelity.HiFi2
+        SG.sdpa(q.device(), qb, kf, vf, bias, o, nq, self.W, tuple(_T.COMPUTE_GRID_MAIN),
+                (fid, True, False, False), scale, kv_window=(nb, self.W))
+        o = ttnn.reshape(o, (B, H // B, NP, dh))
+        return ttnn.slice(o, [0, 0, 0, 0], [B, H // B, N, dh]) if NP != N else o
 
     def attend(self, q, k, v, scale):
         """q, k, v [B, H, N, dh] -> ctx [B, H, N, dh]."""
@@ -1243,12 +1406,73 @@ class SWAAttention(Module):
         self.qkv_w = self.torch_to_tt("Wqkv.weight", dtype=wd)
         self.gate_w = self.torch_to_tt("gate_proj.weight", dtype=wd)
         self.out_w = self.torch_to_tt("out_proj.weight", dtype=wd)
+        self._wd = wd
+        self._qkvg_w = None
 
-    def __call__(self, x, cos, sin, attn_mask, valid=None):
+    def _qkvg_weight(self):
+        if self._qkvg_w is None:
+            if CAPTURING[0]:
+                return None
+            w = torch.cat([self.weights["Wqkv.weight"].float(),
+                           self.weights["gate_proj.weight"].float()], dim=0).t().contiguous()
+            self._qkvg_w = ttnn.from_torch(
+                w.to(torch.bfloat16) if self._wd != ttnn.float32 else w,
+                layout=ttnn.TILE_LAYOUT, device=self.device, dtype=self._wd)
+        return self._qkvg_w
+
+    def __call__(self, x, cos, sin, attn_mask, valid=None, res_x=None, res_gate=None):
         ck = self.compute_kernel_config
         lin = self._lin
-        head_dim = x.shape[-1] // self.n_heads
-        q, k, v = self._split_heads(lin(x, self.qkv_w), self.n_heads)
+        d = int(x.shape[-1])
+        head_dim = d // self.n_heads
+        gate_pre = None
+        if lever("ef2_atom_qkvg"):
+            qkvg_w = self._qkvg_weight()
+            if qkvg_w is not None:
+                qkvg = lin(x, qkvg_w)
+                b_sh, n_sh = int(qkvg.shape[0]), int(qkvg.shape[1])
+                qkv = ttnn.slice(qkvg, [0, 0, 0], [b_sh, n_sh, 3 * d])
+                gate_pre = ttnn.slice(qkvg, [0, 0, 3 * d], [b_sh, n_sh, 4 * d])
+                ttnn.deallocate(qkvg)
+                q, k, v = self._split_heads(qkv, self.n_heads)
+            else:
+                q, k, v = self._split_heads(lin(x, self.qkv_w), self.n_heads)
+        else:
+            qkv = lin(x, self.qkv_w)
+            fused_qkr = None
+            if (lever("ef2_atom_qknorm_rope") and not is_wormhole()
+                    and head_dim == 32 and isinstance(attn_mask, SWAWindow)
+                    and attn_mask.nb * attn_mask.NQ == int(qkv.shape[1])):
+                from . import atom_rope as _ar
+                _atom_l1 = (ttnn.L1_MEMORY_CONFIG
+                            if (lever("ef2_atom_l1") and not is_wormhole()
+                                and _l1_fits(4 * _padded_bytes(tuple(x.shape), 2), 1.0, _DIT_L1_RESERVE))
+                            else None)
+                fused_qkr = _ar.atom_qknorm_rope(qkv, cos, sin, self.n_heads, lead_rows=attn_mask.lead, memory_config=_atom_l1)
+            if fused_qkr is not None:
+                ttnn.deallocate(qkv)
+                q, kf, vf = fused_qkr
+                ctx = attn_mask.attend_framed(q, kf, vf, head_dim**-0.5,
+                                              memory_config=q.memory_config() if lever("ef2_atom_l1") else None)
+                ttnn.deallocate(q); ttnn.deallocate(kf); ttnn.deallocate(vf)
+                if (res_x is not None and res_gate is not None and valid is not None
+                        and lever("ef2_atom_out_res") and not is_wormhole()):
+                    from . import atom_out as _ao
+                    _ao_mc = ctx.memory_config() if lever("ef2_atom_l1") else None
+                    fused_out = _ao.atom_out_res(res_x, x, res_gate, valid, ctx, self.gate_w, self.out_w, ckc=ck, memory_config=_ao_mc)
+                    if fused_out is not None:
+                        ttnn.deallocate(ctx)
+                        return (fused_out, True)
+                ctx = self._merge_heads(ctx)
+                if valid is not None:
+                    ctx = ttnn.multiply(ctx, valid)
+                gate = lin(x, self.gate_w, activation="sigmoid") if _diff_fuse() else ttnn.sigmoid(lin(x, self.gate_w))
+                ctx = ttnn.multiply(ctx, gate)
+                ttnn.deallocate(gate)
+                out = lin(ctx, self.out_w)
+                ttnn.deallocate(ctx)
+                return out
+            q, k, v = self._split_heads(qkv, self.n_heads)
         q, k = _rms_norm(q, ck), _rms_norm(k, ck)
         if lever("ef2_atom_rope"):
             q, k = _rope_mm(q, cos, sin), _rope_mm(k, cos, sin)
@@ -1264,7 +1488,11 @@ class SWAAttention(Module):
         # valid atoms via masked 0*inf in later blocks (matches reference out*valid).
         if valid is not None:
             ctx = ttnn.multiply(ctx, valid)
-        gate = lin(x, self.gate_w, activation="sigmoid") if _diff_fuse() else ttnn.sigmoid(lin(x, self.gate_w))
+        if gate_pre is not None:
+            gate = ttnn.sigmoid(gate_pre, memory_config=gate_pre.memory_config())
+            ttnn.deallocate(gate_pre)
+        else:
+            gate = lin(x, self.gate_w, activation="sigmoid") if _diff_fuse() else ttnn.sigmoid(lin(x, self.gate_w))
         ctx = ttnn.multiply(ctx, gate)
         ttnn.deallocate(gate)
         out = lin(ctx, self.out_w)
@@ -1301,6 +1529,16 @@ class SWAAtomBlock(Module):
             self._w12_cache[group] = w
         return w
 
+    def _compute_mod(self, c_l, want_pre1: bool):
+        mod = self._lin(ttnn.silu(c_l), self.adaln_w, memory_config=ttnn.DRAM_MEMORY_CONFIG)  # [B,N,6d], cached
+        sa, ca, ga, sf, cf, gf = ttnn.chunk(mod, 6, dim=-1)
+        ttnn.deallocate(mod)
+        if want_pre1:
+            ca1 = ttnn.add(ca, 1.0, memory_config=ttnn.DRAM_MEMORY_CONFIG); ttnn.deallocate(ca)
+            cf1 = ttnn.add(cf, 1.0, memory_config=ttnn.DRAM_MEMORY_CONFIG); ttnn.deallocate(cf)
+            ca, cf = ca1, cf1
+        return sa, ca, ga, sf, cf, gf
+
     def _modulate(self, x, scale, shift, pre1: bool = False):
         if pre1 and lever("ef2_atom_rms_adaln"):
             mc = (ttnn.L1_MEMORY_CONFIG if (lever("ef2_swa_mmgate") and not is_wormhole()
@@ -1324,22 +1562,33 @@ class SWAAtomBlock(Module):
             if self._mod is not None:
                 for _t in self._mod:
                     ttnn.deallocate(_t)
-            mod = lin(ttnn.silu(c_l), self.adaln_w, memory_config=ttnn.DRAM_MEMORY_CONFIG)  # [B,N,6d], cached
-            sa, ca, ga, sf, cf, gf = ttnn.chunk(mod, 6, dim=-1)
-            ttnn.deallocate(mod)
-            if want_pre1:
-                ca1 = ttnn.add(ca, 1.0, memory_config=ttnn.DRAM_MEMORY_CONFIG); ttnn.deallocate(ca)
-                cf1 = ttnn.add(cf, 1.0, memory_config=ttnn.DRAM_MEMORY_CONFIG); ttnn.deallocate(cf)
-                ca, cf = ca1, cf1
+            sa, ca, ga, sf, cf, gf = self._compute_mod(c_l, want_pre1)
             self._mod = (sa, ca, ga, sf, cf, gf)
             self._mod_src = c_l
             self._mod_pre1 = want_pre1
 
         attn_in = self._modulate(x, ca, sa, pre1=want_pre1)
-        attn_out = self.attn(attn_in, cos, sin, attn_mask, valid)
+        attn_out = self.attn(attn_in, cos, sin, attn_mask, valid, res_x=x, res_gate=ga)
         ttnn.deallocate(attn_in)
-        x = ttnn.addcmul(x, ga, attn_out, value=1.0) if df else ttnn.add(x, ttnn.multiply(ga, attn_out))
-        ttnn.deallocate(attn_out)
+        if isinstance(attn_out, tuple):
+            if x is not c_l:
+                ttnn.deallocate(x)
+            x = attn_out[0]
+        else:
+            x = ttnn.addcmul(x, ga, attn_out, value=1.0) if df else ttnn.add(x, ttnn.multiply(ga, attn_out))
+            ttnn.deallocate(attn_out)
+
+        if want_pre1 and lever("ef2_atom_ffn_fused") and not is_wormhole():
+            from . import atom_ffn as _affn
+            _ffn_mc = (x.memory_config() if (lever("ef2_atom_l1") and x.memory_config() == ttnn.L1_MEMORY_CONFIG) else None)
+            x_new = _affn.atom_ffn_blk(
+                x, cf, sf, gf, self.ffn_up_ab[0], self.ffn_up_ab[1], self.ffn_down, ckc=ck,
+                memory_config=_ffn_mc,
+            )
+            if x_new is not None:
+                if x is not c_l:
+                    ttnn.deallocate(x)
+                return x_new
 
         ffn_in = self._modulate(x, cf, sf, pre1=want_pre1)
         gated = None
@@ -1441,6 +1690,13 @@ class AtomEncoder(Module):
         self._c = None       # cached atom conditioning c (see __call__)
         self._c_src = None   # identity of the atom_feats it was built from
 
+    def _compute_c(self, atom_feats):
+        h = self._lin(atom_feats, self.atom_linear_w, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        c = ttnn.layer_norm(h, weight=self.atom_norm_w, bias=self.atom_norm_b, epsilon=1e-5,
+                            compute_kernel_config=self.compute_kernel_config)
+        ttnn.deallocate(h)
+        return c
+
     def __call__(self, atom_feats, cos, sin, band, scatter_m, r_input=None, valid=None,
                  scatter_starts=None, scatter_kspan=0):
         ck = self.compute_kernel_config
@@ -1455,7 +1711,7 @@ class AtomEncoder(Module):
         else:
             if self._c is not None:
                 ttnn.deallocate(self._c)
-            c = ttnn.layer_norm(lin(atom_feats, self.atom_linear_w, memory_config=ttnn.DRAM_MEMORY_CONFIG), weight=self.atom_norm_w, bias=self.atom_norm_b, epsilon=1e-5, compute_kernel_config=ck)
+            c = self._compute_c(atom_feats)
             self._c = c
             self._c_src = atom_feats
         q = ttnn.add(c, lin(r_input, self.coords_w)) if self.structure_prediction else c
@@ -1491,8 +1747,11 @@ class AtomDecoder(Module):
         lin = self._lin
         a_to_q = lin(a, self.t2a_w)  # [B,L,d_atom]
         B_t, L_t, D_a = int(a_to_q.shape[0]), int(a_to_q.shape[1]), int(a_to_q.shape[2])
-        Na_g = int(gather_g.shape[1])
-        if (lever("ef2_atom_gather_emb") and tok_idx_u32 is not None
+        use_gather_emb = bool(lever("ef2_atom_gather_emb") and tok_idx_u32 is not None)
+        Na_g = (int(tok_idx_u32.shape[1]) // B_t
+                if (gather_g is None and use_gather_emb and B_t > 0)
+                else int(gather_g.shape[1]))
+        if (use_gather_emb
                 and (B_t == 1 or (int(tok_idx_u32.shape[0]) == 1 and int(tok_idx_u32.shape[1]) == B_t * Na_g))):
             w_rm = ttnn.reshape(ttnn.to_layout(a_to_q, ttnn.ROW_MAJOR_LAYOUT), (B_t * L_t, D_a))
             ttnn.deallocate(a_to_q)
@@ -1506,6 +1765,8 @@ class AtomDecoder(Module):
             if valid is not None:
                 ttnn.deallocate(emb)
         else:
+            if gather_g is None:
+                raise RuntimeError("AtomDecoderModel requires gather_g when ef2_atom_gather_emb is ineligible")
             a_to_q = ttnn.matmul(gather_g, a_to_q, compute_kernel_config=ck, dtype=_DTYPE, core_grid=CORE_GRID_MAIN)  # [B,N,d_atom]
         q = ttnn.add(q_skip, a_to_q)
         q = self.transformer(q, c_skip, cos, sin, band, valid)
@@ -1569,12 +1830,13 @@ class DiffusionModuleModel(Module):
             scatter_m=scatter_m, gather_g=gather_g, valid=valid, key_mask=key_mask,
             tok_idx_u32=tok_idx_u32, scatter_starts=scatter_starts, scatter_kspan=scatter_kspan,
             z=self.conditioning.cond_pair(z_trunk, relpos),  # cached pair conditioning
+            s_base=self.conditioning.prepare_s_base(s_inputs),
         )
         ttnn.deallocate(z_trunk); ttnn.deallocate(relpos)
 
     def step(self, n_raw, r_input):
         c = self._ctx
-        s = self.conditioning.cond_single(c["s_inputs"], n_raw)
+        s = self.conditioning.cond_single(c["s_inputs"], n_raw, s_base=c.get("s_base"))
         out = self._denoise(s, c["z"], c["atom_feats"], r_input, c["cos"], c["sin"],
                             c["band"], c["scatter_m"], c["gather_g"], c["valid"], c["key_mask"],
                             c.get("tok_idx_u32"), c.get("scatter_starts"), c.get("scatter_kspan", 0))
@@ -1811,14 +2073,27 @@ class InputsEmbedder(TorchWrapper):
         Na, atom_feats, ref_pos, ref_space_uid, atom_mask, atom_to_token = _pad_atom_inputs(
             atom_feats, ref_pos, ref_space_uid, atom_mask, atom_to_token)
         cos, sin = build_3d_rope_tables(ref_pos, ref_space_uid, 32, **ATOM_ROPE)
-        band = swa_band(atom_mask, 64, self._from_torch, self.tt_device)
-        valid = atom_mask.reshape(1, Na, 1).float()
+        if B == 1:
+            band = swa_band(atom_mask, 64, self._from_torch, self.tt_device)
+        else:
+            bands = [swa_band(atom_mask[b:b + 1], 64, self._from_torch, self.tt_device) for b in range(B)]
+            if all(isinstance(bd, SWAWindow) for bd in bands):
+                band = concat_swa_windows(bands)
+                for bd in bands:
+                    bd.deallocate()
+            else:
+                for bd in bands:
+                    bd.deallocate() if isinstance(bd, SWAWindow) else ttnn.deallocate(bd)
+                band = self._from_torch(torch.cat([band_mask(atom_mask[b:b + 1], 64) for b in range(B)], dim=0).float())
+        valid = atom_mask.reshape(B, Na, 1).float()
         # The atom-to-token mean runs at the token bucket: the extra tokens own no atom and are cut on the host.
-        oh = F.one_hot(atom_to_token[0].long(), L + pad_amount(L, PAD_MULTIPLE)).float() * atom_mask[0].float()[:, None]
-        scatter_m = (oh / oh.sum(0).clamp(min=1)).t().unsqueeze(0)
+        Lp = L + pad_amount(L, PAD_MULTIPLE)
+        oh = F.one_hot(atom_to_token.long(), Lp).float() * atom_mask.float().unsqueeze(-1)
+        scatter_m = (oh / oh.sum(1, keepdim=True).clamp(min=1)).transpose(1, 2)
         ft = self._from_torch
         a, _q, _c = self.module(ft(atom_feats.float()), ft(cos.float()), ft(sin.float()),
                                 band, ft(scatter_m.float()), valid=ft(valid))
+        band.deallocate() if isinstance(band, SWAWindow) else ttnn.deallocate(band)
         a = self._to_torch(a)[:, :L]  # [B,L,384]
         return torch.cat([a, aatype, profile, deletion_mean.unsqueeze(-1)], dim=-1)
 
@@ -1835,6 +2110,10 @@ class LanguageModelShimModel(Module):
         self.zl_w = self.torch_to_tt("base_z_linear.1.weight")
         self.dp_w = self.torch_to_tt("base_z_mlp.0.downproject.weight"); self.dp_b = self.torch_to_tt("base_z_mlp.0.downproject.bias", transform=_ROW)
         self.o0_w = self.torch_to_tt("base_z_mlp.0.output_mlp.0.weight"); self.o0_b = self.torch_to_tt("base_z_mlp.0.output_mlp.0.bias", transform=_ROW)
+        self.o0_w_mul = self.o0_w_sub = None
+        if os.environ.get("TT_BIO_ESMFOLD2_LM_PAIR_SPLIT", "0") == "1":
+            self.o0_w_mul = self.torch_to_tt("base_z_mlp.0.output_mlp.0.weight", transform=lambda w: w[:, :w.shape[1] // 2].t().contiguous())
+            self.o0_w_sub = self.torch_to_tt("base_z_mlp.0.output_mlp.0.weight", transform=lambda w: w[:, w.shape[1] // 2:].t().contiguous())
         self.o2_w = self.torch_to_tt("base_z_mlp.0.output_mlp.2.weight"); self.o2_b = self.torch_to_tt("base_z_mlp.0.output_mlp.2.bias", transform=_ROW)
         self.fln_w = self.torch_to_tt("base_z_mlp.1.weight"); self.fln_b = self.torch_to_tt("base_z_mlp.1.bias")
 
@@ -1874,12 +2153,27 @@ class LanguageModelShimModel(Module):
         lin = self._lin
         ln = lambda t, w, b: ttnn.layer_norm(t, weight=w, bias=b, epsilon=1e-5, compute_kernel_config=ck)
         xa = x if (s == 0 and e == L) else x[:, s:e]
-        a = ttnn.repeat(ttnn.unsqueeze(xa, 2), (1, 1, L, 1))  # [B,R,L,256]
-        b = ttnn.repeat(ttnn.unsqueeze(x, 1), (1, e - s, 1, 1))
-        feat = ttnn.concat([ttnn.multiply(a, b), ttnn.subtract(a, b)], dim=-1)  # [B,R,L,512]
-        ttnn.deallocate(a); ttnn.deallocate(b)
-        h = ttnn.gelu(lin(feat, self.o0_w, self.o0_b))
-        ttnn.deallocate(feat)
+        if self.o0_w_mul is not None and self.o0_w_sub is not None:
+            # Algebraic split: [a*b, a-b] @ [W_mul; W_sub] = (a*b) @ W_mul + (a @ W_sub)[i] - (b @ W_sub)[j].
+            # Eliminates repeat(a), repeat(b), concat(512), and halves the 2D matmul K from 512 to 256.
+            prod = ttnn.multiply(ttnn.unsqueeze(xa, 2), ttnn.unsqueeze(x, 1))
+            hm = lin(prod, self.o0_w_mul, self.o0_b)
+            ttnn.deallocate(prod)
+            sa = lin(xa, self.o0_w_sub)
+            sb = lin(x, self.o0_w_sub)
+            h1 = ttnn.add(hm, ttnn.unsqueeze(sa, 2))
+            ttnn.deallocate(hm); ttnn.deallocate(sa)
+            h2 = ttnn.subtract(h1, ttnn.unsqueeze(sb, 1))
+            ttnn.deallocate(h1); ttnn.deallocate(sb)
+            h = ttnn.gelu(h2)
+            ttnn.deallocate(h2)
+        else:
+            a = ttnn.repeat(ttnn.unsqueeze(xa, 2), (1, 1, L, 1))  # [B,R,L,256]
+            b = ttnn.repeat(ttnn.unsqueeze(x, 1), (1, e - s, 1, 1))
+            feat = ttnn.concat([ttnn.multiply(a, b), ttnn.subtract(a, b)], dim=-1)  # [B,R,L,512]
+            ttnn.deallocate(a); ttnn.deallocate(b)
+            h = ttnn.gelu(lin(feat, self.o0_w, self.o0_b))
+            ttnn.deallocate(feat)
         h2 = lin(h, self.o2_w, self.o2_b)
         ttnn.deallocate(h)
         return ln(h2, self.fln_w, self.fln_b)
@@ -2635,6 +2929,8 @@ class StructureHead(TorchWrapper):
         # stays resident beside the replicas for the next chunk; multiplicity > 1
         # only happens where B·L² fits the budget, so that costs at most one
         # L≈390 pair conditioning.
+        if getattr(self, "_persist", None) is not None:
+            self._release_persist()
         if multiplicity > 1:
             rep = lambda v: (ttnn.repeat(v, [multiplicity] + [1] * (len(v.shape) - 1))
                              if isinstance(v, ttnn.Tensor) else v)
@@ -2764,8 +3060,271 @@ class StructureHead(TorchWrapper):
         for k in ("n", "r", "out"):
             ttnn.deallocate(tr[k])
 
+    def _release_persist(self):
+        pers = getattr(self, "_persist", None)
+        self._persist = None
+        if pers is None:
+            return
+        ttnn.synchronize_device(self.tt_device)
+        edm = pers.get("edm")
+        if edm is not None:
+            if edm.get("tid") is not None:
+                ttnn.release_trace(self.tt_device, edm["tid"])
+            for v in edm.get("bufs", ()):
+                if v is not None:
+                    try:
+                        ttnn.deallocate(v)
+                    except Exception:
+                        pass
+        self._trace = pers.get("trace")
+        self._release_trace()
+        if pers.get("ctx") is not None:
+            self.module._ctx = pers["ctx"]
+            self.module.release_cache()
+
+    def _refresh_persist_caches(self, ctx):
+        dmm = self.module
+        sb = dmm.conditioning.prepare_s_base(ctx["s_inputs"])
+        ttnn.copy(sb, ctx["s_base"]); ttnn.deallocate(sb)
+        ae = dmm.atom_encoder
+        new_c = ae._compute_c(ctx["atom_feats"])
+        ttnn.copy(new_c, ae._c); ttnn.deallocate(new_c)
+        for blk in ae.transformer.blocks + dmm.atom_decoder.transformer.blocks:
+            new_m = blk._compute_mod(ae._c, blk._mod_pre1)
+            for nt, ot in zip(new_m, blk._mod):
+                ttnn.copy(nt, ot); ttnn.deallocate(nt)
+        tt_m = dmm.token_transformer
+        hd = 768 // 16
+        for attn in tt_m.attn:
+            npb = attn._compute_pair_bias(ctx["z"], hd, attn.compute_kernel_config, ctx["key_mask"])
+            ttnn.copy(npb, attn._pb); ttnn.deallocate(npb)
+
+    def _persist_caches_ready(self):
+        dmm = self.module
+        if dmm.atom_encoder._c is None:
+            return False
+        if any(b._mod is None for b in dmm.atom_encoder.transformer.blocks + dmm.atom_decoder.transformer.blocks):
+            return False
+        if any(a._pb is None for a in dmm.token_transformer.attn):
+            return False
+        return True
+
+    def _sample_edm_device(self, B, Na, ref_mask_b, steps, seeds, *,
+                           s_max=160.0, s_min=0.0004, p=7.0, gamma_0=0.8, gamma_min=1.0,
+                           noise_scale=1.003, step_scale=1.5, max_inference_sigma=256.0,
+                           persist_slot=None):
+        """Device-side EDM loop (1 captured trace per step) with exact host 3x3 Kabsch SVD."""
+        import numpy as np
+        from .edm_device import matmul_f32 as _matmul_f32
+        dev, dmm, sigma = self.tt_device, self.module, self.sigma_data
+        f32, bf16 = ttnn.float32, ttnn.bfloat16
+        schedule = karras_schedule(steps, sigma, s_min, s_max, p)
+        if max_inference_sigma is not None:
+            schedule = schedule[schedule <= float(max_inference_sigma)]
+            schedule = F.pad(schedule, (1, 0), value=float(max_inference_sigma))
+        gammas = torch.where(schedule > gamma_min, torch.full_like(schedule, gamma_0), torch.zeros_like(schedule))
+        sched_l = schedule.tolist()
+        gammas_l = gammas.tolist()
+        n_steps = len(sched_l) - 1
+        lam, eta = noise_scale, step_scale
+        gens = [torch.Generator().manual_seed(int(s)) for s in seeds]
+        def _randn_b(shape):
+            return torch.cat([torch.randn((1, *shape[1:]), generator=g) for g in gens], dim=0)
+        def _rot_b(n):
+            return torch.cat([_random_rotations(1, g) for g in gens], dim=0)
+        x0 = sched_l[0] * _randn_b((B, Na, 3)).float()
+        am = ref_mask_b.float()
+        m_u = am.unsqueeze(-1)
+        m_row = (m_u / m_u.sum(1, keepdim=True).clamp(min=1.0)).transpose(1, 2).contiguous()
+        w_u_pt = (am * am).unsqueeze(-1).contiguous()
+        w_row = (w_u_pt / w_u_pt.sum(1, keepdim=True).clamp(min=1e-8)).transpose(1, 2).contiguous()
+        n_dim = int(self._fw.shape[0])
+        eye_b = torch.eye(3, dtype=torch.float32).unsqueeze(0).expand(B, 3, 3).contiguous()
+        ckc_f32 = ttnn.init_device_compute_kernel_config(
+            dev.arch(), math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, packer_l1_acc=False)
+        ht_t = lambda t, dt=f32: ttnn.from_torch(t.contiguous(), layout=ttnn.TILE_LAYOUT, dtype=dt)
+        ht_nz = lambda t: ttnn.from_torch(t.reshape(B, Na // 32, 96).contiguous(), layout=ttnn.ROW_MAJOR_LAYOUT, dtype=f32)
+        ht_n = lambda t: ttnn.from_torch(t.to(torch.bfloat16).contiguous(), layout=ttnn.ROW_MAJOR_LAYOUT, dtype=bf16)
+        sc_t = lambda v: ht_t(torch.full((1, 1, 1), float(v), dtype=torch.float32))
+        sigma2 = sigma * sigma
+        n_host_cache = {}
+        def _n_host(t_val):
+            h = n_host_cache.get(t_val)
+            if h is None:
+                tn = 0.25 * math.log(max(t_val / sigma, 1e-20))
+                row = torch.cos((2.0 * math.pi) * (tn * self._fw + self._fb)).float()
+                h = ht_n(row.unsqueeze(0).expand(B, -1))
+                n_host_cache[t_val] = h
+            return h
+        edm = persist_slot.get("edm") if persist_slot is not None else None
+        reuse_edm = edm is not None and edm.get("tid") is not None
+        if reuse_edm:
+            buf_x, buf_xc, buf_xd, buf_mu_gt = edm["buf_x"], edm["buf_xc"], edm["buf_xd"], edm["buf_mu_gt"]
+            mrow_d, wrow_d, wu_d, z3_d = edm["mrow_d"], edm["wrow_d"], edm["wu_d"], edm["z3_d"]
+            st_r, st_t, st_nz, st_n, st_RT, st_sc = edm["st_r"], edm["st_t"], edm["st_nz"], edm["st_n"], edm["st_RT"], edm["st_sc"]
+            tid, H_out = edm["tid"], edm["H_out"]
+            ttnn.copy_host_to_device_tensor(ht_t(x0), buf_x)
+            ttnn.copy_host_to_device_tensor(ht_t(x0), buf_xc)
+            ttnn.copy_host_to_device_tensor(ht_t(x0), buf_xd)
+            ttnn.copy_host_to_device_tensor(ht_t(torch.zeros((B, 1, 3), dtype=torch.float32)), buf_mu_gt)
+            ttnn.copy_host_to_device_tensor(ht_t(m_row), mrow_d)
+            ttnn.copy_host_to_device_tensor(ht_t(w_row), wrow_d)
+            ttnn.copy_host_to_device_tensor(ht_t(w_u_pt), wu_d)
+            ttnn.copy_host_to_device_tensor(ht_t(eye_b), st_RT)
+            own_edm = False
+        else:
+            up = lambda t, dt=f32: ttnn.to_device(ht_t(t, dt), dev)
+            buf_x = up(x0)
+            buf_xc = up(x0)
+            buf_xd = up(x0)
+            buf_mu_gt = up(torch.zeros((B, 1, 3), dtype=torch.float32))
+            mrow_d = up(m_row)
+            wrow_d = up(w_row)
+            wu_d = up(w_u_pt)
+            z3_d = up(torch.zeros((B, Na, 3), dtype=torch.float32), bf16)
+            st_r = up(eye_b)
+            st_t = up(torch.zeros((B, 1, 3), dtype=torch.float32))
+            st_nz = ttnn.to_device(ht_nz(torch.zeros((B, Na, 3), dtype=torch.float32)), dev)
+            st_n = ttnn.to_device(ht_n(torch.zeros((B, n_dim), dtype=torch.float32)), dev)
+            st_RT = up(eye_b)
+            st_sc = [up(torch.zeros((1, 1, 1), dtype=torch.float32)) for _ in range(5)]
+            tid = H_out = None
+            own_edm = True
+
+        def _stage(r_raw, t_tr, noise, n_host, alpha_prev, eps, inv_denom, c_skip, c_out, RT_np):
+            ttnn.copy_host_to_device_tensor(ht_t(r_raw.float()), st_r)
+            ttnn.copy_host_to_device_tensor(ht_t(t_tr.float()), st_t)
+            ttnn.copy_host_to_device_tensor(ht_nz(noise.float()), st_nz)
+            ttnn.copy_host_to_device_tensor(n_host, st_n)
+            if RT_np is not None:
+                ttnn.copy_host_to_device_tensor(ht_t(torch.from_numpy(RT_np)), st_RT)
+            for val, dst in zip((alpha_prev, eps, inv_denom, c_skip, c_out), st_sc):
+                ttnn.copy_host_to_device_tensor(sc_t(val), dst)
+
+        def _edm_body():
+            alpha_p, eps_t, inv_d, c_sk, c_ou = st_sc
+            x_al = _matmul_f32(buf_xc, st_RT, ckc_f32)
+            x_al_m = ttnn.add(x_al, buf_mu_gt); ttnn.deallocate(x_al)
+            d_x = ttnn.subtract(x_al_m, buf_xd)
+            d_xs = ttnn.multiply(d_x, alpha_p); ttnn.deallocate(d_x)
+            x_new = ttnn.add(x_al_m, d_xs); ttnn.deallocate(x_al_m); ttnn.deallocate(d_xs)
+            ttnn.copy(x_new, buf_x); ttnn.deallocate(x_new)
+            mean = _matmul_f32(mrow_d, buf_x, ckc_f32)
+            x_c0 = ttnn.subtract(buf_x, mean); ttnn.deallocate(mean)
+            x_rot = _matmul_f32(x_c0, st_r, ckc_f32); ttnn.deallocate(x_c0)
+            x_aug = ttnn.add(x_rot, st_t); ttnn.deallocate(x_rot)
+            nz = ttnn.to_layout(ttnn.reshape(st_nz, (B, Na, 3)), ttnn.TILE_LAYOUT)
+            nz_s = ttnn.multiply(nz, eps_t); ttnn.deallocate(nz)
+            x_noisy = ttnn.add(x_aug, nz_s); ttnn.deallocate(x_aug); ttnn.deallocate(nz_s)
+            xn_d = ttnn.multiply(x_noisy, inv_d)
+            rn_16 = ttnn.typecast(xn_d, bf16); ttnn.deallocate(xn_d)
+            r_in = ttnn.concat([rn_16, z3_d], dim=-1); ttnn.deallocate(rn_16)
+            n_t = ttnn.to_layout(st_n, ttnn.TILE_LAYOUT)
+            r_up = dmm.step(n_t, r_in)
+            ttnn.deallocate(n_t); ttnn.deallocate(r_in)
+            r_up_f = ttnn.typecast(r_up, f32); ttnn.deallocate(r_up)
+            t1 = ttnn.multiply(x_noisy, c_sk)
+            t2 = ttnn.multiply(r_up_f, c_ou); ttnn.deallocate(r_up_f)
+            x_den = ttnn.add(t1, t2); ttnn.deallocate(t1); ttnn.deallocate(t2)
+            mu = _matmul_f32(wrow_d, x_noisy, ckc_f32)
+            mu_gt = _matmul_f32(wrow_d, x_den, ckc_f32)
+            xc = ttnn.subtract(x_noisy, mu); ttnn.deallocate(x_noisy); ttnn.deallocate(mu)
+            xd0 = ttnn.subtract(x_den, mu_gt)
+            xdw = ttnn.multiply(xd0, wu_d); ttnn.deallocate(xd0)
+            xdt = ttnn.permute(xdw, (0, 2, 1)); ttnn.deallocate(xdw)
+            H = _matmul_f32(xdt, xc, ckc_f32); ttnn.deallocate(xdt)
+            ttnn.copy(xc, buf_xc); ttnn.deallocate(xc)
+            ttnn.copy(x_den, buf_xd); ttnn.deallocate(x_den)
+            ttnn.copy(mu_gt, buf_mu_gt); ttnn.deallocate(mu_gt)
+            return H
+
+        def _kabsch_RT(H_np):
+            U, _, Vh = np.linalg.svd(H_np)
+            UVh = U @ Vh
+            det = np.linalg.det(UVh)
+            U[:, :, 2] *= det[:, None]
+            return np.ascontiguousarray((U @ Vh).transpose(0, 2, 1), dtype=np.float32)
+
+        def _draw_rng():
+            return (_rot_b(B), _randn_b((B, 1, 3)), _randn_b((B, Na, 3)))
+
+        alpha_prev = 0.0
+        RT_np = None
+        next_rng = _draw_rng() if n_steps > 0 else None
+        try:
+            with serial_host():
+                for i in range(n_steps):
+                    report_progress("diffusion", i, n_steps)
+                    s_tm_v, s_t_v, g_v = sched_l[i], sched_l[i + 1], gammas_l[i + 1]
+                    t_hat = s_tm_v * (1.0 + g_v)
+                    eps = lam * math.sqrt(max(t_hat * t_hat - s_tm_v * s_tm_v, 0.0))
+                    t2 = t_hat * t_hat
+                    denom = math.sqrt(t2 + sigma2)
+                    inv_denom = 1.0 / denom
+                    inv_s2t2 = 1.0 / (sigma2 + t2)
+                    c_skip = sigma2 * inv_s2t2
+                    c_out = (sigma * t_hat) / denom
+                    r_raw, t_tr, noise = next_rng
+                    next_rng = None
+                    _stage(r_raw, t_tr, noise, _n_host(t_hat), alpha_prev, eps, inv_denom, c_skip, c_out, RT_np)
+                    if tid is None:
+                        if i == 0:
+                            # Step 0 eager warms lazy module caches before capture.
+                            H_t = _edm_body()
+                            H_np = ttnn.to_torch(H_t).float().numpy()
+                            ttnn.deallocate(H_t)
+                            if i + 1 < n_steps:
+                                next_rng = _draw_rng()
+                        else:
+                            ttnn.synchronize_device(dev)
+                            tid, H_out = capture_trace(dev, _edm_body)
+                            ttnn.execute_trace(dev, tid, cq_id=0, blocking=False)
+                            if i + 1 < n_steps:
+                                next_rng = _draw_rng()
+                            H_np = ttnn.to_torch(H_out).float().numpy()
+                    else:
+                        ttnn.execute_trace(dev, tid, cq_id=0, blocking=False)
+                        if i + 1 < n_steps:
+                            next_rng = _draw_rng()
+                        H_np = ttnn.to_torch(H_out).float().numpy()
+                    RT_np = _kabsch_RT(H_np)
+                    alpha_prev = eta * (s_t_v - t_hat) / t_hat
+                # Final align on device and read back x once.
+                ttnn.copy_host_to_device_tensor(ht_t(torch.from_numpy(RT_np)), st_RT)
+                ttnn.copy_host_to_device_tensor(sc_t(alpha_prev), st_sc[0])
+                x_al = _matmul_f32(buf_xc, st_RT, ckc_f32)
+                x_al_m = ttnn.add(x_al, buf_mu_gt); ttnn.deallocate(x_al)
+                d_x = ttnn.subtract(x_al_m, buf_xd)
+                d_xs = ttnn.multiply(d_x, st_sc[0]); ttnn.deallocate(d_x)
+                x_fin = ttnn.add(x_al_m, d_xs); ttnn.deallocate(x_al_m); ttnn.deallocate(d_xs)
+                coords = ttnn.to_torch(x_fin).float()
+                ttnn.deallocate(x_fin)
+            if persist_slot is not None and tid is not None:
+                persist_slot["edm"] = dict(
+                    tid=tid, H_out=H_out,
+                    buf_x=buf_x, buf_xc=buf_xc, buf_xd=buf_xd, buf_mu_gt=buf_mu_gt,
+                    mrow_d=mrow_d, wrow_d=wrow_d, wu_d=wu_d, z3_d=z3_d,
+                    st_r=st_r, st_t=st_t, st_nz=st_nz, st_n=st_n, st_RT=st_RT, st_sc=st_sc,
+                    bufs=[H_out, buf_x, buf_xc, buf_xd, buf_mu_gt, mrow_d, wrow_d, wu_d, z3_d,
+                          st_r, st_t, st_nz, st_n, st_RT] + list(st_sc),
+                )
+                own_edm = False
+            return coords
+        finally:
+            if own_edm:
+                ttnn.synchronize_device(dev)
+                if tid is not None:
+                    ttnn.release_trace(dev, tid)
+                for v in [H_out, buf_x, buf_xc, buf_xd, buf_mu_gt, mrow_d, wrow_d, wu_d, z3_d,
+                          st_r, st_t, st_nz, st_n, st_RT] + list(st_sc):
+                    if v is not None:
+                        try:
+                            ttnn.deallocate(v)
+                        except Exception:
+                            pass
+
     def prepare_item(self, z_trunk, s_inputs, relpos, ref_pos, ref_charge, ref_mask, ref_element,
-                     ref_atom_name_chars, ref_space_uid, tok_idx, n_real=None):
+                     ref_atom_name_chars, ref_space_uid, tok_idx, n_real=None, free_z=True):
         """Build one fold's step-invariant pair conditioning on-device immediately (freeing z_trunk/relpos)
         and keep compact host atom inputs so draw_many() can stack B distinct folds into one traced rollout."""
         dmm = self.module
@@ -2781,7 +3340,8 @@ class StructureHead(TorchWrapper):
         zt = z_trunk if isinstance(z_trunk, ttnn.Tensor) else ft(z_trunk)
         rt = relpos.device(self.tt_device) if isinstance(relpos, PairLookup) else ft(relpos)
         z_cond = dmm.conditioning.cond_pair(zt, rt)
-        ttnn.deallocate(zt)
+        if free_z or zt is not z_trunk:
+            ttnn.deallocate(zt)
         ttnn.deallocate(rt)
         return dict(
             z=z_cond, s_inputs=s_inputs.float(), atom_feats=atom_feats.float(),
@@ -2805,9 +3365,16 @@ class StructureHead(TorchWrapper):
             raise ValueError(f"draw_many expects identical token bucket L across items, got {[it['L'] for it in items]}")
         dev = self.tt_device
         # Pad atom tensors to shared Na and build per-item SWAWindow + attention tables.
-        s_in_l, af_l, cos_l, sin_l, sc_l, ga_l, val_l, rm_l, km_l, bands, ti_l = (
+        use_gather_emb = bool(lever("ef2_atom_gather_emb"))
+        use_sparse_bmm = bool(lever("ef2_atom_sparse_bmm"))
+        s_in_l, af_l, cos_l, sin_l, ga_l, val_l, rm_l, km_l, bands, unique_bands, ti_l = (
             [], [], [], [], [], [], [], [], [], [], []
         )
+        ti_raw_l, rm_pad_l = [], []
+        band_by_mask = {}
+        sc_dtype = torch.bfloat16 if _DTYPE == ttnn.bfloat16 else torch.float32
+        sc_b = torch.zeros((B, L, Na), dtype=sc_dtype)
+        atom_idx = torch.arange(Na, dtype=torch.int64)
         need_km = any(it["n_real"] != L for it in items)
         for b, it in enumerate(items):
             pad_a = Na - it["Na"]
@@ -2817,30 +3384,48 @@ class StructureHead(TorchWrapper):
             rm = F.pad(it["ref_mask"], (0, pad_a)) if pad_a else it["ref_mask"]
             ti = F.pad(it["tok_idx"], (0, pad_a)) if pad_a else it["tok_idx"]
             cos, sin = build_3d_rope_tables(rp, ru, 32, **ATOM_ROPE)
-            band = swa_band(rm, 64, ft, dev)
-            if not isinstance(band, SWAWindow):
-                for prev in bands:
-                    prev.deallocate()
-                if isinstance(band, ttnn.Tensor):
-                    ttnn.deallocate(band)
-                raise RuntimeError(f"draw_many requires SWAWindow (got {type(band).__name__})")
+            rm_key = (tuple(rm.shape), rm.dtype, rm.detach().cpu().contiguous().numpy().tobytes())
+            band = band_by_mask.get(rm_key)
+            if band is None:
+                band = swa_band(rm, 64, ft, dev)
+                if not isinstance(band, SWAWindow):
+                    for prev in unique_bands:
+                        prev.deallocate()
+                    if isinstance(band, ttnn.Tensor):
+                        ttnn.deallocate(band)
+                    raise RuntimeError(f"draw_many requires SWAWindow (got {type(band).__name__})")
+                band_by_mask[rm_key] = band
+                unique_bands.append(band)
             bands.append(band)
             valid = rm.reshape(1, Na, 1).float()
-            oh = F.one_hot(ti[0].long(), L).float() * rm[0].float()[:, None]
-            ga_l.append(oh.unsqueeze(0))
-            sc_l.append((oh / oh.sum(0).clamp(min=1)).t().unsqueeze(0))
+            ti_row = ti[0].long()
+            rm_row = rm[0].float()
+            if use_gather_emb:
+                nz = rm_row != 0
+                if bool(nz.any().item()):
+                    ti_v = ti_row[nz]
+                    a_v = atom_idx[nz]
+                    counts = torch.bincount(ti_v, minlength=L).clamp(min=1)
+                    sc_b[b, ti_v, a_v] = (rm_row[nz] / counts[ti_v].float()).to(sc_dtype)
+            else:
+                oh = F.one_hot(ti_row, L).float() * rm_row[:, None]
+                ga_l.append(oh.unsqueeze(0))
+                sc_b[b] = (oh / oh.sum(0).clamp(min=1)).t().to(sc_dtype)
             s_in_l.append(it["s_inputs"])
             af_l.append(af)
             cos_l.append(cos.float())
             sin_l.append(sin.float())
             val_l.append(valid)
             rm_l.append(F.pad(it["ref_mask_orig"], (0, Na - it["N"])))
+            if use_sparse_bmm:
+                ti_raw_l.append(ti_row.unsqueeze(0))
+                rm_pad_l.append(rm_row.unsqueeze(0))
             if need_km:
                 km = torch.zeros(1, 1, 1, L)
                 if it["n_real"] < L:
                     km[..., it["n_real"]:] = _SDPA32_PAD_MASK
                 km_l.append(km)
-            if lever("ef2_atom_gather_emb"):
+            if use_gather_emb:
                 ti_l.append(ti[0].to(torch.int32) + b * L)
         z_list = [it["z"] for it in items]
         z_b = z_list[0] if B == 1 else ttnn.concat(z_list, dim=0)
@@ -2849,33 +3434,84 @@ class StructureHead(TorchWrapper):
                 ttnn.deallocate(zt)
         for it in items:
             it["z"] = None
-        band_b = concat_swa_windows(bands)
-        if B > 1:
-            for bd in bands:
-                bd.deallocate()
-        tok_idx_u32 = (ttnn.from_torch(torch.cat(ti_l, dim=0).unsqueeze(0).contiguous(),
-                                       layout=ttnn.ROW_MAJOR_LAYOUT, device=dev, dtype=ttnn.uint32)
-                       if ti_l else None)
-        sc_b = torch.cat(sc_l, dim=0)
-        scatter_starts, scatter_kspan = None, 0
-        if lever("ef2_atom_sparse_bmm"):
+        sp_buf, scatter_kspan = None, 0
+        if use_sparse_bmm:
             from . import sparse_bmm as _sbmm
-            scatter_starts, scatter_kspan = _sbmm.build_window_meta(sc_b.float(), dev)
-        dmm._ctx = dict(
-            s_inputs=ft(torch.cat(s_in_l, dim=0)),
-            atom_feats=ft(torch.cat(af_l, dim=0)),
-            cos=ft(torch.cat(cos_l, dim=0)),
-            sin=ft(torch.cat(sin_l, dim=0)),
-            band=band_b,
-            scatter_m=ft(sc_b),
-            gather_g=ft(torch.cat(ga_l, dim=0)),
-            valid=ft(torch.cat(val_l, dim=0)),
-            key_mask=ft(torch.cat(km_l, dim=0)) if need_km else None,
-            tok_idx_u32=tok_idx_u32,
-            scatter_starts=scatter_starts,
-            scatter_kspan=scatter_kspan,
-            z=z_b,
-        )
+            sp_buf, scatter_kspan = _sbmm.window_starts_from_tok_idx(
+                torch.cat(ti_raw_l, dim=0), torch.cat(rm_pad_l, dim=0), L, Na)
+        use_edm_dev = bool(lever("ef2_edm_device") and not is_wormhole() and _DUMP is None and trace_region_size() > 0)
+        use_persist = bool(lever("ef2_persist_trace") and not is_wormhole() and B * L * L <= 8 * 512 * 512 and trace_region_size() > 0)
+        slot_key = (B, L, Na, need_km, bool(lever("ef2_step_rm")), int(scatter_kspan),
+                    use_gather_emb, use_sparse_bmm, use_edm_dev)
+        pers = getattr(self, "_persist", None)
+        persist_hit = bool(use_persist and pers is not None and pers["key"] == slot_key)
+        if not persist_hit and pers is not None:
+            self._release_persist()
+            pers = None
+        if persist_hit:
+            slot_ctx = pers["ctx"]
+            ht_bf = lambda t: ttnn.from_torch((t if t.dtype == torch.bfloat16 else t.float()).contiguous(),
+                                              layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16)
+            ttnn.copy_host_to_device_tensor(ht_bf(torch.cat(s_in_l, dim=0)), slot_ctx["s_inputs"])
+            ttnn.copy_host_to_device_tensor(ht_bf(torch.cat(af_l, dim=0)), slot_ctx["atom_feats"])
+            ttnn.copy_host_to_device_tensor(ht_bf(torch.cat(cos_l, dim=0)), slot_ctx["cos"])
+            ttnn.copy_host_to_device_tensor(ht_bf(torch.cat(sin_l, dim=0)), slot_ctx["sin"])
+            ttnn.copy_host_to_device_tensor(ht_bf(sc_b), slot_ctx["scatter_m"])
+            if not use_gather_emb:
+                ttnn.copy_host_to_device_tensor(ht_bf(torch.cat(ga_l, dim=0)), slot_ctx["gather_g"])
+            ttnn.copy_host_to_device_tensor(ht_bf(torch.cat(val_l, dim=0)), slot_ctx["valid"])
+            if need_km:
+                ttnn.copy_host_to_device_tensor(ht_bf(torch.cat(km_l, dim=0)), slot_ctx["key_mask"])
+            if ti_l:
+                ttnn.copy_host_to_device_tensor(
+                    ttnn.from_torch(torch.cat(ti_l, dim=0).unsqueeze(0).contiguous(),
+                                    layout=ttnn.ROW_MAJOR_LAYOUT, dtype=ttnn.uint32),
+                    slot_ctx["tok_idx_u32"])
+            if sp_buf is not None and slot_ctx["scatter_starts"] is not None:
+                ttnn.copy_host_to_device_tensor(
+                    ttnn.from_torch(sp_buf, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT),
+                    slot_ctx["scatter_starts"])
+            bias_all = ttnn.concat([bd.bias for bd in bands], dim=1) if B > 1 else bands[0].bias
+            ttnn.copy(bias_all, slot_ctx["band"].bias)
+            if B > 1:
+                ttnn.deallocate(bias_all)
+            for bd in unique_bands:
+                bd.deallocate()
+            ttnn.copy(z_b, slot_ctx["z"])
+            ttnn.deallocate(z_b)
+            dmm._ctx = slot_ctx
+            self._refresh_persist_caches(slot_ctx)
+            self._trace = pers["trace"]
+        else:
+            band_b = concat_swa_windows(bands)
+            if B > 1:
+                for bd in unique_bands:
+                    bd.deallocate()
+            tok_idx_u32 = (ttnn.from_torch(torch.cat(ti_l, dim=0).unsqueeze(0).contiguous(),
+                                           layout=ttnn.ROW_MAJOR_LAYOUT, device=dev, dtype=ttnn.uint32)
+                           if ti_l else None)
+            scatter_starts = (ttnn.from_torch(sp_buf, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT,
+                                              device=dev, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+                              if sp_buf is not None else None)
+            s_in_b = ft(torch.cat(s_in_l, dim=0))
+            dmm._ctx = dict(
+                s_inputs=s_in_b,
+                s_base=dmm.conditioning.prepare_s_base(s_in_b),
+                atom_feats=ft(torch.cat(af_l, dim=0)),
+                cos=ft(torch.cat(cos_l, dim=0)),
+                sin=ft(torch.cat(sin_l, dim=0)),
+                band=band_b,
+                scatter_m=ft(sc_b),
+                gather_g=None if use_gather_emb else ft(torch.cat(ga_l, dim=0)),
+                valid=ft(torch.cat(val_l, dim=0)),
+                key_mask=ft(torch.cat(km_l, dim=0)) if need_km else None,
+                tok_idx_u32=tok_idx_u32,
+                scatter_starts=scatter_starts,
+                scatter_kspan=scatter_kspan,
+                z=z_b,
+            )
+            if use_persist:
+                pers = {"key": slot_key, "ctx": dmm._ctx, "trace": None, "edm": None}
         ref_mask_b = torch.cat(rm_l, dim=0)
         sigma2 = sigma * sigma
         r_tmp = torch.empty((B, Na, 3), dtype=torch.float32)
@@ -2942,15 +3578,44 @@ class StructureHead(TorchWrapper):
         denoise._supports_overlap = True
         denoise._after_submit = None
 
+        kept = False
         try:
-            coords = sample_structure(denoise, Na, ref_mask_b, steps=steps,
-                                      sigma_data=sigma, seeds=seeds)
+            if use_edm_dev:
+                coords = self._sample_edm_device(B, Na, ref_mask_b, steps, seeds,
+                                                 persist_slot=pers if use_persist else None)
+                if use_persist and pers is not None and pers.get("edm") is not None and self._persist_caches_ready():
+                    self._persist = pers
+                    kept = True
+            else:
+                coords = sample_structure(denoise, Na, ref_mask_b, steps=steps,
+                                          sigma_data=sigma, seeds=seeds)
+                if use_persist and self._trace is not None and self._persist_caches_ready():
+                    pers["trace"] = self._trace
+                    self._persist = pers
+                    kept = True
             return [coords[b:b + 1, :items[b]["N"], :] for b in range(B)]
         finally:
-            self._release_trace()
-            dmm.release_cache()
+            if not kept:
+                self._persist = None
+                if pers is not None and pers.get("edm") is not None:
+                    edm_d = pers["edm"]
+                    ttnn.synchronize_device(dev)
+                    if edm_d.get("tid") is not None:
+                        ttnn.release_trace(dev, edm_d["tid"])
+                    for v in edm_d.get("bufs", ()):
+                        if v is not None:
+                            try:
+                                ttnn.deallocate(v)
+                            except Exception:
+                                pass
+                self._release_trace()
+                dmm.release_cache()
+            else:
+                self._trace = None
 
     def release(self):
+        if getattr(self, "_persist", None) is not None:
+            self._release_persist()
         self.module._ctx = getattr(self, "_base", {}) or {}
         self.module.release_cache()
         self._base = self._ref_mask = None

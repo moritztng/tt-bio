@@ -48,15 +48,17 @@ void kernel_main() {
         const auto gm = TensorAccessor(gm_args, get_common_arg_val<uint32_t>(1));
         cb_reserve_back(gamma_cb, KC);
         w = get_write_ptr(gamma_cb);
+        const uint32_t gtb = get_tile_size(gamma_cb);
         const uint32_t p0 = (r % RH_W) * S_W + get_common_arg_val<uint32_t>(3) + k0;
-        for (uint32_t t = 0; t < KC; ++t, w += tb) noc_async_read_page(p0 + t, gm, w);
+        for (uint32_t t = 0; t < KC; ++t, w += gtb) noc_async_read_page(p0 + t, gm, w);
     }
     if constexpr (HAS_B) {
         const auto bt = TensorAccessor(bt_args, get_common_arg_val<uint32_t>(2));
         cb_reserve_back(beta_cb, KC);
         w = get_write_ptr(beta_cb);
+        const uint32_t btb = get_tile_size(beta_cb);
         const uint32_t p0 = (r % RH_B) * S_B + get_common_arg_val<uint32_t>(4) + k0;
-        for (uint32_t t = 0; t < KC; ++t, w += tb) noc_async_read_page(p0 + t, bt, w);
+        for (uint32_t t = 0; t < KC; ++t, w += btb) noc_async_read_page(p0 + t, bt, w);
     }
 #if defined(LN_FAST) && LN_FAST
     {

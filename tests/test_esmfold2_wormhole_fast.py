@@ -104,14 +104,19 @@ def test_mode_sets_per_arch(monkeypatch, wormhole):
     # -0.0049], bar 0.005), with two repair subsets failing four more legs. So it is fast-only, and Blackhole
     # --normal keeps the string main folds today.
     # Shared --fast group (promoted to Wormhole --fast in spd-m-esmfold-8 after passing both 11x4x5 fast-bar sets).
-    # Normal mode stays off on both archs.
-    shared_fast_only = ("ef2_dev_pair_state", "ef2_dev_lm_dropout", "ef2_conf_flat", "trimul_t2_psig",
-                        "trimul_sig_lut2")
+    # ef2_conf_flat shifted ef2f 256 pLDDT 0.9454 -> 0.9453 in w38-ef2f256-bisect2 and stays --fast only.
+    shared_fast_only = ("ef2_dev_pair_state", "ef2_dev_lm_dropout", "trimul_t2_psig", "trimul_sig_lut2",
+                        "ef2_conf_flat")
     assert all(n in fast_set for n in shared_fast_only)
     assert all(n not in normal_set for n in shared_fast_only)
-    # WH --fast wave 13+15 additions (off WH normal; ws_ln_resid/ws_ln_t1l1/trimul_t2_wmc also on BH --fast).
+    # Bit-exact WH normal stack (spd-m-esmfold-8 w38).
+    wh_normal_exact = ("ef2_keep_mul", "ef2_conf_rm", "ef2_atom_a2t_relu", "ef2_atom_sparse_bmm",
+                       "ef2_atom_gather_emb", "dit_qsplit", "dit_gres", "dit_gres_96", "adaln_at", "ef2_step_rm")
     if wormhole:
-        assert all(n in fast_set and n not in normal_set for n in ("ws_ln_resid", "ws_ln_t1l1", "t2_sbw4", "trimul_t2_wmc"))
+        assert all(n in normal_set for n in wh_normal_exact)
+    # WH --fast wave 13+15+38 additions (off WH normal; ws_ln_resid/ws_ln_t1l1/trimul_t2_wmc also on BH --fast).
+    if wormhole:
+        assert all(n in fast_set and n not in normal_set for n in ("ws_ln_resid", "ws_ln_t1l1", "t2_sbw4", "trimul_t2_wmc", "trimul_sig6"))
     else:
         assert "t2_sbw4" not in fast_set and "t2_sbw4" not in normal_set
     # trimul_t2m lost to plain T2 once trimul_bres fed the tail (wtm) and rides no set.
@@ -131,7 +136,7 @@ def test_wh_fast_knob_scope_saves_and_restores(monkeypatch):
     orig_dts = bmm_res.DRAM_TAIL_SPLIT
     with rt.fold_scope(True):
         assert trimul_tail.T1_NB == {(12, 16, 12): 8, (8, 16, 8): 4}
-        assert trimul_tail.T1_LN_FUSED == 1
+        assert trimul_tail.T1_LN_FUSED == 3
         assert trimul_tail.T2_LN_FUSED == 3
         assert rt.EF2_INJECT_FUSE is True
         assert pair_swiglu_ws.WS_LN_FAST is True
@@ -141,12 +146,28 @@ def test_wh_fast_knob_scope_saves_and_restores(monkeypatch):
     assert rt.EF2_INJECT_FUSE is orig_inj
     assert pair_swiglu_ws.WS_LN_FAST is orig_ws_lnf
     assert bmm_res.DRAM_TAIL_SPLIT == orig_dts
-    # Normal mode and explicit full TT_BIO_LEVERS override do not apply _WH_FAST_KNOBS.
+    # Normal mode applies _WH_NORMAL_KNOBS (bit-exact subset; leaves T1_LN_FUSED and T1_GATH_WR unchanged).
+    orig_t2_lnf = trimul_tail.T2_LN_FUSED
+    orig_t2_gpace = trimul_tail.T2_GPACE
+    orig_t1_gwr = trimul_tail.T1_GATH_WR
     with rt.fold_scope(False):
         assert trimul_tail.T1_LN_FUSED == orig_lnf
+        assert trimul_tail.T1_GATH_WR == orig_t1_gwr
+        assert trimul_tail.T2_LN_FUSED == 3
+        assert trimul_tail.T2_GPACE == 2
+        assert bmm_res.DRAM_TAIL_SPLIT == 8
+        assert rt.EF2_INJECT_FUSE is orig_inj
+        assert pair_swiglu_ws.WS_LN_FAST is orig_ws_lnf
+    assert trimul_tail.T2_LN_FUSED == orig_t2_lnf
+    assert trimul_tail.T2_GPACE == orig_t2_gpace
+    assert bmm_res.DRAM_TAIL_SPLIT == orig_dts
+    # Explicit full TT_BIO_LEVERS override applies neither _WH_FAST_KNOBS nor _WH_NORMAL_KNOBS.
     monkeypatch.setenv("TT_BIO_LEVERS", "normal+trimul_b8in")
     with rt.fold_scope(True):
         assert trimul_tail.T1_LN_FUSED == orig_lnf
+    with rt.fold_scope(False):
+        assert trimul_tail.T2_LN_FUSED == orig_t2_lnf
+        assert bmm_res.DRAM_TAIL_SPLIT == orig_dts
     # Blackhole never applies _WH_FAST_KNOBS.
     monkeypatch.delenv("TT_BIO_LEVERS", raising=False)
     monkeypatch.setattr(rt, "is_wormhole", lambda: False)
