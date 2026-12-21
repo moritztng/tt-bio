@@ -9,7 +9,7 @@ from tt_bio.rfd4 import trunk as R
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 PROMOTED_WH = ("t2_ln_nogb", "t2_retile_batch", "t2_sbw4", "t2_sig_lut2")
-OPT_IN_ONLY = ("t2_lofi",)
+OPT_IN_ONLY = ("t2_lofi", "t2_wh_h3_m4")
 NEW_LEVERS = PROMOTED_WH + OPT_IN_ONLY
 
 
@@ -203,3 +203,43 @@ def test_t2_sig_lut2_wh_promoted_t2_only_and_amod_guard(monkeypatch):
     assert "math::set_addr_mod_base()" in lut2
     assert "math::clear_addr_mod_base()" in lut2
     assert "ADDR_MOD_7," not in lut2
+
+
+def test_t2_wh_h3_m4_scope_and_cb_budget(monkeypatch):
+    ttnn = pytest.importorskip("ttnn")
+
+    class _Dummy:
+        def __init__(self, dtype):
+            self.dtype = dtype
+
+    z_bfp8 = _Dummy(ttnn.bfloat8_b)
+    z_bf16 = _Dummy(ttnn.bfloat16)
+
+    monkeypatch.setattr(T, "is_wormhole", lambda: True)
+    monkeypatch.setattr(T, "hifi2_allowed", lambda: False)
+    monkeypatch.setattr(T, "lofi_allowed", lambda: False)
+    monkeypatch.setattr(TT, "T2_LOFI_WH", False)
+    monkeypatch.setattr(TT, "T2_LOFI", False)
+    monkeypatch.setattr(TT, "T2_HIFI2", False)
+
+    with T.lever_scope(frozenset({"t2_wh_h3_m4"})):
+        assert TT._t2_wh_h3_m4_ok(resid=z_bfp8, retile=object()) is True
+        assert TT._t2_wh_h3_m4_ok(resid=z_bfp8, retile=None) is False
+        assert TT._t2_wh_h3_m4_ok(resid=z_bf16, retile=object()) is False
+        assert TT.t2_mm_fid(8, 12, False, resid=z_bfp8, retile=object()) == ttnn.MathFidelity.HiFi3
+        assert TT.t2_mm_fid(8, 12, False, resid=z_bfp8, retile=None) is None
+        assert TT.t2_mm_fid(8, 12, False, resid=z_bf16, retile=object()) is None
+        assert TT._t2_pace(8, 12, z_bfp8, z_bfp8, None, psig=2, retile=object(), resid=z_bfp8) == (0, 4, 4)
+        assert TT._t2_pace(8, 12, z_bfp8, z_bfp8, None, psig=2, retile=None, resid=z_bfp8) == (0, 0, 0)
+
+    monkeypatch.setattr(T, "is_wormhole", lambda: False)
+    with T.lever_scope(frozenset({"t2_wh_h3_m4"})):
+        assert TT._t2_wh_h3_m4_ok(resid=z_bfp8, retile=object()) is False
+        assert TT.t2_mm_fid(8, 12, False, resid=z_bfp8, retile=object()) is None
+
+    # Exact WH L1 CB budget for kt=8, nt=12, Mb=4, pk_in=2, bfp8 x/g/z, no_gb + rt_alias + drop_var + mr_alias + xc_p_alias.
+    cb_b = TT._t2pk_cb_bytes(8, 12, 4, ttnn.bfloat8_b, ttnn.bfloat8_b, ttnn.bfloat8_b,
+                             psig=2, ln_batch=True, stats=False, pk_in=2, no_gb=True,
+                             ln_fused=1, rt_alias=True, drop_var=True, mr_alias=True, xc_p_alias=True)
+    assert cb_b == 1_159_168
+    assert cb_b <= 1_186_110
