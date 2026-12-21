@@ -179,7 +179,6 @@ void kernel_main() {
             }
         }
         noc_async_write_barrier();
-        all_sync();
         cb_push_back(cb_ln_parts, 24);
     };
 
@@ -247,7 +246,6 @@ void kernel_main() {
             }
         }
         noc_async_write_barrier();
-        all_sync();
         cb_push_back(cb_a, 48);
     }
     noc_async_write_barrier();
