@@ -573,7 +573,7 @@ class OF3AtomTransformer(Module):
                         o = ttnn.allocate_tensor_on_device(
                             ttnn.Shape([S, 1, nb * nq, 128]), ttnn.bfloat16, ttnn.TILE_LAYOUT, self.device, out_mc)
                         gs = self.device.compute_with_storage_grid_size()
-                        b4 = ttnn.reshape(bias, (S, H * nb, nq, W)) if S > 1 else bias
+                        b4 = ttnn.reshape(bias, (int(bias.shape[0]), H * nb, nq, W)) if len(bias.shape) == 5 else bias
                         _sg.sdpa(self.device, qkv, qkv, qkv, b4, o, nq, W, (gs.x, gs.y),
                                  self._sdpa32_ckc, dh ** -0.5, atom_frame=(nb, W, L, H))
                         ttnn.deallocate(qkv)
