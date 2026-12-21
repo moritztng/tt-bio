@@ -30,19 +30,19 @@ import yaml
 REPO = Path(__file__).resolve().parents[2]
 
 
-def _make_input(size: int, fmt: str) -> tuple[str, bytes]:
+def _make_input(size: int, fmt: str) -> tuple[str, bytes, str]:
     src = yaml.safe_load((REPO / "examples" / "hsa_no_msa.yaml").read_text())
     seq = src["sequences"][0]["protein"]["sequence"]
     while len(seq) < size:
         seq = seq + src["sequences"][0]["protein"]["sequence"]
     seq = seq[:size]
     if fmt == "fasta":
-        return "fasta", f">A\n{seq}\n".encode()
+        return "fasta", f">A\n{seq}\n".encode(), seq
     doc = {
         "version": 1,
         "sequences": [{"protein": {"id": "A", "sequence": seq, "msa": "empty"}}],
     }
-    return "yaml", yaml.safe_dump(doc, sort_keys=False).encode()
+    return "yaml", yaml.safe_dump(doc, sort_keys=False).encode(), seq
 
 
 def _make_jobs(n: int, ext: str, payload: bytes) -> list[dict[str, Any]]:
@@ -75,7 +75,7 @@ def _extract_job_info(store, run_id: str) -> dict[str, dict[str, Any]]:
             "plddt": res.get("plddt") if res.get("plddt") is not None else res.get("complex_plddt"),
             "ptm": res.get("ptm"),
             "iptm": res.get("iptm"),
-            "elapsed_s": res.get("elapsed_s"),
+            "runtime_s": res.get("runtime_s") if res.get("runtime_s") is not None else res.get("elapsed_s"),
         }
     return out
 
@@ -131,7 +131,7 @@ def _worker_info(state, cfg) -> dict[str, Any]:
         "host": os.uname().nodename,
         "device": os.environ.get("TT_VISIBLE_DEVICES", "0"),
         "accelerator": "tenstorrent",
-        "warm": W_HASH_FN(cfg),
+        "warm": state.config_hash or W_HASH_FN(cfg),
         "model": state.model_id,
     }
 
@@ -179,13 +179,15 @@ def main() -> int:
     msa_dir = tmp / "msa"
     msa_dir.mkdir(parents=True, exist_ok=True)
     ext = "fasta" if args.model.startswith("esmfold2") else "yaml"
-    ext, payload = _make_input(args.size, ext)
+    ext, payload, seq = _make_input(args.size, ext)
     tgt = tmp / f"seed0.{ext}"
     tgt.write_bytes(payload)
+    a3m = tmp / "seed0.a3m"
+    a3m.write_text(f">query\n{seq}\n")
 
     _bf: dict[str, Any] = {"recycling_steps": args.recycles}
     _one_fold, meta, state = B.build_fold(
-        args.model, msa_dir, tgt, None, fast=args.fast, trace=None, **_bf
+        args.model, msa_dir, tgt, a3m, fast=args.fast, trace=None, **_bf
     )[:3]
 
     # Build a clean worker config matching what JapanFold submits.
@@ -229,7 +231,10 @@ def main() -> int:
         # Warmup (compile programs once).
         os.environ["TT_BIO_WORKER_BATCH"] = "1"
         _create_run(srv.store, "warm", cfg, _make_jobs(1, ext, payload), tmp)
-        lease = client.lease(winfo, batch_size=W.worker_lease_batch_size(state, cfg))
+        warm_bs = W.worker_lease_batch_size(
+            state.model_id, cfg, state.model, accelerator=state.accelerator
+        )
+        lease = client.lease(winfo, batch_size=warm_bs)
         t0 = time.monotonic()
         settle = W._execute_job(state, lease["jobs"][0], cfg, "warm", client, "whx-w0", wmeta, time.time())
         settle()
@@ -239,23 +244,32 @@ def main() -> int:
         # 1. Isolated single job (batching ON -> must lease 1 and run immediately).
         os.environ["TT_BIO_WORKER_BATCH"] = "1"
         _create_run(srv.store, "iso", cfg, _make_jobs(1, ext, payload), tmp)
+        iso_bs = W.worker_lease_batch_size(
+            state.model_id, cfg, state.model, accelerator=state.accelerator
+        )
         t0 = time.monotonic()
-        lease = client.lease(winfo, batch_size=W.worker_lease_batch_size(state, cfg))
+        lease = client.lease(winfo, batch_size=iso_bs)
         assert len(lease["jobs"]) == 1, f"expected 1 job, got {len(lease['jobs'])}"
         settle = W._execute_job(state, lease["jobs"][0], cfg, "iso", client, "whx-w0", wmeta, time.time())
         settle()
         result["isolated_s"] = round(time.monotonic() - t0, 3)
+        result["isolated_lease_bs"] = iso_bs
+        result["isolated_leased_n"] = len(lease["jobs"])
         result["isolated_jobs"] = _extract_job_info(srv.store, "iso")
-        print(f"[iso] {args.model} size={args.size} {result['isolated_s']}s", flush=True)
+        print(f"[iso] {args.model} size={args.size} lease_bs={iso_bs} n={len(lease['jobs'])} {result['isolated_s']}s", flush=True)
 
         # 2. Burst at B=1.
         jobs = _make_jobs(args.batch, ext, payload)
         if not args.skip_b1:
             os.environ["TT_BIO_WORKER_BATCH"] = "0"
             _create_run(srv.store, "b1", cfg, jobs, tmp)
+            b1_bs = W.worker_lease_batch_size(
+                state.model_id, cfg, state.model, accelerator=state.accelerator
+            )
+            assert b1_bs == 1, f"expected b1_bs=1, got {b1_bs}"
             t0 = time.monotonic()
             for _ in range(args.batch):
-                lease = client.lease(winfo, batch_size=W.worker_lease_batch_size(state, cfg))
+                lease = client.lease(winfo, batch_size=b1_bs)
                 assert len(lease["jobs"]) == 1
                 settle = W._execute_job(state, lease["jobs"][0], cfg, "b1", client, "whx-w0", wmeta, time.time())
                 settle()
@@ -264,14 +278,17 @@ def main() -> int:
             result["b1"] = {
                 "wall_s": round(b1_s, 3),
                 "per_job_s": round(b1_s / args.batch, 3),
+                "all_ok": len(b1_jobs) == args.batch and all(j["status"] == "ok" for j in b1_jobs.values()),
                 "jobs": b1_jobs,
             }
-            print(f"[b1] {args.model} size={args.size} B=1x{args.batch} wall={b1_s:.3f}s ({b1_s/args.batch:.3f}s/job)", flush=True)
+            print(f"[b1] {args.model} size={args.size} B=1x{args.batch} wall={b1_s:.3f}s ({b1_s/args.batch:.3f}s/job) ok={result['b1']['all_ok']}", flush=True)
 
         # 3. Burst batched.
         os.environ["TT_BIO_WORKER_BATCH"] = "1"
         _create_run(srv.store, "batched", cfg, jobs, tmp)
-        lease_bs = W.worker_lease_batch_size(state, cfg)
+        lease_bs = W.worker_lease_batch_size(
+            state.model_id, cfg, state.model, accelerator=state.accelerator
+        )
         t0 = time.monotonic()
         leased_sizes = []
         done = 0
@@ -291,7 +308,9 @@ def main() -> int:
         result["batched"] = {
             "wall_s": round(bn_s, 3),
             "per_job_s": round(bn_s / args.batch, 3),
+            "lease_bs": lease_bs,
             "leased_sizes": leased_sizes,
+            "all_ok": len(bn_jobs) == args.batch and all(j["status"] == "ok" for j in bn_jobs.values()),
             "jobs": bn_jobs,
         }
         if "b1" in result:
@@ -341,8 +360,12 @@ def main() -> int:
     finally:
         srv.shutdown()
         result["aiclk"] = _read_aiclk(args.out.parent)
+        b1_ok = result.get("b1", {}).get("all_ok", True) if not args.skip_b1 else True
+        bn_ok = result.get("batched", {}).get("all_ok", False)
+        err_ok = result.get("error_iso", {}).get("passed", True) if args.error_iso else True
+        result["passed"] = bool(b1_ok and bn_ok and err_ok)
         args.out.write_text(json.dumps(result, indent=2))
-    return 0
+    return 0 if result["passed"] else 1
 
 
 if __name__ == "__main__":
