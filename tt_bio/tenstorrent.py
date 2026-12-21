@@ -12775,7 +12775,13 @@ class TriangleMultiplication(Module):
             # reads it unless the row-blocked tail takes over, decided by state fixed before this call).
             return ((cm16 or (_trimul_tail.T2_ROT_CM and cm_on)) and not af2 and not rows_tail_now()
                     and _bmm_res.rot_pays(out.device(), H) and keeps_whole(out, moves(out)[2]))
+        def pk_rot(out):
+            # `bmm_res.matmul(rot=)`: rotate x for T2PK so channel reads spread across all DRAM banks.
+            return (t2pk_first and _trimul_tail.T2PK_ROT and not af2 and not rows_tail_now()
+                    and c_done == 0 and int(out.shape[1]) == self._hidden
+                    and _bmm_res.rot_pays(out.device(), H))
         x_cm_rot = False             # x_cm was written page-rotated (`cm_rot`)
+        x_pk_rot = False
         pre_split = None
         taped_gout_xw = None
         taped_gout_off = 0
@@ -13213,9 +13219,10 @@ class TriangleMultiplication(Module):
                             compute_kernel_config=_trimul_bres_ckc(self.compute_kernel_config),
                             transpose_a=defer_a, transpose_b=defer_b, b8=lever("trimul_bres_b8"),
                             abl=getattr(_bmm_res, "FORCE_ABL", 0),
-                            rot=cm_rot, out_dtype=bres_out_dt,
+                            rot=lambda out: cm_rot(out) or pk_rot(out), out_dtype=bres_out_dt,
                             **bres_kw)
                     x_rot = x_chunk is not None and cm_rot(x_chunk)
+                    x_pk_rot = x_chunk is not None and not x_rot and pk_rot(x_chunk)
                     if x_chunk is None:
                         # `program_config` is priced against an empty bank. An operand or the result
                         # the tail put in L1 sits under its circular buffers, so the plan is re-priced
@@ -13320,7 +13327,7 @@ class TriangleMultiplication(Module):
                                                     or (not self._t2_zero_ln_b and self.p_out_bias is None
                                                         and lever("t2_ln_fold_gb"))))) is None):
                             # T2PK re-tiles the whole hidden where it lies; the move happens only if T2 declines.
-                            t2m_pending = (x_chunk, c_done, back_mc, "pk")
+                            t2m_pending = (x_chunk, c_done, back_mc, "pk", x_pk_rot)
                             c_done += int(x_chunk.shape[1])
                             continue
                         if (c_done + int(x_chunk.shape[1]) == self._hidden and not back_ln_skip
@@ -13632,12 +13639,16 @@ class TriangleMultiplication(Module):
             """The move T2m (or T2PK) skipped, for every route but T2m (T2PK) itself."""
             nonlocal t2m_pending
             if t2m_pending is not None:
+                assert not t2m_pk_rot(), "trimul: a page-rotated T2PK x reached the move back"
                 _reblock.reblock_permute_back(t2m_pending[0], t2m_pending[2], out=x_out,
                                               c_off=t2m_pending[1])
                 t2m_done()
 
         def t2m_pk():
-            return t2m_pending is not None and t2m_pending[3:] == ("pk",)
+            return t2m_pending is not None and len(t2m_pending) >= 4 and t2m_pending[3] == "pk"
+
+        def t2m_pk_rot():
+            return t2m_pk() and len(t2m_pending) >= 5 and bool(t2m_pending[4])
 
         def t2m_done():
             nonlocal t2m_pending
@@ -13696,7 +13707,7 @@ class TriangleMultiplication(Module):
                         _mm_generic.ckc_args(self.compute_kernel_config), tuple(COMPUTE_GRID_MAIN),
                         copy=None if stream32 is x_in else x_in, stream16=stream32 is x_in, stats=st,
                         xcm=t2m_pending[0] if pk else None, no_gb=bool(t2_nogb or t2_fold_gb),
-                        fold_bias=t2_fold_gb)
+                        fold_bias=t2_fold_gb, rot=t2m_pk_rot() if pk else False)
                     if fused is not None:
                         self.stats_written = st is not None
                         break
@@ -13735,7 +13746,8 @@ class TriangleMultiplication(Module):
             if t2m_pending is not None:
                 if t2m_pk():
                     fused = _trimul_tail.fused_tail_ln(x, *t2_args, wg=t2_wg, xcm=t2m_pending[0],
-                                                       no_gb=bool(t2_nogb or t2_fold_gb), fold_bias=t2_fold_gb)
+                                                       no_gb=bool(t2_nogb or t2_fold_gb), fold_bias=t2_fold_gb,
+                                                       rot=t2m_pk_rot())
                 else:
                     t2_moved_args = (self.out_norm_weight, self.out_norm_bias, self.out_p_weight,
                                      x_norm_in if t2_gate else g_out_fused, x_in,

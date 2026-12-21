@@ -174,12 +174,21 @@ void kernel_main() {
         const uint32_t m = ((u / St) * 32 + r_in_u) * St + u % St;
         if (load_x) {
             const uint32_t bb = u / (St * St), blk = u % (St * St);
+            constexpr uint32_t StSt = St * St;
             for (uint32_t ct = 0; ct < Kt; ++ct) {
                 cb_reserve_back(xin_cb, 32);
                 w = get_write_ptr(xin_cb);
-                uint32_t page = (bb * Kt * 32 + ct * 32) * St * St + blk;
-                for (uint32_t c = 0; c < (NOREAD ? 0 : 32); ++c, w += txi, page += St * St) {
+#ifdef T2_ROT
+                uint32_t base_p = (bb * Kt * 32 + ct * 32) * StSt;
+                uint32_t slot = (blk + ct * 32) % StSt;
+                for (uint32_t c = 0; c < (NOREAD ? 0 : 32); ++c, w += txi, base_p += StSt) {
+                    noc_async_read_page(base_p + slot, x, w);
+                    if (++slot == StSt) slot = 0;
+#else
+                uint32_t page = (bb * Kt * 32 + ct * 32) * StSt + blk;
+                for (uint32_t c = 0; c < (NOREAD ? 0 : 32); ++c, w += txi, page += StSt) {
                     noc_async_read_page(page, x, w);
+#endif
 #if defined(T2_XPACE) && T2_XPACE > 0
                     if (((c + 1) % T2_XPACE) == 0 && (c + 1) < 32) noc_async_read_barrier();
 #endif
