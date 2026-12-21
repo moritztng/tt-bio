@@ -120,11 +120,13 @@ def _build_core_groups(grid: tuple[int, int], H: int = 16) -> list[list[tuple[in
     if H == 16:
         if gx >= 12 and gy >= 8:
             return [[(2 * g + lane, r) for r in range(8) for lane in range(2)] for g in range(6)]
-        if gx < 10 or gy < 10:
-            return []
-        groups = [[(2 * g + lane, r) for r in range(8) for lane in range(2)] for g in range(5)]
-        groups.append([(r, 8 + lane) for r in range(8) for lane in range(2)])
-        return groups
+        if gx >= 10 and gy >= 10:
+            groups = [[(2 * g + lane, r) for r in range(8) for lane in range(2)] for g in range(5)]
+            groups.append([(r, 8 + lane) for r in range(8) for lane in range(2)])
+            return groups
+        if gx >= 8 and gy >= 8:
+            return [[(2 * g + lane, r) for r in range(8) for lane in range(2)] for g in range(4)]
+        return []
     if H == 12:
         if gx == 8 and gy == 9:
             # Six disjoint 4x3 rectangles covering all 72 cores of a WH Galaxy chip:

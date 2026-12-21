@@ -32,6 +32,7 @@ void kernel_main() {
     const uint32_t g_addr = get_common_arg_val<uint32_t>(1);
     const uint32_t r_addr = get_common_arg_val<uint32_t>(2);
     const uint32_t g_col_off = get_common_arg_val<uint32_t>(3);
+    const uint32_t g_shared = get_common_arg_val<uint32_t>(4);
 
     const uint32_t mx = my_x[0], my = my_y[0];
     uint32_t c_idx = 0, r_idx = 0;
@@ -125,11 +126,16 @@ void kernel_main() {
         cb_reserve_back(cb_gate2, 6);
         cb_reserve_back(cb_resid, 6);
         {
+            uint32_t gr0 = row0, gr1 = row1;
+            if (g_shared) {
+                while (gr0 >= g_shared) gr0 -= g_shared;
+                while (gr1 >= g_shared) gr1 -= g_shared;
+            }
             uint32_t gw = get_write_ptr(cb_gate2);
             for (uint32_t j = 0; j < 3; ++j)
-                noc_async_read_page(row0 * G_STRIDE + g_col_off + n_start + j, g_acc, gw + j * tb_g);
+                noc_async_read_page(gr0 * G_STRIDE + g_col_off + n_start + j, g_acc, gw + j * tb_g);
             for (uint32_t j = 0; j < 3; ++j)
-                noc_async_read_page(row1 * G_STRIDE + g_col_off + n_start + j, g_acc, gw + (3 + j) * tb_g);
+                noc_async_read_page(gr1 * G_STRIDE + g_col_off + n_start + j, g_acc, gw + (3 + j) * tb_g);
             uint32_t rw = get_write_ptr(cb_resid);
             for (uint32_t j = 0; j < 3; ++j)
                 noc_async_read_page(row0 * NT2 + n_start + j, r_acc, rw + j * tb_r);

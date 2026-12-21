@@ -26,8 +26,22 @@ def test_core_groups_disjoint_96():
                 assert (x, y) not in seen
                 seen.add((x, y))
         assert len(seen) == 96
-    assert ST.core_groups((8, 8)) == []
-    assert ST.core_groups((9, 10)) == []
+    for grid in ((8, 8), (8, 9), (9, 10)):
+        groups = ST.core_groups(grid)
+        assert len(groups) == 4
+        seen = set()
+        for coords in groups:
+            assert len(coords) == 16
+            xs = [x for x, _ in coords]
+            ys = [y for _, y in coords]
+            assert (max(xs) - min(xs) + 1, max(ys) - min(ys) + 1) == (2, 8)
+            for x, y in coords:
+                assert 0 <= x < grid[0] and 0 <= y < grid[1]
+                assert (x, y) not in seen
+                seen.add((x, y))
+        assert len(seen) == 64
+    assert ST.core_groups((7, 8)) == []
+    assert ST.core_groups((8, 7)) == []
 
 
 def test_plan_chunks_and_batch_split():
