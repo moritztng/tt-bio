@@ -112,7 +112,7 @@ void kernel_main() {
         // 2. b = og @ wo
         cb_wait_front(cb_act, KT);
         cb_reserve_back(cb_sw, KT);
-        reconfig_data_format(cb_act, cb_wo);
+        reconfig_data_format(cb_wo, cb_act);
         pack_reconfig_data_format(cb_sw);
         mm_init_short(cb_act, cb_wo, 0);
         tile_regs_acquire();
@@ -196,7 +196,7 @@ void kernel_main() {
         // 5. In-DST fused w123 + SwiGLU3: compute sw[c]->DST0, ab[c]->DST1, gt[c]->DST2, then SFPU directly!
         cb_wait_front(cb_act, KT);
         cb_reserve_back(cb_h, HT);
-        reconfig_data_format(cb_act, cb_w123);
+        reconfig_data_format(cb_w123, cb_act);
         pack_reconfig_data_format(cb_h);
         mm_init_short(cb_act, cb_w123, 0);
         MATH((ckernel::sfpu::_dit_ew_sfpu_init_()));
@@ -233,7 +233,7 @@ void kernel_main() {
         // 6. b_a = h @ wb2a
         cb_wait_front(cb_h, HT);
         cb_reserve_back(cb_act, KT);
-        reconfig_data_format(cb_h, cb_wb2a);
+        reconfig_data_format(cb_wb2a, cb_h);
         pack_reconfig_data_format(cb_act);
         mm_init_short(cb_h, cb_wb2a, 0);
         tile_regs_acquire();

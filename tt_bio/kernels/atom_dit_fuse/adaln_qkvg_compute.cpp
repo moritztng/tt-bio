@@ -151,7 +151,7 @@ void kernel_main() {
 
         cb_wait_front(cb_bin, KT);
         cb_reserve_back(cb_qkv, 3 * KT);
-        reconfig_data_format(cb_bin, cb_w);
+        reconfig_data_format(cb_w, cb_bin);
         pack_reconfig_data_format(cb_qkv);
 
         tile_regs_acquire();
