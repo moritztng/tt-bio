@@ -247,6 +247,23 @@ class _DiTBlock(Module):
             math_fidelity=ttnn.MathFidelity.LoFi, math_approx_mode=getattr(c, "math_approx_mode", True),
             fp32_dest_acc_en=getattr(c, "fp32_dest_acc_en", True), packer_l1_acc=getattr(c, "packer_l1_acc", True))
         self._w_fc12_2p = None
+        self._w_mmgate: dict = {}
+
+    def _w_ab_mmgate(self, group: int):
+        w12 = self._w_mmgate.get(group)
+        if w12 is None:
+            if _T.CAPTURING[0]:
+                return None
+            from . import mm_gate
+            w_la = self._w["conditioned_transition.swiglu.linear_a.weight"].t().float()
+            w_lb = self._w["conditioned_transition.swiglu.linear_b.weight"].t().float()
+            dt = self.w_la.dtype
+            packed = mm_gate.interleave(w_la, w_lb, group)
+            w12 = ttnn.from_torch(
+                packed.to(torch.bfloat16) if dt != ttnn.float32 else packed,
+                layout=ttnn.TILE_LAYOUT, device=self.device, dtype=dt)
+            self._w_mmgate[group] = w12
+        return w12
 
     def _w_ab_fc12(self):
         if self._w_fc12_2p is None:
@@ -275,7 +292,7 @@ class _DiTBlock(Module):
         `hoist` (dit_shoist): the stack's wide (sc, sb, gates); this block's columns are read in place."""
         if hoist:
             l1 = self.l1(a)
-            an = ttnn.layer_norm(a, epsilon=1e-5, compute_kernel_config=self.compute_kernel_config)
+            an = ttnn.layer_norm(a, epsilon=1e-5, compute_kernel_config=self.compute_kernel_config, **l1)
             if len(hoist) > 4:
                 idx_base, sb_base = hoist[4]
                 rel = (2 * (self.idx - idx_base) + i) * C_A
@@ -292,7 +309,7 @@ class _DiTBlock(Module):
         l1 = self.l1(a)
         sc = self._lin(s_hat, w_sc, bias=b_sc, activation="sigmoid", **l1)
         sb = self._lin(s_hat, w_sb, **l1)
-        an = ttnn.layer_norm(a, epsilon=1e-5, compute_kernel_config=self.compute_kernel_config)
+        an = ttnn.layer_norm(a, epsilon=1e-5, compute_kernel_config=self.compute_kernel_config, **l1)
         out = ttnn.addcmul(sb, an, sc, value=1.0)
         for t in (sc, sb, an):
             ttnn.deallocate(t)
@@ -338,6 +355,8 @@ class _DiTBlock(Module):
         ttnn.deallocate(g); ttnn.deallocate(o)
 
         use_gres96 = not self._wormhole and _T.lever("dit_gres_96")
+        use_gres_wh = self._wormhole and self._act_dtype == ttnn.bfloat16 and _T.lever("dit_gres")
+        k1_lin = bool(getattr(lin_ckc, "fp32_dest_acc_en", True))
         sig_cons = bool(hoist) and len(hoist) > 3 and bool(hoist[3])
         idx_rel = (self.idx - hoist[4][0]) if (hoist and len(hoist) > 4) else (getattr(self, "idx", 0) if hoist else 0)
         a2 = None
@@ -347,6 +366,13 @@ class _DiTBlock(Module):
             a2 = dit_mcast.matmul_gate_add_8x12v3(
                 o2, self.w_o, og_win if og_win is not None else og_tmp, a, lin_ckc,
                 memory_config=out_mc, sig_gate=sig_cons, sig_bf16=sig_cons)
+            if og_tmp is not None:
+                ttnn.deallocate(og_tmp)
+        elif use_gres_wh:
+            og_win = _T._ColWin(hoist[2], 2 * idx_rel * C_A, C_A, None) if hoist else None
+            og_tmp = None if og_win is not None else lin(s, self.w_ada_out, bias=self.b_ada_out, activation="sigmoid")
+            a2 = _T.dit_gres_mm(o2, self.w_o, og_win if og_win is not None else og_tmp, a, lin_ckc, k1_lin,
+                                memory_config=out_mc)
             if og_tmp is not None:
                 ttnn.deallocate(og_tmp)
         if a2 is not None:
@@ -381,17 +407,39 @@ class _DiTBlock(Module):
                 if a2 is not None:
                     ttnn.deallocate(a_t)
                     return a2
-        b1 = lin(a_t, self.w_la, activation="silu")
-        b2 = lin(a_t, self.w_lb)
-        ttnn.deallocate(a_t)
-        bb = ttnn.multiply(b1, b2)
-        ttnn.deallocate(b1); ttnn.deallocate(b2)
+        bb = None
+        if self._wormhole and self._act_dtype == ttnn.bfloat16 and _T.lever("dit_mmgate"):
+            from . import mm_gate
+            mg_cfg = (2, 1, 4, 1, 4) if k1_lin else (2, 4, 12, 1, 4)
+            w12 = self._w_ab_mmgate((mg_cfg[2] // 2) * TILE)
+            if w12 is not None:
+                bb = mm_gate.gated(a_t, w12, mg_cfg, lin_ckc, tuple(_T.COMPUTE_GRID_MAIN),
+                                   out_dtype=self._act_dtype,
+                                   memory_config=out_mc or ttnn.DRAM_MEMORY_CONFIG)
+                if bb is not None:
+                    ttnn.deallocate(a_t)
+        if bb is None:
+            b1 = lin(a_t, self.w_la, activation="silu")
+            b2 = lin(a_t, self.w_lb)
+            ttnn.deallocate(a_t)
+            bb = ttnn.multiply(b1, b2)
+            ttnn.deallocate(b1); ttnn.deallocate(b2)
         if use_gres96 and tok_ones:
             lg_win = (hoist[2], (2 * idx_rel + 1) * C_A, C_A, None) if hoist else None
             lg_tmp = None if lg_win is not None else lin(s, self.w_lg, bias=self.b_lg, activation="sigmoid")
             a2 = dit_mcast.matmul_gate_add_8x12v3(
                 bb, self.w_lout, lg_win if lg_win is not None else lg_tmp, a, lin_ckc,
                 memory_config=out_mc, sig_gate=sig_cons, sig_bf16=sig_cons)
+            if lg_tmp is not None:
+                ttnn.deallocate(lg_tmp)
+            if a2 is not None:
+                ttnn.deallocate(bb)
+                return a2
+        elif use_gres_wh and tok_ones:
+            lg_win = _T._ColWin(hoist[2], (2 * idx_rel + 1) * C_A, C_A, None) if hoist else None
+            lg_tmp = None if lg_win is not None else lin(s, self.w_lg, bias=self.b_lg, activation="sigmoid")
+            a2 = _T.dit_gres_mm(bb, self.w_lout, lg_win if lg_win is not None else lg_tmp, a, lin_ckc, k1_lin,
+                                memory_config=out_mc)
             if lg_tmp is not None:
                 ttnn.deallocate(lg_tmp)
             if a2 is not None:
@@ -787,11 +835,12 @@ class OF3DiffusionTransformer(Module):
         blk = self.blocks[0]
         return bool(blk.fuse) and (l1 or blk._act_dtype != ttnn.float32)
 
-    def shared_s(self, s_d, fuse=True):
+    def shared_s(self, s_d, fuse=True, l1=False):
         """What every block of one call reads off ``s`` and the stack computes once (``s16`` in
         ``_DiTBlock.__call__``), or None. The caller frees the tensors after the last block."""
         if self.blocks[0].fuse and fuse:
-            s_hat = ttnn.layer_norm(s_d, epsilon=1e-5, compute_kernel_config=self.compute_kernel_config)
+            s_mc = {"memory_config": ttnn.L1_MEMORY_CONFIG} if l1 else {}
+            s_hat = ttnn.layer_norm(s_d, epsilon=1e-5, compute_kernel_config=self.compute_kernel_config, **s_mc)
             if self.hoist is None:
                 return (s_hat,)
             sc_w, sc_b, sb_w, g_w, g_b = self.hoist
@@ -1000,7 +1049,7 @@ class OF3DiffusionTransformer(Module):
                 ttnn.deallocate(g_c)
             ttnn.deallocate(s_hat)
         else:
-            s16 = self.shared_s(s_d, fuse)
+            s16 = self.shared_s(s_d, fuse, l1=l1)
             for blk in self.blocks:
                 x = blk(x, s_d, z_d, mask_bias, tmc_d, cache=cache, s16=s16,
                         tok_ones=tok_ones, fuse=fuse)
