@@ -16950,7 +16950,7 @@ def ws_swiglu(x, norm_weight, norm_bias, ckc, parts, resid=None, stats=None):
     if lever("ws_lofi") and lofi_allowed():   # LoFi drops the low bits of every operand
         fid = ttnn.MathFidelity.LoFi
     ps = lever("ws_psilu") if WS_PSILU is None else bool(WS_PSILU)   # silu on the packer, overlapping the matmuls; bit-identical
-    sp = 3 if (lever("ws_lut2") and not is_wormhole()) else None     # Blackhole SFPLUTFP32 LUT2 silu (silu_poly=3)
+    sp = 3 if lever("ws_lut2") else None     # SFPLUTFP32 LUT2 silu (silu_poly=3; WH B0 uses ADDR_MOD_3 + SFPNOP guards)
     if (resid is x and len(parts) > 1 and not acc and lever("ws_hsplit")
             and _pair_ws.hsplit_eligible(x, parts, (norm_weight, norm_bias, 1e-5))):
         return _pair_ws.pair_swiglu_hsplit(x, parts, (norm_weight, norm_bias, 1e-5), fid, pack_silu=ps)
