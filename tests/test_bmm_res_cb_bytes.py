@@ -287,4 +287,26 @@ def test_wh_dram_lever_is_wh_default_and_odd_tail_slice_balances(monkeypatch):
     )
     assert bmm_res.dram_kwargs(mk_512, mk_512, False, True) == {"tail_split": 1, "res_a": False}
 
+    # Wide WH bf16 shapes (320/448/512): bfp8 out enables b8_ad2 for tri_in and ts4+od4 for tri_out.
+    for C in (320, 448, 512):
+        mk_w = SimpleNamespace(
+            dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, shape=(1, C, 512, 512),
+            padded_shape=(1, C, 512, 512), memory_config=lambda: mc,
+        )
+        kw_in_b8 = bmm_res.dram_kwargs(mk_w, mk_w, True, False, out_dtype=ttnn.bfloat8_b)
+        kw_out_b8 = bmm_res.dram_kwargs(mk_w, mk_w, False, True, out_dtype=ttnn.bfloat8_b)
+        kw_in_b16 = bmm_res.dram_kwargs(mk_w, mk_w, True, False, out_dtype=ttnn.bfloat16)
+        kw_out_b16 = bmm_res.dram_kwargs(mk_w, mk_w, False, True, out_dtype=ttnn.bfloat16)
+        assert kw_in_b8["b_split_cols"] == 8 and kw_in_b8["tail_split"] == 8 and kw_in_b8["a_depth"] == 2
+        assert kw_in_b8["m2n2"] is True and kw_in_b8["b_ovlp"] is True and kw_in_b8["b0_ovlp"] is True
+        assert kw_out_b8["b_split_cols"] == 8 and kw_out_b8["tail_split"] == 4 and kw_out_b8["out_depth"] == 4
+        assert kw_in_b16 == {"tail_split": 1, "res_a": False}
+        assert kw_out_b16["b_split_cols"] == 8 and kw_out_b16["tail_split"] == 8 and "out_depth" not in kw_out_b16
+        b8_sz = bmm_res.MG.tile_bytes(ttnn.bfloat8_b)
+        b16_sz = bmm_res.MG.tile_bytes(ttnn.bfloat16)
+        need_in = 2 * 16 * 16 * b16_sz + 2 * 16 * b16_sz + 2 * 16 * b16_sz + 2 * 16 * b8_sz
+        need_out = 2 * 16 * 16 * b16_sz + 2 * 16 * b16_sz + 4 * 16 * b8_sz
+        assert need_in <= bmm_res.L1_BUDGET and need_in <= WH_BANK
+        assert need_out <= bmm_res.L1_BUDGET and need_out <= WH_BANK
+
 
