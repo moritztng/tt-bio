@@ -646,8 +646,8 @@ def _conf_pair_dev(head, ftw, z, s_n, relpos, bonds, bins, mask, n, tm_per_bin):
     if zt is not z:
         ttnn.deallocate(zt)
     if E.gate(_PAIR_INIT, "ef2_pair_init"):  # the [L,c] broadcasts and the lookups added on the device, as z_init
-        _sz = pad(head.s_to_z(s_n).unsqueeze(2), 1) + pad(head.s_to_z_transpose(s_n).unsqueeze(1), 2)
-        p0 = _add_pair(p0, _sz, ftw)
+        for t in (pad(head.s_to_z(s_n).unsqueeze(2), 1), pad(head.s_to_z_transpose(s_n).unsqueeze(1), 2)):
+            p0 = _add_pair(p0, t, ftw)
         for t in (relpos, bonds):
             if t is not None:
                 p0 = _add_pair(p0, t, ftw, nb)
