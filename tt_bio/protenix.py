@@ -2381,14 +2381,25 @@ class DiffusionModule(_KeyedWeights):
         host = lambda t, dt=f32: ttnn.from_torch(t.float().contiguous(), layout=ttnn.TILE_LAYOUT, dtype=dt)
         up = lambda t: ttnn.to_device(host(t), dev)
 
+        sched_cache = getattr(self, "_edm_sched_cache", None)
+        if sched_cache is None:
+            sched_cache = {}
+            self._edm_sched_cache = sched_cache
+
         def inputs(k):
             R, tr, eps, t_hat, sigma_t, eta = draw(k)
             if pad:
                 eps = F.pad(eps, (0, 0, 0, pad), value=_pad_poison())
-            sc = edm_step_scalars(t_hat, sigma_t, self.SIGMA_DATA, float(eta))
-            fou = self._fourier(torch.tensor([t_hat], dtype=torch.float32))
-            return ([host(torch.tensor(v, dtype=torch.float64).reshape(1, 1, 1)) for v in sc],
-                    host(fou, self.dtype), host(R), host(tr), host(eps))
+            key = (float(t_hat), float(sigma_t), float(eta), self.dtype)
+            cached = sched_cache.get(key)
+            if cached is None:
+                sc = edm_step_scalars(t_hat, sigma_t, self.SIGMA_DATA, float(eta))
+                fou = self._fourier(torch.tensor([t_hat], dtype=torch.float32))
+                cached = ([host(torch.tensor(v, dtype=torch.float64).reshape(1, 1, 1)) for v in sc],
+                          host(fou, self.dtype))
+                if len(sched_cache) < 4096:
+                    sched_cache[key] = cached
+            return (cached[0], cached[1], host(R), host(tr), host(eps))
 
         x_dev = up(F.pad(x, (0, 0, 0, pad), value=_pad_poison()) if pad else x)
         mrow_h = torch.zeros(M, 1, N)
