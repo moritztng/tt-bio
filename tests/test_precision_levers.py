@@ -691,9 +691,9 @@ def test_triatt_lofi_sn_lever(monkeypatch):
 
 
 def test_atom_fuse_and_opm_fused_levers(monkeypatch):
-    """`opm_fused`, `atom_dit_fuse`, and `atom_sdpa_frame` are registered Blackhole-only levers, absent from
-    shared and Wormhole sets; the graded pair is in Boltz-2's Blackhole normal (and so fast) set while
-    `atom_sdpa_frame` stays opt-in, and `opm_fused.eligible` rejects Wormhole and non-tile-aligned sizes."""
+    """`opm_fused`, `atom_dit_fuse`, and `atom_sdpa_frame` are registered levers absent from shared and
+    default Wormhole sets; the graded pair is in Boltz-2's Blackhole normal (and so fast) set while
+    `atom_sdpa_frame` stays opt-in. `opm_fused` picks the Wormhole L1 budget on WH and rejects non-tile-aligned sizes."""
     from tt_bio import boltz2, opm_fused as OF
 
     new_levers = {"opm_fused", "atom_dit_fuse", "atom_sdpa_frame"}
@@ -705,8 +705,10 @@ def test_atom_fuse_and_opm_fused_levers(monkeypatch):
     assert "atom_sdpa_frame" not in boltz2.BH_LEVERS_FAST
 
     monkeypatch.setattr(T, "is_wormhole", lambda: True)
-    assert OF.eligible(None, None, None, None, None, 512, 512, 128) == "wormhole"
+    assert OF._l1_budget() == OF._WH_L1_BUDGET
+    assert OF.eligible(None, None, None, None, None, 512, 512, 128) == "nodev"
     monkeypatch.setattr(T, "is_wormhole", lambda: False)
+    assert OF._l1_budget() == OF._L1_BUDGET
     assert OF.eligible(None, None, None, None, None, 512, 512, 128) == "nodev"
     class _Dummy:
         def device(self):

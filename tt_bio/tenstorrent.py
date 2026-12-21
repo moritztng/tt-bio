@@ -3654,7 +3654,7 @@ def dit_gres_mm(x, w, gate, resid, ckc, k1, memory_config=None):
             return out
     # At B=1 512aa (mt=16, nt=24), (4,4,3,1,3) on (11,10) pads every active core to M_block=4 for only 2 real
     # row tiles (50% wasted work + 46 idle cores). (2,4,3,1,3) on (8,8) keeps K_block=4 and subblock=1x3 (bit-exact).
-    bh_m2 = (not is_wormhole() and k1 and lever("dit_gres_m2") and lever("dit_gres_n3") and not lever("dit_lean")
+    bh_m2 = (k1 and lever("dit_gres_m2") and lever("dit_gres_n3") and not lever("dit_lean")
              and (kt, nt) in ((32, 24), (48, 24)) and mt == 16
              and COMPUTE_GRID_MAIN[0] >= 8 and COMPUTE_GRID_MAIN[1] >= 8)
     blk = ((13, 4, 2, 1, 2) if bh_120 else
@@ -15925,7 +15925,7 @@ class AttentionPairBias(Module):
             ttnn.deallocate(qkv)
             # bias_precomputed: z is ALREADY finish_bias(compute_bias(z)), (1,n_heads,S,S) -> skip recompute
             if self.compute_pair_bias and not bias_precomputed:
-                z, owned_z = self._pair_bias(z, l1_out=(lever("pair_ln_hm") and not is_wormhole() and os.environ.get("TT_BIO_PLN_DRAM") != "1")), True
+                z, owned_z = self._pair_bias(z, l1_out=(lever("pair_ln_hm") and os.environ.get("TT_BIO_PLN_DRAM") != "1")), True
             # Named once so the census counter below cannot drift from the branch it counts.
             token_dit_sdpa = (self.token_dit and _B2_TOKEN_DIT_SDPA and z is not None
                               and seq_mask is None
@@ -16223,7 +16223,7 @@ class AttentionPairBias(Module):
         """The per-head attention bias `[B, n_heads, S, S]` from the pair z: LayerNorm, projection to the heads,
         permute (whole, or by row blocks where the whole pair refuses)."""
         def whole(z=z):
-            if lever("pair_ln_hm") and not is_wormhole() and len(z.shape) == 4 and z.shape[0] == 1:
+            if lever("pair_ln_hm") and len(z.shape) == 4 and z.shape[0] == 1:
                 hm = _pair_ln.pair_ln_proj_hm(
                     z, self.z_norm_weight, self.z_norm_bias, self.z_weight,
                     _mm_generic.ckc_args(self.compute_kernel_config), tuple(COMPUTE_GRID_MAIN),
@@ -16956,7 +16956,7 @@ def ws_swiglu(x, norm_weight, norm_bias, ckc, parts, resid=None, stats=None):
         if share <= 600_000 and _triatt_qkv._free_l1(x.device()) >= share + 600_000:
             ln_mc = ttnn.L1_MEMORY_CONFIG
     x_norm = (_pair_ln.pair_ln(x, norm_weight, norm_bias, tuple(COMPUTE_GRID_MAIN), memory_config=ln_mc)
-              if lever("pair_ln") and not is_wormhole() else None)
+              if lever("pair_ln") else None)
     if x_norm is None:
         x_norm = ttnn.layer_norm(x, weight=norm_weight, bias=norm_bias, epsilon=1e-5, compute_kernel_config=ckc,
                                  memory_config=ln_mc)
@@ -18968,7 +18968,7 @@ class AdaLN(Module):
         memory_config = _adaln_memory_config(self.atom_level, large_seq_len)
         if (not self.atom_level and lever("adaln_at") and s_terms is not None and dtype in (None, ttnn.bfloat16)
                 and isinstance(s_terms, _SigTerms) and isinstance(s_terms[0], _ColWin)):
-            l1_tok = (lever("dit_act_l1_tok") and not is_wormhole() and not ops.taping()
+            l1_tok = (lever("dit_act_l1_tok") and not ops.taping()
                       and _l1_fits(_padded_bytes(a.shape, 2), 8.0, _DIT_L1_RESERVE))
             out = _ln_split.adaln(a, s_terms[0], s_terms[1], sig_w=isinstance(s_terms[0], _SigColWin),
                                   memory_config=ttnn.L1_MEMORY_CONFIG if l1_tok else None, fast=l1_tok)
@@ -19465,7 +19465,7 @@ class DiffusionTransformerLayer(Module):
         """`atom_dit_fuse`: collapse the 19-program atom DiT layer into 3 programs
         (`adaln_qkvg` -> `sdpa_generic` atom_frame -> `post_sdpa_trans`)."""
         if not (self.atom_level and not self.no_residual and self.transition.a_to_b_gate
-                and lever("atom_dit_fuse") and not is_wormhole() and not ops.taping()
+                and lever("atom_dit_fuse") and not ops.taping()
                 and _B2_ADALN_S_MEMO and a.dtype == ttnn.bfloat16):
             return None
         B, K, W, D = (int(d) for d in a.shape)
@@ -19564,7 +19564,7 @@ class DiffusionTransformerLayer(Module):
         else:
             s_o = self.s_o
         l1_res = (not self.atom_level and not self.no_residual and lever("dit_act_l1_tok")
-                  and not is_wormhole() and not ops.taping() and a.dtype == ttnn.bfloat16
+                  and not ops.taping() and a.dtype == ttnn.bfloat16
                   and _ln_split.can_adaln(a) and _l1_fits(_padded_bytes(a.shape, 2), 8.0, _DIT_L1_RESERVE))
         b_in = self.adaln(a, s, large_seq_len=large_seq_len, s_terms=t_attn)
         if not self.atom_level:
@@ -19676,7 +19676,7 @@ class DiffusionTransformer(Module):
         # the interleaved A/B selects its arm, finds `"w" not in self._cond_cache` and builds on demand.
         if _B2_DIT_COND_HOIST and not atom_level:
             self._cond_weights()
-            if lever("dit_cond_l1_b1") and not is_wormhole():
+            if lever("dit_cond_l1_b1"):
                 g0 = next((g for g in (8, 6) if len(self.layers) % g == 0), None)
                 if g0 is not None:
                     self._cond_weights_chunks(g0)
@@ -19897,7 +19897,7 @@ class DiffusionTransformer(Module):
         Prefers 1D in0-multicast across the full grid (96 active cores vs 88 on 11x8 at 512aa, G=8 -> 3 chunks/step,
         -601 us/step = -120 ms/fold traced at HiFi2) and falls back to 2D mcast when 1D CBs exceed 512 KiB."""
         if not (_B2_DIT_COND_HOIST and not self.atom_level and lever("dit_cond_l1_b1")
-                and not is_wormhole() and not ops.taping() and shoist and not grid
+                and not ops.taping() and shoist and not grid
                 and lever("dit_sig_cons") and lever("adaln_at") and lever("dit_sig_bf16")
                 and s.dtype == ttnn.bfloat16 and a.dtype == ttnn.bfloat16
                 and len(s.shape) == 3 and int(s.shape[0]) == 1 and _ln_split.can_adaln(a)):
@@ -20315,7 +20315,7 @@ class PairWeightedAveraging(Module):
             axis and do not mix heads.
             """
             b = None
-            if lever("pair_ln_hm") and not is_wormhole() and len(z.shape) == 4 and z.shape[0] == 1:
+            if lever("pair_ln_hm") and len(z.shape) == 4 and z.shape[0] == 1:
                 b = _pair_ln.pair_ln_proj_hm(
                     zr, self.z_norm_weight, self.z_norm_bias, self.z_weight,
                     _mm_generic.ckc_args(self.compute_kernel_config), tuple(COMPUTE_GRID_MAIN),
@@ -21309,7 +21309,7 @@ class OuterProductMean(Module):
             else:
                 depth_parts = [(ttnn.multiply_(acp, scale), bcp, Sc)
                                for acp, bcp, Sc in depth_parts]
-        if ((lever("opm_fused") or lever("opm_fused_chunked")) and not is_wormhole() and not ops.taping()
+        if ((lever("opm_fused") or lever("opm_fused_chunked")) and not ops.taping()
                 and depth_parts is None and not legacy and self.o_bias is not None
                 and jd_order(J, C, D)):
             from . import opm_fused as _opm_f
