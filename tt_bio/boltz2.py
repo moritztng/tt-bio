@@ -450,9 +450,9 @@ _B2_BH_FAST_EXTRA = frozenset({
     "dit_chunk", "dit_mask8", "small_mm",
     "trimul_t1_lofi", "trimul_bres_lofi", "pair_trans_pb_lofi", "trimul_t1_gwrp4",
     "triatt_tail_wmc", "trimul_t1_il4", "ws_ln_resid", "dit_qkvg_sig", "dit_10x12",
-    "single_track_fuse", "trimul_t2_lofi", "dit_lofi", "dit_cond_b8_lofi",
+    "single_track_fuse", "trimul_t2_lofi", "dit_cond_b8_lofi",
     "trimul_t1_lut2z", "trimul_sig_lut2", "triatt_ln_w8", "trimul_t2_w8",
-    "triatt_bias_prescale", "dit_qkvf_lofi", "dit_mask_chain", "dit_mask_mcast",
+    "triatt_bias_prescale", "dit_mask_chain", "dit_mask_mcast",
     "pair_bfp8z", "of3_pair_bfp8z", "t2_z8_fpu", "t2_pk_all", "t2_pk_in2",
 })
 _B2_BH_FAST_DROP = frozenset({"dit_qkvg_104"})
@@ -478,8 +478,6 @@ _B2_BH_FAST_KNOBS = (
     ("trimul_tail", "T1_FG_AB", True),
     ("trimul_tail", "T1_FG_G_L1", True),
     ("trimul_tail", "T1_LUT2Z_PHALF", 1),
-    ("trimul_tail", "T1_LN_FOLD_BIAS", True),
-    ("trimul_tail", "T1_LN_NO_GB", 1),
     ("trimul_tail", "T1_XN8", True),
     ("trimul_tail", "T1_LN_BLK", 4),
     ("trimul_tail", "T1_LN_FAST", True),
