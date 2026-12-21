@@ -70,13 +70,21 @@ def main() -> int:
         assert "trimul_t1_or" not in TR.NORMAL_LEVERS
         assert "trimul_t1_or" not in TR.FAST_LEVERS
         assert "trimul_t1_or" in TR.TRAIN_DROPS
+        for name in TR.BH_TOK_W8_LEVERS:
+            assert name in TR.BH_NORMAL_LEVERS
+            assert name in TR.BH_FAST_LEVERS
+            assert name not in TR.WH_NORMAL_LEVERS
+            assert name not in TR.WH_FAST_LEVERS
+            assert name not in TR.NORMAL_LEVERS
+            assert name not in TR.FAST_LEVERS
+            assert name in TR.TRAIN_DROPS
     finally:
         T.is_wormhole = orig_wh
         T._FAST_MODE = orig_fast
     assert len(TR.WH_NORMAL_LEVERS) == 64, len(TR.WH_NORMAL_LEVERS)
     assert len(TR.WH_FAST_LEVERS) == 64, len(TR.WH_FAST_LEVERS)
-    assert len(TR.BH_NORMAL_LEVERS) == 62, len(TR.BH_NORMAL_LEVERS)
-    assert len(TR.BH_FAST_LEVERS) == 62, len(TR.BH_FAST_LEVERS)
+    assert len(TR.BH_NORMAL_LEVERS) == 66, len(TR.BH_NORMAL_LEVERS)
+    assert len(TR.BH_FAST_LEVERS) == 66, len(TR.BH_FAST_LEVERS)
     print(json.dumps({
         "ok": True,
         "wh_normal_count": len(TR.WH_NORMAL_LEVERS),
