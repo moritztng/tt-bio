@@ -340,10 +340,15 @@ class _DiTBlock(Module):
         lin = lambda *a, **k: self._lin(*a, **l1, **k)  # noqa: E731
         a_ln = self._fuse_adaln(a, s_hat, 0, hoist)
         bias = _cached(cache, (id(self), "pair_bias32"), lambda: self._fused_mask(z, mask_bias))
-        _qkvg_sig = os.environ.get("TT_BIO_OF3_QKVG_SIG") == "1"
-        qkvg = (dit_mcast.qkvg_104(a_ln, self.qkv_w, self.qkv_b, self.w_g, lin_ckc,
-                                   sig_gate=_qkvg_sig, memory_config=out_mc)
-                if (not self._wormhole and _T.lever("dit_qkvg_104")) else None)
+        _qkvg_sig = (os.environ.get("TT_BIO_OF3_QKVG_SIG") == "1") or _T.lever("dit_qkvg_sig")
+        if not self._wormhole and _T.lever("dit_qkvg_104"):
+            qkvg = dit_mcast.qkvg_104(a_ln, self.qkv_w, self.qkv_b, self.w_g, lin_ckc,
+                                      sig_gate=_qkvg_sig, memory_config=out_mc)
+        elif self._wormhole and _T.lever("dit_qkvg_64"):
+            qkvg = dit_mcast.qkvg_8x8(a_ln, self.qkv_w, self.qkv_b, self.w_g, lin_ckc,
+                                      sig_gate=_qkvg_sig, memory_config=out_mc)
+        else:
+            qkvg = None
         if qkvg is not None:
             qkv, g = qkvg
             ttnn.deallocate(a_ln)
