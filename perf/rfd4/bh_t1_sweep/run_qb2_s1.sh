@@ -28,7 +28,9 @@ echo "$(stamp) booked card=$CARD window=${BSTART}..${BEND}"
 while true; do
   ACTIVE="$(python3 "$BOOK" active "$CARD" --except "$OWNER" 2>/dev/null || true)"
   NOW="$(date +%s)"
-  BUSY="$(lsof -t "/dev/tenstorrent/${CARD}" 2>/dev/null | wc -l || echo 0)"
+  BUSY="$(lsof -t "/dev/tenstorrent/${CARD}" 2>/dev/null | wc -l || true)"
+  BUSY="${BUSY//[^0-9]/}"
+  BUSY="${BUSY:-0}"
   if [ "$NOW" -ge "$BSTART" ] && [ -z "$ACTIVE" ] && [ "$BUSY" -eq 0 ]; then
     echo "$(stamp) card $CARD free, starting stage1 screen"
     break
