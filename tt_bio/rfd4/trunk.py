@@ -2182,12 +2182,15 @@ WH_TOKBLOCK_LEVERS = frozenset({"tok_out_mm_gres", "tok_adaln_node_norm", "tok_f
 #: (HiFi2 bf16, -1.116 s at b4, n=32 PASS) remains opt-in. Blackhole is graded separately.
 #: `WH_T1_LEVERS` is the T1 stack above (-0.362 s a design at 336 b4, n=32 grade PASS, state/rfn/WH-T1.md).
 #: `WH_T2_LEVERS` promotes the n=32-graded Wormhole `trimul_t2pk` stack (`t2_ln_nogb`, `t2_retile_batch`, `t2_sbw4`,
-#: `t2_sig_lut2`; `t2_lofi` stays opt-in because it loses to HiFi4). On Wormhole, all four are scoped to `bfloat8_b`
-#: residual `z` on RFD4's `(kt, nt) == (8, 12)` (`trimul_tail._t2_wh_z8_lever`) because `bf16 z` regressed +0.5688 ms
-#: under `t2_ln_nogb` (screen v2, `state/rfn/WH-T2.md`), +0.3321 ms under `t2_retile_batch`+`t2_sbw4`
-#: (`bf16_guard_check`), and +0.9409 ms under `t2_sig_lut2` (`state/rfn/WH-T2-V2.md`). `t2_sig_lut2` is also scoped
-#: to `retile is not None` (`t2pk` only) because non-`t2pk` `512 b1` regressed +1.2795 s/d (+4.00%).
-WH_T2_LEVERS = frozenset({"t2_ln_nogb", "t2_retile_batch", "t2_sbw4", "t2_sig_lut2"})
+#: `t2_sig_lut2`, `t2_wh_h3_m4`; `t2_lofi` stays opt-in because it loses to HiFi4). On Wormhole, all five are scoped to
+#: `bfloat8_b` residual `z` on RFD4's `(kt, nt) == (8, 12)` (`trimul_tail._t2_wh_z8_lever` / `_t2_wh_h3_m4_ok`) because
+#: `bf16 z` regressed +0.5688 ms under `t2_ln_nogb` (screen v2, `state/rfn/WH-T2.md`), +0.3321 ms under
+#: `t2_retile_batch`+`t2_sbw4` (`bf16_guard_check`), and +0.9409 ms under `t2_sig_lut2` (`state/rfn/WH-T2-V2.md`).
+#: `t2_sig_lut2` and `t2_wh_h3_m4` are also scoped to `retile is not None` (`t2pk` only) because non-`t2pk` `512 b1`
+#: regressed +1.2795 s/d (+4.00%) under `t2_sig_lut2`. `t2_wh_h3_m4` (`Mb=4` + `rt_alias`/`drop_var`/`mr_alias`/
+#: `xc_p_alias` + `HiFi3` on `p` GEMM + `gpace=4/wpace=4`) cuts `336 b4` alternating ABBA `11.4757 -> 11.1532 s/d`
+#: (-0.3225 s/d, 1.0289x, AICLK 1000 MHz), n=32 binder grade PASS 5/5 (`state/rfn/WH-T2-POST-LUT2.md`).
+WH_T2_LEVERS = frozenset({"t2_ln_nogb", "t2_retile_batch", "t2_sbw4", "t2_sig_lut2", "t2_wh_h3_m4"})
 #: Wormhole T1OR promotion (rfn-wh-t1-or-v2-promote, D-rfn-357, state/rfn/WH-T1-OR-V2.md): `trimul_t1_or` with
 #: `T1_OR_WH_V2=True` (`r1_pj1_ov1_pd0_zo1`) cuts `336 b4` alternating ABBA `12.0239 -> 11.7613 s/d` (-0.2626 s/d,
 #: 1.0223x, AICLK 1000 MHz), n=32 binder grade PASS whole + chain B. Stays in `TRAIN_DROPS` and `UNGRADED_LEVERS`.

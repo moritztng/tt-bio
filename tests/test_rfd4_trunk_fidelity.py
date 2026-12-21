@@ -225,7 +225,7 @@ def test_bh_promote_levers_and_train_drops(monkeypatch):
     assert not ({"tok_rms_adaln_packed", "tok_min_mm_f16", "tok_mm2d"} & TR.WH_NORMAL_LEVERS)
     assert TR.WH_TOKBLOCK_LEVERS <= TR.WH_NORMAL_LEVERS
     assert TR.WH_TOKBLOCK_LEVERS <= TR.WH_FAST_LEVERS
-    assert TR.WH_T2_LEVERS == frozenset({"t2_ln_nogb", "t2_retile_batch", "t2_sbw4", "t2_sig_lut2"})
+    assert TR.WH_T2_LEVERS == frozenset({"t2_ln_nogb", "t2_retile_batch", "t2_sbw4", "t2_sig_lut2", "t2_wh_h3_m4"})
     assert TR.WH_T2_LEVERS <= TR.WH_NORMAL_LEVERS
     assert TR.WH_T2_LEVERS <= TR.WH_FAST_LEVERS
     assert TR.WH_T2_LEVERS <= TR.TRAIN_DROPS
