@@ -364,8 +364,9 @@ ALWI void pb_row(uint32_t out_zb_rd = 0) {
 #endif
 
 #ifdef WS_STATS
+template <uint32_t Ct>
 struct WsStCbs {
-    static constexpr uint32_t Kt = CT, x = tt::CBIndex::c_6, scaler = tt::CBIndex::c_10,
+    static constexpr uint32_t Kt = Ct, x = tt::CBIndex::c_6, scaler = tt::CBIndex::c_10,
         eps = tt::CBIndex::c_11, mean = tt::CBIndex::c_12, var = tt::CBIndex::c_13,
         rstd = tt::CBIndex::c_14, xc = tt::CBIndex::c_17, tmp = tt::CBIndex::c_18;
 };
@@ -877,24 +878,25 @@ void kernel_main() {
         {
             static_assert(CT == KT, "WS_STATS reuses SCALER (1/KT) for 1/CT");
             constexpr uint32_t cb_st = tt::CBIndex::c_28;
-            ln_prologue::row_stats<WsStCbs, false>();
-            cb_pop_front(WsStCbs::xc, WsStCbs::Kt);
-            cb_pop_front(WsStCbs::x, WsStCbs::Kt);
-            reconfig_data_format_srca(WsStCbs::mean);
+            using St = WsStCbs<CT>;
+            ln_prologue::row_stats<St, false>();
+            cb_pop_front(St::xc, St::Kt);
+            cb_pop_front(St::x, St::Kt);
+            reconfig_data_format_srca(St::mean);
             pack_reconfig_data_format(cb_st);
-            copy_tile_to_dst_init_short(WsStCbs::mean);
+            copy_tile_to_dst_init_short(St::mean);
             cb_reserve_back(cb_st, 2);
             tile_regs_acquire();
-            copy_tile(WsStCbs::mean, 0, 0);
-            copy_tile(WsStCbs::rstd, 0, 1);
+            copy_tile(St::mean, 0, 0);
+            copy_tile(St::rstd, 0, 1);
             tile_regs_commit();
             tile_regs_wait();
             pack_tile(0, cb_st);
             pack_tile(1, cb_st);
             tile_regs_release();
             cb_push_back(cb_st, 2);
-            cb_pop_front(WsStCbs::mean, 1);
-            cb_pop_front(WsStCbs::rstd, 1);
+            cb_pop_front(St::mean, 1);
+            cb_pop_front(St::rstd, 1);
             pack_reconfig_data_format(cb_hid);
 #if defined(WS_PACK_SILU) && defined(WS_PSILU_NOSTALL)
 #ifdef WS_SILU_LUT2
