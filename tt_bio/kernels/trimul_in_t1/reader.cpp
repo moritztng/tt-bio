@@ -214,6 +214,9 @@ void kernel_main() {
     const uint32_t tb = get_tile_size(x_cb);       // z's tile: bf16, or bfp8 under pair_bfp8z
 #if !T1_LN_NO_GB
     const uint32_t gtb = get_tile_size(gamma_cb);  // bf16
+#elif defined(T1_LN_FOLD_BIAS)
+    const uint32_t gtb = get_tile_size(gamma_cb);  // bf16 pre-broadcast folded bias [2*QN + NG]
+    (void)bt;
 #else
     (void)gm;
     (void)bt;
@@ -234,6 +237,8 @@ void kernel_main() {
 #if !T1_LN_NO_GB
     cb_reserve_back(gamma_cb, Kt);
     cb_reserve_back(beta_cb, Kt);
+#elif defined(T1_LN_FOLD_BIAS)
+    cb_reserve_back(gamma_cb, 2 * QN + NG);
 #endif
 #if !T1WSTREAM
     if constexpr (NG) cb_reserve_back(wo_cb, Kt * NG);
@@ -257,6 +262,9 @@ void kernel_main() {
     for (uint32_t t = 0; t < Kt; ++t, w += gtb) noc_async_read_page(t, gm, w);
     w = get_write_ptr(beta_cb);
     for (uint32_t t = 0; t < Kt; ++t, w += gtb) noc_async_read_page(t, bt, w);
+#elif defined(T1_LN_FOLD_BIAS)
+    w = get_write_ptr(gamma_cb);
+    for (uint32_t t = 0; t < 2 * QN + NG; ++t, w += gtb) noc_async_read_page(t, gm, w);
 #endif
 #if !T1WSTREAM
     if constexpr (NG) {
@@ -298,6 +306,10 @@ void kernel_main() {
         const uint32_t addr[] = {get_write_ptr(gamma_cb), get_write_ptr(beta_cb)};
         const uint32_t bytes[] = {Kt * gtb, Kt * gtb};
         weight_mcast::send_row<MC>(addr, bytes, 2, row_py, 1);
+#elif T1_LN_NO_GB && defined(T1_LN_FOLD_BIAS)
+        const uint32_t addr[] = {get_write_ptr(w_cb), get_write_ptr(gamma_cb), NG ? get_write_ptr(wo_cb) : 0};
+        const uint32_t bytes[] = {2 * QN * Kt * wtb, (2 * QN + NG) * gtb, Kt * NG * otb};
+        weight_mcast::send<MC>(addr, bytes, NG ? 3 : 2);
 #elif T1_LN_NO_GB
         const uint32_t addr[] = {get_write_ptr(w_cb), NG ? get_write_ptr(wo_cb) : 0};
         const uint32_t bytes[] = {2 * QN * Kt * wtb, Kt * NG * otb};
@@ -322,6 +334,8 @@ void kernel_main() {
 #if !T1_LN_NO_GB
     cb_push_back(gamma_cb, Kt);
     cb_push_back(beta_cb, Kt);
+#elif defined(T1_LN_FOLD_BIAS)
+    cb_push_back(gamma_cb, 2 * QN + NG);
 #endif
 #if !T1WSTREAM
     if constexpr (NG) cb_push_back(wo_cb, Kt * NG);
