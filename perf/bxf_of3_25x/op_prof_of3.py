@@ -219,7 +219,7 @@ def main():
     from tt_bio import ln_split as _lns
     for _ in range(REPS):
         an = _time_fn("_an_ln", lambda: ttnn.layer_norm(a, epsilon=1e-5, compute_kernel_config=dit_blk.compute_kernel_config, **l1))
-        out_ac = _time_fn("_an_ac", lambda: addcmul_at(hoist[1], an, hoist[0], of3dt.C_A, x_off=0, z_off=0, sig_z=sig_cons, **l1))
+        out_ac = _time_fn("_an_ac", lambda: addcmul_at.addcmul_at(hoist[1], an, hoist[0], of3dt.C_A, x_off=0, z_off=0, sig_z=sig_cons, **l1))
         ttnn.deallocate(an)
         ttnn.deallocate(out_ac)
         out_ad = _time_fn("_an_lns", lambda: _lns.adaln(a, (hoist[0], 0, of3dt.C_A, None), (hoist[1], 0, of3dt.C_A, None), epsilon=1e-5, sig_w=sig_cons, memory_config=out_mc, fast=True))
