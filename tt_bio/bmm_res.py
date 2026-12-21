@@ -130,7 +130,6 @@ def _bh_dram_512_b4(transpose_a: bool, transpose_b: bool) -> dict:
 
 BH_DRAM_CFG: dict = {
     (4, 256, 512, 512): _bh_dram_512_b4,
-    (1, 128, 512, 512): _bh_dram_512_b4,
 }
 
 
