@@ -85,12 +85,12 @@ DRAM_B_PACE = 0
 #: splits b columns across NOC 0 (reader) and NOC 1 (writer) to balance DRAM traffic, with tail_split=2,
 #: b1 read/out-write overlap, and 2x2 output subblocks.
 #: On 512 b4 (`[4, 256, 512, 512]` bfloat8_b):
-#: - tri_out (ta=False, tb=True): b_split_cols=6, b_ovlp=True, m2n2=True, b_pace=0
-#:                                (2.5368 -> 2.2723 ms, 337 -> 377 GB/s, +0.0833 s/d, aiclk 1187 med)
+#: - tri_out (ta=False, tb=True): b_split_cols=6, b_ovlp=True, b0_ovlp=True, m2n2=True, b_pace=0
+#:                                (v2: 2.5323 -> 2.2521 ms; v3: 2.2398 ms, 382.02 GB/s, +0.0921 s/d, aiclk 1162 med)
 #: - tri_in (ta=True, tb=False):  b_split_cols=8, a_depth=16, a_bulk=True, ta_rows=8,
 #:                                b_ovlp=True, m2n2=True, a_first=True, defer_bwait=True,
 #:                                b_pace=32, a_pace=64
-#:                                (2.8379 -> 2.5033 ms, 302 -> 342 GB/s, +0.1054 s/d, aiclk 1212 med)
+#:                                (v3: 2.8123 -> 2.4158 ms, 354.18 GB/s, +0.1249 s/d, aiclk 1293 med)
 def _bh_dram_512_b4(transpose_a: bool, transpose_b: bool) -> dict:
     if transpose_a and not transpose_b:
         return {
@@ -114,6 +114,7 @@ def _bh_dram_512_b4(transpose_a: bool, transpose_b: bool) -> dict:
         "row_rot": False,
         "b_pace": 0,
         "b_ovlp": True,
+        "b0_ovlp": True,
         "m2n2": True,
     }
 
@@ -554,20 +555,42 @@ def _build_whole_ch(a, b, out, C, mt, kt, nt, ta, tb, k_max, k_wr, fidelity, max
     return [reader, writer, compute], cbs
 
 
+def _tail_slice(mt: int, ts: int, part: int, m2n2: bool = False) -> tuple[int, int]:
+    """Return ``(r0, rc)`` for tail-wave slice ``part`` in ``[0, ts)`` (even row counts when ``m2n2``)."""
+    if m2n2:
+        q, r = divmod(mt // 2, ts)
+        tr0 = sum((q + (1 if s < r else 0)) * 2 for s in range(part))
+        trc = (q + (1 if part < r else 0)) * 2
+        return tr0, trc
+    q, r = divmod(mt, ts)
+    tr0 = sum(q + (1 if s < r else 0) for s in range(part))
+    trc = q + (1 if part < r else 0)
+    return tr0, trc
+
+
 def _build_b_split(a, b, out, C, mt, kt, nt, ta, tb, nb0, depth, fidelity, max_cores, abl=0, rot=False,
                    tail_split=1, a_depth=A_DEPTH, row_rot=False, a_bulk=False, b_pace=0, out_depth=2,
                    a_pace=0, b_ovlp=False, m2n2=False, ta_rows=1, a_chunk_rows=1, a_first=False,
-                   defer_bwait=False, b0_ovlp=False, out_batch=False):
+                   defer_bwait=False, b0_ovlp=False, out_batch=False, a_rot=False, a_half_b0=False):
     g = a.device().compute_with_storage_grid_size()
     nb1 = nt - nb0
     avail = min(max_cores, g.x * g.y) if max_cores else g.x * g.y
     rem = C % avail
     ts = tail_split
+    def _ts_ok(cand: int) -> bool:
+        if cand <= 1 or rem * cand > avail:
+            return False
+        if m2n2:
+            return mt % 2 == 0 and (mt // 2) >= cand
+        if cand == 3:
+            return mt >= 3
+        return mt % cand == 0
     if avail == g.x * g.y and C >= avail and rem > 0:
-        while ts > 1 and (mt % ts != 0 or rem * ts > avail or (m2n2 and (mt // ts) % 2 != 0)):
+        if ts == 3 and not _ts_ok(3):
+            ts = 2
+        while ts > 1 and not _ts_ok(ts):
             ts //= 2
-    use_ts = (ts > 1 and avail == g.x * g.y and C >= avail and rem > 0
-              and mt % ts == 0 and rem * ts <= avail and (not m2n2 or (mt // ts) % 2 == 0))
+    use_ts = avail == g.x * g.y and C >= avail and rem > 0 and _ts_ok(ts)
     if use_ts:
         grid = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(g.x - 1, g.y - 1))])
     else:
@@ -581,15 +604,13 @@ def _build_b_split(a, b, out, C, mt, kt, nt, ta, tb, nb0, depth, fidelity, max_c
     rd, cp, wr = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
     if use_ts:
         base = C // avail
-        slice_rows = mt // ts
         idx = 0
         for cx in range(g.x):
             for cy in range(g.y):
                 first = idx * base
                 if idx < rem * ts:
                     tu = avail * base + (idx // ts)
-                    tr0 = (idx % ts) * slice_rows
-                    trc = slice_rows
+                    tr0, trc = _tail_slice(mt, ts, idx % ts, m2n2=bool(m2n2))
                 else:
                     tu = tr0 = trc = 0
                 rd[cx][cy] = cp[cx][cy] = wr[cx][cy] = [first, base, tu, tr0, trc]
@@ -614,12 +635,15 @@ def _build_b_split(a, b, out, C, mt, kt, nt, ta, tb, nb0, depth, fidelity, max_c
     use_a_bulk = bool(a_bulk) and a_depth >= mt
     use_a_chunk = int(a_chunk_rows) if (a_chunk_rows and int(a_chunk_rows) > 1 and a_depth >= int(a_chunk_rows)) else 0
     eff_tr = int(ta_rows) if (ta_rows and int(ta_rows) > 1) else (2 if m2n2 else 1)
+    use_a_half_b0 = bool(a_half_b0) and bool(ta) and use_a_bulk and not bool(b0_ovlp) and eff_tr >= 1
     r_defs = ([("BRES_NO_A", "1")] * bool(abl & 4) + [("BRES_NO_B", "1")] * bool(abl & 8)
               + [("BRES_ROW_ROT", "1")] * bool(row_rot)
               + [("BRES_A_BULK", "1")] * use_a_bulk
               + ([("BRES_BS_A_CHUNK", str(use_a_chunk))] if use_a_chunk else [])
+              + [("BRES_BS_A_ROT", "1")] * bool(a_rot)
               + [("BRES_BS_B0_OVLP", "1")] * bool(b0_ovlp)
-              + [("BRES_BS_A_FIRST", "1")] * (bool(a_first) and not bool(b0_ovlp))
+              + ([("BRES_BS_A_HALF_B0", str(eff_tr))] if use_a_half_b0 else [])
+              + [("BRES_BS_A_FIRST", "1")] * (bool(a_first) and not bool(b0_ovlp) and not use_a_half_b0)
               + ([("BRES_B_PACE", str(int(b_pace)))] if b_pace else [])
               + ([("BRES_A_PACE", str(int(a_pace)))] if a_pace else []))
     w_defs = ([("BRES_NO_WRITE", "1")] * bool(abl & 2) + [("BRES_NO_B", "1")] * bool(abl & 8)
@@ -667,7 +691,7 @@ def matmul(a, b, compute_kernel_config=None, transpose_a=False, transpose_b=Fals
            ag_raw=None, a_raw_tiles=None, a_pace=4, b_pace=0, whole_ch=None,
            read_rot=None, row_rot=None, a_bulk=None, b_split_cols=None,
            b_ovlp=False, m2n2=False, ta_rows=1, a_first=False, defer_bwait=False, bs_a_chunk=1,
-           b0_ovlp=False, out_batch=False):
+           b0_ovlp=False, out_batch=False, a_rot=False, a_half_b0=False):
     """``a @ b`` over the channel axis as a new bf16 DRAM tensor, or None if the call is outside what the kernel does.
 
     It sums K in an fp32 dest at the caller's fidelity (HiFi4 without a config); a bf16-dest config declines.
@@ -693,7 +717,8 @@ def matmul(a, b, compute_kernel_config=None, transpose_a=False, transpose_b=Fals
                   a_bulk=A_BULK if a_bulk is None else a_bulk,
                   b_split_cols=b_split_cols,
                   b_ovlp=b_ovlp, m2n2=m2n2, ta_rows=ta_rows, a_first=a_first, defer_bwait=defer_bwait,
-                  bs_a_chunk=bs_a_chunk, b0_ovlp=b0_ovlp, out_batch=out_batch)
+                  bs_a_chunk=bs_a_chunk, b0_ovlp=b0_ovlp, out_batch=out_batch,
+                  a_rot=a_rot, a_half_b0=a_half_b0)
     STATS[out is None] += 1
     if res_a:
         RES_A_STATS[out is None] += 1
@@ -706,7 +731,7 @@ def _matmul(a, b, compute_kernel_config, transpose_a, transpose_b, budget, max_c
             ag_raw=None, a_raw_tiles=None, a_pace=4, b_pace=0, whole_ch=False,
             read_rot=True, row_rot=False, a_bulk=False, b_split_cols=None,
             b_ovlp=False, m2n2=False, ta_rows=1, a_first=False, defer_bwait=False, bs_a_chunk=1,
-            b0_ovlp=False, out_batch=False):
+            b0_ovlp=False, out_batch=False, a_rot=False, a_half_b0=False):
     if _ops().declines_under_tape("bmm_res", a, b):
         return None
     if compute_kernel_config is not None and not compute_kernel_config.fp32_dest_acc_en:
@@ -753,7 +778,10 @@ def _matmul(a, b, compute_kernel_config, transpose_a, transpose_b, budget, max_c
         # Guard against classic reader/compute deadlock: a_first loads all MT rows of a before b0,
         # which stalls cb_reserve_back(cb_a) against compute's wait_b() unless a_bulk fits all MT rows.
         use_b0_ovlp = bool(b0_ovlp)
-        use_a_first = bool(a_first) and not use_b0_ovlp
+        use_a_half_b0 = bool(a_half_b0)
+        if use_a_half_b0 and (not transpose_a or not use_a_bulk or use_b0_ovlp):
+            return None
+        use_a_first = bool(a_first) and not use_b0_ovlp and not use_a_half_b0
         if use_a_first and not use_a_bulk:
             return None
         use_out_batch = bool(out_batch) and use_m2n2 and od >= 4 and od % 2 == 0 and nt % 2 == 0 and mt % 2 == 0
@@ -771,7 +799,7 @@ def _matmul(a, b, compute_kernel_config, transpose_a, transpose_b, budget, max_c
         key = ("bs", dev.id(), tuple(sa), tuple(sb), a.dtype, b.dtype, bt_a, bt_b, out_mc.buffer_type,
                transpose_a, transpose_b, nb0, bd, od, a_depth, fidelity, max_cores, abl, rot, out_dtype,
                tail_split, bool(row_rot), use_a_bulk, bp, ap, bool(b_ovlp), use_m2n2, eff_tr, bs_ac,
-               use_a_first, bool(defer_bwait), use_b0_ovlp, use_out_batch)
+               use_a_first, bool(defer_bwait), use_b0_ovlp, use_out_batch, bool(a_rot), use_a_half_b0)
         entry = _CACHE.get(key)
         if entry is None:
             kernels, cbs = _build_b_split(a, b, out, C, mt, kt, nt, transpose_a, transpose_b, nb0, bd,
@@ -780,7 +808,7 @@ def _matmul(a, b, compute_kernel_config, transpose_a, transpose_b, budget, max_c
                                           out_depth=od, a_pace=ap, b_ovlp=b_ovlp, m2n2=use_m2n2,
                                           ta_rows=eff_tr, a_chunk_rows=bs_ac, a_first=use_a_first,
                                           defer_bwait=defer_bwait, b0_ovlp=use_b0_ovlp,
-                                          out_batch=use_out_batch)
+                                          out_batch=use_out_batch, a_rot=a_rot, a_half_b0=use_a_half_b0)
             pd = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
             entry = _CACHE[key] = {"pd": pd, "pks": list(pd.kernels)}
         elif isinstance(entry, tuple):
