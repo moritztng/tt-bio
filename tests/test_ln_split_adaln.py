@@ -28,7 +28,7 @@ def _rel_rms(a, b):
 
 # (samples, tokens, channels, stacked steps or None, window offsets in tiles of the scale and shift tensors)
 @pytest.mark.parametrize("b,n,c,steps,offs", [(1, 544, 768, None, (24, 0)), (1, 544, 768, 3, (48, 24)),
-                                              (2, 256, 768, 2, (0, 72)), (1, 128, 384, None, (12, 0))])
+                                              (2, 256, 768, 2, (0, 72)), (4, 512, 768, None, (24, 0)), (1, 128, 384, None, (12, 0))])
 def test_adaln_matches_float64_and_the_two_op_route(b, n, c, steps, offs):
     dev = T.get_device()
     g = torch.Generator().manual_seed(n + c + b)

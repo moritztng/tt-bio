@@ -62,11 +62,11 @@ def test_mode_sets_per_arch(monkeypatch, wormhole):
     # trimul_x8 failed Wormhole's normal bar alone (gx8en); with pair_x8t it passes both bars there (gs).
     assert all((n in normal_set) is wormhole for n in ("trimul_x8", "pair_x8t"))
     assert all(n in fast_set for n in ("trimul_x8", "pair_x8t"))
-    # The T1/T2 trimul stack passed both bars on Blackhole (bt1g, bt1ng) and the fast bar on Wormhole (g1);
-    # on Wormhole normal (g2), ESMFold2 passed while ESMFold2-Fast failed on tm, so Wormhole keeps it fast-only.
+    # The T1/T2 trimul stack (without trimul_t1g8 on WH normal, keeping g_out bf16) passes all four
+    # normal-bar sets on Wormhole (spd-m-esmfold-8 w42+w43, 88f ef2f_full PASS) as well as Blackhole.
     t12 = ("trimul_t1", "trimul_t1_c256", "trimul_t1w8", "trimul_t1_psig", "trimul_t2", "trimul_t2cm")
     assert all(n in fast_set for n in t12)
-    assert all((n in normal_set) is not wormhole for n in t12)
+    assert all(n in normal_set for n in t12)
     # trimul_t1g8 rides T1 in --fast on both arches (t1gfg on BH, g1 on WH) and stays off normal.
     assert "trimul_t1g8" in fast_set and "trimul_t1g8" not in normal_set
     # Wormhole's normal mode takes the --fast trimul pair too (wnsg), Blackhole's does not.
@@ -114,9 +114,14 @@ def test_mode_sets_per_arch(monkeypatch, wormhole):
                        "ef2_atom_gather_emb", "dit_qsplit", "dit_gres", "dit_gres_96", "adaln_at", "ef2_step_rm")
     if wormhole:
         assert all(n in normal_set for n in wh_normal_exact)
-    # WH --fast wave 13+15+38 additions (off WH normal; ws_ln_resid/ws_ln_t1l1/trimul_t2_wmc also on BH --fast).
+    # WH --fast wave 13+15+38 additions (trimul_sig6 stays --fast only; ws_ln_resid/ws_ln_t1l1/t2_sbw4/trimul_t2_wmc
+    # also ride WH normal after spd-m-esmfold-8 w42+w43 passed all four normal-bar sets).
     if wormhole:
-        assert all(n in fast_set and n not in normal_set for n in ("ws_ln_resid", "ws_ln_t1l1", "t2_sbw4", "trimul_t2_wmc", "trimul_sig6"))
+        assert all(n in fast_set and n in normal_set for n in ("ws_ln_resid", "ws_ln_t1l1", "t2_sbw4", "trimul_t2_wmc"))
+        assert "trimul_sig6" in fast_set and "trimul_sig6" not in normal_set
+        wh_norm_extra = ("ef2_atom_rms_adaln", "ef2_atom_qknorm_rope", "ef2_atom_out_res",
+                         "ef2_atom_ffn_fused", "ef2_disto_lane", "ef2_cond_pair_ws")
+        assert all(n in normal_set for n in wh_norm_extra)
     else:
         assert "t2_sbw4" not in fast_set and "t2_sbw4" not in normal_set
     # trimul_t2m lost to plain T2 once trimul_bres fed the tail (wtm) and rides no set.
@@ -146,21 +151,26 @@ def test_wh_fast_knob_scope_saves_and_restores(monkeypatch):
     assert rt.EF2_INJECT_FUSE is orig_inj
     assert pair_swiglu_ws.WS_LN_FAST is orig_ws_lnf
     assert bmm_res.DRAM_TAIL_SPLIT == orig_dts
-    # Normal mode applies _WH_NORMAL_KNOBS (bit-exact subset; leaves T1_LN_FUSED and T1_GATH_WR unchanged).
+    # Normal mode applies _WH_NORMAL_KNOBS (promoted in spd-m-esmfold-8 w42+w43; matches w42/w43 all_norm grade).
     orig_t2_lnf = trimul_tail.T2_LN_FUSED
     orig_t2_gpace = trimul_tail.T2_GPACE
     orig_t1_gwr = trimul_tail.T1_GATH_WR
     with rt.fold_scope(False):
-        assert trimul_tail.T1_LN_FUSED == orig_lnf
-        assert trimul_tail.T1_GATH_WR == orig_t1_gwr
+        assert trimul_tail.T1_NB == {(12, 16, 12): 8, (8, 16, 8): 4}
+        assert trimul_tail.T1_GATH_WR == 2
+        assert trimul_tail.T1_LN_FUSED == 3
         assert trimul_tail.T2_LN_FUSED == 3
         assert trimul_tail.T2_GPACE == 2
         assert bmm_res.DRAM_TAIL_SPLIT == 8
-        assert rt.EF2_INJECT_FUSE is orig_inj
-        assert pair_swiglu_ws.WS_LN_FAST is orig_ws_lnf
+        assert rt.EF2_INJECT_FUSE is True
+        assert pair_swiglu_ws.WS_LN_FAST is True
+    assert trimul_tail.T1_LN_FUSED == orig_lnf
+    assert trimul_tail.T1_GATH_WR == orig_t1_gwr
     assert trimul_tail.T2_LN_FUSED == orig_t2_lnf
     assert trimul_tail.T2_GPACE == orig_t2_gpace
     assert bmm_res.DRAM_TAIL_SPLIT == orig_dts
+    assert rt.EF2_INJECT_FUSE is orig_inj
+    assert pair_swiglu_ws.WS_LN_FAST is orig_ws_lnf
     # Explicit full TT_BIO_LEVERS override applies neither _WH_FAST_KNOBS nor _WH_NORMAL_KNOBS.
     monkeypatch.setenv("TT_BIO_LEVERS", "normal+trimul_b8in")
     with rt.fold_scope(True):

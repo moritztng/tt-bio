@@ -32,17 +32,30 @@ def main() -> int:
         assert "pair_block_lofi_h2" in TR.BH_NORMAL_LEVERS
         assert "pair_block_lofi_h2" in TR.BH_FAST_LEVERS
         assert "pair_block_lofi_h2" in TR.TRAIN_DROPS
+        assert "trimul_bres_bh_dram" in TR.BH_NORMAL_LEVERS
+        assert "trimul_bres_bh_dram" in TR.BH_FAST_LEVERS
+        assert "trimul_bres_bh_dram" not in TR.NORMAL_LEVERS
+        assert "trimul_bres_bh_dram" not in TR.FAST_LEVERS
+        assert "trimul_bres_bh_dram" not in TR.WH_NORMAL_LEVERS
+        assert "trimul_bres_bh_dram" not in TR.WH_FAST_LEVERS
+        assert "trimul_bres_bh_dram" in TR.TRAIN_DROPS
         for name in ("t2_ln_nogb", "t2_retile_batch", "t2_sbw4"):
             assert name in TR.WH_NORMAL_LEVERS
             assert name in TR.WH_FAST_LEVERS
+            assert name not in TR.NORMAL_LEVERS
+            assert name not in TR.FAST_LEVERS
+            assert name in TR.TRAIN_DROPS
+        for name in ("t2_retile_batch", "t2_sbw4", "t2_lofi"):
             assert name not in TR.BH_NORMAL_LEVERS
             assert name not in TR.BH_FAST_LEVERS
+        for name in ("t2_ln_nogb", "t2_pk_mb4", "t2_rt_alias", "t2_pk_in1"):
+            assert name in TR.BH_NORMAL_LEVERS
+            assert name in TR.BH_FAST_LEVERS
             assert name not in TR.NORMAL_LEVERS
             assert name not in TR.FAST_LEVERS
             assert name in TR.TRAIN_DROPS
         assert "t2_lofi" not in TR.WH_NORMAL_LEVERS
         assert "t2_lofi" not in TR.WH_FAST_LEVERS
-        assert "t2_lofi" not in TR.BH_NORMAL_LEVERS
         assert "trimul_bres_wh_dram" in TR.WH_NORMAL_LEVERS
         assert "trimul_bres_wh_dram" in TR.WH_FAST_LEVERS
         assert "trimul_bres_wh_dram" not in TR.BH_NORMAL_LEVERS
@@ -50,13 +63,20 @@ def main() -> int:
         assert "trimul_bres_wh_dram" not in TR.NORMAL_LEVERS
         assert "trimul_bres_wh_dram" not in TR.FAST_LEVERS
         assert "trimul_bres_wh_dram" in TR.TRAIN_DROPS
+        assert "trimul_t1_or" in TR.BH_NORMAL_LEVERS
+        assert "trimul_t1_or" in TR.BH_FAST_LEVERS
+        assert "trimul_t1_or" not in TR.WH_NORMAL_LEVERS
+        assert "trimul_t1_or" not in TR.WH_FAST_LEVERS
+        assert "trimul_t1_or" not in TR.NORMAL_LEVERS
+        assert "trimul_t1_or" not in TR.FAST_LEVERS
+        assert "trimul_t1_or" in TR.TRAIN_DROPS
     finally:
         T.is_wormhole = orig_wh
         T._FAST_MODE = orig_fast
     assert len(TR.WH_NORMAL_LEVERS) == 62, len(TR.WH_NORMAL_LEVERS)
     assert len(TR.WH_FAST_LEVERS) == 62, len(TR.WH_FAST_LEVERS)
-    assert len(TR.BH_NORMAL_LEVERS) == 56, len(TR.BH_NORMAL_LEVERS)
-    assert len(TR.BH_FAST_LEVERS) == 56, len(TR.BH_FAST_LEVERS)
+    assert len(TR.BH_NORMAL_LEVERS) == 62, len(TR.BH_NORMAL_LEVERS)
+    assert len(TR.BH_FAST_LEVERS) == 62, len(TR.BH_FAST_LEVERS)
     print(json.dumps({
         "ok": True,
         "wh_normal_count": len(TR.WH_NORMAL_LEVERS),

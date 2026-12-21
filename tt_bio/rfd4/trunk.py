@@ -1941,7 +1941,30 @@ BH_T1_LEVERS = frozenset({"t1_ln_nogb", "trimul_t1_xn8", "trimul_t1_wpair", "tri
 #: LN/PB, bf16 LN/PB temporaries with mean kept in fp32, fused var+rstd, baked 1/C tile, in-place cb_out aliasing,
 #: and minimal srcA/srcB reconfigs). Overrides `pair_block_lofi` when both are present and stays in `TRAIN_DROPS`.
 BH_PAIR_WS_LEVERS = frozenset({"pair_block_lofi_h2"})
-BH_NORMAL_LEVERS = NORMAL_LEVERS | BH_PROMOTE_LEVERS | BH_T1_LEVERS | BH_PAIR_WS_LEVERS
+#: Blackhole DRAM split-B `bmm_res` promotion (rfn-bh-bmm-res, state/rfn/BH-BMM-RES.md): `trimul_bres_bh_dram`
+#: (balanced-NOC split-B kernels for `[4, 256, 512, 512]` `bfloat8_b`, bit-exact digest `dd62fed92c0e`,
+#: `+2.06%` raw / `+2.90% @1350` mean on `qb2:0`). Scoped to `512 b4` `bfloat8_b`; stays in `TRAIN_DROPS`.
+BH_BRES_DRAM_LEVERS = frozenset({"trimul_bres_bh_dram"})
+#: Blackhole `trimul_t2pk` promotion (rfn-bh-t2 / rfn-bh-t2-promote, state/rfn/BH-T2-PROMOTE.md): `t2_ln_nogb`,
+#: `t2_pk_mb4`, `t2_rt_alias`, `t2_pk_in1`. `t2_retile_batch` stays Wormhole-only (hurt BH 512 b4: 5.2195 vs
+#: 4.9689 ms). `trimul_tail._t2_bh_retile_ok` gates all four levers to `retile > 8` (`S > 256`, i.e., `352 b4`
+#: and `512 b4`) on Blackhole because clean `qb2:0` ABBA (`AICLK 1231..1275 MHz`) failed `>= 1.0%` on `256 b32`
+#: (`-0.22% @1350`) and `128 b128` (`-0.45% @1350`), leaving `retile <= 8` on the exact `OLD_56` path.
+BH_T2_LEVERS = frozenset({"t2_ln_nogb", "t2_pk_mb4", "t2_rt_alias", "t2_pk_in1"})
+#: Blackhole T1OR promotion (rfn-bh-t1-or-promote, D-rfn-341, state/rfn/BH-T1-OR.md): `trimul_t1_or` fuses
+#: `outer_residual` into `tri_out`'s T1 prologue (auto-selecting `rb=2, pj_dbl=0, xc_bfp8=0` inside the 0.85 L1
+#: gate). Stage 4 ABBA `@1350`: `512 b4 +2.81%`, `256 b32 +3.14%`, `128 b128 +2.72%`; `n=64` binder grade PASS.
+#: Stays in `TRAIN_DROPS` and off Wormhole / arch-neutral sets.
+BH_T1_OR_LEVERS = frozenset({"trimul_t1_or"})
+BH_NORMAL_LEVERS = (
+    NORMAL_LEVERS
+    | BH_PROMOTE_LEVERS
+    | BH_T1_LEVERS
+    | BH_PAIR_WS_LEVERS
+    | BH_T2_LEVERS
+    | BH_T1_OR_LEVERS
+    | BH_BRES_DRAM_LEVERS
+)
 BH_FAST_LEVERS = BH_NORMAL_LEVERS
 #: The Wormhole token track (rfn-wh-token, state/rfn/WH-TOKEN2.md). Five levers that leave every step, recycle and
 #: trunk pass the model does alone and cut what the token track spends around them. Tracing the step is not one of

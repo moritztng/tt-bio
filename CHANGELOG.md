@@ -6,6 +6,35 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
 ## [Unreleased]
 
 ### Changed
+- **Promote Blackhole `trimul_bres_bh_dram` into RFD4 Blackhole defaults** (`BH_BRES_DRAM_LEVERS` in
+  `BH_NORMAL_LEVERS` / `BH_FAST_LEVERS`, `61 -> 62`; remains in `UNGRADED_LEVERS` and `TRAIN_DROPS`, off
+  `WH_NORMAL_LEVERS`, `WH_FAST_LEVERS`, `NORMAL_LEVERS`, and `FAST_LEVERS`). Verified default-mode multi-shape
+  smokes on `qb2:2` (`p300c-dev`): `352 b4` normal (`25.661 s`, `AICLK 1231 MHz`) vs `--fast` (`25.873 s`,
+  `AICLK 1237 MHz`) bit-identical (`62c24ae45bb4`); `128 b128` (`111.44 s`, `AICLK 1212 MHz`, `9b8879a91960`)
+  and `256 b32` (`103.056 s`, `AICLK 1212 MHz`, `1aaba27114fb`) clean; `512 b4` default ON (`50.397 s`,
+  `AICLK 1206 MHz`) vs `TT_BIO_LEVERS=-trimul_bres_bh_dram` OFF (`50.836 s`, `AICLK 1218 MHz`, `-0.439 s`,
+  `1.0087x`) bit-identical across compile `b1` (`e3c1474a3c1f`), compile `b4` (`899085c41e82`), and warm
+  (`4209babfff4c`); `358/358` generated CIFs finite (`520,011` atoms, `0` non-finite, `0` empty).
+  ([details](docs/tuning-flags.md#tt_bio_levers)).
+- **Promote Blackhole `trimul_t1_or` into RFD4 Blackhole defaults** (`BH_NORMAL_LEVERS` / `BH_FAST_LEVERS`
+  `60 -> 61`; `TRAIN_DROPS`, `WH_NORMAL_LEVERS`, `WH_FAST_LEVERS`, `NORMAL_LEVERS`, and `FAST_LEVERS`
+  untouched). Verified default-mode multi-shape smokes on `qb2` card 1 (`p300c-dev`): `352 b4` normal vs
+  `--fast` bit-identical (`5bf97c82279f`, `AICLK 1206/1200 MHz`), and `512 b4` (`a47719172eec`), `256 b32`
+  (`84e448eadff1`), and `128 b128` (`0e89559eab26`) match the Stage 4 graded digests in `BH-T1-OR.md`.
+  ([details](docs/tuning-flags.md#tt_bio_levers)).
+- **Promote Blackhole `trimul_t2pk` levers into RFD4 Blackhole defaults, gated to `retile > 8` (`S > 256`)**
+  (`BH_NORMAL_LEVERS` / `BH_FAST_LEVERS` `56 -> 60`: `t2_ln_nogb`, `t2_pk_mb4`, `t2_rt_alias`, `t2_pk_in1`;
+  `t2_retile_batch`, `t2_sbw4`, and `t2_lofi` remain off BH defaults; `WH_*`, `NORMAL_LEVERS`, `FAST_LEVERS`,
+  and `TRAIN_DROPS` untouched). `trimul_tail._t2_bh_retile_ok` gates all four levers on Blackhole to
+  `retile > 8` (`352 b4` and `512 b4`, explicit bench knobs bypass, Wormhole unaffected) after clean `qb2:0`
+  alternating ABBA (`AICLK 1231..1275 MHz` median) failed `>= 1.0%` on `256 b32` (`98.794 -> 98.525 s`,
+  `+0.27%` raw / `-0.22% @1350`) and `128 b128` (`107.849 -> 106.744 s`, `+1.02%` raw / `-0.45% @1350`).
+  On `512 b4` (`m4_pk1_lnb1_alias`), `design_s` drops `48.900 -> 48.001 s` raw (`+1.84%`, `@1350`
+  `45.150 -> 44.552 s`, `+1.32%`; `v4` on `qb2:2` `+2.37%` raw / `+2.56% @1350`, digests
+  `dd62fed92c0e`/`cf2e8d0d3803`). On `352 b4` (`1275 MHz`), `design_s` drops `23.863 -> 23.721 s` normal
+  (`+0.60%`) / `23.420 s` `--fast` (`+1.86%`, bit-exact digest `7e7008613334`). `1,615/1,615` generated CIFs
+  finite (`2,079,689` atoms); `retile <= 8` (`128 b16`, `128 b128`, `256 b32`) stays bit-exact on `OLD_56`.
+  ([details](docs/tuning-flags.md#tt_bio_levers)).
 - **Promote Wormhole `trimul_bres_wh_dram` into RFD4 Wormhole defaults** (`WH_NORMAL_LEVERS` / `WH_FAST_LEVERS`
   `61 -> 62`; remains in `UNGRADED_LEVERS` and `TRAIN_DROPS`, off `BH_*`, `NORMAL_LEVERS`, and `FAST_LEVERS`).
   On `.103` (`11f809c586`, AICLK 1000 MHz median every leg), non-`352 b4` shapes (`128 b8`, `256 b4`, `512 b1`,
