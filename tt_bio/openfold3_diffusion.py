@@ -120,29 +120,34 @@ class OF3DiffusionConditioning(Module):
             z = ttnn.add(z, tr(z, pair_mask))
         return z
 
+    def single_proj(self, si_trunk, si_input):
+        """Noise-independent half of ``single``: cat([si_trunk, si_input]) -> LN_s -> linear_s."""
+        sc = ttnn.concat([si_trunk, si_input], dim=-1)   # [B, N, 833]
+        s = ttnn.layer_norm(sc, weight=self.ln_s, epsilon=1e-5,
+                            compute_kernel_config=self.compute_kernel_config)
+        ttnn.deallocate(sc)
+        return self._lin(s, self.w_lin_s)                 # [B, N, 384]
+
+    def project_noise(self, n_emb):
+        """Protein-independent half of ``single``: LN_n(n_emb) -> linear_n."""
+        n_ln = ttnn.layer_norm(n_emb, weight=self.ln_n, epsilon=1e-5,
+                               compute_kernel_config=self.compute_kernel_config)
+        out = self._lin(n_ln, self.w_lin_n)               # [1, 1, 384]
+        ttnn.deallocate(n_ln)
+        return out
     def single(self, si_trunk, si_input, n_emb, tok_mask, cache=None, n_proj=None):
         """Single branch: cat([si_trunk, si_input]) -> LN_s -> linear_s, plus the
         Fourier noise embedding. This is the half that depends on the noise level; the
         projection before it does not, so a rollout's ``cache`` holds it (`_cached`)."""
         lin = self._lin
-
-        def proj():
-            sc = ttnn.concat([si_trunk, si_input], dim=-1)   # [1, N, 833]
-            s = ttnn.layer_norm(sc, weight=self.ln_s, epsilon=1e-5,
-                                compute_kernel_config=self.compute_kernel_config)
-            ttnn.deallocate(sc)
-            return lin(s, self.w_lin_s)                       # [1, N, 384]
-        s = _cached(cache, (id(self), "single_proj"), proj)
+        s = _cached(cache, (id(self), "single_proj"), lambda: self.single_proj(si_trunk, si_input))
         # Noise embedding: LN_n(n) -> linear_n, broadcast-added over the token dim.
-        if n_proj is not None:
-            s_t = ttnn.add(s, n_proj)
-        else:
-            n_ln = ttnn.layer_norm(n_emb, weight=self.ln_n, epsilon=1e-5,
-                                   compute_kernel_config=self.compute_kernel_config)
-            _np = lin(n_ln, self.w_lin_n)                     # [1, 1, 384]
-            ttnn.deallocate(n_ln)
-            s_t = ttnn.add(s, _np)
-            ttnn.deallocate(_np)
+        own_np = n_proj is None
+        if own_np:
+            n_proj = self.project_noise(n_emb)                # [1, 1, 384]
+        s_t = ttnn.add(s, n_proj)
+        if own_np:
+            ttnn.deallocate(n_proj)
         if cache is None:
             ttnn.deallocate(s)
         s = s_t

@@ -53,6 +53,10 @@ void kernel_main() {
 #ifndef QKVG_M_CHUNKS
 #define QKVG_M_CHUNKS 1
 #endif
+#ifndef QKVG_M_BLK
+#define QKVG_M_BLK QKVG_M_CHUNKS
+#endif
+#define QKVG_M_PANELS (QKVG_M_CHUNKS / QKVG_M_BLK)
     const uint32_t row0_base = r_idx * 2;
     const uint32_t n_start = c_idx * N_STRIDE;
     const uint32_t n_end = (n_start + N_STRIDE < NT_TOT) ? (n_start + N_STRIDE) : NT_TOT;
@@ -117,37 +121,40 @@ void kernel_main() {
         }
         cb_push_back(cb_ones, 2);
     }
-    for (uint32_t mc = 0; mc < QKVG_M_CHUNKS; ++mc) {
-        const uint32_t row0 = mc * 16 + row0_base, row1 = row0 + 1;
-        for (uint32_t b = 0; b < NB_IN0; ++b) {
-            cb_reserve_back(cb_a, blk_tiles);
-            if (role != 0) {
-                const uint32_t k0 = b * KB_IN0;
-                const uint32_t ptr = get_write_ptr(cb_a);
-                uint32_t p0 = ptr, p1 = ptr + KB_IN0 * tb_a;
-                uint32_t base0 = row0 * KT + k0, base1 = row1 * KT + k0;
-                for (uint32_t k = 0; k < KB_IN0; ++k) {
-                    noc_async_read_page(base0 + k, a_acc, p0); p0 += tb_a;
-                    noc_async_read_page(base1 + k, a_acc, p1); p1 += tb_a;
+    for (uint32_t mp = 0; mp < QKVG_M_PANELS; ++mp) {
+        const uint32_t mc_base = mp * QKVG_M_BLK;
+        for (uint32_t ml = 0; ml < QKVG_M_BLK; ++ml) {
+            const uint32_t row0 = (mc_base + ml) * 16 + row0_base, row1 = row0 + 1;
+            for (uint32_t b = 0; b < NB_IN0; ++b) {
+                cb_reserve_back(cb_a, blk_tiles);
+                if (role != 0) {
+                    const uint32_t k0 = b * KB_IN0;
+                    const uint32_t ptr = get_write_ptr(cb_a);
+                    uint32_t p0 = ptr, p1 = ptr + KB_IN0 * tb_a;
+                    uint32_t base0 = row0 * KT + k0, base1 = row1 * KT + k0;
+                    for (uint32_t k = 0; k < KB_IN0; ++k) {
+                        noc_async_read_page(base0 + k, a_acc, p0); p0 += tb_a;
+                        noc_async_read_page(base1 + k, a_acc, p1); p1 += tb_a;
+                    }
+                    noc_async_read_barrier();
+                    if (role == 1) noc_semaphore_wait(sem_ready, ND);
+                    if (role == 1) noc_semaphore_set(sem_ready, 0);
+                    if (role == 1) noc_async_write_multicast(ptr, mcast_base | ptr, blk_bytes, ND, true);
+                    if (role == 1) noc_semaphore_set_multicast(const_one_addr, mcast_base | valid_addr, ND, false);
+                    if (false) for (uint32_t e = 0; e < N_EX; ++e) {
+                        noc_async_write(ptr, ex_noc[e] | ptr, blk_bytes);
+                        noc_semaphore_set_remote(const_one_addr, ex_noc[e] | valid_addr);
+                    }
+                } else {
+                    noc_semaphore_set(sem_valid, 0);
+                    noc_semaphore_inc(sready_noc, 1);
+                    noc_semaphore_wait(sem_valid, 1);
                 }
-                noc_async_read_barrier();
-                if (role == 1) noc_semaphore_wait(sem_ready, ND);
-                if (role == 1) noc_semaphore_set(sem_ready, 0);
-                if (role == 1) noc_async_write_multicast(ptr, mcast_base | ptr, blk_bytes, ND, true);
-                if (role == 1) noc_semaphore_set_multicast(const_one_addr, mcast_base | valid_addr, ND, false);
-                if (false) for (uint32_t e = 0; e < N_EX; ++e) {
-                    noc_async_write(ptr, ex_noc[e] | ptr, blk_bytes);
-                    noc_semaphore_set_remote(const_one_addr, ex_noc[e] | valid_addr);
-                }
-            } else {
-                noc_semaphore_set(sem_valid, 0);
-                noc_semaphore_inc(sready_noc, 1);
-                noc_semaphore_wait(sem_valid, 1);
+                cb_push_back(cb_a, blk_tiles);
             }
-            cb_push_back(cb_a, blk_tiles);
+            // Push bias tiles right after mp == 0, ml == 0 so compute can start immediately
+            if (mp == 0 && ml == 0 && n_q > 0) { noc_async_read_barrier(); cb_push_back(cb_bias, n_q); }
         }
-        // Push bias tiles right after mc == 0 so compute can start immediately
-        if (mc == 0 && n_q > 0) { noc_async_read_barrier(); cb_push_back(cb_bias, n_q); }
     }
 
     if (role != 0) {

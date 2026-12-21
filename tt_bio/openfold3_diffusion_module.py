@@ -574,7 +574,7 @@ class OF3DiffusionModule(Module):
     def denoise_cross_fold(self, rl_B, si_B, cl_pad_B, plm_B, zij_B, amc_B,
                            idx_B, kidx_list, valid_B, mb_list, mean_B,
                            tok_pad_B, tok_col_pad_B, NP, nb, n_token, n_tok_pad, cache,
-                           kidx_host=None, a2t_meta=None):
+                           kidx_host=None, sp_meta=None):
         """One denoising step for B distinct folds stacked on dim 0 (returns [B, NP, 3] TILE).
 
         Every fold keeps its own conditioning (`cl_pad_B`, `plm_B`, `zij_B`, `si_B`), its own
@@ -586,14 +586,10 @@ class OF3DiffusionModule(Module):
         ttnn.deallocate(ql_pad)
         qproj = self._lin(ql, self.w_lq, activation="relu")            # [B, NP, 768]
         ai = None
-        if a2t_meta is not None and _T.lever("of3_sparse_a2t"):
-            _st, _ks = a2t_meta
-            if _st is not None and _ks > 0:
-                from . import sparse_bmm as _sbmm
-                ai = _sbmm.sparse_bmm(
-                    mean_B, qproj, _st, _ks,
-                    compute_kernel_config=self.compute_kernel_config,
-                    memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        if sp_meta is not None:
+            from . import sparse_bmm as _sbmm
+            ai = _sbmm.sparse_bmm(mean_B, qproj, sp_meta[0], sp_meta[1],
+                                  compute_kernel_config=self.compute_kernel_config)
         if ai is None:
             ai = ttnn.matmul(mean_B, qproj,
                              compute_kernel_config=self.compute_kernel_config)  # [B, n_token, 768]
