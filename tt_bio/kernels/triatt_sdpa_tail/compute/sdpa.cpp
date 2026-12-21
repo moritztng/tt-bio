@@ -813,7 +813,7 @@ void kernel_main() {
 #endif
 #if !(TAIL_ABL & 32)
             if constexpr (!uniform_dataformat) {
-                reconfig_data_format(cb_z_in, cb_zero);
+                reconfig_data_format(cb_zero, cb_z_in);
             }
             add_tiles_init(cb_zero, cb_z_in, true);
             for (uint32_t i = 0; i < sb; ++i) {
@@ -855,6 +855,9 @@ void kernel_main() {
         cb_pop_front(cb_y_all, y_all_cb_tiles);
         cb_pop_front(cb_z_in, Sq_chunk_t);
         cb_push_back(cb_z_out, Sq_chunk_t);
+        if constexpr (!uniform_dataformat) {
+            pack_reconfig_data_format(cb_out);
+        }
     };
 
 #if defined(ARCH_BLACKHOLE) && defined(PERSISTENT_MASK) && defined(QK_MASK_PRELOAD) && defined(QK_SEED_SRCB) && \

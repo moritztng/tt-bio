@@ -105,7 +105,11 @@
 #define STAGE_MASK 63
 #endif
 
-#if ALL_BF16
+#ifndef Z_B8
+#define Z_B8 0
+#endif
+
+#if ALL_BF16 && !Z_B8
 #define RECFG(a, b) ((void)0)
 #define RECFG_A(a, b) ((void)0)
 #define RECFG_B(b) ((void)0)
@@ -1189,7 +1193,7 @@ void kernel_main() {
                         tile_regs_acquire();
 #if DO_RESID
                         copy_tile_to_dst_init_short(cb_xraw);
-#if !ALL_BF16
+#if !(ALL_BF16 && !Z_B8)
                         reconfig_data_format_srca(cb_xraw);
 #endif
                         copy_tile(cb_xraw, r0 + c0, 0);
@@ -1235,7 +1239,7 @@ void kernel_main() {
                         tile_regs_acquire();
 #if DO_RESID
                         copy_tile_to_dst_init_short(cb_xraw);
-#if !ALL_BF16
+#if !(ALL_BF16 && !Z_B8)
                         reconfig_data_format_srca(cb_xraw);
 #endif
                         for (uint32_t c = 0; c < 4; ++c) copy_tile(cb_xraw, rbase + c0 + c, c);
