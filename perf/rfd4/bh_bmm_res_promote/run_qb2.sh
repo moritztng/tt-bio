@@ -96,7 +96,7 @@ run_fair smoke_128_b128 0 "${C128[@]}"
 C256=(--spec "$INP/pdl1-256.yaml" --batch 32 --lane-width 16 --batches 1 --max-attempts 2 --seed 1000 --heads-on-card)
 run_fair smoke_256_b32 0 "${C256[@]}"
 
-C512=(--spec "$INP/pdl1-512.yaml" --batch 4 --lane-width 4 --batches 1 --max-attempts 2 --seed 1010 --heads-on-card)
+C512=(--spec "$INP/pdl1-512.yaml" --batch 4 --lane-width 4 --batches 1 --max-attempts 2 --seed 1000 --heads-on-card)
 run_fair smoke_512_b4 0 "${C512[@]}"
 
 echo "$(stamp) === verify digests, clocks, and CIF finiteness ==="
@@ -138,28 +138,33 @@ if bad_clocks:
 
 # Check generated CIFs (exclude inputs/*.cif template masked atoms)
 cifs = sorted(p for p in out.rglob("*.cif") if "inputs" not in p.parts)
-num_re = re.compile(r"[-+]?(?:\d+\.\d*|\.\d+|\d+)(?:[eE][-+]?\d+)?")
 total_atoms = 0
 nonfinite = 0
 empty_cifs = 0
 for p in cifs:
+    cols = []
+    idx = None
     atoms = 0
     for ln in p.read_text(errors="replace").splitlines():
+        if ln.startswith("_atom_site."):
+            cols.append(ln.split()[0])
+            continue
         if ln.startswith(("ATOM ", "HETATM")):
+            if idx is None:
+                idx = [cols.index(k) for k in ("_atom_site.Cartn_x", "_atom_site.Cartn_y", "_atom_site.Cartn_z")]
             atoms += 1
             parts = ln.split()
-            # mmCIF Cartn_x/y/z columns are typically indices 10, 11, 12
-            if len(parts) >= 13:
-                for tok in parts[10:13]:
-                    if tok in ("?", ".") or tok.lower() in ("nan", "inf", "-inf", "+inf"):
-                        nonfinite += 1
-                    else:
-                        try:
-                            v = float(tok)
-                            if not math.isfinite(v):
-                                nonfinite += 1
-                        except ValueError:
+            for i in idx:
+                tok = parts[i]
+                if tok in ("?", ".") or tok.lower() in ("nan", "inf", "-inf", "+inf"):
+                    nonfinite += 1
+                else:
+                    try:
+                        v = float(tok)
+                        if not math.isfinite(v):
                             nonfinite += 1
+                    except ValueError:
+                        nonfinite += 1
     total_atoms += atoms
     if atoms == 0:
         empty_cifs += 1
