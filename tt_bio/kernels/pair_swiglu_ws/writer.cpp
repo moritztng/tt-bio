@@ -20,6 +20,13 @@ void kernel_main() {
     constexpr auto o_args = TensorAccessorArgs<1>();
     const auto so = TensorAccessor(o_args, out_addr);
     const uint32_t to = get_tile_size(cb_out);
+#ifdef WS_STATS
+    constexpr auto st_args = TensorAccessorArgs<WS_STATS_ARGS>();
+    const auto st = TensorAccessor(st_args, get_common_arg_val<uint32_t>(2));
+    constexpr uint32_t cb_st = tt::CBIndex::c_28, cb_sp = tt::CBIndex::c_29;
+    cb_reserve_back(cb_sp, 1);
+    volatile tt_l1_ptr uint32_t* st_page = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_sp));
+#endif
 #if defined(WS_RES32) && !defined(WS_RES_NOCOPY) && !defined(WS_GRES)
     constexpr uint32_t cb_outb = 25;
     constexpr auto b_args = TensorAccessorArgs<o_args.next_compile_time_args_offset()>();
@@ -82,6 +89,21 @@ void kernel_main() {
         noc_async_write_barrier();
 #endif
         cb_pop_front(cb_out, CT);
+#ifdef WS_STATS
+        {
+            cb_wait_front(cb_st, 2);
+            volatile tt_l1_ptr uint32_t* mn = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(cb_st));
+            volatile tt_l1_ptr uint32_t* rs = mn + 1024;
+            for (uint32_t row = 0; row < 32; ++row) {
+                const uint32_t at = (row >> 4) * 512 + (row & 15) * 16;
+                st_page[row] = mn[at];
+                st_page[32 + row] = rs[at];
+            }
+            noc_async_write_page(r, st, reinterpret_cast<uint32_t>(st_page));
+            noc_async_write_barrier();
+            cb_pop_front(cb_st, 2);
+        }
+#endif
 #if defined(WS_RES32) && !defined(WS_RES_NOCOPY) && !defined(WS_GRES)
         cb_pop_front(cb_outb, CT);
 #endif

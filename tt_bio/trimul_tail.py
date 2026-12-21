@@ -1424,6 +1424,8 @@ def _build_t2(x, ln_w, ln_b, wp, g, resid, grid, ckc, block, eps, wg=None, moved
     z8 = resid.dtype == ttnn.bfloat8_b      # pair_bfp8z: z in c_7 and the sum out of c_2 are bfp8
     if z8:
         defines.append(("T2_Z8", "1"))
+        if not is_wormhole() and not (fold or EXTRA):
+            defines.append(("T2_Z8_FP32", "1"))
     gx, gy = grid
     ncores = gx * gy
     mcast = _t2_mcast(kt, nt, gate, EXTRA, grid, _rows(x) if moved is None else int(x.padded_shape[-1]) ** 2)
@@ -1528,17 +1530,19 @@ def _build_t2(x, ln_w, ln_b, wp, g, resid, grid, ckc, block, eps, wg=None, moved
             + acc(wp) + acc(wg if gate else wp) + acc(ln_w) + acc(ln_b)
             + acc(ex[0] if EXTRA & 1 else wp) + acc(ex[1] if EXTRA & 2 else wp) + acc(g) + acc(resid),
             runtime_args=rd, common_runtime_args=[0] * (10 + len(mc)),
-            defines=([("T2MCAST", "1")] if mcast else []) + ([("T2_ROT", "1")] if rot else []) + _t2m_dm_defines(grow, stage_dbl, rd_gz),
+            defines=([("T2MCAST", "1")] if mcast else []) + ([("T2_ROT", "1")] if rot else []) + ([("T2STATS", "1")] if stats is not None else []) + _t2m_dm_defines(grow, stage_dbl, rd_gz),
             config=ttnn.ReaderConfigDescriptor())
         writer = ttnn.KernelDescriptor(
             kernel_source=str(d / "writer_moved.cpp"), source_type=src, core_ranges=core_grid,
             compile_time_args=[kt, nt, St, Mb, P, int(gate), EXTRA] + acc(g) + acc(resid)
-            + acc(ex[2] if EXTRA & 4 else resid) + acc(ex[3] if EXTRA & 8 else resid),
-            runtime_args=wr, common_runtime_args=[0] * 4, defines=_t2m_dm_defines(False, False, rd_gz),
+            + acc(ex[2] if EXTRA & 4 else resid) + acc(ex[3] if EXTRA & 8 else resid)
+            + (acc(stats) if stats is not None else []),
+            runtime_args=wr, common_runtime_args=[0] * (5 if stats is not None else 4),
+            defines=([("T2STATS", "1")] if stats is not None else []) + _t2m_dm_defines(False, False, rd_gz),
             config=ttnn.WriterConfigDescriptor())
     fid, approx, _, full = ckc
     ccfg = ttnn.ComputeConfigDescriptor(math_fidelity=fid, math_approx_mode=approx, fp32_dest_acc_en=True,
-                                        dst_full_sync_en=full)
+                                        dst_full_sync_en=full, bfp8_pack_precise=z8)
     mmfid = t2_mm_fid(kt, nt, gate)
     if mmfid is not None:
         defines = defines + [("T2_MM_FID", str(mmfid.value))]
@@ -2179,7 +2183,7 @@ T2CM_MIN_P = 0
 
 
 def fused_tail_ln_cm(xcm, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None, bp=None, bg=None,
-                     mask=None, out=None, prev=None, stream16=False, rot=False):
+                     mask=None, out=None, prev=None, stream16=False, rot=False, stats=None):
     """`fused_tail_ln` on the channel-major [1, K, S, S] x: `resid += (layer_norm(x) @ wp) *
     sigmoid(g)` with x[0, i, j, c] = xcm[0, c, i, j], `resid` written in place and returned. None when
     T2CM is off or does not cover the call; nothing has been touched then. `xcm` is not deallocated.
@@ -2207,6 +2211,9 @@ def fused_tail_ln_cm(xcm, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None
     kt, nt = _tiles(wp.shape[-2]), _tiles(wp.shape[-1])
     block = _t2_block(kt, nt)
     gate, extra = wg is not None, _extra_bits(ex)
+    if stats is not None and (extra or int(xcm.shape[0]) != 1 or stats.layout != ttnn.ROW_MAJOR_LAYOUT
+                              or stats.dtype != ttnn.float32):
+        stats = None
     c_off = 0 if prev is None else int(prev[1])
     parts = lambda m: _t2cm_parts(wp, m, gate, extra, c_off // TILE)  # noqa: E731
     P = parts(T2CM_MIN_P or balance_split(_tiles(xcm.shape[2]) ** 2, grid[0] * grid[1])) or parts(1)
@@ -2214,19 +2221,20 @@ def fused_tail_ln_cm(xcm, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None
     key = ("t2cm", spec(xcm), spec(wp), spec(g), resid.dtype, spec(ln_w), spec(ln_b), tuple(grid),
            ckc, float(eps), _sigpoly(True), RNE, RES_RNE, T2_ABL, _t2_psig(), T2_DMABL, T2_GROW, T2_S1K, T2_SBIG, T2_SSTR, T2_ZW, tuple(block), P, gate,
            tuple(None if t is None else spec(t) for t in ex), c_off, _t2_mcast(kt, nt, gate, extra, grid, int(xcm.padded_shape[-1]) ** 2),
-           t2_mm_fid(kt, nt, gate), bool(rot), _t2_ln_blk(), bool(T2_LN_FAST), bool(T2_WOVERLAP), bool(T2_STAGE_DBL), int(T2_RD_GZ))
+           t2_mm_fid(kt, nt, gate), bool(rot), _t2_ln_blk(), bool(T2_LN_FAST), bool(T2_WOVERLAP), bool(T2_STAGE_DBL), int(T2_RD_GZ), stats is not None)
     entry = _CACHE.get(key)
     if entry is None:
         # x is only read for the channels before c_off, so with c_off 0 xcm stands in for it.
         entry = _CACHE[key] = _build_t2(xcm, ln_w, ln_b, wp, g, resid, grid, ckc, block,
                                         eps, wg=wg, moved=(xcm, c_off, P), ex=ex, rot=bool(rot),
-                                        ln_blk=_t2_ln_blk())
+                                        stats=stats, ln_blk=_t2_ln_blk())
     dev = xcm.device()
     a, addr = xcm.buffer_address(), lambda t, d: (t if t is not None else d).buffer_address()  # noqa: E731
     r_addrs = (a, a if prev is None else prev[0].buffer_address(), wp.buffer_address(), addr(wg, wp),
                ln_w.buffer_address(), ln_b.buffer_address(), addr(bp, wp), addr(bg, wp),
                g.buffer_address(), resid.buffer_address())
-    w_addrs = (g.buffer_address(), resid.buffer_address(), addr(mask, resid), addr(out, resid))
+    w_addrs = (g.buffer_address(), resid.buffer_address(), addr(mask, resid), addr(out, resid)) + (
+        (stats.buffer_address(),) if stats is not None else ())
     addrs = (r_addrs, w_addrs)
     mpd = MG.bound_mpd(entry, dev, addrs)
     if mpd is None:
@@ -2235,7 +2243,7 @@ def fused_tail_ln_cm(xcm, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None
         pks[1].common_runtime_args = list(w_addrs)
         mpd = MG.remember_bound_mpd(entry, dev, addrs, pd)
     ttnn.generic_op([xcm, wp, g, ln_w, ln_b, resid] + [t for t in (wg,) + ex if t is not None]
-                    + ([prev[0]] if prev is not None else []), mpd)
+                    + ([prev[0]] if prev is not None else []) + ([stats] if stats is not None else []), mpd)
     T2CM_STATS[0] += 1
     return resid if out is None else out
 
