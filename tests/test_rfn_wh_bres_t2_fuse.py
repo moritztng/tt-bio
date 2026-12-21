@@ -208,11 +208,17 @@ def test_pool_layout_and_runtime_args_abi():
         assert pl["p1_total"] <= pl["pool_size"]
         assert pl["rt_total"] <= pl["pool_size"]
         assert pl["p2_total"] <= pl["pool_size"]
+        assert pl["pool_size"] % F.BFP8_TILE_BYTES == 0
+        assert pl["pool_size"] % F.BF16_TILE_BYTES == 0
+        assert pl["pool_size"] % F.FP32_TILE_BYTES == 0
         assert pl["xc_need"] <= pl["p2_p"]
         assert pl["total_l1"] <= F.WH_L1_CAP_85
 
     rt = F.build_core_runtime_args(s_tiles=11, c_x_tiles=8, ncores=72, mb=2)
     assert len(rt) == 72
+    row_lens = {len(row) for row in rt}
+    assert len(row_lens) == 1, f"variable runtime arg lengths: {row_lens}"
+    target_len = next(iter(row_lens))
     covered_ch = set()
     covered_p2 = set()
     total_owned = 0
@@ -220,7 +226,9 @@ def test_pool_layout_and_runtime_args_abi():
         cid, ch0, ch_cnt, n_own, n_blk = row[:5]
         assert cid == c
         total_owned += n_own
-        assert len(row) == 5 + n_blk * 4
+        active_len = 5 + n_blk * 4
+        assert active_len <= target_len
+        assert all(v == 0 for v in row[active_len:])
         for ch in range(ch0, ch0 + ch_cnt):
             assert ch not in covered_ch
             covered_ch.add(ch)

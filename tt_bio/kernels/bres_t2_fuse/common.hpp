@@ -115,9 +115,10 @@ struct PoolLayout {
     static constexpr uint32_t p2_ln_off = align_up(p2_z_off + p2_z_sz, 32);
     static constexpr uint32_t p2_total = align_up(p2_ln_off + p2_ln_sz, 32);
 
-    static constexpr uint32_t pool_size =
+    static constexpr uint32_t pool_raw =
         (p1_total > rt_total ? (p1_total > p2_total ? p1_total : p2_total)
                              : (rt_total > p2_total ? rt_total : p2_total));
+    static constexpr uint32_t pool_size = ((pool_raw + 69632u - 1u) / 69632u) * 69632u;  // lcm(1088, 2048, 4096)
 };
 
 // Exact match to tt_bio/bres_t2_fuse.py:x_owner_map(mt, nt, ncores).

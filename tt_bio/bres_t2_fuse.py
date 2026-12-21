@@ -390,7 +390,9 @@ def pool_layout_bytes(
         ) + p2_ln
     )
 
-    pool_size = max(p1_total, rt_total, p2_total)
+    pool_lcm = 69_632  # lcm(1088, 2048, 4096) required by CircularBufferConfig
+    raw_pool = max(p1_total, rt_total, p2_total)
+    pool_size = ((raw_pool + pool_lcm - 1) // pool_lcm) * pool_lcm
     max_tiles = (sp * b_chunk + ncores - 1) // ncores
     x_buf = max_tiles * (c_x_tiles * TILE) * BFP8_TILE_BYTES
     fixed = BF16_TILE_BYTES + FP32_TILE_BYTES + 2 * mb * FP32_TILE_BYTES + 64  # scaler, eps, mean, tmp, 2x32B sync
@@ -425,6 +427,8 @@ def build_core_runtime_args(
     for core_id, _slot in owners.values():
         owned_counts[core_id] += 1
     p2_blocks = build_phase2_blocks(s_tiles, s_tiles, ncores, mb=mb)
+    max_blocks = max((len(blks) for blks in p2_blocks), default=0)
+    target_len = 5 + 4 * max_blocks
     args: list[list[int]] = []
     for c in range(ncores):
         first_ch, count_ch = ch_part[c]
@@ -432,6 +436,8 @@ def build_core_runtime_args(
         row = [c, first_ch, count_ch, owned_counts[c], len(blks)]
         for si, sj, row0, slot in blks:
             row.extend([si, sj, row0, slot])
+        if len(row) < target_len:
+            row.extend([0] * (target_len - len(row)))
         args.append(row)
     return args
 

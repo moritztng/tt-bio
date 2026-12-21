@@ -45,10 +45,13 @@ def test_bh_constants_and_opt_in_only() -> None:
 
 
 @pytest.mark.parametrize("ta", [False, True])
-@pytest.mark.parametrize("mb,expected", [(2, 785_472), (4, 1_089_600)])
+@pytest.mark.parametrize("mb,expected", [(2, 788_544), (4, 1_153_088)])
 def test_bh_256_b32_l1_budget(ta: bool, mb: int, expected: int) -> None:
     pl = f.pool_layout_bytes(8, 8, 12, mb=mb, transpose_a=ta, ncores=f.BH_NCORES, b_chunk=1)
     assert pl["total_l1"] == expected
+    assert pl["pool_size"] % f.BFP8_TILE_BYTES == 0
+    assert pl["pool_size"] % f.BF16_TILE_BYTES == 0
+    assert pl["pool_size"] % f.FP32_TILE_BYTES == 0
     assert pl["total_l1"] <= f.BH_L1_CAP_85
     assert pl["xc_need"] <= pl["p2_p"]
     ok, reason = f.eligible_shape(32, 256, 256, 384, ncores=f.BH_NCORES, mb=mb)
@@ -58,16 +61,19 @@ def test_bh_256_b32_l1_budget(ta: bool, mb: int, expected: int) -> None:
 def test_bh_256_b32_bchunk2_fits() -> None:
     pl = f.pool_layout_bytes(8, 8, 12, mb=2, transpose_a=False, ncores=f.BH_NCORES, b_chunk=2)
     assert pl["x_buf"] == 2 * 8 * 32 * f.BFP8_TILE_BYTES
-    assert pl["total_l1"] == 1_064_000
+    assert pl["total_l1"] == 1_067_072
     assert pl["total_l1"] <= f.BH_L1_CAP_85
 
 
 @pytest.mark.parametrize("ta", [False, True])
-@pytest.mark.parametrize("mb,expected", [(2, 785_472), (4, 1_089_600)])
+@pytest.mark.parametrize("mb,expected", [(2, 788_544), (4, 1_153_088)])
 def test_bh_128_b128_l1_budget(ta: bool, mb: int, expected: int) -> None:
     for b_chunk in (1, 2, 4, 6):
         pl = f.pool_layout_bytes(4, 8, 12, mb=mb, transpose_a=ta, ncores=f.BH_NCORES, b_chunk=b_chunk)
         assert pl["total_l1"] == expected
+        assert pl["pool_size"] % f.BFP8_TILE_BYTES == 0
+        assert pl["pool_size"] % f.BF16_TILE_BYTES == 0
+        assert pl["pool_size"] % f.FP32_TILE_BYTES == 0
         assert pl["total_l1"] <= f.BH_L1_CAP_85
         assert pl["xc_need"] <= pl["p2_p"]
     ok, reason = f.eligible_shape(128, 128, 256, 384, ncores=f.BH_NCORES, mb=mb)
@@ -99,6 +105,11 @@ def test_bh_owner_map_work_steal_and_runtime_args(st: int) -> None:
     assert len(rt) == f.BH_NCORES
     assert sum(row[2] for row in rt) == 256
     assert sum(row[3] for row in rt) == st * st
+    row_lens = {len(row) for row in rt}
+    assert len(row_lens) == 1, f"variable runtime arg lengths: {row_lens}"
+    target_len = next(iter(row_lens))
     for c, row in enumerate(rt):
         assert row[0] == c
-        assert len(row) == 5 + 4 * row[4]
+        active_len = 5 + 4 * row[4]
+        assert active_len <= target_len
+        assert all(v == 0 for v in row[active_len:])
