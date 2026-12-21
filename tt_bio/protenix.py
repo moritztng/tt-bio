@@ -2651,7 +2651,6 @@ class DiffusionModule(_KeyedWeights):
         place = (lambda b, reserve: b) if fits else _T.place_by_reserve
         fused_pack = None
         if (fits and not self._dit_bpad and len(self._dit) >= 2
-                and not _T.lever("no_dit_bias_fused")
                 and _T.dram_free() >= reserve + 3 * len(self._dit) * one):
             fused_pack = self._dit_bias_fused_pack()
         if fused_pack is not None:
