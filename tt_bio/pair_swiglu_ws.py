@@ -368,7 +368,8 @@ def _build(x, w12, w3, out, device, mt, kt, nh, ct, fidelity, defines, silu_poly
                                    compile_time_args=wct, runtime_args=wr,
                                    common_runtime_args=[0, 0] + ([0] if stats is not None else []) + ([] if pb is None else [0] * len(pb[1])),
                                    defines=wdef, config=ttnn.WriterConfigDescriptor())
-    ccfg = ttnn.ComputeConfigDescriptor(math_fidelity=fidelity, fp32_dest_acc_en=True)
+    ccfg = ttnn.ComputeConfigDescriptor(math_fidelity=fidelity, fp32_dest_acc_en=True,
+                                        bfp8_pack_precise=("WS_Z8", "1") in defines)
     if res32 and not nocopy:   # the float32 residual straight to dest: through srcA it would lose 13 mantissa bits
         modes = [ttnn.UnpackToDestMode.Default] * _NUM_CBS
         modes[RES_CB] = ttnn.UnpackToDestMode.UnpackToDestFp32
