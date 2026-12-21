@@ -437,9 +437,10 @@ def pair_trans_pb(
     mt = 1
     pb_out = None
     pb_args = None
+    act8 = int(ACT8 if act8 is None else act8)
     pb_fold = int(PB_FOLD) if pb is not None else 0
     if pb is not None:
-        if kt != 4 or z.dtype != ttnn.bfloat16:
+        if kt != 4 or z.dtype != ttnn.bfloat16 or w12.dtype != ttnn.bfloat16 or act8 != 0:
             STATS[2] += 1
             return None
         if len(pb) == 2:
@@ -472,7 +473,6 @@ def pair_trans_pb(
     mm2x2_fc3 = int(MM2X2_FC3 if mm2x2_fc3 is None else mm2x2_fc3)
     ln1p = int(LN1P if ln1p is None else ln1p)
     sq_bf16 = int(SQ_BF16 if sq_bf16 is None else sq_bf16)
-    act8 = int(ACT8 if act8 is None else act8)
     inter_bf16_i = int(INTER_BF16 if inter_bf16 is None else inter_bf16)
     req_all_bf16 = ALL_BF16 if all_bf16 is None else all_bf16
     all_bf16 = int(req_all_bf16) if (
