@@ -627,7 +627,8 @@ class AttentionPairBias(Module):
     def _out(self, ctx, g_pad, s, gres=None):
         """Gate + out_proj in the padded head layout, then project back to d_model; times the s gate."""
         self.gres_hit = False
-        if (gres is not None and not is_wormhole() and lever("dit_gres_ingate") and lever("dit_gres_96")
+        if (gres is not None and not is_wormhole() and lever("dit_gres_ingate")
+                and (lever("dit_gres_10x12") or lever("dit_gres_96"))
                 and ctx.dtype == ttnn.bfloat16 and g_pad.dtype == ttnn.bfloat16):
             out_mc = gres[2] if len(gres) > 2 else None
             out = dit_gres_mm(ctx, self.out_w_padded, gres[1], gres[0], self.compute_kernel_config, True,
@@ -715,7 +716,8 @@ class ConditionedTransitionBlock(Module):
             if w2 is not None:
                 out_mc = gres[2] if len(gres) > 2 else None
                 g_arg = tuple(gres[1]) if isinstance(gres[1], _ColWin) else gres[1]
-                out = _dit_mcast.fc12g_b2a_8x12(
+                _fc_fn = _dit_mcast.fc12g_b2a_10x12 if lever("dit_fc12g_b2a_120") else _dit_mcast.fc12g_b2a_8x12
+                out = _fc_fn(
                     x, w2, self.out_w, g_arg, gres[0], ck,
                     memory_config=out_mc,
                     exact_partials=not lever("dit_fc12g_f32"),
@@ -723,6 +725,15 @@ class ConditionedTransitionBlock(Module):
                     sig_gate=isinstance(gres[1], _SigColWin),
                     sig_bf16=isinstance(gres[1], _SigBf16ColWin),
                     two_prod=True)
+                if out is None and _fc_fn is _dit_mcast.fc12g_b2a_10x12:
+                    out = _dit_mcast.fc12g_b2a_8x12(
+                        x, w2, self.out_w, g_arg, gres[0], ck,
+                        memory_config=out_mc,
+                        exact_partials=not lever("dit_fc12g_f32"),
+                        mul_fpu=lever("dit_fc12g_fpu"),
+                        sig_gate=isinstance(gres[1], _SigColWin),
+                        sig_bf16=isinstance(gres[1], _SigBf16ColWin),
+                        two_prod=True)
                 if out is not None:
                     ttnn.deallocate(x)
                     self.gres_hit = True
@@ -3777,6 +3788,9 @@ class StructureHead(TorchWrapper):
             if use_edm_fused:
                 coords = self._sample_edm_device_fused(B, Na, ref_mask_b, steps, seeds,
                                                        persist_slot=pers if use_persist else None)
+                if use_persist and pers is not None and pers.get("edm") is not None and self._persist_caches_ready():
+                    self._persist = pers
+                    kept = True
             elif use_edm_dev:
                 coords = self._sample_edm_device(B, Na, ref_mask_b, steps, seeds,
                                                  persist_slot=pers if use_persist else None)
