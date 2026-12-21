@@ -1123,8 +1123,7 @@ def _t2_pace(kt, nt, x, g, moved, psig=0):
             aw if T2_WPACE is None else int(T2_WPACE))
 
 
-def _t2_ln_batch_on(kt, nt, Mb, gate, fold, moved, extra, stats, room, psig=0, batch=1, check_room=True,
-                    retile=None):
+def _t2_ln_batch_on(kt, nt, Mb, gate, fold, moved, extra, stats, room, psig=0, batch=1, check_room=True):
     """Whether plain T2 uses stage-major batched LayerNorm across Mb rows (4-tile DST acquires, bit-exact)."""
     if gate or fold or moved is not None or extra or stats is not None:
         return False
@@ -1138,15 +1137,8 @@ def _t2_ln_batch_on(kt, nt, Mb, gate, fold, moved, extra, stats, room, psig=0, b
     if is_wormhole():
         if (kt, nt) != (8, 12) or (batch < 2 and not (T2_LN_FUSED is not False and _lever("trimul_ln_fused"))):
             return False
-    else:
-        if kt > 4 and not ((kt, nt) == (8, 12) and _lever("trimul_ln_fused")):
-            return False
-        # On Blackhole trimul_t2pk with the BH_T2_LEVERS stack, ln_batch=True regresses on smaller
-        # tile grids (256x32 retile=8: +1.82%, 128x128 retile=4: +6.71%) while ln_batch=False wins
-        # on both (-6.81% / -6.25%); at 512x4 (retile=16), ln_batch=True wins (-6.06% / -5.69%).
-        if (retile is not None and retile <= 8 and (kt, nt) == (8, 12)
-                and (_lever("t2_ln_nogb") or _lever("t2_pk_mb4") or _lever("t2_rt_alias"))):
-            return False
+    elif kt > 4 and not ((kt, nt) == (8, 12) and _lever("trimul_ln_fused")):
+        return False
     if not check_room:
         return True
     extra_tiles = (6 + 4 * kt) * (Mb - 1) + ((2 if psig == 1 else 1) * Mb * nt if psig else 0)
@@ -1209,9 +1201,27 @@ def _t2_wh_z8_lever(name: str, resid, forced: int = 0) -> bool:
     return not _tt().is_wormhole() or resid.dtype == ttnn.bfloat8_b
 
 
+def _t2_bh_retile_ok(retile, forced=0) -> bool:
+    """Whether BH default `BH_T2_LEVERS` shape gate allows `retile` (`S // 32`).
+
+    Explicit bench knobs (`forced`), Wormhole, and callers without a known 4D tile grid bypass this gate.
+    On Blackhole, `BH_T2_LEVERS` is gated to `retile > 8` (`S > 256`, i.e., `352 b4` / `512 b4`) because
+    clean `qb2:0` ABBA (`AICLK 1231..1275 MHz`) failed the `>= 1.0%` bar on `256 b32` (`+0.27%` raw,
+    `-0.22% @1350`) and `128 b128` (`+1.02%` raw, `-0.45% @1350`), while winning on `512 b4` (`+1.84%` raw,
+    `+1.32% @1350`; `v4` `+2.56% @1350`) and `352 b4` (`+0.60%` normal / `+1.86%` fast `@1275 MHz`).
+    """
+    if forced or _tt().is_wormhole() or retile is None:
+        return True
+    return int(retile) > 8
+
+
 def t2_nogb_enabled(resid) -> bool:
     """Whether `t2_ln_nogb` activates for residual `resid`."""
-    return _t2_wh_z8_lever("t2_ln_nogb", resid, T2_LN_NO_GB)
+    if not _t2_wh_z8_lever("t2_ln_nogb", resid, T2_LN_NO_GB):
+        return False
+    shp = getattr(resid, "shape", None)
+    retile = (int(shp[2]) // TILE) if (shp is not None and len(shp) == 4) else None
+    return _t2_bh_retile_ok(retile, forced=T2_LN_NO_GB)
 
 
 def t2_host_weights(wp, ln_w):
@@ -1756,8 +1766,10 @@ def fused_tail_ln(x, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None, mov
     retile = None
     retile_in = T2PK_IN
     retile_batch = _t2_wh_z8_lever("t2_retile_batch", resid, T2_RETILE_BATCH)
-    rt_alias = bool(T2_RT_ALIAS or _lever("t2_rt_alias"))
-    drop_var = bool(T2_DROP_VAR or _lever("t2_rt_alias"))
+    pk_retile = (int(xcm.shape[2]) // TILE) if (xcm is not None and len(xcm.shape) == 4) else None
+    bh_t2_ok = _t2_bh_retile_ok(pk_retile)
+    rt_alias = bool(T2_RT_ALIAS or (_lever("t2_rt_alias") and bh_t2_ok))
+    drop_var = bool(T2_DROP_VAR or (_lever("t2_rt_alias") and bh_t2_ok))
     no_gb = bool(no_gb) and wg is None and moved is None and copy is None
     psig = _t2_psig(wg is not None, False, copy is not None, 0)
     if xcm is not None:
@@ -1782,11 +1794,11 @@ def fused_tail_ln(x, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None, mov
         pk_limit = int(0.91 * TT._l1_bank_bytes()) if all_dram else _cb_room(TT)
         if T2PK_MB is not None:
             mbs = (T2PK_MB,)
-        elif _lever("t2_pk_mb4") and block[0] < 4:
+        elif _lever("t2_pk_mb4") and bh_t2_ok and block[0] < 4:
             mbs = (4, block[0]) if block[0] >= 2 else (4,)
         else:
             mbs = (block[0],) if block[0] >= 2 else ()
-        ins = (1,) if (T2PK_IN == 1 or _lever("t2_pk_in1")) else (T2PK_IN, 1)
+        ins = (1,) if (T2PK_IN == 1 or (_lever("t2_pk_in1") and bh_t2_ok)) else (T2PK_IN, 1)
         picked = None
         for mb in mbs:
             if TILE % mb or (mb * nt) % 4:
@@ -1833,7 +1845,7 @@ def fused_tail_ln(x, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None, mov
         # does not silently fall back to ln_batch=False.
         exact_pk_room = bool(no_gb or rt_alias or drop_var)
         ln_batch = _t2_ln_batch_on(kt, nt, block[0], wg is not None, fold, moved, 0, stats, pk_limit,
-                                   psig=psig, batch=batch, check_room=not exact_pk_room, retile=retile)
+                                   psig=psig, batch=batch, check_room=not exact_pk_room)
         ln_fused_cand = _t2_ln_fused(ln_batch, retile, wg is not None, fold, moved, 0, stats)
         if no_gb:
             ln_fused_cand &= ~2
@@ -1992,20 +2004,21 @@ def t2pk_preflight(xcm, x, kt, nt, grid, g, resid, wg=None, moved=None, copy=Non
     if why is None:
         TT = _tt()
         block = _t2_block(kt, nt)
+        bh_t2_ok = _t2_bh_retile_ok(retile)
         if T2PK_MB is not None:
             mbs = (T2PK_MB,)
-        elif _lever("t2_pk_mb4") and block is not None and block[0] < 4:
+        elif _lever("t2_pk_mb4") and bh_t2_ok and block is not None and block[0] < 4:
             mbs = (4, block[0]) if block[0] >= 2 else (4,)
         else:
             mbs = (block[0],) if (block is not None and block[0] >= 2) else ()
-        ins = (1,) if (T2PK_IN == 1 or _lever("t2_pk_in1")) else (T2PK_IN, 1)
+        ins = (1,) if (T2PK_IN == 1 or (_lever("t2_pk_in1") and bh_t2_ok)) else (T2PK_IN, 1)
         psig = _t2_psig(wg is not None, False, copy is not None, 0)
         all_dram = (g.memory_config() == ttnn.DRAM_MEMORY_CONFIG and resid.memory_config() == ttnn.DRAM_MEMORY_CONFIG)
         cap = int((0.91 if all_dram else 0.85) * TT._l1_bank_bytes())
         if not any(TILE % mb == 0 and (mb * nt) % 4 == 0
                    and _t2pk_cb_bytes(kt, nt, mb, x.dtype, g.dtype, resid.dtype,
                                       psig=psig, ln_batch=False, stats=False, pk_in=rin, no_gb=no_gb,
-                                      rt_alias=bool(T2_RT_ALIAS or _lever("t2_rt_alias"))) <= cap
+                                      rt_alias=bool(T2_RT_ALIAS or (_lever("t2_rt_alias") and bh_t2_ok))) <= cap
                    for mb in mbs for rin in ins):
             why = "l1"
     if why is not None and record:

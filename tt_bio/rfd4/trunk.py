@@ -1904,8 +1904,9 @@ BH_T1_LEVERS = frozenset({"t1_ln_nogb", "trimul_t1_xn8", "trimul_t1_wpair", "tri
 BH_PAIR_WS_LEVERS = frozenset({"pair_block_lofi_h2"})
 #: Blackhole `trimul_t2pk` promotion (rfn-bh-t2 / rfn-bh-t2-promote, state/rfn/BH-T2-PROMOTE.md): `t2_ln_nogb`,
 #: `t2_pk_mb4`, `t2_rt_alias`, `t2_pk_in1`. `t2_retile_batch` stays Wormhole-only (hurt BH 512 b4: 5.2195 vs
-#: 4.9689 ms), and `trimul_tail._t2_ln_batch_on` shape-scopes `ln_batch` off when `retile <= 8` on BH `(8, 12)`
-#: so `256x32` and `128x128` run `m4_pk1_lnb0_nogb_alias` while `512x4` runs `m4_pk1_lnb1_alias`.
+#: 4.9689 ms). `trimul_tail._t2_bh_retile_ok` gates all four levers to `retile > 8` (`S > 256`, i.e., `352 b4`
+#: and `512 b4`) on Blackhole because clean `qb2:0` ABBA (`AICLK 1231..1275 MHz`) failed `>= 1.0%` on `256 b32`
+#: (`-0.22% @1350`) and `128 b128` (`-0.45% @1350`), leaving `retile <= 8` on the exact `OLD_56` path.
 BH_T2_LEVERS = frozenset({"t2_ln_nogb", "t2_pk_mb4", "t2_rt_alias", "t2_pk_in1"})
 BH_NORMAL_LEVERS = NORMAL_LEVERS | BH_PROMOTE_LEVERS | BH_T1_LEVERS | BH_PAIR_WS_LEVERS | BH_T2_LEVERS
 BH_FAST_LEVERS = BH_NORMAL_LEVERS
