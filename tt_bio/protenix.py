@@ -5493,6 +5493,113 @@ class Trunk(_KeyedWeights):
                     pm_pad=pm_pad, at_pad=at_pad, nt=nt, tslot=tslot,
                     te_at=[self._host_cast(t.unsqueeze(0)) for t in te_at], ms=ms)
 
+    PF_TRACE = False
+    PF_TRACE_NOCLONE = False
+
+    def _pairformer_traced(self, s, z, pair_mask, attn_mask, *, same_masks=False, allow_noclone=False):
+        from .tenstorrent import TraceScratch, device_generation, dram_rise, is_wormhole, trace_region_size
+        wh_ok = os.environ.get("TT_BIO_PTX_PF_TRACE_WH", "0") == "1"
+        if (is_wormhole() and not wh_ok) or trace_region_size() <= 0 or ops.taping():
+            return self.PF(s, z, pair_mask, attn_mask, attn_mask)
+        dev = s.device()
+        gen = device_generation()
+        chunk = int(os.environ.get("TT_BIO_PTX_PF_TRACE_CHUNK", "0") or 0)
+        n_blk = len(self.PF.blocks)
+        spans = ([(0, n_blk)] if (chunk <= 0 or chunk >= n_blk)
+                 else [(a, min(a + chunk, n_blk)) for a in range(0, n_blk, chunk)])
+        key = (gen, tuple(s.shape), s.dtype, tuple(z.shape), z.dtype,
+               pair_mask is not None, attn_mask is not None, tuple(spans))
+        traces = self.__dict__.setdefault("_pf_traces", {})
+        failed = self.__dict__.setdefault("_pf_trace_failed", set())
+        if key in failed:
+            return self.PF(s, z, pair_mask, attn_mask, attn_mask)
+        noclone = bool(getattr(self, "PF_TRACE_NOCLONE", False) or os.environ.get("TT_BIO_PTX_PF_TRACE_NOCLONE", "0") == "1")
+        tr = traces.get(key)
+        if tr is not None:
+            for ci in range(len(spans)):
+                st = tr["spans"][ci]
+                ttnn.copy(s, st["s"])
+                ttnn.copy(z, st["z"])
+                if not same_masks or ci > 0:
+                    if pair_mask is not None:
+                        ttnn.copy(pair_mask, st["pm"])
+                    if attn_mask is not None:
+                        ttnn.copy(attn_mask, st["am"])
+                ttnn.execute_trace(dev, st["tid"], cq_id=0, blocking=False)
+                s, z = st["out"]
+            if noclone and allow_noclone:
+                self._pf_borrowed = (s, z)
+                return s, z
+            return ttnn.clone(s), ttnn.clone(z)
+        warm = self.__dict__.setdefault("_pf_trace_warm", {})
+        warm[key] = warm.get(key, 0) + 1
+        if warm[key] < 2:
+            return self.PF(s, z, pair_mask, attn_mask, attn_mask)
+        try:
+            from . import tenstorrent as TT
+
+            def _run_span(a, b, s_, z_, pm_, am_):
+                if a == 0 and b == n_blk:
+                    return self.PF(s_, z_, pm_, am_, am_)
+                _cast_z8 = (TT.lever("of3_pair_bfp8z") and TT.lever("pair_bfp8z")
+                            and z_.dtype == ttnn.bfloat16 and int(z_.shape[-1]) in (128, 512)
+                            and int(z_.shape[-2]) % 32 == 0)
+                if _cast_z8:
+                    z8 = ttnn.typecast(z_, ttnn.bfloat8_b)
+                    ttnn.deallocate(z_)
+                    z_ = z8
+                for i in range(a, b):
+                    if i in self.PF.adapters:
+                        z_ = self.PF._adapt(z_, i)
+                    s_, z_ = self.PF.blocks[i](s_, z_, pm_, am_, am_, None, None, None)
+                if _cast_z8 and z_.dtype == ttnn.bfloat8_b:
+                    z16 = ttnn.typecast(z_, ttnn.bfloat16)
+                    ttnn.deallocate(z_)
+                    z_ = z16
+                return s_, z_
+
+            scratch = self.__dict__.get("_pf_trace_scratch")
+            if scratch is None or scratch.dev is not dev:
+                scratch = self._pf_trace_scratch = TraceScratch(dev)
+            span_entries = []
+            s_cur, z_cur = s, z
+            max_rise = 0
+            for (a, b) in spans:
+                s_buf = ttnn.clone(s_cur)
+                z_buf = ttnn.clone(z_cur)
+                pm_buf = ttnn.clone(pair_mask) if pair_mask is not None else None
+                am_buf = ttnn.clone(attn_mask) if attn_mask is not None else None
+
+                def _probe(a=a, b=b, sb=s_buf, zb=z_buf, pb=pm_buf, ab=am_buf):
+                    return _run_span(a, b, ttnn.clone(sb), ttnn.clone(zb), pb, ab)
+
+                ttnn.synchronize_device(dev)
+                out_p, rise = dram_rise(dev, _probe)
+                max_rise = max(max_rise, rise)
+                span_entries.append(dict(a=a, b=b, s=s_buf, z=z_buf, pm=pm_buf, am=am_buf))
+                s_cur, z_cur = out_p
+            need = max_rise + max_rise // 4 + scratch.CHUNK
+            if len(spans) > 1:
+                ttnn.synchronize_device(dev)
+            held = [{} for _ in spans]
+            runs = []
+            for ci, e in enumerate(span_entries):
+                def _cap(ci=ci, e=e):
+                    held[ci]["out"] = _run_span(e["a"], e["b"], ttnn.clone(e["s"]), ttnn.clone(e["z"]), e["pm"], e["am"])
+                runs.append(_cap)
+            tids = scratch.capture(need, max(need, 6 * need // 4), runs, settle=lambda: None)
+            if tids is None:
+                raise RuntimeError(f"no DRAM hole of {need >> 20} MiB for ptx_pf_trace")
+            saved = [dict(tid=tids[ci], s=e["s"], z=e["z"], pm=e["pm"], am=e["am"], out=held[ci]["out"])
+                     for ci, e in enumerate(span_entries)]
+            traces[key] = dict(spans=saved)
+            print(f"[ptx_pf_trace] captured {len(spans)} span(s) {spans} rise={max_rise>>20}MiB need={need>>20}MiB", flush=True)
+            return s_cur, z_cur
+        except Exception as exc:
+            print(f"[ptx_pf_trace] capture refused ({type(exc).__name__}): {str(exc).splitlines()[0][:220]}", flush=True)
+            failed.add(key)
+            return self.PF(s, z, pair_mask, attn_mask, attn_mask)
+
     def __call__(self, feat, s_inputs, relp, token_bonds, progress_fn=None, n_cycles=None, host=None,
                  msa_sample=None, keep_padded=False):
         """feat: dict with template_* / msa / has_deletion / deletion_value / asym_id (host
@@ -5586,7 +5693,14 @@ class Trunk(_KeyedWeights):
         # Both are read once per cycle and never written, so past 1 GiB they wait on the host.
         z_init, tpl_a = host_park(z_init), host_park(tpl_a)
 
+        self.__dict__.pop("_pf_borrowed", None)
+        use_c0_id = (os.environ.get("TT_BIO_PTX_CYCLE0_ZERO", "0") == "1") and not ops.taping()
+
         def start():
+            # Cycle 0's inputs are mathematically all-zero (z3 = 0, s = 0).
+            # Returning None lets cycle() apply the exact LayerNorm(0, w, b) == b identity.
+            if use_c0_id:
+                return None
             # Cycle 0's inputs, rebuilt from z_init and s_init whenever the trunk (re)starts.
             zi = host_unpark(z_init)
             z3 = ttnn.reshape(ttnn.mul(zi, 0.0), (1, N, N, self.C_Z))
@@ -5598,31 +5712,49 @@ class Trunk(_KeyedWeights):
             # Unpacked and cleared, so the cycle's input pair dies at its first rebind exactly as
             # it did inline. `rows` marks a cycle's own row draw, freed with its mask once the
             # MSA module has read it.
-            z3, s = carry
-            carry.clear()
-            # The previous pair, its norm, zc and an unparked z_init are each a whole pair tensor
-            # (2 GiB in bf16 at 2048 tokens, C_Z 256), and zc used to live to the end of the cycle:
-            # the add held four of them and --fast died on the fourth on a 12 GiB Wormhole chip.
-            # The old pair goes once it is normed, so the projection lands in the block it leaves:
-            # held across it, 1920 tokens with a 16,384-row MSA was refused zc on Wormhole, 157.3 MiB
-            # a bank against a 156.8 MiB largest block with 546 free. zc and the upload go right
-            # after the add. Still `ttnn.add`: `add_` into the upload saves one more pair but moved
-            # exact's l2048 digest on Blackhole.
             free = not ops.taping()
-            zn = self._ln(z3, "layernorm_z_cycle.weight", "layernorm_z_cycle.bias")
-            if free:
-                ttnn.deallocate(z3)
-            zc = self._lin(zn, "linear_no_bias_z_cycle.weight")
-            if free:
-                ttnn.deallocate(zn)
-            del zn
-            zi = host_unpark(z_init)
-            z3 = ttnn.add(ttnn.reshape(zi, (1, N, N, self.C_Z)), zc)
-            if zi is not z_init:
-                ttnn.deallocate(zi)
-            if free:
-                ttnn.deallocate(zc)
-            del zc
+            _pf_b = self.__dict__.pop("_pf_borrowed", None)
+            c0_zero = (carry is None)
+            if c0_zero:
+                bz = self._w.get("layernorm_z_cycle.bias")
+                if bz is not None and bool(torch.count_nonzero(bz).item()):
+                    zc0 = F.linear(bz.float(), self._w["linear_no_bias_z_cycle.weight"].float())
+                    zc0_tt = self._up(zc0.reshape(1, 1, 1, self.C_Z))
+                else:
+                    zc0_tt = None
+                zi = host_unpark(z_init)
+                zi4 = ttnn.reshape(zi, (1, N, N, self.C_Z))
+                z3 = ttnn.add(zi4, zc0_tt) if zc0_tt is not None else ttnn.clone(zi4)
+                if zc0_tt is not None and free:
+                    ttnn.deallocate(zc0_tt)
+                if zi is not z_init:
+                    ttnn.deallocate(zi)
+                s = None
+            else:
+                z3, s = carry
+                carry.clear()
+                # The previous pair, its norm, zc and an unparked z_init are each a whole pair tensor
+                # (2 GiB in bf16 at 2048 tokens, C_Z 256), and zc used to live to the end of the cycle:
+                # the add held four of them and --fast died on the fourth on a 12 GiB Wormhole chip.
+                # The old pair goes once it is normed, so the projection lands in the block it leaves:
+                # held across it, 1920 tokens with a 16,384-row MSA was refused zc on Wormhole, 157.3 MiB
+                # a bank against a 156.8 MiB largest block with 546 free. zc and the upload go right
+                # after the add. Still `ttnn.add`: `add_` into the upload saves one more pair but moved
+                # exact's l2048 digest on Blackhole.
+                zn = self._ln(z3, "layernorm_z_cycle.weight", "layernorm_z_cycle.bias")
+                if free and (_pf_b is None or z3 is not _pf_b[1]):
+                    ttnn.deallocate(z3)
+                zc = self._lin(zn, "linear_no_bias_z_cycle.weight")
+                if free:
+                    ttnn.deallocate(zn)
+                del zn
+                zi = host_unpark(z_init)
+                z3 = ttnn.add(ttnn.reshape(zi, (1, N, N, self.C_Z)), zc)
+                if zi is not z_init:
+                    ttnn.deallocate(zi)
+                if free:
+                    ttnn.deallocate(zc)
+                del zc
             if nse_d is not None:
                 z3 = ttnn.add(z3, self._noisy_structure(z3, nse_d))
             # Gate on BOTH the feature's template slots and the checkpoint's own template
@@ -5646,9 +5778,25 @@ class Trunk(_KeyedWeights):
                     ttnn.deallocate(m_feat)
                 ttnn.deallocate(rows[0])
                 del m_feat, rows
-            sc = self._lin(self._ln(s, "layernorm_s.weight", "layernorm_s.bias"), "linear_no_bias_s.weight")
-            s = ttnn.add(s_init, sc, dtype=ttnn.float32)
-            s, z3 = self.PF(ttnn.reshape(s, (1, N, self.C_S)), z3, pmask_tt, attn_tt, attn_tt)
+            if c0_zero:
+                bs = self._w.get("layernorm_s.bias")
+                if bs is not None and bool(torch.count_nonzero(bs).item()):
+                    sc0 = F.linear(bs.float(), self._w["linear_no_bias_s.weight"].float())
+                    sc0_tt = self._up(sc0.reshape(1, self.C_S))
+                    s = ttnn.add(s_init, sc0_tt, dtype=ttnn.float32)
+                    if free:
+                        ttnn.deallocate(sc0_tt)
+                else:
+                    s = ttnn.clone(s_init, dtype=ttnn.float32)
+            else:
+                sc = self._lin(self._ln(s, "layernorm_s.weight", "layernorm_s.bias"), "linear_no_bias_s.weight")
+                s = ttnn.add(s_init, sc, dtype=ttnn.float32)
+            if (getattr(self, "PF_TRACE", False) or os.environ.get("TT_BIO_PTX_PF_TRACE", "0") == "1") and not ops.taping():
+                s, z3 = self._pairformer_traced(
+                    ttnn.reshape(s, (1, N, self.C_S)), z3, pmask_tt, attn_tt,
+                    same_masks=(cyc > 0), allow_noclone=(cyc < n_cycles - 1))
+            else:
+                s, z3 = self.PF(ttnn.reshape(s, (1, N, self.C_S)), z3, pmask_tt, attn_tt, attn_tt)
             s = ttnn.reshape(s, (N, self.C_S))
             # The one region cycle 0's MSA taps did not cover: the s update and the trunk-level
             # Pairformer. Cheap to tap every cycle -- z3 is ~62 MB here, not m_feat's ~0.7 GiB --
