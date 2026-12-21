@@ -2882,6 +2882,7 @@ def t1_host_weights(g_in_t, p_in_t, g_out_t, ln_w=None):
 def t1_fold_bias(ln_b, p_in_t, g_in_t, g_out_t):
     """Pre-broadcast bf16 folded bias tiles [1, 1, 32, (2*QN + NG)*32] for T1_LN_FOLD_BIAS:
     bp = wpT @ ln_b (col-bcast for W^T @ xn^T), bg = wgT @ ln_b (col-bcast), bgo = ln_b @ wgo (row-bcast)."""
+    import torch
     b64 = ln_b.detach().double()
     bp = (b64 @ p_in_t.detach().double()).float()
     bg = (b64 @ g_in_t.detach().double()).float()
