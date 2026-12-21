@@ -36,6 +36,9 @@ constexpr uint32_t ABL = get_compile_time_arg_val(3);
 #ifndef HM
 #define HM 0   // triatt_ln.BIAS_HEADS: the bias tile (this group's tile runtime arg 3) leaves transposed, h rows x j
 #endif
+#ifndef HB8
+#define HB8 0  // triatt_ln.BIAS_B8: c_4 is bfloat8_b so HM bias packs directly to bfp8
+#endif
 #ifndef LNS
 #define LNS 0  // triatt_ln.LN_SHARE: G; this core norms rows i % G == runtime arg 2 and takes the others' xn in c_5
 #endif
@@ -104,7 +107,9 @@ ALWI void project(uint32_t a_cb, uint32_t n0, uint32_t nq, uint32_t bi, uint32_t
     if constexpr (NQ) pack_reconfig_data_format(cb);
     for (uint32_t i = 0; i < W; ++i) {
         if (HM && i == b) {
+            if constexpr (HB8) pack_reconfig_data_format(bias_cb);
             pack_tile<true>(i, bias_cb, 0);
+            if constexpr (HB8) pack_reconfig_data_format(cb);
         } else {
             pack_tile<true>(i, cb, at + i);
         }
