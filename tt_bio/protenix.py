@@ -591,7 +591,17 @@ MOL1_WH = MOL1_T1 | DIT_MM_WH | TRIATT_Q10_WH | X8_WH | BRES_NORMAL | T1_PSIG | 
 # seed 103 off its interface on Wormhole, and ws_ln, trimul_sig6 and dit_mod16 bought nothing on Wormhole, so Mol-1
 # takes none of it. Times and the accuracy grade: state/mol1/evidence/fast/ROOT.md and state/pvd-wh-mol1.md.
 MOL1_WH_FAST = MOL1_BH_512 | GIN_W8_FAST | OPM_B8CFG_FAST | MOL1_WH_T2_FAST
-MOL1_BH_FAST = FAST_LEVERS
+# Blackhole --fast adds the shared trunk pack graded on Galaxy .33 (ttnn 0.68.0, _ttnn.so md5 1038d032,
+# kernel_ierisc.ld:88 24*1024; 44 paired folds/set, seed 101 + 3 warm, 160 W):
+# S11 PASS (DockQ -0.0060 [-0.0134, +0.0008], CA-lDDT -0.0005, TM -0.0038, pLDDT +0.0004, worst -0.002,
+# docking 32/44 vs 32/44, reproducible subset 2/11 median 0.202 A vs 0.60 A bar);
+# S512 PASS (DockQ +0.0257 [+0.0015, +0.0629], CA-lDDT +0.0010, TM +0.0071, pLDDT -0.0005, worst -0.017,
+# docking 32/44 vs 31/44, most-reproducible <=1.2 A 3/11 median 0.226 A).
+# trimul_t1_wstream stays --fast-only (failed S512 normal on TM CI [-0.0176, -0.0014]).
+# Evidence: state/bxf/MOL1-TRUNK-PACK.md.
+MOL1_BH_FAST = FAST_LEVERS | frozenset({
+    "trimul_t1_wstream", "ws_hsplit_wmc", "triatt_tail_pg", "triatt_stream",
+    "ws_lofi", "trimul_t1_lofi", "trimul_bres_lofi", "trimul_t2_lofi"})
 from .eltwise_fusion import scale_add, norm_residual, gated_add
 
 
