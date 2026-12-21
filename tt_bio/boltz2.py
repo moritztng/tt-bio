@@ -158,6 +158,15 @@ LEVERS_FAST = frozenset({"acc_off", "transition_b8", "opm_b8",
 #   S512 fast:  PASS, dockq -0.0006, lddt_ca -0.0005, plddt +0.0004, iptm +0.0084, top pose 1.255 A (floor 2.217 A)
 #   S512 norm:  PASS, dockq +0.0078, lddt_ca +0.0006, plddt +0.0016, iptm +0.0167, top pose 1.562 A (floor 1.993 A)
 # cdk2x2_512 traced (AICLK 1000 MHz): MEGA fast 12.706 -> 10.772 s (-1.816 s); bit-exact triatt_tail_wh_noc -0.085 s.
+# pair_ln + pair_ln_hm + apb_qkvf_bf16 (2026-12-21, WH normal + fast):
+#   Timing (.110, 1000 MHz): N w13_med -0.075 s (quad -0.1535 s); F w13_med -0.038 s (quad -0.065 s).
+#   44-fold WH grades (0 failed, 0 hangs, docking 24/44 both arms on all 4 panels):
+#     S11 normal (norm_sub):  PASS, dockq +0.0016 [-0.0095, +0.0119], lddt_ca -0.0003, plddt +0.0007, pose 0.917 A (floor 1.578 A)
+#     S512 normal (norm_sub): PASS, dockq -0.0008 [-0.0042, +0.0023], lddt_ca -0.0002, plddt +0.0016, iptm +0.0284, pose 1.310 A (floor 1.993 A)
+#     S11 fast (fast_pln):    PASS, dockq -0.0053 [-0.0155, +0.0019], lddt_ca -0.0007, plddt +0.0005, iptm +0.0054, pose 1.224 A (floor 1.339 A)
+#     S512 fast (fast_pln):   PASS, dockq +0.0046 [-0.0020, +0.0137], lddt_ca -0.0011, plddt +0.0007, iptm +0.0057, pose 1.356 A (floor 2.217 A)
+#   dit_hifi2 is NOT in WH defaults: it hangs on WH S11 (9HL2 s102, 9TH6 s101, 9TY2 s102, 9W89 s102) in forward_traced.
+#   dit_adaln_m5 is NOT in WH defaults: bit-exact on WH normal (-0.032 s med) but flat/slower on --fast (+0.085 s).
 WH_LEVERS_NORMAL = LEVERS_NORMAL | {"atom_l1", "trimul_bres", "triatt_tail", "triatt_k1", "triatt_ln", "apb_ln",
                                     "adaln_mod", "transition_ws",
                                     "ws_resid", "trimul_sig6", "trimul_t2", "trimul_t1", "triatt_ln_b8",
@@ -172,7 +181,7 @@ WH_LEVERS_NORMAL = LEVERS_NORMAL | {"atom_l1", "trimul_bres", "triatt_tail", "tr
                                     "triatt_tail_t_pipe", "triatt_tail_bias", "triatt_head_groups", "dit_fc123g",
                                     "atom_dit_fuse", "opm_fused", "dit_gres", "dit_gres_m2", "dit_gres_n3",
                                     "dit_act_l1_tok", "dit_cond_l1_b1", "dit_fc12g_b2a_96", "pair_trans_pb",
-                                    "triatt_tail_wh_noc"}
+                                    "triatt_tail_wh_noc", "pair_ln", "pair_ln_hm", "apb_qkvf_bf16"}
 # atom_kvw + trimul_x8 + pair_x8t on top of that set, graded as a stack (g1wh, spd-m-boltz2-5, 2026-11-20): 44-fold
 # normal grade PASS, top pose median 1.332 A (floor 2.355 A), DockQ -0.0041 [-0.0139, +0.0028], CA-lDDT -0.0001
 # [-0.0006, +0.0004], docking 24 -> 24. Galaxy chip 512 x 1 (AICLK median 1000 MHz), warm pairs past warm0:
@@ -219,7 +228,7 @@ WH_LEVERS_FAST = LEVERS_FAST | {"triatt_ln", "apb_ln", "trimul_sig6", "triatt_k1
                                 "trimul_ln_fused", "dit_fc123g",
                                 "atom_dit_fuse", "opm_fused", "dit_gres", "dit_gres_m2", "dit_gres_n3",
                                 "dit_act_l1_tok", "dit_cond_l1_b1", "dit_fc12g_b2a_96", "pair_trans_pb",
-                                "triatt_tail_wh_noc"}
+                                "triatt_tail_wh_noc", "pair_ln", "pair_ln_hm", "apb_qkvf_bf16"}
 # pwa_heads (PairWeightedAveraging's value projection, gate and output projection as two kernels around the stock head
 # contraction, tt_bio/pwa_heads.py) is in both Wormhole sets (spd-m-protenix-9, 2026-11-29, tree f9be1f896). Its sums add
 # one K tile a dest pass, so they do not carry the Wormhole fp32 dest fault, and inside real folds it sits closer to
