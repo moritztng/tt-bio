@@ -2380,9 +2380,7 @@ class DiffusionModule(_KeyedWeights):
             dev.arch(), math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, packer_l1_acc=False)
         host = lambda t, dt=f32: ttnn.from_torch(t.float().contiguous(), layout=ttnn.TILE_LAYOUT, dtype=dt)
         up = lambda t: ttnn.to_device(host(t), dev)
-        # Upload eps row-major as (M, N // 32, 96) and tilize on device inside the captured step,
-        # mirroring openfold3_sample_diffusion.py (skips per-step CPU tilize on (M, N, 3)).
-        eps_rm = (N % 32 == 0)
+        eps_rm = False
         sched_cache = self.__dict__.setdefault("_edm_sched_cache", {})
 
         def inputs(k):
@@ -2572,6 +2570,57 @@ class DiffusionModule(_KeyedWeights):
         z_h = F.layer_norm(pair_z, (pair_z.shape[-1],)).unsqueeze(0).contiguous()
         return _T.upload(z_h, ttnn.bfloat16 if _T.lever("dit_z16") else self._dit_dtype, self.dev)
 
+    def _dit_bias_fused_pack(self):
+        """Fold all DiT AttentionPairBias z-norm+linear weights into one (c_z, B*H) matmul.
+        Exact identity: (LN(z)*g_i + b_i) @ W_i = LN(z) @ (g_i * W_i) + b_i @ W_i.
+        Returns None when any block lacks pair bias or differs in heads/dtype/sdpa32."""
+        key = (len(self._dit), self._dit_dtype, self._dit_sdpa32, self.DIT_N_HEADS)
+        cache = self.__dict__.setdefault("_dit_bias_fused_cache", {})
+        if key in cache:
+            return cache[key]
+        apbs = [blk[1] for blk in self._dit]
+        if len(apbs) < 2:
+            cache[key] = None
+            return None
+        raw0 = apbs[0]._raw_fp32()
+        H = self.DIT_N_HEADS
+        for apb in apbs:
+            if (not apb.compute_pair_bias
+                    or getattr(apb, "z_norm_weight", None) is None
+                    or getattr(apb, "z_weight", None) is None
+                    or apb.n_heads != H
+                    or apb.dtype != self._dit_dtype
+                    or apb._raw_fp32() != raw0
+                    or apb.sdpa32 != self._dit_sdpa32):
+                cache[key] = None
+                return None
+        w_cols, b_cols = [], []
+        has_b = False
+        for apb in apbs:
+            g = ttnn.to_torch(apb.z_norm_weight).double().reshape(-1, 1)
+            w = ttnn.to_torch(apb.z_weight).double()
+            if w.ndim != 2 or w.shape[0] != g.shape[0] or w.shape[1] != H:
+                cache[key] = None
+                return None
+            w_cols.append(g * w)
+            zb = getattr(apb, "z_norm_bias", None)
+            if zb is not None:
+                b = ttnn.to_torch(zb).double().reshape(1, -1)
+                bw = b @ w
+                if bool(bw.abs().max().item() > 0):
+                    has_b = True
+                b_cols.append(bw)
+            else:
+                b_cols.append(torch.zeros(1, H, dtype=torch.float64))
+        W_all = torch.cat(w_cols, dim=1).to(torch.float32).contiguous()
+        B_all = torch.cat(b_cols, dim=1).to(torch.float32).contiguous() if has_b else None
+        w_tt = ttnn.from_torch(W_all, layout=ttnn.TILE_LAYOUT, device=self.dev, dtype=self._dit_dtype)
+        b_tt = (ttnn.from_torch(B_all, layout=ttnn.TILE_LAYOUT, device=self.dev, dtype=self._dit_dtype)
+                if B_all is not None else None)
+        pack = (w_tt, b_tt, raw0, apbs[0].head_dim, apbs[0].sdpa32)
+        cache[key] = pack
+        return pack
+
     def _dit_block_biases(self, z_dev, extra_attn_bias=None):
         """Per-block DiT attention pair biases, computed ONCE per fold from z_dev=LN(pair_z).
         Each block's bias is a pure function of pair_z (fixed across all sampling steps), so
@@ -2600,17 +2649,55 @@ class DiffusionModule(_KeyedWeights):
         # When every bias fits beside the reserve, one reading settles all the placements.
         fits = _T.dram_free() >= reserve + len(self._dit) * one
         place = (lambda b, reserve: b) if fits else _T.place_by_reserve
-        biases = []
-        for (_, apb, _, _, _) in self._dit:
-            b = apb.compute_bias(z_dev)
+        fused_pack = None
+        if (fits and not self._dit_bpad and len(self._dit) >= 2
+                and not _T.lever("no_dit_bias_fused")
+                and _T.dram_free() >= reserve + 3 * len(self._dit) * one):
+            fused_pack = self._dit_bias_fused_pack()
+        if fused_pack is not None:
+            w_tt, b_tt, raw0, head_dim0, sdpa32_0 = fused_pack
+            H = self.DIT_N_HEADS
+            raw_nt = int(z_dev.shape[-2])
+            z_hat = ttnn.layer_norm(
+                z_dev, epsilon=1e-5, compute_kernel_config=self._dit_ckc)
+            ttnn.deallocate(z_dev)
+            b_all = ttnn.linear(
+                z_hat, w_tt, bias=b_tt,
+                compute_kernel_config=self._dit_ckc,
+                core_grid=_T.CORE_GRID_MAIN, dtype=self._dit_dtype)
+            ttnn.deallocate(z_hat)
+            b_p = ttnn.permute(b_all, (0, 3, 1, 2))
+            ttnn.deallocate(b_all)
             if extra is not None:
-                b = ttnn.add(b, extra)
-            fb = apb.finish_bias(b)
-            if fb is not b:
-                ttnn.deallocate(b)
-            biases.append(place(_T.pad_dit_bias(fb, NT, to), reserve))
-        # z_dev's only reader was this loop, and the room it frees takes parked biases back.
-        ttnn.deallocate(z_dev)
+                b_add = ttnn.add(b_p, extra)
+                ttnn.deallocate(b_p)
+                b_p = b_add
+                ttnn.deallocate(extra)
+            if raw0:
+                if sdpa32_0:
+                    if raw_nt != NT:
+                        b_m = _T.sdpa32_mask(b_p)
+                        ttnn.deallocate(b_p)
+                        b_p = b_m
+                    b_p = _T.sdpa32_mask_lowp(b_p)
+                else:
+                    b_m = ttnn.multiply(b_p, head_dim0 ** -0.5)
+                    ttnn.deallocate(b_p)
+                    b_p = b_m
+            biases = [b_p[:, i * H:(i + 1) * H, :, :] for i in range(len(self._dit))]
+            ttnn.deallocate(b_p)
+        else:
+            biases = []
+            for (_, apb, _, _, _) in self._dit:
+                b = apb.compute_bias(z_dev)
+                if extra is not None:
+                    b = ttnn.add(b, extra)
+                fb = apb.finish_bias(b)
+                if fb is not b:
+                    ttnn.deallocate(b)
+                biases.append(place(_T.pad_dit_bias(fb, NT, to), reserve))
+            # z_dev's only reader was this loop, and the room it frees takes parked biases back.
+            ttnn.deallocate(z_dev)
         if not fits:
             biases = [place(b, reserve) for b in biases]
         parked = sum(b.storage_type() != ttnn.StorageType.DEVICE for b in biases)
