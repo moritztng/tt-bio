@@ -376,12 +376,12 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
     if any(t.memory_config().buffer_type == ttnn.BufferType.L1 for t in (q, k, v, g, mask)):
         lcf = ttnn.get_memory_view(device, ttnn.BufferType.L1).largest_contiguous_bytes_free_per_bank
         budget = min(budget, min(lcf) if isinstance(lcf, (list, tuple)) else lcf)
-    if out_t_b8:
+    if out_t_b8 and not zt_var_blk:
         r_choices = (16,)
     elif ZT_R_OVERRIDE in (1, 2, 4, 8, 16):
         r_choices = (ZT_R_OVERRIDE,)
     elif zt_var_blk:
-        r_choices = (4, 2, 1) if q_loop_mode == 2 else (8, 4, 2)
+        r_choices = (4, 2, 1) if q_loop_mode == 2 else ((16, 8, 4, 2) if out_t_b8 else (8, 4, 2))
     else:
         r_choices = zt_r_choices(B, batch_pf, out_t)
     kb_choices = ((K_BUF_OVERRIDE,) if K_BUF_OVERRIDE in (1, 2)

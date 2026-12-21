@@ -242,8 +242,8 @@ void kernel_main() {
                 noc_async_write_one_packet_with_trid(sq_b8, dst + off_e0, 32, TRID_ZOUT);
                 noc_async_write_one_packet_with_trid(sq_b8 + 32, dst + off_m0, 512, TRID_ZOUT);
             } else {
-                noc_async_write_one_packet_with_trid(sq_b8, dst + off_e0, len, TRID_ZOUT);
-                noc_async_write_one_packet_with_trid(sq_b8 + 16, dst + off_e1, len, TRID_ZOUT);
+                noc_async_write_one_packet_with_trid(sq_b8 + rf, dst + off_e0, len, TRID_ZOUT);
+                noc_async_write_one_packet_with_trid(sq_b8 + 16 + rf, dst + off_e1, len, TRID_ZOUT);
                 noc_async_write_one_packet_with_trid(sq_b8 + 32, dst + off_m0, mant_len, TRID_ZOUT);
                 noc_async_write_one_packet_with_trid(sq_b8 + 32 + 256, dst + off_m1, mant_len, TRID_ZOUT);
             }
@@ -252,8 +252,8 @@ void kernel_main() {
                 noc_async_write(sq_b8, dst + off_e0, 32);
                 noc_async_write(sq_b8 + 32, dst + off_m0, 512);
             } else {
-                noc_async_write(sq_b8, dst + off_e0, len);
-                noc_async_write(sq_b8 + 16, dst + off_e1, len);
+                noc_async_write(sq_b8 + rf, dst + off_e0, len);
+                noc_async_write(sq_b8 + 16 + rf, dst + off_e1, len);
                 noc_async_write(sq_b8 + 32, dst + off_m0, mant_len);
                 noc_async_write(sq_b8 + 32 + 256, dst + off_m1, mant_len);
             }
@@ -326,7 +326,7 @@ void kernel_main() {
     auto send_zt = [&](uint32_t b0, uint32_t stage, uint32_t q_lo, uint32_t q_hi) {
         send_zt_len_q(q0, b0, R, stage, q_lo, q_hi);
     };
-    auto copy_row_to_stage = [&](uint32_t stage, uint32_t r, uint32_t q0_out_tile = 0) {
+    auto copy_row_to_stage = [&](uint32_t stage, uint32_t r, uint32_t q0_out_tile = 0, uint32_t e_off = 0) {
         const uint32_t row_base = get_read_ptr(cb_z_out);
 #if Q_LOOP_GROUPS == 2
         for (uint32_t ml = 0; ml < ((TAIL_ABL & 128) ? 0 : Sq_chunk_t); ++ml) {
@@ -348,8 +348,8 @@ void kernel_main() {
                 const uint32_t sm1 = sm0 + 256;
                 uint32_t d_q = stage + (m * 32 + fh * 16) * 544;
                 for (uint32_t q = 0; q < 16; ++q, d_q += 544) {
-                    reinterpret_cast<uint8_t*>(d_q)[r] = se0[q];
-                    reinterpret_cast<uint8_t*>(d_q)[16 + r] = se1[q];
+                    reinterpret_cast<uint8_t*>(d_q)[e_off + r] = se0[q];
+                    reinterpret_cast<uint8_t*>(d_q)[16 + e_off + r] = se1[q];
                     const uint32_t* s0 = reinterpret_cast<const uint32_t*>(sm0 + q * 16);
                     const uint32_t* s1 = reinterpret_cast<const uint32_t*>(sm1 + q * 16);
                     uint32_t* d0 = reinterpret_cast<uint32_t*>(d_q + 32 + r * 16);
@@ -411,7 +411,7 @@ void kernel_main() {
             need_flush_buf[0] = false;
             need_flush_buf[1] = false;
         }
-        copy_row_to_stage(t_base + cur_buf * STAGE, cur_len, (Q_LOOP_GROUPS == 2) ? item_q0(out_idx) : 0);
+        copy_row_to_stage(t_base + cur_buf * STAGE, cur_len, (Q_LOOP_GROUPS == 2) ? item_q0(out_idx) : 0, cur_b0 & 15);
 #endif
 #if ZT_SPLIT
         noc_semaphore_wait_min(zt_done_ptr, out_idx + 1);

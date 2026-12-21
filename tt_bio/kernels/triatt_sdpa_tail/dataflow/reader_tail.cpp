@@ -268,8 +268,8 @@ void kernel_main() {
                 noc_async_write_one_packet_with_trid(sq_b8, dst + off_e0, 32, TRID_ZOUT);
                 noc_async_write_one_packet_with_trid(sq_b8 + 32, dst + off_m0, 512, TRID_ZOUT);
             } else {
-                noc_async_write_one_packet_with_trid(sq_b8, dst + off_e0, len, TRID_ZOUT);
-                noc_async_write_one_packet_with_trid(sq_b8 + 16, dst + off_e1, len, TRID_ZOUT);
+                noc_async_write_one_packet_with_trid(sq_b8 + rf, dst + off_e0, len, TRID_ZOUT);
+                noc_async_write_one_packet_with_trid(sq_b8 + 16 + rf, dst + off_e1, len, TRID_ZOUT);
                 noc_async_write_one_packet_with_trid(sq_b8 + 32, dst + off_m0, mant_len, TRID_ZOUT);
                 noc_async_write_one_packet_with_trid(sq_b8 + 32 + 256, dst + off_m1, mant_len, TRID_ZOUT);
             }
@@ -278,8 +278,8 @@ void kernel_main() {
                 noc_async_write(sq_b8, dst + off_e0, 32);
                 noc_async_write(sq_b8 + 32, dst + off_m0, 512);
             } else {
-                noc_async_write(sq_b8, dst + off_e0, len);
-                noc_async_write(sq_b8 + 16, dst + off_e1, len);
+                noc_async_write(sq_b8 + rf, dst + off_e0, len);
+                noc_async_write(sq_b8 + 16 + rf, dst + off_e1, len);
                 noc_async_write(sq_b8 + 32, dst + off_m0, mant_len);
                 noc_async_write(sq_b8 + 32 + 256, dst + off_m1, mant_len);
             }
@@ -386,9 +386,11 @@ void kernel_main() {
             need_flush_buf[1] = false;
         }
         const uint32_t r = cur_len;
+        const uint32_t e_off = cur_b0 & 15;
         const uint32_t stage = t_base + cur_buf * STAGE;
 #else
         const uint32_t r = out_idx & (R - 1);
+        const uint32_t e_off = 0;
         const uint32_t blk = out_idx / R;
         if (r == 0 && blk > 0) {
 #ifdef ARCH_BLACKHOLE
@@ -418,8 +420,8 @@ void kernel_main() {
                 const uint32_t sm1 = sm0 + 256;
                 uint32_t d_q = stage + (m * 32 + fh * 16) * 544;
                 for (uint32_t q = 0; q < 16; ++q, d_q += 544) {
-                    reinterpret_cast<uint8_t*>(d_q)[r] = se0[q];
-                    reinterpret_cast<uint8_t*>(d_q)[16 + r] = se1[q];
+                    reinterpret_cast<uint8_t*>(d_q)[e_off + r] = se0[q];
+                    reinterpret_cast<uint8_t*>(d_q)[16 + e_off + r] = se1[q];
                     const uint32_t* s0 = reinterpret_cast<const uint32_t*>(sm0 + q * 16);
                     const uint32_t* s1 = reinterpret_cast<const uint32_t*>(sm1 + q * 16);
                     uint32_t* d0 = reinterpret_cast<uint32_t*>(d_q + 32 + r * 16);
