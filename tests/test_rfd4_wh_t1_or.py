@@ -8,15 +8,16 @@ from tt_bio import tenstorrent as T, trimul_tail as TT
 from tt_bio.rfd4 import trunk as R
 
 
-def test_t1_or_lever_is_opt_in_only():
+def test_t1_or_lever_is_wh_default():
     name = "trimul_t1_or"
     assert name in T.LEVERS
     assert name in T.UNGRADED_LEVERS
     assert name in R.TRAIN_DROPS
-    # Must stay off on Wormhole and in arch-neutral default lever sets.
+    # Promoted into Wormhole normal and --fast via WH_T1_OR_LEVERS; stays off arch-neutral defaults.
+    assert name in R.WH_T1_OR_LEVERS
+    assert name in R.WH_NORMAL_LEVERS
+    assert name in R.WH_FAST_LEVERS
     assert name not in R.WH_T1_LEVERS
-    assert name not in R.WH_NORMAL_LEVERS
-    assert name not in R.WH_FAST_LEVERS
     assert name not in R.NORMAL_LEVERS
     assert name not in R.FAST_LEVERS
     assert name not in T.FAST_LEVERS
