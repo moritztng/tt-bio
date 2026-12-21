@@ -540,13 +540,13 @@ class OF3AtomTransformer(Module):
                 bias, q_terms, k_terms = sup[b]
                 if use_adf and q_terms and k_terms:
                     from . import atom_dit_fuse as _adf, sdpa_generic as _sg
+                    import os as _os
+                    _adf_b8 = _os.environ.get("TT_BIO_ATOM_DIT_B8", "0") == "1"
+                    _wdt = ttnn.bfloat8_b if _adf_b8 else ttnn.bfloat16
                     wf = self._adf_w.get(b)
                     if wf is None and not _T.CAPTURING[0]:
                         ct = P + "conditioned_transition."
                         w = self._w
-                        import os as _os
-                        _b8 = _os.environ.get("TT_BIO_ATOM_DIT_B8") == "1"
-                        _wdt = ttnn.bfloat8_b if _b8 else ttnn.bfloat16
                         wf = self._adf_w[b] = {
                             "w_qkvg": ttnn.from_torch(
                                 torch.cat([w[apb + "mha.linear_q.weight"], w[apb + "mha.linear_k.weight"],
@@ -562,10 +562,10 @@ class OF3AtomTransformer(Module):
                                 layout=ttnn.TILE_LAYOUT, device=self.device, dtype=_wdt),
                             "wo": (ttnn.from_torch(w[apb + "mha.linear_o.weight"].t().contiguous(),
                                    layout=ttnn.TILE_LAYOUT, device=self.device, dtype=_wdt)
-                                   if _b8 else self._w_tt(apb + "mha.linear_o.weight")),
+                                   if _adf_b8 else self._w_tt(apb + "mha.linear_o.weight")),
                             "wb2a": (ttnn.from_torch(w[ct + "linear_out.weight"].t().contiguous(),
                                      layout=ttnn.TILE_LAYOUT, device=self.device, dtype=_wdt)
-                                     if _b8 else self._w_tt(ct + "linear_out.weight")),
+                                     if _adf_b8 else self._w_tt(ct + "linear_out.weight")),
                         }
                     if wf is not None:
                         W = int(bias.shape[-1]); L = W - self.N_KEY
@@ -573,12 +573,15 @@ class OF3AtomTransformer(Module):
                         t_terms = ada_s[b][2]
                         tso_m = _cached(cache, (id(self), "cg_masked", b),
                                         lambda cg=cg_raw[b]: ttnn.multiply(cg, atom_mask_col))
-                        import os as _os
-                        _adf_ckc = self._lin_ckc() if _os.environ.get("TT_BIO_ATOM_LIN_HIFI2", "0") == "1" else self.compute_kernel_config
-                        _post_mc = out_mc if _os.environ.get("TT_BIO_ATOM_POST_L1", "0") == "1" else ttnn.DRAM_MEMORY_CONFIG
+                        _lin_ckc = self._lin_ckc() if _os.environ.get("TT_BIO_ATOM_LIN_HIFI2", "1") == "1" else self.compute_kernel_config
+                        if _os.environ.get("TT_BIO_ATOM_LIN_LOFI", "0") == "1":
+                            _lin_ckc = ttnn.WormholeComputeKernelConfig(
+                                math_fidelity=ttnn.MathFidelity.LoFi, math_approx_mode=False,
+                                fp32_dest_acc_en=True, packer_l1_acc=True)
+                        _post_mc = out_mc if _os.environ.get("TT_BIO_ATOM_POST_L1", "1") == "1" else ttnn.DRAM_MEMORY_CONFIG
                         qkv, g_out = _adf.adaln_qkvg(
                             x, q_terms[0], q_terms[1], wf["w_qkvg"], wf["qb_rep"],
-                            S, nb, 128, L, out_mc, _adf_ckc,
+                            S, nb, 128, L, out_mc, _lin_ckc,
                             sc_k=k_terms[0], sh_k=k_terms[1])
                         o = ttnn.allocate_tensor_on_device(
                             ttnn.Shape([S, 1, nb * nq, 128]), ttnn.bfloat16, ttnn.TILE_LAYOUT, self.device, out_mc)
@@ -590,7 +593,7 @@ class OF3AtomTransformer(Module):
                         a_out = _adf.post_sdpa_trans(
                             o, g_out, x, ada_raw[b], t_terms[0], t_terms[1], tso_m,
                             wf["wo"], wf["w12"], wf["wb2a"], S, nb, 128,
-                            _post_mc, _adf_ckc, two_prod=True)
+                            _post_mc, _lin_ckc, two_prod=True)
                         ttnn.deallocate(o); ttnn.deallocate(g_out)
                         if cache is None:
                             ttnn.deallocate(tso_m)
