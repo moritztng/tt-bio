@@ -92,6 +92,15 @@
 #endif
 // The streamed launch multicasts gamma/beta as its first row message; trimul_tail never pairs it with T1_LN_NO_GB.
 static_assert(!(T1WSTREAM && T1_LN_NO_GB), "T1WSTREAM sends gamma/beta, T1_LN_NO_GB has none");
+#ifndef T1OR
+#define T1OR 0
+#endif
+#ifndef T1OR_NO_PRE
+#define T1OR_NO_PRE 0
+#endif
+static_assert(!(T1OR && T1STATS), "T1OR and T1STATS are mutually exclusive");
+static_assert(!(T1OR && T1PRE), "T1OR and T1PRE are mutually exclusive");
+static_assert(!(T1OR && T1WSTREAM), "T1OR and T1WSTREAM are mutually exclusive");
 #include "api/dataflow/dataflow_api.h"
 #include "unit.hpp"
 #if T1MCAST
@@ -179,6 +188,19 @@ void kernel_main() {
     constexpr uint32_t st_cb = tt::CBIndex::c_22, mean_cb = tt::CBIndex::c_12, rstd_cb = tt::CBIndex::c_14;
 #endif
 
+#if T1OR
+#if T1SPLIT
+    constexpr auto pi_args = TensorAccessorArgs<b_args.next_compile_time_args_offset()>();
+#else
+    constexpr auto pi_args = TensorAccessorArgs<m_args.next_compile_time_args_offset()>();
+#endif
+    constexpr auto pj_args = TensorAccessorArgs<pi_args.next_compile_time_args_offset()>();
+    const auto pi_acc = TensorAccessor(pi_args, get_common_arg_val<uint32_t>(T1SPLIT ? 9 : 7));
+    const auto pj_acc = TensorAccessor(pj_args, get_common_arg_val<uint32_t>(T1SPLIT ? 10 : 8));
+    constexpr uint32_t pi_cb = tt::CBIndex::c_29, pj_cb = tt::CBIndex::c_30, pj_r0_cb = tt::CBIndex::c_31;
+    static_assert(Kt * 64 <= 2048, "T1OR pj_r0_cb holds Kt * 64 bytes of row 0 backup");
+#endif
+
     constexpr uint32_t w_cb = tt::CBIndex::c_0;
     constexpr uint32_t mscratch_cb = tt::CBIndex::c_3;
     constexpr uint32_t m_cb = tt::CBIndex::c_6;
@@ -217,7 +239,7 @@ void kernel_main() {
     if constexpr (NG) cb_reserve_back(wo_cb, Kt * NG);
 #endif
 #if T1MCAST
-    constexpr uint32_t MC = (T1SPLIT ? 9 : 7) + T1STATS;   // weight_mcast.hpp's common args
+    constexpr uint32_t MC = (T1SPLIT ? 9 : 7) + T1STATS + (T1OR ? 2 : 0);   // weight_mcast.hpp's common args
     const bool sender = get_arg_val<uint32_t>(2);
 #if T1WSTREAM
     const uint32_t row_py = get_arg_val<uint32_t>(4);
@@ -375,6 +397,45 @@ void kernel_main() {
     constexpr uint32_t PRE = T1SPLIT && !T1PRE ? (NBAR < T1ZPRE ? NBAR : T1ZPRE) : 0;
     uint32_t pre = 0;   // barriers of unit u already read
     [[maybe_unused]] uint32_t last_mk_page = ~0u;
+#if T1OR
+    static_assert(RB >= 1 && (IL % RB == 0), "T1OR requires RB dividing IL");
+    const uint32_t ptb = get_tile_size(pi_cb);   // bf16: 2048 B
+    cb_reserve_back(pj_r0_cb, 1);                // reader-private row-0 backup: never pushed
+    const uint32_t pj_r0_addr = get_write_ptr(pj_r0_cb);
+    uint32_t have_pi = 0xFFFFFFFFu, have_pj = 0xFFFFFFFFu;
+    uint32_t have_pj_slot = 0u;
+    bool have_pre_pj = false;
+    auto copy_row32 = [](uint32_t dst, uint32_t src) {
+        volatile tt_l1_ptr uint32_t* d = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(dst);
+        volatile tt_l1_ptr uint32_t* s = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(src);
+        #pragma GCC unroll 8
+        for (uint32_t w = 0; w < 8; ++w) d[w] = s[w];
+    };
+    auto backup_pj_r0 = [&](uint32_t slot_addr) {
+        for (uint32_t dt = 0; dt < Kt; ++dt) {
+            const uint32_t tile = slot_addr + dt * ptb;
+            copy_row32(pj_r0_addr + dt * 64, tile);
+            copy_row32(pj_r0_addr + dt * 64 + 32, tile + 512);
+        }
+    };
+    auto patch_pj_row = [&](uint32_t src_slot, uint32_t dst_slot, uint32_t r) {
+        if (r == 0) {
+            for (uint32_t dt = 0; dt < Kt; ++dt) {
+                const uint32_t tile = dst_slot + dt * ptb;
+                copy_row32(tile, pj_r0_addr + dt * 64);
+                copy_row32(tile + 512, pj_r0_addr + dt * 64 + 32);
+            }
+        } else {
+            const uint32_t foff = (r >> 4) * 1024 + (r & 15) * 32;
+            for (uint32_t dt = 0; dt < Kt; ++dt) {
+                const uint32_t stile = src_slot + dt * ptb + foff;
+                const uint32_t dtile = dst_slot + dt * ptb;
+                copy_row32(dtile, stile);
+                copy_row32(dtile + 512, stile + 512);
+            }
+        }
+    };
+#endif
 
 #if T1WSTREAM
     constexpr uint32_t GSBW = NG % 4 == 0 ? 4 : (NG % 2 == 0 ? 2 : 1);
@@ -503,7 +564,69 @@ void kernel_main() {
             noc_async_read_barrier();
             cb_push_back(xn_cb, IL * Kt);
         }
-        if constexpr (!T1PRE) read_rows(page, pre * RB, IL);
+        if constexpr (!T1PRE) {
+#if T1OR
+            const uint32_t bx = b * St + xt;
+            const uint32_t by = b * St + yt;
+            for (uint32_t il0 = 0; il0 < IL; il0 += RB) {
+                bool did_read = false;
+                const bool need_z = (il0 >= pre * RB);
+                if (need_z) {
+                    issue_rows(page, il0, RB);
+                    did_read = true;
+                }
+                bool pi_miss = false;
+                if (il0 == 0 && !have_pre_pj && by != have_pi) {
+                    cb_reserve_back(pi_cb, Kt);
+                    uint32_t dst_pi = get_write_ptr(pi_cb);
+                    for (uint32_t dt = 0; dt < Kt; ++dt, dst_pi += ptb)
+                        noc_async_read_page(by * Kt + dt, pi_acc, dst_pi);
+                    have_pi = by;
+                    pi_miss = true;
+                    did_read = true;
+                }
+                const bool pj_prefetched = (il0 == 0 && have_pre_pj);
+                uint32_t pj_dst0 = 0u;
+                bool pj_miss = false;
+                if (!pj_prefetched) {
+                    cb_reserve_back(pj_cb, Kt);
+                    pj_dst0 = get_write_ptr(pj_cb);
+                    if (bx != have_pj) {
+                        uint32_t d = pj_dst0;
+                        for (uint32_t dt = 0; dt < Kt; ++dt, d += ptb)
+                            noc_async_read_page(bx * Kt + dt, pj_acc, d);
+                        pj_miss = true;
+                        did_read = true;
+                    }
+                }
+                if (did_read) {
+                    T1P_T(tzb);
+                    noc_async_read_barrier();
+                    T1P_ADD(Z_BAR, tzb);
+                }
+                if (pi_miss) cb_push_back(pi_cb, Kt);
+                if (!pj_prefetched) {
+                    if (pj_miss) {
+                        backup_pj_r0(pj_dst0);
+                        have_pj = bx;
+                        have_pj_slot = pj_dst0;
+                    }
+                    patch_pj_row(have_pj_slot, pj_dst0, h * IL + il0);
+                    cb_push_back(pj_cb, Kt);
+                }
+                if (need_z) cb_push_back(x_cb, RB * Kt);
+                for (uint32_t ri = 1; ri < RB; ++ri) {
+                    cb_reserve_back(pj_cb, Kt);
+                    const uint32_t pj_dstr = get_write_ptr(pj_cb);
+                    patch_pj_row(have_pj_slot, pj_dstr, h * IL + il0 + ri);
+                    cb_push_back(pj_cb, Kt);
+                }
+            }
+            have_pre_pj = false;
+#else
+            read_rows(page, pre * RB, IL);
+#endif
+        }
         if constexpr (MASK) {
             const uint32_t scratch = get_write_ptr(mscratch_cb);
             noc_async_read_page((b * St + xt) * St + yt, mk, scratch);
@@ -541,7 +664,7 @@ void kernel_main() {
         const bool next = ui + 1 < nunits;
         const uint32_t u_next = u + USTRIDE;
         pre = next ? (T1_ZPIPE == 2 ? (PRE < 2 ? PRE : 2) : PRE) : 0;
-#if T1_ZPIPE && defined(T1_GATH_WR) && !T1PRE
+#if T1_ZPIPE && defined(T1_GATH_WR) && !T1PRE && !T1OR
         static_assert(PRE * RB * 256 <= 2048 || T1_ZPIPE == 2, "T1_ZPIPE==1 requires st_cb to hold PRE*RB rows");
         uint32_t zpipe_pending = 0;
         if constexpr (T1_ZPIPE == 1) {
@@ -556,7 +679,57 @@ void kernel_main() {
             }
         }
 #else
+#if T1OR
+        if constexpr (T1OR_NO_PRE) {
+            pre = 0;
+        } else if (next) {
+            const auto [bn, xtn, hn, ytn] = t1_unit::decode<St, H, PAIR, T1_PAIR4>(u_next);
+            const uint32_t byn = bn * St + ytn;
+            const uint32_t bxn = bn * St + xtn;
+            bool did_pre = false;
+            bool pi_miss = false;
+            if (byn != have_pi) {
+                cb_reserve_back(pi_cb, Kt);
+                uint32_t dst_pi = get_write_ptr(pi_cb);
+                for (uint32_t dt = 0; dt < Kt; ++dt, dst_pi += ptb)
+                    noc_async_read_page(byn * Kt + dt, pi_acc, dst_pi);
+                have_pi = byn;
+                pi_miss = true;
+                did_pre = true;
+            }
+            cb_reserve_back(pj_cb, Kt);
+            const uint32_t pj_dst = get_write_ptr(pj_cb);
+            bool pj_miss = false;
+            if (bxn != have_pj) {
+                uint32_t d = pj_dst;
+                for (uint32_t dt = 0; dt < Kt; ++dt, d += ptb)
+                    noc_async_read_page(bxn * Kt + dt, pj_acc, d);
+                pj_miss = true;
+                did_pre = true;
+            }
+            if (pre > 0) {
+                issue_rows(z_page(u_next), 0, pre * RB);
+                did_pre = true;
+            }
+            if (did_pre) {
+                T1P_T(tzb);
+                noc_async_read_barrier();
+                T1P_ADD(Z_BAR, tzb);
+            }
+            if (pi_miss) cb_push_back(pi_cb, Kt);
+            if (pj_miss) {
+                backup_pj_r0(pj_dst);
+                have_pj = bxn;
+                have_pj_slot = pj_dst;
+            }
+            patch_pj_row(have_pj_slot, pj_dst, hn * IL);
+            cb_push_back(pj_cb, Kt);
+            if (pre > 0) cb_push_back(x_cb, pre * RB * Kt);
+            have_pre_pj = true;
+        }
+#else
         if (next) read_rows(z_page(u_next), 0, PRE * RB);
+#endif
 #endif
         const uint32_t cube = xt * St + yt;
         for (uint32_t qi = 0; qi < QN; qi += 2) {
@@ -582,7 +755,7 @@ void kernel_main() {
                 }
             }
         }
-#if T1_ZPIPE && defined(T1_GATH_WR) && !T1PRE
+#if T1_ZPIPE && defined(T1_GATH_WR) && !T1PRE && !T1OR
         if (zpipe_pending) finish_rows(zpipe_pending);
 #endif
 #endif
