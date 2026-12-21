@@ -1762,13 +1762,11 @@ class SwiGLUFFN(_MMLin, Module):
         return ttnn.add(x, self(x))
 
     def _pair_trans_pb(self, x: ttnn.Tensor, resid: ttnn.Tensor | None = None):
-        import os as _os
         from tt_bio import ops, pair_trans_pb as PTPB, tenstorrent as T
         wh = T.is_wormhole()
-        if (not T.lever("pair_trans_pb")
-                or (wh and _os.environ.get("TT_BIO_WH_PAIR_TRANS_PB") != "1")
-                or ops.taping()
-                or resid is not x or x.dtype != ttnn.bfloat8_b
+        ok_dt = (x.dtype in (ttnn.bfloat16, ttnn.bfloat8_b)) if wh else (x.dtype == ttnn.bfloat8_b)
+        if (not T.lever("pair_trans_pb") or ops.taping()
+                or resid is not x or not ok_dt
                 or int(x.padded_shape[-1]) != 256):
             return None
         w1 = self.weights["1.weight"]
@@ -1782,11 +1780,13 @@ class SwiGLUFFN(_MMLin, Module):
                 dtype=ttnn.bfloat8_b, half_w1=True,
             )
         w12_pb, w3_pb = self._ptpb
-        cfg = dict(PTPB.C256_B8_CFG)
         if wh:
-            # Wormhole L1 bank (1,395,424 B) rejects mb=4/rb=4/wb=4 (1,425,408 B);
-            # mb=2/rb=2/wb=2 fits in 1,158,144 B (< 0.85 * l1_bank).
-            cfg.update(cmp_batch=2, rb=2, wb=2, j_chunk=8)
+            return PTPB.pair_trans_pb(
+                x, w12_pb, w3_pb, self.norm_weight, self.norm_bias, tuple(T.COMPUTE_GRID_MAIN),
+                fidelity=ttnn.MathFidelity.HiFi2, eps=1e-5, resid=True, pb=None, lofi=False,
+                **PTPB.C256_WH_CFG,
+            )
+        cfg = dict(PTPB.C256_B8_CFG)
         if T.lever("pair_trans_pb_lofi"):
             cfg.update(ln_fid="LoFi", ln_rfid="LoFi", ln_qfid="LoFi", ln_cfid="LoFi", ln_gfid="LoFi")
         return PTPB.pair_trans_pb(

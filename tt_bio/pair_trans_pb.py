@@ -70,6 +70,16 @@ C256_B8_CFG = dict(
 )
 
 
+# Verified Wormhole S=512 C_Z=256 C_H=1024 bfp8-weights HiFi2 config (1000 MHz: 4.805 ms vs 5.38 ms ws_base, pcc=0.999939).
+C256_WH_CFG = dict(
+    cmp_batch=2, j_chunk=4, rb=2, wb=2, r_pace=1, w_mcast=True,
+    b_mode=1, fc3_sep=1, mm2x2_fc3=0, ln1p=2, sq_bf16=1, all_bf16=0, inter_bf16=1,
+    act8=1, bfp8_precise=True,
+    gate_fid="HiFi2", fc1_fid="HiFi2", fc2_fid="HiFi2", fc3_fid="HiFi2", mean_fid="HiFi2",
+    ln_fid="HiFi2", ln_rfid="HiFi2", ln_qfid="HiFi2", ln_cfid="HiFi2", ln_gfid="HiFi2",
+)
+
+
 def weights(w1: torch.Tensor, w2: torch.Tensor, w3: torch.Tensor, device, dtype=ttnn.bfloat16, half_w1: bool = True):
     """Pack (w1, w2, w3) into resident DRAM TILE tensors (w12, w3), optionally pre-scaling w1 by 0.5."""
     w1_s = (w1.float() * 0.5) if half_w1 else w1.float()
