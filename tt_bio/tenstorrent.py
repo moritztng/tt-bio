@@ -17192,18 +17192,27 @@ class Transition(Module):
                 or int(self.weights["fc1.weight"].shape[0]) != 512
                 or int(self.weights["fc1.weight"].shape[1]) != 128):
             return None
-        if "ptpb" not in self._ws_cache:
-            self._ws_cache["ptpb"] = _pair_trans_pb.weights(
+        use_w8 = bool(getattr(_pair_trans_pb, "W8", False))
+        pb_kw = {}
+        if pb is not None and (use_w8 or int(getattr(_pair_trans_pb, "ACT8", 0)) != 0):
+            ck = "ptpb_bf16"
+            dt = ttnn.bfloat16
+            pb_kw = {"act8": 0, "inter_bf16": 0}
+        else:
+            ck = "ptpb"
+            dt = ttnn.bfloat8_b if use_w8 else ttnn.bfloat16
+        if ck not in self._ws_cache:
+            self._ws_cache[ck] = _pair_trans_pb.weights(
                 self.weights["fc1.weight"].t(), self.weights["fc2.weight"].t(),
                 self.weights["fc3.weight"].t(), self.device,
-                dtype=(ttnn.bfloat8_b if getattr(_pair_trans_pb, "W8", False) else ttnn.bfloat16),
+                dtype=dt,
                 half_w1=bool(_pair_trans_pb.W1_HALF),
             )
-        w12, w3 = self._ws_cache["ptpb"]
+        w12, w3 = self._ws_cache[ck]
         return _pair_trans_pb.pair_trans_pb(
             x, w12, w3, self.norm_weight, self.norm_bias, tuple(COMPUTE_GRID_MAIN),
             fidelity=ttnn.MathFidelity.HiFi2, resid=add_to_input, pb=pb, pb_l1=pb_l1,
-            lofi=lever("pair_trans_pb_lofi"),
+            lofi=lever("pair_trans_pb_lofi"), **pb_kw,
         )
 
     def _weight_stationary(self, x, memory_config, add_to_input=False):
