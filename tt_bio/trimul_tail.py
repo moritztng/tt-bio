@@ -1161,10 +1161,10 @@ def _t2_ln_fused(ln_batch, retile, gate, fold, moved, extra, stats):
     """T2_LN_FUSED bitmask: bit 1 = FPU acc_to_dest mean/var + fused var+eps->rsqrt, bit 2 = in-DEST Phase 4."""
     if gate or fold or moved is not None or extra or stats is not None:
         return 0
-    if T2_LN_FUSED is not None and T2_LN_FUSED is not False:
-        return int(T2_LN_FUSED)
     if T2_LN_FUSED is False or not ln_batch:
         return 0
+    if T2_LN_FUSED is not None:
+        return int(T2_LN_FUSED)
     if retile is not None and not _tt().is_wormhole() and _lever("trimul_t2pk") and int(retile) == 16:
         # BH 512 b1 T2PK: FPU acc_to_dest mean/var + rsqrt (bit 1) beats in-DEST Phase 4 (bit 2)
         # by -14..-23 us/call and preserves higher PCC on both bf16 and bfp8 residuals.
