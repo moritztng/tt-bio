@@ -2581,7 +2581,10 @@ def _run_trunk_stage(model, features, *, num_loops=3, seed=0):
         if isinstance(z, _DevPair):
             nb = int(z.t.shape[1])
             if _device_conf():
-                z_keep = ttnn.clone(z.t)
+                if os.environ.get("TT_BIO_ESMFOLD2_CLONE_ZKEEP", "0") == "1":
+                    z_keep = ttnn.clone(z.t)
+                else:
+                    z_keep = z.t
             else:
                 z_host = sh._to_torch(z.t)[:, :L, :L].float()
             z_dev = z.t
@@ -2598,6 +2601,7 @@ def _run_trunk_stage(model, features, *, num_loops=3, seed=0):
             ref_pos.float(), ref_charge.float(), atm_mask.float(),
             ref_element_oh.float(), ref_atom_name_chars_oh.float(),
             ref_space_uid, atom_to_token, n_real=L,
+            free_z=(z_keep is None or z_keep is not z_dev),
         )
     return dict(
         item=item, distogram_logits=distogram_logits,

@@ -2076,6 +2076,10 @@ class LanguageModelShimModel(Module):
         self.zl_w = self.torch_to_tt("base_z_linear.1.weight")
         self.dp_w = self.torch_to_tt("base_z_mlp.0.downproject.weight"); self.dp_b = self.torch_to_tt("base_z_mlp.0.downproject.bias", transform=_ROW)
         self.o0_w = self.torch_to_tt("base_z_mlp.0.output_mlp.0.weight"); self.o0_b = self.torch_to_tt("base_z_mlp.0.output_mlp.0.bias", transform=_ROW)
+        self.o0_w_mul = self.o0_w_sub = None
+        if os.environ.get("TT_BIO_ESMFOLD2_LM_PAIR_SPLIT", "0") == "1":
+            self.o0_w_mul = self.torch_to_tt("base_z_mlp.0.output_mlp.0.weight", transform=lambda w: w[:, :w.shape[1] // 2].t().contiguous())
+            self.o0_w_sub = self.torch_to_tt("base_z_mlp.0.output_mlp.0.weight", transform=lambda w: w[:, w.shape[1] // 2:].t().contiguous())
         self.o2_w = self.torch_to_tt("base_z_mlp.0.output_mlp.2.weight"); self.o2_b = self.torch_to_tt("base_z_mlp.0.output_mlp.2.bias", transform=_ROW)
         self.fln_w = self.torch_to_tt("base_z_mlp.1.weight"); self.fln_b = self.torch_to_tt("base_z_mlp.1.bias")
 
@@ -2115,12 +2119,27 @@ class LanguageModelShimModel(Module):
         lin = self._lin
         ln = lambda t, w, b: ttnn.layer_norm(t, weight=w, bias=b, epsilon=1e-5, compute_kernel_config=ck)
         xa = x if (s == 0 and e == L) else x[:, s:e]
-        a = ttnn.repeat(ttnn.unsqueeze(xa, 2), (1, 1, L, 1))  # [B,R,L,256]
-        b = ttnn.repeat(ttnn.unsqueeze(x, 1), (1, e - s, 1, 1))
-        feat = ttnn.concat([ttnn.multiply(a, b), ttnn.subtract(a, b)], dim=-1)  # [B,R,L,512]
-        ttnn.deallocate(a); ttnn.deallocate(b)
-        h = ttnn.gelu(lin(feat, self.o0_w, self.o0_b))
-        ttnn.deallocate(feat)
+        if self.o0_w_mul is not None and self.o0_w_sub is not None:
+            # Algebraic split: [a*b, a-b] @ [W_mul; W_sub] = (a*b) @ W_mul + (a @ W_sub)[i] - (b @ W_sub)[j].
+            # Eliminates repeat(a), repeat(b), concat(512), and halves the 2D matmul K from 512 to 256.
+            prod = ttnn.multiply(ttnn.unsqueeze(xa, 2), ttnn.unsqueeze(x, 1))
+            hm = lin(prod, self.o0_w_mul, self.o0_b)
+            ttnn.deallocate(prod)
+            sa = lin(xa, self.o0_w_sub)
+            sb = lin(x, self.o0_w_sub)
+            h1 = ttnn.add(hm, ttnn.unsqueeze(sa, 2))
+            ttnn.deallocate(hm); ttnn.deallocate(sa)
+            h2 = ttnn.subtract(h1, ttnn.unsqueeze(sb, 1))
+            ttnn.deallocate(h1); ttnn.deallocate(sb)
+            h = ttnn.gelu(h2)
+            ttnn.deallocate(h2)
+        else:
+            a = ttnn.repeat(ttnn.unsqueeze(xa, 2), (1, 1, L, 1))  # [B,R,L,256]
+            b = ttnn.repeat(ttnn.unsqueeze(x, 1), (1, e - s, 1, 1))
+            feat = ttnn.concat([ttnn.multiply(a, b), ttnn.subtract(a, b)], dim=-1)  # [B,R,L,512]
+            ttnn.deallocate(a); ttnn.deallocate(b)
+            h = ttnn.gelu(lin(feat, self.o0_w, self.o0_b))
+            ttnn.deallocate(feat)
         h2 = lin(h, self.o2_w, self.o2_b)
         ttnn.deallocate(h)
         return ln(h2, self.fln_w, self.fln_b)
@@ -3271,7 +3290,7 @@ class StructureHead(TorchWrapper):
                             pass
 
     def prepare_item(self, z_trunk, s_inputs, relpos, ref_pos, ref_charge, ref_mask, ref_element,
-                     ref_atom_name_chars, ref_space_uid, tok_idx, n_real=None):
+                     ref_atom_name_chars, ref_space_uid, tok_idx, n_real=None, free_z=True):
         """Build one fold's step-invariant pair conditioning on-device immediately (freeing z_trunk/relpos)
         and keep compact host atom inputs so draw_many() can stack B distinct folds into one traced rollout."""
         dmm = self.module
@@ -3287,7 +3306,8 @@ class StructureHead(TorchWrapper):
         zt = z_trunk if isinstance(z_trunk, ttnn.Tensor) else ft(z_trunk)
         rt = relpos.device(self.tt_device) if isinstance(relpos, PairLookup) else ft(relpos)
         z_cond = dmm.conditioning.cond_pair(zt, rt)
-        ttnn.deallocate(zt)
+        if free_z or zt is not z_trunk:
+            ttnn.deallocate(zt)
         ttnn.deallocate(rt)
         return dict(
             z=z_cond, s_inputs=s_inputs.float(), atom_feats=atom_feats.float(),
