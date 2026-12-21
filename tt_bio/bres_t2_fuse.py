@@ -662,7 +662,9 @@ def fused_bres_t2(
         writer_ct = [batch, st, kt_c, nt_z, mb, int(transpose_a), ncores, sem_p1_even, sem_p1_odd, sem_g_even, sem_g_odd, bc]
         writer_ct.extend(ttnn.TensorAccessorArgs(z).get_compile_time_args())
 
-        compute_ct = [batch, st, kt_c, nt_z, mb, int(transpose_a), int(transpose_b), sbw, bc, ncores]
+        import struct
+        eps_bits = struct.unpack("<I", struct.pack("<f", float(eps)))[0]
+        compute_ct = [batch, st, kt_c, nt_z, mb, int(transpose_a), int(transpose_b), sbw, bc, ncores, eps_bits]
 
         k_reader = ttnn.KernelDescriptor(
             kernel_source=os.path.join(kdir, "reader.cpp"),
