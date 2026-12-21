@@ -118,7 +118,7 @@ def collect_stats(T):
                      "TRANSITION_ADD_ROWS_STATS", "PAIR_INPLACE_STATS", "PAIR_BIAS_STATS",
                      "RESIDUAL_L1_STATS", "ATOM_L1_STATS") if hasattr(T, k)}
     for k in dir(dm):
-        if k.endswith("_STATS"):
+        if k.endswith("_STATS") or k.startswith("STATS_"):
             v = getattr(dm, k)
             out[f"dm.{k}"] = list(v) if isinstance(v, (list, tuple)) else v
     for k in ("T1_STATS", "T2_STATS"):
@@ -133,7 +133,7 @@ def reset_stats(T):
     import tt_bio.trimul_tail as tt1
     for mod in (T, dm, tt1):
         for k in dir(mod):
-            if k.endswith("_STATS"):
+            if k.endswith("_STATS") or k.startswith("STATS_"):
                 v = getattr(mod, k)
                 if isinstance(v, list):
                     for i in range(len(v)):
