@@ -1312,7 +1312,8 @@ def t2_eligible(x, ln_w, ln_b, wp, g, resid, wg=None, copy=None, stream16=False)
         # So may the moved x under `pair_x8t`: CB 0 takes x's format, the LN unpacks it. A bfp8 resid is
         # RFD4's stream16 z only (`pair_bfp8z`).
         if t.dtype != ttnn.bfloat16 and not (t is g and wg is None and t.dtype == ttnn.bfloat8_b) and not (
-                (t is x or t is resid and stream16) and copy is None and t.dtype == ttnn.bfloat8_b):
+                (t is x or t is resid and (stream16 or (wg is None and lever("pair_bfp8z"))))
+                and copy is None and t.dtype == ttnn.bfloat8_b):
             return "dtype"
         if t.memory_config() != ttnn.DRAM_MEMORY_CONFIG and not (
                 (t is x or t is g) and t.memory_config() == ttnn.L1_MEMORY_CONFIG
@@ -2699,6 +2700,8 @@ T1_G8_KEYS = {(12, 16, 12), (10, 20, 10), (14, 28, 14), (8, 16, 8), (12, 24, 12)
 # mask is 0/1 (`mask01`): compute then runs unmasked and the gathers zero `a` where the mask does (T1GMASK), which is
 # the unmasked result times the mask, value for value. T1_FG forces it on for the benches.
 T1_FG = False
+T1_FG_G8 = False
+T1_LUT2Z_PIPE = False
 T1_GMASK_STATS = [0]             # calls that actually moved a mask to the gather
 T1_GMASK = False                 # probe gather masking independently of the gate multiply
 T1_FG_KEYS = {(12, 16, 12), (4, 8, 4), (10, 20, 10), (14, 28, 14), (8, 16, 8), (16, 32, 16)}
@@ -3197,10 +3200,14 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
                 break
     base_grid = tuple(T1_GRID_OVERRIDE) if T1_GRID_OVERRIDE else grid
     is_wormhole = _tt().is_wormhole
-    g8 = bool(g8 or T1_G8) and pkey in T1_G8_KEYS
+    fg_b8 = (os.environ.get("TT_BIO_T1_FG_B8", "0") == "1") and not is_wormhole() and pkey == (4, 8, 4)
+    fg_g8 = (os.environ["TT_BIO_T1_FG_G8"] == "1" if "TT_BIO_T1_FG_G8" in os.environ else T1_FG_G8) and not is_wormhole() and pkey == (4, 8, 4)
+    fg_ab = (os.environ.get("TT_BIO_T1_FG_AB", "0") == "1")
+    fg_il_env = int(os.environ.get("TT_BIO_T1_FG_IL", "0") or 0)
+    g8 = bool(g8 or T1_G8) and pkey in T1_G8_KEYS or fg_g8
     sp_sig = _sigpoly(True, allow_lut2z=True)
     bh_fg = (device is not None and not is_wormhole() and pkey == (4, 8, 4)
-             and groups == 1 and not pair and stats is None and not (b8 or T1_B8) and not w8
+             and groups == 1 and not pair and stats is None and (not (b8 or T1_B8) or fg_b8) and not w8
              and not T1_ABL and not T1_GMASK and T1_L1_OUTPUT in ("auto", "")
              and t1_fgate(pkey, mask, fg, mask01) and sp_sig in (2, 4))
     auto_l1 = (T1_L1_OUTPUT == "auto" and device is not None and not is_wormhole()
@@ -3217,10 +3224,17 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
     if bh_fg:
         cand_sp = bool(sp or _t1_knob(T1_SPLIT, pkey, 0))
         if sp_sig == 4:
-            fg_cands = [(min(il, T1_ROWS) if T1_ROWS else 16, 4, 2, 1, 1),
-                        (min(il, T1_ROWS) if T1_ROWS else 8, 4, 2, 2, 0)]
-            dram_il, dram_fgd, dram_zpre, dram_zil = (min(il, T1_ROWS) if T1_ROWS else (8 if S <= 256 else 16), 2, 1, 1)
-            fg_lnb = True
+            _l4p = os.environ["TT_BIO_T1_LUT2Z_PIPE"] == "1" if "TT_BIO_T1_LUT2Z_PIPE" in os.environ else T1_LUT2Z_PIPE
+            if _l4p:
+                fg_cands = [(min(il, T1_ROWS) if T1_ROWS else 16, 4, 4, 2, 0),
+                            (min(il, T1_ROWS) if T1_ROWS else 8, 4, 4, 2, 0)]
+                dram_il, dram_fgd, dram_zpre, dram_zil = (min(il, T1_ROWS) if T1_ROWS else (8 if S <= 256 else 16), 4, 2, 0)
+                fg_lnb = 2
+            else:
+                fg_cands = [(min(il, T1_ROWS) if T1_ROWS else 16, 4, 2, 1, 1),
+                            (min(il, T1_ROWS) if T1_ROWS else 8, 4, 2, 2, 0)]
+                dram_il, dram_fgd, dram_zpre, dram_zil = (min(il, T1_ROWS) if T1_ROWS else (8 if S <= 256 else 16), 2, 1, 1)
+                fg_lnb = True
         else:
             # Bit-exact pipeline schedule for poly6 bh_fg (bzx-last-25ms): overlap z-reads behind write gathers
             # (T1_ZPIPE=2), double-buffer g_out trid=2 one_packet writes (T1_GOUT_FL=3), and use ln_batch=2
@@ -3230,27 +3244,40 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
             dram_il, dram_fgd, dram_zpre, dram_zil = (min(il, T1_ROWS) if T1_ROWS else 8, 4, 2, 0)
             fg_lnb = 2
         cb_mask = "gather" if mask is not None else False
+        if fg_il_env in (8, 16):
+            fg_cands = [(fg_il_env, 4, 4, 2, 0), (fg_il_env, 4, 2, 2, 0)]
+            dram_il = fg_il_env
         if T1_L1_OUTPUT == "auto" and (B, S) == (1, 512) and cand_sp:
             _free_l1 = _tq()._free_l1
             free = _free_l1(device)
+            tile_b = MG.tile_bytes(ttnn.bfloat8_b) if fg_b8 else BF16_TILE
             for cand_il, cand_nb, cand_fgd, cand_zpre, cand_zil in fg_cands:
                 cand_grid = t1_grid(base_grid, B * (S // TILE) ** 2 * (32 // cand_il))
+                if fg_b8 and cand_il == 8 and not t1_pair_free(B * (S // TILE) ** 2 * 4, cand_grid[0] * cand_grid[1], True):
+                    continue
                 cb = t1_cb_bytes(*pkey, cb_mask, nb=cand_nb, split=True, il=cand_il, fg=True,
-                                 ln_batch=fg_lnb, fgd=cand_fgd, zpre=cand_zpre)
-                share = -(-(C * S * S // 1024) // (cand_grid[0] * cand_grid[1])) * BF16_TILE
+                                 ln_batch=fg_lnb, fgd=cand_fgd, zpre=cand_zpre, b8=fg_b8, g8=fg_g8)
+                share = -(-(C * S * S // 1024) // (cand_grid[0] * cand_grid[1])) * tile_b
+                if fg_ab and fg_b8 and cb + 2 * share <= free:
+                    l1_out, il, grid, nb, split = "ab", cand_il, cand_grid, cand_nb, True
+                    b8, fg, gm = fg_b8, True, (mask is not None)
+                    t1_opts = (fg_lnb, True, False, 4, False, 1, True, cand_zil, True, True, cand_fgd, cand_zpre)
+                    planned = True
+                    break
                 if cb + share <= free:
                     l1_out, il, grid, nb, split = "a", cand_il, cand_grid, cand_nb, True
-                    b8, fg, gm = False, True, (mask is not None)
+                    b8, fg, gm = fg_b8, True, (mask is not None)
                     t1_opts = (fg_lnb, True, False, 4, False, 1, True, cand_zil, True, True, cand_fgd, cand_zpre)
                     planned = True
                     break
         if not planned and cand_sp:
             il = dram_il
             grid = t1_grid(base_grid, B * (S // TILE) ** 2 * (32 // il))
-            l1_out, nb, split, b8, fg, gm = "", 4, True, False, True, (mask is not None)
+            l1_out, nb, split, b8, fg, gm = "", 4, True, fg_b8, True, (mask is not None)
             t1_opts = (fg_lnb, True, False, 4, False, 1, True, dram_zil, True, True, dram_fgd, dram_zpre)
             planned = True
-        if planned and sp_sig == 2:
+        _lut2z_pipe = os.environ["TT_BIO_T1_LUT2Z_PIPE"] == "1" if "TT_BIO_T1_LUT2Z_PIPE" in os.environ else T1_LUT2Z_PIPE
+        if planned and (sp_sig == 2 or (sp_sig == 4 and _lut2z_pipe)):
             if not eff_zpipe and il >= 8:
                 eff_zpipe = 2
             if not eff_gout_fl and il % 2 == 0:

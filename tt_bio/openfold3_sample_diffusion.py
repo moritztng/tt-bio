@@ -35,12 +35,15 @@ forwards; ``fold()`` additionally runs the trunk + confidence heads -- see
 from __future__ import annotations
 
 import math
+import os
 
 import torch
 import ttnn
 
 from .envflags import env_flag
 from . import tenstorrent as _T
+
+COMPACT_MEAN = False
 from .tenstorrent import _dtype, dram_peak, pad_dim, trace_region_size
 from .openfold3_diffusion import OF3DiffusionConditioning
 from .openfold3_diffusion_module import OF3DiffusionModule
@@ -69,6 +72,64 @@ def _free_cached(obj):
     else:
         for v in obj:
             _free_cached(v)
+
+
+def _copy_tree(src, dst):
+    """Copy matching tensor leaves of ``src`` into ``dst`` in place (for persistent trace refresh)."""
+    if isinstance(dst, ttnn.Tensor):
+        if not isinstance(src, ttnn.Tensor):
+            return False
+        if (tuple(src.shape) != tuple(dst.shape)
+                or src.dtype != dst.dtype
+                or src.layout != dst.layout):
+            return False
+        ttnn.copy(src, dst)
+        return True
+    if dst is None or type(dst) in (int, float, bool, str):
+        return src == dst
+    if isinstance(dst, (tuple, list)):
+        if not isinstance(src, (tuple, list)) or len(src) != len(dst):
+            return False
+        return all(_copy_tree(a, b) for a, b in zip(src, dst))
+    return False
+
+
+def _superset_w(kidx_host, nb: int, nq: int = 32, nk: int = 128):
+    """Compute the atom-transformer superset width ``W`` from host ``key_block_idxs``, or None."""
+    if not isinstance(kidx_host, (list, tuple)) or not kidx_host:
+        return None
+    leads = []
+    arange_nb = torch.arange(nb) * nq
+    arange_nk = torch.arange(nk)
+    for src_k in kidx_host:
+        if not isinstance(src_k, torch.Tensor):
+            return None
+        idx = src_k.reshape(nb, nk).long()
+        ws = idx[:, 0]
+        off_k = ws - arange_nb
+        if not torch.equal(idx, ws[:, None] + arange_nk) or int(off_k.max()) > 0:
+            return None
+        leads.append(-(int(off_k.min()) // nq) * nq)
+    return max(leads) + nk
+
+
+def _free_many_entry(dev, entry, release_dev: bool = True):
+    if release_dev and entry.get("tid") is not None:
+        try:
+            ttnn.release_trace(dev, entry["tid"])
+        except Exception:
+            pass
+    if release_dev:
+        inv = entry.get("inv_cache")
+        if inv:
+            _free_cached(inv.values())
+        for t in entry.get("bufs", {}).values():
+            if isinstance(t, ttnn.Tensor):
+                ttnn.deallocate(t)
+            elif isinstance(t, (list, tuple)):
+                for x in t:
+                    if isinstance(x, ttnn.Tensor):
+                        ttnn.deallocate(x)
 
 
 def fourier_noise_emb(t: float, sigma_data: float, w: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
@@ -566,27 +627,66 @@ class OF3SampleDiffusion:
             tr_B = torch.stack([trans_list[k][i].float().reshape(1, 3) for k in range(B)], dim=0)
             nz_B = torch.cat([self._pad_atoms_host(noise_list[k][i].float(), n_atoms[k], NP)
                               for k in range(B)], dim=0).reshape(B, NP // 32, 96).contiguous()
+            nz_dt = ttnn.bfloat16 if os.environ.get("TT_BIO_OF3_NZ_BF16") == "1" else f32
             pre_smp.append((host(rt_B), host(tr_B),
-                            ttnn.from_torch(nz_B, layout=ttnn.ROW_MAJOR_LAYOUT, dtype=f32)))
+                            ttnn.from_torch(nz_B, layout=ttnn.ROW_MAJOR_LAYOUT, dtype=nz_dt)))
         return pre_smp
+
+    def release_many_trace_cache(self):
+        """Release all persistent ``rollout_many`` traces and static device buffers."""
+        cache = self.__dict__.get("_many_trace_cache")
+        if not cache:
+            return
+        cur_gen = _T.device_generation()
+        for key, entry in list(cache.items()):
+            _free_many_entry(self.device, entry, release_dev=(key[0] == cur_gen))
+        cache.clear()
+
+    def _get_edm_sched_dev(self, sched_key, pre_sc, pre_emb):
+        """Device-resident schedule scalars + precomputed ``dc.project_noise(emb)`` for all T steps."""
+        gen = _T.device_generation()
+        dev = self.device
+        dev_key = (gen, id(dev), sched_key)
+        dcache = self.__dict__.setdefault("_edm_sched_dev_cache", {})
+        for k in list(dcache.keys()):
+            if k[0] != gen:
+                dcache.pop(k, None)
+        entry = dcache.get(dev_key)
+        if entry is None:
+            T = len(pre_emb)
+            pre_sc_dev = [[ttnn.to_device(x, dev) for x in pre_sc[i]] for i in range(T)]
+            pre_nproj_dev = []
+            for i in range(T):
+                emb_d = ttnn.to_device(pre_emb[i], dev)
+                pre_nproj_dev.append(self.dc.project_noise(emb_d))
+                ttnn.deallocate(emb_d)
+            entry = (pre_sc_dev, pre_nproj_dev)
+            dcache[dev_key] = entry
+        return entry
 
     def rollout_many(self, xl_inits, atom_masks_host, si_trunks, si_inputs, zij_pads,
                      cl_pads, plms, amcs, idxs_host, kidx_list, valid_list, mb_list,
                      means_host, tok_masks, tok_pads, tok_col_pads,
                      n_atoms, NP, nb, n_token, n_tok_pad,
                      rots_list, trans_list, noise_list, t_list, c_tau_list,
-                     step_scale, progress_fn=None, pre_smp=None, kidx_host=None):
+                     step_scale, progress_fn=None, pre_smp=None, kidx_host=None, tok_masks_host=None):
         """Batched cross-fold rollout: B distinct folds in ONE traced [B, NP, 3] edm_device loop.
 
         All B folds share `(n_token, n_tok_pad, NP, nb)` and step schedule, while each fold keeps
         its own `n_atom`, masks, trunk conditioning, atom-to-token maps, and RNG draws. Returns a
-        list of B host fp32 [n_atoms[k], 3] coordinate tensors."""
+        list of B host fp32 [n_atoms[k], 3] coordinate tensors.
+
+        Supports:
+          - Opt-in persistent cross-call trace reuse (`OF3_DIFFUSION_PERSIST_TRACE=1`, default `0`;
+            kept off because `_refresh_entry` is slower than step-0+capture and triggers pLDDT/slot-0
+            corruption on CALL 1+/2+ at B=4/B=6).
+          - Block-sparse atom->token aggregation (`dit_sparse_a2t` via `tt_bio.sparse_bmm`).
+          - Opt-in device-resident schedule scalars + precomputed `n_proj[0..T-1]` + bulk-uploaded RNG
+            draws (`TT_BIO_OF3_STAGE_MODE=dev|dev_sc|h2d`, default `h2d`)."""
         B = len(xl_inits)
         T = len(t_list)
         dev, f32, act = self.device, ttnn.float32, self._act_dtype
         sd = self.sigma_data
-        up = lambda x, dt=f32: ttnn.from_torch(x.float().contiguous(), layout=ttnn.TILE_LAYOUT,
-                                               device=dev, dtype=dt)
         host = lambda x, dt=f32: ttnn.from_torch(x.float().contiguous(), layout=ttnn.TILE_LAYOUT,
                                                  dtype=dt)
         ckc = ttnn.init_device_compute_kernel_config(
@@ -614,8 +714,8 @@ class OF3SampleDiffusion:
             if NP > ik.shape[0]:
                 ik = torch.nn.functional.pad(ik, (0, NP - ik.shape[0]), value=0)
             idx_parts.append((ik + k * n_tok_pad).to(torch.int32))
-        idx_B = ttnn.from_torch(torch.cat(idx_parts, dim=0).reshape(1, B * NP).contiguous(),
-                                dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=dev)
+        idx_host_tt = ttnn.from_torch(torch.cat(idx_parts, dim=0).reshape(1, B * NP).contiguous(),
+                                      dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT)
 
         # Per-fold atom->token mean matrix padded to [B, n_token, NP]
         mean_parts = []
@@ -624,21 +724,35 @@ class OF3SampleDiffusion:
             if NP > n_atoms[k]:
                 mk = torch.nn.functional.pad(mk, (0, NP - n_atoms[k]), value=0.0)
             mean_parts.append(mk)
-        mean_B = _T.upload(torch.stack(mean_parts, dim=0), act, dev)  # [B, n_token, NP]
+        mean_stacked = torch.stack(mean_parts, dim=0)  # [B, n_token, NP]
+
+        # B2: optional exact block-sparse atom->token aggregation (dit_sparse_a2t)
+        use_sparse = (not _T.is_wormhole() and act == ttnn.bfloat16 and _T.lever("dit_sparse_a2t"))
+        sp_buf_host = None
+        sp_kspan = 0
+        mean_upload = mean_stacked
+        _compact_mean = ((os.environ["TT_BIO_OF3_COMPACT_MEAN"] == "1" if "TT_BIO_OF3_COMPACT_MEAN" in os.environ else COMPACT_MEAN)
+                         or os.environ.get("TT_BIO_OF3_SKIP_DENSE_MEAN") == "1")
+        if use_sparse:
+            from . import sparse_bmm as _sbmm
+            _sp_buf, _sp_ks = _sbmm.window_starts(mean_stacked)
+            if _sp_buf is not None:
+                sp_buf_host = ttnn.from_torch(_sp_buf, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT)
+                sp_kspan = int(_sp_ks)
+                if _compact_mean:
+                    mean_upload = _sbmm.pack_windows(mean_stacked, _sp_buf, sp_kspan)
 
         # Stacked masks and initial coords [B, NP, ...]
         m_np = torch.cat([self._pad_atoms_host(atom_masks_host[k][:, None], n_atoms[k], NP)
                           for k in range(B)], dim=0)  # [B, NP, 1]
-        m_dev = up(m_np)
         mrow_parts = [(self._pad_atoms_host(atom_masks_host[k][:, None], n_atoms[k], NP)
                        / atom_masks_host[k].sum().clamp_min(1.0)).transpose(1, 2)
                       for k in range(B)]
-        mrow_dev = up(torch.cat(mrow_parts, dim=0))  # [B, 1, NP]
+        mrow_np = torch.cat(mrow_parts, dim=0)  # [B, 1, NP]
         xl0 = torch.cat([self._pad_atoms_host(xl_inits[k].float(), n_atoms[k], NP)
                          for k in range(B)], dim=0)  # [B, NP, 3]
-        xl_buf = up(xl0)
 
-        # Cached schedule scalars + fourier embeddings
+        # Cached schedule scalars + fourier embeddings (+ device-resident pre_sc_dev / pre_nproj_dev)
         sched_key = (T, float(sd), float(step_scale), act,
                      tuple(float(x) for x in t_list), tuple(float(x) for x in c_tau_list))
         sched_cache = self.__dict__.setdefault("_edm_sched_cache", {})
@@ -655,26 +769,278 @@ class OF3SampleDiffusion:
         else:
             pre_sc, pre_emb = cached_sched
 
+        stage_mode = os.environ.get("TT_BIO_OF3_STAGE_MODE", "h2d")
+        if stage_mode not in ("dev", "dev_sc", "h2d"):
+            stage_mode = "dev"
+        pre_sc_dev = pre_nproj_dev = None
+        if stage_mode in ("dev", "dev_sc"):
+            pre_sc_dev, pre_nproj_dev = self._get_edm_sched_dev(sched_key, pre_sc, pre_emb)
+
         # Stack per-step RNG draws across B folds (already built in background if pre_smp passed)
         if pre_smp is None:
             pre_smp = self.pack_rollout_many_steps(rots_list, trans_list, noise_list, n_atoms, NP)
 
-        st_sc = [ttnn.to_device(x, dev) for x in pre_sc[0]]
-        st_emb = ttnn.to_device(pre_emb[0], dev)
-        st_rt, st_tr, st_nz = (ttnn.to_device(x, dev) for x in pre_smp[0])
-        inv_cache: dict = {}
+        use_nproj_pre = _T.lever("of3_nproj_pre")
+        pre_nproj = None
+        if use_nproj_pre and stage_mode not in ("dev", "dev_sc"):
+            np_cache = self.__dict__.setdefault("_edm_nproj_cache", {})
+            np_key = (sched_key, id(dev), self.dc.w_lin_n.buffer_address(), self.dc.ln_n.buffer_address())
+            pre_nproj = np_cache.get(np_key)
+            if pre_nproj is None and not _T.CAPTURING[0]:
+                pre_nproj = []
+                for _i in range(T):
+                    _ne = ttnn.to_device(pre_emb[_i], dev)
+                    _np = self.dc.project_noise(_ne)
+                    pre_nproj.append(ttnn.from_device(_np))
+                    ttnn.deallocate(_ne); ttnn.deallocate(_np)
+                np_cache[np_key] = pre_nproj
+        use_alg_upd = _T.lever("of3_alg_update")
+        pre_ab = None
+        if use_alg_upd:
+            ab_cache = self.__dict__.setdefault("_edm_ab_cache", {})
+            pre_ab = ab_cache.get(sched_key)
+            if pre_ab is None:
+                _sc_raw = [edm_step_scalars(float(t_list[i]), float(c_tau_list[i]), sd, step_scale)
+                           for i in range(T)]
+                pre_ab = [
+                    (host(torch.tensor(1.0 + _h * _it * (1.0 - _cs), dtype=torch.float64).reshape(1, 1, 1)),
+                     host(torch.tensor(-_h * _it * _co, dtype=torch.float64).reshape(1, 1, 1)))
+                    for (_is, _cs, _co, _it, _h) in _sc_raw
+                ]
+                ab_cache[sched_key] = pre_ab
+        pre_ab_dev = None
+        if use_alg_upd and stage_mode in ("dev", "dev_sc"):
+            abd_cache = self.__dict__.setdefault("_edm_ab_dev_cache", {})
+            abd_key = (_T.device_generation(), id(dev), sched_key)
+            for _k in list(abd_cache.keys()):
+                if _k[0] != _T.device_generation():
+                    abd_cache.pop(_k, None)
+            pre_ab_dev = abd_cache.get(abd_key)
+            if pre_ab_dev is None:
+                pre_ab_dev = [(ttnn.to_device(a, dev), ttnn.to_device(b, dev)) for (a, b) in pre_ab]
+                abd_cache[abd_key] = pre_ab_dev
+        # Pre-upload per-step RNG draws to device when stage_mode == "dev" (zero H2D in loop!)
+        rt_dev = tr_dev = nz_dev = None
+        if stage_mode == "dev":
+            rt_dev = [ttnn.to_device(pre_smp[i][0], dev) for i in range(T)]
+            tr_dev = [ttnn.to_device(pre_smp[i][1], dev) for i in range(T)]
+            nz_dev = [ttnn.to_device(pre_smp[i][2], dev) for i in range(T)]
+
+        # B1: Check persistent cross-call trace cache eligibility
+        traced = TRACE and trace_region_size() > 0
+        persist_on = (
+            traced
+            and os.environ.get("OF3_DIFFUSION_PERSIST_TRACE", "0") == "1" and not use_nproj_pre and not use_alg_upd
+            and kidx_host is not None
+            and self.dm.enc_at._sdpa32
+            and self.dm.dec.at._sdpa32
+        )
+        sup_w = _superset_w(kidx_host, nb) if persist_on else None
+        if sup_w is None:
+            persist_on = False
+        rows_dit = _T.sdpa32_rows(n_tok_pad) if self.dm.dit.blocks[0].sdpa32 else n_tok_pad
+        # Persistent cache stores at most 2 shapes (prevents DRAM growth in variable-length serving)
+        max_persist = max(1, int(os.environ.get("OF3_DIFFUSION_PERSIST_MAX", "2")))
+        p_cache = self.__dict__.setdefault("_many_trace_cache", {})
+        cur_gen = _T.device_generation()
+        for k in [k for k in p_cache if k[0] != cur_gen]:
+            _free_many_entry(dev, p_cache.pop(k), release_dev=False)
+
+        use_nproj_buf = (stage_mode in ("dev", "dev_sc"))
+        p_key = None
+        hit_entry = None
+        if persist_on:
+            # Build lever fingerprint lazily via sorted enabled set if available, else env string
+            _lv_fn = getattr(_T, "enabled_levers", None)
+            _lv_fp = tuple(sorted(_lv_fn())) if callable(_lv_fn) else os.environ.get("TT_BIO_LEVERS", "")
+            p_key = (
+                cur_gen, id(dev), B, n_token, n_tok_pad, NP, nb, sup_w,
+                sp_kspan, bool(_compact_mean and sp_kspan > 0), bool(use_nproj_buf), act, _lv_fp,
+                str(self.dm.dit.blocks[0].l1(cl_pad_B).get("memory_config", "DRAM")),
+            )
+            hit_entry = p_cache.get(p_key)
+
+        def _refresh_entry(entry):
+            bufs = entry["bufs"]
+            inv = entry["inv_cache"]
+            # Copy per-call host inputs into static buffers (fixed device addresses)
+            ttnn.copy_host_to_device_tensor(host(m_np), bufs["m_dev"])
+            ttnn.copy_host_to_device_tensor(host(mrow_np), bufs["mrow_dev"])
+            ttnn.copy_host_to_device_tensor(host(xl0), bufs["xl_buf"])
+            ttnn.copy_host_to_device_tensor(idx_host_tt, bufs["idx_B"])
+            if bufs["mean_B"] is not None:
+                ttnn.copy_host_to_device_tensor(host(mean_upload, act), bufs["mean_B"])
+            if sp_buf_host is not None:
+                ttnn.copy_host_to_device_tensor(sp_buf_host, bufs["sp_starts_B"])
+            # Copy per-call device tensors into static buffers (pure DRAM->DRAM, zero malloc)
+            for name, src_t in (
+                ("cl_pad_B", cl_pad_B),
+                ("plm_B", plm_B),
+                ("amc_B", amc_B),
+                ("tok_pad_B", tok_pad_B),
+                ("tok_col_pad_B", tok_col_pad_B),
+                ("tok_mask_B", tok_mask_B),
+            ):
+                if not _copy_tree(src_t, bufs[name]):
+                    return False
+            # Refresh dc.single_proj
+            sp_key = (id(self.dc), "single_proj")
+            if sp_key in inv:
+                new_sp = self.dc.single_proj(si_trunk_B, si_input_B)
+                ok = _copy_tree(new_sp, inv[sp_key])
+                ttnn.deallocate(new_sp)
+                if not ok:
+                    return False
+            # Refresh token DiT masks + pair_bias32 (chunk-by-chunk copy into static buffers)
+            dit = self.dm.dit
+            mk_key = (id(dit), "masks", rows_dit)
+            if mk_key not in inv:
+                return False
+            N_mk = int(tok_pad_B.shape[-1])
+            new_mk = dit._masks(tok_pad_B, N_mk, N_mk, rows_dit, token_mask_host=tm_host_B)
+            ok = _copy_tree(new_mk, inv[mk_key])
+            _free_cached(new_mk)
+            if not ok:
+                return False
+            tok_ones = dit._tok_ones.get(rows_dit, False)
+            if not dit._populate_pair_bias32(zij_B, inv[mk_key][0], inv, tok_ones, copy_into=True):
+                return False
+            # Refresh encoder + decoder atom-transformer invariants + superset
+            for at in (self.dm.enc_at, self.dm.dec.at):
+                bi_key = (id(at), "block_invariants")
+                sup_key = (id(at), "superset")
+                if bi_key not in inv or sup_key not in inv:
+                    return False
+                new_bi = at._invariants(cl_pad_B, plm_B, kidx_list, valid_B, nb, sup_only=True)
+                ok = _copy_tree(new_bi, inv[bi_key])
+                if not ok:
+                    _free_cached(new_bi)
+                    return False
+                new_sup = at._superset(new_bi[0], mb_c, kidx_list, cl_pad_B, nb, kidx_host=kidx_host)
+                _free_cached(new_bi)
+                ok = bool(new_sup) and _copy_tree(new_sup, inv[sup_key])
+                if new_sup:
+                    _free_cached(new_sup)
+                if not ok:
+                    return False
+            return True
+
+        reused = False
+        if hit_entry is not None:
+            if _refresh_entry(hit_entry):
+                reused = True
+                tid = hit_entry["tid"]
+                bufs = hit_entry["bufs"]
+                inv_cache = hit_entry["inv_cache"]
+            else:
+                _free_many_entry(dev, p_cache.pop(p_key), release_dev=True)
+                hit_entry = None
+
+        if not reused:
+            # Evict oldest persistent entries before allocating a fresh trace
+            if persist_on:
+                while len(p_cache) >= max_persist:
+                    old_k = next(iter(p_cache))
+                    _free_many_entry(dev, p_cache.pop(old_k), release_dev=True)
+            idx_B_d = ttnn.to_device(idx_host_tt, dev)
+            mean_B_d = _T.upload(mean_upload, act, dev)
+            sp_starts_d = ttnn.to_device(sp_buf_host, dev) if sp_buf_host is not None else None
+            m_dev_d = ttnn.to_device(host(m_np), dev)
+            mrow_dev_d = ttnn.to_device(host(mrow_np), dev)
+            xl_buf_d = ttnn.to_device(host(xl0), dev)
+            st_sc_d = [ttnn.to_device(x, dev) for x in pre_sc[0]]
+            st_emb_d = None if use_nproj_buf else ttnn.to_device(pre_nproj[0] if pre_nproj is not None else pre_emb[0], dev)
+            st_alpha_d = ttnn.to_device(pre_ab[0][0], dev) if use_alg_upd else None
+            st_beta_d = ttnn.to_device(pre_ab[0][1], dev) if use_alg_upd else None
+            st_nproj_d = ttnn.clone(pre_nproj_dev[0]) if use_nproj_buf else None
+            st_rt_d, st_tr_d, st_nz_d = (ttnn.to_device(x, dev) for x in pre_smp[0])
+            # For persistent traces, own dedicated static copies of per-call device tensors
+            if persist_on:
+                s_cl = ttnn.clone(cl_pad_B)
+                s_plm = ttnn.clone(plm_B)
+                s_amc = ttnn.clone(amc_B)
+                s_tpad = ttnn.clone(tok_pad_B)
+                s_tcpad = ttnn.clone(tok_col_pad_B)
+                s_tmask = ttnn.clone(tok_mask_B)
+            else:
+                s_cl, s_plm, s_amc, s_tpad, s_tcpad, s_tmask = (
+                    cl_pad_B, plm_B, amc_B, tok_pad_B, tok_col_pad_B, tok_mask_B)
+            bufs = {
+                "m_dev": m_dev_d, "mrow_dev": mrow_dev_d, "xl_buf": xl_buf_d,
+                "idx_B": idx_B_d, "mean_B": mean_B_d, "sp_starts_B": sp_starts_d,
+                "st_sc": st_sc_d, "st_emb": st_emb_d, "st_nproj": st_nproj_d, "st_alpha": st_alpha_d, "st_beta": st_beta_d,
+                "st_rt": st_rt_d, "st_tr": st_tr_d, "st_nz": st_nz_d,
+                "cl_pad_B": s_cl, "plm_B": s_plm, "amc_B": s_amc,
+                "tok_pad_B": s_tpad, "tok_col_pad_B": s_tcpad, "tok_mask_B": s_tmask,
+            }
+            inv_cache = {}
+            tid = None
+
+        m_dev = bufs["m_dev"]
+        mrow_dev = bufs["mrow_dev"]
+        xl_buf = bufs["xl_buf"]
+        idx_B = bufs["idx_B"]
+        mean_B = bufs["mean_B"]
+        sp_meta = (bufs["sp_starts_B"], sp_kspan) if (bufs["sp_starts_B"] is not None and sp_kspan > 0) else None
+        tm_host_B = None
+        if tok_masks_host is not None and os.environ.get("TT_BIO_OF3_HOST_TM", "1") == "1":
+            tm_host_B = torch.zeros(B, n_tok_pad, dtype=torch.float32)
+            for _k in range(B):
+                _tmk = tok_masks_host[_k].float().reshape(-1)
+                tm_host_B[_k, :_tmk.numel()] = _tmk
+        st_sc = bufs["st_sc"]
+        st_emb = bufs["st_emb"]
+        st_nproj = bufs["st_nproj"]
+        st_alpha = bufs["st_alpha"]
+        st_beta = bufs["st_beta"]
+        st_rt = bufs["st_rt"]
+        st_tr = bufs["st_tr"]
+        st_nz = bufs["st_nz"]
+        s_cl = bufs["cl_pad_B"]
+        s_plm = bufs["plm_B"]
+        s_amc = bufs["amc_B"]
+        s_tpad = bufs["tok_pad_B"]
+        s_tcpad = bufs["tok_col_pad_B"]
+        s_tmask = bufs["tok_mask_B"]
 
         def stage(i):
-            for src, dst in zip(pre_sc[i], st_sc):
-                ttnn.copy_host_to_device_tensor(src, dst)
-            ttnn.copy_host_to_device_tensor(pre_emb[i], st_emb)
-            ttnn.copy_host_to_device_tensor(pre_smp[i][0], st_rt)
-            ttnn.copy_host_to_device_tensor(pre_smp[i][1], st_tr)
-            ttnn.copy_host_to_device_tensor(pre_smp[i][2], st_nz)
+            if pre_sc_dev is not None:
+                if pre_ab_dev is not None:
+                    ttnn.copy(pre_sc_dev[i][0], st_sc[0])
+                    ttnn.copy(pre_ab_dev[i][0], st_alpha)
+                    ttnn.copy(pre_ab_dev[i][1], st_beta)
+                else:
+                    for src, dst in zip(pre_sc_dev[i], st_sc):
+                        ttnn.copy(src, dst)
+                ttnn.copy(pre_nproj_dev[i], st_nproj)
+            else:
+                if use_alg_upd:
+                    ttnn.copy_host_to_device_tensor(pre_sc[i][0], st_sc[0])
+                    ttnn.copy_host_to_device_tensor(pre_ab[i][0], st_alpha)
+                    ttnn.copy_host_to_device_tensor(pre_ab[i][1], st_beta)
+                else:
+                    for src, dst in zip(pre_sc[i], st_sc):
+                        ttnn.copy_host_to_device_tensor(src, dst)
+                ttnn.copy_host_to_device_tensor(pre_nproj[i] if pre_nproj is not None else pre_emb[i], st_emb)
+            if rt_dev is not None:
+                ttnn.copy(rt_dev[i], st_rt)
+                ttnn.copy(tr_dev[i], st_tr)
+                ttnn.copy(nz_dev[i], st_nz)
+            else:
+                ttnn.copy_host_to_device_tensor(pre_smp[i][0], st_rt)
+                ttnn.copy_host_to_device_tensor(pre_smp[i][1], st_tr)
+                ttnn.copy_host_to_device_tensor(pre_smp[i][2], st_nz)
+
 
         def step():
             inv_s, c_skip, c_out, inv_t, h = st_sc
-            nz = ttnn.to_layout(ttnn.reshape(st_nz, (B, NP, 3)), ttnn.TILE_LAYOUT)
+            nz_rm = ttnn.reshape(st_nz, (B, NP, 3))
+            nz_t = ttnn.to_layout(nz_rm, ttnn.TILE_LAYOUT)
+            if nz_t.dtype != f32:
+                nz = ttnn.typecast(nz_t, f32)
+                ttnn.deallocate(nz_t)
+            else:
+                nz = nz_t
             mean = _matmul_f32(mrow_dev, xl_buf, ckc)                   # [B, 1, 3]
             xc = ttnn.subtract(xl_buf, mean)
             xr = _matmul_f32(xc, st_rt, ckc)                            # [B, NP, 3]
@@ -689,34 +1055,44 @@ class OF3SampleDiffusion:
             if rl_a is not rl:
                 ttnn.deallocate(rl)
 
-            si = self.dc.single(si_trunk_B, si_input_B, st_emb, tok_mask_B, cache=inv_cache)
+            si = self.dc.single(si_trunk_B, si_input_B, st_emb, s_tmask,
+                                cache=inv_cache,
+                                n_proj=st_nproj if st_nproj is not None else (st_emb if pre_nproj is not None else None))
             si_pad = pad_dim(si, act, n_token, n_tok_pad)
             if si_pad is not si:
                 ttnn.deallocate(si)
             o = self.dm.denoise_cross_fold(
-                rl_a, si_pad, cl_pad_B, plm_B, zij_B, amc_B,
+                rl_a, si_pad, s_cl, s_plm, zij_B, s_amc,
                 idx_B, kidx_list, valid_B, mb_c, mean_B,
-                tok_pad_B, tok_col_pad_B, NP, nb, n_token, n_tok_pad, inv_cache,
-                kidx_host=kidx_host)
+                s_tpad, s_tcpad, NP, nb, n_token, n_tok_pad, inv_cache,
+                kidx_host=kidx_host, sp_meta=sp_meta, token_mask_host=tm_host_B)
             ttnn.deallocate(si_pad); ttnn.deallocate(rl_a)
 
             ru = ttnn.typecast(o, f32) if o.dtype != f32 else o
             if ru is not o:
                 ttnn.deallocate(o)
-            a = ttnn.multiply(xnm, c_skip)
-            b = ttnn.multiply(ru, c_out)
-            xd0 = ttnn.add(a, b)
-            xd = ttnn.multiply(xd0, m_dev)
-            d0 = ttnn.subtract(xn, xd)
-            d = ttnn.multiply(d0, inv_t)
-            hd = ttnn.multiply(d, h)
-            xnew = ttnn.add(xn, hd)
-            ttnn.copy(xnew, xl_buf)
-            for y in (ru, a, b, xd0, xd, d0, d, hd, xnew, xn, xnm):
-                ttnn.deallocate(y)
+            if use_alg_upd:
+                rum = ttnn.multiply(ru, m_dev)
+                axn = ttnn.multiply(xnm, st_alpha)
+                bru = ttnn.multiply(rum, st_beta)
+                xnew = ttnn.add(axn, bru)
+                ttnn.copy(xnew, xl_buf)
+                for y in (ru, rum, axn, bru, xnew, xn, xnm):
+                    ttnn.deallocate(y)
+            else:
+                a = ttnn.multiply(xnm, c_skip)
+                b = ttnn.multiply(ru, c_out)
+                xd0 = ttnn.add(a, b)
+                xd = ttnn.multiply(xd0, m_dev)
+                d0 = ttnn.subtract(xn, xd)
+                d = ttnn.multiply(d0, inv_t)
+                hd = ttnn.multiply(d, h)
+                xnew = ttnn.add(xn, hd)
+                ttnn.copy(xnew, xl_buf)
+                for y in (ru, a, b, xd0, xd, d0, d, hd, xnew, xn, xnm):
+                    ttnn.deallocate(y)
 
-        tid = None
-        traced = TRACE and trace_region_size() > 0
+        stored_persist = reused
         try:
             for tau in range(T):
                 if progress_fn:
@@ -740,15 +1116,31 @@ class OF3SampleDiffusion:
                         ttnn.release_trace(dev, tid)
                         tid = None
                         traced = False
+            if persist_on and not reused and tid is not None:
+                p_cache[p_key] = {"tid": tid, "bufs": bufs, "inv_cache": inv_cache}
+                stored_persist = True
             xl_all = torch.Tensor(ttnn.to_torch(xl_buf)).float().reshape(B, NP, 3)
             out = [xl_all[k, :n_atoms[k]].clone() for k in range(B)]
         finally:
-            if tid is not None:
-                ttnn.release_trace(dev, tid)
-            _free_cached(inv_cache.values())
-            for y in [m_dev, mrow_dev, xl_buf, st_emb, st_rt, st_tr, st_nz, *st_sc,
-                      idx_B, mean_B]:
-                ttnn.deallocate(y)
+            if rt_dev is not None:
+                for grp in (rt_dev, tr_dev, nz_dev):
+                    for y in grp:
+                        ttnn.deallocate(y)
+            if not stored_persist:
+                if tid is not None:
+                    ttnn.release_trace(dev, tid)
+                _free_cached(inv_cache.values())
+                for name, y in bufs.items():
+                    if y is None:
+                        continue
+                    if not persist_on and name in ("cl_pad_B", "plm_B", "amc_B", "tok_pad_B", "tok_col_pad_B", "tok_mask_B"):
+                        continue
+                    if isinstance(y, ttnn.Tensor):
+                        ttnn.deallocate(y)
+                    elif isinstance(y, (list, tuple)):
+                        for z in y:
+                            if isinstance(z, ttnn.Tensor):
+                                ttnn.deallocate(z)
             if B > 1:
                 for y in (si_trunk_B, si_input_B, zij_B, cl_pad_B, plm_B, amc_B,
                           valid_B, tok_mask_B, tok_pad_B, tok_col_pad_B):

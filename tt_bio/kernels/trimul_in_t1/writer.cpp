@@ -236,15 +236,46 @@ void kernel_main() {
             const uint32_t tg = get_tile_size(go_cb);    // bf16, or bfp8 under trimul_t1g8
 #if T1WSTREAM
             constexpr uint32_t GSBW = NG % 4 == 0 ? 4 : (NG % 2 == 0 ? 2 : 1);
+            constexpr bool WS_DBL = ((T1_GOUT_FL == 1) || (T1_GOUT_FL == 3)) && (IL % 2 == 0);
+            constexpr bool WS_TRID = (T1_GOUT_FL == 2) || (T1_GOUT_FL == 3);
             for (uint32_t n0 = 0; n0 < NG; n0 += GSBW) {
                 uint32_t page = page0 + n0;
-                for (uint32_t il = 0; il < IL; ++il, page += St * NTGT) {
-                    cb_wait_front(go_cb, GSBW);
-                    uint32_t r = get_read_ptr(go_cb);
-                    for (uint32_t n = 0; n < GSBW; ++n, r += tg)
-                        if constexpr (!(ABL & 64) && !(ABL & 8192)) noc_async_write_page(page + n, og, r);
-                    noc_async_writes_flushed();
-                    cb_pop_front(go_cb, GSBW);
+                if constexpr (WS_DBL) {
+                    for (uint32_t il = 0; il < IL; il += 2, page += 2 * St * NTGT) {
+                        cb_wait_front(go_cb, GSBW);
+                        uint32_t r0 = get_read_ptr(go_cb);
+                        for (uint32_t n = 0; n < GSBW; ++n, r0 += tg) {
+                            if constexpr (!(ABL & 64) && !(ABL & 8192)) {
+                                if constexpr (WS_TRID)
+                                    noc_async_write_one_packet_with_trid(r0, og.get_noc_addr(page + n), tg, 2);
+                                else
+                                    noc_async_write_page(page + n, og, r0);
+                            }
+                        }
+                        cb_wait_front(go_cb, 2 * GSBW);
+                        uint32_t r1 = get_read_ptr(go_cb) + GSBW * tg;
+                        const uint32_t p1 = page + St * NTGT;
+                        for (uint32_t n = 0; n < GSBW; ++n, r1 += tg) {
+                            if constexpr (!(ABL & 64) && !(ABL & 8192)) {
+                                if constexpr (WS_TRID)
+                                    noc_async_write_one_packet_with_trid(r1, og.get_noc_addr(p1 + n), tg, 2);
+                                else
+                                    noc_async_write_page(p1 + n, og, r1);
+                            }
+                        }
+                        if constexpr (WS_TRID) noc_async_write_flushed_with_trid(2);
+                        else noc_async_writes_flushed();
+                        cb_pop_front(go_cb, 2 * GSBW);
+                    }
+                } else {
+                    for (uint32_t il = 0; il < IL; ++il, page += St * NTGT) {
+                        cb_wait_front(go_cb, GSBW);
+                        uint32_t r = get_read_ptr(go_cb);
+                        for (uint32_t n = 0; n < GSBW; ++n, r += tg)
+                            if constexpr (!(ABL & 64) && !(ABL & 8192)) noc_async_write_page(page + n, og, r);
+                        noc_async_writes_flushed();
+                        cb_pop_front(go_cb, GSBW);
+                    }
                 }
             }
 #else

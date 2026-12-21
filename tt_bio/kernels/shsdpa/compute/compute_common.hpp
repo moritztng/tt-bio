@@ -552,7 +552,6 @@ void mul_block_bcast_cols(uint32_t in0_cb, uint32_t in1_cb, uint32_t out_cb) {
  */
 template <uint32_t rows, uint32_t cols, uint32_t G>
 void mul_block_bcast_cols_gated(uint32_t in0_cb, uint32_t in1_cb, uint32_t gate_cb, uint32_t out_cb) {
-    static_assert(cols == 1, "the gate epilogue needs one tile column per q row (head_dim == 32)");
     static_assert(rows % G == 0, "GATE_GRANULARITY must divide Sq_chunk_t");
     constexpr uint32_t num_tiles = rows * cols;
 
@@ -561,30 +560,59 @@ void mul_block_bcast_cols_gated(uint32_t in0_cb, uint32_t in1_cb, uint32_t gate_
     cb_wait_front(gate_cb, num_tiles);
     cb_reserve_back(out_cb, num_tiles);
 
-    for (uint32_t i = 0; i < rows; i += G) {
-        tile_regs_acquire();
-        mul_bcast_cols_init_short(in0_cb, in1_cb);
-        for (uint32_t j = 0; j < G; ++j) {
-            mul_tiles_bcast_cols(in0_cb, in1_cb, i + j, i + j, j);
+    if constexpr (cols == 1) {
+        for (uint32_t i = 0; i < rows; i += G) {
+            tile_regs_acquire();
+            mul_bcast_cols_init_short(in0_cb, in1_cb);
+            for (uint32_t j = 0; j < G; ++j) {
+                mul_tiles_bcast_cols(in0_cb, in1_cb, i + j, i + j, j);
+            }
+            copy_tile_to_dst_init_short(gate_cb);
+            for (uint32_t j = 0; j < G; ++j) {
+                copy_tile(gate_cb, i + j, G + j);
+            }
+            sigmoid_tile_init();
+            for (uint32_t j = 0; j < G; ++j) {
+                sigmoid_tile(G + j);
+            }
+            mul_binary_tile_init();
+            for (uint32_t j = 0; j < G; ++j) {
+                mul_binary_tile(j, G + j, j);
+            }
+            tile_regs_commit();
+            tile_regs_wait();
+            for (uint32_t j = 0; j < G; ++j) {
+                pack_tile(j, out_cb);
+            }
+            tile_regs_release();
         }
-        copy_tile_to_dst_init_short(gate_cb);
-        for (uint32_t j = 0; j < G; ++j) {
-            copy_tile(gate_cb, i + j, G + j);
+    } else {
+        static_assert(cols <= G, "GATE_EPILOGUE requires cols <= GATE_GRANULARITY");
+        for (uint32_t r = 0; r < rows; ++r) {
+            tile_regs_acquire();
+            mul_bcast_cols_init_short(in0_cb, in1_cb);
+            for (uint32_t c = 0; c < cols; ++c) {
+                mul_tiles_bcast_cols(in0_cb, in1_cb, r * cols + c, r, c);
+            }
+            copy_tile_to_dst_init_short(gate_cb);
+            for (uint32_t c = 0; c < cols; ++c) {
+                copy_tile(gate_cb, r * cols + c, cols + c);
+            }
+            sigmoid_tile_init();
+            for (uint32_t c = 0; c < cols; ++c) {
+                sigmoid_tile(cols + c);
+            }
+            mul_binary_tile_init();
+            for (uint32_t c = 0; c < cols; ++c) {
+                mul_binary_tile(c, cols + c, c);
+            }
+            tile_regs_commit();
+            tile_regs_wait();
+            for (uint32_t c = 0; c < cols; ++c) {
+                pack_tile(c, out_cb);
+            }
+            tile_regs_release();
         }
-        sigmoid_tile_init();
-        for (uint32_t j = 0; j < G; ++j) {
-            sigmoid_tile(G + j);
-        }
-        mul_binary_tile_init();
-        for (uint32_t j = 0; j < G; ++j) {
-            mul_binary_tile(j, G + j, j);
-        }
-        tile_regs_commit();
-        tile_regs_wait();
-        for (uint32_t j = 0; j < G; ++j) {
-            pack_tile(j, out_cb);
-        }
-        tile_regs_release();
     }
     cb_pop_front(in1_cb, rows);
     cb_pop_front(in0_cb, num_tiles);
