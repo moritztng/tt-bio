@@ -264,7 +264,8 @@ class OF3Trunk(Module):
             s = self.glue.glue_s(s, s_init)              # device s-glue
             if pf_trace:
                 s, z = self._pairformer_traced(
-                    s, z, pair_mask, attn_mask, clone_out=(cyc == self.num_cycles - 1)
+                    s, z, pair_mask, attn_mask, clone_out=(cyc == self.num_cycles - 1),
+                    same_masks=(cyc > 0)
                 )
             else:
                 s, z = self.pairformer(s, z, pair_mask, attn_mask, attn_mask)  # device 48-block Pairformer
@@ -276,7 +277,7 @@ class OF3Trunk(Module):
             s, z = block(s, z, pair_mask, attn_mask, attn_mask, None, None, None)
         return s, z
 
-    def _pairformer_traced(self, s, z, pair_mask, attn_mask, *, clone_out: bool):
+    def _pairformer_traced(self, s, z, pair_mask, attn_mask, *, clone_out: bool, same_masks: bool = False):
         dev = s.device()
         gen = device_generation()
         chunk = int(os.environ.get("TT_BIO_OF3_PF_TRACE_CHUNK", "0") or 0)
@@ -297,10 +298,11 @@ class OF3Trunk(Module):
                 st = tr["spans"][ci]
                 ttnn.copy(s, st["s"])
                 ttnn.copy(z, st["z"])
-                if pair_mask is not None:
-                    ttnn.copy(pair_mask, st["pm"])
-                if attn_mask is not None:
-                    ttnn.copy(attn_mask, st["am"])
+                if not (same_masks and os.environ.get("TT_BIO_OF3_PF_TRACE_SKIP_MASK", "0") == "1"):
+                    if pair_mask is not None:
+                        ttnn.copy(pair_mask, st["pm"])
+                    if attn_mask is not None:
+                        ttnn.copy(attn_mask, st["am"])
                 ttnn.execute_trace(dev, st["tid"], cq_id=0, blocking=False)
                 s, z = st["out"]
             if clone_out:
