@@ -12004,7 +12004,7 @@ class TriangleMultiplication(Module):
         if T1_MASK01_AUDIT and fold and self.mask01:
             TT1.t1_mask01_audit(mask)
         ckc = _mm_generic.ckc_args(self.compute_kernel_config)
-        if lever("trimul_t1_lofi"):
+        if lever("trimul_t1_lofi") and lofi_allowed():
             ckc = (ttnn.MathFidelity.LoFi,) + ckc[1:]
         elif lever("trimul_gin_hifi2") and ckc[0] != ttnn.MathFidelity.LoFi:
             ckc = (ttnn.MathFidelity.HiFi2,) + ckc[1:]
@@ -15942,13 +15942,22 @@ class AttentionPairBias(Module):
                           and _l1_fits(_padded_bytes(tuple(s.shape)[:-1] + (int(self.qkv_weight.shape[-1]),), 2),
                                        1.5, _DIT_L1_RESERVE))
             g_pre = None
-            if (tok_qkv_l1 and (lever("dit_qkvg_104") or (is_wormhole() and lever("dit_qkvg_64"))) and not self.recentre
-                    and lp is None and not _FAST_MODE and self.dtype == ttnn.bfloat16
+            _qkvg_wh = is_wormhole() and lever("dit_qkvg_64")
+            if (tok_qkv_l1 and (lever("dit_qkvg_104") or _qkvg_wh) and not self.recentre
+                    and lp is None and (not _FAST_MODE or _qkvg_wh) and self.dtype == ttnn.bfloat16
                     and _l1_fits(_padded_bytes(tuple(s.shape)[:-1] + (int(self.qkv_weight.shape[-1]) + int(cat_w[0].shape[-1]),), 2),
                                  1.5, _DIT_L1_RESERVE)):
                 from tt_bio import dit_mcast
+                _qg_ckc = self.compute_kernel_config
+                if _qkvg_wh and not bool(getattr(_qg_ckc, "fp32_dest_acc_en", False)):
+                    _qg_ckc = ttnn.init_device_compute_kernel_config(
+                        self.device.arch(),
+                        math_fidelity=getattr(_qg_ckc, "math_fidelity", ttnn.MathFidelity.HiFi4),
+                        math_approx_mode=bool(getattr(_qg_ckc, "math_approx_mode", False)),
+                        fp32_dest_acc_en=True, packer_l1_acc=True,
+                    )
                 _res_qg = (dit_mcast.qkvg_8x8 if is_wormhole() else dit_mcast.qkvg_104)(
-                    s, self._qkv_w(), self.qkv_bias, cat_w[0], self.compute_kernel_config
+                    s, self._qkv_w(), self.qkv_bias, cat_w[0], _qg_ckc
                 )
                 if _res_qg is not None:
                     qkv, g_pre = _res_qg
@@ -16510,8 +16519,20 @@ class AttentionPairBias(Module):
                 o = o_mul
         if g is not None:
             ttnn.deallocate(g)
-        x = self._gres(o, o_weight, gres, self.compute_kernel_config,
-                       bool(getattr(self.compute_kernel_config, "fp32_dest_acc_en", False)))
+        _gres_ckc = self.compute_kernel_config
+        _gres_k1 = bool(getattr(_gres_ckc, "fp32_dest_acc_en", False))
+        # dit_gres_64 on WH requires fp32 DST accumulation; restore it under acc_off (matches fc12g_b2a_8x8).
+        if (not _gres_k1 and is_wormhole() and lever("dit_gres_64")
+                and gres is not None and not self.atom_level
+                and o.dtype == ttnn.bfloat16 and self.dtype == ttnn.bfloat16):
+            _gres_ckc = ttnn.init_device_compute_kernel_config(
+                self.device.arch(),
+                math_fidelity=getattr(_gres_ckc, "math_fidelity", ttnn.MathFidelity.HiFi4),
+                math_approx_mode=bool(getattr(_gres_ckc, "math_approx_mode", False)),
+                fp32_dest_acc_en=True, packer_l1_acc=True,
+            )
+            _gres_k1 = True
+        x = self._gres(o, o_weight, gres, _gres_ckc, _gres_k1)
         if x is None:
             out_mc = ttnn.L1_MEMORY_CONFIG if (l1_o and self.atom_level) else None
             x = _linear_l1out(
