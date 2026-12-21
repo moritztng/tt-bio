@@ -835,13 +835,22 @@ def weighted_rigid_align(true_coords, pred_coords, weights, mask, precomputed_w=
     out_shape = torch.broadcast_shapes(true_coords.shape, pred_coords.shape)
     *batch_size, num_points, dim = out_shape
     if precomputed_w is not None:
-        weights, w_sum = precomputed_w
+        if len(precomputed_w) == 3:
+            weights, w_sum, w_norm = precomputed_w
+        else:
+            weights, w_sum = precomputed_w
+            w_norm = None
     else:
         weights = (mask * weights).unsqueeze(-1)
         w_sum = weights.sum(dim=-2, keepdim=True)
+        w_norm = None
 
-    true_centroid = (true_coords * weights).sum(dim=-2, keepdim=True) / w_sum
-    pred_centroid = (pred_coords * weights).sum(dim=-2, keepdim=True) / w_sum
+    if w_norm is not None:
+        true_centroid = (true_coords * w_norm).sum(dim=-2, keepdim=True)
+        pred_centroid = (pred_coords * w_norm).sum(dim=-2, keepdim=True)
+    else:
+        true_centroid = (true_coords * weights).sum(dim=-2, keepdim=True) / w_sum
+        pred_centroid = (pred_coords * weights).sum(dim=-2, keepdim=True) / w_sum
     true_coords_centered = true_coords - true_centroid
     pred_coords_centered = pred_coords - pred_centroid
 
@@ -5745,7 +5754,8 @@ class AtomDiffusion(Module):
                 _am_f = am.float()
                 if not torch.any(_am_f.sum(dim=-1) < (shape[-1] + 1)):
                     _w = (_am_f * _am_f).unsqueeze(-1)
-                    L["w"] = (_w, _w.sum(dim=-2, keepdim=True))
+                    _ws = _w.sum(dim=-2, keepdim=True)
+                    L["w"] = (_w, _ws, _w / _ws)
             m.set_time_schedule(sched)
             state.append(L)
 
@@ -5761,12 +5771,46 @@ class AtomDiffusion(Module):
             eps = draw(L, lambda: sqrt(noise_var) * torch.randn(L["shape"], device=self.device))
             return t_hat, coords + eps
 
-        # Prime every lane (conditioning, lazy caches, input buffers) before any lane captures: a trace replays
-        # over the DRAM that was free at its capture, which must not hold another lane's persistent state.
+        # Precompute per-step host-resident tiled times tensors and EDM scalars once per block.
+        ttnn_mod = tenstorrent.ttnn
+        sched_info = []
+        times_hosts = []
+        for idx, (sigma_tm, sigma_t, gamma) in enumerate(steps):
+            t_hat = sigma_tm * (1 + gamma)
+            sig_t = torch.full((1,), t_hat, device=self.device)
+            ps = sig_t.view(1, 1, 1)
+            c_in_s = float(self.c_in(ps).item())
+            c_skip_s = float(self.c_skip(ps).item())
+            c_out_s = float(self.c_out(ps).item())
+            b_lane = int(state[0]["coords"].shape[0])
+            times_k = self.c_noise(torch.full((b_lane,), t_hat, device=self.device))
+            times_hosts.append(models[0]._host_tt_time(times_k))
+            sched_info.append((t_hat, self.noise_scale**2 * (t_hat**2 - sigma_tm**2),
+                               c_in_s, c_skip_s, c_out_s, step_scale * (sigma_t - t_hat), ps))
+
+        # Try cross-block shared persistent trace across all lanes (skips recapture on every block after block 0).
+        p_items = []
         for L in state:
-            t_hat = steps[0][0] * (1 + steps[0][2])
-            _, r0, times0 = self._precondition(L["coords"], t_hat)
-            L["model"].prime_traced(r0, times0, **L["cond"])
+            _, r0, times0 = self._precondition(L["coords"], sched_info[0][0])
+            p_items.append((L["model"], r0, times0, L["cond"]))
+        prep_lanes = None
+        if hasattr(models[0], "prepare_lanes_persistent"):
+            prep_lanes = models[0].prepare_lanes_persistent(p_items)
+        if prep_lanes is not None:
+            for L, (tr_l, N_l) in zip(state, prep_lanes):
+                L["tr"] = tr_l
+                L["N_tr"] = N_l
+                if tr_l.get("rm_in") and tr_l.get("pack_shape") is not None:
+                    b_pk = torch.zeros((tr_l["B"], tr_l["N_padded"], 3), dtype=torch.bfloat16)
+                    L["b_pk_n"] = b_pk[:, :N_l, :]
+                    L["b_pk_v"] = b_pk.reshape(tr_l["pack_shape"])
+                else:
+                    L["b_pk_n"] = L["b_pk_v"] = None
+        else:
+            # Prime every lane (conditioning, lazy caches, input buffers) before any lane captures: a trace replays
+            # over the DRAM that was free at its capture, which must not hold another lane's persistent state.
+            for L, (_, r0, times0, _) in zip(state, p_items):
+                L["model"].prime_traced(r0, times0, **L["cond"])
 
         def finish(L):
             t_hat, sigma_t, padded_sigma, noisy = L["pending"]
@@ -5784,12 +5828,21 @@ class AtomDiffusion(Module):
             for step_idx, (sigma_tm, sigma_t, gamma) in enumerate(steps):
                 if progress_fn and step_idx % 10 == 0:
                     progress_fn("diffusion", step=step_idx, total=len(steps))
+                _, _, c_in_k, _, _, _, ps_k = sched_info[step_idx]
+                t_host_k = times_hosts[step_idx]
                 for L in state:
                     if L["pending"] is not None:
                         finish(L)
                     t_hat, noisy = noisy_input(L, sigma_tm, gamma)
-                    padded_sigma, r_noisy, times = self._precondition(noisy, t_hat)
-                    L["handle"] = L["model"].launch_traced(r_noisy, times, **L["cond"])
+                    if prep_lanes is not None and L["b_pk_v"] is not None and int(noisy.shape[0]) == int(state[0]["coords"].shape[0]):
+                        torch.mul(noisy, c_in_k, out=L["b_pk_n"])
+                        r_host = ttnn_mod.from_torch(L["b_pk_v"], layout=ttnn_mod.ROW_MAJOR_LAYOUT,
+                                                     dtype=ttnn_mod.bfloat16)
+                        L["handle"] = L["model"].launch_prepared(L["tr"], L["N_tr"], r_host, t_host_k)
+                        padded_sigma = ps_k
+                    else:
+                        padded_sigma, r_noisy, times = self._precondition(noisy, t_hat)
+                        L["handle"] = L["model"].launch_traced(r_noisy, times, **L["cond"])
                     L["pending"] = (t_hat, sigma_t, padded_sigma, noisy)
             for L in state:
                 finish(L)
@@ -6171,7 +6224,7 @@ class ConfidenceModule(nn.Module):
             token_to_rep_atom, x_pred, cache=fold_cache, cache_key="token_to_rep_atom_idx"
         )
         d = torch.cdist(x_pred_repr, x_pred_repr)
-        dist_index = (d.unsqueeze(-1) > self.boundaries).sum(dim=-1).long()
+        dist_index = torch.bucketize(d, self.boundaries, right=False)
 
         mask = feats["token_pad_mask"].repeat_interleave(multiplicity, 0)
         pair_mask = mask[:, :, None] * mask[:, None, :]
