@@ -352,32 +352,53 @@ class _DiTBlock(Module):
                 ttnn.deallocate(g4)
             ttnn.deallocate(g)
             o2 = o
-        else:
+        use_gres96 = not self._wormhole and _T.lever("dit_gres_96")
+        _use_10x12 = os.environ.get("TT_BIO_DIT_10X12") == "1"
+        _use_ingate = (not use_sgate and use_gres96 and _use_10x12
+                       and os.environ.get("TT_BIO_DIT_INGATE") == "1")
+        if not use_sgate:
             if g is None:
                 g = lin(a_ln, self.w_g)
                 ttnn.deallocate(a_ln)
-            if qkvg is not None and _qkvg_sig:
-                o2 = ttnn.multiply(o, g)
+            if _use_ingate:
+                o2 = o
             else:
-                o2 = ttnn.multiply(o, g, input_tensor_b_activations=[ttnn.UnaryOpType.SIGMOID])
-            ttnn.deallocate(g); ttnn.deallocate(o)
+                if qkvg is not None and _qkvg_sig:
+                    o2 = ttnn.multiply(o, g)
+                else:
+                    o2 = ttnn.multiply(o, g, input_tensor_b_activations=[ttnn.UnaryOpType.SIGMOID])
+                ttnn.deallocate(g); ttnn.deallocate(o)
 
-        use_gres96 = not self._wormhole and _T.lever("dit_gres_96")
         sig_cons = bool(hoist) and len(hoist) > 3 and bool(hoist[3])
         idx_rel = (self.idx - hoist[4][0]) if (hoist and len(hoist) > 4) else (getattr(self, "idx", 0) if hoist else 0)
         a2 = None
         if use_gres96:
             og_win = (hoist[2], 2 * idx_rel * C_A, C_A, None) if hoist else None
             og_tmp = None if og_win is not None else lin(s, self.w_ada_out, bias=self.b_ada_out, activation="sigmoid")
-            _use_10x12 = os.environ.get("TT_BIO_DIT_10X12") == "1"
             _mga_fn = dit_mcast.matmul_gate_add_10x12 if _use_10x12 else dit_mcast.matmul_gate_add_8x12v3
-            a2 = _mga_fn(
-                o2, self.w_o, og_win if og_win is not None else og_tmp, a, lin_ckc,
-                memory_config=out_mc, sig_gate=sig_cons, sig_bf16=sig_cons)
-            if a2 is None and _use_10x12:
-                a2 = dit_mcast.matmul_gate_add_8x12v3(
+            _ig_presig = bool(qkvg is not None and _qkvg_sig)
+            if _use_ingate:
+                a2 = _mga_fn(
+                    o2, self.w_o, og_win if og_win is not None else og_tmp, a, lin_ckc,
+                    memory_config=out_mc, sig_gate=sig_cons, sig_bf16=sig_cons,
+                    in_gate=g, in_gate_presig=_ig_presig)
+                if a2 is None:
+                    o2 = ttnn.multiply(o, g) if _ig_presig else ttnn.multiply(
+                        o, g, input_tensor_b_activations=[ttnn.UnaryOpType.SIGMOID])
+                    ttnn.deallocate(g); ttnn.deallocate(o)
+                    a2 = dit_mcast.matmul_gate_add_8x12v3(
+                        o2, self.w_o, og_win if og_win is not None else og_tmp, a, lin_ckc,
+                        memory_config=out_mc, sig_gate=sig_cons, sig_bf16=sig_cons)
+                else:
+                    ttnn.deallocate(g)
+            else:
+                a2 = _mga_fn(
                     o2, self.w_o, og_win if og_win is not None else og_tmp, a, lin_ckc,
                     memory_config=out_mc, sig_gate=sig_cons, sig_bf16=sig_cons)
+                if a2 is None and _use_10x12:
+                    a2 = dit_mcast.matmul_gate_add_8x12v3(
+                        o2, self.w_o, og_win if og_win is not None else og_tmp, a, lin_ckc,
+                        memory_config=out_mc, sig_gate=sig_cons, sig_bf16=sig_cons)
             if og_tmp is not None:
                 ttnn.deallocate(og_tmp)
         if a2 is not None:
