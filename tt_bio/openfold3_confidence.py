@@ -595,15 +595,39 @@ class OF3ConfidenceHead:
             import os as _os
             proj = {}
             _slice_d2h = _os.environ.get("TT_BIO_CONF_SLICE_D2H") == "1"
-            for h in ("pae", "pde"):
-                t_d = proj_d[h]
-                if _slice_d2h and t_d.layout == ttnn.TILE_LAYOUT and len(t_d.shape) == 4 and int(t_d.shape[-1]) <= 2:
+            _pack_d2h = _os.environ.get("TT_BIO_CONF_PACK_D2H") == "1"
+            if _pack_d2h:
+                from . import pack_cols as _pc
+                packed_d = {}
+                for h in ("pae", "pde"):
+                    t_d = proj_d[h]
                     cols = int(t_d.shape[-1]) if h == "pae" else 1
-                    rm = ttnn.untilize_with_unpadding(t_d, output_tensor_end=[0, int(t_d.shape[1]) - 1, int(t_d.shape[2]) - 1, cols - 1])
+                    w_pad = int(t_d.padded_shape[2])
+                    rm = _pc.pack(t_d, cols)
+                    if rm is not None:
+                        ttnn.deallocate(t_d)
+                        packed_d[h] = (rm, cols, w_pad)
+                    else:
+                        packed_d[h] = (t_d, None, w_pad)
+                for h in ("pae", "pde"):
+                    t_d, cols, w_pad = packed_d[h]
+                    if cols is not None:
+                        t_h = torch.Tensor(ttnn.to_torch(t_d)).float()
+                        ttnn.deallocate(t_d)
+                        proj[h] = t_h[:, :N * cols].reshape(N, N, cols)
+                    else:
+                        proj[h] = torch.Tensor(ttnn.to_torch(t_d)).float().reshape(N, N, -1)
+                        ttnn.deallocate(t_d)
+            else:
+                for h in ("pae", "pde"):
+                    t_d = proj_d[h]
+                    if _slice_d2h and t_d.layout == ttnn.TILE_LAYOUT and len(t_d.shape) == 4 and int(t_d.shape[-1]) <= 2:
+                        cols = int(t_d.shape[-1]) if h == "pae" else 1
+                        rm = ttnn.untilize_with_unpadding(t_d, output_tensor_end=[0, int(t_d.shape[1]) - 1, int(t_d.shape[2]) - 1, cols - 1])
+                        ttnn.deallocate(t_d)
+                        t_d = rm
+                    proj[h] = torch.Tensor(ttnn.to_torch(t_d)).float().reshape(N, N, -1)
                     ttnn.deallocate(t_d)
-                    t_d = rm
-                proj[h] = torch.Tensor(ttnn.to_torch(t_d)).float().reshape(N, N, -1)
-                ttnn.deallocate(t_d)
             zij_conf = (torch.Tensor(ttnn.to_torch(z)).float().reshape(N, N, _C_Z)
                         if return_pair else None)
             ttnn.deallocate(z)
