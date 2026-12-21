@@ -142,6 +142,7 @@ def reset_knobs():
     TT.T1_WPAIR = 2
     TT.T1_PAIR4 = 1
     TT.T1_GATH_WR = 2
+    TT.T1_GATH_CPU = 0
     TT.T1_ABL = 0
     TT.T1_PROF = None
     TT.T1_OR_RB = 2
@@ -197,6 +198,8 @@ def apply_cfg(cfg):
         TT.T1_OR_ZO_OP = int(cfg["or_zo_op"])
     if "or_pj_dbl" in cfg:
         TT.T1_OR_PJ_DBL = int(cfg["or_pj_dbl"])
+    if "gath_cpu" in cfg:
+        TT.T1_GATH_CPU = int(cfg["gath_cpu"])
     if "abl" in cfg:
         TT.T1_ABL = int(cfg["abl"])
 

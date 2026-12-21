@@ -2488,6 +2488,7 @@ T1_LN_NO_GB = 0                   # bench knob (lever t1_ln_nogb): 1 = fold LN g
 T1_XN8 = False                    # bench knob (lever trimul_t1_xn8): pack single-group xn_cb (c_1) as bfp8
 T1_H_OUTER = False                # A/B knob: decode unit h outer (u -> b, h, xt, yt) for collision-free rr
 T1_GATH_WR = False                # A/B knob: dual-cmd-buf non-posted TRID=1 local L1 write gather
+T1_GATH_CPU = 0                   # Opt-in knob (bfp8 IL=8 wpair): 0=NOC, 1=CPU c-outer, 2=CPU il-outer, 3=hybrid NOC+CPU
 T1_B8 = 0                         # bench knob: a and b as bfp8 (lever trimul_t1b8 in a model)
 T1_B8_B = 0                       # bench knob: b only as bfp8 while a stays bf16 in L1 (lever trimul_t1_b8b; 8/16 forces IL)
 T1_B8_IL16 = 0                    # bench knob: bfp8 a / b also at 16-row items (lever trimul_t1b8_il16)
@@ -3086,6 +3087,8 @@ def _build_t1(x, ln_w, ln_b, wpT, wgT, wgo, outs, grid, ckc, mask, eps, il, nb, 
         abl.append(("T1_H_OUTER", "1"))
     if opt_gwr:
         abl.append(("T1_GATH_WR", str(int(opt_gwr))))
+    if T1_GATH_CPU:
+        abl.append(("T1_GATH_CPU", str(int(T1_GATH_CPU))))
     if opt_wfl:
         abl.append(("T1WFL", "1"))
     wpair = int(wpair) if (wpair and b8 and il == 8 and split and not skip_rd_stage) else 0
@@ -3464,7 +3467,7 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
            T1_RB, T1_SBW, T1_ABL, _t1_psig(), bool(T1_PSIG_FIRST), t1_opts,
            b8, b8b, il, w8, split, mcast, g8, gm, fg,
            _t1_ln_blk(), 0 if use_or else _t1_ln_fused(B, stats, 0), bool(T1_LN_HIFI4), bool(T1_LN_FAST), bool(T1_HIFI2), bool(T1_LOFI), no_gb, xn8,
-           (T1_LN_RFID, T1_LN_QFID, T1_LN_CFID),
+           (T1_LN_RFID, T1_LN_QFID, T1_LN_CFID), int(T1_GATH_CPU),
            pair, stats is not None, T1_STATS_RND, wstream, want_wpair,
            int(T1_WPAIR_OP), int(want_pair4), int(want_gwrp4), eff_zpipe, eff_gout_fl,
            int(T1_WPAIR_TRID), T1_PROF is not None, use_or,
