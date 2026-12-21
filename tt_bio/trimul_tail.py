@@ -1814,7 +1814,8 @@ def fused_tail_ln(x, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None, mov
         ncores = grid[0] * grid[1]
         nu = int(xcm.shape[0]) * retile * retile
         all_dram = (g.memory_config() == ttnn.DRAM_MEMORY_CONFIG and resid.memory_config() == ttnn.DRAM_MEMORY_CONFIG)
-        pk_limit = int(0.91 * TT._l1_bank_bytes()) if all_dram else _cb_room(TT)
+        _free_l1 = int(ttnn.get_memory_view(TT.get_device(), ttnn.BufferType.L1).largest_contiguous_bytes_free_per_bank)
+        pk_limit = min(int(0.91 * TT._l1_bank_bytes()) if all_dram else int(0.85 * TT._l1_bank_bytes()), _free_l1)
         if T2PK_MB is not None:
             mbs = (T2PK_MB,)
         elif _lever("t2_pk_mb4") and bh_t2_ok and block[0] < 4:
