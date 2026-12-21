@@ -1,0 +1,176 @@
+"""Card-free unit tests for Phase 1 design of `trimul_bres_t2_fuse` (WH 336 b4)."""
+
+from __future__ import annotations
+
+import ast
+import importlib.util
+import math
+import pathlib
+
+import torch
+
+from tt_bio import bres_t2_fuse as F
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+
+
+def _parse_str_set_assignment(path: pathlib.Path, target_name: str) -> set[str]:
+    tree = ast.parse(path.read_text())
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign):
+            for t in node.targets:
+                if isinstance(t, ast.Name) and t.id == target_name:
+                    val = node.value
+                    if isinstance(val, ast.Call) and isinstance(val.func, ast.Name) and val.func.id == "frozenset":
+                        arg = val.args[0]
+                    else:
+                        arg = val
+                    if isinstance(arg, (ast.Tuple, ast.Set, ast.List)):
+                        return {e.value for e in arg.elts if isinstance(e, ast.Constant) and isinstance(e.value, str)}
+    return set()
+
+
+def test_lever_is_opt_in_only():
+    name = "trimul_bres_t2_fuse"
+    if importlib.util.find_spec("ttnn") is not None:
+        from tt_bio import tenstorrent as T
+        from tt_bio.rfd4 import trunk as R
+
+        assert name in T.LEVERS
+        assert name in T.UNGRADED_LEVERS
+        assert name in R.TRAIN_DROPS
+        assert name not in T.NORMAL_LEVERS
+        assert name not in T.FAST_LEVERS
+        assert name not in R.NORMAL_LEVERS
+        assert name not in R.FAST_LEVERS
+        assert name not in R.BH_NORMAL_LEVERS
+        assert name not in R.BH_FAST_LEVERS
+        assert name not in R.WH_NORMAL_LEVERS
+        assert name not in R.WH_FAST_LEVERS
+        return
+
+    tt_path = ROOT / "tt_bio" / "tenstorrent.py"
+    tr_path = ROOT / "tt_bio" / "rfd4" / "trunk.py"
+    assert name in _parse_str_set_assignment(tt_path, "LEVERS")
+    assert name in _parse_str_set_assignment(tt_path, "UNGRADED_LEVERS")
+    assert name in _parse_str_set_assignment(tr_path, "TRAIN_DROPS")
+    for s in ("NORMAL_LEVERS", "FAST_LEVERS"):
+        assert name not in _parse_str_set_assignment(tt_path, s)
+        assert name not in _parse_str_set_assignment(tr_path, s)
+    for s in ("BH_NORMAL_LEVERS", "BH_FAST_LEVERS", "WH_NORMAL_LEVERS", "WH_FAST_LEVERS"):
+        assert name not in _parse_str_set_assignment(tr_path, s)
+
+
+def test_standalone_t2pk_cb_bytes_match_wh_t2_v3():
+    # Cross-check against measured WH-T2-V3.md exact CB bytes at (kt=8, nt=12, Mb=4).
+    v_h3, xcp_h3 = F.phase2_t2pk_cb_bytes(8, 12, 4, ln_batch=False, with_c0=True, with_c15=True, pk_in=2)
+    assert v_h3 == 1_171_456 and xcp_h3 is True
+    v_lnb, xcp_lnb = F.phase2_t2pk_cb_bytes(8, 12, 4, ln_batch=True, ln_fused=1, with_c0=True, with_c15=True, pk_in=2)
+    assert v_lnb == 1_159_168 and xcp_lnb is True
+    v_in1, _ = F.phase2_t2pk_cb_bytes(8, 12, 4, ln_batch=True, ln_fused=1, with_c0=True, with_c15=True, pk_in=1)
+    assert v_in1 == 1_124_352
+    v_in3, _ = F.phase2_t2pk_cb_bytes(8, 12, 4, ln_batch=False, with_c0=True, with_c15=True, pk_in=3)
+    assert v_in3 == 1_206_272
+
+
+def test_arch3_l1_budget_and_rejected_alternatives():
+    # Architecture 3 (in-place retile, Mb=2, ln_batch=True, c_16 aliased onto c_4): FITS 0.85 cap.
+    plan = F.plan_wh_fusion(s_tiles=11, c_x_tiles=8, c_z_tiles=12, ncores=72, mb=2, ln_batch=True)
+    assert plan.x_buf_tiles_per_core == 2
+    assert plan.x_buf_bytes == 557_056
+    assert plan.wp_bytes == 196_608 >= plan.retile_scratch_bytes == 131_072
+    assert plan.phase1_ta0_bytes == 868_224
+    assert plan.phase1_ta1_bytes == 890_752
+    assert plan.xc_p_alias is True
+    assert plan.phase2_bytes == 1_063_936
+    assert plan.fits_85 is True
+    assert F.WH_L1_CAP_85 - plan.peak_bytes == 122_174
+
+    # Mb=4 exceeds 0.85 cap alongside x_buf_2.
+    plan_m4 = F.plan_wh_fusion(s_tiles=11, c_x_tiles=8, c_z_tiles=12, ncores=72, mb=4, ln_batch=True)
+    assert plan_m4.fits_85 is False
+
+    # Separate c_0 + c_15 copy exceeds 0.85 cap at Mb=2.
+    sep_bytes, _ = F.phase2_t2pk_cb_bytes(
+        8, 12, 2, x_buf_bytes=557_056, ln_batch=True, with_c0=True, with_c15=True, pk_in=2
+    )
+    assert sep_bytes > F.WH_L1_CAP_85
+
+    # Architecture 2 (2D grid 8x9): ceil(11/8)*ceil(11/9)=4 spatial tiles on worst-case core.
+    arch2_x_buf = math.ceil(11 / 8) * math.ceil(11 / 9) * 256 * F.BFP8_TILE_BYTES
+    assert arch2_x_buf == 1_114_112
+    assert F.WH_L1_CAP_85 - arch2_x_buf == 71_998  # cannot fit Phase 1 or Phase 2
+
+    ok, why = F.eligible_shape(4, 352, 256, 384, ncores=72)
+    assert ok and why == "ok"
+
+
+def test_owner_map_and_work_steal_balance():
+    owners = F.x_owner_map(11, 11, 72)
+    assert len(owners) == 121
+    assert len(set(owners.values())) == 121
+    counts = [0] * 72
+    for c, slot in owners.values():
+        assert 0 <= slot < 2
+        counts[c] += 1
+    assert counts.count(2) == 49
+    assert counts.count(1) == 23
+
+    slices, balance = F.work_steal_plan(11, 11, 72, rows_per_tile=32)
+    assert len(slices) == 72
+    assert balance >= 0.995
+    # Verify exact disjoint coverage of all 121 * 32 = 3,872 row-tiles.
+    covered = set()
+    for core_slices in slices:
+        for i, j, r0, rc in core_slices:
+            assert rc > 0
+            for r in range(r0, r0 + rc):
+                key = (i, j, r)
+                assert key not in covered
+                covered.add(key)
+    assert len(covered) == 11 * 11 * 32
+
+
+def test_dram_floor_matches_wh_ceiling2():
+    d = F.dram_bytes_and_floor_ms(batch=4, s_tiles=11, c_x_tiles=8, c_z_tiles=12, calls_d3=42)
+    assert round(d["x_call_mb"], 2) == 134.81
+    assert round(d["z_call_mb"], 2) == 202.21
+    assert round(d["unfused_ms"], 2) == 205.03
+    assert round(d["fused_ms"], 2) == 154.98
+    assert round(d["saved_ms"], 2) == 50.05
+    assert round(d["saved_sd"], 3) == 0.751
+
+
+def test_in_place_retile_and_fused_math_fp64_parity():
+    torch.manual_seed(0)
+    # 1 spatial tile (32x32 pairs) across C_x=256 channels, C_z=384 output channels.
+    C_x, C_z, S = 256, 384, 32
+    a = torch.randn(C_x, S, S, dtype=torch.float64)
+    b = torch.randn(C_x, S, S, dtype=torch.float64)
+    ln_w = torch.randn(C_x, dtype=torch.float64)
+    wp = torch.randn(C_x, C_z, dtype=torch.float64)
+    g = torch.randn(S, S, C_z, dtype=torch.float64)
+    z_resid = torch.randn(S, S, C_z, dtype=torch.float64)
+    eps = 1e-5
+
+    # Channel-parallel bmm_res output x_cm [C_x, S, S].
+    x_cm = torch.bmm(a, b)
+    # In-place retile per 32-channel block: [32ch, 32i, 32j] -> [32i, 32j, 32ch].
+    x_retiled = torch.empty(S, S, C_x, dtype=torch.float64)
+    for ct in range(C_x // 32):
+        blk = x_cm[ct * 32 : (ct + 1) * 32].clone()  # staged in c_1 (wp) scratch
+        x_retiled[:, :, ct * 32 : (ct + 1) * 32] = blk.permute(1, 2, 0).contiguous()
+
+    # Reference unfused path: permute directly, LN (no_gb folded gamma), linear_z, sigmoid gate, resid add.
+    x_ref = x_cm.permute(1, 2, 0)
+    def run_t2(x_in):
+        mean = x_in.mean(dim=-1, keepdim=True)
+        var = ((x_in - mean) ** 2).mean(dim=-1, keepdim=True)
+        xn = (x_in - mean) * torch.rsqrt(var + eps)
+        w_fold = ln_w[:, None] * wp
+        return z_resid + torch.sigmoid(g) * (xn @ w_fold)
+
+    assert torch.equal(x_retiled, x_ref)
+    got = run_t2(x_retiled)
+    ref = run_t2(x_ref.contiguous())
+    assert torch.equal(got, ref)
