@@ -126,6 +126,7 @@ LN_SHARE_WIDE = {"wormhole": True, "blackhole": True}
 _CACHE: dict = {}
 #: (served, declined, served with bfp8 q/k/v, served head-pitched, served with a head-major bias)
 STATS = [0, 0, 0, 0, 0]
+L1_STATS: dict = {}
 REJECTS: dict = {}
 #: bench/placement override: None follows caller `l1_outs`; string forces subset of "qkvgb" in L1 ("" = DRAM)
 L1_OUTS = None
@@ -453,6 +454,8 @@ def ln_qkvgb_heads(x, ln_w, ln_b, w, ckc, n_heads, head_dim, bias_channels, grid
             # OpenDDE v2 H=16 S=512 "qgb" is ~2.45 MB/core and would starve sdpa_tail, crashing stock SDPA on L1 mask).
             if (est + cores - 1) // cores <= lcf - MIN_FREE_L1:
                 l1_set = cand
+    _lk = "".join(c for c in "qkvgb" if c in l1_set)
+    L1_STATS[_lk] = L1_STATS.get(_lk, 0) + 1
     hp = 0 if (L1_NO_HP and (l1_set & {"q", "k", "v", "g"})) else (head_pitch(MT) if pitch and shp[1] == MT * TILE else 0)
     STATS[3] += hp
     names = ("q", "k", "v", "g")
