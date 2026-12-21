@@ -44,7 +44,10 @@ import torch
 import torch.nn.functional as F
 import ttnn
 
-from .tenstorrent import Pairformer, accurate_softmax_site, download, k1_linear, triatt_sdpa_hifi_site
+from .tenstorrent import (Pairformer, TraceScratch, _PROGRAM_CACHE_GEN,
+                          accurate_softmax_site, device_generation, download,
+                          dram_rise, k1_linear, trace_region_size,
+                          triatt_sdpa_hifi_site)
 from .openfold3_weights import remap_pairformer_stack
 
 # aux_heads.pairformer_embedding distance bins (config.model_config).
@@ -275,6 +278,97 @@ class OF3ConfidenceHead:
         """Device weights minted after :meth:`materialize_device_weights`, as (key, transpose,
         dtype). Non-empty means the optimizer's parameter set is missing one."""
         return list(self.__dict__.get("_wd_late", ()))
+
+    def _release_pf_traces(self, dev=None):
+        traces = self.__dict__.get("_pf_traces")
+        if traces:
+            for tr in traces.values():
+                if dev is not None and tr.get("tid") is not None:
+                    try:
+                        ttnn.release_trace(dev, tr["tid"])
+                    except Exception:
+                        pass
+                for k in ("s", "z", "pm", "am"):
+                    t = tr.get(k)
+                    if t is not None and t.is_allocated():
+                        ttnn.deallocate(t)
+                out = tr.get("out")
+                if out is not None:
+                    for t in out:
+                        if t is not None and t.is_allocated():
+                            ttnn.deallocate(t)
+            traces.clear()
+        scratch = self.__dict__.pop("_pf_trace_scratch", None)
+        if scratch is not None:
+            try:
+                scratch.release()
+            except Exception:
+                pass
+
+    def _pf_traced(self, s_in, z_in, pm_d, attn_d):
+        dev = z_in.device()
+        gen = device_generation()
+        pc_gen = _PROGRAM_CACHE_GEN[0]
+        if self.__dict__.get("_pf_trace_gen") != (gen, pc_gen):
+            self._release_pf_traces(dev if self.__dict__.get("_pf_trace_gen", (None,))[0] == gen else None)
+            self._pf_trace_gen = (gen, pc_gen)
+            self.__dict__.pop("_pf_trace_warm", None)
+        key = (gen, pc_gen, tuple(s_in.shape), s_in.dtype, tuple(z_in.shape), z_in.dtype,
+               pm_d is not None, attn_d is not None)
+        traces = self.__dict__.setdefault("_pf_traces", {})
+        failed = self.__dict__.setdefault("_pf_trace_failed", set())
+        if key in failed:
+            return self.pf(s_in, z_in, pm_d, attn_d, attn_d)
+        tr = traces.get(key)
+        if tr is not None:
+            ttnn.copy(s_in, tr["s"])
+            ttnn.copy(z_in, tr["z"])
+            if pm_d is not None:
+                ttnn.copy(pm_d, tr["pm"])
+            if attn_d is not None:
+                ttnn.copy(attn_d, tr["am"])
+            ttnn.execute_trace(dev, tr["tid"], cq_id=0, blocking=False)
+            s_out, z_out = tr["out"]
+            return ttnn.clone(s_out), ttnn.clone(z_out)
+        warm = self.__dict__.setdefault("_pf_trace_warm", {})
+        warm[key] = warm.get(key, 0) + 1
+        if warm[key] < 2:
+            return self.pf(s_in, z_in, pm_d, attn_d, attn_d)
+        if traces:
+            self._release_pf_traces(dev)
+        s_buf = z_buf = pm_buf = am_buf = None
+        try:
+            scratch = self.__dict__.get("_pf_trace_scratch")
+            if scratch is None or scratch.dev is not dev:
+                scratch = self._pf_trace_scratch = TraceScratch(dev)
+            s_buf = ttnn.clone(s_in)
+            z_buf = ttnn.clone(z_in)
+            pm_buf = ttnn.clone(pm_d) if pm_d is not None else None
+            am_buf = ttnn.clone(attn_d) if attn_d is not None else None
+            def _probe():
+                return self.pf(ttnn.clone(s_buf), ttnn.clone(z_buf), pm_buf, am_buf, am_buf)
+            ttnn.synchronize_device(dev)
+            out_p, rise = dram_rise(dev, _probe)
+            need = rise + rise // 4 + scratch.CHUNK
+            held = {}
+            def _cap():
+                held["out"] = self.pf(ttnn.clone(s_buf), ttnn.clone(z_buf), pm_buf, am_buf, am_buf)
+            tids = scratch.capture(need, max(need, 6 * need // 4), [_cap], settle=lambda: None)
+            if tids is None:
+                raise RuntimeError(f"no DRAM hole of {need >> 20} MiB for conf_pf_trace")
+            traces[key] = dict(tid=tids[0], s=s_buf, z=z_buf, pm=pm_buf, am=am_buf, out=held["out"])
+            print(f"[conf_pf_trace] captured rise={rise>>20}MiB need={need>>20}MiB", flush=True)
+            return out_p
+        except Exception as exc:
+            for _b in (s_buf, z_buf, pm_buf, am_buf):
+                if _b is not None and _b.is_allocated():
+                    try:
+                        ttnn.deallocate(_b)
+                    except Exception:
+                        pass
+            print(f"[conf_pf_trace] capture refused ({type(exc).__name__}): {str(exc).splitlines()[0][:220]}", flush=True)
+            failed.add(key)
+            return self.pf(s_in, z_in, pm_d, attn_d, attn_d)
 
     def _lin(self, x, key):
         w = self._wd(key, dtype=x.dtype if x.dtype == ttnn.float32 else None)
@@ -611,7 +705,10 @@ class OF3ConfidenceHead:
             pm_d = to_bf16((tm[:, None] * tm[None, :]).reshape(1, N, N))
             attn_d = to_bf16(((1.0 - tm) * -1e9).reshape(1, 1, 1, N))
 
-        s, z_out = self.pf(si_tr_d, z, pm_d, attn_d, attn_d)
+        if os.environ.get("TT_BIO_OF3_CONF_PF_TRACE", "0") == "1" and trace_region_size() > 0:
+            s, z_out = self._pf_traced(si_tr_d, z, pm_d, attn_d)
+        else:
+            s, z_out = self.pf(si_tr_d, z, pm_d, attn_d, attn_d)
         if z.is_allocated() and z_out.buffer_address() != z.buffer_address():
             ttnn.deallocate(z)
         z = z_out
