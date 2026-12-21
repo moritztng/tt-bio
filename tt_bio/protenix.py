@@ -2924,7 +2924,7 @@ class DiffusionModule(_KeyedWeights):
                 from . import dit_mcast
                 w_b_fc = (self._w_tt_dit(Cc + "linear_nobias_b.weight", dtype=self._dit_dtype)
                           if self._dit_fp32 else wtt(Cc + "linear_nobias_b.weight"))
-                fc_fid = (ttnn.MathFidelity.HiFi2 if _T.lever("dit_hifi2")
+                fc_fid = (ttnn.MathFidelity.HiFi2 if (_T.lever("dit_hifi2") and _T.hifi2_allowed())
                           else getattr(ckc_b, "math_fidelity", ttnn.MathFidelity.HiFi4))
                 # fc12g_b2a_{8x8,8x12} require fp32 DST accumulation; keep it on even under acc_off.
                 fc_ckc = (ckc_b if (bool(getattr(ckc_b, "fp32_dest_acc_en", False))

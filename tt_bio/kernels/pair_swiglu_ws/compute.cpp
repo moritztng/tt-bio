@@ -786,6 +786,12 @@ void kernel_main() {
             for (uint32_t i = 0; i < OG; ++i) {
                 copy_tile(cb_res, i, i);
             }
+#if defined(ARCH_WORMHOLE)
+            // WH B0 llk_unpack_A_api.h sets RISCV_DEBUG_REG_DBG_FEATURE_DISABLE bit 11 on fp32 unpack-to-dest
+            // (budabackend#1372 / tt-metal#36411) and never clears it, corrupting subsequent matmuls on r >= 1.
+            UNPACK(tensix_sync());
+            UNPACK(reg_write(RISCV_DEBUG_REG_DBG_FEATURE_DISABLE, 0));
+#endif
             mm_block_init_short(cb_hid, cb_w3, false, OG, 1, NH);
             reconfig_data_format(cb_w3, cb_hid);
 #elif defined(WS_RESID) && !defined(WS_RES32)
@@ -821,6 +827,11 @@ void kernel_main() {
             for (uint32_t i = 0; i < OG; ++i) {
                 copy_tile(cb_res, ri + i, OG + i);
             }
+#if defined(ARCH_WORMHOLE)
+            // Restore RISCV_DEBUG_REG_DBG_FEATURE_DISABLE cleared after fp32 unpack-to-dest (see WS_HS_SEED above).
+            UNPACK(tensix_sync());
+            UNPACK(reg_write(RISCV_DEBUG_REG_DBG_FEATURE_DISABLE, 0));
+#endif
             add_binary_tile_init();
             for (uint32_t i = 0; i < OG; ++i) {
                 add_binary_tile(i, OG + i, i);
