@@ -85,21 +85,23 @@ DRAM_B_PACE = 0
 #: splits b columns across NOC 0 (reader) and NOC 1 (writer) to balance DRAM traffic, with tail_split=2,
 #: b1 read/out-write overlap, and 2x2 output subblocks.
 #: On 512 b4 (`[4, 256, 512, 512]` bfloat8_b):
-#: - tri_out (ta=False, tb=True): b_split_cols=6, b_ovlp=True, b0_ovlp=True, m2n2=True, b_pace=0
-#:                                (v2: 2.5323 -> 2.2521 ms; v3: 2.2398 ms, 382.02 GB/s, +0.0921 s/d, aiclk 1162 med)
-#: - tri_in (ta=True, tb=False):  b_split_cols=8, a_depth=16, a_bulk=True, ta_rows=8,
-#:                                b_ovlp=True, m2n2=True, a_first=True, defer_bwait=True,
-#:                                b_pace=32, a_pace=64
-#:                                (v3: 2.8123 -> 2.4158 ms, 354.18 GB/s, +0.1249 s/d, aiclk 1293 med)
+#: - tri_out (ta=False, tb=True): b_split_cols=6, tail_split=2, a_depth=2, b_pace=16, b_ovlp=True, b0_ovlp=True, m2n2=True
+#:                                (v4 sweep: 2.5514 -> 2.2407 ms, 381.86 GB/s, +0.0979 s/d, aiclk 1168 med; bit-equal)
+#: - tri_in (ta=True, tb=False):  b_split_cols=8, tail_split=3, a_depth=16, a_bulk=True, ta_rows=8,
+#:                                out_depth=4, out_batch=True, b_ovlp=True, m2n2=True, a_first=True,
+#:                                defer_bwait=True, b_pace=32, a_pace=64
+#:                                (v4 sweep: 2.8283 -> 2.4361 ms, 351.23 GB/s, +0.1235 s/d, aiclk 1218 med; bit-equal)
 def _bh_dram_512_b4(transpose_a: bool, transpose_b: bool) -> dict:
     if transpose_a and not transpose_b:
         return {
             "b_split_cols": 8,
-            "tail_split": 2,
+            "tail_split": 3,
             "a_depth": 16,
             "a_bulk": True,
             "row_rot": False,
             "ta_rows": 8,
+            "out_depth": 4,
+            "out_batch": True,
             "b_pace": 32,
             "a_pace": 64,
             "b_ovlp": True,
@@ -112,7 +114,7 @@ def _bh_dram_512_b4(transpose_a: bool, transpose_b: bool) -> dict:
         "tail_split": 2,
         "a_depth": 2,
         "row_rot": False,
-        "b_pace": 0,
+        "b_pace": 16,
         "b_ovlp": True,
         "b0_ovlp": True,
         "m2n2": True,
