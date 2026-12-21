@@ -564,9 +564,35 @@ def qkv_fused_kernel_dir(frame=False, gated=False) -> Path:
     rows = "(nb * QKV_ROWS_T + {r}) * QKV_FUSED_W"
     kv_rows = "(nb * QKV_ROWS_T + {r}) * AF_KV_W"
     reader = (base_dir / "dataflow/reader_interleaved.cpp").read_text()
-    patches = ((_BARRIER_ORIG, _BARRIER_ALT), (_NO_Q_SUBBLOCK_ORIG, _NO_Q_SUBBLOCK_ALT),
-               *zip(_KV_READ_ORIG, _KV_READ_RESIDENT))
-    if not gated:
+    if gated:
+        mr_orig = ("                            uint32_t tile_idx = 0;\n"
+                   "#ifdef KEYPAD_ROW\n"
+                   "                            // The key-padding mask is one row for every query: push it once, the\n"
+                   "                            // compute adds it to each q row of the chunk.\n"
+                   "                            constexpr uint32_t mask_rows = 1;\n"
+                   "#else\n"
+                   "                            constexpr uint32_t mask_rows = Sq_chunk_t;\n"
+                   "#endif\n"
+                   "                            for (uint32_t row = 0; row < mask_rows; ++row) {")
+        mr_alt = mr_orig.replace(
+            "                            for (uint32_t row = 0; row < mask_rows; ++row) {",
+            "#ifdef ABLATE_MASK_READ\n"
+            "                            if (false)\n#elif defined(MASK_CHAIN)\n"
+            "                            if (is_chain_participant && !is_injector) {\n"
+            "                                noc_semaphore_set(receiver_semaphore_addr_ptr, INVALID);\n"
+            "                                noc_semaphore_inc(sender_semaphore_noc_addr, 1);\n"
+            "                                noc_semaphore_wait(receiver_semaphore_addr_ptr, VALID);\n"
+            "                            } else\n#endif\n"
+            "                            for (uint32_t row = 0; row < mask_rows; ++row) {")
+        mp_orig = ("                            noc_async_read_barrier();\n"
+                   "                            cb_push_back(cb_mask_in, mask_rows * Sk_chunk_t);")
+        mp_alt = _MASK_PUSH_CHAIN.replace(
+            "cb_push_back(cb_mask_in, mask_chunk_tiles);",
+            "cb_push_back(cb_mask_in, mask_rows * Sk_chunk_t);")
+        patches = ((_BARRIER_ORIG, _BARRIER_ALT), (_NO_Q_SUBBLOCK_ORIG, _NO_Q_SUBBLOCK_ALT),
+                   (mr_orig, mr_alt), (mp_orig, mp_alt),
+                   *zip(_KV_READ_ORIG, _KV_READ_RESIDENT))
+    else:
         patches = ((_BARRIER_ORIG, _BARRIER_ALT), (_NO_Q_SUBBLOCK_ORIG, _NO_Q_SUBBLOCK_ALT),
                    (_MASK_READ_ORIG, _MASK_READ_CHAIN), (_MASK_PUSH_ORIG, _MASK_PUSH_CHAIN),
                    *zip(_KV_READ_ORIG, _KV_READ_RESIDENT))
@@ -914,7 +940,7 @@ def build(device, q, k, v, mask, out, q_chunk_size, k_chunk_size, grid, ckc, sca
         assert qkv_fused is None and [int(d) for d in out.padded_shape] == [B_, 1, S_, NH_ * DH_], (out.shape, q.shape)
         out_merged, out = out, _ShapeOnly([B_, NH_, S_, DH_], out.dtype)
     if qkv_fused is not None:
-        assert kv_window is None and fuse_qkv is None and (gate is None or not (mask_chain or kv_resident))
+        assert kv_window is None and fuse_qkv is None
         B_, one, S_, W_ = (int(d) for d in q.padded_shape)
         # DH from the output row: the fused row may carry columns after q|k|v (apb_qkvg's gate); the
         # reader steps rows by the tensor width (QKV_FUSED_W), so only the head width is needed here.

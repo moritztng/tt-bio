@@ -4005,10 +4005,10 @@ def _sdpa32_fused(qkv, mask, scale: float, heads: int, out_dtype=ttnn.float32, c
     g_arg = (gate, 2) if gate is not None else None
     SG.sdpa(dev, qkv, qkv, qkv, mask, out, chunk, k_chunk, grid, ckc or _SDPA32_CKC, scale,
             qkv_fused=heads, boxes=boxes,
-            mask_chain=g_arg is None and n >= 512 and int(mask.shape[0]) == 1 and lever("dit_mask_chain"),
-            mask_mcast=g_arg is None and n >= 512 and int(mask.shape[0]) == 1 and lever("dit_mask_mcast"),
+            mask_chain=n >= 512 and int(mask.shape[0]) == 1 and lever("dit_mask_chain"),
+            mask_mcast=n >= 512 and int(mask.shape[0]) == 1 and lever("dit_mask_mcast"),
             pv_l1acc=l1acc, mask_preload=lever("dit_mask_dest") and not l1acc,
-            kv_resident=g_arg is None and lever("dit_kv_res"),
+            kv_resident=lever("dit_kv_res"),
             gate=g_arg, defines_extra=dex)
     return out
 
