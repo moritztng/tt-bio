@@ -1208,7 +1208,7 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
            "dit_mmgate", "triatt_tail_t_pipe", "apb_sdpa", "apb_qkvf", "triatt_stream", "triatt_pack_grid", "triatt_tail_pg",
            "pwa_heads", "pwa_mm_hifi3", "pair_recycle", "triatt_sdpa_tail",
            "pair_ln", "pair_ln_hm", "apb_qkvf_bf16", "dit_w8", "dit_qkvf_h2",
-           "dit_ew_f32", "dit_sparse_a2t", "dit_cond_sh8", "atom_trans_gres", "pair_trans_pb", "pair_trans_pb_lofi", "single_track_fuse", "diff_lanes", "dit_sig_bf16", "dit_sig_cons", "dit_gres_m2", "dit_gres_96", "dit_10x12", "dit_gres_ingate", "dit_fc12g_adaln", "dit_fc12g_adaln_poly", "dit_fc12g_b2a_96", "dit_fc12g_f32", "dit_fc12g_fpu", "dit_lofi", "dit_act_l1_tok", "dit_cond_l1_b1", "dit_cond_b8_lofi", "dit_qkvg_104", "dit_qkvg_sig", "dit_lp_w8", "of3_sparse_a2t", "of3_nproj_pre", "of3_cond_dram", "of3_alg_update",
+           "dit_ew_f32", "dit_sparse_a2t", "dit_cond_sh8", "atom_trans_gres", "pair_trans_pb", "pair_trans_pb_lofi", "single_track_fuse", "diff_lanes", "dit_sig_bf16", "dit_sig_cons", "dit_gres_m2", "dit_gres_96", "dit_10x12", "dit_gres_ingate", "dit_fc12g_adaln", "dit_fc12g_adaln_poly", "dit_qkvg_adaln", "dit_fc12g_b2a_96", "dit_fc12g_f32", "dit_fc12g_fpu", "dit_lofi", "dit_act_l1_tok", "dit_cond_l1_b1", "dit_cond_b8_lofi", "dit_qkvg_104", "dit_qkvg_sig", "dit_lp_w8", "of3_sparse_a2t", "of3_nproj_pre", "of3_cond_dram", "of3_alg_update",
            "tok_exact_clean", "tok_adaln_packed", "tok_qkv_packed", "tok_qkvg_packed", "tok_adaln_w8", "tok_mm2d", "tok_min_mm", "tok_min_mm_f16", "tok_mm_wide", "tok_attn_mask_fused", "tok_rms_adaln", "tok_rms_adaln_packed", "tok_cond_bcast", "tok_out_mm_gres", "tok_adaln_node_norm", "tok_fc_mm_gate",
            "trimul_t2pk", "trimul_ln_fused", "ef2_dev_pair_state", "ef2_dev_lm_dropout", "ef2_diff_fuse", "ef2_atom_rms_adaln", "ef2_fast_edm",
            "ef2_bh_knobs", "ef2_rope_lofi", "ef2_atom_gather_emb", "ef2_swa_mmgate", "ef2_step_rm", "ef2_atom_sparse_bmm", "ef2_atom_a2t_relu",
@@ -1260,7 +1260,7 @@ UNGRADED_LEVERS = frozenset({"trimul_t2pk", "trimul_ln_fused", "trimul_skip_ones
                              "dit_mmgate", "triatt_tail_t_pipe", "apb_sdpa", "apb_qkvf", "triatt_stream", "triatt_pack_grid", "pair_recycle",
                              "dit_cond_l1", "dit_act_l1", "pair_ln", "pair_ln_hm", "apb_qkvf_bf16", "dit_w8", "dit_qkvf_h2",
                              "dit_ew_f32", "dit_sparse_a2t", "dit_cond_sh8", "atom_trans_gres", "pair_trans_pb", "pair_trans_pb_lofi", "single_track_fuse",
-                             "diff_lanes", "dit_sig_bf16", "dit_sig_cons", "dit_gres_m2", "dit_gres_96", "dit_10x12", "dit_gres_ingate", "dit_fc12g_adaln", "dit_fc12g_adaln_poly", "dit_fc12g_b2a_96", "dit_fc12g_f32", "dit_fc12g_fpu", "dit_lofi", "dit_act_l1_tok", "dit_cond_l1_b1", "dit_cond_b8_lofi", "dit_qkvg_104", "dit_qkvg_sig", "dit_lp_w8", "of3_sparse_a2t", "of3_nproj_pre", "of3_cond_dram", "of3_alg_update",
+                             "diff_lanes", "dit_sig_bf16", "dit_sig_cons", "dit_gres_m2", "dit_gres_96", "dit_10x12", "dit_gres_ingate", "dit_fc12g_adaln", "dit_fc12g_adaln_poly", "dit_qkvg_adaln", "dit_fc12g_b2a_96", "dit_fc12g_f32", "dit_fc12g_fpu", "dit_lofi", "dit_act_l1_tok", "dit_cond_l1_b1", "dit_cond_b8_lofi", "dit_qkvg_104", "dit_qkvg_sig", "dit_lp_w8", "of3_sparse_a2t", "of3_nproj_pre", "of3_cond_dram", "of3_alg_update",
                              "tok_exact_clean", "tok_adaln_packed", "tok_qkv_packed", "tok_qkvg_packed", "tok_adaln_w8", "tok_mm2d", "tok_min_mm", "tok_min_mm_f16", "tok_mm_wide", "tok_attn_mask_fused", "tok_rms_adaln", "tok_rms_adaln_packed", "tok_cond_bcast", "tok_out_mm_gres", "tok_adaln_node_norm", "tok_fc_mm_gate", "trimul_t1_or", "opm_fused", "opm_fused_chunked", "opm_prologue", "atom_dit_fuse", "atom_sdpa_frame"})
 # trimul_gin is fast-only. Fast grade (fast vs fast+trimul_gin, Wormhole, 9DBP/9W89/9W8A, 21 paired folds)
 # PASS: docking 5/21 -> 9/21, every CI covers 0 or sits on the better side. Normal grade against stack6
@@ -15893,6 +15893,8 @@ class AttentionPairBias(Module):
         bias_precomputed: bool = False,
         gres=None,
         consume_bias: bool = False,
+        adaln_in=None,
+        adaln_fallback=None,
     ) -> ttnn.Tensor:
         """`gres`, when given, is `(resid, gate)`: the caller's gated residual `resid + gate * out`, which the output
         projection then computes in its epilogue where `dit_gres` serves; `self.gres_hit` says whether it did."""
@@ -15938,7 +15940,33 @@ class AttentionPairBias(Module):
             _qkvg_l1_ok = (_m_tot_qg > 512) or _l1_fits(
                 _padded_bytes(tuple(s.shape)[:-1] + (int(self.qkv_weight.shape[-1]) + int(cat_w[0].shape[-1]),), 2),
                 1.5, _DIT_L1_RESERVE)
-            if (_qkvg_base_ok and lever("dit_qkvg_104") and not is_wormhole() and _qkvg_l1_ok):
+            _owned_s = False
+            if (adaln_in is not None and not is_wormhole() and lever("dit_qkvg_adaln") and lever("dit_10x12")
+                    and lp is None and not self.kq_norm and not self._raw_fp32() and not self.recentre
+                    and cat_w is not None and z is not None and self.token_dit and _B2_TOKEN_DIT_SDPA
+                    and bias_precomputed and seq_mask is None and lever("dit_qkvf")
+                    and s.dtype == ttnn.bfloat16 and int(z.shape[-1]) == int(s.shape[-2])):
+                _t_ad = adaln_in
+                if (isinstance(_t_ad, _SigTerms) and isinstance(_t_ad[0], _SigColWin)
+                        and isinstance(_t_ad[1], _ColWin)):
+                    (_sc_t, _sc_off, _, _sc_row), (_sh_t, _sh_off, _, _sh_row) = _t_ad
+                    if (_sc_row is None and _sh_row is None
+                            and _sc_t.dtype == ttnn.bfloat16 and _sh_t.dtype == ttnn.bfloat16):
+                        from tt_bio import dit_mcast
+                        _qg_sig = lever("dit_qkvg_sig")
+                        _res_qa = dit_mcast.qkvg_adaln_10x12(
+                            s, _sc_t, _sc_off, _sh_off, self._qkv_w(), self.qkv_bias, cat_w[0],
+                            self.compute_kernel_config, sb_tensor=_sh_t,
+                            memory_config=(ttnn.L1_MEMORY_CONFIG if tok_qkv_l1 and _m_tot_qg <= 512 else ttnn.DRAM_MEMORY_CONFIG),
+                            sig_gate=_qg_sig, adaln_sig_poly=lever("dit_fc12g_adaln_poly"),
+                        )
+                        if _res_qa is not None:
+                            qkv, g_pre = _res_qa
+                            g_pre_sig = _qg_sig
+            if g_pre is None and adaln_fallback is not None:
+                s = adaln_fallback()
+                _owned_s = True
+            if (g_pre is None and _qkvg_base_ok and lever("dit_qkvg_104") and not is_wormhole() and _qkvg_l1_ok):
                 from tt_bio import dit_mcast
                 _qg_sig = lever("dit_qkvg_sig")
                 _res_qg = dit_mcast.qkvg_104(
@@ -16000,7 +16028,10 @@ class AttentionPairBias(Module):
                     if owned_z:
                         ttnn.deallocate(z)
                     o, gated = o
-                    return self._gate_out(s, o, cat_w, gres, g=g, gated=gated, g_sig=g_pre_sig and g is not None)
+                    _ret_out = self._gate_out(s, o, cat_w, gres, g=g, gated=gated, g_sig=g_pre_sig and g is not None)
+                    if _owned_s:
+                        ttnn.deallocate(s)
+                    return _ret_out
                 if g is not None:
                     ttnn.deallocate(g)
             if g_pre is not None:
@@ -19812,16 +19843,24 @@ class DiffusionTransformerLayer(Module):
         l1_res = (not self.atom_level and not self.no_residual and lever("dit_act_l1_tok")
                   and not is_wormhole() and not ops.taping() and a.dtype == ttnn.bfloat16
                   and _ln_split.can_adaln(a) and _l1_fits(_padded_bytes(a.shape, 2), 8.0, _DIT_L1_RESERVE))
-        b_in = self.adaln(a, s, large_seq_len=large_seq_len, s_terms=t_attn)
         if not self.atom_level:
             # z is the bias the sampler staged once per rollout (`_stage_token_bias`): scaled, permuted and padded
             # past the sequence, which is what `bias_precomputed` reads (finish_bias is the identity here), so q, k
             # and v reach that width with one pad of the fused qkv instead of three.
             gres_arg = None if self.no_residual else ((a, s_o, ttnn.L1_MEMORY_CONFIG) if l1_res else (a, s_o))
-            b = self.attn_pair_bias(b_in, z, bias_precomputed=True, gres=gres_arg)
+            if lever("dit_qkvg_adaln") and lever("dit_10x12") and not is_wormhole() and isinstance(t_attn, _SigTerms):
+                b = self.attn_pair_bias(
+                    a, z, bias_precomputed=True, gres=gres_arg, adaln_in=t_attn,
+                    adaln_fallback=lambda: self.adaln(a, s, large_seq_len=large_seq_len, s_terms=t_attn),
+                )
+            else:
+                b_in = self.adaln(a, s, large_seq_len=large_seq_len, s_terms=t_attn)
+                b = self.attn_pair_bias(b_in, z, bias_precomputed=True, gres=gres_arg)
+                ttnn.deallocate(b_in)
         else:
+            b_in = self.adaln(a, s, large_seq_len=large_seq_len, s_terms=t_attn)
             b = self.attn_pair_bias(b_in, z, keys_indexing)
-        ttnn.deallocate(b_in)
+            ttnn.deallocate(b_in)
         def gate(a):
             s_o_val = s_o() if callable(s_o) else s_o
             so = s_o_val
