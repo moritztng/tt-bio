@@ -1902,7 +1902,12 @@ BH_T1_LEVERS = frozenset({"t1_ln_nogb", "trimul_t1_xn8", "trimul_t1_wpair", "tri
 #: LN/PB, bf16 LN/PB temporaries with mean kept in fp32, fused var+rstd, baked 1/C tile, in-place cb_out aliasing,
 #: and minimal srcA/srcB reconfigs). Overrides `pair_block_lofi` when both are present and stays in `TRAIN_DROPS`.
 BH_PAIR_WS_LEVERS = frozenset({"pair_block_lofi_h2"})
-BH_NORMAL_LEVERS = NORMAL_LEVERS | BH_PROMOTE_LEVERS | BH_T1_LEVERS | BH_PAIR_WS_LEVERS
+#: Blackhole `trimul_t2pk` promotion (rfn-bh-t2 / rfn-bh-t2-promote, state/rfn/BH-T2-PROMOTE.md): `t2_ln_nogb`,
+#: `t2_pk_mb4`, `t2_rt_alias`, `t2_pk_in1`. `t2_retile_batch` stays Wormhole-only (hurt BH 512 b4: 5.2195 vs
+#: 4.9689 ms), and `trimul_tail._t2_ln_batch_on` shape-scopes `ln_batch` off when `retile <= 8` on BH `(8, 12)`
+#: so `256x32` and `128x128` run `m4_pk1_lnb0_nogb_alias` while `512x4` runs `m4_pk1_lnb1_alias`.
+BH_T2_LEVERS = frozenset({"t2_ln_nogb", "t2_pk_mb4", "t2_rt_alias", "t2_pk_in1"})
+BH_NORMAL_LEVERS = NORMAL_LEVERS | BH_PROMOTE_LEVERS | BH_T1_LEVERS | BH_PAIR_WS_LEVERS | BH_T2_LEVERS
 BH_FAST_LEVERS = BH_NORMAL_LEVERS
 #: The Wormhole token track (rfn-wh-token, state/rfn/WH-TOKEN2.md). Five levers that leave every step, recycle and
 #: trunk pass the model does alone and cut what the token track spends around them. Tracing the step is not one of
