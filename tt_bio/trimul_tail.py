@@ -1341,9 +1341,11 @@ def t2_eligible(x, ln_w, ln_b, wp, g, resid, wg=None, copy=None, stream16=False)
         # compute unpacks it into DEST like the bf16 tile, so b8in and T2 stack.
         # So may the moved x under `pair_x8t`: CB 0 takes x's format, the LN unpacks it. A bfp8 resid is
         # RFD4's stream16 z only (`pair_bfp8z`).
-        if t.dtype != ttnn.bfloat16 and not (t is g and wg is None and t.dtype == ttnn.bfloat8_b) and not (
-                (t is x or t is resid and (stream16 or (wg is None and lever("pair_bfp8z"))))
-                and copy is None and t.dtype == ttnn.bfloat8_b):
+        if (t.dtype != ttnn.bfloat16
+                and not (t is g and wg is None and t.dtype == ttnn.bfloat8_b)
+                and not (t is wp and wg is None and lever("trimul_t2_w8") and t.dtype == ttnn.bfloat8_b)
+                and not ((t is x or t is resid and (stream16 or (wg is None and lever("pair_bfp8z"))))
+                         and copy is None and t.dtype == ttnn.bfloat8_b)):
             return "dtype"
         if t.memory_config() != ttnn.DRAM_MEMORY_CONFIG and not (
                 (t is x or t is g) and t.memory_config() == ttnn.L1_MEMORY_CONFIG
@@ -1397,16 +1399,18 @@ def _t2_shape_why(xs, xps, ln_w, ln_b, wp, g, resid, wg=None, res32=False):
     return None
 
 
-def _t2_tiles(kt, nt, Mb, gate=False, moved=None, extra=0, res32=False, grow=False, no_gb=False):
+def _t2_tiles(kt, nt, Mb, gate=False, moved=None, extra=0, res32=False, grow=False, no_gb=False, wdt=ttnn.bfloat16):
     """bf16-tile equivalents of T2's circular buffers per core (an fp32 tile counts 2). The GATE
     form adds Wg and the double-buffered xb rows, and computes g single-buffered. `moved` = (Cp, P):
     T2m assembles one x row at a time (Kt tiles instead of 2 Mb Kt), plus the gather's two-tile
     input (two rows of Kt - Cp tiles with `grow`), the Cp prev tiles and the stage, (Kt - Cp) * 32 channel
     parts of 2048 / P bytes."""
     blk = Mb * nt
-    bf16 = 2 * Mb * kt + kt * nt + 2 * blk + Mb * kt + blk + 2 * blk + 2 * blk + (0 if no_gb else 2 * kt) + 1
+    wt = (1 + int(gate)) * kt * nt
+    w_eq = -(-(wt * MG.tile_bytes(wdt)) // MG.tile_bytes(ttnn.bfloat16))
+    bf16 = 2 * Mb * kt + w_eq + 2 * blk + Mb * kt + blk + 2 * blk + 2 * blk + (0 if no_gb else 2 * kt) + 1
     if gate:
-        bf16 += kt * nt + 2 * Mb * kt - blk
+        bf16 += 2 * Mb * kt - blk
     if moved is not None:
         cp, P = moved
         bf16 += kt - 2 * Mb * kt + (2 * (kt - cp) if grow else 2) + 2 * cp + -(-(kt - cp) * 32 // P)
@@ -1637,7 +1641,7 @@ def _build_t2(x, ln_w, ln_b, wp, g, resid, grid, ckc, block, eps, wg=None, moved
     x_tiles = kt if moved is not None else (TILE * kt if retile is not None else 2 * Mb * kt)
     b16 = MG.tile_bytes(ttnn.bfloat16)
     cbs = [_cb_fmt(0, core_grid, x_tiles, ttnn.bfloat16 if moved is not None else x.dtype),
-           _cb(1, core_grid, (1 + gate) * kt * nt),
+           _cb_fmt(1, core_grid, (1 + gate) * kt * nt, wp.dtype),
            _cb_fmt(2, core_grid, 2 * blk, f32 if res32 else resid.dtype), _cb(3, core_grid, Mb * kt),
            _cb(4, core_grid, blk),
            _cb_fmt(5, core_grid, (2 - gate) * blk, ttnn.bfloat16 if gate and moved is not None else g.dtype),
@@ -1873,8 +1877,8 @@ def fused_tail_ln(x, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None, mov
         tiles = -(-picked[2] // MG.tile_bytes(ttnn.bfloat16))
     else:
         room = _cb_room(TT)
-        tiles = (_t2_tiles(kt, nt, block[0], wg is not None, (moved[1] // TILE, P)) if moved is not None
-                 else _t2_tiles(kt, nt, block[0], wg is not None, res32=copy is not None, no_gb=no_gb))
+        tiles = (_t2_tiles(kt, nt, block[0], wg is not None, (moved[1] // TILE, P), wdt=wp.dtype) if moved is not None
+                 else _t2_tiles(kt, nt, block[0], wg is not None, res32=copy is not None, no_gb=no_gb, wdt=wp.dtype))
         if tiles * MG.tile_bytes(ttnn.bfloat16) > room:
             T2_STATS[1] += 1
             k = ("t2:l1", "x".join(str(int(d)) for d in x.padded_shape))
