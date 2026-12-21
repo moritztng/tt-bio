@@ -21,6 +21,9 @@ KDIR = Path(__file__).resolve().parent / "kernels" / "dit_mcast"
 K_IN0_8X12V3 = str(KDIR / "reader_in0_8x12v3.cpp")
 K_IN1_8X12V3 = str(KDIR / "mcast_in1_8x12v3.cpp")
 K_CMP_8X12V2 = str(KDIR / "compute_8x12v2.cpp")
+K_IN0_8X8 = str(KDIR / "reader_in0_8x8.cpp")
+K_IN1_8X8 = str(KDIR / "mcast_in1_8x8.cpp")
+K_CMP_8X8 = str(KDIR / "compute_8x8.cpp")
 K_FC12G_B2A_R = str(KDIR / "reader_fc12g_b2a_8x12.cpp")
 K_FC12G_B2A_W = str(KDIR / "writer_fc12g_b2a_8x12.cpp")
 K_FC12G_B2A_C = str(KDIR / "compute_fc12g_b2a_8x12.cpp")
@@ -33,6 +36,7 @@ STATS_GRES = [0, 0]   # served, declined
 STATS_FUSED = [0, 0]  # served, declined
 STATS_QKVG = [0, 0]   # served, declined
 _GRES_8X12V3_CACHE: dict = {}
+_GRES_8X8_CACHE: dict = {}
 _FC12G_B2A_CACHE: dict = {}
 _QKVG_104_CACHE: dict = {}
 _QKVG_BQ_B8_CACHE: dict = {}
@@ -67,14 +71,158 @@ def _grid_96(dev, gx: int):
     return w_band, phys_x, phys_y, all_crs
 
 
+def _grid_8x8(dev):
+    phys_x = [int(dev.worker_core_from_logical_core(ttnn.CoreCoord(ix, 0)).x) for ix in range(8)]
+    phys_y = [int(dev.worker_core_from_logical_core(ttnn.CoreCoord(0, iy)).y) for iy in range(8)]
+    all_crs = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(7, 7))])
+    return phys_x, phys_y, all_crs
+
+
+def matmul_gate_add_8x8(x, w, gate, resid, ckc, *, memory_config=None, kb=None, sig_gate=False, sig_bf16=False):
+    """Zero-RTA 3-kernel 64-core (8x8) Wormhole/Blackhole hardware-multicast `resid + gate * (x @ w)`.
+    Covers Nt=24 (CW=3 -> 2x3=6 tiles/core) and Mt % 16 == 0 (e.g. 512x768 o_proj / b_to_a).
+    Bit-exact with mm_gres (2, 4, 3, 1, 3) when CW=3, KB=4. Returns None if ineligible.
+    """
+    dev = x.device()
+    gs = dev.compute_with_storage_grid_size()
+    gx, gy = int(gs.x), int(gs.y)
+    if gx < 8 or gy < 8:
+        STATS_GRES[1] += 1
+        return None
+
+    a_sh = [int(d) for d in x.padded_shape]
+    b_sh = [int(d) for d in w.padded_shape]
+    m_tot = 1
+    for d in a_sh[:-1]:
+        m_tot *= d
+    Mt = m_tot // TILE_HW
+    Kt = a_sh[-1] // TILE_HW
+    Nt = b_sh[-1] // TILE_HW
+    cw = Nt // 8
+    if (Nt % 8 != 0 or cw not in (2, 3) or Mt == 0 or Mt % 16 != 0
+            or x.layout != ttnn.TILE_LAYOUT or resid.layout != ttnn.TILE_LAYOUT
+            or list(resid.padded_shape)[:-1] != a_sh[:-1] or int(resid.padded_shape[-1]) != Nt * TILE_HW
+            or resid.dtype not in (ttnn.bfloat16, ttnn.float32)):
+        STATS_GRES[1] += 1
+        return None
+
+    win = mm_gres.gate_window(gate, Mt)
+    fid, approx, fp32, dst_full = ckc_args(ckc)
+    if (win is None or win[3] != 0
+            or (gate[2] if isinstance(gate, tuple) else int(gate.shape[-1])) != Nt * TILE_HW
+            or not bool(fp32) or (sig_gate and win[0].dtype not in (ttnn.bfloat16, ttnn.float32))):
+        STATS_GRES[1] += 1
+        return None
+    gate_t, g_page0, g_stride, _ = win
+
+    m_chunks = Mt // 16
+    if kb is None:
+        kb = 4 if Kt % 4 == 0 else (8 if Kt % 8 == 0 else 2)
+    if Kt % kb != 0:
+        STATS_GRES[1] += 1
+        return None
+    nb = Kt // kb
+
+    mc_out = resid.memory_config() if memory_config is None else memory_config
+    if any(m.memory_layout != ttnn.TensorMemoryLayout.INTERLEAVED for m in
+           (x.memory_config(), w.memory_config(), gate_t.memory_config(), resid.memory_config(), mc_out)):
+        STATS_GRES[1] += 1
+        return None
+    out = ttnn.allocate_tensor_on_device(
+        ttnn.Shape(list(resid.shape)), resid.dtype, ttnn.TILE_LAYOUT, dev, mc_out
+    )
+
+    from tt_bio.tenstorrent import device_generation
+    gen = device_generation()
+    key = (
+        gen, id(dev), gx, gy, Mt, Kt, Nt, cw, kb, g_stride, bool(sig_gate), bool(sig_bf16),
+        x.dtype, w.dtype, gate_t.dtype, resid.dtype, out.dtype,
+        x.memory_config().buffer_type, w.memory_config().buffer_type,
+        gate_t.memory_config().buffer_type, resid.memory_config().buffer_type,
+        out.memory_config().buffer_type,
+        fid, approx, fp32, dst_full,
+    )
+    prog = _GRES_8X8_CACHE.get(key)
+    if prog is None:
+        _evict_stale(_GRES_8X8_CACHE, gen)
+        phys_x, phys_y, all_crs = _grid_8x8(dev)
+
+        in0_ts = tile_bytes(x.dtype)
+        in1_ts = tile_bytes(w.dtype)
+        g_ts = tile_bytes(gate_t.dtype)
+        r_ts = tile_bytes(resid.dtype)
+        o_ts = tile_bytes(out.dtype)
+        f32_ts = tile_bytes(ttnn.float32)
+
+        out_tiles = 2 * cw
+        db = 2 if nb > 1 else 1
+        cbs = [
+            _cb(0, all_crs, x.dtype, in0_ts, db * 2 * kb * in0_ts),
+            _cb(1, all_crs, w.dtype, in1_ts, db * cw * kb * in1_ts),
+            _cb(2, all_crs, gate_t.dtype, g_ts, out_tiles * g_ts),
+            _cb(3, all_crs, resid.dtype, r_ts, out_tiles * r_ts),
+            _cb(4, all_crs, out.dtype, o_ts, out_tiles * o_ts),
+            _cb(5, all_crs, ttnn.float32, f32_ts, out_tiles * f32_ts),
+        ]
+        if sig_gate:
+            cbs.append(_cb(6, all_crs, gate_t.dtype, g_ts, out_tiles * g_ts))
+        sems = [ttnn.SemaphoreDescriptor(id=i, core_ranges=all_crs, initial_value=0) for i in range(4)]
+
+        ta_x = list(ttnn.TensorAccessorArgs(x).get_compile_time_args())
+        ta_g = list(ttnn.TensorAccessorArgs(gate_t).get_compile_time_args())
+        ta_r = list(ttnn.TensorAccessorArgs(resid).get_compile_time_args())
+        ta_w = list(ttnn.TensorAccessorArgs(w).get_compile_time_args())
+        ta_o = list(ttnn.TensorAccessorArgs(out).get_compile_time_args())
+
+        in0_ct = [Kt, kb, nb, Nt, g_stride, m_chunks, cw] + phys_x + phys_y + ta_x + ta_g + ta_r
+        in1_ct = [Kt, kb, nb, Nt, m_chunks, cw] + phys_x + phys_y + ta_w + ta_o
+        cmp_ct = [kb, nb, m_chunks, cw]
+        sig_defs = [("MM_GRES_SIG", "1")] if sig_gate else []
+        cmp_defs = sig_defs + ([("MM_GRES_SIG_BF16", "1")] if (sig_gate and sig_bf16) else [])
+
+        k_in0 = ttnn.KernelDescriptor(
+            kernel_source=K_IN0_8X8, core_ranges=all_crs, compile_time_args=in0_ct,
+            common_runtime_args=[x.buffer_address(), gate_t.buffer_address(), resid.buffer_address(), g_page0],
+            defines=sig_defs,
+            config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.NOC_1),
+        )
+        k_in1 = ttnn.KernelDescriptor(
+            kernel_source=K_IN1_8X8, core_ranges=all_crs, compile_time_args=in1_ct,
+            common_runtime_args=[w.buffer_address(), out.buffer_address()],
+            config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_0),
+        )
+        k_cmp = ttnn.KernelDescriptor(
+            kernel_source=K_CMP_8X8, core_ranges=all_crs, compile_time_args=cmp_ct, defines=cmp_defs,
+            config=ttnn.ComputeConfigDescriptor(
+                math_fidelity=fid, fp32_dest_acc_en=fp32, math_approx_mode=approx, dst_full_sync_en=dst_full,
+            ),
+        )
+        prog = ttnn.ProgramDescriptor(kernels=[k_in0, k_in1, k_cmp], cbs=cbs, semaphores=sems)
+        _GRES_8X8_CACHE[key] = prog
+    else:
+        prog.kernels[0].common_runtime_args = [
+            x.buffer_address(), gate_t.buffer_address(), resid.buffer_address(), g_page0
+        ]
+        prog.kernels[1].common_runtime_args = [w.buffer_address(), out.buffer_address()]
+
+    STATS_GRES[0] += 1
+    return ttnn.generic_op([x, w, gate_t, resid, out], prog)
+
+
 def matmul_gate_add_8x12v3(x, w, gate, resid, ckc, *, memory_config=None, kb=None, sig_gate=False, sig_bf16=False):
     """Zero-RTA 3-kernel 96-core 8x12 hardware-multicast `resid + gate * (x @ w)`.
+    Dispatches 64-core 8x8 variant on Wormhole grids (gx < 11 or gy < 9).
     Returns None if the shape/grid/window/dtype is not eligible.
     """
     dev = x.device()
     gs = dev.compute_with_storage_grid_size()
     gx, gy = int(gs.x), int(gs.y)
     if gx < 11 or gy < 9:
+        if gx >= 8 and gy >= 8:
+            return matmul_gate_add_8x8(
+                x, w, gate, resid, ckc,
+                memory_config=memory_config, kb=kb, sig_gate=sig_gate, sig_bf16=sig_bf16,
+            )
         STATS_GRES[1] += 1
         return None
 

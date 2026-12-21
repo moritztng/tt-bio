@@ -3632,8 +3632,8 @@ def dit_gres_mm(x, w, gate, resid, ckc, k1, memory_config=None):
     # 96-core (8x12) zero-RTA multicast gated-residual linear: 12 N-cols (N_block=2) x 8 M-rows (M_block=2),
     # bit-exact with mm_gres (same K_block=4, fp32-DST, exact bf16 SFPU sigmoid when sig_gate=True).
     _gres96_ok = (
-        not is_wormhole() and k1 and lever("dit_gres_96")
-        and COMPUTE_GRID_MAIN[0] >= 11 and COMPUTE_GRID_MAIN[1] >= 9
+        k1 and lever("dit_gres_96")
+        and COMPUTE_GRID_MAIN[0] >= 8 and COMPUTE_GRID_MAIN[1] >= 8
         and (
             (lever("dit_gres_n3") and not lever("dit_lean")
              and (kt, nt) in ((32, 24), (48, 24)) and mt > 0 and mt % 16 == 0 and resid.dtype == ttnn.bfloat16)
@@ -16930,7 +16930,7 @@ def ws_swiglu(x, norm_weight, norm_bias, ckc, parts, resid=None, stats=None):
     if lever("ws_lofi") and lofi_allowed():   # LoFi drops the low bits of every operand
         fid = ttnn.MathFidelity.LoFi
     ps = lever("ws_psilu") if WS_PSILU is None else bool(WS_PSILU)   # silu on the packer, overlapping the matmuls; bit-identical
-    sp = 3 if (lever("ws_lut2") and not is_wormhole()) else None     # Blackhole SFPLUTFP32 LUT2 silu (silu_poly=3)
+    sp = 3 if lever("ws_lut2") else None     # SFPLUTFP32 LUT2 silu (silu_poly=3; WH B0 uses ADDR_MOD_3+base)
     if (resid is x and len(parts) > 1 and not acc and lever("ws_hsplit")
             and _pair_ws.hsplit_eligible(x, parts, (norm_weight, norm_bias, 1e-5))):
         return _pair_ws.pair_swiglu_hsplit(x, parts, (norm_weight, norm_bias, 1e-5), fid, pack_silu=ps)
@@ -17102,7 +17102,7 @@ class Transition(Module):
 
     def pair_trans_pb(self, x, pb=None, add_to_input=True, pb_l1=True):
         """Fused `pair_trans_pb` for C=128, H=512 pair transitions (+ optional APB._pair_bias)."""
-        if (not lever("pair_trans_pb") or is_wormhole() or ops.taping()
+        if (not lever("pair_trans_pb") or ops.taping()
                 or (self.dtype or _dtype()) != ttnn.bfloat16
                 or len(x.shape) != 4 or int(x.shape[0]) != 1 or int(x.shape[-1]) != 128
                 or int(self.weights["fc1.weight"].shape[0]) != 512
@@ -17943,7 +17943,7 @@ class PairformerLayer(Module):
             z_pb = None
             if (self.transform_s and self.s_on_host is None and not self.s_fp32
                     and self.attention_pair_bias.compute_pair_bias
-                    and lever("pair_trans_pb") and not is_wormhole()):
+                    and lever("pair_trans_pb")):
                 pb_w = self.attention_pair_bias._ptpb_folded()
                 if pb_w is not None:
                     pb_l1 = (lever("apb_qkvf_bf16")
