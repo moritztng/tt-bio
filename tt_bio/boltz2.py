@@ -472,6 +472,7 @@ _B2_BH_FAST_EXTRA = frozenset({
     "trimul_t1_lut2z", "trimul_sig_lut2", "triatt_ln_w8", "trimul_t2_w8",
     "triatt_bias_prescale", "dit_mask_chain", "dit_mask_mcast",
     "pair_bfp8z", "of3_pair_bfp8z", "t2_z8_fpu", "t2_pk_all", "t2_pk_in2",
+    "dit_adaln_lofi",
 })
 _B2_BH_FAST_DROP = frozenset({"dit_qkvg_104"})
 BH_LEVERS_FAST = (BH_LEVERS_NORMAL - _B2_BH_FAST_DROP) | _B2_BH_FAST_EXTRA
@@ -530,8 +531,16 @@ _B2_BH_FAST_KNOBS = (
     ("pair_trans_pb", "ALL_BF16", 0),
     ("triatt_ln", "BIAS_B8", True),
     ("triatt_ln", "TR_B8", True),
+    ("triatt_ln", "L1_OUTS", "qkvb"),
+    ("triatt_ln", "MIN_FREE_L1", 400_000),
     ("triatt_sdpa_tail", "K_BUF_OVERRIDE", 2),
-    ("triatt_sdpa_tail", "FAST_RECIP", 2),
+    ("triatt_sdpa_tail", "Q_LOOP_GROUPS", True),
+    ("triatt_sdpa_tail", "Q_CHUNK_OVERRIDE", 128),
+    ("triatt_sdpa_tail", "Q_LOOP_ORDER", 0),
+    ("triatt_sdpa_tail", "ZT_NCRISC_TILES", 3),
+    ("triatt_sdpa_tail", "READ_PACE", 8),
+    ("triatt_sdpa_tail", "FAST_RECIP", 1),
+    ("trimul_tail", "T2_XPACE", 4),
     ("bmm_res", "RES_A_KW", {"tail_split": 4, "tail_n_split": 4, "a_pace": 8}),
     ("bmm_res", "TA_B8", True),
     ("bmm_res", "W_TRID", True),
@@ -7085,6 +7094,10 @@ class Boltz2(nn.Module):
         prev_nb = tt_mod.T1_NB
         saved.append((tt_mod, "T1_NB", prev_nb))
         tt_mod.T1_NB = {**dict(prev_nb), **_B2_T1_NB_8}
+        tln_mod = importlib.import_module("tt_bio.triatt_ln")
+        saved.append((tln_mod, "LN_FIDELITY", tln_mod.LN_FIDELITY))
+        import ttnn as _ttnn
+        tln_mod.LN_FIDELITY = _ttnn.MathFidelity.LoFi
         try:
             yield
         finally:
