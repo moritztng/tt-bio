@@ -93,7 +93,7 @@ def test_bh_t2_shape_gate_retile_gt_8(monkeypatch):
 
     monkeypatch.setattr(TT, "T2_LN_NO_GB", 0)
     monkeypatch.setattr(T, "is_wormhole", lambda: False)
-    with T.lever_scope(R.BH_NORMAL_LEVERS):
+    with T.lever_scope(R.BH_NORMAL_LEVERS - {"t2_pk_all"}):
         for retile in (4, 8):
             assert TT._t2_bh_retile_ok(retile) is False
             assert TT.t2_nogb_enabled(_Dummy((4, retile * 32, retile * 32, 256), ttnn.bfloat8_b)) is False
@@ -106,10 +106,31 @@ def test_bh_t2_shape_gate_retile_gt_8(monkeypatch):
         monkeypatch.setattr(TT, "T2_LN_NO_GB", 1)
         assert TT.t2_nogb_enabled(_Dummy((4, 128, 128, 256), ttnn.bfloat8_b)) is True
         monkeypatch.setattr(TT, "T2_LN_NO_GB", 0)
-    # Wormhole is unaffected by the BH retile>8 gate.
+    with T.lever_scope(R.BH_NORMAL_LEVERS):
+        for retile in (4, 8):
+            assert TT._t2_bh_retile_ok(retile) is True
+            assert TT.t2_nogb_enabled(_Dummy((4, retile * 32, retile * 32, 256), ttnn.bfloat8_b)) is True
+            assert TT._t2_bh_v2_hi_ok(retile) is False
+            assert TT._t2pk_ins(True, retile) == (1,)
+        for retile in (11, 16):
+            assert TT._t2_bh_retile_ok(retile) is True
+            assert TT.t2_nogb_enabled(_Dummy((4, retile * 32, retile * 32, 256), ttnn.bfloat8_b)) is True
+            assert TT._t2_bh_v2_hi_ok(retile) is True
+            assert TT._t2pk_ins(True, retile) == (2, 1)
+    assert R.BH_T2_V2_LEVERS == frozenset({"t2_pk_all", "t2_pk_in2", "t2_z8_fpu"})
+    assert R.BH_T2_V2_LEVERS <= R.BH_NORMAL_LEVERS
+    assert R.BH_T2_V2_LEVERS <= R.BH_FAST_LEVERS
+    assert R.BH_T2_V2_LEVERS <= R.TRAIN_DROPS
+    assert R.BH_T2_V2_LEVERS <= T.UNGRADED_LEVERS
+    assert not (R.BH_T2_V2_LEVERS & R.WH_NORMAL_LEVERS)
+    assert not (R.BH_T2_V2_LEVERS & R.WH_FAST_LEVERS)
+    assert not (R.BH_T2_V2_LEVERS & R.NORMAL_LEVERS)
+    assert not (R.BH_T2_V2_LEVERS & R.FAST_LEVERS)
+    # Wormhole is unaffected by the BH retile>8 gate and never enables BH v2 hi levers.
     monkeypatch.setattr(T, "is_wormhole", lambda: True)
     with T.lever_scope(R.WH_NORMAL_LEVERS):
         assert TT._t2_bh_retile_ok(4) is True
         assert TT._t2_bh_retile_ok(8) is True
+        assert TT._t2_bh_v2_hi_ok(16) is False
         assert TT.t2_nogb_enabled(_Dummy((4, 128, 128, 256), ttnn.bfloat8_b)) is True
         assert TT.t2_nogb_enabled(_Dummy((4, 128, 128, 256), ttnn.bfloat16)) is False

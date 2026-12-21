@@ -1239,10 +1239,21 @@ def _t2_bh_retile_ok(retile, forced=0) -> bool:
     return int(retile) > 8
 
 
-def _t2pk_ins(bh_t2_ok: bool):
+def _t2_bh_v2_hi_ok(retile) -> bool:
+    """Whether BH `t2_pk_in2` / `t2_z8_fpu` shape gate allows `retile` (`S // 32 > 8`, i.e., `352 b4` / `512 b4`).
+
+    On Blackhole (`state/rfn/BH-T2-V2.md`), `m4_pk2_lnb1_z8off` wins `512 b4` (`-5.34%` op / `+2.63% @1350`)
+    but regresses `256x32` (`+4.16%`) and `128x128` (`+6.59%`), which instead run `t2_pk_all` (`m4_pk1_lnb1`).
+    """
+    if _tt().is_wormhole() or retile is None:
+        return False
+    return int(retile) > 8
+
+
+def _t2pk_ins(bh_t2_ok: bool, retile=None):
     if T2PK_IN == 1:
         return (1,)
-    if _lever("t2_pk_in2") and bh_t2_ok:
+    if _lever("t2_pk_in2") and bh_t2_ok and _t2_bh_v2_hi_ok(retile):
         return (2, 1)
     if _lever("t2_pk_in1") and bh_t2_ok:
         return (1,)
@@ -1914,7 +1925,7 @@ def fused_tail_ln(x, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None, mov
             mbs = (4, block[0]) if block[0] >= 2 else (4,)
         else:
             mbs = (block[0],) if block[0] >= 2 else ()
-        ins = _t2pk_ins(bh_t2_ok)
+        ins = _t2pk_ins(bh_t2_ok, pk_retile)
         picked = None
         for mb in mbs:
             if TILE % mb or (mb * nt) % 4:
@@ -2008,7 +2019,14 @@ def fused_tail_ln(x, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None, mov
     pk_prefetch = (min(int(retile_in), kt)
                    if (retile is not None and T2_PK_PREFETCH and pk_pipe == 1 and int(retile_in) >= 1)
                    else 0)
-    z8_fp32_opt = (False if (_lever("t2_z8_fpu") and not TT.is_wormhole()) else None) if T2_Z8_FP32 is None else T2_Z8_FP32
+    z_retile = pk_retile if pk_retile is not None else (
+        (int(resid.shape[2]) // TILE) if (getattr(resid, "shape", None) is not None and len(resid.shape) == 4) else None
+    )
+    z8_fp32_opt = (
+        (False if (_lever("t2_z8_fpu") and _t2_bh_v2_hi_ok(z_retile)) else None)
+        if T2_Z8_FP32 is None
+        else T2_Z8_FP32
+    )
     spec = lambda t: (str(t.padded_shape), t.dtype, t.memory_config())
     key = ("t2", spec(x), spec(wp), spec(g), resid.dtype, spec(ln_w), spec(ln_b), wg is not None, tuple(grid),
            ckc, float(eps), _sigpoly(True, t2=True, resid=resid, retile=xcm is not None),
@@ -2126,7 +2144,7 @@ def t2pk_would_serve(batch: int, H: int, kt: int, nt: int, grid, xdt, g, resid, 
         mbs = (4, block[0]) if block[0] >= 2 else (4,)
     else:
         mbs = (block[0],) if block[0] >= 2 else ()
-    ins = (1,) if (T2PK_IN == 1 or (_lever("t2_pk_in1") and bh_t2_ok)) else (T2PK_IN, 1)
+    ins = _t2pk_ins(bh_t2_ok, retile)
     psig = _t2_psig(False, False, False, 0)
     all_dram = (g.memory_config() == ttnn.DRAM_MEMORY_CONFIG and resid.memory_config() == ttnn.DRAM_MEMORY_CONFIG)
     cap = int((0.91 if all_dram else 0.85) * TT._l1_bank_bytes())
@@ -2223,7 +2241,7 @@ def t2pk_preflight(xcm, x, kt, nt, grid, g, resid, wg=None, moved=None, copy=Non
         if T2PK_MB is None and not any(_t2pk_tail_split(nu, ncores, mb)[1] >= 0.85 for mb in mbs):
             why = "balance"
     if why is None:
-        ins = _t2pk_ins(bh_t2_ok)
+        ins = _t2pk_ins(bh_t2_ok, retile)
         psig = _t2_psig(wg is not None, False, copy is not None, 0, resid=resid, retile=True)
         all_dram = (g.memory_config() == ttnn.DRAM_MEMORY_CONFIG and resid.memory_config() == ttnn.DRAM_MEMORY_CONFIG)
         cap = int((0.91 if all_dram else 0.85) * TT._l1_bank_bytes())
