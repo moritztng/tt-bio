@@ -56,6 +56,14 @@ void kernel_main() {
     constexpr auto xn_args  = TensorAccessorArgs<mt_args.next_compile_time_args_offset()>();
     constexpr auto xnm_args = TensorAccessorArgs<xn_args.next_compile_time_args_offset()>();
     constexpr auto rl_args  = TensorAccessorArgs<xnm_args.next_compile_time_args_offset()>();
+#ifdef BULK_MODE
+    constexpr auto si_args    = TensorAccessorArgs<rl_args.next_compile_time_args_offset()>();
+    constexpr auto stmt_args  = TensorAccessorArgs<si_args.next_compile_time_args_offset()>();
+    constexpr auto npb_args   = TensorAccessorArgs<stmt_args.next_compile_time_args_offset()>();
+    constexpr auto np_args    = TensorAccessorArgs<npb_args.next_compile_time_args_offset()>();
+    constexpr uint32_t B_CT   = get_compile_time_arg_val(np_args.next_compile_time_args_offset());
+    constexpr uint32_t NP_T   = get_compile_time_arg_val(np_args.next_compile_time_args_offset() + 1);
+#endif
 
     const auto s_x   = TensorAccessor(x_args,   get_common_arg_val<uint32_t>(0));
     const auto s_m   = TensorAccessor(m_args,   get_common_arg_val<uint32_t>(1));
@@ -64,6 +72,12 @@ void kernel_main() {
     const auto s_xn  = TensorAccessor(xn_args,  get_common_arg_val<uint32_t>(4));
     const auto s_xnm = TensorAccessor(xnm_args, get_common_arg_val<uint32_t>(5));
     const auto s_rl  = TensorAccessor(rl_args,  get_common_arg_val<uint32_t>(6));
+#ifdef BULK_MODE
+    const auto s_si    = TensorAccessor(si_args,   get_common_arg_val<uint32_t>(7));
+    const auto s_st_mt = TensorAccessor(stmt_args, get_common_arg_val<uint32_t>(8));
+    const auto s_npb   = TensorAccessor(npb_args,  get_common_arg_val<uint32_t>(9));
+    const auto s_np    = TensorAccessor(np_args,   get_common_arg_val<uint32_t>(10));
+#endif
 
     constexpr uint32_t cb_x    = 0;  // MAX_TR * 384 B
     constexpr uint32_t cb_m    = 1;  // MAX_TR * 128 B
@@ -73,6 +87,10 @@ void kernel_main() {
     constexpr uint32_t cb_xnm  = 5;  // MAX_TR * 384 B
     constexpr uint32_t cb_rl   = 6;  // MAX_TR * 2048 B
     constexpr uint32_t cb_comm = 7;  // (MAX_CPB + 1) * 32 B
+#ifdef BULK_MODE
+    constexpr uint32_t cb_si   = 8;  // 128 B
+    constexpr uint32_t cb_np   = 9;  // 2048 B
+#endif
 
     const uint32_t x_addr    = get_write_ptr(cb_x);
     const uint32_t m_addr    = get_write_ptr(cb_m);
@@ -85,6 +103,37 @@ void kernel_main() {
 
     constexpr uint32_t nz_stride = NZ_BF16 ? 192 : 384;
     const uint32_t base_page = b_idx * NT_A + tr_first;
+#ifdef BULK_MODE
+    const uint32_t si_addr = get_write_ptr(cb_si);
+    noc_async_read_page(0, s_si, si_addr);
+    // x and m do not depend on tau — overlap their DRAM reads with step_idx!
+    for (uint32_t i = 0; i < tr_count; ++i) {
+        const uint32_t pg = base_page + i;
+        noc_async_read_page(pg, s_x, x_addr + i * 384);
+        noc_async_read_page(pg, s_m, m_addr + i * 128);
+    }
+    noc_async_read_barrier();
+    const uint32_t tau = reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(si_addr)[0];
+    const uint32_t eff_b = tau * B_CT + b_idx;
+    const uint32_t nz_base = eff_b * NT_A + tr_first;
+    noc_async_read_page(eff_b, s_mt, meta_addr);
+    for (uint32_t i = 0; i < tr_count; ++i) {
+        noc_async_read_page(nz_base + i, s_nz, nz_addr + i * nz_stride);
+    }
+    if (b_idx == 0) {
+        const uint32_t np_addr = get_write_ptr(cb_np);
+        for (uint32_t c = bi; c < NP_T; c += cpb) {
+            noc_async_read_page(tau * NP_T + c, s_npb, np_addr);
+            noc_async_read_barrier();
+            noc_async_write_page(c, s_np, np_addr);
+            noc_async_write_barrier();
+        }
+    }
+    noc_async_read_barrier();
+    if (bi == 0) {
+        noc_async_write_page(b_idx, s_st_mt, meta_addr);
+    }
+#else
     // Issue ALL reads upfront (overlap nz with mean reduction!)
     noc_async_read_page(b_idx, s_mt, meta_addr);
     for (uint32_t i = 0; i < tr_count; ++i) {
@@ -94,6 +143,7 @@ void kernel_main() {
         noc_async_read_page(pg, s_nz, nz_addr + i * nz_stride);
     }
     noc_async_read_barrier();
+#endif
 
     const volatile tt_l1_ptr float* mt = reinterpret_cast<const volatile tt_l1_ptr float*>(meta_addr);
     const float r00 = mt[0], r01 = mt[1], r02 = mt[2];

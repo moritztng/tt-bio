@@ -99,18 +99,29 @@ def _default_fpu(fpu):
     return os.environ.get("TT_BIO_OF3_EDM_FPU", "0") == "1"
 
 
-def of3_edm_pre(x, m, nz, meta, xn_out, xnm_out, rl_out, B: int, NP: int, *, fpu: bool | None = None):
+def of3_edm_pre(x, m, nz, meta, xn_out, xnm_out, rl_out, B: int, NP: int, *, fpu: bool | None = None,
+                bulk=None):
     """Run fused fp32 `of3_edm_pre` into preallocated `xn_out`, `xnm_out`, `rl_out`."""
     assert NP % 32 == 0
     nt_a = NP // 32
     nz_bf16 = 1 if nz.dtype == ttnn.bfloat16 else 0
-    use_fpu = _default_fpu(fpu)
+    is_bulk = bulk is not None
+    use_fpu = False if is_bulk else _default_fpu(fpu)
     dev = x.device()
     from tt_bio.tenstorrent import device_generation
     gen = device_generation()
     gs = dev.compute_with_storage_grid_size()
+    if is_bulk:
+        step_idx, st_meta, nproj_bulk, st_nproj, np_tiles = bulk
+        extra_bt = (
+            step_idx.memory_config().buffer_type, st_meta.memory_config().buffer_type,
+            nproj_bulk.memory_config().buffer_type, st_nproj.memory_config().buffer_type,
+            int(np_tiles),
+        )
+    else:
+        extra_bt = None
     key = (
-        gen, id(dev), int(gs.x), int(gs.y), B, nt_a, nz_bf16, use_fpu,
+        gen, id(dev), int(gs.x), int(gs.y), B, nt_a, nz_bf16, use_fpu, is_bulk, extra_bt,
         x.memory_config().buffer_type, m.memory_config().buffer_type,
         nz.memory_config().buffer_type, meta.memory_config().buffer_type,
         xn_out.memory_config().buffer_type, xnm_out.memory_config().buffer_type,
@@ -190,15 +201,20 @@ def of3_edm_pre(x, m, nz, meta, xn_out, xnm_out, rl_out, B: int, NP: int, *, fpu
                 _cb(7, crs, f32, 32, (cpb + 1) * 32),
             ]
             ct = [nt_a, cpb, nz_bf16]
-            for t in (x, m, nz, meta, xn_out, xnm_out, rl_out):
+            in_ts = (x, m, nz, meta, xn_out, xnm_out, rl_out)
+            if is_bulk:
+                cbs.append(_cb(8, crs, ttnn.uint32, 128, 128))
+                cbs.append(_cb(9, crs, bf16, 2048, 2048))
+                in_ts = in_ts + (step_idx, st_meta, nproj_bulk, st_nproj)
+            for t in in_ts:
                 ct.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
+            if is_bulk:
+                ct.extend([B, int(np_tiles)])
             k = ttnn.KernelDescriptor(
                 kernel_source=K_PRE, core_ranges=crs, compile_time_args=ct,
+                defines=([("BULK_MODE", "1")] if is_bulk else []),
                 runtime_args=rta_w,
-                common_runtime_args=[
-                    x.buffer_address(), m.buffer_address(), nz.buffer_address(), meta.buffer_address(),
-                    xn_out.buffer_address(), xnm_out.buffer_address(), rl_out.buffer_address(),
-                ],
+                common_runtime_args=[t.buffer_address() for t in in_ts],
                 config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_0),
             )
             prog = ttnn.ProgramDescriptor(kernels=[k], cbs=cbs, semaphores=sems)
@@ -212,25 +228,35 @@ def of3_edm_pre(x, m, nz, meta, xn_out, xnm_out, rl_out, B: int, NP: int, *, fpu
                 meta.buffer_address(), xn_out.buffer_address(), xnm_out.buffer_address(), rl_out.buffer_address(),
             ]
         else:
-            prog.kernels[0].common_runtime_args = [
+            cargs = [
                 x.buffer_address(), m.buffer_address(), nz.buffer_address(), meta.buffer_address(),
                 xn_out.buffer_address(), xnm_out.buffer_address(), rl_out.buffer_address(),
             ]
-    return ttnn.generic_op([x, m, nz, meta, xn_out, xnm_out, rl_out], prog)
+            if is_bulk:
+                cargs.extend([step_idx.buffer_address(), st_meta.buffer_address(),
+                              nproj_bulk.buffer_address(), st_nproj.buffer_address()])
+            prog.kernels[0].common_runtime_args = cargs
+    tensors = [x, m, nz, meta, xn_out, xnm_out, rl_out]
+    if is_bulk:
+        tensors.extend([step_idx, st_meta, nproj_bulk, st_nproj])
+    return ttnn.generic_op(tensors, prog)
 
 
-def of3_edm_post(ru, xn, xnm, m, meta, xl_out, B: int, NP: int, *, alg_upd: bool = False, fpu: bool | None = None):
+def of3_edm_post(ru, xn, xnm, m, meta, xl_out, B: int, NP: int, *, alg_upd: bool = False, fpu: bool | None = None,
+                 step_idx=None):
     """Run fused fp32 `of3_edm_post`, updating `xl_out` in-place."""
     assert NP % 32 == 0
     nt_a = NP // 32
     alg = 1 if alg_upd else 0
-    use_fpu = _default_fpu(fpu)
+    is_bulk = step_idx is not None
+    use_fpu = False if is_bulk else _default_fpu(fpu)
     dev = ru.device()
     from tt_bio.tenstorrent import device_generation
     gen = device_generation()
     gs = dev.compute_with_storage_grid_size()
     key = (
-        gen, id(dev), int(gs.x), int(gs.y), B, nt_a, alg, use_fpu,
+        gen, id(dev), int(gs.x), int(gs.y), B, nt_a, alg, use_fpu, is_bulk,
+        step_idx.memory_config().buffer_type if is_bulk else None,
         ru.memory_config().buffer_type, xn.memory_config().buffer_type,
         xnm.memory_config().buffer_type, m.memory_config().buffer_type,
         meta.memory_config().buffer_type, xl_out.memory_config().buffer_type,
@@ -294,15 +320,17 @@ def of3_edm_post(ru, xn, xnm, m, meta, xl_out, B: int, NP: int, *, alg_upd: bool
                 _cb(5, crs, f32, 384, max(1, max_tr) * 384),
             ]
             ct = [nt_a, alg]
-            for t in (ru, xn, xnm, m, meta, xl_out):
+            in_ts = (ru, xn, xnm, m, meta, xl_out)
+            if is_bulk:
+                cbs.append(_cb(6, crs, ttnn.uint32, 128, 128))
+                in_ts = in_ts + (step_idx,)
+            for t in in_ts:
                 ct.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
             k = ttnn.KernelDescriptor(
                 kernel_source=K_POST, core_ranges=crs, compile_time_args=ct,
+                defines=([("BULK_MODE", "1")] if is_bulk else []),
                 runtime_args=rta_w,
-                common_runtime_args=[
-                    ru.buffer_address(), xn.buffer_address(), xnm.buffer_address(),
-                    m.buffer_address(), meta.buffer_address(), xl_out.buffer_address(),
-                ],
+                common_runtime_args=[t.buffer_address() for t in in_ts],
                 config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_0),
             )
             prog = ttnn.ProgramDescriptor(kernels=[k], cbs=cbs, semaphores=[])
@@ -315,8 +343,14 @@ def of3_edm_post(ru, xn, xnm, m, meta, xl_out, B: int, NP: int, *, alg_upd: bool
             ]
             prog.kernels[1].common_runtime_args = [xl_out.buffer_address()]
         else:
-            prog.kernels[0].common_runtime_args = [
+            cargs = [
                 ru.buffer_address(), xn.buffer_address(), xnm.buffer_address(),
                 m.buffer_address(), meta.buffer_address(), xl_out.buffer_address(),
             ]
-    return ttnn.generic_op([ru, xn, xnm, m, meta, xl_out], prog)
+            if is_bulk:
+                cargs.append(step_idx.buffer_address())
+            prog.kernels[0].common_runtime_args = cargs
+    tensors = [ru, xn, xnm, m, meta, xl_out]
+    if is_bulk:
+        tensors.append(step_idx)
+    return ttnn.generic_op(tensors, prog)

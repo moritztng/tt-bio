@@ -28,6 +28,9 @@ void kernel_main() {
     constexpr auto m_args   = TensorAccessorArgs<xnm_args.next_compile_time_args_offset()>();
     constexpr auto mt_args  = TensorAccessorArgs<m_args.next_compile_time_args_offset()>();
     constexpr auto xo_args  = TensorAccessorArgs<mt_args.next_compile_time_args_offset()>();
+#ifdef BULK_MODE
+    constexpr auto si_args  = TensorAccessorArgs<xo_args.next_compile_time_args_offset()>();
+#endif
 
     const auto s_ru  = TensorAccessor(ru_args,  get_common_arg_val<uint32_t>(0));
     const auto s_xn  = TensorAccessor(xn_args,  get_common_arg_val<uint32_t>(1));
@@ -35,6 +38,9 @@ void kernel_main() {
     const auto s_m   = TensorAccessor(m_args,   get_common_arg_val<uint32_t>(3));
     const auto s_mt  = TensorAccessor(mt_args,  get_common_arg_val<uint32_t>(4));
     const auto s_xo  = TensorAccessor(xo_args,  get_common_arg_val<uint32_t>(5));
+#ifdef BULK_MODE
+    const auto s_si  = TensorAccessor(si_args,  get_common_arg_val<uint32_t>(6));
+#endif
 
     constexpr uint32_t cb_ru   = 0;  // MAX_TR * 2048 B
     constexpr uint32_t cb_xn   = 1;  // MAX_TR * 384 B
@@ -42,6 +48,9 @@ void kernel_main() {
     constexpr uint32_t cb_m    = 3;  // MAX_TR * 128 B
     constexpr uint32_t cb_meta = 4;  // 80 B
     constexpr uint32_t cb_xo   = 5;  // MAX_TR * 384 B
+#ifdef BULK_MODE
+    constexpr uint32_t cb_si   = 6;  // 128 B
+#endif
 
     const uint32_t ru_addr   = get_write_ptr(cb_ru);
     const uint32_t xn_addr   = get_write_ptr(cb_xn);
@@ -52,6 +61,12 @@ void kernel_main() {
 
     const uint32_t base_page = b_idx * NT_A + tr_first;
     noc_async_read_page(b_idx, s_mt, meta_addr);
+#ifdef BULK_MODE
+    const uint32_t si_addr = get_write_ptr(cb_si);
+    if (b_idx == 0 && tr_first == 0) {
+        noc_async_read_page(0, s_si, si_addr);
+    }
+#endif
     for (uint32_t i = 0; i < tr_count; ++i) {
         const uint32_t pg = base_page + i;
         noc_async_read_page(pg, s_ru,  ru_addr + i * 2048);
@@ -62,6 +77,13 @@ void kernel_main() {
         }
     }
     noc_async_read_barrier();
+#ifdef BULK_MODE
+    if (b_idx == 0 && tr_first == 0) {
+        volatile tt_l1_ptr uint32_t* sp = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(si_addr);
+        sp[0] = sp[0] + 1;
+        noc_async_write_page(0, s_si, si_addr);
+    }
+#endif
 
     const volatile tt_l1_ptr float* mt = reinterpret_cast<const volatile tt_l1_ptr float*>(meta_addr);
     const float c_skip = mt[14];
