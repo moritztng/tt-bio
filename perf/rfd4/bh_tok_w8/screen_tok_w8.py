@@ -50,10 +50,13 @@ def emit(rec: dict) -> None:
             f.write(line + "\n")
 
 
+_DEV_ARCH = None
+
+
 def ckc(fid: str, fp32_dest: bool, approx: bool = False, l1_acc: bool = True):
     fm = {"hifi2": ttnn.MathFidelity.HiFi2, "lofi": ttnn.MathFidelity.LoFi, "hifi4": ttnn.MathFidelity.HiFi4}[fid]
     return ttnn.init_device_compute_kernel_config(
-        ttnn.ARCH.BLACKHOLE,
+        _DEV_ARCH,
         math_fidelity=fm,
         math_approx_mode=approx,
         fp32_dest_acc_en=fp32_dest,
@@ -179,6 +182,8 @@ def main():
     tot_1350 = {16384: 1614.30 * 1275 / 1350, 8192: 1556.19 * 1262 / 1350, 2048: 798.10 * 1206 / 1350}.get(M, 1500.0)
 
     dev = ttnn.open_device(device_id=0)
+    global _DEV_ARCH
+    _DEV_ARCH = dev.arch()
     try:
         gs = dev.compute_with_storage_grid_size()
         grid = (int(gs.x), int(gs.y))
