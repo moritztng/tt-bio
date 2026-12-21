@@ -70,6 +70,8 @@ def head_pitch(MT) -> int:
 #: row h of 16 such tiles into one half of head h's output tile (writer.cpp HM). Rows run in TR's 16-row units
 #: either way, so a core holds the 16 b of a half tile together. Data movement only, so bit-exact with the permute.
 BIAS_HEADS = {"wormhole": False, "blackhole": True}
+#: optional override for `BIAS_HEADS[arch]` (None = arch default, 0/False = off, 1/True = on)
+BIAS_HEADS_ON = None
 #: bench-only stage skips (kernels/triatt_ln/compute.cpp ABL; perf/spd_m_protenix/tl_attr.py), 0 in production
 ABL = 0
 #: reader NOC pacing: in-flight tile reads per noc_async_read_barrier in plain x reads (None = arch default, 0 = off)
@@ -449,7 +451,8 @@ def ln_qkvgb_heads(x, ln_w, ln_b, w, ckc, n_heads, head_dim, bias_channels, grid
             ttnn.Shape([shp[0], n_heads, shp[1] + TILE * hp, head_dim]),
             ttnn.bfloat8_b if nq > i * H else ttnn.bfloat16, ttnn.TILE_LAYOUT, dev,
             ttnn.L1_MEMORY_CONFIG if in_l1 else ttnn.DRAM_MEMORY_CONFIG))
-    hm = bias_channels if (bias_heads and BIAS_HEADS[arch]
+    bh_on = BIAS_HEADS[arch] if BIAS_HEADS_ON is None else bool(BIAS_HEADS_ON)
+    hm = bias_channels if (bias_heads and bh_on
                            and shp[0] == shp[1] and shp[0] % TILE == 0) else 0
     lcf_after = _lcf(dev) if l1_set else lcf
     if hm and _cb_bytes(K // TILE, plan[1], plan[2], _share(plan[0], transposed, H, bool(nq))) \

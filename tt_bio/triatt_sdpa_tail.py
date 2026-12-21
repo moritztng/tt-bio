@@ -46,6 +46,7 @@ ZT_R_OVERRIDE = 0
 K_BUF_OVERRIDE = 0
 Q_CHUNK_OVERRIDE = 0
 # Bit-exact Blackhole switches for sdpa_tail (0/False reverts to legacy sdpa_standard / unsplit writer)
+WH_OPT = 0  # opt-in WH bitmask for A/B: 1=zt_split, 2=zt_var_blk, 4=zin_early, 8=read_pace, 16=zin_prefetch
 ALIGN1_PLAIN = True
 PACK_ODD_EDGE = True
 QK_SEED_SRCB = 4
@@ -295,12 +296,13 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
         and Sq_chunk_t <= p["dst_size"]
     )
     use_streaming = use_v4
-    use_zt_split = bool(out_t) and (ZT_NCRISC_TILES > 0) and (not is_wormhole())
-    zt_var_blk = bool(ZT_VAR_BLK) and bool(out_t) and (not is_wormhole())
-    zin_early = bool(ZIN_EARLY) and (not is_wormhole())
-    kv_trid = bool(KV_TRID) and (not is_wormhole())
-    read_pace = 0 if is_wormhole() else int(READ_PACE)
-    zin_prefetch = bool(ZIN_PREFETCH) and (not is_wormhole())
+    wh = is_wormhole()
+    use_zt_split = bool(out_t) and (ZT_NCRISC_TILES > 0) and (not wh or bool(WH_OPT & 1))
+    zt_var_blk = bool(ZT_VAR_BLK) and bool(out_t) and (not wh or bool(WH_OPT & 2))
+    zin_early = bool(ZIN_EARLY) and (not wh or bool(WH_OPT & 4))
+    kv_trid = bool(KV_TRID) and (not wh)
+    read_pace = int(READ_PACE) if (not wh or bool(WH_OPT & 8)) else 0
+    zin_prefetch = bool(ZIN_PREFETCH) and (not wh or bool(WH_OPT & 16))
     use_reader_tail = use_zt_split or (read_pace > 0) or kv_trid
     zt_split_m = Sq_chunk_t - min(int(ZT_NCRISC_TILES), Sq_chunk_t // 2) if use_zt_split else Sq_chunk_t
     keep_cbs = {29} if use_v4 else set()  # cb_sum_A for ping-pong deferred GATE(nb-1)
@@ -352,16 +354,22 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
                   else (1,) if S > 512 and out_t else (2, 1))
     cb_spec = None
     R = 8
+    chosen_kb = 1
     for kb in kb_choices:
         for r_try in r_choices:
             cand = cb_spec_for(r_try, kb, kb)
             if sum(n * page for _, n, page, _ in cand) <= budget:
-                cb_spec, R = cand, r_try
+                cb_spec, R, chosen_kb = cand, r_try, kb
                 break
         if cb_spec is not None:
             break
     if cb_spec is None:
         return None
+    if use_zt_split and chosen_kb < 2:
+        # ZT_SPLIT's 2-row lag requires double-buffered Q/K/V (k_buf == 2) to avoid reader/writer deadlock.
+        use_zt_split = False
+        use_reader_tail = (read_pace > 0) or kv_trid
+        zt_split_m = Sq_chunk_t
     cbs = [ttnn.CBDescriptor(
         total_size=n * page, core_ranges=core_grid,
         format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=idx, data_format=df, page_size=page)])
@@ -629,7 +637,7 @@ def sdpa_tail(q, k, v, mask, g, wo, z_in, z_out, scale: float,
            int(TAIL_STREAMING), int(SUBEXP_MATH_TILES),
            int(ZT_NCRISC_TILES), bool(ZIN_PREFETCH), int(READ_PACE),
            bool(ZT_VAR_BLK), bool(ZIN_EARLY), bool(KV_TRID),
-           bool(EXP_CONT), int(FAST_RECIP), bool(PACK_ODD_EDGE), struct.pack("f", float(scale)))
+           bool(EXP_CONT), int(FAST_RECIP), bool(PACK_ODD_EDGE), int(WH_OPT), struct.pack("f", float(scale)))
     if key not in _CACHE:
         _CACHE[key] = _build(q.device(), q, k, v, mask, g, wo, z_in, z_out, scale, rows, out_t, ckc, grid)
     e = _CACHE[key]
