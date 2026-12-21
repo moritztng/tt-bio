@@ -416,8 +416,8 @@ def pair_trans_pb(
     ln_gfid=None,
 ):
     """Fused Transition(z) (+ optional APB._pair_bias)."""
-    from .tenstorrent import _PAIR_L1_CONSUMER_RESERVE, _l1_bank_share, is_wormhole
-    if is_wormhole() or ops.taping():
+    from .tenstorrent import _PAIR_L1_CONSUMER_RESERVE, _l1_bank_share
+    if ops.taping():
         STATS[2] += 1
         return None
     if (z.dtype not in (ttnn.bfloat16, ttnn.bfloat8_b) or z.layout != ttnn.TILE_LAYOUT
@@ -442,6 +442,7 @@ def pair_trans_pb(
     mt = 1
     pb_out = None
     pb_args = None
+    act8 = int(ACT8 if act8 is None else act8)
     pb_fold = int(PB_FOLD) if pb is not None else 0
     if pb is not None:
         _hm_b8 = bool(HM_B8) and (pb_fold == 1 or len(pb) == 2)

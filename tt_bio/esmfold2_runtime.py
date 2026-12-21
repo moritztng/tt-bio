@@ -411,15 +411,23 @@ def _disto_from_dev(dh_wrap, z):
     nb = int(z.t.shape[1])
     c = int(z.t.shape[-1])
     n_bins = int(dm.w.shape[-1])
+    _bfold = os.environ.get("TT_BIO_ESMFOLD2_DISTO_BFOLD", "0") == "1"
+    _bh = None
+    if _bfold:
+        _bh = getattr(dm, "_b_half", None)
+        if _bh is None:
+            _bh = ttnn.multiply(dm.b, 0.5)
+            dm._b_half = _bh
     if E.gate(_CONF_FLAT, "ef2_conf_flat") and nb > 1:
-        h = dm._lin(ttnn.reshape(z.t, (1, 1, nb * nb, c)), dm.w)
+        h = dm._lin(ttnn.reshape(z.t, (1, 1, nb * nb, c)), dm.w, bias=_bh)
         h = ttnn.reshape(h, (1, nb, nb, n_bins))
     else:
-        h = dm._lin(z.t, dm.w)
+        h = dm._lin(z.t, dm.w, bias=_bh)
     ht = ttnn.permute(h, (0, 2, 1, 3))
     ttnn.add_(h, ht)
     ttnn.deallocate(ht)
-    ttnn.add_(h, dm.b)
+    if not _bfold:
+        ttnn.add_(h, dm.b)
     L = z.seq_len
     if (T.lever("ef2_disto_lane") and hostlane.enabled()
             and h.dtype == ttnn.bfloat16 and h.layout == ttnn.TILE_LAYOUT):
@@ -524,13 +532,34 @@ def _pair_mm(x, wt, ck):
 
 def _read_narrow(t, ftw=None):
     """Read a device result whose last dim is narrower than a tile. Under ef2_conf_rm the device untilizes it first,
-    which drops the tile padding, so PCIe and the host carry the logical columns only. Otherwise the padded tile
-    tensor crosses whole and the host untilizes it ([1, 512, 512, 3] fp32 padded to 32 is 33.5 MB a read)."""
+    which drops the tile padding, so PCIe and the host carry the logical columns only. Narrow ROW_MAJOR rows trigger
+    a ~10 ms fixed per-page D2H floor (262k rows x 10 B at L=512); reshaping to wide rows before D2H is bit-exact and
+    cuts [1,512,512,5] bf16 from 11.2 ms to 2.5 ms."""
     import ttnn
     if not E.gate(None, "ef2_conf_rm"):
         return ftw._to_torch(t) if ftw is not None else torch.Tensor(ttnn.to_torch(t))
     CONF_RM_STATS[0] += 1
+    orig_shape = tuple(int(d) for d in t.shape)
     rm = ttnn.to_layout(t, ttnn.ROW_MAJOR_LAYOUT)
+    elem_b = 2 if rm.dtype == ttnn.bfloat16 else 4
+    total = 1
+    for d in orig_shape:
+        total *= d
+    if (os.environ.get("TT_BIO_ESMFOLD2_WIDE_D2H", "1") != "0"
+            and len(orig_shape) >= 3 and orig_shape[-1] * elem_b < 128 and total >= 65536):
+        w_shape = None
+        for h in (256, 512, 1024, 128, 2048):
+            if total % h == 0:
+                w = total // h
+                if 256 <= w <= 65536 and w % 2 == 0:
+                    w_shape = (1, 1, h, w)
+                    break
+        if w_shape is not None:
+            r2 = ttnn.reshape(rm, w_shape)
+            ttnn.deallocate(rm)
+            out = torch.Tensor(ttnn.to_torch(r2)).view(orig_shape)
+            ttnn.deallocate(r2)
+            return out
     out = torch.Tensor(ttnn.to_torch(rm))
     ttnn.deallocate(rm)
     return out
@@ -693,9 +722,10 @@ def _conf_pair_dev(head, ftw, z, s_n, relpos, bonds, bins, mask, n, tm_per_bin):
                 if _t.is_allocated():
                     ttnn.deallocate(_t)
             mk_pad = pad(mask[k].bool().cpu(), 0)
-            mt = ftw._from_torch(torch.where(mk_pad, 0.0, -1e9).reshape(1, 1, 1, nb))
-            ttnn.add_(sc_t, mt)
-            ttnn.deallocate(mt)
+            if not bool(mk_pad.all()):
+                mt = ftw._from_torch(torch.where(mk_pad, 0.0, -1e9).reshape(1, 1, 1, nb))
+                ttnn.add_(sc_t, mt)
+                ttnn.deallocate(mt)
             wt = ttnn.softmax(sc_t, dim=-1, numeric_stable=True)
             ttnn.deallocate(sc_t)
         else:
@@ -706,9 +736,12 @@ def _conf_pair_dev(head, ftw, z, s_n, relpos, bonds, bins, mask, n, tm_per_bin):
             wt = ftw._from_torch(pad(torch.softmax(scores, dim=-1).reshape(1, L, 1, L), 1, 3))
         pooled = ttnn.matmul(wt, pair, compute_kernel_config=ck)  # per row i: weights[i] @ pair[i]
         ttnn.deallocate(wt)
-        singles.append(head.row_attention_pooling.out_proj(ftw._to_torch(pooled)[:, :L, 0, :].float()))
-        ttnn.deallocate(pooled)
-        v_pae = up(centres, tm_per_bin[k].float().cpu(), one)
+        _tm_cpu = tm_per_bin[k].float().cpu()
+        _vpk = (nbins_tm, _tm_cpu.numpy().tobytes())
+        v_pae = w.get(_vpk)
+        if v_pae is None:
+            v_pae = up(centres, _tm_cpu, one)
+            w[_vpk] = v_pae
         if os.environ.get("TT_BIO_ESMFOLD2_CONF_CAT_EXP", "1") != "0":
             xn_a = ln(pair, w["pae_ln"], head.pae_ln)
             lg_a = swap(xn_a, lin(xn_a, w["pae"]))
@@ -716,21 +749,30 @@ def _conf_pair_dev(head, ftw, z, s_n, relpos, bonds, bins, mask, n, tm_per_bin):
             xn_d = ln(pair, w["pde_ln"], head.pde_ln)
             lg_d = swap(xn_d, lin(xn_d, w["pde"]))
             pj_d = swap(lg_d, _expectations_proj_dev(lg_d, v_pde, ck))
-            pj_cat = ttnn.concat([pj_a, pj_d], dim=-1)
-            ttnn.deallocate(pj_a)
-            ttnn.deallocate(pj_d)
-            cat_h = _read_narrow(pj_cat).float()[:, :L, :L, :]
-            ttnn.deallocate(pj_cat)
-            pae.append(cat_h[..., :2] / cat_h[..., 2:3])
-            pde.append(cat_h[..., 3:4] / cat_h[..., 4:5])
+            if os.environ.get("TT_BIO_ESMFOLD2_CONF_NO_CAT", "0") == "1":
+                pae_h = _read_narrow(pj_a).float()[:, :L, :L, :]
+                ttnn.deallocate(pj_a)
+                pde_h = _read_narrow(pj_d).float()[:, :L, :L, :]
+                ttnn.deallocate(pj_d)
+                pae.append(pae_h[..., :2] / pae_h[..., 2:3])
+                pde.append(pde_h[..., :1] / pde_h[..., 1:2])
+            else:
+                pj_cat = ttnn.concat([pj_a, pj_d], dim=-1)
+                ttnn.deallocate(pj_a)
+                ttnn.deallocate(pj_d)
+                cat_h = _read_narrow(pj_cat).float()[:, :L, :L, :]
+                ttnn.deallocate(pj_cat)
+                pae.append(cat_h[..., :2] / cat_h[..., 2:3])
+                pde.append(cat_h[..., 3:4] / cat_h[..., 4:5])
         else:
             for norm, key, out, v in ((head.pae_ln, "pae", pae, v_pae), (head.pde_ln, "pde", pde, v_pde)):
                 xn = ln(pair, w[key + "_ln"], norm)
                 lg = swap(xn, lin(xn, w[key]))
                 out.append(_expectations_dev(lg, v, ck)[:, :L, :L, :])
                 ttnn.deallocate(lg)
-        for t in (v_pae, pair):
-            ttnn.deallocate(t)
+        ttnn.deallocate(pair)
+        singles.append(head.row_attention_pooling.out_proj(ftw._to_torch(pooled)[:, :L, 0, :].float()))
+        ttnn.deallocate(pooled)
     if p0 is not None and p0.is_allocated():
         ttnn.deallocate(p0)
     pae, pde = torch.cat(pae), torch.cat(pde)
@@ -1235,6 +1277,10 @@ def _add_pair(z, t, ftw, n=None):
         t = (E.PairLookup(_pad_tokens(t.codes, (1, 2), n), t.rows) if isinstance(t, E.PairLookup)
              else _pad_tokens(t, (1, 2), n))
     tt = t.device(ftw.tt_device) if isinstance(t, E.PairLookup) else ftw._from_torch(t.float())
+    if z.dtype == tt.dtype and tuple(z.shape) == tuple(tt.shape) and not z.is_sharded():
+        ttnn.add_(z, tt)
+        ttnn.deallocate(tt)
+        return z
     out = ttnn.add(z, tt)
     ttnn.deallocate(z)
     ttnn.deallocate(tt)
@@ -2232,7 +2278,18 @@ _WH_FAST_EXTRA = (
     # w38-fast-grade-sig6lnf3 (4/4 fast-bar PASS, 0 non-finite across 176 full-set folds on d7afb89d65):
     # +trimul_sig6 + T1_LN_FUSED=3 (w33/w39 at 1000 MHz: ef2f 1280 -> 54.918 s, esmf 512 15.165->14.940 s,
     # ef2f 512 9.059->8.998 s; trimul_sig_lut2 is BH-only so WH selects SIGPOLY=2).
+    # w43-whfast-clean + w48-whfast-1280 (1000 MHz on .103): +ef2_atom_qknorm_rope+ef2_atom_out_res
+    # +ef2_atom_ffn_fused+ef2_atom_l1+ef2_cond_pair_ws+ef2_disto_lane (5 of 6 already normal-bar PASS on WH
+    # in w42+w43; ef2_atom_l1 is placement-only). ef2f 512 8.998->8.888 s (-1.22%), esmf 512 14.985->14.856 s (-0.86%).
+    # w51/w52 dit5 (fast-bar PASS on ef2f_full 44/44 and esmf_full 44/44, 0 non-finite):
+    # +dit_w8+dit_hifi2+dit_mask8+dit_qkvf_h2+ef2_coda2_b8 (990-1000 MHz on .103: ef2f 512 8.846->8.684 s -1.82%,
+    # esmf 512 14.667->14.570 s -0.66%, ef2f 1280 54.008->53.748 s -0.48%).
+    # w53/w54/w55 ws_lut2 (1000 MHz on .103: ef2f 512 8.824->8.403 s -4.77%, esmf 512 14.588->13.983 s -4.15%,
+    # ef2f 1280 53.948->51.971 s -3.66%; 4/4 fast-bar PASS, 11 complexes x 4 seeds = 44 paired folds each,
+    # 0 non-finite; failed norm_esmf_full so stays --fast only).
     "+ws_ln_t1l1+t2_sbw4+trimul_t2_wmc+trimul_sig6"
+    "+ef2_atom_qknorm_rope+ef2_atom_out_res+ef2_atom_ffn_fused+ef2_atom_l1+ef2_cond_pair_ws+ef2_disto_lane"
+    "+dit_w8+dit_hifi2+dit_mask8+dit_qkvf_h2+ef2_coda2_b8+ws_lut2"
 )
 # lm_sdpa_stock keeps the LM's stock SDPA over the full mask on both arches (esmc._key_lens, shsdpa elsewhere);
 # lm_ln_stock its ttnn.layer_norm where ESMC runs ln_split (esmc._ln).
@@ -2323,7 +2380,12 @@ _BH_FAST_EXTRA = ("+ef2_dev_pair_state+ef2_dev_lm_dropout"
                   "+dit_fc12g_fpu+ef2_atom_out_res+dit_qkvg_sig+ef2_adaln_g1_fast"
                   "+ef2_adaln_fsig+ef2_sc_in_hoist+ef2_shoist_b8out+ef2_disto_lane"
                   "+ef2_qkvg_l1+ef2_atom_l1+ef2_lm6_lofi+ef2_conf_exp_bf16"
-                  "+ef2_cond_pair_ws+ef2_coda2_b8+dit_kv_res")
+                  "+ef2_cond_pair_ws+ef2_coda2_b8+dit_kv_res"
+                  "+trimul_bres_bh_dram+trimul_t2pk+t2_ln_nogb+t2_ln_fold_gb"
+                  "+t2_retile_batch+t2_sbw4+t2_pk_mb4+t2_rt_alias"
+                  "+pair_trans_pb+trimul_ln_fused"
+                  "+ef2_edm_fused+dit_gres_10x12+dit_fc12g_b2a_120+dit_gres_ingate"
+                  "+ef2_atom_adaln_qkv_rope")
 # Blackhole NORMAL takes none of these, and that is a measured verdict, not an omission. The same group was
 # armed in normal mode and graded on both accuracy sets, 11 complexes x 5 seeds x 5 samples a leg: the
 # 512-token set failed on pose (median same-seed deviation 2.487 A against a 1.859 A bar) and the full set on
@@ -2360,13 +2422,17 @@ def fold_levers(fast: bool) -> str:
 BH_KNOB_SKIPS: list[str] = []
 _BH_KNOBS = (
     ("trimul_tail", "T2_ROT_CM", True),
+    ("trimul_tail", "T2PK_ROT", True),
+    ("pair_swiglu_ws", "Z8_SEED", True),
     ("trimul_tail", "T2_LN_BLK", 4),
     ("trimul_tail", "T2_LN_FAST", True),
     ("trimul_tail", "T2_HIFI2", True),
     ("trimul_tail", "T1_LN_BLK", 4),
     ("trimul_tail", "T1_LN_FAST", True),
     ("trimul_tail", "T1_HIFI2", True),
-    ("trimul_tail", "T1_LN_FUSED", 0),
+    ("trimul_tail", "T1_LN_FUSED", 3),
+    ("trimul_tail", "T1_LN_BATCH", 2),
+    ("trimul_tail", "T1_ZPRE", 4),
     ("trimul_tail", "T2_STAGE_DBL", True),
     ("trimul_tail", "T2_WOVERLAP", True),
     ("trimul_tail", "T2_RD_GZ", 1),
@@ -2376,7 +2442,7 @@ _BH_KNOBS = (
     ("trimul_tail", "T1_RR", True),
     ("trimul_tail", "T1_GOUT_FL", 3),
     ("trimul_tail", "T1_PSIG_NOSTALL", True),
-    ("trimul_tail", "T1_GATH_WR", 1),
+    ("trimul_tail", "T1_GATH_WR", {(8, 16, 8): 2}),
     ("trimul_tail", "T1_WPAIR_OP", 1),
     ("trimul_tail", "T1_ZPIPE", 2),
     ("bmm_res", "DRAM_TAIL_SPLIT", 8),
@@ -2662,12 +2728,19 @@ def _run_trunk_stage(model, features, *, num_loops=3, seed=0):
         z_init, relative_position_encoding, token_bonds_encoding = model._pair_init(
             x_inputs, residue_index, asym_id, sym_id, entity_id, token_index, token_bonds
         )
-        if lm_hidden_states is None and input_ids is not None and model._esmc is not None:
-            lm_hidden_states = model._compute_lm_hidden_states(
-                input_ids, asym_id, residue_index, mol_type, tok_mask
-            )
-        lm_z = model.language_model(lm_hidden_states.detach()) if lm_hidden_states is not None else None
-        del lm_hidden_states
+        lm_x_dev = features.get("_lm_x_dev")
+        if lm_x_dev is not None:
+            _sm = model.language_model.m.module
+            lm_z = _DevPair(_sm._pair_init(lm_x_dev, int(lm_x_dev.shape[1])), int(lm_x_dev.shape[1]))
+            ttnn.deallocate(lm_x_dev)
+            del lm_hidden_states
+        else:
+            if lm_hidden_states is None and input_ids is not None and model._esmc is not None:
+                lm_hidden_states = model._compute_lm_hidden_states(
+                    input_ids, asym_id, residue_index, mol_type, tok_mask
+                )
+            lm_z = model.language_model(lm_hidden_states.detach()) if lm_hidden_states is not None else None
+            del lm_hidden_states
 
         pair_mask = tok_mask[:, :, None].float() * tok_mask[:, None, :].float()
         z = model._init_pair_state(z_init)
@@ -2778,13 +2851,22 @@ def fold_many(model, items_spec, *, num_loops=3, num_sampling_steps=200, seeds=N
                              num_sampling_steps=num_sampling_steps,
                              num_diffusion_samples=1, seed=seeds[0])]
 
-    builder = ESMFold2InputBuilder()
+    from tt_bio import esmfold2_fast_io as _fast_io
+    _builder_box = [None]
+
+    def _get_builder():
+        if _builder_box[0] is None:
+            _builder_box[0] = ESMFold2InputBuilder()
+        return _builder_box[0]
 
     def _prep(i):
         spec = items_spec[i]
         chains, bonds = spec if isinstance(spec, tuple) else (spec, None)
         spi = build_spi(chains, bonds)
-        return builder.prepare_input(spi, seed=seeds[i], device=model.device)
+        fast = _fast_io.fast_prepare_input(spi, device=model.device)
+        if fast is not None:
+            return fast
+        return _get_builder().prepare_input(spi, seed=seeds[i], device=model.device)
 
     # Parallel CPU featurization before touching device
     n_w = min(B, max(1, workers))
@@ -2795,7 +2877,7 @@ def fold_many(model, items_spec, *, num_loops=3, num_sampling_steps=200, seeds=N
         prepped = [_prep(i) for i in range(B)]
 
     buckets = {_bucket_len(int(f["token_attention_mask"].shape[1])) for f, _c in prepped}
-    if len(buckets) > 1 or is_wormhole():
+    if len(buckets) > 1 or (is_wormhole() and not env_flag("TT_BIO_ESMFOLD2_WH_BATCH", True)):
         out = []
         for i, spec in enumerate(items_spec):
             chains, bonds = spec if isinstance(spec, tuple) else (spec, None)
@@ -2824,6 +2906,146 @@ def fold_many(model, items_spec, *, num_loops=3, num_sampling_steps=200, seeds=N
                 parts.append(x)
             return torch.cat(parts, dim=0)
 
+        # Zero-D2H device handoff: run ESMC-6B combine + shim zl_w + dp_w once at B=batch on device,
+        # skipping the 47.4 ms [B, Lb, 2560] fp32 D2H + 15 ms H2D roundtrip and 6x separate matmuls.
+        _esmc_ad = model._esmc
+        _shim_ad = getattr(model, "language_model", None)
+        if (os.environ.get("TT_BIO_ESMFOLD2_LM_DEV_HANDOFF", "1") != "0"
+                and _DEVICE_LM_HANDOFF
+                and getattr(_esmc_ad, "_persistent", False)
+                and E.gate(LM_COMBINE, "ef2_lm_combine")
+                and getattr(_esmc_ad, "_shim", None) is not None
+                and isinstance(_shim_ad, _ShimAdapter)
+                and len(set(lens)) == 1
+                and lens[0] == _bucket_len(lens[0])
+                and all(bool((f["mol_type"] == 0).all()) and bool((f["token_attention_mask"] == 1).all())
+                        and bool((f["asym_id"] == 0).all())
+                        and torch.equal(f["residue_index"][0], torch.arange(lens[0], dtype=f["residue_index"].dtype))
+                        for f, _c in prepped)):
+            from tt_bio import esmc as _EC
+            L = lens[0]
+            _esmc_ad.preload()
+            _combine = _esmc_ad._shim.combine_lm()
+            _lm_obj = _esmc_ad.lm
+            _shim_m = _shim_ad.m.module
+            _ids = torch.cat([f["input_ids"] for f, _c in prepped], dim=0)
+            _bos = torch.zeros((B, 1), dtype=_ids.dtype)
+            _eos = torch.full((B, 1), 2, dtype=_ids.dtype)
+            _lm_ids = torch.cat([_bos, _ids, _eos], dim=1)
+            Lm = int(_lm_ids.shape[1])
+            Lb = ((Lm + _EC.BUCKET - 1) // _EC.BUCKET) * _EC.BUCKET
+            _attn_mask = None
+            _kv_tt = None
+            if Lb != Lm:
+                _lm_ids = F.pad(_lm_ids, (0, Lb - Lm), value=_EC.PAD_TOKEN)
+                _attn_mask = torch.zeros(B, Lb, Lb, dtype=torch.float32)
+                _attn_mask[:, :, Lm:] = float("-inf")
+                _kv = torch.ones(1, 1, Lb, 1); _kv[:, :, Lm:, :] = 0.0
+                _kv_tt = ttnn.from_torch(_kv.to(torch.bfloat16), device=_lm_obj.tt_device,
+                                         layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16)
+            _use_comb_fold = os.environ.get("TT_BIO_ESMFOLD2_LM_COMB_FOLD", "0") == "1"
+            _use_lm_trace = os.environ.get("TT_BIO_ESMFOLD2_LM_TRACE", "0") == "1"
+            _cc = None
+            if _use_comb_fold:
+                _cw, _ln_w, _ln_b = _combine
+                _w_sum = float(sum(float(v) for v in _cw))
+                _ckey = (id(_shim_m.zl_w), id(_shim_m.dp_w), id(_ln_w), id(_ln_b), round(_w_sum, 9))
+                _cc = getattr(_shim_m, "_comb_fold_cache", None)
+                if _cc is None or _cc[0] != _ckey:
+                    _ln_wf = torch.Tensor(ttnn.to_torch(_ln_w)).double().reshape(-1)
+                    _ln_bf = torch.Tensor(ttnn.to_torch(_ln_b)).double().reshape(-1)
+                    _zw = torch.Tensor(ttnn.to_torch(_shim_m.zl_w)).double()
+                    _dw = torch.Tensor(ttnn.to_torch(_shim_m.dp_w)).double()
+                    _db = torch.Tensor(ttnn.to_torch(_shim_m.dp_b)).double().reshape(-1)
+                    _zd = _zw @ _dw
+                    _wc = (_ln_wf.unsqueeze(1) * _zd).to(torch.bfloat16).contiguous()
+                    _bc = ((_w_sum * _ln_bf) @ _zd + _db).reshape(1, 1, -1).to(torch.bfloat16).contiguous()
+                    _dev_s = _shim_m.zl_w.device()
+                    _wc_tt = ttnn.from_torch(_wc, device=_dev_s, layout=ttnn.TILE_LAYOUT, dtype=_shim_m.zl_w.dtype)
+                    _bc_tt = ttnn.from_torch(_bc, device=_dev_s, layout=ttnn.TILE_LAYOUT, dtype=_shim_m.dp_b.dtype)
+                    _cc = (_ckey, _wc_tt, _bc_tt)
+                    _shim_m._comb_fold_cache = _cc
+            _rc = getattr(_lm_obj, "_ef2_rope_cache", None)
+            if _rc is None:
+                _rc = {}
+                _lm_obj._ef2_rope_cache = _rc
+            _rkey = (Lb, int(_lm_obj.module.norm_weight.shape[-1]) // int(_lm_obj.module.n_heads))
+            _rope = _rc.get(_rkey)
+            if _rope is None:
+                _rope = _EC.rope_tables(_rkey[0], _rkey[1], device=_lm_obj.tt_device)
+                _rc[_rkey] = _rope
+
+            def _lm_body(_tk, _mk, _kv):
+                _ad = _lm_obj.module(
+                    _tk, _mk, _kv, combine=_combine, keep_device=True,
+                    apply_affine=not _use_comb_fold, _rope=_rope,
+                )[0]
+                _ab = ttnn.typecast(_ad, ttnn.bfloat16)
+                ttnn.deallocate(_ad)
+                if _use_comb_fold:
+                    _xa = _shim_m._lin(_ab, _cc[1], _cc[2])
+                    ttnn.deallocate(_ab)
+                else:
+                    _pr = _shim_m._lin(_ab, _shim_m.zl_w)
+                    ttnn.deallocate(_ab)
+                    _xa = _shim_m._lin(_pr, _shim_m.dp_w, _shim_m.dp_b)
+                    ttnn.deallocate(_pr)
+                _xr = ttnn.to_layout(_xa, ttnn.ROW_MAJOR_LAYOUT)
+                ttnn.deallocate(_xa)
+                return _xr
+
+            from tt_bio import tenstorrent as _TT
+            if _use_lm_trace and _TT.trace_region_size() > 0:
+                _tc = getattr(_lm_obj, "_ef2_lm_trace", None)
+                if _tc is None:
+                    _tc = {}
+                    _lm_obj._ef2_lm_trace = _tc
+                _tkey = (B, L, Lb, bool(_use_comb_fold), id(_lm_obj.module), id(_shim_m))
+                _tr = _tc.get(_tkey)
+                if _tr is None:
+                    _tok_d = ttnn.from_torch(_lm_ids.to(torch.int32), device=_lm_obj.tt_device,
+                                             layout=ttnn.ROW_MAJOR_LAYOUT, dtype=ttnn.uint32)
+                    _mask_d = _EC._lm_mask(_attn_mask, _EC._key_lens(_attn_mask), _lm_obj.tt_device) if _attn_mask is not None else None
+                    _kv_d = _kv_tt
+                    for _ in range(2):
+                        _w = _lm_body(_tok_d, _mask_d, _kv_d)
+                        ttnn.deallocate(_w)
+                    ttnn.synchronize_device(_lm_obj.tt_device)
+                    _tid, _x_out = _TT.capture_trace(_lm_obj.tt_device, lambda: _lm_body(_tok_d, _mask_d, _kv_d))
+                    _tr = {"tid": _tid, "tokens": _tok_d, "mask": _mask_d, "kv": _kv_d, "x_rm": _x_out}
+                    _tc[_tkey] = _tr
+                else:
+                    if _kv_tt is not None:
+                        ttnn.deallocate(_kv_tt)
+                    ttnn.copy_host_to_device_tensor(
+                        ttnn.from_torch(_lm_ids.to(torch.int32), layout=ttnn.ROW_MAJOR_LAYOUT, dtype=ttnn.uint32),
+                        _tr["tokens"],
+                    )
+                ttnn.execute_trace(_lm_obj.tt_device, _tr["tid"], cq_id=0, blocking=False)
+                _x_rm = _tr["x_rm"]
+                _C = int(_x_rm.shape[-1])
+                _devs = []
+                for i in range(B):
+                    _sl = ttnn.slice(_x_rm, (i, 1, 0), (i + 1, L + 1, _C))
+                    _devs.append(ttnn.to_layout(_sl, ttnn.TILE_LAYOUT))
+                    ttnn.deallocate(_sl)
+                return ("_dev_x", _devs)
+
+            _tok_tt = ttnn.from_torch(_lm_ids.to(torch.int32), device=_lm_obj.tt_device,
+                                      layout=ttnn.ROW_MAJOR_LAYOUT, dtype=ttnn.uint32)
+            _mask_tt = _EC._lm_mask(_attn_mask, _EC._key_lens(_attn_mask), _lm_obj.tt_device) if _attn_mask is not None else None
+            _x_rm = _lm_body(_tok_tt, _mask_tt, _kv_tt)
+            for _t in (_tok_tt, _mask_tt, _kv_tt):
+                if _t is not None:
+                    ttnn.deallocate(_t)
+            _C = int(_x_rm.shape[-1])
+            _devs = []
+            for i in range(B):
+                _sl = ttnn.slice(_x_rm, (i, 1, 0), (i + 1, L + 1, _C))
+                _devs.append(ttnn.to_layout(_sl, ttnn.TILE_LAYOUT))
+                ttnn.deallocate(_sl)
+            ttnn.deallocate(_x_rm)
+            return ("_dev_x", _devs)
         with torch.no_grad():
             hs = model._compute_lm_hidden_states(
                 _cat_pad("input_ids", 1),
@@ -2839,8 +3061,12 @@ def fold_many(model, items_spec, *, num_loops=3, num_sampling_steps=200, seeds=N
         if dl is not None and dl.dtype != torch.float32:
             o = dict(o, distogram_logits=dl.float())
         feats, ci = prepped[i]
-        return builder.decode(o, feats, ci,
-                              num_diffusion_samples=1, complex_id=complex_ids[i])
+        fast = _fast_io.fast_decode(o, feats, ci,
+                                     num_diffusion_samples=1, complex_id=complex_ids[i])
+        if fast is not None:
+            return fast
+        return _get_builder().decode(o, feats, ci,
+                                     num_diffusion_samples=1, complex_id=complex_ids[i])
 
     trunks = []
     dec_pool = ThreadPoolExecutor(n_w) if n_w > 1 else None
@@ -2927,7 +3153,11 @@ def fold_many(model, items_spec, *, num_loops=3, num_sampling_steps=200, seeds=N
                     feats, _ci = prepped[i]
                     upd = {}
                     if hs_list is not None:
-                        upd["lm_hidden_states"] = hs_list[i]
+                        if isinstance(hs_list, tuple) and hs_list[0] == "_dev_x":
+                            upd["_lm_x_dev"] = hs_list[1][i]
+                            hs_list[1][i] = None
+                        else:
+                            upd["lm_hidden_states"] = hs_list[i]
                     if emb_list is not None:
                         upd.update(emb_list[i])
                     if upd:

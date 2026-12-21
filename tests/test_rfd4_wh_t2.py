@@ -8,7 +8,7 @@ from tt_bio import tenstorrent as T, trimul_tail as TT
 from tt_bio.rfd4 import trunk as R
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-PROMOTED_WH = ("t2_ln_nogb", "t2_retile_batch", "t2_sbw4")
+PROMOTED_WH = ("t2_ln_nogb", "t2_retile_batch", "t2_sbw4", "t2_sig_lut2", "t2_wh_h3_m4")
 OPT_IN_ONLY = ("t2_lofi",)
 NEW_LEVERS = PROMOTED_WH + OPT_IN_ONLY
 
@@ -23,7 +23,7 @@ def test_wh_t2_levers_isolation_and_promotion():
         assert name not in T.FAST_LEVERS
         assert name not in R.NORMAL_LEVERS
         assert name not in R.FAST_LEVERS
-    for name in ("t2_retile_batch", "t2_sbw4", "t2_lofi"):
+    for name in ("t2_retile_batch", "t2_sbw4", "t2_sig_lut2", "t2_wh_h3_m4", "t2_lofi"):
         assert name not in R.BH_NORMAL_LEVERS
         assert name not in R.BH_FAST_LEVERS
     assert "t2_ln_nogb" in R.BH_NORMAL_LEVERS
@@ -149,11 +149,11 @@ def test_compute_and_reader_kernel_invariants():
     reader = (ROOT / "tt_bio/kernels/trimul_tail_res/reader_ln.cpp").read_text()
 
     # T2_PSIG packer SFPU re-init stays right after retile_unit.
-    idx_retile = compute.index("ALWI void retile_unit()")
+    idx_retile = compute.index("ALWI void retile_unit(uint32_t row0 = 0, uint32_t nrows = 32)")
     idx_end = compute.index("ALWI void layer_norm_row()")
     assert "llk_math_eltwise_unary_sfpu_silu_init<true>()" in compute[idx_retile:idx_end]
     assert "T2_RETILE_BATCH" in compute[idx_retile:idx_end]
-    assert "llk_unpack_tilize(cb_rm, (i0 + k) * 32, 1)" in compute[idx_retile:idx_end]
+    assert "llk_unpack_tilize(cb_rm, (row0 + i0 + k) * 32, 1)" in compute[idx_retile:idx_end]
     assert "tilize_block(cb_rm, 32" not in compute[idx_retile:idx_end]
 
     # T2_LN_NO_GB defines LN_NO_GB before ln_prologue.hpp and preserves gm_args/bt_args/wg_args slots.
@@ -162,3 +162,84 @@ def test_compute_and_reader_kernel_invariants():
     assert "noc_async_read_barrier();" in reader
     assert "#if !T2_LN_NO_GB" in reader
     assert "weight_mcast::send<7>(addr, bytes, 1);" in reader
+
+
+def test_t2_sig_lut2_wh_promoted_t2_only_and_amod_guard(monkeypatch):
+    assert "t2_sig_lut2" in T.LEVERS
+    assert "t2_sig_lut2" in T.UNGRADED_LEVERS
+    assert "t2_sig_lut2" in R.TRAIN_DROPS
+    for s in (T.NORMAL_LEVERS, T.FAST_LEVERS, R.NORMAL_LEVERS, R.FAST_LEVERS,
+              R.BH_NORMAL_LEVERS, R.BH_FAST_LEVERS):
+        assert "t2_sig_lut2" not in s
+    for s in (R.WH_T2_LEVERS, R.WH_NORMAL_LEVERS, R.WH_FAST_LEVERS):
+        assert "t2_sig_lut2" in s
+
+    monkeypatch.setattr(TT, "SIGPOLY_OV", None)
+    monkeypatch.setattr(TT, "SIGPOLY", True)
+    monkeypatch.setattr(T, "is_wormhole", lambda: True)
+    with T.lever_scope(frozenset({"trimul_sig6", "trimul_sig_lut2"})):
+        assert TT._sigpoly(True, t2=False) == 2
+        assert TT._sigpoly(True, t2=True) == 2
+    with T.lever_scope(frozenset({"trimul_sig6", "t2_sig_lut2"})):
+        assert TT._sigpoly(True, t2=False) == 2
+        assert TT._sigpoly(False, t2=True) == 2
+        assert TT._sigpoly(True, t2=True) == 3
+
+        ttnn = pytest.importorskip("ttnn")
+
+        class _Dummy:
+            def __init__(self, dtype):
+                self.dtype = dtype
+
+        assert TT._sigpoly(True, t2=True, resid=_Dummy(ttnn.bfloat8_b)) == 3
+        assert TT._sigpoly(True, t2=True, resid=_Dummy(ttnn.bfloat8_b), retile=True) == 3
+        assert TT._sigpoly(True, t2=True, resid=_Dummy(ttnn.bfloat8_b), retile=False) == 2
+        assert TT._sigpoly(True, t2=True, resid=_Dummy(ttnn.bfloat16)) == 2
+        monkeypatch.setattr(T, "is_wormhole", lambda: False)
+        assert TT._sigpoly(True, t2=True, resid=_Dummy(ttnn.bfloat16)) == 2
+
+    lut2 = (ROOT / "tt_bio/kernels/trimul_gin_moved/sigmoid_lut2.hpp").read_text()
+    assert "SIG_LUT2_AMOD = ADDR_MOD_3" in lut2
+    assert "math::set_addr_mod_base()" in lut2
+    assert "math::clear_addr_mod_base()" in lut2
+    assert "ADDR_MOD_7," not in lut2
+
+
+def test_t2_wh_h3_m4_scope_and_cb_budget(monkeypatch):
+    ttnn = pytest.importorskip("ttnn")
+
+    class _Dummy:
+        def __init__(self, dtype):
+            self.dtype = dtype
+
+    z_bfp8 = _Dummy(ttnn.bfloat8_b)
+    z_bf16 = _Dummy(ttnn.bfloat16)
+
+    monkeypatch.setattr(T, "is_wormhole", lambda: True)
+    monkeypatch.setattr(T, "hifi2_allowed", lambda: False)
+    monkeypatch.setattr(T, "lofi_allowed", lambda: False)
+    monkeypatch.setattr(TT, "T2_LOFI_WH", False)
+    monkeypatch.setattr(TT, "T2_LOFI", False)
+    monkeypatch.setattr(TT, "T2_HIFI2", False)
+
+    with T.lever_scope(frozenset({"t2_wh_h3_m4"})):
+        assert TT._t2_wh_h3_m4_ok(resid=z_bfp8, retile=object()) is True
+        assert TT._t2_wh_h3_m4_ok(resid=z_bfp8, retile=None) is False
+        assert TT._t2_wh_h3_m4_ok(resid=z_bf16, retile=object()) is False
+        assert TT.t2_mm_fid(8, 12, False, resid=z_bfp8, retile=object()) == ttnn.MathFidelity.HiFi3
+        assert TT.t2_mm_fid(8, 12, False, resid=z_bfp8, retile=None) is None
+        assert TT.t2_mm_fid(8, 12, False, resid=z_bf16, retile=object()) is None
+        assert TT._t2_pace(8, 12, z_bfp8, z_bfp8, None, psig=2, retile=object(), resid=z_bfp8) == (0, 4, 4)
+        assert TT._t2_pace(8, 12, z_bfp8, z_bfp8, None, psig=2, retile=None, resid=z_bfp8) == (0, 0, 0)
+
+    monkeypatch.setattr(T, "is_wormhole", lambda: False)
+    with T.lever_scope(frozenset({"t2_wh_h3_m4"})):
+        assert TT._t2_wh_h3_m4_ok(resid=z_bfp8, retile=object()) is False
+        assert TT.t2_mm_fid(8, 12, False, resid=z_bfp8, retile=object()) is None
+
+    # Exact WH L1 CB budget for kt=8, nt=12, Mb=4, pk_in=2, bfp8 x/g/z, no_gb + rt_alias + drop_var + mr_alias + xc_p_alias.
+    cb_b = TT._t2pk_cb_bytes(8, 12, 4, ttnn.bfloat8_b, ttnn.bfloat8_b, ttnn.bfloat8_b,
+                             psig=2, ln_batch=True, stats=False, pk_in=2, no_gb=True,
+                             ln_fused=1, rt_alias=True, drop_var=True, mr_alias=True, xc_p_alias=True)
+    assert cb_b == 1_159_168
+    assert cb_b <= 1_186_110

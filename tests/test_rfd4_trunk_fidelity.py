@@ -84,8 +84,10 @@ def test_pair_stream_fusions_are_wormhole_only(monkeypatch, wormhole):
     if wormhole:
         expected = TR.NORMAL_LEVERS | {"pair_block_lofi", "pair_block_lofi_h2", "rfd4_pair_init"}
         assert (TR.mode_levers() - wh_only - wh_psig_near - wh_both - {"mask_at_mix_z8"}
-                - TR.WH_TOKEN_LEVERS - TR.WH_T1_LEVERS - TR.WH_TOKBLOCK_LEVERS - TR.WH_T2_LEVERS) == expected
+                - TR.WH_TOKEN_LEVERS - TR.WH_T1_LEVERS - TR.WH_TOKBLOCK_LEVERS - TR.WH_T2_LEVERS
+                - TR.WH_T1_OR_LEVERS - TR.WH_T1_LUT2Z_LEVERS) == expected
         assert TR.WH_T1_LEVERS <= TR.mode_levers()
+        assert TR.WH_T1_LUT2Z_LEVERS <= TR.mode_levers()
         assert TR.WH_T2_LEVERS <= TR.mode_levers()
         assert "rfd4_pair_init" in TR.mode_levers()
         assert "pair_block_lofi_h2" in TR.mode_levers()
@@ -106,10 +108,12 @@ def test_pair_stream_fusions_are_wormhole_only(monkeypatch, wormhole):
     assert "pair_block_lofi_h2" in TR.mode_levers()
     assert TR.WH_TOKBLOCK_LEVERS <= TR.TRAIN_DROPS
     assert TR.WH_T1_LEVERS <= TR.TRAIN_DROPS
+    assert TR.WH_T1_LUT2Z_LEVERS <= TR.TRAIN_DROPS
     assert "rfd4_pair_init" in TR.TRAIN_DROPS
     assert "pair_block_lofi_h2" in TR.TRAIN_DROPS
     assert not (TR.WH_TOKBLOCK_LEVERS & TR.mode_levers(training=True))
     assert not (TR.WH_T1_LEVERS & TR.mode_levers(training=True))
+    assert not (TR.WH_T1_LUT2Z_LEVERS & TR.mode_levers(training=True))
     assert "rfd4_pair_init" not in TR.mode_levers(training=True)
     assert "pair_block_lofi_h2" not in TR.mode_levers(training=True)
     if wormhole:
@@ -160,7 +164,11 @@ def test_bh_promote_levers_and_train_drops(monkeypatch):
     assert TR.BH_PAIR_WS_LEVERS == frozenset({"pair_block_lofi_h2"})
     assert TR.BH_BRES_DRAM_LEVERS == frozenset({"trimul_bres_bh_dram"})
     assert TR.BH_T2_LEVERS == frozenset({"t2_ln_nogb", "t2_pk_mb4", "t2_rt_alias", "t2_pk_in1"})
+    assert TR.BH_T2_V2_LEVERS == frozenset({"t2_pk_all", "t2_pk_in2", "t2_z8_fpu"})
     assert TR.BH_T1_OR_LEVERS == frozenset({"trimul_t1_or"})
+    assert TR.BH_TOK_W8_LEVERS == frozenset({
+        "tok_mmgate_lofi_b8", "tok_mmgres_bh_opt", "tok_qkvg_bh_opt", "tok_adaln_b8",
+    })
     assert (
         TR.BH_NORMAL_LEVERS
         == TR.NORMAL_LEVERS
@@ -168,8 +176,10 @@ def test_bh_promote_levers_and_train_drops(monkeypatch):
         | TR.BH_T1_LEVERS
         | TR.BH_PAIR_WS_LEVERS
         | TR.BH_T2_LEVERS
+        | TR.BH_T2_V2_LEVERS
         | TR.BH_T1_OR_LEVERS
         | TR.BH_BRES_DRAM_LEVERS
+        | TR.BH_TOK_W8_LEVERS
     )
     assert TR.BH_FAST_LEVERS == TR.BH_NORMAL_LEVERS
     assert not (TR.BH_PROMOTE_LEVERS & TR.NORMAL_LEVERS)
@@ -179,9 +189,25 @@ def test_bh_promote_levers_and_train_drops(monkeypatch):
     assert not (TR.BH_BRES_DRAM_LEVERS & TR.WH_NORMAL_LEVERS)
     assert not (TR.BH_BRES_DRAM_LEVERS & TR.WH_FAST_LEVERS)
     assert not (TR.BH_T2_LEVERS & TR.NORMAL_LEVERS)
+    assert not (TR.BH_T2_V2_LEVERS & TR.NORMAL_LEVERS)
+    assert not (TR.BH_T2_V2_LEVERS & TR.WH_NORMAL_LEVERS)
+    assert not (TR.BH_T2_V2_LEVERS & TR.WH_FAST_LEVERS)
     assert not (TR.BH_T1_OR_LEVERS & TR.NORMAL_LEVERS)
-    assert not (TR.BH_T1_OR_LEVERS & TR.WH_NORMAL_LEVERS)
-    assert not (TR.BH_T1_OR_LEVERS & TR.WH_FAST_LEVERS)
+    assert not (TR.BH_TOK_W8_LEVERS & TR.NORMAL_LEVERS)
+    assert not (TR.BH_TOK_W8_LEVERS & TR.WH_NORMAL_LEVERS)
+    assert not (TR.BH_TOK_W8_LEVERS & TR.WH_FAST_LEVERS)
+    assert TR.WH_T1_OR_LEVERS == frozenset({"trimul_t1_or"})
+    assert TR.WH_T1_OR_LEVERS <= TR.WH_NORMAL_LEVERS
+    assert TR.WH_T1_OR_LEVERS <= TR.WH_FAST_LEVERS
+    assert TR.WH_T1_OR_LEVERS <= TR.TRAIN_DROPS
+    assert TR.WH_T1_LUT2Z_LEVERS == frozenset({"t1_lut2z_ns"})
+    assert TR.WH_T1_LUT2Z_LEVERS <= TR.WH_NORMAL_LEVERS
+    assert TR.WH_T1_LUT2Z_LEVERS <= TR.WH_FAST_LEVERS
+    assert TR.WH_T1_LUT2Z_LEVERS <= TR.TRAIN_DROPS
+    assert not (TR.WH_T1_LUT2Z_LEVERS & TR.BH_NORMAL_LEVERS)
+    assert not (TR.WH_T1_LUT2Z_LEVERS & TR.BH_FAST_LEVERS)
+    assert not (TR.WH_T1_LUT2Z_LEVERS & TR.NORMAL_LEVERS)
+    assert not (TR.WH_T1_LUT2Z_LEVERS & TR.FAST_LEVERS)
     assert TR.BH_PAIR_WS_LEVERS <= TR.WH_NORMAL_LEVERS
     assert TR.BH_PAIR_WS_LEVERS <= TR.WH_FAST_LEVERS
     assert not ({"tok_min_mm", "trimul_t1_stats", "trimul_t1_fgmask", "mask_at_mix_z8", "t2_retile_batch", "t2_lofi"} & TR.BH_NORMAL_LEVERS)
@@ -189,7 +215,9 @@ def test_bh_promote_levers_and_train_drops(monkeypatch):
     assert TR.BH_PAIR_WS_LEVERS <= TR.TRAIN_DROPS
     assert TR.BH_BRES_DRAM_LEVERS <= TR.TRAIN_DROPS
     assert TR.BH_T2_LEVERS <= TR.TRAIN_DROPS
+    assert TR.BH_T2_V2_LEVERS <= TR.TRAIN_DROPS
     assert TR.BH_T1_OR_LEVERS <= TR.TRAIN_DROPS
+    assert TR.BH_TOK_W8_LEVERS <= TR.TRAIN_DROPS
     monkeypatch.delenv("TT_BIO_LEVERS", raising=False)
     monkeypatch.setattr(T, "is_wormhole", lambda: False)
     for fast in (False, True):
@@ -202,8 +230,10 @@ def test_bh_promote_levers_and_train_drops(monkeypatch):
                     | TR.BH_T1_LEVERS
                     | TR.BH_PAIR_WS_LEVERS
                     | TR.BH_T2_LEVERS
+                    | TR.BH_T2_V2_LEVERS
                     | TR.BH_T1_OR_LEVERS
                     | TR.BH_BRES_DRAM_LEVERS
+                    | TR.BH_TOK_W8_LEVERS
                 )
                 - TR.WH_TOKEN_LEVERS
             )
@@ -213,7 +243,7 @@ def test_bh_promote_levers_and_train_drops(monkeypatch):
     assert not ({"tok_rms_adaln_packed", "tok_min_mm_f16", "tok_mm2d"} & TR.WH_NORMAL_LEVERS)
     assert TR.WH_TOKBLOCK_LEVERS <= TR.WH_NORMAL_LEVERS
     assert TR.WH_TOKBLOCK_LEVERS <= TR.WH_FAST_LEVERS
-    assert TR.WH_T2_LEVERS == frozenset({"t2_ln_nogb", "t2_retile_batch", "t2_sbw4"})
+    assert TR.WH_T2_LEVERS == frozenset({"t2_ln_nogb", "t2_retile_batch", "t2_sbw4", "t2_sig_lut2", "t2_wh_h3_m4"})
     assert TR.WH_T2_LEVERS <= TR.WH_NORMAL_LEVERS
     assert TR.WH_T2_LEVERS <= TR.WH_FAST_LEVERS
     assert TR.WH_T2_LEVERS <= TR.TRAIN_DROPS

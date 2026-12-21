@@ -70,10 +70,11 @@ def head_pitch(MT) -> int:
 #: row h of 16 such tiles into one half of head h's output tile (writer.cpp HM). Rows run in TR's 16-row units
 #: either way, so a core holds the 16 b of a half tile together. Data movement only, so bit-exact with the permute.
 BIAS_HEADS = {"wormhole": True, "blackhole": True}
+import os as _os
 #: write HM bias directly as bfloat8_b when q/k/v/g are bfp8 and every core owns whole 16-row units (skips typecast)
-BIAS_B8 = False
+BIAS_B8 = _os.environ.get("TT_BIO_TRIATT_LN_BIAS_B8", "0") == "1"
 #: allow TR (transposed=True) on bfloat8_b x (bit-exact: row k -> row q preserves face exps)
-TR_B8 = False
+TR_B8 = _os.environ.get("TT_BIO_TRIATT_TR_B8", "0") == "1"
 #: bench-only stage skips (kernels/triatt_ln/compute.cpp ABL; perf/spd_m_protenix/tl_attr.py), 0 in production
 ABL = 0
 #: reader NOC pacing: in-flight tile reads per noc_async_read_barrier in plain x reads (None = arch default, 0 = off)
@@ -500,7 +501,7 @@ def ln_qkvgb_heads(x, ln_w, ln_b, w, ckc, n_heads, head_dim, bias_channels, grid
     STATS[4] += bool(hm)
     b_l1 = "b" in l1_set
     hb8 = False
-    if BIAS_B8 and hm and cols and nq == 4 * H and plan[0] == 1 and plan[1] == 4 * H + 1:
+    if BIAS_B8 and hm and cols and nq == 4 * H and plan[0] == 1 and plan[1] == 4 * H + 1 and not b_l1:
         _m = (shp[0] * shp[1]) // TILE
         _fine = FINE_SPLIT[arch]
         _split = unit_split(_m, (grid[0] * grid[1]) // plan[0], _fine, False)
