@@ -130,9 +130,9 @@ def _bh_dram_512_b4(transpose_a: bool, transpose_b: bool) -> dict:
 
 
 #: On 512 b1 (`[1, 256, 512, 512]` bfloat8_b, Galaxy .33 chip 23, 1350 MHz, 160 W):
-#: - bfp8 out:
-#:   - tri_out (ta=False, tb=True): sb6_ts4_ov = 0.5498 ms (pcc=0.999607 vs bf16 ref 0.7248 ms)
-#:   - tri_in  (ta=True,  tb=False): sb8_ts4_bp8_ap16 = 0.5600 ms (pcc=0.999530 vs bf16 ref 0.7753 ms)
+#: - bfp8 out (Galaxy .33 chips 20/23, 1350 MHz, 160 W):
+#:   - tri_out (ta=False, tb=True): sb6_ts2_ov_ob_od4 = 0.5248 ms (pcc=0.999607 vs bf16 ref 0.7248 ms)
+#:   - tri_in  (ta=True,  tb=False): sb8_ts2_bp4_ap8 = 0.5428 ms (pcc=0.999530 vs bf16 ref 0.7753 ms)
 #: - bf16 out (bit-exact vs tail_split=8):
 #:   - tri_out (ta=False, tb=True): sb10_ts4_abk = 0.6984 ms
 #:   - tri_in  (ta=True,  tb=False): sb10_ts4_abk = 0.7404 ms
@@ -141,21 +141,23 @@ def _bh_dram_512_b1(transpose_a: bool, transpose_b: bool, out_dtype=None) -> dic
         if transpose_a and not transpose_b:
             return {
                 "b_split_cols": 8,
-                "tail_split": 4,
+                "tail_split": 2,
                 "a_depth": 16,
                 "a_bulk": True,
                 "b_ovlp": True,
                 "b0_ovlp": True,
                 "m2n2": True,
-                "b_pace": 8,
-                "a_pace": 16,
+                "b_pace": 4,
+                "a_pace": 8,
             }
         return {
             "b_split_cols": 6,
-            "tail_split": 4,
+            "tail_split": 2,
             "b_ovlp": True,
             "b0_ovlp": True,
             "m2n2": True,
+            "out_batch": True,
+            "out_depth": 4,
         }
     return {
         "b_split_cols": 10,
