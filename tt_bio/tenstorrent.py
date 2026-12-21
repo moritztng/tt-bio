@@ -3921,15 +3921,19 @@ def _sdpa32_chunks(dev, B: int, heads: int, n: int):
             bs = box_split(B, heads, n // chunk, cores)
             return (bs[0] * chunk, bs[1]) if bs and bs[0] * chunk < rows(chunk) else (rows(chunk), None)
         best, boxes = boxed(q_chunk)
-        if big == 256 and q_chunk == 256 and lever("dit_q128"):
+        _keep_q256 = (not is_wormhole() and big == 256 and B >= 4 and n == 512
+                      and os.environ.get("TT_BIO_SDPA32_Q256") == "1")
+        if big == 256 and q_chunk == 256 and lever("dit_q128") and not _keep_q256:
             r128, b128 = boxed(128)
             if r128 < best:
                 q_chunk, boxes = 128, b128
                 best = r128
-        if big == 256 and n % 64 == 0 and not is_wormhole() and os.environ.get("TT_BIO_SDPA32_Q64") == "1":
+        if big == 256 and n % 64 == 0 and not is_wormhole() and not _keep_q256 and os.environ.get("TT_BIO_SDPA32_Q64") == "1":
             r64, b64 = boxed(64)
             if r64 < best:
                 q_chunk, boxes = 64, b64
+        if _keep_q256 and q_chunk == 256 and os.environ.get("TT_BIO_SDPA32_K512") == "1":
+            k_chunk = 512
     return q_chunk, k_chunk, (g.x, g.y), boxes
 
 
