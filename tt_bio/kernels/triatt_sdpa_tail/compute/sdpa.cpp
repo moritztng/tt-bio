@@ -53,6 +53,9 @@
 #ifndef FAST_RECIP
 #define FAST_RECIP 0
 #endif
+#ifndef Q_LOOP_GROUPS
+#define Q_LOOP_GROUPS 0
+#endif
 
 #if defined(ARCH_BLACKHOLE) && defined(PERSISTENT_MASK) && defined(QK_MASK_PRELOAD) && defined(QK_SEED_SRCB) && \
     defined(TRIATT_STREAMING) && (TAIL_STREAMING == 4)
@@ -285,7 +288,9 @@ void sdpa_tail_v4_step(
     const uint32_t cb_sum_cur,
     const bool has_prev_gate,
     const bool has_wo_prev2,
-    WoFn&& run_wo_resid) {
+    WoFn&& run_wo_resid,
+    const bool wait_mask = false,
+    const bool pop_mask = false) {
     constexpr uint32_t sbw = qkt_subblock_w;
     constexpr uint32_t kt_blocks = Sk_chunk_t / sbw;
     constexpr uint32_t G = GATE_GRANULARITY;
@@ -294,6 +299,9 @@ void sdpa_tail_v4_step(
     constexpr uint32_t P = sbw - M;
 
     // ===== Stage 1: QK^T + SrcB mask seed =====
+    if (wait_mask) {
+        cb_wait_front(cb_mask_in, Sq_chunk_t * Sk_chunk_t);
+    }
     cb_reserve_back(cb_qkt_im, Sq_chunk_t * Sk_chunk_t);
     cb_wait_front(cb_kt_in, DHt * Sk_chunk_t);
     if constexpr (!uniform_dataformat) {
@@ -335,6 +343,9 @@ void sdpa_tail_v4_step(
     cb_push_back(cb_qkt_im, Sq_chunk_t * Sk_chunk_t);
     cb_pop_front(cb_kt_in, DHt * Sk_chunk_t);
     cb_pop_front(cb_q_in, Sq_chunk_t * DHt);
+    if (pop_mask) {
+        cb_pop_front(cb_mask_in, Sq_chunk_t * Sk_chunk_t);
+    }
 
     // ===== Stage 1b: Wo + residual for row (nb - 2) =====
     if (has_wo_prev2) {
@@ -734,9 +745,11 @@ void kernel_main() {
     defined(TRIATT_STREAMING) && (TAIL_STREAMING == 4)
     cb_wait_front(cb_identity_scale_in, 1);
     cb_wait_front(cb_col_identity, 1);
+#if !Q_LOOP_GROUPS
     if constexpr (use_provided_mask) {
         cb_wait_front(cb_mask_in, qk_chunk_tiles);
     }
+#endif
 #endif
 
 #ifdef BF16_DST_WO
@@ -831,6 +844,46 @@ void kernel_main() {
         uint32_t sum_prev = cb_sum_A;
         uint32_t sum_cur = cb_sum_B;
         const uint32_t num_rows = local_batch_end - local_batch_start;
+#if Q_LOOP_GROUPS
+        const uint32_t total_items = num_rows * q_num_chunks;
+        for (uint32_t qi = 0; qi < q_num_chunks; ++qi) {
+            for (uint32_t r = 0; r < num_rows; ++r) {
+                const uint32_t i = qi * num_rows + r;
+                sdpa_tail_v4_step<
+                    Sq_chunk_t,
+                    Sk_chunk_t,
+                    DHt,
+                    vDHt,
+                    scale_fp32,
+                    qk_subblock_w,
+                    uniform_dataformat,
+                    cb_q_in,
+                    cb_k_in,
+                    cb_v_in,
+                    cb_qk_im,
+                    cb_identity_scale_in,
+                    cb_col_identity,
+                    cb_gate_in,
+                    cb_out,
+                    cb_mask_in>(
+                    cb_out_im_B,
+                    cb_max_B,
+                    sum_prev,
+                    sum_cur,
+                    i > 0 /*has_prev_gate*/,
+                    i >= 2 /*has_wo_prev2*/,
+                    run_wo_resid,
+                    use_provided_mask && (r == 0),
+                    use_provided_mask && (r + 1 == num_rows));
+                uint32_t tmp = sum_prev;
+                sum_prev = sum_cur;
+                sum_cur = tmp;
+            }
+        }
+        if (total_items >= 2) {
+            run_wo_resid();
+        }
+#else
         for (uint32_t i = 0; i < num_rows; ++i) {
             sdpa_tail_v4_step<
                 Sq_chunk_t,
@@ -863,6 +916,7 @@ void kernel_main() {
         if (num_rows >= 2) {
             run_wo_resid();
         }
+#endif
         sdpa_tail_v4_gate_epilogue<Sq_chunk_t, uniform_dataformat, cb_gate_in, cb_out>(cb_out_im_B, sum_prev);
         run_wo_resid();
         return;
