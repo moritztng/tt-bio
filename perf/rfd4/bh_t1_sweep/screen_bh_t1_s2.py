@@ -240,7 +240,10 @@ def main():
                 if report["legs"][leg].get("aborted_hang"):
                     print(f"ABORTING remaining legs after hang on leg={leg}", flush=True)
                     break
-                if not args.no_post_abl:
+            if not args.no_post_abl and not any(v.get("aborted_hang") for v in report["legs"].values()):
+                for leg in legs:
+                    if leg not in report["legs"]:
+                        continue
                     p_name = "lut2z_ns_gcpu1" if leg == "in" else "or_lut2z_ns_gcpu1"
                     p_ok = report["legs"][leg].get("parity", {}).get(p_name, {}).get("ok", False)
                     if p_ok:
