@@ -322,3 +322,280 @@ def build_phase2_blocks(
         for row0 in range(0, TILE, mb):
             blocks[core_id].append((i, j, row0, slot))
     return blocks
+
+
+def _align_up(v: int, a: int = 32) -> int:
+    return (v + a - 1) & ~(a - 1)
+
+
+def pool_layout_bytes(
+    s_tiles: int = 11,
+    c_x_tiles: int = 8,
+    c_z_tiles: int = 12,
+    mb: int = 2,
+    transpose_a: bool = False,
+) -> dict[str, int]:
+    """Exact byte sizes matching ``tt_bio/kernels/bres_t2_fuse/common.hpp:PoolLayout``."""
+    sp = s_tiles * s_tiles
+    blk = mb * c_z_tiles
+
+    p1_b = 2 * sp * BFP8_TILE_BYTES
+    p1_a = 2 * s_tiles * (BF16_TILE_BYTES if transpose_a else BFP8_TILE_BYTES)
+    p1_araw = (2 * s_tiles * BFP8_TILE_BYTES) if transpose_a else 0
+    p1_out = 2 * s_tiles * BFP8_TILE_BYTES
+    p1_total = _align_up(_align_up(_align_up(_align_up(p1_b) + p1_a) + p1_araw) + p1_out)
+
+    rt_rm = TILE * BF16_TILE_BYTES
+    rt_tz = TILE * BF16_TILE_BYTES
+    rt_x = c_x_tiles * TILE * BFP8_TILE_BYTES
+    rt_total = _align_up(_align_up(_align_up(rt_rm) + rt_tz) + rt_x)
+
+    p2_w = c_x_tiles * c_z_tiles * BF16_TILE_BYTES
+    p2_p = 2 * blk * BF16_TILE_BYTES
+    p2_out = 2 * blk * BFP8_TILE_BYTES
+    p2_g = 2 * blk * BFP8_TILE_BYTES
+    p2_z = 2 * blk * BFP8_TILE_BYTES
+    p2_ln = mb * c_x_tiles * BF16_TILE_BYTES
+    p2_total = _align_up(
+        _align_up(
+            _align_up(
+                _align_up(
+                    _align_up(_align_up(p2_w) + p2_p) + p2_out
+                ) + p2_g
+            ) + p2_z
+        ) + p2_ln
+    )
+
+    pool_size = max(p1_total, rt_total, p2_total)
+    max_tiles = (sp + WH_NCORES - 1) // WH_NCORES
+    x_buf = max_tiles * (c_x_tiles * TILE) * BFP8_TILE_BYTES
+    fixed = BF16_TILE_BYTES + FP32_TILE_BYTES + 2 * mb * FP32_TILE_BYTES + 64  # scaler, eps, mean, tmp, 2x32B sync
+    return {
+        "p1_total": p1_total,
+        "rt_total": rt_total,
+        "p2_total": p2_total,
+        "pool_size": pool_size,
+        "x_buf": x_buf,
+        "fixed": fixed,
+        "total_l1": x_buf + pool_size + fixed,
+        "xc_need": mb * c_x_tiles * FP32_TILE_BYTES,
+        "p2_p": p2_p,
+    }
+
+
+def _kernel_dir() -> str:
+    import os
+    return os.path.join(os.path.dirname(__file__), "kernels", "bres_t2_fuse")
+
+
+def build_core_runtime_args(
+    s_tiles: int,
+    c_x_tiles: int,
+    ncores: int = WH_NCORES,
+    mb: int = 2,
+) -> list[list[int]]:
+    """Build per-core runtime args matching ``reader.cpp`` / ``writer.cpp`` / ``compute.cpp``."""
+    ch_part = channel_partition(c_x_tiles * TILE, ncores)
+    owners = x_owner_map(s_tiles, s_tiles, ncores)
+    owned_counts = [0] * ncores
+    for core_id, _slot in owners.values():
+        owned_counts[core_id] += 1
+    p2_blocks = build_phase2_blocks(s_tiles, s_tiles, ncores, mb=mb)
+    args: list[list[int]] = []
+    for c in range(ncores):
+        first_ch, count_ch = ch_part[c]
+        blks = p2_blocks[c]
+        row = [c, first_ch, count_ch, owned_counts[c], len(blks)]
+        for si, sj, row0, slot in blks:
+            row.extend([si, sj, row0, slot])
+        args.append(row)
+    return args
+
+
+def _const_tile(ttnn_mod, dev, value: float, dtype):
+    import torch
+    t = torch.full((TILE, TILE), value, dtype=torch.float32)
+    return ttnn_mod.from_torch(
+        t, dtype=dtype, layout=ttnn_mod.TILE_LAYOUT, device=dev,
+        memory_config=ttnn_mod.DRAM_MEMORY_CONFIG,
+    )
+
+
+_CACHE: dict[tuple, dict] = {}
+_CONSTS: dict[tuple, tuple] = {}
+
+
+def fused_bres_t2(
+    a,
+    b,
+    wp,
+    g,
+    z,
+    *,
+    transpose_a: bool = False,
+    transpose_b: bool = False,
+    eps: float = 1e-5,
+    mb: int = 2,
+    grid: tuple[int, int] = WH_GRID,
+):
+    """Execute fused ``bmm_res -> L1 NoC scatter -> retile -> t2pk`` updating ``z`` in place.
+
+    Returns ``z`` on success or ``None`` if shape/L1/alignment checks decline.
+    Requires ``ttnn`` and a Wormhole B0 device holding the operands in DRAM.
+    """
+    import os
+    import ttnn
+
+    sa = [int(d) for d in a.shape]
+    sb = [int(d) for d in b.shape]
+    sz = [int(d) for d in z.shape]
+    if len(sa) != 4 or len(sb) != 4 or len(sz) != 4:
+        return None
+    batch, c_x, s = sa[0], sa[1], sa[3] if transpose_a else sa[2]
+    c_z = sz[3]
+    gx, gy = grid
+    ncores = gx * gy
+    ok, _reason = eligible_shape(batch, s, c_x, c_z, ncores=ncores)
+    if not ok:
+        return None
+
+    st = s // TILE
+    kt_c = c_x // TILE
+    nt_z = c_z // TILE
+    pl = pool_layout_bytes(st, kt_c, nt_z, mb=mb, transpose_a=transpose_a)
+    if pl["total_l1"] > WH_L1_CAP_85 or pl["xc_need"] > pl["p2_p"]:
+        return None
+
+    dev = a.device()
+    ck = (dev.id(), c_x, eps)
+    consts = _CONSTS.get(ck)
+    if consts is None:
+        scaler = _const_tile(ttnn, dev, 1.0 / float(c_x), ttnn.bfloat16)
+        eps_t = _const_tile(ttnn, dev, float(eps), ttnn.float32)
+        consts = _CONSTS[ck] = (scaler, eps_t)
+    scaler, eps_t = consts
+
+    sbw = 4 if (nt_z % 4 == 0) else (2 if (nt_z % 2 == 0) else 1)
+    key = (dev.id(), batch, st, kt_c, nt_z, mb, bool(transpose_a), bool(transpose_b), gx, gy, sbw)
+    entry = _CACHE.get(key)
+    if entry is None:
+        kdir = _kernel_dir()
+        core_range = ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(gx - 1, gy - 1))
+        core_grid = ttnn.CoreRangeSet([core_range])
+
+        sem_p1_even, sem_p1_odd, sem_g_even, sem_g_odd = 0, 1, 2, 3
+        sems = [
+            ttnn.SemaphoreDescriptor(id=sid, core_ranges=core_grid, initial_value=0)
+            for sid in (sem_p1_even, sem_p1_odd, sem_g_even, sem_g_odd)
+        ]
+
+        cbs = [
+            ttnn.CBDescriptor(
+                total_size=pl["pool_size"],
+                core_ranges=core_grid,
+                format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=0, data_format=ttnn.bfloat16, page_size=BF16_TILE_BYTES)],
+            ),
+            ttnn.CBDescriptor(
+                total_size=BF16_TILE_BYTES,
+                core_ranges=core_grid,
+                format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=10, data_format=ttnn.bfloat16, page_size=BF16_TILE_BYTES)],
+            ),
+            ttnn.CBDescriptor(
+                total_size=FP32_TILE_BYTES,
+                core_ranges=core_grid,
+                format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=11, data_format=ttnn.float32, page_size=FP32_TILE_BYTES)],
+            ),
+            ttnn.CBDescriptor(
+                total_size=mb * FP32_TILE_BYTES,
+                core_ranges=core_grid,
+                format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=12, data_format=ttnn.float32, page_size=FP32_TILE_BYTES)],
+            ),
+            ttnn.CBDescriptor(
+                total_size=mb * FP32_TILE_BYTES,
+                core_ranges=core_grid,
+                format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=17, data_format=ttnn.float32, page_size=FP32_TILE_BYTES)],
+            ),
+            ttnn.CBDescriptor(
+                total_size=32,
+                core_ranges=core_grid,
+                format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=24, data_format=ttnn.uint32, page_size=32)],
+            ),
+            ttnn.CBDescriptor(
+                total_size=32,
+                core_ranges=core_grid,
+                format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=25, data_format=ttnn.uint32, page_size=32)],
+            ),
+            ttnn.CBDescriptor(
+                total_size=pl["x_buf"],
+                core_ranges=core_grid,
+                format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=31, data_format=ttnn.bfloat8_b, page_size=BFP8_TILE_BYTES)],
+            ),
+        ]
+
+        rt_args_per_core = build_core_runtime_args(st, kt_c, ncores=ncores, mb=mb)
+        rt_desc = [(ttnn.CoreCoord(c % gx, c // gx), rt_args_per_core[c]) for c in range(ncores)]
+
+        reader_ct = [batch, st, kt_c, nt_z, mb, int(transpose_a), int(transpose_b), ncores, sem_p1_even, sem_p1_odd]
+        for t in (a, b, wp, g, z, scaler, eps_t):
+            reader_ct.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
+
+        writer_ct = [batch, st, kt_c, nt_z, mb, int(transpose_a), ncores, sem_p1_even, sem_p1_odd, sem_g_even, sem_g_odd]
+        writer_ct.extend(ttnn.TensorAccessorArgs(z).get_compile_time_args())
+
+        compute_ct = [batch, st, kt_c, nt_z, mb, int(transpose_a), int(transpose_b), sbw]
+
+        k_reader = ttnn.KernelDescriptor(
+            kernel_source=os.path.join(kdir, "reader.cpp"),
+            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+            core_ranges=core_grid,
+            compile_time_args=reader_ct,
+            runtime_args=rt_desc,
+            common_runtime_args=[0] * 7,
+            config=ttnn.ReaderConfigDescriptor(),
+        )
+        k_writer = ttnn.KernelDescriptor(
+            kernel_source=os.path.join(kdir, "writer.cpp"),
+            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+            core_ranges=core_grid,
+            compile_time_args=writer_ct,
+            runtime_args=rt_desc,
+            common_runtime_args=[0] * (5 + ncores),
+            config=ttnn.WriterConfigDescriptor(),
+        )
+        k_compute = ttnn.KernelDescriptor(
+            kernel_source=os.path.join(kdir, "compute.cpp"),
+            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+            core_ranges=core_grid,
+            compile_time_args=compute_ct,
+            runtime_args=rt_desc,
+            common_runtime_args=[],
+            config=ttnn.ComputeConfigDescriptor(
+                math_fidelity=ttnn.MathFidelity.LoFi,
+                fp32_dest_acc_en=True,
+                math_approx_mode=False,
+            ),
+        )
+
+        # Resolve physical NoC coords once per (device, grid).
+        packed_xy = []
+        for c in range(ncores):
+            phys = dev.worker_core_from_logical_core(ttnn.CoreCoord(c % gx, c // gx))
+            packed_xy.append(((int(phys.x) & 0xFF) << 8) | (int(phys.y) & 0xFF))
+        c0_x, c0_y = (packed_xy[0] >> 8) & 0xFF, packed_xy[0] & 0xFF
+        cn_x, cn_y = (packed_xy[-1] >> 8) & 0xFF, packed_xy[-1] & 0xFF
+
+        pd = ttnn.ProgramDescriptor(kernels=[k_reader, k_writer, k_compute], semaphores=sems, cbs=cbs)
+        entry = _CACHE[key] = {
+            "pd": pd,
+            "pks": list(pd.kernels),
+            "noc_hdr": [c0_x, c0_y, cn_x, cn_y, *packed_xy],
+        }
+
+    pks = entry["pks"]
+    pks[0].common_runtime_args = [
+        a.buffer_address(), b.buffer_address(), wp.buffer_address(),
+        g.buffer_address(), z.buffer_address(), scaler.buffer_address(), eps_t.buffer_address(),
+    ]
+    pks[1].common_runtime_args = [z.buffer_address(), *entry["noc_hdr"]]
+    ttnn.generic_op([a, b, wp, g, z, scaler, eps_t], entry["pd"])
+    return z

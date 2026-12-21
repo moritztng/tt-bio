@@ -200,3 +200,36 @@ def test_retile_staging_and_kernel_scaffold():
     for name in ("common.hpp", "reader.cpp", "writer.cpp", "compute.cpp"):
         p = kdir / name
         assert p.is_file() and p.stat().st_size > 1000
+
+
+def test_pool_layout_and_runtime_args_abi():
+    for ta in (False, True):
+        pl = F.pool_layout_bytes(s_tiles=11, c_x_tiles=8, c_z_tiles=12, mb=2, transpose_a=ta)
+        assert pl["p1_total"] <= pl["pool_size"]
+        assert pl["rt_total"] <= pl["pool_size"]
+        assert pl["p2_total"] <= pl["pool_size"]
+        assert pl["xc_need"] <= pl["p2_p"]
+        assert pl["total_l1"] <= F.WH_L1_CAP_85
+
+    rt = F.build_core_runtime_args(s_tiles=11, c_x_tiles=8, ncores=72, mb=2)
+    assert len(rt) == 72
+    covered_ch = set()
+    covered_p2 = set()
+    total_owned = 0
+    for c, row in enumerate(rt):
+        cid, ch0, ch_cnt, n_own, n_blk = row[:5]
+        assert cid == c
+        total_owned += n_own
+        assert len(row) == 5 + n_blk * 4
+        for ch in range(ch0, ch0 + ch_cnt):
+            assert ch not in covered_ch
+            covered_ch.add(ch)
+        for bi in range(n_blk):
+            si, sj, row0, slot = row[5 + bi * 4 : 5 + bi * 4 + 4]
+            assert 0 <= si < 11 and 0 <= sj < 11 and 0 <= row0 < 32 and row0 % 2 == 0 and slot in (0, 1)
+            key = (si, sj, row0)
+            assert key not in covered_p2
+            covered_p2.add(key)
+    assert len(covered_ch) == 256
+    assert total_owned == 11 * 11
+    assert len(covered_p2) == 11 * 11 * (32 // 2)

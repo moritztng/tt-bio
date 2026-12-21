@@ -5,21 +5,21 @@
 // Architecture 3 fused bmm_res -> L1 scatter -> in-place retile -> t2pk reader (BRISC / NoC 0).
 //
 // Per batch b in [0, B):
-//   1. Phase 1 (`bmm_res` reader): loads b[b, c] into CB_P1_B and streams a[b, c] rows into
-//      CB_P1_A (or CB_P1_A_RAW when TA=1).
-//   2. Waits for the coordinator's Phase 1 scatter-complete semaphore (alternating sem[b & 1]).
-//   3. Signals compute to start in-place retile of owned x_buf slots, and waits for retile done
-//      so Wp can safely reuse the retile scratch region.
+//   1. Phase 1 (`bmm_res` reader): rebinds Phase 1 CBs inside CB_POOL, loads b[b, c] into
+//      CB_P1_B, and streams a[b, c] rows into CB_P1_A (or CB_P1_A_RAW when TA=1).
+//   2. Waits for the coordinator's Phase 1 scatter-complete semaphore (alternating sem[b & 1]),
+//      then pushes CB_SYNC_P1 to release compute for retile.
+//   3. Waits for compute to push CB_SYNC_RT (retile copied back into CB_XBUF), then rebinds
+//      Phase 2 CBs inside CB_POOL.
 //   4. Phase 2 (`t2pk` reader): loads Wp once per batch, then streams g and z for each assigned
-//      (slot, row0, nrows) slice in Mb-row blocks.
+//      (si, sj, row0, slot) Mb-row block.
 //
 // Compile-time args:
-//   0: B, 1: ST (spatial tiles, e.g. 11), 2: KT_C (channel tiles, e.g. 8),
-//   3: NT_Z (output z channel tiles, e.g. 12), 4: MB (e.g. 2),
-//   5: TA (0/1), 6: TB (0/1), 7: NCORES (e.g. 72), 8: GX (e.g. 8), 9: GY (e.g. 9),
-//   10: sem_p1_even_id, 11: sem_p1_odd_id, 12: sem_retile_done_id
+//   0: B, 1: ST, 2: KT_C, 3: NT_Z, 4: MB, 5: TA, 6: TB, 7: NCORES,
+//   8: sem_p1_even_id, 9: sem_p1_odd_id
 //
-// Common runtime args: a_addr, b_addr, wp_addr, g_addr, z_addr, scaler_addr, eps_addr
+// Common runtime args:
+//   0: a_addr, 1: b_addr, 2: wp_addr, 3: g_addr, 4: z_addr, 5: scaler_addr, 6: eps_addr
 // Per-core runtime args:
 //   0: core_id, 1: first_ch, 2: count_ch, 3: num_owned_slots, 4: num_p2_blocks,
 //   5..: num_p2_blocks tuples of (spatial_i, spatial_j, row0, slot)
@@ -37,10 +37,8 @@ void kernel_main() {
     const uint32_t scaler_addr = get_common_arg_val<uint32_t>(5);
     const uint32_t eps_addr = get_common_arg_val<uint32_t>(6);
 
-    const uint32_t core_id = get_arg_val<uint32_t>(0);
     const uint32_t first_ch = get_arg_val<uint32_t>(1);
     const uint32_t count_ch = get_arg_val<uint32_t>(2);
-    const uint32_t num_owned = get_arg_val<uint32_t>(3);
     const uint32_t num_p2_blocks = get_arg_val<uint32_t>(4);
 
     constexpr uint32_t B = get_compile_time_arg_val(0);
@@ -51,11 +49,10 @@ void kernel_main() {
     constexpr bool TA = get_compile_time_arg_val(5);
     constexpr bool TB = get_compile_time_arg_val(6);
     constexpr uint32_t NCORES = get_compile_time_arg_val(7);
-    constexpr uint32_t sem_p1_even = get_compile_time_arg_val(10);
-    constexpr uint32_t sem_p1_odd = get_compile_time_arg_val(11);
-    constexpr uint32_t sem_rt_done = get_compile_time_arg_val(12);
+    constexpr uint32_t sem_p1_even = get_compile_time_arg_val(8);
+    constexpr uint32_t sem_p1_odd = get_compile_time_arg_val(9);
 
-    constexpr auto a_args = TensorAccessorArgs<13>();
+    constexpr auto a_args = TensorAccessorArgs<10>();
     constexpr auto b_args = TensorAccessorArgs<a_args.next_compile_time_args_offset()>();
     constexpr auto wp_args = TensorAccessorArgs<b_args.next_compile_time_args_offset()>();
     constexpr auto g_args = TensorAccessorArgs<wp_args.next_compile_time_args_offset()>();
@@ -71,17 +68,14 @@ void kernel_main() {
     const auto ssc = TensorAccessor(sc_args, scaler_addr);
     const auto sep = TensorAccessor(ep_args, eps_addr);
 
-    constexpr uint32_t cb_a = TA ? CB_P1_A_RAW : CB_P1_A;
+    using PL = PoolLayout<ST, KT_C, NT_Z, MB, TA>;
     constexpr uint32_t CH_COUNT = KT_C * TILE;
     constexpr uint32_t SP_TILES = ST * ST;
     constexpr uint32_t BLK = MB * NT_Z;
     constexpr uint32_t S = ST * TILE;
+    constexpr uint32_t cb_a = TA ? CB_P1_A_RAW : CB_P1_A;
 
-    const uint32_t ta = get_tile_size(cb_a);
-    const uint32_t tb = get_tile_size(CB_P1_B);
-    const uint32_t tw = get_tile_size(CB_W);
-    const uint32_t tg = get_tile_size(CB_G);
-    const uint32_t tz = get_tile_size(CB_Z);
+    const uint32_t pool_base = get_local_cb_interface(CB_POOL).fifo_rd_ptr << 4;
 
     // Load constant scaler and eps once per call.
     cb_reserve_back(CB_SCALER, 1);
@@ -98,12 +92,14 @@ void kernel_main() {
         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_p1_even)),
         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_p1_odd)),
     };
-    volatile tt_l1_ptr uint32_t* rt_sem =
-        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_rt_done));
 
     for (uint32_t b = 0; b < B; ++b) {
+        // Rebind Phase 1 CBs inside CB_POOL (compute/writer wait on CB_P1_B/CB_P1_A/CB_P1_OUT).
+        rebind_cb(CB_P1_B, pool_base + PL::p1_b_off, PL::p1_b_sz, BFP8_TILE_BYTES);
+        rebind_cb(cb_a, pool_base + (TA ? PL::p1_araw_off : PL::p1_a_off),
+                  TA ? PL::p1_araw_sz : PL::p1_a_sz, BFP8_TILE_BYTES);
+
         const uint32_t b_ch_off = b * CH_COUNT;
-        // Phase 1: channel-parallel bmm_res reads.
         for (uint32_t ci = 0; ci < count_ch; ++ci) {
             const uint32_t c = first_ch + ci;
             const uint32_t bc = b_ch_off + c;
@@ -113,7 +109,7 @@ void kernel_main() {
             cb_reserve_back(CB_P1_B, SP_TILES);
             uint32_t wb = get_write_ptr(CB_P1_B);
             for (uint32_t k = 0; k < ST; ++k) {
-                for (uint32_t n = 0; n < ST; ++n, wb += tb) {
+                for (uint32_t n = 0; n < ST; ++n, wb += BFP8_TILE_BYTES) {
                     const uint32_t pg = TB ? (n * ST + k) : (k * ST + n);
                     noc_async_read_page(b_base + pg, sb, wb);
                 }
@@ -124,7 +120,7 @@ void kernel_main() {
             for (uint32_t r = 0; r < ST; ++r) {
                 cb_reserve_back(cb_a, ST);
                 uint32_t wa = get_write_ptr(cb_a);
-                for (uint32_t k = 0; k < ST; ++k, wa += ta) {
+                for (uint32_t k = 0; k < ST; ++k, wa += BFP8_TILE_BYTES) {
                     const uint32_t pg = TA ? (k * ST + r) : (r * ST + k);
                     noc_async_read_page(a_base + pg, sa, wa);
                 }
@@ -133,21 +129,28 @@ void kernel_main() {
             }
         }
 
-        // Wait for all cores to finish scattering x[b] into owner L1 buffers.
+        // Wait for all NCORES to finish scattering x[b] into owner L1 CB_XBUF.
         const uint32_t phase = b & 1;
         noc_semaphore_wait(p1_sems[phase], NCORES);
         noc_semaphore_set(p1_sems[phase], 0);
 
-        // Wait for compute to finish retiling all owned slots before Wp overwrites scratch.
-        if (num_owned > 0) {
-            noc_semaphore_wait(rt_sem, 1);
-            noc_semaphore_set(rt_sem, 0);
-        }
+        // Signal compute to start retiling owned CB_XBUF slots inside CB_POOL.
+        cb_reserve_back(CB_SYNC_P1, 1);
+        cb_push_back(CB_SYNC_P1, 1);
 
-        // Phase 2: load Wp once per batch (aliases retile scratch during retile).
+        // Wait for compute to finish retiling so Phase 2 Wp may safely overwrite CB_POOL.
+        cb_wait_front(CB_SYNC_RT, 1);
+        cb_pop_front(CB_SYNC_RT, 1);
+
+        // Rebind Phase 2 reader CBs inside CB_POOL.
+        rebind_cb(CB_W, pool_base + PL::p2_w_off, PL::p2_w_sz, BF16_TILE_BYTES);
+        rebind_cb(CB_G, pool_base + PL::p2_g_off, PL::p2_g_sz, BFP8_TILE_BYTES);
+        rebind_cb(CB_Z, pool_base + PL::p2_z_off, PL::p2_z_sz, BFP8_TILE_BYTES);
+
+        // Load Wp once per batch.
         cb_reserve_back(CB_W, KT_C * NT_Z);
         uint32_t ww = get_write_ptr(CB_W);
-        for (uint32_t p = 0; p < KT_C * NT_Z; ++p, ww += tw) {
+        for (uint32_t p = 0; p < KT_C * NT_Z; ++p, ww += BF16_TILE_BYTES) {
             noc_async_read_page(p, sw, ww);
         }
         noc_async_read_barrier();
@@ -166,7 +169,7 @@ void kernel_main() {
             for (uint32_t m = 0; m < MB; ++m) {
                 const uint32_t row = b * S + si * TILE + row0 + m;
                 const uint32_t base_pg = (row * ST + sj) * NT_Z;
-                for (uint32_t n = 0; n < NT_Z; ++n, wg += tg, wz += tz) {
+                for (uint32_t n = 0; n < NT_Z; ++n, wg += BFP8_TILE_BYTES, wz += BFP8_TILE_BYTES) {
                     noc_async_read_page(base_pg + n, sg, wg);
                     noc_async_read_page(base_pg + n, sz, wz);
                 }
@@ -176,9 +179,8 @@ void kernel_main() {
             cb_push_back(CB_Z, BLK);
         }
 
-        // Release Wp before next batch's Phase 1/retile reuses CB_W.
+        // Wait for compute to finish consuming Wp before next batch reuses CB_POOL.
         cb_wait_front(CB_W, KT_C * NT_Z);
         cb_pop_front(CB_W, KT_C * NT_Z);
     }
-    (void)core_id;
 }
