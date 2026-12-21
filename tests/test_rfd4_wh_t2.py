@@ -183,6 +183,17 @@ def test_t2_sig_lut2_opt_in_wh_t2_only_and_amod_guard(monkeypatch):
         assert TT._sigpoly(False, t2=True) == 2
         assert TT._sigpoly(True, t2=True) == 3
 
+        ttnn = pytest.importorskip("ttnn")
+
+        class _Dummy:
+            def __init__(self, dtype):
+                self.dtype = dtype
+
+        assert TT._sigpoly(True, t2=True, resid=_Dummy(ttnn.bfloat8_b)) == 3
+        assert TT._sigpoly(True, t2=True, resid=_Dummy(ttnn.bfloat16)) == 2
+        monkeypatch.setattr(T, "is_wormhole", lambda: False)
+        assert TT._sigpoly(True, t2=True, resid=_Dummy(ttnn.bfloat16)) == 2
+
     lut2 = (ROOT / "tt_bio/kernels/trimul_gin_moved/sigmoid_lut2.hpp").read_text()
     assert "SIG_LUT2_AMOD = ADDR_MOD_3" in lut2
     assert "math::set_addr_mod_base()" in lut2

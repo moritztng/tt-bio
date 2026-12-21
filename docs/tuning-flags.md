@@ -1523,6 +1523,7 @@ Default on for RFD4 on Wormhole (normal and `--fast`, `WH_NORMAL_LEVERS` / `WH_F
 opt-in only because it loses to `HiFi4` once `t2_ln_nogb` is on: `4.8395` vs `4.8266 ms`, `rel_rms_fp64 0.017206`
 vs `0.011961`). `t2_sig_lut2` (opt-in Wormhole T2-only; off all default sets) switches T2's gate sigmoid on Wormhole
 to the 6-entry `SFPLUTFP32` TABLE1 LUT2 (`SIGPOLY=3`, keeping `trimul_sig_lut2` BH-only so other models do not shift;
+scoped to `bfloat8_b` residual `z` via `_t2_wh_z8_lever()` because `bf16 z` regressed `+0.9409 ms`, `6.0834 -> 7.0243 ms`;
 `sigmoid_lut2.hpp` selects `ADDR_MOD_3` with `set_addr_mod_base()` on Wormhole to avoid the 2-bit `sfpu_addr_mode`
 overflow into `instr_mod0`). All three stay in `TRAIN_DROPS` and off `NORMAL_LEVERS`, `FAST_LEVERS`, and `BH_*`, so Blackhole
 and R4T training are unchanged. On Wormhole, `_t2_wh_z8_lever()` in `tt_bio/trimul_tail.py` scopes all three on

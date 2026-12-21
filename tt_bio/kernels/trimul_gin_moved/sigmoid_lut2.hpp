@@ -180,6 +180,8 @@ ALWI void sigmoid_lut2_init() {
 }
 
 ALWI void sigmoid_lut2_tile_noinit(uint32_t idst) {
+    // _llk_math_eltwise_unary_sfpu_params_ calls _llk_math_eltwise_unary_sfpu_start_/_done_,
+    // which already set/clear addr_mod_base on WH B0 so SIG_LUT2_AMOD (ADDR_MOD_3) maps to ADDR_MOD_7.
     MATH((_llk_math_eltwise_unary_sfpu_params_<false>(
         []() __attribute__((always_inline)) { ckernel::sfpu::_sig_lut2_rows_<8>(); }, idst, (int)VectorMode::RC)));
 }

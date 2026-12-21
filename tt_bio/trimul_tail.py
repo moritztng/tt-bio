@@ -341,9 +341,10 @@ SIGPOLY = env_flag("TT_BIO_TRIMUL_SIGPOLY", True)
 SIGPOLY_OV = None                 # optional override (1=poly8, 2=poly6, 3=BH SFPLUTFP32 LUT2)
 
 
-def _sigpoly(allow_lut2=False, allow_lut2z=False, t2=False):
+def _sigpoly(allow_lut2=False, allow_lut2z=False, t2=False, resid=None):
     """The kernels' SIGPOLY arg: 0 metal's sigmoid, 1 degree-8 poly, 2 degree-6 poly,
-    3 BH/WH LUT2 (T1/T2 only; WH opt-in on T2 via t2_sig_lut2), 4 BH zero-leakage LUT2 s=0.60 (T1 only)."""
+    3 BH/WH LUT2 (T1/T2 only; WH opt-in on T2 via t2_sig_lut2, bfp8 z only),
+    4 BH zero-leakage LUT2 s=0.60 (T1 only)."""
     if SIGPOLY_OV is not None:
         v = int(SIGPOLY_OV)
         if v == 4:
@@ -358,7 +359,9 @@ def _sigpoly(allow_lut2=False, allow_lut2z=False, t2=False):
                 return 4
             if allow_lut2 and _lever("trimul_sig_lut2"):
                 return 3
-        elif t2 and allow_lut2 and _lever("t2_sig_lut2"):
+        elif t2 and allow_lut2 and (
+            _lever("t2_sig_lut2") if resid is None else _t2_wh_z8_lever("t2_sig_lut2", resid)
+        ):
             return 3
     return 2 if _lever("trimul_sig6") else 1
 # Round DST to bf16 nearest-even in those two kernels: bit 0 before the output pack, bit 1 before the p/g
@@ -980,10 +983,10 @@ T2_GPACE = None                   # tri-state: None = auto on BH (1 plain / 2 ps
 T2_WPACE = None                   # tri-state: None = auto on BH under LUT2 bfp8 g (4), int = force
 
 
-def _t2_psig(gate=False, fold=False, res32=False, extra=0):
+def _t2_psig(gate=False, fold=False, res32=False, extra=0, resid=None):
     """0, or the hand-off form (1 float32, 2 bf16) the call's program takes."""
     mode = T2_PSIG or (2 if _lever("trimul_t2_psig") else 0)
-    return mode if not (gate or fold or res32 or extra or RNE) and _sigpoly(True, t2=True) else 0
+    return mode if not (gate or fold or res32 or extra or RNE) and _sigpoly(True, t2=True, resid=resid) else 0
 
 
 def _t2_psig_first(psig, retile=None):
@@ -1569,7 +1572,7 @@ def _build_t2(x, ln_w, ln_b, wp, g, resid, grid, ckc, block, eps, wg=None, moved
     mmfid = t2_mm_fid(kt, nt, gate)
     if mmfid is not None:
         defines = defines + [("T2_MM_FID", str(mmfid.value))]
-    psig = _t2_psig(gate, fold, res32, EXTRA)
+    psig = _t2_psig(gate, fold, res32, EXTRA, resid=resid)
     if ln_batch:
         defines = defines + [("T2_LN_BATCH", "1")]
     elif ln_blk != 1 and kt % int(ln_blk) == 0:
@@ -1605,7 +1608,7 @@ def _build_t2(x, ln_w, ln_b, wp, g, resid, grid, ckc, block, eps, wg=None, moved
                              ("T2_XC_WRAP_PAD", str(xc_pad))]
     compute = ttnn.KernelDescriptor(
         kernel_source=str(d / "compute_ln.cpp"), source_type=src, core_ranges=core_grid,
-        compile_time_args=[kt, nt, Mb, sbw, _sigpoly(True, t2=True), RNE, int(gate), int(moved is not None),
+        compile_time_args=[kt, nt, Mb, sbw, _sigpoly(True, t2=True, resid=resid), RNE, int(gate), int(moved is not None),
                            0 if moved is None else Cp, T2_ABL, EXTRA, int(fold)],
         runtime_args=cp, defines=defines,
         # fp32 DEST always: the LayerNorm statistics are packed to fp32 CBs and the 4-tile
@@ -1814,7 +1817,7 @@ def fused_tail_ln(x, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None, mov
     mr_alias = bool(T2_MR_ALIAS)
     xc_p_alias = bool(T2_XC_P_ALIAS)
     no_gb = bool(no_gb) and wg is None and moved is None and copy is None
-    psig = _t2_psig(wg is not None, False, copy is not None, 0)
+    psig = _t2_psig(wg is not None, False, copy is not None, 0, resid=resid)
     if xcm is not None:
         why = t2pk_eligible(xcm, x, kt, 1, wg, moved, copy)
         if why is not None:
@@ -1881,7 +1884,7 @@ def fused_tail_ln(x, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None, mov
         return None
     if fold:
         wp, ln_b = _fold_weights(wp, ln_w, ln_b)
-    psig = _t2_psig(wg is not None, fold, copy is not None, 0)
+    psig = _t2_psig(wg is not None, fold, copy is not None, 0, resid=resid)
     batch = int(x.padded_shape[0]) if len(x.padded_shape) == 4 else 1
     if retile is not None:
         # T2PK checks exact CB bytes via _t2pk_cb_bytes below (accounting for bfp8, no_gb, rt_alias, drop_var);
@@ -1928,7 +1931,7 @@ def fused_tail_ln(x, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None, mov
     pace = _t2_pace(kt, nt, x, g, moved, psig=psig)
     spec = lambda t: (str(t.padded_shape), t.dtype, t.memory_config())
     key = ("t2", spec(x), spec(wp), spec(g), resid.dtype, spec(ln_w), spec(ln_b), wg is not None, tuple(grid),
-           ckc, float(eps), _sigpoly(True, t2=True),
+           ckc, float(eps), _sigpoly(True, t2=True, resid=resid),
            RNE, RES_RNE, T2_ABL, psig, _t2_psig_first(psig, xcm), ln_batch, ln_fused, ln_blk, pace,
            T2_DMABL, T2_GROW, T2_S1K, T2_SBIG, T2_SSTR, _t2_zw(kt, nt, x), tuple(block),
            None if moved is None else (spec(moved[0]), moved[1], P), fold, copy is not None,
@@ -2077,7 +2080,7 @@ def t2pk_preflight(xcm, x, kt, nt, grid, g, resid, wg=None, moved=None, copy=Non
         else:
             mbs = (block[0],) if (block is not None and block[0] >= 2) else ()
         ins = (1,) if (T2PK_IN == 1 or (_lever("t2_pk_in1") and bh_t2_ok)) else (T2PK_IN, 1)
-        psig = _t2_psig(wg is not None, False, copy is not None, 0)
+        psig = _t2_psig(wg is not None, False, copy is not None, 0, resid=resid)
         all_dram = (g.memory_config() == ttnn.DRAM_MEMORY_CONFIG and resid.memory_config() == ttnn.DRAM_MEMORY_CONFIG)
         cap = int((0.91 if all_dram else 0.85) * TT._l1_bank_bytes())
         if not any(TILE % mb == 0 and (mb * nt) % 4 == 0
@@ -2302,7 +2305,7 @@ def fused_tail_ln_cm(xcm, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None
     P = parts(T2CM_MIN_P or balance_split(_tiles(xcm.shape[2]) ** 2, grid[0] * grid[1])) or parts(1)
     spec = lambda t: (str(t.padded_shape), t.dtype, t.memory_config())
     key = ("t2cm", spec(xcm), spec(wp), spec(g), resid.dtype, spec(ln_w), spec(ln_b), tuple(grid),
-           ckc, float(eps), _sigpoly(True, t2=True), RNE, RES_RNE, T2_ABL, _t2_psig(), T2_DMABL, T2_GROW, T2_S1K, T2_SBIG, T2_SSTR, T2_ZW, tuple(block), P, gate,
+           ckc, float(eps), _sigpoly(True, t2=True, resid=resid), RNE, RES_RNE, T2_ABL, _t2_psig(resid=resid), T2_DMABL, T2_GROW, T2_S1K, T2_SBIG, T2_SSTR, T2_ZW, tuple(block), P, gate,
            tuple(None if t is None else spec(t) for t in ex), c_off, _t2_mcast(kt, nt, gate, extra, grid, int(xcm.padded_shape[-1]) ** 2),
            t2_mm_fid(kt, nt, gate), bool(rot), _t2_ln_blk(), bool(T2_LN_FAST), bool(T2_WOVERLAP), bool(T2_STAGE_DBL), int(T2_RD_GZ), stats is not None)
     entry = _CACHE.get(key)
