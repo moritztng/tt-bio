@@ -37,6 +37,7 @@
 #include "api/compute/eltwise_unary/binop_with_scalar.h"
 #include "api/compute/eltwise_unary/eltwise_unary.h"
 #include "api/compute/eltwise_unary/rsqrt.h"
+#include "../trimul_gin_moved/sigmoid_lut2.hpp"
 #include "common.hpp"
 
 namespace {
@@ -477,21 +478,21 @@ void kernel_main() {
             cb_push_back(CB_P, BLK);
 
             // out = z + p * sigmoid(g) -> CB_OUT (bfp8).
-            // Use the fast bf16 SFPU sigmoid (matching trimul_tail/compute.cpp:sigmoid_bf16_tile)
-            // instead of DST_ACCUM_MODE fp32 sigmoid_tile or gr_fwd_dual_tile (was 9.81-12.26 ms).
+            // Use SFPLUTFP32 6-entry TABLE1 piecewise-linear sigmoid (~172 SFPU cycles/tile)
+            // instead of llk_math_eltwise_unary_sfpu_sigmoid<false, false> (3.85 ms on 128x128).
             cb_wait_front(CB_P, BLK);
             cb_wait_front(CB_G, BLK);
             cb_wait_front(CB_Z, BLK);
             cb_reserve_back(CB_OUT, BLK);
             pack_reconfig_data_format(CB_OUT);
-            sigmoid_tile_init();
+            sigmoid_lut2_init();
             for (uint32_t t0 = 0; t0 < BLK; t0 += G) {
                 tile_regs_acquire();
                 reconfig_data_format_srca(CB_G);
                 copy_tile_to_dst_init_short(CB_G);
                 for (uint32_t i = 0; i < G; ++i) copy_tile(CB_G, t0 + i, i);
                 for (uint32_t i = 0; i < G; ++i) {
-                    MATH((llk_math_eltwise_unary_sfpu_sigmoid<false, false>(i, (int)VectorMode::RC)));
+                    sigmoid_lut2_tile_noinit(i);
                 }
                 reconfig_data_format_srca(CB_P);
                 binary_dest_reuse_tiles_init<EltwiseBinaryType::ELWMUL, EltwiseBinaryReuseDestType::DEST_TO_SRCB>(CB_P);
