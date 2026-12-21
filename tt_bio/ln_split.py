@@ -122,8 +122,10 @@ def _build(x, out, w, b, g, eps, aff=None, sig_w=False, fast=False, g1_fast=Fals
         config=ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False,
                                             fp32_dest_acc_en=True))
     bf, f32 = ttnn.bfloat16, ttnn.float32
+    w_dt = w.dtype if (w is not None and aff is not None) else bf
+    b_dt = b.dtype if (b is not None and aff is not None) else bf
     cbs = [_cb(2, grid, kc, bf), _cb(7, grid, kc, bf), _cb(10, grid, 1, bf)]
-    cbs += [_cb(i, grid, kc, bf) for i, v in ((8, w), (9, b)) if v is not None]
+    cbs += [_cb(i, grid, kc, dt) for i, v, dt in ((8, w, w_dt), (9, b, b_dt)) if v is not None]
     cbs += [_cb(i, grid, t, f32) for i, t in ((11, 1), (12, 1), (13, g), (14, 1), (15, 1), (18, g), (19, 1), (20, 1))]
     cbs += [_cb(16, grid, kc, IM_DTYPE), _cb(17, grid, 1 if (g1_fast and g == 1 and kc >= 2 and kc % 2 == 0) else kc, IM_DTYPE)]
     if sig_w and w is not None:
@@ -175,7 +177,7 @@ def _win(win, rows, k, a_lead=1):
     t, off, width, row = win
     shape = [int(d) for d in t.shape]
     lead = math.prod(shape[:-2])
-    if (t.dtype != ttnn.bfloat16 or t.layout != ttnn.TILE_LAYOUT or t.is_sharded() or width != k or off % TILE
+    if (t.dtype not in (ttnn.bfloat16, ttnn.bfloat8_b) or t.layout != ttnn.TILE_LAYOUT or t.is_sharded() or width != k or off % TILE
             or off + width > shape[-1] or shape[-1] % TILE or shape[-2] != rows):
         return None
     s = shape[-1] // TILE
@@ -235,6 +237,7 @@ def adaln(a, scale, shift, epsilon=1e-5, sig_w=False, memory_config=None, fast=F
     key = (dev.id(), tuple(pad), "adaln", aff, float(epsilon), g, IM_DTYPE,
            a.memory_config().buffer_type, mc.buffer_type,
            scale[0].memory_config().buffer_type, shift[0].memory_config().buffer_type,
+           scale[0].dtype, shift[0].dtype,
            bool(sig_w), bool(fast), bool(g1_fast), bool(fast_sig), bool(rfid_lofi))
     entry = _CACHE.get(key)
     if entry is None:
