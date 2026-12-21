@@ -82,6 +82,7 @@ void kernel_main() {
         volatile tt_l1_ptr uint32_t* sp = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(si_addr);
         sp[0] = sp[0] + 1;
         noc_async_write_page(0, s_si, si_addr);
+        noc_async_write_barrier();
     }
 #endif
 

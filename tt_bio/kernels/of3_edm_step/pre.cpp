@@ -132,6 +132,7 @@ void kernel_main() {
     noc_async_read_barrier();
     if (bi == 0) {
         noc_async_write_page(b_idx, s_st_mt, meta_addr);
+        noc_async_write_barrier();
     }
 #else
     // Issue ALL reads upfront (overlap nz with mean reduction!)
