@@ -158,14 +158,30 @@ void kernel_main() {
             for (uint32_t n0 = 0; n0 < NG; n0 += GSBW) {
                 uint32_t page = page0 + n0;
                 for (uint32_t il = 0; il < IL; ++il, page += St * NTGT) {
-                    cb_wait_front(go_cb, GSBW);
-                    uint32_t r = get_read_ptr(go_cb);
+                    const uint32_t tr = go_next_tr;
+                    go_next_tr ^= 1u;
+                    const bool have_prev = (go_inflight_tr != 0u);
+                    cb_wait_front(go_cb, have_prev ? 2 * GSBW : GSBW);
+                    const uint32_t r_slot = go_slot ^ (have_prev ? 1u : 0u);
+                    uint32_t r = go_base + r_slot * GSBW * tg;
+                    noc_async_write_set_trid(tr);
                     for (uint32_t n = 0; n < GSBW; ++n, r += tg)
                         if constexpr (!(ABL & 64) && !(ABL & 8192)) noc_async_write_page(page + n, og, r);
-                    noc_async_writes_flushed();
-                    cb_pop_front(go_cb, GSBW);
+                    if (have_prev) {
+                        noc_async_write_flushed_with_trid(go_inflight_tr);
+                        cb_pop_front(go_cb, GSBW);
+                        go_slot ^= 1u;
+                    }
+                    go_inflight_tr = tr;
                 }
             }
+            if (go_inflight_tr) {
+                noc_async_write_flushed_with_trid(go_inflight_tr);
+                cb_pop_front(go_cb, GSBW);
+                go_slot ^= 1u;
+                go_inflight_tr = 0u;
+            }
+            noc_async_write_set_trid(0);
 #else
             uint32_t page = page0;
             constexpr bool GO_TRID = (T1_GOUT_FL == 2) || (T1_GOUT_FL == 3);
