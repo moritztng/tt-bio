@@ -2412,7 +2412,7 @@ _BH_KNOBS = (
     ("trimul_tail", "T1_LN_BLK", 4),
     ("trimul_tail", "T1_LN_FAST", True),
     ("trimul_tail", "T1_HIFI2", True),
-    ("trimul_tail", "T1_LN_FUSED", None),
+    ("trimul_tail", "T1_LN_FUSED", 3),
     ("trimul_tail", "T1_LN_BATCH", 2),
     ("trimul_tail", "T1_ZPRE", 4),
     ("trimul_tail", "T2_STAGE_DBL", True),
