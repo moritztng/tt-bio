@@ -27,7 +27,7 @@ def test_mol1_set_only_at_448(wh, fast, monkeypatch):
         P.MOL1_BH_L3_DROP | P.MOL1_BH_FAST_UNGRADED)
     assert got == (full if fast else normal)
     if not wh and fast:
-        assert {"trimul_t1b8_near", "opm_prologue", "opm_fused_chunked",
+        assert {"trimul_t1b8_near", "opm_prologue", "opm_fused_chunked", "relp_gather",
                 "trimul_t1_wstream", "ws_hsplit_wmc", "triatt_tail_pg", "triatt_stream",
                 "ws_lofi", "trimul_t1_lofi", "trimul_bres_lofi", "trimul_t2_lofi"} <= got
     if not wh and not fast:
@@ -38,9 +38,9 @@ def test_mol1_set_only_at_448(wh, fast, monkeypatch):
     assert P.MOL1_BH | P.MOL1_BH_L3 | P.MOL1_WH | P.MOL1_BH_FAST | P.MOL1_WH_FAST <= set(T.LEVERS)
     assert "opm_fused" not in got         # Boltz-2's resident opm_fused stays off Protenix / Mol-1
     if not wh:
-        assert {"opm_prologue", "opm_fused_chunked"} <= got
+        assert {"opm_prologue", "opm_fused_chunked", "relp_gather"} <= got
     else:
-        assert not got & {"opm_prologue", "opm_fused_chunked"}
+        assert not got & {"opm_prologue", "opm_fused_chunked", "relp_gather"}
 
 
 def _size(c_z, wh, fast, monkeypatch, env=None):
