@@ -37,6 +37,9 @@
 #ifndef Q_LOOP_GROUPS
 #define Q_LOOP_GROUPS 0
 #endif
+#ifndef ZT_OUT_B8
+#define ZT_OUT_B8 0
+#endif
 
 void kernel_main() {
     constexpr uint32_t B = get_compile_time_arg_val(0);
@@ -215,9 +218,32 @@ void kernel_main() {
         }
         const uint32_t bt = b0 / 32;
         const uint32_t r0 = b0 % 32;
-        const uint32_t off = ((r0 >> 4) * 2) * FACE + (r0 & 15) * ROW;
         const uint32_t base_page = (q0_arg * 32 * Bt + bt) * NQH + nq;
         const uint32_t q_page_stride = Bt * NQH;
+#if ZT_OUT_B8
+        const uint32_t fh = r0 >> 4;
+        const uint32_t off_e = fh * 32;
+        const uint32_t off_m = 64 + fh * 512;
+        constexpr uint32_t B8_Q_STRIDE = 544;  // 32 B exp + 512 B mant
+        const uint32_t q_end_b8 = (TAIL_ABL & 64) ? q_lo : q_hi;
+        uint32_t page_b8 = base_page + q_lo * q_page_stride;
+        uint32_t sq_b8 = stage + q_lo * B8_Q_STRIDE;
+        for (uint32_t qi = q_lo; qi < q_end_b8; ++qi, sq_b8 += B8_Q_STRIDE, page_b8 += q_page_stride) {
+            const uint64_t dst = zout_acc.get_noc_addr(page_b8);
+#ifdef ARCH_BLACKHOLE
+            noc_async_write_one_packet_with_trid(sq_b8, dst + off_e, 32, TRID_ZOUT);
+            noc_async_write_one_packet_with_trid(sq_b8 + 32, dst + off_m, 512, TRID_ZOUT);
+#else
+            noc_async_write(sq_b8, dst + off_e, 32);
+            noc_async_write(sq_b8 + 32, dst + off_m, 512);
+#endif
+        }
+#ifdef ARCH_BLACKHOLE
+        noc_async_write_set_trid(0);
+#endif
+        return;
+#endif
+        const uint32_t off = ((r0 >> 4) * 2) * FACE + (r0 & 15) * ROW;
         const uint64_t far0 = zout_acc.get_noc_addr(base_page);
         const uint64_t far1 = zout_acc.get_noc_addr(base_page + q_page_stride);
         const uint64_t far_last = zout_acc.get_noc_addr(base_page + (q_hi - 1) * q_page_stride);
@@ -292,9 +318,27 @@ void kernel_main() {
 #else
         (void)q0_out_tile;
         for (uint32_t m = 0; m < ((TAIL_ABL & 128) ? 0 : brisc_m_hi); ++m) {
-            const uint32_t src_tile = row_base + m * tb;
+            const uint32_t src_tile = row_base + m * zout_tb;
+#if ZT_OUT_B8
+            for (uint32_t fh = 0; fh < 2; ++fh) {
+                const uint8_t* se0 = reinterpret_cast<const uint8_t*>(src_tile + (fh * 2) * 16);
+                const uint8_t* se1 = se0 + 16;
+                const uint32_t sm0 = src_tile + 64 + (fh * 2) * 256;
+                const uint32_t sm1 = sm0 + 256;
+                uint32_t d_q = stage + (m * 32 + fh * 16) * 544;
+                for (uint32_t q = 0; q < 16; ++q, d_q += 544) {
+                    reinterpret_cast<uint8_t*>(d_q)[r] = se0[q];
+                    reinterpret_cast<uint8_t*>(d_q)[16 + r] = se1[q];
+                    const uint32_t* s0 = reinterpret_cast<const uint32_t*>(sm0 + q * 16);
+                    const uint32_t* s1 = reinterpret_cast<const uint32_t*>(sm1 + q * 16);
+                    uint32_t* d0 = reinterpret_cast<uint32_t*>(d_q + 32 + r * 16);
+                    uint32_t* d1 = reinterpret_cast<uint32_t*>(d_q + 32 + 256 + r * 16);
+                    d0[0] = s0[0]; d0[1] = s0[1]; d0[2] = s0[2]; d0[3] = s0[3];
+                    d1[0] = s1[0]; d1[1] = s1[1]; d1[2] = s1[2]; d1[3] = s1[3];
+                }
+            }
+#else
             uint32_t d_addr = stage + m * (32 * 2 * SEG) + r * ROW;
-#endif
             for (uint32_t fh = 0; fh < 2; ++fh) {
                 uint32_t s_addr = src_tile + fh * (2 * FACE);
                 for (uint32_t q = 0; q < 16; ++q, s_addr += ROW, d_addr += 2 * SEG) {
@@ -312,6 +356,8 @@ void kernel_main() {
                     d1[4] = b4; d1[5] = b5; d1[6] = b6; d1[7] = b7;
                 }
             }
+#endif
+#endif
         }
         asm volatile("" ::: "memory");
     };
