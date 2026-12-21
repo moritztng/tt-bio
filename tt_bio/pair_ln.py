@@ -48,10 +48,14 @@ STATS = [0, 0, 0]   # (pair_ln served, pair_ln_proj_hm served, declined)
 
 def _folded_wb(gamma, beta, w, kt: int, h: int):
     dev = w.device()
-    key = (dev.id(), gamma.buffer_address(), beta.buffer_address(), w.buffer_address(), kt, h)
+    from .tenstorrent import device_generation
+    gen = device_generation()
+    key = (gen, dev.id(), gamma.buffer_address(), beta.buffer_address(), w.buffer_address(), kt, h)
     pair = _FOLD_CACHE.get(key)
     if pair is not None:
         return pair
+    for k in [k for k in _FOLD_CACHE if k[0] != gen]:
+        _FOLD_CACHE.pop(k, None)
     import torch
     k = kt * TILE
     g_t = ttnn.to_torch(gamma).float().reshape(-1)[:k]

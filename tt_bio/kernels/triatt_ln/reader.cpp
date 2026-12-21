@@ -23,6 +23,9 @@
 #ifndef R_PACE
 #define R_PACE 0  // tiles per noc_async_read_barrier in plain x reads (0 = whole burst)
 #endif
+#ifndef TR_B8
+#define TR_B8 0   // triatt_ln.TR_B8: TR shuffle for bfloat8_b x (bit-exact: row k -> row q keeps face exps)
+#endif
 #ifndef HM
 #define HM 0      // triatt_ln.BIAS_HEADS: plain rows run in TR's 16-row units too (writer.cpp row_of), r0 a row of them
 #endif
@@ -104,6 +107,49 @@ void kernel_main() {
     cb_push_back(beta_cb, Kt);
 
     if (get_arg_val<uint32_t>(2)) {
+#if TR_B8
+        constexpr uint32_t EFACE = 16, EHALF = 32, MROW = 16, MFACE = 256, MHALF = 512;
+        const uint32_t MT = get_arg_val<uint32_t>(3);
+        const uint32_t stage_e = get_write_ptr(tt::CBIndex::c_3);
+        const uint32_t stage_m = stage_e + 32 * EHALF;
+        const uint32_t t_end = r0 + nrows, lim = get_local_cb_interface(x_cb).fifo_limit;
+        const uint32_t ring = get_local_cb_interface(x_cb).fifo_size;
+        for (uint32_t t = r0; t < t_end;) {
+            const uint32_t u = t >> 4, k0 = t & 15, k1 = (t_end - (t - k0) < 16) ? t_end - (t - k0) : 16, nk = k1 - k0;
+            const uint32_t half = u & 1, jt = (u >> 1) % MT, bt = (u >> 1) / MT;
+            cb_reserve_back(x_cb, nk * Kt);
+            const uint32_t dst = get_write_ptr(x_cb);
+            for (uint32_t n = 0; n < Kt; ++n) {
+                for (uint32_t q = 0; q < 32; ++q) {
+                    if constexpr (ABL_R) continue;
+                    const uint64_t src = x.get_noc_addr(((jt * 32 + q) * MT + bt) * Kt + n);
+                    noc_async_read(src + half * EHALF, stage_e + q * EHALF, EHALF);
+                    noc_async_read(src + 64 + half * MHALF, stage_m + q * MHALF, MHALF);
+                }
+                noc_async_read_barrier();
+                for (uint32_t k = k0; k < k1; ++k) {
+                    uint32_t tile = dst + ((k - k0) * Kt + n) * tb;
+                    if (tile >= lim) tile -= ring;
+                    auto* de = reinterpret_cast<uint8_t*>(tile);
+                    for (uint32_t q = 0; q < 32; ++q) {
+                        const uint32_t fq = (q >> 4) * 2, rq = q & 15;
+                        const auto* se = reinterpret_cast<const uint8_t*>(stage_e + q * EHALF);
+                        de[fq * EFACE + rq] = se[k];
+                        de[(fq + 1) * EFACE + rq] = se[EFACE + k];
+                        const auto* s0 = reinterpret_cast<const uint32_t*>(stage_m + q * MHALF + k * MROW);
+                        const auto* s1 = reinterpret_cast<const uint32_t*>(stage_m + q * MHALF + MFACE + k * MROW);
+                        auto* d0 = reinterpret_cast<uint32_t*>(tile + 64 + fq * MFACE + rq * MROW);
+                        auto* d1 = reinterpret_cast<uint32_t*>(tile + 64 + (fq + 1) * MFACE + rq * MROW);
+                        d0[0] = s0[0]; d0[1] = s0[1]; d0[2] = s0[2]; d0[3] = s0[3];
+                        d1[0] = s1[0]; d1[1] = s1[1]; d1[2] = s1[2]; d1[3] = s1[3];
+                    }
+                }
+            }
+            for (uint32_t k = 0; k < nk; ++k) cb_push_back(x_cb, Kt);
+            t += nk;
+        }
+        return;
+#else
         constexpr uint32_t ROW = 32, FACE = 16 * ROW, HALF = 2 * FACE;
         const uint32_t MT = get_arg_val<uint32_t>(3);        // row tiles per b = column tiles of z
         const uint32_t stage = get_write_ptr(tt::CBIndex::c_3);
@@ -146,6 +192,7 @@ void kernel_main() {
             t += nk;
         }
         return;
+#endif
     }
     // Row i is row tile r0 + (i + s) % nrows (runtime arg 5, triatt_ln.STAGGER), as writer.cpp row_of.
     const uint32_t s = get_arg_val<uint32_t>(5);
