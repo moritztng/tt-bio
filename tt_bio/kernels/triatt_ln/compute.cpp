@@ -79,6 +79,7 @@ struct LnCbs {
 ALWI void transpose_bias(uint32_t a_cb, uint32_t cb, uint32_t slot) {
     cb_wait_front(bias_cb, 1);
     transpose_wh_init_short(bias_cb);
+    reconfig_data_format_srca(bias_cb);
     tile_regs_acquire();
     transpose_wh_tile(bias_cb, 0, 0);
     tile_regs_commit();
@@ -240,6 +241,7 @@ ALWI void project_batch(uint32_t B, uint32_t nq, uint32_t bi) {
         cb_wait_front(bias_cb, B);
         cb_reserve_back(tt::CBIndex::c_4, B);
         transpose_wh_init_short(bias_cb);
+        reconfig_data_format_srca(bias_cb);
         pack_reconfig_data_format(tt::CBIndex::c_4);
         tile_regs_acquire();
         for (uint32_t b = 0; b < B; ++b) transpose_wh_tile(bias_cb, b, b);
