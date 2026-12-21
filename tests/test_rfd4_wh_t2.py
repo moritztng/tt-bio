@@ -8,10 +8,13 @@ from tt_bio import tenstorrent as T, trimul_tail as TT
 from tt_bio.rfd4 import trunk as R
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-NEW_LEVERS = ("t2_ln_nogb", "t2_lofi", "t2_retile_batch", "t2_sbw4")
+PROMOTED_WH = ("t2_ln_nogb", "t2_retile_batch", "t2_sbw4")
+OPT_IN_ONLY = ("t2_lofi",)
+NEW_LEVERS = PROMOTED_WH + OPT_IN_ONLY
 
 
-def test_wh_t2_levers_opt_in_and_isolated():
+def test_wh_t2_levers_isolation_and_promotion():
+    assert R.WH_T2_LEVERS == frozenset(PROMOTED_WH)
     for name in NEW_LEVERS:
         assert name in T.LEVERS
         assert name in T.UNGRADED_LEVERS
@@ -20,8 +23,53 @@ def test_wh_t2_levers_opt_in_and_isolated():
         assert name not in T.FAST_LEVERS
         assert name not in R.NORMAL_LEVERS
         assert name not in R.FAST_LEVERS
+        assert name not in R.BH_NORMAL_LEVERS
+        assert name not in R.BH_FAST_LEVERS
+    for name in PROMOTED_WH:
+        assert name in R.WH_NORMAL_LEVERS
+        assert name in R.WH_FAST_LEVERS
+    for name in OPT_IN_ONLY:
         assert name not in R.WH_NORMAL_LEVERS
         assert name not in R.WH_FAST_LEVERS
+
+
+def test_t2_wh_z8_lever_guards_bf16_z_on_wormhole(monkeypatch):
+    ttnn = pytest.importorskip("ttnn")
+
+    class _Dummy:
+        def __init__(self, dtype):
+            self.dtype = dtype
+
+    z_bfp8 = _Dummy(ttnn.bfloat8_b)
+    z_bf16 = _Dummy(ttnn.bfloat16)
+
+    monkeypatch.setattr(TT, "T2_LN_NO_GB", 0)
+    monkeypatch.setattr(T, "is_wormhole", lambda: True)
+    for name in PROMOTED_WH:
+        with T.lever_scope(frozenset({name})):
+            assert TT._t2_wh_z8_lever(name, z_bfp8) is True
+            assert TT._t2_wh_z8_lever(name, z_bf16) is False
+        with T.lever_scope(frozenset()):
+            assert TT._t2_wh_z8_lever(name, z_bfp8) is False
+            assert TT._t2_wh_z8_lever(name, z_bf16) is False
+    with T.lever_scope(frozenset({"t2_ln_nogb"})):
+        assert TT.t2_nogb_enabled(z_bfp8) is True
+        assert TT.t2_nogb_enabled(z_bf16) is False
+
+    # Blackhole is unaffected by the Wormhole bf16-z guard.
+    monkeypatch.setattr(T, "is_wormhole", lambda: False)
+    for name in PROMOTED_WH:
+        with T.lever_scope(frozenset({name})):
+            assert TT._t2_wh_z8_lever(name, z_bfp8) is True
+            assert TT._t2_wh_z8_lever(name, z_bf16) is True
+
+    # Explicit bench knobs bypass the guard.
+    monkeypatch.setattr(T, "is_wormhole", lambda: True)
+    with T.lever_scope(frozenset()):
+        assert TT._t2_wh_z8_lever("t2_retile_batch", z_bf16, forced=1) is True
+    monkeypatch.setattr(TT, "T2_LN_NO_GB", 1)
+    with T.lever_scope(frozenset()):
+        assert TT.t2_nogb_enabled(z_bf16) is True
 
 
 def test_t2_host_weights_fold_gamma_exact_fp64():

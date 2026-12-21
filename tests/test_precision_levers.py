@@ -36,7 +36,7 @@ def test_a_model_names_its_own_sets_and_the_harness_switch_still_wins(monkeypatc
         "trimul_t1_psig", "trimul_t2_psig", "trimul_t2fold", "triatt_tail_t_pipe", "dit_kv_res", "dit_kl1",
         "conf_dev_s", "triatt_k1", "ref_memo"}
     assert of3.NORMAL_LEVERS <= of3.FAST_LEVERS and of3.WH_NORMAL_LEVERS <= of3.WH_FAST_LEVERS
-    assert of3.WH_NORMAL_LEVERS ^ of3.NORMAL_LEVERS == {"trimul_bres", "trimul_t2cm"}
+    assert of3.WH_NORMAL_LEVERS ^ of3.NORMAL_LEVERS == {"trimul_bres", "trimul_t2cm", "conf_dev_s", "ref_memo"}
     # OpenFold3 adds the bf16 fused DiT in normal mode; OpenBind-0 failed its grade and keeps the fp32 DiT, fused on Wormhole.
     assert of3.NORMAL_MODEL_LEVERS["openfold3"] == {"dit_s16", "diffusion_bf16", "dit_fuse", "dit_l1"}
     assert of3.WH_NORMAL_MODEL_LEVERS["openfold3"] == of3.NORMAL_MODEL_LEVERS["openfold3"] | {"dit_kc", "dit_mask16"}
@@ -455,7 +455,10 @@ def test_mode_levers_keys_the_transition_stack_on_pair_width(monkeypatch):
                                     (base | MOL1_BH_L3 | MOL1_BH_FAST) - (MOL1_BH_L3_DROP | MOL1_BH_FAST_UNGRADED))
         if not wh:   # a lever graded in normal mode only is in the normal set and out of the fast one
             assert MOL1_BH_FAST_UNGRADED <= normal and not MOL1_BH_FAST_UNGRADED & mode_levers(mol1)
-            assert {"trimul_t1b8_near", "opm_prologue", "opm_fused_chunked"} <= mode_levers(mol1)
+            assert {"trimul_t1b8_near", "opm_prologue", "opm_fused_chunked", "relp_gather",
+                    "trimul_t1_wstream", "ws_hsplit_wmc", "triatt_tail_pg", "triatt_stream",
+                    "ws_lofi", "trimul_t1_lofi", "trimul_bres_lofi", "trimul_t2_lofi"} <= mode_levers(mol1)
+            assert "relp_gather" in normal
 
 
 def test_signed_spec_edits_the_models_own_set(monkeypatch):

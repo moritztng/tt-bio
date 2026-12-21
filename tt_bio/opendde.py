@@ -347,8 +347,13 @@ class StructuralTokenExpander(_KeyedWeights):
         # Bit-exact: to_torch preserves the bf16 bytes, the concat is along the row axis so no
         # tile padding is crossed, and from_torch re-tilizes the same values. bf16 only, for the
         # reason _host_concat gives: a bf8 or fp32 round trip through torch bf16 would not be.
+        pair_bytes = Ns * Ns * self.c_z * 2
         host_z = (z_flat.dtype == ttnn.bfloat16
-                  and Ns * Ns * self.c_z * 2 > concat_host_bytes())
+                  and pair_bytes > concat_host_bytes())
+        # Unchunk when the whole pair fits comfortably in DRAM (avoids the chunk loop and
+        # _acc_concat copy on 32 GiB BH; keeps chunking on 12 GiB WH and larger complexes).
+        if not host_z and z_flat.dtype == ttnn.bfloat16 and pair_bytes * 4 <= concat_host_bytes():
+            chunk = Ns
         dram_peak("expander enter")
         z_chunks, ab_chunks = [], []
         for start in range(0, Ns, chunk):
@@ -835,15 +840,18 @@ BH_FAST_DIT17 = frozenset({"dit_w8", "dit_act_l1", "dit_act_l1_tok", "dit_bias8"
                            "dit_cond_sh8", "dit_cond_hifi2", "dit_qkvf_h2", "dit_sdpa_rd", "dit_qsplit",
                            "dit_sig_bf16", "dit_sig_cons", "atom_adaln32", "atom_kvw", "atom_mod",
                            "atom_trans_gres"})
-# Blackhole fast BXF-DDEV2-2X stack (v3): same OPM/T1/relp/gres96 block as normal (keeps `dit_w8`
-# from BH_FAST_DIT17). Drops triatt_ln_b8/triatt_ln_b8g (BH regression), dit_lofi (S512 collapse),
-# dit_lp_w8 (bisect_fast2: systematic lddt_ca -0.021..-0.026 on 9LLG/9PCQ; removal restores +0.004/+0.002),
-# ws_lut2 (0.02 s gain), and trimul_t1_lofi/triatt_lofi (0.19 s combined on cfcb_512, 9W8A lddt_ca drop).
+# Blackhole fast BXF-DDEV2-2X stack (v3) plus graded BXF-DDEV2-25X stack (cand_bte):
+# keeps `dit_w8` from BH_FAST_DIT17, drops triatt_ln_b8/triatt_ln_b8g (BH regression), dit_lofi (S512 collapse),
+# dit_lp_w8 (systematic lddt_ca -0.021..-0.026 on 9LLG/9PCQ), ws_lut2, and triatt_lofi (9W8A lddt_ca drop).
+# S11 and S512 --fast grades (44/44 paired folds each, 0 failed/non-finite) PASS against both v3 and pre-bxf2x base:
+# S512 vs v3 DockQ +0.0080, lDDT-CA +0.0002, docking 31/44 -> 32/44; vs base DockQ -0.0400, lDDT-CA -0.0031, 33 -> 32/44.
+# S11 vs v3 DockQ +0.0010, lDDT-CA -0.0004, LRMSD -0.3015 A, 28 -> 28/44; vs base DockQ -0.0013, lDDT-CA -0.0004, 28 -> 28/44.
 BH_FAST_BXF2X = frozenset({
     "opm_prologue", "opm_fused_chunked",
     "trimul_t1b8", "trimul_t1b8_near", "trimul_t1b8_il16",
     "trimul_tail_hifi2", "trimul_t1_fgate", "trimul_t1_gwrp4",
     "relp_gather", "dit_gres_96",
+    "trimul_ln_fused", "trimul_bres_lofi", "trimul_t1_lofi", "dit_ew_f32",
 })
 BH_FAST_LEVERS = (((WH_FAST_LEVERS - WH_X8 - WH_FAST_S2 - WH_PVD_F) | WS_FAST
                   | {"ws_lofi", "trimul_bres_bh", "trimul_t1_c512", "trimul_t1_wstream"}
@@ -915,6 +923,7 @@ class OpenDDE:
         Blackhole), or `WH_FAST_LEVERS` / `BH_FAST_LEVERS` under `--fast`."""
         import tt_bio.tenstorrent as _TT
         wh = _TT.is_wormhole()
+        self._fast = bool(_TT._FAST_MODE)
         self._levers = _TT.model_levers(NORMAL_LEVERS if wh else BH_NORMAL_LEVERS,
                                         WH_FAST_LEVERS if wh else BH_FAST_LEVERS, spec=levers)
         with _TT.levers(self._levers):
@@ -1134,7 +1143,8 @@ class OpenDDE:
         z_is_dev = not isinstance(z_trunk, torch.Tensor)
         pre_dist = None
         if z_is_dev:
-            z_base = hostlane.done(P.confidence_head.z_base_from_device(s_inputs, z_trunk, NT))
+            z_base = hostlane.done(P.confidence_head.z_base_from_device(
+                s_inputs, z_trunk, NT, fp32=not self._fast))
         else:
             z_base = (P._confidence_start(s_inputs, hostlane.done(z_trunk), NT)
                       if return_confidence else None)
