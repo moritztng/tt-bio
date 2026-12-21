@@ -440,7 +440,9 @@ def pair_trans_pb(
     pb_args = None
     pb_fold = int(PB_FOLD) if pb is not None else 0
     if pb is not None:
-        if kt != 4 or z.dtype != ttnn.bfloat16:
+        if (kt != 4 or z.dtype != ttnn.bfloat16
+                or w12.dtype != ttnn.bfloat16
+                or int(ACT8 if act8 is None else act8) != 0):
             STATS[2] += 1
             return None
         if len(pb) == 2:
