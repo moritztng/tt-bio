@@ -324,14 +324,24 @@ class OF3ConfidenceHead:
         edge, or exactly on an edge, where both strict comparisons fail): the bins tile the line,
         so a one-hot row times a weight is the weight row this index picks."""
         x = repr_x_pred.to(self._dtype)
+        d = None
         if x.dim() == 2 and x.dtype == torch.float32:
-            d2 = torch.cdist(x.unsqueeze(0), x.unsqueeze(0),
-                             compute_mode="donot_use_mm_for_euclid_dist").squeeze(0).square()
+            d = torch.cdist(x.unsqueeze(0), x.unsqueeze(0),
+                            compute_mode="donot_use_mm_for_euclid_dist").squeeze(0)
+            d2 = d.square()
         else:
             d2 = torch.sum((x[..., None, :] - x[..., None, :, :]) ** 2, dim=-1)    # [N, N]
         lo, up = self._squared_bins.to(d2.dtype), self._upper.to(d2.dtype)
         if onehot:
             return ((d2[..., None] > lo) & (d2[..., None] < up)).to(self._dtype)
+        if d is not None:
+            # Bins are uniform float32 linspace(_MIN_BIN, _MAX_BIN, _NO_BIN) with exact step 1.25.
+            step = (_MAX_BIN - _MIN_BIN) / (_NO_BIN - 1)
+            kc = (((d - _MIN_BIN) / step).ceil().to(torch.int64) - 1).clamp(0, _NO_BIN - 1)
+            kc = torch.where(d2 <= lo[kc], (kc - 1).clamp(min=0), kc)
+            kc = torch.where(d2 >= up[kc], (kc + 1).clamp(max=_NO_BIN - 1), kc)
+            ok = (d2 > lo[kc]) & (d2 < up[kc])
+            return torch.where(ok, kc, torch.full_like(kc, _NO_BIN))
         k = torch.searchsorted(lo, d2.contiguous(), right=False) - 1              # lo[k] < d2 <= lo[k+1]
         ok = (k >= 0) & (d2 < up[k.clamp(min=0)])
         return torch.where(ok, k, torch.full_like(k, _NO_BIN))
