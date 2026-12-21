@@ -412,7 +412,7 @@ class AdaLN(Module):
                                   fast=l1_tok or (lever("dit_act_l1_tok") and not is_wormhole()),
                                   g1_fast=lever("ef2_adaln_g1_fast"),
                                   fast_sig=lever("ef2_adaln_fsig"),
-                                  rfid_lofi=lever("ef2_adaln_lofi") and not is_wormhole())
+                                  rfid_lofi=lever("ef2_adaln_lofi"))
             if out is not None:
                 return out
         ck = self.compute_kernel_config
@@ -885,8 +885,9 @@ class DiffusionTransformerModel(Module):
         window multiplies it into the residual in one op."""
         gres = lever("dit_gres")
         sc_cons = lever("dit_sig_cons") and lever("adaln_at") and not lever("ef2_sc_in_hoist")
-        g_cons = (lever("dit_sig_cons") and gres and lever("dit_gres_96") and lever("dit_gres_n3")
-                  and not lever("ef2_g_in_hoist") and not is_wormhole() and int(a.shape[-2]) == 512)
+        g_cons = (lever("dit_sig_cons") and gres and not lever("ef2_g_in_hoist") and int(a.shape[-2]) == 512
+                  and ((is_wormhole() and lever("dit_gres_64"))
+                       or (not is_wormhole() and lever("dit_gres_96") and lever("dit_gres_n3"))))
         sc, sh, g = self._shoist(s, sc_cons=sc_cons, g_cons=g_cons)
         W = lambda t, j: _ColWin(t, j * 768, 768)  # noqa: E731
         Ws = (lambda t, j: _SigColWin(t, j * 768, 768)) if sc_cons else W  # noqa: E731
@@ -1308,7 +1309,7 @@ class SWAWindow:
         # mask with the scores (OpenFold3 _superset does the same)
         bias = win.clamp(min=-1e4) * head_dim ** 0.5
         _bt = bias.unsqueeze(0).expand(heads, nb, nq, W).reshape(1, heads * nb, nq, W).contiguous()
-        if lever("ef2_swa_bias_b8") and not is_wormhole():
+        if lever("ef2_swa_bias_b8"):
             self.bias = ttnn.from_torch(_bt.float(), dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, device=device)
         else:
             self.bias = upload(_bt)
@@ -1341,7 +1342,7 @@ class SWAWindow:
         qb = ttnn.reshape(q, (1, H * nb, nq, dh))
         o = ttnn.allocate_tensor_on_device(ttnn.Shape([1, H * nb, nq, dh]), q.dtype, ttnn.TILE_LAYOUT,
                                            q.device(), memory_config or ttnn.DRAM_MEMORY_CONFIG)
-        fid = ttnn.MathFidelity.LoFi if (lever("ef2_swa_lofi") and lofi_allowed() and not is_wormhole()) else ttnn.MathFidelity.HiFi2
+        fid = ttnn.MathFidelity.LoFi if (lever("ef2_swa_lofi") and lofi_allowed()) else ttnn.MathFidelity.HiFi2
         SG.sdpa(q.device(), qb, kf, vf, bias, o, nq, self.W, tuple(_T.COMPUTE_GRID_MAIN),
                 (fid, True, False, False), scale, kv_window=(nb, self.W))
         o = ttnn.reshape(o, (B, H // B, NP, dh))
