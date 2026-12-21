@@ -62,7 +62,7 @@ def _extract_job_info(store, run_id: str) -> dict[str, dict[str, Any]]:
         outs = json.loads(r["outputs_json"]) if r["outputs_json"] else {}
         cif_sha = None
         for k, v in outs.items():
-            if k.endswith(".cif") and isinstance(v, str):
+            if k.endswith((".cif", ".mmcif")) and isinstance(v, str):
                 cif_sha = hashlib.sha256(base64.b64decode(v)).hexdigest()
                 break
         if cif_sha is None and res.get("cif_sha256"):
@@ -151,6 +151,7 @@ def main() -> int:
     ap.add_argument("--steps", type=int, default=None)
     ap.add_argument("--error-iso", action="store_true")
     ap.add_argument("--skip-b1", action="store_true")
+    ap.add_argument("--skip-warm-batch", action="store_true")
     ap.add_argument("--out", type=Path, required=True)
     args = ap.parse_args()
 
@@ -285,28 +286,37 @@ def main() -> int:
             }
             print(f"[b1] {args.model} size={args.size} B=1x{args.batch} wall={b1_s:.3f}s ({b1_s/args.batch:.3f}s/job) ok={result['b1']['all_ok']}", flush=True)
 
-        # 3. Burst batched.
+        # 3. Burst batched (optional warmup round so JIT compile for B=N is excluded from timing).
         os.environ["TT_BIO_WORKER_BATCH"] = "1"
-        _create_run(srv.store, "batched", cfg, jobs, tmp)
         lease_bs = W.worker_lease_batch_size(
             state.model_id, cfg, state.model, accelerator=state.accelerator
         )
-        t0 = time.monotonic()
-        leased_sizes = []
-        done = 0
-        while done < args.batch:
-            lease = client.lease(winfo, batch_size=lease_bs)
-            if not lease["jobs"]:
-                break
-            leased_sizes.append(len(lease["jobs"]))
-            if len(lease["jobs"]) > 1:
-                W._execute_leased_batch(state, lease["jobs"], cfg, "batched", client, "whx-w0", wmeta, time.time())
-            else:
-                settle = W._execute_job(state, lease["jobs"][0], cfg, "batched", client, "whx-w0", wmeta, time.time())
-                settle()
-            done += len(lease["jobs"])
-        bn_s = time.monotonic() - t0
-        bn_jobs = _extract_job_info(srv.store, "batched")
+
+        def _run_burst(run_name: str):
+            _create_run(srv.store, run_name, cfg, jobs, tmp)
+            t_start = time.monotonic()
+            sizes: list[int] = []
+            n_done = 0
+            while n_done < args.batch:
+                lease = client.lease(winfo, batch_size=lease_bs)
+                if not lease["jobs"]:
+                    break
+                sizes.append(len(lease["jobs"]))
+                if len(lease["jobs"]) > 1:
+                    W._execute_leased_batch(state, lease["jobs"], cfg, run_name, client, "whx-w0", wmeta, time.time())
+                else:
+                    settle = W._execute_job(state, lease["jobs"][0], cfg, run_name, client, "whx-w0", wmeta, time.time())
+                    settle()
+                n_done += len(lease["jobs"])
+            return time.monotonic() - t_start, sizes, _extract_job_info(srv.store, run_name)
+
+        if not args.skip_warm_batch:
+            bw_s, bw_sizes, _bw_jobs = _run_burst("batched_warm")
+            result["batched_cold_s"] = round(bw_s, 3)
+            result["batched_cold_leased"] = bw_sizes
+            print(f"[batched_warm] {args.model} size={args.size} leased={bw_sizes} {bw_s:.3f}s", flush=True)
+
+        bn_s, leased_sizes, bn_jobs = _run_burst("batched")
         result["batched"] = {
             "wall_s": round(bn_s, 3),
             "per_job_s": round(bn_s / args.batch, 3),
