@@ -162,3 +162,42 @@ def test_compute_and_reader_kernel_invariants():
     assert "noc_async_read_barrier();" in reader
     assert "#if !T2_LN_NO_GB" in reader
     assert "weight_mcast::send<7>(addr, bytes, 1);" in reader
+
+
+def test_t2_sig_lut2_opt_in_wh_t2_only_and_amod_guard(monkeypatch):
+    assert "t2_sig_lut2" in T.LEVERS
+    assert "t2_sig_lut2" in T.UNGRADED_LEVERS
+    assert "t2_sig_lut2" in R.TRAIN_DROPS
+    for s in (T.NORMAL_LEVERS, T.FAST_LEVERS, R.NORMAL_LEVERS, R.FAST_LEVERS,
+              R.WH_NORMAL_LEVERS, R.WH_FAST_LEVERS, R.BH_NORMAL_LEVERS, R.BH_FAST_LEVERS):
+        assert "t2_sig_lut2" not in s
+
+    monkeypatch.setattr(TT, "SIGPOLY_OV", None)
+    monkeypatch.setattr(TT, "SIGPOLY", True)
+    monkeypatch.setattr(T, "is_wormhole", lambda: True)
+    with T.lever_scope(frozenset({"trimul_sig6", "trimul_sig_lut2"})):
+        assert TT._sigpoly(True, t2=False) == 2
+        assert TT._sigpoly(True, t2=True) == 2
+    with T.lever_scope(frozenset({"trimul_sig6", "t2_sig_lut2"})):
+        assert TT._sigpoly(True, t2=False) == 2
+        assert TT._sigpoly(False, t2=True) == 2
+        assert TT._sigpoly(True, t2=True) == 3
+
+        ttnn = pytest.importorskip("ttnn")
+
+        class _Dummy:
+            def __init__(self, dtype):
+                self.dtype = dtype
+
+        assert TT._sigpoly(True, t2=True, resid=_Dummy(ttnn.bfloat8_b)) == 3
+        assert TT._sigpoly(True, t2=True, resid=_Dummy(ttnn.bfloat8_b), retile=True) == 3
+        assert TT._sigpoly(True, t2=True, resid=_Dummy(ttnn.bfloat8_b), retile=False) == 2
+        assert TT._sigpoly(True, t2=True, resid=_Dummy(ttnn.bfloat16)) == 2
+        monkeypatch.setattr(T, "is_wormhole", lambda: False)
+        assert TT._sigpoly(True, t2=True, resid=_Dummy(ttnn.bfloat16)) == 2
+
+    lut2 = (ROOT / "tt_bio/kernels/trimul_gin_moved/sigmoid_lut2.hpp").read_text()
+    assert "SIG_LUT2_AMOD = ADDR_MOD_3" in lut2
+    assert "math::set_addr_mod_base()" in lut2
+    assert "math::clear_addr_mod_base()" in lut2
+    assert "ADDR_MOD_7," not in lut2
