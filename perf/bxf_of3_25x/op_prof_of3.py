@@ -137,7 +137,7 @@ def main():
     active[0] = False
 
     # 3. Direct synced micro-timing of ONE _DiTBlock._call_fused on real [B, 512, 768] tensors
-    dit_dt = model.sampler.dm.diffusion_transformer
+    dit_dt = model.sampler.dm.dit
     dit_blk = dit_dt.blocks[0]
     a = ttnn.zeros((B, 512, 768), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev)
     s = ttnn.zeros((1, 512, 384), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev)
