@@ -132,7 +132,7 @@ def _cb_bytes(kt: int, nw: int, mb: int, hm: int, rb: int, wb: int) -> int:
 def _check_common(x, gamma, beta, max_kt=8) -> bool:
     if ops.taping():
         return False
-    if x.dtype != ttnn.bfloat16 or x.layout != ttnn.TILE_LAYOUT:
+    if x.dtype not in (ttnn.bfloat16, ttnn.bfloat8_b) or x.layout != ttnn.TILE_LAYOUT:
         return False
     if gamma.dtype != ttnn.bfloat16 or gamma.layout != ttnn.TILE_LAYOUT:
         return False
@@ -238,7 +238,7 @@ def _build(x, w, gamma, beta, out, grid, ckc, eps, kt, nw, mt, hm, mb, bblk, rb,
 
     cbs = [
         _cb(2, core_grid, max(2 * wb, mb + wb) * out_tiles),
-        _cb(7, core_grid, max(2 * rb, mb + rb) * kt),
+        _cb(7, core_grid, max(2 * rb, mb + rb) * kt, x.dtype),
         _cb(8, core_grid, kt),
         _cb(9, core_grid, kt),
         _cb(10, core_grid, 1),
@@ -278,6 +278,7 @@ def _launch(x, w, gamma, beta, out, grid, ckc, eps, kt, nw, mt, hm):
         str(out.memory_config().buffer_type),
         tuple(int(d) for d in x.padded_shape),
         tuple(int(d) for d in out.padded_shape),
+        x.dtype,
         kt, nw, mt, hm, hm_fold, tuple(grid),
         tuple(str(a) for a in ckc),
         float(eps), mb, bblk, rb, wb, r_pace, mcast, STAGGER, HM_SPLIT, u_stride,
