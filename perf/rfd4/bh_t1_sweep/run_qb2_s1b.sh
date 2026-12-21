@@ -14,7 +14,7 @@ rm -f "$EXITF"
 mkdir -p "$(dirname "$OUT")"
 
 # Wait until our booking on CARD is active and /dev/tenstorrent/$CARD has no open holders.
-for ((i = 0; i < 180; i++)); do
+for ((i = 0; i < 480; i++)); do
     NOW=$(date +%s)
     # Try to pull forward if the slot ahead ended early.
     WIN=$(python3 "$BOOK" add "$OWNER" "$CARD" 1200 --note "rfn-bh-t1-sweep stage1b fast screen in+out+post_abl" 2>/dev/null || true)
