@@ -2072,6 +2072,11 @@ BH_T2_V2_LEVERS = frozenset({"t2_pk_all", "t2_pk_in2", "t2_z8_fpu"})
 #: gate). Stage 4 ABBA `@1350`: `512 b4 +2.81%`, `256 b32 +3.14%`, `128 b128 +2.72%`; `n=64` binder grade PASS.
 #: Stays in `TRAIN_DROPS` and off Wormhole / arch-neutral sets.
 BH_T1_OR_LEVERS = frozenset({"trimul_t1_or"})
+#: Blackhole T1 v3 promotion (rfn-bh-t1-v3 / rfn-bh-t1-v3-promote, D-rfn-388, state/rfn/BH-T1-V3.md):
+#: `trimul_t1_v3` adds `r4q2c2` (`ln_rfid=4, ln_qfid=2, ln_cfid=2`) and T1OR `wr_mode=2, zo_op=1` on top of
+#: `trimul_t1_lut2z_c4`. `grade128 n=64` PASS 5/5 whole and chain B; ABBA `@1350`: `512 b4 +1.66%`,
+#: `256 b32 +1.18%`, `128 b128 +0.83%`. Stays in `TRAIN_DROPS`, `UNGRADED_LEVERS`, and off Wormhole / arch-neutral sets.
+BH_T1_V3_LEVERS = frozenset({"trimul_t1_v3"})
 #: Blackhole token-track W8/bfp8/LoFi promotion (rfn-bh-tok-w8 / rfn-bh-tok-w8-promote, D-rfn-355,
 #: state/rfn/BH-TOK-W8.md): `tok_mmgate_lofi_b8`, `tok_mmgres_bh_opt`, `tok_qkvg_bh_opt`, `tok_adaln_b8`.
 #: `128 b128 l64` 3-pair ABBA `+2.05%` raw / `+1.70% @1350`, `n=64` & `n=128` binder grades PASS.
@@ -2087,6 +2092,7 @@ BH_NORMAL_LEVERS = (
     | BH_T2_LEVERS
     | BH_T2_V2_LEVERS
     | BH_T1_OR_LEVERS
+    | BH_T1_V3_LEVERS
     | BH_BRES_DRAM_LEVERS
     | BH_TOK_W8_LEVERS
 )
@@ -2227,7 +2233,7 @@ RECYCLE_SERVE = ""
 TRAIN_DROPS = frozenset({"dit_sigf32", "pair_bf16z", "tok_recycle_mm", "tok_w8", "transition_b8",
                          "pair_block_fast", "pair_block_lofi", "pair_block_lofi_h2",
                          "trimul_t1_lofi", "t1_ln_nogb", "trimul_t1_xn8",
-                         "trimul_t1_wpair", "trimul_t1_gwrp4", "trimul_t1_lut2z_c4", "trimul_t1_or", "t1_lut2z_ns", "trimul_bres_bh_dram", "trimul_bres_wh_dram", "rfd4_pair_init",
+                         "trimul_t1_wpair", "trimul_t1_gwrp4", "trimul_t1_lut2z_c4", "trimul_t1_v3", "trimul_t1_or", "t1_lut2z_ns", "trimul_bres_bh_dram", "trimul_bres_wh_dram", "rfd4_pair_init",
                          "trimul_t2pk", "trimul_t2_psig", "trimul_ln_fused", "trimul_t1b8_near",
                          "t2_ln_nogb", "t2_lofi", "t2_retile_batch", "t2_sbw4", "t2_pk_mb4", "t2_rt_alias", "t2_pk_in1", "t2_pk_in2", "t2_z8_fpu", "t2_pk_all", "t2_sig_lut2", "t2_wh_h3_m4",
                          "tok_rms_adaln_packed", "tok_min_mm_f16", "tok_mm2d",

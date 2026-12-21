@@ -1155,8 +1155,8 @@ class OpenFold3(Module):
                 for sample in samples
             ]
             if "z_ij_d" in shared:
-                li_d, lj_d, tables_d = shared["z_ij_d"]
-                for t in (li_d, lj_d, *tables_d):
+                li_d, lj_d, _tables_d = shared["z_ij_d"]
+                for t in (li_d, lj_d):
                     ttnn.deallocate(t)
             best_index = max(range(len(samples)), key=lambda i: confidence[i]["ranking_score"])
             dram_peak(f"confidence done [samples={len(samples)}]")
