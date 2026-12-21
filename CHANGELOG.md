@@ -20,6 +20,20 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
   unique/arm; grade-arm `12.6550 -> 12.2143 s/design`). ([details](docs/tuning-flags.md#tt_bio_levers)).
 
 ### Added
+- **Opt-in Blackhole `trimul_t2pk` levers for RFD4 (`t2_pk_mb4`, `t2_rt_alias`, `t2_pk_in1`) and default CB-order fix**
+  (off by default, listed in `LEVERS`, `UNGRADED_LEVERS`, and `TRAIN_DROPS`; zero default lever-set diffs).
+  `t2_pk_mb4` allows `Mb=4` when the default block has `Mb < 4`, `t2_rt_alias` aliases T2PK retile scratch `c_28`
+  onto `c_16` and drops unused `c_13` (`cb_var`) when `ln_batch && (ln_fused & 1) && !stats`, and `t2_pk_in1`
+  forces `pk_in=1`, shrinking `512 b4` `Mb=4, pk_in=1, ln_batch=True` to `1,271,808 B` inside the `0.91` BH L1
+  gate (`1,330,201 B`). `tt_bio/trimul_tail.py` also restores the pre-`95bda69c9c` circular-buffer ordering
+  (`c_8, c_9, c_13` in place) when `not no_gb`, `not drop_var`, and `not rt_alias`, fixing a deterministic
+  `128 b1/b16` collapse seen in `v4` on `qb2:2` when `no_gb=False` (restoring `grade128_base_1000` digest
+  `5fb23f439b96` bit-exact with `BH-PAIR-WS`). On `qb2:2` (`512 b4`), `t2pk` drops from `5.2688` to `4.9689 ms`
+  (`-5.69%`, `m4_pk1_lnb1_alias`), 3-pair ABBA drops `design_s` from `50.216` to `49.027 s` (`+2.37%` raw,
+  `+2.56% @1350`, clean pairs `p2+p3` `+1.65%`), and official `grade128` `n=64`/arm binder grade passes whole
+  complex (Rg KS `p=0.9409`, `-0.0031 A`, CA RMSD `0.019 A` vs `1.695 A` floor, `64/64` under) and chain B
+  (Rg KS `p=0.9440`, `+0.0006 A`, CA RMSD `0.026 A` vs `0.339 A` floor, `64/64` under; `516/516` CIFs finite).
+  ([details](docs/tuning-flags.md#tt_bio_levers)).
 - **Opt-in Wormhole `trimul_t2pk` levers for RFD4** (`TT_BIO_LEVERS=+t2_ln_nogb,+t2_retile_batch,+t2_sbw4`, plus
   `+t2_lofi`; all four off by default and listed in `TRAIN_DROPS`). `t2_ln_nogb` folds zero-bias `norm_out.weight`
   into `p_out.weight` in float64 on the host and drops `cb_gamma`/`cb_beta` (`32,768 B/core`) and Phase 4
