@@ -20,6 +20,7 @@ PART="${PART:-p300c-dev}"
 BOOK_PY="/home/ttuser/spd/feed/book.py"
 
 mkdir -p "$OUT"
+rm -f "$OUT/ALL_DONE"
 export PATH="$HOME/.local/bin:/home/ttuser/.tenstorrent-venv/bin:/home/ttuser/tt-bio-dev/env/bin:$PATH"
 export TT_VISIBLE_DEVICES="$CARD"
 export TT_BIO_LEASE_CARDS="$CARD"
@@ -178,34 +179,37 @@ C512=(--spec "$INP/pdl1-512.yaml" --batch 4 --lane-width 4 --batches 1 --max-att
 C128=(--spec "$INP/pdl1-128.yaml" --batch 128 --lane-width 64 --batches 1 --max-attempts 2 --seed 1000 --heads-on-card)
 
 # Stage 2: First 2 pairs on all three shapes (guarantees clean 2v2 across all G2 shapes)
-run_fair abba256_a1 220 base "$BASE_BH"  "${C256[@]}"
-run_fair abba256_b1 220 cand "$CAND_256" "${C256[@]}"
-run_fair abba256_b2 220 cand "$CAND_256" "${C256[@]}"
-run_fair abba256_a2 220 base "$BASE_BH"  "${C256[@]}"
+run_fair abba256_a1 280 base "$BASE_BH"  "${C256[@]}"
+run_fair abba256_b1 280 cand "$CAND_256" "${C256[@]}"
+run_fair abba256_b2 280 cand "$CAND_256" "${C256[@]}"
+run_fair abba256_a2 280 base "$BASE_BH"  "${C256[@]}"
 
 run_fair abba512_a1 180 base "$BASE_BH"  "${C512[@]}"
 run_fair abba512_b1 180 cand "$CAND_512" "${C512[@]}"
 run_fair abba512_b2 180 cand "$CAND_512" "${C512[@]}"
 run_fair abba512_a2 180 base "$BASE_BH"  "${C512[@]}"
 
-run_fair abba128_a1 240 base "$BASE_BH"  "${C128[@]}"
-run_fair abba128_b1 240 cand "$CAND_128" "${C128[@]}"
-run_fair abba128_b2 240 cand "$CAND_128" "${C128[@]}"
-run_fair abba128_a2 240 base "$BASE_BH"  "${C128[@]}"
+run_fair abba128_a1 320 base "$BASE_BH"  "${C128[@]}"
+run_fair abba128_b1 320 cand "$CAND_128" "${C128[@]}"
+run_fair abba128_b2 320 cand "$CAND_128" "${C128[@]}"
+run_fair abba128_a2 320 base "$BASE_BH"  "${C128[@]}"
 
-# Stage 3: 3rd pair on 256 b32 and 512 b4
-run_fair abba256_a3 220 base "$BASE_BH"  "${C256[@]}"
-run_fair abba256_b3 220 cand "$CAND_256" "${C256[@]}"
+# Stage 3: Official grade128 n=64/arm (directly exercises t2_z8_fpu on 128 b16 plain T2)
+CG128=(--spec "$INP/pdl1-128.yaml" --batch 16 --lane-width 16 --batches 1 --max-attempts 2 --heads-on-card)
+for s in 1000 1010 1100 1110; do
+  run_fair "grade128/a-$s" 130 base "$BASE_BH"  "${CG128[@]}" --seed "$s"
+  run_fair "grade128/b-$s" 130 cand "$CAND_512" "${CG128[@]}" --seed "$s"
+done
+
+# Stage 4: 3rd pair on 256 b32, 512 b4, and 128 b128
+run_fair abba256_a3 280 base "$BASE_BH"  "${C256[@]}"
+run_fair abba256_b3 280 cand "$CAND_256" "${C256[@]}"
 
 run_fair abba512_a3 180 base "$BASE_BH"  "${C512[@]}"
 run_fair abba512_b3 180 cand "$CAND_512" "${C512[@]}"
 
-# Stage 4: Official grade128 n=64/arm (directly exercises t2_z8_fpu on 128 b16 plain T2)
-CG128=(--spec "$INP/pdl1-128.yaml" --batch 16 --lane-width 16 --batches 1 --max-attempts 2 --heads-on-card)
-for s in 1000 1010 1100 1110; do
-  run_fair "grade128/a-$s" 140 base "$BASE_BH"  "${CG128[@]}" --seed "$s"
-  run_fair "grade128/b-$s" 140 cand "$CAND_512" "${CG128[@]}" --seed "$s"
-done
+run_fair abba128_a3 320 base "$BASE_BH"  "${C128[@]}"
+run_fair abba128_b3 320 cand "$CAND_128" "${C128[@]}"
 
 # Stage 5: CIF finiteness + ABBA summary
 "$PY" - "$OUT" <<'PY' | tee "$OUT/summary.txt"
@@ -223,7 +227,7 @@ def read_warm(p):
 for sh, prefix, legs in (
     ("256 b32",  "abba256", ("a1", "b1", "b2", "a2", "a3", "b3")),
     ("512 b4",   "abba512", ("a1", "b1", "b2", "a2", "a3", "b3")),
-    ("128 b128", "abba128", ("a1", "b1", "b2", "a2")),
+    ("128 b128", "abba128", ("a1", "b1", "b2", "a2", "a3", "b3")),
 ):
     a = [r for x in legs if x.startswith("a") for r in read_warm(f"{prefix}_{x}")]
     b = [r for x in legs if x.startswith("b") for r in read_warm(f"{prefix}_{x}")]
