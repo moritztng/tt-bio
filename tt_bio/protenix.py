@@ -475,8 +475,16 @@ MOL1_DIT_BH = frozenset({"dit_shoist", "atom_mm16", "adaln_mod"})
 # Full-fold normal ABBA (.33, 160 W, AICLK 1325-1350 MHz): 9TH6_512 55.242 -> 52.528 s (1.0517x, +2.714 s),
 # 28VJ_512 49.320 -> 48.024 s (1.0270x, +1.296 s). Both opm_prologue and opm_fused_chunked also passed their
 # two-set --fast grades and are armed on --fast; Boltz-2's resident opm_fused remains untouched.
+# relp_gather joined MOL1_BH_L3 (normal + --fast) after passing 4 paired grades on Galaxy .33 (ttnn 0.68.0,
+# _ttnn.so md5 1038d032, kernel_ierisc.ld:88 24*1024; 44 paired folds/set, seed 101 + 3 warm, 160 W):
+# S11 normal PASS (DockQ +0.0025 [-0.0034, +0.0098], CA-lDDT +0.0003, TM +0.0009, pLDDT -0.0001, docking 32/44,
+# pose 0.434 A vs 0.877 A floor, reproducible 0.045 A); S512 normal PASS (DockQ +0.0057 [-0.0015, +0.0142],
+# CA-lDDT -0.0002, docking 32/44, pose 0.527 A vs 1.497 A floor, reproducible 0.063 A); S11 --fast PASS
+# (DockQ -0.0026 [-0.0089, +0.0035], CA-lDDT +0.0005, pLDDT +0.0001, docking 32/44, pose 0.721 A vs 0.898 A floor,
+# reproducible 0.128 A); S512 --fast PASS (DockQ +0.0233 [+0.0025, +0.0573], CA-lDDT +0.0015, pLDDT +0.0003,
+# docking 31/44 -> 32/44, pose 0.512 A vs 1.681 A floor).
 # Evidence: state/bxf/MOL1.md, state/bxf/VERDICT-mol1.md, state/bxf/OPMPROLOGUE.md, state/bxf/OPMGRADE.md,
-# state/bxf/OPMGRADE-FAST.md, state/bxf/MOL1-FAST-OPM.md.
+# state/bxf/OPMGRADE-FAST.md, state/bxf/MOL1-FAST-OPM.md, state/bxf/MOL1-SEAM-DIT.md.
 MOL1_BH_L3 = frozenset({
     "triatt_sdpa_tail", "triatt_tail_zt", "triatt_pack_grid", "triatt_tail_t_pipe", "pair_x8t", "ws_lut2",
     "ws_hsplit", "ws_ln", "ws_ln_resid", "pair_ln", "pair_ln_hm", "apb_qkvg", "apb_sdpa", "apb_qkvf", "apb_cat",
@@ -484,7 +492,7 @@ MOL1_BH_L3 = frozenset({
     "trimul_t1b8", "trimul_t2_psig", "trimul_bres_bh", "dit_mask_mcast", "dit_kv_res", "dit_q128", "dit_rec_k",
     "dit_step_mm", "dit_gres", "dit_mmgate", "dit_lean", "dit_hifi2", "dit_adaln_m5", "dit_mask_bf16", "adaln32",
     "atom_frame", "atom_adaln32", "atom_ws", "atom_kvcat", "atom_gres", "small_mm", "pz_rows_dev", "dit_shoist_mm",
-    "dit_ew_f32", "trimul_t1b8_near", "opm_prologue", "opm_fused_chunked"})
+    "dit_ew_f32", "trimul_t1b8_near", "opm_prologue", "opm_fused_chunked", "relp_gather"})
 # trimul_t2cm leaves normal mode with this stack: the T2 tail levers supersede it.
 MOL1_BH_L3_DROP = frozenset({"trimul_t2cm"})
 # Graded in NORMAL mode only, so they come off --fast until they carry a --fast grade of their own.
