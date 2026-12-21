@@ -2284,9 +2284,12 @@ _WH_FAST_EXTRA = (
     # w51/w52 dit5 (fast-bar PASS on ef2f_full 44/44 and esmf_full 44/44, 0 non-finite):
     # +dit_w8+dit_hifi2+dit_mask8+dit_qkvf_h2+ef2_coda2_b8 (990-1000 MHz on .103: ef2f 512 8.846->8.684 s -1.82%,
     # esmf 512 14.667->14.570 s -0.66%, ef2f 1280 54.008->53.748 s -0.48%).
+    # w53/w54/w55 ws_lut2 (1000 MHz on .103: ef2f 512 8.824->8.403 s -4.77%, esmf 512 14.588->13.983 s -4.15%,
+    # ef2f 1280 53.948->51.971 s -3.66%; 4/4 fast-bar PASS, 11 complexes x 4 seeds = 44 paired folds each,
+    # 0 non-finite; failed norm_esmf_full so stays --fast only).
     "+ws_ln_t1l1+t2_sbw4+trimul_t2_wmc+trimul_sig6"
     "+ef2_atom_qknorm_rope+ef2_atom_out_res+ef2_atom_ffn_fused+ef2_atom_l1+ef2_cond_pair_ws+ef2_disto_lane"
-    "+dit_w8+dit_hifi2+dit_mask8+dit_qkvf_h2+ef2_coda2_b8"
+    "+dit_w8+dit_hifi2+dit_mask8+dit_qkvf_h2+ef2_coda2_b8+ws_lut2"
 )
 # lm_sdpa_stock keeps the LM's stock SDPA over the full mask on both arches (esmc._key_lens, shsdpa elsewhere);
 # lm_ln_stock its ttnn.layer_norm where ESMC runs ln_split (esmc._ln).
