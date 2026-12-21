@@ -3012,7 +3012,15 @@ class StructureHead(TorchWrapper):
         if multiplicity > 1:
             rep = lambda v: (ttnn.repeat(v, [multiplicity] + [1] * (len(v.shape) - 1))
                              if isinstance(v, ttnn.Tensor) else v)
-            dmm._ctx = {k: (v if k == "scatter_starts" else rep(v)) for k, v in self._base.items()}
+            # sparse_bmm broadcasts W_B=1 against B>1 using the B=1 scatter_starts table;
+            # repeating scatter_m without repeating scatter_starts causes reader.cpp to read
+            # starts[b*MT + m] out of bounds on samples b >= 1.
+            keep_b1 = {"scatter_starts"}
+            if (lever("ef2_atom_sparse_bmm")
+                    and self._base.get("scatter_starts") is not None
+                    and self._base.get("scatter_kspan", 0) > 0):
+                keep_b1.add("scatter_m")
+            dmm._ctx = {k: (v if k in keep_b1 else rep(v)) for k, v in self._base.items()}
             ref_mask = ref_mask.repeat(multiplicity, 1)
 
         def denoise(x_noisy, t_hat):
