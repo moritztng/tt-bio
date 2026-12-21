@@ -207,7 +207,9 @@ class AtomPairUpdate(Module):
     def _lin(self, x, w, activation=None):
         import os as _os
         cg = (None if (_os.environ.get("TT_BIO_OF3_AUTO_CG") == "1"
-                       and len(x.shape) == 3 and int(x.shape[1]) > 1024 and int(x.shape[-1]) == 128)
+                       and len(x.shape) == 3 and int(x.shape[1]) > 1024
+                       and (int(x.shape[-1]) in (256, 512)
+                            or (int(x.shape[-1]) == 128 and int(w.shape[-1]) >= 512)))
               else CORE_GRID_MAIN)
         return ops.linear(x, w, activation=activation,
                           compute_kernel_config=self.compute_kernel_config,
@@ -332,7 +334,9 @@ class OF3DiffusionModule(Module):
     def _lin(self, x, w, activation=None):
         import os as _os
         cg = (None if (_os.environ.get("TT_BIO_OF3_AUTO_CG") == "1"
-                       and len(x.shape) == 3 and int(x.shape[1]) > 1024 and int(x.shape[-1]) == 128)
+                       and len(x.shape) == 3 and int(x.shape[1]) > 1024
+                       and (int(x.shape[-1]) in (256, 512)
+                            or (int(x.shape[-1]) == 128 and int(w.shape[-1]) >= 512)))
               else CORE_GRID_MAIN)
         return ops.linear(x, w, activation=activation,
                           compute_kernel_config=self.compute_kernel_config,

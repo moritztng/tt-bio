@@ -23,6 +23,7 @@ void kernel_main() {
     constexpr auto st_args = TensorAccessorArgs<x_args.next_compile_time_args_offset()>();
     constexpr uint32_t G = st_args.next_compile_time_args_offset();
     constexpr uint32_t COMPACT = get_compile_time_arg_val(G);
+    constexpr uint32_t COMPACT_W = get_compile_time_arg_val(G + 8);
 
     const uint32_t w_addr = get_common_arg_val<uint32_t>(0);
     const uint32_t x_addr = get_common_arg_val<uint32_t>(1);
@@ -54,7 +55,7 @@ void kernel_main() {
     for (uint32_t u = 0; u < slice.num; ++u) {
         const uint32_t bm_w = (W_B == 1) ? m : bm;
         const uint32_t k0 = starts[bm_w];
-        const uint32_t w_base = bm_w * KT + k0;
+        const uint32_t w_base = COMPACT_W ? (bm_w * k_span) : (bm_w * KT + k0);
         const uint32_t x_base = (b * KT + k0) * NT + n_blk * NB;
 
         for (uint32_t k = 0; k < k_span; k += K_CHUNK) {

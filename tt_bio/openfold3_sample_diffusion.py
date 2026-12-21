@@ -727,12 +727,17 @@ class OF3SampleDiffusion:
         use_sparse = (not _T.is_wormhole() and act == ttnn.bfloat16 and _T.lever("dit_sparse_a2t"))
         sp_buf_host = None
         sp_kspan = 0
+        mean_upload = mean_stacked
+        _compact_mean = (os.environ.get("TT_BIO_OF3_COMPACT_MEAN") == "1"
+                         or os.environ.get("TT_BIO_OF3_SKIP_DENSE_MEAN") == "1")
         if use_sparse:
             from . import sparse_bmm as _sbmm
             _sp_buf, _sp_ks = _sbmm.window_starts(mean_stacked)
             if _sp_buf is not None:
                 sp_buf_host = ttnn.from_torch(_sp_buf, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT)
                 sp_kspan = int(_sp_ks)
+                if _compact_mean:
+                    mean_upload = _sbmm.pack_windows(mean_stacked, _sp_buf, sp_kspan)
 
         # Stacked masks and initial coords [B, NP, ...]
         m_np = torch.cat([self._pad_atoms_host(atom_masks_host[k][:, None], n_atoms[k], NP)
@@ -836,7 +841,7 @@ class OF3SampleDiffusion:
             _lv_fp = tuple(sorted(_lv_fn())) if callable(_lv_fn) else os.environ.get("TT_BIO_LEVERS", "")
             p_key = (
                 cur_gen, id(dev), B, n_token, n_tok_pad, NP, nb, sup_w,
-                sp_kspan, bool(use_nproj_buf), act, _lv_fp,
+                sp_kspan, bool(_compact_mean and sp_kspan > 0), bool(use_nproj_buf), act, _lv_fp,
                 str(self.dm.dit.blocks[0].l1(cl_pad_B).get("memory_config", "DRAM")),
             )
             hit_entry = p_cache.get(p_key)
@@ -850,7 +855,7 @@ class OF3SampleDiffusion:
             ttnn.copy_host_to_device_tensor(host(xl0), bufs["xl_buf"])
             ttnn.copy_host_to_device_tensor(idx_host_tt, bufs["idx_B"])
             if bufs["mean_B"] is not None:
-                ttnn.copy_host_to_device_tensor(host(mean_stacked, act), bufs["mean_B"])
+                ttnn.copy_host_to_device_tensor(host(mean_upload, act), bufs["mean_B"])
             if sp_buf_host is not None:
                 ttnn.copy_host_to_device_tensor(sp_buf_host, bufs["sp_starts_B"])
             # Copy per-call device tensors into static buffers (pure DRAM->DRAM, zero malloc)
@@ -924,9 +929,7 @@ class OF3SampleDiffusion:
                     old_k = next(iter(p_cache))
                     _free_many_entry(dev, p_cache.pop(old_k), release_dev=True)
             idx_B_d = ttnn.to_device(idx_host_tt, dev)
-            _skip_dense_mean = (os.environ.get("TT_BIO_OF3_SKIP_DENSE_MEAN") == "1"
-                                and sp_buf_host is not None and sp_kspan > 0)
-            mean_B_d = None if _skip_dense_mean else _T.upload(mean_stacked, act, dev)
+            mean_B_d = _T.upload(mean_upload, act, dev)
             sp_starts_d = ttnn.to_device(sp_buf_host, dev) if sp_buf_host is not None else None
             m_dev_d = ttnn.to_device(host(m_np), dev)
             mrow_dev_d = ttnn.to_device(host(mrow_np), dev)
