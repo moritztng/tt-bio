@@ -22,6 +22,7 @@ TILE = 32
 TILE_BYTES = 2048
 FP32_TILE_BYTES = 4096
 _L1_BUDGET = 1200 * 1024  # headroom below BH 1.5 MB L1
+_L1_BUDGET_WH = 1100 * 1024  # headroom below WH Galaxy ~1.36 MB bank
 _CACHE: dict = {}
 
 STATS = [0, 0]
@@ -29,6 +30,18 @@ CHUNKED_STATS = [0, 0]
 R_PACE = 8
 MCAST = True
 STAGGER = True
+
+
+def _l1_budget() -> int:
+    """Effective L1 CB budget for chunked OPM on the active device."""
+    from .tenstorrent import _l1_bank_bytes, is_wormhole
+    if not is_wormhole():
+        return _L1_BUDGET
+    try:
+        bank = int(_l1_bank_bytes())
+    except Exception:
+        bank = 0
+    return min(_L1_BUDGET_WH, int(0.82 * bank)) if bank > 0 else _L1_BUDGET_WH
 
 
 def _pick_jb(jt: int, st: int, kt: int, has_resid: bool, ncores: int) -> int:
@@ -63,37 +76,36 @@ def _chunked_l1_bytes(ib: int, sb: int, kb: int, kt: int, has_resid: bool) -> in
     return ib * 32 * FP32_TILE_BYTES + bf16_tiles * TILE_BYTES
 
 
-def _pick_chunked_cfg(kt: int, has_resid: bool) -> tuple[int, int, int] | None:
-    """Pick `(ib, sb, kb)` fitting `_L1_BUDGET` for the chunked-S + chunked-K kernel."""
+def _pick_chunked_cfg(kt: int, has_resid: bool, budget: int | None = None) -> tuple[int, int, int] | None:
+    """Pick `(ib, sb, kb)` fitting `budget` (default `_l1_budget()`) for the chunked-S + chunked-K kernel."""
+    lim = _l1_budget() if budget is None else int(budget)
     cands = (
         ((3, 2, kt), (4, 1, kt), (2, 2, kt), (2, 1, kt))
         if kt <= 4
         else ((3, 2, 2), (4, 1, 2), (2, 4, 2), (2, 2, 2), (2, 1, 2), (1, 1, 2), (1, 1, 1))
     )
     for ib, sb, kb in cands:
-        if _chunked_l1_bytes(ib, sb, kb, kt, has_resid) <= _L1_BUDGET:
+        if _chunked_l1_bytes(ib, sb, kb, kt, has_resid) <= lim:
             return (ib, sb, kb)
     return None
 
 
 def eligible_chunked(a, b, w, bias_rep, z_in, I: int, J: int, c_z: int,
                      chunked_cfg: tuple[int, int, int] | None = None) -> str | None:
-    """Eligibility check for the chunked-S + chunked-K Blackhole OPM kernel."""
+    """Eligibility check for the chunked-S + chunked-K OPM kernel (Blackhole and Wormhole)."""
     why = _eligible_common(a, b, w, bias_rep, z_in, I, J, c_z)
     if why is not None:
         return why
     kt = c_z // TILE
     has_resid = z_in is not None
-    cfg = chunked_cfg if chunked_cfg is not None else _pick_chunked_cfg(kt, has_resid)
-    if cfg is None or _chunked_l1_bytes(*cfg, kt, has_resid) > _L1_BUDGET:
+    lim = _l1_budget()
+    cfg = chunked_cfg if chunked_cfg is not None else _pick_chunked_cfg(kt, has_resid, budget=lim)
+    if cfg is None or _chunked_l1_bytes(*cfg, kt, has_resid) > lim:
         return "l1"
     return None
 
 
 def _eligible_common(a, b, w, bias_rep, z_in, I: int, J: int, c_z: int) -> str | None:
-    from .tenstorrent import is_wormhole
-    if is_wormhole():
-        return "wormhole"
     if a is None or a.device() is None:
         return "nodev"
     if I < TILE or J < TILE or c_z < TILE:
@@ -119,6 +131,9 @@ def _eligible_common(a, b, w, bias_rep, z_in, I: int, J: int, c_z: int) -> str |
 
 
 def eligible(a, b, w, bias_rep, z_in, I: int, J: int, c_z: int) -> str | None:
+    from .tenstorrent import is_wormhole
+    if is_wormhole():
+        return "wormhole"
     why = _eligible_common(a, b, w, bias_rep, z_in, I, J, c_z)
     if why is not None:
         return why

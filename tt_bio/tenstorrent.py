@@ -16408,7 +16408,7 @@ class AttentionPairBias(Module):
                 o = ttnn.typecast(o, ttnn.bfloat16)
             if l1_o:
                 o_ew = (_dit_ew_f32.mul_sigmoid_inplace(o, g)
-                        if lever("dit_ew_f32") and not is_wormhole() and not ops.taping() else None)
+                        if lever("dit_ew_f32") and not ops.taping() else None)
                 o = o_ew if o_ew is not None else ttnn.multiply_(o, g, input_tensor_b_activations=[ttnn.UnaryOpType.SIGMOID])
             else:
                 o_mul = ttnn.multiply(o, g, input_tensor_b_activations=[ttnn.UnaryOpType.SIGMOID], dtype=self.dtype)
@@ -19240,7 +19240,7 @@ class ConditionedTransitionBlock(Module):
             core_grid=CORE_GRID_MAIN,
             memory_config=mc,
         )
-        ew_ok = lever("dit_ew_f32") and not is_wormhole() and not ops.taping() and a_swish.dtype == ttnn.bfloat16
+        ew_ok = lever("dit_ew_f32") and not ops.taping() and a_swish.dtype == ttnn.bfloat16
         if self.a_to_b_gate:
             ew3_ok = ew_ok and (mc is None or _l1_fits(_padded_bytes(hid_shape, 2), 3.5, _DIT_L1_RESERVE))
             if ew3_ok:
@@ -20086,7 +20086,7 @@ class DiffusionTransformer(Module):
                 s_hat, wp, ckc, cfg, sh_cfg = cond_l1
                 sw, sb, bw, ow, ob = wp[i]
                 mc = ttnn.L1_MEMORY_CONFIG
-                ew_sig = lever("dit_ew_f32") and not is_wormhole() and not ops.taping()
+                ew_sig = lever("dit_ew_f32") and not ops.taping()
                 sig_cons = (ew_sig and lever("dit_sig_cons") and lever("dit_gres")
                             and s_hat.dtype == ttnn.bfloat16 and s.dtype == ttnn.bfloat16)
                 y_sc = ttnn.linear(s_hat, sw, bias=sb, compute_kernel_config=ckc, program_config=cfg, memory_config=mc)
@@ -21180,7 +21180,7 @@ class OuterProductMean(Module):
         cm_in = int(x.shape[2] if x_chunks is None else x_chunks[0].shape[3])
         C_in, D_in = int(self.a_weight.shape[-1]), int(self.b_weight.shape[-1])
         use_prologue = (
-            lever("opm_prologue") and not is_wormhole() and not ops.taping()
+            lever("opm_prologue") and not ops.taping()
             and not legacy and not small_depth(depth) and jd_order(I_in, C_in, D_in)
             and C_in == 32 and D_in == 32 and I_in % 32 == 0 and cm_in % 32 == 0 and cm_in <= 256
             and (x_chunks is None or all(int(c.shape[1]) % 32 == 0 for c in x_chunks[:-1]))
@@ -21309,7 +21309,7 @@ class OuterProductMean(Module):
             else:
                 depth_parts = [(ttnn.multiply_(acp, scale), bcp, Sc)
                                for acp, bcp, Sc in depth_parts]
-        if ((lever("opm_fused") or lever("opm_fused_chunked")) and not is_wormhole() and not ops.taping()
+        if (((lever("opm_fused") and not is_wormhole()) or lever("opm_fused_chunked")) and not ops.taping()
                 and depth_parts is None and not legacy and self.o_bias is not None
                 and jd_order(J, C, D)):
             from . import opm_fused as _opm_f
