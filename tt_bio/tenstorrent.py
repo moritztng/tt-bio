@@ -25250,6 +25250,7 @@ class ConfidenceHeadsDevice:
     CH = 32                                   # one tile: the narrowest a device result can be
     CH_KEEP = 4                               # PAE, TM, PDE, and optional distogram prob_contact
     PACK_D2H = False                          # pack first CH_KEEP cols via pack_cols (8x smaller D2H, bit-exact)
+    LOFI = False                              # opt-in LoFi matmuls (post-sampling; 0.000 A atom drift)
 
     @staticmethod
     def supports(heads) -> bool:
@@ -25292,8 +25293,20 @@ class ConfidenceHeadsDevice:
         return ttnn.from_torch(m, layout=ttnn.TILE_LAYOUT, device=get_device(),
                                dtype=ttnn.bfloat16)
 
+    def _ckc(self):
+        if self.LOFI:
+            ckc = getattr(self, "_lofi_ckc", None)
+            if ckc is None:
+                ckc = _mm_generic.ckc_args(self.compute_kernel_config)
+                ckc = ttnn.init_device_compute_kernel_config(
+                    get_device().arch(), math_fidelity=ttnn.MathFidelity.LoFi,
+                    math_approx_mode=True, fp32_dest_acc_en=False, packer_l1_acc=True)
+                self._lofi_ckc = ckc
+            return ckc
+        return self.compute_kernel_config
+
     def _linear(self, x, weight):
-        return ops.linear(x, weight, compute_kernel_config=self.compute_kernel_config,
+        return ops.linear(x, weight, compute_kernel_config=self._ckc(),
                           core_grid=CORE_GRID_MAIN)
 
     def _reduce(self, z, weight, contract):
@@ -25336,7 +25349,7 @@ class ConfidenceHeadsDevice:
         zt = ttnn.permute(z_tt, (0, 2, 1, 3))
         zsym = ttnn.add(z_tt, zt)
         ttnn.deallocate(zt)
-        logits = ops.linear(zsym, w, bias=b, compute_kernel_config=self.compute_kernel_config,
+        logits = ops.linear(zsym, w, bias=b, compute_kernel_config=self._ckc(),
                             core_grid=CORE_GRID_MAIN)
         ttnn.deallocate(zsym)
         probs = ttnn.softmax(logits, dim=-1)
