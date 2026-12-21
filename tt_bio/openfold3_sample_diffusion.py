@@ -625,8 +625,9 @@ class OF3SampleDiffusion:
             tr_B = torch.stack([trans_list[k][i].float().reshape(1, 3) for k in range(B)], dim=0)
             nz_B = torch.cat([self._pad_atoms_host(noise_list[k][i].float(), n_atoms[k], NP)
                               for k in range(B)], dim=0).reshape(B, NP // 32, 96).contiguous()
+            nz_dt = ttnn.bfloat16 if os.environ.get("TT_BIO_OF3_NZ_BF16") == "1" else f32
             pre_smp.append((host(rt_B), host(tr_B),
-                            ttnn.from_torch(nz_B, layout=ttnn.ROW_MAJOR_LAYOUT, dtype=f32)))
+                            ttnn.from_torch(nz_B, layout=ttnn.ROW_MAJOR_LAYOUT, dtype=nz_dt)))
         return pre_smp
 
     def release_many_trace_cache(self):
@@ -666,7 +667,7 @@ class OF3SampleDiffusion:
                      means_host, tok_masks, tok_pads, tok_col_pads,
                      n_atoms, NP, nb, n_token, n_tok_pad,
                      rots_list, trans_list, noise_list, t_list, c_tau_list,
-                     step_scale, progress_fn=None, pre_smp=None, kidx_host=None):
+                     step_scale, progress_fn=None, pre_smp=None, kidx_host=None, tok_masks_host=None):
         """Batched cross-fold rollout: B distinct folds in ONE traced [B, NP, 3] edm_device loop.
 
         All B folds share `(n_token, n_tok_pad, NP, nb)` and step schedule, while each fold keeps
@@ -791,7 +792,7 @@ class OF3SampleDiffusion:
                     pre_nproj.append(ttnn.from_device(_np))
                     ttnn.deallocate(_ne); ttnn.deallocate(_np)
                 np_cache[np_key] = pre_nproj
-        use_alg_upd = _T.lever("of3_alg_update") and stage_mode not in ("dev", "dev_sc")
+        use_alg_upd = _T.lever("of3_alg_update")
         pre_ab = None
         if use_alg_upd:
             ab_cache = self.__dict__.setdefault("_edm_ab_cache", {})
@@ -805,6 +806,17 @@ class OF3SampleDiffusion:
                     for (_is, _cs, _co, _it, _h) in _sc_raw
                 ]
                 ab_cache[sched_key] = pre_ab
+        pre_ab_dev = None
+        if use_alg_upd and stage_mode in ("dev", "dev_sc"):
+            abd_cache = self.__dict__.setdefault("_edm_ab_dev_cache", {})
+            abd_key = (_T.device_generation(), id(dev), sched_key)
+            for _k in list(abd_cache.keys()):
+                if _k[0] != _T.device_generation():
+                    abd_cache.pop(_k, None)
+            pre_ab_dev = abd_cache.get(abd_key)
+            if pre_ab_dev is None:
+                pre_ab_dev = [(ttnn.to_device(a, dev), ttnn.to_device(b, dev)) for (a, b) in pre_ab]
+                abd_cache[abd_key] = pre_ab_dev
         # Pre-upload per-step RNG draws to device when stage_mode == "dev" (zero H2D in loop!)
         rt_dev = tr_dev = nz_dev = None
         if stage_mode == "dev":
@@ -883,7 +895,7 @@ class OF3SampleDiffusion:
             if mk_key not in inv:
                 return False
             N_mk = int(tok_pad_B.shape[-1])
-            new_mk = dit._masks(tok_pad_B, N_mk, N_mk, rows_dit)
+            new_mk = dit._masks(tok_pad_B, N_mk, N_mk, rows_dit, token_mask_host=tm_host_B)
             ok = _copy_tree(new_mk, inv[mk_key])
             _free_cached(new_mk)
             if not ok:
@@ -968,6 +980,12 @@ class OF3SampleDiffusion:
         idx_B = bufs["idx_B"]
         mean_B = bufs["mean_B"]
         sp_meta = (bufs["sp_starts_B"], sp_kspan) if (bufs["sp_starts_B"] is not None and sp_kspan > 0) else None
+        tm_host_B = None
+        if tok_masks_host is not None and os.environ.get("TT_BIO_OF3_HOST_TM", "1") == "1":
+            tm_host_B = torch.zeros(B, n_tok_pad, dtype=torch.float32)
+            for _k in range(B):
+                _tmk = tok_masks_host[_k].float().reshape(-1)
+                tm_host_B[_k, :_tmk.numel()] = _tmk
         st_sc = bufs["st_sc"]
         st_emb = bufs["st_emb"]
         st_nproj = bufs["st_nproj"]
@@ -985,8 +1003,13 @@ class OF3SampleDiffusion:
 
         def stage(i):
             if pre_sc_dev is not None:
-                for src, dst in zip(pre_sc_dev[i], st_sc):
-                    ttnn.copy(src, dst)
+                if pre_ab_dev is not None:
+                    ttnn.copy(pre_sc_dev[i][0], st_sc[0])
+                    ttnn.copy(pre_ab_dev[i][0], st_alpha)
+                    ttnn.copy(pre_ab_dev[i][1], st_beta)
+                else:
+                    for src, dst in zip(pre_sc_dev[i], st_sc):
+                        ttnn.copy(src, dst)
                 ttnn.copy(pre_nproj_dev[i], st_nproj)
             else:
                 if use_alg_upd:
@@ -1009,7 +1032,13 @@ class OF3SampleDiffusion:
 
         def step():
             inv_s, c_skip, c_out, inv_t, h = st_sc
-            nz = ttnn.to_layout(ttnn.reshape(st_nz, (B, NP, 3)), ttnn.TILE_LAYOUT)
+            nz_rm = ttnn.reshape(st_nz, (B, NP, 3))
+            nz_t = ttnn.to_layout(nz_rm, ttnn.TILE_LAYOUT)
+            if nz_t.dtype != f32:
+                nz = ttnn.typecast(nz_t, f32)
+                ttnn.deallocate(nz_t)
+            else:
+                nz = nz_t
             mean = _matmul_f32(mrow_dev, xl_buf, ckc)                   # [B, 1, 3]
             xc = ttnn.subtract(xl_buf, mean)
             xr = _matmul_f32(xc, st_rt, ckc)                            # [B, NP, 3]
@@ -1034,7 +1063,7 @@ class OF3SampleDiffusion:
                 rl_a, si_pad, s_cl, s_plm, zij_B, s_amc,
                 idx_B, kidx_list, valid_B, mb_c, mean_B,
                 s_tpad, s_tcpad, NP, nb, n_token, n_tok_pad, inv_cache,
-                kidx_host=kidx_host, sp_meta=sp_meta)
+                kidx_host=kidx_host, sp_meta=sp_meta, token_mask_host=tm_host_B)
             ttnn.deallocate(si_pad); ttnn.deallocate(rl_a)
 
             ru = ttnn.typecast(o, f32) if o.dtype != f32 else o

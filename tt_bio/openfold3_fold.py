@@ -1242,7 +1242,7 @@ class OpenFold3(Module):
             n_atoms, NP, nb, n_token, n_tok_pad,
             [r[1] for r in rollouts], [r[2] for r in rollouts], [r[3] for r in rollouts],
             t_l, c_tau_l, self.step_scale, progress_fn=progress_fn, pre_smp=pre_smp_packed,
-            kidx_host=kidx_host_list)
+            kidx_host=kidx_host_list, tok_masks_host=[t["token_mask"] for t in targets])
         del rollouts
 
         # Free diffusion-only device tensors before confidence heads

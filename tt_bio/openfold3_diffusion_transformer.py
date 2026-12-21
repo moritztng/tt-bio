@@ -768,10 +768,13 @@ class OF3DiffusionTransformer(Module):
             self._hoist_raw = None
         self._cond_chunks_cache: dict = {}
 
-    def _masks(self, token_mask, N, padded_N, rows):
+    def _masks(self, token_mask, N, padded_N, rows, token_mask_host=None):
         """``(mask_bias [1,1,1,padded_N], tok_mask_col at rows or ())``: -1e9 on padded and masked
         keys; the column mask is ``()`` when the caller's ``tok_mask_col`` already fits."""
-        tok2 = ttnn.to_torch(token_mask).float().reshape(-1, N)  # [B, N]
+        if token_mask_host is not None:
+            tok2 = token_mask_host.float().reshape(-1, N)  # [B, N]
+        else:
+            tok2 = ttnn.to_torch(token_mask).float().reshape(-1, N)  # [B, N]
         B_m = 1 if tok2.shape[0] == 1 or bool((tok2 == tok2[0:1]).all()) else int(tok2.shape[0])
         tok = tok2[:B_m]
         self._tok_ones[rows] = bool(rows == N and (tok == 1.0).all())
@@ -1069,7 +1072,7 @@ class OF3DiffusionTransformer(Module):
                 ttnn.deallocate(x_l1)
         return x
 
-    def __call__(self, a, s, z, token_mask, tok_mask_col, cache=None):
+    def __call__(self, a, s, z, token_mask, tok_mask_col, cache=None, token_mask_host=None):
         # Pad to the tile-aligned logical width so the SDPA's tiled key extent is
         # fully masked. from_torch pads *storage* with 0 (="unmasked" for an additive
         # mask), so a logical-N mask leaves the tile-padded keys (N -> ceil(N/32)*32)
@@ -1086,7 +1089,7 @@ class OF3DiffusionTransformer(Module):
         # them reads the mask back to the host, which on every step stalled the host until the
         # atom encoder had drained, and a traced step cannot hold a read or an upload at all.
         mask_bias, tmc_d = _cached(cache, (id(self), "masks", rows),
-                                   lambda: self._masks(token_mask, N, padded_N, rows))
+                                   lambda: self._masks(token_mask, N, padded_N, rows, token_mask_host=token_mask_host))
         if isinstance(tmc_d, tuple):
             tmc_d = tok_mask_col
         if padded_N == N:
