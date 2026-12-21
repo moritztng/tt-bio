@@ -2565,6 +2565,7 @@ T1_DBL_OUT = False                # A/B knob: double-buffer c_2 / c_21 under T1_
 T1_RR = False                     # A/B knob: round-robin unit assignment across cores (breaks DRAM bank lockstep)
 T1_Q_ORDER = 0                    # A/B knob: channel-tile order (0=seq, 1=R:a/W:b, 2=alternating aa/bb)
 T1_DIRECT_L1_A = False            # A/B knob: bypass local gather for L1-resident a
+T1_DIRECT_L1_B8 = False           # A/B knob: bypass stage_cb mantissa copy for L1-resident bfp8 a/b (IL=16)
 T1_LN_BATCH = False               # A/B knob: stage-major batched LayerNorm in T1 (False/0, True, or 2/4 rows)
 T1_LN_FUSED = None                # tri-state: None = auto under lever trimul_ln_fused, int/False = force
 T1_LN_HIFI4 = False               # bench knob: keep LN at HiFi4 even under non-LoFi fidelity (LoFi forces HiFi4)
@@ -3151,7 +3152,13 @@ def _build_t1(x, ln_w, ln_b, wpT, wgT, wgo, outs, grid, ckc, mask, eps, il, nb, 
     abl = [("ABL", str(T1_ABL))] if T1_ABL else []
     if T1_L1_OUTPUT == "ab":
         abl.append(("T1_DIRECT_L1", "1"))
-    dl1a = bool(opt_dl1a and outs[0].memory_config() == ttnn.L1_MEMORY_CONFIG and not b8)
+    dl1b8 = bool((os.environ["TT_BIO_T1_DL1_B8"] == "1" if "TT_BIO_T1_DL1_B8" in os.environ else T1_DIRECT_L1_B8)
+                 and b8 and il == 16 and not wpair
+                 and outs[0].memory_config() == ttnn.L1_MEMORY_CONFIG
+                 and outs[1].memory_config() == ttnn.L1_MEMORY_CONFIG)
+    if dl1b8:
+        abl.append(("T1_DIRECT_L1_B8", "1"))
+    dl1a = bool(opt_dl1a and outs[0].memory_config() == ttnn.L1_MEMORY_CONFIG and not b8 and not dl1b8)
     skip_rd_stage = bool(dl1a and split and opt_qo == 1)
     if dl1a:
         abl.append(("T1_DIRECT_L1_A", "1"))
@@ -3585,7 +3592,8 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
         # Accessor locations are compile-time, buffer addresses are refreshed below.
         # Never retain a live statistics tensor in the descriptor cache.
         row_stats = stats if ln1 != 2 else None
-        launch_key = key + (g, ln1, lay[g], ln_w.memory_config().buffer_type, ln_b.memory_config().buffer_type,
+        _dl1b8 = (os.environ["TT_BIO_T1_DL1_B8"] == "1" if "TT_BIO_T1_DL1_B8" in os.environ else T1_DIRECT_L1_B8)
+        launch_key = key + (_dl1b8, g, ln1, lay[g], ln_w.memory_config().buffer_type, ln_b.memory_config().buffer_type,
                             row_stats.memory_config() if row_stats is not None else None,
                             device.id() if (mcast and device is not None) else None)
         entry = _CACHE.get(launch_key)
