@@ -4448,9 +4448,11 @@ class Protenix:
 
     @_under_size_levers
     def fold_many(self, feats_list, *, n_step=200, seed=None, progress_fn=None,
-                  return_confidence=False, n_cycles=None):
+                  return_confidence=False, n_cycles=None, trace=False,
+                  return_logits=False, confidence_later=False):
         """Fold B targets with ONE batched diffusion trajectory. Returns a list of B coord
-        tensors (1,N,3), or (coords, confs) when return_confidence.
+        tensors (1,N,3), or (coords, confs) when return_confidence (``confs`` is a
+        zero-argument callable when ``confidence_later=True``).
 
         The trunk runs per target: its pair ops already fill the grid at production N, so a
         batch dimension buys nothing there (measured: per-prediction cost at B=8 is 0.93x for
@@ -4459,23 +4461,48 @@ class Protenix:
         stacked on the sampler's multiplicity axis and one denoise per step covers all B.
 
         All targets must share the atom count and the token count; bucket before calling.
-        Each member draws its own host RNG stream, so member b sees exactly the noise
-        fold(feats_list[b], seed=seed) would have drawn alone.
+        ``seed`` may be one int/None or a length-B sequence of per-member seeds so member b
+        sees the noise ``fold(feats_list[b], seed=member_seeds[b])`` draws alone.
         """
         B = len(feats_list)
+        member_seeds = list(seed) if isinstance(seed, (list, tuple)) else [seed] * B
+        if len(member_seeds) != B:
+            raise ValueError(f"seed sequence has length {len(member_seeds)}, expected {B}")
         if B > 1:
+            if trace:
+                _T.require_trace_region("fold_many(trace=True)")
             _T.program_cache_for(tuple(_T.input_shapes(f) for f in feats_list), self.dev)
         if B == 1:
-            out = self.fold(feats_list[0], n_step=n_step, n_sample=1, seed=seed,
+            out = self.fold(feats_list[0], n_step=n_step, n_sample=1, seed=member_seeds[0],
                             progress_fn=progress_fn, return_confidence=return_confidence,
-                            n_cycles=n_cycles)
-            return ([out[0]], [out[1]]) if return_confidence else [out]
+                            n_cycles=n_cycles, trace=trace, return_logits=return_logits,
+                            confidence_later=confidence_later)
+            if not return_confidence:
+                return [out]
+            coords1, conf1 = out
+            if confidence_later:
+                return [coords1], (lambda c=conf1: [c()])
+            return [coords1], [conf1]
         conds, auxs = [], []
-        for feats in feats_list:
+        for feats, m_seed in zip(feats_list, member_seeds):
             cond, aux = self._trunk_cond(
-                feats, progress_fn=progress_fn, n_cycles=n_cycles, seed=seed,
+                feats, progress_fn=progress_fn, n_cycles=n_cycles, seed=m_seed,
                 return_confidence=return_confidence, dev_z_budget=B,
             )
+            # Materialize per-block DiT biases per member so dit_z leaves DRAM before the next trunk.
+            if self.diffusion.device_dit and cond.get("dit_z") is not None and "dit_block_biases" not in cond:
+                cond["dit_block_biases"] = self.diffusion._dit_block_biases(
+                    cond["dit_z"], cond.get("structural_pair_attn_bias"))
+                dz = cond.pop("dit_z", None)
+                if dz is not None and hasattr(dz, "storage_type") and dz.storage_type() == ttnn.StorageType.DEVICE:
+                    ttnn.deallocate(dz)
+            zb = aux.get("z_base")
+            if zb is not None:
+                zb_val = zb.result() if hasattr(zb, "result") else zb
+                if zb_val is not None and hasattr(zb_val, "storage_type") and zb_val.storage_type() == ttnn.StorageType.DEVICE:
+                    zb_bytes = _T._padded_bytes(tuple(int(d) for d in zb_val.shape), 2)
+                    zb_val = _T.place_by_reserve(zb_val, max(4 * zb_bytes, 2 << 30))
+                aux["z_base"] = hostlane.done(zb_val)
             conds.append(cond)
             auxs.append(aux)
         merged = merge_conds(self.diffusion, conds)
@@ -4484,17 +4511,29 @@ class Protenix:
         # per-step chunking knob (max_parallel_samples) does not apply here -- a chunk would
         # slice the coordinate stream but not the conditioning. DRAM is the limit on B.
         coords = edm_sample(self.diffusion, merged, N, n_step=n_step, multiplicity=B,
-                            max_parallel_samples=B, member_seeds=[seed] * B,
-                            progress_fn=progress_fn)
-        out = [coords[b:b + 1] for b in range(B)]
+                            max_parallel_samples=B, member_seeds=member_seeds,
+                            trace=trace, progress_fn=progress_fn)
+        out = [coords[b:b + 1, :auxs[b]["N"]] for b in range(B)]
         from .esmc import _free_ttnn_tensors
         _free_ttnn_tensors((merged, conds))     # sampler state, as in fold()
         if not return_confidence:
             return out
         if progress_fn:
             progress_fn("confidence")
-        confs = [self._confidence_for(auxs[b], feats_list[b], out[b][0]) for b in range(B)]
-        return out, confs
+        conf_items = []
+        for b in range(B):
+            ax = auxs[b]
+            zb = ax["z_base"]
+            if zb is not None:
+                zv = zb.result() if hasattr(zb, "result") else zb
+                zb = hostlane.done(_T.host_unpark(zv)) if zv is not None else None
+            conf_items.append(self._confidences(
+                ax["s_inputs"], ax["s_trunk"], ax["z_trunk"], zb,
+                [out[b][0]], feats_list[b], keep_logits=return_logits,
+                later=confidence_later, pre_dist=ax["pre_dist"]))
+        if confidence_later:
+            return out, (lambda items=conf_items: [fn()[0] for fn in items])
+        return out, [c[0] for c in conf_items]
 
     def _confidence_for(self, aux, feats, coords):
         """Confidence head for one prediction's coords (N,3). Same device/host split and the
