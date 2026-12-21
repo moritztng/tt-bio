@@ -592,10 +592,18 @@ class OF3ConfidenceHead:
             plddt_logits = plddt_h.reshape(N * _MAX_ATOMS_PER_TOKEN, 50)[m]
             resolved_logits = (res_h.reshape(N * _MAX_ATOMS_PER_TOKEN, 2)[m]
                                if res_h is not None else None)
+            import os as _os
             proj = {}
+            _slice_d2h = _os.environ.get("TT_BIO_CONF_SLICE_D2H") == "1"
             for h in ("pae", "pde"):
-                proj[h] = torch.Tensor(ttnn.to_torch(proj_d[h])).float().reshape(N, N, -1)
-                ttnn.deallocate(proj_d[h])
+                t_d = proj_d[h]
+                if _slice_d2h and t_d.layout == ttnn.TILE_LAYOUT and len(t_d.shape) == 4 and int(t_d.shape[-1]) <= 2:
+                    cols = int(t_d.shape[-1]) if h == "pae" else 1
+                    rm = ttnn.untilize_with_unpadding(t_d, output_tensor_end=[0, int(t_d.shape[1]) - 1, int(t_d.shape[2]) - 1, cols - 1])
+                    ttnn.deallocate(t_d)
+                    t_d = rm
+                proj[h] = torch.Tensor(ttnn.to_torch(t_d)).float().reshape(N, N, -1)
+                ttnn.deallocate(t_d)
             zij_conf = (torch.Tensor(ttnn.to_torch(z)).float().reshape(N, N, _C_Z)
                         if return_pair else None)
             ttnn.deallocate(z)

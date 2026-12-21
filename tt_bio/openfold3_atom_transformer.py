@@ -171,8 +171,12 @@ class OF3AtomTransformer(Module):
         if self._k1 and int(w.padded_shape[0]) > 32 and not _taping():
             return _T.k1_linear(x, w, bias, dtype=x.dtype, activation=activation,
                                 compute_kernel_config=ckc)
+        import os as _os
+        cg = (None if (_os.environ.get("TT_BIO_OF3_AUTO_CG") == "1"
+                       and len(x.shape) == 3 and int(x.shape[1]) > 1024 and int(x.shape[-1]) == 128)
+              else CORE_GRID_MAIN)
         return ops.linear(x, w, bias=bias, activation=activation, memory_config=memory_config,
-                          compute_kernel_config=ckc, core_grid=CORE_GRID_MAIN)
+                          compute_kernel_config=ckc, core_grid=cg)
 
     def _heads(self, x, n_blk, n_seq):
         # x: [S, n_blk, n_seq, 128] -> [S, n_blk, H, n_seq, dh]
