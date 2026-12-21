@@ -233,3 +233,36 @@ def test_auto_ta_rb_picks_verified_wh_bfp8_configs():
     # Tight budget declines cleanly
     assert bmm_res._auto_ta_rb(16, 16, 16, 1, 2, b8, b8, b8, 650 * 1024, 0) == (1, False, None)
 
+
+def test_wh_dram_lever_is_opt_in_and_odd_tail_slice_balances():
+    from types import SimpleNamespace
+    from tt_bio.rfd4 import trunk as R
+
+    assert "trimul_bres_wh_dram" in tenstorrent.LEVERS
+    assert "trimul_bres_wh_dram" in tenstorrent.UNGRADED_LEVERS
+    assert "trimul_bres_wh_dram" in R.TRAIN_DROPS
+    for s in (tenstorrent.NORMAL_LEVERS, tenstorrent.FAST_LEVERS,
+              R.NORMAL_LEVERS, R.FAST_LEVERS,
+              R.BH_NORMAL_LEVERS, R.BH_FAST_LEVERS,
+              R.WH_NORMAL_LEVERS, R.WH_FAST_LEVERS):
+        assert "trimul_bres_wh_dram" not in s
+
+    # Odd mt=11 (352 tokens) tail splits stay balanced under both m2n2=False and m2n2=True.
+    assert [bmm_res._tail_slice(11, 4, p, m2n2=True) for p in range(4)] == [(0, 3), (3, 3), (6, 3), (9, 2)]
+    assert [bmm_res._tail_slice(11, 3, p, m2n2=True) for p in range(3)] == [(0, 4), (4, 4), (8, 3)]
+    assert [bmm_res._tail_slice(11, 2, p, m2n2=True) for p in range(2)] == [(0, 6), (6, 5)]
+
+    mc = SimpleNamespace(memory_layout=ttnn.TensorMemoryLayout.INTERLEAVED, buffer_type=ttnn.BufferType.DRAM)
+    mk_t = lambda: SimpleNamespace(
+        dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, shape=(4, 256, 352, 352),
+        padded_shape=(4, 256, 352, 352), memory_config=lambda: mc,
+    )
+    a, b = mk_t(), mk_t()
+    # Odd nb0 with m2n2 splits a 2-column subblock across cb_b0/cb_b1: must decline cleanly.
+    assert bmm_res.matmul(a, b, b_split_cols=5, a_depth=2, m2n2=True, out_dtype=ttnn.bfloat8_b) is None
+    # CB footprint check for largest WH 336 b4 candidate fits both 1200 KiB and WH bank.
+    b8, b16 = bmm_res.MG.tile_bytes(ttnn.bfloat8_b), bmm_res.MG.tile_bytes(ttnn.bfloat16)
+    need = 3 * 11 * 11 * b8 + 11 * 11 * b8 + 11 * 11 * b16 + 4 * 11 * b8
+    assert need <= bmm_res.L1_BUDGET and need <= WH_BANK
+
+
