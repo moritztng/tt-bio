@@ -6,6 +6,18 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
 ## [Unreleased]
 
 ### Changed
+- **Promote Wormhole `trimul_t1_or` v2 into RFD4 Wormhole defaults** (`WH_T1_OR_LEVERS` in
+  `WH_NORMAL_LEVERS` / `WH_FAST_LEVERS`, `63 -> 64` stacked on `t2_sig_lut2`; stays in `UNGRADED_LEVERS`
+  and `TRAIN_DROPS`, off `NORMAL_LEVERS` and `FAST_LEVERS`; `BH_*` untouched at `62`). Stacked
+  default-mode verification on `.103` chip 23 (node 15, `AICLK 1000 MHz` median every run): `336 b4`
+  default ON `11.5060 s/d` (wall `11.8100 s/d`, `or_counts=0`, `t1_or_stats=[3780, 0]`,
+  `sigpoly={2: 2520, 3: 5040}`, `c928eb92bfad59cd`) vs `TT_BIO_LEVERS=-trimul_t1_or` OFF `11.8055 s/d`
+  (wall `12.1555 s/d`, `or_counts=3780`, `t1_or_stats=[0, 0]`, `4e6f3aad35e6af8e`, saving `-0.2995 s/d`);
+  `512 b1` stays `sigpoly=2` (`5040/5040`, `31.057 s/d`, `3dda865e615ec1be`); `128 b8` (`2.0242 s/d`,
+  `d9bd11701777ceec`), `256 b4` (`7.3557 s/d`, `fa2e43d6ff69ec1a`), and `336 b1` (`16.134 s/d`,
+  `f5adb8780435dbdf`) pass; `352 b4` normal (`11.3360 s/d`) vs `--fast` (`11.3270 s/d`) bit-identical
+  (`20d880740fec8928`); `66/66` generated CIFs finite (`147,164` atoms, zero bad).
+  ([details](docs/tuning-flags.md#tt_bio_levers)).
 - **Promote Wormhole `t2_sig_lut2` into RFD4 Wormhole defaults** (`WH_T2_LEVERS` in `WH_NORMAL_LEVERS` /
   `WH_FAST_LEVERS`, `62 -> 63`; stays in `UNGRADED_LEVERS` and `TRAIN_DROPS`, off `BH_NORMAL_LEVERS`,
   `BH_FAST_LEVERS`, `NORMAL_LEVERS`, and `FAST_LEVERS`). Scoped to `bfloat8_b` residual `z` and `retile is not
