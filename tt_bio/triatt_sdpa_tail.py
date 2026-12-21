@@ -47,6 +47,10 @@ K_BUF_OVERRIDE = 0
 Q_CHUNK_OVERRIDE = 0
 # Q_LOOP_GROUPS: put q_pf=1, batch_pf=min(n_groups, B//8) so each group loops over all q_chunks.
 Q_LOOP_GROUPS = False
+# Q_LOOP_ORDER: 0 = qi outer (legacy), 1 = r outer / qi inner (K/V resident in L1 across all q_chunks)
+Q_LOOP_ORDER = 0
+# MASK_ALL: when Q_LOOP_ORDER==1, preload all q_num_chunks masks into cb_mask_in once if L1 fits
+MASK_ALL = False
 # Bit-exact Blackhole switches for sdpa_tail (0/False reverts to legacy sdpa_standard / unsplit writer)
 ALIGN1_PLAIN = True
 PACK_ODD_EDGE = True
@@ -313,8 +317,11 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
     read_pace = 0 if wh else int(READ_PACE)
     zin_prefetch = bool(ZIN_PREFETCH) and (not wh)
     q_loop_groups = bool(Q_LOOP_GROUPS) and use_v4 and (q_pf == 1) and (p["q_num_chunks"] > 1) and (S % q_chunk == 0)
+    q_loop_mode = (2 if int(Q_LOOP_ORDER) == 1 else 1) if q_loop_groups else 0
+    mask_all = bool(MASK_ALL) and (q_loop_mode == 2)
     use_reader_tail = use_zt_split or (read_pace > 0) or kv_trid or q_loop_groups
-    zt_split_m = Sq_chunk_t - min(int(ZT_NCRISC_TILES), Sq_chunk_t // 2) if use_zt_split else Sq_chunk_t
+    zt_m_lim = St if q_loop_mode == 2 else Sq_chunk_t
+    zt_split_m = zt_m_lim - min(int(ZT_NCRISC_TILES), zt_m_lim // 2) if use_zt_split else zt_m_lim
     keep_cbs = {29} if use_v4 else set()  # cb_sum_A for ping-pong deferred GATE(nb-1)
     unused_cbs = _UNUSED_ONE_K_CBS - keep_cbs
 
@@ -331,12 +338,14 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
             (18, H * Sq_chunk_t, tile_b, ttnn.bfloat16),                       # cb_y_all (dedicated, enables overlap)
         ]
         if out_t:
-            extra_cbs.append((19, 2 * R * Sq_chunk_t, tile_b, ttnn.bfloat16))  # cb_t_scratch (z^T staging x 2)
+            t_m_tiles = St if q_loop_mode == 2 else Sq_chunk_t
+            extra_cbs.append((19, 2 * R * t_m_tiles, tile_b, ttnn.bfloat16))  # cb_t_scratch (z^T staging x 2)
         if not p["fp32_dest_acc"]:
             extra_cbs.append((20, 1, tile_b, ttnn.bfloat16))                   # cb_zero (for add_tiles acc_to_dest z_in)
+        mask_tiles = (p["q_num_chunks"] * qk_chunk_tiles) if mask_all else persistent
         spec = SG.cb_table(p, q_dtype=q.dtype, k_dtype=k.dtype, v_dtype=v.dtype,
                            mask_dtype=mask.dtype, out_dtype=ttnn.bfloat16,
-                           mask_cb_tiles=persistent, extra_cbs=extra_cbs, one_k_trim=True)
+                           mask_cb_tiles=mask_tiles, extra_cbs=extra_cbs, one_k_trim=True)
         # Omit unused one-k CBs, apply k_buf / v_buf (and 2x q_buf when k_buf == 2), and size cb_out (c_16).
         return [(idx,
                  k_buf * Sq_chunk_t * p["DHt"] if idx == 0 else
@@ -354,10 +363,10 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
     if any(t.memory_config().buffer_type == ttnn.BufferType.L1 for t in (q, k, v, g, mask)):
         lcf = ttnn.get_memory_view(device, ttnn.BufferType.L1).largest_contiguous_bytes_free_per_bank
         budget = min(budget, min(lcf) if isinstance(lcf, (list, tuple)) else lcf)
-    if ZT_R_OVERRIDE in (2, 4, 8, 16):
+    if ZT_R_OVERRIDE in (1, 2, 4, 8, 16):
         r_choices = (ZT_R_OVERRIDE,)
     elif zt_var_blk:
-        r_choices = (8, 4, 2)
+        r_choices = (4, 2, 1) if q_loop_mode == 2 else (8, 4, 2)
     else:
         r_choices = zt_r_choices(B, batch_pf, out_t)
     kb_choices = ((K_BUF_OVERRIDE,) if K_BUF_OVERRIDE in (1, 2)
@@ -494,12 +503,16 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
         reader_defs["KV_TRID"] = "1"
     if read_pace > 0:
         reader_defs["READ_PACE"] = str(read_pace)
-    if q_loop_groups:
-        reader_defs["Q_LOOP_GROUPS"] = "1"
+    if q_loop_mode:
+        reader_defs["Q_LOOP_GROUPS"] = str(q_loop_mode)
+    if mask_all:
+        reader_defs["MASK_ALL"] = "1"
 
     compute_defs = dict(common_defs)
-    if q_loop_groups:
-        compute_defs["Q_LOOP_GROUPS"] = "1"
+    if q_loop_mode:
+        compute_defs["Q_LOOP_GROUPS"] = str(q_loop_mode)
+    if mask_all:
+        compute_defs["MASK_ALL"] = "1"
     if not p["fp32_dest_acc"]:
         compute_defs["BF16_DST_WO"] = "1"
     if not (TAIL_ABL & 4):
@@ -545,8 +558,8 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
         writer_defs["DEFERRED_GATE"] = "1"
     if read_pace > 0:
         writer_defs["READ_PACE"] = str(read_pace)
-    if q_loop_groups:
-        writer_defs["Q_LOOP_GROUPS"] = "1"
+    if q_loop_mode:
+        writer_defs["Q_LOOP_GROUPS"] = str(q_loop_mode)
 
     q_a, k_a, v_a, m_a = q.buffer_address(), k.buffer_address(), v.buffer_address(), mask.buffer_address()
     wo_a, g_a, zin_a, zout_a = wo.buffer_address(), g.buffer_address(), z_in.buffer_address(), z_out.buffer_address()
@@ -649,7 +662,7 @@ def sdpa_tail(q, k, v, mask, g, wo, z_in, z_out, scale: float,
     key = (B, H, S_raw, S, q.dtype, k.dtype, v.dtype, g.dtype, mask.dtype, wo.dtype, z_in.dtype, z_out.dtype, buf_key,
            int(g.padded_shape[2]), int(mask.padded_shape[2]), int(mask.padded_shape[3]),
            bool(out_t), grid, ckc, TAIL_ABL, ZT_R_OVERRIDE, K_BUF_OVERRIDE,
-           Q_CHUNK_OVERRIDE, bool(Q_LOOP_GROUPS), bool(GATE_PACK_THREAD_EN), bool(ALIGN1_PLAIN), int(QK_SEED_SRCB),
+           Q_CHUNK_OVERRIDE, bool(Q_LOOP_GROUPS), int(Q_LOOP_ORDER), bool(MASK_ALL), bool(GATE_PACK_THREAD_EN), bool(ALIGN1_PLAIN), int(QK_SEED_SRCB),
            int(SUBEXP_SPLIT), bool(SUBEXP_XSGATE), bool(QK_TILEWISE_MAX),
            int(TAIL_STREAMING), int(SUBEXP_MATH_TILES),
            int(ZT_NCRISC_TILES), bool(ZIN_PREFETCH), int(READ_PACE),

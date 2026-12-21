@@ -34,6 +34,9 @@
 #ifndef Q_LOOP_GROUPS
 #define Q_LOOP_GROUPS 0
 #endif
+#ifndef MASK_ALL
+#define MASK_ALL 0
+#endif
 
 template <uint32_t tile_bytes, bool transpose, typename ReaderType>
 FORCE_INLINE uint32_t read_chunk_for_forwarding(
@@ -222,12 +225,12 @@ void kernel_main() {
     constexpr uint32_t ROW = 16 * 2;
     constexpr uint32_t FACE = 16 * ROW;
     constexpr uint32_t SEG = R * ROW;
-    const uint32_t STAGE = R * Sq_chunk_t * get_tile_size(cb_t_scratch);
+    const uint32_t STAGE = R * ((Q_LOOP_GROUPS == 2) ? Sqt : Sq_chunk_t) * get_tile_size(cb_t_scratch);
     volatile tt_l1_ptr uint32_t* zt_go_ptr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(ZT_GO_SEM_ID));
     volatile tt_l1_ptr uint32_t* zt_done_ptr =
         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(ZT_DONE_SEM_ID));
-    const uint32_t m_lo = (ZT_SPLIT_M < valid_q_tiles) ? ZT_SPLIT_M : valid_q_tiles;
-    const uint32_t m_hi = valid_q_tiles;
+    const uint32_t m_lo = (Q_LOOP_GROUPS == 2) ? ZT_SPLIT_M : ((ZT_SPLIT_M < valid_q_tiles) ? ZT_SPLIT_M : valid_q_tiles);
+    const uint32_t m_hi = (Q_LOOP_GROUPS == 2) ? Sqt : valid_q_tiles;
     const uint32_t q_base_n = m_lo * 32;
     const uint32_t q_cnt_n = (m_hi - m_lo) * 32;
     const uint32_t per_row_n = q_cnt_n / R;
@@ -305,7 +308,7 @@ void kernel_main() {
         send_zt_len_q(q0, b0, R, stage, q_lo, q_hi);
     };
 #if ZT_VAR_BLK
-    const uint32_t per_row_n_v2 = q_cnt_n / R;
+    const uint32_t per_row_n_v2 = (Q_LOOP_GROUPS == 2) ? ((q_cnt_n + R * q_num_chunks - 1) / (R * q_num_chunks)) : (q_cnt_n / R);
     uint32_t cur_buf = 0;
     uint32_t cur_b0 = local_batch_start;
     uint32_t cur_q0 = q0;
@@ -323,7 +326,13 @@ void kernel_main() {
         noc_semaphore_wait_min(zt_go_ptr, out_idx + 1);
 #if !(TAIL_ABL & 8)
 #if ZT_VAR_BLK
+#if Q_LOOP_GROUPS == 2
+        const uint32_t qi_out = out_idx % q_num_chunks;
+        const uint32_t q0_out_tile = qi_out * Sq_chunk_t;
+        if (cur_len == 0 && qi_out == 0 && need_flush_buf[cur_buf] && q_cnt_n > 0) {
+#else
         if (cur_len == 0 && need_flush_buf[cur_buf] && q_cnt_n > 0) {
+#endif
 #ifdef ARCH_BLACKHOLE
             noc_async_write_flushed_with_trid(TRID_ZOUT);
 #else
@@ -346,9 +355,19 @@ void kernel_main() {
         }
         const uint32_t stage = t_base + (blk & 1) * STAGE;
 #endif
+#if Q_LOOP_GROUPS == 2
+        for (uint32_t ml = 0; ml < ((TAIL_ABL & 128) ? 0 : Sq_chunk_t); ++ml) {
+            const uint32_t m = q0_out_tile + ml;
+            if (m < m_lo || m >= m_hi) {
+                continue;
+            }
+            const uint32_t src_tile = z_row_base + ml * z_tb;
+            uint32_t d_addr = stage + m * (32 * 2 * SEG) + r * ROW;
+#else
         for (uint32_t m = m_lo; m < ((TAIL_ABL & 128) ? m_lo : m_hi); ++m) {
             const uint32_t src_tile = z_row_base + m * z_tb;
             uint32_t d_addr = stage + m * (32 * 2 * SEG) + r * ROW;
+#endif
             for (uint32_t fh = 0; fh < 2; ++fh) {
                 uint32_t s_addr = src_tile + fh * (2 * FACE);
                 for (uint32_t q = 0; q < 16; ++q, s_addr += ROW, d_addr += 2 * SEG) {
@@ -370,13 +389,20 @@ void kernel_main() {
         asm volatile("" ::: "memory");
         *zt_done_ptr = out_idx + 1;
 #if ZT_VAR_BLK
+#if Q_LOOP_GROUPS == 2
+        const bool end_q_row = (qi_out + 1 == q_num_chunks);
+        const uint32_t new_len = end_q_row ? (cur_len + 1) : cur_len;
+        const bool close_blk = end_q_row && ((((nb_out + 1) & (R - 1)) == 0) || (nb_out + 1 == local_batch_end));
+        const uint32_t q0_out = 0;
+        const bool end_q_grp = false;
+#elif Q_LOOP_GROUPS == 1
         const uint32_t new_len = cur_len + 1;
-#if Q_LOOP_GROUPS
         const uint32_t item_i = out_idx % num_rows;
         const uint32_t q0_out = (out_idx / num_rows) * Sq_chunk_t;
         const bool end_q_grp = (item_i + 1 == num_rows);
         const bool close_blk = (((nb_out + 1) & (R - 1)) == 0) || end_q_grp;
 #else
+        const uint32_t new_len = cur_len + 1;
         const uint32_t q0_out = q0;
         const bool end_q_grp = (nb_out + 1 == local_batch_end);
         const bool close_blk = (((nb_out + 1) & (R - 1)) == 0) || end_q_grp;
@@ -388,12 +414,12 @@ void kernel_main() {
             }
             prev_buf = cur_buf;
             prev_b0 = cur_b0;
-            prev_q0 = cur_q0;
+            prev_q0 = (Q_LOOP_GROUPS == 2) ? 0 : cur_q0;
             prev_len = new_len;
             prev_sent = 0;
             has_prev = true;
             cur_buf ^= 1;
-#if Q_LOOP_GROUPS
+#if Q_LOOP_GROUPS == 1
             cur_b0 = end_q_grp ? local_batch_start : (nb_out + 1);
             cur_q0 = end_q_grp ? (q0_out + Sq_chunk_t) : q0_out;
 #else
@@ -408,7 +434,7 @@ void kernel_main() {
                 if (end_q > q_cnt_n) {
                     end_q = q_cnt_n;
                 }
-                send_zt_len_q(prev_q0, prev_b0, prev_len, t_base + prev_buf * STAGE, q_base_n + prev_sent, q_base_n + end_q);
+                send_zt_len_q((Q_LOOP_GROUPS == 2) ? 0 : prev_q0, prev_b0, prev_len, t_base + prev_buf * STAGE, q_base_n + prev_sent, q_base_n + end_q);
                 prev_sent = end_q;
                 if (prev_sent >= q_cnt_n) {
                     has_prev = false;
@@ -464,7 +490,31 @@ void kernel_main() {
         cb_push_back(cb_mask_in, mask_chunk_tiles);
     };
 
-#if Q_LOOP_GROUPS
+#if Q_LOOP_GROUPS == 2
+#if MASK_ALL
+    for (uint32_t mq = 0; mq < q_num_chunks; ++mq) {
+        preload_mask(mq * Sq_chunk_t);
+    }
+#endif
+    for (uint32_t r = 0; r < num_rows; ++r) {
+        const uint32_t nb = local_batch_start + r;
+        const uint32_t k_start_tile_id_r = k_tile_shape.id_of(nb, k_head, 0, 0);
+        const uint32_t v_start_tile_id_r = v_tile_shape.id_of(nb, v_head, 0, 0);
+        read_chunk_with_padding<k_tile_bytes>(
+            k_reader, cb_k_in, k_start_tile_id_r, kv_row_tile_count, DHt, Sk_chunk_t, DHt, barrier_threshold, true);
+        read_chunk_with_padding<v_tile_bytes>(
+            v_reader, cb_v_in, v_start_tile_id_r, kv_row_tile_count, vDHt, Sk_chunk_t, vDHt, barrier_threshold, false);
+        for (uint32_t qi = 0; qi < q_num_chunks; ++qi) {
+            const uint32_t i = r * q_num_chunks + qi;
+            q_chunk = qi;
+            q0 = qi * Sq_chunk_t;
+            q_row_start_tile = std::min(q0, valid_Sqt);
+            q_row_end_tile = std::min(q_row_start_tile + Sq_chunk_t, valid_Sqt);
+            q_row_tile_count = q_row_end_tile - q_row_start_tile;
+#if !MASK_ALL
+            preload_mask(q0);
+#endif
+#elif Q_LOOP_GROUPS == 1
     for (uint32_t qi = 0; qi < q_num_chunks; ++qi) {
         q_chunk = qi;
         q0 = qi * Sq_chunk_t;
@@ -491,6 +541,7 @@ void kernel_main() {
                 q_reader, cb_q_in, q_read_tile_id, q_row_tile_count, DHt, Sq_chunk_t, DHt, barrier_threshold);
         }
 
+#if Q_LOOP_GROUPS != 2
         // K
         uint32_t cb_k_start_address = 0;
         if (should_receive) {
@@ -530,6 +581,7 @@ void kernel_main() {
             noc_semaphore_set_remote(valid_semaphore_addr, receiver_semaphore_noc_addr);
         }
 
+#endif
         // Q subblock push (1st subblock early, rest in one burst).
         if constexpr (use_q_subblock_push) {
             read_q_subblock<q_tile_bytes>(
@@ -548,6 +600,7 @@ void kernel_main() {
             }
         }
 
+#if Q_LOOP_GROUPS != 2
         // V
         uint32_t cb_v_start_address = 0;
         if (should_receive) {
@@ -587,11 +640,14 @@ void kernel_main() {
             noc_semaphore_set_remote(valid_semaphore_addr, receiver_semaphore_noc_addr);
         }
 
+#endif
 #if ZT_SPLIT
         // 2-row lag: q_buf=k_buf=v_buf=2, so Q/K/V(i) are already pushed before draining z^T(i - 2).
         // NCRISC then copies+sends z^T(i - 2) in parallel with compute's sdpa(i - 1) and BRISC's z^T(i - 2).
         if (i >= 2) {
-#if Q_LOOP_GROUPS
+#if Q_LOOP_GROUPS == 2
+            drain_zt_half(local_batch_start + ((i - 2) / q_num_chunks), i - 2);
+#elif Q_LOOP_GROUPS == 1
             drain_zt_half(local_batch_start + ((i - 2) % num_rows), i - 2);
 #else
             drain_zt_half(nb - 2, i - 2);
@@ -604,7 +660,13 @@ void kernel_main() {
 #endif
 
 #if ZT_SPLIT
-#if Q_LOOP_GROUPS
+#if Q_LOOP_GROUPS == 2
+    const uint32_t total_items = num_rows * q_num_chunks;
+    if (total_items >= 2) {
+        drain_zt_half(local_batch_start + ((total_items - 2) / q_num_chunks), total_items - 2);
+    }
+    drain_zt_half(local_batch_start + ((total_items - 1) / q_num_chunks), total_items - 1);
+#elif Q_LOOP_GROUPS == 1
     const uint32_t total_items = num_rows * q_num_chunks;
     if (total_items >= 2) {
         drain_zt_half(local_batch_start + ((total_items - 2) % num_rows), total_items - 2);
