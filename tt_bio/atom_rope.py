@@ -66,6 +66,7 @@ def atom_qknorm_rope(
     *,
     lead_rows: int = 0,
     eps: float = 1e-6,
+    memory_config=None,
 ):
     """Return `(q, k, v)` from fused `qkv [B, N, 3*H*32]`, `cos/sin [B, 1, N, 32]`.
     Returns None if shape/layout/dtype is ineligible."""
@@ -101,16 +102,16 @@ def atom_qknorm_rope(
     gs = dev.compute_with_storage_grid_size()
     gx, gy = int(gs.x), int(gs.y)
     ncores = min(R, gx * gy)
-    dram = ttnn.DRAM_MEMORY_CONFIG
+    out_mc = memory_config or ttnn.DRAM_MEMORY_CONFIG
     N_kv = N + 2 * lead_rows
-    q_out = ttnn.allocate_tensor_on_device(ttnn.Shape([B, heads, N, TILE]), ttnn.bfloat16, ttnn.TILE_LAYOUT, dev, dram)
-    k_out = ttnn.allocate_tensor_on_device(ttnn.Shape([B, heads, N_kv, TILE]), ttnn.bfloat16, ttnn.TILE_LAYOUT, dev, dram)
-    v_out = ttnn.allocate_tensor_on_device(ttnn.Shape([B, heads, N_kv, TILE]), ttnn.bfloat16, ttnn.TILE_LAYOUT, dev, dram)
+    q_out = ttnn.allocate_tensor_on_device(ttnn.Shape([B, heads, N, TILE]), ttnn.bfloat16, ttnn.TILE_LAYOUT, dev, out_mc)
+    k_out = ttnn.allocate_tensor_on_device(ttnn.Shape([B, heads, N_kv, TILE]), ttnn.bfloat16, ttnn.TILE_LAYOUT, dev, out_mc)
+    v_out = ttnn.allocate_tensor_on_device(ttnn.Shape([B, heads, N_kv, TILE]), ttnn.bfloat16, ttnn.TILE_LAYOUT, dev, out_mc)
 
     from .tenstorrent import device_generation
     gen = device_generation()
     key = (gen, id(dev), gx, gy, B, N, heads, lead, eps,
-           qkv.memory_config().buffer_type, cos.memory_config().buffer_type, sin.memory_config().buffer_type)
+           qkv.memory_config().buffer_type, cos.memory_config().buffer_type, sin.memory_config().buffer_type, out_mc.buffer_type)
     prog = _CACHE.get(key)
     if prog is None:
         for k in [k for k in _CACHE if k[0] != gen]:

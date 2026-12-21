@@ -1272,7 +1272,7 @@ class SWAWindow:
                                            device=self.zero.device()))
         return self._batched[B]
 
-    def attend_framed(self, q, kf, vf, scale):
+    def attend_framed(self, q, kf, vf, scale, memory_config=None):
         """Pre-framed variant: kf, vf already carry `self.lead` zero rows at top and bottom."""
         import tt_bio.tenstorrent as _T
         from tt_bio import sdpa_generic as SG
@@ -1284,9 +1284,10 @@ class SWAWindow:
             vf = ttnn.reshape(vf, (1, H, NP + 2 * self.lead, dh))
         qb = ttnn.reshape(q, (1, H * nb, nq, dh))
         o = ttnn.allocate_tensor_on_device(ttnn.Shape([1, H * nb, nq, dh]), q.dtype, ttnn.TILE_LAYOUT,
-                                           q.device(), ttnn.DRAM_MEMORY_CONFIG)
+                                           q.device(), memory_config or ttnn.DRAM_MEMORY_CONFIG)
+        fid = ttnn.MathFidelity.LoFi if (lever("ef2_swa_lofi") and lofi_allowed() and not is_wormhole()) else ttnn.MathFidelity.HiFi2
         SG.sdpa(q.device(), qb, kf, vf, bias, o, nq, self.W, tuple(_T.COMPUTE_GRID_MAIN),
-                (ttnn.MathFidelity.HiFi2, True, False, False), scale, kv_window=(nb, self.W))
+                (fid, True, False, False), scale, kv_window=(nb, self.W))
         o = ttnn.reshape(o, (B, H // B, NP, dh))
         return ttnn.slice(o, [0, 0, 0, 0], [B, H // B, N, dh]) if NP != N else o
 
@@ -1434,16 +1435,22 @@ class SWAAttention(Module):
                     and head_dim == 32 and isinstance(attn_mask, SWAWindow)
                     and attn_mask.nb * attn_mask.NQ == int(qkv.shape[1])):
                 from . import atom_rope as _ar
-                fused_qkr = _ar.atom_qknorm_rope(qkv, cos, sin, self.n_heads, lead_rows=attn_mask.lead)
+                _atom_l1 = (ttnn.L1_MEMORY_CONFIG
+                            if (lever("ef2_atom_l1") and not is_wormhole()
+                                and _l1_fits(4 * _padded_bytes(tuple(x.shape), 2), 1.0, _DIT_L1_RESERVE))
+                            else None)
+                fused_qkr = _ar.atom_qknorm_rope(qkv, cos, sin, self.n_heads, lead_rows=attn_mask.lead, memory_config=_atom_l1)
             if fused_qkr is not None:
                 ttnn.deallocate(qkv)
                 q, kf, vf = fused_qkr
-                ctx = attn_mask.attend_framed(q, kf, vf, head_dim**-0.5)
+                ctx = attn_mask.attend_framed(q, kf, vf, head_dim**-0.5,
+                                              memory_config=q.memory_config() if lever("ef2_atom_l1") else None)
                 ttnn.deallocate(q); ttnn.deallocate(kf); ttnn.deallocate(vf)
                 if (res_x is not None and res_gate is not None and valid is not None
                         and lever("ef2_atom_out_res") and not is_wormhole()):
                     from . import atom_out as _ao
-                    fused_out = _ao.atom_out_res(res_x, x, res_gate, valid, ctx, self.gate_w, self.out_w, ckc=ck)
+                    _ao_mc = ctx.memory_config() if lever("ef2_atom_l1") else None
+                    fused_out = _ao.atom_out_res(res_x, x, res_gate, valid, ctx, self.gate_w, self.out_w, ckc=ck, memory_config=_ao_mc)
                     if fused_out is not None:
                         ttnn.deallocate(ctx)
                         return (fused_out, True)
@@ -1564,8 +1571,10 @@ class SWAAtomBlock(Module):
 
         if want_pre1 and lever("ef2_atom_ffn_fused") and not is_wormhole():
             from . import atom_ffn as _affn
+            _ffn_mc = (x.memory_config() if (lever("ef2_atom_l1") and x.memory_config() == ttnn.L1_MEMORY_CONFIG) else None)
             x_new = _affn.atom_ffn_blk(
                 x, cf, sf, gf, self.ffn_up_ab[0], self.ffn_up_ab[1], self.ffn_down, ckc=ck,
+                memory_config=_ffn_mc,
             )
             if x_new is not None:
                 if x is not c_l:
