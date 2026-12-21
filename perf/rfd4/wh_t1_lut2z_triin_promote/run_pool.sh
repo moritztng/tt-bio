@@ -176,8 +176,8 @@ if data["check_336_b4_on"]["chip"] != data["check_336_b4_off"]["chip"]:
     fail.append("336 b4 ON/OFF chip mismatch")
 on_b = data["check_336_b4_on"]["t1_builds"]
 off_b = data["check_336_b4_off"]["t1_builds"]
-on_tri_in = [b for b in on_b if not b.get("t1_or") and not b.get("stats")]
-off_tri_in = [b for b in off_b if not b.get("t1_or") and not b.get("stats")]
+on_tri_in = [b for b in on_b if not b.get("t1_or")]
+off_tri_in = [b for b in off_b if not b.get("t1_or")]
 if not on_tri_in or not all(b.get("sp_sig") == 4 and b.get("fgd") == 3 and b.get("nostall") is True for b in on_tri_in):
     fail.append(f"336 b4 ON tri_in did not engage sp_sig=4 fgd=3 nostall=True: {on_tri_in}")
 if any(b.get("sp_sig") == 4 for b in off_tri_in):
@@ -191,7 +191,7 @@ if not d_norm or d_norm != d_fast:
     fail.append(f"352 b4 normal vs --fast digest mismatch: {d_norm} vs {d_fast}")
 b512 = data["smoke_512_b1_normal"]["t1_builds"]
 b512_or = [b for b in b512 if b.get("t1_or")]
-b512_in = [b for b in b512 if not b.get("t1_or") and not b.get("stats")]
+b512_in = [b for b in b512 if not b.get("t1_or")]
 if not b512_or or any(b.get("sp_sig") != 2 or b.get("fgd") != 2 or b.get("nostall") is not False for b in b512_or):
     fail.append(f"512 b1 t1_or=True did not stay sp_sig=2 fgd=2 nostall=False: {b512_or}")
 if not b512_in or any(b.get("sp_sig") != 4 or b.get("fgd") != 3 or b.get("nostall") is not True for b in b512_in):
