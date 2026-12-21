@@ -586,7 +586,7 @@ class OF3DiffusionModule(Module):
     def denoise_cross_fold(self, rl_B, si_B, cl_pad_B, plm_B, zij_B, amc_B,
                            idx_B, kidx_list, valid_B, mb_list, mean_B,
                            tok_pad_B, tok_col_pad_B, NP, nb, n_token, n_tok_pad, cache,
-                           kidx_host=None, sp_meta=None):
+                           kidx_host=None, sp_meta=None, token_mask_host=None):
         """One denoising step for B distinct folds stacked on dim 0 (returns [B, NP, 3] TILE).
 
         Every fold keeps its own conditioning (`cl_pad_B`, `plm_B`, `zij_B`, `si_B`), its own
@@ -612,7 +612,8 @@ class OF3DiffusionModule(Module):
         ai_pad = pad_dim(ai, self._act_dtype, n_token, n_tok_pad)
         if ai_pad is not ai:
             ttnn.deallocate(ai)
-        a_b = self.dit(ai_pad, si_B, zij_B, tok_pad_B, tok_col_pad_B, cache=cache)
+        a_b = self.dit(ai_pad, si_B, zij_B, tok_pad_B, tok_col_pad_B, cache=cache,
+                       token_mask_host=token_mask_host)
         if a_b is not ai_pad:
             ttnn.deallocate(ai_pad)
         ai_ln = ttnn.layer_norm(a_b, weight=self.ln_a_w, epsilon=1e-5,

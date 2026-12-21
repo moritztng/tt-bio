@@ -619,12 +619,12 @@ def _exec_compact_dev_plm(dev, compute_kernel_config, sd: dict, preppeds: list,
     ttnn.deallocate(q_d); ttnn.deallocate(m_d)
 
     dlm_2d = ttnn.reshape(dlm, (M2, 3))
+    inv_u = vlm_u = None
     if notail:
         inv_u = ttnn.unsqueeze(inv_sq, -1)
         vlm_u = ttnn.unsqueeze(vlm, -1)
         inv_2d = ttnn.reshape(inv_u, (M2, 1))
         vlm_2d = ttnn.reshape(vlm_u, (M2, 1))
-        ttnn.deallocate(inv_u); ttnn.deallocate(vlm_u)
     else:
         inv_2d = ttnn.reshape(inv_sq, (M2, 1))
         vlm_2d = ttnn.reshape(vlm, (M2, 1))
@@ -644,7 +644,15 @@ def _exec_compact_dev_plm(dev, compute_kernel_config, sd: dict, preppeds: list,
 
     p0 = _rafe_pair(w_d3_enc, w_i1_enc, w_v1_enc)
     plm0_2d = _rafe_pair(w_d3_dm, w_i1_dm, w_v1_dm) if want_dm_aux else None
-    ttnn.deallocate(dlm); ttnn.deallocate(inv_sq); ttnn.deallocate(vlm)
+    # unsqueeze/reshape on TILE_LAYOUT can alias storage; only free unique buffers after consumers finish.
+    ttnn.deallocate(dlm)
+    _freed = set()
+    for _t in (inv_2d, vlm_2d, inv_u, vlm_u, inv_sq, vlm):
+        if _t is not None and _t.is_allocated():
+            _a = _t.buffer_address()
+            if _a not in _freed:
+                _freed.add(_a)
+                ttnn.deallocate(_t)
 
     cl_lm = ttnn.add(ttnn.unsqueeze(cl_l, 2), ttnn.unsqueeze(cl_m, 1))
     ttnn.deallocate(cl_l); ttnn.deallocate(cl_m)
@@ -668,7 +676,8 @@ def _exec_compact_dev_plm(dev, compute_kernel_config, sd: dict, preppeds: list,
 
     # Derive mask_trunked (pm * valid) and attention mask_bias on device (saves 15.6 MB H2D).
     if notail:
-        ttnn.deallocate(pm_4d)
+        if pm_4d.is_allocated() and pm_4d.buffer_address() != pm_3d.buffer_address():
+            ttnn.deallocate(pm_4d)
         pm_4d_s = ttnn.reshape(pm_3d, (B, nb, N_QUERY, N_KEY))
         valid_4d = ttnn.transpose(valid_B, -2, -1)  # [B, nb, 1, N_KEY]
         pm_tr_4d = ttnn.multiply(pm_4d_s, valid_4d)
