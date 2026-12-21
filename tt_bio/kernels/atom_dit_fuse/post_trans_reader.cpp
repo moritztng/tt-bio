@@ -47,6 +47,9 @@ void kernel_main() {
     constexpr uint32_t cb_scaler = tt::CBIndex::c_10;
     constexpr uint32_t cb_eps = tt::CBIndex::c_11;
     constexpr uint32_t TB = 2048;
+#ifndef W_TB
+#define W_TB 2048
+#endif
     constexpr uint32_t WO_T = KT * KT; // 16
 
     // Step 1: immediately push row 0 (o, g) so Compute begins o*sigmoid(g) while wo (32 KB) is read+mcast.
@@ -69,16 +72,16 @@ void kernel_main() {
     const uint32_t p_wo = get_write_ptr(cb_wo);
     if constexpr (MCAST) {
         if (is_sender) {
-            for (uint32_t t = 0; t < WO_T; ++t) noc_async_read_page(t, awo, p_wo + t * TB);
+            for (uint32_t t = 0; t < WO_T; ++t) noc_async_read_page(t, awo, p_wo + t * W_TB);
             noc_async_read_barrier();
             const uint32_t addrs[1] = {p_wo};
-            const uint32_t bytes[1] = {WO_T * TB};
+            const uint32_t bytes[1] = {WO_T * W_TB};
             weight_mcast::send<8>(addrs, bytes, 1);
         } else {
             weight_mcast::receive<8>();
         }
     } else {
-        for (uint32_t t = 0; t < WO_T; ++t) noc_async_read_page(t, awo, p_wo + t * TB);
+        for (uint32_t t = 0; t < WO_T; ++t) noc_async_read_page(t, awo, p_wo + t * W_TB);
         noc_async_read_barrier();
     }
     cb_push_back(cb_wo, WO_T);
