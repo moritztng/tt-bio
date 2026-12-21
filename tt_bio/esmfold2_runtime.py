@@ -2374,6 +2374,7 @@ _WH_FAST_KNOBS = (
     ("trimul_tail", "T1_LN_FUSED", 1),
     ("trimul_tail", "T2_LN_FUSED", 3),
     ("pair_swiglu_ws", "WS_LN_FAST", True),
+    ("bmm_res", "DRAM_TAIL_SPLIT", 8),
 )
 
 

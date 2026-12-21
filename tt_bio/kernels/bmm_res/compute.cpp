@@ -29,7 +29,6 @@ void kernel_main() {
     constexpr uint32_t SLOT = get_compile_time_arg_val(5);
     constexpr uint32_t BG = get_compile_time_arg_val(6);  // B8: b arrives bf16 in c_3, BG tiles at a time
     constexpr bool SAME_AB = get_compile_time_arg_val(7);
-    constexpr uint32_t TA_BATCH = get_compile_time_arg_val(8);
     const uint32_t count = get_arg_val<uint32_t>(1);
     const uint32_t tail_rc = get_arg_val<uint32_t>(4);
     constexpr uint32_t OG = NT % 4 == 0 ? 4 : (NT % 2 == 0 ? 2 : 1);
@@ -65,15 +64,37 @@ void kernel_main() {
             PACK((pack_reconfig_data_format(cb_out)));
         }
         cb_wait_front(cb_b, KT * NT);
-        for (uint32_t r0 = 0; r0 < rc; r0 += TA_BATCH) {
-            const uint32_t rcnt = rc - r0 < TA_BATCH ? rc - r0 : TA_BATCH;
-            if constexpr (TA) {
+#if defined(BRES_TA_RB) && (BRES_TA_RB > 1)
+        if constexpr (TA) {
+            for (uint32_t rb0 = 0; rb0 < rc; rb0 += BRES_TA_RB) {
+                const uint32_t nr = rc - rb0 < BRES_TA_RB ? rc - rb0 : BRES_TA_RB;
                 if constexpr (!SAME_AB) {
                     reconfig_data_format_srca(cb_b, cb_a_raw);
                 }
                 transpose_wh_init_short(cb_a_raw);
                 PACK((pack_reconfig_data_format(cb_a)));
-                for (uint32_t ri = 0; ri < rcnt; ++ri) {
+#ifdef BRES_TA_RINNER
+                cb_wait_front(cb_a_raw, BRES_TA_RB * KT);
+                for (uint32_t dr = 0; dr < nr; ++dr) {
+                    for (uint32_t k = 0; k < KT; k += 4) {
+                        const uint32_t nb = KT - k < 4 ? KT - k : 4;
+                        tile_regs_acquire();
+                        for (uint32_t i = 0; i < nb; ++i) {
+                            transpose_wh_tile(cb_a_raw, dr * KT + k + i, i);
+                        }
+                        tile_regs_commit();
+                        cb_reserve_back(cb_a, nb);
+                        tile_regs_wait();
+                        for (uint32_t i = 0; i < nb; ++i) {
+                            pack_tile(i, cb_a);
+                        }
+                        tile_regs_release();
+                        cb_push_back(cb_a, nb);
+                    }
+                }
+                cb_pop_front(cb_a_raw, BRES_TA_RB * KT);
+#else
+                for (uint32_t dr = 0; dr < nr; ++dr) {
                     for (uint32_t k = 0; k < KT; k += 4) {
                         const uint32_t nb = KT - k < 4 ? KT - k : 4;
                         cb_wait_front(cb_a_raw, nb);
@@ -92,13 +113,64 @@ void kernel_main() {
                         cb_push_back(cb_a, nb);
                     }
                 }
+#endif
                 if constexpr (!SAME_AB) {
                     reconfig_data_format_srca(cb_a_raw, cb_b);
                 }
                 mm_block_init_short(cb_a, cb_b, TB, OG, 1, KT);
                 PACK((pack_reconfig_data_format(cb_out)));
+                cb_wait_front(cb_a, nr * KT);
+                for (uint32_t dr = 0; dr < nr; ++dr) {
+                    for (uint32_t n = 0; n < NT; n += OG) {
+                        tile_regs_acquire();
+#ifndef BRES_NO_MM
+                        for (uint32_t k = 0; k < KT; ++k) {
+                            matmul_block(cb_a, cb_b, dr * KT + k, k * NT + n, 0, TB, OG, 1, KT);
+                        }
+#endif
+                        tile_regs_commit();
+                        cb_reserve_back(cb_out, OG);
+                        tile_regs_wait();
+                        pack_tile_block(0, cb_out, OG);
+                        tile_regs_release();
+                        cb_push_back(cb_out, OG);
+                    }
+                }
+                cb_pop_front(cb_a, nr * KT);
             }
-            for (uint32_t ri = 0; ri < rcnt; ++ri) {
+        } else
+#endif
+        {
+            for (uint32_t r = 0; r < rc; ++r) {
+                if constexpr (TA) {
+                    if constexpr (!SAME_AB) {
+                        reconfig_data_format_srca(cb_b, cb_a_raw);
+                    }
+                    transpose_wh_init_short(cb_a_raw);
+                    PACK((pack_reconfig_data_format(cb_a)));
+                    for (uint32_t k = 0; k < KT; k += 4) {
+                        const uint32_t nb = KT - k < 4 ? KT - k : 4;
+                        cb_wait_front(cb_a_raw, nb);
+                        tile_regs_acquire();
+                        for (uint32_t i = 0; i < nb; ++i) {
+                            transpose_wh_tile(cb_a_raw, i, i);
+                        }
+                        tile_regs_commit();
+                        cb_pop_front(cb_a_raw, SLOT ? SLOT : nb);
+                        cb_reserve_back(cb_a, nb);
+                        tile_regs_wait();
+                        for (uint32_t i = 0; i < nb; ++i) {
+                            pack_tile(i, cb_a);
+                        }
+                        tile_regs_release();
+                        cb_push_back(cb_a, nb);
+                    }
+                    if constexpr (!SAME_AB) {
+                        reconfig_data_format_srca(cb_a_raw, cb_b);
+                    }
+                    mm_block_init_short(cb_a, cb_b, TB, OG, 1, KT);
+                    PACK((pack_reconfig_data_format(cb_out)));
+                }
                 cb_wait_front(cb_a, KT);
                 for (uint32_t n = 0; n < NT; n += OG) {
                     tile_regs_acquire();
