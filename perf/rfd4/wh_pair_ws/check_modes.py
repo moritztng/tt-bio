@@ -32,6 +32,13 @@ def main() -> int:
         assert "pair_block_lofi_h2" in TR.BH_NORMAL_LEVERS
         assert "pair_block_lofi_h2" in TR.BH_FAST_LEVERS
         assert "pair_block_lofi_h2" in TR.TRAIN_DROPS
+        assert "trimul_bres_bh_dram" in TR.BH_NORMAL_LEVERS
+        assert "trimul_bres_bh_dram" in TR.BH_FAST_LEVERS
+        assert "trimul_bres_bh_dram" not in TR.NORMAL_LEVERS
+        assert "trimul_bres_bh_dram" not in TR.FAST_LEVERS
+        assert "trimul_bres_bh_dram" not in TR.WH_NORMAL_LEVERS
+        assert "trimul_bres_bh_dram" not in TR.WH_FAST_LEVERS
+        assert "trimul_bres_bh_dram" in TR.TRAIN_DROPS
         for name in ("t2_ln_nogb", "t2_retile_batch", "t2_sbw4"):
             assert name in TR.WH_NORMAL_LEVERS
             assert name in TR.WH_FAST_LEVERS
@@ -68,8 +75,8 @@ def main() -> int:
         T._FAST_MODE = orig_fast
     assert len(TR.WH_NORMAL_LEVERS) == 62, len(TR.WH_NORMAL_LEVERS)
     assert len(TR.WH_FAST_LEVERS) == 62, len(TR.WH_FAST_LEVERS)
-    assert len(TR.BH_NORMAL_LEVERS) == 61, len(TR.BH_NORMAL_LEVERS)
-    assert len(TR.BH_FAST_LEVERS) == 61, len(TR.BH_FAST_LEVERS)
+    assert len(TR.BH_NORMAL_LEVERS) == 62, len(TR.BH_NORMAL_LEVERS)
+    assert len(TR.BH_FAST_LEVERS) == 62, len(TR.BH_FAST_LEVERS)
     print(json.dumps({
         "ok": True,
         "wh_normal_count": len(TR.WH_NORMAL_LEVERS),
