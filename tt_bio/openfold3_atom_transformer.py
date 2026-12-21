@@ -158,7 +158,10 @@ class OF3AtomTransformer(Module):
         return v
 
     def _lin_ckc(self):
-        if self._act_dtype == ttnn.bfloat16 and (_T.lever("dit_hifi2") or _T.lever("dit_lofi")):
+        if self._act_dtype == ttnn.bfloat16 and (
+            (_T.lever("dit_hifi2") and _T.hifi2_allowed())
+            or (_T.lever("dit_lofi") and _T.lofi_allowed())
+        ):
             return self._ckc_hifi2
         return self.compute_kernel_config
 

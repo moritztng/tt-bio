@@ -1181,6 +1181,12 @@ void kernel_main() {
             reconfig_data_format_srca(cb_z);
             copy_tile_to_dst_init_short(cb_z);
             for (uint32_t i = 0; i < G; ++i) copy_tile(cb_z, t0 + i, G + i);
+#if defined(ARCH_WORMHOLE)
+            // tt-metal#36411: llk_unpack_A_init calls llk_unpack_dbg_feature_disable() for fp32 unpack_to_dest
+            // and never clears bit 11 on TRISC0, corrupting subsequent matmuls (row tile r >= 1).
+            UNPACK(tensix_sync());
+            UNPACK(reg_write(RISCV_DEBUG_REG_DBG_FEATURE_DISABLE, 0));
+#endif
             add_binary_tile_init();
             for (uint32_t i = 0; i < G; ++i) add_binary_tile(i, G + i, i);
 #ifdef T2_RNE
