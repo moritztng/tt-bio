@@ -2737,6 +2737,58 @@ def run_rfd4_trunk(keep: bool) -> dict:
     return row
 
 
+# CellGemma's parity leg: reuses tests/test_cellgemma_parity.py (CellGemmaTTNN vs
+# CellGemmaReference on non-multiple-of-32 prefill, per-layer intermediates, KV-cached
+# decode, and DEG parser; plus the Wormhole smoke test when running on WH). Requires no
+# downloaded checkpoint, so it runs on both tt-galaxy-wh-l and Blackhole in seconds.
+CELLGEMMA_PARITY_TESTS = ("tests/test_cellgemma_parity.py",)
+CELLGEMMA_PARITY_REQUIRED = ("test_non_multiple_of_32_prompt_length_parity",)
+CELLGEMMA_PARITY_TIMEOUT_S = 600
+
+
+def run_cellgemma_parity(keep: bool) -> dict:
+    """Run the CellGemma device-vs-reference parity suite on the pinned card. Returns a row."""
+    import xml.etree.ElementTree as ET
+    work = RUN_DIR / "perf" / "cellgemma" / "gate_parity"
+    if work.exists():
+        shutil.rmtree(work)
+    work.mkdir(parents=True, exist_ok=True)
+    junit = work / "junit.xml"
+    cmd = [sys.executable, "-m", "pytest", "-q", "-rs", "-p", "no:cacheprovider",
+           f"--junitxml={junit}", *CELLGEMMA_PARITY_TESTS]
+    print(f"\n{'='*70}\n[cellgemma] device parity vs torch reference "
+          f"({', '.join(CELLGEMMA_PARITY_TESTS)})\n{'='*70}", flush=True)
+    row = {"model": "cellgemma", "seconds": None, "tests": None, "failed": None, "skipped": None,
+           "gate": False, "error": None}
+    t0 = time.monotonic()
+    rc, timed_out = _run_fold(cmd, CELLGEMMA_PARITY_TIMEOUT_S, cwd=REPO_ROOT)
+    row["seconds"] = time.monotonic() - t0
+    if timed_out:
+        row["error"] = f"pytest timed out after {CELLGEMMA_PARITY_TIMEOUT_S}s"
+        return row
+    if not junit.exists():
+        row["error"] = f"pytest exited {rc} and wrote no junit report"
+        return row
+    s = ET.parse(junit).getroot()
+    s = s if s.tag == "testsuite" else s.find("testsuite")
+    n, fail, err, skip = (int(s.get(k, 0)) for k in ("tests", "failures", "errors", "skipped"))
+    row.update(tests=n, failed=fail + err, skipped=skip)
+    cases = {tc.get("name"): tc for tc in s.findall("testcase")}
+    missing_req = [
+        name for name in CELLGEMMA_PARITY_REQUIRED
+        if name not in cases or cases[name].find("skipped") is not None
+    ]
+    row["gate"] = n > 0 and fail + err == 0 and not missing_req
+    if not row["gate"]:
+        if missing_req:
+            row["error"] = f"required test(s) missing or skipped: {', '.join(missing_req)}"
+        else:
+            row["error"] = f"{fail + err} failed, {skip} skipped of {n} (log above)"
+    if not keep:
+        shutil.rmtree(work, ignore_errors=True)
+    return row
+
+
 # BindCraft 2's parity leg: the float64 grade of one design-gradient round, the harness BC4 graded
 # every lever with (perf/spd/bc2_stack_grade.py over perf/bcx_afgrad's `stack --ckpt`). The device's
 # dL/dlogits through the whole 4 + 48 block stack is compared with float64 autograd on the same
