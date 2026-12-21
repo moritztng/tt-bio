@@ -6190,7 +6190,7 @@ class ConfidenceModule(nn.Module):
             token_to_rep_atom, x_pred, cache=fold_cache, cache_key="token_to_rep_atom_idx"
         )
         d = torch.cdist(x_pred_repr, x_pred_repr)
-        dist_index = (d.unsqueeze(-1) > self.boundaries).sum(dim=-1).long()
+        dist_index = torch.bucketize(d, self.boundaries, right=False)
 
         mask = feats["token_pad_mask"].repeat_interleave(multiplicity, 0)
         pair_mask = mask[:, :, None] * mask[:, None, :]
