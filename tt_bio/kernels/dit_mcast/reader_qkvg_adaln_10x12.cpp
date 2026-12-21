@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // RISCV_1 (NOC_1): Zero-RTA 10x12 (120-core) fused AdaLN + qkvg reader.
-// 12-core distributed 2-pass LN per row-pair (same exact ring_sync + writes_flushed
-// handshake as fc12g_b2a_adaln_10x12), ring all-gather of a_t into cb_a[48], plus
-// bfp8 QKV bias read into cb_bias[8] and ones tile generation in cb_ones[2].
+// 12-core distributed 2-pass LN per row-pair using monotonic all_sync (sem 0/1)
+// and a single hardware semaphore (sem 4) monotonic 1-hop pipelined ring (bit-exact
+// to 11-core unicast, zero cb_flags polling race, zero NOC_1 all-to-all burst).
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
 #include "ttnn/kernel/dataflow/generate_reduce_scaler.hpp"
@@ -58,20 +58,18 @@ void kernel_main() {
     const auto sb_acc = TensorAccessor(sb_args, sb_addr);
     const auto b_acc  = TensorAccessor(b_args,  b_addr);
 
-    constexpr uint32_t cb_a        = tt::CBIndex::c_0;  // 48t bf16
-    constexpr uint32_t cb_bias     = tt::CBIndex::c_2;  // 8t bfp8_b
-    constexpr uint32_t cb_ones     = tt::CBIndex::c_5;  // 2t bf16
-    constexpr uint32_t cb_a_loc    = tt::CBIndex::c_7;  // 4t bf16
-    constexpr uint32_t cb_flags    = tt::CBIndex::c_10; // 2t bf16 (4096 B)
-    constexpr uint32_t cb_sc       = tt::CBIndex::c_12; // 4t bf16
-    constexpr uint32_t cb_sb       = tt::CBIndex::c_13; // 4t bf16
-    constexpr uint32_t cb_scaler   = tt::CBIndex::c_14; // 1t bf16
-    constexpr uint32_t cb_eps      = tt::CBIndex::c_15; // 1t fp32
-    constexpr uint32_t cb_ln_p     = tt::CBIndex::c_16; // 2t fp32
-    constexpr uint32_t cb_ln_parts = tt::CBIndex::c_17; // 24t fp32
-    constexpr uint32_t cb_f32      = tt::CBIndex::c_9;  // 4t fp32 (not used by reader)
-    constexpr uint32_t cb_at_loc   = tt::CBIndex::c_20; // 4t bf16
-    (void)cb_f32; (void)NT_Q;
+    constexpr uint32_t cb_a        = tt::CBIndex::c_0;
+    constexpr uint32_t cb_bias     = tt::CBIndex::c_2;
+    constexpr uint32_t cb_ones     = tt::CBIndex::c_5;
+    constexpr uint32_t cb_a_loc    = tt::CBIndex::c_7;
+    constexpr uint32_t cb_sc       = tt::CBIndex::c_12;
+    constexpr uint32_t cb_sb       = tt::CBIndex::c_13;
+    constexpr uint32_t cb_scaler   = tt::CBIndex::c_14;
+    constexpr uint32_t cb_eps      = tt::CBIndex::c_15;
+    constexpr uint32_t cb_ln_p     = tt::CBIndex::c_16;
+    constexpr uint32_t cb_ln_parts = tt::CBIndex::c_17;
+    constexpr uint32_t cb_at_loc   = tt::CBIndex::c_20;
+    (void)NT_Q;
 
     const uint32_t tb_a  = get_tile_size(cb_a);
     const uint32_t tb_b  = get_tile_size(cb_bias);
@@ -79,13 +77,16 @@ void kernel_main() {
     const uint32_t tb_sb = get_tile_size(cb_sb);
     const uint32_t tb_fp = get_tile_size(cb_ln_p);
 
+    // Hardware semaphores initialized to 0 by SemaphoreDescriptor (no racy local zeroing).
     volatile tt_l1_ptr uint32_t* b_cnt = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(0));
     volatile tt_l1_ptr uint32_t* b_go  = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(1));
+    volatile tt_l1_ptr uint32_t* hop   = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(4));
     const uint32_t b_cnt_addr = get_semaphore(0);
     const uint32_t b_go_addr  = get_semaphore(1);
+    const uint32_t hop_addr   = get_semaphore(4);
     uint32_t b_gen = 0;
+    uint32_t hop_exp = 0;
 
-    // Generate scaler (1/768), eps, ones (for qkv bias matmul), and load 8 bias tiles for c_idx.
     generate_reduce_scaler(cb_scaler, SCALER_BITS);
     {
         cb_reserve_back(cb_eps, 1);
@@ -95,9 +96,7 @@ void kernel_main() {
     }
     {
         cb_reserve_back(cb_ones, 2);
-        const uint32_t ob = get_write_ptr(cb_ones);
-        volatile tt_l1_ptr uint32_t* op = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ob);
-        // Col-0 ones (matches reader_qkvg_104.cpp): broadcasts bias row 0 across all 32 rows.
+        volatile tt_l1_ptr uint32_t* op = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_ones));
         for (uint32_t i = 0; i < 1024; ++i) op[i] = 0;
         for (uint32_t t = 0; t < 2; ++t) {
             uint32_t b32 = t * 512;
@@ -112,15 +111,16 @@ void kernel_main() {
         cb_reserve_back(cb_bias, 8);
         const uint32_t bw = get_write_ptr(cb_bias);
         const uint32_t b_off = c_idx * 8;
-        for (uint32_t i = 0; i < 8; ++i) {
-            noc_async_read_page(b_off + i, b_acc, bw + i * tb_b);
-        }
+        for (uint32_t i = 0; i < 8; ++i) noc_async_read_page(b_off + i, b_acc, bw + i * tb_b);
         noc_async_read_barrier();
         cb_push_back(cb_bias, 8);
     }
 
     const uint32_t ry = phys_y[r_idx];
     const uint64_t self_noc = get_noc_addr(mx, my, 0);
+    const uint32_t left_c = (c_idx == 0) ? 11u : (c_idx - 1u);
+    const uint64_t left_noc = get_noc_addr(phys_x[left_c], ry, 0);
+    const uint64_t left_hop = left_noc | hop_addr;
     uint64_t row_noc[12];
     for (uint32_t d = 0; d < 12; ++d) row_noc[d] = get_noc_addr(phys_x[d], ry, 0);
     const uint64_t leader_cnt_noc = row_noc[0] | b_cnt_addr;
@@ -132,16 +132,15 @@ void kernel_main() {
         ++b_gen;
         if (c_idx == 0) {
             noc_semaphore_wait_min(b_cnt, b_gen * 11u);
-            for (uint32_t d = 1; d < 12; ++d) {
-                noc_semaphore_inc(row_noc[d] | b_go_addr, 1);
-            }
+            for (uint32_t d = 1; d < 12; ++d) noc_semaphore_inc(row_noc[d] | b_go_addr, 1);
+            noc_async_writes_flushed();
         } else {
             noc_semaphore_inc(leader_cnt_noc, 1);
             noc_semaphore_wait_min(b_go, b_gen);
         }
     };
 
-    auto xchg_parts = [&]() {
+    auto ring_parts = [&]() {
         cb_reserve_back(cb_ln_parts, 24);
         cb_wait_front(cb_ln_p, 2);
         all_sync();
@@ -154,24 +153,38 @@ void kernel_main() {
         noc_async_read(self_noc | (src + 2048), parts_base + dst_off0 + 2048, 1024);
         noc_async_read(self_noc | (src + tb_fp), parts_base + dst_off1, 1024);
         noc_async_read(self_noc | (src + tb_fp + 2048), parts_base + dst_off1 + 2048, 1024);
-        for (uint32_t d = 0; d < 12; ++d) {
-            if (d == c_idx) continue;
-            const uint64_t dn = row_noc[d];
-            noc_async_write(src, dn | (parts_base + dst_off0), 1024);
-            noc_async_write(src + 2048, dn | (parts_base + dst_off0 + 2048), 1024);
-            noc_async_write(src + tb_fp, dn | (parts_base + dst_off1), 1024);
-            noc_async_write(src + tb_fp + 2048, dn | (parts_base + dst_off1 + 2048), 1024);
-        }
-        noc_async_read_barrier();
+        noc_async_write(src, left_noc | (parts_base + dst_off0), 1024);
+        noc_async_write(src + 2048, left_noc | (parts_base + dst_off0 + 2048), 1024);
+        noc_async_write(src + tb_fp, left_noc | (parts_base + dst_off1), 1024);
+        noc_async_write(src + tb_fp + 2048, left_noc | (parts_base + dst_off1 + 2048), 1024);
         noc_async_write_barrier();
+        noc_semaphore_inc(left_hop, 1);
+        noc_async_read_barrier();
         cb_pop_front(cb_ln_p, 2);
+
+        uint32_t slot = c_idx;
+        for (uint32_t s = 1; s <= 11; ++s) {
+            slot = (slot == 11) ? 0 : (slot + 1);
+            ++hop_exp;
+            noc_semaphore_wait_min(hop, hop_exp);
+            if (s < 11) {
+                const uint32_t o0 = slot * tb_fp;
+                const uint32_t o1 = (12 + slot) * tb_fp;
+                noc_async_write(parts_base + o0, left_noc | (parts_base + o0), 1024);
+                noc_async_write(parts_base + o0 + 2048, left_noc | (parts_base + o0 + 2048), 1024);
+                noc_async_write(parts_base + o1, left_noc | (parts_base + o1), 1024);
+                noc_async_write(parts_base + o1 + 2048, left_noc | (parts_base + o1 + 2048), 1024);
+                noc_async_write_barrier();
+                noc_semaphore_inc(left_hop, 1);
+            }
+        }
+        noc_async_write_barrier();
         all_sync();
         cb_push_back(cb_ln_parts, 24);
     };
 
     for (uint32_t mc = 0; mc < my_pairs; ++mc) {
         const uint32_t row0 = m_start + mc * 2, row1 = row0 + 1;
-
         cb_reserve_back(cb_a_loc, 4);
         cb_reserve_back(cb_sc, 4);
         cb_reserve_back(cb_sb, 4);
@@ -201,29 +214,40 @@ void kernel_main() {
         cb_push_back(cb_sc, 4);
         cb_push_back(cb_sb, 4);
 
-        xchg_parts();
-        xchg_parts();
+        ring_parts();
+        ring_parts();
 
         cb_reserve_back(cb_a, 48);
         cb_wait_front(cb_at_loc, 4);
         all_sync();
-        {
-            const uint32_t a_base = get_write_ptr(cb_a);
-            const uint32_t at_src = get_read_ptr(cb_at_loc);
-            const uint32_t two_t = 2 * tb_a;
-            noc_async_read(self_noc | at_src, a_base + my_a_off0, two_t);
-            noc_async_read(self_noc | (at_src + two_t), a_base + my_a_off1, two_t);
-            for (uint32_t d = 0; d < 12; ++d) {
-                if (d == c_idx) continue;
-                const uint64_t dn = row_noc[d];
-                noc_async_write(at_src, dn | (a_base + my_a_off0), two_t);
-                noc_async_write(at_src + two_t, dn | (a_base + my_a_off1), two_t);
+        const uint32_t a_base = get_write_ptr(cb_a);
+        const uint32_t at_src = get_read_ptr(cb_at_loc);
+        const uint32_t two_t = 2 * tb_a;
+        noc_async_read(self_noc | at_src, a_base + my_a_off0, two_t);
+        noc_async_read(self_noc | (at_src + two_t), a_base + my_a_off1, two_t);
+        noc_async_write(at_src, left_noc | (a_base + my_a_off0), two_t);
+        noc_async_write(at_src + two_t, left_noc | (a_base + my_a_off1), two_t);
+        noc_async_write_barrier();
+        noc_semaphore_inc(left_hop, 1);
+        noc_async_read_barrier();
+        cb_pop_front(cb_at_loc, 4);
+
+        uint32_t slot = c_idx;
+        for (uint32_t s = 1; s <= 11; ++s) {
+            slot = (slot == 11) ? 0 : (slot + 1);
+            ++hop_exp;
+            noc_semaphore_wait_min(hop, hop_exp);
+            if (s < 11) {
+                const uint32_t o0 = ((slot / 4) * 16 + (slot % 4) * 2) * tb_a;
+                const uint32_t o1 = o0 + 8 * tb_a;
+                noc_async_write(a_base + o0, left_noc | (a_base + o0), two_t);
+                noc_async_write(a_base + o1, left_noc | (a_base + o1), two_t);
+                noc_async_write_barrier();
+                noc_semaphore_inc(left_hop, 1);
             }
-            noc_async_read_barrier();
-            noc_async_write_barrier();
-            cb_pop_front(cb_at_loc, 4);
-            all_sync();
         }
+        noc_async_write_barrier();
+        all_sync();
         cb_push_back(cb_a, 48);
     }
     noc_async_write_barrier();
