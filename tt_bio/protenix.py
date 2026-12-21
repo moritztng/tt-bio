@@ -475,8 +475,16 @@ MOL1_DIT_BH = frozenset({"dit_shoist", "atom_mm16", "adaln_mod"})
 # Full-fold normal ABBA (.33, 160 W, AICLK 1325-1350 MHz): 9TH6_512 55.242 -> 52.528 s (1.0517x, +2.714 s),
 # 28VJ_512 49.320 -> 48.024 s (1.0270x, +1.296 s). Both opm_prologue and opm_fused_chunked also passed their
 # two-set --fast grades and are armed on --fast; Boltz-2's resident opm_fused remains untouched.
+# relp_gather joined MOL1_BH_L3 (normal + --fast) after passing 4 paired grades on Galaxy .33 (ttnn 0.68.0,
+# _ttnn.so md5 1038d032, kernel_ierisc.ld:88 24*1024; 44 paired folds/set, seed 101 + 3 warm, 160 W):
+# S11 normal PASS (DockQ +0.0025 [-0.0034, +0.0098], CA-lDDT +0.0003, TM +0.0009, pLDDT -0.0001, docking 32/44,
+# pose 0.434 A vs 0.877 A floor, reproducible 0.045 A); S512 normal PASS (DockQ +0.0057 [-0.0015, +0.0142],
+# CA-lDDT -0.0002, docking 32/44, pose 0.527 A vs 1.497 A floor, reproducible 0.063 A); S11 --fast PASS
+# (DockQ -0.0026 [-0.0089, +0.0035], CA-lDDT +0.0005, pLDDT +0.0001, docking 32/44, pose 0.721 A vs 0.898 A floor,
+# reproducible 0.128 A); S512 --fast PASS (DockQ +0.0233 [+0.0025, +0.0573], CA-lDDT +0.0015, pLDDT +0.0003,
+# docking 31/44 -> 32/44, pose 0.512 A vs 1.681 A floor).
 # Evidence: state/bxf/MOL1.md, state/bxf/VERDICT-mol1.md, state/bxf/OPMPROLOGUE.md, state/bxf/OPMGRADE.md,
-# state/bxf/OPMGRADE-FAST.md, state/bxf/MOL1-FAST-OPM.md.
+# state/bxf/OPMGRADE-FAST.md, state/bxf/MOL1-FAST-OPM.md, state/bxf/MOL1-SEAM-DIT.md.
 MOL1_BH_L3 = frozenset({
     "triatt_sdpa_tail", "triatt_tail_zt", "triatt_pack_grid", "triatt_tail_t_pipe", "pair_x8t", "ws_lut2",
     "ws_hsplit", "ws_ln", "ws_ln_resid", "pair_ln", "pair_ln_hm", "apb_qkvg", "apb_sdpa", "apb_qkvf", "apb_cat",
@@ -484,7 +492,7 @@ MOL1_BH_L3 = frozenset({
     "trimul_t1b8", "trimul_t2_psig", "trimul_bres_bh", "dit_mask_mcast", "dit_kv_res", "dit_q128", "dit_rec_k",
     "dit_step_mm", "dit_gres", "dit_mmgate", "dit_lean", "dit_hifi2", "dit_adaln_m5", "dit_mask_bf16", "adaln32",
     "atom_frame", "atom_adaln32", "atom_ws", "atom_kvcat", "atom_gres", "small_mm", "pz_rows_dev", "dit_shoist_mm",
-    "dit_ew_f32", "trimul_t1b8_near", "opm_prologue", "opm_fused_chunked"})
+    "dit_ew_f32", "trimul_t1b8_near", "opm_prologue", "opm_fused_chunked", "relp_gather"})
 # trimul_t2cm leaves normal mode with this stack: the T2 tail levers supersede it.
 MOL1_BH_L3_DROP = frozenset({"trimul_t2cm"})
 # Graded in NORMAL mode only, so they come off --fast until they carry a --fast grade of their own.
@@ -591,7 +599,17 @@ MOL1_WH = MOL1_T1 | DIT_MM_WH | TRIATT_Q10_WH | X8_WH | BRES_NORMAL | T1_PSIG | 
 # seed 103 off its interface on Wormhole, and ws_ln, trimul_sig6 and dit_mod16 bought nothing on Wormhole, so Mol-1
 # takes none of it. Times and the accuracy grade: state/mol1/evidence/fast/ROOT.md and state/pvd-wh-mol1.md.
 MOL1_WH_FAST = MOL1_BH_512 | GIN_W8_FAST | OPM_B8CFG_FAST | MOL1_WH_T2_FAST
-MOL1_BH_FAST = FAST_LEVERS
+# Blackhole --fast adds the shared trunk pack graded on Galaxy .33 (ttnn 0.68.0, _ttnn.so md5 1038d032,
+# kernel_ierisc.ld:88 24*1024; 44 paired folds/set, seed 101 + 3 warm, 160 W):
+# S11 PASS (DockQ -0.0060 [-0.0134, +0.0008], CA-lDDT -0.0005, TM -0.0038, pLDDT +0.0004, worst -0.002,
+# docking 32/44 vs 32/44, reproducible subset 2/11 median 0.202 A vs 0.60 A bar);
+# S512 PASS (DockQ +0.0257 [+0.0015, +0.0629], CA-lDDT +0.0010, TM +0.0071, pLDDT -0.0005, worst -0.017,
+# docking 32/44 vs 31/44, most-reproducible <=1.2 A 3/11 median 0.226 A).
+# trimul_t1_wstream stays --fast-only (failed S512 normal on TM CI [-0.0176, -0.0014]).
+# Evidence: state/bxf/MOL1-TRUNK-PACK.md.
+MOL1_BH_FAST = FAST_LEVERS | frozenset({
+    "trimul_t1_wstream", "ws_hsplit_wmc", "triatt_tail_pg", "triatt_stream",
+    "ws_lofi", "trimul_t1_lofi", "trimul_bres_lofi", "trimul_t2_lofi"})
 from .eltwise_fusion import scale_add, norm_residual, gated_add
 
 
@@ -4202,7 +4220,10 @@ class Protenix:
             return ([out[0]], [out[1]]) if return_confidence else [out]
         conds, auxs = [], []
         for feats in feats_list:
-            cond, aux = self._trunk_cond(feats, progress_fn=progress_fn, n_cycles=n_cycles, seed=seed)
+            cond, aux = self._trunk_cond(
+                feats, progress_fn=progress_fn, n_cycles=n_cycles, seed=seed,
+                return_confidence=return_confidence, dev_z_budget=B,
+            )
             conds.append(cond)
             auxs.append(aux)
         merged = merge_conds(self.diffusion, conds)
@@ -4226,7 +4247,16 @@ class Protenix:
     def _confidence_for(self, aux, feats, coords):
         """Confidence head for one prediction's coords (N,3). Same device/host split and the
         same NT>=128 gate fold() uses, and like fold() it frees the resident tensors after."""
-        s_inputs, s_trunk, z_trunk = aux["s_inputs"], aux["s_trunk"], aux["z_trunk"].result()
+        s_inputs, s_trunk = aux["s_inputs"], aux["s_trunk"]
+        z_base = aux.get("z_base")
+        if z_base is not None:
+            _T.settle_shape_keyed()
+            z_base_dev = self.confidence_head.z_base_upload(z_base.result())
+            try:
+                return self.confidence_head.confidence_device(s_inputs, s_trunk, z_base_dev, coords, feats)
+            finally:
+                self.confidence_head.drop_device_resident()
+        z_trunk = aux["z_trunk"].result()
         if self.confidence_head.device_confidence_enabled() and aux["NT"] >= 128:
             z_base_dev = self.confidence_head.z_base_device(s_inputs, s_trunk, z_trunk)
             try:
@@ -4240,7 +4270,8 @@ class Protenix:
         relp = feats["relp"] if "relp" in feats else self._generate_relp(feats)
         return relp, self.trunk.host_inputs(feats, relp, feats["token_bonds"], NT)
 
-    def _trunk_cond(self, feats, *, progress_fn=None, n_cycles=None, seed=None):
+    def _trunk_cond(self, feats, *, progress_fn=None, n_cycles=None, seed=None,
+                    return_confidence=True, want_distogram=False, dev_z_budget=1):
         """Trunk plus the t-independent diffusion conditioning for one target: everything
         fold() does before the sampler. Returns (cond, aux); aux carries what the confidence
         head needs. fold() and fold_many() share this so a batched fold runs the same trunk
@@ -4259,18 +4290,41 @@ class Protenix:
         Np = int(z_tt.shape[1])
         s_trunk_pad = self._to_host(s_trunk_tt, (Np, s_trunk_tt.shape[-1]))
         s_trunk = s_trunk_pad[:NT]
-        # Raw trunk z, for the confidence head only. Read now, while z_tt exists, but untilized on
-        # the host lane: the chip goes straight on to the pair conditioning. aux carries a Future.
         C_Z = self.trunk.C_Z
-        z_trunk = hostlane.to_torch(ttnn.from_device(z_tt),
-                                    lambda z: z.float().reshape(Np, Np, C_Z)[:NT, :NT])
+        ch = self.confidence_head
+        z_base = None
+        pre_dist = None
+        if not return_confidence:
+            z_trunk = hostlane.done(None)
+        elif (ch.device_confidence_enabled() and NT >= 128
+              and z_tt.dtype == ttnn.bfloat16
+              and z_tt.volume() * 2 * dev_z_budget
+              <= _T.concat_host_bytes() // (8 if dev_z_budget == 1 else 4)):
+            # Keep trunk z on device across the seam: build resident bf16 z_base (and
+            # distogram logits if requested) directly from z_tt before _diffusion_pair_cond
+            # consumes and deallocates z_tt, avoiding the full (Np, Np, C_Z) PCIe round trip.
+            z_base = hostlane.done(ch.z_base_from_device(s_inputs, z_tt, NT))
+            if want_distogram:
+                pre_dist = hostlane.done(self.distogram_logits_device(z_tt, NT))
+            z_trunk = hostlane.done(None)
+        else:
+            # Raw trunk z, for the confidence head only. Read now, while z_tt exists, but untilized on
+            # the host lane: the chip goes straight on to the pair conditioning. aux carries a Future.
+            z_trunk = hostlane.to_torch(ttnn.from_device(z_tt),
+                                        lambda z: z.float().reshape(Np, Np, C_Z)[:NT, :NT])
         F = torch.nn.functional
         relp_p = F.pad(relp, (0, 0, 0, Np - NT, 0, Np - NT), value=_pad_poison()) if Np > NT else relp
-        # diffusion pair conditioning (once, t-independent): conditioned pair_z
-        pz = self._diffusion_pair_cond(z_tt, relp_p, device=self._pz_device())
-        # diffusion p_lm cache also carries the (conditioned) pair-z broadcast to atom pairs; the DiT
-        # pair input is t-independent, so LN(pair_z) is made once (or the host biases of the fp32 fallback)
-        z_term, pz_cond = self._pair_z_seam(pz, Np, fi["a2t"], nb, nq, nk)
+        try:
+            # diffusion pair conditioning (once, t-independent): conditioned pair_z
+            pz = self._diffusion_pair_cond(z_tt, relp_p, device=self._pz_device())
+            # diffusion p_lm cache also carries the (conditioned) pair-z broadcast to atom pairs; the DiT
+            # pair input is t-independent, so LN(pair_z) is made once (or the host biases of the fp32 fallback)
+            z_term, pz_cond = self._pair_z_seam(pz, Np, fi["a2t"], nb, nq, nk)
+        except Exception:
+            if z_base is not None:
+                from .esmc import _free_ttnn_tensors
+                _free_ttnn_tensors(z_base.result())
+            raise
         p_lm = p_lm + z_term
         if Np > NT:
             s_inputs_c = F.pad(s_inputs, (0, 0, 0, Np - NT), value=_pad_poison())
@@ -4283,7 +4337,8 @@ class Protenix:
         # 4) EDM sampler
         cond = {"s_trunk": s_trunk_pad, "s_inputs": s_inputs_c, "c_l": c_l,
                 "p_lm": p_lm, "S": S_c, "mask_trunked": mt.float(), "n_real_atoms": N, **pz_cond}
-        return cond, dict(N=N, NT=NT, s_inputs=s_inputs, s_trunk=s_trunk, z_trunk=z_trunk)
+        return cond, dict(N=N, NT=NT, s_inputs=s_inputs, s_trunk=s_trunk, z_trunk=z_trunk,
+                          z_base=z_base, pre_dist=pre_dist)
 
     def _trunk_stage(self, feats, *, progress_fn=None, n_cycles=None, seed=None, msa_sample=None,
                      keep_padded=False):
@@ -4468,12 +4523,19 @@ class Protenix:
             import tt_bio.tenstorrent as _TTd
             _TTd.require_trace_region("fold(trace=True)")
         _T.program_cache_for(_T.input_shapes(feats), self.dev)
-        cond, _aux = self._trunk_cond(feats, progress_fn=progress_fn, n_cycles=n_cycles, seed=seed)
+        cond, _aux = self._trunk_cond(
+            feats, progress_fn=progress_fn, n_cycles=n_cycles, seed=seed,
+            return_confidence=return_confidence,
+            want_distogram=bool(return_confidence and return_logits),
+        )
         N, NT = _aux["N"], _aux["NT"]
         s_inputs, s_trunk, z_trunk = _aux["s_inputs"], _aux["s_trunk"], _aux["z_trunk"]
-        # The device confidence head's sample-invariant z_base is built on the host lane while the
-        # diffusion runs; the chip used to wait for it, and for z_trunk's untilize, at its entry.
-        z_base = self._confidence_start(s_inputs, z_trunk, NT) if return_confidence else None
+        z_base = _aux.get("z_base")
+        pre_dist = _aux.get("pre_dist")
+        if z_base is None and return_confidence:
+            # The device confidence head's sample-invariant z_base is built on the host lane while the
+            # diffusion runs; the chip used to wait for it, and for z_trunk's untilize, at its entry.
+            z_base = self._confidence_start(s_inputs, z_trunk, NT)
         import os as _os, time as _time
         if _os.environ.get("TT_PROTENIX_DBG_COND"):
             self._dbg_cond = cond
@@ -4543,7 +4605,8 @@ class Protenix:
             # report pTM/ipTM/pLDDT per sample. n_sample==1 returns a single dict
             # (back-compat); n_sample>1 returns a list aligned with coords.
             confs = self._confidences(s_inputs, s_trunk, z_trunk, z_base, list(coords), feats,
-                                      keep_logits=return_logits, later=confidence_later)
+                                      keep_logits=return_logits, later=confidence_later,
+                                      pre_dist=pre_dist)
             return coords, _conf_shape(confs, n_sample)
         return coords
 

@@ -215,8 +215,13 @@ struct LnCbs {
 // cb_x. After the Kt blocks cb_x holds the unit's 32 row tiles in the order the plain form reads them, packed in cb_x's
 // format (bfp8 at a batch, as `pair_x8t` packs the moved x), so everything after is the plain form on the same bits.
 // The NOC gather of T2CM / T2m and their one-tile-a-round transposes are what lost to the move (state/rfn/WH-FUSE.md).
+#if defined(T2_RT_ALIAS) && T2_RT_ALIAS
+constexpr uint32_t cb_rm = tt::CBIndex::c_28;    // RETILE aliased onto c_16: 64 bf16 tiles (rm 0..31, tz 32..63)
+constexpr uint32_t cb_tz = tt::CBIndex::c_28;
+#else
 constexpr uint32_t cb_rm = tt::CBIndex::c_28;    // RETILE: 32 row-major pages, bf16
 constexpr uint32_t cb_tz = tt::CBIndex::c_29;    // RETILE: the 32 tilized [c x j] tiles, bf16
+#endif
 #ifdef T2_RES32
 static_assert(false, "T2_RETILE is the stream16 form");
 #endif
