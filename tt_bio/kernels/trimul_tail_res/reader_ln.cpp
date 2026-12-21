@@ -180,7 +180,7 @@ void kernel_main() {
                 w = get_write_ptr(xin_cb);
 #ifdef T2_ROT
                 uint32_t base_p = (bb * Kt * 32 + ct * 32) * StSt;
-                uint32_t slot = (blk + ct * 32) % StSt;
+                uint32_t slot = (blk + bb * Kt * 32 + ct * 32) % StSt;
                 for (uint32_t c = 0; c < (NOREAD ? 0 : 32); ++c, w += txi, base_p += StSt) {
                     noc_async_read_page(base_p + slot, x, w);
                     if (++slot == StSt) slot = 0;
