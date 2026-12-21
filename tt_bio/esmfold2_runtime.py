@@ -421,7 +421,7 @@ def _disto_from_dev(dh_wrap, z):
     ttnn.deallocate(ht)
     ttnn.add_(h, dm.b)
     L = z.seq_len
-    if (lever("ef2_disto_lane") and not is_wormhole() and hostlane.enabled()
+    if (T.lever("ef2_disto_lane") and not is_wormhole() and hostlane.enabled()
             and h.dtype == ttnn.bfloat16 and h.layout == ttnn.TILE_LAYOUT):
         rm = ttnn.to_layout(h, ttnn.ROW_MAJOR_LAYOUT)
         ttnn.deallocate(h)
