@@ -850,13 +850,22 @@ def weighted_rigid_align(true_coords, pred_coords, weights, mask, precomputed_w=
     out_shape = torch.broadcast_shapes(true_coords.shape, pred_coords.shape)
     *batch_size, num_points, dim = out_shape
     if precomputed_w is not None:
-        weights, w_sum = precomputed_w
+        if len(precomputed_w) == 3:
+            weights, w_sum, w_norm = precomputed_w
+        else:
+            weights, w_sum = precomputed_w
+            w_norm = None
     else:
         weights = (mask * weights).unsqueeze(-1)
         w_sum = weights.sum(dim=-2, keepdim=True)
+        w_norm = None
 
-    true_centroid = (true_coords * weights).sum(dim=-2, keepdim=True) / w_sum
-    pred_centroid = (pred_coords * weights).sum(dim=-2, keepdim=True) / w_sum
+    if w_norm is not None:
+        true_centroid = (true_coords * w_norm).sum(dim=-2, keepdim=True)
+        pred_centroid = (pred_coords * w_norm).sum(dim=-2, keepdim=True)
+    else:
+        true_centroid = (true_coords * weights).sum(dim=-2, keepdim=True) / w_sum
+        pred_centroid = (pred_coords * weights).sum(dim=-2, keepdim=True) / w_sum
     true_coords_centered = true_coords - true_centroid
     pred_coords_centered = pred_coords - pred_centroid
 
@@ -5712,7 +5721,8 @@ class AtomDiffusion(Module):
                 _am_f = am.float()
                 if not torch.any(_am_f.sum(dim=-1) < (shape[-1] + 1)):
                     _w = (_am_f * _am_f).unsqueeze(-1)
-                    L["w"] = (_w, _w.sum(dim=-2, keepdim=True))
+                    _ws = _w.sum(dim=-2, keepdim=True)
+                    L["w"] = (_w, _ws, _w / _ws)
             m.set_time_schedule(sched)
             state.append(L)
 
@@ -5743,7 +5753,7 @@ class AtomDiffusion(Module):
             times_k = self.c_noise(torch.full((b_lane,), t_hat, device=self.device))
             times_hosts.append(models[0]._host_tt_time(times_k))
             sched_info.append((t_hat, self.noise_scale**2 * (t_hat**2 - sigma_tm**2),
-                               c_in_s, c_skip_s, c_out_s, step_scale * (sigma_t - t_hat)))
+                               c_in_s, c_skip_s, c_out_s, step_scale * (sigma_t - t_hat), ps))
 
         # Try cross-block shared persistent trace across all lanes (skips recapture on every block after block 0).
         p_items = []
@@ -5784,18 +5794,18 @@ class AtomDiffusion(Module):
             for step_idx, (sigma_tm, sigma_t, gamma) in enumerate(steps):
                 if progress_fn and step_idx % 10 == 0:
                     progress_fn("diffusion", step=step_idx, total=len(steps))
-                t_hat_k, _, c_in_k, _, _, _ = sched_info[step_idx]
+                _, _, c_in_k, _, _, _, ps_k = sched_info[step_idx]
                 t_host_k = times_hosts[step_idx]
                 for L in state:
                     if L["pending"] is not None:
                         finish(L)
                     t_hat, noisy = noisy_input(L, sigma_tm, gamma)
                     if prep_lanes is not None and L["b_pk_v"] is not None and int(noisy.shape[0]) == int(state[0]["coords"].shape[0]):
-                        L["b_pk_n"].copy_(noisy * c_in_k)
+                        torch.mul(noisy, c_in_k, out=L["b_pk_n"])
                         r_host = ttnn_mod.from_torch(L["b_pk_v"], layout=ttnn_mod.ROW_MAJOR_LAYOUT,
                                                      dtype=ttnn_mod.bfloat16)
                         L["handle"] = L["model"].launch_prepared(L["tr"], L["N_tr"], r_host, t_host_k)
-                        padded_sigma = torch.full((1,), t_hat_k, device=self.device).view(1, 1, 1)
+                        padded_sigma = ps_k
                     else:
                         padded_sigma, r_noisy, times = self._precondition(noisy, t_hat)
                         L["handle"] = L["model"].launch_traced(r_noisy, times, **L["cond"])
