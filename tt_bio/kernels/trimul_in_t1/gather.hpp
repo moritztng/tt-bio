@@ -584,8 +584,37 @@ struct Gather {
                 }
             }
             // IL 16 / IL 32 bfp8 exponents: overlapped with in-flight mantissa writes.
+            // IL 16 uses non-volatile SWAR 4x4 byte transpose writing contiguous uint32_t per output tile
+            // (cuts T1 b8_aL_bD_il16_lf 864.8 -> 753.8 us, -111 us/call, bit-identical to transpose4).
             if constexpr (B8 && IL >= 16 && !(SKIP & 32)) {
-                if constexpr ((NB & 3u) == 0u) {
+                if constexpr (IL == 16 && (NB & 3u) == 0u) {
+                    const uint32_t ro_base = (r0 >> 4) * 32;
+                    for (uint32_t j = 0; j < NB; j += 4) {
+                        const uint32_t c = c0 + j;
+                        const uint32_t bo = (c >> 4) * 32 + (c & 15);
+                        uint32_t* d0p = reinterpret_cast<uint32_t*>(gbase + (j + 0) * SB + ro_base);
+                        uint32_t* d1p = reinterpret_cast<uint32_t*>(gbase + (j + 1) * SB + ro_base);
+                        uint32_t* d2p = reinterpret_cast<uint32_t*>(gbase + (j + 2) * SB + ro_base);
+                        uint32_t* d3p = reinterpret_cast<uint32_t*>(gbase + (j + 3) * SB + ro_base);
+                        for (uint32_t side = 0; side < 2; ++side) {
+                            const uint32_t so = bo + side * 16;
+                            const uint32_t doff = side * 4;
+                            for (uint32_t iq = 0; iq < 4; ++iq) {
+                                const uint32_t* sp = reinterpret_cast<const uint32_t*>(src + (iq * 4) * TB8 + so);
+                                const uint32_t w0 = sp[0], w1 = sp[TB8 / 4], w2 = sp[2 * TB8 / 4], w3 = sp[3 * TB8 / 4];
+                                const uint32_t a0 = (w0 & 0x00FF00FFu) | ((w1 & 0x00FF00FFu) << 8);
+                                const uint32_t a1 = ((w0 >> 8) & 0x00FF00FFu) | (w1 & 0xFF00FF00u);
+                                const uint32_t b0 = (w2 & 0x00FF00FFu) | ((w3 & 0x00FF00FFu) << 8);
+                                const uint32_t b1 = ((w2 >> 8) & 0x00FF00FFu) | (w3 & 0xFF00FF00u);
+                                d0p[doff + iq] = (a0 & 0x0000FFFFu) | ((b0 & 0x0000FFFFu) << 16);
+                                d1p[doff + iq] = (a1 & 0x0000FFFFu) | ((b1 & 0x0000FFFFu) << 16);
+                                d2p[doff + iq] = (a0 >> 16) | (b0 & 0xFFFF0000u);
+                                d3p[doff + iq] = (a1 >> 16) | (b1 & 0xFFFF0000u);
+                            }
+                        }
+                    }
+                    asm volatile("" ::: "memory");
+                } else if constexpr ((NB & 3u) == 0u) {
                     for (uint32_t j = 0; j < NB; j += 4) {
                         const uint32_t c = c0 + j;
                         for (uint32_t side = 0; side < 2; ++side) {
