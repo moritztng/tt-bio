@@ -2369,7 +2369,12 @@ _BH_FAST_EXTRA = ("+ef2_dev_pair_state+ef2_dev_lm_dropout"
                   "+dit_fc12g_fpu+ef2_atom_out_res+dit_qkvg_sig+ef2_adaln_g1_fast"
                   "+ef2_adaln_fsig+ef2_sc_in_hoist+ef2_shoist_b8out+ef2_disto_lane"
                   "+ef2_qkvg_l1+ef2_atom_l1+ef2_lm6_lofi+ef2_conf_exp_bf16"
-                  "+ef2_cond_pair_ws+ef2_coda2_b8+dit_kv_res")
+                  "+ef2_cond_pair_ws+ef2_coda2_b8+dit_kv_res"
+                  "+trimul_bres_bh_dram+trimul_t2pk+t2_ln_nogb+t2_ln_fold_gb"
+                  "+t2_retile_batch+t2_sbw4+t2_pk_mb4+t2_rt_alias"
+                  "+pair_trans_pb+trimul_ln_fused"
+                  "+ef2_edm_fused+dit_gres_10x12+dit_fc12g_b2a_120+dit_gres_ingate"
+                  "+ef2_atom_adaln_qkv_rope")
 # Blackhole NORMAL takes none of these, and that is a measured verdict, not an omission. The same group was
 # armed in normal mode and graded on both accuracy sets, 11 complexes x 5 seeds x 5 samples a leg: the
 # 512-token set failed on pose (median same-seed deviation 2.487 A against a 1.859 A bar) and the full set on
@@ -2406,6 +2411,8 @@ def fold_levers(fast: bool) -> str:
 BH_KNOB_SKIPS: list[str] = []
 _BH_KNOBS = (
     ("trimul_tail", "T2_ROT_CM", True),
+    ("trimul_tail", "T2PK_ROT", True),
+    ("pair_swiglu_ws", "Z8_SEED", True),
     ("trimul_tail", "T2_LN_BLK", 4),
     ("trimul_tail", "T2_LN_FAST", True),
     ("trimul_tail", "T2_HIFI2", True),
