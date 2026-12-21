@@ -1595,8 +1595,22 @@ whole complex (Rg KS `d=0.1875`, `p=0.2134`, `13.8124` vs `13.8166 A`, delta `-0
 seed floor, bond/clash `p=1.0`, paired Kabsch CA RMSD median `1.011 A` vs `15.057 A` seed floor, `64/64`
 under) and chain B (Rg KS `d=0.1875`, `p=0.2091`, `6.0840` vs `6.0675 A`, delta `+0.0165 A`, bond/clash
 `p=1.0`, paired CA RMSD median `0.561 A` vs `4.558 A` seed floor, `64/64` under; `63/64` base vs `64/64`
-cand unique; `1,588/1,588` generated CIFs finite across Stage 4, `2,002,293` atoms, zero non-finite). On
-Wormhole `336 b4` the same lever reached `-0.228..-0.234 s/d`, below the Wormhole `0.25 s/d` bar. The
+cand unique; `1,588/1,588` generated CIFs finite across Stage 4, `2,002,293` atoms, zero non-finite).
+On Wormhole, `T1_OR_WH_V2=True` (opt-in via `TT_BIO_LEVERS=+trimul_t1_or`; stays off in
+`WH_NORMAL_LEVERS` and `WH_FAST_LEVERS`) auto-selects `rb=1, pj_dbl=1, xc_bfp8=1, ln_mb=1, wr_mode=2,
+zo_op=1, drop_eps=1, fast_copy=1, ovlp=1, pre_defer=0` (`1,168,128 B` inside WH's `1,186,110 B` L1 cap,
+overlapping `pj` row L1 copies with `z` NoC reads via `T1OR_OVLP`). On `.103` (`AICLK 1000 MHz` median
+every leg), alternating single-chip ABBA at `336 b4` (chip 25) cuts `design_s/d` from `12.0239` to
+`11.7613 s/d` (`-0.2626 s/d`, `1.0223x`, digests `0c204de4f173a8ad`/`6b0d2f2de3205238`, wall
+`12.2375 -> 11.9786 s/d`, `-0.2589 s/d`, `1.0216x`), and Stage 4 auto-profile `n=32`/arm binder grade
+(chip 14, `12.0228 -> 11.7781 s/d`, `-0.2447 s/d`, wall `12.2853 -> 12.0019 s/d`) passes whole complex
+(Rg KS `d=0.1875`, `p=0.6347`, `21.1162` vs `21.0412 A`, delta `+0.0750 A` inside `0.6172 A` seed floor,
+paired CA RMSD median `2.373 A` vs `27.992 A` floor, `32/32` under) and chain B (Rg KS `d=0.09375`,
+`p=0.9992`, `17.1600` vs `17.0147 A`, delta `+0.1454 A`, paired CA RMSD median `2.550 A` vs `22.524 A`
+floor, `32/32` under; `32/32` unique/arm; `152/152` CIFs finite, `375,671` atoms, zero non-finite).
+Multi-shape smokes (`+trimul_t1_or`, `AICLK 1000 MHz`): `128 b8` `2.0649 s/d`, `256 b4` `7.4765 s/d`,
+`336 b1` `16.1660 s/d`, `512 b1` `31.3750 s/d`, `352 b4` normal `11.6218` vs `--fast` `11.6268 s/d`
+bit-identical (`4e19a05cb135b1f1`). The
 512-token trunk goes from 23.84 to 23.17 s a design (1.029x, 1350 MHz, paired), 384 1.024x and 256 1.032x; the
 designed chain moves 2.45 A median against a 37.7 A seed-to-seed spread and the binder grade passes.
 The pair stream is stored in block-fp8 between sublayers (`pair_bfp8z`, RFD4's set only): every kernel that writes it
