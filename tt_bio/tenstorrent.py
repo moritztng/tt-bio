@@ -17110,7 +17110,8 @@ class Transition(Module):
             self._ws_cache["ptpb"] = _pair_trans_pb.weights(
                 self.weights["fc1.weight"].t(), self.weights["fc2.weight"].t(),
                 self.weights["fc3.weight"].t(), self.device,
-                dtype=ttnn.bfloat16, half_w1=bool(_pair_trans_pb.W1_HALF),
+                dtype=(ttnn.bfloat8_b if getattr(_pair_trans_pb, "W8", False) else ttnn.bfloat16),
+                half_w1=bool(_pair_trans_pb.W1_HALF),
             )
         w12, w3 = self._ws_cache["ptpb"]
         return _pair_trans_pb.pair_trans_pb(
