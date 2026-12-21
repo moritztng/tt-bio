@@ -45,6 +45,8 @@ TAIL_ABL = 0
 ZT_R_OVERRIDE = 0
 K_BUF_OVERRIDE = 0
 Q_CHUNK_OVERRIDE = 0
+# Q_LOOP_GROUPS: put q_pf=1, batch_pf=min(n_groups, B//8) so each group loops over all q_chunks.
+Q_LOOP_GROUPS = False
 # Bit-exact Blackhole switches for sdpa_tail (0/False reverts to legacy sdpa_standard / unsplit writer)
 ALIGN1_PLAIN = True
 PACK_ODD_EDGE = True
@@ -200,7 +202,13 @@ def plan_chunks(S: int, B: int, n_groups: int = 6) -> tuple[int, int, int, int] 
         return None
     k_chunk = S
     q_chunk = Q_CHUNK_OVERRIDE if Q_CHUNK_OVERRIDE else (192 if S > 512 else min(256, S))
-    q_pf = -(-S // q_chunk)
+    q_num_chunks = -(-S // q_chunk)
+    if Q_LOOP_GROUPS and q_num_chunks > 1 and S % q_chunk == 0 and (q_chunk // TILE) >= 2:
+        batch_pf = min(n_groups, B // 8)
+        if batch_pf < 1:
+            return None
+        return q_chunk, k_chunk, batch_pf, 1
+    q_pf = q_num_chunks
     if q_pf > n_groups:
         return None
     batch_pf = min(n_groups // q_pf, B // 8)
@@ -282,6 +290,8 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
     qk_chunk_tiles = Sq_chunk_t * Sk_chunk_t
     g_stride_t = int(g.padded_shape[2]) // TILE
     gate_g = SG.valid_granularity(Sq_chunk_t, max(p["dst_size"] // 2, 1))
+    if Q_LOOP_GROUPS and Sq_chunk_t >= 2 and Sq_chunk_t % 2 == 0 and (Sq_chunk_t // 2) < gate_g:
+        gate_g = Sq_chunk_t // 2
     use_v4 = (
         want_streaming
         and TAIL_STREAMING == 4
@@ -302,7 +312,8 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
     kv_trid = bool(KV_TRID) and (not wh)
     read_pace = 0 if wh else int(READ_PACE)
     zin_prefetch = bool(ZIN_PREFETCH) and (not wh)
-    use_reader_tail = use_zt_split or (read_pace > 0) or kv_trid
+    q_loop_groups = bool(Q_LOOP_GROUPS) and use_v4 and (q_pf == 1) and (p["q_num_chunks"] > 1) and (S % q_chunk == 0)
+    use_reader_tail = use_zt_split or (read_pace > 0) or kv_trid or q_loop_groups
     zt_split_m = Sq_chunk_t - min(int(ZT_NCRISC_TILES), Sq_chunk_t // 2) if use_zt_split else Sq_chunk_t
     keep_cbs = {29} if use_v4 else set()  # cb_sum_A for ping-pong deferred GATE(nb-1)
     unused_cbs = _UNUSED_ONE_K_CBS - keep_cbs
@@ -367,7 +378,7 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
     if use_zt_split and chosen_kb < 2:
         # ZT_SPLIT's 2-row lag requires double-buffered Q/K/V (k_buf == 2) to avoid reader/writer deadlock.
         use_zt_split = False
-        use_reader_tail = (read_pace > 0) or kv_trid
+        use_reader_tail = (read_pace > 0) or kv_trid or q_loop_groups
         zt_split_m = Sq_chunk_t
     cbs = [ttnn.CBDescriptor(
         total_size=n * page, core_ranges=core_grid,
@@ -483,14 +494,18 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
         reader_defs["KV_TRID"] = "1"
     if read_pace > 0:
         reader_defs["READ_PACE"] = str(read_pace)
+    if q_loop_groups:
+        reader_defs["Q_LOOP_GROUPS"] = "1"
 
     compute_defs = dict(common_defs)
+    if q_loop_groups:
+        compute_defs["Q_LOOP_GROUPS"] = "1"
     if not p["fp32_dest_acc"]:
         compute_defs["BF16_DST_WO"] = "1"
     if not (TAIL_ABL & 4):
         compute_defs["GATE_EPILOGUE"] = "1"
         compute_defs["GATE_POLY"] = "2"
-        compute_defs["GATE_GRANULARITY"] = str(SG.valid_granularity(Sq_chunk_t, max(ds // 2, 1)))
+        compute_defs["GATE_GRANULARITY"] = str(gate_g)
         if not p["fp32_dest_acc"] and GATE_PACK_THREAD_EN and not is_wormhole():
             compute_defs["GATE_PACK_THREAD"] = "1"
     if TAIL_ABL:
@@ -530,6 +545,8 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
         writer_defs["DEFERRED_GATE"] = "1"
     if read_pace > 0:
         writer_defs["READ_PACE"] = str(read_pace)
+    if q_loop_groups:
+        writer_defs["Q_LOOP_GROUPS"] = "1"
 
     q_a, k_a, v_a, m_a = q.buffer_address(), k.buffer_address(), v.buffer_address(), mask.buffer_address()
     wo_a, g_a, zin_a, zout_a = wo.buffer_address(), g.buffer_address(), z_in.buffer_address(), z_out.buffer_address()
@@ -632,7 +649,7 @@ def sdpa_tail(q, k, v, mask, g, wo, z_in, z_out, scale: float,
     key = (B, H, S_raw, S, q.dtype, k.dtype, v.dtype, g.dtype, mask.dtype, wo.dtype, z_in.dtype, z_out.dtype, buf_key,
            int(g.padded_shape[2]), int(mask.padded_shape[2]), int(mask.padded_shape[3]),
            bool(out_t), grid, ckc, TAIL_ABL, ZT_R_OVERRIDE, K_BUF_OVERRIDE,
-           Q_CHUNK_OVERRIDE, bool(GATE_PACK_THREAD_EN), bool(ALIGN1_PLAIN), int(QK_SEED_SRCB),
+           Q_CHUNK_OVERRIDE, bool(Q_LOOP_GROUPS), bool(GATE_PACK_THREAD_EN), bool(ALIGN1_PLAIN), int(QK_SEED_SRCB),
            int(SUBEXP_SPLIT), bool(SUBEXP_XSGATE), bool(QK_TILEWISE_MAX),
            int(TAIL_STREAMING), int(SUBEXP_MATH_TILES),
            int(ZT_NCRISC_TILES), bool(ZIN_PREFETCH), int(READ_PACE),

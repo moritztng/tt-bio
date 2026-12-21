@@ -131,6 +131,8 @@ REJECTS: dict = {}
 L1_OUTS = None
 #: when True and L1_OUTS includes any of q/k/v/g, omit head_pitch (unnecessary in L1, saves 6% tiles)
 L1_NO_HP = True
+#: minimum free L1 bytes/core left for triatt_sdpa_tail CBs when placing triatt_ln outputs in L1
+MIN_FREE_L1 = 650_000
 
 
 def _reject(why, x):
@@ -436,7 +438,7 @@ def ln_qkvgb_heads(x, ln_w, ln_b, w, ckc, n_heads, head_dim, bias_channels, grid
                 est += bias_channels * ((shp[0] + TILE - 1) // TILE) * mt_pad * MG.tile_bytes(ttnn.bfloat16)
             # Leave >= 650 KB/core free for sdpa_tail CBs (Boltz-2 H=4 S=512 "qgb" is ~611 KB/core;
             # OpenDDE v2 H=16 S=512 "qgb" is ~2.45 MB/core and would starve sdpa_tail, crashing stock SDPA on L1 mask).
-            if (est + cores - 1) // cores <= lcf - 650_000:
+            if (est + cores - 1) // cores <= lcf - MIN_FREE_L1:
                 l1_set = cand
     hp = 0 if (L1_NO_HP and (l1_set & {"q", "k", "v", "g"})) else (head_pitch(MT) if pitch and shp[1] == MT * TILE else 0)
     STATS[3] += hp
