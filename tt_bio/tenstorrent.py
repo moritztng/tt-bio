@@ -18028,7 +18028,7 @@ class PairformerLayer(Module):
                     and lever("pair_trans_pb") and not is_wormhole()):
                 pb_w = self.attention_pair_bias._ptpb_folded()
                 if pb_w is not None:
-                    pb_l1 = ((lever("apb_qkvf_bf16") or lever("single_track_fuse"))
+                    pb_l1 = (lever("apb_qkvf_bf16") and not lever("single_track_fuse")
                              and _l1_fits(_padded_bytes((1, self.attention_pair_bias.n_heads,
                                                          int(z.shape[1]), int(z.shape[2])), 2),
                                           1.5, _DIT_L1_RESERVE))
