@@ -6,6 +6,29 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
 ## [Unreleased]
 
 ### Changed
+- **ESMFold2 (6B) Blackhole `--fast` 3.0x stack** (`2ebdaa3007`, `1d31d0f72e`, zero env vars, 160 W Blackhole
+  Galaxy, `cfcb_512`): promotes `T2PK_ROT` / `t2pk` / `pair_trans_pb h2` / `lnf3` / `10x12` / `edm_step` / `aqr`
+  on top of the 2.5x promotion (`38bc44f755`, `2.7363 s/fold/chip` at `B=6`, `2.54x` vs 8x A100 ColabFold-CUDA;
+  `3.3003 s` at `B=1`), reaching `2.26 s/fold/chip` at `B=6` (`3.08x` vs 8x A100). Both `s512-fast` and
+  `full-fast` 55-fold accuracy grades pass on Blackhole; `10/10` size sweep (`256` to `1536`, normal and
+  `--fast`) passes.
+- **OpenDDE v2 Blackhole `--fast` 2.5x stack** (`05c162718d`, zero env vars): enables `dit_fc12g_b2a_96`,
+  restores fp32 accumulation on `dit_gres_96`, fuses DiT block pair-bias projection, and caches EDM schedule
+  tensors. Warm `cfcb_512 --fast` (160 W Galaxy, `1340 MHz` median AICLK) reaches `14.270 s` (`2.579x` vs
+  8x A100 ColabFold-CUDA). Four 44-fold S11/S512 `--fast` accuracy grades pass.
+- **OpenFold3 Blackhole `--fast` 2.5x stack** (`14bf7cbe9a`, zero env vars): enables the 22-lever `ptpblofi`
+  stack via `OpenFold3.bh_fast_scope()`, keeping normal mode, Wormhole, and other models unchanged. Warm
+  `cfcb_512 --fast` (160 W Galaxy, `1337 MHz` median AICLK) reaches `2.3857 s/fold/chip` at `B=6` (`2.512x`
+  vs 8x A100 ColabFold-CUDA; `3.3858 s` at `B=1`). S512 and S11 44-fold `--fast` accuracy grades pass.
+- **Mol-1 Blackhole `--fast` 2.5x stack** (`1d9b2db590`, hotfix `f0c826652a`, zero env vars): enables
+  `dit_gres_96`, `dit_fc12g_b2a_96`, `dit_act_l1`, `dit_act_l1_tok`, `dit_qkvf_h2`, and `dit_sdpa_rd` on
+  `MOL1_BH_FAST` while restoring `adaln_at` in `FAST_LEVERS`. Warm `cfcb_512 --fast` (160 W Galaxy,
+  `1337-1350 MHz` AICLK) reaches `8.751 s` at `B=1` (`2.528x` vs 8x A100 ColabFold-CUDA) and `7.878 s/fold`
+  at `B=4` (`2.808x`). S512 and S11 44-fold `--fast` accuracy grades pass.
+- **Wormhole default promotions**: promotes `boltz2` lean stacks, `diffusion_trace` default-on, and
+  `dit_fc123g` (`7957e72fcf`, `4c158a66c2`); `openfold3` `pair_trans_pb` on Wormhole `--fast` (`3294267f48`);
+  and `esmfold2` graded atom/cond/disto stacks on Wormhole normal and `--fast` (`05450dba1a`, `3ba487e1a3`,
+  `8cf876a3eb`).
 - **Promote Wormhole `trimul_t1_or` v2 into RFD4 Wormhole defaults** (`WH_T1_OR_LEVERS` in
   `WH_NORMAL_LEVERS` / `WH_FAST_LEVERS`, `63 -> 64` stacked on `t2_sig_lut2`; stays in `UNGRADED_LEVERS`
   and `TRAIN_DROPS`, off `NORMAL_LEVERS` and `FAST_LEVERS`; `BH_*` untouched at `62`). Stacked
