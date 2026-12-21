@@ -1364,16 +1364,42 @@ class AtomTransformer(_KeyedWeights, Module):
         lead = -(-self.PAD_LEFT // nq) * nq
         return lead, -(-(lead - self.PAD_LEFT + self.N_KEYS) // nq) * nq
 
-    def _superset_bias(self, z, mask_trunked, nb):
+    def _superset_bias(self, z, mask_trunked, nb, mask_cache=None):
         """Pair bias z (B*nb, H, nq, nk) + window validity (B'*nb, nq, nk, host) -> the superset
         bias (B, H*nb, nq, W), heads-major to match `_attention_superset`'s scores.
 
-        Built on the host from the device z: once per fold, and the key-axis shift by 16 is not a
-        tile-aligned pad on the device. Valid entries keep z's exact value. For the fused SDPA the
-        bias is pre-divided by the scale, which that kernel applies to the mask too."""
+        Uses an on-device pad+mask path (zero to_torch syncs) when B == 1 and fused SDPA is
+        active, sharing the uploaded validity mask across blocks via `mask_cache`. Falls back to
+        the host path otherwise. Valid entries keep z's exact value; invalid entries get -1e4*scale."""
         H, nq, nk = self.N_HEADS, self.N_QUERIES, self.N_KEYS
         lead, W = self._superset()
         sl = lead - self.PAD_LEFT
+        B = z.shape[0] // nb
+        if mask_cache is not None and B == 1 and (self._sdpa or self._sdpa32):
+            scale = float(self.HEAD_DIM ** 0.5)
+            out_dtype = ttnn.bfloat16 if self._sdpa else z.dtype
+            neg_val = -1e4 * scale
+            mkey = (id(mask_trunked), B, nb, H, nq, nk, sl, W, scale, str(out_dtype))
+            pair = mask_cache.get(mkey)
+            if pair is None:
+                valid = (mask_trunked.float() >= 0.5).float().reshape(B, 1, nb, nq, nk)
+                valid_w = torch.nn.functional.pad(valid, (sl, W - nk - sl), value=0.0)
+                valid_h = valid_w.expand(B, H, nb, nq, W).reshape(B, H * nb, nq, W).contiguous()
+                inv_h = (1.0 - valid_h) * neg_val
+                v_dev = ttnn.from_torch(valid_h, dtype=out_dtype, layout=ttnn.TILE_LAYOUT, device=self.device)
+                i_dev = ttnn.from_torch(inv_h, dtype=out_dtype, layout=ttnn.TILE_LAYOUT, device=self.device)
+                pair = (v_dev, i_dev)
+                mask_cache[mkey] = pair
+            v_dev, i_dev = pair
+            zt = ttnn.reshape(ttnn.permute(z, (1, 0, 2, 3)), (1, H * nb, nq, nk))
+            zrm = ttnn.to_layout(zt, ttnn.ROW_MAJOR_LAYOUT)
+            zpad = ttnn.pad(zrm, [(0, 0), (0, 0), (0, 0), (sl, W - nk - sl)], 0.0)
+            zpad_t = ttnn.to_layout(zpad, ttnn.TILE_LAYOUT)
+            if out_dtype != zpad_t.dtype:
+                zpad_t = ttnn.typecast(zpad_t, out_dtype)
+            zpad_t = ttnn.clamp(zpad_t, min=-1e4)
+            z_sc = ttnn.multiply(zpad_t, scale)
+            return ttnn.add(ttnn.multiply(z_sc, v_dev), i_dev)
         zh = ttnn.to_torch(z).float()
         B = zh.shape[0] // nb
         pad = torch.where(mask_trunked.float() < 0.5, -1e9, 0.0).reshape(-1, nb, 1, nq, nk)
@@ -1598,7 +1624,7 @@ class AtomTransformer(_KeyedWeights, Module):
                           torch.zeros_like(mask_trunked)).unsqueeze(1)  # (nb,1,nq,nk)
         return ttnn.from_torch(pad, layout=ttnn.TILE_LAYOUT, device=self.device, dtype=self.dtype)
 
-    def precompute_biases(self, p, mask_trunked):
+    def precompute_biases(self, p, mask_trunked, mask_cache=None):
         """Per-block atom-pair bias + the pad bias -- both pure functions of (p, mask_trunked),
         which are FIXED across diffusion sampling steps. Compute once per fold; replay via
         __call__(bias_cache=...) to avoid recomputing them every step (24->1 per fold)."""
@@ -1606,7 +1632,7 @@ class AtomTransformer(_KeyedWeights, Module):
                  for b in range(self.n_blocks)]
         if _ATOM_SUPERSET:
             # The pad bias is folded into each block's superset bias; merge_conds reads None.
-            zs = [self._superset_bias(z, mask_trunked, mask_trunked.shape[0]) for z in z_pre]
+            zs = [self._superset_bias(z, mask_trunked, mask_trunked.shape[0], mask_cache=mask_cache) for z in z_pre]
             for z in z_pre:
                 ttnn.deallocate(z)
             return (zs, None)
@@ -2204,8 +2230,14 @@ class DiffusionModule(_KeyedWeights):
         # atom-transformer (enc + dec) pair/pad biases: pure functions of p (=p_dev, fixed) and
         # the window mask -> precompute once; replayed every step via bias_cache.
         mtf = cond["mask_trunked"].float()
-        cond["atxE_bias"] = self.atxE.precompute_biases(cond["p_dev"], mtf)
-        cond["atxD_bias"] = self.atxD.precompute_biases(cond["p_dev"], mtf)
+        _mc = {}
+        try:
+            cond["atxE_bias"] = self.atxE.precompute_biases(cond["p_dev"], mtf, mask_cache=_mc)
+            cond["atxD_bias"] = self.atxD.precompute_biases(cond["p_dev"], mtf, mask_cache=_mc)
+        finally:
+            for _v, _i in _mc.values():
+                ttnn.deallocate(_v)
+                ttnn.deallocate(_i)
         if compute_terms:
             self._atom_terms(cond)
 
