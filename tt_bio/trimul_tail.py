@@ -3277,7 +3277,7 @@ def _t1_or_select_cfg(pkey, mask_tag, nb, w8, split, b8, il, fg, dbl_out, fgd, z
 def _build_t1(x, ln_w, ln_b, wpT, wgT, wgo, outs, grid, ckc, mask, eps, il, nb, b8=False, group=0, ln1=0, xn=None,
               split=False, mcast=False, fg=False, pair=False, launch=None, stats=None, gm=False, opts=None,
               no_gb=0, xn8=False, b8b=False, wstream=False, wpair=0, pair4=None,
-              zpipe=None, gout_fl=None, outer_res=None, z_out=None, t1_or_cfg=None):
+              zpipe=None, gout_fl=None, outer_res=None, z_out=None, t1_or_cfg=None, sigpoly_ov=None):
     """The program of channel group `group` of the T1_PLANS entry for this call, `il` row tiles per item.
     `ln1` (T1_LN1): 1 the launch also writes xn into `xn`, 2 it reads xn as `x` and runs no layer_norm.
     `launch`: this launch's (Q0, QN, N0, NG) from t1_layout, else t1_group's for `group`.
@@ -3400,7 +3400,7 @@ def _build_t1(x, ln_w, ln_b, wpT, wgT, wgo, outs, grid, ckc, mask, eps, il, nb, 
         abl.append(("T1_ZPIPE", str(eff_zpipe)))
     if eff_gout_fl:
         abl.append(("T1_GOUT_FL", str(eff_gout_fl)))
-    sp_sig = _sigpoly(True, allow_lut2z=True)
+    sp_sig = _sigpoly(True, allow_lut2z=True) if sigpoly_ov is None else int(sigpoly_ov)
     if _t1_psig() or (fg and sp_sig and not RNE & 2):
         abl.append(("T1_PSIG", "1"))
         if T1_PSIG_FIRST:
@@ -3760,6 +3760,10 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
     no_gb = no_gb_or
     xn8 = xn8_or
     or_opts = _t1_or_eff_opts() if use_or else None
+    lut2z_ns_req = bool(
+        is_wormhole() and not use_or and stats is None and not pair and not wstream
+        and fg and not (RNE & 2) and x.dtype == ttnn.bfloat8_b
+        and want_wpair and want_pair4 and SIGPOLY and SIGPOLY_OV is None and _lever("t1_lut2z_ns"))
     key = ("t1", l1_out, tuple(x.padded_shape), x.dtype, tuple(wpT.padded_shape), tuple(wgo.padded_shape), tuple(grid),
            ckc, mask is not None, float(eps), sp_sig, RNE, nb,
            T1_RB, T1_SBW, T1_ABL, _t1_psig(), bool(T1_PSIG_FIRST), t1_opts,
@@ -3767,7 +3771,7 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
            _t1_ln_blk(), 0 if use_or else _t1_ln_fused(B, stats, 0), bool(T1_LN_HIFI4), bool(T1_LN_FAST), bool(T1_HIFI2), bool(T1_LOFI), no_gb, xn8,
            pair, stats is not None, T1_STATS_RND, wstream, want_wpair,
            int(T1_WPAIR_OP), int(want_pair4), int(want_gwrp4), eff_zpipe, eff_gout_fl,
-           int(T1_WPAIR_TRID), T1_PROF is not None, use_or,
+           int(T1_WPAIR_TRID), T1_PROF is not None, use_or, lut2z_ns_req,
            or_cfg if use_or else None,
            (int(or_opts["wr_mode"]), int(bool(or_opts["zo_op"])), int(or_opts["pfid"]), int(or_opts["qfid"]),
             int(bool(or_opts["no_pre"])), _t1_or_ln_mb_eff(or_cfg[0], or_cfg[2], ln_mb_opt=or_opts["ln_mb"]),
@@ -3806,6 +3810,7 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
         if entry is None:
             wp_g = 0
             p4_g = False
+            sp_sig_g = None
             opts_g = t1_opts
             if want_wpair and b8 and il == 8 and split and not wstream:
                 _l1_bank_bytes = _tt()._l1_bank_bytes
@@ -3826,6 +3831,11 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
                     wp_g, p4_g = want_wpair, True
                     if want_gwrp4 and opts_g[9] == 0:
                         opts_g = opts_g[:9] + (2,) + opts_g[10:]
+                    if lut2z_ns_req and row_stats is None:
+                        cb_kw_lut = dict(cb_kw, fgd=3)
+                        if t1_cb_bytes(*pkey, "gather" if gm else mask is not None, pair4=True, **cb_kw_lut) <= l1_gate:
+                            sp_sig_g = 4
+                            opts_g = opts_g[:6] + (True,) + opts_g[7:10] + (3,) + opts_g[11:]
                 elif t1_cb_bytes(*pkey, "gather" if gm else mask is not None, pair4=False, **cb_kw) <= l1_gate:
                     wp_g = want_wpair
             entry = _CACHE[launch_key] = _build_t1(
@@ -3833,7 +3843,7 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
                 split, mcast, fg, pair, lay[g], row_stats, gm, opts=opts_g, no_gb=no_gb, xn8=xn8, b8b=b8b,
                 wstream=wstream, wpair=wp_g, pair4=p4_g, zpipe=eff_zpipe, gout_fl=eff_gout_fl,
                 outer_res=outer_res if use_or else None, z_out=z_out if use_or else None,
-                t1_or_cfg=or_cfg if use_or else None)
+                t1_or_cfg=or_cfg if use_or else None, sigpoly_ov=sp_sig_g)
         src = xn if ln1 == 2 else x
         r_addrs = (src.buffer_address(), wpT.buffer_address(), wgT.buffer_address(),
                    wgo.buffer_address(), ln_w.buffer_address(), ln_b.buffer_address(),
