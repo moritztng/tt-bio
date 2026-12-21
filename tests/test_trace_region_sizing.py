@@ -31,6 +31,8 @@ CAPTURE_SITES = {
     "tt_bio/af2.py": "af2",
     "tt_bio/autograd.py": "bc2",
     "tt_bio/esmfold2.py": "esmfold2",
+    "tt_bio/esmfold2_runtime.py": "esmfold2",
+    "tt_bio/openfold3_trunk.py": "openfold3",
     "tt_bio/saprot.py": "saprot",
     "tt_bio/rfd4/trunk.py": "rfd4",
     "tt_bio/diffdock/capture.py": "diffdock",
