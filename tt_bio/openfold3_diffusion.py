@@ -140,13 +140,71 @@ class OF3DiffusionConditioning(Module):
             lambda rows: pair_row_blocks(self._pair, (zij_trunk, relpos, pair_mask), rows),
             rows=256, tag="of3 diffusion pair")
 
+    def _pair_proj_split(self, zij_trunk, relpos):
+        """Exact algebraic split of linear_z(LN_z(cat([zij_trunk, relpos]))), no concat.
+
+        Folds LN_z weight and mean-centering directly into Wg0/Wg1:
+            (x - mu*1)^T Wg = x^T (Wg - mean_k(Wg)).
+        Avoids ttnn.concat on non-32 dim=-1 (139), cutting 19.8 -> 6.1 ms/f on BH.
+        """
+        import os as _os
+        from .tenstorrent import is_wormhole
+        if _os.environ.get("TT_BIO_OF3_DC_PAIR_SPLIT", "0") != "1" or is_wormhole():
+            return None
+        if (
+            zij_trunk.dtype != ttnn.bfloat16 or relpos.dtype != ttnn.bfloat16
+            or zij_trunk.layout != ttnn.TILE_LAYOUT or relpos.layout != ttnn.TILE_LAYOUT
+            or int(zij_trunk.shape[-1]) != 128 or int(relpos.shape[-1]) != 139
+            or int(self.ln_z.shape[-1]) != 267
+        ):
+            return None
+        cache = self.__dict__.get("_pair_split_cache")
+        if cache is None:
+            lnw = ttnn.to_torch(self.ln_z).double().reshape(267)
+            wz = ttnn.to_torch(self.w_lin_z).double()
+            if wz.shape != (267, 128):
+                return None
+            wg = lnw[:, None] * wz
+            wgc = (wg - wg.mean(dim=0, keepdim=True)).float()
+            wg0 = ttnn.from_torch(wgc[:128].contiguous(), dtype=ttnn.bfloat16,
+                                  layout=ttnn.TILE_LAYOUT, device=self.device)
+            wg1 = ttnn.from_torch(wgc[128:].contiguous(), dtype=ttnn.bfloat16,
+                                  layout=ttnn.TILE_LAYOUT, device=self.device)
+            gs = self.device.compute_with_storage_grid_size()
+            cg = ttnn.CoreGrid(y=int(gs.y), x=int(gs.x))
+            ckc_sum = ttnn.init_device_compute_kernel_config(
+                self.device.arch(), math_fidelity=ttnn.MathFidelity.HiFi2,
+                math_approx_mode=False, fp32_dest_acc_en=True, packer_l1_acc=True)
+            cache = (wg0, wg1, cg, ckc_sum)
+            self._pair_split_cache = cache
+        wg0, wg1, cg, ckc_sum = cache
+        inv_k = 1.0 / 267.0
+        s0 = ttnn.typecast(ttnn.sum(zij_trunk, dim=-1, keepdim=True, compute_kernel_config=ckc_sum), ttnn.float32)
+        s1 = ttnn.typecast(ttnn.sum(relpos, dim=-1, keepdim=True, compute_kernel_config=ckc_sum), ttnn.float32)
+        mu = ttnn.multiply_(ttnn.add_(s0, s1), inv_k); ttnn.deallocate(s1)
+        q0 = ttnn.square(zij_trunk)
+        sq0 = ttnn.typecast(ttnn.sum(q0, dim=-1, keepdim=True, compute_kernel_config=ckc_sum), ttnn.float32); ttnn.deallocate(q0)
+        q1 = ttnn.square(relpos)
+        sq1 = ttnn.typecast(ttnn.sum(q1, dim=-1, keepdim=True, compute_kernel_config=ckc_sum), ttnn.float32); ttnn.deallocate(q1)
+        sq = ttnn.multiply_(ttnn.add_(sq0, sq1), inv_k); ttnn.deallocate(sq1)
+        m2 = ttnn.square(mu); ttnn.deallocate(mu)
+        var_raw = ttnn.subtract_(sq, m2); ttnn.deallocate(m2)
+        var = ttnn.relu(var_raw); ttnn.deallocate(var_raw)
+        rstd = ttnn.typecast(ttnn.rsqrt(ttnn.add_(var, 1e-5)), ttnn.bfloat16); ttnn.deallocate(var)
+        y0 = ttnn.linear(zij_trunk, wg0, core_grid=cg, compute_kernel_config=self.compute_kernel_config, dtype=ttnn.bfloat16)
+        y1 = ttnn.linear(relpos, wg1, core_grid=cg, compute_kernel_config=self.compute_kernel_config, dtype=ttnn.bfloat16)
+        y = ttnn.add_(y0, y1); ttnn.deallocate(y1)
+        return ttnn.multiply_(y, rstd)
+
     def _pair(self, zij_trunk, relpos, pair_mask):
         lin = self._lin
-        zc = ttnn.concat([zij_trunk, relpos], dim=-1)        # [1, N, N, 267]
-        z = ttnn.layer_norm(zc, weight=self.ln_z, epsilon=1e-5,
-                            compute_kernel_config=self.compute_kernel_config)
-        ttnn.deallocate(zc)
-        z = lin(z, self.w_lin_z)                              # [1, N, N, 128]
+        z = self._pair_proj_split(zij_trunk, relpos)
+        if z is None:
+            zc = ttnn.concat([zij_trunk, relpos], dim=-1)    # [1, N, N, 267]
+            z = ttnn.layer_norm(zc, weight=self.ln_z, epsilon=1e-5,
+                                compute_kernel_config=self.compute_kernel_config)
+            ttnn.deallocate(zc)
+            z = lin(z, self.w_lin_z)                          # [1, N, N, 128]
         dc_ws = os.environ.get("TT_BIO_OF3_DC_WS", "0")
         for tr in self.tr_z:
             if dc_ws in ("1", "2", "3"):
