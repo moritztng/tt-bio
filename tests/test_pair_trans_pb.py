@@ -109,3 +109,11 @@ def test_t1_gath_wr_scoped_not_global():
     assert TT._t1_knob(gwr, (8, 16, 8), 0) == 2
     assert TT._t1_knob(gwr, (12, 24, 12), 0) == 0
     assert TT._t1_knob(gwr, (16, 32, 16), 0) == 0
+
+
+def test_bh_knobs_t1_ln_fused_explicit_3_and_c256_rpace2():
+    from tt_bio import esmfold2_runtime as ER
+
+    lnf = next(v for m, a, v in ER._BH_KNOBS if (m, a) == ("trimul_tail", "T1_LN_FUSED"))
+    assert lnf == 3, "T1_LN_FUSED must be explicit 3 in _BH_KNOBS (None gates out B==1)"
+    assert PTPB.C256_B8_CFG["r_pace"] == 2

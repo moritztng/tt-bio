@@ -62,7 +62,7 @@ LAST: dict = {}
 # Verified Blackhole S=512 C_Z=256 C_H=1024 bfp8 config (1350 MHz: 1.2588 ms, pcc=0.999101, mae=0.03373).
 # Always keep rb >= cmp_batch (rb < cmp_batch produces NaN/Inf in reader/compute staging).
 C256_B8_CFG = dict(
-    cmp_batch=4, j_chunk=16, rb=4, wb=4, r_pace=1,
+    cmp_batch=4, j_chunk=16, rb=4, wb=4, r_pace=2,
     b_mode=1, fc3_sep=1, mm2x2_fc3=0, ln1p=2, sq_bf16=1, all_bf16=0, inter_bf16=1,
     act8=3, bfp8_precise=True,
     gate_fid="LoFi", fc1_fid="LoFi", fc2_fid="LoFi", fc3_fid="LoFi", mean_fid="HiFi2",
