@@ -79,17 +79,20 @@ def main():
         orig = getattr(obj, attr, None)
         if orig is None:
             return
-        def wrapped(*a, **k):
-            if not active[0]:
-                return orig(*a, **k)
-            ttnn.synchronize_device(dev)
-            t0 = time.perf_counter()
-            r = orig(*a, **k)
-            ttnn.synchronize_device(dev)
-            pf_sub[label] += (time.perf_counter() - t0) * 1000.0
-            pf_cnt[label] += 1
-            return r
-        setattr(obj, attr, wrapped)
+        class _SubP:
+            def __getattr__(self, k):
+                return getattr(orig, k)
+            def __call__(self, *a, **k):
+                if not active[0]:
+                    return orig(*a, **k)
+                ttnn.synchronize_device(dev)
+                t0 = time.perf_counter()
+                r = orig(*a, **k)
+                ttnn.synchronize_device(dev)
+                pf_sub[label] += (time.perf_counter() - t0) * 1000.0
+                pf_cnt[label] += 1
+                return r
+        setattr(obj, attr, _SubP())
 
     saved_in = (model.input_glue, model.trunk, model.sampler.dc.pair, model.sampler.dm._invariants,
                 model.sampler.rollout_many, model._confidence, of3f.build_dm_device_aux)
