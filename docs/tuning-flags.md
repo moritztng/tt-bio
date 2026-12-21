@@ -1400,8 +1400,31 @@ and bond checks (`512 b4` `rg_delta` -0.0719 A). `pair_block_lofi_h2` lives in `
 unchanged.
 
 Opt-in for RFD4 on Blackhole (off by default, not in any default lever set, in `UNGRADED_LEVERS` and `TRAIN_DROPS`):
-`TT_BIO_LEVERS=+trimul_bres_bh_dram` enables the balanced-NOC split-B `bmm_res` kernels (`reader_bs.cpp`,
-`compute_bs.cpp`, `writer_bs.cpp`) for `[4, 256, 512, 512]` `bfloat8_b` (`tri_out`: `b_split_cols=6, tail_split=2,
+`TT_BIO_LEVERS=+tok_mmgate_lofi_b8,+tok_mmgres_bh_opt,+tok_qkvg_bh_opt,+tok_adaln_b8` switches the Blackhole token-track
+W8 `HiFi2` matmuls to `LoFi` with `bfloat8_b` activations and outputs where L1-safe: `tok_mmgate_lofi_b8` runs `mm_gate`
+at `LoFi` with `fp32_dest_acc_en=True`, `rfd4_sfpu` (`RNE_BF16=false`), and `bfloat8_b` output (accepting `bfloat8_b`
+input); `tok_mmgres_bh_opt` accepts `bfloat8_b` input and selects `nb=3` `LoFi`/`f16` configs on `tr_bf16` and `attn`
+for `mt >= 256` (`TT_BIO_TOK_MMGRES_KEEPACC=1` keeps `HiFi2`/`fp32_dest`); `tok_qkvg_bh_opt` runs `qkvg` on
+`experimental.minimal_matmul` at `LoFi` with `bfloat8_b` output for `mt >= 256` (`TT_BIO_TOK_QKVG_BF16_OUT=1` keeps
+`bfloat16` output) and enables forward-only `bfloat8_b` input in `qkv_heads_fwd_raw` (`packed=True, cos=None`),
+`pair_bias_attn_fwd` (`q,k,v`), and `merge_heads_gate_fwd_raw` (`g`); `tok_adaln_b8` emits `bfloat8_b` from
+`rms_adaln_bcast_sep` when feeding `tok_mmgate_lofi_b8` or `tok_qkvg_bh_opt` (`mask is None`). On `qb2` card 2
+(`p300c-dev`), 3-pair alternating single-chip ABBA at `128 b128 l64` (`M=8192` per lane, `AICLK 1206-1231 MHz`
+median across all 6 legs) cuts warm `design_s` from 108.211 to 105.994 s/batch (-2.217 s, +2.05% raw, 1.0209x;
+@1350: 97.653 to 95.997 s, -1.655 s, +1.70%, 1.0172x), with deterministic digests across repeated legs per arm
+(`8847d45d9f0d` base, `ebcfa61584c7` cand) and `257/257` finite CIFs (`rg_delta` -0.0089 A, 0 bond outliers).
+At `256 b32 l16` (1 pair, `AICLK 1206/1212 MHz` median), warm `design_s` moves 101.361 to 100.170 s/batch
+(-1.191 s, +1.18% raw; @1350: 90.549 to 89.930 s, +0.68%; `65/65` finite CIFs, `rg_delta` +0.0096 A, 0 cand vs 1
+base bond outlier). Both binder grades pass: `grade128` `n=64` (`measure-s1010`, `129/129` finite CIFs, `64/64`
+unique per arm, whole Rg KS d=0.125 p=0.7078 delta -0.0050 A inside 0.6172 A floor, chain B Rg KS d=0.125
+p=0.7070 delta -0.0155 A, paired chain B CA RMSD median 0.0299 A vs 0.3291 A floor, 58/64 under) and `abba128`
+`n=128` (whole Rg KS d=0.1094 p=0.4329 delta -0.0059 A, chain B Rg KS d=0.1172 p=0.3440 delta -0.0136 A, bond/clash
+p=1.0, paired chain B CA RMSD median 0.065 A vs 11.673 A floor, 124/128 under). Wormhole, default lever sets, and
+R4T training are unchanged.
+
+Default on for RFD4 on Blackhole (normal and `--fast`, `BH_BRES_DRAM_LEVERS` in `BH_NORMAL_LEVERS` / `BH_FAST_LEVERS`,
+`61 -> 62` levers; in `UNGRADED_LEVERS` and `TRAIN_DROPS`, off `WH_*`, `NORMAL_LEVERS`, and `FAST_LEVERS`):
+`trimul_bres_bh_dram` enables the balanced-NOC split-B `bmm_res` kernels (`reader_bs.cpp`,
 a_depth=2, b_pace=16, b_ovlp, b0_ovlp, m2n2`; `tri_in`: `b_split_cols=8, tail_split=3, a_depth=16, a_bulk, ta_rows=8,
 out_depth=4, out_batch, b_pace=32, a_pace=64, b_ovlp, m2n2, a_first, defer_bwait`). It splits `b` columns across NOC 0
 and NOC 1, uses 2x2 output subblocks, overlaps `b` reads with output writes, and partitions the 16-row tail evenly
@@ -1410,8 +1433,11 @@ and NOC 1, uses 2x2 output subblocks, overlaps `b` reads with output writes, and
 351.23 GB/s, AICLK 1218 MHz), both bit-equal (`max_abs=0.0`). In a 3-pair alternating single-chip ABBA at `512 b4`
 (`qb2:0`, AICLK 1225-1250 MHz median), warm `design_s` drops from 12.3474 to 12.0932 s/design mean (12.4027 to
 12.0262 median; +2.06% raw mean, +3.04% raw median; @1350: 11.3745 to 11.0447 mean, +2.90%, 1.0299x; 11.3336 to
-11.0196 median, +2.77%) with identical digests across all 6 warm legs (`dd62fed92c0e`). Wormhole, default lever sets,
-and R4T training are unchanged.
+11.0196 median, +2.77%) with identical digests across all 6 warm legs (`dd62fed92c0e`). Default promotion verified on
+`qb2:2`: `352 b4` normal vs `--fast` bit-identical (`62c24ae45bb4`, AICLK 1231/1237 MHz), `512 b4` default ON vs
+`-trimul_bres_bh_dram` OFF bit-identical across compile `b1` (`e3c1474a3c1f`), compile `b4` (`899085c41e82`), and warm
+(`4209babfff4c`, 50.836 to 50.397 s, AICLK 1218/1206 MHz), and `358/358` generated CIFs finite (`520,011` atoms).
+Disable with `TT_BIO_LEVERS=-trimul_bres_bh_dram`. Wormhole, shared default lever sets, and R4T training are unchanged.
 
 Default on for RFD4 on Wormhole (normal and `--fast`, `WH_NORMAL_LEVERS` / `WH_FAST_LEVERS`, `61 -> 62` levers; in
 `UNGRADED_LEVERS` and `TRAIN_DROPS`, off `BH_*`, `NORMAL_LEVERS`, and `FAST_LEVERS`): `trimul_bres_wh_dram` reuses

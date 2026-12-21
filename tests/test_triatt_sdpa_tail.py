@@ -59,7 +59,7 @@ def test_lever_registered_and_on_only_in_bh_s16():
     # Boltz-2 Blackhole normal carries it since the 2026-12-16 re-grade (TM +0.0003 [-0.0083, +0.0075] on the
     # 512-token crops of the 11-complex set, the only size at which it acts).
     assert "triatt_sdpa_tail" in boltz2.BH_LEVERS_NORMAL
-    assert "triatt_sdpa_tail" not in boltz2.WH_LEVERS_NORMAL
+    assert "triatt_sdpa_tail" in boltz2.WH_LEVERS_NORMAL
     assert "triatt_sdpa_tail" in TT.UNGRADED_LEVERS
     assert "triatt_sdpa_tail" not in TT.NORMAL_LEVERS
     assert "triatt_sdpa_tail" not in TT.FAST_LEVERS

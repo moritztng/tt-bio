@@ -36,7 +36,8 @@ def test_a_model_names_its_own_sets_and_the_harness_switch_still_wins(monkeypatc
         "trimul_t1_psig", "trimul_t2_psig", "trimul_t2fold", "triatt_tail_t_pipe", "dit_kv_res", "dit_kl1",
         "conf_dev_s", "triatt_k1", "ref_memo",
         "triatt_sdpa_tail", "triatt_sdpa_f32s", "triatt_tail_bias", "triatt_head_groups",
-        "trimul_skip_ones_mask", "trimul_x8", "pair_x8t", "adaln_mod", "trimul_t1b8", "ws_ln", "ws_ln_t1l1"}
+        "trimul_skip_ones_mask", "trimul_x8", "pair_x8t", "adaln_mod", "trimul_t1b8", "ws_ln", "ws_ln_t1l1",
+        "pair_trans_pb"}
     assert of3.NORMAL_LEVERS <= of3.FAST_LEVERS
     _wh_n_only = {"dit_qbox", "dit_q128", "dit_sdpa_rd", "dit_mask_chain", "dit_mask_mcast"}
     assert of3.WH_NORMAL_LEVERS - of3.WH_FAST_LEVERS == _wh_n_only   # bit-exact in normal (-2.33%/-3.20%), slower in WH --fast
@@ -226,14 +227,20 @@ def test_boltz2_mode_sets_name_only_known_levers():
 
     for s in (B.LEVERS_NORMAL, B.LEVERS_FAST):
         assert s <= set(T.LEVERS) and not s & T.UNGRADED_LEVERS
-    assert B.WH_LEVERS_FAST <= set(T.LEVERS) and B.WH_LEVERS_FAST - B.LEVERS_FAST == {"triatt_ln", "apb_ln", "dit_cond_jit", "trimul_sig6", "dit_cond_jcat", "triatt_k1", "atom_l1",
-                                                                                          "triatt_ln_b8", "triatt_ln_b8g", "dit_shard", "trimul_bres", "ie_dev", "opm_b8cfg",
-                                                                                          "dit_cond_steps", "ws_psilu", "atom_kvw", "trimul_x8",
-                                                                                          "pair_x8t", "adaln_at", "pwa_heads"}
-    assert B.WH_LEVERS_NORMAL <= set(T.LEVERS) and B.WH_LEVERS_NORMAL - B.LEVERS_NORMAL == {
-        "atom_l1", "trimul_bres", "triatt_tail", "triatt_k1", "triatt_ln", "apb_ln", "dit_cond_jit", "dit_cond_jcat",
-        "dit_cond_steps", "adaln_mod", "transition_ws", "ws_resid", "trimul_sig6", "trimul_t2",
-        "trimul_t1", "triatt_ln_b8", "triatt_ln_b8g", "ws_psilu", "atom_kvw", "trimul_x8", "pair_x8t", "pwa_heads"}
+    wh_common = {"triatt_ln", "apb_ln", "trimul_sig6", "triatt_k1", "atom_l1", "triatt_ln_b8", "triatt_ln_b8g",
+                 "dit_shard", "trimul_bres", "ie_dev", "ws_psilu", "atom_kvw", "trimul_x8", "pair_x8t", "adaln_at",
+                 "pwa_heads", "dit_shoist", "dit_qbox", "dit_q128", "dit_qsplit", "dit_sdpa_rd", "dit_mask_chain",
+                 "dit_mask_mcast", "dit_sig_cons", "dit_sig_bf16", "dit_bias8", "dit_tl1", "dit_cond_l1",
+                 "dit_act_l1", "dit_cond_sh8", "dit_qkvf", "dit_qkvf_h2", "dit_w8", "triatt_sdpa_tail",
+                 "triatt_sdpa_f32s", "triatt_tail_t_pipe", "triatt_tail_bias", "triatt_head_groups",
+                 "trimul_skip_ones_mask", "trimul_t1_psig", "trimul_t2_psig", "trimul_t1_hrr", "trimul_t1_il4",
+                 "trimul_t1_il4g", "trimul_t1_wstream", "trimul_t2_wmc", "atom_mod", "atom_trans_gres"}
+    assert B.WH_LEVERS_FAST <= set(T.LEVERS) | T.UNGRADED_LEVERS and B.WH_LEVERS_FAST - B.LEVERS_FAST == wh_common | {
+        "opm_b8cfg", "trimul_t1b8", "trimul_t1g8", "trimul_t1_fgate", "trimul_t1_fgmask", "trimul_ln_fused",
+        "dit_fc123g"}
+    assert B.WH_LEVERS_NORMAL <= set(T.LEVERS) | T.UNGRADED_LEVERS and B.WH_LEVERS_NORMAL - B.LEVERS_NORMAL == wh_common | {
+        "triatt_tail", "adaln_mod", "transition_ws", "ws_resid", "trimul_t2", "trimul_t1", "transition_b8",
+        "dit_fc123g"}
     assert B.BH_LEVERS_NORMAL - B.LEVERS_NORMAL == {"triatt_tail", "adaln_mod", "transition_ws", "ws_resid", "atom_l1",
                                                     "dit_qkvf", "dit_qkvf_h4", "trimul_t2", "trimul_t2_psig",
                                                     "trimul_sig6", "atom_kvw", "trimul_x8", "pair_x8t", "triatt_k1",
@@ -547,7 +554,8 @@ def test_dit_w8_and_dit_qkvf_h2_in_bh_normal_and_triatt_lofi_tail(monkeypatch):
     assert {"dit_hifi2", "dit_w8", "dit_qkvf_h2"} <= B2.BH_LEVERS_NORMAL <= B2.BH_LEVERS_FAST
     assert {"dit_mask8", "triatt_lofi"} <= B2.BH_LEVERS_FAST
     assert not ({"dit_mask8", "triatt_lofi"} & B2.BH_LEVERS_NORMAL)
-    assert not ({"dit_w8", "dit_qkvf_h2", "triatt_lofi"} & B2.WH_LEVERS_FAST)
+    assert "triatt_lofi" not in B2.WH_LEVERS_FAST
+    assert {"dit_w8", "dit_qkvf_h2"} <= B2.WH_LEVERS_FAST
     # Verify triatt_sdpa_tail selects LoFi only when triatt_lofi + lofi_allowed()
     import tt_bio.triatt_sdpa_tail as TST
     monkeypatch.setattr(T, "is_wormhole", lambda: False)
@@ -632,9 +640,10 @@ def test_diff3_levers_are_named_boltz2_only_and_blackhole_only():
     assert diff3 <= frozenset(T.LEVERS)
     assert diff3 <= T.UNGRADED_LEVERS and not diff3 & (T.NORMAL_LEVERS | T.FAST_LEVERS)
     assert diff3 - {"dit_sparse_a2t"} <= boltz2.BH_LEVERS_NORMAL <= boltz2.BH_LEVERS_FAST
-    assert not diff3 & (boltz2.WH_LEVERS_NORMAL | boltz2.WH_LEVERS_FAST)
+    assert {"dit_cond_sh8", "atom_trans_gres"} <= boltz2.WH_LEVERS_NORMAL <= boltz2.WH_LEVERS_FAST
+    assert not ({"dit_ew_f32", "dit_sparse_a2t"} & (boltz2.WH_LEVERS_NORMAL | boltz2.WH_LEVERS_FAST))
     # dit_bias8 (kl-sdpadiff) is graded on the same fold and named the same way.
-    assert "dit_bias8" in T.UNGRADED_LEVERS & boltz2.BH_LEVERS_NORMAL and "dit_bias8" not in boltz2.WH_LEVERS_NORMAL
+    assert "dit_bias8" in T.UNGRADED_LEVERS & boltz2.BH_LEVERS_NORMAL & boltz2.WH_LEVERS_NORMAL
     # Ungated until fixed: it collapses some cropped 512-token inputs (state/bzg/MAINGRADE.md).
     assert "dit_sparse_a2t" not in boltz2.BH_LEVERS_FAST
 

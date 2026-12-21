@@ -522,7 +522,10 @@ def _fc_mm_gate_plan(x, w12, ckc):
     if (x.layout != ttnn.TILE_LAYOUT or w12.layout != ttnn.TILE_LAYOUT
             or x.is_sharded() or w12.is_sharded() or len(w12.shape) != 2):
         return None
-    if x.dtype != ttnn.bfloat16 or w12.dtype not in (ttnn.bfloat16, ttnn.bfloat8_b):
+    mmg_b8 = _lever("tok_mmgate_lofi_b8")
+    if x.dtype not in ((ttnn.bfloat16, ttnn.bfloat8_b) if mmg_b8 else (ttnn.bfloat16,)):
+        return None
+    if w12.dtype not in (ttnn.bfloat16, ttnn.bfloat8_b):
         return None
     x_ps = [int(d) for d in x.padded_shape]
     w_ps = [int(d) for d in w12.padded_shape]
@@ -561,6 +564,13 @@ def _fc_mm_gate_plan(x, w12, ckc):
                 sh, sw = h, w
     rfd4_sfpu = fp32_acc
     gate_group = 2 if fp32_acc else 4
+    if mmg_b8 and gx > 80 and fp32_acc:
+        ckc = type(ckc)(
+            math_fidelity=ttnn.MathFidelity.LoFi,
+            math_approx_mode=ckc.math_approx_mode,
+            fp32_dest_acc_en=True,
+            packer_l1_acc=ckc.packer_l1_acc,
+        )
     return (mb, kb, nb, sh, sw), grid, ckc, rfd4_sfpu, gate_group
 
 
@@ -595,9 +605,15 @@ def transition_hidden(mod, x, gate_fuse_taped: bool, mul_silu_fn):
         plan = _fc_mm_gate_plan(x, mod.fc_mm_gate, c)
         if plan is not None:
             from .. import mm_gate as _MG
+            from ..tenstorrent import lever as _lever
             cfg, grid, ckc, rfd4_sfpu, gate_group = plan
+            out_dt = (
+                ttnn.bfloat8_b
+                if (_lever("tok_mmgate_lofi_b8") and grid[0] * grid[1] > 80 and rfd4_sfpu)
+                else mod.dtype
+            )
             out = _MG.gated(
-                x, mod.fc_mm_gate, cfg, ckc, grid, out_dtype=mod.dtype,
+                x, mod.fc_mm_gate, cfg, ckc, grid, out_dtype=out_dt,
                 pair_interleave=True, rfd4_sfpu=rfd4_sfpu, gate_group=gate_group,
             )
             if out is not None:
