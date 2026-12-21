@@ -48,6 +48,22 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
   unique/arm; grade-arm `12.6550 -> 12.2143 s/design`). ([details](docs/tuning-flags.md#tt_bio_levers)).
 
 ### Added
+- **Opt-in Blackhole token-track W8/bfp8/LoFi levers for RFD4** (`TT_BIO_LEVERS=+tok_mmgate_lofi_b8,+tok_mmgres_bh_opt,+tok_qkvg_bh_opt,+tok_adaln_b8`,
+  off by default, in `LEVERS`, `UNGRADED_LEVERS`, and `TRAIN_DROPS`; all `BH_*`, `WH_*`, `NORMAL_LEVERS`, and
+  `FAST_LEVERS` sets untouched). Targets `mm_gate` (`LoFi`, `fp32_dest_acc_en=True`, `rfd4_sfpu` with
+  `MM_GATE_RFD4_NORNE=1` for `bfloat8_b` output), `mm_gres` (`nb=3`, `LoFi`/`f16`, `bfloat8_b` input, `mt >= 256`,
+  with an optional `HiFi2`/`fp32_dest` keep-acc probe), `qkvg` `experimental.minimal_matmul` (`LoFi`, `bfloat8_b`
+  output, `mt >= 256`, with an optional `bfloat16` output probe, plus forward-only `bfloat8_b` input in
+  `qkv_heads_fwd_raw` packed/no-cos, `pair_bias_attn_fwd` q/k/v, and `merge_heads_gate_fwd_raw` g), and
+  `rms_adaln_bcast_sep` (`out_dtype=bfloat8_b` when feeding `tok_mmgate_lofi_b8` or `tok_qkvg_bh_opt`). On `qb2`
+  card 2 (`p300c-dev`), 3-pair alternating single-chip ABBA at `128 b128 l64` (`M=8192` per lane, `AICLK 1206-1231 MHz`
+  median all 6 legs) cuts warm `design_s` from 108.211 to 105.994 s/batch (-2.217 s, +2.05% raw, 1.0209x; @1350:
+  97.653 to 95.997 s, -1.655 s, +1.70%, 1.0172x), with deterministic digests (`8847d45d9f0d` base, `ebcfa61584c7`
+  cand) and `257/257` finite CIFs (`rg_delta` -0.0089 A, 0 bond outliers). Binder grade `n=128`/arm on
+  `abba128_b1` vs `abba128_a1` (`measure-s1010`) passes whole complex (Rg KS d=0.1094 p=0.4329, delta -0.0059 A,
+  128/128 vs 127/128 unique) and chain B (Rg KS d=0.1172 p=0.3440, delta -0.0136 A; bond/clash p=1.0; paired
+  designed chain B CA RMSD median 0.065 A vs 11.673 A floor, 124/128 under).
+  ([details](docs/tuning-flags.md#tt_bio_levers)).
 - **Opt-in Wormhole DRAM split-B `bmm_res` lever for RFD4 `336 b4`** (`TT_BIO_LEVERS=+trimul_bres_wh_dram`, off by
   default, in `UNGRADED_LEVERS` and `TRAIN_DROPS`). Reuses the balanced-NOC split-B kernels (`reader_bs.cpp`,
   `compute_bs.cpp`, `writer_bs.cpp`) for `[4, 256, 352, 352]` `bfloat8_b` with `b_pace` pacing, `b_ovlp`, `b0_ovlp`,

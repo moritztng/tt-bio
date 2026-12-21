@@ -1400,6 +1400,25 @@ and bond checks (`512 b4` `rg_delta` -0.0719 A). `pair_block_lofi_h2` lives in `
 unchanged.
 
 Opt-in for RFD4 on Blackhole (off by default, not in any default lever set, in `UNGRADED_LEVERS` and `TRAIN_DROPS`):
+`TT_BIO_LEVERS=+tok_mmgate_lofi_b8,+tok_mmgres_bh_opt,+tok_qkvg_bh_opt,+tok_adaln_b8` switches the Blackhole token-track
+W8 `HiFi2` matmuls to `LoFi` with `bfloat8_b` activations and outputs where L1-safe: `tok_mmgate_lofi_b8` runs `mm_gate`
+at `LoFi` with `fp32_dest_acc_en=True`, `rfd4_sfpu` (`RNE_BF16=false`), and `bfloat8_b` output (accepting `bfloat8_b`
+input); `tok_mmgres_bh_opt` accepts `bfloat8_b` input and selects `nb=3` `LoFi`/`f16` configs on `tr_bf16` and `attn`
+for `mt >= 256` (`TT_BIO_TOK_MMGRES_KEEPACC=1` keeps `HiFi2`/`fp32_dest`); `tok_qkvg_bh_opt` runs `qkvg` on
+`experimental.minimal_matmul` at `LoFi` with `bfloat8_b` output for `mt >= 256` (`TT_BIO_TOK_QKVG_BF16_OUT=1` keeps
+`bfloat16` output) and enables forward-only `bfloat8_b` input in `qkv_heads_fwd_raw` (`packed=True, cos=None`),
+`pair_bias_attn_fwd` (`q,k,v`), and `merge_heads_gate_fwd_raw` (`g`); `tok_adaln_b8` emits `bfloat8_b` from
+`rms_adaln_bcast_sep` when feeding `tok_mmgate_lofi_b8` or `tok_qkvg_bh_opt` (`mask is None`). On `qb2` card 2
+(`p300c-dev`), 3-pair alternating single-chip ABBA at `128 b128 l64` (`M=8192` per lane, `AICLK 1206-1231 MHz`
+median across all 6 legs) cuts warm `design_s` from 108.211 to 105.994 s/batch (-2.217 s, +2.05% raw, 1.0209x;
+@1350: 97.653 to 95.997 s, -1.655 s, +1.70%, 1.0172x), with deterministic digests across repeated legs per arm
+(`8847d45d9f0d` base, `ebcfa61584c7` cand) and `257/257` finite CIFs (`rg_delta` -0.0089 A, 0 bond outliers).
+The `n=128` binder grade on `abba128_b1` vs `abba128_a1` (`measure-s1010`) passes for whole complex (Rg KS d=0.1094
+p=0.4329, delta -0.0059 A inside 0.6172 A seed floor; 128/128 vs 127/128 unique) and chain B (Rg KS d=0.1172
+p=0.3440, delta -0.0136 A; bond/clash p=1.0; paired designed chain B CA RMSD median 0.065 A vs 11.673 A floor,
+124/128 under). Wormhole, default lever sets, and R4T training are unchanged.
+
+Opt-in for RFD4 on Blackhole (off by default, not in any default lever set, in `UNGRADED_LEVERS` and `TRAIN_DROPS`):
 `TT_BIO_LEVERS=+trimul_bres_bh_dram` enables the balanced-NOC split-B `bmm_res` kernels (`reader_bs.cpp`,
 `compute_bs.cpp`, `writer_bs.cpp`) for `[4, 256, 512, 512]` `bfloat8_b` (`tri_out`: `b_split_cols=6, tail_split=2,
 a_depth=2, b_pace=16, b_ovlp, b0_ovlp, m2n2`; `tri_in`: `b_split_cols=8, tail_split=3, a_depth=16, a_bulk, ta_rows=8,
