@@ -98,6 +98,12 @@ static_assert(!(T1WSTREAM && T1_LN_NO_GB), "T1WSTREAM sends gamma/beta, T1_LN_NO
 #ifndef T1OR_NO_PRE
 #define T1OR_NO_PRE 0
 #endif
+#ifndef T1OR_DROP_EPS
+#define T1OR_DROP_EPS 0
+#endif
+#ifndef T1OR_FAST_COPY
+#define T1OR_FAST_COPY 0
+#endif
 static_assert(!(T1OR && T1STATS), "T1OR and T1STATS are mutually exclusive");
 static_assert(!(T1OR && T1PRE), "T1OR and T1PRE are mutually exclusive");
 static_assert(!(T1OR && T1WSTREAM), "T1OR and T1WSTREAM are mutually exclusive");
@@ -222,12 +228,14 @@ void kernel_main() {
     const uint32_t otb = get_tile_size(wo_cb);
 
     generate_reduce_scaler(scaler_cb, SCALER);
+#if !(T1OR && T1OR_DROP_EPS)
     {
         cb_reserve_back(eps_cb, 1);
         volatile tt_l1_ptr uint32_t* p = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(eps_cb));
         for (uint32_t i = 0; i < 1024; ++i) p[i] = EPS;
         cb_push_back(eps_cb, 1);
     }
+#endif
 #if !T1WSTREAM
     cb_reserve_back(w_cb, 2 * QN * Kt);
 #endif
@@ -405,11 +413,15 @@ void kernel_main() {
     uint32_t have_pi = 0xFFFFFFFFu, have_pj = 0xFFFFFFFFu;
     uint32_t have_pj_slot = 0u;
     bool have_pre_pj = false;
-    auto copy_row32 = [](uint32_t dst, uint32_t src) {
+    auto copy_row32 = [](uint32_t dst, uint32_t src) __attribute__((always_inline)) {
+#if T1OR_FAST_COPY
+        __builtin_memcpy(reinterpret_cast<void*>(dst), reinterpret_cast<const void*>(src), 32);
+#else
         volatile tt_l1_ptr uint32_t* d = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(dst);
         volatile tt_l1_ptr uint32_t* s = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(src);
         #pragma GCC unroll 8
         for (uint32_t w = 0; w < 8; ++w) d[w] = s[w];
+#endif
     };
     auto backup_pj_r0 = [&](uint32_t slot_addr) {
         for (uint32_t dt = 0; dt < Kt; ++dt) {
@@ -417,6 +429,9 @@ void kernel_main() {
             copy_row32(pj_r0_addr + dt * 64, tile);
             copy_row32(pj_r0_addr + dt * 64 + 32, tile + 512);
         }
+#if T1OR_FAST_COPY
+        asm volatile("" ::: "memory");
+#endif
     };
     auto patch_pj_row = [&](uint32_t src_slot, uint32_t dst_slot, uint32_t r) {
         if (r == 0) {
@@ -434,6 +449,9 @@ void kernel_main() {
                 copy_row32(dtile + 512, stile + 512);
             }
         }
+#if T1OR_FAST_COPY
+        asm volatile("" ::: "memory");
+#endif
     };
 #endif
 
@@ -611,7 +629,8 @@ void kernel_main() {
                         have_pj = bx;
                         have_pj_slot = pj_dst0;
                     }
-                    patch_pj_row(have_pj_slot, pj_dst0, h * IL + il0);
+                    if (!(T1OR_FAST_COPY && pj_miss && (h * IL + il0) == 0u))
+                        patch_pj_row(have_pj_slot, pj_dst0, h * IL + il0);
                     cb_push_back(pj_cb, Kt);
                 }
                 if (need_z) cb_push_back(x_cb, RB * Kt);
@@ -722,7 +741,8 @@ void kernel_main() {
                 have_pj = bxn;
                 have_pj_slot = pj_dst;
             }
-            patch_pj_row(have_pj_slot, pj_dst, hn * IL);
+            if (!(T1OR_FAST_COPY && pj_miss && (hn * IL) == 0u))
+                patch_pj_row(have_pj_slot, pj_dst, hn * IL);
             cb_push_back(pj_cb, Kt);
             if (pre > 0) cb_push_back(x_cb, pre * RB * Kt);
             have_pre_pj = true;
