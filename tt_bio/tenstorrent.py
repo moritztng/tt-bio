@@ -14413,6 +14413,7 @@ class TriangleAttention(Module):
         # there IN bf16; scaling in fp32 and converting after rounds differently. bf16 -> float
         # -> bf16 is exact, so this carries the shipped numbers.
         self.qkvgb_weight = None
+        self._qkvgb_weight_prescaled = None
         if not self.subtile and _dtype() == ttnn.bfloat16:
             qkvg_t = torch.cat([qkv_weight, self.weights["linear_g.weight"]], dim=0).t()
             self.qkvg_weight = ttnn.from_torch(
@@ -14461,6 +14462,17 @@ class TriangleAttention(Module):
             self.n_heads, self.head_dim, _triatt_dtype(),
             _qkv_mm_config(x, self.qkvg_weight, self.ragged_m),
         ) or (None, None)
+
+    def _get_qkvgb_prescaled(self):
+        if self._qkvgb_weight_prescaled is None:
+            w = ttnn.to_torch(self.qkvgb_weight).float()
+            scale_fac = float(self.scale / self._bias_scale)
+            c = self.n_heads * self.head_dim
+            w[:, 4 * c:] *= scale_fac
+            self._qkvgb_weight_prescaled = ttnn.from_torch(
+                w, layout=ttnn.TILE_LAYOUT, device=self.device, dtype=self.qkvgb_weight.dtype,
+            )
+        return self._qkvgb_weight_prescaled
 
     def _fused_qkvgb(self, x):
         """`(q, k, v), gate, pair bias` from one pass, or `(None, None, None)`.
@@ -14642,6 +14654,7 @@ class TriangleAttention(Module):
             # triatt_ln: the norm and the qkvgb projection as one kernel, the normed copy never
             # leaves L1. x stays the raw (or transposed) pair then, owned only when transposed here.
             transposed = self.ending and fused is None
+            used_prescaled = False
             if fused is None and fusable:
                 sdpa_l1 = (
                     ("g" if is_wormhole() else "qgb")
@@ -14656,11 +14669,20 @@ class TriangleAttention(Module):
                         and int(x.shape[1]) >= 64 and int(x.shape[1]) % 64 == 0 and int(x.shape[2]) % 32 == 0)
                     else ""
                 )
+                prescale_ok = (
+                    bool(sdpa_l1)
+                    and os.environ.get("TT_BIO_TRIATT_BIAS_PRESCALE", "0") == "1"
+                    and self._bias_scale != self.scale
+                    and (not self.ending or transposed)
+                    and int(self.bias_weight.shape[-1]) <= 32
+                )
+                w_qkvgb = self._get_qkvgb_prescaled() if prescale_ok else self.qkvgb_weight
                 fused = _triatt_ln.ln_qkvgb_heads(
-                    x, self.layer_norm_weight, self.layer_norm_bias, self.qkvgb_weight,
+                    x, self.layer_norm_weight, self.layer_norm_bias, w_qkvgb,
                     _mm_generic.ckc_args(self.compute_kernel_config), self.n_heads,
                     self.head_dim, int(self.bias_weight.shape[-1]), tuple(COMPUTE_GRID_MAIN), pitch=pitch_ok,
                     bias_heads=bias_heads, l1_outs=sdpa_l1)
+                used_prescaled = prescale_ok and fused is not None
             x_owned = fused is None or transposed
             if fused is not None:
                 pre_qkv, pre_g, triangle_bias = fused
@@ -15149,7 +15171,7 @@ class TriangleAttention(Module):
             if sdpa_tail_ok:
                 q_t, k_t, v_t = qkv
                 b_t = triangle_bias
-                if self._bias_scale != self.scale:
+                if self._bias_scale != self.scale and not used_prescaled:
                     b_t = ttnn.multiply(triangle_bias, self.scale / self._bias_scale)
                 fused_z = None
                 if not self.ending:
@@ -15190,6 +15212,11 @@ class TriangleAttention(Module):
                     return x_in
                 if keep_x and (not zt or x is not zt[0]):
                     ttnn.deallocate(x)
+            if used_prescaled:
+                unscaled = ttnn.multiply(triangle_bias, self._bias_scale / self.scale)
+                ttnn.deallocate(triangle_bias)
+                triangle_bias = unscaled
+                used_prescaled = False
             self._materialize_zt_only(x_in)
             if fold_o is not None:
                 o = fold_o
@@ -15925,7 +15952,9 @@ class AttentionPairBias(Module):
                                        1.5, _DIT_L1_RESERVE))
             g_pre = None
             if (tok_qkv_l1 and lever("dit_qkvg_104") and not self.recentre
-                    and lp is None and not _FAST_MODE and self.dtype == ttnn.bfloat16
+                    and lp is None
+                    and (not _FAST_MODE or os.environ.get("TT_BIO_WH_QKVG_FAST", "0") == "1")
+                    and self.dtype == ttnn.bfloat16
                     and _l1_fits(_padded_bytes(tuple(s.shape)[:-1] + (int(self.qkv_weight.shape[-1]) + int(cat_w[0].shape[-1]),), 2),
                                  1.5, _DIT_L1_RESERVE)):
                 from tt_bio import dit_mcast
@@ -20125,7 +20154,8 @@ class DiffusionTransformer(Module):
             if _B2_ADALN_ADDCMUL or lever("adaln_mod"):
                 sw, sb, bw = self._cond_weights_split()
                 sc_cons = (shoist and not grid and lever("dit_sig_cons") and lever("adaln_at")
-                           and not is_wormhole() and s_hat.dtype == ttnn.bfloat16 and _ln_split.can_adaln(a))
+                           and (not is_wormhole() or os.environ.get("TT_BIO_WH_SIG_CONS", "0") == "1")
+                           and s_hat.dtype == ttnn.bfloat16 and _ln_split.can_adaln(a))
                 sc_t = (ttnn.linear(s_hat, sw, bias=sb, compute_kernel_config=ckc) if sc_cons
                         else self._sig_linear(s_hat, sw, sb, ckc, grid))
                 o_ad = (sc_t, ttnn.linear(s_hat, bw, compute_kernel_config=ckc))
@@ -23302,6 +23332,9 @@ class DiffusionModule(TorchWrapper):
         if pt is None:
             return
         self._persistent_trace = None
+        peers = pt.get("peers") or ()
+        for peer in peers:
+            peer._release_persistent_trace()
         if getattr(self, "_diff_trace", None) is pt["tr"]:
             self._diff_trace = None
         if pt["dev_gen"] != device_generation():
@@ -23314,10 +23347,11 @@ class DiffusionModule(TorchWrapper):
             pass
         seen: set[int] = set()
         _free_unique_tensors(tr.get("out"), seen)
-        try:
-            pt["scratch"].release()
-        except Exception:
-            pass
+        if pt.get("scratch") is not None:
+            try:
+                pt["scratch"].release()
+            except Exception:
+                pass
         _free_unique_tensors(tr.get("in_r"), seen)
         _free_unique_tensors(tr.get("in_times"), seen)
         _free_unique_tensors(pt["slots"], seen)
@@ -23696,6 +23730,173 @@ class DiffusionModule(TorchWrapper):
         """Queue this step's replay and a non-blocking read of its output behind it; `collect_traced` waits.
         The read is queued before any other lane's replay, so it never waits on that lane."""
         tr, N = self._execute_traced(r, times, *cond, **kw)
+        host = ttnn.from_device(tr["out"], blocking=False)
+        unpack = (tr["B"], tr["N_padded"]) if tr["pack_shape"] is not None else None
+        return host, ttnn.record_event(self.tt_device), N, unpack
+
+    @classmethod
+    def prepare_lanes_persistent(cls, items):
+        """Prepare or refresh ONE shared TraceScratch persistent trace across lockstep ``sample_lanes``.
+
+        ``items`` is a list of ``(lane_model, r_padded, times, cond_kw)``. Returns a list of ``(tr, N)`` when all
+        lanes are persistently traced, or ``None`` to fall back to the non-persistent ``prime_traced`` path.
+        """
+        if not items or not _B2_PERSISTENT_DIFF_TRACE:
+            return None
+        if is_wormhole() and os.environ.get("TT_BIO_WH_LANE_PERSIST", "0") != "1":
+            return None
+        owner = items[0][0]
+        if owner.module.token_transformer_fp32:
+            return None
+        dev = owner.tt_device
+        dev_gen = device_generation()
+        pc_gen = _PROGRAM_CACHE_GEN[0]
+
+        meta = []
+        for m, r, times, cond_kw in items:
+            require_trace_region("the diffusion trace")
+            seq_len, N, N_padded = m._populate_diffusion_cache(
+                r.shape[0], cond_kw["s_inputs"], cond_kw["s_trunk"], cond_kw["q"], cond_kw["c"],
+                cond_kw["bias_encoder"], cond_kw["bias_token"], cond_kw["bias_decoder"],
+                cond_kw["keys_indexing"], cond_kw["mask"], cond_kw["atom_to_token"],
+            )
+            atom_pad_cached = m._cache_get("atom_pad", 0)
+            if atom_pad_cached:
+                r = torch.nn.functional.pad(r, (0, 0, 0, atom_pad_cached))
+            large = seq_len > SEQ_LEN_MORE_CHUNKING
+            B = int(r.shape[0])
+            rm_in = r.ndim == 3 and int(r.shape[-1]) == 3 and int(r.shape[-2]) % 32 == 0
+            if rm_in:
+                pack_k = 128 if N_padded % 128 == 0 else 32
+                pack_shape = (B, N_padded // pack_k, 3 * pack_k)
+            else:
+                pack_shape = None
+            primed_all = m._prime_memos(large)
+            if not primed_all:
+                owner._release_persistent_trace()
+                for m_i, _, _, _ in items[1:]:
+                    m_i._release_persistent_trace()
+                return None
+            pkey = m._persistent_trace_key(B, N_padded, large, rm_in, pack_shape, primed_all)
+            meta.append((m, r, times, large, B, N, N_padded, rm_in, pack_shape, pkey))
+
+        group_key = tuple(x[9] for x in meta)
+        pt0 = getattr(owner, "_persistent_trace", None)
+        if (pt0 is not None
+                and pt0.get("lane_group_key") == group_key
+                and pt0["dev_gen"] == dev_gen
+                and pt0["pc_gen"] == pc_gen
+                and all(getattr(x[0], "_persistent_trace", None) is not None for x in meta)):
+            out = []
+            for m, _, _, _, B, N, _, _, _, _ in meta:
+                pt_m = m._persistent_trace
+                m._refresh_persistent_slots(pt_m, B)
+                m._diff_trace = pt_m["tr"]
+                out.append((pt_m["tr"], N))
+            return out
+
+        # Miss: release any prior persistent trace group, then prime ALL lanes (outside the hole!) before capture.
+        owner._release_persistent_trace()
+        for m, _, _, _ in items[1:]:
+            m._release_persistent_trace()
+
+        trs = []
+        step_fns = []
+        max_rise = 0
+        for m, r, times, large, B, N, N_padded, rm_in, pack_shape, pkey in meta:
+            m._release_trace()
+            tr = m._capture_diff_trace(r, times, large, B, N_padded, capture=False)
+            in_r, in_times = tr["in_r"], tr["in_times"]
+
+            def _make_step(m_=m, in_r_=in_r, in_times_=in_times, rm_in_=rm_in,
+                           B_=B, N_padded_=N_padded, pack_shape_=pack_shape, large_=large):
+                def _step():
+                    if rm_in_:
+                        r_rm = ttnn.reshape(in_r_, (B_, N_padded_, 3))
+                        r_tile = ttnn.tilize_with_zero_padding(r_rm)
+                        if r_rm.buffer_address() != in_r_.buffer_address():
+                            ttnn.deallocate(r_rm)
+                        out_t = m_._run_diffusion_device(r_tile, in_times_, large_)
+                        ttnn.deallocate(r_tile)
+                        out_rm = ttnn.to_layout(out_t, ttnn.ROW_MAJOR_LAYOUT)
+                        ttnn.deallocate(out_t)
+                        out_pk = ttnn.reshape(out_rm, pack_shape_)
+                        if out_pk.buffer_address() != out_rm.buffer_address():
+                            ttnn.deallocate(out_rm)
+                        return out_pk
+                    return m_._run_diffusion_device(in_r_, in_times_, large_)
+                return _step
+
+            step_fn = _make_step()
+            rise_key = (B, N_padded, large, frozenset(_LEVERS))
+            if rise_key not in m._diff_dram_rise:
+                out_w, need_m = dram_rise(dev, step_fn)
+                ttnn.deallocate(out_w)
+                m._diff_dram_rise[rise_key] = need_m
+                if not hasattr(m, "_traced_shapes"):
+                    m._traced_shapes = set()
+                m._traced_shapes.add((B, N_padded, large, frozenset(_LEVERS), pc_gen, _LAZY_BORN[0]))
+            max_rise = max(max_rise, int(m._diff_dram_rise[rise_key]))
+            trs.append(tr)
+            step_fns.append(step_fn)
+
+        ttnn.synchronize_device(dev)
+        mv = ttnn.get_memory_view(dev, ttnn.BufferType.DRAM)
+        chunk = 32 << 20
+        need = max_rise + max_rise // 4 + chunk
+        hole_size = max(need, 64 << 20)
+        if int(mv.largest_contiguous_bytes_free_per_bank) < hole_size + (256 << 20):
+            return None
+
+        scratch = TraceScratch(dev, chunk=chunk)
+        out_boxes = [[None] for _ in meta]
+        cap_runs = []
+        for idx, step_fn in enumerate(step_fns):
+            def _make_cap(fn_=step_fn, box_=out_boxes[idx]):
+                def _cap():
+                    box_[0] = fn_()
+                    return box_[0]
+                return _cap
+            cap_runs.append(_make_cap())
+        try:
+            tids = scratch.capture(need, hole_size, cap_runs)
+        except RuntimeError:
+            tids = None
+        if tids is None:
+            scratch.release()
+            return None
+
+        out = []
+        peers = [x[0] for x in meta[1:]]
+        for idx, (m, _, _, _, B, N, _, _, _, pkey) in enumerate(meta):
+            tr = trs[idx]
+            tr["tid"], tr["out"] = tids[idx], out_boxes[idx][0]
+            slots = m._snapshot_persistent_slots(B)
+            owned_ids: set[int] = set()
+            _collect_tensor_ids(slots, owned_ids)
+            _collect_tensor_ids(tr["in_r"], owned_ids)
+            _collect_tensor_ids(tr["in_times"], owned_ids)
+            _collect_tensor_ids(tr["out"], owned_ids)
+            m._persistent_trace = {
+                "key": pkey,
+                "lane_group_key": group_key if idx == 0 else None,
+                "peers": peers if idx == 0 else (),
+                "dev_gen": dev_gen,
+                "pc_gen": pc_gen,
+                "tr": tr,
+                "scratch": scratch if idx == 0 else None,
+                "slots": slots,
+                "owned_ids": owned_ids,
+            }
+            m._diff_trace = tr
+            out.append((tr, N))
+        return out
+
+    def launch_prepared(self, tr: dict, N: int, r_host_tt, times_host_tt):
+        """Fast replay launch for an already-prepared persistent lane trace (no cache lookup)."""
+        ttnn.copy_host_to_device_tensor(r_host_tt, tr["in_r"])
+        ttnn.copy_host_to_device_tensor(times_host_tt, tr["in_times"])
+        ttnn.execute_trace(self.tt_device, tr["tid"], cq_id=0, blocking=False)
         host = ttnn.from_device(tr["out"], blocking=False)
         unpack = (tr["B"], tr["N_padded"]) if tr["pack_shape"] is not None else None
         return host, ttnn.record_event(self.tt_device), N, unpack
@@ -24886,6 +25087,7 @@ class ConfidenceHeadsDevice:
     CH_PAE, CH_TM, CH_PDE, CH_CONTACT = 0, 1, 2, 3
     CH = 32                                   # one tile: the narrowest a device result can be
     CH_KEEP = 4                               # PAE, TM, PDE, and optional distogram prob_contact
+    LOFI = False                              # opt-in LoFi matmuls (post-sampling; 0.000 A atom drift)
 
     @staticmethod
     def supports(heads) -> bool:
@@ -24928,8 +25130,19 @@ class ConfidenceHeadsDevice:
         return ttnn.from_torch(m, layout=ttnn.TILE_LAYOUT, device=get_device(),
                                dtype=ttnn.bfloat16)
 
+    def _ckc(self):
+        if self.LOFI or os.environ.get("TT_BIO_CONF_LOFI", "0") == "1":
+            ckc = getattr(self, "_lofi_ckc", None)
+            if ckc is None:
+                ckc = ttnn.init_device_compute_kernel_config(
+                    get_device().arch(), math_fidelity=ttnn.MathFidelity.LoFi,
+                    math_approx_mode=True, fp32_dest_acc_en=False, packer_l1_acc=True)
+                self._lofi_ckc = ckc
+            return ckc
+        return self.compute_kernel_config
+
     def _linear(self, x, weight):
-        return ops.linear(x, weight, compute_kernel_config=self.compute_kernel_config,
+        return ops.linear(x, weight, compute_kernel_config=self._ckc(),
                           core_grid=CORE_GRID_MAIN)
 
     def _reduce(self, z, weight, contract):
@@ -24972,7 +25185,7 @@ class ConfidenceHeadsDevice:
         zt = ttnn.permute(z_tt, (0, 2, 1, 3))
         zsym = ttnn.add(z_tt, zt)
         ttnn.deallocate(zt)
-        logits = ops.linear(zsym, w, bias=b, compute_kernel_config=self.compute_kernel_config,
+        logits = ops.linear(zsym, w, bias=b, compute_kernel_config=self._ckc(),
                             core_grid=CORE_GRID_MAIN)
         ttnn.deallocate(zsym)
         probs = ttnn.softmax(logits, dim=-1)
@@ -25254,6 +25467,7 @@ class TokenDistanceRecycle:
 
 
 class TrunkModule(TorchWrapper):
+    PF_TRACE = False
     """Device-resident Boltz2 trunk (recycling) loop.
 
     Replaces the host-side recycling loop in ``Boltz2.forward`` for the simplest
@@ -25544,8 +25758,69 @@ class TrunkModule(TorchWrapper):
         ttnn.deallocate(z_msa)
 
         # s, z = pairformer(s, z) -- inner mutates s_rec / z in place and returns them.
-        s, z = self.pairformer(s_rec, z, st["pf_mask_tt"], st["pf_attn_tt"], st["pf_attn_tt"])
+        pf_trace = (bool(self.PF_TRACE or os.environ.get("TT_BIO_PF_TRACE", "0") == "1")
+                    and trace_region_size() > 0)
+        if pf_trace:
+            s, z = self._pairformer_traced(s_rec, z, st["pf_mask_tt"], st["pf_attn_tt"])
+        else:
+            s, z = self.pairformer(s_rec, z, st["pf_mask_tt"], st["pf_attn_tt"], st["pf_attn_tt"])
         return s, z
+
+    def _pairformer_traced(self, s, z, pair_mask, attn_mask):
+        dev = s.device()
+        gen = device_generation()
+        key = (gen, tuple(s.shape), s.dtype, tuple(z.shape), z.dtype,
+               pair_mask is not None, attn_mask is not None,
+               _PROGRAM_CACHE_GEN[0])
+        traces = self.__dict__.setdefault("_pf_traces", {})
+        failed = self.__dict__.setdefault("_pf_trace_failed", set())
+        if key in failed:
+            return self.pairformer(s, z, pair_mask, attn_mask, attn_mask)
+        tr = traces.get(key)
+        if tr is not None:
+            ttnn.copy(s, tr["s"])
+            ttnn.copy(z, tr["z"])
+            if pair_mask is not None:
+                ttnn.copy(pair_mask, tr["pm"])
+            if attn_mask is not None:
+                ttnn.copy(attn_mask, tr["am"])
+            ttnn.execute_trace(dev, tr["tid"], cq_id=0, blocking=False)
+            ttnn.deallocate(s)
+            ttnn.deallocate(z)
+            s_out, z_out = tr["out"]
+            return ttnn.clone(s_out), ttnn.clone(z_out)
+        warm = self.__dict__.setdefault("_pf_trace_warm", {})
+        warm[key] = warm.get(key, 0) + 1
+        if warm[key] < 2:
+            return self.pairformer(s, z, pair_mask, attn_mask, attn_mask)
+        try:
+            scratch = self.__dict__.get("_pf_trace_scratch")
+            if scratch is None or scratch.dev is not dev:
+                scratch = self._pf_trace_scratch = TraceScratch(dev)
+            s_buf = ttnn.clone(s)
+            z_buf = ttnn.clone(z)
+            pm_buf = ttnn.clone(pair_mask) if pair_mask is not None else None
+            am_buf = ttnn.clone(attn_mask) if attn_mask is not None else None
+            def _probe():
+                return self.pairformer(ttnn.clone(s_buf), ttnn.clone(z_buf), pm_buf, am_buf, am_buf)
+            ttnn.synchronize_device(dev)
+            out_p, rise = dram_rise(dev, _probe)
+            need = rise + rise // 4 + scratch.CHUNK
+            held = {}
+            def _cap():
+                held["out"] = self.pairformer(ttnn.clone(s_buf), ttnn.clone(z_buf), pm_buf, am_buf, am_buf)
+            tids = scratch.capture(need, max(need, 6 * need // 4), [_cap], settle=lambda: None)
+            if tids is None:
+                raise RuntimeError(f"no DRAM hole of {need >> 20} MiB for pf_trace")
+            traces[key] = dict(tid=tids[0], s=s_buf, z=z_buf, pm=pm_buf, am=am_buf, out=held["out"])
+            print(f"[pf_trace] captured rise={rise>>20}MiB need={need>>20}MiB", flush=True)
+            ttnn.deallocate(s)
+            ttnn.deallocate(z)
+            return out_p
+        except Exception as exc:
+            print(f"[pf_trace] capture refused ({type(exc).__name__}): {str(exc).splitlines()[0][:220]}", flush=True)
+            failed.add(key)
+            return self.pairformer(s, z, pair_mask, attn_mask, attn_mask)
 
     def forward(self, s_inputs, s_init, z_init, feats, recycling_steps,
                 relative_position_encoding=None, progress_fn=None, keep_device_z=False,
