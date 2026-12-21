@@ -129,7 +129,7 @@ def test_bh_dram_lever_is_opt_in_and_plans_fit():
     kw_out = bmm_res.dram_kwargs(mk((4, 256, 512, 512)), mk((4, 256, 512, 512)), False, True)
     kw_in = bmm_res.dram_kwargs(mk((4, 256, 512, 512)), mk((4, 256, 512, 512)), True, False)
     assert kw_out["b_split_cols"] == 6 and kw_out["tail_split"] == 2 and kw_out["b_pace"] == 0
-    assert kw_out["b_ovlp"] is True and kw_out["m2n2"] is True
+    assert kw_out["b_ovlp"] is True and kw_out["b0_ovlp"] is True and kw_out["m2n2"] is True
     assert kw_in["b_split_cols"] == 8 and kw_in["tail_split"] == 2 and kw_in["a_depth"] == 16 and kw_in["a_bulk"] is True
     assert kw_in["ta_rows"] == 8 and kw_in["b_pace"] == 32 and kw_in["a_pace"] == 64
     assert kw_in["b_ovlp"] is True and kw_in["m2n2"] is True and kw_in["a_first"] is True and kw_in["defer_bwait"] is True
@@ -188,6 +188,37 @@ def test_b_split_v3_out_batch_and_a_first_guard(monkeypatch):
                           m2n2=True, out_dtype=ttnn.bfloat8_b) is None
     assert bmm_res.matmul(a, b, b_split_cols=6, a_depth=4, out_depth=4, out_batch=True,
                           m2n2=False, out_dtype=ttnn.bfloat8_b) is None
+
+
+def test_b_split_v4_tail_split3_and_a_half_b0_guards(monkeypatch):
+    from types import SimpleNamespace
+
+    # Even-row 3-way tail partition for 512 b4 (mt=16, m2n2=True -> 6+6+4 = 16).
+    slices = [bmm_res._tail_slice(16, 3, p, m2n2=True) for p in range(3)]
+    assert slices == [(0, 6), (6, 6), (12, 4)]
+    assert sum(rc for _, rc in slices) == 16
+    assert all(rc % 2 == 0 for _, rc in slices)
+    # 2-way and 4-way match the original equal-row split.
+    assert [bmm_res._tail_slice(16, 2, p, m2n2=True) for p in range(2)] == [(0, 8), (8, 8)]
+    assert [bmm_res._tail_slice(16, 4, p, m2n2=True) for p in range(4)] == [(0, 4), (4, 4), (8, 4), (12, 4)]
+    # Non-m2n2 3-way partition.
+    assert [bmm_res._tail_slice(16, 3, p, m2n2=False) for p in range(3)] == [(0, 6), (6, 5), (11, 5)]
+
+    mc = SimpleNamespace(memory_layout=ttnn.TensorMemoryLayout.INTERLEAVED, buffer_type=ttnn.BufferType.DRAM)
+    mk_t = lambda: SimpleNamespace(
+        dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, shape=(4, 256, 512, 512),
+        padded_shape=(4, 256, 512, 512), memory_config=lambda: mc,
+    )
+    a, b = mk_t(), mk_t()
+    monkeypatch.setattr(bmm_res._ops(), "declines_under_tape", lambda *args, **kw: False)
+    # a_half_b0 requires transpose_a, a_bulk (a_depth >= mt), and not b0_ovlp.
+    assert bmm_res.matmul(a, b, b_split_cols=8, a_depth=16, a_bulk=True, transpose_a=False,
+                          a_half_b0=True, ta_rows=8, m2n2=True, out_dtype=ttnn.bfloat8_b) is None
+    assert bmm_res.matmul(a, b, b_split_cols=8, a_depth=8, a_bulk=True, transpose_a=True,
+                          a_half_b0=True, ta_rows=8, m2n2=True, out_dtype=ttnn.bfloat8_b) is None
+    assert bmm_res.matmul(a, b, b_split_cols=8, a_depth=16, a_bulk=True, transpose_a=True,
+                          a_half_b0=True, b0_ovlp=True, ta_rows=8, m2n2=True, out_dtype=ttnn.bfloat8_b) is None
+
 
 
 
