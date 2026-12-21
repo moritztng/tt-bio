@@ -52,6 +52,18 @@
 #ifndef T1_GOUT_FL
 #define T1_GOUT_FL 0
 #endif
+#ifndef T1OR
+#define T1OR 0
+#endif
+#ifndef T1OR_WR_MODE
+#define T1OR_WR_MODE 2
+#endif
+#ifndef T1OR_ZO_OP
+#define T1OR_ZO_OP 0
+#endif
+static_assert(!(T1OR && T1_GOUT_FL >= 4), "T1OR reuses go_cb for z_out row writes");
+static_assert(!(T1OR && T1XOUT), "T1OR and T1XOUT are mutually exclusive");
+static_assert(!(T1OR && T1WSTREAM), "T1OR and T1WSTREAM are mutually exclusive");
 #include "api/dataflow/dataflow_api.h"
 #include "gather.hpp"
 #include "unit.hpp"
@@ -87,6 +99,20 @@ void kernel_main() {
     constexpr auto m_args = TensorAccessorArgs<g_args.next_compile_time_args_offset()>();
     const auto mk = TensorAccessor(m_args, get_common_arg_val<uint32_t>(3));
     const uint32_t mscratch = get_write_ptr(tt::CBIndex::c_28);
+#endif
+#if T1OR
+#if T1GMASK
+    constexpr uint32_t T1OR_WR_OFF = m_args.next_compile_time_args_offset();
+    constexpr uint32_t T1OR_ZO_CA = 4;
+#else
+    constexpr uint32_t T1OR_WR_OFF = g_args.next_compile_time_args_offset();
+    constexpr uint32_t T1OR_ZO_CA = 3;
+#endif
+    constexpr uint32_t Kt_or = get_compile_time_arg_val(T1OR_WR_OFF);
+    constexpr auto zo_args = TensorAccessorArgs<T1OR_WR_OFF + 1>();
+    const auto ozo = TensorAccessor(zo_args, get_common_arg_val<uint32_t>(T1OR_ZO_CA));
+#else
+    constexpr uint32_t Kt_or = 0;
 #endif
     const uint32_t u0 = get_arg_val<uint32_t>(0);
     const uint32_t nunits = get_arg_val<uint32_t>(1);
@@ -127,7 +153,7 @@ void kernel_main() {
     t1_gather::Gather<NB, IL, ABL, WR_B8, WR_GM, T1_WPAIR, (QN + T1SPLIT) / (1 + T1SPLIT)> gather;
     gather.init(stage_cb, tt::CBIndex::c_26);
     [[maybe_unused]] uint32_t last_mk_page = ~0u;
-    [[maybe_unused]] const uint32_t go_base = NG ? get_read_ptr(go_cb) : 0u;
+    [[maybe_unused]] const uint32_t go_base = (NG || T1OR) ? get_read_ptr(go_cb) : 0u;
     [[maybe_unused]] uint32_t go_slot = 0u;
     [[maybe_unused]] uint32_t go_inflight_tr = 0u;
     [[maybe_unused]] uint32_t go_next_tr = 2u;
@@ -146,6 +172,61 @@ void kernel_main() {
                 for (uint32_t dt = 0; dt < Kt; ++dt, r += TB) noc_async_write_page(page + dt, oxn, r);
                 noc_async_writes_flushed();
                 cb_pop_front(xo_cb, Kt);
+            }
+        }
+#endif
+#if T1OR
+        {
+            uint32_t zpg = ((b * S + xt * 32 + h * IL) * St + yt) * Kt_or;
+            const uint32_t tzo = get_tile_size(go_cb);
+            if constexpr (T1OR_WR_MODE >= 1) {
+                for (uint32_t il = 0; il < IL; ++il, zpg += St * Kt_or) {
+                    const uint32_t tr = go_next_tr;
+                    go_next_tr ^= 1u;
+                    const bool have_prev = (go_inflight_tr != 0u);
+                    T1P_T(tw);
+                    cb_wait_front(go_cb, have_prev ? 2 * Kt_or : Kt_or);
+                    T1P_ADD(GOUT_WAIT, tw);
+                    T1P_T(tgw);
+                    const uint32_t r_slot = go_slot ^ (have_prev ? 1u : 0u);
+                    uint32_t r = go_base + r_slot * Kt_or * tzo;
+                    noc_async_write_set_trid(tr);
+                    for (uint32_t dt = 0; dt < Kt_or; ++dt, r += tzo) {
+                        if constexpr (!(ABL & 64)) {
+                            if constexpr (T1OR_ZO_OP)
+                                noc_async_write_one_packet_with_trid(r, ozo.get_noc_addr(zpg + dt), tzo, tr);
+                            else
+                                noc_async_write_page(zpg + dt, ozo, r);
+                        }
+                    }
+                    if (have_prev) {
+                        noc_async_write_flushed_with_trid(go_inflight_tr);
+                        cb_pop_front(go_cb, Kt_or);
+                        go_slot ^= 1u;
+                    }
+                    go_inflight_tr = tr;
+                    T1P_ADD(GOUT_WR, tgw);
+                }
+                if constexpr (T1OR_WR_MODE == 1 || !(NG == Kt_or)) {
+                    T1P_T(tgw_end);
+                    noc_async_write_flushed_with_trid(go_inflight_tr);
+                    cb_pop_front(go_cb, Kt_or);
+                    go_slot ^= 1u;
+                    go_inflight_tr = 0u;
+                    noc_async_write_set_trid(0);
+                    T1P_ADD(GOUT_WR, tgw_end);
+                }
+            } else {
+                for (uint32_t il = 0; il < IL; ++il, zpg += St * Kt_or) {
+                    cb_wait_front(go_cb, Kt_or);
+                    uint32_t r = get_read_ptr(go_cb);
+                    for (uint32_t dt = 0; dt < Kt_or; ++dt, r += tzo) {
+                        if constexpr (!(ABL & 64))
+                            noc_async_write_page(zpg + dt, ozo, r);
+                    }
+                    noc_async_writes_flushed();
+                    cb_pop_front(go_cb, Kt_or);
+                }
             }
         }
 #endif
@@ -201,7 +282,8 @@ void kernel_main() {
             uint32_t page = page0;
             constexpr bool GO_TRID = (T1_GOUT_FL == 2) || (T1_GOUT_FL == 3);
             constexpr bool GO_DBL = (T1_GOUT_FL == 1) || (T1_GOUT_FL == 3);
-            constexpr bool GO_PP = (T1_GOUT_FL == 4) || (T1_GOUT_FL == 5);
+            constexpr bool GO_OR_PP = (T1OR && T1OR_WR_MODE >= 2 && NG == Kt_or);
+            constexpr bool GO_PP = (T1_GOUT_FL == 4) || (T1_GOUT_FL == 5) || GO_OR_PP;
             if constexpr (GO_PP) {
                 for (uint32_t il = 0; il < IL; ++il, page += St * NTGT) {
                     const uint32_t tr = go_next_tr;
@@ -215,8 +297,12 @@ void kernel_main() {
                     uint32_t r = go_base + r_slot * NG * tg;
                     noc_async_write_set_trid(tr);
                     for (uint32_t n = 0; n < NG; ++n, r += tg) {
-                        if constexpr (!(ABL & 64) && !(ABL & 8192))
-                            noc_async_write_page(page + n, og, r);
+                        if constexpr (!(ABL & 64) && !(ABL & 8192)) {
+                            if constexpr (T1OR && T1OR_ZO_OP)
+                                noc_async_write_one_packet_with_trid(r, og.get_noc_addr(page + n), tg, tr);
+                            else
+                                noc_async_write_page(page + n, og, r);
+                        }
                     }
                     if (have_prev) {
                         noc_async_write_flushed_with_trid(go_inflight_tr);
@@ -226,7 +312,7 @@ void kernel_main() {
                     go_inflight_tr = tr;
                     T1P_ADD(GOUT_WR, tgw);
                 }
-                if constexpr (T1_GOUT_FL == 4) {
+                if constexpr (T1_GOUT_FL == 4 || GO_OR_PP) {
                     T1P_T(tgw_end);
                     noc_async_write_flushed_with_trid(go_inflight_tr);
                     cb_pop_front(go_cb, NG);

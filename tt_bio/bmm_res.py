@@ -132,13 +132,44 @@ BH_DRAM_CFG: dict = {
     (4, 256, 512, 512): _bh_dram_512_b4,
 }
 
+#: Wormhole 336 b4 ([4, 256, 352, 352] bfp8, 8x9=72 cores) split-B configs from sweep_v4 (`.103`, AICLK 992-1000 MHz):
+#:   tri_out (ta=False, tb=True):  2.4714 -> 1.9489 ms (207.51 GB/s, +0.1646 s/d standalone; bit-equal)
+#:   tri_in  (ta=True,  tb=False): 2.5644 -> 1.9661 ms (205.70 GB/s, +0.1885 s/d standalone; bit-equal)
+def _wh_dram_352_b4(transpose_a: bool, transpose_b: bool) -> dict:
+    if transpose_a and not transpose_b:
+        return {
+            "b_split_cols": 7,
+            "tail_split": 4,
+            "a_depth": 2,
+            "b_ovlp": True,
+            "b0_ovlp": True,
+            "b_pace": 4,
+        }
+    return {
+        "b_split_cols": 9,
+        "tail_split": 4,
+        "a_depth": 11,
+        "a_bulk": True,
+        "b_ovlp": True,
+        "b0_ovlp": True,
+        "b_pace": 10,
+        "a_pace": 16,
+    }
+
+
+#: Per-shape overrides used only when the opt-in `trimul_bres_wh_dram` lever is enabled on Wormhole.
+WH_DRAM_CFG: dict = {
+    (4, 256, 352, 352): _wh_dram_352_b4,
+}
+
 
 def dram_kwargs(a, b, transpose_a=False, transpose_b=False) -> dict:
-    """Return `bmm_res.matmul` kwargs for the opt-in `trimul_bres_bh_dram` lever on Blackhole."""
+    """Return `bmm_res.matmul` kwargs for the opt-in `trimul_bres_bh_dram` / `trimul_bres_wh_dram` levers."""
     base = {"tail_split": DRAM_TAIL_SPLIT, "res_a": bool(FORCE_RES_A)}
     if a.dtype != ttnn.bfloat8_b or b.dtype != ttnn.bfloat8_b:
         return base
-    cfg = BH_DRAM_CFG.get(tuple(int(d) for d in a.shape))
+    table = WH_DRAM_CFG if _tt().arch_name() == "wormhole_b0" else BH_DRAM_CFG
+    cfg = table.get(tuple(int(d) for d in a.shape))
     if not cfg:
         return base
     if callable(cfg):
@@ -599,8 +630,8 @@ def _build_whole_ch(a, b, out, C, mt, kt, nt, ta, tb, k_max, k_wr, fidelity, max
 
 
 def _tail_slice(mt: int, ts: int, part: int, m2n2: bool = False) -> tuple[int, int]:
-    """Return ``(r0, rc)`` for tail-wave slice ``part`` in ``[0, ts)`` (even row counts when ``m2n2``)."""
-    if m2n2:
+    """Return ``(r0, rc)`` for tail-wave slice ``part`` in ``[0, ts)`` (even row counts when ``m2n2`` and even ``mt``)."""
+    if m2n2 and mt % 2 == 0:
         q, r = divmod(mt // 2, ts)
         tr0 = sum((q + (1 if s < r else 0)) * 2 for s in range(part))
         trc = (q + (1 if part < r else 0)) * 2
@@ -623,16 +654,12 @@ def _build_b_split(a, b, out, C, mt, kt, nt, ta, tb, nb0, depth, fidelity, max_c
     def _ts_ok(cand: int) -> bool:
         if cand <= 1 or rem * cand > avail:
             return False
-        if m2n2:
-            return mt % 2 == 0 and (mt // 2) >= cand
-        if cand == 3:
-            return mt >= 3
-        return mt % cand == 0
+        if m2n2 and mt % 2 == 0:
+            return (mt // 2) >= cand
+        return mt >= cand
     if avail == g.x * g.y and C >= avail and rem > 0:
-        if ts == 3 and not _ts_ok(3):
-            ts = 2
         while ts > 1 and not _ts_ok(ts):
-            ts //= 2
+            ts = 2 if ts == 3 else ts // 2
     use_ts = avail == g.x * g.y and C >= avail and rem > 0 and _ts_ok(ts)
     if use_ts:
         grid = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(g.x - 1, g.y - 1))])
@@ -645,6 +672,7 @@ def _build_b_split(a, b, out, C, mt, kt, nt, ta, tb, nb0, depth, fidelity, max_c
                                  format_descriptors=[fmt])
 
     rd, cp, wr = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+    tail_rcs: list[int] = []
     if use_ts:
         base = C // avail
         idx = 0
@@ -654,6 +682,7 @@ def _build_b_split(a, b, out, C, mt, kt, nt, ta, tb, nb0, depth, fidelity, max_c
                 if idx < rem * ts:
                     tu = avail * base + (idx // ts)
                     tr0, trc = _tail_slice(mt, ts, idx % ts, m2n2=bool(m2n2))
+                    tail_rcs.append(trc)
                 else:
                     tu = tr0 = trc = 0
                 rd[cx][cy] = cp[cx][cy] = wr[cx][cy] = [first, base, tu, tr0, trc]
@@ -676,13 +705,28 @@ def _build_b_split(a, b, out, C, mt, kt, nt, ta, tb, nb0, depth, fidelity, max_c
         wct.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
     path = ttnn.KernelDescriptor.SourceType.FILE_PATH
     use_a_bulk = bool(a_bulk) and a_depth >= mt
-    use_a_chunk = int(a_chunk_rows) if (a_chunk_rows and int(a_chunk_rows) > 1 and a_depth >= int(a_chunk_rows)) else 0
     eff_tr = int(ta_rows) if (ta_rows and int(ta_rows) > 1) else (2 if m2n2 else 1)
+    ct_def = 2 if m2n2 else 4
+    rt_def = 2 if m2n2 else 1
+    even_rows = mt % rt_def == 0 and all(trc % rt_def == 0 for trc in tail_rcs)
+    tail_mn = nb0 % ct_def != 0 or nb1 % ct_def != 0 or not even_rows
+    use_a_chunk = (
+        int(a_chunk_rows)
+        if (a_chunk_rows and int(a_chunk_rows) > 1 and a_depth >= int(a_chunk_rows)
+            and mt % int(a_chunk_rows) == 0
+            and all(trc % int(a_chunk_rows) == 0 for trc in tail_rcs)
+            and (use_a_bulk or a_depth % int(a_chunk_rows) == 0))
+        else 0
+    )
+    use_tr_pad = (not bool(ta)) and (not use_a_bulk) and eff_tr > 1 and (a_depth % eff_tr == 0) and (
+        mt % eff_tr != 0 or any(trc % eff_tr != 0 for trc in tail_rcs)
+    )
     use_a_half_b0 = bool(a_half_b0) and bool(ta) and use_a_bulk and not bool(b0_ovlp) and eff_tr >= 1
     r_defs = ([("BRES_NO_A", "1")] * bool(abl & 4) + [("BRES_NO_B", "1")] * bool(abl & 8)
               + [("BRES_ROW_ROT", "1")] * bool(row_rot)
               + [("BRES_A_BULK", "1")] * use_a_bulk
               + ([("BRES_BS_A_CHUNK", str(use_a_chunk))] if use_a_chunk else [])
+              + ([("BRES_BS_TR_PAD", "1"), ("BRES_BS_TR_ROWS", str(eff_tr))] if use_tr_pad else [])
               + [("BRES_BS_A_ROT", "1")] * bool(a_rot)
               + [("BRES_BS_B0_OVLP", "1")] * bool(b0_ovlp)
               + ([("BRES_BS_A_HALF_B0", str(eff_tr))] if use_a_half_b0 else [])
@@ -693,10 +737,13 @@ def _build_b_split(a, b, out, C, mt, kt, nt, ta, tb, nb0, depth, fidelity, max_c
               + [("BRES_ROT", "1")] * bool(rot) + [("BRES_ROW_ROT", "1")] * bool(row_rot)
               + [("BRES_BS_OVLP", "1")] * bool(b_ovlp)
               + [("BRES_BS_M2N2", "1")] * bool(m2n2)
-              + [("BRES_BS_OUT_BATCH", "1")] * (bool(out_batch) and bool(m2n2) and out_depth >= 4 and out_depth % 2 == 0)
+              + [("BRES_BS_TAIL_MN", "1")] * bool(tail_mn)
+              + [("BRES_BS_OUT_BATCH", "1")] * (bool(out_batch) and bool(m2n2) and even_rows and out_depth >= 4 and out_depth % 2 == 0)
               + ([("BRES_B_PACE", str(int(b_pace)))] if b_pace else []))
     c_defs = ([("BRES_NO_MM", "1")] * bool(abl & 1)
               + [("BRES_BS_M2N2", "1")] * bool(m2n2)
+              + [("BRES_BS_TAIL_MN", "1")] * bool(tail_mn)
+              + [("BRES_BS_TR_PAD", "1")] * use_tr_pad
               + [("BRES_BS_DEFER_BWAIT", "1")] * bool(defer_bwait)
               + ([("BRES_BS_TA_ROWS", str(eff_tr))] if eff_tr > 1 else []))
     reader = ttnn.KernelDescriptor(kernel_source=str(KERNEL_DIR / "reader_bs.cpp"), source_type=path, core_ranges=grid,
@@ -807,9 +854,7 @@ def _matmul(a, b, compute_kernel_config, transpose_a, transpose_b, budget, max_c
         od = out_depth or 2
         use_m2n2 = bool(m2n2)
         eff_tr = int(ta_rows) if (ta_rows and int(ta_rows) > 1) else (2 if use_m2n2 else 1)
-        align = 2 if use_m2n2 else 4
-        if not (0 <= nb0 <= nt and nb0 % align == 0 and nb1 % align == 0 and nt % align == 0
-                and kt % 4 == 0 and bd >= 2 and (not use_m2n2 or (mt % 2 == 0 and a_depth >= 2))):
+        if not (0 <= nb0 <= nt and bd >= 2 and (not use_m2n2 or (nb0 % 2 == 0 and a_depth >= 2))):
             return None
         need = (bd * kt * (nb0 + nb1) * MG.tile_bytes(b.dtype)
                 + a_depth * kt * MG.tile_bytes(a.dtype)
@@ -827,7 +872,7 @@ def _matmul(a, b, compute_kernel_config, transpose_a, transpose_b, budget, max_c
         use_a_first = bool(a_first) and not use_b0_ovlp and not use_a_half_b0
         if use_a_first and not use_a_bulk:
             return None
-        use_out_batch = bool(out_batch) and use_m2n2 and od >= 4 and od % 2 == 0 and nt % 2 == 0 and mt % 2 == 0
+        use_out_batch = bool(out_batch) and use_m2n2 and od >= 4 and od % 2 == 0
         if bool(out_batch) and not use_out_batch:
             return None
         dev = a.device()
