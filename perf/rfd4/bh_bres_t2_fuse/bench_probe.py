@@ -130,6 +130,7 @@ def main() -> int:
     ap.add_argument("--iters", type=int, default=10)
     ap.add_argument("--ta", action="store_true")
     ap.add_argument("--tb", action="store_true")
+    ap.add_argument("--no-ref", action="store_true", help="skip full float64 CPU ref (use for large G2 timing)")
     ap.add_argument("--out", required=True)
     args = ap.parse_args()
 
@@ -152,7 +153,7 @@ def main() -> int:
             g_t = torch.randn(b, s, s, args.c_z, dtype=torch.float32) * 0.5
             z_t = torch.randn(b, s, s, args.c_z, dtype=torch.float32) * 0.25
 
-            ref = _ref_bres_t2(a_t, b_t, wp_t, g_t, z_t, transpose_a=args.ta, transpose_b=args.tb)
+            ref = None if args.no_ref else _ref_bres_t2(a_t, b_t, wp_t, g_t, z_t, transpose_a=args.ta, transpose_b=args.tb)
 
             def _to_dev(t, dt):
                 return ttnn.from_torch(
@@ -179,9 +180,13 @@ def main() -> int:
                 continue
 
             ttnn.synchronize_device(dev)
-            got = ttnn.to_torch(out_d).float()
-            pm = _parity_metrics(got, ref)
-            dig = _digest(got)
+            if ref is not None:
+                got = ttnn.to_torch(out_d).float()
+                pm = _parity_metrics(got, ref)
+                dig = _digest(got)
+            else:
+                pm = {"nan_count": None, "inf_count": None, "finite_frac": None, "pcc": None, "max_abs": None, "rel_rms": None}
+                dig = None
 
             # Warmup
             for _ in range(args.warmup):
