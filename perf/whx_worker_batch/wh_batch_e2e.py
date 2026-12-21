@@ -155,6 +155,7 @@ def main() -> int:
     args.out.parent.mkdir(parents=True, exist_ok=True)
     os.environ.setdefault("TT_BIO_ESMFOLD2_WH_BATCH", "1")
     sys.path.insert(0, str(REPO))
+    sys.path.insert(0, str(REPO / "scripts" / "gpu_vs_tt"))
 
     import tt_baseline as B
     from tt_bio import worker as W
