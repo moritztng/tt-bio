@@ -585,26 +585,40 @@ def _conf_pair_dev(head, ftw, z, s_n, relpos, bonds, bins, mask, n, tm_per_bin):
     for t in (a, b):
         ttnn.deallocate(t)
     prod = swap(op, lin(op, w["po"]))
-    p0 = swap(p0, ttnn.add(p0, prod))
+    ttnn.add_(p0, prod)
     ttnn.deallocate(prod)
     singles, pae, pde = [], [], []
-    centres = torch.linspace(0.0, 32.0, tm_per_bin.shape[-1] + 1)
-    centres = (centres[:-1] + centres[1:]) / 2  # _categorical_mean's bins
+    nbins_tm = int(tm_per_bin.shape[-1])
     up = lambda *cols: ttnn.from_torch(torch.stack(cols, -1).float().reshape(1, 1, -1, len(cols)),
                                        layout=ttnn.TILE_LAYOUT, device=ftw.tt_device, dtype=ttnn.float32)
-    one = torch.ones_like(centres)
-    v_pde = up(centres, one)
-    for k in range(int(bins.shape[0])):
+    pde_key = f"pde_vecs_{nbins_tm}"
+    cached = w.get(pde_key)
+    if cached is None:
+        centres = torch.linspace(0.0, 32.0, nbins_tm + 1)
+        centres = (centres[:-1] + centres[1:]) / 2  # _categorical_mean's bins
+        one = torch.ones_like(centres)
+        v_pde = up(centres, one)
+        w[pde_key] = (centres, one, v_pde)
+    else:
+        centres, one, v_pde = cached
+    n_s = int(bins.shape[0])
+    for k in range(n_s):
         et = pair_lookup_device(pad(bins[k], 0, 1), head.dist_bin_pairwise_embed.weight.detach(), ftw.tt_device)
-        p = ttnn.add(p0, et)
+        if k == n_s - 1:
+            ttnn.add_(p0, et)
+            p = p0
+            p0 = None
+        else:
+            p = ttnn.add(p0, et)
         ttnn.deallocate(et)
         x = ttnn.clone(p)  # the trunk consumes its input; the residual needs p
         delta = _trunk_on_device(ftw, _DevPair(x, L), to_host=False)
         if nb == L:  # an unpadded pair: the trunk padded its own copy
             delta = _unpad(delta, L)
-        pair = ttnn.add(p, delta)
-        for t in (x, p, delta):
-            if t.is_allocated():
+        ttnn.add_(p, delta)
+        pair = p
+        for t in (x, delta):
+            if t is not pair and t.is_allocated():
                 ttnn.deallocate(t)
         sc = lin(pair, w["ap"])
         if os.environ.get("TT_BIO_ESMFOLD2_CONF_DEV_POOL", "1") != "0":
@@ -655,8 +669,8 @@ def _conf_pair_dev(head, ftw, z, s_n, relpos, bonds, bins, mask, n, tm_per_bin):
                 ttnn.deallocate(lg)
         for t in (v_pae, pair):
             ttnn.deallocate(t)
-    for t in (p0, v_pde):
-        ttnn.deallocate(t)
+    if p0 is not None and p0.is_allocated():
+        ttnn.deallocate(p0)
     pae, pde = torch.cat(pae), torch.cat(pde)
     return torch.cat(singles), (None, None), (pae[..., 0], pde[..., 0], pae[..., 1])
 
