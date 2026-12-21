@@ -52,6 +52,8 @@ QK_SEED_SRCB = 4
 SUBEXP_SPLIT = 0
 SUBEXP_XSGATE = True
 QK_TILEWISE_MAX = False
+import os
+OUT_T_B8 = os.environ.get("TT_BIO_TRIATT_OUT_T_B8", "0") == "1"  # Opt-in: allow out_t=True directly on bfloat8_b z_out (bit-exact R=16 half-tile transpose)
 TAIL_STREAMING = 4  # 4=v4 (staged zero-reconfig + MATH/PACK split SUBEXP + overlapped GATE/RECIP), 0=sdpa_standard
 SUBEXP_MATH_TILES = 6  # tiles of SUBEXP run on TRISC_MATH in v4 (remainder on TRISC_PACK)
 ZT_NCRISC_TILES = 3  # q-tiles of z^T (capped at Sq_chunk_t // 2) offloaded from BRISC/NOC_1 to NCRISC/NOC_0
@@ -84,6 +86,15 @@ def _tt():
         from . import tenstorrent as tt
         _TT = tt
     return _TT
+
+
+# Opt-in Wormhole dataflow switches (bit-exact, no BH-only instructions; lever `triatt_tail_wh_noc` turns NOC switches on).
+WH_ZT_SPLIT = False
+WH_ZIN_PREFETCH = False
+WH_ZIN_EARLY = False
+WH_READ_PACE = 0
+WH_QK_SEED_SRCB = False
+WH_GATE_PACK_THREAD = False
 
 
 def max_s() -> int:
@@ -245,7 +256,8 @@ def _acc(t) -> list[int]:
 
 
 def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
-           rows: int | None, out_t: bool, ckc: tuple, grid: tuple[int, int]):
+           rows: int | None, out_t: bool, ckc: tuple, grid: tuple[int, int], wh_noc: bool = False,
+           wh_seed: bool = False, wh_gpt: bool = False):
     from .tenstorrent import is_wormhole
     B = int(q.shape[0])
     H = int(q.shape[1])
@@ -296,12 +308,15 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
     )
     use_streaming = use_v4
     wh = is_wormhole()
-    use_zt_split = bool(out_t) and (ZT_NCRISC_TILES > 0) and (not wh)
-    zt_var_blk = bool(ZT_VAR_BLK) and bool(out_t)
-    zin_early = bool(ZIN_EARLY) and (not wh)
+    out_t_b8 = bool(out_t) and (z_out.dtype == ttnn.bfloat8_b)
+    if out_t_b8 and B % 16 != 0:
+        return None
+    use_zt_split = bool(out_t) and (ZT_NCRISC_TILES > 0) and (not wh or wh_noc or WH_ZT_SPLIT) and (not out_t_b8)
+    zt_var_blk = bool(ZT_VAR_BLK) and bool(out_t) and (not out_t_b8)
+    zin_early = bool(ZIN_EARLY) and (not wh or wh_noc or WH_ZIN_EARLY)
     kv_trid = bool(KV_TRID) and (not wh)
-    read_pace = 0 if wh else int(READ_PACE)
-    zin_prefetch = bool(ZIN_PREFETCH) and (not wh)
+    read_pace = (int(WH_READ_PACE) if WH_READ_PACE else (int(READ_PACE) if wh_noc else 0)) if wh else int(READ_PACE)
+    zin_prefetch = bool(ZIN_PREFETCH) and (not wh or wh_noc or WH_ZIN_PREFETCH)
     use_reader_tail = use_zt_split or (read_pace > 0) or kv_trid
     zt_split_m = Sq_chunk_t - min(int(ZT_NCRISC_TILES), Sq_chunk_t // 2) if use_zt_split else Sq_chunk_t
     keep_cbs = {29} if use_v4 else set()  # cb_sum_A for ping-pong deferred GATE(nb-1)
@@ -320,7 +335,11 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
             (18, H * Sq_chunk_t, tile_b, ttnn.bfloat16),                       # cb_y_all (dedicated, enables overlap)
         ]
         if out_t:
-            extra_cbs.append((19, 2 * R * Sq_chunk_t, tile_b, ttnn.bfloat16))  # cb_t_scratch (z^T staging x 2)
+            if out_t_b8:
+                # 16 rows x 32 cols in bfloat8_b = 544 B/q-row -> 32 q-rows = 16 * 1088 B per stage, x2 stages
+                extra_cbs.append((19, 2 * R * Sq_chunk_t, SG.tile_bytes(z_out.dtype), z_out.dtype))
+            else:
+                extra_cbs.append((19, 2 * R * Sq_chunk_t, tile_b, ttnn.bfloat16))  # cb_t_scratch (z^T staging x 2)
         if not p["fp32_dest_acc"]:
             extra_cbs.append((20, 1, tile_b, ttnn.bfloat16))                   # cb_zero (for add_tiles acc_to_dest z_in)
         spec = SG.cb_table(p, q_dtype=q.dtype, k_dtype=k.dtype, v_dtype=v.dtype,
@@ -343,7 +362,9 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
     if any(t.memory_config().buffer_type == ttnn.BufferType.L1 for t in (q, k, v, g, mask)):
         lcf = ttnn.get_memory_view(device, ttnn.BufferType.L1).largest_contiguous_bytes_free_per_bank
         budget = min(budget, min(lcf) if isinstance(lcf, (list, tuple)) else lcf)
-    if ZT_R_OVERRIDE in (2, 4, 8, 16):
+    if out_t_b8:
+        r_choices = (16,)
+    elif ZT_R_OVERRIDE in (2, 4, 8, 16):
         r_choices = (ZT_R_OVERRIDE,)
     elif zt_var_blk:
         r_choices = (8, 4, 2)
@@ -390,7 +411,7 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
         ])
 
     # Build core assignment map: logical (x, y) -> work tuple.
-    b_align = 1 if (zt_var_blk or (not out_t and ALIGN1_PLAIN)) else (R if out_t else 8)
+    b_align = 16 if out_t_b8 else (1 if (zt_var_blk or (not out_t and ALIGN1_PLAIN)) else (R if out_t else 8))
     b_ranges = _split_mult(B, batch_pf, b_align)
     core_work: dict[tuple[int, int], tuple] = {}
     core_of: dict[tuple[int, int, int], tuple[int, int]] = {}
@@ -491,12 +512,16 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
         compute_defs["GATE_EPILOGUE"] = "1"
         compute_defs["GATE_POLY"] = "2"
         compute_defs["GATE_GRANULARITY"] = str(SG.valid_granularity(Sq_chunk_t, max(ds // 2, 1)))
-        if not p["fp32_dest_acc"] and GATE_PACK_THREAD_EN and not is_wormhole():
+        if not p["fp32_dest_acc"] and GATE_PACK_THREAD_EN and (not is_wormhole() or wh_gpt or WH_GATE_PACK_THREAD):
             compute_defs["GATE_PACK_THREAD"] = "1"
     if TAIL_ABL:
         compute_defs["TAIL_ABL"] = str(TAIL_ABL)
-    if QK_SEED_SRCB and mask.dtype == q.dtype and not is_wormhole():
-        compute_defs["QK_SEED_SRCB"] = str(int(QK_SEED_SRCB))
+    if QK_SEED_SRCB and mask.dtype == q.dtype and (not is_wormhole() or wh_seed or WH_QK_SEED_SRCB):
+        # Wormhole LLK omits load_replay_buf (QK_SEED_SRCB 2/4), and seed_unpack_srcb_row (3) hangs WH B0 dispatch.
+        # Clamp to 1 (single-tile seed_unpack_srcb) on Wormhole unless explicitly overridden.
+        wh_sv = int(WH_QK_SEED_SRCB) if isinstance(WH_QK_SEED_SRCB, int) and not isinstance(WH_QK_SEED_SRCB, bool) else 1
+        sv = (wh_sv if wh_sv in (1, 3) else 1) if is_wormhole() else int(QK_SEED_SRCB)
+        compute_defs["QK_SEED_SRCB"] = str(sv)
     if use_v4:
         compute_defs["TRIATT_STREAMING"] = "12"
         compute_defs["TAIL_STREAMING"] = "4"
@@ -530,6 +555,8 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
         writer_defs["DEFERRED_GATE"] = "1"
     if read_pace > 0:
         writer_defs["READ_PACE"] = str(read_pace)
+    if out_t_b8:
+        writer_defs["ZT_OUT_B8"] = "1"
 
     q_a, k_a, v_a, m_a = q.buffer_address(), k.buffer_address(), v.buffer_address(), mask.buffer_address()
     wo_a, g_a, zin_a, zout_a = wo.buffer_address(), g.buffer_address(), z_in.buffer_address(), z_out.buffer_address()
@@ -606,7 +633,7 @@ def sdpa_tail(q, k, v, mask, g, wo, z_in, z_out, scale: float,
     if (any(not _dram_tile(t, (ttnn.bfloat16, ttnn.bfloat8_b), allow_l1=True) for t in (q, k, v, g, mask))
             or not _dram_tile(wo, (ttnn.bfloat16, ttnn.bfloat8_b))
             or not _dram_tile(z_in, (ttnn.bfloat16, ttnn.bfloat8_b))
-            or not _dram_tile(z_out, (ttnn.bfloat16,) if out_t else (ttnn.bfloat16, ttnn.bfloat8_b))):
+            or not _dram_tile(z_out, (ttnn.bfloat16, ttnn.bfloat8_b) if (not out_t or OUT_T_B8) else (ttnn.bfloat16,))):
         STATS[1] += 1
         return None
     if out_t and z_in.buffer_address() == z_out.buffer_address():
@@ -629,6 +656,9 @@ def sdpa_tail(q, k, v, mask, g, wo, z_in, z_out, scale: float,
         ckc = (ttnn.MathFidelity.LoFi if tt.triatt_lofi_on(ending) else ttnn.MathFidelity.HiFi2,
                True, False, False)
     buf_key = tuple(t.memory_config().buffer_type for t in (q, k, v, g, mask))
+    wh_noc = bool(tt.lever("triatt_tail_wh_noc"))
+    wh_seed = bool(tt.lever("triatt_tail_wh_seed"))
+    wh_gpt = bool(tt.lever("triatt_tail_wh_gpt"))
     key = (B, H, S_raw, S, q.dtype, k.dtype, v.dtype, g.dtype, mask.dtype, wo.dtype, z_in.dtype, z_out.dtype, buf_key,
            int(g.padded_shape[2]), int(mask.padded_shape[2]), int(mask.padded_shape[3]),
            bool(out_t), grid, ckc, TAIL_ABL, ZT_R_OVERRIDE, K_BUF_OVERRIDE,
@@ -637,9 +667,14 @@ def sdpa_tail(q, k, v, mask, g, wo, z_in, z_out, scale: float,
            int(TAIL_STREAMING), int(SUBEXP_MATH_TILES),
            int(ZT_NCRISC_TILES), bool(ZIN_PREFETCH), int(READ_PACE),
            bool(ZT_VAR_BLK), bool(ZIN_EARLY), bool(KV_TRID),
-           bool(EXP_CONT), int(FAST_RECIP), bool(PACK_ODD_EDGE), struct.pack("f", float(scale)))
+           bool(EXP_CONT), int(FAST_RECIP), bool(PACK_ODD_EDGE),
+           wh_noc, wh_seed, wh_gpt,
+           bool(WH_ZT_SPLIT), bool(WH_ZIN_PREFETCH), bool(WH_ZIN_EARLY), int(WH_READ_PACE),
+           bool(WH_QK_SEED_SRCB), bool(WH_GATE_PACK_THREAD),
+           struct.pack("f", float(scale)))
     if key not in _CACHE:
-        _CACHE[key] = _build(q.device(), q, k, v, mask, g, wo, z_in, z_out, scale, rows, out_t, ckc, grid)
+        _CACHE[key] = _build(q.device(), q, k, v, mask, g, wo, z_in, z_out, scale, rows, out_t, ckc, grid,
+                             wh_noc=wh_noc, wh_seed=wh_seed, wh_gpt=wh_gpt)
     e = _CACHE[key]
     if e is None:
         STATS[1] += 1

@@ -147,7 +147,11 @@ void gate_block(uint32_t in_cb, uint32_t out_cb, uint32_t M_block_tiles, uint32_
                 copy_tile(in_cb, w1_t, g + i);
             }
             for (uint32_t i = 0; i < c; i++) {
+#ifdef MM_GATE_RFD4_NORNE
+                rfd4_swiglu_fwd_f32_tile<g, false>(i);
+#else
                 rfd4_swiglu_fwd_f32_tile<g, true>(i);
+#endif
             }
             tile_regs_commit();
             tile_regs_wait();

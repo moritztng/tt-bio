@@ -23,15 +23,15 @@ def _bh_kw(**overrides):
     return kw
 
 
-def test_bh_t1_or_lever_is_bh_default_only():
+def test_bh_t1_or_lever_is_bh_and_wh_default_only():
     name = "trimul_t1_or"
     assert name in T.LEVERS
     assert name in T.UNGRADED_LEVERS
     assert name in R.TRAIN_DROPS
-    for s in (R.BH_NORMAL_LEVERS, R.BH_FAST_LEVERS, R.BH_T1_OR_LEVERS):
+    for s in (R.BH_NORMAL_LEVERS, R.BH_FAST_LEVERS, R.BH_T1_OR_LEVERS,
+              R.WH_NORMAL_LEVERS, R.WH_FAST_LEVERS, R.WH_T1_OR_LEVERS):
         assert name in s
-    for s in (R.BH_T1_LEVERS,
-              R.WH_NORMAL_LEVERS, R.WH_FAST_LEVERS, R.WH_T1_LEVERS,
+    for s in (R.BH_T1_LEVERS, R.WH_T1_LEVERS,
               R.NORMAL_LEVERS, R.FAST_LEVERS, T.FAST_LEVERS):
         assert name not in s
 
@@ -72,7 +72,7 @@ def test_t1_or_select_cfg_auto_bh_and_wh(monkeypatch):
     bh_cfg = TT._t1_or_select_cfg(
         pkey, False, nb=8, w8=True, split=True, b8=True, il=8, fg=True,
         dbl_out=True, fgd=2, zpre=2, no_gb=1, xn8=True, b8b=False, wpair=2,
-        g8=True, x8=True, pair4=True, l1_gate=BH_GATE,
+        g8=True, x8=True, pair4=True, l1_gate=BH_GATE, is_wh=False,
     )
     assert bh_cfg == (2, 0, 0)
 
@@ -80,7 +80,7 @@ def test_t1_or_select_cfg_auto_bh_and_wh(monkeypatch):
     bh_cfg_b8 = TT._t1_or_select_cfg(
         pkey, False, nb=8, w8=True, split=True, b8=True, il=8, fg=True,
         dbl_out=True, fgd=2, zpre=2, no_gb=1, xn8=True, b8b=False, wpair=2,
-        g8=True, x8=True, pair4=True, l1_gate=BH_GATE,
+        g8=True, x8=True, pair4=True, l1_gate=BH_GATE, is_wh=False,
     )
     assert bh_cfg_b8 == (2, 0, 1)
 
@@ -88,16 +88,17 @@ def test_t1_or_select_cfg_auto_bh_and_wh(monkeypatch):
     bh_cfg_dbl = TT._t1_or_select_cfg(
         pkey, False, nb=8, w8=True, split=True, b8=True, il=8, fg=True,
         dbl_out=True, fgd=2, zpre=2, no_gb=1, xn8=True, b8b=False, wpair=2,
-        g8=True, x8=True, pair4=True, l1_gate=BH_GATE,
+        g8=True, x8=True, pair4=True, l1_gate=BH_GATE, is_wh=False,
     )
     assert bh_cfg_dbl == (2, 1, 1)
     monkeypatch.setattr(TT, "T1_OR_PJ_DBL", -1)
 
     monkeypatch.setattr(TT, "T1_OR_XC_BFP8", 0)
+    monkeypatch.setattr(TT, "T1_OR_WH_V2", False)
     wh_cfg = TT._t1_or_select_cfg(
         pkey, "gather", nb=8, w8=True, split=True, b8=True, il=8, fg=True,
         dbl_out=False, fgd=2, zpre=2, no_gb=1, xn8=True, b8b=False, wpair=2,
-        g8=True, x8=True, pair4=True, l1_gate=WH_GATE,
+        g8=True, x8=True, pair4=True, l1_gate=WH_GATE, is_wh=True,
     )
     assert wh_cfg == (1, 0, 0)
 

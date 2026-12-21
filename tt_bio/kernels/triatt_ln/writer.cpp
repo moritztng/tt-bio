@@ -14,6 +14,9 @@
 #ifndef HM
 #define HM 0      // triatt_ln.BIAS_HEADS: the bias goes head-major to [1, hm, S, S] (runtime arg 8 = hm, 0 off this group)
 #endif
+#ifndef HB8
+#define HB8 0     // triatt_ln.BIAS_B8: HM bias packed directly as bfloat8_b in c_4 (whole 16-row units only)
+#endif
 
 // Row tile of the i-th row this core writes. Plain: r0 + i. TR (runtime arg 2, reader.cpp): r0 is the first row
 // of 16-row units, row t is row k = t % 16 of unit u = t / 16 = (bt, jt, half), i.e. row tile
@@ -81,6 +84,7 @@ void write_heads(uint32_t r0, uint32_t nrows, uint32_t out_cb, uint32_t tb, uint
     // 2 * half + 1, the half's contiguous KB. A head's KB is gathered in a c_15 stage (two, alternating by unit, so
     // a stage is rewritten only after the row flush that follows its writes) and written once the unit is whole.
     constexpr uint32_t ROW = 32, FACE = 16 * ROW, HALF = 2 * FACE;
+    constexpr uint32_t EFACE = 16, EHALF = 32, MROW = 16, MFACE = 256, MHALF = 512, B8HALF = EHALF + MHALF;
     const uint32_t hm = HM ? get_arg_val<uint32_t>(8) : 0;
     const uint32_t stage = HM ? get_write_ptr(tt::CBIndex::c_15) : 0;
     for (uint32_t i = 0; i < nrows; ++i) {
@@ -102,7 +106,22 @@ void write_heads(uint32_t r0, uint32_t nrows, uint32_t out_cb, uint32_t tb, uint
                 case 2: noc_async_write_page(page, ov, s); break;
                 case 3: noc_async_write_page(page, og, s); break;
                 default:
-                    if constexpr (HM) {
+                    if constexpr (HM && HB8) {
+                        const uint32_t k = (r0 + i) & 15, st = stage + (((r0 + i) >> 4) & 1) * hm * B8HALF;
+                        for (uint32_t h = 0; h < hm; ++h) {
+                            const uint32_t hst = st + h * B8HALF;
+                            const uint32_t ef = (h >> 4) * EHALF + (h & 15);
+                            const uint32_t mf = 64 + (h >> 4) * MHALF + (h & 15) * MROW;
+                            reinterpret_cast<uint8_t*>(hst)[k] = reinterpret_cast<const uint8_t*>(s)[ef];
+                            reinterpret_cast<uint8_t*>(hst + EFACE)[k] = reinterpret_cast<const uint8_t*>(s)[ef + EFACE];
+                            const auto* p0 = reinterpret_cast<const uint32_t*>(s + mf);
+                            auto* q0 = reinterpret_cast<uint32_t*>(hst + EHALF + k * MROW);
+                            const auto* p1 = reinterpret_cast<const uint32_t*>(s + mf + MFACE);
+                            auto* q1 = reinterpret_cast<uint32_t*>(hst + EHALF + MFACE + k * MROW);
+                            q0[0] = p0[0]; q0[1] = p0[1]; q0[2] = p0[2]; q0[3] = p0[3];
+                            q1[0] = p1[0]; q1[1] = p1[1]; q1[2] = p1[2]; q1[3] = p1[3];
+                        }
+                    } else if constexpr (HM) {
                         const uint32_t k = (r0 + i) & 15, st = stage + (((r0 + i) >> 4) & 1) * hm * HALF;
                         for (uint32_t h = 0; h < hm; ++h) {
                             const uint32_t at = s + (h >> 4) * HALF + (h & 15) * ROW;
@@ -123,21 +142,33 @@ void write_heads(uint32_t r0, uint32_t nrows, uint32_t out_cb, uint32_t tb, uint
             }
         }
         if (HM && hm) {
-            if constexpr (!BG_CPU) noc_async_read_barrier();
+            if constexpr (!BG_CPU && !HB8) noc_async_read_barrier();
             const uint32_t t = r0 + i;
             if ((t & 15) == 15 || i + 1 == nrows) {
-                // this core's rows k0 .. k of the unit: the whole half tile, or that run of rows in both its faces
-                const uint32_t u = t >> 4, bt = (u >> 1) / MT, jt = (u >> 1) % MT, k = t & 15;
-                const uint32_t k0 = (r0 > (t & ~15u)) ? r0 & 15 : 0, len = (k + 1 - k0) * ROW;
-                const uint32_t st = stage + (u & 1) * hm * HALF + k0 * ROW;
-                for (uint32_t h = 0; h < hm; ++h) {
-                    if constexpr (ABL_W) continue;
-                    const uint64_t d = ob.get_noc_addr((h * MT + bt) * MT + jt) + (u & 1) * HALF + k0 * ROW;
-                    if (len == FACE) {
-                        noc_async_write(st + h * HALF, d, HALF);
-                    } else {
-                        noc_async_write(st + h * HALF, d, len);
-                        noc_async_write(st + h * HALF + FACE, d + FACE, len);
+                const uint32_t u = t >> 4, bt = (u >> 1) / MT, jt = (u >> 1) % MT;
+                if constexpr (HB8) {
+                    // triatt_ln.py guarantees whole 16-row units under HB8 so both writes stay 32 B aligned.
+                    const uint32_t st = stage + (u & 1) * hm * B8HALF;
+                    for (uint32_t h = 0; h < hm; ++h) {
+                        if constexpr (ABL_W) continue;
+                        const uint64_t d = ob.get_noc_addr((h * MT + bt) * MT + jt);
+                        noc_async_write(st + h * B8HALF, d + (u & 1) * EHALF, EHALF);
+                        noc_async_write(st + h * B8HALF + EHALF, d + 64 + (u & 1) * MHALF, MHALF);
+                    }
+                } else {
+                    // this core's rows k0 .. k of the unit: the whole half tile, or that run of rows in both its faces
+                    const uint32_t k = t & 15;
+                    const uint32_t k0 = (r0 > (t & ~15u)) ? r0 & 15 : 0, len = (k + 1 - k0) * ROW;
+                    const uint32_t st = stage + (u & 1) * hm * HALF + k0 * ROW;
+                    for (uint32_t h = 0; h < hm; ++h) {
+                        if constexpr (ABL_W) continue;
+                        const uint64_t d = ob.get_noc_addr((h * MT + bt) * MT + jt) + (u & 1) * HALF + k0 * ROW;
+                        if (len == FACE) {
+                            noc_async_write(st + h * HALF, d, HALF);
+                        } else {
+                            noc_async_write(st + h * HALF, d, len);
+                            noc_async_write(st + h * HALF + FACE, d + FACE, len);
+                        }
                     }
                 }
             }
