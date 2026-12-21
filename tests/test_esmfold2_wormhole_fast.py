@@ -104,11 +104,11 @@ def test_mode_sets_per_arch(monkeypatch, wormhole):
     # -0.0049], bar 0.005), with two repair subsets failing four more legs. So it is fast-only, and Blackhole
     # --normal keeps the string main folds today.
     # Shared --fast group (promoted to Wormhole --fast in spd-m-esmfold-8 after passing both 11x4x5 fast-bar sets).
-    # ef2_conf_flat is bit-exact on Wormhole normal and rides both sets there; Blackhole normal stays off.
-    shared_fast_only = ("ef2_dev_pair_state", "ef2_dev_lm_dropout", "trimul_t2_psig", "trimul_sig_lut2")
+    # ef2_conf_flat shifted ef2f 256 pLDDT 0.9454 -> 0.9453 in w38-ef2f256-bisect2 and stays --fast only.
+    shared_fast_only = ("ef2_dev_pair_state", "ef2_dev_lm_dropout", "trimul_t2_psig", "trimul_sig_lut2",
+                        "ef2_conf_flat")
     assert all(n in fast_set for n in shared_fast_only)
     assert all(n not in normal_set for n in shared_fast_only)
-    assert "ef2_conf_flat" in fast_set and ("ef2_conf_flat" in normal_set) is wormhole
     # Bit-exact WH normal stack (spd-m-esmfold-8 w38).
     wh_normal_exact = ("ef2_keep_mul", "ef2_conf_rm", "ef2_atom_a2t_relu", "ef2_atom_sparse_bmm",
                        "ef2_atom_gather_emb", "dit_qsplit", "dit_gres", "dit_gres_96", "adaln_at", "ef2_step_rm")
@@ -146,14 +146,15 @@ def test_wh_fast_knob_scope_saves_and_restores(monkeypatch):
     assert rt.EF2_INJECT_FUSE is orig_inj
     assert pair_swiglu_ws.WS_LN_FAST is orig_ws_lnf
     assert bmm_res.DRAM_TAIL_SPLIT == orig_dts
-    # Normal mode applies _WH_NORMAL_KNOBS (bit-exact subset; leaves T1_LN_FUSED unchanged).
+    # Normal mode applies _WH_NORMAL_KNOBS (bit-exact subset; leaves T1_LN_FUSED and T1_GATH_WR unchanged).
     orig_t2_lnf = trimul_tail.T2_LN_FUSED
     orig_t2_gpace = trimul_tail.T2_GPACE
+    orig_t1_gwr = trimul_tail.T1_GATH_WR
     with rt.fold_scope(False):
         assert trimul_tail.T1_LN_FUSED == orig_lnf
+        assert trimul_tail.T1_GATH_WR == orig_t1_gwr
         assert trimul_tail.T2_LN_FUSED == 3
         assert trimul_tail.T2_GPACE == 2
-        assert trimul_tail.T1_GATH_WR == 2
         assert bmm_res.DRAM_TAIL_SPLIT == 8
         assert rt.EF2_INJECT_FUSE is orig_inj
         assert pair_swiglu_ws.WS_LN_FAST is orig_ws_lnf

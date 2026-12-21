@@ -2134,12 +2134,14 @@ _BH_NORMAL_ONLY = ("trimul_t1", "trimul_t1_c256", "trimul_t2", "trimul_t2cm", "t
 # +0.0015], I-RMSD -0.11 A [-0.92, +0.52], 0.86 A vs 1.36 A, docking 24 -> 24; ESMFold2 --fast -0.0003 [-0.0023,
 # +0.0021], 0.68 A vs 1.34 A, docking 31 -> 32; -Fast --fast +0.0010 [-0.0006, +0.0028], 0.94 A vs 1.43 A, 24 -> 24.
 # Bit-exact WH normal stack (spd-m-esmfold-8 w36/w37/w38, Galaxy .103 at 1000 MHz, identical CIF digests on every cell):
-# ef2f 512 normal 13.296 -> 12.790 s (-3.81%, cif cc9e9e11c92ceff0); esmf 512 normal 21.619 -> 21.082 s (-2.48% with
-# t2k+dts8 alone, cif 212c220e28ad43f8); ef2f 1280 normal 99.799 -> 98.999 s (-0.80% with t2k alone, cif 94baad18ae0bf00f).
+# ef2f 512 normal 13.267 -> 12.882 s (-2.90%, cif cc9e9e11c92ceff0); esmf 512 normal 21.825 -> 21.345 s (-2.20%,
+# cif 212c220e28ad43f8); ef2f 1280 normal 99.799 -> 98.999 s (-0.80% with t2k alone, cif 94baad18ae0bf00f).
+# ef2_conf_flat is excluded from WH normal because it shifted ef2f 256 pLDDT 0.9454 -> 0.9453 (pTM 0.9699 -> 0.9695)
+# in w38-ef2f256-bisect2; every lever below matched base CIF digests across 256 and 512.
 # Paired with `_WH_NORMAL_KNOBS` below (strictly saved/restored inside `fold_scope`).
 _WH_NORMAL_EXTRA = (
     "+ef2_lm_combine+lm_qk_chain+trimul_t2fold+trimul_gin_w8+ef2_msa_ffn+trimul_x8+pair_x8t"
-    "+ef2_keep_mul+ef2_conf_rm+ef2_conf_flat+ef2_atom_a2t_relu+ef2_atom_sparse_bmm+ef2_atom_gather_emb"
+    "+ef2_keep_mul+ef2_conf_rm+ef2_atom_a2t_relu+ef2_atom_sparse_bmm+ef2_atom_gather_emb"
     "+dit_qsplit+dit_gres+dit_gres_96+adaln_at+ef2_step_rm"
 )
 # lm_gate_ng keeps the 6B's SwiGLU gate on binary_ng in both modes (esmc._lm_gate_legacy, on for Wormhole elsewhere):
@@ -2370,12 +2372,6 @@ _WH_NORMAL_KNOBS = (
     ("trimul_tail", "T2_STAGE_DBL", True),
     ("trimul_tail", "T2_LN_BATCH", True),
     ("trimul_tail", "T2_LN_FUSED", 3),
-    ("trimul_tail", "T1_GATH_WR", 2),
-    ("trimul_tail", "T1_H_OUTER", True),
-    ("trimul_tail", "T1_RR", True),
-    ("trimul_tail", "T1_GOUT_FL", 2),
-    ("trimul_tail", "T1_PSIG_NOSTALL", True),
-    ("trimul_tail", "T1_ZPRE", 3),
     ("bmm_res", "DRAM_TAIL_SPLIT", 8),
 )
 
