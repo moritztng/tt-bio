@@ -323,18 +323,35 @@ class _DiTBlock(Module):
         out_mc = l1.get("memory_config")
         lin_ckc = self._lin_ckc()
         lin = lambda *a, **k: self._lin(*a, **l1, **k)  # noqa: E731
-        a_ln = self._fuse_adaln(a, s_hat, 0, hoist)
         bias = _cached(cache, (id(self), "pair_bias32"), lambda: self._fused_mask(z, mask_bias))
         _qkvg_sig = os.environ.get("TT_BIO_OF3_QKVG_SIG") == "1"
-        qkvg = (dit_mcast.qkvg_104(a_ln, self.qkv_w, self.qkv_b, self.w_g, lin_ckc,
-                                   sig_gate=_qkvg_sig, memory_config=out_mc)
-                if (not self._wormhole and _T.lever("dit_qkvg_104")) else None)
-        if qkvg is not None:
+        _adaln_qkvg = None
+        if (not self._wormhole and tok_ones and hoist and len(hoist) > 3 and bool(hoist[3]) and _T.lever("dit_qkvg_104")
+                and os.environ.get("TT_BIO_DIT_ADALN_QKVG") == "1"):
+            if len(hoist) > 4:
+                _idx_base, _sb_base = hoist[4]
+                _rel = 2 * (self.idx - _idx_base) * C_A
+                _x_off, _z_off = _sb_base + _rel, _rel
+            else:
+                _x_off = _z_off = 2 * self.idx * C_A
+            _adaln_qkvg = dit_mcast.qkvg_adaln_10x12(
+                a, hoist[0], _z_off, _x_off, self.qkv_w, self.qkv_b, self.w_g, lin_ckc,
+                sb_tensor=hoist[1], memory_config=out_mc, sig_gate=_qkvg_sig,
+                adaln_sig_poly=(os.environ.get("TT_BIO_DIT_ADALN_POLY") == "1"))
+        if _adaln_qkvg is not None:
+            qkvg = _adaln_qkvg
             qkv, g = qkvg
-            ttnn.deallocate(a_ln)
         else:
-            qkv = lin(a_ln, self.qkv_w, bias=self.qkv_b)
-            g = None
+            a_ln = self._fuse_adaln(a, s_hat, 0, hoist)
+            qkvg = (dit_mcast.qkvg_104(a_ln, self.qkv_w, self.qkv_b, self.w_g, lin_ckc,
+                                       sig_gate=_qkvg_sig, memory_config=out_mc)
+                    if (not self._wormhole and _T.lever("dit_qkvg_104")) else None)
+            if qkvg is not None:
+                qkv, g = qkvg
+                ttnn.deallocate(a_ln)
+            else:
+                qkv = lin(a_ln, self.qkv_w, bias=self.qkv_b)
+                g = None
         qkv = ttnn.unsqueeze(qkv, 1)
         sdpa_ckc = _T._DIT_QKVF_CKC if (self._act_dtype == ttnn.bfloat16 and _T.lever("dit_qkvf_h2")) else None
         use_sgate = (g is not None and not self._wormhole and self._act_dtype == ttnn.bfloat16
@@ -415,6 +432,26 @@ class _DiTBlock(Module):
             ttnn.deallocate(o)
             a = a2
 
+        if (not self._wormhole and tok_ones and hoist and sig_cons and _T.lever("dit_fc12g_b2a_96")
+                and os.environ.get("TT_BIO_DIT_ADALN_FC12G") == "1"):
+            w2 = self._w_ab_fc12()
+            if w2 is not None:
+                if len(hoist) > 4:
+                    _idx_base, _sb_base = hoist[4]
+                    _rel = (2 * (self.idx - _idx_base) + 1) * C_A
+                    _x_off, _z_off = _sb_base + _rel, _rel
+                else:
+                    _x_off = _z_off = (2 * self.idx + 1) * C_A
+                lg_win = (hoist[2], (2 * idx_rel + 1) * C_A, C_A, None)
+                a2 = dit_mcast.fc12g_b2a_adaln_10x12(
+                    a, hoist[0], _z_off, _x_off, w2, self.w_lout, lg_win, lin_ckc,
+                    sb_tensor=hoist[1], memory_config=out_mc,
+                    exact_partials=not _T.lever("dit_fc12g_f32"),
+                    mul_fpu=_T.lever("dit_fc12g_fpu"),
+                    sig_gate=sig_cons, sig_bf16=sig_cons, two_prod=True,
+                    adaln_sig_poly=(os.environ.get("TT_BIO_DIT_ADALN_POLY") == "1"))
+                if a2 is not None:
+                    return a2
         a_t = self._fuse_adaln(a, s_hat, 1, hoist)
         if not self._wormhole and tok_ones and _T.lever("dit_fc12g_b2a_96"):
             w2 = self._w_ab_fc12()

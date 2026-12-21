@@ -399,9 +399,12 @@ class OF3AtomTransformer(Module):
         # mask_bias is 0 or -1e9, so the host's (zb + mb).clamp(-1e4) * sqrt(dh) is zb * sqrt(dh)
         # where the mask is 0 and the fill elsewhere. Written that way the only arithmetic is one
         # fp32 multiply: an fp32 add on the FPU rounds its operands to tf32 even when adding 0.
-        fill = float(torch.tensor(-1e4, dtype=torch.float32) * dh ** 0.5)
+        import os as _os
+        _bb8 = _os.environ.get("TT_BIO_ATOM_BIAS_B8", "0")
+        _fmin = -20.0 if _bb8 == "2" else -1e4
+        fill = float(torch.tensor(_fmin, dtype=torch.float32) * dh ** 0.5)
         x = ttnn.multiply(ttnn.clamp(ttnn.typecast(ttnn.reshape(zb, (nb, H, nq, nk)), f32),
-                                     min=-1e4, max=3e38), dh ** 0.5)
+                                     min=_fmin, max=3e38), dh ** 0.5)
         m = ttnn.repeat(ttnn.typecast(ttnn.reshape(mask_bias, (nb, 1, nq, nk)), f32), (1, H, 1, 1))
         x = ttnn.where(m, fill, x)
         ttnn.deallocate(m)
@@ -422,16 +425,20 @@ class OF3AtomTransformer(Module):
         ttnn.deallocate(x)
         full = ttnn.concat(parts, dim=1) if len(parts) > 1 else parts[0]
         full = ttnn.to_layout(ttnn.reshape(full, (1, H * nb, nq, W)), ttnn.TILE_LAYOUT)
-        return ttnn.typecast(full, self._act_dtype) if self._act_dtype != f32 else full
+        _odt = ttnn.bfloat8_b if _bb8 in ("1", "2") else self._act_dtype
+        return ttnn.typecast(full, _odt) if _odt != f32 else full
 
     def _superset_device_batch(self, zb, mb_all, off, W, nb, B):
         """Batched `_superset_device` for B folds sharing window offsets `off`: one device pass
         on `[B, nb, H, nq, nk] -> [B, H * nb, nq, W]` (bit-exact to looping k=0..B-1)."""
         nq, nk, H, dh = self.N_QUERY, self.N_KEY, self.N_HEADS, self.HEAD_DIM
         dev, f32, RM = self.device, ttnn.float32, ttnn.ROW_MAJOR_LAYOUT
-        fill = float(torch.tensor(-1e4, dtype=torch.float32) * dh ** 0.5)
+        import os as _os
+        _bb8 = _os.environ.get("TT_BIO_ATOM_BIAS_B8", "0")
+        _fmin = -20.0 if _bb8 == "2" else -1e4
+        fill = float(torch.tensor(_fmin, dtype=torch.float32) * dh ** 0.5)
         x = ttnn.multiply(ttnn.clamp(ttnn.typecast(ttnn.reshape(zb, (B, nb, H, nq, nk)), f32),
-                                     min=-1e4, max=3e38), dh ** 0.5)
+                                     min=_fmin, max=3e38), dh ** 0.5)
         m = ttnn.repeat(ttnn.typecast(ttnn.reshape(mb_all, (B, nb, 1, nq, nk)), f32), (1, 1, H, 1, 1))
         x = ttnn.where(m, fill, x)
         ttnn.deallocate(m)
@@ -452,7 +459,8 @@ class OF3AtomTransformer(Module):
         ttnn.deallocate(x)
         full = ttnn.concat(parts, dim=1) if len(parts) > 1 else parts[0]
         full = ttnn.to_layout(ttnn.reshape(full, (B, H * nb, nq, W)), ttnn.TILE_LAYOUT)
-        return ttnn.typecast(full, self._act_dtype) if self._act_dtype != f32 else full
+        _odt = ttnn.bfloat8_b if _bb8 in ("1", "2") else self._act_dtype
+        return ttnn.typecast(full, _odt) if _odt != f32 else full
 
     def _attend_superset(self, a_qn, a_kn, apb, sup_b, NP, nb, mc=None):
         """softmax(q k^T * scale + bias) v over the superset window, one SDPA program.
