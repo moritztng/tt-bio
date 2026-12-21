@@ -132,8 +132,35 @@ BH_DRAM_CFG: dict = {
     (4, 256, 512, 512): _bh_dram_512_b4,
 }
 
+#: Wormhole 336 b4 ([4, 256, 352, 352] bfp8, 8x9=72 cores) split-B configs from sweep_v4 (`.103`, AICLK 992-1000 MHz):
+#:   tri_out (ta=False, tb=True):  2.4714 -> 1.9489 ms (207.51 GB/s, +0.1646 s/d standalone; bit-equal)
+#:   tri_in  (ta=True,  tb=False): 2.5644 -> 1.9661 ms (205.70 GB/s, +0.1885 s/d standalone; bit-equal)
+def _wh_dram_352_b4(transpose_a: bool, transpose_b: bool) -> dict:
+    if transpose_a and not transpose_b:
+        return {
+            "b_split_cols": 7,
+            "tail_split": 4,
+            "a_depth": 2,
+            "b_ovlp": True,
+            "b0_ovlp": True,
+            "b_pace": 4,
+        }
+    return {
+        "b_split_cols": 9,
+        "tail_split": 4,
+        "a_depth": 11,
+        "a_bulk": True,
+        "b_ovlp": True,
+        "b0_ovlp": True,
+        "b_pace": 10,
+        "a_pace": 16,
+    }
+
+
 #: Per-shape overrides used only when the opt-in `trimul_bres_wh_dram` lever is enabled on Wormhole.
-WH_DRAM_CFG: dict = {}
+WH_DRAM_CFG: dict = {
+    (4, 256, 352, 352): _wh_dram_352_b4,
+}
 
 
 def dram_kwargs(a, b, transpose_a=False, transpose_b=False) -> dict:
