@@ -607,15 +607,16 @@ def build_dm_device_aux(dev, ft, *, cl0, plm0, atom_mask, atom_to_token_index,
         # of mask); upload without it and add the unit dim on the card. Same values, same tiles.
         return ttnn.unsqueeze(ft(x.squeeze(-1)), -1)
 
+    tok_pad_tt = ft(tok_pad.reshape(1, n_tok_pad))
     return dict(
         cl0_d=cl0_d, plm0_d=plm0_d,
-        amc_d=ft(amc), amc_na_d=None if for_many else ft(amc_na),
+        amc_d=ft_col(amc), amc_na_d=None if for_many else ft_col(amc_na),
         idx_tt=idx_tt, flat_tt=flat_tt,
         zij_mask_d=ft_col(zij_mask.unsqueeze(0).unsqueeze(-1)),
         kidx_tt=kidx_tt, valid_d=ft_col(valid), mb_d=ft(mask_bias), pm_d=ft_col(pair_mask_m),
         mean_d=None if for_many else ft(atom_to_token_mean.unsqueeze(0)),
-        tok_pad_tt=ft(tok_pad.reshape(1, n_tok_pad)),
-        tok_col_pad_tt=ft(tok_pad.reshape(1, n_tok_pad, 1)),
+        tok_pad_tt=tok_pad_tt,
+        tok_col_pad_tt=ttnn.unsqueeze(tok_pad_tt, -1),
     )
 
 
