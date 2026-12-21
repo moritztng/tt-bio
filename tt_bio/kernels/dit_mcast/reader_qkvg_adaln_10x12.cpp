@@ -84,7 +84,7 @@ void kernel_main() {
     *const_one = 1;
     volatile tt_l1_ptr uint32_t* ring_ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(0));
     const uint32_t ring_ready_addr = get_semaphore(0);
-    *ring_ready = 0;
+    // sem 0 and sem 1 are initialized to 0 by SemaphoreDescriptor(initial_value=0) (no racy local zeroing).
     uint32_t ring_gen = 0;
 
     const uint32_t flags_base = get_write_ptr(cb_flags);
@@ -128,17 +128,29 @@ void kernel_main() {
     const uint32_t ry = phys_y[r_idx];
     const uint64_t self_noc = get_noc_addr(mx, my, 0);
     const uint32_t left_c = (c_idx == 0) ? 11u : (c_idx - 1u);
-    const uint32_t right_c = (c_idx == 11) ? 0u : (c_idx + 1u);
     const uint64_t left_noc = get_noc_addr(phys_x[left_c], ry, 0);
-    const uint64_t right_ready_noc = get_noc_addr(phys_x[right_c], ry, ring_ready_addr);
 
     const uint32_t my_a_off0 = ((c_idx / 4) * 16 + (c_idx % 4) * 2) * tb_a;
     const uint32_t my_a_off1 = my_a_off0 + 8 * tb_a;
 
+    // True 12-core row barrier (previous 1-hop neighbor inc allowed fast cols 8..11 to lap cols 0..7!).
+    // Uses sem 0 (gather at c_idx==0) and sem 1 (go signal sent to all other cores in the row).
+    volatile tt_l1_ptr uint32_t* row_go = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(1));
+    const uint32_t row_go_addr = get_semaphore(1);
+    const uint64_t master_ready_noc = get_noc_addr(phys_x[0], ry, ring_ready_addr);
     auto ring_sync = [&]() {
         ++ring_gen;
-        noc_semaphore_inc(right_ready_noc, 1);
-        noc_semaphore_wait_min(ring_ready, ring_gen);
+        if (c_idx == 0) {
+            // Count self implicitly: wait for 11 remote cores * ring_gen.
+            noc_semaphore_wait_min(ring_ready, ring_gen * 11u);
+            for (uint32_t i = 1; i < 12; ++i) {
+                noc_semaphore_inc(get_noc_addr(phys_x[i], ry, row_go_addr), 1);
+            }
+            noc_async_writes_flushed();
+        } else {
+            noc_semaphore_inc(master_ready_noc, 1);
+            noc_semaphore_wait_min(row_go, ring_gen);
+        }
     };
 
     auto ring_parts = [&](uint32_t flag_base_idx) {
@@ -159,7 +171,7 @@ void kernel_main() {
         noc_async_write(src + 2048, left_noc | (parts_base + dst_off0 + 2048), 1024);
         noc_async_write(src + tb_fp, left_noc | (parts_base + dst_off1), 1024);
         noc_async_write(src + tb_fp + 2048, left_noc | (parts_base + dst_off1 + 2048), 1024);
-        noc_semaphore_set_remote(const_one_addr, left_noc | (flags_base + f_off + c_idx * 16));
+        noc_async_write_barrier(); noc_semaphore_set_remote(const_one_addr, left_noc | (flags_base + f_off + c_idx * 16));
         noc_async_read_barrier();
         noc_async_writes_flushed();
         cb_pop_front(cb_ln_p, 2);
@@ -176,11 +188,12 @@ void kernel_main() {
                 noc_async_write(parts_base + o0 + 2048, left_noc | (parts_base + o0 + 2048), 1024);
                 noc_async_write(parts_base + o1, left_noc | (parts_base + o1), 1024);
                 noc_async_write(parts_base + o1 + 2048, left_noc | (parts_base + o1 + 2048), 1024);
-                noc_semaphore_set_remote(const_one_addr, left_noc | (flags_base + f_off + slot * 16));
+                noc_async_write_barrier(); noc_semaphore_set_remote(const_one_addr, left_noc | (flags_base + f_off + slot * 16));
             }
         }
         noc_async_write_barrier();
         for (uint32_t i = 0; i < 12; ++i) flags[(flag_base_idx + i) * 4] = 0;
+        ring_sync();
         cb_push_back(cb_ln_parts, 24);
     };
 
@@ -234,7 +247,7 @@ void kernel_main() {
             noc_async_read(self_noc | (at_src + two_t), a_base + my_a_off1, two_t);
             noc_async_write(at_src, left_noc | (a_base + my_a_off0), two_t);
             noc_async_write(at_src + two_t, left_noc | (a_base + my_a_off1), two_t);
-            noc_semaphore_set_remote(const_one_addr, left_noc | (flags_base + (f_ag + c_idx) * 16));
+            noc_async_write_barrier(); noc_semaphore_set_remote(const_one_addr, left_noc | (flags_base + (f_ag + c_idx) * 16));
             noc_async_read_barrier();
             noc_async_writes_flushed();
             cb_pop_front(cb_at_loc, 4);
@@ -249,11 +262,12 @@ void kernel_main() {
                     const uint32_t o1 = o0 + 8 * tb_a;
                     noc_async_write(a_base + o0, left_noc | (a_base + o0), two_t);
                     noc_async_write(a_base + o1, left_noc | (a_base + o1), two_t);
-                    noc_semaphore_set_remote(const_one_addr, left_noc | (flags_base + (f_ag + slot) * 16));
+                    noc_async_write_barrier(); noc_semaphore_set_remote(const_one_addr, left_noc | (flags_base + (f_ag + slot) * 16));
                 }
             }
             noc_async_write_barrier();
             for (uint32_t i = 0; i < 12; ++i) flags[(f_ag + i) * 4] = 0;
+            ring_sync();
         }
         cb_push_back(cb_a, 48);
     }
