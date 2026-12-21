@@ -20718,7 +20718,7 @@ class PairWeightedAveraging(Module):
         pad = -rows % 32
         if pad:
             dev = mc.device()
-            zkey = (device_generation(), pad, tuple(int(d) for d in mc.shape[1:]), mc.dtype)
+            zkey = (device_generation(), pad, tuple(int(d) for d in mc.shape)[1:], mc.dtype)
             zcache = self.__dict__.setdefault("_zero_pad_cache", {})
             z = zcache.get(zkey)
             if z is None or not z.is_allocated():
