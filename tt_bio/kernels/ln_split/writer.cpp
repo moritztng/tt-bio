@@ -49,6 +49,45 @@ void exchange(uint32_t part_cb, uint32_t parts_cb, uint32_t g, volatile tt_l1_pt
 void kernel_main() {
     constexpr auto o_args = TensorAccessorArgs<3>();
     const auto o = TensorAccessor(o_args, get_common_arg_val<uint32_t>(0));
+    if constexpr (G == 1) {
+        const uint32_t r0 = get_arg_val<uint32_t>(0);
+        const uint32_t nr = get_arg_val<uint32_t>(1);
+        constexpr uint32_t out_cb = tt::CBIndex::c_2;
+        for (uint32_t r = r0; r < r0 + nr; ++r) {
+#if defined(LN_G1_FAST) && LN_G1_FAST
+            const uint32_t ob = get_tile_size(out_cb);
+            for (uint32_t t0 = 0; t0 < KC; t0 += 4) {
+                const uint32_t n = KC - t0 < 4 ? KC - t0 : 4;
+                cb_wait_front(out_cb, n);
+                uint32_t rp = get_read_ptr(out_cb);
+                for (uint32_t j = 0; j < n; ++j, rp += ob) {
+                    noc_async_write_page(r * KT + t0 + j, o, rp);
+                }
+                noc_async_writes_flushed();
+                cb_pop_front(out_cb, n);
+            }
+            noc_async_write_barrier();
+#elif defined(LN_FAST) && LN_FAST
+            const uint32_t ob = get_tile_size(out_cb);
+            cb_wait_front(out_cb, KC);
+            uint32_t rp = get_read_ptr(out_cb);
+            for (uint32_t t = 0; t < KC; ++t, rp += ob) {
+                noc_async_write_page(r * KT + t, o, rp);
+            }
+            noc_async_write_barrier();
+            cb_pop_front(out_cb, KC);
+#else
+            for (uint32_t t = 0; t < KC; ++t) {
+                cb_wait_front(out_cb, 1);
+                noc_async_write_page(r * KT + t, o, get_read_ptr(out_cb));
+                noc_async_writes_flushed();
+                cb_pop_front(out_cb, 1);
+            }
+            noc_async_write_barrier();
+#endif
+        }
+        return;
+    }
     const uint32_t r = get_arg_val<uint32_t>(0);
     const uint32_t k0 = get_arg_val<uint32_t>(1);
     if constexpr (G > 1) {

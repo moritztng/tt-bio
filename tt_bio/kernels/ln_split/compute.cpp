@@ -208,11 +208,14 @@ ALWI void sigmoid_bf16_gamma() {
 }
 
 void kernel_main() {
+    const uint32_t nr = (G == 1) ? get_arg_val<uint32_t>(0) : 1;
+    if (nr == 0) return;
     binary_op_init_common(cb_x, cb_scaler, cb_p1);
     cb_wait_front(cb_scaler, 1);
 #if !defined(LN_FAST) || !LN_FAST
     cb_wait_front(cb_eps, 1);
 #endif
+    for (uint32_t ri = 0; ri < nr; ++ri) {
 
 #if defined(LN_G1_FAST) && LN_G1_FAST
     if constexpr (G == 1 && (KC % 2 == 0)) {
@@ -306,7 +309,9 @@ void kernel_main() {
         cb_pop_front(cb_xc, KC);
         cb_pop_front(cb_rstd, 1);
         if constexpr (SIG_W) cb_pop_front(cb_sig, KC);
-        return;
+        else if constexpr (G == 1) cb_pop_front(cb_gamma, KC);
+        if constexpr (G == 1) cb_pop_front(cb_beta, KC);
+        continue;
     }
 #endif
     ln_prologue::stage<LnCbs, ln_prologue::MUL_COL, 4>(cb_xc, cb_rstd, cb_tmp);
@@ -322,5 +327,10 @@ void kernel_main() {
         finish(cb_xc);
     } else {
         finish(cb_tmp);
+    }
+    if constexpr (G == 1) {
+        if constexpr (HAS_W && !SIG_W) cb_pop_front(cb_gamma, KC);
+        if constexpr (HAS_B) cb_pop_front(cb_beta, KC);
+    }
     }
 }

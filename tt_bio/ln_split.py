@@ -32,6 +32,12 @@ _CACHE: dict = {}
 STATS = [0, 0]
 #: data format of x - mean and the stage scratch (c_16 / c_17)
 IM_DTYPE = ttnn.float32
+#: Opt-in flags (default False; no behavior change for existing callers)
+MULTI_ROW = False
+FORCE_FAST = False
+G1_FAST = False
+FAST_SIG = False
+RFID_LOFI = False
 
 
 def plan(mt, kt, ncores):
@@ -80,21 +86,32 @@ def _build(x, out, w, b, g, eps, aff=None, sig_w=False, fast=False, g1_fast=Fals
             ttnn.CoreRange(ttnn.CoreCoord(6, 0), ttnn.CoreCoord(9, 8)),
         ])
     else:
-        ncores = mt * g
+        ncores = min(mt, gx * gy) if g == 1 else mt * g
         cores = [ttnn.CoreCoord(c % gx, c // gx) for c in range(ncores)]
-        groups = [cores[r * g:(r + 1) * g] for r in range(mt)]
+        groups = [cores[r * g:(r + 1) * g] for r in range(mt)] if g > 1 else [[c] for c in cores]
         ranges = [ttnn.CoreRange(ttnn.CoreCoord(0, y), ttnn.CoreCoord(gx - 1, y)) for y in range(ncores // gx)]
         if ncores % gx:
             y = ncores // gx
             ranges.append(ttnn.CoreRange(ttnn.CoreCoord(0, y), ttnn.CoreCoord(ncores % gx - 1, y)))
         grid = ttnn.CoreRangeSet(ranges)
-    rd, wr = ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
-    for r, grp in enumerate(groups):
-        gnoc = [dev.worker_core_from_logical_core(c) for c in grp]
-        peers = sum(([n.x, n.y] for n in gnoc), [])
-        for j, lc in enumerate(grp):
-            rd[lc.x][lc.y] = [r, 1 if g == 1 else j * kc]
-            wr[lc.x][lc.y] = [r, j * kc, j] + (peers if g > 1 else [])
+    rd, wr, cp = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+    if g == 1:
+        base_r, rem_r = divmod(mt, len(groups))
+        r0 = 0
+        for idx, grp in enumerate(groups):
+            nr = base_r + (1 if idx < rem_r else 0)
+            lc = grp[0]
+            rd[lc.x][lc.y] = [r0, nr]
+            wr[lc.x][lc.y] = [r0, nr]
+            cp[lc.x][lc.y] = [nr]
+            r0 += nr
+    else:
+        for r, grp in enumerate(groups):
+            gnoc = [dev.worker_core_from_logical_core(c) for c in grp]
+            peers = sum(([n.x, n.y] for n in gnoc), [])
+            for j, lc in enumerate(grp):
+                rd[lc.x][lc.y] = [r, j * kc]
+                wr[lc.x][lc.y] = [r, j * kc, j] + peers
     inv = struct.unpack("<I", struct.pack("<f", 1.0 / int(x.shape[-1])))[0] >> 16
     eps_bits = struct.unpack("<I", struct.pack("<f", float(eps)))[0]
     acc = lambda t: list(ttnn.TensorAccessorArgs(t).get_compile_time_args())  # noqa: E731
@@ -118,6 +135,7 @@ def _build(x, out, w, b, g, eps, aff=None, sig_w=False, fast=False, g1_fast=Fals
     compute = ttnn.KernelDescriptor(
         kernel_source=str(KERNEL_DIR / "compute.cpp"), source_type=src, core_ranges=grid,
         compile_time_args=[kc, g, int(w is not None), int(b is not None), int(aff is not None), int(sig_w)],
+        runtime_args=cp if g == 1 else ttnn.RuntimeArgs(),
         defines=defs,
         config=ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False,
                                             fp32_dest_acc_en=True))
@@ -204,7 +222,7 @@ def can_adaln(a):
         return False
     gs = a.device().compute_with_storage_grid_size()
     kt, mt = k // TILE, int(a.volume()) // k // TILE
-    return mt <= gs.x * gs.y
+    return mt <= gs.x * gs.y or bool(MULTI_ROW)
 
 
 def adaln(a, scale, shift, epsilon=1e-5, sig_w=False, memory_config=None, fast=False, g1_fast=False, fast_sig=False, rfid_lofi=False):
@@ -227,7 +245,7 @@ def adaln(a, scale, shift, epsilon=1e-5, sig_w=False, memory_config=None, fast=F
     gs = dev.compute_with_storage_grid_size()
     kt, mt = k // TILE, int(a.volume()) // k // TILE
     g = max((d for d in range(2, kt + 1) if kt % d == 0 and mt * d <= gs.x * gs.y), default=None)
-    if g is None and mt <= gs.x * gs.y:
+    if g is None and (mt <= gs.x * gs.y or MULTI_ROW):
         g = 1
     if ws is None or wb is None or g is None:
         STATS[1] += 1
@@ -238,12 +256,14 @@ def adaln(a, scale, shift, epsilon=1e-5, sig_w=False, memory_config=None, fast=F
            a.memory_config().buffer_type, mc.buffer_type,
            scale[0].memory_config().buffer_type, shift[0].memory_config().buffer_type,
            scale[0].dtype, shift[0].dtype,
-           bool(sig_w), bool(fast), bool(g1_fast), bool(fast_sig), bool(rfid_lofi))
+           bool(sig_w), bool(fast or FORCE_FAST), bool(g1_fast or G1_FAST),
+           bool(fast_sig or FAST_SIG), bool(rfid_lofi or RFID_LOFI))
     entry = _CACHE.get(key)
     if entry is None:
         entry = _CACHE[key] = _build(
-            a, out, scale[0], shift[0], g, epsilon, aff, sig_w=bool(sig_w), fast=bool(fast),
-            g1_fast=bool(g1_fast), fast_sig=bool(fast_sig), rfid_lofi=bool(rfid_lofi))
+            a, out, scale[0], shift[0], g, epsilon, aff, sig_w=bool(sig_w),
+            fast=bool(fast or FORCE_FAST), g1_fast=bool(g1_fast or G1_FAST),
+            fast_sig=bool(fast_sig or FAST_SIG), rfid_lofi=bool(rfid_lofi or RFID_LOFI))
     reader, writer, _ = entry["kernels"]
     reader.common_runtime_args = [a.buffer_address(), scale[0].buffer_address(), shift[0].buffer_address(),
                                   ws[2], wb[2]]
