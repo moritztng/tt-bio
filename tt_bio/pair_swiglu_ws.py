@@ -910,7 +910,7 @@ def _build_hs(x, parts, device, mt, kt, h, ct, fidelity, silu_poly, ln, pack_sil
         kernels.append(ttnn.KernelDescriptor(
             kernel_source=src("hs_writer.cpp"), source_type=path, core_ranges=where, compile_time_args=wct,
             runtime_args=wr, common_runtime_args=[0], defines=tag, config=ttnn.WriterConfigDescriptor()))
-        ccfg = ttnn.ComputeConfigDescriptor(math_fidelity=fidelity, fp32_dest_acc_en=True)
+        ccfg = ttnn.ComputeConfigDescriptor(math_fidelity=fidelity, fp32_dest_acc_en=True, bfp8_pack_precise=("WS_Z8", "1") in cdefs[r])
         if r != "first":
             modes = [ttnn.UnpackToDestMode.Default] * _NUM_CBS
             modes[RES_CB] = ttnn.UnpackToDestMode.UnpackToDestFp32
