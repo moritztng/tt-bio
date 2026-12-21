@@ -1762,7 +1762,7 @@ class SwiGLUFFN(_MMLin, Module):
         return ttnn.add(x, self(x))
 
     def _pair_trans_pb(self, x: ttnn.Tensor, resid: ttnn.Tensor | None = None):
-        from tt_bio import pair_trans_pb as PTPB, tenstorrent as T
+        from tt_bio import ops, pair_trans_pb as PTPB, tenstorrent as T
         if (not T.lever("pair_trans_pb") or T.is_wormhole() or ops.taping()
                 or resid is not x or x.dtype != ttnn.bfloat8_b
                 or int(x.padded_shape[-1]) != 256):
