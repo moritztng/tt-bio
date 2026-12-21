@@ -1173,6 +1173,7 @@ def _t2_mcast(kt, nt, gate, extra, grid, rows):
 T2_HIFI2 = False
 T2_HIFI2_KEYS = {(8, 8), (8, 12), (10, 10), (14, 14), (16, 16)}
 T2_ROT_CM = False
+T2PK_ROT = False
 T2_LN_FAST = False
 T2_LOFI = False
 T2_LOFI_WH = False          # bench knob / lever t2_lofi: opt-in LoFi for T2 p GEMM on Wormhole
@@ -1536,7 +1537,7 @@ def _build_t2(x, ln_w, ln_b, wp, g, resid, grid, ckc, block, eps, wg=None, moved
             compile_time_args=[kt, nt, Mb, scaler, eps_bits, int(gate), T2_ABL] + acc(x if retile is None else retile) + acc(wp) + acc(g)
             + acc(resid) + acc(ln_w) + acc(ln_b) + acc(wg if gate else wp) + st_scaler,
             runtime_args=rd, common_runtime_args=[0] * (7 + len(mc)),
-            defines=defines + ([("T2MCAST", "1")] if mcast else []), config=ttnn.ReaderConfigDescriptor())
+            defines=defines + ([("T2MCAST", "1")] if mcast else []) + ([("T2_ROT", "1")] if (retile is not None and rot) else []), config=ttnn.ReaderConfigDescriptor())
         writer = ttnn.KernelDescriptor(
             kernel_source=str(d / "writer.cpp"), source_type=src, core_ranges=core_grid,
             compile_time_args=[nt, Mb, 1, T2_ABL] + acc(resid) + acc(copy if res32 else resid)
@@ -1726,7 +1727,7 @@ def _cb_room(TT):
 
 
 def fused_tail_ln(x, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None, moved=None, copy=None,
-                  stream16=False, stats=None, xcm=None, no_gb=False):
+                  stream16=False, stats=None, xcm=None, no_gb=False, rot=False):
     """`resid += (layer_norm(x; ln_w, ln_b, eps) @ wp) * sigmoid(g)` in one kernel (with `wg`:
     `* sigmoid(g @ wg)`, g the trimul's input norm), `resid`
     written in place and returned (the caller's `_add_input` then sees `u is x`). None when T2 is
@@ -1889,7 +1890,7 @@ def fused_tail_ln(x, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None, mov
            T2_DMABL, T2_GROW, T2_S1K, T2_SBIG, T2_SSTR, _t2_zw(kt, nt, x), tuple(block),
            None if moved is None else (spec(moved[0]), moved[1], P), fold, copy is not None,
            _t2_mcast(kt, nt, wg is not None, 0, grid, _rows(x)), t2_mm_fid(kt, nt, wg is not None), stats is not None,
-           None if xcm is None else (spec(xcm), retile_in, retile_batch, rt_alias),
+           None if xcm is None else (spec(xcm), retile_in, retile_batch, rt_alias, bool(rot)),
            bool(no_gb), bool(drop_var), bool(T2_LN_FAST), bool(T2_WOVERLAP), bool(T2_STAGE_DBL), int(T2_RD_GZ))
     entry = _CACHE.get(key)
     if entry is None:
@@ -1897,7 +1898,8 @@ def fused_tail_ln(x, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None, mov
                                         None if moved is None else (moved[0], moved[1], P), fold=fold, copy=copy,
                                         stats=stats, ln_batch=ln_batch, pace=pace, retile=xcm, retile_in=retile_in,
                                         ln_fused=ln_fused, ln_blk=ln_blk, no_gb=no_gb,
-                                        retile_batch=retile_batch, rt_alias=rt_alias, drop_var=drop_var)
+                                        retile_batch=retile_batch, rt_alias=rt_alias, drop_var=drop_var,
+                                        rot=bool(rot) if xcm is not None else False)
     wg_ = wg if wg is not None else wp
     dev = x.device()
     if moved is None:
@@ -2031,6 +2033,40 @@ def t2pk_preflight(xcm, x, kt, nt, grid, g, resid, wg=None, moved=None, copy=Non
     if why is not None and record:
         T2PK_WHY[why] = T2PK_WHY.get(why, 0) + 1
     return why
+
+
+def t2pk_would_serve(batch: int, H: int, kt: int, nt: int, grid, xdt, g, resid, no_gb: bool = False) -> bool:
+    """Pure-host pre-check before bmm_res: True when T2PK will accept [batch, kt*32, H, H] of xdt."""
+    if not (T2PK or _lever("trimul_t2pk")):
+        return False
+    if H % TILE or H < MIN_N:
+        return False
+    retile = H // TILE
+    ncores = grid[0] * grid[1]
+    nu = batch * retile * retile
+    TT = _tt()
+    block = _t2_block(kt, nt)
+    if block is None:
+        return False
+    bh_t2_ok = _t2_bh_retile_ok(retile)
+    if T2PK_MB is not None:
+        mbs = (T2PK_MB,)
+    elif _lever("t2_pk_mb4") and bh_t2_ok and block[0] < 4:
+        mbs = (4, block[0]) if block[0] >= 2 else (4,)
+    else:
+        mbs = (block[0],) if block[0] >= 2 else ()
+    ins = (1,) if (T2PK_IN == 1 or (_lever("t2_pk_in1") and bh_t2_ok)) else (T2PK_IN, 1)
+    psig = _t2_psig(False, False, False, 0)
+    all_dram = (g.memory_config() == ttnn.DRAM_MEMORY_CONFIG and resid.memory_config() == ttnn.DRAM_MEMORY_CONFIG)
+    cap = int((0.91 if all_dram else 0.85) * TT._l1_bank_bytes())
+    rt_alias = bool(T2_RT_ALIAS or (_lever("t2_rt_alias") and bh_t2_ok))
+    bal_ok = (nu / (((nu + ncores - 1) // ncores) * ncores)) >= 0.85
+    return any(TILE % mb == 0 and (mb * nt) % 4 == 0
+               and (T2PK_MB is not None or bal_ok)
+               and _t2pk_cb_bytes(kt, nt, mb, xdt, g.dtype, resid.dtype,
+                                  psig=psig, ln_batch=False, stats=False, pk_in=rin, no_gb=no_gb,
+                                  rt_alias=rt_alias) <= cap
+               for mb in mbs for rin in ins)
 
 
 T2PK = False            # bench switch, as T2
