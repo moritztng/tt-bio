@@ -92,10 +92,26 @@ void kernel_main() {
         cb_pop_front(cb_a, rc * KT);
     };
 
+#ifdef BRES_A_BAND
+    constexpr uint32_t MB = BRES_A_BAND;
+    for (uint32_t ch = 0; ch < count; ++ch) {
+        for (uint32_t r_off = 0; r_off < MT; r_off += MB) {
+            const uint32_t mb_eff = (MT - r_off < MB) ? (MT - r_off) : MB;
+            run_unit(mb_eff, NT);
+        }
+    }
+    if (tail_rc > 0) {
+        for (uint32_t r_off = 0; r_off < tail_rc; r_off += MB) {
+            const uint32_t mb_eff = (tail_rc - r_off < MB) ? (tail_rc - r_off) : MB;
+            run_unit(mb_eff, tail_nb);
+        }
+    }
+#else
     for (uint32_t ch = 0; ch < count; ++ch) {
         run_unit(MT, NT);
     }
     if (tail_rc > 0) {
         run_unit(tail_rc, tail_nb);
     }
+#endif
 }

@@ -59,10 +59,25 @@ void kernel_main() {
         }
     };
 
+#ifdef BRES_A_BAND
+    constexpr uint32_t MB = BRES_A_BAND;
+    constexpr uint32_t MT_R = BRES_MT;
+    for (uint32_t c = first; c < first + count; ++c) {
+        for (uint32_t r_off = 0; r_off < MT_R; r_off += MB) {
+            stream_b(c, 0, NT);
+        }
+    }
+    if (tail_rc > 0) {
+        for (uint32_t r_off = 0; r_off < tail_rc; r_off += MB) {
+            stream_b(tail_c, tail_n0, tail_nb);
+        }
+    }
+#else
     for (uint32_t c = first; c < first + count; ++c) {
         stream_b(c, 0, NT);
     }
     if (tail_rc > 0) {
         stream_b(tail_c, tail_n0, tail_nb);
     }
+#endif
 }
