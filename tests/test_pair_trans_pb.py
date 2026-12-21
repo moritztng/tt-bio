@@ -70,8 +70,10 @@ def test_fold_pb_weights_math_exact():
     assert (ln_ref - folded).abs().max().item() < 1e-12
 
 
-def test_pair_trans_pb_declines_on_wormhole(monkeypatch):
+def test_pair_trans_pb_declines_when_taping(monkeypatch):
+    from tt_bio import ops
     monkeypatch.setattr(T, "is_wormhole", lambda: True)
+    monkeypatch.setattr(ops, "taping", lambda: True)
     assert PTPB.pair_trans_pb(None, None, None, None, None, (8, 9)) is None
 
 
