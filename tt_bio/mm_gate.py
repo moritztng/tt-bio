@@ -113,8 +113,7 @@ def layout_pair(rows: int, n2: int, grid):
 
 
 def gated(x, w12, cfg, ckc, grid, out_dtype=ttnn.bfloat16, probe=0, pack_sfpu=False, *,
-          pair_interleave: bool = False, rfd4_sfpu: bool = False, gate_group: int | None = None,
-          memory_config=ttnn.DRAM_MEMORY_CONFIG):
+          pair_interleave: bool = False, rfd4_sfpu: bool = False, gate_group: int | None = None):
     """silu(x @ W1) * (x @ W2) for the interleaved `w12`, [.., N] in DRAM, or None when `plan` declines.
     `cfg` is minimal_matmul's (M_block, K_block, N_block, subblock_h, subblock_w) in tiles; the interleave
     group must be N_block / 2 tiles unless `pair_interleave=True` (1-tile pairwise `[W1_0, W2_0, ...]`,
@@ -143,7 +142,7 @@ def gated(x, w12, cfg, ckc, grid, out_dtype=ttnn.bfloat16, probe=0, pack_sfpu=Fa
             return None
     dev = x.device()
     shape = [int(d) for d in x.shape][:-1] + [n2 // 2]
-    out = ttnn.allocate_tensor_on_device(ttnn.Shape(shape), out_dtype, ttnn.TILE_LAYOUT, dev, memory_config)
+    out = ttnn.allocate_tensor_on_device(ttnn.Shape(shape), out_dtype, ttnn.TILE_LAYOUT, dev, ttnn.DRAM_MEMORY_CONFIG)
     spec = lambda t: (tuple(t.padded_shape), t.dtype, t.memory_config().buffer_type, t.memory_config().memory_layout)
     key = (spec(x), spec(w12), spec(out), tuple(cfg), tuple(grid), tuple(str(c) for c in ck),
            probe, pack_sfpu, bool(pair_interleave), bool(rfd4_sfpu), grp)
