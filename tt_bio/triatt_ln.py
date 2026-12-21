@@ -69,21 +69,21 @@ def head_pitch(MT) -> int:
 #: so the caller's permute goes. Compute transposes the bias tile (h rows, j columns) and the writer gathers
 #: row h of 16 such tiles into one half of head h's output tile (writer.cpp HM). Rows run in TR's 16-row units
 #: either way, so a core holds the 16 b of a half tile together. Data movement only, so bit-exact with the permute.
-BIAS_HEADS = {"wormhole": False, "blackhole": True}
+BIAS_HEADS = {"wormhole": True, "blackhole": True}
 #: bench-only stage skips (kernels/triatt_ln/compute.cpp ABL; perf/spd_m_protenix/tl_attr.py), 0 in production
 ABL = 0
 #: reader NOC pacing: in-flight tile reads per noc_async_read_barrier in plain x reads (None = arch default, 0 = off)
 R_PACE = None
-AUTO_R_PACE = {"wormhole": 0, "blackhole": 1}
+AUTO_R_PACE = {"wormhole": 1, "blackhole": 1}
 #: gather HM bias rows via local L1 CPU load/store instead of local NOC read + barrier (None = arch default)
 BG_CPU = None
-AUTO_BG_CPU = {"wormhole": False, "blackhole": True}
+AUTO_BG_CPU = {"wormhole": True, "blackhole": True}
 #: core (0,0) reads w/gamma/beta from DRAM once and 2D-multicasts to the grid (g == 1, !lns; None = arch default)
 W_MCAST = None
-AUTO_W_MCAST = {"wormhole": False, "blackhole": True}
+AUTO_W_MCAST = {"wormhole": True, "blackhole": True}
 #: stage-major batched LN + bias-first batched projection (None = arch default, 1 = off, 2..4 = rows/batch)
 CMP_BATCH = None
-AUTO_CMP_BATCH = {"wormhole": 1, "blackhole": 4}
+AUTO_CMP_BATCH = {"wormhole": 4, "blackhole": 4}
 #: tiles per DST acquire inside CMP_BATCH LN eltwise stages (1..4)
 BBLK = 2
 #: rotate each core's plain-read rows by its row-split index, so the cores of a group do not all start on the same
