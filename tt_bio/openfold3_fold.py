@@ -331,6 +331,23 @@ _OF3_BH_FAST_KNOBS = (
     ("openfold3_host_prep", "DEV_LQ", True),
     ("openfold3_fold", "SASA_PN", 200),
 )
+_OF3_WH_FAST_KNOBS = (
+    ("triatt_sdpa_tail", "K_BUF_OVERRIDE", 2),
+    ("trimul_tail", "T1_GATH_WR", 1),
+    ("trimul_tail", "T1_ZPIPE", 2),
+    ("trimul_tail", "T1_WPAIR_OP", 1),
+    ("trimul_tail", "T1_GOUT_FL", 3),
+    ("trimul_tail", "T2_STAGE_DBL", True),
+    ("trimul_tail", "T2_WOVERLAP", True),
+    ("trimul_tail", "T2_RD_GZ", 1),
+    ("trimul_tail", "T2_PSIG_FIRST", True),
+    ("bmm_res", "W_TRID", True),
+    ("openfold3_confidence", "PACK_D2H", True),
+    ("openfold3_sample_diffusion", "COMPACT_MEAN", True),
+    ("openfold3_host_prep", "COMPACT_APC", True),
+    ("openfold3_host_prep", "DEV_LQ", True),
+    ("openfold3_fold", "SASA_PN", 200),
+)
 BH_MODEL_LEVERS = {"openfold3": (
     NORMAL_LEVERS - {"trimul_t2cm"} | NORMAL_MODEL_LEVERS["openfold3"] | _OF3_BH_TRUNK
     | {"pair_trans_pb", "ws_resid", "transition_b8", "pair_ln"},
@@ -740,24 +757,36 @@ class OpenFold3(Module):
         self._bh_fast_knobs = (
             not _T.is_wormhole() and model == "openfold3" and _OF3_BH_FAST_2X <= self._levers
         )
+        self._wh_fast_knobs = (
+            _T.is_wormhole() and model == "openfold3" and os.environ.get("TT_BIO_OF3_WH_KNOBS") == "1"
+        )
         with _T.lever_scope(self._levers), self.bh_fast_scope():
             self._build(sd, compute_kernel_config, num_cycles)
 
     @contextlib.contextmanager
     def bh_fast_scope(self):
-        """Apply verified OF3 Blackhole --fast module knobs for the duration of a build/fold."""
-        if not getattr(self, "_bh_fast_knobs", False):
+        """Apply verified OF3 Blackhole --fast (or opt-in WH) module knobs for the duration of a build/fold."""
+        if getattr(self, "_bh_fast_knobs", False):
+            knobs = _OF3_BH_FAST_KNOBS
+            nb_upd = _OF3_T1_NB_8
+        elif getattr(self, "_wh_fast_knobs", False):
+            knobs = _OF3_WH_FAST_KNOBS
+            nb_upd = _OF3_T1_NB_8 if os.environ.get("TT_BIO_OF3_WH_NB8") == "1" else None
+        else:
             yield
             return
         saved = []
-        for mod_name, attr, value in _OF3_BH_FAST_KNOBS:
+        for mod_name, attr, value in knobs:
             mod = importlib.import_module(f"tt_bio.{mod_name}")
             saved.append((mod, attr, getattr(mod, attr)))
+            if attr == "T1_GATH_WR" and os.environ.get("TT_BIO_OF3_WH_T1_GWR"):
+                value = int(os.environ["TT_BIO_OF3_WH_T1_GWR"])
             setattr(mod, attr, value)
-        tt_mod = importlib.import_module("tt_bio.trimul_tail")
-        prev_nb = tt_mod.T1_NB
-        saved.append((tt_mod, "T1_NB", prev_nb))
-        tt_mod.T1_NB = {**dict(prev_nb), **_OF3_T1_NB_8}
+        if nb_upd is not None:
+            tt_mod = importlib.import_module("tt_bio.trimul_tail")
+            prev_nb = tt_mod.T1_NB
+            saved.append((tt_mod, "T1_NB", prev_nb))
+            tt_mod.T1_NB = {**dict(prev_nb), **nb_upd}
         try:
             yield
         finally:
