@@ -445,6 +445,37 @@ BH_LEVERS_NORMAL = LEVERS_NORMAL | {"triatt_tail", "adaln_mod", "transition_ws",
 BH_LEVERS_FAST = BH_LEVERS_NORMAL | {"acc_off", "trimul_bres_bh", "opm_b8", "trimul_gin", "triatt_lofi",
                                      "dit_chunk", "dit_mask8", "small_mm"}
 
+_B2_T1_NB_8 = {(4, 8, 4): 8}
+_B2_BH_FAST_KNOBS = (
+    ("trimul_tail", "T1_GATH_WR", 1),
+    ("trimul_tail", "T1_ZPIPE", 2),
+    ("trimul_tail", "T1_WPAIR_OP", 1),
+    ("trimul_tail", "T1_GOUT_FL", 3),
+    ("trimul_tail", "GIN_MOVE_NB", 8),
+    ("trimul_tail", "T1_FG_G8", True),
+    ("trimul_tail", "T1_LN_BLK", 4),
+    ("trimul_tail", "T1_LN_FAST", True),
+    ("trimul_tail", "T1_H_OUTER", True),
+    ("trimul_tail", "T1_RR", True),
+    ("trimul_tail", "T1_PSIG_NOSTALL", True),
+    ("trimul_tail", "T2_STAGE_DBL", True),
+    ("trimul_tail", "T2_WOVERLAP", True),
+    ("trimul_tail", "T2_RD_GZ", 1),
+    ("trimul_tail", "T2_PSIG_FIRST", True),
+    ("trimul_tail", "T2_LN_BLK", 4),
+    ("trimul_tail", "T2_LN_FAST", True),
+    ("trimul_tail", "T2_ROT_CM", True),
+    ("triatt_sdpa_tail", "K_BUF_OVERRIDE", 2),
+    ("triatt_sdpa_tail", "FAST_RECIP", 2),
+    ("bmm_res", "W_TRID", True),
+    ("bmm_res", "DRAM_TAIL_SPLIT", 8),
+    ("bmm_res", "WHOLE_CH", True),
+    ("pair_ln", "HM_SPLIT", 4),
+    ("pair_ln", "R_PACE", 0),
+    ("pair_swiglu_ws", "WS_LN_BLK", 4),
+    ("pair_swiglu_ws", "WS_LN_FAST", True),
+)
+
 
 def _under_levers(method):
     """`tenstorrent.under_lever_scope`, looked up at call time so importing Boltz-2 does not import ttnn."""
@@ -452,7 +483,9 @@ def _under_levers(method):
 
     @functools.wraps(method)
     def run(self, *a, **kw):
-        return tenstorrent.under_lever_scope(method)(self, *a, **kw)
+        scope = self.bh_fast_scope() if hasattr(self, "bh_fast_scope") else contextlib.nullcontext()
+        with scope:
+            return tenstorrent.under_lever_scope(method)(self, *a, **kw)
     return run
 
 
@@ -6426,6 +6459,11 @@ class Boltz2(nn.Module):
         self._levers = (tenstorrent.model_levers(
             *((WH_LEVERS_NORMAL, WH_LEVERS_FAST) if tenstorrent.is_wormhole() else (BH_LEVERS_NORMAL, BH_LEVERS_FAST)))
                         if use_tenstorrent else frozenset())
+        self._bh_fast_knobs = (
+            use_tenstorrent
+            and not tenstorrent.is_wormhole()
+            and {"acc_off", "trimul_bres_bh"} <= self._levers
+        )
         # Reserve the DiT trace region BEFORE any module opens the device: the first
         # get_device() opens, so this must precede module construction.
         if diffusion_trace:
@@ -6857,6 +6895,28 @@ class Boltz2(nn.Module):
             mod = tenstorrent.InputAtomEncoderDevice(self.input_embedder, self.msa_module.compute_kernel_config)
             self._tt_input_atom = mod
         return mod
+
+    @contextlib.contextmanager
+    def bh_fast_scope(self):
+        """Apply Boltz-2 Blackhole --fast c_z=128 trunk module knobs for the duration of a call."""
+        if not getattr(self, "_bh_fast_knobs", False):
+            yield
+            return
+        import importlib
+        saved = []
+        for mod_name, attr, value in _B2_BH_FAST_KNOBS:
+            mod = importlib.import_module(f"tt_bio.{mod_name}")
+            saved.append((mod, attr, getattr(mod, attr)))
+            setattr(mod, attr, value)
+        tt_mod = importlib.import_module("tt_bio.trimul_tail")
+        prev_nb = tt_mod.T1_NB
+        saved.append((tt_mod, "T1_NB", prev_nb))
+        tt_mod.T1_NB = {**dict(prev_nb), **_B2_T1_NB_8}
+        try:
+            yield
+        finally:
+            for mod, attr, prev in reversed(saved):
+                setattr(mod, attr, prev)
 
     @_under_levers
     def load_state_dict(self, *a, **kw):
