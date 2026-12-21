@@ -2031,7 +2031,27 @@ _WH_EXTRA = "+lm_gate_ng+ef2_atom_rope+ws_psilu+atom_l1"
 # -0.0000 [-0.0012, +0.0011], top-pose median 0.71 A vs 1.41 A seed floor, docking 24 of 44 both. Alone it failed the
 # normal bar (gx8en, 35 of 44 folds: interface RMSD +0.72 A [+0.01, +2.12], one binding-mode flip at 35.8 A); normal mode
 # takes it only with pair_x8t, graded as that stack (notes above _WH_NORMAL_EXTRA).
-_WH_FAST_EXTRA = "+dit_shoist+trunk_hifi2+trimul_t2fold+trimul_bres_b8+trimul_gin_w8+trimul_x8+pair_x8t"
+# Wave 4/5 Wormhole --fast stack (`w4_full`, spd-m-esmfold-8, verified 1000 MHz AICLK on .103):
+# ef2f 512 12.879 -> 9.470 s (-26.47%), esmf 512 20.920 -> 15.784 s (-24.55%), ef2f 768 27.605 -> 20.360 s (-26.25%),
+# esmf 768 45.977 -> 34.846 s (-24.21%, 983 MHz), ef2f 1280 74.904 -> 60.857 s (-18.75%), ef2f 256 4.072 -> 3.288 s (-19.25%).
+# Graded on BOTH accuracy sets vs WH default, 11 complexes x 4 seeds x 5 samples, fast bar (artifacts/spd-m-esmfold-8/grade-w5-*.md):
+#   ef2f_512:  CA-lDDT +0.0031 [-0.0007, +0.0079], pLDDT +0.0011, DockQ -0.0061, docking 24 -> 24/44, pose 1.054 vs 1.813 A. PASS.
+#   ef2f_full: CA-lDDT -0.0017 [-0.0043, +0.0005], pLDDT -0.0025, DockQ -0.0044, docking 24 -> 23/44, pose 1.231 vs 1.674 A. PASS.
+#   esmf_512:  CA-lDDT -0.0054 [-0.0133, -0.0000], pLDDT -0.0055, DockQ -0.0328, docking 31 -> 29/44, pose 2.057 vs 2.538 A. PASS.
+#              (9TH6_512 alone: pLDDT -0.043, DockQ -0.299; A/A pose median 5.76 A).
+#   esmf_full: CA-lDDT +0.0059 [-0.0024, +0.0171], pLDDT +0.0009, DockQ -0.0164, docking 32 -> 31/44, pose 0.926 vs 1.479 A. PASS.
+#              (9TH6 alone: pLDDT -0.007, DockQ -0.239; A/A pose median 4.63 A).
+# `_WH_FAST_KNOBS` carries the accompanying Wormhole-only module globals (strictly saved/restored inside `fold_scope`).
+_WH_FAST_EXTRA = (
+    "+dit_shoist+trunk_hifi2+trimul_t2fold+trimul_bres_b8+trimul_gin_w8+trimul_x8+pair_x8t"
+    "+ef2_dev_pair_state+ef2_dev_lm_dropout+trimul_t2_psig+ef2_keep_mul+ef2_conf_rm+ef2_conf_flat"
+    "+trimul_t1b8+trimul_t1b8_il16+trimul_t1_fgate+dit_qsplit+pair_x8+trimul_sig_lut2"
+    "+ef2_diff_fuse+ef2_fast_edm+ef2_atom_rms_adaln+adaln_at+dit_gres+dit_gres_96"
+    # spd-m-esmfold-8 w13-fast-grade (4/4 fast-bar PASS, 0 errors): +ws_ln_resid+ws_ln_t1l1 + WS_LN_FAST=True.
+    # w15-fast-t2sbw4: +t2_sbw4+trimul_t2_wmc are bit-exact on top (ef2f 9.491->9.136 s, esmf 15.806->15.136 s,
+    # 1280 58.667->56.281 s, identical CIF SHA256 to wlr_wsf at all three sizes).
+    "+ws_ln_resid+ws_ln_t1l1+t2_sbw4+trimul_t2_wmc"
+)
 # lm_sdpa_stock keeps the LM's stock SDPA over the full mask on both arches (esmc._key_lens, shsdpa elsewhere);
 # lm_ln_stock its ttnn.layer_norm where ESMC runs ln_split (esmc._ln).
 _LM_STOCK = "+lm_sdpa_stock+lm_ln_stock"
@@ -2174,24 +2194,47 @@ _BH_KNOBS = (
 )
 
 
-@contextlib.contextmanager
-def _bh_knob_scope():
-    import importlib
-    from tt_bio.tenstorrent import lever
+_WH_FAST_KNOBS = (
+    ("trimul_tail", "T1_NB", {(12, 16, 12): 8, (8, 16, 8): 4}),
+    ("trimul_tail", "T1_GATH_WR", 2),
+    ("trimul_tail", "T2_LN_FAST", True),
+    ("esmfold2_runtime", "EF2_INJECT_FUSE", True),
+    ("pair_swiglu_ws", "WS_LN_BLK", 4),
+    ("trimul_tail", "T1_H_OUTER", True),
+    ("trimul_tail", "T1_RR", True),
+    ("trimul_tail", "T2_LN_BATCH", True),
+    ("trimul_tail", "T1_LN_BATCH", 2),
+    ("trimul_tail", "T1_GOUT_FL", 2),
+    ("trimul_tail", "T2_XPACE", 4),
+    ("trimul_tail", "T2_GPACE", 2),
+    ("trimul_tail", "T1_PSIG_NOSTALL", True),
+    ("trimul_tail", "T1_ZPRE", 3),
+    ("trimul_tail", "T1_LN_FUSED", 1),
+    ("trimul_tail", "T2_LN_FUSED", 3),
+    ("pair_swiglu_ws", "WS_LN_FAST", True),
+    ("bmm_res", "DRAM_TAIL_SPLIT", 8),
+)
 
-    skip = set() if lever("trimul_t2_psig") else {("trimul_tail", "T2_LN_FAST")}
-    BH_KNOB_SKIPS.clear()
+
+@contextlib.contextmanager
+def _apply_knob_scope(knobs, skip=(), skips_out=None):
+    import importlib
+
+    if skips_out is not None:
+        skips_out.clear()
     saved = []
-    for mod_name, attr, value in _BH_KNOBS:
+    for mod_name, attr, value in knobs:
         if (mod_name, attr) in skip:
             continue
         try:
             mod = importlib.import_module(f"tt_bio.{mod_name}")
         except ImportError:
-            BH_KNOB_SKIPS.append(f"{mod_name}.{attr}:no-module")
+            if skips_out is not None:
+                skips_out.append(f"{mod_name}.{attr}:no-module")
             continue
         if not hasattr(mod, attr):
-            BH_KNOB_SKIPS.append(f"{mod_name}.{attr}:no-attr")
+            if skips_out is not None:
+                skips_out.append(f"{mod_name}.{attr}:no-attr")
             continue
         saved.append((mod, attr, getattr(mod, attr)))
         setattr(mod, attr, value)
@@ -2202,16 +2245,34 @@ def _bh_knob_scope():
             setattr(mod, attr, prev)
 
 
+@contextlib.contextmanager
+def _bh_knob_scope():
+    from tt_bio.tenstorrent import lever
+
+    skip = set() if lever("trimul_t2_psig") else {("trimul_tail", "T2_LN_FAST")}
+    with _apply_knob_scope(_BH_KNOBS, skip=skip, skips_out=BH_KNOB_SKIPS):
+        yield
+
+
+@contextlib.contextmanager
+def _wh_fast_knob_scope():
+    with _apply_knob_scope(_WH_FAST_KNOBS):
+        yield
+
+
 def fold_scope(fast: bool):
-    """The context ESMFold2 builds and folds in: `lever_scope(fold_levers(fast))` (+ `_bh_knob_scope` when
-    `ef2_bh_knobs` is armed)."""
+    """The context ESMFold2 builds and folds in: `lever_scope(fold_levers(fast))` (+ `_wh_fast_knob_scope` on
+    default Wormhole `--fast`, or `_bh_knob_scope` when `ef2_bh_knobs` is armed)."""
     from tt_bio import tenstorrent
 
     @contextlib.contextmanager
     def scope():
+        spec = os.environ.get("TT_BIO_LEVERS", "").strip()
         with contextlib.ExitStack() as stack:
             stack.enter_context(tenstorrent.lever_scope(fold_levers(fast)))
-            if tenstorrent.lever("ef2_bh_knobs"):
+            if is_wormhole() and fast and spec[:1] in ("", "+", "-"):
+                stack.enter_context(_wh_fast_knob_scope())
+            elif tenstorrent.lever("ef2_bh_knobs"):
                 stack.enter_context(_bh_knob_scope())
             yield
 

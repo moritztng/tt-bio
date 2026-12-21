@@ -1123,7 +1123,7 @@ def _t2_pace(kt, nt, x, g, moved, psig=0):
             aw if T2_WPACE is None else int(T2_WPACE))
 
 
-def _t2_ln_batch_on(kt, nt, Mb, gate, fold, moved, extra, stats, room, psig=0, batch=1):
+def _t2_ln_batch_on(kt, nt, Mb, gate, fold, moved, extra, stats, room, psig=0, batch=1, check_room=True):
     """Whether plain T2 uses stage-major batched LayerNorm across Mb rows (4-tile DST acquires, bit-exact)."""
     if gate or fold or moved is not None or extra or stats is not None:
         return False
@@ -1139,6 +1139,8 @@ def _t2_ln_batch_on(kt, nt, Mb, gate, fold, moved, extra, stats, room, psig=0, b
             return False
     elif kt > 4 and not ((kt, nt) == (8, 12) and _lever("trimul_ln_fused")):
         return False
+    if not check_room:
+        return True
     extra_tiles = (6 + 4 * kt) * (Mb - 1) + ((2 if psig == 1 else 1) * Mb * nt if psig else 0)
     return (_t2_tiles(kt, nt, Mb, gate, None, extra) + extra_tiles) * MG.tile_bytes(ttnn.bfloat16) <= room
 
@@ -1173,16 +1175,50 @@ T2_HIFI2_KEYS = {(8, 8), (8, 12), (10, 10), (14, 14), (16, 16)}
 T2_ROT_CM = False
 T2_LN_FAST = False
 T2_LOFI = False
+T2_LOFI_WH = False          # bench knob / lever t2_lofi: opt-in LoFi for T2 p GEMM on Wormhole
+T2_LN_NO_GB = 0             # bench knob / lever t2_ln_nogb: 1 = fold LN gamma into Wp on host (zero-bias LN)
+T2_RETILE_BATCH = 0         # bench knob / lever t2_retile_batch: 1 = batched retile_unit CB ops & 4-tile tilize
+T2_RT_ALIAS = 0             # bench knob: 1 = alias T2PK c_28 (64 bf16 tiles: rm 0..31, tz 32..63) onto c_16
+T2_DROP_VAR = 0             # bench knob: 1 = omit unused c_13 (cb_var) when ln_batch && (ln_fused & 1) && !stats
 T1_LN_FAST = False
 T1_LN_TMP1 = False
 T1_HIFI2 = False
 T1_LOFI = False
 
 
+def _t2_wh_z8_lever(name: str, resid, forced: int = 0) -> bool:
+    """Whether a Wormhole `trimul_t2pk` lever activates for residual `resid`.
+
+    Explicit bench knobs (`forced`) bypass the guard. On Wormhole, all three promoted levers
+    stay scoped to `bfloat8_b` residual `z` because `bf16 z` regressed under `t2_ln_nogb`
+    (+0.5688 ms in screen v2, state/rfn/WH-T2.md) and under `t2_retile_batch`+`t2_sbw4`
+    (+0.3321 ms in bf16_guard_check at 1000 MHz, 6.0577 -> 6.3898 ms).
+    """
+    if forced:
+        return True
+    if not _lever(name):
+        return False
+    return not _tt().is_wormhole() or resid.dtype == ttnn.bfloat8_b
+
+
+def t2_nogb_enabled(resid) -> bool:
+    """Whether `t2_ln_nogb` activates for residual `resid`."""
+    return _t2_wh_z8_lever("t2_ln_nogb", resid, T2_LN_NO_GB)
+
+
+def t2_host_weights(wp, ln_w):
+    """Fold LayerNorm gamma into T2's [K, N] projection weight Wp in float64 (zero-bias norm_out.bias)."""
+    g = ln_w.detach().double().reshape(-1, 1)
+    assert wp.shape[-2] == g.shape[0], (tuple(wp.shape), tuple(g.shape))
+    return (wp.detach().double() * g).float()
+
+
 def t2_mm_fid(kt, nt, gate):
     """The p GEMM's own fidelity when it is not the caller's, else None."""
     hifi2_allowed = _tt().hifi2_allowed
     lofi_allowed = _tt().lofi_allowed
+    if not gate and (T2_LOFI_WH or _lever("t2_lofi")):
+        return ttnn.MathFidelity.LoFi
     if (T2_LOFI or _lever("trimul_t2_lofi")) and not gate and lofi_allowed():
         return ttnn.MathFidelity.LoFi
     if T2_HIFI2 and not gate:
@@ -1329,14 +1365,14 @@ def _t2_shape_why(xs, xps, ln_w, ln_b, wp, g, resid, wg=None, res32=False):
     return None
 
 
-def _t2_tiles(kt, nt, Mb, gate=False, moved=None, extra=0, res32=False, grow=False):
+def _t2_tiles(kt, nt, Mb, gate=False, moved=None, extra=0, res32=False, grow=False, no_gb=False):
     """bf16-tile equivalents of T2's circular buffers per core (an fp32 tile counts 2). The GATE
     form adds Wg and the double-buffered xb rows, and computes g single-buffered. `moved` = (Cp, P):
     T2m assembles one x row at a time (Kt tiles instead of 2 Mb Kt), plus the gather's two-tile
     input (two rows of Kt - Cp tiles with `grow`), the Cp prev tiles and the stage, (Kt - Cp) * 32 channel
     parts of 2048 / P bytes."""
     blk = Mb * nt
-    bf16 = 2 * Mb * kt + kt * nt + 2 * blk + Mb * kt + blk + 2 * blk + 2 * blk + 2 * kt + 1
+    bf16 = 2 * Mb * kt + kt * nt + 2 * blk + Mb * kt + blk + 2 * blk + 2 * blk + (0 if no_gb else 2 * kt) + 1
     if gate:
         bf16 += kt * nt + 2 * Mb * kt - blk
     if moved is not None:
@@ -1361,11 +1397,12 @@ def _t2_stats_tiles(kt, nt, Mb):
 
 
 def _build_t2(x, ln_w, ln_b, wp, g, resid, grid, ckc, block, eps, wg=None, moved=None, ex=None, fold=False, rot=False,
-              copy=None, stats=None, ln_batch=False, pace=(0, 0, 0), retile=None, retile_in=None, ln_fused=0, ln_blk=1):
+              copy=None, stats=None, ln_batch=False, pace=(0, 0, 0), retile=None, retile_in=None, ln_fused=0, ln_blk=1,
+              no_gb=False, retile_batch=False, rt_alias=False, drop_var=False):
     """T2's program. `wg`: the GATE form. `moved` (T2m, and T2CM with c_off 0): see `fused_tail_ln`.
     `retile` (T2PK): the channel-major x the reader reads and compute re-tiles; `x` gives the moved shape and format.
     `ex` (moved only) = (bp, bg, mask, out), see `fused_tail_ln_cm`. `fold`: T2_FOLD, `wp` and `ln_b`
-    already Wc and the bias tiles."""
+    already Wc and the bias tiles. `no_gb`: `wp` already has zero-bias LN gamma folded in float64."""
     import struct
     EXTRA = _extra_bits(ex)
     assert moved is not None or not EXTRA, "EXTRA is the moved reader's and writer's"
@@ -1375,7 +1412,10 @@ def _build_t2(x, ln_w, ln_b, wp, g, resid, grid, ckc, block, eps, wg=None, moved
     gate = wg is not None
     res32 = copy is not None
     assert not (res32 and (moved is not None or fold)), "T2_RES32 is the plain or GATE form"
+    no_gb = bool(no_gb) and not (gate or fold or moved is not None or res32 or EXTRA)
     defines = ([("T2_RES32", "1")] if res32 else []) + ([("T2STATS", "1")] if stats is not None else [])
+    if no_gb:
+        defines.append(("T2_LN_NO_GB", "1"))
     is_wormhole = _tt().is_wormhole
     if RES_RNE and not is_wormhole() and not (gate or res32 or fold or EXTRA) and resid.dtype == ttnn.bfloat16:
         defines.append(("T2_RNE", "1"))
@@ -1400,6 +1440,10 @@ def _build_t2(x, ln_w, ln_b, wp, g, resid, grid, ckc, block, eps, wg=None, moved
         xpace = 0
         St = int(retile.shape[2]) // TILE
         defines.append(("T2_RETILE", str(St)))
+        if retile_batch:
+            defines.append(("T2_RETILE_BATCH", "1"))
+        if rt_alias:
+            defines.append(("T2_RT_ALIAS", "1"))
     if xpace:
         defines.append(("T2_XPACE", str(int(xpace))))
     if gpace:
@@ -1459,6 +1503,8 @@ def _build_t2(x, ln_w, ln_b, wp, g, resid, grid, ckc, block, eps, wg=None, moved
     src = ttnn.KernelDescriptor.SourceType.FILE_PATH
     d = KERNEL_DIR.parent / "trimul_tail_res"
     ln_fused = int(ln_fused) if (ln_fused and not gate and not fold and moved is None and not EXTRA and stats is None) else 0
+    if no_gb:
+        ln_fused &= ~2
     ln_batch = bool((ln_batch or ln_fused) and (Mb > 1 or ln_fused) and not gate and not fold and moved is None and not EXTRA and stats is None)
     if ln_fused:
         defines = defines + [("T2_LN_FUSED", str(ln_fused)), ("T2_LN_EPS", f"0x{eps_bits:08x}u")]
@@ -1524,18 +1570,36 @@ def _build_t2(x, ln_w, ln_b, wp, g, resid, grid, ckc, block, eps, wg=None, moved
     f32 = ttnn.float32
     ln_s = Mb if ln_batch else 1
     ln_k = Mb * kt if ln_batch else (max(kt, nt) if stats is not None else kt)
+    tmp_k = Mb if (no_gb and ln_batch and (ln_fused & 1) and stats is None) else ln_k
+    rt_alias = bool(rt_alias) and retile is not None and not fold and not gate and moved is None
+    drop_var = bool(drop_var) and ln_batch and bool(ln_fused & 1) and stats is None and not fold and not gate and moved is None and not EXTRA
     x_tiles = kt if moved is not None else (TILE * kt if retile is not None else 2 * Mb * kt)
+    b16 = MG.tile_bytes(ttnn.bfloat16)
     cbs = [_cb_fmt(0, core_grid, x_tiles, ttnn.bfloat16 if moved is not None else x.dtype),
            _cb(1, core_grid, (1 + gate) * kt * nt),
            _cb_fmt(2, core_grid, 2 * blk, f32 if res32 else resid.dtype), _cb(3, core_grid, Mb * kt),
            _cb(4, core_grid, blk),
            _cb_fmt(5, core_grid, (2 - gate) * blk, ttnn.bfloat16 if gate and moved is not None else g.dtype),
-           _cb_fmt(7, core_grid, 2 * blk, f32 if res32 else resid.dtype),
-           _cb(8, core_grid, kt), _cb(9, core_grid, kt), _cb(10, core_grid, 1),
-           _cb_fmt(11, core_grid, 1, f32), _cb_fmt(12, core_grid, ln_s, f32),
-           _cb_fmt(13, core_grid, ln_s, f32), _cb_fmt(14, core_grid, Mb if (fold or ln_batch) else 1, f32),
-           _cb_fmt(16, core_grid, ln_k, f32),
-           _cb_fmt(17, core_grid, ln_k, f32)]
+           _cb_fmt(7, core_grid, 2 * blk, f32 if res32 else resid.dtype)]
+    if not no_gb:
+        cbs += [_cb(8, core_grid, kt), _cb(9, core_grid, kt)]
+    cbs += [_cb(10, core_grid, 1),
+            _cb_fmt(11, core_grid, 1, f32), _cb_fmt(12, core_grid, ln_s, f32)]
+    if not drop_var:
+        cbs.append(_cb_fmt(13, core_grid, ln_s, f32))
+    cbs.append(_cb_fmt(14, core_grid, Mb if (fold or ln_batch) else 1, f32))
+    if rt_alias:
+        f32_b = MG.tile_bytes(f32)
+        cbs.append(ttnn.CBDescriptor(
+            total_size=max(ln_k * f32_b, 2 * TILE * b16),
+            core_ranges=core_grid,
+            format_descriptors=[
+                ttnn.CBFormatDescriptor(buffer_index=16, data_format=f32, page_size=f32_b),
+                ttnn.CBFormatDescriptor(buffer_index=28, data_format=ttnn.bfloat16, page_size=b16),
+            ]))
+    else:
+        cbs.append(_cb_fmt(16, core_grid, ln_k, f32))
+    cbs.append(_cb_fmt(17, core_grid, tmp_k, f32))
     if psig:
         cbs.append(_cb_fmt(26, core_grid, blk, ttnn.bfloat16 if psig == 2 else f32))
     if stats is not None:
@@ -1555,7 +1619,9 @@ def _build_t2(x, ln_w, ln_b, wp, g, resid, grid, ckc, block, eps, wg=None, moved
         cbs.append(ttnn.CBDescriptor(total_size=(2 if stage_dbl else 1) * stage, core_ranges=core_grid, format_descriptors=[fmt]))
     if retile is not None:
         rin = T2PK_IN if retile_in is None else retile_in
-        cbs += [_cb_fmt(15, core_grid, TILE * rin, retile.dtype), _cb(28, core_grid, TILE), _cb(29, core_grid, TILE)]
+        cbs.append(_cb_fmt(15, core_grid, TILE * rin, retile.dtype))
+        if not rt_alias:
+            cbs += [_cb(28, core_grid, TILE), _cb(29, core_grid, TILE)]
     nbias = (EXTRA & 1) + (EXTRA >> 1 & 1)
     if nbias:
         cbs.append(_cb(19, core_grid, nbias * nt))
@@ -1636,7 +1702,7 @@ def _cb_room(TT):
 
 
 def fused_tail_ln(x, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None, moved=None, copy=None,
-                  stream16=False, stats=None, xcm=None):
+                  stream16=False, stats=None, xcm=None, no_gb=False):
     """`resid += (layer_norm(x; ln_w, ln_b, eps) @ wp) * sigmoid(g)` in one kernel (with `wg`:
     `* sigmoid(g @ wg)`, g the trimul's input norm), `resid`
     written in place and returned (the caller's `_add_input` then sees `u is x`). None when T2 is
@@ -1681,6 +1747,10 @@ def fused_tail_ln(x, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None, mov
             return None
     retile = None
     retile_in = T2PK_IN
+    retile_batch = _t2_wh_z8_lever("t2_retile_batch", resid, T2_RETILE_BATCH)
+    rt_alias = bool(T2_RT_ALIAS or _lever("t2_rt_alias"))
+    drop_var = bool(T2_DROP_VAR or _lever("t2_rt_alias"))
+    no_gb = bool(no_gb) and wg is None and moved is None and copy is None
     psig = _t2_psig(wg is not None, False, copy is not None, 0)
     if xcm is not None:
         why = t2pk_eligible(xcm, x, kt, 1, wg, moved, copy)
@@ -1702,15 +1772,20 @@ def fused_tail_ln(x, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None, mov
                 return None
         all_dram = (g.memory_config() == ttnn.DRAM_MEMORY_CONFIG and resid.memory_config() == ttnn.DRAM_MEMORY_CONFIG)
         pk_limit = int(0.91 * TT._l1_bank_bytes()) if all_dram else _cb_room(TT)
-        mbs = (T2PK_MB,) if T2PK_MB is not None else ((block[0],) if block[0] >= 2 else ())
-        ins = (T2PK_IN,) if T2PK_IN == 1 else (T2PK_IN, 1)
+        if T2PK_MB is not None:
+            mbs = (T2PK_MB,)
+        elif _lever("t2_pk_mb4") and block[0] < 4:
+            mbs = (4, block[0]) if block[0] >= 2 else (4,)
+        else:
+            mbs = (block[0],) if block[0] >= 2 else ()
+        ins = (1,) if (T2PK_IN == 1 or _lever("t2_pk_in1")) else (T2PK_IN, 1)
         picked = None
         for mb in mbs:
             if TILE % mb or (mb * nt) % 4:
                 continue
             for rin in ins:
                 cb_b = _t2pk_cb_bytes(kt, nt, mb, x.dtype, g.dtype, resid.dtype, psig=psig, ln_batch=False,
-                                      stats=stats is not None, pk_in=rin)
+                                      stats=stats is not None, pk_in=rin, no_gb=no_gb, rt_alias=rt_alias)
                 if cb_b <= pk_limit:
                     picked = (mb, rin, cb_b)
                     break
@@ -1728,7 +1803,7 @@ def fused_tail_ln(x, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None, mov
     else:
         room = _cb_room(TT)
         tiles = (_t2_tiles(kt, nt, block[0], wg is not None, (moved[1] // TILE, P)) if moved is not None
-                 else _t2_tiles(kt, nt, block[0], wg is not None, res32=copy is not None))
+                 else _t2_tiles(kt, nt, block[0], wg is not None, res32=copy is not None, no_gb=no_gb))
         if tiles * MG.tile_bytes(ttnn.bfloat16) > room:
             T2_STATS[1] += 1
             k = ("t2:l1", "x".join(str(int(d)) for d in x.padded_shape))
@@ -1745,21 +1820,38 @@ def fused_tail_ln(x, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None, mov
     psig = _t2_psig(wg is not None, fold, copy is not None, 0)
     batch = int(x.padded_shape[0]) if len(x.padded_shape) == 4 else 1
     if retile is not None:
-        ln_batch = _t2_ln_batch_on(kt, nt, block[0], wg is not None, fold, moved, 0, stats, pk_limit, psig=psig, batch=batch)
+        # T2PK checks exact CB bytes via _t2pk_cb_bytes below (accounting for bfp8, no_gb, rt_alias, drop_var);
+        # skip _t2_ln_batch_on's conservative bf16 non-retile estimate when those opt-ins are active so Mb=4
+        # does not silently fall back to ln_batch=False.
+        exact_pk_room = bool(no_gb or rt_alias or drop_var)
+        ln_batch = _t2_ln_batch_on(kt, nt, block[0], wg is not None, fold, moved, 0, stats, pk_limit,
+                                   psig=psig, batch=batch, check_room=not exact_pk_room)
+        ln_fused_cand = _t2_ln_fused(ln_batch, retile, wg is not None, fold, moved, 0, stats)
+        if no_gb:
+            ln_fused_cand &= ~2
         if ln_batch and _t2pk_cb_bytes(kt, nt, block[0], x.dtype, g.dtype, resid.dtype, psig=psig, ln_batch=True,
-                                       stats=stats is not None, pk_in=retile_in) > pk_limit:
+                                       stats=stats is not None, pk_in=retile_in, no_gb=no_gb,
+                                       ln_fused=ln_fused_cand, rt_alias=rt_alias, drop_var=drop_var) > pk_limit:
             if retile_in > 1 and _t2pk_cb_bytes(kt, nt, block[0], x.dtype, g.dtype, resid.dtype, psig=psig,
-                                                ln_batch=True, stats=stats is not None, pk_in=1) <= pk_limit:
+                                                ln_batch=True, stats=stats is not None, pk_in=1, no_gb=no_gb,
+                                                ln_fused=ln_fused_cand, rt_alias=rt_alias, drop_var=drop_var) <= pk_limit:
                 retile_in = 1
             else:
                 ln_batch = False
     else:
         ln_batch = _t2_ln_batch_on(kt, nt, block[0], wg is not None, fold, moved, 0, stats, room, psig=psig, batch=batch)
     ln_fused = _t2_ln_fused(ln_batch, retile, wg is not None, fold, moved, 0, stats)
+    if no_gb:
+        ln_fused &= ~2
+    rt_alias = bool(rt_alias) and retile is not None and not fold and wg is None and moved is None
+    drop_var = bool(drop_var) and ln_batch and bool(ln_fused & 1) and stats is None and not fold and wg is None and moved is None
     sbw = (int(T2_SBW) if T2_SBW is not None
-           else (4 if (kt, nt) == (8, 12) and nt % 4 == 0
-                 and ((TT.is_wormhole() and ln_batch and not ln_fused)
-                      or (not TT.is_wormhole() and TT.lever("trimul_ln_fused"))) else None))
+           else (4 if (kt, nt) in ((8, 12), (8, 8)) and nt % 4 == 0
+                 and (((kt, nt) == (8, 12)
+                       and (_t2_wh_z8_lever("t2_sbw4", resid)
+                            or (TT.is_wormhole() and ln_batch and not ln_fused)
+                            or (not TT.is_wormhole() and TT.lever("trimul_ln_fused"))))
+                      or ((kt, nt) == (8, 8) and _lever("t2_sbw4"))) else None))
     if sbw is not None and 1 <= sbw <= 4 and nt % sbw == 0:
         block = (*block[:4], sbw)
     ln_blk = _t2_ln_blk()
@@ -1771,14 +1863,15 @@ def fused_tail_ln(x, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None, mov
            T2_DMABL, T2_GROW, T2_S1K, T2_SBIG, T2_SSTR, _t2_zw(kt, nt, x), tuple(block),
            None if moved is None else (spec(moved[0]), moved[1], P), fold, copy is not None,
            _t2_mcast(kt, nt, wg is not None, 0, grid, _rows(x)), t2_mm_fid(kt, nt, wg is not None), stats is not None,
-           None if xcm is None else (spec(xcm), retile_in),
-           bool(T2_LN_FAST), bool(T2_WOVERLAP), bool(T2_STAGE_DBL), int(T2_RD_GZ))
+           None if xcm is None else (spec(xcm), retile_in, retile_batch, rt_alias),
+           bool(no_gb), bool(drop_var), bool(T2_LN_FAST), bool(T2_WOVERLAP), bool(T2_STAGE_DBL), int(T2_RD_GZ))
     entry = _CACHE.get(key)
     if entry is None:
         entry = _CACHE[key] = _build_t2(x, ln_w, ln_b, wp, g, resid, grid, ckc, block, eps, wg,
                                         None if moved is None else (moved[0], moved[1], P), fold=fold, copy=copy,
                                         stats=stats, ln_batch=ln_batch, pace=pace, retile=xcm, retile_in=retile_in,
-                                        ln_fused=ln_fused, ln_blk=ln_blk)
+                                        ln_fused=ln_fused, ln_blk=ln_blk, no_gb=no_gb,
+                                        retile_batch=retile_batch, rt_alias=rt_alias, drop_var=drop_var)
     wg_ = wg if wg is not None else wp
     dev = x.device()
     if moved is None:
@@ -1827,7 +1920,8 @@ T2PK_MB = None
 T2_SBW = None
 
 
-def _t2pk_cb_bytes(kt, nt, Mb, xdt, gdt, zdt, psig=0, ln_batch=False, stats=False, pk_in=None):
+def _t2pk_cb_bytes(kt, nt, Mb, xdt, gdt, zdt, psig=0, ln_batch=False, stats=False, pk_in=None, no_gb=False,
+                   ln_fused=0, rt_alias=False, drop_var=False):
     """Exact CB bytes per core for T2PK (plain stream16 form with T2_RETILE)."""
     pk_in = T2PK_IN if pk_in is None else pk_in
     b16, f32 = MG.tile_bytes(ttnn.bfloat16), MG.tile_bytes(ttnn.float32)
@@ -1835,9 +1929,13 @@ def _t2pk_cb_bytes(kt, nt, Mb, xdt, gdt, zdt, psig=0, ln_batch=False, stats=Fals
     blk = Mb * nt
     ln_s = Mb if ln_batch else 1
     ln_k = Mb * kt if ln_batch else (max(kt, nt) if stats else kt)
+    tmp_k = Mb if (no_gb and ln_batch and (int(ln_fused) & 1) and not stats) else ln_k
+    gb_tiles = 0 if no_gb else 2 * kt
+    var_tiles = 0 if (drop_var and ln_batch and (int(ln_fused) & 1) and not stats) else ln_s
+    xc_rt_bytes = max(ln_k * f32, 2 * TILE * b16) if rt_alias else (ln_k * f32 + 2 * TILE * b16)
     tot = (TILE * kt * xb + kt * nt * b16 + 2 * blk * zb + Mb * kt * b16 + blk * b16
-           + 2 * blk * gb + 2 * blk * zb + (2 * kt + 1) * b16
-           + (1 + 3 * ln_s + 2 * ln_k) * f32 + TILE * pk_in * xb + 2 * TILE * b16)
+           + 2 * blk * gb + 2 * blk * zb + (gb_tiles + 1) * b16
+           + (1 + 2 * ln_s + var_tiles + tmp_k) * f32 + xc_rt_bytes + TILE * pk_in * xb)
     if psig:
         tot += blk * (b16 if psig == 2 else f32)
     if stats:
@@ -1871,7 +1969,7 @@ def t2pk_eligible(xcm, x, kt, Mb, wg, moved, copy):
     return None
 
 
-def t2pk_preflight(xcm, x, kt, nt, grid, g, resid, wg=None, moved=None, copy=None, record=False):
+def t2pk_preflight(xcm, x, kt, nt, grid, g, resid, wg=None, moved=None, copy=None, record=False, no_gb=False):
     """Pure-host T2PK fit check (no get_memory_view pipeline drain): None when T2PK can serve on `grid`,
     else the decline reason. Called before deferring `permute_back_pk` so shapes that decline on balance
     (352 b1) or L1 (512 b1) run `permute_back_pk` immediately without a failed T2PK attempt."""
@@ -1886,14 +1984,20 @@ def t2pk_preflight(xcm, x, kt, nt, grid, g, resid, wg=None, moved=None, copy=Non
     if why is None:
         TT = _tt()
         block = _t2_block(kt, nt)
-        mbs = (T2PK_MB,) if T2PK_MB is not None else ((block[0],) if (block is not None and block[0] >= 2) else ())
-        ins = (T2PK_IN,) if T2PK_IN == 1 else (T2PK_IN, 1)
+        if T2PK_MB is not None:
+            mbs = (T2PK_MB,)
+        elif _lever("t2_pk_mb4") and block is not None and block[0] < 4:
+            mbs = (4, block[0]) if block[0] >= 2 else (4,)
+        else:
+            mbs = (block[0],) if (block is not None and block[0] >= 2) else ()
+        ins = (1,) if (T2PK_IN == 1 or _lever("t2_pk_in1")) else (T2PK_IN, 1)
         psig = _t2_psig(wg is not None, False, copy is not None, 0)
         all_dram = (g.memory_config() == ttnn.DRAM_MEMORY_CONFIG and resid.memory_config() == ttnn.DRAM_MEMORY_CONFIG)
         cap = int((0.91 if all_dram else 0.85) * TT._l1_bank_bytes())
         if not any(TILE % mb == 0 and (mb * nt) % 4 == 0
                    and _t2pk_cb_bytes(kt, nt, mb, x.dtype, g.dtype, resid.dtype,
-                                      psig=psig, ln_batch=False, stats=False, pk_in=rin) <= cap
+                                      psig=psig, ln_batch=False, stats=False, pk_in=rin, no_gb=no_gb,
+                                      rt_alias=bool(T2_RT_ALIAS or _lever("t2_rt_alias"))) <= cap
                    for mb in mbs for rin in ins):
             why = "l1"
     if why is not None and record:
@@ -2350,7 +2454,7 @@ T1_C256 = 0                       # bench knob: the c_z 256 / 384 plans without 
 # its writer, not the FPU: at 512 tokens on a p300c chip, 1350 MHz, NB 2 / 4 / 8 / 16 read 3.59 / 3.32 / 3.07 / 3.32 ms
 # a call, 384 tokens 2.27 -> 1.97, 256 1.37 -> 1.24. Where the tiles land does not depend on NB, so a, b and g_out are
 # bit-identical at every key; at the other models' keys NB 8 measured within noise of NB 2 (state/rfd4/bets/t1k.md).
-T1_NB = {(12, 16, 12): 8}
+T1_NB = {(12, 16, 12): 8, (16, 32, 16): 8}
 # Plans with channel groups normalise z once: the first launch stores xn (bf16, z's layout) beside its outputs
 # and the later launches read it instead of re-running the layer_norm. The matmuls read the same bf16 tiles,
 # so a, b and g_out are bit-identical. At OpenDDE's c_z 384 (3 launches) the layer_norm was 4.67 of T1's 16.18 ms
@@ -2804,7 +2908,8 @@ def _t1_ln_fused(B, stats, ln1=0):
 
 def _build_t1(x, ln_w, ln_b, wpT, wgT, wgo, outs, grid, ckc, mask, eps, il, nb, b8=False, group=0, ln1=0, xn=None,
               split=False, mcast=False, fg=False, pair=False, launch=None, stats=None, gm=False, opts=None,
-              no_gb=0, xn8=False, b8b=False, wstream=False, wpair=0, pair4=None):
+              no_gb=0, xn8=False, b8b=False, wstream=False, wpair=0, pair4=None,
+              zpipe=None, gout_fl=None):
     """The program of channel group `group` of the T1_PLANS entry for this call, `il` row tiles per item.
     `ln1` (T1_LN1): 1 the launch also writes xn into `xn`, 2 it reads xn as `x` and runs no layer_norm.
     `launch`: this launch's (Q0, QN, N0, NG) from t1_layout, else t1_group's for `group`.
@@ -2911,10 +3016,12 @@ def _build_t1(x, ln_w, ln_b, wpT, wgT, wgo, outs, grid, ckc, mask, eps, il, nb, 
             abl.append(("T1_WPAIR_TRID", str(int(T1_WPAIR_TRID))))
         if use_pair4:
             abl.append(("T1_PAIR4", "1"))
-    if T1_ZPIPE and opt_gwr and split and not (ln1 == 2) and (int(T1_ZPIPE) != 2 or qn >= 4):
-        abl.append(("T1_ZPIPE", str(int(T1_ZPIPE))))
-    if T1_GOUT_FL:
-        abl.append(("T1_GOUT_FL", str(int(T1_GOUT_FL))))
+    eff_zpipe = int(T1_ZPIPE) if zpipe is None else int(zpipe)
+    eff_gout_fl = int(T1_GOUT_FL) if gout_fl is None else int(gout_fl)
+    if eff_zpipe and opt_gwr and split and not (ln1 == 2) and (eff_zpipe != 2 or qn >= 4):
+        abl.append(("T1_ZPIPE", str(eff_zpipe)))
+    if eff_gout_fl:
+        abl.append(("T1_GOUT_FL", str(eff_gout_fl)))
     sp_sig = _sigpoly(True, allow_lut2z=True)
     if _t1_psig() or (fg and sp_sig and not RNE & 2):
         abl.append(("T1_PSIG", "1"))
@@ -3037,16 +3144,22 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
                bool(T1_H_OUTER), int(T1_GATH_WR), int(T1_FGD), int(T1_ZPRE))
     planned = False
     b8b = False
+    eff_zpipe, eff_gout_fl = int(T1_ZPIPE), int(T1_GOUT_FL)
     if bh_fg:
         cand_sp = bool(sp or _t1_knob(T1_SPLIT, pkey, 0))
         if sp_sig == 4:
             fg_cands = [(min(il, T1_ROWS) if T1_ROWS else 16, 4, 2, 1, 1),
                         (min(il, T1_ROWS) if T1_ROWS else 8, 4, 2, 2, 0)]
             dram_il, dram_fgd, dram_zpre, dram_zil = (min(il, T1_ROWS) if T1_ROWS else (8 if S <= 256 else 16), 2, 1, 1)
+            fg_lnb = True
         else:
+            # Bit-exact pipeline schedule for poly6 bh_fg (bzx-last-25ms): overlap z-reads behind write gathers
+            # (T1_ZPIPE=2), double-buffer g_out trid=2 one_packet writes (T1_GOUT_FL=3), and use ln_batch=2
+            # (saves 127 KB L1/core at zero perf cost).
             fg_cands = [(min(il, T1_ROWS) if T1_ROWS else 8, 4, 4, 2, 0),
                         (min(il, T1_ROWS) if T1_ROWS else 8, 4, 2, 2, 0)]
             dram_il, dram_fgd, dram_zpre, dram_zil = (min(il, T1_ROWS) if T1_ROWS else 8, 4, 2, 0)
+            fg_lnb = 2
         cb_mask = "gather" if mask is not None else False
         if T1_L1_OUTPUT == "auto" and (B, S) == (1, 512) and cand_sp:
             _free_l1 = _tq()._free_l1
@@ -3054,20 +3167,25 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
             for cand_il, cand_nb, cand_fgd, cand_zpre, cand_zil in fg_cands:
                 cand_grid = t1_grid(base_grid, B * (S // TILE) ** 2 * (32 // cand_il))
                 cb = t1_cb_bytes(*pkey, cb_mask, nb=cand_nb, split=True, il=cand_il, fg=True,
-                                 ln_batch=True, fgd=cand_fgd, zpre=cand_zpre)
+                                 ln_batch=fg_lnb, fgd=cand_fgd, zpre=cand_zpre)
                 share = -(-(C * S * S // 1024) // (cand_grid[0] * cand_grid[1])) * BF16_TILE
                 if cb + share <= free:
                     l1_out, il, grid, nb, split = "a", cand_il, cand_grid, cand_nb, True
                     b8, fg, gm = False, True, (mask is not None)
-                    t1_opts = (True, True, False, 4, False, 1, True, cand_zil, True, True, cand_fgd, cand_zpre)
+                    t1_opts = (fg_lnb, True, False, 4, False, 1, True, cand_zil, True, True, cand_fgd, cand_zpre)
                     planned = True
                     break
         if not planned and cand_sp:
             il = dram_il
             grid = t1_grid(base_grid, B * (S // TILE) ** 2 * (32 // il))
             l1_out, nb, split, b8, fg, gm = "", 4, True, False, True, (mask is not None)
-            t1_opts = (True, True, False, 4, False, 1, True, dram_zil, True, True, dram_fgd, dram_zpre)
+            t1_opts = (fg_lnb, True, False, 4, False, 1, True, dram_zil, True, True, dram_fgd, dram_zpre)
             planned = True
+        if planned and sp_sig == 2:
+            if not eff_zpipe and il >= 8:
+                eff_zpipe = 2
+            if not eff_gout_fl and il % 2 == 0:
+                eff_gout_fl = 3
     if not planned and auto_l1:
         _free_l1 = _tq()._free_l1
         cand_sp = bool(sp or _t1_knob(T1_SPLIT, pkey, 0))
@@ -3186,7 +3304,7 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
            b8, b8b, il, w8, split, mcast, g8, gm, fg,
            _t1_ln_blk(), _t1_ln_fused(B, stats, 0), bool(T1_LN_HIFI4), bool(T1_LN_FAST), bool(T1_HIFI2), bool(T1_LOFI), no_gb, xn8,
            pair, stats is not None, T1_STATS_RND, wstream, want_wpair,
-           int(T1_WPAIR_OP), int(want_pair4), int(want_gwrp4), int(T1_ZPIPE), int(T1_GOUT_FL),
+           int(T1_WPAIR_OP), int(want_pair4), int(want_gwrp4), eff_zpipe, eff_gout_fl,
            int(T1_WPAIR_TRID), T1_PROF is not None)
     lay = [(0, pkey[1], 0, pkey[2])] if wstream else t1_layout(
         pkey, w8, not pair and (T1_LNPASS or _lever("trimul_t1_lnpass")), il, mask is not None, nb,
@@ -3241,7 +3359,7 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
             entry = _CACHE[launch_key] = _build_t1(
                 x, ln_w, ln_b, wpT, wgT, wgo, outs, grid, ckc, mask, eps, il, nb, b8, g, ln1, xn,
                 split, mcast, fg, pair, lay[g], row_stats, gm, opts=opts_g, no_gb=no_gb, xn8=xn8, b8b=b8b,
-                wstream=wstream, wpair=wp_g, pair4=p4_g)
+                wstream=wstream, wpair=wp_g, pair4=p4_g, zpipe=eff_zpipe, gout_fl=eff_gout_fl)
         src = xn if ln1 == 2 else x
         r_addrs = (src.buffer_address(), wpT.buffer_address(), wgT.buffer_address(),
                    wgo.buffer_address(), ln_w.buffer_address(), ln_b.buffer_address(),

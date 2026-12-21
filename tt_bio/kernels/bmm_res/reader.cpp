@@ -158,19 +158,39 @@ void kernel_main() {
             cb_push_back(cb_a, a_tiles);
         }
 #else
-        for (uint32_t ri = 0; ri < rc; ++ri) {
-            const uint32_t r = row_at(ri);
-            for (uint32_t k0 = 0; k0 < KT; k0 += AG) {
-                const uint32_t g = KT - k0 < AG ? KT - k0 : AG;
-                cb_reserve_back(cb_a, AG);
-                uint32_t w = get_write_ptr(cb_a);
-#ifndef BRES_NO_A  // time attribution only (af2_trimul_bmm_sweep --abl)
-                for (uint32_t k = k0; k < k0 + g; ++k, w += ta) {
-                    noc_async_read_page(c * MT * KT + (TA ? k * MT + r : r * KT + k), sa, w);
+#if defined(BRES_TA_RB) && (BRES_TA_RB > 1) && defined(BRES_TA_RINNER)
+        if constexpr (TA) {
+            for (uint32_t ri0 = 0; ri0 < rc; ri0 += BRES_TA_RB) {
+                const uint32_t nr = (rc - ri0 < BRES_TA_RB) ? (rc - ri0) : BRES_TA_RB;
+                cb_reserve_back(cb_a, BRES_TA_RB * KT);
+                const uint32_t w0 = get_write_ptr(cb_a);
+#ifndef BRES_NO_A
+                for (uint32_t k = 0; k < KT; ++k) {
+                    for (uint32_t dr = 0; dr < nr; ++dr) {
+                        noc_async_read_page(c * MT * KT + k * MT + row_at(ri0 + dr), sa, w0 + (dr * KT + k) * ta);
+                    }
                 }
 #endif
                 noc_async_read_barrier();
-                cb_push_back(cb_a, AG);  // a whole slot even when g < AG (compute's SLOT)
+                cb_push_back(cb_a, BRES_TA_RB * KT);
+            }
+        } else
+#endif
+        {
+            for (uint32_t ri = 0; ri < rc; ++ri) {
+                const uint32_t r = row_at(ri);
+                for (uint32_t k0 = 0; k0 < KT; k0 += AG) {
+                    const uint32_t g = KT - k0 < AG ? KT - k0 : AG;
+                    cb_reserve_back(cb_a, AG);
+                    uint32_t w = get_write_ptr(cb_a);
+#ifndef BRES_NO_A  // time attribution only (af2_trimul_bmm_sweep --abl)
+                    for (uint32_t k = k0; k < k0 + g; ++k, w += ta) {
+                        noc_async_read_page(c * MT * KT + (TA ? k * MT + r : r * KT + k), sa, w);
+                    }
+#endif
+                    noc_async_read_barrier();
+                    cb_push_back(cb_a, AG);  // a whole slot even when g < AG (compute's SLOT)
+                }
             }
         }
 #endif

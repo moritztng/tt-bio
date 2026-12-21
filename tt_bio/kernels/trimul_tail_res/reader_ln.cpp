@@ -19,6 +19,9 @@
 #ifndef T2STATS
 #define T2STATS 0
 #endif
+#ifndef T2_LN_NO_GB
+#define T2_LN_NO_GB 0
+#endif
 
 void kernel_main() {
     constexpr uint32_t Kt = get_compile_time_arg_val(0);
@@ -59,7 +62,9 @@ void kernel_main() {
     constexpr uint32_t eps_cb = tt::CBIndex::c_11;
     const uint32_t tb = get_tile_size(in0_cb);                  // bf16 x, or bfp8 x (RFD4's pair_x8t)
     const uint32_t tw = get_tile_size(in1_cb);                  // the weights' own pages, whatever x is
+#if !T2_LN_NO_GB
     const uint32_t tv = get_tile_size(gamma_cb);
+#endif
     const uint32_t tg = get_tile_size(g_cb);                    // bf16, or bfp8 g_out (trimul_b8in)
     const uint32_t tz = get_tile_size(z_cb);                    // bf16 z, or float32 under T2_RES32
 
@@ -75,8 +80,10 @@ void kernel_main() {
         cb_push_back(eps_cb, 1);
     }
     cb_reserve_back(in1_cb, (1 + GATE) * Kt * Nt);
+#if !T2_LN_NO_GB
     cb_reserve_back(gamma_cb, Kt);
     cb_reserve_back(beta_cb, Kt);
+#endif
     // T2MCAST (trimul_tail.T2_MCAST, not GATE): core 0 reads Wp, gamma, beta and multicasts them
     // (common/weight_mcast.hpp, common args 7..; per-core arg 2 marks the sender).
     static_assert(!T2MCAST || !GATE, "T2MCAST multicasts Wp alone");
@@ -87,12 +94,14 @@ void kernel_main() {
         if constexpr (GATE) {
             for (uint32_t t = 0; t < Kt * Nt; ++t, w += tw) noc_async_read_page(t, wg, w);
         }
+#if !T2_LN_NO_GB
         w = get_write_ptr(gamma_cb);
         for (uint32_t t = 0; t < Kt; ++t, w += tv) noc_async_read_page(t, gm, w);
         w = get_write_ptr(beta_cb);
         for (uint32_t t = 0; t < Kt; ++t, w += tv) noc_async_read_page(t, bt, w);
+#endif
         noc_async_read_barrier();
-#if defined(T2_LN_FUSED) && (T2_LN_FUSED & 2)
+#if !T2_LN_NO_GB && defined(T2_LN_FUSED) && (T2_LN_FUSED & 2)
         // Replicate row 0 of each bf16 gamma / beta tile across all 32 rows once so compute's
         // fused in-DEST Phase 4 applies * gamma + beta with BroadcastType::NONE (DEST_TO_SRCB).
         auto bcast_row0_bf16 = [](uint32_t base_addr, uint32_t ntiles) {
@@ -118,16 +127,24 @@ void kernel_main() {
     }
     if constexpr (T2MCAST) {
         if (sender) {
+#if T2_LN_NO_GB
+            const uint32_t addr[] = {get_write_ptr(in1_cb)};
+            const uint32_t bytes[] = {Kt * Nt * tw};
+            weight_mcast::send<7>(addr, bytes, 1);
+#else
             const uint32_t addr[] = {get_write_ptr(in1_cb), get_write_ptr(gamma_cb), get_write_ptr(beta_cb)};
             const uint32_t bytes[] = {Kt * Nt * tw, Kt * tv, Kt * tv};
             weight_mcast::send<7>(addr, bytes, 3);
+#endif
         } else {
             weight_mcast::receive<7>();
         }
     }
     cb_push_back(in1_cb, (1 + GATE) * Kt * Nt);
+#if !T2_LN_NO_GB
     cb_push_back(gamma_cb, Kt);
     cb_push_back(beta_cb, Kt);
+#endif
 
 #ifdef T2_RETILE
     // T2_RETILE (= St, compute_ln.cpp): x is the einsum's channel-major [B, Kt * 32, N, N] and m0 the first unit
