@@ -1413,6 +1413,21 @@ and NOC 1, uses 2x2 output subblocks, overlaps `b` reads with output writes, and
 11.0196 median, +2.77%) with identical digests across all 6 warm legs (`dd62fed92c0e`). Wormhole, default lever sets,
 and R4T training are unchanged.
 
+Opt-in for RFD4 on Wormhole (off by default, not in any default lever set, in `UNGRADED_LEVERS` and `TRAIN_DROPS`):
+`TT_BIO_LEVERS=+trimul_bres_wh_dram` reuses the balanced-NOC split-B `bmm_res` kernels (`reader_bs.cpp`,
+`compute_bs.cpp`, `writer_bs.cpp`) for `[4, 256, 352, 352]` `bfloat8_b` (`tri_out`: `b_split_cols=9, tail_split=4,
+a_depth=11, a_bulk, b_ovlp, b0_ovlp, b_pace=10, a_pace=16`, 418,880 B L1; `tri_in`: `b_split_cols=7, tail_split=4,
+a_depth=2, b_ovlp, b0_ovlp, b_pace=4`, 333,696 B L1). `b_pace` keeps WH DRAM/NOC FIFOs from saturating behind a
+single barrier across 72 cores, and `m2n2` stays off on odd `mt=11, nt=11`. On `.103` chip 25 (`sweep_v4`),
+standalone `352 b4` calls drop from 2.4714 to 1.9489 ms (`tri_out`, 163.64 to 207.51 GB/s, 89.0% of roof, AICLK
+1000 MHz) and 2.5644 to 1.9661 ms (`tri_in`, 157.71 to 205.70 GB/s, 88.2% of roof, AICLK 992 MHz), both bit-equal
+(`max_abs=0.0`). In a 3-pair alternating single-chip ABBA at `336 b4` (`.103` chip 20, AICLK 1000 MHz median all
+6 legs, min 982-990 MHz, `BR_WH_COUNTS` `bs_served=5040` on cand / `0` on base), warm `design_s` drops from
+12.2942 to 11.9522 s/design mean (-0.3419 s/design, +2.78%, 1.0286x; median 12.2963 to 11.9512, -0.3450 s/design,
++2.81%, 1.0289x; wall mean 12.5565 to 12.2153, -0.3412 s/design, +2.72%, 1.0279x). All 6 legs share identical warm
+(`c9b83ba6ed1df859`), compile b1 (`639e2f0221f2a05b`), and compile b4 (`1c9382de51cd6d0f`) digests. Blackhole,
+`WHOLE_CH=False`, default lever sets, and R4T training are unchanged.
+
 Default on for RFD4 on Wormhole (normal and `--fast`, `WH_NORMAL_LEVERS` / `WH_FAST_LEVERS`): `pair_block_lofi_h2` runs
 the pair transition's fused LayerNorm and pair-bias path at HiFi2 with bf16 temporaries (keeping `mean` in fp32),
 fused `var+rstd`, in-place `cb_out` aliasing, and minimal srcA/srcB reconfigs on top of `pair_block_lofi`. `NORMAL_LEVERS`
