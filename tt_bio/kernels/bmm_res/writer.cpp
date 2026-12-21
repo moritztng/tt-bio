@@ -31,11 +31,20 @@ void kernel_main() {
     const uint32_t to = get_tile_size(cb_out);
     constexpr uint32_t CH = MT * NT;
     auto run_unit = [&](uint32_t u, uint32_t r0, uint32_t rc) {
-        const uint32_t row0 = (u / NS) * MT, j = u % NS, n0 = j * NB + NB > NT ? NT - NB : j * NB;
+        const uint32_t c = u / NS, row0 = c * MT, j = u % NS, n0 = j * NB + NB > NT ? NT - NB : j * NB;
 #ifdef BRES_ROT
-        const uint32_t rot = (u / NS) % CH;
+        const uint32_t rot = c % CH;
 #endif
-        for (uint32_t r = r0; r < r0 + rc; ++r) {
+#ifdef BRES_ROW_ROT
+        const uint32_t r_rot = ((c + j * 4) & 7) % rc;
+#endif
+        for (uint32_t ri = 0; ri < rc; ++ri) {
+#ifdef BRES_ROW_ROT
+            const uint32_t off = ri + r_rot < rc ? ri + r_rot : ri + r_rot - rc;
+            const uint32_t r = r0 + off;
+#else
+            const uint32_t r = r0 + ri;
+#endif
             for (uint32_t n = 0; n < NB; n += W) {
                 cb_wait_front(cb_out, W);
                 uint32_t rd = get_read_ptr(cb_out);

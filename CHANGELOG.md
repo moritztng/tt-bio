@@ -33,6 +33,45 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
   unique/arm; grade-arm `12.6550 -> 12.2143 s/design`). ([details](docs/tuning-flags.md#tt_bio_levers)).
 
 ### Added
+- **Opt-in Wormhole DRAM split-B `bmm_res` lever for RFD4 `336 b4`** (`TT_BIO_LEVERS=+trimul_bres_wh_dram`, off by
+  default, in `UNGRADED_LEVERS` and `TRAIN_DROPS`). Reuses the balanced-NOC split-B kernels (`reader_bs.cpp`,
+  `compute_bs.cpp`, `writer_bs.cpp`) for `[4, 256, 352, 352]` `bfloat8_b` with `b_pace` pacing, `b_ovlp`, `b0_ovlp`,
+  and `tail_split=4` (`tri_out`: `b_split_cols=9, a_depth=11, a_bulk, b_pace=10, a_pace=16`, 418,880 B L1; `tri_in`:
+  `b_split_cols=7, a_depth=2, b_pace=4`, 333,696 B L1), plus odd-`mt=11`/`nt=11` CB alignment guards in `writer_bs.cpp`
+  and `compute_bs.cpp` and an `NB1==0` divide-by-zero guard. On `.103` chip 25, standalone `352 b4` calls drop from
+  2.4714 to 1.9489 ms (`tri_out`, 207.51 GB/s, 89.0% of roof, AICLK 1000 MHz) and 2.5644 to 1.9661 ms (`tri_in`,
+  205.70 GB/s, 88.2% of roof, AICLK 992 MHz), both bit-equal (`max_abs=0.0`). On 3-pair alternating single-chip ABBA
+  at `336 b4` (`.103` chip 20, AICLK 1000 MHz median all 6 legs, min 982-990 MHz), warm `design_s` drops from
+  12.2942 to 11.9522 s/design mean (-0.3419 s/design, +2.78%, 1.0286x; median 12.2963 to 11.9512, -0.3450 s/design,
+  +2.81%, 1.0289x; wall mean 12.5565 to 12.2153, -0.3412 s/design, +2.72%, 1.0279x) with identical digests across all
+  6 warm legs (`c9b83ba6ed1df859`). Zero default lever-set diffs; Blackhole, `WHOLE_CH=False`, and R4T training are
+  unchanged ([details](docs/tuning-flags.md#tt_bio_levers)).
+- **Opt-in `trimul_t1_or` lever fusing `outer_residual` into `tri_out` T1 prologue**
+  (`TT_BIO_LEVERS=+trimul_t1_or`, off by default, listed in `LEVERS`, `UNGRADED_LEVERS`, and `TRAIN_DROPS`;
+  zero default lever-set diffs). Moves `z + pi * pj` into `tt_bio/kernels/trimul_in_t1/{reader,compute,writer}.cpp`
+  (`#if T1OR`) via `trimul_tail.fused_in_ln_or` and `PairUpdate.run`, skipping the standalone `z` DRAM
+  round-trip and `stats` handoff on unmasked `bfloat8_b`/`bfloat16` pair streams. On Blackhole,
+  `_t1_or_select_cfg` picks `rb=2, pj_dbl=0, xc_bfp8=0` (`1,205,760 B` inside the `1,242,496 B` L1 gate).
+  On `qb2` card 0 (`p300c-dev`, Stage 4, merged `origin/main@4708b1f426`), alternating single-chip ABBA
+  at `1225-1268 MHz` median AICLK cuts `512 b4` `48.959 -> 47.933 s` raw (`+2.10%`, `@1350` `+2.81%`,
+  `1.0289x`), `256 b32` `98.066 -> 94.986 s` raw (`+3.14%`, `@1350` `+3.14%`, `1.0324x`), and `128 b128`
+  `106.511 -> 103.610 s` raw (`+2.72%`, `@1350` `+2.72%`, `1.0280x`), with identical digests across repeated
+  legs per arm. Official `grade128` `n=64`/arm binder grade passes whole complex (Rg KS `d=0.1875`,
+  `p=0.2134`, `-0.0042 A`, paired CA RMSD `1.011 A` vs `15.057 A` floor, `64/64` under) and chain B
+  (Rg KS `d=0.1875`, `p=0.2091`, `+0.0165 A`, paired CA RMSD `0.561 A` vs `4.558 A` floor, `64/64` under;
+  `63/64` base vs `64/64` cand unique; `1,588/1,588` CIFs finite, `2,002,293` atoms, zero non-finite).
+  ([details](docs/tuning-flags.md#tt_bio_levers)).
+- **Opt-in Blackhole DRAM split-B `bmm_res` lever for RFD4 `512 b4`** (`TT_BIO_LEVERS=+trimul_bres_bh_dram`, off by
+  default, in `UNGRADED_LEVERS` and `TRAIN_DROPS`). Adds balanced-NOC split-B kernels (`reader_bs.cpp`,
+  `compute_bs.cpp`, `writer_bs.cpp`) for `[4, 256, 512, 512]` `bfloat8_b` with 2x2 output subblocks, read/write
+  overlap, `b0_ovlp` (`tri_out`), batched output drain (`out_depth=4, out_batch=True`), and even-row `tail_split=3`
+  (`6+6+4`, `tri_in`). On `qb2` card 0 (`p300c-dev`), standalone calls improve from 2.5514 to 2.2407 ms (`tri_out`,
+  335.36 to 381.86 GB/s, AICLK 1168 MHz) and 2.8283 to 2.4361 ms (`tri_in`, 302.53 to 351.23 GB/s, AICLK 1218 MHz),
+  both bit-equal (`max_abs=0.0`). On 3-pair alternating single-chip ABBA at `512 b4` (`qb2:0`, AICLK 1225-1250 MHz
+  median), warm `design_s` drops from 12.3474 to 12.0932 s/design mean (+2.06% raw, +3.04% median; @1350: 11.3745 to
+  11.0447 mean, +2.90%, 1.0299x; 11.3336 to 11.0196 median, +2.77%) with one identical digest across all 6 warm legs
+  (`dd62fed92c0e`). Zero default lever-set diffs; Wormhole and R4T training are unchanged
+  ([details](docs/tuning-flags.md#tt_bio_levers)).
 - **Opt-in Blackhole `trimul_t2pk` levers for RFD4 (`t2_pk_mb4`, `t2_rt_alias`, `t2_pk_in1`) and default CB-order fix**
   (off by default, listed in `LEVERS`, `UNGRADED_LEVERS`, and `TRAIN_DROPS`; zero default lever-set diffs).
   `t2_pk_mb4` allows `Mb=4` when the default block has `Mb < 4`, `t2_rt_alias` aliases T2PK retile scratch `c_28`

@@ -59,7 +59,7 @@ def _vec_ok(v, k):
                          and math.prod(int(d) for d in v.shape) == k and not v.is_sharded())
 
 
-def _build(x, out, w, b, g, eps, aff=None, sig_w=False, fast=False):
+def _build(x, out, w, b, g, eps, aff=None, sig_w=False, fast=False, g1_fast=False, fast_sig=False, rfid_lofi=False):
     """`aff`: None for gamma / beta vectors, else the AdaLN windows' (tile width, row tiles) of scale then shift."""
     dev = x.device()
     pad = [int(d) for d in x.padded_shape]
@@ -94,12 +94,18 @@ def _build(x, out, w, b, g, eps, aff=None, sig_w=False, fast=False):
         peers = sum(([n.x, n.y] for n in gnoc), [])
         for j, lc in enumerate(grp):
             rd[lc.x][lc.y] = [r, j * kc]
-            wr[lc.x][lc.y] = [r, j * kc, j] + peers
+            wr[lc.x][lc.y] = [r, j * kc, j] + (peers if g > 1 else [])
     inv = struct.unpack("<I", struct.pack("<f", 1.0 / int(x.shape[-1])))[0] >> 16
     eps_bits = struct.unpack("<I", struct.pack("<f", float(eps)))[0]
     acc = lambda t: list(ttnn.TensorAccessorArgs(t).get_compile_time_args())  # noqa: E731
     src = ttnn.KernelDescriptor.SourceType.FILE_PATH
     defs = [("LN_FAST", "1")] if fast else []
+    if g1_fast and g == 1 and kc >= 2 and kc % 2 == 0:
+        defs.append(("LN_G1_FAST", "1"))
+        if rfid_lofi:
+            defs.append(("LN_RFID_LOFI", "1"))
+    if fast_sig and sig_w:
+        defs.append(("LN_FAST_SIG", "1"))
     reader = ttnn.KernelDescriptor(
         kernel_source=str(KERNEL_DIR / "reader.cpp"), source_type=src, core_ranges=grid,
         compile_time_args=[kt, kc, (inv << 16) | inv, eps_bits, int(w is not None), int(b is not None)]
@@ -116,13 +122,15 @@ def _build(x, out, w, b, g, eps, aff=None, sig_w=False, fast=False):
         config=ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False,
                                             fp32_dest_acc_en=True))
     bf, f32 = ttnn.bfloat16, ttnn.float32
+    w_dt = w.dtype if (w is not None and aff is not None) else bf
+    b_dt = b.dtype if (b is not None and aff is not None) else bf
     cbs = [_cb(2, grid, kc, bf), _cb(7, grid, kc, bf), _cb(10, grid, 1, bf)]
-    cbs += [_cb(i, grid, kc, bf) for i, v in ((8, w), (9, b)) if v is not None]
+    cbs += [_cb(i, grid, kc, dt) for i, v, dt in ((8, w, w_dt), (9, b, b_dt)) if v is not None]
     cbs += [_cb(i, grid, t, f32) for i, t in ((11, 1), (12, 1), (13, g), (14, 1), (15, 1), (18, g), (19, 1), (20, 1))]
-    cbs += [_cb(i, grid, kc, IM_DTYPE) for i in (16, 17)]
+    cbs += [_cb(16, grid, kc, IM_DTYPE), _cb(17, grid, 1 if (g1_fast and g == 1 and kc >= 2 and kc % 2 == 0) else kc, IM_DTYPE)]
     if sig_w and w is not None:
         cbs.append(_cb(21, grid, kc, bf))
-    sems = [ttnn.SemaphoreDescriptor(id=i, core_ranges=grid, initial_value=0) for i in (0, 1)]
+    sems = [] if g == 1 else [ttnn.SemaphoreDescriptor(id=i, core_ranges=grid, initial_value=0) for i in (0, 1)]
     return {"kernels": [reader, writer, compute], "cbs": cbs, "sems": sems}
 
 
@@ -162,19 +170,27 @@ def layer_norm(x, weight=None, bias=None, epsilon=1e-5, memory_config=None):
     return out
 
 
-def _win(win, rows, k):
+def _win(win, rows, k, a_lead=1):
     """An AdaLN window `(t, off, width, row)` (`tenstorrent._ColWin`) as (tile width, row tiles, page offset), or
     None: bf16 TILE interleaved, `k` columns at a tile-aligned offset, one sample's `rows` a block, and either one
-    block or block `row` of several."""
+    block (broadcast), block `row` of several, or `a_lead` matching blocks (per-sample)."""
     t, off, width, row = win
     shape = [int(d) for d in t.shape]
     lead = math.prod(shape[:-2])
-    if (t.dtype != ttnn.bfloat16 or t.layout != ttnn.TILE_LAYOUT or t.is_sharded() or width != k or off % TILE
-            or off + width > shape[-1] or shape[-1] % TILE or shape[-2] != rows
-            or not (lead == 1 if row is None else 0 <= row < lead)):
+    if (t.dtype not in (ttnn.bfloat16, ttnn.bfloat8_b) or t.layout != ttnn.TILE_LAYOUT or t.is_sharded() or width != k or off % TILE
+            or off + width > shape[-1] or shape[-1] % TILE or shape[-2] != rows):
         return None
-    s, rh = shape[-1] // TILE, -(-rows // TILE)
-    return s, rh, off // TILE + (row or 0) * rh * s
+    s = shape[-1] // TILE
+    if row is not None:
+        if not (0 <= row < lead):
+            return None
+        rh = -(-rows // TILE)
+        return s, rh, off // TILE + row * rh * s
+    if lead == 1:
+        return s, -(-rows // TILE), off // TILE
+    if lead == a_lead and rows % TILE == 0:
+        return s, lead * (rows // TILE), off // TILE
+    return None
 
 
 
@@ -188,10 +204,10 @@ def can_adaln(a):
         return False
     gs = a.device().compute_with_storage_grid_size()
     kt, mt = k // TILE, int(a.volume()) // k // TILE
-    return any(kt % d == 0 and mt * d <= gs.x * gs.y for d in range(2, kt + 1))
+    return mt <= gs.x * gs.y
 
 
-def adaln(a, scale, shift, epsilon=1e-5, sig_w=False, memory_config=None, fast=False):
+def adaln(a, scale, shift, epsilon=1e-5, sig_w=False, memory_config=None, fast=False, g1_fast=False, fast_sig=False, rfid_lofi=False):
     """`shift + layer_norm(a) * scale` (no affine), scale and shift `(t, off, width, row)` windows every sample of
     `a` reads; bf16 out in `memory_config` (default DRAM, or L1 interleaved). None (nothing allocated) where it
     declines: as `layer_norm`, plus the window rules (`_win`) and a grid that cannot split each row tile over at least
@@ -205,11 +221,14 @@ def adaln(a, scale, shift, epsilon=1e-5, sig_w=False, memory_config=None, fast=F
             or list(a.shape) != pad or k % TILE or _ops.declines_under_tape("adaln")):
         STATS[1] += 1
         return None
-    ws, wb = _win(scale, pad[-2], k), _win(shift, pad[-2], k)
+    a_lead = math.prod([int(d) for d in a.shape][:-2])
+    ws, wb = _win(scale, pad[-2], k, a_lead=a_lead), _win(shift, pad[-2], k, a_lead=a_lead)
     dev = a.device()
     gs = dev.compute_with_storage_grid_size()
     kt, mt = k // TILE, int(a.volume()) // k // TILE
     g = max((d for d in range(2, kt + 1) if kt % d == 0 and mt * d <= gs.x * gs.y), default=None)
+    if g is None and mt <= gs.x * gs.y:
+        g = 1
     if ws is None or wb is None or g is None:
         STATS[1] += 1
         return None
@@ -218,10 +237,13 @@ def adaln(a, scale, shift, epsilon=1e-5, sig_w=False, memory_config=None, fast=F
     key = (dev.id(), tuple(pad), "adaln", aff, float(epsilon), g, IM_DTYPE,
            a.memory_config().buffer_type, mc.buffer_type,
            scale[0].memory_config().buffer_type, shift[0].memory_config().buffer_type,
-           bool(sig_w), bool(fast))
+           scale[0].dtype, shift[0].dtype,
+           bool(sig_w), bool(fast), bool(g1_fast), bool(fast_sig), bool(rfid_lofi))
     entry = _CACHE.get(key)
     if entry is None:
-        entry = _CACHE[key] = _build(a, out, scale[0], shift[0], g, epsilon, aff, sig_w=bool(sig_w), fast=bool(fast))
+        entry = _CACHE[key] = _build(
+            a, out, scale[0], shift[0], g, epsilon, aff, sig_w=bool(sig_w), fast=bool(fast),
+            g1_fast=bool(g1_fast), fast_sig=bool(fast_sig), rfid_lofi=bool(rfid_lofi))
     reader, writer, _ = entry["kernels"]
     reader.common_runtime_args = [a.buffer_address(), scale[0].buffer_address(), shift[0].buffer_address(),
                                   ws[2], wb[2]]

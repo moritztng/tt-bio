@@ -27,6 +27,9 @@ constexpr uint32_t NW = get_compile_time_arg_val(1);
 #ifndef HM
 #define HM 0
 #endif
+#ifndef HM_FOLD
+#define HM_FOLD 0
+#endif
 #ifndef CMP_BATCH
 #define CMP_BATCH 4
 #endif
@@ -178,6 +181,99 @@ void kernel_main() {
             cb_push_back(out_cb, B * OT);
         } else if constexpr (NW == 0) {
             layer_norm_batch(B, out_cb);
+        } else if constexpr (HM && NW == 1 && HM_FOLD) {
+            // Folded gamma/beta into w_g = diag(gamma) @ W (w_cb) and b_w = beta @ W (cb_beta tile 0).
+            // LN(x) @ W = ((x - mu) @ w_g) * rstd + b_w: moves rstd/gamma/beta from B*Kt input tiles
+            // to just B output tiles (cuts 3 stage_batch passes / 12 DEST barriers / 48 L1 packs per batch).
+            row_mean_batch(cb_x, cb_mean, B, false);
+            cb_wait_front(cb_mean, B);
+            stage_batch<B_SUB_COL>(cb_x, cb_mean, xn_cb, B);
+            cb_pop_front(cb_x, B * Kt);
+            cb_pop_front(cb_mean, B);
+            cb_wait_front(xn_cb, B * Kt);
+            stage_batch<B_MUL>(xn_cb, xn_cb, cb_tmp, B);
+            row_mean_batch(cb_tmp, cb_var, B, true);
+            cb_wait_front(cb_var, B);
+            reconfig_data_format(cb_var, cb_eps);
+            pack_reconfig_data_format(cb_rstd);
+            add_tiles_init(cb_var, cb_eps);
+            cb_reserve_back(cb_rstd, B);
+            tile_regs_acquire();
+            for (uint32_t b = 0; b < B; ++b) add_tiles(cb_var, cb_eps, b, 0, b);
+            rsqrt_tile_init();
+            for (uint32_t b = 0; b < B; ++b) rsqrt_tile(b);
+            tile_regs_commit();
+            tile_regs_wait();
+            for (uint32_t b = 0; b < B; ++b) pack_tile(b, cb_rstd);
+            tile_regs_release();
+            cb_push_back(cb_rstd, B);
+            cb_pop_front(cb_var, B);
+
+            // (x - mu) @ w_g -> bias_cb (B bf16 tiles)
+            cb_reserve_back(bias_cb, B);
+            mm_block_init_short(xn_cb, w_cb, false, 1, B, Kt);
+            reconfig_data_format(w_cb, xn_cb);
+            pack_reconfig_data_format(bias_cb);
+            tile_regs_acquire();
+            for (uint32_t k = 0; k < Kt; ++k) {
+                matmul_block(xn_cb, w_cb, k, k, 0, false, 1, B, Kt);
+            }
+            tile_regs_commit();
+            tile_regs_wait();
+            for (uint32_t b = 0; b < B; ++b) pack_tile<true>(b, bias_cb, b);
+            tile_regs_release();
+            cb_pop_front(xn_cb, B * Kt);
+            cb_push_back(bias_cb, B);
+
+            // mul_bcast_cols(bias_cb, cb_rstd) -> cb_mean (B fp32 tiles)
+            cb_wait_front(bias_cb, B);
+            cb_wait_front(cb_rstd, B);
+            cb_reserve_back(cb_mean, B);
+            reconfig_data_format(bias_cb, cb_rstd);
+            pack_reconfig_data_format(cb_mean);
+            mul_bcast_cols_init_short(bias_cb, cb_rstd);
+            ln_prologue::mul_math_init<BroadcastType::COL, LN_CFID>(bias_cb, cb_rstd);
+            tile_regs_acquire();
+            for (uint32_t b = 0; b < B; ++b) {
+                ln_prologue::mul<BroadcastType::COL, LN_CFID>(bias_cb, cb_rstd, b, b, b);
+            }
+            tile_regs_commit();
+            tile_regs_wait();
+            for (uint32_t b = 0; b < B; ++b) pack_tile(b, cb_mean);
+            tile_regs_release();
+            cb_pop_front(bias_cb, B);
+            cb_pop_front(cb_rstd, B);
+            cb_push_back(cb_mean, B);
+
+            // add_bcast_rows(cb_mean, cb_beta[0]) -> bias_cb (B bf16 tiles)
+            cb_wait_front(cb_mean, B);
+            cb_reserve_back(bias_cb, B);
+            reconfig_data_format(cb_mean, cb_beta);
+            pack_reconfig_data_format(bias_cb);
+            add_bcast_rows_init_short(cb_mean, cb_beta);
+            tile_regs_acquire();
+            for (uint32_t b = 0; b < B; ++b) add_tiles_bcast_rows(cb_mean, cb_beta, b, 0, b);
+            tile_regs_commit();
+            tile_regs_wait();
+            for (uint32_t b = 0; b < B; ++b) pack_tile(b, bias_cb);
+            tile_regs_release();
+            cb_pop_front(cb_mean, B);
+            cb_push_back(bias_cb, B);
+
+            // head-major transpose -> out_cb (reconfig srcA from fp32 cb_mean back to bf16 bias_cb)
+            cb_wait_front(bias_cb, B);
+            cb_reserve_back(out_cb, B);
+            reconfig_data_format(bias_cb, bias_cb);
+            transpose_wh_init_short(bias_cb);
+            pack_reconfig_data_format(out_cb);
+            tile_regs_acquire();
+            for (uint32_t b = 0; b < B; ++b) transpose_wh_tile(bias_cb, b, b);
+            tile_regs_commit();
+            tile_regs_wait();
+            for (uint32_t b = 0; b < B; ++b) pack_tile<true>(b, out_cb, b);
+            tile_regs_release();
+            cb_pop_front(bias_cb, B);
+            cb_push_back(out_cb, B);
         } else if constexpr (HM && NW == 1) {
             layer_norm_batch(B, xn_cb);
             cb_wait_front(xn_cb, B * Kt);

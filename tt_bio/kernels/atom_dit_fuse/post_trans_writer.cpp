@@ -25,7 +25,15 @@ void kernel_main() {
     constexpr uint32_t cb_out = tt::CBIndex::c_16;
     constexpr uint32_t TB = 2048;
     constexpr uint32_t CHUNK_T = 32;               // 64 KB per sender
+#if defined(TWO_PROD) && TWO_PROD
+    constexpr uint32_t W123_T = KT * 4 * KT;       // 64
+    constexpr uint32_t W_CHUNKS = 2;
+    constexpr uint32_t N_SEND = 3;
+#else
     constexpr uint32_t W123_T = KT * 6 * KT;       // 96
+    constexpr uint32_t W_CHUNKS = 3;
+    constexpr uint32_t N_SEND = 4;
+#endif
     constexpr uint32_t WB2A_T = 2 * KT * KT;       // 32
 
     // 4-sender parallel DRAM read + chained NOC-1 multicast of w123 (192 KB) + wb2a (64 KB),
@@ -52,9 +60,9 @@ void kernel_main() {
             noc_semaphore_inc(get_noc_addr(s0_xy >> 16, s0_xy & 0xffff, get_semaphore(2)), 1);
         }
 
-        if (sid < 4) {
-            const uint32_t dst_addr = (sid < 3) ? (p_w123 + sid * CHUNK_T * TB) : p_wb2a;
-            if (sid < 3) {
+        if (sid < N_SEND) {
+            const uint32_t dst_addr = (sid < W_CHUNKS) ? (p_w123 + sid * CHUNK_T * TB) : p_wb2a;
+            if (sid < W_CHUNKS) {
                 const uint32_t t0 = sid * CHUNK_T;
                 for (uint32_t t = 0; t < CHUNK_T; ++t) noc_async_read_page(t0 + t, aw123, dst_addr + t * TB);
             } else {
@@ -69,7 +77,7 @@ void kernel_main() {
                 noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(2 + sid)), 1);
             }
 
-            const uint32_t bytes = ((sid < 3) ? CHUNK_T : WB2A_T) * TB;
+            const uint32_t bytes = ((sid < W_CHUNKS) ? CHUNK_T : WB2A_T) * TB;
             noc_async_write_multicast(dst_addr, m | dst_addr, bytes, ncores - 1, true);
             const uint32_t my_sem = get_semaphore(3 + sid);
             *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(my_sem) = 1;
@@ -80,11 +88,13 @@ void kernel_main() {
         noc_semaphore_wait(v0, 1);
         noc_semaphore_wait(v1, 1);
         noc_semaphore_wait(v2, 1);
-        noc_semaphore_wait(v3, 1);
+        if constexpr (N_SEND == 4) {
+            noc_semaphore_wait(v3, 1);
+            noc_semaphore_set(v3, 0);
+        }
         noc_semaphore_set(v0, 0);
         noc_semaphore_set(v1, 0);
         noc_semaphore_set(v2, 0);
-        noc_semaphore_set(v3, 0);
     } else {
         for (uint32_t t = 0; t < W123_T; ++t) noc_async_read_page(t, aw123, p_w123 + t * TB);
         for (uint32_t t = 0; t < WB2A_T; ++t) noc_async_read_page(t, awb2a, p_wb2a + t * TB);
