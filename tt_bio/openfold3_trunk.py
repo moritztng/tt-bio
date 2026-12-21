@@ -115,6 +115,31 @@ class OF3TrunkGlue(Module):
         ttnn.deallocate(ds)
         return s
 
+    def glue_z_zero(self, z_init):
+        # Cycle 0 identity: LayerNorm(0, w, b, eps) == b, so linear_z(LN(0)) is a constant [1,1,1,C].
+        dz0 = self.__dict__.get("_dz_zero")
+        dev = z_init.device()
+        gen = device_generation()
+        if dz0 is None or self.__dict__.get("_dz_zero_gen") != gen or not dz0.is_allocated():
+            c = int(self.ln_z_b.shape[-1])
+            b_4d = ttnn.reshape(self.ln_z_b, (1, 1, 1, c))
+            dz0 = self._lin(b_4d, self.w_linz)
+            self._dz_zero = dz0
+            self._dz_zero_gen = gen
+        return ttnn.add(z_init, dz0)
+
+    def glue_s_zero(self, s_init):
+        # Cycle 0 identity: LayerNorm(0, w, b, eps) == b, so linear_s(LN(0)) is a constant [1,1,C].
+        ds0 = self.__dict__.get("_ds_zero")
+        gen = device_generation()
+        if ds0 is None or self.__dict__.get("_ds_zero_gen") != gen or not ds0.is_allocated():
+            c = int(self.ln_s_b.shape[-1])
+            b_3d = ttnn.reshape(self.ln_s_b, (1, 1, c))
+            ds0 = self._lin(b_3d, self.w_lins)
+            self._ds_zero = ds0
+            self._ds_zero_gen = gen
+        return ttnn.add(s_init, ds0)
+
 
 class OF3Trunk(Module):
     """Assembled OF3 trunk forward -- fully device-real end-to-end (P10).
@@ -237,8 +262,17 @@ class OF3Trunk(Module):
 
         Returns (s_trunk, z_trunk): device bf16 [1,N,384] / [1,N,N,128].
         """
-        s = self._zeros_like(s_init)
-        z = self._zeros_like(z_init)
+        pf_trace = (os.environ.get("TT_BIO_OF3_PF_TRACE", "0") == "1"
+                    and trace_region_size() > 0 and not ops.taping())
+        pre_trace = (os.environ.get("TT_BIO_OF3_PRE_TRACE", "0") == "1"
+                     and trace_region_size() > 0 and not ops.taping())
+        tmpl_trace = (os.environ.get("TT_BIO_OF3_TMPL_TRACE", "0") == "1"
+                      and trace_region_size() > 0 and not ops.taping())
+        msa_trace = (os.environ.get("TT_BIO_OF3_MSA_TRACE", "0") == "1"
+                     and trace_region_size() > 0 and not ops.taping())
+        skip_c0_zeros = not pre_trace
+        s = None if skip_c0_zeros else self._zeros_like(s_init)
+        z = None if skip_c0_zeros else self._zeros_like(z_init)
         # m is identical across cycles (verified in the reference golden); compute once.
         # A host `msa_feat` past 1 GiB is uploaded and embedded one depth chunk at a time and
         # `m` lands on the host; past 1 GiB the pristine `m` waits there between cycles and each
@@ -250,14 +284,6 @@ class OF3Trunk(Module):
         # the template feature half is a function of template_feat alone, so it is the
         # same tensor in every cycle -- compute it once, exactly like m above.
         a_tmpl = self.template.features(template_feat)
-        pf_trace = (os.environ.get("TT_BIO_OF3_PF_TRACE", "0") == "1"
-                    and trace_region_size() > 0 and not ops.taping())
-        pre_trace = (os.environ.get("TT_BIO_OF3_PRE_TRACE", "0") == "1"
-                     and trace_region_size() > 0 and not ops.taping())
-        tmpl_trace = (os.environ.get("TT_BIO_OF3_TMPL_TRACE", "0") == "1"
-                      and trace_region_size() > 0 and not ops.taping())
-        msa_trace = (os.environ.get("TT_BIO_OF3_MSA_TRACE", "0") == "1"
-                     and trace_region_size() > 0 and not ops.taping())
         for cyc in range(self.num_cycles):
             if progress_fn:
                 progress_fn("trunk", step=cyc, total=self.num_cycles)
@@ -266,7 +292,7 @@ class OF3Trunk(Module):
                     s, z, s_init, z_init, template_feat, template_slots, a_tmpl,
                     m, pair_mask, attn_mask, same_consts=(cyc > 0))
             else:
-                z = self.glue.glue_z(z, z_init)              # device z-glue
+                z = self.glue.glue_z_zero(z_init) if z is None else self.glue.glue_z(z, z_init)
                 if tmpl_trace:
                     z = self._tmpl_traced(
                         template_feat, z, template_slots, a_tmpl,
@@ -280,7 +306,7 @@ class OF3Trunk(Module):
                     z = self._msa_traced(m, z, pair_mask, attn_mask, same_masks=(cyc > 0))
                 else:
                     z = self.msa_module(m, z, pair_mask, attn_mask)[1]   # device 4-block MSA module (degraded z); m reused next cycle
-                s = self.glue.glue_s(s, s_init)              # device s-glue
+                s = self.glue.glue_s_zero(s_init) if s is None else self.glue.glue_s(s, s_init)
             if pf_trace:
                 s, z = self._pairformer_traced(
                     s, z, pair_mask, attn_mask, clone_out=(cyc == self.num_cycles - 1),
