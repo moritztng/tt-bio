@@ -3652,6 +3652,23 @@ def dit_gres_mm(x, w, gate, resid, ckc, k1, memory_config=None):
         if out is not None:
             DIT_GRES_STATS[0] += 1
             return out
+    _gres64_ok = (
+        is_wormhole() and k1 and lever("dit_gres_64")
+        and COMPUTE_GRID_MAIN[0] >= 8 and COMPUTE_GRID_MAIN[1] >= 8
+        and (kt, nt) in ((24, 24), (32, 24), (48, 24))
+        and mt > 0 and mt % 16 == 0 and resid.dtype in (ttnn.bfloat16, ttnn.float32)
+    )
+    if _gres64_ok:
+        from tt_bio import dit_mcast
+        out = dit_mcast.matmul_gate_add_8x8(
+            x, w, tuple(gate) if isinstance(gate, _ColWin) else gate, resid, ckc,
+            memory_config=memory_config or ttnn.DRAM_MEMORY_CONFIG, kb=4,
+            sig_gate=isinstance(gate, _SigColWin),
+            sig_bf16=isinstance(gate, _SigBf16ColWin),
+        )
+        if out is not None:
+            DIT_GRES_STATS[0] += 1
+            return out
     # At B=1 512aa (mt=16, nt=24), (4,4,3,1,3) on (11,10) pads every active core to M_block=4 for only 2 real
     # row tiles (50% wasted work + 46 idle cores). (2,4,3,1,3) on (8,8) keeps K_block=4 and subblock=1x3 (bit-exact).
     bh_m2 = (not is_wormhole() and k1 and lever("dit_gres_m2") and lever("dit_gres_n3") and not lever("dit_lean")
@@ -15925,7 +15942,7 @@ class AttentionPairBias(Module):
             ttnn.deallocate(qkv)
             # bias_precomputed: z is ALREADY finish_bias(compute_bias(z)), (1,n_heads,S,S) -> skip recompute
             if self.compute_pair_bias and not bias_precomputed:
-                z, owned_z = self._pair_bias(z, l1_out=(lever("pair_ln_hm") and not is_wormhole() and os.environ.get("TT_BIO_PLN_DRAM") != "1")), True
+                z, owned_z = self._pair_bias(z, l1_out=(lever("pair_ln_hm") and os.environ.get("TT_BIO_PLN_DRAM") != "1")), True
             # Named once so the census counter below cannot drift from the branch it counts.
             token_dit_sdpa = (self.token_dit and _B2_TOKEN_DIT_SDPA and z is not None
                               and seq_mask is None
@@ -16223,7 +16240,7 @@ class AttentionPairBias(Module):
         """The per-head attention bias `[B, n_heads, S, S]` from the pair z: LayerNorm, projection to the heads,
         permute (whole, or by row blocks where the whole pair refuses)."""
         def whole(z=z):
-            if lever("pair_ln_hm") and not is_wormhole() and len(z.shape) == 4 and z.shape[0] == 1:
+            if lever("pair_ln_hm") and len(z.shape) == 4 and z.shape[0] == 1:
                 hm = _pair_ln.pair_ln_proj_hm(
                     z, self.z_norm_weight, self.z_norm_bias, self.z_weight,
                     _mm_generic.ckc_args(self.compute_kernel_config), tuple(COMPUTE_GRID_MAIN),
@@ -16956,7 +16973,7 @@ def ws_swiglu(x, norm_weight, norm_bias, ckc, parts, resid=None, stats=None):
         if share <= 600_000 and _triatt_qkv._free_l1(x.device()) >= share + 600_000:
             ln_mc = ttnn.L1_MEMORY_CONFIG
     x_norm = (_pair_ln.pair_ln(x, norm_weight, norm_bias, tuple(COMPUTE_GRID_MAIN), memory_config=ln_mc)
-              if lever("pair_ln") and not is_wormhole() else None)
+              if lever("pair_ln") else None)
     if x_norm is None:
         x_norm = ttnn.layer_norm(x, weight=norm_weight, bias=norm_bias, epsilon=1e-5, compute_kernel_config=ckc,
                                  memory_config=ln_mc)
@@ -17102,7 +17119,8 @@ class Transition(Module):
 
     def pair_trans_pb(self, x, pb=None, add_to_input=True, pb_l1=True):
         """Fused `pair_trans_pb` for C=128, H=512 pair transitions (+ optional APB._pair_bias)."""
-        if (not lever("pair_trans_pb") or is_wormhole() or ops.taping()
+        if (not lever("pair_trans_pb") or (is_wormhole() and os.environ.get("TT_BIO_WH_PAIR_TRANS_PB") != "1")
+                or ops.taping()
                 or (self.dtype or _dtype()) != ttnn.bfloat16
                 or len(x.shape) != 4 or int(x.shape[0]) != 1 or int(x.shape[-1]) != 128
                 or int(self.weights["fc1.weight"].shape[0]) != 512
@@ -17943,7 +17961,8 @@ class PairformerLayer(Module):
             z_pb = None
             if (self.transform_s and self.s_on_host is None and not self.s_fp32
                     and self.attention_pair_bias.compute_pair_bias
-                    and lever("pair_trans_pb") and not is_wormhole()):
+                    and lever("pair_trans_pb")
+                    and (not is_wormhole() or os.environ.get("TT_BIO_WH_PAIR_TRANS_PB") == "1")):
                 pb_w = self.attention_pair_bias._ptpb_folded()
                 if pb_w is not None:
                     pb_l1 = (lever("apb_qkvf_bf16")
@@ -20315,7 +20334,7 @@ class PairWeightedAveraging(Module):
             axis and do not mix heads.
             """
             b = None
-            if lever("pair_ln_hm") and not is_wormhole() and len(z.shape) == 4 and z.shape[0] == 1:
+            if lever("pair_ln_hm") and len(z.shape) == 4 and z.shape[0] == 1:
                 b = _pair_ln.pair_ln_proj_hm(
                     zr, self.z_norm_weight, self.z_norm_bias, self.z_weight,
                     _mm_generic.ckc_args(self.compute_kernel_config), tuple(COMPUTE_GRID_MAIN),
@@ -22032,7 +22051,7 @@ class Diffusion(Module):
             large_seq_len=large_seq_len,
         )
         q = ttnn.reshape(q, (B, NW * ATOM_WINDOW, D))
-        sp_ok = lever("dit_sparse_a2t") and not is_wormhole() and not ops.taping()
+        sp_ok = lever("dit_sparse_a2t") and not ops.taping()
         a2t_pc = None
         if sp_ok and q.dtype == ttnn.bfloat16 and D == 128 and int(self.atom_to_token_weight.shape[-1]) == 768:
             mt_all = (B * NW * ATOM_WINDOW) // 32
@@ -22857,7 +22876,7 @@ class DiffusionModule(TorchWrapper):
                 ),
             )
             self._cache_set("atom_to_token_normed", atom_to_token_normed_tt)
-            if lever("dit_sparse_a2t") and not is_wormhole():
+            if lever("dit_sparse_a2t"):
                 dev = self.module.device
                 st_a2t, ks_a2t = _sparse_bmm.build_window_meta(atom_to_token.transpose(1, 2), dev)
                 st_t2a, ks_t2a = _sparse_bmm.build_window_meta(atom_to_token, dev)

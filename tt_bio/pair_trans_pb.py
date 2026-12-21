@@ -365,9 +365,13 @@ def pair_trans_pb(
 ):
     """Fused Transition(z) (+ optional APB._pair_bias)."""
     from .tenstorrent import _PAIR_L1_CONSUMER_RESERVE, _l1_bank_share, is_wormhole
-    if is_wormhole() or ops.taping():
+    import os as _os
+    wh = is_wormhole()
+    if (wh and _os.environ.get("TT_BIO_WH_PAIR_TRANS_PB") != "1") or ops.taping():
         STATS[2] += 1
         return None
+    if wh and lofi:
+        lofi = False
     if (z.dtype != ttnn.bfloat16 or z.layout != ttnn.TILE_LAYOUT
             or z.memory_config().buffer_type != ttnn.BufferType.DRAM
             or w12.dtype != w3.dtype or w12.dtype not in (ttnn.bfloat16, ttnn.bfloat8_b)
@@ -406,10 +410,17 @@ def pair_trans_pb(
 
     mb = max(1, min(4, int(CMP_BATCH)))
     j_chunk = min(nh, max(4, int(J_CHUNK)))
+    if wh and "TT_BIO_PTPB_MB" not in _os.environ:
+        mb = min(mb, 2)
+    if wh and "TT_BIO_PTPB_JC" not in _os.environ:
+        j_chunk = min(j_chunk, 8)
     if nh % j_chunk != 0:
         j_chunk = 4
     rb = max(1, int(RB))
     wb = max(1, int(WB))
+    if wh:
+        rb = min(rb, 2)
+        wb = min(wb, 2)
     r_pace = int(R_PACE)
     mcast = bool(W_MCAST) and grid[0] * grid[1] > 1
     u_stride = _u_stride(2 * mt * mt, int(HM_U_STRIDE)) if hm else 1

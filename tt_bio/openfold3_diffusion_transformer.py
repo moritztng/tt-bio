@@ -297,11 +297,11 @@ class _DiTBlock(Module):
             else:
                 x_off = z_off = (2 * self.idx + i) * C_A
             sig_cons = len(hoist) > 3 and bool(hoist[3])
-            if not self._wormhole and self._act_dtype == ttnn.bfloat16 and _T.lever("adaln_at"):
+            if self._act_dtype == ttnn.bfloat16 and _T.lever("adaln_at"):
                 from . import ln_split as _ln_split
                 _g1f = os.environ.get("TT_BIO_OF3_ADALN_G1_FAST") == "1"
-                _fsig = os.environ.get("TT_BIO_OF3_ADALN_FSIG") == "1"
-                _alofi = os.environ.get("TT_BIO_OF3_ADALN_LOFI") == "1"
+                _fsig = (os.environ.get("TT_BIO_OF3_ADALN_FSIG") == "1") or (sig_cons and _T.lever("ef2_adaln_fsig"))
+                _alofi = (not self._wormhole) and (os.environ.get("TT_BIO_OF3_ADALN_LOFI") == "1")
                 out = _ln_split.adaln(
                     a, (hoist[0], z_off, C_A, None), (hoist[1], x_off, C_A, None),
                     epsilon=1e-5, sig_w=sig_cons, memory_config=l1.get("memory_config"), fast=True,

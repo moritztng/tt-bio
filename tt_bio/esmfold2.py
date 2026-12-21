@@ -406,8 +406,8 @@ class AdaLN(Module):
             out = _ln_split.adaln(a, terms[0], terms[1], sig_w=isinstance(terms[0], _SigColWin),
                                   memory_config=ttnn.L1_MEMORY_CONFIG if l1_tok else None,
                                   fast=l1_tok or (lever("dit_act_l1_tok") and not is_wormhole()),
-                                  g1_fast=lever("ef2_adaln_g1_fast") and not is_wormhole(),
-                                  fast_sig=lever("ef2_adaln_fsig") and not is_wormhole(),
+                                  g1_fast=lever("ef2_adaln_g1_fast"),
+                                  fast_sig=lever("ef2_adaln_fsig"),
                                   rfid_lofi=lever("ef2_adaln_lofi") and not is_wormhole())
             if out is not None:
                 return out
@@ -524,6 +524,10 @@ class AttentionPairBias(Module):
                                            1.0, _DIT_L1_RESERVE))
                           else None)
                 res_qg = _dit_mcast.qkvg_104(x, qkv_w, qkv_b, g_w, ck, sig_gate=_qkvg_sig, memory_config=_qg_mc)
+                if res_qg is not None:
+                    qkv_raw, g_pre = res_qg
+            elif lever("dit_qkvg_64") and is_wormhole() and _qkvg_ok:
+                res_qg = _dit_mcast.qkvg_8x8(x, qkv_w, qkv_b, g_w, ck, sig_gate=_qkvg_sig)
                 if res_qg is not None:
                     qkv_raw, g_pre = res_qg
             if qkv_raw is not None:
@@ -669,7 +673,8 @@ class ConditionedTransitionBlock(Module):
                 return None
             sw = self.weights["lin_swish.weight"].float()
             h = sw.shape[0] // 2
-            packed = _dit_mcast.interleave_w2_8x12(sw[:h].t(), sw[h:].t())
+            pack_fn = _dit_mcast.interleave_w2_8x8 if is_wormhole() else _dit_mcast.interleave_w2_8x12
+            packed = pack_fn(sw[:h].t(), sw[h:].t())
             self._w_fc12_2p = ttnn.from_torch(
                 packed.to(torch.bfloat16) if self._wd != ttnn.float32 else packed,
                 layout=ttnn.TILE_LAYOUT, device=self.device, dtype=self._wd)
@@ -713,6 +718,22 @@ class ConditionedTransitionBlock(Module):
                     sig_gate=isinstance(gres[1], _SigColWin),
                     sig_bf16=isinstance(gres[1], _SigBf16ColWin),
                     two_prod=True)
+                if out is not None:
+                    ttnn.deallocate(x)
+                    self.gres_hit = True
+                    return out
+        if (is_wormhole() and gres is not None and lever("dit_fc12g_b2a_64")
+                and lever("dit_fc12g_fpu") and x.dtype == ttnn.bfloat16):
+            w2 = self._w_ab_fc12()
+            if w2 is not None:
+                out_mc = gres[2] if len(gres) > 2 else None
+                g_arg = tuple(gres[1]) if isinstance(gres[1], _ColWin) else gres[1]
+                out = _dit_mcast.fc12g_b2a_8x8(
+                    x, w2, self.out_w, g_arg, gres[0], ck,
+                    memory_config=out_mc,
+                    mul_fpu=True,
+                    sig_gate=isinstance(gres[1], _SigColWin),
+                    sig_bf16=isinstance(gres[1], _SigBf16ColWin))
                 if out is not None:
                     ttnn.deallocate(x)
                     self.gres_hit = True
