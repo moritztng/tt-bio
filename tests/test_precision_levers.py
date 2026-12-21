@@ -258,9 +258,9 @@ def test_boltz2_mode_sets_name_only_known_levers():
                                                     "trimul_t1_fgate", "trimul_t1_fgmask", "trimul_ln_fused",
                                                     "trimul_skip_ones_mask"}
     assert B.WH_LEVERS_NORMAL <= B.WH_LEVERS_FAST
-    assert B.BH_LEVERS_NORMAL <= B.BH_LEVERS_FAST
-    assert B.BH_LEVERS_FAST - B.BH_LEVERS_NORMAL == {"acc_off", "trimul_bres_bh", "opm_b8", "trimul_gin", "triatt_lofi",
-                                                     "dit_chunk", "dit_mask8", "small_mm"}
+    assert B.BH_LEVERS_NORMAL - B._B2_BH_FAST_DROP <= B.BH_LEVERS_FAST
+    assert B.BH_LEVERS_FAST - (B.BH_LEVERS_NORMAL - B._B2_BH_FAST_DROP) == B._B2_BH_FAST_EXTRA
+    assert B._B2_BH_FAST_DROP == {"dit_qkvg_104"}
     assert not ({"diffusion_bf16", "dit_sdpa", "atom_sdpa"} & (B.LEVERS_FAST | B.WH_LEVERS_FAST | B.BH_LEVERS_FAST))
 
 
@@ -549,7 +549,7 @@ def test_dit_w8_and_dit_qkvf_h2_in_bh_normal_and_triatt_lofi_tail(monkeypatch):
     # dit_mask8 and triatt_lofi remain Blackhole --fast-only.
     assert {"dit_hifi2", "dit_w8", "dit_qkvf_h2"} <= T.UNGRADED_LEVERS
     assert not ({"dit_hifi2", "dit_w8", "dit_qkvf_h2"} & (T.FAST_LEVERS | T.NORMAL_LEVERS))
-    assert {"dit_hifi2", "dit_w8", "dit_qkvf_h2"} <= B2.BH_LEVERS_NORMAL <= B2.BH_LEVERS_FAST
+    assert {"dit_hifi2", "dit_w8", "dit_qkvf_h2"} <= B2.BH_LEVERS_NORMAL - B2._B2_BH_FAST_DROP <= B2.BH_LEVERS_FAST
     assert {"dit_mask8", "triatt_lofi"} <= B2.BH_LEVERS_FAST
     assert not ({"dit_mask8", "triatt_lofi"} & B2.BH_LEVERS_NORMAL)
     assert "triatt_lofi" not in B2.WH_LEVERS_FAST
@@ -637,7 +637,8 @@ def test_diff3_levers_are_named_boltz2_only_and_blackhole_only():
     diff3 = {"dit_ew_f32", "dit_sparse_a2t", "dit_cond_sh8", "atom_trans_gres"}
     assert diff3 <= frozenset(T.LEVERS)
     assert diff3 <= T.UNGRADED_LEVERS and not diff3 & (T.NORMAL_LEVERS | T.FAST_LEVERS)
-    assert diff3 - {"dit_sparse_a2t"} <= boltz2.BH_LEVERS_NORMAL <= boltz2.BH_LEVERS_FAST
+    assert diff3 - {"dit_sparse_a2t"} <= boltz2.BH_LEVERS_NORMAL
+    assert diff3 - {"dit_sparse_a2t"} - boltz2._B2_BH_FAST_DROP <= boltz2.BH_LEVERS_FAST
     assert {"dit_cond_sh8", "atom_trans_gres"} <= boltz2.WH_LEVERS_NORMAL <= boltz2.WH_LEVERS_FAST
     assert not ({"dit_ew_f32", "dit_sparse_a2t"} & (boltz2.WH_LEVERS_NORMAL | boltz2.WH_LEVERS_FAST))
     # dit_bias8 (kl-sdpadiff) is graded on the same fold and named the same way.
