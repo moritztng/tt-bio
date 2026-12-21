@@ -1,6 +1,6 @@
 {
   "schema": 3,
-  "updated": "2026-12-20",
+  "updated": "2026-12-21",
   "title": "TT-Bio benchmarks: biomolecular structure prediction, design, binding affinity and docking on Tenstorrent hardware",
   "subtitle": "Nine structure-prediction models, four binder-design models, one binding-affinity model and one molecular-docking model at 512 residues, measured on Tenstorrent Blackhole and on NVIDIA H200, B200 and A100.",
   "notes": [
@@ -172,12 +172,12 @@
       "cells": {
         "p150a": {
           "status": "measured",
-          "s_per_fold": 7.09,
+          "s_per_fold": 6.164,
           "n": 4,
-          "spread_pct": 20.04,
+          "spread_pct": 1.62,
           "aiclk_mhz": 1350,
-          "versions": "tt-bio main b5302c5a8, ttnn 0.68.0, qb1 p150a card 0",
-          "when": "2026-12-20T10:53:08Z",
+          "versions": "tt-bio main ce7d4d74c, ttnn 0.68.0, qb1 p150a card 2",
+          "when": "2026-12-21T01:39:16Z",
           "parity": "Passes all 6 release-gate accuracy checks against the reference implementation on Blackhole, with an MSA (tt-bio 469ed1356)",
           "fast": {
             "s_per_fold": 5.786,
@@ -364,12 +364,12 @@
       "cells": {
         "p150a": {
           "status": "measured",
-          "s_per_fold": 30.235,
+          "s_per_fold": 28.903,
           "n": 4,
-          "spread_pct": 0.64,
+          "spread_pct": 0.58,
           "aiclk_mhz": 1350,
-          "versions": "tt-bio main 4e68067a3, ttnn 0.68.0, qb1 p150a card 1",
-          "when": "2026-12-19T01:11:15Z",
+          "versions": "tt-bio main cfd1f524c, ttnn 0.68.0, qb1 p150a card 2",
+          "when": "2026-12-20T22:33:16Z",
           "parity": "Passes its release-gate accuracy check against the reference implementation on Blackhole, with an MSA (tt-bio 469ed1356)",
           "fast": {
             "s_per_fold": 25.805,
@@ -469,12 +469,12 @@
           "when": "2026-12-19T00:25:02Z",
           "parity": "Passes all 4 release-gate accuracy checks against the reference implementation on Blackhole, with an MSA (tt-bio 469ed1356)",
           "fast": {
-            "s_per_fold": 19.047,
+            "s_per_fold": 18.557,
             "n": 4,
-            "spread_pct": 7.72,
+            "spread_pct": 5.44,
             "aiclk_mhz": 1350,
-            "versions": "tt-bio main 6294c2e5e, ttnn 0.68.0, qb1 p150a card 0",
-            "when": "2026-12-20T19:09:18Z"
+            "versions": "tt-bio main cfd1f524c, ttnn 0.68.0, qb1 p150a card 2",
+            "when": "2026-12-20T23:54:30Z"
           }
         },
         "h200": {
@@ -1786,13 +1786,13 @@
         "cells": {
           "p150a": {
             "status": "measured",
-            "s_per_batch": 0.07591,
+            "s_per_batch": 0.07752,
             "n": 7,
-            "spread_pct": 7.39,
+            "spread_pct": 30.37,
             "batch": 7,
             "aiclk_mhz": 1350,
-            "versions": "tt-bio main 5410af1d2, ttnn 0.68.0, qb1 p150a card 1",
-            "when": "2026-12-20T16:26:52Z",
+            "versions": "tt-bio main cfd1f524c, ttnn 0.68.0, qb1 p150a card 2",
+            "when": "2026-12-20T23:40:23Z",
             "parity": "Passes its release-gate accuracy check against the reference implementation on Blackhole (tt-bio 469ed1356)",
             "fast": {
               "s_per_batch": 0.05998,
