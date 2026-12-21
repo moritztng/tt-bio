@@ -1035,9 +1035,10 @@ class OpenFold3(Module):
                 f"fold_many target {k} bucket mismatch")
 
         # Launch per-target diffusion RNG draws on CPU while trunks run on device.
+        _sw_req = max(B, int(os.environ.get("TT_BIO_OF3_SASA_WORKERS", str(B))))
         pool = self.__dict__.get("_host_pool_many")
-        if pool is None:
-            pool = ThreadPoolExecutor(max_workers=min(4, max(1, B)), thread_name_prefix="of3-dis")
+        if pool is None or pool._max_workers < _sw_req:
+            pool = ThreadPoolExecutor(max_workers=max(1, _sw_req), thread_name_prefix="of3-dis")
             self._host_pool_many = pool
         noise_schedule = create_noise_schedule(no_rollout_steps, **self.ns_cfg)
         n_atoms_pre = [int(tk["n_atom"]) for tk in targets]
@@ -1210,7 +1211,7 @@ class OpenFold3(Module):
         sasa_pool = self.__dict__.get("_sasa_pool")
         if sasa_pool is None and B > 1:
             try:
-                _sw = int(os.environ.get("TT_BIO_OF3_SASA_WORKERS", str(min(4, B))))
+                _sw = int(os.environ.get("TT_BIO_OF3_SASA_WORKERS", str(B)))
                 sasa_pool = _SasaWorkerPool(max(1, _sw))
                 self._sasa_pool = sasa_pool
             except Exception:
