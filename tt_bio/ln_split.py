@@ -178,9 +178,13 @@ def _win(win, rows, k, a_lead=1):
     shape = [int(d) for d in t.shape]
     lead = math.prod(shape[:-2])
     if (t.dtype not in (ttnn.bfloat16, ttnn.bfloat8_b) or t.layout != ttnn.TILE_LAYOUT or t.is_sharded() or width != k or off % TILE
-            or off + width > shape[-1] or shape[-1] % TILE or shape[-2] != rows):
+            or off + width > shape[-1] or shape[-1] % TILE):
         return None
     s = shape[-1] // TILE
+    if shape[-2] != rows:
+        if row is None and lead == 1 and rows % TILE == 0 and shape[-2] == a_lead * rows:
+            return s, a_lead * (rows // TILE), off // TILE
+        return None
     if row is not None:
         if not (0 <= row < lead):
             return None
