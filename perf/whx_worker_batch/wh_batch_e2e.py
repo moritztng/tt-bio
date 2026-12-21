@@ -52,7 +52,7 @@ def _make_jobs(n: int, ext: str, payload: bytes) -> list[dict[str, Any]]:
 
 def _extract_job_info(store, run_id: str) -> dict[str, dict[str, Any]]:
     out: dict[str, dict[str, Any]] = {}
-    with store._conn() as conn:
+    with store._connect() as conn:
         rows = conn.execute(
             "SELECT job_id, status, result_json, outputs_json, error FROM jobs WHERE run_id=?",
             (run_id,),
@@ -126,10 +126,12 @@ def _create_run(store, run_id: str, cfg: dict[str, Any], jobs: list[dict[str, An
 
 
 def _worker_info(state, cfg) -> dict[str, Any]:
+    dev = os.environ.get("TT_VISIBLE_DEVICES", "0")
     return {
         "worker_id": "whx-w0",
         "host": os.uname().nodename,
-        "device": os.environ.get("TT_VISIBLE_DEVICES", "0"),
+        "device_id": dev,
+        "label": f"{os.uname().nodename}:{dev}",
         "accelerator": "tenstorrent",
         "warm": state.config_hash or W_HASH_FN(cfg),
         "model": state.model_id,
@@ -225,8 +227,8 @@ def main() -> int:
     try:
         client = ControllerClient(f"http://127.0.0.1:{srv.port}")
         winfo = _worker_info(state, cfg)
-        wmeta = {"dev": winfo["device"], "worker": "whx-w0", "host": winfo["host"],
-                 "accelerator": "tenstorrent", "label": "whx-w0"}
+        wmeta = {"dev": winfo["device_id"], "worker": winfo["worker_id"], "host": winfo["host"],
+                 "accelerator": winfo["accelerator"], "label": winfo["label"]}
 
         # Warmup (compile programs once).
         os.environ["TT_BIO_WORKER_BATCH"] = "1"
