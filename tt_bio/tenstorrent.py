@@ -20717,10 +20717,14 @@ class PairWeightedAveraging(Module):
         rows = int(mc.shape[0])
         pad = -rows % 32
         if pad:
-            z = ttnn.zeros((pad, *tuple(mc.shape)[1:]), dtype=mc.dtype, layout=ttnn.TILE_LAYOUT,
-                           device=mc.device())
+            dev = mc.device()
+            zkey = (device_generation(), pad, tuple(int(d) for d in mc.shape[1:]), mc.dtype)
+            zcache = self.__dict__.setdefault("_zero_pad_cache", {})
+            z = zcache.get(zkey)
+            if z is None or not z.is_allocated():
+                z = zcache[zkey] = ttnn.zeros((pad, *tuple(mc.shape)[1:]), dtype=mc.dtype,
+                                              layout=ttnn.TILE_LAYOUT, device=dev)
             mp = ttnn.concat([mc, z], dim=0)
-            ttnn.deallocate(z)
             out = self._heads_unpadded(mp, ws)
             ttnn.deallocate(mp)
             res = ttnn.slice(out, (0, 0, 0), (rows, *tuple(out.shape)[1:]))
