@@ -185,18 +185,25 @@ def _attn_fp32(q, k, v, attn_mask, scale, ck, accurate_softmax: bool = False):
     return ttnn.typecast(ctx, _DTYPE)
 
 
-def _sdpa32_mask(bias, scale):
+def _sdpa32_mask(bias, scale, key_masked: bool = False):
     """The cached pair bias as the `_sdpa32` mask under dit_qkvf: fp32 (or bf16/bfp8 via `sdpa32_mask_lowp`),
-    divided by `scale` (the program scales its mask with the scores), padded to `sdpa32_rows`."""
+    divided by `scale` (the program scales its mask with the scores), padded to `sdpa32_rows`.
+
+    When `key_masked` is True, padded keys share a 16-wide bfp8 exponent block with real pair biases, so
+    `dit_mask8` must keep the mask in bfloat16 (no shared exponent) instead of flushing neighbors to zero."""
     f32 = ttnn.float32
     b = ttnn.typecast(bias, f32)
     m = ttnn.multiply(b, 1.0 / scale)
     ttnn.deallocate(b)
-    if sdpa32_rows(int(m.shape[-1])) == int(m.shape[-1]):
-        return sdpa32_mask_lowp(m)
-    mp = sdpa32_mask(m)
-    ttnn.deallocate(m)
-    return sdpa32_mask_lowp(mp)
+    if sdpa32_rows(int(m.shape[-1])) != int(m.shape[-1]):
+        mp = sdpa32_mask(m)
+        ttnn.deallocate(m)
+        m = mp
+    if key_masked and lever("dit_mask8"):
+        mt = ttnn.typecast(m, ttnn.bfloat16)
+        ttnn.deallocate(m)
+        return mt
+    return sdpa32_mask_lowp(m)
 
 
 def _sdpa_bf16(q, k, v, attn_mask, scale):
@@ -606,7 +613,7 @@ class AttentionPairBias(Module):
             ttnn.deallocate(pair_bias)
             pair_bias = masked
         if lever("dit_qkvf"):  # cache the fp32 mask in place of the bf16 bias
-            m = _sdpa32_mask(pair_bias, head_dim**-0.5)
+            m = _sdpa32_mask(pair_bias, head_dim**-0.5, key_masked=(key_mask is not None))
             ttnn.deallocate(pair_bias)
             pair_bias = m
         return pair_bias
