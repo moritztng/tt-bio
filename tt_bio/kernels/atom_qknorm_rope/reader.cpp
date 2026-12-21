@@ -3,14 +3,21 @@
 #include "ttnn/kernel/dataflow/generate_reduce_scaler.hpp"
 
 static inline void make_rot_half_bf16(uint32_t src_addr, uint32_t dst_addr) {
-    const volatile tt_l1_ptr uint32_t* s = reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(src_addr);
-    volatile tt_l1_ptr uint32_t* d = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(dst_addr);
-    for (uint32_t i = 0; i < 128; ++i) {
-        d[i]       = s[128 + i] ^ 0x80008000u;
-        d[128 + i] = s[i];
-        d[256 + i] = s[384 + i] ^ 0x80008000u;
-        d[384 + i] = s[256 + i];
+    const tt_l1_ptr uint32_t* __restrict s = reinterpret_cast<const tt_l1_ptr uint32_t*>(src_addr);
+    tt_l1_ptr uint32_t* __restrict d = reinterpret_cast<tt_l1_ptr uint32_t*>(dst_addr);
+    asm volatile("" ::: "memory");
+    constexpr uint32_t SGN = 0x80008000u;
+    for (uint32_t i = 0; i < 128; i += 4) {
+        uint32_t a0 = s[i + 0], b0 = s[128 + i + 0], c0 = s[256 + i + 0], e0 = s[384 + i + 0];
+        uint32_t a1 = s[i + 1], b1 = s[128 + i + 1], c1 = s[256 + i + 1], e1 = s[384 + i + 1];
+        uint32_t a2 = s[i + 2], b2 = s[128 + i + 2], c2 = s[256 + i + 2], e2 = s[384 + i + 2];
+        uint32_t a3 = s[i + 3], b3 = s[128 + i + 3], c3 = s[256 + i + 3], e3 = s[384 + i + 3];
+        d[i + 0] = b0 ^ SGN; d[128 + i + 0] = a0; d[256 + i + 0] = e0 ^ SGN; d[384 + i + 0] = c0;
+        d[i + 1] = b1 ^ SGN; d[128 + i + 1] = a1; d[256 + i + 1] = e1 ^ SGN; d[384 + i + 1] = c1;
+        d[i + 2] = b2 ^ SGN; d[128 + i + 2] = a2; d[256 + i + 2] = e2 ^ SGN; d[384 + i + 2] = c2;
+        d[i + 3] = b3 ^ SGN; d[128 + i + 3] = a3; d[256 + i + 3] = e3 ^ SGN; d[384 + i + 3] = c3;
     }
+    asm volatile("" ::: "memory");
 }
 
 void kernel_main() {
