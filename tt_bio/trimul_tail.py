@@ -355,7 +355,7 @@ def _sigpoly(allow_lut2=False, allow_lut2z=False, t2=False, resid=None, retile=T
     if allow_lut2 or allow_lut2z:
         is_wormhole = _tt().is_wormhole
         if not is_wormhole():
-            if allow_lut2z and _lever("trimul_t1_lut2z"):
+            if allow_lut2z and (_lever("trimul_t1_lut2z") or _lever("trimul_t1_lut2z_c4")):
                 return 4
             if allow_lut2 and _lever("trimul_sig_lut2"):
                 return 3
@@ -3231,7 +3231,7 @@ def _t1_or_select_cfg(pkey, mask_tag, nb, w8, split, b8, il, fg, dbl_out, fgd, z
 def _build_t1(x, ln_w, ln_b, wpT, wgT, wgo, outs, grid, ckc, mask, eps, il, nb, b8=False, group=0, ln1=0, xn=None,
               split=False, mcast=False, fg=False, pair=False, launch=None, stats=None, gm=False, opts=None,
               no_gb=0, xn8=False, b8b=False, wstream=False, wpair=0, pair4=None,
-              zpipe=None, gout_fl=None, outer_res=None, z_out=None, t1_or_cfg=None):
+              zpipe=None, gout_fl=None, outer_res=None, z_out=None, t1_or_cfg=None, wpair_trid=None):
     """The program of channel group `group` of the T1_PLANS entry for this call, `il` row tiles per item.
     `ln1` (T1_LN1): 1 the launch also writes xn into `xn`, 2 it reads xn as `x` and runs no layer_norm.
     `launch`: this launch's (Q0, QN, N0, NG) from t1_layout, else t1_group's for `group`.
@@ -3344,8 +3344,9 @@ def _build_t1(x, ln_w, ln_b, wpT, wgT, wgo, outs, grid, ckc, mask, eps, il, nb, 
         abl.append(("T1_WPAIR", str(wpair)))
         if T1_WPAIR_OP:
             abl.append(("T1_WPAIR_OP", str(int(T1_WPAIR_OP))))
-        if T1_WPAIR_TRID:
-            abl.append(("T1_WPAIR_TRID", str(int(T1_WPAIR_TRID))))
+        eff_wpair_trid = int(T1_WPAIR_TRID) if wpair_trid is None else int(wpair_trid)
+        if eff_wpair_trid:
+            abl.append(("T1_WPAIR_TRID", str(eff_wpair_trid)))
         if use_pair4:
             abl.append(("T1_PAIR4", "1"))
     eff_zpipe = int(T1_ZPIPE) if zpipe is None else int(zpipe)
@@ -3716,6 +3717,20 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
     outs = (whole or a_b()) + [gout]
     no_gb = no_gb_or
     xn8 = xn8_or
+    eff_wpair_trid = int(T1_WPAIR_TRID)
+    if (not is_wormhole()) and _lever("trimul_t1_lut2z_c4") and not bh_fg and sp_sig == 4 and want_wpair:
+        # rfn-bh-t1-sweep Stage 2b winner (opt-in BH-only): common nostall + wfl=1 + wpair_trid=1 on both legs.
+        # Non-OR tri_in adds c4 (pair4=0 while keeping T1_GATH_WR=2, zpre=3, fgd=4, gout_fl=4, q_order=2);
+        # T1OR tri_out keeps pair4=1 and zpre=2 (zpre=3 hangs T1OR, gout_fl>=4 disallowed on T1OR).
+        eff_wpair_trid = 1
+        if use_or:
+            t1_opts = t1_opts[:5] + (1, True) + t1_opts[7:]
+        else:
+            eff_gout_fl = 4
+            gwr_in = 2 if (want_gwrp4 or t1_opts[9]) else t1_opts[9]
+            want_pair4 = False
+            want_gwrp4 = False
+            t1_opts = t1_opts[:3] + (2, t1_opts[4], 1, True, t1_opts[7], t1_opts[8], gwr_in, 4, 3)
     or_opts = _t1_or_eff_opts() if use_or else None
     key = ("t1", l1_out, tuple(x.padded_shape), x.dtype, tuple(wpT.padded_shape), tuple(wgo.padded_shape), tuple(grid),
            ckc, mask is not None, float(eps), sp_sig, RNE, nb,
@@ -3725,7 +3740,7 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
            (T1_LN_RFID, T1_LN_QFID, T1_LN_CFID),
            pair, stats is not None, T1_STATS_RND, wstream, want_wpair,
            int(T1_WPAIR_OP), int(want_pair4), int(want_gwrp4), eff_zpipe, eff_gout_fl,
-           int(T1_WPAIR_TRID), T1_PROF is not None, use_or,
+           eff_wpair_trid, T1_PROF is not None, use_or,
            or_cfg if use_or else None,
            (int(or_opts["wr_mode"]), int(bool(or_opts["zo_op"])), int(or_opts["pfid"]), int(or_opts["qfid"]),
             int(bool(or_opts["no_pre"])), _t1_or_ln_mb_eff(or_cfg[0], or_cfg[2], ln_mb_opt=or_opts["ln_mb"]),
@@ -3791,7 +3806,7 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
                 split, mcast, fg, pair, lay[g], row_stats, gm, opts=opts_g, no_gb=no_gb, xn8=xn8, b8b=b8b,
                 wstream=wstream, wpair=wp_g, pair4=p4_g, zpipe=eff_zpipe, gout_fl=eff_gout_fl,
                 outer_res=outer_res if use_or else None, z_out=z_out if use_or else None,
-                t1_or_cfg=or_cfg if use_or else None)
+                t1_or_cfg=or_cfg if use_or else None, wpair_trid=eff_wpair_trid)
         src = xn if ln1 == 2 else x
         r_addrs = (src.buffer_address(), wpT.buffer_address(), wgT.buffer_address(),
                    wgo.buffer_address(), ln_w.buffer_address(), ln_b.buffer_address(),
