@@ -47,9 +47,9 @@ import os
 import ttnn
 
 from . import ops
-from .tenstorrent import (Module, Pairformer, TraceScratch, accurate_softmax_site,
-                          device_generation, dram_rise, msa_embed,
-                          trace_region_size, triatt_sdpa_hifi_site)
+from .tenstorrent import (Module, Pairformer, TraceScratch, _PROGRAM_CACHE_GEN,
+                          accurate_softmax_site, device_generation, dram_rise,
+                          msa_embed, trace_region_size, triatt_sdpa_hifi_site)
 from .openfold3_weights import remap_pairformer_stack, is_openbind, _sub
 
 # `m` up to this size stays on the chip for the whole trunk, up to this many tokens; past either, it
@@ -252,6 +252,8 @@ class OF3Trunk(Module):
         a_tmpl = self.template.features(template_feat)
         pf_trace = (os.environ.get("TT_BIO_OF3_PF_TRACE", "0") == "1"
                     and trace_region_size() > 0 and not ops.taping())
+        msa_trace = (os.environ.get("TT_BIO_OF3_MSA_TRACE", "0") == "1"
+                     and trace_region_size() > 0 and not ops.taping())
         for cyc in range(self.num_cycles):
             if progress_fn:
                 progress_fn("trunk", step=cyc, total=self.num_cycles)
@@ -260,7 +262,10 @@ class OF3Trunk(Module):
                                    pair_mask, attn_mask)
             z = ttnn.add(z, z_tmpl)
             ttnn.deallocate(z_tmpl)
-            z = self.msa_module(m, z, pair_mask, attn_mask)[1]   # device 4-block MSA module (degraded z); m reused next cycle
+            if msa_trace:
+                z = self._msa_traced(m, z, pair_mask, attn_mask, same_masks=(cyc > 0))
+            else:
+                z = self.msa_module(m, z, pair_mask, attn_mask)[1]   # device 4-block MSA module (degraded z); m reused next cycle
             s = self.glue.glue_s(s, s_init)              # device s-glue
             if pf_trace:
                 s, z = self._pairformer_traced(
@@ -277,16 +282,135 @@ class OF3Trunk(Module):
             s, z = block(s, z, pair_mask, attn_mask, attn_mask, None, None, None)
         return s, z
 
+    def _release_pf_traces(self, dev=None):
+        traces = self.__dict__.get("_pf_traces")
+        if traces:
+            for tr in traces.values():
+                for st in tr.get("spans", ()):
+                    if dev is not None and st.get("tid") is not None:
+                        try:
+                            ttnn.release_trace(dev, st["tid"])
+                        except Exception:
+                            pass
+                    for k in ("s", "z", "pm", "am"):
+                        t = st.get(k)
+                        if t is not None and t.is_allocated():
+                            ttnn.deallocate(t)
+                    out = st.get("out")
+                    if out is not None:
+                        for t in out:
+                            if t is not None and t.is_allocated():
+                                ttnn.deallocate(t)
+            traces.clear()
+        scratch = self.__dict__.pop("_pf_trace_scratch", None)
+        if scratch is not None:
+            try:
+                scratch.release()
+            except Exception:
+                pass
+
+    def _release_msa_traces(self, dev=None):
+        traces = self.__dict__.get("_msa_traces")
+        if traces:
+            for tr in traces.values():
+                if dev is not None and tr.get("tid") is not None:
+                    try:
+                        ttnn.release_trace(dev, tr["tid"])
+                    except Exception:
+                        pass
+                for k in ("m", "z", "pm", "am", "out"):
+                    t = tr.get(k)
+                    if t is not None and t.is_allocated():
+                        ttnn.deallocate(t)
+            traces.clear()
+        scratch = self.__dict__.pop("_msa_trace_scratch", None)
+        if scratch is not None:
+            try:
+                scratch.release()
+            except Exception:
+                pass
+
+    def _msa_traced(self, m, z, pair_mask, attn_mask, *, same_masks: bool = False):
+        dev = z.device()
+        gen = device_generation()
+        pc_gen = _PROGRAM_CACHE_GEN[0]
+        if self.__dict__.get("_msa_trace_gen") != (gen, pc_gen):
+            self._release_msa_traces(dev if self.__dict__.get("_msa_trace_gen", (None,))[0] == gen else None)
+            self._msa_trace_gen = (gen, pc_gen)
+            self.__dict__.pop("_msa_trace_warm", None)
+        key = (gen, pc_gen, tuple(m.shape), m.dtype, tuple(z.shape), z.dtype,
+               pair_mask is not None, attn_mask is not None)
+        traces = self.__dict__.setdefault("_msa_traces", {})
+        failed = self.__dict__.setdefault("_msa_trace_failed", set())
+        if key in failed:
+            return self.msa_module(m, z, pair_mask, attn_mask)[1]
+        tr = traces.get(key)
+        if tr is not None:
+            ttnn.copy(z, tr["z"])
+            if not (same_masks and os.environ.get("TT_BIO_OF3_MSA_TRACE_SKIP_M", "0") == "1"):
+                ttnn.copy(m, tr["m"])
+            if not (same_masks and os.environ.get("TT_BIO_OF3_MSA_TRACE_SKIP_MASK", "0") == "1"):
+                if pair_mask is not None:
+                    ttnn.copy(pair_mask, tr["pm"])
+                if attn_mask is not None:
+                    ttnn.copy(attn_mask, tr["am"])
+            ttnn.execute_trace(dev, tr["tid"], cq_id=0, blocking=False)
+            return tr["out"]
+        warm = self.__dict__.setdefault("_msa_trace_warm", {})
+        warm[key] = warm.get(key, 0) + 1
+        if warm[key] < 2:
+            return self.msa_module(m, z, pair_mask, attn_mask)[1]
+        if traces:
+            self._release_msa_traces(dev)
+        m_buf = z_buf = pm_buf = am_buf = None
+        try:
+            scratch = self.__dict__.get("_msa_trace_scratch")
+            if scratch is None or scratch.dev is not dev:
+                scratch = self._msa_trace_scratch = TraceScratch(dev)
+            m_buf = ttnn.clone(m)
+            z_buf = ttnn.clone(z)
+            pm_buf = ttnn.clone(pair_mask) if pair_mask is not None else None
+            am_buf = ttnn.clone(attn_mask) if attn_mask is not None else None
+            def _probe():
+                return self.msa_module(ttnn.clone(m_buf), ttnn.clone(z_buf), pm_buf, am_buf)[1]
+            ttnn.synchronize_device(dev)
+            out_p, rise = dram_rise(dev, _probe)
+            need = rise + rise // 4 + scratch.CHUNK
+            held = {}
+            def _cap():
+                held["out"] = self.msa_module(ttnn.clone(m_buf), ttnn.clone(z_buf), pm_buf, am_buf)[1]
+            tids = scratch.capture(need, max(need, 6 * need // 4), [_cap], settle=lambda: None)
+            if tids is None:
+                raise RuntimeError(f"no DRAM hole of {need >> 20} MiB for msa_trace")
+            traces[key] = dict(tid=tids[0], m=m_buf, z=z_buf, pm=pm_buf, am=am_buf, out=held["out"])
+            print(f"[msa_trace] captured rise={rise>>20}MiB need={need>>20}MiB", flush=True)
+            return out_p
+        except Exception as exc:
+            for _b in (m_buf, z_buf, pm_buf, am_buf):
+                if _b is not None and _b.is_allocated():
+                    try:
+                        ttnn.deallocate(_b)
+                    except Exception:
+                        pass
+            print(f"[msa_trace] capture refused ({type(exc).__name__}): {str(exc).splitlines()[0][:220]}", flush=True)
+            failed.add(key)
+            return self.msa_module(m, z, pair_mask, attn_mask)[1]
+
     def _pairformer_traced(self, s, z, pair_mask, attn_mask, *, clone_out: bool, same_masks: bool = False):
         dev = s.device()
         gen = device_generation()
+        pc_gen = _PROGRAM_CACHE_GEN[0]
+        if self.__dict__.get("_pf_trace_gen") != (gen, pc_gen):
+            self._release_pf_traces(dev if self.__dict__.get("_pf_trace_gen", (None,))[0] == gen else None)
+            self._pf_trace_gen = (gen, pc_gen)
+            self.__dict__.pop("_pf_trace_warm", None)
         chunk = int(os.environ.get("TT_BIO_OF3_PF_TRACE_CHUNK", "0") or 0)
         n_blk = len(self.pairformer.blocks)
         if chunk <= 0 or chunk >= n_blk:
             spans = [(0, n_blk)]
         else:
             spans = [(a, min(a + chunk, n_blk)) for a in range(0, n_blk, chunk)]
-        key = (gen, tuple(s.shape), s.dtype, tuple(z.shape), z.dtype,
+        key = (gen, pc_gen, tuple(s.shape), s.dtype, tuple(z.shape), z.dtype,
                pair_mask is not None, attn_mask is not None, tuple(spans))
         traces = self.__dict__.setdefault("_pf_traces", {})
         failed = self.__dict__.setdefault("_pf_trace_failed", set())
@@ -312,9 +436,13 @@ class OF3Trunk(Module):
         warm[key] = warm.get(key, 0) + 1
         if warm[key] < 2:
             return self.pairformer(s, z, pair_mask, attn_mask, attn_mask)
+        # Release any stale shape/span traces before capturing a new one.
+        if traces:
+            self._release_pf_traces(dev)
         # Capture every span into one DRAM-fenced TraceScratch hole.
         # Pairformer mutates/deallocates its inputs (add_to_input=True), so each
         # capture starts by cloning its dedicated pristine input buffers.
+        span_entries = []
         try:
             if len(spans) == 1 and spans[0] == (0, n_blk):
                 call_fn = lambda s_, z_, pm_, am_: self.pairformer(s_, z_, pm_, am_, am_)
@@ -323,7 +451,6 @@ class OF3Trunk(Module):
             scratch = self.__dict__.get("_pf_trace_scratch")
             if scratch is None or scratch.dev is not dev:
                 scratch = self._pf_trace_scratch = TraceScratch(dev)
-            span_entries = []
             # Run eager once per span to measure DRAM rise and advance (s, z).
             s_cur, z_cur = s, z
             max_rise = 0
@@ -368,6 +495,14 @@ class OF3Trunk(Module):
             print(f"[pf_trace] captured {len(spans)} span(s) {spans} rise={max_rise>>20}MiB need={need>>20}MiB", flush=True)
             return s_cur, z_cur
         except Exception as exc:
+            for e in span_entries:
+                for k in ("s", "z", "pm", "am"):
+                    _b = e.get(k)
+                    if _b is not None and _b.is_allocated():
+                        try:
+                            ttnn.deallocate(_b)
+                        except Exception:
+                            pass
             print(f"[pf_trace] capture refused ({type(exc).__name__}): {str(exc).splitlines()[0][:220]}", flush=True)
             failed.add(key)
             return self.pairformer(s, z, pair_mask, attn_mask, attn_mask)
