@@ -2380,15 +2380,28 @@ class DiffusionModule(_KeyedWeights):
             dev.arch(), math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, packer_l1_acc=False)
         host = lambda t, dt=f32: ttnn.from_torch(t.float().contiguous(), layout=ttnn.TILE_LAYOUT, dtype=dt)
         up = lambda t: ttnn.to_device(host(t), dev)
+        # Upload eps row-major as (M, N // 32, 96) and tilize on device inside the captured step,
+        # mirroring openfold3_sample_diffusion.py (skips per-step CPU tilize on (M, N, 3)).
+        eps_rm = (N % 32 == 0)
+        sched_cache = self.__dict__.setdefault("_edm_sched_cache", {})
 
         def inputs(k):
             R, tr, eps, t_hat, sigma_t, eta = draw(k)
             if pad:
                 eps = F.pad(eps, (0, 0, 0, pad), value=_pad_poison())
-            sc = edm_step_scalars(t_hat, sigma_t, self.SIGMA_DATA, float(eta))
-            fou = self._fourier(torch.tensor([t_hat], dtype=torch.float32))
-            return ([host(torch.tensor(v, dtype=torch.float64).reshape(1, 1, 1)) for v in sc],
-                    host(fou, self.dtype), host(R), host(tr), host(eps))
+            skey = (float(t_hat), float(sigma_t), float(eta), float(self.SIGMA_DATA), self.dtype)
+            cached = sched_cache.get(skey)
+            if cached is None:
+                sc = edm_step_scalars(t_hat, sigma_t, self.SIGMA_DATA, float(eta))
+                fou = self._fourier(torch.tensor([t_hat], dtype=torch.float32))
+                cached = ([host(torch.tensor(v, dtype=torch.float64).reshape(1, 1, 1)) for v in sc],
+                          host(fou, self.dtype))
+                if len(sched_cache) < 4096:
+                    sched_cache[skey] = cached
+            eps_h = (ttnn.from_torch(eps.float().reshape(M, N // 32, 96).contiguous(),
+                                     layout=ttnn.ROW_MAJOR_LAYOUT, dtype=f32)
+                     if eps_rm else host(eps))
+            return (cached[0], cached[1], host(R), host(tr), eps_h)
 
         x_dev = up(F.pad(x, (0, 0, 0, pad), value=_pad_poison()) if pad else x)
         mrow_h = torch.zeros(M, 1, N)
@@ -2410,13 +2423,17 @@ class DiffusionModule(_KeyedWeights):
 
         def step():
             inv_s, c_skip, c_out, inv_t, h = st_sc
-            fou, R, tr, eps = st
+            fou, R, tr, eps_in = st
+            eps = (ttnn.to_layout(ttnn.reshape(eps_in, (M, N, 3)), ttnn.TILE_LAYOUT)
+                   if eps_rm else eps_in)
             x0, x0_own = zero_pad(x_dev)                        # the mean contracts over the atom tiles
             mean = matmul_f32(mrow, x0, ckc)                    # (M, 1, 3)
             xc = ttnn.subtract(x0, mean)
             xr = matmul_f32(xc, R, ckc)
             xa = ttnn.add(xr, tr)
             xn = ttnn.add(xa, eps)
+            if eps_rm:
+                ttnn.deallocate(eps)
             r0 = ttnn.multiply(xn, inv_s)
             r, r_own = zero_pad(r0)                             # the denoise reads what an upload holds
             rd = ttnn.typecast(r, self.dtype) if self.dtype != f32 else r
