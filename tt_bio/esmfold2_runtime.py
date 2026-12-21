@@ -2133,7 +2133,15 @@ _BH_NORMAL_ONLY = ("trimul_t1", "trimul_t1_c256", "trimul_t2", "trimul_t2cm", "t
 # +0.13], top-pose median 0.63 A vs 1.47 A seed floor, docking 33 -> 33 of 44; -Fast normal CA-lDDT +0.0002 [-0.0012,
 # +0.0015], I-RMSD -0.11 A [-0.92, +0.52], 0.86 A vs 1.36 A, docking 24 -> 24; ESMFold2 --fast -0.0003 [-0.0023,
 # +0.0021], 0.68 A vs 1.34 A, docking 31 -> 32; -Fast --fast +0.0010 [-0.0006, +0.0028], 0.94 A vs 1.43 A, 24 -> 24.
-_WH_NORMAL_EXTRA = "+ef2_lm_combine+lm_qk_chain+trimul_t2fold+trimul_gin_w8+ef2_msa_ffn+trimul_x8+pair_x8t"
+# Bit-exact WH normal stack (spd-m-esmfold-8 w36/w37/w38, Galaxy .103 at 1000 MHz, identical CIF digests on every cell):
+# ef2f 512 normal 13.296 -> 12.790 s (-3.81%, cif cc9e9e11c92ceff0); esmf 512 normal 21.619 -> 21.082 s (-2.48% with
+# t2k+dts8 alone, cif 212c220e28ad43f8); ef2f 1280 normal 99.799 -> 98.999 s (-0.80% with t2k alone, cif 94baad18ae0bf00f).
+# Paired with `_WH_NORMAL_KNOBS` below (strictly saved/restored inside `fold_scope`).
+_WH_NORMAL_EXTRA = (
+    "+ef2_lm_combine+lm_qk_chain+trimul_t2fold+trimul_gin_w8+ef2_msa_ffn+trimul_x8+pair_x8t"
+    "+ef2_keep_mul+ef2_conf_rm+ef2_conf_flat+ef2_atom_a2t_relu+ef2_atom_sparse_bmm+ef2_atom_gather_emb"
+    "+dit_qsplit+dit_gres+dit_gres_96+adaln_at+ef2_step_rm"
+)
 # lm_gate_ng keeps the 6B's SwiGLU gate on binary_ng in both modes (esmc._lm_gate_legacy, on for Wormhole elsewhere):
 # the legacy multiply is graded on ESMC's embeddings (6B pcc vs fp32 -0.00002 / +0.00001), not yet on a fold.
 # ef2_atom_rope is exact (rotate_half as a +-1 permutation matmul): ESMFold2-Fast 512 aa --fast CIF identical with and
@@ -2357,6 +2365,21 @@ _BH_KNOBS = (
 )
 
 
+_WH_NORMAL_KNOBS = (
+    ("trimul_tail", "T2_GPACE", 2),
+    ("trimul_tail", "T2_STAGE_DBL", True),
+    ("trimul_tail", "T2_LN_BATCH", True),
+    ("trimul_tail", "T2_LN_FUSED", 3),
+    ("trimul_tail", "T1_GATH_WR", 2),
+    ("trimul_tail", "T1_H_OUTER", True),
+    ("trimul_tail", "T1_RR", True),
+    ("trimul_tail", "T1_GOUT_FL", 2),
+    ("trimul_tail", "T1_PSIG_NOSTALL", True),
+    ("trimul_tail", "T1_ZPRE", 3),
+    ("bmm_res", "DRAM_TAIL_SPLIT", 8),
+)
+
+
 _WH_FAST_KNOBS = (
     ("trimul_tail", "T1_NB", {(12, 16, 12): 8, (8, 16, 8): 4}),
     ("trimul_tail", "T1_GATH_WR", 2),
@@ -2418,6 +2441,12 @@ def _bh_knob_scope():
 
 
 @contextlib.contextmanager
+def _wh_normal_knob_scope():
+    with _apply_knob_scope(_WH_NORMAL_KNOBS):
+        yield
+
+
+@contextlib.contextmanager
 def _wh_fast_knob_scope():
     with _apply_knob_scope(_WH_FAST_KNOBS):
         yield
@@ -2425,7 +2454,8 @@ def _wh_fast_knob_scope():
 
 def fold_scope(fast: bool):
     """The context ESMFold2 builds and folds in: `lever_scope(fold_levers(fast))` (+ `_wh_fast_knob_scope` on
-    default Wormhole `--fast`, or `_bh_knob_scope` when `ef2_bh_knobs` is armed)."""
+    default Wormhole `--fast`, `_wh_normal_knob_scope` on default Wormhole normal, or `_bh_knob_scope` when
+    `ef2_bh_knobs` is armed)."""
     from tt_bio import tenstorrent
 
     @contextlib.contextmanager
@@ -2433,8 +2463,8 @@ def fold_scope(fast: bool):
         spec = os.environ.get("TT_BIO_LEVERS", "").strip()
         with contextlib.ExitStack() as stack:
             stack.enter_context(tenstorrent.lever_scope(fold_levers(fast)))
-            if is_wormhole() and fast and spec[:1] in ("", "+", "-"):
-                stack.enter_context(_wh_fast_knob_scope())
+            if is_wormhole() and spec[:1] in ("", "+", "-"):
+                stack.enter_context(_wh_fast_knob_scope() if fast else _wh_normal_knob_scope())
             elif tenstorrent.lever("ef2_bh_knobs"):
                 stack.enter_context(_bh_knob_scope())
             yield
