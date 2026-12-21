@@ -33,6 +33,10 @@ void kernel_main() {
     constexpr uint32_t cb_g = tt::CBIndex::c_17;
     constexpr uint32_t cb_zero = tt::CBIndex::c_26;
     constexpr uint32_t TB = 2048;
+#ifndef W_TB
+#define W_TB 2048
+#endif
+    constexpr uint32_t WT_B = W_TB;
     constexpr uint32_t W_TILES = KT * 4 * KT; // 64
     constexpr uint32_t HALF_W = W_TILES / 2;  // 32
     constexpr uint32_t QKV_T = 3 * KT;
@@ -59,22 +63,22 @@ void kernel_main() {
             noc_semaphore_inc(get_noc_addr(s0_xy >> 16, s0_xy & 0xffff, get_semaphore(0)), 1);
         }
         if (sender_id == 0) {
-            for (uint32_t t = 0; t < HALF_W; ++t) noc_async_read_page(t, aw, w_ptr + t * TB);
+            for (uint32_t t = 0; t < HALF_W; ++t) noc_async_read_page(t, aw, w_ptr + t * WT_B);
             noc_async_read_barrier();
             noc_semaphore_wait(ready, ncores - 1);
             noc_semaphore_set(ready, 0);
-            noc_async_write_multicast(w_ptr, m | w_ptr, HALF_W * TB, ncores - 1, true);
+            noc_async_write_multicast(w_ptr, m | w_ptr, HALF_W * WT_B, ncores - 1, true);
             *v0 = 1;
             noc_semaphore_set_multicast(get_semaphore(1), m | get_semaphore(1), ncores - 1);
             noc_async_write_barrier();
             noc_semaphore_wait(v1, 1);
         } else if (sender_id == 1) {
-            const uint32_t p1 = w_ptr + HALF_W * TB;
-            for (uint32_t t = HALF_W; t < W_TILES; ++t) noc_async_read_page(t, aw, w_ptr + t * TB);
+            const uint32_t p1 = w_ptr + HALF_W * WT_B;
+            for (uint32_t t = HALF_W; t < W_TILES; ++t) noc_async_read_page(t, aw, w_ptr + t * WT_B);
             for (uint32_t t = 0; t < KT; ++t) noc_async_read_page(t, aqb, qb_ptr + t * TB);
             noc_async_read_barrier();
             noc_semaphore_wait(v0, 1);
-            noc_async_write_multicast(p1, m | p1, HALF_W * TB, ncores - 1, false);
+            noc_async_write_multicast(p1, m | p1, HALF_W * WT_B, ncores - 1, false);
             noc_async_write_multicast(qb_ptr, m | qb_ptr, KT * TB, ncores - 1, true);
             *v1 = 1;
             noc_semaphore_set_multicast(get_semaphore(2), m | get_semaphore(2), ncores - 1);
@@ -86,7 +90,7 @@ void kernel_main() {
         noc_semaphore_set(v0, 0);
         noc_semaphore_set(v1, 0);
     } else {
-        for (uint32_t t = 0; t < W_TILES; ++t) noc_async_read_page(t, aw, w_ptr + t * TB);
+        for (uint32_t t = 0; t < W_TILES; ++t) noc_async_read_page(t, aw, w_ptr + t * WT_B);
         for (uint32_t t = 0; t < KT; ++t) noc_async_read_page(t, aqb, qb_ptr + t * TB);
         noc_async_read_barrier();
     }
