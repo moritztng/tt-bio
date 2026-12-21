@@ -421,7 +421,7 @@ def _disto_from_dev(dh_wrap, z):
     ttnn.deallocate(ht)
     ttnn.add_(h, dm.b)
     L = z.seq_len
-    if (T.lever("ef2_disto_lane") and not is_wormhole() and hostlane.enabled()
+    if (T.lever("ef2_disto_lane") and hostlane.enabled()
             and h.dtype == ttnn.bfloat16 and h.layout == ttnn.TILE_LAYOUT):
         rm = ttnn.to_layout(h, ttnn.ROW_MAJOR_LAYOUT)
         ttnn.deallocate(h)
@@ -545,7 +545,7 @@ def _expectations_proj_dev(lg, vecs, ck):
     import ttnn
     from .tenstorrent import lever
     if (os.environ.get("TT_BIO_ESMFOLD2_CONF_EXP_BF16", "0") == "1"
-            or (lever("ef2_conf_exp_bf16") and not is_wormhole())):
+            or lever("ef2_conf_exp_bf16")):
         x = lg if lg.dtype == ttnn.bfloat16 else ttnn.typecast(lg, ttnn.bfloat16)
         m = ttnn.max(x, dim=-1, keepdim=True)
         d = ttnn.subtract(x, m)
