@@ -68,8 +68,11 @@ echo "$(stamp) [cpu] pytest"
   2>&1 | tee "$OUT/pytest_cpu.txt"
 
 while :; do
-  python3 "$HOME/spd/feed/book.py" add "$OWNER" "$CARD" "$BOOK_S" --note "rfn-bh-tok-w8-promote multi-shape smokes + optional grade128" >/dev/null 2>&1 || true
   read -r WIN_START WIN_END WIN_CARD <<< "$(read_window)"
+  if [ "$WIN_START" = "0" ]; then
+    python3 "$HOME/spd/feed/book.py" add "$OWNER" "$CARD" "$BOOK_S" --note "rfn-bh-tok-w8-promote multi-shape smokes + optional grade128" >/dev/null 2>&1 || true
+    read -r WIN_START WIN_END WIN_CARD <<< "$(read_window)"
+  fi
   now=$(date +%s)
   if [ "$WIN_START" = "0" ]; then
     echo "$(stamp) booking missing for $OWNER; retrying in 30s"
