@@ -17899,6 +17899,8 @@ class PairformerLayer(Module):
         # (8.38e-03 against upstream bf16's 2.31e-03 at the 64-token crop, 3.26e-03 with the
         # residual in fp32; perf/of3t_msafwd). Every op still receives a bf16 copy.
         self.z_fp32_residual = z_fp32_residual
+        # Precision/speed levers dropped for this block alone (e.g. Mol-1 tail bf16).
+        self.drop_levers: frozenset[str] = frozenset()
         # Triangle attention is the biggest softmax site in the stack, and the accurate-softmax
         # chain only reaches it on the fp32_softmax route. `None` keeps whatever the layer's
         # `accurate_softmax` says, so no existing caller changes; a caller that measured the
@@ -18035,6 +18037,18 @@ class PairformerLayer(Module):
         """`trans_mask_z` / `trans_mask_s` are upstream's `pair_trans_mask` / `single_trans_mask`
         (D174), already shaped to broadcast. `Pairformer` builds them once per stack call rather
         than once per block; a caller that passes neither computes exactly what it does today."""
+        drop = self.drop_levers
+        if drop:
+            global _LEVERS
+            prev = _LEVERS
+            _LEVERS = prev - drop
+            self.drop_levers = frozenset()
+            try:
+                return self(s, z, mask, attn_mask_start, attn_mask_end,
+                            extra_attn_bias, trans_mask_z, trans_mask_s)
+            finally:
+                self.drop_levers = drop
+                _LEVERS = prev
         wide = self.z_fp32_residual and ops.taping()
         if not ops.taping() and trans_mask_z is None:
             # Each op returns z + its update. Where its blocks join on the host they carry their own
