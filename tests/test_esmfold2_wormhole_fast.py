@@ -114,9 +114,9 @@ def test_mode_sets_per_arch(monkeypatch, wormhole):
                        "ef2_atom_gather_emb", "dit_qsplit", "dit_gres", "dit_gres_96", "adaln_at", "ef2_step_rm")
     if wormhole:
         assert all(n in normal_set for n in wh_normal_exact)
-    # WH --fast wave 13+15 additions (off WH normal; ws_ln_resid/ws_ln_t1l1/trimul_t2_wmc also on BH --fast).
+    # WH --fast wave 13+15+38 additions (off WH normal; ws_ln_resid/ws_ln_t1l1/trimul_t2_wmc also on BH --fast).
     if wormhole:
-        assert all(n in fast_set and n not in normal_set for n in ("ws_ln_resid", "ws_ln_t1l1", "t2_sbw4", "trimul_t2_wmc"))
+        assert all(n in fast_set and n not in normal_set for n in ("ws_ln_resid", "ws_ln_t1l1", "t2_sbw4", "trimul_t2_wmc", "trimul_sig6"))
     else:
         assert "t2_sbw4" not in fast_set and "t2_sbw4" not in normal_set
     # trimul_t2m lost to plain T2 once trimul_bres fed the tail (wtm) and rides no set.
@@ -136,7 +136,7 @@ def test_wh_fast_knob_scope_saves_and_restores(monkeypatch):
     orig_dts = bmm_res.DRAM_TAIL_SPLIT
     with rt.fold_scope(True):
         assert trimul_tail.T1_NB == {(12, 16, 12): 8, (8, 16, 8): 4}
-        assert trimul_tail.T1_LN_FUSED == 1
+        assert trimul_tail.T1_LN_FUSED == 3
         assert trimul_tail.T2_LN_FUSED == 3
         assert rt.EF2_INJECT_FUSE is True
         assert pair_swiglu_ws.WS_LN_FAST is True
