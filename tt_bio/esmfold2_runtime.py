@@ -2278,7 +2278,11 @@ _WH_FAST_EXTRA = (
     # w38-fast-grade-sig6lnf3 (4/4 fast-bar PASS, 0 non-finite across 176 full-set folds on d7afb89d65):
     # +trimul_sig6 + T1_LN_FUSED=3 (w33/w39 at 1000 MHz: ef2f 1280 -> 54.918 s, esmf 512 15.165->14.940 s,
     # ef2f 512 9.059->8.998 s; trimul_sig_lut2 is BH-only so WH selects SIGPOLY=2).
+    # w43-whfast-clean + w48-whfast-1280 (1000 MHz on .103): +ef2_atom_qknorm_rope+ef2_atom_out_res
+    # +ef2_atom_ffn_fused+ef2_atom_l1+ef2_cond_pair_ws+ef2_disto_lane (5 of 6 already normal-bar PASS on WH
+    # in w42+w43; ef2_atom_l1 is placement-only). ef2f 512 8.998->8.888 s (-1.22%), esmf 512 14.985->14.856 s (-0.86%).
     "+ws_ln_t1l1+t2_sbw4+trimul_t2_wmc+trimul_sig6"
+    "+ef2_atom_qknorm_rope+ef2_atom_out_res+ef2_atom_ffn_fused+ef2_atom_l1+ef2_cond_pair_ws+ef2_disto_lane"
 )
 # lm_sdpa_stock keeps the LM's stock SDPA over the full mask on both arches (esmc._key_lens, shsdpa elsewhere);
 # lm_ln_stock its ttnn.layer_norm where ESMC runs ln_split (esmc._ln).

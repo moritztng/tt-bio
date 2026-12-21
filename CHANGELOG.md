@@ -6,6 +6,28 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
 ## [Unreleased]
 
 ### Changed
+- **Promote Wormhole `t2_sig_lut2` into RFD4 Wormhole defaults** (`WH_T2_LEVERS` in `WH_NORMAL_LEVERS` /
+  `WH_FAST_LEVERS`, `62 -> 63`; stays in `UNGRADED_LEVERS` and `TRAIN_DROPS`, off `BH_NORMAL_LEVERS`,
+  `BH_FAST_LEVERS`, `NORMAL_LEVERS`, and `FAST_LEVERS`). Scoped to `bfloat8_b` residual `z` and `retile is not
+  None` (`t2pk` only) on Wormhole. Default-mode verification on `.103` chip 11 (node 27, `AICLK 1000 MHz` median
+  every run): `512 b1` stays strictly `sigpoly=2` (`5040/5040`, `31.741 s/d`, `265862db820f918c`, no regression);
+  `128 b8` (`2.0511 s/d`, `ac35e86a6208b637`), `256 b4` (`7.5608 s/d`, `82a40de0177a2b3e`), and `336 b1`
+  (`16.551 s/d`, `4b0938bd836fcf07`) pass; `352 b4` normal (`11.5983 s/d`) vs `--fast` (`11.5958 s/d`)
+  bit-identical (`40fd76868e263ddc`). Same-chip `336 b4` default ON (`11.7435 s/d`, `sigpoly=3 x5040`,
+  `4e6f3aad35e6af8e`) vs `TT_BIO_LEVERS=-t2_sig_lut2` OFF (`12.0118 s/d`, `sigpoly=2 x7560`, `0c204de4f173a8ad`)
+  matches `WH-T2-V2.md` bit-for-bit (`-0.2683 s/d`, `1.0228x`); `66/66` generated CIFs finite (`146,924` atoms).
+  ([details](docs/tuning-flags.md#tt_bio_levers)).
+- **Wormhole `trimul_t1_or` v2 overlapped reader pipeline (`T1_OR_WH_V2`)** (opt-in only via
+  `TT_BIO_LEVERS=+trimul_t1_or`; `WH_NORMAL_LEVERS`, `WH_FAST_LEVERS`, `BH_*`, and `t2pk` untouched).
+  Adds `T1_OR_LN_MB`, `T1_OR_DROP_EPS`, `T1_OR_FAST_COPY`, `T1_OR_OVLP`, and `T1_OR_PRE_DEFER` knobs so
+  Wormhole fits `r1_pj1_ov1_pd0_zo1` (`1,168,128 B` inside `1,186,110 B` L1 cap, overlapping `pj` row
+  copies with `z` NoC reads). On `.103` (`AICLK 1000 MHz` median every leg), `336 b4` alternating ABBA
+  (chip 25) cuts `design_s/d` from `12.0239` to `11.7613 s/d` (`-0.2626 s/d`, `1.0223x`; wall
+  `12.2375 -> 11.9786 s/d`), official `n=32`/arm binder grade (chip 14, `12.0228 -> 11.7781 s/d`) passes
+  whole complex (Rg `p=0.6347`, CA RMSD `2.373` vs `27.992 A` floor) and chain B (Rg `p=0.9992`,
+  `2.550` vs `22.524 A` floor, `32/32` unique/arm, `152/152` CIFs finite, `375,671` atoms), and `352 b4`
+  normal vs `--fast` are bit-identical (`4e19a05cb135b1f1`).
+  ([details](docs/tuning-flags.md#tt_bio_levers)).
 - **Promote Blackhole `trimul_bres_bh_dram` into RFD4 Blackhole defaults** (`BH_BRES_DRAM_LEVERS` in
   `BH_NORMAL_LEVERS` / `BH_FAST_LEVERS`, `61 -> 62`; remains in `UNGRADED_LEVERS` and `TRAIN_DROPS`, off
   `WH_NORMAL_LEVERS`, `WH_FAST_LEVERS`, `NORMAL_LEVERS`, and `FAST_LEVERS`). Verified default-mode multi-shape
@@ -58,6 +80,27 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
   unique/arm; grade-arm `12.6550 -> 12.2143 s/design`). ([details](docs/tuning-flags.md#tt_bio_levers)).
 
 ### Added
+- **Opt-in Blackhole token-track W8/bfp8/LoFi levers for RFD4** (`TT_BIO_LEVERS=+tok_mmgate_lofi_b8,+tok_mmgres_bh_opt,+tok_qkvg_bh_opt,+tok_adaln_b8`,
+  off by default, in `LEVERS`, `UNGRADED_LEVERS`, and `TRAIN_DROPS`; all `BH_*`, `WH_*`, `NORMAL_LEVERS`, and
+  `FAST_LEVERS` sets untouched). Targets `mm_gate` (`LoFi`, `fp32_dest_acc_en=True`, `rfd4_sfpu` with
+  `MM_GATE_RFD4_NORNE=1` for `bfloat8_b` output), `mm_gres` (`nb=3`, `LoFi`/`f16`, `bfloat8_b` input, `mt >= 256`,
+  with an optional `HiFi2`/`fp32_dest` keep-acc probe), `qkvg` `experimental.minimal_matmul` (`LoFi`, `bfloat8_b`
+  output, `mt >= 256`, with an optional `bfloat16` output probe, plus forward-only `bfloat8_b` input in
+  `qkv_heads_fwd_raw` packed/no-cos, `pair_bias_attn_fwd` q/k/v, and `merge_heads_gate_fwd_raw` g), and
+  `rms_adaln_bcast_sep` (`out_dtype=bfloat8_b` when feeding `tok_mmgate_lofi_b8` or `tok_qkvg_bh_opt`). On `qb2`
+  card 2 (`p300c-dev`), 3-pair alternating single-chip ABBA at `128 b128 l64` (`M=8192` per lane, `AICLK 1206-1231 MHz`
+  median all 6 legs) cuts warm `design_s` from 108.211 to 105.994 s/batch (-2.217 s, +2.05% raw, 1.0209x; @1350:
+  97.653 to 95.997 s, -1.655 s, +1.70%, 1.0172x), with deterministic digests (`8847d45d9f0d` base, `ebcfa61584c7`
+  cand) and `257/257` finite CIFs (`rg_delta` -0.0089 A, 0 bond outliers). At `256 b32 l16` (1 pair, `AICLK 1206/1212 MHz`),
+  warm `design_s` moves 101.361 to 100.170 s/batch (-1.191 s, +1.18% raw; @1350: 90.549 to 89.930 s, +0.68%;
+  `65/65` finite CIFs, `rg_delta` +0.0096 A, 0 cand vs 1 base bond outlier). Official `grade128` `n=64`/arm binder
+  grade (`measure-s1010`, `129/129` finite CIFs, `64/64` unique per arm) passes whole complex (Rg KS d=0.125
+  p=0.7078, delta -0.0050 A inside 0.6172 A floor) and chain B (Rg KS d=0.125 p=0.7070, delta -0.0155 A;
+  paired chain B CA RMSD median 0.0299 A vs 0.3291 A floor, 58/64 under). The `n=128`/arm grade on `abba128_b1`
+  vs `abba128_a1` also passes whole complex (Rg KS d=0.1094 p=0.4329, delta -0.0059 A, 128/128 vs 127/128
+  unique) and chain B (Rg KS d=0.1172 p=0.3440, delta -0.0136 A; bond/clash p=1.0; paired designed chain B CA
+  RMSD median 0.065 A vs 11.673 A floor, 124/128 under).
+  ([details](docs/tuning-flags.md#tt_bio_levers)).
 - **Opt-in Wormhole DRAM split-B `bmm_res` lever for RFD4 `336 b4`** (`TT_BIO_LEVERS=+trimul_bres_wh_dram`, off by
   default, in `UNGRADED_LEVERS` and `TRAIN_DROPS`). Reuses the balanced-NOC split-B kernels (`reader_bs.cpp`,
   `compute_bs.cpp`, `writer_bs.cpp`) for `[4, 256, 352, 352]` `bfloat8_b` with `b_pace` pacing, `b_ovlp`, `b0_ovlp`,
