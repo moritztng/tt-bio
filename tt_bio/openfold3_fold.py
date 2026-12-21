@@ -570,7 +570,7 @@ def build_dm_device_aux(dev, ft, *, cl0, plm0, atom_mask, atom_to_token_index,
                         npe_q_indices, npe_k_indices, zij_mask, key_block_idxs,
                         invalid_mask, mask_trunked, atom_to_token_mean,
                         token_mask, n_atom, n_token, nb, NP, n_tok_pad,
-                        cl0_d=None, plm0_d=None, for_many=False):
+                        cl0_d=None, plm0_d=None, pm_d=None, mb_d=None, for_many=False):
     """Mirror the device DiffusionModule aux setup validated in
     tests/test_openfold3_sample_diffusion.py (the exact tensor shapes/dtypes the
     gated OF3DiffusionModule consumes), so fold() feeds the sampler identically.
@@ -598,8 +598,8 @@ def build_dm_device_aux(dev, ft, *, cl0, plm0, atom_mask, atom_to_token_index,
     kidx = key_block_idxs.reshape(1, nb * 128).to(torch.int32)
     kidx_tt = ttnn.from_torch(kidx, layout=ttnn.ROW_MAJOR_LAYOUT, device=dev, dtype=ttnn.uint32)
     valid = (~invalid_mask).float().reshape(1, nb, 128, 1)
-    mask_bias = (1e9 * (mask_trunked - 1)).reshape(1, nb, 1, 32, 128)
-    pair_mask_m = mask_trunked.reshape(1, nb, 32, 128, 1)
+    mask_bias = None if mb_d is not None else (1e9 * (mask_trunked - 1)).reshape(1, nb, 1, 32, 128)
+    pair_mask_m = None if pm_d is not None else mask_trunked.reshape(1, nb, 32, 128, 1)
     tok_pad = torch.zeros(n_tok_pad, dtype=torch.float32); tok_pad[:n_token] = token_mask.float()
 
     def ft_col(x):
@@ -613,7 +613,9 @@ def build_dm_device_aux(dev, ft, *, cl0, plm0, atom_mask, atom_to_token_index,
         amc_d=ft_col(amc), amc_na_d=None if for_many else ft_col(amc_na),
         idx_tt=idx_tt, flat_tt=flat_tt,
         zij_mask_d=ft_col(zij_mask.unsqueeze(0).unsqueeze(-1)),
-        kidx_tt=kidx_tt, valid_d=ft_col(valid), mb_d=ft(mask_bias), pm_d=ft_col(pair_mask_m),
+        kidx_tt=kidx_tt, valid_d=ft_col(valid),
+        mb_d=mb_d if mb_d is not None else ft(mask_bias),
+        pm_d=pm_d if pm_d is not None else ft_col(pair_mask_m),
         mean_d=None if for_many else ft(atom_to_token_mean.unsqueeze(0)),
         tok_pad_tt=tok_pad_tt,
         tok_col_pad_tt=ttnn.unsqueeze(tok_pad_tt, -1),
@@ -1159,7 +1161,8 @@ class OpenFold3(Module):
                 atom_to_token_mean=dm_aux_host["atom_to_token_mean"],
                 token_mask=token_mask, n_atom=n_atom, n_token=n_token, nb=nb, NP=NP,
                 n_tok_pad=n_tok_pad,
-                cl0_d=dm_aux_host.get("cl0_d"), plm0_d=dm_aux_host.get("plm0_d"), for_many=True)
+                cl0_d=dm_aux_host.get("cl0_d"), plm0_d=dm_aux_host.get("plm0_d"),
+                pm_d=dm_aux_host.get("pm_d"), mb_d=dm_aux_host.get("mb_d"), for_many=True)
 
             cl_pad_k, plm_k = self.sampler.dm._invariants(
                 _to_act(aux["cl0_d"]), _to_act(aux["plm0_d"]), _to_act(s_trunk_d), zij_pad,

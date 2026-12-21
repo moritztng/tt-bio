@@ -1321,9 +1321,10 @@ def openfold3_device_fold_many(model, hosts: list["OpenFold3HostInputs"], *,
 
     from tt_bio.envflags import env_flag
     from tt_bio.openfold3_host_prep import (
-        DEVICE_REF_ATOM, ref_atom_embed, ref_atom_embed_device,
-        input_atom_transformer, prep_input_atom_encoder, prep_input_atom_encoder_raw, exec_input_atom_encoder_many,
-        ref_atom_inputs)
+        DEVICE_REF_ATOM, ref_atom_embed, ref_atom_embed_device, ref_atom_embed_singles,
+        input_atom_transformer, prep_input_atom_encoder, prep_input_atom_encoder_raw,
+        prep_input_atom_encoder_compact, exec_input_atom_encoder_many,
+        ref_atom_inputs, ref_atom_single_inputs)
     from tt_bio.openfold3_weights import _sub
     from tt_bio.tenstorrent import input_shapes, program_cache_for
 
@@ -1336,7 +1337,17 @@ def openfold3_device_fold_many(model, hosts: list["OpenFold3HostInputs"], *,
 
     rafe_sd = _sub(model.sd, "diffusion_module.atom_attn_enc.ref_atom_feature_embedder")
     use_dev_rafe = env_flag(DEVICE_REF_ATOM, False)
-    use_dev_apc = (not use_dev_rafe) and env_flag("TT_BIO_OF3_DEV_APC", False)
+    use_compact_apc = (not use_dev_rafe) and B > 1 and env_flag("TT_BIO_OF3_COMPACT_APC", False)
+    use_dev_apc = (not use_dev_rafe) and (not use_compact_apc) and env_flag("TT_BIO_OF3_DEV_APC", False)
+    if use_compact_apc:
+        _NP0, _nb0 = hosts[0].aux["NP"], hosts[0].aux["nb"]
+        def _uid_ok(h):
+            u = h.features["ref_space_uid"].long()
+            return (not u.numel()) or (int(u.min()) >= 0 and int(u.max()) < (1 << 24))
+        if (any(h.aux["NP"] != _NP0 or h.aux["nb"] != _nb0 for h in hosts[1:])
+                or not all(_uid_ok(h) for h in hosts)):
+            use_compact_apc = False
+            use_dev_apc = env_flag("TT_BIO_OF3_DEV_APC", False)
     pool = getattr(model, "_rafe_pool", None)
     if pool is None or pool._max_workers < B:
         pool = ThreadPoolExecutor(max_workers=max(1, B), thread_name_prefix="of3-prep")
@@ -1347,10 +1358,18 @@ def openfold3_device_fold_many(model, hosts: list["OpenFold3HostInputs"], *,
         return cl0, plm0.to(_torch.bfloat16)
 
     dm_prep_futs = [None] * B
+    dm_cl0_only = [None] * B
 
     def _cpu_prep(k, h):
+        if use_compact_apc:
+            singles = ref_atom_single_inputs(h.features)
+            iae_p = prep_input_atom_encoder_compact(model.sd, h.features, h.aux,
+                                                    precomputed_singles=singles)
+            if iae_p is not None:
+                dm_cl0_only[k] = ref_atom_embed_singles(rafe_sd, singles)
+                return iae_p
         pre = ref_atom_inputs(h.features)
-        if use_dev_apc:
+        if use_dev_apc or use_compact_apc:
             iae_p = prep_input_atom_encoder_raw(model.sd, h.features, h.aux, precomputed=pre)
         else:
             iae_p = prep_input_atom_encoder(model.sd, h.features, h.aux, precomputed=pre)
@@ -1361,17 +1380,27 @@ def openfold3_device_fold_many(model, hosts: list["OpenFold3HostInputs"], *,
 
     prep_futs = [pool.submit(_cpu_prep, k, h) for k, h in enumerate(hosts)]
     _batch_ais = [None]
+    _batch_dm_aux = [None]
 
     targets = []
     for k, host in enumerate(hosts):
         def _finish(tk, _k=k, _host=host):
             if _batch_ais[0] is None:
                 iae_all = [f.result() for f in prep_futs]
-                ais = exec_input_atom_encoder_many(
-                    dev, model.ckc, model.sd,
-                    iae_all, [h.aux for h in hosts],
-                    model.input_atom_transformer)
-                _batch_ais[0] = ais
+                all_compact = all(p.get("compact_apc") for p in iae_all)
+                if all_compact:
+                    ais, dm_aux_list = exec_input_atom_encoder_many(
+                        dev, model.ckc, model.sd,
+                        iae_all, [h.aux for h in hosts],
+                        model.input_atom_transformer, want_dm_aux=True)
+                    _batch_ais[0] = ais
+                    _batch_dm_aux[0] = dm_aux_list
+                else:
+                    ais = exec_input_atom_encoder_many(
+                        dev, model.ckc, model.sd,
+                        iae_all, [h.aux for h in hosts],
+                        model.input_atom_transformer)
+                    _batch_ais[0] = ais
             ai = _batch_ais[0][_k]
             tk["s_input"] = _torch.cat(
                 [ai, _host.features["restype"], _host.features["profile"],
@@ -1383,6 +1412,9 @@ def openfold3_device_fold_many(model, hosts: list["OpenFold3HostInputs"], *,
                     model.ckc, rafe_sd, _host.features, _host.aux["atom_mask"], n_pad=_host.aux["NP"])
                 tk["dm_aux_host"]["cl0_d"] = cl0_d
                 tk["dm_aux_host"]["plm0_d"] = plm0_d
+            elif _batch_dm_aux[0] is not None:
+                tk["dm_aux_host"]["cl0"] = dm_cl0_only[_k]
+                tk["dm_aux_host"].update(_batch_dm_aux[0][_k])
             else:
                 tk["dm_aux_host"]["cl0"], tk["dm_aux_host"]["plm0"] = dm_prep_futs[_k].result()
 
