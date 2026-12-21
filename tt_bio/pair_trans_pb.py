@@ -35,6 +35,7 @@ SQ_BF16 = 1         # 0=fp32 cb_tmp, 1=bf16 cb_tmp
 ALL_BF16 = 1        # 1=all intermediate CBs bf16 (zero reconfig_data_format when z/w12/w3 are bf16)
 W8 = False          # True -> pack C=128 pair_trans_pb weights as bfloat8_b in tenstorrent.py
 HM_B8 = False       # True -> allow W8/ACT8 with pb != None when pb_fold == 1 (INTER_BF16=1, ALL_BF16=0)
+HM_Z8 = False       # True -> allow bfloat8_b residual z with pb != None when pb_fold == 1
 ACT8 = 0            # bitmask: bit0=cb_x in bfp8, bit1=cb_hid in bfp8 (true bfp8 x bfp8 LoFi on BH)
 INTER_BF16 = 0      # 1 -> bf16 LN/fc3 intermediates even under bfp8 z/w (saves L1 + unlocks fc3_sep=1)
 BFP8_PRECISE = None # None -> True when z_out is bfp8
@@ -442,7 +443,9 @@ def pair_trans_pb(
     pb_fold = int(PB_FOLD) if pb is not None else 0
     if pb is not None:
         _hm_b8 = bool(HM_B8) and (pb_fold == 1 or len(pb) == 2)
-        if (kt != 4 or z.dtype != ttnn.bfloat16
+        _hm_z8 = bool(HM_Z8) and (pb_fold == 1 or len(pb) == 2)
+        _z_ok = (z.dtype == ttnn.bfloat16) or (_hm_z8 and z.dtype == ttnn.bfloat8_b)
+        if (kt != 4 or not _z_ok
                 or (not _hm_b8 and (w12.dtype != ttnn.bfloat16 or int(ACT8 if act8 is None else act8) != 0))):
             STATS[2] += 1
             return None
