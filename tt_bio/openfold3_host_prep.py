@@ -911,7 +911,7 @@ def exec_input_atom_encoder_many(dev, compute_kernel_config, sd: dict, preppeds:
     )
     if use_dev_lq:
         from . import sparse_bmm as _sbmm
-        lq_key = (id(dev), "of3_ie_lq_w", int(enc["linear_q"]["0.weight"].data_ptr()))
+        lq_key = (id(dev), "of3_ie_lq_w", int(_sub(enc, "linear_q")["0.weight"].data_ptr()))
         w_cache = globals().setdefault("_IE_LQ_W_CACHE", {})
         w_q_d = w_cache.get(lq_key)
         if w_q_d is None:
