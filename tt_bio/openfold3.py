@@ -73,15 +73,16 @@ class InputEmbedderGlue(Module):
         # Outer sum z[i,j] = zi[i] + zj[j]. ttnn add broadcasts a [1,N,1,c] operand over
         # dim -2 and a [1,1,N,c] operand over dim -3; seed with a zero [1,N,N,c] so both
         # single-dim broadcasts follow the same path as the pair-bias add in protenix.py.
-        n = s_input.shape[-2]
-        c_z = self.w_zj.shape[-1]
-        z = ttnn.zeros((1, n, n, c_z), device=self.device, dtype=ttnn.bfloat16)
-        z = ttnn.add(z, ttnn.unsqueeze(zi, -2))
-        z = ttnn.add(z, ttnn.unsqueeze(zj, -3))
-        z = ttnn.add(z, relpos_emb)
-        z = ttnn.add(z, tb_emb)
-        ttnn.deallocate(relpos_emb)
+        z = ttnn.add_(relpos_emb, tb_emb)
         ttnn.deallocate(tb_emb)
+        zi_u = ttnn.unsqueeze(zi, -2)
+        z = ttnn.add_(z, zi_u)
+        ttnn.deallocate(zi_u)
+        ttnn.deallocate(zi)
+        zj_u = ttnn.unsqueeze(zj, -3)
+        z = ttnn.add_(z, zj_u)
+        ttnn.deallocate(zj_u)
+        ttnn.deallocate(zj)
         return s, z
 
 

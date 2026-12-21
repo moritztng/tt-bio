@@ -315,8 +315,8 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
         extra_cbs = [
             (11, H, SG.tile_bytes(wo.dtype), wo.dtype),                        # cb_wo: Wo[:, h]
             (12, (2 if use_v4 else 1) * Sq_chunk_t, SG.tile_bytes(g.dtype), g.dtype),  # cb_gate_in
-            (13, Sq_chunk_t, tile_b, ttnn.bfloat16),                           # cb_z_in (1-slot, read after cb_z_out)
-            (17, Sq_chunk_t, tile_b, ttnn.bfloat16),                           # cb_z_out (1-slot, popped before next wo)
+            (13, Sq_chunk_t, SG.tile_bytes(z_in.dtype), z_in.dtype),           # cb_z_in (1-slot, read after cb_z_out)
+            (17, Sq_chunk_t, SG.tile_bytes(z_out.dtype), z_out.dtype),         # cb_z_out (1-slot, popped before next wo)
             (18, H * Sq_chunk_t, tile_b, ttnn.bfloat16),                       # cb_y_all (dedicated, enables overlap)
         ]
         if out_t:
@@ -451,7 +451,7 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
         0,                                   # use_attention_sink
         int(use_streaming),                  # use_streaming_compute
         p["valid_Skt"],
-        int(all(t.dtype == ttnn.bfloat16 for t in (q, k, v, mask, g, wo, z_in))),
+        int(all(t.dtype == ttnn.bfloat16 for t in (q, k, v, mask, g, wo, z_in, z_out))),
     ]
 
     ds = p["dst_size"]
@@ -605,7 +605,8 @@ def sdpa_tail(q, k, v, mask, g, wo, z_in, z_out, scale: float,
     grid = tuple(tt.COMPUTE_GRID_MAIN)
     if (any(not _dram_tile(t, (ttnn.bfloat16, ttnn.bfloat8_b), allow_l1=True) for t in (q, k, v, g, mask))
             or not _dram_tile(wo, (ttnn.bfloat16, ttnn.bfloat8_b))
-            or any(not _dram_tile(t) for t in (z_in, z_out))):
+            or not _dram_tile(z_in, (ttnn.bfloat16, ttnn.bfloat8_b))
+            or not _dram_tile(z_out, (ttnn.bfloat16,) if out_t else (ttnn.bfloat16, ttnn.bfloat8_b))):
         STATS[1] += 1
         return None
     if out_t and z_in.buffer_address() == z_out.buffer_address():
@@ -628,7 +629,7 @@ def sdpa_tail(q, k, v, mask, g, wo, z_in, z_out, scale: float,
         ckc = (ttnn.MathFidelity.LoFi if tt.triatt_lofi_on(ending) else ttnn.MathFidelity.HiFi2,
                True, False, False)
     buf_key = tuple(t.memory_config().buffer_type for t in (q, k, v, g, mask))
-    key = (B, H, S_raw, S, q.dtype, k.dtype, v.dtype, g.dtype, mask.dtype, wo.dtype, buf_key,
+    key = (B, H, S_raw, S, q.dtype, k.dtype, v.dtype, g.dtype, mask.dtype, wo.dtype, z_in.dtype, z_out.dtype, buf_key,
            int(g.padded_shape[2]), int(mask.padded_shape[2]), int(mask.padded_shape[3]),
            bool(out_t), grid, ckc, TAIL_ABL, ZT_R_OVERRIDE, K_BUF_OVERRIDE,
            Q_CHUNK_OVERRIDE, bool(GATE_PACK_THREAD_EN), bool(ALIGN1_PLAIN), int(QK_SEED_SRCB),

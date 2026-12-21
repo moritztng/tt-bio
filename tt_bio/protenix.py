@@ -607,9 +607,16 @@ MOL1_WH_FAST = MOL1_BH_512 | GIN_W8_FAST | OPM_B8CFG_FAST | MOL1_WH_T2_FAST
 # docking 32/44 vs 31/44, most-reproducible <=1.2 A 3/11 median 0.226 A).
 # trimul_t1_wstream stays --fast-only (failed S512 normal on TM CI [-0.0176, -0.0014]).
 # Evidence: state/bxf/MOL1-TRUNK-PACK.md.
-MOL1_BH_FAST = FAST_LEVERS | frozenset({
+# Drop dit_b8 on Blackhole --fast so bf16 token DiT reaches the 96-core multicast kernels
+# (dit_gres_96 with fp32-DST restore, dit_fc12g_b2a_96) plus L1 activation residency and
+# fused QKV/SDPA read paths, matching OpenDDE v2 BH_FAST_LEVERS (05c162718).
+# cfcb_512 --fast (160 W, AICLK 1346.5/1306 MHz): B=1 9.508 -> 8.720 s (2.537x vs 8x A100),
+# B=4 fold_many 8.198 -> 7.951 s/fold (2.782x vs 8x A100). Evidence: state/bxf/MOL1-25X.md.
+MOL1_BH_FAST = (FAST_LEVERS - {"dit_b8"}) | frozenset({
     "trimul_t1_wstream", "ws_hsplit_wmc", "triatt_tail_pg", "triatt_stream",
-    "ws_lofi", "trimul_t1_lofi", "trimul_bres_lofi", "trimul_t2_lofi"})
+    "ws_lofi", "trimul_t1_lofi", "trimul_bres_lofi", "trimul_t2_lofi",
+    "dit_gres_96", "dit_fc12g_b2a_96", "dit_act_l1", "dit_act_l1_tok",
+    "dit_qkvf_h2", "dit_sdpa_rd"})
 from .eltwise_fusion import scale_add, norm_residual, gated_add
 
 

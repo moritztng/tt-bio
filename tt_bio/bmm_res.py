@@ -87,6 +87,7 @@ TA_RINNER = False
 #: Auto-select TA_RB/TA_RINNER/a_depth on Wormhole bfp8 transpose_a when TA_RB == 1.
 #: Disabled after confirmed Inf/non-determinism on WH mt=11 (336/352 b4 tri_in) from a8703e610d.
 TA_RB_AUTO = False
+W_TRID = False
 #: Per-shape overrides used only when the opt-in `trimul_bres_bh_dram` lever is enabled on Blackhole.
 #: Tuned from live qb2 p300c-dev interleaved sweeps (100% bit-equal to default):
 #: splits b columns across NOC 0 (reader) and NOC 1 (writer) to balance DRAM traffic, with tail_split=2,
@@ -446,7 +447,7 @@ def _plan_res_a(mt, kt, a_bytes, b_bytes, out_bytes, transpose_a, budget, b_dept
     bf16 = MG.tile_bytes(ttnn.bfloat16)
     a_cb_bytes = mt * kt * (bf16 if transpose_a else a_bytes)
     b_cb_bytes = b_depth * kt * b_bytes
-    od_cands = (out_depth,) if out_depth is not None else (2, 1)
+    od_cands = tuple(d for d in (out_depth, 4, 2, 1) if d is not None and d <= out_depth) if out_depth is not None else (2, 1)
     if not transpose_a:
         for od in od_cands:
             tot = a_cb_bytes + b_cb_bytes + od * rh * out_bytes
@@ -525,8 +526,11 @@ def _build_res_a(a, b, out, C, mt, kt, nt, ta, tb, fidelity, max_cores, abl=0, r
            + list(ttnn.TensorAccessorArgs(a).get_compile_time_args()))
     path = ttnn.KernelDescriptor.SourceType.FILE_PATH
     r_defs = [("BRES_NO_B", "1")] * bool(abl & 8)
+    import os as _os
+    w_trid = (_os.environ["BR_W_TRID"] == "1" if "BR_W_TRID" in _os.environ else W_TRID) and out_depth >= 2
     w_defs = ([("BRES_NO_WRITE", "1")] * bool(abl & 2) + [("BRES_NO_A", "1")] * bool(abl & 4)
-              + [("BRES_ROT", "1")] * bool(rot) + [("BRES_L1_ROT", "1")] * bool(l1_rot))
+              + [("BRES_ROT", "1")] * bool(rot) + [("BRES_L1_ROT", "1")] * bool(l1_rot)
+              + ([("BRES_W_TRID", "1"), ("BRES_W_TRID_OD", str(out_depth))] if w_trid else []))
     reader = ttnn.KernelDescriptor(kernel_source=str(KERNEL_DIR / "reader_ra.cpp"), source_type=path, core_ranges=grid,
                                    compile_time_args=rct, runtime_args=rd, common_runtime_args=[0],
                                    defines=r_defs, config=ttnn.ReaderConfigDescriptor())

@@ -39,6 +39,7 @@ import math
 import ttnn
 
 from . import ops
+from . import tenstorrent as _T
 from .tenstorrent import (Module, CORE_GRID_MAIN, _dtype, _cached, pad_dim, pair_row_blocks,
                           row_block_after_refusal, stack_samples)
 from .openfold3_atom_transformer import OF3AtomTransformer
@@ -204,9 +205,15 @@ class AtomPairUpdate(Module):
         self.w_pm5 = up("pair_mlp.5.weight")
 
     def _lin(self, x, w, activation=None):
+        import os as _os
+        cg = (None if (_os.environ.get("TT_BIO_OF3_AUTO_CG") == "1"
+                       and len(x.shape) == 3 and int(x.shape[1]) > 1024
+                       and (int(x.shape[-1]) in (256, 512)
+                            or (int(x.shape[-1]) == 128 and int(w.shape[-1]) >= 512)))
+              else CORE_GRID_MAIN)
         return ops.linear(x, w, activation=activation,
                           compute_kernel_config=self.compute_kernel_config,
-                          core_grid=CORE_GRID_MAIN)
+                          core_grid=cg)
 
     def __call__(self, cl_pad, plm, key_block_idxs_tt, valid_mask, pair_mask, NP, nb):
         """cl_pad [1, NP, 128], plm [1, nb, 32, 128, 16] -> updated plm, same shape."""
@@ -325,9 +332,15 @@ class OF3DiffusionModule(Module):
                                dtype=self._act_dtype)
 
     def _lin(self, x, w, activation=None):
+        import os as _os
+        cg = (None if (_os.environ.get("TT_BIO_OF3_AUTO_CG") == "1"
+                       and len(x.shape) == 3 and int(x.shape[1]) > 1024
+                       and (int(x.shape[-1]) in (256, 512)
+                            or (int(x.shape[-1]) == 128 and int(w.shape[-1]) >= 512)))
+              else CORE_GRID_MAIN)
         return ops.linear(x, w, activation=activation,
                           compute_kernel_config=self.compute_kernel_config,
-                          core_grid=CORE_GRID_MAIN)
+                          core_grid=cg)
 
     def __call__(self, si_trunk, si, zij, cl0, plm0, rl_noisy, xl_noisy,
                  atom_mask_col, atom_mask_col_na, atom_to_token_idx_tt,
@@ -573,7 +586,7 @@ class OF3DiffusionModule(Module):
     def denoise_cross_fold(self, rl_B, si_B, cl_pad_B, plm_B, zij_B, amc_B,
                            idx_B, kidx_list, valid_B, mb_list, mean_B,
                            tok_pad_B, tok_col_pad_B, NP, nb, n_token, n_tok_pad, cache,
-                           kidx_host=None):
+                           kidx_host=None, sp_meta=None, token_mask_host=None):
         """One denoising step for B distinct folds stacked on dim 0 (returns [B, NP, 3] TILE).
 
         Every fold keeps its own conditioning (`cl_pad_B`, `plm_B`, `zij_B`, `si_B`), its own
@@ -584,8 +597,14 @@ class OF3DiffusionModule(Module):
                          valid_B, mb_list, NP, NP, nb, cache=cache, kidx_host=kidx_host)    # [B, NP, 128]
         ttnn.deallocate(ql_pad)
         qproj = self._lin(ql, self.w_lq, activation="relu")            # [B, NP, 768]
-        ai = ttnn.matmul(mean_B, qproj,
-                         compute_kernel_config=self.compute_kernel_config)  # [B, n_token, 768]
+        ai = None
+        if sp_meta is not None:
+            from . import sparse_bmm as _sbmm
+            ai = _sbmm.sparse_bmm(mean_B, qproj, sp_meta[0], sp_meta[1],
+                                  compute_kernel_config=self.compute_kernel_config)
+        if ai is None:
+            ai = ttnn.matmul(mean_B, qproj,
+                             compute_kernel_config=self.compute_kernel_config)  # [B, n_token, 768]
         ttnn.deallocate(qproj)
         si_proj = self._si_glue(si_B, n_token)                         # [B, n_token, 768]
         ai = ttnn.add(ai, si_proj)
@@ -593,7 +612,8 @@ class OF3DiffusionModule(Module):
         ai_pad = pad_dim(ai, self._act_dtype, n_token, n_tok_pad)
         if ai_pad is not ai:
             ttnn.deallocate(ai)
-        a_b = self.dit(ai_pad, si_B, zij_B, tok_pad_B, tok_col_pad_B, cache=cache)
+        a_b = self.dit(ai_pad, si_B, zij_B, tok_pad_B, tok_col_pad_B, cache=cache,
+                       token_mask_host=token_mask_host)
         if a_b is not ai_pad:
             ttnn.deallocate(ai_pad)
         ai_ln = ttnn.layer_norm(a_b, weight=self.ln_a_w, epsilon=1e-5,

@@ -495,7 +495,7 @@ def _tail_ok(o, g, w, resid, bias=None):
         return False
     if resid is not None:
         pz = [int(d) for d in resid.padded_shape]
-        if not (_dram_tile_bf16(resid) and pz[-3:] == [po[0], po[2], int(w.shape[-1])]
+        if not (_dram_tile_bf16(resid, b8=lever("pair_bfp8z")) and pz[-3:] == [po[0], po[2], int(w.shape[-1])]
                 and all(d == 1 for d in pz[:-3])):
             return False
     kt, nt = po[1], int(w.shape[-1]) // TILE
@@ -656,8 +656,9 @@ def _build_tail(o, g, w, out, ckc, grid, resid, brows=None, trans=0, wmc=False, 
         defines=_abl() + [("TAIL_PG", "1")] * pg + [("TAIL_PG_SEQ", "1")] * bool(pg and TAIL_PG_SEQ),
         runtime_args=cp, config=ccfg)
     # under pg x holds the row being projected and the row being gated, and nothing reads c_6 or c_5
+    out_dt = out.dtype if (not trans and not zt_rows) else ttnn.bfloat16
     cbs = [_tail_cb(0, core_grid, kt * nt), _tail_cb(1, core_grid, 2 * kt), _tail_cb(2, core_grid, 2 * kt, g.dtype),
-           _tail_cb(4, core_grid, (2 if pg else 1) * kt), _tail_cb(16, core_grid, (trans or zt_rows or 2) * nt)]
+           _tail_cb(4, core_grid, (2 if pg else 1) * kt), _tail_cb(16, core_grid, (trans or zt_rows or 2) * nt, out_dt)]
     if zt_rows:
         cbs.append(_tail_cb(18, core_grid, TILE))
     if trans:
@@ -665,7 +666,7 @@ def _build_tail(o, g, w, out, ckc, grid, resid, brows=None, trans=0, wmc=False, 
         cbs += [_tail_cb(3, core_grid, ring * TILE), _tail_cb(18, core_grid, ring * TILE),
                 _tail_cb(17, core_grid, TAIL_T_GRAN)]
     if resid:
-        cbs.append(_tail_cb(3, core_grid, 2 * nt))
+        cbs.append(_tail_cb(3, core_grid, 2 * nt, out_dt))
     if TAIL_KB1 and not pg:
         cbs.append(_tail_cb(6, core_grid, nt, ttnn.float32))
     if brows is not None:
@@ -765,9 +766,9 @@ def gated_out_proj(o, g, w, ckc, resid=None, bias=None, resid_t=None, out_t=None
         out = resid
     grid = tuple(COMPUTE_GRID_MAIN)
     brows = _bias_rows(bias) if bias is not None else None
-    pg = _tail_pg(o, g, w, bias, zt_rows=zt_rows)
+    pg = _tail_pg(o, g, w, bias, zt_rows=zt_rows) and out.dtype == ttnn.bfloat16
     nbank = bool(trans and (pg if TAIL_NBANK is None else TAIL_NBANK))
-    key = (str(o.padded_shape), str(g.padded_shape), str(g.dtype), str(w.padded_shape), str(out.padded_shape), grid,
+    key = (str(o.padded_shape), str(g.padded_shape), str(g.dtype), str(w.padded_shape), str(out.padded_shape), str(out.dtype), grid,
            G.ckc_args(ckc), resid is not None, bias is not None, TAIL_SIGPOLY, TAIL_RNE, TAIL_KB1,
            trans, zt_rows, TAIL_ABL, TAIL_PG_SEQ, _tail_t_pipe(o, w, resid_t, bias) if trans else 0, pg,
            _tail_wmc(o, grid), nbank)

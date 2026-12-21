@@ -237,7 +237,7 @@ def test_auto_ta_rb_picks_verified_wh_bfp8_configs():
     assert bmm_res._auto_ta_rb(16, 16, 16, 1, 2, b8, b8, b8, 650 * 1024, 0) == (1, False, None)
 
 
-def test_wh_dram_lever_is_opt_in_and_odd_tail_slice_balances(monkeypatch):
+def test_wh_dram_lever_is_wh_default_and_odd_tail_slice_balances(monkeypatch):
     from types import SimpleNamespace
     from tt_bio.rfd4 import trunk as R
 
@@ -248,9 +248,10 @@ def test_wh_dram_lever_is_opt_in_and_odd_tail_slice_balances(monkeypatch):
     assert "trimul_bres_wh_dram" in R.TRAIN_DROPS
     for s in (tenstorrent.NORMAL_LEVERS, tenstorrent.FAST_LEVERS,
               R.NORMAL_LEVERS, R.FAST_LEVERS,
-              R.BH_NORMAL_LEVERS, R.BH_FAST_LEVERS,
-              R.WH_NORMAL_LEVERS, R.WH_FAST_LEVERS):
+              R.BH_NORMAL_LEVERS, R.BH_FAST_LEVERS):
         assert "trimul_bres_wh_dram" not in s
+    for s in (R.WH_NORMAL_LEVERS, R.WH_FAST_LEVERS):
+        assert "trimul_bres_wh_dram" in s
 
     # Odd mt=11 (352 tokens) tail splits stay balanced under both m2n2=False and m2n2=True.
     assert [bmm_res._tail_slice(11, 4, p, m2n2=True) for p in range(4)] == [(0, 3), (3, 3), (6, 3), (9, 2)]

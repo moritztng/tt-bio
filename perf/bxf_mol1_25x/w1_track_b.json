@@ -1,0 +1,8 @@
+[
+  {"label": "b0_base", "levers": "", "attrs": []},
+  {"label": "b1_t1_safe", "levers": "", "attrs": ["tt_bio.trimul_tail:T1_H_OUTER=True", "tt_bio.trimul_tail:T1_RR=True", "tt_bio.trimul_tail:T1_PSIG_NOSTALL=True", "tt_bio.trimul_tail:T1_LN_BLK=4", "tt_bio.trimul_tail:T1_LN_BATCH=2"]},
+  {"label": "b2_t1_gwr1_zpipe2", "levers": "", "attrs": ["tt_bio.trimul_tail:T1_H_OUTER=True", "tt_bio.trimul_tail:T1_RR=True", "tt_bio.trimul_tail:T1_PSIG_NOSTALL=True", "tt_bio.trimul_tail:T1_LN_BLK=4", "tt_bio.trimul_tail:T1_LN_BATCH=2", "tt_bio.trimul_tail:T1_GATH_WR=1", "tt_bio.trimul_tail:T1_ZPIPE=2"], "timeout": 180},
+  {"label": "b3_t2_esmf", "levers": "", "attrs": ["tt_bio.trimul_tail:T2_LN_BLK=4", "tt_bio.trimul_tail:T2_LN_FAST=True", "tt_bio.trimul_tail:T2_STAGE_DBL=True", "tt_bio.trimul_tail:T2_WOVERLAP=True", "tt_bio.trimul_tail:T2_RD_GZ=0", "tt_bio.trimul_tail:T2_ROT_CM=True"]},
+  {"label": "b4_ws_bres", "levers": "", "attrs": ["tt_bio.pair_swiglu_ws:WS_LN_BLK=4", "tt_bio.pair_swiglu_ws:WS_LN_FAST=True", "tt_bio.bmm_res:DRAM_TAIL_SPLIT=8"]},
+  {"label": "b5_t1_ln_fused", "levers": "+trimul_ln_fused+trimul_t1b8_il16", "attrs": []}
+]
