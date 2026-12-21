@@ -93,7 +93,7 @@ def main():
         for name, z_t, lvs in arms:
             z_chk = up(zh, z_t.dtype)
             with T.lever_scope(lvs):
-                sp = int(TT._sigpoly(True, t2=True))
+                sp = int(TT._sigpoly(True, t2=True, resid=z_chk))
                 ng = bool(TT.t2_nogb_enabled(z_chk))
             r = run_arm(z_chk, lvs)
             assert r is not None, f"{name} declined"
@@ -130,7 +130,7 @@ def main():
         Path(A.out).write_text(json.dumps(out, indent=2, sort_keys=True) + "\n")
         print(json.dumps(out, indent=2, sort_keys=True), flush=True)
         assert parity["bfp8_base"]["sigpoly"] == 2 and parity["bfp8_lut2"]["sigpoly"] == 3
-        assert parity["bf16_base"]["sigpoly"] == 2 and parity["bf16_lut2"]["sigpoly"] == 3
+        assert parity["bf16_base"]["sigpoly"] == 2 and parity["bf16_lut2"]["sigpoly"] == 2
         assert parity["bf16_base"]["no_gb"] is False and parity["bf16_lut2"]["no_gb"] is False
         assert parity["bfp8_base"]["no_gb"] is True and parity["bfp8_lut2"]["no_gb"] is True
         return 0
