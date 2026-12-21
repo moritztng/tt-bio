@@ -94,7 +94,7 @@ def _build(x, out, w, b, g, eps, aff=None, sig_w=False, fast=False):
         peers = sum(([n.x, n.y] for n in gnoc), [])
         for j, lc in enumerate(grp):
             rd[lc.x][lc.y] = [r, j * kc]
-            wr[lc.x][lc.y] = [r, j * kc, j] + peers
+            wr[lc.x][lc.y] = [r, j * kc, j] + (peers if g > 1 else [])
     inv = struct.unpack("<I", struct.pack("<f", 1.0 / int(x.shape[-1])))[0] >> 16
     eps_bits = struct.unpack("<I", struct.pack("<f", float(eps)))[0]
     acc = lambda t: list(ttnn.TensorAccessorArgs(t).get_compile_time_args())  # noqa: E731
@@ -122,7 +122,7 @@ def _build(x, out, w, b, g, eps, aff=None, sig_w=False, fast=False):
     cbs += [_cb(i, grid, kc, IM_DTYPE) for i in (16, 17)]
     if sig_w and w is not None:
         cbs.append(_cb(21, grid, kc, bf))
-    sems = [ttnn.SemaphoreDescriptor(id=i, core_ranges=grid, initial_value=0) for i in (0, 1)]
+    sems = [] if g == 1 else [ttnn.SemaphoreDescriptor(id=i, core_ranges=grid, initial_value=0) for i in (0, 1)]
     return {"kernels": [reader, writer, compute], "cbs": cbs, "sems": sems}
 
 
@@ -162,19 +162,27 @@ def layer_norm(x, weight=None, bias=None, epsilon=1e-5, memory_config=None):
     return out
 
 
-def _win(win, rows, k):
+def _win(win, rows, k, a_lead=1):
     """An AdaLN window `(t, off, width, row)` (`tenstorrent._ColWin`) as (tile width, row tiles, page offset), or
     None: bf16 TILE interleaved, `k` columns at a tile-aligned offset, one sample's `rows` a block, and either one
-    block or block `row` of several."""
+    block (broadcast), block `row` of several, or `a_lead` matching blocks (per-sample)."""
     t, off, width, row = win
     shape = [int(d) for d in t.shape]
     lead = math.prod(shape[:-2])
     if (t.dtype != ttnn.bfloat16 or t.layout != ttnn.TILE_LAYOUT or t.is_sharded() or width != k or off % TILE
-            or off + width > shape[-1] or shape[-1] % TILE or shape[-2] != rows
-            or not (lead == 1 if row is None else 0 <= row < lead)):
+            or off + width > shape[-1] or shape[-1] % TILE or shape[-2] != rows):
         return None
-    s, rh = shape[-1] // TILE, -(-rows // TILE)
-    return s, rh, off // TILE + (row or 0) * rh * s
+    s = shape[-1] // TILE
+    if row is not None:
+        if not (0 <= row < lead):
+            return None
+        rh = -(-rows // TILE)
+        return s, rh, off // TILE + row * rh * s
+    if lead == 1:
+        return s, -(-rows // TILE), off // TILE
+    if lead == a_lead and rows % TILE == 0:
+        return s, lead * (rows // TILE), off // TILE
+    return None
 
 
 
@@ -188,7 +196,7 @@ def can_adaln(a):
         return False
     gs = a.device().compute_with_storage_grid_size()
     kt, mt = k // TILE, int(a.volume()) // k // TILE
-    return any(kt % d == 0 and mt * d <= gs.x * gs.y for d in range(2, kt + 1))
+    return mt <= gs.x * gs.y
 
 
 def adaln(a, scale, shift, epsilon=1e-5, sig_w=False, memory_config=None, fast=False):
@@ -205,11 +213,14 @@ def adaln(a, scale, shift, epsilon=1e-5, sig_w=False, memory_config=None, fast=F
             or list(a.shape) != pad or k % TILE or _ops.declines_under_tape("adaln")):
         STATS[1] += 1
         return None
-    ws, wb = _win(scale, pad[-2], k), _win(shift, pad[-2], k)
+    a_lead = math.prod([int(d) for d in a.shape][:-2])
+    ws, wb = _win(scale, pad[-2], k, a_lead=a_lead), _win(shift, pad[-2], k, a_lead=a_lead)
     dev = a.device()
     gs = dev.compute_with_storage_grid_size()
     kt, mt = k // TILE, int(a.volume()) // k // TILE
     g = max((d for d in range(2, kt + 1) if kt % d == 0 and mt * d <= gs.x * gs.y), default=None)
+    if g is None and mt <= gs.x * gs.y:
+        g = 1
     if ws is None or wb is None or g is None:
         STATS[1] += 1
         return None
