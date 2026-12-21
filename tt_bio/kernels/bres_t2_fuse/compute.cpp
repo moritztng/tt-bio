@@ -140,12 +140,13 @@ void kernel_main() {
     constexpr uint32_t B_CHUNK = get_compile_time_arg_val(8);
     constexpr uint32_t NCORES = get_compile_time_arg_val(9);
     constexpr uint32_t EPS_BITS = get_compile_time_arg_val(10);
+    constexpr bool PERSIST_W = get_compile_time_arg_val(11);
 
     const uint32_t core_id = get_arg_val<uint32_t>(0);
     const uint32_t count_ch = get_arg_val<uint32_t>(2);
     const uint32_t num_p2_blocks = get_arg_val<uint32_t>(4);
 
-    using PL = PoolLayout<ST, KT_C, NT_Z, MB, TA>;
+    using PL = PoolLayout<ST, KT_C, NT_Z, MB, TA, PERSIST_W>;
     constexpr uint32_t OG = ST % 4 == 0 ? 4 : (ST % 2 == 0 ? 2 : 1);
     constexpr uint32_t SP_TILES = ST * ST;
     constexpr uint32_t BLK = MB * NT_Z;
@@ -167,6 +168,9 @@ void kernel_main() {
     };
     cb_wait_front(CB_SCALER, 1);
     cb_wait_front(CB_EPS, 1);
+    if constexpr (PERSIST_W) {
+        cb_wait_front(CB_W, KT_C * NT_Z);
+    }
 
     for (uint32_t c0 = 0; c0 < B; c0 += B_CHUNK) {
         const uint32_t cur_b = (B - c0 < B_CHUNK) ? (B - c0) : B_CHUNK;
@@ -246,7 +250,9 @@ void kernel_main() {
         cb_push_back(CB_SYNC_RT, 1);
 
         // Rebind Phase 2 CBs inside CB_POOL (CB_XC aliases CB_P during LayerNorm).
-        rebind_u(CB_W, PL::p2_w_off, PL::p2_w_sz, BF16_TILE_BYTES);
+        if constexpr (!PERSIST_W) {
+            rebind_u(CB_W, PL::p2_w_off, PL::p2_w_sz, BF16_TILE_BYTES);
+        }
         rebind_up(CB_P, PL::p2_p_off, PL::p2_p_sz, BF16_TILE_BYTES);
         rebind_up(CB_XC, PL::p2_p_off, MB * KT_C * FP32_TILE_BYTES, FP32_TILE_BYTES);
         rebind_p(CB_OUT, PL::p2_out_off, PL::p2_out_sz, BFP8_TILE_BYTES);
@@ -255,7 +261,9 @@ void kernel_main() {
         rebind_up(CB_LN, PL::p2_ln_off, PL::p2_ln_sz, BF16_TILE_BYTES);
 
         // Phase 2: t2pk (centered fp32 LN + linear_z + sigmoid(g) + resid_add).
-        cb_wait_front(CB_W, KT_C * NT_Z);
+        if constexpr (!PERSIST_W) {
+            cb_wait_front(CB_W, KT_C * NT_Z);
+        }
         for (uint32_t bi = 0; bi < num_p2_blocks; ++bi) {
             const uint32_t row0 = get_arg_val<uint32_t>(5 + bi * 4 + 2);
             const uint32_t raw_slot = get_arg_val<uint32_t>(5 + bi * 4 + 3);
@@ -514,7 +522,9 @@ void kernel_main() {
             cb_pop_front(CB_Z, BLK);
             cb_push_back(CB_OUT, BLK);
         }
-        cb_pop_front(CB_W, KT_C * NT_Z);
+        if constexpr (!PERSIST_W) {
+            cb_pop_front(CB_W, KT_C * NT_Z);
+        }
         // Notify reader that Phase 2 is done so next chunk may safely reuse CB_POOL.
         cb_reserve_back(CB_SYNC_RT, 1);
         cb_push_back(CB_SYNC_RT, 1);

@@ -37,6 +37,7 @@ void kernel_main() {
     const uint32_t scaler_addr = get_common_arg_val<uint32_t>(5);
     const uint32_t eps_addr = get_common_arg_val<uint32_t>(6);
 
+    const uint32_t core_id = get_arg_val<uint32_t>(0);
     const uint32_t first_ch = get_arg_val<uint32_t>(1);
     const uint32_t count_ch = get_arg_val<uint32_t>(2);
     const uint32_t num_p2_blocks = get_arg_val<uint32_t>(4);
@@ -52,8 +53,12 @@ void kernel_main() {
     constexpr uint32_t sem_p1_even = get_compile_time_arg_val(8);
     constexpr uint32_t sem_p1_odd = get_compile_time_arg_val(9);
     constexpr uint32_t B_CHUNK = get_compile_time_arg_val(10);
+    constexpr uint32_t sem_w_ready = get_compile_time_arg_val(11);
+    constexpr uint32_t sem_w_valid = get_compile_time_arg_val(12);
+    constexpr bool WP_MCAST = get_compile_time_arg_val(13);
+    constexpr bool PERSIST_W = get_compile_time_arg_val(14);
 
-    constexpr auto a_args = TensorAccessorArgs<11>();
+    constexpr auto a_args = TensorAccessorArgs<15>();
     constexpr auto b_args = TensorAccessorArgs<a_args.next_compile_time_args_offset()>();
     constexpr auto wp_args = TensorAccessorArgs<b_args.next_compile_time_args_offset()>();
     constexpr auto g_args = TensorAccessorArgs<wp_args.next_compile_time_args_offset()>();
@@ -69,7 +74,7 @@ void kernel_main() {
     const auto ssc = TensorAccessor(sc_args, scaler_addr);
     const auto sep = TensorAccessor(ep_args, eps_addr);
 
-    using PL = PoolLayout<ST, KT_C, NT_Z, MB, TA>;
+    using PL = PoolLayout<ST, KT_C, NT_Z, MB, TA, PERSIST_W>;
     constexpr uint32_t CH_COUNT = KT_C * TILE;
     constexpr uint32_t SP_TILES = ST * ST;
     constexpr uint32_t BLK = MB * NT_Z;
@@ -88,6 +93,52 @@ void kernel_main() {
     noc_async_read_page(0, sep, get_write_ptr(CB_EPS));
     noc_async_read_barrier();
     cb_push_back(CB_EPS, 1);
+
+    auto load_wp = [&](uint32_t seq) {
+        cb_reserve_back(CB_W, KT_C * NT_Z);
+        uint32_t w_base = get_write_ptr(CB_W);
+        if constexpr (WP_MCAST) {
+            if (core_id == 0) {
+                uint32_t ww = w_base;
+                for (uint32_t p = 0; p < KT_C * NT_Z; ++p, ww += BF16_TILE_BYTES) {
+                    noc_async_read_page(p, sw, ww);
+                }
+                noc_async_read_barrier();
+                const uint32_t x0 = get_common_arg_val<uint32_t>(7);
+                const uint32_t y0 = get_common_arg_val<uint32_t>(8);
+                const uint32_t x1 = get_common_arg_val<uint32_t>(9);
+                const uint32_t y1 = get_common_arg_val<uint32_t>(10);
+                const uint64_t m = noc_index == 0 ? get_noc_multicast_addr(x0, y0, x1, y1, 0)
+                                                  : get_noc_multicast_addr(x1, y1, x0, y0, 0);
+                volatile tt_l1_ptr uint32_t* ready =
+                    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_w_ready));
+                volatile tt_l1_ptr uint32_t* valid =
+                    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_w_valid));
+                const uint32_t valid_addr = get_semaphore(sem_w_valid);
+                noc_semaphore_wait(ready, NCORES - 1);
+                noc_semaphore_set(ready, 0);
+                noc_async_write_multicast(w_base, m | w_base, KT_C * NT_Z * BF16_TILE_BYTES, NCORES - 1, true);
+                *valid = seq;
+                noc_semaphore_set_multicast(valid_addr, m | valid_addr, NCORES - 1);
+                noc_async_write_barrier();
+            } else {
+                const uint32_t sender_xy = get_common_arg_val<uint32_t>(11);
+                noc_semaphore_inc(get_noc_addr(sender_xy >> 16, sender_xy & 0xffff, get_semaphore(sem_w_ready)), 1);
+                noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_w_valid)), seq);
+            }
+        } else {
+            uint32_t ww = w_base;
+            for (uint32_t p = 0; p < KT_C * NT_Z; ++p, ww += BF16_TILE_BYTES) {
+                noc_async_read_page(p, sw, ww);
+            }
+            noc_async_read_barrier();
+        }
+        cb_push_back(CB_W, KT_C * NT_Z);
+    };
+
+    if constexpr (PERSIST_W) {
+        load_wp(1);
+    }
 
     volatile tt_l1_ptr uint32_t* p1_sems[2] = {
         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_p1_even)),
@@ -148,18 +199,16 @@ void kernel_main() {
         cb_pop_front(CB_SYNC_RT, 1);
 
         // Rebind Phase 2 reader CBs inside CB_POOL.
-        rebind_cb_df(CB_W, pool_base + PL::p2_w_off, PL::p2_w_sz, BF16_TILE_BYTES);
+        if constexpr (!PERSIST_W) {
+            rebind_cb_df(CB_W, pool_base + PL::p2_w_off, PL::p2_w_sz, BF16_TILE_BYTES);
+        }
         rebind_cb_df(CB_G, pool_base + PL::p2_g_off, PL::p2_g_sz, BFP8_TILE_BYTES);
         rebind_cb_df(CB_Z, pool_base + PL::p2_z_off, PL::p2_z_sz, BFP8_TILE_BYTES);
 
-        // Load Wp once per chunk.
-        cb_reserve_back(CB_W, KT_C * NT_Z);
-        uint32_t ww = get_write_ptr(CB_W);
-        for (uint32_t p = 0; p < KT_C * NT_Z; ++p, ww += BF16_TILE_BYTES) {
-            noc_async_read_page(p, sw, ww);
+        // Load Wp once per chunk when not persisted in its own CB.
+        if constexpr (!PERSIST_W) {
+            load_wp((c0 / B_CHUNK) + 1);
         }
-        noc_async_read_barrier();
-        cb_push_back(CB_W, KT_C * NT_Z);
 
         // Stream g and z for each assigned Phase 2 Mb-row block.
         for (uint32_t bi = 0; bi < num_p2_blocks; ++bi) {

@@ -87,7 +87,7 @@ inline void rebind_cb_df(uint32_t cb_id, uint32_t base_addr_bytes, uint32_t size
 }
 
 // Exact byte offsets inside CB_POOL for Phase 1, Retile, and Phase 2.
-template <uint32_t ST, uint32_t KT_C, uint32_t NT_Z, uint32_t MB, bool TA>
+template <uint32_t ST, uint32_t KT_C, uint32_t NT_Z, uint32_t MB, bool TA, bool PERSIST_W = false>
 struct PoolLayout {
     static constexpr uint32_t SP = ST * ST;
     static constexpr uint32_t BLK = MB * NT_Z;
@@ -113,14 +113,14 @@ struct PoolLayout {
     static constexpr uint32_t rt_total = align_up(rt_x_off + rt_x_sz, 32);
 
     // Phase 2 offsets
-    static constexpr uint32_t p2_w_sz = KT_C * NT_Z * BF16_TILE_BYTES;
+    static constexpr uint32_t p2_w_sz = PERSIST_W ? 0 : (KT_C * NT_Z * BF16_TILE_BYTES);
     static constexpr uint32_t p2_p_sz = 2 * BLK * BF16_TILE_BYTES;  // aliases CB_XC (MB*KT_C*4096)
     static constexpr uint32_t p2_out_sz = 2 * BLK * BFP8_TILE_BYTES;
     static constexpr uint32_t p2_g_sz = 2 * BLK * BFP8_TILE_BYTES;
     static constexpr uint32_t p2_z_sz = 2 * BLK * BFP8_TILE_BYTES;
     static constexpr uint32_t p2_ln_sz = MB * KT_C * BF16_TILE_BYTES;
     static constexpr uint32_t p2_w_off = 0;
-    static constexpr uint32_t p2_p_off = align_up(p2_w_off + p2_w_sz, 32);
+    static constexpr uint32_t p2_p_off = PERSIST_W ? 0 : align_up(p2_w_off + p2_w_sz, 32);
     static constexpr uint32_t p2_out_off = align_up(p2_p_off + p2_p_sz, 32);
     static constexpr uint32_t p2_g_off = align_up(p2_out_off + p2_out_sz, 32);
     static constexpr uint32_t p2_z_off = align_up(p2_g_off + p2_g_sz, 32);

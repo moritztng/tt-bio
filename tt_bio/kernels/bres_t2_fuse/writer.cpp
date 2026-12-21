@@ -49,11 +49,12 @@ void kernel_main() {
     constexpr uint32_t sem_g_even = get_compile_time_arg_val(9);
     constexpr uint32_t sem_g_odd = get_compile_time_arg_val(10);
     constexpr uint32_t B_CHUNK = get_compile_time_arg_val(11);
+    constexpr bool PERSIST_W = get_compile_time_arg_val(12);
 
-    constexpr auto o_args = TensorAccessorArgs<12>();
+    constexpr auto o_args = TensorAccessorArgs<13>();
     const auto so = TensorAccessor(o_args, out_addr);
 
-    using PL = PoolLayout<ST, KT_C, NT_Z, MB, TA>;
+    using PL = PoolLayout<ST, KT_C, NT_Z, MB, TA, PERSIST_W>;
     constexpr uint32_t CH_COUNT = KT_C * TILE;
     constexpr uint32_t SLOT_BYTES = CH_COUNT * BFP8_TILE_BYTES;
     constexpr uint32_t BLK = MB * NT_Z;

@@ -384,6 +384,7 @@ def pool_layout_bytes(
     *,
     ncores: int = WH_NCORES,
     b_chunk: int = 1,
+    persist_w: bool = False,
 ) -> dict[str, int]:
     """Exact byte sizes matching ``tt_bio/kernels/bres_t2_fuse/common.hpp:PoolLayout``."""
     sp = s_tiles * s_tiles
@@ -400,7 +401,8 @@ def pool_layout_bytes(
     rt_x = c_x_tiles * TILE * BFP8_TILE_BYTES
     rt_total = _align_up(_align_up(_align_up(rt_rm) + rt_tz) + rt_x)
 
-    p2_w = c_x_tiles * c_z_tiles * BF16_TILE_BYTES
+    wp_bytes = c_x_tiles * c_z_tiles * BF16_TILE_BYTES
+    p2_w = 0 if persist_w else wp_bytes
     p2_p = 2 * blk * BF16_TILE_BYTES
     p2_out = 2 * blk * BFP8_TILE_BYTES
     p2_g = 2 * blk * BFP8_TILE_BYTES
@@ -421,6 +423,7 @@ def pool_layout_bytes(
     pool_size = ((raw_pool + pool_lcm - 1) // pool_lcm) * pool_lcm
     max_tiles = (sp * b_chunk + ncores - 1) // ncores
     x_buf = max_tiles * (c_x_tiles * TILE) * BFP8_TILE_BYTES
+    w_cb = wp_bytes if persist_w else 0
     # scaler (bf16), eps (fp32), mean (mb*fp32), tmp (c_x_tiles*fp32), 3x32B sync (P1, RT, WR)
     fixed = BF16_TILE_BYTES + FP32_TILE_BYTES + (mb + c_x_tiles) * FP32_TILE_BYTES + 96
     return {
@@ -429,8 +432,9 @@ def pool_layout_bytes(
         "p2_total": p2_total,
         "pool_size": pool_size,
         "x_buf": x_buf,
+        "w_cb": w_cb,
         "fixed": fixed,
-        "total_l1": x_buf + pool_size + fixed,
+        "total_l1": x_buf + w_cb + pool_size + fixed,
         "xc_need": mb * c_x_tiles * FP32_TILE_BYTES,
         "p2_p": p2_p,
     }
@@ -554,7 +558,12 @@ def fused_bres_t2(
         if bc < 1 or bc > 32:
             return None
         bc = min(bc, batch)
-    pl = pool_layout_bytes(st, kt_c, nt_z, mb=mb, transpose_a=transpose_a, ncores=ncores, b_chunk=bc)
+    pl_pw = pool_layout_bytes(st, kt_c, nt_z, mb=mb, transpose_a=transpose_a, ncores=ncores, b_chunk=bc, persist_w=True)
+    allow_pw = os.environ.get("BRES_T2_NO_PERSIST_W", "0") != "1"
+    persist_w = bool(allow_pw and pl_pw["total_l1"] <= cap and pl_pw["xc_need"] <= pl_pw["p2_p"])
+    pl = pl_pw if persist_w else pool_layout_bytes(
+        st, kt_c, nt_z, mb=mb, transpose_a=transpose_a, ncores=ncores, b_chunk=bc, persist_w=False
+    )
     if pl["total_l1"] > cap or pl["xc_need"] > pl["p2_p"]:
         return None
 
@@ -568,47 +577,51 @@ def fused_bres_t2(
     scaler, eps_t = consts
 
     sbw = 4 if (nt_z % 4 == 0) else (2 if (nt_z % 2 == 0) else 1)
-    key = (dev.id(), batch, st, kt_c, nt_z, mb, bc, bool(transpose_a), bool(transpose_b), gx, gy, sbw)
+    key = (dev.id(), batch, st, kt_c, nt_z, mb, bc, bool(transpose_a), bool(transpose_b), gx, gy, sbw, persist_w)
     entry = _CACHE.get(key)
     if entry is None:
         kdir = _kernel_dir()
         core_range = ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(gx - 1, gy - 1))
         core_grid = ttnn.CoreRangeSet([core_range])
 
-        sem_p1_even, sem_p1_odd, sem_g_even, sem_g_odd = 0, 1, 2, 3
+        sem_p1_even, sem_p1_odd, sem_g_even, sem_g_odd, sem_w_ready, sem_w_valid = 0, 1, 2, 3, 4, 5
         sems = [
             ttnn.SemaphoreDescriptor(id=sid, core_ranges=core_grid, initial_value=0)
-            for sid in (sem_p1_even, sem_p1_odd, sem_g_even, sem_g_odd)
+            for sid in (sem_p1_even, sem_p1_odd, sem_g_even, sem_g_odd, sem_w_ready, sem_w_valid)
         ]
 
+        pool_fmts = [
+            ttnn.CBFormatDescriptor(buffer_index=0, data_format=ttnn.bfloat16, page_size=BF16_TILE_BYTES),
+            # Phase 1 CBs (rebound inside CB_POOL)
+            ttnn.CBFormatDescriptor(buffer_index=1, data_format=ttnn.bfloat8_b, page_size=BFP8_TILE_BYTES),
+            ttnn.CBFormatDescriptor(
+                buffer_index=2,
+                data_format=ttnn.bfloat16 if transpose_a else ttnn.bfloat8_b,
+                page_size=BF16_TILE_BYTES if transpose_a else BFP8_TILE_BYTES,
+            ),
+            ttnn.CBFormatDescriptor(buffer_index=3, data_format=ttnn.bfloat8_b, page_size=BFP8_TILE_BYTES),
+            ttnn.CBFormatDescriptor(buffer_index=4, data_format=ttnn.bfloat8_b, page_size=BFP8_TILE_BYTES),
+            # Phase 2 CBs (rebound inside CB_POOL; CB_W moved out when persist_w=True)
+            ttnn.CBFormatDescriptor(buffer_index=6, data_format=ttnn.bfloat8_b, page_size=BFP8_TILE_BYTES),
+            ttnn.CBFormatDescriptor(buffer_index=7, data_format=ttnn.bfloat16, page_size=BF16_TILE_BYTES),
+            ttnn.CBFormatDescriptor(buffer_index=8, data_format=ttnn.bfloat16, page_size=BF16_TILE_BYTES),
+            ttnn.CBFormatDescriptor(buffer_index=9, data_format=ttnn.bfloat8_b, page_size=BFP8_TILE_BYTES),
+            ttnn.CBFormatDescriptor(buffer_index=13, data_format=ttnn.bfloat8_b, page_size=BFP8_TILE_BYTES),
+            ttnn.CBFormatDescriptor(buffer_index=16, data_format=ttnn.float32, page_size=FP32_TILE_BYTES),
+            # Retile CBs (rebound inside CB_POOL)
+            ttnn.CBFormatDescriptor(buffer_index=28, data_format=ttnn.bfloat16, page_size=BF16_TILE_BYTES),
+            ttnn.CBFormatDescriptor(buffer_index=29, data_format=ttnn.bfloat16, page_size=BF16_TILE_BYTES),
+            ttnn.CBFormatDescriptor(buffer_index=30, data_format=ttnn.bfloat8_b, page_size=BFP8_TILE_BYTES),
+        ]
+        if not persist_w:
+            pool_fmts.append(
+                ttnn.CBFormatDescriptor(buffer_index=5, data_format=ttnn.bfloat16, page_size=BF16_TILE_BYTES)
+            )
         cbs = [
             ttnn.CBDescriptor(
                 total_size=pl["pool_size"],
                 core_ranges=core_grid,
-                format_descriptors=[
-                    ttnn.CBFormatDescriptor(buffer_index=0, data_format=ttnn.bfloat16, page_size=BF16_TILE_BYTES),
-                    # Phase 1 CBs (rebound inside CB_POOL)
-                    ttnn.CBFormatDescriptor(buffer_index=1, data_format=ttnn.bfloat8_b, page_size=BFP8_TILE_BYTES),
-                    ttnn.CBFormatDescriptor(
-                        buffer_index=2,
-                        data_format=ttnn.bfloat16 if transpose_a else ttnn.bfloat8_b,
-                        page_size=BF16_TILE_BYTES if transpose_a else BFP8_TILE_BYTES,
-                    ),
-                    ttnn.CBFormatDescriptor(buffer_index=3, data_format=ttnn.bfloat8_b, page_size=BFP8_TILE_BYTES),
-                    ttnn.CBFormatDescriptor(buffer_index=4, data_format=ttnn.bfloat8_b, page_size=BFP8_TILE_BYTES),
-                    # Phase 2 CBs (rebound inside CB_POOL)
-                    ttnn.CBFormatDescriptor(buffer_index=5, data_format=ttnn.bfloat16, page_size=BF16_TILE_BYTES),
-                    ttnn.CBFormatDescriptor(buffer_index=6, data_format=ttnn.bfloat8_b, page_size=BFP8_TILE_BYTES),
-                    ttnn.CBFormatDescriptor(buffer_index=7, data_format=ttnn.bfloat16, page_size=BF16_TILE_BYTES),
-                    ttnn.CBFormatDescriptor(buffer_index=8, data_format=ttnn.bfloat16, page_size=BF16_TILE_BYTES),
-                    ttnn.CBFormatDescriptor(buffer_index=9, data_format=ttnn.bfloat8_b, page_size=BFP8_TILE_BYTES),
-                    ttnn.CBFormatDescriptor(buffer_index=13, data_format=ttnn.bfloat8_b, page_size=BFP8_TILE_BYTES),
-                    ttnn.CBFormatDescriptor(buffer_index=16, data_format=ttnn.float32, page_size=FP32_TILE_BYTES),
-                    # Retile CBs (rebound inside CB_POOL)
-                    ttnn.CBFormatDescriptor(buffer_index=28, data_format=ttnn.bfloat16, page_size=BF16_TILE_BYTES),
-                    ttnn.CBFormatDescriptor(buffer_index=29, data_format=ttnn.bfloat16, page_size=BF16_TILE_BYTES),
-                    ttnn.CBFormatDescriptor(buffer_index=30, data_format=ttnn.bfloat8_b, page_size=BFP8_TILE_BYTES),
-                ],
+                format_descriptors=pool_fmts,
             ),
             ttnn.CBDescriptor(
                 total_size=BF16_TILE_BYTES,
@@ -651,20 +664,46 @@ def fused_bres_t2(
                 format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=31, data_format=ttnn.bfloat8_b, page_size=BFP8_TILE_BYTES)],
             ),
         ]
+        if persist_w:
+            cbs.append(
+                ttnn.CBDescriptor(
+                    total_size=pl["w_cb"],
+                    core_ranges=core_grid,
+                    format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=5, data_format=ttnn.bfloat16, page_size=BF16_TILE_BYTES)],
+                )
+            )
+
+        # Resolve physical/virtual NoC coords once per (device, grid).
+        packed_xy = []
+        xs, ys = [], []
+        for c in range(ncores):
+            phys = dev.worker_core_from_logical_core(ttnn.CoreCoord(c % gx, c // gx))
+            px, py = int(phys.x), int(phys.y)
+            xs.append(px)
+            ys.append(py)
+            packed_xy.append(((px & 0xFF) << 8) | (py & 0xFF))
+        c0_x, c0_y = xs[0], ys[0]
+        x0, y0, x1, y1 = min(xs), min(ys), max(xs), max(ys)
+        is_rect = ((x1 - x0 + 1) * (y1 - y0 + 1) == ncores)
+        wp_mcast = 1 if (is_rect and ncores > 1 and os.environ.get("BRES_T2_NO_WP_MCAST", "0") != "1") else 0
+        sender_xy = ((c0_x & 0xFFFF) << 16) | (c0_y & 0xFFFF)
 
         rt_args_per_core = build_core_runtime_args(st, kt_c, ncores=ncores, mb=mb, b_chunk=bc)
         rt_desc = [(ttnn.CoreCoord(c % gx, c // gx), rt_args_per_core[c]) for c in range(ncores)]
 
-        reader_ct = [batch, st, kt_c, nt_z, mb, int(transpose_a), int(transpose_b), ncores, sem_p1_even, sem_p1_odd, bc]
+        reader_ct = [
+            batch, st, kt_c, nt_z, mb, int(transpose_a), int(transpose_b),
+            ncores, sem_p1_even, sem_p1_odd, bc, sem_w_ready, sem_w_valid, wp_mcast, int(persist_w),
+        ]
         for t in (a, b, wp, g, z, scaler, eps_t):
             reader_ct.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
 
-        writer_ct = [batch, st, kt_c, nt_z, mb, int(transpose_a), ncores, sem_p1_even, sem_p1_odd, sem_g_even, sem_g_odd, bc]
+        writer_ct = [batch, st, kt_c, nt_z, mb, int(transpose_a), ncores, sem_p1_even, sem_p1_odd, sem_g_even, sem_g_odd, bc, int(persist_w)]
         writer_ct.extend(ttnn.TensorAccessorArgs(z).get_compile_time_args())
 
         import struct
         eps_bits = struct.unpack("<I", struct.pack("<f", float(eps)))[0]
-        compute_ct = [batch, st, kt_c, nt_z, mb, int(transpose_a), int(transpose_b), sbw, bc, ncores, eps_bits]
+        compute_ct = [batch, st, kt_c, nt_z, mb, int(transpose_a), int(transpose_b), sbw, bc, ncores, eps_bits, int(persist_w)]
 
         k_reader = ttnn.KernelDescriptor(
             kernel_source=os.path.join(kdir, "reader.cpp"),
@@ -672,7 +711,7 @@ def fused_bres_t2(
             core_ranges=core_grid,
             compile_time_args=reader_ct,
             runtime_args=rt_desc,
-            common_runtime_args=[0] * 7,
+            common_runtime_args=[0] * 12,
             config=ttnn.ReaderConfigDescriptor(),
         )
         k_writer = ttnn.KernelDescriptor(
@@ -698,28 +737,19 @@ def fused_bres_t2(
             ),
         )
 
-        # Resolve physical NoC coords once per (device, grid).
-        packed_xy = []
-        xs, ys = [], []
-        for c in range(ncores):
-            phys = dev.worker_core_from_logical_core(ttnn.CoreCoord(c % gx, c // gx))
-            px, py = int(phys.x), int(phys.y)
-            xs.append(px)
-            ys.append(py)
-            packed_xy.append(((px & 0xFF) << 8) | (py & 0xFF))
-        c0_x, c0_y = xs[0], ys[0]
-
         pd = ttnn.ProgramDescriptor(kernels=[k_reader, k_writer, k_compute], semaphores=sems, cbs=cbs)
         entry = _CACHE[key] = {
             "pd": pd,
             "pks": list(pd.kernels),
             "noc_hdr": [c0_x, c0_y, *packed_xy],
+            "mcast_hdr": [x0, y0, x1, y1, sender_xy],
         }
 
     pks = entry["pks"]
     pks[0].common_runtime_args = [
         a.buffer_address(), b.buffer_address(), wp.buffer_address(),
         g.buffer_address(), z.buffer_address(), scaler.buffer_address(), eps_t.buffer_address(),
+        *entry["mcast_hdr"],
     ]
     pks[1].common_runtime_args = [z.buffer_address(), *entry["noc_hdr"]]
     ttnn.generic_op([a, b, wp, g, z, scaler, eps_t], entry["pd"])
