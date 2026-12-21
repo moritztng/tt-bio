@@ -2047,7 +2047,7 @@ WH_TOKBLOCK_LEVERS = frozenset({"tok_out_mm_gres", "tok_adaln_node_norm", "tok_f
 WH_T2_LEVERS = frozenset({"t2_ln_nogb", "t2_retile_batch", "t2_sbw4"})
 WH_NORMAL_LEVERS = (NORMAL_LEVERS | {"trimul_t1_stats", "trimul_t1_fgmask", "trimul_t2_psig", "trimul_t1b8_near",
                                      "pair_block_lofi", "pair_block_lofi_h2", "trimul_t2pk", "trimul_ln_fused",
-                                     "mask_at_mix_z8", "rfd4_pair_init"}
+                                     "mask_at_mix_z8", "rfd4_pair_init", "trimul_bres_wh_dram"}
                     | WH_TOKEN_LEVERS | WH_T1_LEVERS | WH_TOKBLOCK_LEVERS | WH_T2_LEVERS)
 WH_FAST_LEVERS = WH_NORMAL_LEVERS
 
