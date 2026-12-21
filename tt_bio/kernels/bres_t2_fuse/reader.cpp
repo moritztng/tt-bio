@@ -75,7 +75,7 @@ void kernel_main() {
     constexpr uint32_t S = ST * TILE;
     constexpr uint32_t cb_a = TA ? CB_P1_A_RAW : CB_P1_A;
 
-    const uint32_t pool_base = get_local_cb_interface(CB_POOL).fifo_rd_ptr << 4;
+    const uint32_t pool_base = get_local_cb_interface(CB_POOL).fifo_rd_ptr;
 
     // Load constant scaler and eps once per call.
     cb_reserve_back(CB_SCALER, 1);
@@ -95,9 +95,9 @@ void kernel_main() {
 
     for (uint32_t b = 0; b < B; ++b) {
         // Rebind Phase 1 CBs inside CB_POOL (compute/writer wait on CB_P1_B/CB_P1_A/CB_P1_OUT).
-        rebind_cb(CB_P1_B, pool_base + PL::p1_b_off, PL::p1_b_sz, BFP8_TILE_BYTES);
-        rebind_cb(cb_a, pool_base + (TA ? PL::p1_araw_off : PL::p1_a_off),
-                  TA ? PL::p1_araw_sz : PL::p1_a_sz, BFP8_TILE_BYTES);
+        rebind_cb_df(CB_P1_B, pool_base + PL::p1_b_off, PL::p1_b_sz, BFP8_TILE_BYTES);
+        rebind_cb_df(cb_a, pool_base + (TA ? PL::p1_araw_off : PL::p1_a_off),
+                     TA ? PL::p1_araw_sz : PL::p1_a_sz, BFP8_TILE_BYTES);
 
         const uint32_t b_ch_off = b * CH_COUNT;
         for (uint32_t ci = 0; ci < count_ch; ++ci) {
@@ -130,9 +130,9 @@ void kernel_main() {
         }
 
         // Wait for all NCORES to finish scattering x[b] into owner L1 CB_XBUF.
-        const uint32_t phase = b & 1;
-        noc_semaphore_wait(p1_sems[phase], NCORES);
-        noc_semaphore_set(p1_sems[phase], 0);
+        // Uses sem_p1_even exclusively (reader consumer); sem_p1_odd is owned by writer's inter-batch barrier.
+        noc_semaphore_wait(p1_sems[0], NCORES);
+        noc_semaphore_set(p1_sems[0], 0);
 
         // Signal compute to start retiling owned CB_XBUF slots inside CB_POOL.
         cb_reserve_back(CB_SYNC_P1, 1);
@@ -143,9 +143,9 @@ void kernel_main() {
         cb_pop_front(CB_SYNC_RT, 1);
 
         // Rebind Phase 2 reader CBs inside CB_POOL.
-        rebind_cb(CB_W, pool_base + PL::p2_w_off, PL::p2_w_sz, BF16_TILE_BYTES);
-        rebind_cb(CB_G, pool_base + PL::p2_g_off, PL::p2_g_sz, BFP8_TILE_BYTES);
-        rebind_cb(CB_Z, pool_base + PL::p2_z_off, PL::p2_z_sz, BFP8_TILE_BYTES);
+        rebind_cb_df(CB_W, pool_base + PL::p2_w_off, PL::p2_w_sz, BF16_TILE_BYTES);
+        rebind_cb_df(CB_G, pool_base + PL::p2_g_off, PL::p2_g_sz, BFP8_TILE_BYTES);
+        rebind_cb_df(CB_Z, pool_base + PL::p2_z_off, PL::p2_z_sz, BFP8_TILE_BYTES);
 
         // Load Wp once per batch.
         cb_reserve_back(CB_W, KT_C * NT_Z);

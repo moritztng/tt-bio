@@ -25,6 +25,7 @@
 #include "api/compute/bcast.h"
 #include "api/compute/matmul.h"
 #include "api/compute/eltwise_binary.h"
+#include "api/compute/eltwise_binary_sfpu.h"
 #include "api/compute/reduce.h"
 #include "api/compute/tile_move_copy.h"
 #include "api/compute/transpose_wh.h"
@@ -322,9 +323,11 @@ void kernel_main() {
                         cb_push_back(CB_MEAN, 1);
                     } else {
                         cb_wait_front(CB_MEAN, 1);
-                        reconfig_data_format_srcb(CB_MEAN);
-                        binary_dest_reuse_tiles_init<EltwiseBinaryType::ELWADD, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(CB_MEAN);
-                        binary_dest_reuse_tiles<EltwiseBinaryType::ELWADD, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(CB_MEAN, 0, 0);
+                        reconfig_data_format_srca(CB_MEAN);
+                        copy_tile_to_dst_init_short(CB_MEAN);
+                        copy_tile(CB_MEAN, 0, 1);
+                        add_binary_tile_init();
+                        add_binary_tile(0, 1, 0);
                         tile_regs_commit();
                         tile_regs_wait();
                         cb_pop_front(CB_MEAN, 1);

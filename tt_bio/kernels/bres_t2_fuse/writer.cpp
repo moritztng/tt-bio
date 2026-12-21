@@ -58,9 +58,13 @@ void kernel_main() {
     constexpr uint32_t BLK = MB * NT_Z;
     constexpr uint32_t S = ST * TILE;
 
-    const uint32_t pool_base = get_local_cb_interface(CB_POOL).fifo_rd_ptr << 4;
-    const uint32_t x_buf_base = get_local_cb_interface(CB_XBUF).fifo_rd_ptr << 4;
+    const uint32_t pool_base = get_local_cb_interface(CB_POOL).fifo_rd_ptr;
+    const uint32_t x_buf_base = get_local_cb_interface(CB_XBUF).fifo_rd_ptr;
 
+    volatile tt_l1_ptr uint32_t* p1_sems[2] = {
+        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_p1_even)),
+        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_p1_odd)),
+    };
     const uint32_t p1_sem_addrs[2] = {get_semaphore(sem_p1_even), get_semaphore(sem_p1_odd)};
     volatile tt_l1_ptr uint32_t* g_sems[2] = {
         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_g_even)),
@@ -69,7 +73,7 @@ void kernel_main() {
     const uint32_t g_sem_addrs[2] = {get_semaphore(sem_g_even), get_semaphore(sem_g_odd)};
 
     for (uint32_t b = 0; b < B; ++b) {
-        rebind_cb(CB_P1_OUT, pool_base + PL::p1_out_off, PL::p1_out_sz, BFP8_TILE_BYTES);
+        rebind_cb_df(CB_P1_OUT, pool_base + PL::p1_out_off, PL::p1_out_sz, BFP8_TILE_BYTES);
 
         // Phase 1: scatter x[b, c, r, j] straight to owner L1 CB_XBUF[slot, c].
         for (uint32_t ci = 0; ci < count_ch; ++ci) {
@@ -93,22 +97,22 @@ void kernel_main() {
 
         // Two-stage barrier: gather on core 0, then unicast release to all NCORES (incl. self).
         // Unicast loop avoids NoC 1 multicast direction assumptions on harvested grids.
-        const uint32_t phase = b & 1;
-        const uint64_t coord_sem = get_noc_addr(coord_noc_x, coord_noc_y, g_sem_addrs[phase]);
-        noc_semaphore_inc(coord_sem, 1);
+        // Channel 0 releases reader for retile (after Phase 1 scatter).
+        const uint64_t coord_sem0 = get_noc_addr(coord_noc_x, coord_noc_y, g_sem_addrs[0]);
+        noc_semaphore_inc(coord_sem0, 1);
         if (core_id == 0) {
-            noc_semaphore_wait(g_sems[phase], NCORES);
-            noc_semaphore_set(g_sems[phase], 0);
+            noc_semaphore_wait(g_sems[0], NCORES);
+            noc_semaphore_set(g_sems[0], 0);
             for (uint32_t dst_c = 0; dst_c < NCORES; ++dst_c) {
                 uint32_t dx = 0, dy = 0;
                 unpack_xy(get_common_arg_val<uint32_t>(3 + dst_c), dx, dy);
-                noc_semaphore_inc(get_noc_addr(dx, dy, p1_sem_addrs[phase]), NCORES);
+                noc_semaphore_inc(get_noc_addr(dx, dy, p1_sem_addrs[0]), NCORES);
             }
             noc_async_atomic_barrier();
         }
 
         // Phase 2: write updated z blocks back to DRAM in place.
-        rebind_cb(CB_OUT, pool_base + PL::p2_out_off, PL::p2_out_sz, BFP8_TILE_BYTES);
+        rebind_cb_df(CB_OUT, pool_base + PL::p2_out_off, PL::p2_out_sz, BFP8_TILE_BYTES);
         for (uint32_t bi = 0; bi < num_p2_blocks; ++bi) {
             const uint32_t si = get_arg_val<uint32_t>(5 + bi * 4 + 0);
             const uint32_t sj = get_arg_val<uint32_t>(5 + bi * 4 + 1);
@@ -127,5 +131,24 @@ void kernel_main() {
             cb_pop_front(CB_OUT, BLK);
         }
         noc_async_write_barrier();
+
+        // Inter-batch CB_XBUF barrier: no core may scatter x[b+1] into any owner's CB_XBUF
+        // until every core has finished Phase 2 of batch b (and therefore read all of x[b]).
+        if (b + 1 < B) {
+            const uint64_t coord_sem1 = get_noc_addr(coord_noc_x, coord_noc_y, g_sem_addrs[1]);
+            noc_semaphore_inc(coord_sem1, 1);
+            if (core_id == 0) {
+                noc_semaphore_wait(g_sems[1], NCORES);
+                noc_semaphore_set(g_sems[1], 0);
+                for (uint32_t dst_c = 0; dst_c < NCORES; ++dst_c) {
+                    uint32_t dx = 0, dy = 0;
+                    unpack_xy(get_common_arg_val<uint32_t>(3 + dst_c), dx, dy);
+                    noc_semaphore_inc(get_noc_addr(dx, dy, p1_sem_addrs[1]), NCORES);
+                }
+                noc_async_atomic_barrier();
+            }
+            noc_semaphore_wait(p1_sems[1], NCORES);
+            noc_semaphore_set(p1_sems[1], 0);
+        }
     }
 }

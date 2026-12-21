@@ -61,7 +61,8 @@ constexpr uint32_t align_up(uint32_t v, uint32_t a) {
 }
 
 // Rebind a local CB descriptor inside CB_POOL without allocating extra L1.
-// `fifo_rd_ptr`/`fifo_wr_ptr`/`fifo_limit`/`fifo_size` are in 16-byte words in tt-metal.
+// On TRISC (UNPACK/PACK), LocalCBInterface fields are in 16-byte words.
+// On BRISC/NCRISC (dataflow_api.h), LocalCBInterface fields are in bytes (see get_read_ptr/get_write_ptr).
 inline void rebind_cb(uint32_t cb_id, uint32_t base_addr_bytes, uint32_t size_bytes, uint32_t page_size_bytes) {
     auto& intf = get_local_cb_interface(cb_id);
     const uint32_t base_16 = base_addr_bytes >> 4;
@@ -71,6 +72,16 @@ inline void rebind_cb(uint32_t cb_id, uint32_t base_addr_bytes, uint32_t size_by
     intf.fifo_size = size_16;
     intf.fifo_limit = base_16 + size_16;
     intf.fifo_page_size = page_size_bytes >> 4;
+    intf.fifo_num_pages = size_bytes / page_size_bytes;
+}
+
+inline void rebind_cb_df(uint32_t cb_id, uint32_t base_addr_bytes, uint32_t size_bytes, uint32_t page_size_bytes) {
+    auto& intf = get_local_cb_interface(cb_id);
+    intf.fifo_rd_ptr = base_addr_bytes;
+    intf.fifo_wr_ptr = base_addr_bytes;
+    intf.fifo_size = size_bytes;
+    intf.fifo_limit = base_addr_bytes + size_bytes;
+    intf.fifo_page_size = page_size_bytes;
     intf.fifo_num_pages = size_bytes / page_size_bytes;
 }
 
