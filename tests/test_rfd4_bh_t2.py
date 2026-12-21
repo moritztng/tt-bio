@@ -1,0 +1,73 @@
+"""Card-free unit tests for rfn-bh-t2 (`t2_pk_mb4`, BH L1 budgets, CB aliasing, var drop)."""
+import pathlib
+
+import pytest
+
+from tt_bio import tenstorrent as T, trimul_tail as TT
+from tt_bio.rfd4 import trunk as R
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+BH_BANK = 1_461_760
+PK_LIMIT = int(0.91 * BH_BANK)  # 1,330,201 B
+
+
+def test_bh_t2_levers_opt_in_and_isolated():
+    for name in ("t2_ln_nogb", "t2_retile_batch", "t2_sbw4", "t2_lofi", "t2_pk_mb4", "t2_rt_alias", "t2_pk_in1"):
+        assert name in T.LEVERS
+        assert name in T.UNGRADED_LEVERS
+        assert name in R.TRAIN_DROPS
+        assert name not in T.NORMAL_LEVERS
+        assert name not in T.FAST_LEVERS
+        assert name not in R.NORMAL_LEVERS
+        assert name not in R.FAST_LEVERS
+        assert name not in R.BH_NORMAL_LEVERS
+        assert name not in R.BH_FAST_LEVERS
+    for name in ("t2_lofi", "t2_pk_mb4", "t2_rt_alias", "t2_pk_in1"):
+        assert name not in R.WH_NORMAL_LEVERS
+        assert name not in R.WH_FAST_LEVERS
+
+
+def test_bh_t2pk_l1_budgets():
+    ttnn = pytest.importorskip("ttnn")
+    b8, b16 = ttnn.bfloat8_b, ttnn.bfloat16
+
+    base = TT._t2pk_cb_bytes(8, 12, 2, b8, b8, b8, psig=2, ln_batch=True, pk_in=2)
+    m2_nogb = TT._t2pk_cb_bytes(8, 12, 2, b8, b8, b8, psig=2, ln_batch=True, pk_in=2, no_gb=True, ln_fused=1)
+    m4_pk1_lnb0 = TT._t2pk_cb_bytes(8, 12, 4, b8, b8, b8, psig=2, ln_batch=False, pk_in=1, no_gb=True, ln_fused=0)
+    m4_pk1_lnb1_raw = TT._t2pk_cb_bytes(8, 12, 4, b8, b8, b8, psig=2, ln_batch=True, pk_in=1, no_gb=True, ln_fused=1)
+    m4_pk1_lnb1_alias = TT._t2pk_cb_bytes(
+        8, 12, 4, b8, b8, b8, psig=2, ln_batch=True, pk_in=1, no_gb=True, ln_fused=1, rt_alias=True, drop_var=True)
+    m4_pk2_lnb1_alias = TT._t2pk_cb_bytes(
+        8, 12, 4, b8, b8, b8, psig=2, ln_batch=True, pk_in=2, no_gb=True, ln_fused=1, rt_alias=True, drop_var=True)
+
+    assert base == 1_158_144
+    assert m2_nogb == 1_068_032
+    assert m4_pk1_lnb0 == 1_300_480
+    assert m4_pk1_lnb0 <= PK_LIMIT
+    assert m4_pk1_lnb1_raw == 1_419_264
+    assert m4_pk1_lnb1_raw > PK_LIMIT
+    assert m4_pk1_lnb1_alias == 1_271_808
+    assert m4_pk1_lnb1_alias <= PK_LIMIT
+    assert m4_pk2_lnb1_alias == 1_306_624
+    assert m4_pk2_lnb1_alias <= PK_LIMIT
+
+
+def test_bh_t2_rt_alias_kernel_invariants():
+    compute = (ROOT / "tt_bio/kernels/trimul_tail_res/compute_ln.cpp").read_text()
+    assert "#if defined(T2_RT_ALIAS) && T2_RT_ALIAS" in compute
+    assert "constexpr uint32_t cb_tz = tt::CBIndex::c_28;" in compute
+    # Inside layer_norm_block_batched under T2_LN_FUSED & 1, cb_var must not be used.
+    start = compute.index("ALWI void layer_norm_block_batched()")
+    fused_start = compute.index("#if defined(T2_LN_FUSED) && (T2_LN_FUSED & 1)", start)
+    fused_end = compute.index("#else", fused_start)
+    assert "cb_var" not in compute[fused_start:fused_end]
+
+
+def test_bh_t2_ln_batch_on_skip_room(monkeypatch):
+    monkeypatch.setattr(TT, "T2_LN_BATCH", None)
+    monkeypatch.setattr(TT, "T2_LN_FUSED", None)
+    with T.lever_scope(R.BH_NORMAL_LEVERS):
+        # Conservative bf16 non-retile estimate refuses Mb=4 at BH bank size.
+        assert TT._t2_ln_batch_on(8, 12, 4, False, False, None, 0, None, PK_LIMIT, psig=2, batch=4, check_room=True) is False
+        # Skipping that estimate lets exact _t2pk_cb_bytes decide (m4_pk1_lnb1_nogb_rt_alias fits).
+        assert TT._t2_ln_batch_on(8, 12, 4, False, False, None, 0, None, PK_LIMIT, psig=2, batch=4, check_room=False) is True

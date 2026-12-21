@@ -136,11 +136,13 @@ def _res_depth(base, ct, n_res) -> int:
 # WS_RES_X on; False runs `x + f(LN(x))` with the residual re-read into c_20 (perf/spd_m_protenix6/resx_parity.py's
 # bit-identity reference only).
 RES_X = True
+RES_X_Z8 = True
 
 
 def _res_x(x, ln, resid, resid2) -> bool:
     """The prologue's raw x row is the residual (`x + f(LN(x))`): fc3 seeds from it in c_5 (WS_RES_X), no c_20."""
-    return RES_X and bool(ln) and resid is x and resid2 is None and x.dtype == ttnn.bfloat16
+    return (RES_X and bool(ln) and resid is x and resid2 is None
+            and (x.dtype == ttnn.bfloat16 or (RES_X_Z8 and x.dtype == ttnn.bfloat8_b)))
 
 
 def gres_eligible(x, w12, w3, resid, gate, l1acc=False) -> bool:
@@ -213,7 +215,7 @@ def _l1_bytes(kt, nh, ct, wdtype, xdtype=ttnn.bfloat16) -> int:
 
 
 def _build(x, w12, w3, out, device, mt, kt, nh, ct, fidelity, defines, silu_poly, ln, bias=None, bw=False,
-           resid2=None, rows=None, pb=None, gres=None):
+           resid2=None, rows=None, pb=None, gres=None, stats=None):
     g = device.compute_with_storage_grid_size()
     unit = 2 if ("WS_PB_PAIR", "1") in defines else 1   # a core takes both rows of a pair
     num_cores, grid, cg1, cg2, work1, work2 = core_split.split_work_to_cores(g, mt // unit, 0)
@@ -248,7 +250,8 @@ def _build(x, w12, w3, out, device, mt, kt, nh, ct, fidelity, defines, silu_poly
         no_zb_pack = ("WS_PB_NO_ZB_PACK", "1") in defines
         cbs = ([cb(X_CB, kt, x.dtype), cb(W3_CB, nh * ct, w3.dtype), cb(HID_CB, nh, act_dt),
                 cb(OUT_CB, 2 * ct if no_zb_pack else ct, rd)]
-               + ([] if nocopy or gres is not None else [cb(OUTB_CB, ct)]) + [cb(RES_CB, ct, rd)]
+               + ([] if nocopy or gres is not None else [cb(OUTB_CB, ct)])
+               + ([] if ("WS_RES_X", "1") in defines else [cb(RES_CB, ct, rd)])
                + ([] if gres is None else [cb(GRES_CB, ct, ttnn.float32)]) + cbs[4:])
     elif ("WS_RESID", "1") in defines and ("WS_RES_X", "1") not in defines:
         base = (_l1_bytes(kt, nh, ct, w12.dtype, x.dtype) + (ln_bytes(kt) if ln is not None else 0)
@@ -316,6 +319,13 @@ def _build(x, w12, w3, out, device, mt, kt, nh, ct, fidelity, defines, silu_poly
     if res32 and not nocopy and gres is None:
         wct += list(ttnn.TensorAccessorArgs(x).get_compile_time_args())
     rdef = wdef = cdef = list(defines)
+    if stats is not None:
+        cbs += [cb(ZB_CB, ct, out.dtype), cb(28, 2, ttnn.float32)]
+        sp_fmt = ttnn.CBFormatDescriptor(buffer_index=29, data_format=ttnn.float32, page_size=256)
+        cbs.append(ttnn.CBDescriptor(total_size=256, core_ranges=grid, format_descriptors=[sp_fmt]))
+        wdef = wdef + [("WS_STATS", "1"), ("WS_STATS_ARGS", str(len(wct)))]
+        cdef = cdef + [("WS_STATS", "1")]
+        wct = wct + list(ttnn.TensorAccessorArgs(stats).get_compile_time_args())
     if pb is not None:
         # WS_PB: z' again in c_16's format, W^T, ones, z'^2, a row tile's [heads, 32] tile for the writer to scatter
         sq1 = ("WS_PB_SQ1", "1") in defines
@@ -356,9 +366,10 @@ def _build(x, w12, w3, out, device, mt, kt, nh, ct, fidelity, defines, silu_poly
                                    defines=rdef, config=ttnn.ReaderConfigDescriptor())
     writer = ttnn.KernelDescriptor(kernel_source=src("writer.cpp"), source_type=path, core_ranges=grid,
                                    compile_time_args=wct, runtime_args=wr,
-                                   common_runtime_args=[0, 0] + ([] if pb is None else [0] * len(pb[1])),
+                                   common_runtime_args=[0, 0] + ([0] if stats is not None else []) + ([] if pb is None else [0] * len(pb[1])),
                                    defines=wdef, config=ttnn.WriterConfigDescriptor())
-    ccfg = ttnn.ComputeConfigDescriptor(math_fidelity=fidelity, fp32_dest_acc_en=True)
+    ccfg = ttnn.ComputeConfigDescriptor(math_fidelity=fidelity, fp32_dest_acc_en=True,
+                                        bfp8_pack_precise=("WS_Z8", "1") in defines)
     if res32 and not nocopy:   # the float32 residual straight to dest: through srcA it would lose 13 mantissa bits
         modes = [ttnn.UnpackToDestMode.Default] * _NUM_CBS
         modes[RES_CB] = ttnn.UnpackToDestMode.UnpackToDestFp32
@@ -372,7 +383,8 @@ def _build(x, w12, w3, out, device, mt, kt, nh, ct, fidelity, defines, silu_poly
 
 
 def pair_swiglu(x, w12, w3, fidelity=ttnn.MathFidelity.HiFi4, defines=(), silu_poly=None, ln=None, l1acc=False,
-                resid=None, resid2=None, pack_silu=False, rows=None, resid_src=None, out32=False, rne=False, gres=None):
+                resid=None, resid2=None, pack_silu=False, rows=None, resid_src=None, out32=False, rne=False, gres=None,
+                stats=None):
     """`fc3(silu(x @ w1) * (x @ w2))` for a TILE `x` [..., C]; a new bfloat16 DRAM tensor [..., C_out], float32
     with `out32` (fc3's fp32 dest packed unrounded, WS_HS_OUT32's pack; not with `resid`).
 
@@ -447,6 +459,8 @@ def pair_swiglu(x, w12, w3, fidelity=ttnn.MathFidelity.HiFi4, defines=(), silu_p
         defines = tuple(defines) + (("WS_RES32", "1"), ("WS_GRES", "1"), ("WS_GRES_ROWS", str(rows_g)))
     elif resid_src is None and resid is x and x.dtype == ttnn.bfloat8_b and ln is not None:
         defines = tuple(defines) + (("WS_RES32", "1"), ("WS_RES_NOCOPY", "1"), ("WS_Z8", "1"))
+        if _res_x(x, ln, resid, resid2):
+            defines = defines + (("WS_RES_X", "1"),)
     elif resid_src is None and _res_x(x, ln, resid, resid2):
         defines = tuple(defines) + (("WS_RES_X", "1"),)
     if ln is not None:
@@ -458,7 +472,7 @@ def pair_swiglu(x, w12, w3, fidelity=ttnn.MathFidelity.HiFi4, defines=(), silu_p
     if WS_ACT8:
         defines = tuple(defines) + (("WS_ACT8", "1"),)
     return _run(x, w12, w3, fidelity, defines, silu_poly, ln, resid, resid2=resid2, rows=rows, resid_src=resid_src,
-                gres=gres)
+                gres=gres, stats=stats)
 
 
 def row_list(device, x, rows):
@@ -659,7 +673,7 @@ def relu_bw_weights(w1: torch.Tensor, w2: torch.Tensor, device):
 
 
 def _run(x, w12, w3, fidelity, defines, silu_poly, ln, resid, bias=None, bw=False, resid2=None, rows=None,
-         resid_src=None, pb=None, gres=None):
+         resid_src=None, pb=None, gres=None, stats=None):
     device = x.device()
     xs = [int(d) for d in x.padded_shape]
     mt = 1
@@ -671,12 +685,16 @@ def _run(x, w12, w3, fidelity, defines, silu_poly, ln, resid, bias=None, bw=Fals
         ttnn.Shape([int(d) for d in x.shape][:-1] + [int(w3.shape[-1])]),
         ttnn.float32 if ("WS_HS_OUT32", "1") in defines else ttnn.bfloat16, ttnn.TILE_LAYOUT, device,
         ttnn.DRAM_MEMORY_CONFIG)
+    if stats is not None and (pb is not None or rows is not None or ln is None or kt != ct
+                              or stats.layout != ttnn.ROW_MAJOR_LAYOUT or stats.dtype != ttnn.float32
+                              or int(x.shape[0]) != 1 or any(k in ("LN_ONEPASS", "LN_FUSE_RSTD", "LN_VAR_BF16", "LN_MEAN_BF16", "LN_RSTD_BF16", "LN_XC_BF16", "LN_TMP_BF16") for k, _ in defines)):
+        stats = None
     key = (device.id(), tuple(xs), nh, ct, x.memory_config().buffer_type, fidelity, w12.dtype, w3.dtype, x.dtype,
            tuple(defines), silu_poly, None if ln is None else float(ln[2]), bias is not None, bw, WEIGHTS_MCAST,
-           None if rows is None else tuple(rows[0].shape))
+           None if rows is None else tuple(rows[0].shape), stats is not None)
     if key not in _CACHE:
         _CACHE[key] = _build(x, w12, w3, out, device, mt, kt, nh, ct, fidelity, defines, silu_poly, ln, bias, bw,
-                             resid2, None if rows is None else rows[0], pb, gres)
+                             resid2, None if rows is None else rows[0], pb, gres, stats=stats)
     kernels, cbs, sems, mc_args = _CACHE[key]
     g, b = (0, 0) if ln is None else (ln[0].buffer_address(), ln[1].buffer_address())
     b1, b3 = (0, 0) if bias is None else (bias[0].buffer_address(), bias[1].buffer_address())
@@ -693,8 +711,11 @@ def _run(x, w12, w3, fidelity, defines, silu_poly, ln, resid, bias=None, bw=Fals
                                       (resid2 if gres is None else gres).buffer_address() if resid2 is not None
                                       or gres is not None else 0
                                       ] + mc_args + tail + ([] if pb is None else [pb[0].buffer_address()])
-    kernels[1].common_runtime_args = [out.buffer_address(), x.buffer_address()] + tail + (
+    kernels[1].common_runtime_args = [out.buffer_address(), x.buffer_address()] + (
+        [stats.buffer_address()] if stats is not None else []) + tail + (
         [] if pb is None else [o.buffer_address() for o in pb[1]])
+    if stats is not None:
+        extra += [stats]
     if pb is not None:
         extra += [pb[0]] + list(pb[1])
     pd = ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=cbs)
