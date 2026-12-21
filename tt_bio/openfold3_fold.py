@@ -868,7 +868,7 @@ class OpenFold3(Module):
             relpos = relpos[1][relpos[0].long()] if tok_pad else None
         elif not pair_bucketed:
             relpos_dev = ft(relpos.unsqueeze(0))
-        token_bonds_dev = ft(token_bonds.unsqueeze(0).unsqueeze(-1))
+        token_bonds_dev = ttnn.unsqueeze(ft(token_bonds.unsqueeze(0)), -1)
         if tok_pad:
             # Trunk-local padded copies. The sampler keeps the unpadded s_input / relpos it has
             # always had, so nothing on the diffusion path moves; these are freed after the trunk.
@@ -1083,14 +1083,14 @@ class OpenFold3(Module):
                 relpos = relpos[1][relpos[0].long()] if tok_pad else None
             elif not pair_bucketed:
                 relpos_dev = ft(relpos.unsqueeze(0))
-            token_bonds_dev = ft(token_bonds.unsqueeze(0).unsqueeze(-1))
+            token_bonds_dev = ttnn.unsqueeze(ft(token_bonds.unsqueeze(0)), -1)
             if tok_pad:
                 q = pad_poison()
                 _pad2 = lambda t: F.pad(t, (0, 0, 0, tok_pad, 0, tok_pad), value=q)
                 s_input_t = ft(F.pad(s_input, (0, 0, 0, tok_pad), value=q).unsqueeze(0))
                 relpos_t = ft(_pad2(relpos).unsqueeze(0))
-                token_bonds_t = ft(F.pad(token_bonds, (0, tok_pad, 0, tok_pad), value=q)
-                                   .unsqueeze(0).unsqueeze(-1))
+                token_bonds_t = ttnn.unsqueeze(
+                    ft(F.pad(token_bonds, (0, tok_pad, 0, tok_pad), value=q).unsqueeze(0)), -1)
                 tmpl_h = {key: _pad2(v) for key, v in template_feat.items()}
                 msa_d = F.pad(msa_feat, (0, 0, 0, tok_pad), value=q).unsqueeze(0)
                 _, pair_mask_pad, attn_mask_pad = token_pad_masks_tt(n_token, n_tok_trunk, self.device)
@@ -1119,7 +1119,7 @@ class OpenFold3(Module):
                 ttnn.deallocate(token_bonds_dev)
 
             tm_pair = F.pad(token_mask, (0, tok_pad)) if pair_bucketed else token_mask
-            pair_mask_dev = ft((tm_pair[:, None] * tm_pair[None, :]).unsqueeze(-1).unsqueeze(0))
+            pair_mask_dev = ttnn.unsqueeze(ft((tm_pair[:, None] * tm_pair[None, :]).unsqueeze(0)), -1)
             tok_mask_dev = ft(token_mask.reshape(1, n_token, 1))
 
             # Build conditioned pair + atom-encoder invariants now and free transient inputs

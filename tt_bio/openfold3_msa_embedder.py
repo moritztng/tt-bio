@@ -134,8 +134,11 @@ class MSAModuleBlock:
             if zb is not z:
                 ttnn.deallocate(zb)
         elif self.has_msa_update:
-            zc = ttnn.typecast(z, ttnn.bfloat16) if z.dtype == ttnn.float32 else ttnn.clone(z)
+            # PairWeightedAveraging reads `z` without mutating or freeing it, so skip the full-pair clone.
+            zc = ttnn.typecast(z, ttnn.bfloat16) if z.dtype == ttnn.float32 else z
             upd = ttnn.reshape(self.pwa(m, zc, attn_mask), tuple(m.shape))
+            if zc is not z:
+                ttnn.deallocate(zc)
             m = ttnn.add_(upd, m)
             # Each residual leaves the previous `m` buffer free somewhere in the middle of the
             # heap, and the next one needs its whole width contiguous: at 960 tokens x 14191 rows
