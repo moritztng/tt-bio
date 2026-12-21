@@ -433,6 +433,153 @@ while True:
 """
 
 
+_RNG_WORKER_SCRIPT = """
+import math, pickle, struct, sys
+from multiprocessing import shared_memory
+import torch
+
+def _quat_to_rot(q):
+    a, b, c, d = q.unbind(-1)
+    return torch.stack([
+        a * a + b * b - c * c - d * d, 2 * (b * c - a * d), 2 * (b * d + a * c),
+        2 * (b * c + a * d), a * a - b * b + c * c - d * d, 2 * (c * d - a * b),
+        2 * (b * d - a * c), 2 * (c * d + a * b), a * a - b * b - c * c + d * d,
+    ], dim=-1).reshape(*q.shape[:-1], 3, 3)
+
+def _sample_rotation(generator):
+    q = torch.randn(4, dtype=torch.float32, generator=generator)
+    q = q / torch.linalg.norm(q)
+    return _quat_to_rot(q)
+
+stdin, stdout = sys.stdin.buffer, sys.stdout.buffer
+shm = None
+shm_name = None
+while True:
+    hdr = stdin.read(4)
+    if not hdr or len(hdr) < 4:
+        break
+    (nbytes,) = struct.unpack("<I", hdr)
+    name, seeds, n_atoms, NP, ns, gamma_0, gamma_min, noise_scale, nz_bf16 = pickle.loads(stdin.read(nbytes))
+    if name != shm_name:
+        if shm is not None:
+            shm.close()
+        shm = shared_memory.SharedMemory(name=name)
+        shm_name = name
+    B = len(seeds)
+    T = len(ns) - 1
+    buf = shm.buf
+    off = 0
+    xl_bytes = B * NP * 3 * 4
+    xl_out = torch.frombuffer(buf, dtype=torch.float32, count=B * NP * 3, offset=off).view(B, NP, 3)
+    off += xl_bytes
+    rt_bytes = T * B * 3 * 3 * 4
+    rt_out = torch.frombuffer(buf, dtype=torch.float32, count=T * B * 9, offset=off).view(T, B, 3, 3)
+    off += rt_bytes
+    tr_bytes = T * B * 3 * 4
+    tr_out = torch.frombuffer(buf, dtype=torch.float32, count=T * B * 3, offset=off).view(T, B, 1, 3)
+    off += tr_bytes
+    nz_dt = torch.bfloat16 if nz_bf16 else torch.float32
+    nz_cnt = T * B * NP * 3
+    nz_out = torch.frombuffer(buf, dtype=nz_dt, count=nz_cnt, offset=off).view(T, B, NP, 3)
+    xl_out.zero_()
+    nz_out.zero_()
+    for k in range(B):
+        na = int(n_atoms[k])
+        gen = torch.Generator().manual_seed(int(seeds[k]))
+        xl_out[k, :na] = float(ns[0]) * torch.randn(na, 3, dtype=torch.float32, generator=gen)
+        for tau in range(T):
+            c_tau = float(ns[tau + 1])
+            gamma = gamma_0 if c_tau > gamma_min else 0
+            t = float(ns[tau]) * (gamma + 1)
+            r = _sample_rotation(gen)
+            tr = 1.0 * torch.randn(3, dtype=torch.float32, generator=gen)
+            scale = noise_scale * math.sqrt(max(t * t - float(ns[tau]) ** 2, 0.0))
+            n = scale * torch.randn(na, 3, dtype=torch.float32, generator=gen)
+            rt_out[tau, k].copy_(r.t())
+            tr_out[tau, k, 0].copy_(tr)
+            nz_out[tau, k, :na].copy_(n)
+    stdout.write(b"\x01")
+    stdout.flush()
+"""
+
+
+class _RngWorker:
+    """Persistent zero-GIL subprocess filling (xl_init, rt_B, tr_B, nz_B) into SharedMemory."""
+    def __init__(self):
+        import atexit, subprocess, sys, threading
+        self._shm = None
+        self._size = 0
+        self._lock = threading.Lock()
+        self._proc = subprocess.Popen(
+            [sys.executable, "-c", _RNG_WORKER_SCRIPT],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            bufsize=0,
+        )
+        atexit.register(self.close)
+
+    def _ensure_shm(self, need: int):
+        from multiprocessing import shared_memory
+        if self._shm is None or need > self._size:
+            if self._shm is not None:
+                try:
+                    self._shm.close(); self._shm.unlink()
+                except Exception:
+                    pass
+            self._shm = shared_memory.SharedMemory(create=True, size=need)
+            self._size = need
+
+    def close(self):
+        proc = getattr(self, "_proc", None)
+        if proc is not None:
+            try:
+                if proc.poll() is None:
+                    proc.stdin.close()
+                    proc.wait(timeout=1.0)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+            self._proc = None
+        shm = getattr(self, "_shm", None)
+        if shm is not None:
+            try:
+                shm.close(); shm.unlink()
+            except Exception:
+                pass
+            self._shm = None
+
+    def run(self, seeds, n_atoms, NP, noise_schedule, gamma_0, gamma_min, noise_scale, nz_bf16: bool):
+        import pickle, struct
+        B = len(seeds)
+        T = len(noise_schedule) - 1
+        nz_item = 2 if nz_bf16 else 4
+        off_rt = B * NP * 3 * 4
+        off_tr = off_rt + T * B * 9 * 4
+        off_nz = off_tr + T * B * 3 * 4
+        need = off_nz + T * B * NP * 3 * nz_item
+        ns = [float(x) for x in noise_schedule]
+        with self._lock:
+            self._ensure_shm(need)
+            payload = pickle.dumps((self._shm.name, [int(x) for x in seeds],
+                                    [int(x) for x in n_atoms], int(NP), ns,
+                                    float(gamma_0), float(gamma_min), float(noise_scale),
+                                    bool(nz_bf16)), protocol=pickle.HIGHEST_PROTOCOL)
+            self._proc.stdin.write(struct.pack("<I", len(payload)))
+            self._proc.stdin.write(payload)
+            self._proc.stdin.flush()
+            ack = self._proc.stdout.read(1)
+            if ack != b"\x01":
+                raise RuntimeError("rng worker EOF")
+            buf = self._shm.buf
+            xl_all = torch.frombuffer(buf, dtype=torch.float32, count=B * NP * 3, offset=0).view(B, NP, 3).clone()
+            rt_all = torch.frombuffer(buf, dtype=torch.float32, count=T * B * 9, offset=off_rt).view(T, B, 3, 3).clone()
+            tr_all = torch.frombuffer(buf, dtype=torch.float32, count=T * B * 3, offset=off_tr).view(T, B, 1, 3).clone()
+            nz_dt = torch.bfloat16 if nz_bf16 else torch.float32
+            nz_all = torch.frombuffer(buf, dtype=nz_dt, count=T * B * NP * 3, offset=off_nz).view(T, B, NP // 32, 96).clone()
+            return xl_all, rt_all, tr_all, nz_all
+
+
 class _SasaWorkerPool:
     """Lightweight subprocess pool running biotite.structure.sasa outside the main process GIL."""
     def __init__(self, n_workers: int):
@@ -1173,10 +1320,38 @@ class OpenFold3(Module):
             rng_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="of3-rng")
             self._rng_pool_many = rng_pool
         seeds_pre = [int(tk["seed"]) for tk in targets]
-        def _build_pre_smp():
-            rls = [self._gen_rollout(noise_schedule, n_atoms_pre[k], seeds_pre[k]) for k in range(B)]
-            return rls, self.sampler.pack_rollout_many_steps(
-                [r[1] for r in rls], [r[2] for r in rls], [r[3] for r in rls], n_atoms_pre, NP)
+        t_l_pre = []
+        c_tau_l_pre = []
+        for tau in range(len(noise_schedule) - 1):
+            c_tau_ = float(noise_schedule[tau + 1])
+            gamma_ = self.gamma_0 if c_tau_ > self.gamma_min else 0
+            t_l_pre.append(float(noise_schedule[tau]) * (gamma_ + 1))
+            c_tau_l_pre.append(c_tau_)
+        use_rng_proc = os.environ.get("TT_BIO_OF3_RNG_PROC", "0") == "1"
+        if use_rng_proc:
+            rw = self.__dict__.get("_rng_worker")
+            if rw is None:
+                rw = _RngWorker()
+                self._rng_worker = rw
+            nz_bf16 = os.environ.get("TT_BIO_OF3_NZ_BF16") == "1"
+            def _build_pre_smp():
+                xl_all, rt_all, tr_all, nz_all = rw.run(
+                    seeds_pre, n_atoms_pre, NP, noise_schedule,
+                    self.gamma_0, self.gamma_min, self.noise_scale, nz_bf16)
+                T_ = len(t_l_pre)
+                f32_ = ttnn.float32
+                nz_dt_ = ttnn.bfloat16 if nz_bf16 else f32_
+                pre_smp_ = [(ttnn.from_torch(rt_all[i].contiguous(), layout=ttnn.TILE_LAYOUT, dtype=f32_),
+                             ttnn.from_torch(tr_all[i].contiguous(), layout=ttnn.TILE_LAYOUT, dtype=f32_),
+                             ttnn.from_torch(nz_all[i].contiguous(), layout=ttnn.ROW_MAJOR_LAYOUT, dtype=nz_dt_))
+                            for i in range(T_)]
+                rls_ = [(xl_all[k, :n_atoms_pre[k]], None, None, None, t_l_pre, c_tau_l_pre) for k in range(B)]
+                return rls_, pre_smp_
+        else:
+            def _build_pre_smp():
+                rls = [self._gen_rollout(noise_schedule, n_atoms_pre[k], seeds_pre[k]) for k in range(B)]
+                return rls, self.sampler.pack_rollout_many_steps(
+                    [r[1] for r in rls], [r[2] for r in rls], [r[3] for r in rls], n_atoms_pre, NP)
         pack_fut = rng_pool.submit(_build_pre_smp)
 
         # 1. Per-target trunk + conditioning pair + NPE/pair-update invariants
