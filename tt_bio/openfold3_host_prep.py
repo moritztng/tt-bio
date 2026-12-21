@@ -503,18 +503,24 @@ def _exec_dev_apc_plm(dev, compute_kernel_config, sd: dict, preppeds: list, nb: 
     w_raw_d, mlp = w
     B = len(preppeds)
     from .tenstorrent import upload
-    raw_B = ttnn.from_torch(
+    # Avoid 32x-64x host tile-padding on trailing dim=1 and broadcast dim=1 axes.
+    raw_rm = ttnn.from_torch(
         torch.stack([p["raw8"] for p in preppeds], dim=0).reshape(B * nb * N_QUERY, N_KEY, 8).contiguous(),
+        layout=ttnn.ROW_MAJOR_LAYOUT, device=dev, dtype=ttnn.bfloat16)
+    raw_B = ttnn.to_layout(raw_rm, ttnn.TILE_LAYOUT)
+    ttnn.deallocate(raw_rm)
+    pm_2d = ttnn.from_torch(
+        torch.stack([p["pm"] for p in preppeds], dim=0).reshape(B * nb * N_QUERY, N_KEY).contiguous(),
         layout=ttnn.TILE_LAYOUT, device=dev, dtype=ttnn.bfloat16)
-    pm_B = ttnn.from_torch(
-        torch.stack([p["pm"] for p in preppeds], dim=0).reshape(B * nb * N_QUERY, N_KEY, 1).contiguous(),
+    pm_B = ttnn.unsqueeze(pm_2d, -1)
+    cl_l_3d = ttnn.from_torch(
+        torch.stack([p["cl_l"] for p in preppeds], dim=0).reshape(B * nb, N_QUERY, 16).contiguous(),
         layout=ttnn.TILE_LAYOUT, device=dev, dtype=ttnn.bfloat16)
-    cl_l_B = ttnn.from_torch(
-        torch.stack([p["cl_l"] for p in preppeds], dim=0).reshape(B * nb, N_QUERY, 1, 16).contiguous(),
+    cl_l_B = ttnn.unsqueeze(cl_l_3d, 2)
+    cl_m_3d = ttnn.from_torch(
+        torch.stack([p["cl_m"] for p in preppeds], dim=0).reshape(B * nb, N_KEY, 16).contiguous(),
         layout=ttnn.TILE_LAYOUT, device=dev, dtype=ttnn.bfloat16)
-    cl_m_B = ttnn.from_torch(
-        torch.stack([p["cl_m"] for p in preppeds], dim=0).reshape(B * nb, 1, N_KEY, 16).contiguous(),
-        layout=ttnn.TILE_LAYOUT, device=dev, dtype=ttnn.bfloat16)
+    cl_m_B = ttnn.unsqueeze(cl_m_3d, 1)
     p0 = ttnn.linear(raw_B, w_raw_d, compute_kernel_config=compute_kernel_config)
     ttnn.deallocate(raw_B)
     cl_lm = ttnn.add(cl_l_B, cl_m_B)
