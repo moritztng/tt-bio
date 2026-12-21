@@ -29,6 +29,7 @@ The trunk feeds the template embedder the cycle's ``z = z_init + linear_z(layer_
 so the device port is gated against the real trunk input, not a re-computation.
 """
 from __future__ import annotations
+import os
 
 import torch
 import ttnn
@@ -301,7 +302,7 @@ class TemplateEmbedder(Module):
         t_stack = self.ps(t_embed, pair_mask, attn_mask, keep_mirrored=self.ps._mirrored_128)
         if slots is None:
             slots = list(range(int(t_stack.shape[0])))
-        if len(set(slots)) == 1 and (len(slots) & (len(slots) - 1)) == 0:
+        if os.environ.get("TT_BIO_OF3_TMPL_DEDUP") == "1" and len(set(slots)) == 1 and (len(slots) & (len(slots) - 1)) == 0:
             u = t_stack[slots[0]:slots[0] + 1]
         else:
             u = t_stack[slots[0]:slots[0] + 1]
