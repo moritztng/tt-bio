@@ -204,15 +204,31 @@ class AtomPairUpdate(Module):
         self.w_pm3 = up("pair_mlp.3.weight")
         self.w_pm5 = up("pair_mlp.5.weight")
 
+    def _dm_lin_ckc(self):
+        import os as _os
+        if self._act_dtype == ttnn.bfloat16 and _os.environ.get("TT_BIO_OF3_DM_HIFI2") == "1":
+            ckc = self.__dict__.get("_ckc_dm_hifi2")
+            if ckc is None:
+                c = self.compute_kernel_config
+                ckc = ttnn.WormholeComputeKernelConfig(
+                    math_fidelity=ttnn.MathFidelity.HiFi2,
+                    math_approx_mode=getattr(c, "math_approx_mode", False),
+                    fp32_dest_acc_en=getattr(c, "fp32_dest_acc_en", True),
+                    packer_l1_acc=getattr(c, "packer_l1_acc", True))
+                self._ckc_dm_hifi2 = ckc
+            return ckc
+        return self.compute_kernel_config
+
     def _lin(self, x, w, activation=None):
         import os as _os
-        cg = (None if (_os.environ.get("TT_BIO_OF3_AUTO_CG") == "1"
+        _dm_h2 = _os.environ.get("TT_BIO_OF3_DM_HIFI2") == "1"
+        cg = (None if ((_os.environ.get("TT_BIO_OF3_AUTO_CG") == "1" or _dm_h2)
                        and len(x.shape) == 3 and int(x.shape[1]) > 1024
                        and (int(x.shape[-1]) in (256, 512)
                             or (int(x.shape[-1]) == 128 and int(w.shape[-1]) >= 512)))
               else CORE_GRID_MAIN)
         return ops.linear(x, w, activation=activation,
-                          compute_kernel_config=self.compute_kernel_config,
+                          compute_kernel_config=self._dm_lin_ckc(),
                           core_grid=cg)
 
     def __call__(self, cl_pad, plm, key_block_idxs_tt, valid_mask, pair_mask, NP, nb):
@@ -598,13 +614,14 @@ class OF3DiffusionModule(Module):
         ttnn.deallocate(ql_pad)
         qproj = self._lin(ql, self.w_lq, activation="relu")            # [B, NP, 768]
         ai = None
+        _dm_ckc = self._dm_lin_ckc()
         if sp_meta is not None:
             from . import sparse_bmm as _sbmm
             ai = _sbmm.sparse_bmm(mean_B, qproj, sp_meta[0], sp_meta[1],
-                                  compute_kernel_config=self.compute_kernel_config)
+                                  compute_kernel_config=_dm_ckc)
         if ai is None:
             ai = ttnn.matmul(mean_B, qproj,
-                             compute_kernel_config=self.compute_kernel_config)  # [B, n_token, 768]
+                             compute_kernel_config=_dm_ckc)  # [B, n_token, 768]
         ttnn.deallocate(qproj)
         si_proj = self._si_glue(si_B, n_token)                         # [B, n_token, 768]
         ai = ttnn.add(ai, si_proj)
@@ -617,7 +634,7 @@ class OF3DiffusionModule(Module):
         if a_b is not ai_pad:
             ttnn.deallocate(ai_pad)
         ai_ln = ttnn.layer_norm(a_b, weight=self.ln_a_w, epsilon=1e-5,
-                                compute_kernel_config=self.compute_kernel_config)
+                                compute_kernel_config=_dm_ckc)
         ttnn.deallocate(a_b)
         rl_upd = self.dec(ai_ln, ql, cl_pad_B, plm_B, amc_B, idx_B,
                           kidx_list, valid_B, mb_list, NP, NP, nb,
