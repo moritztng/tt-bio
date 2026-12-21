@@ -510,7 +510,12 @@ class AttentionPairBias(Module):
                 1.5, _DIT_L1_RESERVE)
             _qkvg_sig = lever("dit_qkvg_sig")
             if lever("dit_qkvg_104") and not is_wormhole() and _qkvg_ok:
-                res_qg = _dit_mcast.qkvg_104(x, qkv_w, qkv_b, g_w, ck, sig_gate=_qkvg_sig)
+                _qg_mc = (ttnn.L1_MEMORY_CONFIG
+                          if (lever("ef2_qkvg_l1") and _m_tot > 512
+                              and _l1_fits(_padded_bytes(tuple(x.shape)[:-1] + (int(qkv_w.shape[-1]) + int(g_w.shape[-1]),), 2),
+                                           1.0, _DIT_L1_RESERVE))
+                          else None)
+                res_qg = _dit_mcast.qkvg_104(x, qkv_w, qkv_b, g_w, ck, sig_gate=_qkvg_sig, memory_config=_qg_mc)
                 if res_qg is not None:
                     qkv_raw, g_pre = res_qg
             if qkv_raw is not None:
