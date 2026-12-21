@@ -643,6 +643,12 @@ def _matmul(a, b, compute_kernel_config, transpose_a, transpose_b, budget, max_c
     depth = min(depth or fit, fit)
     if not depth:
         return None
+    if transpose_a and (ns > 1 or b8) and ta_ag == 0:
+        nb = _nb(nt, ns)
+        bb = MG.tile_bytes(ttnn.bfloat8_b if b8 else b.dtype)
+        rest_kt = _rest_bytes(kt, nb, ns, MG.tile_bytes(a.dtype), True, b8, out_bytes=ob, a_depth=a_depth, ta_ag=kt)
+        if depth * kt * nb * bb + rest_kt <= budget:
+            ta_ag = kt
     dev = a.device()
     am, bn = (-1 if transpose_a else -2), (-2 if transpose_b else -1)
     shape = [int(d) for d in a.shape][:-2] + [int(a.shape[am]), int(b.shape[bn])]
