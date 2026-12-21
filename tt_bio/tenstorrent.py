@@ -22758,6 +22758,9 @@ class TorchWrapper(nn.Module):
 
 
 class PairformerModule(TorchWrapper):
+    PF_TRACE = False
+    PF_TRACE_NOCLONE = False
+
     def __init__(
         self,
         n_blocks: int,
@@ -22878,13 +22881,17 @@ class PairformerModule(TorchWrapper):
                 self._cache_set("attn_mask_end_tt", None)
             self._first_forward_pass = False
 
-        s_out, z_out = self.module(
-            self._from_torch(s) if s is not None else None,
-            z_device if z_device is not None else self._from_torch(z),
-            self._cache_get("mask_tt"),
-            self._cache_get("attn_mask_start_tt"),
-            self._cache_get("attn_mask_end_tt"),
-        )
+        s_in = self._from_torch(s) if s is not None else None
+        z_in = z_device if z_device is not None else self._from_torch(z)
+        pm_tt = self._cache_get("mask_tt")
+        ams_tt = self._cache_get("attn_mask_start_tt")
+        ame_tt = self._cache_get("attn_mask_end_tt")
+        pf_trace = (bool(self.PF_TRACE or os.environ.get("TT_BIO_CONF_PF_TRACE", "0") == "1")
+                    and trace_region_size() > 0 and not is_wormhole())
+        if pf_trace:
+            s_out, z_out = self._call_traced(s_in, z_in, pm_tt, ams_tt, ame_tt, allow_noclone=keep_z_device)
+        else:
+            s_out, z_out = self.module(s_in, z_in, pm_tt, ams_tt, ame_tt)
 
         s_result = self._to_torch(s_out)[:, :seq_len, :] if s_out is not None else None
         if keep_z_device:
@@ -22894,6 +22901,120 @@ class PairformerModule(TorchWrapper):
             return s_result, z_out
         z_result = self._to_torch(z_out)[:, :seq_len, :seq_len, :]
         return s_result, z_result
+
+    def _release_pf_traces(self, dev=None):
+        traces = self.__dict__.get("_pf_traces")
+        if traces:
+            for tr in traces.values():
+                if dev is not None and tr.get("tid") is not None:
+                    try:
+                        ttnn.release_trace(dev, tr["tid"])
+                    except Exception:
+                        pass
+                for k in ("s", "z", "pm", "ams", "ame"):
+                    t = tr.get(k)
+                    if t is not None and t.is_allocated():
+                        ttnn.deallocate(t)
+                out = tr.get("out")
+                if out is not None:
+                    for t in out:
+                        if t is not None and t.is_allocated():
+                            ttnn.deallocate(t)
+            traces.clear()
+        scratch = self.__dict__.pop("_pf_trace_scratch", None)
+        if scratch is not None:
+            try:
+                scratch.release()
+            except Exception:
+                pass
+
+    def _call_traced(self, s_in, z_in, pm_tt, ams_tt, ame_tt, allow_noclone=False):
+        dev = z_in.device()
+        gen = device_generation()
+        pc_gen = _PROGRAM_CACHE_GEN[0]
+        if self.__dict__.get("_pf_trace_gen") != (gen, pc_gen):
+            self._release_pf_traces(dev if self.__dict__.get("_pf_trace_gen", (None,))[0] == gen else None)
+            self._pf_trace_gen = (gen, pc_gen)
+            self.__dict__.pop("_pf_trace_warm", None)
+        key = (
+            gen,
+            tuple(s_in.shape) if s_in is not None else None,
+            s_in.dtype if s_in is not None else None,
+            tuple(z_in.shape),
+            z_in.dtype,
+            pm_tt is not None,
+            ams_tt is not None,
+            ame_tt is not None,
+            pc_gen,
+        )
+        traces = self.__dict__.setdefault("_pf_traces", {})
+        failed = self.__dict__.setdefault("_pf_trace_failed", set())
+        if key in failed:
+            return self.module(s_in, z_in, pm_tt, ams_tt, ame_tt)
+        tr = traces.get(key)
+        if tr is not None:
+            if s_in is not None:
+                ttnn.copy(s_in, tr["s"])
+            ttnn.copy(z_in, tr["z"])
+            if pm_tt is not None:
+                ttnn.copy(pm_tt, tr["pm"])
+            if ams_tt is not None:
+                ttnn.copy(ams_tt, tr["ams"])
+            if ame_tt is not None:
+                ttnn.copy(ame_tt, tr["ame"])
+            ttnn.execute_trace(dev, tr["tid"], cq_id=0, blocking=False)
+            if s_in is not None:
+                ttnn.deallocate(s_in)
+            ttnn.deallocate(z_in)
+            s_out, z_out = tr["out"]
+            # ConfidenceHeadsDevice(ZSYM_INPLACE=True) mutates z_out in place, so always clone z_out.
+            s_ret = (s_out if (self.PF_TRACE_NOCLONE and allow_noclone) else ttnn.clone(s_out)) if s_out is not None else None
+            return s_ret, ttnn.clone(z_out)
+        warm = self.__dict__.setdefault("_pf_trace_warm", {})
+        warm[key] = warm.get(key, 0) + 1
+        if warm[key] < 2:
+            return self.module(s_in, z_in, pm_tt, ams_tt, ame_tt)
+        if traces:
+            self._release_pf_traces(dev)
+        try:
+            scratch = self.__dict__.get("_pf_trace_scratch")
+            if scratch is None or scratch.dev is not dev:
+                scratch = self._pf_trace_scratch = TraceScratch(dev)
+            s_buf = ttnn.clone(s_in) if s_in is not None else None
+            z_buf = ttnn.clone(z_in)
+            pm_buf = ttnn.clone(pm_tt) if pm_tt is not None else None
+            ams_buf = ttnn.clone(ams_tt) if ams_tt is not None else None
+            ame_buf = ttnn.clone(ame_tt) if ame_tt is not None else None
+            def _probe():
+                return self.module(ttnn.clone(s_buf) if s_buf is not None else None,
+                                   ttnn.clone(z_buf), pm_buf, ams_buf, ame_buf)
+            ttnn.synchronize_device(dev)
+            out_p, rise = dram_rise(dev, _probe)
+            need = rise + rise // 4 + scratch.CHUNK
+            held = {}
+            def _cap():
+                held["out"] = self.module(ttnn.clone(s_buf) if s_buf is not None else None,
+                                          ttnn.clone(z_buf), pm_buf, ams_buf, ame_buf)
+            tids = scratch.capture(need, max(need, 6 * need // 4), [_cap], settle=lambda: None)
+            if tids is None:
+                raise RuntimeError(f"no DRAM hole of {need >> 20} MiB for conf_pf_trace")
+            traces[key] = dict(tid=tids[0], s=s_buf, z=z_buf, pm=pm_buf, ams=ams_buf, ame=ame_buf, out=held["out"])
+            print(f"[conf_pf_trace] captured rise={rise>>20}MiB need={need>>20}MiB", flush=True)
+            if s_in is not None:
+                ttnn.deallocate(s_in)
+            ttnn.deallocate(z_in)
+            return out_p
+        except Exception as exc:
+            for _b in (locals().get("s_buf"), locals().get("z_buf"), locals().get("pm_buf"),
+                       locals().get("ams_buf"), locals().get("ame_buf")):
+                if _b is not None and _b.is_allocated():
+                    try:
+                        ttnn.deallocate(_b)
+                    except Exception:
+                        pass
+            print(f"[conf_pf_trace] capture refused ({type(exc).__name__}): {str(exc).splitlines()[0][:220]}", flush=True)
+            failed.add(key)
+            return self.module(s_in, z_in, pm_tt, ams_tt, ame_tt)
 
 
 class Fp32PairformerModule(TorchWrapper):
@@ -25885,6 +26006,8 @@ class TrunkModule(TorchWrapper):
     Z_ADD_INPLACE = False
     PF_TRACE_FAST = False
     PF_TRACE_NOCLONE = False
+    MSA_TRACE = False
+    MSA_TRACE_FAST = False
     RES_A_TUNING = None
     """Device-resident Boltz2 trunk (recycling) loop.
 
@@ -26163,24 +26286,29 @@ class TrunkModule(TorchWrapper):
         # z = z + msa(z). The inner MSA mutates its z argument in place, so clone
         # z_rec first to preserve it for the residual add (matches the wrapper,
         # which passes a fresh upload each call).
-        z_for_msa = ttnn.clone(z_rec)
-        z_msa = self.msa(
-            z_for_msa,
-            (st["msa_idx_tt"], st["msa_scalars_rm"], st["padded_msa"], st["padded_seq"]),
-            st["emb_tt"],
-            st["msa_mask_tt"],
-            st["msa_attn_tt"],
-            st["msa_rowmask_tt"],
-            st["n_msa_arg"],
-        )
-        if self.Z_ADD_INPLACE and z_rec.dtype == z_msa.dtype:
-            ttnn.add_(z_rec, z_msa)
-            z = z_rec
-            ttnn.deallocate(z_msa)
+        msa_trace = (bool(self.MSA_TRACE or os.environ.get("TT_BIO_MSA_TRACE", "0") == "1")
+                     and trace_region_size() > 0 and not is_wormhole())
+        if msa_trace:
+            z = self._msa_traced(z_rec, st, same_masks=(cyc > 0))
         else:
-            z = ttnn.add(z_rec, z_msa)
-            ttnn.deallocate(z_rec)
-            ttnn.deallocate(z_msa)
+            z_for_msa = ttnn.clone(z_rec)
+            z_msa = self.msa(
+                z_for_msa,
+                (st["msa_idx_tt"], st["msa_scalars_rm"], st["padded_msa"], st["padded_seq"]),
+                st["emb_tt"],
+                st["msa_mask_tt"],
+                st["msa_attn_tt"],
+                st["msa_rowmask_tt"],
+                st["n_msa_arg"],
+            )
+            if self.Z_ADD_INPLACE and z_rec.dtype == z_msa.dtype:
+                ttnn.add_(z_rec, z_msa)
+                z = z_rec
+                ttnn.deallocate(z_msa)
+            else:
+                z = ttnn.add(z_rec, z_msa)
+                ttnn.deallocate(z_rec)
+                ttnn.deallocate(z_msa)
 
         # s, z = pairformer(s, z) -- inner mutates s_rec / z in place and returns them.
         pf_trace = (bool(self.PF_TRACE or os.environ.get("TT_BIO_PF_TRACE", "0") == "1")
@@ -26218,6 +26346,150 @@ class TrunkModule(TorchWrapper):
             except Exception:
                 pass
         self.__dict__.pop("_pf_borrowed", None)
+
+    def _release_msa_traces(self, dev=None):
+        traces = self.__dict__.get("_msa_traces")
+        if traces:
+            for tr in traces.values():
+                if dev is not None and tr.get("tid") is not None:
+                    try:
+                        ttnn.release_trace(dev, tr["tid"])
+                    except Exception:
+                        pass
+                for k in ("z", "idx", "sc", "emb", "pm", "am", "rm", "out"):
+                    t = tr.get(k)
+                    if t is not None and t.is_allocated():
+                        ttnn.deallocate(t)
+            traces.clear()
+        scratch = self.__dict__.pop("_msa_trace_scratch", None)
+        if scratch is not None:
+            try:
+                scratch.release()
+            except Exception:
+                pass
+
+    def _msa_traced(self, z_rec, st, same_masks=False):
+        dev = z_rec.device()
+        gen = device_generation()
+        pc_gen = _PROGRAM_CACHE_GEN[0]
+        if self.__dict__.get("_msa_trace_gen") != (gen, pc_gen):
+            self._release_msa_traces(dev if self.__dict__.get("_msa_trace_gen", (None,))[0] == gen else None)
+            self._msa_trace_gen = (gen, pc_gen)
+            self.__dict__.pop("_msa_trace_warm", None)
+        idx = st["msa_idx_tt"]
+        sc = st["msa_scalars_rm"]
+        emb = st["emb_tt"]
+        pm = st["msa_mask_tt"]
+        am = st["msa_attn_tt"]
+        rm = st["msa_rowmask_tt"]
+        padded_msa = st["padded_msa"]
+        padded_seq = st["padded_seq"]
+        n_msa_arg = st["n_msa_arg"]
+        def _fallback():
+            z_for_msa = ttnn.clone(z_rec)
+            z_msa = self.msa(z_for_msa, (idx, sc, padded_msa, padded_seq), emb, pm, am, rm, n_msa_arg)
+            if self.Z_ADD_INPLACE and z_rec.dtype == z_msa.dtype:
+                ttnn.add_(z_rec, z_msa)
+                ttnn.deallocate(z_msa)
+                return z_rec
+            z_out = ttnn.add(z_rec, z_msa)
+            ttnn.deallocate(z_rec)
+            ttnn.deallocate(z_msa)
+            return z_out
+        key = (
+            gen, tuple(z_rec.shape), z_rec.dtype,
+            tuple(idx.shape), idx.dtype, tuple(sc.shape), sc.dtype, tuple(emb.shape), emb.dtype,
+            padded_msa, padded_seq, n_msa_arg,
+            pm is not None, am is not None, rm is not None, pc_gen,
+        )
+        traces = self.__dict__.setdefault("_msa_traces", {})
+        failed = self.__dict__.setdefault("_msa_trace_failed", set())
+        if key in failed:
+            return _fallback()
+        tr = traces.get(key)
+        if tr is not None:
+            ttnn.copy(z_rec, tr["z"])
+            if not (self.MSA_TRACE_FAST and same_masks):
+                ttnn.copy(idx, tr["idx"])
+                ttnn.copy(sc, tr["sc"])
+                ttnn.copy(emb, tr["emb"])
+                if pm is not None:
+                    ttnn.copy(pm, tr["pm"])
+                if am is not None:
+                    ttnn.copy(am, tr["am"])
+                if rm is not None:
+                    ttnn.copy(rm, tr["rm"])
+            ttnn.execute_trace(dev, tr["tid"], cq_id=0, blocking=False)
+            z_msa = tr["out"]
+            if self.Z_ADD_INPLACE and z_rec.dtype == z_msa.dtype:
+                ttnn.add_(z_rec, z_msa)
+                return z_rec
+            z_out = ttnn.add(z_rec, z_msa)
+            ttnn.deallocate(z_rec)
+            return z_out
+        warm = self.__dict__.setdefault("_msa_trace_warm", {})
+        warm[key] = warm.get(key, 0) + 1
+        if warm[key] < 2:
+            return _fallback()
+        if traces:
+            self._release_msa_traces(dev)
+        try:
+            scratch = self.__dict__.get("_msa_trace_scratch")
+            if scratch is None or scratch.dev is not dev:
+                scratch = self._msa_trace_scratch = TraceScratch(dev)
+            z_buf = ttnn.clone(z_rec)
+            idx_buf = ttnn.clone(idx)
+            sc_buf = ttnn.clone(sc)
+            emb_buf = ttnn.clone(emb)
+            pm_buf = ttnn.clone(pm) if pm is not None else None
+            am_buf = ttnn.clone(am) if am is not None else None
+            rm_buf = ttnn.clone(rm) if rm is not None else None
+            # Verify copy works on ROW_MAJOR uint32/bf16 static inputs before taking a trace slot.
+            ttnn.copy(idx, idx_buf)
+            ttnn.copy(sc, sc_buf)
+            ttnn.copy(emb, emb_buf)
+            if pm_buf is not None:
+                ttnn.copy(pm, pm_buf)
+            if am_buf is not None:
+                ttnn.copy(am, am_buf)
+            if rm_buf is not None:
+                ttnn.copy(rm, rm_buf)
+            def _probe():
+                return self.msa(ttnn.clone(z_buf), (idx_buf, sc_buf, padded_msa, padded_seq),
+                                emb_buf, pm_buf, am_buf, rm_buf, n_msa_arg)
+            ttnn.synchronize_device(dev)
+            out_p, rise = dram_rise(dev, _probe)
+            need = rise + rise // 4 + scratch.CHUNK
+            held = {}
+            def _cap():
+                held["out"] = self.msa(ttnn.clone(z_buf), (idx_buf, sc_buf, padded_msa, padded_seq),
+                                       emb_buf, pm_buf, am_buf, rm_buf, n_msa_arg)
+            tids = scratch.capture(need, max(need, 6 * need // 4), [_cap], settle=lambda: None)
+            if tids is None:
+                raise RuntimeError(f"no DRAM hole of {need >> 20} MiB for msa_trace")
+            traces[key] = dict(tid=tids[0], z=z_buf, idx=idx_buf, sc=sc_buf, emb=emb_buf,
+                               pm=pm_buf, am=am_buf, rm=rm_buf, out=held["out"])
+            print(f"[msa_trace] captured rise={rise>>20}MiB need={need>>20}MiB", flush=True)
+            if self.Z_ADD_INPLACE and z_rec.dtype == out_p.dtype:
+                ttnn.add_(z_rec, out_p)
+                ttnn.deallocate(out_p)
+                return z_rec
+            z_out = ttnn.add(z_rec, out_p)
+            ttnn.deallocate(z_rec)
+            ttnn.deallocate(out_p)
+            return z_out
+        except Exception as exc:
+            for _b in (locals().get("z_buf"), locals().get("idx_buf"), locals().get("sc_buf"),
+                       locals().get("emb_buf"), locals().get("pm_buf"), locals().get("am_buf"),
+                       locals().get("rm_buf")):
+                if _b is not None and _b.is_allocated():
+                    try:
+                        ttnn.deallocate(_b)
+                    except Exception:
+                        pass
+            print(f"[msa_trace] capture refused ({type(exc).__name__}): {str(exc).splitlines()[0][:220]}", flush=True)
+            failed.add(key)
+            return _fallback()
 
     def _pairformer_traced(self, s, z, pair_mask, attn_mask, same_masks=False, allow_noclone=False):
         dev = s.device()
