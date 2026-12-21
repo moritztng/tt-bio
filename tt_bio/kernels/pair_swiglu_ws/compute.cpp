@@ -363,6 +363,13 @@ ALWI void pb_row(uint32_t out_zb_rd = 0) {
 }
 #endif
 
+#ifdef WS_STATS
+struct WsStCbs {
+    static constexpr uint32_t Kt = CT, x = tt::CBIndex::c_6, scaler = tt::CBIndex::c_10,
+        eps = tt::CBIndex::c_11, mean = tt::CBIndex::c_12, var = tt::CBIndex::c_13,
+        rstd = tt::CBIndex::c_14, xc = tt::CBIndex::c_17, tmp = tt::CBIndex::c_18;
+};
+#endif
 void kernel_main() {
     constexpr uint32_t KT = get_compile_time_arg_val(0);
     constexpr uint32_t NH = get_compile_time_arg_val(1);
@@ -869,11 +876,6 @@ void kernel_main() {
 #ifdef WS_STATS
         {
             static_assert(CT == KT, "WS_STATS reuses SCALER (1/KT) for 1/CT");
-            struct WsStCbs {
-                static constexpr uint32_t Kt = CT, x = tt::CBIndex::c_6, scaler = tt::CBIndex::c_10,
-                    eps = tt::CBIndex::c_11, mean = tt::CBIndex::c_12, var = tt::CBIndex::c_13,
-                    rstd = tt::CBIndex::c_14, xc = tt::CBIndex::c_17, tmp = tt::CBIndex::c_18;
-            };
             constexpr uint32_t cb_st = tt::CBIndex::c_28;
             ln_prologue::row_stats<WsStCbs, false>();
             cb_pop_front(WsStCbs::xc, WsStCbs::Kt);
