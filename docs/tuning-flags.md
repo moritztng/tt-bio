@@ -1545,15 +1545,16 @@ digests identical). Smoke verified on `34f8c5ea49` across `128 b8`, `256 b4`, `5
 The triangle multiplication's input kernel writes its gate in block-fp8 for the output kernel to read
 (`trimul_t1g8`), and the output kernel's projection runs at HiFi2 (`trimul_tail_hifi2`), both RFD4's set only.
 Default on for RFD4 on Wormhole (normal and `--fast`, `WH_NORMAL_LEVERS` / `WH_FAST_LEVERS`, `WH_T2_LEVERS`):
-`t2_ln_nogb`, `t2_retile_batch`, and `t2_sbw4` run on Wormhole `trimul_t2pk` (`58 -> 61` levers; `t2_lofi` stays
+`t2_ln_nogb`, `t2_retile_batch`, `t2_sbw4`, and `t2_sig_lut2` run on Wormhole `trimul_t2pk` (`58 -> 61 -> 63`
+levers including `trimul_bres_wh_dram`; `t2_lofi` stays
 opt-in only because it loses to `HiFi4` once `t2_ln_nogb` is on: `4.8395` vs `4.8266 ms`, `rel_rms_fp64 0.017206`
-vs `0.011961`). `t2_sig_lut2` (opt-in Wormhole T2PK-only; off all default sets) switches T2PK's gate sigmoid on
+vs `0.011961`). `t2_sig_lut2` (Wormhole T2PK default; off `BH_*`, `NORMAL_LEVERS`, and `FAST_LEVERS`) switches T2PK's gate sigmoid on
 Wormhole to the 6-entry `SFPLUTFP32` TABLE1 LUT2 (`SIGPOLY=3`, keeping `trimul_sig_lut2` BH-only so other models do
 not shift; scoped to `bfloat8_b` residual `z` via `_t2_wh_z8_lever()` because `bf16 z` regressed `+0.9409 ms`,
 `6.0834 -> 7.0243 ms`, and to `retile is not None` because non-`t2pk` `512 b1` regressed `+1.2795 s/d`,
 `31.9725 -> 33.2520 s/d`; `sigmoid_lut2.hpp` selects `ADDR_MOD_3` with `set_addr_mod_base()` on Wormhole to avoid
-the 2-bit `sfpu_addr_mode` overflow into `instr_mod0`). All three stay in `TRAIN_DROPS` and off `NORMAL_LEVERS`, `FAST_LEVERS`, and `BH_*`, so Blackhole
-and R4T training are unchanged. On Wormhole, `_t2_wh_z8_lever()` in `tt_bio/trimul_tail.py` scopes all three on
+the 2-bit `sfpu_addr_mode` overflow into `instr_mod0`). All four stay in `TRAIN_DROPS` and off `NORMAL_LEVERS`, `FAST_LEVERS`, and `BH_*`, so Blackhole
+and R4T training are unchanged. On Wormhole, `_t2_wh_z8_lever()` in `tt_bio/trimul_tail.py` scopes them on
 RFD4's `(kt, nt) == (8, 12)` path to `bfloat8_b` residual `z` because `bf16 z` regressed `+0.5688 ms` under
 `t2_ln_nogb` (screen v2, `5.9099 -> 6.4787 ms`) and `+0.3321 ms` under `t2_retile_batch` + `t2_sbw4`
 (`bf16_guard_check` at `1000 MHz`, `6.0577 -> 6.3898 ms`). `t2_ln_nogb` folds zero-bias `norm_out.weight` into

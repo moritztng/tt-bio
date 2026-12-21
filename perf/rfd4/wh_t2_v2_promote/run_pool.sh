@@ -7,7 +7,7 @@
 #      352 b4 normal vs 352 b4 --fast (assert bit-identical digest)
 #   2. Single-chip 336 b4 default ON (TT_BIO_LEVERS unset) vs OFF (TT_BIO_LEVERS=-t2_sig_lut2)
 #   3. Finite-CIF check across all generated CIFs (excluding inputs/*.cif)
-set -u
+set -uo pipefail
 [ -f ~/japanfold/env.sh ] && . ~/japanfold/env.sh > /dev/null 2>&1
 R=$HOME/rfn/rfn-wh-t2-v2-promote
 T=${TREE:?TREE unset}
@@ -104,23 +104,39 @@ from pathlib import Path
 out = Path(sys.argv[1])
 def parse_run(name):
     d = out / name
-    log = (d / "cell" / "run.log").read_text(errors="replace")
-    m = re.findall(r"T2_V2_COUNTS (\{.*\})", log)
-    counts = json.loads(m[-1]) if m else {}
+    counts = {}
+    cell_dir = d / "cell"
+    if cell_dir.exists():
+        for p in sorted(cell_dir.iterdir()):
+            if p.is_file():
+                m = re.findall(r"T2_V2_COUNTS (\{.*\})", p.read_text(errors="replace"))
+                if m:
+                    counts = json.loads(m[-1])
     res = {}
-    for p in (d / "summary.json", d / "result.json"):
-        if p.exists():
-            res = json.loads(p.read_text())
-            break
+    rj = d / "runs.jsonl"
+    if rj.exists():
+        rows = [json.loads(line) for line in rj.read_text().splitlines() if line.strip()]
+        meas = [r for r in rows if r.get("phase") == "measure"]
+        if meas:
+            res = meas[-1]
     cifs = [p for p in d.rglob("*.cif") if "inputs" not in p.parts]
     atoms = 0
     bad = 0
     for p in cifs:
+        cols = []
+        in_loop = False
         for line in p.read_text(errors="replace").splitlines():
-            if line.startswith(("ATOM ", "HETATM ")):
-                toks = line.split()
+            s = line.strip()
+            if s.startswith("_atom_site."):
+                cols.append(s.split()[0])
+                in_loop = True
+            elif in_loop and s.startswith(("ATOM ", "HETATM ")):
+                toks = s.split()
                 try:
-                    xyz = (float(toks[10]), float(toks[11]), float(toks[12]))
+                    ix = cols.index("_atom_site.Cartn_x")
+                    iy = cols.index("_atom_site.Cartn_y")
+                    iz = cols.index("_atom_site.Cartn_z")
+                    xyz = (float(toks[ix]), float(toks[iy]), float(toks[iz]))
                 except Exception:
                     bad += 1
                     continue
