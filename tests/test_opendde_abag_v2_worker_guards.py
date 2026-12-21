@@ -9,8 +9,9 @@ from tt_bio import worker as W
 
 def test_opendde_v1_and_abag_keep_protenix_dummy_templates():
     """opendde and opendde-abag were trained with Protenix's dummy templates (template_all_gap=False);
-    only opendde-v2 uses all-gap empty template slots (template_all_gap=True)."""
-    src = inspect.getsource(W._WorkerState._fold_opendde)
+    only opendde-v2 uses all-gap empty template slots (template_all_gap=True). The features are built
+    by ``_opendde_inputs``, shared by single and batched paths."""
+    src = inspect.getsource(W._WorkerState._opendde_inputs)
     assert 'template_all_gap=(model == "opendde-v2")' in src
     assert "template_all_gap=True" not in src
 
