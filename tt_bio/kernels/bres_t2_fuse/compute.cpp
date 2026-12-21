@@ -37,6 +37,7 @@
 #include "api/compute/eltwise_unary/binop_with_scalar.h"
 #include "api/compute/eltwise_unary/eltwise_unary.h"
 #include "api/compute/eltwise_unary/rsqrt.h"
+#include "../rfd4_gate_res/gate_res_sfpu.hpp"
 #include "common.hpp"
 
 namespace {
@@ -405,32 +406,27 @@ void kernel_main() {
             cb_pop_front(CB_LN, MB * KT_C);
             cb_push_back(CB_P, BLK);
 
-            // out = z + p * sigmoid(g) -> CB_OUT (bfp8)
+            // out = z + p * sigmoid(g) -> CB_OUT (bfp8) via single-pass fused SFPU (gate_res_sfpu.hpp).
+            // Eliminates stock sigmoid_tile + 2x binary_dest_reuse_tiles (was 12.26 ms / 50.3% of kernel).
             cb_wait_front(CB_P, BLK);
             cb_wait_front(CB_G, BLK);
             cb_wait_front(CB_Z, BLK);
             cb_reserve_back(CB_OUT, BLK);
             pack_reconfig_data_format(CB_OUT);
-            sigmoid_tile_init();
-            for (uint32_t t0 = 0; t0 < BLK; t0 += G) {
+            gr_sfpu_init();
+            for (uint32_t t0 = 0; t0 < BLK; ++t0) {
                 tile_regs_acquire();
                 reconfig_data_format_srca(CB_G);
                 copy_tile_to_dst_init_short(CB_G);
-                for (uint32_t i = 0; i < G; ++i) copy_tile(CB_G, t0 + i, i);
-                for (uint32_t i = 0; i < G; ++i) sigmoid_tile(i);
+                copy_tile(CB_G, t0, 0);
+                copy_tile(CB_Z, t0, 2);
                 reconfig_data_format_srca(CB_P);
-                binary_dest_reuse_tiles_init<EltwiseBinaryType::ELWMUL, EltwiseBinaryReuseDestType::DEST_TO_SRCB>(CB_P);
-                for (uint32_t i = 0; i < G; ++i) {
-                    binary_dest_reuse_tiles<EltwiseBinaryType::ELWMUL, EltwiseBinaryReuseDestType::DEST_TO_SRCB>(CB_P, t0 + i, i);
-                }
-                reconfig_data_format_srcb(CB_Z);
-                binary_dest_reuse_tiles_init<EltwiseBinaryType::ELWADD, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(CB_Z);
-                for (uint32_t i = 0; i < G; ++i) {
-                    binary_dest_reuse_tiles<EltwiseBinaryType::ELWADD, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(CB_Z, t0 + i, i);
-                }
+                copy_tile_to_dst_init_short(CB_P);
+                copy_tile(CB_P, t0, 1);
+                gr_fwd_dual_tile<true>(0);
                 tile_regs_commit();
                 tile_regs_wait();
-                for (uint32_t i = 0; i < G; ++i) pack_tile(i, CB_OUT);
+                pack_tile(2, CB_OUT);
                 tile_regs_release();
             }
             cb_pop_front(CB_P, BLK);
