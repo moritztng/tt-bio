@@ -821,9 +821,9 @@ class DiffusionTransformerModel(Module):
         """The block loop under dit_shoist: each sub-block reads its adaLN windows and returns ungated; the gate
         window multiplies it into the residual in one op."""
         gres = lever("dit_gres")
-        sc_cons = lever("dit_sig_cons") and lever("adaln_at")
+        sc_cons = lever("dit_sig_cons") and lever("adaln_at") and not lever("ef2_sc_in_hoist")
         g_cons = (lever("dit_sig_cons") and gres and lever("dit_gres_96") and lever("dit_gres_n3")
-                  and not is_wormhole() and int(a.shape[-2]) == 512)
+                  and not lever("ef2_g_in_hoist") and not is_wormhole() and int(a.shape[-2]) == 512)
         sc, sh, g = self._shoist(s, sc_cons=sc_cons, g_cons=g_cons)
         W = lambda t, j: _ColWin(t, j * 768, 768)  # noqa: E731
         Ws = (lambda t, j: _SigColWin(t, j * 768, 768)) if sc_cons else W  # noqa: E731
