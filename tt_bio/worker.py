@@ -1595,8 +1595,16 @@ class _WorkerState:
                 f"boltz2 is the one model a CPU/GPU worker can serve."
             )
         if model_id in ESMFOLD2_MODELS:
+            from tt_bio import esmfold2 as _ef2
             from tt_bio.esmfold2_runtime import load_ttnn_esmfold2
+            from tt_bio.tenstorrent import cleanup, trace_region_size
             from tt_bio.weights import checkpoint_source
+
+            if _ef2.DIFFUSION_TRACE and trace_region_size() <= 0:
+                # StructureHead._step (and ef2_edm_fused/ef2_persist_trace/LM_TRACE) need the
+                # trace region reserved at open; close a chip opened without one (as for openfold3
+                # and rf3 below) so load_ttnn_esmfold2 opens with trace="esmfold2".
+                cleanup()
 
             # Where the checkpoint comes from is the registry's business: a hub repo for the
             # released pair, a locally built directory for the 2.1 pair, whose published

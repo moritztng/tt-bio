@@ -206,3 +206,31 @@ def test_wh_fast_knob_scope_saves_and_restores(monkeypatch):
     with rt.fold_scope(True):
         assert rt.EF2_INJECT_FUSE is True  # via _BH_KNOBS (ef2_bh_knobs)
     assert rt.EF2_INJECT_FUSE is orig_inj
+
+
+def test_worker_reopens_untraced_device_for_esmfold2(monkeypatch):
+    """bench.py/xmodel_ab.py open the chip without trace=; worker must close it before load_ttnn_esmfold2."""
+    from tt_bio import esmfold2, esmfold2_runtime as rt, tenstorrent, worker
+
+    events = []
+    monkeypatch.setattr(esmfold2, "DIFFUSION_TRACE", True)
+    monkeypatch.setattr(tenstorrent, "cleanup", lambda: events.append("cleanup"))
+    monkeypatch.setattr(rt, "load_ttnn_esmfold2", lambda **k: events.append("load") or types.SimpleNamespace(_esmc=types.SimpleNamespace(preload=lambda: None)))
+
+    ws = worker._WorkerState.__new__(worker._WorkerState)
+    ws.accelerator = "tenstorrent"
+
+    monkeypatch.setattr(tenstorrent, "trace_region_size", lambda: 0)
+    ws.load_model({"model": "esmfold2-fast"})
+    assert events == ["cleanup", "load"]
+
+    events.clear()
+    monkeypatch.setattr(tenstorrent, "trace_region_size", lambda: 32 << 20)
+    ws.load_model({"model": "esmfold2-fast"})
+    assert events == ["load"]
+
+    events.clear()
+    monkeypatch.setattr(tenstorrent, "trace_region_size", lambda: 0)
+    monkeypatch.setattr(esmfold2, "DIFFUSION_TRACE", False)
+    ws.load_model({"model": "esmfold2-fast"})
+    assert events == ["load"]
