@@ -40,6 +40,9 @@
 #ifndef ZT_OUT_B8
 #define ZT_OUT_B8 0
 #endif
+#ifndef ZT_STAGE_1
+#define ZT_STAGE_1 0
+#endif
 
 void kernel_main() {
     constexpr uint32_t B = get_compile_time_arg_val(0);
@@ -489,6 +492,27 @@ void kernel_main() {
             // One burst per block would queue this core's all-gather behind 192 KB on the NOC_1 NIU.
             const uint32_t r = out_idx & (R - 1);
             const uint32_t blk = out_idx / R;
+#if ZT_STAGE_1
+#if !(TAIL_ABL & 8)
+            if (r == 0 && blk > 0 && brisc_m_hi > 0) {
+#ifdef ARCH_BLACKHOLE
+                noc_async_write_flushed_with_trid(TRID_ZOUT);
+#else
+                noc_async_writes_flushed();
+#endif
+            }
+            copy_row_to_stage(t_base, r);
+#endif
+#if ZT_SPLIT
+            noc_semaphore_wait_min(zt_done_ptr, out_idx + 1);
+#endif
+            cb_pop_front(cb_z_out, Sq_chunk_t);
+#if !(TAIL_ABL & 8)
+            if (r == R - 1 && brisc_m_hi > 0) {
+                send_zt(nb_out - r, t_base, 0, brisc_m_hi * 32);
+            }
+#endif
+#else
 #if !(TAIL_ABL & 8)
             if (r == 0 && blk > 0 && brisc_m_hi > 0) {
                 // The buffer about to be refilled was last read by the packets of block blk - 1.
@@ -511,6 +535,7 @@ void kernel_main() {
                 const uint32_t per_row = brisc_m_hi * 32 / R;
                 send_zt(nb_out - r - R, t_base + ((blk - 1) & 1) * STAGE, r * per_row, (r + 1) * per_row);
             }
+#endif
 #endif
         }
     };
@@ -763,11 +788,13 @@ void kernel_main() {
     }
 #else
     drain_zout_body(item_nb(total_items - 1), total_items - 1);
+#if !ZT_STAGE_1
     if constexpr (ZT_OUT != 0) {
         if (brisc_m_hi > 0) {
             send_zt(local_batch_end - R, t_base + (((num_rows - 1) / R) & 1) * STAGE, 0, brisc_m_hi * 32);
         }
     }
+#endif
 #endif
 #ifdef ARCH_BLACKHOLE
     noc_async_write_barrier_with_trid(TRID_ZOUT);
