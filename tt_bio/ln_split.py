@@ -59,7 +59,7 @@ def _vec_ok(v, k):
                          and math.prod(int(d) for d in v.shape) == k and not v.is_sharded())
 
 
-def _build(x, out, w, b, g, eps, aff=None, sig_w=False, fast=False):
+def _build(x, out, w, b, g, eps, aff=None, sig_w=False, fast=False, g1_fast=False, fast_sig=False, rfid_lofi=False):
     """`aff`: None for gamma / beta vectors, else the AdaLN windows' (tile width, row tiles) of scale then shift."""
     dev = x.device()
     pad = [int(d) for d in x.padded_shape]
@@ -100,6 +100,12 @@ def _build(x, out, w, b, g, eps, aff=None, sig_w=False, fast=False):
     acc = lambda t: list(ttnn.TensorAccessorArgs(t).get_compile_time_args())  # noqa: E731
     src = ttnn.KernelDescriptor.SourceType.FILE_PATH
     defs = [("LN_FAST", "1")] if fast else []
+    if g1_fast and g == 1 and kc >= 2 and kc % 2 == 0:
+        defs.append(("LN_G1_FAST", "1"))
+        if rfid_lofi:
+            defs.append(("LN_RFID_LOFI", "1"))
+    if fast_sig and sig_w:
+        defs.append(("LN_FAST_SIG", "1"))
     reader = ttnn.KernelDescriptor(
         kernel_source=str(KERNEL_DIR / "reader.cpp"), source_type=src, core_ranges=grid,
         compile_time_args=[kt, kc, (inv << 16) | inv, eps_bits, int(w is not None), int(b is not None)]
@@ -119,7 +125,7 @@ def _build(x, out, w, b, g, eps, aff=None, sig_w=False, fast=False):
     cbs = [_cb(2, grid, kc, bf), _cb(7, grid, kc, bf), _cb(10, grid, 1, bf)]
     cbs += [_cb(i, grid, kc, bf) for i, v in ((8, w), (9, b)) if v is not None]
     cbs += [_cb(i, grid, t, f32) for i, t in ((11, 1), (12, 1), (13, g), (14, 1), (15, 1), (18, g), (19, 1), (20, 1))]
-    cbs += [_cb(i, grid, kc, IM_DTYPE) for i in (16, 17)]
+    cbs += [_cb(16, grid, kc, IM_DTYPE), _cb(17, grid, 1 if (g1_fast and g == 1 and kc >= 2 and kc % 2 == 0) else kc, IM_DTYPE)]
     if sig_w and w is not None:
         cbs.append(_cb(21, grid, kc, bf))
     sems = [] if g == 1 else [ttnn.SemaphoreDescriptor(id=i, core_ranges=grid, initial_value=0) for i in (0, 1)]
@@ -199,7 +205,7 @@ def can_adaln(a):
     return mt <= gs.x * gs.y
 
 
-def adaln(a, scale, shift, epsilon=1e-5, sig_w=False, memory_config=None, fast=False):
+def adaln(a, scale, shift, epsilon=1e-5, sig_w=False, memory_config=None, fast=False, g1_fast=False, fast_sig=False, rfid_lofi=False):
     """`shift + layer_norm(a) * scale` (no affine), scale and shift `(t, off, width, row)` windows every sample of
     `a` reads; bf16 out in `memory_config` (default DRAM, or L1 interleaved). None (nothing allocated) where it
     declines: as `layer_norm`, plus the window rules (`_win`) and a grid that cannot split each row tile over at least
@@ -229,10 +235,12 @@ def adaln(a, scale, shift, epsilon=1e-5, sig_w=False, memory_config=None, fast=F
     key = (dev.id(), tuple(pad), "adaln", aff, float(epsilon), g, IM_DTYPE,
            a.memory_config().buffer_type, mc.buffer_type,
            scale[0].memory_config().buffer_type, shift[0].memory_config().buffer_type,
-           bool(sig_w), bool(fast))
+           bool(sig_w), bool(fast), bool(g1_fast), bool(fast_sig), bool(rfid_lofi))
     entry = _CACHE.get(key)
     if entry is None:
-        entry = _CACHE[key] = _build(a, out, scale[0], shift[0], g, epsilon, aff, sig_w=bool(sig_w), fast=bool(fast))
+        entry = _CACHE[key] = _build(
+            a, out, scale[0], shift[0], g, epsilon, aff, sig_w=bool(sig_w), fast=bool(fast),
+            g1_fast=bool(g1_fast), fast_sig=bool(fast_sig), rfid_lofi=bool(rfid_lofi))
     reader, writer, _ = entry["kernels"]
     reader.common_runtime_args = [a.buffer_address(), scale[0].buffer_address(), shift[0].buffer_address(),
                                   ws[2], wb[2]]
