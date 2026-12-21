@@ -179,8 +179,9 @@ void kernel_main() {
             cb_push_back(CB_Z, BLK);
         }
 
-        // Wait for compute to finish consuming Wp before next batch reuses CB_POOL.
-        cb_wait_front(CB_W, KT_C * NT_Z);
-        cb_pop_front(CB_W, KT_C * NT_Z);
+        // Wait for compute to finish consuming Wp/CB_POOL before next batch reuses CB_POOL.
+        // Reuses CB_SYNC_RT (TRISC -> BRISC) to avoid double-popping CB_W across RISCs.
+        cb_wait_front(CB_SYNC_RT, 1);
+        cb_pop_front(CB_SYNC_RT, 1);
     }
 }

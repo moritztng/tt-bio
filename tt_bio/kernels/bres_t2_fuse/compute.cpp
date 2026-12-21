@@ -372,11 +372,12 @@ void kernel_main() {
             cb_push_back(CB_LN, MB * KT_C);
 
             // p = LN(x) @ Wp -> CB_P (bf16)
+            // Full mm_block_init (not _short): Phase 1 may have used different geometry or count_ch==0.
             cb_wait_front(CB_LN, MB * KT_C);
             cb_reserve_back(CB_P, BLK);
             reconfig_data_format(CB_LN, CB_W);
             pack_reconfig_data_format(CB_P);
-            mm_block_init_short(CB_LN, CB_W, false, SBW, 1, KT_C);
+            mm_block_init(CB_LN, CB_W, CB_P, false, SBW, 1, KT_C);
             for (uint32_t mi = 0; mi < MB; ++mi) {
                 for (uint32_t n0 = 0; n0 < NT_Z; n0 += SBW) {
                     tile_regs_acquire();
@@ -424,5 +425,8 @@ void kernel_main() {
             cb_push_back(CB_OUT, BLK);
         }
         cb_pop_front(CB_W, KT_C * NT_Z);
+        // Notify reader that Phase 2 is done so batch b+1 may safely reuse CB_POOL.
+        cb_reserve_back(CB_SYNC_RT, 1);
+        cb_push_back(CB_SYNC_RT, 1);
     }
 }
