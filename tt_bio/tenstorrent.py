@@ -16019,14 +16019,16 @@ class AttentionPairBias(Module):
                 if _res_qg is not None:
                     qkv, g_pre = _res_qg
             if g_pre is None:
+                _apb_ckc = self._apb_lin_ckc() if apb_bf16 else self.compute_kernel_config
+                _apb_qkv_w = self._apb_w8("qkv", self._qkv_w()) if apb_bf16 else self._qkv_w()
                 qkv = (lp.linear(s, lw["qkv_weight"], lw["qkv_bias"],
                                  dtype=lp.qkv if self.sdpa32 and not self.kq_norm else lp.out)
                        if lp is not None else
                        _linear_l1out(
                     s,
-                    self._qkv_w(),
+                    _apb_qkv_w,
                     bias=self.qkv_bias,
-                    compute_kernel_config=self.compute_kernel_config,
+                    compute_kernel_config=_apb_ckc,
                     core_grid=CORE_GRID_MAIN,
                     **({"memory_config": ttnn.L1_MEMORY_CONFIG} if tok_qkv_l1 else {}),
                 ))
@@ -16449,6 +16451,29 @@ class AttentionPairBias(Module):
             _APB_BIAS_REFUSED, (tuple(z.padded_shape), str(z.dtype)), whole, rows,
             rows=PAIR_ROW_BLOCK, tag="pair bias"))
 
+    def _apb_lin_ckc(self):
+        fid = os.environ.get("TT_BIO_OF3_APB_LIN_FID", "").lower()
+        if fid == "lofi" and lofi_allowed():
+            return _lofi_ckc(self.compute_kernel_config)
+        if fid == "hifi2":
+            return _hifi2_ckc(self.compute_kernel_config)
+        return self.compute_kernel_config
+
+    def _apb_w8(self, key, w):
+        if os.environ.get("TT_BIO_OF3_APB_W8") != "1" or w.dtype != ttnn.bfloat16:
+            return w
+        gen = device_generation()
+        ck = (gen, id(w.device()), key)
+        cache = self.__dict__.setdefault("_apb_w8_cache", {})
+        cw = cache.get(ck)
+        if cw is not None:
+            return cw
+        if CAPTURING[0]:
+            return w
+        cw = ttnn.typecast(w, ttnn.bfloat8_b)
+        cache[ck] = cw
+        return cw
+
     def _qkvf(self, qkv, z, seq, bias_precomputed, seq_mask, gate=None, qkvg=False, apb_bf16=False):
         """dit_qkvf's attention, `([B, seq, n_heads * padded_head_dim], gated)` (bf16, fp32 under `_sdpa32`), or None
         where it does not apply. `gated`: the recentre program applied `* sigmoid(gate)` (dit_rec_g), or under `qkvg`
@@ -16500,10 +16525,19 @@ class AttentionPairBias(Module):
                             + 3 * _padded_bytes((int(qkv.shape[0]), n, hp), 2), 1.0, _DIT_L1_RESERVE)
             o_mc = (ttnn.L1_MEMORY_CONFIG if not fp32 and (lever("dit_act_l1") or apb_bf16) and not self.recentre
                     and n == seq and qkv.memory_config() == ttnn.L1_MEMORY_CONFIG and o_l1 else None)
+            _apb_sdpa_fid = os.environ.get("TT_BIO_OF3_APB_SDPA_FID", "").lower() if apb_bf16 else ""
+            if _apb_sdpa_fid == "lofi" and lofi_allowed():
+                _sdpa_ckc = _DIT_QKVF_LOFI_CKC
+            elif _apb_sdpa_fid == "hifi2":
+                _sdpa_ckc = _DIT_QKVF_CKC
+            elif apb_bf16 or (lever("dit_qkvf_h4") and not lever("dit_qkvf_h2") and not lever("dit_qkvf_lofi")):
+                _sdpa_ckc = _SDPA32_CKC
+            else:
+                _sdpa_ckc = _DIT_QKVF_LOFI_CKC if lever("dit_qkvf_lofi") else _DIT_QKVF_CKC
             o = (_sdpa32_fused(ttnn.unsqueeze(qkv, 1), z, self.head_dim ** -0.5, self.n_heads, out_w=hp) if fp32 else
                  _sdpa32_fused(ttnn.unsqueeze(qkv, 1), z, self.head_dim ** -0.5, self.n_heads,
                                out_dtype=ttnn.bfloat16,
-                               ckc=_SDPA32_CKC if (apb_bf16 or (lever("dit_qkvf_h4") and not lever("dit_qkvf_h2") and not lever("dit_qkvf_lofi"))) else (_DIT_QKVF_LOFI_CKC if lever("dit_qkvf_lofi") else _DIT_QKVF_CKC),
+                               ckc=_sdpa_ckc,
                                memory_config=o_mc))
         if self.recentre:
             # The output is the padded head lanes, so the ones lane `enable_recentre` put in V is there.
@@ -16561,9 +16595,17 @@ class AttentionPairBias(Module):
         g_weight, o_weight = cat_w or (self.g_weight, self.o_weight)
         l1_o = ((lever("dit_act_l1") or lever("apb_qkvf_bf16")) and o.memory_config() == ttnn.L1_MEMORY_CONFIG
                 and not _FAST_MODE and o.dtype == self.dtype)
+        _apb_out_ok = (not self.atom_level and not self.token_dit and not self.sdpa32 and not self._raw_fp32()
+                       and lever("apb_qkvf_bf16") and s.dtype == ttnn.bfloat16)
+        _go_ckc = self._apb_lin_ckc() if _apb_out_ok else self.compute_kernel_config
         if not gated:
             if g is None:
-                g = self._gate_proj(s, g_weight, memory_config=ttnn.L1_MEMORY_CONFIG if l1_o else None)
+                _gw = self._apb_w8("g", g_weight) if _apb_out_ok else g_weight
+                if _apb_out_ok and (_go_ckc is not self.compute_kernel_config or _gw is not g_weight):
+                    g = _linear_l1out(s, _gw, compute_kernel_config=_go_ckc, core_grid=CORE_GRID_MAIN,
+                                      **({"memory_config": ttnn.L1_MEMORY_CONFIG} if l1_o else {}))
+                else:
+                    g = self._gate_proj(s, g_weight, memory_config=ttnn.L1_MEMORY_CONFIG if l1_o else None)
             if _FAST_MODE:
                 o = ttnn.typecast(o, ttnn.bfloat16)
             if l1_o:
@@ -16576,12 +16618,13 @@ class AttentionPairBias(Module):
                 o = o_mul
         if g is not None:
             ttnn.deallocate(g)
-        x = self._gres(o, o_weight, gres, self.compute_kernel_config,
-                       bool(getattr(self.compute_kernel_config, "fp32_dest_acc_en", False)))
+        _ow = self._apb_w8("o", o_weight) if _apb_out_ok else o_weight
+        x = self._gres(o, _ow, gres, _go_ckc,
+                       bool(getattr(_go_ckc, "fp32_dest_acc_en", False)))
         if x is None:
             out_mc = ttnn.L1_MEMORY_CONFIG if (l1_o and self.atom_level) else None
             x = _linear_l1out(
-                o, o_weight, compute_kernel_config=self.compute_kernel_config,
+                o, _ow, compute_kernel_config=_go_ckc,
                 core_grid=CORE_GRID_MAIN,
                 **({"memory_config": out_mc} if out_mc is not None else {}),
             )
