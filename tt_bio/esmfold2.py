@@ -396,7 +396,8 @@ class AdaLN(Module):
             l1_tok = (lever("dit_act_l1_tok") and not is_wormhole()
                       and _l1_fits(_padded_bytes(a.shape, 2), 8.0, _DIT_L1_RESERVE))
             out = _ln_split.adaln(a, terms[0], terms[1], sig_w=isinstance(terms[0], _SigColWin),
-                                  memory_config=ttnn.L1_MEMORY_CONFIG if l1_tok else None, fast=l1_tok)
+                                  memory_config=ttnn.L1_MEMORY_CONFIG if l1_tok else None,
+                                  fast=l1_tok or (lever("dit_act_l1_tok") and not is_wormhole()))
             if out is not None:
                 return out
         ck = self.compute_kernel_config

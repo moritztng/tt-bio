@@ -183,16 +183,25 @@ void kernel_main() {
     cb_wait_front(cb_eps, 1);
 #endif
 
-    ln_prologue::row_mean<LnCbs>(cb_x, cb_p1, false);         // partial sum / K
-    sum_parts(cb_parts1, cb_mean);                        // mean
+    if constexpr (G == 1) {
+        ln_prologue::row_mean<LnCbs>(cb_x, cb_mean, false);   // full row mean
+    } else {
+        ln_prologue::row_mean<LnCbs>(cb_x, cb_p1, false);     // partial sum / K
+        sum_parts(cb_parts1, cb_mean);                        // mean
+    }
     cb_wait_front(cb_mean, 1);
     center_and_square();
     cb_pop_front(cb_x, KC);
     cb_pop_front(cb_mean, 1);
     cb_wait_front(cb_xc, KC);
-    ln_prologue::row_mean<LnCbs>(cb_tmp, cb_p2, true);        // partial sum (x - mean)^2 / K
-    if constexpr (SIG_W && HAS_W) sigmoid_bf16_gamma();       // overlaps writer all-gather of cb_parts2
-    sum_parts(cb_parts2, cb_var);                         // biased variance
+    if constexpr (G == 1) {
+        ln_prologue::row_mean<LnCbs>(cb_tmp, cb_var, true);   // full row biased variance
+        if constexpr (SIG_W && HAS_W) sigmoid_bf16_gamma();
+    } else {
+        ln_prologue::row_mean<LnCbs>(cb_tmp, cb_p2, true);    // partial sum (x - mean)^2 / K
+        if constexpr (SIG_W && HAS_W) sigmoid_bf16_gamma();   // overlaps writer all-gather of cb_parts2
+        sum_parts(cb_parts2, cb_var);                         // biased variance
+    }
 #if defined(LN_FAST) && LN_FAST
     cb_wait_front(cb_eps, 1);
 #endif

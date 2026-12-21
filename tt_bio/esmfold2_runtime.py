@@ -611,7 +611,7 @@ def _conf_pair_dev(head, ftw, z, s_n, relpos, bonds, bins, mask, n, tm_per_bin):
         else:
             p = ttnn.add(p0, et)
         ttnn.deallocate(et)
-        from .tenstorrent import is_wormhole
+        from .tenstorrent import lever
         if (nb == L and p.dtype == ttnn.bfloat16 and len(p.shape) == 4
                 and int(p.shape[0]) == 1 and int(p.shape[1]) == int(p.shape[2])
                 and int(p.shape[1]) % 32 == 0 and len(ftw.module.blocks) >= 4
