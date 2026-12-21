@@ -64,6 +64,8 @@ void kernel_main() {
     const uint32_t tw = get_tile_size(in1_cb);                  // the weights' own pages, whatever x is
 #if !T2_LN_NO_GB
     const uint32_t tv = get_tile_size(gamma_cb);
+#elif defined(T2_LN_FOLD_BIAS)
+    const uint32_t tv = get_tile_size(beta_cb);
 #endif
     const uint32_t tg = get_tile_size(g_cb);                    // bf16, or bfp8 g_out (trimul_b8in)
     const uint32_t tz = get_tile_size(z_cb);                    // bf16 z, or float32 under T2_RES32
@@ -83,6 +85,8 @@ void kernel_main() {
 #if !T2_LN_NO_GB
     cb_reserve_back(gamma_cb, Kt);
     cb_reserve_back(beta_cb, Kt);
+#elif defined(T2_LN_FOLD_BIAS)
+    cb_reserve_back(beta_cb, Nt);
 #endif
     // T2MCAST (trimul_tail.T2_MCAST, not GATE): core 0 reads Wp, gamma, beta and multicasts them
     // (common/weight_mcast.hpp, common args 7..; per-core arg 2 marks the sender).
@@ -99,11 +103,13 @@ void kernel_main() {
         for (uint32_t t = 0; t < Kt; ++t, w += tv) noc_async_read_page(t, gm, w);
         w = get_write_ptr(beta_cb);
         for (uint32_t t = 0; t < Kt; ++t, w += tv) noc_async_read_page(t, bt, w);
+#elif defined(T2_LN_FOLD_BIAS)
+        w = get_write_ptr(beta_cb);
+        for (uint32_t t = 0; t < Nt; ++t, w += tv) noc_async_read_page(t, bt, w);
 #endif
         noc_async_read_barrier();
-#if !T2_LN_NO_GB && defined(T2_LN_FUSED) && (T2_LN_FUSED & 2)
-        // Replicate row 0 of each bf16 gamma / beta tile across all 32 rows once so compute's
-        // fused in-DEST Phase 4 applies * gamma + beta with BroadcastType::NONE (DEST_TO_SRCB).
+#if (!T2_LN_NO_GB && defined(T2_LN_FUSED) && (T2_LN_FUSED & 2)) || (T2_LN_NO_GB && defined(T2_LN_FOLD_BIAS))
+        // Replicate row 0 of each bf16 gamma / beta (or folded bias) tile across all 32 rows once.
         auto bcast_row0_bf16 = [](uint32_t base_addr, uint32_t ntiles) {
             volatile tt_l1_ptr uint32_t* p = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base_addr);
             for (uint32_t t = 0; t < ntiles; ++t, p += 512) {
@@ -121,13 +127,21 @@ void kernel_main() {
                 }
             }
         };
+#if !T2_LN_NO_GB
         bcast_row0_bf16(get_write_ptr(gamma_cb), Kt);
         bcast_row0_bf16(get_write_ptr(beta_cb), Kt);
+#else
+        bcast_row0_bf16(get_write_ptr(beta_cb), Nt);
+#endif
 #endif
     }
     if constexpr (T2MCAST) {
         if (sender) {
-#if T2_LN_NO_GB
+#if T2_LN_NO_GB && defined(T2_LN_FOLD_BIAS)
+            const uint32_t addr[] = {get_write_ptr(in1_cb), get_write_ptr(beta_cb)};
+            const uint32_t bytes[] = {Kt * Nt * tw, Nt * tv};
+            weight_mcast::send<7>(addr, bytes, 2);
+#elif T2_LN_NO_GB
             const uint32_t addr[] = {get_write_ptr(in1_cb)};
             const uint32_t bytes[] = {Kt * Nt * tw};
             weight_mcast::send<7>(addr, bytes, 1);
@@ -144,6 +158,8 @@ void kernel_main() {
 #if !T2_LN_NO_GB
     cb_push_back(gamma_cb, Kt);
     cb_push_back(beta_cb, Kt);
+#elif defined(T2_LN_FOLD_BIAS)
+    cb_push_back(beta_cb, Nt);
 #endif
 
 #ifdef T2_RETILE
