@@ -381,10 +381,32 @@ def _unpad(t, seq_len):
     return out
 
 
+_DISTO_BUFS: dict[tuple, object] = {}
+_DISTO_BUF_CAP = 8
+
+
+class _DistoFuture:
+    """Deferred distogram logits: hostlane untilizes + casts to float32 while draw_many runs."""
+
+    def __init__(self, fut):
+        self._fut = fut
+
+    @property
+    def dtype(self):
+        return torch.bfloat16
+
+    def float(self):
+        return self._fut.result()
+
+    def __getattr__(self, name):
+        return getattr(self._fut.result(), name)
+
+
 def _disto_from_dev(dh_wrap, z):
     """Compute W(z + z^T) + b as h = W z; h = h + h^T + b (4x less DRAM on permute+add) and download bf16."""
+    import queue
     import ttnn
-    from tt_bio import tenstorrent as T
+    from tt_bio import hostlane, tenstorrent as T
     dm = dh_wrap.module
     nb = int(z.t.shape[1])
     c = int(z.t.shape[-1])
@@ -398,7 +420,32 @@ def _disto_from_dev(dh_wrap, z):
     ttnn.add_(h, ht)
     ttnn.deallocate(ht)
     ttnn.add_(h, dm.b)
-    out = torch.Tensor(T.download(h))[:, :z.seq_len, :z.seq_len]
+    L = z.seq_len
+    if (lever("ef2_disto_lane") and not is_wormhole() and hostlane.enabled()
+            and h.dtype == ttnn.bfloat16 and h.layout == ttnn.TILE_LAYOUT):
+        rm = ttnn.to_layout(h, ttnn.ROW_MAJOR_LAYOUT)
+        ttnn.deallocate(h)
+        key = (dm.w.device().id(), nb, n_bins)
+        q = _DISTO_BUFS.get(key)
+        if q is None:
+            q = _DISTO_BUFS.setdefault(key, queue.SimpleQueue())
+        try:
+            h_buf = q.get_nowait()
+        except queue.Empty:
+            h_buf = ttnn.from_torch(torch.empty((1, nb, nb, n_bins), dtype=torch.bfloat16),
+                                    dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT)
+        ttnn.copy_device_to_host_tensor(rm, h_buf, blocking=True)
+        ttnn.deallocate(rm)
+
+        def _finish():
+            try:
+                return torch.Tensor(ttnn.to_torch(h_buf))[:, :L, :L].float()
+            finally:
+                if q.qsize() < _DISTO_BUF_CAP:
+                    q.put(h_buf)
+
+        return _DistoFuture(hostlane.submit(_finish))
+    out = torch.Tensor(T.download(h))[:, :L, :L]
     ttnn.deallocate(h)
     return out
 
