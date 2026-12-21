@@ -2089,11 +2089,36 @@ class InputsEmbedder(TorchWrapper):
         valid = atom_mask.reshape(B, Na, 1).float()
         # The atom-to-token mean runs at the token bucket: the extra tokens own no atom and are cut on the host.
         Lp = L + pad_amount(L, PAD_MULTIPLE)
-        oh = F.one_hot(atom_to_token.long(), Lp).float() * atom_mask.float().unsqueeze(-1)
-        scatter_m = (oh / oh.sum(1, keepdim=True).clamp(min=1)).transpose(1, 2)
         ft = self._from_torch
-        a, _q, _c = self.module(ft(atom_feats.float()), ft(cos.float()), ft(sin.float()),
-                                band, ft(scatter_m.float()), valid=ft(valid))
+        if os.environ.get("TT_BIO_ESMFOLD2_IE_SPARSE", "0") == "1" and lever("ef2_atom_sparse_bmm"):
+            from . import sparse_bmm as _sbmm
+            sc_dtype = torch.bfloat16 if _DTYPE == ttnn.bfloat16 else torch.float32
+            sc_b = torch.zeros((B, Lp, Na), dtype=sc_dtype)
+            ti_raw = atom_to_token.long()
+            rm_raw = atom_mask.float()
+            for _b in range(B):
+                nz = rm_raw[_b] != 0
+                if bool(nz.any()):
+                    ti_v = ti_raw[_b][nz]
+                    a_v = torch.arange(Na, dtype=torch.long)[nz]
+                    counts = torch.bincount(ti_v, minlength=Lp).clamp(min=1).float()
+                    sc_b[_b, ti_v, a_v] = (rm_raw[_b][nz] / counts[ti_v]).to(sc_dtype)
+            sp_buf, sc_kspan = _sbmm.window_starts_from_tok_idx(ti_raw, rm_raw, Lp, Na)
+            sp_tt = (ttnn.from_torch(sp_buf, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT,
+                                     device=self.tt_device, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+                     if sp_buf is not None else None)
+            sc_tt = ttnn.from_torch(sc_b, device=self.tt_device, layout=ttnn.TILE_LAYOUT, dtype=_DTYPE)
+            a, _q, _c = self.module(ft(atom_feats.float()), ft(cos.float()), ft(sin.float()),
+                                    band, sc_tt, valid=ft(valid),
+                                    scatter_starts=sp_tt, scatter_kspan=sc_kspan)
+            ttnn.deallocate(sc_tt)
+            if sp_tt is not None:
+                ttnn.deallocate(sp_tt)
+        else:
+            oh = F.one_hot(atom_to_token.long(), Lp).float() * atom_mask.float().unsqueeze(-1)
+            scatter_m = (oh / oh.sum(1, keepdim=True).clamp(min=1)).transpose(1, 2)
+            a, _q, _c = self.module(ft(atom_feats.float()), ft(cos.float()), ft(sin.float()),
+                                    band, ft(scatter_m.float()), valid=ft(valid))
         band.deallocate() if isinstance(band, SWAWindow) else ttnn.deallocate(band)
         a = self._to_torch(a)[:, :L]  # [B,L,384]
         return torch.cat([a, aatype, profile, deletion_mean.unsqueeze(-1)], dim=-1)

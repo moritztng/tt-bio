@@ -524,13 +524,34 @@ def _pair_mm(x, wt, ck):
 
 def _read_narrow(t, ftw=None):
     """Read a device result whose last dim is narrower than a tile. Under ef2_conf_rm the device untilizes it first,
-    which drops the tile padding, so PCIe and the host carry the logical columns only. Otherwise the padded tile
-    tensor crosses whole and the host untilizes it ([1, 512, 512, 3] fp32 padded to 32 is 33.5 MB a read)."""
+    which drops the tile padding, so PCIe and the host carry the logical columns only. Narrow ROW_MAJOR rows trigger
+    a ~10 ms fixed per-page D2H floor (262k rows x 10 B at L=512); reshaping to wide rows before D2H is bit-exact and
+    cuts [1,512,512,5] bf16 from 11.2 ms to 2.5 ms."""
     import ttnn
     if not E.gate(None, "ef2_conf_rm"):
         return ftw._to_torch(t) if ftw is not None else torch.Tensor(ttnn.to_torch(t))
     CONF_RM_STATS[0] += 1
+    orig_shape = tuple(int(d) for d in t.shape)
     rm = ttnn.to_layout(t, ttnn.ROW_MAJOR_LAYOUT)
+    elem_b = 2 if rm.dtype == ttnn.bfloat16 else 4
+    total = 1
+    for d in orig_shape:
+        total *= d
+    if (os.environ.get("TT_BIO_ESMFOLD2_WIDE_D2H", "1") != "0"
+            and len(orig_shape) >= 3 and orig_shape[-1] * elem_b < 128 and total >= 65536):
+        w_shape = None
+        for h in (256, 512, 1024, 128, 2048):
+            if total % h == 0:
+                w = total // h
+                if 256 <= w <= 65536 and w % 2 == 0:
+                    w_shape = (1, 1, h, w)
+                    break
+        if w_shape is not None:
+            r2 = ttnn.reshape(rm, w_shape)
+            ttnn.deallocate(rm)
+            out = torch.Tensor(ttnn.to_torch(r2)).view(orig_shape)
+            ttnn.deallocate(r2)
+            return out
     out = torch.Tensor(ttnn.to_torch(rm))
     ttnn.deallocate(rm)
     return out
@@ -693,9 +714,10 @@ def _conf_pair_dev(head, ftw, z, s_n, relpos, bonds, bins, mask, n, tm_per_bin):
                 if _t.is_allocated():
                     ttnn.deallocate(_t)
             mk_pad = pad(mask[k].bool().cpu(), 0)
-            mt = ftw._from_torch(torch.where(mk_pad, 0.0, -1e9).reshape(1, 1, 1, nb))
-            ttnn.add_(sc_t, mt)
-            ttnn.deallocate(mt)
+            if not bool(mk_pad.all()):
+                mt = ftw._from_torch(torch.where(mk_pad, 0.0, -1e9).reshape(1, 1, 1, nb))
+                ttnn.add_(sc_t, mt)
+                ttnn.deallocate(mt)
             wt = ttnn.softmax(sc_t, dim=-1, numeric_stable=True)
             ttnn.deallocate(sc_t)
         else:
@@ -708,7 +730,12 @@ def _conf_pair_dev(head, ftw, z, s_n, relpos, bonds, bins, mask, n, tm_per_bin):
         ttnn.deallocate(wt)
         singles.append(head.row_attention_pooling.out_proj(ftw._to_torch(pooled)[:, :L, 0, :].float()))
         ttnn.deallocate(pooled)
-        v_pae = up(centres, tm_per_bin[k].float().cpu(), one)
+        _tm_cpu = tm_per_bin[k].float().cpu()
+        _vpk = (nbins_tm, _tm_cpu.numpy().tobytes())
+        v_pae = w.get(_vpk)
+        if v_pae is None:
+            v_pae = up(centres, _tm_cpu, one)
+            w[_vpk] = v_pae
         if os.environ.get("TT_BIO_ESMFOLD2_CONF_CAT_EXP", "1") != "0":
             xn_a = ln(pair, w["pae_ln"], head.pae_ln)
             lg_a = swap(xn_a, lin(xn_a, w["pae"]))
@@ -729,8 +756,7 @@ def _conf_pair_dev(head, ftw, z, s_n, relpos, bonds, bins, mask, n, tm_per_bin):
                 lg = swap(xn, lin(xn, w[key]))
                 out.append(_expectations_dev(lg, v, ck)[:, :L, :L, :])
                 ttnn.deallocate(lg)
-        for t in (v_pae, pair):
-            ttnn.deallocate(t)
+        ttnn.deallocate(pair)
     if p0 is not None and p0.is_allocated():
         ttnn.deallocate(p0)
     pae, pde = torch.cat(pae), torch.cat(pde)
@@ -1235,6 +1261,10 @@ def _add_pair(z, t, ftw, n=None):
         t = (E.PairLookup(_pad_tokens(t.codes, (1, 2), n), t.rows) if isinstance(t, E.PairLookup)
              else _pad_tokens(t, (1, 2), n))
     tt = t.device(ftw.tt_device) if isinstance(t, E.PairLookup) else ftw._from_torch(t.float())
+    if z.dtype == tt.dtype and tuple(z.shape) == tuple(tt.shape) and not z.is_sharded():
+        ttnn.add_(z, tt)
+        ttnn.deallocate(tt)
+        return z
     out = ttnn.add(z, tt)
     ttnn.deallocate(z)
     ttnn.deallocate(tt)
@@ -2662,10 +2692,6 @@ def _run_trunk_stage(model, features, *, num_loops=3, seed=0):
         z_init, relative_position_encoding, token_bonds_encoding = model._pair_init(
             x_inputs, residue_index, asym_id, sym_id, entity_id, token_index, token_bonds
         )
-        if lm_hidden_states is None and input_ids is not None and model._esmc is not None:
-            lm_hidden_states = model._compute_lm_hidden_states(
-                input_ids, asym_id, residue_index, mol_type, tok_mask
-            )
         lm_x_dev = features.get("_lm_x_dev")
         if lm_x_dev is not None:
             _sm = model.language_model.m.module
@@ -2673,6 +2699,10 @@ def _run_trunk_stage(model, features, *, num_loops=3, seed=0):
             ttnn.deallocate(lm_x_dev)
             del lm_hidden_states
         else:
+            if lm_hidden_states is None and input_ids is not None and model._esmc is not None:
+                lm_hidden_states = model._compute_lm_hidden_states(
+                    input_ids, asym_id, residue_index, mol_type, tok_mask
+                )
             lm_z = model.language_model(lm_hidden_states.detach()) if lm_hidden_states is not None else None
             del lm_hidden_states
 
@@ -2880,16 +2910,42 @@ def fold_many(model, items_spec, *, num_loops=3, num_sampling_steps=200, seeds=N
             _tok_tt = ttnn.from_torch(_lm_ids.to(torch.int32), device=_lm_obj.tt_device,
                                       layout=ttnn.ROW_MAJOR_LAYOUT, dtype=ttnn.uint32)
             _mask_tt = _EC._lm_mask(_attn_mask, _EC._key_lens(_attn_mask), _lm_obj.tt_device) if _attn_mask is not None else None
-            _acc_dev = _lm_obj.module(_tok_tt, _mask_tt, _kv_tt, combine=_combine, keep_device=True)[0]
+            _use_comb_fold = os.environ.get("TT_BIO_ESMFOLD2_LM_COMB_FOLD", "0") == "1"
+            _acc_dev = _lm_obj.module(
+                _tok_tt, _mask_tt, _kv_tt, combine=_combine, keep_device=True,
+                apply_affine=not _use_comb_fold,
+            )[0]
             for _t in (_tok_tt, _mask_tt, _kv_tt):
                 if _t is not None:
                     ttnn.deallocate(_t)
             _acc_bf16 = ttnn.typecast(_acc_dev, ttnn.bfloat16)
             ttnn.deallocate(_acc_dev)
-            _proj = _shim_m._lin(_acc_bf16, _shim_m.zl_w)
-            ttnn.deallocate(_acc_bf16)
-            _x_all = _shim_m._lin(_proj, _shim_m.dp_w, _shim_m.dp_b)
-            ttnn.deallocate(_proj)
+            if _use_comb_fold:
+                _cw, _ln_w, _ln_b = _combine
+                _w_sum = float(sum(float(v) for v in _cw))
+                _ckey = (id(_shim_m.zl_w), id(_shim_m.dp_w), id(_ln_w), id(_ln_b), round(_w_sum, 9))
+                _cc = getattr(_shim_m, "_comb_fold_cache", None)
+                if _cc is None or _cc[0] != _ckey:
+                    _ln_wf = torch.Tensor(ttnn.to_torch(_ln_w)).double().reshape(-1)
+                    _ln_bf = torch.Tensor(ttnn.to_torch(_ln_b)).double().reshape(-1)
+                    _zw = torch.Tensor(ttnn.to_torch(_shim_m.zl_w)).double()
+                    _dw = torch.Tensor(ttnn.to_torch(_shim_m.dp_w)).double()
+                    _db = torch.Tensor(ttnn.to_torch(_shim_m.dp_b)).double().reshape(-1)
+                    _zd = _zw @ _dw
+                    _wc = (_ln_wf.unsqueeze(1) * _zd).to(torch.bfloat16).contiguous()
+                    _bc = ((_w_sum * _ln_bf) @ _zd + _db).reshape(1, 1, -1).to(torch.bfloat16).contiguous()
+                    _dev_s = _shim_m.zl_w.device()
+                    _wc_tt = ttnn.from_torch(_wc, device=_dev_s, layout=ttnn.TILE_LAYOUT, dtype=_shim_m.zl_w.dtype)
+                    _bc_tt = ttnn.from_torch(_bc, device=_dev_s, layout=ttnn.TILE_LAYOUT, dtype=_shim_m.dp_b.dtype)
+                    _cc = (_ckey, _wc_tt, _bc_tt)
+                    _shim_m._comb_fold_cache = _cc
+                _x_all = _shim_m._lin(_acc_bf16, _cc[1], _cc[2])
+                ttnn.deallocate(_acc_bf16)
+            else:
+                _proj = _shim_m._lin(_acc_bf16, _shim_m.zl_w)
+                ttnn.deallocate(_acc_bf16)
+                _x_all = _shim_m._lin(_proj, _shim_m.dp_w, _shim_m.dp_b)
+                ttnn.deallocate(_proj)
             _x_rm = ttnn.to_layout(_x_all, ttnn.ROW_MAJOR_LAYOUT)
             ttnn.deallocate(_x_all)
             _C = int(_x_rm.shape[-1])
