@@ -284,3 +284,41 @@ def eligible_shape(batch: int, s: int, c_x: int, c_z: int, ncores: int = WH_NCOR
     if not plan.fits_85:
         return False, f"l1:{plan.peak_bytes}>{WH_L1_CAP_85}"
     return True, "ok"
+
+
+def retile_phase_bytes(c_x_tiles: int = 8) -> int:
+    """Peak non-``x_buf`` L1 bytes needed during retile of one spatial tile slot.
+
+    Because the output order ``[i][ct]`` overwrites unread ``[ct][c]`` indices inside ``x_buf[slot]``,
+    we stage the ``c_x_tiles * 32`` retiled bfp8 tiles alongside ``cb_rm`` (32 bf16) and ``cb_tz``
+    (32 bf16) inside Phase 2's ``506,880 B`` scratch budget before ``Wp``/``g``/``z`` are loaded:
+    ``65,536 + 65,536 + 278,528 = 409,600 B <= 506,880 B`` (``97,280 B`` headroom).
+    """
+    return 2 * TILE * BF16_TILE_BYTES + (c_x_tiles * TILE) * BFP8_TILE_BYTES
+
+
+def channel_partition(total_channels: int, ncores: int = WH_NCORES) -> list[tuple[int, int]]:
+    """Partition ``total_channels`` across ``ncores`` as ``(first_ch, count_ch)`` pairs."""
+    base, rem = divmod(total_channels, ncores)
+    out: list[tuple[int, int]] = []
+    cur = 0
+    for c in range(ncores):
+        cnt = base + (1 if c < rem else 0)
+        out.append((cur, cnt))
+        cur += cnt
+    return out
+
+
+def build_phase2_blocks(
+    mt: int = 11,
+    nt: int = 11,
+    ncores: int = WH_NCORES,
+    mb: int = 2,
+) -> list[list[tuple[int, int, int, int]]]:
+    """Owner-only Phase 2 block list per core: tuples of ``(spatial_i, spatial_j, row0, slot)``."""
+    owners = x_owner_map(mt, nt, ncores)
+    blocks: list[list[tuple[int, int, int, int]]] = [[] for _ in range(ncores)]
+    for (i, j), (core_id, slot) in owners.items():
+        for row0 in range(0, TILE, mb):
+            blocks[core_id].append((i, j, row0, slot))
+    return blocks

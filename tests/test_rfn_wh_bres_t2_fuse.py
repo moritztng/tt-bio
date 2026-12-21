@@ -174,3 +174,29 @@ def test_in_place_retile_and_fused_math_fp64_parity():
     got = run_t2(x_retiled)
     ref = run_t2(x_ref.contiguous())
     assert torch.equal(got, ref)
+
+
+def test_retile_staging_and_kernel_scaffold():
+    from pathlib import Path
+
+    plan = F.plan_wh_fusion()
+    p2_non_x = plan.phase2_bytes - plan.x_buf_bytes
+    rt_bytes = F.retile_phase_bytes(c_x_tiles=8)
+    assert rt_bytes == 409_600
+    assert rt_bytes <= p2_non_x
+    assert p2_non_x - rt_bytes == 97_280
+
+    ch = F.channel_partition(256, ncores=72)
+    assert len(ch) == 72
+    assert sum(cnt for _, cnt in ch) == 256
+    assert max(cnt for _, cnt in ch) == 4
+    assert min(cnt for _, cnt in ch) == 3
+
+    p2_blks = F.build_phase2_blocks(mt=11, nt=11, ncores=72, mb=2)
+    assert len(p2_blks) == 72
+    assert sum(len(b) for b in p2_blks) == 11 * 11 * (32 // 2)
+
+    kdir = Path(__file__).resolve().parent.parent / "tt_bio" / "kernels" / "bres_t2_fuse"
+    for name in ("common.hpp", "reader.cpp", "writer.cpp", "compute.cpp"):
+        p = kdir / name
+        assert p.is_file() and p.stat().st_size > 1000
