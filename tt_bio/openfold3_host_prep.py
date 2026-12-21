@@ -576,7 +576,7 @@ def _exec_compact_dev_plm(dev, compute_kernel_config, sd: dict, preppeds: list,
     if notail:
         # Keep scalar masks/distances in [Bn, N_QUERY, N_KEY] (6 MB) instead of [..., 1] (203 MB tile-padded).
         mm_row = ttnn.transpose(mm, -2, -1)
-        pm_3d = ttnn.matmul(mq, mm_row, compute_kernel_config=compute_kernel_config)
+        pm_3d = ttnn.multiply(mq, mm_row)
         ttnn.deallocate(mm_row)
         pm_4d = ttnn.unsqueeze(pm_3d, -1)
     else:
