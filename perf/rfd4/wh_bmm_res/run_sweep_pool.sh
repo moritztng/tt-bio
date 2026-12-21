@@ -12,10 +12,27 @@ say() { echo "$(date -u +%FT%TZ) $*" | tee -a "$OUT/sweep.log"; }
 
 # 0. Card-free unit checks
 if [ ! -f "$OUT/pytest.done" ]; then
-  say "RUN card-free pytest + check_modes"
-  (cd "$T" && TT_VISIBLE_DEVICES="" PYTHONPATH="$T" python3 -m pytest tests/test_bmm_res_cb_bytes.py && \
-    TT_VISIBLE_DEVICES="" PYTHONPATH="$T" python3 perf/rfd4/wh_pair_ws/check_modes.py > "$OUT/check_modes.json") \
-    > "$OUT/pytest.log" 2>&1
+  say "RUN card-free check_modes + bmm_res checks"
+  (cd "$T" && TT_VISIBLE_DEVICES="" PYTHONPATH="$T" python perf/rfd4/wh_pair_ws/check_modes.py > "$OUT/check_modes.json" && \
+    TT_VISIBLE_DEVICES="" PYTHONPATH="$T" python -c '
+import tests.test_bmm_res_cb_bytes as M
+class MP:
+    def __init__(self): self.saved = []
+    def setattr(self, obj, name, val):
+        self.saved.append((obj, name, getattr(obj, name))); setattr(obj, name, val)
+    def undo(self):
+        for o, n, v in reversed(self.saved): setattr(o, n, v)
+for name in sorted(dir(M)):
+    if name.startswith("test_"):
+        fn = getattr(M, name)
+        if fn.__code__.co_argcount == 1:
+            mp = MP()
+            try: fn(mp)
+            finally: mp.undo()
+        else:
+            fn()
+        print("PASS", name)
+') > "$OUT/pytest.log" 2>&1
   rc=$?
   say "END pytest rc=$rc"
   [ "$rc" = 0 ] || exit "$rc"
