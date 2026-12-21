@@ -247,6 +247,7 @@ class _DiTBlock(Module):
             math_fidelity=ttnn.MathFidelity.LoFi, math_approx_mode=getattr(c, "math_approx_mode", True),
             fp32_dest_acc_en=getattr(c, "fp32_dest_acc_en", True), packer_l1_acc=getattr(c, "packer_l1_acc", True))
         self._w_fc12_2p = None
+        self._w_fc12_8x8 = None
 
     def _w_ab_fc12(self):
         if self._w_fc12_2p is None:
@@ -261,6 +262,20 @@ class _DiTBlock(Module):
                 packed.to(torch.bfloat16) if dt != ttnn.float32 else packed,
                 layout=ttnn.TILE_LAYOUT, device=self.device, dtype=dt)
         return self._w_fc12_2p
+
+    def _w_ab_fc12_8x8(self):
+        if self._w_fc12_8x8 is None:
+            if _T.CAPTURING[0]:
+                return None
+            from . import dit_mcast
+            w_la = self._w["conditioned_transition.swiglu.linear_a.weight"].t().float()
+            w_lb = self._w["conditioned_transition.swiglu.linear_b.weight"].t().float()
+            dt = self.w_la.dtype
+            packed = dit_mcast.interleave_w2_8x8(w_la, w_lb)
+            self._w_fc12_8x8 = ttnn.from_torch(
+                packed.to(torch.bfloat16) if dt != ttnn.float32 else packed,
+                layout=ttnn.TILE_LAYOUT, device=self.device, dtype=dt)
+        return self._w_fc12_8x8
 
     def _lin_ckc(self):
         if self._act_dtype == ttnn.bfloat16:
@@ -363,13 +378,15 @@ class _DiTBlock(Module):
             ttnn.deallocate(g); ttnn.deallocate(o)
 
         use_gres96 = not self._wormhole and _T.lever("dit_gres_96")
+        use_gres64 = self._wormhole and _T.lever("dit_gres_64")
         sig_cons = bool(hoist) and len(hoist) > 3 and bool(hoist[3])
         idx_rel = (self.idx - hoist[4][0]) if (hoist and len(hoist) > 4) else (getattr(self, "idx", 0) if hoist else 0)
         a2 = None
-        if use_gres96:
+        if use_gres96 or use_gres64:
             og_win = (hoist[2], 2 * idx_rel * C_A, C_A, None) if hoist else None
             og_tmp = None if og_win is not None else lin(s, self.w_ada_out, bias=self.b_ada_out, activation="sigmoid")
-            a2 = dit_mcast.matmul_gate_add_8x12v3(
+            _gres_fn = dit_mcast.matmul_gate_add_8x12v3 if use_gres96 else dit_mcast.matmul_gate_add_8x8
+            a2 = _gres_fn(
                 o2, self.w_o, og_win if og_win is not None else og_tmp, a, lin_ckc,
                 memory_config=out_mc, sig_gate=sig_cons, sig_bf16=sig_cons)
             if og_tmp is not None:
@@ -406,15 +423,32 @@ class _DiTBlock(Module):
                 if a2 is not None:
                     ttnn.deallocate(a_t)
                     return a2
+        if self._wormhole and tok_ones and _T.lever("dit_fc12g_b2a_64"):
+            w2 = self._w_ab_fc12_8x8()
+            if w2 is not None:
+                lg_win = (hoist[2], (2 * idx_rel + 1) * C_A, C_A, None) if hoist else None
+                lg_tmp = None if lg_win is not None else lin(s, self.w_lg, bias=self.b_lg, activation="sigmoid")
+                a2 = dit_mcast.fc12g_b2a_8x8(
+                    a_t, w2, self.w_lout, lg_win if lg_win is not None else lg_tmp, a, lin_ckc,
+                    memory_config=out_mc,
+                    exact_partials=not _T.lever("dit_fc12g_f32"),
+                    mul_fpu=_T.lever("dit_fc12g_fpu"),
+                    sig_gate=sig_cons, sig_bf16=sig_cons)
+                if lg_tmp is not None:
+                    ttnn.deallocate(lg_tmp)
+                if a2 is not None:
+                    ttnn.deallocate(a_t)
+                    return a2
         b1 = lin(a_t, self.w_la, activation="silu")
         b2 = lin(a_t, self.w_lb)
         ttnn.deallocate(a_t)
         bb = ttnn.multiply(b1, b2)
         ttnn.deallocate(b1); ttnn.deallocate(b2)
-        if use_gres96 and tok_ones:
+        if (use_gres96 or use_gres64) and tok_ones:
             lg_win = (hoist[2], (2 * idx_rel + 1) * C_A, C_A, None) if hoist else None
             lg_tmp = None if lg_win is not None else lin(s, self.w_lg, bias=self.b_lg, activation="sigmoid")
-            a2 = dit_mcast.matmul_gate_add_8x12v3(
+            _gres_fn = dit_mcast.matmul_gate_add_8x12v3 if use_gres96 else dit_mcast.matmul_gate_add_8x8
+            a2 = _gres_fn(
                 bb, self.w_lout, lg_win if lg_win is not None else lg_tmp, a, lin_ckc,
                 memory_config=out_mc, sig_gate=sig_cons, sig_bf16=sig_cons)
             if lg_tmp is not None:
