@@ -743,13 +743,21 @@ def _conf_pair_dev(head, ftw, z, s_n, relpos, bonds, bins, mask, n, tm_per_bin):
             xn_d = ln(pair, w["pde_ln"], head.pde_ln)
             lg_d = swap(xn_d, lin(xn_d, w["pde"]))
             pj_d = swap(lg_d, _expectations_proj_dev(lg_d, v_pde, ck))
-            pj_cat = ttnn.concat([pj_a, pj_d], dim=-1)
-            ttnn.deallocate(pj_a)
-            ttnn.deallocate(pj_d)
-            cat_h = _read_narrow(pj_cat).float()[:, :L, :L, :]
-            ttnn.deallocate(pj_cat)
-            pae.append(cat_h[..., :2] / cat_h[..., 2:3])
-            pde.append(cat_h[..., 3:4] / cat_h[..., 4:5])
+            if os.environ.get("TT_BIO_ESMFOLD2_CONF_NO_CAT", "0") == "1":
+                pae_h = _read_narrow(pj_a).float()[:, :L, :L, :]
+                ttnn.deallocate(pj_a)
+                pde_h = _read_narrow(pj_d).float()[:, :L, :L, :]
+                ttnn.deallocate(pj_d)
+                pae.append(pae_h[..., :2] / pae_h[..., 2:3])
+                pde.append(pde_h[..., :1] / pde_h[..., 1:2])
+            else:
+                pj_cat = ttnn.concat([pj_a, pj_d], dim=-1)
+                ttnn.deallocate(pj_a)
+                ttnn.deallocate(pj_d)
+                cat_h = _read_narrow(pj_cat).float()[:, :L, :L, :]
+                ttnn.deallocate(pj_cat)
+                pae.append(cat_h[..., :2] / cat_h[..., 2:3])
+                pde.append(cat_h[..., 3:4] / cat_h[..., 4:5])
         else:
             for norm, key, out, v in ((head.pae_ln, "pae", pae, v_pae), (head.pde_ln, "pde", pde, v_pde)):
                 xn = ln(pair, w[key + "_ln"], norm)
@@ -2907,19 +2915,9 @@ def fold_many(model, items_spec, *, num_loops=3, num_sampling_steps=200, seeds=N
                 _kv = torch.ones(1, 1, Lb, 1); _kv[:, :, Lm:, :] = 0.0
                 _kv_tt = ttnn.from_torch(_kv.to(torch.bfloat16), device=_lm_obj.tt_device,
                                          layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16)
-            _tok_tt = ttnn.from_torch(_lm_ids.to(torch.int32), device=_lm_obj.tt_device,
-                                      layout=ttnn.ROW_MAJOR_LAYOUT, dtype=ttnn.uint32)
-            _mask_tt = _EC._lm_mask(_attn_mask, _EC._key_lens(_attn_mask), _lm_obj.tt_device) if _attn_mask is not None else None
             _use_comb_fold = os.environ.get("TT_BIO_ESMFOLD2_LM_COMB_FOLD", "0") == "1"
-            _acc_dev = _lm_obj.module(
-                _tok_tt, _mask_tt, _kv_tt, combine=_combine, keep_device=True,
-                apply_affine=not _use_comb_fold,
-            )[0]
-            for _t in (_tok_tt, _mask_tt, _kv_tt):
-                if _t is not None:
-                    ttnn.deallocate(_t)
-            _acc_bf16 = ttnn.typecast(_acc_dev, ttnn.bfloat16)
-            ttnn.deallocate(_acc_dev)
+            _use_lm_trace = os.environ.get("TT_BIO_ESMFOLD2_LM_TRACE", "0") == "1"
+            _cc = None
             if _use_comb_fold:
                 _cw, _ln_w, _ln_b = _combine
                 _w_sum = float(sum(float(v) for v in _cw))
@@ -2939,15 +2937,76 @@ def fold_many(model, items_spec, *, num_loops=3, num_sampling_steps=200, seeds=N
                     _bc_tt = ttnn.from_torch(_bc, device=_dev_s, layout=ttnn.TILE_LAYOUT, dtype=_shim_m.dp_b.dtype)
                     _cc = (_ckey, _wc_tt, _bc_tt)
                     _shim_m._comb_fold_cache = _cc
-                _x_all = _shim_m._lin(_acc_bf16, _cc[1], _cc[2])
-                ttnn.deallocate(_acc_bf16)
-            else:
-                _proj = _shim_m._lin(_acc_bf16, _shim_m.zl_w)
-                ttnn.deallocate(_acc_bf16)
-                _x_all = _shim_m._lin(_proj, _shim_m.dp_w, _shim_m.dp_b)
-                ttnn.deallocate(_proj)
-            _x_rm = ttnn.to_layout(_x_all, ttnn.ROW_MAJOR_LAYOUT)
-            ttnn.deallocate(_x_all)
+            _rc = getattr(_lm_obj, "_ef2_rope_cache", None)
+            if _rc is None:
+                _rc = {}
+                _lm_obj._ef2_rope_cache = _rc
+            _rkey = (Lb, int(_lm_obj.module.norm_weight.shape[-1]) // int(_lm_obj.module.n_heads))
+            _rope = _rc.get(_rkey)
+            if _rope is None:
+                _rope = _EC.rope_tables(_rkey[0], _rkey[1], device=_lm_obj.tt_device)
+                _rc[_rkey] = _rope
+
+            def _lm_body(_tk, _mk, _kv):
+                _ad = _lm_obj.module(
+                    _tk, _mk, _kv, combine=_combine, keep_device=True,
+                    apply_affine=not _use_comb_fold, _rope=_rope,
+                )[0]
+                _ab = ttnn.typecast(_ad, ttnn.bfloat16)
+                ttnn.deallocate(_ad)
+                if _use_comb_fold:
+                    _xa = _shim_m._lin(_ab, _cc[1], _cc[2])
+                    ttnn.deallocate(_ab)
+                else:
+                    _pr = _shim_m._lin(_ab, _shim_m.zl_w)
+                    ttnn.deallocate(_ab)
+                    _xa = _shim_m._lin(_pr, _shim_m.dp_w, _shim_m.dp_b)
+                    ttnn.deallocate(_pr)
+                _xr = ttnn.to_layout(_xa, ttnn.ROW_MAJOR_LAYOUT)
+                ttnn.deallocate(_xa)
+                return _xr
+
+            from tt_bio import tenstorrent as _TT
+            if _use_lm_trace and _TT.trace_region_size() > 0:
+                _tc = getattr(_lm_obj, "_ef2_lm_trace", None)
+                if _tc is None:
+                    _tc = {}
+                    _lm_obj._ef2_lm_trace = _tc
+                _tkey = (B, L, Lb, bool(_use_comb_fold), id(_lm_obj.module), id(_shim_m))
+                _tr = _tc.get(_tkey)
+                if _tr is None:
+                    _tok_d = ttnn.from_torch(_lm_ids.to(torch.int32), device=_lm_obj.tt_device,
+                                             layout=ttnn.ROW_MAJOR_LAYOUT, dtype=ttnn.uint32)
+                    _mask_d = _EC._lm_mask(_attn_mask, _EC._key_lens(_attn_mask), _lm_obj.tt_device) if _attn_mask is not None else None
+                    _kv_d = _kv_tt
+                    for _ in range(2):
+                        _w = _lm_body(_tok_d, _mask_d, _kv_d)
+                        ttnn.deallocate(_w)
+                    ttnn.synchronize_device(_lm_obj.tt_device)
+                    _tid, _x_out = _TT.capture_trace(_lm_obj.tt_device, lambda: _lm_body(_tok_d, _mask_d, _kv_d))
+                    _tr = {"tid": _tid, "tokens": _tok_d, "mask": _mask_d, "kv": _kv_d, "x_rm": _x_out}
+                    _tc[_tkey] = _tr
+                else:
+                    if _kv_tt is not None:
+                        ttnn.deallocate(_kv_tt)
+                    ttnn.copy_host_to_device_tensor(_lm_obj._host_tokens(_lm_ids), _tr["tokens"])
+                ttnn.execute_trace(_lm_obj.tt_device, _tr["tid"], cq_id=0, blocking=False)
+                _x_rm = _tr["x_rm"]
+                _C = int(_x_rm.shape[-1])
+                _devs = []
+                for i in range(B):
+                    _sl = ttnn.slice(_x_rm, (i, 1, 0), (i + 1, L + 1, _C))
+                    _devs.append(ttnn.to_layout(_sl, ttnn.TILE_LAYOUT))
+                    ttnn.deallocate(_sl)
+                return ("_dev_x", _devs)
+
+            _tok_tt = ttnn.from_torch(_lm_ids.to(torch.int32), device=_lm_obj.tt_device,
+                                      layout=ttnn.ROW_MAJOR_LAYOUT, dtype=ttnn.uint32)
+            _mask_tt = _EC._lm_mask(_attn_mask, _EC._key_lens(_attn_mask), _lm_obj.tt_device) if _attn_mask is not None else None
+            _x_rm = _lm_body(_tok_tt, _mask_tt, _kv_tt)
+            for _t in (_tok_tt, _mask_tt, _kv_tt):
+                if _t is not None:
+                    ttnn.deallocate(_t)
             _C = int(_x_rm.shape[-1])
             _devs = []
             for i in range(B):

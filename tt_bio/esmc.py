@@ -2364,7 +2364,8 @@ class ESMCHiddenStatesModel(Module):
 
     def __call__(self, tokens: ttnn.Tensor, attn_mask: ttnn.Tensor | None = None,
                  key_valid: ttnn.Tensor | None = None, last_hidden_only: bool = False,
-                 combine=None, keep_device: bool = False, apply_affine: bool = True):
+                 combine=None, keep_device: bool = False, apply_affine: bool = True,
+                 _rope=None):
         """Return the hidden states. With ``last_hidden_only`` only the final-norm one.
 
         ``combine = (w, ln_w, ln_b)`` returns ONE state instead, sum_k w[k] * LayerNorm(hs[k]) accumulated
@@ -2382,7 +2383,7 @@ class ESMCHiddenStatesModel(Module):
         """
         seq_len = tokens.shape[-1]
         head_dim = self.norm_weight.shape[-1] // self.n_heads
-        cos, sin = rope_tables(seq_len, head_dim, device=self.device)
+        cos, sin = _rope if _rope is not None else rope_tables(seq_len, head_dim, device=self.device)
 
         x = self.embed(tokens)
         if combine is not None:
