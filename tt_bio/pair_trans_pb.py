@@ -276,6 +276,8 @@ def _build(z, w12, w3, gz, bz, z_out, pb_args, grid, fidelity, eps, kt, nh, ct, 
         ("SQ_BF16", str(sq_bf16)),
         ("ALL_BF16", str(all_bf16)),
         ("Z_B8", str(z_b8)),
+        ("W_B8", str(int(w12.dtype == ttnn.bfloat8_b))),
+        ("ACT8", str(act8)),
         ("W1_HALF", str(w1_half)),
         ("FAST_RSQRT", str(fast_rsqrt)),
         ("GATE_FID", f"MathFidelity::{gate_fid}"),
@@ -434,8 +436,9 @@ def pair_trans_pb(
     act8 = int(ACT8)
     z_b8 = int(z.dtype == ttnn.bfloat8_b)
     all_bf16 = int(ALL_BF16) if (
-        z.dtype in (ttnn.bfloat16, ttnn.bfloat8_b) and w12.dtype == ttnn.bfloat16
-        and act8 == 0 and ln1p != 0 and (hm == 0 or pb_fold == 1)
+        z.dtype in (ttnn.bfloat16, ttnn.bfloat8_b)
+        and w12.dtype in (ttnn.bfloat16, ttnn.bfloat8_b)
+        and ln1p != 0 and (hm == 0 or pb_fold == 1)
     ) else 0
     bfp8_precise = (z.dtype == ttnn.bfloat8_b) if BFP8_PRECISE is None else bool(BFP8_PRECISE)
     w1_half = int(W1_HALF)
