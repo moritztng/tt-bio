@@ -3004,7 +3004,9 @@ def t1_eligible(x, ln_w, ln_b, wpT, wgT, wgo, mask=None):
         return "ln_params"
     if mask is not None and not t1_mask_ok(mask, x):
         return "mask"
-    if t1_cb_bytes(*key, mask is not None, nb=GIN_MOVE_NB, w8=w8) > 0.85 * _tt_mod()._l1_bank_bytes():
+    l1_lim = _tt_mod()._l1_bank_bytes()
+    tight = bool(w8 and _lever("trimul_t1_c448g2") and _t1_tight_here(key))
+    if t1_cb_bytes(*key, mask is not None, nb=GIN_MOVE_NB, w8=w8) > (1.0 if tight else 0.85) * l1_lim:
         return "l1"
     return None
 

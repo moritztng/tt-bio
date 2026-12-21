@@ -491,17 +491,16 @@ def test_signed_spec_edits_the_models_own_set(monkeypatch):
     assert T.parse_levers("+opm_b8") == {"opm_b8"}
 
 
-def test_ws_lut2_and_ws_opt_are_blackhole_only(monkeypatch):
-    """`ws_lut2` (SFPLUTFP32) and `WS_OPT` stay off on Wormhole so WH kernels are untouched."""
+def test_ws_opt_is_blackhole_only_and_ws_lut2_runs_on_wh(monkeypatch):
+    """`WS_OPT` stays off on Wormhole; `ws_lut2` (SFPLUTFP32) is unlocked with WH B0 ADDR_MOD_7/SFPNOP guards."""
     from tt_bio import pair_swiglu_ws as PWS
     monkeypatch.setattr(T, "is_wormhole", lambda: True)
-    with pytest.raises(AssertionError, match="Blackhole-only"):
-        PWS.pair_swiglu(None, None, None, silu_poly=3)
     seen = {}
     monkeypatch.setattr(PWS, "_run", lambda *a, **kw: seen.update(defines=a[4]))
-    PWS.pair_swiglu(None, None, None, pack_silu=True, resid=object())
+    PWS.pair_swiglu(None, None, None, silu_poly=3, pack_silu=True, resid=object())
     keys = {k for k, _ in seen["defines"]}
-    assert not (keys & {"WS_PSILU_NOSTALL", "WS_STAGGER", "WS_MERGE_RD", "WS_RD_PACE", "WS_SILU_LUT2"})
+    assert "WS_SILU_LUT2" in keys
+    assert not (keys & {"WS_PSILU_NOSTALL", "WS_STAGGER", "WS_MERGE_RD", "WS_RD_PACE"})
 
 
 def test_dit_cond_l1_cfg_grids_and_guards(monkeypatch):

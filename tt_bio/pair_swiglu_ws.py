@@ -428,7 +428,7 @@ def pair_swiglu(x, w12, w3, fidelity=ttnn.MathFidelity.HiFi4, defines=(), silu_p
     wh = is_wormhole()
     ws_opt = WS_OPT and not wh
     if silu_poly == 3:
-        assert not wh, "silu_poly=3 (SFPLUTFP32) is Blackhole-only"
+        # WH B0 uses ADDR_MOD_3 + set_addr_mod_base()/clear_addr_mod_base() + SFPNOP guards in sigmoid_poly.hpp.
         defines = tuple(defines) + (("WS_SILU_LUT2", "1"),)
     if pack_silu and silu_poly in (1, 2, 3):
         defines = tuple(defines) + (("WS_PACK_SILU", "1"),)
