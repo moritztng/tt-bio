@@ -348,6 +348,18 @@ _OF3_WH_FAST_KNOBS = (
     ("openfold3_host_prep", "DEV_LQ", True),
     ("openfold3_fold", "SASA_PN", 200),
 )
+# whx-of3-esmf dit64_ptpb (S11+S512 wormhole_b0 PASS, 44/44 paired folds each, 0 failed/non-finite, 1000 MHz on .110;
+# state/whx/grade-of3-s512-dit64_ptpb.md and grade-of3-s11-dit64_ptpb.md):
+# S512 -18.68% (31.809 -> 26.141 s, docking 24 -> 24/44, 0.900 A vs 2.278 A floor);
+# S11 -6.58% (pLDDT +0.0034, ipTM +0.0021, 9TY2 reproducible median 0.198 A vs 0.6 A kill bar).
+# Scoped to openfold3 (openbind keeps shared WH_FAST_LEVERS until graded separately).
+_OF3_WH_FAST_DIT64 = frozenset({
+    "dit_gres_64", "dit_fc12g_b2a_64", "dit_fc12g_fpu", "dit_qkvg_64", "dit_qkvg_sig",
+    "dit_cond_l1", "dit_sig_cons", "adaln_at", "atom_dit_fuse",
+})
+WH_MODEL_LEVERS = {"openfold3": (
+    WH_NORMAL_LEVERS | WH_NORMAL_MODEL_LEVERS["openfold3"],
+    WH_FAST_LEVERS | _OF3_WH_FAST_DIT64)}
 BH_MODEL_LEVERS = {"openfold3": (
     NORMAL_LEVERS - {"trimul_t2cm"} | NORMAL_MODEL_LEVERS["openfold3"] | _OF3_BH_TRUNK
     | {"pair_trans_pb", "ws_resid", "transition_b8", "pair_ln"},
@@ -748,7 +760,8 @@ class OpenFold3(Module):
         model's own Blackhole pair ``BH_MODEL_LEVERS[model]`` when it has one, and nothing
         else, the older bfp8 trunk is off inside the scope. ``model``: the family id the weights belong to (openfold3, openbind)."""
         if _T.is_wormhole():
-            normal, fast = WH_NORMAL_LEVERS | WH_NORMAL_MODEL_LEVERS.get(model, frozenset()), WH_FAST_LEVERS
+            normal, fast = WH_MODEL_LEVERS.get(
+                model, (WH_NORMAL_LEVERS | WH_NORMAL_MODEL_LEVERS.get(model, frozenset()), WH_FAST_LEVERS))
         else:
             normal, fast = BH_MODEL_LEVERS.get(
                 model, (NORMAL_LEVERS | NORMAL_MODEL_LEVERS.get(model, frozenset()), FAST_LEVERS))
@@ -757,8 +770,10 @@ class OpenFold3(Module):
         self._bh_fast_knobs = (
             not _T.is_wormhole() and model == "openfold3" and _OF3_BH_FAST_2X <= self._levers
         )
+        _wh_k_env = os.environ.get("TT_BIO_OF3_WH_KNOBS")
         self._wh_fast_knobs = (
-            _T.is_wormhole() and model == "openfold3" and os.environ.get("TT_BIO_OF3_WH_KNOBS") == "1"
+            _T.is_wormhole() and model == "openfold3"
+            and (_wh_k_env == "1" if _wh_k_env is not None else _OF3_WH_FAST_DIT64 <= self._levers)
         )
         with _T.lever_scope(self._levers), self.bh_fast_scope():
             self._build(sd, compute_kernel_config, num_cycles)
