@@ -530,7 +530,7 @@ _B2_BH_FAST_KNOBS = (
     ("pair_trans_pb", "ACT8", 3),
     ("pair_trans_pb", "INTER_BF16", 1),
     ("pair_trans_pb", "ALL_BF16", 0),
-    ("triatt_ln", "BIAS_B8", True),
+    ("triatt_ln", "BIAS_B8", False),
     ("triatt_ln", "TR_B8", True),
     ("triatt_ln", "L1_OUTS", "qkvb"),
     ("triatt_ln", "MIN_FREE_L1", 400_000),
