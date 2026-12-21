@@ -1182,18 +1182,24 @@ T1_HIFI2 = False
 T1_LOFI = False
 
 
-def t2_nogb_enabled(resid) -> bool:
-    """Whether `t2_ln_nogb` activates for residual `resid`.
+def _t2_wh_z8_lever(name: str, resid, forced: int = 0) -> bool:
+    """Whether a Wormhole `trimul_t2pk` lever activates for residual `resid`.
 
-    Explicit `T2_LN_NO_GB` bench forcing bypasses the guard. On Wormhole, the lever stays
-    scoped to `bfloat8_b` residual `z` because `bf16 z` regressed +0.5688 ms in screen v2
-    (5.9099 -> 6.4787 ms, state/rfn/WH-T2.md).
+    Explicit bench knobs (`forced`) bypass the guard. On Wormhole, all three promoted levers
+    stay scoped to `bfloat8_b` residual `z` because `bf16 z` regressed under `t2_ln_nogb`
+    (+0.5688 ms in screen v2, state/rfn/WH-T2.md) and under `t2_retile_batch`+`t2_sbw4`
+    (+0.3321 ms in bf16_guard_check at 1000 MHz, 6.0577 -> 6.3898 ms).
     """
-    if T2_LN_NO_GB:
+    if forced:
         return True
-    if not _lever("t2_ln_nogb"):
+    if not _lever(name):
         return False
     return not _tt().is_wormhole() or resid.dtype == ttnn.bfloat8_b
+
+
+def t2_nogb_enabled(resid) -> bool:
+    """Whether `t2_ln_nogb` activates for residual `resid`."""
+    return _t2_wh_z8_lever("t2_ln_nogb", resid, T2_LN_NO_GB)
 
 
 def t2_host_weights(wp, ln_w):
@@ -1718,7 +1724,7 @@ def fused_tail_ln(x, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None, mov
             return None
     retile = None
     retile_in = T2PK_IN
-    retile_batch = bool(T2_RETILE_BATCH or _lever("t2_retile_batch"))
+    retile_batch = _t2_wh_z8_lever("t2_retile_batch", resid, T2_RETILE_BATCH)
     no_gb = bool(no_gb) and wg is None and moved is None and copy is None
     psig = _t2_psig(wg is not None, False, copy is not None, 0)
     if xcm is not None:
@@ -1804,10 +1810,11 @@ def fused_tail_ln(x, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None, mov
         ln_fused &= ~2
     sbw = (int(T2_SBW) if T2_SBW is not None
            else (4 if (kt, nt) in ((8, 12), (8, 8)) and nt % 4 == 0
-                 and (_lever("t2_sbw4")
-                      or ((kt, nt) == (8, 12)
-                          and ((TT.is_wormhole() and ln_batch and not ln_fused)
-                               or (not TT.is_wormhole() and TT.lever("trimul_ln_fused"))))) else None))
+                 and (((kt, nt) == (8, 12)
+                       and (_t2_wh_z8_lever("t2_sbw4", resid)
+                            or (TT.is_wormhole() and ln_batch and not ln_fused)
+                            or (not TT.is_wormhole() and TT.lever("trimul_ln_fused"))))
+                      or ((kt, nt) == (8, 8) and _lever("t2_sbw4"))) else None))
     if sbw is not None and 1 <= sbw <= 4 and nt % sbw == 0:
         block = (*block[:4], sbw)
     ln_blk = _t2_ln_blk()
