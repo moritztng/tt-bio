@@ -142,7 +142,7 @@ struct Gather {
             constexpr uint32_t SN = (B8 && IL == 8 && WPAIR > 0) ? (SLOTS * 8) : (NB == 32 ? 32 : 2 * NB);
             cb_reserve_back(stage_cb, SN);
             stage0 = get_write_ptr(stage_cb);
-#if !defined(T1_DIRECT_L1) && (T1_GATH_WR == 1 || T1_GATH_WR == 2)
+#if !defined(T1_DIRECT_L1) && !defined(T1_DIRECT_L1_B8) && (T1_GATH_WR == 1 || T1_GATH_WR == 2)
             const uint64_t local_stage = get_noc_addr(stage0);
             ncrisc_noc_write_set_state<false, true>(noc_index, write_reg_cmd_buf, local_stage, B8 ? RB8 : RB);
             ncrisc_noc_set_transaction_id(noc_index, write_reg_cmd_buf, 1);
@@ -162,7 +162,7 @@ struct Gather {
     }
 
     void fini() {
-#if !defined(T1_DIRECT_L1) && (T1_GATH_WR == 1 || T1_GATH_WR == 2)
+#if !defined(T1_DIRECT_L1) && !defined(T1_DIRECT_L1_B8) && (T1_GATH_WR == 1 || T1_GATH_WR == 2)
         if (stage0) {
             ncrisc_noc_set_transaction_id(noc_index, write_cmd_buf, 0);
             ncrisc_noc_set_transaction_id(noc_index, write_reg_cmd_buf, 0);
@@ -206,6 +206,91 @@ struct Gather {
             }
         }
         // The program barriers at exit. Only local source reuse needs a flush here.
+        noc_async_writes_flushed();
+        cb_pop_front(src_cb, IL);
+#elif defined(T1_DIRECT_L1_B8)
+        if constexpr (B8 && IL == 16 && !(SKIP & 32)) {
+            if constexpr (GM) if (masked && (xl | xr)) {
+                for (uint32_t side = 0; side < 2; ++side) {
+                    const uint32_t mm = side ? xr : xl;
+                    if (!mm) continue;
+                    for (uint32_t il = 0; il < IL; ++il) {
+                        if (!(mm >> il & 1u)) continue;
+                        volatile tt_l1_ptr uint16_t* m =
+                            reinterpret_cast<volatile tt_l1_ptr uint16_t*>(face_row(mk0, r0 + il) + side * FB);
+                        uint8_t zidx[16];
+                        uint32_t nz = 0;
+                        for (uint32_t k = 0; k < 16; ++k)
+                            if (!m[k]) zidx[nz++] = static_cast<uint8_t>(k);
+                        for (uint32_t c = 0; c < 32; ++c) {
+                            volatile tt_l1_ptr uint8_t* d = reinterpret_cast<volatile tt_l1_ptr uint8_t*>(
+                                src + il * TB8 + EB + ((c >> 4) * 2 + side) * FB8 + (c & 15) * RB8);
+                            for (uint32_t i = 0; i < nz; ++i) d[zidx[i]] = 0;
+                        }
+                    }
+                }
+                asm volatile("" ::: "memory");
+            }
+            const uint32_t eo = (r0 >> 4) * HB;
+            const uint32_t mo_off = EB + (r0 >> 4) * 2 * FB8;
+            // SWAR 4x4 exponent transpose into contiguous stage0[c * 32], then send 32 B exp packets.
+            for (uint32_t c = 0; c < 32; c += 4) {
+                const uint32_t bo = (c >> 4) * 32 + (c & 15);
+                uint32_t* d0p = reinterpret_cast<uint32_t*>(stage0 + (c + 0) * HB);
+                uint32_t* d1p = reinterpret_cast<uint32_t*>(stage0 + (c + 1) * HB);
+                uint32_t* d2p = reinterpret_cast<uint32_t*>(stage0 + (c + 2) * HB);
+                uint32_t* d3p = reinterpret_cast<uint32_t*>(stage0 + (c + 3) * HB);
+                for (uint32_t side = 0; side < 2; ++side) {
+                    const uint32_t so = bo + side * 16;
+                    const uint32_t doff = side * 4;
+                    const uint32_t* sp = reinterpret_cast<const uint32_t*>(src + so);
+                    #pragma GCC unroll 4
+                    for (uint32_t iq = 0; iq < 4; ++iq) {
+                        const uint32_t* srow = sp + (iq * 4) * (TB8 / 4);
+                        const uint32_t w0 = srow[0];
+                        const uint32_t w1 = srow[TB8 / 4];
+                        const uint32_t w2 = srow[2 * TB8 / 4];
+                        const uint32_t w3 = srow[3 * TB8 / 4];
+                        const uint32_t a0 = (w0 & 0x00FF00FFu) | ((w1 & 0x00FF00FFu) << 8);
+                        const uint32_t a1 = ((w0 >> 8) & 0x00FF00FFu) | (w1 & 0xFF00FF00u);
+                        const uint32_t b0 = (w2 & 0x00FF00FFu) | ((w3 & 0x00FF00FFu) << 8);
+                        const uint32_t b1 = ((w2 >> 8) & 0x00FF00FFu) | (w3 & 0xFF00FF00u);
+                        d0p[doff + iq] = (a0 & 0x0000FFFFu) | ((b0 & 0x0000FFFFu) << 16);
+                        d1p[doff + iq] = (a1 & 0x0000FFFFu) | ((b1 & 0x0000FFFFu) << 16);
+                        d2p[doff + iq] = (a0 >> 16) | (b0 & 0xFFFF0000u);
+                        d3p[doff + iq] = (a1 >> 16) | (b1 & 0xFFFF0000u);
+                    }
+                }
+                asm volatile("" ::: "memory");
+                if constexpr (!(SKIP & 64) && !(SKIP & 2048) && !(SKIP & 4096)) {
+                    for (uint32_t j = 0; j < 4; ++j) {
+                        const uint64_t edst = out.get_noc_addr(page + (c + j) * SS, eo);
+                        noc_async_write_one_packet(stage0 + (c + j) * HB, edst, HB);
+                    }
+                }
+            }
+            const bool has_z = GM && masked && ((zl | zr) != 0);
+            if constexpr (!(SKIP & 64) && !(SKIP & 2048) && !(SKIP & 4096)) {
+                for (uint32_t c = 0; c < 32; ++c, page += SS) {
+                    const uint64_t dst = out.get_noc_addr(page);
+                    noc_async_write_one_packet_set_state<false>(dst, RB8);
+                    uint32_t s = src + EB + (c >> 4) * 2 * FB8 + (c & 15) * RB8;
+                    uint32_t d = static_cast<uint32_t>(dst) + mo_off;
+                    if (has_z) {
+                        for (uint32_t il = 0; il < IL; ++il, s += TB8, d += RB8) {
+                            const uint32_t mr = face_row(mk0, r0 + il);
+                            noc_async_write_one_packet_with_state<false>(zl >> il & 1u ? mr : s, d);
+                            noc_async_write_one_packet_with_state<false>(zr >> il & 1u ? mr + FB : s + FB8, d + FB8);
+                        }
+                    } else {
+                        for (uint32_t il = 0; il < IL; ++il, s += TB8, d += RB8) {
+                            noc_async_write_one_packet_with_state<false>(s, d);
+                            noc_async_write_one_packet_with_state<false>(s + FB8, d + FB8);
+                        }
+                    }
+                }
+            }
+        }
         noc_async_writes_flushed();
         cb_pop_front(src_cb, IL);
 #else

@@ -134,6 +134,8 @@ L1_OUTS = None
 L1_NO_HP = True
 #: minimum free L1 bytes/core left for triatt_sdpa_tail CBs when placing triatt_ln outputs in L1
 MIN_FREE_L1 = 650_000
+#: optional bench/lever override for compute math_fidelity (None keeps caller ckc)
+LN_FIDELITY = None
 
 
 def _reject(why, x):
@@ -354,6 +356,8 @@ def _build(x, w, ln_w, ln_b, outs, grid, ckc, eps, H, MT, tr, g, nw, cols=None, 
         + _nq(nq) + [("HP", "1")] * _hp(outs, H, MT) + [("HM", "1")] * bool(hm),
         runtime_args=wr, common_runtime_args=[0] * len(outs), config=ttnn.WriterConfigDescriptor())
     fid, approx, _, full = ckc
+    if LN_FIDELITY is not None:
+        fid = LN_FIDELITY
     compute = ttnn.KernelDescriptor(
         kernel_source=str(KERNEL_DIR / "compute.cpp"), source_type=src, core_ranges=core_grid,
         compile_time_args=[kt, nw, 0, ABL & 3], runtime_args=cp,

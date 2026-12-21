@@ -102,7 +102,7 @@ void kernel_main() {
     constexpr uint32_t ROW = 16 * 2;
     constexpr uint32_t FACE = 16 * ROW;
     constexpr uint32_t SEG = R * ROW;
-    const uint32_t STAGE = R * Sq_chunk_t * get_tile_size(cb_t_scratch);
+    const uint32_t STAGE = R * ((Q_LOOP_GROUPS == 2) ? St : Sq_chunk_t) * get_tile_size(cb_t_scratch);
 
     const uint32_t tb = get_tile_size(cb_out);
     const uint32_t zin_tb = get_tile_size(cb_z_in);
@@ -113,10 +113,10 @@ void kernel_main() {
     const uint32_t q_num_chunks = St / Sq_chunk_t;
     const uint32_t total_items = Q_LOOP_GROUPS ? (num_rows * q_num_chunks) : num_rows;
     auto item_nb = [&](uint32_t idx) -> uint32_t {
-        return Q_LOOP_GROUPS ? (local_batch_start + (idx % num_rows)) : (local_batch_start + idx);
+        return (Q_LOOP_GROUPS == 2) ? (local_batch_start + (idx / q_num_chunks)) : (Q_LOOP_GROUPS == 1) ? (local_batch_start + (idx % num_rows)) : (local_batch_start + idx);
     };
     auto item_q0 = [&](uint32_t idx) -> uint32_t {
-        return Q_LOOP_GROUPS ? ((idx / num_rows) * Sq_chunk_t) : (local_q_start * Sq_chunk_t);
+        return (Q_LOOP_GROUPS == 2) ? ((idx % q_num_chunks) * Sq_chunk_t) : (Q_LOOP_GROUPS == 1) ? ((idx / num_rows) * Sq_chunk_t) : (local_q_start * Sq_chunk_t);
     };
     const uint32_t q0 = local_q_start * Sq_chunk_t;
 
@@ -200,9 +200,9 @@ void kernel_main() {
     volatile tt_l1_ptr uint32_t* zt_go_ptr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(ZT_GO_SEM_ID));
     volatile tt_l1_ptr uint32_t* zt_done_ptr =
         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(ZT_DONE_SEM_ID));
-    const uint32_t brisc_m_hi = (ZT_SPLIT_M < valid_q_tiles) ? ZT_SPLIT_M : valid_q_tiles;
+    const uint32_t brisc_m_hi = (Q_LOOP_GROUPS == 2) ? ZT_SPLIT_M : ((ZT_SPLIT_M < valid_q_tiles) ? ZT_SPLIT_M : valid_q_tiles);
 #else
-    const uint32_t brisc_m_hi = valid_q_tiles;
+    const uint32_t brisc_m_hi = (Q_LOOP_GROUPS == 2) ? St : valid_q_tiles;
 #endif
 #ifdef ARCH_BLACKHOLE
     constexpr uint32_t TRID_AG = 1;
@@ -279,11 +279,22 @@ void kernel_main() {
     auto send_zt = [&](uint32_t b0, uint32_t stage, uint32_t q_lo, uint32_t q_hi) {
         send_zt_len_q(q0, b0, R, stage, q_lo, q_hi);
     };
-    auto copy_row_to_stage = [&](uint32_t stage, uint32_t r) {
+    auto copy_row_to_stage = [&](uint32_t stage, uint32_t r, uint32_t q0_out_tile = 0) {
         const uint32_t row_base = get_read_ptr(cb_z_out);
+#if Q_LOOP_GROUPS == 2
+        for (uint32_t ml = 0; ml < ((TAIL_ABL & 128) ? 0 : Sq_chunk_t); ++ml) {
+            const uint32_t m = q0_out_tile + ml;
+            if (m >= brisc_m_hi) {
+                continue;
+            }
+            const uint32_t src_tile = row_base + ml * tb;
+            uint32_t d_addr = stage + m * (32 * 2 * SEG) + r * ROW;
+#else
+        (void)q0_out_tile;
         for (uint32_t m = 0; m < ((TAIL_ABL & 128) ? 0 : brisc_m_hi); ++m) {
             const uint32_t src_tile = row_base + m * tb;
             uint32_t d_addr = stage + m * (32 * 2 * SEG) + r * ROW;
+#endif
             for (uint32_t fh = 0; fh < 2; ++fh) {
                 uint32_t s_addr = src_tile + fh * (2 * FACE);
                 for (uint32_t q = 0; q < 16; ++q, s_addr += ROW, d_addr += 2 * SEG) {
@@ -306,7 +317,7 @@ void kernel_main() {
     };
 #if ZT_VAR_BLK
     const uint32_t q_total_b = brisc_m_hi * 32;
-    const uint32_t per_row_b = q_total_b / R;
+    const uint32_t per_row_b = (Q_LOOP_GROUPS == 2) ? ((q_total_b + R * q_num_chunks - 1) / (R * q_num_chunks)) : (q_total_b / R);
     uint32_t cur_buf = 0;
     uint32_t cur_b0 = local_batch_start;
     uint32_t cur_q0 = q0;
@@ -320,7 +331,12 @@ void kernel_main() {
     bool need_flush_buf[2] = {false, false};
     auto stage_zt_row_v2 = [&](uint32_t out_idx) {
 #if !(TAIL_ABL & 8)
+#if Q_LOOP_GROUPS == 2
+        const uint32_t qi_out_s = out_idx % q_num_chunks;
+        if (cur_len == 0 && qi_out_s == 0 && need_flush_buf[cur_buf] && brisc_m_hi > 0) {
+#else
         if (cur_len == 0 && need_flush_buf[cur_buf] && brisc_m_hi > 0) {
+#endif
 #ifdef ARCH_BLACKHOLE
             noc_async_write_flushed_with_trid(TRID_ZOUT);
 #else
@@ -329,7 +345,7 @@ void kernel_main() {
             need_flush_buf[0] = false;
             need_flush_buf[1] = false;
         }
-        copy_row_to_stage(t_base + cur_buf * STAGE, cur_len);
+        copy_row_to_stage(t_base + cur_buf * STAGE, cur_len, (Q_LOOP_GROUPS == 2) ? item_q0(out_idx) : 0);
 #endif
 #if ZT_SPLIT
         noc_semaphore_wait_min(zt_done_ptr, out_idx + 1);
@@ -340,30 +356,39 @@ void kernel_main() {
     };
     auto advance_zt_v2 = [&](uint32_t out_idx) {
         const uint32_t nb_out = item_nb(out_idx);
+#if Q_LOOP_GROUPS == 2
+        const uint32_t qi_out_a = out_idx % q_num_chunks;
+        const bool end_q_row = (qi_out_a + 1 == q_num_chunks);
+        const uint32_t new_len = end_q_row ? (cur_len + 1) : cur_len;
+        const uint32_t q0_out = 0;
+        const bool end_q_grp = false;
+        const bool close_blk = end_q_row && ((((nb_out + 1) & (R - 1)) == 0) || (nb_out + 1 == local_batch_end));
+#elif Q_LOOP_GROUPS == 1
         const uint32_t q0_out = item_q0(out_idx);
         const uint32_t new_len = cur_len + 1;
-#if Q_LOOP_GROUPS
         const bool end_q_grp = ((out_idx % num_rows) + 1 == num_rows);
         const bool close_blk = (((nb_out + 1) & (R - 1)) == 0) || end_q_grp;
 #else
+        const uint32_t q0_out = item_q0(out_idx);
+        const uint32_t new_len = cur_len + 1;
         const bool end_q_grp = (nb_out + 1 == local_batch_end);
         const bool close_blk = (((nb_out + 1) & (R - 1)) == 0) || end_q_grp;
 #endif
         if (close_blk) {
 #if !(TAIL_ABL & 8)
             if (has_prev && prev_sent < q_total_b && brisc_m_hi > 0) {
-                send_zt_len_q(prev_q0, prev_b0, prev_len, t_base + prev_buf * STAGE, prev_sent, q_total_b);
+                send_zt_len_q((Q_LOOP_GROUPS == 2) ? 0 : prev_q0, prev_b0, prev_len, t_base + prev_buf * STAGE, prev_sent, q_total_b);
                 need_flush_buf[prev_buf] = true;
             }
 #endif
             prev_buf = cur_buf;
             prev_b0 = cur_b0;
-            prev_q0 = cur_q0;
+            prev_q0 = (Q_LOOP_GROUPS == 2) ? 0 : cur_q0;
             prev_len = new_len;
             prev_sent = 0;
             has_prev = true;
             cur_buf ^= 1;
-#if Q_LOOP_GROUPS
+#if Q_LOOP_GROUPS == 1
             cur_b0 = end_q_grp ? local_batch_start : (nb_out + 1);
             cur_q0 = end_q_grp ? (q0_out + Sq_chunk_t) : q0_out;
 #else
@@ -379,7 +404,7 @@ void kernel_main() {
                 if (end_q > q_total_b) {
                     end_q = q_total_b;
                 }
-                send_zt_len_q(prev_q0, prev_b0, prev_len, t_base + prev_buf * STAGE, prev_sent, end_q);
+                send_zt_len_q((Q_LOOP_GROUPS == 2) ? 0 : prev_q0, prev_b0, prev_len, t_base + prev_buf * STAGE, prev_sent, end_q);
                 prev_sent = end_q;
                 if (prev_sent >= q_total_b) {
                     has_prev = false;
