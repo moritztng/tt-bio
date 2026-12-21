@@ -2176,10 +2176,14 @@ WH_TOKBLOCK_LEVERS = frozenset({"tok_out_mm_gres", "tok_adaln_node_norm", "tok_f
 #: on RFD4's `(kt, nt) == (8, 12)` (`trimul_tail._t2_wh_z8_lever`) because `bf16 z` regressed +0.5688 ms under
 #: `t2_ln_nogb` (screen v2, `state/rfn/WH-T2.md`) and +0.3321 ms under `t2_retile_batch`+`t2_sbw4` (`bf16_guard_check`).
 WH_T2_LEVERS = frozenset({"t2_ln_nogb", "t2_retile_batch", "t2_sbw4"})
+#: Wormhole T1OR promotion (rfn-wh-t1-or-v2-promote, D-rfn-357, state/rfn/WH-T1-OR-V2.md): `trimul_t1_or` with
+#: `T1_OR_WH_V2=True` (`r1_pj1_ov1_pd0_zo1`) cuts `336 b4` alternating ABBA `12.0239 -> 11.7613 s/d` (-0.2626 s/d,
+#: 1.0223x, AICLK 1000 MHz), n=32 binder grade PASS whole + chain B. Stays in `TRAIN_DROPS` and `UNGRADED_LEVERS`.
+WH_T1_OR_LEVERS = frozenset({"trimul_t1_or"})
 WH_NORMAL_LEVERS = (NORMAL_LEVERS | {"trimul_t1_stats", "trimul_t1_fgmask", "trimul_t2_psig", "trimul_t1b8_near",
                                      "pair_block_lofi", "pair_block_lofi_h2", "trimul_t2pk", "trimul_ln_fused",
                                      "mask_at_mix_z8", "rfd4_pair_init", "trimul_bres_wh_dram"}
-                    | WH_TOKEN_LEVERS | WH_T1_LEVERS | WH_TOKBLOCK_LEVERS | WH_T2_LEVERS)
+                    | WH_TOKEN_LEVERS | WH_T1_LEVERS | WH_TOKBLOCK_LEVERS | WH_T2_LEVERS | WH_T1_OR_LEVERS)
 WH_FAST_LEVERS = WH_NORMAL_LEVERS
 
 
