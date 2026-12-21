@@ -1151,6 +1151,7 @@ def set_device_injection(on: bool) -> None:
 # (tenstorrent.upload / download, bit for bit the host permutation). Off = host tilize in ttnn.from_torch.
 DEVICE_UPLOAD = True
 EF2_INJECT_FUSE = False
+WH_LM_COMB_FOLD = False
 _DEV_PAIR_STATE = env_flag("TT_BIO_ESMFOLD2_DEV_PAIR_STATE", None)
 DEV_PAIR_STATE_STATS = [0, 0]  # [on-device rand+erfinv, host draw+upload]
 _DEV_LM_DROPOUT = env_flag("TT_BIO_ESMFOLD2_DEV_LM_DROPOUT", None)
@@ -2287,6 +2288,13 @@ _WH_FAST_EXTRA = (
     "+ws_ln_t1l1+t2_sbw4+trimul_t2_wmc+trimul_sig6"
     "+ef2_atom_qknorm_rope+ef2_atom_out_res+ef2_atom_ffn_fused+ef2_atom_l1+ef2_cond_pair_ws+ef2_disto_lane"
     "+dit_w8+dit_hifi2+dit_mask8+dit_qkvf_h2+ef2_coda2_b8"
+    # whx-of3-esmf ef2f_3x (fast-bar PASS on S11 44/44, S512 44/44, and esmf_3x S512 44/44, 0 non-finite, 1000 MHz
+    # on .110; state/whx/grade-{ef2f-s11,ef2f-s512,esmf-s512}-3x.md):
+    # ef2f S512 -5.34%, ef2f S11 -3.63% (load 72 vs 26); esmf S512 docking 29->31/44, 0/11 > A/A floor.
+    # Excludes ef2_edm_fused/ef2_edm_device/ef2_persist_trace (bench.py ran with trace_region=0) and ws_lut2 (BH-only).
+    "+dit_gres_64+dit_fc12g_b2a_64+dit_fc12g_fpu+dit_qkvg_64+dit_qkvg_sig"
+    "+trimul_t1_or+trimul_t2pk+t2_ln_fold_gb+t2_sig_lut2+trimul_t1_wstream+trimul_t1_il4"
+    "+ef2_atom_adaln_qkv_rope"
 )
 # lm_sdpa_stock keeps the LM's stock SDPA over the full mask on both arches (esmc._key_lens, shsdpa elsewhere);
 # lm_ln_stock its ttnn.layer_norm where ESMC runs ln_split (esmc._ln).
@@ -2493,6 +2501,8 @@ _WH_FAST_KNOBS = (
     ("trimul_tail", "T2_LN_FUSED", 3),
     ("pair_swiglu_ws", "WS_LN_FAST", True),
     ("bmm_res", "DRAM_TAIL_SPLIT", 8),
+    ("trimul_tail", "T2PK_ROT", True),
+    ("esmfold2_runtime", "WH_LM_COMB_FOLD", True),
 )
 
 
@@ -2940,7 +2950,8 @@ def fold_many(model, items_spec, *, num_loops=3, num_sampling_steps=200, seeds=N
                 _kv = torch.ones(1, 1, Lb, 1); _kv[:, :, Lm:, :] = 0.0
                 _kv_tt = ttnn.from_torch(_kv.to(torch.bfloat16), device=_lm_obj.tt_device,
                                          layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16)
-            _use_comb_fold = os.environ.get("TT_BIO_ESMFOLD2_LM_COMB_FOLD", "0") == "1"
+            _cf_env = os.environ.get("TT_BIO_ESMFOLD2_LM_COMB_FOLD")
+            _use_comb_fold = WH_LM_COMB_FOLD if _cf_env is None else (_cf_env == "1")
             _use_lm_trace = os.environ.get("TT_BIO_ESMFOLD2_LM_TRACE", "0") == "1"
             _cc = None
             if _use_comb_fold:
