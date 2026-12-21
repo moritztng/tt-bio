@@ -1211,7 +1211,7 @@ def _t2_bh_retile_ok(retile, forced=0) -> bool:
     `-0.22% @1350`) and `128 b128` (`+1.02%` raw, `-0.45% @1350`), while winning on `512 b4` (`+1.84%` raw,
     `+1.32% @1350`; `v4` `+2.56% @1350`) and `352 b4` (`+0.60%` normal / `+1.86%` fast `@1275 MHz`).
     """
-    if forced or _tt().is_wormhole() or retile is None:
+    if forced or _tt().is_wormhole() or retile is None or _lever("t2_pk_all"):
         return True
     return int(retile) > 8
 
@@ -1842,7 +1842,7 @@ def fused_tail_ln(x, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None, mov
             mbs = (4, block[0]) if block[0] >= 2 else (4,)
         else:
             mbs = (block[0],) if block[0] >= 2 else ()
-        ins = (1,) if (T2PK_IN == 1 or (_lever("t2_pk_in1") and bh_t2_ok)) else (T2PK_IN, 1)
+        ins = (1,) if (T2PK_IN == 1 or (_lever("t2_pk_in1") and bh_t2_ok)) else ((2, 1) if (_lever("t2_pk_in2") and bh_t2_ok) else (T2PK_IN, 1))
         picked = None
         for mb in mbs:
             if TILE % mb or (mb * nt) % 4:
@@ -2093,7 +2093,7 @@ def t2pk_preflight(xcm, x, kt, nt, grid, g, resid, wg=None, moved=None, copy=Non
         if T2PK_MB is None and not any(_t2pk_tail_split(nu, ncores, mb)[1] >= 0.85 for mb in mbs):
             why = "balance"
     if why is None:
-        ins = (1,) if (T2PK_IN == 1 or (_lever("t2_pk_in1") and bh_t2_ok)) else (T2PK_IN, 1)
+        ins = (1,) if (T2PK_IN == 1 or (_lever("t2_pk_in1") and bh_t2_ok)) else ((2, 1) if (_lever("t2_pk_in2") and bh_t2_ok) else (T2PK_IN, 1))
         psig = _t2_psig(wg is not None, False, copy is not None, 0)
         all_dram = (g.memory_config() == ttnn.DRAM_MEMORY_CONFIG and resid.memory_config() == ttnn.DRAM_MEMORY_CONFIG)
         cap = int((0.91 if all_dram else 0.85) * TT._l1_bank_bytes())
@@ -2130,7 +2130,7 @@ def t2pk_would_serve(batch: int, H: int, kt: int, nt: int, grid, xdt, g, resid, 
         mbs = (4, block[0]) if block[0] >= 2 else (4,)
     else:
         mbs = (block[0],) if block[0] >= 2 else ()
-    ins = (1,) if (T2PK_IN == 1 or (_lever("t2_pk_in1") and bh_t2_ok)) else (T2PK_IN, 1)
+    ins = (1,) if (T2PK_IN == 1 or (_lever("t2_pk_in1") and bh_t2_ok)) else ((2, 1) if (_lever("t2_pk_in2") and bh_t2_ok) else (T2PK_IN, 1))
     psig = _t2_psig(False, False, False, 0)
     all_dram = (g.memory_config() == ttnn.DRAM_MEMORY_CONFIG and resid.memory_config() == ttnn.DRAM_MEMORY_CONFIG)
     cap = int((0.91 if all_dram else 0.85) * TT._l1_bank_bytes())
