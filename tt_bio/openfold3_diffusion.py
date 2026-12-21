@@ -178,19 +178,24 @@ class OF3DiffusionConditioning(Module):
             cache = (wg0, wg1, cg, ckc_sum)
             self._pair_split_cache = cache
         wg0, wg1, cg, ckc_sum = cache
-        inv_k = 1.0 / 267.0
-        s0 = ttnn.typecast(ttnn.sum(zij_trunk, dim=-1, keepdim=True, compute_kernel_config=ckc_sum), ttnn.float32)
-        s1 = ttnn.typecast(ttnn.sum(relpos, dim=-1, keepdim=True, compute_kernel_config=ckc_sum), ttnn.float32)
-        mu = ttnn.multiply_(ttnn.add_(s0, s1), inv_k); ttnn.deallocate(s1)
-        q0 = ttnn.square(zij_trunk)
-        sq0 = ttnn.typecast(ttnn.sum(q0, dim=-1, keepdim=True, compute_kernel_config=ckc_sum), ttnn.float32); ttnn.deallocate(q0)
-        q1 = ttnn.square(relpos)
-        sq1 = ttnn.typecast(ttnn.sum(q1, dim=-1, keepdim=True, compute_kernel_config=ckc_sum), ttnn.float32); ttnn.deallocate(q1)
-        sq = ttnn.multiply_(ttnn.add_(sq0, sq1), inv_k); ttnn.deallocate(sq1)
-        m2 = ttnn.square(mu); ttnn.deallocate(mu)
-        var_raw = ttnn.subtract_(sq, m2); ttnn.deallocate(m2)
-        var = ttnn.relu(var_raw); ttnn.deallocate(var_raw)
-        rstd = ttnn.typecast(ttnn.rsqrt(ttnn.add_(var, 1e-5)), ttnn.bfloat16); ttnn.deallocate(var)
+        rstd = None
+        if _os.environ.get("TT_BIO_OF3_DC_PAIR_RSTD_FUSE", "0") == "1":
+            from .of3_cond_fuse import dc_pair_rstd_267
+            rstd = dc_pair_rstd_267(zij_trunk, relpos)
+        if rstd is None:
+            inv_k = 1.0 / 267.0
+            s0 = ttnn.typecast(ttnn.sum(zij_trunk, dim=-1, keepdim=True, compute_kernel_config=ckc_sum), ttnn.float32)
+            s1 = ttnn.typecast(ttnn.sum(relpos, dim=-1, keepdim=True, compute_kernel_config=ckc_sum), ttnn.float32)
+            mu = ttnn.multiply_(ttnn.add_(s0, s1), inv_k); ttnn.deallocate(s1)
+            q0 = ttnn.square(zij_trunk)
+            sq0 = ttnn.typecast(ttnn.sum(q0, dim=-1, keepdim=True, compute_kernel_config=ckc_sum), ttnn.float32); ttnn.deallocate(q0)
+            q1 = ttnn.square(relpos)
+            sq1 = ttnn.typecast(ttnn.sum(q1, dim=-1, keepdim=True, compute_kernel_config=ckc_sum), ttnn.float32); ttnn.deallocate(q1)
+            sq = ttnn.multiply_(ttnn.add_(sq0, sq1), inv_k); ttnn.deallocate(sq1)
+            m2 = ttnn.square(mu); ttnn.deallocate(mu)
+            var_raw = ttnn.subtract_(sq, m2); ttnn.deallocate(m2)
+            var = ttnn.relu(var_raw); ttnn.deallocate(var_raw)
+            rstd = ttnn.typecast(ttnn.rsqrt(ttnn.add_(var, 1e-5)), ttnn.bfloat16); ttnn.deallocate(var)
         y0 = ttnn.linear(zij_trunk, wg0, core_grid=cg, compute_kernel_config=self.compute_kernel_config, dtype=ttnn.bfloat16)
         y1 = ttnn.linear(relpos, wg1, core_grid=cg, compute_kernel_config=self.compute_kernel_config, dtype=ttnn.bfloat16)
         y = ttnn.add_(y0, y1); ttnn.deallocate(y1)
