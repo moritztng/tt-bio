@@ -33,6 +33,21 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
   +2.81%, 1.0289x; wall mean 12.5565 to 12.2153, -0.3412 s/design, +2.72%, 1.0279x) with identical digests across all
   6 warm legs (`c9b83ba6ed1df859`). Zero default lever-set diffs; Blackhole, `WHOLE_CH=False`, and R4T training are
   unchanged ([details](docs/tuning-flags.md#tt_bio_levers)).
+- **Opt-in `trimul_t1_or` lever fusing `outer_residual` into `tri_out` T1 prologue**
+  (`TT_BIO_LEVERS=+trimul_t1_or`, off by default, listed in `LEVERS`, `UNGRADED_LEVERS`, and `TRAIN_DROPS`;
+  zero default lever-set diffs). Moves `z + pi * pj` into `tt_bio/kernels/trimul_in_t1/{reader,compute,writer}.cpp`
+  (`#if T1OR`) via `trimul_tail.fused_in_ln_or` and `PairUpdate.run`, skipping the standalone `z` DRAM
+  round-trip and `stats` handoff on unmasked `bfloat8_b`/`bfloat16` pair streams. On Blackhole,
+  `_t1_or_select_cfg` picks `rb=2, pj_dbl=0, xc_bfp8=0` (`1,205,760 B` inside the `1,242,496 B` L1 gate).
+  On `qb2` card 0 (`p300c-dev`, Stage 4, merged `origin/main@4708b1f426`), alternating single-chip ABBA
+  at `1225-1268 MHz` median AICLK cuts `512 b4` `48.959 -> 47.933 s` raw (`+2.10%`, `@1350` `+2.81%`,
+  `1.0289x`), `256 b32` `98.066 -> 94.986 s` raw (`+3.14%`, `@1350` `+3.14%`, `1.0324x`), and `128 b128`
+  `106.511 -> 103.610 s` raw (`+2.72%`, `@1350` `+2.72%`, `1.0280x`), with identical digests across repeated
+  legs per arm. Official `grade128` `n=64`/arm binder grade passes whole complex (Rg KS `d=0.1875`,
+  `p=0.2134`, `-0.0042 A`, paired CA RMSD `1.011 A` vs `15.057 A` floor, `64/64` under) and chain B
+  (Rg KS `d=0.1875`, `p=0.2091`, `+0.0165 A`, paired CA RMSD `0.561 A` vs `4.558 A` floor, `64/64` under;
+  `63/64` base vs `64/64` cand unique; `1,588/1,588` CIFs finite, `2,002,293` atoms, zero non-finite).
+  ([details](docs/tuning-flags.md#tt_bio_levers)).
 - **Opt-in Blackhole DRAM split-B `bmm_res` lever for RFD4 `512 b4`** (`TT_BIO_LEVERS=+trimul_bres_bh_dram`, off by
   default, in `UNGRADED_LEVERS` and `TRAIN_DROPS`). Adds balanced-NOC split-B kernels (`reader_bs.cpp`,
   `compute_bs.cpp`, `writer_bs.cpp`) for `[4, 256, 512, 512]` `bfloat8_b` with 2x2 output subblocks, read/write
