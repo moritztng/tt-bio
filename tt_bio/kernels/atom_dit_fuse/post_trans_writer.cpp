@@ -24,6 +24,10 @@ void kernel_main() {
     constexpr uint32_t cb_wb2a = tt::CBIndex::c_2; // 32 tiles
     constexpr uint32_t cb_out = tt::CBIndex::c_16;
     constexpr uint32_t TB = 2048;
+#ifndef W_TB
+#define W_TB 2048
+#endif
+    constexpr uint32_t WT_B = W_TB;
     constexpr uint32_t CHUNK_T = 32;               // 64 KB per sender
 #if defined(TWO_PROD) && TWO_PROD
     constexpr uint32_t W123_T = KT * 4 * KT;       // 64
@@ -61,12 +65,12 @@ void kernel_main() {
         }
 
         if (sid < N_SEND) {
-            const uint32_t dst_addr = (sid < W_CHUNKS) ? (p_w123 + sid * CHUNK_T * TB) : p_wb2a;
+            const uint32_t dst_addr = (sid < W_CHUNKS) ? (p_w123 + sid * CHUNK_T * WT_B) : p_wb2a;
             if (sid < W_CHUNKS) {
                 const uint32_t t0 = sid * CHUNK_T;
-                for (uint32_t t = 0; t < CHUNK_T; ++t) noc_async_read_page(t0 + t, aw123, dst_addr + t * TB);
+                for (uint32_t t = 0; t < CHUNK_T; ++t) noc_async_read_page(t0 + t, aw123, dst_addr + t * WT_B);
             } else {
-                for (uint32_t t = 0; t < WB2A_T; ++t) noc_async_read_page(t, awb2a, dst_addr + t * TB);
+                for (uint32_t t = 0; t < WB2A_T; ++t) noc_async_read_page(t, awb2a, dst_addr + t * WT_B);
             }
             noc_async_read_barrier();
 
@@ -77,7 +81,7 @@ void kernel_main() {
                 noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(2 + sid)), 1);
             }
 
-            const uint32_t bytes = ((sid < W_CHUNKS) ? CHUNK_T : WB2A_T) * TB;
+            const uint32_t bytes = ((sid < W_CHUNKS) ? CHUNK_T : WB2A_T) * WT_B;
             noc_async_write_multicast(dst_addr, m | dst_addr, bytes, ncores - 1, true);
             const uint32_t my_sem = get_semaphore(3 + sid);
             *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(my_sem) = 1;
@@ -96,8 +100,8 @@ void kernel_main() {
         noc_semaphore_set(v1, 0);
         noc_semaphore_set(v2, 0);
     } else {
-        for (uint32_t t = 0; t < W123_T; ++t) noc_async_read_page(t, aw123, p_w123 + t * TB);
-        for (uint32_t t = 0; t < WB2A_T; ++t) noc_async_read_page(t, awb2a, p_wb2a + t * TB);
+        for (uint32_t t = 0; t < W123_T; ++t) noc_async_read_page(t, aw123, p_w123 + t * WT_B);
+        for (uint32_t t = 0; t < WB2A_T; ++t) noc_async_read_page(t, awb2a, p_wb2a + t * WT_B);
         noc_async_read_barrier();
     }
     cb_push_back(cb_w123, W123_T);

@@ -19619,19 +19619,27 @@ class DiffusionTransformerLayer(Module):
             return None
         from . import atom_dit_fuse as _adf, sdpa_generic as _sg
         dev = a.device()
+        _adf_wdt = ttnn.bfloat8_b if getattr(_adf, "W8", False) else ttnn.bfloat16
         if "w_qkvg" not in self._adf_w:
             pw, tw = apb.weights, self.transition.weights
             sw, gt = torch.chunk(tw["swish_gate.0.weight"], 2, dim=0)
             self._adf_w["w_qkvg"] = ttnn.from_torch(
                 torch.cat([pw["proj_q.weight"], pw["proj_k.weight"], pw["proj_v.weight"], pw["proj_g.weight"]],
                           dim=0).t().contiguous(),
-                layout=ttnn.TILE_LAYOUT, device=dev, dtype=ttnn.bfloat16)
+                layout=ttnn.TILE_LAYOUT, device=dev, dtype=_adf_wdt)
             self._adf_w["qb_rep"] = ttnn.from_torch(
                 pw["proj_q.bias"].unsqueeze(0).expand(32, -1).contiguous(),
                 layout=ttnn.TILE_LAYOUT, device=dev, dtype=ttnn.bfloat16)
             self._adf_w["w123"] = ttnn.from_torch(
                 torch.cat([sw, gt, tw["a_to_b.weight"]], dim=0).t().contiguous(),
-                layout=ttnn.TILE_LAYOUT, device=dev, dtype=ttnn.bfloat16)
+                layout=ttnn.TILE_LAYOUT, device=dev, dtype=_adf_wdt)
+            if _adf_wdt == ttnn.bfloat8_b:
+                self._adf_w["wo"] = ttnn.from_torch(
+                    pw["proj_o.weight"].t().contiguous(),
+                    layout=ttnn.TILE_LAYOUT, device=dev, dtype=_adf_wdt)
+                self._adf_w["wb2a"] = ttnn.from_torch(
+                    tw["b_to_a.weight"].t().contiguous(),
+                    layout=ttnn.TILE_LAYOUT, device=dev, dtype=_adf_wdt)
         if self.s_o is None or self._s_o_src is not s:
             if self.s_o is not None:
                 ttnn.deallocate(self.s_o)
@@ -19652,9 +19660,13 @@ class DiffusionTransformerLayer(Module):
                   and _l1_fits(_padded_bytes((B, F, 3 * D), 2) + 2 * _padded_bytes((B, K * W, D), 2),
                                1.5, _PAIR_L1_CONSUMER_RESERVE)
                   else ttnn.DRAM_MEMORY_CONFIG)
+        _adf_ckc = (ttnn.WormholeComputeKernelConfig(
+            math_fidelity=ttnn.MathFidelity.LoFi, math_approx_mode=False,
+            fp32_dest_acc_en=True, packer_l1_acc=True)
+            if getattr(_adf, "LIN_LOFI", False) else self.compute_kernel_config)
         qkv, g_out = _adf.adaln_qkvg(
             a, sc1_sig, sh1, self._adf_w["w_qkvg"], self._adf_w["qb_rep"],
-            B, K, D, L, kvw_mc, self.compute_kernel_config)
+            B, K, D, L, kvw_mc, _adf_ckc)
         o = ttnn.allocate_tensor_on_device(ttnn.Shape([B, 1, K * W, D]), ttnn.bfloat16, ttnn.TILE_LAYOUT, dev, kvw_mc)
         g = dev.compute_with_storage_grid_size()
         b4 = ttnn.reshape(bias_kvw, (B, H * K, W, Wk)) if B > 1 else bias_kvw
@@ -19663,8 +19675,9 @@ class DiffusionTransformerLayer(Module):
         ttnn.deallocate(qkv)
         out = _adf.post_sdpa_trans(
             o, g_out, a, self.s_o, sc2_sig, sh2, tso_sig,
-            apb.o_weight, self._adf_w["w123"], self.transition.b_to_a_weight,
-            B, K, D, ttnn.DRAM_MEMORY_CONFIG, self.compute_kernel_config)
+            self._adf_w.get("wo", apb.o_weight), self._adf_w["w123"],
+            self._adf_w.get("wb2a", self.transition.b_to_a_weight),
+            B, K, D, ttnn.DRAM_MEMORY_CONFIG, _adf_ckc)
         ttnn.deallocate(o)
         ttnn.deallocate(g_out)
         return out

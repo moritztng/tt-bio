@@ -19,7 +19,10 @@ import ttnn
 
 KERNEL_DIR = Path(__file__).resolve().parent / "kernels" / "atom_dit_fuse"
 TILE = 32
+W8 = False       # opt-in: pack atom_dit_fuse matmul weights as bfloat8_b
+LIN_LOFI = False # opt-in: run atom_dit_fuse matmuls at LoFi (fp32_dest_acc_en=True)
 BF16_TB = 2048
+BFP8_TB = 1088
 FP32_TB = 4096
 _CACHE_QKV: dict = {}
 _CACHE_POST: dict = {}
@@ -64,14 +67,18 @@ def _build_qkvg(a, sc, sh, w_qkvg, qb_rep, qkv_out, g_out, B: int, K: int, D: in
     use_mcast = ncores >= 2
     core_grid = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(gx - 1, gy - 1))])
 
-    def cb(idx, tiles, fp32=False):
-        dt = ttnn.float32 if fp32 else ttnn.bfloat16
-        ps = FP32_TB if fp32 else BF16_TB
+    w_dt = w_qkvg.dtype
+    w_tb = BFP8_TB if w_dt == ttnn.bfloat8_b else BF16_TB
+    w_defs = [("W_TB", str(w_tb))] if w_tb != BF16_TB else []
+
+    def cb(idx, tiles, fp32=False, dtype=None):
+        dt = ttnn.float32 if fp32 else (dtype or ttnn.bfloat16)
+        ps = FP32_TB if dt == ttnn.float32 else (BFP8_TB if dt == ttnn.bfloat8_b else BF16_TB)
         fmt = ttnn.CBFormatDescriptor(buffer_index=idx, data_format=dt, page_size=ps)
         return ttnn.CBDescriptor(total_size=tiles * ps, core_ranges=core_grid, format_descriptors=[fmt])
 
     cbs = [
-        cb(0, kt * 4 * kt),
+        cb(0, kt * 4 * kt, dtype=w_dt),
         cb(1, kt),
         cb(2, 2 * kt),
         cb(3, kt if sc_k is not None else 2 * kt),
@@ -131,6 +138,7 @@ def _build_qkvg(a, sc, sh, w_qkvg, qb_rep, qkv_out, g_out, B: int, K: int, D: in
         compile_time_args=[kt, K, lead_t, int(use_mcast)]
         + acc(qkv_out) + acc(g_out) + acc(w_qkvg) + acc(qb_rep),
         runtime_args=wr, common_runtime_args=[0, 0, 0, 0] + mc_args,
+        defines=w_defs,
         config=ttnn.WriterConfigDescriptor(),
     )
     return {"kernels": [reader, compute, writer], "cbs": cbs, "sems": sems, "mc": mc_args}
@@ -153,7 +161,7 @@ def adaln_qkvg(a, sc, sh, w_qkvg, qb_rep, B: int, K: int, D: int, lead: int,
     g = dev.compute_with_storage_grid_size()
     m_tags = (_mem_tag(a), _mem_tag(sc), _mem_tag(sh), _mem_tag(sc_k) if dual else -1, _mem_tag(sh_k) if dual else -1,
               _mem_tag(qkv_out), _mem_tag(g_out))
-    key = (device_generation(), B, K, D, lead_t, cond_rows, dual, str(fid), m_tags, g.x, g.y)
+    key = (device_generation(), B, K, D, lead_t, cond_rows, dual, str(fid), str(w_qkvg.dtype), m_tags, g.x, g.y)
     e = _CACHE_QKV.get(key)
     if e is None:
         e = _CACHE_QKV[key] = _build_qkvg(a, sc, sh, w_qkvg, qb_rep, qkv_out, g_out, B, K, D, lead_t, cond_rows, fid,
@@ -182,16 +190,21 @@ def _build_post(o, g_in, a, aso, tsc, tsh, tso, wo, w123, wb2a, a_out, B: int, K
     use_mcast_w = ncores >= 5
     core_grid = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(gx - 1, gy - 1))])
 
-    def cb(idx, tiles, fp32=False):
-        dt = ttnn.float32 if fp32 else ttnn.bfloat16
-        ps = FP32_TB if fp32 else BF16_TB
+    w_dt = wo.dtype
+    assert w123.dtype == w_dt and wb2a.dtype == w_dt, (wo.dtype, w123.dtype, wb2a.dtype)
+    w_tb = BFP8_TB if w_dt == ttnn.bfloat8_b else BF16_TB
+    w_defs = [("W_TB", str(w_tb))] if w_tb != BF16_TB else []
+
+    def cb(idx, tiles, fp32=False, dtype=None):
+        dt = ttnn.float32 if fp32 else (dtype or ttnn.bfloat16)
+        ps = FP32_TB if dt == ttnn.float32 else (BFP8_TB if dt == ttnn.bfloat8_b else BF16_TB)
         fmt = ttnn.CBFormatDescriptor(buffer_index=idx, data_format=dt, page_size=ps)
         return ttnn.CBDescriptor(total_size=tiles * ps, core_ranges=core_grid, format_descriptors=[fmt])
 
     cbs = [
-        cb(0, kt * kt),
-        cb(1, kt * (4 if two_prod else 6) * kt),
-        cb(2, 2 * kt * kt),
+        cb(0, kt * kt, dtype=w_dt),
+        cb(1, kt * (4 if two_prod else 6) * kt, dtype=w_dt),
+        cb(2, 2 * kt * kt, dtype=w_dt),
         cb(3, 2 * kt),
         cb(4, 2 * kt),
         cb(5, 2 * kt),
@@ -245,6 +258,7 @@ def _build_post(o, g_in, a, aso, tsc, tsh, tso, wo, w123, wb2a, a_out, B: int, K
         compile_time_args=[kt, scaler, eps, int(use_mcast_wo), cond_rows]
         + acc(o) + acc(g_in) + acc(a) + acc(aso) + acc(tsc) + acc(tsh) + acc(tso) + acc(wo),
         runtime_args=rd, common_runtime_args=[0] * 8 + mc_wo,
+        defines=w_defs,
         config=ttnn.ReaderConfigDescriptor(),
     )
     p_defs = [("TWO_PROD", "1")] if two_prod else []
@@ -257,7 +271,7 @@ def _build_post(o, g_in, a, aso, tsc, tsh, tso, wo, w123, wb2a, a_out, B: int, K
     writer = ttnn.KernelDescriptor(
         kernel_source=str(KERNEL_DIR / "post_trans_writer.cpp"), source_type=src, core_ranges=core_grid,
         compile_time_args=[kt, int(use_mcast_w)] + acc(a_out) + acc(w123) + acc(wb2a),
-        runtime_args=wr, common_runtime_args=[0, 0, 0] + mc_w, defines=p_defs,
+        runtime_args=wr, common_runtime_args=[0, 0, 0] + mc_w, defines=p_defs + w_defs,
         config=ttnn.WriterConfigDescriptor(),
     )
     return {"kernels": [reader, compute, writer], "cbs": cbs, "sems": sems, "mc_wo": mc_wo, "mc_w": mc_w}
@@ -274,7 +288,7 @@ def post_sdpa_trans(o, g_in, a, aso, tsc, tsh, tso, wo, w123, wb2a, B: int, K: i
            if compute_kernel_config is not None else ttnn.MathFidelity.HiFi4)
     from .tenstorrent import device_generation
     g = dev.compute_with_storage_grid_size()
-    key = (device_generation(), B, K, D, cond_rows, bool(two_prod), str(fid), _mem_tag(o), _mem_tag(g_in), _mem_tag(a), _mem_tag(a_out), g.x, g.y)
+    key = (device_generation(), B, K, D, cond_rows, bool(two_prod), str(fid), str(wo.dtype), _mem_tag(o), _mem_tag(g_in), _mem_tag(a), _mem_tag(a_out), g.x, g.y)
     e = _CACHE_POST.get(key)
     if e is None:
         e = _CACHE_POST[key] = _build_post(o, g_in, a, aso, tsc, tsh, tso, wo, w123, wb2a, a_out, B, K, D, cond_rows, fid, two_prod=bool(two_prod))
