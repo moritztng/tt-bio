@@ -182,9 +182,11 @@ try:
         for k, v in DEFS.items():
             setattr(TT, k, cfg.get(k, v))
         TT.T2_ABL = abl
+        lev = WH_NORMAL_LEVERS - ({"t2_retile_batch"} if cfg.get("T2_RETILE_BATCH", 1) == 0 else set())
         try:
-            r = TT.fused_tail_ln(xo, gamma, beta, w_nogb, g, z, ckc, grid,
-                                 stream16=True, xcm=xcm_t, no_gb=True)
+            with T.lever_scope(lev):
+                r = TT.fused_tail_ln(xo, gamma, beta, w_nogb, g, z, ckc, grid,
+                                     stream16=True, xcm=xcm_t, no_gb=True)
             if r is None:
                 return None
             return r

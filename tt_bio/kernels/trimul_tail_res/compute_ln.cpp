@@ -124,6 +124,9 @@ static_assert(!GATE && !FOLD && !EXTRA && !RNE && SIGPOLY, "T2_PSIG is the plain
 #else
 constexpr bool PSIG = false;
 #endif
+#ifndef T2STATS
+#define T2STATS 0
+#endif
 #if defined(T2_XC_P_ALIAS) && T2_XC_P_ALIAS
 static_assert(PSIG && !GATE && !FOLD && !MOVED && !EXTRA && !T2STATS && T2_LN_NO_GB,
               "T2_XC_P_ALIAS requires plain PSIG + T2_LN_NO_GB");
@@ -136,9 +139,6 @@ static_assert(false, "T2_XC_P_ALIAS requires T2_RT_ALIAS");
 #ifndef T2_XC_WRAP_PAD
 #define T2_XC_WRAP_PAD 0
 #endif
-#endif
-#ifndef T2STATS
-#define T2STATS 0
 #endif
 #ifdef T2_LN_BATCH
 constexpr bool LN_BATCH = true;
