@@ -870,8 +870,14 @@ class OF3DiffusionTransformer(Module):
             sc_w, sc_b, sb_w, g_w, g_b = self.hoist
             lin = self._wide_lin
             blk = self.blocks[0]
-            sig_cons = (not blk._wormhole and _T.lever("dit_sig_cons")
-                        and _T.lever("dit_gres_96") and _T.lever("dit_fc12g_b2a_96"))
+            sig_cons = (
+                _T.lever("dit_sig_cons")
+                and (
+                    (_T.lever("dit_gres_64") and _T.lever("dit_fc12g_b2a_64"))
+                    if blk._wormhole
+                    else (_T.lever("dit_gres_96") and _T.lever("dit_fc12g_b2a_96"))
+                )
+            )
             b8_adaln = (not blk._wormhole and _T.lever("adaln_at")
                         and os.environ.get("TT_BIO_OF3_ADALN_B8OUT") == "1")
             b8_dt = ttnn.bfloat8_b if b8_adaln else None

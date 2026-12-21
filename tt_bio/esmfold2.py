@@ -3461,8 +3461,9 @@ class StructureHead(TorchWrapper):
             from . import sparse_bmm as _sbmm
             sp_buf, scatter_kspan = _sbmm.window_starts_from_tok_idx(
                 torch.cat(ti_raw_l, dim=0), torch.cat(rm_pad_l, dim=0), L, Na)
-        use_edm_dev = bool(lever("ef2_edm_device") and not is_wormhole() and _DUMP is None and trace_region_size() > 0)
-        use_persist = bool(lever("ef2_persist_trace") and not is_wormhole() and B * L * L <= 8 * 512 * 512 and trace_region_size() > 0)
+        _wh_ef2_tr = os.environ.get("TT_BIO_WH_EF2_TRACE", "0") == "1"
+        use_edm_dev = bool(lever("ef2_edm_device") and (not is_wormhole() or _wh_ef2_tr) and _DUMP is None and trace_region_size() > 0)
+        use_persist = bool(lever("ef2_persist_trace") and (not is_wormhole() or _wh_ef2_tr) and B * L * L <= 8 * 512 * 512 and trace_region_size() > 0)
         slot_key = (B, L, Na, need_km, bool(lever("ef2_step_rm")), int(scatter_kspan),
                     use_gather_emb, use_sparse_bmm, use_edm_dev)
         pers = getattr(self, "_persist", None)
