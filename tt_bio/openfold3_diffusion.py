@@ -149,7 +149,8 @@ class OF3DiffusionConditioning(Module):
         """
         import os as _os
         from .tenstorrent import is_wormhole
-        if _os.environ.get("TT_BIO_OF3_DC_PAIR_SPLIT", "0") != "1" or is_wormhole():
+        fuse_plp = _os.environ.get("TT_BIO_OF3_DC_PAIR_FUSE", "0") == "1"
+        if (not fuse_plp and _os.environ.get("TT_BIO_OF3_DC_PAIR_SPLIT", "0") != "1") or is_wormhole():
             return None
         if (
             zij_trunk.dtype != ttnn.bfloat16 or relpos.dtype != ttnn.bfloat16
@@ -158,6 +159,23 @@ class OF3DiffusionConditioning(Module):
             or int(self.ln_z.shape[-1]) != 267
         ):
             return None
+        if fuse_plp:
+            wgc_d = self.__dict__.get("_pair_wgc_288_cache")
+            if wgc_d is None:
+                lnw = ttnn.to_torch(self.ln_z).double().reshape(267)
+                wz = ttnn.to_torch(self.w_lin_z).double()
+                if wz.shape != (267, 128):
+                    return None
+                wg = lnw[:, None] * wz
+                wgc = torch.zeros(288, 128, dtype=torch.float32)
+                wgc[:267] = (wg - wg.mean(dim=0, keepdim=True)).float()
+                wgc_d = ttnn.from_torch(wgc, dtype=ttnn.bfloat16,
+                                        layout=ttnn.TILE_LAYOUT, device=self.device)
+                self._pair_wgc_288_cache = wgc_d
+            from .of3_cond_fuse import dc_pair_ln_proj_267
+            out = dc_pair_ln_proj_267(zij_trunk, relpos, wgc_d)
+            if out is not None:
+                return out
         cache = self.__dict__.get("_pair_split_cache")
         if cache is None:
             lnw = ttnn.to_torch(self.ln_z).double().reshape(267)
