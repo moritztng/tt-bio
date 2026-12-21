@@ -36,13 +36,15 @@ run_one() {  # tag spec batch batches seed mode(normal|fast) timeout_s
   rm -rf "$d"; mkdir -p "$d"
   chip_tag > "$d/chip"
   unset TT_BIO_LEVERS
-  local fflag=""
-  [ "$mode" = "fast" ] && fflag="--fast"
   say "RUN $tag chip=$CHIP mode=$mode batch=$batch batches=$batches seed=$seed"
+  local pycmd=(python)
+  if [ "$mode" = "fast" ]; then
+    pycmd=(python -c 'import os, runpy, sys; from tt_bio.tenstorrent import set_fast_mode; set_fast_mode(True); sys.argv = sys.argv[1:]; sys.path.insert(0, os.path.dirname(sys.argv[0])); runpy.run_path(sys.argv[0], run_name="__main__")')
+  fi
   TREE=$T bash "$R/run_cell.sh" "$CHIP" "$d/cell" "$tmo" -- \
     env TT_BIO_CACHE="$CACHE" BOLTZ_CACHE="$CACHE" HF_HOME="$CACHE/huggingface" \
     PYTHONPATH="$T:$T/perf" \
-    python "$T/perf/rfd4/wh_bmm_res/run_fair_with_cfg.py" $fflag \
+    "${pycmd[@]}" "$T/perf/rfd4/wh_bmm_res/run_fair_with_cfg.py" \
       --spec "$spec" --weights nvidia/RFD4-Proteina --part wh --shared-box \
       --max-foreign-cores 60 --batch "$batch" --batches "$batches" \
       --max-attempts "$batches" --seed "$seed" --out "$d"
