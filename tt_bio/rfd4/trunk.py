@@ -2001,10 +2001,15 @@ WH_TOKBLOCK_LEVERS = frozenset({"tok_out_mm_gres", "tok_adaln_node_norm", "tok_f
 #: p=0.967, CA RMSD median 5.13 A against a 28.38 A seed floor, 32/32 under; state/rfn/WH-TRANSITION.md). `pair_block_fast`
 #: (HiFi2 bf16, -1.116 s at b4, n=32 PASS) remains opt-in. Blackhole is graded separately.
 #: `WH_T1_LEVERS` is the T1 stack above (-0.362 s a design at 336 b4, n=32 grade PASS, state/rfn/WH-T1.md).
+#: `WH_T2_LEVERS` promotes the n=32-graded Wormhole `trimul_t2pk` stack (`t2_ln_nogb`, `t2_retile_batch`, `t2_sbw4`;
+#: `t2_lofi` stays opt-in because it loses to HiFi4). On Wormhole, all three are scoped to `bfloat8_b` residual `z`
+#: on RFD4's `(kt, nt) == (8, 12)` (`trimul_tail._t2_wh_z8_lever`) because `bf16 z` regressed +0.5688 ms under
+#: `t2_ln_nogb` (screen v2, `state/rfn/WH-T2.md`) and +0.3321 ms under `t2_retile_batch`+`t2_sbw4` (`bf16_guard_check`).
+WH_T2_LEVERS = frozenset({"t2_ln_nogb", "t2_retile_batch", "t2_sbw4"})
 WH_NORMAL_LEVERS = (NORMAL_LEVERS | {"trimul_t1_stats", "trimul_t1_fgmask", "trimul_t2_psig", "trimul_t1b8_near",
                                      "pair_block_lofi", "pair_block_lofi_h2", "trimul_t2pk", "trimul_ln_fused",
                                      "mask_at_mix_z8", "rfd4_pair_init"}
-                    | WH_TOKEN_LEVERS | WH_T1_LEVERS | WH_TOKBLOCK_LEVERS)
+                    | WH_TOKEN_LEVERS | WH_T1_LEVERS | WH_TOKBLOCK_LEVERS | WH_T2_LEVERS)
 WH_FAST_LEVERS = WH_NORMAL_LEVERS
 
 

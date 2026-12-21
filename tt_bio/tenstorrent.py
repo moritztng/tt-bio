@@ -13237,7 +13237,7 @@ class TriangleMultiplication(Module):
                                     copy=None if (not t2_stream or stream32 is x_in) else x_in,
                                     record=True,
                                     no_gb=bool(self._t2_zero_ln_b and (not t2_stream or stream32 is x_in)
-                                               and (lever("t2_ln_nogb") or _trimul_tail.T2_LN_NO_GB))) is None):
+                                               and _trimul_tail.t2_nogb_enabled(x_in))) is None):
                             # T2PK re-tiles the whole hidden where it lies; the move happens only if T2 declines.
                             t2m_pending = (x_chunk, c_done, back_mc, "pk")
                             c_done += int(x_chunk.shape[1])
@@ -13593,7 +13593,7 @@ class TriangleMultiplication(Module):
         if (stream32 is not None and g_out_fused is not None and not x_normed and not add_to_input
                 and self.p_out_bias is None and not ops.taping()):
             t2_nogb = bool(self._t2_zero_ln_b and stream32 is x_in
-                           and (lever("t2_ln_nogb") or _trimul_tail.T2_LN_NO_GB))
+                           and _trimul_tail.t2_nogb_enabled(x_in))
             t2_wp = self._t2_weight_nogb() if t2_nogb else self.out_p_weight
             fused = None
             for pk in ((True, False) if t2m_pk() else (False,)):
@@ -13627,7 +13627,7 @@ class TriangleMultiplication(Module):
             # sigmoid(x_norm_in @ Wg) itself. None (out of scope) leaves everything untouched
             # and the ops below run unchanged.
             t2_nogb = bool(not t2_gate and self._t2_zero_ln_b
-                           and (lever("t2_ln_nogb") or _trimul_tail.T2_LN_NO_GB))
+                           and _trimul_tail.t2_nogb_enabled(x_in))
             t2_wp = self._t2_weight_nogb() if t2_nogb else self.out_p_weight
             t2_args = (self.out_norm_weight, self.out_norm_bias, t2_wp,
                        x_norm_in if t2_gate else g_out_fused, x_in,

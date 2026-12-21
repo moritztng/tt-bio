@@ -22,6 +22,7 @@ def test_bh_t2_levers_opt_in_and_isolated():
         assert name not in R.FAST_LEVERS
         assert name not in R.BH_NORMAL_LEVERS
         assert name not in R.BH_FAST_LEVERS
+    for name in ("t2_lofi", "t2_pk_mb4", "t2_rt_alias", "t2_pk_in1"):
         assert name not in R.WH_NORMAL_LEVERS
         assert name not in R.WH_FAST_LEVERS
 
