@@ -64,8 +64,10 @@ def main():
     except _Stop:
         pass
     job_cfg = dict(captured["payload"]["config"])
+    W._ensure_local_artifacts(job_cfg)
     job_cfg["seed"] = a.seed
     job_cfg["write_coords"] = False
+    job_cfg["fast"] = a.fast
     state = W._WorkerState("tenstorrent")
     W.protenix_open(job_cfg)
     state.load_model(job_cfg)
@@ -122,13 +124,14 @@ def main():
 
     if a.sync_ops:
         for cls_obj, name, label in (
-            (T.TriangleMultiplicationOutgoing, "__call__", "tm_out"),
-            (T.TriangleMultiplicationIncoming, "__call__", "tm_in"),
+            (T.TriangleMultiplication, "__call__", "trimul"),
             (T.TriangleAttention, "__call__", "triatt"),
             (T.AttentionPairBias, "__call__", "apb"),
             (T.OuterProductMean, "__call__", "opm"),
-            (T.MSAPairWeightedAveraging, "__call__", "msa_pwa"),
+            (T.PairWeightedAveraging, "__call__", "pwa"),
             (T.Transition, "__call__", "transition"),
+            (T.AdaLN, "__call__", "adaln"),
+            (T.ConditionedTransitionBlock, "__call__", "ctb"),
             (trimul_tail, "t1_fused", "trimul_t1_fused"),
             (trimul_tail, "t1_fused_wstream", "trimul_t1_wstream"),
             (trimul_tail, "fused_tail_ln", "trimul_t2_ln"),
@@ -182,13 +185,18 @@ def main():
             {"key": k, "calls": bmm_n[k], "total_s": round(v / 1000.0, 3), "avg_ms": round(v / bmm_n[k], 3)}
             for k, v in sorted(bmm_ms.items(), key=lambda kv: -kv[1])
         ],
+        "trimul_t1_stats": list(getattr(trimul_tail, "T1_STATS", []) or []),
+        "trimul_t1_rejects": {f"{k[0]}|{k[1]}": v for k, v in (getattr(trimul_tail, "REJECTS", {}) or {}).items()},
         "trimul_t1_reach": list(getattr(trimul_tail, "T1_REACH", []) or []),
     }
     a.out.mkdir(parents=True, exist_ok=True)
     (a.out / "census.json").write_text(json.dumps(res, indent=2) + "\n")
     print("CENSUS_DONE " + json.dumps({
-        "model": a.model, "fast": a.fast, "cold_s": res["cold_s"], "warm_s": res["warm_s"]
+        "model": a.model, "fast": a.fast, "cold_s": res["cold_s"], "warm_s": res["warm_s"],
+        "t1_stats": res["trimul_t1_stats"],
     }), flush=True)
+    for k, v in sorted(res["trimul_t1_rejects"].items(), key=lambda kv: -kv[1])[:20]:
+        print("REJECT " + json.dumps({"key": k, "n": v}), flush=True)
     for row in res["stages"]:
         print("STAGE " + json.dumps(row), flush=True)
     for row in res["ops"][:20]:

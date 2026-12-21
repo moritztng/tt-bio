@@ -776,7 +776,9 @@ def hsplit_eligible(x, parts, ln) -> bool:
     # The single-chunk kernel's budget does not apply: each role holds one chunk, budgeted by `_hs_plan`.
     if kt != ct or not _form_ok(x, w12, w3, ln=ln[:2], resid=x):
         return False
-    from .tenstorrent import lever
+    from .tenstorrent import lever, unpack_to_dest_fp32_ok
+    if not unpack_to_dest_fp32_ok():
+        return False
     g = x.device().compute_with_storage_grid_size()
     return g.x * g.y >= len(parts) and _hs_plan(kt, h, ct, w12.dtype, lever("ws_hsplit_seed")) is not None
 
