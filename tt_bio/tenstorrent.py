@@ -3925,6 +3925,11 @@ def _sdpa32_chunks(dev, B: int, heads: int, n: int):
             r128, b128 = boxed(128)
             if r128 < best:
                 q_chunk, boxes = 128, b128
+                best = r128
+        if big == 256 and n % 64 == 0 and not is_wormhole() and os.environ.get("TT_BIO_SDPA32_Q64") == "1":
+            r64, b64 = boxed(64)
+            if r64 < best:
+                q_chunk, boxes = 64, b64
     return q_chunk, k_chunk, (g.x, g.y), boxes
 
 

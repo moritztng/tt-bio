@@ -301,9 +301,12 @@ class TemplateEmbedder(Module):
         t_stack = self.ps(t_embed, pair_mask, attn_mask, keep_mirrored=self.ps._mirrored_128)
         if slots is None:
             slots = list(range(int(t_stack.shape[0])))
-        u = t_stack[slots[0]:slots[0] + 1]
-        for t in slots[1:]:
-            u = ttnn.add(u, t_stack[t:t + 1])
-        u = ttnn.multiply(u, 1.0 / len(slots))
+        if len(set(slots)) == 1 and (len(slots) & (len(slots) - 1)) == 0:
+            u = t_stack[slots[0]:slots[0] + 1]
+        else:
+            u = t_stack[slots[0]:slots[0] + 1]
+            for t in slots[1:]:
+                u = ttnn.add(u, t_stack[t:t + 1])
+            u = ttnn.multiply(u, 1.0 / len(slots))
         u = ttnn.relu(u)
         return self._lin(u, self.w_lt)                      # [1, N, N, 128]

@@ -311,11 +311,19 @@ class _DiTBlock(Module):
             ttnn.deallocate(t)
         return out
 
-    def _fused_mask(self, z, mask_bias):
+    def _fused_mask(self, z, mask_bias, tok_ones=True):
         """`_sdpa32_mask` at the format `dit_mask16` / `dit_mask8` name (`sdpa32_mask_lowp`): the attention reads the
         [1, 16, N, N] mask in every block of every step (16 MB fp32 at 512 tokens), the rollout builds it once per
-        block. On a p150a the bf16 A/B was noise (< 0.1 s), so Blackhole keeps fp32 and its digest."""
-        return _T.sdpa32_mask_lowp(self._sdpa32_mask(z, mask_bias))
+        block. On a p150a the bf16 A/B was noise (< 0.1 s), so Blackhole keeps fp32 and its digest.
+        Guard `dit_mask8` when `not tok_ones` so partial-tile pad masks never share a bfp8 exponent block."""
+        m = self._sdpa32_mask(z, mask_bias)
+        if not tok_ones and _T.lever("dit_mask8"):
+            if m.dtype != ttnn.bfloat16:
+                mt = ttnn.typecast(m, ttnn.bfloat16)
+                ttnn.deallocate(m)
+                return mt
+            return m
+        return _T.sdpa32_mask_lowp(m)
 
     def _call_fused(self, a, s, z, mask_bias, tok_mask_col, cache, s_hat, tok_ones, hoist=()):
         """`__call__` under dit_fuse (`_sdpa32`): the same block in 23 ttnn calls, 17 with `hoist`,
@@ -325,7 +333,7 @@ class _DiTBlock(Module):
         out_mc = l1.get("memory_config")
         lin_ckc = self._lin_ckc("attn")
         lin = lambda *a, **k: self._lin(*a, **l1, **k)  # noqa: E731
-        bias = _cached(cache, (id(self), "pair_bias32"), lambda: self._fused_mask(z, mask_bias))
+        bias = _cached(cache, (id(self), "pair_bias32"), lambda: self._fused_mask(z, mask_bias, tok_ones=bool(tok_ones)))
         _qkvg_sig = os.environ.get("TT_BIO_OF3_QKVG_SIG") == "1"
         _adaln_qkvg = None
         if (not self._wormhole and tok_ones and hoist and len(hoist) > 3 and bool(hoist[3]) and _T.lever("dit_qkvg_104")
