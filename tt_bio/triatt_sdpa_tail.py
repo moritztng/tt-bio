@@ -328,7 +328,7 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
     use_streaming = use_v4
     wh = is_wormhole()
     out_t_b8 = bool(out_t) and (z_out.dtype == ttnn.bfloat8_b)
-    if out_t_b8 and (B % 16 != 0 or bool(Q_LOOP_GROUPS)):
+    if out_t_b8 and (B % 16 != 0 or (bool(Q_LOOP_GROUPS) and int(Q_LOOP_ORDER) == 1)):
         return None
     use_zt_split = bool(out_t) and (ZT_NCRISC_TILES > 0) and (not wh or wh_noc or WH_ZT_SPLIT) and (not out_t_b8 or bool(ZT_SPLIT_B8))
     zt_var_blk = bool(ZT_VAR_BLK) and bool(out_t) and (not out_t_b8 or bool(ZT_SPLIT_B8))
