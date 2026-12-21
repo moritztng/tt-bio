@@ -364,15 +364,19 @@ class OF3ConfidenceHead:
             pe = "pairformer_embedding."
             li = F.linear(si_input, self._g(pe + "linear_i.weight"))
             lj = F.linear(si_input, self._g(pe + "linear_j.weight"))
-            table = torch.cat([self._g(pe + "linear_distance.weight").t().float(),
-                               torch.zeros(1, _C_Z)])                             # row no_bin = no bin
-            hi = table.to(torch.bfloat16)
-            lo = (table - hi.float()).to(torch.bfloat16)
-            bf = lambda x: ttnn.from_torch(x.contiguous(), dtype=ttnn.bfloat16, device=self.dev,
-                                           layout=ttnn.ROW_MAJOR_LAYOUT)
+            tables_d = getattr(self, "_dist_tables_d", None)
+            if tables_d is None:
+                table = torch.cat([self._g(pe + "linear_distance.weight").t().float(),
+                                   torch.zeros(1, _C_Z)])                             # row no_bin = no bin
+                hi = table.to(torch.bfloat16)
+                lo = (table - hi.float()).to(torch.bfloat16)
+                bf = lambda x: ttnn.from_torch(x.contiguous(), dtype=ttnn.bfloat16, device=self.dev,
+                                               layout=ttnn.ROW_MAJOR_LAYOUT)
+                tables_d = (bf(hi), bf(lo))
+                self._dist_tables_d = tables_d
             shared["z_ij_d"] = (up(li.reshape(1, N, 1, _C_Z), layout=ttnn.TILE_LAYOUT),
                                 up(lj.reshape(1, 1, N, _C_Z), layout=ttnn.TILE_LAYOUT),
-                                (bf(hi), bf(lo)))
+                                tables_d)
         li_d, lj_d, tables_d = shared["z_ij_d"]
         z = ttnn.typecast(shared["zij_trunk_d"], f32)
         if not use_zij_trunk_embedding:

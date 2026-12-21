@@ -1239,9 +1239,9 @@ class OpenFold3(Module):
                                            defer_post=True)
                 post_futs.append(pool.submit(post_fn))
                 if "z_ij_d" in shared:
-                    li_d, lj_d, tables_d = shared["z_ij_d"]
-                    for t in (li_d, lj_d, *tables_d):
-                        ttnn.deallocate(t)
+                    li_d, lj_d, _tables_d = shared["z_ij_d"]
+                    ttnn.deallocate(li_d)
+                    ttnn.deallocate(lj_d)
             else:
                 post_futs.append(None)
             for t in (si_trunks[k], si_inputs[k], zij_trunks[k]):
