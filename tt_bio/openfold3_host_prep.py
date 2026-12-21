@@ -255,6 +255,8 @@ def _lin(x: torch.Tensor, w: dict, name: str) -> torch.Tensor:
 # `linear_q.0.weight` run where a cotangent can reach them -- which is what `HOST_APPLIED`
 # names in `perf/of3t_readable_mass/READABLE_MASS.json`.
 DEVICE_REF_ATOM = "TT_BIO_OF3_DEVICE_REFATOM"
+COMPACT_APC = False
+DEV_LQ = False
 
 
 def ref_atom_single_inputs(features: dict, n_pad: int | None = None) -> list[torch.Tensor]:
@@ -914,7 +916,7 @@ def exec_input_atom_encoder_many(dev, compute_kernel_config, sd: dict, preppeds:
               mb_B, NP, NP, nb, kidx_host=kidx_host)
     n_tok0 = int(auxs[0]["atom_to_token_mean"].shape[0])
     use_dev_lq = (
-        env_flag("TT_BIO_OF3_DEV_LQ", False)
+        env_flag("TT_BIO_OF3_DEV_LQ", DEV_LQ)
         and all(int(a["atom_to_token_mean"].shape[0]) == n_tok0 for a in auxs[1:])
         and n_tok0 % 32 == 0 and NP % 32 == 0
     )

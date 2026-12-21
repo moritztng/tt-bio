@@ -89,6 +89,7 @@ _DEVICE_HEAD_WEIGHTS = (
 # what inference gates against; "device" is the differentiable one. Training
 # does not read this -- it calls forward_device directly.
 _S_PATH_DEFAULT = "host"
+PACK_D2H = False
 
 
 class OF3ConfidenceHead:
@@ -610,7 +611,7 @@ class OF3ConfidenceHead:
             import os as _os
             proj = {}
             _slice_d2h = _os.environ.get("TT_BIO_CONF_SLICE_D2H") == "1"
-            _pack_d2h = _os.environ.get("TT_BIO_CONF_PACK_D2H") == "1"
+            _pack_d2h = (_os.environ["TT_BIO_CONF_PACK_D2H"] == "1" if "TT_BIO_CONF_PACK_D2H" in _os.environ else PACK_D2H)
             if _pack_d2h:
                 from . import pack_cols as _pc
                 packed_d = {}

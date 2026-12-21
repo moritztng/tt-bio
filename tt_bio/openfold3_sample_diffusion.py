@@ -42,6 +42,8 @@ import ttnn
 
 from .envflags import env_flag
 from . import tenstorrent as _T
+
+COMPACT_MEAN = False
 from .tenstorrent import _dtype, dram_peak, pad_dim, trace_region_size
 from .openfold3_diffusion import OF3DiffusionConditioning
 from .openfold3_diffusion_module import OF3DiffusionModule
@@ -729,7 +731,7 @@ class OF3SampleDiffusion:
         sp_buf_host = None
         sp_kspan = 0
         mean_upload = mean_stacked
-        _compact_mean = (os.environ.get("TT_BIO_OF3_COMPACT_MEAN") == "1"
+        _compact_mean = ((os.environ["TT_BIO_OF3_COMPACT_MEAN"] == "1" if "TT_BIO_OF3_COMPACT_MEAN" in os.environ else COMPACT_MEAN)
                          or os.environ.get("TT_BIO_OF3_SKIP_DENSE_MEAN") == "1")
         if use_sparse:
             from . import sparse_bmm as _sbmm
