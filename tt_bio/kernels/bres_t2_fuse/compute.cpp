@@ -383,19 +383,19 @@ void kernel_main() {
                 const uint32_t nm = MB - m0 < 4 ? MB - m0 : 4;
                 tile_regs_acquire();
                 mul_tiles_init(CB_XC, CB_XC);
-                MATH((llk_math_eltwise_binary_init_with_operands<ELWMUL, BroadcastType::NONE, MathFidelity::LoFi>(CB_XC, CB_XC, false)));
+                MATH((llk_math_eltwise_binary_init_with_operands<ELWMUL, BroadcastType::NONE, MathFidelity::HiFi4>(CB_XC, CB_XC, false)));
                 for (uint32_t j = 0; j < nm; ++j) {
                     const uint32_t idx = (m0 + j) * KT_C;
-                    MATH((llk_math_eltwise_binary<ELWMUL, BroadcastType::NONE, DST_ACCUM_MODE, MathFidelity::LoFi, EltwiseBinaryReuseDestType::NONE>(
+                    MATH((llk_math_eltwise_binary<ELWMUL, BroadcastType::NONE, DST_ACCUM_MODE, MathFidelity::HiFi4, EltwiseBinaryReuseDestType::NONE>(
                         CB_XC, CB_XC, j, true)));
                     UNPACK((llk_unpack_AB<BroadcastType::NONE>(CB_XC, CB_XC, idx, idx)));
                 }
                 if constexpr (KT_C > 1) {
-                    MATH((llk_math_eltwise_binary_init_with_operands<ELWMUL, BroadcastType::NONE, MathFidelity::LoFi>(CB_XC, CB_XC, true)));
+                    MATH((llk_math_eltwise_binary_init_with_operands<ELWMUL, BroadcastType::NONE, MathFidelity::HiFi4>(CB_XC, CB_XC, true)));
                     for (uint32_t j = 0; j < nm; ++j) {
                         const uint32_t base = (m0 + j) * KT_C;
                         for (uint32_t i = 1; i < KT_C; ++i) {
-                            MATH((llk_math_eltwise_binary<ELWMUL, BroadcastType::NONE, DST_ACCUM_MODE, MathFidelity::LoFi, EltwiseBinaryReuseDestType::NONE>(
+                            MATH((llk_math_eltwise_binary<ELWMUL, BroadcastType::NONE, DST_ACCUM_MODE, MathFidelity::HiFi4, EltwiseBinaryReuseDestType::NONE>(
                                 CB_XC, CB_XC, j, true)));
                             UNPACK((llk_unpack_AB<BroadcastType::NONE>(CB_XC, CB_XC, base + i, base + i)));
                         }

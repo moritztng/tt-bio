@@ -577,7 +577,15 @@ def fused_bres_t2(
     scaler, eps_t = consts
 
     sbw = 4 if (nt_z % 4 == 0) else (2 if (nt_z % 2 == 0) else 1)
-    key = (dev.id(), batch, st, kt_c, nt_z, mb, bc, bool(transpose_a), bool(transpose_b), gx, gy, sbw, persist_w)
+    fid_name = os.environ.get("BRES_T2_FID", "hifi2").lower()
+    fid_map = {
+        "lofi": ttnn.MathFidelity.LoFi,
+        "hifi2": ttnn.MathFidelity.HiFi2,
+        "hifi3": ttnn.MathFidelity.HiFi3,
+        "hifi4": ttnn.MathFidelity.HiFi4,
+    }
+    math_fid = fid_map.get(fid_name, ttnn.MathFidelity.HiFi2)
+    key = (dev.id(), batch, st, kt_c, nt_z, mb, bc, bool(transpose_a), bool(transpose_b), gx, gy, sbw, persist_w, fid_name)
     entry = _CACHE.get(key)
     if entry is None:
         kdir = _kernel_dir()
@@ -731,7 +739,7 @@ def fused_bres_t2(
             runtime_args=rt_desc,
             common_runtime_args=[],
             config=ttnn.ComputeConfigDescriptor(
-                math_fidelity=ttnn.MathFidelity.LoFi,
+                math_fidelity=math_fid,
                 fp32_dest_acc_en=True,
                 math_approx_mode=False,
             ),
