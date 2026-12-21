@@ -850,7 +850,7 @@ BH_FAST_BXF2X = frozenset({
     "opm_prologue", "opm_fused_chunked",
     "trimul_t1b8", "trimul_t1b8_near", "trimul_t1b8_il16",
     "trimul_tail_hifi2", "trimul_t1_fgate", "trimul_t1_gwrp4",
-    "relp_gather", "dit_gres_96",
+    "relp_gather", "dit_gres_96", "dit_fc12g_b2a_96",
     "trimul_ln_fused", "trimul_bres_lofi", "trimul_t1_lofi", "dit_ew_f32",
 })
 BH_FAST_LEVERS = (((WH_FAST_LEVERS - WH_X8 - WH_FAST_S2 - WH_PVD_F) | WS_FAST
