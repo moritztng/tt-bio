@@ -11166,6 +11166,9 @@ def _lofi_ckc(c):
     return h[1]
 
 
+DIT_LOFI_CLASSES = None
+
+
 class Module:
     # Set on the bf16 token DiT's modules (`DiffusionTransformer.mark_hifi2_site`): under dit_hifi2 their
     # compute config reads at HiFi2, decided per access so a lever set chosen after construction applies.
@@ -11184,8 +11187,12 @@ class Module:
     def compute_kernel_config(self):
         c = self._ckc
         if self._hifi2_site and c is not None:
+            _cls_mask = DIT_LOFI_CLASSES
             if lever("dit_lofi") or (
-                lever("dit_adaln_lofi")
+                _cls_mask is not None and type(self).__name__ in _cls_mask
+            ) or (
+                _cls_mask is None
+                and lever("dit_adaln_lofi")
                 and type(self).__name__ in ("AdaLN", "DiffusionTransformerLayer")
             ):
                 return _lofi_ckc(c)
