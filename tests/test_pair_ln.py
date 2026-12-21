@@ -47,8 +47,10 @@ def test_cb_bytes_within_blackhole_l1():
     assert PL._cb_bytes(4, 1, 4, 16, 4, 4) < 450_000
 
 
-def test_pair_ln_declines_on_wormhole(monkeypatch):
+def test_pair_ln_declines_when_taping(monkeypatch):
+    from tt_bio import ops
     monkeypatch.setattr(T, "is_wormhole", lambda: True)
+    monkeypatch.setattr(ops, "taping", lambda: True)
     assert PL.pair_ln(None, None, None, (8, 9)) is None
     assert PL.pair_ln_proj_hm(None, None, None, None, None, (8, 9)) is None
 
