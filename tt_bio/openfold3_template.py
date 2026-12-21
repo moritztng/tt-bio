@@ -177,15 +177,16 @@ class TemplatePairFeatureEmbedder(Module):
             y = self._lin(x, w)
             if torch.is_tensor(v):
                 ttnn.deallocate(x)
-            if a is None and torch.is_tensor(v) and list(v.shape[:-1]) != full:
-                # The first term is a broadcast row: start from zeros of the full shape (0 + y = y).
-                a = ttnn.zeros(full + [int(y.shape[-1])], dtype=y.dtype, layout=ttnn.TILE_LAYOUT,
-                               device=self.device)
             a = y if a is None else ttnn.add(a, y)
         if a is None:
             # Every feature was zero, so is `a`; project one to get its shape and dtype.
             a = self._lin(ttnn.from_torch(feat["distogram"].float(), layout=ttnn.TILE_LAYOUT,
                                           device=self.device, dtype=ttnn.bfloat16), self.w_dgram)
+        elif [int(d) for d in tuple(a.shape)[:-1]] != full:
+            # Only broadcast row/col terms contributed and did not expand to full pair shape.
+            z0 = ttnn.zeros(full + [int(a.shape[-1])], dtype=a.dtype, layout=ttnn.TILE_LAYOUT,
+                            device=self.device)
+            a = ttnn.add(z0, a)
         return a
 
     def __call__(self, feat, z, a=None):
