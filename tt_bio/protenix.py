@@ -2927,7 +2927,7 @@ class DiffusionModule(_KeyedWeights):
                 else:
                     # fc12g_b2a_8x8 requires mul_fpu=True on WH (FP32 DST + FPU ELWMUL) and bfp8 weights for m_chunks>1.
                     w2_8 = self._dit_w2_8(Cc, ttnn.bfloat8_b)
-                    fused_fc12 = dit_mcast.fc12g_b2a_8x8(
+                    fused_fc12 = dit_mcast.fc12g_b2a_8x8_2b(
                         an2, w2_8, w_b_fc, tuple(_gw), ao, fc_ckc,
                         memory_config=ttnn.DRAM_MEMORY_CONFIG,
                         exact_partials=not _T.lever("dit_fc12g_f32"),

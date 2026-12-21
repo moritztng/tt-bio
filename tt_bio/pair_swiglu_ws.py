@@ -432,7 +432,7 @@ def pair_swiglu(x, w12, w3, fidelity=ttnn.MathFidelity.HiFi4, defines=(), silu_p
     wh = is_wormhole()
     ws_opt = WS_OPT and not wh
     if silu_poly == 3:
-        # WH B0 uses ADDR_MOD_3 + set_addr_mod_base()/clear_addr_mod_base() + SFPNOP guards in sigmoid_poly.hpp.
+        # WH B0 uses ADDR_MOD_3 + set_addr_mod_base()/clear_addr_mod_base() in sigmoid_poly.hpp.
         defines = tuple(defines) + (("WS_SILU_LUT2", "1"),)
     if pack_silu and silu_poly in (1, 2, 3):
         defines = tuple(defines) + (("WS_PACK_SILU", "1"),)
@@ -783,9 +783,7 @@ def hsplit_eligible(x, parts, ln) -> bool:
     # The single-chunk kernel's budget does not apply: each role holds one chunk, budgeted by `_hs_plan`.
     if kt != ct or not _form_ok(x, w12, w3, ln=ln[:2], resid=x):
         return False
-    from .tenstorrent import lever, unpack_to_dest_fp32_ok
-    if not unpack_to_dest_fp32_ok():
-        return False
+    from .tenstorrent import lever
     g = x.device().compute_with_storage_grid_size()
     return g.x * g.y >= len(parts) and _hs_plan(kt, h, ct, w12.dtype, lever("ws_hsplit_seed")) is not None
 

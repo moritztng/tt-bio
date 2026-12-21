@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
-// TRISC: 8x8 (64-core) Wormhole fp32-dest 2x3 matmul_block (as two 1x3 rows) with K_block L1 partial accumulation
-// + fused gated residual (optional MM_GRES_SIG). Half-sync fp32 safe (max 3 DST tiles live).
+// TRISC: 8x8 (64-core) Wormhole/Blackhole fp32-dest 2xCW matmul_block (2 subblocks of 1xCW so half-sync fp32 Dest
+// holds up to CW=4 tiles/subblock) with K_block=KB L1 partial accumulation + fused gated residual.
+// Bit-exact with mm_gres (2, 4, 3, 1, 3) when CW=3, KB=4. Optional MM_GRES_SIG computes sigmoid during blk-0 DRAM read.
 #include <cstdint>
 #include "api/compute/matmul.h"
 #include "api/compute/eltwise_binary.h"
@@ -19,6 +20,7 @@ void kernel_main() {
     constexpr uint32_t KB = get_compile_time_arg_val(0);
     constexpr uint32_t NB = get_compile_time_arg_val(1);
     constexpr uint32_t M_CHUNKS = get_compile_time_arg_val(2);
+    constexpr uint32_t CW = get_compile_time_arg_val(3);
 
     constexpr uint32_t cb_in0 = tt::CBIndex::c_0;
     constexpr uint32_t cb_in1 = tt::CBIndex::c_1;
@@ -27,11 +29,11 @@ void kernel_main() {
     constexpr uint32_t cb_out = tt::CBIndex::c_4;
     constexpr uint32_t cb_f32 = tt::CBIndex::c_5;
     constexpr uint32_t cb_sig = tt::CBIndex::c_6;
-    constexpr uint32_t in0_blk = 2 * KB;
-    constexpr uint32_t in1_blk = 3 * KB;
+    constexpr uint32_t in0_blk_tiles = 2 * KB;
+    constexpr uint32_t in1_blk_tiles = CW * KB;
+    constexpr uint32_t out_tiles = 2 * CW;
 
-    // ct_dim = 3, rt_dim = 1 (one row of 3 N-tiles per tile_regs_acquire -> fits half-sync fp32 DST[0..2])
-    mm_block_init(cb_in0, cb_in1, cb_f32, false, 3, 1, KB);
+    mm_block_init(cb_in0, cb_in1, cb_f32, false, CW, 1, KB);
 #ifdef MM_GRES_SIG
 #ifdef MM_GRES_SIG_BF16
     MATH((llk_math_eltwise_unary_sfpu_sigmoid_init<false>()));
@@ -42,58 +44,59 @@ void kernel_main() {
 
     for (uint32_t mc = 0; mc < M_CHUNKS; ++mc) {
 #ifdef MM_GRES_SIG
-        cb_wait_front(cb_gate, 6);
+        // Compute sigmoid on preloaded 2xCW gate tiles in two 1xCW Dest batches while block-0 DRAM weights arrive.
+        cb_wait_front(cb_gate, out_tiles);
+        cb_reserve_back(cb_sig, out_tiles);
         reconfig_data_format_srca(cb_gate);
         pack_reconfig_data_format(cb_sig);
         copy_tile_to_dst_init_short(cb_gate);
         for (uint32_t h = 0; h < 2; ++h) {
-            const uint32_t base = h * 3;
-            cb_reserve_back(cb_sig, 3);
+            const uint32_t base = h * CW;
             tile_regs_acquire();
-            for (uint32_t i = 0; i < 3; ++i) copy_tile(cb_gate, base + i, i);
+            for (uint32_t c = 0; c < CW; ++c) copy_tile(cb_gate, base + c, c);
 #ifdef MM_GRES_SIG_BF16
-            for (uint32_t i = 0; i < 3; ++i)
-                MATH((llk_math_eltwise_unary_sfpu_sigmoid<false, false>(i, VectorMode::RC)));
+            for (uint32_t c = 0; c < CW; ++c)
+                MATH((llk_math_eltwise_unary_sfpu_sigmoid<false, false>(c, VectorMode::RC)));
 #else
-            for (uint32_t i = 0; i < 3; ++i) dit_ew_f32_tile<0, 0, 2>(i);
+            for (uint32_t c = 0; c < CW; ++c) dit_ew_f32_tile<0, 0, 2>(c);
 #endif
             tile_regs_commit();
             tile_regs_wait();
-            pack_tile_block(0, cb_sig, 3);
+            for (uint32_t c = 0; c < CW; ++c) pack_tile<true>(c, cb_sig, base + c);
             tile_regs_release();
-            cb_push_back(cb_sig, 3);
         }
-        cb_pop_front(cb_gate, 6);
+        cb_pop_front(cb_gate, out_tiles);
+        cb_push_back(cb_sig, out_tiles);
 #endif
         reconfig_data_format(cb_in1, cb_in0);
         pack_reconfig_data_format(cb_f32);
-        mm_block_init_short(cb_in0, cb_in1, false, 3, 1, KB);
+        mm_block_init_short(cb_in0, cb_in1, false, CW, 1, KB);
 
-        cb_reserve_back(cb_f32, 6);
+        cb_reserve_back(cb_f32, out_tiles);
         for (uint32_t b = 0; b < NB; ++b) {
-            cb_wait_front(cb_in0, in0_blk);
-            cb_wait_front(cb_in1, in1_blk);
+            cb_wait_front(cb_in0, in0_blk_tiles);
+            cb_wait_front(cb_in1, in1_blk_tiles);
             for (uint32_t h = 0; h < 2; ++h) {
                 const uint32_t a_off = h * KB;
-                const uint32_t o_off = h * 3;
+                const uint32_t o_off = h * CW;
                 tile_regs_acquire();
                 for (uint32_t k = 0; k < KB; ++k) {
-                    matmul_block(cb_in0, cb_in1, a_off + k, k * 3, 0, false, 3, 1, KB);
+                    matmul_block(cb_in0, cb_in1, a_off + k, k * CW, 0, false, CW, 1, KB);
                 }
                 tile_regs_commit();
                 tile_regs_wait();
-                for (uint32_t i = 0; i < 3; ++i) {
-                    pack_tile<true>(i, cb_f32, o_off + i);
+                for (uint32_t c = 0; c < CW; ++c) {
+                    pack_tile<true>(c, cb_f32, o_off + c);
                 }
                 tile_regs_release();
             }
-            cb_pop_front(cb_in0, in0_blk);
-            cb_pop_front(cb_in1, in1_blk);
+            cb_pop_front(cb_in0, in0_blk_tiles);
+            cb_pop_front(cb_in1, in1_blk_tiles);
             if (b == 0 && NB > 1) {
                 PACK((llk_pack_reconfig_l1_acc(1)));
             }
         }
-        cb_push_back(cb_f32, 6);
+        cb_push_back(cb_f32, out_tiles);
         if (NB > 1) {
             PACK((llk_pack_reconfig_l1_acc(0)));
         }
@@ -103,34 +106,37 @@ void kernel_main() {
 #else
         constexpr uint32_t g_cb = cb_gate;
 #endif
-        cb_wait_front(cb_f32, 6);
-        cb_wait_front(g_cb, 6);
-        cb_wait_front(cb_resid, 6);
+        cb_wait_front(cb_f32, out_tiles);
+        cb_wait_front(g_cb, out_tiles);
+        cb_wait_front(cb_resid, out_tiles);
+        cb_reserve_back(cb_out, out_tiles);
         pack_reconfig_data_format(cb_out);
 
         for (uint32_t h = 0; h < 2; ++h) {
-            const uint32_t base = h * 3;
+            const uint32_t base = h * CW;
             reconfig_data_format(cb_f32, g_cb);
             mul_tiles_init(cb_f32, g_cb);
             tile_regs_acquire();
-            for (uint32_t i = 0; i < 3; ++i) {
-                mul_tiles(cb_f32, g_cb, base + i, base + i, i);
+            for (uint32_t c = 0; c < CW; ++c) {
+                mul_tiles(cb_f32, g_cb, base + c, base + c, c);
             }
+
             binary_dest_reuse_tiles_init<EltwiseBinaryType::ELWADD, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_resid);
             reconfig_data_format_srcb(cb_resid);
-            for (uint32_t i = 0; i < 3; ++i) {
-                binary_dest_reuse_tiles<EltwiseBinaryType::ELWADD, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(
-                    cb_resid, base + i, i);
+            for (uint32_t c = 0; c < CW; ++c) {
+                binary_dest_reuse_tiles<EltwiseBinaryType::ELWADD, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_resid, base + c, c);
             }
+
             tile_regs_commit();
-            cb_reserve_back(cb_out, 3);
             tile_regs_wait();
-            pack_tile_block(0, cb_out, 3);
+            for (uint32_t c = 0; c < CW; ++c) {
+                pack_tile<true>(c, cb_out, base + c);
+            }
             tile_regs_release();
-            cb_push_back(cb_out, 3);
         }
-        cb_pop_front(cb_f32, 6);
-        cb_pop_front(g_cb, 6);
-        cb_pop_front(cb_resid, 6);
+        cb_pop_front(cb_f32, out_tiles);
+        cb_pop_front(g_cb, out_tiles);
+        cb_pop_front(cb_resid, out_tiles);
+        cb_push_back(cb_out, out_tiles);
     }
 }

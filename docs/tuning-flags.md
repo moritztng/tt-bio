@@ -1399,28 +1399,30 @@ digest `0588c71ed565`, and 512 b16 l2 runs at 0.07639 designs/s (207.896 s, AICL
 and bond checks (`512 b4` `rg_delta` -0.0719 A). `pair_block_lofi_h2` lives in `TRAIN_DROPS`, so R4T training is
 unchanged.
 
-Opt-in for RFD4 on Blackhole (off by default, not in any default lever set, in `UNGRADED_LEVERS` and `TRAIN_DROPS`):
-`TT_BIO_LEVERS=+tok_mmgate_lofi_b8,+tok_mmgres_bh_opt,+tok_qkvg_bh_opt,+tok_adaln_b8` switches the Blackhole token-track
+Default on for RFD4 on Blackhole (normal and `--fast`, `BH_TOK_W8_LEVERS` in `BH_NORMAL_LEVERS` / `BH_FAST_LEVERS`,
+`62 -> 66` levers; in `UNGRADED_LEVERS` and `TRAIN_DROPS`, off `WH_*`, `NORMAL_LEVERS`, and `FAST_LEVERS`):
+`tok_mmgate_lofi_b8`, `tok_mmgres_bh_opt`, `tok_qkvg_bh_opt`, and `tok_adaln_b8` switch the Blackhole token-track
 W8 `HiFi2` matmuls to `LoFi` with `bfloat8_b` activations and outputs where L1-safe: `tok_mmgate_lofi_b8` runs `mm_gate`
 at `LoFi` with `fp32_dest_acc_en=True`, `rfd4_sfpu` (`RNE_BF16=false`), and `bfloat8_b` output (accepting `bfloat8_b`
-input); `tok_mmgres_bh_opt` accepts `bfloat8_b` input and selects `nb=3` `LoFi`/`f16` configs on `tr_bf16` and `attn`
-for `mt >= 256` (`TT_BIO_TOK_MMGRES_KEEPACC=1` keeps `HiFi2`/`fp32_dest`); `tok_qkvg_bh_opt` runs `qkvg` on
-`experimental.minimal_matmul` at `LoFi` with `bfloat8_b` output for `mt >= 256` (`TT_BIO_TOK_QKVG_BF16_OUT=1` keeps
-`bfloat16` output) and enables forward-only `bfloat8_b` input in `qkv_heads_fwd_raw` (`packed=True, cos=None`),
-`pair_bias_attn_fwd` (`q,k,v`), and `merge_heads_gate_fwd_raw` (`g`); `tok_adaln_b8` emits `bfloat8_b` from
-`rms_adaln_bcast_sep` when feeding `tok_mmgate_lofi_b8` or `tok_qkvg_bh_opt` (`mask is None`). On `qb2` card 2
-(`p300c-dev`), 3-pair alternating single-chip ABBA at `128 b128 l64` (`M=8192` per lane, `AICLK 1206-1231 MHz`
-median across all 6 legs) cuts warm `design_s` from 108.211 to 105.994 s/batch (-2.217 s, +2.05% raw, 1.0209x;
-@1350: 97.653 to 95.997 s, -1.655 s, +1.70%, 1.0172x), with deterministic digests across repeated legs per arm
-(`8847d45d9f0d` base, `ebcfa61584c7` cand) and `257/257` finite CIFs (`rg_delta` -0.0089 A, 0 bond outliers).
-At `256 b32 l16` (1 pair, `AICLK 1206/1212 MHz` median), warm `design_s` moves 101.361 to 100.170 s/batch
-(-1.191 s, +1.18% raw; @1350: 90.549 to 89.930 s, +0.68%; `65/65` finite CIFs, `rg_delta` +0.0096 A, 0 cand vs 1
-base bond outlier). Both binder grades pass: `grade128` `n=64` (`measure-s1010`, `129/129` finite CIFs, `64/64`
-unique per arm, whole Rg KS d=0.125 p=0.7078 delta -0.0050 A inside 0.6172 A floor, chain B Rg KS d=0.125
-p=0.7070 delta -0.0155 A, paired chain B CA RMSD median 0.0299 A vs 0.3291 A floor, 58/64 under) and `abba128`
-`n=128` (whole Rg KS d=0.1094 p=0.4329 delta -0.0059 A, chain B Rg KS d=0.1172 p=0.3440 delta -0.0136 A, bond/clash
-p=1.0, paired chain B CA RMSD median 0.065 A vs 11.673 A floor, 124/128 under). Wormhole, default lever sets, and
-R4T training are unchanged.
+input), with Stage 3 `M=8192` (`mt_core=26, nt_core=18, kt=24`) block spec `(4,12,6,4,1)`; `tok_mmgres_bh_opt` accepts
+`bfloat8_b` input and selects `nb=3` `LoFi`/`f16` configs on `tr_bf16` and `attn` for `mt >= 256` (Stage 3 `(8,24,3,2,3)`
+for `mt >= 256`, `x_b8`; `TT_BIO_TOK_MMGRES_KEEPACC=1` keeps `HiFi2`/`fp32_dest`); `tok_qkvg_bh_opt` runs `qkvg` on
+`experimental.minimal_matmul` at `LoFi` with `bfloat8_b` output for `mt >= 256` (Stage 3 `(24,4,10,4,2)` for `bfloat8_b`
+input; `TT_BIO_TOK_QKVG_BF16_OUT=1` keeps `bfloat16` output) and enables forward-only `bfloat8_b` input in
+`qkv_heads_fwd_raw` (`packed=True, cos=None`), `pair_bias_attn_fwd` (`q,k,v`), and `merge_heads_gate_fwd_raw` (`g`);
+`tok_adaln_b8` emits `bfloat8_b` from `rms_adaln_bcast_sep` when feeding `tok_mmgate_lofi_b8` or `tok_qkvg_bh_opt`
+(`mask is None`). Opt-out with `TT_BIO_LEVERS=-tok_mmgate_lofi_b8,-tok_mmgres_bh_opt,-tok_qkvg_bh_opt,-tok_adaln_b8`.
+On `qb2` card 2 (`p300c-dev`), pre-promotion 3-pair ABBA at `128 b128 l64` (`AICLK 1206-1231 MHz`) cut warm `design_s`
+from 108.211 to 105.994 s/batch (+2.05% raw; @1350: 97.653 to 95.997 s, +1.70%). Post-promotion verification on `qb2:2`
+(`897f9569ed`) confirms `128` off matches base digest `8847d45d9f0d`, `256 b32` matches `a12ca2307a16` (98.334 s,
+89.229 s @1350, `AICLK 1225 MHz`), `352 b4` normal vs `--fast` are bit-identical (`e3c685419507`, 23.750 vs 23.692 s,
+`AICLK 1231 MHz`), and `512 b4` default vs `-tok_*` is neutral-to-faster (48.265 to 48.191 s; @1350: 42.437 to
+42.158 s, +0.66%, `AICLK 1181-1187 MHz`), with all CIF checks finite and 0 bond outliers. Stage 3 `grade128` `n=64`
+binder grade passes (whole Rg KS d=0.1719 p=0.3081 delta -0.0085 A inside 0.6172 A floor; chain B Rg KS d=0.1563
+p=0.4220 delta -0.0209 A; bond/clash p=1.0; paired chain B CA RMSD median 0.0398 A, max 0.5361 A vs 0.3291 A floor,
+58/64 under). Note: single-pair `s128_default` with Stage 3 showed +2.30% raw / +1.26% @1350 on `c1ae46c13b` and was
+host-disk-contended on `897f9569ed` (`write_s` 18.357 s, 86 W, +0.34% raw / -0.63% @1350). Wormhole and R4T training
+are unchanged.
 
 Default on for RFD4 on Blackhole (normal and `--fast`, `BH_BRES_DRAM_LEVERS` in `BH_NORMAL_LEVERS` / `BH_FAST_LEVERS`,
 `61 -> 62` levers; in `UNGRADED_LEVERS` and `TRAIN_DROPS`, off `WH_*`, `NORMAL_LEVERS`, and `FAST_LEVERS`):
