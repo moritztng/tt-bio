@@ -254,7 +254,7 @@ ALWI void _silu_lut2_4tiles_pack_nostall_() {
 #ifndef ARCH_BLACKHOLE
     ckernel::math::set_addr_mod_base();
 #endif
-    TTI_STALLWAIT(p_stall::STALL_SFPU, SIG_PACK_STALL);
+    TTI_STALLWAIT(p_stall::STALL_SFPU, ckernel::sfpu::SIG_PACK_STALL);
 #pragma GCC unroll 0
     for (int face = 0; face < 16; ++face) {
         if constexpr (HALF_W1) {
