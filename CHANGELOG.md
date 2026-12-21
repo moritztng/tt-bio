@@ -195,15 +195,6 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
   non-finite coords). On Wormhole at 336 tokens batch 4 (1000 MHz, two-pair ABBA on top of `tok_mm_wide`),
   designs drop from 14.7955 to 14.6456 s/design (-0.1499 s/design, 1.0102x).
   ([details](docs/tuning-flags.md#tt_bio_levers)).
-- **An opt-in wider matmul block for RFD4's token track on Wormhole** (`TT_BIO_LEVERS=+tok_mm_wide`, off by
-  default). The combined q/k/v/gate projection and the first feed-forward matmul read their rows and columns
-  from DRAM per block, so a wider block moves 55 MB a call instead of 93 MB even though it leaves cores idle.
-  Four 336-token designs in the 352 bucket take 16.22 s each instead of 16.31 on one chip at 1000 MHz
-  (1.0055x). A single trunk call returns the same bits, a whole design does not: over 32 designs the designed
-  chain moves 1.59 A median against a 28.04 A seed-to-seed spread and the binder grade passes
-  ([details](docs/tuning-flags.md#tt_bio_levers)). Only a batch of four on Wormhole takes the block; Blackhole,
-  every other model and RFD4 training are unchanged.
-
 ### Changed
 - **RFD4-Proteina on Wormhole promotes `pair_block_lofi_h2` into default normal and `--fast` modes**
   (`rfd4.trunk.WH_NORMAL_LEVERS`, `WH_FAST_LEVERS`, 57 -> 58 levers). Runs the pair transition's fused LayerNorm and
@@ -286,12 +277,6 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
   and 512 b4 CIFs pass (`rg_delta` -0.1609 A, 0 outliers/non-finite). Training numerics are unchanged
   (`TRAIN_DROPS` and `not ops.taping()`). Wormhole defaults are unchanged.
   ([details](docs/tuning-flags.md#tt_bio_levers)).
-- **Boltz-2 is faster on Blackhole.** The MSA module's outer product mean no longer writes its full pair-sized
-  intermediate to DRAM, and the atom transformer runs each layer as 3 programs instead of 19 (`opm_fused`,
-  `atom_dit_fuse`, normal and `--fast`). A 512-token fold on a p150a takes 4.63 s instead of 4.79 at 1350 MHz.
-  Accuracy holds on the normal grade (CA-lDDT -0.0006, docking 24 of 44 both ways); results are not bit-identical
-  to the previous release. `TT_BIO_LEVERS=-opm_fused,-atom_dit_fuse` turns them off
-  ([details](docs/tuning-flags.md#tt_bio_levers)).
 - **Boltz-2 TriMul fuses `norm_in` and the T1 output gate on Blackhole** (`trimul_t1_fgate`, `trimul_t1_fgmask`,
   `trimul_ln_fused`, normal and `--fast`). Cuts 0.098 s per 512-token fold (4/4 quads, 8/8 pairs negative,
   balanced -0.0975 +- 0.0220 s at AICLK 1265/1271.5 MHz; module -157 ms/fold). Accuracy passes both 44-fold
@@ -311,6 +296,40 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
   Accuracy passes on the 44-fold cropped-512 normal grade (pose 0.509 A median vs 0.60 A bar and 2.144 A floor,
   CA-lDDT -0.0007, DockQ +0.0000, docking 24/44 both ways); non-512 shapes are unchanged.
   `TT_BIO_LEVERS=-dit_fc12g_fpu` turns it off ([details](docs/tuning-flags.md#tt_bio_levers)).
+- **Wormhole T1 pair-combined writer (`trimul_t1_wpair`) on by default for RFD4.** Promoted into `WH_T1_LEVERS`
+  (Wormhole normal and `--fast`; `TRAIN_DROPS` keeps R4T training unchanged).
+  Stages each face pair's mantissas in DRAM layout and issues 512 B mantissa + 32 B exponent writes once per pair
+  with a deferred flush, gated by the L1 budget (`bfp8` enabled, `bf16` falls back). At 336 tokens batch 4 on `.108`
+  (1000 MHz, same-chip ABBA) it saves 0.440 s a design (1.030x) with bit-identical digests across all 28 completed
+  designs; smoke-verified across `128 b8`, `256 b4`, `512 b1` normal and `336 b4 --fast` (`T1SPLIT=0`).
+  Blackhole and other models are unchanged ([details](docs/tuning-flags.md#tt_bio_levers)).
+- **RFD4 Blackhole landing (`trimul_tail` fused LN, `bmm_res` whole-channel, host-lane/device-heads, batched CIF
+  writer).** Restores the Blackhole fused tail LayerNorm arm (`(8, 12)`, `kt = 8`) alongside the `bmm_res`
+  whole-channel kernel and host-side batching helpers. On `qb1` (`p150a`, 1325-1343 MHz median, 1312-1331 min),
+  256-token `b32 l16` measures 0.29153 / 0.29102 designs/s (mean 0.29128, 2.950x packed B200) and 128-token `b64`
+  measures 1.03341 designs/s (2.708x, max 1.05099). The Blackhole token-track block table (`TT_BIO_TOK_MIN_MM_BH`)
+  stays opt-in (default off) after losing to the Wormhole table on both `qb1` and `qb2` at 256 `b32 l16`
+  ([details](docs/tuning-flags.md#tt_bio_tok_min_mm_bh)).
+
+## [0.62.0] - 2026-12-21
+
+### Added
+- **An opt-in wider matmul block for RFD4's token track on Wormhole** (`TT_BIO_LEVERS=+tok_mm_wide`, off by
+  default). The combined q/k/v/gate projection and the first feed-forward matmul read their rows and columns
+  from DRAM per block, so a wider block moves 55 MB a call instead of 93 MB even though it leaves cores idle.
+  Four 336-token designs in the 352 bucket take 16.22 s each instead of 16.31 on one chip at 1000 MHz
+  (1.0055x). A single trunk call returns the same bits, a whole design does not: over 32 designs the designed
+  chain moves 1.59 A median against a 28.04 A seed-to-seed spread and the binder grade passes
+  ([details](docs/tuning-flags.md#tt_bio_levers)). Only a batch of four on Wormhole takes the block; Blackhole,
+  every other model and RFD4 training are unchanged.
+
+### Changed
+- **Boltz-2 is faster on Blackhole.** The MSA module's outer product mean no longer writes its full pair-sized
+  intermediate to DRAM, and the atom transformer runs each layer as 3 programs instead of 19 (`opm_fused`,
+  `atom_dit_fuse`, normal and `--fast`). A 512-token fold on a p150a takes 4.63 s instead of 4.79 at 1350 MHz.
+  Accuracy holds on the normal grade (CA-lDDT -0.0006, docking 24 of 44 both ways); results are not bit-identical
+  to the previous release. `TT_BIO_LEVERS=-opm_fused,-atom_dit_fuse` turns them off
+  ([details](docs/tuning-flags.md#tt_bio_levers)).
 - **RFD4 designs are faster on Wormhole whenever the token count is padded to its bucket.** A padded call now
   carries the same block-fp8 pair stream an unpadded one already had (`mask_at_mix_z8`, which `--fast` already
   carried and normal now takes too). Four 336-token designs in the 352 bucket take 15.68 s each instead of 16.47
@@ -329,20 +348,6 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
   radius of gyration KS p is 0.999, clashes and bond outliers stay at zero, and the binder grade passes. The scale
   fold applies only to a checkpoint whose triangle LayerNorm bias is zero, as `nvidia/RFD4-Proteina`'s is.
   Blackhole and RFD4 training are unchanged ([details](docs/tuning-flags.md#tt_bio_levers)).
-- **Wormhole T1 pair-combined writer (`trimul_t1_wpair`) on by default for RFD4.** Promoted into `WH_T1_LEVERS`
-  (Wormhole normal and `--fast`; `TRAIN_DROPS` keeps R4T training unchanged).
-  Stages each face pair's mantissas in DRAM layout and issues 512 B mantissa + 32 B exponent writes once per pair
-  with a deferred flush, gated by the L1 budget (`bfp8` enabled, `bf16` falls back). At 336 tokens batch 4 on `.108`
-  (1000 MHz, same-chip ABBA) it saves 0.440 s a design (1.030x) with bit-identical digests across all 28 completed
-  designs; smoke-verified across `128 b8`, `256 b4`, `512 b1` normal and `336 b4 --fast` (`T1SPLIT=0`).
-  Blackhole and other models are unchanged ([details](docs/tuning-flags.md#tt_bio_levers)).
-- **RFD4 Blackhole landing (`trimul_tail` fused LN, `bmm_res` whole-channel, host-lane/device-heads, batched CIF
-  writer).** Restores the Blackhole fused tail LayerNorm arm (`(8, 12)`, `kt = 8`) alongside the `bmm_res`
-  whole-channel kernel and host-side batching helpers. On `qb1` (`p150a`, 1325-1343 MHz median, 1312-1331 min),
-  256-token `b32 l16` measures 0.29153 / 0.29102 designs/s (mean 0.29128, 2.950x packed B200) and 128-token `b64`
-  measures 1.03341 designs/s (2.708x, max 1.05099). The Blackhole token-track block table (`TT_BIO_TOK_MIN_MM_BH`)
-  stays opt-in (default off) after losing to the Wormhole table on both `qb1` and `qb2` at 256 `b32 l16`
-  ([details](docs/tuning-flags.md#tt_bio_tok_min_mm_bh)).
 
 ## [0.61.0] - 2026-12-19
 
