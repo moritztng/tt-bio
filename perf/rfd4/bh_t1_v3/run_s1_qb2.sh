@@ -35,7 +35,8 @@ cleanup() {
 trap cleanup EXIT
 
 cd "$TREE"
-flock -n "$LOCK" timeout -s INT -k 60 "$DUR" \
+WAIT_S="${4:-900}"
+flock -w "$WAIT_S" "$LOCK" timeout -s INT -k 60 "$DUR" \
     "$PY" "$TREE/perf/rfd4/bh_t1_v3/screen_bh_t1_v3.py" \
     --legs in,out \
     --shapes 512x4,256x32,128x128 \
