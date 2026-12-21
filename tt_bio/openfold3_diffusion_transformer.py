@@ -719,7 +719,9 @@ class OF3DiffusionTransformer(Module):
         # 2b + 1). The blocks read their columns in place (`addcmul_at`): 144 [N,384]x[384,768]
         # linears a step become 3, 0.48 s of a 512-token p150a fold's device time (cen68).
         self.hoist = None
-        if self.blocks[0].fuse and self._act_dtype == ttnn.bfloat16 and _T.lever("dit_shoist"):
+        want_hoist = _T.lever("dit_shoist")
+        want_cond_wh = self.blocks[0]._wormhole and _T.lever("dit_cond_l1") and _T.lever("dit_sig_cons")
+        if self.blocks[0].fuse and self._act_dtype == ttnn.bfloat16 and (want_hoist or want_cond_wh):
             hoist_w_dt = ttnn.bfloat8_b if _T.lever("dit_b8") else ttnn.bfloat16
             bf = lambda w: ttnn.from_torch(w.float().contiguous(), dtype=ttnn.bfloat16,  # noqa: E731
                                            layout=ttnn.TILE_LAYOUT, device=self.device)
@@ -732,9 +734,10 @@ class OF3DiffusionTransformer(Module):
                     sc_w.append(w_sc); sc_b.append(b_sc.reshape(-1)); sb_w.append(w_sb)
                 for k in ("attention_pair_bias.linear_ada_out", "conditioned_transition.linear_g"):
                     g_w.append(blk._w[k + ".weight"].t()); g_b.append(blk._w[k + ".bias"].reshape(-1))
-            cat = lambda xs: torch.cat([x.float() for x in xs], dim=-1)  # noqa: E731
-            self.hoist = (bw(cat(sc_w)), bf(cat(sc_b).reshape(1, -1)), bw(cat(sb_w)),
-                          bw(cat(g_w)), bf(cat(g_b).reshape(1, -1)))
+            if want_hoist:
+                cat = lambda xs: torch.cat([x.float() for x in xs], dim=-1)  # noqa: E731
+                self.hoist = (bw(cat(sc_w)), bf(cat(sc_b).reshape(1, -1)), bw(cat(sb_w)),
+                              bw(cat(g_w)), bf(cat(g_b).reshape(1, -1)))
             self._hoist_raw = (sc_w, sc_b, sb_w, g_w, g_b, hoist_w_dt)
         else:
             self._hoist_raw = None
@@ -905,12 +908,14 @@ class OF3DiffusionTransformer(Module):
         return chunks
 
     def _cond_l1_plan(self, s_d, l1):
-        """Chunked L1 conditioning plan `(g, pc_scb, pc_g, mt)` for Blackhole `dit_cond_l1`,
-        avoiding the 3x151 MB DRAM hoist round-trips per step (bit-exact to DRAM hoist)."""
+        """Chunked L1 conditioning plan `(g, pc_scb, pc_g, mt)` for `dit_cond_l1`, avoiding DRAM hoist
+        round-trips per step (uses `addcmul_at(..., sig_z=True)` on Wormhole; `dit_gres_96` + `dit_fc12g_b2a_96`
+        on Blackhole)."""
         blk0 = self.blocks[0]
-        if (self._hoist_raw is None or not l1 or blk0._wormhole or blk0._act_dtype != ttnn.bfloat16
-                or not (_T.lever("dit_cond_l1") and _T.lever("dit_sig_cons")
-                        and _T.lever("dit_gres_96") and _T.lever("dit_fc12g_b2a_96"))):
+        wh_ok = blk0._wormhole and _T.lever("dit_cond_l1") and _T.lever("dit_sig_cons")
+        bh_ok = (not blk0._wormhole and _T.lever("dit_cond_l1") and _T.lever("dit_sig_cons")
+                 and _T.lever("dit_gres_96") and _T.lever("dit_fc12g_b2a_96"))
+        if self._hoist_raw is None or not l1 or blk0._act_dtype != ttnn.bfloat16 or not (wh_ok or bh_ok):
             return None
         ps = [int(d) for d in s_d.padded_shape]
         mt = 1
