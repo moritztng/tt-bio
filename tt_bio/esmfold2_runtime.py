@@ -646,8 +646,8 @@ def _conf_pair_dev(head, ftw, z, s_n, relpos, bonds, bins, mask, n, tm_per_bin):
     if zt is not z:
         ttnn.deallocate(zt)
     if E.gate(_PAIR_INIT, "ef2_pair_init"):  # the [L,c] broadcasts and the lookups added on the device, as z_init
-        for t in (pad(head.s_to_z(s_n).unsqueeze(2), 1), pad(head.s_to_z_transpose(s_n).unsqueeze(1), 2)):
-            p0 = _add_pair(p0, t, ftw)
+        _sz = pad(head.s_to_z(s_n).unsqueeze(2), 1) + pad(head.s_to_z_transpose(s_n).unsqueeze(1), 2)
+        p0 = _add_pair(p0, _sz, ftw)
         for t in (relpos, bonds):
             if t is not None:
                 p0 = _add_pair(p0, t, ftw, nb)
@@ -736,8 +736,6 @@ def _conf_pair_dev(head, ftw, z, s_n, relpos, bonds, bins, mask, n, tm_per_bin):
             wt = ftw._from_torch(pad(torch.softmax(scores, dim=-1).reshape(1, L, 1, L), 1, 3))
         pooled = ttnn.matmul(wt, pair, compute_kernel_config=ck)  # per row i: weights[i] @ pair[i]
         ttnn.deallocate(wt)
-        singles.append(head.row_attention_pooling.out_proj(ftw._to_torch(pooled)[:, :L, 0, :].float()))
-        ttnn.deallocate(pooled)
         _tm_cpu = tm_per_bin[k].float().cpu()
         _vpk = (nbins_tm, _tm_cpu.numpy().tobytes())
         v_pae = w.get(_vpk)
@@ -773,6 +771,8 @@ def _conf_pair_dev(head, ftw, z, s_n, relpos, bonds, bins, mask, n, tm_per_bin):
                 out.append(_expectations_dev(lg, v, ck)[:, :L, :L, :])
                 ttnn.deallocate(lg)
         ttnn.deallocate(pair)
+        singles.append(head.row_attention_pooling.out_proj(ftw._to_torch(pooled)[:, :L, 0, :].float()))
+        ttnn.deallocate(pooled)
     if p0 is not None and p0.is_allocated():
         ttnn.deallocate(p0)
     pae, pde = torch.cat(pae), torch.cat(pde)
