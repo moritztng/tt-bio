@@ -12765,7 +12765,8 @@ class TriangleMultiplication(Module):
             return _trimul_tail.t2pk_would_serve(
                 int(out.shape[0]), H, self._hidden // 32, int(self.out_p_weight.shape[-1]) // 32,
                 tuple(COMPUTE_GRID_MAIN), out_dt, g_out_fused, resid,
-                no_gb=bool(self._t2_zero_ln_b and _trimul_tail.t2_nogb_enabled(x_in)))
+                no_gb=bool(self._t2_zero_ln_b and _trimul_tail.t2_nogb_enabled(x_in)),
+                check_free_l1=True)
         x_cm_rot = False             # x_cm was written page-rotated (`cm_rot`)
         x_pk_rot = False
         pre_split = None

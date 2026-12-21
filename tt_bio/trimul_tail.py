@@ -2003,7 +2003,8 @@ def _t2pk_tail_split(units: int, ncores: int, Mb: int) -> tuple[int, float]:
     return best_p, best_bal
 
 
-def t2pk_would_serve(batch: int, H: int, kt: int, nt: int, grid, xdt, g, resid, no_gb: bool = False) -> bool:
+def t2pk_would_serve(batch: int, H: int, kt: int, nt: int, grid, xdt, g, resid, no_gb: bool = False,
+                     check_free_l1: bool = False) -> bool:
     """Pure-host pre-check before `bmm_res`: True when T2PK will accept `[batch, kt*32, H, H]` of `xdt`."""
     if not (T2PK or _lever("trimul_t2pk")):
         return False
@@ -2035,6 +2036,12 @@ def t2pk_would_serve(batch: int, H: int, kt: int, nt: int, grid, xdt, g, resid, 
             _tiles //= (TILE * TILE)
             res_b += -(-_tiles // ncores) * MG.tile_bytes(_t.dtype)
     cap = int((0.91 if all_dram else 0.85) * TT._l1_bank_bytes()) - res_b
+    if check_free_l1:
+        if all_dram:
+            _free_l1 = int(ttnn.get_memory_view(TT.get_device(), ttnn.BufferType.L1).largest_contiguous_bytes_free_per_bank)
+            cap = min(int(0.91 * TT._l1_bank_bytes()), _free_l1)
+        else:
+            cap = _cb_room(TT)
     rt_alias = bool(T2_RT_ALIAS or (_lever("t2_rt_alias") and bh_t2_ok))
     return any(TILE % mb == 0 and (mb * nt) % 4 == 0
                and (T2PK_MB is not None or _t2pk_tail_split(nu, ncores, mb)[1] >= 0.85)
