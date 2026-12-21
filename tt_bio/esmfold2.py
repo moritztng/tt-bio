@@ -804,12 +804,15 @@ class DiffusionTransformerModel(Module):
                     M_block_size=2, K_block_size=1, N_block_size=16, subblock_h=1, subblock_w=4,
                     compute_with_storage_grid_size=ttnn.CoreCoord(gx, gy))
                 ck_sh = self.compute_kernel_config
-            def _slin(x, w, b=None, act=None):
+            sh_dt = ttnn.bfloat8_b if (lever("ef2_shoist_b8out") and not is_wormhole()) else _DTYPE
+            def _slin(x, w, b=None, act=None, out_dt=_DTYPE):
                 return ttnn.experimental.minimal_matmul(
                     x, w, bias_tensor=b, compute_kernel_config=ck_sh,
-                    dtype=_DTYPE, memory_config=dram, config=cfg,
+                    dtype=out_dt, memory_config=dram, config=cfg,
                     fused_activation=ttnn.UnaryWithParam(ttnn.UnaryOpType.SIGMOID) if act else None)
-            out = (_slin(s_hat, w_sc, b_sc, sc_act), _slin(s_hat, w_sh), _slin(s, w_g, b_g, g_act))
+            out = (_slin(s_hat, w_sc, b_sc, sc_act, sh_dt if not sc_cons else _DTYPE),
+                   _slin(s_hat, w_sh, out_dt=sh_dt),
+                   _slin(s, w_g, b_g, g_act, sh_dt if not g_cons else _DTYPE))
         else:
             out = (self._lin(s_hat, w_sc, b_sc, activation=sc_act, memory_config=dram),
                    self._lin(s_hat, w_sh, memory_config=dram),
