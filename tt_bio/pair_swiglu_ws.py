@@ -86,6 +86,22 @@ def _tile_bytes(dtype) -> int:
 _CACHE: dict = {}
 
 
+HSPLIT_EQUAL_H = int(os.environ.get("TT_BIO_HSPLIT_EQUAL_H", "0") or 0)
+
+
+def equal_hsplit_chunks(kt, nh, ct, dtype, h_ov=None):
+    """Equal hidden chunks for `pair_swiglu_hsplit` when `hidden_chunks` is ragged (e.g. Mol-1 c_z=448 bfp8:
+    [16, 16, 12, 12] -> [8]*7 exact, or [20]*3 / [12]*5 / [16]*4 zero-padded). Returns None if disabled or invalid."""
+    h = int(HSPLIT_EQUAL_H if h_ov is None else h_ov)
+    if h <= 0 or h % _SW != 0 or kt != ct:
+        return None
+    p = (nh + h - 1) // h
+    from .tenstorrent import unpack_to_dest_fp32_ok
+    if p < 2 or _hs_plan(kt, h, ct, dtype, bf16_part=not unpack_to_dest_fp32_ok()) is None:
+        return None
+    return [h] * p
+
+
 def weights(w1: torch.Tensor, w2: torch.Tensor, w3: torch.Tensor, device, dtype=ttnn.bfloat16):
     """`[w1 | w2]` ([C, 2H]) and `w3` ([H, C]) as `dtype` TILE tensors, from torch [in, out] matrices, in as few
     hidden chunks as keep each chunk's weights inside the L1 budget: a list of (w12, w3) pairs whose
@@ -93,9 +109,20 @@ def weights(w1: torch.Tensor, w2: torch.Tensor, w3: torch.Tensor, device, dtype=
     in bf16 and OpenDDE's c_z 384 take two or more, each re-reading x."""
     up = lambda t: ttnn.from_torch(t.contiguous(), dtype=dtype, layout=ttnn.TILE_LAYOUT,  # noqa: E731
                                    device=device)
-    kt, ct = w1.shape[0] // 32, w3.shape[1] // 32
+    kt, nh, ct = w1.shape[0] // 32, w1.shape[1] // 32, w3.shape[1] // 32
+    chunks = hidden_chunks(kt, nh, ct, dtype)
+    if len(set(chunks)) > 1:
+        eq = equal_hsplit_chunks(kt, nh, ct, dtype)
+        if eq is not None:
+            chunks = eq
+    tot = sum(chunks) * 32
+    if tot > w1.shape[1]:
+        pad = tot - w1.shape[1]
+        w1 = torch.nn.functional.pad(w1, (0, pad))
+        w2 = torch.nn.functional.pad(w2, (0, pad))
+        w3 = torch.nn.functional.pad(w3, (0, 0, 0, pad))
     out, i = [], 0
-    for h in hidden_chunks(kt, w1.shape[1] // 32, ct, dtype):
+    for h in chunks:
         j = i + 32 * h
         out.append((up(torch.cat([w1[:, i:j], w2[:, i:j]], 1)), up(w3[i:j])))
         i = j
