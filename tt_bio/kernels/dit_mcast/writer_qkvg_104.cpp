@@ -50,6 +50,10 @@ void kernel_main() {
 #ifndef QKVG_M_CHUNKS
 #define QKVG_M_CHUNKS 1
 #endif
+#ifndef QKVG_M_BLK
+#define QKVG_M_BLK QKVG_M_CHUNKS
+#endif
+#define QKVG_M_PANELS (QKVG_M_CHUNKS / QKVG_M_BLK)
     const uint32_t row0_base = r_idx * 2;
     const uint32_t n_start = c_idx * N_STRIDE;
     const uint32_t n_end = (n_start + N_STRIDE < NT_TOT) ? (n_start + N_STRIDE) : NT_TOT;
@@ -133,113 +137,116 @@ void kernel_main() {
     };
 
     const uint32_t half_bytes = 24 * tb_w;
-    uint32_t out_ns = 0, out_mc = 0;
-    auto drain_one = [&]() {
-        const uint32_t ont0 = n_start + out_ns * 2;
-        const bool ois_g = (ont0 >= NT_Q);
-        const uint32_t os = ois_g ? NT_G : NT_Q;
-        const uint32_t oc = ois_g ? (ont0 - NT_Q) : ont0;
-        const uint32_t row0 = out_mc * 16 + row0_base, row1 = row0 + 1;
-        const uint32_t ro = get_read_ptr(cb_out);
-        if (ois_g) {
-            noc_async_write_page(row0 * os + oc,     og_acc, ro);
-            noc_async_write_page(row0 * os + oc + 1, og_acc, ro + tb_o);
-            noc_async_write_page(row1 * os + oc,     og_acc, ro + 2 * tb_o);
-            noc_async_write_page(row1 * os + oc + 1, og_acc, ro + 3 * tb_o);
-        } else {
-            noc_async_write_page(row0 * os + oc,     oq_acc, ro);
-            noc_async_write_page(row0 * os + oc + 1, oq_acc, ro + tb_o);
-            noc_async_write_page(row1 * os + oc,     oq_acc, ro + 2 * tb_o);
-            noc_async_write_page(row1 * os + oc + 1, oq_acc, ro + 3 * tb_o);
-        }
-        cb_pop_front(cb_out, 4);
-        if (++out_mc == QKVG_M_CHUNKS) {
-            out_mc = 0;
-            ++out_ns;
-        }
-    };
-
-    for (uint32_t ns = 0; ns < n_sub; ++ns) {
-        const uint32_t nt0 = n_start + ns * 2;
-        const bool is_g = (nt0 >= NT_Q);
-        const uint32_t w_stride = is_g ? NT_G : NT_Q;
-        const uint32_t w_col = is_g ? (nt0 - NT_Q) : nt0;
-
-        cb_reserve_back(cb_w0, 24);
-        cb_reserve_back(cb_w1, 24);
-
-        // Issue both DRAM reads (on s0 and s1) and receiver ready signals FIRST before waiting
-        if (is_s0) {
-            read_half(get_write_ptr(cb_w0), 0, is_g, w_stride, w_col);
-        } else {
-            noc_semaphore_set(w0_valid, 0);
-            noc_semaphore_inc(sr0, 1);
-        }
-        if (is_s1) {
-            read_half(get_write_ptr(cb_w1), 12, is_g, w_stride, w_col);
-        } else {
-            noc_semaphore_set(w1_valid, 0);
-            noc_semaphore_inc(sr1, 1);
-        }
-
-        if (is_s0) {
-            noc_async_read_barrier();
-            const uint32_t ptr = get_write_ptr(cb_w0);
-            noc_semaphore_wait(w0_ready, 7);
-            noc_semaphore_set(w0_ready, 0);
-            if (!split_mcast) {
-                noc_async_write_multicast(ptr, mc0a | ptr, half_bytes, 7, true);
-                noc_semaphore_set_multicast(w0_valid_addr, mc0a | w0_valid_addr, 7, false);
+    for (uint32_t mp = 0; mp < QKVG_M_PANELS; ++mp) {
+        const uint32_t mc_base = mp * QKVG_M_BLK;
+        uint32_t out_ns = 0, out_ml = 0;
+        auto drain_one = [&]() {
+            const uint32_t ont0 = n_start + out_ns * 2;
+            const bool ois_g = (ont0 >= NT_Q);
+            const uint32_t os = ois_g ? NT_G : NT_Q;
+            const uint32_t oc = ois_g ? (ont0 - NT_Q) : ont0;
+            const uint32_t row0 = (mc_base + out_ml) * 16 + row0_base, row1 = row0 + 1;
+            const uint32_t ro = get_read_ptr(cb_out);
+            if (ois_g) {
+                noc_async_write_page(row0 * os + oc,     og_acc, ro);
+                noc_async_write_page(row0 * os + oc + 1, og_acc, ro + tb_o);
+                noc_async_write_page(row1 * os + oc,     og_acc, ro + 2 * tb_o);
+                noc_async_write_page(row1 * os + oc + 1, og_acc, ro + 3 * tb_o);
             } else {
-                noc_async_write_multicast(ptr, mc0a | ptr, half_bytes, n0a, true);
-                noc_semaphore_set_multicast(w0_valid_addr, mc0a | w0_valid_addr, n0a, false);
-                noc_async_write_multicast(ptr, mc0b | ptr, half_bytes, n0b, true);
-                noc_semaphore_set_multicast(w0_valid_addr, mc0b | w0_valid_addr, n0b, false);
+                noc_async_write_page(row0 * os + oc,     oq_acc, ro);
+                noc_async_write_page(row0 * os + oc + 1, oq_acc, ro + tb_o);
+                noc_async_write_page(row1 * os + oc,     oq_acc, ro + 2 * tb_o);
+                noc_async_write_page(row1 * os + oc + 1, oq_acc, ro + 3 * tb_o);
             }
-            cb_push_back(cb_w0, 24);
-            noc_semaphore_wait(w1_valid, 1);
-            cb_push_back(cb_w1, 24);
-        } else if (is_s1) {
-            noc_async_read_barrier();
-            const uint32_t ptr = get_write_ptr(cb_w1);
-            noc_semaphore_wait(w1_ready, 7);
-            noc_semaphore_set(w1_ready, 0);
-            if (!split_mcast) {
-                noc_async_write_multicast(ptr, mc1a | ptr, half_bytes, 7, true);
-                noc_semaphore_set_multicast(w1_valid_addr, mc1a | w1_valid_addr, 7, false);
-            } else {
-                noc_async_write_multicast(ptr, mc1a | ptr, half_bytes, n1a, true);
-                noc_semaphore_set_multicast(w1_valid_addr, mc1a | w1_valid_addr, n1a, false);
-                noc_async_write_multicast(ptr, mc1b | ptr, half_bytes, n1b, true);
-                noc_semaphore_set_multicast(w1_valid_addr, mc1b | w1_valid_addr, n1b, false);
+            cb_pop_front(cb_out, 4);
+            if (++out_ml == QKVG_M_BLK) {
+                out_ml = 0;
+                ++out_ns;
             }
-            // Wait w0 first so cb_w0/cb_w1 push in compute order (w0 may already be valid)
-            noc_semaphore_wait(w0_valid, 1);
-            cb_push_back(cb_w0, 24);
-            cb_push_back(cb_w1, 24);
-        } else {
-            noc_semaphore_wait(w0_valid, 1);
-            cb_push_back(cb_w0, 24);
-            noc_semaphore_wait(w1_valid, 1);
-            cb_push_back(cb_w1, 24);
-        }
+        };
 
-        if constexpr (OVLP_OUT) {
-            while (cb_pages_available_at_front(cb_out, 4)) drain_one();
-        }
-#if QKVG_M_CHUNKS > 1
-        if (ns > 0) {
-            while (out_ns < ns) {
-                cb_wait_front(cb_out, 4);
-                drain_one();
+        for (uint32_t ns = 0; ns < n_sub; ++ns) {
+            const uint32_t nt0 = n_start + ns * 2;
+            const bool is_g = (nt0 >= NT_Q);
+            const uint32_t w_stride = is_g ? NT_G : NT_Q;
+            const uint32_t w_col = is_g ? (nt0 - NT_Q) : nt0;
+
+            cb_reserve_back(cb_w0, 24);
+            cb_reserve_back(cb_w1, 24);
+
+            // Issue both DRAM reads (on s0 and s1) and receiver ready signals FIRST before waiting
+            if (is_s0) {
+                read_half(get_write_ptr(cb_w0), 0, is_g, w_stride, w_col);
+            } else {
+                noc_semaphore_set(w0_valid, 0);
+                noc_semaphore_inc(sr0, 1);
             }
-        }
+            if (is_s1) {
+                read_half(get_write_ptr(cb_w1), 12, is_g, w_stride, w_col);
+            } else {
+                noc_semaphore_set(w1_valid, 0);
+                noc_semaphore_inc(sr1, 1);
+            }
+
+            if (is_s0) {
+                noc_async_read_barrier();
+                const uint32_t ptr = get_write_ptr(cb_w0);
+                noc_semaphore_wait(w0_ready, 7);
+                noc_semaphore_set(w0_ready, 0);
+                if (!split_mcast) {
+                    noc_async_write_multicast(ptr, mc0a | ptr, half_bytes, 7, true);
+                    noc_semaphore_set_multicast(w0_valid_addr, mc0a | w0_valid_addr, 7, false);
+                } else {
+                    noc_async_write_multicast(ptr, mc0a | ptr, half_bytes, n0a, true);
+                    noc_semaphore_set_multicast(w0_valid_addr, mc0a | w0_valid_addr, n0a, false);
+                    noc_async_write_multicast(ptr, mc0b | ptr, half_bytes, n0b, true);
+                    noc_semaphore_set_multicast(w0_valid_addr, mc0b | w0_valid_addr, n0b, false);
+                }
+                cb_push_back(cb_w0, 24);
+                noc_semaphore_wait(w1_valid, 1);
+                cb_push_back(cb_w1, 24);
+            } else if (is_s1) {
+                noc_async_read_barrier();
+                const uint32_t ptr = get_write_ptr(cb_w1);
+                noc_semaphore_wait(w1_ready, 7);
+                noc_semaphore_set(w1_ready, 0);
+                if (!split_mcast) {
+                    noc_async_write_multicast(ptr, mc1a | ptr, half_bytes, 7, true);
+                    noc_semaphore_set_multicast(w1_valid_addr, mc1a | w1_valid_addr, 7, false);
+                } else {
+                    noc_async_write_multicast(ptr, mc1a | ptr, half_bytes, n1a, true);
+                    noc_semaphore_set_multicast(w1_valid_addr, mc1a | w1_valid_addr, n1a, false);
+                    noc_async_write_multicast(ptr, mc1b | ptr, half_bytes, n1b, true);
+                    noc_semaphore_set_multicast(w1_valid_addr, mc1b | w1_valid_addr, n1b, false);
+                }
+                // Wait w0 first so cb_w0/cb_w1 push in compute order (w0 may already be valid)
+                noc_semaphore_wait(w0_valid, 1);
+                cb_push_back(cb_w0, 24);
+                cb_push_back(cb_w1, 24);
+            } else {
+                noc_semaphore_wait(w0_valid, 1);
+                cb_push_back(cb_w0, 24);
+                noc_semaphore_wait(w1_valid, 1);
+                cb_push_back(cb_w1, 24);
+            }
+
+            if constexpr (OVLP_OUT) {
+                while (cb_pages_available_at_front(cb_out, 4)) drain_one();
+            }
+#if QKVG_M_BLK > 1
+            if (ns > 0) {
+                while (out_ns < ns) {
+                    cb_wait_front(cb_out, 4);
+                    drain_one();
+                }
+            }
 #endif
-    }
+        }
 
-    while (out_ns < n_sub) {
-        cb_wait_front(cb_out, 4);
-        drain_one();
+        while (out_ns < n_sub) {
+            cb_wait_front(cb_out, 4);
+            drain_one();
+        }
     }
     noc_async_write_barrier();
     (void)KT; (void)KB_IN0; (void)NB_IN0; (void)C_GRID;

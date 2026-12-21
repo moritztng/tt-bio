@@ -372,6 +372,7 @@ def qkvg_104(
     *,
     kb_acc: int = 24,
     ovlp_out: bool = True,
+    m_blk: int | None = None,
     sig_gate: bool = False,
     memory_config=None,
 ):
@@ -435,8 +436,22 @@ def qkvg_104(
             bq_b8 = ttnn.typecast(bq, ttnn.bfloat8_b)
             _QKVG_BQ_B8_CACHE[bk] = bq_b8
         bq = bq_b8
+    if m_blk is None:
+        import os as _os
+        _mb_env = int(_os.environ.get("TT_BIO_OF3_QKVG_M_BLK", "0"))
+        if _mb_env > 0 and m_chunks % _mb_env == 0:
+            m_blk = _mb_env
+        elif m_chunks <= 4:
+            m_blk = m_chunks
+        else:
+            m_blk = 4 if m_chunks % 4 == 0 else (3 if m_chunks % 3 == 0 else (2 if m_chunks % 2 == 0 else 1))
+    if m_blk <= 0 or m_blk > m_chunks or m_chunks % m_blk != 0:
+        ttnn.deallocate(oq)
+        ttnn.deallocate(og)
+        STATS_QKVG[1] += 1
+        return None
     key = (
-        gen, id(dev), gx, gy, m_chunks, bool(ovlp_out), bool(sig_gate),
+        gen, id(dev), gx, gy, m_chunks, m_blk, bool(ovlp_out), bool(sig_gate),
         x.memory_config().buffer_type, bq.memory_config().buffer_type,
         wq.memory_config().buffer_type, wg.memory_config().buffer_type,
         mc_out.buffer_type,
@@ -484,9 +499,9 @@ def qkvg_104(
         o_ts = tile_bytes(oq.dtype)
         n_sub_max = n_stride // 2
 
-        out_slots = max(n_sub_max, 2 * m_chunks) if m_chunks > 1 else n_sub_max
+        out_slots = max(n_sub_max, 2 * m_blk) if m_blk > 1 else n_sub_max
         cbs = [
-            _cb(0, all_crs, x.dtype, a_ts, 48 * m_chunks * a_ts),
+            _cb(0, all_crs, x.dtype, a_ts, 48 * m_blk * a_ts),
             _cb(1, all_crs, wq.dtype, w_ts, 48 * w_ts),
             _cb(2, all_crs, bq.dtype, b_ts, n_stride * b_ts),
             _cb(3, all_crs, wq.dtype, w_ts, 48 * w_ts),
@@ -506,8 +521,8 @@ def qkvg_104(
         w_ct = [24, 8, 3, 96, 32, n_stride, w_band, c_grid, 128, 1 if ovlp_out else 0] + phys_x + phys_y + ta_wq + ta_wg + ta_oq + ta_og
 
         q_defs = ([("QKVG_M_CHUNKS", str(m_chunks))] if m_chunks > 1 else []) + (
-            [("QKVG_SIG_GATE", "1")] if sig_gate else []
-        )
+            [("QKVG_M_BLK", str(m_blk))] if m_blk != m_chunks else []
+        ) + ([("QKVG_SIG_GATE", "1")] if sig_gate else [])
         k_r = ttnn.KernelDescriptor(
             kernel_source=K_QKVG_104_R, core_ranges=all_crs, compile_time_args=r_ct, defines=q_defs,
             common_runtime_args=[x.buffer_address(), bq.buffer_address()],
