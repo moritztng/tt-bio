@@ -28,15 +28,38 @@ def main():
     ap.add_argument("--samples", type=int, default=1)
     ap.add_argument("--seed", type=int, default=101)
     ap.add_argument("--tag", default="arm")
+    ap.add_argument("--knobs", default="", help="comma-separated mod.attr=val overrides, e.g. trimul_tail.T2_STAGE_DBL=True")
     args = ap.parse_args()
 
     if args.levers:
         os.environ["TT_BIO_LEVERS"] = args.levers
 
+    import ast
+    import importlib
     import torch
     import ttnn
     from tt_bio import esmfold2_runtime as ER, weights as W
     from tt_bio.main import _read_bio_chains
+
+    if args.knobs:
+        import contextlib
+        overrides = []
+        for item in args.knobs.split(","):
+            item = item.strip()
+            if not item:
+                continue
+            lhs, rhs = item.split("=", 1)
+            mod_name, attr = lhs.rsplit(".", 1)
+            val = ast.literal_eval(rhs)
+            overrides.append((mod_name, attr, val))
+            print(f"KNOB {mod_name}.{attr}={rhs}", flush=True)
+        _orig_wh_fast = ER._wh_fast_knob_scope
+        @contextlib.contextmanager
+        def _patched_wh_fast():
+            with _orig_wh_fast():
+                with ER._apply_knob_scope(tuple(overrides)):
+                    yield
+        ER._wh_fast_knob_scope = _patched_wh_fast
 
     repo = W.ESMFOLD2_FAST_REPO if args.model == "esmfold2-fast" else "biohub/ESMFold2"
     raw = _read_bio_chains(Path(args.input).expanduser())
