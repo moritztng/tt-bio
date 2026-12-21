@@ -3062,10 +3062,14 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
                 break
     base_grid = tuple(T1_GRID_OVERRIDE) if T1_GRID_OVERRIDE else grid
     is_wormhole = _tt().is_wormhole
-    g8 = bool(g8 or T1_G8) and pkey in T1_G8_KEYS
+    fg_b8 = (os.environ.get("TT_BIO_T1_FG_B8", "0") == "1") and not is_wormhole() and pkey == (4, 8, 4)
+    fg_g8 = (os.environ.get("TT_BIO_T1_FG_G8", "0") == "1") and not is_wormhole() and pkey == (4, 8, 4)
+    fg_ab = (os.environ.get("TT_BIO_T1_FG_AB", "0") == "1")
+    fg_il_env = int(os.environ.get("TT_BIO_T1_FG_IL", "0") or 0)
+    g8 = bool(g8 or T1_G8) and pkey in T1_G8_KEYS or fg_g8
     sp_sig = _sigpoly(True, allow_lut2z=True)
     bh_fg = (device is not None and not is_wormhole() and pkey == (4, 8, 4)
-             and groups == 1 and not pair and stats is None and not (b8 or T1_B8) and not w8
+             and groups == 1 and not pair and stats is None and (not (b8 or T1_B8) or fg_b8) and not w8
              and not T1_ABL and not T1_GMASK and T1_L1_OUTPUT in ("auto", "")
              and t1_fgate(pkey, mask, fg, mask01) and sp_sig in (2, 4))
     auto_l1 = (T1_L1_OUTPUT == "auto" and device is not None and not is_wormhole()
@@ -3102,24 +3106,36 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
             dram_il, dram_fgd, dram_zpre, dram_zil = (min(il, T1_ROWS) if T1_ROWS else 8, 4, 2, 0)
             fg_lnb = 2
         cb_mask = "gather" if mask is not None else False
+        if fg_il_env in (8, 16):
+            fg_cands = [(fg_il_env, 4, 4, 2, 0), (fg_il_env, 4, 2, 2, 0)]
+            dram_il = fg_il_env
         if T1_L1_OUTPUT == "auto" and (B, S) == (1, 512) and cand_sp:
             _free_l1 = _tq()._free_l1
             free = _free_l1(device)
+            tile_b = MG.tile_bytes(ttnn.bfloat8_b) if fg_b8 else BF16_TILE
             for cand_il, cand_nb, cand_fgd, cand_zpre, cand_zil in fg_cands:
                 cand_grid = t1_grid(base_grid, B * (S // TILE) ** 2 * (32 // cand_il))
+                if fg_b8 and cand_il == 8 and not t1_pair_free(B * (S // TILE) ** 2 * 4, cand_grid[0] * cand_grid[1], True):
+                    continue
                 cb = t1_cb_bytes(*pkey, cb_mask, nb=cand_nb, split=True, il=cand_il, fg=True,
-                                 ln_batch=fg_lnb, fgd=cand_fgd, zpre=cand_zpre)
-                share = -(-(C * S * S // 1024) // (cand_grid[0] * cand_grid[1])) * BF16_TILE
+                                 ln_batch=fg_lnb, fgd=cand_fgd, zpre=cand_zpre, b8=fg_b8, g8=fg_g8)
+                share = -(-(C * S * S // 1024) // (cand_grid[0] * cand_grid[1])) * tile_b
+                if fg_ab and fg_b8 and cb + 2 * share <= free:
+                    l1_out, il, grid, nb, split = "ab", cand_il, cand_grid, cand_nb, True
+                    b8, fg, gm = fg_b8, True, (mask is not None)
+                    t1_opts = (fg_lnb, True, False, 4, False, 1, True, cand_zil, True, True, cand_fgd, cand_zpre)
+                    planned = True
+                    break
                 if cb + share <= free:
                     l1_out, il, grid, nb, split = "a", cand_il, cand_grid, cand_nb, True
-                    b8, fg, gm = False, True, (mask is not None)
+                    b8, fg, gm = fg_b8, True, (mask is not None)
                     t1_opts = (fg_lnb, True, False, 4, False, 1, True, cand_zil, True, True, cand_fgd, cand_zpre)
                     planned = True
                     break
         if not planned and cand_sp:
             il = dram_il
             grid = t1_grid(base_grid, B * (S // TILE) ** 2 * (32 // il))
-            l1_out, nb, split, b8, fg, gm = "", 4, True, False, True, (mask is not None)
+            l1_out, nb, split, b8, fg, gm = "", 4, True, fg_b8, True, (mask is not None)
             t1_opts = (fg_lnb, True, False, 4, False, 1, True, dram_zil, True, True, dram_fgd, dram_zpre)
             planned = True
         if planned and (sp_sig == 2 or (sp_sig == 4 and os.environ.get("TT_BIO_T1_LUT2Z_PIPE", "0") == "1")):
