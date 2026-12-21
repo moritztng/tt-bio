@@ -158,9 +158,36 @@ def _wh_dram_352_b4(transpose_a: bool, transpose_b: bool) -> dict:
     }
 
 
+#: Wormhole 512 b1 ([1, 256, 512, 512] bfp8, 8x9=72 cores) split-B configs from w44-bmm-splitb (`.103`, AICLK 1000 MHz):
+#:   tri_out (ta=False, tb=True): 1.3604 -> 1.3016 ms (-4.32%; max_abs=0.0 vs tail_split=8)
+#:   tri_in  (ta=True,  tb=True): 1.6122 -> 1.3612 ms (-15.57%; max_abs=0.0 vs tail_split=8)
+def _wh_dram_512_b1(transpose_a: bool, transpose_b: bool) -> dict:
+    if transpose_a:
+        return {
+            "b_split_cols": 8,
+            "tail_split": 8,
+            "a_depth": 16,
+            "a_bulk": True,
+            "b_ovlp": True,
+            "b0_ovlp": True,
+            "b_pace": 8,
+        }
+    return {
+        "b_split_cols": 8,
+        "tail_split": 8,
+        "a_depth": 16,
+        "a_bulk": True,
+        "b_ovlp": True,
+        "b0_ovlp": True,
+        "b_pace": 4,
+        "a_pace": 16,
+    }
+
+
 #: Per-shape overrides used only when the opt-in `trimul_bres_wh_dram` lever is enabled on Wormhole.
 WH_DRAM_CFG: dict = {
     (4, 256, 352, 352): _wh_dram_352_b4,
+    (1, 256, 512, 512): _wh_dram_512_b1,
 }
 
 
