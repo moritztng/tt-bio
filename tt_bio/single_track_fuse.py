@@ -18,6 +18,7 @@ import ttnn
 from tt_bio.dit_mcast import _cb, _evict_stale, _grid_96
 from tt_bio.mm_generic import ckc_args, tile_bytes
 
+ST_LOFI = False
 KDIR = Path(__file__).resolve().parent / "kernels" / "single_track"
 K_QKVG_R = str(KDIR / "qkvg_384_reader.cpp")
 K_QKVG_W = str(KDIR / "qkvg_384_writer.cpp")
