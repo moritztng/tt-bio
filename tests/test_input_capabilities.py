@@ -238,6 +238,14 @@ def _path_source(name):
         assert "openfold3_host_inputs(path, cfg" in inspect.getsource(
             worker._WorkerState._predict_openfold3_one), "OF3 stopped featurizing through the helper"
         return inspect.getsource(worker.openfold3_host_inputs)
+    if name == "_predict_esmfold2_one":
+        assert "self._esmfold2_inputs(path, cfg)" in inspect.getsource(
+            worker._WorkerState._predict_esmfold2_one), "ESMFold2 stopped featurizing through the helper"
+        return inspect.getsource(worker._WorkerState._esmfold2_inputs)
+    if name == "_fold_opendde":
+        assert "self._opendde_inputs(path, cfg)" in inspect.getsource(
+            worker._WorkerState._fold_opendde), "OpenDDE stopped featurizing through the helper"
+        return inspect.getsource(worker._WorkerState._opendde_inputs)
     return inspect.getsource(getattr(worker._WorkerState, name))
 
 
@@ -308,7 +316,7 @@ def test_modifications_reach_every_featurizer_that_honours_them():
 
     assert "modifications" in inspect.signature(build_complex_features).parameters
     for name in ("_fold_opendde", "_protenix_inputs"):
-        assert "modifications=[mods" in inspect.getsource(getattr(_WorkerState, name)), \
+        assert "modifications=[mods" in _path_source(name), \
             f"{name} builds features without the chain's modifications"
     of3 = _path_source("_predict_openfold3_one")
     assert '"non_canonical_residues": ({m["position"]' in of3, \
