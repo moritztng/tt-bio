@@ -4380,7 +4380,8 @@ class Protenix:
 
     @_under_size_levers
     def fold_many(self, feats_list, *, n_step=200, seed=None, progress_fn=None,
-                  return_confidence=False, n_cycles=None):
+                  return_confidence=False, n_cycles=None, trace=False,
+                  distogram=False, return_logits=False, confidence_later=False):
         """Fold B targets with ONE batched diffusion trajectory. Returns a list of B coord
         tensors (1,N,3), or (coords, confs) when return_confidence.
 
@@ -4391,41 +4392,71 @@ class Protenix:
         stacked on the sampler's multiplicity axis and one denoise per step covers all B.
 
         All targets must share the atom count and the token count; bucket before calling.
-        Each member draws its own host RNG stream, so member b sees exactly the noise
-        fold(feats_list[b], seed=seed) would have drawn alone.
+        `seed` may be one int/None or a length-B sequence of per-member seeds, so member b
+        sees exactly the noise fold(feats_list[b], seed=seed[b]) would have drawn alone.
         """
         B = len(feats_list)
+        member_seeds = list(seed) if isinstance(seed, (list, tuple)) else [seed] * B
+        if len(member_seeds) != B:
+            raise ValueError(f"fold_many seed length {len(member_seeds)} != batch {B}")
         if B > 1:
             _T.program_cache_for(tuple(_T.input_shapes(f) for f in feats_list), self.dev)
         if B == 1:
-            out = self.fold(feats_list[0], n_step=n_step, n_sample=1, seed=seed,
+            out = self.fold(feats_list[0], n_step=n_step, n_sample=1, seed=member_seeds[0],
                             progress_fn=progress_fn, return_confidence=return_confidence,
-                            n_cycles=n_cycles)
-            return ([out[0]], [out[1]]) if return_confidence else [out]
-        conds, auxs = [], []
-        for feats in feats_list:
-            cond, aux = self._trunk_cond(
-                feats, progress_fn=progress_fn, n_cycles=n_cycles, seed=seed,
-                return_confidence=return_confidence, dev_z_budget=B,
-            )
-            conds.append(cond)
-            auxs.append(aux)
-        merged = merge_conds(self.diffusion, conds)
-        N = auxs[0]["N"]
-        # One batched forward per step: the merged conditioning covers all B members, so the
-        # per-step chunking knob (max_parallel_samples) does not apply here -- a chunk would
-        # slice the coordinate stream but not the conditioning. DRAM is the limit on B.
-        coords = edm_sample(self.diffusion, merged, N, n_step=n_step, multiplicity=B,
-                            max_parallel_samples=B, member_seeds=[seed] * B,
-                            progress_fn=progress_fn)
-        out = [coords[b:b + 1] for b in range(B)]
+                            n_cycles=n_cycles, trace=trace,
+                            return_logits=return_logits, confidence_later=confidence_later)
+            if not return_confidence:
+                return [out]
+            coords, conf = out
+            return [coords], [conf]
         from .esmc import _free_ttnn_tensors
-        _free_ttnn_tensors((merged, conds))     # sampler state, as in fold()
+        conds, auxs = [], []
+        merged = None
+        try:
+            for b, feats in enumerate(feats_list):
+                cond, aux = self._trunk_cond(
+                    feats, progress_fn=progress_fn, n_cycles=n_cycles, seed=member_seeds[b],
+                    return_confidence=return_confidence,
+                    want_distogram=bool(distogram or return_logits),
+                    dev_z_budget=B,
+                )
+                conds.append(cond)
+                auxs.append(aux)
+            merged = merge_conds(self.diffusion, conds)
+            _free_merged_conds(merged, conds)
+            conds.clear()
+            N = auxs[0]["N"]
+            # One batched forward per step: the merged conditioning covers all B members, so the
+            # per-step chunking knob (max_parallel_samples) does not apply here -- a chunk would
+            # slice the coordinate stream but not the conditioning. DRAM is the limit on B.
+            coords = edm_sample(self.diffusion, merged, N, n_step=n_step, multiplicity=B,
+                                max_parallel_samples=B, member_seeds=member_seeds,
+                                trace=trace, progress_fn=progress_fn)
+        except Exception:
+            _free_ttnn_tensors((merged, conds))
+            for a in auxs:
+                zb = a.get("z_base")
+                if zb is not None:
+                    try:
+                        _free_ttnn_tensors(zb.result())
+                    except Exception:
+                        pass
+            raise
+        out = [coords[b:b + 1] for b in range(B)]
+        _free_ttnn_tensors(merged)     # sampler state, as in fold()
         if not return_confidence:
             return out
         if progress_fn:
             progress_fn("confidence")
-        confs = [self._confidence_for(auxs[b], feats_list[b], out[b][0]) for b in range(B)]
+        confs = []
+        for b in range(B):
+            aux = auxs[b]
+            res = self._confidences(
+                aux["s_inputs"], aux["s_trunk"], aux["z_trunk"], aux.get("z_base"),
+                [out[b][0]], feats_list[b], keep_logits=return_logits,
+                distogram=distogram, later=confidence_later, pre_dist=aux.get("pre_dist"))
+            confs.append(res if confidence_later else res[0])
         return out, confs
 
     def _confidence_for(self, aux, feats, coords):
@@ -5663,6 +5694,60 @@ def merge_conds(diffusion_module, conds):
     diffusion_module._atom_terms(m)
     m["_members"] = B
     return m
+
+
+def _free_merged_conds(merged, conds):
+    """Free per-member device tensors in `conds` that `merge_conds` replaced with stacked tensors.
+
+    Leaves every object still reachable from `merged` intact (for instance member 0's `dit_z`),
+    so peak DRAM during `edm_sample` holds the merged conditioning instead of both `merged` and
+    all B unmerged source conditionings.
+    """
+    from .esmc import _free_ttnn_tensors
+
+    keep: set[int] = set()
+
+    def _mark(obj):
+        if id(obj) in keep:
+            return
+        keep.add(id(obj))
+        if isinstance(obj, ttnn.Tensor):
+            try:
+                if obj.is_allocated():
+                    keep_addrs.add(obj.buffer_address())
+            except Exception:
+                pass
+            return
+        if isinstance(obj, (list, tuple, set)):
+            for x in obj:
+                _mark(x)
+        elif isinstance(obj, dict):
+            for x in obj.values():
+                _mark(x)
+
+    keep_addrs: set[int] = set()
+    _mark(merged)
+
+    def _free_unaliased(obj, seen):
+        if id(obj) in seen:
+            return
+        seen.add(id(obj))
+        if isinstance(obj, ttnn.Tensor):
+            try:
+                if obj.is_allocated() and obj.buffer_address() in keep_addrs:
+                    return
+            except Exception:
+                pass
+            _free_ttnn_tensors(obj)
+            return
+        if isinstance(obj, (list, tuple, set)):
+            for x in obj:
+                _free_unaliased(x, seen)
+        elif isinstance(obj, dict):
+            for x in obj.values():
+                _free_unaliased(x, seen)
+
+    _free_unaliased(conds, keep)
 
 
 def step_scale_schedule(step_scale, n_step):
