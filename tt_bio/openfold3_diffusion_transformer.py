@@ -262,10 +262,12 @@ class _DiTBlock(Module):
                 layout=ttnn.TILE_LAYOUT, device=self.device, dtype=dt)
         return self._w_fc12_2p
 
-    def _lin_ckc(self):
+    def _lin_ckc(self, part="lin"):
         if self._act_dtype == ttnn.bfloat16:
             if _T.lever("dit_lofi"):
-                return self.ckc_lofi
+                mask = os.environ.get("TT_BIO_OF3_DIT_LOFI_MASK")
+                if not mask or part in mask.split(","):
+                    return self.ckc_lofi
             if _T.lever("dit_hifi2"):
                 return self.ckc_hifi2
         return self.compute_kernel_config
@@ -321,7 +323,7 @@ class _DiTBlock(Module):
         from . import dit_mcast
         l1 = self.l1(a)
         out_mc = l1.get("memory_config")
-        lin_ckc = self._lin_ckc()
+        lin_ckc = self._lin_ckc("attn")
         lin = lambda *a, **k: self._lin(*a, **l1, **k)  # noqa: E731
         bias = _cached(cache, (id(self), "pair_bias32"), lambda: self._fused_mask(z, mask_bias))
         _qkvg_sig = os.environ.get("TT_BIO_OF3_QKVG_SIG") == "1"
@@ -335,7 +337,7 @@ class _DiTBlock(Module):
             else:
                 _x_off = _z_off = 2 * self.idx * C_A
             _adaln_qkvg = dit_mcast.qkvg_adaln_10x12(
-                a, hoist[0], _z_off, _x_off, self.qkv_w, self.qkv_b, self.w_g, lin_ckc,
+                a, hoist[0], _z_off, _x_off, self.qkv_w, self.qkv_b, self.w_g, self._lin_ckc("qkv"),
                 sb_tensor=hoist[1], memory_config=out_mc, sig_gate=_qkvg_sig,
                 adaln_sig_poly=(os.environ.get("TT_BIO_DIT_ADALN_POLY") == "1"))
         if _adaln_qkvg is not None:
@@ -343,7 +345,7 @@ class _DiTBlock(Module):
             qkv, g = qkvg
         else:
             a_ln = self._fuse_adaln(a, s_hat, 0, hoist)
-            qkvg = (dit_mcast.qkvg_104(a_ln, self.qkv_w, self.qkv_b, self.w_g, lin_ckc,
+            qkvg = (dit_mcast.qkvg_104(a_ln, self.qkv_w, self.qkv_b, self.w_g, self._lin_ckc("qkv"),
                                        sig_gate=_qkvg_sig, memory_config=out_mc)
                     if (not self._wormhole and _T.lever("dit_qkvg_104")) else None)
             if qkvg is not None:
@@ -396,7 +398,7 @@ class _DiTBlock(Module):
             _ig_presig = bool(qkvg is not None and _qkvg_sig)
             if _use_ingate:
                 a2 = _mga_fn(
-                    o2, self.w_o, og_win if og_win is not None else og_tmp, a, lin_ckc,
+                    o2, self.w_o, og_win if og_win is not None else og_tmp, a, self._lin_ckc("gres"),
                     memory_config=out_mc, sig_gate=sig_cons, sig_bf16=sig_cons,
                     in_gate=g, in_gate_presig=_ig_presig)
                 if a2 is None:
@@ -444,7 +446,7 @@ class _DiTBlock(Module):
                     _x_off = _z_off = (2 * self.idx + 1) * C_A
                 lg_win = (hoist[2], (2 * idx_rel + 1) * C_A, C_A, None)
                 a2 = dit_mcast.fc12g_b2a_adaln_10x12(
-                    a, hoist[0], _z_off, _x_off, w2, self.w_lout, lg_win, lin_ckc,
+                    a, hoist[0], _z_off, _x_off, w2, self.w_lout, lg_win, self._lin_ckc("fc12"),
                     sb_tensor=hoist[1], memory_config=out_mc,
                     exact_partials=not _T.lever("dit_fc12g_f32"),
                     mul_fpu=_T.lever("dit_fc12g_fpu"),
@@ -461,7 +463,7 @@ class _DiTBlock(Module):
                 _use_10x12 = os.environ.get("TT_BIO_DIT_10X12") == "1"
                 _f12_fn = dit_mcast.fc12g_b2a_10x12 if _use_10x12 else dit_mcast.fc12g_b2a_8x12
                 a2 = _f12_fn(
-                    a_t, w2, self.w_lout, lg_win if lg_win is not None else lg_tmp, a, lin_ckc,
+                    a_t, w2, self.w_lout, lg_win if lg_win is not None else lg_tmp, a, self._lin_ckc("fc12"),
                     memory_config=out_mc,
                     exact_partials=not _T.lever("dit_fc12g_f32"),
                     mul_fpu=_T.lever("dit_fc12g_fpu"),
@@ -570,8 +572,8 @@ class _DiTBlock(Module):
         fits = _T._l1_fits(_T._padded_bytes(tuple(a.shape), elem), 12.0, _T._PAIR_L1_CONSUMER_RESERVE)
         return {"memory_config": ttnn.L1_MEMORY_CONFIG} if fits else {}
 
-    def _lin(self, x, w, bias=None, activation=None, **kw):
-        ckc = self._lin_ckc()
+    def _lin(self, x, w, bias=None, activation=None, compute_kernel_config=None, **kw):
+        ckc = self._lin_ckc("lin") if compute_kernel_config is None else compute_kernel_config
         if activation == "sigmoid":
             activation = _T.mm_sigmoid(ckc, f32=self._act_dtype == ttnn.float32)
         return ops.linear(x, w, bias=bias, activation=activation, compute_kernel_config=ckc, core_grid=CORE_GRID_MAIN,
@@ -587,7 +589,7 @@ class _DiTBlock(Module):
         """linear_z(LN_z(z)), per pair position."""
         zn = ttnn.layer_norm(z, weight=self.ln_z_w, epsilon=1e-5,
                              compute_kernel_config=self.compute_kernel_config)
-        zb = self._lin(zn, self.w_lin_z)
+        zb = self._lin(zn, self.w_lin_z, compute_kernel_config=self._lin_ckc("zb"))
         ttnn.deallocate(zn)
         return zb
 
@@ -871,7 +873,7 @@ class OF3DiffusionTransformer(Module):
         blk = self.blocks[0]
         if out_dt is not None and not blk._wormhole:
             return ttnn.linear(x, w, bias=bias, activation=activation, dtype=out_dt,
-                               compute_kernel_config=blk._lin_ckc(), core_grid=_T.CORE_GRID_MAIN)
+                               compute_kernel_config=blk._lin_ckc("hoist"), core_grid=_T.CORE_GRID_MAIN)
         g = x.device().compute_with_storage_grid_size()
         mt, nt = -(-x.padded_shape[-2] // TILE), w.padded_shape[-1] // TILE
         pm, pn = -(-mt // g.y), -(-nt // g.x)
@@ -1106,7 +1108,7 @@ class OF3DiffusionTransformer(Module):
         if cond_plan is not None:
             g_ch, pc_scb, pc_g, mt_tot = cond_plan
             chunks = self._cond_chunks(g_ch)
-            ckc = self.blocks[0]._lin_ckc()
+            ckc = self.blocks[0]._lin_ckc("hoist")
             s_hat = ttnn.layer_norm(s_d, epsilon=1e-5, compute_kernel_config=self.compute_kernel_config,
                                     memory_config=ttnn.L1_MEMORY_CONFIG)
             s_d_l1 = s_d if l1 else ttnn.to_memory_config(s_d, ttnn.L1_MEMORY_CONFIG)
