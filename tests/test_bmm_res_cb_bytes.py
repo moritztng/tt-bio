@@ -98,16 +98,17 @@ def test_plan_whole_ch_fits_small_shapes_and_declines_512():
     assert bmm_res._plan_whole_ch(16, 16, 16, b8, b8, b8, False) is None
 
 
-def test_bh_dram_lever_is_opt_in_and_plans_fit():
+def test_bh_dram_lever_is_bh_default_and_plans_fit():
     from types import SimpleNamespace
     from tt_bio.rfd4 import trunk as R
 
     assert "trimul_bres_bh_dram" in tenstorrent.LEVERS
     assert "trimul_bres_bh_dram" in tenstorrent.UNGRADED_LEVERS
     assert "trimul_bres_bh_dram" in R.TRAIN_DROPS
+    assert "trimul_bres_bh_dram" in R.BH_NORMAL_LEVERS
+    assert "trimul_bres_bh_dram" in R.BH_FAST_LEVERS
     for s in (tenstorrent.NORMAL_LEVERS, tenstorrent.FAST_LEVERS,
               R.NORMAL_LEVERS, R.FAST_LEVERS,
-              R.BH_NORMAL_LEVERS, R.BH_FAST_LEVERS,
               R.WH_NORMAL_LEVERS, R.WH_FAST_LEVERS):
         assert "trimul_bres_bh_dram" not in s
 
