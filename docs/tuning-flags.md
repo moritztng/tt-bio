@@ -844,6 +844,30 @@ CA-lDDT `-0.0050 [-0.0102, -0.0014]`, pose median `2.135 A` vs `2.957 A` floor, 
 CA-lDDT `-0.0004 [-0.0061, +0.0052]`, pose median `1.254 A` vs `1.301 A` floor, reproducible subset
 `0.303 A`. An 8-leg size sweep passes `--fast` and `--normal` at 256, 768, 1088 and 1536 tokens.
 
+The follow-on `BXF-ESMF-25X` stack (`wk/bxf-esmf-25x`) adds batched `ESMC-6B` language-model and
+input-embedder execution, fused 120-core atom kernels (`ef2_atom_ffn_fused`, `ef2_atom_out_res`,
+`ef2_atom_qknorm_rope`), DiT/AdaLN fusion (`dit_fc12g_b2a_96`, `dit_fc12g_fpu`, `dit_qkvg_sig`,
+`dit_kv_res`, `dit_mask8`, `ef2_shoist_fast`, `ef2_shoist_b8out`, `ef2_adaln_g1_fast`,
+`ef2_adaln_fsig`, `ef2_sc_in_hoist`), `ef2_lm6_lofi`, `ef2_conf_exp_bf16`, `ef2_cond_pair_ws`,
+`ef2_coda2_b8`, `ef2_disto_lane`, `ef2_qkvg_l1`, `ef2_atom_l1`, `pair_bfp8z`, and stock LM
+SDPA/LayerNorm (`lm_sdpa_stock`, `lm_ln_stock`) on Blackhole `--fast`. Two precision guards keep
+the stack inside the fast bar: `bfp8_pack_precise=True` with `T2_Z8_FP32=1` on the `bfloat8_b` pair
+writers (`pair_swiglu_ws`, `trimul_tail_res`), and keeping the `sdpa32` attention mask in
+`bfloat16` whenever `key_mask` is set under `dit_mask8` (so padded keys do not flush real pair
+biases in a shared `bfloat8_b` exponent block). On Blackhole Galaxy (160 W, in-fold AICLK
+1343 MHz median / 1318 MHz min, `cfcb_512`, 3 recycles, 200 steps, 1 sample, default
+`TT_BIO_LEVERS` unset, `771634a39`), `fold_many` at `B=6, workers=1` runs in `2.7363 s/fold/chip`
+(`2.54x` vs 8x A100 ColabFold-CUDA at `1.7396 s`, 5 reps `[2.7271, 2.7363, 2.7234, 2.7474,
+2.7878]`), and `B=1` runs in `3.3003 s/fold` (`2.11x`). Graded against the `23d2d7eb3` Blackhole
+`--fast` default on 55 paired folds per set (`0` failed/non-finite), both sets pass the fast bar:
+512-token set (unpadded twin `d9e7ced4a`) pLDDT `-0.0050 [-0.0096, -0.0004]`, DockQ `+0.0020
+[-0.0096, +0.0129]`, CA-lDDT `-0.0067 [-0.0092, -0.0041]`, pose median `2.183 A` vs `3.475 A`
+floor, docking `38/55 -> 38/55`; full-length set (`771634a39`) pLDDT `-0.0035 [-0.0065, -0.0010]`,
+DockQ `-0.0062 [-0.0495, +0.0367]`, CA-lDDT `-0.0055 [-0.0099, -0.0020]`, TM `-0.0106 [-0.0225,
+-0.0015]`, ipTM `-0.0079 [-0.0397, +0.0156]`, pose median `1.240 A` vs `1.311 A` floor,
+reproducible subset `0.280 A`, docking `37/55 -> 37/55`. A 10-leg size sweep passes `--fast` and
+`--normal` at 256, 515 (padded), 768, 1088 and 1536 tokens (`10/10` ok).
+
 **Accuracy: moves, inside the fast bar.** On 11 complexes x 4 seeds on Blackhole, ESMFold2-Fast
 `--fast` against the same mode without the stack: CA-lDDT -0.0000 [-0.0003, +0.0002], TM-score
 +0.0013, docking success 24/44 in both arms. ESMFold2 with the stack in normal mode clears the fast
@@ -1388,6 +1412,21 @@ and NOC 1, uses 2x2 output subblocks, overlaps `b` reads with output writes, and
 12.0262 median; +2.06% raw mean, +3.04% raw median; @1350: 11.3745 to 11.0447 mean, +2.90%, 1.0299x; 11.3336 to
 11.0196 median, +2.77%) with identical digests across all 6 warm legs (`dd62fed92c0e`). Wormhole, default lever sets,
 and R4T training are unchanged.
+
+Opt-in for RFD4 on Wormhole (off by default, not in any default lever set, in `UNGRADED_LEVERS` and `TRAIN_DROPS`):
+`TT_BIO_LEVERS=+trimul_bres_wh_dram` reuses the balanced-NOC split-B `bmm_res` kernels (`reader_bs.cpp`,
+`compute_bs.cpp`, `writer_bs.cpp`) for `[4, 256, 352, 352]` `bfloat8_b` (`tri_out`: `b_split_cols=9, tail_split=4,
+a_depth=11, a_bulk, b_ovlp, b0_ovlp, b_pace=10, a_pace=16`, 418,880 B L1; `tri_in`: `b_split_cols=7, tail_split=4,
+a_depth=2, b_ovlp, b0_ovlp, b_pace=4`, 333,696 B L1). `b_pace` keeps WH DRAM/NOC FIFOs from saturating behind a
+single barrier across 72 cores, and `m2n2` stays off on odd `mt=11, nt=11`. On `.103` chip 25 (`sweep_v4`),
+standalone `352 b4` calls drop from 2.4714 to 1.9489 ms (`tri_out`, 163.64 to 207.51 GB/s, 89.0% of roof, AICLK
+1000 MHz) and 2.5644 to 1.9661 ms (`tri_in`, 157.71 to 205.70 GB/s, 88.2% of roof, AICLK 992 MHz), both bit-equal
+(`max_abs=0.0`). In a 3-pair alternating single-chip ABBA at `336 b4` (`.103` chip 20, AICLK 1000 MHz median all
+6 legs, min 982-990 MHz, `BR_WH_COUNTS` `bs_served=5040` on cand / `0` on base), warm `design_s` drops from
+12.2942 to 11.9522 s/design mean (-0.3419 s/design, +2.78%, 1.0286x; median 12.2963 to 11.9512, -0.3450 s/design,
++2.81%, 1.0289x; wall mean 12.5565 to 12.2153, -0.3412 s/design, +2.72%, 1.0279x). All 6 legs share identical warm
+(`c9b83ba6ed1df859`), compile b1 (`639e2f0221f2a05b`), and compile b4 (`1c9382de51cd6d0f`) digests. Blackhole,
+`WHOLE_CH=False`, default lever sets, and R4T training are unchanged.
 
 Default on for RFD4 on Wormhole (normal and `--fast`, `WH_NORMAL_LEVERS` / `WH_FAST_LEVERS`): `pair_block_lofi_h2` runs
 the pair transition's fused LayerNorm and pair-bias path at HiFi2 with bf16 temporaries (keeping `mean` in fp32),
