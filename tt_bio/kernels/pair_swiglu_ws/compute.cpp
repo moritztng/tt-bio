@@ -227,8 +227,11 @@ struct LnCbs {
 #endif
 
 
+#if defined(WS_PB) || defined(WS_STATS)
+constexpr uint32_t cb_zb = 6;
+#endif
 #ifdef WS_PB
-constexpr uint32_t cb_zb = 6, cb_pw = 7, cb_one = 15, cb_sq = 28, cb_pb = 30;
+constexpr uint32_t cb_pw = 7, cb_one = 15, cb_sq = 28, cb_pb = 30;
 #ifdef WS_PB_NO_ZB_PACK
 constexpr uint32_t cb_zb_sync = 24;
 #endif
