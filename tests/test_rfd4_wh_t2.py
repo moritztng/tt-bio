@@ -8,7 +8,7 @@ from tt_bio import tenstorrent as T, trimul_tail as TT
 from tt_bio.rfd4 import trunk as R
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-PROMOTED_WH = ("t2_ln_nogb", "t2_retile_batch", "t2_sbw4")
+PROMOTED_WH = ("t2_ln_nogb", "t2_retile_batch", "t2_sbw4", "t2_sig_lut2")
 OPT_IN_ONLY = ("t2_lofi",)
 NEW_LEVERS = PROMOTED_WH + OPT_IN_ONLY
 
@@ -23,7 +23,7 @@ def test_wh_t2_levers_isolation_and_promotion():
         assert name not in T.FAST_LEVERS
         assert name not in R.NORMAL_LEVERS
         assert name not in R.FAST_LEVERS
-    for name in ("t2_retile_batch", "t2_sbw4", "t2_lofi"):
+    for name in ("t2_retile_batch", "t2_sbw4", "t2_sig_lut2", "t2_lofi"):
         assert name not in R.BH_NORMAL_LEVERS
         assert name not in R.BH_FAST_LEVERS
     assert "t2_ln_nogb" in R.BH_NORMAL_LEVERS
@@ -164,13 +164,15 @@ def test_compute_and_reader_kernel_invariants():
     assert "weight_mcast::send<7>(addr, bytes, 1);" in reader
 
 
-def test_t2_sig_lut2_opt_in_wh_t2_only_and_amod_guard(monkeypatch):
+def test_t2_sig_lut2_wh_promoted_t2_only_and_amod_guard(monkeypatch):
     assert "t2_sig_lut2" in T.LEVERS
     assert "t2_sig_lut2" in T.UNGRADED_LEVERS
     assert "t2_sig_lut2" in R.TRAIN_DROPS
     for s in (T.NORMAL_LEVERS, T.FAST_LEVERS, R.NORMAL_LEVERS, R.FAST_LEVERS,
-              R.WH_NORMAL_LEVERS, R.WH_FAST_LEVERS, R.BH_NORMAL_LEVERS, R.BH_FAST_LEVERS):
+              R.BH_NORMAL_LEVERS, R.BH_FAST_LEVERS):
         assert "t2_sig_lut2" not in s
+    for s in (R.WH_T2_LEVERS, R.WH_NORMAL_LEVERS, R.WH_FAST_LEVERS):
+        assert "t2_sig_lut2" in s
 
     monkeypatch.setattr(TT, "SIGPOLY_OV", None)
     monkeypatch.setattr(TT, "SIGPOLY", True)
