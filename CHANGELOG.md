@@ -20,6 +20,17 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
   unique/arm; grade-arm `12.6550 -> 12.2143 s/design`). ([details](docs/tuning-flags.md#tt_bio_levers)).
 
 ### Added
+- **Opt-in Blackhole DRAM split-B `bmm_res` lever for RFD4 `512 b4`** (`TT_BIO_LEVERS=+trimul_bres_bh_dram`, off by
+  default, in `UNGRADED_LEVERS` and `TRAIN_DROPS`). Adds balanced-NOC split-B kernels (`reader_bs.cpp`,
+  `compute_bs.cpp`, `writer_bs.cpp`) for `[4, 256, 512, 512]` `bfloat8_b` with 2x2 output subblocks, read/write
+  overlap, `b0_ovlp` (`tri_out`), batched output drain (`out_depth=4, out_batch=True`), and even-row `tail_split=3`
+  (`6+6+4`, `tri_in`). On `qb2` card 0 (`p300c-dev`), standalone calls improve from 2.5514 to 2.2407 ms (`tri_out`,
+  335.36 to 381.86 GB/s, AICLK 1168 MHz) and 2.8283 to 2.4361 ms (`tri_in`, 302.53 to 351.23 GB/s, AICLK 1218 MHz),
+  both bit-equal (`max_abs=0.0`). On 3-pair alternating single-chip ABBA at `512 b4` (`qb2:0`, AICLK 1225-1250 MHz
+  median), warm `design_s` drops from 12.3474 to 12.0932 s/design mean (+2.06% raw, +3.04% median; @1350: 11.3745 to
+  11.0447 mean, +2.90%, 1.0299x; 11.3336 to 11.0196 median, +2.77%) with one identical digest across all 6 warm legs
+  (`dd62fed92c0e`). Zero default lever-set diffs; Wormhole and R4T training are unchanged
+  ([details](docs/tuning-flags.md#tt_bio_levers)).
 - **Opt-in Blackhole `trimul_t2pk` levers for RFD4 (`t2_pk_mb4`, `t2_rt_alias`, `t2_pk_in1`) and default CB-order fix**
   (off by default, listed in `LEVERS`, `UNGRADED_LEVERS`, and `TRAIN_DROPS`; zero default lever-set diffs).
   `t2_pk_mb4` allows `Mb=4` when the default block has `Mb < 4`, `t2_rt_alias` aliases T2PK retile scratch `c_28`
