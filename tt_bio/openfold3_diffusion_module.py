@@ -353,13 +353,14 @@ class OF3DiffusionModule(Module):
 
     def _lin(self, x, w, activation=None):
         import os as _os
-        cg = (None if (_os.environ.get("TT_BIO_OF3_AUTO_CG") == "1"
+        _dm_h2 = _os.environ.get("TT_BIO_OF3_DM_HIFI2") == "1"
+        cg = (None if ((_os.environ.get("TT_BIO_OF3_AUTO_CG") == "1" or _dm_h2)
                        and len(x.shape) == 3 and int(x.shape[1]) > 1024
                        and (int(x.shape[-1]) in (256, 512)
                             or (int(x.shape[-1]) == 128 and int(w.shape[-1]) >= 512)))
               else CORE_GRID_MAIN)
         return ops.linear(x, w, activation=activation,
-                          compute_kernel_config=self.compute_kernel_config,
+                          compute_kernel_config=_dm_lin_ckc(self),
                           core_grid=cg)
 
     def __call__(self, si_trunk, si, zij, cl0, plm0, rl_noisy, xl_noisy,
