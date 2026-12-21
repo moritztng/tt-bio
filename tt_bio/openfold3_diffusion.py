@@ -162,12 +162,13 @@ class OF3DiffusionConditioning(Module):
         if fuse_plp:
             wgc_d = self.__dict__.get("_pair_wgc_288_cache")
             if wgc_d is None:
+                import torch as _torch
                 lnw = ttnn.to_torch(self.ln_z).double().reshape(267)
                 wz = ttnn.to_torch(self.w_lin_z).double()
                 if wz.shape != (267, 128):
                     return None
                 wg = lnw[:, None] * wz
-                wgc = torch.zeros(288, 128, dtype=torch.float32)
+                wgc = _torch.zeros(288, 128, dtype=_torch.float32)
                 wgc[:267] = (wg - wg.mean(dim=0, keepdim=True)).float()
                 wgc_d = ttnn.from_torch(wgc, dtype=ttnn.bfloat16,
                                         layout=ttnn.TILE_LAYOUT, device=self.device)
