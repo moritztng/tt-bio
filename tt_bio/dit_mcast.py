@@ -33,6 +33,8 @@ K_CMP_8X8 = str(KDIR / "compute_8x8.cpp")
 K_FC12G_B2A_8X8_R = str(KDIR / "reader_fc12g_b2a_8x8.cpp")
 K_FC12G_B2A_8X8_W = str(KDIR / "writer_fc12g_b2a_8x8.cpp")
 K_FC12G_B2A_8X8_C = str(KDIR / "compute_fc12g_b2a_8x8.cpp")
+K_QKVG_8X8_R = str(KDIR / "reader_qkvg_8x8.cpp")
+K_QKVG_8X8_W = str(KDIR / "writer_qkvg_8x8.cpp")
 
 TILE_HW = 32
 STATS_GRES = [0, 0]   # served, declined
@@ -44,6 +46,7 @@ _QKVG_104_CACHE: dict = {}
 _QKVG_BQ_B8_CACHE: dict = {}
 _GRES_8X8_CACHE: dict = {}
 _FC12G_B2A_8X8_CACHE: dict = {}
+_QKVG_8X8_CACHE: dict = {}
 
 
 def _cb(idx, crs, dtype, page_size, total_size):
@@ -849,3 +852,149 @@ def fc12g_b2a_8x8(a, w2_8, w_ba, gate, resid, ckc, *, memory_config=None,
 
     STATS_FUSED[0] += 1
     return ttnn.generic_op([a, w2_8, w_ba, gate_t, resid, out], prog)
+
+
+def qkvg_8x8(x, wq, bq, wg, ckc, *, memory_config=None, ovlp_out=True, sig_gate=False):
+    """Zero-RTA 64-core (8x8) Wormhole fused `qkv = x @ wq + bq`, `g = [sigmoid](x @ wg)`.
+    Supports both bf16 and bfp8_b weights (wq.dtype == wg.dtype). Pure 8x8 rectangle:
+    c_idx 0..5 -> 16 QKV tiles/core (96 total), c_idx 6..7 -> 16 G tiles/core (32 total).
+    Reuses compute_qkvg_104.cpp directly. Returns (oq, og) or None if ineligible.
+    """
+    dev = x.device()
+    gs = dev.compute_with_storage_grid_size()
+    gx, gy = int(gs.x), int(gs.y)
+    if gx < 8 or gy < 8:
+        STATS_QKVG[1] += 1
+        return None
+
+    x_sh = [int(d) for d in x.padded_shape]
+    m_tot = 1
+    for d in x_sh[:-1]:
+        m_tot *= d
+    Mt = m_tot // TILE_HW
+    m_chunks = Mt // 16 if (Mt >= 16 and Mt % 16 == 0) else 0
+    if (
+        m_chunks < 1
+        or x_sh[-1] != 768
+        or [int(d) for d in wq.padded_shape] != [768, 3072]
+        or [int(d) for d in wg.padded_shape] != [768, 1024]
+        or int(bq.padded_shape[-1]) != 3072
+        or x.dtype != ttnn.bfloat16
+        or bq.dtype not in (ttnn.bfloat16, ttnn.bfloat8_b)
+        or wq.dtype not in (ttnn.bfloat16, ttnn.bfloat8_b)
+        or wg.dtype != wq.dtype
+        or x.layout != ttnn.TILE_LAYOUT
+        or bq.layout != ttnn.TILE_LAYOUT
+        or wq.layout != ttnn.TILE_LAYOUT
+        or wg.layout != ttnn.TILE_LAYOUT
+        or any(t.memory_config().memory_layout != ttnn.TensorMemoryLayout.INTERLEAVED for t in (x, wq, bq, wg))
+    ):
+        STATS_QKVG[1] += 1
+        return None
+
+    fid, approx, fp32, dst_full = ckc_args(ckc)
+    if not fp32:
+        STATS_QKVG[1] += 1
+        return None
+
+    mc_out = (ttnn.L1_MEMORY_CONFIG if m_chunks == 1 else ttnn.DRAM_MEMORY_CONFIG) if memory_config is None else memory_config
+    if mc_out.memory_layout != ttnn.TensorMemoryLayout.INTERLEAVED:
+        STATS_QKVG[1] += 1
+        return None
+
+    from tt_bio.tenstorrent import device_generation, CAPTURING
+    gen = device_generation()
+    if bq.dtype != wq.dtype:
+        if wq.dtype == ttnn.bfloat8_b:
+            bk = (gen, id(dev), bq.buffer_address())
+            bq_c = _QKVG_BQ_B8_CACHE.get(bk)
+            if bq_c is None:
+                if CAPTURING[0]:
+                    STATS_QKVG[1] += 1
+                    return None
+                _evict_stale(_QKVG_BQ_B8_CACHE, gen)
+                bq_c = ttnn.typecast(bq, ttnn.bfloat8_b)
+                _QKVG_BQ_B8_CACHE[bk] = bq_c
+            bq = bq_c
+        else:
+            STATS_QKVG[1] += 1
+            return None
+
+    oq = ttnn.allocate_tensor_on_device(ttnn.Shape(list(x_sh[:-1]) + [3072]), ttnn.bfloat16, ttnn.TILE_LAYOUT, dev, mc_out)
+    og = ttnn.allocate_tensor_on_device(ttnn.Shape(list(x_sh[:-1]) + [1024]), ttnn.bfloat16, ttnn.TILE_LAYOUT, dev, mc_out)
+
+    key = (
+        gen, id(dev), gx, gy, m_chunks, bool(ovlp_out), bool(sig_gate),
+        wq.dtype, bq.dtype,
+        x.memory_config().buffer_type, bq.memory_config().buffer_type,
+        wq.memory_config().buffer_type, wg.memory_config().buffer_type,
+        mc_out.buffer_type,
+        fid, approx, fp32, dst_full,
+    )
+    prog = _QKVG_8X8_CACHE.get(key)
+    if prog is None:
+        _evict_stale(_QKVG_8X8_CACHE, gen)
+        phys_x, phys_y, all_crs = _grid_64(dev)
+        c_groups = [
+            (ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(5, 7))]), 0, 8, 16),
+            (ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(6, 0), ttnn.CoreCoord(7, 7))]), 96, 8, 0),
+        ]
+
+        a_ts = tile_bytes(x.dtype)
+        w_ts = tile_bytes(wq.dtype)
+        b_ts = tile_bytes(bq.dtype)
+        o_ts = tile_bytes(oq.dtype)
+        out_slots = max(8, 2 * m_chunks) if m_chunks > 1 else 8
+        cbs = [
+            _cb(0, all_crs, x.dtype, a_ts, 48 * m_chunks * a_ts),
+            _cb(1, all_crs, wq.dtype, w_ts, 24 * w_ts),
+            _cb(2, all_crs, bq.dtype, b_ts, 16 * b_ts),
+            _cb(3, all_crs, wq.dtype, w_ts, 24 * w_ts),
+            _cb(4, all_crs, oq.dtype, o_ts, out_slots * 4 * o_ts),
+            _cb(5, all_crs, ttnn.bfloat16, a_ts, 2 * a_ts),
+        ]
+        sems = [ttnn.SemaphoreDescriptor(id=i, core_ranges=all_crs, initial_value=0) for i in range(7)]
+
+        ta_a = list(ttnn.TensorAccessorArgs(x).get_compile_time_args())
+        ta_b = list(ttnn.TensorAccessorArgs(bq).get_compile_time_args())
+        ta_wq = list(ttnn.TensorAccessorArgs(wq).get_compile_time_args())
+        ta_wg = list(ttnn.TensorAccessorArgs(wg).get_compile_time_args())
+        ta_oq = list(ttnn.TensorAccessorArgs(oq).get_compile_time_args())
+        ta_og = list(ttnn.TensorAccessorArgs(og).get_compile_time_args())
+
+        r_ct = [24, 8, 3, 96, 16] + phys_x + phys_y + ta_a + ta_b
+        w_ct = [96, 32, 16, 1 if ovlp_out else 0] + phys_x + phys_y + ta_wq + ta_wg + ta_oq + ta_og
+
+        q_defs = ([("QKVG_M_CHUNKS", str(m_chunks))] if m_chunks > 1 else []) + (
+            [("QKVG_SIG_GATE", "1")] if sig_gate else []
+        )
+        k_r = ttnn.KernelDescriptor(
+            kernel_source=K_QKVG_8X8_R, core_ranges=all_crs, compile_time_args=r_ct, defines=q_defs,
+            common_runtime_args=[x.buffer_address(), bq.buffer_address()],
+            config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.NOC_1),
+        )
+        k_w = ttnn.KernelDescriptor(
+            kernel_source=K_QKVG_8X8_W, core_ranges=all_crs, compile_time_args=w_ct, defines=q_defs,
+            common_runtime_args=[wq.buffer_address(), wg.buffer_address(), oq.buffer_address(), og.buffer_address()],
+            config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_0),
+        )
+        c_cfg = ttnn.ComputeConfigDescriptor(
+            math_fidelity=fid, fp32_dest_acc_en=fp32, math_approx_mode=approx, dst_full_sync_en=dst_full,
+        )
+        k_cs = [
+            ttnn.KernelDescriptor(
+                kernel_source=K_QKVG_104_C, core_ranges=crs,
+                compile_time_args=[24, 8, 3, 96, ns0, nsub, nq], defines=q_defs,
+                config=c_cfg,
+            )
+            for crs, ns0, nsub, nq in c_groups
+        ]
+        prog = ttnn.ProgramDescriptor(kernels=[k_r, k_w] + k_cs, cbs=cbs, semaphores=sems)
+        _QKVG_8X8_CACHE[key] = prog
+    else:
+        prog.kernels[0].common_runtime_args = [x.buffer_address(), bq.buffer_address()]
+        prog.kernels[1].common_runtime_args = [wq.buffer_address(), wg.buffer_address(), oq.buffer_address(), og.buffer_address()]
+
+    STATS_QKVG[0] += 1
+    ttnn.generic_op([x, wq, bq, wg, oq, og], prog)
+    return oq, og
