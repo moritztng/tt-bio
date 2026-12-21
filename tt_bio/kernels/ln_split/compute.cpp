@@ -20,8 +20,24 @@
 #include "api/compute/reduce.h"
 #include "api/compute/tile_move_copy.h"
 #include "api/compute/eltwise_unary/rsqrt.h"
+#if defined(LN_G1_FAST) && LN_G1_FAST
+#define LN_FAST_MEAN 1
+#define LN_FAST_VAR 1
+#define LN_BLK 4
+#if defined(LN_RFID_LOFI) && LN_RFID_LOFI
+#define LN_RFID MathFidelity::LoFi
+#define LN_QFID MathFidelity::LoFi
+#else
+#define LN_RFID MathFidelity::HiFi2
+#define LN_QFID MathFidelity::HiFi2
+#endif
+#define LN_CFID MathFidelity::HiFi2
+#endif
 #include "../trimul_gin_moved/sigmoid_poly.hpp"
 #include "../common/ln_prologue.hpp"
+#if defined(LN_FAST_SIG) && LN_FAST_SIG
+#include "../dit_ew_f32/dit_ew_sfpu.hpp"
+#endif
 
 constexpr uint32_t KC = get_compile_time_arg_val(0);
 constexpr uint32_t G = get_compile_time_arg_val(1);
@@ -158,6 +174,20 @@ ALWI void sigmoid_bf16_gamma() {
     cb_reserve_back(cb_sig, KC);
     reconfig_data_format_srca(cb_gamma);
     pack_reconfig_data_format(cb_sig);
+#if defined(LN_FAST_SIG) && LN_FAST_SIG
+    MATH((ckernel::sfpu::_dit_ew_sfpu_init_()));
+    for (uint32_t i0 = 0; i0 < KC; i0 += 4) {
+        const uint32_t n = KC - i0 < 4 ? KC - i0 : 4;
+        tile_regs_acquire();
+        copy_tile_to_dst_init_short(cb_gamma);
+        for (uint32_t j = 0; j < n; ++j) copy_tile(cb_gamma, i0 + j, j);
+        for (uint32_t j = 0; j < n; ++j) dit_ew_f32_tile<0, 0, 2>(j);
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_tile_block(0, cb_sig, n);
+        tile_regs_release();
+    }
+#else
     for (uint32_t i0 = 0; i0 < KC; i0 += 4) {
         const uint32_t n = KC - i0 < 4 ? KC - i0 : 4;
         tile_regs_acquire();
@@ -172,6 +202,7 @@ ALWI void sigmoid_bf16_gamma() {
         for (uint32_t j = 0; j < n; ++j) pack_tile(j, cb_sig);
         tile_regs_release();
     }
+#endif
     cb_push_back(cb_sig, KC);
     cb_pop_front(cb_gamma, KC);
 }
@@ -183,26 +214,71 @@ void kernel_main() {
     cb_wait_front(cb_eps, 1);
 #endif
 
-    ln_prologue::row_mean<LnCbs>(cb_x, cb_p1, false);         // partial sum / K
-    sum_parts(cb_parts1, cb_mean);                        // mean
-    cb_wait_front(cb_mean, 1);
-    center_and_square();
-    cb_pop_front(cb_x, KC);
-    cb_pop_front(cb_mean, 1);
-    cb_wait_front(cb_xc, KC);
-    ln_prologue::row_mean<LnCbs>(cb_tmp, cb_p2, true);        // partial sum (x - mean)^2 / K
-    if constexpr (SIG_W && HAS_W) sigmoid_bf16_gamma();       // overlaps writer all-gather of cb_parts2
-    sum_parts(cb_parts2, cb_var);                         // biased variance
+#if defined(LN_G1_FAST) && LN_G1_FAST
+    if constexpr (G == 1 && (KC % 2 == 0)) {
 #if defined(LN_FAST) && LN_FAST
-    cb_wait_front(cb_eps, 1);
+        cb_wait_front(cb_eps, 1);
 #endif
-    ln_prologue::rstd<LnCbs>();
+        ln_prologue::row_stats<LnCbs, true>();
+        if constexpr (SIG_W && HAS_W) sigmoid_bf16_gamma();
+    } else
+#endif
+    {
+        if constexpr (G == 1) {
+            ln_prologue::row_mean<LnCbs>(cb_x, cb_mean, false);   // full row mean
+        } else {
+            ln_prologue::row_mean<LnCbs>(cb_x, cb_p1, false);     // partial sum / K
+            sum_parts(cb_parts1, cb_mean);                        // mean
+        }
+        cb_wait_front(cb_mean, 1);
+        center_and_square();
+        cb_pop_front(cb_x, KC);
+        cb_pop_front(cb_mean, 1);
+        cb_wait_front(cb_xc, KC);
+        if constexpr (G == 1) {
+            ln_prologue::row_mean<LnCbs>(cb_tmp, cb_var, true);   // full row biased variance
+            if constexpr (SIG_W && HAS_W) sigmoid_bf16_gamma();
+        } else {
+            ln_prologue::row_mean<LnCbs>(cb_tmp, cb_p2, true);    // partial sum (x - mean)^2 / K
+            if constexpr (SIG_W && HAS_W) sigmoid_bf16_gamma();   // overlaps writer all-gather of cb_parts2
+            sum_parts(cb_parts2, cb_var);                         // biased variance
+        }
+#if defined(LN_FAST) && LN_FAST
+        cb_wait_front(cb_eps, 1);
+#endif
+        ln_prologue::rstd<LnCbs>();
+    }
 #if defined(LN_FAST) && LN_FAST
     if constexpr (HAS_W && HAS_B && FULL) {
         constexpr uint32_t cb_w = SIG_W ? cb_sig : cb_gamma;
         cb_wait_front(cb_w, KC);
         cb_wait_front(cb_beta, KC);
         pack_reconfig_data_format(cb_out);
+#if defined(LN_G1_FAST) && LN_G1_FAST
+        for (uint32_t i0 = 0; i0 < KC; i0 += 4) {
+            const uint32_t n = KC - i0 < 4 ? KC - i0 : 4;
+            cb_reserve_back(cb_out, n);
+            reconfig_data_format(cb_xc, cb_rstd);
+            mul_bcast_cols_init_short(cb_xc, cb_rstd);
+            tile_regs_acquire();
+            for (uint32_t j = 0; j < n; ++j) mul_tiles_bcast_cols(cb_xc, cb_rstd, i0 + j, 0, j);
+            reconfig_data_format_srcb(cb_w);
+            binary_dest_reuse_tiles_init<EltwiseBinaryType::ELWMUL, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_w);
+            for (uint32_t j = 0; j < n; ++j)
+                binary_dest_reuse_tiles<EltwiseBinaryType::ELWMUL, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_w, i0 + j, j);
+            reconfig_data_format_srcb(cb_beta);
+            binary_dest_reuse_tiles_init<EltwiseBinaryType::ELWADD, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_beta);
+            for (uint32_t j = 0; j < n; ++j) {
+                binary_dest_reuse_tiles<EltwiseBinaryType::ELWADD, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_beta, i0 + j, j);
+                round_bf16_rne_tile(j);
+            }
+            tile_regs_commit();
+            tile_regs_wait();
+            pack_tile_block(0, cb_out, n);
+            tile_regs_release();
+            cb_push_back(cb_out, n);
+        }
+#else
         cb_reserve_back(cb_out, KC);
         for (uint32_t i0 = 0; i0 < KC; i0 += 4) {
             const uint32_t n = KC - i0 < 4 ? KC - i0 : 4;
@@ -226,6 +302,7 @@ void kernel_main() {
             tile_regs_release();
         }
         cb_push_back(cb_out, KC);
+#endif
         cb_pop_front(cb_xc, KC);
         cb_pop_front(cb_rstd, 1);
         if constexpr (SIG_W) cb_pop_front(cb_sig, KC);

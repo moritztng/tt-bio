@@ -75,6 +75,42 @@ def window_starts(w_pt: torch.Tensor):
     return buf, k_span
 
 
+def window_starts_from_tok_idx(tok_idx: torch.Tensor, ref_mask: torch.Tensor, num_tokens: int, num_atoms: int | None = None):
+    """O(B * Na) equivalent of `window_starts(scatter_m)` computed directly from token indices and mask."""
+    if tok_idx.ndim != 2 or ref_mask.ndim != 2 or tok_idx.shape != ref_mask.shape:
+        raise ValueError(f"expected matching [B, Na] tensors, got {tuple(tok_idx.shape)} and {tuple(ref_mask.shape)}")
+    B, Na = (int(d) for d in tok_idx.shape)
+    L = int(num_tokens)
+    if num_atoms is not None and int(num_atoms) != Na:
+        raise ValueError(f"num_atoms={num_atoms} does not match tok_idx.shape[1]={Na}")
+    if L == 0 or Na == 0 or L % TILE or Na % TILE:
+        return None, 0
+    Mt, Kt = L // TILE, Na // TILE
+    ti = tok_idx.to(torch.int64)
+    valid = (ref_mask != 0) & (ti >= 0) & (ti < L)
+    k_lo = torch.full((B * Mt,), Kt, dtype=torch.int64, device=ti.device)
+    k_hi = torch.zeros((B * Mt,), dtype=torch.int64, device=ti.device)
+    has_nz = torch.zeros((B * Mt,), dtype=torch.bool, device=ti.device)
+    if bool(valid.any().item()):
+        b_idx = torch.arange(B, dtype=torch.int64, device=ti.device).unsqueeze(1).expand(B, Na)
+        kt_idx = (torch.arange(Na, dtype=torch.int64, device=ti.device) // TILE).unsqueeze(0).expand(B, Na)
+        rows = (b_idx * Mt + (ti // TILE))[valid]
+        kts = kt_idx[valid]
+        k_lo.scatter_reduce_(0, rows, kts, reduce="amin", include_self=True)
+        k_hi.scatter_reduce_(0, rows, kts + 1, reduce="amax", include_self=True)
+        has_nz[rows] = True
+    spans = torch.where(has_nz, k_hi - k_lo, torch.zeros_like(k_lo))
+    k_span = int(spans.max().item()) if spans.numel() else 0
+    k_span = max(K_CHUNK, -(-k_span // K_CHUNK) * K_CHUNK)
+    if k_span >= Kt:
+        return None, 0
+    k_start = torch.where(has_nz, torch.clamp(k_lo, max=Kt - k_span), torch.zeros_like(k_lo))
+    pad_len = ((B * Mt + 7) // 8) * 8
+    buf = torch.zeros((1, pad_len), dtype=torch.int32, device=ti.device)
+    buf[0, :B * Mt] = k_start.to(torch.int32)
+    return buf, k_span
+
+
 def build_window_meta(w_pt: torch.Tensor, dev):
     """`window_starts` plus the device upload: `(starts_tt, k_span)`, `starts_tt` a `[1, L]` uint32 ROW_MAJOR
     DRAM tensor. `(None, 0)` when `window_starts` finds nothing to save."""
