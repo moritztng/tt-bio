@@ -988,12 +988,12 @@ def matmul_gate_add_8x8(x, w, gate, resid, ckc, *, memory_config=None, kb=None, 
 
     win = mm_gres.gate_window(gate, Mt)
     fid, approx, fp32, dst_full = ckc_args(ckc)
-    if (win is None or win[3] != 0
+    if (win is None
             or (gate[2] if isinstance(gate, tuple) else int(gate.shape[-1])) != 768
             or not bool(fp32) or (sig_gate and win[0].dtype not in (ttnn.bfloat16, ttnn.float32))):
         STATS_GRES[1] += 1
         return None
-    gate_t, g_page0, g_stride, _ = win
+    gate_t, g_page0, g_stride, g_shared = win
 
     m_chunks = Mt // 16
     if kb is None:
@@ -1061,7 +1061,7 @@ def matmul_gate_add_8x8(x, w, gate, resid, ckc, *, memory_config=None, kb=None, 
 
         k_in0 = ttnn.KernelDescriptor(
             kernel_source=K_IN0_8X8, core_ranges=all_crs, compile_time_args=in0_ct,
-            common_runtime_args=[x.buffer_address(), gate_t.buffer_address(), resid.buffer_address(), g_page0],
+            common_runtime_args=[x.buffer_address(), gate_t.buffer_address(), resid.buffer_address(), g_page0, g_shared],
             defines=sig_defs,
             config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.NOC_1),
         )
@@ -1080,7 +1080,7 @@ def matmul_gate_add_8x8(x, w, gate, resid, ckc, *, memory_config=None, kb=None, 
         _GRES_8X8_CACHE[key] = prog
     else:
         prog.kernels[0].common_runtime_args = [
-            x.buffer_address(), gate_t.buffer_address(), resid.buffer_address(), g_page0
+            x.buffer_address(), gate_t.buffer_address(), resid.buffer_address(), g_page0, g_shared
         ]
         prog.kernels[1].common_runtime_args = [w.buffer_address(), out.buffer_address()]
 
@@ -1131,12 +1131,12 @@ def fc12g_b2a_8x8(a, w2_8, w_ba, gate, resid, ckc, *, memory_config=None,
 
     win = mm_gres.gate_window(gate, Mt)
     fid, approx, fp32, dst_full = ckc_args(ckc)
-    if (win is None or win[3] != 0
+    if (win is None
             or (gate[2] if isinstance(gate, tuple) else int(gate.shape[-1])) != 768
             or not bool(fp32) or (sig_gate and win[0].dtype != ttnn.bfloat16)):
         STATS_FUSED[1] += 1
         return None
-    gate_t, g_page0, g_stride, _ = win
+    gate_t, g_page0, g_stride, g_shared = win
 
     mc_out = resid.memory_config() if memory_config is None else memory_config
     if any(m.memory_layout != ttnn.TensorMemoryLayout.INTERLEAVED for m in
@@ -1215,7 +1215,7 @@ def fc12g_b2a_8x8(a, w2_8, w_ba, gate, resid, ckc, *, memory_config=None,
 
         k_r = ttnn.KernelDescriptor(
             kernel_source=K_FC12G_B2A_8X8_R, core_ranges=all_crs, compile_time_args=r_ct, defines=r_defs,
-            common_runtime_args=[a.buffer_address(), gate_t.buffer_address(), resid.buffer_address(), g_page0],
+            common_runtime_args=[a.buffer_address(), gate_t.buffer_address(), resid.buffer_address(), g_page0, g_shared],
             config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.NOC_1),
         )
         k_w = ttnn.KernelDescriptor(
@@ -1233,7 +1233,7 @@ def fc12g_b2a_8x8(a, w2_8, w_ba, gate, resid, ckc, *, memory_config=None,
         _FC12G_B2A_8X8_CACHE[key] = prog
     else:
         prog.kernels[0].common_runtime_args = [
-            a.buffer_address(), gate_t.buffer_address(), resid.buffer_address(), g_page0
+            a.buffer_address(), gate_t.buffer_address(), resid.buffer_address(), g_page0, g_shared
         ]
         prog.kernels[1].common_runtime_args = [w2_8.buffer_address(), w_ba.buffer_address(), out.buffer_address()]
 
