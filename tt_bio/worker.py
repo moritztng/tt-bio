@@ -943,12 +943,12 @@ def _finishes_on_host(cfg: dict[str, Any]) -> bool:
 # Blackhole tiers target 32 GiB.
 # - protenix (incl. mol1) WH stops at 256: mol1 measured 1.054x at 256 B=4, 0.961x at 512 B=4,
 #   and 0.958x at 768 B=2 (dev_z_budget=B forces z_trunk off-device at NT=512).
-# - opendde WH stops at Nw<=512 (~256 aa): opendde-v2 measured 1.006x at 256 B=4, 0.973x at
-#   512 (Nw=1024, B=2; opendde.py disables keep_z_device when dev_z_budget > 1).
+# - opendde WH reaches Nw<=1024 (~512 aa) with dev_z_seam fix (7b53e4b875): 9TH6_512 --fast
+#   measured B=2 1.019x and B=4 1.033x on .110.
 WORKER_BATCH_TIERS: dict[str, tuple[tuple[tuple[int, int], ...], tuple[tuple[int, int], ...]]] = {
     "openfold3": (((512, 4), (768, 2)), ((512, 6), (768, 4), (1024, 2))),
     "protenix":  (((256, 4),), ((512, 6), (768, 4), (1024, 2))),
-    "opendde":   (((512, 4),), ((512, 6), (768, 4), (1024, 2))),
+    "opendde":   (((1024, 4),), ((512, 6), (768, 4), (1024, 2))),
     "esmfold2":  (((512, 4), (768, 2)), ((512, 6), (768, 4), (1024, 2))),
     "boltz2":    (((512, 4), (768, 2)), ((512, 8), (768, 4), (1024, 2))),
 }

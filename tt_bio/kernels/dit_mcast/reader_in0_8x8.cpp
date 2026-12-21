@@ -34,6 +34,7 @@ void kernel_main() {
     const uint32_t g_addr = get_common_arg_val<uint32_t>(1);
     const uint32_t r_addr = get_common_arg_val<uint32_t>(2);
     const uint32_t g_col_off = get_common_arg_val<uint32_t>(3);
+    const uint32_t g_shared = get_common_arg_val<uint32_t>(4);
 
     const uint32_t mx = my_x[0], my = my_y[0];
     uint32_t lx = 0, ly = 0;
@@ -82,13 +83,18 @@ void kernel_main() {
     for (uint32_t mc = 0; mc < M_CHUNKS; ++mc) {
         const uint32_t row0 = m_start + mc * 2;
         const uint32_t row1 = row0 + 1;
+        uint32_t gr0 = row0, gr1 = row1;
+        if (g_shared) {
+            while (gr0 >= g_shared) gr0 -= g_shared;
+            while (gr1 >= g_shared) gr1 -= g_shared;
+        }
 
 #ifdef MM_GRES_SIG
         cb_reserve_back(cb_gate, out_tiles);
         {
             uint32_t gw = get_write_ptr(cb_gate);
-            uint32_t g0 = row0 * G_STRIDE + g_col_off + n_start;
-            uint32_t g1 = row1 * G_STRIDE + g_col_off + n_start;
+            uint32_t g0 = gr0 * G_STRIDE + g_col_off + n_start;
+            uint32_t g1 = gr1 * G_STRIDE + g_col_off + n_start;
             for (uint32_t c = 0; c < CW; ++c) {
                 noc_async_read_page(g0 + c, g, gw + c * tb_g);
                 noc_async_read_page(g1 + c, g, gw + (CW + c) * tb_g);
@@ -126,8 +132,8 @@ void kernel_main() {
                 cb_reserve_back(cb_gate, out_tiles);
                 {
                     uint32_t gw = get_write_ptr(cb_gate);
-                    uint32_t g0 = row0 * G_STRIDE + g_col_off + n_start;
-                    uint32_t g1 = row1 * G_STRIDE + g_col_off + n_start;
+                    uint32_t g0 = gr0 * G_STRIDE + g_col_off + n_start;
+                    uint32_t g1 = gr1 * G_STRIDE + g_col_off + n_start;
                     for (uint32_t c = 0; c < CW; ++c) {
                         noc_async_read_page(g0 + c, g, gw + c * tb_g);
                         noc_async_read_page(g1 + c, g, gw + (CW + c) * tb_g);
