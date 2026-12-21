@@ -2020,7 +2020,15 @@ def t2pk_would_serve(batch: int, H: int, kt: int, nt: int, grid, xdt, g, resid, 
     ins = (1,) if (T2PK_IN == 1 or (_lever("t2_pk_in1") and bh_t2_ok)) else (T2PK_IN, 1)
     psig = _t2_psig(False, False, False, 0)
     all_dram = (g.memory_config() == ttnn.DRAM_MEMORY_CONFIG and resid.memory_config() == ttnn.DRAM_MEMORY_CONFIG)
-    cap = int((0.91 if all_dram else 0.85) * TT._l1_bank_bytes())
+    res_b = 0
+    for _t in (g, resid):
+        if _t.memory_config().buffer_type == ttnn.BufferType.L1:
+            _tiles = 1
+            for _d in _t.padded_shape:
+                _tiles *= int(_d)
+            _tiles //= (TILE * TILE)
+            res_b += -(-_tiles // ncores) * MG.tile_bytes(_t.dtype)
+    cap = int((0.91 if all_dram else 0.85) * TT._l1_bank_bytes()) - res_b
     rt_alias = bool(T2_RT_ALIAS or (_lever("t2_rt_alias") and bh_t2_ok))
     return any(TILE % mb == 0 and (mb * nt) % 4 == 0
                and (T2PK_MB is not None or _t2pk_tail_split(nu, ncores, mb)[1] >= 0.85)
@@ -2104,7 +2112,16 @@ def t2pk_preflight(xcm, x, kt, nt, grid, g, resid, wg=None, moved=None, copy=Non
         ins = (1,) if (T2PK_IN == 1 or (_lever("t2_pk_in1") and bh_t2_ok)) else (T2PK_IN, 1)
         psig = _t2_psig(wg is not None, False, copy is not None, 0)
         all_dram = (g.memory_config() == ttnn.DRAM_MEMORY_CONFIG and resid.memory_config() == ttnn.DRAM_MEMORY_CONFIG)
-        cap = int((0.91 if all_dram else 0.85) * TT._l1_bank_bytes())
+        res_b = 0
+        for _t in (g, resid):
+            if _t.memory_config().buffer_type == ttnn.BufferType.L1:
+                _ps = [int(d) for d in _t.padded_shape]
+                _tiles = 1
+                for _d in _ps:
+                    _tiles *= _d
+                _tiles //= (TILE * TILE)
+                res_b += -(-_tiles // ncores) * MG.tile_bytes(_t.dtype)
+        cap = int((0.91 if all_dram else 0.85) * TT._l1_bank_bytes()) - res_b
         if not any(TILE % mb == 0 and (mb * nt) % 4 == 0
                    and (T2PK_MB is not None or _t2pk_tail_split(nu, ncores, mb)[1] >= 0.85)
                    and _t2pk_cb_bytes(kt, nt, mb, x.dtype, g.dtype, resid.dtype,
