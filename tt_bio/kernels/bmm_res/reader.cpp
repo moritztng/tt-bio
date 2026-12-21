@@ -49,11 +49,25 @@ void kernel_main() {
     auto run_unit = [&](uint32_t u, uint32_t r0, uint32_t rc) {
         const uint32_t c = u / NS, j = u % NS, n0 = j * NB + NB > NT ? NT - NB : j * NB;
         constexpr uint32_t G = BG ? BG : KT * NB;
+        [[maybe_unused]] const uint32_t rot = (c + j * 4) & 7;
+#ifdef BRES_ROW_ROT
+        const uint32_t r_rot = rot % rc;
+#endif
+        auto row_at = [&](uint32_t ri) -> uint32_t {
+#ifdef BRES_ROW_ROT
+            const uint32_t off = ri + r_rot < rc ? ri + r_rot : ri + r_rot - rc;
+            return r0 + off;
+#else
+            return r0 + ri;
+#endif
+        };
 #ifdef BRES_READ_ROT
         if constexpr (BG == 0) {
             cb_reserve_back(cb_b, G);
             const uint32_t w0 = get_write_ptr(cb_b);
-            const uint32_t rot = (c + j * 4) & 7;
+#if defined(BRES_B_PACE) && BRES_B_PACE > 0
+            uint32_t b_issued = 0;
+#endif
             if constexpr (TB) {
                 // TB: pages are c*KT*NT + n*KT + k; looping n outer, k inner reads KT contiguous DRAM banks
                 // instead of striding by KT (which hits one DRAM bank for all NB columns when KT is a multiple of 8).
@@ -64,6 +78,12 @@ void kernel_main() {
                     for (uint32_t k = 0; k < KT; ++k) {
 #ifndef BRES_NO_B
                         noc_async_read_page(c * KT * NT + n * KT + k, sb, w0 + (k * NB + lo) * tb);
+#if defined(BRES_B_PACE) && BRES_B_PACE > 0
+                        if (++b_issued == BRES_B_PACE) {
+                            noc_async_read_barrier();
+                            b_issued = 0;
+                        }
+#endif
 #endif
                     }
                 }
@@ -74,6 +94,12 @@ void kernel_main() {
                     for (uint32_t n = n0; n < n0 + NB; ++n) {
 #ifndef BRES_NO_B
                         noc_async_read_page(c * KT * NT + k * NT + n, sb, w0 + (k * NB + (n - n0)) * tb);
+#if defined(BRES_B_PACE) && BRES_B_PACE > 0
+                        if (++b_issued == BRES_B_PACE) {
+                            noc_async_read_barrier();
+                            b_issued = 0;
+                        }
+#endif
 #endif
                     }
                 }
@@ -101,16 +127,47 @@ void kernel_main() {
                 }
             }
         }
+#ifdef BRES_A_BULK
+        // Load all rc * KT tiles of a[c] in one reservation (requires a_depth == MT, AG == KT, NS == 1, BG == 0).
+        // For TA=1, looping k outer / ri inner reads contiguous DRAM pages instead of striding by MT.
+        {
+            const uint32_t a_tiles = rc * KT;
+            cb_reserve_back(cb_a, a_tiles);
+            const uint32_t w0 = get_write_ptr(cb_a);
+#ifndef BRES_NO_A
+            const uint32_t rk = rot % KT;
+            if constexpr (TA) {
+                for (uint32_t ki = 0; ki < KT; ++ki) {
+                    const uint32_t k = ki + rk < KT ? ki + rk : ki + rk - KT;
+                    for (uint32_t ri = 0; ri < rc; ++ri) {
+                        const uint32_t r = row_at(ri);
+                        noc_async_read_page(c * MT * KT + k * MT + r, sa, w0 + (ri * KT + k) * ta);
+                    }
+                }
+            } else {
+                for (uint32_t ri = 0; ri < rc; ++ri) {
+                    const uint32_t r = row_at(ri);
+                    for (uint32_t ki = 0; ki < KT; ++ki) {
+                        const uint32_t k = ki + rk < KT ? ki + rk : ki + rk - KT;
+                        noc_async_read_page(c * MT * KT + r * KT + k, sa, w0 + (ri * KT + k) * ta);
+                    }
+                }
+            }
+#endif
+            noc_async_read_barrier();
+            cb_push_back(cb_a, a_tiles);
+        }
+#else
 #if defined(BRES_TA_RB) && (BRES_TA_RB > 1) && defined(BRES_TA_RINNER)
         if constexpr (TA) {
-            for (uint32_t rb0 = r0; rb0 < r0 + rc; rb0 += BRES_TA_RB) {
-                const uint32_t nr = (r0 + rc - rb0 < BRES_TA_RB) ? (r0 + rc - rb0) : BRES_TA_RB;
+            for (uint32_t ri0 = 0; ri0 < rc; ri0 += BRES_TA_RB) {
+                const uint32_t nr = (rc - ri0 < BRES_TA_RB) ? (rc - ri0) : BRES_TA_RB;
                 cb_reserve_back(cb_a, BRES_TA_RB * KT);
                 const uint32_t w0 = get_write_ptr(cb_a);
 #ifndef BRES_NO_A
                 for (uint32_t k = 0; k < KT; ++k) {
                     for (uint32_t dr = 0; dr < nr; ++dr) {
-                        noc_async_read_page(c * MT * KT + k * MT + (rb0 + dr), sa, w0 + (dr * KT + k) * ta);
+                        noc_async_read_page(c * MT * KT + k * MT + row_at(ri0 + dr), sa, w0 + (dr * KT + k) * ta);
                     }
                 }
 #endif
@@ -120,7 +177,8 @@ void kernel_main() {
         } else
 #endif
         {
-            for (uint32_t r = r0; r < r0 + rc; ++r) {
+            for (uint32_t ri = 0; ri < rc; ++ri) {
+                const uint32_t r = row_at(ri);
                 for (uint32_t k0 = 0; k0 < KT; k0 += AG) {
                     const uint32_t g = KT - k0 < AG ? KT - k0 : AG;
                     cb_reserve_back(cb_a, AG);
@@ -135,6 +193,7 @@ void kernel_main() {
                 }
             }
         }
+#endif
     };
 
     for (uint32_t u = first; u < first + count; ++u) {
