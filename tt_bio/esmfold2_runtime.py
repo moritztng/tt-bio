@@ -2778,13 +2778,22 @@ def fold_many(model, items_spec, *, num_loops=3, num_sampling_steps=200, seeds=N
                              num_sampling_steps=num_sampling_steps,
                              num_diffusion_samples=1, seed=seeds[0])]
 
-    builder = ESMFold2InputBuilder()
+    from tt_bio import esmfold2_fast_io as _fast_io
+    _builder_box = [None]
+
+    def _get_builder():
+        if _builder_box[0] is None:
+            _builder_box[0] = ESMFold2InputBuilder()
+        return _builder_box[0]
 
     def _prep(i):
         spec = items_spec[i]
         chains, bonds = spec if isinstance(spec, tuple) else (spec, None)
         spi = build_spi(chains, bonds)
-        return builder.prepare_input(spi, seed=seeds[i], device=model.device)
+        fast = _fast_io.fast_prepare_input(spi, device=model.device)
+        if fast is not None:
+            return fast
+        return _get_builder().prepare_input(spi, seed=seeds[i], device=model.device)
 
     # Parallel CPU featurization before touching device
     n_w = min(B, max(1, workers))
@@ -2839,8 +2848,12 @@ def fold_many(model, items_spec, *, num_loops=3, num_sampling_steps=200, seeds=N
         if dl is not None and dl.dtype != torch.float32:
             o = dict(o, distogram_logits=dl.float())
         feats, ci = prepped[i]
-        return builder.decode(o, feats, ci,
-                              num_diffusion_samples=1, complex_id=complex_ids[i])
+        fast = _fast_io.fast_decode(o, feats, ci,
+                                     num_diffusion_samples=1, complex_id=complex_ids[i])
+        if fast is not None:
+            return fast
+        return _get_builder().decode(o, feats, ci,
+                                     num_diffusion_samples=1, complex_id=complex_ids[i])
 
     trunks = []
     dec_pool = ThreadPoolExecutor(n_w) if n_w > 1 else None
