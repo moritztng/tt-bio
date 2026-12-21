@@ -1,0 +1,7 @@
+[
+  {"label": "c0_base", "levers": "", "attrs": []},
+  {"label": "c1_pln_sp4_rp0", "levers": "", "attrs": ["tt_bio.pair_ln:HM_SPLIT=4", "tt_bio.pair_ln:R_PACE=0"]},
+  {"label": "c2_pln_wb16", "levers": "", "attrs": ["tt_bio.pair_ln:W_BATCH=16", "tt_bio.pair_ln:R_PACE=1"]},
+  {"label": "c3_triatt", "levers": "+triatt_q10", "attrs": ["tt_bio.triatt_sdpa_tail:K_BUF_OVERRIDE=1", "tt_bio.triatt_sdpa_tail:FAST_RECIP=2"]},
+  {"label": "c4_triatt_kb1", "levers": "+triatt_q10", "attrs": ["tt_bio.triatt_sdpa_tail:K_BUF_OVERRIDE=1"]}
+]
