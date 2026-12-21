@@ -21,6 +21,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import math
+import os
 import struct
 
 import torch
@@ -137,6 +138,8 @@ def _res_depth(base, ct, n_res) -> int:
 # bit-identity reference only).
 RES_X = True
 RES_X_Z8 = True
+#: Use OG=4 FPU seed_res on WS_Z8 (bfloat8_b x + resid is x) instead of WS_RES32 OG=2 SFPU add.
+Z8_SEED = os.environ.get('TT_BIO_WS_Z8_SEED', '1') == '1'
 
 
 def _res_x(x, ln, resid, resid2) -> bool:
@@ -242,7 +245,8 @@ def _build(x, w12, w3, out, device, mt, kt, nh, ct, fidelity, defines, silu_poly
         cbs.append(cb(ACC_CB, _SW, ttnn.float32))
     res32 = ("WS_RES32", "1") in defines
     nocopy = ("WS_RES_NOCOPY", "1") in defines
-    if res32:
+    z8_nocopy = ("WS_Z8", "1") in defines and nocopy
+    if res32 or z8_nocopy:
         # One row tile deep each: the float32 residual, the float32 sum and its bf16 copy. The normed x and the hidden,
         # which compute alone fills and drains, go single-buffered to pay for them (same L1 as without). NOCOPY: the
         # residual is x and the sum bf16, no copy. `gres`: the float32 gate beside the residual, the sum over z only.
@@ -458,9 +462,12 @@ def pair_swiglu(x, w12, w3, fidelity=ttnn.MathFidelity.HiFi4, defines=(), silu_p
         rows_g = math.prod([int(d) for d in gres.padded_shape][:-1]) // 32
         defines = tuple(defines) + (("WS_RES32", "1"), ("WS_GRES", "1"), ("WS_GRES_ROWS", str(rows_g)))
     elif resid_src is None and resid is x and x.dtype == ttnn.bfloat8_b and ln is not None:
-        defines = tuple(defines) + (("WS_RES32", "1"), ("WS_RES_NOCOPY", "1"), ("WS_Z8", "1"))
-        if _res_x(x, ln, resid, resid2):
-            defines = defines + (("WS_RES_X", "1"),)
+        if Z8_SEED and _res_x(x, ln, resid, resid2):
+            defines = tuple(defines) + (("WS_RES_NOCOPY", "1"), ("WS_Z8", "1"), ("WS_RES_X", "1"))
+        else:
+            defines = tuple(defines) + (("WS_RES32", "1"), ("WS_RES_NOCOPY", "1"), ("WS_Z8", "1"))
+            if _res_x(x, ln, resid, resid2):
+                defines = defines + (("WS_RES_X", "1"),)
     elif resid_src is None and _res_x(x, ln, resid, resid2):
         defines = tuple(defines) + (("WS_RES_X", "1"),)
     if ln is not None:
