@@ -115,13 +115,30 @@ constexpr uint32_t NBIAS = (EXTRA & 1) + ((EXTRA >> 1) & 1);
 // multiplies p by c_26 instead of copying g and running the sigmoid itself.
 #ifdef T2_PSIG
 constexpr bool PSIG = true;
+#if defined(T2_XC_P_ALIAS) && T2_XC_P_ALIAS
+constexpr uint32_t cb_sg = tt::CBIndex::c_4;     // aliased into cb_p [blk, 2*blk) (2*blk bf16 CB shared with xc/rt)
+#else
 constexpr uint32_t cb_sg = tt::CBIndex::c_26;    // sigmoid(g), float32, Mb * Nt
+#endif
 static_assert(!GATE && !FOLD && !EXTRA && !RNE && SIGPOLY, "T2_PSIG is the plain form with the polynomial sigmoid");
 #else
 constexpr bool PSIG = false;
 #endif
 #ifndef T2STATS
 #define T2STATS 0
+#endif
+#if defined(T2_XC_P_ALIAS) && T2_XC_P_ALIAS
+static_assert(PSIG && !GATE && !FOLD && !MOVED && !EXTRA && !T2STATS && T2_LN_NO_GB,
+              "T2_XC_P_ALIAS requires plain PSIG + T2_LN_NO_GB");
+#if !(defined(T2_RT_ALIAS) && T2_RT_ALIAS)
+static_assert(false, "T2_XC_P_ALIAS requires T2_RT_ALIAS");
+#endif
+#ifndef T2_RT_WRAP_PAD
+#define T2_RT_WRAP_PAD 0
+#endif
+#ifndef T2_XC_WRAP_PAD
+#define T2_XC_WRAP_PAD 0
+#endif
 #endif
 #ifdef T2_LN_BATCH
 constexpr bool LN_BATCH = true;
@@ -326,6 +343,12 @@ ALWI void retile_unit() {
             cb_pop_front(cb_tz, RT);
         }
 #endif
+#if defined(T2_XC_P_ALIAS) && T2_XC_P_ALIAS && (T2_RT_WRAP_PAD > 0)
+        cb_reserve_back(cb_rm, T2_RT_WRAP_PAD);
+        cb_push_back(cb_rm, T2_RT_WRAP_PAD);
+        cb_wait_front(cb_rm, T2_RT_WRAP_PAD);
+        cb_pop_front(cb_rm, T2_RT_WRAP_PAD);
+#endif
     }
     cb_push_back(cb_x, 32 * Kt);
 #ifdef T2_PSIG
@@ -388,6 +411,12 @@ ALWI void layer_norm_row() {
         cb_pop_front(cb_x, Kt);
     } else {
         ln_prologue::layer_norm_row<LnCbs>(cb_ln, [](uint32_t) { pack_tile(0, cb_ln); });
+#if defined(T2_XC_P_ALIAS) && T2_XC_P_ALIAS && (T2_XC_WRAP_PAD > 0)
+        cb_reserve_back(cb_xc, T2_XC_WRAP_PAD);
+        cb_push_back(cb_xc, T2_XC_WRAP_PAD);
+        cb_wait_front(cb_xc, T2_XC_WRAP_PAD);
+        cb_pop_front(cb_xc, T2_XC_WRAP_PAD);
+#endif
     }
     cb_push_back(cb_ln, Kt);
 }
@@ -447,7 +476,9 @@ ALWI void fold_rstd_row(uint32_t mi) {
 #ifdef T2_PSIG
 template <uint32_t CNT = SBW>
 ALWI void psig_pack_block(uint32_t g0, bool do_init) {
+#if !(defined(T2_XC_P_ALIAS) && T2_XC_P_ALIAS)
     cb_reserve_back(cb_sg, CNT);
+#endif
     tile_regs_acquire();
     reconfig_data_format_srca(cb_g);
     copy_tile_to_dst_init_short(cb_g);
@@ -467,9 +498,15 @@ ALWI void psig_pack_block(uint32_t g0, bool do_init) {
     }
     PACK(TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU));
     pack_reconfig_data_format(cb_sg);
+#if defined(T2_XC_P_ALIAS) && T2_XC_P_ALIAS
+    for (uint32_t i = 0; i < CNT; ++i) pack_tile<true>(i, cb_p, Mb * Nt + g0 + i);
+#else
     for (uint32_t i = 0; i < CNT; ++i) pack_tile(i, cb_sg);
+#endif
     tile_regs_release();
+#if !(defined(T2_XC_P_ALIAS) && T2_XC_P_ALIAS)
     cb_push_back(cb_sg, CNT);
+#endif
 }
 #endif
 
@@ -725,6 +762,12 @@ ALWI void layer_norm_block_batched() {
     cb_push_back(cb_ln, MK);
     cb_pop_front(cb_xc, MK);
     cb_pop_front(cb_rstd, Mb);
+#if defined(T2_XC_P_ALIAS) && T2_XC_P_ALIAS && (T2_XC_WRAP_PAD > 0)
+    cb_reserve_back(cb_xc, T2_XC_WRAP_PAD);
+    cb_push_back(cb_xc, T2_XC_WRAP_PAD);
+    cb_wait_front(cb_xc, T2_XC_WRAP_PAD);
+    cb_pop_front(cb_xc, T2_XC_WRAP_PAD);
+#endif
 #elif defined(T2_LN_FUSED) && (T2_LN_FUSED & 2)
     pack_reconfig_data_format(cb_ln);
     for (uint32_t mi = 0; mi < Mb; ++mi) {
@@ -872,7 +915,11 @@ void kernel_main() {
 
         // 2. p = x_norm @ Wp (FOLD: x @ Wc), one K block accumulated in DST in k order, packed to bf16.
         cb_wait_front(cb_a, Mb * Kt);
+#if defined(T2_XC_P_ALIAS) && T2_XC_P_ALIAS
+        cb_reserve_back(cb_p, 2 * blk);
+#else
         cb_reserve_back(cb_p, blk);
+#endif
 #ifdef T2_PSIG
         cb_wait_front(cb_g, blk);
 #endif
@@ -929,9 +976,13 @@ void kernel_main() {
 #endif
             }
         }
+#if defined(T2_XC_P_ALIAS) && T2_XC_P_ALIAS
+        cb_push_back(cb_p, 2 * blk);
+#else
         cb_push_back(cb_p, blk);
 #ifdef T2_PSIG
         cb_wait_front(cb_sg, blk);
+#endif
 #endif
         cb_pop_front(cb_a, Mb * Kt);
 
@@ -983,7 +1034,11 @@ void kernel_main() {
 
         // 3 + 4. out = z + p * sigmoid(g). The sigmoid is re-initialised every block: the
         // prologue's rsqrt init reprograms the SFPU.
+#if defined(T2_XC_P_ALIAS) && T2_XC_P_ALIAS
+        cb_wait_front(cb_p, 2 * blk);
+#else
         cb_wait_front(cb_p, blk);
+#endif
         cb_wait_front(cb_g, blk);
         cb_wait_front(cb_z, blk);
         if constexpr (EXTRA & 4) cb_wait_front(cb_mask, Nt);
@@ -1032,7 +1087,11 @@ void kernel_main() {
 #ifdef T2_PSIG
             reconfig_data_format(cb_p, cb_sg);
             mul_tiles_init(cb_p, cb_sg);
+#if defined(T2_XC_P_ALIAS) && T2_XC_P_ALIAS
+            for (uint32_t i = 0; i < G; ++i) mul_tiles(cb_p, cb_p, t0 + i, blk + t0 + i, i);
+#else
             for (uint32_t i = 0; i < G; ++i) mul_tiles(cb_p, cb_sg, t0 + i, t0 + i, i);
+#endif
             reconfig_data_format_srcb(cb_z);
 #else
             reconfig_data_format_srca(cb_g);
@@ -1108,11 +1167,17 @@ void kernel_main() {
 #ifdef T2_RES32
         cb_push_back(cb_copy, blk);
 #endif
+#if defined(T2_XC_P_ALIAS) && T2_XC_P_ALIAS
+        cb_pop_front(cb_p, 2 * blk);
+        cb_pop_front(cb_g, blk);
+        cb_pop_front(cb_z, blk);
+#else
         cb_pop_front(cb_p, blk);
         cb_pop_front(cb_g, blk);
         cb_pop_front(cb_z, blk);
 #ifdef T2_PSIG
         cb_pop_front(cb_sg, blk);
+#endif
 #endif
         if constexpr (EXTRA & 4) cb_pop_front(cb_mask, Nt);
         if constexpr (FOLD) cb_pop_front(cb_rstd, Mb);
