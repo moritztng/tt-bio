@@ -24968,6 +24968,7 @@ class ConfidenceHeadsDevice:
     CH_PAE, CH_TM, CH_PDE, CH_CONTACT = 0, 1, 2, 3
     CH = 32                                   # one tile: the narrowest a device result can be
     CH_KEEP = 4                               # PAE, TM, PDE, and optional distogram prob_contact
+    PACK_D2H = False                          # pack first CH_KEEP cols via pack_cols (8x smaller D2H, bit-exact)
 
     @staticmethod
     def supports(heads) -> bool:
@@ -25129,9 +25130,20 @@ class ConfidenceHeadsDevice:
         # slice never returns at some lengths: every Boltz-2 fold of exactly 584 or 644 residues
         # hung there until JapanFold's 25 min cap, on every chip it was retried on, while 583,
         # 585, 642 and 645 folded (2026-10-19). 15 ms is not worth a length that cannot fold.
-        t = torch.Tensor(ttnn.to_torch(out))
-        t = t[:, :seq_len, :seq_len, :self.CH_KEEP].to(torch.float32)
-        ttnn.deallocate(out)
+        rm = None
+        if self.PACK_D2H and not is_wormhole():
+            from . import pack_cols as _pc
+            rm = _pc.pack(out, self.CH_KEEP)
+        if rm is not None:
+            ttnn.deallocate(out)
+            t_rm = torch.Tensor(ttnn.to_torch(rm))
+            ttnn.deallocate(rm)
+            t = t_rm[:seq_len, :seq_len * self.CH_KEEP].reshape(
+                1, seq_len, seq_len, self.CH_KEEP).to(torch.float32)
+        else:
+            t = torch.Tensor(ttnn.to_torch(out))
+            t = t[:, :seq_len, :seq_len, :self.CH_KEEP].to(torch.float32)
+            ttnn.deallocate(out)
         self.wall.mark("download")
         res = {"pae": t[..., self.CH_PAE].contiguous(),
                "pde": t[..., self.CH_PDE].contiguous(),
