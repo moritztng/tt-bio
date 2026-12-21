@@ -74,6 +74,7 @@ def atom_ffn_blk(
     *,
     ckc=None,
     eps: float = 1e-6,
+    memory_config=None,
 ):
     """Return `x + gf * ((silu(h @ w1) * (h @ w2)) @ w_down)` with `h = rms_norm(x, eps) * cf + sf`.
     Returns None if shape/layout/dtype is ineligible."""
@@ -117,8 +118,9 @@ def atom_ffn_blk(
     gs = dev.compute_with_storage_grid_size()
     gx, gy = int(gs.x), int(gs.y)
     ncores = min(R, gx * gy)
+    out_mc = memory_config or ttnn.DRAM_MEMORY_CONFIG
     out = ttnn.allocate_tensor_on_device(
-        ttnn.Shape(sh), ttnn.bfloat16, ttnn.TILE_LAYOUT, dev, ttnn.DRAM_MEMORY_CONFIG
+        ttnn.Shape(sh), ttnn.bfloat16, ttnn.TILE_LAYOUT, dev, out_mc
     )
 
     fid = ttnn.MathFidelity.HiFi2
@@ -135,7 +137,7 @@ def atom_ffn_blk(
         x.memory_config().buffer_type, cf.memory_config().buffer_type,
         sf.memory_config().buffer_type, gf.memory_config().buffer_type,
         w1.memory_config().buffer_type, w2.memory_config().buffer_type,
-        w_down.memory_config().buffer_type,
+        w_down.memory_config().buffer_type, out_mc.buffer_type,
     )
     prog = _CACHE.get(key)
     if prog is None:

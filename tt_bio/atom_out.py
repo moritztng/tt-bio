@@ -49,7 +49,7 @@ def _split_range(total: int, ncores: int):
     return out
 
 
-def atom_out_res(x, attn_in, ga, valid, ctx, w_g, w_o, ckc=None):
+def atom_out_res(x, attn_in, ga, valid, ctx, w_g, w_o, ckc=None, memory_config=None):
     """Return x + ga * (((merge(ctx) * valid) * sigmoid(attn_in @ w_g)) @ w_o), or None."""
     for t in (x, attn_in, ga, valid, ctx):
         if (
@@ -98,8 +98,9 @@ def atom_out_res(x, attn_in, ga, valid, ctx, w_g, w_o, ckc=None):
         STATS[1] += 1
         return None
 
+    out_mc = memory_config or ttnn.DRAM_MEMORY_CONFIG
     out = ttnn.allocate_tensor_on_device(
-        ttnn.Shape(sh), ttnn.bfloat16, ttnn.TILE_LAYOUT, dev, ttnn.DRAM_MEMORY_CONFIG
+        ttnn.Shape(sh), ttnn.bfloat16, ttnn.TILE_LAYOUT, dev, out_mc
     )
     fid = ttnn.MathFidelity.HiFi2
     approx = False
@@ -114,7 +115,7 @@ def atom_out_res(x, attn_in, ga, valid, ctx, w_g, w_o, ckc=None):
         x.memory_config().buffer_type, attn_in.memory_config().buffer_type,
         ga.memory_config().buffer_type, valid.memory_config().buffer_type,
         ctx.memory_config().buffer_type, w_g.memory_config().buffer_type,
-        w_o.memory_config().buffer_type,
+        w_o.memory_config().buffer_type, out_mc.buffer_type,
     )
     prog = _CACHE.get(key)
     if prog is None:
