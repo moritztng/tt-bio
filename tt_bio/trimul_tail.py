@@ -3087,13 +3087,13 @@ def _build_t1(x, ln_w, ln_b, wpT, wgT, wgo, outs, grid, ckc, mask, eps, il, nb, 
         abl.append(("T1_H_OUTER", "1"))
     if opt_gwr:
         abl.append(("T1_GATH_WR", str(int(opt_gwr))))
-    if T1_GATH_CPU:
-        abl.append(("T1_GATH_CPU", str(int(T1_GATH_CPU))))
     if opt_wfl:
         abl.append(("T1WFL", "1"))
     wpair = int(wpair) if (wpair and b8 and il == 8 and split and not skip_rd_stage) else 0
     if wpair:
         abl.append(("T1_WPAIR", str(wpair)))
+        if T1_GATH_CPU:
+            abl.append(("T1_GATH_CPU", str(int(T1_GATH_CPU))))
         if T1_WPAIR_OP:
             abl.append(("T1_WPAIR_OP", str(int(T1_WPAIR_OP))))
         if T1_WPAIR_TRID:
@@ -3467,7 +3467,7 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
            T1_RB, T1_SBW, T1_ABL, _t1_psig(), bool(T1_PSIG_FIRST), t1_opts,
            b8, b8b, il, w8, split, mcast, g8, gm, fg,
            _t1_ln_blk(), 0 if use_or else _t1_ln_fused(B, stats, 0), bool(T1_LN_HIFI4), bool(T1_LN_FAST), bool(T1_HIFI2), bool(T1_LOFI), no_gb, xn8,
-           (T1_LN_RFID, T1_LN_QFID, T1_LN_CFID), int(T1_GATH_CPU),
+           (T1_LN_RFID, T1_LN_QFID, T1_LN_CFID), int(T1_GATH_CPU) if want_wpair else 0,
            pair, stats is not None, T1_STATS_RND, wstream, want_wpair,
            int(T1_WPAIR_OP), int(want_pair4), int(want_gwrp4), eff_zpipe, eff_gout_fl,
            int(T1_WPAIR_TRID), T1_PROF is not None, use_or,
