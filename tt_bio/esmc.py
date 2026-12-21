@@ -1731,7 +1731,7 @@ class SwiGLUFFN(_MMLin, Module):
         ttnn.add_(x, u)
         ttnn.deallocate(u)
 
-    def residual(self, x: ttnn.Tensor) -> ttnn.Tensor:
+    def residual(self, x: ttnn.Tensor, stats_out: ttnn.Tensor | None = None) -> ttnn.Tensor:
         """`x + ffn(x)`, with the add folded into the row block where that path applies (lever F).
 
         A separate entry point rather than a change to `__call__`, because `SwiGLUFFN` is shared
@@ -1741,7 +1741,8 @@ class SwiGLUFFN(_MMLin, Module):
         """
         from tt_bio.tenstorrent import lever
         if lever("ws_resid"):
-            out = self._weight_stationary(x, resid=x)
+            self.stats_written = False
+            out = self._weight_stationary(x, resid=x, stats=stats_out)
             if out is not None:
                 return out
         out = self._weight_stationary(x)
@@ -1755,7 +1756,7 @@ class SwiGLUFFN(_MMLin, Module):
         FUSED_RESID_STATS[1] += 1
         return ttnn.add(x, self(x))
 
-    def _weight_stationary(self, x: ttnn.Tensor, resid: ttnn.Tensor | None = None):
+    def _weight_stationary(self, x: ttnn.Tensor, resid: ttnn.Tensor | None = None, stats: ttnn.Tensor | None = None):
         """`transition_ws` on ESMFold2's split pair FFN: the shared `tenstorrent.ws_swiglu` kernel over this
         module's weights in bfp8 on both archs, or None. bfp8 is what the lever was graded with (Wormhole's fast
         weights) and fits c_z 256 / d_ff 1024 in one chunk; Blackhole's fast keeps bf16 module weights, which
@@ -1774,7 +1775,12 @@ class SwiGLUFFN(_MMLin, Module):
                 self._ws = False
         if not self._ws:
             return None
-        return T.ws_swiglu(x, self.norm_weight, self.norm_bias, self.compute_kernel_config, self._ws, resid=resid)
+        st = stats if (stats is not None and resid is x and len(self._ws) == 1
+                       and int(x.shape[0]) == 1 and stats.layout == ttnn.ROW_MAJOR_LAYOUT
+                       and stats.dtype == ttnn.float32) else None
+        out = T.ws_swiglu(x, self.norm_weight, self.norm_bias, self.compute_kernel_config, self._ws, resid=resid, stats=st)
+        self.stats_written = out is not None and st is not None
+        return out
 
     def _lm_whole(self, x, L: int) -> bool:
         """Whether the per-token LM FFN runs over all L rows in one pass (see _LM_FFN_WHOLE_ROWS)."""

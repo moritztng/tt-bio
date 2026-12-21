@@ -16874,7 +16874,7 @@ WS_LN_L1 = True
 WS_PSILU = None  # tri-state override for lever ws_psilu (None = follow lever, True/False = force)
 
 
-def ws_swiglu(x, norm_weight, norm_bias, ckc, parts, resid=None):
+def ws_swiglu(x, norm_weight, norm_bias, ckc, parts, resid=None, stats=None):
     """`fc3(silu(LN(x) w1) * (LN(x) w2))` as `pair_swiglu_ws` programs over the hidden chunks `parts`
     (`pair_swiglu_ws.weights`), their outputs summed; or None where the kernel does not take the shape (a chunk
     over its L1 budget, a hidden width it cannot tile).
@@ -16909,7 +16909,7 @@ def ws_swiglu(x, norm_weight, norm_bias, ckc, parts, resid=None):
     if (((resid is None and lever("ws_ln")) or (resid is x and lever("ws_ln_resid"))) and len(parts) == 1
             and _pair_ws.eligible(x, *parts[0], ln=(norm_weight, norm_bias), l1acc=acc, resid=resid)):
         out = _pair_ws.pair_swiglu(x, *parts[0], fid, silu_poly=sp, ln=(norm_weight, norm_bias, 1e-5), l1acc=acc, pack_silu=ps,
-                                   resid=resid)
+                                   resid=resid, stats=stats)
         # generic_op hands back a new handle over resid's buffer; the caller owns (and frees) its own
         return out if resid is None else resid
     if not all(_pair_ws.eligible(x, w12, w3, l1acc=acc, resid=None if resid2 else resid)

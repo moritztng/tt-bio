@@ -275,17 +275,19 @@ class PairUpdateBlock(Module):
         )
 
     def __call__(self, z: ttnn.Tensor, mask: ttnn.Tensor | None = None,
-                 stats_buf: ttnn.Tensor | None = None) -> ttnn.Tensor:
+                 stats_buf: ttnn.Tensor | None = None,
+                 tri_out_stats: ttnn.Tensor | None = None,
+                 ws_stats_buf: ttnn.Tensor | None = None) -> ttnn.Tensor:
         # `z + tri(z)` through the trimul's own residual path, as the Pairformer runs it: the
         # in-place add (`_add_input`), or under the trimul_tail lever the add folded into the
         # tail's epilogue, which saves one pair-tensor pass per trimul.
-        z = self.tri_out(z, mask, add_to_input=True, stats_out=stats_buf)
+        z = self.tri_out(z, mask, add_to_input=True, stats=tri_out_stats, stats_out=stats_buf)
         st_in = stats_buf if (stats_buf is not None and getattr(self.tri_out, "stats_written", False)) else None
         z = self.tri_in(z, mask, add_to_input=True, stats=st_in)
         # `z + transition(z)`, but the add belongs to the transition: on the row-blocked path it
         # runs per block so fc2's output never round-trips DRAM (lever F, esmc.PAIR_FFN_FUSED_
         # RESIDUAL). Bit-exact -- the add is elementwise and row-independent.
-        out = self.transition.residual(z)
+        out = self.transition.residual(z, stats_out=ws_stats_buf)
         if out is not z:  # ws_resid wrote into z
             ttnn.deallocate(z)
         return out
@@ -311,19 +313,24 @@ class FoldingTrunkModel(Module):
             z_in = z
             z = ttnn.typecast(z_in, ttnn.bfloat8_b)
             ttnn.deallocate(z_in)
+        want_t2s = os.environ.get("TT_BIO_ESMFOLD2_T2CM_STATS", "0") == "1"
+        want_wss = os.environ.get("TT_BIO_ESMFOLD2_WS_STATS", "0") == "1"
         stats_buf = None
         if (mask is None and len(z.shape) == 4 and int(z.shape[0]) == 1
                 and int(z.shape[1]) == int(z.shape[2]) and int(z.shape[1]) % 32 == 0
-                and os.environ.get("TT_BIO_ESMFOLD2_T2CM_STATS", "0") == "1"
-                and not is_wormhole()):
+                and (want_t2s or want_wss) and not is_wormhole()):
             S = int(z.shape[1])
             stats_buf = ttnn.allocate_tensor_on_device(
                 ttnn.Shape([1, S, S // 32, 64]), ttnn.float32, ttnn.ROW_MAJOR_LAYOUT,
                 z.device(), ttnn.DRAM_MEMORY_CONFIG,
             )
+        t2s_buf = stats_buf if want_t2s else None
+        wss_buf = stats_buf if want_wss else None
+        prev_ws_st = None
         try:
             for block in self.blocks:
-                z = block(z, mask, stats_buf=stats_buf)
+                z = block(z, mask, stats_buf=t2s_buf, tri_out_stats=prev_ws_st, ws_stats_buf=wss_buf)
+                prev_ws_st = wss_buf if (wss_buf is not None and getattr(block.transition, "stats_written", False)) else None
         finally:
             if stats_buf is not None and stats_buf.is_allocated():
                 ttnn.deallocate(stats_buf)
