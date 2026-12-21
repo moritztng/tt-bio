@@ -121,23 +121,26 @@ def test_mode_sets_per_arch(monkeypatch, wormhole):
 
 
 def test_wh_fast_knob_scope_saves_and_restores(monkeypatch):
-    from tt_bio import esmfold2_runtime as rt, pair_swiglu_ws, trimul_tail
+    from tt_bio import bmm_res, esmfold2_runtime as rt, pair_swiglu_ws, trimul_tail
     monkeypatch.delenv("TT_BIO_LEVERS", raising=False)
     monkeypatch.setattr(rt, "is_wormhole", lambda: True)
     orig_nb = trimul_tail.T1_NB
     orig_lnf = trimul_tail.T1_LN_FUSED
     orig_inj = rt.EF2_INJECT_FUSE
     orig_ws_lnf = pair_swiglu_ws.WS_LN_FAST
+    orig_dts = bmm_res.DRAM_TAIL_SPLIT
     with rt.fold_scope(True):
         assert trimul_tail.T1_NB == {(12, 16, 12): 8, (8, 16, 8): 4}
         assert trimul_tail.T1_LN_FUSED == 1
         assert trimul_tail.T2_LN_FUSED == 3
         assert rt.EF2_INJECT_FUSE is True
         assert pair_swiglu_ws.WS_LN_FAST is True
+        assert bmm_res.DRAM_TAIL_SPLIT == 8
     assert trimul_tail.T1_NB == orig_nb
     assert trimul_tail.T1_LN_FUSED == orig_lnf
     assert rt.EF2_INJECT_FUSE is orig_inj
     assert pair_swiglu_ws.WS_LN_FAST is orig_ws_lnf
+    assert bmm_res.DRAM_TAIL_SPLIT == orig_dts
     # Normal mode and explicit full TT_BIO_LEVERS override do not apply _WH_FAST_KNOBS.
     with rt.fold_scope(False):
         assert trimul_tail.T1_LN_FUSED == orig_lnf
