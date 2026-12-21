@@ -506,7 +506,12 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
     if TAIL_ABL:
         compute_defs["TAIL_ABL"] = str(TAIL_ABL)
     if QK_SEED_SRCB and mask.dtype == q.dtype and (not is_wormhole() or wh_seed or WH_QK_SEED_SRCB):
-        compute_defs["QK_SEED_SRCB"] = str(int(QK_SEED_SRCB))
+        # Wormhole LLK omits load_replay_buf (used by QK_SEED_SRCB 2/4), so clamp to 3 (SEED_STEP_TILES) on WH.
+        wh_sv = int(WH_QK_SEED_SRCB) if isinstance(WH_QK_SEED_SRCB, int) and not isinstance(WH_QK_SEED_SRCB, bool) else 3
+        sv = (3 if int(QK_SEED_SRCB) in (2, 4) else int(QK_SEED_SRCB)) if is_wormhole() else int(QK_SEED_SRCB)
+        if is_wormhole() and wh_sv in (1, 3):
+            sv = wh_sv
+        compute_defs["QK_SEED_SRCB"] = str(sv)
     if use_v4:
         compute_defs["TRIATT_STREAMING"] = "12"
         compute_defs["TAIL_STREAMING"] = "4"
