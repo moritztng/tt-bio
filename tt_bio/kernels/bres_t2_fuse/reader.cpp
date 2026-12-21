@@ -177,8 +177,14 @@ void kernel_main() {
             for (uint32_t m = 0; m < MB; ++m) {
                 const uint32_t row = b * S + si * TILE + row0 + m;
                 const uint32_t base_pg = (row * ST + sj) * NT_Z;
-                for (uint32_t n = 0; n < NT_Z; ++n, wg += BFP8_TILE_BYTES, wz += BFP8_TILE_BYTES) {
+                for (uint32_t n = 0; n < NT_Z; ++n, wg += BFP8_TILE_BYTES) {
                     noc_async_read_page(base_pg + n, sg, wg);
+                }
+            }
+            for (uint32_t m = 0; m < MB; ++m) {
+                const uint32_t row = b * S + si * TILE + row0 + m;
+                const uint32_t base_pg = (row * ST + sj) * NT_Z;
+                for (uint32_t n = 0; n < NT_Z; ++n, wz += BFP8_TILE_BYTES) {
                     noc_async_read_page(base_pg + n, sz, wz);
                 }
             }
