@@ -139,7 +139,7 @@ def _res_depth(base, ct, n_res) -> int:
 RES_X = True
 RES_X_Z8 = True
 #: Use OG=4 FPU seed_res on WS_Z8 (bfloat8_b x + resid is x) instead of WS_RES32 OG=2 SFPU add.
-Z8_SEED = os.environ.get('TT_BIO_WS_Z8_SEED', '0') == '1'
+Z8_SEED = os.environ.get('TT_BIO_WS_Z8_SEED', '1') == '1'
 
 
 def _res_x(x, ln, resid, resid2) -> bool:

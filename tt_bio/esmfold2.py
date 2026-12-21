@@ -300,6 +300,10 @@ class PairUpdateBlock(Module):
         return out
 
 
+T2CM_STATS = False
+WS_STATS = False
+
+
 class FoldingTrunkModel(Module):
     """ModuleList of PairUpdateBlocks over the pair representation z."""
 
@@ -321,8 +325,8 @@ class FoldingTrunkModel(Module):
             z_in = z
             z = ttnn.typecast(z_in, ttnn.bfloat8_b)
             ttnn.deallocate(z_in)
-        want_t2s = os.environ.get("TT_BIO_ESMFOLD2_T2CM_STATS", "0") == "1"
-        want_wss = os.environ.get("TT_BIO_ESMFOLD2_WS_STATS", "0") == "1"
+        want_t2s = T2CM_STATS or os.environ.get("TT_BIO_ESMFOLD2_T2CM_STATS", "0") == "1"
+        want_wss = WS_STATS or os.environ.get("TT_BIO_ESMFOLD2_WS_STATS", "0") == "1"
         stats_buf = None
         if (mask is None and len(z.shape) == 4 and int(z.shape[0]) == 1
                 and int(z.shape[1]) == int(z.shape[2]) and int(z.shape[1]) % 32 == 0
