@@ -23,8 +23,11 @@ def test_wh_t2_levers_isolation_and_promotion():
         assert name not in T.FAST_LEVERS
         assert name not in R.NORMAL_LEVERS
         assert name not in R.FAST_LEVERS
+    for name in ("t2_retile_batch", "t2_sbw4", "t2_lofi"):
         assert name not in R.BH_NORMAL_LEVERS
         assert name not in R.BH_FAST_LEVERS
+    assert "t2_ln_nogb" in R.BH_NORMAL_LEVERS
+    assert "t2_ln_nogb" in R.BH_FAST_LEVERS
     for name in PROMOTED_WH:
         assert name in R.WH_NORMAL_LEVERS
         assert name in R.WH_FAST_LEVERS

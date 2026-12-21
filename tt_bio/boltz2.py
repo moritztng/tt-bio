@@ -140,10 +140,24 @@ LEVERS_FAST = frozenset({"acc_off", "transition_b8", "opm_b8",
 # Either half alone fails the same grade on TM (t1 -0.0097 [-0.0163, -0.0039], ln_b8 pair -0.0133 [-0.0274, -0.0023]),
 # so the stack goes in whole or not at all. Galaxy chip 512 x 1 (1000 MHz), in-process pairs on the set: trimul_t1
 # -2.93 s (3/3 warm), the ln_b8 pair -0.75 s (3/4) (l3wh); the stack -3.83 s, 21.49 -> 17.66 s, 4/4 (l4wh).
+# Wormhole lean stack (spd-m-boltz2-8, 2026-12-21): drops dit_cond_jit/jcat/steps (which blocked diffusion_trace) and
+# enables the graded token-DiT, trimul, atom, and triangle-attention fusions. Galaxy chip 512 x 1 (1000 MHz, traced):
+# normal 15.832 -> 13.269 s (-16.19%), fast 15.116 -> 12.614 s (-16.55%, 3.76x GREEN).
+# 44-fold normal grade (g1whn_c512_v2, 11 complexes x 4 seeds): PASS, dockq +0.0068 [+0.0019, +0.0124], lddt_ca +0.0057
+# [+0.0041, +0.0072], plddt +0.0034 [+0.0022, +0.0047], iptm -0.0540 [-0.1223, +0.0038], docking 24/44 -> 24/44,
+# top-pose median 1.446 A (floor 1.907 A), 0/11 complexes exceed own A/A median.
 WH_LEVERS_NORMAL = LEVERS_NORMAL | {"atom_l1", "trimul_bres", "triatt_tail", "triatt_k1", "triatt_ln", "apb_ln",
-                                    "dit_cond_jit", "dit_cond_jcat", "dit_cond_steps", "adaln_mod", "transition_ws",
+                                    "adaln_mod", "transition_ws",
                                     "ws_resid", "trimul_sig6", "trimul_t2", "trimul_t1", "triatt_ln_b8",
-                                    "triatt_ln_b8g", "ws_psilu", "atom_kvw", "trimul_x8", "pair_x8t", "pwa_heads"}
+                                    "triatt_ln_b8g", "ws_psilu", "atom_kvw", "trimul_x8", "pair_x8t", "pwa_heads",
+                                    "dit_qkvf", "dit_qkvf_h2", "dit_shard", "dit_shoist", "dit_qbox", "dit_q128",
+                                    "dit_qsplit", "dit_sdpa_rd", "dit_mask_chain", "dit_mask_mcast", "dit_sig_cons",
+                                    "dit_sig_bf16", "dit_bias8", "dit_tl1", "dit_cond_l1", "dit_act_l1",
+                                    "dit_cond_sh8", "ie_dev", "transition_b8", "adaln_at", "dit_w8",
+                                    "trimul_skip_ones_mask", "trimul_t1_psig", "trimul_t2_psig", "trimul_t1_hrr",
+                                    "trimul_t1_il4", "trimul_t1_il4g", "trimul_t1_wstream", "trimul_t2_wmc",
+                                    "atom_mod", "atom_trans_gres", "triatt_sdpa_tail", "triatt_sdpa_f32s",
+                                    "triatt_tail_t_pipe", "triatt_tail_bias", "triatt_head_groups"}
 # atom_kvw + trimul_x8 + pair_x8t on top of that set, graded as a stack (g1wh, spd-m-boltz2-5, 2026-11-20): 44-fold
 # normal grade PASS, top pose median 1.332 A (floor 2.355 A), DockQ -0.0041 [-0.0139, +0.0028], CA-lDDT -0.0001
 # [-0.0006, +0.0004], docking 24 -> 24. Galaxy chip 512 x 1 (AICLK median 1000 MHz), warm pairs past warm0:
@@ -170,9 +184,24 @@ WH_LEVERS_NORMAL = LEVERS_NORMAL | {"atom_l1", "trimul_bres", "triatt_tail", "tr
 # ws_psilu (the pair SwiGLU's silu on the packer thread, overlapping the matmuls) is in both Wormhole sets: CIFs
 # identical in all 8 pairs, Galaxy chip 512 x 1 (1000 MHz) on main 3aeb1e4ac, warm pairs fast -0.15/-0.18/-0.17 s,
 # normal +0.03/-0.10/-0.10 s (l6wh, spd-m-boltz2-4, 2026-11-16).
-WH_LEVERS_FAST = LEVERS_FAST | {"triatt_ln", "apb_ln", "dit_cond_jit", "trimul_sig6", "dit_cond_jcat", "triatt_k1",
+# 44-fold fast grade (g1whf_c512_v2, 11 complexes x 4 seeds): PASS, dockq +0.0011 [-0.0060, +0.0079], lddt_ca +0.0056
+# [+0.0036, +0.0080], plddt +0.0041 [+0.0025, +0.0056], iptm -0.0319 [-0.0575, -0.0098], docking 24/44 -> 24/44,
+# top-pose median 1.464 A (floor 1.985 A). Isolated dit_fc123g at samples=1 (g1wh_fc123g_f_s1, 44 folds, -0.454 s on
+# 512 x 1; declines cleanly at samples=5 on WH because 930-964 KB > 900 KB): PASS, dockq -0.0054 [-0.0124, +0.0000],
+# lddt_ca -0.0004 [-0.0010, +0.0001], plddt -0.0004 [-0.0012, +0.0003], iptm +0.0130 [-0.0009, +0.0290], docking 24/44
+# -> 24/44, top-pose median 0.634 A (floor 2.164 A).
+WH_LEVERS_FAST = LEVERS_FAST | {"triatt_ln", "apb_ln", "trimul_sig6", "triatt_k1",
                                 "atom_l1", "triatt_ln_b8", "triatt_ln_b8g", "dit_shard", "trimul_bres", "ie_dev", "opm_b8cfg",
-                                "dit_cond_steps", "ws_psilu", "atom_kvw", "trimul_x8", "pair_x8t", "adaln_at", "pwa_heads"}
+                                "ws_psilu", "atom_kvw", "trimul_x8", "pair_x8t", "adaln_at", "pwa_heads",
+                                "dit_shoist", "dit_qbox", "dit_q128", "dit_qsplit", "dit_sdpa_rd", "dit_mask_chain",
+                                "dit_mask_mcast", "dit_sig_cons", "dit_sig_bf16", "dit_bias8", "dit_tl1",
+                                "dit_cond_l1", "dit_act_l1", "dit_cond_sh8", "dit_qkvf", "dit_qkvf_h2",
+                                "trimul_t1b8", "trimul_t1g8", "dit_w8", "triatt_sdpa_tail", "triatt_sdpa_f32s",
+                                "triatt_tail_t_pipe", "triatt_tail_bias", "triatt_head_groups",
+                                "trimul_skip_ones_mask", "trimul_t1_psig", "trimul_t2_psig", "trimul_t1_hrr",
+                                "trimul_t1_il4", "trimul_t1_il4g", "trimul_t1_wstream", "trimul_t2_wmc",
+                                "atom_mod", "atom_trans_gres", "trimul_t1_fgate", "trimul_t1_fgmask",
+                                "trimul_ln_fused", "dit_fc123g"}
 # pwa_heads (PairWeightedAveraging's value projection, gate and output projection as two kernels around the stock head
 # contraction, tt_bio/pwa_heads.py) is in both Wormhole sets (spd-m-protenix-9, 2026-11-29, tree f9be1f896). Its sums add
 # one K tile a dest pass, so they do not carry the Wormhole fp32 dest fault, and inside real folds it sits closer to

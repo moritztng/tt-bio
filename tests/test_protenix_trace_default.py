@@ -38,11 +38,11 @@ def test_the_cli_leaves_trace_unset_by_default():
     assert opt.default is None and "--no_trace" in opt.secondary_opts
 
 
-@pytest.mark.parametrize("arch, want", [("blackhole", True), ("wormhole_b0", False)])
-def test_boltz2_dit_trace_follows_the_same_rule(monkeypatch, arch, want):
+@pytest.mark.parametrize("arch", ["blackhole", "wormhole_b0"])
+def test_boltz2_dit_trace_defaults_on_both_archs(monkeypatch, arch):
     monkeypatch.setattr(T, "arch_name", lambda: arch)
-    assert W._trace_default(None) is want
-    assert W._trace_default(True) is True and W._trace_default(False) is False
+    assert W._boltz2_trace_default(None) is True
+    assert W._boltz2_trace_default(True) is True and W._boltz2_trace_default(False) is False
 
 
 def test_the_cli_leaves_diffusion_trace_unset_by_default():

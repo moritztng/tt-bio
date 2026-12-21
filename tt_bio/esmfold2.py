@@ -803,7 +803,8 @@ class DiffusionTransformerModel(Module):
         sc_act = None if sc_cons else "sigmoid"
         g_act = None if g_cons else "sigmoid"
         if lever("dit_shoist_mm"):
-            gx, gy = COMPUTE_GRID_MAIN[0], COMPUTE_GRID_MAIN[1]
+            gs = s.device().compute_with_storage_grid_size()
+            gx, gy = int(gs.x), int(gs.y)
             if (lever("ef2_shoist_fast") and lofi_allowed()
                     and int(s.padded_shape[-2]) % 4 == 0 and int(s.padded_shape[-1]) % (24 * 32) == 0):
                 cfg = ttnn.MinimalMatmulConfig(
@@ -1096,7 +1097,7 @@ class DiffusionConditioningModel(Module):
         # [B,L,L,256] beside `z` and the update -- esmfold2-fast's next refusal at 1248, once the
         # two lines above fitted (797442048 B against a 62.1 MiB/bank largest block).
         use_cp_ws = (os.environ.get("TT_BIO_ESMFOLD2_COND_PAIR_WS", "0") == "1"
-                     or (lever("ef2_cond_pair_ws") and not is_wormhole()))
+                     or lever("ef2_cond_pair_ws"))
         for t in self.z_trans:
             if use_cp_ws:
                 ws_out = t.fused_residual(z)
@@ -1440,12 +1441,12 @@ class SWAAttention(Module):
         else:
             qkv = lin(x, self.qkv_w)
             fused_qkr = None
-            if (lever("ef2_atom_qknorm_rope") and not is_wormhole()
+            if (lever("ef2_atom_qknorm_rope")
                     and head_dim == 32 and isinstance(attn_mask, SWAWindow)
                     and attn_mask.nb * attn_mask.NQ == int(qkv.shape[1])):
                 from . import atom_rope as _ar
                 _atom_l1 = (ttnn.L1_MEMORY_CONFIG
-                            if (lever("ef2_atom_l1") and not is_wormhole()
+                            if (lever("ef2_atom_l1")
                                 and _l1_fits(4 * _padded_bytes(tuple(x.shape), 2), 1.0, _DIT_L1_RESERVE))
                             else None)
                 fused_qkr = _ar.atom_qknorm_rope(qkv, cos, sin, self.n_heads, lead_rows=attn_mask.lead, memory_config=_atom_l1)
@@ -1456,7 +1457,7 @@ class SWAAttention(Module):
                                               memory_config=q.memory_config() if lever("ef2_atom_l1") else None)
                 ttnn.deallocate(q); ttnn.deallocate(kf); ttnn.deallocate(vf)
                 if (res_x is not None and res_gate is not None and valid is not None
-                        and lever("ef2_atom_out_res") and not is_wormhole()):
+                        and lever("ef2_atom_out_res")):
                     from . import atom_out as _ao
                     _ao_mc = ctx.memory_config() if lever("ef2_atom_l1") else None
                     fused_out = _ao.atom_out_res(res_x, x, res_gate, valid, ctx, self.gate_w, self.out_w, ckc=ck, memory_config=_ao_mc)
@@ -1578,7 +1579,7 @@ class SWAAtomBlock(Module):
             x = ttnn.addcmul(x, ga, attn_out, value=1.0) if df else ttnn.add(x, ttnn.multiply(ga, attn_out))
             ttnn.deallocate(attn_out)
 
-        if want_pre1 and lever("ef2_atom_ffn_fused") and not is_wormhole():
+        if want_pre1 and lever("ef2_atom_ffn_fused"):
             from . import atom_ffn as _affn
             _ffn_mc = (x.memory_config() if (lever("ef2_atom_l1") and x.memory_config() == ttnn.L1_MEMORY_CONFIG) else None)
             x_new = _affn.atom_ffn_blk(

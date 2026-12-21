@@ -1399,8 +1399,9 @@ digest `0588c71ed565`, and 512 b16 l2 runs at 0.07639 designs/s (207.896 s, AICL
 and bond checks (`512 b4` `rg_delta` -0.0719 A). `pair_block_lofi_h2` lives in `TRAIN_DROPS`, so R4T training is
 unchanged.
 
-Opt-in for RFD4 on Blackhole (off by default, not in any default lever set, in `UNGRADED_LEVERS` and `TRAIN_DROPS`):
-`TT_BIO_LEVERS=+trimul_bres_bh_dram` enables the balanced-NOC split-B `bmm_res` kernels (`reader_bs.cpp`,
+Default on for RFD4 on Blackhole (normal and `--fast`, `BH_BRES_DRAM_LEVERS` in `BH_NORMAL_LEVERS` / `BH_FAST_LEVERS`,
+`61 -> 62` levers; in `UNGRADED_LEVERS` and `TRAIN_DROPS`, off `WH_*`, `NORMAL_LEVERS`, and `FAST_LEVERS`):
+`trimul_bres_bh_dram` enables the balanced-NOC split-B `bmm_res` kernels (`reader_bs.cpp`,
 `compute_bs.cpp`, `writer_bs.cpp`) for `[4, 256, 512, 512]` `bfloat8_b` (`tri_out`: `b_split_cols=6, tail_split=2,
 a_depth=2, b_pace=16, b_ovlp, b0_ovlp, m2n2`; `tri_in`: `b_split_cols=8, tail_split=3, a_depth=16, a_bulk, ta_rows=8,
 out_depth=4, out_batch, b_pace=32, a_pace=64, b_ovlp, m2n2, a_first, defer_bwait`). It splits `b` columns across NOC 0
@@ -1410,8 +1411,11 @@ and NOC 1, uses 2x2 output subblocks, overlaps `b` reads with output writes, and
 351.23 GB/s, AICLK 1218 MHz), both bit-equal (`max_abs=0.0`). In a 3-pair alternating single-chip ABBA at `512 b4`
 (`qb2:0`, AICLK 1225-1250 MHz median), warm `design_s` drops from 12.3474 to 12.0932 s/design mean (12.4027 to
 12.0262 median; +2.06% raw mean, +3.04% raw median; @1350: 11.3745 to 11.0447 mean, +2.90%, 1.0299x; 11.3336 to
-11.0196 median, +2.77%) with identical digests across all 6 warm legs (`dd62fed92c0e`). Wormhole, default lever sets,
-and R4T training are unchanged.
+11.0196 median, +2.77%) with identical digests across all 6 warm legs (`dd62fed92c0e`). Default promotion verified on
+`qb2:2`: `352 b4` normal vs `--fast` bit-identical (`62c24ae45bb4`, AICLK 1231/1237 MHz), `512 b4` default ON vs
+`-trimul_bres_bh_dram` OFF bit-identical across compile `b1` (`e3c1474a3c1f`), compile `b4` (`899085c41e82`), and warm
+(`4209babfff4c`, 50.836 to 50.397 s, AICLK 1218/1206 MHz), and `358/358` generated CIFs finite (`520,011` atoms).
+Disable with `TT_BIO_LEVERS=-trimul_bres_bh_dram`. Wormhole, shared default lever sets, and R4T training are unchanged.
 
 Default on for RFD4 on Wormhole (normal and `--fast`, `WH_NORMAL_LEVERS` / `WH_FAST_LEVERS`, `61 -> 62` levers; in
 `UNGRADED_LEVERS` and `TRAIN_DROPS`, off `BH_*`, `NORMAL_LEVERS`, and `FAST_LEVERS`): `trimul_bres_wh_dram` reuses
@@ -1544,32 +1548,11 @@ chain B (Rg KS `d=0.09375`, `p=0.9994`, `17.1612` vs `17.2765 A`, delta `-0.1153
 `2.201 A` vs `17.629 A` floor, `32/32` under; `32/32` unique/arm, zero clash or bond outliers, zero non-finite
 coords; grade-arm `12.6550 -> 12.2143 s/design`, `1.0361x`).
 
-Opt-in Blackhole `trimul_t2pk` levers (`TT_BIO_LEVERS=+t2_ln_nogb,+t2_pk_mb4,+t2_rt_alias,+t2_pk_in1`; all
-three new levers in `LEVERS`, `UNGRADED_LEVERS`, and `TRAIN_DROPS`, off in every default set including
-`BH_NORMAL_LEVERS` and `BH_FAST_LEVERS`). `t2_pk_mb4` enables `Mb=4` candidate selection when the default
-block has `Mb < 4`. `t2_rt_alias` aliases T2PK's retile scratch CB (`c_28`, 64 bf16 tiles) onto `c_16` and drops
-unused `c_13` (`cb_var`) when `ln_batch && (ln_fused & 1) && !stats && !fold && !gate && moved is None`,
-bringing `512 b4` `Mb=4, pk_in=1, ln_batch=True` down to `1,271,808 B` inside the `0.91` BH L1 gate
-(`1,330,201 B`; `Mb=4, pk_in=2` also fits at `1,306,624 B`). `t2_pk_in1` forces `pk_in=1`. `trimul_tail.py`
-also restores the pre-`95bda69c9c` default circular-buffer ordering (`c_8, c_9, c_13` in place) when
-`not no_gb`, `not drop_var`, and `not rt_alias`, fixing a deterministic `128 b1/b16` collapse observed in `v4`
-on `qb2:2` when `no_gb=False` (restoring `grade128_base_1000` digest `5fb23f439b96` bit-exact with
-`BH-PAIR-WS`). On `qb2:2` (`p300c-dev`), standalone `512 b4` `t2pk` drops from `5.2688` to `4.9689 ms`
-(`-5.69%`, `m4_pk1_lnb1_alias`, `rel_rms_fp64 0.012129` vs `0.012767`; `m4_pk2_lnb1_alias` `4.9602 ms`,
-`-5.86%`; note `t2_retile_batch` regresses on `512 b4` `m4_pk1_lnb1_rt_alias` to `5.2195 ms`). Alternating
-3-pair ABBA at `512 b4` (`v4`, `qb2:2`, `seed=1010`, `AICLK 1200 MHz` median, `b1` `1193 MHz`) drops
-`design_s` from `50.216` to `49.027 s` raw (`+2.37%`), `@1350` from `44.636` to `43.495 s` (`+2.56%`; clean
-pairs `p2+p3` `49.762 -> 48.940 s`, `+1.65%`; digests `dd62fed92c0e` / `cf2e8d0d3803`). Official `grade128`
-`n=64`/arm binder grade (`v5`, `qb2:2`, `AICLK 1287-1350 MHz` median, `base` `15.554 s` / `cand` `15.524 s`)
-passes for whole complex (Rg KS `d=0.09375`, `p=0.9409`, `13.8135` vs `13.8166 A`, delta `-0.0031 A` inside
-`0.6172 A` seed floor, paired CA RMSD median `0.019 A` vs `1.695 A` floor, `64/64` under) and chain B (Rg KS
-`d=0.09375`, `p=0.9440`, `6.0682` vs `6.0675 A`, delta `+0.0006 A`, paired CA RMSD median `0.026 A` vs
-`0.339 A` floor, `64/64` under; `0` outliers/clash/non-finite, `63/64` base vs `64/64` cand unique; `516/516`
-generated CIFs finite across `v5` and `v4 abba512`, `903,217` atoms).
+Blackhole `trimul_t2pk` promotion (`BH_T2_LEVERS`: `t2_ln_nogb`, `t2_pk_mb4`, `t2_rt_alias`, `t2_pk_in1`; promoted into `BH_NORMAL_LEVERS` and `BH_FAST_LEVERS`, `56 -> 60`; all stay in `LEVERS`, `UNGRADED_LEVERS`, and `TRAIN_DROPS`, and off `NORMAL_LEVERS`, `FAST_LEVERS`, and `WH_*` except `t2_ln_nogb` which is also in `WH_T2_LEVERS`; `t2_retile_batch`, `t2_sbw4`, and `t2_lofi` stay off BH defaults). `t2_pk_mb4` enables `Mb=4` candidate selection when the default block has `Mb < 4`. `t2_rt_alias` aliases T2PK's retile scratch CB (`c_28`, 64 bf16 tiles) onto `c_16` and drops unused `c_13` (`cb_var`) when `ln_batch && (ln_fused & 1) && !stats && !fold && !gate && moved is None`, bringing `512 b4` `Mb=4, pk_in=1, ln_batch=True` down to `1,271,808 B` inside the `0.91` BH L1 gate (`1,330,201 B`; `Mb=4, pk_in=2` also fits at `1,306,624 B`). `t2_pk_in1` forces `pk_in=1`. `trimul_tail._t2_bh_retile_ok` gates all four levers on Blackhole to `retile > 8` (`S > 256`, i.e., `352 b4` and `512 b4`; explicit bench knobs bypass the gate, Wormhole unaffected). In clean `qb2:0` (`p300c-dev`) alternating ABBA (`AICLK 1231..1275 MHz` median), `ln_batch=False` on `256 b32` (`+0.27%` raw, `-0.22% @1350`, `98.794 -> 98.525 s`) and `128 b128` (`+1.02%` raw, `-0.45% @1350`, `107.849 -> 106.744 s`) failed the `>= 1.0%` promotion bar, so `retile <= 8` stays bit-exact on the prior `OLD_56` path (`m2_pk2, ln_batch=True, ln_fused=3`), while `512 b4` (`m4_pk1_lnb1_alias`) drops `design_s` from `48.900` to `48.001 s` raw (`+1.84%`), `@1350` from `45.150` to `44.552 s` (`+1.32%`; digests `dd62fed92c0e` / `cf2e8d0d3803`; `v4` on `qb2:2` gave `+2.37%` raw / `+2.56% @1350`), and `352 b4` drops from `23.863 s` (`0588c71ed565`) to `23.721 s` normal (`+0.60%`) / `23.420 s` `--fast` (`+1.86%`, both `7e7008613334` at `1275 MHz`). `trimul_tail.py` also restores the pre-`95bda69c9c` default circular-buffer ordering (`c_8, c_9, c_13` in place) when `not no_gb`, `not drop_var`, and `not rt_alias`, fixing a deterministic `128 b1/b16` collapse observed in `v4` on `qb2:2` when `no_gb=False` (restoring `grade128_base_1000` digest `5fb23f439b96` bit-exact with `BH-PAIR-WS`). On `qb2:2` (`p300c-dev`), standalone `512 b4` `t2pk` drops from `5.2688` to `4.9689 ms` (`-5.69%`, `m4_pk1_lnb1_alias`, `rel_rms_fp64 0.012129` vs `0.012767`; `m4_pk2_lnb1_alias` `4.9602 ms`, `-5.86%`; note `t2_retile_batch` regresses on `512 b4` `m4_pk1_lnb1_rt_alias` to `5.2195 ms`). Official `grade128` `n=64`/arm binder grade (`out_c0` `qb2:0`, `AICLK 1293-1331 MHz`, matching `v5` digests bit-exact; note `128 b16` declines `t2pk` on balance `< 0.85` and runs plain T2) passes for whole complex (Rg KS `d=0.09375`, `p=0.9409`, `13.8135` vs `13.8166 A`, delta `-0.0031 A` inside `0.6172 A` seed floor, paired CA RMSD median `0.019 A` vs `1.695 A` floor, `64/64` under) and chain B (Rg KS `d=0.09375`, `p=0.9440`, `6.0682` vs `6.0675 A`, delta `+0.0006 A`, paired CA RMSD median `0.026 A` vs `0.339 A` floor, `64/64` under; `0` outliers/clash/non-finite, `64/64` unique/arm; `1,615/1,615` generated CIFs finite in `out_c0`, `2,079,689` atoms).
 
-Opt-in `trimul_t1_or` (`TT_BIO_LEVERS=+trimul_t1_or`; listed in `LEVERS`, `UNGRADED_LEVERS`, and
-`TRAIN_DROPS`, off in every default set including `BH_NORMAL_LEVERS`, `BH_FAST_LEVERS`, `WH_NORMAL_LEVERS`,
-and `WH_FAST_LEVERS`). Fuses `outer_residual` (`z + pi * pj`) into `tri_out`'s T1 prologue
+`trimul_t1_or` (default on Blackhole in `BH_NORMAL_LEVERS` and `BH_FAST_LEVERS` since
+`rfn-bh-t1-or-promote`, D-rfn-341; also in `LEVERS`, `UNGRADED_LEVERS`, and `TRAIN_DROPS`; stays off in
+`WH_NORMAL_LEVERS`, `WH_FAST_LEVERS`, `NORMAL_LEVERS`, and `FAST_LEVERS`). Fuses `outer_residual` (`z + pi * pj`) into `tri_out`'s T1 prologue
 (`tt_bio/kernels/trimul_in_t1/{reader,compute,writer}.cpp` under `#if T1OR`, `tt_bio/trimul_tail.py`
 `fused_in_ln_or`, `tt_bio/rfd4/trunk.py` `PairUpdate.run`), dropping the standalone `z` DRAM round-trip and
 `stats` handoff on unmasked `bfloat8_b`/`bfloat16` pair streams with `pair_write_res` + `pair_tail`.
