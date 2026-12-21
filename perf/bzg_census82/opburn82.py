@@ -136,6 +136,7 @@ def main() -> int:
     ap.add_argument("--arms", default="fold,ops,burn")
     ap.add_argument("--top", type=int, default=14)
     ap.add_argument("--burn-s", type=float, default=4.0)
+    ap.add_argument("--fast", action="store_true")
     ap.add_argument("--scope", choices=["pf", "all"], default="pf",
                     help="burn Pairformer sites only (pf) or every untraced site with >= 3 calls (all)")
     ap.add_argument("--out", required=True)
@@ -174,7 +175,7 @@ def main() -> int:
                      f"      sequence: {seq[k:] + seq[:k]}\n      msa: empty\n")
         paths.append(p)
     cfg = dict(
-        model="boltz2", fast=False, output_format="cif", recycling_steps=3, sampling_steps=200,
+        model="boltz2", fast=a.fast, output_format="cif", recycling_steps=3, sampling_steps=200,
         diffusion_samples=1, seed=0, trace=True, msa_dir=str(work / "msa"), struct_dir=str(work / "out"),
         use_msa_server=False, msa_db_path=None, use_envdb=False, msa_endpoint=None, single_sequence=True,
         msa_server_url=None, msa_pairing_strategy="greedy", msa_server_username=None,
@@ -200,7 +201,7 @@ def main() -> int:
         ttnn.synchronize_device(dev)
 
     out = dict(
-        machine=socket.gethostname(), chip=chip, node=node, B=a.batch,
+        machine=socket.gethostname(), chip=chip, node=node, B=a.batch, fast=a.fast,
         git=(subprocess.run(["git", "-C", str(ROOT), "rev-parse", "--short", "HEAD"],
                             capture_output=True, text=True).stdout.strip()
              or ((ROOT / ".commit").read_text().strip()[:10] if (ROOT / ".commit").exists() else "")),
@@ -218,6 +219,18 @@ def main() -> int:
     t0 = time.perf_counter(); run(); out["cold_s"] = round(time.perf_counter() - t0, 3)
     t0 = time.perf_counter(); run(); out["warm_s"] = round(time.perf_counter() - t0, 3)
     print(f"idle {out['idle']} cold={out['cold_s']} warm={out['warm_s']}", flush=True)
+    out["stats_after_warm"] = {k: getattr(T, k) for k in (
+        "DIT_GRES_STATS", "DIT_MMGATE_STATS", "DIT_QKVF_STATS",
+        "B2_TOKEN_DIT_SDPA_STATS", "APB_SDPA_STATS", "APB_CONCAT_HEADS_STATS",
+        "DIT_BIAS8_STATS", "ATOM_KVW_STATS", "TRIMUL_TAIL_L1_STATS",
+        "TRIMUL_GOUT_STATS", "TRIMUL_TAIL_ROWS_STATS", "TRIMUL_CONCAT_FROM_L1_STATS",
+        "TRANSITION_H_CHUNK_STATS", "TRANSITION_ADD_ROWS_STATS", "PAIR_INPLACE_STATS",
+        "PAIR_BIAS_STATS", "RESIDUAL_L1_STATS", "ATOM_L1_STATS", "MASK_TRANS_STATS",
+        "ATOM_AXIS_BUCKET_STATS", "TRIMUL_MASK_L1_STATS",
+    ) if hasattr(T, k)}
+    import tt_bio.dit_mcast as _dm
+    out["dit_mcast_stats"] = {k: getattr(_dm, k) for k in dir(_dm) if k.endswith("_STATS")}
+    print("stats", json.dumps(out["stats_after_warm"]), flush=True)
     flush()
 
     capturing = {"on": False}
