@@ -13163,6 +13163,7 @@ class TriangleMultiplication(Module):
                                     a_raw_tiles=(16 if use_ta_b8 else (1 if (ll_b8 and defer_a) else None)),
                                     b_pace=0 if use_ta_b8 else (8 if defer_a else 0),
                                     ta_b8=use_ta_b8,
+                                    rot=lambda out: cm_rot(out) or pk_rot(out),
                                     out_dtype=out_dt, out_memory_config=bres_out_mc)
                             # Fallback when res_a declines or is disabled:
                             # Outgoing (TA=0): depth=2, a_depth=1 fits 565 KB <= 602 KB.
@@ -13189,6 +13190,7 @@ class TriangleMultiplication(Module):
                                 abl=getattr(_bmm_res, "FORCE_ABL", 0),
                                 tail_split=getattr(_bmm_res, "FORCE_TAIL_SPLIT", 4 if bres_split == "auto_l1" else 1),
                                 a_depth=ad, ta_ag=ag,
+                                rot=lambda out: cm_rot(out) or pk_rot(out),
                                 out_dtype=out_dt, out_memory_config=bres_out_mc)
                     elif not back_l1 and _trimul_bres_serves(out_mc, program_config, prod(list(a_chunk.shape)[:-2])):
                         bres_kw = (_bmm_res.dram_kwargs(a_chunk, b_chunk, defer_a, defer_b)
