@@ -1637,7 +1637,22 @@ bit-identical (`4e19a05cb135b1f1`). Stacked default-mode verification on `.103` 
 `sigpoly=2` (`5040/5040`, `31.057 s/d`, `3dda865e615ec1be`); `128 b8` (`2.0242 s/d`,
 `d9bd11701777ceec`), `256 b4` (`7.3557 s/d`, `fa2e43d6ff69ec1a`), and `336 b1` (`16.134 s/d`,
 `f5adb8780435dbdf`) pass; `352 b4` normal (`11.3360 s/d`) vs `--fast` (`11.3270 s/d`) are bit-identical
-(`20d880740fec8928`); `66/66` generated CIFs are finite (`147,164` atoms, zero bad). The
+(`20d880740fec8928`); `66/66` generated CIFs are finite (`147,164` atoms, zero bad).
+`t1_lut2z_ns` (default on Wormhole in `WH_NORMAL_LEVERS` and `WH_FAST_LEVERS` since
+`rfn-wh-t1-lut2z-triin-promote`, D-rfn-369, `WH 64 -> 65`; stays in `UNGRADED_LEVERS` and `TRAIN_DROPS`,
+off `BH_NORMAL_LEVERS`, `BH_FAST_LEVERS`, `NORMAL_LEVERS`, and `FAST_LEVERS`; disable with
+`TT_BIO_LEVERS=-t1_lut2z_ns`) enables the software-pipelined `_gate_lut2z_rows_` kernel with `sp_sig=4`,
+`opt_nostall=True`, and `opt_fgd=3` on Wormhole `tri_in` (`not use_or`, `bfp8`, `wpair + pair4` within the
+`0.85` L1 gate). Pre-promotion `336 b4` 3-pair alternating ABBA on `.103` chip 2 (`AICLK 1000 MHz`):
+`design_s -0.1177 s/d` (`1.0103x`, wall `-0.1365 s/d`), official `n=32`/arm binder grade PASS whole
+(`Rg d=0.125 p=0.9669`) and chain B (`Rg d=0.1563 p=0.8375`), `226/226` CIFs finite. Default-mode
+verification on `.103` chip 2 (node 18, `AICLK 1000 MHz` median every run): `336 b4` default ON
+`11.3880 s/d` (wall `11.6698 s/d`, `51f6be34e830e1e6`) vs `TT_BIO_LEVERS=-t1_lut2z_ns` OFF
+`11.4938 s/d` (wall `11.7302 s/d`, `c928eb92bfad59cd`, saving `-0.1058 s/d`); `512 b1` `t1_or=True`
+stays `sp_sig=2 fgd=2 nostall=False` and `tri_in` engages `sp_sig=4 fgd=3 nostall=True` (`31.078 s/d`);
+`128 b8` (`2.0081 s/d`), `256 b4` (`7.3593 s/d`), and `336 b1` (`16.023 s/d`) pass; `352 b4` normal
+(`11.2133 s/d`) vs `--fast` (`11.2105 s/d`) are bit-identical (`af8fbeb330eb2a2a`); `66/66` generated
+CIFs are finite (`147,041` atoms, zero bad). The
 512-token trunk goes from 23.84 to 23.17 s a design (1.029x, 1350 MHz, paired), 384 1.024x and 256 1.032x; the
 designed chain moves 2.45 A median against a 37.7 A seed-to-seed spread and the binder grade passes.
 The pair stream is stored in block-fp8 between sublayers (`pair_bfp8z`, RFD4's set only): every kernel that writes it

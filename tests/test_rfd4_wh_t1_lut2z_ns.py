@@ -1,15 +1,17 @@
-"""Unit checks for opt-in Wormhole tri_in lever `t1_lut2z_ns`."""
+"""Unit checks for Wormhole default tri_in lever `t1_lut2z_ns`."""
 from pathlib import Path
 
 from tt_bio import tenstorrent as T, trimul_tail as TT
 from tt_bio.rfd4 import trunk as R
 
 
-def test_t1_lut2z_ns_is_opt_in_only():
+def test_t1_lut2z_ns_is_wh_default_only():
     assert "t1_lut2z_ns" in T.LEVERS
     assert "t1_lut2z_ns" in T.UNGRADED_LEVERS
     assert "t1_lut2z_ns" in R.TRAIN_DROPS
-    for s in (R.NORMAL_LEVERS, R.FAST_LEVERS, R.WH_NORMAL_LEVERS, R.WH_FAST_LEVERS, R.BH_NORMAL_LEVERS, R.BH_FAST_LEVERS):
+    assert "t1_lut2z_ns" in R.WH_NORMAL_LEVERS
+    assert "t1_lut2z_ns" in R.WH_FAST_LEVERS
+    for s in (R.NORMAL_LEVERS, R.FAST_LEVERS, R.BH_NORMAL_LEVERS, R.BH_FAST_LEVERS):
         assert "t1_lut2z_ns" not in s
 
 
