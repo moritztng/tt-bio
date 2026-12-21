@@ -577,7 +577,7 @@ def _tok_out_mm_gres(x, w, bias, ckc, residual, res_dtype, low_dtype, packed_g):
                         if mt >= 512:
                             cfg = (12, 16, 3, 4, 1) if keepacc else ((12, 32, 3, 2, 3) if x_b8 else (12, 16, 3, 2, 3))
                         elif mt >= 256:
-                            cfg = (12, 16, 3, 4, 1) if keepacc else (12, 16, 3, 2, 3)
+                            cfg = (12, 16, 3, 4, 1) if keepacc else ((8, 24, 3, 2, 3) if x_b8 else (12, 16, 3, 2, 3))
                         else:
                             cfg = None
                         if cfg is not None:
@@ -1207,7 +1207,9 @@ class PairBiasAttention(_TokLinMixin, Module):
                                 _spec = ((12, 4, 10, 4, 2) if _bf16_out
                                          else ((24, 4, 10, 4, 2) if aq.dtype == ttnn.bfloat8_b else (16, 4, 10, 4, 2)))
                             else:
-                                _spec = (12, 6, 10, 4, 2)
+                                _spec = ((24, 4, 10, 4, 2)
+                                         if (not _bf16_out and aq.dtype == ttnn.bfloat8_b)
+                                         else (12, 6, 10, 4, 2))
                             _key = (*_spec, _gx, _gy)
                             _cfg = _TOK_MIN_MM_CFG_CACHE.get(_key)
                             if _cfg is None:
@@ -2064,6 +2066,13 @@ BH_T2_LEVERS = frozenset({"t2_ln_nogb", "t2_pk_mb4", "t2_rt_alias", "t2_pk_in1"}
 #: gate). Stage 4 ABBA `@1350`: `512 b4 +2.81%`, `256 b32 +3.14%`, `128 b128 +2.72%`; `n=64` binder grade PASS.
 #: Stays in `TRAIN_DROPS` and off Wormhole / arch-neutral sets.
 BH_T1_OR_LEVERS = frozenset({"trimul_t1_or"})
+#: Blackhole token-track W8/bfp8/LoFi promotion (rfn-bh-tok-w8 / rfn-bh-tok-w8-promote, D-rfn-355,
+#: state/rfn/BH-TOK-W8.md): `tok_mmgate_lofi_b8`, `tok_mmgres_bh_opt`, `tok_qkvg_bh_opt`, `tok_adaln_b8`.
+#: `128 b128 l64` 3-pair ABBA `+2.05%` raw / `+1.70% @1350`, `n=64` & `n=128` binder grades PASS.
+#: Stays in `TRAIN_DROPS` and off Wormhole / arch-neutral sets.
+BH_TOK_W8_LEVERS = frozenset({
+    "tok_mmgate_lofi_b8", "tok_mmgres_bh_opt", "tok_qkvg_bh_opt", "tok_adaln_b8",
+})
 BH_NORMAL_LEVERS = (
     NORMAL_LEVERS
     | BH_PROMOTE_LEVERS
@@ -2072,6 +2081,7 @@ BH_NORMAL_LEVERS = (
     | BH_T2_LEVERS
     | BH_T1_OR_LEVERS
     | BH_BRES_DRAM_LEVERS
+    | BH_TOK_W8_LEVERS
 )
 BH_FAST_LEVERS = BH_NORMAL_LEVERS
 #: The Wormhole token track (rfn-wh-token, state/rfn/WH-TOKEN2.md). Five levers that leave every step, recycle and
@@ -2202,7 +2212,7 @@ TRAIN_DROPS = frozenset({"dit_sigf32", "pair_bf16z", "tok_recycle_mm", "tok_w8",
                          "trimul_t1_lofi", "t1_ln_nogb", "trimul_t1_xn8",
                          "trimul_t1_wpair", "trimul_t1_gwrp4", "trimul_t1_or", "trimul_bres_bh_dram", "trimul_bres_wh_dram", "rfd4_pair_init",
                          "trimul_t2pk", "trimul_t2_psig", "trimul_ln_fused", "trimul_t1b8_near",
-                         "t2_ln_nogb", "t2_lofi", "t2_retile_batch", "t2_sbw4", "t2_pk_mb4", "t2_rt_alias", "t2_pk_in1", "t2_sig_lut2",
+                         "t2_ln_nogb", "t2_lofi", "t2_retile_batch", "t2_sbw4", "t2_pk_mb4", "t2_rt_alias", "t2_pk_in1", "t2_pk_in2", "t2_z8_fpu", "t2_pk_all", "t2_sig_lut2",
                          "tok_rms_adaln_packed", "tok_min_mm_f16", "tok_mm2d",
                          "tok_out_mm_gres", "tok_adaln_node_norm", "tok_fc_mm_gate",
                          "tok_mmgate_lofi_b8", "tok_mmgres_bh_opt", "tok_qkvg_bh_opt", "tok_adaln_b8"})

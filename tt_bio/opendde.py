@@ -1022,7 +1022,8 @@ class OpenDDE:
             return (*result, attn_bias)
         return result
 
-    def _residue_trunk(self, feats, n_cycles, seed, progress_fn, *, keep_z_device=False):
+    def _residue_trunk(self, feats, n_cycles, seed, progress_fn, *, keep_z_device=False,
+                       dev_z_budget=1):
         """Protenix's trunk stage on the residue axis (input embedder, atom cache, trunk). Returns
         fi and (s_inputs, s_trunk, z_trunk, c_l, p_lm). When `keep_z_device` is True and the trunk
         pair fits comfortably in device DRAM (`z_bytes * 8 <= concat_host_bytes()`), `z_trunk` stays
@@ -1040,10 +1041,11 @@ class OpenDDE:
         NT = fi["NT"]
         s_trunk = P._to_host(s_trunk_tt, (NT, s_trunk_tt.shape[-1]))
         ttnn.deallocate(s_trunk_tt)
+        budget = 8 if dev_z_budget <= 1 else 4 * dev_z_budget
         keep = (keep_z_device and _SEAM_BF16 and NT >= 128
                 and z_tt.dtype == ttnn.bfloat16
                 and z_tt.layout == ttnn.TILE_LAYOUT
-                and z_tt.volume() * 2 * 8 <= _T.concat_host_bytes())
+                and z_tt.volume() * 2 * budget <= _T.concat_host_bytes())
         if keep:
             z_trunk = z_tt
         else:
@@ -1061,6 +1063,192 @@ class OpenDDE:
         # No-op when nothing new was built; skipped when a trace region is active.
         _T.settle_shape_keyed()
         return fi, s_inputs, s_trunk, z_trunk, c_l, p_lm
+
+    def _diffusion_cond(self, feats, *, n_cycles=2, seed=None, return_confidence=False,
+                        progress_fn=None, distogram=False, trunk_cache=None,
+                        return_logits=False, dev_z_budget=1):
+        """Residue trunk + structural expansion + diffusion pair conditioning for one target.
+
+        Shared by ``fold`` and ``fold_many`` so a batched fold runs the exact same trunk,
+        expander, and conditioning as a single fold. Returns ``(cond, aux)``.
+        """
+        import torch
+        from .opendde_data import build_structural_token_features
+        from .protenix_data import place_ref_conformers
+
+        P = self._protenix
+        # Upstream centres every reference conformer and turns it by a seeded random rotation.
+        feats = place_ref_conformers(feats, seed)
+        ifd = build_structural_token_features(feats)
+        Ns = ifd["parent_residue_idx"].shape[0]
+
+        # 1) input embedder + trunk, residue axis (Protenix.fold's own first stage)
+        key = hit = None
+        if trunk_cache is not None:
+            key = trunk_cache.key(feats, "opendde", n_cycles, seed, self._weights_tag, sorted(self._levers))
+            hit = trunk_cache.load(key)
+        want_dev_z = (key is None and return_confidence
+                      and P.confidence_head.device_confidence_enabled()
+                      and dev_z_budget == 1)
+        if hit is None:
+            fi, s_inputs, s_trunk, z_trunk, c_l, p_lm = self._residue_trunk(
+                feats, n_cycles, seed, progress_fn, keep_z_device=want_dev_z,
+                dev_z_budget=dev_z_budget)
+            if key is not None:
+                trunk_cache.save(key, dict(s_inputs=s_inputs, s_trunk=s_trunk, z_trunk=z_trunk,
+                                           c_l=c_l, p_lm=p_lm))
+        else:
+            fi = P._atom_feat_inputs(feats)
+            s_inputs, s_trunk, z_trunk, c_l, p_lm = (
+                hit[k] for k in ("s_inputs", "s_trunk", "z_trunk", "c_l", "p_lm"))
+        N, NT, nb, nq, nk, mt = (fi[k] for k in ("N", "NT", "nb", "nq", "nk", "mt"))
+        z_is_dev = not isinstance(z_trunk, torch.Tensor)
+        pre_dist = None
+        if z_is_dev:
+            z_base = hostlane.done(P.confidence_head.z_base_from_device(
+                s_inputs, z_trunk, NT, fp32=not self._fast))
+        elif return_confidence and dev_z_budget == 1:
+            z_base = P._confidence_start(s_inputs, hostlane.done(z_trunk), NT)
+        else:
+            z_base = None
+
+        parent = ifd["parent_residue_idx"]
+        relp_feats = {
+            "asym_id": feats["asym_id"].index_select(0, parent),
+            "residue_index": feats["residue_index"].index_select(0, parent),
+            "entity_id": feats["entity_id"].index_select(0, parent),
+            "sym_id": feats["sym_id"].index_select(0, parent),
+            "token_index": ifd["structural_token_index"],
+        }
+        relp_struct = None if _T.lever("relp_gather") else hostlane.submit(P._generate_relp, relp_feats)
+
+        # 2) the novel seam: residue -> structural-token axis
+        if z_is_dev:
+            try:
+                if return_logits or distogram:
+                    pre_dist = hostlane.done(P.distogram_logits_device(z_trunk, NT))
+                s_inputs_st, s_st, z_st, structural_attn_bias = self.expand_and_refine(
+                    ifd, s_inputs, s_trunk, z_trunk, return_attn_bias=True, keep_padded=True)
+            finally:
+                ttnn.deallocate(z_trunk)
+            z_trunk = None
+        else:
+            s_inputs_st, s_st, z_st, structural_attn_bias = self.expand_and_refine(
+                ifd, s_inputs, s_trunk, z_trunk, return_attn_bias=True, keep_padded=True)
+        if dev_z_budget == 1:
+            z_base = P._confidence_upload_early(z_base)
+        Nw = int(s_st.shape[0])
+        pad = Nw - Ns
+        dram_peak(f"refiner done [Ns={Ns}, Nw={Nw}]")
+        F = torch.nn.functional
+        pdt = ttnn.bfloat16 if _T.lever("dit_z16") else P.diffusion.dtype
+        if relp_struct is None:
+            def _build_relp_gather():
+                rg = P._paircond_relp_from_feats(relp_feats, Nw, pdt)
+                return rg if rg is not None else F.pad(P._generate_relp(relp_feats), (0, 0, 0, pad, 0, pad))
+            relp_struct = hostlane.submit(_build_relp_gather)
+        else:
+            relp_struct = hostlane.submit(lambda r: F.pad(r.result(), (0, 0, 0, pad, 0, pad)), relp_struct)
+        s_inputs_struct = F.pad(P._to_host(s_inputs_st, (Ns, self.expander.c_s_inputs)), (0, 0, 0, pad))
+        s_struct = P._to_host(s_st, (Nw, self.expander.c_s))
+        structural_attn_bias = F.pad(P._to_host(structural_attn_bias, (Ns, Ns)), (0, pad, 0, pad), value=-1e9)
+
+        # 3) diffusion pair conditioning, structural-token axis
+        relp_struct = relp_struct.result()
+        pz = P._diffusion_pair_cond(z_st, relp_struct, device=P._pz_device())
+        dram_peak("structural pair conditioned")
+        a2s = ifd["atom_to_structural_token_idx"]
+        NA = int(c_l.shape[0])
+        S_struct = torch.zeros(NA, Nw); S_struct[torch.arange(N), a2s] = 1.0
+        z_term, pz_cond = P._pair_z_seam(pz, Nw, a2s, nb, nq, nk)
+        p_lm = p_lm + z_term
+
+        if dev_z_budget == 1:
+            z_base = P._confidence_upload_early(z_base)
+        cond = {"s_trunk": s_struct, "s_inputs": s_inputs_struct, "c_l": c_l,
+                "p_lm": p_lm, "S": S_struct, "mask_trunked": mt.float(), "n_real_atoms": N,
+                "structural_pair_attn_bias": structural_attn_bias, **pz_cond}
+        aux = dict(N=N, NT=NT, Nw=Nw, s_inputs=s_inputs, s_trunk=s_trunk,
+                   z_trunk=z_trunk, z_base=z_base, pre_dist=pre_dist)
+        return cond, aux
+
+    @under_levers
+    def fold_many(self, feats_list, *, n_step=20, n_cycles=2, seed=None,
+                  return_confidence=False, progress_fn=None, trace=False,
+                  distogram=False, return_logits=False, confidence_later=False):
+        """Fold B targets sharing ``(n_atoms, Nw)`` with one batched diffusion trajectory.
+
+        Runs each target's residue trunk and structural expansion sequentially (pair ops already
+        fill the chip), merges the B structural-axis conditionings via ``Protenix.merge_conds``,
+        frees the replaced per-member buffers before ``edm_sample`` so peak DRAM stays within
+        Wormhole's 12 GiB budget, then evaluates each target's residue-axis confidence head.
+        ``seed`` may be one int/None or a length-B sequence of per-member seeds.
+        """
+        from .esmc import _free_ttnn_tensors
+        from .protenix import _free_merged_conds, edm_sample, merge_conds
+
+        B = len(feats_list)
+        member_seeds = list(seed) if isinstance(seed, (list, tuple)) else [seed] * B
+        if len(member_seeds) != B:
+            raise ValueError(f"fold_many seed length {len(member_seeds)} != batch {B}")
+        if B == 1:
+            out = self.fold(feats_list[0], n_step=n_step, n_cycles=n_cycles,
+                            seed=member_seeds[0], n_sample=1,
+                            return_confidence=return_confidence, progress_fn=progress_fn,
+                            trace=trace, distogram=distogram, return_logits=return_logits,
+                            confidence_later=confidence_later)
+            if not return_confidence:
+                return [out]
+            coords, conf = out
+            return [coords], [conf]
+        if trace:
+            import tt_bio.tenstorrent as _TTd
+            _TTd.require_trace_region("fold_many(trace=True)")
+        _T.program_cache_for(tuple(_T.input_shapes(f) for f in feats_list), self.dev)
+        P = self._protenix
+        conds, auxs = [], []
+        merged = None
+        try:
+            for b, feats in enumerate(feats_list):
+                cond, aux = self._diffusion_cond(
+                    feats, n_cycles=n_cycles, seed=member_seeds[b],
+                    return_confidence=return_confidence, progress_fn=progress_fn,
+                    distogram=distogram, return_logits=return_logits,
+                    dev_z_budget=B,
+                )
+                conds.append(cond)
+                auxs.append(aux)
+            merged = merge_conds(P.diffusion, conds)
+            _free_merged_conds(merged, conds)
+            conds.clear()
+            N = auxs[0]["N"]
+            coords = edm_sample(P.diffusion, merged, N, n_step=n_step, multiplicity=B,
+                                max_parallel_samples=B, member_seeds=member_seeds,
+                                trace=trace, progress_fn=progress_fn)
+        except Exception:
+            _free_ttnn_tensors((merged, conds))
+            for a in auxs:
+                zb = a.get("z_base")
+                if zb is not None:
+                    try:
+                        _free_ttnn_tensors(zb.result())
+                    except Exception:
+                        pass
+            raise
+        out = [coords[b:b + 1] for b in range(B)]
+        _free_ttnn_tensors(merged)
+        if not return_confidence:
+            return out
+        if progress_fn:
+            progress_fn("confidence")
+        confs = []
+        for b, aux in enumerate(auxs):
+            res = P._confidences(
+                aux["s_inputs"], aux["s_trunk"], hostlane.done(aux["z_trunk"]), aux["z_base"],
+                [out[b][0]], feats_list[b], keep_logits=return_logits,
+                distogram=distogram, later=confidence_later, pre_dist=aux["pre_dist"])
+            confs.append(res if confidence_later else res[0])
+        return out, confs
 
     @under_levers
     def fold(self, feats, *, n_step=20, n_cycles=2, seed=None, n_sample=1,
@@ -1104,9 +1292,7 @@ class OpenDDE:
         the same features, so constraint variants of one input pay for one trunk.
         """
         import torch
-        from .opendde_data import build_structural_token_features
         from .protenix import DEFAULT_MAX_PARALLEL_SAMPLES, _conf_shape, edm_sample
-        from .protenix_data import place_ref_conformers
 
         if trace:
             import tt_bio.tenstorrent as _TTd
@@ -1115,105 +1301,13 @@ class OpenDDE:
         # hash), evict after a refused fold, and settle lazy weights down to the bottom of DRAM.
         _T.program_cache_for(_T.input_shapes(feats), self.dev)
         P = self._protenix
-        # Upstream centres every reference conformer and turns it by a seeded random rotation.
-        feats = place_ref_conformers(feats, seed)
-        ifd = build_structural_token_features(feats)
-        Ns = ifd["parent_residue_idx"].shape[0]
-
-        # 1) input embedder + trunk, residue axis (Protenix.fold's own first stage)
-        key = hit = None
-        if trunk_cache is not None:
-            # The lever set, not `_FAST_MODE`: the flag is off inside a lever build, so it would
-            # give a fast and a normal fold of one input the same entry.
-            key = trunk_cache.key(feats, "opendde", n_cycles, seed, self._weights_tag, sorted(self._levers))
-            hit = trunk_cache.load(key)
-        want_dev_z = (key is None and return_confidence
-                      and P.confidence_head.device_confidence_enabled())
-        if hit is None:
-            fi, s_inputs, s_trunk, z_trunk, c_l, p_lm = self._residue_trunk(
-                feats, n_cycles, seed, progress_fn, keep_z_device=want_dev_z)
-            if key is not None:
-                trunk_cache.save(key, dict(s_inputs=s_inputs, s_trunk=s_trunk, z_trunk=z_trunk,
-                                           c_l=c_l, p_lm=p_lm))
-        else:
-            fi = P._atom_feat_inputs(feats)
-            s_inputs, s_trunk, z_trunk, c_l, p_lm = (
-                hit[k] for k in ("s_inputs", "s_trunk", "z_trunk", "c_l", "p_lm"))
-        N, NT, nb, nq, nk, mt = (fi[k] for k in ("N", "NT", "nb", "nq", "nk", "mt"))
-        z_is_dev = not isinstance(z_trunk, torch.Tensor)
-        pre_dist = None
-        if z_is_dev:
-            z_base = hostlane.done(P.confidence_head.z_base_from_device(
-                s_inputs, z_trunk, NT, fp32=not self._fast))
-        else:
-            z_base = (P._confidence_start(s_inputs, hostlane.done(z_trunk), NT)
-                      if return_confidence else None)
-
-        # The diffusion's structural relative-position one-hot reads only the features, so the lane
-        # builds it while the chip runs the refiner below (on the main thread the chip idled through
-        # it: 45 ms at 256 tokens, 0.63 s at 1024 on one 8-thread host).
-        parent = ifd["parent_residue_idx"]
-        relp_feats = {
-            "asym_id": feats["asym_id"].index_select(0, parent),
-            "residue_index": feats["residue_index"].index_select(0, parent),
-            "entity_id": feats["entity_id"].index_select(0, parent),
-            "sym_id": feats["sym_id"].index_select(0, parent),
-            "token_index": ifd["structural_token_index"],
-        }
-        relp_struct = None if _T.lever("relp_gather") else hostlane.submit(P._generate_relp, relp_feats)
-
-        # 2) the novel seam: residue -> structural-token axis
-        # The diffusion stage runs the structural axis at the refiner's bucketed width Nw, not Ns:
-        # Ns = 2 * residues - glycines differs between proteins of one token bucket (981..1008 at
-        # 512 tokens), and every distinct length compiled its own pair-conditioning and DiT kernels
-        # on the serving host (state/spd-fix-ddefirst.md). Padded tokens are keys nobody reads (-1e9
-        # in the structural bias), map to no atom (zero S columns) and carry zero inputs.
-        if z_is_dev:
-            try:
-                if return_logits or distogram:
-                    pre_dist = hostlane.done(P.distogram_logits_device(z_trunk, NT))
-                s_inputs_st, s_st, z_st, structural_attn_bias = self.expand_and_refine(
-                    ifd, s_inputs, s_trunk, z_trunk, return_attn_bias=True, keep_padded=True)
-            finally:
-                ttnn.deallocate(z_trunk)
-            z_trunk = None
-        else:
-            s_inputs_st, s_st, z_st, structural_attn_bias = self.expand_and_refine(
-                ifd, s_inputs, s_trunk, z_trunk, return_attn_bias=True, keep_padded=True)
-        # The chip is still running the refiner: the confidence head's z_base goes up behind it.
-        z_base = P._confidence_upload_early(z_base)
-        Nw = int(s_st.shape[0])
-        pad = Nw - Ns
-        dram_peak(f"refiner done [Ns={Ns}, Nw={Nw}]")
-        F = torch.nn.functional
-        pdt = ttnn.bfloat16 if _T.lever("dit_z16") else P.diffusion.dtype
-        if relp_struct is None:
-            def _build_relp_gather():
-                rg = P._paircond_relp_from_feats(relp_feats, Nw, pdt)
-                return rg if rg is not None else F.pad(P._generate_relp(relp_feats), (0, 0, 0, pad, 0, pad))
-            relp_struct = hostlane.submit(_build_relp_gather)
-        else:
-            relp_struct = hostlane.submit(lambda r: F.pad(r.result(), (0, 0, 0, pad, 0, pad)), relp_struct)
-        s_inputs_struct = F.pad(P._to_host(s_inputs_st, (Ns, self.expander.c_s_inputs)), (0, 0, 0, pad))
-        s_struct = P._to_host(s_st, (Nw, self.expander.c_s))
-        structural_attn_bias = F.pad(P._to_host(structural_attn_bias, (Ns, Ns)), (0, pad, 0, pad), value=-1e9)
-
-        # 3) diffusion pair conditioning + EDM sampler, structural-token axis
-        relp_struct = relp_struct.result()
-        # The structural pair's only consumer, so the conditioning frees it (confidence runs
-        # on the residue axis): at Ns=2113 it is 3.2 GiB the confidence pairformer needs back.
-        pz = P._diffusion_pair_cond(z_st, relp_struct, device=P._pz_device())
-        dram_peak("structural pair conditioned")
-        a2s = ifd["atom_to_structural_token_idx"]
-        NA = int(c_l.shape[0])
-        S_struct = torch.zeros(NA, Nw); S_struct[torch.arange(N), a2s] = 1.0
-        z_term, pz_cond = P._pair_z_seam(pz, Nw, a2s, nb, nq, nk)
-        p_lm = p_lm + z_term
-
-        z_base = P._confidence_upload_early(z_base)  # if the lane had not finished it above
-        cond = {"s_trunk": s_struct, "s_inputs": s_inputs_struct, "c_l": c_l,
-                "p_lm": p_lm, "S": S_struct, "mask_trunked": mt.float(), "n_real_atoms": N,
-                "structural_pair_attn_bias": structural_attn_bias, **pz_cond}
+        cond, aux = self._diffusion_cond(
+            feats, n_cycles=n_cycles, seed=seed, return_confidence=return_confidence,
+            progress_fn=progress_fn, distogram=distogram, trunk_cache=trunk_cache,
+            return_logits=return_logits, dev_z_budget=1)
+        N = aux["N"]
+        s_inputs, s_trunk, z_trunk = aux["s_inputs"], aux["s_trunk"], aux["z_trunk"]
+        z_base, pre_dist = aux["z_base"], aux["pre_dist"]
         # Multiplicity batching (see Protenix.fold): one batched trajectory when
         # P.diffusion.supports_multiplicity is on; else the per-sample loop (bit-exact).
         if n_sample > 1 and getattr(P.diffusion, "supports_multiplicity", False):
