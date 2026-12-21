@@ -89,3 +89,83 @@ def test_confidences_uses_pre_dist(monkeypatch):
     confs = p._confidences(None, None, hostlane.done(None), hostlane.done("dev"), [None], {},
                            distogram=True, pre_dist=hostlane.done(pre))
     assert not calls and torch.equal(confs[0]["distogram"], pre)
+
+
+def test_t1_nb_has_opendde_c512_key():
+    from tt_bio.trimul_tail import T1_NB
+    assert T1_NB[(16, 32, 16)] == 8
+
+
+def test_opendde_expander_unchunks_when_pair_fits_dram(monkeypatch):
+    import types
+    import tt_bio.opendde as od
+    class _FakeTensor:
+        def __init__(self, shape=(128, 128, 512)):
+            self.shape = shape
+            self.dtype = "bf16"
+    monkeypatch.setattr(od, "get_device", lambda: None)
+    monkeypatch.setattr(od, "dram_peak", lambda *a, **k: None)
+    monkeypatch.setattr(od, "_acc_concat", lambda chunks, *a, **k: chunks[0])
+    fake_ttnn = types.SimpleNamespace(
+        Tensor=_FakeTensor,
+        bfloat16="bf16",
+        ROW_MAJOR_LAYOUT="rm",
+        TILE_LAYOUT="tile",
+        DRAM_MEMORY_CONFIG="dram",
+        uint32="u32",
+        from_torch=lambda x, **kw: _FakeTensor(),
+        embedding=lambda idx, z, **kw: z,
+        reshape=lambda x, shape: x,
+        to_layout=lambda x, layout: x,
+        add=lambda a, b: a,
+        silu=lambda a: a,
+        deallocate=lambda x: None,
+    )
+    monkeypatch.setattr(od, "ttnn", fake_ttnn)
+    seen = []
+    exp = object.__new__(od.StructuralTokenExpander)
+    exp.c_z = 512
+    exp.pair_chunk_size = 128
+    exp._up = lambda x: x
+    exp._emb = lambda name, idx: idx
+    exp._ln = lambda x, w, b: x
+    exp._lin = lambda x, w: x
+    exp._pair_features_rows = lambda ifd, role, parent, row_index: seen.append(len(row_index)) or row_index
+    exp._pair_project_full = lambda z, role, row_index: z
+    exp._pair_init_bias = lambda pf: pf
+    exp._attn_bias = lambda pf: pf
+    ifd = {
+        "parent_residue_idx": torch.zeros(256, dtype=torch.long),
+        "subtoken_role_id": torch.zeros(256, dtype=torch.long),
+    }
+    s = torch.zeros(128, 8)
+    z = _FakeTensor((128, 128, 512))
+    # 256 * 256 * 512 * 2 = 64 MiB; 4x = 256 MiB -> fits when concat_host_bytes >= 256 MiB
+    monkeypatch.setattr(od, "concat_host_bytes", lambda: 256 << 20)
+    exp(ifd, s, s, z)
+    assert seen == [256]
+    seen.clear()
+    # Tighter DRAM budget (e.g. WH): stays chunked at 128
+    monkeypatch.setattr(od, "concat_host_bytes", lambda: 200 << 20)
+    exp(ifd, s, s, z)
+    assert seen == [128, 128]
+
+
+def test_confidence_for_uses_resident_z_base(monkeypatch):
+    from tt_bio.protenix import Protenix
+    calls = []
+    class _ConfHead:
+        def z_base_upload(self, z):
+            calls.append(("upload", z))
+            return z
+        def confidence_device(self, s_inputs, s_trunk, z_base_dev, coords, feats):
+            calls.append(("conf", z_base_dev))
+            return {"plddt": 0.75}
+        def drop_device_resident(self):
+            calls.append(("drop",))
+    monkeypatch.setattr(_T, "settle_shape_keyed", lambda: calls.append(("settle",)))
+    p = _protenix(_ConfHead())
+    aux = dict(NT=512, s_inputs="si", s_trunk="st", z_trunk=hostlane.done(None), z_base=hostlane.done("dev_z"))
+    out = p._confidence_for(aux, {}, "coords")
+    assert out == {"plddt": 0.75}
+    assert calls == [("settle",), ("upload", "dev_z"), ("conf", "dev_z"), ("drop",)]

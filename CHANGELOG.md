@@ -5,6 +5,20 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
 
 ## [Unreleased]
 
+### Changed
+- **Promote Wormhole `trimul_t2pk` levers into RFD4 Wormhole defaults** (`WH_NORMAL_LEVERS` / `WH_FAST_LEVERS`
+  `58 -> 61`: `t2_ln_nogb`, `t2_retile_batch`, `t2_sbw4`; `t2_lofi` remains opt-in because it loses to `HiFi4`).
+  All three stay in `TRAIN_DROPS` and off `NORMAL_LEVERS`, `FAST_LEVERS`, and `BH_*`, and are guarded to
+  `bfloat8_b` residual `z` on Wormhole `(kt, nt) == (8, 12)` (`trimul_tail._t2_wh_z8_lever`) so `bf16 z` does not
+  regress. Stacked on `pair_block_lofi_h2` on `.108` chip 5 (`336 b4`, `AICLK 1000 MHz` median), 3-pair alternating
+  ABBA drops `design_s` from `12.6653` to `12.1982 s/design` (`-0.4672 s/design`, `1.0383x`; wall `12.8887 ->
+  12.3939 s/design`, `1.0399x`; projected G3 vs Modal B200 `0.3.0` `b32`: `2.0336x` design / `2.0015x` wall).
+  Multi-shape smokes fire with `bf16_z_calls=0` (`128 b8` `2.0485`, `256 b4` `7.5987`, `512 b1` `31.7570`, `352 b4`
+  normal/`--fast` `12.1045`/`12.0990 s/design`, bit-exact digest); `204/204` CIFs finite. Official `n=32` binder
+  grade passes for whole complex (Rg KS `p=0.9669`, `-0.2154 A`, CA RMSD `1.919 A` vs `19.429 A` floor, `32/32`
+  under) and chain B (Rg KS `p=0.9994`, `-0.1153 A`, CA RMSD `2.201 A` vs `17.629 A` floor, `32/32` under; `32/32`
+  unique/arm; grade-arm `12.6550 -> 12.2143 s/design`). ([details](docs/tuning-flags.md#tt_bio_levers)).
+
 ### Added
 - **Opt-in Blackhole DRAM split-B `bmm_res` lever for RFD4 `512 b4`** (`TT_BIO_LEVERS=+trimul_bres_bh_dram`, off by
   default, in `UNGRADED_LEVERS` and `TRAIN_DROPS`). Adds balanced-NOC split-B kernels (`reader_bs.cpp`,
@@ -16,6 +30,36 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
   median), warm `design_s` drops from 12.3474 to 12.0932 s/design mean (+2.06% raw, +3.04% median; @1350: 11.3745 to
   11.0447 mean, +2.90%, 1.0299x; 11.3336 to 11.0196 median, +2.77%) with one identical digest across all 6 warm legs
   (`dd62fed92c0e`). Zero default lever-set diffs; Wormhole and R4T training are unchanged
+  ([details](docs/tuning-flags.md#tt_bio_levers)).
+- **Opt-in Blackhole `trimul_t2pk` levers for RFD4 (`t2_pk_mb4`, `t2_rt_alias`, `t2_pk_in1`) and default CB-order fix**
+  (off by default, listed in `LEVERS`, `UNGRADED_LEVERS`, and `TRAIN_DROPS`; zero default lever-set diffs).
+  `t2_pk_mb4` allows `Mb=4` when the default block has `Mb < 4`, `t2_rt_alias` aliases T2PK retile scratch `c_28`
+  onto `c_16` and drops unused `c_13` (`cb_var`) when `ln_batch && (ln_fused & 1) && !stats`, and `t2_pk_in1`
+  forces `pk_in=1`, shrinking `512 b4` `Mb=4, pk_in=1, ln_batch=True` to `1,271,808 B` inside the `0.91` BH L1
+  gate (`1,330,201 B`). `tt_bio/trimul_tail.py` also restores the pre-`95bda69c9c` circular-buffer ordering
+  (`c_8, c_9, c_13` in place) when `not no_gb`, `not drop_var`, and `not rt_alias`, fixing a deterministic
+  `128 b1/b16` collapse seen in `v4` on `qb2:2` when `no_gb=False` (restoring `grade128_base_1000` digest
+  `5fb23f439b96` bit-exact with `BH-PAIR-WS`). On `qb2:2` (`512 b4`), `t2pk` drops from `5.2688` to `4.9689 ms`
+  (`-5.69%`, `m4_pk1_lnb1_alias`), 3-pair ABBA drops `design_s` from `50.216` to `49.027 s` (`+2.37%` raw,
+  `+2.56% @1350`, clean pairs `p2+p3` `+1.65%`), and official `grade128` `n=64`/arm binder grade passes whole
+  complex (Rg KS `p=0.9409`, `-0.0031 A`, CA RMSD `0.019 A` vs `1.695 A` floor, `64/64` under) and chain B
+  (Rg KS `p=0.9440`, `+0.0006 A`, CA RMSD `0.026 A` vs `0.339 A` floor, `64/64` under; `516/516` CIFs finite).
+  ([details](docs/tuning-flags.md#tt_bio_levers)).
+- **Opt-in Wormhole `trimul_t2pk` levers for RFD4** (`TT_BIO_LEVERS=+t2_ln_nogb,+t2_retile_batch,+t2_sbw4`, plus
+  `+t2_lofi`; all four off by default and listed in `TRAIN_DROPS`). `t2_ln_nogb` folds zero-bias `norm_out.weight`
+  into `p_out.weight` in float64 on the host and drops `cb_gamma`/`cb_beta` (`32,768 B/core`) and Phase 4
+  multiply/add while preserving `c_17` size when `T2STATS=1`. `t2_retile_batch` batches `retile_unit()` CB
+  handshakes per 32-tile `ct` with 4-tile DST tilize acquires and preserves packer SiLU init for
+  `trimul_t2_psig`. `t2_sbw4` enables `SBW=4` for `(kt, nt) == (8, 12)` when `ln_fused != 0`. `t2_lofi` switches
+  the T2 projection GEMM to `LoFi` but is kept opt-in only because it loses to `HiFi4` once `t2_ln_nogb` is on
+  (`4.8395` vs `4.8266 ms`, `rel_rms_fp64 0.017206` vs `0.011961`). On `.108` (`352 b4 bfp8`, `AICLK 1000 MHz`),
+  `trimul_t2pk` drops from `5.5628` to `4.8266 ms` (`-0.7362 ms`, `rel_rms_fp64 0.011961` vs `0.012036`); on
+  `bf16 z`, `t2_ln_nogb` regressed `+0.5688 ms` (`5.9099 -> 6.4787 ms`), so keep it off non-`mask_at_mix_z8` shapes
+  until investigated. On `.108` chip 9 (`336 b4`, `AICLK 1000 MHz` median), 3-pair alternating ABBA drops
+  `design_s` from `12.9693` to `12.5312 s/design` (`-0.4380 s/design`, `1.0350x`; digests identical per arm across
+  all 3 pairs). Official `n=32` binder grade passes for whole complex (Rg KS `p=0.9696`, `+0.3644 A`, CA RMSD
+  `2.184 A` vs `19.572 A` floor, `32/32` under) and chain B (Rg KS `p=0.8381`, `+0.0288 A`, CA RMSD `2.520 A` vs
+  `17.651 A` floor, `32/32` under; `158/158` CIFs finite, `32/32` unique/arm; grade-arm `13.0006 -> 12.5548 s/d`).
   ([details](docs/tuning-flags.md#tt_bio_levers)).
 - **Opt-in fused token-track block levers for RFD4** (`TT_BIO_LEVERS=+tok_out_mm_gres,+tok_adaln_node_norm,+tok_fc_mm_gate`,
   off by default). Merges gated-residual epilogues into the attention and transition output matmuls, folds the

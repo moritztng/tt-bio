@@ -128,15 +128,17 @@ def test_bh_dram_lever_is_opt_in_and_plans_fit():
     mk = lambda shape, dt=ttnn.bfloat8_b: SimpleNamespace(shape=shape, dtype=dt)
     kw_out = bmm_res.dram_kwargs(mk((4, 256, 512, 512)), mk((4, 256, 512, 512)), False, True)
     kw_in = bmm_res.dram_kwargs(mk((4, 256, 512, 512)), mk((4, 256, 512, 512)), True, False)
-    assert kw_out["b_split_cols"] == 6 and kw_out["tail_split"] == 2 and kw_out["b_pace"] == 0
+    assert kw_out["b_split_cols"] == 6 and kw_out["tail_split"] == 2 and kw_out["b_pace"] == 16
     assert kw_out["b_ovlp"] is True and kw_out["b0_ovlp"] is True and kw_out["m2n2"] is True
-    assert kw_in["b_split_cols"] == 8 and kw_in["tail_split"] == 2 and kw_in["a_depth"] == 16 and kw_in["a_bulk"] is True
-    assert kw_in["ta_rows"] == 8 and kw_in["b_pace"] == 32 and kw_in["a_pace"] == 64
+    assert kw_in["b_split_cols"] == 8 and kw_in["tail_split"] == 3 and kw_in["a_depth"] == 16 and kw_in["a_bulk"] is True
+    assert kw_in["ta_rows"] == 8 and kw_in["out_depth"] == 4 and kw_in["out_batch"] is True
+    assert kw_in["b_pace"] == 32 and kw_in["a_pace"] == 64
     assert kw_in["b_ovlp"] is True and kw_in["m2n2"] is True and kw_in["a_first"] is True and kw_in["defer_bwait"] is True
     b16 = bmm_res.MG.tile_bytes(ttnn.bfloat16)
     for ta, kw in ((False, kw_out), (True, kw_in)):
         tr = kw.get("ta_rows", 2 if kw.get("m2n2") else 1) if ta else 0
-        need = (2 * 16 * 16 * b8 + kw["a_depth"] * 16 * b8 + tr * 16 * b16 + 2 * 16 * b8)
+        od = kw.get("out_depth", 2)
+        need = (2 * 16 * 16 * b8 + kw["a_depth"] * 16 * b8 + tr * 16 * b16 + od * 16 * b8)
         assert need <= bmm_res.L1_BUDGET
     for other in (mk((32, 256, 256, 256)), mk((128, 256, 128, 128)), mk((4, 256, 512, 512), ttnn.bfloat16)):
         assert bmm_res.dram_kwargs(other, other) == {"tail_split": 1, "res_a": False}
@@ -220,6 +222,14 @@ def test_b_split_v4_tail_split3_and_a_half_b0_guards(monkeypatch):
                           a_half_b0=True, b0_ovlp=True, ta_rows=8, m2n2=True, out_dtype=ttnn.bfloat8_b) is None
 
 
-
-
+def test_auto_ta_rb_picks_verified_wh_bfp8_configs():
+    b8 = bmm_res.MG.tile_bytes(ttnn.bfloat8_b)
+    # 512: ns=1, depth=2 -> rb=8, ri=False, ad=2
+    assert bmm_res._auto_ta_rb(16, 16, 16, 1, 2, b8, b8, b8, bmm_res.L1_BUDGET, 0) == (8, False, 2)
+    # 768: ns=1, depth=1 -> rb=4, ri=True, ad=1
+    assert bmm_res._auto_ta_rb(24, 24, 24, 1, 1, b8, b8, b8, bmm_res.L1_BUDGET, 0) == (4, True, 1)
+    # 1280: ns=2, depth=1, ta_ag=40 -> rb=2, ri=True, ad=1
+    assert bmm_res._auto_ta_rb(40, 40, 20, 2, 1, b8, b8, b8, bmm_res.L1_BUDGET, 40) == (2, True, 1)
+    # Tight budget declines cleanly
+    assert bmm_res._auto_ta_rb(16, 16, 16, 1, 2, b8, b8, b8, 650 * 1024, 0) == (1, False, None)
 
