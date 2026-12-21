@@ -32,7 +32,9 @@ LN1P = 2            # 0=2-pass LN, 1=1-pass + in-DST affine, 2=1-pass + batched 
                     # 3=2 with the variance taken from the centered values (no E[z^2]-E[z]^2)
                     # 4=3 with E[z] from the row reduce instead of the ones-matmul (exact mean)
 SQ_BF16 = 1         # 0=fp32 cb_tmp, 1=bf16 cb_tmp
-ALL_BF16 = 1        # 1=all intermediate CBs bf16 (zero reconfig_data_format when w12/w3 are bf16)
+ALL_BF16 = 1        # 1=all intermediate CBs bf16 (zero reconfig_data_format when z/w12/w3 are bf16)
+ACT8 = 0            # bitmask: bit0=cb_x in bfp8, bit1=cb_hid in bfp8 (true bfp8 x bfp8 LoFi on BH)
+BFP8_PRECISE = None # None -> True when z_out is bfp8
 W1_HALF = 1         # 1=w1 pre-scaled by 0.5 (4-instr/row pipelined SFPLUTFP32 SiLU)
 FAST_RSQRT = 1      # 1=10-bit approx + 1 Newton step (~20-bit fp32), 0=23-bit SQRT body,
                     # 2=stock cb_eps add + rsqrt_tile (LN1P 3/4 only; diagnostic reference)
@@ -143,22 +145,21 @@ def _fid_name(fid) -> str:
 
 
 def _cb_bytes(kt: int, nh: int, ct: int, wdtype, mb: int, j_chunk: int, hm: int, rb: int, wb: int,
-              b_mode: int, fc3_sep: int, ln1p: int, sq_bf16: int, all_bf16: int, pb_fold: int, do_resid: bool) -> int:
+              b_mode: int, fc3_sep: int, ln1p: int, sq_bf16: int, all_bf16: int, pb_fold: int, do_resid: bool,
+              zdtype=ttnn.bfloat16, act8: int = 0) -> int:
+    tb_bf = MG.tile_bytes(ttnn.bfloat16)
+    tb_fp = MG.tile_bytes(ttnn.float32)
+    tb_z = MG.tile_bytes(zdtype)
+    tb_x = MG.tile_bytes(ttnn.bfloat8_b if (act8 & 1) else ttnn.bfloat16)
+    tb_h = MG.tile_bytes(ttnn.bfloat8_b if (act8 & 2) else ttnn.bfloat16)
     w_bytes = (kt * 2 * nh + nh * ct) * MG.tile_bytes(wdtype)
+    z_bytes = (max(2 * wb, mb + wb) * ct + max(2 * rb, mb + rb) * kt) * tb_z
+    act_bytes = mb * nh * tb_h + mb * kt * tb_x
     gate_tiles = 8 if b_mode == 1 else (mb * j_chunk)
     fc2_tiles = 0 if b_mode == 1 else (mb * j_chunk)
     need_eps = (ln1p == 0) or (int(FAST_RSQRT) == 2) or (hm > 0 and not pb_fold)
     need_xc = (ln1p != 1) or (hm > 0 and not pb_fold)
-    bf = (
-        max(2 * wb, mb + wb) * ct
-        + gate_tiles
-        + fc2_tiles
-        + mb * nh
-        + mb * kt
-        + max(2 * rb, mb + rb) * kt
-        + 2 * kt
-        + 1
-    )
+    bf = gate_tiles + fc2_tiles + 2 * kt + 1
     fp = 1 if need_eps else 0
     if all_bf16:
         bf += 3 * mb + (mb * kt if need_xc else 0) + mb * kt + (mb * ct if (do_resid and fc3_sep) else 0)
@@ -178,7 +179,7 @@ def _cb_bytes(kt: int, nh: int, ct: int, wdtype, mb: int, j_chunk: int, hm: int,
             fp += mb
         else:
             bf += mb
-    return w_bytes + bf * MG.tile_bytes(ttnn.bfloat16) + fp * MG.tile_bytes(ttnn.float32)
+    return w_bytes + z_bytes + act_bytes + bf * tb_bf + fp * tb_fp
 
 
 def _hm_step(pb_out, hm: int, m: int) -> int:
@@ -193,7 +194,7 @@ def _hm_step(pb_out, hm: int, m: int) -> int:
 def _build(z, w12, w3, gz, bz, z_out, pb_args, grid, fidelity, eps, kt, nh, ct, mt, hm,
            mb, j_chunk, rb, wb, r_pace, mcast, u_stride, b_mode, fc3_sep, mm2x2_fc3,
            ln1p, sq_bf16, all_bf16, w1_half, fast_rsqrt, gate_fid, fc1_fid, fc2_fid, fc3_fid,
-           pb_fid, mean_fid, pb_fold, do_resid):
+           pb_fid, mean_fid, pb_fold, do_resid, act8, bfp8_precise):
     m = 1
     for d in list(z.padded_shape)[:-1]:
         m *= int(d)
@@ -305,6 +306,7 @@ def _build(z, w12, w3, gz, bz, z_out, pb_args, grid, fidelity, eps, kt, nh, ct, 
             math_approx_mode=False,
             fp32_dest_acc_en=True,
             dst_full_sync_en=False,
+            bfp8_pack_precise=bool(bfp8_precise),
         ),
     )
 
@@ -314,14 +316,16 @@ def _build(z, w12, w3, gz, bz, z_out, pb_args, grid, fidelity, eps, kt, nh, ct, 
     inter_dt = ttnn.bfloat16 if all_bf16 else ttnn.float32
     tmp_dt = ttnn.bfloat16 if (all_bf16 or sq_bf16) else ttnn.float32
 
+    x_dt = ttnn.bfloat8_b if (act8 & 1) else ttnn.bfloat16
+    hid_dt = ttnn.bfloat8_b if (act8 & 2) else ttnn.bfloat16
     cbs = [
         _cb(0, core_grid, kt * 2 * nh, w12.dtype),
         _cb(1, core_grid, nh * ct, w3.dtype),
-        _cb(2, core_grid, max(2 * wb, mb + wb) * ct),
+        _cb(2, core_grid, max(2 * wb, mb + wb) * ct, z_out.dtype),
         _cb(3, core_grid, gate_tiles),
-        _cb(5, core_grid, mb * nh),
-        _cb(6, core_grid, mb * kt),
-        _cb(7, core_grid, max(2 * rb, mb + rb) * kt),
+        _cb(5, core_grid, mb * nh, hid_dt),
+        _cb(6, core_grid, mb * kt, x_dt),
+        _cb(7, core_grid, max(2 * rb, mb + rb) * kt, z.dtype),
         _cb(8, core_grid, kt),
         _cb(9, core_grid, kt),
         _cb(10, core_grid, 1),
@@ -368,7 +372,7 @@ def pair_trans_pb(
     if is_wormhole() or ops.taping():
         STATS[2] += 1
         return None
-    if (z.dtype != ttnn.bfloat16 or z.layout != ttnn.TILE_LAYOUT
+    if (z.dtype not in (ttnn.bfloat16, ttnn.bfloat8_b) or z.layout != ttnn.TILE_LAYOUT
             or z.memory_config().buffer_type != ttnn.BufferType.DRAM
             or w12.dtype != w3.dtype or w12.dtype not in (ttnn.bfloat16, ttnn.bfloat8_b)
             or gz.dtype != ttnn.bfloat16 or bz.dtype != ttnn.bfloat16):
@@ -377,7 +381,11 @@ def pair_trans_pb(
     kt = int(z.shape[-1]) // TILE
     nh = int(w3.shape[0]) // TILE
     ct = int(w3.shape[-1]) // TILE
-    if kt != 4 or ct != 4 or int(z.padded_shape[-1]) != 128 or nh % 4 != 0:
+    if (kt != ct or kt < 4 or kt % 4 != 0
+            or int(z.padded_shape[-1]) != kt * TILE
+            or int(w12.shape[0]) // TILE != kt
+            or int(w12.shape[1]) // TILE != 2 * nh
+            or nh % 4 != 0):
         STATS[2] += 1
         return None
 
@@ -388,6 +396,9 @@ def pair_trans_pb(
     pb_args = None
     pb_fold = int(PB_FOLD) if pb is not None else 0
     if pb is not None:
+        if kt != 4 or z.dtype != ttnn.bfloat16:
+            STATS[2] += 1
+            return None
         if len(pb) == 2:
             pb_fold = 1
             wpb, bpb = pb
@@ -418,7 +429,12 @@ def pair_trans_pb(
     mm2x2_fc3 = int(MM2X2_FC3)
     ln1p = int(LN1P)
     sq_bf16 = int(SQ_BF16)
-    all_bf16 = int(ALL_BF16) if (w12.dtype == ttnn.bfloat16 and ln1p != 0 and (hm == 0 or pb_fold == 1)) else 0
+    act8 = int(ACT8)
+    all_bf16 = int(ALL_BF16) if (
+        z.dtype == ttnn.bfloat16 and w12.dtype == ttnn.bfloat16
+        and act8 == 0 and ln1p != 0 and (hm == 0 or pb_fold == 1)
+    ) else 0
+    bfp8_precise = (z.dtype == ttnn.bfloat8_b) if BFP8_PRECISE is None else bool(BFP8_PRECISE)
     w1_half = int(W1_HALF)
     fast_rsqrt = int(FAST_RSQRT)
     base_fid = _fid_name(fidelity)
@@ -433,6 +449,7 @@ def pair_trans_pb(
     cb_req = _cb_bytes(
         kt, nh, ct, w12.dtype, mb, j_chunk, hm, rb, wb,
         b_mode, fc3_sep, ln1p, sq_bf16, all_bf16, pb_fold, resid,
+        zdtype=z.dtype, act8=act8,
     )
     if hm:
         pb_shape = ttnn.Shape([1, hm, mt * TILE, mt * TILE])
@@ -455,11 +472,11 @@ def pair_trans_pb(
             return None
 
     z_out = z if resid else ttnn.allocate_tensor_on_device(
-        z.shape, ttnn.bfloat16, ttnn.TILE_LAYOUT, dev, ttnn.DRAM_MEMORY_CONFIG
+        z.shape, z.dtype, ttnn.TILE_LAYOUT, dev, ttnn.DRAM_MEMORY_CONFIG
     )
     key = (
         dev.id(), tuple(int(d) for d in z.padded_shape),
-        kt, nh, ct, str(w12.dtype), mt, hm,
+        kt, nh, ct, str(z.dtype), str(w12.dtype), act8, int(bfp8_precise), mt, hm,
         str(pb_out.memory_config().buffer_type) if pb_out is not None else "none",
         tuple(grid), base_fid, float(eps),
         mb, j_chunk, rb, wb, r_pace, mcast, STAGGER, HM_SPLIT, u_stride,
@@ -474,7 +491,7 @@ def pair_trans_pb(
             z, w12, w3, gz, bz, z_out, pb_args, grid, fidelity, eps,
             kt, nh, ct, mt, hm, mb, j_chunk, rb, wb, r_pace, mcast, u_stride,
             b_mode, fc3_sep, mm2x2_fc3, ln1p, sq_bf16, all_bf16, w1_half, fast_rsqrt,
-            gate_fid, fc1_fid, fc2_fid, fc3_fid, pb_fid, mean_fid, pb_fold, resid,
+            gate_fid, fc1_fid, fc2_fid, fc3_fid, pb_fid, mean_fid, pb_fold, resid, act8, bfp8_precise,
         )
     addrs = (
         z.buffer_address(), w12.buffer_address(), w3.buffer_address(),

@@ -2484,7 +2484,7 @@ T1_LN_HIFI4 = False               # bench knob: keep LN at HiFi4 even under non-
 T1_LN_NO_GB = 0                   # bench knob (lever t1_ln_nogb): 1 = fold LN gamma into the projection weights
 T1_XN8 = False                    # bench knob (lever trimul_t1_xn8): pack single-group xn_cb (c_1) as bfp8
 T1_H_OUTER = False                # A/B knob: decode unit h outer (u -> b, h, xt, yt) for collision-free rr
-T1_GATH_WR = False                # A/B knob: dual-cmd-buf non-posted TRID=1 local L1 write gather
+T1_GATH_WR = False                # A/B knob (int/bool or {(kt,ct2,ntg): int}): TRID=1 local write gather; NEVER set 2 globally (hangs OpenDDE v2)
 T1_B8 = 0                         # bench knob: a and b as bfp8 (lever trimul_t1b8 in a model)
 T1_B8_B = 0                       # bench knob: b only as bfp8 while a stays bf16 in L1 (lever trimul_t1_b8b; 8/16 forces IL)
 T1_B8_IL16 = 0                    # bench knob: bfp8 a / b also at 16-row items (lever trimul_t1b8_il16)
@@ -3001,9 +3001,9 @@ def _build_t1(x, ln_w, ln_b, wpT, wgT, wgo, outs, grid, ckc, mask, eps, il, nb, 
     if opts is None:
         opts = (T1_LN_BATCH, bool(T1_RR), bool(T1_DIRECT_L1_A), int(T1_Q_ORDER),
                 bool(T1_DBL_OUT), int(T1_WFL), _t1_psig_nostall(), int(T1_ZIL),
-                bool(T1_H_OUTER), int(T1_GATH_WR), int(T1_FGD), int(T1_ZPRE))
+                bool(T1_H_OUTER), int(_t1_knob(T1_GATH_WR, (kt, ct2, ntg), 0)), int(T1_FGD), int(T1_ZPRE))
     elif len(opts) == 8:
-        opts = tuple(opts) + (bool(T1_H_OUTER), int(T1_GATH_WR), int(T1_FGD), int(T1_ZPRE))
+        opts = tuple(opts) + (bool(T1_H_OUTER), int(_t1_knob(T1_GATH_WR, (kt, ct2, ntg), 0)), int(T1_FGD), int(T1_ZPRE))
     (opt_lnb, opt_rr, opt_dl1a, opt_qo, opt_dbl, opt_wfl, opt_nostall, opt_zil,
      opt_ho, opt_gwr, opt_fgd, opt_zpre) = opts
     no_gb = 1 if no_gb else 0
@@ -3238,7 +3238,7 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
     l1_out = ""
     t1_opts = (T1_LN_BATCH, bool(T1_RR), bool(T1_DIRECT_L1_A), int(T1_Q_ORDER),
                bool(T1_DBL_OUT), int(T1_WFL), _t1_psig_nostall(), int(T1_ZIL),
-               bool(T1_H_OUTER), int(T1_GATH_WR), int(T1_FGD), int(T1_ZPRE))
+               bool(T1_H_OUTER), int(_t1_knob(T1_GATH_WR, pkey, 0)), int(T1_FGD), int(T1_ZPRE))
     planned = False
     b8b = False
     eff_zpipe, eff_gout_fl = int(T1_ZPIPE), int(T1_GOUT_FL)
