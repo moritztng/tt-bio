@@ -32,6 +32,21 @@
 #ifndef W_MCAST
 #define W_MCAST 0 // 1: core (0,0) reads w/gamma/beta from DRAM once and multicasts to grid (g == 1, !lns)
 #endif
+#ifndef W_STREAM
+#define W_STREAM 0 // 1: stream w in 4 head chunks (Q,K,V,G+B) across g=1 via weight_mcast
+#endif
+#ifndef WS_H
+#define WS_H 0
+#endif
+#ifndef WS_WC
+#define WS_WC 0
+#endif
+#ifndef WS_BUFS
+#define WS_BUFS 1
+#endif
+#ifndef WS_MB
+#define WS_MB 2
+#endif
 #include "ttnn/kernel/dataflow/generate_reduce_scaler.hpp"
 #if W_MCAST
 #include "../common/weight_mcast.hpp"
@@ -72,13 +87,63 @@ void kernel_main() {
         for (uint32_t i = 0; i < 1024; ++i) p[i] = EPS;
         cb_push_back(eps_cb, 1);
     }
+    const uint32_t n0 = get_arg_val<uint32_t>(4);
+    const uint32_t nw = (NWF - n0 < NW) ? NWF - n0 : NW;
+    const bool w_sender = !W_MCAST || get_arg_val<uint32_t>(8);
+#if W_STREAM
+    const uint32_t w_base_const = get_write_ptr(w_cb);
+    const uint32_t max_batches = get_arg_val<uint32_t>(9);
+    uint32_t ws_seq = 2;
+    uint32_t ws_chunk_idx = 0;
+    uint32_t ws_batches_done = 0;
+    cb_reserve_back(gamma_cb, Kt);
+    cb_reserve_back(beta_cb, Kt);
+    if constexpr (!ABL_RW) {
+        if (w_sender) {
+            uint32_t w = get_write_ptr(gamma_cb);
+            for (uint32_t t = 0; t < Kt; ++t, w += gb) noc_async_read_page(t, gm, w);
+            w = get_write_ptr(beta_cb);
+            for (uint32_t t = 0; t < Kt; ++t, w += gb) noc_async_read_page(t, bt, w);
+            noc_async_read_barrier();
+            const uint32_t addr[] = {get_write_ptr(gamma_cb), get_write_ptr(beta_cb)};
+            const uint32_t bytes[] = {Kt * gb, Kt * gb};
+            weight_mcast::send<4>(addr, bytes, 2);
+        } else {
+            weight_mcast::receive<4>();
+        }
+    }
+    cb_push_back(gamma_cb, Kt);
+    cb_push_back(beta_cb, Kt);
+    auto stream_w_chunks = [&](bool active) {
+        for (uint32_t c = 0; c < 4; ++c) {
+            const uint32_t n0_c = c * WS_H;
+            const uint32_t cw = (c == 3) ? WS_WC : WS_H;
+            const uint32_t slot = (WS_BUFS > 1) ? (ws_chunk_idx % WS_BUFS) : 0;
+            const uint32_t w_dst = w_base_const + slot * Kt * WS_WC * wb;
+            ++ws_chunk_idx;
+            if (active) cb_reserve_back(w_cb, Kt * WS_WC);
+            if constexpr (!ABL_RW) {
+                if (w_sender) {
+                    for (uint32_t k = 0; k < Kt; ++k) {
+                        for (uint32_t j = 0; j < cw; ++j) {
+                            noc_async_read_page(k * NWF + n0_c + j, wt, w_dst + (k * cw + j) * wb);
+                        }
+                    }
+                    noc_async_read_barrier();
+                    weight_mcast::send_seq<4>(w_dst, Kt * cw * wb, ws_seq++);
+                } else {
+                    weight_mcast::receive_seq<4>(ws_seq++);
+                }
+            }
+            if (active) cb_push_back(w_cb, Kt * WS_WC);
+        }
+        ++ws_batches_done;
+    };
+#else
     cb_reserve_back(w_cb, Kt * NW);
     cb_reserve_back(gamma_cb, Kt);
     cb_reserve_back(beta_cb, Kt);
-    const uint32_t n0 = get_arg_val<uint32_t>(4);
-    const uint32_t nw = (NWF - n0 < NW) ? NWF - n0 : NW;
     const uint32_t w_base = get_write_ptr(w_cb);
-    const bool w_sender = !W_MCAST || get_arg_val<uint32_t>(8);
     if constexpr (!ABL_RW) {
         if (w_sender) {
             for (uint32_t k = 0; k < Kt; ++k) {
@@ -105,6 +170,7 @@ void kernel_main() {
     cb_push_back(w_cb, Kt * NW);
     cb_push_back(gamma_cb, Kt);
     cb_push_back(beta_cb, Kt);
+#endif
 
     if (get_arg_val<uint32_t>(2)) {
 #if TR_B8
@@ -146,8 +212,14 @@ void kernel_main() {
                 }
             }
             for (uint32_t k = 0; k < nk; ++k) cb_push_back(x_cb, Kt);
+#if W_STREAM
+            for (uint32_t ub = 0; ub < nk; ub += WS_MB) stream_w_chunks(true);
+#endif
             t += nk;
         }
+#if W_STREAM
+        while (ws_batches_done < max_batches) stream_w_chunks(false);
+#endif
         return;
 #else
         constexpr uint32_t ROW = 32, FACE = 16 * ROW, HALF = 2 * FACE;
@@ -189,8 +261,14 @@ void kernel_main() {
                 noc_async_read_barrier();
             }
             for (uint32_t k = 0; k < nk; ++k) cb_push_back(x_cb, Kt);
+#if W_STREAM
+            for (uint32_t ub = 0; ub < nk; ub += WS_MB) stream_w_chunks(true);
+#endif
             t += nk;
         }
+#if W_STREAM
+        while (ws_batches_done < max_batches) stream_w_chunks(false);
+#endif
         return;
 #endif
     }
@@ -223,7 +301,15 @@ void kernel_main() {
     };
     const uint32_t lns = get_arg_val<uint32_t>(6);
     if (!lns) {
+#if W_STREAM
+        for (uint32_t bi = 0; bi < max_batches; ++bi) {
+            const uint32_t i = bi * WS_MB;
+            if (i < nrows) read_rows(i, (nrows - i < WS_MB) ? (nrows - i) : WS_MB, 1);
+            stream_w_chunks(i < nrows);
+        }
+#else
         for (uint32_t i = 0; i < nrows; i += RB) read_rows(i, (nrows - i < RB) ? (nrows - i) : RB, 1);
+#endif
         return;
     }
     // LN_SHARE (runtime arg 6 = 2 + own, arg 7 = G column groups, args 8.. = the G - 1 partners' NOC x, y in group

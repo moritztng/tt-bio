@@ -48,6 +48,15 @@ constexpr uint32_t ABL = get_compile_time_arg_val(3);
 #ifndef BBLK
 #define BBLK 2       // tiles per DST acquire inside CMP_BATCH LN eltwise stages (1..4)
 #endif
+#ifndef W_STREAM
+#define W_STREAM 0
+#endif
+#ifndef WS_H
+#define WS_H 0
+#endif
+#ifndef WS_WC
+#define WS_WC 0
+#endif
 constexpr uint32_t SBW = 4;                              // fp32 half-sync DST holds 4 tiles
 constexpr uint32_t NFULL = NW / SBW * SBW;
 
@@ -297,7 +306,9 @@ void kernel_main() {
     const uint32_t bi = HM ? get_arg_val<uint32_t>(3) : 0xFFFF;
 
     mm_init(xn_cb, w_cb, out_cb, 0);
+#if !W_STREAM
     cb_wait_front(w_cb, Kt * NW);
+#endif
     cb_wait_front(cb_gamma, Kt);
     cb_wait_front(cb_beta, Kt);
     cb_wait_front(cb_scaler, 1);
@@ -323,7 +334,61 @@ void kernel_main() {
                 if constexpr (NQ) cb_push_back(tt::CBIndex::c_4, NW - nq);
             }
         } else {
+#if W_STREAM
+            for (uint32_t c = 0; c < 4; ++c) {
+                const uint32_t cw = (c == 3) ? WS_WC : WS_H;
+                cb_wait_front(w_cb, Kt * WS_WC);
+                if (c == 3) {
+                    cb_reserve_back(bias_cb, B);
+                    mm_block_init_short(xn_cb, w_cb, false, 1, B, Kt);
+                    reconfig_data_format(w_cb, xn_cb);
+                    pack_reconfig_data_format(bias_cb);
+                    tile_regs_acquire();
+                    for (uint32_t k = 0, i1 = WS_H; k < Kt; ++k, i1 += cw) {
+                        matmul_block(xn_cb, w_cb, k, i1, 0, false, 1, B, Kt);
+                    }
+                    tile_regs_commit();
+                    tile_regs_wait();
+                    for (uint32_t b = 0; b < B; ++b) pack_tile<true>(b, bias_cb, b);
+                    tile_regs_release();
+                    cb_push_back(bias_cb, B);
+
+                    cb_wait_front(bias_cb, B);
+                    cb_reserve_back(tt::CBIndex::c_4, B);
+                    transpose_wh_init_short(bias_cb);
+                    reconfig_data_format_srca(bias_cb);
+                    pack_reconfig_data_format(tt::CBIndex::c_4);
+                    tile_regs_acquire();
+                    for (uint32_t b = 0; b < B; ++b) transpose_wh_tile(bias_cb, b, b);
+                    tile_regs_commit();
+                    tile_regs_wait();
+                    for (uint32_t b = 0; b < B; ++b) pack_tile<true>(b, tt::CBIndex::c_4, b);
+                    tile_regs_release();
+                    cb_pop_front(bias_cb, B);
+                    cb_push_back(tt::CBIndex::c_4, B);
+                }
+                mm_block_init_short(xn_cb, w_cb, false, SBW, 1, Kt);
+                reconfig_data_format(w_cb, xn_cb);
+                pack_reconfig_data_format(out_cb);
+                for (uint32_t b = 0; b < B; ++b) {
+                    cb_reserve_back(out_cb, WS_H);
+                    for (uint32_t n0 = 0; n0 < WS_H; n0 += SBW) {
+                        tile_regs_acquire();
+                        for (uint32_t k = 0, i1 = n0; k < Kt; ++k, i1 += cw) {
+                            matmul_block(xn_cb, w_cb, b * Kt + k, i1, 0, false, SBW, 1, Kt);
+                        }
+                        tile_regs_commit();
+                        tile_regs_wait();
+                        for (uint32_t i = 0; i < SBW; ++i) pack_tile<true>(i, out_cb, n0 + i);
+                        tile_regs_release();
+                    }
+                    cb_push_back(out_cb, WS_H);
+                }
+                cb_pop_front(w_cb, Kt * WS_WC);
+            }
+#else
             project_batch(B, nq, bi);
+#endif
         }
         cb_pop_front(xn_cb, B * Kt);
     }

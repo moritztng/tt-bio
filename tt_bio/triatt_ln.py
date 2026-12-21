@@ -100,6 +100,16 @@ STAGGER = True
 LN_BLK = 1
 #: row tiles of output the compute-to-writer CBs (c_2, c_4) hold; deeper decouples compute from the writer's bursts
 OUT_ROWS = 2
+#: minimum row tiles in c_1 (xn_cb); 1 saves Kt*2KB when g=1/mb=1/no-LNS
+C1_MIN = 2
+#: opt-in LN_FAST_MEAN+LN_FAST_VAR+LN_TMP1 when mb=1 (shrinks c_17 from mb*Kt to 1 fp32 tile, -60 KB at K=512)
+LN_FAST = False
+#: opt-in: price c_2 as bfp8 in _plan and hm check when triatt_ln_b8 applies (unlocks g=1 at K=512 on Blackhole)
+USE_B8_CB_BUDGET = False
+#: opt-in g=1 weight-streaming in 4 head chunks (Q, K, V, G+B) via weight_mcast (requires triatt_ln_b8g + BIAS_B8)
+W_STREAM = False
+WS_BUFS = 1
+WS_MB = 2
 #: rows a core's range is cut at under TR and HM: 16 whole units, 2 the finest (a core whose range starts or ends inside
 #: a unit reads and writes only its rows of the unit's half tiles, in 64 B pieces). 0 picks by `FINE_SPLIT`.
 SPLIT = 0
@@ -204,7 +214,23 @@ def _cb(idx, core_grid, tiles, dtype=ttnn.bfloat16):
                              format_descriptors=[fmt])
 
 
-def _cb_bytes(kt, nw, tr, share=False, mb=1, x_dt=ttnn.bfloat16):
+def _ws_cb_bytes(kt, H, tr, mb, ws_bufs, x_dt, w_dt, hm):
+    ws_wc = H + 1
+    xt = (16 * kt * MG.tile_bytes(x_dt)) if tr else (max(2 * RB, mb + RB) * kt * MG.tile_bytes(x_dt))
+    c3 = (16 * MG.tile_bytes(x_dt)) if tr else 0
+    c0 = ws_bufs * kt * ws_wc * MG.tile_bytes(w_dt)
+    c1 = mb * kt * MG.tile_bytes(ttnn.bfloat16)
+    c2 = OUT_ROWS * H * MG.tile_bytes(ttnn.bfloat8_b)
+    c4 = mb * MG.tile_bytes(ttnn.bfloat8_b)
+    c15 = hm * MG.tile_bytes(ttnn.bfloat8_b)
+    c18 = mb * MG.tile_bytes(ttnn.bfloat16)
+    c89 = (2 * kt + 1) * MG.tile_bytes(ttnn.bfloat16)
+    fp = (1 + 3 * mb + 2 * mb * kt) * MG.tile_bytes(ttnn.float32)
+    return c0 + c1 + c2 + c4 + c15 + c18 + xt + c3 + c89 + fp
+
+
+def _cb_bytes(kt, nw, tr, share=False, mb=1, x_dt=ttnn.bfloat16, w_dt=ttnn.bfloat16,
+              b8_cols_n=0, hb8=False):
     """L1 bytes per core of `_build`'s circular buffers."""
     mb = max(1, int(mb))
     xt = tr * 16 * kt if tr else max(2 * RB, mb + RB) * kt
@@ -297,7 +323,7 @@ def _cb_tiles(cols, nw):
 
 
 def _build(x, w, ln_w, ln_b, outs, grid, ckc, eps, H, MT, tr, g, nw, cols=None, hm=0,
-           mb=1, mcast=False, r_pace=0, bg_cpu=False, hb8=False):
+           mb=1, mcast=False, r_pace=0, bg_cpu=False, hb8=False, ws=False, ws_bufs=1):
     kt, nwf = int(x.shape[-1]) // TILE, int(w.padded_shape[-1]) // TILE
     m = 1
     for d in list(x.padded_shape)[:-1]:
@@ -318,9 +344,14 @@ def _build(x, w, ln_w, ln_b, outs, grid, ckc, eps, H, MT, tr, g, nw, cols=None, 
     mcast = bool(mcast) and g == 1 and not lns and gx * gy > 1
     mc, mc_sems = _mcast_args(x.device(), gx, gy) if mcast else ([], [])
     phys = lambda c: x.device().worker_core_from_logical_core(ttnn.CoreCoord(c % gx, c // gx))  # noqa: E731
-    c2, c4 = _cb_tiles(cols, nw) if cols else (OUT_ROWS * nw, 0)
-    if c4 and mb > OUT_ROWS:
-        c4 = mb * (c4 // OUT_ROWS)
+    if ws:
+        c2, c4 = OUT_ROWS * H, mb
+    else:
+        c2, c4 = _cb_tiles(cols, nw) if cols else (OUT_ROWS * nw, 0)
+        if c4 and mb > OUT_ROWS:
+            c4 = mb * (c4 // OUT_ROWS)
+    max_nrows = max(n for _, n in split) if split else 0
+    max_batches = (max_nrows + mb - 1) // mb if ws else 0
     for c in range(gx * gy):
         r0, n = split[c // g]
         cx, cy = c % gx, c // gx
@@ -330,7 +361,7 @@ def _build(x, w, ln_w, ln_b, outs, grid, ckc, eps, H, MT, tr, g, nw, cols=None, 
         own = 2 + c % g if lns else 0
         part = [phys(c - c % g + j) for j in range(g) if j != c % g] if lns and n else []   # partners, group order
         rd[cx][cy] = [r0, n, int(bool(tr)), MT, n0, s, own, g] + [v for q_ in part for v in (q_.x, q_.y)] \
-            + [0, 0] * (g - 1 - len(part)) + ([int(c == 0)] if mcast else [])
+            + [0, 0] * (g - 1 - len(part)) + ([int(c == 0)] if mcast else []) + ([max_batches] if ws else [])
         wr[cx][cy] = [r0, n, int(bool(tr)), MT, n0, q, end, s, hm if bi != 0xFFFF else 0]
         cp[cx][cy] = [n, q, c % g, bi]
     inv = struct.unpack("<I", struct.pack("<f", 1.0 / int(x.shape[-1])))[0] >> 16
@@ -344,6 +375,7 @@ def _build(x, w, ln_w, ln_b, outs, grid, ckc, eps, H, MT, tr, g, nw, cols=None, 
         + ([("ABL_RW", "1")] if ABL & 16 else [])
         + ([("R_PACE", str(r_pace))] if r_pace else [])
         + ([("W_MCAST", "1")] if mcast else [])
+        + ([("W_STREAM", "1"), ("WS_H", str(H)), ("WS_WC", str(H + 1)), ("WS_BUFS", str(ws_bufs)), ("WS_MB", str(mb))] if ws else [])
         + [("HM", "1")] * bool(hm) + [("TR_B8", "1")] * bool(tr and x.dtype == ttnn.bfloat8_b),
         runtime_args=rd, common_runtime_args=[0] * (4 + len(mc)), config=ttnn.ReaderConfigDescriptor())
     writer = ttnn.KernelDescriptor(
@@ -351,17 +383,22 @@ def _build(x, w, ln_w, ln_b, outs, grid, ckc, eps, H, MT, tr, g, nw, cols=None, 
         compile_time_args=[H, MT, nw, nwf] + sum((acc(o) for o in outs), []),
         defines=([("ABL_W", "1")] if ABL & 4 else [])
         + ([("BG_CPU", "1")] if bg_cpu else [])
-        + _nq(nq) + [("HP", "1")] * _hp(outs, H, MT) + [("HM", "1")] * bool(hm) + [("HB8", "1")] * bool(hb8),
+        + _nq(nq) + [("HP", "1")] * _hp(outs, H, MT) + [("HM", "1")] * bool(hm) + [("HB8", "1")] * bool(hb8)
+        + ([("W_STREAM", "1"), ("WS_H", str(H)), ("WS_MB", str(mb))] if ws else []),
         runtime_args=wr, common_runtime_args=[0] * len(outs), config=ttnn.WriterConfigDescriptor())
     fid, approx, _, full = ckc
     compute = ttnn.KernelDescriptor(
         kernel_source=str(KERNEL_DIR / "compute.cpp"), source_type=src, core_ranges=core_grid,
         compile_time_args=[kt, nw, 0, ABL & 3], runtime_args=cp,
         defines=_nq(nq) + _lnblk() + [("LNS", str(g))] * lns + [("HM", "1")] * bool(hm) + [("HB8", "1")] * bool(hb8)
+        + ([("LN_FAST_MEAN", "1"), ("LN_FAST_VAR", "1"), ("LN_TMP1", "1")] if (LN_FAST and mb == 1 and not ws) else [])
+        + ([("W_STREAM", "1"), ("WS_H", str(H)), ("WS_WC", str(H + 1))] if ws else [])
         + ([("CMP_BATCH", str(mb)), ("BBLK", str(BBLK))] if mb > 1 else []),   # RNE off: pack truncates, as T1 ships
         config=ttnn.ComputeConfigDescriptor(math_fidelity=fid, math_approx_mode=approx,
                                             fp32_dest_acc_en=True, dst_full_sync_en=full))
-    cbs = [_cb(0, core_grid, kt * nw), _cb(1, core_grid, max(2, mb) * kt), _cb(2, core_grid, c2, outs[0].dtype),
+    _c1_min = 2 if lns else max(1, int(C1_MIN))
+    _c0_tiles = (ws_bufs * kt * (H + 1)) if ws else (kt * nw)
+    cbs = [_cb(0, core_grid, _c0_tiles, w.dtype), _cb(1, core_grid, max(_c1_min, mb) * kt), _cb(2, core_grid, c2, outs[0].dtype),
            _cb(7, core_grid, tr * 16 * kt if tr else max(2 * RB, mb + RB) * kt, x.dtype), _cb(8, core_grid, kt), _cb(9, core_grid, kt),
            _cb(10, core_grid, 1)]
     if tr:
@@ -372,8 +409,9 @@ def _build(x, w, ln_w, ln_b, outs, grid, ckc, eps, H, MT, tr, g, nw, cols=None, 
         cbs += [_cb(15, core_grid, hm, ttnn.bfloat8_b if hb8 else ttnn.bfloat16), _cb(18, core_grid, mb)]
     if lns:
         cbs += [_cb(5, core_grid, 2 * kt), _cb(6, core_grid, 2)]   # the partner's xn, own-xn tokens
+    _c17 = 1 if (LN_FAST and mb == 1 and not ws) else mb * kt
     cbs += [_cb(i, core_grid, t, ttnn.float32)
-            for i, t in ((11, 1), (12, mb), (13, mb), (14, mb), (16, mb * kt), (17, mb * kt))]
+            for i, t in ((11, 1), (12, mb), (13, mb), (14, mb), (16, mb * kt), (17, _c17))]
     sems = mc_sems if mcast else ([ttnn.SemaphoreDescriptor(id=0, core_ranges=core_grid, initial_value=0)] if lns else [])
     return {"kernels": [reader, writer, compute], "cbs": cbs, "sems": sems, "mc": mc}
 
@@ -475,8 +513,40 @@ def ln_qkvgb_heads(x, ln_w, ln_b, w, ckc, n_heads, head_dim, bias_channels, grid
     outs.append(ttnn.allocate_tensor_on_device(
         ttnn.Shape(bshape), ttnn.bfloat8_b if hb8 else ttnn.bfloat16, ttnn.TILE_LAYOUT, dev,
         ttnn.L1_MEMORY_CONFIG if b_l1 else ttnn.DRAM_MEMORY_CONFIG))
+    ws = False
+    ws_bufs = 1
+    ws_mb = 2
+    if (W_STREAM and hm and cols and nq == 4 * H and H > 0 and H % 4 == 0
+            and int(w.padded_shape[-1]) // TILE == 4 * H + 1
+            and w.dtype == ttnn.bfloat8_b and BIAS_B8 and not b_l1 and grid[0] * grid[1] > 1
+            and not (transposed and x.dtype != ttnn.bfloat16 and not TR_B8)):
+        _m = (shp[0] * shp[1]) // TILE
+        _split1 = unit_split(_m, grid[0] * grid[1], FINE_SPLIT[arch], False)
+        _aligned = all(n == 0 or (r0 % 16 == 0 and n % 16 == 0) for r0, n in _split1)
+        _req_mb = max(2, int(WS_MB))
+        _req_bufs = max(1, min(2, int(WS_BUFS)))
+        if _aligned and (not transposed or 16 % _req_mb == 0):
+            _tr_nb = (2 if transposed else 0)
+            for _wb in ((_req_bufs, 1) if _req_bufs > 1 else (1,)):
+                for _mb in ((_req_mb, 2) if _req_mb > 2 else (_req_mb,)):
+                    if _ws_cb_bytes(K // TILE, H, bool(transposed), _mb, _wb, x.dtype, w.dtype, hm) <= lcf_after:
+                        ws = True
+                        ws_bufs = _wb
+                        ws_mb = _mb
+                        plan = (1, 4 * H + 1, _tr_nb)
+                        cols = [(0, 4 * H, 4 * H + 1)]
+                        hb8 = True
+                        if outs[-1].dtype != ttnn.bfloat8_b:
+                            ttnn.deallocate(outs[-1])
+                            outs[-1] = ttnn.allocate_tensor_on_device(
+                                ttnn.Shape(bshape), ttnn.bfloat8_b, ttnn.TILE_LAYOUT, dev,
+                                ttnn.DRAM_MEMORY_CONFIG)
+                        break
+                if ws:
+                    break
     return _launch(x, w, ln_w, ln_b, outs, grid, ckc, eps, H, MT, bias_channels, plan, cols, hm,
-                   dev=dev, arch=arch, lcf=lcf_after, out_bts=tuple(out_bts), hb8=hb8)
+                   dev=dev, arch=arch, lcf=lcf_after, out_bts=tuple(out_bts), hb8=hb8,
+                   ws=ws, ws_bufs=ws_bufs, ws_mb=ws_mb)
 
 
 def _hp(outs, H, MT):
@@ -484,7 +554,7 @@ def _hp(outs, H, MT):
 
 
 def _launch(x, w, ln_w, ln_b, outs, grid, ckc, eps, H, MT, tag, plan, cols=None, hm=0,
-            dev=None, arch=None, lcf=None, out_bts=None, hb8=False):
+            dev=None, arch=None, lcf=None, out_bts=None, hb8=False, ws=False, ws_bufs=1, ws_mb=2):
     if dev is None:
         dev = x.device()
     if arch is None:
@@ -492,9 +562,9 @@ def _launch(x, w, ln_w, ln_b, outs, grid, ckc, eps, H, MT, tag, plan, cols=None,
     g, nw, tr = plan
     lns = _share(g, tr, H, bool(cols))
     kt = int(x.shape[-1]) // TILE
-    req_mb = AUTO_CMP_BATCH[arch] if CMP_BATCH is None else int(CMP_BATCH)
-    mb = req_mb if (req_mb > 1 and not lns and tr != 1) else 1
-    if mb > 1:
+    req_mb = ws_mb if ws else (AUTO_CMP_BATCH[arch] if CMP_BATCH is None else int(CMP_BATCH))
+    mb = ws_mb if ws else (req_mb if (req_mb > 1 and not lns and tr != 1) else 1)
+    if mb > 1 and not ws:
         extra_hm = (hm + mb) * MG.tile_bytes(ttnn.bfloat16) if hm else 0
         if lcf is None:
             try:
@@ -515,11 +585,12 @@ def _launch(x, w, ln_w, ln_b, outs, grid, ckc, eps, H, MT, tag, plan, cols=None,
            str(x.padded_shape), str(w.padded_shape), H, tag,
            tuple(grid), ckc, float(eps), plan, ABL, STAGGER, LN_BLK, OUT_ROWS, SPLIT,
            tuple(FINE_SPLIT.values()), RB, LN_SHARE, tuple(LN_SHARE_WIDE.values()), tuple(cols or ()),
-           _hp(outs, H, MT), hm, bool(hb8), r_pace, bg_cpu, mb, BBLK if mb > 1 else 0, mcast)
+           _hp(outs, H, MT), hm, bool(hb8), r_pace, bg_cpu, mb, BBLK if mb > 1 else 0, mcast,
+           C1_MIN, bool(LN_FAST), bool(ws), int(ws_bufs) if ws else 0)
     entry = _CACHE.get(key)
     if entry is None:
         entry = _CACHE[key] = _build(x, w, ln_w, ln_b, outs, grid, ckc, eps, H, MT, tr, g, nw,
-                                     cols, hm, mb, mcast, r_pace, bg_cpu, hb8=hb8)
+                                     cols, hm, mb, mcast, r_pace, bg_cpu, hb8=hb8, ws=ws, ws_bufs=ws_bufs)
     addrs = (x.buffer_address(), w.buffer_address(), ln_w.buffer_address(), ln_b.buffer_address(),
              *(o.buffer_address() for o in outs))
     mpd = MG.bound_mpd(entry, dev, addrs)
