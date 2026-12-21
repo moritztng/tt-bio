@@ -101,6 +101,8 @@ def test_opendde_json_input_folds_its_own_msa_and_searches_nothing(tmp_path, mon
         pass
 
     class Fake:
+        _opendde_inputs = W._WorkerState._opendde_inputs
+
         def _maybe_ref_bf16(self):
             raise Stop
 
