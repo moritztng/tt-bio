@@ -857,23 +857,71 @@ def exec_input_atom_encoder_many(dev, compute_kernel_config, sd: dict, preppeds:
     s_pad_B = ttnn.clone(a_pad_B)
     ql_d = at(a_pad_B, s_pad_B, plm_B, amc_B, kidx_host, valid_B,
               mb_B, NP, NP, nb, kidx_host=kidx_host)
-    ql_B = ttnn.to_torch(ql_d).float().reshape(B, NP, 128)
-    for t in (ql_d, a_pad_B, s_pad_B, plm_B, amc_B, valid_B, mb_B):
-        ttnn.deallocate(t)
-    lq_w = _sub(enc, "linear_q")["0.weight"].float()
-    if env_flag("TT_BIO_OF3_BATCH_LQ", False):
-        am_pad = torch.zeros(B, NP, 1, dtype=ql_B.dtype)
-        for k, aux in enumerate(auxs):
-            na = aux["n_atom"]
-            am_pad[k, :na, 0] = aux["atom_mask"]
-        q_B = F.linear(ql_B * am_pad, lq_w).relu()
-        ais = [aux["atom_to_token_mean"] @ q_B[k, :aux["n_atom"]] for k, aux in enumerate(auxs)]
+    n_tok0 = int(auxs[0]["atom_to_token_mean"].shape[0])
+    use_dev_lq = (
+        env_flag("TT_BIO_OF3_DEV_LQ", False)
+        and all(int(a["atom_to_token_mean"].shape[0]) == n_tok0 for a in auxs[1:])
+        and n_tok0 % 32 == 0 and NP % 32 == 0
+    )
+    if use_dev_lq:
+        from . import sparse_bmm as _sbmm
+        lq_key = (id(dev), "of3_ie_lq_w", int(enc["linear_q"]["0.weight"].data_ptr()))
+        w_cache = globals().setdefault("_IE_LQ_W_CACHE", {})
+        w_q_d = w_cache.get(lq_key)
+        if w_q_d is None:
+            w_q_d = ttnn.from_torch(
+                _sub(enc, "linear_q")["0.weight"].t().contiguous(),
+                layout=ttnn.TILE_LAYOUT, device=dev, dtype=ttnn.bfloat16)
+            w_cache[lq_key] = w_q_d
+        ql_m = ttnn.multiply(ql_d, amc_B)
+        ttnn.deallocate(ql_d)
+        q_d = ttnn.linear(ql_m, w_q_d, activation="relu",
+                          compute_kernel_config=compute_kernel_config)
+        ttnn.deallocate(ql_m)
+        mean_parts = []
+        for aux in auxs:
+            mk = aux["atom_to_token_mean"].float()
+            na = int(aux["n_atom"])
+            if NP > na:
+                mk = F.pad(mk, (0, NP - na), value=0.0)
+            mean_parts.append(mk)
+        mean_st = torch.stack(mean_parts, dim=0)
+        sp_buf, sp_ks = _sbmm.window_starts(mean_st)
+        ai_d = None
+        if sp_buf is not None:
+            wc = _sbmm.pack_windows(mean_st, sp_buf, sp_ks)
+            wc_d = ttnn.from_torch(wc, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev)
+            st_d = ttnn.from_torch(sp_buf, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=dev)
+            ai_d = _sbmm.sparse_bmm(wc_d, q_d, st_d, sp_ks, compute_kernel_config=compute_kernel_config)
+            ttnn.deallocate(wc_d); ttnn.deallocate(st_d)
+        if ai_d is None:
+            m_d = ttnn.from_torch(mean_st, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev)
+            ai_d = ttnn.matmul(m_d, q_d, compute_kernel_config=compute_kernel_config)
+            ttnn.deallocate(m_d)
+        ttnn.deallocate(q_d)
+        ai_B = ttnn.to_torch(ai_d).float().reshape(B, n_tok0, 384)
+        ttnn.deallocate(ai_d)
+        for t in (a_pad_B, s_pad_B, plm_B, amc_B, valid_B, mb_B):
+            ttnn.deallocate(t)
+        ais = [ai_B[k] for k in range(B)]
     else:
-        ais = []
-        for k, aux in enumerate(auxs):
-            n_atom = aux["n_atom"]
-            q = F.linear(ql_B[k, :n_atom] * aux["atom_mask"][:, None], lq_w).relu()
-            ais.append(aux["atom_to_token_mean"] @ q)
+        ql_B = ttnn.to_torch(ql_d).float().reshape(B, NP, 128)
+        for t in (ql_d, a_pad_B, s_pad_B, plm_B, amc_B, valid_B, mb_B):
+            ttnn.deallocate(t)
+        lq_w = _sub(enc, "linear_q")["0.weight"].float()
+        if env_flag("TT_BIO_OF3_BATCH_LQ", False):
+            am_pad = torch.zeros(B, NP, 1, dtype=ql_B.dtype)
+            for k, aux in enumerate(auxs):
+                na = aux["n_atom"]
+                am_pad[k, :na, 0] = aux["atom_mask"]
+            q_B = F.linear(ql_B * am_pad, lq_w).relu()
+            ais = [aux["atom_to_token_mean"] @ q_B[k, :aux["n_atom"]] for k, aux in enumerate(auxs)]
+        else:
+            ais = []
+            for k, aux in enumerate(auxs):
+                n_atom = aux["n_atom"]
+                q = F.linear(ql_B[k, :n_atom] * aux["atom_mask"][:, None], lq_w).relu()
+                ais.append(aux["atom_to_token_mean"] @ q)
     if want_dm_aux:
         return ais, dm_aux_list
     return ais
