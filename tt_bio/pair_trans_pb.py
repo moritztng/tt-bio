@@ -36,6 +36,7 @@ ALL_BF16 = 1        # 1=all intermediate CBs bf16 (zero reconfig_data_format whe
 W8 = False          # True -> pack C=128 pair_trans_pb weights as bfloat8_b in tenstorrent.py
 HM_B8 = False       # True -> allow W8/ACT8 with pb != None when pb_fold == 1 (INTER_BF16=1, ALL_BF16=0)
 HM_Z8 = False       # True -> allow bfloat8_b residual z with pb != None when pb_fold == 1
+OUT_Z8 = False      # True -> with HM_Z8 + pb != None + resid, bf16 z writes bf8 z_out (skips trailing typecast)
 ACT8 = 0            # bitmask: bit0=cb_x in bfp8, bit1=cb_hid in bfp8 (true bfp8 x bfp8 LoFi on BH)
 INTER_BF16 = 0      # 1 -> bf16 LN/fc3 intermediates even under bfp8 z/w (saves L1 + unlocks fc3_sep=1)
 BFP8_PRECISE = None # None -> True when z_out is bfp8
@@ -483,13 +484,15 @@ def pair_trans_pb(
     act8 = int(ACT8 if act8 is None else act8)
     inter_bf16_i = int(INTER_BF16 if inter_bf16 is None else inter_bf16)
     req_all_bf16 = ALL_BF16 if all_bf16 is None else all_bf16
-    z_b8 = int(z.dtype == ttnn.bfloat8_b)
+    use_out_z8 = bool(OUT_Z8 and HM_Z8 and hm > 0 and (pb_fold == 1 or (pb is not None and len(pb) == 2)) and resid and z.dtype == ttnn.bfloat16)
+    z_out_dt = ttnn.bfloat8_b if use_out_z8 else z.dtype
+    z_b8 = int(z_out_dt == ttnn.bfloat8_b)
     all_bf16 = int(req_all_bf16) if (
         z.dtype in (ttnn.bfloat16, ttnn.bfloat8_b) and w12.dtype == ttnn.bfloat16
         and act8 == 0 and ln1p != 0 and (hm == 0 or pb_fold == 1)
     ) else 0
     req_precise = BFP8_PRECISE if bfp8_precise is None else bfp8_precise
-    bfp8_precise = (z.dtype == ttnn.bfloat8_b) if req_precise is None else bool(req_precise)
+    bfp8_precise = (z_out_dt == ttnn.bfloat8_b) if req_precise is None else bool(req_precise)
     w1_half = int(W1_HALF)
     fast_rsqrt = int(FAST_RSQRT)
     base_fid = _fid_name(fidelity)
@@ -531,12 +534,12 @@ def pair_trans_pb(
             STATS[2] += 1
             return None
 
-    z_out = z if resid else ttnn.allocate_tensor_on_device(
-        z.shape, z.dtype, ttnn.TILE_LAYOUT, dev, ttnn.DRAM_MEMORY_CONFIG
+    z_out = z if (resid and not use_out_z8) else ttnn.allocate_tensor_on_device(
+        z.shape, z_out_dt, ttnn.TILE_LAYOUT, dev, ttnn.DRAM_MEMORY_CONFIG
     )
     key = (
         dev.id(), tuple(int(d) for d in z.padded_shape),
-        kt, nh, ct, str(z.dtype), str(w12.dtype), act8, int(bfp8_precise), mt, hm,
+        kt, nh, ct, str(z.dtype), str(z_out_dt), str(w12.dtype), act8, int(bfp8_precise), mt, hm,
         str(pb_out.memory_config().buffer_type) if pb_out is not None else "none",
         tuple(grid), base_fid, float(eps),
         mb, j_chunk, rb, wb, r_pace, mcast, STAGGER, HM_SPLIT, u_stride,
