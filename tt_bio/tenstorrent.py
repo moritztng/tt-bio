@@ -15836,7 +15836,7 @@ class AttentionPairBias(Module):
                 return self._gate_out(s, o[0], cat_w, gres, gated=o[1])
             raise AssertionError("apb_qkvg: _qkvf declined a call _qkvg_weights accepted")
         if not self.atom_level:
-            apb_bf16 = (lever("apb_qkvf_bf16") and not is_wormhole() and lp is None
+            apb_bf16 = (lever("apb_qkvf_bf16") and lp is None
                         and not self.token_dit and not self.sdpa32 and not self._raw_fp32()
                         and not self.kq_norm and not self.recentre and cat_w is not None
                         and z is not None and not ops.taping() and s.dtype == ttnn.bfloat16
@@ -18004,7 +18004,7 @@ class PairformerLayer(Module):
             else:
                 s_in = self._s_compute(s)
                 s_norm_mc = (ttnn.L1_MEMORY_CONFIG
-                             if lever("apb_qkvf_bf16") and not is_wormhole() and not ops.taping()
+                             if lever("apb_qkvf_bf16") and not ops.taping()
                              and s_in.dtype == ttnn.bfloat16
                              and _l1_fits(_padded_bytes(s_in.shape, 2), 2.0, _PAIR_L1_CONSUMER_RESERVE)
                              else ttnn.DRAM_MEMORY_CONFIG)
