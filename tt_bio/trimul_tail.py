@@ -1330,9 +1330,11 @@ def t2_eligible(x, ln_w, ln_b, wp, g, resid, wg=None, copy=None, stream16=False)
         # compute unpacks it into DEST like the bf16 tile, so b8in and T2 stack.
         # So may the moved x under `pair_x8t`: CB 0 takes x's format, the LN unpacks it. A bfp8 resid is
         # RFD4's stream16 z only (`pair_bfp8z`).
-        if t.dtype != ttnn.bfloat16 and not (t is g and wg is None and t.dtype == ttnn.bfloat8_b) and not (
-                (t is x or t is resid and (stream16 or (wg is None and lever("pair_bfp8z"))))
-                and copy is None and t.dtype == ttnn.bfloat8_b):
+        if (t.dtype != ttnn.bfloat16
+                and not (t is g and wg is None and t.dtype == ttnn.bfloat8_b)
+                and not (t is wp and wg is None and lever("trimul_t2_w8") and t.dtype == ttnn.bfloat8_b)
+                and not ((t is x or t is resid and (stream16 or (wg is None and lever("pair_bfp8z"))))
+                         and copy is None and t.dtype == ttnn.bfloat8_b)):
             return "dtype"
         if t.memory_config() != ttnn.DRAM_MEMORY_CONFIG and not (
                 (t is x or t is g) and t.memory_config() == ttnn.L1_MEMORY_CONFIG
@@ -1386,16 +1388,18 @@ def _t2_shape_why(xs, xps, ln_w, ln_b, wp, g, resid, wg=None, res32=False):
     return None
 
 
-def _t2_tiles(kt, nt, Mb, gate=False, moved=None, extra=0, res32=False, grow=False, no_gb=False):
+def _t2_tiles(kt, nt, Mb, gate=False, moved=None, extra=0, res32=False, grow=False, no_gb=False, wdt=ttnn.bfloat16):
     """bf16-tile equivalents of T2's circular buffers per core (an fp32 tile counts 2). The GATE
     form adds Wg and the double-buffered xb rows, and computes g single-buffered. `moved` = (Cp, P):
     T2m assembles one x row at a time (Kt tiles instead of 2 Mb Kt), plus the gather's two-tile
     input (two rows of Kt - Cp tiles with `grow`), the Cp prev tiles and the stage, (Kt - Cp) * 32 channel
     parts of 2048 / P bytes."""
     blk = Mb * nt
-    bf16 = 2 * Mb * kt + kt * nt + 2 * blk + Mb * kt + blk + 2 * blk + 2 * blk + (0 if no_gb else 2 * kt) + 1
+    wt = (1 + int(gate)) * kt * nt
+    w_eq = -(-(wt * MG.tile_bytes(wdt)) // MG.tile_bytes(ttnn.bfloat16))
+    bf16 = 2 * Mb * kt + w_eq + 2 * blk + Mb * kt + blk + 2 * blk + 2 * blk + (0 if no_gb else 2 * kt) + 1
     if gate:
-        bf16 += kt * nt + 2 * Mb * kt - blk
+        bf16 += 2 * Mb * kt - blk
     if moved is not None:
         cp, P = moved
         bf16 += kt - 2 * Mb * kt + (2 * (kt - cp) if grow else 2) + 2 * cp + -(-(kt - cp) * 32 // P)
@@ -1623,7 +1627,7 @@ def _build_t2(x, ln_w, ln_b, wp, g, resid, grid, ckc, block, eps, wg=None, moved
     x_tiles = kt if moved is not None else (TILE * kt if retile is not None else 2 * Mb * kt)
     b16 = MG.tile_bytes(ttnn.bfloat16)
     cbs = [_cb_fmt(0, core_grid, x_tiles, ttnn.bfloat16 if moved is not None else x.dtype),
-           _cb(1, core_grid, (1 + gate) * kt * nt),
+           _cb_fmt(1, core_grid, (1 + gate) * kt * nt, wp.dtype),
            _cb_fmt(2, core_grid, 2 * blk, f32 if res32 else resid.dtype), _cb(3, core_grid, Mb * kt),
            _cb(4, core_grid, blk),
            _cb_fmt(5, core_grid, (2 - gate) * blk, ttnn.bfloat16 if gate and moved is not None else g.dtype),
@@ -1824,12 +1828,7 @@ def fused_tail_ln(x, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None, mov
                     and resid.memory_config() == ttnn.DRAM_MEMORY_CONFIG)
         free_l1 = int(ttnn.get_memory_view(TT.get_device(), ttnn.BufferType.L1).largest_contiguous_bytes_free_per_bank)
         pk_limit = min(int(0.91 * TT._l1_bank_bytes()), free_l1) if all_dram else _cb_room(TT)
-        if T2PK_MB is not None:
-            mbs = (T2PK_MB,)
-        elif _lever("t2_pk_mb4") and bh_t2_ok and block[0] < 4:
-            mbs = (4, block[0]) if block[0] >= 2 else (4,)
-        else:
-            mbs = (block[0],) if block[0] >= 2 else ()
+        mbs = _t2pk_mbs(block, bh_t2_ok, wdt=wp.dtype)
         ins = (1,) if (T2PK_IN == 1 or (_lever("t2_pk_in1") and bh_t2_ok)) else (T2PK_IN, 1)
         picked = None
         for mb in mbs:
@@ -1839,7 +1838,8 @@ def fused_tail_ln(x, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None, mov
                 continue
             for rin in ins:
                 cb_b = _t2pk_cb_bytes(kt, nt, mb, x.dtype, g.dtype, resid.dtype, psig=psig, ln_batch=False,
-                                      stats=stats is not None, pk_in=rin, no_gb=no_gb, rt_alias=rt_alias)
+                                      stats=stats is not None, pk_in=rin, no_gb=no_gb, rt_alias=rt_alias,
+                                      wdt=wp.dtype)
                 if cb_b <= pk_limit:
                     picked = (mb, rin, cb_b)
                     break
@@ -1856,8 +1856,8 @@ def fused_tail_ln(x, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None, mov
         tiles = -(-picked[2] // MG.tile_bytes(ttnn.bfloat16))
     else:
         room = _cb_room(TT)
-        tiles = (_t2_tiles(kt, nt, block[0], wg is not None, (moved[1] // TILE, P)) if moved is not None
-                 else _t2_tiles(kt, nt, block[0], wg is not None, res32=copy is not None, no_gb=no_gb))
+        tiles = (_t2_tiles(kt, nt, block[0], wg is not None, (moved[1] // TILE, P), wdt=wp.dtype) if moved is not None
+                 else _t2_tiles(kt, nt, block[0], wg is not None, res32=copy is not None, no_gb=no_gb, wdt=wp.dtype))
         if tiles * MG.tile_bytes(ttnn.bfloat16) > room:
             T2_STATS[1] += 1
             k = ("t2:l1", "x".join(str(int(d)) for d in x.padded_shape))
@@ -1885,10 +1885,12 @@ def fused_tail_ln(x, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None, mov
             ln_fused_cand &= ~2
         if ln_batch and _t2pk_cb_bytes(kt, nt, block[0], x.dtype, g.dtype, resid.dtype, psig=psig, ln_batch=True,
                                        stats=stats is not None, pk_in=retile_in, no_gb=no_gb,
-                                       ln_fused=ln_fused_cand, rt_alias=rt_alias, drop_var=drop_var) > pk_limit:
+                                       ln_fused=ln_fused_cand, rt_alias=rt_alias, drop_var=drop_var,
+                                       wdt=wp.dtype) > pk_limit:
             if retile_in > 1 and _t2pk_cb_bytes(kt, nt, block[0], x.dtype, g.dtype, resid.dtype, psig=psig,
                                                 ln_batch=True, stats=stats is not None, pk_in=1, no_gb=no_gb,
-                                                ln_fused=ln_fused_cand, rt_alias=rt_alias, drop_var=drop_var) <= pk_limit:
+                                                ln_fused=ln_fused_cand, rt_alias=rt_alias, drop_var=drop_var,
+                                                wdt=wp.dtype) <= pk_limit:
                 retile_in = 1
             else:
                 ln_batch = False
@@ -2003,8 +2005,24 @@ def _t2pk_tail_split(units: int, ncores: int, Mb: int) -> tuple[int, float]:
     return best_p, best_bal
 
 
+def _t2pk_mbs(block, bh_t2_ok: bool, wdt=ttnn.bfloat16) -> tuple[int, ...]:
+    if T2PK_MB is not None:
+        return (T2PK_MB,)
+    if block is None:
+        return ()
+    if _lever("t2_pk_mb4") and bh_t2_ok and block[0] < 4:
+        base = (4, block[0], 2) if block[0] > 2 else (4, 2)
+    elif block[0] > 2:
+        base = (block[0], 2)
+    else:
+        base = (block[0],) if block[0] >= 2 else ()
+    if wdt == ttnn.bfloat8_b and 1 not in base:
+        return base + (1,)
+    return base
+
+
 def t2pk_would_serve(batch: int, H: int, kt: int, nt: int, grid, xdt, g, resid, no_gb: bool = False,
-                     check_free_l1: bool = False) -> bool:
+                     check_free_l1: bool = False, wdt=ttnn.bfloat16) -> bool:
     """Pure-host pre-check before `bmm_res`: True when T2PK will accept `[batch, kt*32, H, H]` of `xdt`."""
     if not (T2PK or _lever("trimul_t2pk")):
         return False
@@ -2018,12 +2036,7 @@ def t2pk_would_serve(batch: int, H: int, kt: int, nt: int, grid, xdt, g, resid, 
     if block is None:
         return False
     bh_t2_ok = _t2_bh_retile_ok(retile)
-    if T2PK_MB is not None:
-        mbs = (T2PK_MB,)
-    elif _lever("t2_pk_mb4") and bh_t2_ok and block[0] < 4:
-        mbs = (4, block[0]) if block[0] >= 2 else (4,)
-    else:
-        mbs = (block[0],) if block[0] >= 2 else ()
+    mbs = _t2pk_mbs(block, bh_t2_ok, wdt=wdt)
     ins = (1,) if (T2PK_IN == 1 or (_lever("t2_pk_in1") and bh_t2_ok)) else (T2PK_IN, 1)
     psig = _t2_psig(False, False, False, 0)
     all_dram = (g.memory_config() == ttnn.DRAM_MEMORY_CONFIG and resid.memory_config() == ttnn.DRAM_MEMORY_CONFIG)
@@ -2047,16 +2060,16 @@ def t2pk_would_serve(batch: int, H: int, kt: int, nt: int, grid, xdt, g, resid, 
                and (T2PK_MB is not None or _t2pk_tail_split(nu, ncores, mb)[1] >= 0.85)
                and _t2pk_cb_bytes(kt, nt, mb, xdt, g.dtype, resid.dtype,
                                   psig=psig, ln_batch=False, stats=False, pk_in=rin, no_gb=no_gb,
-                                  rt_alias=rt_alias) <= cap
+                                  rt_alias=rt_alias, wdt=wdt) <= cap
                for mb in mbs for rin in ins)
 
 
 def _t2pk_cb_bytes(kt, nt, Mb, xdt, gdt, zdt, psig=0, ln_batch=False, stats=False, pk_in=None, no_gb=False,
-                   ln_fused=0, rt_alias=False, drop_var=False):
+                   ln_fused=0, rt_alias=False, drop_var=False, wdt=ttnn.bfloat16):
     """Exact CB bytes per core for T2PK (plain stream16 form with T2_RETILE)."""
     pk_in = T2PK_IN if pk_in is None else pk_in
     b16, f32 = MG.tile_bytes(ttnn.bfloat16), MG.tile_bytes(ttnn.float32)
-    xb, gb, zb = MG.tile_bytes(xdt), MG.tile_bytes(gdt), MG.tile_bytes(zdt)
+    xb, gb, zb, wb = MG.tile_bytes(xdt), MG.tile_bytes(gdt), MG.tile_bytes(zdt), MG.tile_bytes(wdt)
     blk = Mb * nt
     ln_s = Mb if ln_batch else 1
     ln_k = Mb * kt if ln_batch else (max(kt, nt) if stats else kt)
@@ -2064,7 +2077,7 @@ def _t2pk_cb_bytes(kt, nt, Mb, xdt, gdt, zdt, psig=0, ln_batch=False, stats=Fals
     gb_tiles = 0 if no_gb else 2 * kt
     var_tiles = 0 if (drop_var and ln_batch and (int(ln_fused) & 1) and not stats) else ln_s
     xc_rt_bytes = max(ln_k * f32, 2 * TILE * b16) if rt_alias else (ln_k * f32 + 2 * TILE * b16)
-    tot = (TILE * kt * xb + kt * nt * b16 + 2 * blk * zb + Mb * kt * b16 + blk * b16
+    tot = (TILE * kt * xb + kt * nt * wb + 2 * blk * zb + Mb * kt * b16 + blk * b16
            + 2 * blk * gb + 2 * blk * zb + (gb_tiles + 1) * b16
            + (1 + 2 * ln_s + var_tiles + tmp_k) * f32 + xc_rt_bytes + TILE * pk_in * xb)
     if psig:
@@ -2101,7 +2114,7 @@ def t2pk_eligible(xcm, x, kt, Mb, wg, moved, copy):
     return None
 
 
-def t2pk_preflight(xcm, x, kt, nt, grid, g, resid, wg=None, moved=None, copy=None, record=False, no_gb=False):
+def t2pk_preflight(xcm, x, kt, nt, grid, g, resid, wg=None, moved=None, copy=None, record=False, no_gb=False, wdt=ttnn.bfloat16):
     """Pure-host T2PK fit check (no get_memory_view pipeline drain): None when T2PK can serve on `grid`,
     else the decline reason. Called before deferring `permute_back_pk` so shapes that decline on balance
     (352 b1) or L1 (512 b1) run `permute_back_pk` immediately without a failed T2PK attempt."""
@@ -2113,12 +2126,7 @@ def t2pk_preflight(xcm, x, kt, nt, grid, g, resid, wg=None, moved=None, copy=Non
         TT = _tt()
         block = _t2_block(kt, nt)
         bh_t2_ok = _t2_bh_retile_ok(retile)
-        if T2PK_MB is not None:
-            mbs = (T2PK_MB,)
-        elif _lever("t2_pk_mb4") and bh_t2_ok and block is not None and block[0] < 4:
-            mbs = (4, block[0]) if block[0] >= 2 else (4,)
-        else:
-            mbs = (block[0],) if (block is not None and block[0] >= 2) else ()
+        mbs = _t2pk_mbs(block, bh_t2_ok, wdt=wdt)
         if T2PK_MB is None and not any(_t2pk_tail_split(nu, ncores, mb)[1] >= 0.85 for mb in mbs):
             why = "balance"
     if why is None:
@@ -2139,7 +2147,8 @@ def t2pk_preflight(xcm, x, kt, nt, grid, g, resid, wg=None, moved=None, copy=Non
                    and (T2PK_MB is not None or _t2pk_tail_split(nu, ncores, mb)[1] >= 0.85)
                    and _t2pk_cb_bytes(kt, nt, mb, x.dtype, g.dtype, resid.dtype,
                                       psig=psig, ln_batch=False, stats=False, pk_in=rin, no_gb=no_gb,
-                                      rt_alias=bool(T2_RT_ALIAS or (_lever("t2_rt_alias") and bh_t2_ok))) <= cap
+                                      rt_alias=bool(T2_RT_ALIAS or (_lever("t2_rt_alias") and bh_t2_ok)),
+                                      wdt=wdt) <= cap
                    for mb in mbs for rin in ins):
             why = "l1"
     if why is not None and record:

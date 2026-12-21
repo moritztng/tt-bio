@@ -63,7 +63,8 @@ void kernel_main() {
     constexpr uint32_t scaler_cb = tt::CBIndex::c_10;
     constexpr uint32_t eps_cb = tt::CBIndex::c_11;
     const uint32_t tb = get_tile_size(x_cb);   // x's own tile: 1088 B when the pair is bfloat8_b
-    const uint32_t wb = get_tile_size(w_cb);   // w, gamma and beta are bf16 whatever x is
+    const uint32_t wb = get_tile_size(w_cb);   // w is bf16, or bfloat8_b under triatt_ln_w8
+    const uint32_t gb = get_tile_size(gamma_cb); // gamma and beta are always bf16
 
     generate_reduce_scaler(scaler_cb, SCALER);
     {
@@ -87,15 +88,15 @@ void kernel_main() {
                 }
             }
             uint32_t w = get_write_ptr(gamma_cb);
-            for (uint32_t t = 0; t < Kt; ++t, w += wb) noc_async_read_page(t, gm, w);
+            for (uint32_t t = 0; t < Kt; ++t, w += gb) noc_async_read_page(t, gm, w);
             w = get_write_ptr(beta_cb);
-            for (uint32_t t = 0; t < Kt; ++t, w += wb) noc_async_read_page(t, bt, w);
+            for (uint32_t t = 0; t < Kt; ++t, w += gb) noc_async_read_page(t, bt, w);
             noc_async_read_barrier();
         }
 #if W_MCAST
         if (w_sender) {
             const uint32_t addr[] = {w_base, get_write_ptr(gamma_cb), get_write_ptr(beta_cb)};
-            const uint32_t bytes[] = {Kt * NW * wb, Kt * wb, Kt * wb};
+            const uint32_t bytes[] = {Kt * NW * wb, Kt * gb, Kt * gb};
             weight_mcast::send<4>(addr, bytes, 3);
         } else {
             weight_mcast::receive<4>();
