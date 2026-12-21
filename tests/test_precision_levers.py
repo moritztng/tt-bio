@@ -36,7 +36,8 @@ def test_a_model_names_its_own_sets_and_the_harness_switch_still_wins(monkeypatc
         "trimul_t1_psig", "trimul_t2_psig", "trimul_t2fold", "triatt_tail_t_pipe", "dit_kv_res", "dit_kl1",
         "conf_dev_s", "triatt_k1", "ref_memo",
         "triatt_sdpa_tail", "triatt_sdpa_f32s", "triatt_tail_bias", "triatt_head_groups",
-        "trimul_skip_ones_mask", "trimul_x8", "pair_x8t", "adaln_mod", "trimul_t1b8", "ws_ln", "ws_ln_t1l1"}
+        "trimul_skip_ones_mask", "trimul_x8", "pair_x8t", "adaln_mod", "trimul_t1b8", "ws_ln", "ws_ln_t1l1",
+        "pair_trans_pb"}
     assert of3.NORMAL_LEVERS <= of3.FAST_LEVERS
     _wh_n_only = {"dit_qbox", "dit_q128", "dit_sdpa_rd", "dit_mask_chain", "dit_mask_mcast"}
     assert of3.WH_NORMAL_LEVERS - of3.WH_FAST_LEVERS == _wh_n_only   # bit-exact in normal (-2.33%/-3.20%), slower in WH --fast
@@ -238,7 +239,8 @@ def test_boltz2_mode_sets_name_only_known_levers():
         "opm_b8cfg", "trimul_t1b8", "trimul_t1g8", "trimul_t1_fgate", "trimul_t1_fgmask", "trimul_ln_fused",
         "dit_fc123g"}
     assert B.WH_LEVERS_NORMAL <= set(T.LEVERS) | T.UNGRADED_LEVERS and B.WH_LEVERS_NORMAL - B.LEVERS_NORMAL == wh_common | {
-        "triatt_tail", "adaln_mod", "transition_ws", "ws_resid", "trimul_t2", "trimul_t1", "transition_b8"}
+        "triatt_tail", "adaln_mod", "transition_ws", "ws_resid", "trimul_t2", "trimul_t1", "transition_b8",
+        "dit_fc123g"}
     assert B.BH_LEVERS_NORMAL - B.LEVERS_NORMAL == {"triatt_tail", "adaln_mod", "transition_ws", "ws_resid", "atom_l1",
                                                     "dit_qkvf", "dit_qkvf_h4", "trimul_t2", "trimul_t2_psig",
                                                     "trimul_sig6", "atom_kvw", "trimul_x8", "pair_x8t", "triatt_k1",

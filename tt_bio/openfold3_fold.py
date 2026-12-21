@@ -263,11 +263,16 @@ WH_NORMAL_MODEL_LEVERS = {**NORMAL_MODEL_LEVERS,
 # OpenFold3 -1.58% (-1.13% to -2.61%), OpenBind-0 -1.76% (-0.60% to -2.50%). 512-token page fold on .103 at 981-1000 MHz
 # (wh_a142_ab, warm medians): OpenFold3 12.842 -> 11.650 s (-9.28%), OpenBind-0 12.818 -> 11.600 s (-9.50%).
 # Without ws_ln+ws_ln_t1l1 (f1) OpenFold3 failed (9HL2 DockQ -0.578, docking 23 -> 19/44).
+# pair_trans_pb (wh_f_g5 f2, 44 paired folds each, 0 failed): OpenFold3 PASS (DockQ +0.0079 [-0.0127, +0.0395],
+# CA-lDDT +0.0003, pose med 0.642 A vs 1.470 A floor, docking 20 -> 21/44); OpenBind-0 PASS (DockQ +0.0129
+# [+0.0025, +0.0254], CA-lDDT +0.0014, pose med 0.424 A vs 1.003 A floor, docking 25 -> 27/44). On wh_host_pb_ab
+# (1000 MHz, 3 warm folds): OpenFold3 fast 11.632 -> 11.329 s (-2.60%), OpenBind-0 fast 11.558 -> 11.495 s (-0.55%).
 WH_FAST_LEVERS = FAST_LEVERS - {"ws_lofi", "trimul_t2cm", "trimul_bres_hifi2"} | {
     "trimul_t1_psig", "trimul_t2_psig", "trimul_t2fold", "triatt_tail_t_pipe", "dit_kv_res", "dit_kl1",
     "conf_dev_s", "triatt_k1", "ref_memo",
     "triatt_sdpa_tail", "triatt_sdpa_f32s", "triatt_tail_bias", "triatt_head_groups",
-    "trimul_skip_ones_mask", "trimul_x8", "pair_x8t", "adaln_mod", "trimul_t1b8", "ws_ln", "ws_ln_t1l1"}
+    "trimul_skip_ones_mask", "trimul_x8", "pair_x8t", "adaln_mod", "trimul_t1b8", "ws_ln", "ws_ln_t1l1",
+    "pair_trans_pb"}
 # OpenFold3 on Blackhole serves its own sets on top of the shared ones (OpenBind-0 keeps the shared ones): the
 # Boltz-2 Blackhole trunk levers (tri-attention tail, trimul x8, opm_b8) with trimul_x8 replacing trimul_t2cm, plus
 # ref_memo (one reference conformer per residue type). Normal adds the pair-transition group too; --fast leaves that
