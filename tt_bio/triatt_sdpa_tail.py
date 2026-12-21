@@ -63,6 +63,7 @@ OUT_T_B8 = False  # Opt-in: allow out_t=True directly on bfloat8_b z_out (bit-ex
 TAIL_STREAMING = 4  # 4=v4 (staged zero-reconfig + MATH/PACK split SUBEXP + overlapped GATE/RECIP), 0=sdpa_standard
 SUBEXP_MATH_TILES = 6  # tiles of SUBEXP run on TRISC_MATH in v4 (remainder on TRISC_PACK)
 ZT_NCRISC_TILES = 3  # q-tiles of z^T (capped at Sq_chunk_t // 2) offloaded from BRISC/NOC_1 to NCRISC/NOC_0
+ZT_SPLIT_B8 = False  # opt-in: enable ZT_SPLIT (NCRISC+NOC_0 z^T share) when out_t_b8=True
 ZIN_PREFETCH = True  # issue z_in and next g async reads before AG so noc_async_read_barrier overlaps AG
 READ_PACE = 8  # NOC read pacing (tiles per noc_async_read_barrier; 0 = legacy 64 / unpaced)
 ZT_VAR_BLK = True  # paced 2-buf R<=8 z^T staging with b_align=1 and stateful NOC_0/NOC_1 packet writes
@@ -318,7 +319,7 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
     out_t_b8 = bool(out_t) and (z_out.dtype == ttnn.bfloat8_b)
     if out_t_b8 and (B % 16 != 0 or bool(Q_LOOP_GROUPS)):
         return None
-    use_zt_split = bool(out_t) and (ZT_NCRISC_TILES > 0) and (not wh) and (not out_t_b8)
+    use_zt_split = bool(out_t) and (ZT_NCRISC_TILES > 0) and (not wh) and (not out_t_b8 or bool(ZT_SPLIT_B8))
     zt_var_blk = bool(ZT_VAR_BLK) and bool(out_t) and (not out_t_b8)
     zin_early = bool(ZIN_EARLY) and (not wh)
     kv_trid = bool(KV_TRID) and (not wh)
@@ -514,6 +515,8 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
         reader_defs["KV_CHAIN_EVERY_BATCH"] = "1"
     if use_zt_split:
         reader_defs["ZT_SPLIT"] = "1"
+        if out_t_b8:
+            reader_defs["ZT_OUT_B8"] = "1"
         if zt_var_blk:
             reader_defs["ZT_VAR_BLK"] = "1"
         if TAIL_ABL:
@@ -688,7 +691,7 @@ def sdpa_tail(q, k, v, mask, g, wo, z_in, z_out, scale: float,
            Q_CHUNK_OVERRIDE, bool(Q_LOOP_GROUPS), int(Q_LOOP_ORDER), bool(MASK_ALL), bool(GATE_PACK_THREAD_EN), bool(ALIGN1_PLAIN), int(QK_SEED_SRCB),
            int(SUBEXP_SPLIT), bool(SUBEXP_XSGATE), bool(QK_TILEWISE_MAX),
            int(TAIL_STREAMING), int(SUBEXP_MATH_TILES),
-           int(ZT_NCRISC_TILES), bool(ZIN_PREFETCH), int(READ_PACE),
+           int(ZT_NCRISC_TILES), bool(ZT_SPLIT_B8), bool(ZIN_PREFETCH), int(READ_PACE),
            bool(ZT_VAR_BLK), bool(ZIN_EARLY), bool(KV_TRID),
            bool(EXP_CONT), int(FAST_RECIP), bool(PACK_ODD_EDGE), struct.pack("f", float(scale)))
     if key not in _CACHE:
