@@ -167,7 +167,10 @@ def main():
     from tt_bio.worker import _WorkerState, _ensure_local_artifacts
     import tt_baseline
     from fold_ab_multi import patch_boltz2_cfg
-    from tt_baseline import _sequence
+    def _sequence(path):
+        import re
+        m = re.search(r"sequence:\s*(\S+)", Path(path).read_text())
+        return m.group(1)
 
     chip = int(os.environ.get("TT_VISIBLE_DEVICES", "0").split(",")[0])
     node = umd_index_to_dev_node()[chip]
