@@ -13100,7 +13100,7 @@ class TriangleMultiplication(Module):
                                     transpose_a=defer_a, transpose_b=defer_b,
                                     budget=live_free, depth=2,
                                     abl=getattr(_bmm_res, "FORCE_ABL", 0),
-                                    tail_split=2, tail_n_split=4, l1_rot=True,
+                                    tail_split=2, tail_n_split=8, l1_rot=True,
                                     res_a=True, a_chunk_rows=4,
                                     a_pace=0 if defer_a else 4,
                                     ag_raw=2 if defer_a else None,
