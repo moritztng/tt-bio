@@ -21301,7 +21301,8 @@ class OuterProductMean(Module):
         legacy = _opm_legacy_layout()
         I_in = int(x.shape[1] if x_chunks is None else x_chunks[0].shape[2])
         cm_in = int(x.shape[2] if x_chunks is None else x_chunks[0].shape[3])
-        C_in, D_in = int(self.a_weight.shape[-1]), int(self.b_weight.shape[-1])
+        C_in = int(self.a_weight.shape[-1]) if self.a_weight is not None else 0
+        D_in = int(self.b_weight.shape[-1]) if self.b_weight is not None else 0
         use_prologue = (
             lever("opm_prologue") and not is_wormhole() and not ops.taping()
             and not legacy and not small_depth(depth) and jd_order(I_in, C_in, D_in)
