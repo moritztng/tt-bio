@@ -13198,12 +13198,8 @@ class TriangleMultiplication(Module):
                             try_res_a = getattr(_bmm_res, "RES_A", False) and not (ll_b8 and g_in_l1) and (
                                 not (ll_b8 and defer_a) or use_ta_b8 or os.environ.get("BR_LL_TI_RESA", "0") == "1")
                             if try_res_a:
-                                x_chunk = _bmm_res.matmul(
-                                    a_chunk, b_chunk,
-                                    compute_kernel_config=_trimul_bres_ckc(self.compute_kernel_config),
-                                    transpose_a=defer_a, transpose_b=defer_b,
-                                    budget=live_free, depth=2 if (use_ta_b8 or not (ll_b8 and defer_a)) else 1,
-                                    abl=getattr(_bmm_res, "FORCE_ABL", 0),
+                                _ra_kw = dict(
+                                    depth=2 if (use_ta_b8 or not (ll_b8 and defer_a)) else 1,
                                     tail_split=2, tail_n_split=8, l1_rot=True,
                                     res_a=True, a_chunk_rows=4,
                                     a_pace=0 if defer_a else 4,
@@ -13212,8 +13208,19 @@ class TriangleMultiplication(Module):
                                     a_raw_tiles=(4 if use_ta_b8 else (1 if (ll_b8 and defer_a) else None)),
                                     b_pace=0 if use_ta_b8 else (8 if defer_a else 0),
                                     ta_b8=use_ta_b8,
+                                )
+                                _ra_ov = getattr(_bmm_res, "RES_A_KW", None)
+                                if _ra_ov:
+                                    _ra_kw.update(_ra_ov)
+                                x_chunk = _bmm_res.matmul(
+                                    a_chunk, b_chunk,
+                                    compute_kernel_config=_trimul_bres_ckc(self.compute_kernel_config),
+                                    transpose_a=defer_a, transpose_b=defer_b,
+                                    budget=live_free,
+                                    abl=getattr(_bmm_res, "FORCE_ABL", 0),
                                     rot=lambda out: cm_rot(out) or pk_rot(out),
-                                    out_dtype=out_dt, out_memory_config=bres_out_mc)
+                                    out_dtype=out_dt, out_memory_config=bres_out_mc,
+                                    **_ra_kw)
                             # Fallback when res_a declines or is disabled:
                             # Outgoing (TA=0): depth=2, a_depth=1 fits 565 KB <= 602 KB.
                             # Incoming (TA=1): depth=1, a_depth=2, ag=4 pipelines reader + transpose_wh.
@@ -25738,6 +25745,9 @@ class TokenDistanceRecycle:
 
 class TrunkModule(TorchWrapper):
     PF_TRACE = False
+    Z_ADD_INPLACE = False
+    PF_TRACE_FAST = False
+    RES_A_TUNING = None
     """Device-resident Boltz2 trunk (recycling) loop.
 
     Replaces the host-side recycling loop in ``Boltz2.forward`` for the simplest
@@ -25989,7 +25999,7 @@ class TrunkModule(TorchWrapper):
         ttnn.deallocate(z_rec)
         return z_out
 
-    def _iteration(self, s, z, st):
+    def _iteration(self, s, z, st, cyc=0):
         """Run one recycling iteration fully on device; returns (s, z)."""
         # s = s_init + s_recycle(s_norm(s)); z = z_init + z_recycle(z_norm(z))
         s_rec, z_rec = self.recycle(s, z, st["s_init_tt"], st["z_init_tt"])
@@ -26023,20 +26033,25 @@ class TrunkModule(TorchWrapper):
             st["msa_rowmask_tt"],
             st["n_msa_arg"],
         )
-        z = ttnn.add(z_rec, z_msa)
-        ttnn.deallocate(z_rec)
-        ttnn.deallocate(z_msa)
+        if self.Z_ADD_INPLACE and z_rec.dtype == z_msa.dtype:
+            ttnn.add_(z_rec, z_msa)
+            z = z_rec
+            ttnn.deallocate(z_msa)
+        else:
+            z = ttnn.add(z_rec, z_msa)
+            ttnn.deallocate(z_rec)
+            ttnn.deallocate(z_msa)
 
         # s, z = pairformer(s, z) -- inner mutates s_rec / z in place and returns them.
         pf_trace = (bool(self.PF_TRACE or os.environ.get("TT_BIO_PF_TRACE", "0") == "1")
                     and trace_region_size() > 0 and not is_wormhole())
         if pf_trace:
-            s, z = self._pairformer_traced(s_rec, z, st["pf_mask_tt"], st["pf_attn_tt"])
+            s, z = self._pairformer_traced(s_rec, z, st["pf_mask_tt"], st["pf_attn_tt"], same_masks=(cyc > 0))
         else:
             s, z = self.pairformer(s_rec, z, st["pf_mask_tt"], st["pf_attn_tt"], st["pf_attn_tt"])
         return s, z
 
-    def _pairformer_traced(self, s, z, pair_mask, attn_mask):
+    def _pairformer_traced(self, s, z, pair_mask, attn_mask, same_masks=False):
         dev = s.device()
         gen = device_generation()
         key = (gen, tuple(s.shape), s.dtype, tuple(z.shape), z.dtype,
@@ -26050,10 +26065,11 @@ class TrunkModule(TorchWrapper):
         if tr is not None:
             ttnn.copy(s, tr["s"])
             ttnn.copy(z, tr["z"])
-            if pair_mask is not None:
-                ttnn.copy(pair_mask, tr["pm"])
-            if attn_mask is not None:
-                ttnn.copy(attn_mask, tr["am"])
+            if not (self.PF_TRACE_FAST and same_masks):
+                if pair_mask is not None:
+                    ttnn.copy(pair_mask, tr["pm"])
+                if attn_mask is not None:
+                    ttnn.copy(attn_mask, tr["am"])
             ttnn.execute_trace(dev, tr["tid"], cq_id=0, blocking=False)
             ttnn.deallocate(s)
             ttnn.deallocate(z)
@@ -26123,7 +26139,7 @@ class TrunkModule(TorchWrapper):
         for _cyc in range(recycling_steps + 1):
             if progress_fn:
                 progress_fn("trunk", step=_cyc, total=recycling_steps + 1)
-            s, z = self._iteration(s, z, st)
+            s, z = self._iteration(s, z, st, cyc=_cyc)
 
         s_out = self._to_torch(s)[:, :seq_len, :]
         z_out = self._to_torch(z)[:, :seq_len, :seq_len, :] if download_z else None
