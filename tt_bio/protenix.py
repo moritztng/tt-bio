@@ -2145,7 +2145,7 @@ class DiffusionModule(_KeyedWeights):
                               (self._w_tt_dit(bkey, False, self.dtype) if bkey else None),
                               epsilon=1e-5, compute_kernel_config=self._dit_ckc)
 
-    def _atom_cond(self, cond):
+    def _atom_cond(self, cond, compute_terms=True):
         """Hoist the t-INDEPENDENT diffusion conditioning out of the per-step denoise.
         The single-conditioning base, the atom-encoder single c_la, and the windowed
         atom-pair p (+ small_mlp) depend ONLY on the trunk outputs -- not on x_noisy or
@@ -2185,7 +2185,8 @@ class DiffusionModule(_KeyedWeights):
         mtf = cond["mask_trunked"].float()
         cond["atxE_bias"] = self.atxE.precompute_biases(cond["p_dev"], mtf)
         cond["atxD_bias"] = self.atxD.precompute_biases(cond["p_dev"], mtf)
-        self._atom_terms(cond)
+        if compute_terms:
+            self._atom_terms(cond)
 
     def _atom_terms(self, cond):
         """Both atom transformers' conditioning terms (AtomTransformer.cond_terms) from c_la,
@@ -2248,7 +2249,7 @@ class DiffusionModule(_KeyedWeights):
 
         # 3) token DiT (fp32 host; precision-limited on-device, see class docstring)
         # per-block pair bias depends only on pair_z (fixed across steps) -> precomputed once
-        if self.device_dit and cond.get("dit_z") is not None:
+        if self.device_dit and (cond.get("dit_block_biases") is not None or cond.get("dit_z") is not None):
             if "dit_block_biases" not in cond:   # precompute per-block pair biases ONCE per fold
                 cond["dit_block_biases"] = self._dit_block_biases(
                     cond["dit_z"], cond.get("structural_pair_attn_bias"))
@@ -2393,9 +2394,11 @@ class DiffusionModule(_KeyedWeights):
 
     def rollout_ok(self, cond, M):
         """Whether `rollout_device` can run this fold: the traced path's own conditions (device DiT,
-        biases resident), one chunk of one target."""
+        biases resident), one chunk (single-target or merged multi-target batch)."""
         self._atom_cond(cond)
-        if not (self.device_dit and cond.get("dit_z") is not None) or "_members" in cond:
+        if (not (self.device_dit and (cond.get("dit_block_biases") is not None or cond.get("dit_z") is not None))
+                or ("_members" in cond and not cond.get("_same_n_real", False)
+                    and "n_real_atoms_list" not in cond)):
             return False
         if "dit_block_biases" not in cond:
             cond["dit_block_biases"] = self._dit_block_biases(
@@ -2445,8 +2448,13 @@ class DiffusionModule(_KeyedWeights):
             return (cached[0], cached[1], host(R), host(tr), eps_h)
 
         x_dev = up(F.pad(x, (0, 0, 0, pad), value=_pad_poison()) if pad else x)
+        nr_list = cond.get("n_real_atoms_list")
         mrow_h = torch.zeros(M, 1, N)
-        mrow_h[:, :, :N_real] = 1.0 / N_real
+        if nr_list is not None and len(nr_list) == M:
+            for b_i, nr_b in enumerate(nr_list):
+                mrow_h[b_i, :, :int(nr_b)] = 1.0 / int(nr_b)
+        else:
+            mrow_h[:, :, :N_real] = 1.0 / N_real
         mrow = up(mrow_h)
         first = inputs(0)
         st_sc = [ttnn.to_device(v, dev) for v in first[0]]
@@ -2534,7 +2542,7 @@ class DiffusionModule(_KeyedWeights):
         parked on the host, or for a chunk whose M differs from the captured one (the short
         tail of a chunked step), so a step never recaptures."""
         self._atom_cond(cond)
-        if not (self.device_dit and cond.get("dit_z") is not None):
+        if not (self.device_dit and (cond.get("dit_block_biases") is not None or cond.get("dit_z") is not None)):
             return self.denoise(x_noisy, t_hat, cond)
         if "dit_block_biases" not in cond:
             cond["dit_block_biases"] = self._dit_block_biases(
@@ -2749,9 +2757,27 @@ class DiffusionModule(_KeyedWeights):
                 if b_pad is not b_p:
                     ttnn.deallocate(b_p)
                     b_p = b_pad
+            # dit_bias8: cast fused bf16 biases to bfp8 when unpadded keys stay 16-aligned (matches tenstorrent.py).
+            use_b8 = (
+                _T.lever("dit_bias8")
+                and b_p.dtype == ttnn.bfloat16
+                and (to == NT or NT % 16 == 0)
+                and raw_nt % 16 == 0
+            )
+            if use_b8:
+                b_8 = ttnn.typecast(b_p, ttnn.bfloat8_b)
+                ttnn.deallocate(b_p)
+                b_p = b_8
             biases = [b_p[:, i * H:(i + 1) * H, :, :] for i in range(len(self._dit))]
             ttnn.deallocate(b_p)
         else:
+            raw_nt = int(z_dev.shape[-2])
+            use_b8 = (
+                _T.lever("dit_bias8")
+                and self._dit_dtype == ttnn.bfloat16
+                and (to == NT or NT % 16 == 0)
+                and raw_nt % 16 == 0
+            )
             biases = []
             for (_, apb, _, _, _) in self._dit:
                 b = apb.compute_bias(z_dev)
@@ -2760,7 +2786,15 @@ class DiffusionModule(_KeyedWeights):
                 fb = apb.finish_bias(b)
                 if fb is not b:
                     ttnn.deallocate(b)
-                biases.append(place(_T.pad_dit_bias(fb, NT, to), reserve))
+                bp = _T.pad_dit_bias(fb, NT, to)
+                if use_b8 and bp.dtype == ttnn.bfloat16:
+                    b8 = ttnn.typecast(bp, ttnn.bfloat8_b)
+                    if bp is not fb:
+                        ttnn.deallocate(bp)
+                    else:
+                        ttnn.deallocate(fb)
+                    bp = b8
+                biases.append(place(bp, reserve))
             # z_dev's only reader was this loop, and the room it frees takes parked biases back.
             ttnn.deallocate(z_dev)
         if not fits:
@@ -3044,7 +3078,7 @@ class DiffusionModule(_KeyedWeights):
         a_tok = ttnn.add(a_tok, s_bias)                                       # (M,NT,768), s_bias bcast
 
         # 3) token DiT (device_dit path): M-leading a_t; per-block biases broadcast.
-        if self.device_dit and cond.get("dit_z") is not None:
+        if self.device_dit and (cond.get("dit_block_biases") is not None or cond.get("dit_z") is not None):
             if "dit_block_biases" not in cond:
                 cond["dit_block_biases"] = self._dit_block_biases(
                     cond["dit_z"], cond.get("structural_pair_attn_bias"))
@@ -5631,9 +5665,17 @@ def merge_conds(diffusion_module, conds):
     on this path) come from member 0.
     """
     B = len(conds)
+    batch_dit_bias = (
+        B > 1
+        and diffusion_module.device_dit
+        and all(c.get("dit_z") is not None and "dit_block_biases" not in c
+                and c.get("structural_pair_attn_bias") is None for c in conds)
+        and diffusion_module._dit_bias_fused_pack() is not None
+    )
     for c in conds:
-        diffusion_module._atom_cond(c)
-        if diffusion_module.device_dit and c.get("dit_z") is not None and "dit_block_biases" not in c:
+        diffusion_module._atom_cond(c, compute_terms=(B == 1))
+        if (not batch_dit_bias and diffusion_module.device_dit
+                and c.get("dit_z") is not None and "dit_block_biases" not in c):
             c["dit_block_biases"] = diffusion_module._dit_block_biases(
                 c["dit_z"], c.get("structural_pair_attn_bias"))
     N = conds[0]["c_l"].shape[0]
@@ -5644,20 +5686,78 @@ def merge_conds(diffusion_module, conds):
                 f"batch member {i} has (atoms, tokens) "
                 f"({c['c_l'].shape[0]}, {c['s_inputs'].shape[0]}), member 0 has ({N}, {NT}); "
                 "bucket targets by shape before batching")
-    cat = lambda ts: ttnn.to_layout(ttnn.concat(ts, dim=0), ttnn.TILE_LAYOUT)
+
+    def cat(ts):
+        out = ttnn.concat(ts, dim=0)
+        return out if out.layout == ttnn.TILE_LAYOUT else ttnn.to_layout(out, ttnn.TILE_LAYOUT)
+
+    def _free_list(ts):
+        seen = set()
+        for t in ts:
+            if isinstance(t, ttnn.Tensor) and id(t) not in seen:
+                seen.add(id(t))
+                try:
+                    ttnn.deallocate(t)
+                except Exception:
+                    pass
+
     m = dict(conds[0])
-    m["c_la_dev"] = cat([ttnn.reshape(c["c_la_dev"], (1, N, 128)) for c in conds])
-    m["ss_base"] = cat([ttnn.reshape(c["ss_base"], (1, NT, c["ss_base"].shape[-1])) for c in conds])
-    m["Smean_dev"] = cat([ttnn.reshape(c["Smean_dev"], (1, NT, N)) for c in conds])
-    m["S_dev"] = cat([ttnn.reshape(c["S_dev"], (1, N, NT)) for c in conds])
-    m["p_dev"] = cat([c["p_dev"] for c in conds])
+    for key, shape in (
+        ("c_la_dev", (1, N, 128)),
+        ("ss_base", (1, NT, conds[0]["ss_base"].shape[-1])),
+        ("Smean_dev", (1, NT, N)),
+        ("S_dev", (1, N, NT)),
+    ):
+        raw = [c[key] for c in conds]
+        m[key] = cat([ttnn.reshape(t, shape) for t in raw])
+        _free_list(raw)
+    raw = [c["p_dev"] for c in conds]
+    m["p_dev"] = cat(raw)
+    _free_list(raw)
     for key in ("atxE_bias", "atxD_bias"):
         z_pre = [c[key][0] for c in conds]
-        m[key] = ([cat([z[b] for z in z_pre]) for b in range(len(z_pre[0]))],
-                  None if conds[0][key][1] is None else cat([c[key][1] for c in conds]))
-    if conds[0].get("dit_block_biases") is not None:
-        m["dit_block_biases"] = [cat([_T.host_unpark(c["dit_block_biases"][b]) for c in conds])
-                                 for b in range(len(conds[0]["dit_block_biases"]))]
+        merged_z = []
+        for b in range(len(z_pre[0])):
+            raw = [z[b] for z in z_pre]
+            merged_z.append(cat(raw))
+            _free_list(raw)
+        if conds[0][key][1] is None:
+            merged_m = None
+        else:
+            raw = [c[key][1] for c in conds]
+            merged_m = cat(raw)
+            _free_list(raw)
+        m[key] = (merged_z, merged_m)
+    if batch_dit_bias:
+        raw_z = [c["dit_z"] for c in conds]
+        z_all = cat(raw_z)
+        _free_list(raw_z)
+        m.pop("dit_z", None)
+        m["dit_block_biases"] = diffusion_module._dit_block_biases(z_all)
+    elif conds[0].get("dit_block_biases") is not None:
+        # Merge block-by-block, freeing each member's unmerged bias and any host-unpark copy
+        # immediately, and parking merged blocks by reserve so peak DRAM stays ~1x instead of 2x.
+        n_blocks = len(conds[0]["dit_block_biases"])
+        sample_b = conds[0]["dit_block_biases"][0]
+        bpe = 4 if sample_b.dtype == ttnn.float32 else (1 if sample_b.dtype == ttnn.bfloat8_b else 2)
+        reserve = 4 * _T._padded_bytes((B, *tuple(int(d) for d in sample_b.shape)[1:]), bpe)
+        merged_biases = []
+        for b in range(n_blocks):
+            origs = [c["dit_block_biases"][b] for c in conds]
+            parts = [_T.host_unpark(o) for o in origs]
+            mb = cat(parts)
+            for part_t, o, c in zip(parts, origs, conds):
+                if part_t is not o:
+                    ttnn.deallocate(part_t)
+                if o is not None and o.storage_type() == ttnn.StorageType.DEVICE:
+                    ttnn.deallocate(o)
+                c["dit_block_biases"][b] = None
+            merged_biases.append(_T.place_by_reserve(mb, reserve))
+        m["dit_block_biases"] = merged_biases
+    if all("n_real_atoms" in c for c in conds):
+        nr_list = [int(c["n_real_atoms"]) for c in conds]
+        if len(set(nr_list)) > 1:
+            m["n_real_atoms_list"] = nr_list
     # dict(conds[0]) carried member 0's atom conditioning terms; the merged c_la has one row
     # block per member, so its terms are recomputed from it.
     diffusion_module._atom_terms(m)
