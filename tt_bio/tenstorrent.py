@@ -12744,22 +12744,25 @@ class TriangleMultiplication(Module):
 
         def pk_rot(out):
             # `bmm_res.matmul(rot=)`: rotate x for T2PK so channel reads spread across all DRAM banks.
+            # Note: `x_out` is allocated after `bmm_res.matmul`, so check via pure-host `t2pk_would_serve`.
             if (not _trimul_tail.T2PK_ROT or af2 or rows_tail_now() or c_done != 0
                     or int(out.shape[1]) != self._hidden or not lever("trimul_t2pk")
-                    or g_out_fused is None or x_out is None or out.dtype != x_out.dtype
+                    or g_out_fused is None or ops.taping()
                     or not _bmm_res.rot_pays(out.device(), H) or keeps_whole(out, moves(out)[2])):
                 return False
-            t2_stream = (stream32 is not None and not add_to_input and self.p_out_bias is None
-                         and not ops.taping())
+            t2_stream = (stream32 is not None and not add_to_input and self.p_out_bias is None)
+            if t2_stream and stream32 is not x_in:
+                return False
             if not (t2_stream or self._t2_serves(g_out_fused, x_norm_in, H, add_to_input)):
                 return False
-            return (_trimul_tail.t2pk_preflight(
-                out, x_out, self._hidden // 32, int(self.out_p_weight.shape[-1]) // 32,
-                tuple(COMPUTE_GRID_MAIN), g_out_fused, stream32 if t2_stream else x_in,
-                copy=None if (not t2_stream or stream32 is x_in) else x_in,
-                record=False,
-                no_gb=bool(self._t2_zero_ln_b and (not t2_stream or stream32 is x_in)
-                           and _trimul_tail.t2_nogb_enabled(x_in))) is None)
+            out_dt = out.dtype
+            if out_dt == ttnn.bfloat8_b and not self._x8t_out(add_to_input, stream32):
+                return False
+            resid = stream32 if t2_stream else x_in
+            return _trimul_tail.t2pk_would_serve(
+                int(out.shape[0]), H, self._hidden // 32, int(self.out_p_weight.shape[-1]) // 32,
+                tuple(COMPUTE_GRID_MAIN), out_dt, g_out_fused, resid,
+                no_gb=bool(self._t2_zero_ln_b and _trimul_tail.t2_nogb_enabled(x_in)))
         x_cm_rot = False             # x_cm was written page-rotated (`cm_rot`)
         x_pk_rot = False
         pre_split = None
