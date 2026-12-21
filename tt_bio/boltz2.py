@@ -502,6 +502,7 @@ _B2_BH_FAST_KNOBS = (
     ("trimul_tail", "T1_LN_FAST", True),
     ("trimul_tail", "T1_H_OUTER", True),
     ("trimul_tail", "T1_RR", True),
+    ("trimul_tail", "T1_Q_ORDER", 1),
     ("trimul_tail", "T1_PSIG_NOSTALL", True),
     ("trimul_tail", "T2_STAGE_DBL", True),
     ("trimul_tail", "T2_WOVERLAP", True),
