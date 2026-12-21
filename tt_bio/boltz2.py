@@ -150,6 +150,14 @@ LEVERS_FAST = frozenset({"acc_off", "transition_b8", "opm_b8",
 # at samples=5 on WH because 930-964 KB > 900 KB): PASS, dockq +0.0022 [-0.0022, +0.0071], lddt_ca +0.0003
 # [-0.0004, +0.0009], plddt +0.0002 [-0.0003, +0.0008], iptm +0.0014 [-0.0187, +0.0250], docking 24/44 -> 24/44,
 # top-pose median 0.772 A (floor 2.035 A).
+# MEGA + triatt_tail_wh_noc (whx-boltz2-rfd4, 2026-12-21): 9-lever stack (atom_dit_fuse, opm_fused, dit_gres,
+# dit_gres_m2, dit_gres_n3, dit_act_l1_tok, dit_cond_l1_b1, dit_fc12g_b2a_96, pair_trans_pb) passed all 4 Wormhole
+# 44-fold accuracy panels (0 hangs across 176 folds, docking 24/44 both in every panel):
+#   S11 fast:   PASS, dockq -0.0004, lddt_ca -0.0008, plddt +0.0007, iptm -0.0074, top pose 0.956 A (floor 1.339 A)
+#   S11 normal: PASS, dockq -0.0060, lddt_ca -0.0001, plddt +0.0017, iptm -0.0061, top pose 1.312 A (floor 1.578 A)
+#   S512 fast:  PASS, dockq -0.0006, lddt_ca -0.0005, plddt +0.0004, iptm +0.0084, top pose 1.255 A (floor 2.217 A)
+#   S512 norm:  PASS, dockq +0.0078, lddt_ca +0.0006, plddt +0.0016, iptm +0.0167, top pose 1.562 A (floor 1.993 A)
+# cdk2x2_512 traced (AICLK 1000 MHz): MEGA fast 12.706 -> 10.772 s (-1.816 s); bit-exact triatt_tail_wh_noc -0.085 s.
 WH_LEVERS_NORMAL = LEVERS_NORMAL | {"atom_l1", "trimul_bres", "triatt_tail", "triatt_k1", "triatt_ln", "apb_ln",
                                     "adaln_mod", "transition_ws",
                                     "ws_resid", "trimul_sig6", "trimul_t2", "trimul_t1", "triatt_ln_b8",
@@ -161,7 +169,10 @@ WH_LEVERS_NORMAL = LEVERS_NORMAL | {"atom_l1", "trimul_bres", "triatt_tail", "tr
                                     "trimul_skip_ones_mask", "trimul_t1_psig", "trimul_t2_psig", "trimul_t1_hrr",
                                     "trimul_t1_il4", "trimul_t1_il4g", "trimul_t1_wstream", "trimul_t2_wmc",
                                     "atom_mod", "atom_trans_gres", "triatt_sdpa_tail", "triatt_sdpa_f32s",
-                                    "triatt_tail_t_pipe", "triatt_tail_bias", "triatt_head_groups", "dit_fc123g"}
+                                    "triatt_tail_t_pipe", "triatt_tail_bias", "triatt_head_groups", "dit_fc123g",
+                                    "atom_dit_fuse", "opm_fused", "dit_gres", "dit_gres_m2", "dit_gres_n3",
+                                    "dit_act_l1_tok", "dit_cond_l1_b1", "dit_fc12g_b2a_96", "pair_trans_pb",
+                                    "triatt_tail_wh_noc"}
 # atom_kvw + trimul_x8 + pair_x8t on top of that set, graded as a stack (g1wh, spd-m-boltz2-5, 2026-11-20): 44-fold
 # normal grade PASS, top pose median 1.332 A (floor 2.355 A), DockQ -0.0041 [-0.0139, +0.0028], CA-lDDT -0.0001
 # [-0.0006, +0.0004], docking 24 -> 24. Galaxy chip 512 x 1 (AICLK median 1000 MHz), warm pairs past warm0:
@@ -205,7 +216,10 @@ WH_LEVERS_FAST = LEVERS_FAST | {"triatt_ln", "apb_ln", "trimul_sig6", "triatt_k1
                                 "trimul_skip_ones_mask", "trimul_t1_psig", "trimul_t2_psig", "trimul_t1_hrr",
                                 "trimul_t1_il4", "trimul_t1_il4g", "trimul_t1_wstream", "trimul_t2_wmc",
                                 "atom_mod", "atom_trans_gres", "trimul_t1_fgate", "trimul_t1_fgmask",
-                                "trimul_ln_fused", "dit_fc123g"}
+                                "trimul_ln_fused", "dit_fc123g",
+                                "atom_dit_fuse", "opm_fused", "dit_gres", "dit_gres_m2", "dit_gres_n3",
+                                "dit_act_l1_tok", "dit_cond_l1_b1", "dit_fc12g_b2a_96", "pair_trans_pb",
+                                "triatt_tail_wh_noc"}
 # pwa_heads (PairWeightedAveraging's value projection, gate and output projection as two kernels around the stock head
 # contraction, tt_bio/pwa_heads.py) is in both Wormhole sets (spd-m-protenix-9, 2026-11-29, tree f9be1f896). Its sums add
 # one K tile a dest pass, so they do not carry the Wormhole fp32 dest fault, and inside real folds it sits closer to

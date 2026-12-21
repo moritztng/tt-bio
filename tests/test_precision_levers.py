@@ -234,7 +234,10 @@ def test_boltz2_mode_sets_name_only_known_levers():
                  "dit_act_l1", "dit_cond_sh8", "dit_qkvf", "dit_qkvf_h2", "dit_w8", "triatt_sdpa_tail",
                  "triatt_sdpa_f32s", "triatt_tail_t_pipe", "triatt_tail_bias", "triatt_head_groups",
                  "trimul_skip_ones_mask", "trimul_t1_psig", "trimul_t2_psig", "trimul_t1_hrr", "trimul_t1_il4",
-                 "trimul_t1_il4g", "trimul_t1_wstream", "trimul_t2_wmc", "atom_mod", "atom_trans_gres"}
+                 "trimul_t1_il4g", "trimul_t1_wstream", "trimul_t2_wmc", "atom_mod", "atom_trans_gres",
+                 "atom_dit_fuse", "opm_fused", "dit_gres", "dit_gres_m2", "dit_gres_n3",
+                 "dit_act_l1_tok", "dit_cond_l1_b1", "dit_fc12g_b2a_96", "pair_trans_pb",
+                 "triatt_tail_wh_noc"}
     assert B.WH_LEVERS_FAST <= set(T.LEVERS) | T.UNGRADED_LEVERS and B.WH_LEVERS_FAST - B.LEVERS_FAST == wh_common | {
         "opm_b8cfg", "trimul_t1b8", "trimul_t1g8", "trimul_t1_fgate", "trimul_t1_fgmask", "trimul_ln_fused",
         "dit_fc123g"}
@@ -694,8 +697,8 @@ def test_triatt_lofi_sn_lever(monkeypatch):
 
 
 def test_atom_fuse_and_opm_fused_levers(monkeypatch):
-    """`opm_fused`, `atom_dit_fuse`, and `atom_sdpa_frame` are registered levers absent from shared and
-    default Wormhole sets; the graded pair is in Boltz-2's Blackhole normal (and so fast) set while
+    """`opm_fused`, `atom_dit_fuse`, and `atom_sdpa_frame` are registered levers absent from shared sets;
+    the graded pair is in Boltz-2's Blackhole and Wormhole normal (and so fast) sets while
     `atom_sdpa_frame` stays opt-in. `opm_fused` picks the Wormhole L1 budget on WH and rejects non-tile-aligned sizes."""
     from tt_bio import boltz2, opm_fused as OF
 
@@ -703,7 +706,8 @@ def test_atom_fuse_and_opm_fused_levers(monkeypatch):
     assert new_levers <= frozenset(T.LEVERS)
     assert new_levers <= T.UNGRADED_LEVERS
     assert not new_levers & (T.NORMAL_LEVERS | T.FAST_LEVERS)
-    assert not new_levers & (boltz2.WH_LEVERS_NORMAL | boltz2.WH_LEVERS_FAST)
+    assert new_levers & boltz2.WH_LEVERS_NORMAL == {"opm_fused", "atom_dit_fuse"}
+    assert "atom_sdpa_frame" not in boltz2.WH_LEVERS_FAST
     assert new_levers & boltz2.BH_LEVERS_NORMAL == {"opm_fused", "atom_dit_fuse"}
     assert "atom_sdpa_frame" not in boltz2.BH_LEVERS_FAST
 
