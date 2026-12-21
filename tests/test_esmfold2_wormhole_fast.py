@@ -109,6 +109,11 @@ def test_mode_sets_per_arch(monkeypatch, wormhole):
                         "trimul_sig_lut2")
     assert all(n in fast_set for n in shared_fast_only)
     assert all(n not in normal_set for n in shared_fast_only)
+    # WH --fast wave 13+15 additions (off WH normal; ws_ln_resid/ws_ln_t1l1/trimul_t2_wmc also on BH --fast).
+    if wormhole:
+        assert all(n in fast_set and n not in normal_set for n in ("ws_ln_resid", "ws_ln_t1l1", "t2_sbw4", "trimul_t2_wmc"))
+    else:
+        assert "t2_sbw4" not in fast_set and "t2_sbw4" not in normal_set
     # trimul_t2m lost to plain T2 once trimul_bres fed the tail (wtm) and rides no set.
     assert all("trimul_t2m" not in rt.fold_levers(f).split("+") for f in (False, True))
     # trimul_bres is bit-exact in ESMFold2 folds on both archs and rides every set.
@@ -116,20 +121,23 @@ def test_mode_sets_per_arch(monkeypatch, wormhole):
 
 
 def test_wh_fast_knob_scope_saves_and_restores(monkeypatch):
-    from tt_bio import esmfold2_runtime as rt, trimul_tail
+    from tt_bio import esmfold2_runtime as rt, pair_swiglu_ws, trimul_tail
     monkeypatch.delenv("TT_BIO_LEVERS", raising=False)
     monkeypatch.setattr(rt, "is_wormhole", lambda: True)
     orig_nb = trimul_tail.T1_NB
     orig_lnf = trimul_tail.T1_LN_FUSED
     orig_inj = rt.EF2_INJECT_FUSE
+    orig_ws_lnf = pair_swiglu_ws.WS_LN_FAST
     with rt.fold_scope(True):
         assert trimul_tail.T1_NB == {(12, 16, 12): 8, (8, 16, 8): 4}
         assert trimul_tail.T1_LN_FUSED == 1
         assert trimul_tail.T2_LN_FUSED == 3
         assert rt.EF2_INJECT_FUSE is True
+        assert pair_swiglu_ws.WS_LN_FAST is True
     assert trimul_tail.T1_NB == orig_nb
     assert trimul_tail.T1_LN_FUSED == orig_lnf
     assert rt.EF2_INJECT_FUSE is orig_inj
+    assert pair_swiglu_ws.WS_LN_FAST is orig_ws_lnf
     # Normal mode and explicit full TT_BIO_LEVERS override do not apply _WH_FAST_KNOBS.
     with rt.fold_scope(False):
         assert trimul_tail.T1_LN_FUSED == orig_lnf

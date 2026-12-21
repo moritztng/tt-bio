@@ -473,11 +473,10 @@ MOL1_DIT_BH = frozenset({"dit_shoist", "atom_mm16", "adaln_mod"})
 # CA-lDDT -0.0004 [-0.0024, +0.0014], TM +0.0029, LRMSD -0.8140, pLDDT +0.0013, ipTM +0.0110, docking 32 -> 32/44,
 # same-seed top pose 0.553 A vs 1.187 A A/A floor and 0.60 A bar (reproducible subset 2/11: 0.205 A, max 0.596 A).
 # Full-fold normal ABBA (.33, 160 W, AICLK 1325-1350 MHz): 9TH6_512 55.242 -> 52.528 s (1.0517x, +2.714 s),
-# 28VJ_512 49.320 -> 48.024 s (1.0270x, +1.296 s). opm_prologue also passed its standalone --fast grade and is armed
-# on --fast; opm_fused_chunked stays off --fast via MOL1_BH_FAST_UNGRADED, and Boltz-2's resident opm_fused remains
-# untouched.
+# 28VJ_512 49.320 -> 48.024 s (1.0270x, +1.296 s). Both opm_prologue and opm_fused_chunked also passed their
+# two-set --fast grades and are armed on --fast; Boltz-2's resident opm_fused remains untouched.
 # Evidence: state/bxf/MOL1.md, state/bxf/VERDICT-mol1.md, state/bxf/OPMPROLOGUE.md, state/bxf/OPMGRADE.md,
-# state/bxf/OPMGRADE-FAST.md.
+# state/bxf/OPMGRADE-FAST.md, state/bxf/MOL1-FAST-OPM.md.
 MOL1_BH_L3 = frozenset({
     "triatt_sdpa_tail", "triatt_tail_zt", "triatt_pack_grid", "triatt_tail_t_pipe", "pair_x8t", "ws_lut2",
     "ws_hsplit", "ws_ln", "ws_ln_resid", "pair_ln", "pair_ln_hm", "apb_qkvg", "apb_sdpa", "apb_qkvf", "apb_cat",
@@ -504,8 +503,15 @@ MOL1_BH_L3_DROP = frozenset({"trimul_t2cm"})
 # S512 PASS (AICLK 1193-1350 med 1337 MHz; DockQ +0.0027 [-0.0056, +0.0123], CA-lDDT +0.0012, TM +0.0003,
 # pLDDT +0.0007, ipTM -0.0006, docking 31/44 vs 31/44, pose 0.673 A vs 1.483 A A/A floor, 0/11 above own A/A,
 # most reproducible <=1.2 A 3/11 0.188 A). Evidence: state/bxf/OPMGRADE-FAST.md.
-# opm_fused_chunked joined MOL1_BH_L3 after the --fast grade of that stack folded and stays off --fast until graded.
-MOL1_BH_FAST_UNGRADED = frozenset({"opm_fused_chunked"})
+# opm_fused_chunked left this set on 2026-12-20 after passing its two-set --fast grade on Galaxy .33
+# (ttnn 0.68.0, _ttnn.so md5 1038d032, kernel_ierisc.ld:88 24*1024; 44 paired folds/set, seed 101 + 3 warm, 160 W):
+# S11 PASS (AICLK 1225-1350 med 1350 MHz; DockQ -0.0079 [-0.0175, +0.0001], CA-lDDT +0.0001, TM -0.0050,
+# pLDDT -0.0004, ipTM -0.0068, docking 32/44 vs 32/44, pose 0.627 A vs 0.898 A A/A floor, 1/11 above own A/A,
+# reproducible 2/11 0.145 A max 0.522 A);
+# S512 PASS (AICLK 1250-1350 med 1343 MHz; DockQ +0.0228 [+0.0011, +0.0538], CA-lDDT +0.0015, TM +0.0110,
+# pLDDT -0.0002, ipTM +0.0113, docking 32/44 vs 31/44, pose 0.727 A vs 1.681 A A/A floor, 1/11 above own A/A,
+# most reproducible <=1.2 A 3/11 0.156 A max 0.974 A). Evidence: state/bxf/MOL1-FAST-OPM.md.
+MOL1_BH_FAST_UNGRADED = frozenset()
 MOL1_BH = MOL1_T1 | MOL1_DIT_BH | T1_PSIG | {"trimul_t2", "trimul_t2w", "trimul_bres", "trunk_hifi2",
                                             "ws_l1dest", "edm_device", "atom_l1", "inproj_split", "trimul_t2cm",
                                             "dit_qkvf", "trimul_t1split", "dit_qbox", "dit_mask_chain"}
@@ -585,7 +591,17 @@ MOL1_WH = MOL1_T1 | DIT_MM_WH | TRIATT_Q10_WH | X8_WH | BRES_NORMAL | T1_PSIG | 
 # seed 103 off its interface on Wormhole, and ws_ln, trimul_sig6 and dit_mod16 bought nothing on Wormhole, so Mol-1
 # takes none of it. Times and the accuracy grade: state/mol1/evidence/fast/ROOT.md and state/pvd-wh-mol1.md.
 MOL1_WH_FAST = MOL1_BH_512 | GIN_W8_FAST | OPM_B8CFG_FAST | MOL1_WH_T2_FAST
-MOL1_BH_FAST = FAST_LEVERS
+# Blackhole --fast adds the shared trunk pack graded on Galaxy .33 (ttnn 0.68.0, _ttnn.so md5 1038d032,
+# kernel_ierisc.ld:88 24*1024; 44 paired folds/set, seed 101 + 3 warm, 160 W):
+# S11 PASS (DockQ -0.0060 [-0.0134, +0.0008], CA-lDDT -0.0005, TM -0.0038, pLDDT +0.0004, worst -0.002,
+# docking 32/44 vs 32/44, reproducible subset 2/11 median 0.202 A vs 0.60 A bar);
+# S512 PASS (DockQ +0.0257 [+0.0015, +0.0629], CA-lDDT +0.0010, TM +0.0071, pLDDT -0.0005, worst -0.017,
+# docking 32/44 vs 31/44, most-reproducible <=1.2 A 3/11 median 0.226 A).
+# trimul_t1_wstream stays --fast-only (failed S512 normal on TM CI [-0.0176, -0.0014]).
+# Evidence: state/bxf/MOL1-TRUNK-PACK.md.
+MOL1_BH_FAST = FAST_LEVERS | frozenset({
+    "trimul_t1_wstream", "ws_hsplit_wmc", "triatt_tail_pg", "triatt_stream",
+    "ws_lofi", "trimul_t1_lofi", "trimul_bres_lofi", "trimul_t2_lofi"})
 from .eltwise_fusion import scale_add, norm_residual, gated_add
 
 
