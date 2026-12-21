@@ -23,7 +23,7 @@ cat > "$TMP" <<EOF
 [ -f ~/japanfold/env.sh ] && . ~/japanfold/env.sh > /dev/null 2>&1
 R=\$HOME/rfn/$ROW
 T=\$R/trees/t$SHA
-[ -f "\$R/out/verify/ALL_DONE" ] && exit 0
+[ -f "\$R/out/verify_stack64/ALL_DONE" ] && exit 0
 TREE=\$T CHIP=\$CHIP bash "\$T/perf/rfd4/wh_t1_or_v2_promote/run_pool.sh"
 EOF
 chmod +x "$TMP"

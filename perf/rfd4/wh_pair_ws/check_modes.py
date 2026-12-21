@@ -39,13 +39,13 @@ def main() -> int:
         assert "trimul_bres_bh_dram" not in TR.WH_NORMAL_LEVERS
         assert "trimul_bres_bh_dram" not in TR.WH_FAST_LEVERS
         assert "trimul_bres_bh_dram" in TR.TRAIN_DROPS
-        for name in ("t2_ln_nogb", "t2_retile_batch", "t2_sbw4"):
+        for name in ("t2_ln_nogb", "t2_retile_batch", "t2_sbw4", "t2_sig_lut2"):
             assert name in TR.WH_NORMAL_LEVERS
             assert name in TR.WH_FAST_LEVERS
             assert name not in TR.NORMAL_LEVERS
             assert name not in TR.FAST_LEVERS
             assert name in TR.TRAIN_DROPS
-        for name in ("t2_retile_batch", "t2_sbw4", "t2_lofi"):
+        for name in ("t2_retile_batch", "t2_sbw4", "t2_sig_lut2", "t2_lofi"):
             assert name not in TR.BH_NORMAL_LEVERS
             assert name not in TR.BH_FAST_LEVERS
         for name in ("t2_ln_nogb", "t2_pk_mb4", "t2_rt_alias", "t2_pk_in1"):
@@ -73,8 +73,8 @@ def main() -> int:
     finally:
         T.is_wormhole = orig_wh
         T._FAST_MODE = orig_fast
-    assert len(TR.WH_NORMAL_LEVERS) == 63, len(TR.WH_NORMAL_LEVERS)
-    assert len(TR.WH_FAST_LEVERS) == 63, len(TR.WH_FAST_LEVERS)
+    assert len(TR.WH_NORMAL_LEVERS) == 64, len(TR.WH_NORMAL_LEVERS)
+    assert len(TR.WH_FAST_LEVERS) == 64, len(TR.WH_FAST_LEVERS)
     assert len(TR.BH_NORMAL_LEVERS) == 62, len(TR.BH_NORMAL_LEVERS)
     assert len(TR.BH_FAST_LEVERS) == 62, len(TR.BH_FAST_LEVERS)
     print(json.dumps({
