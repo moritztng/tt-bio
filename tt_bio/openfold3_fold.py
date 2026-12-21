@@ -1350,7 +1350,13 @@ class OpenFold3(Module):
                              ttnn.from_torch(tr_all[i].contiguous(), layout=ttnn.TILE_LAYOUT, dtype=f32_),
                              ttnn.from_torch(nz_all[i].contiguous(), layout=ttnn.ROW_MAJOR_LAYOUT, dtype=nz_dt_))
                             for i in range(T_)]
-                rls_ = [(xl_all[k, :n_atoms_pre[k]], None, None, None, t_l_pre, c_tau_l_pre) for k in range(B)]
+                rt_raw_ = rt_all.transpose(-1, -2).contiguous()
+                nz_flat_ = nz_all.view(T_, B, NP, 3)
+                rls_ = [(xl_all[k, :n_atoms_pre[k]],
+                         rt_raw_[:, k],
+                         tr_all[:, k, 0],
+                         nz_flat_[:, k, :n_atoms_pre[k]],
+                         t_l_pre, c_tau_l_pre) for k in range(B)]
                 return rls_, pre_smp_
         else:
             def _build_pre_smp():
