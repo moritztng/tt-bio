@@ -2192,10 +2192,17 @@ WH_T2_LEVERS = frozenset({"t2_ln_nogb", "t2_retile_batch", "t2_sbw4", "t2_sig_lu
 #: `T1_OR_WH_V2=True` (`r1_pj1_ov1_pd0_zo1`) cuts `336 b4` alternating ABBA `12.0239 -> 11.7613 s/d` (-0.2626 s/d,
 #: 1.0223x, AICLK 1000 MHz), n=32 binder grade PASS whole + chain B. Stays in `TRAIN_DROPS` and `UNGRADED_LEVERS`.
 WH_T1_OR_LEVERS = frozenset({"trimul_t1_or"})
+#: Wormhole `tri_in` LUT2Z promotion (rfn-wh-t1-lut2z-triin-promote, D-rfn-369, state/rfn/WH-T1-LUT2Z-TRIIN.md):
+#: `t1_lut2z_ns` enables pipelined `_gate_lut2z_rows_`, `sigpoly=4`, `nostall=True`, and `fgd=3` on WH `tri_in`
+#: (`not use_or`, `stats is None`, `bfp8`, `wpair + pair4` within the 0.85 L1 gate). `336 b4` 3-pair alternating ABBA:
+#: `design_s -0.1177 s/d` (`1.0103x`, wall `-0.1365 s/d`, `AICLK 1000 MHz`), `n=32` binder grade PASS whole + chain B.
+#: Stays in `TRAIN_DROPS` and `UNGRADED_LEVERS` and off Blackhole / arch-neutral sets.
+WH_T1_LUT2Z_LEVERS = frozenset({"t1_lut2z_ns"})
 WH_NORMAL_LEVERS = (NORMAL_LEVERS | {"trimul_t1_stats", "trimul_t1_fgmask", "trimul_t2_psig", "trimul_t1b8_near",
                                      "pair_block_lofi", "pair_block_lofi_h2", "trimul_t2pk", "trimul_ln_fused",
                                      "mask_at_mix_z8", "rfd4_pair_init", "trimul_bres_wh_dram"}
-                    | WH_TOKEN_LEVERS | WH_T1_LEVERS | WH_TOKBLOCK_LEVERS | WH_T2_LEVERS | WH_T1_OR_LEVERS)
+                    | WH_TOKEN_LEVERS | WH_T1_LEVERS | WH_TOKBLOCK_LEVERS | WH_T2_LEVERS | WH_T1_OR_LEVERS
+                    | WH_T1_LUT2Z_LEVERS)
 WH_FAST_LEVERS = WH_NORMAL_LEVERS
 
 
@@ -2210,7 +2217,7 @@ RECYCLE_SERVE = ""
 TRAIN_DROPS = frozenset({"dit_sigf32", "pair_bf16z", "tok_recycle_mm", "tok_w8", "transition_b8",
                          "pair_block_fast", "pair_block_lofi", "pair_block_lofi_h2",
                          "trimul_t1_lofi", "t1_ln_nogb", "trimul_t1_xn8",
-                         "trimul_t1_wpair", "trimul_t1_gwrp4", "trimul_t1_or", "trimul_bres_bh_dram", "trimul_bres_wh_dram", "rfd4_pair_init",
+                         "trimul_t1_wpair", "trimul_t1_gwrp4", "trimul_t1_or", "t1_lut2z_ns", "trimul_bres_bh_dram", "trimul_bres_wh_dram", "rfd4_pair_init",
                          "trimul_t2pk", "trimul_t2_psig", "trimul_ln_fused", "trimul_t1b8_near",
                          "t2_ln_nogb", "t2_lofi", "t2_retile_batch", "t2_sbw4", "t2_pk_mb4", "t2_rt_alias", "t2_pk_in1", "t2_pk_in2", "t2_z8_fpu", "t2_pk_all", "t2_sig_lut2",
                          "tok_rms_adaln_packed", "tok_min_mm_f16", "tok_mm2d",
