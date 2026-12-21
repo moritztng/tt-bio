@@ -5,6 +5,8 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
 
 ## [Unreleased]
 
+## [0.62.0] - 2026-12-21
+
 ### Added
 - **An opt-in wider matmul block for RFD4's token track on Wormhole** (`TT_BIO_LEVERS=+tok_mm_wide`, off by
   default). The combined q/k/v/gate projection and the first feed-forward matmul read their rows and columns
