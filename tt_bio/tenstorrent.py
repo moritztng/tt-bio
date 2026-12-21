@@ -18173,10 +18173,12 @@ class PairformerLayer(Module):
             _layer_tap("tmul_out", z)
             z = self.triangle_multiplication_end(z, mask, add_to_input=True)
             _layer_tap("tmul_in", z)
+            _skip_z8_cast = False
             if self.triangle_attention_start is not None:
                 zt = []   # z^T from the starting tail to the ending block (`triatt_tail_zt`), else unused
                 z = self.triangle_attention_start(z, attn_mask_start, add_to_input=True, zt=zt)
                 _layer_tap("tatt_start", z)
+                _skip_z8_cast = False
                 if z.dtype == ttnn.bfloat8_b and not (_triatt_ln.TR_B8 and _triatt_sdpa_tail.OUT_T_B8):
                     if zt and len(zt) > 1 and zt[1] == "zt_only" and zt[0].dtype == ttnn.bfloat16:
                         z16 = ttnn.allocate_tensor_on_device(
@@ -18186,8 +18188,17 @@ class PairformerLayer(Module):
                         z16 = ttnn.typecast(z, ttnn.bfloat16)
                     ttnn.deallocate(z)
                     z16 = self.triangle_attention_end(z16, attn_mask_end, add_to_input=True, zt=zt)
-                    z = ttnn.typecast(z16, ttnn.bfloat8_b)
-                    ttnn.deallocate(z16)
+                    _skip_z8_cast = bool(
+                        getattr(_pair_trans_pb, "OUT_Z8", False)
+                        and getattr(_pair_trans_pb, "HM_Z8", False)
+                        and self.transform_s and self.s_on_host is None and not self.s_fp32
+                        and self.attention_pair_bias.compute_pair_bias
+                        and lever("pair_trans_pb") and not is_wormhole())
+                    if _skip_z8_cast:
+                        z = z16
+                    else:
+                        z = ttnn.typecast(z16, ttnn.bfloat8_b)
+                        ttnn.deallocate(z16)
                 else:
                     z = self.triangle_attention_end(z, attn_mask_end, add_to_input=True, zt=zt)
                 _layer_tap("tatt_end", z)
@@ -18205,8 +18216,14 @@ class PairformerLayer(Module):
                                           1.5, _DIT_L1_RESERVE))
                     ptpb_out = self.transition_z.pair_trans_pb(z, pb=pb_w, add_to_input=True, pb_l1=pb_l1)
                     if ptpb_out is not None:
+                        if ptpb_out[0] is not z:
+                            ttnn.deallocate(z)
                         z, z_pb = ptpb_out
             if z_pb is None:
+                if _skip_z8_cast and z.dtype == ttnn.bfloat16:
+                    z8 = ttnn.typecast(z, ttnn.bfloat8_b)
+                    ttnn.deallocate(z)
+                    z = z8
                 z = self.transition_z(
                     z, memory_config=_residual_update_memory_config(z.shape, z.dtype)
                     if _RESIDUAL_L1 else None, add_to_input=True)
