@@ -75,6 +75,57 @@ def window_starts(w_pt: torch.Tensor):
     return buf, k_span
 
 
+def pack_windows(w_pt: torch.Tensor, starts_buf: torch.Tensor, k_span: int) -> torch.Tensor:
+    """Slice each `(b, m)` row of dense `[B, M, K]` `w_pt` to its contiguous `[k0 : k0 + k_span]` tile window,
+    returning compact `[B, M, k_span * TILE]`. 100% mathematically exact (all entries outside the window are 0)."""
+    B, M, K = (int(d) for d in w_pt.shape)
+    Mt, Kt = M // TILE, K // TILE
+    ks = starts_buf[0, :B * Mt].long().view(B, Mt)  # [B, Mt]
+    offs = torch.arange(k_span, dtype=torch.int64).view(1, 1, k_span)
+    idx = (ks.unsqueeze(-1) + offs).clamp(0, Kt - 1)  # [B, Mt, k_span]
+    # [B, Mt, 32, Kt, 32] -> [B, Mt, Kt, 32, 32]
+    wt = w_pt.view(B, Mt, TILE, Kt, TILE).permute(0, 1, 3, 2, 4).contiguous()
+    idx_e = idx.unsqueeze(-1).unsqueeze(-1).expand(B, Mt, k_span, TILE, TILE)
+    wc = torch.gather(wt, 2, idx_e)  # [B, Mt, k_span, 32, 32]
+    return wc.permute(0, 1, 3, 2, 4).contiguous().view(B, M, k_span * TILE)
+
+
+def window_starts_from_tok_idx(tok_idx: torch.Tensor, ref_mask: torch.Tensor, num_tokens: int, num_atoms: int | None = None):
+    """O(B * Na) equivalent of `window_starts(scatter_m)` computed directly from token indices and mask."""
+    if tok_idx.ndim != 2 or ref_mask.ndim != 2 or tok_idx.shape != ref_mask.shape:
+        raise ValueError(f"expected matching [B, Na] tensors, got {tuple(tok_idx.shape)} and {tuple(ref_mask.shape)}")
+    B, Na = (int(d) for d in tok_idx.shape)
+    L = int(num_tokens)
+    if num_atoms is not None and int(num_atoms) != Na:
+        raise ValueError(f"num_atoms={num_atoms} does not match tok_idx.shape[1]={Na}")
+    if L == 0 or Na == 0 or L % TILE or Na % TILE:
+        return None, 0
+    Mt, Kt = L // TILE, Na // TILE
+    ti = tok_idx.to(torch.int64)
+    valid = (ref_mask != 0) & (ti >= 0) & (ti < L)
+    k_lo = torch.full((B * Mt,), Kt, dtype=torch.int64, device=ti.device)
+    k_hi = torch.zeros((B * Mt,), dtype=torch.int64, device=ti.device)
+    has_nz = torch.zeros((B * Mt,), dtype=torch.bool, device=ti.device)
+    if bool(valid.any().item()):
+        b_idx = torch.arange(B, dtype=torch.int64, device=ti.device).unsqueeze(1).expand(B, Na)
+        kt_idx = (torch.arange(Na, dtype=torch.int64, device=ti.device) // TILE).unsqueeze(0).expand(B, Na)
+        rows = (b_idx * Mt + (ti // TILE))[valid]
+        kts = kt_idx[valid]
+        k_lo.scatter_reduce_(0, rows, kts, reduce="amin", include_self=True)
+        k_hi.scatter_reduce_(0, rows, kts + 1, reduce="amax", include_self=True)
+        has_nz[rows] = True
+    spans = torch.where(has_nz, k_hi - k_lo, torch.zeros_like(k_lo))
+    k_span = int(spans.max().item()) if spans.numel() else 0
+    k_span = max(K_CHUNK, -(-k_span // K_CHUNK) * K_CHUNK)
+    if k_span >= Kt:
+        return None, 0
+    k_start = torch.where(has_nz, torch.clamp(k_lo, max=Kt - k_span), torch.zeros_like(k_lo))
+    pad_len = ((B * Mt + 7) // 8) * 8
+    buf = torch.zeros((1, pad_len), dtype=torch.int32, device=ti.device)
+    buf[0, :B * Mt] = k_start.to(torch.int32)
+    return buf, k_span
+
+
 def build_window_meta(w_pt: torch.Tensor, dev):
     """`window_starts` plus the device upload: `(starts_tt, k_span)`, `starts_tt` a `[1, L]` uint32 ROW_MAJOR
     DRAM tensor. `(None, 0)` when `window_starts` finds nothing to save."""
@@ -119,13 +170,13 @@ def _cb_raw(idx: int, core_grid, page_bytes: int):
     return ttnn.CBDescriptor(total_size=page_bytes, core_ranges=core_grid, format_descriptors=[fmt])
 
 
-def _build(dev, B: int, W_B: int, Mt: int, Kt: int, Nt: int, nb: int, w, x, starts, out, ckc):
+def _build(dev, B: int, W_B: int, Mt: int, Kt: int, Nt: int, nb: int, compact_w: int, w, x, starts, out, ckc):
     num_units = B * Mt * (Nt // nb)
     core_grid, genq_ct, rd_rt, cp_rt, wr_rt = _assign_units(dev, num_units)
     acc = lambda t: list(ttnn.TensorAccessorArgs(t).get_compile_time_args())  # noqa: E731
     src = ttnn.KernelDescriptor.SourceType.FILE_PATH
 
-    rd_ct = [Mt, Kt, Nt, nb, W_B] + acc(w) + acc(x) + acc(starts) + genq_ct
+    rd_ct = [Mt, Kt, Nt, nb, W_B] + acc(w) + acc(x) + acc(starts) + genq_ct + [compact_w]
     wr_ct = [Nt, nb] + acc(out) + genq_ct
     cp_ct = [nb] + genq_ct
 
@@ -174,12 +225,17 @@ def sparse_bmm(w: ttnn.Tensor, x: ttnn.Tensor, starts: ttnn.Tensor, k_span: int,
             or w.memory_config().memory_layout != ttnn.TensorMemoryLayout.INTERLEAVED
             or x.memory_config().memory_layout != ttnn.TensorMemoryLayout.INTERLEAVED
             or len(w.shape) != 3 or len(x.shape) != 3
-            or int(w.shape[0]) not in (1, int(x.shape[0])) or int(w.shape[2]) != int(x.shape[1])):
+            or int(w.shape[0]) not in (1, int(x.shape[0]))):
         STATS[1] += 1
         return None
-    W_B, M, K = (int(d) for d in w.shape)
-    B, _, N = (int(d) for d in x.shape)
-    if M % TILE or K % TILE or N % TILE or k_span <= 0 or k_span % K_CHUNK or k_span > K // TILE:
+    W_B, M, Kw = (int(d) for d in w.shape)
+    B, K, N = (int(d) for d in x.shape)
+    if (M % TILE or K % TILE or Kw % TILE or N % TILE
+            or k_span <= 0 or k_span % K_CHUNK or k_span > K // TILE):
+        STATS[1] += 1
+        return None
+    compact_w = 1 if (Kw == k_span * TILE and Kw != K) else 0
+    if not compact_w and Kw != K:
         STATS[1] += 1
         return None
     Mt, Kt, Nt = M // TILE, K // TILE, N // TILE
@@ -187,12 +243,12 @@ def sparse_bmm(w: ttnn.Tensor, x: ttnn.Tensor, starts: ttnn.Tensor, k_span: int,
     dev = w.device()
     out = ttnn.allocate_tensor_on_device(ttnn.Shape([B, M, N]), ttnn.bfloat16, ttnn.TILE_LAYOUT, dev, memory_config)
     fid = getattr(compute_kernel_config, "math_fidelity", ttnn.MathFidelity.HiFi4)
-    key = (_dev_key(dev), B, W_B, Mt, Kt, Nt, nb, int(starts.shape[-1]), fid, genq.compact(),
+    key = (_dev_key(dev), B, W_B, Mt, Kt, Nt, nb, compact_w, int(starts.shape[-1]), fid, genq.compact(),
            w.memory_config().buffer_type, x.memory_config().buffer_type,
            starts.memory_config().buffer_type, memory_config.buffer_type)
     entry = _CACHE.get(key)
     if entry is None:
-        entry = _CACHE[key] = _build(dev, B, W_B, Mt, Kt, Nt, nb, w, x, starts, out, compute_kernel_config)
+        entry = _CACHE[key] = _build(dev, B, W_B, Mt, Kt, Nt, nb, compact_w, w, x, starts, out, compute_kernel_config)
     cr_rd = [w.buffer_address(), x.buffer_address(), starts.buffer_address(), int(k_span)]
     cr_wr = [out.buffer_address()]
     cr_cp = [int(k_span)]

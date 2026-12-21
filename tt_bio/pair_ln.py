@@ -38,9 +38,34 @@ LN_QFID = None      # None -> LN_FIDELITY
 LN_CFID = None      # None -> LN_FIDELITY
 LN_GFID = None      # None -> LN_FIDELITY
 ABL = 0             # bench-only ablation: 1=skip compute body, 2=skip reader x DRAM reads
+import os as _os
+HM_FOLD = _os.environ.get("TT_BIO_PAIR_LN_FOLD", "0") == "1"     # fold gamma/beta into w_g/b_w for HM&&NW==1
 
 _CACHE: dict = {}
+_FOLD_CACHE: dict = {}
 STATS = [0, 0, 0]   # (pair_ln served, pair_ln_proj_hm served, declined)
+
+
+def _folded_wb(gamma, beta, w, kt: int, h: int):
+    dev = w.device()
+    key = (dev.id(), gamma.buffer_address(), beta.buffer_address(), w.buffer_address(), kt, h)
+    pair = _FOLD_CACHE.get(key)
+    if pair is not None:
+        return pair
+    import torch
+    k = kt * TILE
+    g_t = ttnn.to_torch(gamma).float().reshape(-1)[:k]
+    b_t = ttnn.to_torch(beta).float().reshape(-1)[:k]
+    w_t = ttnn.to_torch(w).float().reshape(k, h)
+    wg = (g_t[:, None] * w_t).contiguous()
+    bw_pad = torch.zeros(1, k, dtype=torch.float32)
+    bw_pad[0, :h] = b_t @ w_t
+    wg_d = ttnn.from_torch(wg, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev,
+                          memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    bw_d = ttnn.from_torch(bw_pad, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev,
+                          memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    _FOLD_CACHE[key] = (wg_d, bw_d)
+    return wg_d, bw_d
 
 
 def _cb(idx, core_grid, tiles, dtype=ttnn.bfloat16):
@@ -107,7 +132,7 @@ def _cb_bytes(kt: int, nw: int, mb: int, hm: int, rb: int, wb: int) -> int:
 def _check_common(x, gamma, beta, max_kt=8) -> bool:
     if ops.taping():
         return False
-    if x.dtype != ttnn.bfloat16 or x.layout != ttnn.TILE_LAYOUT:
+    if x.dtype not in (ttnn.bfloat16, ttnn.bfloat8_b) or x.layout != ttnn.TILE_LAYOUT:
         return False
     if gamma.dtype != ttnn.bfloat16 or gamma.layout != ttnn.TILE_LAYOUT:
         return False
@@ -134,7 +159,7 @@ def _hm_step(out, hm: int, m: int) -> int:
     return req if (req > 0 and m % req == 0) else 16
 
 
-def _build(x, w, gamma, beta, out, grid, ckc, eps, kt, nw, mt, hm, mb, bblk, rb, wb, r_pace, mcast, u_stride):
+def _build(x, w, gamma, beta, out, grid, ckc, eps, kt, nw, mt, hm, mb, bblk, rb, wb, r_pace, mcast, u_stride, hm_fold=False):
     m = 1
     for d in list(x.padded_shape)[:-1]:
         m *= int(d)
@@ -201,7 +226,7 @@ def _build(x, w, gamma, beta, out, grid, ckc, eps, kt, nw, mt, hm, mb, bblk, rb,
             ("LN_QFID", f"MathFidelity::{LN_QFID or LN_FIDELITY}"),
             ("LN_CFID", f"MathFidelity::{LN_CFID or LN_FIDELITY}"),
             ("LN_GFID", f"MathFidelity::{LN_GFID or LN_FIDELITY}"),
-        ] + ([("HM", "1")] if hm else []) + ([("ABL", str(ABL))] if ABL else []),
+        ] + ([("HM", "1")] if hm else []) + ([("HM_FOLD", "1")] if hm_fold else []) + ([("ABL", str(ABL))] if ABL else []),
         runtime_args=cp,
         config=ttnn.ComputeConfigDescriptor(
             math_fidelity=fid,
@@ -213,7 +238,7 @@ def _build(x, w, gamma, beta, out, grid, ckc, eps, kt, nw, mt, hm, mb, bblk, rb,
 
     cbs = [
         _cb(2, core_grid, max(2 * wb, mb + wb) * out_tiles),
-        _cb(7, core_grid, max(2 * rb, mb + rb) * kt),
+        _cb(7, core_grid, max(2 * rb, mb + rb) * kt, x.dtype),
         _cb(8, core_grid, kt),
         _cb(9, core_grid, kt),
         _cb(10, core_grid, 1),
@@ -239,6 +264,9 @@ def _launch(x, w, gamma, beta, out, grid, ckc, eps, kt, nw, mt, hm):
     r_pace = int(R_PACE)
     mcast = bool(W_MCAST) and grid[0] * grid[1] > 1
     u_stride = _u_stride(2 * mt * mt, int(HM_U_STRIDE)) if hm else 1
+    hm_fold = bool(hm and nw == 1 and HM_FOLD)
+    if hm_fold:
+        w, beta = _folded_wb(gamma, beta, w, kt, hm)
     dev = x.device()
     if _cb_bytes(kt, nw, mb, hm, rb, wb) > _lcf(dev):
         STATS[2] += 1
@@ -250,7 +278,8 @@ def _launch(x, w, gamma, beta, out, grid, ckc, eps, kt, nw, mt, hm):
         str(out.memory_config().buffer_type),
         tuple(int(d) for d in x.padded_shape),
         tuple(int(d) for d in out.padded_shape),
-        kt, nw, mt, hm, tuple(grid),
+        x.dtype,
+        kt, nw, mt, hm, hm_fold, tuple(grid),
         tuple(str(a) for a in ckc),
         float(eps), mb, bblk, rb, wb, r_pace, mcast, STAGGER, HM_SPLIT, u_stride,
         LN_FIDELITY, LN_RFID, LN_QFID, LN_CFID, LN_GFID, ABL,
@@ -259,7 +288,7 @@ def _launch(x, w, gamma, beta, out, grid, ckc, eps, kt, nw, mt, hm):
     if entry is None:
         entry = _CACHE[key] = _build(
             x, w, gamma, beta, out, grid, ckc, eps, kt, nw, mt, hm,
-            mb, bblk, rb, wb, r_pace, mcast, u_stride,
+            mb, bblk, rb, wb, r_pace, mcast, u_stride, hm_fold=hm_fold,
         )
     reader, writer, _ = entry["kernels"]
     w_tok = w if w is not None else gamma

@@ -713,8 +713,16 @@ class _MMLin:
             return ck
         fid = ck.math_fidelity
         hifi2 = self.MM_BFP8_HIFI2 if _ESMC_MM_BFP8_HIFI2 is None else _ESMC_MM_BFP8_HIFI2
-        if (hifi2 and w.dtype == ttnn.bfloat8_b and not getattr(self, "lm_large", False)
-                and fid in (ttnn.MathFidelity.HiFi3, ttnn.MathFidelity.HiFi4)):
+        lm6_fid = os.environ.get("TT_BIO_ESMC_6B_BFP8_FID", "").strip().lower()
+        if w.dtype == ttnn.bfloat8_b and getattr(self, "lm_large", False):
+            if lm6_fid in ("hifi2", "lofi"):
+                fid = ttnn.MathFidelity.LoFi if lm6_fid == "lofi" else ttnn.MathFidelity.HiFi2
+            else:
+                from tt_bio import tenstorrent
+                if not tenstorrent.is_wormhole() and tenstorrent.lever("ef2_lm6_lofi"):
+                    fid = ttnn.MathFidelity.LoFi
+        elif (hifi2 and w.dtype == ttnn.bfloat8_b and not getattr(self, "lm_large", False)
+              and fid in (ttnn.MathFidelity.HiFi3, ttnn.MathFidelity.HiFi4)):
             fid = ttnn.MathFidelity.HiFi2
         if getattr(self, "_mm_ck_bf16", None) is None or self._mm_ck_bf16.math_fidelity != fid:
             self._mm_ck_bf16 = type(ck)(math_fidelity=fid, math_approx_mode=ck.math_approx_mode,
@@ -1728,7 +1736,7 @@ class SwiGLUFFN(_MMLin, Module):
         ttnn.add_(x, u)
         ttnn.deallocate(u)
 
-    def residual(self, x: ttnn.Tensor) -> ttnn.Tensor:
+    def residual(self, x: ttnn.Tensor, stats_out: ttnn.Tensor | None = None) -> ttnn.Tensor:
         """`x + ffn(x)`, with the add folded into the row block where that path applies (lever F).
 
         A separate entry point rather than a change to `__call__`, because `SwiGLUFFN` is shared
@@ -1738,7 +1746,8 @@ class SwiGLUFFN(_MMLin, Module):
         """
         from tt_bio.tenstorrent import lever
         if lever("ws_resid"):
-            out = self._weight_stationary(x, resid=x)
+            self.stats_written = False
+            out = self._weight_stationary(x, resid=x, stats=stats_out)
             if out is not None:
                 return out
         out = self._weight_stationary(x)
@@ -1752,7 +1761,7 @@ class SwiGLUFFN(_MMLin, Module):
         FUSED_RESID_STATS[1] += 1
         return ttnn.add(x, self(x))
 
-    def _weight_stationary(self, x: ttnn.Tensor, resid: ttnn.Tensor | None = None):
+    def _weight_stationary(self, x: ttnn.Tensor, resid: ttnn.Tensor | None = None, stats: ttnn.Tensor | None = None):
         """`transition_ws` on ESMFold2's split pair FFN: the shared `tenstorrent.ws_swiglu` kernel over this
         module's weights in bfp8 on both archs, or None. bfp8 is what the lever was graded with (Wormhole's fast
         weights) and fits c_z 256 / d_ff 1024 in one chunk; Blackhole's fast keeps bf16 module weights, which
@@ -1771,7 +1780,12 @@ class SwiGLUFFN(_MMLin, Module):
                 self._ws = False
         if not self._ws:
             return None
-        return T.ws_swiglu(x, self.norm_weight, self.norm_bias, self.compute_kernel_config, self._ws, resid=resid)
+        st = stats if (stats is not None and resid is x and len(self._ws) == 1
+                       and int(x.shape[0]) == 1 and stats.layout == ttnn.ROW_MAJOR_LAYOUT
+                       and stats.dtype == ttnn.float32) else None
+        out = T.ws_swiglu(x, self.norm_weight, self.norm_bias, self.compute_kernel_config, self._ws, resid=resid, stats=st)
+        self.stats_written = out is not None and st is not None
+        return out
 
     def _lm_whole(self, x, L: int) -> bool:
         """Whether the per-token LM FFN runs over all L rows in one pass (see _LM_FFN_WHOLE_ROWS)."""
@@ -2303,10 +2317,20 @@ def esmc6b_tile_dir(name: str, snapshot) -> str | None:
         return str(tdir)
     root.mkdir(parents=True, exist_ok=True)
     for old in root.glob(f"{name}-*"):
-        done = old / ".done"
-        if old == tdir or _time.time() - (done if done.exists() else old).stat().st_mtime < 6 * 3600:
+        if old == tdir:
             continue
-        with open(old / ".lock", "a") as lockf:
+        done = old / ".done"
+        try:
+            mtime = (done if done.exists() else old).stat().st_mtime
+        except FileNotFoundError:
+            continue
+        if _time.time() - mtime < 6 * 3600:
+            continue
+        try:
+            lockf = open(old / ".lock", "a")
+        except FileNotFoundError:
+            continue
+        with lockf:
             try:
                 fcntl.flock(lockf, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
@@ -2364,12 +2388,29 @@ class ESMCHiddenStatesModel(Module):
         if combine is not None:
             w, ln_w, ln_b = combine
             acc = [None]
+            w_sum = 0.0
 
             def keep(t, k):
-                y = ttnn.layer_norm(t, weight=ln_w, bias=ln_b, epsilon=1e-5,
+                nonlocal w_sum
+                wk = float(w[k])
+                w_sum += wk
+                if os.environ.get("TT_BIO_ESMC_COMBINE_ORIG", "") == "1":
+                    y = ttnn.layer_norm(t, weight=ln_w, bias=ln_b, epsilon=1e-5,
+                                        compute_kernel_config=self.compute_kernel_config)
+                    y = ttnn.multiply(ttnn.typecast(y, ttnn.float32), wk)
+                    acc[0] = y if acc[0] is None else ttnn.add(acc[0], y)
+                    return
+                y = ttnn.layer_norm(t, epsilon=1e-5,
                                     compute_kernel_config=self.compute_kernel_config)
-                y = ttnn.multiply(ttnn.typecast(y, ttnn.float32), float(w[k]))
-                acc[0] = y if acc[0] is None else ttnn.add(acc[0], y)
+                yf = ttnn.typecast(y, ttnn.float32)
+                ttnn.deallocate(y)
+                yw = ttnn.multiply(yf, wk)
+                ttnn.deallocate(yf)
+                if acc[0] is None:
+                    acc[0] = yw
+                else:
+                    ttnn.add_(acc[0], yw)
+                    ttnn.deallocate(yw)
         else:
             hidden = []
 
@@ -2390,7 +2431,24 @@ class ESMCHiddenStatesModel(Module):
             hidden.append(self._to_host(norm_x))  # hs[n_layers] = post-norm output
             return hidden
         keep(norm_x, self.n_layers)
-        return [self._to_host(acc[0])]
+        ttnn.deallocate(norm_x)
+        if os.environ.get("TT_BIO_ESMC_COMBINE_ORIG", "") == "1":
+            return [self._to_host(acc[0])]
+        ln_wf = ttnn.typecast(ln_w, ttnn.float32)
+        ln_bf = ttnn.typecast(ln_b, ttnn.float32)
+        ttnn.multiply_(acc[0], ln_wf)
+        ttnn.deallocate(ln_wf)
+        if abs(w_sum - 1.0) > 1e-6:
+            ln_bs = ttnn.multiply(ln_bf, w_sum)
+            ttnn.deallocate(ln_bf)
+            ttnn.add_(acc[0], ln_bs)
+            ttnn.deallocate(ln_bs)
+        else:
+            ttnn.add_(acc[0], ln_bf)
+            ttnn.deallocate(ln_bf)
+        out_h = self._to_host(acc[0])
+        ttnn.deallocate(acc[0])
+        return [out_h]
 
     @staticmethod
     def _to_host(t: ttnn.Tensor) -> torch.Tensor:

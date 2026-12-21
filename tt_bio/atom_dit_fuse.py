@@ -55,7 +55,7 @@ def _mem_tag(t) -> int:
     return 1 if t.memory_config().buffer_type == ttnn.BufferType.L1 else 0
 
 
-def _build_qkvg(a, sc, sh, w_qkvg, qb_rep, qkv_out, g_out, B: int, K: int, D: int, lead_t: int, cond_rows: int, fidelity):
+def _build_qkvg(a, sc, sh, w_qkvg, qb_rep, qkv_out, g_out, B: int, K: int, D: int, lead_t: int, cond_rows: int, fidelity, sc_k=None, sh_k=None):
     dev = a.device()
     g = dev.compute_with_storage_grid_size()
     gx, gy = g.x, g.y
@@ -74,8 +74,9 @@ def _build_qkvg(a, sc, sh, w_qkvg, qb_rep, qkv_out, g_out, B: int, K: int, D: in
         cb(0, kt * 4 * kt),
         cb(1, kt),
         cb(2, 2 * kt),
-        cb(3, 2 * kt),
-        cb(4, 2 * kt),
+        cb(3, kt if sc_k is not None else 2 * kt),
+        cb(4, kt if sc_k is not None else 2 * kt),
+    ] + ([cb(5, kt), cb(6, kt), cb(27, kt), cb(28, kt, fp32=True)] if sc_k is not None else []) + [
         cb(10, 1),
         cb(11, 1, fp32=True),
         cb(12, 1, fp32=True),
@@ -109,16 +110,20 @@ def _build_qkvg(a, sc, sh, w_qkvg, qb_rep, qkv_out, g_out, B: int, K: int, D: in
     scaler = _packed_bf16_scaler(D)
     eps = _fp32_bits(1e-5)
 
+    dual = sc_k is not None and sh_k is not None
+    q_defs = [("DUAL_ADALN", "1")] if dual else []
+    q_acc = acc(a) + acc(sc) + acc(sh) + (acc(sc_k) + acc(sh_k) if dual else [])
     reader = ttnn.KernelDescriptor(
         kernel_source=str(KERNEL_DIR / "adaln_qkvg_reader.cpp"), source_type=src, core_ranges=core_grid,
-        compile_time_args=[kt, scaler, eps, cond_rows] + acc(a) + acc(sc) + acc(sh),
-        runtime_args=rd, common_runtime_args=[0, 0, 0],
+        compile_time_args=[kt, scaler, eps, cond_rows] + q_acc,
+        runtime_args=rd, common_runtime_args=[0] * (5 if dual else 3),
+        defines=q_defs,
         config=ttnn.ReaderConfigDescriptor(),
     )
     compute = ttnn.KernelDescriptor(
         kernel_source=str(KERNEL_DIR / "adaln_qkvg_compute.cpp"), source_type=src, core_ranges=core_grid,
         compile_time_args=[kt],
-        runtime_args=cp,
+        runtime_args=cp, defines=q_defs,
         config=ttnn.ComputeConfigDescriptor(math_fidelity=fidelity, fp32_dest_acc_en=True),
     )
     writer = ttnn.KernelDescriptor(
@@ -132,8 +137,10 @@ def _build_qkvg(a, sc, sh, w_qkvg, qb_rep, qkv_out, g_out, B: int, K: int, D: in
 
 
 def adaln_qkvg(a, sc, sh, w_qkvg, qb_rep, B: int, K: int, D: int, lead: int,
-               out_mc, compute_kernel_config=None):
-    """Run fused Attention AdaLN + framed Q|K|V + G projection. Returns `(qkv_frame, g_out)`."""
+               out_mc, compute_kernel_config=None, sc_k=None, sh_k=None):
+    """Run fused Attention AdaLN + framed Q|K|V + G projection. Returns `(qkv_frame, g_out)`.
+    When `sc_k`/`sh_k` are provided, applies separate Q/G and K/V AdaLN modulations sharing one LN(x) pass."""
+    dual = sc_k is not None and sh_k is not None
     dev = a.device()
     lead_t = lead // TILE
     F = 2 * lead + K * TILE
@@ -144,22 +151,28 @@ def adaln_qkvg(a, sc, sh, w_qkvg, qb_rep, B: int, K: int, D: int, lead: int,
            if compute_kernel_config is not None else ttnn.MathFidelity.HiFi4)
     from .tenstorrent import device_generation
     g = dev.compute_with_storage_grid_size()
-    key = (device_generation(), B, K, D, lead_t, cond_rows, str(fid), _mem_tag(a), _mem_tag(qkv_out), _mem_tag(g_out), g.x, g.y)
+    m_tags = (_mem_tag(a), _mem_tag(sc), _mem_tag(sh), _mem_tag(sc_k) if dual else -1, _mem_tag(sh_k) if dual else -1,
+              _mem_tag(qkv_out), _mem_tag(g_out))
+    key = (device_generation(), B, K, D, lead_t, cond_rows, dual, str(fid), m_tags, g.x, g.y)
     e = _CACHE_QKV.get(key)
     if e is None:
-        e = _CACHE_QKV[key] = _build_qkvg(a, sc, sh, w_qkvg, qb_rep, qkv_out, g_out, B, K, D, lead_t, cond_rows, fid)
+        e = _CACHE_QKV[key] = _build_qkvg(a, sc, sh, w_qkvg, qb_rep, qkv_out, g_out, B, K, D, lead_t, cond_rows, fid,
+                                          sc_k=sc_k, sh_k=sh_k)
     reader, _, writer = e["kernels"]
-    reader.common_runtime_args = [a.buffer_address(), sc.buffer_address(), sh.buffer_address()]
+    reader.common_runtime_args = ([a.buffer_address(), sc.buffer_address(), sh.buffer_address(),
+                                   sc_k.buffer_address(), sh_k.buffer_address()] if dual
+                                  else [a.buffer_address(), sc.buffer_address(), sh.buffer_address()])
     writer.common_runtime_args = [
         qkv_out.buffer_address(), g_out.buffer_address(),
         w_qkvg.buffer_address(), qb_rep.buffer_address(),
     ] + e["mc"]
     pd = ttnn.ProgramDescriptor(kernels=e["kernels"], semaphores=e["sems"], cbs=e["cbs"])
-    ttnn.generic_op([a, sc, sh, w_qkvg, qb_rep, qkv_out, g_out], pd)
+    ins = [a, sc, sh] + ([sc_k, sh_k] if dual else []) + [w_qkvg, qb_rep, qkv_out, g_out]
+    ttnn.generic_op(ins, pd)
     return qkv_out, g_out
 
 
-def _build_post(o, g_in, a, aso, tsc, tsh, tso, wo, w123, wb2a, a_out, B: int, K: int, D: int, cond_rows: int, fidelity):
+def _build_post(o, g_in, a, aso, tsc, tsh, tso, wo, w123, wb2a, a_out, B: int, K: int, D: int, cond_rows: int, fidelity, two_prod: bool = False):
     dev = a.device()
     g = dev.compute_with_storage_grid_size()
     gx, gy = g.x, g.y
@@ -177,7 +190,7 @@ def _build_post(o, g_in, a, aso, tsc, tsh, tso, wo, w123, wb2a, a_out, B: int, K
 
     cbs = [
         cb(0, kt * kt),
-        cb(1, kt * 6 * kt),
+        cb(1, kt * (4 if two_prod else 6) * kt),
         cb(2, 2 * kt * kt),
         cb(3, 2 * kt),
         cb(4, 2 * kt),
@@ -205,8 +218,9 @@ def _build_post(o, g_in, a, aso, tsc, tsh, tso, wo, w123, wb2a, a_out, B: int, K
     for c in range(ncores):
         cx, cy = c % gx, c // gx
         r0, nr = rows_split[c]
-        # Writer senders for w123+wb2a: cores 1..4 (so core 0 handles wo on NOC 0 without sharing DRAM read)
-        w_sid = (c - 1) if (use_mcast_w and 1 <= c <= 4) else 255
+        # Writer senders for w123+wb2a: cores 1..4 (1..3 for two_prod), so core 0 handles wo on NOC 0
+        n_send = 3 if two_prod else 4
+        w_sid = (c - 1) if (use_mcast_w and 1 <= c <= n_send) else 255
         rd[cx][cy] = [r0, nr, int(c == 0)]
         cp[cx][cy] = [nr]
         wr[cx][cy] = [r0, nr, w_sid]
@@ -219,7 +233,7 @@ def _build_post(o, g_in, a, aso, tsc, tsh, tso, wo, w123, wb2a, a_out, B: int, K
         mc_w = [lo.x, lo.y, hi.x, hi.y, ncores, (s0.x << 16) | s0.y]
     else:
         mc_w = []
-    sem_ids = list(range(7)) if use_mcast_w else ([0, 1] if use_mcast_wo else [])
+    sem_ids = list(range(6 if two_prod else 7)) if use_mcast_w else ([0, 1] if use_mcast_wo else [])
     sems = [ttnn.SemaphoreDescriptor(id=i, core_ranges=core_grid, initial_value=0) for i in sem_ids]
     acc = lambda t: list(ttnn.TensorAccessorArgs(t).get_compile_time_args())  # noqa: E731
     src = ttnn.KernelDescriptor.SourceType.FILE_PATH
@@ -233,24 +247,26 @@ def _build_post(o, g_in, a, aso, tsc, tsh, tso, wo, w123, wb2a, a_out, B: int, K
         runtime_args=rd, common_runtime_args=[0] * 8 + mc_wo,
         config=ttnn.ReaderConfigDescriptor(),
     )
+    p_defs = [("TWO_PROD", "1")] if two_prod else []
     compute = ttnn.KernelDescriptor(
         kernel_source=str(KERNEL_DIR / "post_trans_compute.cpp"), source_type=src, core_ranges=core_grid,
         compile_time_args=[kt],
-        runtime_args=cp,
+        runtime_args=cp, defines=p_defs,
         config=ttnn.ComputeConfigDescriptor(math_fidelity=fidelity, fp32_dest_acc_en=True),
     )
     writer = ttnn.KernelDescriptor(
         kernel_source=str(KERNEL_DIR / "post_trans_writer.cpp"), source_type=src, core_ranges=core_grid,
         compile_time_args=[kt, int(use_mcast_w)] + acc(a_out) + acc(w123) + acc(wb2a),
-        runtime_args=wr, common_runtime_args=[0, 0, 0] + mc_w,
+        runtime_args=wr, common_runtime_args=[0, 0, 0] + mc_w, defines=p_defs,
         config=ttnn.WriterConfigDescriptor(),
     )
     return {"kernels": [reader, compute, writer], "cbs": cbs, "sems": sems, "mc_wo": mc_wo, "mc_w": mc_w}
 
 
 def post_sdpa_trans(o, g_in, a, aso, tsc, tsh, tso, wo, w123, wb2a, B: int, K: int, D: int,
-                    out_mc, compute_kernel_config=None):
-    """Run fused post-SDPA gate + o_proj + residual + Transition AdaLN + SwiGLU3 + b_to_a + residual."""
+                    out_mc, compute_kernel_config=None, two_prod: bool = False):
+    """Run fused post-SDPA gate + o_proj + residual + Transition AdaLN + SwiGLU (3-branch, or 2-branch when
+    `two_prod=True` with `[linear_b, linear_a]`) + b_to_a + residual."""
     dev = a.device()
     a_out = ttnn.allocate_tensor_on_device(ttnn.Shape([B, K, TILE, D]), ttnn.bfloat16, ttnn.TILE_LAYOUT, dev, out_mc)
     cond_rows = K if int(aso.shape[0]) == 1 and B > 1 else 0
@@ -258,10 +274,10 @@ def post_sdpa_trans(o, g_in, a, aso, tsc, tsh, tso, wo, w123, wb2a, B: int, K: i
            if compute_kernel_config is not None else ttnn.MathFidelity.HiFi4)
     from .tenstorrent import device_generation
     g = dev.compute_with_storage_grid_size()
-    key = (device_generation(), B, K, D, cond_rows, str(fid), _mem_tag(o), _mem_tag(g_in), _mem_tag(a), _mem_tag(a_out), g.x, g.y)
+    key = (device_generation(), B, K, D, cond_rows, bool(two_prod), str(fid), _mem_tag(o), _mem_tag(g_in), _mem_tag(a), _mem_tag(a_out), g.x, g.y)
     e = _CACHE_POST.get(key)
     if e is None:
-        e = _CACHE_POST[key] = _build_post(o, g_in, a, aso, tsc, tsh, tso, wo, w123, wb2a, a_out, B, K, D, cond_rows, fid)
+        e = _CACHE_POST[key] = _build_post(o, g_in, a, aso, tsc, tsh, tso, wo, w123, wb2a, a_out, B, K, D, cond_rows, fid, two_prod=bool(two_prod))
     reader, _, writer = e["kernels"]
     reader.common_runtime_args = [
         o.buffer_address(), g_in.buffer_address(), a.buffer_address(), aso.buffer_address(),

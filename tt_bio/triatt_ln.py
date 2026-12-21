@@ -69,21 +69,21 @@ def head_pitch(MT) -> int:
 #: so the caller's permute goes. Compute transposes the bias tile (h rows, j columns) and the writer gathers
 #: row h of 16 such tiles into one half of head h's output tile (writer.cpp HM). Rows run in TR's 16-row units
 #: either way, so a core holds the 16 b of a half tile together. Data movement only, so bit-exact with the permute.
-BIAS_HEADS = {"wormhole": False, "blackhole": True}
+BIAS_HEADS = {"wormhole": True, "blackhole": True}
 #: bench-only stage skips (kernels/triatt_ln/compute.cpp ABL; perf/spd_m_protenix/tl_attr.py), 0 in production
 ABL = 0
 #: reader NOC pacing: in-flight tile reads per noc_async_read_barrier in plain x reads (None = arch default, 0 = off)
 R_PACE = None
-AUTO_R_PACE = {"wormhole": 0, "blackhole": 1}
+AUTO_R_PACE = {"wormhole": 1, "blackhole": 1}
 #: gather HM bias rows via local L1 CPU load/store instead of local NOC read + barrier (None = arch default)
 BG_CPU = None
-AUTO_BG_CPU = {"wormhole": False, "blackhole": True}
+AUTO_BG_CPU = {"wormhole": True, "blackhole": True}
 #: core (0,0) reads w/gamma/beta from DRAM once and 2D-multicasts to the grid (g == 1, !lns; None = arch default)
 W_MCAST = None
-AUTO_W_MCAST = {"wormhole": False, "blackhole": True}
+AUTO_W_MCAST = {"wormhole": True, "blackhole": True}
 #: stage-major batched LN + bias-first batched projection (None = arch default, 1 = off, 2..4 = rows/batch)
 CMP_BATCH = None
-AUTO_CMP_BATCH = {"wormhole": 1, "blackhole": 4}
+AUTO_CMP_BATCH = {"wormhole": 4, "blackhole": 4}
 #: tiles per DST acquire inside CMP_BATCH LN eltwise stages (1..4)
 BBLK = 2
 #: rotate each core's plain-read rows by its row-split index, so the cores of a group do not all start on the same
@@ -146,8 +146,9 @@ def _check(x, w, ln_w, ln_b, ckc):
         return "taping"
     if dest_guard.exposed_args((ckc[0], ckc[1], True, ckc[3]), "tri"):
         return "dest_guard"   # all of K accumulates in fp32 DEST: the Wormhole cancellation fault
+    b8x = _tt().lever("pair_bfp8z")
     for t in (x, w, ln_w, ln_b):
-        if t.dtype != ttnn.bfloat16 or t.layout != ttnn.TILE_LAYOUT:
+        if (t.dtype != ttnn.bfloat16 and not (t is x and b8x and t.dtype == ttnn.bfloat8_b)) or t.layout != ttnn.TILE_LAYOUT:
             return "dtype"
         if t.memory_config().memory_layout != ttnn.TensorMemoryLayout.INTERLEAVED:
             return "memcfg"
@@ -198,14 +199,15 @@ def _cb(idx, core_grid, tiles, dtype=ttnn.bfloat16):
                              format_descriptors=[fmt])
 
 
-def _cb_bytes(kt, nw, tr, share=False, mb=1):
+def _cb_bytes(kt, nw, tr, share=False, mb=1, x_dt=ttnn.bfloat16):
     """L1 bytes per core of `_build`'s circular buffers."""
     mb = max(1, int(mb))
+    xt = tr * 16 * kt if tr else max(2 * RB, mb + RB) * kt
     bf = (kt * nw + max(2, mb) * kt + OUT_ROWS * nw
-          + (tr * 16 * kt + 16 if tr else max(2 * RB, mb + RB) * kt)
+          + (16 if tr else 0)
           + 2 * kt + 1 + share * (2 * kt + 2))
     fp = (1 + 3 * mb + 2 * mb * kt) * MG.tile_bytes(ttnn.float32)
-    return bf * MG.tile_bytes(ttnn.bfloat16) + fp
+    return bf * MG.tile_bytes(ttnn.bfloat16) + xt * MG.tile_bytes(ttnn.bfloat16 if tr else x_dt) + fp
 
 
 def _mcast_args(device, gx, gy):
@@ -355,7 +357,7 @@ def _build(x, w, ln_w, ln_b, outs, grid, ckc, eps, H, MT, tr, g, nw, cols=None, 
         config=ttnn.ComputeConfigDescriptor(math_fidelity=fid, math_approx_mode=approx,
                                             fp32_dest_acc_en=True, dst_full_sync_en=full))
     cbs = [_cb(0, core_grid, kt * nw), _cb(1, core_grid, max(2, mb) * kt), _cb(2, core_grid, c2, outs[0].dtype),
-           _cb(7, core_grid, tr * 16 * kt if tr else max(2 * RB, mb + RB) * kt), _cb(8, core_grid, kt), _cb(9, core_grid, kt),
+           _cb(7, core_grid, tr * 16 * kt if tr else max(2 * RB, mb + RB) * kt, ttnn.bfloat16 if tr else x.dtype), _cb(8, core_grid, kt), _cb(9, core_grid, kt),
            _cb(10, core_grid, 1)]
     if tr:
         cbs.append(_cb(3, core_grid, 16))   # the 32 half tiles of one channel tile
@@ -396,7 +398,7 @@ def ln_qkvgb_heads(x, ln_w, ln_b, w, ckc, n_heads, head_dim, bias_channels, grid
     if head_dim != TILE or list(w.shape) != [K, 4 * c + TILE] or not 0 < bias_channels <= TILE:
         return _reject("weight_shape", x)
     H, MT = c // TILE, pad[-2] // TILE
-    if transposed and (not TR or shp[0] != shp[1] or shp[0] % TILE):
+    if transposed and (not TR or shp[0] != shp[1] or shp[0] % TILE or x.dtype != ttnn.bfloat16):
         return _reject("tr_shape", x)
     dev = x.device()
     lcf = _lcf(dev)
@@ -416,7 +418,7 @@ def ln_qkvgb_heads(x, ln_w, ln_b, w, ckc, n_heads, head_dim, bias_channels, grid
         # c_2 and c_4 against the bf16 c_2 that _plan priced
         c2, c4 = _cb_tiles(cols, plan[1])
         extra = (c2 - OUT_ROWS * plan[1]) * MG.tile_bytes(ttnn.bfloat8_b) + c4 * MG.tile_bytes(ttnn.bfloat16)
-        if _cb_bytes(K // TILE, plan[1], plan[2], _share(plan[0], transposed, H)) + extra > lcf:
+        if _cb_bytes(K // TILE, plan[1], plan[2], _share(plan[0], transposed, H), x_dt=x.dtype) + extra > lcf:
             cols = None
     nq = (4 if gate else 3) * H if cols else 0
     STATS[2] += bool(nq)
@@ -452,7 +454,7 @@ def ln_qkvgb_heads(x, ln_w, ln_b, w, ckc, n_heads, head_dim, bias_channels, grid
     hm = bias_channels if (bias_heads and BIAS_HEADS[arch]
                            and shp[0] == shp[1] and shp[0] % TILE == 0) else 0
     lcf_after = _lcf(dev) if l1_set else lcf
-    if hm and _cb_bytes(K // TILE, plan[1], plan[2], _share(plan[0], transposed, H, bool(nq))) \
+    if hm and _cb_bytes(K // TILE, plan[1], plan[2], _share(plan[0], transposed, H, bool(nq)), x_dt=x.dtype) \
             + (hm + 1) * MG.tile_bytes(ttnn.bfloat16) > lcf_after:
         hm = 0
     STATS[4] += bool(hm)
@@ -488,7 +490,7 @@ def _launch(x, w, ln_w, ln_b, outs, grid, ckc, eps, H, MT, tag, plan, cols=None,
                 lcf = _lcf(dev)
             except TypeError:
                 lcf = None
-        if lcf is not None and _cb_bytes(kt, nw, tr, lns, mb) + extra_hm > lcf:
+        if lcf is not None and _cb_bytes(kt, nw, tr, lns, mb, x_dt=x.dtype) + extra_hm > lcf:
             mb = 1
     req_mcast = AUTO_W_MCAST[arch] if W_MCAST is None else bool(W_MCAST)
     mcast = req_mcast and g == 1 and not lns and grid[0] * grid[1] > 1
@@ -498,7 +500,7 @@ def _launch(x, w, ln_w, ln_b, outs, grid, ckc, eps, H, MT, tag, plan, cols=None,
     # block's transpose) must not reuse a DRAM pair's program. Same for each output's buffer type.
     if out_bts is None:
         out_bts = tuple(o.memory_config().buffer_type for o in outs)
-    key = (dev.id(), x.memory_config().buffer_type, out_bts,
+    key = (dev.id(), x.memory_config().buffer_type, out_bts, str(x.dtype),
            str(x.padded_shape), str(w.padded_shape), H, tag,
            tuple(grid), ckc, float(eps), plan, ABL, STAGGER, LN_BLK, OUT_ROWS, SPLIT,
            tuple(FINE_SPLIT.values()), RB, LN_SHARE, tuple(LN_SHARE_WIDE.values()), tuple(cols or ()),

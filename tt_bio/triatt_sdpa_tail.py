@@ -57,7 +57,7 @@ SUBEXP_MATH_TILES = 6  # tiles of SUBEXP run on TRISC_MATH in v4 (remainder on T
 ZT_NCRISC_TILES = 3  # q-tiles of z^T (capped at Sq_chunk_t // 2) offloaded from BRISC/NOC_1 to NCRISC/NOC_0
 ZIN_PREFETCH = True  # issue z_in and next g async reads before AG so noc_async_read_barrier overlaps AG
 READ_PACE = 8  # NOC read pacing (tiles per noc_async_read_barrier; 0 = legacy 64 / unpaced)
-ZT_VAR_BLK = True  # paced 2-buf R<=8 z^T staging with b_align=1 and stateful NOC_0/NOC_1 packet writes (BH only)
+ZT_VAR_BLK = True  # paced 2-buf R<=8 z^T staging with b_align=1 and stateful NOC_0/NOC_1 packet writes
 ZIN_EARLY = True  # issue z_in(nb) DRAM reads right after cb_z_out(nb-1) arrives, overlapping stage_zt_row (BH only)
 KV_TRID = True  # forward K/V over KV-chain with TRID_KV=1 so flush never waits on TRID_ZOUT (BH only)
 EXP_CONT = True  # continuous multi-tile SFPLOADMACRO EXP without inter-tile CFG/drain stalls (BH only)
@@ -295,12 +295,13 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
         and Sq_chunk_t <= p["dst_size"]
     )
     use_streaming = use_v4
-    use_zt_split = bool(out_t) and (ZT_NCRISC_TILES > 0) and (not is_wormhole())
-    zt_var_blk = bool(ZT_VAR_BLK) and bool(out_t) and (not is_wormhole())
-    zin_early = bool(ZIN_EARLY) and (not is_wormhole())
-    kv_trid = bool(KV_TRID) and (not is_wormhole())
-    read_pace = 0 if is_wormhole() else int(READ_PACE)
-    zin_prefetch = bool(ZIN_PREFETCH) and (not is_wormhole())
+    wh = is_wormhole()
+    use_zt_split = bool(out_t) and (ZT_NCRISC_TILES > 0) and (not wh)
+    zt_var_blk = bool(ZT_VAR_BLK) and bool(out_t)
+    zin_early = bool(ZIN_EARLY) and (not wh)
+    kv_trid = bool(KV_TRID) and (not wh)
+    read_pace = 0 if wh else int(READ_PACE)
+    zin_prefetch = bool(ZIN_PREFETCH) and (not wh)
     use_reader_tail = use_zt_split or (read_pace > 0) or kv_trid
     zt_split_m = Sq_chunk_t - min(int(ZT_NCRISC_TILES), Sq_chunk_t // 2) if use_zt_split else Sq_chunk_t
     keep_cbs = {29} if use_v4 else set()  # cb_sum_A for ping-pong deferred GATE(nb-1)
@@ -314,8 +315,8 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
         extra_cbs = [
             (11, H, SG.tile_bytes(wo.dtype), wo.dtype),                        # cb_wo: Wo[:, h]
             (12, (2 if use_v4 else 1) * Sq_chunk_t, SG.tile_bytes(g.dtype), g.dtype),  # cb_gate_in
-            (13, Sq_chunk_t, tile_b, ttnn.bfloat16),                           # cb_z_in (1-slot, read after cb_z_out)
-            (17, Sq_chunk_t, tile_b, ttnn.bfloat16),                           # cb_z_out (1-slot, popped before next wo)
+            (13, Sq_chunk_t, SG.tile_bytes(z_in.dtype), z_in.dtype),           # cb_z_in (1-slot, read after cb_z_out)
+            (17, Sq_chunk_t, SG.tile_bytes(z_out.dtype), z_out.dtype),         # cb_z_out (1-slot, popped before next wo)
             (18, H * Sq_chunk_t, tile_b, ttnn.bfloat16),                       # cb_y_all (dedicated, enables overlap)
         ]
         if out_t:
@@ -352,16 +353,22 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
                   else (1,) if S > 512 and out_t else (2, 1))
     cb_spec = None
     R = 8
+    chosen_kb = 1
     for kb in kb_choices:
         for r_try in r_choices:
             cand = cb_spec_for(r_try, kb, kb)
             if sum(n * page for _, n, page, _ in cand) <= budget:
-                cb_spec, R = cand, r_try
+                cb_spec, R, chosen_kb = cand, r_try, kb
                 break
         if cb_spec is not None:
             break
     if cb_spec is None:
         return None
+    if use_zt_split and chosen_kb < 2:
+        # ZT_SPLIT's 2-row lag requires double-buffered Q/K/V (k_buf == 2) to avoid reader/writer deadlock.
+        use_zt_split = False
+        use_reader_tail = (read_pace > 0) or kv_trid
+        zt_split_m = Sq_chunk_t
     cbs = [ttnn.CBDescriptor(
         total_size=n * page, core_ranges=core_grid,
         format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=idx, data_format=df, page_size=page)])
@@ -444,7 +451,7 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
         0,                                   # use_attention_sink
         int(use_streaming),                  # use_streaming_compute
         p["valid_Skt"],
-        int(all(t.dtype == ttnn.bfloat16 for t in (q, k, v, mask, g, wo, z_in))),
+        int(all(t.dtype == ttnn.bfloat16 for t in (q, k, v, mask, g, wo, z_in, z_out))),
     ]
 
     ds = p["dst_size"]
@@ -598,7 +605,8 @@ def sdpa_tail(q, k, v, mask, g, wo, z_in, z_out, scale: float,
     grid = tuple(tt.COMPUTE_GRID_MAIN)
     if (any(not _dram_tile(t, (ttnn.bfloat16, ttnn.bfloat8_b), allow_l1=True) for t in (q, k, v, g, mask))
             or not _dram_tile(wo, (ttnn.bfloat16, ttnn.bfloat8_b))
-            or any(not _dram_tile(t) for t in (z_in, z_out))):
+            or not _dram_tile(z_in, (ttnn.bfloat16, ttnn.bfloat8_b))
+            or not _dram_tile(z_out, (ttnn.bfloat16,) if out_t else (ttnn.bfloat16, ttnn.bfloat8_b))):
         STATS[1] += 1
         return None
     if out_t and z_in.buffer_address() == z_out.buffer_address():
@@ -621,7 +629,7 @@ def sdpa_tail(q, k, v, mask, g, wo, z_in, z_out, scale: float,
         ckc = (ttnn.MathFidelity.LoFi if tt.triatt_lofi_on(ending) else ttnn.MathFidelity.HiFi2,
                True, False, False)
     buf_key = tuple(t.memory_config().buffer_type for t in (q, k, v, g, mask))
-    key = (B, H, S_raw, S, q.dtype, k.dtype, v.dtype, g.dtype, mask.dtype, wo.dtype, buf_key,
+    key = (B, H, S_raw, S, q.dtype, k.dtype, v.dtype, g.dtype, mask.dtype, wo.dtype, z_in.dtype, z_out.dtype, buf_key,
            int(g.padded_shape[2]), int(mask.padded_shape[2]), int(mask.padded_shape[3]),
            bool(out_t), grid, ckc, TAIL_ABL, ZT_R_OVERRIDE, K_BUF_OVERRIDE,
            Q_CHUNK_OVERRIDE, bool(GATE_PACK_THREAD_EN), bool(ALIGN1_PLAIN), int(QK_SEED_SRCB),

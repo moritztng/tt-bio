@@ -255,6 +255,8 @@ def _lin(x: torch.Tensor, w: dict, name: str) -> torch.Tensor:
 # `linear_q.0.weight` run where a cotangent can reach them -- which is what `HOST_APPLIED`
 # names in `perf/of3t_readable_mass/READABLE_MASS.json`.
 DEVICE_REF_ATOM = "TT_BIO_OF3_DEVICE_REFATOM"
+COMPACT_APC = False
+DEV_LQ = False
 
 
 def ref_atom_single_inputs(features: dict, n_pad: int | None = None) -> list[torch.Tensor]:
@@ -293,7 +295,13 @@ def ref_atom_block_inputs(features: dict, atom_mask: torch.Tensor):
     return dlm, vlm, inv_sq_dists
 
 
-def ref_atom_embed(w: dict, features: dict) -> tuple[torch.Tensor, torch.Tensor]:
+def ref_atom_inputs(features: dict):
+    """Precompute ``(single_inputs, block_inputs)`` once for both input and DM ref-atom embedders."""
+    return (ref_atom_single_inputs(features),
+            ref_atom_block_inputs(features, features["atom_mask"].float()))
+
+
+def ref_atom_embed(w: dict, features: dict, precomputed=None) -> tuple[torch.Tensor, torch.Tensor]:
     """Host replica of OF3 ``RefAtomFeatureEmbedder`` (Algorithm 5, line 1-7).
 
     ``w`` is the encoder's ``ref_atom_feature_embedder`` sub-state-dict (all eight
@@ -302,9 +310,11 @@ def ref_atom_embed(w: dict, features: dict) -> tuple[torch.Tensor, torch.Tensor]
     """
     names = ("linear_ref_pos", "linear_ref_charge", "linear_ref_mask",
              "linear_ref_element", "linear_ref_atom_chars")
-    cl = sum(_lin(x, w, n) for x, n in zip(ref_atom_single_inputs(features), names))
-    dlm, vlm, inv_sq_dists = ref_atom_block_inputs(
-        features, features["atom_mask"].float())
+    if precomputed is None:
+        singles, (dlm, vlm, inv_sq_dists) = ref_atom_inputs(features)
+    else:
+        singles, (dlm, vlm, inv_sq_dists) = precomputed
+    cl = sum(_lin(x, w, n) for x, n in zip(singles, names))
     pair = ("linear_ref_offset", "linear_inv_sq_dists", "linear_valid_mask")
     if any(f"{n}.bias" in w for n in pair):
         plm = (
@@ -368,14 +378,23 @@ def input_atom_transformer(compute_kernel_config, sd: dict):
 def atom_pair_completion(enc: dict, cl: torch.Tensor, plm: torch.Tensor,
                          atom_mask: torch.Tensor) -> torch.Tensor:
     """Algorithm 5 lines 13-14 (pair completion), host replica."""
-    cl_l, cl_m, pair_mask = convert_single_rep_to_blocks(
-        ql=cl, n_query=N_QUERY, n_key=N_KEY, atom_mask=atom_mask)
-    # In place, in two scratch buffers: the same ops in the same order as
-    # (plm + cl_lm*mask) -> 3-layer relu MLP -> (plm + h)*mask, bit for bit, without
-    # allocating a fresh 34 MB tensor per op.
-    pm = pair_mask.unsqueeze(-1)
-    cl_lm = torch.add(_lin(cl_l.relu().unsqueeze(-2), enc, "linear_l"),
-                      _lin(cl_m.relu().unsqueeze(-3), enc, "linear_m"))
+    # Hoist bias-free linear_l/linear_m before block gather (n_atom rows instead of nb*(NQ+NK) rows,
+    # bit-identical because relu(0)==0 and masked pairs are zeroed by pm).
+    if "linear_l.bias" not in enc and "linear_m.bias" not in enc:
+        cl_r = cl.relu()
+        lm_a = torch.cat([cl_r @ enc["linear_l.weight"].t().float(),
+                          cl_r @ enc["linear_m.weight"].t().float()], dim=-1)
+        cl_l_a, cl_m_a, pair_mask = convert_single_rep_to_blocks(
+            ql=lm_a, n_query=N_QUERY, n_key=N_KEY, atom_mask=atom_mask)
+        c_p = enc["linear_l.weight"].shape[0]
+        pm = pair_mask.unsqueeze(-1)
+        cl_lm = torch.add(cl_l_a[..., :c_p].unsqueeze(-2), cl_m_a[..., c_p:].unsqueeze(-3))
+    else:
+        cl_l, cl_m, pair_mask = convert_single_rep_to_blocks(
+            ql=cl, n_query=N_QUERY, n_key=N_KEY, atom_mask=atom_mask)
+        pm = pair_mask.unsqueeze(-1)
+        cl_lm = torch.add(_lin(cl_l.relu().unsqueeze(-2), enc, "linear_l"),
+                          _lin(cl_m.relu().unsqueeze(-3), enc, "linear_m"))
     plm = cl_lm.mul_(pm).add_(plm)
     flat = plm.view(-1, plm.shape[-1])
     a, b = torch.empty_like(flat), torch.empty_like(flat)
@@ -389,12 +408,12 @@ def atom_pair_completion(enc: dict, cl: torch.Tensor, plm: torch.Tensor,
     return plm
 
 
-def prep_input_atom_encoder(sd: dict, features: dict, aux: dict) -> dict:
+def prep_input_atom_encoder(sd: dict, features: dict, aux: dict, precomputed=None) -> dict:
     """Pure-host half of ``run_input_atom_encoder`` (thread-safe, no device calls)."""
     enc = _sub(sd, "input_embedder.atom_attn_enc")
     atom_mask = aux["atom_mask"]
     n_atom, nb, NP = aux["n_atom"], aux["nb"], aux["NP"]
-    cl, plm = ref_atom_embed(_sub(enc, "ref_atom_feature_embedder"), features)
+    cl, plm = ref_atom_embed(_sub(enc, "ref_atom_feature_embedder"), features, precomputed=precomputed)
     plm = atom_pair_completion(enc, cl, plm, atom_mask)
     a_pad = torch.zeros(1, NP, 128)
     a_pad[0, :n_atom] = cl
@@ -405,6 +424,407 @@ def prep_input_atom_encoder(sd: dict, features: dict, aux: dict) -> dict:
     kidx = aux["key_block_idxs"].reshape(1, nb * N_KEY).to(torch.int32)
     return dict(a_pad=a_pad, plm=plm, atom_mask_col=atom_mask_col,
                 valid=valid, mask_bias=mask_bias, kidx=kidx)
+
+
+
+_DEV_APC_WEIGHTS: dict = {}
+
+
+def _dev_apc_weights(dev, sd: dict):
+    key = (id(dev), id(sd))
+    w = _DEV_APC_WEIGHTS.get(key)
+    if w is not None:
+        return w
+    rafe = _sub(sd, "input_embedder.atom_attn_enc.ref_atom_feature_embedder")
+    enc = _sub(sd, "input_embedder.atom_attn_enc")
+    if any(f"{n}.bias" in rafe for n in ("linear_ref_offset", "linear_inv_sq_dists", "linear_valid_mask")):
+        return None
+    if "linear_l.bias" in enc or "linear_m.bias" in enc:
+        return None
+    ft = lambda t: ttnn.from_torch(t.float().contiguous(), layout=ttnn.TILE_LAYOUT,
+                                   device=dev, dtype=ttnn.bfloat16)
+    w_raw = torch.zeros(8, 16, dtype=torch.float32)
+    w_raw[0:3] = rafe["linear_ref_offset.weight"].float().t()
+    w_raw[3:4] = rafe["linear_inv_sq_dists.weight"].float().t()
+    w_raw[4:5] = rafe["linear_valid_mask.weight"].float().t()
+    mlp = []
+    for k in ("pair_mlp.1", "pair_mlp.3", "pair_mlp.5"):
+        wt = ft(enc[f"{k}.weight"].t())
+        bt = ft(enc[f"{k}.bias"]) if f"{k}.bias" in enc else None
+        mlp.append((wt, bt))
+    w = (ft(w_raw), tuple(mlp))
+    _DEV_APC_WEIGHTS[key] = w
+    return w
+
+
+_DEV_COMPACT_APC_WEIGHTS: dict = {}
+
+
+def _dev_compact_apc_weights(dev, sd: dict):
+    key = (id(dev), id(sd))
+    w = _DEV_COMPACT_APC_WEIGHTS.get(key)
+    if w is not None:
+        return w
+    rafe = _sub(sd, "input_embedder.atom_attn_enc.ref_atom_feature_embedder")
+    dm_rafe = _sub(sd, "diffusion_module.atom_attn_enc.ref_atom_feature_embedder")
+    enc = _sub(sd, "input_embedder.atom_attn_enc")
+    for r in (rafe, dm_rafe):
+        if any(f"{n}.bias" in r for n in ("linear_ref_offset", "linear_inv_sq_dists", "linear_valid_mask")):
+            return None
+    if "linear_l.bias" in enc or "linear_m.bias" in enc:
+        return None
+    ft = lambda t: ttnn.from_torch(t.float().contiguous(), layout=ttnn.TILE_LAYOUT,
+                                   device=dev, dtype=ttnn.bfloat16)
+    def _pack_r(r):
+        return (
+            ft(r["linear_ref_offset.weight"].float().t()),
+            ft(r["linear_inv_sq_dists.weight"].float().t()),
+            ft(r["linear_valid_mask.weight"].float().t()),
+        )
+    w_enc = _pack_r(rafe)
+    w_dm = _pack_r(dm_rafe)
+    mlp = []
+    for k in ("pair_mlp.1", "pair_mlp.3", "pair_mlp.5"):
+        wt = ft(enc[f"{k}.weight"].t())
+        bt = ft(enc[f"{k}.bias"]) if f"{k}.bias" in enc else None
+        mlp.append((wt, bt))
+    w = (w_enc, w_dm, tuple(mlp))
+    _DEV_COMPACT_APC_WEIGHTS[key] = w
+    return w
+
+
+def ref_atom_embed_singles(w: dict, singles: list[torch.Tensor]) -> torch.Tensor:
+    names = ("linear_ref_pos", "linear_ref_charge", "linear_ref_mask",
+             "linear_ref_element", "linear_ref_atom_chars")
+    return sum(_lin(x, w, n) for x, n in zip(singles, names))
+
+
+def prep_input_atom_encoder_compact(sd: dict, features: dict, aux: dict,
+                                    precomputed_singles=None) -> dict | None:
+    """Compact host prep (TT_BIO_OF3_COMPACT_APC=1): uploads ~3.6 MB (pack/qpack/kidx)
+    instead of ~203 MB (raw8 + dm plm0) and builds both plm and dm plm0 on device."""
+    uid = features["ref_space_uid"].long()
+    if uid.numel() and (int(uid.min()) < 0 or int(uid.max()) >= (1 << 24)):
+        return None
+    enc = _sub(sd, "input_embedder.atom_attn_enc")
+    rafe = _sub(enc, "ref_atom_feature_embedder")
+    if "linear_l.bias" in enc or "linear_m.bias" in enc:
+        return None
+    atom_mask = aux["atom_mask"].float()
+    n_atom, nb, NP = aux["n_atom"], aux["nb"], aux["NP"]
+    singles = ref_atom_single_inputs(features) if precomputed_singles is None else precomputed_singles
+    cl = ref_atom_embed_singles(rafe, singles)
+    cl_r = cl.relu()
+    cl_l = cl_r @ enc["linear_l.weight"].t().float()
+    cl_m = cl_r @ enc["linear_m.weight"].t().float()
+    c_p = int(cl_l.shape[-1])
+    if c_p != 16:
+        return None
+    ref_pos = features["ref_pos"].float()
+    pack = torch.zeros(NP, 32, dtype=torch.bfloat16)
+    pack[:n_atom, 0:3] = ref_pos.to(torch.bfloat16)
+    pack[:n_atom, 3] = atom_mask.to(torch.bfloat16)
+    pack[:n_atom, 4] = (uid & 0xFF).float().to(torch.bfloat16)
+    pack[:n_atom, 5] = ((uid >> 8) & 0xFF).float().to(torch.bfloat16)
+    pack[:n_atom, 6] = ((uid >> 16) & 0xFF).float().to(torch.bfloat16)
+    pack[:n_atom, 16:32] = cl_m.to(torch.bfloat16)
+    qpack = pack.clone()
+    qpack[:n_atom, 16:32] = cl_l.to(torch.bfloat16)
+    a_pad = torch.zeros(1, NP, 128)
+    a_pad[0, :n_atom] = cl
+    atom_mask_col = torch.zeros(1, NP, 1)
+    atom_mask_col[0, :n_atom, 0] = atom_mask
+    valid = (~aux["invalid_mask"]).float().reshape(1, nb, N_KEY, 1)
+    kidx = aux["key_block_idxs"].reshape(1, nb * N_KEY).to(torch.int32)
+    return dict(
+        compact_apc=True,
+        pack=pack.contiguous(),
+        qpack=qpack.reshape(nb, N_QUERY, 32).contiguous(),
+        a_pad=a_pad, atom_mask_col=atom_mask_col,
+        valid=valid, kidx=kidx)
+
+
+def _exec_compact_dev_plm(dev, compute_kernel_config, sd: dict, preppeds: list,
+                          nb: int, NP: int, valid_B, want_dm_aux: bool = False):
+    w = _dev_compact_apc_weights(dev, sd)
+    if w is None:
+        return None
+    (w_d3_enc, w_i1_enc, w_v1_enc), (w_d3_dm, w_i1_dm, w_v1_dm), mlp = w
+    B = len(preppeds)
+    M2 = B * nb * N_QUERY * N_KEY
+    Bn = B * nb
+
+    idx_host = torch.cat([p["kidx"] + b * NP for b, p in enumerate(preppeds)], dim=0).contiguous()
+    k_d = ttnn.from_torch(idx_host, layout=ttnn.ROW_MAJOR_LAYOUT, device=dev, dtype=ttnn.uint32)
+    p_d = ttnn.from_torch(torch.cat([p["pack"] for p in preppeds], dim=0).contiguous(),
+                          layout=ttnn.ROW_MAJOR_LAYOUT, device=dev, dtype=ttnn.bfloat16)
+    q_rm = ttnn.from_torch(torch.cat([p["qpack"] for p in preppeds], dim=0).contiguous(),
+                           layout=ttnn.ROW_MAJOR_LAYOUT, device=dev, dtype=ttnn.bfloat16)
+    q_d = ttnn.to_layout(q_rm, ttnn.TILE_LAYOUT)
+    ttnn.deallocate(q_rm)
+    m_rm = ttnn.embedding(k_d, p_d)
+    ttnn.deallocate(k_d)
+    ttnn.deallocate(p_d)
+    m_rm3 = ttnn.reshape(m_rm, (Bn, N_KEY, 32))
+    m_d = ttnn.to_layout(m_rm3, ttnn.TILE_LAYOUT)
+    ttnn.deallocate(m_rm)
+
+    notail = env_flag("TT_BIO_OF3_COMPACT_NOTAIL", False)
+    pos_q = ttnn.slice(q_d, [0, 0, 0], [Bn, N_QUERY, 3])
+    pos_m = ttnn.slice(m_d, [0, 0, 0], [Bn, N_KEY, 3])
+    mq = ttnn.slice(q_d, [0, 0, 3], [Bn, N_QUERY, 4])
+    mm = ttnn.slice(m_d, [0, 0, 3], [Bn, N_KEY, 4])
+    pm_3d = None
+    if notail:
+        # Keep scalar masks/distances in [Bn, N_QUERY, N_KEY] (6 MB) instead of [..., 1] (203 MB tile-padded).
+        mm_row = ttnn.transpose(mm, -2, -1)
+        pm_3d = ttnn.multiply(mq, mm_row)
+        ttnn.deallocate(mm_row)
+        pm_4d = ttnn.unsqueeze(pm_3d, -1)
+    else:
+        pm_4d = ttnn.multiply(ttnn.unsqueeze(mq, 2), ttnn.unsqueeze(mm, 1))
+    ttnn.deallocate(mq); ttnn.deallocate(mm)
+    dlm = ttnn.multiply(ttnn.subtract(ttnn.unsqueeze(pos_q, 2), ttnn.unsqueeze(pos_m, 1)), pm_4d)
+    ttnn.deallocate(pos_q); ttnn.deallocate(pos_m)
+    dlm_sq = ttnn.square(dlm)
+    dist_sq = ttnn.sum(dlm_sq, dim=-1, keepdim=not notail)
+    ttnn.deallocate(dlm_sq)
+    denom = ttnn.add(dist_sq, 1.0)
+    ttnn.deallocate(dist_sq)
+    inv_sq = ttnn.reciprocal(denom)
+    ttnn.deallocate(denom)
+
+    # Exact 24-bit integer ref_space_uid equality split across three 8-bit bf16 lanes.
+    vlm = None
+    for ch in (4, 5, 6):
+        uq = ttnn.slice(q_d, [0, 0, ch], [Bn, N_QUERY, ch + 1])
+        um = ttnn.slice(m_d, [0, 0, ch], [Bn, N_KEY, ch + 1])
+        if notail:
+            um_row = ttnn.transpose(um, -2, -1)
+            diff = ttnn.subtract(uq, um_row)
+            ttnn.deallocate(um_row)
+        else:
+            diff = ttnn.subtract(ttnn.unsqueeze(uq, 2), ttnn.unsqueeze(um, 1))
+        ttnn.deallocate(uq); ttnn.deallocate(um)
+        eq = ttnn.eqz(diff)
+        ttnn.deallocate(diff)
+        if vlm is None:
+            vlm = ttnn.multiply(eq, pm_3d if notail else pm_4d)
+            ttnn.deallocate(eq)
+        else:
+            vlm2 = ttnn.multiply(vlm, eq)
+            ttnn.deallocate(vlm); ttnn.deallocate(eq)
+            vlm = vlm2
+
+    cl_l = ttnn.slice(q_d, [0, 0, 16], [Bn, N_QUERY, 32])
+    cl_m = ttnn.slice(m_d, [0, 0, 16], [Bn, N_KEY, 32])
+    ttnn.deallocate(q_d); ttnn.deallocate(m_d)
+
+    dlm_2d = ttnn.reshape(dlm, (M2, 3))
+    inv_u = vlm_u = None
+    if notail:
+        inv_u = ttnn.unsqueeze(inv_sq, -1)
+        vlm_u = ttnn.unsqueeze(vlm, -1)
+        inv_2d = ttnn.reshape(inv_u, (M2, 1))
+        vlm_2d = ttnn.reshape(vlm_u, (M2, 1))
+    else:
+        inv_2d = ttnn.reshape(inv_sq, (M2, 1))
+        vlm_2d = ttnn.reshape(vlm, (M2, 1))
+    pm_2d = ttnn.reshape(pm_4d, (M2, 1))
+
+    def _rafe_pair(wd3, wi1, wv1):
+        t0 = ttnn.linear(dlm_2d, wd3, compute_kernel_config=compute_kernel_config)
+        t1 = ttnn.multiply(inv_2d, wi1)
+        s = ttnn.add_(t0, t1)
+        ttnn.deallocate(t1)
+        t2 = ttnn.multiply(vlm_2d, wv1)
+        s = ttnn.add_(s, t2)
+        ttnn.deallocate(t2)
+        out = ttnn.multiply(s, vlm_2d)
+        ttnn.deallocate(s)
+        return out
+
+    p0 = _rafe_pair(w_d3_enc, w_i1_enc, w_v1_enc)
+    plm0_2d = _rafe_pair(w_d3_dm, w_i1_dm, w_v1_dm) if want_dm_aux else None
+    # unsqueeze/reshape on TILE_LAYOUT can alias storage; only free unique buffers after consumers finish.
+    ttnn.deallocate(dlm)
+    _freed = set()
+    for _t in (inv_2d, vlm_2d, inv_u, vlm_u, inv_sq, vlm):
+        if _t is not None and _t.is_allocated():
+            _a = _t.buffer_address()
+            if _a not in _freed:
+                _freed.add(_a)
+                ttnn.deallocate(_t)
+
+    cl_lm = ttnn.add(ttnn.unsqueeze(cl_l, 2), ttnn.unsqueeze(cl_m, 1))
+    ttnn.deallocate(cl_l); ttnn.deallocate(cl_m)
+    cl_lm_2d = ttnn.reshape(cl_lm, (M2, 16))
+    plm = ttnn.add_(p0, cl_lm_2d)
+    ttnn.deallocate(cl_lm)
+    _plm2 = ttnn.multiply(plm, pm_2d)
+    ttnn.deallocate(plm)
+    plm = _plm2
+    h = ttnn.relu(plm)
+    for i, (wt, bt) in enumerate(mlp):
+        h2 = ttnn.linear(h, wt, bias=bt, activation="relu" if i < 2 else None,
+                         compute_kernel_config=compute_kernel_config)
+        ttnn.deallocate(h)
+        h = h2
+    plm = ttnn.add_(plm, h)
+    ttnn.deallocate(h)
+    _plm2 = ttnn.multiply(plm, pm_2d)
+    ttnn.deallocate(plm)
+    plm = ttnn.reshape(_plm2, (B, nb, N_QUERY, N_KEY, 16))
+
+    # Derive mask_trunked (pm * valid) and attention mask_bias on device (saves 15.6 MB H2D).
+    if notail:
+        if pm_4d.is_allocated() and pm_4d.buffer_address() != pm_3d.buffer_address():
+            ttnn.deallocate(pm_4d)
+        pm_4d_s = ttnn.reshape(pm_3d, (B, nb, N_QUERY, N_KEY))
+        valid_4d = ttnn.transpose(valid_B, -2, -1)  # [B, nb, 1, N_KEY]
+        pm_tr_4d = ttnn.multiply(pm_4d_s, valid_4d)
+        ttnn.deallocate(pm_3d); ttnn.deallocate(valid_4d)
+        mb_1 = ttnn.subtract(pm_tr_4d, 1.0)
+        mb_2 = ttnn.multiply(mb_1, 1.0e9)
+        ttnn.deallocate(mb_1)
+        mb_B = ttnn.unsqueeze(mb_2, 2)  # [B, nb, 1, N_QUERY, N_KEY]
+        dm_aux_list = None
+        if want_dm_aux:
+            plm0_5d = ttnn.reshape(plm0_2d, (B, nb, N_QUERY, N_KEY, 16))
+            dm_aux_list = []
+            for k in range(B):
+                pm_k = ttnn.slice(pm_tr_4d, [k, 0, 0, 0], [k + 1, nb, N_QUERY, N_KEY])
+                dm_aux_list.append(dict(
+                    plm0_d=ttnn.slice(plm0_5d, [k, 0, 0, 0, 0], [k + 1, nb, N_QUERY, N_KEY, 16]),
+                    pm_d=ttnn.unsqueeze(pm_k, -1),
+                    mb_d=ttnn.slice(mb_B, [k, 0, 0, 0, 0], [k + 1, nb, 1, N_QUERY, N_KEY]),
+                ))
+            ttnn.deallocate(plm0_5d)
+        ttnn.deallocate(pm_tr_4d)
+        return plm, mb_B, dm_aux_list
+
+    pm_5d = ttnn.reshape(pm_4d, (B, nb, N_QUERY, N_KEY, 1))
+    valid_5d = ttnn.unsqueeze(valid_B, 2)  # [B, nb, 1, N_KEY, 1]
+    pm_tr_5d = ttnn.multiply(pm_5d, valid_5d)
+    ttnn.deallocate(pm_4d)
+    mb_1 = ttnn.subtract(pm_tr_5d, 1.0)
+    mb_2 = ttnn.multiply(mb_1, 1.0e9)
+    ttnn.deallocate(mb_1)
+    mb_B = ttnn.permute(mb_2, (0, 1, 4, 2, 3))  # [B, nb, 1, N_QUERY, N_KEY]
+    ttnn.deallocate(mb_2)
+
+    dm_aux_list = None
+    if want_dm_aux:
+        plm0_5d = ttnn.reshape(plm0_2d, (B, nb, N_QUERY, N_KEY, 16))
+        dm_aux_list = []
+        for k in range(B):
+            dm_aux_list.append(dict(
+                plm0_d=ttnn.slice(plm0_5d, [k, 0, 0, 0, 0], [k + 1, nb, N_QUERY, N_KEY, 16]),
+                pm_d=ttnn.slice(pm_tr_5d, [k, 0, 0, 0, 0], [k + 1, nb, N_QUERY, N_KEY, 1]),
+                mb_d=ttnn.slice(mb_B, [k, 0, 0, 0, 0], [k + 1, nb, 1, N_QUERY, N_KEY]),
+            ))
+        ttnn.deallocate(plm0_5d)
+    ttnn.deallocate(pm_tr_5d)
+    return plm, mb_B, dm_aux_list
+
+
+def prep_input_atom_encoder_raw(sd: dict, features: dict, aux: dict, precomputed=None) -> dict:
+    """Pure-host prep for device pair-embed + atom_pair_completion (TT_BIO_OF3_DEV_APC=1).
+    Avoids CPU ref_atom_embed pair linears (45 ms/f) and CPU 3-layer pair_mlp (112 ms/f)."""
+    enc = _sub(sd, "input_embedder.atom_attn_enc")
+    rafe = _sub(enc, "ref_atom_feature_embedder")
+    atom_mask = aux["atom_mask"]
+    n_atom, nb, NP = aux["n_atom"], aux["nb"], aux["NP"]
+    if precomputed is None:
+        singles, (dlm, vlm, inv_sq_dists) = ref_atom_inputs(features)
+    else:
+        singles, (dlm, vlm, inv_sq_dists) = precomputed
+    names = ("linear_ref_pos", "linear_ref_charge", "linear_ref_mask",
+             "linear_ref_element", "linear_ref_atom_chars")
+    cl = sum(_lin(x, rafe, n) for x, n in zip(singles, names))
+    cl_r = cl.relu()
+    lm_a = torch.cat([cl_r @ enc["linear_l.weight"].t().float(),
+                      cl_r @ enc["linear_m.weight"].t().float()], dim=-1)
+    cl_l_a, cl_m_a, pair_mask = convert_single_rep_to_blocks(
+        ql=lm_a, n_query=N_QUERY, n_key=N_KEY, atom_mask=atom_mask)
+    c_p = enc["linear_l.weight"].shape[0]
+    raw8 = torch.zeros(nb, N_QUERY, N_KEY, 8, dtype=torch.bfloat16)
+    raw8[..., 0:3] = dlm.to(torch.bfloat16)
+    raw8[..., 3:4] = inv_sq_dists.to(torch.bfloat16)
+    raw8[..., 4:5] = vlm.to(torch.bfloat16)
+    a_pad = torch.zeros(1, NP, 128)
+    a_pad[0, :n_atom] = cl
+    atom_mask_col = torch.zeros(1, NP, 1)
+    atom_mask_col[0, :n_atom, 0] = atom_mask
+    valid = (~aux["invalid_mask"]).float().reshape(1, nb, N_KEY, 1)
+    mask_bias = (1e9 * (aux["mask_trunked"] - 1)).reshape(1, nb, 1, N_QUERY, N_KEY)
+    kidx = aux["key_block_idxs"].reshape(1, nb * N_KEY).to(torch.int32)
+    return dict(
+        dev_apc=True,
+        raw8=raw8,
+        cl_l=cl_l_a[..., :c_p].to(torch.bfloat16).contiguous(),
+        cl_m=cl_m_a[..., c_p:].to(torch.bfloat16).contiguous(),
+        pm=pair_mask.unsqueeze(-1).to(torch.bfloat16).contiguous(),
+        a_pad=a_pad, atom_mask_col=atom_mask_col,
+        valid=valid, mask_bias=mask_bias, kidx=kidx)
+
+
+def _exec_dev_apc_plm(dev, compute_kernel_config, sd: dict, preppeds: list, nb: int):
+    w = _dev_apc_weights(dev, sd)
+    if w is None:
+        return None
+    w_raw_d, mlp = w
+    B = len(preppeds)
+    from .tenstorrent import upload
+    # Avoid 32x-64x host tile-padding on trailing dim=1 and broadcast dim=1 axes.
+    raw_rm = ttnn.from_torch(
+        torch.stack([p["raw8"] for p in preppeds], dim=0).reshape(B * nb * N_QUERY, N_KEY, 8).contiguous(),
+        layout=ttnn.ROW_MAJOR_LAYOUT, device=dev, dtype=ttnn.bfloat16)
+    raw_B = ttnn.to_layout(raw_rm, ttnn.TILE_LAYOUT)
+    ttnn.deallocate(raw_rm)
+    pm_2d = ttnn.from_torch(
+        torch.stack([p["pm"] for p in preppeds], dim=0).reshape(B * nb * N_QUERY, N_KEY).contiguous(),
+        layout=ttnn.TILE_LAYOUT, device=dev, dtype=ttnn.bfloat16)
+    pm_B = ttnn.unsqueeze(pm_2d, -1)
+    cl_l_3d = ttnn.from_torch(
+        torch.stack([p["cl_l"] for p in preppeds], dim=0).reshape(B * nb, N_QUERY, 16).contiguous(),
+        layout=ttnn.TILE_LAYOUT, device=dev, dtype=ttnn.bfloat16)
+    cl_l_B = ttnn.unsqueeze(cl_l_3d, 2)
+    cl_m_3d = ttnn.from_torch(
+        torch.stack([p["cl_m"] for p in preppeds], dim=0).reshape(B * nb, N_KEY, 16).contiguous(),
+        layout=ttnn.TILE_LAYOUT, device=dev, dtype=ttnn.bfloat16)
+    cl_m_B = ttnn.unsqueeze(cl_m_3d, 1)
+    M2_p0 = B * nb * N_QUERY * N_KEY
+    raw_2d = ttnn.reshape(raw_B, (M2_p0, 8))
+    p0 = ttnn.linear(raw_2d, w_raw_d, compute_kernel_config=compute_kernel_config)
+    ttnn.deallocate(raw_B)
+    cl_lm = ttnn.add(cl_l_B, cl_m_B)
+    ttnn.deallocate(cl_l_B)
+    ttnn.deallocate(cl_m_B)
+    # 2D [B*nb*NQ*NK, C] avoids ttnn.linear 3D batched loop (187 ms -> 11 ms at B=6).
+    M2 = B * nb * N_QUERY * N_KEY
+    p0_2d = ttnn.reshape(p0, (M2, 16))
+    cl_lm_2d = ttnn.reshape(cl_lm, (M2, 16))
+    plm = ttnn.add(p0_2d, cl_lm_2d)
+    ttnn.deallocate(p0)
+    ttnn.deallocate(cl_lm)
+    pm_2d_col = ttnn.reshape(pm_B, (M2, 1))
+    _plm2 = ttnn.multiply(plm, pm_2d_col)
+    ttnn.deallocate(plm)
+    plm = _plm2
+    h = ttnn.relu(plm)
+    for i, (wt, bt) in enumerate(mlp):
+        h2 = ttnn.linear(h, wt, bias=bt, activation="relu" if i < 2 else None,
+                         compute_kernel_config=compute_kernel_config)
+        ttnn.deallocate(h)
+        h = h2
+    plm = ttnn.add_(plm, h)
+    ttnn.deallocate(h)
+    _plm2 = ttnn.multiply(plm, pm_2d_col)
+    ttnn.deallocate(plm)
+    plm = _plm2
+    ttnn.deallocate(pm_B)
+    return ttnn.reshape(plm, (B, nb, N_QUERY, N_KEY, 16))
 
 
 def exec_input_atom_encoder(dev, compute_kernel_config, sd: dict, prepped: dict,
@@ -455,7 +875,7 @@ def exec_input_atom_encoder(dev, compute_kernel_config, sd: dict, prepped: dict,
 
 
 def exec_input_atom_encoder_many(dev, compute_kernel_config, sd: dict, preppeds: list,
-                                 auxs: list, at=None) -> list:
+                                 auxs: list, at=None, want_dm_aux: bool = False):
     """Batched ``exec_input_atom_encoder`` across B folds sharing ``(NP, nb)``.
     Runs one ``[B, NP, 128]`` ``input_atom_transformer`` forward + one host readback
     instead of B sequential calls + B syncs. Falls back per-fold if shapes differ."""
@@ -475,23 +895,92 @@ def exec_input_atom_encoder_many(dev, compute_kernel_config, sd: dict, preppeds:
         return upload(x if x.dtype == torch.bfloat16 else x.float(), ttnn.bfloat16, dev)
 
     a_pad_B = ft(torch.cat([p["a_pad"] for p in preppeds], dim=0))
-    plm_B = ft(torch.stack([p["plm"] for p in preppeds], dim=0))
     amc_B = ttnn.unsqueeze(ft(torch.cat([p["atom_mask_col"].squeeze(-1) for p in preppeds], dim=0)), -1)
     valid_B = ttnn.unsqueeze(ft(torch.cat([p["valid"].squeeze(-1) for p in preppeds], dim=0)), -1)
-    mb_B = ft(torch.cat([p["mask_bias"] for p in preppeds], dim=0))
+    dm_aux_list = None
+    if preppeds[0].get("compact_apc"):
+        res_c = _exec_compact_dev_plm(dev, compute_kernel_config, sd, preppeds, nb, NP, valid_B,
+                                      want_dm_aux=want_dm_aux)
+        if res_c is None:
+            raise RuntimeError("compact_apc weights unsupported (bias present)")
+        plm_B, mb_B, dm_aux_list = res_c
+    elif preppeds[0].get("dev_apc"):
+        plm_B = _exec_dev_apc_plm(dev, compute_kernel_config, sd, preppeds, nb)
+        mb_B = ft(torch.cat([p["mask_bias"] for p in preppeds], dim=0))
+    else:
+        plm_B = ft(torch.stack([p["plm"] for p in preppeds], dim=0))
+        mb_B = ft(torch.cat([p["mask_bias"] for p in preppeds], dim=0))
     kidx_host = [p["kidx"] for p in preppeds]
     s_pad_B = ttnn.clone(a_pad_B)
     ql_d = at(a_pad_B, s_pad_B, plm_B, amc_B, kidx_host, valid_B,
               mb_B, NP, NP, nb, kidx_host=kidx_host)
-    ql_B = ttnn.to_torch(ql_d).float().reshape(B, NP, 128)
-    for t in (ql_d, a_pad_B, s_pad_B, plm_B, amc_B, valid_B, mb_B):
-        ttnn.deallocate(t)
-    lq_w = _sub(enc, "linear_q")["0.weight"].float()
-    ais = []
-    for k, aux in enumerate(auxs):
-        n_atom = aux["n_atom"]
-        q = F.linear(ql_B[k, :n_atom] * aux["atom_mask"][:, None], lq_w).relu()
-        ais.append(aux["atom_to_token_mean"] @ q)
+    n_tok0 = int(auxs[0]["atom_to_token_mean"].shape[0])
+    use_dev_lq = (
+        env_flag("TT_BIO_OF3_DEV_LQ", DEV_LQ)
+        and all(int(a["atom_to_token_mean"].shape[0]) == n_tok0 for a in auxs[1:])
+        and n_tok0 % 32 == 0 and NP % 32 == 0
+    )
+    if use_dev_lq:
+        from . import sparse_bmm as _sbmm
+        lq_key = (id(dev), "of3_ie_lq_w", int(_sub(enc, "linear_q")["0.weight"].data_ptr()))
+        w_cache = globals().setdefault("_IE_LQ_W_CACHE", {})
+        w_q_d = w_cache.get(lq_key)
+        if w_q_d is None:
+            w_q_d = ttnn.from_torch(
+                _sub(enc, "linear_q")["0.weight"].t().contiguous(),
+                layout=ttnn.TILE_LAYOUT, device=dev, dtype=ttnn.bfloat16)
+            w_cache[lq_key] = w_q_d
+        ql_m = ttnn.multiply(ql_d, amc_B)
+        ttnn.deallocate(ql_d)
+        q_d = ttnn.linear(ql_m, w_q_d, activation="relu",
+                          compute_kernel_config=compute_kernel_config)
+        ttnn.deallocate(ql_m)
+        mean_parts = []
+        for aux in auxs:
+            mk = aux["atom_to_token_mean"].float()
+            na = int(aux["n_atom"])
+            if NP > na:
+                mk = F.pad(mk, (0, NP - na), value=0.0)
+            mean_parts.append(mk)
+        mean_st = torch.stack(mean_parts, dim=0)
+        sp_buf, sp_ks = _sbmm.window_starts(mean_st)
+        ai_d = None
+        if sp_buf is not None:
+            wc = _sbmm.pack_windows(mean_st, sp_buf, sp_ks)
+            wc_d = ttnn.from_torch(wc, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev)
+            st_d = ttnn.from_torch(sp_buf, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=dev)
+            ai_d = _sbmm.sparse_bmm(wc_d, q_d, st_d, sp_ks, compute_kernel_config=compute_kernel_config)
+            ttnn.deallocate(wc_d); ttnn.deallocate(st_d)
+        if ai_d is None:
+            m_d = ttnn.from_torch(mean_st, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev)
+            ai_d = ttnn.matmul(m_d, q_d, compute_kernel_config=compute_kernel_config)
+            ttnn.deallocate(m_d)
+        ttnn.deallocate(q_d)
+        ai_B = ttnn.to_torch(ai_d).float().reshape(B, n_tok0, 384)
+        ttnn.deallocate(ai_d)
+        for t in (a_pad_B, s_pad_B, plm_B, amc_B, valid_B, mb_B):
+            ttnn.deallocate(t)
+        ais = [ai_B[k] for k in range(B)]
+    else:
+        ql_B = ttnn.to_torch(ql_d).float().reshape(B, NP, 128)
+        for t in (ql_d, a_pad_B, s_pad_B, plm_B, amc_B, valid_B, mb_B):
+            ttnn.deallocate(t)
+        lq_w = _sub(enc, "linear_q")["0.weight"].float()
+        if env_flag("TT_BIO_OF3_BATCH_LQ", False):
+            am_pad = torch.zeros(B, NP, 1, dtype=ql_B.dtype)
+            for k, aux in enumerate(auxs):
+                na = aux["n_atom"]
+                am_pad[k, :na, 0] = aux["atom_mask"]
+            q_B = F.linear(ql_B * am_pad, lq_w).relu()
+            ais = [aux["atom_to_token_mean"] @ q_B[k, :aux["n_atom"]] for k, aux in enumerate(auxs)]
+        else:
+            ais = []
+            for k, aux in enumerate(auxs):
+                n_atom = aux["n_atom"]
+                q = F.linear(ql_B[k, :n_atom] * aux["atom_mask"][:, None], lq_w).relu()
+                ais.append(aux["atom_to_token_mean"] @ q)
+    if want_dm_aux:
+        return ais, dm_aux_list
     return ais
 
 

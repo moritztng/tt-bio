@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import contextlib
+import importlib
 import math
+import os
 from dataclasses import dataclass
 
 import torch
@@ -177,7 +180,26 @@ FAST_LEVERS = NORMAL_LEVERS | {"dit_s16", "diffusion_bf16", "trimul_t1", "trimul
 # reproducible median 0.091 A). Both levers are already in WH_FAST_LEVERS (wh_f_g2, 9ba376a168). 512-token page fold on
 # .103 at 1000 MHz (wh_n_ab7, warm medians): OpenFold3 15.299 -> 14.695 s (-3.95%), OpenBind-0 17.072 -> 16.600 s
 # (-2.76%). Warm 5-sample medians on those 11 complexes (wh_n_g2): OpenFold3 -5.39%, OpenBind-0 -3.95%.
-WH_NORMAL_LEVERS = NORMAL_LEVERS - {"trimul_t2cm"} | {"trimul_bres", "conf_dev_s", "ref_memo"}
+# triatt_sdpa_tail, triatt_sdpa_f32s, trimul_x8, pair_x8t, triatt_tail_bias, triatt_head_groups,
+# trimul_skip_ones_mask, dit_qbox, dit_q128, dit_sdpa_rd, dit_mask_chain, dit_mask_mcast, triatt_tail_t_pipe, ws_psilu
+# join Wormhole normal on the 11-set normal grade (wh_n_g3, .103, 44 paired folds per model, 0 failed/non-finite,
+# 2026-12-21, AICLK 1000 MHz, wa142ba315c bit-exact WH defaults in triatt_ln / triatt_sdpa_tail), PASS on both:
+# OpenFold3 CA-lDDT -0.0010 [-0.0028, +0.0004], pLDDT -0.0001 [-0.0010, +0.0008], DockQ -0.0169 [-0.0552, +0.0044],
+# ipTM -0.0069 [-0.0163, +0.0004], docking 23 -> 22/44, top pose median 0.560 A (floor 1.333 A; reproducible
+# 9DBP/9TY2 median 0.114 A); OpenBind-0 CA-lDDT -0.0005 [-0.0017, +0.0004], pLDDT -0.0002 [-0.0008, +0.0005],
+# DockQ -0.0008 [-0.0089, +0.0053], ipTM +0.0025 [-0.0008, +0.0063], docking 27 -> 27/44, top pose median 0.542 A
+# (floor 1.311 A; reproducible 28VJ/9LLG/9LV4 median 0.364 A). Warm 5-sample medians on those 11 complexes (1000 MHz):
+# OpenFold3 -2.80% (-3.76% to -0.85%, 11/11 faster), OpenBind-0 -3.38% (-3.76% to -1.12%, 11/11 faster); the 7-lever
+# n2-over-n1 delta is bit-exact (EQ 44/44 both models) and accounts for -2.33% OF3 / -3.20% OB. 512-token page fold
+# on .103 at 999-1000 MHz (wh_a142_ab, warm medians): OpenFold3 14.750 -> 13.917 s (-5.65%), OpenBind-0 16.507 ->
+# 15.866 s (-3.88%). The 5 dit_qbox/q128/sdpa_rd/mask_chain/mask_mcast levers stay out of WH_FAST_LEVERS because they
+# were +0.79% / +1.09% slower there (wh_tri_f_ab1).
+WH_NORMAL_LEVERS = NORMAL_LEVERS - {"trimul_t2cm"} | {
+    "trimul_bres", "conf_dev_s", "ref_memo",
+    "triatt_sdpa_tail", "triatt_sdpa_f32s", "trimul_x8", "pair_x8t",
+    "triatt_tail_bias", "triatt_head_groups", "trimul_skip_ones_mask",
+    "dit_qbox", "dit_q128", "dit_sdpa_rd", "dit_mask_chain", "dit_mask_mcast",
+    "triatt_tail_t_pipe", "ws_psilu"}
 # Per-model additions to the normal set, each with the grade the other model failed. OpenFold3 takes the bf16 DiT in
 # normal mode; OpenBind-0 failed its Wormhole grade and keeps the fp32 DiT on both parts.
 # Wormhole, the stack dit_s16, diffusion_bf16, dit_fuse, dit_l1 on top of WH_NORMAL_LEVERS, 11-set normal grade, paired
@@ -230,9 +252,22 @@ WH_NORMAL_MODEL_LEVERS = {**NORMAL_MODEL_LEVERS,
 # .103 at 1000 MHz (wh_f_ab4, warm medians): OpenFold3 13.503 -> 13.020 s (-3.58%, proc_cpu_s 19.89 -> 13.06),
 # OpenBind-0 13.564 -> 12.900 s (-4.90%, proc_cpu_s 20.66 -> 13.14). ws_resid stays out: it failed OpenFold3 in
 # both wh_f_g1 and wh_f_g2 (docking 23 -> 20/44, -6.8 points).
+# triatt_sdpa_tail, triatt_sdpa_f32s, triatt_tail_bias, triatt_head_groups, trimul_skip_ones_mask, trimul_x8,
+# pair_x8t, adaln_mod, trimul_t1b8, ws_ln, ws_ln_t1l1 join Wormhole fast on the 11-set fast grade (wh_f_g3, .103,
+# 44 paired folds per model, 0 failed/non-finite, 2026-12-21, wa142ba315c bit-exact WH defaults in triatt_ln /
+# triatt_sdpa_tail), PASS on both: OpenFold3 CA-lDDT -0.0013 [-0.0047, +0.0008], pLDDT +0.0001 [-0.0021, +0.0022],
+# DockQ -0.0101 [-0.0305, +0.0014], ipTM -0.0100 [-0.0329, +0.0060], docking 23 -> 22/44, top pose median 0.618 A
+# (floor 1.751 A; reproducible 9TY2 median 0.170 A); OpenBind-0 CA-lDDT +0.0001 [-0.0011, +0.0014], pLDDT +0.0003
+# [-0.0007, +0.0016], DockQ -0.0016 [-0.0107, +0.0080], ipTM +0.0092 [+0.0011, +0.0198], docking 24 -> 25/44, top
+# pose median 0.398 A (floor 1.198 A; reproducible 9LLG median 0.060 A). Warm 5-sample medians on those 11 complexes:
+# OpenFold3 -1.58% (-1.13% to -2.61%), OpenBind-0 -1.76% (-0.60% to -2.50%). 512-token page fold on .103 at 981-1000 MHz
+# (wh_a142_ab, warm medians): OpenFold3 12.842 -> 11.650 s (-9.28%), OpenBind-0 12.818 -> 11.600 s (-9.50%).
+# Without ws_ln+ws_ln_t1l1 (f1) OpenFold3 failed (9HL2 DockQ -0.578, docking 23 -> 19/44).
 WH_FAST_LEVERS = FAST_LEVERS - {"ws_lofi", "trimul_t2cm", "trimul_bres_hifi2"} | {
     "trimul_t1_psig", "trimul_t2_psig", "trimul_t2fold", "triatt_tail_t_pipe", "dit_kv_res", "dit_kl1",
-    "conf_dev_s", "triatt_k1", "ref_memo"}
+    "conf_dev_s", "triatt_k1", "ref_memo",
+    "triatt_sdpa_tail", "triatt_sdpa_f32s", "triatt_tail_bias", "triatt_head_groups",
+    "trimul_skip_ones_mask", "trimul_x8", "pair_x8t", "adaln_mod", "trimul_t1b8", "ws_ln", "ws_ln_t1l1"}
 # OpenFold3 on Blackhole serves its own sets on top of the shared ones (OpenBind-0 keeps the shared ones): the
 # Boltz-2 Blackhole trunk levers (tri-attention tail, trimul x8, opm_b8) with trimul_x8 replacing trimul_t2cm, plus
 # ref_memo (one reference conformer per residue type). Normal adds the pair-transition group too; --fast leaves that
@@ -260,10 +295,41 @@ _OF3_BH_FAST_2X = frozenset({
     "trimul_t1_fgate", "trimul_t1_fgmask", "trimul_ln_fused", "trimul_t1_gwrp4",
     "trimul_t1_xn8", "trimul_t1_lut2z", "triatt_lofi", "ws_resid",
 })
+_OF3_BH_FAST_25X = frozenset({
+    "adaln_mod", "atom_dit_fuse", "of3_nproj_pre", "of3_alg_update",
+    "trimul_t1_il4", "trimul_t2_wmc", "triatt_tail_wmc", "trimul_t1_wstream",
+    "dit_mask_bf16", "dit_mask_chain", "dit_mask_mcast", "dit_kv_res",
+    "dit_sparse_a2t", "trimul_bres_lofi", "ws_ln_resid", "triatt_q10",
+    "trimul_sig_lut2", "trimul_t1_lofi",
+    "pair_trans_pb", "pair_trans_pb_lofi", "pair_ln", "transition_b8",
+})
+_OF3_T1_NB_8 = {(4, 8, 4): 8, (4, 16, 4): 8, (8, 16, 8): 8, (12, 16, 12): 8}
+SASA_PN = 1000
+_OF3_BH_FAST_KNOBS = (
+    ("triatt_sdpa_tail", "K_BUF_OVERRIDE", 2),
+    ("triatt_sdpa_tail", "FAST_RECIP", 2),
+    ("trimul_tail", "T1_GATH_WR", 1),
+    ("trimul_tail", "T1_ZPIPE", 2),
+    ("trimul_tail", "T1_WPAIR_OP", 1),
+    ("trimul_tail", "T1_GOUT_FL", 3),
+    ("trimul_tail", "GIN_MOVE_NB", 8),
+    ("trimul_tail", "T1_LUT2Z_PIPE", True),
+    ("trimul_tail", "T1_FG_G8", True),
+    ("trimul_tail", "T2_STAGE_DBL", True),
+    ("trimul_tail", "T2_WOVERLAP", True),
+    ("trimul_tail", "T2_RD_GZ", 1),
+    ("trimul_tail", "T2_PSIG_FIRST", True),
+    ("bmm_res", "W_TRID", True),
+    ("openfold3_confidence", "PACK_D2H", True),
+    ("openfold3_sample_diffusion", "COMPACT_MEAN", True),
+    ("openfold3_host_prep", "COMPACT_APC", True),
+    ("openfold3_host_prep", "DEV_LQ", True),
+    ("openfold3_fold", "SASA_PN", 200),
+)
 BH_MODEL_LEVERS = {"openfold3": (
     NORMAL_LEVERS - {"trimul_t2cm"} | NORMAL_MODEL_LEVERS["openfold3"] | _OF3_BH_TRUNK
     | {"pair_trans_pb", "ws_resid", "transition_b8", "pair_ln"},
-    FAST_LEVERS - {"trimul_t2cm"} | _OF3_BH_TRUNK | {"ws_lut2", "dit_hifi2"} | _OF3_BH_FAST_2X)}
+    FAST_LEVERS - {"trimul_t2cm"} | _OF3_BH_TRUNK | {"ws_lut2", "dit_hifi2"} | _OF3_BH_FAST_2X | _OF3_BH_FAST_25X)}
 
 def kabsch_rmsd(pred_ca, gt_ca):
     """Optimal-superposition Cα-RMSD (Kabsch). pred_ca, gt_ca: [N, 3].
@@ -335,7 +401,12 @@ while True:
     payload = _read_exact(n)
     if payload is None:
         break
-    chains_meta, coords = pickle.loads(payload)
+    msg = pickle.loads(payload)
+    if len(msg) == 3:
+        chains_meta, coords, sasa_pn = msg
+    else:
+        chains_meta, coords = msg
+        sasa_pn = 1000
     values = []
     for idxs, res_ids, res_names, vdw, maxima in chains_meta:
         n_a = len(idxs)
@@ -343,7 +414,7 @@ while True:
         arr.coord = coords[idxs]
         arr.res_id = res_ids
         arr.res_name = res_names
-        atom_sasa = struc.sasa(arr, vdw_radii=vdw)
+        atom_sasa = struc.sasa(arr, vdw_radii=vdw, point_number=sasa_pn)
         residue_sasa = struc.apply_residue_wise(arr, atom_sasa, np.sum)
         rasa = np.clip(residue_sasa / maxima, 0, 1)
         half = 12
@@ -395,7 +466,8 @@ class _SasaWorkerPool:
             self._rr += 1
         proc = self._procs[idx]
         lock = self._locks[idx]
-        data = pickle.dumps((chains_meta, coords_np), protocol=pickle.HIGHEST_PROTOCOL)
+        sasa_pn = int(os.environ.get("TT_BIO_OF3_SASA_PN", str(SASA_PN)))
+        data = pickle.dumps((chains_meta, coords_np, sasa_pn), protocol=pickle.HIGHEST_PROTOCOL)
         with lock:
             proc.stdin.write(struct.pack("<I", len(data)))
             proc.stdin.write(data)
@@ -571,7 +643,7 @@ def build_dm_device_aux(dev, ft, *, cl0, plm0, atom_mask, atom_to_token_index,
                         npe_q_indices, npe_k_indices, zij_mask, key_block_idxs,
                         invalid_mask, mask_trunked, atom_to_token_mean,
                         token_mask, n_atom, n_token, nb, NP, n_tok_pad,
-                        cl0_d=None, plm0_d=None, for_many=False):
+                        cl0_d=None, plm0_d=None, pm_d=None, mb_d=None, for_many=False):
     """Mirror the device DiffusionModule aux setup validated in
     tests/test_openfold3_sample_diffusion.py (the exact tensor shapes/dtypes the
     gated OF3DiffusionModule consumes), so fold() feeds the sampler identically.
@@ -599,8 +671,8 @@ def build_dm_device_aux(dev, ft, *, cl0, plm0, atom_mask, atom_to_token_index,
     kidx = key_block_idxs.reshape(1, nb * 128).to(torch.int32)
     kidx_tt = ttnn.from_torch(kidx, layout=ttnn.ROW_MAJOR_LAYOUT, device=dev, dtype=ttnn.uint32)
     valid = (~invalid_mask).float().reshape(1, nb, 128, 1)
-    mask_bias = (1e9 * (mask_trunked - 1)).reshape(1, nb, 1, 32, 128)
-    pair_mask_m = mask_trunked.reshape(1, nb, 32, 128, 1)
+    mask_bias = None if mb_d is not None else (1e9 * (mask_trunked - 1)).reshape(1, nb, 1, 32, 128)
+    pair_mask_m = None if pm_d is not None else mask_trunked.reshape(1, nb, 32, 128, 1)
     tok_pad = torch.zeros(n_tok_pad, dtype=torch.float32); tok_pad[:n_token] = token_mask.float()
 
     def ft_col(x):
@@ -608,15 +680,18 @@ def build_dm_device_aux(dev, ft, *, cl0, plm0, atom_mask, atom_to_token_index,
         # of mask); upload without it and add the unit dim on the card. Same values, same tiles.
         return ttnn.unsqueeze(ft(x.squeeze(-1)), -1)
 
+    tok_pad_tt = ft(tok_pad.reshape(1, n_tok_pad))
     return dict(
         cl0_d=cl0_d, plm0_d=plm0_d,
-        amc_d=ft(amc), amc_na_d=None if for_many else ft(amc_na),
+        amc_d=ft_col(amc), amc_na_d=None if for_many else ft_col(amc_na),
         idx_tt=idx_tt, flat_tt=flat_tt,
         zij_mask_d=ft_col(zij_mask.unsqueeze(0).unsqueeze(-1)),
-        kidx_tt=kidx_tt, valid_d=ft_col(valid), mb_d=ft(mask_bias), pm_d=ft_col(pair_mask_m),
+        kidx_tt=kidx_tt, valid_d=ft_col(valid),
+        mb_d=mb_d if mb_d is not None else ft(mask_bias),
+        pm_d=pm_d if pm_d is not None else ft_col(pair_mask_m),
         mean_d=None if for_many else ft(atom_to_token_mean.unsqueeze(0)),
-        tok_pad_tt=ft(tok_pad.reshape(1, n_tok_pad)),
-        tok_col_pad_tt=ft(tok_pad.reshape(1, n_tok_pad, 1)),
+        tok_pad_tt=tok_pad_tt,
+        tok_col_pad_tt=ttnn.unsqueeze(tok_pad_tt, -1),
     )
 
 
@@ -655,9 +730,34 @@ class OpenFold3(Module):
         else:
             normal, fast = BH_MODEL_LEVERS.get(
                 model, (NORMAL_LEVERS | NORMAL_MODEL_LEVERS.get(model, frozenset()), FAST_LEVERS))
+        self._model = model
         self._levers = _T.model_levers(normal, fast, spec=levers)
-        with _T.lever_scope(self._levers):
+        self._bh_fast_knobs = (
+            not _T.is_wormhole() and model == "openfold3" and _OF3_BH_FAST_2X <= self._levers
+        )
+        with _T.lever_scope(self._levers), self.bh_fast_scope():
             self._build(sd, compute_kernel_config, num_cycles)
+
+    @contextlib.contextmanager
+    def bh_fast_scope(self):
+        """Apply verified OF3 Blackhole --fast module knobs for the duration of a build/fold."""
+        if not getattr(self, "_bh_fast_knobs", False):
+            yield
+            return
+        saved = []
+        for mod_name, attr, value in _OF3_BH_FAST_KNOBS:
+            mod = importlib.import_module(f"tt_bio.{mod_name}")
+            saved.append((mod, attr, getattr(mod, attr)))
+            setattr(mod, attr, value)
+        tt_mod = importlib.import_module("tt_bio.trimul_tail")
+        prev_nb = tt_mod.T1_NB
+        saved.append((tt_mod, "T1_NB", prev_nb))
+        tt_mod.T1_NB = {**dict(prev_nb), **_OF3_T1_NB_8}
+        try:
+            yield
+        finally:
+            for mod, attr, prev in reversed(saved):
+                setattr(mod, attr, prev)
 
     def _build(self, sd, compute_kernel_config, num_cycles):
         # The `lofi` / `acc_off` levers reach every stage through this one config.
@@ -823,6 +923,20 @@ class OpenFold3(Module):
              token_mask, dm_aux_host, n_atom, n_token, no_rollout_steps, seed,
              no_samples=1, confidence_aux_host=None, progress_fn=None,
              template_slots=None, max_parallel_samples=None, distogram=True):
+        with self.bh_fast_scope():
+            return self._fold_inner(
+                template_feat=template_feat, msa_feat=msa_feat, s_input=s_input,
+                relpos=relpos, token_bonds=token_bonds, token_mask=token_mask,
+                dm_aux_host=dm_aux_host, n_atom=n_atom, n_token=n_token,
+                no_rollout_steps=no_rollout_steps, seed=seed, no_samples=no_samples,
+                confidence_aux_host=confidence_aux_host, progress_fn=progress_fn,
+                template_slots=template_slots, max_parallel_samples=max_parallel_samples,
+                distogram=distogram)
+
+    def _fold_inner(self, *, template_feat, msa_feat, s_input, relpos, token_bonds,
+                    token_mask, dm_aux_host, n_atom, n_token, no_rollout_steps, seed,
+                    no_samples=1, confidence_aux_host=None, progress_fn=None,
+                    template_slots=None, max_parallel_samples=None, distogram=True):
         """Run the device input glue + trunk and confidence-rank fresh rollouts.
 
         ``msa_feat`` is the searched, post-subsample 34-channel MSA input. The returned
@@ -868,7 +982,7 @@ class OpenFold3(Module):
             relpos = relpos[1][relpos[0].long()] if tok_pad else None
         elif not pair_bucketed:
             relpos_dev = ft(relpos.unsqueeze(0))
-        token_bonds_dev = ft(token_bonds.unsqueeze(0).unsqueeze(-1))
+        token_bonds_dev = ttnn.unsqueeze(ft(token_bonds.unsqueeze(0)), -1)
         if tok_pad:
             # Trunk-local padded copies. The sampler keeps the unpadded s_input / relpos it has
             # always had, so nothing on the diffusion path moves; these are freed after the trunk.
@@ -994,9 +1108,15 @@ class OpenFold3(Module):
         return OpenFold3FoldResult(samples, confidence, best_index)
 
     @_T.under_lever_scope
-    @_T.under_lever_scope
     def fold_many(self, targets: list[dict], *, no_rollout_steps: int,
                   progress_fn=None, distogram: bool = False):
+        with self.bh_fast_scope():
+            return self._fold_many_inner(
+                targets, no_rollout_steps=no_rollout_steps,
+                progress_fn=progress_fn, distogram=distogram)
+
+    def _fold_many_inner(self, targets: list[dict], *, no_rollout_steps: int,
+                         progress_fn=None, distogram: bool = False):
         """Fold B distinct targets sharing `(n_token, NP, nb)` in ONE batched diffusion rollout.
 
         Each target runs its own trunk, diffusion conditioning pair, and atom-encoder invariants
@@ -1036,9 +1156,10 @@ class OpenFold3(Module):
                 f"fold_many target {k} bucket mismatch")
 
         # Launch per-target diffusion RNG draws on CPU while trunks run on device.
+        _sw_req = max(B, int(os.environ.get("TT_BIO_OF3_SASA_WORKERS", str(B))))
         pool = self.__dict__.get("_host_pool_many")
-        if pool is None:
-            pool = ThreadPoolExecutor(max_workers=min(4, max(1, B)), thread_name_prefix="of3-dis")
+        if pool is None or pool._max_workers < _sw_req:
+            pool = ThreadPoolExecutor(max_workers=max(1, _sw_req), thread_name_prefix="of3-dis")
             self._host_pool_many = pool
         noise_schedule = create_noise_schedule(no_rollout_steps, **self.ns_cfg)
         n_atoms_pre = [int(tk["n_atom"]) for tk in targets]
@@ -1082,14 +1203,14 @@ class OpenFold3(Module):
                 relpos = relpos[1][relpos[0].long()] if tok_pad else None
             elif not pair_bucketed:
                 relpos_dev = ft(relpos.unsqueeze(0))
-            token_bonds_dev = ft(token_bonds.unsqueeze(0).unsqueeze(-1))
+            token_bonds_dev = ttnn.unsqueeze(ft(token_bonds.unsqueeze(0)), -1)
             if tok_pad:
                 q = pad_poison()
                 _pad2 = lambda t: F.pad(t, (0, 0, 0, tok_pad, 0, tok_pad), value=q)
                 s_input_t = ft(F.pad(s_input, (0, 0, 0, tok_pad), value=q).unsqueeze(0))
                 relpos_t = ft(_pad2(relpos).unsqueeze(0))
-                token_bonds_t = ft(F.pad(token_bonds, (0, tok_pad, 0, tok_pad), value=q)
-                                   .unsqueeze(0).unsqueeze(-1))
+                token_bonds_t = ttnn.unsqueeze(
+                    ft(F.pad(token_bonds, (0, tok_pad, 0, tok_pad), value=q).unsqueeze(0)), -1)
                 tmpl_h = {key: _pad2(v) for key, v in template_feat.items()}
                 msa_d = F.pad(msa_feat, (0, 0, 0, tok_pad), value=q).unsqueeze(0)
                 _, pair_mask_pad, attn_mask_pad = token_pad_masks_tt(n_token, n_tok_trunk, self.device)
@@ -1118,7 +1239,7 @@ class OpenFold3(Module):
                 ttnn.deallocate(token_bonds_dev)
 
             tm_pair = F.pad(token_mask, (0, tok_pad)) if pair_bucketed else token_mask
-            pair_mask_dev = ft((tm_pair[:, None] * tm_pair[None, :]).unsqueeze(-1).unsqueeze(0))
+            pair_mask_dev = ttnn.unsqueeze(ft((tm_pair[:, None] * tm_pair[None, :]).unsqueeze(0)), -1)
             tok_mask_dev = ft(token_mask.reshape(1, n_token, 1))
 
             # Build conditioned pair + atom-encoder invariants now and free transient inputs
@@ -1141,6 +1262,9 @@ class OpenFold3(Module):
             if zij_pad is not zij_cond:
                 ttnn.deallocate(zij_cond)
 
+            prep_dm_fn = tk.get("prepare_dm")
+            if prep_dm_fn is not None:
+                prep_dm_fn(tk)
             aux = build_dm_device_aux(
                 self.device, ft,
                 cl0=dm_aux_host["cl0"], plm0=dm_aux_host["plm0"],
@@ -1155,7 +1279,8 @@ class OpenFold3(Module):
                 atom_to_token_mean=dm_aux_host["atom_to_token_mean"],
                 token_mask=token_mask, n_atom=n_atom, n_token=n_token, nb=nb, NP=NP,
                 n_tok_pad=n_tok_pad,
-                cl0_d=dm_aux_host.get("cl0_d"), plm0_d=dm_aux_host.get("plm0_d"), for_many=True)
+                cl0_d=dm_aux_host.get("cl0_d"), plm0_d=dm_aux_host.get("plm0_d"),
+                pm_d=dm_aux_host.get("pm_d"), mb_d=dm_aux_host.get("mb_d"), for_many=True)
 
             cl_pad_k, plm_k = self.sampler.dm._invariants(
                 _to_act(aux["cl0_d"]), _to_act(aux["plm0_d"]), _to_act(s_trunk_d), zij_pad,
@@ -1195,7 +1320,7 @@ class OpenFold3(Module):
             n_atoms, NP, nb, n_token, n_tok_pad,
             [r[1] for r in rollouts], [r[2] for r in rollouts], [r[3] for r in rollouts],
             t_l, c_tau_l, self.step_scale, progress_fn=progress_fn, pre_smp=pre_smp_packed,
-            kidx_host=kidx_host_list)
+            kidx_host=kidx_host_list, tok_masks_host=[t["token_mask"] for t in targets])
         del rollouts
 
         # Free diffusion-only device tensors before confidence heads
@@ -1208,7 +1333,8 @@ class OpenFold3(Module):
         sasa_pool = self.__dict__.get("_sasa_pool")
         if sasa_pool is None and B > 1:
             try:
-                sasa_pool = _SasaWorkerPool(min(4, B))
+                _sw = int(os.environ.get("TT_BIO_OF3_SASA_WORKERS", str(B)))
+                sasa_pool = _SasaWorkerPool(max(1, _sw))
                 self._sasa_pool = sasa_pool
             except Exception:
                 sasa_pool = None
@@ -1234,9 +1360,9 @@ class OpenFold3(Module):
                                            defer_post=True)
                 post_futs.append(pool.submit(post_fn))
                 if "z_ij_d" in shared:
-                    li_d, lj_d, tables_d = shared["z_ij_d"]
-                    for t in (li_d, lj_d, *tables_d):
-                        ttnn.deallocate(t)
+                    li_d, lj_d, _tables_d = shared["z_ij_d"]
+                    ttnn.deallocate(li_d)
+                    ttnn.deallocate(lj_d)
             else:
                 post_futs.append(None)
             for t in (si_trunks[k], si_inputs[k], zij_trunks[k]):

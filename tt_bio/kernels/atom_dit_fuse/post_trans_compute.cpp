@@ -24,9 +24,15 @@
 constexpr uint32_t KT = get_compile_time_arg_val(0); // 4
 constexpr uint32_t HT = 2 * KT;                      // 8
 constexpr uint32_t WO_T = KT * KT;                   // 16
+#if defined(TWO_PROD) && TWO_PROD
+constexpr uint32_t W123_T = KT * 4 * KT;             // 64
+constexpr uint32_t WB2A_T = HT * KT;                 // 32
+constexpr uint32_t W123_N = 4 * KT;                  // 16
+#else
 constexpr uint32_t W123_T = KT * 6 * KT;             // 96
 constexpr uint32_t WB2A_T = HT * KT;                 // 32
 constexpr uint32_t W123_N = 6 * KT;                  // 24
+#endif
 
 constexpr uint32_t cb_wo = tt::CBIndex::c_0;
 constexpr uint32_t cb_w123 = tt::CBIndex::c_1;
@@ -196,6 +202,14 @@ void kernel_main() {
         MATH((ckernel::sfpu::_dit_ew_sfpu_init_()));
         for (uint32_t c = 0; c < HT; ++c) {
             tile_regs_acquire();
+#if defined(TWO_PROD) && TWO_PROD
+            for (uint32_t m = 0; m < KT; ++m) {
+                const uint32_t wb = m * W123_N + c;
+                matmul_tiles(cb_act, cb_w123, m, wb, 0);          // linear_b (sw) -> DST0
+                matmul_tiles(cb_act, cb_w123, m, wb + HT, 1);     // linear_a (gt) -> DST1
+            }
+            dit_ew_f32_tile<2, 1, 1>(0);                          // sw * silu(gt) -> DST0
+#else
             for (uint32_t m = 0; m < KT; ++m) {
                 const uint32_t wb = m * W123_N + c;
                 matmul_tiles(cb_act, cb_w123, m, wb, 0);
@@ -203,6 +217,7 @@ void kernel_main() {
                 matmul_tiles(cb_act, cb_w123, m, wb + HT, 2);
             }
             dit_ew_f32_tile<3, 2, 1>(0);
+#endif
             tile_regs_commit();
             tile_regs_wait();
             pack_tile(0, cb_h);

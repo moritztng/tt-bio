@@ -34,21 +34,30 @@ def test_a_model_names_its_own_sets_and_the_harness_switch_still_wins(monkeypatc
     assert of3.FAST_LEVERS - of3.WH_FAST_LEVERS == {"ws_lofi", "trimul_t2cm", "trimul_bres_hifi2"}   # LoFi/HiFi2-bres BH-only; plain T2 faster on WH
     assert of3.WH_FAST_LEVERS <= set(T.LEVERS) and of3.WH_FAST_LEVERS - of3.FAST_LEVERS == {
         "trimul_t1_psig", "trimul_t2_psig", "trimul_t2fold", "triatt_tail_t_pipe", "dit_kv_res", "dit_kl1",
-        "conf_dev_s", "triatt_k1", "ref_memo"}
-    assert of3.NORMAL_LEVERS <= of3.FAST_LEVERS and of3.WH_NORMAL_LEVERS <= of3.WH_FAST_LEVERS
-    assert of3.WH_NORMAL_LEVERS ^ of3.NORMAL_LEVERS == {"trimul_bres", "trimul_t2cm", "conf_dev_s", "ref_memo"}
+        "conf_dev_s", "triatt_k1", "ref_memo",
+        "triatt_sdpa_tail", "triatt_sdpa_f32s", "triatt_tail_bias", "triatt_head_groups",
+        "trimul_skip_ones_mask", "trimul_x8", "pair_x8t", "adaln_mod", "trimul_t1b8", "ws_ln", "ws_ln_t1l1"}
+    assert of3.NORMAL_LEVERS <= of3.FAST_LEVERS
+    _wh_n_only = {"dit_qbox", "dit_q128", "dit_sdpa_rd", "dit_mask_chain", "dit_mask_mcast"}
+    assert of3.WH_NORMAL_LEVERS - of3.WH_FAST_LEVERS == _wh_n_only   # bit-exact in normal (-2.33%/-3.20%), slower in WH --fast
+    assert of3.WH_NORMAL_LEVERS ^ of3.NORMAL_LEVERS == {
+        "trimul_bres", "trimul_t2cm", "conf_dev_s", "ref_memo",
+        "triatt_sdpa_tail", "triatt_sdpa_f32s", "trimul_x8", "pair_x8t",
+        "triatt_tail_bias", "triatt_head_groups", "trimul_skip_ones_mask",
+        "dit_qbox", "dit_q128", "dit_sdpa_rd", "dit_mask_chain", "dit_mask_mcast",
+        "triatt_tail_t_pipe", "ws_psilu"}
     # OpenFold3 adds the bf16 fused DiT in normal mode; OpenBind-0 failed its grade and keeps the fp32 DiT, fused on Wormhole.
     assert of3.NORMAL_MODEL_LEVERS["openfold3"] == {"dit_s16", "diffusion_bf16", "dit_fuse", "dit_l1"}
     assert of3.WH_NORMAL_MODEL_LEVERS["openfold3"] == of3.NORMAL_MODEL_LEVERS["openfold3"] | {"dit_kc", "dit_mask16"}
     assert set(of3.NORMAL_MODEL_LEVERS) == {"openfold3"} and set(of3.WH_NORMAL_MODEL_LEVERS) == {"openfold3", "openbind"}
     assert of3.WH_NORMAL_MODEL_LEVERS["openbind"] == {"dit_fuse", "dit_l1", "dit_kl1", "apb_ln", "trimul_sig6"}
     assert of3.NORMAL_LEVERS | of3.NORMAL_MODEL_LEVERS["openfold3"] <= of3.FAST_LEVERS
-    assert all(of3.WH_NORMAL_LEVERS | v <= of3.WH_FAST_LEVERS for v in of3.WH_NORMAL_MODEL_LEVERS.values())
+    assert all((of3.WH_NORMAL_LEVERS - _wh_n_only) | v <= of3.WH_FAST_LEVERS for v in of3.WH_NORMAL_MODEL_LEVERS.values())
     bh_normal, bh_fast = of3.BH_MODEL_LEVERS["openfold3"]
     assert set(of3.BH_MODEL_LEVERS) == {"openfold3"} and (bh_normal | bh_fast) <= set(T.LEVERS)
-    assert bh_fast - of3.FAST_LEVERS == of3._OF3_BH_TRUNK | {"ws_lut2", "dit_hifi2"} | (of3._OF3_BH_FAST_2X - of3.FAST_LEVERS)
+    assert bh_fast - of3.FAST_LEVERS == of3._OF3_BH_TRUNK | {"ws_lut2", "dit_hifi2"} | ((of3._OF3_BH_FAST_2X | of3._OF3_BH_FAST_25X) - of3.FAST_LEVERS)
     assert of3.FAST_LEVERS - bh_fast == {"trimul_t2cm"} and "trimul_t2cm" not in bh_normal
-    assert bh_normal - bh_fast == {"pair_trans_pb", "transition_b8", "pair_ln"}   # 9HL2 pose loss in --fast
+    assert bh_normal - bh_fast == set()
     assert not ({"opm_prologue", "opm_fused", "opm_b8cfg", "dit_lofi"} & bh_fast)
 
 

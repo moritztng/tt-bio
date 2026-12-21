@@ -114,12 +114,19 @@ void kernel_main() {
                     }
                 }
 #endif
+                if (nr < BRES_TA_RB) {
+                    // Pad the trailing partial batch so cb_a resets rd_ptr/wr_ptr to 0 between channels;
+                    // otherwise matmul_block's rd_ptr + dr*KT + k reads past cb_a into cb_b on channel >= 1.
+                    const uint32_t pad = (BRES_TA_RB - nr) * KT;
+                    cb_reserve_back(cb_a, pad);
+                    cb_push_back(cb_a, pad);
+                }
                 if constexpr (!SAME_AB) {
                     reconfig_data_format_srca(cb_a_raw, cb_b);
                 }
                 mm_block_init_short(cb_a, cb_b, TB, OG, 1, KT);
                 PACK((pack_reconfig_data_format(cb_out)));
-                cb_wait_front(cb_a, nr * KT);
+                cb_wait_front(cb_a, BRES_TA_RB * KT);
                 for (uint32_t dr = 0; dr < nr; ++dr) {
                     for (uint32_t n = 0; n < NT; n += OG) {
                         tile_regs_acquire();
@@ -136,7 +143,7 @@ void kernel_main() {
                         cb_push_back(cb_out, OG);
                     }
                 }
-                cb_pop_front(cb_a, nr * KT);
+                cb_pop_front(cb_a, BRES_TA_RB * KT);
             }
         } else
 #endif

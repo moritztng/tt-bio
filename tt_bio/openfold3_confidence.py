@@ -38,6 +38,7 @@ per-head PCC.
 """
 
 import math
+import os
 
 import torch
 import torch.nn.functional as F
@@ -88,6 +89,7 @@ _DEVICE_HEAD_WEIGHTS = (
 # what inference gates against; "device" is the differentiable one. Training
 # does not read this -- it calls forward_device directly.
 _S_PATH_DEFAULT = "host"
+PACK_D2H = False
 
 
 class OF3ConfidenceHead:
@@ -357,35 +359,53 @@ class OF3ConfidenceHead:
         where the host path uploaded the whole 128-channel pair. ``ttnn.embedding`` only takes a
         bf16 table, so the fp32 table goes up as a bf16 head and the bf16 of its remainder, looked
         up separately and summed in fp32: 16 mantissa bits, well under the final bf16 rounding."""
-        f32 = ttnn.float32
+        bf16_fast = os.environ.get("TT_BIO_OF3_CONF_Z_BF16") == "1"
+        acc_dt = ttnn.bfloat16 if bf16_fast else ttnn.float32
         N = int(si_input.shape[0])
         if "z_ij_d" not in shared:
-            up = lambda x, **kw: ttnn.from_torch(x.contiguous(), dtype=f32, device=self.dev, **kw)
+            up = lambda x, **kw: ttnn.from_torch(x.contiguous(), dtype=acc_dt, device=self.dev, **kw)
             pe = "pairformer_embedding."
             li = F.linear(si_input, self._g(pe + "linear_i.weight"))
             lj = F.linear(si_input, self._g(pe + "linear_j.weight"))
-            table = torch.cat([self._g(pe + "linear_distance.weight").t().float(),
-                               torch.zeros(1, _C_Z)])                             # row no_bin = no bin
-            hi = table.to(torch.bfloat16)
-            lo = (table - hi.float()).to(torch.bfloat16)
-            bf = lambda x: ttnn.from_torch(x.contiguous(), dtype=ttnn.bfloat16, device=self.dev,
-                                           layout=ttnn.ROW_MAJOR_LAYOUT)
+            tables_d = getattr(self, "_dist_tables_d", None)
+            if tables_d is None:
+                table = torch.cat([self._g(pe + "linear_distance.weight").t().float(),
+                                   torch.zeros(1, _C_Z)])                             # row no_bin = no bin
+                hi = table.to(torch.bfloat16)
+                lo = (table - hi.float()).to(torch.bfloat16)
+                bf = lambda x: ttnn.from_torch(x.contiguous(), dtype=ttnn.bfloat16, device=self.dev,
+                                               layout=ttnn.ROW_MAJOR_LAYOUT)
+                tables_d = (bf(hi), bf(lo))
+                self._dist_tables_d = tables_d
             shared["z_ij_d"] = (up(li.reshape(1, N, 1, _C_Z), layout=ttnn.TILE_LAYOUT),
                                 up(lj.reshape(1, 1, N, _C_Z), layout=ttnn.TILE_LAYOUT),
-                                (bf(hi), bf(lo)))
+                                tables_d)
         li_d, lj_d, tables_d = shared["z_ij_d"]
-        z = ttnn.typecast(shared["zij_trunk_d"], f32)
+        k = self._distance_bins(repr_x_pred).reshape(1, N * N).to(torch.int32)
+        k_d = ttnn.from_torch(k, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.dev)
+        if bf16_fast:
+            # Stay in bf16 with hi-only table (~4x less DRAM traffic vs fp32 hi+lo path).
+            z = (ttnn.add(shared["zij_trunk_d"], li_d) if use_zij_trunk_embedding
+                 else ttnn.add(ttnn.multiply(shared["zij_trunk_d"], 0.0), li_d))
+            z = ttnn.add_(z, lj_d)
+            e = ttnn.embedding(k_d, tables_d[0], layout=ttnn.ROW_MAJOR_LAYOUT,
+                               memory_config=ttnn.DRAM_MEMORY_CONFIG)
+            ttnn.deallocate(k_d)
+            et = ttnn.to_layout(ttnn.reshape(e, (1, N, N, _C_Z)), ttnn.TILE_LAYOUT)
+            ttnn.deallocate(e)
+            z = ttnn.add_(z, et)
+            ttnn.deallocate(et)
+            return z
+        z = ttnn.typecast(shared["zij_trunk_d"], acc_dt)
         if not use_zij_trunk_embedding:
             z = ttnn.multiply_(z, 0.0)
         z = ttnn.add_(ttnn.add_(z, li_d), lj_d)
-        k = self._distance_bins(repr_x_pred).reshape(1, N * N).to(torch.int32)
-        k_d = ttnn.from_torch(k, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.dev)
         for table_d in tables_d:
             e = ttnn.embedding(k_d, table_d, layout=ttnn.ROW_MAJOR_LAYOUT,
                                memory_config=ttnn.DRAM_MEMORY_CONFIG)             # [1, N*N, c_z]
             et = ttnn.to_layout(ttnn.reshape(e, (1, N, N, _C_Z)), ttnn.TILE_LAYOUT)
             ttnn.deallocate(e)
-            e32 = ttnn.typecast(et, f32)
+            e32 = ttnn.typecast(et, acc_dt)
             ttnn.deallocate(et)
             z = ttnn.add_(z, e32)
             ttnn.deallocate(e32)
@@ -588,10 +608,42 @@ class OF3ConfidenceHead:
             plddt_logits = plddt_h.reshape(N * _MAX_ATOMS_PER_TOKEN, 50)[m]
             resolved_logits = (res_h.reshape(N * _MAX_ATOMS_PER_TOKEN, 2)[m]
                                if res_h is not None else None)
+            import os as _os
             proj = {}
-            for h in ("pae", "pde"):
-                proj[h] = torch.Tensor(ttnn.to_torch(proj_d[h])).float().reshape(N, N, -1)
-                ttnn.deallocate(proj_d[h])
+            _slice_d2h = _os.environ.get("TT_BIO_CONF_SLICE_D2H") == "1"
+            _pack_d2h = (_os.environ["TT_BIO_CONF_PACK_D2H"] == "1" if "TT_BIO_CONF_PACK_D2H" in _os.environ else PACK_D2H)
+            if _pack_d2h:
+                from . import pack_cols as _pc
+                packed_d = {}
+                for h in ("pae", "pde"):
+                    t_d = proj_d[h]
+                    cols = int(t_d.shape[-1]) if h == "pae" else 1
+                    w_pad = int(t_d.padded_shape[2])
+                    rm = _pc.pack(t_d, cols)
+                    if rm is not None:
+                        ttnn.deallocate(t_d)
+                        packed_d[h] = (rm, cols, w_pad)
+                    else:
+                        packed_d[h] = (t_d, None, w_pad)
+                for h in ("pae", "pde"):
+                    t_d, cols, w_pad = packed_d[h]
+                    if cols is not None:
+                        t_h = torch.Tensor(ttnn.to_torch(t_d)).float()
+                        ttnn.deallocate(t_d)
+                        proj[h] = t_h[:, :N * cols].reshape(N, N, cols)
+                    else:
+                        proj[h] = torch.Tensor(ttnn.to_torch(t_d)).float().reshape(N, N, -1)
+                        ttnn.deallocate(t_d)
+            else:
+                for h in ("pae", "pde"):
+                    t_d = proj_d[h]
+                    if _slice_d2h and t_d.layout == ttnn.TILE_LAYOUT and len(t_d.shape) == 4 and int(t_d.shape[-1]) <= 2:
+                        cols = int(t_d.shape[-1]) if h == "pae" else 1
+                        rm = ttnn.untilize_with_unpadding(t_d, output_tensor_end=[0, int(t_d.shape[1]) - 1, int(t_d.shape[2]) - 1, cols - 1])
+                        ttnn.deallocate(t_d)
+                        t_d = rm
+                    proj[h] = torch.Tensor(ttnn.to_torch(t_d)).float().reshape(N, N, -1)
+                    ttnn.deallocate(t_d)
             zij_conf = (torch.Tensor(ttnn.to_torch(z)).float().reshape(N, N, _C_Z)
                         if return_pair else None)
             ttnn.deallocate(z)

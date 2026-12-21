@@ -227,8 +227,11 @@ struct LnCbs {
 #endif
 
 
+#if defined(WS_PB) || defined(WS_STATS)
+constexpr uint32_t cb_zb = 6;
+#endif
 #ifdef WS_PB
-constexpr uint32_t cb_zb = 6, cb_pw = 7, cb_one = 15, cb_sq = 28, cb_pb = 30;
+constexpr uint32_t cb_pw = 7, cb_one = 15, cb_sq = 28, cb_pb = 30;
 #ifdef WS_PB_NO_ZB_PACK
 constexpr uint32_t cb_zb_sync = 24;
 #endif
@@ -360,6 +363,14 @@ ALWI void pb_row(uint32_t out_zb_rd = 0) {
 }
 #endif
 
+#ifdef WS_STATS
+template <uint32_t Ct>
+struct WsStCbs {
+    static constexpr uint32_t Kt = Ct, x = tt::CBIndex::c_6, scaler = tt::CBIndex::c_10,
+        eps = tt::CBIndex::c_11, mean = tt::CBIndex::c_12, var = tt::CBIndex::c_13,
+        rstd = tt::CBIndex::c_14, xc = tt::CBIndex::c_17, tmp = tt::CBIndex::c_18;
+};
+#endif
 void kernel_main() {
     constexpr uint32_t KT = get_compile_time_arg_val(0);
     constexpr uint32_t NH = get_compile_time_arg_val(1);
@@ -804,7 +815,7 @@ void kernel_main() {
 #endif
 #ifdef WS_RES32
             for (uint32_t i = 0; i < OG; ++i) {
-                copy_tile(cb_res, i, OG + i);
+                copy_tile(cb_res, ri + i, OG + i);
             }
             add_binary_tile_init();
             for (uint32_t i = 0; i < OG; ++i) {
@@ -824,7 +835,7 @@ void kernel_main() {
 #if defined(WS_RES32) && !defined(WS_RES_NOCOPY) && !defined(WS_GRES)
             cb_reserve_back(cb_outb, OG);
 #endif
-#if defined(WS_PB) && !defined(WS_PB_NO_ZB_PACK)
+#if (defined(WS_PB) && !defined(WS_PB_NO_ZB_PACK)) || defined(WS_STATS)
             cb_reserve_back(cb_zb, OG);
 #endif
             tile_regs_wait();
@@ -838,7 +849,7 @@ void kernel_main() {
 #else
             pack_tile_block(0, cb_out, OG);
 #endif
-#if defined(WS_PB) && !defined(WS_PB_NO_ZB_PACK)
+#if (defined(WS_PB) && !defined(WS_PB_NO_ZB_PACK)) || defined(WS_STATS)
             pack_tile_block(0, cb_zb, OG);   // c_6 has c_16's format
 #endif
 #if (defined(WS_Z8) && defined(WS_RES32)) || defined(WS_HS_OUT32)
@@ -855,13 +866,46 @@ void kernel_main() {
 #if defined(WS_RES32) && !defined(WS_RES_NOCOPY) && !defined(WS_GRES)
             cb_push_back(cb_outb, OG);
 #endif
-#if defined(WS_PB) && !defined(WS_PB_NO_ZB_PACK)
+#if (defined(WS_PB) && !defined(WS_PB_NO_ZB_PACK)) || defined(WS_STATS)
             cb_push_back(cb_zb, OG);
 #endif
         }
         cb_pop_front(cb_hid, NH);
 #ifdef WS_RES_X
         cb_pop_front(cb_res, KT);
+#endif
+#ifdef WS_STATS
+        {
+            static_assert(CT == KT, "WS_STATS reuses SCALER (1/KT) for 1/CT");
+            constexpr uint32_t cb_st = tt::CBIndex::c_28;
+            using St = WsStCbs<CT>;
+            ln_prologue::row_stats<St, false>();
+            cb_pop_front(St::xc, St::Kt);
+            cb_pop_front(St::x, St::Kt);
+            reconfig_data_format_srca(St::mean);
+            pack_reconfig_data_format(cb_st);
+            copy_tile_to_dst_init_short(St::mean);
+            cb_reserve_back(cb_st, 2);
+            tile_regs_acquire();
+            copy_tile(St::mean, 0, 0);
+            copy_tile(St::rstd, 0, 1);
+            tile_regs_commit();
+            tile_regs_wait();
+            pack_tile(0, cb_st);
+            pack_tile(1, cb_st);
+            tile_regs_release();
+            cb_push_back(cb_st, 2);
+            cb_pop_front(St::mean, 1);
+            cb_pop_front(St::rstd, 1);
+            pack_reconfig_data_format(cb_hid);
+#if defined(WS_PACK_SILU) && defined(WS_PSILU_NOSTALL)
+#ifdef WS_SILU_LUT2
+            silu_lut2_init_pack();
+#else
+            silu_poly_v_init_pack<SILU_POLY>();
+#endif
+#endif
+        }
 #endif
 #ifdef WS_PB
         static_assert(CT == KT);
