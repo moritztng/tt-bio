@@ -1209,7 +1209,7 @@ T2_GW = False               # bench knob: move g DRAM read from reader to writer
 T2_CB_G_DEPTH = 2           # bench knob: CB depth (in blk) for c_5 (g)
 T2_CB_Z_DEPTH = 2           # bench knob: CB depth (in blk) for c_7 (z)
 T2_CB_OUT_DEPTH = 2         # bench knob: CB depth (in blk) for c_2 (out)
-T2_PK_NOC = 0               # bench knob: 0=default, 1=swapped (R:NOC_0,W:NOC_1), 2=both NOC_0, 3=both NOC_1
+T2_PK_NOC = 0               # bench knob: 0=default, 1=swapped (R:NOC_0,W:NOC_1); same-NOC modes 2/3 hang WH
 T2_PK_MM_FID = None         # bench knob: optional MathFidelity override for T2 p GEMM (e.g. MathFidelity.HiFi3)
 T1_LN_FAST = False
 T1_LN_TMP1 = False
@@ -1608,12 +1608,8 @@ def _build_t2(x, ln_w, ln_b, wp, g, resid, grid, ckc, block, eps, wg=None, moved
         if noc_mode == 1:
             r_cfg = ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.NOC_0)
             w_cfg = ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_1)
-        elif noc_mode == 2:
-            r_cfg = ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.NOC_0)
-            w_cfg = ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_0)
-        elif noc_mode == 3:
-            r_cfg = ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.NOC_1)
-            w_cfg = ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_1)
+        elif noc_mode in (2, 3):
+            raise ValueError(f"T2_PK_NOC={noc_mode} puts both data-movement RISCs on the same NoC and hangs WH")
         else:
             r_cfg = ttnn.ReaderConfigDescriptor()
             w_cfg = ttnn.WriterConfigDescriptor()

@@ -108,8 +108,6 @@ try:
         ("m2_gsplit3",       arm(2, 2, gsplit=3)),
         ("m2_gw",            arm(2, 2, gw=True)),
         ("m2_noc1",          arm(2, 2, noc=1)),
-        ("m2_noc2",          arm(2, 2, noc=2)),
-        ("m2_noc3",          arm(2, 2, noc=3)),
         ("m2_rta_d3",        arm(2, 2, rta=1, dv=1, mra=1, gd=3, zd=3, od=3)),
         ("m2_rta_d4",        arm(2, 2, rta=1, dv=1, mra=1, gd=4, zd=4, od=4)),
         ("m2_rta_d3_g4w4",   arm(2, 2, rta=1, dv=1, mra=1, gd=3, zd=3, od=3, gp=4, wp=4)),
@@ -224,7 +222,7 @@ try:
 
         # Pure IO R+W check on gw / noc variants to isolate pure DRAM BW impact
         rw_cmp = {}
-        for tag in ("wh63_base", "m2_gw", "m2_noc1", "m2_noc2", "m2_noc3", "m4_pk2_xcp", "m4_xcp_gw", "m4_xcp_noc1"):
+        for tag in ("wh63_base", "m2_gw", "m2_noc1", "m4_pk2_xcp", "m4_xcp_gw", "m4_xcp_noc1"):
             if tag in amap:
                 kn = amap[tag]
                 rw_cmp[tag] = timed(lambda k=kn: run_arm(zt, k, abl=155), warm=2, reps=10)
