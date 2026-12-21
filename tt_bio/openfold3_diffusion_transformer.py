@@ -355,7 +355,8 @@ class _DiTBlock(Module):
                 qkv = lin(a_ln, self.qkv_w, bias=self.qkv_b)
                 g = None
         qkv = ttnn.unsqueeze(qkv, 1)
-        sdpa_ckc = _T._DIT_QKVF_CKC if (self._act_dtype == ttnn.bfloat16 and _T.lever("dit_qkvf_h2")) else None
+        sdpa_ckc = (_T._DIT_QKVF_LOFI_CKC if (self._act_dtype == ttnn.bfloat16 and _T.lever("dit_qkvf_lofi"))
+                    else (_T._DIT_QKVF_CKC if (self._act_dtype == ttnn.bfloat16 and _T.lever("dit_qkvf_h2")) else None))
         use_sgate = (g is not None and not self._wormhole and self._act_dtype == ttnn.bfloat16
                      and _T.lever("dit_sdpa_gate"))
         g4 = ttnn.unsqueeze(g, 1) if use_sgate else None
