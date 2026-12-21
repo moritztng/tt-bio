@@ -1193,7 +1193,7 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
           "dit_shoist", "triatt_ln", "apb_ln", "ws_lofi", "ws_lut2", "ws_chain", "ws_resid2", "ws_hsplit", "dit_kc", "dit_mask16", "trimul_sig6", "trimul_sig_lut2", "trimul_t1_lut2z", "trimul_gin_fuse",
           "dit_cond_jit", "relp_gather", "apb_cat", "dit_qkvf", "trimul_bres", "atomp_dev", "ie_dev", "lm_qk_chain",
           "lm_gate_ng", "lm_sdpa_stock", "lm_ln_stock", "lm_k64", "lm_linear", "triatt_hifi2", "dit_cond_jcat", "triatt_lofi", "triatt_lofi_sn", "triatt_k1", "ef2_atom_rope", "trunk_hifi2", "dit_sigf32",
-          "triatt_ln_b8", "triatt_ln_b8g", "triatt_ln_w8", "trimul_t1w8", "atom_l1", "trimul_gin_w8", "dit_l1", "opm_b8cfg", "trimul_bres_bh", "ws_psilu",
+          "triatt_ln_b8", "triatt_ln_b8g", "triatt_ln_w8", "trimul_t1w8", "trimul_t2_w8", "trimul_t2_w8", "atom_l1", "trimul_gin_w8", "dit_l1", "opm_b8cfg", "trimul_bres_bh", "ws_psilu",
           "trimul_t1_c448g2",
             "trimul_t2fold", "dit_mask8", "trimul_bres_b8", "ws_b8_plain", "dit_shard", "dit_shoist_mm", "dit_step_mm", "dit_fc123g", "dit_tl1", "dit_cond_grid", "dit_cond_l1", "dit_act_l1", "trimul_t1_psig", "trimul_t2_psig", "pz_device", "dit_mod16", "pair_mm_tr", "triatt_q10", "bres_ta_hifi3", "pair_block", "pair_tail",
            "pair_bias_rms", "pair_write_res", "dit_cond_steps", "trimul_bres_hifi2", "pair_tail_small", "pair_bf16z",
@@ -1245,7 +1245,7 @@ UNGRADED_LEVERS = frozenset({"trimul_t2pk", "trimul_ln_fused", "trimul_skip_ones
                              "dit_shoist", "triatt_ln", "apb_ln", "ws_lofi", "ws_lut2", "ws_chain", "ws_resid2", "ws_hsplit", "dit_kc", "dit_mask16", "trimul_sig6", "trimul_sig_lut2", "trimul_t1_lut2z", "trimul_gin_fuse",
                              "dit_cond_jit", "relp_gather", "apb_cat", "dit_qkvf", "triatt_hifi2", "dit_cond_jcat",
                              "triatt_lofi", "triatt_lofi_sn", "triatt_k1", "ef2_atom_rope", "trunk_hifi2", "dit_sigf32", "triatt_ln_b8",
-                             "triatt_ln_b8g", "triatt_ln_w8", "trimul_t1w8", "trimul_gin_w8", "opm_b8cfg", "trimul_bres_bh", "ws_psilu",
+                             "triatt_ln_b8g", "triatt_ln_w8", "trimul_t1w8", "trimul_t2_w8", "trimul_gin_w8", "opm_b8cfg", "trimul_bres_bh", "ws_psilu",
                              "trimul_t1_c448g2",
                              "trimul_t2fold", "dit_mask8", "trimul_bres_b8", "ws_b8_plain", "dit_shoist_mm", "dit_step_mm", "dit_fc123g",
                              "trimul_t1_psig", "dit_mod16", "pair_mm_tr", "triatt_q10", "pair_block", "pair_tail",
@@ -11757,6 +11757,20 @@ class TriangleMultiplication(Module):
                 wt, layout=ttnn.TILE_LAYOUT, device=self.device, dtype=self.out_p_weight.dtype)
         return self._t2_w_nogb
 
+    def _t2_wp(self, base_wp):
+        if base_wp is None or not lever("trimul_t2_w8") or base_wp.dtype != ttnn.bfloat16:
+            return base_wp
+        cache = getattr(self, "_t2_wp_b8", None)
+        if cache is None:
+            cache = {}
+            self._t2_wp_b8 = cache
+        key = id(base_wp)
+        w8 = cache.get(key)
+        if w8 is None:
+            w8 = ttnn.typecast(base_wp, ttnn.bfloat8_b, memory_config=base_wp.memory_config())
+            cache[key] = w8
+        return w8
+
     def _t2_wb_folded(self) -> tuple[ttnn.Tensor, ttnn.Tensor]:
         if self._t2_wb_fold is None:
             wp_host = self.weights["p_out.weight"].detach().t()
@@ -13722,6 +13736,7 @@ class TriangleMultiplication(Module):
             else:
                 t2_wp = self._t2_weight_nogb() if t2_nogb else self.out_p_weight
                 t2_ln_b = self.out_norm_bias
+            t2_wp = self._t2_wp(t2_wp)
             fused = None
             for pk in ((True, False) if t2m_pk() else (False,)):
                 if not pk:
@@ -13763,6 +13778,8 @@ class TriangleMultiplication(Module):
             else:
                 t2_wp = self._t2_weight_nogb() if t2_nogb else self.out_p_weight
                 t2_ln_b = self.out_norm_bias
+            if not t2_gate:
+                t2_wp = self._t2_wp(t2_wp)
             t2_args = (self.out_norm_weight, t2_ln_b, t2_wp,
                        x_norm_in if t2_gate else g_out_fused, x_in,
                        _mm_generic.ckc_args(self.compute_kernel_config), tuple(COMPUTE_GRID_MAIN))
