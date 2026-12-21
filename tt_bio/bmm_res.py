@@ -191,12 +191,34 @@ WH_DRAM_CFG: dict = {
 }
 
 
+#: Wormhole 512 b1 ([1, 256, 512, 512] bf16, 8x9=72 cores) split-B config from w44-bmm-splitb (`.103`, AICLK 1000 MHz):
+#:   tri_out (ta=False, tb=True): 2.2831 -> 2.0744 ms (-9.14%; max_abs=0.0 vs tail_split=8)
+#:   tri_in  (ta=True,  tb=True): 2.4905 -> 2.1559 ms (-13.43%; max_abs=0.0 vs tail_split=8)
+def _wh_dram_512_b1_bf16(transpose_a: bool, transpose_b: bool) -> dict:
+    return {
+        "b_split_cols": 8,
+        "tail_split": 8,
+        "a_depth": 2,
+        "m2n2": True,
+        "b_ovlp": True,
+    }
+
+
+WH_DRAM_CFG_BF16: dict = {
+    (1, 256, 512, 512): _wh_dram_512_b1_bf16,
+}
+
+
 def dram_kwargs(a, b, transpose_a=False, transpose_b=False) -> dict:
     """Return `bmm_res.matmul` kwargs for the opt-in `trimul_bres_bh_dram` / `trimul_bres_wh_dram` levers."""
     base = {"tail_split": DRAM_TAIL_SPLIT, "res_a": bool(FORCE_RES_A)}
-    if a.dtype != ttnn.bfloat8_b or b.dtype != ttnn.bfloat8_b:
+    is_wh = _tt().arch_name() == "wormhole_b0"
+    if a.dtype == ttnn.bfloat8_b and b.dtype == ttnn.bfloat8_b:
+        table = WH_DRAM_CFG if is_wh else BH_DRAM_CFG
+    elif is_wh and a.dtype == ttnn.bfloat16 and b.dtype == ttnn.bfloat16:
+        table = WH_DRAM_CFG_BF16
+    else:
         return base
-    table = WH_DRAM_CFG if _tt().arch_name() == "wormhole_b0" else BH_DRAM_CFG
     cfg = table.get(tuple(int(d) for d in a.shape))
     if not cfg:
         return base
