@@ -70,12 +70,14 @@ def test_fold_pb_weights_math_exact():
     assert (ln_ref - folded).abs().max().item() < 1e-12
 
 
-def test_pair_trans_pb_declines_on_wormhole(monkeypatch):
+def test_pair_trans_pb_declines_when_taping(monkeypatch):
+    from tt_bio import ops
     monkeypatch.setattr(T, "is_wormhole", lambda: True)
+    monkeypatch.setattr(ops, "taping", lambda: True)
     assert PTPB.pair_trans_pb(None, None, None, None, None, (8, 9)) is None
 
 
-def test_levers_registered_wh_untouched():
+def test_levers_registered_wh_promoted():
     import tt_bio.boltz2 as B
 
     for name in ("pair_trans_pb", "pair_trans_pb_lofi"):
@@ -83,8 +85,10 @@ def test_levers_registered_wh_untouched():
         assert name in T.UNGRADED_LEVERS
         assert name not in T.NORMAL_LEVERS
         assert name not in T.FAST_LEVERS
-        assert name not in B.WH_LEVERS_NORMAL
-        assert name not in B.WH_LEVERS_FAST
+    assert "pair_trans_pb" in B.WH_LEVERS_NORMAL
+    assert "pair_trans_pb" in B.WH_LEVERS_FAST
+    assert "pair_trans_pb_lofi" not in B.WH_LEVERS_NORMAL
+    assert "pair_trans_pb_lofi" not in B.WH_LEVERS_FAST
 
 
 def test_cb_bytes_c256_bfp8_within_blackhole_l1():
