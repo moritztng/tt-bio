@@ -158,16 +158,16 @@ def main():
     drop = frozenset(x.strip() for x in a.drop_levers.split(",") if x.strip())
 
     import torch
+    torch.set_grad_enabled(False)
     import ttnn
+    from tt_bio import esmfold2 as _E
     import tt_bio.tenstorrent as T
-    import tt_bio.tt_baseline as tt_baseline
-    from tt_bio.backend import _WorkerState
-    from tt_bio.boltz2 import to_batch
-    from tt_bio.tenstorrent import umd_index_to_dev_node
-    from tt_bio.workflow import _ensure_local_artifacts
-    from perf.other512 import _sequence
-    from perf.spd import patch_boltz2_cfg
-    from tt_bio import engine as _E
+    from tt_bio.main import to_batch
+    from tt_bio.runtime import umd_index_to_dev_node
+    from tt_bio.worker import _WorkerState, _ensure_local_artifacts
+    import tt_baseline
+    from fold_ab_multi import patch_boltz2_cfg
+    from tt_baseline import _sequence
 
     chip = int(os.environ.get("TT_VISIBLE_DEVICES", "0").split(",")[0])
     node = umd_index_to_dev_node()[chip]
