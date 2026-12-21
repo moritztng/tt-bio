@@ -1789,10 +1789,11 @@ def fused_tail_ln(x, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None, mov
     if no_gb:
         ln_fused &= ~2
     sbw = (int(T2_SBW) if T2_SBW is not None
-           else (4 if (kt, nt) == (8, 12) and nt % 4 == 0
+           else (4 if (kt, nt) in ((8, 12), (8, 8)) and nt % 4 == 0
                  and (_lever("t2_sbw4")
-                      or (TT.is_wormhole() and ln_batch and not ln_fused)
-                      or (not TT.is_wormhole() and TT.lever("trimul_ln_fused"))) else None))
+                      or ((kt, nt) == (8, 12)
+                          and ((TT.is_wormhole() and ln_batch and not ln_fused)
+                               or (not TT.is_wormhole() and TT.lever("trimul_ln_fused"))))) else None))
     if sbw is not None and 1 <= sbw <= 4 and nt % sbw == 0:
         block = (*block[:4], sbw)
     ln_blk = _t2_ln_blk()
