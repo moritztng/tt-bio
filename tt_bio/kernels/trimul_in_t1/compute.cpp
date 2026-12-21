@@ -99,6 +99,9 @@
 #ifndef T1OR_QFID
 #define T1OR_QFID 4
 #endif
+#ifndef T1OR_DROP_EPS
+#define T1OR_DROP_EPS 0
+#endif
 #ifndef T1_PAIR4
 #define T1_PAIR4 0
 #endif
@@ -995,7 +998,9 @@ void kernel_main() {
     cb_wait_front(cb_beta, Kt);
 #endif
     cb_wait_front(cb_scaler, 1);
+#if !(T1OR && T1OR_DROP_EPS)
     cb_wait_front(cb_eps, 1);
+#endif
 #if !T1WSTREAM
     if constexpr (NG) cb_wait_front(wo_cb, Kt * NG);
 #endif
