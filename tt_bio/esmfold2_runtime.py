@@ -2170,7 +2170,11 @@ _WH_NORMAL_EXTRA = (
 # identical with and without it). In-process A/B, repeat 3, Galaxy chip at 1000 MHz on every sample (wl1), warm pairs:
 # ESMFold2-Fast 512 aa --fast -0.30 / -0.47 s, normal -0.17 / -0.13 s, 1024 aa --fast -0.38 / -0.40 s; ESMFold2 512 aa
 # normal -0.21 / -0.16 s.
-_WH_EXTRA = "+lm_gate_ng+ef2_atom_rope+ws_psilu+atom_l1"
+# trimul_bres_wh_dram turns on WH split-B bmm_res configs for (1, 256, 512, 512) (bit-exact on both bfp8 and bf16,
+# max_abs=0.0 vs tail_split=8). Interleaved ABBA on .103 at 1000 MHz (spd-m-esmfold-8 w45/w46, identical CIF SHAs):
+# --fast ef2f 512 8.977 -> 8.860 s (-1.31%), esmf 512 14.899 -> 14.718 s (-1.21%);
+# normal esmf 512 18.100 -> 17.642 s (-2.53%), ef2f 512 10.939 -> 10.921 s (-0.16%).
+_WH_EXTRA = "+lm_gate_ng+ef2_atom_rope+ws_psilu+atom_l1+trimul_bres_wh_dram"
 # dit_qkvf runs the token DiT's attention as one `_sdpa32_fused` program off a folded q|k|v projection. Fast bar on
 # Wormhole against the WH fast set without it, 11 complexes x 4 seeds, 44 paired folds per model (Galaxy chip, 1000
 # MHz, spd-bet-ditpersist dsg): ESMFold2-Fast CA-lDDT -0.0002 [-0.0006, +0.0003], top-pose median 0.55 A vs 1.46 A
