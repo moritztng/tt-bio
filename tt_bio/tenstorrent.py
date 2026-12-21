@@ -1131,6 +1131,10 @@ _FAST_MODE = False
 #   t1_lut2z_ns     Wormhole-only opt-in tri_in T1 zero-leakage LUT2 sigmoid (sigpoly=4) with pipelined _gate_lut2z_rows_,
 #                   nostall packing (T1_PSIG_NOSTALL=1), and fgd=3 when bfp8 + wpair + pair4 fits the 0.85 L1 gate.
 #                   Leaves tri_out T1OR, stats-backed tri_out, bf16, and Blackhole untouched.
+#   trimul_t1_lut2z_c4 Blackhole-only RFD4 T1 sweep profile (rfn-bh-t1-sweep, D-rfn-345): zero-leakage LUT2 sigmoid
+#                   with stall-free packer sigmoid, write flush (T1WFL=1), and per-slot wpair trid (T1_WPAIR_TRID=1).
+#                   On non-OR tri_in adds pair4=0 (keeping T1_GATH_WR=2), T1ZPRE=3, T1_FGD=4, T1_GOUT_FL=4, T1_Q_ORDER=2;
+#                   on T1OR tri_out keeps pair4=1 and T1ZPRE=2. Opt-in only, off all default lever sets and TRAIN_DROPS.
 #   trimul_tail_hifi2 the trimul tail's p GEMM at HiFi2; its LayerNorm and epilogue multiplies keep the trunk's
 #                   fidelity, so the one bit dropped is layer_norm(x)'s last, in srcB (Wp, bf16, sits in srcA)
 #   pair_block_hifi2 pair_block's two matmuls at HiFi2 instead of the trunk's fidelity. The bfp8 weights sit in srcA and
@@ -1193,7 +1197,7 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
           "trimul_t2w", "narrow_bw16", "ws_l1dest", "opm_jd", "trimul_gin_hifi2", "trimul_gin_b8",
           "ef2_bit_draw", "ef2_pair_init", "ef2_lm_combine", "ef2_relpos_lookup",
           "ef2_atom_ffn_split", "ef2_zt_bg", "ef2_conf_flat", "ef2_keep_mul", "ef2_conf_rm", "dit_hifi2", "dit_qsplit", "dit_sdpa_rd", "dit_sdpa_gate", "dit_qbox", "dit_mask_bf16", "dit_mask_chain", "dit_mask_mcast", "dit_kv_res", "dit_mask_dest", "dit_bias8", "dit_adaln_m5", "trimul_t1b8", "trimul_t1b8_il16", "trimul_t1_wstream", "trimul_t1_c256", "trimul_t1_c384", "trimul_t1_c320", "trimul_t1_c448", "trimul_t1_c512",
-          "dit_shoist", "triatt_ln", "apb_ln", "ws_lofi", "ws_lut2", "ws_chain", "ws_resid2", "ws_hsplit", "dit_kc", "dit_mask16", "trimul_sig6", "trimul_sig_lut2", "trimul_t1_lut2z", "trimul_gin_fuse",
+          "dit_shoist", "triatt_ln", "apb_ln", "ws_lofi", "ws_lut2", "ws_chain", "ws_resid2", "ws_hsplit", "dit_kc", "dit_mask16", "trimul_sig6", "trimul_sig_lut2", "trimul_t1_lut2z", "trimul_t1_lut2z_c4", "trimul_gin_fuse",
           "dit_cond_jit", "relp_gather", "apb_cat", "dit_qkvf", "trimul_bres", "atomp_dev", "ie_dev", "lm_qk_chain",
           "lm_gate_ng", "lm_sdpa_stock", "lm_ln_stock", "lm_k64", "lm_linear", "triatt_hifi2", "dit_cond_jcat", "triatt_lofi", "triatt_lofi_sn", "triatt_k1", "ef2_atom_rope", "trunk_hifi2", "dit_sigf32",
           "triatt_ln_b8", "triatt_ln_b8g", "trimul_t1w8", "atom_l1", "trimul_gin_w8", "dit_l1", "opm_b8cfg", "trimul_bres_bh", "ws_psilu",
@@ -1246,7 +1250,7 @@ UNGRADED_LEVERS = frozenset({"trimul_t2pk", "trimul_ln_fused", "trimul_skip_ones
                              "ef2_bit_draw", "ef2_pair_init", "ef2_lm_combine",
                              "ef2_relpos_lookup", "ef2_atom_ffn_split", "ef2_zt_bg", "ef2_conf_flat", "ef2_keep_mul", "ef2_conf_rm", "dit_hifi2", "dit_qsplit", "dit_sdpa_rd", "dit_sdpa_gate", "dit_qbox", "dit_mask_bf16", "dit_mask_chain", "dit_mask_mcast", "dit_mask_dest", "dit_bias8", "dit_adaln_m5",
                              "trimul_t1b8", "trimul_t1b8_il16", "trimul_t1_wstream", "trimul_t1_c256", "trimul_t1_c384", "trimul_t1_c320", "trimul_t1_c448", "trimul_t1_c512",
-                             "dit_shoist", "triatt_ln", "apb_ln", "ws_lofi", "ws_lut2", "ws_chain", "ws_resid2", "ws_hsplit", "dit_kc", "dit_mask16", "trimul_sig6", "trimul_sig_lut2", "trimul_t1_lut2z", "trimul_gin_fuse",
+                             "dit_shoist", "triatt_ln", "apb_ln", "ws_lofi", "ws_lut2", "ws_chain", "ws_resid2", "ws_hsplit", "dit_kc", "dit_mask16", "trimul_sig6", "trimul_sig_lut2", "trimul_t1_lut2z", "trimul_t1_lut2z_c4", "trimul_gin_fuse",
                              "dit_cond_jit", "relp_gather", "apb_cat", "dit_qkvf", "triatt_hifi2", "dit_cond_jcat",
                              "triatt_lofi", "triatt_lofi_sn", "triatt_k1", "ef2_atom_rope", "trunk_hifi2", "dit_sigf32", "triatt_ln_b8",
                              "triatt_ln_b8g", "trimul_t1w8", "trimul_gin_w8", "opm_b8cfg", "trimul_bres_bh", "ws_psilu",

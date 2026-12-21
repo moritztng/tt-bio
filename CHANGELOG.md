@@ -12,6 +12,15 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
   `+2.72% @1350`, `512 b4` (`t2_pk_in2 + t2_z8_fpu`, `n=3v2`) `+1.40%` raw / `+2.63% @1350`, and `128 b128`
   (`t2_pk_all`, `n=2v2`) `+1.11%` raw / `+3.05% @1350`, with `1,727/1,727` CIFs finite and official
   `grade128` `n=64`/arm binder grade PASS (`whole` Rg `p=0.945053`, `chainB` Rg `p=0.989501`).
+- **Opt-in Blackhole RFD4 lever `trimul_t1_lut2z_c4`** (`rfn-bh-t1-sweep`, D-rfn-345; in `LEVERS`,
+  `UNGRADED_LEVERS`, and `TRAIN_DROPS`, off all default lever sets): zero-leakage LUT2 sigmoid
+  (`sigpoly=4`), stall-free packer sigmoid, `T1WFL=1`, and `T1_WPAIR_TRID=1` on both T1 legs, plus
+  `pair4=0` (`T1_GATH_WR=2`), `T1ZPRE=3`, `T1_FGD=4`, `T1_GOUT_FL=4`, `T1_Q_ORDER=2` on non-OR `tri_in`
+  (`pair4=1`, `T1ZPRE=2` kept on `T1OR` `tri_out`). `grade128` (`n=64`/arm, `1293-1312 MHz`) PASS binder
+  grade (`whole` Rg `p=0.943153`, `chainB` Rg `p=0.9909`, `+2.45% @1350`); shared-box `< 1200 MHz` ABBA:
+  `512 b4 +1.00% @1350` (`3/3` pairs positive), `256 b32 +0.94% @1350` (`3/3` pairs positive); CIF parity
+  `all_ok=true`, zero non-finite. Kept opt-in pending a clean `>= 1200 MHz` re-time
+  ([details](docs/tuning-flags.md#tt_bio_levers)).
 
 ### Changed
 - **Promote shape-scoped Blackhole `trimul_t2pk` v2 levers into RFD4 Blackhole defaults**

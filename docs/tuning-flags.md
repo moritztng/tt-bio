@@ -1652,7 +1652,29 @@ verification on `.103` chip 2 (node 18, `AICLK 1000 MHz` median every run): `336
 stays `sp_sig=2 fgd=2 nostall=False` and `tri_in` engages `sp_sig=4 fgd=3 nostall=True` (`31.078 s/d`);
 `128 b8` (`2.0081 s/d`), `256 b4` (`7.3593 s/d`), and `336 b1` (`16.023 s/d`) pass; `352 b4` normal
 (`11.2133 s/d`) vs `--fast` (`11.2105 s/d`) are bit-identical (`af8fbeb330eb2a2a`); `66/66` generated
-CIFs are finite (`147,041` atoms, zero bad). The
+CIFs are finite (`147,041` atoms, zero bad).
+
+`trimul_t1_lut2z_c4` (opt-in Blackhole-only RFD4 lever in `LEVERS`, `UNGRADED_LEVERS`, and `TRAIN_DROPS`,
+off all default lever sets): enables zero-leakage LUT2 sigmoid (`sigpoly=4`), stall-free packer sigmoid
+(`T1_PSIG_NOSTALL=1`), write flush (`T1WFL=1`), and per-slot `wpair` trid (`T1_WPAIR_TRID=1`) on both T1
+legs; on non-OR `tri_in` it also sets `pair4=0` (keeping `T1_GATH_WR=2`), `T1ZPRE=3`, `T1_FGD=4`,
+`T1_GOUT_FL=4`, and `T1_Q_ORDER=2`, while on `T1OR` `tri_out` it keeps `pair4=1` and `T1ZPRE=2`. Leaves
+`trimul_t1_lut2z` untouched. Stage 2b standalone screen on `qb2:1`: `tri_in` `lut2z_ns_c4`
+`+0.9862 / +1.8439 / +1.7318 ms @1350` (`leg=+2.92% / +2.76% / +2.48%`) and `tri_out`
+`or_lut2z_ns_wfl1_trid1` `+0.2300 / +0.7601 / +0.6351 ms @1350` (`leg=+0.68% / +1.14% / +0.91%`).
+Stage 3 on `qb2:1` (`b995c6fd9d` on top of `BH_NORMAL_LEVERS`): `grade128` (`128 b16 l16`, `n=64`/arm,
+clean `AICLK 1293-1312 MHz`) PASS binder grade on `whole` (`Rg d=0.09375, p=0.943153`) and `chainB`
+(`Rg d=0.078125, p=0.9909`), bond/clash `d=0.0, p=1.0`, `8 x 33/33` CIFs finite, timing `15.351 -> 14.975 s
+@1350` (`+2.45%`, `4/4` pairs positive). Whole-design ABBA ran under `< 1200 MHz` shared-box load
+(`rfn-bh-t2-v2-promote` concurrent): `512 b4` (`1168-1193 MHz`, `n=6/6`) `42.300 -> 41.876 s @1350`
+(`+1.00%`, `3/3` pairs positive, raw `+0.94%`), `256 b32` (`1131-1200 MHz`, `n=4/5`) `89.679 -> 88.839 s
+@1350` (`+0.94%`, `3/3` pairs positive, raw `+0.88%`), `128 b128` incomplete (`n=1/4`, `b2 s=1011` throttled
+to `1025 MHz`). CIF checks: `all_ok=true`, zero non-finite (`parity_512`: `13/13`, `rg_delta_A=-0.3672`;
+`parity_256`: `97/97`, `rg_delta_A=-0.0903`, `0` outliers vs `1` on base; `parity_128`: `385/385`,
+`rg_delta_A=+0.0074`). Kept opt-in pending a clean `>= 1200 MHz` re-time and diagnosis of the Stage 2b
+vs full-trunk `tri_in` delta.
+
+The
 512-token trunk goes from 23.84 to 23.17 s a design (1.029x, 1350 MHz, paired), 384 1.024x and 256 1.032x; the
 designed chain moves 2.45 A median against a 37.7 A seed-to-seed spread and the binder grade passes.
 The pair stream is stored in block-fp8 between sublayers (`pair_bfp8z`, RFD4's set only): every kernel that writes it
