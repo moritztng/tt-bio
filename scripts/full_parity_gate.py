@@ -728,6 +728,9 @@ LEGS += [
     Leg("cellgemma", "cellgemma", "cellgemma_parity", "", seeds=(0,),
         note="CellGemma ttnn vs torch reference (non-multiple-of-32 prefill, intermediates, "
              "KV-cached decode, DEG parser; tests/test_cellgemma_parity.py)"),
+    Leg("bioemu2", "bioemu2", "bioemu2_parity", "", seeds=(0,),
+        note="BioEmu-2 Chignolin 20-step EDM rollout vs CPU fp32 reference on the pinned "
+             "bioemu2-preview checkpoint (scripts/bioemu2_wh_parity.py)"),
 ]
 
 LEGS_BY_ID = {l.id: l for l in LEGS}
@@ -1704,6 +1707,7 @@ DELEGATED_KINDS = {
     "bc2_grad": lambda rg: rg.run_bc2_stack(keep=False),
     "diffdock_pose": lambda rg: rg.run_diffdock_pose(keep=False),
     "cellgemma_parity": lambda rg: rg.run_cellgemma_parity(keep=False),
+    "bioemu2_parity": lambda rg: rg.run_bioemu2_parity(keep=False),
 }
 
 
@@ -2102,6 +2106,23 @@ def _cellgemma_parity_verdict(report: dict) -> tuple[str, str]:
     return ("PASS" if report.get("gate") else "GAP"), detail
 
 
+def _bioemu2_parity_verdict(report: dict) -> tuple[str, str]:
+    p = report.get("parity")
+    if not p:
+        return "ERROR", str(report.get("error") or "no bioemu2 parity report")
+    detail = (
+        f"s_in cos {p['s_inputs']['cosine']:.5f}, "
+        f"s cos {p['single']['cosine']:.5f}, "
+        f"z cos {p['pair']['cosine']:.5f}, "
+        f"step cos {p['denoise_step']['cosine']:.5f}, "
+        f"step RMSD {p['denoise_step_kabsch_rmsd_A']:.3f} A, "
+        f"20-step RMSD {p['rollout_kabsch_rmsd_A']:.3f} A"
+    )
+    if report.get("error"):
+        detail = f"{detail} ({report['error']})"
+    return ("PASS" if report.get("gate") else "GAP"), detail
+
+
 def _bc2_grad_verdict(report: dict) -> tuple[str, str]:
     if report.get("rel_l2") is None:
         return "ERROR", str(report.get("error") or "no device_vs_f64 reading")
@@ -2364,6 +2385,8 @@ def extract_verdict(leg: Leg, report: dict | None) -> tuple[str, str]:
         return _diffdock_pose_verdict(report)
     if leg.kind == "cellgemma_parity":
         return _cellgemma_parity_verdict(report)
+    if leg.kind == "bioemu2_parity":
+        return _bioemu2_parity_verdict(report)
     if leg.kind == "pxdesign":
         return _pxdesign_featurizer_verdict(report)
     if leg.kind in ("rfd3", "af2ig"):
