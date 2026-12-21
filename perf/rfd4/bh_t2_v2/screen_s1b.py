@@ -7,7 +7,7 @@ Tests the winning combinations discovered in Stage 1:
   - T2_PK_PREFETCH=1 (prefetch next unit's x into idle c_15 on b%BPU==BPU-1)
   - T2_LOFI=True (optional non-bit-exact LoFi p GEMM)
 """
-import argparse, json, os, statistics, subprocess, sys, time
+import argparse, json, os, shutil, statistics, subprocess, sys, time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
@@ -17,6 +17,7 @@ ap.add_argument("--shape", required=True, help="NxB, e.g. 512x4")
 ap.add_argument("--reps", type=int, default=8)
 ap.add_argument("--rounds", type=int, default=3)
 ap.add_argument("--out", required=True)
+ap.add_argument("--focused", action="store_true", help="Run trimmed high-signal arm set")
 A = ap.parse_args()
 
 from tt_bio.main import ensure_p300_mesh_descriptor
@@ -33,17 +34,22 @@ grid = tuple(T.COMPUTE_GRID_MAIN)
 l1_bank = T._l1_bank_bytes()
 K, N = 256, 384
 CARD = int(os.environ.get("TT_VISIBLE_DEVICES", "0").split(",")[0])
+TT_SMI = shutil.which("tt-smi") or "/home/ttuser/.tenstorrent-venv/bin/tt-smi"
+_SMI_WARNED = False
 
 
 def sample_aiclk():
+    global _SMI_WARNED
     try:
-        out = subprocess.check_output(["tt-smi", "-s"], stderr=subprocess.DEVNULL, text=True, timeout=5)
+        out = subprocess.check_output([TT_SMI, "-s"], stderr=subprocess.DEVNULL, text=True, timeout=15)
         devs = json.loads(out).get("device_info", [])
         if CARD < len(devs):
             tel = devs[CARD].get("telemetry", {})
-            return int(tel.get("aiclk", 0)), float(tel.get("power", 0.0))
-    except Exception:
-        pass
+            return int(str(tel.get("aiclk", 0)).strip()), float(str(tel.get("power", 0.0)).strip())
+    except Exception as e:
+        if not _SMI_WARNED:
+            print(f"WARN: sample_aiclk failed ({TT_SMI} card={CARD}): {e}", file=sys.stderr, flush=True)
+            _SMI_WARNED = True
     return 0, 0.0
 
 
@@ -76,6 +82,10 @@ M4_PK1_LNB1 = dict(
     T2PK_MB=4, T2PK_IN=1, T2_LN_FUSED=1, T2_LN_NO_GB=1, T2_RT_ALIAS=1, T2_DROP_VAR=1,
 )
 M4_PK2_LNB1 = dict(**{k: v for k, v in M4_PK1_LNB1.items() if k != "T2PK_IN"}, T2PK_IN=2)
+M4_PK1_LNB0 = dict(
+    **{k: v for k, v in M4_PK1_LNB1.items() if k not in ("T2_LN_BATCH", "T2_LN_FUSED", "T2_DROP_VAR")},
+    T2_LN_BATCH=False, T2_LN_FUSED=0, T2_DROP_VAR=0,
+)
 
 
 def w(base, **kw):
@@ -85,6 +95,29 @@ def w(base, **kw):
 
 
 def build_arms(n):
+    if A.focused:
+        if n > 256:
+            return [
+                ("cur_m4_pk1_lnb1", M4_PK1_LNB1, True),
+                ("m4_pk1_lnb1_z8off", w(M4_PK1_LNB1, T2_Z8_FP32=0), True),
+                ("m4_pk2_lnb1", M4_PK2_LNB1, True),
+                ("m4_pk2_lnb1_rt", w(M4_PK2_LNB1, T2_RETILE_BATCH=1), True),
+                ("m4_pk2_lnb1_z8off", w(M4_PK2_LNB1, T2_Z8_FP32=0), True),
+                ("m4_pk2_lnb1_z8off_rt", w(M4_PK2_LNB1, T2_Z8_FP32=0, T2_RETILE_BATCH=1), True),
+                ("m4_pk1_lnb1_z8off_rt", w(M4_PK1_LNB1, T2_Z8_FP32=0, T2_RETILE_BATCH=1), True),
+                ("m4_pk2_lnb1_z8off_pf", w(M4_PK2_LNB1, T2_Z8_FP32=0, T2_PK_PREFETCH=1), True),
+            ]
+        return [
+            ("cur_m2_pk2_gb", BASE_M2_GB, False),
+            ("cur_z8off", w(BASE_M2_GB, T2_Z8_FP32=0), False),
+            ("m4_pk1_lnb1", M4_PK1_LNB1, True),
+            ("m4_pk1_lnb0", M4_PK1_LNB0, True),
+            ("m4_pk1_lnb1_z8off", w(M4_PK1_LNB1, T2_Z8_FP32=0), True),
+            ("m4_pk1_lnb0_z8off", w(M4_PK1_LNB0, T2_Z8_FP32=0), True),
+            ("m4_pk2_lnb1_rt", w(M4_PK2_LNB1, T2_RETILE_BATCH=1), True),
+            ("m4_pk2_lnb1_z8off", w(M4_PK2_LNB1, T2_Z8_FP32=0), True),
+            ("m4_pk2_lnb1_z8off_rt", w(M4_PK2_LNB1, T2_Z8_FP32=0, T2_RETILE_BATCH=1), True),
+        ]
     if n > 256:
         cur = [("cur_m4_pk1_lnb1", M4_PK1_LNB1, True)]
     else:
