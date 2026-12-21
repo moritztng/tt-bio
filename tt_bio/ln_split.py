@@ -93,7 +93,7 @@ def _build(x, out, w, b, g, eps, aff=None, sig_w=False, fast=False, g1_fast=Fals
         gnoc = [dev.worker_core_from_logical_core(c) for c in grp]
         peers = sum(([n.x, n.y] for n in gnoc), [])
         for j, lc in enumerate(grp):
-            rd[lc.x][lc.y] = [r, j * kc]
+            rd[lc.x][lc.y] = [r, 1 if g == 1 else j * kc]
             wr[lc.x][lc.y] = [r, j * kc, j] + (peers if g > 1 else [])
     inv = struct.unpack("<I", struct.pack("<f", 1.0 / int(x.shape[-1])))[0] >> 16
     eps_bits = struct.unpack("<I", struct.pack("<f", float(eps)))[0]
