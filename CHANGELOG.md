@@ -19,6 +19,15 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
   (`+0.60%`) / `23.420 s` `--fast` (`+1.86%`, bit-exact digest `7e7008613334`). `1,615/1,615` generated CIFs
   finite (`2,079,689` atoms); `retile <= 8` (`128 b16`, `128 b128`, `256 b32`) stays bit-exact on `OLD_56`.
   ([details](docs/tuning-flags.md#tt_bio_levers)).
+- **Promote Wormhole `trimul_bres_wh_dram` into RFD4 Wormhole defaults** (`WH_NORMAL_LEVERS` / `WH_FAST_LEVERS`
+  `61 -> 62`; remains in `UNGRADED_LEVERS` and `TRAIN_DROPS`, off `BH_*`, `NORMAL_LEVERS`, and `FAST_LEVERS`).
+  On `.103` (`11f809c586`, AICLK 1000 MHz median every leg), non-`352 b4` shapes (`128 b8`, `256 b4`, `512 b1`,
+  `336 b1`) pass unchanged with `bs_called=0`, `352 b4` normal (`11.9145 s/d`) and `--fast` (`11.9588 s/d`) are
+  bit-identical (`4b3dd7120eaaf51b`), and `336 b4` default ON (`12.0173 s/d`) vs `-trimul_bres_wh_dram` OFF
+  (`12.3475 s/d`, `-0.3302 s/d`, `1.0275x`) share identical warm (`0c204de4f173a8ad`), compile b1
+  (`4dff6c0d0eb06309`), and compile b4 (`acc8bb6f81be031d`) digests; 57/57 smoke CIFs finite. Prior 3-pair ABBA on
+  `.103` chip 20 (`t28163f167d`): `12.2942 -> 11.9522 s/design` mean (`-0.3419 s/design`, `1.0286x`, bit-exact
+  `c9b83ba6ed1df859`). ([details](docs/tuning-flags.md#tt_bio_levers)).
 - **Promote Wormhole `trimul_t2pk` levers into RFD4 Wormhole defaults** (`WH_NORMAL_LEVERS` / `WH_FAST_LEVERS`
   `58 -> 61`: `t2_ln_nogb`, `t2_retile_batch`, `t2_sbw4`; `t2_lofi` remains opt-in because it loses to `HiFi4`).
   All three stay in `TRAIN_DROPS` and off `NORMAL_LEVERS`, `FAST_LEVERS`, and `BH_*`, and are guarded to

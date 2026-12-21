@@ -73,7 +73,7 @@ def test_pair_stream_fusions_are_wormhole_only(monkeypatch, wormhole):
     monkeypatch.delenv("TT_BIO_LEVERS", raising=False)
     monkeypatch.setattr(T, "is_wormhole", lambda: wormhole)
     monkeypatch.setattr(T, "_FAST_MODE", False)
-    wh_only = {"trimul_t1_stats", "trimul_t1_fgmask"}
+    wh_only = {"trimul_t1_stats", "trimul_t1_fgmask", "trimul_bres_wh_dram"}
     wh_psig_near = {"trimul_t2_psig", "trimul_t1b8_near"}
     wh_both = {"trimul_t2pk", "trimul_ln_fused"}
     assert (wh_only <= TR.mode_levers()) == wormhole
