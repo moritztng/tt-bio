@@ -23215,6 +23215,9 @@ class DiffusionModule(TorchWrapper):
         if pt is None:
             return
         self._persistent_trace = None
+        peers = pt.get("peers") or ()
+        for peer in peers:
+            peer._release_persistent_trace()
         if getattr(self, "_diff_trace", None) is pt["tr"]:
             self._diff_trace = None
         if pt["dev_gen"] != device_generation():
@@ -23227,10 +23230,11 @@ class DiffusionModule(TorchWrapper):
             pass
         seen: set[int] = set()
         _free_unique_tensors(tr.get("out"), seen)
-        try:
-            pt["scratch"].release()
-        except Exception:
-            pass
+        if pt.get("scratch") is not None:
+            try:
+                pt["scratch"].release()
+            except Exception:
+                pass
         _free_unique_tensors(tr.get("in_r"), seen)
         _free_unique_tensors(tr.get("in_times"), seen)
         _free_unique_tensors(pt["slots"], seen)
@@ -23609,6 +23613,171 @@ class DiffusionModule(TorchWrapper):
         """Queue this step's replay and a non-blocking read of its output behind it; `collect_traced` waits.
         The read is queued before any other lane's replay, so it never waits on that lane."""
         tr, N = self._execute_traced(r, times, *cond, **kw)
+        host = ttnn.from_device(tr["out"], blocking=False)
+        unpack = (tr["B"], tr["N_padded"]) if tr["pack_shape"] is not None else None
+        return host, ttnn.record_event(self.tt_device), N, unpack
+
+    @classmethod
+    def prepare_lanes_persistent(cls, items):
+        """Prepare or refresh ONE shared TraceScratch persistent trace across lockstep ``sample_lanes``.
+
+        ``items`` is a list of ``(lane_model, r_padded, times, cond_kw)``. Returns a list of ``(tr, N)`` when all
+        lanes are persistently traced, or ``None`` to fall back to the non-persistent ``prime_traced`` path.
+        """
+        if not items or not _B2_PERSISTENT_DIFF_TRACE or is_wormhole():
+            return None
+        owner = items[0][0]
+        if owner.module.token_transformer_fp32:
+            return None
+        dev = owner.tt_device
+        dev_gen = device_generation()
+        pc_gen = _PROGRAM_CACHE_GEN[0]
+
+        meta = []
+        for m, r, times, cond_kw in items:
+            require_trace_region("the diffusion trace")
+            seq_len, N, N_padded = m._populate_diffusion_cache(
+                r.shape[0], cond_kw["s_inputs"], cond_kw["s_trunk"], cond_kw["q"], cond_kw["c"],
+                cond_kw["bias_encoder"], cond_kw["bias_token"], cond_kw["bias_decoder"],
+                cond_kw["keys_indexing"], cond_kw["mask"], cond_kw["atom_to_token"],
+            )
+            atom_pad_cached = m._cache_get("atom_pad", 0)
+            if atom_pad_cached:
+                r = torch.nn.functional.pad(r, (0, 0, 0, atom_pad_cached))
+            large = seq_len > SEQ_LEN_MORE_CHUNKING
+            B = int(r.shape[0])
+            rm_in = r.ndim == 3 and int(r.shape[-1]) == 3 and int(r.shape[-2]) % 32 == 0
+            if rm_in:
+                pack_k = 128 if N_padded % 128 == 0 else 32
+                pack_shape = (B, N_padded // pack_k, 3 * pack_k)
+            else:
+                pack_shape = None
+            primed_all = m._prime_memos(large)
+            if not primed_all:
+                owner._release_persistent_trace()
+                for m_i, _, _, _ in items[1:]:
+                    m_i._release_persistent_trace()
+                return None
+            pkey = m._persistent_trace_key(B, N_padded, large, rm_in, pack_shape, primed_all)
+            meta.append((m, r, times, large, B, N, N_padded, rm_in, pack_shape, pkey))
+
+        group_key = tuple(x[9] for x in meta)
+        pt0 = getattr(owner, "_persistent_trace", None)
+        if (pt0 is not None
+                and pt0.get("lane_group_key") == group_key
+                and pt0["dev_gen"] == dev_gen
+                and pt0["pc_gen"] == pc_gen
+                and all(getattr(x[0], "_persistent_trace", None) is not None for x in meta)):
+            out = []
+            for m, _, _, _, B, N, _, _, _, _ in meta:
+                pt_m = m._persistent_trace
+                m._refresh_persistent_slots(pt_m, B)
+                m._diff_trace = pt_m["tr"]
+                out.append((pt_m["tr"], N))
+            return out
+
+        # Miss: release any prior persistent trace group, then prime ALL lanes (outside the hole!) before capture.
+        owner._release_persistent_trace()
+        for m, _, _, _ in items[1:]:
+            m._release_persistent_trace()
+
+        trs = []
+        step_fns = []
+        max_rise = 0
+        for m, r, times, large, B, N, N_padded, rm_in, pack_shape, pkey in meta:
+            m._release_trace()
+            tr = m._capture_diff_trace(r, times, large, B, N_padded, capture=False)
+            in_r, in_times = tr["in_r"], tr["in_times"]
+
+            def _make_step(m_=m, in_r_=in_r, in_times_=in_times, rm_in_=rm_in,
+                           B_=B, N_padded_=N_padded, pack_shape_=pack_shape, large_=large):
+                def _step():
+                    if rm_in_:
+                        r_rm = ttnn.reshape(in_r_, (B_, N_padded_, 3))
+                        r_tile = ttnn.tilize_with_zero_padding(r_rm)
+                        if r_rm.buffer_address() != in_r_.buffer_address():
+                            ttnn.deallocate(r_rm)
+                        out_t = m_._run_diffusion_device(r_tile, in_times_, large_)
+                        ttnn.deallocate(r_tile)
+                        out_rm = ttnn.to_layout(out_t, ttnn.ROW_MAJOR_LAYOUT)
+                        ttnn.deallocate(out_t)
+                        out_pk = ttnn.reshape(out_rm, pack_shape_)
+                        if out_pk.buffer_address() != out_rm.buffer_address():
+                            ttnn.deallocate(out_rm)
+                        return out_pk
+                    return m_._run_diffusion_device(in_r_, in_times_, large_)
+                return _step
+
+            step_fn = _make_step()
+            rise_key = (B, N_padded, large, frozenset(_LEVERS))
+            if rise_key not in m._diff_dram_rise:
+                out_w, need_m = dram_rise(dev, step_fn)
+                ttnn.deallocate(out_w)
+                m._diff_dram_rise[rise_key] = need_m
+                if not hasattr(m, "_traced_shapes"):
+                    m._traced_shapes = set()
+                m._traced_shapes.add((B, N_padded, large, frozenset(_LEVERS), pc_gen, _LAZY_BORN[0]))
+            max_rise = max(max_rise, int(m._diff_dram_rise[rise_key]))
+            trs.append(tr)
+            step_fns.append(step_fn)
+
+        ttnn.synchronize_device(dev)
+        mv = ttnn.get_memory_view(dev, ttnn.BufferType.DRAM)
+        chunk = 32 << 20
+        need = max_rise + max_rise // 4 + chunk
+        hole_size = max(need, 64 << 20)
+        if int(mv.largest_contiguous_bytes_free_per_bank) < hole_size + (256 << 20):
+            return None
+
+        scratch = TraceScratch(dev, chunk=chunk)
+        out_boxes = [[None] for _ in meta]
+        cap_runs = []
+        for idx, step_fn in enumerate(step_fns):
+            def _make_cap(fn_=step_fn, box_=out_boxes[idx]):
+                def _cap():
+                    box_[0] = fn_()
+                    return box_[0]
+                return _cap
+            cap_runs.append(_make_cap())
+        try:
+            tids = scratch.capture(need, hole_size, cap_runs)
+        except RuntimeError:
+            tids = None
+        if tids is None:
+            scratch.release()
+            return None
+
+        out = []
+        peers = [x[0] for x in meta[1:]]
+        for idx, (m, _, _, _, B, N, _, _, _, pkey) in enumerate(meta):
+            tr = trs[idx]
+            tr["tid"], tr["out"] = tids[idx], out_boxes[idx][0]
+            slots = m._snapshot_persistent_slots(B)
+            owned_ids: set[int] = set()
+            _collect_tensor_ids(slots, owned_ids)
+            _collect_tensor_ids(tr["in_r"], owned_ids)
+            _collect_tensor_ids(tr["in_times"], owned_ids)
+            _collect_tensor_ids(tr["out"], owned_ids)
+            m._persistent_trace = {
+                "key": pkey,
+                "lane_group_key": group_key if idx == 0 else None,
+                "peers": peers if idx == 0 else (),
+                "dev_gen": dev_gen,
+                "pc_gen": pc_gen,
+                "tr": tr,
+                "scratch": scratch if idx == 0 else None,
+                "slots": slots,
+                "owned_ids": owned_ids,
+            }
+            m._diff_trace = tr
+            out.append((tr, N))
+        return out
+
+    def launch_prepared(self, tr: dict, N: int, r_host_tt, times_host_tt):
+        """Fast replay launch for an already-prepared persistent lane trace (no cache lookup)."""
+        ttnn.copy_host_to_device_tensor(r_host_tt, tr["in_r"])
+        ttnn.copy_host_to_device_tensor(times_host_tt, tr["in_times"])
+        ttnn.execute_trace(self.tt_device, tr["tid"], cq_id=0, blocking=False)
         host = ttnn.from_device(tr["out"], blocking=False)
         unpack = (tr["B"], tr["N_padded"]) if tr["pack_shape"] is not None else None
         return host, ttnn.record_event(self.tt_device), N, unpack
