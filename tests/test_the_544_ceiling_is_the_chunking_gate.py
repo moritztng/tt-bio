@@ -34,7 +34,8 @@ from tt_bio.token_axis import TOKEN_BUCKET, bucketed_width
 
 GIB = 2 ** 30
 WH_GRID = (8, 9)          # the Galaxy chip this task's wall was measured on
-WH_DRAM = 12 * (GIB - 32)   # what a Galaxy chip's allocator reports: 12 banks, 32 B under a GiB each
+WH_DRAM = 12 * (GIB - 32)   # 12 GiB part, 12 banks, 32 B under a GiB each
+GALAXY_WH_DRAM = 12 * (992 * 2 ** 20 - 32)  # Galaxy WH allocator reports 1,040,187,360 B/bank (992 MiB - 32 B)
 BH_DRAM = 32 * GIB        # p150a
 
 # Structural tokens per rung, MEASURED host-only with the real feature builder on 2026-09-08
@@ -75,8 +76,9 @@ def _pair_axis(residues):
 
 
 def test_the_gate_resolves_to_the_measured_unchunked_size_on_a_12_gib_wormhole(restore_globals):
-    assert _gate(WH_DRAM) == T._UNCHUNKED_MEASURED[0] == 1536      # measured there, so not scaled
-    assert _gate(WH_DRAM // 2) == 1056                              # half the DRAM: 1536 / sqrt(2), snapped down
+    assert _gate(GALAXY_WH_DRAM) == T._UNCHUNKED_MEASURED[0] == 1536  # Galaxy WH (992 MiB - 32 B/bank)
+    assert _gate(WH_DRAM) == 1536                                     # 12 GiB WH (1 GiB - 32 B/bank)
+    assert _gate(GALAXY_WH_DRAM // 2) == 1056                         # half the DRAM: 1536 / sqrt(2), snapped down
     assert _gate(BH_DRAM) == 1536      # and to the Blackhole baseline on a 32 GiB part
 
 

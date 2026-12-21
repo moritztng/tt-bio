@@ -392,9 +392,9 @@ TRANSITION_W_CHUNK_SIZE = 1024
 SEQ_LEN_MORE_CHUNKING = 1536
 # (tokens, DRAM bytes) of the largest fold measured with the pair unchunked on a small-grid part, at the widest
 # served pair. `_apply_grid_thresholds` scales it to the open part's DRAM.
-# The DRAM figure is what that chip's allocator reports, 32 B under a GiB on each of 12 banks. Written as a
-# round 12 GiB it put the measured chip itself one bucket down, at 1504.
-_UNCHUNKED_MEASURED = (1536, 12 * (2 ** 30 - 32))
+# Wormhole Galaxy's allocator reports 1,040,187,360 B/bank (992 MiB - 32 B, 32 MiB/bank reserved); using 1 GiB
+# rounded the measured chip itself down to 1504 and tripped a 2.7x-3.0x cliff at 1536 tokens.
+_UNCHUNKED_MEASURED = (1536, 12 * (992 * 2 ** 20 - 32))
 # Row-block height for the trimul's row-local projections. One number so the input and output
 # projections cannot drift apart; a tile multiple, so a block boundary never splits a tile and the
 # blocks stay bit-exact against the whole-tensor result.
