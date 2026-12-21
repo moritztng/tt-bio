@@ -49,6 +49,7 @@ def main() -> int:
     ap.add_argument("--duration-s", type=float, default=300.0)
     ap.add_argument("--threads", type=int, default=2)
     ap.add_argument("--target", default="cfcb")
+    ap.add_argument("--fast", action="store_true")
     ap.add_argument("--timing-lock", default="")
     ap.add_argument("--timing-lock-mode", choices=("ex", "sh"), default="ex")
     ap.add_argument("--host-mode", choices=("thread", "process"), default="process")
@@ -80,6 +81,7 @@ def main() -> int:
         "pid": os.getpid(),
         "git": git_sha,
         "width": a.width,
+        "fast": a.fast,
         "host_mode": a.host_mode,
         "host_nice": a.host_nice if a.host_mode == "process" else None,
         "host_threads": a.host_threads if a.host_mode == "process" else None,
@@ -139,7 +141,7 @@ def main() -> int:
     fixdir = REPO / "perf" / "size512" / "fixtures"
     tgt, a3m = fixdir / f"{a.target}_512.yaml", fixdir / f"{a.target}_512.a3m"
     t_load = time.perf_counter()
-    _one, meta, state = B.build_fold("boltz2", work / f"msa_c{chip}", tgt, a3m)[:3]
+    _one, meta, state = B.build_fold("boltz2", work / f"msa_c{chip}", tgt, a3m, fast=a.fast)[:3]
     cfg = meta["job_cfg"]
     arch = meta["hardware"]
     rec.update(
