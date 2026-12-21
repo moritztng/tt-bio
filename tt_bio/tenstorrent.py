@@ -18125,15 +18125,18 @@ class PairformerLayer(Module):
                 and not getattr(self.attention_pair_bias, "recentre", False)):
             _st_w8 = env_flag("TT_BIO_ST_W8", True)
             _st_h2 = env_flag("TT_BIO_ST_H2", True)
+            _st_lofi = bool(getattr(_single_track_fuse, "ST_LOFI", False) or env_flag("TT_BIO_ST_LOFI", False))
             _apb_sw = self.attention_pair_bias._st_weights(_st_w8)
             _tr_sw = self.transition_s._st_weights(_st_w8)
             if _apb_sw is not None and _tr_sw is not None:
-                _ckey = ("st_ckc", _st_h2)
+                _ckey = ("st_ckc", _st_h2, _st_lofi)
                 _st_ckc = self.__dict__.get(_ckey)
                 if _st_ckc is None:
+                    _st_mf = (ttnn.MathFidelity.LoFi if _st_lofi
+                              else (ttnn.MathFidelity.HiFi2 if _st_h2 else ttnn.MathFidelity.HiFi4))
                     _st_ckc = ttnn.init_device_compute_kernel_config(
                         s.device().arch(),
-                        math_fidelity=ttnn.MathFidelity.HiFi2 if _st_h2 else ttnn.MathFidelity.HiFi4,
+                        math_fidelity=_st_mf,
                         math_approx_mode=False, fp32_dest_acc_en=True, packer_l1_acc=True)
                     self.__dict__[_ckey] = _st_ckc
                 _wq, _bq, _wg, _wo = _apb_sw

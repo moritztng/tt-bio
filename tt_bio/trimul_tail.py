@@ -1818,8 +1818,12 @@ def fused_tail_ln(x, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None, mov
             if unsplit_bal < 0.85:
                 # Defer exact tail-split balance check until Mb is selected below.
                 pass
-        all_dram = (g.memory_config() == ttnn.DRAM_MEMORY_CONFIG and resid.memory_config() == ttnn.DRAM_MEMORY_CONFIG)
-        pk_limit = int(0.91 * TT._l1_bank_bytes()) if all_dram else _cb_room(TT)
+        all_dram = (x.memory_config() == ttnn.DRAM_MEMORY_CONFIG
+                    and xcm.memory_config() == ttnn.DRAM_MEMORY_CONFIG
+                    and g.memory_config() == ttnn.DRAM_MEMORY_CONFIG
+                    and resid.memory_config() == ttnn.DRAM_MEMORY_CONFIG)
+        free_l1 = int(ttnn.get_memory_view(TT.get_device(), ttnn.BufferType.L1).largest_contiguous_bytes_free_per_bank)
+        pk_limit = min(int(0.91 * TT._l1_bank_bytes()), free_l1) if all_dram else _cb_room(TT)
         if T2PK_MB is not None:
             mbs = (T2PK_MB,)
         elif _lever("t2_pk_mb4") and bh_t2_ok and block[0] < 4:
