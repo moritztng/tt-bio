@@ -25310,6 +25310,9 @@ class ConfidenceHeadsDevice:
     CH_KEEP = 4                               # PAE, TM, PDE, and optional distogram prob_contact
     PACK_D2H = False                          # pack first CH_KEEP cols via pack_cols (8x smaller D2H, bit-exact)
     LOFI = False                              # opt-in LoFi matmuls (post-sampling; 0.000 A atom drift)
+    W8 = False                                # opt-in bfloat8_b head/distogram weights (post-sampling)
+    SM_INPLACE = False                        # opt-in ttnn.softmax_in_place on [1,P,P,64] logits
+    ZSYM_INPLACE = False                      # opt-in PAE-first + add_(z_tt, zt) to reuse 67 MB z_tt
 
     @staticmethod
     def supports(heads) -> bool:
@@ -25364,8 +25367,30 @@ class ConfidenceHeadsDevice:
             return ckc
         return self.compute_kernel_config
 
+    def _w(self, weight):
+        if not self.W8 or weight.dtype == ttnn.bfloat8_b:
+            return weight
+        cache = getattr(self, "_w8_cache", None)
+        if cache is None:
+            cache = {}
+            self._w8_cache = cache
+        key = id(weight)
+        hit = cache.get(key)
+        if hit is not None and hit[0] is weight:
+            return hit[1]
+        w8 = ttnn.typecast(weight, ttnn.bfloat8_b, memory_config=weight.memory_config())
+        cache[key] = (weight, w8)
+        return w8
+
+    def _softmax(self, logits):
+        if self.SM_INPLACE:
+            return ttnn.softmax_in_place(logits)
+        probs = ttnn.softmax(logits, dim=-1)
+        ttnn.deallocate(logits)
+        return probs
+
     def _linear(self, x, weight):
-        return ops.linear(x, weight, compute_kernel_config=self._ckc(),
+        return ops.linear(x, self._w(weight), compute_kernel_config=self._ckc(),
                           core_grid=CORE_GRID_MAIN)
 
     def _reduce(self, z, weight, contract):
@@ -25374,8 +25399,7 @@ class ConfidenceHeadsDevice:
         # ops.linear falls through to stock ttnn.linear whose static CBs reach ~1.44 MB/core at
         # P=544..704 and clash with an L1 output buffer.
         logits = self._linear(z, weight)
-        probs = ttnn.softmax(logits, dim=-1)
-        ttnn.deallocate(logits)
+        probs = self._softmax(logits)
         out = self._linear(probs, contract)
         ttnn.deallocate(probs)
         return out
@@ -25408,11 +25432,10 @@ class ConfidenceHeadsDevice:
         zt = ttnn.permute(z_tt, (0, 2, 1, 3))
         zsym = ttnn.add(z_tt, zt)
         ttnn.deallocate(zt)
-        logits = ops.linear(zsym, w, bias=b, compute_kernel_config=self._ckc(),
+        logits = ops.linear(zsym, self._w(w), bias=b, compute_kernel_config=self._ckc(),
                             core_grid=CORE_GRID_MAIN)
         ttnn.deallocate(zsym)
-        probs = ttnn.softmax(logits, dim=-1)
-        ttnn.deallocate(logits)
+        probs = self._softmax(logits)
         out = self._linear(probs, c_tt)
         ttnn.deallocate(probs)
         return out
@@ -25429,10 +25452,11 @@ class ConfidenceHeadsDevice:
         take over the full pae logits on the host.
         """
         self.wall.start()
-        zt = ttnn.permute(z_tt, (0, 2, 1, 3))
-        zsym = ttnn.add(z_tt, zt)
-        ttnn.deallocate(zt)
-        self.wall.mark("z transpose")
+        if not self.ZSYM_INPLACE:
+            zt = ttnn.permute(z_tt, (0, 2, 1, 3))
+            zsym = ttnn.add(z_tt, zt)
+            ttnn.deallocate(zt)
+            self.wall.mark("z transpose")
 
         pae_centres, tm_value, pde_centres = bins
         bins_key = (
@@ -25456,13 +25480,24 @@ class ConfidenceHeadsDevice:
 
         # intra and inter are summed under complementary masks. On a single chain the inter mask
         # is identically zero, so skip the dead inter arm and the select gather entirely.
-        arms = []
-        for i in ((0,) if single_chain else (0, 1)):
-            arm = self._reduce(z_tt, self.pae[i], a_pae)
-            arm = ttnn.add_(arm, self._reduce(zsym, self.pde[i], a_pde))
-            arms.append(arm)
-        ttnn.deallocate(zsym)
-        ttnn.deallocate(z_tt)
+        idxs = (0,) if single_chain else (0, 1)
+        if self.ZSYM_INPLACE:
+            pae_arms = [self._reduce(z_tt, self.pae[i], a_pae) for i in idxs]
+            zt = ttnn.permute(z_tt, (0, 2, 1, 3))
+            zsym = ttnn.add_(z_tt, zt)
+            ttnn.deallocate(zt)
+            self.wall.mark("z transpose")
+            arms = [ttnn.add_(pae_arms[k], self._reduce(zsym, self.pde[i], a_pde))
+                    for k, i in enumerate(idxs)]
+            ttnn.deallocate(zsym)
+        else:
+            arms = []
+            for i in idxs:
+                arm = self._reduce(z_tt, self.pae[i], a_pae)
+                arm = ttnn.add_(arm, self._reduce(zsym, self.pde[i], a_pde))
+                arms.append(arm)
+            ttnn.deallocate(zsym)
+            ttnn.deallocate(z_tt)
         self.wall.mark("heads")
 
         if single_chain:
