@@ -365,7 +365,7 @@ def test_opendde_trunk_cond_dev_z_seam_ignores_batch_multiplier(monkeypatch):
     )
 
     monkeypatch.setattr(TT, "concat_host_bytes", lambda: 1536 * 2 ** 20)
-    monkeypatch.setattr(TT, "bucketed_width", lambda n: n)
+    monkeypatch.setattr(TT, "bucketed_width", lambda n: n, raising=False)
     monkeypatch.setattr(OD, "dram_peak", lambda msg: None)
     monkeypatch.setattr(
         "tt_bio.opendde_data.build_structural_token_features",
