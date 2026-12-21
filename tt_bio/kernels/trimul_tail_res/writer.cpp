@@ -20,7 +20,10 @@ void kernel_main() {
     constexpr uint32_t SPLIT = get_compile_time_arg_val(2);
     constexpr uint32_t Ns = Nt / SPLIT;
     // T2_ABL bit 32 (bench only): blocks are popped without writing them.
-    constexpr bool NOWRITE = get_compile_time_arg_val(3) & 32;
+    constexpr uint32_t ABL_W = get_compile_time_arg_val(3);
+    constexpr bool NOWRITE = ABL_W & 32;
+    constexpr bool NO_G_RD_W = (ABL_W & 64) || (ABL_W & 256) || (ABL_W & 1024);
+    constexpr bool NO_Z_RD_W = (ABL_W & 64) || (ABL_W & 256) || (ABL_W & 2048);
     constexpr auto o0_args = TensorAccessorArgs<4>();
     constexpr auto o1_args = TensorAccessorArgs<o0_args.next_compile_time_args_offset()>();
     const auto o0 = TensorAccessor(o0_args, get_common_arg_val<uint32_t>(0));
@@ -31,6 +34,11 @@ void kernel_main() {
     constexpr uint32_t cb_st = tt::CBIndex::c_24, cb_sp = tt::CBIndex::c_25;
     cb_reserve_back(cb_sp, 1);   // the writer's own staging page: never pushed
     volatile tt_l1_ptr uint32_t* page = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_sp));
+#endif
+#ifdef T2_GW
+    static_assert(!T2STATS, "T2_GW is mutually exclusive with T2STATS");
+    constexpr auto g_args = TensorAccessorArgs<o1_args.next_compile_time_args_offset()>();
+    const auto g = TensorAccessor(g_args, get_common_arg_val<uint32_t>(3));
 #endif
     const uint32_t m0 = get_arg_val<uint32_t>(0);
     const uint32_t nblocks = get_arg_val<uint32_t>(1);
@@ -59,7 +67,7 @@ void kernel_main() {
         cb_reserve_back(z_cb, Mb * Nt);
         uint32_t w = get_write_ptr(z_cb);
         constexpr uint32_t MN = Mb * Nt;
-        for (uint32_t t = 0; t < MN; ++t, w += tz) {
+        for (uint32_t t = 0; t < (NO_Z_RD_W ? 0 : MN); ++t, w += tz) {
             noc_async_read_page((m + t / Nt * RS) * Nt + t % Nt, o0, w);
 #if defined(T2_GPACE) && T2_GPACE > 0
             if (((t + 1) % T2_GPACE) == 0 && (t + 1) < MN) noc_async_read_barrier();
@@ -72,10 +80,36 @@ void kernel_main() {
         cb_push_back(z_cb, Mb * Nt);
     }
 #endif
+#ifdef T2_GW
+    // T2_GW: g read moved off the reader onto the writer (parallel NOC_1 stream, read-only tensor).
+    constexpr uint32_t g_cb = tt::CBIndex::c_5;
+    const uint32_t tg = get_tile_size(g_cb);
+    auto read_g = [&](uint32_t m) {
+        cb_reserve_back(g_cb, Mb * Nt);
+        uint32_t w = get_write_ptr(g_cb);
+        constexpr uint32_t MG = Mb * Nt;
+        for (uint32_t t = 0; t < (NO_G_RD_W ? 0 : MG); ++t, w += tg) {
+            noc_async_read_page((m + t / Nt * RS) * Nt + t % Nt, g, w);
+#if defined(T2_GPACE) && T2_GPACE > 0
+            if (((t + 1) % T2_GPACE) == 0 && (t + 1) < MG) noc_async_read_barrier();
+#endif
+        }
+    };
+    if (nblocks) {
+        read_g(first_row(0));
+        noc_async_read_barrier();
+        cb_push_back(g_cb, Mb * Nt);
+    }
+#endif
     auto write_block = [&](uint32_t m, uint32_t b, uint32_t next_m, bool has_next) {
-#ifdef T2_ZW
+#if defined(T2_ZW) || defined(T2_GW)
         const bool more = has_next;
+#ifdef T2_ZW
         if (more) read_z(next_m);
+#endif
+#ifdef T2_GW
+        if (more) read_g(next_m);
+#endif
 #endif
         cb_wait_front(out_cb, Mb * Nt);
         uint32_t r = get_read_ptr(out_cb);
@@ -102,10 +136,15 @@ void kernel_main() {
         uint32_t rc = get_read_ptr(copy_cb);
         for (uint32_t t = 0; t < (NOWRITE ? 0 : Mb * Nt); ++t, rc += tc) noc_async_write_page((m + t / Nt * RS) * Nt + t % Nt, o1, rc);
 #endif
-#ifdef T2_ZW
+#if defined(T2_ZW) || defined(T2_GW)
         if (more) {
             noc_async_read_barrier();
+#ifdef T2_ZW
             cb_push_back(z_cb, Mb * Nt);
+#endif
+#ifdef T2_GW
+            cb_push_back(g_cb, Mb * Nt);
+#endif
         }
 #endif
         noc_async_writes_flushed();

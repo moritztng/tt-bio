@@ -1110,13 +1110,27 @@ def _t2_zw(kt, nt, x, resid=None, retile=None):
     return (kt, nt) in T2_ZW_KEYS and _rows(x) <= T2_ZW_MAX_ROWS
 
 
-def _t2_pace(kt, nt, x, g, moved, psig=0, retile=None):
-    """Per-stream NOC credit pacing (xpace, gpace, wpace) for plain T2 on Blackhole. Bit-identical."""
+def _t2_wh_h3_m4_ok(resid=None, retile=None) -> bool:
+    """Opt-in Wormhole T2PK lever `t2_wh_h3_m4` (m4 + xcp/rta/dv/mra + HiFi3 p-GEMM + gpace=4/wpace=4).
+
+    Scoped strictly to Wormhole, `retile is not None` (`t2pk`), and `bfloat8_b` residual `z` so non-`t2pk`
+    shapes (e.g. `512 b1`, `336 b1`) and `bf16 z` stay untouched. Uses `HiFi3` (never `HiFi2`, which hangs
+    Wormhole under Galaxy load).
+    """
+    return (bool(_lever("t2_wh_h3_m4"))
+            and _tt().is_wormhole()
+            and retile is not None
+            and resid is not None
+            and resid.dtype == ttnn.bfloat8_b)
+
+
+def _t2_pace(kt, nt, x, g, moved, psig=0, retile=None, resid=None):
+    """Per-stream NOC credit pacing (xpace, gpace, wpace) for plain T2. Bit-identical."""
     if moved is not None:
         return (0, 0, 0)
     is_wormhole = _tt().is_wormhole
     if is_wormhole():
-        ax = ag = aw = 0
+        ax, ag, aw = (0, 4, 4) if _t2_wh_h3_m4_ok(resid=resid, retile=retile) else (0, 0, 0)
     elif retile is not None and (kt, nt) == (8, 8) and int(retile.shape[2]) // TILE == 16:
         ax, ag, aw = 8, 1, 0
     elif (kt, nt) == (4, 4):
@@ -1283,7 +1297,7 @@ def t2_host_bias(wp, ln_b):
     return (b @ wp.detach().double()).float().reshape(1, 1, 1, -1)
 
 
-def t2_mm_fid(kt, nt, gate):
+def t2_mm_fid(kt, nt, gate, resid=None, retile=None):
     """The p GEMM's own fidelity when it is not the caller's, else None."""
     hifi2_allowed = _tt().hifi2_allowed
     lofi_allowed = _tt().lofi_allowed
@@ -1291,6 +1305,8 @@ def t2_mm_fid(kt, nt, gate):
         return ttnn.MathFidelity.LoFi
     if (T2_LOFI or _lever("trimul_t2_lofi")) and not gate and lofi_allowed():
         return ttnn.MathFidelity.LoFi
+    if not gate and _t2_wh_h3_m4_ok(resid=resid, retile=retile):
+        return ttnn.MathFidelity.HiFi3
     if T2_HIFI2 and not gate:
         return ttnn.MathFidelity.HiFi2
     on = _lever("trimul_tail_hifi2") and hifi2_allowed()  # HiFi2 here hangs Wormhole chips
@@ -1645,7 +1661,7 @@ def _build_t2(x, ln_w, ln_b, wp, g, resid, grid, ckc, block, eps, wg=None, moved
     fid, approx, _, full = ckc
     ccfg = ttnn.ComputeConfigDescriptor(math_fidelity=fid, math_approx_mode=approx, fp32_dest_acc_en=True,
                                         dst_full_sync_en=full, bfp8_pack_precise=z8)
-    mmfid = t2_mm_fid(kt, nt, gate)
+    mmfid = t2_mm_fid(kt, nt, gate, resid=resid, retile=retile)
     if mmfid is not None:
         defines = defines + [("T2_MM_FID", str(mmfid.value))]
     psig = _t2_psig(gate, fold, res32, EXTRA, resid=resid, retile=retile is not None)
@@ -1890,10 +1906,11 @@ def fused_tail_ln(x, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None, mov
     retile_batch = _t2_wh_z8_lever("t2_retile_batch", resid, T2_RETILE_BATCH)
     pk_retile = (int(xcm.shape[2]) // TILE) if (xcm is not None and len(xcm.shape) == 4) else None
     bh_t2_ok = _t2_bh_retile_ok(pk_retile)
-    rt_alias = bool(T2_RT_ALIAS or (_lever("t2_rt_alias") and bh_t2_ok))
-    drop_var = bool(T2_DROP_VAR or (_lever("t2_rt_alias") and bh_t2_ok))
-    mr_alias = bool(T2_MR_ALIAS)
-    xc_p_alias = bool(T2_XC_P_ALIAS)
+    wh_h3_m4 = _t2_wh_h3_m4_ok(resid=resid, retile=xcm)
+    rt_alias = bool(T2_RT_ALIAS or wh_h3_m4 or (_lever("t2_rt_alias") and bh_t2_ok))
+    drop_var = bool(T2_DROP_VAR or wh_h3_m4 or (_lever("t2_rt_alias") and bh_t2_ok))
+    mr_alias = bool(T2_MR_ALIAS or wh_h3_m4)
+    xc_p_alias = bool(T2_XC_P_ALIAS or wh_h3_m4)
     no_gb = bool(no_gb) and wg is None and moved is None and copy is None
     fold_bias = bool(fold_bias) and no_gb
     if fold_bias and not _vec_ok(ln_b, int(wp.shape[-1])):
@@ -1921,7 +1938,7 @@ def fused_tail_ln(x, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None, mov
         pk_limit = int(0.91 * TT._l1_bank_bytes()) if all_dram else _cb_room(TT)
         if T2PK_MB is not None:
             mbs = (T2PK_MB,)
-        elif _lever("t2_pk_mb4") and bh_t2_ok and block[0] < 4:
+        elif (wh_h3_m4 or (_lever("t2_pk_mb4") and bh_t2_ok)) and block[0] < 4:
             mbs = (4, block[0]) if block[0] >= 2 else (4,)
         else:
             mbs = (block[0],) if block[0] >= 2 else ()
@@ -2011,7 +2028,7 @@ def fused_tail_ln(x, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None, mov
     if sbw is not None and 1 <= sbw <= 4 and nt % sbw == 0:
         block = (*block[:4], sbw)
     ln_blk = _t2_ln_blk()
-    pace = _t2_pace(kt, nt, x, g, moved, psig=psig, retile=xcm)
+    pace = _t2_pace(kt, nt, x, g, moved, psig=psig, retile=xcm, resid=resid)
     pk_pipe = (int(T2_PK_PIPE)
                if (retile is not None and int(T2_PK_PIPE) > 1
                    and retile_in % int(T2_PK_PIPE) == 0 and kt % int(T2_PK_PIPE) == 0)
@@ -2033,7 +2050,7 @@ def fused_tail_ln(x, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None, mov
            RNE, RES_RNE, T2_ABL, psig, _t2_psig_first(psig, xcm), ln_batch, ln_fused, ln_blk, pace,
            T2_DMABL, T2_GROW, T2_S1K, T2_SBIG, T2_SSTR, _t2_zw(kt, nt, x, resid=resid, retile=xcm), tuple(block),
            None if moved is None else (spec(moved[0]), moved[1], P), fold, copy is not None,
-           _t2_mcast(kt, nt, wg is not None, 0, grid, _rows(x)), t2_mm_fid(kt, nt, wg is not None), stats is not None,
+           _t2_mcast(kt, nt, wg is not None, 0, grid, _rows(x)), t2_mm_fid(kt, nt, wg is not None, resid=resid, retile=xcm), stats is not None,
            None if xcm is None else (spec(xcm), retile_in, retile_batch, rt_alias, pk_pipe, pk_prefetch, bool(rot),
                                     _t2pk_tail_split(int(xcm.shape[0]) * (int(xcm.shape[2]) // TILE) ** 2,
                                                      grid[0] * grid[1], block[0])[0]),
@@ -2232,9 +2249,10 @@ def t2pk_preflight(xcm, x, kt, nt, grid, g, resid, wg=None, moved=None, copy=Non
         TT = _tt()
         block = _t2_block(kt, nt)
         bh_t2_ok = _t2_bh_retile_ok(retile)
+        wh_h3_m4 = _t2_wh_h3_m4_ok(resid=resid, retile=xcm)
         if T2PK_MB is not None:
             mbs = (T2PK_MB,)
-        elif _lever("t2_pk_mb4") and bh_t2_ok and block is not None and block[0] < 4:
+        elif (wh_h3_m4 or (_lever("t2_pk_mb4") and bh_t2_ok)) and block is not None and block[0] < 4:
             mbs = (4, block[0]) if block[0] >= 2 else (4,)
         else:
             mbs = (block[0],) if (block is not None and block[0] >= 2) else ()
@@ -2249,8 +2267,9 @@ def t2pk_preflight(xcm, x, kt, nt, grid, g, resid, wg=None, moved=None, copy=Non
                    and (T2PK_MB is not None or _t2pk_tail_split(nu, ncores, mb)[1] >= 0.85)
                    and _t2pk_cb_bytes(kt, nt, mb, x.dtype, g.dtype, resid.dtype,
                                       psig=psig, ln_batch=False, stats=False, pk_in=rin, no_gb=no_gb,
-                                      rt_alias=bool(T2_RT_ALIAS or (_lever("t2_rt_alias") and bh_t2_ok)),
-                                      mr_alias=bool(T2_MR_ALIAS), xc_p_alias=bool(T2_XC_P_ALIAS)) <= cap
+                                      rt_alias=bool(T2_RT_ALIAS or wh_h3_m4 or (_lever("t2_rt_alias") and bh_t2_ok)),
+                                      mr_alias=bool(T2_MR_ALIAS or wh_h3_m4),
+                                      xc_p_alias=bool(T2_XC_P_ALIAS or wh_h3_m4)) <= cap
                    for mb in mbs for rin in ins):
             why = "l1"
     if why is not None and record:
@@ -3276,7 +3295,7 @@ def _t1_or_select_cfg(pkey, mask_tag, nb, w8, split, b8, il, fg, dbl_out, fgd, z
 def _build_t1(x, ln_w, ln_b, wpT, wgT, wgo, outs, grid, ckc, mask, eps, il, nb, b8=False, group=0, ln1=0, xn=None,
               split=False, mcast=False, fg=False, pair=False, launch=None, stats=None, gm=False, opts=None,
               no_gb=0, xn8=False, b8b=False, wstream=False, wpair=0, pair4=None,
-              zpipe=None, gout_fl=None, outer_res=None, z_out=None, t1_or_cfg=None):
+              zpipe=None, gout_fl=None, outer_res=None, z_out=None, t1_or_cfg=None, sigpoly_ov=None):
     """The program of channel group `group` of the T1_PLANS entry for this call, `il` row tiles per item.
     `ln1` (T1_LN1): 1 the launch also writes xn into `xn`, 2 it reads xn as `x` and runs no layer_norm.
     `launch`: this launch's (Q0, QN, N0, NG) from t1_layout, else t1_group's for `group`.
@@ -3399,7 +3418,7 @@ def _build_t1(x, ln_w, ln_b, wpT, wgT, wgo, outs, grid, ckc, mask, eps, il, nb, 
         abl.append(("T1_ZPIPE", str(eff_zpipe)))
     if eff_gout_fl:
         abl.append(("T1_GOUT_FL", str(eff_gout_fl)))
-    sp_sig = _sigpoly(True, allow_lut2z=True)
+    sp_sig = _sigpoly(True, allow_lut2z=True) if sigpoly_ov is None else int(sigpoly_ov)
     if _t1_psig() or (fg and sp_sig and not RNE & 2):
         abl.append(("T1_PSIG", "1"))
         if T1_PSIG_FIRST:
@@ -3759,6 +3778,10 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
     no_gb = no_gb_or
     xn8 = xn8_or
     or_opts = _t1_or_eff_opts() if use_or else None
+    lut2z_ns_req = bool(
+        is_wormhole() and not use_or and stats is None and not pair and not wstream
+        and fg and not (RNE & 2) and x.dtype == ttnn.bfloat8_b
+        and want_wpair and want_pair4 and SIGPOLY and SIGPOLY_OV is None and _lever("t1_lut2z_ns"))
     key = ("t1", l1_out, tuple(x.padded_shape), x.dtype, tuple(wpT.padded_shape), tuple(wgo.padded_shape), tuple(grid),
            ckc, mask is not None, float(eps), sp_sig, RNE, nb,
            T1_RB, T1_SBW, T1_ABL, _t1_psig(), bool(T1_PSIG_FIRST), t1_opts,
@@ -3766,7 +3789,7 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
            _t1_ln_blk(), 0 if use_or else _t1_ln_fused(B, stats, 0), bool(T1_LN_HIFI4), bool(T1_LN_FAST), bool(T1_HIFI2), bool(T1_LOFI), no_gb, xn8,
            pair, stats is not None, T1_STATS_RND, wstream, want_wpair,
            int(T1_WPAIR_OP), int(want_pair4), int(want_gwrp4), eff_zpipe, eff_gout_fl,
-           int(T1_WPAIR_TRID), T1_PROF is not None, use_or,
+           int(T1_WPAIR_TRID), T1_PROF is not None, use_or, lut2z_ns_req,
            or_cfg if use_or else None,
            (int(or_opts["wr_mode"]), int(bool(or_opts["zo_op"])), int(or_opts["pfid"]), int(or_opts["qfid"]),
             int(bool(or_opts["no_pre"])), _t1_or_ln_mb_eff(or_cfg[0], or_cfg[2], ln_mb_opt=or_opts["ln_mb"]),
@@ -3805,6 +3828,7 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
         if entry is None:
             wp_g = 0
             p4_g = False
+            sp_sig_g = None
             opts_g = t1_opts
             if want_wpair and b8 and il == 8 and split and not wstream:
                 _l1_bank_bytes = _tt()._l1_bank_bytes
@@ -3825,6 +3849,11 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
                     wp_g, p4_g = want_wpair, True
                     if want_gwrp4 and opts_g[9] == 0:
                         opts_g = opts_g[:9] + (2,) + opts_g[10:]
+                    if lut2z_ns_req and row_stats is None:
+                        cb_kw_lut = dict(cb_kw, fgd=3)
+                        if t1_cb_bytes(*pkey, "gather" if gm else mask is not None, pair4=True, **cb_kw_lut) <= l1_gate:
+                            sp_sig_g = 4
+                            opts_g = opts_g[:6] + (True,) + opts_g[7:10] + (3,) + opts_g[11:]
                 elif t1_cb_bytes(*pkey, "gather" if gm else mask is not None, pair4=False, **cb_kw) <= l1_gate:
                     wp_g = want_wpair
             entry = _CACHE[launch_key] = _build_t1(
@@ -3832,7 +3861,7 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
                 split, mcast, fg, pair, lay[g], row_stats, gm, opts=opts_g, no_gb=no_gb, xn8=xn8, b8b=b8b,
                 wstream=wstream, wpair=wp_g, pair4=p4_g, zpipe=eff_zpipe, gout_fl=eff_gout_fl,
                 outer_res=outer_res if use_or else None, z_out=z_out if use_or else None,
-                t1_or_cfg=or_cfg if use_or else None)
+                t1_or_cfg=or_cfg if use_or else None, sigpoly_ov=sp_sig_g)
         src = xn if ln1 == 2 else x
         r_addrs = (src.buffer_address(), wpT.buffer_address(), wgT.buffer_address(),
                    wgo.buffer_address(), ln_w.buffer_address(), ln_b.buffer_address(),
