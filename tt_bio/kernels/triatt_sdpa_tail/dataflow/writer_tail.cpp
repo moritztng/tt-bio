@@ -225,8 +225,12 @@ void kernel_main() {
         const uint32_t q_page_stride = Bt * NQH;
 #if ZT_OUT_B8
         const uint32_t fh = r0 >> 4;
-        const uint32_t off_e = fh * 32;
-        const uint32_t off_m = 64 + fh * 512;
+        const uint32_t rf = r0 & 15;
+        const uint32_t off_e0 = fh * 32 + rf;
+        const uint32_t off_e1 = fh * 32 + 16 + rf;
+        const uint32_t off_m0 = 64 + fh * 512 + rf * 16;
+        const uint32_t off_m1 = 64 + fh * 512 + 256 + rf * 16;
+        const uint32_t mant_len = len * 16;
         constexpr uint32_t B8_Q_STRIDE = 544;  // 32 B exp + 512 B mant
         const uint32_t q_end_b8 = (TAIL_ABL & 64) ? q_lo : q_hi;
         uint32_t page_b8 = base_page + q_lo * q_page_stride;
@@ -234,11 +238,25 @@ void kernel_main() {
         for (uint32_t qi = q_lo; qi < q_end_b8; ++qi, sq_b8 += B8_Q_STRIDE, page_b8 += q_page_stride) {
             const uint64_t dst = zout_acc.get_noc_addr(page_b8);
 #ifdef ARCH_BLACKHOLE
-            noc_async_write_one_packet_with_trid(sq_b8, dst + off_e, 32, TRID_ZOUT);
-            noc_async_write_one_packet_with_trid(sq_b8 + 32, dst + off_m, 512, TRID_ZOUT);
+            if (len == 16) {
+                noc_async_write_one_packet_with_trid(sq_b8, dst + off_e0, 32, TRID_ZOUT);
+                noc_async_write_one_packet_with_trid(sq_b8 + 32, dst + off_m0, 512, TRID_ZOUT);
+            } else {
+                noc_async_write_one_packet_with_trid(sq_b8, dst + off_e0, len, TRID_ZOUT);
+                noc_async_write_one_packet_with_trid(sq_b8 + 16, dst + off_e1, len, TRID_ZOUT);
+                noc_async_write_one_packet_with_trid(sq_b8 + 32, dst + off_m0, mant_len, TRID_ZOUT);
+                noc_async_write_one_packet_with_trid(sq_b8 + 32 + 256, dst + off_m1, mant_len, TRID_ZOUT);
+            }
 #else
-            noc_async_write(sq_b8, dst + off_e, 32);
-            noc_async_write(sq_b8 + 32, dst + off_m, 512);
+            if (len == 16) {
+                noc_async_write(sq_b8, dst + off_e0, 32);
+                noc_async_write(sq_b8 + 32, dst + off_m0, 512);
+            } else {
+                noc_async_write(sq_b8, dst + off_e0, len);
+                noc_async_write(sq_b8 + 16, dst + off_e1, len);
+                noc_async_write(sq_b8 + 32, dst + off_m0, mant_len);
+                noc_async_write(sq_b8 + 32 + 256, dst + off_m1, mant_len);
+            }
 #endif
         }
 #ifdef ARCH_BLACKHOLE

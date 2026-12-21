@@ -320,7 +320,7 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
     if out_t_b8 and (B % 16 != 0 or bool(Q_LOOP_GROUPS)):
         return None
     use_zt_split = bool(out_t) and (ZT_NCRISC_TILES > 0) and (not wh) and (not out_t_b8 or bool(ZT_SPLIT_B8))
-    zt_var_blk = bool(ZT_VAR_BLK) and bool(out_t) and (not out_t_b8)
+    zt_var_blk = bool(ZT_VAR_BLK) and bool(out_t) and (not out_t_b8 or bool(ZT_SPLIT_B8))
     zin_early = bool(ZIN_EARLY) and (not wh)
     kv_trid = bool(KV_TRID) and (not wh)
     read_pace = 0 if wh else int(READ_PACE)
@@ -430,7 +430,7 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
         ])
 
     # Build core assignment map: logical (x, y) -> work tuple.
-    b_align = 16 if out_t_b8 else (1 if (zt_var_blk or (not out_t and ALIGN1_PLAIN)) else (R if out_t else 8))
+    b_align = 1 if (zt_var_blk or (not out_t and ALIGN1_PLAIN)) else (16 if out_t_b8 else (R if out_t else 8))
     b_ranges = _split_mult(B, batch_pf, b_align)
     core_work: dict[tuple[int, int], tuple] = {}
     core_of: dict[tuple[int, int, int], tuple[int, int]] = {}
