@@ -3819,7 +3819,7 @@ def dit_lowp(dit_dtype, ckc):
     if dit_dtype == ttnn.float32 and lever("dit_mm16"):
         # dit_hifi2: those bf16-operand linears at HiFi2, fp32 accumulation kept (the fp32 DiT's k1_linear
         # family, math-bound at HiFi4 on Blackhole 512: state/opendde-v2/WC/SOL.md).
-        ckc = _with_fidelity(ckc, "hifi2") if lever("dit_hifi2") else ckc
+        ckc = _with_fidelity(ckc, "hifi2") if (lever("dit_hifi2") and hifi2_allowed()) else ckc
         return DitLowp(ttnn.bfloat16, ttnn.bfloat16, ttnn.bfloat16, ttnn.float32, ckc, True,
                        ttnn.bfloat16 if lever("dit_qkv16") else ttnn.float32)
     if dit_dtype in (ttnn.bfloat16, ttnn.float32) and lever("dit_b8"):
@@ -11168,12 +11168,15 @@ class Module:
     def compute_kernel_config(self):
         c = self._ckc
         if self._hifi2_site and c is not None:
-            if lever("dit_lofi") or (
-                lever("dit_adaln_lofi")
-                and type(self).__name__ in ("AdaLN", "DiffusionTransformerLayer")
-            ):
+            if (
+                lever("dit_lofi")
+                or (
+                    lever("dit_adaln_lofi")
+                    and type(self).__name__ in ("AdaLN", "DiffusionTransformerLayer")
+                )
+            ) and lofi_allowed():
                 return _lofi_ckc(c)
-            if lever("dit_hifi2"):
+            if lever("dit_hifi2") and hifi2_allowed():
                 return _hifi2_ckc(c)
         return c
 
