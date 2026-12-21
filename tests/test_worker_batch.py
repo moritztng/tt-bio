@@ -57,10 +57,12 @@ def test_worker_batch_cap_tiers_and_switches(monkeypatch):
     assert W.worker_batch_cap("openfold3", 512, is_wh=True) == 4
     assert W.worker_batch_cap("openfold3", 768, is_wh=True) == 2
     assert W.worker_batch_cap("openfold3", 1024, is_wh=True) == 1
-    assert W.worker_batch_cap("mol1", 512, is_wh=True) == 4
+    assert W.worker_batch_cap("mol1", 256, is_wh=True) == 4
+    assert W.worker_batch_cap("mol1", 512, is_wh=True) == 1
     assert W.worker_batch_cap("mol1", 512, is_wh=False) == 6
     assert W.worker_batch_cap("opendde-v2", 512, is_wh=True) == 4
-    assert W.worker_batch_cap("opendde-v2", 1024, is_wh=True) == 2
+    assert W.worker_batch_cap("opendde-v2", 1024, is_wh=True) == 1
+    assert W.worker_batch_cap("opendde-v2", 1024, is_wh=False) == 2
     assert W.worker_batch_cap("opendde-v2", 1280, is_wh=True) == 1
     assert W.worker_batch_cap("boltz2", 512, is_wh=True) == 4
     assert W.worker_batch_cap("boltz2", 512, is_wh=False) == 8
