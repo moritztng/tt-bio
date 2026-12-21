@@ -1332,17 +1332,6 @@ class OpenFold3(Module):
             gamma_ = self.gamma_0 if c_tau_ > self.gamma_min else 0
             t_l_pre.append(float(noise_schedule[tau]) * (gamma_ + 1))
             c_tau_l_pre.append(c_tau_)
-        use_edm_fused_pre = (
-            os.environ.get("TT_BIO_OF3_EDM_FUSED", "0") == "1"
-            and os.environ.get("TT_BIO_OF3_EDM_BULK", "0") != "1"
-            and self.sampler._act_dtype == ttnn.bfloat16
-            and NP % 32 == 0 and B >= 1
-        )
-        m_inv_b_pre = None
-        if use_edm_fused_pre:
-            _ams = [tk["dm_aux_host"].get("atom_mask") for tk in targets]
-            if all(a is not None for a in _ams):
-                m_inv_b_pre = [1.0 / float(a.float().sum().clamp_min(1.0).item()) for a in _ams]
         use_rng_proc = os.environ.get("TT_BIO_OF3_RNG_PROC", "0") == "1"
         if use_rng_proc:
             rw = self.__dict__.get("_rng_worker")
@@ -1357,36 +1346,10 @@ class OpenFold3(Module):
                 T_ = len(t_l_pre)
                 f32_ = ttnn.float32
                 nz_dt_ = ttnn.bfloat16 if nz_bf16 else f32_
-                if use_edm_fused_pre and m_inv_b_pre is not None:
-                    from .openfold3_sample_diffusion import edm_step_scalars
-                    sd_ = self.sampler.sigma_data
-                    ss_ = self.step_scale
-                    pre_meta_ = []
-                    pre_smp_ = []
-                    for i in range(T_):
-                        _is, _cs, _co, _it, _h = edm_step_scalars(t_l_pre[i], c_tau_l_pre[i], sd_, ss_)
-                        _al = 1.0 + _h * _it * (1.0 - _cs)
-                        _be = -_h * _it * _co
-                        _mt = torch.empty((B, 20), dtype=torch.float32)
-                        _mt[:, 0:9] = rt_all[i].reshape(B, 9)
-                        _mt[:, 9:12] = tr_all[i].reshape(B, 3)
-                        _mt[:, 12] = float(_is)
-                        for k in range(B):
-                            _mt[k, 13] = m_inv_b_pre[k]
-                        _mt[:, 14] = float(_cs)
-                        _mt[:, 15] = float(_co)
-                        _mt[:, 16] = float(_it)
-                        _mt[:, 17] = float(_h)
-                        _mt[:, 18] = float(_al)
-                        _mt[:, 19] = float(_be)
-                        pre_meta_.append(ttnn.from_torch(_mt, layout=ttnn.ROW_MAJOR_LAYOUT, dtype=f32_))
-                        pre_smp_.append((None, None, ttnn.from_torch(nz_all[i].contiguous(), layout=ttnn.ROW_MAJOR_LAYOUT, dtype=nz_dt_)))
-                else:
-                    pre_meta_ = None
-                    pre_smp_ = [(ttnn.from_torch(rt_all[i].contiguous(), layout=ttnn.TILE_LAYOUT, dtype=f32_),
-                                 ttnn.from_torch(tr_all[i].contiguous(), layout=ttnn.TILE_LAYOUT, dtype=f32_),
-                                 ttnn.from_torch(nz_all[i].contiguous(), layout=ttnn.ROW_MAJOR_LAYOUT, dtype=nz_dt_))
-                                for i in range(T_)]
+                pre_smp_ = [(ttnn.from_torch(rt_all[i].contiguous(), layout=ttnn.TILE_LAYOUT, dtype=f32_),
+                             ttnn.from_torch(tr_all[i].contiguous(), layout=ttnn.TILE_LAYOUT, dtype=f32_),
+                             ttnn.from_torch(nz_all[i].contiguous(), layout=ttnn.ROW_MAJOR_LAYOUT, dtype=nz_dt_))
+                            for i in range(T_)]
                 rt_raw_ = rt_all.transpose(-1, -2).contiguous()
                 nz_flat_ = nz_all.view(T_, B, NP, 3)
                 rls_ = [(xl_all[k, :n_atoms_pre[k]],
@@ -1394,17 +1357,12 @@ class OpenFold3(Module):
                          tr_all[:, k, 0],
                          nz_flat_[:, k, :n_atoms_pre[k]],
                          t_l_pre, c_tau_l_pre) for k in range(B)]
-                return rls_, pre_smp_, pre_meta_
+                return rls_, pre_smp_
         else:
             def _build_pre_smp():
                 rls = [self._gen_rollout(noise_schedule, n_atoms_pre[k], seeds_pre[k]) for k in range(B)]
-                if use_edm_fused_pre and m_inv_b_pre is not None:
-                    pre_smp_, pre_meta_ = self.sampler.pack_rollout_many_edm_fused(
-                        [r[1] for r in rls], [r[2] for r in rls], [r[3] for r in rls],
-                        n_atoms_pre, NP, t_l_pre, c_tau_l_pre, m_inv_b_pre, self.step_scale)
-                    return rls, pre_smp_, pre_meta_
                 return rls, self.sampler.pack_rollout_many_steps(
-                    [r[1] for r in rls], [r[2] for r in rls], [r[3] for r in rls], n_atoms_pre, NP), None
+                    [r[1] for r in rls], [r[2] for r in rls], [r[3] for r in rls], n_atoms_pre, NP)
         pack_fut = rng_pool.submit(_build_pre_smp)
 
         # 1. Per-target trunk + conditioning pair + NPE/pair-update invariants
@@ -1413,8 +1371,6 @@ class OpenFold3(Module):
         tok_masks, tok_pads, tok_col_pads = [], [], []
         idxs_host, means_host, atom_masks_host, n_atoms = [], [], [], []
         _to_act = (lambda t: self.sampler.to_act_dtype(t)) if self.sampler._act_dtype != ttnn.bfloat16 else (lambda t: t)
-        _prev_tm_pair = None
-        _prev_pair_mask_dev = None
 
         for k, tk in enumerate(targets):
             prep_fn = tk.get("prepare")
@@ -1474,14 +1430,7 @@ class OpenFold3(Module):
                 ttnn.deallocate(token_bonds_dev)
 
             tm_pair = F.pad(token_mask, (0, tok_pad)) if pair_bucketed else token_mask
-            if _prev_tm_pair is not None and _prev_pair_mask_dev is not None and torch.equal(tm_pair, _prev_tm_pair):
-                pair_mask_dev = _prev_pair_mask_dev
-            else:
-                if _prev_pair_mask_dev is not None:
-                    ttnn.deallocate(_prev_pair_mask_dev)
-                pair_mask_dev = ttnn.unsqueeze(ft((tm_pair[:, None] * tm_pair[None, :]).unsqueeze(0)), -1)
-                _prev_tm_pair = tm_pair
-                _prev_pair_mask_dev = pair_mask_dev
+            pair_mask_dev = ttnn.unsqueeze(ft((tm_pair[:, None] * tm_pair[None, :]).unsqueeze(0)), -1)
             tok_mask_dev = ft(token_mask.reshape(1, n_token, 1))
 
             # Build conditioned pair + atom-encoder invariants now and free transient inputs
@@ -1499,7 +1448,7 @@ class OpenFold3(Module):
                 zij_cond = ttnn.multiply_(zij_cond, pm_a)
                 if pm_a is not pair_mask_dev:
                     ttnn.deallocate(pm_a)
-            # pair_mask_dev cached in _prev_pair_mask_dev and freed after loop
+            ttnn.deallocate(pair_mask_dev)
             zij_pad = pad_dim(zij_cond, self.sampler._act_dtype, n_pair, n_tok_pad, dims=2)
             if zij_pad is not zij_cond:
                 ttnn.deallocate(zij_cond)
@@ -1550,13 +1499,8 @@ class OpenFold3(Module):
             means_host.append(dm_aux_host["atom_to_token_mean"])
             atom_masks_host.append(dm_aux_host["atom_mask"].float().reshape(n_atom))
 
-        if _prev_pair_mask_dev is not None:
-            ttnn.deallocate(_prev_pair_mask_dev)
-            _prev_pair_mask_dev = None
-            _prev_tm_pair = None
-
         # 2. Batched cross-fold diffusion rollout (ONE traced [B, NP, 3] edm_device loop)
-        rollouts, pre_smp_packed, pre_meta_packed = pack_fut.result()
+        rollouts, pre_smp_packed = pack_fut.result()
         _, _, _, _, t_l, c_tau_l = rollouts[0]
         kidx_host_list = [t["dm_aux_host"]["key_block_idxs"] for t in targets]
         xl_finals = self.sampler.rollout_many(
@@ -1567,8 +1511,7 @@ class OpenFold3(Module):
             n_atoms, NP, nb, n_token, n_tok_pad,
             [r[1] for r in rollouts], [r[2] for r in rollouts], [r[3] for r in rollouts],
             t_l, c_tau_l, self.step_scale, progress_fn=progress_fn, pre_smp=pre_smp_packed,
-            kidx_host=kidx_host_list, tok_masks_host=[t["token_mask"] for t in targets],
-            pre_meta=pre_meta_packed)
+            kidx_host=kidx_host_list, tok_masks_host=[t["token_mask"] for t in targets])
         del rollouts
 
         # Free diffusion-only device tensors before confidence heads
