@@ -794,7 +794,9 @@ class OpenFold3(Module):
             nb_upd = _OF3_T1_NB_8
         elif getattr(self, "_wh_fast_knobs", False):
             knobs = _OF3_WH_FAST_KNOBS
-            nb_upd = _OF3_T1_NB_8 if os.environ.get("TT_BIO_OF3_WH_NB8") == "1" else None
+            # Promoted default-on for WH --fast: S512 44/44 + S11 220/220 bit-identical
+            # (0.000 A max dev); ab49a75053 WH 512 -4.4% (9.957 vs 10.417 s), 768 -8.3% (22.218 s).
+            nb_upd = _OF3_T1_NB_8 if os.environ.get("TT_BIO_OF3_WH_NB8") != "0" else None
         else:
             yield
             return
