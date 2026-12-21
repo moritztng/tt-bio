@@ -322,7 +322,7 @@ void kernel_main() {
                         cb_push_back(CB_MEAN, 1);
                     } else {
                         cb_wait_front(CB_MEAN, 1);
-                        reconfig_data_format_srca(CB_MEAN);
+                        reconfig_data_format_srcb(CB_MEAN);
                         binary_dest_reuse_tiles_init<EltwiseBinaryType::ELWADD, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(CB_MEAN);
                         binary_dest_reuse_tiles<EltwiseBinaryType::ELWADD, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(CB_MEAN, 0, 0);
                         tile_regs_commit();
@@ -406,10 +406,12 @@ void kernel_main() {
                 copy_tile_to_dst_init_short(CB_G);
                 for (uint32_t i = 0; i < G; ++i) copy_tile(CB_G, t0 + i, i);
                 for (uint32_t i = 0; i < G; ++i) sigmoid_tile(i);
+                reconfig_data_format_srca(CB_P);
                 binary_dest_reuse_tiles_init<EltwiseBinaryType::ELWMUL, EltwiseBinaryReuseDestType::DEST_TO_SRCB>(CB_P);
                 for (uint32_t i = 0; i < G; ++i) {
                     binary_dest_reuse_tiles<EltwiseBinaryType::ELWMUL, EltwiseBinaryReuseDestType::DEST_TO_SRCB>(CB_P, t0 + i, i);
                 }
+                reconfig_data_format_srcb(CB_Z);
                 binary_dest_reuse_tiles_init<EltwiseBinaryType::ELWADD, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(CB_Z);
                 for (uint32_t i = 0; i < G; ++i) {
                     binary_dest_reuse_tiles<EltwiseBinaryType::ELWADD, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(CB_Z, t0 + i, i);

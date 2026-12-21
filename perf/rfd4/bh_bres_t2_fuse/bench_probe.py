@@ -21,8 +21,15 @@ import torch
 
 def _sample_aiclk_mhz(card: int) -> int | None:
     try:
+        with open(f"/sys/class/tenstorrent/tenstorrent!{card}/tt_aiclk") as fh:
+            return int(fh.read().strip())
+    except Exception:
+        pass
+    try:
+        smi = os.path.expanduser("~/.local/bin/tt-smi")
+        cmd = smi if os.path.exists(smi) else "tt-smi"
         out = subprocess.check_output(
-            ["tt-smi", "-s"], text=True, timeout=5, stderr=subprocess.DEVNULL
+            [cmd, "-s"], text=True, timeout=5, stderr=subprocess.DEVNULL
         )
         data = json.loads(out)
         info = data.get("device_info", [])
@@ -34,6 +41,40 @@ def _sample_aiclk_mhz(card: int) -> int | None:
     except Exception:
         pass
     return None
+
+
+def _parity_metrics(got: torch.Tensor, ref: torch.Tensor) -> dict:
+    nan_count = int(torch.isnan(got).sum().item())
+    inf_count = int(torch.isinf(got).sum().item())
+    fin = torch.isfinite(got) & torch.isfinite(ref)
+    total = int(got.numel())
+    fin_n = int(fin.sum().item())
+    if fin_n == 0:
+        return {
+            "nan_count": nan_count,
+            "inf_count": inf_count,
+            "finite_frac": 0.0,
+            "pcc": None,
+            "max_abs": None,
+            "rel_rms": None,
+        }
+    g = got[fin].double()
+    r = ref[fin].double()
+    diff = (g - r).abs()
+    max_abs = float(diff.max().item())
+    rel_rms = float((diff.pow(2).mean().sqrt() / (r.pow(2).mean().sqrt() + 1e-12)).item())
+    gc = g - g.mean()
+    rc = r - r.mean()
+    denom = float((gc.norm() * rc.norm()).item())
+    pcc = float((gc @ rc).item() / denom) if denom > 0 else 1.0
+    return {
+        "nan_count": nan_count,
+        "inf_count": inf_count,
+        "finite_frac": round(fin_n / total, 6),
+        "pcc": round(pcc, 6),
+        "max_abs": round(max_abs, 5),
+        "rel_rms": round(rel_rms, 5),
+    }
 
 
 def _digest(t: torch.Tensor) -> str:
@@ -139,9 +180,7 @@ def main() -> int:
 
             ttnn.synchronize_device(dev)
             got = ttnn.to_torch(out_d).float()
-            diff = (got - ref).abs()
-            max_abs = float(diff.max().item())
-            rel_rms = float((diff.pow(2).mean().sqrt() / (ref.pow(2).mean().sqrt() + 1e-12)).item())
+            pm = _parity_metrics(got, ref)
             dig = _digest(got)
 
             # Warmup
@@ -175,8 +214,7 @@ def main() -> int:
                 "ms": round(ms, 4),
                 "aiclk_before": clk_before,
                 "aiclk_after": clk_after,
-                "max_abs": round(max_abs, 5),
-                "rel_rms": round(rel_rms, 5),
+                **pm,
                 "digest": dig,
             }
             print(json.dumps(rec), flush=True)
