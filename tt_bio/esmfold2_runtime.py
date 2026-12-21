@@ -2286,7 +2286,13 @@ _BH_FAST_EXTRA = ("+ef2_dev_pair_state+ef2_dev_lm_dropout"
                   "+dit_qsplit+dit_sdpa_rd+dit_mmgate+ef2_diff_fuse+ef2_atom_rms_adaln"
                   "+ef2_fast_edm+ef2_swa_mmgate+ef2_atom_gather_emb+ef2_rope_lofi"
                   "+trimul_bres_lofi+trimul_t2_lofi+trimul_x8+pair_x8+pair_x8t+ef2_bh_knobs"
-                  "+trimul_t1_lofi+trimul_t1_fgate+ef2_step_rm")
+                  "+trimul_t1_lofi+trimul_t1_fgate+ef2_step_rm"
+                  "+pair_bfp8z+dit_fc12g_b2a_96+ef2_atom_sparse_bmm+ef2_atom_a2t_relu"
+                  "+ef2_atom_qknorm_rope+ef2_shoist_fast+dit_mask8+ef2_atom_ffn_fused"
+                  "+dit_fc12g_fpu+ef2_atom_out_res+dit_qkvg_sig+ef2_adaln_g1_fast"
+                  "+ef2_adaln_fsig+ef2_sc_in_hoist+ef2_shoist_b8out+ef2_disto_lane"
+                  "+ef2_qkvg_l1+ef2_atom_l1+ef2_lm6_lofi+ef2_conf_exp_bf16"
+                  "+ef2_cond_pair_ws+ef2_coda2_b8")
 # Blackhole NORMAL takes none of these, and that is a measured verdict, not an omission. The same group was
 # armed in normal mode and graded on both accuracy sets, 11 complexes x 5 seeds x 5 samples a leg: the
 # 512-token set failed on pose (median same-seed deviation 2.487 A against a 1.859 A bar) and the full set on
@@ -2331,7 +2337,7 @@ _BH_KNOBS = (
     ("trimul_tail", "T1_HIFI2", True),
     ("trimul_tail", "T1_LN_FUSED", 0),
     ("trimul_tail", "T2_STAGE_DBL", True),
-    ("trimul_tail", "T2_WOVERLAP", False),
+    ("trimul_tail", "T2_WOVERLAP", True),
     ("trimul_tail", "T2_RD_GZ", 0),
     ("trimul_tail", "T1_PLANS", {(4, 8, 4): (1, 32), (8, 16, 8): (2, 8), (12, 24, 12): (3, 8), (12, 16, 12): (2, 8)}),
     ("trimul_tail", "T1_NB", {(12, 16, 12): 8, (8, 16, 8): 8}),
@@ -2682,7 +2688,7 @@ def _run_trunk_stage(model, features, *, num_loops=3, seed=0):
 
 
 def fold_many(model, items_spec, *, num_loops=3, num_sampling_steps=200, seeds=None,
-              complex_ids=None, workers=2):
+              complex_ids=None, workers=1):
     """Fold B distinct complexes sharing the same token bucket by running one B-wide traced
     diffusion trajectory across all B items (`StructureHead.draw_many`), overlapping CPU
     featurization and CIF decode via a small thread pool.

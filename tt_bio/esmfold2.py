@@ -305,10 +305,11 @@ class FoldingTrunkModel(Module):
 
     def __call__(self, z: ttnn.Tensor, mask: ttnn.Tensor | None = None) -> ttnn.Tensor:
         from .tenstorrent import is_wormhole
+        coda8 = len(self.blocks) == 2 and lever("ef2_coda2_b8")
         z8 = (mask is None and z.dtype == ttnn.bfloat16 and len(z.shape) == 4
               and int(z.shape[0]) == 1 and int(z.shape[1]) == int(z.shape[2])
-              and int(z.shape[1]) % 32 == 0 and len(self.blocks) >= 4
-              and lever("pair_bfp8z") and not is_wormhole())
+              and int(z.shape[1]) % 32 == 0 and (len(self.blocks) >= 4 or coda8)
+              and (lever("pair_bfp8z") or coda8) and not is_wormhole())
         if z8:
             z_in = z
             z = ttnn.typecast(z_in, ttnn.bfloat8_b)
