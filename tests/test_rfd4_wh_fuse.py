@@ -70,6 +70,10 @@ def test_t2_ln_fused_and_batch_auto_dispatch(monkeypatch):
         assert TT._t2_ln_fused(True, 11, False, False, None, 0, None) == 3   # T2PK + ln_batch
         assert TT._t2_ln_fused(True, None, False, False, None, 0, None) == 1  # seq + ln_batch
         assert TT._t2_ln_fused(False, None, False, False, None, 0, None) == 0
+    # Forced T2_LN_FUSED must still return 0 when L1 cap rejected ln_batch (w4b-t2pk-diag: 1592608 B > 1499136 B).
+    monkeypatch.setattr(TT, "T2_LN_FUSED", 3)
+    assert TT._t2_ln_fused(False, 16, False, False, None, 0, None) == 0
+    assert TT._t2_ln_fused(True, 16, False, False, None, 0, None) == 3
 
 
 def test_t2pk_l1_accounting_352_b4_fits_wormhole():
