@@ -44,6 +44,13 @@ void kernel_main() {
 #ifndef FC12G_M_CHUNKS
 #define FC12G_M_CHUNKS 1
 #endif
+#ifdef FC12G_TWO_PROD
+constexpr uint32_t FC12G_NPRODS = 2;
+#else
+constexpr uint32_t FC12G_NPRODS = 3;
+#endif
+constexpr uint32_t FC12G_SC_TILES = FC12G_NPRODS * 48;
+constexpr uint32_t FC12G_W1_TILES = 2 * FC12G_SC_TILES;
     mm_block_init(cb_a, cb_w1, cb_gate1, false, 2, 2, KB1);
     PACK((llk_math_eltwise_unary_sfpu_silu_init<true>()));
 
@@ -68,7 +75,7 @@ void kernel_main() {
             mm_block_init_short_with_dt(cb_a, cb_w1, cb_gate1, false, 2, 2, KB1);
 #endif
 #if FC12G_M_CHUNKS > 1
-            if (mc == 0) cb_wait_front(cb_w1, 144);
+            if (mc == 0) cb_wait_front(cb_w1, FC12G_SC_TILES + 48);
 #else
             cb_wait_front(cb_w1, 48);
 #endif
@@ -94,7 +101,7 @@ void kernel_main() {
             }
             const uint32_t a_off = kb * 16;
 #if FC12G_M_CHUNKS > 1
-            const uint32_t w_off = sc * 96 + kb * 16;
+            const uint32_t w_off = sc * FC12G_SC_TILES + kb * 16;
 #else
             const uint32_t w_off = kb * 16;
 #endif
@@ -136,7 +143,7 @@ void kernel_main() {
             }
             const uint32_t a_off = kb * 16;
 #if FC12G_M_CHUNKS > 1
-            const uint32_t w_off = sc * 96 + kb * 16;
+            const uint32_t w_off = sc * FC12G_SC_TILES + kb * 16;
 #else
             const uint32_t w_off = kb * 16;
 #endif
@@ -170,7 +177,7 @@ void kernel_main() {
             const uint32_t dst_cb = (p == 1) ? cb_gate1 : cb_b_local;
 #endif
 #if FC12G_M_CHUNKS > 1
-            if (mc == 0) cb_wait_front(cb_w1, (sc * 2 + 2) * 48);
+            if (mc == 0) cb_wait_front(cb_w1, (sc * FC12G_NPRODS + p + 1) * 48);
 #else
             cb_wait_front(cb_w1, 48);
 #endif
@@ -181,7 +188,7 @@ void kernel_main() {
             for (uint32_t kb = 0; kb < NB1; ++kb) {
                 const uint32_t a_off = kb * 16;
 #if FC12G_M_CHUNKS > 1
-                const uint32_t w_off = (sc * 2 + 1) * 48 + kb * 16;
+                const uint32_t w_off = (sc * FC12G_NPRODS + p) * 48 + kb * 16;
 #else
                 const uint32_t w_off = kb * 16;
 #endif
@@ -218,7 +225,7 @@ void kernel_main() {
                     }
                     const uint32_t a_off = kb * 16 + h * 8;
 #if FC12G_M_CHUNKS > 1
-                    const uint32_t w_off = (sc * 2 + 1) * 48 + kb * 16;
+                    const uint32_t w_off = (sc * FC12G_NPRODS + p) * 48 + kb * 16;
 #else
                     const uint32_t w_off = kb * 16;
 #endif
@@ -255,7 +262,7 @@ void kernel_main() {
                 for (uint32_t kb = 0; kb < NB1; ++kb) {
                     const uint32_t a_off = kb * 16 + h * 8;
 #if FC12G_M_CHUNKS > 1
-                    const uint32_t w_off = (sc * 2 + 1) * 48 + kb * 16;
+                    const uint32_t w_off = (sc * FC12G_NPRODS + p) * 48 + kb * 16;
 #else
                     const uint32_t w_off = kb * 16;
 #endif
@@ -422,7 +429,7 @@ void kernel_main() {
     cb_push_back(cb_out, 4);
     }
 #if FC12G_M_CHUNKS > 1
-    cb_pop_front(cb_w1, 192);
+    cb_pop_front(cb_w1, FC12G_W1_TILES);
     cb_pop_front(cb_w2, 96);
 #endif
 }
