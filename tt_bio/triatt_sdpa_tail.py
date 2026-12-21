@@ -58,6 +58,7 @@ QK_SEED_SRCB = 4
 SUBEXP_SPLIT = 0
 SUBEXP_XSGATE = True
 QK_TILEWISE_MAX = False
+OUT_T_B8 = False  # Opt-in: allow out_t=True directly on bfloat8_b z_out (bit-exact R=16 half-tile transpose)
 TAIL_STREAMING = 4  # 4=v4 (staged zero-reconfig + MATH/PACK split SUBEXP + overlapped GATE/RECIP), 0=sdpa_standard
 SUBEXP_MATH_TILES = 6  # tiles of SUBEXP run on TRISC_MATH in v4 (remainder on TRISC_PACK)
 ZT_NCRISC_TILES = 3  # q-tiles of z^T (capped at Sq_chunk_t // 2) offloaded from BRISC/NOC_1 to NCRISC/NOC_0
@@ -310,8 +311,11 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
     )
     use_streaming = use_v4
     wh = is_wormhole()
-    use_zt_split = bool(out_t) and (ZT_NCRISC_TILES > 0) and (not wh)
-    zt_var_blk = bool(ZT_VAR_BLK) and bool(out_t)
+    out_t_b8 = bool(out_t) and (z_out.dtype == ttnn.bfloat8_b)
+    if out_t_b8 and (B % 16 != 0 or bool(Q_LOOP_GROUPS)):
+        return None
+    use_zt_split = bool(out_t) and (ZT_NCRISC_TILES > 0) and (not wh) and (not out_t_b8)
+    zt_var_blk = bool(ZT_VAR_BLK) and bool(out_t) and (not out_t_b8)
     zin_early = bool(ZIN_EARLY) and (not wh)
     kv_trid = bool(KV_TRID) and (not wh)
     read_pace = 0 if wh else int(READ_PACE)
@@ -339,7 +343,11 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
         ]
         if out_t:
             t_m_tiles = St if q_loop_mode == 2 else Sq_chunk_t
-            extra_cbs.append((19, 2 * R * t_m_tiles, tile_b, ttnn.bfloat16))  # cb_t_scratch (z^T staging x 2)
+            if out_t_b8:
+                # 16 rows x 32 cols in bfloat8_b = 544 B/q-row -> 32 q-rows = 16 * 1088 B per stage, x2 stages
+                extra_cbs.append((19, 2 * R * t_m_tiles, SG.tile_bytes(z_out.dtype), z_out.dtype))
+            else:
+                extra_cbs.append((19, 2 * R * t_m_tiles, tile_b, ttnn.bfloat16))  # cb_t_scratch (z^T staging x 2)
         if not p["fp32_dest_acc"]:
             extra_cbs.append((20, 1, tile_b, ttnn.bfloat16))                   # cb_zero (for add_tiles acc_to_dest z_in)
         mask_tiles = (p["q_num_chunks"] * qk_chunk_tiles) if mask_all else persistent
@@ -363,7 +371,9 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
     if any(t.memory_config().buffer_type == ttnn.BufferType.L1 for t in (q, k, v, g, mask)):
         lcf = ttnn.get_memory_view(device, ttnn.BufferType.L1).largest_contiguous_bytes_free_per_bank
         budget = min(budget, min(lcf) if isinstance(lcf, (list, tuple)) else lcf)
-    if ZT_R_OVERRIDE in (1, 2, 4, 8, 16):
+    if out_t_b8:
+        r_choices = (16,)
+    elif ZT_R_OVERRIDE in (1, 2, 4, 8, 16):
         r_choices = (ZT_R_OVERRIDE,)
     elif zt_var_blk:
         r_choices = (4, 2, 1) if q_loop_mode == 2 else (8, 4, 2)
@@ -410,7 +420,7 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
         ])
 
     # Build core assignment map: logical (x, y) -> work tuple.
-    b_align = 1 if (zt_var_blk or (not out_t and ALIGN1_PLAIN)) else (R if out_t else 8)
+    b_align = 16 if out_t_b8 else (1 if (zt_var_blk or (not out_t and ALIGN1_PLAIN)) else (R if out_t else 8))
     b_ranges = _split_mult(B, batch_pf, b_align)
     core_work: dict[tuple[int, int], tuple] = {}
     core_of: dict[tuple[int, int, int], tuple[int, int]] = {}
@@ -560,6 +570,8 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
         writer_defs["READ_PACE"] = str(read_pace)
     if q_loop_mode:
         writer_defs["Q_LOOP_GROUPS"] = str(q_loop_mode)
+    if out_t_b8:
+        writer_defs["ZT_OUT_B8"] = "1"
 
     q_a, k_a, v_a, m_a = q.buffer_address(), k.buffer_address(), v.buffer_address(), mask.buffer_address()
     wo_a, g_a, zin_a, zout_a = wo.buffer_address(), g.buffer_address(), z_in.buffer_address(), z_out.buffer_address()
@@ -636,7 +648,7 @@ def sdpa_tail(q, k, v, mask, g, wo, z_in, z_out, scale: float,
     if (any(not _dram_tile(t, (ttnn.bfloat16, ttnn.bfloat8_b), allow_l1=True) for t in (q, k, v, g, mask))
             or not _dram_tile(wo, (ttnn.bfloat16, ttnn.bfloat8_b))
             or not _dram_tile(z_in, (ttnn.bfloat16, ttnn.bfloat8_b))
-            or not _dram_tile(z_out, (ttnn.bfloat16,) if out_t else (ttnn.bfloat16, ttnn.bfloat8_b))):
+            or not _dram_tile(z_out, (ttnn.bfloat16, ttnn.bfloat8_b) if (not out_t or OUT_T_B8) else (ttnn.bfloat16,))):
         STATS[1] += 1
         return None
     if out_t and z_in.buffer_address() == z_out.buffer_address():
