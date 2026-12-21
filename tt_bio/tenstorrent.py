@@ -1208,7 +1208,7 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
            "dit_mmgate", "triatt_tail_t_pipe", "apb_sdpa", "apb_qkvf", "triatt_stream", "triatt_pack_grid", "triatt_tail_pg",
            "pwa_heads", "pwa_mm_hifi3", "pair_recycle", "triatt_sdpa_tail",
            "pair_ln", "pair_ln_hm", "apb_qkvf_bf16", "dit_w8", "dit_qkvf_h2",
-           "dit_ew_f32", "dit_sparse_a2t", "dit_cond_sh8", "atom_trans_gres", "pair_trans_pb", "pair_trans_pb_lofi", "single_track_fuse", "diff_lanes", "dit_sig_bf16", "dit_sig_cons", "dit_gres_m2", "dit_gres_96", "dit_10x12", "dit_gres_ingate", "dit_fc12g_b2a_96", "dit_fc12g_f32", "dit_fc12g_fpu", "dit_lofi", "dit_act_l1_tok", "dit_cond_l1_b1", "dit_cond_b8_lofi", "dit_qkvg_104", "dit_qkvg_sig", "dit_lp_w8", "of3_sparse_a2t", "of3_nproj_pre", "of3_cond_dram", "of3_alg_update",
+           "dit_ew_f32", "dit_sparse_a2t", "dit_cond_sh8", "atom_trans_gres", "pair_trans_pb", "pair_trans_pb_lofi", "single_track_fuse", "diff_lanes", "dit_sig_bf16", "dit_sig_cons", "dit_gres_m2", "dit_gres_96", "dit_10x12", "dit_gres_ingate", "dit_fc12g_adaln", "dit_fc12g_adaln_poly", "dit_fc12g_b2a_96", "dit_fc12g_f32", "dit_fc12g_fpu", "dit_lofi", "dit_act_l1_tok", "dit_cond_l1_b1", "dit_cond_b8_lofi", "dit_qkvg_104", "dit_qkvg_sig", "dit_lp_w8", "of3_sparse_a2t", "of3_nproj_pre", "of3_cond_dram", "of3_alg_update",
            "tok_exact_clean", "tok_adaln_packed", "tok_qkv_packed", "tok_qkvg_packed", "tok_adaln_w8", "tok_mm2d", "tok_min_mm", "tok_min_mm_f16", "tok_mm_wide", "tok_attn_mask_fused", "tok_rms_adaln", "tok_rms_adaln_packed", "tok_cond_bcast", "tok_out_mm_gres", "tok_adaln_node_norm", "tok_fc_mm_gate",
            "trimul_t2pk", "trimul_ln_fused", "ef2_dev_pair_state", "ef2_dev_lm_dropout", "ef2_diff_fuse", "ef2_atom_rms_adaln", "ef2_fast_edm",
            "ef2_bh_knobs", "ef2_rope_lofi", "ef2_atom_gather_emb", "ef2_swa_mmgate", "ef2_step_rm", "ef2_atom_sparse_bmm", "ef2_atom_a2t_relu",
@@ -1260,7 +1260,7 @@ UNGRADED_LEVERS = frozenset({"trimul_t2pk", "trimul_ln_fused", "trimul_skip_ones
                              "dit_mmgate", "triatt_tail_t_pipe", "apb_sdpa", "apb_qkvf", "triatt_stream", "triatt_pack_grid", "pair_recycle",
                              "dit_cond_l1", "dit_act_l1", "pair_ln", "pair_ln_hm", "apb_qkvf_bf16", "dit_w8", "dit_qkvf_h2",
                              "dit_ew_f32", "dit_sparse_a2t", "dit_cond_sh8", "atom_trans_gres", "pair_trans_pb", "pair_trans_pb_lofi", "single_track_fuse",
-                             "diff_lanes", "dit_sig_bf16", "dit_sig_cons", "dit_gres_m2", "dit_gres_96", "dit_10x12", "dit_gres_ingate", "dit_fc12g_b2a_96", "dit_fc12g_f32", "dit_fc12g_fpu", "dit_lofi", "dit_act_l1_tok", "dit_cond_l1_b1", "dit_cond_b8_lofi", "dit_qkvg_104", "dit_qkvg_sig", "dit_lp_w8", "of3_sparse_a2t", "of3_nproj_pre", "of3_cond_dram", "of3_alg_update",
+                             "diff_lanes", "dit_sig_bf16", "dit_sig_cons", "dit_gres_m2", "dit_gres_96", "dit_10x12", "dit_gres_ingate", "dit_fc12g_adaln", "dit_fc12g_adaln_poly", "dit_fc12g_b2a_96", "dit_fc12g_f32", "dit_fc12g_fpu", "dit_lofi", "dit_act_l1_tok", "dit_cond_l1_b1", "dit_cond_b8_lofi", "dit_qkvg_104", "dit_qkvg_sig", "dit_lp_w8", "of3_sparse_a2t", "of3_nproj_pre", "of3_cond_dram", "of3_alg_update",
                              "tok_exact_clean", "tok_adaln_packed", "tok_qkv_packed", "tok_qkvg_packed", "tok_adaln_w8", "tok_mm2d", "tok_min_mm", "tok_min_mm_f16", "tok_mm_wide", "tok_attn_mask_fused", "tok_rms_adaln", "tok_rms_adaln_packed", "tok_cond_bcast", "tok_out_mm_gres", "tok_adaln_node_norm", "tok_fc_mm_gate", "trimul_t1_or", "opm_fused", "opm_fused_chunked", "opm_prologue", "atom_dit_fuse", "atom_sdpa_frame"})
 # trimul_gin is fast-only. Fast grade (fast vs fast+trimul_gin, Wormhole, 9DBP/9W89/9W8A, 21 paired folds)
 # PASS: docking 5/21 -> 9/21, every CI covers 0 or sits on the better side. Normal grade against stack6
@@ -19363,6 +19363,41 @@ class ConditionedTransitionBlock(Module):
         activation epilogue, where it is free, instead of at the multiply below. `residual`, when
         given, is added to the gated output here (`residual + s_out * b_a`, one op under dit_shoist)."""
         s_terms, s_out = cond if cond is not None else (None, None)
+        if (lever("dit_fc12g_adaln") and lever("dit_10x12") and lever("dit_fc12g_b2a_96")
+                and lever("dit_shard") and lever("dit_fc123g") and lever("silu_f32")
+                and lever("dit_gres") and not is_wormhole() and not self.atom_level and self.a_to_b_gate
+                and residual is a and isinstance(s_terms, _SigTerms)
+                and isinstance(s_terms[0], _SigColWin) and isinstance(s_terms[1], _ColWin)
+                and COMPUTE_GRID_MAIN[0] >= 11 and COMPUTE_GRID_MAIN[1] >= 9
+                and a.dtype == ttnn.bfloat16
+                and ((_mt := prod(int(d) for d in tuple(a.padded_shape)[:-1]) // 32) >= 20 and _mt % 2 == 0)
+                and int(a.padded_shape[-1]) == 768 and int(self.swish_weight.shape[-1]) == 1536):
+            (_sc_t, _sc_off, _, _sc_row), (_sh_t, _sh_off, _, _sh_row) = s_terms
+            _s_out_v = s_out() if callable(s_out) else s_out
+            b_to_a_w = self._w_b8("b2a", self.b_to_a_weight)
+            if (_sc_row is None and _sh_row is None
+                    and _sc_t.dtype == ttnn.bfloat16 and _sh_t.dtype == ttnn.bfloat16
+                    and isinstance(_s_out_v, _ColWin) and int(b_to_a_w.shape[-1]) == 768):
+                w3_12 = self._w123_12()
+                if w3_12 is not None:
+                    from tt_bio import dit_mcast
+                    fused_out = dit_mcast.fc12g_b2a_adaln_10x12(
+                        a, _sc_t, _sc_off, _sh_off,
+                        w3_12, b_to_a_w, tuple(_s_out_v), self.compute_kernel_config,
+                        sb_tensor=_sh_t,
+                        memory_config=out_mc or ttnn.DRAM_MEMORY_CONFIG,
+                        exact_partials=not lever("dit_fc12g_f32"),
+                        sig_gate=isinstance(_s_out_v, _SigColWin),
+                        sig_bf16=isinstance(_s_out_v, _SigBf16ColWin),
+                        mul_fpu=lever("dit_fc12g_fpu"),
+                        two_prod=False,
+                        adaln_sig_poly=lever("dit_fc12g_adaln_poly"),
+                    )
+                    if fused_out is not None:
+                        if free_after_adaln is not None:
+                            free_after_adaln()
+                        ttnn.deallocate(a)
+                        return fused_out
         a = self.adaln(a, s, large_seq_len=large_seq_len, s_terms=s_terms)
         if free_after_adaln is not None:
             free_after_adaln()
