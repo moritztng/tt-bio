@@ -340,8 +340,18 @@ ALWI void _silu_lut2_row_() {
     // L3 = u = 0.5 * x; L7 = tanh(u) via SFPLUTFP32 TABLE1 | SGN_RETAIN (mod0=6); L3 = u * L7 + u.
     TTI_SFPLOAD(p_sfpu::LREG3, 0, SILU_LUT2_AMOD, off);
     TTI_SFPMUL(p_sfpu::LREG3, 12, p_sfpu::LCONST_0, p_sfpu::LREG3, 0);
+#ifndef ARCH_BLACKHOLE
+    // WH B0 SFPU has no RAW scoreboard: 1 delay slot between SFPMUL->SFPLUTFP32->SFPMAD->SFPSTORE.
+    TTI_SFPNOP;
+#endif
     TTI_SFPLUTFP32(p_sfpu::LREG7, 6);
+#ifndef ARCH_BLACKHOLE
+    TTI_SFPNOP;
+#endif
     TTI_SFPMAD(p_sfpu::LREG3, p_sfpu::LREG7, p_sfpu::LREG3, p_sfpu::LREG3, 0);
+#ifndef ARCH_BLACKHOLE
+    TTI_SFPNOP;
+#endif
     TTI_SFPSTORE(p_sfpu::LREG3, 0, SILU_LUT2_AMOD, off);
 }
 
