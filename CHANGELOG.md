@@ -6,6 +6,16 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
 ## [Unreleased]
 
 ### Changed
+- **Promote Blackhole `trimul_bres_bh_dram` into RFD4 Blackhole defaults** (`BH_BRES_DRAM_LEVERS` in
+  `BH_NORMAL_LEVERS` / `BH_FAST_LEVERS`, `61 -> 62`; remains in `UNGRADED_LEVERS` and `TRAIN_DROPS`, off
+  `WH_NORMAL_LEVERS`, `WH_FAST_LEVERS`, `NORMAL_LEVERS`, and `FAST_LEVERS`). Verified default-mode multi-shape
+  smokes on `qb2:2` (`p300c-dev`): `352 b4` normal (`25.661 s`, `AICLK 1231 MHz`) vs `--fast` (`25.873 s`,
+  `AICLK 1237 MHz`) bit-identical (`62c24ae45bb4`); `128 b128` (`111.44 s`, `AICLK 1212 MHz`, `9b8879a91960`)
+  and `256 b32` (`103.056 s`, `AICLK 1212 MHz`, `1aaba27114fb`) clean; `512 b4` default ON (`50.397 s`,
+  `AICLK 1206 MHz`) vs `TT_BIO_LEVERS=-trimul_bres_bh_dram` OFF (`50.836 s`, `AICLK 1218 MHz`, `-0.439 s`,
+  `1.0087x`) bit-identical across compile `b1` (`e3c1474a3c1f`), compile `b4` (`899085c41e82`), and warm
+  (`4209babfff4c`); `358/358` generated CIFs finite (`520,011` atoms, `0` non-finite, `0` empty).
+  ([details](docs/tuning-flags.md#tt_bio_levers)).
 - **Promote Blackhole `trimul_t1_or` into RFD4 Blackhole defaults** (`BH_NORMAL_LEVERS` / `BH_FAST_LEVERS`
   `60 -> 61`; `TRAIN_DROPS`, `WH_NORMAL_LEVERS`, `WH_FAST_LEVERS`, `NORMAL_LEVERS`, and `FAST_LEVERS`
   untouched). Verified default-mode multi-shape smokes on `qb2` card 1 (`p300c-dev`): `352 b4` normal vs
@@ -59,10 +69,15 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
   card 2 (`p300c-dev`), 3-pair alternating single-chip ABBA at `128 b128 l64` (`M=8192` per lane, `AICLK 1206-1231 MHz`
   median all 6 legs) cuts warm `design_s` from 108.211 to 105.994 s/batch (-2.217 s, +2.05% raw, 1.0209x; @1350:
   97.653 to 95.997 s, -1.655 s, +1.70%, 1.0172x), with deterministic digests (`8847d45d9f0d` base, `ebcfa61584c7`
-  cand) and `257/257` finite CIFs (`rg_delta` -0.0089 A, 0 bond outliers). Binder grade `n=128`/arm on
-  `abba128_b1` vs `abba128_a1` (`measure-s1010`) passes whole complex (Rg KS d=0.1094 p=0.4329, delta -0.0059 A,
-  128/128 vs 127/128 unique) and chain B (Rg KS d=0.1172 p=0.3440, delta -0.0136 A; bond/clash p=1.0; paired
-  designed chain B CA RMSD median 0.065 A vs 11.673 A floor, 124/128 under).
+  cand) and `257/257` finite CIFs (`rg_delta` -0.0089 A, 0 bond outliers). At `256 b32 l16` (1 pair, `AICLK 1206/1212 MHz`),
+  warm `design_s` moves 101.361 to 100.170 s/batch (-1.191 s, +1.18% raw; @1350: 90.549 to 89.930 s, +0.68%;
+  `65/65` finite CIFs, `rg_delta` +0.0096 A, 0 cand vs 1 base bond outlier). Official `grade128` `n=64`/arm binder
+  grade (`measure-s1010`, `129/129` finite CIFs, `64/64` unique per arm) passes whole complex (Rg KS d=0.125
+  p=0.7078, delta -0.0050 A inside 0.6172 A floor) and chain B (Rg KS d=0.125 p=0.7070, delta -0.0155 A;
+  paired chain B CA RMSD median 0.0299 A vs 0.3291 A floor, 58/64 under). The `n=128`/arm grade on `abba128_b1`
+  vs `abba128_a1` also passes whole complex (Rg KS d=0.1094 p=0.4329, delta -0.0059 A, 128/128 vs 127/128
+  unique) and chain B (Rg KS d=0.1172 p=0.3440, delta -0.0136 A; bond/clash p=1.0; paired designed chain B CA
+  RMSD median 0.065 A vs 11.673 A floor, 124/128 under).
   ([details](docs/tuning-flags.md#tt_bio_levers)).
 - **Opt-in Wormhole DRAM split-B `bmm_res` lever for RFD4 `336 b4`** (`TT_BIO_LEVERS=+trimul_bres_wh_dram`, off by
   default, in `UNGRADED_LEVERS` and `TRAIN_DROPS`). Reuses the balanced-NOC split-B kernels (`reader_bs.cpp`,
