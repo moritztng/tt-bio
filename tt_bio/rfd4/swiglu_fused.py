@@ -565,6 +565,10 @@ def _fc_mm_gate_plan(x, w12, ckc):
     rfd4_sfpu = fp32_acc
     gate_group = 2 if fp32_acc else 4
     if mmg_b8 and gx > 80 and fp32_acc:
+        # M=8192 (128 b128 l64, mt_core=26, nt_core=18, kt=24): (4,12,6,4,1) LoFi beats (2,8,6,2,2)
+        # 0.5101 vs 0.5895 ms @1350 with identical rel_rms=0.036695 (screen_r2_8192.jsonl).
+        if mt_core == 26 and nt_core == 18 and kt == 24:
+            mb, kb, nb, sh, sw = 4, 12, 6, 4, 1
         ckc = type(ckc)(
             math_fidelity=ttnn.MathFidelity.LoFi,
             math_approx_mode=ckc.math_approx_mode,

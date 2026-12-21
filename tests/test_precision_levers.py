@@ -234,7 +234,10 @@ def test_boltz2_mode_sets_name_only_known_levers():
                  "dit_act_l1", "dit_cond_sh8", "dit_qkvf", "dit_qkvf_h2", "dit_w8", "triatt_sdpa_tail",
                  "triatt_sdpa_f32s", "triatt_tail_t_pipe", "triatt_tail_bias", "triatt_head_groups",
                  "trimul_skip_ones_mask", "trimul_t1_psig", "trimul_t2_psig", "trimul_t1_hrr", "trimul_t1_il4",
-                 "trimul_t1_il4g", "trimul_t1_wstream", "trimul_t2_wmc", "atom_mod", "atom_trans_gres"}
+                 "trimul_t1_il4g", "trimul_t1_wstream", "trimul_t2_wmc", "atom_mod", "atom_trans_gres",
+                 "atom_dit_fuse", "opm_fused", "dit_gres", "dit_gres_m2", "dit_gres_n3",
+                 "dit_act_l1_tok", "dit_cond_l1_b1", "dit_fc12g_b2a_96", "pair_trans_pb",
+                 "triatt_tail_wh_noc"}
     assert B.WH_LEVERS_FAST <= set(T.LEVERS) | T.UNGRADED_LEVERS and B.WH_LEVERS_FAST - B.LEVERS_FAST == wh_common | {
         "opm_b8cfg", "trimul_t1b8", "trimul_t1g8", "trimul_t1_fgate", "trimul_t1_fgmask", "trimul_ln_fused",
         "dit_fc123g"}
@@ -388,7 +391,7 @@ def test_opendde_fast_set_names_only_known_levers():
     from tt_bio.protenix import WS_CHAIN, WS_FAST
 
     assert FAST_LEVERS <= set(T.LEVERS) and {"trimul_b8in", "trimul_t2w"} | WS_CHAIN <= FAST_LEVERS and "dit_b8" not in FAST_LEVERS
-    assert WH_FAST_LEVERS - FAST_LEVERS == {"trimul_t1_c384", "trimul_t1_c512", "triatt_ln", "apb_ln", "triatt_k1", "ws_resid2", "trimul_t1w8", "dit_bpad", "inproj_split", "trimul_t1_dram", "pz_device", "dit_mod16", "triatt_q10", "trunk_hifi2", "bres_ta_hifi3",
+    assert WH_FAST_LEVERS - FAST_LEVERS == {"trimul_t1_c384", "triatt_ln", "apb_ln", "triatt_k1", "ws_resid2", "trimul_t1w8", "dit_bpad", "inproj_split", "trimul_t1_dram", "pz_device", "dit_mod16", "triatt_q10", "trunk_hifi2", "bres_ta_hifi3",
                                                 "triatt_ln_b8", "triatt_ln_b8g", "ws_psilu", "trimul_t1_psig"} | WH_DIT | WH_X8 | WH_FAST_S2 | WH_PVD_F
     assert WH_DIT < BH_DIT
     assert WH_X8 == {"trimul_x8", "pair_x8t"} <= set(T.LEVERS)
@@ -491,8 +494,8 @@ def test_signed_spec_edits_the_models_own_set(monkeypatch):
     assert T.parse_levers("+opm_b8") == {"opm_b8"}
 
 
-def test_ws_opt_is_blackhole_only_and_ws_lut2_runs_on_wh(monkeypatch):
-    """`WS_OPT` stays off on Wormhole; `ws_lut2` (SFPLUTFP32) is unlocked with WH B0 ADDR_MOD_7/SFPNOP guards."""
+def test_ws_lut2_and_ws_opt_are_blackhole_only(monkeypatch):
+    """`WS_OPT` stays off on Wormhole while opt-in `ws_lut2` (SFPLUTFP32 via ADDR_MOD_3+base) emits WS_SILU_LUT2."""
     from tt_bio import pair_swiglu_ws as PWS
     monkeypatch.setattr(T, "is_wormhole", lambda: True)
     seen = {}
@@ -501,6 +504,10 @@ def test_ws_opt_is_blackhole_only_and_ws_lut2_runs_on_wh(monkeypatch):
     keys = {k for k, _ in seen["defines"]}
     assert "WS_SILU_LUT2" in keys
     assert not (keys & {"WS_PSILU_NOSTALL", "WS_STAGGER", "WS_MERGE_RD", "WS_RD_PACE"})
+    seen.clear()
+    PWS.pair_swiglu(None, None, None, pack_silu=True, resid=object())
+    keys = {k for k, _ in seen["defines"]}
+    assert not (keys & {"WS_PSILU_NOSTALL", "WS_STAGGER", "WS_MERGE_RD", "WS_RD_PACE", "WS_SILU_LUT2"})
 
 
 def test_dit_cond_l1_cfg_grids_and_guards(monkeypatch):
@@ -690,22 +697,25 @@ def test_triatt_lofi_sn_lever(monkeypatch):
 
 
 def test_atom_fuse_and_opm_fused_levers(monkeypatch):
-    """`opm_fused`, `atom_dit_fuse`, and `atom_sdpa_frame` are registered Blackhole-only levers, absent from
-    shared and Wormhole sets; the graded pair is in Boltz-2's Blackhole normal (and so fast) set while
-    `atom_sdpa_frame` stays opt-in, and `opm_fused.eligible` rejects Wormhole and non-tile-aligned sizes."""
+    """`opm_fused`, `atom_dit_fuse`, and `atom_sdpa_frame` are registered levers absent from shared sets;
+    the graded pair is in Boltz-2's Blackhole and Wormhole normal (and so fast) sets while
+    `atom_sdpa_frame` stays opt-in. `opm_fused` picks the Wormhole L1 budget on WH and rejects non-tile-aligned sizes."""
     from tt_bio import boltz2, opm_fused as OF
 
     new_levers = {"opm_fused", "atom_dit_fuse", "atom_sdpa_frame"}
     assert new_levers <= frozenset(T.LEVERS)
     assert new_levers <= T.UNGRADED_LEVERS
     assert not new_levers & (T.NORMAL_LEVERS | T.FAST_LEVERS)
-    assert not new_levers & (boltz2.WH_LEVERS_NORMAL | boltz2.WH_LEVERS_FAST)
+    assert new_levers & boltz2.WH_LEVERS_NORMAL == {"opm_fused", "atom_dit_fuse"}
+    assert "atom_sdpa_frame" not in boltz2.WH_LEVERS_FAST
     assert new_levers & boltz2.BH_LEVERS_NORMAL == {"opm_fused", "atom_dit_fuse"}
     assert "atom_sdpa_frame" not in boltz2.BH_LEVERS_FAST
 
     monkeypatch.setattr(T, "is_wormhole", lambda: True)
-    assert OF.eligible(None, None, None, None, None, 512, 512, 128) == "wormhole"
+    assert OF._l1_budget() == OF._WH_L1_BUDGET
+    assert OF.eligible(None, None, None, None, None, 512, 512, 128) == "nodev"
     monkeypatch.setattr(T, "is_wormhole", lambda: False)
+    assert OF._l1_budget() == OF._L1_BUDGET
     assert OF.eligible(None, None, None, None, None, 512, 512, 128) == "nodev"
     class _Dummy:
         def device(self):

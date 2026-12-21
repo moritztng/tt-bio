@@ -1214,7 +1214,7 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
            "ef2_dit_trans_lofi", "ef2_dit_attn_lofi", "ef2_atom_lofi", "ef2_persist_trace", "ef2_edm_device", "ef2_edm_fused", "ef2_atom_adaln_qkv_rope", "ef2_atom_qkvg", "ef2_atom_qknorm_rope", "ef2_shoist_fast", "ef2_atom_ffn_fused", "ef2_atom_out_res", "ef2_swa_bias_b8", "ef2_adaln_g1_fast", "ef2_adaln_fsig", "ef2_adaln_lofi", "ef2_sc_in_hoist", "ef2_g_in_hoist", "ef2_shoist_b8out", "ef2_disto_lane", "ef2_qkvg_l1", "ef2_atom_l1", "ef2_swa_lofi", "ef2_lm6_lofi", "ef2_conf_exp_bf16", "ef2_cond_pair_ws", "ef2_coda2_b8",
            "trimul_bres_lofi", "trimul_t2_lofi", "t2_lofi", "t2_ln_nogb", "t2_ln_fold_gb", "t2_retile_batch", "t2_sbw4", "t2_pk_mb4", "t2_rt_alias", "t2_pk_in1", "t2_sig_lut2",
            "trimul_t1_lofi", "t1_ln_nogb", "trimul_t1_xn8", "trimul_t1_wpair", "trimul_t1_gwrp4", "trimul_t1_or", "rfd4_pair_init", "opm_fused", "opm_fused_chunked", "opm_prologue", "atom_dit_fuse", "atom_sdpa_frame", "trimul_bres_bh_dram", "trimul_bres_wh_dram",
-           "tok_mmgate_lofi_b8", "tok_mmgres_bh_opt", "tok_qkvg_bh_opt", "tok_adaln_b8", "triatt_tail_wh_noc")
+           "tok_mmgate_lofi_b8", "tok_mmgres_bh_opt", "tok_qkvg_bh_opt", "tok_adaln_b8", "triatt_tail_wh_noc", "triatt_tail_wh_seed", "triatt_tail_wh_gpt")
 # Named but in no shared mode set until their fold grade puts them in one. ESMFold2's own --fast set
 # (esmfold2_runtime.LEVERS_FAST) names trimul_b8in and the ef2_* switches, graded on ESMFold2's fold. AF2 names
 # triatt_tail_bias and pair_mm in its own set: graded on AF2-IG only, and each would reach any other
@@ -1262,7 +1262,7 @@ UNGRADED_LEVERS = frozenset({"trimul_t2pk", "trimul_ln_fused", "trimul_skip_ones
                              "dit_ew_f32", "dit_sparse_a2t", "dit_cond_sh8", "atom_trans_gres", "pair_trans_pb", "pair_trans_pb_lofi",
                              "diff_lanes", "dit_sig_bf16", "dit_sig_cons", "dit_gres_m2", "dit_gres_96", "dit_gres_ingate", "dit_gres_10x12", "dit_fc12g_b2a_120", "dit_fc12g_b2a_96", "dit_gres_64", "dit_fc12g_b2a_64", "dit_fc12g_f32", "dit_fc12g_fpu", "dit_lofi", "dit_act_l1_tok", "dit_cond_l1_b1", "dit_cond_b8_lofi", "dit_qkvg_104", "dit_qkvg_64", "dit_qkvg_sig", "dit_lp_w8", "of3_sparse_a2t", "of3_nproj_pre", "of3_cond_dram", "of3_alg_update",
                              "tok_exact_clean", "tok_adaln_packed", "tok_qkv_packed", "tok_qkvg_packed", "tok_adaln_w8", "tok_mm2d", "tok_min_mm", "tok_min_mm_f16", "tok_mm_wide", "tok_attn_mask_fused", "tok_rms_adaln", "tok_rms_adaln_packed", "tok_cond_bcast", "tok_out_mm_gres", "tok_adaln_node_norm", "tok_fc_mm_gate", "trimul_t1_or", "opm_fused", "opm_fused_chunked", "opm_prologue", "atom_dit_fuse", "atom_sdpa_frame",
-                             "tok_mmgate_lofi_b8", "tok_mmgres_bh_opt", "tok_qkvg_bh_opt", "tok_adaln_b8", "triatt_tail_wh_noc"})
+                             "tok_mmgate_lofi_b8", "tok_mmgres_bh_opt", "tok_qkvg_bh_opt", "tok_adaln_b8", "triatt_tail_wh_noc", "triatt_tail_wh_seed", "triatt_tail_wh_gpt"})
 # trimul_gin is fast-only. Fast grade (fast vs fast+trimul_gin, Wormhole, 9DBP/9W89/9W8A, 21 paired folds)
 # PASS: docking 5/21 -> 9/21, every CI covers 0 or sits on the better side. Normal grade against stack6
 # (23 paired folds) FAIL on dockq, lddt_ca and irmsd. The loss is two 9W8A cold folds, where stack6 lands
@@ -3632,8 +3632,8 @@ def dit_gres_mm(x, w, gate, resid, ckc, k1, memory_config=None, in_gate=None, in
     # 96-core (8x12) zero-RTA multicast gated-residual linear: 12 N-cols (N_block=2) x 8 M-rows (M_block=2),
     # bit-exact with mm_gres (same K_block=4, fp32-DST, exact bf16 SFPU sigmoid when sig_gate=True).
     _gres96_ok = (
-        not is_wormhole() and k1 and lever("dit_gres_96")
-        and COMPUTE_GRID_MAIN[0] >= 11 and COMPUTE_GRID_MAIN[1] >= 9
+        k1 and lever("dit_gres_96")
+        and COMPUTE_GRID_MAIN[0] >= 8 and COMPUTE_GRID_MAIN[1] >= 8
         and (
             (lever("dit_gres_n3") and not lever("dit_lean")
              and (kt, nt) in ((32, 24), (48, 24)) and mt > 0 and mt % 16 == 0 and resid.dtype == ttnn.bfloat16)
@@ -3691,7 +3691,7 @@ def dit_gres_mm(x, w, gate, resid, ckc, k1, memory_config=None, in_gate=None, in
             return out
     # At B=1 512aa (mt=16, nt=24), (4,4,3,1,3) on (11,10) pads every active core to M_block=4 for only 2 real
     # row tiles (50% wasted work + 46 idle cores). (2,4,3,1,3) on (8,8) keeps K_block=4 and subblock=1x3 (bit-exact).
-    bh_m2 = (not is_wormhole() and k1 and lever("dit_gres_m2") and lever("dit_gres_n3") and not lever("dit_lean")
+    bh_m2 = (k1 and lever("dit_gres_m2") and lever("dit_gres_n3") and not lever("dit_lean")
              and (kt, nt) in ((32, 24), (48, 24)) and mt == 16
              and COMPUTE_GRID_MAIN[0] >= 8 and COMPUTE_GRID_MAIN[1] >= 8)
     blk = ((13, 4, 2, 1, 2) if bh_120 else
@@ -16028,7 +16028,7 @@ class AttentionPairBias(Module):
             ttnn.deallocate(qkv)
             # bias_precomputed: z is ALREADY finish_bias(compute_bias(z)), (1,n_heads,S,S) -> skip recompute
             if self.compute_pair_bias and not bias_precomputed:
-                z, owned_z = self._pair_bias(z, l1_out=(lever("pair_ln_hm") and not is_wormhole() and os.environ.get("TT_BIO_PLN_DRAM") != "1")), True
+                z, owned_z = self._pair_bias(z, l1_out=(lever("pair_ln_hm") and os.environ.get("TT_BIO_PLN_DRAM") != "1")), True
             # Named once so the census counter below cannot drift from the branch it counts.
             token_dit_sdpa = (self.token_dit and _B2_TOKEN_DIT_SDPA and z is not None
                               and seq_mask is None
@@ -16326,7 +16326,7 @@ class AttentionPairBias(Module):
         """The per-head attention bias `[B, n_heads, S, S]` from the pair z: LayerNorm, projection to the heads,
         permute (whole, or by row blocks where the whole pair refuses)."""
         def whole(z=z):
-            if lever("pair_ln_hm") and not is_wormhole() and len(z.shape) == 4 and z.shape[0] == 1:
+            if lever("pair_ln_hm") and len(z.shape) == 4 and z.shape[0] == 1:
                 hm = _pair_ln.pair_ln_proj_hm(
                     z, self.z_norm_weight, self.z_norm_bias, self.z_weight,
                     _mm_generic.ckc_args(self.compute_kernel_config), tuple(COMPUTE_GRID_MAIN),
@@ -17045,7 +17045,7 @@ def ws_swiglu(x, norm_weight, norm_bias, ckc, parts, resid=None, stats=None):
     if lever("ws_lofi") and lofi_allowed():   # LoFi drops the low bits of every operand
         fid = ttnn.MathFidelity.LoFi
     ps = lever("ws_psilu") if WS_PSILU is None else bool(WS_PSILU)   # silu on the packer, overlapping the matmuls; bit-identical
-    sp = 3 if lever("ws_lut2") else None     # SFPLUTFP32 LUT2 silu (silu_poly=3; WH B0 uses ADDR_MOD_3 + SFPNOP guards)
+    sp = 3 if lever("ws_lut2") else None     # SFPLUTFP32 LUT2 silu (silu_poly=3; WH B0 uses ADDR_MOD_3+base)
     if (resid is x and len(parts) > 1 and not acc and lever("ws_hsplit")
             and _pair_ws.hsplit_eligible(x, parts, (norm_weight, norm_bias, 1e-5))):
         return _pair_ws.pair_swiglu_hsplit(x, parts, (norm_weight, norm_bias, 1e-5), fid, pack_silu=ps)
@@ -17071,7 +17071,7 @@ def ws_swiglu(x, norm_weight, norm_bias, ckc, parts, resid=None, stats=None):
         if share <= 600_000 and _triatt_qkv._free_l1(x.device()) >= share + 600_000:
             ln_mc = ttnn.L1_MEMORY_CONFIG
     x_norm = (_pair_ln.pair_ln(x, norm_weight, norm_bias, tuple(COMPUTE_GRID_MAIN), memory_config=ln_mc)
-              if lever("pair_ln") and not is_wormhole() else None)
+              if lever("pair_ln") else None)
     if x_norm is None:
         x_norm = ttnn.layer_norm(x, weight=norm_weight, bias=norm_bias, epsilon=1e-5, compute_kernel_config=ckc,
                                  memory_config=ln_mc)
@@ -17217,7 +17217,7 @@ class Transition(Module):
 
     def pair_trans_pb(self, x, pb=None, add_to_input=True, pb_l1=True):
         """Fused `pair_trans_pb` for C=128, H=512 pair transitions (+ optional APB._pair_bias)."""
-        if (not lever("pair_trans_pb") or is_wormhole() or ops.taping()
+        if (not lever("pair_trans_pb") or ops.taping()
                 or (self.dtype or _dtype()) != ttnn.bfloat16
                 or len(x.shape) != 4 or int(x.shape[0]) != 1 or int(x.shape[-1]) != 128
                 or int(self.weights["fc1.weight"].shape[0]) != 512
@@ -18058,7 +18058,7 @@ class PairformerLayer(Module):
             z_pb = None
             if (self.transform_s and self.s_on_host is None and not self.s_fp32
                     and self.attention_pair_bias.compute_pair_bias
-                    and lever("pair_trans_pb") and not is_wormhole()):
+                    and lever("pair_trans_pb")):
                 pb_w = self.attention_pair_bias._ptpb_folded()
                 if pb_w is not None:
                     pb_l1 = (lever("apb_qkvf_bf16")
@@ -19083,7 +19083,7 @@ class AdaLN(Module):
         memory_config = _adaln_memory_config(self.atom_level, large_seq_len)
         if (not self.atom_level and lever("adaln_at") and s_terms is not None and dtype in (None, ttnn.bfloat16)
                 and isinstance(s_terms, _SigTerms) and isinstance(s_terms[0], _ColWin)):
-            l1_tok = (lever("dit_act_l1_tok") and not is_wormhole() and not ops.taping()
+            l1_tok = (lever("dit_act_l1_tok") and not ops.taping()
                       and _l1_fits(_padded_bytes(a.shape, 2), 8.0, _DIT_L1_RESERVE))
             out = _ln_split.adaln(a, s_terms[0], s_terms[1], sig_w=isinstance(s_terms[0], _SigColWin),
                                   memory_config=ttnn.L1_MEMORY_CONFIG if l1_tok else None, fast=l1_tok)
@@ -19281,6 +19281,27 @@ class ConditionedTransitionBlock(Module):
                 layout=ttnn.TILE_LAYOUT, device=self.device, dtype=self.a_to_b_weight.dtype)
         return self._w3_12
 
+    def _w123_8(self):
+        """gates | swish | a_to_b interleaved across 8 N-cols for 64-core Wormhole `fc12g_b2a_8x8`."""
+        if not (lever("dit_fc123g") and lever("silu_f32")):
+            return None
+        from tt_bio import dit_mcast
+        if self._dit_w8_on():
+            if "w3_8" not in self._w8:
+                if CAPTURING[0]:
+                    return getattr(self, "_w3_8", None)
+                swish, gates = torch.chunk(self.weights["swish_gate.0.weight"], chunks=2, dim=0)
+                self._w8["w3_8"] = ttnn.from_torch(
+                    dit_mcast.interleave_w3_8x8(gates.t(), swish.t(), self.weights["a_to_b.weight"].t()),
+                    layout=ttnn.TILE_LAYOUT, device=self.device, dtype=ttnn.bfloat8_b)
+            return self._w8["w3_8"]
+        if getattr(self, "_w3_8", None) is None:
+            swish, gates = torch.chunk(self.weights["swish_gate.0.weight"], chunks=2, dim=0)
+            self._w3_8 = ttnn.from_torch(
+                dit_mcast.interleave_w3_8x8(gates.t(), swish.t(), self.weights["a_to_b.weight"].t()),
+                layout=ttnn.TILE_LAYOUT, device=self.device, dtype=self.a_to_b_weight.dtype)
+        return self._w3_8
+
     def __call__(
         self, a: ttnn.Tensor, s: ttnn.Tensor, large_seq_len: bool = False, cond=None, residual=None,
         free_after_adaln=None, out_mc=None,
@@ -19297,27 +19318,36 @@ class ConditionedTransitionBlock(Module):
             s_out = s_out()
         b_to_a_w = self._w_b8("b2a", self.b_to_a_weight)
         if (lever("dit_fc12g_b2a_96") and lever("dit_shard") and lever("dit_fc123g") and lever("silu_f32")
-                and lever("dit_gres") and not is_wormhole() and not self.atom_level and self.a_to_b_gate
+                and lever("dit_gres") and not self.atom_level and self.a_to_b_gate
                 and residual is not None and isinstance(s_out, _ColWin)
-                and COMPUTE_GRID_MAIN[0] >= 11 and COMPUTE_GRID_MAIN[1] >= 9
+                and COMPUTE_GRID_MAIN[0] >= 8 and COMPUTE_GRID_MAIN[1] >= 8
                 and a.dtype == ttnn.bfloat16 and residual.dtype == ttnn.bfloat16
                 and prod(int(d) for d in tuple(a.padded_shape)[:-1]) == 512
                 and int(a.padded_shape[-1]) == 768 and int(self.swish_weight.shape[-1]) == 1536
                 and int(b_to_a_w.shape[-1]) == 768):
-            w3_12 = self._w123_12()
-            if w3_12 is not None:
-                from tt_bio import dit_mcast
-                fused_out = dit_mcast.fc12g_b2a_8x12(
+            from tt_bio import dit_mcast
+            if not is_wormhole() and COMPUTE_GRID_MAIN[0] >= 11 and COMPUTE_GRID_MAIN[1] >= 9:
+                w3_12 = self._w123_12()
+                fused_out = (dit_mcast.fc12g_b2a_8x12(
                     a, w3_12, b_to_a_w, tuple(s_out), residual, self.compute_kernel_config,
                     memory_config=out_mc or ttnn.DRAM_MEMORY_CONFIG,
                     exact_partials=not lever("dit_fc12g_f32"),
                     sig_gate=isinstance(s_out, _SigColWin),
                     sig_bf16=isinstance(s_out, _SigBf16ColWin),
                     mul_fpu=lever("dit_fc12g_fpu"),
-                )
-                if fused_out is not None:
-                    ttnn.deallocate(a)
-                    return fused_out
+                ) if w3_12 is not None else None)
+            else:
+                w3_8 = self._w123_8()
+                fused_out = (dit_mcast.fc12g_b2a_8x8(
+                    a, w3_8, b_to_a_w, tuple(s_out), residual, self.compute_kernel_config,
+                    memory_config=out_mc or ttnn.DRAM_MEMORY_CONFIG,
+                    sig_gate=isinstance(s_out, _SigColWin),
+                    sig_bf16=isinstance(s_out, _SigBf16ColWin),
+                    mul_fpu=lever("dit_fc12g_fpu"),
+                ) if w3_8 is not None else None)
+            if fused_out is not None:
+                ttnn.deallocate(a)
+                return fused_out
         gres = self._gres_fn(s_out, residual, b_to_a_w, out_mc=out_mc)
         b_a = (_dit_transition_sharded(a, self.swish_weight, self.gates_weight, self.a_to_b_weight,
                                        b_to_a_w, self.compute_kernel_config, self._w123(), out_fn=gres)
@@ -19580,7 +19610,7 @@ class DiffusionTransformerLayer(Module):
         """`atom_dit_fuse`: collapse the 19-program atom DiT layer into 3 programs
         (`adaln_qkvg` -> `sdpa_generic` atom_frame -> `post_sdpa_trans`)."""
         if not (self.atom_level and not self.no_residual and self.transition.a_to_b_gate
-                and lever("atom_dit_fuse") and not is_wormhole() and not ops.taping()
+                and lever("atom_dit_fuse") and not ops.taping()
                 and _B2_ADALN_S_MEMO and a.dtype == ttnn.bfloat16):
             return None
         B, K, W, D = (int(d) for d in a.shape)
@@ -19679,7 +19709,7 @@ class DiffusionTransformerLayer(Module):
         else:
             s_o = self.s_o
         l1_res = (not self.atom_level and not self.no_residual and lever("dit_act_l1_tok")
-                  and not is_wormhole() and not ops.taping() and a.dtype == ttnn.bfloat16
+                  and not ops.taping() and a.dtype == ttnn.bfloat16
                   and _ln_split.can_adaln(a) and _l1_fits(_padded_bytes(a.shape, 2), 8.0, _DIT_L1_RESERVE))
         b_in = self.adaln(a, s, large_seq_len=large_seq_len, s_terms=t_attn)
         if not self.atom_level:
@@ -19791,7 +19821,7 @@ class DiffusionTransformer(Module):
         # the interleaved A/B selects its arm, finds `"w" not in self._cond_cache` and builds on demand.
         if _B2_DIT_COND_HOIST and not atom_level:
             self._cond_weights()
-            if lever("dit_cond_l1_b1") and not is_wormhole():
+            if lever("dit_cond_l1_b1"):
                 g0 = next((g for g in (8, 6) if len(self.layers) % g == 0), None)
                 if g0 is not None:
                     self._cond_weights_chunks(g0)
@@ -20012,7 +20042,7 @@ class DiffusionTransformer(Module):
         Prefers 1D in0-multicast across the full grid (96 active cores vs 88 on 11x8 at 512aa, G=8 -> 3 chunks/step,
         -601 us/step = -120 ms/fold traced at HiFi2) and falls back to 2D mcast when 1D CBs exceed 512 KiB."""
         if not (_B2_DIT_COND_HOIST and not self.atom_level and lever("dit_cond_l1_b1")
-                and not is_wormhole() and not ops.taping() and shoist and not grid
+                and not ops.taping() and shoist and not grid
                 and lever("dit_sig_cons") and lever("adaln_at") and lever("dit_sig_bf16")
                 and s.dtype == ttnn.bfloat16 and a.dtype == ttnn.bfloat16
                 and len(s.shape) == 3 and int(s.shape[0]) == 1 and _ln_split.can_adaln(a)):
@@ -20430,7 +20460,7 @@ class PairWeightedAveraging(Module):
             axis and do not mix heads.
             """
             b = None
-            if lever("pair_ln_hm") and not is_wormhole() and len(z.shape) == 4 and z.shape[0] == 1:
+            if lever("pair_ln_hm") and len(z.shape) == 4 and z.shape[0] == 1:
                 b = _pair_ln.pair_ln_proj_hm(
                     zr, self.z_norm_weight, self.z_norm_bias, self.z_weight,
                     _mm_generic.ckc_args(self.compute_kernel_config), tuple(COMPUTE_GRID_MAIN),

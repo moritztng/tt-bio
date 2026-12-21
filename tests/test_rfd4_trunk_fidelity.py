@@ -162,6 +162,9 @@ def test_bh_promote_levers_and_train_drops(monkeypatch):
     assert TR.BH_BRES_DRAM_LEVERS == frozenset({"trimul_bres_bh_dram"})
     assert TR.BH_T2_LEVERS == frozenset({"t2_ln_nogb", "t2_pk_mb4", "t2_rt_alias", "t2_pk_in1"})
     assert TR.BH_T1_OR_LEVERS == frozenset({"trimul_t1_or"})
+    assert TR.BH_TOK_W8_LEVERS == frozenset({
+        "tok_mmgate_lofi_b8", "tok_mmgres_bh_opt", "tok_qkvg_bh_opt", "tok_adaln_b8",
+    })
     assert (
         TR.BH_NORMAL_LEVERS
         == TR.NORMAL_LEVERS
@@ -171,6 +174,7 @@ def test_bh_promote_levers_and_train_drops(monkeypatch):
         | TR.BH_T2_LEVERS
         | TR.BH_T1_OR_LEVERS
         | TR.BH_BRES_DRAM_LEVERS
+        | TR.BH_TOK_W8_LEVERS
     )
     assert TR.BH_FAST_LEVERS == TR.BH_NORMAL_LEVERS
     assert not (TR.BH_PROMOTE_LEVERS & TR.NORMAL_LEVERS)
@@ -181,6 +185,9 @@ def test_bh_promote_levers_and_train_drops(monkeypatch):
     assert not (TR.BH_BRES_DRAM_LEVERS & TR.WH_FAST_LEVERS)
     assert not (TR.BH_T2_LEVERS & TR.NORMAL_LEVERS)
     assert not (TR.BH_T1_OR_LEVERS & TR.NORMAL_LEVERS)
+    assert not (TR.BH_TOK_W8_LEVERS & TR.NORMAL_LEVERS)
+    assert not (TR.BH_TOK_W8_LEVERS & TR.WH_NORMAL_LEVERS)
+    assert not (TR.BH_TOK_W8_LEVERS & TR.WH_FAST_LEVERS)
     assert TR.WH_T1_OR_LEVERS == frozenset({"trimul_t1_or"})
     assert TR.WH_T1_OR_LEVERS <= TR.WH_NORMAL_LEVERS
     assert TR.WH_T1_OR_LEVERS <= TR.WH_FAST_LEVERS
@@ -193,6 +200,7 @@ def test_bh_promote_levers_and_train_drops(monkeypatch):
     assert TR.BH_BRES_DRAM_LEVERS <= TR.TRAIN_DROPS
     assert TR.BH_T2_LEVERS <= TR.TRAIN_DROPS
     assert TR.BH_T1_OR_LEVERS <= TR.TRAIN_DROPS
+    assert TR.BH_TOK_W8_LEVERS <= TR.TRAIN_DROPS
     monkeypatch.delenv("TT_BIO_LEVERS", raising=False)
     monkeypatch.setattr(T, "is_wormhole", lambda: False)
     for fast in (False, True):
@@ -207,6 +215,7 @@ def test_bh_promote_levers_and_train_drops(monkeypatch):
                     | TR.BH_T2_LEVERS
                     | TR.BH_T1_OR_LEVERS
                     | TR.BH_BRES_DRAM_LEVERS
+                    | TR.BH_TOK_W8_LEVERS
                 )
                 - TR.WH_TOKEN_LEVERS
             )

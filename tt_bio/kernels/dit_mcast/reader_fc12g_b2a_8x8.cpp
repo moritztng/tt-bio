@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
-// RISCV_1 (NOC_1): Zero-RTA 8x8 (64-core) Wormhole fused fc12g -> b_to_a L1-resident reader & 1-hop Ring All-Gather.
-// Stage 1: streams a[2r..2r+1, 0..23] ONCE (3x16t) into cb_a (48t resident).
-//          Preloads gate2 (6t) + resid (6t) during Stage 1.
-// Ring: 8-core horizontal ring on NOC_1, 3 sub-cols x 4t = 12t per core -> 96t cb_b_mcast.
+// RISCV_1 (NOC_1): Zero-RTA 8x8 (64-core) Wormhole/Blackhole fused fc12g -> b_to_a reader & 1-hop Ring All-Gather.
+// Pure rectangular 8x8 grid (row sender lx==7, left ring neighbor (lx-1)%8 on NOC_1).
+// Stage 1: streams a[2*ly..2*ly+1, 0..23] ONCE (3x16t) into cb_a (48t resident).
+// Overlap: preloads gate2 (6t) + resid (6t) and runs 1-hop Ring All-Gather of sc=0 (6t) during sc=1 compute.
+// Stage 2: 1-hop Ring All-Gather of sc=1 (6t) on NOC_1 with incremental cb_push_back(cb_b_mcast, 12).
+// Layout per ring slot s=0..7 in cb_b_mcast (96t): row0[sc0:0..2, sc1:3..5], row1[sc0:6..8, sc1:9..11].
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
 
@@ -32,28 +34,27 @@ void kernel_main() {
     const uint32_t g_addr = get_common_arg_val<uint32_t>(1);
     const uint32_t r_addr = get_common_arg_val<uint32_t>(2);
     const uint32_t g_col_off = get_common_arg_val<uint32_t>(3);
-    const uint32_t g_shared = get_common_arg_val<uint32_t>(4);
 
     const uint32_t mx = my_x[0], my = my_y[0];
-    uint32_t c_idx = 0, r_idx = 0;
-    for (uint32_t i = 0; i < 8; ++i) { if (phys_x[i] == mx) { c_idx = i; break; } }
-    for (uint32_t i = 0; i < 8; ++i) { if (phys_y[i] == my) { r_idx = i; break; } }
+    uint32_t lx = 0, ly = 0;
+    for (uint32_t i = 0; i < 8; ++i) { if (phys_x[i] == mx) { lx = i; break; } }
+    for (uint32_t i = 0; i < 8; ++i) { if (phys_y[i] == my) { ly = i; break; } }
 
-#ifndef FC12G_M_CHUNKS
-#define FC12G_M_CHUNKS 1
-#endif
-    const uint32_t row0_base = r_idx * 2, n_start = c_idx * 3;
+    const uint32_t row0 = ly * 2, row1 = row0 + 1;
+    const uint32_t n_start = lx * 3;
+    const bool is_sender = (lx == 7);
+    constexpr uint32_t ND = 7;
 
     const auto a_acc = TensorAccessor(a_args, a_addr);
     const auto g_acc = TensorAccessor(g_args, g_addr);
     const auto r_acc = TensorAccessor(r_args, r_addr);
 
     constexpr uint32_t cb_a       = tt::CBIndex::c_0;
-    constexpr uint32_t cb_b_local = tt::CBIndex::c_3;
-    constexpr uint32_t cb_b_mcast = tt::CBIndex::c_4;
-    constexpr uint32_t cb_gate2   = tt::CBIndex::c_6;
-    constexpr uint32_t cb_resid   = tt::CBIndex::c_7;
-    constexpr uint32_t cb_flags   = tt::CBIndex::c_10;
+    constexpr uint32_t cb_b_local = tt::CBIndex::c_3;  // 12t: sc0[r0:0..2, r1:3..5], sc1[r0:6..8, r1:9..11]
+    constexpr uint32_t cb_b_mcast = tt::CBIndex::c_4;  // 96t: 8 slots x 12t
+    constexpr uint32_t cb_gate2   = tt::CBIndex::c_6;  // 6t
+    constexpr uint32_t cb_resid   = tt::CBIndex::c_7;  // 6t
+    constexpr uint32_t cb_flags   = tt::CBIndex::c_10; // 16 flags at 16B stride
 
     const uint32_t tb_a = get_tile_size(cb_a);
     const uint32_t tb_b = get_tile_size(cb_b_local);
@@ -70,139 +71,138 @@ void kernel_main() {
     const uint32_t flags_base = get_write_ptr(cb_flags);
     volatile tt_l1_ptr uint32_t* flags = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(flags_base);
 
-    const bool is_sender = (c_idx == 7);
-    constexpr uint32_t S1_ND = 7;
-    const uint32_t ry = phys_y[r_idx];
+    const uint32_t ry = phys_y[ly];
     const uint64_t s1_mcast = is_sender
         ? get_noc_multicast_addr(phys_x[6], ry, phys_x[0], ry, 0) : 0;
-    const uint64_t s1_sready = !is_sender
-        ? get_noc_addr(phys_x[7], ry, get_semaphore(0)) : 0;
+    const uint64_t s1_sready = is_sender
+        ? 0 : get_noc_addr(phys_x[7], ry, get_semaphore(0));
     const uint64_t self_noc = get_noc_addr(mx, my, 0);
 
-    // Left neighbor on 8-core horizontal ring (1 hop -x on NOC_1)
-    const uint32_t left_c = (c_idx == 0) ? 7u : (c_idx - 1u);
+    const uint32_t left_c = (lx == 0) ? 7u : (lx - 1u);
     const uint64_t left_noc = get_noc_addr(phys_x[left_c], ry, 0);
 
+    // Reserve all 96 tiles of cb_b_mcast & zero 16 ring flags before Stage 1 b=0 barrier.
+    cb_reserve_back(cb_b_mcast, 96);
+    const uint32_t b_mcast_base = get_write_ptr(cb_b_mcast);
+    for (uint32_t i = 0; i < 16; ++i) {
+        flags[i * 4] = 0;
+    }
+
+    // ---- STAGE 1: Load & multicast a[row0..row1, 0..23] in 3x16t chunks ----
     constexpr uint32_t s1_blk_tiles = 2 * KB1;
     const uint32_t s1_blk_bytes = s1_blk_tiles * tb_a;
-    const uint32_t sc_bytes = 4 * tb_b;
-
-    for (uint32_t mc = 0; mc < FC12G_M_CHUNKS; ++mc) {
-        const uint32_t row0 = mc * 16 + row0_base, row1 = row0 + 1;
-
-        // Reserve all 96 tiles of cb_b_mcast & zero 24 ring flags (3 sub-cols x 8 cores)
-        cb_reserve_back(cb_b_mcast, 96);
-        const uint32_t b_mcast_base = get_write_ptr(cb_b_mcast);
-        for (uint32_t i = 0; i < 24; ++i) {
-            flags[i * 4] = 0;
-        }
-
-        // ---- STAGE 1: Load & multicast a[row0..row1, 0..23] in 3x16t chunks ----
-        for (uint32_t b = 0; b < NB1; ++b) {
-            cb_reserve_back(cb_a, s1_blk_tiles);
-            if (is_sender) {
-                const uint32_t k0 = b * KB1;
-                const uint32_t ptr = get_write_ptr(cb_a);
-                uint32_t p0 = ptr, p1 = ptr + KB1 * tb_a;
-                uint32_t base0 = row0 * KT1 + k0, base1 = row1 * KT1 + k0;
-                for (uint32_t k = 0; k < KB1; ++k) {
-                    noc_async_read_page(base0 + k, a_acc, p0); p0 += tb_a;
-                    noc_async_read_page(base1 + k, a_acc, p1); p1 += tb_a;
-                }
-                noc_async_read_barrier();
-                noc_semaphore_wait(s1_ready, S1_ND);
-                noc_semaphore_set(s1_ready, 0);
-                noc_async_write_multicast(ptr, s1_mcast | ptr, s1_blk_bytes, S1_ND, true);
-                noc_semaphore_set_multicast(const_one_addr, s1_mcast | s1_valid_addr, S1_ND, false);
-            } else {
-                noc_semaphore_set(s1_valid, 0);
-                noc_semaphore_inc(s1_sready, 1);
-                noc_semaphore_wait(s1_valid, 1);
+    for (uint32_t b = 0; b < NB1; ++b) {
+        cb_reserve_back(cb_a, s1_blk_tiles);
+        if (is_sender) {
+            const uint32_t k0 = b * KB1;
+            const uint32_t ptr = get_write_ptr(cb_a);
+            uint32_t p0 = ptr, p1 = ptr + KB1 * tb_a;
+            uint32_t base0 = row0 * KT1 + k0, base1 = row1 * KT1 + k0;
+            for (uint32_t k = 0; k < KB1; ++k) {
+                noc_async_read_page(base0 + k, a_acc, p0); p0 += tb_a;
+                noc_async_read_page(base1 + k, a_acc, p1); p1 += tb_a;
             }
-            cb_push_back(cb_a, s1_blk_tiles);
-        }
-
-        // ---- OVERLAP DURING Stage 1: preload gate2 (6t) & resid (6t) ----
-        cb_reserve_back(cb_gate2, 6);
-        cb_reserve_back(cb_resid, 6);
-        {
-            uint32_t gr0 = row0, gr1 = row1;
-            if (g_shared) {
-                while (gr0 >= g_shared) gr0 -= g_shared;
-                while (gr1 >= g_shared) gr1 -= g_shared;
-            }
-            uint32_t gw = get_write_ptr(cb_gate2);
-            for (uint32_t j = 0; j < 3; ++j)
-                noc_async_read_page(gr0 * G_STRIDE + g_col_off + n_start + j, g_acc, gw + j * tb_g);
-            for (uint32_t j = 0; j < 3; ++j)
-                noc_async_read_page(gr1 * G_STRIDE + g_col_off + n_start + j, g_acc, gw + (3 + j) * tb_g);
-            uint32_t rw = get_write_ptr(cb_resid);
-            for (uint32_t j = 0; j < 3; ++j)
-                noc_async_read_page(row0 * NT2 + n_start + j, r_acc, rw + j * tb_r);
-            for (uint32_t j = 0; j < 3; ++j)
-                noc_async_read_page(row1 * NT2 + n_start + j, r_acc, rw + (3 + j) * tb_r);
             noc_async_read_barrier();
+            noc_semaphore_wait(s1_ready, ND);
+            noc_semaphore_set(s1_ready, 0);
+            noc_async_write_multicast(ptr, s1_mcast | ptr, s1_blk_bytes, ND, true);
+            noc_semaphore_set_multicast(const_one_addr, s1_mcast | s1_valid_addr, ND, false);
+        } else {
+            noc_semaphore_set(s1_valid, 0);
+            noc_semaphore_inc(s1_sready, 1);
+            noc_semaphore_wait(s1_valid, 1);
         }
-        cb_push_back(cb_gate2, 6);
-        cb_push_back(cb_resid, 6);
+        cb_push_back(cb_a, s1_blk_tiles);
+    }
 
-        // ---- STAGE 2A/2B: 1-hop Ring All-Gather of sc=0, sc=1 (overlapped with sc=1, sc=2 compute) ----
-        uint32_t b_local_base = 0;
-        for (uint32_t sc = 0; sc < 2; ++sc) {
-            cb_wait_front(cb_b_local, (sc + 1) * 4);
-            if (sc == 0) b_local_base = get_read_ptr(cb_b_local);
-            const uint32_t b_src = b_local_base + sc * sc_bytes;
-            const uint32_t my_off = (c_idx * 12 + sc * 4) * tb_b;
-            const uint32_t f_base = sc * 8;
-            noc_async_read(self_noc | b_src, b_mcast_base + my_off, sc_bytes);
-            noc_async_write(b_src, left_noc | (b_mcast_base + my_off), sc_bytes);
-            noc_semaphore_set_remote(const_one_addr, left_noc | (flags_base + (f_base + c_idx) * 16));
-            flags[(f_base + c_idx) * 4] = 1;
-            uint32_t slot = c_idx;
-            for (uint32_t s = 1; s <= 7; ++s) {
-                slot = (slot == 7) ? 0 : (slot + 1);
-                while (flags[(f_base + slot) * 4] == 0) {}
-                if (s < 7) {
-                    const uint32_t off = (slot * 12 + sc * 4) * tb_b;
-                    noc_async_write(b_mcast_base + off, left_noc | (b_mcast_base + off), sc_bytes);
-                    noc_semaphore_set_remote(const_one_addr, left_noc | (flags_base + (f_base + slot) * 16));
-                }
+    // ---- OVERLAP: preload gate2 (6t) & resid (6t) ----
+    cb_reserve_back(cb_gate2, 6);
+    cb_reserve_back(cb_resid, 6);
+    {
+        uint32_t gw = get_write_ptr(cb_gate2);
+        uint32_t g0 = row0 * G_STRIDE + g_col_off + n_start;
+        uint32_t g1 = row1 * G_STRIDE + g_col_off + n_start;
+        uint32_t rw = get_write_ptr(cb_resid);
+        uint32_t r0 = row0 * NT2 + n_start;
+        uint32_t r1 = row1 * NT2 + n_start;
+        for (uint32_t c = 0; c < 3; ++c) {
+            noc_async_read_page(g0 + c, g_acc, gw + c * tb_g);
+            noc_async_read_page(g1 + c, g_acc, gw + (3 + c) * tb_g);
+            noc_async_read_page(r0 + c, r_acc, rw + c * tb_r);
+            noc_async_read_page(r1 + c, r_acc, rw + (3 + c) * tb_r);
+        }
+        noc_async_read_barrier();
+    }
+    cb_push_back(cb_gate2, 6);
+    cb_push_back(cb_resid, 6);
+
+    // ---- Helper offsets for 3-tile half-row (6 KB) transfers ----
+    const uint32_t q_bytes = 3 * tb_b;
+
+    // ---- STAGE 2A (overlapped with sc=1!): 1-hop Ring All-Gather of sc=0 (row0=3t, row1=3t) ----
+    // In slot lx, sc=0 lives at r0: offset 0..2, r1: offset 6..8.
+    cb_wait_front(cb_b_local, 6);
+    const uint32_t b_src0 = get_read_ptr(cb_b_local);
+    {
+        const uint32_t r0_off = (lx * 12 + 0) * tb_b;
+        const uint32_t r1_off = (lx * 12 + 6) * tb_b;
+        noc_async_read(self_noc | b_src0, b_mcast_base + r0_off, q_bytes);
+        noc_async_read(self_noc | (b_src0 + q_bytes), b_mcast_base + r1_off, q_bytes);
+        noc_async_write(b_src0, left_noc | (b_mcast_base + r0_off), q_bytes);
+        noc_async_write(b_src0 + q_bytes, left_noc | (b_mcast_base + r1_off), q_bytes);
+        noc_semaphore_set_remote(const_one_addr, left_noc | (flags_base + lx * 16));
+        flags[lx * 4] = 1;
+        uint32_t slot = lx;
+        for (uint32_t s = 1; s <= 7; ++s) {
+            slot = (slot == 7) ? 0 : (slot + 1);
+            while (flags[slot * 4] == 0) {}
+            if (s < 7) {
+                const uint32_t o0 = (slot * 12 + 0) * tb_b;
+                const uint32_t o1 = (slot * 12 + 6) * tb_b;
+                noc_async_write(b_mcast_base + o0, left_noc | (b_mcast_base + o0), q_bytes);
+                noc_async_write(b_mcast_base + o1, left_noc | (b_mcast_base + o1), q_bytes);
+                noc_semaphore_set_remote(const_one_addr, left_noc | (flags_base + slot * 16));
             }
         }
+    }
 
-        // ---- STAGE 2C: 1-hop Ring All-Gather of sc=2 with incremental push (12t/core slot) ----
-        cb_wait_front(cb_b_local, 12);
-        const uint32_t b_src2 = b_local_base + 2 * sc_bytes;
-        uint32_t pushed = 0;
-        {
-            const uint32_t my_off = (c_idx * 12 + 8) * tb_b;
-            const uint32_t f_base = 16;
-            noc_async_read(self_noc | b_src2, b_mcast_base + my_off, sc_bytes);
-            noc_async_write(b_src2, left_noc | (b_mcast_base + my_off), sc_bytes);
-            noc_semaphore_set_remote(const_one_addr, left_noc | (flags_base + (f_base + c_idx) * 16));
-            noc_async_read_barrier();
-            flags[(f_base + c_idx) * 4] = 1;
-            while (pushed < 8 && flags[(f_base + pushed) * 4] != 0) {
+    // ---- STAGE 2B: 1-hop Ring All-Gather of sc=1 (row0=3t, row1=3t) with incremental push ----
+    // In slot lx, sc=1 lives at r0: offset 3..5, r1: offset 9..11.
+    cb_wait_front(cb_b_local, 12);
+    const uint32_t b_src1 = b_src0 + 2 * q_bytes;
+    uint32_t pushed = 0;
+    {
+        const uint32_t r0_off = (lx * 12 + 3) * tb_b;
+        const uint32_t r1_off = (lx * 12 + 9) * tb_b;
+        noc_async_read(self_noc | b_src1, b_mcast_base + r0_off, q_bytes);
+        noc_async_read(self_noc | (b_src1 + q_bytes), b_mcast_base + r1_off, q_bytes);
+        noc_async_write(b_src1, left_noc | (b_mcast_base + r0_off), q_bytes);
+        noc_async_write(b_src1 + q_bytes, left_noc | (b_mcast_base + r1_off), q_bytes);
+        noc_semaphore_set_remote(const_one_addr, left_noc | (flags_base + (8 + lx) * 16));
+        noc_async_read_barrier();
+        flags[(8 + lx) * 4] = 1;
+        while (pushed < 8 && flags[(8 + pushed) * 4] != 0) {
+            cb_push_back(cb_b_mcast, 12);
+            ++pushed;
+        }
+        uint32_t slot = lx;
+        for (uint32_t s = 1; s <= 7; ++s) {
+            slot = (slot == 7) ? 0 : (slot + 1);
+            const uint32_t f_idx = 8 + slot;
+            while (flags[f_idx * 4] == 0) {}
+            if (s < 7) {
+                const uint32_t o0 = (slot * 12 + 3) * tb_b;
+                const uint32_t o1 = (slot * 12 + 9) * tb_b;
+                noc_async_write(b_mcast_base + o0, left_noc | (b_mcast_base + o0), q_bytes);
+                noc_async_write(b_mcast_base + o1, left_noc | (b_mcast_base + o1), q_bytes);
+                noc_semaphore_set_remote(const_one_addr, left_noc | (flags_base + f_idx * 16));
+            }
+            while (pushed < 8 && flags[(8 + pushed) * 4] != 0) {
                 cb_push_back(cb_b_mcast, 12);
                 ++pushed;
             }
-            uint32_t slot = c_idx;
-            for (uint32_t s = 1; s <= 7; ++s) {
-                slot = (slot == 7) ? 0 : (slot + 1);
-                const uint32_t f_idx = f_base + slot;
-                while (flags[f_idx * 4] == 0) {}
-                if (s < 7) {
-                    const uint32_t off = (slot * 12 + 8) * tb_b;
-                    noc_async_write(b_mcast_base + off, left_noc | (b_mcast_base + off), sc_bytes);
-                    noc_semaphore_set_remote(const_one_addr, left_noc | (flags_base + f_idx * 16));
-                }
-                while (pushed < 8 && flags[(f_base + pushed) * 4] != 0) {
-                    cb_push_back(cb_b_mcast, 12);
-                    ++pushed;
-                }
-            }
         }
-        noc_async_write_barrier();
-        cb_pop_front(cb_b_local, 12);
     }
+    noc_async_write_barrier();
+    cb_pop_front(cb_b_local, 12);
 }
