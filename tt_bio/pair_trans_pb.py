@@ -194,7 +194,7 @@ def _hm_step(pb_out, hm: int, m: int) -> int:
 
 def _build(z, w12, w3, gz, bz, z_out, pb_args, grid, fidelity, eps, kt, nh, ct, mt, hm,
            mb, j_chunk, rb, wb, r_pace, mcast, u_stride, b_mode, fc3_sep, mm2x2_fc3,
-           ln1p, sq_bf16, all_bf16, w1_half, fast_rsqrt, gate_fid, fc1_fid, fc2_fid, fc3_fid,
+           ln1p, sq_bf16, all_bf16, z_b8, w1_half, fast_rsqrt, gate_fid, fc1_fid, fc2_fid, fc3_fid,
            pb_fid, mean_fid, pb_fold, do_resid, act8, bfp8_precise):
     m = 1
     for d in list(z.padded_shape)[:-1]:
@@ -275,6 +275,7 @@ def _build(z, w12, w3, gz, bz, z_out, pb_args, grid, fidelity, eps, kt, nh, ct, 
         ("LN1P", str(ln1p)),
         ("SQ_BF16", str(sq_bf16)),
         ("ALL_BF16", str(all_bf16)),
+        ("Z_B8", str(z_b8)),
         ("W1_HALF", str(w1_half)),
         ("FAST_RSQRT", str(fast_rsqrt)),
         ("GATE_FID", f"MathFidelity::{gate_fid}"),
@@ -431,8 +432,9 @@ def pair_trans_pb(
     ln1p = int(LN1P)
     sq_bf16 = int(SQ_BF16)
     act8 = int(ACT8)
+    z_b8 = int(z.dtype == ttnn.bfloat8_b or z_out.dtype == ttnn.bfloat8_b)
     all_bf16 = int(ALL_BF16) if (
-        z.dtype == ttnn.bfloat16 and w12.dtype == ttnn.bfloat16
+        z.dtype in (ttnn.bfloat16, ttnn.bfloat8_b) and w12.dtype == ttnn.bfloat16
         and act8 == 0 and ln1p != 0 and (hm == 0 or pb_fold == 1)
     ) else 0
     bfp8_precise = (z.dtype == ttnn.bfloat8_b) if BFP8_PRECISE is None else bool(BFP8_PRECISE)
@@ -491,7 +493,7 @@ def pair_trans_pb(
         entry = _CACHE[key] = _build(
             z, w12, w3, gz, bz, z_out, pb_args, grid, fidelity, eps,
             kt, nh, ct, mt, hm, mb, j_chunk, rb, wb, r_pace, mcast, u_stride,
-            b_mode, fc3_sep, mm2x2_fc3, ln1p, sq_bf16, all_bf16, w1_half, fast_rsqrt,
+            b_mode, fc3_sep, mm2x2_fc3, ln1p, sq_bf16, all_bf16, z_b8, w1_half, fast_rsqrt,
             gate_fid, fc1_fid, fc2_fid, fc3_fid, pb_fid, mean_fid, pb_fold, resid, act8, bfp8_precise,
         )
     addrs = (
