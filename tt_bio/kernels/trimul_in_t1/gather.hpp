@@ -295,7 +295,7 @@ struct Gather {
                 }
             } else if (!hl && any_dirty) {
                 T1P_T(tf);
-#if T1_GOUT_FL == 2 || T1_GOUT_FL == 4 || T1_GOUT_FL == 5
+#if T1_GOUT_FL == 2 || T1_GOUT_FL == 3 || T1_GOUT_FL == 4 || T1_GOUT_FL == 5
                 noc_async_write_flushed_with_trid(0);
 #else
                 noc_async_writes_flushed();
@@ -416,7 +416,7 @@ struct Gather {
                     if constexpr (T1_WPAIR_TRID) noc_async_write_set_trid(4u + (slot & 7u));
                     auto wr_pkt = [](uint32_t s, uint64_t d, uint32_t len) {
 #if T1_WPAIR_OP >= 1
-#if (T1_GOUT_FL == 2 || T1_GOUT_FL == 4 || T1_GOUT_FL == 5) && !T1_WPAIR_TRID
+#if (T1_GOUT_FL == 2 || T1_GOUT_FL == 3 || T1_GOUT_FL == 4 || T1_GOUT_FL == 5) && !T1_WPAIR_TRID
                         noc_async_write_one_packet_with_trid(s, d, len, 0);
 #else
                         noc_async_write_one_packet(s, d, len);
