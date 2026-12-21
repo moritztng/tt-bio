@@ -230,9 +230,22 @@ WH_NORMAL_MODEL_LEVERS = {**NORMAL_MODEL_LEVERS,
 # .103 at 1000 MHz (wh_f_ab4, warm medians): OpenFold3 13.503 -> 13.020 s (-3.58%, proc_cpu_s 19.89 -> 13.06),
 # OpenBind-0 13.564 -> 12.900 s (-4.90%, proc_cpu_s 20.66 -> 13.14). ws_resid stays out: it failed OpenFold3 in
 # both wh_f_g1 and wh_f_g2 (docking 23 -> 20/44, -6.8 points).
+# triatt_sdpa_tail, triatt_sdpa_f32s, triatt_tail_bias, triatt_head_groups, trimul_skip_ones_mask, trimul_x8,
+# pair_x8t, adaln_mod, trimul_t1b8, ws_ln, ws_ln_t1l1 join Wormhole fast on the 11-set fast grade (wh_f_g3, .103,
+# 44 paired folds per model, 0 failed/non-finite, 2026-12-21, wa142ba315c bit-exact WH defaults in triatt_ln /
+# triatt_sdpa_tail), PASS on both: OpenFold3 CA-lDDT -0.0013 [-0.0047, +0.0008], pLDDT +0.0001 [-0.0021, +0.0022],
+# DockQ -0.0101 [-0.0305, +0.0014], ipTM -0.0100 [-0.0329, +0.0060], docking 23 -> 22/44, top pose median 0.618 A
+# (floor 1.751 A; reproducible 9TY2 median 0.170 A); OpenBind-0 CA-lDDT +0.0001 [-0.0011, +0.0014], pLDDT +0.0003
+# [-0.0007, +0.0016], DockQ -0.0016 [-0.0107, +0.0080], ipTM +0.0092 [+0.0011, +0.0198], docking 24 -> 25/44, top
+# pose median 0.398 A (floor 1.198 A; reproducible 9LLG median 0.060 A). Warm 5-sample medians on those 11 complexes:
+# OpenFold3 -1.58% (-1.13% to -2.61%), OpenBind-0 -1.76% (-0.60% to -2.50%). 512-token page fold on .103 at 981-1000 MHz
+# (wh_a142_ab, warm medians): OpenFold3 12.842 -> 11.650 s (-9.28%), OpenBind-0 12.818 -> 11.600 s (-9.50%).
+# Without ws_ln+ws_ln_t1l1 (f1) OpenFold3 failed (9HL2 DockQ -0.578, docking 23 -> 19/44).
 WH_FAST_LEVERS = FAST_LEVERS - {"ws_lofi", "trimul_t2cm", "trimul_bres_hifi2"} | {
     "trimul_t1_psig", "trimul_t2_psig", "trimul_t2fold", "triatt_tail_t_pipe", "dit_kv_res", "dit_kl1",
-    "conf_dev_s", "triatt_k1", "ref_memo"}
+    "conf_dev_s", "triatt_k1", "ref_memo",
+    "triatt_sdpa_tail", "triatt_sdpa_f32s", "triatt_tail_bias", "triatt_head_groups",
+    "trimul_skip_ones_mask", "trimul_x8", "pair_x8t", "adaln_mod", "trimul_t1b8", "ws_ln", "ws_ln_t1l1"}
 # OpenFold3 on Blackhole serves its own sets on top of the shared ones (OpenBind-0 keeps the shared ones): the
 # Boltz-2 Blackhole trunk levers (tri-attention tail, trimul x8, opm_b8) with trimul_x8 replacing trimul_t2cm, plus
 # ref_memo (one reference conformer per residue type). Normal adds the pair-transition group too; --fast leaves that
