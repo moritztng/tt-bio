@@ -33,28 +33,60 @@ def _make_synth_feats(template_feats, n_tok: int):
         elif k == "atom_to_token_idx":
             out[k] = new_a2t.to(v.dtype)
         elif k == "token_bonds":
-            if v.ndim == 2 and v.shape == (old_nt, old_nt):
-                out[k] = v[tok_src][:, tok_src].contiguous()
-            elif v.ndim == 3 and v.shape[:2] == (old_nt, old_nt):
+            if v.ndim >= 2 and v.shape[0] == old_nt and v.shape[1] == old_nt:
                 out[k] = v[tok_src][:, tok_src].contiguous()
             else:
                 out[k] = v.clone()
+        elif k in ("msa", "has_deletion", "deletion_value", "msa_mask", "extra_msa",
+                   "extra_has_deletion", "extra_deletion_value", "extra_msa_mask"):
+            if v.ndim >= 2 and v.shape[1] == old_nt:
+                out[k] = v[:, tok_src].contiguous()
+            else:
+                out[k] = v.clone()
+        elif k.startswith("template_") and v.ndim >= 3 and v.shape[1] == old_nt:
+            t = v[:, tok_src]
+            if t.shape[2] == old_nt:
+                t = t[:, :, tok_src]
+            out[k] = t.contiguous()
+        elif k in ("ref_element", "ref_atom_name_chars", "ref_pos", "ref_charge",
+                   "ref_mask", "ref_space_uid", "atom_pad_mask", "atom_resolved_mask",
+                   "atom_to_token_idx", "ref_atom_to_token"):
+            out[k] = v[atom_src].contiguous() if v.shape[0] == old_na else v.clone()
         elif v.ndim >= 2 and v.shape[0] == old_nt and v.shape[1] == old_nt:
             out[k] = v[tok_src][:, tok_src].contiguous()
         elif v.ndim >= 1 and v.shape[0] == old_nt:
             out[k] = v[tok_src].contiguous()
-        elif v.ndim >= 2 and v.shape[1] == old_nt and k == "msa":
-            out[k] = v[:, tok_src].contiguous()
+        elif v.ndim >= 2 and v.shape[0] == 1 and v.shape[1] == old_nt:
+            t = v[:, tok_src]
+            if v.ndim >= 3 and v.shape[2] == old_nt:
+                t = t[:, :, tok_src]
+            out[k] = t.contiguous()
         elif v.ndim >= 1 and v.shape[0] == old_na:
             out[k] = v[atom_src].contiguous()
         elif v.ndim >= 2 and v.shape[1] == old_na:
             out[k] = v[:, atom_src].contiguous()
-        elif v.ndim >= 1 and k in ("ref_element", "ref_atom_name_chars", "ref_pos", "ref_charge",
-                                   "ref_mask", "ref_space_uid", "atom_pad_mask", "atom_resolved_mask"):
-            out[k] = v[atom_src].contiguous()
+        elif v.ndim >= 2 and v.shape[1] == old_nt and k not in ("msa_paired",):
+            t = v[:, tok_src]
+            if v.ndim >= 3 and v.shape[2] == old_nt:
+                t = t[:, :, tok_src]
+            out[k] = t.contiguous()
         else:
             out[k] = v.clone()
     return out
+
+
+def _kabsch_rmsd(a: np.ndarray, b: np.ndarray) -> float:
+    """Rigid-body aligned RMSD (Angstrom) in fp64."""
+    p = np.asarray(a, dtype=np.float64)
+    q = np.asarray(b, dtype=np.float64)
+    p = p - p.mean(axis=0, keepdims=True)
+    q = q - q.mean(axis=0, keepdims=True)
+    h = p.T @ q
+    u, _s, vt = np.linalg.svd(h)
+    d = np.sign(np.linalg.det(vt.T @ u.T))
+    r = vt.T @ np.diag([1.0, 1.0, d]) @ u.T
+    aligned = p @ r.T
+    return float(np.sqrt(np.mean(np.sum((aligned - q) ** 2, axis=-1))))
 
 
 def main():
@@ -201,6 +233,7 @@ def main():
         b0_c = cs_b[0][0].float().cpu().numpy()
         max_abs = float(np.max(np.abs(ref_c - b0_c)))
         rms = float(np.sqrt(np.mean((ref_c - b0_c) ** 2)))
+        kabsch = _kabsch_rmsd(ref_c, b0_c)
         finite = all(bool(torch.isfinite(x).all()) for x in cs_b)
         report["batch"] = {
             "B": B,
@@ -213,6 +246,7 @@ def main():
             "speedup": round((b1_warm_s * B) / bm_warm_s, 3) if bm_warm_s > 0 else None,
             "b0_max_abs_A": round(max_abs, 5),
             "b0_rms_A": round(rms, 5),
+            "b0_kabsch_A": round(kabsch, 5),
             "finite": finite,
             "plddt_b1": float(cf_b1["plddt"]) if isinstance(cf_b1, dict) else float(cf_b1[0]["plddt"]),
             "plddt_b0": float(cfs_b[0]["plddt"]),
