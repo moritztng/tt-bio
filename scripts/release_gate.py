@@ -2749,7 +2749,7 @@ CELLGEMMA_PARITY_TIMEOUT_S = 600
 def run_cellgemma_parity(keep: bool) -> dict:
     """Run the CellGemma device-vs-reference parity suite on the pinned card. Returns a row."""
     import xml.etree.ElementTree as ET
-    work = RUN_DIR / "perf" / "cellgemma" / "gate_parity"
+    work = RUN_DIR / "cellgemma" / "gate_parity"
     if work.exists():
         shutil.rmtree(work)
     work.mkdir(parents=True, exist_ok=True)
