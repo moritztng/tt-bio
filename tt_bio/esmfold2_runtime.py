@@ -2666,8 +2666,15 @@ def _run_trunk_stage(model, features, *, num_loops=3, seed=0):
             lm_hidden_states = model._compute_lm_hidden_states(
                 input_ids, asym_id, residue_index, mol_type, tok_mask
             )
-        lm_z = model.language_model(lm_hidden_states.detach()) if lm_hidden_states is not None else None
-        del lm_hidden_states
+        lm_x_dev = features.get("_lm_x_dev")
+        if lm_x_dev is not None:
+            _sm = model.language_model.m.module
+            lm_z = _DevPair(_sm._pair_init(lm_x_dev, int(lm_x_dev.shape[1])), int(lm_x_dev.shape[1]))
+            ttnn.deallocate(lm_x_dev)
+            del lm_hidden_states
+        else:
+            lm_z = model.language_model(lm_hidden_states.detach()) if lm_hidden_states is not None else None
+            del lm_hidden_states
 
         pair_mask = tok_mask[:, :, None].float() * tok_mask[:, None, :].float()
         z = model._init_pair_state(z_init)
@@ -2833,6 +2840,66 @@ def fold_many(model, items_spec, *, num_loops=3, num_sampling_steps=200, seeds=N
                 parts.append(x)
             return torch.cat(parts, dim=0)
 
+        # Zero-D2H device handoff: run ESMC-6B combine + shim zl_w + dp_w once at B=batch on device,
+        # skipping the 47.4 ms [B, Lb, 2560] fp32 D2H + 15 ms H2D roundtrip and 6x separate matmuls.
+        _esmc_ad = model._esmc
+        _shim_ad = getattr(model, "language_model", None)
+        if (os.environ.get("TT_BIO_ESMFOLD2_LM_DEV_HANDOFF", "1") != "0"
+                and _DEVICE_LM_HANDOFF
+                and getattr(_esmc_ad, "_persistent", False)
+                and E.gate(LM_COMBINE, "ef2_lm_combine")
+                and getattr(_esmc_ad, "_shim", None) is not None
+                and isinstance(_shim_ad, _ShimAdapter)
+                and len(set(lens)) == 1
+                and lens[0] == _bucket_len(lens[0])
+                and all(bool((f["mol_type"] == 0).all()) and bool((f["token_attention_mask"] == 1).all())
+                        and bool((f["asym_id"] == 0).all())
+                        and torch.equal(f["residue_index"][0], torch.arange(lens[0], dtype=f["residue_index"].dtype))
+                        for f, _c in prepped)):
+            from tt_bio import esmc as _EC
+            L = lens[0]
+            _esmc_ad.preload()
+            _combine = _esmc_ad._shim.combine_lm()
+            _lm_obj = _esmc_ad.lm
+            _shim_m = _shim_ad.m.module
+            _ids = torch.cat([f["input_ids"] for f, _c in prepped], dim=0)
+            _bos = torch.zeros((B, 1), dtype=_ids.dtype)
+            _eos = torch.full((B, 1), 2, dtype=_ids.dtype)
+            _lm_ids = torch.cat([_bos, _ids, _eos], dim=1)
+            Lm = int(_lm_ids.shape[1])
+            Lb = ((Lm + _EC.BUCKET - 1) // _EC.BUCKET) * _EC.BUCKET
+            _attn_mask = None
+            _kv_tt = None
+            if Lb != Lm:
+                _lm_ids = F.pad(_lm_ids, (0, Lb - Lm), value=_EC.PAD_TOKEN)
+                _attn_mask = torch.zeros(B, Lb, Lb, dtype=torch.float32)
+                _attn_mask[:, :, Lm:] = float("-inf")
+                _kv = torch.ones(1, 1, Lb, 1); _kv[:, :, Lm:, :] = 0.0
+                _kv_tt = ttnn.from_torch(_kv.to(torch.bfloat16), device=_lm_obj.tt_device,
+                                         layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16)
+            _tok_tt = ttnn.from_torch(_lm_ids.to(torch.int32), device=_lm_obj.tt_device,
+                                      layout=ttnn.ROW_MAJOR_LAYOUT, dtype=ttnn.uint32)
+            _mask_tt = _EC._lm_mask(_attn_mask, _EC._key_lens(_attn_mask), _lm_obj.tt_device) if _attn_mask is not None else None
+            _acc_dev = _lm_obj.module(_tok_tt, _mask_tt, _kv_tt, combine=_combine, keep_device=True)[0]
+            for _t in (_tok_tt, _mask_tt, _kv_tt):
+                if _t is not None:
+                    ttnn.deallocate(_t)
+            _acc_bf16 = ttnn.typecast(_acc_dev, ttnn.bfloat16)
+            ttnn.deallocate(_acc_dev)
+            _proj = _shim_m._lin(_acc_bf16, _shim_m.zl_w)
+            ttnn.deallocate(_acc_bf16)
+            _x_all = _shim_m._lin(_proj, _shim_m.dp_w, _shim_m.dp_b)
+            ttnn.deallocate(_proj)
+            _x_rm = ttnn.to_layout(_x_all, ttnn.ROW_MAJOR_LAYOUT)
+            ttnn.deallocate(_x_all)
+            _C = int(_x_rm.shape[-1])
+            _devs = []
+            for i in range(B):
+                _sl = ttnn.slice(_x_rm, (i, 1, 0), (i + 1, L + 1, _C))
+                _devs.append(ttnn.to_layout(_sl, ttnn.TILE_LAYOUT))
+                ttnn.deallocate(_sl)
+            ttnn.deallocate(_x_rm)
+            return ("_dev_x", _devs)
         with torch.no_grad():
             hs = model._compute_lm_hidden_states(
                 _cat_pad("input_ids", 1),
@@ -2940,7 +3007,11 @@ def fold_many(model, items_spec, *, num_loops=3, num_sampling_steps=200, seeds=N
                     feats, _ci = prepped[i]
                     upd = {}
                     if hs_list is not None:
-                        upd["lm_hidden_states"] = hs_list[i]
+                        if isinstance(hs_list, tuple) and hs_list[0] == "_dev_x":
+                            upd["_lm_x_dev"] = hs_list[1][i]
+                            hs_list[1][i] = None
+                        else:
+                            upd["lm_hidden_states"] = hs_list[i]
                     if emb_list is not None:
                         upd.update(emb_list[i])
                     if upd:
