@@ -18114,7 +18114,7 @@ class PairformerLayer(Module):
                             _layer_tap("s_apb", _s1)
                             _s2 = _single_track_fuse.trans_single_swiglu_384(
                                 _s1, self.transition_s.norm_weight, self.transition_s.norm_bias,
-                                _w12, _w3, _s1, _st_ckc)
+                                _w12, _w3, _s1, _st_ckc, memory_config=ttnn.DRAM_MEMORY_CONFIG)
                             if _s2 is not None:
                                 ttnn.deallocate(_s1)
                                 _layer_tap("s_transition", _s2)
