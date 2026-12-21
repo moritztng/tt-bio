@@ -1211,6 +1211,10 @@ T2_CB_Z_DEPTH = 2           # bench knob: CB depth (in blk) for c_7 (z)
 T2_CB_OUT_DEPTH = 2         # bench knob: CB depth (in blk) for c_2 (out)
 T2_PK_NOC = 0               # bench knob: 0=default, 1=swapped (R:NOC_0,W:NOC_1); same-NOC modes 2/3 hang WH
 T2_PK_MM_FID = None         # bench knob: optional MathFidelity override for T2 p GEMM (e.g. MathFidelity.HiFi3)
+T2_LN_ONEPASS = 0           # bench knob: 1 = batched one-pass LN (E[x^2]-mean^2, skips cb_xc) when no_gb && ln_fused&1
+T2_LN_RFID = None           # bench knob: optional MathFidelity override for LN row reductions
+T2_LN_QFID = None           # bench knob: optional MathFidelity override for LN square (xc*xc or x*x)
+T2_LN_CFID = None           # bench knob: optional MathFidelity override for LN scale (xc*rstd)
 T1_LN_FAST = False
 T1_LN_TMP1 = False
 T1_HIFI2 = False
@@ -1603,6 +1607,14 @@ def _build_t2(x, ln_w, ln_b, wp, g, resid, grid, ckc, block, eps, wg=None, moved
     ln_batch = bool((ln_batch or ln_fused) and (Mb > 1 or ln_fused) and not gate and not fold and moved is None and not EXTRA and stats is None)
     if ln_fused:
         defines = defines + [("T2_LN_FUSED", str(ln_fused)), ("T2_LN_EPS", f"0x{eps_bits:08x}u")]
+    ln_onepass = (bool(T2_LN_ONEPASS) and no_gb and ln_batch and bool(ln_fused & 1)
+                  and stats is None and not fold and not gate and moved is None and not EXTRA
+                  and kt >= 2 and (kt % 2 == 0))
+    if ln_onepass:
+        defines = defines + [("T2_LN_ONEPASS", "1")]
+    for dname, fval in (("LN_RFID", T2_LN_RFID), ("LN_QFID", T2_LN_QFID), ("LN_CFID", T2_LN_CFID)):
+        if fval is not None:
+            defines = defines + [(dname, f"MathFidelity::{fval.name}")]
     if moved is None:
         noc_mode = int(T2_PK_NOC) if retile is not None else 0
         if noc_mode == 1:
@@ -1670,10 +1682,10 @@ def _build_t2(x, ln_w, ln_b, wp, g, resid, grid, ckc, block, eps, wg=None, moved
     b16 = MG.tile_bytes(ttnn.bfloat16)
     ln_s = Mb if ln_batch else 1
     ln_k = Mb * kt if ln_batch else (max(kt, nt) if stats is not None else kt)
-    tmp_k = Mb if (no_gb and ln_batch and (ln_fused & 1) and stats is None) else ln_k
+    tmp_k = (2 * Mb if ln_onepass else Mb) if (no_gb and ln_batch and (ln_fused & 1) and stats is None) else ln_k
     rt_alias = bool(rt_alias) and retile is not None and not fold and not gate and moved is None
     drop_var = bool(drop_var) and ln_batch and bool(ln_fused & 1) and stats is None and not fold and not gate and moved is None and not EXTRA
-    mr_alias = bool(mr_alias) and ln_batch and bool(ln_fused & 1) and stats is None and not fold and not gate and moved is None and not EXTRA
+    mr_alias = bool(mr_alias) and ln_batch and bool(ln_fused & 1) and stats is None and not fold and not gate and moved is None and not EXTRA and not ln_onepass
     xc_p_alias = bool(xc_p_alias) and _t2pk_xc_p_alias_ok(
         kt, nt, Mb, psig, ln_batch, ln_fused, stats is not None, no_gb, rt_alias,
         fold=fold, gate=gate, moved=moved is not None, extra=EXTRA)
@@ -1733,16 +1745,17 @@ def _build_t2(x, ln_w, ln_b, wp, g, resid, grid, ckc, block, eps, wg=None, moved
     if not mr_alias:
         cbs.append(_cb_fmt(14, core_grid, Mb if (fold or ln_batch) else 1, f32))
     if not xc_p_alias:
+        xc_tiles = 1 if ln_onepass else ln_k
         if rt_alias:
             cbs.append(ttnn.CBDescriptor(
-                total_size=max(ln_k * f32_b, 2 * TILE * b16),
+                total_size=max(xc_tiles * f32_b, 2 * TILE * b16),
                 core_ranges=core_grid,
                 format_descriptors=[
                     ttnn.CBFormatDescriptor(buffer_index=16, data_format=f32, page_size=f32_b),
                     ttnn.CBFormatDescriptor(buffer_index=28, data_format=ttnn.bfloat16, page_size=b16),
                 ]))
         else:
-            cbs.append(_cb_fmt(16, core_grid, ln_k, f32))
+            cbs.append(_cb_fmt(16, core_grid, xc_tiles, f32))
     cbs.append(_cb_fmt(17, core_grid, tmp_k, f32))
     if psig and not xc_p_alias:
         cbs.append(_cb_fmt(26, core_grid, blk, ttnn.bfloat16 if psig == 2 else f32))
@@ -2001,7 +2014,7 @@ def fused_tail_ln(x, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None, mov
         ln_fused &= ~2
     rt_alias = bool(rt_alias) and retile is not None and not fold and wg is None and moved is None
     drop_var = bool(drop_var) and ln_batch and bool(ln_fused & 1) and stats is None and not fold and wg is None and moved is None
-    mr_alias = bool(mr_alias) and ln_batch and bool(ln_fused & 1) and stats is None and not fold and wg is None and moved is None
+    mr_alias = bool(mr_alias) and ln_batch and bool(ln_fused & 1) and stats is None and not fold and wg is None and moved is None and not T2_LN_ONEPASS
     xc_p_alias = bool(xc_p_alias) and _t2pk_xc_p_alias_ok(
         kt, nt, block[0], psig, ln_batch, ln_fused, stats is not None, no_gb, rt_alias,
         fold=fold, gate=wg is not None, moved=moved is not None, extra=0)
@@ -2039,7 +2052,8 @@ def fused_tail_ln(x, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None, mov
                                     int(T2_CB_G_DEPTH), int(T2_CB_Z_DEPTH), int(T2_CB_OUT_DEPTH),
                                     int(T2_PK_NOC), T2_PK_MM_FID),
            bool(no_gb), bool(fold_bias), bool(drop_var), bool(mr_alias), bool(xc_p_alias), bool(T2_LN_FAST), bool(T2_WOVERLAP), bool(T2_STAGE_DBL), int(T2_RD_GZ),
-           None if z8_fp32_opt is None else bool(z8_fp32_opt))
+           None if z8_fp32_opt is None else bool(z8_fp32_opt),
+           bool(T2_LN_ONEPASS), T2_LN_RFID, T2_LN_QFID, T2_LN_CFID)
     entry = _CACHE.get(key)
     if entry is None:
         entry = _CACHE[key] = _build_t2(x, ln_w, ln_b, wp, g, resid, grid, ckc, block, eps, wg,
