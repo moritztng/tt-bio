@@ -675,17 +675,28 @@ def _build_b_split(a, b, out, C, mt, kt, nt, ta, tb, nb0, depth, fidelity, max_c
         wct.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
     path = ttnn.KernelDescriptor.SourceType.FILE_PATH
     use_a_bulk = bool(a_bulk) and a_depth >= mt
-    use_a_chunk = int(a_chunk_rows) if (a_chunk_rows and int(a_chunk_rows) > 1 and a_depth >= int(a_chunk_rows)) else 0
     eff_tr = int(ta_rows) if (ta_rows and int(ta_rows) > 1) else (2 if m2n2 else 1)
     ct_def = 2 if m2n2 else 4
     rt_def = 2 if m2n2 else 1
-    tail_mn = (nb0 % ct_def != 0 or nb1 % ct_def != 0 or mt % rt_def != 0
-               or any(trc % rt_def != 0 for trc in tail_rcs))
+    even_rows = mt % rt_def == 0 and all(trc % rt_def == 0 for trc in tail_rcs)
+    tail_mn = nb0 % ct_def != 0 or nb1 % ct_def != 0 or not even_rows
+    use_a_chunk = (
+        int(a_chunk_rows)
+        if (a_chunk_rows and int(a_chunk_rows) > 1 and a_depth >= int(a_chunk_rows)
+            and mt % int(a_chunk_rows) == 0
+            and all(trc % int(a_chunk_rows) == 0 for trc in tail_rcs)
+            and (use_a_bulk or a_depth % int(a_chunk_rows) == 0))
+        else 0
+    )
+    use_tr_pad = (not bool(ta)) and (not use_a_bulk) and eff_tr > 1 and (a_depth % eff_tr == 0) and (
+        mt % eff_tr != 0 or any(trc % eff_tr != 0 for trc in tail_rcs)
+    )
     use_a_half_b0 = bool(a_half_b0) and bool(ta) and use_a_bulk and not bool(b0_ovlp) and eff_tr >= 1
     r_defs = ([("BRES_NO_A", "1")] * bool(abl & 4) + [("BRES_NO_B", "1")] * bool(abl & 8)
               + [("BRES_ROW_ROT", "1")] * bool(row_rot)
               + [("BRES_A_BULK", "1")] * use_a_bulk
               + ([("BRES_BS_A_CHUNK", str(use_a_chunk))] if use_a_chunk else [])
+              + ([("BRES_BS_TR_PAD", "1"), ("BRES_BS_TR_ROWS", str(eff_tr))] if use_tr_pad else [])
               + [("BRES_BS_A_ROT", "1")] * bool(a_rot)
               + [("BRES_BS_B0_OVLP", "1")] * bool(b0_ovlp)
               + ([("BRES_BS_A_HALF_B0", str(eff_tr))] if use_a_half_b0 else [])
@@ -697,11 +708,12 @@ def _build_b_split(a, b, out, C, mt, kt, nt, ta, tb, nb0, depth, fidelity, max_c
               + [("BRES_BS_OVLP", "1")] * bool(b_ovlp)
               + [("BRES_BS_M2N2", "1")] * bool(m2n2)
               + [("BRES_BS_TAIL_MN", "1")] * bool(tail_mn)
-              + [("BRES_BS_OUT_BATCH", "1")] * (bool(out_batch) and bool(m2n2) and out_depth >= 4 and out_depth % 2 == 0)
+              + [("BRES_BS_OUT_BATCH", "1")] * (bool(out_batch) and bool(m2n2) and even_rows and out_depth >= 4 and out_depth % 2 == 0)
               + ([("BRES_B_PACE", str(int(b_pace)))] if b_pace else []))
     c_defs = ([("BRES_NO_MM", "1")] * bool(abl & 1)
               + [("BRES_BS_M2N2", "1")] * bool(m2n2)
               + [("BRES_BS_TAIL_MN", "1")] * bool(tail_mn)
+              + [("BRES_BS_TR_PAD", "1")] * use_tr_pad
               + [("BRES_BS_DEFER_BWAIT", "1")] * bool(defer_bwait)
               + ([("BRES_BS_TA_ROWS", str(eff_tr))] if eff_tr > 1 else []))
     reader = ttnn.KernelDescriptor(kernel_source=str(KERNEL_DIR / "reader_bs.cpp"), source_type=path, core_ranges=grid,

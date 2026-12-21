@@ -71,23 +71,24 @@ void kernel_main() {
                 }
                 transpose_wh_init_short(cb_a_raw);
                 PACK((pack_reconfig_data_format(cb_a)));
-                const uint32_t tot_a = tr * KT;
-                for (uint32_t tk = 0; tk < tot_a; tk += 4) {
-                    const uint32_t nb = tot_a - tk < 4 ? tot_a - tk : 4;
-                    cb_wait_front(cb_a_raw, nb);
-                    tile_regs_acquire();
-                    for (uint32_t i = 0; i < nb; ++i) {
-                        transpose_wh_tile(cb_a_raw, i, i);
+                for (uint32_t ri = 0; ri < tr; ++ri) {
+                    for (uint32_t k = 0; k < KT; k += 4) {
+                        const uint32_t nb = KT - k < 4 ? KT - k : 4;
+                        cb_wait_front(cb_a_raw, nb);
+                        tile_regs_acquire();
+                        for (uint32_t i = 0; i < nb; ++i) {
+                            transpose_wh_tile(cb_a_raw, i, i);
+                        }
+                        tile_regs_commit();
+                        cb_pop_front(cb_a_raw, nb);
+                        cb_reserve_back(cb_a, nb);
+                        tile_regs_wait();
+                        for (uint32_t i = 0; i < nb; ++i) {
+                            pack_tile(i, cb_a);
+                        }
+                        tile_regs_release();
+                        cb_push_back(cb_a, nb);
                     }
-                    tile_regs_commit();
-                    cb_pop_front(cb_a_raw, nb);
-                    cb_reserve_back(cb_a, nb);
-                    tile_regs_wait();
-                    for (uint32_t i = 0; i < nb; ++i) {
-                        pack_tile(i, cb_a);
-                    }
-                    tile_regs_release();
-                    cb_push_back(cb_a, nb);
                 }
                 if constexpr (!SAME_AB) {
                     reconfig_data_format_srca(cb_a_raw, cb_init_b);
@@ -182,7 +183,26 @@ void kernel_main() {
 #endif
             }
             cb_pop_front(cb_a, tr * KT);
+            if constexpr (TA && TR > 1) {
+                if (tr < TR) {
+                    const uint32_t pad = (TR - tr) * KT;
+                    cb_reserve_back(cb_a, pad);
+                    cb_push_back(cb_a, pad);
+                    cb_wait_front(cb_a, pad);
+                    cb_pop_front(cb_a, pad);
+                }
+            }
         }
+#if defined(BRES_BS_TR_PAD)
+        if constexpr (!TA && TR > 1) {
+            const uint32_t rem_r = rc % TR;
+            if (rem_r != 0) {
+                const uint32_t pad = (TR - rem_r) * KT;
+                cb_wait_front(cb_a, pad);
+                cb_pop_front(cb_a, pad);
+            }
+        }
+#endif
         if constexpr (NB0 > 0) {
             cb_pop_front(cb_b0, KT * NB0);
         }
