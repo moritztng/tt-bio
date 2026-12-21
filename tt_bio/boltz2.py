@@ -5739,7 +5739,8 @@ class AtomDiffusion(Module):
             c_in_s = float(self.c_in(ps).item())
             c_skip_s = float(self.c_skip(ps).item())
             c_out_s = float(self.c_out(ps).item())
-            times_k = self.c_noise(sig_t)
+            b_lane = int(state[0]["coords"].shape[0])
+            times_k = self.c_noise(torch.full((b_lane,), t_hat, device=self.device))
             times_hosts.append(models[0]._host_tt_time(times_k))
             sched_info.append((t_hat, self.noise_scale**2 * (t_hat**2 - sigma_tm**2),
                                c_in_s, c_skip_s, c_out_s, step_scale * (sigma_t - t_hat)))
@@ -5789,7 +5790,7 @@ class AtomDiffusion(Module):
                     if L["pending"] is not None:
                         finish(L)
                     t_hat, noisy = noisy_input(L, sigma_tm, gamma)
-                    if prep_lanes is not None and L["b_pk_v"] is not None:
+                    if prep_lanes is not None and L["b_pk_v"] is not None and int(noisy.shape[0]) == int(state[0]["coords"].shape[0]):
                         L["b_pk_n"].copy_(noisy * c_in_k)
                         r_host = ttnn_mod.from_torch(L["b_pk_v"], layout=ttnn_mod.ROW_MAJOR_LAYOUT,
                                                      dtype=ttnn_mod.bfloat16)
