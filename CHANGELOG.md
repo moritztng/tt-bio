@@ -6,6 +6,12 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
 ## [Unreleased]
 
 ### Changed
+- **Promote Blackhole `trimul_t1_or` into RFD4 Blackhole defaults** (`BH_NORMAL_LEVERS` / `BH_FAST_LEVERS`
+  `60 -> 61`; `TRAIN_DROPS`, `WH_NORMAL_LEVERS`, `WH_FAST_LEVERS`, `NORMAL_LEVERS`, and `FAST_LEVERS`
+  untouched). Verified default-mode multi-shape smokes on `qb2` card 1 (`p300c-dev`): `352 b4` normal vs
+  `--fast` bit-identical (`5bf97c82279f`, `AICLK 1206/1200 MHz`), and `512 b4` (`a47719172eec`), `256 b32`
+  (`84e448eadff1`), and `128 b128` (`0e89559eab26`) match the Stage 4 graded digests in `BH-T1-OR.md`.
+  ([details](docs/tuning-flags.md#tt_bio_levers)).
 - **Promote Blackhole `trimul_t2pk` levers into RFD4 Blackhole defaults, gated to `retile > 8` (`S > 256`)**
   (`BH_NORMAL_LEVERS` / `BH_FAST_LEVERS` `56 -> 60`: `t2_ln_nogb`, `t2_pk_mb4`, `t2_rt_alias`, `t2_pk_in1`;
   `t2_retile_batch`, `t2_sbw4`, and `t2_lofi` remain off BH defaults; `WH_*`, `NORMAL_LEVERS`, `FAST_LEVERS`,

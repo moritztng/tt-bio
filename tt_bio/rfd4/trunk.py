@@ -1947,7 +1947,14 @@ BH_PAIR_WS_LEVERS = frozenset({"pair_block_lofi_h2"})
 #: and `512 b4`) on Blackhole because clean `qb2:0` ABBA (`AICLK 1231..1275 MHz`) failed `>= 1.0%` on `256 b32`
 #: (`-0.22% @1350`) and `128 b128` (`-0.45% @1350`), leaving `retile <= 8` on the exact `OLD_56` path.
 BH_T2_LEVERS = frozenset({"t2_ln_nogb", "t2_pk_mb4", "t2_rt_alias", "t2_pk_in1"})
-BH_NORMAL_LEVERS = NORMAL_LEVERS | BH_PROMOTE_LEVERS | BH_T1_LEVERS | BH_PAIR_WS_LEVERS | BH_T2_LEVERS
+#: Blackhole T1OR promotion (rfn-bh-t1-or-promote, D-rfn-341, state/rfn/BH-T1-OR.md): `trimul_t1_or` fuses
+#: `outer_residual` into `tri_out`'s T1 prologue (auto-selecting `rb=2, pj_dbl=0, xc_bfp8=0` inside the 0.85 L1
+#: gate). Stage 4 ABBA `@1350`: `512 b4 +2.81%`, `256 b32 +3.14%`, `128 b128 +2.72%`; `n=64` binder grade PASS.
+#: Stays in `TRAIN_DROPS` and off Wormhole / arch-neutral sets.
+BH_T1_OR_LEVERS = frozenset({"trimul_t1_or"})
+BH_NORMAL_LEVERS = (
+    NORMAL_LEVERS | BH_PROMOTE_LEVERS | BH_T1_LEVERS | BH_PAIR_WS_LEVERS | BH_T2_LEVERS | BH_T1_OR_LEVERS
+)
 BH_FAST_LEVERS = BH_NORMAL_LEVERS
 #: The Wormhole token track (rfn-wh-token, state/rfn/WH-TOKEN2.md). Five levers that leave every step, recycle and
 #: trunk pass the model does alone and cut what the token track spends around them. Tracing the step is not one of

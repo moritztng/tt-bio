@@ -159,25 +159,33 @@ def test_bh_promote_levers_and_train_drops(monkeypatch):
     assert TR.BH_T1_LEVERS == frozenset({"t1_ln_nogb", "trimul_t1_xn8", "trimul_t1_wpair", "trimul_t1_gwrp4"})
     assert TR.BH_PAIR_WS_LEVERS == frozenset({"pair_block_lofi_h2"})
     assert TR.BH_T2_LEVERS == frozenset({"t2_ln_nogb", "t2_pk_mb4", "t2_rt_alias", "t2_pk_in1"})
-    assert TR.BH_NORMAL_LEVERS == TR.NORMAL_LEVERS | expected_16 | TR.BH_T1_LEVERS | TR.BH_PAIR_WS_LEVERS | TR.BH_T2_LEVERS
+    assert TR.BH_T1_OR_LEVERS == frozenset({"trimul_t1_or"})
+    assert (
+        TR.BH_NORMAL_LEVERS
+        == TR.NORMAL_LEVERS | expected_16 | TR.BH_T1_LEVERS | TR.BH_PAIR_WS_LEVERS | TR.BH_T2_LEVERS | TR.BH_T1_OR_LEVERS
+    )
     assert TR.BH_FAST_LEVERS == TR.BH_NORMAL_LEVERS
     assert not (TR.BH_PROMOTE_LEVERS & TR.NORMAL_LEVERS)
     assert not (TR.BH_T1_LEVERS & TR.NORMAL_LEVERS)
     assert not (TR.BH_PAIR_WS_LEVERS & TR.NORMAL_LEVERS)
     assert not (TR.BH_T2_LEVERS & TR.NORMAL_LEVERS)
+    assert not (TR.BH_T1_OR_LEVERS & TR.NORMAL_LEVERS)
+    assert not (TR.BH_T1_OR_LEVERS & TR.WH_NORMAL_LEVERS)
+    assert not (TR.BH_T1_OR_LEVERS & TR.WH_FAST_LEVERS)
     assert TR.BH_PAIR_WS_LEVERS <= TR.WH_NORMAL_LEVERS
     assert TR.BH_PAIR_WS_LEVERS <= TR.WH_FAST_LEVERS
     assert not ({"tok_min_mm", "trimul_t1_stats", "trimul_t1_fgmask", "mask_at_mix_z8", "t2_retile_batch", "t2_lofi"} & TR.BH_NORMAL_LEVERS)
     assert TR.BH_T1_LEVERS <= TR.TRAIN_DROPS
     assert TR.BH_PAIR_WS_LEVERS <= TR.TRAIN_DROPS
     assert TR.BH_T2_LEVERS <= TR.TRAIN_DROPS
+    assert TR.BH_T1_OR_LEVERS <= TR.TRAIN_DROPS
     monkeypatch.delenv("TT_BIO_LEVERS", raising=False)
     monkeypatch.setattr(T, "is_wormhole", lambda: False)
     for fast in (False, True):
         monkeypatch.setattr(T, "_FAST_MODE", fast)
         assert TR.mode_levers(training=False) == TR.BH_NORMAL_LEVERS
         assert not (
-            ((expected_16 | TR.BH_T1_LEVERS | TR.BH_PAIR_WS_LEVERS | TR.BH_T2_LEVERS) - TR.WH_TOKEN_LEVERS)
+            ((expected_16 | TR.BH_T1_LEVERS | TR.BH_PAIR_WS_LEVERS | TR.BH_T2_LEVERS | TR.BH_T1_OR_LEVERS) - TR.WH_TOKEN_LEVERS)
             & TR.mode_levers(training=True)
         )
     # Non-S3 BH-only levers stay off Wormhole; S3 tokblock levers are promoted on both arches.
