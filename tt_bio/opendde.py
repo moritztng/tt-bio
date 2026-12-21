@@ -1177,10 +1177,13 @@ class OpenDDE:
             hit = trunk_cache.load(key)
         nt_raw = int(feats["restype"].shape[0])
         nt_est = _T.bucketed_width(nt_raw) if hasattr(_T, "bucketed_width") else nt_raw
+        # z_trunk is single-member (freed right after expand_and_refine) and fold_many
+        # parks z_base via place_by_reserve before the next member starts, so gate
+        # dev_z_seam on the single-member footprint rather than multiplying by B.
         dev_z_ok = (dev_z_budget == 1) or (
             nt_est >= 128
-            and nt_est * nt_est * int(self.config["c_z"]) * 2 * dev_z_budget
-            <= _T.concat_host_bytes() // 4
+            and nt_est * nt_est * int(self.config["c_z"]) * 2 * 8
+            <= _T.concat_host_bytes()
         )
         want_dev_z = (key is None and return_confidence
                       and P.confidence_head.device_confidence_enabled() and dev_z_ok)

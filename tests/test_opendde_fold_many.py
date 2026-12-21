@@ -299,3 +299,92 @@ def test_rollout_ok_accepts_merged_cond_with_device_biases(monkeypatch):
     }
     assert dm.rollout_ok(merged_dev, 4) is True
     assert dm.rollout_ok(merged_parked, 4) is False
+
+
+def test_opendde_trunk_cond_dev_z_seam_ignores_batch_multiplier(monkeypatch):
+    """z_trunk is freed before the next fold_many member runs, so B=4 at NT=512 keeps dev_z_seam."""
+    from tt_bio import opendde as OD, tenstorrent as TT
+
+    seen = []
+
+    class _FakeCH:
+        def device_confidence_enabled(self):
+            return True
+
+        def z_base_from_device(self, s_inputs, z_trunk, NT, fp32=True):
+            return ("zbase-dev", NT, fp32)
+
+    class _FakeProtenix:
+        confidence_head = _FakeCH()
+
+        class diffusion:
+            dtype = "fp32"
+
+        @staticmethod
+        def _generate_relp(rf):
+            return torch.zeros(1, 1, 1)
+
+        @staticmethod
+        def _to_host(t, shape):
+            return torch.zeros(*shape)
+
+        @staticmethod
+        def _diffusion_pair_cond(z_st, relp, device=None):
+            return "pz"
+
+        @staticmethod
+        def _pz_device():
+            return None
+
+        @staticmethod
+        def _pair_z_seam(pz, Nw, a2s, nb, nq, nk):
+            return torch.zeros(nb, nq, nk, 16), {}
+
+    m = OD.OpenDDE.__new__(OD.OpenDDE)
+    m._protenix = _FakeProtenix()
+    m._fast = True
+    m.config = {"c_z": 384}
+
+    class _FakeExp:
+        c_s_inputs = 4
+        c_s = 4
+
+    m.expander = _FakeExp()
+
+    def _fake_trunk(feats, n_cycles, seed, progress_fn, keep_z_device=False):
+        seen.append((int(feats["restype"].shape[0]), keep_z_device))
+        NT = int(feats["restype"].shape[0])
+        fi = {
+            "N": 4, "NT": NT, "nb": 1, "nq": 1, "nk": 1, "mt": torch.ones(4),
+        }
+        return fi, torch.zeros(NT, 4), torch.zeros(NT, 4), torch.zeros(NT, NT, 4), torch.zeros(4, 128), torch.zeros(1, 1, 1, 16)
+
+    m._residue_trunk = _fake_trunk
+    m.expand_and_refine = lambda ifd, si, st, zt, return_attn_bias=True, keep_padded=True: (
+        torch.zeros(4, 4), torch.zeros(4, 4), "z_st", torch.zeros(4, 4)
+    )
+
+    monkeypatch.setattr(TT, "concat_host_bytes", lambda: 1536 * 2 ** 20)
+    monkeypatch.setattr(TT, "bucketed_width", lambda n: n)
+    monkeypatch.setattr(OD, "dram_peak", lambda msg: None)
+    monkeypatch.setattr(
+        "tt_bio.opendde_data.build_structural_token_features",
+        lambda feats: {
+            "parent_residue_idx": torch.zeros(4, dtype=torch.long),
+            "structural_token_index": torch.zeros(4, dtype=torch.long),
+            "atom_to_structural_token_idx": torch.zeros(4, dtype=torch.long),
+        },
+    )
+    monkeypatch.setattr("tt_bio.protenix_data.place_ref_conformers", lambda feats, seed: feats)
+
+    for nt in (512, 768):
+        feats = {
+            "restype": torch.zeros(nt, 4),
+            "asym_id": torch.zeros(nt, dtype=torch.long),
+            "residue_index": torch.arange(nt, dtype=torch.long),
+            "entity_id": torch.zeros(nt, dtype=torch.long),
+            "sym_id": torch.zeros(nt, dtype=torch.long),
+        }
+        m._trunk_cond(feats, return_confidence=True, early_conf=False, dev_z_budget=4)
+
+    assert seen == [(512, True), (768, False)]
