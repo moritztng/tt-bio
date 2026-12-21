@@ -1189,7 +1189,7 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
           "trimul_t2m", "trimul_t2cm", "dit_fuse", "pair_mm", "ref_memo", "edm_device", "ws_l1acc", "ws_resid", "pib_where", "relp_host",
           "trimul_t2w", "narrow_bw16", "ws_l1dest", "opm_jd", "trimul_gin_hifi2", "trimul_gin_b8",
           "ef2_bit_draw", "ef2_pair_init", "ef2_lm_combine", "ef2_relpos_lookup",
-          "ef2_atom_ffn_split", "ef2_zt_bg", "ef2_conf_flat", "ef2_keep_mul", "ef2_conf_rm", "dit_hifi2", "dit_qsplit", "dit_sdpa_rd", "dit_qbox", "dit_mask_bf16", "dit_mask_chain", "dit_mask_mcast", "dit_kv_res", "dit_mask_dest", "dit_bias8", "dit_adaln_m5", "trimul_t1b8", "trimul_t1b8_il16", "trimul_t1_wstream", "trimul_t1_c256", "trimul_t1_c384", "trimul_t1_c320", "trimul_t1_c448", "trimul_t1_c512",
+          "ef2_atom_ffn_split", "ef2_zt_bg", "ef2_conf_flat", "ef2_keep_mul", "ef2_conf_rm", "dit_hifi2", "dit_qsplit", "dit_sdpa_rd", "dit_sdpa_gate", "dit_qbox", "dit_mask_bf16", "dit_mask_chain", "dit_mask_mcast", "dit_kv_res", "dit_mask_dest", "dit_bias8", "dit_adaln_m5", "trimul_t1b8", "trimul_t1b8_il16", "trimul_t1_wstream", "trimul_t1_c256", "trimul_t1_c384", "trimul_t1_c320", "trimul_t1_c448", "trimul_t1_c512",
           "dit_shoist", "triatt_ln", "apb_ln", "ws_lofi", "ws_lut2", "ws_chain", "ws_resid2", "ws_hsplit", "dit_kc", "dit_mask16", "trimul_sig6", "trimul_sig_lut2", "trimul_t1_lut2z", "trimul_gin_fuse",
           "dit_cond_jit", "relp_gather", "apb_cat", "dit_qkvf", "trimul_bres", "atomp_dev", "ie_dev", "lm_qk_chain",
           "lm_gate_ng", "lm_sdpa_stock", "lm_ln_stock", "lm_k64", "lm_linear", "triatt_hifi2", "dit_cond_jcat", "triatt_lofi", "triatt_lofi_sn", "triatt_k1", "ef2_atom_rope", "trunk_hifi2", "dit_sigf32",
@@ -1197,7 +1197,7 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
           "trimul_t1_c448g2",
             "trimul_t2fold", "dit_mask8", "trimul_bres_b8", "ws_b8_plain", "dit_shard", "dit_shoist_mm", "dit_step_mm", "dit_fc123g", "dit_tl1", "dit_cond_grid", "dit_cond_l1", "dit_act_l1", "trimul_t1_psig", "trimul_t2_psig", "pz_device", "dit_mod16", "pair_mm_tr", "triatt_q10", "bres_ta_hifi3", "pair_block", "pair_tail",
            "pair_bias_rms", "pair_write_res", "dit_cond_steps", "trimul_bres_hifi2", "pair_tail_small", "pair_bf16z",
-           "pair_tail_cm", "pair_batch", "pair_block_hifi2", "pair_block_fast", "pair_block_lofi", "pair_block_lofi_h2", "trimul_t1g8", "trimul_tail_hifi2", "pair_bfp8z",
+           "pair_tail_cm", "pair_batch", "pair_block_hifi2", "pair_block_fast", "pair_block_lofi", "pair_block_lofi_h2", "trimul_t1g8", "trimul_tail_hifi2", "pair_bfp8z", "of3_pair_bfp8z",
            "trimul_t1_fgate", "trimul_t1_fgmask", "trimul_skip_ones_mask", "trimul_t1b8_near", "pair_x8", "pair_x8t", "triatt_sdpa_f32s", "tok_recycle_mm", "tok_w8", "trimul_x8", "ws_ln_resid", "dit_pad_short", "bg_featproc", "ef2_msa_ffn", "ef2_opm_proj",
            "trimul_t1_gx", "trimul_t1_big", "trimul_t1_lnpass", "trimul_t1split", "trimul_t1_hrr", "trimul_t1_b8b", "adaln_at", "adaln32", "dit_kl1", "mask_at_mix", "mask_at_mix_z8", "trunk_trace", "dit_z16",
            "dit_qkvf_h4", "dit_rec_at", "dit_rec_k", "dit_rec_g",
@@ -1207,7 +1207,7 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
            "dit_mmgate", "triatt_tail_t_pipe", "apb_sdpa", "apb_qkvf", "triatt_stream", "triatt_pack_grid", "triatt_tail_pg",
            "pwa_heads", "pwa_mm_hifi3", "pair_recycle", "triatt_sdpa_tail",
            "pair_ln", "pair_ln_hm", "apb_qkvf_bf16", "dit_w8", "dit_qkvf_h2",
-           "dit_ew_f32", "dit_sparse_a2t", "dit_cond_sh8", "atom_trans_gres", "pair_trans_pb", "pair_trans_pb_lofi", "diff_lanes", "dit_sig_bf16", "dit_sig_cons", "dit_gres_m2", "dit_gres_96", "dit_fc12g_b2a_96", "dit_fc12g_f32", "dit_fc12g_fpu", "dit_lofi", "dit_act_l1_tok", "dit_cond_l1_b1", "dit_cond_b8_lofi", "dit_qkvg_104", "dit_qkvg_sig", "dit_lp_w8",
+           "dit_ew_f32", "dit_sparse_a2t", "dit_cond_sh8", "atom_trans_gres", "pair_trans_pb", "pair_trans_pb_lofi", "diff_lanes", "dit_sig_bf16", "dit_sig_cons", "dit_gres_m2", "dit_gres_96", "dit_fc12g_b2a_96", "dit_fc12g_f32", "dit_fc12g_fpu", "dit_lofi", "dit_act_l1_tok", "dit_cond_l1_b1", "dit_cond_b8_lofi", "dit_qkvg_104", "dit_qkvg_sig", "dit_lp_w8", "of3_sparse_a2t", "adaln_at", "of3_nproj_pre", "of3_cond_dram", "of3_alg_update",
            "tok_exact_clean", "tok_adaln_packed", "tok_qkv_packed", "tok_qkvg_packed", "tok_adaln_w8", "tok_mm2d", "tok_min_mm", "tok_min_mm_f16", "tok_mm_wide", "tok_attn_mask_fused", "tok_rms_adaln", "tok_rms_adaln_packed", "tok_cond_bcast", "tok_out_mm_gres", "tok_adaln_node_norm", "tok_fc_mm_gate",
            "trimul_t2pk", "trimul_ln_fused", "ef2_dev_pair_state", "ef2_dev_lm_dropout", "ef2_diff_fuse", "ef2_atom_rms_adaln", "ef2_fast_edm",
            "ef2_bh_knobs", "ef2_rope_lofi", "ef2_atom_gather_emb", "ef2_swa_mmgate", "ef2_step_rm", "ef2_atom_sparse_bmm", "ef2_atom_a2t_relu",
@@ -1240,7 +1240,7 @@ UNGRADED_LEVERS = frozenset({"trimul_t2pk", "trimul_ln_fused", "trimul_skip_ones
                              "pair_mm", "ref_memo", "trimul_t2m", "edm_device", "ws_l1acc", "pib_where", "relp_host", "trimul_t2w",
                              "narrow_bw16", "ws_l1dest", "trimul_gin_hifi2", "trimul_gin_b8",
                              "ef2_bit_draw", "ef2_pair_init", "ef2_lm_combine",
-                             "ef2_relpos_lookup", "ef2_atom_ffn_split", "ef2_zt_bg", "ef2_conf_flat", "ef2_keep_mul", "ef2_conf_rm", "dit_hifi2", "dit_qsplit", "dit_sdpa_rd", "dit_qbox", "dit_mask_bf16", "dit_mask_chain", "dit_mask_mcast", "dit_mask_dest", "dit_bias8", "dit_adaln_m5",
+                             "ef2_relpos_lookup", "ef2_atom_ffn_split", "ef2_zt_bg", "ef2_conf_flat", "ef2_keep_mul", "ef2_conf_rm", "dit_hifi2", "dit_qsplit", "dit_sdpa_rd", "dit_sdpa_gate", "dit_qbox", "dit_mask_bf16", "dit_mask_chain", "dit_mask_mcast", "dit_mask_dest", "dit_bias8", "dit_adaln_m5",
                              "trimul_t1b8", "trimul_t1b8_il16", "trimul_t1_wstream", "trimul_t1_c256", "trimul_t1_c384", "trimul_t1_c320", "trimul_t1_c448", "trimul_t1_c512",
                              "dit_shoist", "triatt_ln", "apb_ln", "ws_lofi", "ws_lut2", "ws_chain", "ws_resid2", "ws_hsplit", "dit_kc", "dit_mask16", "trimul_sig6", "trimul_sig_lut2", "trimul_t1_lut2z", "trimul_gin_fuse",
                              "dit_cond_jit", "relp_gather", "apb_cat", "dit_qkvf", "triatt_hifi2", "dit_cond_jcat",
@@ -1259,7 +1259,7 @@ UNGRADED_LEVERS = frozenset({"trimul_t2pk", "trimul_ln_fused", "trimul_skip_ones
                              "dit_mmgate", "triatt_tail_t_pipe", "apb_sdpa", "apb_qkvf", "triatt_stream", "triatt_pack_grid", "pair_recycle",
                              "dit_cond_l1", "dit_act_l1", "pair_ln", "pair_ln_hm", "apb_qkvf_bf16", "dit_w8", "dit_qkvf_h2",
                              "dit_ew_f32", "dit_sparse_a2t", "dit_cond_sh8", "atom_trans_gres", "pair_trans_pb", "pair_trans_pb_lofi",
-                             "diff_lanes", "dit_sig_bf16", "dit_sig_cons", "dit_gres_m2", "dit_gres_96", "dit_fc12g_b2a_96", "dit_fc12g_f32", "dit_fc12g_fpu", "dit_lofi", "dit_act_l1_tok", "dit_cond_l1_b1", "dit_cond_b8_lofi", "dit_qkvg_104", "dit_qkvg_sig", "dit_lp_w8",
+                             "diff_lanes", "dit_sig_bf16", "dit_sig_cons", "dit_gres_m2", "dit_gres_96", "dit_fc12g_b2a_96", "dit_fc12g_f32", "dit_fc12g_fpu", "dit_lofi", "dit_act_l1_tok", "dit_cond_l1_b1", "dit_cond_b8_lofi", "dit_qkvg_104", "dit_qkvg_sig", "dit_lp_w8", "of3_sparse_a2t", "adaln_at", "of3_nproj_pre", "of3_cond_dram", "of3_alg_update",
                              "tok_exact_clean", "tok_adaln_packed", "tok_qkv_packed", "tok_qkvg_packed", "tok_adaln_w8", "tok_mm2d", "tok_min_mm", "tok_min_mm_f16", "tok_mm_wide", "tok_attn_mask_fused", "tok_rms_adaln", "tok_rms_adaln_packed", "tok_cond_bcast", "tok_out_mm_gres", "tok_adaln_node_norm", "tok_fc_mm_gate", "trimul_t1_or", "opm_fused", "opm_fused_chunked", "opm_prologue", "atom_dit_fuse", "atom_sdpa_frame"})
 # trimul_gin is fast-only. Fast grade (fast vs fast+trimul_gin, Wormhole, 9DBP/9W89/9W8A, 21 paired folds)
 # PASS: docking 5/21 -> 9/21, every CI covers 0 or sits on the better side. Normal grade against stack6
@@ -3985,7 +3985,7 @@ _RECENTRE_E: dict = {}
 
 
 def _sdpa32_fused(qkv, mask, scale: float, heads: int, out_dtype=ttnn.float32, ckc=None,
-                  memory_config=None, out_w=None) -> ttnn.Tensor:
+                  memory_config=None, out_w=None, gate=None) -> ttnn.Tensor:
     """`_sdpa32` read straight out of a fused `[S, 1, N, 3 * heads * DH]` qkv projection, written
     `[S, 1, N, heads * DH]`: what nlp_create_qkv_heads, `_sdpa32` and nlp_concat_heads give, as one
     program and the same arithmetic (`sdpa_generic.qkv_fused_kernel_dir`). `memory_config` places the
@@ -3999,14 +3999,17 @@ def _sdpa32_fused(qkv, mask, scale: float, heads: int, out_dtype=ttnn.float32, c
     # `out_w`: heads * DH when the row carries more than q, k, v (apb_qkvg's gate columns after them).
     out = ttnn.allocate_tensor_on_device(ttnn.Shape([S, 1, n, out_w or w // 3]), out_dtype,
                                          ttnn.TILE_LAYOUT, dev, memory_config or ttnn.DRAM_MEMORY_CONFIG)
-    l1acc = _sdpa32_pv_l1acc(dev, k_chunk)
+    l1acc = _sdpa32_pv_l1acc(dev, k_chunk) and gate is None
     dex = ({"NO_Q_SUBBLOCK_PUSH": "1", "READER_BARRIER_T": "8"}
            if lever("dit_sdpa_rd") and qkv.memory_config().buffer_type == ttnn.BufferType.L1 else None)
+    g_arg = (gate, 2) if gate is not None else None
     SG.sdpa(dev, qkv, qkv, qkv, mask, out, chunk, k_chunk, grid, ckc or _SDPA32_CKC, scale,
-            qkv_fused=heads, boxes=boxes, mask_chain=n >= 512 and int(mask.shape[0]) == 1 and lever("dit_mask_chain"),
+            qkv_fused=heads, boxes=boxes,
+            mask_chain=n >= 512 and int(mask.shape[0]) == 1 and lever("dit_mask_chain"),
             mask_mcast=n >= 512 and int(mask.shape[0]) == 1 and lever("dit_mask_mcast"),
-            pv_l1acc=l1acc, mask_preload=lever("dit_mask_dest") and not l1acc, kv_resident=lever("dit_kv_res"),
-            defines_extra=dex)
+            pv_l1acc=l1acc, mask_preload=lever("dit_mask_dest") and not l1acc,
+            kv_resident=lever("dit_kv_res"),
+            gate=g_arg, defines_extra=dex)
     return out
 
 
@@ -13122,10 +13125,11 @@ class TriangleMultiplication(Module):
                                     transpose_a=defer_a, transpose_b=defer_b,
                                     budget=live_free, depth=2,
                                     abl=getattr(_bmm_res, "FORCE_ABL", 0),
-                                    tail_split=2, tail_n_split=4, l1_rot=True,
+                                    tail_split=2, tail_n_split=8, l1_rot=True,
                                     res_a=True, a_chunk_rows=4,
                                     a_pace=0 if defer_a else 4,
-                                    ag_raw=2 if defer_a else None,
+                                    ag_raw=(int(os.environ.get("BR_TA1_AG", "2")) if defer_a else None),
+                                    out_depth=(int(os.environ["BR_TA1_OD"]) if defer_a and "BR_TA1_OD" in os.environ else None),
                                     b_pace=8 if defer_a else 0,
                                     out_dtype=out_dt, out_memory_config=bres_out_mc)
                             # Fallback when res_a declines or is disabled:
@@ -15919,7 +15923,7 @@ class AttentionPairBias(Module):
             ttnn.deallocate(qkv)
             # bias_precomputed: z is ALREADY finish_bias(compute_bias(z)), (1,n_heads,S,S) -> skip recompute
             if self.compute_pair_bias and not bias_precomputed:
-                z, owned_z = self._pair_bias(z, l1_out=lever("pair_ln_hm") and not is_wormhole()), True
+                z, owned_z = self._pair_bias(z, l1_out=(lever("pair_ln_hm") and not is_wormhole() and os.environ.get("TT_BIO_PLN_DRAM") != "1")), True
             # Named once so the census counter below cannot drift from the branch it counts.
             token_dit_sdpa = (self.token_dit and _B2_TOKEN_DIT_SDPA and z is not None
                               and seq_mask is None
@@ -17918,7 +17922,19 @@ class PairformerLayer(Module):
                 zt = []   # z^T from the starting tail to the ending block (`triatt_tail_zt`), else unused
                 z = self.triangle_attention_start(z, attn_mask_start, add_to_input=True, zt=zt)
                 _layer_tap("tatt_start", z)
-                z = self.triangle_attention_end(z, attn_mask_end, add_to_input=True, zt=zt)
+                if z.dtype == ttnn.bfloat8_b:
+                    if zt and len(zt) > 1 and zt[1] == "zt_only" and zt[0].dtype == ttnn.bfloat16:
+                        z16 = ttnn.allocate_tensor_on_device(
+                            ttnn.Shape(list(z.shape)), ttnn.bfloat16, ttnn.TILE_LAYOUT,
+                            z.device(), ttnn.DRAM_MEMORY_CONFIG)
+                    else:
+                        z16 = ttnn.typecast(z, ttnn.bfloat16)
+                    ttnn.deallocate(z)
+                    z16 = self.triangle_attention_end(z16, attn_mask_end, add_to_input=True, zt=zt)
+                    z = ttnn.typecast(z16, ttnn.bfloat8_b)
+                    ttnn.deallocate(z16)
+                else:
+                    z = self.triangle_attention_end(z, attn_mask_end, add_to_input=True, zt=zt)
                 _layer_tap("tatt_end", z)
             # Same lever as the starting triangle attention: the residual reads this update back
             # immediately, so assembling the row blocks into L1 removes the write and the read.
@@ -18132,6 +18148,12 @@ class Pairformer(Module):
                 MASK_TRANS_STATS["ones"] += 1
             MASK_TRANS_STATS["stacks"] += 1
             MASK_TRANS_STATS["blocks"] += len(self.blocks)
+        _cast_z8 = (lever("of3_pair_bfp8z") and lever("pair_bfp8z") and not ops.taping()
+                    and z.dtype == ttnn.bfloat16 and int(z.shape[-1]) == 128 and int(z.shape[-2]) % 32 == 0)
+        if _cast_z8:
+            z8 = ttnn.typecast(z, ttnn.bfloat8_b)
+            ttnn.deallocate(z)
+            z = z8
         for i, block in enumerate(self.blocks):
             if i in self.adapters:
                 z = self._adapt(z, i)
@@ -18149,6 +18171,10 @@ class Pairformer(Module):
             # masks after this call returns, so only the inference path may free them.
             ttnn.deallocate(trans_mask_z)
             ttnn.deallocate(trans_mask_s)
+        if _cast_z8 and z.dtype == ttnn.bfloat8_b:
+            z16 = ttnn.typecast(z, ttnn.bfloat16)
+            ttnn.deallocate(z)
+            z = z16
         if len(self.blocks) in self.adapters:
             z = self._adapt(z, len(self.blocks))
         return s, z

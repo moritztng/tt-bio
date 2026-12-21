@@ -117,6 +117,7 @@ class OF3AtomTransformer(Module):
         self._sdpa32_ckc = (_ATOM_SDPA_CKC if _T.lever("atom_sdpa") and self._act_dtype == ttnn.bfloat16
                             else _ATOM_SDPA32_CKC)
         self._zeros: dict = {}
+        self._adf_w: dict = {}
         # atom_k1 (Protenix's lever, same switch): the fp32 linears on k1_linear's program, one K
         # tile per dest pass on Wormhole, same formats.
         self._k1 = _T.lever("atom_k1") and self._act_dtype == ttnn.float32
@@ -170,8 +171,14 @@ class OF3AtomTransformer(Module):
         if self._k1 and int(w.padded_shape[0]) > 32 and not _taping():
             return _T.k1_linear(x, w, bias, dtype=x.dtype, activation=activation,
                                 compute_kernel_config=ckc)
+        import os as _os
+        cg = (None if (_os.environ.get("TT_BIO_OF3_AUTO_CG") == "1"
+                       and len(x.shape) == 3 and int(x.shape[1]) > 1024
+                       and (int(x.shape[-1]) in (256, 512)
+                            or (int(x.shape[-1]) == 128 and int(w.shape[-1]) >= 512)))
+              else CORE_GRID_MAIN)
         return ops.linear(x, w, bias=bias, activation=activation, memory_config=memory_config,
-                          compute_kernel_config=ckc, core_grid=CORE_GRID_MAIN)
+                          compute_kernel_config=ckc, core_grid=cg)
 
     def _heads(self, x, n_blk, n_seq):
         # x: [S, n_blk, n_seq, 128] -> [S, n_blk, H, n_seq, dh]
@@ -523,11 +530,62 @@ class OF3AtomTransformer(Module):
         # caller's `a` is untouched.
         mc = _T._atom_l1((S, NP + int(sup[0][0].shape[-1]), 3 * H * dh), a.dtype) if sup else None
         x = ttnn.to_memory_config(a, mc) if mc else a
+        use_adf = (bool(sup) and not _T.is_wormhole() and _T.lever("atom_dit_fuse")
+                   and self._act_dtype == ttnn.bfloat16 and not _taping() and self._sig_gates()
+                   and bool(ada_s))
         for b in range(3):
             P = f"blocks.{b}."
             apb = P + "attention_pair_bias."
             if sup:
                 bias, q_terms, k_terms = sup[b]
+                if use_adf and q_terms and k_terms:
+                    from . import atom_dit_fuse as _adf, sdpa_generic as _sg
+                    wf = self._adf_w.get(b)
+                    if wf is None and not _T.CAPTURING[0]:
+                        ct = P + "conditioned_transition."
+                        w = self._w
+                        wf = self._adf_w[b] = {
+                            "w_qkvg": ttnn.from_torch(
+                                torch.cat([w[apb + "mha.linear_q.weight"], w[apb + "mha.linear_k.weight"],
+                                           w[apb + "mha.linear_v.weight"], w[apb + "mha.linear_g.weight"]],
+                                          dim=0).t().contiguous(),
+                                layout=ttnn.TILE_LAYOUT, device=self.device, dtype=ttnn.bfloat16),
+                            "qb_rep": ttnn.from_torch(
+                                w[apb + "mha.linear_q.bias"].unsqueeze(0).expand(32, -1).contiguous(),
+                                layout=ttnn.TILE_LAYOUT, device=self.device, dtype=ttnn.bfloat16),
+                            "w12": ttnn.from_torch(
+                                torch.cat([w[ct + "swiglu.linear_b.weight"], w[ct + "swiglu.linear_a.weight"]],
+                                          dim=0).t().contiguous(),
+                                layout=ttnn.TILE_LAYOUT, device=self.device, dtype=ttnn.bfloat16),
+                            "wo": self._w_tt(apb + "mha.linear_o.weight"),
+                            "wb2a": self._w_tt(ct + "linear_out.weight"),
+                        }
+                    if wf is not None:
+                        W = int(bias.shape[-1]); L = W - self.N_KEY
+                        out_mc = mc or ttnn.DRAM_MEMORY_CONFIG
+                        t_terms = ada_s[b][2]
+                        tso_m = _cached(cache, (id(self), "cg_masked", b),
+                                        lambda cg=cg_raw[b]: ttnn.multiply(cg, atom_mask_col))
+                        qkv, g_out = _adf.adaln_qkvg(
+                            x, q_terms[0], q_terms[1], wf["w_qkvg"], wf["qb_rep"],
+                            S, nb, 128, L, out_mc, self.compute_kernel_config,
+                            sc_k=k_terms[0], sh_k=k_terms[1])
+                        o = ttnn.allocate_tensor_on_device(
+                            ttnn.Shape([S, 1, nb * nq, 128]), ttnn.bfloat16, ttnn.TILE_LAYOUT, self.device, out_mc)
+                        gs = self.device.compute_with_storage_grid_size()
+                        b4 = ttnn.reshape(bias, (int(bias.shape[0]), H * nb, nq, W)) if len(bias.shape) == 5 else bias
+                        _sg.sdpa(self.device, qkv, qkv, qkv, b4, o, nq, W, (gs.x, gs.y),
+                                 self._sdpa32_ckc, dh ** -0.5, atom_frame=(nb, W, L, H))
+                        ttnn.deallocate(qkv)
+                        a_out = _adf.post_sdpa_trans(
+                            o, g_out, x, ada_raw[b], t_terms[0], t_terms[1], tso_m,
+                            wf["wo"], wf["w12"], wf["wb2a"], S, nb, 128,
+                            ttnn.DRAM_MEMORY_CONFIG, self.compute_kernel_config, two_prod=True)
+                        ttnn.deallocate(o); ttnn.deallocate(g_out)
+                        if cache is None:
+                            ttnn.deallocate(tso_m)
+                        x = ttnn.reshape(a_out, (S, NP, 128))
+                        continue
                 a_qn = self.adaln_q[b](x, s, s_terms=q_terms or None)
                 a_kn = self.adaln_k[b](x, s, s_terms=k_terms or None)
                 o = self._attend_superset(a_qn, a_kn, apb, bias, NP, nb, mc)
@@ -588,11 +646,11 @@ class OF3AtomTransformer(Module):
             if kidx is not key_block_idxs_tt:
                 ttnn.deallocate(kidx)
 
-        if mc:
-            # to_memory_config returns its input when x already sits in DRAM, and then
-            # x_l1 IS x: freeing it would hand the caller a dead buffer.
+        if mc and x.memory_config().buffer_type != ttnn.BufferType.DRAM:
+            # to_memory_config may wrap the same device buffer in a new handle when x is
+            # already in DRAM, so guard on buffer_type and buffer_address instead of `is`.
             x, x_l1 = ttnn.to_memory_config(x, ttnn.DRAM_MEMORY_CONFIG), x
-            if x_l1 is not x:
+            if x_l1.buffer_address() != x.buffer_address():
                 ttnn.deallocate(x_l1)
         if n_atom == NP:
             return x

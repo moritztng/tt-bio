@@ -28,6 +28,12 @@ constexpr uint32_t cb_qb = tt::CBIndex::c_1;
 constexpr uint32_t cb_x = tt::CBIndex::c_2;
 constexpr uint32_t cb_sc = tt::CBIndex::c_3;
 constexpr uint32_t cb_sh = tt::CBIndex::c_4;
+#if defined(DUAL_ADALN) && DUAL_ADALN
+constexpr uint32_t cb_sck = tt::CBIndex::c_5;
+constexpr uint32_t cb_shk = tt::CBIndex::c_6;
+constexpr uint32_t cb_bink = tt::CBIndex::c_27;
+constexpr uint32_t cb_xck = tt::CBIndex::c_28;
+#endif
 constexpr uint32_t cb_scaler = tt::CBIndex::c_10;
 constexpr uint32_t cb_eps = tt::CBIndex::c_11;
 constexpr uint32_t cb_mean = tt::CBIndex::c_12;
@@ -68,8 +74,17 @@ void kernel_main() {
         cb_wait_front(cb_tmp, KT);
         cb_wait_front(cb_sc, KT);
         ln_prologue::stage<LnCbs, ln_prologue::MUL, 4>(cb_tmp, cb_sc, cb_xc);
+#if !defined(DUAL_ADALN) || !DUAL_ADALN
         cb_pop_front(cb_tmp, KT);
+#endif
         cb_pop_front(cb_sc, KT);
+
+#if defined(DUAL_ADALN) && DUAL_ADALN
+        // Run both MUL stages before either add+round_bf16 (avoids SFPU/reconfig state clash on even rows).
+        cb_wait_front(cb_sck, KT);
+        ln_prologue::stage<LnCbs, ln_prologue::MUL, 4>(cb_tmp, cb_sck, cb_xck);
+        cb_pop_front(cb_tmp, KT);
+        cb_pop_front(cb_sck, KT);
 
         cb_wait_front(cb_xc, KT);
         cb_wait_front(cb_sh, KT);
@@ -89,6 +104,45 @@ void kernel_main() {
         cb_push_back(cb_bin, KT);
         cb_pop_front(cb_xc, KT);
         cb_pop_front(cb_sh, KT);
+
+        cb_wait_front(cb_xck, KT);
+        cb_wait_front(cb_shk, KT);
+        reconfig_data_format(cb_xck, cb_shk);
+        pack_reconfig_data_format(cb_bink);
+        add_tiles_init(cb_xck, cb_shk);
+        cb_reserve_back(cb_bink, KT);
+        tile_regs_acquire();
+        for (uint32_t c = 0; c < KT; ++c) {
+            add_tiles(cb_xck, cb_shk, c, c, c);
+            round_bf16_rne_tile(c);
+        }
+        tile_regs_commit();
+        tile_regs_wait();
+        for (uint32_t c = 0; c < KT; ++c) pack_tile(c, cb_bink);
+        tile_regs_release();
+        cb_push_back(cb_bink, KT);
+        cb_pop_front(cb_xck, KT);
+        cb_pop_front(cb_shk, KT);
+#else
+        cb_wait_front(cb_xc, KT);
+        cb_wait_front(cb_sh, KT);
+        reconfig_data_format(cb_xc, cb_sh);
+        pack_reconfig_data_format(cb_bin);
+        add_tiles_init(cb_xc, cb_sh);
+        cb_reserve_back(cb_bin, KT);
+        tile_regs_acquire();
+        for (uint32_t c = 0; c < KT; ++c) {
+            add_tiles(cb_xc, cb_sh, c, c, c);
+            round_bf16_rne_tile(c);
+        }
+        tile_regs_commit();
+        tile_regs_wait();
+        for (uint32_t c = 0; c < KT; ++c) pack_tile(c, cb_bin);
+        tile_regs_release();
+        cb_push_back(cb_bin, KT);
+        cb_pop_front(cb_xc, KT);
+        cb_pop_front(cb_sh, KT);
+#endif
 
         if (r == 0) {
             cb_wait_front(cb_w, W_TILES);
@@ -112,6 +166,22 @@ void kernel_main() {
         pack_tile_block(0, cb_qkv, KT);
         tile_regs_release();
 
+#if defined(DUAL_ADALN) && DUAL_ADALN
+        cb_wait_front(cb_bink, KT);
+        for (uint32_t blk = 1; blk < 3; ++blk) {
+            const uint32_t col0 = blk * KT;
+            tile_regs_acquire();
+            for (uint32_t m = 0; m < KT; ++m) {
+                for (uint32_t c = 0; c < KT; ++c) matmul_tiles(cb_bink, cb_w, m, m * NT_ALL + col0 + c, c);
+            }
+            tile_regs_commit();
+            tile_regs_wait();
+            pack_tile_block(0, cb_qkv, KT);
+            tile_regs_release();
+        }
+        cb_push_back(cb_qkv, 3 * KT);
+        cb_pop_front(cb_bink, KT);
+#else
         for (uint32_t blk = 1; blk < 3; ++blk) {
             const uint32_t col0 = blk * KT;
             tile_regs_acquire();
@@ -124,6 +194,7 @@ void kernel_main() {
             tile_regs_release();
         }
         cb_push_back(cb_qkv, 3 * KT);
+#endif
 
         cb_reserve_back(cb_g, KT);
         tile_regs_acquire();

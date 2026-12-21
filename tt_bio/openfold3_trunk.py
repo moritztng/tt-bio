@@ -43,10 +43,13 @@ from __future__ import annotations
 
 import os
 
+import os
 import ttnn
 
-from .tenstorrent import (Module, Pairformer, accurate_softmax_site, msa_embed,
-                          triatt_sdpa_hifi_site)
+from . import ops
+from .tenstorrent import (Module, Pairformer, TraceScratch, accurate_softmax_site,
+                          device_generation, dram_rise, msa_embed,
+                          trace_region_size, triatt_sdpa_hifi_site)
 from .openfold3_weights import remap_pairformer_stack, is_openbind, _sub
 
 # `m` up to this size stays on the chip for the whole trunk, up to this many tokens; past either, it
@@ -247,6 +250,8 @@ class OF3Trunk(Module):
         # the template feature half is a function of template_feat alone, so it is the
         # same tensor in every cycle -- compute it once, exactly like m above.
         a_tmpl = self.template.features(template_feat)
+        pf_trace = (os.environ.get("TT_BIO_OF3_PF_TRACE", "0") == "1"
+                    and trace_region_size() > 0 and not ops.taping())
         for cyc in range(self.num_cycles):
             if progress_fn:
                 progress_fn("trunk", step=cyc, total=self.num_cycles)
@@ -257,5 +262,110 @@ class OF3Trunk(Module):
             ttnn.deallocate(z_tmpl)
             z = self.msa_module(m, z, pair_mask, attn_mask)[1]   # device 4-block MSA module (degraded z); m reused next cycle
             s = self.glue.glue_s(s, s_init)              # device s-glue
-            s, z = self.pairformer(s, z, pair_mask, attn_mask, attn_mask)  # device 48-block Pairformer
+            if pf_trace:
+                s, z = self._pairformer_traced(
+                    s, z, pair_mask, attn_mask, clone_out=(cyc == self.num_cycles - 1)
+                )
+            else:
+                s, z = self.pairformer(s, z, pair_mask, attn_mask, attn_mask)  # device 48-block Pairformer
         return s, z
+
+    def _run_pf_slice(self, blocks, s, z, pair_mask, attn_mask):
+        pf = self.pairformer
+        for block in blocks:
+            s, z = block(s, z, pair_mask, attn_mask, attn_mask, None, None, None)
+        return s, z
+
+    def _pairformer_traced(self, s, z, pair_mask, attn_mask, *, clone_out: bool):
+        dev = s.device()
+        gen = device_generation()
+        chunk = int(os.environ.get("TT_BIO_OF3_PF_TRACE_CHUNK", "0") or 0)
+        n_blk = len(self.pairformer.blocks)
+        if chunk <= 0 or chunk >= n_blk:
+            spans = [(0, n_blk)]
+        else:
+            spans = [(a, min(a + chunk, n_blk)) for a in range(0, n_blk, chunk)]
+        key = (gen, tuple(s.shape), s.dtype, tuple(z.shape), z.dtype,
+               pair_mask is not None, attn_mask is not None, tuple(spans))
+        traces = self.__dict__.setdefault("_pf_traces", {})
+        failed = self.__dict__.setdefault("_pf_trace_failed", set())
+        if key in failed:
+            return self.pairformer(s, z, pair_mask, attn_mask, attn_mask)
+        tr = traces.get(key)
+        if tr is not None:
+            for ci, (a, b) in enumerate(spans):
+                st = tr["spans"][ci]
+                ttnn.copy(s, st["s"])
+                ttnn.copy(z, st["z"])
+                if pair_mask is not None:
+                    ttnn.copy(pair_mask, st["pm"])
+                if attn_mask is not None:
+                    ttnn.copy(attn_mask, st["am"])
+                ttnn.execute_trace(dev, st["tid"], cq_id=0, blocking=False)
+                s, z = st["out"]
+            if clone_out:
+                return ttnn.clone(s), ttnn.clone(z)
+            return s, z
+        warm = self.__dict__.setdefault("_pf_trace_warm", {})
+        warm[key] = warm.get(key, 0) + 1
+        if warm[key] < 2:
+            return self.pairformer(s, z, pair_mask, attn_mask, attn_mask)
+        # Capture every span into one DRAM-fenced TraceScratch hole.
+        # Pairformer mutates/deallocates its inputs (add_to_input=True), so each
+        # capture starts by cloning its dedicated pristine input buffers.
+        try:
+            if len(spans) == 1 and spans[0] == (0, n_blk):
+                call_fn = lambda s_, z_, pm_, am_: self.pairformer(s_, z_, pm_, am_, am_)
+            else:
+                call_fn = None
+            scratch = self.__dict__.get("_pf_trace_scratch")
+            if scratch is None or scratch.dev is not dev:
+                scratch = self._pf_trace_scratch = TraceScratch(dev)
+            span_entries = []
+            # Run eager once per span to measure DRAM rise and advance (s, z).
+            s_cur, z_cur = s, z
+            max_rise = 0
+            for (a, b) in spans:
+                s_buf = ttnn.clone(s_cur)
+                z_buf = ttnn.clone(z_cur)
+                pm_buf = ttnn.clone(pair_mask) if pair_mask is not None else None
+                am_buf = ttnn.clone(attn_mask) if attn_mask is not None else None
+                blks = self.pairformer.blocks[a:b]
+                fn = call_fn if call_fn is not None else (
+                    lambda s_, z_, pm_, am_, bl=blks: self._run_pf_slice(bl, s_, z_, pm_, am_)
+                )
+                def _probe(fn=fn, sb=s_buf, zb=z_buf, pb=pm_buf, ab=am_buf):
+                    return fn(ttnn.clone(sb), ttnn.clone(zb), pb, ab)
+                ttnn.synchronize_device(dev)
+                out_p, rise = dram_rise(dev, _probe)
+                max_rise = max(max_rise, rise)
+                span_entries.append(dict(a=a, b=b, fn=fn, s=s_buf, z=z_buf, pm=pm_buf, am=am_buf))
+                s_cur, z_cur = out_p
+            # Re-measure / capture all spans inside one TraceScratch hole.
+            need = max_rise + max_rise // 4 + scratch.CHUNK
+            # Free the eager probe outputs before filling the ballast.
+            if len(spans) > 1:
+                ttnn.synchronize_device(dev)
+            held = [{} for _ in spans]
+            runs = []
+            for ci, e in enumerate(span_entries):
+                def _cap(ci=ci, e=e):
+                    s_in = ttnn.clone(e["s"])
+                    z_in = ttnn.clone(e["z"])
+                    held[ci]["out"] = e["fn"](s_in, z_in, e["pm"], e["am"])
+                runs.append(_cap)
+            def _settle():
+                pass
+            tids = scratch.capture(need, max(need, 6 * need // 4), runs, settle=_settle)
+            if tids is None:
+                raise RuntimeError(f"no DRAM hole of {need >> 20} MiB for pf_trace")
+            saved = []
+            for ci, e in enumerate(span_entries):
+                saved.append(dict(tid=tids[ci], s=e["s"], z=e["z"], pm=e["pm"], am=e["am"], out=held[ci]["out"]))
+            traces[key] = dict(spans=saved)
+            print(f"[pf_trace] captured {len(spans)} span(s) {spans} rise={max_rise>>20}MiB need={need>>20}MiB", flush=True)
+            return s_cur, z_cur
+        except Exception as exc:
+            print(f"[pf_trace] capture refused ({type(exc).__name__}): {str(exc).splitlines()[0][:220]}", flush=True)
+            failed.add(key)
+            return self.pairformer(s, z, pair_mask, attn_mask, attn_mask)

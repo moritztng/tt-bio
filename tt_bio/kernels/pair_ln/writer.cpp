@@ -35,6 +35,7 @@ void kernel_main() {
         constexpr uint32_t ROW = 32, FACE = 16 * ROW, HALF = 2 * FACE;
         constexpr uint32_t N_UNITS = 2 * MT * MT;
         const uint32_t stage = get_write_ptr(tt::CBIndex::c_15);
+        uint32_t stage_busy[2] = {0, 0};
         for (uint32_t i = 0; i < nrows; i += W_BATCH) {
             const uint32_t B = (nrows - i < W_BATCH) ? (nrows - i) : W_BATCH;
             cb_wait_front(out_cb, B);
@@ -44,7 +45,13 @@ void kernel_main() {
                 const uint32_t t = r0 + idx;
                 const uint32_t u_lin = t >> 4;
                 const uint32_t k = t & 15;
-                const uint32_t st = stage + (u_lin & 1) * H * HALF;
+                const uint32_t sb = u_lin & 1;
+                if ((k == 0 || idx == 0) && stage_busy[sb]) {
+                    noc_async_writes_flushed();
+                    stage_busy[0] = 0;
+                    stage_busy[1] = 0;
+                }
+                const uint32_t st = stage + sb * H * HALF;
                 for (uint32_t h = 0; h < H; ++h) {
                     const uint32_t at = s + (h >> 4) * HALF + (h & 15) * ROW;
                     const auto* p0 = reinterpret_cast<const uint32_t*>(at);
@@ -73,10 +80,13 @@ void kernel_main() {
                             noc_async_write(st_base + h * HALF + FACE, d + FACE, len);
                         }
                     }
-                    noc_async_writes_flushed();
+                    stage_busy[sb] = 1;
                 }
             }
             cb_pop_front(out_cb, B);
+        }
+        if (stage_busy[0] || stage_busy[1]) {
+            noc_async_writes_flushed();
         }
     } else {
         for (uint32_t i = 0; i < nrows; i += W_BATCH) {

@@ -32,6 +32,9 @@ void kernel_main() {
     const auto so = TensorAccessor(o_args, out_addr);
     const auto sa = TensorAccessor(a_args, a_addr);
     const uint32_t to = get_tile_size(cb_out);
+#if defined(BRES_W_TRID) && !defined(BRES_NO_WRITE)
+    const uint32_t cb_rd_ring0 = get_read_ptr(cb_out);
+#endif
     const uint32_t ta = get_tile_size(cb_a);
     constexpr uint32_t CH = MT * NT;
 
@@ -113,10 +116,40 @@ void kernel_main() {
 #ifdef BRES_ROT
         const uint32_t rot = c % CH;
 #endif
+#if defined(BRES_W_TRID) && !defined(BRES_NO_WRITE)
+        bool prev_pending = false;
+        uint32_t prev_tr = 0;
+        uint32_t cur_tr = 1;
+        uint32_t cur_rd = get_read_ptr(cb_out);
+        const uint32_t cb_ring_end = cb_rd_ring0 + BRES_W_TRID_OD * RH * to;
+#endif
         for (uint32_t ni = 0; ni < nb_eff; ++ni) {
             const uint32_t lo = ni + n_rot < nb_eff ? ni + n_rot : ni + n_rot - nb_eff;
             const uint32_t n = n0 + lo;
             for (uint32_t ri0 = 0; ri0 < rc; ri0 += RH) {
+#if defined(BRES_W_TRID) && !defined(BRES_NO_WRITE)
+                cb_wait_front(cb_out, prev_pending ? 2 * RH : RH);
+                const uint32_t rd0 = cur_rd;
+                cur_rd += RH * to;
+                if (cur_rd >= cb_ring_end) cur_rd = cb_rd_ring0;
+                if (prev_pending) {
+                    noc_async_write_flushed_with_trid(prev_tr);
+                    cb_pop_front(cb_out, RH);
+                }
+                noc_async_write_set_trid(cur_tr);
+                for (uint32_t dr = 0; dr < RH; ++dr) {
+                    const uint32_t r = row_at(ri0 + dr);
+#ifdef BRES_ROT
+                    const uint32_t q = r * NT + n + rot;
+                    noc_async_write_page(row0 * NT + (q < CH ? q : q - CH), so, rd0 + dr * to);
+#else
+                    noc_async_write_page((row0 + r) * NT + n, so, rd0 + dr * to);
+#endif
+                }
+                prev_tr = cur_tr;
+                cur_tr = (cur_tr == 1) ? 2 : 1;
+                prev_pending = true;
+#else
                 cb_wait_front(cb_out, RH);
                 const uint32_t rd0 = get_read_ptr(cb_out);
 #ifndef BRES_NO_WRITE
@@ -132,8 +165,16 @@ void kernel_main() {
                 noc_async_writes_flushed();
 #endif
                 cb_pop_front(cb_out, RH);
+#endif
             }
         }
+#if defined(BRES_W_TRID) && !defined(BRES_NO_WRITE)
+        if (prev_pending) {
+            noc_async_write_flushed_with_trid(prev_tr);
+            cb_pop_front(cb_out, RH);
+        }
+        noc_async_write_set_trid(0);
+#endif
     };
 
     for (uint32_t c = first; c < first + count; ++c) {
