@@ -2097,8 +2097,8 @@ LEVERS_FAST = ("normal+trimul_b8in+transition_ws+trimul_gin+trimul_t2g+trimul_gi
 # top-pose median 0.52 A vs 1.51 A seed floor, docking 31 -> 32 of 44; ESMFold2-Fast DockQ +0.0020, CA-lDDT -0.0009
 # [-0.0018, -0.0000], top-pose median 1.07 A vs 1.53 A seed floor, docking 24 -> 24 of 44. Normal-bar grade on Wormhole
 # (g2, 44 paired folds per model): ESMFold2 passes (DockQ +0.0167, CA-lDDT +0.0008, docking 32 -> 33 of 44),
-# ESMFold2-Fast fails (tm -0.0062, CI [-0.0121, -0.0010] excludes 0). Both models share one set per mode, so Wormhole
-# takes the T1/T2 stack in --fast only.
+# ESMFold2-Fast fails (tm -0.0062, CI [-0.0121, -0.0010] excludes 0). Dropping trimul_t1g8 (keeping g_out bf16)
+# passes all four normal-bar sets on Wormhole (w42+w43, see _WH_NORMAL_EXTRA below), so only trimul_t1g8 stays out.
 _BH_ONLY = ("ef2_opm_proj",)
 _BH_NORMAL_ONLY = ("trimul_t1g8",)
 # Wormhole's normal mode folds with the LM in bfp8 (load_ttnn_esmfold2) and adds ef2_lm_combine to LEVERS_NORMAL.
