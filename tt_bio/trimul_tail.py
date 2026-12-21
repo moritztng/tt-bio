@@ -2570,6 +2570,8 @@ T1_LN_BATCH = False               # A/B knob: stage-major batched LayerNorm in T
 T1_LN_FUSED = None                # tri-state: None = auto under lever trimul_ln_fused, int/False = force
 T1_LN_HIFI4 = False               # bench knob: keep LN at HiFi4 even under non-LoFi fidelity (LoFi forces HiFi4)
 T1_LN_NO_GB = 0                   # bench knob (lever t1_ln_nogb): 1 = fold LN gamma into the projection weights
+T1_LN_FOLD_BIAS = False           # opt-in: fold LN gamma AND non-zero beta into T1 bias tiles (c_8)
+T1_LUT2Z_FAST = False             # opt-in: NOP-free 7-instr/row gate_lut2z (uses free LREG8)
 T1_XN8 = False                    # bench knob (lever trimul_t1_xn8): pack single-group xn_cb (c_1) as bfp8
 T1_H_OUTER = False                # A/B knob: decode unit h outer (u -> b, h, xt, yt) for collision-free rr
 T1_GATH_WR = False                # A/B knob: dual-cmd-buf non-posted TRID=1 local L1 write gather
@@ -2692,7 +2694,7 @@ def _t1_ln_batch_mb(opt_lnb, il, pre, stats, multi_ln1, no_gb=0):
 def t1_cb_plan(kt, ct2, ntg, mask, rb=None, nb=None, il=None, w8=False, split=False, b8=False, fg=False, plan=None,
                ng=None, qn=None, pre=False, stats=False, skip_rd_stage=False, dbl_out=None,
                ln_batch=None, fgd=None, zpre=None, no_gb=0, t1_lnf=0, b8b=False, wstream=False, wpair=0,
-               pair4=None, t1_or=False, t1_or_rb=1, t1_or_pj_dbl=0, t1_or_xc_bfp8=0):
+               pair4=None, t1_or=False, t1_or_rb=1, t1_or_pj_dbl=0, t1_or_xc_bfp8=0, fold_bias=False):
     """T1's circular buffers per core for one launch of the (kt, ct2, ntg) plan,
     ([(index, tiles)], [(index, fp32 tiles)]); tiles are bf16 but in T1_W_CBS under `w8` and T1_B8_CBS under `b8`.
     Independent of N: N only sets how many units each core runs. `split` (T1_SPLIT): c_2's two channel tiles become
@@ -2758,6 +2760,8 @@ def t1_cb_plan(kt, ct2, ntg, mask, rb=None, nb=None, il=None, w8=False, split=Fa
         bf += [(20, 2 * kt)]     # xn of one row tile to the writer (T1_LN1), double buffered
     if no_gb:
         bf = [(i, t) for i, t in bf if i not in (8, 9)]
+        if fold_bias:
+            bf += [(8, 2 * qn + ng)]
     ln_s = ln_mb if ln_mb else 1
     tmp_t = (1 if (stats and no_gb)
              else ln_s if ((t1_lnf & 1) and not stats and (no_gb or (t1_lnf & 2)))
@@ -2843,12 +2847,13 @@ def t1_cb_b8(i, w8, b8, b8b=False):
 def t1_cb_bytes(kt, ct2, ntg, mask, rb=None, nb=None, w8=False, split=False, b8=False, il=None, plan=None, ng=None,
                 qn=None, pre=False, fg=False, skip_rd_stage=False, dbl_out=None, ln_batch=None, fgd=None, zpre=None,
                 no_gb=0, t1_lnf=0, xn8=False, b8b=False, wstream=False, wpair=0, stats=False, g8=False, x8=False,
-                pair4=None, t1_or=False, t1_or_rb=1, t1_or_pj_dbl=0, t1_or_xc_bfp8=0):
+                pair4=None, t1_or=False, t1_or_rb=1, t1_or_pj_dbl=0, t1_or_xc_bfp8=0, fold_bias=False):
     use_wpair = bool(wpair and b8 and il == 8 and split and not skip_rd_stage)
     bf, f32 = t1_cb_plan(kt, ct2, ntg, mask, rb, nb, il=il, w8=w8, split=split, b8=b8, plan=plan, ng=ng, qn=qn, pre=pre, fg=fg,
                          stats=stats, skip_rd_stage=skip_rd_stage, dbl_out=dbl_out, ln_batch=ln_batch, fgd=fgd, zpre=zpre,
                          no_gb=no_gb, t1_lnf=t1_lnf, b8b=b8b, wstream=wstream, wpair=wpair, pair4=pair4,
-                         t1_or=t1_or, t1_or_rb=t1_or_rb, t1_or_pj_dbl=t1_or_pj_dbl, t1_or_xc_bfp8=t1_or_xc_bfp8)
+                         t1_or=t1_or, t1_or_rb=t1_or_rb, t1_or_pj_dbl=t1_or_pj_dbl, t1_or_xc_bfp8=t1_or_xc_bfp8,
+                         fold_bias=fold_bias)
     return (sum(t * (MG.tile_bytes(ttnn.bfloat8_b) if ((t1_cb_b8(i, w8, b8, b8b) and not (use_wpair and i in (24, 25)))
                                                        or (xn8 and i == 1) or (g8 and i == 19) or (x8 and i == 7)
                                                        or (t1_or and t1_or_xc_bfp8 and i == 16))
@@ -2872,6 +2877,22 @@ def t1_host_weights(g_in_t, p_in_t, g_out_t, ln_w=None):
         g_in_t = (g_in_t.double() * g64).float()
         g_out_t = (g_out_t.double() * g64).float()
     return p_in_t.t().contiguous(), g_in_t.t().contiguous(), g_out_t.contiguous()
+
+
+def t1_fold_bias(ln_b, p_in_t, g_in_t, g_out_t):
+    """Pre-broadcast bf16 folded bias tiles [1, 1, 32, (2*QN + NG)*32] for T1_LN_FOLD_BIAS:
+    bp = wpT @ ln_b (col-bcast for W^T @ xn^T), bg = wgT @ ln_b (col-bcast), bgo = ln_b @ wgo (row-bcast)."""
+    b64 = ln_b.detach().double()
+    bp = (b64 @ p_in_t.detach().double()).float()
+    bg = (b64 @ g_in_t.detach().double()).float()
+    bgo = (b64 @ g_out_t.detach().double()).float()
+    qn = bp.numel() // TILE
+    ng = bgo.numel() // TILE
+    t_bp = bp.reshape(qn, TILE, 1).expand(qn, TILE, TILE)
+    t_bg = bg.reshape(qn, TILE, 1).expand(qn, TILE, TILE)
+    t_bgo = bgo.reshape(ng, 1, TILE).expand(ng, TILE, TILE)
+    all_t = torch.cat([t_bp, t_bg, t_bgo], dim=0).permute(1, 0, 2).reshape(1, 1, TILE, (2 * qn + ng) * TILE)
+    return all_t.contiguous()
 
 
 def t1_pair_rows(wT, groups):
@@ -3074,7 +3095,7 @@ def _t1_or_select_cfg(pkey, mask_tag, nb, w8, split, b8, il, fg, dbl_out, fgd, z
 def _build_t1(x, ln_w, ln_b, wpT, wgT, wgo, outs, grid, ckc, mask, eps, il, nb, b8=False, group=0, ln1=0, xn=None,
               split=False, mcast=False, fg=False, pair=False, launch=None, stats=None, gm=False, opts=None,
               no_gb=0, xn8=False, b8b=False, wstream=False, wpair=0, pair4=None,
-              zpipe=None, gout_fl=None, outer_res=None, z_out=None, t1_or_cfg=None):
+              zpipe=None, gout_fl=None, outer_res=None, z_out=None, t1_or_cfg=None, fold_bias=False):
     """The program of channel group `group` of the T1_PLANS entry for this call, `il` row tiles per item.
     `ln1` (T1_LN1): 1 the launch also writes xn into `xn`, 2 it reads xn as `x` and runs no layer_norm.
     `launch`: this launch's (Q0, QN, N0, NG) from t1_layout, else t1_group's for `group`.
@@ -3175,6 +3196,10 @@ def _build_t1(x, ln_w, ln_b, wpT, wgT, wgo, outs, grid, ckc, mask, eps, il, nb, 
         abl.append(("T1_LN_EPS", f"0x{eps_bits:08x}u"))
     if no_gb:
         abl.append(("T1_LN_NO_GB", str(no_gb)))
+    if fold_bias and no_gb:
+        abl.append(("T1_LN_FOLD_BIAS", "1"))
+    if (os.environ["TT_BIO_T1_LUT2Z_FAST"] == "1" if "TT_BIO_T1_LUT2Z_FAST" in os.environ else T1_LUT2Z_FAST):
+        abl.append(("T1_LUT2Z_FAST", "1"))
     if T1_LN_HIFI4 or fid == ttnn.MathFidelity.LoFi:
         abl.append(("LN_FIDELITY", "MathFidelity::HiFi4"))
     if opt_ho:
@@ -3267,7 +3292,7 @@ def _build_t1(x, ln_w, ln_b, wpT, wgT, wgo, outs, grid, ckc, mask, eps, il, nb, 
                          dbl_out=opt_dbl, ln_batch=ln_mb if ln_mb else False, fgd=opt_fgd, zpre=opt_zpre,
                          no_gb=no_gb, t1_lnf=t1_lnf, b8b=b8b, plan=(1, il) if wstream else None, wstream=wstream, wpair=wpair,
                          pair4=use_pair4, t1_or=t1_or, t1_or_rb=or_rb, t1_or_pj_dbl=or_pj_dbl,
-                         t1_or_xc_bfp8=or_xc_b8)
+                         t1_or_xc_bfp8=or_xc_b8, fold_bias=bool(fold_bias and no_gb))
     g8 = outs[2].dtype == ttnn.bfloat8_b
     use_xn8 = bool(xn8 and ln1 == 0)
     cbs = ([_cb_fmt(i, core_grid, t, ttnn.bfloat8_b)
@@ -3280,7 +3305,7 @@ def _build_t1(x, ln_w, ln_b, wpT, wgT, wgo, outs, grid, ckc, mask, eps, il, nb, 
 
 def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg, sp, pair, stats=None, mask01=False,
                  b8_near=False, b8_il16=False, no_gb=0, xn8=False, wpair=False, gwrp4=False,
-                 outer_res=None, z_out_box=None):
+                 outer_res=None, z_out_box=None, fold_bias=False):
     """fused_in_ln's launches as a generator: yields nothing and returns when T1 does not take the call; else
     yields `g_out` first (allocated, filled as the groups run), then after each channel-group launch that
     launch's (a, b): the whole hidden's two tensors once, after the last group, or with `pair` (T1PAIR) the
@@ -3340,7 +3365,8 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
                bool(T1_H_OUTER), int(T1_GATH_WR), int(T1_FGD), int(T1_ZPRE))
     planned = False
     b8b = False
-    eff_zpipe, eff_gout_fl = int(T1_ZPIPE), int(T1_GOUT_FL)
+    eff_zpipe = int(os.environ["TT_BIO_T1_ZPIPE"]) if "TT_BIO_T1_ZPIPE" in os.environ else int(T1_ZPIPE)
+    eff_gout_fl = int(os.environ["TT_BIO_T1_GOUT_FL"]) if "TT_BIO_T1_GOUT_FL" in os.environ else int(T1_GOUT_FL)
     if bh_fg:
         cand_sp = bool(sp or _t1_knob(T1_SPLIT, pkey, 0))
         if sp_sig == 4:
@@ -3351,7 +3377,11 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
                 dram_il, dram_fgd, dram_zpre, dram_zil = (min(il, T1_ROWS) if T1_ROWS else (8 if S <= 256 else 16), 4, 2, 0)
                 fg_lnb = 2
             else:
-                fg_cands = [(min(il, T1_ROWS) if T1_ROWS else 16, 4, 2, 1, 1),
+                # fgd=4 + zpre=1 + zil=1 + ln_batch=True(4) + zpipe=0 beats old l2zp=1 (fgd=4, zpre=2, zil=0, lnb=2,
+                # zpipe=2) by -109.8 us/call (-48.3 ms/f) on bfp8 abL IL=16 (mixed: -135.1 us / -59.4 ms/f) and
+                # -35.1 us/call (-15.4 ms/f) on bf16 aL IL=16, bit-identical (eq=True, max_diff=0.0).
+                fg_cands = [(min(il, T1_ROWS) if T1_ROWS else 16, 4, 4, 1, 1),
+                            (min(il, T1_ROWS) if T1_ROWS else 16, 4, 2, 1, 1),
                             (min(il, T1_ROWS) if T1_ROWS else 8, 4, 2, 2, 0)]
                 dram_il, dram_fgd, dram_zpre, dram_zil = (min(il, T1_ROWS) if T1_ROWS else (8 if S <= 256 else 16), 2, 1, 1)
                 fg_lnb = True
@@ -3365,7 +3395,10 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
             fg_lnb = 2
         cb_mask = "gather" if mask is not None else False
         if fg_il_env in (8, 16):
-            fg_cands = [(fg_il_env, 4, 4, 2, 0), (fg_il_env, 4, 2, 2, 0)]
+            if sp_sig == 4 and not _l4p:
+                fg_cands = [(fg_il_env, 4, 4, 1, 1), (fg_il_env, 4, 2, 1, 1)]
+            else:
+                fg_cands = [(fg_il_env, 4, 4, 2, 0), (fg_il_env, 4, 2, 2, 0)]
             dram_il = fg_il_env
         if T1_L1_OUTPUT == "auto" and (B, S) == (1, 512) and cand_sp:
             _free_l1 = _tq()._free_l1
@@ -3593,7 +3626,9 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
         # Never retain a live statistics tensor in the descriptor cache.
         row_stats = stats if ln1 != 2 else None
         _dl1b8 = (os.environ["TT_BIO_T1_DL1_B8"] == "1" if "TT_BIO_T1_DL1_B8" in os.environ else T1_DIRECT_L1_B8)
-        launch_key = key + (_dl1b8, g, ln1, lay[g], ln_w.memory_config().buffer_type, ln_b.memory_config().buffer_type,
+        _l2zf = (os.environ["TT_BIO_T1_LUT2Z_FAST"] == "1" if "TT_BIO_T1_LUT2Z_FAST" in os.environ else T1_LUT2Z_FAST)
+        _fb = bool(fold_bias and no_gb)
+        launch_key = key + (_dl1b8, _l2zf, _fb, g, ln1, lay[g], ln_w.memory_config().buffer_type, ln_b.memory_config().buffer_type,
                             row_stats.memory_config() if row_stats is not None else None,
                             device.id() if (mcast and device is not None) else None)
         entry = _CACHE.get(launch_key)
@@ -3627,7 +3662,7 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
                 split, mcast, fg, pair, lay[g], row_stats, gm, opts=opts_g, no_gb=no_gb, xn8=xn8, b8b=b8b,
                 wstream=wstream, wpair=wp_g, pair4=p4_g, zpipe=eff_zpipe, gout_fl=eff_gout_fl,
                 outer_res=outer_res if use_or else None, z_out=z_out if use_or else None,
-                t1_or_cfg=or_cfg if use_or else None)
+                t1_or_cfg=or_cfg if use_or else None, fold_bias=_fb)
         src = xn if ln1 == 2 else x
         r_addrs = (src.buffer_address(), wpT.buffer_address(), wgT.buffer_address(),
                    wgo.buffer_address(), ln_w.buffer_address(), ln_b.buffer_address(),
@@ -3671,7 +3706,7 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
 
 def fused_in_ln(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask=None, eps=1e-5, b8=False, g8=False, fg=False,
                 sp=False, stats=None, mask01=False, b8_near=False, b8_il16=False, no_gb=0, xn8=False, wpair=False,
-                gwrp4=False):
+                gwrp4=False, fold_bias=False):
     """`[a, b, g_out]` of the trimul input side from the raw pair `x`, one kernel:
     xn = layer_norm(x; ln_w, ln_b, eps), [a | b] = (xn @ wpT^T) * sigmoid(xn @ wgT^T), `a` times
     the pair mask when `mask` is given, both [B, C, S, S] (gin_moved's layout), and
@@ -3688,7 +3723,7 @@ def fused_in_ln(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask=None, eps=1e-5, b8
     `gwrp4`: write-based local gather with flushed `hl == 0` (`T1_GATH_WR=2`) + 4-item tile order coalescing
     64 B exponent writes (`T1_PAIR4=1`), bit-exact, gated by the L1 budget."""
     run = _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg, sp, False, stats, mask01,
-                       b8_near, b8_il16, no_gb=no_gb, xn8=xn8, wpair=wpair, gwrp4=gwrp4)
+                       b8_near, b8_il16, no_gb=no_gb, xn8=xn8, wpair=wpair, gwrp4=gwrp4, fold_bias=fold_bias)
     gout = next(run, None)
     if gout is None:
         return None

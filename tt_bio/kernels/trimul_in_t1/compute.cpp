@@ -993,6 +993,8 @@ void kernel_main() {
 #if !T1_LN_NO_GB
     cb_wait_front(cb_gamma, Kt);
     cb_wait_front(cb_beta, Kt);
+#elif defined(T1_LN_FOLD_BIAS)
+    cb_wait_front(cb_gamma, 2 * QN + NG);
 #endif
     cb_wait_front(cb_scaler, 1);
     cb_wait_front(cb_eps, 1);
@@ -1066,6 +1068,13 @@ void kernel_main() {
                 cb_reserve_back(go_cb, NG);
                 for (uint32_t n0 = 0; n0 < NG && !(ABL & 2); n0 += GSBW) {
                     tile_regs_acquire();
+#if T1_LN_NO_GB && defined(T1_LN_FOLD_BIAS)
+                    reconfig_data_format_srca(cb_gamma);
+                    copy_tile_to_dst_init_short(cb_gamma);
+                    for (uint32_t i = 0; i < GSBW; ++i) copy_tile(cb_gamma, 2 * QN + n0 + i, i);
+                    mm_block_init_short(xn_cb, wo_cb, false, GSBW, 1, Kt);
+                    reconfig_data_format(wo_cb, xn_cb);
+#endif
                     uint32_t i0 = il;
                     uint32_t i1 = n0;
                     for (uint32_t k = 0; k < Kt; ++k, i0 += IL, i1 += NG)
@@ -1128,6 +1137,16 @@ void kernel_main() {
             for (uint32_t il0 = 0; il0 < IL; il0 += 2) {
                 tile_regs_acquire();
                 if constexpr (!(ABL & 4)) {
+#if T1_LN_NO_GB && defined(T1_LN_FOLD_BIAS)
+                    reconfig_data_format_srca(cb_gamma);
+                    copy_tile_to_dst_init_short(cb_gamma);
+                    copy_tile(cb_gamma, q, 0);
+                    copy_tile(cb_gamma, q, 1);
+                    copy_tile(cb_gamma, QN + q, 2);
+                    copy_tile(cb_gamma, QN + q, 3);
+                    mm_block_init_short(w_cb, xn_cb, true, 2, 2, W_STRIDE);
+                    reconfig_data_format(xn_cb, w_cb);
+#endif
                     uint32_t i0 = T1WSTREAM ? 0 : q * Kt;   // the block's second w row is W_STRIDE further: g of the same channel tile
                     uint32_t i1 = il0;
                     for (uint32_t k = 0; k < Kt; ++k, ++i0, i1 += IL)

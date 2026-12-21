@@ -11934,19 +11934,27 @@ class TriangleMultiplication(Module):
             TT1.T1_STATS[1] += 1
             TT1.T1_WHY["route"] = TT1.T1_WHY.get("route", 0) + 1
             return None
-        nogb = bool(self._t1_zero_ln_b and lever("t1_ln_nogb"))
-        wkey = (w8, gx, True) if nogb else (w8, gx)
+        want_fb = bool(not gx and not self._t1_zero_ln_b
+                       and (TT1.T1_LN_FOLD_BIAS or os.environ.get("TT_BIO_T1_FOLD_BIAS") == "1")
+                       and outer_res is None)
+        nogb = bool((self._t1_zero_ln_b and lever("t1_ln_nogb")) or want_fb)
+        wkey = (w8, gx, True, want_fb) if nogb else (w8, gx)
         if wkey not in self._t1_w:
+            raw_g, raw_p = self._g_in_t.detach(), self._p_in_t.detach()
+            raw_o = self.weights["g_out.weight"].detach().t()
             wpT, wgT, wgo = TT1.t1_host_weights(
-                self._g_in_t.detach(), self._p_in_t.detach(),
-                self.weights["g_out.weight"].detach().t(),
+                raw_g, raw_p, raw_o,
                 ln_w=self.weights["norm_in.weight"] if nogb else None)
             if gx:
                 wpT, wgT = TT1.t1_pair_rows(wpT, gx), TT1.t1_pair_rows(wgT, gx)
             up = lambda t: ttnn.from_torch(  # noqa: E731
                 t, layout=ttnn.TILE_LAYOUT, device=self.device,
                 dtype=ttnn.bfloat8_b if w8 else ttnn.bfloat16)
-            self._t1_w[wkey] = (up(wpT), up(wgT), up(wgo) if (w8 or nogb) else None)
+            b_fold = (ttnn.from_torch(
+                TT1.t1_fold_bias(self.weights["norm_in.bias"], raw_p, raw_g, raw_o),
+                layout=ttnn.TILE_LAYOUT, device=self.device, dtype=ttnn.bfloat16)
+                if want_fb else None)
+            self._t1_w[wkey] = (up(wpT), up(wgT), up(wgo) if (w8 or nogb) else None, b_fold)
         wts = self._t1_w[wkey]
         fold = mask is not None and TT1.t1_mask_ok(mask, x)
         if T1_MASK01_AUDIT and fold and self.mask01:
@@ -11974,14 +11982,16 @@ class TriangleMultiplication(Module):
             # Declined on outer_res fusion: caller falls back to standalone outer_residual before calling tri_out again.
             return None
         run = TT1.fused_in_ln_pairs if gx else TT1.fused_in_ln
+        _ln_w = wts[3] if (want_fb and wts[3] is not None) else self.in_norm_weight
         outs = run(
-            x, self.in_norm_weight, self.in_norm_bias, *wts[:2], wts[2] or self.g_out_weight,
+            x, _ln_w, self.in_norm_bias, *wts[:2], wts[2] or self.g_out_weight,
             ckc, tuple(COMPUTE_GRID_MAIN),
             mask=mask if fold else None, b8=lever("trimul_t1b8") and (mask is None or fold), g8=lever("trimul_t1g8"),
             fg=lever("trimul_t1_fgate"), sp=lever("trimul_t1split"), stats=stats,
             mask01=self.mask01 and lever("trimul_t1_fgmask"), b8_near=lever("trimul_t1b8_near"),
             b8_il16=lever("trimul_t1b8_il16"), no_gb=int(nogb), xn8=lever("trimul_t1_xn8"),
-            wpair=lever("trimul_t1_wpair"), gwrp4=lever("trimul_t1_gwrp4"))
+            wpair=lever("trimul_t1_wpair"), gwrp4=lever("trimul_t1_gwrp4"),
+            **({"fold_bias": want_fb} if not gx else {}))
         if outs is None:
             return None
         if gx:   # (None, None, g_out, fold, groups, the generator yielding each group's (a, b))
