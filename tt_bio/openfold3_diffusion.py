@@ -30,6 +30,8 @@ c_fourier_emb=256, relpos=139) match but the topology is OF3's.
 """
 from __future__ import annotations
 
+import os
+
 import ttnn
 
 from .tenstorrent import Module, _cached, pair_row_blocks, row_block_after_refusal
@@ -49,6 +51,35 @@ class _SwiGLUTransition(Module):
         self.la = self.torch_to_tt("swiglu.linear_a.weight")
         self.lb = self.torch_to_tt("swiglu.linear_b.weight")
         self.lo = self.torch_to_tt("linear_out.weight")
+
+    def _ws_parts(self, dtype):
+        cache = self.__dict__.setdefault("_ws_parts_cache", {})
+        parts = cache.get(dtype)
+        if parts is None:
+            import torch
+            from . import pair_swiglu_ws as _pws
+            w1 = torch.Tensor(ttnn.to_torch(self.la)).float()
+            w2 = torch.Tensor(ttnn.to_torch(self.lb)).float()
+            w3 = torch.Tensor(ttnn.to_torch(self.lo)).float()
+            parts = _pws.weights(w1, w2, w3, self.device, dtype=dtype)
+            cache[dtype] = parts
+        return parts
+
+    def fused_add(self, x, lofi=False, bfp8=False):
+        """In-place `x += SwiGLU(LN(x))` via `pair_swiglu_ws` (unmasked; caller zeros pad if ragged).
+        Returns `x` when served, else None."""
+        from . import pair_swiglu_ws as _pws
+        from .tenstorrent import is_wormhole
+        if is_wormhole() or x.dtype != ttnn.bfloat16 or int(x.padded_shape[-1]) > 128:
+            return None
+        wdt = ttnn.bfloat8_b if bfp8 else ttnn.bfloat16
+        parts = self._ws_parts(wdt)
+        if len(parts) != 1 or not _pws.eligible(x, *parts[0], ln=(self.ln_w, self.ln_b), resid=x):
+            return None
+        fid = ttnn.MathFidelity.LoFi if (lofi and bfp8) else ttnn.MathFidelity.HiFi2
+        _pws.pair_swiglu(x, *parts[0], fid, silu_poly=3, ln=(self.ln_w, self.ln_b, 1e-5),
+                         resid=x, pack_silu=True)
+        return x
 
     def __call__(self, x, mask_col):
         x = ttnn.layer_norm(x, weight=self.ln_w, bias=self.ln_b, epsilon=1e-5,
@@ -116,7 +147,13 @@ class OF3DiffusionConditioning(Module):
                             compute_kernel_config=self.compute_kernel_config)
         ttnn.deallocate(zc)
         z = lin(z, self.w_lin_z)                              # [1, N, N, 128]
+        dc_ws = os.environ.get("TT_BIO_OF3_DC_WS", "0")
         for tr in self.tr_z:
+            if dc_ws in ("1", "2", "3"):
+                out = tr.fused_add(z, lofi=(dc_ws == "3"), bfp8=(dc_ws in ("2", "3")))
+                if out is not None:
+                    z = out
+                    continue
             z = ttnn.add(z, tr(z, pair_mask))
         return z
 
