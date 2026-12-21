@@ -198,7 +198,8 @@ def test_protenix_and_opendde_share_the_rule():
 
     from tt_bio.worker import _WorkerState, openfold3_host_inputs
 
-    for name in ("_protenix_inputs", "_fold_opendde"):
+    assert "self._opendde_inputs(path, cfg)" in inspect.getsource(_WorkerState._fold_opendde)
+    for name in ("_protenix_inputs", "_opendde_inputs"):
         src = inspect.getsource(getattr(_WorkerState, name))
         assert "_paired_a3ms(path, chains, msa_dir, cfg)" in src, name
         assert "n_prot" not in src and "_generate_paired_a3m" not in src, name
@@ -207,7 +208,9 @@ def test_protenix_and_opendde_share_the_rule():
     assert "openfold3_host_inputs(path, cfg" in inspect.getsource(
         _WorkerState._predict_openfold3_one)
     assert "_paired_msa(path, chains, msa_dir, cfg)" in of3
-    assert "_paired_msa(path, chains, msa_dir, cfg)" in inspect.getsource(
+    assert "self._esmfold2_inputs(path, cfg)" in inspect.getsource(
         _WorkerState._predict_esmfold2_one)
+    assert "_paired_msa(path, chains, msa_dir, cfg)" in inspect.getsource(
+        _WorkerState._esmfold2_inputs)
     # preview2 does not pair (upstream 0.4.x drops the rows); OpenBind does.
     assert 'model == "openbind" and (paired := _paired_msa(' in of3
