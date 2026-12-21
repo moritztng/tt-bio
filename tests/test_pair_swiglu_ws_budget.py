@@ -148,7 +148,7 @@ def test_hsplit_seed_plan_keeps_both_rings_double(monkeypatch, budget):
 def test_hsplit_eligible_on_opendde_v2_transition(monkeypatch):
     # hsplit_eligible budgets its own roles: the single-chunk kernel's LN budget (a 16-tile chunk plus the prologue,
     # over budget) must not veto it. The 2026-11-18 module A/B declined at every N on exactly that.
-    # It also requires unpack_to_dest_fp32_ok() because _build_hs sets UnpackToDestFp32 on RES_CB (corrupts WH).
+    # On Wormhole (unpack_to_dest_fp32_ok() == False), hsplit uses bf16 partials between cores (pm=1, no UnpackToDestFp32).
     from tt_bio import tenstorrent as T
     monkeypatch.setattr(W, "_ln_budget", lambda t1=False: 1242496)
     monkeypatch.setattr(W, "_ln_vec_ok", lambda v, k: True)
@@ -159,7 +159,9 @@ def test_hsplit_eligible_on_opendde_v2_transition(monkeypatch):
     assert not W.eligible(x, *parts[0], ln=(g, g), resid=x)
     assert W.hsplit_eligible(x, parts, (g, g, 1e-5))
     monkeypatch.setattr(T, "unpack_to_dest_fp32_ok", lambda: False)
-    assert not W.hsplit_eligible(x, parts, (g, g, 1e-5))
+    assert W.hsplit_eligible(x, parts, (g, g, 1e-5))
+    assert W._hs_role_bytes("mid", 16, 16, 16, ttnn.bfloat8_b, 2, 2, bf16_part=True) < W._hs_role_bytes(
+        "mid", 16, 16, 16, ttnn.bfloat8_b, 2, 2, bf16_part=False)
 
 
 def test_hsplit_budgets_under_t1_on_wormhole(monkeypatch):
