@@ -693,7 +693,8 @@ def _conf_pair_dev(head, ftw, z, s_n, relpos, bonds, bins, mask, n, tm_per_bin):
         if (nb == L and p.dtype == ttnn.bfloat16 and len(p.shape) == 4
                 and int(p.shape[0]) == 1 and int(p.shape[1]) == int(p.shape[2])
                 and int(p.shape[1]) % 32 == 0 and len(ftw.module.blocks) >= 4
-                and lever("pair_bfp8z") and not is_wormhole()
+                and lever("pair_bfp8z")
+                and (not is_wormhole() or env_flag("TT_BIO_WH_PAIR_BFP8Z", False))
                 and env_flag("TT_BIO_ESMFOLD2_CONF_TYPECAST", True)):
             x = ttnn.typecast(p, ttnn.bfloat8_b)
             delta = _trunk_on_device(ftw, _DevPair(x, L), to_host=False)

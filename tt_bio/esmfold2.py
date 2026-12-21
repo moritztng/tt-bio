@@ -320,7 +320,8 @@ class FoldingTrunkModel(Module):
         z8 = (mask is None and z.dtype == ttnn.bfloat16 and len(z.shape) == 4
               and int(z.shape[0]) == 1 and int(z.shape[1]) == int(z.shape[2])
               and int(z.shape[1]) % 32 == 0 and (len(self.blocks) >= 4 or coda8)
-              and (lever("pair_bfp8z") or coda8) and not is_wormhole())
+              and (lever("pair_bfp8z") or coda8)
+              and (not is_wormhole() or os.environ.get("TT_BIO_WH_PAIR_BFP8Z", "0") == "1"))
         if z8:
             z_in = z
             z = ttnn.typecast(z_in, ttnn.bfloat8_b)
