@@ -190,6 +190,8 @@ def test_t2_sig_lut2_opt_in_wh_t2_only_and_amod_guard(monkeypatch):
                 self.dtype = dtype
 
         assert TT._sigpoly(True, t2=True, resid=_Dummy(ttnn.bfloat8_b)) == 3
+        assert TT._sigpoly(True, t2=True, resid=_Dummy(ttnn.bfloat8_b), retile=True) == 3
+        assert TT._sigpoly(True, t2=True, resid=_Dummy(ttnn.bfloat8_b), retile=False) == 2
         assert TT._sigpoly(True, t2=True, resid=_Dummy(ttnn.bfloat16)) == 2
         monkeypatch.setattr(T, "is_wormhole", lambda: False)
         assert TT._sigpoly(True, t2=True, resid=_Dummy(ttnn.bfloat16)) == 2
