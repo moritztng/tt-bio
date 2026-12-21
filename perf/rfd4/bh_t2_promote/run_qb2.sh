@@ -54,10 +54,11 @@ assert TR.BH_T2_LEVERS == frozenset({'t2_ln_nogb', 't2_pk_mb4', 't2_rt_alias', '
 assert 't2_retile_batch' not in TR.BH_NORMAL_LEVERS
 assert 't2_lofi' not in TR.BH_NORMAL_LEVERS
 with T.lever_scope(TR.BH_NORMAL_LEVERS):
-    assert TT._t2_ln_batch_on(8, 12, 4, False, False, None, 0, None, 1330201, psig=2, batch=128, check_room=False, retile=4) is False
-    assert TT._t2_ln_batch_on(8, 12, 4, False, False, None, 0, None, 1330201, psig=2, batch=32, check_room=False, retile=8) is False
-    assert TT._t2_ln_batch_on(8, 12, 4, False, False, None, 0, None, 1330201, psig=2, batch=4, check_room=False, retile=11) is True
-    assert TT._t2_ln_batch_on(8, 12, 4, False, False, None, 0, None, 1330201, psig=2, batch=4, check_room=False, retile=16) is True
+    for r in (4, 8):
+        assert TT._t2_bh_retile_ok(r) is False
+    for r in (11, 16):
+        assert TT._t2_bh_retile_ok(r) is True
+    assert TT._t2_ln_batch_on(8, 12, 4, False, False, None, 0, None, 1330201, psig=2, batch=4, check_room=False) is True
 print(','.join(sorted(TR.BH_NORMAL_LEVERS - TR.BH_T2_LEVERS)))
 ")"
 OLD_BH_COUNT="$(echo "$OLD_BH" | tr ',' '\n' | wc -l)"

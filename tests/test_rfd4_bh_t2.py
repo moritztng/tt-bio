@@ -78,16 +78,38 @@ def test_bh_t2_ln_batch_on_skip_room(monkeypatch):
         assert TT._t2_ln_batch_on(8, 12, 4, False, False, None, 0, None, PK_LIMIT, psig=2, batch=4, check_room=True) is False
         # Skipping that estimate lets exact _t2pk_cb_bytes decide (m4_pk1_lnb1_nogb_rt_alias fits).
         assert TT._t2_ln_batch_on(8, 12, 4, False, False, None, 0, None, PK_LIMIT, psig=2, batch=4, check_room=False) is True
-        # Shape-scoped ln_batch for BH trimul_t2pk: OFF on retile<=8 (256x32, 128x128), ON on 352x4/512x4.
-        assert TT._t2_ln_batch_on(8, 12, 4, False, False, None, 0, None, PK_LIMIT, psig=2, batch=128, check_room=False, retile=4) is False
-        assert TT._t2_ln_batch_on(8, 12, 4, False, False, None, 0, None, PK_LIMIT, psig=2, batch=32, check_room=False, retile=8) is False
-        assert TT._t2_ln_batch_on(8, 12, 4, False, False, None, 0, None, PK_LIMIT, psig=2, batch=4, check_room=False, retile=11) is True
-        assert TT._t2_ln_batch_on(8, 12, 4, False, False, None, 0, None, PK_LIMIT, psig=2, batch=4, check_room=False, retile=16) is True
-        # Explicit bench knob overrides shape scoping.
-        monkeypatch.setattr(TT, "T2_LN_BATCH", True)
-        assert TT._t2_ln_batch_on(8, 12, 4, False, False, None, 0, None, PK_LIMIT, psig=2, batch=32, check_room=False, retile=8) is True
-        monkeypatch.setattr(TT, "T2_LN_BATCH", None)
-    # Without BH_T2_LEVERS (ABBA base arm), retile<=8 keeps prior ln_batch=True behavior.
-    with T.lever_scope(R.BH_NORMAL_LEVERS - R.BH_T2_LEVERS):
-        assert TT._t2_ln_batch_on(8, 12, 2, False, False, None, 0, None, PK_LIMIT, psig=2, batch=32, check_room=False, retile=8) is True
-        assert TT._t2_ln_batch_on(8, 12, 2, False, False, None, 0, None, PK_LIMIT, psig=2, batch=128, check_room=False, retile=4) is True
+        # Without the retile<=8 override, OLD_56 m2_pk2 keeps ln_batch=True everywhere.
+        assert TT._t2_ln_batch_on(8, 12, 2, False, False, None, 0, None, PK_LIMIT, psig=2, batch=32, check_room=True) is True
+        assert TT._t2_ln_batch_on(8, 12, 2, False, False, None, 0, None, PK_LIMIT, psig=2, batch=128, check_room=True) is True
+
+
+def test_bh_t2_shape_gate_retile_gt_8(monkeypatch):
+    ttnn = pytest.importorskip("ttnn")
+
+    class _Dummy:
+        def __init__(self, shape, dtype):
+            self.shape = shape
+            self.dtype = dtype
+
+    monkeypatch.setattr(TT, "T2_LN_NO_GB", 0)
+    monkeypatch.setattr(T, "is_wormhole", lambda: False)
+    with T.lever_scope(R.BH_NORMAL_LEVERS):
+        for retile in (4, 8):
+            assert TT._t2_bh_retile_ok(retile) is False
+            assert TT.t2_nogb_enabled(_Dummy((4, retile * 32, retile * 32, 256), ttnn.bfloat8_b)) is False
+        for retile in (11, 16):
+            assert TT._t2_bh_retile_ok(retile) is True
+            assert TT.t2_nogb_enabled(_Dummy((4, retile * 32, retile * 32, 256), ttnn.bfloat8_b)) is True
+        # Explicit bench knob bypasses the default promotion shape gate.
+        assert TT._t2_bh_retile_ok(4, forced=1) is True
+        assert TT._t2_bh_retile_ok(8, forced=1) is True
+        monkeypatch.setattr(TT, "T2_LN_NO_GB", 1)
+        assert TT.t2_nogb_enabled(_Dummy((4, 128, 128, 256), ttnn.bfloat8_b)) is True
+        monkeypatch.setattr(TT, "T2_LN_NO_GB", 0)
+    # Wormhole is unaffected by the BH retile>8 gate.
+    monkeypatch.setattr(T, "is_wormhole", lambda: True)
+    with T.lever_scope(R.WH_NORMAL_LEVERS):
+        assert TT._t2_bh_retile_ok(4) is True
+        assert TT._t2_bh_retile_ok(8) is True
+        assert TT.t2_nogb_enabled(_Dummy((4, 128, 128, 256), ttnn.bfloat8_b)) is True
+        assert TT.t2_nogb_enabled(_Dummy((4, 128, 128, 256), ttnn.bfloat16)) is False
