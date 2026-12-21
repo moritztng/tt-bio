@@ -6,6 +6,28 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
 ## [Unreleased]
 
 ### Changed
+- **Promote Wormhole `t2_sig_lut2` into RFD4 Wormhole defaults** (`WH_T2_LEVERS` in `WH_NORMAL_LEVERS` /
+  `WH_FAST_LEVERS`, `62 -> 63`; stays in `UNGRADED_LEVERS` and `TRAIN_DROPS`, off `BH_NORMAL_LEVERS`,
+  `BH_FAST_LEVERS`, `NORMAL_LEVERS`, and `FAST_LEVERS`). Scoped to `bfloat8_b` residual `z` and `retile is not
+  None` (`t2pk` only) on Wormhole. Default-mode verification on `.103` chip 11 (node 27, `AICLK 1000 MHz` median
+  every run): `512 b1` stays strictly `sigpoly=2` (`5040/5040`, `31.741 s/d`, `265862db820f918c`, no regression);
+  `128 b8` (`2.0511 s/d`, `ac35e86a6208b637`), `256 b4` (`7.5608 s/d`, `82a40de0177a2b3e`), and `336 b1`
+  (`16.551 s/d`, `4b0938bd836fcf07`) pass; `352 b4` normal (`11.5983 s/d`) vs `--fast` (`11.5958 s/d`)
+  bit-identical (`40fd76868e263ddc`). Same-chip `336 b4` default ON (`11.7435 s/d`, `sigpoly=3 x5040`,
+  `4e6f3aad35e6af8e`) vs `TT_BIO_LEVERS=-t2_sig_lut2` OFF (`12.0118 s/d`, `sigpoly=2 x7560`, `0c204de4f173a8ad`)
+  matches `WH-T2-V2.md` bit-for-bit (`-0.2683 s/d`, `1.0228x`); `66/66` generated CIFs finite (`146,924` atoms).
+  ([details](docs/tuning-flags.md#tt_bio_levers)).
+- **Wormhole `trimul_t1_or` v2 overlapped reader pipeline (`T1_OR_WH_V2`)** (opt-in only via
+  `TT_BIO_LEVERS=+trimul_t1_or`; `WH_NORMAL_LEVERS`, `WH_FAST_LEVERS`, `BH_*`, and `t2pk` untouched).
+  Adds `T1_OR_LN_MB`, `T1_OR_DROP_EPS`, `T1_OR_FAST_COPY`, `T1_OR_OVLP`, and `T1_OR_PRE_DEFER` knobs so
+  Wormhole fits `r1_pj1_ov1_pd0_zo1` (`1,168,128 B` inside `1,186,110 B` L1 cap, overlapping `pj` row
+  copies with `z` NoC reads). On `.103` (`AICLK 1000 MHz` median every leg), `336 b4` alternating ABBA
+  (chip 25) cuts `design_s/d` from `12.0239` to `11.7613 s/d` (`-0.2626 s/d`, `1.0223x`; wall
+  `12.2375 -> 11.9786 s/d`), official `n=32`/arm binder grade (chip 14, `12.0228 -> 11.7781 s/d`) passes
+  whole complex (Rg `p=0.6347`, CA RMSD `2.373` vs `27.992 A` floor) and chain B (Rg `p=0.9992`,
+  `2.550` vs `22.524 A` floor, `32/32` unique/arm, `152/152` CIFs finite, `375,671` atoms), and `352 b4`
+  normal vs `--fast` are bit-identical (`4e19a05cb135b1f1`).
+  ([details](docs/tuning-flags.md#tt_bio_levers)).
 - **Promote Blackhole `trimul_bres_bh_dram` into RFD4 Blackhole defaults** (`BH_BRES_DRAM_LEVERS` in
   `BH_NORMAL_LEVERS` / `BH_FAST_LEVERS`, `61 -> 62`; remains in `UNGRADED_LEVERS` and `TRAIN_DROPS`, off
   `WH_NORMAL_LEVERS`, `WH_FAST_LEVERS`, `NORMAL_LEVERS`, and `FAST_LEVERS`). Verified default-mode multi-shape
