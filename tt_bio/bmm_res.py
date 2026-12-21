@@ -308,7 +308,7 @@ def _plan_res_a(mt, kt, a_bytes, b_bytes, out_bytes, transpose_a, budget, b_dept
     bf16 = MG.tile_bytes(ttnn.bfloat16)
     a_cb_bytes = mt * kt * (bf16 if transpose_a else a_bytes)
     b_cb_bytes = b_depth * kt * b_bytes
-    od_cands = (out_depth,) if out_depth is not None else (2, 1)
+    od_cands = tuple(d for d in (out_depth, 4, 2, 1) if d is not None and d <= out_depth) if out_depth is not None else (2, 1)
     if not transpose_a:
         for od in od_cands:
             tot = a_cb_bytes + b_cb_bytes + od * rh * out_bytes
