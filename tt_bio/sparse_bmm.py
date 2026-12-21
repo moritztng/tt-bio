@@ -28,6 +28,7 @@ K_CHUNK = 2
 _CACHE: dict = {}
 ADDR_WRITE_MODE: str | None = None
 STATS = [0, 0]
+DUAL_NOC: bool = False  # opt-in dual-NoC reader+writer X split (`reader_dn`/`writer_dn`/`compute_dn`)
 
 
 def _dev_key(dev):
@@ -170,6 +171,57 @@ def _cb_raw(idx: int, core_grid, page_bytes: int):
     return ttnn.CBDescriptor(total_size=page_bytes, core_ranges=core_grid, format_descriptors=[fmt])
 
 
+def _build_dn(dev, B: int, W_B: int, Mt: int, Kt: int, Nt: int, nb: int, kc: int, compact_w: int, w, x, starts, out, ckc):
+    num_units = B * Mt * (Nt // nb)
+    core_grid, genq_ct, rd_rt, cp_rt, wr_rt = _assign_units(dev, num_units)
+    acc = lambda t: list(ttnn.TensorAccessorArgs(t).get_compile_time_args())  # noqa: E731
+    src = ttnn.KernelDescriptor.SourceType.FILE_PATH
+    nb_lo = nb // 2
+    nb_hi = nb - nb_lo
+
+    rd_ct = [Mt, Kt, Nt, nb, W_B, kc] + acc(w) + acc(x) + acc(starts) + genq_ct + [compact_w]
+    wr_ct = [Mt, Kt, Nt, nb, W_B, kc] + acc(x) + acc(starts) + acc(out) + genq_ct
+    cp_ct = [nb] + genq_ct
+
+    reader = ttnn.KernelDescriptor(
+        kernel_source=str(KERNEL_DIR / "reader_dn.cpp"), source_type=src, core_ranges=core_grid,
+        compile_time_args=rd_ct, runtime_args=rd_rt, common_runtime_args=[0, 0, 0, 1],
+        config=ttnn.ReaderConfigDescriptor())
+    writer = ttnn.KernelDescriptor(
+        kernel_source=str(KERNEL_DIR / "writer_dn.cpp"), source_type=src, core_ranges=core_grid,
+        compile_time_args=wr_ct, runtime_args=wr_rt, common_runtime_args=[0, 0, 0, 1],
+        config=ttnn.WriterConfigDescriptor())
+    compute = ttnn.KernelDescriptor(
+        kernel_source=str(KERNEL_DIR / "compute_dn.cpp"), source_type=src, core_ranges=core_grid,
+        compile_time_args=cp_ct, runtime_args=cp_rt, common_runtime_args=[1],
+        config=ttnn.ComputeConfigDescriptor(
+            math_fidelity=getattr(ckc, "math_fidelity", ttnn.MathFidelity.HiFi4),
+            math_approx_mode=False,
+            fp32_dest_acc_en=True,
+            dst_full_sync_en=False,
+        ))
+
+    st_bytes = int(starts.shape[-1]) * 4
+    depth = max(4, 2 * kc)
+    cbs = [
+        _cb_tile(0, core_grid, depth),
+        _cb_tile(1, core_grid, depth * nb_lo),
+        _cb_tile(2, core_grid, depth * nb_hi),
+        _cb_raw(3, core_grid, st_bytes),
+        _cb_raw(4, core_grid, st_bytes),
+        _cb_tile(16, core_grid, 2 * nb),
+    ]
+    pd = ttnn.ProgramDescriptor(kernels=[reader, writer, compute], semaphores=[], cbs=cbs)
+    global ADDR_WRITE_MODE
+    if ADDR_WRITE_MODE is None:
+        probe = 0xABCD1234
+        pd.kernels[0].common_runtime_args = [probe, 0, 0, 1]
+        ADDR_WRITE_MODE = ("in_place" if list(pd.kernels[0].common_runtime_args)[0] == probe
+                           else "rebuild_pd")
+        pd.kernels[0].common_runtime_args = [0, 0, 0, 1]
+    return {"pd": pd, "kernels": [reader, writer, compute], "cbs": cbs, "dn": True}
+
+
 def _build(dev, B: int, W_B: int, Mt: int, Kt: int, Nt: int, nb: int, compact_w: int, w, x, starts, out, ckc):
     num_units = B * Mt * (Nt // nb)
     core_grid, genq_ct, rd_rt, cp_rt, wr_rt = _assign_units(dev, num_units)
@@ -242,15 +294,22 @@ def sparse_bmm(w: ttnn.Tensor, x: ttnn.Tensor, starts: ttnn.Tensor, k_span: int,
     nb = 4 if Nt % 4 == 0 else (2 if Nt % 2 == 0 else 1)
     dev = w.device()
     out = ttnn.allocate_tensor_on_device(ttnn.Shape([B, M, N]), ttnn.bfloat16, ttnn.TILE_LAYOUT, dev, memory_config)
+    import os as _os
+    use_dn = (nb >= 2) and (DUAL_NOC or _os.environ.get("TT_BIO_SPARSE_BMM_DN") == "1")
+    kc = (4 if (k_span % 4 == 0 and _os.environ.get("TT_BIO_SPARSE_BMM_KC4", "1") == "1") else 2) if use_dn else 0
     fid = getattr(compute_kernel_config, "math_fidelity", ttnn.MathFidelity.HiFi4)
     key = (_dev_key(dev), B, W_B, Mt, Kt, Nt, nb, compact_w, int(starts.shape[-1]), fid, genq.compact(),
            w.memory_config().buffer_type, x.memory_config().buffer_type,
-           starts.memory_config().buffer_type, memory_config.buffer_type)
+           starts.memory_config().buffer_type, memory_config.buffer_type, use_dn, kc)
     entry = _CACHE.get(key)
     if entry is None:
-        entry = _CACHE[key] = _build(dev, B, W_B, Mt, Kt, Nt, nb, compact_w, w, x, starts, out, compute_kernel_config)
+        if use_dn:
+            entry = _CACHE[key] = _build_dn(dev, B, W_B, Mt, Kt, Nt, nb, kc, compact_w, w, x, starts, out, compute_kernel_config)
+        else:
+            entry = _CACHE[key] = _build(dev, B, W_B, Mt, Kt, Nt, nb, compact_w, w, x, starts, out, compute_kernel_config)
     cr_rd = [w.buffer_address(), x.buffer_address(), starts.buffer_address(), int(k_span)]
-    cr_wr = [out.buffer_address()]
+    cr_wr = ([x.buffer_address(), starts.buffer_address(), out.buffer_address(), int(k_span)]
+             if use_dn else [out.buffer_address()])
     cr_cp = [int(k_span)]
     if ADDR_WRITE_MODE == "in_place":
         pd = entry["pd"]
