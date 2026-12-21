@@ -2999,7 +2999,10 @@ def fold_many(model, items_spec, *, num_loops=3, num_sampling_steps=200, seeds=N
                 else:
                     if _kv_tt is not None:
                         ttnn.deallocate(_kv_tt)
-                    ttnn.copy_host_to_device_tensor(_lm_obj._host_tokens(_lm_ids), _tr["tokens"])
+                    ttnn.copy_host_to_device_tensor(
+                        ttnn.from_torch(_lm_ids.to(torch.int32), layout=ttnn.ROW_MAJOR_LAYOUT, dtype=ttnn.uint32),
+                        _tr["tokens"],
+                    )
                 ttnn.execute_trace(_lm_obj.tt_device, _tr["tid"], cq_id=0, blocking=False)
                 _x_rm = _tr["x_rm"]
                 _C = int(_x_rm.shape[-1])
