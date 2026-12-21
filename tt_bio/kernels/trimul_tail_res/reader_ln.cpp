@@ -168,34 +168,54 @@ void kernel_main() {
     // channel block (32 tiles) at a time; compute re-tiles them into c_0. The unit's rows it * 32 + i sit St apart.
     constexpr uint32_t St = T2_RETILE, RS = St, BPU = 32 / Mb;
     constexpr uint32_t xin_cb = tt::CBIndex::c_15;
+#if defined(T2_PK_PIPE) && T2_PK_PIPE > 1
+    constexpr uint32_t PK_PIPE = T2_PK_PIPE;
+    static_assert(Kt % PK_PIPE == 0, "T2_PK_PIPE must divide Kt");
+#else
+    constexpr uint32_t PK_PIPE = 1;
+#endif
+#if defined(T2_PK_PREFETCH) && T2_PK_PREFETCH > 0
+    constexpr uint32_t PK_PREFETCH = T2_PK_PREFETCH;
+    static_assert(PK_PIPE == 1, "T2_PK_PREFETCH requires PK_PIPE == 1");
+    static_assert(PK_PREFETCH <= Kt, "T2_PK_PREFETCH exceeds Kt");
+#else
+    constexpr uint32_t PK_PREFETCH = 0;
+#endif
     const uint32_t txi = get_tile_size(xin_cb);
     (void)tb;
-    auto read_retile_block = [&](uint32_t u, uint32_t r_in_u, bool load_x) {
-        const uint32_t m = ((u / St) * 32 + r_in_u) * St + u % St;
-        if (load_x) {
-            const uint32_t bb = u / (St * St), blk = u % (St * St);
-            constexpr uint32_t StSt = St * St;
-            for (uint32_t ct = 0; ct < Kt; ++ct) {
-                cb_reserve_back(xin_cb, 32);
-                w = get_write_ptr(xin_cb);
+    constexpr uint32_t StSt = St * St;
+    auto read_x_blocks = [&](uint32_t u, uint32_t ct_start, uint32_t ct_end) {
+        const uint32_t bb = u / StSt, blk = u % StSt;
+        for (uint32_t ct0 = ct_start; ct0 < ct_end; ct0 += PK_PIPE) {
+            cb_reserve_back(xin_cb, 32 * PK_PIPE);
+            uint32_t wx = get_write_ptr(xin_cb);
+            for (uint32_t d = 0; d < PK_PIPE; ++d) {
+                const uint32_t ct = ct0 + d;
 #ifdef T2_ROT
                 uint32_t base_p = (bb * Kt * 32 + ct * 32) * StSt;
                 uint32_t slot = (blk + bb * Kt * 32 + ct * 32) % StSt;
-                for (uint32_t c = 0; c < (NOREAD ? 0 : 32); ++c, w += txi, base_p += StSt) {
-                    noc_async_read_page(base_p + slot, x, w);
+                for (uint32_t c = 0; c < (NOREAD ? 0 : 32); ++c, wx += txi, base_p += StSt) {
+                    noc_async_read_page(base_p + slot, x, wx);
                     if (++slot == StSt) slot = 0;
 #else
                 uint32_t page = (bb * Kt * 32 + ct * 32) * StSt + blk;
-                for (uint32_t c = 0; c < (NOREAD ? 0 : 32); ++c, w += txi, page += StSt) {
-                    noc_async_read_page(page, x, w);
+                for (uint32_t c = 0; c < (NOREAD ? 0 : 32); ++c, wx += txi, page += StSt) {
+                    noc_async_read_page(page, x, wx);
 #endif
 #if defined(T2_XPACE) && T2_XPACE > 0
                     if (((c + 1) % T2_XPACE) == 0 && (c + 1) < 32) noc_async_read_barrier();
 #endif
                 }
-                noc_async_read_barrier();
-                cb_push_back(xin_cb, 32);
             }
+            noc_async_read_barrier();
+            cb_push_back(xin_cb, 32 * PK_PIPE);
+        }
+    };
+    auto read_retile_block = [&](uint32_t u, uint32_t r_in_u, bool load_x, uint32_t ct_start,
+                                 uint32_t prefetch_u, bool do_prefetch) {
+        const uint32_t m = ((u / St) * 32 + r_in_u) * St + u % St;
+        if (load_x) {
+            read_x_blocks(u, ct_start, Kt);
         }
         cb_reserve_back(g_cb, Mb * gt);
         w = get_write_ptr(g_cb);
@@ -225,16 +245,22 @@ void kernel_main() {
 #ifndef T2_ZW
         cb_push_back(z_cb, Mb * Nt);
 #endif
+        if constexpr (PK_PREFETCH > 0) {
+            if (do_prefetch) read_x_blocks(prefetch_u, 0, PK_PREFETCH);
+        }
     };
     for (uint32_t b = 0; b < nblocks; ++b) {
-        read_retile_block(m0 + b / BPU, (b % BPU) * Mb, b % BPU == 0);
+        const uint32_t u = m0 + b / BPU;
+        const uint32_t ct_start = (PK_PREFETCH > 0 && b > 0) ? PK_PREFETCH : 0;
+        const bool do_prefetch = (b % BPU == BPU - 1) && (b + 1 < nblocks);
+        read_retile_block(u, (b % BPU) * Mb, b % BPU == 0, ct_start, u + 1, do_prefetch);
     }
 #ifdef T2_RETILE_TAIL
     const uint32_t tu = get_arg_val<uint32_t>(2 + T2MCAST);
     const uint32_t t_row0 = get_arg_val<uint32_t>(3 + T2MCAST);
     const uint32_t t_nb = get_arg_val<uint32_t>(4 + T2MCAST);
     for (uint32_t b = 0; b < t_nb; ++b) {
-        read_retile_block(tu, t_row0 + b * Mb, b == 0);
+        read_retile_block(tu, t_row0 + b * Mb, b == 0, 0, 0, false);
     }
 #endif
 #else
