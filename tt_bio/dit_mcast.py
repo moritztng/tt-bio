@@ -373,6 +373,7 @@ def qkvg_104(
     kb_acc: int = 24,
     ovlp_out: bool = True,
     m_blk: int | None = None,
+    sig_gate: bool = False,
     memory_config=None,
 ):
     """Zero-RTA fused `qkv + gate_proj` on 8x13=104 cores (11x10) or 8x16=128 cores (13x10).
@@ -450,7 +451,7 @@ def qkvg_104(
         STATS_QKVG[1] += 1
         return None
     key = (
-        gen, id(dev), gx, gy, m_chunks, m_blk, bool(ovlp_out),
+        gen, id(dev), gx, gy, m_chunks, m_blk, bool(ovlp_out), bool(sig_gate),
         x.memory_config().buffer_type, bq.memory_config().buffer_type,
         wq.memory_config().buffer_type, wg.memory_config().buffer_type,
         mc_out.buffer_type,
@@ -521,7 +522,7 @@ def qkvg_104(
 
         q_defs = ([("QKVG_M_CHUNKS", str(m_chunks))] if m_chunks > 1 else []) + (
             [("QKVG_M_BLK", str(m_blk))] if m_blk != m_chunks else []
-        )
+        ) + ([("QKVG_SIG_GATE", "1")] if sig_gate else [])
         k_r = ttnn.KernelDescriptor(
             kernel_source=K_QKVG_104_R, core_ranges=all_crs, compile_time_args=r_ct, defines=q_defs,
             common_runtime_args=[x.buffer_address(), bq.buffer_address()],

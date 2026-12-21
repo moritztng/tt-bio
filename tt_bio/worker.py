@@ -1322,7 +1322,7 @@ def openfold3_device_fold_many(model, hosts: list["OpenFold3HostInputs"], *,
     from tt_bio.envflags import env_flag
     from tt_bio.openfold3_host_prep import (
         DEVICE_REF_ATOM, ref_atom_embed, ref_atom_embed_device,
-        input_atom_transformer, prep_input_atom_encoder, exec_input_atom_encoder_many,
+        input_atom_transformer, prep_input_atom_encoder, prep_input_atom_encoder_raw, exec_input_atom_encoder_many,
         ref_atom_inputs)
     from tt_bio.openfold3_weights import _sub
     from tt_bio.tenstorrent import input_shapes, program_cache_for
@@ -1336,9 +1336,10 @@ def openfold3_device_fold_many(model, hosts: list["OpenFold3HostInputs"], *,
 
     rafe_sd = _sub(model.sd, "diffusion_module.atom_attn_enc.ref_atom_feature_embedder")
     use_dev_rafe = env_flag(DEVICE_REF_ATOM, False)
+    use_dev_apc = (not use_dev_rafe) and env_flag("TT_BIO_OF3_DEV_APC", False)
     pool = getattr(model, "_rafe_pool", None)
-    if pool is None:
-        pool = ThreadPoolExecutor(max_workers=min(4, max(1, B)), thread_name_prefix="of3-prep")
+    if pool is None or pool._max_workers < B:
+        pool = ThreadPoolExecutor(max_workers=max(1, B), thread_name_prefix="of3-prep")
         model._rafe_pool = pool
 
     def _dm_rafe_prep(h, pre):
@@ -1349,8 +1350,11 @@ def openfold3_device_fold_many(model, hosts: list["OpenFold3HostInputs"], *,
 
     def _cpu_prep(k, h):
         pre = ref_atom_inputs(h.features)
-        iae_p = prep_input_atom_encoder(model.sd, h.features, h.aux, precomputed=pre)
-        iae_p["plm"] = iae_p["plm"].to(_torch.bfloat16)
+        if use_dev_apc:
+            iae_p = prep_input_atom_encoder_raw(model.sd, h.features, h.aux, precomputed=pre)
+        else:
+            iae_p = prep_input_atom_encoder(model.sd, h.features, h.aux, precomputed=pre)
+            iae_p["plm"] = iae_p["plm"].to(_torch.bfloat16)
         if not use_dev_rafe:
             dm_prep_futs[k] = pool.submit(_dm_rafe_prep, h, pre)
         return iae_p

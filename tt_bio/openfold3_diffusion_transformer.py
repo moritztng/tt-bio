@@ -284,9 +284,13 @@ class _DiTBlock(Module):
             sig_cons = len(hoist) > 3 and bool(hoist[3])
             if not self._wormhole and self._act_dtype == ttnn.bfloat16 and _T.lever("adaln_at"):
                 from . import ln_split as _ln_split
+                _g1f = os.environ.get("TT_BIO_OF3_ADALN_G1_FAST") == "1"
+                _fsig = os.environ.get("TT_BIO_OF3_ADALN_FSIG") == "1"
+                _alofi = os.environ.get("TT_BIO_OF3_ADALN_LOFI") == "1"
                 out = _ln_split.adaln(
                     a, (hoist[0], z_off, C_A, None), (hoist[1], x_off, C_A, None),
-                    epsilon=1e-5, sig_w=sig_cons, memory_config=l1.get("memory_config"), fast=True)
+                    epsilon=1e-5, sig_w=sig_cons, memory_config=l1.get("memory_config"), fast=True,
+                    g1_fast=_g1f, fast_sig=_fsig, rfid_lofi=_alofi)
                 if out is not None:
                     return out
             an = ttnn.layer_norm(a, epsilon=1e-5, compute_kernel_config=self.compute_kernel_config, **l1)
@@ -321,7 +325,9 @@ class _DiTBlock(Module):
         lin = lambda *a, **k: self._lin(*a, **l1, **k)  # noqa: E731
         a_ln = self._fuse_adaln(a, s_hat, 0, hoist)
         bias = _cached(cache, (id(self), "pair_bias32"), lambda: self._fused_mask(z, mask_bias))
-        qkvg = (dit_mcast.qkvg_104(a_ln, self.qkv_w, self.qkv_b, self.w_g, lin_ckc, memory_config=out_mc)
+        _qkvg_sig = os.environ.get("TT_BIO_OF3_QKVG_SIG") == "1"
+        qkvg = (dit_mcast.qkvg_104(a_ln, self.qkv_w, self.qkv_b, self.w_g, lin_ckc,
+                                   sig_gate=_qkvg_sig, memory_config=out_mc)
                 if (not self._wormhole and _T.lever("dit_qkvg_104")) else None)
         if qkvg is not None:
             qkv, g = qkvg
@@ -350,7 +356,10 @@ class _DiTBlock(Module):
             if g is None:
                 g = lin(a_ln, self.w_g)
                 ttnn.deallocate(a_ln)
-            o2 = ttnn.multiply(o, g, input_tensor_b_activations=[ttnn.UnaryOpType.SIGMOID])
+            if qkvg is not None and _qkvg_sig:
+                o2 = ttnn.multiply(o, g)
+            else:
+                o2 = ttnn.multiply(o, g, input_tensor_b_activations=[ttnn.UnaryOpType.SIGMOID])
             ttnn.deallocate(g); ttnn.deallocate(o)
 
         use_gres96 = not self._wormhole and _T.lever("dit_gres_96")
