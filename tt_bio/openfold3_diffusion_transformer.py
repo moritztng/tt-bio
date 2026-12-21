@@ -247,6 +247,7 @@ class _DiTBlock(Module):
             math_fidelity=ttnn.MathFidelity.LoFi, math_approx_mode=getattr(c, "math_approx_mode", True),
             fp32_dest_acc_en=getattr(c, "fp32_dest_acc_en", True), packer_l1_acc=getattr(c, "packer_l1_acc", True))
         self._w_fc12_2p = None
+        self._w_fc12_8x8 = None
 
     def _w_ab_fc12(self):
         if self._w_fc12_2p is None:
@@ -261,6 +262,20 @@ class _DiTBlock(Module):
                 packed.to(torch.bfloat16) if dt != ttnn.float32 else packed,
                 layout=ttnn.TILE_LAYOUT, device=self.device, dtype=dt)
         return self._w_fc12_2p
+
+    def _w_ab_fc12_8x8(self):
+        if self._w_fc12_8x8 is None:
+            if _T.CAPTURING[0]:
+                return None
+            from . import dit_mcast
+            w_la = self._w["conditioned_transition.swiglu.linear_a.weight"].t().float()
+            w_lb = self._w["conditioned_transition.swiglu.linear_b.weight"].t().float()
+            dt = self.w_la.dtype
+            packed = dit_mcast.interleave_w2_8x8(w_la, w_lb)
+            self._w_fc12_8x8 = ttnn.from_torch(
+                packed.to(torch.bfloat16) if dt != ttnn.float32 else packed,
+                layout=ttnn.TILE_LAYOUT, device=self.device, dtype=dt)
+        return self._w_fc12_8x8
 
     def _lin_ckc(self):
         if self._act_dtype == ttnn.bfloat16:
@@ -282,11 +297,11 @@ class _DiTBlock(Module):
             else:
                 x_off = z_off = (2 * self.idx + i) * C_A
             sig_cons = len(hoist) > 3 and bool(hoist[3])
-            if not self._wormhole and self._act_dtype == ttnn.bfloat16 and _T.lever("adaln_at"):
+            if self._act_dtype == ttnn.bfloat16 and _T.lever("adaln_at"):
                 from . import ln_split as _ln_split
                 _g1f = os.environ.get("TT_BIO_OF3_ADALN_G1_FAST") == "1"
-                _fsig = os.environ.get("TT_BIO_OF3_ADALN_FSIG") == "1"
-                _alofi = os.environ.get("TT_BIO_OF3_ADALN_LOFI") == "1"
+                _fsig = (os.environ.get("TT_BIO_OF3_ADALN_FSIG") == "1") or (sig_cons and _T.lever("ef2_adaln_fsig"))
+                _alofi = (not self._wormhole) and (os.environ.get("TT_BIO_OF3_ADALN_LOFI") == "1")
                 out = _ln_split.adaln(
                     a, (hoist[0], z_off, C_A, None), (hoist[1], x_off, C_A, None),
                     epsilon=1e-5, sig_w=sig_cons, memory_config=l1.get("memory_config"), fast=True,
@@ -325,10 +340,15 @@ class _DiTBlock(Module):
         lin = lambda *a, **k: self._lin(*a, **l1, **k)  # noqa: E731
         a_ln = self._fuse_adaln(a, s_hat, 0, hoist)
         bias = _cached(cache, (id(self), "pair_bias32"), lambda: self._fused_mask(z, mask_bias))
-        _qkvg_sig = os.environ.get("TT_BIO_OF3_QKVG_SIG") == "1"
-        qkvg = (dit_mcast.qkvg_104(a_ln, self.qkv_w, self.qkv_b, self.w_g, lin_ckc,
-                                   sig_gate=_qkvg_sig, memory_config=out_mc)
-                if (not self._wormhole and _T.lever("dit_qkvg_104")) else None)
+        _qkvg_sig = (os.environ.get("TT_BIO_OF3_QKVG_SIG") == "1") or _T.lever("dit_qkvg_sig")
+        if not self._wormhole and _T.lever("dit_qkvg_104"):
+            qkvg = dit_mcast.qkvg_104(a_ln, self.qkv_w, self.qkv_b, self.w_g, lin_ckc,
+                                      sig_gate=_qkvg_sig, memory_config=out_mc)
+        elif self._wormhole and _T.lever("dit_qkvg_64"):
+            qkvg = dit_mcast.qkvg_8x8(a_ln, self.qkv_w, self.qkv_b, self.w_g, lin_ckc,
+                                      sig_gate=_qkvg_sig, memory_config=out_mc)
+        else:
+            qkvg = None
         if qkvg is not None:
             qkv, g = qkvg
             ttnn.deallocate(a_ln)
@@ -363,13 +383,15 @@ class _DiTBlock(Module):
             ttnn.deallocate(g); ttnn.deallocate(o)
 
         use_gres96 = not self._wormhole and _T.lever("dit_gres_96")
+        use_gres64 = self._wormhole and _T.lever("dit_gres_64")
         sig_cons = bool(hoist) and len(hoist) > 3 and bool(hoist[3])
         idx_rel = (self.idx - hoist[4][0]) if (hoist and len(hoist) > 4) else (getattr(self, "idx", 0) if hoist else 0)
         a2 = None
-        if use_gres96:
+        if use_gres96 or use_gres64:
             og_win = (hoist[2], 2 * idx_rel * C_A, C_A, None) if hoist else None
             og_tmp = None if og_win is not None else lin(s, self.w_ada_out, bias=self.b_ada_out, activation="sigmoid")
-            a2 = dit_mcast.matmul_gate_add_8x12v3(
+            _gres_fn = dit_mcast.matmul_gate_add_8x12v3 if use_gres96 else dit_mcast.matmul_gate_add_8x8
+            a2 = _gres_fn(
                 o2, self.w_o, og_win if og_win is not None else og_tmp, a, lin_ckc,
                 memory_config=out_mc, sig_gate=sig_cons, sig_bf16=sig_cons)
             if og_tmp is not None:
@@ -406,15 +428,32 @@ class _DiTBlock(Module):
                 if a2 is not None:
                     ttnn.deallocate(a_t)
                     return a2
+        if self._wormhole and tok_ones and _T.lever("dit_fc12g_b2a_64"):
+            w2 = self._w_ab_fc12_8x8()
+            if w2 is not None:
+                lg_win = (hoist[2], (2 * idx_rel + 1) * C_A, C_A, None) if hoist else None
+                lg_tmp = None if lg_win is not None else lin(s, self.w_lg, bias=self.b_lg, activation="sigmoid")
+                a2 = dit_mcast.fc12g_b2a_w2_8x8(
+                    a_t, w2, self.w_lout, lg_win if lg_win is not None else lg_tmp, a, lin_ckc,
+                    memory_config=out_mc,
+                    exact_partials=not _T.lever("dit_fc12g_f32"),
+                    mul_fpu=_T.lever("dit_fc12g_fpu"),
+                    sig_gate=sig_cons, sig_bf16=sig_cons)
+                if lg_tmp is not None:
+                    ttnn.deallocate(lg_tmp)
+                if a2 is not None:
+                    ttnn.deallocate(a_t)
+                    return a2
         b1 = lin(a_t, self.w_la, activation="silu")
         b2 = lin(a_t, self.w_lb)
         ttnn.deallocate(a_t)
         bb = ttnn.multiply(b1, b2)
         ttnn.deallocate(b1); ttnn.deallocate(b2)
-        if use_gres96 and tok_ones:
+        if (use_gres96 or use_gres64) and tok_ones:
             lg_win = (hoist[2], (2 * idx_rel + 1) * C_A, C_A, None) if hoist else None
             lg_tmp = None if lg_win is not None else lin(s, self.w_lg, bias=self.b_lg, activation="sigmoid")
-            a2 = dit_mcast.matmul_gate_add_8x12v3(
+            _gres_fn = dit_mcast.matmul_gate_add_8x12v3 if use_gres96 else dit_mcast.matmul_gate_add_8x8
+            a2 = _gres_fn(
                 bb, self.w_lout, lg_win if lg_win is not None else lg_tmp, a, lin_ckc,
                 memory_config=out_mc, sig_gate=sig_cons, sig_bf16=sig_cons)
             if lg_tmp is not None:
@@ -831,8 +870,14 @@ class OF3DiffusionTransformer(Module):
             sc_w, sc_b, sb_w, g_w, g_b = self.hoist
             lin = self._wide_lin
             blk = self.blocks[0]
-            sig_cons = (not blk._wormhole and _T.lever("dit_sig_cons")
-                        and _T.lever("dit_gres_96") and _T.lever("dit_fc12g_b2a_96"))
+            sig_cons = (
+                _T.lever("dit_sig_cons")
+                and (
+                    (_T.lever("dit_gres_64") and _T.lever("dit_fc12g_b2a_64"))
+                    if blk._wormhole
+                    else (_T.lever("dit_gres_96") and _T.lever("dit_fc12g_b2a_96"))
+                )
+            )
             b8_adaln = (not blk._wormhole and _T.lever("adaln_at")
                         and os.environ.get("TT_BIO_OF3_ADALN_B8OUT") == "1")
             b8_dt = ttnn.bfloat8_b if b8_adaln else None

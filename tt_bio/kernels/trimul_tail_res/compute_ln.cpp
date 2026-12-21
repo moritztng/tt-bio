@@ -906,7 +906,18 @@ void kernel_main() {
 
     auto run_block = [&](bool do_retile, uint32_t row0, uint32_t nrows) {
 #ifdef T2_RETILE
-        if (do_retile) retile_unit(row0, nrows);
+        if (do_retile) {
+            if constexpr (ABL & 128) {
+                for (uint32_t ct = 0; ct < Kt; ++ct) {
+                    cb_wait_front(cb_in, 32);
+                    cb_pop_front(cb_in, 32);
+                }
+                cb_reserve_back(cb_x, 32 * Kt);
+                cb_push_back(cb_x, 32 * Kt);
+            } else {
+                retile_unit(row0, nrows);
+            }
+        }
 #endif
         // 1. LayerNorm prologue, row tile by row tile (FOLD: rstd only; T2_LN_BATCH: stage-major over Mb rows).
         constexpr uint32_t cb_a = FOLD ? cb_x : cb_ln;

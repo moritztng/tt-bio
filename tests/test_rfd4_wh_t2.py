@@ -149,11 +149,11 @@ def test_compute_and_reader_kernel_invariants():
     reader = (ROOT / "tt_bio/kernels/trimul_tail_res/reader_ln.cpp").read_text()
 
     # T2_PSIG packer SFPU re-init stays right after retile_unit.
-    idx_retile = compute.index("ALWI void retile_unit()")
+    idx_retile = compute.index("ALWI void retile_unit(uint32_t row0 = 0, uint32_t nrows = 32)")
     idx_end = compute.index("ALWI void layer_norm_row()")
     assert "llk_math_eltwise_unary_sfpu_silu_init<true>()" in compute[idx_retile:idx_end]
     assert "T2_RETILE_BATCH" in compute[idx_retile:idx_end]
-    assert "llk_unpack_tilize(cb_rm, (i0 + k) * 32, 1)" in compute[idx_retile:idx_end]
+    assert "llk_unpack_tilize(cb_rm, (row0 + i0 + k) * 32, 1)" in compute[idx_retile:idx_end]
     assert "tilize_block(cb_rm, 32" not in compute[idx_retile:idx_end]
 
     # T2_LN_NO_GB defines LN_NO_GB before ln_prologue.hpp and preserves gm_args/bt_args/wg_args slots.

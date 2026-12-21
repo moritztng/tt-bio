@@ -727,7 +727,7 @@ class OF3SampleDiffusion:
         mean_stacked = torch.stack(mean_parts, dim=0)  # [B, n_token, NP]
 
         # B2: optional exact block-sparse atom->token aggregation (dit_sparse_a2t)
-        use_sparse = (not _T.is_wormhole() and act == ttnn.bfloat16 and _T.lever("dit_sparse_a2t"))
+        use_sparse = (act == ttnn.bfloat16 and _T.lever("dit_sparse_a2t"))
         sp_buf_host = None
         sp_kspan = 0
         mean_upload = mean_stacked
