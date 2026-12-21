@@ -1154,8 +1154,10 @@ void kernel_main() {
                     cb_reserve_back(cb_zb, 4);
 #endif
                     tile_regs_wait();
+                    PRECFG(cb_out);
                     pack_tile_block(0, cb_out, 4);
 #if HM
+                    PRECFG(cb_zb);
                     pack_tile_block(0, cb_zb, 4);
 #endif
                     tile_regs_release();
@@ -1202,11 +1204,13 @@ void kernel_main() {
                         }
                         tile_regs_commit();
                         tile_regs_wait();
+                        PRECFG(cb_out);
                         pack_tile<true>(0, cb_out, r0 + c0);
                         pack_tile<true>(1, cb_out, r0 + c0 + 1);
                         pack_tile<true>(2, cb_out, r1 + c0);
                         pack_tile<true>(3, cb_out, r1 + c0 + 1);
 #if HM
+                        PRECFG(cb_zb);
                         pack_tile<true>(0, cb_zb, r0 + c0);
                         pack_tile<true>(1, cb_zb, r0 + c0 + 1);
                         pack_tile<true>(2, cb_zb, r1 + c0);
@@ -1247,8 +1251,10 @@ void kernel_main() {
                         cb_reserve_back(cb_zb, 4);
 #endif
                         tile_regs_wait();
+                        PRECFG(cb_out);
                         pack_tile_block(0, cb_out, 4);
 #if HM
+                        PRECFG(cb_zb);
                         pack_tile_block(0, cb_zb, 4);
 #endif
                         tile_regs_release();
