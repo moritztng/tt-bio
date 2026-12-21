@@ -23,6 +23,15 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
   ([details](docs/tuning-flags.md#tt_bio_levers)).
 
 ### Changed
+- **Promote Blackhole `trimul_t1_v3` into RFD4 Blackhole defaults** (`BH_T1_V3_LEVERS`: `trimul_t1_v3` in
+  `BH_NORMAL_LEVERS` / `BH_FAST_LEVERS`, `69 -> 70`; stays in `UNGRADED_LEVERS` and `TRAIN_DROPS`, off
+  `WH_*` `66/66`, `NORMAL_LEVERS`, and `FAST_LEVERS`; disable with `TT_BIO_LEVERS=-trimul_t1_v3`). Enables
+  `r4q2c2` (`ln_rfid=4, ln_qfid=2, ln_cfid=2`) plus `or_wr_mode=2, or_zo_op=1` on top of
+  `trimul_t1_lut2z_c4`. Clean confirm on `qb2:0` (`p300c-dev`, `AICLK 1218..1268 MHz`): `512 b4` ABBA
+  (`n=3/3`) `46.314 -> 45.554 s` raw (`+1.64%`), `41.935 -> 41.325 s @1350` (`+1.45%`, digests
+  `37b84e9ee049` / `ef44736ffd59`); `128 b128` (`2e01a8c10943`), `256 b32` (`daed23b9b29f`), and `352 b4`
+  normal vs `--fast` bit-identical (`e7e83767f218`) pass with `394/394` generated CIFs finite.
+  ([details](docs/tuning-flags.md#tt_bio_levers)).
 - **Promote shape-scoped Blackhole `trimul_t2pk` v2 levers into RFD4 Blackhole defaults**
   (`BH_T2_V2_LEVERS`: `t2_pk_all`, `t2_pk_in2`, `t2_z8_fpu` in `BH_NORMAL_LEVERS` / `BH_FAST_LEVERS`,
   `66 -> 69`; stays in `UNGRADED_LEVERS` and `TRAIN_DROPS`, off `WH_*` `66/66`, `NORMAL_LEVERS`, and
