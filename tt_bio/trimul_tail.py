@@ -1123,7 +1123,8 @@ def _t2_pace(kt, nt, x, g, moved, psig=0):
             aw if T2_WPACE is None else int(T2_WPACE))
 
 
-def _t2_ln_batch_on(kt, nt, Mb, gate, fold, moved, extra, stats, room, psig=0, batch=1, check_room=True):
+def _t2_ln_batch_on(kt, nt, Mb, gate, fold, moved, extra, stats, room, psig=0, batch=1, check_room=True,
+                    retile=None):
     """Whether plain T2 uses stage-major batched LayerNorm across Mb rows (4-tile DST acquires, bit-exact)."""
     if gate or fold or moved is not None or extra or stats is not None:
         return False
@@ -1137,8 +1138,15 @@ def _t2_ln_batch_on(kt, nt, Mb, gate, fold, moved, extra, stats, room, psig=0, b
     if is_wormhole():
         if (kt, nt) != (8, 12) or (batch < 2 and not (T2_LN_FUSED is not False and _lever("trimul_ln_fused"))):
             return False
-    elif kt > 4 and not ((kt, nt) == (8, 12) and _lever("trimul_ln_fused")):
-        return False
+    else:
+        if kt > 4 and not ((kt, nt) == (8, 12) and _lever("trimul_ln_fused")):
+            return False
+        # On Blackhole trimul_t2pk with the BH_T2_LEVERS stack, ln_batch=True regresses on smaller
+        # tile grids (256x32 retile=8: +1.82%, 128x128 retile=4: +6.71%) while ln_batch=False wins
+        # on both (-6.81% / -6.25%); at 512x4 (retile=16), ln_batch=True wins (-6.06% / -5.69%).
+        if (retile is not None and retile <= 8 and (kt, nt) == (8, 12)
+                and (_lever("t2_ln_nogb") or _lever("t2_pk_mb4") or _lever("t2_rt_alias"))):
+            return False
     if not check_room:
         return True
     extra_tiles = (6 + 4 * kt) * (Mb - 1) + ((2 if psig == 1 else 1) * Mb * nt if psig else 0)
@@ -1825,7 +1833,7 @@ def fused_tail_ln(x, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None, mov
         # does not silently fall back to ln_batch=False.
         exact_pk_room = bool(no_gb or rt_alias or drop_var)
         ln_batch = _t2_ln_batch_on(kt, nt, block[0], wg is not None, fold, moved, 0, stats, pk_limit,
-                                   psig=psig, batch=batch, check_room=not exact_pk_room)
+                                   psig=psig, batch=batch, check_room=not exact_pk_room, retile=retile)
         ln_fused_cand = _t2_ln_fused(ln_batch, retile, wg is not None, fold, moved, 0, stats)
         if no_gb:
             ln_fused_cand &= ~2

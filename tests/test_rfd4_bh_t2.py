@@ -11,7 +11,9 @@ BH_BANK = 1_461_760
 PK_LIMIT = int(0.91 * BH_BANK)  # 1,330,201 B
 
 
-def test_bh_t2_levers_opt_in_and_isolated():
+def test_bh_t2_levers_promoted_and_isolated():
+    expected_bh_t2 = frozenset({"t2_ln_nogb", "t2_pk_mb4", "t2_rt_alias", "t2_pk_in1"})
+    assert R.BH_T2_LEVERS == expected_bh_t2
     for name in ("t2_ln_nogb", "t2_retile_batch", "t2_sbw4", "t2_lofi", "t2_pk_mb4", "t2_rt_alias", "t2_pk_in1"):
         assert name in T.LEVERS
         assert name in T.UNGRADED_LEVERS
@@ -20,6 +22,10 @@ def test_bh_t2_levers_opt_in_and_isolated():
         assert name not in T.FAST_LEVERS
         assert name not in R.NORMAL_LEVERS
         assert name not in R.FAST_LEVERS
+    for name in expected_bh_t2:
+        assert name in R.BH_NORMAL_LEVERS
+        assert name in R.BH_FAST_LEVERS
+    for name in ("t2_retile_batch", "t2_sbw4", "t2_lofi"):
         assert name not in R.BH_NORMAL_LEVERS
         assert name not in R.BH_FAST_LEVERS
     for name in ("t2_lofi", "t2_pk_mb4", "t2_rt_alias", "t2_pk_in1"):
@@ -66,8 +72,22 @@ def test_bh_t2_rt_alias_kernel_invariants():
 def test_bh_t2_ln_batch_on_skip_room(monkeypatch):
     monkeypatch.setattr(TT, "T2_LN_BATCH", None)
     monkeypatch.setattr(TT, "T2_LN_FUSED", None)
+    monkeypatch.setattr(T, "is_wormhole", lambda: False)
     with T.lever_scope(R.BH_NORMAL_LEVERS):
         # Conservative bf16 non-retile estimate refuses Mb=4 at BH bank size.
         assert TT._t2_ln_batch_on(8, 12, 4, False, False, None, 0, None, PK_LIMIT, psig=2, batch=4, check_room=True) is False
         # Skipping that estimate lets exact _t2pk_cb_bytes decide (m4_pk1_lnb1_nogb_rt_alias fits).
         assert TT._t2_ln_batch_on(8, 12, 4, False, False, None, 0, None, PK_LIMIT, psig=2, batch=4, check_room=False) is True
+        # Shape-scoped ln_batch for BH trimul_t2pk: OFF on retile<=8 (256x32, 128x128), ON on 352x4/512x4.
+        assert TT._t2_ln_batch_on(8, 12, 4, False, False, None, 0, None, PK_LIMIT, psig=2, batch=128, check_room=False, retile=4) is False
+        assert TT._t2_ln_batch_on(8, 12, 4, False, False, None, 0, None, PK_LIMIT, psig=2, batch=32, check_room=False, retile=8) is False
+        assert TT._t2_ln_batch_on(8, 12, 4, False, False, None, 0, None, PK_LIMIT, psig=2, batch=4, check_room=False, retile=11) is True
+        assert TT._t2_ln_batch_on(8, 12, 4, False, False, None, 0, None, PK_LIMIT, psig=2, batch=4, check_room=False, retile=16) is True
+        # Explicit bench knob overrides shape scoping.
+        monkeypatch.setattr(TT, "T2_LN_BATCH", True)
+        assert TT._t2_ln_batch_on(8, 12, 4, False, False, None, 0, None, PK_LIMIT, psig=2, batch=32, check_room=False, retile=8) is True
+        monkeypatch.setattr(TT, "T2_LN_BATCH", None)
+    # Without BH_T2_LEVERS (ABBA base arm), retile<=8 keeps prior ln_batch=True behavior.
+    with T.lever_scope(R.BH_NORMAL_LEVERS - R.BH_T2_LEVERS):
+        assert TT._t2_ln_batch_on(8, 12, 2, False, False, None, 0, None, PK_LIMIT, psig=2, batch=32, check_room=False, retile=8) is True
+        assert TT._t2_ln_batch_on(8, 12, 2, False, False, None, 0, None, PK_LIMIT, psig=2, batch=128, check_room=False, retile=4) is True
