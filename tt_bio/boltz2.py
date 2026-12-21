@@ -551,6 +551,9 @@ _B2_BH_FAST_KNOBS = (
     ("pair_ln", "R_PACE", 0),
     ("pair_swiglu_ws", "WS_LN_BLK", 4),
     ("pair_swiglu_ws", "WS_LN_FAST", True),
+    ("tenstorrent", "DIT_LOFI_CLASSES", frozenset({
+        "AdaLN", "DiffusionTransformerLayer", "ConditionedTransitionBlock",
+    })),
 )
 
 
