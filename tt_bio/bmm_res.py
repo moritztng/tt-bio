@@ -387,8 +387,11 @@ def _build_res_a(a, b, out, C, mt, kt, nt, ta, tb, fidelity, max_cores, abl=0, r
            + list(ttnn.TensorAccessorArgs(a).get_compile_time_args()))
     path = ttnn.KernelDescriptor.SourceType.FILE_PATH
     r_defs = [("BRES_NO_B", "1")] * bool(abl & 8)
+    import os as _os
+    w_trid = _os.environ.get("BR_W_TRID") == "1" and out_depth >= 2
     w_defs = ([("BRES_NO_WRITE", "1")] * bool(abl & 2) + [("BRES_NO_A", "1")] * bool(abl & 4)
-              + [("BRES_ROT", "1")] * bool(rot) + [("BRES_L1_ROT", "1")] * bool(l1_rot))
+              + [("BRES_ROT", "1")] * bool(rot) + [("BRES_L1_ROT", "1")] * bool(l1_rot)
+              + ([("BRES_W_TRID", "1"), ("BRES_W_TRID_OD", str(out_depth))] if w_trid else []))
     reader = ttnn.KernelDescriptor(kernel_source=str(KERNEL_DIR / "reader_ra.cpp"), source_type=path, core_ranges=grid,
                                    compile_time_args=rct, runtime_args=rd, common_runtime_args=[0],
                                    defines=r_defs, config=ttnn.ReaderConfigDescriptor())

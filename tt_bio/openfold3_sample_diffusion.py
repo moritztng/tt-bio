@@ -849,7 +849,8 @@ class OF3SampleDiffusion:
             ttnn.copy_host_to_device_tensor(host(mrow_np), bufs["mrow_dev"])
             ttnn.copy_host_to_device_tensor(host(xl0), bufs["xl_buf"])
             ttnn.copy_host_to_device_tensor(idx_host_tt, bufs["idx_B"])
-            ttnn.copy_host_to_device_tensor(host(mean_stacked, act), bufs["mean_B"])
+            if bufs["mean_B"] is not None:
+                ttnn.copy_host_to_device_tensor(host(mean_stacked, act), bufs["mean_B"])
             if sp_buf_host is not None:
                 ttnn.copy_host_to_device_tensor(sp_buf_host, bufs["sp_starts_B"])
             # Copy per-call device tensors into static buffers (pure DRAM->DRAM, zero malloc)
@@ -923,7 +924,9 @@ class OF3SampleDiffusion:
                     old_k = next(iter(p_cache))
                     _free_many_entry(dev, p_cache.pop(old_k), release_dev=True)
             idx_B_d = ttnn.to_device(idx_host_tt, dev)
-            mean_B_d = _T.upload(mean_stacked, act, dev)
+            _skip_dense_mean = (os.environ.get("TT_BIO_OF3_SKIP_DENSE_MEAN") == "1"
+                                and sp_buf_host is not None and sp_kspan > 0)
+            mean_B_d = None if _skip_dense_mean else _T.upload(mean_stacked, act, dev)
             sp_starts_d = ttnn.to_device(sp_buf_host, dev) if sp_buf_host is not None else None
             m_dev_d = ttnn.to_device(host(m_np), dev)
             mrow_dev_d = ttnn.to_device(host(mrow_np), dev)
