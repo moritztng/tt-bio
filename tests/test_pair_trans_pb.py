@@ -85,3 +85,35 @@ def test_levers_registered_wh_untouched():
         assert name not in T.FAST_LEVERS
         assert name not in B.WH_LEVERS_NORMAL
         assert name not in B.WH_LEVERS_FAST
+
+
+def test_cb_bytes_c256_bfp8_within_blackhole_l1():
+    for ln1p in (1, 2):
+        b = PTPB._cb_bytes(
+            8, 32, 8, ttnn.bfloat8_b,
+            PTPB.C256_B8_CFG["cmp_batch"], PTPB.C256_B8_CFG["j_chunk"], 0,
+            PTPB.C256_B8_CFG["rb"], PTPB.C256_B8_CFG["wb"],
+            PTPB.C256_B8_CFG["b_mode"], PTPB.C256_B8_CFG["fc3_sep"],
+            ln1p, PTPB.C256_B8_CFG["sq_bf16"], PTPB.C256_B8_CFG["all_bf16"],
+            0, True, zdtype=ttnn.bfloat8_b, act8=PTPB.C256_B8_CFG["act8"],
+            inter_bf16=PTPB.C256_B8_CFG["inter_bf16"],
+        )
+        assert b < 1_450_000, f"ln1p={ln1p} cb_bytes={b}"
+
+
+def test_t1_gath_wr_scoped_not_global():
+    from tt_bio import esmfold2_runtime as ER, trimul_tail as TT
+
+    gwr = dict(ER._BH_KNOBS) if False else next(v for m, a, v in ER._BH_KNOBS if (m, a) == ("trimul_tail", "T1_GATH_WR"))
+    assert isinstance(gwr, dict), "T1_GATH_WR must be scoped dict in _BH_KNOBS, never global 2"
+    assert TT._t1_knob(gwr, (8, 16, 8), 0) == 2
+    assert TT._t1_knob(gwr, (12, 24, 12), 0) == 0
+    assert TT._t1_knob(gwr, (16, 32, 16), 0) == 0
+
+
+def test_bh_knobs_t1_ln_fused_explicit_3_and_c256_rpace2():
+    from tt_bio import esmfold2_runtime as ER
+
+    lnf = next(v for m, a, v in ER._BH_KNOBS if (m, a) == ("trimul_tail", "T1_LN_FUSED"))
+    assert lnf == 3, "T1_LN_FUSED must be explicit 3 in _BH_KNOBS (None gates out B==1)"
+    assert PTPB.C256_B8_CFG["r_pace"] == 2
