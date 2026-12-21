@@ -25747,6 +25747,7 @@ class TrunkModule(TorchWrapper):
     PF_TRACE = False
     Z_ADD_INPLACE = False
     PF_TRACE_FAST = False
+    PF_TRACE_NOCLONE = False
     RES_A_TUNING = None
     """Device-resident Boltz2 trunk (recycling) loop.
 
@@ -25999,12 +26000,14 @@ class TrunkModule(TorchWrapper):
         ttnn.deallocate(z_rec)
         return z_out
 
-    def _iteration(self, s, z, st, cyc=0):
+    def _iteration(self, s, z, st, cyc=0, allow_noclone=False):
         """Run one recycling iteration fully on device; returns (s, z)."""
         # s = s_init + s_recycle(s_norm(s)); z = z_init + z_recycle(z_norm(z))
         s_rec, z_rec = self.recycle(s, z, st["s_init_tt"], st["z_init_tt"])
-        ttnn.deallocate(s)
-        if z is not None:
+        borrowed = self.__dict__.pop("_pf_borrowed", None)
+        if borrowed is None or s is not borrowed[0]:
+            ttnn.deallocate(s)
+        if z is not None and (borrowed is None or z is not borrowed[1]):
             ttnn.deallocate(z)
 
         # token distances (BoltzGen only, before templates, mirrors host):
@@ -26046,12 +26049,13 @@ class TrunkModule(TorchWrapper):
         pf_trace = (bool(self.PF_TRACE or os.environ.get("TT_BIO_PF_TRACE", "0") == "1")
                     and trace_region_size() > 0 and not is_wormhole())
         if pf_trace:
-            s, z = self._pairformer_traced(s_rec, z, st["pf_mask_tt"], st["pf_attn_tt"], same_masks=(cyc > 0))
+            s, z = self._pairformer_traced(s_rec, z, st["pf_mask_tt"], st["pf_attn_tt"],
+                                           same_masks=(cyc > 0), allow_noclone=allow_noclone)
         else:
             s, z = self.pairformer(s_rec, z, st["pf_mask_tt"], st["pf_attn_tt"], st["pf_attn_tt"])
         return s, z
 
-    def _pairformer_traced(self, s, z, pair_mask, attn_mask, same_masks=False):
+    def _pairformer_traced(self, s, z, pair_mask, attn_mask, same_masks=False, allow_noclone=False):
         dev = s.device()
         gen = device_generation()
         key = (gen, tuple(s.shape), s.dtype, tuple(z.shape), z.dtype,
@@ -26074,6 +26078,9 @@ class TrunkModule(TorchWrapper):
             ttnn.deallocate(s)
             ttnn.deallocate(z)
             s_out, z_out = tr["out"]
+            if self.PF_TRACE_NOCLONE and allow_noclone:
+                self._pf_borrowed = (s_out, z_out)
+                return s_out, z_out
             return ttnn.clone(s_out), ttnn.clone(z_out)
         warm = self.__dict__.setdefault("_pf_trace_warm", {})
         warm[key] = warm.get(key, 0) + 1
@@ -26136,17 +26143,21 @@ class TrunkModule(TorchWrapper):
         # fallback loop in Boltz2.forward — the resident loop runs entirely on
         # device, so without this the bar sits at "Trunk 0/N" then jumps to the
         # final iteration when the loop returns.
+        self.__dict__.pop("_pf_borrowed", None)
         for _cyc in range(recycling_steps + 1):
             if progress_fn:
                 progress_fn("trunk", step=_cyc, total=recycling_steps + 1)
-            s, z = self._iteration(s, z, st, cyc=_cyc)
+            _allow_nc = (_cyc < recycling_steps) or (not keep_device_z)
+            s, z = self._iteration(s, z, st, cyc=_cyc, allow_noclone=_allow_nc)
 
+        borrowed = self.__dict__.pop("_pf_borrowed", None)
         s_out = self._to_torch(s)[:, :seq_len, :]
         z_out = self._to_torch(z)[:, :seq_len, :seq_len, :] if download_z else None
-        ttnn.deallocate(s)
+        if borrowed is None or s is not borrowed[0]:
+            ttnn.deallocate(s)
         if keep_device_z:
             self._device_z = (z, st["seq_pad"])
-        else:
+        elif borrowed is None or z is not borrowed[1]:
             ttnn.deallocate(z)
         return s_out, z_out
 
