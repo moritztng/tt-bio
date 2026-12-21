@@ -395,15 +395,15 @@ def test_protenix_wormhole_fast_set_drops_t1_c256():
 
 
 def test_opendde_fast_set_names_only_known_levers():
-    from tt_bio.opendde import BH_DIT, BH_FAST_BXF2X, BH_FAST_DIT17, BH_FAST_LEVERS, BH_FAST_NK, BH_TRUNK, BH_X8_F, FAST_LEVERS, WH_DIT, WH_FAST_LEVERS, WH_FAST_S2, WH_PVD_F, WH_X8
+    from tt_bio.opendde import BH_DIT, BH_FAST_BXF2X, BH_FAST_DIT17, BH_FAST_LEVERS, BH_FAST_NK, BH_TRUNK, BH_X8_F, FAST_LEVERS, WH_DIT, WH_FAST_G11, WH_FAST_LEVERS, WH_FAST_S2, WH_PVD_F, WH_X8
     from tt_bio.protenix import WS_CHAIN, WS_FAST
 
     assert FAST_LEVERS <= set(T.LEVERS) and {"trimul_b8in", "trimul_t2w"} | WS_CHAIN <= FAST_LEVERS and "dit_b8" not in FAST_LEVERS
-    assert WH_FAST_LEVERS - FAST_LEVERS == {"trimul_t1_c384", "triatt_ln", "apb_ln", "triatt_k1", "ws_resid2", "trimul_t1w8", "dit_bpad", "inproj_split", "trimul_t1_dram", "pz_device", "dit_mod16", "triatt_q10", "trunk_hifi2", "bres_ta_hifi3",
-                                                "triatt_ln_b8", "triatt_ln_b8g", "ws_psilu", "trimul_t1_psig"} | WH_DIT | WH_X8 | WH_FAST_S2 | WH_PVD_F
+    assert WH_FAST_LEVERS - FAST_LEVERS == {"trimul_t1_c384", "trimul_t1_c512", "triatt_ln", "apb_ln", "triatt_k1", "ws_resid2", "trimul_t1w8", "dit_bpad", "inproj_split", "trimul_t1_dram", "pz_device", "dit_mod16", "triatt_q10", "trunk_hifi2", "bres_ta_hifi3",
+                                                "triatt_ln_b8", "triatt_ln_b8g", "ws_psilu", "trimul_t1_psig"} | WH_DIT | WH_X8 | WH_FAST_S2 | WH_PVD_F | WH_FAST_G11
     assert WH_DIT < BH_DIT
     assert WH_X8 == {"trimul_x8", "pair_x8t"} <= set(T.LEVERS)
-    assert BH_FAST_LEVERS == (((WH_FAST_LEVERS - WH_X8 - WH_FAST_S2 - WH_PVD_F) | WS_FAST | {"ws_lofi", "trimul_bres_bh", "trimul_t1_c512", "trimul_t1_wstream"}
+    assert BH_FAST_LEVERS == (((WH_FAST_LEVERS - WH_X8 - WH_FAST_S2 - WH_PVD_F - WH_FAST_G11) | WS_FAST | {"ws_lofi", "trimul_bres_bh", "trimul_t1_c512", "trimul_t1_wstream"}
                                | BH_DIT | BH_TRUNK | BH_X8_F | BH_FAST_NK | BH_FAST_DIT17 | BH_FAST_BXF2X)
                               - {"ws_chain", "ws_ln", "triatt_ln_b8", "triatt_ln_b8g"})
     assert BH_FAST_LEVERS <= set(T.LEVERS) | T.UNGRADED_LEVERS

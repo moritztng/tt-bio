@@ -37,7 +37,7 @@ def test_mol1_set_only_at_448(wh, fast, monkeypatch):
         assert not other & {"trimul_t1_c320", "trimul_t1_c448", "opm_prologue", "opm_fused_chunked", "opm_fused"}
     assert P.MOL1_BH | P.MOL1_BH_L3 | P.MOL1_WH | P.MOL1_BH_FAST | P.MOL1_WH_FAST <= set(T.LEVERS)
     assert "opm_fused" not in got         # Boltz-2's resident opm_fused stays off Protenix / Mol-1
-    if not wh:
+    if not wh or fast:
         assert {"opm_prologue", "opm_fused_chunked", "relp_gather"} <= got
     else:
         assert not got & {"opm_prologue", "opm_fused_chunked", "relp_gather"}

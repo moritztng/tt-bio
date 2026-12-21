@@ -598,7 +598,25 @@ MOL1_WH = MOL1_T1 | DIT_MM_WH | TRIATT_Q10_WH | X8_WH | BRES_NORMAL | T1_PSIG | 
 # Protenix-v2 grades into its --fast sets, triangle attention cost Mol-1 0.04-0.05 ipTM on both chips and flipped 9W8A
 # seed 103 off its interface on Wormhole, and ws_ln, trimul_sig6 and dit_mod16 bought nothing on Wormhole, so Mol-1
 # takes none of it. Times and the accuracy grade: state/mol1/evidence/fast/ROOT.md and state/pvd-wh-mol1.md.
-MOL1_WH_FAST = MOL1_BH_512 | GIN_W8_FAST | OPM_B8CFG_FAST | MOL1_WH_T2_FAST
+# Wormhole fast g11 pack (36 levers ported from Blackhole 2.5x Mol-1 to Wormhole 8x8/7x8 grids, graded PASS on both
+# S11 and S512, 44/44 paired folds each, 0 failed/non-finite, UF-EV-A5-GWH02, state/whx/MOL1-DDEV2.md):
+# - S11: top-pose median 0.262 A (A/A 0.752 A, 0/11 > own A/A, repro 4/11 0.049 A vs 0.6 A), docking 32/44 vs 32/44,
+#   DockQ +0.0023 [-0.0003, +0.0052], CA-lDDT +0.0000 [-0.0002, +0.0003], TM +0.0008, pLDDT +0.0003, ipTM +0.0052.
+# - S512: top-pose median 0.308 A (A/A 1.359 A, repro 3/11 0.074 A vs 0.6 A), docking 32/44 vs 32/44,
+#   DockQ -0.0073 [-0.0181, +0.0002], CA-lDDT -0.0010 [-0.0036, +0.0018], TM +0.0021, pLDDT -0.0007.
+# 9TH6_512 --fast (AICLK med 1000 MHz, s=5): 164.60 -> 130.91 s (1.26x vs origin/main --fast, 1.41x vs normal 184.15 s).
+MOL1_WH_G11 = frozenset({
+    "apb_ln", "apb_qkvf_bf16",
+    "dit_act_l1", "dit_act_l1_tok", "dit_bias8",
+    "dit_cond_l1", "dit_cond_l1_b1", "dit_cond_sh8", "dit_ew_f32",
+    "dit_fc12g_b2a_64", "dit_fc12g_fpu", "dit_gres_64", "dit_qkvf_h2",
+    "dit_qkvg_64", "dit_qsplit", "dit_sdpa_rd", "dit_sig_cons", "dit_w8",
+    "opm_fused_chunked", "opm_prologue", "pz_device", "relp_gather",
+    "triatt_k1", "triatt_ln", "triatt_sdpa_tail", "triatt_tail_wh_noc",
+    "trimul_bres_wh_dram", "trimul_t1_or",
+    "ws_chain", "ws_l1dest", "ws_ln_resid", "ws_ln_t1l1", "ws_lut2", "ws_psilu", "ws_resid", "ws_resid2",
+})
+MOL1_WH_FAST = MOL1_BH_512 | GIN_W8_FAST | OPM_B8CFG_FAST | MOL1_WH_T2_FAST | MOL1_WH_G11
 # Blackhole --fast adds the shared trunk pack graded on Galaxy .33 (ttnn 0.68.0, _ttnn.so md5 1038d032,
 # kernel_ierisc.ld:88 24*1024; 44 paired folds/set, seed 101 + 3 warm, 160 W):
 # S11 PASS (DockQ -0.0060 [-0.0134, +0.0008], CA-lDDT -0.0005, TM -0.0038, pLDDT +0.0004, worst -0.002,

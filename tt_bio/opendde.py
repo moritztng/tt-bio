@@ -784,10 +784,30 @@ WH_FAST_S2 = frozenset({"apb_sdpa", "apb_qkvf", "trimul_t2_psig", "dit_fc123g", 
 # folds, 2026-12-10: top-pose median 0.386 A vs 0.60 A bar / 1.659 A A/A floor, DockQ -0.0005 [-0.0064, +0.0061],
 # CA-lDDT +0.0001 [-0.0004, +0.0007], pLDDT +0.0001, ipTM +0.0047, docking 26/44 -> 26/44).
 WH_PVD_F = frozenset({"triatt_sdpa_tail", "trimul_t1g8"})
+# Wormhole fast g11 pack (44 levers ported from Blackhole 2.5x OpenDDE v2 to Wormhole 8x8/7x8 grids, graded PASS
+# on both S11 and S512, 44/44 paired folds each, 0 failed/non-finite, UF-EV-A5-GWH02, state/whx/MOL1-DDEV2.md):
+# - S11: top-pose median 0.812 A (A/A 1.229 A, most-repro 5/11 0.436 A vs 0.6 A), docking 28/44 vs 28/44,
+#   DockQ -0.0110 [-0.0269, +0.0026], CA-lDDT -0.0041 [-0.0062, -0.0022], pLDDT -0.0002.
+# - S512: top-pose median 1.224 A (A/A 1.773 A), docking 28/44 vs 30/44,
+#   DockQ -0.0393 [-0.1173, +0.0040], CA-lDDT -0.0061 [-0.0111, -0.0024], pLDDT -0.0019.
+# 9TH6_512 --fast (AICLK med 1000 MHz, s=5): 153.26 -> 111.74 s (1.37x vs origin/main --fast).
+WH_FAST_G11 = frozenset({
+    "atom_gres", "atom_kvcat", "atom_ws",
+    "dit_act_l1", "dit_act_l1_tok", "dit_adaln_m5", "dit_bias8",
+    "dit_cond_l1", "dit_cond_l1_b1", "dit_cond_sh8", "dit_ew_f32",
+    "dit_fc12g_b2a_64", "dit_gres", "dit_gres_64", "dit_hifi2",
+    "dit_lean", "dit_mask_mcast", "dit_mmgate", "dit_qkvf_h2",
+    "dit_qkvg_64", "dit_sdpa_rd", "dit_sig_bf16", "dit_sig_cons", "dit_w8",
+    "opm_fused_chunked", "opm_prologue", "pz_rows_dev", "relp_gather", "small_mm",
+    "triatt_pack_grid", "triatt_stream", "triatt_tail_t_pipe", "triatt_tail_wh_noc",
+    "trimul_bres_hifi2", "trimul_bres_wh_dram", "trimul_gin_hifi2",
+    "trimul_t1_big", "trimul_t1_c256", "trimul_t1_il4", "trimul_t1_or", "trimul_t2_wmc",
+    "ws_l1dest", "ws_ln_resid", "ws_ln_t1l1",
+})
 WH_FAST_LEVERS = (FAST_LEVERS | {"trimul_t1_c384", "trimul_t1_c512", "ws_resid2", "trimul_t1w8", "dit_bpad", "inproj_split",
                                    "trimul_t1_dram", "trunk_hifi2", "bres_ta_hifi3"}
                   | TRIATT_LN | TRIATT_K1 | DIT_SEAM | TRIATT_Q10 | TRIATT_LN_B8_FAST | PACKER | WH_DIT | WH_X8
-                  | WH_FAST_S2 | WH_PVD_F)
+                  | WH_FAST_S2 | WH_PVD_F | WH_FAST_G11)
 # Blackhole fast takes the Wormhole fast set plus WS_FAST, ws_lofi, the BH trimul routes and T1_PSIG. p150a, cdk2x2 512,
 # one process per arm, 1 cold + 3 warm folds, AICLK 1331-1350 MHz sampled during the folds (spd-m-opendde-2 l1,
 # 2026-11-04): 47.20 -> 36.32 s (-23.1 %).
@@ -853,7 +873,7 @@ BH_FAST_BXF2X = frozenset({
     "relp_gather", "dit_gres_96", "dit_fc12g_b2a_96",
     "trimul_ln_fused", "trimul_bres_lofi", "trimul_t1_lofi", "dit_ew_f32",
 })
-BH_FAST_LEVERS = (((WH_FAST_LEVERS - WH_X8 - WH_FAST_S2 - WH_PVD_F) | WS_FAST
+BH_FAST_LEVERS = (((WH_FAST_LEVERS - WH_X8 - WH_FAST_S2 - WH_PVD_F - WH_FAST_G11) | WS_FAST
                   | {"ws_lofi", "trimul_bres_bh", "trimul_t1_c512", "trimul_t1_wstream"}
                   | BH_DIT | BH_TRUNK | BH_X8_F | BH_FAST_NK | BH_FAST_DIT17 | BH_FAST_BXF2X)
                   - {"ws_chain", "ws_ln", "triatt_ln_b8", "triatt_ln_b8g"})
