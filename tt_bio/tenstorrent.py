@@ -13321,7 +13321,7 @@ class TriangleMultiplication(Module):
                             and stream32 is x_in and g_out_fused is not None
                             and not x_normed and not add_to_input
                             and self.p_out_bias is None and not ops.taping() and stats_out is None
-                            and not back_ln_skip and not rows_tail_now()
+                            and not rows_tail_now()
                             and self._t2_zero_ln_b
                             and a_chunk.dtype == ttnn.bfloat8_b and b_chunk.dtype == ttnn.bfloat8_b
                             and g_out_fused.dtype == ttnn.bfloat8_b and x_in.dtype == ttnn.bfloat8_b
