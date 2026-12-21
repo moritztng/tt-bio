@@ -55,7 +55,7 @@ def test_pair_ln_declines_when_taping(monkeypatch):
     assert PL.pair_ln_proj_hm(None, None, None, None, None, (8, 9)) is None
 
 
-def test_levers_registered_and_boltz2_bh_normal_only():
+def test_levers_registered_and_boltz2_defaults():
     import tt_bio.boltz2 as B
 
     for name in ("pair_ln", "pair_ln_hm", "apb_qkvf_bf16"):
@@ -64,5 +64,5 @@ def test_levers_registered_and_boltz2_bh_normal_only():
         assert name not in T.NORMAL_LEVERS
         assert name not in T.FAST_LEVERS
         assert name in B.BH_LEVERS_NORMAL
-        assert name not in B.WH_LEVERS_NORMAL
-        assert name not in B.WH_LEVERS_FAST
+        assert name in B.WH_LEVERS_NORMAL
+        assert name in B.WH_LEVERS_FAST
