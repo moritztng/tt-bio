@@ -39,6 +39,17 @@ WH_DRAM_RD_GBS = 248.0
 WH_DRAM_WR_GBS = 208.0
 SD_PER_MS_D3 = 0.015  # 15 depth-3 calls per design at 336 b4
 
+BH_L1_CAP_85 = 1_242_496  # 0.85 * 1,461,760 B Blackhole p300c L1 bank cap
+BH_L1_CAP_100 = 1_461_760
+BH_GRID = (11, 10)
+BH_NCORES = BH_GRID[0] * BH_GRID[1]  # 110
+BH_DRAM_GBS = 435.2  # measured p300c GDDR6 ceiling @1350 MHz
+
+
+def default_l1_cap_85(ncores: int) -> int:
+    """Return the 0.85 L1 CB cap for the given grid size (defaulting to WH if unknown)."""
+    return BH_L1_CAP_85 if ncores == BH_NCORES else WH_L1_CAP_85
+
 
 @dataclass(frozen=True)
 class PhaseBudget:
@@ -272,17 +283,27 @@ def dram_bytes_and_floor_ms(
     }
 
 
-def eligible_shape(batch: int, s: int, c_x: int, c_z: int, ncores: int = WH_NCORES) -> tuple[bool, str]:
-    """Pure-host eligibility check for Architecture 3 fusion."""
+def eligible_shape(
+    batch: int,
+    s: int,
+    c_x: int,
+    c_z: int,
+    ncores: int = WH_NCORES,
+    *,
+    mb: int = 2,
+    l1_cap: int | None = None,
+) -> tuple[bool, str]:
+    """Pure-host eligibility check for Architecture 3 fusion (WH 8x9 and BH p300c 11x10)."""
     if s % TILE or c_x % TILE or c_z % TILE:
         return False, "alignment"
     if batch < 1 or ncores < 1:
         return False, "shape"
-    plan = plan_wh_fusion(s // TILE, c_x // TILE, c_z // TILE, ncores=ncores, mb=2, ln_batch=True)
+    cap = default_l1_cap_85(ncores) if l1_cap is None else int(l1_cap)
+    plan = plan_wh_fusion(s // TILE, c_x // TILE, c_z // TILE, ncores=ncores, mb=mb, ln_batch=True)
     if plan.wp_bytes < plan.retile_scratch_bytes:
         return False, "wp_scratch"
-    if not plan.fits_85:
-        return False, f"l1:{plan.peak_bytes}>{WH_L1_CAP_85}"
+    if plan.peak_bytes > cap:
+        return False, f"l1:{plan.peak_bytes}>{cap}"
     return True, "ok"
 
 
@@ -334,6 +355,9 @@ def pool_layout_bytes(
     c_z_tiles: int = 12,
     mb: int = 2,
     transpose_a: bool = False,
+    *,
+    ncores: int = WH_NCORES,
+    b_chunk: int = 1,
 ) -> dict[str, int]:
     """Exact byte sizes matching ``tt_bio/kernels/bres_t2_fuse/common.hpp:PoolLayout``."""
     sp = s_tiles * s_tiles
@@ -367,7 +391,7 @@ def pool_layout_bytes(
     )
 
     pool_size = max(p1_total, rt_total, p2_total)
-    max_tiles = (sp + WH_NCORES - 1) // WH_NCORES
+    max_tiles = (sp * b_chunk + ncores - 1) // ncores
     x_buf = max_tiles * (c_x_tiles * TILE) * BFP8_TILE_BYTES
     fixed = BF16_TILE_BYTES + FP32_TILE_BYTES + 2 * mb * FP32_TILE_BYTES + 64  # scaler, eps, mean, tmp, 2x32B sync
     return {
@@ -437,11 +461,12 @@ def fused_bres_t2(
     eps: float = 1e-5,
     mb: int = 2,
     grid: tuple[int, int] = WH_GRID,
+    l1_cap: int | None = None,
 ):
     """Execute fused ``bmm_res -> L1 NoC scatter -> retile -> t2pk`` updating ``z`` in place.
 
     Returns ``z`` on success or ``None`` if shape/L1/alignment checks decline.
-    Requires ``ttnn`` and a Wormhole B0 device holding the operands in DRAM.
+    Requires ``ttnn`` and a Wormhole B0 or Blackhole p300c device holding the operands in DRAM.
     """
     import os
     import ttnn
@@ -455,15 +480,16 @@ def fused_bres_t2(
     c_z = sz[3]
     gx, gy = grid
     ncores = gx * gy
-    ok, _reason = eligible_shape(batch, s, c_x, c_z, ncores=ncores)
+    cap = default_l1_cap_85(ncores) if l1_cap is None else int(l1_cap)
+    ok, _reason = eligible_shape(batch, s, c_x, c_z, ncores=ncores, mb=mb, l1_cap=cap)
     if not ok:
         return None
 
     st = s // TILE
     kt_c = c_x // TILE
     nt_z = c_z // TILE
-    pl = pool_layout_bytes(st, kt_c, nt_z, mb=mb, transpose_a=transpose_a)
-    if pl["total_l1"] > WH_L1_CAP_85 or pl["xc_need"] > pl["p2_p"]:
+    pl = pool_layout_bytes(st, kt_c, nt_z, mb=mb, transpose_a=transpose_a, ncores=ncores)
+    if pl["total_l1"] > cap or pl["xc_need"] > pl["p2_p"]:
         return None
 
     dev = a.device()

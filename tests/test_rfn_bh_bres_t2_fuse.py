@@ -1,0 +1,104 @@
+"""Card-free Phase 1 verification for Blackhole p300c Architecture 3 fusion (``bres_t2_fuse``)."""
+
+from __future__ import annotations
+
+import ast
+import pathlib
+
+import pytest
+
+from tt_bio import bres_t2_fuse as f
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+
+
+def _parse_str_set_assignment(path: pathlib.Path, target_name: str) -> set[str]:
+    tree = ast.parse(path.read_text())
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign):
+            for t in node.targets:
+                if isinstance(t, ast.Name) and t.id == target_name:
+                    val = node.value
+                    if isinstance(val, ast.Call) and isinstance(val.func, ast.Name) and val.func.id == "frozenset":
+                        arg = val.args[0]
+                    else:
+                        arg = val
+                    if isinstance(arg, (ast.Tuple, ast.Set, ast.List)):
+                        return {e.value for e in arg.elts if isinstance(e, ast.Constant) and isinstance(e.value, str)}
+    return set()
+
+
+def test_bh_constants_and_opt_in_only() -> None:
+    assert f.BH_GRID == (11, 10)
+    assert f.BH_NCORES == 110
+    assert f.BH_L1_CAP_85 == 1_242_496
+    assert f.default_l1_cap_85(f.BH_NCORES) == f.BH_L1_CAP_85
+    assert f.default_l1_cap_85(f.WH_NCORES) == f.WH_L1_CAP_85
+
+    tt_path = ROOT / "tt_bio" / "tenstorrent.py"
+    assert "trimul_bres_t2_fuse" in _parse_str_set_assignment(tt_path, "LEVERS")
+    assert "trimul_bres_t2_fuse" in _parse_str_set_assignment(tt_path, "UNGRADED_LEVERS")
+    for name in ("NORMAL_LEVERS", "FAST_LEVERS", "BH_MODEL_LEVERS", "WH_MODEL_LEVERS"):
+        assert "trimul_bres_t2_fuse" not in _parse_str_set_assignment(tt_path, name), (
+            f"trimul_bres_t2_fuse leaked into {name}"
+        )
+
+
+@pytest.mark.parametrize("ta", [False, True])
+@pytest.mark.parametrize("mb,expected", [(2, 785_472), (4, 1_089_600)])
+def test_bh_256_b32_l1_budget(ta: bool, mb: int, expected: int) -> None:
+    pl = f.pool_layout_bytes(8, 8, 12, mb=mb, transpose_a=ta, ncores=f.BH_NCORES, b_chunk=1)
+    assert pl["total_l1"] == expected
+    assert pl["total_l1"] <= f.BH_L1_CAP_85
+    assert pl["xc_need"] <= pl["p2_p"]
+    ok, reason = f.eligible_shape(32, 256, 256, 384, ncores=f.BH_NCORES, mb=mb)
+    assert ok and reason == "ok"
+
+
+def test_bh_256_b32_bchunk2_fits() -> None:
+    pl = f.pool_layout_bytes(8, 8, 12, mb=2, transpose_a=False, ncores=f.BH_NCORES, b_chunk=2)
+    assert pl["x_buf"] == 2 * 8 * 32 * f.BFP8_TILE_BYTES
+    assert pl["total_l1"] == 1_064_000
+    assert pl["total_l1"] <= f.BH_L1_CAP_85
+
+
+@pytest.mark.parametrize("ta", [False, True])
+@pytest.mark.parametrize("mb,expected", [(2, 785_472), (4, 1_089_600)])
+def test_bh_128_b128_l1_budget(ta: bool, mb: int, expected: int) -> None:
+    for b_chunk in (1, 2, 4, 6):
+        pl = f.pool_layout_bytes(4, 8, 12, mb=mb, transpose_a=ta, ncores=f.BH_NCORES, b_chunk=b_chunk)
+        assert pl["total_l1"] == expected
+        assert pl["total_l1"] <= f.BH_L1_CAP_85
+        assert pl["xc_need"] <= pl["p2_p"]
+    ok, reason = f.eligible_shape(128, 128, 256, 384, ncores=f.BH_NCORES, mb=mb)
+    assert ok and reason == "ok"
+
+
+def test_bh_512_b4_1pass_declines_cleanly() -> None:
+    ok2, r2 = f.eligible_shape(4, 512, 256, 384, ncores=f.BH_NCORES, mb=2)
+    assert not ok2 and r2.startswith("l1:")
+    pl_rt = f.pool_layout_bytes(16, 8, 12, mb=1, transpose_a=False, ncores=f.BH_NCORES)
+    assert pl_rt["x_buf"] == 3 * 8 * 32 * f.BFP8_TILE_BYTES
+    assert pl_rt["rt_total"] == 409_600
+    assert pl_rt["total_l1"] > f.BH_L1_CAP_85
+
+
+@pytest.mark.parametrize("st", [8, 4])
+def test_bh_owner_map_work_steal_and_runtime_args(st: int) -> None:
+    owners = f.x_owner_map(st, st, ncores=f.BH_NCORES)
+    assert len(owners) == st * st
+    assert all(0 <= c < f.BH_NCORES and slot == 0 for c, slot in owners.values())
+
+    slices, balance = f.work_steal_plan(st, st, ncores=f.BH_NCORES)
+    assert len(slices) == f.BH_NCORES
+    total_rows = sum(s[3] for core in slices for s in core)
+    assert total_rows == st * st * f.TILE
+    assert balance >= 0.90
+
+    rt = f.build_core_runtime_args(st, 8, ncores=f.BH_NCORES, mb=2)
+    assert len(rt) == f.BH_NCORES
+    assert sum(row[2] for row in rt) == 256
+    assert sum(row[3] for row in rt) == st * st
+    for c, row in enumerate(rt):
+        assert row[0] == c
+        assert len(row) == 5 + 4 * row[4]
