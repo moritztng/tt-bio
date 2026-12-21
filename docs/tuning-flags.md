@@ -1521,7 +1521,10 @@ The triangle multiplication's input kernel writes its gate in block-fp8 for the 
 Default on for RFD4 on Wormhole (normal and `--fast`, `WH_NORMAL_LEVERS` / `WH_FAST_LEVERS`, `WH_T2_LEVERS`):
 `t2_ln_nogb`, `t2_retile_batch`, and `t2_sbw4` run on Wormhole `trimul_t2pk` (`58 -> 61` levers; `t2_lofi` stays
 opt-in only because it loses to `HiFi4` once `t2_ln_nogb` is on: `4.8395` vs `4.8266 ms`, `rel_rms_fp64 0.017206`
-vs `0.011961`). All three stay in `TRAIN_DROPS` and off `NORMAL_LEVERS`, `FAST_LEVERS`, and `BH_*`, so Blackhole
+vs `0.011961`). `t2_sig_lut2` (opt-in Wormhole T2-only; off all default sets) switches T2's gate sigmoid on Wormhole
+to the 6-entry `SFPLUTFP32` TABLE1 LUT2 (`SIGPOLY=3`, keeping `trimul_sig_lut2` BH-only so other models do not shift;
+`sigmoid_lut2.hpp` selects `ADDR_MOD_3` with `set_addr_mod_base()` on Wormhole to avoid the 2-bit `sfpu_addr_mode`
+overflow into `instr_mod0`). All three stay in `TRAIN_DROPS` and off `NORMAL_LEVERS`, `FAST_LEVERS`, and `BH_*`, so Blackhole
 and R4T training are unchanged. On Wormhole, `_t2_wh_z8_lever()` in `tt_bio/trimul_tail.py` scopes all three on
 RFD4's `(kt, nt) == (8, 12)` path to `bfloat8_b` residual `z` because `bf16 z` regressed `+0.5688 ms` under
 `t2_ln_nogb` (screen v2, `5.9099 -> 6.4787 ms`) and `+0.3321 ms` under `t2_retile_batch` + `t2_sbw4`

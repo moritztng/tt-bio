@@ -341,9 +341,9 @@ SIGPOLY = env_flag("TT_BIO_TRIMUL_SIGPOLY", True)
 SIGPOLY_OV = None                 # optional override (1=poly8, 2=poly6, 3=BH SFPLUTFP32 LUT2)
 
 
-def _sigpoly(allow_lut2=False, allow_lut2z=False):
+def _sigpoly(allow_lut2=False, allow_lut2z=False, t2=False):
     """The kernels' SIGPOLY arg: 0 metal's sigmoid, 1 degree-8 poly, 2 degree-6 poly,
-    3 BH LUT2 (T1/T2 only), 4 BH zero-leakage LUT2 s=0.60 (T1 only)."""
+    3 BH/WH LUT2 (T1/T2 only; WH opt-in on T2 via t2_sig_lut2), 4 BH zero-leakage LUT2 s=0.60 (T1 only)."""
     if SIGPOLY_OV is not None:
         v = int(SIGPOLY_OV)
         if v == 4:
@@ -358,6 +358,8 @@ def _sigpoly(allow_lut2=False, allow_lut2z=False):
                 return 4
             if allow_lut2 and _lever("trimul_sig_lut2"):
                 return 3
+        elif t2 and allow_lut2 and _lever("t2_sig_lut2"):
+            return 3
     return 2 if _lever("trimul_sig6") else 1
 # Round DST to bf16 nearest-even in those two kernels: bit 0 before the output pack, bit 1 before the p/g
 # packs, bit 2 (resident tail, EPI 2) the product before the residual add, whose move into srcA truncates.
@@ -981,7 +983,7 @@ T2_WPACE = None                   # tri-state: None = auto on BH under LUT2 bfp8
 def _t2_psig(gate=False, fold=False, res32=False, extra=0):
     """0, or the hand-off form (1 float32, 2 bf16) the call's program takes."""
     mode = T2_PSIG or (2 if _lever("trimul_t2_psig") else 0)
-    return mode if not (gate or fold or res32 or extra or RNE) and _sigpoly(True) else 0
+    return mode if not (gate or fold or res32 or extra or RNE) and _sigpoly(True, t2=True) else 0
 
 
 def _t2_psig_first(psig, retile=None):
@@ -1603,7 +1605,7 @@ def _build_t2(x, ln_w, ln_b, wp, g, resid, grid, ckc, block, eps, wg=None, moved
                              ("T2_XC_WRAP_PAD", str(xc_pad))]
     compute = ttnn.KernelDescriptor(
         kernel_source=str(d / "compute_ln.cpp"), source_type=src, core_ranges=core_grid,
-        compile_time_args=[kt, nt, Mb, sbw, _sigpoly(True), RNE, int(gate), int(moved is not None),
+        compile_time_args=[kt, nt, Mb, sbw, _sigpoly(True, t2=True), RNE, int(gate), int(moved is not None),
                            0 if moved is None else Cp, T2_ABL, EXTRA, int(fold)],
         runtime_args=cp, defines=defines,
         # fp32 DEST always: the LayerNorm statistics are packed to fp32 CBs and the 4-tile
@@ -1926,7 +1928,7 @@ def fused_tail_ln(x, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None, mov
     pace = _t2_pace(kt, nt, x, g, moved, psig=psig)
     spec = lambda t: (str(t.padded_shape), t.dtype, t.memory_config())
     key = ("t2", spec(x), spec(wp), spec(g), resid.dtype, spec(ln_w), spec(ln_b), wg is not None, tuple(grid),
-           ckc, float(eps), _sigpoly(True),
+           ckc, float(eps), _sigpoly(True, t2=True),
            RNE, RES_RNE, T2_ABL, psig, _t2_psig_first(psig, xcm), ln_batch, ln_fused, ln_blk, pace,
            T2_DMABL, T2_GROW, T2_S1K, T2_SBIG, T2_SSTR, _t2_zw(kt, nt, x), tuple(block),
            None if moved is None else (spec(moved[0]), moved[1], P), fold, copy is not None,
@@ -2300,7 +2302,7 @@ def fused_tail_ln_cm(xcm, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None
     P = parts(T2CM_MIN_P or balance_split(_tiles(xcm.shape[2]) ** 2, grid[0] * grid[1])) or parts(1)
     spec = lambda t: (str(t.padded_shape), t.dtype, t.memory_config())
     key = ("t2cm", spec(xcm), spec(wp), spec(g), resid.dtype, spec(ln_w), spec(ln_b), tuple(grid),
-           ckc, float(eps), _sigpoly(True), RNE, RES_RNE, T2_ABL, _t2_psig(), T2_DMABL, T2_GROW, T2_S1K, T2_SBIG, T2_SSTR, T2_ZW, tuple(block), P, gate,
+           ckc, float(eps), _sigpoly(True, t2=True), RNE, RES_RNE, T2_ABL, _t2_psig(), T2_DMABL, T2_GROW, T2_S1K, T2_SBIG, T2_SSTR, T2_ZW, tuple(block), P, gate,
            tuple(None if t is None else spec(t) for t in ex), c_off, _t2_mcast(kt, nt, gate, extra, grid, int(xcm.padded_shape[-1]) ** 2),
            t2_mm_fid(kt, nt, gate), bool(rot), _t2_ln_blk(), bool(T2_LN_FAST), bool(T2_WOVERLAP), bool(T2_STAGE_DBL), int(T2_RD_GZ), stats is not None)
     entry = _CACHE.get(key)
