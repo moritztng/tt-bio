@@ -717,7 +717,8 @@ void kernel_main() {
         mm_block_init_short(cb_hid, cb_w3, false, OG, 1, NH);
         reconfig_data_format(cb_w3, cb_hid);
 #elif defined(WS_RESID) && !defined(WS_RES32) && !defined(WS_HS_SEED) && !defined(WS_RELU) && !defined(WS_L1ACC)
-        reconfig_data_format_srcb(cb_hid);
+        // WS_PACK_SILU leaves srcA configured for bf16 cb_gate; unconditionally restore srcA for cb_w3 (e.g. bfp8 WS_Z8).
+        reconfig_data_format(cb_w3, cb_hid);
 #endif
 #ifdef WS_PB_NO_ZB_PACK
         cb_reserve_back(cb_out, CT);
