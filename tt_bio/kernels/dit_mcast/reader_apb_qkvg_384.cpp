@@ -1,5 +1,5 @@
-// RISCV_1 (NOC_1): Zero-RTA fused APB qkv+gate_proj (8x16=128 cores on 13x10).
-// Streams 24 tiles of a[row0..row1, 0..11] ONCE into L1 + qkv bias tiles.
+// RISCV_1 (NOC_1): Zero-RTA fused APB qkv+gate_proj on pure 11x8=88-core rectangle.
+// Streams 24 tiles of a[row0..row1, 0..11] ONCE into L1 (x=10 multicasts to x=0..9) + qkv bias.
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
 
@@ -8,45 +8,30 @@ void kernel_main() {
     constexpr uint32_t KB_IN0 = get_compile_time_arg_val(1);   // 6
     constexpr uint32_t NB_IN0 = get_compile_time_arg_val(2);   // 2
     constexpr uint32_t NT_Q = get_compile_time_arg_val(3);     // 48
-    constexpr uint32_t N_STRIDE = get_compile_time_arg_val(4); // 4
-    constexpr uint32_t W_BAND = get_compile_time_arg_val(5);   // 13
-    constexpr uint32_t C_GRID = get_compile_time_arg_val(6);   // 16
-    constexpr uint32_t NT_TOT = get_compile_time_arg_val(7);   // 64
-    constexpr uint32_t phys_x[13] = {
-        get_compile_time_arg_val(8),  get_compile_time_arg_val(9),  get_compile_time_arg_val(10),
-        get_compile_time_arg_val(11), get_compile_time_arg_val(12), get_compile_time_arg_val(13),
-        get_compile_time_arg_val(14), get_compile_time_arg_val(15), get_compile_time_arg_val(16),
-        get_compile_time_arg_val(17), get_compile_time_arg_val(18), get_compile_time_arg_val(19),
-        get_compile_time_arg_val(20),
+    constexpr uint32_t N_STRIDE = get_compile_time_arg_val(4); // 6
+    constexpr uint32_t W_BAND = get_compile_time_arg_val(5);   // 11
+    constexpr uint32_t NT_TOT = get_compile_time_arg_val(6);   // 64
+    constexpr uint32_t phys_x[11] = {
+        get_compile_time_arg_val(7),  get_compile_time_arg_val(8),  get_compile_time_arg_val(9),
+        get_compile_time_arg_val(10), get_compile_time_arg_val(11), get_compile_time_arg_val(12),
+        get_compile_time_arg_val(13), get_compile_time_arg_val(14), get_compile_time_arg_val(15),
+        get_compile_time_arg_val(16), get_compile_time_arg_val(17),
     };
-    constexpr uint32_t phys_y[10] = {
+    constexpr uint32_t phys_y[8] = {
+        get_compile_time_arg_val(18), get_compile_time_arg_val(19), get_compile_time_arg_val(20),
         get_compile_time_arg_val(21), get_compile_time_arg_val(22), get_compile_time_arg_val(23),
-        get_compile_time_arg_val(24), get_compile_time_arg_val(25), get_compile_time_arg_val(26),
-        get_compile_time_arg_val(27), get_compile_time_arg_val(28), get_compile_time_arg_val(29),
-        get_compile_time_arg_val(30),
+        get_compile_time_arg_val(24), get_compile_time_arg_val(25),
     };
-    constexpr auto a_args = TensorAccessorArgs<31>();
+    constexpr auto a_args = TensorAccessorArgs<26>();
     constexpr auto b_args = TensorAccessorArgs<a_args.next_compile_time_args_offset()>();
 
     const uint32_t a_addr = get_common_arg_val<uint32_t>(0);
     const uint32_t b_addr = get_common_arg_val<uint32_t>(1);
 
     const uint32_t mx = my_x[0], my = my_y[0];
-    uint32_t lx = 0, ly = 0;
-    for (uint32_t i = 0; i < W_BAND; ++i) { if (phys_x[i] == mx) { lx = i; break; } }
-    for (uint32_t i = 0; i < 10; ++i)     { if (phys_y[i] == my) { ly = i; break; } }
-
-    uint32_t r_idx, c_idx;
-    if (ly < 8) {
-        r_idx = ly;
-        c_idx = lx;
-    } else if (lx < 8) {
-        r_idx = lx;
-        c_idx = W_BAND + (ly - 8);
-    } else {
-        r_idx = (ly == 8) ? (lx - 8) : (5 + (lx - 8));
-        c_idx = 15;
-    }
+    uint32_t c_idx = 0, r_idx = 0;
+    for (uint32_t i = 0; i < W_BAND; ++i) { if (phys_x[i] == mx) { c_idx = i; break; } }
+    for (uint32_t i = 0; i < 8; ++i)      { if (phys_y[i] == my) { r_idx = i; break; } }
 
     const uint32_t row0 = r_idx * 2, row1 = row0 + 1;
     const uint32_t n_start = c_idx * N_STRIDE;
@@ -62,12 +47,12 @@ void kernel_main() {
     const uint32_t tb_a = get_tile_size(cb_a);
     const uint32_t tb_b = get_tile_size(cb_bias);
 
-    const uint32_t role = (c_idx == W_BAND - 1) ? 1u : ((c_idx >= W_BAND) ? 2u : 0u);
+    const bool is_sender = (c_idx == W_BAND - 1);
     constexpr uint32_t ND = W_BAND - 1;
     const uint32_t ry = phys_y[r_idx];
-    const uint64_t mcast_base = (role == 1)
+    const uint64_t mcast_base = is_sender
         ? get_noc_multicast_addr(phys_x[W_BAND - 2], ry, phys_x[0], ry, 0) : 0;
-    const uint64_t sready_noc = (role != 1)
+    const uint64_t sready_noc = (!is_sender)
         ? get_noc_addr(phys_x[W_BAND - 1], ry, get_semaphore(0)) : 0;
 
     volatile tt_l1_ptr uint32_t* sem_ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(0));
@@ -100,7 +85,7 @@ void kernel_main() {
 
     for (uint32_t b = 0; b < NB_IN0; ++b) {
         cb_reserve_back(cb_a, blk_tiles);
-        if (role != 0) {
+        if (is_sender) {
             const uint32_t k0 = b * KB_IN0;
             const uint32_t ptr = get_write_ptr(cb_a);
             uint32_t p0 = ptr, p1 = ptr + KB_IN0 * tb_a;
@@ -110,12 +95,10 @@ void kernel_main() {
                 noc_async_read_page(base1 + k, a_acc, p1); p1 += tb_a;
             }
             noc_async_read_barrier();
-            if (role == 1) {
-                noc_semaphore_wait(sem_ready, ND);
-                noc_semaphore_set(sem_ready, 0);
-                noc_async_write_multicast(ptr, mcast_base | ptr, blk_bytes, ND, true);
-                noc_semaphore_set_multicast(const_one_addr, mcast_base | valid_addr, ND, false);
-            }
+            noc_semaphore_wait(sem_ready, ND);
+            noc_semaphore_set(sem_ready, 0);
+            noc_async_write_multicast(ptr, mcast_base | ptr, blk_bytes, ND, true);
+            noc_semaphore_set_multicast(const_one_addr, mcast_base | valid_addr, ND, false);
         } else {
             noc_semaphore_set(sem_valid, 0);
             noc_semaphore_inc(sready_noc, 1);
@@ -124,6 +107,5 @@ void kernel_main() {
         cb_push_back(cb_a, blk_tiles);
     }
     if (n_q > 0) { noc_async_read_barrier(); cb_push_back(cb_bias, n_q); }
-    if (role != 0) noc_async_write_barrier();
-    (void)C_GRID;
+    if (is_sender) noc_async_write_barrier();
 }

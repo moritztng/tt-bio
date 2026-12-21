@@ -1,5 +1,5 @@
-// RISCV_0 (NOC_0): Zero-RTA fused APB qkv+gate_proj (8x16=128 cores on 13x10).
-// Dual-CB weight multicast (k=0..5 on s0, k=6..11 on s1) + output drain to oq/og.
+// RISCV_0 (NOC_0): Zero-RTA fused APB qkv+gate_proj on pure 11x8=88-core rectangle.
+// Dual-CB weight multicast (k=0..5 on y=0, k=6..11 on y=7) + output drain to oq/og.
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
 
@@ -9,25 +9,22 @@ void kernel_main() {
     constexpr uint32_t NB_IN0 = get_compile_time_arg_val(2);   // 2
     constexpr uint32_t NT_Q = get_compile_time_arg_val(3);     // 48
     constexpr uint32_t NT_G = get_compile_time_arg_val(4);     // 16
-    constexpr uint32_t N_STRIDE = get_compile_time_arg_val(5); // 4
-    constexpr uint32_t W_BAND = get_compile_time_arg_val(6);   // 13
-    constexpr uint32_t C_GRID = get_compile_time_arg_val(7);   // 16
-    constexpr uint32_t NT_TOT = get_compile_time_arg_val(8);   // 64
-    constexpr uint32_t OVLP_OUT = get_compile_time_arg_val(9); // 1
-    constexpr uint32_t phys_x[13] = {
-        get_compile_time_arg_val(10), get_compile_time_arg_val(11), get_compile_time_arg_val(12),
-        get_compile_time_arg_val(13), get_compile_time_arg_val(14), get_compile_time_arg_val(15),
-        get_compile_time_arg_val(16), get_compile_time_arg_val(17), get_compile_time_arg_val(18),
-        get_compile_time_arg_val(19), get_compile_time_arg_val(20), get_compile_time_arg_val(21),
-        get_compile_time_arg_val(22),
+    constexpr uint32_t N_STRIDE = get_compile_time_arg_val(5); // 6
+    constexpr uint32_t W_BAND = get_compile_time_arg_val(6);   // 11
+    constexpr uint32_t NT_TOT = get_compile_time_arg_val(7);   // 64
+    constexpr uint32_t OVLP_OUT = get_compile_time_arg_val(8); // 1
+    constexpr uint32_t phys_x[11] = {
+        get_compile_time_arg_val(9),  get_compile_time_arg_val(10), get_compile_time_arg_val(11),
+        get_compile_time_arg_val(12), get_compile_time_arg_val(13), get_compile_time_arg_val(14),
+        get_compile_time_arg_val(15), get_compile_time_arg_val(16), get_compile_time_arg_val(17),
+        get_compile_time_arg_val(18), get_compile_time_arg_val(19),
     };
-    constexpr uint32_t phys_y[10] = {
+    constexpr uint32_t phys_y[8] = {
+        get_compile_time_arg_val(20), get_compile_time_arg_val(21), get_compile_time_arg_val(22),
         get_compile_time_arg_val(23), get_compile_time_arg_val(24), get_compile_time_arg_val(25),
-        get_compile_time_arg_val(26), get_compile_time_arg_val(27), get_compile_time_arg_val(28),
-        get_compile_time_arg_val(29), get_compile_time_arg_val(30), get_compile_time_arg_val(31),
-        get_compile_time_arg_val(32),
+        get_compile_time_arg_val(26), get_compile_time_arg_val(27),
     };
-    constexpr auto wq_args = TensorAccessorArgs<33>();
+    constexpr auto wq_args = TensorAccessorArgs<28>();
     constexpr auto wg_args = TensorAccessorArgs<wq_args.next_compile_time_args_offset()>();
     constexpr auto oq_args = TensorAccessorArgs<wg_args.next_compile_time_args_offset()>();
     constexpr auto og_args = TensorAccessorArgs<oq_args.next_compile_time_args_offset()>();
@@ -38,14 +35,9 @@ void kernel_main() {
     const uint32_t og_addr = get_common_arg_val<uint32_t>(3);
 
     const uint32_t mx = my_x[0], my = my_y[0];
-    uint32_t lx = 0, ly = 0;
-    for (uint32_t i = 0; i < W_BAND; ++i) { if (phys_x[i] == mx) { lx = i; break; } }
-    for (uint32_t i = 0; i < 10; ++i)     { if (phys_y[i] == my) { ly = i; break; } }
-
-    uint32_t r_idx, c_idx;
-    if (ly < 8) { r_idx = ly; c_idx = lx; }
-    else if (lx < 8) { r_idx = lx; c_idx = W_BAND + (ly - 8); }
-    else { r_idx = (ly == 8) ? (lx - 8) : (5 + (lx - 8)); c_idx = 15; }
+    uint32_t c_idx = 0, r_idx = 0;
+    for (uint32_t i = 0; i < W_BAND; ++i) { if (phys_x[i] == mx) { c_idx = i; break; } }
+    for (uint32_t i = 0; i < 8; ++i)      { if (phys_y[i] == my) { r_idx = i; break; } }
 
     const uint32_t row0 = r_idx * 2, row1 = row0 + 1;
     const uint32_t n_start = c_idx * N_STRIDE;
@@ -65,7 +57,6 @@ void kernel_main() {
 
     const bool is_s0 = (r_idx == 0);
     const bool is_s1 = (r_idx == 7);
-    const bool split_mcast = (c_idx == 15);
 
     volatile tt_l1_ptr uint32_t* w0_ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(2));
     volatile tt_l1_ptr uint32_t* w0_valid = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(3));
@@ -74,44 +65,12 @@ void kernel_main() {
     const uint32_t w0_valid_addr = get_semaphore(3);
     const uint32_t w1_valid_addr = get_semaphore(6);
 
-    uint64_t mc0a = 0, mc0b = 0, sr0 = 0;
-    uint32_t n0a = 7, n0b = 0;
-    uint64_t mc1a = 0, mc1b = 0, sr1 = 0;
-    uint32_t n1a = 7, n1b = 0;
-
-    if (is_s0) {
-        *w0_valid = 1;
-        if (c_idx < W_BAND) {
-            mc0a = get_noc_multicast_addr(phys_x[c_idx], phys_y[1], phys_x[c_idx], phys_y[7], 0);
-        } else if (c_idx < W_BAND + 2) {
-            const uint32_t fy = phys_y[8 + (c_idx - W_BAND)];
-            mc0a = get_noc_multicast_addr(phys_x[1], fy, phys_x[7], fy, 0);
-        } else {
-            mc0a = get_noc_multicast_addr(phys_x[9], phys_y[8], phys_x[12], phys_y[8], 0); n0a = 4;
-            mc0b = get_noc_multicast_addr(phys_x[8], phys_y[9], phys_x[10], phys_y[9], 0); n0b = 3;
-        }
-    } else {
-        if (c_idx < W_BAND) sr0 = get_noc_addr(phys_x[c_idx], phys_y[0], get_semaphore(2));
-        else if (c_idx < W_BAND + 2) sr0 = get_noc_addr(phys_x[0], phys_y[8 + (c_idx - W_BAND)], get_semaphore(2));
-        else sr0 = get_noc_addr(phys_x[8], phys_y[8], get_semaphore(2));
-    }
-
-    if (is_s1) {
-        *w1_valid = 1;
-        if (c_idx < W_BAND) {
-            mc1a = get_noc_multicast_addr(phys_x[c_idx], phys_y[0], phys_x[c_idx], phys_y[6], 0);
-        } else if (c_idx < W_BAND + 2) {
-            const uint32_t fy = phys_y[8 + (c_idx - W_BAND)];
-            mc1a = get_noc_multicast_addr(phys_x[0], fy, phys_x[6], fy, 0);
-        } else {
-            mc1a = get_noc_multicast_addr(phys_x[8], phys_y[8], phys_x[12], phys_y[8], 0); n1a = 5;
-            mc1b = get_noc_multicast_addr(phys_x[8], phys_y[9], phys_x[9],  phys_y[9], 0); n1b = 2;
-        }
-    } else {
-        if (c_idx < W_BAND) sr1 = get_noc_addr(phys_x[c_idx], phys_y[7], get_semaphore(5));
-        else if (c_idx < W_BAND + 2) sr1 = get_noc_addr(phys_x[7], phys_y[8 + (c_idx - W_BAND)], get_semaphore(5));
-        else sr1 = get_noc_addr(phys_x[10], phys_y[9], get_semaphore(5));
-    }
+    const uint64_t mc0 = is_s0 ? get_noc_multicast_addr(phys_x[c_idx], phys_y[1], phys_x[c_idx], phys_y[7], 0) : 0;
+    const uint64_t mc1 = is_s1 ? get_noc_multicast_addr(phys_x[c_idx], phys_y[0], phys_x[c_idx], phys_y[6], 0) : 0;
+    const uint64_t sr0 = (!is_s0) ? get_noc_addr(phys_x[c_idx], phys_y[0], get_semaphore(2)) : 0;
+    const uint64_t sr1 = (!is_s1) ? get_noc_addr(phys_x[c_idx], phys_y[7], get_semaphore(5)) : 0;
+    if (is_s0) *w0_valid = 1;
+    if (is_s1) *w1_valid = 1;
 
     auto read_half = [&](uint32_t ptr, uint32_t k0, bool is_g, uint32_t w_stride, uint32_t w_col) {
         uint32_t p = ptr;
@@ -179,15 +138,8 @@ void kernel_main() {
             const uint32_t ptr = get_write_ptr(cb_w0);
             noc_semaphore_wait(w0_ready, 7);
             noc_semaphore_set(w0_ready, 0);
-            if (!split_mcast) {
-                noc_async_write_multicast(ptr, mc0a | ptr, half_bytes, 7, true);
-                noc_semaphore_set_multicast(w0_valid_addr, mc0a | w0_valid_addr, 7, false);
-            } else {
-                noc_async_write_multicast(ptr, mc0a | ptr, half_bytes, n0a, true);
-                noc_semaphore_set_multicast(w0_valid_addr, mc0a | w0_valid_addr, n0a, false);
-                noc_async_write_multicast(ptr, mc0b | ptr, half_bytes, n0b, true);
-                noc_semaphore_set_multicast(w0_valid_addr, mc0b | w0_valid_addr, n0b, false);
-            }
+            noc_async_write_multicast(ptr, mc0 | ptr, half_bytes, 7, true);
+            noc_semaphore_set_multicast(w0_valid_addr, mc0 | w0_valid_addr, 7, false);
             cb_push_back(cb_w0, 12);
             noc_semaphore_wait(w1_valid, 1);
             cb_push_back(cb_w1, 12);
@@ -196,15 +148,8 @@ void kernel_main() {
             const uint32_t ptr = get_write_ptr(cb_w1);
             noc_semaphore_wait(w1_ready, 7);
             noc_semaphore_set(w1_ready, 0);
-            if (!split_mcast) {
-                noc_async_write_multicast(ptr, mc1a | ptr, half_bytes, 7, true);
-                noc_semaphore_set_multicast(w1_valid_addr, mc1a | w1_valid_addr, 7, false);
-            } else {
-                noc_async_write_multicast(ptr, mc1a | ptr, half_bytes, n1a, true);
-                noc_semaphore_set_multicast(w1_valid_addr, mc1a | w1_valid_addr, n1a, false);
-                noc_async_write_multicast(ptr, mc1b | ptr, half_bytes, n1b, true);
-                noc_semaphore_set_multicast(w1_valid_addr, mc1b | w1_valid_addr, n1b, false);
-            }
+            noc_async_write_multicast(ptr, mc1 | ptr, half_bytes, 7, true);
+            noc_semaphore_set_multicast(w1_valid_addr, mc1 | w1_valid_addr, 7, false);
             noc_semaphore_wait(w0_valid, 1);
             cb_push_back(cb_w0, 12);
             cb_push_back(cb_w1, 12);
@@ -225,5 +170,5 @@ void kernel_main() {
         drain_one();
     }
     noc_async_write_barrier();
-    (void)KT; (void)KB_IN0; (void)NB_IN0; (void)C_GRID;
+    (void)KT; (void)KB_IN0; (void)NB_IN0;
 }
