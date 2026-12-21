@@ -714,8 +714,13 @@ class _MMLin:
         fid = ck.math_fidelity
         hifi2 = self.MM_BFP8_HIFI2 if _ESMC_MM_BFP8_HIFI2 is None else _ESMC_MM_BFP8_HIFI2
         lm6_fid = os.environ.get("TT_BIO_ESMC_6B_BFP8_FID", "").strip().lower()
-        if w.dtype == ttnn.bfloat8_b and getattr(self, "lm_large", False) and lm6_fid in ("hifi2", "lofi"):
-            fid = ttnn.MathFidelity.LoFi if lm6_fid == "lofi" else ttnn.MathFidelity.HiFi2
+        if w.dtype == ttnn.bfloat8_b and getattr(self, "lm_large", False):
+            if lm6_fid in ("hifi2", "lofi"):
+                fid = ttnn.MathFidelity.LoFi if lm6_fid == "lofi" else ttnn.MathFidelity.HiFi2
+            else:
+                from tt_bio import tenstorrent
+                if not tenstorrent.is_wormhole() and tenstorrent.lever("ef2_lm6_lofi"):
+                    fid = ttnn.MathFidelity.LoFi
         elif (hifi2 and w.dtype == ttnn.bfloat8_b and not getattr(self, "lm_large", False)
               and fid in (ttnn.MathFidelity.HiFi3, ttnn.MathFidelity.HiFi4)):
             fid = ttnn.MathFidelity.HiFi2
