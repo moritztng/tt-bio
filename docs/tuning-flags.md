@@ -1550,7 +1550,10 @@ Default on for RFD4 on Wormhole (normal and `--fast`, `WH_NORMAL_LEVERS` / `WH_F
 `t2_ln_nogb`, `t2_retile_batch`, `t2_sbw4`, and `t2_sig_lut2` run on Wormhole `trimul_t2pk` (`58 -> 61 -> 63`
 levers including `trimul_bres_wh_dram`; `t2_lofi` stays
 opt-in only because it loses to `HiFi4` once `t2_ln_nogb` is on: `4.8395` vs `4.8266 ms`, `rel_rms_fp64 0.017206`
-vs `0.011961`). `t2_sig_lut2` (Wormhole T2PK default; off `BH_*`, `NORMAL_LEVERS`, and `FAST_LEVERS`) switches T2PK's gate sigmoid on
+vs `0.011961`). `t2_wh_h3_m4` (opt-in Wormhole T2PK lever in `LEVERS`, `UNGRADED_LEVERS`, and `TRAIN_DROPS`; off all
+default sets) enables `Mb=4` with `rt_alias`, `drop_var`, `mr_alias`, `xc_p_alias` (`1,159,168 B` L1 CB, `+26,942 B`
+under WH `cap85 1,186,110 B`), `HiFi3` on the `p` GEMM (never `HiFi2`), and `gpace=4, wpace=4`, strictly scoped to
+Wormhole, `retile is not None`, and `bfloat8_b` residual `z`. `t2_sig_lut2` (Wormhole T2PK default; off `BH_*`, `NORMAL_LEVERS`, and `FAST_LEVERS`) switches T2PK's gate sigmoid on
 Wormhole to the 6-entry `SFPLUTFP32` TABLE1 LUT2 (`SIGPOLY=3`, keeping `trimul_sig_lut2` BH-only so other models do
 not shift; scoped to `bfloat8_b` residual `z` via `_t2_wh_z8_lever()` because `bf16 z` regressed `+0.9409 ms`,
 `6.0834 -> 7.0243 ms`, and to `retile is not None` because non-`t2pk` `512 b1` regressed `+1.2795 s/d`,
