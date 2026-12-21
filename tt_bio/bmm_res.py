@@ -248,17 +248,30 @@ def _wh_dram_512_b1_bf16(transpose_a: bool, transpose_b: bool) -> dict:
     }
 
 
-#: Wormhole Mol-1 / OpenDDE v2 512 b1 bf16 tri_out (ta=False, tb=True, 8x9=72 cores) split-B config from
-#: sweep-bmm-v2 (`.103`, AICLK 1000 MHz, max_abs=0.0 vs tail_split=8):
-#:   [1, 320, 512, 512] tri_out: 2.9843 -> 2.4742 ms (-17.09%); tri_in stays on tail_split=8 (3.1146/3.1157 ms)
-#:   [1, 448, 512, 512] tri_out: 4.2676 -> 3.4030 ms (-20.26%); tri_in stays on tail_split=8 (4.4214/4.4974 ms)
-#:   [1, 512, 512, 512] tri_out: 4.7900 -> 3.8278 ms (-20.09%); tri_in stays on tail_split=8 (5.0695/5.1071 ms)
-def _wh_dram_wide_512_b1_bf16(transpose_a: bool, transpose_b: bool) -> dict:
+#: Wormhole Mol-1 / OpenDDE v2 512 b1 bf16 (8x9=72 cores) split-B config (`max_abs=0.0` vs tail_split=8):
+#: - bfp8 out (`.110` w7-triin-sweep, AICLK 1000 MHz):
+#:   [1, 320, 512, 512] tri_in:  2.9690 -> 2.6526 ms (-10.66%), tri_out: 2.8840 -> 2.1351 ms (-25.97%)
+#:   [1, 448, 512, 512] tri_in:  4.2147 -> 3.6307 ms (-13.86%), tri_out: 4.0654 -> 2.9197 ms (-28.18%)
+#:   [1, 512, 512, 512] tri_in:  4.7687 -> 4.0640 ms (-14.78%), tri_out: 4.6788 -> 3.2478 ms (-30.58%)
+#: - bf16 out (`.103` sweep-bmm-v2, AICLK 1000 MHz):
+#:   [1, 320, 512, 512] tri_out: 2.9843 -> 2.4742 ms (-17.09%); tri_in stays on tail_split=8
+#:   [1, 448, 512, 512] tri_out: 4.2676 -> 3.4030 ms (-20.26%); tri_in stays on tail_split=8
+#:   [1, 512, 512, 512] tri_out: 4.7900 -> 3.8278 ms (-20.09%); tri_in stays on tail_split=8
+def _wh_dram_wide_512_b1_bf16(transpose_a: bool, transpose_b: bool, out_dtype=None) -> dict:
+    if out_dtype == ttnn.bfloat8_b and transpose_a and not transpose_b:
+        return {
+            "b_split_cols": 8,
+            "tail_split": 8,
+            "a_depth": 2,
+            "m2n2": True,
+            "b_ovlp": True,
+            "b0_ovlp": True,
+        }
     if transpose_a or not transpose_b:
         return {}
-    return {
+    cfg = {
         "b_split_cols": 8,
-        "tail_split": 8,
+        "tail_split": 4 if out_dtype == ttnn.bfloat8_b else 8,
         "a_depth": 2,
         "m2n2": True,
         "b_ovlp": True,
@@ -266,6 +279,9 @@ def _wh_dram_wide_512_b1_bf16(transpose_a: bool, transpose_b: bool) -> dict:
         "b_pace": 4,
         "a_pace": 16,
     }
+    if out_dtype == ttnn.bfloat8_b:
+        cfg["out_depth"] = 4
+    return cfg
 
 
 WH_DRAM_CFG_BF16: dict = {
