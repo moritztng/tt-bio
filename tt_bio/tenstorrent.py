@@ -392,9 +392,9 @@ TRANSITION_W_CHUNK_SIZE = 1024
 SEQ_LEN_MORE_CHUNKING = 1536
 # (tokens, DRAM bytes) of the largest fold measured with the pair unchunked on a small-grid part, at the widest
 # served pair. `_apply_grid_thresholds` scales it to the open part's DRAM.
-# The DRAM figure is what that chip's allocator reports, 32 B under a GiB on each of 12 banks. Written as a
-# round 12 GiB it put the measured chip itself one bucket down, at 1504.
-_UNCHUNKED_MEASURED = (1536, 12 * (2 ** 30 - 32))
+# Wormhole Galaxy's allocator reports 1,040,187,360 B/bank (992 MiB - 32 B, 32 MiB/bank reserved); using 1 GiB
+# rounded the measured chip itself down to 1504 and tripped a 2.7x-3.0x cliff at 1536 tokens.
+_UNCHUNKED_MEASURED = (1536, 12 * (992 * 2 ** 20 - 32))
 # Row-block height for the trimul's row-local projections. One number so the input and output
 # projections cannot drift apart; a tile multiple, so a block boundary never splits a tile and the
 # blocks stay bit-exact against the whole-tensor result.
@@ -12804,7 +12804,8 @@ class TriangleMultiplication(Module):
                     and _bmm_res.rot_pays(out.device(), H) and keeps_whole(out, moves(out)[2]))
         def pk_rot(out):
             # `bmm_res.matmul(rot=)`: rotate x for T2PK so channel reads spread across all DRAM banks.
-            return (t2pk_first and _trimul_tail.T2PK_ROT and not af2 and not rows_tail_now()
+            return (t2pk_first and (_trimul_tail.T2PK_ROT or os.environ.get("TT_BIO_T2PK_ROT") == "1")
+                    and not af2 and not rows_tail_now()
                     and c_done == 0 and int(out.shape[1]) == self._hidden
                     and _bmm_res.rot_pays(out.device(), H))
         x_cm_rot = False             # x_cm was written page-rotated (`cm_rot`)
@@ -22185,7 +22186,7 @@ class Diffusion(Module):
             large_seq_len=large_seq_len,
         )
         q = ttnn.reshape(q, (B, NW * ATOM_WINDOW, D))
-        sp_ok = lever("dit_sparse_a2t") and not is_wormhole() and not ops.taping()
+        sp_ok = lever("dit_sparse_a2t") and not ops.taping()
         a2t_pc = None
         if sp_ok and q.dtype == ttnn.bfloat16 and D == 128 and int(self.atom_to_token_weight.shape[-1]) == 768:
             mt_all = (B * NW * ATOM_WINDOW) // 32
@@ -23010,7 +23011,7 @@ class DiffusionModule(TorchWrapper):
                 ),
             )
             self._cache_set("atom_to_token_normed", atom_to_token_normed_tt)
-            if lever("dit_sparse_a2t") and not is_wormhole():
+            if lever("dit_sparse_a2t"):
                 dev = self.module.device
                 st_a2t, ks_a2t = _sparse_bmm.build_window_meta(atom_to_token.transpose(1, 2), dev)
                 st_t2a, ks_t2a = _sparse_bmm.build_window_meta(atom_to_token, dev)
