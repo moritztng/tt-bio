@@ -19,6 +19,12 @@
 namespace ckernel {
 namespace sfpu {
 
+#ifdef ARCH_BLACKHOLE
+constexpr uint32_t SIG_LUT2_MOD = 6;  // FP16 6-entry TABLE1 (bit 1) | SGN_RETAIN (bit 2)
+#else
+constexpr uint32_t SIG_LUT2_MOD = 4;  // WH B0: FP16 6-entry (0) | SGN_RETAIN (bit 2)
+#endif
+
 ALWI void _sig_lut2_load_imm32_(uint32_t dest, uint32_t val) {
     TT_SFPLOADI(dest, 10, val & 0xFFFFu);
     TT_SFPLOADI(dest, 8, (val >> 16) & 0xFFFFu);
@@ -46,13 +52,13 @@ __attribute__((always_inline)) inline void _sig_lut2_rows_() {
     TTI_SFPLOAD(p_sfpu::LREG3, 0, ADDR_MOD_7, 0);
     TTI_SFPMUL(p_sfpu::LREG3, 14, p_sfpu::LCONST_0, p_sfpu::LREG3, 0);
     TTI_SFPNOP;
-    TTI_SFPLUTFP32(p_sfpu::LREG7, 6);
+    TTI_SFPLUTFP32(p_sfpu::LREG7, SIG_LUT2_MOD);
 #define _SIG_LUT2_STEP_(D)                                                          \
     TTI_SFPLOAD(p_sfpu::LREG3, 0, ADDR_MOD_7, 2 * ((D) + 1));                       \
     TTI_SFPMAD(p_sfpu::LREG7, 13, 12, p_sfpu::LREG7, 0);                            \
     TTI_SFPMUL(p_sfpu::LREG3, 14, p_sfpu::LCONST_0, p_sfpu::LREG3, 0);              \
     TTI_SFPSTORE(p_sfpu::LREG7, 0, ADDR_MOD_7, 2 * (D));                            \
-    TTI_SFPLUTFP32(p_sfpu::LREG7, 6)
+    TTI_SFPLUTFP32(p_sfpu::LREG7, SIG_LUT2_MOD)
     _SIG_LUT2_STEP_(0);
     _SIG_LUT2_STEP_(1);
     _SIG_LUT2_STEP_(2);
