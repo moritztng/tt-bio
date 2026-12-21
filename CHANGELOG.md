@@ -5,6 +5,17 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
 
 ## [Unreleased]
 
+### Added
+- **Opt-in Blackhole RFD4 lever `trimul_t1_lut2z_c4`** (`rfn-bh-t1-sweep`, D-rfn-345; in `LEVERS`,
+  `UNGRADED_LEVERS`, and `TRAIN_DROPS`, off all default lever sets): zero-leakage LUT2 sigmoid
+  (`sigpoly=4`), stall-free packer sigmoid, `T1WFL=1`, and `T1_WPAIR_TRID=1` on both T1 legs, plus
+  `pair4=0` (`T1_GATH_WR=2`), `T1ZPRE=3`, `T1_FGD=4`, `T1_GOUT_FL=4`, `T1_Q_ORDER=2` on non-OR `tri_in`
+  (`pair4=1`, `T1ZPRE=2` kept on `T1OR` `tri_out`). `grade128` (`n=64`/arm, `1293-1312 MHz`) PASS binder
+  grade (`whole` Rg `p=0.943153`, `chainB` Rg `p=0.9909`, `+2.45% @1350`); shared-box `< 1200 MHz` ABBA:
+  `512 b4 +1.00% @1350` (`3/3` pairs positive), `256 b32 +0.94% @1350` (`3/3` pairs positive); CIF parity
+  `all_ok=true`, zero non-finite. Kept opt-in pending a clean `>= 1200 MHz` re-time
+  ([details](docs/tuning-flags.md#tt_bio_levers)).
+
 ### Changed
 - **ESMFold2 (6B) Blackhole `--fast` 3.0x stack** (`2ebdaa3007`, `1d31d0f72e`, zero env vars, 160 W Blackhole
   Galaxy, `cfcb_512`): promotes `T2PK_ROT` / `t2pk` / `pair_trans_pb h2` / `lnf3` / `10x12` / `edm_step` / `aqr`
