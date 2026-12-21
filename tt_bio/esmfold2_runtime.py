@@ -2099,9 +2099,8 @@ LEVERS_FAST = ("normal+trimul_b8in+transition_ws+trimul_gin+trimul_t2g+trimul_gi
 # (g2, 44 paired folds per model): ESMFold2 passes (DockQ +0.0167, CA-lDDT +0.0008, docking 32 -> 33 of 44),
 # ESMFold2-Fast fails (tm -0.0062, CI [-0.0121, -0.0010] excludes 0). Both models share one set per mode, so Wormhole
 # takes the T1/T2 stack in --fast only.
-_BH_ONLY = ("ws_ln_resid", "ef2_opm_proj")
-_BH_NORMAL_ONLY = ("trimul_t1", "trimul_t1_c256", "trimul_t2", "trimul_t2cm", "trimul_t1w8", "trimul_t1_psig",
-                   "trimul_t1g8")
+_BH_ONLY = ("ef2_opm_proj",)
+_BH_NORMAL_ONLY = ("trimul_t1g8",)
 # Wormhole's normal mode folds with the LM in bfp8 (load_ttnn_esmfold2) and adds ef2_lm_combine to LEVERS_NORMAL.
 # The pair SwiGLU kernel was Wormhole-only in normal mode until bnwg (above); its Wormhole grade:
 # Without transition_ws ESMFold2's pair FFN runs row-blocked, 65 ms a call against 10 ms, and a 512 aa fold takes
@@ -2139,10 +2138,25 @@ _BH_NORMAL_ONLY = ("trimul_t1", "trimul_t1_c256", "trimul_t2", "trimul_t2cm", "t
 # ef2_conf_flat is excluded from WH normal because it shifted ef2f 256 pLDDT 0.9454 -> 0.9453 (pTM 0.9699 -> 0.9695)
 # in w38-ef2f256-bisect2; every lever below matched base CIF digests across 256 and 512.
 # Paired with `_WH_NORMAL_KNOBS` below (strictly saved/restored inside `fold_scope`).
+# Wave 42/43 WH normal T1+T2 (without trimul_t1g8, keeping g_out bf16) + ws_ln/t2_sbw4/wmc + atom/disto/cond_pair_ws
+# (Galaxy .103, 1000 MHz, interleaved base1/arm/base2):
+#   ef2f 256:  4.280 -> 3.748 s (-12.43%);  esmf 256:  6.595 -> 5.695 s (-13.65%)
+#   ef2f 512: 12.864 -> 10.900 s (-15.27%); esmf 512: 21.329 -> 18.094 s (-15.17%)
+#   ef2f 1280: 97.926 -> 74.179 s (-24.25%)
+# Graded on all 4 normal-bar sets (11 complexes x seeds x 5 samples, 0 non-finite, state/spd/grades-spd-m-esmfold-8/w4{2,3}-norm-*):
+#   ef2f_512 (44f):  PASS (dockq +0.0006, lddt +0.0006, tm +0.0017, plddt +0.0006)
+#   esmf_512 (44f):  PASS (dockq +0.0070, lddt +0.0021, tm +0.0035, plddt +0.0006)
+#   esmf_full (44f): PASS (dockq +0.0346 [+0.0013,+0.0789], lddt +0.0035 [+0.0005,+0.0076], lrmsd -4.959, docking 32->34/44)
+#   ef2f_full (88f, w42 seeds 101-104 + w43 seeds 201-204): PASS (dockq +0.0011 [-0.0029,+0.0046],
+#     lddt -0.0010 [-0.0026,+0.0002], tm -0.0006 [-0.0034,+0.0019], plddt +0.0003, docking 48->48/88,
+#     most-reproducible 5/11 complexes median 0.242 A; w42 44f alone lddt -0.0015 [-0.0029,-0.0003],
+#     w43 44f alone PASS lddt -0.0005 [-0.0027,+0.0012]).
 _WH_NORMAL_EXTRA = (
     "+ef2_lm_combine+lm_qk_chain+trimul_t2fold+trimul_gin_w8+ef2_msa_ffn+trimul_x8+pair_x8t"
     "+ef2_keep_mul+ef2_conf_rm+ef2_atom_a2t_relu+ef2_atom_sparse_bmm+ef2_atom_gather_emb"
     "+dit_qsplit+dit_gres+dit_gres_96+adaln_at+ef2_step_rm"
+    "+ws_ln_t1l1+t2_sbw4+trimul_t2_wmc+ef2_atom_rms_adaln+ef2_atom_qknorm_rope"
+    "+ef2_atom_out_res+ef2_atom_ffn_fused+ef2_disto_lane+ef2_cond_pair_ws"
 )
 # lm_gate_ng keeps the 6B's SwiGLU gate on binary_ng in both modes (esmc._lm_gate_legacy, on for Wormhole elsewhere):
 # the legacy multiply is graded on ESMC's embeddings (6B pcc vs fp32 -0.00002 / +0.00001), not yet on a fold.
@@ -2214,7 +2228,7 @@ _WH_FAST_EXTRA = (
     # w38-fast-grade-sig6lnf3 (4/4 fast-bar PASS, 0 non-finite across 176 full-set folds on d7afb89d65):
     # +trimul_sig6 + T1_LN_FUSED=3 (w33/w39 at 1000 MHz: ef2f 1280 -> 54.918 s, esmf 512 15.165->14.940 s,
     # ef2f 512 9.059->8.998 s; trimul_sig_lut2 is BH-only so WH selects SIGPOLY=2).
-    "+ws_ln_resid+ws_ln_t1l1+t2_sbw4+trimul_t2_wmc+trimul_sig6"
+    "+ws_ln_t1l1+t2_sbw4+trimul_t2_wmc+trimul_sig6"
 )
 # lm_sdpa_stock keeps the LM's stock SDPA over the full mask on both arches (esmc._key_lens, shsdpa elsewhere);
 # lm_ln_stock its ttnn.layer_norm where ESMC runs ln_split (esmc._ln).
@@ -2371,10 +2385,24 @@ _BH_KNOBS = (
 
 
 _WH_NORMAL_KNOBS = (
+    ("trimul_tail", "T1_NB", {(12, 16, 12): 8, (8, 16, 8): 4}),
+    ("trimul_tail", "T1_GATH_WR", 2),
+    ("trimul_tail", "T1_H_OUTER", True),
+    ("trimul_tail", "T1_RR", True),
+    ("trimul_tail", "T1_LN_BATCH", 2),
+    ("trimul_tail", "T1_ZPRE", 3),
+    ("trimul_tail", "T1_LN_FUSED", 3),
     ("trimul_tail", "T2_GPACE", 2),
     ("trimul_tail", "T2_STAGE_DBL", True),
     ("trimul_tail", "T2_LN_BATCH", True),
     ("trimul_tail", "T2_LN_FUSED", 3),
+    ("trimul_tail", "T2_WOVERLAP", True),
+    ("trimul_tail", "T2_LN_FAST", True),
+    ("trimul_tail", "T2_XPACE", 4),
+    ("pair_swiglu_ws", "WS_LN_BLK", 4),
+    ("pair_swiglu_ws", "WS_LN_FAST", True),
+    ("esmfold2_runtime", "EF2_INJECT_FUSE", True),
+    ("esmfold2", "EF2_DIFF_FUSE", True),
     ("bmm_res", "DRAM_TAIL_SPLIT", 8),
 )
 
