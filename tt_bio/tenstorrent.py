@@ -1193,7 +1193,7 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
           "dit_shoist", "triatt_ln", "apb_ln", "ws_lofi", "ws_lut2", "ws_chain", "ws_resid2", "ws_hsplit", "dit_kc", "dit_mask16", "trimul_sig6", "trimul_sig_lut2", "trimul_t1_lut2z", "trimul_gin_fuse",
           "dit_cond_jit", "relp_gather", "apb_cat", "dit_qkvf", "trimul_bres", "atomp_dev", "ie_dev", "lm_qk_chain",
           "lm_gate_ng", "lm_sdpa_stock", "lm_ln_stock", "lm_k64", "lm_linear", "triatt_hifi2", "dit_cond_jcat", "triatt_lofi", "triatt_lofi_sn", "triatt_k1", "ef2_atom_rope", "trunk_hifi2", "dit_sigf32",
-          "triatt_ln_b8", "triatt_ln_b8g", "trimul_t1w8", "atom_l1", "trimul_gin_w8", "dit_l1", "opm_b8cfg", "trimul_bres_bh", "ws_psilu",
+          "triatt_ln_b8", "triatt_ln_b8g", "triatt_ln_w8", "trimul_t1w8", "atom_l1", "trimul_gin_w8", "dit_l1", "opm_b8cfg", "trimul_bres_bh", "ws_psilu",
           "trimul_t1_c448g2",
             "trimul_t2fold", "dit_mask8", "trimul_bres_b8", "ws_b8_plain", "dit_shard", "dit_shoist_mm", "dit_step_mm", "dit_fc123g", "dit_tl1", "dit_cond_grid", "dit_cond_l1", "dit_act_l1", "trimul_t1_psig", "trimul_t2_psig", "pz_device", "dit_mod16", "pair_mm_tr", "triatt_q10", "bres_ta_hifi3", "pair_block", "pair_tail",
            "pair_bias_rms", "pair_write_res", "dit_cond_steps", "trimul_bres_hifi2", "pair_tail_small", "pair_bf16z",
@@ -1245,7 +1245,7 @@ UNGRADED_LEVERS = frozenset({"trimul_t2pk", "trimul_ln_fused", "trimul_skip_ones
                              "dit_shoist", "triatt_ln", "apb_ln", "ws_lofi", "ws_lut2", "ws_chain", "ws_resid2", "ws_hsplit", "dit_kc", "dit_mask16", "trimul_sig6", "trimul_sig_lut2", "trimul_t1_lut2z", "trimul_gin_fuse",
                              "dit_cond_jit", "relp_gather", "apb_cat", "dit_qkvf", "triatt_hifi2", "dit_cond_jcat",
                              "triatt_lofi", "triatt_lofi_sn", "triatt_k1", "ef2_atom_rope", "trunk_hifi2", "dit_sigf32", "triatt_ln_b8",
-                             "triatt_ln_b8g", "trimul_t1w8", "trimul_gin_w8", "opm_b8cfg", "trimul_bres_bh", "ws_psilu",
+                             "triatt_ln_b8g", "triatt_ln_w8", "trimul_t1w8", "trimul_gin_w8", "opm_b8cfg", "trimul_bres_bh", "ws_psilu",
                              "trimul_t1_c448g2",
                              "trimul_t2fold", "dit_mask8", "trimul_bres_b8", "ws_b8_plain", "dit_shoist_mm", "dit_step_mm", "dit_fc123g",
                              "trimul_t1_psig", "dit_mod16", "pair_mm_tr", "triatt_q10", "pair_block", "pair_tail",
@@ -14654,8 +14654,15 @@ class TriangleAttention(Module):
             # Not after a starting `triatt_sdpa_tail`, which wrote its sum only to z^T ("zt_only"): x is stale then.
             zt = getattr(self, "_zt", None)
             zt_only = bool(zt) and len(zt) > 1 and zt[1] == "zt_only"
+            _qkvgb_w = self.qkvgb_weight
+            if _qkvgb_w is not None and lever("triatt_ln_w8") and _qkvgb_w.dtype == ttnn.bfloat16:
+                _w8 = getattr(self, "_qkvgb_weight_b8", None)
+                if _w8 is None:
+                    _w8 = ttnn.typecast(_qkvgb_w, ttnn.bfloat8_b, memory_config=_qkvgb_w.memory_config())
+                    self._qkvgb_weight_b8 = _w8
+                _qkvgb_w = _w8
             fused = (_triatt_ln.ln_qkvgb_heads(
-                x, self.layer_norm_weight, self.layer_norm_bias, self.qkvgb_weight,
+                x, self.layer_norm_weight, self.layer_norm_bias, _qkvgb_w,
                 _mm_generic.ckc_args(self.compute_kernel_config), self.n_heads, self.head_dim,
                 int(self.bias_weight.shape[-1]), tuple(COMPUTE_GRID_MAIN), transposed=True, pitch=pitch_ok,
                 bias_heads=bias_heads) if self.ending and fusable and not zt_only else None)
@@ -14700,6 +14707,13 @@ class TriangleAttention(Module):
                     and int(self.bias_weight.shape[-1]) <= 32
                 )
                 w_qkvgb = self._get_qkvgb_prescaled() if prescale_ok else self.qkvgb_weight
+                if lever("triatt_ln_w8") and w_qkvgb.dtype == ttnn.bfloat16:
+                    _ck = "_qkvgb_weight_prescaled_b8" if prescale_ok else "_qkvgb_weight_b8"
+                    _w8 = getattr(self, _ck, None)
+                    if _w8 is None:
+                        _w8 = ttnn.typecast(w_qkvgb, ttnn.bfloat8_b, memory_config=w_qkvgb.memory_config())
+                        setattr(self, _ck, _w8)
+                    w_qkvgb = _w8
                 fused = _triatt_ln.ln_qkvgb_heads(
                     x, self.layer_norm_weight, self.layer_norm_bias, w_qkvgb,
                     _mm_generic.ckc_args(self.compute_kernel_config), self.n_heads,
