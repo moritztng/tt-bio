@@ -158,7 +158,28 @@ void kernel_main() {
 #else
     constexpr uint32_t PK_PIPE = 1;
 #endif
+#if defined(T2_PK_PREFETCH) && T2_PK_PREFETCH > 0
+    constexpr uint32_t PK_PREFETCH = T2_PK_PREFETCH;
+    static_assert(PK_PIPE == 1, "T2_PK_PREFETCH requires PK_PIPE == 1");
+    static_assert(PK_PREFETCH <= Kt, "T2_PK_PREFETCH exceeds Kt");
+#else
+    constexpr uint32_t PK_PREFETCH = 0;
+#endif
     const uint32_t txi = get_tile_size(xin_cb);
+    auto read_x_blocks = [&](uint32_t unit, uint32_t ct_start, uint32_t ct_end) {
+        const uint32_t bb = unit / (St * St), blk = unit % (St * St);
+        for (uint32_t ct0 = ct_start; ct0 < ct_end; ct0 += PK_PIPE) {
+            cb_reserve_back(xin_cb, 32 * PK_PIPE);
+            uint32_t wx = get_write_ptr(xin_cb);
+            for (uint32_t d = 0; d < PK_PIPE; ++d) {
+                uint32_t page = (bb * Kt * 32 + (ct0 + d) * 32) * St * St + blk;
+                for (uint32_t c = 0; c < (NOREAD ? 0 : 32); ++c, wx += txi, page += St * St)
+                    noc_async_read_page(page, x, wx);
+            }
+            noc_async_read_barrier();
+            cb_push_back(xin_cb, 32 * PK_PIPE);
+        }
+    };
     (void)tb;
 #else
     constexpr uint32_t RS = 1;
@@ -168,18 +189,7 @@ void kernel_main() {
         const uint32_t u = m0 + b / BPU;   // u / St = bb * St + it
         const uint32_t m = ((u / St) * 32 + (b % BPU) * Mb) * St + u % St;
         if (b % BPU == 0) {
-            const uint32_t bb = u / (St * St), blk = u % (St * St);
-            for (uint32_t ct0 = 0; ct0 < Kt; ct0 += PK_PIPE) {
-                cb_reserve_back(xin_cb, 32 * PK_PIPE);
-                w = get_write_ptr(xin_cb);
-                for (uint32_t d = 0; d < PK_PIPE; ++d) {
-                    uint32_t page = (bb * Kt * 32 + (ct0 + d) * 32) * St * St + blk;
-                    for (uint32_t c = 0; c < (NOREAD ? 0 : 32); ++c, w += txi, page += St * St)
-                        noc_async_read_page(page, x, w);
-                }
-                noc_async_read_barrier();
-                cb_push_back(xin_cb, 32 * PK_PIPE);
-            }
+            read_x_blocks(u, (PK_PREFETCH > 0 && b > 0) ? PK_PREFETCH : 0, Kt);
         }
 #else
         const uint32_t m = m0 + b * Mb;
@@ -223,6 +233,13 @@ void kernel_main() {
         cb_push_back(g_cb, Mb * gt);
 #ifndef T2_ZW
         cb_push_back(z_cb, Mb * Nt);
+#endif
+#ifdef T2_RETILE
+        if constexpr (PK_PREFETCH > 0) {
+            if ((b % BPU == BPU - 1) && (b + 1 < nblocks)) {
+                read_x_blocks(u + 1, 0, PK_PREFETCH);
+            }
+        }
 #endif
     }
 }
