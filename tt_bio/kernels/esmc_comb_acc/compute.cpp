@@ -50,6 +50,7 @@ void kernel_main() {
     const uint32_t wk_bits = get_arg_val<uint32_t>(1);
     if (nr == 0) return;
 
+    binary_op_init_common(cb_x, cb_scaler, cb_tmp);
     cb_wait_front(cb_scaler, 1);
     cb_wait_front(cb_eps, 1);
 
@@ -108,8 +109,7 @@ void kernel_main() {
                 cb_wait_front(cb_norm, n);
                 cb_wait_front(cb_acc_in, n);
                 cb_reserve_back(cb_out, n);
-                reconfig_data_format(cb_acc_in, cb_norm);
-                pack_reconfig_data_format(cb_out);
+                binary_op_init_common(cb_acc_in, cb_norm, cb_out);
                 add_tiles_init(cb_acc_in, cb_norm, false);
                 tile_regs_acquire();
                 for (uint32_t j = 0; j < n; ++j) {
