@@ -2,7 +2,6 @@
 // FPU of3_edm_post writer (RISCV_1 / NOC_1): gathers cols 0..2 from fp32 TILE cb_xo and writes RM 384 B/page.
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
-#include "api/dataflow/dataflow_api_addrgen.h"
 
 static inline void gather_xyz_f32(const uint32_t* src, uint32_t* dst) {
     for (uint32_t a = 0; a < 16; ++a) {

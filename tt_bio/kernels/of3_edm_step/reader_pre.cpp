@@ -3,7 +3,6 @@
 // Reads compact RM pages (x:384B, m:128B, nz:384B/192B, meta:80B), scatters cols 0..2 into fp32 TILE CBs.
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
-#include "api/dataflow/dataflow_api_addrgen.h"
 
 static inline float bf16_to_f32(uint16_t h) {
     uint32_t u = static_cast<uint32_t>(h) << 16;

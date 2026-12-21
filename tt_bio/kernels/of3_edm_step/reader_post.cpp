@@ -3,7 +3,6 @@
 // Reads ru (bf16 TILE), compact RM xnm/m/xn/meta, scatters cols 0..2 into fp32 TILE CBs.
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
-#include "api/dataflow/dataflow_api_addrgen.h"
 
 static inline void scatter_xyz_f32(const uint32_t* src, uint32_t* dst) {
     for (uint32_t a = 0; a < 16; ++a) {
