@@ -783,12 +783,15 @@ class OF3DiffusionTransformer(Module):
         return mask_bias, ttnn.from_torch(tmc_p, layout=ttnn.TILE_LAYOUT, device=self.device,
                                           dtype=self._act_dtype)
 
-    def _wide_lin(self, x, w, bias=None, activation=None):
+    def _wide_lin(self, x, w, bias=None, activation=None, out_dt=None):
         """One of dit_shoist's wide [rows, 384] x [384, 36864] linears. On Wormhole, up to 512 rows, a 2D multicast
         program whose output block (2 x 18 tiles) fits L1: ttnn's auto program for this shape takes 1146 us at
         1000 MHz, this one 922 us at the same fidelity and accumulation, rel. RMS error vs fp32 equal (shw, op_probe
         sw). Else ttnn's choice."""
         blk = self.blocks[0]
+        if out_dt is not None and not blk._wormhole:
+            return ttnn.linear(x, w, bias=bias, activation=activation, dtype=out_dt,
+                               compute_kernel_config=blk._lin_ckc(), core_grid=_T.CORE_GRID_MAIN)
         g = x.device().compute_with_storage_grid_size()
         mt, nt = -(-x.padded_shape[-2] // TILE), w.padded_shape[-1] // TILE
         pm, pn = -(-mt // g.y), -(-nt // g.x)
@@ -824,16 +827,20 @@ class OF3DiffusionTransformer(Module):
             blk = self.blocks[0]
             sig_cons = (not blk._wormhole and _T.lever("dit_sig_cons")
                         and _T.lever("dit_gres_96") and _T.lever("dit_fc12g_b2a_96"))
+            b8_adaln = (not blk._wormhole and _T.lever("adaln_at")
+                        and os.environ.get("TT_BIO_OF3_ADALN_B8OUT") == "1")
+            b8_dt = ttnn.bfloat8_b if b8_adaln else None
             if not blk._wormhole and _T.lever("dit_sig_bf16"):
                 from . import sig_bf16 as _sig_bf16
-                sc_out = (lin(s_hat, sc_w, sc_b) if sig_cons
+                sc_out = (lin(s_hat, sc_w, sc_b, out_dt=b8_dt) if sig_cons
                           else _sig_bf16.sigmoid(lin(s_hat, sc_w, sc_b), in_place=True, depth=8))
                 g_out = (lin(s_d, g_w, g_b) if sig_cons
                          else _sig_bf16.sigmoid(lin(s_d, g_w, g_b), in_place=True, depth=8))
             else:
-                sc_out = lin(s_hat, sc_w, sc_b) if sig_cons else lin(s_hat, sc_w, sc_b, "sigmoid")
+                sc_out = (lin(s_hat, sc_w, sc_b, out_dt=b8_dt) if sig_cons
+                          else lin(s_hat, sc_w, sc_b, "sigmoid"))
                 g_out = lin(s_d, g_w, g_b) if sig_cons else lin(s_d, g_w, g_b, "sigmoid")
-            return (s_hat, sc_out, lin(s_hat, sb_w), g_out, sig_cons)
+            return (s_hat, sc_out, lin(s_hat, sb_w, out_dt=b8_dt), g_out, sig_cons)
         if self.blocks[0].s16:
             return (ttnn.typecast(s_d, ttnn.bfloat16),
                     ttnn.typecast(ttnn.layer_norm(s_d, epsilon=1e-5,
