@@ -46,7 +46,6 @@ ZT_R_OVERRIDE = 0
 K_BUF_OVERRIDE = 0
 Q_CHUNK_OVERRIDE = 0
 # Bit-exact Blackhole switches for sdpa_tail (0/False reverts to legacy sdpa_standard / unsplit writer)
-WH_OPT = 0  # opt-in WH bitmask for A/B: 1=zt_split, 2=zt_var_blk, 4=zin_early, 8=read_pace, 16=zin_prefetch
 ALIGN1_PLAIN = True
 PACK_ODD_EDGE = True
 QK_SEED_SRCB = 4
@@ -58,7 +57,7 @@ SUBEXP_MATH_TILES = 6  # tiles of SUBEXP run on TRISC_MATH in v4 (remainder on T
 ZT_NCRISC_TILES = 3  # q-tiles of z^T (capped at Sq_chunk_t // 2) offloaded from BRISC/NOC_1 to NCRISC/NOC_0
 ZIN_PREFETCH = True  # issue z_in and next g async reads before AG so noc_async_read_barrier overlaps AG
 READ_PACE = 8  # NOC read pacing (tiles per noc_async_read_barrier; 0 = legacy 64 / unpaced)
-ZT_VAR_BLK = True  # paced 2-buf R<=8 z^T staging with b_align=1 and stateful NOC_0/NOC_1 packet writes (BH only)
+ZT_VAR_BLK = True  # paced 2-buf R<=8 z^T staging with b_align=1 and stateful NOC_0/NOC_1 packet writes
 ZIN_EARLY = True  # issue z_in(nb) DRAM reads right after cb_z_out(nb-1) arrives, overlapping stage_zt_row (BH only)
 KV_TRID = True  # forward K/V over KV-chain with TRID_KV=1 so flush never waits on TRID_ZOUT (BH only)
 EXP_CONT = True  # continuous multi-tile SFPLOADMACRO EXP without inter-tile CFG/drain stalls (BH only)
@@ -297,12 +296,12 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
     )
     use_streaming = use_v4
     wh = is_wormhole()
-    use_zt_split = bool(out_t) and (ZT_NCRISC_TILES > 0) and (not wh or bool(WH_OPT & 1))
-    zt_var_blk = bool(ZT_VAR_BLK) and bool(out_t) and (not wh or bool(WH_OPT & 2))
-    zin_early = bool(ZIN_EARLY) and (not wh or bool(WH_OPT & 4))
+    use_zt_split = bool(out_t) and (ZT_NCRISC_TILES > 0) and (not wh)
+    zt_var_blk = bool(ZT_VAR_BLK) and bool(out_t)
+    zin_early = bool(ZIN_EARLY) and (not wh)
     kv_trid = bool(KV_TRID) and (not wh)
-    read_pace = int(READ_PACE) if (not wh or bool(WH_OPT & 8)) else 0
-    zin_prefetch = bool(ZIN_PREFETCH) and (not wh or bool(WH_OPT & 16))
+    read_pace = 0 if wh else int(READ_PACE)
+    zin_prefetch = bool(ZIN_PREFETCH) and (not wh)
     use_reader_tail = use_zt_split or (read_pace > 0) or kv_trid
     zt_split_m = Sq_chunk_t - min(int(ZT_NCRISC_TILES), Sq_chunk_t // 2) if use_zt_split else Sq_chunk_t
     keep_cbs = {29} if use_v4 else set()  # cb_sum_A for ping-pong deferred GATE(nb-1)
@@ -637,7 +636,7 @@ def sdpa_tail(q, k, v, mask, g, wo, z_in, z_out, scale: float,
            int(TAIL_STREAMING), int(SUBEXP_MATH_TILES),
            int(ZT_NCRISC_TILES), bool(ZIN_PREFETCH), int(READ_PACE),
            bool(ZT_VAR_BLK), bool(ZIN_EARLY), bool(KV_TRID),
-           bool(EXP_CONT), int(FAST_RECIP), bool(PACK_ODD_EDGE), int(WH_OPT), struct.pack("f", float(scale)))
+           bool(EXP_CONT), int(FAST_RECIP), bool(PACK_ODD_EDGE), struct.pack("f", float(scale)))
     if key not in _CACHE:
         _CACHE[key] = _build(q.device(), q, k, v, mask, g, wo, z_in, z_out, scale, rows, out_t, ckc, grid)
     e = _CACHE[key]

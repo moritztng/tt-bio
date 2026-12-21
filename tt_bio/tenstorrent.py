@@ -14530,8 +14530,8 @@ class TriangleAttention(Module):
             transposed = self.ending and fused is None
             if fused is None and fusable:
                 sdpa_l1 = (
-                    "qgb"
-                    if (not is_wormhole() and lever("triatt_sdpa_tail") and add_to_input and not ops.taping()
+                    ("g" if is_wormhole() else "qgb")
+                    if (lever("triatt_sdpa_tail") and add_to_input and not ops.taping()
                         and not (_FP32_SOFTMAX or (self.fp32_softmax and not (_fused_hifi_on(self.fused_hifi) and lever("triatt_sdpa_f32s")))
                                  or _TRIATT_DUALPROBE or self.subtile or self.o_bias is not None)
                         and self.head_dim == 32 and self.n_heads in (4, 8, 12, 16)
