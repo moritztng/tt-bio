@@ -13,7 +13,7 @@ def test_t1_or_lever_is_opt_in_only():
     assert name in T.LEVERS
     assert name in T.UNGRADED_LEVERS
     assert name in R.TRAIN_DROPS
-    # Must stay off in every default lever set on both Wormhole and Blackhole.
+    # Must stay off on Wormhole and in arch-neutral default lever sets.
     assert name not in R.WH_T1_LEVERS
     assert name not in R.WH_NORMAL_LEVERS
     assert name not in R.WH_FAST_LEVERS

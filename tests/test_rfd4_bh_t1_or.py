@@ -23,12 +23,14 @@ def _bh_kw(**overrides):
     return kw
 
 
-def test_bh_t1_or_lever_is_opt_in_only():
+def test_bh_t1_or_lever_is_bh_default_only():
     name = "trimul_t1_or"
     assert name in T.LEVERS
     assert name in T.UNGRADED_LEVERS
     assert name in R.TRAIN_DROPS
-    for s in (R.BH_NORMAL_LEVERS, R.BH_FAST_LEVERS, R.BH_T1_LEVERS,
+    for s in (R.BH_NORMAL_LEVERS, R.BH_FAST_LEVERS, R.BH_T1_OR_LEVERS):
+        assert name in s
+    for s in (R.BH_T1_LEVERS,
               R.WH_NORMAL_LEVERS, R.WH_FAST_LEVERS, R.WH_T1_LEVERS,
               R.NORMAL_LEVERS, R.FAST_LEVERS, T.FAST_LEVERS):
         assert name not in s
