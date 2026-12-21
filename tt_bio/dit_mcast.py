@@ -377,7 +377,7 @@ def interleave_w3_8x8(w_gt, w_sw, w_ab):
 
 
 def fc12g_b2a_8x8(a, w3_8, w_ba, gate, resid, ckc, *, memory_config=None,
-                  sig_gate=False, sig_bf16=False):
+                  sig_gate=False, sig_bf16=False, mul_fpu=False):
     """Zero-RTA 64-core (8x8) Wormhole/Blackhole fused L1-resident transition (1-hop Ring All-Gather):
     `out = resid + gate * ((silu(a @ w_gt) * (a @ w_sw) * (a @ w_ab)) @ w_ba)`.
     Uses ~716 KiB L1 (470 KiB spare on WH). Returns None if ineligible.
@@ -425,7 +425,7 @@ def fc12g_b2a_8x8(a, w3_8, w_ba, gate, resid, ckc, *, memory_config=None,
     from tt_bio.tenstorrent import device_generation
     gen = device_generation()
     key = (
-        gen, id(dev), gx, gy, g_stride, bool(sig_gate), bool(sig_bf16),
+        gen, id(dev), gx, gy, g_stride, bool(sig_gate), bool(sig_bf16), bool(mul_fpu),
         a.dtype, w3_8.dtype, w_ba.dtype, gate_t.dtype, resid.dtype, out.dtype,
         a.memory_config().buffer_type, w3_8.memory_config().buffer_type, w_ba.memory_config().buffer_type,
         gate_t.memory_config().buffer_type, resid.memory_config().buffer_type, out.memory_config().buffer_type,
@@ -477,6 +477,8 @@ def fc12g_b2a_8x8(a, w3_8, w_ba, gate, resid, ckc, *, memory_config=None,
             c_defs.append(("MM_GRES_SIG", "1"))
             if sig_bf16:
                 c_defs.append(("MM_GRES_SIG_BF16", "1"))
+        if mul_fpu:
+            c_defs.append(("FC12G_MUL_FPU", "1"))
 
         k_r = ttnn.KernelDescriptor(
             kernel_source=K_FC12G_B2A_8X8_R, core_ranges=all_crs, compile_time_args=r_ct,

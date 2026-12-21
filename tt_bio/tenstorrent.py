@@ -19230,6 +19230,7 @@ class ConditionedTransitionBlock(Module):
                     memory_config=out_mc or ttnn.DRAM_MEMORY_CONFIG,
                     sig_gate=isinstance(s_out, _SigColWin),
                     sig_bf16=isinstance(s_out, _SigBf16ColWin),
+                    mul_fpu=lever("dit_fc12g_fpu"),
                 ) if w3_8 is not None else None)
             if fused_out is not None:
                 ttnn.deallocate(a)

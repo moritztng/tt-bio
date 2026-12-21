@@ -76,6 +76,58 @@ static inline void _fc12g_mm_2x3_pack_gate(
     }
 }
 
+#ifdef FC12G_MUL_FPU
+static inline void _fc12g_mm_2x3_fpu(
+    uint32_t cb_a, uint32_t cb_w1, uint32_t cb_f32, uint32_t cb_out, uint32_t cb_mul,
+    uint32_t KB1, uint32_t NB1, bool first_block, bool do_silu, bool do_mul) {
+    if (do_mul) cb_wait_front(cb_mul, 6);
+    cb_reserve_back(cb_out, 6);
+    PACK((pack_reconfig_data_format(cb_out)));
+    for (uint32_t h = 0; h < 2; ++h) {
+        const uint32_t o_off = h * 3;
+        if (do_mul || h > 0) {
+            reconfig_data_format(cb_w1, cb_a);
+            mm_block_init_short(cb_a, cb_w1, false, 3, 1, KB1);
+        }
+        tile_regs_acquire();
+        for (uint32_t kb = 0; kb < NB1; ++kb) {
+            if (first_block && h == 0) {
+                cb_wait_front(cb_a, (kb + 1) * 16);
+                cb_wait_front(cb_w1, (kb + 1) * 24);
+            }
+            const uint32_t a_off = kb * 16 + h * KB1;
+            const uint32_t w_off = kb * 24;
+            for (uint32_t k = 0; k < KB1; ++k) {
+                matmul_block(cb_a, cb_w1, a_off + k, w_off + k * 3, 0, false, 3, 1, KB1);
+            }
+        }
+        if (do_mul) {
+            reconfig_data_format(cb_f32, cb_mul);
+            binary_dest_reuse_tiles_init<EltwiseBinaryType::ELWMUL, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_mul);
+            for (uint32_t c = 0; c < 3; ++c) {
+                binary_dest_reuse_tiles<EltwiseBinaryType::ELWMUL, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(
+                    cb_mul, o_off + c, c);
+            }
+        }
+        tile_regs_commit();
+        if (do_silu) {
+            PACK(TTI_SEMWAIT(p_stall::STALL_TDMA | p_stall::STALL_CFG, semaphore::t6_sem(semaphore::MATH_PACK),
+                             p_stall::STALL_ON_ZERO));
+            PACK(TT_SETC16(DEST_TARGET_REG_CFG_MATH_Offset_ADDR32, ckernel::packer::get_packer_dest_offset()));
+            for (uint32_t c = 0; c < 3; ++c) {
+                PACK((llk_math_eltwise_unary_sfpu_silu<true, DST_ACCUM_MODE>(c)));
+            }
+            PACK(TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU));
+        }
+        tile_regs_wait();
+        for (uint32_t c = 0; c < 3; ++c) pack_tile<true>(c, cb_out, o_off + c);
+        tile_regs_release();
+    }
+    if (do_mul) cb_pop_front(cb_mul, 6);
+    cb_push_back(cb_out, 6);
+}
+#endif
+
 void kernel_main() {
     constexpr uint32_t KB1 = get_compile_time_arg_val(0); // 8
     constexpr uint32_t NB1 = get_compile_time_arg_val(1); // 3
@@ -103,6 +155,21 @@ void kernel_main() {
             mm_block_init_short(cb_a, cb_w1, false, 3, 1, KB1);
             cb_wait_front(cb_w1, 72);
         }
+#ifdef FC12G_MUL_FPU
+        // p = 0: silu(a @ w_gt) -> cb_gate1[6] (in-DEST K=24 accum, zero cb_f32 spill)
+        _fc12g_mm_2x3_fpu(cb_a, cb_w1, cb_f32, cb_gate1, cb_gate1, KB1, NB1, sc == 0, true, false);
+        cb_pop_front(cb_w1, 72);
+
+        // p = 1: (a @ w_sw) * cb_gate1 -> cb_tmp[6] (in-DEST ELWMUL, zero extra mul_tiles pass)
+        cb_wait_front(cb_w1, 72);
+        _fc12g_mm_2x3_fpu(cb_a, cb_w1, cb_f32, cb_tmp, cb_gate1, KB1, NB1, false, false, true);
+        cb_pop_front(cb_w1, 72);
+
+        // p = 2: (a @ w_ab) * cb_tmp -> cb_b_local[6] (triggers ring all-gather!)
+        cb_wait_front(cb_w1, 72);
+        _fc12g_mm_2x3_fpu(cb_a, cb_w1, cb_f32, cb_b_local, cb_tmp, KB1, NB1, false, false, true);
+        cb_pop_front(cb_w1, 72);
+#else
         // p = 0: silu(a @ w_gt) -> cb_gate1[6]
         _fc12g_mm_2x3_pack_gate(cb_a, cb_w1, cb_f32, cb_gate1, KB1, NB1, sc == 0, true);
         cb_pop_front(cb_w1, 72);
@@ -158,6 +225,7 @@ void kernel_main() {
         cb_pop_front(cb_gate1, 6);
         cb_pop_front(cb_tmp, 6);
         cb_push_back(cb_b_local, 6);
+#endif
     }
     cb_pop_front(cb_a, 48);
 
