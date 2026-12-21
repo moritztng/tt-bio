@@ -87,6 +87,7 @@ TA_RINNER = False
 #: Auto-select TA_RB/TA_RINNER/a_depth on Wormhole bfp8 transpose_a when TA_RB == 1.
 #: Disabled after confirmed Inf/non-determinism on WH mt=11 (336/352 b4 tri_in) from a8703e610d.
 TA_RB_AUTO = False
+W_TRID = False
 #: Per-shape overrides used only when the opt-in `trimul_bres_bh_dram` lever is enabled on Blackhole.
 #: Tuned from live qb2 p300c-dev interleaved sweeps (100% bit-equal to default):
 #: splits b columns across NOC 0 (reader) and NOC 1 (writer) to balance DRAM traffic, with tail_split=2,
@@ -526,7 +527,7 @@ def _build_res_a(a, b, out, C, mt, kt, nt, ta, tb, fidelity, max_cores, abl=0, r
     path = ttnn.KernelDescriptor.SourceType.FILE_PATH
     r_defs = [("BRES_NO_B", "1")] * bool(abl & 8)
     import os as _os
-    w_trid = _os.environ.get("BR_W_TRID") == "1" and out_depth >= 2
+    w_trid = (_os.environ["BR_W_TRID"] == "1" if "BR_W_TRID" in _os.environ else W_TRID) and out_depth >= 2
     w_defs = ([("BRES_NO_WRITE", "1")] * bool(abl & 2) + [("BRES_NO_A", "1")] * bool(abl & 4)
               + [("BRES_ROT", "1")] * bool(rot) + [("BRES_L1_ROT", "1")] * bool(l1_rot)
               + ([("BRES_W_TRID", "1"), ("BRES_W_TRID_OD", str(out_depth))] if w_trid else []))

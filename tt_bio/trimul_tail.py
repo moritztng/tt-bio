@@ -2700,6 +2700,8 @@ T1_G8_KEYS = {(12, 16, 12), (10, 20, 10), (14, 28, 14), (8, 16, 8), (12, 24, 12)
 # mask is 0/1 (`mask01`): compute then runs unmasked and the gathers zero `a` where the mask does (T1GMASK), which is
 # the unmasked result times the mask, value for value. T1_FG forces it on for the benches.
 T1_FG = False
+T1_FG_G8 = False
+T1_LUT2Z_PIPE = False
 T1_GMASK_STATS = [0]             # calls that actually moved a mask to the gather
 T1_GMASK = False                 # probe gather masking independently of the gate multiply
 T1_FG_KEYS = {(12, 16, 12), (4, 8, 4), (10, 20, 10), (14, 28, 14), (8, 16, 8), (16, 32, 16)}
@@ -3199,7 +3201,7 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
     base_grid = tuple(T1_GRID_OVERRIDE) if T1_GRID_OVERRIDE else grid
     is_wormhole = _tt().is_wormhole
     fg_b8 = (os.environ.get("TT_BIO_T1_FG_B8", "0") == "1") and not is_wormhole() and pkey == (4, 8, 4)
-    fg_g8 = (os.environ.get("TT_BIO_T1_FG_G8", "0") == "1") and not is_wormhole() and pkey == (4, 8, 4)
+    fg_g8 = (os.environ["TT_BIO_T1_FG_G8"] == "1" if "TT_BIO_T1_FG_G8" in os.environ else T1_FG_G8) and not is_wormhole() and pkey == (4, 8, 4)
     fg_ab = (os.environ.get("TT_BIO_T1_FG_AB", "0") == "1")
     fg_il_env = int(os.environ.get("TT_BIO_T1_FG_IL", "0") or 0)
     g8 = bool(g8 or T1_G8) and pkey in T1_G8_KEYS or fg_g8
@@ -3222,7 +3224,7 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
     if bh_fg:
         cand_sp = bool(sp or _t1_knob(T1_SPLIT, pkey, 0))
         if sp_sig == 4:
-            _l4p = os.environ.get("TT_BIO_T1_LUT2Z_PIPE", "0") == "1"
+            _l4p = os.environ["TT_BIO_T1_LUT2Z_PIPE"] == "1" if "TT_BIO_T1_LUT2Z_PIPE" in os.environ else T1_LUT2Z_PIPE
             if _l4p:
                 fg_cands = [(min(il, T1_ROWS) if T1_ROWS else 16, 4, 4, 2, 0),
                             (min(il, T1_ROWS) if T1_ROWS else 8, 4, 4, 2, 0)]
@@ -3274,7 +3276,8 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
             l1_out, nb, split, b8, fg, gm = "", 4, True, fg_b8, True, (mask is not None)
             t1_opts = (fg_lnb, True, False, 4, False, 1, True, dram_zil, True, True, dram_fgd, dram_zpre)
             planned = True
-        if planned and (sp_sig == 2 or (sp_sig == 4 and os.environ.get("TT_BIO_T1_LUT2Z_PIPE", "0") == "1")):
+        _lut2z_pipe = os.environ["TT_BIO_T1_LUT2Z_PIPE"] == "1" if "TT_BIO_T1_LUT2Z_PIPE" in os.environ else T1_LUT2Z_PIPE
+        if planned and (sp_sig == 2 or (sp_sig == 4 and _lut2z_pipe)):
             if not eff_zpipe and il >= 8:
                 eff_zpipe = 2
             if not eff_gout_fl and il % 2 == 0:

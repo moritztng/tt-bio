@@ -1320,6 +1320,8 @@ def openfold3_device_fold_many(model, hosts: list["OpenFold3HostInputs"], *,
     from concurrent.futures import ThreadPoolExecutor
 
     from tt_bio.envflags import env_flag
+    import contextlib as _cl
+    from tt_bio import openfold3_host_prep as _hp
     from tt_bio.openfold3_host_prep import (
         DEVICE_REF_ATOM, ref_atom_embed, ref_atom_embed_device, ref_atom_embed_singles,
         input_atom_transformer, prep_input_atom_encoder, prep_input_atom_encoder_raw,
@@ -1328,6 +1330,32 @@ def openfold3_device_fold_many(model, hosts: list["OpenFold3HostInputs"], *,
     from tt_bio.openfold3_weights import _sub
     from tt_bio.tenstorrent import input_shapes, program_cache_for
 
+    scope_fn = getattr(model, "bh_fast_scope", None)
+    with (scope_fn() if callable(scope_fn) else _cl.nullcontext()):
+        return _openfold3_device_fold_many_inner(
+            model, hosts, sampling_steps=sampling_steps, progress_fn=progress_fn,
+            distogram=distogram, _hp=_hp,
+            DEVICE_REF_ATOM=DEVICE_REF_ATOM, ref_atom_embed=ref_atom_embed,
+            ref_atom_embed_device=ref_atom_embed_device,
+            ref_atom_embed_singles=ref_atom_embed_singles,
+            input_atom_transformer=input_atom_transformer,
+            prep_input_atom_encoder=prep_input_atom_encoder,
+            prep_input_atom_encoder_raw=prep_input_atom_encoder_raw,
+            prep_input_atom_encoder_compact=prep_input_atom_encoder_compact,
+            exec_input_atom_encoder_many=exec_input_atom_encoder_many,
+            ref_atom_inputs=ref_atom_inputs,
+            ref_atom_single_inputs=ref_atom_single_inputs,
+            _sub=_sub, input_shapes=input_shapes, program_cache_for=program_cache_for,
+            env_flag=env_flag, ThreadPoolExecutor=ThreadPoolExecutor, _torch=_torch, np=np)
+
+
+def _openfold3_device_fold_many_inner(
+    model, hosts, *, sampling_steps, progress_fn, distogram, _hp,
+    DEVICE_REF_ATOM, ref_atom_embed, ref_atom_embed_device, ref_atom_embed_singles,
+    input_atom_transformer, prep_input_atom_encoder, prep_input_atom_encoder_raw,
+    prep_input_atom_encoder_compact, exec_input_atom_encoder_many,
+    ref_atom_inputs, ref_atom_single_inputs, _sub, input_shapes, program_cache_for,
+    env_flag, ThreadPoolExecutor, _torch, np):
     dev = model.device
     B = len(hosts)
     program_cache_for(
@@ -1337,7 +1365,7 @@ def openfold3_device_fold_many(model, hosts: list["OpenFold3HostInputs"], *,
 
     rafe_sd = _sub(model.sd, "diffusion_module.atom_attn_enc.ref_atom_feature_embedder")
     use_dev_rafe = env_flag(DEVICE_REF_ATOM, False)
-    use_compact_apc = (not use_dev_rafe) and B > 1 and env_flag("TT_BIO_OF3_COMPACT_APC", False)
+    use_compact_apc = (not use_dev_rafe) and B > 1 and env_flag("TT_BIO_OF3_COMPACT_APC", _hp.COMPACT_APC)
     use_dev_apc = (not use_dev_rafe) and (not use_compact_apc) and env_flag("TT_BIO_OF3_DEV_APC", False)
     if use_compact_apc:
         _NP0, _nb0 = hosts[0].aux["NP"], hosts[0].aux["nb"]

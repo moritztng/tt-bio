@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import contextlib
+import importlib
 import math
 import os
 from dataclasses import dataclass
@@ -293,10 +295,41 @@ _OF3_BH_FAST_2X = frozenset({
     "trimul_t1_fgate", "trimul_t1_fgmask", "trimul_ln_fused", "trimul_t1_gwrp4",
     "trimul_t1_xn8", "trimul_t1_lut2z", "triatt_lofi", "ws_resid",
 })
+_OF3_BH_FAST_25X = frozenset({
+    "adaln_mod", "atom_dit_fuse", "of3_nproj_pre", "of3_alg_update",
+    "trimul_t1_il4", "trimul_t2_wmc", "triatt_tail_wmc", "trimul_t1_wstream",
+    "dit_mask_bf16", "dit_mask_chain", "dit_mask_mcast", "dit_kv_res",
+    "dit_sparse_a2t", "trimul_bres_lofi", "ws_ln_resid", "triatt_q10",
+    "trimul_sig_lut2", "trimul_t1_lofi",
+    "pair_trans_pb", "pair_trans_pb_lofi", "pair_ln", "transition_b8",
+})
+_OF3_T1_NB_8 = {(4, 8, 4): 8, (4, 16, 4): 8, (8, 16, 8): 8, (12, 16, 12): 8}
+SASA_PN = 1000
+_OF3_BH_FAST_KNOBS = (
+    ("triatt_sdpa_tail", "K_BUF_OVERRIDE", 2),
+    ("triatt_sdpa_tail", "FAST_RECIP", 2),
+    ("trimul_tail", "T1_GATH_WR", 1),
+    ("trimul_tail", "T1_ZPIPE", 2),
+    ("trimul_tail", "T1_WPAIR_OP", 1),
+    ("trimul_tail", "T1_GOUT_FL", 3),
+    ("trimul_tail", "GIN_MOVE_NB", 8),
+    ("trimul_tail", "T1_LUT2Z_PIPE", True),
+    ("trimul_tail", "T1_FG_G8", True),
+    ("trimul_tail", "T2_STAGE_DBL", True),
+    ("trimul_tail", "T2_WOVERLAP", True),
+    ("trimul_tail", "T2_RD_GZ", 1),
+    ("trimul_tail", "T2_PSIG_FIRST", True),
+    ("bmm_res", "W_TRID", True),
+    ("openfold3_confidence", "PACK_D2H", True),
+    ("openfold3_sample_diffusion", "COMPACT_MEAN", True),
+    ("openfold3_host_prep", "COMPACT_APC", True),
+    ("openfold3_host_prep", "DEV_LQ", True),
+    ("openfold3_fold", "SASA_PN", 200),
+)
 BH_MODEL_LEVERS = {"openfold3": (
     NORMAL_LEVERS - {"trimul_t2cm"} | NORMAL_MODEL_LEVERS["openfold3"] | _OF3_BH_TRUNK
     | {"pair_trans_pb", "ws_resid", "transition_b8", "pair_ln"},
-    FAST_LEVERS - {"trimul_t2cm"} | _OF3_BH_TRUNK | {"ws_lut2", "dit_hifi2"} | _OF3_BH_FAST_2X)}
+    FAST_LEVERS - {"trimul_t2cm"} | _OF3_BH_TRUNK | {"ws_lut2", "dit_hifi2"} | _OF3_BH_FAST_2X | _OF3_BH_FAST_25X)}
 
 def kabsch_rmsd(pred_ca, gt_ca):
     """Optimal-superposition Cα-RMSD (Kabsch). pred_ca, gt_ca: [N, 3].
@@ -433,7 +466,7 @@ class _SasaWorkerPool:
             self._rr += 1
         proc = self._procs[idx]
         lock = self._locks[idx]
-        sasa_pn = int(os.environ.get("TT_BIO_OF3_SASA_PN", "1000"))
+        sasa_pn = int(os.environ.get("TT_BIO_OF3_SASA_PN", str(SASA_PN)))
         data = pickle.dumps((chains_meta, coords_np, sasa_pn), protocol=pickle.HIGHEST_PROTOCOL)
         with lock:
             proc.stdin.write(struct.pack("<I", len(data)))
@@ -697,9 +730,34 @@ class OpenFold3(Module):
         else:
             normal, fast = BH_MODEL_LEVERS.get(
                 model, (NORMAL_LEVERS | NORMAL_MODEL_LEVERS.get(model, frozenset()), FAST_LEVERS))
+        self._model = model
         self._levers = _T.model_levers(normal, fast, spec=levers)
-        with _T.lever_scope(self._levers):
+        self._bh_fast_knobs = (
+            not _T.is_wormhole() and model == "openfold3" and _OF3_BH_FAST_2X <= self._levers
+        )
+        with _T.lever_scope(self._levers), self.bh_fast_scope():
             self._build(sd, compute_kernel_config, num_cycles)
+
+    @contextlib.contextmanager
+    def bh_fast_scope(self):
+        """Apply verified OF3 Blackhole --fast module knobs for the duration of a build/fold."""
+        if not getattr(self, "_bh_fast_knobs", False):
+            yield
+            return
+        saved = []
+        for mod_name, attr, value in _OF3_BH_FAST_KNOBS:
+            mod = importlib.import_module(f"tt_bio.{mod_name}")
+            saved.append((mod, attr, getattr(mod, attr)))
+            setattr(mod, attr, value)
+        tt_mod = importlib.import_module("tt_bio.trimul_tail")
+        prev_nb = tt_mod.T1_NB
+        saved.append((tt_mod, "T1_NB", prev_nb))
+        tt_mod.T1_NB = {**dict(prev_nb), **_OF3_T1_NB_8}
+        try:
+            yield
+        finally:
+            for mod, attr, prev in reversed(saved):
+                setattr(mod, attr, prev)
 
     def _build(self, sd, compute_kernel_config, num_cycles):
         # The `lofi` / `acc_off` levers reach every stage through this one config.
@@ -865,6 +923,20 @@ class OpenFold3(Module):
              token_mask, dm_aux_host, n_atom, n_token, no_rollout_steps, seed,
              no_samples=1, confidence_aux_host=None, progress_fn=None,
              template_slots=None, max_parallel_samples=None, distogram=True):
+        with self.bh_fast_scope():
+            return self._fold_inner(
+                template_feat=template_feat, msa_feat=msa_feat, s_input=s_input,
+                relpos=relpos, token_bonds=token_bonds, token_mask=token_mask,
+                dm_aux_host=dm_aux_host, n_atom=n_atom, n_token=n_token,
+                no_rollout_steps=no_rollout_steps, seed=seed, no_samples=no_samples,
+                confidence_aux_host=confidence_aux_host, progress_fn=progress_fn,
+                template_slots=template_slots, max_parallel_samples=max_parallel_samples,
+                distogram=distogram)
+
+    def _fold_inner(self, *, template_feat, msa_feat, s_input, relpos, token_bonds,
+                    token_mask, dm_aux_host, n_atom, n_token, no_rollout_steps, seed,
+                    no_samples=1, confidence_aux_host=None, progress_fn=None,
+                    template_slots=None, max_parallel_samples=None, distogram=True):
         """Run the device input glue + trunk and confidence-rank fresh rollouts.
 
         ``msa_feat`` is the searched, post-subsample 34-channel MSA input. The returned
@@ -1036,9 +1108,15 @@ class OpenFold3(Module):
         return OpenFold3FoldResult(samples, confidence, best_index)
 
     @_T.under_lever_scope
-    @_T.under_lever_scope
     def fold_many(self, targets: list[dict], *, no_rollout_steps: int,
                   progress_fn=None, distogram: bool = False):
+        with self.bh_fast_scope():
+            return self._fold_many_inner(
+                targets, no_rollout_steps=no_rollout_steps,
+                progress_fn=progress_fn, distogram=distogram)
+
+    def _fold_many_inner(self, targets: list[dict], *, no_rollout_steps: int,
+                         progress_fn=None, distogram: bool = False):
         """Fold B distinct targets sharing `(n_token, NP, nb)` in ONE batched diffusion rollout.
 
         Each target runs its own trunk, diffusion conditioning pair, and atom-encoder invariants
