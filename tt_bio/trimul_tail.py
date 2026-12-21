@@ -1459,7 +1459,7 @@ def _build_t2(x, ln_w, ln_b, wp, g, resid, grid, ckc, block, eps, wg=None, moved
     z8 = resid.dtype == ttnn.bfloat8_b      # pair_bfp8z: z in c_7 and the sum out of c_2 are bfp8
     if z8:
         defines.append(("T2_Z8", "1"))
-        if not is_wormhole() and not (fold or EXTRA):
+        if not is_wormhole() and not (fold or EXTRA) and os.environ.get("TT_BIO_T2_Z8_FPU", "0") != "1":
             defines.append(("T2_Z8_FP32", "1"))
     gx, gy = grid
     ncores = gx * gy
@@ -1939,7 +1939,7 @@ def fused_tail_ln(x, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None, mov
            None if xcm is None else (spec(xcm), retile_in, retile_batch, rt_alias, bool(rot),
                                     _t2pk_tail_split(int(xcm.shape[0]) * (int(xcm.shape[2]) // TILE) ** 2,
                                                      grid[0] * grid[1], block[0])[0]),
-           bool(no_gb), bool(fold_bias), bool(drop_var), bool(T2_LN_FAST), bool(T2_WOVERLAP), bool(T2_STAGE_DBL), int(T2_RD_GZ))
+           bool(no_gb), bool(fold_bias), bool(drop_var), bool(T2_LN_FAST), bool(T2_WOVERLAP), bool(T2_STAGE_DBL), int(T2_RD_GZ), os.environ.get("TT_BIO_T2_Z8_FPU", "0") == "1")
     entry = _CACHE.get(key)
     if entry is None:
         entry = _CACHE[key] = _build_t2(x, ln_w, ln_b, wp, g, resid, grid, ckc, block, eps, wg,

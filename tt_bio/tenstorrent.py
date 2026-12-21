@@ -15201,7 +15201,12 @@ class TriangleAttention(Module):
                     t_zt = None
                     if use_zt:
                         try:
-                            t_zt = _triatt_qkv.tail_zt_alloc(x_in)
+                            _zt_dt = (ttnn.bfloat8_b
+                                      if (os.environ.get("TT_BIO_TRIATT_ZT_B8", "0") == "1"
+                                          and _triatt_sdpa_tail.OUT_T_B8 and _triatt_ln.TR_B8
+                                          and x_in.dtype == ttnn.bfloat8_b)
+                                      else ttnn.bfloat16)
+                            t_zt = _triatt_qkv.tail_zt_alloc(x_in, dtype=_zt_dt)
                         except RuntimeError:
                             t_zt = None
                     if t_zt is not None:
