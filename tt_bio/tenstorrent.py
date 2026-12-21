@@ -15850,12 +15850,14 @@ class AttentionPairBias(Module):
                           and _l1_fits(_padded_bytes(tuple(s.shape)[:-1] + (int(self.qkv_weight.shape[-1]),), 2),
                                        1.5, _DIT_L1_RESERVE))
             g_pre = None
-            if (tok_qkv_l1 and lever("dit_qkvg_104") and not is_wormhole() and not self.recentre
+            if (tok_qkv_l1 and lever("dit_qkvg_104") and not self.recentre
                     and lp is None and not _FAST_MODE and self.dtype == ttnn.bfloat16
                     and _l1_fits(_padded_bytes(tuple(s.shape)[:-1] + (int(self.qkv_weight.shape[-1]) + int(cat_w[0].shape[-1]),), 2),
                                  1.5, _DIT_L1_RESERVE)):
                 from tt_bio import dit_mcast
-                _res_qg = dit_mcast.qkvg_104(s, self._qkv_w(), self.qkv_bias, cat_w[0], self.compute_kernel_config)
+                _res_qg = (dit_mcast.qkvg_8x8 if is_wormhole() else dit_mcast.qkvg_104)(
+                    s, self._qkv_w(), self.qkv_bias, cat_w[0], self.compute_kernel_config
+                )
                 if _res_qg is not None:
                     qkv, g_pre = _res_qg
             if g_pre is None:
