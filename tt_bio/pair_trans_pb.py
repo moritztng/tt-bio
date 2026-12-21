@@ -432,7 +432,7 @@ def pair_trans_pb(
     ln1p = int(LN1P)
     sq_bf16 = int(SQ_BF16)
     act8 = int(ACT8)
-    z_b8 = int(z.dtype == ttnn.bfloat8_b or z_out.dtype == ttnn.bfloat8_b)
+    z_b8 = int(z.dtype == ttnn.bfloat8_b)
     all_bf16 = int(ALL_BF16) if (
         z.dtype in (ttnn.bfloat16, ttnn.bfloat8_b) and w12.dtype == ttnn.bfloat16
         and act8 == 0 and ln1p != 0 and (hm == 0 or pb_fold == 1)
