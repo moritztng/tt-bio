@@ -433,7 +433,7 @@ class _DiTBlock(Module):
             if w2 is not None:
                 lg_win = (hoist[2], (2 * idx_rel + 1) * C_A, C_A, None) if hoist else None
                 lg_tmp = None if lg_win is not None else lin(s, self.w_lg, bias=self.b_lg, activation="sigmoid")
-                a2 = dit_mcast.fc12g_b2a_8x8(
+                a2 = dit_mcast.fc12g_b2a_w2_8x8(
                     a_t, w2, self.w_lout, lg_win if lg_win is not None else lg_tmp, a, lin_ckc,
                     memory_config=out_mc,
                     exact_partials=not _T.lever("dit_fc12g_f32"),

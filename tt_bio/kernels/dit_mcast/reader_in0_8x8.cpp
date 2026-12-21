@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
-// RISCV_1 (NOC_1): Zero-RTA 8x8 (64-core) Wormhole hardware-multicast in0 reader + gate/resid reader (2x3 output tiles/core).
-// When MM_GRES_SIG is defined, preloads cb_gate BEFORE block 0 so TRISC computes sigmoid during block-0 DRAM read.
+// RISCV_1 (NOC_1): Zero-RTA 8x8 (64-core) Wormhole/Blackhole hardware-multicast in0 reader + gate/resid reader.
+// Each core computes a 2xCW output block (default CW=3 -> 2x3=6 tiles, covering Mt=16*m_chunks, Nt=8*CW=24).
+// Pure rectangular 8x8 grid: row sender lx==7 multicasts 2*KB in0 tiles over NOC_1 (descending x) to lx=0..6.
+// When MM_GRES_SIG is defined, preloads cb_gate BEFORE block 0 so TRISC runs sigmoid during block-0 DRAM read.
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
 
@@ -11,19 +13,20 @@ void kernel_main() {
     constexpr uint32_t NT = get_compile_time_arg_val(3);
     constexpr uint32_t G_STRIDE = get_compile_time_arg_val(4);
     constexpr uint32_t M_CHUNKS = get_compile_time_arg_val(5);
+    constexpr uint32_t CW = get_compile_time_arg_val(6);
     constexpr uint32_t phys_x[8] = {
-        get_compile_time_arg_val(6),  get_compile_time_arg_val(7),
-        get_compile_time_arg_val(8),  get_compile_time_arg_val(9),
-        get_compile_time_arg_val(10), get_compile_time_arg_val(11),
-        get_compile_time_arg_val(12), get_compile_time_arg_val(13),
+        get_compile_time_arg_val(7),  get_compile_time_arg_val(8),
+        get_compile_time_arg_val(9),  get_compile_time_arg_val(10),
+        get_compile_time_arg_val(11), get_compile_time_arg_val(12),
+        get_compile_time_arg_val(13), get_compile_time_arg_val(14),
     };
     constexpr uint32_t phys_y[8] = {
-        get_compile_time_arg_val(14), get_compile_time_arg_val(15),
-        get_compile_time_arg_val(16), get_compile_time_arg_val(17),
-        get_compile_time_arg_val(18), get_compile_time_arg_val(19),
-        get_compile_time_arg_val(20), get_compile_time_arg_val(21),
+        get_compile_time_arg_val(15), get_compile_time_arg_val(16),
+        get_compile_time_arg_val(17), get_compile_time_arg_val(18),
+        get_compile_time_arg_val(19), get_compile_time_arg_val(20),
+        get_compile_time_arg_val(21), get_compile_time_arg_val(22),
     };
-    constexpr auto x_args = TensorAccessorArgs<22>();
+    constexpr auto x_args = TensorAccessorArgs<23>();
     constexpr auto g_args = TensorAccessorArgs<x_args.next_compile_time_args_offset()>();
     constexpr auto r_args = TensorAccessorArgs<g_args.next_compile_time_args_offset()>();
 
@@ -33,13 +36,17 @@ void kernel_main() {
     const uint32_t g_col_off = get_common_arg_val<uint32_t>(3);
 
     const uint32_t mx = my_x[0], my = my_y[0];
-    uint32_t c_idx = 0, r_idx = 0;
-    for (uint32_t i = 0; i < 8; ++i) { if (phys_x[i] == mx) { c_idx = i; break; } }
-    for (uint32_t i = 0; i < 8; ++i) { if (phys_y[i] == my) { r_idx = i; break; } }
+    uint32_t lx = 0, ly = 0;
+    for (uint32_t i = 0; i < 8; ++i) {
+        if (phys_x[i] == mx) { lx = i; break; }
+    }
+    for (uint32_t i = 0; i < 8; ++i) {
+        if (phys_y[i] == my) { ly = i; break; }
+    }
 
-    const uint32_t m_start = r_idx * 2 * M_CHUNKS;
-    const uint32_t n_start = c_idx * 3;
-    const bool is_sender = (c_idx == 7);
+    const uint32_t m_start = ly * 2 * M_CHUNKS;
+    const uint32_t n_start = lx * CW;
+    const bool is_sender = (lx == 7);
     constexpr uint32_t ND = 7;
 
     const auto x = TensorAccessor(x_args, x_addr);
@@ -54,19 +61,21 @@ void kernel_main() {
     const uint32_t tb_g = get_tile_size(cb_gate);
     const uint32_t tb_r = get_tile_size(cb_resid);
     constexpr uint32_t blk_tiles = 2 * KB;
+    constexpr uint32_t out_tiles = 2 * CW;
     const uint32_t blk_bytes = blk_tiles * tb_x;
 
     volatile tt_l1_ptr uint32_t* sem_ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(0));
     volatile tt_l1_ptr uint32_t* sem_valid = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(1));
     const uint32_t valid_addr = get_semaphore(1);
 
-    const uint32_t ry = phys_y[r_idx];
+    const uint32_t ry = phys_y[ly];
+    // WH/BH NOC_1 multicast: start >= end (descending coordinates).
     const uint64_t mcast_base = is_sender
         ? get_noc_multicast_addr(phys_x[6], ry, phys_x[0], ry, 0)
         : 0;
-    const uint64_t sready_noc = !is_sender
-        ? get_noc_addr(phys_x[7], ry, get_semaphore(0))
-        : 0;
+    const uint64_t sready_noc = is_sender
+        ? 0
+        : get_noc_addr(phys_x[7], ry, get_semaphore(0));
 
     if (is_sender) *sem_valid = 1;
 
@@ -75,16 +84,18 @@ void kernel_main() {
         const uint32_t row1 = row0 + 1;
 
 #ifdef MM_GRES_SIG
-        cb_reserve_back(cb_gate, 6);
+        cb_reserve_back(cb_gate, out_tiles);
         {
             uint32_t gw = get_write_ptr(cb_gate);
-            for (uint32_t j = 0; j < 3; ++j)
-                noc_async_read_page(row0 * G_STRIDE + g_col_off + n_start + j, g, gw + j * tb_g);
-            for (uint32_t j = 0; j < 3; ++j)
-                noc_async_read_page(row1 * G_STRIDE + g_col_off + n_start + j, g, gw + (3 + j) * tb_g);
+            uint32_t g0 = row0 * G_STRIDE + g_col_off + n_start;
+            uint32_t g1 = row1 * G_STRIDE + g_col_off + n_start;
+            for (uint32_t c = 0; c < CW; ++c) {
+                noc_async_read_page(g0 + c, g, gw + c * tb_g);
+                noc_async_read_page(g1 + c, g, gw + (CW + c) * tb_g);
+            }
             noc_async_read_barrier();
         }
-        cb_push_back(cb_gate, 6);
+        cb_push_back(cb_gate, out_tiles);
 #endif
 
         for (uint32_t b = 0; b < NB; ++b) {
@@ -112,25 +123,32 @@ void kernel_main() {
 
             if (b + 1 == NB) {
 #ifndef MM_GRES_SIG
-                cb_reserve_back(cb_gate, 6);
-                uint32_t gw = get_write_ptr(cb_gate);
-                for (uint32_t j = 0; j < 3; ++j)
-                    noc_async_read_page(row0 * G_STRIDE + g_col_off + n_start + j, g, gw + j * tb_g);
-                for (uint32_t j = 0; j < 3; ++j)
-                    noc_async_read_page(row1 * G_STRIDE + g_col_off + n_start + j, g, gw + (3 + j) * tb_g);
+                cb_reserve_back(cb_gate, out_tiles);
+                {
+                    uint32_t gw = get_write_ptr(cb_gate);
+                    uint32_t g0 = row0 * G_STRIDE + g_col_off + n_start;
+                    uint32_t g1 = row1 * G_STRIDE + g_col_off + n_start;
+                    for (uint32_t c = 0; c < CW; ++c) {
+                        noc_async_read_page(g0 + c, g, gw + c * tb_g);
+                        noc_async_read_page(g1 + c, g, gw + (CW + c) * tb_g);
+                    }
+                }
 #endif
-                cb_reserve_back(cb_resid, 6);
-                uint32_t rw = get_write_ptr(cb_resid);
-                for (uint32_t j = 0; j < 3; ++j)
-                    noc_async_read_page(row0 * NT + n_start + j, r, rw + j * tb_r);
-                for (uint32_t j = 0; j < 3; ++j)
-                    noc_async_read_page(row1 * NT + n_start + j, r, rw + (3 + j) * tb_r);
-
+                cb_reserve_back(cb_resid, out_tiles);
+                {
+                    uint32_t rw = get_write_ptr(cb_resid);
+                    uint32_t r0 = row0 * NT + n_start;
+                    uint32_t r1 = row1 * NT + n_start;
+                    for (uint32_t c = 0; c < CW; ++c) {
+                        noc_async_read_page(r0 + c, r, rw + c * tb_r);
+                        noc_async_read_page(r1 + c, r, rw + (CW + c) * tb_r);
+                    }
+                }
                 noc_async_read_barrier();
 #ifndef MM_GRES_SIG
-                cb_push_back(cb_gate, 6);
+                cb_push_back(cb_gate, out_tiles);
 #endif
-                cb_push_back(cb_resid, 6);
+                cb_push_back(cb_resid, out_tiles);
             }
         }
     }

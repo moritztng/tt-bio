@@ -753,7 +753,7 @@ class ConditionedTransitionBlock(Module):
             if w2 is not None:
                 out_mc = gres[2] if len(gres) > 2 else None
                 g_arg = tuple(gres[1]) if isinstance(gres[1], _ColWin) else gres[1]
-                out = _dit_mcast.fc12g_b2a_8x8(
+                out = _dit_mcast.fc12g_b2a_w2_8x8(
                     x, w2, self.out_w, g_arg, gres[0], ck,
                     memory_config=out_mc,
                     mul_fpu=True,
