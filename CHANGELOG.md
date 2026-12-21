@@ -14,6 +14,19 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
   `grade128` `n=64`/arm binder grade PASS (`whole` Rg `p=0.945053`, `chainB` Rg `p=0.989501`).
 
 ### Changed
+- **Promote Wormhole `t2_wh_h3_m4` into RFD4 Wormhole defaults** (`WH_T2_LEVERS` in `WH_NORMAL_LEVERS` /
+  `WH_FAST_LEVERS`, `64 -> 65`; stays in `UNGRADED_LEVERS` and `TRAIN_DROPS`, off `BH_*` `66/66`,
+  `NORMAL_LEVERS`, and `FAST_LEVERS`; disable with `TT_BIO_LEVERS=-t2_wh_h3_m4`). Enables `Mb=4` with
+  `rt_alias`/`drop_var`/`mr_alias`/`xc_p_alias`, `HiFi3` on `p` GEMM, and `gpace=4, wpace=4` for Wormhole
+  `trimul_t2pk` with `bfloat8_b` residual `z`. Pre-promotion 3-pair alternating ABBA on `.103` chip 19
+  (`AICLK 1000 MHz`): `336 b4` `11.4757 -> 11.1532 s/d` (`-0.3225 s/d`, `1.0289x`, wall `-0.3477 s/d`),
+  `n=32`/arm binder grade PASS `5/5` whole and chain `B` (`204/204` CIFs finite). Default-mode verification
+  on `.103` chip 21 (node 13, `AICLK 1000 MHz` median every run): `336 b4` default ON `11.0847 s/d`
+  (`HiFi3 x5040`, `0f408cfd298b2399`) vs `TT_BIO_LEVERS=-t2_wh_h3_m4` OFF `11.3925 s/d` (`HiFi3 x0`,
+  `c928eb92bfad59cd`, saving `-0.3078 s/d`, `1.0278x`); `128 b8` (`1.9479 s/d`), `256 b4` (`7.1742 s/d`),
+  `336 b1` (`16.1550 s/d`), `512 b1` (`30.6210 s/d`), and `352 b4` normal (`10.9388 s/d`) vs `--fast`
+  (`10.9437 s/d`) bit-identical (`57b234f6e6d2f668`); `66/66` generated CIFs finite (`147,376` atoms, zero bad).
+  ([details](docs/tuning-flags.md#tt_bio_levers)).
 - **Promote Blackhole token-track W8/bfp8/LoFi levers into RFD4 Blackhole defaults** (`BH_TOK_W8_LEVERS`:
   `tok_mmgate_lofi_b8`, `tok_mmgres_bh_opt`, `tok_qkvg_bh_opt`, `tok_adaln_b8` in `BH_NORMAL_LEVERS` /
   `BH_FAST_LEVERS`, `62 -> 66`; includes Stage 3 `M=8192` block specs; stays in `UNGRADED_LEVERS` and
