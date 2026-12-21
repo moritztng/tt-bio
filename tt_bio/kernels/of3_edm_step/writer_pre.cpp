@@ -141,9 +141,9 @@ void kernel_main() {
         noc_async_write_page(pg, s_xn,  reinterpret_cast<uint32_t>(xn_rm));
         noc_async_write_page(pg, s_xnm, reinterpret_cast<uint32_t>(xnm_rm));
         noc_async_write_page(pg, s_rl,  get_read_ptr(cb_rl));
-        noc_async_write_barrier();
         cb_pop_front(cb_xn, 1);
         cb_pop_front(cb_xnm, 1);
         cb_pop_front(cb_rl, 1);
     }
+    noc_async_write_barrier();
 }

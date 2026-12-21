@@ -36,7 +36,7 @@ void kernel_main() {
         uint32_t* dst = reinterpret_cast<uint32_t*>(rm_base + i * 384);
         gather_xyz_f32(reinterpret_cast<const uint32_t*>(get_read_ptr(cb_xo)), dst);
         noc_async_write_page(base_page + i, s_xo, reinterpret_cast<uint32_t>(dst));
-        noc_async_write_barrier();
         cb_pop_front(cb_xo, 1);
     }
+    noc_async_write_barrier();
 }

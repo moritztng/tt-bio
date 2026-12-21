@@ -664,6 +664,29 @@ class OF3SampleDiffusion:
             dcache[dev_key] = entry
         return entry
 
+    def _get_edm_nproj_bulk(self, sched_key, pre_emb):
+        """Cached [T, 32, 384] bf16 TILE buffer holding ``dc.project_noise(pre_emb[i])`` at row 0 of slice i."""
+        gen = _T.device_generation()
+        dev = self.device
+        bkey = (gen, id(dev), sched_key, self.dc.w_lin_n.buffer_address(), self.dc.ln_n.buffer_address())
+        cache = self.__dict__.setdefault("_edm_nproj_bulk_cache", {})
+        for k in list(cache.keys()):
+            if k[0] != gen:
+                cache.pop(k, None)
+        t = cache.get(bkey)
+        if t is None:
+            T = len(pre_emb)
+            np_all = torch.zeros((T, 32, 384), dtype=torch.bfloat16)
+            for i in range(T):
+                emb_d = ttnn.to_device(pre_emb[i], dev)
+                np_d = self.dc.project_noise(emb_d)
+                np_all[i, 0, :] = torch.Tensor(ttnn.to_torch(np_d)).to(torch.bfloat16).reshape(384)
+                ttnn.deallocate(emb_d)
+                ttnn.deallocate(np_d)
+            t = ttnn.from_torch(np_all, layout=ttnn.TILE_LAYOUT, device=dev, dtype=ttnn.bfloat16)
+            cache[bkey] = t
+        return t
+
     def rollout_many(self, xl_inits, atom_masks_host, si_trunks, si_inputs, zij_pads,
                      cl_pads, plms, amcs, idxs_host, kidx_list, valid_list, mb_list,
                      means_host, tok_masks, tok_pads, tok_col_pads,
@@ -769,20 +792,31 @@ class OF3SampleDiffusion:
         else:
             pre_sc, pre_emb = cached_sched
 
+        use_edm_fused = (
+            os.environ.get("TT_BIO_OF3_EDM_FUSED", "0") == "1"
+            and act == ttnn.bfloat16 and NP % 32 == 0 and B >= 1
+        )
+        use_edm_bulk = (
+            use_edm_fused and os.environ.get("TT_BIO_OF3_EDM_BULK", "0") == "1"
+            and not _T.CAPTURING[0]
+        )
         stage_mode = os.environ.get("TT_BIO_OF3_STAGE_MODE", "h2d")
         if stage_mode not in ("dev", "dev_sc", "h2d"):
             stage_mode = "dev"
         pre_sc_dev = pre_nproj_dev = None
-        if stage_mode in ("dev", "dev_sc"):
+        nproj_bulk_dev = None
+        if use_edm_bulk:
+            nproj_bulk_dev = self._get_edm_nproj_bulk(sched_key, pre_emb)
+        elif stage_mode in ("dev", "dev_sc"):
             pre_sc_dev, pre_nproj_dev = self._get_edm_sched_dev(sched_key, pre_sc, pre_emb)
 
-        # Stack per-step RNG draws across B folds (already built in background if pre_smp passed)
-        if pre_smp is None:
+        # Stack per-step RNG draws across B folds (skipped completely in bulk mode!)
+        if not use_edm_bulk and pre_smp is None:
             pre_smp = self.pack_rollout_many_steps(rots_list, trans_list, noise_list, n_atoms, NP)
 
         use_nproj_pre = _T.lever("of3_nproj_pre")
         pre_nproj = None
-        if use_nproj_pre and stage_mode not in ("dev", "dev_sc"):
+        if use_nproj_pre and not use_edm_bulk and stage_mode not in ("dev", "dev_sc"):
             np_cache = self.__dict__.setdefault("_edm_nproj_cache", {})
             np_key = (sched_key, id(dev), self.dc.w_lin_n.buffer_address(), self.dc.ln_n.buffer_address())
             pre_nproj = np_cache.get(np_key)
@@ -808,12 +842,40 @@ class OF3SampleDiffusion:
                     for (_is, _cs, _co, _it, _h) in _sc_raw
                 ]
                 ab_cache[sched_key] = pre_ab
-        use_edm_fused = (
-            os.environ.get("TT_BIO_OF3_EDM_FUSED", "0") == "1"
-            and act == ttnn.bfloat16 and NP % 32 == 0 and B >= 1
-        )
         pre_meta = None
-        if use_edm_fused:
+        meta_bulk_dev = nz_bulk_dev = step_idx_dev = None
+        if use_edm_bulk:
+            _sc_raw_m = [edm_step_scalars(float(t_list[i]), float(c_tau_list[i]), sd, step_scale)
+                         for i in range(T)]
+            _m_inv_b = [1.0 / float(atom_masks_host[k].sum().clamp_min(1.0).item()) for k in range(B)]
+            _mb = torch.empty((T * B, 20), dtype=torch.float32)
+            _nb = torch.zeros((T * B, NP, 3), dtype=torch.float32)
+            for _i in range(T):
+                _is, _cs, _co, _it, _h = _sc_raw_m[_i]
+                _al = 1.0 + _h * _it * (1.0 - _cs)
+                _be = -_h * _it * _co
+                _base = _i * B
+                for _k in range(B):
+                    _mt = _mb[_base + _k]
+                    _mt[0:9] = rots_list[_k][_i].float().t().reshape(9)
+                    _mt[9:12] = trans_list[_k][_i].float().reshape(3)
+                    _mt[12] = float(_is)
+                    _mt[13] = _m_inv_b[_k]
+                    _mt[14] = float(_cs)
+                    _mt[15] = float(_co)
+                    _mt[16] = float(_it)
+                    _mt[17] = float(_h)
+                    _mt[18] = float(_al)
+                    _mt[19] = float(_be)
+                    _nk = n_atoms[_k]
+                    _nb[_base + _k, :_nk] = noise_list[_k][_i].float()
+            _nz_dt = ttnn.bfloat16 if os.environ.get("TT_BIO_OF3_NZ_BF16") == "1" else f32
+            meta_bulk_dev = ttnn.from_torch(_mb, layout=ttnn.ROW_MAJOR_LAYOUT, dtype=f32, device=dev)
+            nz_bulk_dev = ttnn.from_torch(_nb.reshape(T * B, NP // 32, 96).contiguous(),
+                                          layout=ttnn.ROW_MAJOR_LAYOUT, dtype=_nz_dt, device=dev)
+            step_idx_dev = ttnn.from_torch(torch.zeros((1, 32), dtype=torch.int32),
+                                           layout=ttnn.ROW_MAJOR_LAYOUT, dtype=ttnn.uint32, device=dev)
+        elif use_edm_fused:
             _sc_raw_m = [edm_step_scalars(float(t_list[i]), float(c_tau_list[i]), sd, step_scale)
                          for i in range(T)]
             _m_inv_b = [1.0 / float(atom_masks_host[k].sum().clamp_min(1.0).item()) for k in range(B)]
@@ -837,7 +899,7 @@ class OF3SampleDiffusion:
                     _mt[_k, 19] = float(_be)
                 pre_meta.append(_rm_f32(_mt))
         pre_ab_dev = None
-        if use_alg_upd and stage_mode in ("dev", "dev_sc"):
+        if use_alg_upd and not use_edm_bulk and stage_mode in ("dev", "dev_sc"):
             abd_cache = self.__dict__.setdefault("_edm_ab_dev_cache", {})
             abd_key = (_T.device_generation(), id(dev), sched_key)
             for _k in list(abd_cache.keys()):
@@ -849,7 +911,7 @@ class OF3SampleDiffusion:
                 abd_cache[abd_key] = pre_ab_dev
         # Pre-upload per-step RNG draws to device when stage_mode == "dev" (zero H2D in loop!)
         rt_dev = tr_dev = nz_dev = meta_dev = None
-        if stage_mode == "dev":
+        if not use_edm_bulk and stage_mode == "dev":
             if use_edm_fused:
                 meta_dev = [ttnn.to_device(pre_meta[i], dev) for i in range(T)]
             else:
@@ -861,7 +923,7 @@ class OF3SampleDiffusion:
         traced = TRACE and trace_region_size() > 0
         persist_on = (
             traced
-            and os.environ.get("OF3_DIFFUSION_PERSIST_TRACE", "0") == "1" and not use_nproj_pre and not use_alg_upd and not use_edm_fused
+            and os.environ.get("OF3_DIFFUSION_PERSIST_TRACE", "0") == "1" and not use_nproj_pre and not use_alg_upd and not use_edm_fused and not use_edm_bulk
             and kidx_host is not None
             and self.dm.enc_at._sdpa32
             and self.dm.dec.at._sdpa32
@@ -985,7 +1047,9 @@ class OF3SampleDiffusion:
                 st_sc_d = []
                 st_alpha_d = st_beta_d = None
                 st_rt_d = st_tr_d = None
-                st_meta_d = ttnn.to_device(pre_meta[0], dev)
+                st_meta_d = (ttnn.allocate_tensor_on_device(ttnn.Shape([B, 20]), f32,
+                                                       ttnn.ROW_MAJOR_LAYOUT, dev, ttnn.DRAM_MEMORY_CONFIG)
+                         if use_edm_bulk else ttnn.to_device(pre_meta[0], dev))
                 xn_buf_d = ttnn.allocate_tensor_on_device(ttnn.Shape([B, NP // 32, 96]), f32,
                                                           ttnn.ROW_MAJOR_LAYOUT, dev, ttnn.DRAM_MEMORY_CONFIG)
                 xnm_buf_d = ttnn.allocate_tensor_on_device(ttnn.Shape([B, NP // 32, 96]), f32,
@@ -1001,9 +1065,15 @@ class OF3SampleDiffusion:
                 st_beta_d = ttnn.to_device(pre_ab[0][1], dev) if use_alg_upd else None
                 st_rt_d, st_tr_d = (ttnn.to_device(x, dev) for x in pre_smp[0][:2])
                 st_meta_d = xn_buf_d = xnm_buf_d = rl_buf_d = None
-            st_emb_d = None if use_nproj_buf else ttnn.to_device(pre_nproj[0] if pre_nproj is not None else pre_emb[0], dev)
-            st_nproj_d = ttnn.clone(pre_nproj_dev[0]) if use_nproj_buf else None
-            st_nz_d = ttnn.to_device(pre_smp[0][2], dev)
+            if use_edm_bulk:
+                st_emb_d = None
+                st_nproj_d = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, 384]), act,
+                                                            ttnn.TILE_LAYOUT, dev, ttnn.DRAM_MEMORY_CONFIG)
+                st_nz_d = None
+            else:
+                st_emb_d = None if use_nproj_buf else ttnn.to_device(pre_nproj[0] if pre_nproj is not None else pre_emb[0], dev)
+                st_nproj_d = ttnn.clone(pre_nproj_dev[0]) if use_nproj_buf else None
+                st_nz_d = ttnn.to_device(pre_smp[0][2], dev)
             # For persistent traces, own dedicated static copies of per-call device tensors
             if persist_on:
                 s_cl = ttnn.clone(cl_pad_B)
@@ -1059,6 +1129,8 @@ class OF3SampleDiffusion:
         s_tmask = bufs["tok_mask_B"]
 
         def stage(i):
+            if use_edm_bulk:
+                return
             if use_edm_fused:
                 if meta_dev is not None:
                     ttnn.copy(meta_dev[i], st_meta)
@@ -1104,7 +1176,11 @@ class OF3SampleDiffusion:
         def step():
             if use_edm_fused:
                 from .of3_edm_step import of3_edm_pre, of3_edm_post
-                of3_edm_pre(xl_buf, m_dev, st_nz, st_meta, xn_buf, xnm_buf, rl_buf, B, NP)
+                if use_edm_bulk:
+                    of3_edm_pre(xl_buf, m_dev, nz_bulk_dev, meta_bulk_dev, xn_buf, xnm_buf, rl_buf, B, NP,
+                                bulk=(step_idx_dev, st_meta, nproj_bulk_dev, st_nproj, 12))
+                else:
+                    of3_edm_pre(xl_buf, m_dev, st_nz, st_meta, xn_buf, xnm_buf, rl_buf, B, NP)
                 si = self.dc.single(si_trunk_B, si_input_B, st_emb, s_tmask,
                                     cache=inv_cache,
                                     n_proj=st_nproj if st_nproj is not None else (st_emb if pre_nproj is not None else None))
@@ -1117,7 +1193,11 @@ class OF3SampleDiffusion:
                     s_tpad, s_tcpad, NP, nb, n_token, n_tok_pad, inv_cache,
                     kidx_host=kidx_host, sp_meta=sp_meta, token_mask_host=tm_host_B)
                 ttnn.deallocate(si_pad)
-                of3_edm_post(o, xn_buf, xnm_buf, m_dev, st_meta, xl_buf, B, NP, alg_upd=use_alg_upd)
+                if use_edm_bulk:
+                    of3_edm_post(o, xn_buf, xnm_buf, m_dev, st_meta, xl_buf, B, NP,
+                                 alg_upd=use_alg_upd, step_idx=step_idx_dev)
+                else:
+                    of3_edm_post(o, xn_buf, xnm_buf, m_dev, st_meta, xl_buf, B, NP, alg_upd=use_alg_upd)
                 ttnn.deallocate(o)
                 return
             inv_s, c_skip, c_out, inv_t, h = st_sc
@@ -1180,35 +1260,71 @@ class OF3SampleDiffusion:
                     ttnn.deallocate(y)
 
         stored_persist = reused
+        unroll = max(1, int(os.environ.get("TT_BIO_OF3_TRACE_UNROLL", "1"))) if (use_edm_bulk and traced) else 1
         try:
-            for tau in range(T):
+            if unroll > 1:
+                tau = 0
                 if progress_fn:
-                    progress_fn("diffusion", step=tau, total=T)
-                stage(tau)
-                if tid is not None:
-                    ttnn.execute_trace(dev, tid, cq_id=0, blocking=False)
-                else:
-                    step()
-                if tid is None and traced and tau + 1 < T:
+                    progress_fn("diffusion", step=0, total=T)
+                step()
+                tau = 1
+                if traced and tau + unroll <= T:
                     tid = ttnn.begin_trace_capture(dev, cq_id=0)
                     try:
-                        step()
+                        for _ in range(unroll):
+                            step()
                         ttnn.end_trace_capture(dev, tid, cq_id=0)
                     except Exception as e:
-                        print(f"  [of3 diffusion] rollout_many trace capture failed, eager: {e}")
+                        print(f"  [of3 diffusion] rollout_many unroll={unroll} trace capture failed, fallback unroll=1: {e}")
                         try:
                             ttnn.end_trace_capture(dev, tid, cq_id=0)
                         except Exception:
                             pass
                         ttnn.release_trace(dev, tid)
                         tid = None
-                        traced = False
+                        unroll = 1
+                while tau + unroll <= T and tid is not None:
+                    if progress_fn:
+                        progress_fn("diffusion", step=tau, total=T)
+                    ttnn.execute_trace(dev, tid, cq_id=0, blocking=False)
+                    tau += unroll
+                while tau < T:
+                    if progress_fn:
+                        progress_fn("diffusion", step=tau, total=T)
+                    step()
+                    tau += 1
+            else:
+                for tau in range(T):
+                    if progress_fn:
+                        progress_fn("diffusion", step=tau, total=T)
+                    stage(tau)
+                    if tid is not None:
+                        ttnn.execute_trace(dev, tid, cq_id=0, blocking=False)
+                    else:
+                        step()
+                    if tid is None and traced and tau + 1 < T:
+                        tid = ttnn.begin_trace_capture(dev, cq_id=0)
+                        try:
+                            step()
+                            ttnn.end_trace_capture(dev, tid, cq_id=0)
+                        except Exception as e:
+                            print(f"  [of3 diffusion] rollout_many trace capture failed, eager: {e}")
+                            try:
+                                ttnn.end_trace_capture(dev, tid, cq_id=0)
+                            except Exception:
+                                pass
+                            ttnn.release_trace(dev, tid)
+                            tid = None
+                            traced = False
             if persist_on and not reused and tid is not None:
                 p_cache[p_key] = {"tid": tid, "bufs": bufs, "inv_cache": inv_cache}
                 stored_persist = True
             xl_all = torch.Tensor(ttnn.to_torch(xl_buf)).float().reshape(B, NP, 3)
             out = [xl_all[k, :n_atoms[k]].clone() for k in range(B)]
         finally:
+            for y in (meta_bulk_dev, nz_bulk_dev, step_idx_dev):
+                if y is not None:
+                    ttnn.deallocate(y)
             for grp in (rt_dev, tr_dev, nz_dev, meta_dev):
                 if grp is not None:
                     for y in grp:
