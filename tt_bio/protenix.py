@@ -5913,17 +5913,50 @@ class Trunk(_KeyedWeights):
     PF_TRACE = False
     PF_TRACE_NOCLONE = False
 
+    def _release_pf_traces(self, dev=None):
+        traces = self.__dict__.get("_pf_traces")
+        if traces:
+            for tr in traces.values():
+                for st in tr.get("spans", ()):
+                    if dev is not None and st.get("tid") is not None:
+                        try:
+                            ttnn.release_trace(dev, st["tid"])
+                        except Exception:
+                            pass
+                    for k in ("s", "z", "pm", "am"):
+                        t = st.get(k)
+                        if t is not None and t.is_allocated():
+                            ttnn.deallocate(t)
+                    out = st.get("out")
+                    if out is not None:
+                        for t in out:
+                            if t is not None and t.is_allocated():
+                                ttnn.deallocate(t)
+            traces.clear()
+        scratch = self.__dict__.pop("_pf_trace_scratch", None)
+        if scratch is not None:
+            try:
+                scratch.release()
+            except Exception:
+                pass
+        self.__dict__.pop("_pf_borrowed", None)
+
     def _pairformer_traced(self, s, z, pair_mask, attn_mask, *, same_masks=False, allow_noclone=False):
-        from .tenstorrent import TraceScratch, device_generation, dram_rise, is_wormhole, trace_region_size
+        from .tenstorrent import TraceScratch, _PROGRAM_CACHE_GEN, device_generation, dram_rise, is_wormhole, trace_region_size
         if is_wormhole() or trace_region_size() <= 0 or ops.taping():
             return self.PF(s, z, pair_mask, attn_mask, attn_mask)
         dev = s.device()
         gen = device_generation()
+        pc_gen = _PROGRAM_CACHE_GEN[0]
+        if self.__dict__.get("_pf_trace_gen") != (gen, pc_gen):
+            self._release_pf_traces(dev if self.__dict__.get("_pf_trace_gen", (None,))[0] == gen else None)
+            self._pf_trace_gen = (gen, pc_gen)
+            self.__dict__.pop("_pf_trace_warm", None)
         chunk = int(os.environ.get("TT_BIO_PTX_PF_TRACE_CHUNK", "0") or 0)
         n_blk = len(self.PF.blocks)
         spans = ([(0, n_blk)] if (chunk <= 0 or chunk >= n_blk)
                  else [(a, min(a + chunk, n_blk)) for a in range(0, n_blk, chunk)])
-        key = (gen, tuple(s.shape), s.dtype, tuple(z.shape), z.dtype,
+        key = (gen, pc_gen, tuple(s.shape), s.dtype, tuple(z.shape), z.dtype,
                pair_mask is not None, attn_mask is not None, tuple(spans))
         traces = self.__dict__.setdefault("_pf_traces", {})
         failed = self.__dict__.setdefault("_pf_trace_failed", set())
@@ -5941,6 +5974,9 @@ class Trunk(_KeyedWeights):
                         ttnn.copy(pair_mask, st["pm"])
                     if attn_mask is not None:
                         ttnn.copy(attn_mask, st["am"])
+                if ci == 0:
+                    ttnn.deallocate(s)
+                    ttnn.deallocate(z)
                 ttnn.execute_trace(dev, st["tid"], cq_id=0, blocking=False)
                 s, z = st["out"]
             if noclone and allow_noclone:
@@ -6001,7 +6037,9 @@ class Trunk(_KeyedWeights):
             saved = [dict(tid=tids[ci], s=e["s"], z=e["z"], pm=e["pm"], am=e["am"], out=held[ci]["out"])
                      for ci, e in enumerate(span_entries)]
             traces[key] = dict(spans=saved)
-            print(f"[ptx_pf_trace] captured {len(spans)} span(s) {spans} rise={max_rise>>20}MiB need={need>>20}MiB", flush=True)
+            print(f"[ptx_pf_trace] captured {len(spans)} span(s) {spans} pc_gen={pc_gen} rise={max_rise>>20}MiB need={need>>20}MiB", flush=True)
+            ttnn.deallocate(s)
+            ttnn.deallocate(z)
             return s_cur, z_cur
         except Exception as exc:
             print(f"[ptx_pf_trace] capture refused ({type(exc).__name__}): {str(exc).splitlines()[0][:220]}", flush=True)
