@@ -22763,6 +22763,7 @@ class TorchWrapper(nn.Module):
 class PairformerModule(TorchWrapper):
     PF_TRACE = False
     PF_TRACE_NOCLONE = False
+    PF_TRACE_NOCLONE_Z = False
 
     def __init__(
         self,
@@ -22970,9 +22971,11 @@ class PairformerModule(TorchWrapper):
                 ttnn.deallocate(s_in)
             ttnn.deallocate(z_in)
             s_out, z_out = tr["out"]
-            # ConfidenceHeadsDevice(ZSYM_INPLACE=True) mutates z_out in place, so always clone z_out.
+            # ConfidenceHeadsDevice(ZSYM_INPLACE=True) mutates z_out in place; skip z clone only when opted in and safe.
             s_ret = (s_out if (self.PF_TRACE_NOCLONE and allow_noclone) else ttnn.clone(s_out)) if s_out is not None else None
-            return s_ret, ttnn.clone(z_out)
+            noclone_z = bool(self.PF_TRACE_NOCLONE_Z and allow_noclone and not ConfidenceHeadsDevice.ZSYM_INPLACE)
+            z_ret = z_out if noclone_z else ttnn.clone(z_out)
+            return s_ret, z_ret
         warm = self.__dict__.setdefault("_pf_trace_warm", {})
         warm[key] = warm.get(key, 0) + 1
         if warm[key] < 2:
@@ -25155,6 +25158,8 @@ class InputAtomEncoderDevice:
     bf16 device math against fp32 torch: not bit-exact, in no mode set until graded.
     """
 
+    BATCH_IE = 0  # 0 = per-fold B=1 (default); >1 = batch that many folds together in forward_many
+
     def __init__(self, embedder, compute_kernel_config):
         self.embedder = embedder
         self.compute_kernel_config = compute_kernel_config
@@ -25207,6 +25212,134 @@ class InputAtomEncoderDevice:
         out = torch.Tensor(download(a_tok)).to(torch.float32)
         ttnn.deallocate(a_tok)
         return out.transpose(1, 2).contiguous()
+
+    def encode_many(self, feats_list, fold_caches=None):
+        """Run ``len(feats_list)`` folds through the atom encoder in one batched device call.
+
+        Returns a list of ``[1, N_tokens, token_s]`` fp32 tensors in the same order as ``feats_list``,
+        and populates each fold's ``atom_feat_p`` / ``atom_key_map`` entries in ``fold_caches``.
+        """
+        B = len(feats_list)
+        if B == 0:
+            return []
+        if fold_caches is None:
+            fold_caches = [None] * B
+        if B == 1:
+            return [self(feats_list[0], fold_cache=fold_caches[0])]
+
+        atom_encoder = self.embedder.atom_encoder
+        dev = get_device()
+        cs = []
+        feat_ps = []
+        q_idxs = []
+        k_idxs = []
+        cqs = []
+        cks = []
+        keys_ref = None
+        K = W = H = N = D = n_tokens = None
+        for b, (feats, fc) in enumerate(zip(feats_list, fold_caches)):
+            _, c = atom_encoder.single(feats, cache=fc)
+            to_keys, Kb, Wb, Hb, d, d_norm, v = atom_encoder.windows(feats, cache=fc)
+            im = to_keys.keywords["indexing_matrix"]
+            nt = feats["atom_to_token"].shape[-1]
+            if b == 0:
+                K, W, H, n_tokens = Kb, Wb, Hb, nt
+                N, D = c.shape[1], c.shape[2]
+                keys_ref = im
+            elif (Kb, Wb, Hb, nt, c.shape[1], c.shape[2]) != (K, W, H, n_tokens, N, D) or not torch.equal(im, keys_ref):
+                return [self(f, fold_cache=c_f) for f, c_f in zip(feats_list, fold_caches)]
+            rows = K * W
+            if fc is not None and "atom_feat_p" in fc:
+                feat_p = fc["atom_feat_p"]
+            else:
+                feat = torch.cat([d * v, d_norm * v, v], dim=-1).reshape(rows, H, 5)
+                feat_p = feat.permute(2, 0, 1).contiguous()
+                if fc is not None:
+                    fc["atom_feat_p"] = feat_p
+            if fc is not None and "atom_key_map" in fc:
+                q_idx, k_idx = fc["atom_key_map"]
+            else:
+                atom = torch.arange(N, dtype=torch.float32).view(1, N, 1)
+                key_atom = to_keys(atom).view(K, 1, H).expand(K, W, H)
+                key_real = to_keys(torch.ones_like(atom)).view(K, 1, H).expand(K, W, H) > 0
+                q_idx = torch.arange(rows).view(rows, 1).expand(rows, H)
+                k_idx = torch.where(key_real, key_atom.long(), N).reshape(rows, H)
+                if fc is not None:
+                    fc["atom_key_map"] = (q_idx, k_idx)
+            cs.append(c.float())
+            feat_ps.append(feat_p)
+            q_idxs.append(q_idx)
+            k_idxs.append(k_idx)
+            cqs.append(atom_encoder.c_to_p_trans_q(c[0]))
+            cks.append(atom_encoder.c_to_p_trans_k(c[0]))
+
+        # Batched AtomPairDevice forward (encoder stack only, no z_to_p)
+        feat_all = torch.cat(feat_ps, dim=1).contiguous()  # [5, B*rows, H]
+        feat_tt = upload(feat_all, ttnn.bfloat16, dev)
+        feat_tt = ttnn.permute(feat_tt, (1, 2, 0))
+        p = self.pair._linear(feat_tt, self.pair.w0)
+        ttnn.deallocate(feat_tt)
+
+        # Offset per-fold indices into one shared table [B*N + 1, 32] (last row = zero padding)
+        zero_row = B * N
+        q_off = torch.cat([q + b * N for b, q in enumerate(q_idxs)], dim=0)
+        k_off = torch.cat([torch.where(k < N, k + b * N, zero_row) for b, k in enumerate(k_idxs)], dim=0)
+        for index, chunks in ((q_off, cqs), (k_off, cks)):
+            tbl_pt = torch.cat(chunks, dim=0)
+            table = self.pair._host_table(tbl_pt)
+            term = self.pair._gather(index, table)
+            ttnn.deallocate(table)
+            p = ttnn.add_(p, term)
+            ttnn.deallocate(term)
+
+        h = ttnn.relu(p)
+        for i, weight in enumerate(self.pair.mlp):
+            nxt = self.pair._linear(h, weight, activation="relu" if i < 2 else None)
+            ttnn.deallocate(h)
+            h = nxt
+        p = ttnn.add_(p, h)
+        ttnn.deallocate(h)
+
+        p_norm = ttnn.layer_norm(p, epsilon=self.pair.eps, compute_kernel_config=self.pair.compute_kernel_config)
+        ttnn.deallocate(p)
+        bias = self.pair._linear(p_norm, self.pair.bias_weight, bias=self.pair.bias_bias)
+        ttnn.deallocate(p_norm)
+        heads = bias.shape[-1]
+        bias = ttnn.permute(ttnn.reshape(bias, (B * K, W, H, heads)), (0, 3, 1, 2))
+
+        NW = N // ATOM_WINDOW
+        atom_masks = torch.cat([f["atom_pad_mask"].float() for f in feats_list], dim=0)  # [B, N]
+        gather, mask = stage_atom_windows(keys_ref, atom_masks, 0, NW, B * NW, self.compute_kernel_config)
+        bias = stage_atom_bias(bias, mask, B * NW, B=B)
+        ttnn.deallocate(mask)
+
+        c_all = torch.cat(cs, dim=0).contiguous()  # [B, N, D]
+        c_tt = ttnn.reshape(upload(c_all, dtype=ttnn.bfloat16, device=dev), (B, NW, ATOM_WINDOW, D))
+        q_tt = ttnn.clone(c_tt)
+        q = self.transformer(q_tt, c_tt, bias, gather, large_seq_len=n_tokens > SEQ_LEN_MORE_CHUNKING)
+        for layer in self.transformer.layers:
+            layer.drop()
+            layer.transition.drop()
+            layer.adaln.drop()
+            layer.transition.adaln.drop()
+        ttnn.deallocate(bias)
+        ttnn.deallocate(c_tt)
+        q = ttnn.reshape(q, (B, N, D))
+        a = ttnn.linear(q, self.to_token, activation="relu", compute_kernel_config=self.compute_kernel_config,
+                        core_grid=CORE_GRID_MAIN)
+        ttnn.deallocate(q)
+        a2ts = []
+        for f in feats_list:
+            m = f["atom_to_token"].float()
+            a2ts.append(m / (m.sum(dim=1, keepdim=True) + 1e-6))
+        a2t = upload(torch.cat(a2ts, dim=0).contiguous(), dtype=ttnn.bfloat16, device=dev)
+        a_tok = ttnn.matmul(a, a2t, transpose_a=True, compute_kernel_config=self.compute_kernel_config)
+        ttnn.deallocate(a)
+        ttnn.deallocate(a2t)
+        out = torch.Tensor(download(a_tok)).to(torch.float32)
+        ttnn.deallocate(a_tok)
+        out = out.transpose(1, 2).contiguous()  # [B, n_tokens, D]
+        return [out[b:b + 1].contiguous() for b in range(B)]
 
 
 class _ZInitModules:
