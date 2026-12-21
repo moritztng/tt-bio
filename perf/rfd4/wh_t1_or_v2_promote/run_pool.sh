@@ -14,7 +14,7 @@ set -u
 R=$HOME/rfn/rfn-wh-t1-or-v2-promote
 T=${TREE:?TREE unset}
 CACHE=${CACHE:-$HOME/japanfold/cache}
-OUT=$R/out/verify
+OUT=$R/out/verify_stack64
 mkdir -p "$OUT" "$R/specs" "$R/leases"
 [ -L "$R/run_cell.sh" ] || ln -sf /home/ubuntu/spd/spd-orchestrator/run_cell.sh "$R/run_cell.sh"
 
@@ -109,35 +109,57 @@ has_t2_lut2 = "t2_sig_lut2" in TR.WH_NORMAL_LEVERS
 
 def parse_run(name):
     d = out / name
-    log = (d / "cell" / "run.log").read_text(errors="replace")
+    log = (d / "cell" / "harness.log").read_text(errors="replace")
     m = re.findall(r"T1_OR_PROMOTE_COUNTS (\{.*\})", log)
     counts = json.loads(m[-1]) if m else {}
-    res = {}
-    for p in (d / "summary.json", d / "result.json"):
-        if p.exists():
-            res = json.loads(p.read_text())
-            break
+    warm = {}
+    rj = d / "runs.jsonl"
+    if rj.exists():
+        rows = [json.loads(ln) for ln in rj.read_text(errors="replace").splitlines() if ln.strip()]
+        meas = [r for r in rows if r.get("phase") == "measure"]
+        warm = meas[-1] if meas else (rows[-1] if rows else {})
     cifs = [p for p in d.rglob("*.cif") if "inputs" not in p.parts]
     atoms = 0
     bad = 0
     for p in cifs:
+        cols = []
         for line in p.read_text(errors="replace").splitlines():
-            if line.startswith(("ATOM ", "HETATM ")):
-                toks = line.split()
+            s = line.strip()
+            if s.startswith("_atom_site."):
+                cols.append(s.split(".")[1])
+            elif s.startswith(("ATOM ", "HETATM ")):
+                toks = s.split()
                 try:
-                    xyz = (float(toks[10]), float(toks[11]), float(toks[12]))
+                    ix = cols.index("Cartn_x")
+                    iy = cols.index("Cartn_y")
+                    iz = cols.index("Cartn_z")
+                    xyz = (float(toks[ix]), float(toks[iy]), float(toks[iz]))
                 except Exception:
                     bad += 1
                     continue
                 atoms += 1
                 if not all(math.isfinite(v) for v in xyz):
                     bad += 1
+    batch = int(warm.get("batch") or 0)
+    ds = float(warm.get("design_s") or 0.0)
+    ws = float(warm.get("wall_s") or 0.0)
     return {
         "chip": (d / "chip").read_text().strip() if (d / "chip").exists() else "?",
         "t1_or_stats": counts.get("t1_or_stats", []),
+        "t1_stats": counts.get("t1_stats", []),
         "or_counts": counts.get("or_counts", {}),
         "sigpoly_counts": counts.get("sigpoly_counts", {}),
-        "summary": res,
+        "batch": batch,
+        "design_s": ds,
+        "design_s_per_d": round(ds / batch, 4) if batch else 0.0,
+        "wall_s": ws,
+        "wall_s_per_d": round(ws / batch, 4) if batch else 0.0,
+        "aiclk_mhz": warm.get("aiclk_mhz"),
+        "aiclk_min_mhz": warm.get("aiclk_min_mhz"),
+        "aiclk_samples": warm.get("aiclk_samples"),
+        "power_w": warm.get("power_w"),
+        "power_w_peak": warm.get("power_w_peak"),
+        "digest": warm.get("digest", ""),
         "cif_count": len(cifs),
         "atoms": atoms,
         "bad_atoms": bad,
@@ -158,6 +180,13 @@ if not on_stats or on_stats[0] == 0:
     fail.append(f"336 b4 ON did not fuse t1_or: {on_stats}")
 if off_stats and off_stats[0] != 0:
     fail.append(f"336 b4 OFF still fused t1_or: {off_stats}")
+saving_s_d = data["check_336_b4_off"]["design_s_per_d"] - data["check_336_b4_on"]["design_s_per_d"]
+if saving_s_d < 0.15:
+    fail.append(f"336 b4 saving below kill bar: {saving_s_d:.4f} s/d < 0.15")
+d_norm = data["smoke_352_b4_normal"]["digest"]
+d_fast = data["smoke_352_b4_fast"]["digest"]
+if not d_norm or d_norm != d_fast:
+    fail.append(f"352 b4 normal vs --fast digest mismatch: {d_norm} vs {d_fast}")
 if has_t2_lut2:
     if data["smoke_512_b1_normal"]["sigpoly_counts"].get("3", 0) != 0:
         fail.append(f"512 b1 ran sigpoly=3: {data['smoke_512_b1_normal']['sigpoly_counts']}")
@@ -172,6 +201,7 @@ print(json.dumps({
     "ok": not fail,
     "fail": fail,
     "has_t2_sig_lut2": has_t2_lut2,
+    "saving_336_b4_s_d": round(saving_s_d, 4),
     "total_cifs": total_cifs,
     "total_atoms": total_atoms,
     "total_bad": total_bad,

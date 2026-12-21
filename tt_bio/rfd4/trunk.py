@@ -2171,11 +2171,13 @@ WH_TOKBLOCK_LEVERS = frozenset({"tok_out_mm_gres", "tok_adaln_node_norm", "tok_f
 #: p=0.967, CA RMSD median 5.13 A against a 28.38 A seed floor, 32/32 under; state/rfn/WH-TRANSITION.md). `pair_block_fast`
 #: (HiFi2 bf16, -1.116 s at b4, n=32 PASS) remains opt-in. Blackhole is graded separately.
 #: `WH_T1_LEVERS` is the T1 stack above (-0.362 s a design at 336 b4, n=32 grade PASS, state/rfn/WH-T1.md).
-#: `WH_T2_LEVERS` promotes the n=32-graded Wormhole `trimul_t2pk` stack (`t2_ln_nogb`, `t2_retile_batch`, `t2_sbw4`;
-#: `t2_lofi` stays opt-in because it loses to HiFi4). On Wormhole, all three are scoped to `bfloat8_b` residual `z`
-#: on RFD4's `(kt, nt) == (8, 12)` (`trimul_tail._t2_wh_z8_lever`) because `bf16 z` regressed +0.5688 ms under
-#: `t2_ln_nogb` (screen v2, `state/rfn/WH-T2.md`) and +0.3321 ms under `t2_retile_batch`+`t2_sbw4` (`bf16_guard_check`).
-WH_T2_LEVERS = frozenset({"t2_ln_nogb", "t2_retile_batch", "t2_sbw4"})
+#: `WH_T2_LEVERS` promotes the n=32-graded Wormhole `trimul_t2pk` stack (`t2_ln_nogb`, `t2_retile_batch`, `t2_sbw4`,
+#: `t2_sig_lut2`; `t2_lofi` stays opt-in because it loses to HiFi4). On Wormhole, all four are scoped to `bfloat8_b`
+#: residual `z` on RFD4's `(kt, nt) == (8, 12)` (`trimul_tail._t2_wh_z8_lever`) because `bf16 z` regressed +0.5688 ms
+#: under `t2_ln_nogb` (screen v2, `state/rfn/WH-T2.md`), +0.3321 ms under `t2_retile_batch`+`t2_sbw4`
+#: (`bf16_guard_check`), and +0.9409 ms under `t2_sig_lut2` (`state/rfn/WH-T2-V2.md`). `t2_sig_lut2` is also scoped
+#: to `retile is not None` (`t2pk` only) because non-`t2pk` `512 b1` regressed +1.2795 s/d (+4.00%).
+WH_T2_LEVERS = frozenset({"t2_ln_nogb", "t2_retile_batch", "t2_sbw4", "t2_sig_lut2"})
 #: Wormhole T1OR promotion (rfn-wh-t1-or-v2-promote, D-rfn-357, state/rfn/WH-T1-OR-V2.md): `trimul_t1_or` with
 #: `T1_OR_WH_V2=True` (`r1_pj1_ov1_pd0_zo1`) cuts `336 b4` alternating ABBA `12.0239 -> 11.7613 s/d` (-0.2626 s/d,
 #: 1.0223x, AICLK 1000 MHz), n=32 binder grade PASS whole + chain B. Stays in `TRAIN_DROPS` and `UNGRADED_LEVERS`.
