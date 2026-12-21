@@ -1761,6 +1761,31 @@ class SwiGLUFFN(_MMLin, Module):
         FUSED_RESID_STATS[1] += 1
         return ttnn.add(x, self(x))
 
+    def _pair_trans_pb(self, x: ttnn.Tensor, resid: ttnn.Tensor | None = None):
+        from tt_bio import ops, pair_trans_pb as PTPB, tenstorrent as T
+        if (not T.lever("pair_trans_pb") or T.is_wormhole() or ops.taping()
+                or resid is not x or x.dtype != ttnn.bfloat8_b
+                or int(x.padded_shape[-1]) != 256):
+            return None
+        w1 = self.weights["1.weight"]
+        half = w1.shape[0] // 2
+        if half != 1024 or w1.shape[1] != 256:
+            return None
+        if getattr(self, "_ptpb", None) is None:
+            w3 = _scaled_t(self.out_scale)(self.weights["3.weight"])
+            self._ptpb = PTPB.weights(
+                w1[:half].t(), w1[half:].t(), w3, self.device,
+                dtype=ttnn.bfloat8_b, half_w1=True,
+            )
+        w12_pb, w3_pb = self._ptpb
+        cfg = dict(PTPB.C256_B8_CFG)
+        if T.lever("pair_trans_pb_lofi"):
+            cfg.update(ln_fid="LoFi", ln_rfid="LoFi", ln_qfid="LoFi", ln_cfid="LoFi", ln_gfid="LoFi")
+        return PTPB.pair_trans_pb(
+            x, w12_pb, w3_pb, self.norm_weight, self.norm_bias, tuple(T.COMPUTE_GRID_MAIN),
+            fidelity=ttnn.MathFidelity.LoFi, eps=1e-5, resid=True, pb=None, lofi=True, **cfg,
+        )
+
     def _weight_stationary(self, x: ttnn.Tensor, resid: ttnn.Tensor | None = None, stats: ttnn.Tensor | None = None):
         """`transition_ws` on ESMFold2's split pair FFN: the shared `tenstorrent.ws_swiglu` kernel over this
         module's weights in bfp8 on both archs, or None. bfp8 is what the lever was graded with (Wormhole's fast
@@ -1769,6 +1794,11 @@ class SwiGLUFFN(_MMLin, Module):
         from tt_bio import tenstorrent as T
         if not (self.split_swiglu and T._ws_applies(x, self.compute_kernel_config)):
             return None
+        if resid is x and T.lever("pair_trans_pb"):
+            pb_out = self._pair_trans_pb(x, resid=resid)
+            if pb_out is not None:
+                self.stats_written = False
+                return pb_out
         if getattr(self, "_ws", None) is None:
             w1, half = self.weights["1.weight"], self.weights["1.weight"].shape[0] // 2
             w3 = _scaled_t(self.out_scale)(self.weights["3.weight"])
