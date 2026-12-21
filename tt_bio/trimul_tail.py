@@ -1424,6 +1424,8 @@ def _build_t2(x, ln_w, ln_b, wp, g, resid, grid, ckc, block, eps, wg=None, moved
     z8 = resid.dtype == ttnn.bfloat8_b      # pair_bfp8z: z in c_7 and the sum out of c_2 are bfp8
     if z8:
         defines.append(("T2_Z8", "1"))
+        if not is_wormhole() and not (fold or EXTRA):
+            defines.append(("T2_Z8_FP32", "1"))
     gx, gy = grid
     ncores = gx * gy
     mcast = _t2_mcast(kt, nt, gate, EXTRA, grid, _rows(x) if moved is None else int(x.padded_shape[-1]) ** 2)
@@ -1538,7 +1540,7 @@ def _build_t2(x, ln_w, ln_b, wp, g, resid, grid, ckc, block, eps, wg=None, moved
             config=ttnn.WriterConfigDescriptor())
     fid, approx, _, full = ckc
     ccfg = ttnn.ComputeConfigDescriptor(math_fidelity=fid, math_approx_mode=approx, fp32_dest_acc_en=True,
-                                        dst_full_sync_en=full)
+                                        dst_full_sync_en=full, bfp8_pack_precise=z8)
     mmfid = t2_mm_fid(kt, nt, gate)
     if mmfid is not None:
         defines = defines + [("T2_MM_FID", str(mmfid.value))]

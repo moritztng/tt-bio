@@ -139,7 +139,7 @@ constexpr bool LN_BATCH = false;
 #ifdef T2_RES32
 constexpr uint32_t cb_copy = tt::CBIndex::c_21;
 #endif
-#if defined(T2_RES32) || defined(T2_RNE)
+#if defined(T2_RES32) || defined(T2_RNE) || defined(T2_Z8_FP32)
 constexpr uint32_t G = 2;
 static_assert(!FOLD && !EXTRA, "the SFPU residual add is the plain or GATE form");
 #else
@@ -1004,7 +1004,7 @@ void kernel_main() {
         if constexpr (FOLD) cb_wait_front(cb_rstd, Mb);
         for (uint32_t t0 = 0; t0 < ((ABL & 8) ? 0 : blk); t0 += G) {
             tile_regs_acquire();
-#if defined(T2_RES32) || defined(T2_RNE)
+#if defined(T2_RES32) || defined(T2_RNE) || defined(T2_Z8_FP32)
             if constexpr (!PSIG) {
                 sigmoid_tile_init();    // the SFPU add below reprograms it
                 if constexpr (SIGPOLY == 3 && !GATE && !(ABL & 16)) sigmoid_lut2_init();
@@ -1067,7 +1067,7 @@ void kernel_main() {
                     for (uint32_t i = 0; i < G; ++i) round_bf16_rne_tile(i);
                 }
             }
-#if defined(T2_RES32) || defined(T2_RNE)
+#if defined(T2_RES32) || defined(T2_RNE) || defined(T2_Z8_FP32)
             reconfig_data_format_srca(cb_z);
             copy_tile_to_dst_init_short(cb_z);
             for (uint32_t i = 0; i < G; ++i) copy_tile(cb_z, t0 + i, G + i);
