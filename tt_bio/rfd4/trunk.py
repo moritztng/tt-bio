@@ -2061,6 +2061,12 @@ BH_BRES_DRAM_LEVERS = frozenset({"trimul_bres_bh_dram"})
 #: and `512 b4`) on Blackhole because clean `qb2:0` ABBA (`AICLK 1231..1275 MHz`) failed `>= 1.0%` on `256 b32`
 #: (`-0.22% @1350`) and `128 b128` (`-0.45% @1350`), leaving `retile <= 8` on the exact `OLD_56` path.
 BH_T2_LEVERS = frozenset({"t2_ln_nogb", "t2_pk_mb4", "t2_rt_alias", "t2_pk_in1"})
+#: Blackhole `trimul_t2pk` v2 promotion (rfn-bh-t2-v2 / rfn-bh-t2-v2-promote, D-rfn-365, state/rfn/BH-T2-V2.md):
+#: shape-scoped via `trimul_tail._t2_bh_retile_ok` and `_t2_bh_v2_hi_ok`. `t2_pk_all` removes the `retile > 8`
+#: gate so `BH_T2_LEVERS` (`m4_pk1_lnb1`, `pk_in=1`, `T2_Z8_FP32=1`) run on `256 b32` (`+2.72% @1350`) and
+#: `128 b128` (`+3.05% @1350`); `t2_pk_in2` + `t2_z8_fpu` (`m4_pk2_lnb1_z8off`) are gated to `retile > 8` (`512 b4`
+#: `+2.63% @1350`, `352 b4`). Stays in `TRAIN_DROPS`, `UNGRADED_LEVERS`, and off Wormhole / arch-neutral sets.
+BH_T2_V2_LEVERS = frozenset({"t2_pk_all", "t2_pk_in2", "t2_z8_fpu"})
 #: Blackhole T1OR promotion (rfn-bh-t1-or-promote, D-rfn-341, state/rfn/BH-T1-OR.md): `trimul_t1_or` fuses
 #: `outer_residual` into `tri_out`'s T1 prologue (auto-selecting `rb=2, pj_dbl=0, xc_bfp8=0` inside the 0.85 L1
 #: gate). Stage 4 ABBA `@1350`: `512 b4 +2.81%`, `256 b32 +3.14%`, `128 b128 +2.72%`; `n=64` binder grade PASS.
@@ -2079,6 +2085,7 @@ BH_NORMAL_LEVERS = (
     | BH_T1_LEVERS
     | BH_PAIR_WS_LEVERS
     | BH_T2_LEVERS
+    | BH_T2_V2_LEVERS
     | BH_T1_OR_LEVERS
     | BH_BRES_DRAM_LEVERS
     | BH_TOK_W8_LEVERS

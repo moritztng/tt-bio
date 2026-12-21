@@ -54,6 +54,14 @@ def main() -> int:
             assert name not in TR.NORMAL_LEVERS
             assert name not in TR.FAST_LEVERS
             assert name in TR.TRAIN_DROPS
+        for name in TR.BH_T2_V2_LEVERS:
+            assert name in TR.BH_NORMAL_LEVERS
+            assert name in TR.BH_FAST_LEVERS
+            assert name not in TR.WH_NORMAL_LEVERS
+            assert name not in TR.WH_FAST_LEVERS
+            assert name not in TR.NORMAL_LEVERS
+            assert name not in TR.FAST_LEVERS
+            assert name in TR.TRAIN_DROPS
         assert "t2_lofi" not in TR.WH_NORMAL_LEVERS
         assert "t2_lofi" not in TR.WH_FAST_LEVERS
         assert "trimul_bres_wh_dram" in TR.WH_NORMAL_LEVERS
@@ -83,8 +91,8 @@ def main() -> int:
         T._FAST_MODE = orig_fast
     assert len(TR.WH_NORMAL_LEVERS) == 64, len(TR.WH_NORMAL_LEVERS)
     assert len(TR.WH_FAST_LEVERS) == 64, len(TR.WH_FAST_LEVERS)
-    assert len(TR.BH_NORMAL_LEVERS) == 66, len(TR.BH_NORMAL_LEVERS)
-    assert len(TR.BH_FAST_LEVERS) == 66, len(TR.BH_FAST_LEVERS)
+    assert len(TR.BH_NORMAL_LEVERS) == 69, len(TR.BH_NORMAL_LEVERS)
+    assert len(TR.BH_FAST_LEVERS) == 69, len(TR.BH_FAST_LEVERS)
     print(json.dumps({
         "ok": True,
         "wh_normal_count": len(TR.WH_NORMAL_LEVERS),
