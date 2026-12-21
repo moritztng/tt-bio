@@ -841,7 +841,7 @@ def matmul(a, b, compute_kernel_config=None, transpose_a=False, transpose_b=Fals
            ag_raw=None, a_raw_tiles=None, a_pace=4, b_pace=0, whole_ch=None,
            read_rot=None, row_rot=None, a_bulk=None, b_split_cols=None,
            b_ovlp=False, m2n2=False, ta_rows=1, a_first=False, defer_bwait=False, bs_a_chunk=1,
-           b0_ovlp=False, out_batch=False, a_rot=False, a_half_b0=False, ta_b8=None):
+           b0_ovlp=False, out_batch=False, a_rot=False, a_half_b0=False, ta_b8=None, a_band=0):
     """``a @ b`` over the channel axis as a new bf16 DRAM tensor, or None if the call is outside what the kernel does.
 
     It sums K in an fp32 dest at the caller's fidelity (HiFi4 without a config); a bf16-dest config declines.
@@ -868,7 +868,8 @@ def matmul(a, b, compute_kernel_config=None, transpose_a=False, transpose_b=Fals
                   b_split_cols=b_split_cols,
                   b_ovlp=b_ovlp, m2n2=m2n2, ta_rows=ta_rows, a_first=a_first, defer_bwait=defer_bwait,
                   bs_a_chunk=bs_a_chunk, b0_ovlp=b0_ovlp, out_batch=out_batch,
-                  a_rot=a_rot, a_half_b0=a_half_b0, ta_b8=TA_B8 if ta_b8 is None else ta_b8)
+                  a_rot=a_rot, a_half_b0=a_half_b0, ta_b8=TA_B8 if ta_b8 is None else ta_b8,
+                  a_band=a_band)
     STATS[out is None] += 1
     if res_a:
         RES_A_STATS[out is None] += 1
@@ -881,7 +882,7 @@ def _matmul(a, b, compute_kernel_config, transpose_a, transpose_b, budget, max_c
             ag_raw=None, a_raw_tiles=None, a_pace=4, b_pace=0, whole_ch=False,
             read_rot=True, row_rot=False, a_bulk=False, b_split_cols=None,
             b_ovlp=False, m2n2=False, ta_rows=1, a_first=False, defer_bwait=False, bs_a_chunk=1,
-            b0_ovlp=False, out_batch=False, a_rot=False, a_half_b0=False, ta_b8=False):
+            b0_ovlp=False, out_batch=False, a_rot=False, a_half_b0=False, ta_b8=False, a_band=0):
     if _ops().declines_under_tape("bmm_res", a, b):
         return None
     if compute_kernel_config is not None and not compute_kernel_config.fp32_dest_acc_en:
@@ -973,10 +974,11 @@ def _matmul(a, b, compute_kernel_config, transpose_a, transpose_b, budget, max_c
         bd = depth or 2
         use_ta_b8 = bool(ta_b8 and transpose_a and a.dtype == ttnn.bfloat8_b)
         plan_ra = _plan_res_a(mt, kt, MG.tile_bytes(a.dtype), MG.tile_bytes(b.dtype), ob, transpose_a, budget,
-                              b_depth=bd, out_depth=out_depth, ag_raw=ag_raw, a_raw_tiles=a_raw_tiles, ta_b8=use_ta_b8)
+                              b_depth=bd, out_depth=out_depth, ag_raw=ag_raw, a_raw_tiles=a_raw_tiles,
+                              ta_b8=use_ta_b8, a_band=a_band)
         if plan_ra is None:
             return None
-        od, ag_r, rt_r, _ = plan_ra
+        od, ag_r, rt_r, _, eff_mb = plan_ra
         dev = a.device()
         am, bn = (-1 if transpose_a else -2), (-2 if transpose_b else -1)
         shape = [int(d) for d in a.shape][:-2] + [int(a.shape[am]), int(b.shape[bn])]
@@ -985,13 +987,14 @@ def _matmul(a, b, compute_kernel_config, transpose_a, transpose_b, budget, max_c
         rot = bool(rot(out) if callable(rot) else rot)
         key = ("res_a", dev.id(), tuple(sa), tuple(sb), a.dtype, b.dtype, bt_a, bt_b, out_mc.buffer_type,
                transpose_a, transpose_b, bd, od, a_chunk_rows, ag_r, rt_r, fidelity, max_cores, abl, rot,
-               out_dtype, tail_split, tail_n_split, bool(l1_rot), a_pace, b_pace, use_ta_b8)
+               out_dtype, tail_split, tail_n_split, bool(l1_rot), a_pace, b_pace, use_ta_b8, eff_mb)
         entry = _CACHE.get(key)
         if entry is None:
             kernels, cbs = _build_res_a(a, b, out, C, mt, kt, nt, transpose_a, transpose_b, fidelity, max_cores,
                                         abl=abl, rot=rot, tail_split=tail_split, tail_n_split=tail_n_split,
                                         l1_rot=l1_rot, b_depth=bd, out_depth=od, a_chunk_rows=a_chunk_rows,
-                                        ag_raw=ag_r, a_raw_tiles=rt_r, a_pace=a_pace, b_pace=b_pace, ta_b8=use_ta_b8)
+                                        ag_raw=ag_r, a_raw_tiles=rt_r, a_pace=a_pace, b_pace=b_pace, ta_b8=use_ta_b8,
+                                        a_band=eff_mb)
             pd = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
             entry = _CACHE[key] = {"pd": pd, "pks": list(pd.kernels)}
         elif isinstance(entry, tuple):
