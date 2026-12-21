@@ -890,8 +890,8 @@ void kernel_main() {
                 } else {
                     RECFG(cb_w12, cb_x);
                 }
-                if constexpr (FC2_FID != FC1_FID || true) {
-                    if (idx + 1 >= nblk || FC2_FID != FC1_FID) {
+                if constexpr (FC2_FID != FC1_FID) {
+                    if (true) {
                         mm_init_fid<FC2_FID>(cb_x, cb_w12, 4, 1, Kt);
                     }
                 }
