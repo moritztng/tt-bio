@@ -86,11 +86,13 @@ def _tt():
     return _TT
 
 
-# Opt-in Wormhole dataflow switches (bit-exact, no BH-only instructions; lever `triatt_tail_wh_noc` turns all on).
+# Opt-in Wormhole dataflow switches (bit-exact, no BH-only instructions; lever `triatt_tail_wh_noc` turns NOC switches on).
 WH_ZT_SPLIT = False
 WH_ZIN_PREFETCH = False
 WH_ZIN_EARLY = False
 WH_READ_PACE = 0
+WH_QK_SEED_SRCB = False
+WH_GATE_PACK_THREAD = False
 
 
 def max_s() -> int:
@@ -252,7 +254,8 @@ def _acc(t) -> list[int]:
 
 
 def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
-           rows: int | None, out_t: bool, ckc: tuple, grid: tuple[int, int], wh_noc: bool = False):
+           rows: int | None, out_t: bool, ckc: tuple, grid: tuple[int, int], wh_noc: bool = False,
+           wh_seed: bool = False, wh_gpt: bool = False):
     from .tenstorrent import is_wormhole
     B = int(q.shape[0])
     H = int(q.shape[1])
@@ -498,11 +501,11 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
         compute_defs["GATE_EPILOGUE"] = "1"
         compute_defs["GATE_POLY"] = "2"
         compute_defs["GATE_GRANULARITY"] = str(SG.valid_granularity(Sq_chunk_t, max(ds // 2, 1)))
-        if not p["fp32_dest_acc"] and GATE_PACK_THREAD_EN and not is_wormhole():
+        if not p["fp32_dest_acc"] and GATE_PACK_THREAD_EN and (not is_wormhole() or wh_gpt or WH_GATE_PACK_THREAD):
             compute_defs["GATE_PACK_THREAD"] = "1"
     if TAIL_ABL:
         compute_defs["TAIL_ABL"] = str(TAIL_ABL)
-    if QK_SEED_SRCB and mask.dtype == q.dtype and not is_wormhole():
+    if QK_SEED_SRCB and mask.dtype == q.dtype and (not is_wormhole() or wh_seed or WH_QK_SEED_SRCB):
         compute_defs["QK_SEED_SRCB"] = str(int(QK_SEED_SRCB))
     if use_v4:
         compute_defs["TRIATT_STREAMING"] = "12"
@@ -637,6 +640,8 @@ def sdpa_tail(q, k, v, mask, g, wo, z_in, z_out, scale: float,
                True, False, False)
     buf_key = tuple(t.memory_config().buffer_type for t in (q, k, v, g, mask))
     wh_noc = bool(tt.lever("triatt_tail_wh_noc"))
+    wh_seed = bool(tt.lever("triatt_tail_wh_seed"))
+    wh_gpt = bool(tt.lever("triatt_tail_wh_gpt"))
     key = (B, H, S_raw, S, q.dtype, k.dtype, v.dtype, g.dtype, mask.dtype, wo.dtype, z_in.dtype, z_out.dtype, buf_key,
            int(g.padded_shape[2]), int(mask.padded_shape[2]), int(mask.padded_shape[3]),
            bool(out_t), grid, ckc, TAIL_ABL, ZT_R_OVERRIDE, K_BUF_OVERRIDE,
@@ -646,11 +651,13 @@ def sdpa_tail(q, k, v, mask, g, wo, z_in, z_out, scale: float,
            int(ZT_NCRISC_TILES), bool(ZIN_PREFETCH), int(READ_PACE),
            bool(ZT_VAR_BLK), bool(ZIN_EARLY), bool(KV_TRID),
            bool(EXP_CONT), int(FAST_RECIP), bool(PACK_ODD_EDGE),
-           wh_noc, bool(WH_ZT_SPLIT), bool(WH_ZIN_PREFETCH), bool(WH_ZIN_EARLY), int(WH_READ_PACE),
+           wh_noc, wh_seed, wh_gpt,
+           bool(WH_ZT_SPLIT), bool(WH_ZIN_PREFETCH), bool(WH_ZIN_EARLY), int(WH_READ_PACE),
+           bool(WH_QK_SEED_SRCB), bool(WH_GATE_PACK_THREAD),
            struct.pack("f", float(scale)))
     if key not in _CACHE:
         _CACHE[key] = _build(q.device(), q, k, v, mask, g, wo, z_in, z_out, scale, rows, out_t, ckc, grid,
-                             wh_noc=wh_noc)
+                             wh_noc=wh_noc, wh_seed=wh_seed, wh_gpt=wh_gpt)
     e = _CACHE[key]
     if e is None:
         STATS[1] += 1
