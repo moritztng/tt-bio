@@ -13116,28 +13116,43 @@ class TriangleMultiplication(Module):
                         out_dt = ttnn.bfloat8_b if x8(out_mc) else ttnn.bfloat16
                         bres_out_mc = ttnn.L1_MEMORY_CONFIG if "x" in back_l1 else out_mc
                         if bres_split == "auto_l1":
+                            b_in_l1 = b_chunk.memory_config().buffer_type == ttnn.BufferType.L1
                             out_l1_share = _l1_bank_share(a_chunk.shape, 1) // 1024 * 1088 if "x" in back_l1 else 0
                             live_free = _triatt_qkv._free_l1(self.device) - out_l1_share
-                            if getattr(_bmm_res, "RES_A", False):
+                            # When both a and b are L1 bfp8, res_a on tri_in (defer_a=True) holds a bf16-transposed
+                            # (524 KB) and clashes static CBs by ~4.6 KB; use res_a=False (b bfp8 = 278 KB) there
+                            # unless caller explicitly forces BR_LL_TI_RESA=1 (which uses depth=1, od=1, rt=1).
+                            g_in_l1 = (g_out_fused is not None
+                                       and g_out_fused.memory_config().buffer_type == ttnn.BufferType.L1)
+                            ll_b8 = a_in_l1 and b_in_l1 and b_chunk.dtype == ttnn.bfloat8_b
+                            # With g_out also live in L1 alongside a, b, and x_cm (4 * 291 KB), free CB space is
+                            # ~269 KB so bmm_res must use split=2 (b half = 139 KB, total ~183 KB).
+                            use_ta_b8 = bool(ll_b8 and defer_a and getattr(_bmm_res, "TA_B8", False))
+                            try_res_a = getattr(_bmm_res, "RES_A", False) and not (ll_b8 and g_in_l1) and (
+                                not (ll_b8 and defer_a) or use_ta_b8 or os.environ.get("BR_LL_TI_RESA", "0") == "1")
+                            if try_res_a:
                                 x_chunk = _bmm_res.matmul(
                                     a_chunk, b_chunk,
                                     compute_kernel_config=_trimul_bres_ckc(self.compute_kernel_config),
                                     transpose_a=defer_a, transpose_b=defer_b,
-                                    budget=live_free, depth=2,
+                                    budget=live_free, depth=2 if (use_ta_b8 or not (ll_b8 and defer_a)) else 1,
                                     abl=getattr(_bmm_res, "FORCE_ABL", 0),
                                     tail_split=2, tail_n_split=8, l1_rot=True,
                                     res_a=True, a_chunk_rows=4,
                                     a_pace=0 if defer_a else 4,
-                                    ag_raw=(int(os.environ.get("BR_TA1_AG", "2")) if defer_a else None),
-                                    out_depth=(int(os.environ["BR_TA1_OD"]) if defer_a and "BR_TA1_OD" in os.environ else None),
-                                    b_pace=8 if defer_a else 0,
+                                    ag_raw=(4 if use_ta_b8 else (int(os.environ.get("BR_TA1_AG", "2")) if defer_a else None)),
+                                    out_depth=(2 if use_ta_b8 else (1 if (ll_b8 and defer_a) else (int(os.environ["BR_TA1_OD"]) if defer_a and "BR_TA1_OD" in os.environ else None))),
+                                    a_raw_tiles=(4 if use_ta_b8 else (1 if (ll_b8 and defer_a) else None)),
+                                    b_pace=0 if use_ta_b8 else (8 if defer_a else 0),
+                                    ta_b8=use_ta_b8,
                                     out_dtype=out_dt, out_memory_config=bres_out_mc)
                             # Fallback when res_a declines or is disabled:
                             # Outgoing (TA=0): depth=2, a_depth=1 fits 565 KB <= 602 KB.
                             # Incoming (TA=1): depth=1, a_depth=2, ag=4 pipelines reader + transpose_wh.
                             if b_chunk.dtype == ttnn.bfloat8_b:
-                                sp, dep, ad, ag, bud = ((1, 1, 2, 4, live_free) if defer_a
-                                                        else (1, 1, 2, 0, live_free))
+                                ns_ll = 2 if (ll_b8 and g_in_l1) else 1
+                                sp, dep, ad, ag, bud = ((ns_ll, 1, 2, 4, live_free) if defer_a
+                                                        else (ns_ll, 1, 2, 0, live_free))
                             else:
                                 sp, dep, ad, ag, bud = ((2, 1, 2, 4, min(580 * 1024, live_free)) if defer_a
                                                         else (2, 2, 1, 0, min(602000, live_free)))

@@ -1335,7 +1335,8 @@ def t2_eligible(x, ln_w, ln_b, wp, g, resid, wg=None, copy=None, stream16=False)
             return "dtype"
         if t.memory_config() != ttnn.DRAM_MEMORY_CONFIG and not (
                 (t is x or t is g) and t.memory_config() == ttnn.L1_MEMORY_CONFIG
-                and (lever("pair_tail_small") or (t is g and T1_L1_OUTPUT == "g")
+                and (lever("pair_tail_small")
+                     or (t is g and (T1_L1_OUTPUT == "g" or not _tt().is_wormhole()))
                      or (t is x and (T1_L1_BACK == "auto" or "y" in T1_L1_BACK)))):
             return "memcfg"
     return _t2_shape_why([int(d) for d in x.shape], [int(d) for d in x.padded_shape],
@@ -1988,7 +1989,8 @@ def t2pk_eligible(xcm, x, kt, Mb, wg, moved, copy):
     if TILE % Mb:
         return "block"
     if (xcm.dtype != x.dtype or xcm.layout != ttnn.TILE_LAYOUT
-            or xcm.memory_config().buffer_type != ttnn.BufferType.DRAM
+            or (xcm.memory_config().buffer_type != ttnn.BufferType.DRAM
+                and (_tt().is_wormhole() or xcm.memory_config().buffer_type != ttnn.BufferType.L1))
             or xcm.memory_config().memory_layout != ttnn.TensorMemoryLayout.INTERLEAVED):
         return "dtype"
     return None
@@ -2722,6 +2724,10 @@ T1_G8_KEYS = {(12, 16, 12), (10, 20, 10), (14, 28, 14), (8, 16, 8), (12, 24, 12)
 # the unmasked result times the mask, value for value. T1_FG forces it on for the benches.
 T1_FG = False
 T1_FG_G8 = False
+T1_FG_B8 = False
+T1_FG_AB = False
+T1_FG_G_L1 = False
+T1_FG_IL = 0
 T1_LUT2Z_PIPE = False
 T1_GMASK_STATS = [0]             # calls that actually moved a mask to the gather
 T1_GMASK = False                 # probe gather masking independently of the gate multiply
@@ -3221,10 +3227,11 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
                 break
     base_grid = tuple(T1_GRID_OVERRIDE) if T1_GRID_OVERRIDE else grid
     is_wormhole = _tt().is_wormhole
-    fg_b8 = (os.environ.get("TT_BIO_T1_FG_B8", "0") == "1") and not is_wormhole() and pkey == (4, 8, 4)
+    fg_b8 = (os.environ["TT_BIO_T1_FG_B8"] == "1" if "TT_BIO_T1_FG_B8" in os.environ else T1_FG_B8) and not is_wormhole() and pkey == (4, 8, 4)
     fg_g8 = (os.environ["TT_BIO_T1_FG_G8"] == "1" if "TT_BIO_T1_FG_G8" in os.environ else T1_FG_G8) and not is_wormhole() and pkey == (4, 8, 4)
-    fg_ab = (os.environ.get("TT_BIO_T1_FG_AB", "0") == "1")
-    fg_il_env = int(os.environ.get("TT_BIO_T1_FG_IL", "0") or 0)
+    fg_ab = (os.environ["TT_BIO_T1_FG_AB"] == "1" if "TT_BIO_T1_FG_AB" in os.environ else T1_FG_AB)
+    fg_gl1 = (os.environ["TT_BIO_T1_FG_GL1"] == "1" if "TT_BIO_T1_FG_GL1" in os.environ else T1_FG_G_L1)
+    fg_il_env = int(os.environ.get("TT_BIO_T1_FG_IL", "0") or 0) or int(T1_FG_IL)
     g8 = bool(g8 or T1_G8) and pkey in T1_G8_KEYS or fg_g8
     sp_sig = _sigpoly(True, allow_lut2z=True)
     bh_fg = (device is not None and not is_wormhole() and pkey == (4, 8, 4)
@@ -3279,6 +3286,12 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
                 cb = t1_cb_bytes(*pkey, cb_mask, nb=cand_nb, split=True, il=cand_il, fg=True,
                                  ln_batch=fg_lnb, fgd=cand_fgd, zpre=cand_zpre, b8=fg_b8, g8=fg_g8)
                 share = -(-(C * S * S // 1024) // (cand_grid[0] * cand_grid[1])) * tile_b
+                if fg_gl1 and fg_ab and fg_b8 and fg_g8 and cb + 3 * share <= free:
+                    l1_out, il, grid, nb, split = "abg", cand_il, cand_grid, cand_nb, True
+                    b8, fg, gm = fg_b8, True, (mask is not None)
+                    t1_opts = (fg_lnb, True, False, 4, False, 1, True, cand_zil, True, True, cand_fgd, cand_zpre)
+                    planned = True
+                    break
                 if fg_ab and fg_b8 and cb + 2 * share <= free:
                     l1_out, il, grid, nb, split = "ab", cand_il, cand_grid, cand_nb, True
                     b8, fg, gm = fg_b8, True, (mask is not None)
