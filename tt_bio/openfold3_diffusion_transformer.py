@@ -479,7 +479,7 @@ class _DiTBlock(Module):
         device refuses is latched here and the stack reruns it in DRAM (`_DIT_L1_REFUSED`)."""
         if not (self.fuse and _T.lever("dit_l1")) or _dit_l1_key(a) in _DIT_L1_REFUSED:
             return {}
-        if not self._wormhole and _T.lever("dit_qkvg_104"):
+        if not self._wormhole and _T.lever("dit_qkvg_104") and os.environ.get("TT_BIO_OF3_ALLOW_L1_GT64", "1") != "1":
             mt = (int(a.padded_shape[0]) * int(a.padded_shape[1])) // TILE
             if mt > 64 and mt % 16 == 0:
                 return {}
@@ -846,18 +846,20 @@ class OF3DiffusionTransformer(Module):
                 _T._latch("dit_l1", "refused", e)
         return self._blocks_on(a_d, s_d, z_d, mask_bias, tmc_d, cache, rows, False)
 
-    def _populate_pair_bias32(self, z_d, mask_bias, cache, tok_ones):
+    def _populate_pair_bias32(self, z_d, mask_bias, cache, tok_ones, copy_into=False):
         """Populate all 24 blocks' cached `pair_bias32` masks in one shared `layer_norm(z)` +
         6 chunked matmuls (4 blocks = 64 heads/chunk), writing directly to `dit_mask8` /
-        `dit_mask_bf16` without 24 fp32 intermediates. Falls back cleanly on refusal."""
+        `dit_mask_bf16` without 24 fp32 intermediates. Falls back cleanly on refusal.
+        When ``copy_into=True``, copies each block into the pre-existing cached tensor in place
+        (preserving its buffer address for persistent traces)."""
         if self._w_z_chunks is None:
-            return
+            return False
         blk0 = self.blocks[0]
         try:
             z_hat = ttnn.layer_norm(z_d, weight=self._shared_ln_z, epsilon=1e-5,
                                     compute_kernel_config=self.compute_kernel_config)
         except RuntimeError:
-            return
+            return False
         B, N = int(z_d.shape[0]), int(z_d.shape[1])
         need_pad = _T.sdpa32_rows(N) != N
         mask_dt = (ttnn.bfloat8_b if _T.lever("dit_mask8") else
@@ -886,14 +888,22 @@ class OF3DiffusionTransformer(Module):
                         zb_t = ttnn.typecast(zb, mask_dt)
                         ttnn.deallocate(zb)
                         zb = zb_t
-                    cache[(id(self.blocks[b_idx]), "pair_bias32")] = zb
+                    k = (id(self.blocks[b_idx]), "pair_bias32")
+                    if copy_into and k in cache:
+                        ttnn.copy(zb, cache[k])
+                        ttnn.deallocate(zb)
+                    else:
+                        cache[k] = zb
                 ttnn.deallocate(zb_c)
+            return True
         except RuntimeError:
-            for blk in self.blocks:
-                k = (id(blk), "pair_bias32")
-                t = cache.pop(k, None)
-                if t is not None:
-                    ttnn.deallocate(t)
+            if not copy_into:
+                for blk in self.blocks:
+                    k = (id(blk), "pair_bias32")
+                    t = cache.pop(k, None)
+                    if t is not None:
+                        ttnn.deallocate(t)
+            return False
         finally:
             ttnn.deallocate(z_hat)
             if mb_s is not None:
@@ -924,9 +934,11 @@ class OF3DiffusionTransformer(Module):
         """Chunked L1 conditioning plan `(g, pc_scb, pc_g, mt)` for Blackhole `dit_cond_l1`,
         avoiding the 3x151 MB DRAM hoist round-trips per step (bit-exact to DRAM hoist)."""
         blk0 = self.blocks[0]
-        if (self._hoist_raw is None or not l1 or blk0._wormhole or blk0._act_dtype != ttnn.bfloat16
+        if (self._hoist_raw is None or blk0._wormhole or blk0._act_dtype != ttnn.bfloat16
                 or not (_T.lever("dit_cond_l1") and _T.lever("dit_sig_cons")
                         and _T.lever("dit_gres_96") and _T.lever("dit_fc12g_b2a_96"))):
+            return None
+        if not l1 and os.environ.get("TT_BIO_OF3_COND_L1_DECOUPLED", "1") != "1":
             return None
         ps = [int(d) for d in s_d.padded_shape]
         mt = 1
@@ -999,9 +1011,10 @@ class OF3DiffusionTransformer(Module):
             ckc = self.blocks[0]._lin_ckc()
             s_hat = ttnn.layer_norm(s_d, epsilon=1e-5, compute_kernel_config=self.compute_kernel_config,
                                     memory_config=ttnn.L1_MEMORY_CONFIG)
+            s_d_l1 = s_d if l1 else ttnn.to_memory_config(s_d, ttnn.L1_MEMORY_CONFIG)
             flat = int(s_d.shape[0]) > 1 and int(s_d.padded_shape[-2]) % TILE == 0
             s_hat_m = ttnn.reshape(s_hat, (1, mt_tot * TILE, C_S)) if flat else s_hat
-            s_d_m = ttnn.reshape(s_d, (1, mt_tot * TILE, C_S)) if flat else s_d
+            s_d_m = ttnn.reshape(s_d_l1, (1, mt_tot * TILE, C_S)) if flat else s_d_l1
             sb_base = g_ch * 2 * C_A
             for i0, scb_w, scb_b, gw, gb in chunks:
                 scb_c = ttnn.linear(s_hat_m, scb_w, bias=scb_b, program_config=pc_scb,
@@ -1014,6 +1027,8 @@ class OF3DiffusionTransformer(Module):
                             tok_ones=tok_ones, fuse=fuse)
                 ttnn.deallocate(scb_c)
                 ttnn.deallocate(g_c)
+            if s_d_l1 is not s_d:
+                ttnn.deallocate(s_d_l1)
             ttnn.deallocate(s_hat)
         else:
             s16 = self.shared_s(s_d, fuse)
