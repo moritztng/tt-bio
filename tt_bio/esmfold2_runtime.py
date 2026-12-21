@@ -2288,9 +2288,13 @@ _WH_FAST_EXTRA = (
     # w53/w54/w55 ws_lut2 (1000 MHz on .103: ef2f 512 8.824->8.403 s -4.77%, esmf 512 14.588->13.983 s -4.15%,
     # ef2f 1280 53.948->51.971 s -3.66%; 4/4 fast-bar PASS, 11 complexes x 4 seeds = 44 paired folds each,
     # 0 non-finite; failed norm_esmf_full so stays --fast only).
+    # w63b/w64b/w65a/w67a2/w67b pair_trans_pb (WH C256_WH_CFG: ln1p=4, act8=0, j_chunk=8, HiFi2, bfp8 w):
+    # w64b/w65a (1000 MHz on .103, n=3): esmf 512 14.007->13.661 s (-2.47%), ef2f 1280 51.953->50.755 s (-2.31%),
+    # ef2f 512 8.294->8.186 s (-1.30%). w67b (6 complexes x 4 seeds = 24 paired folds each, 0 non-finite):
+    # 4/4 fast-bar PASS (ef2f-512, ef2f-full, esmf-512, esmf-full); stays --fast only (2/4 normal-bar PASS).
     "+ws_ln_t1l1+t2_sbw4+trimul_t2_wmc+trimul_sig6"
     "+ef2_atom_qknorm_rope+ef2_atom_out_res+ef2_atom_ffn_fused+ef2_atom_l1+ef2_cond_pair_ws+ef2_disto_lane"
-    "+dit_w8+dit_hifi2+dit_mask8+dit_qkvf_h2+ef2_coda2_b8+ws_lut2"
+    "+dit_w8+dit_hifi2+dit_mask8+dit_qkvf_h2+ef2_coda2_b8+ws_lut2+pair_trans_pb"
     # whx-of3-esmf ef2f_3x (fast-bar PASS on S11 44/44, S512 44/44, and esmf_3x S512 44/44, 0 non-finite, 1000 MHz
     # on .110; state/whx/grade-{ef2f-s11,ef2f-s512,esmf-s512}-3x.md):
     # ef2f S512 -5.34%, ef2f S11 -3.63% (load 72 vs 26); esmf S512 docking 29->31/44, 0/11 > A/A floor.
