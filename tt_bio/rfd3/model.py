@@ -488,6 +488,8 @@ _DIT_SDPA_MP = env_flag("RFD3_DIT_SDPA_MP", False) if os.environ.get("RFD3_DIT_S
 DIT_SDPA_GEN_CALLS = [0]
 _DIT_SWIGLU = env_flag("RFD3_DIT_SWIGLU", False) if os.environ.get("RFD3_DIT_SWIGLU") else None
 DIT_SWIGLU_CALLS = [0, 0]
+_DIT_MMG = env_flag("RFD3_DIT_MMG", False)
+DIT_MMG_CALLS = [0, 0]
 _ATOM_SDPA_MP = env_flag("RFD3_ATOM_SDPA_MP", False)
 
 
@@ -2869,10 +2871,23 @@ class RFD3AtomBlock(Module):
         self.t_bias_w = self.torch_to_tt(t + "ada_ln.to_bias.weight", dtype=dt)
         self.t_fc1 = self.torch_to_tt(t + "linear_1.weight", dtype=dt)
         self.t_fc2 = self.torch_to_tt(t + "linear_2.weight", dtype=dt)
-        self.t_fc12 = (self.torch_to_tt(
-            t + "linear_2.weight", dtype=dt,
-            transform=lambda w2: torch.cat([w2.t(), self.weights[t + "linear_1.weight"].t()], dim=1),
-        ) if _dit_swiglu_on() and dt == ttnn.bfloat16 else None)
+        if _DIT_MMG and dt == ttnn.bfloat16:
+            from .. import mm_gate as _MG
+            self.t_fc_mmg = self.torch_to_tt(
+                t + "linear_1.weight", dtype=dt,
+                transform=lambda w1: _MG.interleave(
+                    w1.t().contiguous(),
+                    self.weights[t + "linear_2.weight"].t().contiguous(),
+                    TILE,
+                ),
+            )
+            self.t_fc12 = None
+        else:
+            self.t_fc_mmg = None
+            self.t_fc12 = (self.torch_to_tt(
+                t + "linear_2.weight", dtype=dt,
+                transform=lambda w2: torch.cat([w2.t(), self.weights[t + "linear_1.weight"].t()], dim=1),
+            ) if _dit_swiglu_on() and dt == ttnn.bfloat16 else None)
         self.t_fc3 = self.torch_to_tt(t + "linear_3.weight", dtype=dt)
         self.t_out_w = self.torch_to_tt(t + "linear_output_project.0.weight", dtype=dt)
         self.t_out_b = self.torch_to_tt(t + "linear_output_project.0.bias", dtype=dt)
@@ -3003,6 +3018,22 @@ class RFD3AtomBlock(Module):
 
     def _transition(self, norm):
         ckc, dt = self.compute_kernel_config, self.dtype
+        if self.t_fc_mmg is not None:
+            from .. import mm_gate as _MG
+            from ..rfd4 import swiglu_fused as _SW
+            plan = _SW._fc_mm_gate_plan(norm, self.t_fc_mmg, ckc)
+            if plan is not None:
+                cfg, grid, p_ckc, rfd4_sfpu, gate_group = plan
+                h = _MG.gated(
+                    norm, self.t_fc_mmg, cfg, p_ckc, grid, out_dtype=dt,
+                    pair_interleave=True, rfd4_sfpu=rfd4_sfpu, gate_group=gate_group,
+                )
+                if h is not None:
+                    DIT_MMG_CALLS[0] += 1
+                    out = _tuned_linear(h, self.t_fc3, ckc=ckc, dtype=dt, core_grid=BATCH_INVARIANT_GRID)
+                    ttnn.deallocate(h)
+                    return out
+            DIT_MMG_CALLS[1] += 1
         if self.t_fc12 is not None:
             from ..rfd4 import swiglu_fused as _SW
             xg = _tuned_linear(norm, self.t_fc12, ckc=ckc, dtype=dt, core_grid=BATCH_INVARIANT_GRID)
