@@ -364,8 +364,8 @@ def pair_trans_pb(
     lofi: bool = False,
 ):
     """Fused Transition(z) (+ optional APB._pair_bias)."""
-    from .tenstorrent import _PAIR_L1_CONSUMER_RESERVE, _l1_bank_share, is_wormhole
-    if is_wormhole() or ops.taping():
+    from .tenstorrent import _PAIR_L1_CONSUMER_RESERVE, _l1_bank_share
+    if ops.taping():
         STATS[2] += 1
         return None
     if (z.dtype != ttnn.bfloat16 or z.layout != ttnn.TILE_LAYOUT
