@@ -16484,7 +16484,7 @@ class AttentionPairBias(Module):
                 o = ttnn.typecast(o, ttnn.bfloat16)
             if l1_o:
                 o_ew = (_dit_ew_f32.mul_sigmoid_inplace(o, g)
-                        if lever("dit_ew_f32") and not is_wormhole() and not ops.taping() else None)
+                        if lever("dit_ew_f32") and not ops.taping() else None)
                 o = o_ew if o_ew is not None else ttnn.multiply_(o, g, input_tensor_b_activations=[ttnn.UnaryOpType.SIGMOID])
             else:
                 o_mul = ttnn.multiply(o, g, input_tensor_b_activations=[ttnn.UnaryOpType.SIGMOID], dtype=self.dtype)
@@ -19346,7 +19346,7 @@ class ConditionedTransitionBlock(Module):
             core_grid=CORE_GRID_MAIN,
             memory_config=mc,
         )
-        ew_ok = lever("dit_ew_f32") and not is_wormhole() and not ops.taping() and a_swish.dtype == ttnn.bfloat16
+        ew_ok = lever("dit_ew_f32") and not ops.taping() and a_swish.dtype == ttnn.bfloat16
         if self.a_to_b_gate:
             ew3_ok = ew_ok and (mc is None or _l1_fits(_padded_bytes(hid_shape, 2), 3.5, _DIT_L1_RESERVE))
             if ew3_ok:
@@ -20192,7 +20192,7 @@ class DiffusionTransformer(Module):
                 s_hat, wp, ckc, cfg, sh_cfg = cond_l1
                 sw, sb, bw, ow, ob = wp[i]
                 mc = ttnn.L1_MEMORY_CONFIG
-                ew_sig = lever("dit_ew_f32") and not is_wormhole() and not ops.taping()
+                ew_sig = lever("dit_ew_f32") and not ops.taping()
                 sig_cons = (ew_sig and lever("dit_sig_cons") and lever("dit_gres")
                             and s_hat.dtype == ttnn.bfloat16 and s.dtype == ttnn.bfloat16)
                 y_sc = ttnn.linear(s_hat, sw, bias=sb, compute_kernel_config=ckc, program_config=cfg, memory_config=mc)
