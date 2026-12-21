@@ -732,10 +732,11 @@ def _tail_zt_rows(o, w, z, bias) -> int:
     return 0
 
 
-def tail_zt_alloc(z):
+def tail_zt_alloc(z, dtype=None):
     """The fresh transposed pair `[S, S, N]` the starting tail writes beside z (z is square), shaped as the
     ending block's own transpose leaves x."""
-    return ttnn.allocate_tensor_on_device(ttnn.Shape([int(d) for d in z.shape][-3:]), ttnn.bfloat16, ttnn.TILE_LAYOUT, z.device(),
+    dt = ttnn.bfloat16 if dtype is None else dtype
+    return ttnn.allocate_tensor_on_device(ttnn.Shape([int(d) for d in z.shape][-3:]), dt, ttnn.TILE_LAYOUT, z.device(),
                                           ttnn.DRAM_MEMORY_CONFIG)
 
 
