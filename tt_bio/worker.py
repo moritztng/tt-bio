@@ -916,11 +916,218 @@ def _conf_list(conf):
     return conf if isinstance(conf, list) else [conf]
 
 
+def _conf_batch_list(confs, n: int) -> list[list]:
+    """Normalize ``fold_many(..., confidence_later=True)`` confidence returns to ``n`` singleton lists.
+
+    Supports both ``OpenDDE.fold_many`` (one zero-arg callable returning a list of B dicts)
+    and per-member callables/dicts (``Protenix.fold_many``).
+    """
+    if callable(confs):
+        resolved = confs()
+        return [[c] for c in resolved]
+    items = list(confs)
+    if len(items) != n:
+        raise RuntimeError(f"fold_many returned {len(items)} confidences for {n} jobs")
+    return [_conf_list(c) if callable(c) else [c] for c in items]
+
+
 def _finishes_on_host(cfg: dict[str, Any]) -> bool:
     """Whether ``fold_one``'s ``finish`` for this run is host work only (OpenDDE, OpenDDE v2, Protenix), so the
     worker loop may write job N's outputs on its finisher thread while the chip folds job N+1. Boltz-2's
     affinity leg runs on the chip after the structure, so it and every other model finish in line."""
     return cfg.get("model") in ("opendde", "opendde-abag", "opendde-v2", *_protenix_family())
+
+
+# Unified cross-fold batching limits: (max_token_bucket, max_batch).
+# Wormhole tiers target 12 GiB DRAM/chip; Blackhole tiers target 32 GiB.
+# OpenDDE's key is its structural-token bucket Nw (~2x residue count), so Nw<=1024 covers 512 aa.
+WORKER_BATCH_TIERS: dict[str, tuple[tuple[tuple[int, int], ...], tuple[tuple[int, int], ...]]] = {
+    "openfold3": (((512, 4), (768, 2)), ((512, 6), (768, 4), (1024, 2))),
+    "protenix":  (((512, 4), (768, 2)), ((512, 6), (768, 4), (1024, 2))),
+    "opendde":   (((512, 4), (768, 2), (1024, 2)), ((512, 6), (768, 4), (1024, 2))),
+    "esmfold2":  (((512, 4), (768, 2)), ((512, 6), (768, 4), (1024, 2))),
+    "boltz2":    (((512, 4), (768, 2)), ((512, 8), (768, 4), (1024, 2))),
+}
+
+
+def _batch_family(model_id: str | None) -> str | None:
+    if not model_id:
+        return None
+    if model_id in _of3_family():
+        return "openfold3"
+    if model_id in _protenix_family():
+        return "protenix"
+    if model_id in ("opendde", "opendde-abag", "opendde-v2"):
+        return "opendde"
+    if model_id in ESMFOLD2_MODELS:
+        return "esmfold2"
+    if model_id == "boltz2":
+        return "boltz2"
+    return None
+
+
+def _is_wormhole_safe() -> bool:
+    try:
+        from tt_bio.tenstorrent import is_wormhole
+        return bool(is_wormhole())
+    except Exception:
+        return False
+
+
+def worker_batch_cap(model_id: str | None, token_bucket: int, *,
+                     is_wh: bool | None = None) -> int:
+    """Maximum safe cross-fold batch size for ``model_id`` at ``token_bucket``.
+
+    Returns 1 when batching is disabled (``TT_BIO_WORKER_BATCH=0``), the model has no
+    ``fold_many`` path, or the token bucket exceeds the DRAM-safe tiers. ESMFold2 stays
+    at 1 on Wormhole until ``TT_BIO_ESMFOLD2_WH_BATCH`` is verified on hardware.
+    """
+    if not env_flag("TT_BIO_WORKER_BATCH", True):
+        return 1
+    fam = _batch_family(model_id)
+    if fam is None:
+        return 1
+    wh = _is_wormhole_safe() if is_wh is None else bool(is_wh)
+    if fam == "esmfold2" and wh and not env_flag("TT_BIO_ESMFOLD2_WH_BATCH", False):
+        return 1
+    wh_tiers, bh_tiers = WORKER_BATCH_TIERS[fam]
+    tiers = wh_tiers if wh else bh_tiers
+    for max_tok, cap in tiers:
+        if token_bucket <= max_tok:
+            return cap
+    return 1
+
+
+def _can_batch_cfg(cfg: dict[str, Any] | None, model: Any = None, *,
+                   accelerator: str = "tenstorrent") -> bool:
+    """Whether a run config and resident model allow cross-fold ``fold_many`` batching."""
+    if not env_flag("TT_BIO_WORKER_BATCH", True) or not isinstance(cfg, dict):
+        return False
+    if cfg.get("kind") in ("dock", "perturb", "design"):
+        return False
+    if accelerator != "tenstorrent":
+        return False
+    model_id = cfg.get("model", "boltz2")
+    if _batch_family(model_id) is None:
+        return False
+    if int(cfg.get("diffusion_samples") or 1) != 1:
+        return False
+    if cfg.get("heads") or cfg.get("trunk_cache") or cfg.get("use_tfg_guidance"):
+        return False
+    if model_id == "boltz2":
+        sa = None
+        if model is not None:
+            if (getattr(model, "affinity_prediction", False)
+                    or not getattr(model, "use_tenstorrent", False)
+                    or getattr(model, "skip_run_structure", False)):
+                return False
+            sa = getattr(model, "steering_args", None)
+        if sa is None and isinstance(cfg.get("conf_kwargs"), dict):
+            sa = cfg["conf_kwargs"].get("steering_args")
+        if isinstance(sa, dict) and (sa.get("fk_steering") or sa.get("physical_guidance_update")):
+            return False
+    return True
+
+
+def worker_lease_batch_size(model_id: str | None, cfg: dict[str, Any] | None,
+                            model: Any = None, *, accelerator: str = "tenstorrent",
+                            is_wh: bool | None = None) -> int:
+    """Lease width requested by an idle worker.
+
+    Cold workers request 1 so they load quickly and never hoard a burst before knowing
+    the model config; warm workers request the largest DRAM-safe batch size for their
+    resident model. The controller scales this down fairly across idle peers.
+    """
+    if not model_id or not _can_batch_cfg(cfg, model, accelerator=accelerator):
+        return 1
+    fam = _batch_family(model_id)
+    if fam is None:
+        return 1
+    wh = _is_wormhole_safe() if is_wh is None else bool(is_wh)
+    if fam == "esmfold2" and wh and not env_flag("TT_BIO_ESMFOLD2_WH_BATCH", False):
+        return 1
+    wh_tiers, bh_tiers = WORKER_BATCH_TIERS[fam]
+    tiers = wh_tiers if wh else bh_tiers
+    return max(cap for _tok, cap in tiers)
+
+
+def _protenix_bucket_key(feats: dict[str, Any]) -> tuple[int, int]:
+    """``(n_atoms, bucketed_n_tokens)`` matching ``Protenix.merge_conds``."""
+    from tt_bio.protenix import bucketed_width
+    n_atom = int(feats["ref_pos"].shape[0])
+    n_tok = int(feats["atom_to_token_idx"].max()) + 1
+    return (n_atom, bucketed_width(n_tok))
+
+
+def _opendde_bucket_key(feats: dict[str, Any]) -> tuple[int, int]:
+    """``(n_atoms, Nw)`` where ``Nw`` is the bucketed structural-token width."""
+    from tt_bio.opendde_data import build_structural_token_features
+    from tt_bio.protenix import bucketed_width
+    n_atom = int(feats["ref_pos"].shape[0])
+    ifd = build_structural_token_features(feats)
+    n_struct = int(ifd["parent_residue_idx"].shape[0])
+    return (n_atom, bucketed_width(n_struct))
+
+
+def _boltz2_bucket_key(batch: dict[str, Any]) -> tuple[int, int]:
+    """``(n_tokens, n_atoms)`` matching ``Boltz2.forward_many``."""
+    return (int(batch["token_pad_mask"].shape[1]), int(batch["atom_pad_mask"].shape[1]))
+
+
+def _boltz2_batchable(feats: dict[str, Any], batch: dict[str, Any]) -> bool:
+    """True when one Boltz-2 input has no affinity head and no contact/template guidance."""
+    rec = feats.get("record")
+    if rec is not None and getattr(rec, "affinity", False):
+        return False
+    cpi = batch.get("contact_pair_index")
+    if cpi is not None and cpi.shape[-1] != 0:
+        return False
+    tf = batch.get("template_force")
+    if tf is not None and bool(tf.any()):
+        return False
+    return True
+
+
+def _esmfold2_bucket_key(chains: list, bonds: Any) -> int:
+    """Token bucket ``L`` matching ``esmfold2_runtime.fold_many`` (pads atoms within L)."""
+    from tt_bio.esmfold2_runtime import _bucket_len, build_spi
+    spi = build_spi(chains, bonds)
+    # Count tokens via polymer/ligand lengths in the SPI when available; fall back to chains.
+    n_tok = 0
+    for c in chains:
+        mt = c[3]
+        if mt == "ligand":
+            # Exact ligand token count requires tokenization; avoid guessing by using 0 sentinel.
+            return -1
+        n_tok += len("".join(c[1].split()))
+    return _bucket_len(n_tok) if n_tok > 0 and spi is not None else -1
+
+
+def _batch_chunks(items: list[tuple[Any, Any, int]], max_cap_fn) -> list[list[Any]]:
+    """Group ``(item, bucket_key, token_bucket)`` FIFO by ``bucket_key`` and chunk to ``max_cap_fn(tok)``.
+
+    Items with ``bucket_key is None`` (or ``token_bucket < 0``) stay singletons so they never
+    fail or delay a sibling batch.
+    """
+    groups: dict[Any, list[tuple[Any, int]]] = {}
+    order: list[Any] = []
+    singles: list[list[Any]] = []
+    for item, key, tok in items:
+        if key is None or tok < 0:
+            singles.append([item])
+            continue
+        if key not in groups:
+            groups[key] = []
+            order.append(key)
+        groups[key].append((item, tok))
+    out: list[list[Any]] = []
+    for key in order:
+        grp = groups[key]
+        cap = max(1, int(max_cap_fn(grp[0][1])))
+        for i in range(0, len(grp), cap):
+            out.append([it for it, _tok in grp[i:i + cap]])
+    out.extend(singles)
+    return out
 
 
 def _trace_default(flag) -> bool:
@@ -1521,6 +1728,7 @@ class _WorkerState:
         self.aff_model = None
         self.prepare = None
         self.pfn = None  # progress callback (rebound per run)
+        self.last_cfg: dict[str, Any] | None = None
         self._ccd = self._tokenizer = self._featurizer = self._mol_dir = None  # Boltz-2, cached
         self._heads: tuple[tuple, dict] = ((), {})  # --head specs and their loaded callables
         if accelerator == "gpu" and torch.cuda.is_available():
@@ -1543,6 +1751,7 @@ class _WorkerState:
         self.run_id = None
         self.config_hash = None
         self.model_id = None
+        self.last_cfg = None
         self._ccd = self._tokenizer = self._featurizer = self._mol_dir = None
         gc.collect()
         if self.accelerator == "tenstorrent":
@@ -1569,6 +1778,7 @@ class _WorkerState:
         self.run_id = None
         self.config_hash = None
         self.model_id = None
+        self.last_cfg = None
         self._ccd = self._tokenizer = self._featurizer = self._mol_dir = None
         gc.collect()
 
@@ -1768,6 +1978,7 @@ class _WorkerState:
         correctly: point Boltz-2's featurizer at this run's MSA/output dirs.
         ESMFold2 / Protenix read those straight from cfg in predict_one."""
         self.run_id = run_id
+        self.last_cfg = dict(cfg)
         if self.model_id == "boltz2":
             from tt_bio.main import prepare_features
 
@@ -1946,48 +2157,24 @@ class _WorkerState:
         # _execute_job inspects feats["record"].affinity; AF2-IG has no affinity head.
         return metrics, None, {"record": types.SimpleNamespace(affinity=False)}
 
-    def _predict_esmfold2_one(self, path: Path, cfg: dict[str, Any]):
-        import types
-
+    def _esmfold2_inputs(self, path: Path, cfg: dict[str, Any]):
         from tt_bio.esmfold2 import report_progress
-        from tt_bio.esmfold2_runtime import (ESMFOLD2_MSA_ROWS, fold_complex, pair_keyed_msa,
-                                             resolve_msa)
-        from tt_bio.main import _read_bio_bonds, _read_bio_chains, _write_structure
+        from tt_bio.esmfold2_runtime import ESMFOLD2_MSA_ROWS, pair_keyed_msa, resolve_msa
+        from tt_bio.main import _read_bio_bonds, _read_bio_chains
 
         chains = _read_bio_chains(path, what=cfg.get("model", "esmfold2"))
         if not chains:
             raise RuntimeError("no sequences")
         check_capabilities(path, chains, cfg.get("model", "esmfold2"),
                            output_format=cfg.get("output_format"))
-        # covalent bonds + ring closures, upstream's covalent_bonds -> token_bonds
         bonds = _read_bio_bonds(path, chains)
         msa_dir = Path(cfg["msa_dir"])
-        # Upstream's featurizer reads at most ESMFOLD2_MSA_ROWS, so that is the pool unless the
-        # user asked for less; the MSA encoder draws its per-loop subsample from it.
         max_msa = min(cfg.get("msa_cap") or ESMFOLD2_MSA_ROWS, ESMFOLD2_MSA_ROWS)
-        # Only the checkpoints that ship an MSA encoder can use an MSA. ESMFold2
-        # has one; ESMFold2-Fast does not (model.msa_encoder is None), so there's
-        # nothing to consume an alignment — skip the search and fold single-seq
-        # rather than do wasted work and falsely report msa=true.
-        #
-        # --single_sequence lands here too. It used to be read only by the models that go
-        # through _build_chain_specs, so on esmfold2 it was a silent no-op for the two MSA
-        # sources the search below does not touch: an a3m pinned by the YAML `msa:` key, and
-        # one already cached under msa_dir for this sequence hash. The fold used the MSA and
-        # only `msa: true` in the metrics row hinted at it.
         uses_msa = (getattr(self.model, "msa_encoder", None) is not None
                     and not cfg.get("single_sequence"))
-
-        # MSA phase — rendered as the "MSA" stage, exactly like Boltz-2 (which
-        # generates worker-side in prepare_features). When a source is given we
-        # search any chain whose {seq_hash}.a3m/.csv is not already cached, into
-        # the shared msa_dir. MSA is optional: with no source, fold single-seq.
         if uses_msa:
             search_msas(path, chains, cfg, report_progress)
-
         report_progress("prep")
-        # Only protein chains carry an MSA; a nucleic or ligand chain keeps msa=None, and a
-        # ligand's `seq` is its CCD/SMILES spec, so hashing it for an alignment is meaningless.
         paired = _paired_msa(path, chains, msa_dir, cfg) if uses_msa else None
 
         def _msa(spec, seq):
@@ -1998,21 +2185,13 @@ class _WorkerState:
         chains = [(cid, seq, _msa(spec, seq) if (uses_msa and mt == "protein") else None,
                    mt, mods)
                   for cid, seq, spec, mt, mods in chains]
-        from tt_bio import heads
+        return chains, bonds
 
-        with (heads.esmfold2_capture(self.model) if cfg.get("heads")
-              else contextlib.nullcontext()) as seen:
-            ranked = fold_complex(
-                self.model, chains,
-                num_loops=cfg["recycling_steps"], num_sampling_steps=cfg["sampling_steps"],
-                num_diffusion_samples=cfg["diffusion_samples"], seed=cfg.get("seed") or 0,
-                return_all=True, bonds=bonds,
-            )
+    def _esmfold2_emit(self, path: Path, cfg: dict[str, Any], chains, ranked, seen=None):
+        import types
+        from tt_bio.main import _write_structure
+
         res = ranked[0]
-        # Write every sample, not just the winner: best as "{stem}.{fmt}" and the rest as
-        # "{stem}_model_{rank}.{fmt}", the same convention Protenix-v2 and OpenDDE use. The
-        # samples were always drawn -- they were discarded in fold_complex -- so this costs
-        # nothing but the writes, and the winner's file is byte-identical to before.
         fmt = cfg["output_format"]
         struct_dir = Path(cfg["struct_dir"])
         for r, s in enumerate(ranked):
@@ -2024,7 +2203,6 @@ class _WorkerState:
             for k in ("ptm", "iptm"):
                 if getattr(s, k, None) is not None:
                     m[k] = round(float(getattr(s, k)), 4)
-            # Chain-pair ipTM keyed by chain id, in the shape every other model writes it.
             if getattr(s, "pair_chains_iptm", None) is not None and len(chains) > 1:
                 ids = [c[0] for c in chains]
                 pci = s.pair_chains_iptm.float()
@@ -2035,15 +2213,12 @@ class _WorkerState:
 
         metrics = {
             **_sample_scalars(res),
-            # A ligand chain's sequence slot is a CCD/SMILES spec, not residues.
             "n_residues": sum(len(c[1]) for c in chains if c[3] != "ligand"),
             "n_chains": len(chains),
             "n_ligands": sum(1 for c in chains if c[3] == "ligand"),
             "msa": any(c[2] is not None for c in chains),
-            "samples": cfg["diffusion_samples"],  # best-of-N: report N (plddt is the winner's)
+            "samples": cfg["diffusion_samples"],
         }
-        # Per-sample records, keyed like the other models' so one dataset harness reads them all.
-        # Only when there is more than one, matching _scalars/all_runs in main.py.
         if len(ranked) > 1:
             metrics["all_runs"] = [{"rank": r, **_sample_scalars(s)} for r, s in enumerate(ranked)]
         if cfg.get("write_pae"):
@@ -2052,23 +2227,27 @@ class _WorkerState:
                                     pae=res.pae, pde=res.pde, distogram=res.distogram,
                                     cutoff=cfg.get("contact_cutoff", 8.0))
         if seen is not None:
+            from tt_bio import heads
             heads.run(self._load_heads(cfg), heads.esmfold2_view(seen), struct_dir, path.stem)
-        # _execute_job inspects feats["record"].affinity; ESMFold2 has no affinity.
-        feats = {"record": types.SimpleNamespace(affinity=False)}
-        return metrics, None, feats
+        return metrics, None, {"record": types.SimpleNamespace(affinity=False)}
 
-    def _fold_opendde(self, path: Path, cfg: dict[str, Any]):
-        """OpenDDE protein co-fold: sequence(s) -> (optional per-chain MSA) -> on-device
-        structural-token fold -> structure. Rides the SAME MSA stage as Protenix-v2 /
-        ESMFold2 / Boltz-2: each protein chain whose {seq_hash}.a3m is not cached is
-        searched into the shared msa_dir, resolved, and featurized via
-        build_complex_features' block-diagonal MSA. Protein, RNA, DNA and ligand chains all
-        fold; nucleotides split into backbone/base structural tokens. Ligand atoms are tokenized per-atom by
-        build_complex_features and expand to one "atom"-role structural token each
-        (opendde_data.build_structural_token_features), so a covalent inhibitor bonded
-        to a protein Cys is honored end-to-end. Confidence-based best-of-N ranking and
-        CIF writing reuse Protenix-v2's machinery verbatim (OpenDDE.fold rides the same
-        ConfidenceHead / build_complex_features / _write_protenix_structure)."""
+    def _predict_esmfold2_one(self, path: Path, cfg: dict[str, Any]):
+        from tt_bio.esmfold2_runtime import fold_complex
+        from tt_bio import heads
+
+        chains, bonds = self._esmfold2_inputs(path, cfg)
+        with (heads.esmfold2_capture(self.model) if cfg.get("heads")
+              else contextlib.nullcontext()) as seen:
+            ranked = fold_complex(
+                self.model, chains,
+                num_loops=cfg["recycling_steps"], num_sampling_steps=cfg["sampling_steps"],
+                num_diffusion_samples=cfg["diffusion_samples"], seed=cfg.get("seed") or 0,
+                return_all=True, bonds=bonds,
+            )
+        return self._esmfold2_emit(path, cfg, chains, ranked, seen=seen)
+
+    def _opendde_inputs(self, path: Path, cfg: dict[str, Any]):
+        """Featurize one OpenDDE/OpenDDE-v2 target (shared by single and batched paths)."""
         from tt_bio.esmfold2 import report_progress
         from tt_bio.main import _read_bio_bonds, _read_bio_chains
         from tt_bio.protenix_data import build_complex_features
@@ -2079,9 +2258,8 @@ class _WorkerState:
             raise RuntimeError("no protein sequences")
         check_capabilities(path, chains, model,
                            output_format=cfg.get("output_format"))
-        bonds = _read_bio_bonds(path, chains)   # covalent bonds + ring closures -> token_bonds
+        bonds = _read_bio_bonds(path, chains)
         msa_dir = Path(cfg["msa_dir"])
-        # An upstream JSON input's own alignments (its sidecar) are used and never searched, as in Protenix-v2.
         from tt_bio.protenix_json import sidecar
         side = sidecar(path)
         left = _left_to_search(path, chains)
@@ -2089,9 +2267,6 @@ class _WorkerState:
         search_msas(path, left, cfg, report_progress)
         chain_specs = _build_chain_specs(chains, msa_dir, cfg, protein_only=False)
 
-        # --msa_cache_only: the cache is the only source, so a miss is an error. Without this
-        # _resolve_a3m_text returns None for an uncached chain and the fold quietly proceeds
-        # single-sequence for it -- a large, invisible accuracy loss in a benchmark run.
         if cfg.get("msa_cache_only"):
             todo = {c[0] for c in left}
             uncached = [cid for (cid, _s, _sp, mt, _mo), (_q, a3m, _m)
@@ -2105,10 +2280,6 @@ class _WorkerState:
         paired_a3ms = _paired_a3ms(path, chains, msa_dir, cfg) if _protein(left) else None
 
         report_progress("prep")
-        # `templates:` -> real template features. The template embedder is always on for
-        # protenix-v2 and opendde (a 2-block pairformer stack), and until now it only ever
-        # saw dummy_template_features, so a template in the input reached the validator and
-        # then nothing.
         tmpl_map = _template_map(path, model, chains, cfg["template_structures"])
         tmpl_dir = cfg.get("template_structures")
         if tmpl_map:
@@ -2122,13 +2293,11 @@ class _WorkerState:
                                        conformer_table=_conformer_table(cfg.get("conformer_table")))
         feats.update(_sidecar_msa_features(side, feats, chains, chain_specs, paired_a3ms, cfg))
         if side and side.get("templates") and cfg.get("use_template"):
-            # the job's templatesPath hits under --use_template; without it upstream OpenDDE keeps its all-gap slots
             from tt_bio import protenix_templates_json as ptj
             feats.update(ptj.features_from_sidecar(feats, chains, side, True))
-        if model == "opendde-v2":                      # X / N / DN reduced to backbone, identity hidden
+        if model == "opendde-v2":
             from tt_bio.opendde_v2.io import opendde_v2_features
             opendde_v2_features(feats)
-        # OpenDDE v2's trunk input (tt_bio.opendde_v2.constraint); the earlier checkpoints have no embedder for it.
         from tt_bio.opendde_v2.io import read_distance_constraint
         spec = read_distance_constraint(path)
         if spec is not None:
@@ -2138,20 +2307,20 @@ class _WorkerState:
             from tt_bio.opendde_v2.constraint import distance_constraint_feature
             from tt_bio.tfg.features import entity_groups
             feats["constraint_feature.distance"] = distance_constraint_feature(spec, feats, chains, entity_groups(path))
+        return feats, chains, chain_specs, bonds
 
-        # OpenDDE.fold rides the Protenix-v2 trunk + EDM sampler, so the same
-        # progress_fn path reports trunk iterations and diffusion steps — no
-        # separate OpenDDE progress wiring, and no premature "diffusion" emit
-        # that would skip the trunk phase on the live view.
+    def _fold_opendde(self, path: Path, cfg: dict[str, Any]):
+        """OpenDDE protein co-fold: sequence(s) -> (optional per-chain MSA) -> on-device
+        structural-token fold -> structure."""
+        from tt_bio.esmfold2 import report_progress
+
+        feats, chains, chain_specs, bonds = self._opendde_inputs(path, cfg)
         n_sample = int(cfg["diffusion_samples"])
         guidance = _tfg_guidance(path, cfg, feats, chains, bonds)
         trunk_cache = None
         if cfg.get("trunk_cache"):
             from tt_bio.cache import TrunkCache
             trunk_cache = TrunkCache(cfg["trunk_cache"])
-        # Integration-parity envelope: run the bf16 CPU reference fold under bf16
-        # autocast (see _fold_protenix / _maybe_ref_bf16). nullcontext on
-        # device and on the fp32 reference, so those paths are untouched.
         with torch.no_grad(), self._maybe_ref_bf16():
             coords, conf = self.model.fold(
                 feats, n_step=cfg["sampling_steps"], n_sample=n_sample,
@@ -2160,9 +2329,6 @@ class _WorkerState:
                 return_confidence=True, max_parallel_samples=cfg.get("max_parallel_samples"),
                 distogram=bool(cfg.get("write_pae")), guidance=guidance, trunk_cache=trunk_cache,
                 return_logits=cfg.get("model") in UPSTREAM_LAYOUT_MODELS, confidence_later=True)
-
-        # Rank, write and emit through the Protenix-v2 builder: OpenDDE rides that trunk, sampler
-        # and ConfidenceHead, so it gets the same structure names and the same metrics row.
         return lambda: self._protenix_emit(path, cfg, feats, chains, chain_specs, coords, _conf_list(conf))
 
     def _protenix_inputs(self, path: Path, cfg: dict[str, Any]):
@@ -2331,29 +2497,123 @@ class _WorkerState:
         """Fold several targets in one batched diffusion trajectory. Returns one
         (metrics, best, feats) tuple per input path, in input order.
 
-        Only Protenix has a batched path today; anything else folds serially through
-        predict_one, so callers can always use this entry point. Targets must share their
-        atom and token counts (bucket first) -- a mismatch raises.
+        Covers OpenFold3/OpenBind, Mol-1/Protenix, OpenDDE(+v2), ESMFold2(+Fast), and
+        Boltz-2. Targets must share the model's bucket contract (use ``_execute_leased_batch``
+        for automatic bucketing and error isolation). Falls back to serial ``predict_one``
+        when a config is ineligible for batching.
         """
-        if (cfg.get("model") in ("openfold3", "openbind") and len(paths) > 1
-                and int(cfg["diffusion_samples"]) == 1):
-            return self._predict_openfold3_many(paths, cfg)
-        if (cfg.get("model") not in _protenix_family() or len(paths) == 1
-                or int(cfg["diffusion_samples"]) != 1
-                or any(_target_seed(p, cfg) != (cfg.get("seed") or 0) for p in paths)):
+        if len(paths) == 1 or not _can_batch_cfg(cfg, self.model, accelerator=self.accelerator):
             return [self.predict_one(p, cfg) for p in paths]
+        fam = _batch_family(cfg.get("model", "boltz2"))
+        if fam == "openfold3":
+            return self._predict_openfold3_many(paths, cfg)
+        if fam == "protenix":
+            prepared = [self._protenix_inputs(p, cfg) for p in paths]
+            return self._fold_protenix_family_batch(
+                [(p, cfg, pr) for p, pr in zip(paths, prepared)], cfg)
+        if fam == "opendde":
+            prepared = [self._opendde_inputs(p, cfg) for p in paths]
+            return self._fold_opendde_batch(
+                [(p, cfg, pr) for p, pr in zip(paths, prepared)], cfg)
+        if fam == "esmfold2":
+            prepared = [self._esmfold2_inputs(p, cfg) for p in paths]
+            return self._fold_esmfold2_batch(
+                [(p, cfg, pr) for p, pr in zip(paths, prepared)], cfg)
+        if fam == "boltz2":
+            from tt_bio.main import to_batch
+            prepared = []
+            for p in paths:
+                feats, input_struct = self.prepare(p, method=cfg.get("method"), progress=self.pfn)
+                batch = to_batch(feats, self.torch_device)
+                prepared.append((feats, input_struct, batch))
+            if not all(_boltz2_batchable(f, b) for f, _s, b in prepared):
+                return [self.predict_one(p, cfg) for p in paths]
+            return self._fold_boltz2_batch(
+                [(p, cfg, pr) for p, pr in zip(paths, prepared)], cfg)
+        return [self.predict_one(p, cfg) for p in paths]
 
+    def _fold_protenix_family_batch(self, items: list[tuple[Path, dict[str, Any], tuple]],
+                                    cfg: dict[str, Any]):
         from tt_bio.esmfold2 import report_progress
-
-        prepared = [self._protenix_inputs(p, cfg) for p in paths]
+        paths = [p for p, _c, _pr in items]
+        cfgs = [c for _p, c, _pr in items]
+        prepared = [pr for _p, _c, pr in items]
+        seeds = [_target_seed(p, c) for p, c in zip(paths, cfgs)]
         with torch.no_grad(), self._maybe_ref_bf16():
             coords, confs = self.model.fold_many(
                 [f for f, _c, _s in prepared], n_step=cfg["sampling_steps"],
-                seed=cfg.get("seed") or 0, progress_fn=report_progress,
-                return_confidence=True, n_cycles=cfg.get("recycling_steps"))
-        return [self._protenix_emit(p, cfg, prepared[b][0], prepared[b][1], prepared[b][2],
-                                    coords[b], [confs[b]])
-                for b, p in enumerate(paths)]
+                seed=seeds, progress_fn=report_progress,
+                return_confidence=True, n_cycles=cfg.get("recycling_steps"),
+                trace=_protenix_trace(cfg) and _protenix_region_reserved(),
+                return_logits=cfg.get("model") in UPSTREAM_LAYOUT_MODELS,
+                confidence_later=True)
+        conf_lists = _conf_batch_list(confs, len(paths))
+        return [self._protenix_emit(p, c, pr[0], pr[1], pr[2], coords[b], conf_lists[b])
+                for b, (p, c, pr) in enumerate(zip(paths, cfgs, prepared))]
+
+    def _fold_opendde_batch(self, items: list[tuple[Path, dict[str, Any], tuple]],
+                            cfg: dict[str, Any]):
+        from tt_bio.esmfold2 import report_progress
+        paths = [p for p, _c, _pr in items]
+        cfgs = [c for _p, c, _pr in items]
+        prepared = [pr for _p, _c, pr in items]
+        seeds = [_target_seed(p, c) for p, c in zip(paths, cfgs)]
+        with torch.no_grad(), self._maybe_ref_bf16():
+            coords, confs = self.model.fold_many(
+                [f for f, _c, _s, _b in prepared], n_step=cfg["sampling_steps"],
+                n_cycles=cfg.get("recycling_steps"), seed=seeds,
+                progress_fn=report_progress, return_confidence=True,
+                trace=_protenix_trace(cfg) and _protenix_region_reserved(),
+                distogram=bool(cfg.get("write_pae")),
+                return_logits=cfg.get("model") in UPSTREAM_LAYOUT_MODELS,
+                confidence_later=True)
+        conf_lists = _conf_batch_list(confs, len(paths))
+        return [self._protenix_emit(p, c, pr[0], pr[1], pr[2], coords[b], conf_lists[b])
+                for b, (p, c, pr) in enumerate(zip(paths, cfgs, prepared))]
+
+    def _fold_esmfold2_batch(self, items: list[tuple[Path, dict[str, Any], tuple]],
+                             cfg: dict[str, Any]):
+        from tt_bio.esmfold2_runtime import fold_many
+        paths = [p for p, _c, _pr in items]
+        cfgs = [c for _p, c, _pr in items]
+        prepared = [pr for _p, _c, pr in items]
+        seeds = [int(c.get("seed") or 0) for c in cfgs]
+        specs = [(ch, bo) for ch, bo in prepared]
+        ranked_list = fold_many(
+            self.model, specs,
+            num_loops=cfg["recycling_steps"],
+            num_sampling_steps=cfg["sampling_steps"],
+            seeds=seeds,
+            complex_ids=[p.stem for p in paths],
+            workers=min(4, len(paths)),
+        )
+        return [self._esmfold2_emit(p, c, pr[0], ranked_list[b] if isinstance(ranked_list[b], list) else [ranked_list[b]])
+                for b, (p, c, pr) in enumerate(zip(paths, cfgs, prepared))]
+
+    def _fold_boltz2_batch(self, items: list[tuple[Path, dict[str, Any], tuple]],
+                           cfg: dict[str, Any]):
+        from tt_bio.main import write_result
+        cfgs = [c for _p, c, _pr in items]
+        prepared = [pr for _p, _c, pr in items]
+        if cfg.get("seed") is not None:
+            from tt_bio.runtime import seed_everything
+            seed_everything(cfg["seed"])
+        batches = [b for _f, _s, b in prepared]
+        seeds = ([int(c["seed"]) for c in cfgs]
+                 if all(c.get("seed") is not None for c in cfgs) else None)
+        with torch.no_grad(), self._maybe_ref_bf16():
+            preds = (self.model.predict_many(batches, member_seeds=seeds)
+                     if seeds is not None else self.model.predict_many(batches))
+        out = []
+        for (feats, input_struct, batch), c, pred in zip(prepared, cfgs, preds):
+            metrics, best = write_result(
+                pred, batch, input_struct,
+                Path(c["struct_dir"]), c["output_format"],
+                c["write_pae"], c["write_pde"], c["write_embeddings"],
+                c.get("contact_cutoff", 8.0),
+            )
+            out.append((metrics, best, feats))
+        return out
 
 
     def _predict_rf3_one(self, path: Path, cfg: dict[str, Any]):
@@ -3114,9 +3374,12 @@ def run_worker_loop(
                 # and each chip coming from another model rebuilt the engine inside the lease.
                 worker_info["model"] = state.model_id
                 worker_info["warm"] = state.config_hash or _RFD4_ENGINE[0]
+                lease_bs = worker_lease_batch_size(
+                    state.model_id, state.last_cfg, state.model,
+                    accelerator=state.accelerator)
                 # The controller holds an empty answer until work arrives, so a job
                 # starts when it is submitted, not at this loop's next turn.
-                lease = client.lease(worker_info, batch_size=1, wait=LONG_POLL_S,
+                lease = client.lease(worker_info, batch_size=lease_bs, wait=LONG_POLL_S,
                                      finishing=[pending[0]] if pending else ())
             except Exception:
                 lease = {}
@@ -3208,6 +3471,13 @@ def run_worker_loop(
                 continue
 
             host_finish = _finishes_on_host(cfg)
+            if len(jobs) > 1 and _can_batch_cfg(cfg, state.model, accelerator=state.accelerator):
+                drain()
+                inflight = jobs[0]
+                _execute_leased_batch(state, jobs, cfg, run_id, client, worker_id, meta, leased_at)
+                inflight = None
+                leased_at = time.time()
+                continue
             for job in jobs:
                 # Cleared only on the way OUT of a finished job, deliberately not in a
                 # finally: a finally runs before the exception reaches the handler
@@ -3366,6 +3636,319 @@ def _execute_job(
             traceback.print_exc()
 
     return settle
+
+
+def _complete_job_result(
+    client: ControllerClient,
+    run_id: str,
+    worker_id: str,
+    meta: dict[str, Any],
+    job_id: str,
+    t0: float,
+    row: dict[str, Any],
+    outputs: dict[str, str],
+) -> None:
+    try:
+        client.complete(
+            run_id,
+            worker_id,
+            row,
+            {
+                **meta,
+                "event": "done",
+                "name": job_id,
+                "time": round(time.time() - t0, 1),
+                "status": row["status"],
+                "error": row.get("error", ""),
+                "row": row,
+            },
+            outputs=outputs or None,
+        )
+    except Exception:
+        traceback.print_exc()
+
+
+def _openfold3_emit_result(path: Path, cfg: dict[str, Any], host, result, model_name: str):
+    """Write one OpenFold3/OpenBind sample result and return ``(metrics, None, feats)``."""
+    import types
+
+    chains, of3_query, features, msa_feat = host.chains, host.of3_query, host.features, host.msa_feat
+    confs = result.confidence
+    best = confs[0]
+    struct_dir = Path(cfg["struct_dir"])
+    fmt = cfg["output_format"]
+    _write_atom_array_structure(
+        features["atom_array"], result.samples[0], struct_dir / f"{path.stem}.{fmt}", fmt,
+        b_factors=best["plddt_atom"] * 100.0)
+    metrics = {
+        "complex_plddt": round(best["plddt"], 6), "plddt": round(best["plddt"], 6),
+        "ptm": round(best.get("ptm", 0.0), 6), "iptm": round(best.get("iptm", 0.0), 6),
+        "confidence_score": round(best["ranking_score"], 6), **_chain_rows(best),
+        "n_residues": sum(len(cseq) for _c, cseq, _s, _mt, _mods in chains),
+        "n_chains": len(chains), "n_tokens": int(features["restype"].shape[0]),
+        "msa": any(c.main_msa_file_paths for c in of3_query.chains),
+        "msa_depth": int(msa_feat.shape[0]),
+        "n_atoms": int(result.samples[0].shape[0]), "samples": 1,
+    }
+    if cfg.get("write_pae"):
+        from tt_bio import confidence_export
+        confidence_export.write(struct_dir, path.stem, model_name,
+                                pae=best["pae"], pde=best["pde"], distogram=best["distogram"],
+                                cutoff=cfg.get("contact_cutoff", 8.0))
+    return metrics, None, {"record": types.SimpleNamespace(affinity=False)}
+
+
+def _execute_leased_batch(
+    state: _WorkerState,
+    jobs: list[dict[str, Any]],
+    cfg: dict[str, Any],
+    run_id: str,
+    client: ControllerClient,
+    worker_id: str,
+    meta: dict[str, Any],
+    leased_at: float | None = None,
+) -> None:
+    """Execute a multi-job lease with bucketed ``fold_many`` batching and strict error isolation.
+
+    Each job is decoded and featurized independently (a bad input fails only itself).
+    Valid jobs are grouped FIFO by the model's exact bucket key and chunked to the
+    device's DRAM-safe batch cap. If a batched call raises (OOM or runtime error),
+    every job in that chunk falls back individually to single-fold ``_execute_job``
+    so one bad input or OOM never poisons siblings.
+    """
+    def _progress_fn(*args, **kwargs):
+        from tt_bio.esmfold2 import report_progress
+        return report_progress(*args, **kwargs)
+
+    model_id = cfg.get("model", "boltz2")
+    fam = _batch_family(model_id)
+    share_dir = _shared_outputs_dir(cfg)
+
+    def emit(event: str, **kw):
+        try:
+            client.event(run_id, worker_id, {"event": event, **meta, **kw})
+        except Exception:
+            pass
+
+    def _finish_item(item: dict[str, Any], result_tuple) -> None:
+        row = item["row"]
+        try:
+            metrics, best, feats = result_tuple
+            emit("stage", stage="saving")
+            if metrics:
+                row.update(metrics)
+                row["status"] = "ok"
+                structure_runtime_s = round(time.time() - item["t0"], 1)
+                if feats["record"].affinity and best is not None:
+                    t_aff = time.time()
+                    try:
+                        aff = state.predict_affinity(item["input_path"], best, item["job_cfg"])
+                        row.update(aff)
+                    except Exception as exc:
+                        traceback.print_exc()
+                        row["affinity_error"] = _err_text(exc)
+                    row["structure_runtime_s"] = structure_runtime_s
+                    row["affinity_runtime_s"] = round(time.time() - t_aff, 1)
+                row["runtime_s"] = round(time.time() - item["t0"], 1)
+            outputs = _read_outputs(item["output_dir"], share_dir)
+        except Exception as exc:
+            traceback.print_exc()
+            row["error"] = _err_text(exc)
+            outputs = {}
+        finally:
+            shutil.rmtree(item["workdir"], ignore_errors=True)
+        _complete_job_result(client, run_id, worker_id, meta, item["job_id"],
+                             item["t0"], row, outputs)
+
+    def _fail_item(item: dict[str, Any], err: str) -> None:
+        item["row"]["status"] = "failed"
+        item["row"]["error"] = err
+        shutil.rmtree(item["workdir"], ignore_errors=True)
+        _complete_job_result(client, run_id, worker_id, meta, item["job_id"],
+                             item["t0"], item["row"], {})
+
+    # 1. Stage and featurize each job independently; a failure kills only that job.
+    ready: list[tuple[dict[str, Any], Any, int]] = []
+    for idx, job in enumerate(jobs):
+        job_id = job["id"]
+        filename = job.get("name") or f"{job_id}.yaml"
+        t0 = time.time()
+        load_s = round(t0 - (leased_at or t0), 1) if idx == 0 else 0.0
+        row: dict[str, Any] = {"id": job_id, "status": "failed",
+                               "chip": meta.get("dev"), "load_s": load_s}
+        workdir = Path(tempfile.mkdtemp(prefix=f"tt-bio-{job_id}-"))
+        input_path = workdir / filename
+        output_dir = workdir / "out"
+        output_dir.mkdir(parents=True, exist_ok=True)
+        job_cfg = dict(cfg)
+        job_cfg["struct_dir"] = str(output_dir)
+        job_cfg["job_id"] = job_id
+        item = {"job": job, "job_id": job_id, "t0": t0, "row": row,
+                "workdir": workdir, "input_path": input_path,
+                "output_dir": output_dir, "job_cfg": job_cfg, "prepared": None}
+        emit("start", name=job_id)
+        try:
+            try:
+                stage_input(job, input_path)
+            except Exception as exc:
+                raise RuntimeError(f"failed to decode input bytes: {exc}") from exc
+            if fam == "openfold3":
+                levers = tuple(getattr(state.model, "_levers", ()))
+                host = openfold3_host_inputs(input_path, job_cfg, model_name=model_id, levers=levers)
+                key = (host.aux["n_token"], host.aux["NP"], host.aux["nb"])
+                tok = int(host.aux["n_token"])
+                item["prepared"] = host
+            elif fam == "protenix":
+                pr = state._protenix_inputs(input_path, job_cfg)
+                key = _protenix_bucket_key(pr[0])
+                tok = int(key[1])
+                item["prepared"] = pr
+            elif fam == "opendde":
+                pr = state._opendde_inputs(input_path, job_cfg)
+                key = _opendde_bucket_key(pr[0])
+                tok = int(key[1])
+                item["prepared"] = pr
+            elif fam == "esmfold2":
+                pr = state._esmfold2_inputs(input_path, job_cfg)
+                b_len = _esmfold2_bucket_key(pr[0], pr[1])
+                key = (b_len,) if b_len > 0 else None
+                tok = b_len
+                item["prepared"] = pr
+            elif fam == "boltz2":
+                from tt_bio.main import to_batch
+                feats, input_struct = state.prepare(input_path, method=job_cfg.get("method"),
+                                                    progress=state.pfn)
+                batch = to_batch(feats, state.torch_device)
+                if _boltz2_batchable(feats, batch):
+                    key = _boltz2_bucket_key(batch)
+                    tok = int(key[0])
+                else:
+                    key, tok = None, -1
+                item["prepared"] = (feats, input_struct, batch)
+            else:
+                key, tok = None, -1
+            ready.append((item, key, tok))
+        except Exception as exc:
+            traceback.print_exc()
+            _fail_item(item, _err_text(exc))
+
+    if not ready:
+        return
+
+    chunks = _batch_chunks(ready, lambda tok: worker_batch_cap(model_id, tok))
+
+    def _run_singleton(item: dict[str, Any]):
+        p, c, pr = item["input_path"], item["job_cfg"], item["prepared"]
+        if fam == "openfold3" and pr is not None:
+            res = openfold3_device_fold(
+                state.model, pr, sampling_steps=int(c["sampling_steps"]),
+                diffusion_samples=1, distogram=bool(c.get("write_pae")),
+                progress_fn=_progress_fn,
+                max_parallel_samples=c.get("max_parallel_samples"))
+            return _openfold3_emit_result(p, c, pr, res, model_id)
+        if fam == "protenix" and pr is not None:
+            feats, chains, chain_specs = pr
+            with torch.no_grad(), state._maybe_ref_bf16():
+                coords, conf = state.model.fold(
+                    feats, n_step=c["sampling_steps"], n_sample=1,
+                    seed=_target_seed(p, c), progress_fn=_progress_fn,
+                    return_confidence=True, n_cycles=c.get("recycling_steps"),
+                    max_parallel_samples=c.get("max_parallel_samples"),
+                    trace=_protenix_trace(c) and _protenix_region_reserved(),
+                    return_logits=c.get("model") in UPSTREAM_LAYOUT_MODELS,
+                    confidence_later=True)
+            return state._protenix_emit(p, c, feats, chains, chain_specs, coords, _conf_list(conf))
+        if fam == "opendde" and pr is not None:
+            feats, chains, chain_specs, _bonds = pr
+            with torch.no_grad(), state._maybe_ref_bf16():
+                coords, conf = state.model.fold(
+                    feats, n_step=c["sampling_steps"], n_sample=1,
+                    seed=_target_seed(p, c), progress_fn=_progress_fn,
+                    n_cycles=c.get("recycling_steps"),
+                    trace=_protenix_trace(c) and _protenix_region_reserved(),
+                    return_confidence=True,
+                    max_parallel_samples=c.get("max_parallel_samples"),
+                    distogram=bool(c.get("write_pae")),
+                    return_logits=c.get("model") in UPSTREAM_LAYOUT_MODELS,
+                    confidence_later=True)
+            return state._protenix_emit(p, c, feats, chains, chain_specs, coords, _conf_list(conf))
+        if fam == "esmfold2" and pr is not None:
+            from tt_bio.esmfold2_runtime import fold_complex
+            chains, bonds = pr
+            ranked = fold_complex(
+                state.model, chains,
+                num_loops=c["recycling_steps"], num_sampling_steps=c["sampling_steps"],
+                num_diffusion_samples=1, seed=c.get("seed") or 0,
+                return_all=True, bonds=bonds)
+            return state._esmfold2_emit(p, c, chains, ranked)
+        if fam == "boltz2" and pr is not None:
+            from tt_bio.main import write_result
+            feats, input_struct, batch = pr
+            if c.get("seed") is not None:
+                from tt_bio.runtime import seed_everything
+                seed_everything(c["seed"])
+            with torch.no_grad(), state._maybe_ref_bf16():
+                pred = state.model.predict_step(batch)
+            metrics, best = write_result(
+                pred, batch, input_struct, Path(c["struct_dir"]),
+                c["output_format"], c["write_pae"], c["write_pde"],
+                c["write_embeddings"], c.get("contact_cutoff", 8.0))
+            return metrics, best, feats
+        return state.predict_one(p, c)
+
+    def _run_chunk_batched(chunk: list[dict[str, Any]]):
+        items = [(it["input_path"], it["job_cfg"], it["prepared"]) for it in chunk]
+        if fam == "openfold3":
+            hosts = [it["prepared"] for it in chunk]
+            results = openfold3_device_fold_many(
+                state.model, hosts, sampling_steps=int(cfg["sampling_steps"]),
+                distogram=bool(cfg.get("write_pae")), progress_fn=_progress_fn)
+            return [_openfold3_emit_result(it["input_path"], it["job_cfg"], h, r, model_id)
+                    for it, h, r in zip(chunk, hosts, results)]
+        if fam == "protenix":
+            return state._fold_protenix_family_batch(items, cfg)
+        if fam == "opendde":
+            return state._fold_opendde_batch(items, cfg)
+        if fam == "esmfold2":
+            return state._fold_esmfold2_batch(items, cfg)
+        if fam == "boltz2":
+            return state._fold_boltz2_batch(items, cfg)
+        raise RuntimeError(f"unsupported batch family: {fam}")
+
+    for chunk in chunks:
+        if len(chunk) == 1:
+            item = chunk[0]
+            try:
+                res = _run_singleton(item)
+                _finish_item(item, res)
+            except Exception as exc:
+                traceback.print_exc()
+                _fail_item(item, _err_text(exc))
+            continue
+
+        try:
+            results = _run_chunk_batched(chunk)
+        except Exception as exc:
+            traceback.print_exc()
+            # Release any partial buffers before retrying each item alone.
+            for it in chunk:
+                it["prepared"] = None
+            gc.collect()
+            if _chip_hung(exc):
+                err = _err_text(exc)
+                for it in chunk:
+                    _fail_item(it, err)
+                continue
+            # Strict error isolation: retry every item from clean staged input at B=1.
+            for it in chunk:
+                shutil.rmtree(it["workdir"], ignore_errors=True)
+                settle = _execute_job(state, it["job"], cfg, run_id, client,
+                                      worker_id, meta, time.time())
+                settle()
+            continue
+
+        for item, res in zip(chunk, results):
+            _finish_item(item, res)
 
 
 def _execute_design_job_inprocess(
