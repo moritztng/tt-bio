@@ -939,6 +939,16 @@ def _trace_default(flag) -> bool:
     return arch_name() == "blackhole"
 
 
+def _boltz2_trace_default(flag) -> bool:
+    """Boltz-2: --diffusion_trace / --no_diffusion_trace, else on for both Blackhole and Wormhole.
+
+    Bit-exact across buckets 512..1536 and at samples=5 on Wormhole (16 MiB region, spd-m-boltz2-8).
+    """
+    if flag is not None:
+        return bool(flag)
+    return True
+
+
 def _protenix_trace(cfg: dict[str, Any]) -> bool:
     """protenix-v1/v2: --trace / --no_trace, else the arch default (`_trace_default`)."""
     return _trace_default(cfg.get("trace"))
@@ -1737,7 +1747,7 @@ class _WorkerState:
             if self.accelerator == "tenstorrent":
                 # --diffusion_trace / --no_diffusion_trace, else the arch default. The region is
                 # reserved only at open, so a chip opened without it is closed and reopened.
-                dit_trace = _trace_default(conf_kwargs.get("diffusion_trace"))
+                dit_trace = _boltz2_trace_default(conf_kwargs.get("diffusion_trace"))
                 if dit_trace and not _region_reserved("diffusion"):
                     from tt_bio.tenstorrent import cleanup, get_device
 
