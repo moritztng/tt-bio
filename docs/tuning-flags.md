@@ -1547,13 +1547,23 @@ digests identical). Smoke verified on `34f8c5ea49` across `128 b8`, `256 b4`, `5
 The triangle multiplication's input kernel writes its gate in block-fp8 for the output kernel to read
 (`trimul_t1g8`), and the output kernel's projection runs at HiFi2 (`trimul_tail_hifi2`), both RFD4's set only.
 Default on for RFD4 on Wormhole (normal and `--fast`, `WH_NORMAL_LEVERS` / `WH_FAST_LEVERS`, `WH_T2_LEVERS`):
-`t2_ln_nogb`, `t2_retile_batch`, `t2_sbw4`, and `t2_sig_lut2` run on Wormhole `trimul_t2pk` (`58 -> 61 -> 63`
-levers including `trimul_bres_wh_dram`; `t2_lofi` stays
+`t2_ln_nogb`, `t2_retile_batch`, `t2_sbw4`, `t2_sig_lut2`, and `t2_wh_h3_m4` run on Wormhole `trimul_t2pk` (`58 -> 61 -> 63 -> 64 -> 65`
+levers including `trimul_bres_wh_dram` and `trimul_t1_or`; `t2_lofi` stays
 opt-in only because it loses to `HiFi4` once `t2_ln_nogb` is on: `4.8395` vs `4.8266 ms`, `rel_rms_fp64 0.017206`
-vs `0.011961`). `t2_wh_h3_m4` (opt-in Wormhole T2PK lever in `LEVERS`, `UNGRADED_LEVERS`, and `TRAIN_DROPS`; off all
-default sets) enables `Mb=4` with `rt_alias`, `drop_var`, `mr_alias`, `xc_p_alias` (`1,159,168 B` L1 CB, `+26,942 B`
+vs `0.011961`). `t2_wh_h3_m4` (default on Wormhole T2PK since `rfn-wh-t2-post-lut2-promote`, D-rfn-369; disable with
+`TT_BIO_LEVERS=-t2_wh_h3_m4`; stays in `LEVERS`, `UNGRADED_LEVERS`, and `TRAIN_DROPS`, off `BH_*`, `NORMAL_LEVERS`, and
+`FAST_LEVERS`) enables `Mb=4` with `rt_alias`, `drop_var`, `mr_alias`, `xc_p_alias` (`1,159,168 B` L1 CB, `+26,942 B`
 under WH `cap85 1,186,110 B`), `HiFi3` on the `p` GEMM (never `HiFi2`), and `gpace=4, wpace=4`, strictly scoped to
-Wormhole, `retile is not None`, and `bfloat8_b` residual `z`. `t2_sig_lut2` (Wormhole T2PK default; off `BH_*`, `NORMAL_LEVERS`, and `FAST_LEVERS`) switches T2PK's gate sigmoid on
+Wormhole, `retile is not None`, and `bfloat8_b` residual `z`. On `.103` chip 19 (`AICLK 1000 MHz` median), 3-pair
+alternating ABBA at `336 b4` cut `design_s/d` from `11.4757` to `11.1532 s/d` (`-0.3225 s/d`, `1.0289x`; wall
+`11.7348 -> 11.3870 s/d`, `-0.3477 s/d`, `1.0305x`), with `n=32`/arm binder grade PASS (`5/5` whole and chain `B`,
+paired Kabsch CA RMSD median `1.312` / `1.541 A` vs `19.676` / `18.576 A` seed floor, `204/204` CIFs finite).
+Stacked promotion verification on `.103` chip 21 (node 13, `AICLK 1000 MHz` median every run): `336 b4` default ON
+`11.0847 s/d` (wall `11.3445 s/d`, `HiFi3 x5040`, `0f408cfd298b2399`) vs `TT_BIO_LEVERS=-t2_wh_h3_m4` OFF
+`11.3925 s/d` (wall `11.6720 s/d`, `HiFi3 x0`, `c928eb92bfad59cd`, saving `-0.3078 s/d`, `1.0278x`); smokes `128 b8`
+(`1.9479 s/d`, `7e3e7ba3577c5871`), `256 b4` (`7.1742 s/d`, `a0d92b4af4683937`), `336 b1` (`16.1550 s/d`,
+`f5adb8780435dbdf`), `512 b1` (`30.6210 s/d`, `cff60996f8d91e85`), and `352 b4` normal (`10.9388 s/d`) vs `--fast`
+(`10.9437 s/d`) bit-identical (`57b234f6e6d2f668`); `66/66` generated CIFs finite (`147,376` atoms, `0` bad). `t2_sig_lut2` (Wormhole T2PK default; off `BH_*`, `NORMAL_LEVERS`, and `FAST_LEVERS`) switches T2PK's gate sigmoid on
 Wormhole to the 6-entry `SFPLUTFP32` TABLE1 LUT2 (`SIGPOLY=3`, keeping `trimul_sig_lut2` BH-only so other models do
 not shift; scoped to `bfloat8_b` residual `z` via `_t2_wh_z8_lever()` because `bf16 z` regressed `+0.9409 ms`,
 `6.0834 -> 7.0243 ms`, and to `retile is not None` because non-`t2pk` `512 b1` regressed `+1.2795 s/d`,
