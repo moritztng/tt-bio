@@ -17,6 +17,7 @@ ENV_KNOBS = {"gsm": "RFD3_GATHERED_SOFTMAX", "bs": "RFD3_BLOCK_SPARSE",
              "mm2d": "RFD3_DIT_MM2D", "mm2l": "RFD3_DIT_MM2D_L1",
              "pllg": "RFD3_PLL_GATHER", "plli": "RFD3_PLL_INIT_TABLE", "dqh": "RFD3_DIT_QKV_HEADS",
              "dgs": "RFD3_DIT_SDPA_GEN", "dgsm": "RFD3_DIT_SDPA_MP", "dsw": "RFD3_DIT_SWIGLU",
+             "dmmg": "RFD3_DIT_MMG",
              "amp": "RFD3_ATOM_SDPA_MP"}
 
 
