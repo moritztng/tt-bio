@@ -1213,7 +1213,7 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
            "ef2_bh_knobs", "ef2_rope_lofi", "ef2_atom_gather_emb", "ef2_swa_mmgate", "ef2_step_rm", "ef2_atom_sparse_bmm", "ef2_atom_a2t_relu",
            "ef2_dit_trans_lofi", "ef2_dit_attn_lofi", "ef2_atom_lofi",
            "trimul_bres_lofi", "trimul_t2_lofi", "t2_lofi", "t2_ln_nogb", "t2_retile_batch", "t2_sbw4", "t2_pk_mb4", "t2_rt_alias", "t2_pk_in1",
-           "trimul_t1_lofi", "t1_ln_nogb", "trimul_t1_xn8", "trimul_t1_wpair", "trimul_t1_gwrp4", "rfd4_pair_init", "opm_fused", "opm_fused_chunked", "opm_prologue", "atom_dit_fuse", "atom_sdpa_frame", "trimul_bres_bh_dram")
+           "trimul_t1_lofi", "t1_ln_nogb", "trimul_t1_xn8", "trimul_t1_wpair", "trimul_t1_gwrp4", "rfd4_pair_init", "opm_fused", "opm_fused_chunked", "opm_prologue", "atom_dit_fuse", "atom_sdpa_frame", "trimul_bres_bh_dram", "trimul_bres_wh_dram")
 # Named but in no shared mode set until their fold grade puts them in one. ESMFold2's own --fast set
 # (esmfold2_runtime.LEVERS_FAST) names trimul_b8in and the ef2_* switches, graded on ESMFold2's fold. AF2 names
 # triatt_tail_bias and pair_mm in its own set: graded on AF2-IG only, and each would reach any other
@@ -1236,7 +1236,7 @@ UNGRADED_LEVERS = frozenset({"trimul_t2pk", "trimul_ln_fused", "trimul_skip_ones
                              "ef2_bh_knobs", "ef2_diff_fuse", "ef2_atom_rms_adaln", "ef2_fast_edm",
                              "ef2_rope_lofi", "ef2_atom_gather_emb", "ef2_swa_mmgate", "ef2_step_rm",
                              "ef2_dit_trans_lofi", "ef2_dit_attn_lofi", "ef2_atom_lofi",
-                             "trimul_bres_lofi", "trimul_t2_lofi", "t2_lofi", "t2_ln_nogb", "t2_retile_batch", "t2_sbw4", "t2_pk_mb4", "t2_rt_alias", "t2_pk_in1", "trimul_t1_lofi", "t1_ln_nogb", "trimul_t1_xn8", "trimul_t1_wpair", "trimul_t1_gwrp4", "trimul_bres_bh_dram", "rfd4_pair_init", "atom_mod", "triatt_tail_pg", "trimul_t1b8_near", "pwa_mm_hifi3", "atom_ws", "atom_gres", "trunk_trace", "triatt_tail_zt", "triatt_sdpa_tail", "triatt_head_groups", "triatt_tail_free", "dit_z16", "dit_bf16", "atom_kvcat", "bres_ta_hifi3", "pz_device", "trimul_b8in", "inproj_k6", "inproj_split", "dit_bpad", "atom_mm16", "triatt_tail_bias", "dit_cond_hifi2", "ws_ln", "dit_fuse",
+                             "trimul_bres_lofi", "trimul_t2_lofi", "t2_lofi", "t2_ln_nogb", "t2_retile_batch", "t2_sbw4", "t2_pk_mb4", "t2_rt_alias", "t2_pk_in1", "trimul_t1_lofi", "t1_ln_nogb", "trimul_t1_xn8", "trimul_t1_wpair", "trimul_t1_gwrp4", "trimul_bres_bh_dram", "trimul_bres_wh_dram", "rfd4_pair_init", "atom_mod", "triatt_tail_pg", "trimul_t1b8_near", "pwa_mm_hifi3", "atom_ws", "atom_gres", "trunk_trace", "triatt_tail_zt", "triatt_sdpa_tail", "triatt_head_groups", "triatt_tail_free", "dit_z16", "dit_bf16", "atom_kvcat", "bres_ta_hifi3", "pz_device", "trimul_b8in", "inproj_k6", "inproj_split", "dit_bpad", "atom_mm16", "triatt_tail_bias", "dit_cond_hifi2", "ws_ln", "dit_fuse",
                              "pair_mm", "ref_memo", "trimul_t2m", "edm_device", "ws_l1acc", "pib_where", "relp_host", "trimul_t2w",
                              "narrow_bw16", "ws_l1dest", "trimul_gin_hifi2", "trimul_gin_b8",
                              "ef2_bit_draw", "ef2_pair_init", "ef2_lm_combine",
@@ -13130,7 +13130,8 @@ class TriangleMultiplication(Module):
                                 out_dtype=out_dt, out_memory_config=bres_out_mc)
                     elif not back_l1 and _trimul_bres_serves(out_mc, program_config, prod(list(a_chunk.shape)[:-2])):
                         bres_kw = (_bmm_res.dram_kwargs(a_chunk, b_chunk, defer_a, defer_b)
-                                   if lever("trimul_bres_bh_dram") and not is_wormhole() else
+                                   if (lever("trimul_bres_bh_dram") and not is_wormhole())
+                                   or (lever("trimul_bres_wh_dram") and is_wormhole()) else
                                    {"tail_split": getattr(_bmm_res, "DRAM_TAIL_SPLIT", 1),
                                     "res_a": bool(getattr(_bmm_res, "FORCE_RES_A", False))})
                         x_chunk = _bmm_res.matmul(
