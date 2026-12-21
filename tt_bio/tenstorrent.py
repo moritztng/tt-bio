@@ -14704,7 +14704,7 @@ class TriangleAttention(Module):
                 triangle_bias = ttnn.permute(triangle_bias, (0, 3, 1, 2))
             if self.ending and not self.transpose_bias:
                 triangle_bias = ttnn.permute(triangle_bias, (0, 1, 3, 2))
-            if fused is not None and pre_qkv[0].dtype == ttnn.bfloat8_b:
+            if fused is not None and pre_qkv[0].dtype == ttnn.bfloat8_b and triangle_bias.dtype != ttnn.bfloat8_b:
                 # triatt_ln_b8: the fused SDPA serves only uniform operands, and the head-major bias
                 # (H x S x S, 1/16 of the pair at 8 heads) is cheap to narrow after its permute.
                 narrowed = ttnn.typecast(triangle_bias, ttnn.bfloat8_b, memory_config=triangle_bias.memory_config())
@@ -18039,7 +18039,7 @@ class PairformerLayer(Module):
                 zt = []   # z^T from the starting tail to the ending block (`triatt_tail_zt`), else unused
                 z = self.triangle_attention_start(z, attn_mask_start, add_to_input=True, zt=zt)
                 _layer_tap("tatt_start", z)
-                if z.dtype == ttnn.bfloat8_b:
+                if z.dtype == ttnn.bfloat8_b and not (_triatt_ln.TR_B8 and _triatt_sdpa_tail.OUT_T_B8):
                     if zt and len(zt) > 1 and zt[1] == "zt_only" and zt[0].dtype == ttnn.bfloat16:
                         z16 = ttnn.allocate_tensor_on_device(
                             ttnn.Shape(list(z.shape)), ttnn.bfloat16, ttnn.TILE_LAYOUT,
