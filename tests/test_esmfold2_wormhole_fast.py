@@ -127,7 +127,8 @@ def test_mode_sets_per_arch(monkeypatch, wormhole):
         assert all(n in fast_set for n in wh_norm_extra)
         assert "ef2_atom_l1" in fast_set and "ef2_atom_l1" not in normal_set
     else:
-        assert "t2_sbw4" not in fast_set and "t2_sbw4" not in normal_set
+        # t2_sbw4 rides BH --fast since bxf-esmf-3x T2PK stack; stays out of BH normal.
+        assert "t2_sbw4" in fast_set and "t2_sbw4" not in normal_set
     # trimul_t2m lost to plain T2 once trimul_bres fed the tail (wtm) and rides no set.
     assert all("trimul_t2m" not in rt.fold_levers(f).split("+") for f in (False, True))
     # trimul_bres is bit-exact in ESMFold2 folds on both archs and rides every set.
