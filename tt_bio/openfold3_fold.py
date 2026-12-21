@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+import os
 from dataclasses import dataclass
 
 import torch
@@ -327,7 +328,12 @@ while True:
     payload = _read_exact(n)
     if payload is None:
         break
-    chains_meta, coords = pickle.loads(payload)
+    msg = pickle.loads(payload)
+    if len(msg) == 3:
+        chains_meta, coords, sasa_pn = msg
+    else:
+        chains_meta, coords = msg
+        sasa_pn = 1000
     values = []
     for idxs, res_ids, res_names, vdw, maxima in chains_meta:
         n_a = len(idxs)
@@ -335,7 +341,7 @@ while True:
         arr.coord = coords[idxs]
         arr.res_id = res_ids
         arr.res_name = res_names
-        atom_sasa = struc.sasa(arr, vdw_radii=vdw)
+        atom_sasa = struc.sasa(arr, vdw_radii=vdw, point_number=sasa_pn)
         residue_sasa = struc.apply_residue_wise(arr, atom_sasa, np.sum)
         rasa = np.clip(residue_sasa / maxima, 0, 1)
         half = 12
@@ -387,7 +393,8 @@ class _SasaWorkerPool:
             self._rr += 1
         proc = self._procs[idx]
         lock = self._locks[idx]
-        data = pickle.dumps((chains_meta, coords_np), protocol=pickle.HIGHEST_PROTOCOL)
+        sasa_pn = int(os.environ.get("TT_BIO_OF3_SASA_PN", "1000"))
+        data = pickle.dumps((chains_meta, coords_np, sasa_pn), protocol=pickle.HIGHEST_PROTOCOL)
         with lock:
             proc.stdin.write(struct.pack("<I", len(data)))
             proc.stdin.write(data)
@@ -1203,7 +1210,8 @@ class OpenFold3(Module):
         sasa_pool = self.__dict__.get("_sasa_pool")
         if sasa_pool is None and B > 1:
             try:
-                sasa_pool = _SasaWorkerPool(min(4, B))
+                _sw = int(os.environ.get("TT_BIO_OF3_SASA_WORKERS", str(min(4, B))))
+                sasa_pool = _SasaWorkerPool(max(1, _sw))
                 self._sasa_pool = sasa_pool
             except Exception:
                 sasa_pool = None

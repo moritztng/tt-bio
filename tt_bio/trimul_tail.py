@@ -3082,10 +3082,17 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
     if bh_fg:
         cand_sp = bool(sp or _t1_knob(T1_SPLIT, pkey, 0))
         if sp_sig == 4:
-            fg_cands = [(min(il, T1_ROWS) if T1_ROWS else 16, 4, 2, 1, 1),
-                        (min(il, T1_ROWS) if T1_ROWS else 8, 4, 2, 2, 0)]
-            dram_il, dram_fgd, dram_zpre, dram_zil = (min(il, T1_ROWS) if T1_ROWS else (8 if S <= 256 else 16), 2, 1, 1)
-            fg_lnb = True
+            _l4p = os.environ.get("TT_BIO_T1_LUT2Z_PIPE", "0") == "1"
+            if _l4p:
+                fg_cands = [(min(il, T1_ROWS) if T1_ROWS else 16, 4, 4, 2, 0),
+                            (min(il, T1_ROWS) if T1_ROWS else 8, 4, 4, 2, 0)]
+                dram_il, dram_fgd, dram_zpre, dram_zil = (min(il, T1_ROWS) if T1_ROWS else (8 if S <= 256 else 16), 4, 2, 0)
+                fg_lnb = 2
+            else:
+                fg_cands = [(min(il, T1_ROWS) if T1_ROWS else 16, 4, 2, 1, 1),
+                            (min(il, T1_ROWS) if T1_ROWS else 8, 4, 2, 2, 0)]
+                dram_il, dram_fgd, dram_zpre, dram_zil = (min(il, T1_ROWS) if T1_ROWS else (8 if S <= 256 else 16), 2, 1, 1)
+                fg_lnb = True
         else:
             # Bit-exact pipeline schedule for poly6 bh_fg (bzx-last-25ms): overlap z-reads behind write gathers
             # (T1_ZPIPE=2), double-buffer g_out trid=2 one_packet writes (T1_GOUT_FL=3), and use ln_batch=2
@@ -3115,7 +3122,7 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
             l1_out, nb, split, b8, fg, gm = "", 4, True, False, True, (mask is not None)
             t1_opts = (fg_lnb, True, False, 4, False, 1, True, dram_zil, True, True, dram_fgd, dram_zpre)
             planned = True
-        if planned and sp_sig == 2:
+        if planned and (sp_sig == 2 or (sp_sig == 4 and os.environ.get("TT_BIO_T1_LUT2Z_PIPE", "0") == "1")):
             if not eff_zpipe and il >= 8:
                 eff_zpipe = 2
             if not eff_gout_fl and il % 2 == 0:
