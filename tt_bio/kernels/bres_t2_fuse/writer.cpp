@@ -17,8 +17,8 @@
 //   7: sem_p1_even_id, 8: sem_p1_odd_id, 9: sem_gather_even_id, 10: sem_gather_odd_id
 //
 // Common runtime args:
-//   0: out_z_addr, 1: coord_noc_x, 2: coord_noc_y, 3: mcast_x1, 4: mcast_y1,
-//   5..5+NCORES-1: packed (noc_x << 8) | noc_y for each linear core_id in [0..NCORES-1]
+//   0: out_z_addr, 1: coord_noc_x, 2: coord_noc_y,
+//   3..3+NCORES-1: packed (noc_x << 8) | noc_y for each linear core_id in [0..NCORES-1]
 // Per-core runtime args:
 //   0: core_id, 1: first_ch, 2: count_ch, 3: num_owned_slots, 4: num_p2_blocks,
 //   5..: num_p2_blocks tuples of (spatial_i, spatial_j, row0, slot)
@@ -31,8 +31,6 @@ void kernel_main() {
     const uint32_t out_addr = get_common_arg_val<uint32_t>(0);
     const uint32_t coord_noc_x = get_common_arg_val<uint32_t>(1);
     const uint32_t coord_noc_y = get_common_arg_val<uint32_t>(2);
-    const uint32_t mcast_x1 = get_common_arg_val<uint32_t>(3);
-    const uint32_t mcast_y1 = get_common_arg_val<uint32_t>(4);
 
     const uint32_t core_id = get_arg_val<uint32_t>(0);
     const uint32_t first_ch = get_arg_val<uint32_t>(1);
@@ -83,7 +81,7 @@ void kernel_main() {
                     uint32_t owner_core = 0, slot = 0;
                     x_owner(r, j, ST, NCORES, owner_core, slot);
                     uint32_t ox = 0, oy = 0;
-                    unpack_xy(get_common_arg_val<uint32_t>(5 + owner_core), ox, oy);
+                    unpack_xy(get_common_arg_val<uint32_t>(3 + owner_core), ox, oy);
                     const uint32_t dst = x_buf_base + slot * SLOT_BYTES + c * BFP8_TILE_BYTES;
                     noc_async_write(rd, get_noc_addr(ox, oy, dst), BFP8_TILE_BYTES);
                 }
@@ -93,20 +91,20 @@ void kernel_main() {
         }
         noc_async_write_barrier();
 
-        // Two-stage barrier: gather on core 0, then multicast release to all NCORES (incl. self).
+        // Two-stage barrier: gather on core 0, then unicast release to all NCORES (incl. self).
+        // Unicast loop avoids NoC 1 multicast direction assumptions on harvested grids.
         const uint32_t phase = b & 1;
         const uint64_t coord_sem = get_noc_addr(coord_noc_x, coord_noc_y, g_sem_addrs[phase]);
         noc_semaphore_inc(coord_sem, 1);
         if (core_id == 0) {
             noc_semaphore_wait(g_sems[phase], NCORES);
             noc_semaphore_set(g_sems[phase], 0);
-            volatile tt_l1_ptr uint32_t* local_p1 =
-                reinterpret_cast<volatile tt_l1_ptr uint32_t*>(p1_sem_addrs[phase]);
-            noc_semaphore_set(local_p1, NCORES);
-            const uint64_t mcast_addr =
-                get_noc_multicast_addr(coord_noc_x, coord_noc_y, mcast_x1, mcast_y1, p1_sem_addrs[phase]);
-            noc_semaphore_set_multicast_loopback_src(p1_sem_addrs[phase], mcast_addr, NCORES);
-            noc_async_write_barrier();
+            for (uint32_t dst_c = 0; dst_c < NCORES; ++dst_c) {
+                uint32_t dx = 0, dy = 0;
+                unpack_xy(get_common_arg_val<uint32_t>(3 + dst_c), dx, dy);
+                noc_semaphore_inc(get_noc_addr(dx, dy, p1_sem_addrs[phase]), NCORES);
+            }
+            noc_async_atomic_barrier();
         }
 
         // Phase 2: write updated z blocks back to DRAM in place.

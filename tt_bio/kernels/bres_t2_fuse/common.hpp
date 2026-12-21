@@ -34,14 +34,14 @@ constexpr uint32_t CB_POOL = 0;
 constexpr uint32_t CB_P1_B = 1;
 constexpr uint32_t CB_P1_A = 2;
 constexpr uint32_t CB_P1_A_RAW = 3;
-constexpr uint32_t CB_P1_OUT = 16;
+constexpr uint32_t CB_P1_OUT = 4;
 
-constexpr uint32_t CB_W = 1;
-constexpr uint32_t CB_OUT = 2;
-constexpr uint32_t CB_LN = 3;
-constexpr uint32_t CB_P = 4;
-constexpr uint32_t CB_G = 5;
-constexpr uint32_t CB_Z = 7;
+constexpr uint32_t CB_W = 5;
+constexpr uint32_t CB_OUT = 6;
+constexpr uint32_t CB_LN = 7;
+constexpr uint32_t CB_P = 8;
+constexpr uint32_t CB_G = 9;
+constexpr uint32_t CB_Z = 13;
 constexpr uint32_t CB_XC = 16;  // aliases CB_P during Phase 2 LayerNorm (MB * KT_C fp32)
 
 constexpr uint32_t CB_SCALER = 10;

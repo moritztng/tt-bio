@@ -294,6 +294,8 @@ void kernel_main() {
                 pack_reconfig_data_format(CB_TMP);
                 // Accumulate sum of squares into CB_TMP[0], then reduce row.
                 for (uint32_t k = 0; k < KT_C; ++k) {
+                    reconfig_data_format(CB_XC, CB_XC);
+                    pack_reconfig_data_format(CB_TMP);
                     mul_tiles_init(CB_XC, CB_XC);
                     cb_reserve_back(CB_TMP, 1);
                     tile_regs_acquire();
@@ -305,26 +307,22 @@ void kernel_main() {
                     cb_push_back(CB_TMP, 1);
 
                     cb_wait_front(CB_TMP, 1);
+                    reconfig_data_format(CB_TMP, CB_SCALER);
+                    pack_reconfig_data_format(CB_MEAN);
+                    reduce_init(CB_TMP, CB_SCALER, CB_MEAN);
+                    tile_regs_acquire();
+                    reduce_tile(CB_TMP, CB_SCALER, 0, 0, 0);
+                    reduce_uninit();
                     if (k == 0) {
-                        reconfig_data_format(CB_TMP, CB_SCALER);
-                        pack_reconfig_data_format(CB_MEAN);
-                        reduce_init(CB_TMP, CB_SCALER, CB_MEAN);
-                        tile_regs_acquire();
-                        reduce_tile(CB_TMP, CB_SCALER, 0, 0, 0);
-                        reduce_uninit();
                         tile_regs_commit();
                         tile_regs_wait();
+                        cb_reserve_back(CB_MEAN, 1);
                         pack_tile(0, CB_MEAN);
                         tile_regs_release();
                         cb_push_back(CB_MEAN, 1);
                     } else {
-                        reconfig_data_format(CB_TMP, CB_SCALER);
-                        pack_reconfig_data_format(CB_MEAN);
-                        reduce_init(CB_TMP, CB_SCALER, CB_MEAN);
-                        tile_regs_acquire();
-                        reduce_tile(CB_TMP, CB_SCALER, 0, 0, 0);
-                        reduce_uninit();
                         cb_wait_front(CB_MEAN, 1);
+                        reconfig_data_format_srca(CB_MEAN);
                         binary_dest_reuse_tiles_init<EltwiseBinaryType::ELWADD, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(CB_MEAN);
                         binary_dest_reuse_tiles<EltwiseBinaryType::ELWADD, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(CB_MEAN, 0, 0);
                         tile_regs_commit();
