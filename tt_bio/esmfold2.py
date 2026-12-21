@@ -1087,7 +1087,8 @@ class DiffusionConditioningModel(Module):
         # In place: `z` is this function's own tensor, and a fresh sum would be a third
         # [B,L,L,256] beside `z` and the update -- esmfold2-fast's next refusal at 1248, once the
         # two lines above fitted (797442048 B against a 62.1 MiB/bank largest block).
-        use_cp_ws = os.environ.get("TT_BIO_ESMFOLD2_COND_PAIR_WS", "0") == "1"
+        use_cp_ws = (os.environ.get("TT_BIO_ESMFOLD2_COND_PAIR_WS", "0") == "1"
+                     or (lever("ef2_cond_pair_ws") and not is_wormhole()))
         for t in self.z_trans:
             if use_cp_ws:
                 ws_out = t.fused_residual(z)

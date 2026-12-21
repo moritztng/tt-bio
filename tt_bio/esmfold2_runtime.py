@@ -543,7 +543,9 @@ CONF_RM_STATS = [0]
 def _expectations_proj_dev(lg, vecs, ck):
     """[1,L,L,64] logits on the device -> unnormalized [1,L,L,K+1] projection on the device."""
     import ttnn
-    if os.environ.get("TT_BIO_ESMFOLD2_CONF_EXP_BF16", "0") == "1":
+    from .tenstorrent import lever
+    if (os.environ.get("TT_BIO_ESMFOLD2_CONF_EXP_BF16", "0") == "1"
+            or (lever("ef2_conf_exp_bf16") and not is_wormhole())):
         x = lg if lg.dtype == ttnn.bfloat16 else ttnn.typecast(lg, ttnn.bfloat16)
         m = ttnn.max(x, dim=-1, keepdim=True)
         d = ttnn.subtract(x, m)
