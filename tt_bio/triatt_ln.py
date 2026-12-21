@@ -70,6 +70,8 @@ def head_pitch(MT) -> int:
 #: row h of 16 such tiles into one half of head h's output tile (writer.cpp HM). Rows run in TR's 16-row units
 #: either way, so a core holds the 16 b of a half tile together. Data movement only, so bit-exact with the permute.
 BIAS_HEADS = {"wormhole": True, "blackhole": True}
+#: write HM bias directly as bfloat8_b when q/k/v/g are bfp8 and every core owns whole 16-row units (skips typecast)
+BIAS_B8 = False
 #: bench-only stage skips (kernels/triatt_ln/compute.cpp ABL; perf/spd_m_protenix/tl_attr.py), 0 in production
 ABL = 0
 #: reader NOC pacing: in-flight tile reads per noc_async_read_barrier in plain x reads (None = arch default, 0 = off)
@@ -296,7 +298,7 @@ def _cb_tiles(cols, nw):
 
 
 def _build(x, w, ln_w, ln_b, outs, grid, ckc, eps, H, MT, tr, g, nw, cols=None, hm=0,
-           mb=1, mcast=False, r_pace=0, bg_cpu=False):
+           mb=1, mcast=False, r_pace=0, bg_cpu=False, hb8=False):
     kt, nwf = int(x.shape[-1]) // TILE, int(w.padded_shape[-1]) // TILE
     m = 1
     for d in list(x.padded_shape)[:-1]:
@@ -350,7 +352,7 @@ def _build(x, w, ln_w, ln_b, outs, grid, ckc, eps, H, MT, tr, g, nw, cols=None, 
         compile_time_args=[H, MT, nw, nwf] + sum((acc(o) for o in outs), []),
         defines=([("ABL_W", "1")] if ABL & 4 else [])
         + ([("BG_CPU", "1")] if bg_cpu else [])
-        + _nq(nq) + [("HP", "1")] * _hp(outs, H, MT) + [("HM", "1")] * bool(hm),
+        + _nq(nq) + [("HP", "1")] * _hp(outs, H, MT) + [("HM", "1")] * bool(hm) + [("HB8", "1")] * bool(hb8),
         runtime_args=wr, common_runtime_args=[0] * len(outs), config=ttnn.WriterConfigDescriptor())
     fid, approx, _, full = ckc
     if LN_FIDELITY is not None:
@@ -358,7 +360,7 @@ def _build(x, w, ln_w, ln_b, outs, grid, ckc, eps, H, MT, tr, g, nw, cols=None, 
     compute = ttnn.KernelDescriptor(
         kernel_source=str(KERNEL_DIR / "compute.cpp"), source_type=src, core_ranges=core_grid,
         compile_time_args=[kt, nw, 0, ABL & 3], runtime_args=cp,
-        defines=_nq(nq) + _lnblk() + [("LNS", str(g))] * lns + [("HM", "1")] * bool(hm)
+        defines=_nq(nq) + _lnblk() + [("LNS", str(g))] * lns + [("HM", "1")] * bool(hm) + [("HB8", "1")] * bool(hb8)
         + ([("CMP_BATCH", str(mb)), ("BBLK", str(BBLK))] if mb > 1 else []),   # RNE off: pack truncates, as T1 ships
         config=ttnn.ComputeConfigDescriptor(math_fidelity=fid, math_approx_mode=approx,
                                             fp32_dest_acc_en=True, dst_full_sync_en=full))
@@ -368,9 +370,9 @@ def _build(x, w, ln_w, ln_b, outs, grid, ckc, eps, H, MT, tr, g, nw, cols=None, 
     if tr:
         cbs.append(_cb(3, core_grid, 16))   # the 32 half tiles of one channel tile
     if c4:
-        cbs.append(_cb(4, core_grid, c4))   # the bf16 rest: bias, and the gate unless triatt_ln_b8g
+        cbs.append(_cb(4, core_grid, c4, ttnn.bfloat8_b if hb8 else ttnn.bfloat16))   # bias (bfp8 under hb8), and gate unless b8g
     if hm:
-        cbs += [_cb(15, core_grid, hm), _cb(18, core_grid, mb)]   # HM: the writer's stages, compute's bias tile(s)
+        cbs += [_cb(15, core_grid, hm, ttnn.bfloat8_b if hb8 else ttnn.bfloat16), _cb(18, core_grid, mb)]
     if lns:
         cbs += [_cb(5, core_grid, 2 * kt), _cb(6, core_grid, 2)]   # the partner's xn, own-xn tokens
     cbs += [_cb(i, core_grid, t, ttnn.float32)
@@ -465,13 +467,19 @@ def ln_qkvgb_heads(x, ln_w, ln_b, w, ckc, n_heads, head_dim, bias_channels, grid
         hm = 0
     STATS[4] += bool(hm)
     b_l1 = "b" in l1_set
+    hb8 = False
+    if BIAS_B8 and hm and cols and nq == 4 * H and plan[0] == 1 and plan[1] == 4 * H + 1 and not b_l1:
+        _m = (shp[0] * shp[1]) // TILE
+        _fine = FINE_SPLIT[arch]
+        _split = unit_split(_m, (grid[0] * grid[1]) // plan[0], _fine, False)
+        hb8 = all(n == 0 or (r0 % 16 == 0 and n % 16 == 0) for r0, n in _split)
     out_bts.append(_l1_bt if b_l1 else _dr_bt)
     bshape = [1, bias_channels, shp[0], shp[1]] if hm else [shp[0], shp[1], bias_channels]
     outs.append(ttnn.allocate_tensor_on_device(
-        ttnn.Shape(bshape), ttnn.bfloat16, ttnn.TILE_LAYOUT, dev,
+        ttnn.Shape(bshape), ttnn.bfloat8_b if hb8 else ttnn.bfloat16, ttnn.TILE_LAYOUT, dev,
         ttnn.L1_MEMORY_CONFIG if b_l1 else ttnn.DRAM_MEMORY_CONFIG))
     return _launch(x, w, ln_w, ln_b, outs, grid, ckc, eps, H, MT, bias_channels, plan, cols, hm,
-                   dev=dev, arch=arch, lcf=lcf_after, out_bts=tuple(out_bts))
+                   dev=dev, arch=arch, lcf=lcf_after, out_bts=tuple(out_bts), hb8=hb8)
 
 
 def _hp(outs, H, MT):
@@ -479,7 +487,7 @@ def _hp(outs, H, MT):
 
 
 def _launch(x, w, ln_w, ln_b, outs, grid, ckc, eps, H, MT, tag, plan, cols=None, hm=0,
-            dev=None, arch=None, lcf=None, out_bts=None):
+            dev=None, arch=None, lcf=None, out_bts=None, hb8=False):
     if dev is None:
         dev = x.device()
     if arch is None:
@@ -510,11 +518,11 @@ def _launch(x, w, ln_w, ln_b, outs, grid, ckc, eps, H, MT, tag, plan, cols=None,
            str(x.padded_shape), str(w.padded_shape), H, tag,
            tuple(grid), ckc, float(eps), plan, ABL, STAGGER, LN_BLK, OUT_ROWS, SPLIT,
            tuple(FINE_SPLIT.values()), RB, LN_SHARE, tuple(LN_SHARE_WIDE.values()), tuple(cols or ()),
-           _hp(outs, H, MT), hm, r_pace, bg_cpu, mb, BBLK if mb > 1 else 0, mcast)
+           _hp(outs, H, MT), hm, bool(hb8), r_pace, bg_cpu, mb, BBLK if mb > 1 else 0, mcast)
     entry = _CACHE.get(key)
     if entry is None:
         entry = _CACHE[key] = _build(x, w, ln_w, ln_b, outs, grid, ckc, eps, H, MT, tr, g, nw,
-                                     cols, hm, mb, mcast, r_pace, bg_cpu)
+                                     cols, hm, mb, mcast, r_pace, bg_cpu, hb8=hb8)
     addrs = (x.buffer_address(), w.buffer_address(), ln_w.buffer_address(), ln_b.buffer_address(),
              *(o.buffer_address() for o in outs))
     mpd = MG.bound_mpd(entry, dev, addrs)
