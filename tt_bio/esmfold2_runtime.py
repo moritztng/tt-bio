@@ -411,15 +411,23 @@ def _disto_from_dev(dh_wrap, z):
     nb = int(z.t.shape[1])
     c = int(z.t.shape[-1])
     n_bins = int(dm.w.shape[-1])
+    _bfold = os.environ.get("TT_BIO_ESMFOLD2_DISTO_BFOLD", "0") == "1"
+    _bh = None
+    if _bfold:
+        _bh = getattr(dm, "_b_half", None)
+        if _bh is None:
+            _bh = ttnn.multiply(dm.b, 0.5)
+            dm._b_half = _bh
     if E.gate(_CONF_FLAT, "ef2_conf_flat") and nb > 1:
-        h = dm._lin(ttnn.reshape(z.t, (1, 1, nb * nb, c)), dm.w)
+        h = dm._lin(ttnn.reshape(z.t, (1, 1, nb * nb, c)), dm.w, bias=_bh)
         h = ttnn.reshape(h, (1, nb, nb, n_bins))
     else:
-        h = dm._lin(z.t, dm.w)
+        h = dm._lin(z.t, dm.w, bias=_bh)
     ht = ttnn.permute(h, (0, 2, 1, 3))
     ttnn.add_(h, ht)
     ttnn.deallocate(ht)
-    ttnn.add_(h, dm.b)
+    if not _bfold:
+        ttnn.add_(h, dm.b)
     L = z.seq_len
     if (T.lever("ef2_disto_lane") and hostlane.enabled()
             and h.dtype == ttnn.bfloat16 and h.layout == ttnn.TILE_LAYOUT):
