@@ -14,6 +14,39 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
   `grade128` `n=64`/arm binder grade PASS (`whole` Rg `p=0.945053`, `chainB` Rg `p=0.989501`).
 
 ### Changed
+- **Promote shape-scoped Blackhole `trimul_t2pk` v2 levers into RFD4 Blackhole defaults**
+  (`BH_T2_V2_LEVERS`: `t2_pk_all`, `t2_pk_in2`, `t2_z8_fpu` in `BH_NORMAL_LEVERS` / `BH_FAST_LEVERS`,
+  `66 -> 69`; stays in `UNGRADED_LEVERS` and `TRAIN_DROPS`, off `WH_*` `66/66`, `NORMAL_LEVERS`, and
+  `FAST_LEVERS`; disable with `TT_BIO_LEVERS=-t2_pk_all,-t2_pk_in2,-t2_z8_fpu`). `t2_pk_all` applies on
+  `retile <= 8` (`256 b32`, `128 b128`); `t2_pk_in2 + t2_z8_fpu` are shape-gated on Blackhole to
+  `retile > 8` (`352 b4`, `512 b4`) via `_t2_bh_v2_hi_ok`. Default-mode verification on `qb2:2`
+  (`p300c-dev`, `TT_BIO_LEVERS` unset): `128 b128` `104.085 s` (`@1350=93.445 s`, `AICLK 1212 MHz`),
+  `256 b32` `97.497 s` (`@1350=87.097 s`, `AICLK 1206 MHz`), `352 b4` normal (`22.972 s @1225`) vs
+  `--fast` (`22.935 s @1350`) bit-identical (`748a62d13720`), `512 b4` default ON (`46.966 s @1175`,
+  `@1350=40.878 s`) vs `-t2_pk_in2,-t2_z8_fpu` OFF (`48.153 s @1187`, `@1350=42.339 s`, `+3.45% @1350`).
+  All 8 verification dirs (`624` CIFs) finite with zero bond outliers; re-run `grade128` `n=64`/arm
+  binder grade PASS `5/5` whole (`Rg 13.797574` vs `13.804885 A`, `p=0.303485`, `64/64` unique/arm) and
+  chain `B` (`Rg 6.095432` vs `6.091916 A`, `p=0.9901`). ([details](docs/tuning-flags.md#tt_bio_levers)).
+- **Promote Wormhole `t2_wh_h3_m4` into RFD4 Wormhole defaults** (`WH_T2_LEVERS` in `WH_NORMAL_LEVERS` /
+  `WH_FAST_LEVERS`, `64 -> 65`; stays in `UNGRADED_LEVERS` and `TRAIN_DROPS`, off `BH_*` `66/66`,
+  `NORMAL_LEVERS`, and `FAST_LEVERS`; disable with `TT_BIO_LEVERS=-t2_wh_h3_m4`). Enables `Mb=4` with
+  `rt_alias`/`drop_var`/`mr_alias`/`xc_p_alias`, `HiFi3` on `p` GEMM, and `gpace=4, wpace=4` for Wormhole
+  `trimul_t2pk` with `bfloat8_b` residual `z`. Pre-promotion 3-pair alternating ABBA on `.103` chip 19
+  (`AICLK 1000 MHz`): `336 b4` `11.4757 -> 11.1532 s/d` (`-0.3225 s/d`, `1.0289x`, wall `-0.3477 s/d`),
+  `n=32`/arm binder grade PASS `5/5` whole and chain `B` (`204/204` CIFs finite). Default-mode verification
+  on `.103` chip 21 (node 13, `AICLK 1000 MHz` median every run): `336 b4` default ON `11.0847 s/d`
+  (`HiFi3 x5040`, `0f408cfd298b2399`) vs `TT_BIO_LEVERS=-t2_wh_h3_m4` OFF `11.3925 s/d` (`HiFi3 x0`,
+  `c928eb92bfad59cd`, saving `-0.3078 s/d`, `1.0278x`); `128 b8` (`1.9479 s/d`), `256 b4` (`7.1742 s/d`),
+  `336 b1` (`16.1550 s/d`), `512 b1` (`30.6210 s/d`), and `352 b4` normal (`10.9388 s/d`) vs `--fast`
+  (`10.9437 s/d`) bit-identical (`57b234f6e6d2f668`); `66/66` generated CIFs finite (`147,376` atoms, zero bad).
+  ([details](docs/tuning-flags.md#tt_bio_levers)).
+- **Promote Wormhole `tri_in` `t1_lut2z_ns` into RFD4 Wormhole defaults** (`WH_T1_LUT2Z_LEVERS`:
+  `t1_lut2z_ns` in `WH_NORMAL_LEVERS` / `WH_FAST_LEVERS`, `65 -> 66` combined with `t2_wh_h3_m4`; stays in
+  `UNGRADED_LEVERS` and `TRAIN_DROPS`, off `BH_*`, `NORMAL_LEVERS`, and `FAST_LEVERS`). On `.103` chip 2
+  (`AICLK 1000 MHz`): `336 b4` default ON `11.3880 s/d` vs `-t1_lut2z_ns` OFF `11.4938 s/d` (`-0.1058 s/d`,
+  matching pre-promotion ABBA `-0.1177 s/d` / `n=32` binder grade PASS), `512 b1` keeps `t1_or=True` at
+  `sp_sig=2 fgd=2 nostall=False` and `tri_in` at `sp_sig=4 fgd=3 nostall=True`, `352 b4` normal vs
+  `--fast` bit-identical (`af8fbeb330eb2a2a`), `66/66` CIFs finite (`147,041` atoms, zero bad).
 - **Promote Blackhole token-track W8/bfp8/LoFi levers into RFD4 Blackhole defaults** (`BH_TOK_W8_LEVERS`:
   `tok_mmgate_lofi_b8`, `tok_mmgres_bh_opt`, `tok_qkvg_bh_opt`, `tok_adaln_b8` in `BH_NORMAL_LEVERS` /
   `BH_FAST_LEVERS`, `62 -> 66`; includes Stage 3 `M=8192` block specs; stays in `UNGRADED_LEVERS` and

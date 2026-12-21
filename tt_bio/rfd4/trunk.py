@@ -2189,20 +2189,30 @@ WH_TOKBLOCK_LEVERS = frozenset({"tok_out_mm_gres", "tok_adaln_node_norm", "tok_f
 #: (HiFi2 bf16, -1.116 s at b4, n=32 PASS) remains opt-in. Blackhole is graded separately.
 #: `WH_T1_LEVERS` is the T1 stack above (-0.362 s a design at 336 b4, n=32 grade PASS, state/rfn/WH-T1.md).
 #: `WH_T2_LEVERS` promotes the n=32-graded Wormhole `trimul_t2pk` stack (`t2_ln_nogb`, `t2_retile_batch`, `t2_sbw4`,
-#: `t2_sig_lut2`; `t2_lofi` stays opt-in because it loses to HiFi4). On Wormhole, all four are scoped to `bfloat8_b`
-#: residual `z` on RFD4's `(kt, nt) == (8, 12)` (`trimul_tail._t2_wh_z8_lever`) because `bf16 z` regressed +0.5688 ms
-#: under `t2_ln_nogb` (screen v2, `state/rfn/WH-T2.md`), +0.3321 ms under `t2_retile_batch`+`t2_sbw4`
-#: (`bf16_guard_check`), and +0.9409 ms under `t2_sig_lut2` (`state/rfn/WH-T2-V2.md`). `t2_sig_lut2` is also scoped
-#: to `retile is not None` (`t2pk` only) because non-`t2pk` `512 b1` regressed +1.2795 s/d (+4.00%).
-WH_T2_LEVERS = frozenset({"t2_ln_nogb", "t2_retile_batch", "t2_sbw4", "t2_sig_lut2"})
+#: `t2_sig_lut2`, `t2_wh_h3_m4`; `t2_lofi` stays opt-in because it loses to HiFi4). On Wormhole, all five are scoped to
+#: `bfloat8_b` residual `z` on RFD4's `(kt, nt) == (8, 12)` (`trimul_tail._t2_wh_z8_lever` / `_t2_wh_h3_m4_ok`) because
+#: `bf16 z` regressed +0.5688 ms under `t2_ln_nogb` (screen v2, `state/rfn/WH-T2.md`), +0.3321 ms under
+#: `t2_retile_batch`+`t2_sbw4` (`bf16_guard_check`), and +0.9409 ms under `t2_sig_lut2` (`state/rfn/WH-T2-V2.md`).
+#: `t2_sig_lut2` and `t2_wh_h3_m4` are also scoped to `retile is not None` (`t2pk` only) because non-`t2pk` `512 b1`
+#: regressed +1.2795 s/d (+4.00%) under `t2_sig_lut2`. `t2_wh_h3_m4` (`Mb=4` + `rt_alias`/`drop_var`/`mr_alias`/
+#: `xc_p_alias` + `HiFi3` on `p` GEMM + `gpace=4/wpace=4`) cuts `336 b4` alternating ABBA `11.4757 -> 11.1532 s/d`
+#: (-0.3225 s/d, 1.0289x, AICLK 1000 MHz), n=32 binder grade PASS 5/5 (`state/rfn/WH-T2-POST-LUT2.md`).
+WH_T2_LEVERS = frozenset({"t2_ln_nogb", "t2_retile_batch", "t2_sbw4", "t2_sig_lut2", "t2_wh_h3_m4"})
 #: Wormhole T1OR promotion (rfn-wh-t1-or-v2-promote, D-rfn-357, state/rfn/WH-T1-OR-V2.md): `trimul_t1_or` with
 #: `T1_OR_WH_V2=True` (`r1_pj1_ov1_pd0_zo1`) cuts `336 b4` alternating ABBA `12.0239 -> 11.7613 s/d` (-0.2626 s/d,
 #: 1.0223x, AICLK 1000 MHz), n=32 binder grade PASS whole + chain B. Stays in `TRAIN_DROPS` and `UNGRADED_LEVERS`.
 WH_T1_OR_LEVERS = frozenset({"trimul_t1_or"})
+#: Wormhole `tri_in` LUT2Z promotion (rfn-wh-t1-lut2z-triin-promote, D-rfn-369, state/rfn/WH-T1-LUT2Z-TRIIN.md):
+#: `t1_lut2z_ns` enables pipelined `_gate_lut2z_rows_`, `sigpoly=4`, `nostall=True`, and `fgd=3` on WH `tri_in`
+#: (`not use_or`, `stats is None`, `bfp8`, `wpair + pair4` within the 0.85 L1 gate). `336 b4` 3-pair alternating ABBA:
+#: `design_s -0.1177 s/d` (`1.0103x`, wall `-0.1365 s/d`, `AICLK 1000 MHz`), `n=32` binder grade PASS whole + chain B.
+#: Stays in `TRAIN_DROPS` and `UNGRADED_LEVERS` and off Blackhole / arch-neutral sets.
+WH_T1_LUT2Z_LEVERS = frozenset({"t1_lut2z_ns"})
 WH_NORMAL_LEVERS = (NORMAL_LEVERS | {"trimul_t1_stats", "trimul_t1_fgmask", "trimul_t2_psig", "trimul_t1b8_near",
                                      "pair_block_lofi", "pair_block_lofi_h2", "trimul_t2pk", "trimul_ln_fused",
                                      "mask_at_mix_z8", "rfd4_pair_init", "trimul_bres_wh_dram"}
-                    | WH_TOKEN_LEVERS | WH_T1_LEVERS | WH_TOKBLOCK_LEVERS | WH_T2_LEVERS | WH_T1_OR_LEVERS)
+                    | WH_TOKEN_LEVERS | WH_T1_LEVERS | WH_TOKBLOCK_LEVERS | WH_T2_LEVERS | WH_T1_OR_LEVERS
+                    | WH_T1_LUT2Z_LEVERS)
 WH_FAST_LEVERS = WH_NORMAL_LEVERS
 
 
@@ -2217,9 +2227,9 @@ RECYCLE_SERVE = ""
 TRAIN_DROPS = frozenset({"dit_sigf32", "pair_bf16z", "tok_recycle_mm", "tok_w8", "transition_b8",
                          "pair_block_fast", "pair_block_lofi", "pair_block_lofi_h2",
                          "trimul_t1_lofi", "t1_ln_nogb", "trimul_t1_xn8",
-                         "trimul_t1_wpair", "trimul_t1_gwrp4", "trimul_t1_or", "trimul_bres_bh_dram", "trimul_bres_wh_dram", "rfd4_pair_init",
+                         "trimul_t1_wpair", "trimul_t1_gwrp4", "trimul_t1_or", "t1_lut2z_ns", "trimul_bres_bh_dram", "trimul_bres_wh_dram", "rfd4_pair_init",
                          "trimul_t2pk", "trimul_t2_psig", "trimul_ln_fused", "trimul_t1b8_near",
-                         "t2_ln_nogb", "t2_lofi", "t2_retile_batch", "t2_sbw4", "t2_pk_mb4", "t2_rt_alias", "t2_pk_in1", "t2_pk_in2", "t2_z8_fpu", "t2_pk_all", "t2_sig_lut2",
+                         "t2_ln_nogb", "t2_lofi", "t2_retile_batch", "t2_sbw4", "t2_pk_mb4", "t2_rt_alias", "t2_pk_in1", "t2_pk_in2", "t2_z8_fpu", "t2_pk_all", "t2_sig_lut2", "t2_wh_h3_m4",
                          "tok_rms_adaln_packed", "tok_min_mm_f16", "tok_mm2d",
                          "tok_out_mm_gres", "tok_adaln_node_norm", "tok_fc_mm_gate",
                          "tok_mmgate_lofi_b8", "tok_mmgres_bh_opt", "tok_qkvg_bh_opt", "tok_adaln_b8"})

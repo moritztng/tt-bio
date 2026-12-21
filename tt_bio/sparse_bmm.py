@@ -239,6 +239,9 @@ def sparse_bmm(w: ttnn.Tensor, x: ttnn.Tensor, starts: ttnn.Tensor, k_span: int,
         STATS[1] += 1
         return None
     Mt, Kt, Nt = M // TILE, K // TILE, N // TILE
+    if int(starts.shape[-1]) < W_B * Mt:
+        STATS[1] += 1
+        return None
     nb = 4 if Nt % 4 == 0 else (2 if Nt % 2 == 0 else 1)
     dev = w.device()
     out = ttnn.allocate_tensor_on_device(ttnn.Shape([B, M, N]), ttnn.bfloat16, ttnn.TILE_LAYOUT, dev, memory_config)
