@@ -14435,6 +14435,7 @@ class TriangleAttention(Module):
         # there IN bf16; scaling in fp32 and converting after rounds differently. bf16 -> float
         # -> bf16 is exact, so this carries the shipped numbers.
         self.qkvgb_weight = None
+        self._qkvgb_weight_prescaled = None
         if not self.subtile and _dtype() == ttnn.bfloat16:
             qkvg_t = torch.cat([qkv_weight, self.weights["linear_g.weight"]], dim=0).t()
             self.qkvg_weight = ttnn.from_torch(
@@ -14483,6 +14484,17 @@ class TriangleAttention(Module):
             self.n_heads, self.head_dim, _triatt_dtype(),
             _qkv_mm_config(x, self.qkvg_weight, self.ragged_m),
         ) or (None, None)
+
+    def _get_qkvgb_prescaled(self):
+        if self._qkvgb_weight_prescaled is None:
+            w = ttnn.to_torch(self.qkvgb_weight).float()
+            scale_fac = float(self.scale / self._bias_scale)
+            c = self.n_heads * self.head_dim
+            w[:, 4 * c:] *= scale_fac
+            self._qkvgb_weight_prescaled = ttnn.from_torch(
+                w, layout=ttnn.TILE_LAYOUT, device=self.device, dtype=self.qkvgb_weight.dtype,
+            )
+        return self._qkvgb_weight_prescaled
 
     def _fused_qkvgb(self, x):
         """`(q, k, v), gate, pair bias` from one pass, or `(None, None, None)`.
@@ -14664,6 +14676,7 @@ class TriangleAttention(Module):
             # triatt_ln: the norm and the qkvgb projection as one kernel, the normed copy never
             # leaves L1. x stays the raw (or transposed) pair then, owned only when transposed here.
             transposed = self.ending and fused is None
+            used_prescaled = False
             if fused is None and fusable:
                 sdpa_l1 = (
                     ("g" if is_wormhole() else "qgb")
@@ -14678,11 +14691,20 @@ class TriangleAttention(Module):
                         and int(x.shape[1]) >= 64 and int(x.shape[1]) % 64 == 0 and int(x.shape[2]) % 32 == 0)
                     else ""
                 )
+                prescale_ok = (
+                    bool(sdpa_l1)
+                    and os.environ.get("TT_BIO_TRIATT_BIAS_PRESCALE", "0") == "1"
+                    and self._bias_scale != self.scale
+                    and (not self.ending or transposed)
+                    and int(self.bias_weight.shape[-1]) <= 32
+                )
+                w_qkvgb = self._get_qkvgb_prescaled() if prescale_ok else self.qkvgb_weight
                 fused = _triatt_ln.ln_qkvgb_heads(
-                    x, self.layer_norm_weight, self.layer_norm_bias, self.qkvgb_weight,
+                    x, self.layer_norm_weight, self.layer_norm_bias, w_qkvgb,
                     _mm_generic.ckc_args(self.compute_kernel_config), self.n_heads,
                     self.head_dim, int(self.bias_weight.shape[-1]), tuple(COMPUTE_GRID_MAIN), pitch=pitch_ok,
                     bias_heads=bias_heads, l1_outs=sdpa_l1)
+                used_prescaled = prescale_ok and fused is not None
             x_owned = fused is None or transposed
             if fused is not None:
                 pre_qkv, pre_g, triangle_bias = fused
@@ -15171,7 +15193,7 @@ class TriangleAttention(Module):
             if sdpa_tail_ok:
                 q_t, k_t, v_t = qkv
                 b_t = triangle_bias
-                if self._bias_scale != self.scale:
+                if self._bias_scale != self.scale and not used_prescaled:
                     b_t = ttnn.multiply(triangle_bias, self.scale / self._bias_scale)
                 fused_z = None
                 if not self.ending:
@@ -15212,6 +15234,11 @@ class TriangleAttention(Module):
                     return x_in
                 if keep_x and (not zt or x is not zt[0]):
                     ttnn.deallocate(x)
+            if used_prescaled:
+                unscaled = ttnn.multiply(triangle_bias, self._bias_scale / self.scale)
+                ttnn.deallocate(triangle_bias)
+                triangle_bias = unscaled
+                used_prescaled = False
             self._materialize_zt_only(x_in)
             if fold_o is not None:
                 o = fold_o
