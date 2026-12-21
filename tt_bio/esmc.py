@@ -2364,7 +2364,7 @@ class ESMCHiddenStatesModel(Module):
 
     def __call__(self, tokens: ttnn.Tensor, attn_mask: ttnn.Tensor | None = None,
                  key_valid: ttnn.Tensor | None = None, last_hidden_only: bool = False,
-                 combine=None):
+                 combine=None, keep_device: bool = False):
         """Return the hidden states. With ``last_hidden_only`` only the final-norm one.
 
         ``combine = (w, ln_w, ln_b)`` returns ONE state instead, sum_k w[k] * LayerNorm(hs[k]) accumulated
@@ -2446,6 +2446,8 @@ class ESMCHiddenStatesModel(Module):
         else:
             ttnn.add_(acc[0], ln_bf)
             ttnn.deallocate(ln_bf)
+        if keep_device:
+            return [acc[0]]
         out_h = self._to_host(acc[0])
         ttnn.deallocate(acc[0])
         return [out_h]
