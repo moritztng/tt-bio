@@ -98,3 +98,49 @@ def test_t1_or_kernel_guards():
     rd = (kdir / "reader.cpp").read_text()
     assert "pj_r0_cb = tt::CBIndex::c_31" in rd
     assert "backup_pj_r0" in rd and "patch_pj_row" in rd
+
+
+def test_t1_or_wh_v2_auto_opts_and_budget(monkeypatch):
+    wh_gate = int(0.85 * 1_395_424)
+    monkeypatch.setattr(TT, "T1_OR_WH_V2", True)
+    monkeypatch.setattr(TT, "T1_OR_RB", 0)
+    monkeypatch.setattr(TT, "T1_OR_PJ_DBL", -1)
+    monkeypatch.setattr(TT, "T1_OR_XC_BFP8", 0)
+    monkeypatch.setattr(TT, "T1_OR_LN_MB", 0)
+    monkeypatch.setattr(TT, "T1_OR_DROP_EPS", 0)
+    monkeypatch.setattr(TT, "T1_OR_FAST_COPY", 0)
+    monkeypatch.setattr(TT, "T1_OR_OVLP", 0)
+    monkeypatch.setattr(TT, "T1_OR_WR_MODE", 0)
+    monkeypatch.setattr(TT, "T1_OR_ZO_OP", 0)
+
+    wh_opts = TT._t1_or_eff_opts(is_wh=True)
+    assert wh_opts["rb"] == 1 and wh_opts["xc_bfp8"] == 1 and wh_opts["ln_mb"] == 1
+    assert wh_opts["wr_mode"] == 2 and wh_opts["zo_op"] == 1
+    assert wh_opts["drop_eps"] == 1 and wh_opts["fast_copy"] == 1 and wh_opts["ovlp"] == 1
+    assert wh_opts["pre_defer"] == 0
+
+    bh_opts = TT._t1_or_eff_opts(is_wh=False)
+    assert bh_opts["rb"] == 0 and bh_opts["pj_dbl"] == -1 and bh_opts["xc_bfp8"] == 0
+    assert bh_opts["wr_mode"] == 0 and bh_opts["zo_op"] == 0 and bh_opts["ovlp"] == 0
+
+    wh_cfg = TT._t1_or_select_cfg(
+        (12, 16, 12), "gather", nb=8, w8=True, split=True, b8=True, il=8, fg=True,
+        dbl_out=False, fgd=2, zpre=2, no_gb=1, xn8=True, b8b=False, wpair=2,
+        g8=True, x8=True, pair4=True, l1_gate=wh_gate, is_wh=True,
+    )
+    assert wh_cfg == (1, 1, 1)
+    assert TT.t1_cb_bytes(
+        12, 16, 12, "gather", nb=8, w8=True, split=True, b8=True, il=8, fg=True,
+        dbl_out=False, fgd=2, zpre=2, no_gb=1, t1_lnf=0, xn8=True, b8b=False, wpair=2,
+        stats=False, g8=True, x8=True, pair4=True, t1_or=True,
+        t1_or_rb=1, t1_or_pj_dbl=1, t1_or_xc_bfp8=1, t1_or_ln_mb=1, t1_or_drop_eps=1,
+    ) == 1_168_128
+
+    monkeypatch.setattr(TT, "T1_OR_WH_V2", False)
+    wh_v1 = TT._t1_or_select_cfg(
+        (12, 16, 12), "gather", nb=8, w8=True, split=True, b8=True, il=8, fg=True,
+        dbl_out=False, fgd=2, zpre=2, no_gb=1, xn8=True, b8b=False, wpair=2,
+        g8=True, x8=True, pair4=True, l1_gate=wh_gate, is_wh=True,
+    )
+    assert wh_v1 == (1, 0, 0)
+
