@@ -1182,6 +1182,7 @@ T2_RT_ALIAS = 0             # bench knob: 1 = alias T2PK c_28 (64 bf16 tiles: rm
 T2_DROP_VAR = 0             # bench knob: 1 = omit unused c_13 (cb_var) when ln_batch && (ln_fused & 1) && !stats
 T2_Z8_FP32 = None           # tri-state bench knob: None = auto (ON on BH, OFF on WH), 0 = force OFF, 1 = force ON
 T2_PK_PIPE = 1              # bench knob: ct blocks (32 tiles each) batched per reader barrier in T2_RETILE
+T2_PK_PREFETCH = 0          # bench knob: 1 = prefetch up to retile_in ct blocks of next unit at end of last block
 T1_LN_FAST = False
 T1_LN_TMP1 = False
 T1_HIFI2 = False
@@ -1212,9 +1213,19 @@ def _t2_bh_retile_ok(retile, forced=0) -> bool:
     `-0.22% @1350`) and `128 b128` (`+1.02%` raw, `-0.45% @1350`), while winning on `512 b4` (`+1.84%` raw,
     `+1.32% @1350`; `v4` `+2.56% @1350`) and `352 b4` (`+0.60%` normal / `+1.86%` fast `@1275 MHz`).
     """
-    if forced or _tt().is_wormhole() or retile is None:
+    if forced or _tt().is_wormhole() or retile is None or _lever("t2_pk_all"):
         return True
     return int(retile) > 8
+
+
+def _t2pk_ins(bh_t2_ok: bool):
+    if T2PK_IN == 1:
+        return (1,)
+    if _lever("t2_pk_in2") and bh_t2_ok:
+        return (2, 1)
+    if _lever("t2_pk_in1") and bh_t2_ok:
+        return (1,)
+    return (T2PK_IN, 1)
 
 
 def t2_nogb_enabled(resid) -> bool:
@@ -1419,7 +1430,7 @@ def _t2_stats_tiles(kt, nt, Mb):
 
 def _build_t2(x, ln_w, ln_b, wp, g, resid, grid, ckc, block, eps, wg=None, moved=None, ex=None, fold=False, rot=False,
               copy=None, stats=None, ln_batch=False, pace=(0, 0, 0), retile=None, retile_in=None, ln_fused=0, ln_blk=1,
-              no_gb=False, retile_batch=False, rt_alias=False, drop_var=False, z8_fp32=None, pk_pipe=1):
+              no_gb=False, retile_batch=False, rt_alias=False, drop_var=False, z8_fp32=None, pk_pipe=1, pk_prefetch=0):
     """T2's program. `wg`: the GATE form. `moved` (T2m, and T2CM with c_off 0): see `fused_tail_ln`.
     `retile` (T2PK): the channel-major x the reader reads and compute re-tiles; `x` gives the moved shape and format.
     `ex` (moved only) = (bp, bg, mask, out), see `fused_tail_ln_cm`. `fold`: T2_FOLD, `wp` and `ln_b`
@@ -1470,6 +1481,8 @@ def _build_t2(x, ln_w, ln_b, wp, g, resid, grid, ckc, block, eps, wg=None, moved
             defines.append(("T2_RT_ALIAS", "1"))
         if int(pk_pipe) > 1:
             defines.append(("T2_PK_PIPE", str(int(pk_pipe))))
+        if int(pk_prefetch) > 0:
+            defines.append(("T2_PK_PREFETCH", str(int(pk_prefetch))))
     if xpace:
         defines.append(("T2_XPACE", str(int(xpace))))
     if gpace:
@@ -1808,7 +1821,7 @@ def fused_tail_ln(x, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None, mov
             mbs = (4, block[0]) if block[0] >= 2 else (4,)
         else:
             mbs = (block[0],) if block[0] >= 2 else ()
-        ins = (1,) if (T2PK_IN == 1 or (_lever("t2_pk_in1") and bh_t2_ok)) else (T2PK_IN, 1)
+        ins = _t2pk_ins(bh_t2_ok)
         picked = None
         for mb in mbs:
             if TILE % mb or (mb * nt) % 4:
@@ -1890,7 +1903,10 @@ def fused_tail_ln(x, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None, mov
                if (retile is not None and int(T2_PK_PIPE) > 1
                    and retile_in % int(T2_PK_PIPE) == 0 and kt % int(T2_PK_PIPE) == 0)
                else 1)
-    z8_fp32_opt = T2_Z8_FP32
+    pk_prefetch = (min(int(retile_in), kt)
+                   if (retile is not None and T2_PK_PREFETCH and pk_pipe == 1 and int(retile_in) >= 1)
+                   else 0)
+    z8_fp32_opt = (False if (_lever("t2_z8_fpu") and not TT.is_wormhole()) else None) if T2_Z8_FP32 is None else T2_Z8_FP32
     spec = lambda t: (str(t.padded_shape), t.dtype, t.memory_config())
     key = ("t2", spec(x), spec(wp), spec(g), resid.dtype, spec(ln_w), spec(ln_b), wg is not None, tuple(grid),
            ckc, float(eps), _sigpoly(True),
@@ -1898,7 +1914,7 @@ def fused_tail_ln(x, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None, mov
            T2_DMABL, T2_GROW, T2_S1K, T2_SBIG, T2_SSTR, _t2_zw(kt, nt, x), tuple(block),
            None if moved is None else (spec(moved[0]), moved[1], P), fold, copy is not None,
            _t2_mcast(kt, nt, wg is not None, 0, grid, _rows(x)), t2_mm_fid(kt, nt, wg is not None), stats is not None,
-           None if xcm is None else (spec(xcm), retile_in, retile_batch, rt_alias, pk_pipe),
+           None if xcm is None else (spec(xcm), retile_in, retile_batch, rt_alias, pk_pipe, pk_prefetch),
            bool(no_gb), bool(drop_var), bool(T2_LN_FAST), bool(T2_WOVERLAP), bool(T2_STAGE_DBL), int(T2_RD_GZ),
            None if z8_fp32_opt is None else bool(z8_fp32_opt))
     entry = _CACHE.get(key)
@@ -1908,7 +1924,7 @@ def fused_tail_ln(x, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None, mov
                                         stats=stats, ln_batch=ln_batch, pace=pace, retile=xcm, retile_in=retile_in,
                                         ln_fused=ln_fused, ln_blk=ln_blk, no_gb=no_gb,
                                         retile_batch=retile_batch, rt_alias=rt_alias, drop_var=drop_var,
-                                        z8_fp32=z8_fp32_opt, pk_pipe=pk_pipe)
+                                        z8_fp32=z8_fp32_opt, pk_pipe=pk_pipe, pk_prefetch=pk_prefetch)
     wg_ = wg if wg is not None else wp
     dev = x.device()
     if moved is None:
@@ -2028,7 +2044,7 @@ def t2pk_preflight(xcm, x, kt, nt, grid, g, resid, wg=None, moved=None, copy=Non
             mbs = (4, block[0]) if block[0] >= 2 else (4,)
         else:
             mbs = (block[0],) if (block is not None and block[0] >= 2) else ()
-        ins = (1,) if (T2PK_IN == 1 or (_lever("t2_pk_in1") and bh_t2_ok)) else (T2PK_IN, 1)
+        ins = _t2pk_ins(bh_t2_ok)
         psig = _t2_psig(wg is not None, False, copy is not None, 0)
         all_dram = (g.memory_config() == ttnn.DRAM_MEMORY_CONFIG and resid.memory_config() == ttnn.DRAM_MEMORY_CONFIG)
         cap = int((0.91 if all_dram else 0.85) * TT._l1_bank_bytes())
