@@ -505,15 +505,19 @@ class AttentionPairBias(Module):
             _qkvg_ok = (_m_tot > 512) or _l1_fits(
                 _padded_bytes(tuple(x.shape)[:-1] + (int(qkv_w.shape[-1]) + int(g_w.shape[-1]),), 2),
                 1.5, _DIT_L1_RESERVE)
+            _qkvg_sig = lever("dit_qkvg_sig")
             if lever("dit_qkvg_104") and not is_wormhole() and _qkvg_ok:
-                res_qg = _dit_mcast.qkvg_104(x, qkv_w, qkv_b, g_w, ck)
+                res_qg = _dit_mcast.qkvg_104(x, qkv_w, qkv_b, g_w, ck, sig_gate=_qkvg_sig)
                 if res_qg is not None:
                     qkv_raw, g_pre = res_qg
             if qkv_raw is not None:
                 ttnn.deallocate(x)
                 qkv = ttnn.unsqueeze(qkv_raw, 1)
-                g_pad = ttnn.sigmoid(g_pre, memory_config=g_pre.memory_config())
-                ttnn.deallocate(g_pre)
+                if _qkvg_sig:
+                    g_pad = g_pre
+                else:
+                    g_pad = ttnn.sigmoid(g_pre, memory_config=g_pre.memory_config())
+                    ttnn.deallocate(g_pre)
             else:
                 qkv = ttnn.unsqueeze(lin(x, qkv_w, qkv_b), 1)
                 g_pad = lin(x, g_w, activation="sigmoid") if _diff_fuse() else ttnn.sigmoid(lin(x, g_w))

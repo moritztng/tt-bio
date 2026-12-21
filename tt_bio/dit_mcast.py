@@ -372,6 +372,7 @@ def qkvg_104(
     *,
     kb_acc: int = 24,
     ovlp_out: bool = True,
+    sig_gate: bool = False,
     memory_config=None,
 ):
     """Zero-RTA fused `qkv + gate_proj` on 8x13=104 cores (11x10) or 8x16=128 cores (13x10).
@@ -435,7 +436,7 @@ def qkvg_104(
             _QKVG_BQ_B8_CACHE[bk] = bq_b8
         bq = bq_b8
     key = (
-        gen, id(dev), gx, gy, m_chunks, bool(ovlp_out),
+        gen, id(dev), gx, gy, m_chunks, bool(ovlp_out), bool(sig_gate),
         x.memory_config().buffer_type, bq.memory_config().buffer_type,
         wq.memory_config().buffer_type, wg.memory_config().buffer_type,
         mc_out.buffer_type,
@@ -504,7 +505,9 @@ def qkvg_104(
         r_ct = [24, 8, 3, 96, n_stride, w_band, c_grid, 128] + phys_x + phys_y + ta_a + ta_b
         w_ct = [24, 8, 3, 96, 32, n_stride, w_band, c_grid, 128, 1 if ovlp_out else 0] + phys_x + phys_y + ta_wq + ta_wg + ta_oq + ta_og
 
-        q_defs = [("QKVG_M_CHUNKS", str(m_chunks))] if m_chunks > 1 else []
+        q_defs = ([("QKVG_M_CHUNKS", str(m_chunks))] if m_chunks > 1 else []) + (
+            [("QKVG_SIG_GATE", "1")] if sig_gate else []
+        )
         k_r = ttnn.KernelDescriptor(
             kernel_source=K_QKVG_104_R, core_ranges=all_crs, compile_time_args=r_ct, defines=q_defs,
             common_runtime_args=[x.buffer_address(), bq.buffer_address()],
