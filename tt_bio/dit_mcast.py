@@ -728,7 +728,10 @@ def fc12g_b2a_8x8(a, w2_8, w_ba, gate, resid, ckc, *, memory_config=None,
     Nt1_tot = int(w2_8.padded_shape[-1]) // TILE_HW
     Nt2 = int(w_ba.padded_shape[-1]) // TILE_HW
     m_chunks = Mt // 16 if (Mt >= 16 and Mt % 16 == 0) else 0
-    if (m_chunks < 1 or Kt1 != 24 or Nt1_tot != 96 or Nt2 != 24
+    # On Wormhole, FC12G_EXACT_PARTIALS (mul_fpu=False) regressed both speed (+5.4..+7.8%)
+    # and pLDDT (-0.18..-0.26) in wh_dit64_{f,n}_ab. Require mul_fpu=True (full FP32 DST
+    # accumulation + FPU ELWMUL), which measured -3.07%/-3.87% at dp=-0.00020/-0.00254.
+    if (m_chunks < 1 or not mul_fpu or Kt1 != 24 or Nt1_tot != 96 or Nt2 != 24
             or a.layout != ttnn.TILE_LAYOUT or resid.layout != ttnn.TILE_LAYOUT
             or a.dtype != ttnn.bfloat16 or resid.dtype != ttnn.bfloat16
             or list(resid.padded_shape)[:-1] != a_sh[:-1] or int(resid.padded_shape[-1]) != 768
