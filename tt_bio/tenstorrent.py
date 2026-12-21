@@ -26074,12 +26074,43 @@ class TrunkModule(TorchWrapper):
             s, z = self.pairformer(s_rec, z, st["pf_mask_tt"], st["pf_attn_tt"], st["pf_attn_tt"])
         return s, z
 
+    def _release_pf_traces(self, dev=None):
+        traces = self.__dict__.get("_pf_traces")
+        if traces:
+            for tr in traces.values():
+                if dev is not None and tr.get("tid") is not None:
+                    try:
+                        ttnn.release_trace(dev, tr["tid"])
+                    except Exception:
+                        pass
+                for k in ("s", "z", "pm", "am"):
+                    t = tr.get(k)
+                    if t is not None and t.is_allocated():
+                        ttnn.deallocate(t)
+                out = tr.get("out")
+                if out is not None:
+                    for t in out:
+                        if t is not None and t.is_allocated():
+                            ttnn.deallocate(t)
+            traces.clear()
+        scratch = self.__dict__.pop("_pf_trace_scratch", None)
+        if scratch is not None:
+            try:
+                scratch.release()
+            except Exception:
+                pass
+        self.__dict__.pop("_pf_borrowed", None)
+
     def _pairformer_traced(self, s, z, pair_mask, attn_mask, same_masks=False, allow_noclone=False):
         dev = s.device()
         gen = device_generation()
+        pc_gen = _PROGRAM_CACHE_GEN[0]
+        if self.__dict__.get("_pf_trace_gen") != (gen, pc_gen):
+            self._release_pf_traces(dev if self.__dict__.get("_pf_trace_gen", (None,))[0] == gen else None)
+            self._pf_trace_gen = (gen, pc_gen)
+            self.__dict__.pop("_pf_trace_warm", None)
         key = (gen, tuple(s.shape), s.dtype, tuple(z.shape), z.dtype,
-               pair_mask is not None, attn_mask is not None,
-               _PROGRAM_CACHE_GEN[0])
+               pair_mask is not None, attn_mask is not None, pc_gen)
         traces = self.__dict__.setdefault("_pf_traces", {})
         failed = self.__dict__.setdefault("_pf_trace_failed", set())
         if key in failed:

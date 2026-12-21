@@ -6957,9 +6957,13 @@ class Boltz2(nn.Module):
         import importlib
         saved = []
         for mod_name, attr, value in _B2_BH_FAST_KNOBS:
-            mod = importlib.import_module(f"tt_bio.{mod_name}")
-            saved.append((mod, attr, getattr(mod, attr)))
-            setattr(mod, attr, value)
+            obj = importlib.import_module(f"tt_bio.{mod_name}")
+            parts = attr.split("__")
+            for part in parts[:-1]:
+                obj = getattr(obj, part)
+            leaf = parts[-1]
+            saved.append((obj, leaf, getattr(obj, leaf)))
+            setattr(obj, leaf, value)
         tt_mod = importlib.import_module("tt_bio.trimul_tail")
         prev_nb = tt_mod.T1_NB
         saved.append((tt_mod, "T1_NB", prev_nb))
