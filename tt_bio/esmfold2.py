@@ -1446,7 +1446,7 @@ class SWAAttention(Module):
                 layout=ttnn.TILE_LAYOUT, device=self.device, dtype=self._wd)
         return self._qkvg_w
 
-    def __call__(self, x, cos, sin, attn_mask, valid=None, res_x=None, res_gate=None):
+    def __call__(self, x, cos, sin, attn_mask, valid=None, res_x=None, res_gate=None, adaln=None):
         ck = self.compute_kernel_config
         lin = self._lin
         d = int(x.shape[-1])
@@ -1464,19 +1464,36 @@ class SWAAttention(Module):
             else:
                 q, k, v = self._split_heads(lin(x, self.qkv_w), self.n_heads)
         else:
-            qkv = lin(x, self.qkv_w)
+            _atom_l1 = (ttnn.L1_MEMORY_CONFIG
+                        if (lever("ef2_atom_l1")
+                            and _l1_fits(4 * _padded_bytes(tuple(x.shape), 2), 1.0, _DIT_L1_RESERVE))
+                        else None)
+            _attn_in_own = False
             fused_qkr = None
-            if (lever("ef2_atom_qknorm_rope")
-                    and head_dim == 32 and isinstance(attn_mask, SWAWindow)
-                    and attn_mask.nb * attn_mask.NQ == int(qkv.shape[1])):
-                from . import atom_rope as _ar
-                _atom_l1 = (ttnn.L1_MEMORY_CONFIG
-                            if (lever("ef2_atom_l1")
-                                and _l1_fits(4 * _padded_bytes(tuple(x.shape), 2), 1.0, _DIT_L1_RESERVE))
-                            else None)
-                fused_qkr = _ar.atom_qknorm_rope(qkv, cos, sin, self.n_heads, lead_rows=attn_mask.lead, memory_config=_atom_l1)
+            if (adaln is not None and head_dim == 32 and isinstance(attn_mask, SWAWindow)
+                    and attn_mask.nb * attn_mask.NQ == int(x.shape[1])):
+                from . import atom_adaln_qkv_rope as _aqr
+                _res_aqr = _aqr.atom_adaln_qkv_rope(
+                    x, adaln[0], adaln[1], self.qkv_w, cos, sin,
+                    self.n_heads, lead_rows=attn_mask.lead, ckc=ck, memory_config=_atom_l1)
+                if _res_aqr is not None:
+                    x, q, kf, vf = _res_aqr
+                    _attn_in_own = True
+                    fused_qkr = (q, kf, vf)
+                    qkv = None
+            if fused_qkr is None:
+                if adaln is not None:
+                    x = adaln[2](x, adaln[0], adaln[1])
+                    _attn_in_own = True
+                qkv = lin(x, self.qkv_w)
+                if (lever("ef2_atom_qknorm_rope")
+                        and head_dim == 32 and isinstance(attn_mask, SWAWindow)
+                        and attn_mask.nb * attn_mask.NQ == int(qkv.shape[1])):
+                    from . import atom_rope as _ar
+                    fused_qkr = _ar.atom_qknorm_rope(qkv, cos, sin, self.n_heads, lead_rows=attn_mask.lead, memory_config=_atom_l1)
             if fused_qkr is not None:
-                ttnn.deallocate(qkv)
+                if qkv is not None:
+                    ttnn.deallocate(qkv)
                 q, kf, vf = fused_qkr
                 ctx = attn_mask.attend_framed(q, kf, vf, head_dim**-0.5,
                                               memory_config=q.memory_config() if lever("ef2_atom_l1") else None)
@@ -1488,6 +1505,8 @@ class SWAAttention(Module):
                     fused_out = _ao.atom_out_res(res_x, x, res_gate, valid, ctx, self.gate_w, self.out_w, ckc=ck, memory_config=_ao_mc)
                     if fused_out is not None:
                         ttnn.deallocate(ctx)
+                        if _attn_in_own:
+                            ttnn.deallocate(x)
                         return (fused_out, True)
                 ctx = self._merge_heads(ctx)
                 if valid is not None:
@@ -1497,6 +1516,8 @@ class SWAAttention(Module):
                 ttnn.deallocate(gate)
                 out = lin(ctx, self.out_w)
                 ttnn.deallocate(ctx)
+                if _attn_in_own:
+                    ttnn.deallocate(x)
                 return out
             q, k, v = self._split_heads(qkv, self.n_heads)
         q, k = _rms_norm(q, ck), _rms_norm(k, ck)
@@ -1523,6 +1544,8 @@ class SWAAttention(Module):
         ttnn.deallocate(gate)
         out = lin(ctx, self.out_w)
         ttnn.deallocate(ctx)
+        if _attn_in_own:
+            ttnn.deallocate(x)
         return out
 
 
@@ -1593,9 +1616,13 @@ class SWAAtomBlock(Module):
             self._mod_src = c_l
             self._mod_pre1 = want_pre1
 
-        attn_in = self._modulate(x, ca, sa, pre1=want_pre1)
-        attn_out = self.attn(attn_in, cos, sin, attn_mask, valid, res_x=x, res_gate=ga)
-        ttnn.deallocate(attn_in)
+        if want_pre1 and lever("ef2_atom_adaln_qkv_rope") and not lever("ef2_atom_qkvg"):
+            attn_out = self.attn(x, cos, sin, attn_mask, valid, res_x=x, res_gate=ga,
+                                 adaln=(ca, sa, lambda _x, _c, _s: self._modulate(_x, _c, _s, pre1=True)))
+        else:
+            attn_in = self._modulate(x, ca, sa, pre1=want_pre1)
+            attn_out = self.attn(attn_in, cos, sin, attn_mask, valid, res_x=x, res_gate=ga)
+            ttnn.deallocate(attn_in)
         if isinstance(attn_out, tuple):
             if x is not c_l:
                 ttnn.deallocate(x)
