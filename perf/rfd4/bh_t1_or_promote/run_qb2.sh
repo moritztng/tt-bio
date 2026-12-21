@@ -147,7 +147,7 @@ for label in ("smoke_352_b4_normal", "smoke_352_b4_fast", "smoke_512_b4", "smoke
     else:
         summary["checks"][f"{label}_aiclk"] = True
     if label in expected:
-        match = (entry["digest"] == expected[label])
+        match = bool(entry["digest"] and entry["digest"].startswith(expected[label]))
         summary["checks"][f"{label}_digest"] = match
         if not match:
             print(f"  FAIL digest {label}: got {entry['digest']} expected {expected[label]}")

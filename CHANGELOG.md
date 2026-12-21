@@ -6,6 +6,12 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
 ## [Unreleased]
 
 ### Changed
+- **Promote Blackhole `trimul_t1_or` into RFD4 Blackhole defaults** (`BH_NORMAL_LEVERS` / `BH_FAST_LEVERS`
+  `56 -> 57`; `TRAIN_DROPS`, `WH_NORMAL_LEVERS`, `WH_FAST_LEVERS`, `NORMAL_LEVERS`, and `FAST_LEVERS`
+  untouched). Verified default-mode multi-shape smokes on `qb2` card 1 (`p300c-dev`): `352 b4` normal vs
+  `--fast` bit-identical (`5bf97c82279f`, `AICLK 1206/1200 MHz`), and `512 b4` (`a47719172eec`), `256 b32`
+  (`84e448eadff1`), and `128 b128` (`0e89559eab26`) match the Stage 4 graded digests in `BH-T1-OR.md`.
+  ([details](docs/tuning-flags.md#tt_bio_levers)).
 - **Promote Wormhole `trimul_bres_wh_dram` into RFD4 Wormhole defaults** (`WH_NORMAL_LEVERS` / `WH_FAST_LEVERS`
   `61 -> 62`; remains in `UNGRADED_LEVERS` and `TRAIN_DROPS`, off `BH_*`, `NORMAL_LEVERS`, and `FAST_LEVERS`).
   On `.103` (`11f809c586`, AICLK 1000 MHz median every leg), non-`352 b4` shapes (`128 b8`, `256 b4`, `512 b1`,

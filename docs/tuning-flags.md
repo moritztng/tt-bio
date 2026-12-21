@@ -1567,9 +1567,9 @@ passes for whole complex (Rg KS `d=0.09375`, `p=0.9409`, `13.8135` vs `13.8166 A
 `0.339 A` floor, `64/64` under; `0` outliers/clash/non-finite, `63/64` base vs `64/64` cand unique; `516/516`
 generated CIFs finite across `v5` and `v4 abba512`, `903,217` atoms).
 
-Opt-in `trimul_t1_or` (`TT_BIO_LEVERS=+trimul_t1_or`; listed in `LEVERS`, `UNGRADED_LEVERS`, and
-`TRAIN_DROPS`, off in every default set including `BH_NORMAL_LEVERS`, `BH_FAST_LEVERS`, `WH_NORMAL_LEVERS`,
-and `WH_FAST_LEVERS`). Fuses `outer_residual` (`z + pi * pj`) into `tri_out`'s T1 prologue
+`trimul_t1_or` (default on Blackhole in `BH_NORMAL_LEVERS` and `BH_FAST_LEVERS` since
+`rfn-bh-t1-or-promote`, D-rfn-341; also in `LEVERS`, `UNGRADED_LEVERS`, and `TRAIN_DROPS`; stays off in
+`WH_NORMAL_LEVERS`, `WH_FAST_LEVERS`, `NORMAL_LEVERS`, and `FAST_LEVERS`). Fuses `outer_residual` (`z + pi * pj`) into `tri_out`'s T1 prologue
 (`tt_bio/kernels/trimul_in_t1/{reader,compute,writer}.cpp` under `#if T1OR`, `tt_bio/trimul_tail.py`
 `fused_in_ln_or`, `tt_bio/rfd4/trunk.py` `PairUpdate.run`), dropping the standalone `z` DRAM round-trip and
 `stats` handoff on unmasked `bfloat8_b`/`bfloat16` pair streams with `pair_write_res` + `pair_tail`.
