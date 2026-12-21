@@ -5,6 +5,20 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
 
 ## [Unreleased]
 
+### Changed
+- **Promote Wormhole `trimul_t2pk` levers into RFD4 Wormhole defaults** (`WH_NORMAL_LEVERS` / `WH_FAST_LEVERS`
+  `58 -> 61`: `t2_ln_nogb`, `t2_retile_batch`, `t2_sbw4`; `t2_lofi` remains opt-in because it loses to `HiFi4`).
+  All three stay in `TRAIN_DROPS` and off `NORMAL_LEVERS`, `FAST_LEVERS`, and `BH_*`, and are guarded to
+  `bfloat8_b` residual `z` on Wormhole `(kt, nt) == (8, 12)` (`trimul_tail._t2_wh_z8_lever`) so `bf16 z` does not
+  regress. Stacked on `pair_block_lofi_h2` on `.108` chip 5 (`336 b4`, `AICLK 1000 MHz` median), 3-pair alternating
+  ABBA drops `design_s` from `12.6653` to `12.1982 s/design` (`-0.4672 s/design`, `1.0383x`; wall `12.8887 ->
+  12.3939 s/design`, `1.0399x`; projected G3 vs Modal B200 `0.3.0` `b32`: `2.0336x` design / `2.0015x` wall).
+  Multi-shape smokes fire with `bf16_z_calls=0` (`128 b8` `2.0485`, `256 b4` `7.5987`, `512 b1` `31.7570`, `352 b4`
+  normal/`--fast` `12.1045`/`12.0990 s/design`, bit-exact digest); `204/204` CIFs finite. Official `n=32` binder
+  grade passes for whole complex (Rg KS `p=0.9669`, `-0.2154 A`, CA RMSD `1.919 A` vs `19.429 A` floor, `32/32`
+  under) and chain B (Rg KS `p=0.9994`, `-0.1153 A`, CA RMSD `2.201 A` vs `17.629 A` floor, `32/32` under; `32/32`
+  unique/arm; grade-arm `12.6550 -> 12.2143 s/design`). ([details](docs/tuning-flags.md#tt_bio_levers)).
+
 ### Added
 - **Opt-in Wormhole `trimul_t2pk` levers for RFD4** (`TT_BIO_LEVERS=+t2_ln_nogb,+t2_retile_batch,+t2_sbw4`, plus
   `+t2_lofi`; all four off by default and listed in `TRAIN_DROPS`). `t2_ln_nogb` folds zero-bias `norm_out.weight`

@@ -149,3 +149,23 @@ def test_opendde_expander_unchunks_when_pair_fits_dram(monkeypatch):
     monkeypatch.setattr(od, "concat_host_bytes", lambda: 200 << 20)
     exp(ifd, s, s, z)
     assert seen == [128, 128]
+
+
+def test_confidence_for_uses_resident_z_base(monkeypatch):
+    from tt_bio.protenix import Protenix
+    calls = []
+    class _ConfHead:
+        def z_base_upload(self, z):
+            calls.append(("upload", z))
+            return z
+        def confidence_device(self, s_inputs, s_trunk, z_base_dev, coords, feats):
+            calls.append(("conf", z_base_dev))
+            return {"plddt": 0.75}
+        def drop_device_resident(self):
+            calls.append(("drop",))
+    monkeypatch.setattr(_T, "settle_shape_keyed", lambda: calls.append(("settle",)))
+    p = _protenix(_ConfHead())
+    aux = dict(NT=512, s_inputs="si", s_trunk="st", z_trunk=hostlane.done(None), z_base=hostlane.done("dev_z"))
+    out = p._confidence_for(aux, {}, "coords")
+    assert out == {"plddt": 0.75}
+    assert calls == [("settle",), ("upload", "dev_z"), ("conf", "dev_z"), ("drop",)]
